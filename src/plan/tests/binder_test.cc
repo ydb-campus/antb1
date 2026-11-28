@@ -4297,14 +4297,14 @@ TEST(BinderTest, GroupEstimatesReuseRangesAndCountSameFieldAliasesOnce) {
   ASSERT_TRUE(catalog.Register("events", events).ok());
   ASSERT_TRUE(catalog.Register("lookup", std::make_shared<FakeTable>(schema, 50)).ok());
 
-  constexpr std::string_view grouped_join =
+  constexpr std::string_view kGroupedJoin =
       "SELECT l.k FROM lookup l JOIN ("
       "  SELECT a, SUM(n) FROM ("
       "    SELECT a, b, COUNT(*) AS n FROM (SELECT k AS a, k AS b FROM events) e"
       "    GROUP BY a, b"
       "  ) detail GROUP BY a"
       ") g ON g.a = l.k";
-  const auto plan = BindSql(grouped_join, catalog);
+  const auto plan = BindSql(kGroupedJoin, catalog);
   ASSERT_TRUE(plan.ok()) << plan.status();
   EXPECT_EQ(events->stats_reads(), 2);  // one read per part across both grouping levels
 
