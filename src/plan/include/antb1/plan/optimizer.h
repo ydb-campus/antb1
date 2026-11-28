@@ -56,9 +56,12 @@ class GroupFilterContext {
 //     use rule 1. A conjunction of bound comparisons on completed aggregate results can move
 //     from a residual-free INNER join to its grouped probe, above the aggregation. Rule 7 then
 //     refreshes the changed join's and filters' column demand.
+//  9. An inner join from grouped detail to its own one-key average can compute that average in a
+//     whole-partition window. Use structurally equivalent inputs, exact arithmetic with a
+//     proven bound, and a residual that can evaluate every value of its operand types.
 // Rules 5 and 8 preserve materializable aggregates shared across consumers. A shared partial
 // aggregate can still serve those consumers after their outer groups specialize.
-// Rules 1 to 8 find columns by their ids and ignore the input's indices; last,
+// Rules 1 to 9 find columns by their ids and ignore the input's indices; last,
 // plan::ResolvePositions sets every index from the ids (ADR 0022). A plan it returns has the same
 // output columns (and column ids) and the same answer as the input plan, and holds no dependent
 // join, so no later pass and no operator meets one.
@@ -70,8 +73,8 @@ class GroupFilterContext {
 // subquery's join and the placed aggregate stays above its partials, as their final step; a
 // hand-built plan whose root is Path 2's join itself would see the wider output. Rule 1 changes
 // the number of a UnionAll's inputs, and no node's output columns.
-// A new UNION ALL placement or grouped join build can keep extra buffers live. Under a finite
-// memory limit callers may request the plan before the change for a single OOM retry.
+// A new UNION ALL placement, grouped join build or window can keep extra buffers live. Under a
+// finite memory limit callers may request the plan before the change for a single OOM retry.
 // An empty fallback means no such retry is needed.
 arrow::Result<LogicalPlan> Optimize(const LogicalPlan& plan, const BindOptions& options = {},
                                     LogicalPlan* memory_fallback = nullptr);

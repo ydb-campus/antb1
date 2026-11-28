@@ -11,6 +11,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -1308,6 +1309,65 @@ TEST_F(SessionTest, SkippedRowGroupsDoNotChangeAnswers) {
     EXPECT_EQ(rows("SELECT COUNT(*) FROM s WHERE v >= 7"), (R{{"0"}}));
     EXPECT_EQ(rows("SELECT COUNT(*) FROM s WHERE id + v > 5 AND id < 50"), (R{{"47"}}));
   }
+}
+
+TEST_F(SessionTest, ReplacesJoinToAverageOfRepeatedGroupsWithPartitionWindow) {
+  auto session = Session::Make().ValueOrDie();
+  const auto type = arrow::decimal128(9, 0);
+  arrow::Int64Builder keys;
+  arrow::Int32Builder items;
+  arrow::Decimal128Builder amounts(type);
+  using Row = std::tuple<std::optional<int64_t>, int32_t, std::optional<int64_t>>;
+  for (const auto& [key, item, amount] :
+       {Row{1, 1, 1}, Row{1, 1, 3}, Row{1, 2, 14}, Row{2, 1, std::nullopt}, Row{std::nullopt, 1, 1},
+        Row{std::nullopt, 2, 11}}) {
+    ASSERT_TRUE((key ? keys.Append(*key) : keys.AppendNull()).ok());
+    ASSERT_TRUE(items.Append(item).ok());
+    ASSERT_TRUE((amount ? amounts.Append(arrow::Decimal128(*amount)) : amounts.AppendNull()).ok());
+  }
+  const auto data = arrow::Table::Make(
+      arrow::schema({arrow::field("k", arrow::int64()), arrow::field("item", arrow::int32()),
+                     arrow::field("amount", type)}),
+      {keys.Finish().ValueOrDie(), items.Finish().ValueOrDie(), amounts.Finish().ValueOrDie()});
+  const auto path = (dir_ / "amounts.parquet").string();
+  const auto stream = arrow::io::FileOutputStream::Open(path).ValueOrDie();
+  ASSERT_TRUE(parquet::arrow::WriteTable(*data, arrow::default_memory_pool(), stream, 2).ok());
+  ASSERT_TRUE(stream->Close().ok());
+  ASSERT_TRUE(session->RegisterParquet("amounts", {path}).ok());
+
+  for (const auto* equality : {"=", "IS NOT DISTINCT FROM"}) {
+    const auto sql = std::format(
+        "WITH line AS (SELECT k, item, SUM(amount) AS total FROM amounts GROUP BY k, item) "
+        "SELECT a.k, a.item, b.mean FROM line a JOIN "
+        "(SELECT k, AVG(total) AS mean FROM line GROUP BY k) b "
+        "ON a.k {} b.k AND a.total < b.mean ORDER BY a.k NULLS LAST, a.item",
+        equality);
+    const auto physical = session->ExplainPhysical(sql);
+    ASSERT_TRUE(physical.ok()) << physical.status();
+    EXPECT_TRUE(physical->contains("Window")) << *physical;
+    EXPECT_FALSE(physical->contains("HashJoin")) << *physical;
+    const auto result = session->Execute(sql);
+    ASSERT_TRUE(result.ok()) << result.status();
+    const bool include_null = std::string_view(equality) != "=";
+    ASSERT_EQ(result->table->num_rows(), include_null ? 2 : 1);
+    EXPECT_EQ(result->table->column(0)->GetScalar(0).ValueOrDie()->ToString(), "1");
+    EXPECT_EQ(result->table->column(1)->GetScalar(0).ValueOrDie()->ToString(), "1");
+    EXPECT_EQ(result->table->column(2)->GetScalar(0).ValueOrDie()->ToString(), "9");
+    if (include_null) {
+      EXPECT_FALSE(result->table->column(0)->GetScalar(1).ValueOrDie()->is_valid);
+      EXPECT_EQ(result->table->column(2)->GetScalar(1).ValueOrDie()->ToString(), "6");
+    }
+  }
+
+  // An otherwise matching detail branch filtered before grouping can have a different average.
+  const auto different = session->ExplainPhysical(
+      "WITH line AS (SELECT k, item, SUM(amount) AS total FROM amounts GROUP BY k, item) "
+      "SELECT a.item, b.mean FROM line a JOIN "
+      "(SELECT k, AVG(total) AS mean FROM (SELECT k, item, SUM(amount) AS total FROM amounts "
+      "WHERE amount > 2 GROUP BY k, item) pruned GROUP BY k) b "
+      "ON a.k = b.k AND a.total < b.mean ORDER BY a.item");
+  ASSERT_TRUE(different.ok()) << different.status();
+  EXPECT_FALSE(different->contains("Window")) << *different;
 }
 
 TEST_F(SessionTest, SupportedWindowsAcrossSessionEntryPoints) {
