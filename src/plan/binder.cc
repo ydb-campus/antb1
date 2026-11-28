@@ -3179,7 +3179,7 @@ class Binder {
   // for rule 9 -- a name only an enclosing block has is a correlation and exits 4. `bind_block`
   // binds a subquery's query, and must outlive the binder.
   Binder(const sql::SelectStatement& stmt, std::vector<Binding> bindings, ColumnIdSource& ids,
-         const BindOptions& options, const Scope* outer = nullptr,
+         const BindOptions& options, RowEstimates& estimates, const Scope* outer = nullptr,
          const BindBlockFn* bind_block = nullptr, bool outer_encloses = false,
          const SubqueryContext* exists = nullptr, Visibility outer_visible = {},
          bool has_preceding_scope = false, const CteFrame* ctes = nullptr)
@@ -3191,6 +3191,7 @@ class Binder {
         exists_(exists != nullptr && !exists->membership ? exists : nullptr),
         ids_(ids),
         options_(options),
+        estimates_(estimates),
         bind_block_(bind_block),
         relations_(scope_.bindings().size()) {
     scope_.set_cte_frame(ctes);
@@ -4447,6 +4448,7 @@ class Binder {
   const SubqueryContext* exists_ = nullptr;
   ColumnIdSource& ids_;
   const BindOptions& options_;  // one per query, and the caller outlives the binder
+  RowEstimates& estimates_;
   const BindBlockFn* bind_block_ = nullptr;
   const Scope::OuterLookup* aggregate_owner_ = nullptr;  // only during aggregate argument checks
   // ADR 0023: this block's WHERE conjuncts that read a column of the enclosing block. They are
@@ -7408,7 +7410,8 @@ std::optional<int64_t> Binder::KeyDomainOf(const Expr& side) {
   if (source == nullptr) {
     return std::nullopt;
   }
-  return KeyDomain(*source->table, Narrow<int>(location->column));
+  const int field = Narrow<int>(location->column);
+  return ColumnDomain(*source->table, field, estimates_.Range(source->table, field));
 }
 
 arrow::Status Binder::BindWhere() {
@@ -8281,7 +8284,7 @@ std::optional<int64_t> Binder::UnitEstimate(std::size_t u) const {
 // stays an upper bound, which is the side that keeps a build where it already is.
 std::optional<int64_t> Binder::FilteredRelationRows(std::size_t r) const {
   const Binding& binding = scope_.bindings()[r];
-  const std::optional<int64_t> rows = RelationRows(binding);
+  const std::optional<int64_t> rows = estimates_.Rows(binding);
   const auto* source = std::get_if<TableSource>(&binding.source());
   if (!rows.has_value() || source == nullptr || *rows < 0) {
     return rows;
@@ -8303,7 +8306,7 @@ std::optional<int64_t> Binder::FilteredRelationRows(std::size_t r) const {
     const int field = Narrow<int>(location->column);
     const auto read = columns.find(field);
     if (read == columns.end()) {
-      ColumnRange range = ColumnRangeOf(*source->table, field);
+      ColumnRange range = estimates_.Range(source->table, field);
       std::optional<int64_t> domain = ColumnDomain(*source->table, field, range);
       kept = PredicateRows(kept, predicate, range, domain);
       columns.emplace(field, std::pair{range, domain});
@@ -9960,8 +9963,8 @@ namespace {
 
 arrow::Result<BoundBlock> BindBlock(const sql::SelectStatement& stmt, const Catalog& catalog,
                                     const BindOptions& options, ColumnIdSource& ids,
-                                    const CteFrame* ctes, const Scope* outer,
-                                    bool outer_encloses = false,
+                                    RowEstimates& estimates, const CteFrame* ctes,
+                                    const Scope* outer, bool outer_encloses = false,
                                     const SubqueryContext* exists = nullptr,
                                     Visibility outer_visible = {},
                                     bool has_preceding_scope = false);
@@ -10054,9 +10057,9 @@ bool HasBindingInputs(const sql::SelectStatement& stmt) {
 // lateral reference is found and exits 4 (rule 9) instead of reporting a missing column.
 arrow::Result<Binding> BindFromItem(const sql::FromItem& item, const Catalog& catalog,
                                     const BindOptions& options, ColumnIdSource& ids,
-                                    const CteFrame& ctes, const std::vector<Binding>& siblings,
-                                    const Scope* outer, std::size_t& unnamed,
-                                    std::vector<LogicalPlan>& sub_plans,
+                                    RowEstimates& estimates, const CteFrame& ctes,
+                                    const std::vector<Binding>& siblings, const Scope* outer,
+                                    std::size_t& unnamed, std::vector<LogicalPlan>& sub_plans,
                                     std::optional<Visibility> binding_visibility) {
   std::string name = BindingName(item, unnamed);
   const sql::TableRef* ref = item.table();
@@ -10094,7 +10097,7 @@ arrow::Result<Binding> BindFromItem(const sql::FromItem& item, const Catalog& ca
   }
   ARROW_ASSIGN_OR_RAISE(
       BoundBlock bound,
-      BindBlock(block, catalog, options, ids, frame, parent, carries_binding, nullptr,
+      BindBlock(block, catalog, options, ids, estimates, frame, parent, carries_binding, nullptr,
                 carries_binding && !checks_siblings ? enclosing_visibility : Visibility{},
                 checks_siblings));
   std::vector<BindingColumn> columns = std::move(bound.columns);
@@ -10163,11 +10166,12 @@ class SetOperationBinder {
   // correlated and the caller refuses it (ADR 0041's decision 7); a derived table's or a CTE's
   // binds them as its own blocks, where such a name is a lateral reference.
   SetOperationBinder(const Catalog& catalog, const BindOptions& options, ColumnIdSource& ids,
-                     const CteFrame& own, const Scope* outer, bool outer_encloses,
-                     Visibility outer_visible)
+                     RowEstimates& estimates, const CteFrame& own, const Scope* outer,
+                     bool outer_encloses, Visibility outer_visible)
       : catalog_(catalog),
         options_(options),
         ids_(ids),
+        estimates_(estimates),
         own_(own),
         outer_(outer),
         outer_encloses_(outer_encloses),
@@ -10239,8 +10243,8 @@ class SetOperationBinder {
       // An arm expands its stars, even the arm of an EXISTS's set operation: the set operation
       // types every column.
       ARROW_ASSIGN_OR_RAISE(BoundBlock bound,
-                            BindBlock(*tree.leaf, catalog_, options_, ids_, &own_, outer_,
-                                      outer_encloses_, /*exists=*/nullptr, outer_visible_));
+                            BindBlock(*tree.leaf, catalog_, options_, ids_, estimates_, &own_,
+                                      outer_, outer_encloses_, /*exists=*/nullptr, outer_visible_));
       ANTB1_CHECK(bound.spans.size() == bound.plan.output.size());
       const std::size_t width = bound.plan.output.size();
       index_.emplace(&tree, leaves_.size());
@@ -10457,6 +10461,7 @@ class SetOperationBinder {
   const Catalog& catalog_;
   const BindOptions& options_;
   ColumnIdSource& ids_;
+  RowEstimates& estimates_;
   const CteFrame& own_;
   const Scope* outer_;
   bool outer_encloses_;
@@ -10468,8 +10473,9 @@ class SetOperationBinder {
 
 arrow::Result<BoundBlock> BindSetOperation(const sql::SelectStatement& stmt, const Catalog& catalog,
                                            const BindOptions& options, ColumnIdSource& ids,
-                                           const CteFrame& own, const Scope* outer,
-                                           bool outer_encloses, Visibility outer_visible) {
+                                           RowEstimates& estimates, const CteFrame& own,
+                                           const Scope* outer, bool outer_encloses,
+                                           Visibility outer_visible) {
   static_assert(sql::kSelectStatementFields == 21, "revisit this walk");
   ANTB1_CHECK(stmt.set_operation.size() >= 2);
   // CheckBlock refused the compound's own ORDER BY, LIMIT and OFFSET (ADR 0036's X5).
@@ -10477,7 +10483,8 @@ arrow::Result<BoundBlock> BindSetOperation(const sql::SelectStatement& stmt, con
   ANTB1_CHECK(!stmt.limit.has_value());
   ANTB1_CHECK(!stmt.offset.has_value());
   const sql::SetTree tree = sql::SetOperationTree(stmt);
-  SetOperationBinder binder(catalog, options, ids, own, outer, outer_encloses, outer_visible);
+  SetOperationBinder binder(catalog, options, ids, estimates, own, outer, outer_encloses,
+                            outer_visible);
   return binder.Bind(tree);
 }
 
@@ -10497,7 +10504,8 @@ BoundBlock BoundBlockOf(LogicalPlan plan) {
 
 arrow::Result<BoundBlock> BindBlock(const sql::SelectStatement& stmt, const Catalog& catalog,
                                     const BindOptions& options, ColumnIdSource& ids,
-                                    const CteFrame* ctes, const Scope* outer, bool outer_encloses,
+                                    RowEstimates& estimates, const CteFrame* ctes,
+                                    const Scope* outer, bool outer_encloses,
                                     const SubqueryContext* exists, Visibility outer_visible,
                                     bool has_preceding_scope) {
   static_assert(sql::kSelectStatementFields == 21, "revisit this walk");
@@ -10529,7 +10537,8 @@ arrow::Result<BoundBlock> BindBlock(const sql::SelectStatement& stmt, const Cata
     // an IN's not yet (RejectSubqueryConjunct). Its arms bind as the subquery's blocks would, so an
     // arm that reads an enclosing column makes the set operation correlated, which the subquery's
     // binder refuses.
-    return BindSetOperation(stmt, catalog, options, ids, own, outer, outer_encloses, outer_visible);
+    return BindSetOperation(stmt, catalog, options, ids, estimates, own, outer, outer_encloses,
+                            outer_visible);
   }
 
   // One binding per FROM item, in FROM order and from one id source, so that a relation's index is
@@ -10545,8 +10554,8 @@ arrow::Result<BoundBlock> BindBlock(const sql::SelectStatement& stmt, const Cata
           : std::nullopt;
   for (const sql::FromItem& item : stmt.from) {
     ARROW_ASSIGN_OR_RAISE(Binding binding,
-                          BindFromItem(item, catalog, options, ids, own, bindings, outer, unnamed,
-                                       sub_plans, binding_visibility));
+                          BindFromItem(item, catalog, options, ids, estimates, own, bindings, outer,
+                                       unnamed, sub_plans, binding_visibility));
     bindings.push_back(std::move(binding));
   }
   // A subquery's query is a block of its own: it binds in this block's CTE frame, as its relation
@@ -10558,11 +10567,11 @@ arrow::Result<BoundBlock> BindBlock(const sql::SelectStatement& stmt, const Cata
     // an outer reference in it may be answered (ADR 0023). A derived table and a CTE get the scope
     // of the preceding FROM items or of the declaring block instead, where a reference out is a
     // lateral one, which ADR 0022 refuses.
-    return BindBlock(block, catalog, options, ids, scope->cte_frame(), scope,
+    return BindBlock(block, catalog, options, ids, estimates, scope->cte_frame(), scope,
                      /*outer_encloses=*/true, exists_block, scope_visible);
   };
-  Binder binder(stmt, std::move(bindings), ids, options, outer, &bind_sub, outer_encloses, exists,
-                outer_visible, has_preceding_scope, &own);
+  Binder binder(stmt, std::move(bindings), ids, options, estimates, outer, &bind_sub,
+                outer_encloses, exists, outer_visible, has_preceding_scope, &own);
   ARROW_ASSIGN_OR_RAISE(LogicalPlan plan, binder.Bind());
   if (binding_visibility.has_value() && stmt.from.size() == 2 && exists != nullptr &&
       std::ranges::count_if(sub_plans, [](const LogicalPlan& sub_plan) {
@@ -10583,8 +10592,10 @@ arrow::Result<LogicalPlan> Bind(const sql::SelectStatement& stmt, const Catalog&
   const sql::SelectStatement folded = FoldDateCasts(stmt);  // the binder refers to it
   ARROW_RETURN_NOT_OK(CheckSupported(folded));
   ColumnIdSource ids;  // one per query: every block's columns are minted from it
-  ARROW_ASSIGN_OR_RAISE(BoundBlock bound, BindBlock(folded, catalog, options, ids, /*ctes=*/nullptr,
-                                                    /*outer=*/nullptr));
+  RowEstimates estimates;
+  ARROW_ASSIGN_OR_RAISE(BoundBlock bound,
+                        BindBlock(folded, catalog, options, ids, estimates, /*ctes=*/nullptr,
+                                  /*outer=*/nullptr));
   return ResolvePositions(bound.plan);  // the binder refers to columns by id (ADR 0022)
 }
 
