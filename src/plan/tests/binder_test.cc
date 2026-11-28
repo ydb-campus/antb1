@@ -1328,6 +1328,15 @@ INSTANTIATE_TEST_SUITE_P(
                   kBind, "MAX(u.i16)", "aggregate function calls cannot be nested"},
         ErrorCase{"SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < SUM(1)) FROM t", kBind, "SUM(1)",
                   "WHERE clause cannot contain aggregates!"},
+        ErrorCase{"SELECT i16 FROM t WHERE (SELECT SUM(t.i32 + 1) FROM u) > 0", kBind,
+                  "SUM(t.i32 + 1)", "WHERE clause cannot contain aggregates!"},
+        ErrorCase{"SELECT i16 FROM t WHERE EXISTS (SELECT MIN(t.i32) + 1 FROM u)", kBind,
+                  "MIN(t.i32)", "WHERE clause cannot contain aggregates!"},
+        ErrorCase{"SELECT COUNT(*) FROM t GROUP BY (SELECT MAX(t.i32) FROM u)", kBind, "MAX(t.i32)",
+                  "GROUP BY clause cannot contain aggregates!"},
+        ErrorCase{"SELECT (SELECT MAX(t.i32) FROM u) FROM t", kUnsupported, "MAX(t.i32)",
+                  "an aggregate of an enclosing query block's columns inside a subquery is not "
+                  "supported"},
         // A correlated value inside a FULL JOIN's left input remains unsupported.
         ErrorCase{"SELECT t.i16 FROM t JOIN u ON t.i16 = u.i16 AND u.i32 > (SELECT MIN(dec.i) FROM "
                   "dec WHERE dec.i = u.i32) + 1 FULL JOIN ok ON u.i16 = ok.i16",
@@ -9689,6 +9698,29 @@ TEST(BinderTest, MixedMembershipRequiresAKeyAndSafeExpressions) {
       EXPECT_TRUE(optimized.status().message().contains(reason)) << optimized.status();
     }
   }
+}
+
+TEST(BinderTest, CheckedOuterSelectMapsNeedAnEvaluationProof) {
+  constexpr std::string_view kScalar =
+      "SELECT (SELECT CAST(t.i32 AS SMALLINT) FROM u WHERE u.i32=t.i32) FROM t";
+  const auto bound = BindSql(kScalar, MakeCatalog());
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto optimized = Optimize(*bound);
+  ASSERT_FALSE(optimized.ok());
+  const auto detail = GetSqlError(optimized.status());
+  ASSERT_NE(detail, nullptr) << optimized.status();
+  EXPECT_EQ(detail->kind(), kUnsupported);
+  EXPECT_TRUE(optimized.status().message().contains("potentially failing outer-dependent"));
+
+  constexpr std::string_view kExists =
+      "SELECT t.i32 FROM t WHERE EXISTS (SELECT COUNT(*)+CAST(t.i32 AS SMALLINT) AS k "
+      "FROM u WHERE u.i32=t.i32 ORDER BY k LIMIT 1 OFFSET 1)";
+  const auto exists = BindSql(kExists, MakeCatalog());
+  ASSERT_FALSE(exists.ok());
+  const auto exists_detail = GetSqlError(exists.status());
+  ASSERT_NE(exists_detail, nullptr) << exists.status();
+  EXPECT_EQ(exists_detail->kind(), kUnsupported);
+  EXPECT_TRUE(exists.status().message().contains("potentially failing outer-dependent"));
 }
 
 TEST(BinderTest, MixedMembershipChecksTheSourceOfTheOuterFallback) {

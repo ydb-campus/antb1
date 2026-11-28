@@ -571,9 +571,11 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
   bound -- except that a `WHERE` semi join whose key reads one relation of the block runs on that relation's own branch,
   below those joins, which answers the same and carries fewer rows through them (ADR 0029's D0). Where a subquery's join
   turns out empty, the order of these joins decides which builds run and which errors are reported (divergence D35).
-  An `IN` query may have its
-  own `GROUP BY` and `HAVING`, and nothing is pulled out of it; an aggregate inside any subquery does not make the outer
-  block an aggregate query. An aggregate in a subquery's `WHERE` or `ON` is a parse error (exit code 1) unless a
+  An `IN` query may have its own `GROUP BY` and `HAVING`. An aggregate in a subquery's select list whose argument
+  reads only enclosing columns belongs to the nearest block it reads. The enclosing `WHERE`, inner `ON` and
+  `GROUP BY` reject it as a bind error (exit code 1), at the aggregate call. Outer aggregates owned by an enclosing
+  select list, `HAVING` or `ORDER BY` require SQ13 (exit code 4).
+  An aggregate in a subquery's `WHERE` or `ON` is a parse error (exit code 1) unless a
   subquery around it stands in `HAVING`, the select list or `ORDER BY`; there it belongs to the nearest block whose
   columns its argument reads (ADR 0041's decision 23). One of an enclosing block whose subquery stands in that block's
   `HAVING`, select list or `ORDER BY` is an outer aggregate, exit code 4 until ADR 0041's SQ13 answers it, as DuckDB
@@ -669,10 +671,18 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
   use `DISTINCT`, group or aggregate, and filter groups with `HAVING`; static aggregates preserve their empty-input row.
   A plain keyed set can select an expression that reads both query blocks. For example,
   `COALESCE(i.value, o.fallback)` uses the current outer row's fallback, even when several outer rows
-  share a key. The planner must prove that the mixed projection, sort items, correlation predicates and
+  share a key. A grouped or global aggregate can also select an enclosing value supplied by an equivalent inner
+  key, whether the item is that value alone or combines it with an aggregate result. A group that exists carries
+  the binding through grouping. A global aggregate supplies the enclosing value even when the aggregate reads no
+  rows. The planner must prove that a plain mixed projection, its sort items, correlation predicates and
   both inputs can be evaluated without a value error. A mixed item can use an equivalent inner equality key
-  for hash membership. Checked mixed expressions and division that can distinguish the sign of an outer
-  floating-point zero remain SQ10 (exit 4).
+  for hash membership. Checked plain mixed expressions and division that can distinguish the sign of an outer
+  floating-point zero during representative substitution are unsupported (exit code 4).
+  In a keyed scalar subquery a select item may also read an enclosing value represented by an inner key.
+  A scalar aggregate evaluates the item on the current enclosing row after restoring the empty aggregate values.
+  A plain scalar select still returns NULL for no matching row and rejects a second matching row. An unused
+  nonaggregate select item in a plain `EXISTS` is bound for name and type errors and then discarded. A potentially
+  failing outer-dependent map in a plain scalar select or a retained `EXISTS` item is unsupported.
   Items that need the outer row run after the correlation predicates, so an empty set never evaluates
   them. A potentially failing inner-only item is also evaluated after correlation for IN, and after
   any correlation residuals for NOT IN. Plain NOT IN retains DuckDB's eager evaluation of inner items.
@@ -763,9 +773,10 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
   [ADR 0041](adr/0041-subqueries-and-decorrelation.md) assigns these shapes to items of ADR 0037's phases 8 and 10.
   A subquery in an inner join's `ON` sees its block's FROM items as that `ON` does (rule 10 of
   [ADR 0022](adr/0022-joins-and-query-blocks.md)): an outer name there never resolves to a later item, as in DuckDB. An
-  outer reference is read only in a `WHERE` conjunct of the subquery's own block, an inner join's `ON` included, and
-  can reach two blocks out through the middle-block equality above. Other distant references, references in a
-  select list, `GROUP BY`, `ORDER BY`, `HAVING` or a `LEFT JOIN`'s or `FULL JOIN`'s `ON`, and references in a
+  outer reference can be read in a `WHERE` conjunct of the subquery's own block, an inner join's `ON` included, or
+  in the supported select-item forms above. A reference can reach two blocks out through the middle-block equality.
+  Other distant references, unsupported select items, references in `GROUP BY`, `ORDER BY`, `HAVING` or
+  a `LEFT JOIN`'s or `FULL JOIN`'s `ON`, and references in a
   derived table or a CTE outside the single-input projection rule above (a lateral reference) give exit code 4
   at the reference, each with its
   own message. A star in an `EXISTS` block is checked by name but not expanded (but under an uncorrelated block's
