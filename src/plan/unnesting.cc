@@ -3530,6 +3530,7 @@ LogicalNodePtr StaticGrouping(const LogicalNodePtr& node) {
 struct JoinedBinding {
   BoundColumn outer;
   BoundColumn inner;
+  bool needs_non_null = false;
 };
 
 using JoinedBindings = std::map<ColumnId, JoinedBinding>;
@@ -3550,7 +3551,6 @@ arrow::Result<LogicalNodePtr> CarryJoinedBindings(const Correlation& correlation
   }
   const auto available = OutputIds(*spine->below);
   ARROW_ASSIGN_OR_RAISE(const auto conjuncts, ConjunctsOf(correlation, *spine));
-  std::vector<Predicate> filters;
   for (const ExprPtr* conjunct : conjuncts) {
     const auto key = AsKey(**conjunct, correlation.outer);
     if (!key || key->inner_type != key->outer_type ||
@@ -3559,11 +3559,17 @@ arrow::Result<LogicalNodePtr> CarryJoinedBindings(const Correlation& correlation
     }
     JoinedBinding binding{
         .outer = {.id = key->outer.id, .name = key->outer_name, .type = key->outer_type},
-        .inner = {.id = key->inner.id, .name = key->inner_name, .type = key->inner_type}};
-    if (!bindings.try_emplace(key->outer.id, binding).second) {
+        .inner = {.id = key->inner.id, .name = key->inner_name, .type = key->inner_type},
+        .needs_non_null = !key->null_equal};
+    auto [existing, inserted] = bindings.try_emplace(key->outer.id, binding);
+    if (!inserted && existing->second.inner.id != binding.inner.id) {
       return refuse();
     }
-    if (!key->null_equal) {
+    existing->second.needs_non_null |= binding.needs_non_null;
+  }
+  std::vector<Predicate> filters;
+  for (const auto& [outer, binding] : bindings) {
+    if (binding.needs_non_null) {
       filters.push_back({.kind = Predicate::Kind::kIsNotNull, .column = binding.inner});
     }
   }
@@ -3601,18 +3607,60 @@ arrow::Result<LogicalNodePtr> CarryJoinedBindings(const Correlation& correlation
   return arm;
 }
 
+// EXISTS and membership ignore multiplicity. When only one arm supplies the projected value,
+// the other arm only has to witness a match.
+void UseJoinedExistence(JoinNode& join, JoinedBindings& left, JoinedBindings& right,
+                        std::span<const ColumnId> reads, int64_t build_side_ratio) {
+  if (join.kind != JoinKind::kInner) {
+    return;
+  }
+  const auto supplies_value = [&](const LogicalNodePtr& input) {
+    const auto ids = OutputIds(*input);
+    return std::ranges::any_of(reads, [&](ColumnId id) { return std::ranges::contains(ids, id); });
+  };
+  if (supplies_value(join.right)) {
+    if (supplies_value(join.left)) {
+      return;
+    }
+    std::swap(join.left, join.right);
+    left.swap(right);
+    for (JoinKey& key : join.keys) {
+      std::swap(key.left, key.right);
+    }
+  }
+  join.kind = JoinKind::kSemi;
+  join.estimate = EstimateRows(*join.left);
+  join.build = ChooseBuildSide(join.estimate, EstimateRows(*join.right), build_side_ratio);
+}
+
 // SQ10's two-input join rule. Equal binding tuples partition the inputs before the original ON
 // compares their rows. A FULL join can produce rows from either side, so use the surviving
 // representative on a padded row. Pass the resulting correlation to the ordinary lift rule.
 arrow::Result<LogicalNodePtr> LiftJoinedBindings(const Correlation& correlation,
-                                                 const LogicalNodePtr& input) {
-  if (std::holds_alternative<ProjectNode>(*input) || std::holds_alternative<ComputeNode>(*input)) {
+                                                 const LogicalNodePtr& input,
+                                                 std::vector<ColumnId> reads = {}) {
+  const auto* project = std::get_if<ProjectNode>(input.get());
+  const auto* compute = std::get_if<ComputeNode>(input.get());
+  if (project != nullptr || compute != nullptr) {
+    if (correlation.join.membership.has_value()) {
+      // MembershipMaps retains the projection layers. Count every value that they read.
+      if (project != nullptr) {
+        for (const BoundColumn& column : project->columns) {
+          reads.push_back(column.id);
+        }
+      } else {
+        for (const ExprPtr& expr : compute->exprs) {
+          CollectColumnIds(*expr, reads);
+        }
+      }
+    }
     const auto child = InputsOf(*input).front();
-    ARROW_ASSIGN_OR_RAISE(auto rewritten, LiftJoinedBindings(correlation, child));
+    ARROW_ASSIGN_OR_RAISE(auto rewritten, LiftJoinedBindings(correlation, child, std::move(reads)));
     return child == rewritten ? input : WithInputs(*input, {std::move(rewritten)});
   }
   if (const auto* filter = std::get_if<FilterNode>(input.get())) {
-    ARROW_ASSIGN_OR_RAISE(const auto child, LiftJoinedBindings(correlation, filter->input));
+    ARROW_ASSIGN_OR_RAISE(const auto child,
+                          LiftJoinedBindings(correlation, filter->input, std::move(reads)));
     if (child != filter->input) {
       return correlation.Refuse("with an additional filter above its two correlated join inputs");
     }
@@ -3640,6 +3688,7 @@ arrow::Result<LogicalNodePtr> LiftJoinedBindings(const Correlation& correlation,
       })) {
     return correlation.Refuse("whose two join inputs need the same plain binding keys");
   }
+  UseJoinedExistence(out, left, right, reads, correlation.build_side_ratio);
   const auto fresh = [&] {
     correlation.last_id = ColumnId{std::to_underlying(correlation.last_id) + 1};
     return correlation.last_id;

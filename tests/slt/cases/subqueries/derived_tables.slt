@@ -461,3 +461,55 @@ FULL JOIN (SELECT j.id AS v FROM edge j WHERE j.id = o.id) r ON l.v = r.v)
 ORDER BY o.id
 ----
 INTEGER
+
+# A repeated equality does not introduce another binding key.
+query I nosort
+SELECT o.id FROM edge o WHERE EXISTS
+(SELECT 1 FROM (SELECT i.id FROM edge i WHERE i.id = o.id AND i.id = o.id) a
+JOIN (SELECT j.id FROM edge j WHERE j.id = o.id) b ON a.id = b.id)
+ORDER BY o.id
+----
+INTEGER
+0
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+
+# Ordinary equality still excludes NULLs when a second predicate allows NULL-equal keys.
+query I nosort
+SELECT o.id FROM edge o WHERE NOT EXISTS
+(SELECT 1 FROM (SELECT i.id FROM edge i WHERE i.i16 IS NOT DISTINCT FROM o.i16 AND i.i16 = o.i16) a
+CROSS JOIN (SELECT j.id FROM edge j WHERE j.i16 IS NOT DISTINCT FROM o.i16) b)
+ORDER BY o.id
+----
+INTEGER
+5
+8
+
+# Membership reads only the right arm. Its nullable item and the original ON both still matter.
+query I nosort
+SELECT o.id FROM edge o WHERE o.id NOT IN
+(SELECT b.i16 FROM (SELECT i.id FROM edge i WHERE i.i32 = o.i32) a
+JOIN (SELECT j.id, j.i16 FROM edge j WHERE j.i32 = o.i32) b ON a.id = b.id)
+ORDER BY o.id
+----
+INTEGER
+0
+1
+2
+3
+4
+5
+6
+7
+9
+10
+11

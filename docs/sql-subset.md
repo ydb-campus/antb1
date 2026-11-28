@@ -742,6 +742,7 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
   Ordinary equality filters out NULL keys on its own input. The join compares the resulting binding keys
   NULL-equal in addition to its written ON. The ON can compare local columns, and the planner must prove
   the inputs and predicates safe on unbound rows. For FULL JOIN, a padded row uses the surviving input's key.
+  An inner join can use a semi join when the predicate needs values from just one input.
   The inner plan must be safe to evaluate for middle rows whose key no outer row binds. A checked
   expression that could fail on such a row gives exit code 4. This check also covers the rewritten
   membership set, including its filters and eager projections, and sibling predicates over middle and inner rows.

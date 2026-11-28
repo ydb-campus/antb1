@@ -9514,6 +9514,47 @@ TEST(BinderTest, TwoCorrelatedJoinInputsKeepHiddenBindingKeys) {
   }
 }
 
+TEST(BinderTest, TwoCorrelatedJoinInputsUseExistenceForTheUnselectedArm) {
+  const Catalog catalog = MakeCatalog();
+  for (const std::string_view item : {"a.i16", "b.i16"}) {
+    const std::string sql = std::format(
+        "SELECT t.i32 FROM t WHERE t.i16 NOT IN "
+        "(SELECT {} FROM (SELECT u.i16 FROM u WHERE u.i32=t.i32) a JOIN "
+        "(SELECT u.i16 FROM u WHERE u.i32=t.i32) b ON a.i16=b.i16)",
+        item);
+    SCOPED_TRACE(sql);
+    const auto bound = BindSql(sql, catalog);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto optimized = Optimize(*bound);
+    ASSERT_TRUE(optimized.ok()) << optimized.status();
+    EXPECT_EQ(PositionMismatch(*optimized), std::nullopt);
+    const std::string explain = Explain(*optimized);
+    EXPECT_TRUE(explain.contains("Join SEMI")) << explain;
+    EXPECT_FALSE(explain.contains("Join INNER")) << explain;
+  }
+}
+
+TEST(BinderTest, TwoCorrelatedJoinInputsCanBuildExistenceOnTheSmallerArm) {
+  const auto schema = arrow::schema({arrow::field("k", arrow::int64())});
+  Catalog catalog;
+  ASSERT_TRUE(catalog.Register("small", std::make_shared<FakeTable>(schema, 12)).ok());
+  ASSERT_TRUE(catalog.Register("large", std::make_shared<FakeTable>(schema, 7'488)).ok());
+  const auto bound = BindSql(
+      "SELECT g.k FROM small g WHERE g.k IN "
+      "(SELECT a.k FROM (SELECT i.k FROM small i WHERE i.k=g.k) a "
+      "CROSS JOIN (SELECT j.k FROM large j WHERE j.k=g.k) b)",
+      catalog);
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto optimized = Optimize(*bound, {.build_side_ratio = 100});
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+  const auto joins = JoinsOf(*optimized->root);
+  const auto inner = std::ranges::find_if(joins, [](const JoinNode* join) {
+    return join->kind == JoinKind::kSemi && join->keys.size() == 1;
+  });
+  ASSERT_NE(inner, joins.end()) << Explain(*optimized);
+  EXPECT_EQ((*inner)->build, BuildSide::kLeft) << Explain(*optimized);
+}
+
 TEST(BinderTest, TwoCorrelatedJoinInputsRequireTheSameRepresentableBinding) {
   const Catalog catalog = MakeCatalog();
   for (const std::string_view key : {"t.i32", "t.i64"}) {

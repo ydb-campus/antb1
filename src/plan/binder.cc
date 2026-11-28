@@ -3182,11 +3182,11 @@ class Binder {
          const BindOptions& options, const Scope* outer = nullptr,
          const BindBlockFn* bind_block = nullptr, bool outer_encloses = false,
          const SubqueryContext* exists = nullptr, Visibility outer_visible = {},
-         const Scope* preceding_scope = nullptr)
+         bool has_preceding_scope = false)
       : stmt_(stmt),
         scope_(std::move(bindings), outer, outer_visible),
         outer_encloses_(outer_encloses),
-        preceding_scope_(preceding_scope),
+        has_preceding_scope_(has_preceding_scope),
         membership_(exists != nullptr && exists->membership ? exists : nullptr),
         exists_(exists != nullptr && !exists->membership ? exists : nullptr),
         ids_(ids),
@@ -4299,7 +4299,7 @@ class Binder {
     // An outer reference. ADR 0023 answers one only in a WHERE conjunct of its own block (an inner
     // join's ON counts as WHERE, rule 10). SQ10 can express a more distant equality key
     // through the enclosing block if that block requires the same value.
-    if (!outer_encloses_ || outer->scope == preceding_scope_) {
+    if (!outer_encloses_ || (has_preceding_scope_ && outer->distance == 1)) {
       // A derived table or a CTE: the name is in a sibling or declaring scope, so this is a
       // lateral reference, which ADR 0022 refuses and no PR of ADR 0023 answers.
       return Scope::CorrelationError(ref, Scope::Refusal::kLateral);
@@ -4310,7 +4310,7 @@ class Binder {
     if (!WhereClause(clause_) && !membership_item) {
       return Scope::CorrelationError(ref, Scope::Refusal::kClause);
     }
-    const std::size_t enclosing_distance = preceding_scope_ == nullptr ? 1 : 2;
+    const std::size_t enclosing_distance = has_preceding_scope_ ? 2 : 1;
     if (outer->distance > enclosing_distance) {
       if (outer->distance == 2 && exists_ != nullptr && exists_->middle != nullptr &&
           middle_key_ref_ == ref.span) {
@@ -4417,8 +4417,8 @@ class Binder {
   // subquery expression's block has. A derived table's and a CTE's enclosing scope is a sibling or
   // declaring one, so a name found there is a lateral reference and exits 4 (ADR 0022).
   bool outer_encloses_ = false;
-  const Scope* preceding_scope_ = nullptr;  // sibling FROM items remain a lateral scope
-  bool in_correlated_ = false;              // a correlated conjunct is binding: see InputColumn
+  bool has_preceding_scope_ = false;  // sibling FROM items remain a lateral scope
+  bool in_correlated_ = false;        // a correlated conjunct is binding: see InputColumn
   bool outer_membership_conjunct_ = false;
   const SubqueryContext* membership_ = nullptr;
   // The EXISTS conjunct this block is bound for, if any. ADR 0023's Path 1 and ADR 0041's
@@ -9847,7 +9847,7 @@ arrow::Result<BoundBlock> BindBlock(const sql::SelectStatement& stmt, const Cata
                                     bool outer_encloses = false,
                                     const SubqueryContext* exists = nullptr,
                                     Visibility outer_visible = {},
-                                    const Scope* preceding_scope = nullptr);
+                                    bool has_preceding_scope = false);
 BoundBlock BoundBlockOf(LogicalPlan plan);
 
 // Rule 7: the binding's column names. The alias list renames the leading columns, each losing its
@@ -9971,14 +9971,15 @@ arrow::Result<Binding> BindFromItem(const sql::FromItem& item, const Catalog& ca
   // lateral join. Keep it in the lookup chain so the binder can distinguish those two cases.
   const bool checks_siblings = carries_binding && cte == nullptr && !siblings.empty();
   const Scope preceding(siblings, outer, checks_siblings ? enclosing_visibility : Visibility{});
-  const Scope* parent = carries_binding && !checks_siblings
-                            ? outer
-                            : (cte == nullptr ? &preceding : ctes.ScopeOf(cte));
+  const Scope* parent = outer;
+  if (!carries_binding || checks_siblings) {
+    parent = cte == nullptr ? &preceding : ctes.ScopeOf(cte);
+  }
   ARROW_ASSIGN_OR_RAISE(
       BoundBlock bound,
       BindBlock(block, catalog, options, ids, frame, parent, carries_binding, nullptr,
                 carries_binding && !checks_siblings ? enclosing_visibility : Visibility{},
-                checks_siblings ? &preceding : nullptr));
+                checks_siblings));
   std::vector<BindingColumn> columns = std::move(bound.columns);
   // A column alias list after a CTE name is rejected by the parser (rule 7), so a CTE's list is
   // always the one written where it was declared.
@@ -10381,7 +10382,7 @@ arrow::Result<BoundBlock> BindBlock(const sql::SelectStatement& stmt, const Cata
                                     const BindOptions& options, ColumnIdSource& ids,
                                     const CteFrame* ctes, const Scope* outer, bool outer_encloses,
                                     const SubqueryContext* exists, Visibility outer_visible,
-                                    const Scope* preceding_scope) {
+                                    bool has_preceding_scope) {
   static_assert(sql::kSelectStatementFields == 21, "revisit this walk");
   // The frames of this block: one per CTE holding the CTEs before it, then the block's own.
   std::deque<CteFrame> frames;
@@ -10444,7 +10445,7 @@ arrow::Result<BoundBlock> BindBlock(const sql::SelectStatement& stmt, const Cata
                      exists_block, scope_visible);
   };
   Binder binder(stmt, std::move(bindings), ids, options, outer, &bind_sub, outer_encloses, exists,
-                outer_visible, preceding_scope);
+                outer_visible, has_preceding_scope);
   ARROW_ASSIGN_OR_RAISE(LogicalPlan plan, binder.Bind());
   if (binding_visibility.has_value() && stmt.from.size() == 2 && exists != nullptr &&
       std::ranges::count_if(sub_plans, [](const LogicalPlan& sub_plan) {
