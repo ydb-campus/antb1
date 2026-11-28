@@ -178,12 +178,9 @@ PairDivisors DivisorsOf(std::size_t n, std::span<const JoinEdge> edges, const Re
   return out;
 }
 
-// Dynamic programming over connected subsets (DPccp, Moerkotte and Neumann 2006), minimising the
-// rows the joins carry: cost(S) = cost(S1) + cost(S2) + rows(S) + min(rows(S1), rows(S2)) over the
-// splits of S, the last term the side a hash join holds (Consider), and 0 for a single relation,
-// whose scan happens in any order. It charges the smaller input as the held side, whichever side
-// rule 5 then builds from its own estimate, and ignores the scan, which every order pays alike
-// (ADR 0026's C5).
+// Dynamic programming over connected subsets (DPccp, Moerkotte and Neumann 2006).
+// Without residual costing data, charge for the output rows and the smaller hash input
+// (ADR 0026's C5). Otherwise charge for live payload and account for eligible comparisons.
 //
 // Edges are read as pairs of relation masks rather than pairs of indices. Every edge the binder
 // can build today has one relation on each side, so the masks are singletons -- but it makes
@@ -193,8 +190,9 @@ class Searcher {
  public:
   using Mask = std::uint32_t;
 
-  Searcher(std::span<const JoinRelation> relations, std::span<const JoinEdge> edges)
-      : relations_(relations), edges_(edges), n_(relations.size()) {
+  Searcher(std::span<const JoinRelation> relations, std::span<const JoinEdge> edges,
+           JoinCostInputs cost_inputs)
+      : relations_(relations), edges_(edges), cost_inputs_(cost_inputs), n_(relations.size()) {
     ANTB1_CHECK(n_ >= 2);
     ANTB1_CHECK(n_ <= kSearchRelations);
     adjacent_.assign(n_, 0);
@@ -205,6 +203,9 @@ class Searcher {
       adjacent_[edge.b] |= Mask{1} << edge.a;
     }
     rows_.assign(std::size_t{1} << n_, -1);
+    if (!cost_inputs_.comparisons.empty()) {
+      costs_.resize(rows_.size());
+    }
     memo_.assign(std::size_t{1} << n_, Entry{});
   }
 
@@ -293,7 +294,12 @@ class Searcher {
     return Emitted{.operand = JoinOperand{.step = true, .index = steps.size() - 1}, .rows = rows};
   }
 
-  // Memoised: one subset's rows are read once per split that reaches it.
+  struct SubsetCost {
+    int64_t width = 8;  // row bookkeeping even for a join with no live output column
+    std::ptrdiff_t comparisons_ready = 0;
+  };
+
+  // The cost inputs depend only on the subset, so compute them on the same walk as the rows.
   int64_t Rows(Mask s) {
     if (rows_[s] < 0) {
       RelationSet set;
@@ -303,8 +309,51 @@ class Searcher {
         }
       }
       rows_[s] = SubsetRows(relations_, edges_, set);
+      if (!costs_.empty()) {
+        costs_[s] = CostOfSubset(set);
+      }
     }
     return rows_[s];
+  }
+
+  [[nodiscard]] SubsetCost CostOfSubset(const RelationSet& set) const {
+    const auto ready = [&set](const RelationSet& use) { return (set & use) == use; };
+    SubsetCost cost;
+    cost.comparisons_ready = std::ranges::count_if(cost_inputs_.comparisons, ready);
+    for (const JoinCostColumn& column : cost_inputs_.columns) {
+      if (set.test(column.relation) &&
+          (column.needed_above || !std::ranges::all_of(column.uses, ready))) {
+        cost.width += column.bytes;
+      }
+    }
+    return cost;
+  }
+
+  // Take a single 50% discount even if several comparisons are ready: their selectivities may
+  // be correlated. Leave the estimates stored on executable join steps independent of this guess.
+  static int64_t Discount(int64_t rows, bool comparison_ready) {
+    return comparison_ready ? rows / 2 + rows % 2 : rows;
+  }
+
+  Int128 PayloadCost(Mask left, Mask right) {
+    const Mask joined = left | right;
+    const int64_t output_rows = Rows(joined);
+    const int64_t left_rows = Rows(left);
+    const int64_t right_rows = Rows(right);
+    const auto& a = costs_[left];
+    const auto& b = costs_[right];
+    const auto& s = costs_[joined];
+    const auto comparisons_below = a.comparisons_ready + b.comparisons_ready;
+    const int64_t candidates = Discount(output_rows, comparisons_below > 0);
+    const int64_t survivors = Discount(output_rows, s.comparisons_ready > 0);
+    const Int128 left_bytes = Int128{Discount(left_rows, a.comparisons_ready > 0)} * a.width;
+    const Int128 right_bytes = Int128{Discount(right_rows, b.comparisons_ready > 0)} * b.width;
+    // The hash table holds the smaller input by row count in this cost model. The executor
+    // assembles the candidate inputs before applying a residual, so include that gather.
+    const Int128 build = left_rows < right_rows ? left_bytes : right_bytes;
+    const bool comparison_here = s.comparisons_ready > comparisons_below;
+    const Int128 gather = comparison_here ? Int128{candidates} * (a.width + b.width) : 0;
+    return build + gather + Int128{survivors} * s.width;
   }
 
  private:
@@ -392,7 +441,9 @@ class Searcher {
     // one side into a table and streams the other past it, so a plan that carries few rows but
     // builds a huge side is not cheap. Counting only the output is the textbook C_out, and it
     // chose exactly such a plan for Q09 -- 79% slower than the greedy one (ADR 0026's C5).
-    const Int128 cost = Int128{left.cost} + right.cost + Rows(s) + std::min(Rows(s1), Rows(s2));
+    const Int128 step =
+        costs_.empty() ? Int128{Rows(s)} + std::min(Rows(s1), Rows(s2)) : PayloadCost(s1, s2);
+    const Int128 cost = Int128{left.cost} + right.cost + step;
     const int64_t total = Saturated(cost);
     Entry& out = memo_[s];
     if (out.cost >= 0 && out.cost <= total) {
@@ -410,10 +461,12 @@ class Searcher {
 
   std::span<const JoinRelation> relations_;
   std::span<const JoinEdge> edges_;
+  JoinCostInputs cost_inputs_;
   std::size_t n_;
   std::vector<Mask> adjacent_;
   std::vector<Ends> ends_;
   std::vector<int64_t> rows_;
+  std::vector<SubsetCost> costs_;
   std::vector<Entry> memo_;
   std::vector<std::pair<Mask, Mask>> pairs_;
 };
@@ -422,20 +475,21 @@ class Searcher {
 class Orderer {
  public:
   Orderer(std::span<const JoinRelation> relations, std::span<const JoinEdge> edges,
-          int64_t build_side_ratio, JoinOrderSearch search)
+          int64_t build_side_ratio, JoinOrderSearch search, JoinCostInputs cost_inputs)
       : relations_(relations),
         edges_(edges),
         edges_of_(EdgesOf(relations.size(), edges)),
         joined_(relations.size(), false),
         ratio_(build_side_ratio),
-        search_(search) {
+        search_(search),
+        cost_inputs_(cost_inputs) {
     ANTB1_CHECK(build_side_ratio >= 100);
   }
 
   std::vector<JoinStep> Order() {
     if (search_ == JoinOrderSearch::kCost && relations_.size() >= 2 &&
         relations_.size() <= kSearchRelations) {
-      Searcher searcher(relations_, edges_);
+      Searcher searcher(relations_, edges_, cost_inputs_);
       if (searcher.Solve()) {
         std::vector<JoinStep> steps;
         searcher.Emit(searcher.All(), ratio_, steps);
@@ -547,6 +601,7 @@ class Orderer {
   std::vector<bool> joined_;
   int64_t ratio_;  // hundredths of a factor, at least 100
   JoinOrderSearch search_;
+  JoinCostInputs cost_inputs_;
 };
 
 std::optional<int64_t> GroupedRows(const GroupAggregateNode& node, std::optional<int64_t> rows,
@@ -798,10 +853,10 @@ void InferJoinEdges(std::vector<JoinEdge>& edges) {
 
 std::vector<JoinStep> OrderJoins(std::span<const JoinRelation> relations,
                                  std::span<const JoinEdge> edges, int64_t build_side_ratio,
-                                 JoinOrderSearch search) {
+                                 JoinOrderSearch search, JoinCostInputs cost_inputs) {
   const auto connected_order = [&](std::span<const JoinRelation> part,
-                                   std::span<const JoinEdge> keys) {
-    auto steps = Orderer(part, keys, build_side_ratio, search).Order();
+                                   std::span<const JoinEdge> keys, JoinCostInputs cost) {
+    auto steps = Orderer(part, keys, build_side_ratio, search, cost).Order();
     // Walk the chosen tree in dependency order. Retain a written or inferred predicate exactly
     // when the inputs and the keys already retained do not yet establish it.
     IndependentKeys enforced;
@@ -812,7 +867,7 @@ std::vector<JoinStep> OrderJoins(std::span<const JoinRelation> relations,
   };
   const std::size_t n = relations.size();
   if (n < 2 || !FirstUnconnected(n, edges).has_value()) {
-    return connected_order(relations, edges);
+    return connected_order(relations, edges, cost_inputs);
   }
   // A cross product (ADR 0040): the parts the edges connect, each ordered on its own exactly as a
   // connected block is, then crossed -- never inside a part, where the keys' estimates could not
@@ -880,7 +935,7 @@ std::vector<JoinStep> OrderJoins(std::span<const JoinRelation> relations,
       }
     }
     const std::size_t offset = steps.size();
-    for (JoinStep step : connected_order(part_relations, part_edges)) {
+    for (JoinStep step : connected_order(part_relations, part_edges, {})) {
       for (JoinOperand* operand : {&step.left, &step.right}) {
         operand->index = operand->step ? offset + operand->index : members[operand->index];
       }

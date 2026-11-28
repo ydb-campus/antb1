@@ -22,6 +22,7 @@
 #include <vector>
 
 #include <arrow/result.h>
+#include <arrow/type.h>
 
 #include "antb1/common/check.h"
 #include "antb1/common/int128.h"
@@ -4109,6 +4110,8 @@ class Binder {
   // the ones that join as one row, and OrderJoins then picks the order of the others.
   arrow::Status OrderRelations();
   arrow::Status OrderBlock(std::size_t b);
+  struct JoinBlock;
+  [[nodiscard]] std::vector<JoinStep> OrderConnectedBlock(const JoinBlock& block) const;
   // Whether the relation at index `i` of block `b` can stand in a cross product: one no key, no
   // residual and no condition reads, of exactly one row, which a one-row join then appends.
   [[nodiscard]] bool JoinsAsOneRow(std::size_t b, std::size_t i) const;
@@ -7405,7 +7408,10 @@ arrow::Status Binder::BindWhere() {
   for (const sql::Expr& element : stmt_.where) {
     ARROW_RETURN_NOT_OK(BindElement(element, where_siblings));
   }
-  return OrderRelations();
+  for (JoinBlock& block : blocks_) {
+    InferJoinEdges(block.edges);
+  }
+  return arrow::Status::OK();
 }
 
 Binder::BoundValue* Binder::FindValue(const sql::SubqueryExpr& s, bool group,
@@ -8056,6 +8062,99 @@ bool Binder::JoinsAsOneRow(std::size_t b, std::size_t i) const {
   return ExactlyOneRow(*scope_.bindings()[r].Node());
 }
 
+std::vector<JoinStep> Binder::OrderConnectedBlock(const JoinBlock& block) const {
+  const auto order = [&](JoinCostInputs inputs = {}) {
+    return OrderJoins(block.stats, block.edges, options_.build_side_ratio, options_.join_order,
+                      inputs);
+  };
+  // Begin with flat projection blocks, where every output dependency is available here.
+  if (options_.join_order != JoinOrderSearch::kCost || block.relations.size() < 3 ||
+      block.relations.size() > kSearchRelations || block.residuals.empty() ||
+      shape_ != Shape::kProjection || !units_.empty() || !block.slot.empty() ||
+      !row_tail_.empty() || !windows_.empty() || !correlated_filter_.empty()) {
+    return order();
+  }
+
+  std::vector<RelationSet> comparisons;
+  for (const Residual& residual : block.residuals) {
+    const auto* test = std::get_if<PredicateExpr>(&residual.expr->node);
+    if (test != nullptr && test->predicate.kind == Predicate::Kind::kCompareColumns &&
+        test->predicate.op != CompareOp::kEq && test->predicate.op != CompareOp::kNe) {
+      RelationSet relations;
+      for (const std::size_t r : residual.relations) {
+        relations.set(r);
+      }
+      comparisons.push_back(relations);
+    }
+  }
+  if (comparisons.empty()) {
+    return order();
+  }
+
+  std::vector<JoinCostColumn> columns;
+  std::unordered_map<ColumnId, std::size_t> positions;
+  const auto remember = [&](ColumnId id, std::size_t relation,
+                            LogicalType type) -> JoinCostColumn& {
+    const auto [entry, inserted] = positions.try_emplace(id, columns.size());
+    if (inserted) {
+      // Use a fixed 32-byte budgeting weight for VARCHAR payload without length statistics.
+      const int64_t bits = ToArrow(type)->bit_width();
+      columns.push_back({.relation = relation, .bytes = bits > 0 ? (bits + 7) / 8 : 32});
+    }
+    return columns[entry->second];
+  };
+  const auto bound_column = [&](ColumnId id) -> JoinCostColumn* {
+    const auto location = scope_.Find(id);
+    if (!location.has_value()) {
+      return nullptr;  // a value computed above the joins
+    }
+    const BindingColumn& column = scope_.bindings()[location->binding].columns()[location->column];
+    // Without outer units, the join block follows the binding order.
+    return column.type ? &remember(id, location->binding, *column.type) : nullptr;
+  };
+  const auto live_above = [&](ColumnId id) {
+    if (JoinCostColumn* column = bound_column(id)) {
+      column->needed_above = true;
+    }
+  };
+  for (const BoundColumn& column : select_.columns) {
+    live_above(column.id);
+  }
+  for (const SortKey& key : sort_keys_) {
+    live_above(key.column.id);
+  }
+  std::vector<ColumnId> reads;
+  for (const auto* layer : {&input_exprs_, &post_exprs_}) {
+    for (const ExprPtr& expr : *layer) {
+      CollectColumnIds(*expr, reads);
+    }
+  }
+  for (const ColumnId id : reads) {
+    live_above(id);
+  }
+
+  for (const JoinEdge& edge : block.edges) {
+    RelationSet use;
+    use.set(edge.a).set(edge.b);
+    remember(edge.a_key, edge.a, block.key_columns.at(edge.a_key).type).uses.push_back(use);
+    remember(edge.b_key, edge.b, block.key_columns.at(edge.b_key).type).uses.push_back(use);
+  }
+  for (const Residual& residual : block.residuals) {
+    RelationSet use;
+    for (const std::size_t r : residual.relations) {
+      use.set(r);
+    }
+    reads.clear();
+    CollectColumnIds(*residual.expr, reads);
+    for (const ColumnId id : reads) {
+      if (JoinCostColumn* column = bound_column(id)) {
+        column->uses.push_back(use);
+      }
+    }
+  }
+  return order({.comparisons = comparisons, .columns = columns});
+}
+
 arrow::Status Binder::OrderBlock(std::size_t b) {
   // Every unit's own inputs first: its estimate stands in for the unit's rows in this block.
   for (const std::size_t r : blocks_[b].relations) {
@@ -8065,7 +8164,6 @@ arrow::Status Binder::OrderBlock(std::size_t b) {
     }
   }
   JoinBlock& block = blocks_[b];
-  InferJoinEdges(block.edges);
   block.stats.clear();
   block.stats.reserve(block.relations.size());
   for (const std::size_t r : block.relations) {
@@ -8074,8 +8172,7 @@ arrow::Status Binder::OrderBlock(std::size_t b) {
   block.root = 0;
   block.one_row.clear();
   if (!FirstUnconnected(block.stats.size(), block.edges).has_value()) {
-    block.steps =
-        OrderJoins(block.stats, block.edges, options_.build_side_ratio, options_.join_order);
+    block.steps = OrderConnectedBlock(block);
     return arrow::Status::OK();
   }
   // A cross product (ADR 0040). A relation no key connects that joins as one row (JoinsAsOneRow)
@@ -8956,6 +9053,7 @@ arrow::Result<LogicalPlan> Binder::Bind() {
   ARROW_RETURN_NOT_OK(expressions);
   ARROW_RETURN_NOT_OK(BindHaving());
   ARROW_RETURN_NOT_OK(BindOrderBy());
+  ARROW_RETURN_NOT_OK(OrderRelations());
   return Assemble();
 }
 
