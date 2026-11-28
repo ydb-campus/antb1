@@ -1063,3 +1063,52 @@ INTEGER
 0
 1
 2
+
+# The global set has a NULL item for empty and NULL-only bindings.
+query I nosort
+SELECT o.id FROM edge o WHERE o.id IN (SELECT CAST(o.i16 AS BIGINT) + SUM(i.i16) FROM edge i WHERE i.i16 IS NOT DISTINCT FROM o.i16 AND i.id < 6) ORDER BY 1
+----
+INTEGER
+
+query I nosort
+SELECT o.id FROM edge o WHERE o.id NOT IN (SELECT DISTINCT CAST(COALESCE(o.i16, 0) AS INTEGER) + MAX(i.i16) FROM edge i WHERE i.i16 IS NOT DISTINCT FROM o.i16 AND i.id < 6) ORDER BY 1
+----
+INTEGER
+0
+1
+2
+3
+4
+
+# Grouped MIN has an empty set for absent bindings and a NULL item for a NULL-only group.
+query I nosort
+SELECT o.id FROM edge o WHERE o.id NOT IN (SELECT CAST(COALESCE(o.i16, 0) AS INTEGER) + MIN(i.i16) FROM edge i WHERE i.i16 IS NOT DISTINCT FROM o.i16 AND i.id < 6 GROUP BY i.i16) ORDER BY 1
+----
+INTEGER
+0
+1
+2
+3
+4
+6
+7
+9
+10
+11
+
+# The grouping-set copies preserve the enclosing key when a written key is padded.
+query I nosort
+SELECT o.id FROM edge o WHERE o.id IN (SELECT o.id AS k FROM edge i WHERE i.id = o.id GROUP BY GROUPING SETS ((i.id), (i.i32)) HAVING k > 0) ORDER BY 1
+----
+INTEGER
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11

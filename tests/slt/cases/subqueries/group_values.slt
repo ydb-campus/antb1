@@ -3355,7 +3355,7 @@ SELECT ct_id FROM cities c WHERE EXISTS (SELECT 1 + MAX(c.ct_id) FROM zones)
 statement error WHERE clause cannot contain aggregates
 SELECT ct_id FROM cities c WHERE ct_id IN (SELECT COUNT(DISTINCT ct_id) FROM zones)
 
-statement error (WHERE|JOIN) clause cannot contain aggregates
+statement error WHERE clause cannot contain aggregates
 SELECT c.ct_id FROM cities c JOIN riders r ON r.rd_city = c.ct_id AND (SELECT MIN(c.ct_id) FROM zones) > 0
 
 statement error GROUP BY clause cannot contain aggregates
@@ -3460,3 +3460,51 @@ SMALLINT
 
 statement error cannot be referenced before it is defined
 SELECT (SELECT MAX(id) AS id FROM fleet) FROM edge o
+
+# Nested subqueries in an outer aggregate argument see the aggregate's owner.
+statement error WHERE clause cannot contain aggregates
+SELECT o.id FROM edge o WHERE EXISTS (SELECT MAX(o.id + (SELECT COUNT(*) FROM edge j WHERE j.id = o.id)) FROM edge i)
+
+statement error (Referenced table "i" not found|no FROM item is named 'i')
+SELECT o.id FROM edge o WHERE EXISTS (SELECT MAX(o.id + (SELECT COUNT(*) FROM edge j WHERE j.id = i.id)) FROM edge i)
+
+statement error WHERE clause cannot contain aggregates
+SELECT o.id FROM edge o WHERE EXISTS (SELECT MAX(o.id + (SELECT (SELECT COUNT(*) FROM edge z WHERE z.id = o.id) FROM edge j)) FROM edge i)
+
+statement error WHERE clause cannot contain aggregates
+SELECT o.id FROM edge o WHERE EXISTS (SELECT MAX(o.id + (SELECT COUNT(*) FROM edge j GROUP BY o.id)) FROM edge i)
+
+statement error WHERE clause cannot contain aggregates
+SELECT o.id FROM edge o WHERE EXISTS (SELECT MAX(o.id + (SELECT MAX(o.id) FROM edge j)) FROM edge i)
+
+# The inner WITH cannot shadow the outer WITH in the lifted argument.
+statement error WHERE clause cannot contain aggregates
+WITH c AS (SELECT fl_row AS n FROM fleet) SELECT o.id FROM edge o WHERE EXISTS (WITH c AS (SELECT id AS m FROM edge) SELECT MAX(o.id + (SELECT MAX(n) FROM c)) FROM edge i)
+
+statement error (Referenced column "m" not found|column 'm' does not exist)
+WITH c AS (SELECT fl_row AS n FROM fleet) SELECT o.id FROM edge o WHERE EXISTS (WITH c AS (SELECT id AS m FROM edge) SELECT MAX(o.id + (SELECT MAX(m) FROM c)) FROM edge i)
+
+# The scalar counts rows or groups even when they all return the same outer value.
+statement error More than one row returned by a subquery used as an expression
+SELECT o.id, (SELECT o.i16 FROM edge i WHERE i.i16 IS NOT DISTINCT FROM o.i16) FROM edge o WHERE o.i16 IS NULL ORDER BY 1
+
+statement error More than one row returned by a subquery used as an expression
+SELECT o.id, (SELECT o.i16 FROM edge i WHERE i.i16 IS NOT DISTINCT FROM o.i16 GROUP BY i.id) FROM edge o WHERE o.i16 IS NULL ORDER BY 1
+
+# AVG supplies NULL both for an empty binding and for a group with only NULL values.
+query IR nosort
+SELECT o.id, (SELECT COALESCE(o.i16, 0) + AVG(i.i16) FROM edge i WHERE i.i16 IS NOT DISTINCT FROM o.i16 AND i.id < 6) FROM edge o ORDER BY o.id
+----
+INTEGER	DOUBLE
+0	-65536
+1	65534
+2	0
+3	-2
+4	2
+5	NULL
+6	NULL
+7	NULL
+8	NULL
+9	NULL
+10	NULL
+11	NULL
