@@ -3243,6 +3243,7 @@ class Builder {
     // General outer predicates and join residuals may contain checked expressions.
     const bool mixed_item = membership && plain_outer_scan && bounded_membership &&
                             allowed_.Has(Feature::kMixedMembershipItem) && item_bucket < 25;
+    const bool outer_item = keyless_membership && item_rng.Percent(50);
     if (grouped_item) {
       used_.Add(Feature::kGroupedMembershipItem);
       OuterColumn(c);
@@ -3254,7 +3255,7 @@ class Builder {
       Symbol(",");
       OuterValue(c, *probe);
       Symbol(")");
-    } else if (keyless_membership && item_rng.Percent(50)) {
+    } else if (outer_item) {
       OuterValue(c, *probe);
     } else if (membership) {
       InnerColumn(c, *item);
@@ -3268,7 +3269,24 @@ class Builder {
     if (keyless_membership) {
       used_.Add(Feature::kKeylessMembership);
       used_.Add(Feature::kCompareColumns);
+      // The remainder always fits SMALLINT. The checked cast makes plain-item IN evaluate
+      // the correlation on candidate pairs instead of skipping unequal membership items.
+      const bool checked = !negated && !outer_item && c.inner_key->kind == ValueKind::kInteger &&
+                           allowed_.Contains({Feature::kArithmetic, Feature::kIntegerLiteral}) &&
+                           item_rng.Percent(50);
+      if (checked) {
+        used_.Add({Feature::kArithmetic, Feature::kIntegerLiteral});
+        Keyword("CAST");
+        Symbol("(");
+      }
       InnerColumn(c, *c.inner_key);
+      if (checked) {
+        Symbol("%");
+        ValueNumber(16);
+        Keyword("AS");
+        Keyword("SMALLINT");
+        Symbol(")");
+      }
       Symbol("<");
       OuterColumn(c);
       Symbol(")");

@@ -676,9 +676,12 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
   A safe outer-only correlation can reuse an independent `NOT IN` lookup when the join already builds on the
   right and enough varying probes are expected. A FALSE or NULL correlation uses the empty-set result, so it
   keeps the outer row.
-  Newly supported keyless pair plans require a safe set input and a safe unused `ORDER BY` expression.
-  Checked selected items in the current block still run after correlation. Expressions that can distinguish
-  the sign of a correlated floating-point zero remain unsupported where DuckDB can merge those bindings.
+  Keyless `NOT IN` and keyless `IN` with a selected item evaluated on candidate pairs require a safe set input
+  and a safe unused `ORDER BY` expression. These forms reject expressions that can distinguish the sign of
+  a correlated floating-point zero where DuckDB can merge those bindings. For `IN` with a materialized item,
+  checked derived expressions, unused sort expressions and signed-zero-sensitive predicates can still differ
+  from DuckDB.
+  Checked selected items in the current block run after correlation.
   A plain set can select an expression that reads both query blocks. For example,
   `COALESCE(i.value, o.fallback)` uses the current outer row's fallback, even when several outer rows
   share a key. A grouped or global aggregate can also select an enclosing value supplied by an equivalent inner

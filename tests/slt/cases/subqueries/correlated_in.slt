@@ -1239,3 +1239,34 @@ SELECT COUNT(*) FROM promos o WHERE o.pm_id NOT IN
 ----
 BIGINT
 0
+
+# A constant integer offset preserves distinct probes for an independent lookup.
+query I
+SELECT COUNT(*) FROM fleet o WHERE o.fl_row < 64 AND o.fl_row + 100000 NOT IN
+  (SELECT i.fl_row FROM fleet i WHERE o.fl_row % 2 = 0)
+----
+BIGINT
+64
+
+query I
+SELECT COUNT(*) FROM fleet o WHERE o.fl_row < 64 AND o.fl_row - 100000 NOT IN
+  (SELECT i.fl_row FROM fleet i WHERE o.fl_row % 2 = 0)
+----
+BIGINT
+64
+
+# An exact widening of a nullable key keeps three-valued membership.
+query I
+SELECT COUNT(*) FROM riders o WHERE CAST(o.rd_city AS BIGINT) NOT IN
+  (SELECT i.rd_id FROM riders i WHERE o.rd_row % 2 = 0)
+----
+BIGINT
+120
+
+# A string filter does not supply an exact range for estimating probe rows.
+query I
+SELECT COUNT(*) FROM riders o WHERE o.rd_tier = 'basic' AND o.rd_city NOT IN
+  (SELECT i.rd_city FROM riders i WHERE o.rd_row % 2 = 0)
+----
+BIGINT
+40

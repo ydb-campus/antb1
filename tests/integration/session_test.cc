@@ -102,6 +102,31 @@ TEST(Session, EmptyProbeSkipsNestedKeylessMembershipBuild) {
   EXPECT_EQ(*count, 0);
 }
 
+TEST(Session, KeylessMembershipRefusesAnUnsafeSetAfterNestedUnnesting) {
+  auto session = NewSession();
+  ASSERT_NE(session, nullptr);
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  for (const auto& [op, item] :
+       {std::pair{"NOT IN", "i.fl_row"}, std::pair{"IN", "i.fl_row + 0"}}) {
+    SCOPED_TRACE(op);
+    const auto sql = std::format(
+        "SELECT COUNT(*) FROM fleet o WHERE o.fl_row {} "
+        "(SELECT {} FROM fleet i WHERE i.fl_row < o.fl_row "
+        "AND CAST(i.fl_model * 10000 AS SMALLINT) > 0 "
+        "AND EXISTS (SELECT 1 FROM fleet f WHERE f.fl_row = i.fl_row))",
+        op, item);
+    const auto result = session->Execute(sql);
+    ASSERT_FALSE(result.ok());
+    const auto detail = plan::GetSqlError(result.status());
+    ASSERT_NE(detail, nullptr) << result.status();
+    EXPECT_EQ(detail->kind(), plan::SqlErrorDetail::Kind::kUnsupported);
+    const auto span = detail->span();
+    EXPECT_EQ(sql.substr(span.offset, span.length), op);
+    EXPECT_TRUE(result.status().message().contains("potentially failing set input"))
+        << result.status();
+  }
+}
+
 TEST(Session, SelectiveAndConstantMembershipProbesFitTheMemoryBudget) {
   auto session = engine::Session::Make({.threads = 1, .memory_limit = 192 * 1024}).ValueOrDie();
   ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());

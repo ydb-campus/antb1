@@ -6142,17 +6142,32 @@ TEST(QueryGenerator, CorrelatedMembershipBoundsRepeatedKeys) {
   };
   bool sampled = false;
   bool sampled_mixed = false;
+  bool sampled_checked = false;
   for (uint64_t i = 0; i < 2000; ++i) {
     const auto small = within.Generate(i);
     const auto large = above.Generate(i);
     sampled |= nested_membership(small);
     sampled_mixed |= small.features.Has(Feature::kMixedMembershipItem);
+    if (small.features.Has(Feature::kKeylessMembership)) {
+      const auto parsed = sql::Parse(small.sql);
+      ASSERT_TRUE(parsed.has_value()) << parsed.error().message;
+      std::vector<const sql::SubqueryExpr*> blocks;
+      DeepSubqueries(*parsed, blocks);
+      for (const auto* block : blocks) {
+        for (const auto& condition : block->query->where) {
+          const auto* predicate = std::get_if<sql::BinaryExpr>(&condition);
+          sampled_checked |= predicate != nullptr && predicate->op == sql::BinaryOp::kLt &&
+                             std::holds_alternative<sql::CastExpr>(*predicate->left);
+        }
+      }
+    }
     EXPECT_FALSE(nested_membership(large)) << i;
     EXPECT_FALSE(large.features.Has(Feature::kMixedMembershipItem)) << i;
     EXPECT_FALSE(large.features.Has(Feature::kKeylessMembership)) << i;
   }
   EXPECT_TRUE(sampled);
   EXPECT_TRUE(sampled_mixed);
+  EXPECT_TRUE(sampled_checked);
 }
 
 TEST(QueryGenerator, KeylessExistenceBoundsCandidatePairs) {
