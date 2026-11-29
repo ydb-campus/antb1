@@ -3181,6 +3181,7 @@ class Builder {
     const bool grouped_item = membership && allowed_.Has(Feature::kGroupedMembershipItem) &&
                               allowed_.Has(Feature::kGroupBy) && item_bucket >= 75 &&
                               !item_rng.Percent(50);
+    const std::size_t predicate_start = tokens_.size();
     if (membership) {
       OuterValue(c, grouped_item ? *c.outer_key : *probe);
     }
@@ -3314,7 +3315,8 @@ class Builder {
     OuterColumn(c);
     // An optional non-equality over the same pair, which only a residual can evaluate: it keeps
     // the key, so the shape stays inside Path 1.
-    if (corr_rng_.Percent(kCorrelatedResidualPercent)) {
+    const bool residual = corr_rng_.Percent(kCorrelatedResidualPercent);
+    if (residual) {
       static constexpr auto kResidualOps = std::to_array<std::string_view>({"<", "<=", ">", ">="});
       used_.Add(Feature::kCompareColumns);
       Keyword("AND");
@@ -3398,6 +3400,22 @@ class Builder {
       InnerColumn(c, *c.inner_key);
     }
     Symbol(")");
+    // Wrap a subset of plain equality predicates after drawing their possible nested block
+    // and residual. Keep those shapes and some top-level predicates in the same stream.
+    if (membership && plain_outer_scan && item_bucket >= 50 && item_bucket < 75 && !residual &&
+        !used_.Has(Feature::kMiddleEqualityExists) &&
+        allowed_.Contains({Feature::kKeyedMembershipMark, Feature::kBooleanExpressions}) &&
+        item_rng.Percent(50)) {
+      used_.Add({Feature::kKeyedMembershipMark, Feature::kBooleanExpressions});
+      Symbol("(");
+      std::rotate(tokens_.begin() + static_cast<std::ptrdiff_t>(predicate_start), tokens_.end() - 1,
+                  tokens_.end());
+      Keyword("OR");
+      OuterColumn(c);
+      Keyword("IS");
+      Keyword("NULL");
+      Symbol(")");
+    }
   }
 
   // Whether a correlated block may aggregate `arg` with `agg` and compare the result with a

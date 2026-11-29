@@ -704,8 +704,13 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
   When that restriction would clone pending correlated subqueries, free outer references or a LIMIT in the
   outer input, the query is unsupported (SQ9's general binding domains); a nonthrowing column or exact widening
   needs no such restriction. An equality between computed expressions on separate sides can supply that key.
-  A correlated membership predicate under `OR`, `NOT` or `CASE` remains SQ12, and a per-binding `LIMIT` or
-  `OFFSET` that selects set values remains SQ14 (`LIMIT 0` is an empty set).
+  `IN`, `NOT IN`, `= ANY`, and `<> ALL` under `OR`, `NOT`, or `CASE` can use a three-valued
+  mark for a plain set correlated solely by equality or `IS NOT DISTINCT FROM`. An equal item
+  gives TRUE for `IN`, even alongside NULL items. Without a match, a NULL item or a NULL probe
+  against a nonempty binding gives UNKNOWN. An empty binding gives FALSE even for a NULL probe.
+  The mark requires a safe probe, set input and materialized item. Other correlated marks remain
+  SQ12 work. A per-binding `LIMIT` or `OFFSET` that selects set values remains SQ14. A `LIMIT 0` in a
+  membership conjunct already gives an empty set.
   A plain correlated `EXISTS` or `NOT EXISTS` with no usable equality uses a nested-loop semi, anti, or
   two-valued mark join (SQ11). Each build row is a candidate and only a TRUE correlation predicate makes it a
   match. An empty build makes `EXISTS` false and `NOT EXISTS` true. Candidate pairs are processed in bounded

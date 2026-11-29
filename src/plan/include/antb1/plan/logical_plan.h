@@ -611,13 +611,12 @@ struct DependentJoinNode {
   LogicalNodePtr left;
   LogicalNodePtr right;  // reads columns of the left input as free variables
   // A column this node defines that neither input has, set exactly where its kind `appends_mark`:
-  // the mark of a correlated EXISTS (kMark, ADR 0041's SQ8), as JoinNode::mark is for the joins
-  // the unnesting makes of it; the correlated three-valued mark is SQ12's (ADR 0023, "One
-  // output-id contract for two shapes").
+  // the Boolean mark of a correlated EXISTS (kMark, SQ8) or the three-valued membership mark
+  // (kNullAwareMark, SQ12). Unnesting preserves this output id.
   ColumnId mark = kNoColumnId;
-  // SQ8c: the membership pair of an IN (semi) or NOT IN (anti) conjunct. It compares the
-  // probe with the completed right block's item, after its grouping and HAVING. The correlation
-  // remains in the right input; NOT IN adds the pair's NULL checks only when unnested.
+  // Membership operands for IN and NOT IN conjuncts or a three-valued mark. The pair compares
+  // the probe with the completed right block's item. The correlation remains in the right input,
+  // and unnesting adds the NULL and empty-set rules.
   std::optional<JoinKey> membership;
   // SQ10: substituting a key from two blocks out can expose extra middle rows to this
   // condition and to the binding-dependent work of sibling subqueries in the same WHERE.

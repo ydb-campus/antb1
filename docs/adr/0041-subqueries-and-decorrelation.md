@@ -146,7 +146,7 @@ which ADR 0037 completes with phase 9; it answers general SQL that DuckDB answer
 | SQ9 | The domain D, the second terminal step (decision 18), for correlations that substitution cannot express. Relational division is the general-SQL shape that needs it: a double NOT EXISTS, or NOT EXISTS over an EXCEPT whose left arm is uncorrelated. Also non-equality and OR correlations below an aggregate, outer columns inside an aggregate's argument, references two blocks out that the middle block does not equate, and the input that reads no outer column of a join that must be unnested on both inputs (decision 17) | SQ0 |
 | SQ10 | Correlation forms that need no D: keys over computed expressions; widened keys of two types; an outer-only conjunct of a scalar aggregate, lifted out under the consumer proof and otherwise kept as `CASE WHEN p(o) THEN value ELSE <empty value> END` above the join; substitution through a middle block's classes; a correlation inside a derived table or CTE body nested in the subquery; a join whose two inputs both read outer columns, unnested on both by substitution with their representatives equated NULL-equal (decision 17); maps in select items moved above the join ([N24] Lemma 4.9); and SQL's rule that an aggregate whose arguments are only outer columns is the outer block's, built before outer references are admitted in select lists, with DuckDB's bind error for one in a subquery's select list where the subquery stands in the enclosing WHERE, ON or GROUP BY (decision 23) | SQ0, SQ6 |
 | SQ11 | Keyless semi, anti and mark joins, amending [ADR 0040](0040-nested-loop-joins.md)'s decision 3: correlated EXISTS, NOT EXISTS, IN and NOT IN whose correlation has no equality, which need no D ([N24] Lemma 4.8) | SQ8 |
-| SQ12 | Correlated marks: a correlated IN, NOT IN, `= ANY` or `<> ALL` under OR, NOT or CASE, three-valued, with per-binding NULL and empty flags. With SQ8's `kMark` for EXISTS, every correlated IN and EXISTS with a key is then answered in any condition | SQ8 |
+| SQ12 | Correlated marks: a correlated IN, NOT IN, `= ANY` or `<> ALL` under OR, NOT or CASE, three-valued, with per-binding NULL and empty flags. The first slice answers plain equality-correlated sets. With SQ8's `kMark` for EXISTS, every correlated IN and EXISTS with a key is then answered in any condition | SQ8 |
 | SQ13 | Correlation above an aggregation: free variables remapped to the GROUP BY or grouping-sets output, NULL where rolled up; correlated subqueries in HAVING and in a grouped block's select list; an aggregate of the enclosing block inside a subquery that stands in the enclosing HAVING or select list, and DuckDB's bind error for one in a subquery's HAVING where the subquery stands in the enclosing WHERE, ON or GROUP BY (decision 23) | SQ0, SQ5 |
 | SQ14 | Per-binding LIMIT and OFFSET: a ROW_NUMBER partitioned by the representatives ([N25] §4.4) | phase 9; SQ9 for an ORDER BY over an outer column without an equivalent |
 | SQ15 | Set operations with correlated arms: an uncorrelated right arm of EXCEPT or INTERSECT without D (for the DISTINCT forms, a NULL-equal anti or semi join of the left arm, then the deduplication; for EXCEPT ALL and INTERSECT ALL, per-binding counts of each arm); a UNION arm through D or a decomposition (EXISTS over a UNION is an OR of EXISTS, and IN distributes over UNION) | SQ9 |
@@ -313,7 +313,7 @@ subquery items are aliased.
   DuckDB plans it. `x NOT IN (q)` is an anti join keyed on the correlation, with the residual
   `x = s OR x IS NULL OR s IS NULL` for q's item s. As a conjunct neither needs per-binding flags: a NULL and an empty
   set decide only the outer row at hand. That corrects ADR 0023, which tied correlated IN to such flags; they are
-  needed under OR, NOT or CASE, which is SQ12.
+  needed under OR, NOT or CASE. SQ12's first slice supplies them for plain equality-correlated sets.
 - An IN item that reads the outer block (a name the subquery's tables lack, resolved outward) makes the IN pair a
   residual, not a key. Without another key the shape is keyless, and its refusal names the outer column.
 - Correlated EXISTS is answered in any condition, as today's semi or anti join where it is a top-level conjunct and
@@ -1301,9 +1301,16 @@ correlated set keeps even a NULL probe under NOT IN. The largest one-thread synt
 pairs and used about 143 KB for IN and 152 KB for NOT IN under a 1 MiB limit. See the
 [membership profiling commands](../benchmarks.md#keyless-correlated-membership).
 
-**Next is SQ12.** Add three-valued correlated membership marks under OR, NOT and CASE. After SQ12 and SQ13, the
-remaining order is SQ15, SQ16, SQ14 and SQ17, subject to the dependencies above. The plan comparison and benchmark
-rule applies to each slice.
+**SQ12's first slice** answers three-valued correlated membership marks under OR, NOT and CASE for plain
+equality-correlated sets. One mark looks up the item and the other checks a grouped count of rows and non-NULL
+items for each binding. The match wins over NULL. An absent group returns FALSE, including for a NULL probe.
+The right input can be read twice only when its evaluation is safe. Residual and keyless correlations, per-binding
+projections that need deferred evaluation, and grouped mark sets still need SQ12 work. The largest one-thread
+synthetic case visited 7,488 pairs and used 2.46 MB of tracked peak memory. See the
+[mark profiling commands](../benchmarks.md#keyed-correlated-membership-marks).
+
+After SQ12 and SQ13, the remaining order is SQ15, SQ16, SQ14 and SQ17, subject to the dependencies above.
+The plan comparison and benchmark rule applies to each slice.
 
 ## Consequences
 
@@ -1313,7 +1320,8 @@ rule applies to each slice.
 - **ADR 0037** changes with this ADR, in its dated update of 2026-11-10: phase 8's rows in the new order, SQ3
   absorbed, SQ0 and SQ4a new, phase 10 and its ids, PF16, and PF7 widened to marks.
 - **ADR 0023:** Path 1 and Path 2 become rules of SQ0's table, its list of exit-4 shapes shrinks item by item,
-  correlated IN needs per-binding flags only under OR, NOT or CASE (SQ12), and the general algorithm it deferred is
+  correlated IN needs per-binding flags only under OR, NOT or CASE (plain equality sets in SQ12's first slice),
+  and the general algorithm it deferred is
   SQ9. **ADR 0022:** the one-row join stays exact and its check exits 70 (SQ4a), and subqueries stand as values in
   every clause decision 8 lists after SQ2. **ADR 0036:** X6 is done for uncorrelated arms (SQ4a, SQ7). **ADR 0040:**
   decision 3 holds through phase 8, and SQ11 amends it.

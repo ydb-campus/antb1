@@ -3342,10 +3342,292 @@ SELECT COUNT(*), SUM(id) FROM edge WHERE i32 IN (SELECT 10 / (i32 - i32) FROM ed
 BIGINT	HUGEINT
 1	0
 
-# ---- pending: correlated IN, and IN probes of an enclosing block (ADR 0041; roadmap PRs SQ8 and SQ12) ----
+# ---- Plain equality-correlated membership marks (ADR 0041, SQ12) ----
 
-# A correlated IN set: as a conjunct (SQ8), under OR (SQ12), NOT IN, and correlated on the IN's own pair. Then an IN
-# inside a correlated EXISTS whose probe reads the outer block, as a conjunct and under OR (SQ12).
+# Keep FALSE and UNKNOWN distinct and prefer an equal item over a NULL item in the same binding.
+query II nosort
+SELECT o.id,
+       CASE WHEN o.i32 IN (SELECT i.i32 FROM edge i WHERE i.i16 = o.i16 AND i.id < 10) THEN 1
+            WHEN o.i32 NOT IN (SELECT i.i32 FROM edge i WHERE i.i16 = o.i16 AND i.id < 10) THEN 0
+            ELSE -1 END
+FROM edge o ORDER BY o.id
+----
+INTEGER	INTEGER
+0	1
+1	1
+2	1
+3	1
+4	1
+5	0
+6	1
+7	1
+8	0
+9	-1
+10	0
+11	0
+
+# NULL-equal correlation can reach a nonempty binding for a NULL-valued key.
+query II nosort
+SELECT o.id,
+       CASE WHEN o.i16 = ANY (SELECT i.i16 FROM edge i WHERE i.i32 IS NOT DISTINCT FROM o.i32) THEN 1
+            WHEN o.i16 <> ALL (SELECT i.i16 FROM edge i WHERE i.i32 IS NOT DISTINCT FROM o.i32) THEN 0
+            ELSE -1 END
+FROM edge o ORDER BY o.id
+----
+INTEGER	INTEGER
+0	1
+1	1
+2	1
+3	1
+4	1
+5	-1
+6	1
+7	1
+8	-1
+9	1
+10	1
+11	1
+
+# An empty set makes NOT of IN true even for a NULL probe.
+query I nosort
+SELECT o.id FROM edge o
+WHERE NOT (o.i16 IN (SELECT p.pm_id FROM promos p WHERE p.pm_id = o.i32) OR o.id = 11)
+ORDER BY o.id
+----
+INTEGER
+0
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+
+# Correlation and membership use separate keys in an inner ON.
+query II nosort
+SELECT o.id, m.id FROM edge o JOIN edge m
+ON o.id = m.id AND (o.i32 IN (SELECT i.i32 FROM edge i WHERE i.i16 = m.i16) OR o.id = 5)
+ORDER BY o.id, m.id
+----
+INTEGER	INTEGER
+0	0
+1	1
+2	2
+3	3
+4	4
+5	5
+6	6
+7	7
+10	10
+11	11
+
+# Two unrelated sets can contribute different marks to one condition.
+query I nosort
+SELECT o.id FROM edge o WHERE o.i32 IN (SELECT i.i32 FROM edge i WHERE i.i16 = o.i16 AND i.id < 6)
+OR o.i32 NOT IN (SELECT j.i32 FROM edge j WHERE j.i16 = o.i16 AND j.id > 8)
+ORDER BY o.id
+----
+INTEGER
+0
+1
+2
+3
+4
+5
+6
+7
+8
+
+# Multiple correlation fields and a safe computed key.
+query I nosort
+SELECT o.id FROM edge o WHERE
+  o.i32 IN (SELECT i.i32 FROM edge i WHERE i.i16 = o.i16 AND i.id % 2 = o.id % 2) OR o.id = 5
+ORDER BY o.id
+----
+INTEGER
+0
+1
+2
+3
+4
+5
+6
+7
+10
+11
+
+# An ON and a select item resolving the same mark see the same three-valued binding.
+query II nosort
+SELECT o.id,
+       CASE WHEN o.i16 IN (SELECT i.i16 FROM edge i WHERE i.i32 = o.i32) THEN 1 ELSE 0 END
+FROM edge o JOIN edge m ON o.id = m.id
+  AND (o.i16 IN (SELECT i.i16 FROM edge i WHERE i.i32 = o.i32) OR m.id = 5)
+ORDER BY o.id
+----
+INTEGER	INTEGER
+0	1
+1	1
+2	1
+3	1
+4	1
+5	0
+6	1
+7	1
+10	1
+11	1
+
+# Negation preserves UNKNOWN. Duplicate source rows and items do not change the mark.
+query I nosort
+SELECT o.id FROM edge o WHERE NOT (
+  o.i32 IN (SELECT i.i32 FROM edge i JOIN edge d ON d.i16 = i.i16 WHERE i.i16 = o.i16)
+  OR o.id = 3)
+ORDER BY o.id
+----
+INTEGER
+5
+8
+
+# A plain equality key and a NULL-equal key can share a lookup. The probe and an equality
+# field widen to the key's common integer type.
+query II nosort
+SELECT o.zn_row,
+       CASE WHEN o.zn_id IN (
+         SELECT i.zn_city FROM zones i
+         WHERE i.zn_city = o.zn_id AND i.zn_parent IS NOT DISTINCT FROM o.zn_parent
+       ) THEN 1 ELSE 0 END
+FROM zones o WHERE o.zn_row < 10 ORDER BY o.zn_row
+----
+INTEGER	INTEGER
+0	1
+1	1
+2	1
+3	1
+4	1
+5	0
+6	0
+7	0
+8	1
+9	0
+
+# VARCHAR correlation and DATE membership with repeated binding keys.
+query I nosort
+SELECT o.rd_row FROM riders o WHERE o.rd_row < 10 AND (
+  o.rd_joined NOT IN (SELECT i.rd_joined FROM riders i WHERE i.rd_tier = o.rd_tier AND i.rd_row < 6)
+  OR o.rd_row = 0)
+ORDER BY o.rd_row
+----
+INTEGER
+0
+6
+7
+8
+9
+
+# Grouped CASE values keep the mark's three outcomes. ORDER BY can read it again.
+query II nosort
+SELECT CASE WHEN o.i32 IN (SELECT i.i32 FROM edge i WHERE i.i16 = o.i16 AND i.id < 6)
+            THEN 1 WHEN o.i32 NOT IN (SELECT i.i32 FROM edge i WHERE i.i16 = o.i16 AND i.id < 6)
+            THEN 0 ELSE -1 END AS membership, COUNT(*)
+FROM edge o GROUP BY membership ORDER BY membership
+----
+INTEGER	BIGINT
+0	7
+1	5
+
+# An ORDER BY expression can reuse the same resolved mark as the select item.
+query II nosort
+SELECT o.id,
+       CASE WHEN o.i32 IN (SELECT i.i32 FROM edge i WHERE i.i16 = o.i16 AND i.id < 6)
+            THEN 1 ELSE 0 END AS member
+FROM edge o
+ORDER BY CASE WHEN o.i32 IN (SELECT i.i32 FROM edge i WHERE i.i16 = o.i16 AND i.id < 6)
+              THEN 1 ELSE 0 END, o.id
+----
+INTEGER	INTEGER
+5	0
+6	0
+7	0
+8	0
+9	0
+10	0
+11	0
+0	1
+1	1
+2	1
+3	1
+4	1
+
+# An enclosing correlated EXISTS may contain a mark that reads its own input.
+query I nosort
+SELECT o.id FROM edge o WHERE EXISTS (
+  SELECT 1 FROM edge m WHERE m.i16 = o.i16
+    AND (m.i32 IN (SELECT i.i32 FROM edge i WHERE i.i16 = m.i16) OR m.id = 5))
+ORDER BY o.id
+----
+INTEGER
+0
+1
+2
+3
+4
+6
+7
+10
+11
+
+# Two outer fields can constrain the same right column. Both comparisons still apply
+# even though the grouped lookup only needs one group key.
+query I
+SELECT COUNT(*) FROM fleet o WHERE o.fl_row < 10 AND (
+  o.fl_row IN (SELECT i.fl_row FROM fleet i WHERE i.fl_zone = o.fl_zone AND i.fl_zone = o.fl_model)
+  OR o.fl_row = 0)
+----
+BIGINT
+1
+
+# Either a materialized or a safe computed sort item can be dropped from the set.
+query I nosort
+SELECT o.id FROM edge o WHERE o.i32 IN (
+  SELECT i.i32 FROM edge i WHERE i.i16 = o.i16 ORDER BY i.i32
+) OR o.id = 5 ORDER BY o.id
+----
+INTEGER
+0
+1
+2
+3
+4
+5
+6
+7
+10
+11
+
+query I nosort
+SELECT o.id FROM edge o WHERE o.i32 IN (
+  SELECT i.i32 FROM edge i WHERE i.i16 = o.i16 ORDER BY i.id % 2
+) OR o.id = 5 ORDER BY o.id
+----
+INTEGER
+0
+1
+2
+3
+4
+5
+6
+7
+10
+11
+
+# ---- pending: additional correlated marks and enclosing-block probes (ADR 0041, SQ12) ----
+
+# Conjuncts and a mark with a computed key the safety check cannot prove. The final two cases
+# use an enclosing-block probe inside a correlated EXISTS. The conjunct passes and its OR form is pending.
 
 query II rowsort
 SELECT COUNT(*), SUM(tr_row) FROM trips WHERE tr_pickup IN (SELECT zn_id FROM zones WHERE zn_city = tr_row % 5 + 1)

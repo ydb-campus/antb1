@@ -6220,10 +6220,11 @@ TEST(QueryGenerator, KeylessExistenceBoundsCandidatePairs) {
 }
 
 TEST(QueryGenerator, CorrelatedMembershipDrawsBothPolarities) {
-  const auto gen =
-      MakeOver(JoinTables(), 71,
-               {.supported = kSupportedFeatures.Minus({Feature::kLayout, Feature::kKeywordCase}),
-                .target_percent = 0});
+  const auto supported = kSupportedFeatures.Minus({Feature::kLayout, Feature::kKeywordCase});
+  const auto gen = MakeOver(JoinTables(), 71, {.supported = supported, .target_percent = 0});
+  const auto without_marks = MakeOver(
+      JoinTables(), 71,
+      {.supported = supported.Minus({Feature::kKeyedMembershipMark}), .target_percent = 0});
   int positive = 0;
   int negative = 0;
   int mixed_positive = 0;
@@ -6236,12 +6237,23 @@ TEST(QueryGenerator, CorrelatedMembershipDrawsBothPolarities) {
   int keyless_inner_item = 0;
   int derived = 0;
   int joined = 0;
+  int marks = 0;
+  int retained_plain = 0;
+  int retained_nested = 0;
   for (uint64_t i = 0; i < 4000; ++i) {
     const auto q = gen.Generate(i);
     if (!q.features.Has(Feature::kCorrelatedIn)) {
       continue;
     }
     SCOPED_TRACE(q.sql);
+    const auto original = without_marks.Generate(i);
+    if (q.features.Has(Feature::kKeyedMembershipMark)) {
+      EXPECT_NE(q.sql, original.sql);
+      EXPECT_FALSE(original.features.Has(Feature::kMiddleEqualityExists));
+      ++marks;
+    } else {
+      EXPECT_EQ(q.sql, original.sql);
+    }
     EXPECT_FALSE(q.features.Has(Feature::kCorrelatedExists));
     ASSERT_NO_FATAL_FAILURE(CheckRowShape(q));
     const auto parsed = sql::Parse(q.sql);
@@ -6268,6 +6280,13 @@ TEST(QueryGenerator, CorrelatedMembershipDrawsBothPolarities) {
     const bool mixed = q.features.Has(Feature::kMixedMembershipItem);
     const bool grouped = q.features.Has(Feature::kGroupedMembershipItem);
     const bool keyless = q.features.Has(Feature::kKeylessMembership);
+    if (q.features.Has(Feature::kMiddleEqualityExists)) {
+      ++retained_nested;
+    } else if (!mixed && !grouped && !keyless && !q.features.Has(Feature::kDerivedCorrelation) &&
+               !q.features.Has(Feature::kKeyedMembershipMark) && set.where.size() == 1 &&
+               parsed->from.size() == 1) {
+      ++retained_plain;
+    }
     if (keyless) {
       ASSERT_EQ(set.where.size(), 1U);
       const auto* predicate = std::get_if<sql::BinaryExpr>(&set.where.front());
@@ -6316,6 +6335,9 @@ TEST(QueryGenerator, CorrelatedMembershipDrawsBothPolarities) {
   EXPECT_GT(keyless_inner_item, 0);
   EXPECT_GT(derived, 0);
   EXPECT_GT(joined, 0);
+  EXPECT_GT(marks, 0);
+  EXPECT_GT(retained_plain, 0);
+  EXPECT_GT(retained_nested, 0);
 }
 
 // SQ8b's seven block shapes retain SQ8a's keyed correlation and expose their feature tag.

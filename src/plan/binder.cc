@@ -7269,7 +7269,7 @@ LogicalNodePtr SubqueryJoinNode(
         .kind = join.kind,
         .left = std::move(node),
         .right = std::move(join.right),
-        .mark = join.mark,  // a correlated EXISTS's (SQ8a), else none
+        .mark = join.mark,  // the output id of a correlated EXISTS or membership mark
         .membership = join.left_key.id != kNoColumnId
                           ? std::optional(JoinKey{.left = join.left_key, .right = join.right_key})
                           : std::nullopt,
@@ -7706,14 +7706,20 @@ arrow::Result<Typed> Binder::MarkValue(const sql::SubqueryExpr& s, const BindFn&
   sql::SubqueryExpr written = s;
   written.negated = false;
   const std::optional<std::size_t> block = group ? std::nullopt : std::optional(RowBlock());
+  const auto same_mark = [&](const BoundValue& bound) {
+    return bound.post_window == PostWindow() && bound.block == block && bound.probe != nullptr &&
+           SameExpr(*bound.probe, *probe.expr) &&
+           sql::EqualIgnoringSpans(*bound.written.query, *written.query);
+  };
   if (const auto known = std::ranges::find_if(
           values_,
           [&](const BoundValue& bound) {
-            return bound.post_window == PostWindow() && bound.block == block &&
-                   bound.probe != nullptr && SameExpr(*bound.probe, *probe.expr) &&
-                   sql::EqualIgnoringSpans(*bound.written.query, *written.query);
+            return same_mark(bound) && (bound.free.empty() || bound.on_position == on_position_);
           });
       known != values_.end()) {
+    if (!known->free.empty() && !dry_run_) {
+      ARROW_RETURN_NOT_OK(AdmitCorrelatedValue(s));
+    }
     TakeFromTail(*known, group);
     return known->value;
   }
@@ -7729,7 +7735,7 @@ arrow::Result<Typed> Binder::MarkValue(const sql::SubqueryExpr& s, const BindFn&
   }
   const SubqueryConjunct form{.subquery = &s, .other = &operand, .negated = s.negated};
   ARROW_ASSIGN_OR_RAISE(SubqueryBlock bound, BindSubqueryBlock(form, group));
-  if (bound.correlated) {
+  if (bound.correlated && outer_membership_conjunct_) {
     return Reject(Rejection{.span = s.op_span,
                             .message = std::format("a correlated subquery of {} is not supported",
                                                    s.negated ? "NOT IN" : "IN")});
@@ -7742,8 +7748,26 @@ arrow::Result<Typed> Binder::MarkValue(const sql::SubqueryExpr& s, const BindFn&
     // nothing is planted.
     return ColumnLeaf(ids_.Next(), LogicalType::kBoolean, name, /*stored_as_float=*/false);
   }
+  if (bound.correlated) {
+    ARROW_RETURN_NOT_OK(AdmitCorrelatedValue(s));
+    if (!CanEvaluateOnUnmatchedRow(*typed.expr, nullptr)) {
+      return UnsupportedError(
+          "a correlated membership mark with a potentially failing probe is "
+          "not supported",
+          s.op_span);
+    }
+    // Different clauses can see different FROM items. Rebind first for their own errors,
+    // then reuse the mark when the subquery resolves to the same enclosing columns.
+    if (const auto known = std::ranges::find_if(
+            values_,
+            [&](const BoundValue& value) { return same_mark(value) && value.free == bound.free; });
+        known != values_.end()) {
+      TakeFromTail(*known, group);
+      return known->value;
+    }
+  }
   SubqueryJoin join{.kind = JoinKind::kNullAwareMark,
-                    .dependent = false,
+                    .dependent = bound.correlated,
                     .right = std::move(bound.right),
                     .left_key = {},
                     .right_key = {},
@@ -7769,8 +7793,8 @@ arrow::Result<Typed> Binder::MarkValue(const sql::SubqueryExpr& s, const BindFn&
                                .probe = probe.expr,
                                .right = right,
                                .deferred = deferred,
-                               .free = {},
-                               .on_position = std::nullopt});
+                               .free = std::move(bound.free),
+                               .on_position = bound.correlated ? on_position_ : std::nullopt});
   return value;
 }
 

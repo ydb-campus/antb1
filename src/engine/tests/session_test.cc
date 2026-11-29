@@ -1075,9 +1075,10 @@ TEST_F(SessionTest, CorrelatedSubqueriesAreUnsupportedInEveryEntryPoint) {
            // The binding source contains a LIMIT: computing it twice could pick different rows.
            "SELECT COUNT(*) FROM (SELECT AdvEngineID FROM t LIMIT 3) o WHERE AdvEngineID = "
            "(SELECT MIN(u.AdvEngineID) FROM u WHERE u.AdvEngineID < o.AdvEngineID)",
-           // The shapes the binder itself rejects, each with its own rule.
+           // A membership mark without an equality correlation is still pending SQ12.
            "SELECT COUNT(*) FROM t WHERE AdvEngineID > 0 OR AdvEngineID IN "
-           "(SELECT u.AdvEngineID FROM u WHERE u.AdvEngineID = t.AdvEngineID)",
+           "(SELECT u.AdvEngineID FROM u WHERE u.AdvEngineID < t.AdvEngineID)",
+           // The shapes the binder itself rejects, each with its own rule.
            "SELECT COUNT(*) FROM t WHERE AdvEngineID IN (SELECT t.AdvEngineID FROM u)",
            // A lateral reference: the derived table's enclosing scope is the FROM items before it,
            // not a query block's, so ADR 0022 refuses it (nothing pinned this before).
@@ -1108,6 +1109,8 @@ TEST_F(SessionTest, CorrelatedSubqueriesAreUnsupportedInEveryEntryPoint) {
         "SELECT COUNT(*) FROM t WHERE AdvEngineID IN "
         "(SELECT u.AdvEngineID FROM u WHERE u.AdvEngineID = t.AdvEngineID)",
         "SELECT COUNT(*) FROM t WHERE AdvEngineID NOT IN "
+        "(SELECT u.AdvEngineID FROM u WHERE u.AdvEngineID = t.AdvEngineID)",
+        "SELECT COUNT(*) FROM t WHERE AdvEngineID > 0 OR AdvEngineID IN "
         "(SELECT u.AdvEngineID FROM u WHERE u.AdvEngineID = t.AdvEngineID)",
         "SELECT COUNT(*) FROM t WHERE EXISTS "
         "(SELECT * FROM u WHERE u.AdvEngineID = t.AdvEngineID)"}) {
