@@ -43,6 +43,105 @@ LogicalPlan Optimized(std::string_view sql) {
   return plan.ok() ? Optimized(*plan) : LogicalPlan{};
 }
 
+TEST(OptimizerTest, ReplacesLeftJoinNullKeyFilterWithAntiJoin) {
+  const auto plan = Optimized(
+      "SELECT a.i32 FROM t a LEFT JOIN t b ON a.i16 = b.i16, ok d "
+      "WHERE b.i16 IS NULL AND a.i16 = d.i16");
+  const auto* inner = testing::FirstJoin(plan);
+  ASSERT_NE(inner, nullptr) << Explain(plan);
+  ASSERT_EQ(inner->kind, JoinKind::kInner);
+  const auto* anti = std::get_if<JoinNode>(inner->left.get());
+  if (anti == nullptr) {
+    anti = std::get_if<JoinNode>(inner->right.get());
+  }
+  ASSERT_NE(anti, nullptr) << Explain(plan);
+  EXPECT_EQ(anti->kind, JoinKind::kAnti);
+  EXPECT_EQ(OutputIds(LogicalNode(*anti)), OutputIds(*anti->left));
+  EXPECT_EQ(PositionMismatch(plan), std::nullopt);
+  EXPECT_EQ(Explain(Optimized(plan)), Explain(plan));
+}
+
+TEST(OptimizerTest, KeepsLeftJoinWhenNullTestDoesNotProveAnUnusedUnmatchedRow) {
+  for (const std::string_view sql : {
+           "SELECT b.i32 FROM t a LEFT JOIN t b ON a.i16 = b.i16 WHERE b.i16 IS NULL",
+           "SELECT a.i32 FROM t a LEFT JOIN t b ON a.i16 = b.i16 WHERE b.i32 IS NULL",
+           "SELECT a.i32 FROM t a LEFT JOIN t b ON a.i16 = b.i16 WHERE a.i16 IS NULL",
+           "SELECT a.i32 FROM t a LEFT JOIN t b ON a.i16 IS NOT DISTINCT FROM b.i16 "
+           "WHERE b.i16 IS NULL",
+           "SELECT a.i32 FROM t a LEFT JOIN t b ON a.i16 = b.i16 AND a.i32 < b.i32 "
+           "WHERE b.i16 IS NULL",
+       }) {
+    SCOPED_TRACE(sql);
+    const auto plan = Optimized(sql);
+    const auto* join = testing::FirstJoin(plan);
+    ASSERT_NE(join, nullptr);
+    EXPECT_EQ(join->kind, JoinKind::kLeft) << Explain(plan);
+  }
+}
+
+TEST(OptimizerTest, PushesDateSideFilterPastInnerJoinWithSafeAntiProbe) {
+  for (const auto& [on, where, should_push] :
+       {std::tuple{"", "", true}, std::tuple{" AND CAST(b.i32 AS SMALLINT) = 1", "", false},
+        std::tuple{"", " AND CAST(a.i32 AS SMALLINT) = 1", false}}) {
+    const auto sql = std::format(
+        "SELECT k, n FROM (SELECT d.i32 AS k, COUNT(*) AS n "
+        "FROM t a LEFT JOIN t b ON a.i16 = b.i16{}, t d "
+        "WHERE b.i16 IS NULL AND a.i16 = d.i16{} GROUP BY d.i32) g WHERE k = 4",
+        on, where);
+    SCOPED_TRACE(sql);
+    const auto plan = Optimized(sql);
+    const auto* inner = testing::FirstJoin(plan);
+    ASSERT_NE(inner, nullptr);
+    ASSERT_EQ(inner->kind, JoinKind::kInner);
+    const bool date_on_right = testing::ScannedTable(*inner->right) == "t";
+    const auto& date = date_on_right ? inner->right : inner->left;
+    const auto& probe = date_on_right ? inner->left : inner->right;
+    const auto* anti = std::get_if<JoinNode>(probe.get());
+    ASSERT_NE(anti, nullptr) << Explain(plan);
+    ASSERT_EQ(anti->kind, JoinKind::kAnti) << Explain(plan);
+    EXPECT_EQ(std::holds_alternative<FilterNode>(*date), should_push) << Explain(plan);
+    EXPECT_EQ(PositionMismatch(plan), std::nullopt);
+  }
+}
+
+TEST(OptimizerTest, MovesSelectiveInnerJoinBelowAntiAfterFilterPushdown) {
+  auto catalog = MakeCatalog();
+  const auto dimension = std::make_shared<testing::FakeTable>(testing::AllTypesSchema(), 20);
+  dimension->WithStats(0, 0, {.min = 1, .max = 20, .rows = 20})
+      .WithStats(0, 1, {.min = 1, .max = 10, .rows = 20});
+  ASSERT_TRUE(catalog.Register("dim", dimension).ok());
+  for (const auto& [filter, cast, moves] :
+       {std::tuple{" WHERE k = 4", "", true}, std::tuple{"", "", false},
+        std::tuple{" WHERE k = 4", " AND CAST(b.i32 AS SMALLINT) = 1", false}}) {
+    const auto sql = std::format(
+        "SELECT k, n FROM (SELECT d.i32 AS k, COUNT(*) AS n FROM t a "
+        "LEFT JOIN t b ON a.i16 = b.i16{}, dim d "
+        "WHERE b.i16 IS NULL AND a.i16 = d.i16 GROUP BY d.i32) g{}",
+        cast, filter);
+    SCOPED_TRACE(sql);
+    const auto bound = BindSql(sql, catalog);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    LogicalPlan fallback;
+    const auto plan = Optimize(*bound, {.memory_limit = 1'000'000}, &fallback);
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    const auto* top = testing::FirstJoin(*plan);
+    ASSERT_NE(top, nullptr);
+    EXPECT_EQ(top->kind, moves ? JoinKind::kAnti : JoinKind::kInner) << Explain(*plan);
+    EXPECT_EQ(OutputIds(*plan->root), OutputIds(*bound->root));
+    EXPECT_EQ(PositionMismatch(*plan), std::nullopt);
+    if (moves) {
+      const auto* inner = std::get_if<JoinNode>(top->left.get());
+      ASSERT_NE(inner, nullptr);
+      EXPECT_EQ(inner->kind, JoinKind::kInner);
+      EXPECT_EQ(inner->estimate, 10);
+      EXPECT_EQ(inner->build, BuildSide::kRight);
+      ASSERT_NE(testing::FirstJoin(fallback), nullptr);
+      EXPECT_EQ(testing::FirstJoin(fallback)->kind, JoinKind::kInner);
+      EXPECT_EQ(Explain(Optimized(*plan)), Explain(*plan));
+    }
+  }
+}
+
 TEST(OptimizerTest, MovesSelectiveInnerJoinToPreservedInput) {
   static const Catalog catalog = MakeCatalog();
   const auto bound = BindSql(

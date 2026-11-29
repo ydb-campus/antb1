@@ -76,6 +76,23 @@ TEST(Session, CountStarOverEveryFixtureTable) {
   }
 }
 
+TEST(Session, AntiJoinFromLeftJoinKeepsOnlyUnmatchedRows) {
+  auto session = NewSession();
+  ASSERT_NE(session, nullptr);
+  ASSERT_TRUE(session->RegisterParquet("edge", {Fixture("edge.parquet")}).ok());
+  const std::string sql =
+      "SELECT COUNT(*) FROM edge a LEFT JOIN edge b ON a.i16 = b.i16 AND b.id <= 2 "
+      "WHERE b.i16 IS NULL";
+  const auto plan = session->Explain(sql);
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  EXPECT_TRUE(plan->contains("Join ANTI")) << *plan;
+
+  // Three keys match. Both NULL probe keys and the other seven keys must survive.
+  const auto count = Count(*session, sql);
+  ASSERT_TRUE(count.ok()) << count.status();
+  EXPECT_EQ(*count, 9);
+}
+
 TEST(Session, KeylessCountOverEmptyTableFitsTheMemoryBudget) {
   auto session =
       engine::Session::Make({.threads = 1, .memory_limit = 2 * 1024 * 1024}).ValueOrDie();
