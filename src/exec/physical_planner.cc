@@ -773,7 +773,7 @@ struct ProbeKey {
   // distinction ADR 0029 draws for D5 and the reason a direct-layout build can be worth reading
   // here where it is not worth reading at the innermost join.
   bool joins_below = false;
-  bool crosses_residual = false;
+  bool crosses_probe_error_check = false;
 };
 
 // The conditions on the join and the chain down to the scan are facts of the plan. KeyScanOf
@@ -833,7 +833,7 @@ std::optional<ProbeKey> ProbeKeyAt(const plan::ScanNode& scan, const PipelineBui
   //
   // Nothing but a Filter and a Join may stand in the chain: a Compute appends, a Project reorders
   // and an aggregate replaces the row, so any of them ends the walk.
-  bool crosses_residual = false;
+  bool crosses_probe_error_check = false;
   for (const plan::LogicalNode* n = PipelineInput(*join); n != nullptr;) {
     if (std::holds_alternative<plan::ScanNode>(*n)) {
       if (&std::get<plan::ScanNode>(*n) != &scan) {
@@ -859,7 +859,8 @@ std::optional<ProbeKey> ProbeKeyAt(const plan::ScanNode& scan, const PipelineBui
     if (IsRightJoin(*n)) {
       return std::nullopt;
     }
-    crosses_residual = crosses_residual || !below->residual.empty();
+    crosses_probe_error_check = crosses_probe_error_check || !below->residual.empty() ||
+                                plan::Traits(below->kind).single_match;
     // Which input the pipeline descends into, asked of the join and not of the pointer: the two
     // inputs of a join are distinct nodes today, and `next == below->right.get()` would be the
     // same test, but it leans on that where `build` says it outright.
@@ -903,7 +904,7 @@ std::optional<ProbeKey> ProbeKeyAt(const plan::ScanNode& scan, const PipelineBui
   return ProbeKey{.build = build.get(),
                   .column = column,
                   .joins_below = from_innermost > 0,
-                  .crosses_residual = crosses_residual};
+                  .crosses_probe_error_check = crosses_probe_error_check};
 }
 
 // The field of `scan` a key filter could be applied to, as a position in `scan.fields`: every
@@ -1059,9 +1060,10 @@ arrow::Result<std::optional<TableScanOperator::KeyScan>> KeyScanOf(
     }
     const bool filter_rows = choose_rows && CanFilterRows(scan, *key);
     // Preserve pruning by the original filter choice. Additional filters must not skip an
-    // intervening join's residual, which may raise an evaluation error.
+    // intervening join that can raise a residual or scalar cardinality error during probing.
     const bool original_pruning_key = choose_rows && (i == 0 || filter_rows);
-    if ((original_pruning_key || !key->crosses_residual) && PartHasNoKey(scan, *key, part)) {
+    if ((original_pruning_key || !key->crosses_probe_error_check) &&
+        PartHasNoKey(scan, *key, part)) {
       return TableScanOperator::KeyScan{
           .filter = nullptr, .column = key->column, .part_has_no_key = true};
     }

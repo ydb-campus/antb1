@@ -566,6 +566,9 @@ struct JoinNode {
   // not reachable from a plan node (docs/adr/0026-join-performance.md). An estimate is never read
   // for an answer, only for a plan, so a stale or absent one costs speed and never correctness.
   std::optional<int64_t> estimate;
+  // For a bound outer join, the estimate of the left input after its filters, before padding
+  // or multiplying rows. Join reassociation uses this as the original probe count.
+  std::optional<int64_t> left_input_estimate;
   // The ids of this join's own output that a node ABOVE it reads: what its inputs must carry past
   // it, and nothing more. Set by Prune, which has exactly this set in hand before it adds the
   // join's own keys and residual to it; empty where nothing set it, which every hand-built plan and

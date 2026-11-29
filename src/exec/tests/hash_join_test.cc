@@ -4998,6 +4998,22 @@ TEST_F(HashJoinPlanTest, AdditionalPruningKeepsAnEarlierJoinResidualError) {
   EXPECT_EQ(probe->scanned_parts(), (std::vector<int64_t>{0, 1}));
 }
 
+TEST_F(HashJoinPlanTest, AdditionalPruningKeepsScalarCardinalityErrors) {
+  const auto probe = MixedTable("p", 2, 1, [](int64_t i) { return i; });
+  const auto first = MixedTable("b", 1, 3, [](int64_t i) { return std::min<int64_t>(i, 1); });
+  const auto upper = MixedTable("c", 1, 1, [](int64_t) { return 0; });
+  // The scalar join finds two matches in part 1 even without a residual. The upper join's
+  // dense direct build cannot filter rows but would rule out that part by its row-id range.
+  const auto single = JoinOf(plan::JoinKind::kSingle, ScanOf(probe, "p"), ScanOf(first, "b"),
+                             {MixedColumn("p", 0)}, {MixedColumn("b", 0)});
+  const auto outer = JoinOf(plan::JoinKind::kInner, single, ScanOf(upper, "c"),
+                            {MixedColumn("p", 2)}, {MixedColumn("c", 0)});
+  const auto result = RunPlan(PlanOf(outer, 9), ContextOf(nullptr));
+  ASSERT_TRUE(result.status().IsExecutionError()) << result.status();
+  EXPECT_TRUE(result.status().message().contains("More than one row returned by a subquery"));
+  EXPECT_EQ(probe->scanned_parts(), (std::vector<int64_t>{0, 1}));
+}
+
 // A key of the join above that names a column of the join BELOW's build side is not this scan's at
 // all, and the walk's two bounds are what refuse it: the position lands past the scan's fields, or
 // under zero where a prefix came off. Both arms here, because a position that got through would

@@ -102,7 +102,7 @@ LogicalNodePtr ReassociateLeftJoins(const LogicalNodePtr& node) {
       !IsOrdinaryEquijoin(*outer)) {
     return current;
   }
-  const std::optional<int64_t> preserved_rows = EstimateRows(*outer->left);
+  const std::optional<int64_t> preserved_rows = outer->left_input_estimate;
   if (!preserved_rows.has_value() || *preserved_rows == std::numeric_limits<int64_t>::max() ||
       *inner->estimate >= *preserved_rows) {
     return current;
@@ -127,6 +127,7 @@ LogicalNodePtr ReassociateLeftJoins(const LogicalNodePtr& node) {
   JoinNode above = *outer;
   above.left = Make(std::move(below));
   above.estimate = inner->estimate;
+  above.left_input_estimate = inner->estimate;
   above.needed_above.clear();
   return Make(std::move(above));
 }

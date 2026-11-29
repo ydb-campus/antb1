@@ -4113,7 +4113,8 @@ class Binder {
   [[nodiscard]] bool JoinsAsOneRow(std::size_t b, std::size_t i) const;
   [[nodiscard]] std::optional<int64_t> RelationEstimate(std::size_t r) const;
   [[nodiscard]] std::optional<int64_t> FilteredRelationRows(std::size_t r) const;
-  [[nodiscard]] std::optional<int64_t> UnitEstimate(std::size_t u) const;
+  [[nodiscard]] std::optional<int64_t> UnitEstimate(std::size_t u,
+                                                    std::optional<int64_t> left) const;
   [[nodiscard]] std::optional<int64_t> BlockEstimate(std::size_t b) const;
   [[nodiscard]] std::size_t FirstBindingOf(std::size_t r) const;
   // The node of relation `r`: its binding's Scan, then the conjuncts routed to it and the columns
@@ -8146,21 +8147,24 @@ arrow::Status Binder::OrderBlock(std::size_t b) {
 // below its left input's rows, since every left row yields one (ADR 0022's join-order rule 3).
 std::optional<int64_t> Binder::RelationEstimate(std::size_t r) const {
   const std::optional<std::size_t> unit = relations_[r].unit;
-  return unit.has_value() ? UnitEstimate(*unit) : FilteredRelationRows(r);
+  if (!unit.has_value()) {
+    return FilteredRelationRows(r);
+  }
+  return UnitEstimate(*unit, BlockEstimate(units_[*unit].left));
 }
 
 // The rows an outer join unit outputs, estimated: like an inner join of its inputs, by join-order
 // rule 3 over the unit's own keys, but never below its left input's rows, since every left row
 // yields one, matched or padded.
-std::optional<int64_t> Binder::UnitEstimate(std::size_t u) const {
-  const std::optional<int64_t> left = BlockEstimate(units_[u].left);
-  const std::optional<int64_t> right = BlockEstimate(units_[u].right);
+std::optional<int64_t> Binder::UnitEstimate(std::size_t u, std::optional<int64_t> left) const {
+  const Unit& unit = units_[u];
+  const std::optional<int64_t> right = BlockEstimate(unit.right);
   if (!left.has_value() || !right.has_value()) {
     return std::nullopt;
   }
-  const Int128 divisor = std::max<int64_t>(units_[u].divisor, 1);
+  const Int128 divisor = std::max<int64_t>(unit.divisor, 1);
   const Int128 joined = Int128{*left} * Int128{*right} / divisor;
-  return PaddedJoinRows(units_[u].kind,
+  return PaddedJoinRows(unit.kind,
                         Int128ToInt64(joined).value_or(std::numeric_limits<int64_t>::max()), *left,
                         *right);
 }
@@ -8997,6 +9001,9 @@ LogicalNodePtr Binder::RelationNode(std::size_t r) {
 // input, which is what the executor requires of an outer join (ADR 0022, "Build sides").
 LogicalNodePtr Binder::UnitNode(std::size_t u) {
   Unit& unit = units_[u];
+  // JoinTree moves each input's scan predicates out of the binder.
+  const std::optional<int64_t> left_rows = BlockEstimate(unit.left);
+  const std::optional<int64_t> rows = UnitEstimate(u, left_rows);
   // Its left input's slot inside that input, below the unit, which pads what the slot's filters
   // keep (ADR 0041's decision 9).
   return Make(JoinNode{
@@ -9006,7 +9013,8 @@ LogicalNodePtr Binder::UnitNode(std::size_t u) {
       .keys = std::move(unit.keys),
       .residual = std::move(unit.residual),
       .build = BuildSide::kRight,
-      .estimate = UnitEstimate(u),
+      .estimate = rows,
+      .left_input_estimate = left_rows,
       .span = unit.span});
 }
 

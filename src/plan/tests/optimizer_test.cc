@@ -93,6 +93,38 @@ TEST(OptimizerTest, LeavesIneligibleInnerJoinsAboveLeftJoin) {
   }
 }
 
+TEST(OptimizerTest, ReassociationUsesFilteredPreservedRows) {
+  auto catalog = MakeCatalog();
+  const auto facts = std::make_shared<testing::FakeTable>(testing::AllTypesSchema(), 1000);
+  facts->WithStats(0, 0, {.min = 1, .max = 1000, .rows = 1000})
+      .WithDistinctCount(0, 0, 1000)
+      .WithDistinctCount(0, 1, 100);
+  ASSERT_TRUE(catalog.Register("facts", facts).ok());
+  // Five preserved rows, then an estimated ten dimension matches per row. The dimension
+  // join's output is smaller than the raw scan but larger than the original left join's probe.
+  const auto bound = BindSql(
+      "SELECT a.i32, b.i32 FROM facts AS a LEFT JOIN t AS b ON a.i16 = b.i16, facts AS d "
+      "WHERE a.i32 = d.i32 AND a.i16 BETWEEN 1 AND 5",
+      catalog);
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto* inner = testing::FirstJoin(*bound);
+  ASSERT_NE(inner, nullptr);
+  ASSERT_EQ(inner->kind, JoinKind::kInner);
+  EXPECT_EQ(inner->estimate, 50);
+  const auto plan = Optimized(*bound);
+  inner = testing::FirstJoin(plan);
+  ASSERT_NE(inner, nullptr);
+  ASSERT_EQ(inner->kind, JoinKind::kInner) << Explain(plan);
+  const auto* left_join = std::get_if<JoinNode>(inner->left.get());
+  if (left_join == nullptr) {
+    left_join = std::get_if<JoinNode>(inner->right.get());
+  }
+  ASSERT_NE(left_join, nullptr);
+  EXPECT_EQ(left_join->kind, JoinKind::kLeft);
+  EXPECT_EQ(left_join->left_input_estimate, 5);
+  EXPECT_EQ(PositionMismatch(plan), std::nullopt);
+}
+
 // Conditions on a union that the optimizer moves into its branches (ADR 0036's X7a): one branch
 // left with a condition, none left, a condition on every branch, a comparison of two columns, a
 // CTE referenced twice.
