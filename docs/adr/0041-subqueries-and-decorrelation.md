@@ -1268,6 +1268,35 @@ probed binding. A group determined by the binding uses a LEFT join. Nonempty gro
 through HAVING before the check, and a single empty grouping set retains the static aggregate's
 empty value. Divergence D39 records which outer bindings reach the check.
 
+### Implementation status after SQ10
+
+Update (2026-11-29). SQ4b landed in #422 with follow-up #424. SQ9's keyed and keyless scalar aggregate
+predicate slices landed in #417 and #420. General domain rules are still open, including relational division,
+outer aggregate arguments that lack a representative, and binding tuples needed across query blocks or on an
+independent join input. SQ15 uses the domain for set-operation arms that need it.
+
+| SQ10 slice | Merged PRs |
+| --- | --- |
+| Exact widened scalar keys, computed equality keys and enclosing-row scalar predicates | #426, #430, #432 |
+| Middle-block equality substitution for nested EXISTS and correlated membership sets | #433, #436 |
+| Safe mixed membership select items and correlation in projected FROM inputs, including joins of two correlated inputs | #438, #440, #442 |
+| Keyed select items above grouping and static aggregates, scalar select items, unused EXISTS items, and outer SELECT aggregate bind errors | #443 |
+
+The final SQ10 slice carries equivalent keys through grouping and restores empty aggregate values before evaluating
+lifted scalar items. Checked plain scalar maps and retained EXISTS items still require an evaluation proof. Outer
+aggregates in clauses that permit them remain SQ13 work. The #443 comparison against the merged base found
+identical logical and physical plans for all 4,832 previously plannable queries. The six pending SQ10 records
+now plan, and the workload ratchet stays at 99.
+
+**Next is SQ11.** Amend ADR 0040's decision 3 for correlated subqueries whose correlation has no usable equality
+key. Start with EXISTS and NOT EXISTS as conjuncts and as marks, using the keyless records in
+`tests/slt/cases/subqueries/exists_marks.slt` and adding empty-input and NULL-predicate cases. Then cover IN and
+NOT IN conjuncts. Membership must apply the correlation predicate before checking for an equal item or a NULL
+item, and an empty correlated set must keep even a NULL probe under NOT IN. Check the keyless candidate work and
+peak memory as distinct outer bindings and inner rows grow. SQ12 owns correlated membership under OR, NOT and
+CASE. After SQ12 and SQ13, the remaining order is SQ15, SQ16, SQ14 and SQ17, subject to the dependencies above.
+The plan comparison and benchmark rule applies to each slice.
+
 ## Consequences
 
 - **The ratchet** climbs from 75 to 84 through phase 8, ADR 0037's figure for its end, and reaches 99 with phase 9.
