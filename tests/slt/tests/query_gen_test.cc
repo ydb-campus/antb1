@@ -6239,7 +6239,7 @@ TEST(QueryGenerator, CorrelatedMembershipDrawsBothPolarities) {
       tables, 71,
       {.supported =
            supported.Minus({Feature::kKeyedMembershipMark, Feature::kResidualMembershipMark,
-                            Feature::kGroupedMembershipMark}),
+                            Feature::kGroupedMembershipMark, Feature::kDeferredMembershipMark}),
        .target_percent = 0});
   int positive = 0;
   int negative = 0;
@@ -6255,6 +6255,7 @@ TEST(QueryGenerator, CorrelatedMembershipDrawsBothPolarities) {
   int joined = 0;
   int marks = 0;
   int residual_marks = 0;
+  int deferred_marks = 0;
   int retained_plain = 0;
   int retained_nested = 0;
   for (uint64_t i = 0; i < 4000; ++i) {
@@ -6266,11 +6267,13 @@ TEST(QueryGenerator, CorrelatedMembershipDrawsBothPolarities) {
     const auto original = without_marks.Generate(i);
     if (q.features.Has(Feature::kKeyedMembershipMark) ||
         q.features.Has(Feature::kResidualMembershipMark) ||
-        q.features.Has(Feature::kGroupedMembershipMark)) {
+        q.features.Has(Feature::kGroupedMembershipMark) ||
+        q.features.Has(Feature::kDeferredMembershipMark)) {
       EXPECT_NE(q.sql, original.sql);
       EXPECT_FALSE(original.features.Has(Feature::kMiddleEqualityExists));
       ++marks;
       residual_marks += static_cast<int>(q.features.Has(Feature::kResidualMembershipMark));
+      deferred_marks += static_cast<int>(q.features.Has(Feature::kDeferredMembershipMark));
     } else {
       EXPECT_EQ(q.sql, original.sql);
     }
@@ -6337,6 +6340,9 @@ TEST(QueryGenerator, CorrelatedMembershipDrawsBothPolarities) {
       EXPECT_EQ(parsed->where.size(), 1U);
       EXPECT_TRUE(q.sql.contains("COALESCE")) << q.sql;
     }
+    if (q.features.Has(Feature::kDeferredMembershipMark)) {
+      EXPECT_TRUE(mixed);
+    }
     if (q.sql.contains("NOT IN")) {
       mixed_negative += static_cast<int>(mixed);
       grouped_negative += static_cast<int>(grouped);
@@ -6351,6 +6357,7 @@ TEST(QueryGenerator, CorrelatedMembershipDrawsBothPolarities) {
   }
   EXPECT_GT(positive, 10);
   EXPECT_GT(negative, 10);
+  EXPECT_GT(deferred_marks, 0);
   EXPECT_GT(mixed_negative, 0);
   EXPECT_GT(mixed_positive, 0);
   EXPECT_GT(grouped_negative, 0);

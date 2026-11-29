@@ -163,8 +163,9 @@ TEST(Session, KeyedMembershipMarkRejectsUnprovedProbeKeysAndInputs) {
             "WHERE i.fl_zone = o.fl_zone",
             "dependent set input"},
            {"o.fl_row",
-            "SELECT COALESCE(i.fl_row, o.fl_row) FROM fleet i WHERE i.fl_zone = o.fl_zone",
-            "potentially failing expression"},
+            "SELECT COALESCE(CAST(i.fl_row * 10000 AS SMALLINT), o.fl_row) FROM fleet i "
+            "WHERE i.fl_zone = o.fl_zone",
+            "potentially failing mixed projection"},
            {"o.fl_row",
             "SELECT DISTINCT i.fl_row FROM fleet i WHERE i.fl_zone = o.fl_zone "
             "AND i.fl_row < o.fl_row",

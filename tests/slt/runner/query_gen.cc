@@ -3482,6 +3482,8 @@ class Builder {
         residual ? Feature::kResidualMembershipMark : Feature::kKeyedMembershipMark;
     if (grouped_mark) {
       membership_mark(Feature::kGroupedMembershipMark);
+    } else if (mixed_item && draws_mark(Feature::kDeferredMembershipMark)) {
+      membership_mark(Feature::kDeferredMembershipMark);
     } else if (membership && !mixed_item && !grouped_item &&
                (residual ? bounded_membership : item_bucket >= 50 && item_bucket < 75) &&
                !used_.Has(Feature::kMiddleEqualityExists) && draws_mark(mark_feature)) {
