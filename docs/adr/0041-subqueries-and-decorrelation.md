@@ -1295,12 +1295,15 @@ increased residual work from 1,024 to 1,048,576 pairs and tracked peak memory fr
 An outer-only correlation over a safe inner input needs only one witness row. See the
 [synthetic profiling commands](../benchmarks.md#keyless-correlated-existence).
 
-**Next is SQ11's membership slice.** Cover IN and NOT IN conjuncts without a usable correlation key. Membership
-must apply the correlation predicate before checking for an equal item or a NULL item, and an empty correlated set
-must keep even a NULL probe under NOT IN. Check candidate work and peak memory as distinct outer bindings and inner
-rows grow. SQ12 owns correlated membership under OR, NOT and CASE. After SQ12 and SQ13, the remaining order is
-SQ15, SQ16, SQ14 and SQ17, subject to the dependencies above. The plan comparison and benchmark rule applies to each
-slice.
+**SQ11's membership slice** applies the correlation predicates before testing equality or NULL on nested-loop
+candidate pairs. A plain IN can still hash its item if that lookup can skip correlation tests safely. An empty
+correlated set keeps even a NULL probe under NOT IN. The largest one-thread synthetic case visited 1,048,576
+pairs and used about 143 KB for IN and 152 KB for NOT IN under a 1 MiB limit. See the
+[membership profiling commands](../benchmarks.md#keyless-correlated-membership).
+
+**Next is SQ12.** Add three-valued correlated membership marks under OR, NOT and CASE. After SQ12 and SQ13, the
+remaining order is SQ15, SQ16, SQ14 and SQ17, subject to the dependencies above. The plan comparison and benchmark
+rule applies to each slice.
 
 ## Consequences
 

@@ -347,3 +347,35 @@ INTEGER
 9
 10
 11
+
+# SQ11: a checked inner-only item runs after the non-equality correlation.
+query I nosort
+SELECT o.ct_id FROM cities o WHERE o.ct_id = 1 AND 0 IN
+  (SELECT CAST(i.ct_id + 39999 AS SMALLINT) FROM cities i WHERE i.ct_id < o.ct_id)
+ORDER BY 1
+----
+SMALLINT
+
+query I nosort
+SELECT o.ct_id FROM cities o WHERE o.ct_id = 1 AND 0 NOT IN
+  (SELECT CAST(i.ct_id + 39999 AS SMALLINT) FROM cities i WHERE i.ct_id < o.ct_id)
+ORDER BY 1
+----
+SMALLINT
+1
+
+# A match must still leave a later checked item visible.
+statement error out of range
+SELECT o.ct_id FROM cities o WHERE o.ct_id = 1 AND 0 IN
+  (SELECT CAST(CASE WHEN i.ct_id = 1 THEN 0 ELSE 40000 END AS SMALLINT)
+   FROM cities i WHERE i.ct_id >= o.ct_id)
+
+statement error out of range
+SELECT o.ct_id FROM cities o WHERE o.ct_id = 1 AND 0 NOT IN
+  (SELECT CAST(CASE WHEN i.ct_id = 1 THEN 0 ELSE 40000 END AS SMALLINT)
+   FROM cities i WHERE i.ct_id >= o.ct_id)
+
+# Even an unequal, safely materialized item cannot hide a checked correlation.
+statement error out of range
+SELECT o.ct_id FROM cities o WHERE o.ct_id = 1 AND 0 IN
+  (SELECT i.ct_id FROM cities i WHERE CAST(i.ct_id + o.ct_pop AS SMALLINT) > 0)

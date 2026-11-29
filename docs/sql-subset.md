@@ -663,13 +663,26 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
   distinct binding when every outer row will be consumed. When a LIMIT or filter can skip a binding,
   the join checks it on demand. See divergence D39 for which bindings reach the cardinality check
   and selected expression.
-  Correlated `IN` and `NOT IN` as conjuncts of `WHERE` or an inner `ON` use the same keyed decorrelation
-  (SQ8c). `IN` is a semi join on the correlation and membership comparison. `NOT IN` rejects an outer row when
+  Correlated `IN` and `NOT IN` as conjuncts of `WHERE` or an inner `ON` use semi and anti joins
+  (SQ8c and SQ11). `IN` keeps an outer row when a correlated set item compares equal. `NOT IN` rejects an outer row when
   a surviving inner row matches its probe or either membership value is NULL. For equality-only correlations,
   separate hash lookups test membership, NULL items and set existence; additional correlation predicates use
   candidate-pair residuals. An empty set therefore keeps even a NULL probe. The set may project expressions,
   use `DISTINCT`, group or aggregate, and filter groups with `HAVING`; static aggregates preserve their empty-input row.
-  A plain keyed set can select an expression that reads both query blocks. For example,
+  Plain sets without an equality correlation use nested-loop candidate pairs, with the correlation predicates
+  evaluated before the membership comparison. `IN` can hash a safely materialized item when that lookup can
+  skip correlation tests without hiding a value error. `NOT IN` tests NULLs among surviving pairs for each
+  outer row. An empty binding keeps a NULL probe even when other bindings see NULL items.
+  A safe outer-only correlation can reuse an independent `NOT IN` lookup when the join already builds on the
+  right and enough varying probes are expected. A FALSE or NULL correlation uses the empty-set result, so it
+  keeps the outer row.
+  Keyless `NOT IN` and keyless `IN` with a selected item evaluated on candidate pairs require a safe set input
+  and a safe unused `ORDER BY` expression. These forms reject expressions that can distinguish the sign of
+  a correlated floating-point zero where DuckDB can merge those bindings. For `IN` with a materialized item,
+  checked derived expressions, unused sort expressions and signed-zero-sensitive predicates can still differ
+  from DuckDB.
+  Checked selected items in the current block run after correlation.
+  A plain set can select an expression that reads both query blocks. For example,
   `COALESCE(i.value, o.fallback)` uses the current outer row's fallback, even when several outer rows
   share a key. A grouped or global aggregate can also select an enclosing value supplied by an equivalent inner
   key, whether the item is that value alone or combines it with an aggregate result. A group that exists carries
@@ -686,7 +699,6 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
   Items that need the outer row run after the correlation predicates, so an empty set never evaluates
   them. A potentially failing inner-only item is also evaluated after correlation for IN, and after
   any correlation residuals for NOT IN. Plain NOT IN retains DuckDB's eager evaluation of inner items.
-  Deferred items still need a correlation key.
   Aggregated sets and DISTINCT IN restrict potentially failing maps to actual outer bindings before evaluating
   them; DISTINCT NOT IN retains DuckDB's eager evaluation of inner items.
   When that restriction would clone pending correlated subqueries, free outer references or a LIMIT in the

@@ -244,6 +244,7 @@ enum class Feature : std::uint8_t {
   kDerivedCorrelation,     // SQ10: an equality inside a sole derived-table or CTE input
   kJoinedCorrelation,      // SQ10: both projected inputs carry the same correlation bindings
   kKeylessExists,          // SQ11: existence correlated by a residual alone
+  kKeylessMembership,      // SQ11: membership without an equality correlation
   // Out-of-scope marker, the last Feature (new ones go above it): never in kSupportedFeatures and
   // never generated. The harness self-tests tag their "pending" canary query with it, so that path
   // stays tested.
@@ -441,6 +442,8 @@ constexpr std::string_view FeatureName(Feature feature) {
       return "joined_correlation";
     case Feature::kKeylessExists:
       return "keyless_exists";
+    case Feature::kKeylessMembership:
+      return "keyless_membership";
     case Feature::kDerivedCorrelation:
       return "derived_correlation";
     case Feature::kMixedMembershipItem:
@@ -689,6 +692,7 @@ inline constexpr FeatureSet kSupportedFeatures = {
     Feature::kDerivedCorrelation,
     Feature::kJoinedCorrelation,
     Feature::kKeylessExists,
+    Feature::kKeylessMembership,
     Feature::kNestedCorrelation,
     Feature::kMiddleEqualityExists,
     Feature::kKeyedDomainAggregate,

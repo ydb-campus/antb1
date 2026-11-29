@@ -529,6 +529,24 @@ The second statement has a match on the first candidate for each outer row. On m
 it examined 256 pairs and peaked at about 51 KB. The third measures the outer-only witness. It examined 40 pairs
 with `--memory-limit 512KiB`.
 
+## Keyless correlated membership
+
+Use the synthetic `fleet` fixture and the `explain --analyze --threads 1` command above. Add `--memory-limit 1MiB`
+and run each statement individually with `-c`.
+
+```sql
+SELECT COUNT(*) FROM fleet o WHERE o.fl_row < 16
+AND o.fl_row IN (SELECT i.fl_row % 1000 FROM fleet i WHERE i.fl_row < 64 AND i.fl_row > o.fl_row + 100000);
+
+SELECT COUNT(*) FROM fleet o WHERE o.fl_row < 16
+AND o.fl_row NOT IN (SELECT i.fl_row FROM fleet i WHERE i.fl_row < 64 AND i.fl_row > o.fl_row + 100000);
+```
+
+Both statements have empty sets for all outer bindings. The IN case has a deferred selected expression, so both
+statements use candidate pairs. On macOS, the first run checked 1,024 pairs and used about 78 KB for IN and 82 KB
+for NOT IN. With both bounds raised to 1,024, each checked 1,048,576 pairs, with respective peaks of 143 KB and
+152 KB. Median query time over five measured runs was 82 ms for IN and 115 ms for NOT IN at the larger size.
+
 ## Queries derived from TPC-H
 
 No benchmark runs them yet. When one does, it uses the static build, and its numbers (per-query seconds and their

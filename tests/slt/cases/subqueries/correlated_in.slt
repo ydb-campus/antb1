@@ -1112,3 +1112,161 @@ INTEGER
 9
 10
 11
+
+# ---- SQ11: membership with no equality correlation ----
+
+# Each outer binding sees its own set. NULL items outside the set have no effect.
+query I nosort
+SELECT o.id FROM edge o WHERE o.i16 NOT IN
+  (SELECT i.i16 FROM edge i WHERE i.id < o.id) ORDER BY 1
+----
+INTEGER
+0
+1
+2
+3
+4
+
+query I nosort
+SELECT o.id FROM edge o WHERE o.i16 IN
+  (SELECT i.i16 FROM edge i WHERE i.id < o.id) ORDER BY 1
+----
+INTEGER
+
+# A NULL probe survives an empty binding even though the inner table has rows.
+query I nosort
+SELECT o.id FROM edge o WHERE o.i16 IS NULL AND o.i16 NOT IN
+  (SELECT i.i16 FROM edge i WHERE i.id > o.id + 100) ORDER BY 1
+----
+INTEGER
+5
+8
+
+# Deferred items run on the surviving pairs and see the current outer fallback.
+query I nosort
+SELECT o.id FROM edge o WHERE o.i16 IN
+  (SELECT COALESCE(i.i16, o.i16) FROM edge i WHERE i.id < o.id) ORDER BY 1
+----
+INTEGER
+6
+7
+9
+10
+11
+
+query I nosort
+SELECT o.id FROM edge o WHERE o.i16 <> ALL
+  (SELECT COALESCE(i.i16, o.i16) FROM edge i WHERE i.id < o.id) ORDER BY 1
+----
+INTEGER
+0
+1
+2
+3
+4
+
+# The membership conjunct in an inner ON preserves duplicate outer bindings.
+query II nosort
+SELECT c.ct_id, COUNT(*) FROM cities c JOIN zones z ON z.zn_city = c.ct_id
+AND c.ct_id NOT IN (SELECT r.rd_city FROM riders r WHERE r.rd_row < c.ct_id)
+GROUP BY c.ct_id ORDER BY 1
+----
+SMALLINT	BIGINT
+4	7
+5	8
+
+# A proven-empty outer input has no candidate pairs even with a large independent build.
+query I
+SELECT COUNT(*) FROM promos o WHERE o.pm_id NOT IN
+  (SELECT i.fl_row FROM fleet i, zones z WHERE i.fl_row > o.pm_id)
+----
+BIGINT
+0
+
+# A keyless membership conjunct can run inside a keyed EXISTS and uses the middle binding.
+query I nosort
+SELECT z.zn_id FROM zones z WHERE EXISTS (SELECT 1 FROM cities c WHERE c.ct_id = z.zn_city
+  AND c.ct_id = ANY (SELECT r.rd_city FROM riders r WHERE r.rd_row > c.ct_id))
+ORDER BY 1
+----
+INTEGER
+23 values hashing to 1f1ca65db29ffd6df8fd75b0467fee3e6aecea36d49225b2cf8648485b8fb7c3
+
+# A safe nested filter inside the set is checked after its own unnesting.
+query I nosort
+SELECT o.id FROM edge o WHERE o.i16 NOT IN
+  (SELECT i.i16 FROM edge i WHERE i.id < o.id
+    AND EXISTS (SELECT 1 FROM cities c WHERE c.ct_id = i.id))
+ORDER BY 1
+----
+INTEGER
+0
+1
+2
+3
+4
+
+# An independent set can be hashed once when the correlation only reads the outer row.
+query I
+SELECT COUNT(*) FROM fleet o WHERE o.fl_row < 64 AND o.fl_row NOT IN
+  (SELECT i.fl_row FROM fleet i WHERE i.fl_row < 32 AND o.fl_row % 2 = 0 AND o.fl_row < 48)
+----
+BIGINT
+48
+
+# For a NULL-only build, a false or NULL correlation still gives an empty set.
+query I
+SELECT COUNT(*) FROM fleet o WHERE o.fl_row < 64 AND o.fl_row NOT IN
+  (SELECT i.i16 FROM edge i WHERE i.id = 5
+   AND CASE WHEN o.fl_row % 3 = 0 THEN o.fl_row ELSE NULL END < 32)
+----
+BIGINT
+53
+
+# A globally empty set keeps NULL probes even when correlation is TRUE.
+query I
+SELECT COUNT(*) FROM zones o WHERE o.zn_parent NOT IN
+  (SELECT i.pm_id FROM promos i WHERE o.zn_row >= 0)
+----
+BIGINT
+40
+
+# A proven-empty probe still avoids the build when a nested filter is safe after unnesting.
+query I
+SELECT COUNT(*) FROM promos o WHERE o.pm_id NOT IN
+  (SELECT i.fl_row FROM fleet i, zones z WHERE i.fl_row > o.pm_id
+   AND EXISTS (SELECT 1 FROM cities c WHERE c.ct_id = z.zn_city))
+----
+BIGINT
+0
+
+# A constant integer offset preserves distinct probes for an independent lookup.
+query I
+SELECT COUNT(*) FROM fleet o WHERE o.fl_row < 64 AND o.fl_row + 100000 NOT IN
+  (SELECT i.fl_row FROM fleet i WHERE o.fl_row % 2 = 0)
+----
+BIGINT
+64
+
+query I
+SELECT COUNT(*) FROM fleet o WHERE o.fl_row < 64 AND o.fl_row - 100000 NOT IN
+  (SELECT i.fl_row FROM fleet i WHERE o.fl_row % 2 = 0)
+----
+BIGINT
+64
+
+# An exact widening of a nullable key keeps three-valued membership.
+query I
+SELECT COUNT(*) FROM riders o WHERE CAST(o.rd_city AS BIGINT) NOT IN
+  (SELECT i.rd_id FROM riders i WHERE o.rd_row % 2 = 0)
+----
+BIGINT
+120
+
+# A string filter does not supply an exact range for estimating probe rows.
+query I
+SELECT COUNT(*) FROM riders o WHERE o.rd_tier = 'basic' AND o.rd_city NOT IN
+  (SELECT i.rd_city FROM riders i WHERE o.rd_row % 2 = 0)
+----
+BIGINT
+40
