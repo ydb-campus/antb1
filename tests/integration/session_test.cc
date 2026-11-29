@@ -106,12 +106,113 @@ TEST(Session, EmptyKeyedMembershipProbeSkipsBothBuilds) {
   auto session = engine::Session::Make({.threads = 1, .memory_limit = 1024 * 1024}).ValueOrDie();
   ASSERT_TRUE(session->RegisterParquet("promos", {Fixture("star/promos.parquet")}).ok());
   ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
-  const auto count = Count(*session,
-                           "SELECT COUNT(*) FROM promos o WHERE o.pm_id IN "
-                           "(SELECT i.fl_row FROM fleet i WHERE i.fl_zone = o.pm_id) "
-                           "OR o.pm_id = 0");
-  ASSERT_TRUE(count.ok()) << count.status();
-  EXPECT_EQ(*count, 0);
+  for (const auto* input : {"(SELECT pm_id AS y FROM promos)",
+                            "(SELECT pm_id % 2 AS y FROM promos WHERE pm_id > 0 ORDER BY y)",
+                            "(SELECT CAST(fl_row * 10000 AS SMALLINT) AS y FROM fleet LIMIT 0)"}) {
+    SCOPED_TRACE(input);
+    const auto count =
+        Count(*session, std::format("SELECT COUNT(*) FROM {} o WHERE o.y IN "
+                                    "(SELECT i.fl_row FROM fleet i WHERE i.fl_zone = o.y) "
+                                    "OR o.y = 0",
+                                    input));
+    ASSERT_TRUE(count.ok()) << count.status();
+    EXPECT_EQ(*count, 0);
+  }
+  const auto checked_outer = session->Explain(
+      "SELECT COUNT(*) FROM (SELECT CAST(pm_id AS SMALLINT) AS y FROM promos ORDER BY y) o "
+      "WHERE o.y IN (SELECT i.fl_row FROM fleet i WHERE i.fl_zone = o.y) OR o.y = 0");
+  ASSERT_TRUE(checked_outer.ok()) << checked_outer.status();
+  EXPECT_FALSE(checked_outer->contains("Limit 0")) << *checked_outer;
+}
+
+TEST(Session, KeyedMembershipMarkRejectsUnprovedProbeKeysAndInputs) {
+  auto session = NewSession();
+  ASSERT_NE(session, nullptr);
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  for (const auto& [probe, set, reason] : std::to_array<std::array<std::string_view, 3>>({
+           {"CAST(o.fl_row * 10000 AS SMALLINT)",
+            "SELECT i.fl_row FROM fleet i WHERE i.fl_zone = o.fl_zone",
+            "potentially failing probe"},
+           {"o.fl_row",
+            "SELECT i.fl_row FROM fleet i WHERE "
+            "i.fl_zone = CAST(o.fl_row * 10000 AS SMALLINT)",
+            "potentially failing expression"},
+           {"o.fl_row",
+            "SELECT i.fl_row FROM fleet i WHERE "
+            "CAST(i.fl_row * 10000 AS SMALLINT) = o.fl_zone",
+            "potentially failing expression"},
+           {"o.fl_row",
+            "SELECT i.fl_row FROM (SELECT fl_row, fl_zone FROM fleet LIMIT 5) i "
+            "WHERE i.fl_zone = o.fl_zone",
+            "dependent set input"},
+           {"o.fl_row",
+            "SELECT COALESCE(i.fl_row, o.fl_row) FROM fleet i WHERE i.fl_zone = o.fl_zone",
+            "potentially failing expression"},
+           {"o.fl_row", "SELECT DISTINCT i.fl_row FROM fleet i WHERE i.fl_zone = o.fl_zone",
+            "plain query block"},
+           {"o.fl_row",
+            "SELECT i.fl_row FROM fleet i WHERE i.fl_zone = o.fl_zone "
+            "AND EXISTS (SELECT 1 FROM fleet f WHERE f.fl_zone = i.fl_zone)",
+            "potentially failing set input"},
+           {"o.fl_row",
+            "SELECT i.fl_row FROM fleet i WHERE i.fl_zone = o.fl_zone "
+            "AND i.fl_row = (SELECT f.fl_row FROM fleet f)",
+            "potentially failing set input"},
+           {"o.fl_row",
+            "SELECT i.fl_row FROM fleet i JOIN fleet f ON i.fl_zone = f.fl_zone "
+            "AND CAST(i.fl_row * 10000 AS SMALLINT) = f.fl_row WHERE i.fl_zone = o.fl_zone",
+            "potentially failing set input"},
+           {"o.fl_row",
+            "SELECT i.fl_row FROM fleet i WHERE i.fl_zone = o.fl_zone "
+            "ORDER BY CAST(i.fl_row * 10000 AS SMALLINT)",
+            "ORDER BY item"},
+       })) {
+    const std::string sql = std::format(
+        "SELECT COUNT(*) FROM fleet o WHERE {} NOT IN ({}) OR o.fl_row = 0", probe, set);
+    SCOPED_TRACE(sql);
+    const auto result = session->Execute(sql);
+    ASSERT_FALSE(result.ok());
+    const auto detail = plan::GetSqlError(result.status());
+    ASSERT_NE(detail, nullptr) << result.status();
+    EXPECT_EQ(detail->kind(), plan::SqlErrorDetail::Kind::kUnsupported);
+    const auto span = detail->span();
+    EXPECT_EQ(sql.substr(span.offset, span.length), "NOT IN");
+    EXPECT_TRUE(result.status().message().contains(reason)) << result.status();
+  }
+}
+
+TEST(Session, KeyedMembershipMarkRejectsUnsupportedPlacement) {
+  auto session = NewSession();
+  ASSERT_NE(session, nullptr);
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  ASSERT_TRUE(session->RegisterParquet("edge", {Fixture("edge.parquet")}).ok());
+  for (const auto& [sql, reason] :
+       {std::pair{"SELECT COUNT(*) FROM fleet o JOIN fleet m ON o.fl_row = m.fl_row AND "
+                  "(o.fl_row IN (SELECT i.fl_row FROM fleet i WHERE i.fl_zone = o.fl_zone) "
+                  "OR m.fl_row = 0) FULL JOIN fleet f ON f.fl_row = m.fl_row",
+                  "FULL JOIN's left input"},
+        std::pair{"SELECT COUNT(*) FROM fleet o WHERE EXISTS (SELECT 1 FROM fleet m "
+                  "WHERE m.fl_row = o.fl_row AND (m.fl_row IN (SELECT i.fl_row FROM fleet i "
+                  "WHERE i.fl_zone = m.fl_zone AND i.fl_model = o.fl_model) OR m.fl_row = 0))",
+                  "further out than the enclosing one"},
+        std::pair{"SELECT COUNT(*) FROM fleet o GROUP BY o.fl_zone HAVING o.fl_zone = 0 OR "
+                  "o.fl_zone IN (SELECT i.fl_zone FROM fleet i WHERE i.fl_model = o.fl_zone)",
+                  "a correlated subquery in HAVING"},
+        std::pair{"SELECT COUNT(*) FROM edge o WHERE o.i32 IN (SELECT i.i32 FROM edge i "
+                  "WHERE i.i16 = o.i16 AND 1.0/o.d < i.i32) OR o.id = 0",
+                  "sign of a binding's zero"},
+        std::pair{"SELECT COUNT(*) FROM edge o WHERE EXISTS (SELECT 1 FROM edge m "
+                  "WHERE m.i16 = o.i16 AND o.i32 NOT IN "
+                  "(SELECT i.i32 FROM edge i WHERE i.i16 = m.i16))",
+                  "a correlated subquery of NOT IN"}}) {
+    SCOPED_TRACE(sql);
+    const auto result = session->Execute(sql);
+    ASSERT_FALSE(result.ok());
+    const auto detail = plan::GetSqlError(result.status());
+    ASSERT_NE(detail, nullptr);
+    EXPECT_EQ(detail->kind(), plan::SqlErrorDetail::Kind::kUnsupported);
+    EXPECT_TRUE(result.status().message().contains(reason)) << result.status();
+  }
 }
 
 TEST(Session, KeylessMembershipRefusesAnUnsafeSetAfterNestedUnnesting) {

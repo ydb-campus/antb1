@@ -7269,7 +7269,7 @@ LogicalNodePtr SubqueryJoinNode(
         .kind = join.kind,
         .left = std::move(node),
         .right = std::move(join.right),
-        .mark = join.mark,
+        .mark = join.mark,  // the output id of a correlated EXISTS or membership mark
         .membership = join.left_key.id != kNoColumnId
                           ? std::optional(JoinKey{.left = join.left_key, .right = join.right_key})
                           : std::nullopt,

@@ -547,6 +547,34 @@ statements use candidate pairs. On macOS, the first run checked 1,024 pairs and 
 for NOT IN. With both bounds raised to 1,024, each checked 1,048,576 pairs, with respective peaks of 143 KB and
 152 KB. Median query time over five measured runs was 82 ms for IN and 115 ms for NOT IN at the larger size.
 
+## Keyed correlated membership marks
+
+Generate the synthetic `fleet` fixture with `pixi run test -R '^fixtures[.]generate$'`. Run this statement with
+`pixi run antb1 explain --analyze --threads 1 --table fleet=build/dev/fixtures/star/fleet.parquet -c` and the SQL
+as one argument.
+
+```sql
+SELECT COUNT(*) FROM fleet o WHERE o.fl_row < 7488 AND
+  (o.fl_available IN (SELECT i.fl_available FROM fleet i WHERE i.fl_model = o.fl_model AND i.fl_row < 7488)
+   OR o.fl_row < 0);
+```
+
+On macOS the grouped mark visited 7,488 candidate pairs for 7,488 probe rows. The median of five measured Debug
+runs was 11.58 ms and the tracked peak was 2.46 MB. Read `pairs` on the grouped lookup and `peak_memory` on the
+`Total` line. The logical and physical audit against `7af6353b` found no changes among 1,384 previously plannable
+membership queries.
+
+The following case checks the empty-probe shortcut with the same fixture and command.
+
+```sql
+SELECT COUNT(*) FROM (SELECT CAST(fl_row * 10000 AS SMALLINT) AS y FROM fleet LIMIT 0) o
+WHERE o.y IN (SELECT i.fl_row FROM fleet i WHERE i.fl_zone = o.y) OR o.y = 0;
+```
+
+With `--memory-limit 8MiB`, the five-run median fell from 4.80 ms at `d304a73b` to 1.06 ms. Tracked peak
+memory fell from 2.53 MB to 66.44 KB. At `--memory-limit 1MiB`, the earlier plan fails and the new plan
+returns zero.
+
 ## Queries derived from TPC-H
 
 No benchmark runs them yet. When one does, it uses the static build, and its numbers (per-query seconds and their

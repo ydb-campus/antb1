@@ -9902,13 +9902,26 @@ TEST(BinderTest, CorrelatedMembershipMarkReusesAnInnerOnBindingInTheSelectList) 
   EXPECT_EQ(PositionMismatch(*optimized), std::nullopt);
 }
 
+TEST(BinderTest, CorrelatedMembershipMarkRebindsTheSetAcrossVisibilityScopes) {
+  const auto bound = BindSql(
+      "SELECT CASE WHEN o.i32 IN (SELECT i.i16 FROM ok i WHERE i.i16 = i64) THEN 1 ELSE 0 END "
+      "FROM t o JOIN ok m ON o.i16 = m.i16 AND "
+      "(o.i32 IN (SELECT i.i16 FROM ok i WHERE i.i16 = i64) OR m.i16 = 5), t later",
+      MakeCatalog());
+  ASSERT_FALSE(bound.ok());
+  const auto detail = GetSqlError(bound.status());
+  ASSERT_NE(detail, nullptr);
+  EXPECT_EQ(detail->kind(), kBind);
+  EXPECT_TRUE(bound.status().message().contains("ambiguous")) << bound.status();
+}
+
 TEST(BinderTest, CorrelatedMembershipMarkRefusesUnprovedSetsAtTheirOperator) {
   const auto catalog = MakeCatalog();
   for (const auto& [subquery, reason] :
        std::to_array<std::pair<std::string_view, std::string_view>>({
-           {"SELECT u.i16 FROM u WHERE u.i64 < t.i64", "equality-only correlation"},
+           {"SELECT u.i16 FROM u WHERE u.i64 < t.i64", "without an equality key"},
            {"SELECT u.i16 FROM u WHERE u.i64 = t.i64 AND u.i32 > t.i32",
-            "equality-only correlation"},
+            "candidate-pair predicate"},
            {"SELECT CAST(u.i64 AS SMALLINT) FROM u WHERE u.i64 = t.i64", "failing"},
            {"SELECT u.i16 FROM u WHERE u.i64 = t.i64 ORDER BY CAST(u.i32 AS SMALLINT)",
             "ORDER BY item"},
@@ -9924,6 +9937,30 @@ TEST(BinderTest, CorrelatedMembershipMarkRefusesUnprovedSetsAtTheirOperator) {
     EXPECT_EQ(detail->kind(), kUnsupported);
     EXPECT_EQ(SpanText(sql, optimized.status()), "NOT IN");
     EXPECT_TRUE(optimized.status().message().contains(reason)) << optimized.status();
+  }
+}
+
+TEST(BinderTest, KeyedMembershipMarkLimitsBothBuildsOnlyForSafeEmptyProbes) {
+  Catalog catalog = MakeCatalog();
+  ASSERT_TRUE(
+      catalog.Register("empty_outer", std::make_shared<FakeTable>(testing::AllTypesSchema(), 0))
+          .ok());
+  for (const auto& [input, limits] : {
+           std::pair{"(SELECT i32 % 2 AS y FROM empty_outer WHERE i16 > 0 ORDER BY y)", 2U},
+           std::pair{"(SELECT CAST(i64 AS SMALLINT) AS y FROM t LIMIT 0)", 3U},
+           std::pair{"(SELECT CAST(i64 AS SMALLINT) AS y FROM empty_outer ORDER BY y)", 0U},
+       }) {
+    SCOPED_TRACE(input);
+    const auto bound = BindSql(std::format("SELECT COUNT(*) FROM {} o WHERE o.y IN "
+                                           "(SELECT u.i32 FROM u WHERE u.i16 = o.y) OR o.y = 0",
+                                           input),
+                               catalog);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto optimized = Optimize(*bound);
+    ASSERT_TRUE(optimized.ok()) << optimized.status();
+    const auto plan = Explain(*optimized);
+    EXPECT_EQ(CountOf(plan, "Join MARK"), 2U) << plan;
+    EXPECT_EQ(CountOf(plan, "Limit 0"), limits) << plan;
   }
 }
 

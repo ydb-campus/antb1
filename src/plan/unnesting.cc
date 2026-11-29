@@ -437,6 +437,7 @@ std::optional<Mode> ModeOf(JoinKind kind) {
   if (traits.one_row) {
     return Mode::kValue;
   }
+  // UnnestJoin requires membership operands for a null-aware mark.
   if (kind == JoinKind::kNullAwareMark ||
       ((traits.filters_left || traits.appends_mark) && traits.residuals)) {
     return Mode::kLift;
@@ -1318,7 +1319,8 @@ bool SafeBeforeMembership(const Expr& expr) {
 const LogicalNode* FirstUnsafeInnerNode(const LogicalNodePtr& input, bool guarded = false,
                                         const std::set<const LogicalNode*>& existing_inputs = {},
                                         const Expr* deferred_match = nullptr);
-bool ReadsEmptyScan(const LogicalNodePtr& input, bool recognize_zero_limit = false);
+bool ReadsEmptyScan(const LogicalNodePtr& input, bool recognize_zero_limit = false,
+                    const LogicalNode** zero_limit = nullptr);
 
 // Preserve inner maps, with Projects as maps so correlation columns remain available. An
 // item that needs the outer row runs in the final residual, after correlation. Only the selected
@@ -1573,7 +1575,7 @@ arrow::Result<Rewritten> LiftJoin(const Correlation& correlation, const Spine& s
   }
   if (join.kind == JoinKind::kNullAwareMark) {
     if (keys.empty() || !residual.empty()) {
-      return correlation.Refuse("without equality-only correlation");
+      return correlation.Refuse("without an equality key or with a candidate-pair predicate");
     }
     if (deferred_item != nullptr ||
         !std::ranges::all_of(
@@ -1641,8 +1643,11 @@ arrow::Result<Rewritten> LiftJoin(const Correlation& correlation, const Spine& s
   // probe it with far fewer rows.
   const std::optional<int64_t> left_rows = EstimateRows(*left);
   if (join.kind == JoinKind::kNullAwareMark && join.membership.has_value()) {
-    if (ReadsEmptyScan(left, /*recognize_zero_limit=*/true) &&
-        FirstUnsafeInnerNode(left, /*guarded=*/true) == nullptr) {
+    const LogicalNode* zero_limit = nullptr;
+    // A zero limit never requests rows from its input. Still check the outer operators
+    // above that boundary and leave the outer plan in place.
+    if (ReadsEmptyScan(left, /*recognize_zero_limit=*/true, &zero_limit) &&
+        FirstUnsafeInnerNode(left, /*guarded=*/true, {zero_limit}) == nullptr) {
       right = Make(LimitNode{.input = std::move(right), .limit = 0, .span = join.span});
     }
     Rewritten rewritten{.node = nullptr, .right = right};
@@ -2421,17 +2426,23 @@ arrow::Result<LogicalNodePtr> RestrictBindingInput(const Correlation& correlatio
 
 // These unary operators cannot emit a row from an empty scan. Join estimates are
 // deliberately excluded: zero estimated rows is not a proof that a LEFT join may drop rows.
-bool ReadsEmptyScan(const LogicalNodePtr& input, bool recognize_zero_limit) {
+bool ReadsEmptyScan(const LogicalNodePtr& input, bool recognize_zero_limit,
+                    const LogicalNode** zero_limit) {
   if (const auto* scan = std::get_if<ScanNode>(input.get())) {
     return scan->table->exact_row_count() == 0;
   }
   if (const auto* limit = std::get_if<LimitNode>(input.get())) {
-    return (recognize_zero_limit && limit->limit == 0) ||
-           ReadsEmptyScan(limit->input, recognize_zero_limit);
+    if (recognize_zero_limit && limit->limit == 0) {
+      if (zero_limit != nullptr) {
+        *zero_limit = input.get();
+      }
+      return true;
+    }
+    return ReadsEmptyScan(limit->input, recognize_zero_limit, zero_limit);
   }
   if (std::holds_alternative<ProjectNode>(*input) || std::holds_alternative<ComputeNode>(*input) ||
       std::holds_alternative<FilterNode>(*input) || std::holds_alternative<SortNode>(*input)) {
-    return ReadsEmptyScan(InputsOf(*input).front(), recognize_zero_limit);
+    return ReadsEmptyScan(InputsOf(*input).front(), recognize_zero_limit, zero_limit);
   }
   return false;
 }
