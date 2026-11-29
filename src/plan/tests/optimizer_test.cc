@@ -1155,7 +1155,7 @@ TEST(OptimizerTest, AggregateWindowFindsTheSummaryOnEitherBuildSide) {
   const auto bound = BindSql(
       "WITH d AS (SELECT i,b,SUM(p) AS v FROM dec GROUP BY i,b)"
       " SELECT a.i,a.b,m.mean FROM d a JOIN (SELECT i,AVG(v) AS mean FROM d GROUP BY i) m"
-      " ON a.i=m.i ORDER BY a.i,a.b",
+      " ON a.i=m.i AND m.mean>a.v ORDER BY a.i,a.b",
       MakeCatalog());
   ASSERT_TRUE(bound.ok()) << bound.status();
   for (const auto build : {BuildSide::kLeft, BuildSide::kRight}) {
@@ -1178,6 +1178,82 @@ TEST(OptimizerTest, AggregateWindowFindsTheSummaryOnEitherBuildSide) {
     EXPECT_NE(Find<WindowNode>(optimized.root), nullptr) << Explain(optimized);
     EXPECT_EQ(Find<JoinNode>(optimized.root), nullptr) << Explain(optimized);
     EXPECT_EQ(PositionMismatch(optimized), std::nullopt);
+  }
+  const auto without_residual = Optimized(
+      "WITH d AS (SELECT i,b,SUM(p) AS v FROM dec GROUP BY i,b)"
+      " SELECT a.i,a.b,m.mean FROM d a JOIN (SELECT i,AVG(v) AS mean FROM d GROUP BY i) m"
+      " ON a.i=m.i ORDER BY a.i,a.b");
+  EXPECT_NE(Find<WindowNode>(without_residual.root), nullptr) << Explain(without_residual);
+}
+
+TEST(OptimizerTest, AggregateWindowKeepsJoinsWithoutASafeWindowEquivalent) {
+  auto catalog = MakeCatalog();
+  const auto schema = catalog.Find("dec")->schema();
+  ASSERT_TRUE(
+      catalog.Register("unknown_rows", std::make_shared<testing::FakeTable>(schema, std::nullopt))
+          .ok());
+  ASSERT_TRUE(
+      catalog
+          .Register("large", std::make_shared<testing::FakeTable>(schema, int64_t{4'000'000'000}))
+          .ok());
+  const auto paired =
+      arrow::schema({arrow::field("i", arrow::int32()), arrow::field("b", arrow::int32()),
+                     arrow::field("p", arrow::decimal128(15, 2))});
+  ASSERT_TRUE(catalog.Register("paired", std::make_shared<testing::FakeTable>(paired, 10)).ok());
+  static constexpr std::string_view kDetail = "SELECT i,b,SUM(p) AS v FROM dec GROUP BY i,b";
+  static constexpr std::string_view kSummary = "SELECT i,AVG(v) AS mean FROM d GROUP BY i";
+  static constexpr std::string_view kOn = "a.i=m.i AND a.v<m.mean";
+  struct Case {
+    std::string_view detail = kDetail;
+    std::string_view summary = kSummary;
+    std::string_view on = kOn;
+  };
+  for (const auto& test : std::vector<Case>{
+           // The summary must be grouped by exactly the integer join key.
+           {.summary = "SELECT i,b,AVG(v) AS mean FROM d GROUP BY i,b",
+            .on = "a.i=m.i AND a.b=m.b AND a.v<m.mean"},
+           {.detail = "SELECT r AS i,b,SUM(p) AS v FROM dec GROUP BY r,b"},
+           {.summary = "SELECT i,AVG(v) AS mean,COUNT(*) AS n FROM d GROUP BY i"},
+           {.summary = "SELECT i,AVG(v) AS mean,1 AS n FROM d GROUP BY i"},
+           {.summary = "SELECT b AS i,AVG(v) AS mean FROM d GROUP BY b"},
+           {.summary = "SELECT i,MIN(v) AS mean FROM d GROUP BY i"},
+           {.summary = "SELECT i,AVG(b) AS mean FROM d GROUP BY i"},
+           // Each participating detail row has one narrow, exact SUM.
+           {.detail = "SELECT i,r AS b,SUM(p) AS v FROM dec GROUP BY i,r"},
+           {.detail = "SELECT i,b,SUM(z) AS v FROM dec GROUP BY i,b"},
+           {.detail = "SELECT i,b,SUM(f) AS v FROM dec GROUP BY i,b"},
+           {.detail = "SELECT i,b,MAX(p) AS v FROM dec GROUP BY i,b"},
+           {.detail = "SELECT i,b,SUM(p) AS v,COUNT(*) AS n FROM dec GROUP BY i,b"},
+           {.detail = "SELECT i,b,SUM(p) AS v FROM unknown_rows GROUP BY i,b"},
+           {.detail = "SELECT i,b,SUM(p) AS v FROM dec WHERE p<r GROUP BY i,b"},
+           {.detail = "SELECT i,b+1 AS b,SUM(p) AS v FROM dec GROUP BY i,b+1"},
+           {.detail = "SELECT i,b,SUM(p) AS v FROM paired GROUP BY i,b",
+            .on = "a.b=m.i AND a.v<m.mean"},
+           {.detail = "SELECT l.i,l.b,SUM(l.p) AS v FROM large l JOIN large r ON l.i=r.i "
+                      "GROUP BY l.i,l.b"},
+           {.detail = "SELECT l.i,l.b,SUM(l.p) AS v FROM dec l JOIN unknown_rows r ON l.i=r.i "
+                      "GROUP BY l.i,l.b"},
+           {.detail = "SELECT l.i,l.b,SUM(l.p) AS v FROM unknown_rows l JOIN dec r ON l.i=r.i "
+                      "GROUP BY l.i,l.b"},
+           {.detail = "SELECT l.i,l.b,SUM(l.p) AS v FROM dec l JOIN dec r ON l.i=r.i AND l.p<r.p "
+                      "GROUP BY l.i,l.b"},
+           {.detail = "SELECT l.i,l.b,SUM(l.p) AS v FROM dec l LEFT JOIN dec r ON l.i=r.i "
+                      "GROUP BY l.i,l.b"},
+           // Extra conjuncts and conversions in the residual stay on the join.
+           {.on = "a.i=m.i AND a.v<m.mean AND a.b>m.mean"},
+           {.on = "a.i=m.i AND a.v<m.i"},
+           {.on = "a.i=m.i AND a.v IS DISTINCT FROM m.mean"},
+           {.on = "a.i=m.i AND (a.v<m.mean OR a.b<m.mean)"},
+           {.on = "a.i=m.i AND a.v<(CAST(m.mean AS SMALLINT)*1e0)"}}) {
+    const auto query =
+        std::format("WITH d AS ({}) SELECT a.*,m.* FROM d a JOIN ({}) m ON {} ORDER BY a.i,a.b",
+                    test.detail, test.summary, test.on);
+    SCOPED_TRACE(query);
+    const auto bound = BindSql(query, catalog);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto plan = Optimized(*bound);
+    EXPECT_EQ(Find<WindowNode>(plan.root), nullptr) << Explain(plan);
+    EXPECT_NE(Find<JoinNode>(plan.root), nullptr) << Explain(plan);
   }
 }
 
