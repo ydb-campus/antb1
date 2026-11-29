@@ -1497,11 +1497,21 @@ arrow::Result<Rewritten> LiftJoin(const Correlation& correlation, const Spine& s
     ARROW_ASSIGN_OR_RAISE(auto mapped, MembershipMaps(correlation, spine, item, false));
     right = std::move(mapped.right);
   }
-  if (keys.empty() && !Traits(join.kind).single_match &&
-      (!join.membership.has_value() || join.kind != JoinKind::kSemi || deferred_item != nullptr)) {
-    // ADR 0023: as a LEFT JOIN without one does in ADR 0022, since the hash table and the
-    // candidate pairs need a key (ADR 0040's decision 3).
+  if (keys.empty() && join.membership.has_value() &&
+      (join.kind != JoinKind::kSemi || deferred_item != nullptr)) {
+    // SQ11's existence joins can use residuals alone. Membership still needs a key where the
+    // selected item is deferred or the join has to track NULLs per binding.
     return correlation.Refuse("without a key");
+  }
+  if (keys.empty() && !join.membership.has_value() && Traits(join.kind).nested_loop &&
+      std::ranges::none_of(residual,
+                           [&correlation](const ExprPtr& predicate) {
+                             return SidesOf(*predicate, correlation.outer).inner;
+                           }) &&
+      FirstUnsafeInnerNode(right, /*guarded=*/true) == nullptr) {
+    // With only outer predicates, a single inner row proves nonemptiness for every binding.
+    // Keep evaluating the whole input when a later row could raise a SQL evaluation error.
+    right = Make(LimitNode{.input = std::move(right), .limit = 1, .span = join.span});
   }
 
   if (!outer_keys.empty()) {

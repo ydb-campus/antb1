@@ -1770,15 +1770,14 @@ TEST_F(HashJoinTest, MisuseIsInvalid) {
                                        BuildSide::kLeft, {}, true)
                     .ok());
   }
-  // A keyless build: a one-row join's, or a nested loop's (inner, left, full: ADR 0040), but never
-  // a semi, anti, null-aware anti or mark join's.
+  // A keyless build belongs to a one-row or nested-loop join. Null-aware joins still need a key.
   for (const plan::JoinKind kind :
-       {plan::JoinKind::kSemi, plan::JoinKind::kAnti, plan::JoinKind::kNullAwareAnti,
-        plan::JoinKind::kNullAwareMark, plan::JoinKind::kMark}) {
+       {plan::JoinKind::kNullAwareAnti, plan::JoinKind::kNullAwareMark}) {
     EXPECT_TRUE(make(probe(), build_of(kind, keyless), {}, {}).IsInvalid());
   }
   for (const plan::JoinKind kind :
-       {plan::JoinKind::kInner, plan::JoinKind::kLeft, plan::JoinKind::kFull}) {
+       {plan::JoinKind::kInner, plan::JoinKind::kLeft, plan::JoinKind::kFull, plan::JoinKind::kSemi,
+        plan::JoinKind::kAnti, plan::JoinKind::kMark}) {
     EXPECT_TRUE(make(probe(), build_of(kind, keyless), {}, {}).ok()) << plan::ToString(kind);
     EXPECT_TRUE(make(probe(), build_of(kind, keyless), {}, {residual}).ok());
     EXPECT_TRUE(make(probe(), build_of(kind, keyless), {0}, {}).IsInvalid()) << "a probe key";
@@ -5996,9 +5995,12 @@ TEST_F(HashJoinTest, EveryKindDoesWhatItsTraitsSay) {
           if (empty_build && plan::EmptyBuildEmptiesJoin(kind)) {
             EXPECT_EQ(rows.size(), 0U) << "EmptyBuildEmptiesJoin";
           }
-          if (keyless && traits.nested_loop) {  // every pair is a match: a cross product, padded
+          if (keyless && traits.nested_loop && traits.outputs_right) {
             const auto pairs = static_cast<std::size_t>(build_rows) * pids.size();
             EXPECT_EQ(rows.size(), build_rows == 0 && traits.pads_right ? pids.size() : pairs);
+          } else if (keyless && traits.filters_left) {
+            const bool keeps = traits.drops_unmatched_left == (build_rows > 0);
+            EXPECT_EQ(rows.size(), keeps ? pids.size() : 0U);
           }
         }
       }
@@ -6411,6 +6413,7 @@ TEST_F(HashJoinPlanTest, NestedLoopsMatchTheReference) {
         std::string label;
         plan::LogicalNodePtr root;
         Rows expected;
+        std::size_t width = 6;
       };
       std::vector<Case> cases;
       cases.push_back(Case{.label = "inner",
@@ -6439,8 +6442,26 @@ TEST_F(HashJoinPlanTest, NestedLoopsMatchTheReference) {
                            .root = JoinOf(plan::JoinKind::kFull, ScanOf(probe_table, "p"),
                                           ScanOf(build_table, "b"), {}, {}, residual_of(0, 3)),
                            .expected = ReferenceFull(probe_rows, build_rows, {}, {}, 3, 3, holds)});
+      for (const auto kind :
+           {plan::JoinKind::kSemi, plan::JoinKind::kAnti, plan::JoinKind::kMark}) {
+        const auto expected = ReferenceOf(kind, probe_rows, build_rows, {}, {}, 3, holds);
+        for (const auto side : {BuildSide::kRight, BuildSide::kLeft}) {
+          if (side == BuildSide::kLeft && !plan::Traits(kind).may_build_left) {
+            continue;
+          }
+          cases.push_back(Case{.label = std::format("{} building on its {}", plan::ToString(kind),
+                                                    plan::ToString(side)),
+                               .root = Node(plan::JoinNode{.kind = kind,
+                                                           .left = ScanOf(probe_table, "p"),
+                                                           .right = ScanOf(build_table, "b"),
+                                                           .residual = residual_of(0, 3),
+                                                           .build = side}),
+                               .expected = expected,
+                               .width = plan::Traits(kind).appends_mark ? 4U : 3U});
+        }
+      }
       for (const Case& c : cases) {
-        const auto plan = PlanOf(c.root, 6);
+        const auto plan = PlanOf(c.root, c.width);
         const Rows expected = sorted(c.expected);
         if (conditions == 0 && rows > 0 && c.label == "inner") {
           EXPECT_EQ(expected.size(), probe_rows.size() * build_rows.size()) << "a cross product";

@@ -71,6 +71,14 @@ It was to be accepted when OJ4c was built, and it was. Decisions 7 and 8 were re
 3. **Semi, anti and null-aware anti joins stay keyed.** Unnesting still needs a key, so a correlated subquery whose
    correlation has no equality exits 4 as today ([ADR 0023](0023-unnesting.md)).
 
+   Update (2026-11-29, first SQ11 slice). Plain correlated EXISTS and NOT EXISTS can use keyless semi, anti and
+   two-valued mark joins. They use the existing nested-loop candidate ranges and bounded residual batches.
+   Such a mark is TRUE if at least one pair passes and FALSE for an empty build or if every residual is FALSE
+   or NULL. The ordinary semi and anti joins can use either build side, and the mark builds on the right.
+   When the correlation reads only outer columns and the inner input is safe to truncate, keep one inner row
+   to witness nonemptiness. A potentially failing inner input keeps its full evaluation.
+   The keyless membership rules are a separate SQ11 slice.
+
 ### The plan
 
 1. **The traits** ([ADR 0037](0037-tpcds-roadmap.md)'s OJ1 table, `join_kind.h`):

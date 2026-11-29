@@ -36,10 +36,14 @@ TEST(JoinKindTest, EachKindHasItsRow) {
            Row{.kind = JoinKind::kSemi,
                .traits = {.filters_left = true,
                           .drops_unmatched_left = true,
+                          .nested_loop = true,
                           .residuals = true,
                           .may_build_left = true}},
            Row{.kind = JoinKind::kAnti,
-               .traits = {.filters_left = true, .residuals = true, .may_build_left = true}},
+               .traits = {.filters_left = true,
+                          .nested_loop = true,
+                          .residuals = true,
+                          .may_build_left = true}},
            Row{.kind = JoinKind::kNullAwareAnti,
                .traits = {.filters_left = true, .null_aware = true}},
            Row{.kind = JoinKind::kSingle,
@@ -57,7 +61,8 @@ TEST(JoinKindTest, EachKindHasItsRow) {
                           .residuals = true}},
            Row{.kind = JoinKind::kNullAwareMark,
                .traits = {.null_aware = true, .appends_mark = true}},
-           Row{.kind = JoinKind::kMark, .traits = {.residuals = true, .appends_mark = true}},
+           Row{.kind = JoinKind::kMark,
+               .traits = {.nested_loop = true, .residuals = true, .appends_mark = true}},
        }) {
     SCOPED_TRACE(ToString(row.kind));
     const JoinKindTraits traits = Traits(row.kind);
@@ -79,7 +84,7 @@ TEST(JoinKindTest, EachKindHasItsRow) {
 // The properties are about rows and columns, so some pairs exclude each other whatever a new kind
 // adds: a filter of the left input outputs no right column and pads nothing; a padded row carries
 // both inputs' columns; a one-row join has a single right row and nothing to refine; a nested loop
-// (ADR 0040) outputs both inputs and has residuals to decide its matches, all it has without keys;
+// (ADR 0040) has residuals to decide its matches, all it has without keys;
 // NOT IN is a filter or a mark; a join that drops its unmatched left rows does not pad them; a mark
 // join outputs each left row once and no right column, and builds on its right input only.
 TEST(JoinKindTest, EveryRowIsConsistent) {
@@ -101,7 +106,6 @@ TEST(JoinKindTest, EveryRowIsConsistent) {
       EXPECT_FALSE(traits.null_aware);
     }
     if (traits.nested_loop) {
-      EXPECT_TRUE(traits.outputs_right);
       EXPECT_TRUE(traits.residuals);
       EXPECT_FALSE(traits.null_aware);
     }

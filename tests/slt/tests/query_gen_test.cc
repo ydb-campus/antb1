@@ -2639,7 +2639,7 @@ TEST(QueryGenerator, CorrelatedExistsWritesAKeyAndAnOptionalResidual) {
       Union(kSupportedFeatures, {Feature::kCorrelatedExists})
           .Minus({Feature::kLayout, Feature::kKeywordCase, Feature::kCorrelatedIn,
                   Feature::kNestedCorrelation, Feature::kMiddleEqualityExists,
-                  Feature::kDerivedCorrelation});
+                  Feature::kDerivedCorrelation, Feature::kKeylessExists});
   const auto gen = MakeOver(JoinTables(), 71, {.supported = plain, .target_percent = 0});
   int exists = 0;
   int negated = 0;
@@ -6145,6 +6145,38 @@ TEST(QueryGenerator, CorrelatedMembershipBoundsRepeatedKeys) {
   }
   EXPECT_TRUE(sampled);
   EXPECT_TRUE(sampled_mixed);
+}
+
+TEST(QueryGenerator, KeylessExistenceBoundsCandidatePairs) {
+  const auto generator = [](int64_t rows) {
+    auto tables = JoinTables();
+    for (auto& table : tables) {
+      table.rows = rows;
+    }
+    return MakeOver(std::move(tables), 71,
+                    {.supported = kSupportedFeatures.Minus({Feature::kCommaJoin, Feature::kJoinOn,
+                                                            Feature::kLayout, Feature::kKeywordCase,
+                                                            Feature::kCorrelatedExistsMark}),
+                     .target_percent = 0});
+  };
+  const auto within = generator(100);
+  const auto above = generator(101);
+  bool exists = false;
+  bool not_exists = false;
+  for (uint64_t i = 0; i < 2000; ++i) {
+    EXPECT_FALSE(above.Generate(i).features.Has(Feature::kKeylessExists)) << i;
+    const auto query = within.Generate(i);
+    if (query.features.Has(Feature::kKeylessExists)) {
+      EXPECT_TRUE(query.features.Has(Feature::kCorrelatedExists));
+      if (query.sql.contains("NOT EXISTS(")) {
+        not_exists = true;
+      } else {
+        exists = true;
+      }
+    }
+  }
+  EXPECT_TRUE(exists);
+  EXPECT_TRUE(not_exists);
 }
 
 TEST(QueryGenerator, CorrelatedMembershipDrawsBothPolarities) {

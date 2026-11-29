@@ -591,20 +591,20 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
   select item, `ORDER BY`, a `GROUP BY` key or an aggregate's argument (below): the binder plans it as a dependent join,
   which the optimizer's unnesting pass turns into ordinary joins
   ([ADR 0023](adr/0023-unnesting.md)).
-  `EXISTS` and `NOT EXISTS` become a semi or anti join, keyed on the equality they correlate through (or on an `IS NOT
-  DISTINCT FROM`, a NULL-equal key: an outer NULL has the inner NULLs, OJ5b), over a block of
-  `FROM` and `WHERE`. SQ8b also answers correlated blocks with `GROUP BY`, `HAVING`, `DISTINCT`,
+  Over a block of `FROM` and `WHERE`, `EXISTS` and `NOT EXISTS` become a semi or anti join. An equality can supply
+  the join key, as can `IS NOT DISTINCT FROM` (a NULL-equal key, so an outer NULL matches inner NULLs, OJ5b).
+  SQ8b also answers correlated blocks with `GROUP BY`, `HAVING`, `DISTINCT`,
   `LIMIT`, `OFFSET` and ungrouped aggregates. Grouping preserves the correlation keys; an ungrouped aggregate
   has one row even over empty input, which its `HAVING` may reject. A positive `LIMIT` does not change existence,
   `LIMIT 0` gives FALSE, and `OFFSET n` tests whether more than n rows survive per binding (after grouping,
   `HAVING` and `DISTINCT`). Grouping and a nonzero offset require an inner equivalent of every outer column
   the block reads. Grouping sets containing an empty set among other sets
   remain SQ16. Under `OR`, `NOT` or `CASE`, and in the select items, `ORDER BY`, `GROUP BY` keys and
-  aggregate arguments where a correlated value stands, a correlated `EXISTS` over such a block is a mark join on the
-  same keys (ADR 0041's SQ8a), two-valued: TRUE where the block has a row that passes its keys and its other conjuncts,
-  else FALSE -- a NULL key, a conjunct that is NULL and a block without rows all give FALSE, never NULL, so `NOT EXISTS`
-  is the `NOT` over the mark, and `EXISTS (q) OR NOT EXISTS (q)` keeps every row. A conjunct of the block that reads the
-  outer block is a residual of the mark, so it marks the outer row FALSE and never drops it. The mark joins in the slot
+  aggregate arguments where a correlated value stands, a correlated `EXISTS` over such a block is a two-valued
+  mark join (ADR 0041's SQ8a). The mark is TRUE where the block has a row that passes its keys, if any, and its other
+  conjuncts, and FALSE otherwise. `NOT EXISTS` negates the mark, so `EXISTS (q) OR NOT EXISTS (q)` keeps every row.
+  A conjunct that reads the outer block is a residual of the mark, so it marks the outer row FALSE and never drops
+  it. The mark joins in the slot
   of the clause that binds it, as a value does (one text written twice in a slot is one mark, a select item's waits in
   the slot's tail), while a top-level `EXISTS` conjunct written like a mark plants its own semi or anti join; a
   `NOT NOT EXISTS` is a mark under two `NOT`s.
@@ -694,8 +694,12 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
   needs no such restriction. An equality between computed expressions on separate sides can supply that key.
   A correlated membership predicate under `OR`, `NOT` or `CASE` remains SQ12, and a per-binding `LIMIT` or
   `OFFSET` that selects set values remains SQ14 (`LIMIT 0` is an empty set).
+  A plain correlated `EXISTS` or `NOT EXISTS` with no usable equality uses a nested-loop semi, anti, or
+  two-valued mark join (SQ11). Each build row is a candidate and only a TRUE correlation predicate makes it a
+  match. An empty build makes `EXISTS` false and `NOT EXISTS` true. Candidate pairs are processed in bounded
+  batches under the existing memory budget. Keyed plans are preferred when an equality supplies a key.
   Every other correlated shape
-  is exit code 4: a correlated `EXISTS` without a key or whose grouping or offset needs an outer column
+  is exit code 4: a correlated `EXISTS` whose grouping or offset needs an outer column
   without an inner equivalent, a correlated scalar subquery with `LIMIT` or `OFFSET` or whose outer
   column has neither an inner equivalent nor a supported scalar binding domain, an `IN` or `NOT IN` conjunct in a
   correlated scalar subquery's `HAVING`, a compound

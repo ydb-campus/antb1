@@ -87,10 +87,11 @@ constexpr JoinKindTraits Traits(JoinKind kind) {
     case JoinKind::kSemi:
       return {.filters_left = true,
               .drops_unmatched_left = true,
+              .nested_loop = true,
               .residuals = true,
               .may_build_left = true};
     case JoinKind::kAnti:
-      return {.filters_left = true, .residuals = true, .may_build_left = true};
+      return {.filters_left = true, .nested_loop = true, .residuals = true, .may_build_left = true};
     case JoinKind::kNullAwareAnti:
       return {.filters_left = true, .null_aware = true};
     case JoinKind::kSingle:
@@ -110,7 +111,7 @@ constexpr JoinKindTraits Traits(JoinKind kind) {
     case JoinKind::kNullAwareMark:
       return {.null_aware = true, .appends_mark = true};
     case JoinKind::kMark:
-      return {.residuals = true, .appends_mark = true};
+      return {.nested_loop = true, .residuals = true, .appends_mark = true};
   }
   return {};
 }
