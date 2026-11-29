@@ -735,11 +735,10 @@ constexpr int64_t kFilterBuildShare = 16;
 // so what it rejects has to be nearly all of them (CanFilterRows carries the two measurements).
 constexpr int64_t kFilterKeySpanShare = 8;
 
-// What a scan of this part pipeline may be filtered by: the key filter one join's build published,
-// and the position of the probe key in `scan`'s field list; none when no join of the pipeline
-// offers one this scan can apply. The conditions, in order:
+// A key filter a join of this part pipeline can offer the scan, and the position of the probe key
+// in `scan`'s field list. The conditions, in order:
 //
-//   - any join of the pipeline is a candidate, and `ProbeKeyOf` chooses among them. A key index
+//   - any join of the pipeline is a candidate, and `KeyScanOf` checks them. A key index
 //     from a join above the innermost is not a column index at the scan as it stands: the chain
 //     down passes through joins, each of which prepends its left input's width where the pipeline
 //     continues into its right, so the walk subtracts that width as it descends -- the hazard
@@ -761,26 +760,23 @@ constexpr int64_t kFilterKeySpanShare = 8;
 // require different things of the scan itself.
 //
 // Called per part, from the part's own pipeline build, which is why the build has already finished
-// and `key_filter()` is there to read (hash_join.cc's PrepareBuilds). The last condition is the
-// only one of these a plan cannot decide, which is why it is a step of its own (ProbeKeyAt) --
-// and why the type test has to be stated there rather than ridden in on a null filter, which is
-// how it used to be enforced.
+// and `key_filter()` is there to read (hash_join.cc's PrepareBuilds). KeyScanOf checks whether
+// the finished build published a filter after ProbeKeyAt checks the shape and key type.
 struct ProbeKey {
-  const JoinBuild* build = nullptr;  // from ProbeKeyOf: its key_filter() is published and not null
-  int column = 0;                    // a position in scan.fields, of the probe's one key
+  const JoinBuild* build = nullptr;
+  int column = 0;  // a position in scan.fields, of the probe's one key
   // Whether joins of this pipeline run BELOW the one that published the filter. Where they do, a
   // row the filter clears is a row those joins never probe and never gather either, so what the
   // filter has to beat is their cost and not only the publishing join's -- which is the same
   // distinction ADR 0029 draws for D5 and the reason a direct-layout build can be worth reading
   // here where it is not worth reading at the innermost join.
   bool joins_below = false;
+  bool crosses_probe_error_check = false;
 };
 
-// ProbeKeyOf's conditions on the join and on the chain down to the scan, every one of them a fact
-// of the plan. The one condition that is not -- the build having published its filter, which it
-// makes in its finish -- is ProbeKeyOf's own, and so **the key this returns may have no filter to
-// read**: only ProbeKeyOf, for a run, and KeyFilterCandidates, for a report of what the planner
-// decided, may call it.
+// The conditions on the join and the chain down to the scan are facts of the plan. KeyScanOf
+// checks at run time whether the build actually published a filter; KeyFilterCandidates uses
+// this function to report what the plan could do.
 // The probe key of one join of the pipeline, `from_innermost` levels above the deepest. Every join
 // of a left-deep pipeline probes the same scan, so each of them has a filter to offer it; the
 // deepest is not always the one worth taking, since a pipeline whose innermost join reduces nothing
@@ -835,6 +831,7 @@ std::optional<ProbeKey> ProbeKeyAt(const plan::ScanNode& scan, const PipelineBui
   //
   // Nothing but a Filter and a Join may stand in the chain: a Compute appends, a Project reorders
   // and an aggregate replaces the row, so any of them ends the walk.
+  bool crosses_probe_error_check = false;
   for (const plan::LogicalNode* n = PipelineInput(*join); n != nullptr;) {
     if (std::holds_alternative<plan::ScanNode>(*n)) {
       if (&std::get<plan::ScanNode>(*n) != &scan) {
@@ -842,8 +839,10 @@ std::optional<ProbeKey> ProbeKeyAt(const plan::ScanNode& scan, const PipelineBui
       }
       break;
     }
-    if (std::holds_alternative<plan::FilterNode>(*n)) {
-      n = PipelineInput(*n);
+    if (const auto* filter = std::get_if<plan::FilterNode>(n)) {
+      crosses_probe_error_check = crosses_probe_error_check ||
+                                  !std::ranges::all_of(filter->predicates, plan::CanSkipPredicate);
+      n = filter->input.get();
       continue;
     }
     const auto* below = std::get_if<plan::JoinNode>(n);
@@ -860,6 +859,8 @@ std::optional<ProbeKey> ProbeKeyAt(const plan::ScanNode& scan, const PipelineBui
     if (IsRightJoin(*n)) {
       return std::nullopt;
     }
+    crosses_probe_error_check = crosses_probe_error_check || !below->residual.empty() ||
+                                plan::Traits(below->kind).single_match;
     // Which input the pipeline descends into, asked of the join and not of the pointer: the two
     // inputs of a join are distinct nodes today, and `next == below->right.get()` would be the
     // same test, but it leans on that where `build` says it outright.
@@ -900,7 +901,10 @@ std::optional<ProbeKey> ProbeKeyAt(const plan::ScanNode& scan, const PipelineBui
   if (std::cmp_greater_equal(column, scan.fields.size())) {
     return std::nullopt;
   }
-  return ProbeKey{.build = build.get(), .column = column, .joins_below = from_innermost > 0};
+  return ProbeKey{.build = build.get(),
+                  .column = column,
+                  .joins_below = from_innermost > 0,
+                  .crosses_probe_error_check = crosses_probe_error_check};
 }
 
 // The field of `scan` a key filter could be applied to, as a position in `scan.fields`: every
@@ -931,7 +935,7 @@ std::string ScanFieldName(const plan::ScanNode& scan, int column) {
 }
 
 // Whether `scan` can reject rows with the build's filter, row by row as it decodes them (ADR
-// 0029's D1). Beyond ProbeKeyOf's conditions this needs the table to support a scan filter at all
+// 0029's D1). Beyond ProbeKeyAt's conditions this needs the table to support a scan filter at all
 // over the fields it reads, the build to have come out hashed rather than direct, and the build to
 // be small enough that the filter's own cost is worth paying.
 bool CanFilterRows(const plan::ScanNode& scan, const ProbeKey& key) {
@@ -1002,38 +1006,6 @@ bool CanFilterRows(const plan::ScanNode& scan, const ProbeKey& key) {
   return table->num_rows() <= *probe_rows / kFilterBuildShare;
 }
 
-// The key filter the pipeline offers `scan`, the innermost join's first: that is the only one
-// today's answer can be, and taking it unconditionally keeps every decision this already made.
-// Only where the innermost join published no filter at all -- a build past `KeyFilter::kMaxBytes`,
-// so no filter and no part pruning either, which is Q05's and Q09's 150,000,000-row `orders` build
-// -- does this look further up, and then it takes a key only when the filter would actually be
-// read: `CanFilterRows` prices the case, and a candidate that cannot pay leaves the scan as it was
-// rather than trading its rows for a worse plan. D2's part pruning follows the same key, which is
-// an addition and not a change -- where this looks up at all, there was no key to prune with.
-arrow::Result<std::optional<ProbeKey>> ProbeKeyOf(const plan::ScanNode& scan,
-                                                  const PipelineBuilds* builds,
-                                                  const std::optional<LateScan>& late) {
-  const std::size_t joins = builds == nullptr ? 0 : builds->joins.size();
-  for (std::size_t i = 0; i < joins; ++i) {
-    const std::optional<ProbeKey> key = ProbeKeyAt(scan, builds, late, i);
-    if (!key.has_value()) {
-      continue;
-    }
-    // This join offers its filter to this scan. A range over several domains can admit files
-    // its independent builds would skip. Retry before any such probe part is opened.
-    if (key->build->needs_pruning_retry()) {
-      return arrow::Status::Invalid("cannot preserve part pruning for a combined join build");
-    }
-    if (key->build->key_filter() == nullptr) {
-      continue;
-    }
-    if (i == 0 || CanFilterRows(scan, *key)) {
-      return key;
-    }
-  }
-  return std::nullopt;
-}
-
 // Whether part `part` of `scan` holds no key the build `key` names published, so that it matches
 // nothing and need not be read at all: no open, no decode, no filtering (ADR 0029's D2).
 //
@@ -1063,24 +1035,45 @@ bool PartHasNoKey(const plan::ScanNode& scan, const ProbeKey& key, int64_t part)
   return !key.build->key_filter()->MayHoldAKeyIn(*stats->min, *stats->max);
 }
 
-// What a hash join's build says about part `part` of `scan`: both halves of ADR 0029, resolved
-// together because they share every condition on the join (ProbeKeyOf) and differ only in what they
-// then ask of the scan. None when neither applies.
+// Any eligible build can rule out a part (D2). For parts that survive, D1 still prefers the
+// innermost join: if it published a filter, it alone gets the row-filter slot, subject to the
+// cost gate. Otherwise take the first higher join that passes the gate.
 arrow::Result<std::optional<TableScanOperator::KeyScan>> KeyScanOf(
     const plan::ScanNode& scan, const PipelineBuilds* builds, const std::optional<LateScan>& late,
     int64_t part) {
-  ARROW_ASSIGN_OR_RAISE(const auto key, ProbeKeyOf(scan, builds, late));
-  if (!key.has_value()) {
-    return std::nullopt;
+  std::optional<TableScanOperator::KeyScan> row_filter;
+  bool choose_rows = true;
+  const std::size_t joins = builds == nullptr ? 0 : builds->joins.size();
+  for (std::size_t i = 0; i < joins; ++i) {
+    const std::optional<ProbeKey> key = ProbeKeyAt(scan, builds, late, i);
+    if (!key.has_value()) {
+      continue;
+    }
+    // Retry if the build belongs to the original search or can provide additional pruning.
+    // A combined build can request a retry even when it did not publish a filter.
+    if ((choose_rows || !key->crosses_probe_error_check) && key->build->needs_pruning_retry()) {
+      return arrow::Status::Invalid("cannot preserve part pruning for a combined join build");
+    }
+    const auto& filter = key->build->key_filter();
+    if (filter == nullptr) {
+      continue;
+    }
+    const bool filter_rows = choose_rows && CanFilterRows(scan, *key);
+    // Keep the original key choice, including its row filter. Additional pruning must preserve
+    // intervening predicate, residual and scalar cardinality checks.
+    const bool original_pruning_key = choose_rows && (i == 0 || filter_rows);
+    if ((original_pruning_key || !key->crosses_probe_error_check) &&
+        PartHasNoKey(scan, *key, part)) {
+      // TableScanOperator skips the part before opening it or using a row filter.
+      return TableScanOperator::KeyScan{
+          .filter = nullptr, .column = key->column, .part_has_no_key = true};
+    }
+    if (filter_rows) {
+      row_filter = TableScanOperator::KeyScan{.filter = filter, .column = key->column};
+    }
+    choose_rows = choose_rows && !original_pruning_key;
   }
-  const bool no_key = PartHasNoKey(scan, *key, part);
-  const bool rows = CanFilterRows(scan, *key);
-  if (!no_key && !rows) {
-    return std::nullopt;
-  }
-  return TableScanOperator::KeyScan{.filter = rows ? key->build->key_filter() : nullptr,
-                                    .column = key->column,
-                                    .part_has_no_key = no_key};
+  return row_filter;
 }
 
 // One overload per logical node type: a node type without one fails to compile.
@@ -1215,7 +1208,7 @@ struct Builder {
   // More than one where the pipeline has joins above the innermost whose keys also reach the scan:
   // which of them a run reads depends on which builds publish a filter and on what each would
   // reject, neither of which a plan can know, so a report that named only the first would be read
-  // as a claim about the one in use. In `ProbeKeyOf`'s order, the innermost first.
+  // as a claim about a filter in use. The innermost join is listed first.
   [[nodiscard]] std::vector<int> CandidateKeyFields(
       const plan::ScanNode& node, const std::optional<LateScan>& late_scan) const {
     if (!part.has_value()) {

@@ -222,6 +222,9 @@ steps (only step 7 uses more than one thread):
    filter: ADR 0036's X7a); `COUNT(*)` without `WHERE` to `RowCount`; a `GROUP BY` key computed only from other
    (not DOUBLE) keys is dropped from the `GroupAggregate` and computed once per group above it, unless a `Limit`
    without a `Sort` reads it (ADR 0018);
+   a selective inner equijoin below a left join, on its preserved input, when the inner join uses only that
+   input and the dimension. Both joins require ordinary equality keys and inputs that the optimizer can safely
+   skip. The inner join's estimated output must be smaller than the original left join's filtered probe input;
    `Limit` below `Project`; a grouped aggregate computed as partials on one input of its join, where the gate admits
    it (ADR 0032's G2b); integer arithmetic in every `Compute` and join residual as DuckDB's expression rewriter
    computes it (the constants of a `+` or `*` chain first and folded, `x + 0` as `x`: docs/sql-subset.md; the binder
@@ -364,6 +367,11 @@ a `Filter` directly on the scan is false for every row there (`exec::KeptParts`,
 comparison, `IN` or `IS NOT NULL` on an all-NULL column, and a folded `FALSE`. Unknown statistics (DOUBLE, whose
 min/max may leave NaN out; VARCHAR, whose min/max may be truncated; TIMESTAMP; a file without statistics) never
 skip, so a skipped part never holds a matching row and results do not change.
+
+Runtime join key filters can also skip parts (ADR 0029's D2). Multiple builds in the same probe pipeline can
+rule out a part independently. Additional pruning requires that all intervening filters can safely be skipped
+and that the intervening joins have neither residual predicates nor scalar cardinality checks. A surviving scan
+still has at most one per-row key filter (D1) and uses the existing candidate order and cost gate.
 
 **Filtering while scanning.** Within the parts it reads, the scan applies the predicates of that `Filter` that read
 one column against literals (`<op>`, `[NOT] IN`, `[NOT] LIKE`, `IS NOT NULL`; `exec::PushableToScan`), when the

@@ -4,8 +4,6 @@
 
 namespace antb1::plan {
 
-bool CanSkipPredicate(const Predicate& predicate);
-
 // A value that can be computed before matching a scalar aggregate's correlation keys.
 bool CanPrecomputeScalarKey(const Expr& expr, const LogicalNodePtr& input);
 

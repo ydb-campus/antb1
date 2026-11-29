@@ -6,6 +6,7 @@
 #include <format>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -32,11 +33,224 @@ using testing::BindSql;
 using testing::MakeCatalog;
 using testing::Nth;
 
+LogicalNodePtr Node(LogicalNode node);
+LogicalPlan PlanOver(LogicalNodePtr root);
+
 LogicalPlan Optimized(std::string_view sql) {
   static const Catalog catalog = MakeCatalog();
   auto plan = BindSql(sql, catalog);
   EXPECT_TRUE(plan.ok()) << sql << ": " << plan.status().ToString();
   return plan.ok() ? Optimized(*plan) : LogicalPlan{};
+}
+
+TEST(OptimizerTest, MovesSelectiveInnerJoinToPreservedInput) {
+  static const Catalog catalog = MakeCatalog();
+  const auto bound = BindSql(
+      "SELECT a.i32, b.i32, d.i16 FROM t AS a LEFT JOIN t AS b ON a.i16 = b.i16, ok AS d "
+      "WHERE a.i16 = d.i16",
+      catalog);
+  ASSERT_TRUE(bound.ok()) << bound.status().ToString();
+  const auto* before = testing::FirstJoin(*bound);
+  ASSERT_NE(before, nullptr);
+  ASSERT_EQ(before->kind, JoinKind::kInner);
+  const auto* before_outer = std::get_if<JoinNode>(before->left.get());
+  if (before_outer == nullptr) {
+    before_outer = std::get_if<JoinNode>(before->right.get());
+  }
+  ASSERT_NE(before_outer, nullptr);
+  ASSERT_EQ(before_outer->kind, JoinKind::kLeft);
+
+  const auto plan = Optimized(*bound);
+  const auto* outer = testing::FirstJoin(plan);
+  ASSERT_NE(outer, nullptr);
+  ASSERT_EQ(outer->kind, JoinKind::kLeft) << Explain(plan);
+  const auto* inner = std::get_if<JoinNode>(outer->left.get());
+  ASSERT_NE(inner, nullptr);
+  EXPECT_EQ(inner->kind, JoinKind::kInner);
+  const bool preserved_on_left = before_outer == std::get_if<JoinNode>(before->left.get());
+  const auto& preserved = preserved_on_left ? inner->left : inner->right;
+  const auto& dimension = preserved_on_left ? inner->right : inner->left;
+  const auto original_ids = OutputIds(*before_outer->left);
+  const auto preserved_ids = OutputIds(*preserved);
+  EXPECT_FALSE(preserved_ids.empty());
+  EXPECT_TRUE(std::ranges::all_of(
+      preserved_ids, [&](ColumnId id) { return std::ranges::contains(original_ids, id); }));
+  EXPECT_EQ(testing::ScannedTable(*dimension), "ok");
+  EXPECT_EQ(inner->build, before->build);
+  EXPECT_EQ(outer->build, BuildSide::kRight);
+  EXPECT_EQ(inner->estimate, before->estimate);
+  EXPECT_EQ(outer->left_input_estimate, inner->estimate);
+  ASSERT_EQ(outer->keys.size(), 1U);
+  ASSERT_EQ(before_outer->keys.size(), 1U);
+  EXPECT_EQ(outer->keys.front().left.id, before_outer->keys.front().left.id);
+  EXPECT_EQ(outer->keys.front().right.id, before_outer->keys.front().right.id);
+  EXPECT_EQ(OutputIds(*plan.root), OutputIds(*bound->root));
+  EXPECT_EQ(PositionMismatch(plan), std::nullopt);
+  EXPECT_EQ(Explain(Optimized(plan)), Explain(plan));
+}
+
+TEST(OptimizerTest, ReassociationKeepsRootOutputOrder) {
+  static const Catalog catalog = MakeCatalog();
+  const auto bound = BindSql(
+      "SELECT a.i32, b.i32, d.i16 FROM t AS a LEFT JOIN t AS b ON a.i16 = b.i16 "
+      "JOIN ok AS d ON a.i16 = d.i16",
+      catalog);
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto* top = testing::FirstJoin(*bound);
+  ASSERT_NE(top, nullptr);
+  ASSERT_TRUE(std::holds_alternative<JoinNode>(*top->left));
+
+  const auto left_first = PlanOver(Node(*top));
+  const auto kept = Optimized(left_first);
+  ASSERT_NE(testing::FirstJoin(kept), nullptr);
+  EXPECT_EQ(testing::FirstJoin(kept)->kind, JoinKind::kInner);
+  EXPECT_EQ(OutputIds(*kept.root), OutputIds(*left_first.root));
+
+  JoinNode reversed = *top;
+  std::swap(reversed.left, reversed.right);
+  for (auto& key : reversed.keys) {
+    std::swap(key.left, key.right);
+  }
+  reversed.build = reversed.build == BuildSide::kLeft ? BuildSide::kRight : BuildSide::kLeft;
+  const auto right_first = PlanOver(Node(std::move(reversed)));
+  const auto moved = Optimized(right_first);
+  const auto* outer = testing::FirstJoin(moved);
+  ASSERT_NE(outer, nullptr);
+  ASSERT_EQ(outer->kind, JoinKind::kLeft) << Explain(moved);
+  const auto* inner = std::get_if<JoinNode>(outer->left.get());
+  ASSERT_NE(inner, nullptr);
+  EXPECT_EQ(testing::ScannedTable(*inner->left), "ok");
+  EXPECT_EQ(OutputIds(*moved.root), OutputIds(*right_first.root));
+  EXPECT_EQ(PositionMismatch(moved), std::nullopt);
+}
+
+TEST(OptimizerTest, LeavesIneligibleInnerJoinsAboveLeftJoin) {
+  for (const std::string_view sql : {
+           // The inner join must see the NULL-supplying side's columns.
+           "SELECT a.i32, b.i32 FROM t AS a LEFT JOIN t AS b ON a.i16 = b.i16, ok AS d "
+           "WHERE b.i16 = d.i16",
+           // The outer join also evaluates a residual.
+           "SELECT a.i32, b.i32 FROM t AS a LEFT JOIN t AS b ON a.i16 = b.i16 AND a.i32 > b.i32, "
+           "ok AS d WHERE a.i16 = d.i16",
+           // The upper join is estimated to retain every preserved row.
+           "SELECT a.i32, b.i32 FROM t AS a LEFT JOIN t AS b ON a.i16 = b.i16, t AS d "
+           "WHERE a.i16 = d.i16",
+       }) {
+    SCOPED_TRACE(sql);
+    static const Catalog catalog = MakeCatalog();
+    const auto bound = BindSql(sql, catalog);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto* before = testing::FirstJoin(*bound);
+    ASSERT_NE(before, nullptr);
+    const auto* original_left_join = std::get_if<JoinNode>(before->left.get());
+    const bool on_left =
+        original_left_join != nullptr && original_left_join->kind == JoinKind::kLeft;
+    if (!on_left) {
+      original_left_join = std::get_if<JoinNode>(before->right.get());
+    }
+    ASSERT_NE(original_left_join, nullptr);
+    ASSERT_EQ(original_left_join->kind, JoinKind::kLeft);
+    const auto plan = Optimized(*bound);
+    const auto* join = testing::FirstJoin(plan);
+    ASSERT_NE(join, nullptr);
+    EXPECT_EQ(join->kind, JoinKind::kInner) << Explain(plan);
+    const auto* left_join = std::get_if<JoinNode>((on_left ? join->left : join->right).get());
+    ASSERT_NE(left_join, nullptr);
+    EXPECT_EQ(left_join->kind, JoinKind::kLeft);
+    EXPECT_EQ(PositionMismatch(plan), std::nullopt);
+  }
+}
+
+TEST(OptimizerTest, ReassociationRequiresOrdinaryKeysAndKnownProbeReduction) {
+  static const Catalog catalog = MakeCatalog();
+  const auto bound = BindSql(
+      "SELECT a.i32, b.i32, d.i16 FROM t AS a LEFT JOIN t AS b ON a.i16 = b.i16 "
+      "JOIN ok AS d ON a.i16 = d.i16",
+      catalog);
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto* top = testing::FirstJoin(*bound);
+  ASSERT_NE(top, nullptr);
+  const auto* left_join = std::get_if<JoinNode>(top->left.get());
+  ASSERT_NE(left_join, nullptr);
+  ASSERT_EQ(left_join->kind, JoinKind::kLeft);
+  const auto inputs = InputsOf(*bound->root);
+  ASSERT_EQ(inputs.size(), 1U);
+  ASSERT_EQ(std::get_if<JoinNode>(inputs.front().get()), top);
+  for (const std::string_view gate :
+       {"inner null-equal", "outer null-equal", "unknown output", "unknown probe",
+        "saturated probe", "key on nullable side", "fallible comparison", "preserved build"}) {
+    SCOPED_TRACE(gate);
+    JoinNode higher = *top;
+    JoinNode lower = *left_join;
+    if (gate == "inner null-equal") {
+      higher.keys.front().null_equal = true;
+    } else if (gate == "outer null-equal") {
+      lower.keys.front().null_equal = true;
+    } else if (gate == "unknown output") {
+      higher.estimate.reset();
+    } else if (gate == "unknown probe") {
+      lower.left_input_estimate.reset();
+    } else if (gate == "saturated probe") {
+      lower.left_input_estimate = std::numeric_limits<int64_t>::max();
+    } else if (gate == "key on nullable side") {
+      higher.keys.push_back(
+          JoinKey{.left = lower.keys.front().right, .right = higher.keys.front().right});
+    } else if (gate == "fallible comparison") {
+      BoundColumn other = lower.keys.front().left;
+      other.id = OutputIds(*lower.left)[1];
+      other.type = LogicalType::kInteger;
+      lower.left =
+          Node(FilterNode{.input = lower.left,
+                          .predicates = {Predicate{.kind = Predicate::Kind::kCompareColumns,
+                                                   .column = lower.keys.front().left,
+                                                   .other = other}}});
+    } else {
+      lower.build = BuildSide::kLeft;
+    }
+    higher.left = Node(std::move(lower));
+    LogicalPlan trial = *bound;
+    trial.root = WithInputs(*bound->root, {Node(std::move(higher))});
+    const auto plan = Optimized(trial);
+    const auto* outermost = testing::FirstJoin(plan);
+    ASSERT_NE(outermost, nullptr);
+    ASSERT_EQ(outermost->kind, JoinKind::kInner) << Explain(plan);
+    const auto* kept = std::get_if<JoinNode>(outermost->left.get());
+    ASSERT_NE(kept, nullptr);
+    EXPECT_EQ(kept->kind, JoinKind::kLeft);
+    EXPECT_EQ(PositionMismatch(plan), std::nullopt);
+  }
+}
+
+TEST(OptimizerTest, ReassociationUsesFilteredPreservedRows) {
+  auto catalog = MakeCatalog();
+  const auto facts = std::make_shared<testing::FakeTable>(testing::AllTypesSchema(), 1000);
+  facts->WithStats(0, 0, {.min = 1, .max = 1000, .rows = 1000})
+      .WithDistinctCount(0, 0, 1000)
+      .WithDistinctCount(0, 1, 100);
+  ASSERT_TRUE(catalog.Register("facts", facts).ok());
+  // Five preserved rows, then an estimated ten dimension matches per row. The dimension
+  // join's output is smaller than the raw scan but larger than the original left join's probe.
+  const auto bound = BindSql(
+      "SELECT a.i32, b.i32 FROM facts AS a LEFT JOIN t AS b ON a.i16 = b.i16, facts AS d "
+      "WHERE a.i32 = d.i32 AND a.i16 BETWEEN 1 AND 5",
+      catalog);
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto* inner = testing::FirstJoin(*bound);
+  ASSERT_NE(inner, nullptr);
+  ASSERT_EQ(inner->kind, JoinKind::kInner);
+  EXPECT_EQ(inner->estimate, 50);
+  const auto plan = Optimized(*bound);
+  inner = testing::FirstJoin(plan);
+  ASSERT_NE(inner, nullptr);
+  ASSERT_EQ(inner->kind, JoinKind::kInner) << Explain(plan);
+  const auto* left_join = std::get_if<JoinNode>(inner->left.get());
+  if (left_join == nullptr) {
+    left_join = std::get_if<JoinNode>(inner->right.get());
+  }
+  ASSERT_NE(left_join, nullptr);
+  EXPECT_EQ(left_join->kind, JoinKind::kLeft);
+  EXPECT_EQ(left_join->left_input_estimate, 5);
+  EXPECT_EQ(PositionMismatch(plan), std::nullopt);
 }
 
 // Conditions on a union that the optimizer moves into its branches (ADR 0036's X7a): one branch

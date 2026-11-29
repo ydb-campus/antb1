@@ -282,3 +282,61 @@ SELECT COUNT(*), COUNT(zn_id) FROM trips LEFT JOIN zones ON tr_distance = zn_rad
 ----
 BIGINT	BIGINT
 3552	828
+
+# The selective zones join can move below the LEFT join without losing duplicate matches
+# of a promo or the NULL-extended trips. Trips outside the chosen zones are discarded.
+query III nosort
+SELECT COUNT(*), COUNT(b.tr_row), COUNT(DISTINCT a.tr_row)
+FROM trips AS a LEFT JOIN trips AS b ON a.tr_promo = b.tr_promo AND b.tr_row IN (0, 200)
+JOIN zones AS d ON a.tr_pickup = d.zn_id
+WHERE d.zn_id BETWEEN 1 AND 3
+----
+BIGINT	BIGINT	BIGINT
+211	2	210
+
+# Both selective dimension joins can move into the preserved input.
+query II nosort
+SELECT COUNT(*), COUNT(b.tr_row)
+FROM trips AS a LEFT JOIN trips AS b ON a.tr_promo = b.tr_promo AND b.tr_row IN (0, 200)
+JOIN zones AS d ON a.tr_pickup = d.zn_id
+JOIN zones AS e ON a.tr_dropoff = e.zn_id
+WHERE d.zn_id BETWEEN 1 AND 3 AND e.zn_id BETWEEN 1 AND 6
+----
+BIGINT	BIGINT
+31	2
+
+# Keep the original shape for null-equal join keys.
+query II nosort
+SELECT COUNT(*), COUNT(b.tr_row)
+FROM trips AS a LEFT JOIN trips AS b
+  ON a.tr_promo IS NOT DISTINCT FROM b.tr_promo AND b.tr_row IN (0, 200)
+JOIN zones AS d ON a.tr_pickup = d.zn_id
+WHERE d.zn_id BETWEEN 1 AND 3
+----
+BIGINT	BIGINT
+211	2
+
+# A filter on the nullable input compares columns of different types.
+query II nosort
+SELECT COUNT(*), COUNT(b.tr_row)
+FROM trips AS a LEFT JOIN trips AS b
+  ON a.tr_promo = b.tr_promo AND b.tr_row IN (0, 200) AND b.tr_row >= b.tr_distance
+JOIN zones AS d ON a.tr_pickup = d.zn_id
+WHERE d.zn_id BETWEEN 1 AND 3
+----
+BIGINT	BIGINT
+210	1
+
+# Pre-aggregation on the filtered build input keeps zero counts for cities without a gold rider.
+query II nosort
+SELECT c.ct_id, COUNT(r.rd_id)
+FROM cities AS c LEFT JOIN riders AS r ON c.ct_id = r.rd_city AND r.rd_tier = 'gold'
+GROUP BY c.ct_id ORDER BY c.ct_id
+----
+SMALLINT	BIGINT
+1	0
+2	39
+3	39
+4	0
+5	0
+6	0

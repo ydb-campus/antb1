@@ -457,7 +457,14 @@ std::optional<AggregatePlacement> PlacementAt(const LogicalNodePtr& node,
   // The estimates the gate judges on, and then the verdict.
   const LogicalNodePtr& aggregated_side = left_aggregated ? join.left : join.right;
   out.rows_now = JoinRows(join);
-  out.rows_below = EstimateRows(*aggregated_side);
+  // The partial runs after the input's filters. Use the same filtered count that the binder
+  // used for the join output, since EstimateRows reads through filters.
+  if (!left_aggregated && join.estimate.has_value()) {
+    out.rows_below = join.right_input_estimate;
+  }
+  if (!out.rows_below.has_value()) {
+    out.rows_below = EstimateRows(*aggregated_side);
+  }
   out.groups = DistinctValues(*aggregated_side, out.pre_grouping);
   out.verdict = Judge(out);
   out.joins_down = below->joins;
@@ -773,6 +780,9 @@ std::optional<LogicalNodePtr> Exchange(const AggregatePlacement& placement, Colu
   }
   (placement.left_is_aggregated ? candidate.left : candidate.right) =
       std::make_shared<const LogicalNode>(std::move(partial));
+  if (!placement.left_is_aggregated) {
+    candidate.right_input_estimate.reset();
+  }
   LogicalNodePtr input = std::make_shared<const LogicalNode>(std::move(candidate));
   // Up the path, each node standing in for the one it replaced -- a Compute that moved down stands
   // in too, since whatever read it above now reads the rebuilt join in its place. Matching the

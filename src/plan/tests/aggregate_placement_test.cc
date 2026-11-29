@@ -331,6 +331,29 @@ TEST(AggregatePlacementTest, ACountExchangesThroughTheKindThatMergesCounts) {
       << text;
 }
 
+TEST(AggregatePlacementTest, AFilteredLeftJoinBuildCanBePreAggregated) {
+  static const Catalog catalog = GateCatalog();
+  const auto bound = BindSql(
+      "SELECT wide.dk, COUNT(facts.v) FROM wide LEFT JOIN facts "
+      "ON wide.dk = facts.few AND facts.v = 42 GROUP BY wide.dk",
+      catalog);
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto placements = AggregatePlacements(*bound);
+  ASSERT_EQ(placements.size(), 1U);
+  EXPECT_EQ(placements.front().rows_below, 100);
+  EXPECT_EQ(placements.front().rows_now, 100);
+  EXPECT_EQ(placements.front().verdict, AggregatePlacement::Verdict::kWorth);
+
+  const auto optimized = Optimized(*bound);
+  const auto* join = testing::FirstJoin(optimized);
+  ASSERT_NE(join, nullptr);
+  ASSERT_EQ(join->kind, JoinKind::kLeft);
+  const auto* partial = std::get_if<GroupAggregateNode>(join->right.get());
+  ASSERT_NE(partial, nullptr) << Explain(optimized);
+  EXPECT_TRUE(std::holds_alternative<FilterNode>(*partial->input));
+  EXPECT_FALSE(join->right_input_estimate.has_value());
+}
+
 // Everything the exchange declines to build, each leaving one aggregate where the query wrote one.
 TEST(AggregatePlacementTest, DeclinesToBuild) {
   struct Case {
