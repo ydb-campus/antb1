@@ -3182,7 +3182,7 @@ class Binder {
          const BindOptions& options, RowEstimates& estimates, const Scope* outer = nullptr,
          const BindBlockFn* bind_block = nullptr, bool outer_encloses = false,
          const SubqueryContext* exists = nullptr, Visibility outer_visible = {},
-         bool has_preceding_scope = false)
+         bool has_preceding_scope = false, const CteFrame* ctes = nullptr)
       : stmt_(stmt),
         scope_(std::move(bindings), outer, outer_visible),
         outer_encloses_(outer_encloses),
@@ -3194,6 +3194,7 @@ class Binder {
         estimates_(estimates),
         bind_block_(bind_block),
         relations_(scope_.bindings().size()) {
+    scope_.set_cte_frame(ctes);
     // One block: BindBlock binds a compound by its leaves (BindSetOperation), each of which comes
     // here. Bound here, a UNION ALL would read as a block with no select list.
     static_assert(sql::kSelectStatementFields == 21, "revisit this walk");
@@ -3673,6 +3674,9 @@ class Binder {
   // The aggregate as an output column (added as a hidden aggregate when the select list lacks it);
   // a rewritten SUM as its expression over SUM and COUNT.
   arrow::Result<Typed> AggregateOutput(const sql::AggregateCall& call) {
+    if (clause_ == Clause::kSelect) {
+      ARROW_RETURN_NOT_OK(CheckSelectAggregateOwner(call));
+    }
     ARROW_ASSIGN_OR_RAISE(const auto rewrite, RewritableSum(call));
     if (rewrite.has_value()) {
       return RewrittenSum(*rewrite, call.span, ResultName(call));
@@ -3835,6 +3839,11 @@ class Binder {
           return *std::move(alias);
         }
         return resolved.status();
+      }
+      if ((binder.OuterSelectItem() || binder.scope_.checks_aggregate_argument()) &&
+          !binder.scope_.Find(resolved->id).has_value()) {
+        return ColumnLeaf(resolved->id, resolved->type, resolved->name,
+                          binder.scope_.StoredAsFloat(resolved->id));
       }
       return NotGrouped(WrittenName(ref), ref.span);
     }
@@ -4073,6 +4082,11 @@ class Binder {
   // An aggregate met while binding an input operand, which the parser admits only in a WHERE or ON
   // inside a subquery that some HAVING encloses (ADR 0041's decision 23): always an error.
   [[nodiscard]] arrow::Status AggregateInCondition(const sql::AggregateCall& call) const;
+  [[nodiscard]] arrow::Result<std::optional<Scope::OuterLookup>> OuterAggregateOwner(
+      const sql::AggregateCall& call) const;
+  [[nodiscard]] arrow::Status CheckSelectAggregateOwner(const sql::AggregateCall& call);
+  [[nodiscard]] static arrow::Status OuterAggregateError(Scope::SubqueryPlace place,
+                                                         SourceSpan span);
   // Inside a FULL JOIN's left input, a conjunct of that input's slot reads that input's relations
   // only (or none), as any conjunct of that ON does (BindConjunct): the slot stands below the unit.
   [[nodiscard]] arrow::Status CheckInsidePaddedLeft(const sql::Expr& conjunct,
@@ -4305,14 +4319,13 @@ class Binder {
       // lateral reference, which ADR 0022 refuses and no PR of ADR 0023 answers.
       return Scope::CorrelationError(ref, Scope::Refusal::kLateral);
     }
-    const bool membership_item = membership_ != nullptr && clause_ == Clause::kSelect &&
-                                 !aggregate_argument_ && !HasGroupBy(stmt_) &&
-                                 !IsAggregateQuery(stmt_);
-    if (!WhereClause(clause_) && !membership_item) {
+    const bool checking_aggregate =
+        aggregate_owner_ != nullptr || scope_.checks_aggregate_argument();
+    if (!WhereClause(clause_) && !OuterSelectItem() && !checking_aggregate) {
       return Scope::CorrelationError(ref, Scope::Refusal::kClause);
     }
     const std::size_t enclosing_distance = has_preceding_scope_ ? 2 : 1;
-    if (outer->distance > enclosing_distance) {
+    if (outer->distance > enclosing_distance && !checking_aggregate) {
       if (outer->distance == 2 && exists_ != nullptr && exists_->middle != nullptr &&
           middle_key_ref_ == ref.span) {
         ARROW_ASSIGN_OR_RAISE(const auto column, outer->scope->Resolve(ref, outer->visible));
@@ -4331,6 +4344,10 @@ class Binder {
     // ambiguous there keeps that scope's own bind error, as it does in DuckDB, and it is resolved
     // in the visibility it was found in: an ON's for a subquery of that ON (rule 10).
     return outer->scope->Resolve(ref, outer->visible);
+  }
+
+  [[nodiscard]] bool OuterSelectItem() const {
+    return outer_encloses_ && clause_ == Clause::kSelect && !aggregate_argument_;
   }
 
   std::optional<BoundColumn> MiddleEqualityKey(ColumnId outer) const;
@@ -4433,6 +4450,7 @@ class Binder {
   const BindOptions& options_;  // one per query, and the caller outlives the binder
   RowEstimates& estimates_;
   const BindBlockFn* bind_block_ = nullptr;
+  const Scope::OuterLookup* aggregate_owner_ = nullptr;  // only during aggregate argument checks
   // ADR 0023: this block's WHERE conjuncts that read a column of the enclosing block. They are
   // neither keys nor edges of this block's join graph, so they are kept in one filter above all of
   // this block's joins, its subquery joins included, where the unnesting pass finds them. Conjuncts
@@ -4738,6 +4756,7 @@ arrow::Status Binder::BindSelectList() {
     const auto* call = std::get_if<sql::AggregateCall>(&expr);
     bool rewritten = false;
     if (call != nullptr) {
+      ARROW_RETURN_NOT_OK(CheckSelectAggregateOwner(*call));
       ARROW_ASSIGN_OR_RAISE(const auto rewrite, RewritableSum(*call));
       rewritten = rewrite.has_value();
     }
@@ -4775,6 +4794,16 @@ arrow::Status Binder::BindSelectList() {
     }
     if (const auto* ref = std::get_if<sql::ColumnRef>(&expr)) {
       ARROW_ASSIGN_OR_RAISE(BoundColumn column, Resolve(*ref));
+      if (OuterSelectItem() &&
+          (exists_ != nullptr || HasGroupBy(stmt_) || IsAggregateQuery(stmt_)) &&
+          !scope_.Find(column.id).has_value()) {
+        // An enclosing value is constant for each binding and does not need an inner GROUP BY key.
+        list.output.push_back(plan::OutputColumn{.name = item.alias.value_or(column.name)});
+        list.items.emplace_back(ItemKind::kExpression, list.exprs.size());
+        list.implicit_names.emplace_back();
+        list.exprs.push_back(&expr);
+        continue;
+      }
       // DuckDB names a plain column by its declared name, not as written.
       list.output.push_back(plan::OutputColumn{.name = item.alias.value_or(column.name),
                                                .type = column.type,
@@ -6856,17 +6885,30 @@ arrow::Result<Binder::SubqueryBlock> Binder::BindSubqueryBlock(const SubqueryCon
                                .having = having,
                                .outside_having = having && clause_ != Clause::kHaving,
                                .middle = middle_where ? this : nullptr};
-  // ADR 0041's decision 23
-  if (aggregate_argument_) {
-    scope_.set_subquery_place(Scope::SubqueryPlace::kAggregateArgument);
+  // An argument subquery sees the aggregate's owning block where the block was referenced.
+  std::optional<Scope> argument_scope;
+  Scope* parent = &scope_;
+  Visibility visible = visible_;
+  if (aggregate_owner_ != nullptr) {
+    const Scope& owner = *aggregate_owner_->scope;
+    argument_scope.emplace(owner.bindings(), owner.outer(), owner.outer_visibility());
+    argument_scope->set_cte_frame(owner.cte_frame());
+    argument_scope->check_aggregate_argument();
+    parent = &*argument_scope;
+    visible = aggregate_owner_->visible;
+    const auto place = owner.subquery_place();
+    parent->set_subquery_place(
+        place == Scope::SubqueryPlace::kOther ? Scope::SubqueryPlace::kAggregateArgument : place);
+  } else if (aggregate_argument_) {
+    parent->set_subquery_place(Scope::SubqueryPlace::kAggregateArgument);
   } else if (WhereClause(clause_)) {
-    scope_.set_subquery_place(Scope::SubqueryPlace::kCondition);
+    parent->set_subquery_place(Scope::SubqueryPlace::kCondition);
   } else if (clause_ == Clause::kGroupBy) {
-    scope_.set_subquery_place(Scope::SubqueryPlace::kGroupBy);
+    parent->set_subquery_place(Scope::SubqueryPlace::kGroupBy);
   } else {
-    scope_.set_subquery_place(Scope::SubqueryPlace::kOther);
+    parent->set_subquery_place(Scope::SubqueryPlace::kOther);
   }
-  ARROW_ASSIGN_OR_RAISE(BoundBlock bound, (*bind_block_)(*form.subquery->query, &scope_, visible_,
+  ARROW_ASSIGN_OR_RAISE(BoundBlock bound, (*bind_block_)(*form.subquery->query, parent, visible,
                                                          !form.scalar() ? &exists : nullptr));
   // A subquery whose plan reads ids its own nodes do not define is correlated, and becomes a
   // dependent join over the block's plan at this point, which defines them (ADR 0023). An
@@ -7737,18 +7779,15 @@ arrow::Status Binder::CheckInsidePaddedLeft(const sql::Expr& conjunct, SourceSpa
       element);
 }
 
-// The aggregate belongs to the nearest block whose columns its argument reads (SQL's rule). One of
-// an enclosing block's columns whose subquery stands anywhere but that block's WHERE or ON -- in
-// its HAVING, say -- is an outer aggregate, which DuckDB answers and ADR 0041's SQ13 will: exit 4.
-// Any other -- of this block's columns, of no column, a mix, or of an enclosing block through its
-// WHERE or ON -- is in a WHERE, which DuckDB refuses with this bind error.
-arrow::Status Binder::AggregateInCondition(const sql::AggregateCall& call) const {
+// An aggregate with only enclosing references belongs to the nearest block it reads.
+arrow::Result<std::optional<Scope::OuterLookup>> Binder::OuterAggregateOwner(
+    const sql::AggregateCall& call) const {
   std::vector<const sql::ColumnRef*> refs;
   if (call.arg.has_value()) {
     CollectRefs(**call.arg, refs);
   }
-  std::optional<std::size_t> nearest;  // blocks out, when every reference is an enclosing one's
-  bool own = refs.empty();
+  std::optional<Scope::OuterLookup> owner;
+  bool own = false;
   for (const sql::ColumnRef* ref : refs) {
     if (scope_.LookUp(*ref, visible_).outcome != Lookup::Outcome::kMissing) {
       own = true;
@@ -7758,28 +7797,98 @@ arrow::Status Binder::AggregateInCondition(const sql::AggregateCall& call) const
     if (!outer.has_value()) {
       return scope_.Resolve(*ref, visible_).status();  // found nowhere: that bind error
     }
-    nearest = std::min(nearest.value_or(outer->distance), outer->distance);
-  }
-  if (!own && nearest.has_value()) {
-    const Scope* owner = &scope_;
-    for (std::size_t level = 0; level < *nearest && owner != nullptr; ++level) {
-      owner = owner->outer();
+    if (clause_ == Clause::kSelect && ref->qualifier.empty()) {
+      const auto alias = std::ranges::find_if(stmt_.items, [&](const sql::SelectItem& item) {
+        return item.alias.has_value() && AsciiLower(*item.alias) == AsciiLower(ref->name);
+      });
+      if (alias != stmt_.items.end()) {
+        if (alias->span.offset + alias->span.length <= call.span.offset) {
+          return scope_.Resolve(*ref, visible_).status();
+        }
+        return BindError(
+            std::format("SELECT alias '{}' cannot be referenced before it is defined", ref->name),
+            ref->span);
+      }
     }
-    switch (owner != nullptr ? owner->subquery_place() : Scope::SubqueryPlace::kCondition) {
-      case Scope::SubqueryPlace::kOther:
-        return UnsupportedError(
-            "an aggregate of an enclosing query block's columns inside a subquery is not "
-            "supported",
-            call.span);
-      case Scope::SubqueryPlace::kGroupBy:
-        return BindError("GROUP BY clause cannot contain aggregates!", call.span);
-      case Scope::SubqueryPlace::kAggregateArgument:
-        return BindError("aggregate function calls cannot be nested", call.span);
-      case Scope::SubqueryPlace::kCondition:
-        break;
+    if (outer->lookup.outcome == Lookup::Outcome::kAmbiguous) {
+      return outer->scope->Resolve(*ref, outer->visible).status();
+    }
+    if (!owner.has_value() || outer->distance < owner->distance) {
+      owner = outer;
     }
   }
-  return BindError("WHERE clause cannot contain aggregates!", call.span);
+  return own ? std::nullopt : owner;
+}
+
+arrow::Status Binder::CheckSelectAggregateOwner(const sql::AggregateCall& call) {
+  if (!outer_encloses_ || !call.arg.has_value()) {
+    return arrow::Status::OK();
+  }
+  ARROW_ASSIGN_OR_RAISE(const auto owner, OuterAggregateOwner(call));
+  if (!owner.has_value() || (has_preceding_scope_ && owner->scope == scope_.outer())) {
+    return arrow::Status::OK();
+  }
+  // A correlated GROUP BY can bind the enclosing reference as this block's group key.
+  std::vector<const sql::ColumnRef*> refs;
+  CollectRefs(**call.arg, refs);
+  const auto groups_argument = [&](const sql::Expr& key) {
+    const auto* column = std::get_if<sql::ColumnRef>(&key);
+    if (column == nullptr ||
+        scope_.LookUp(*column, visible_).outcome != Lookup::Outcome::kMissing) {
+      return false;
+    }
+    const auto grouped = scope_.LookUpOuter(*column);
+    if (!grouped.has_value() || grouped->lookup.outcome != Lookup::Outcome::kFound) {
+      return false;
+    }
+    const Scope::OuterLookup& group = *grouped;
+    return std::ranges::any_of(refs, [&](const sql::ColumnRef* ref) {
+      const auto arg = scope_.LookUpOuter(*ref);
+      return arg.has_value() && arg->scope == group.scope &&
+             arg->lookup.where == group.lookup.where;
+    });
+  };
+  if (std::ranges::any_of(stmt_.group_by, groups_argument) ||
+      std::ranges::any_of(sql::GroupingExprs(stmt_.grouping),
+                          [&](const sql::Expr* key) { return groups_argument(*key); })) {
+    return arrow::Status::OK();
+  }
+  // Diagnose an invalid argument or aggregate overload before its owner rejects the call.
+  const auto* previous_owner = std::exchange(aggregate_owner_, &*owner);
+  const bool argument = std::exchange(aggregate_argument_, true);
+  const bool dry_run = std::exchange(dry_run_, true);
+  auto bound = BindInput(**call.arg);
+  dry_run_ = dry_run;
+  aggregate_argument_ = argument;
+  aggregate_owner_ = previous_owner;
+  ARROW_RETURN_NOT_OK(bound.status());
+  ARROW_RETURN_NOT_OK(
+      AggregateType(call, BoundColumn{.name = bound->expr->name, .type = bound->expr->type})
+          .status());
+  return OuterAggregateError(owner->scope->subquery_place(), call.span);
+}
+
+arrow::Status Binder::OuterAggregateError(Scope::SubqueryPlace place, SourceSpan span) {
+  switch (place) {
+    case Scope::SubqueryPlace::kCondition:
+      return BindError("WHERE clause cannot contain aggregates!", span);
+    case Scope::SubqueryPlace::kGroupBy:
+      return BindError("GROUP BY clause cannot contain aggregates!", span);
+    case Scope::SubqueryPlace::kAggregateArgument:
+      return BindError("aggregate function calls cannot be nested", span);
+    case Scope::SubqueryPlace::kOther:
+      return UnsupportedError(
+          "an aggregate of an enclosing query block's columns inside a subquery is not supported",
+          span);
+  }
+  std::unreachable();
+}
+
+arrow::Status Binder::AggregateInCondition(const sql::AggregateCall& call) const {
+  ARROW_ASSIGN_OR_RAISE(const auto owner, OuterAggregateOwner(call));
+  return OuterAggregateError(
+      owner.has_value() ? owner->scope->subquery_place() : Scope::SubqueryPlace::kCondition,
+      call.span);
 }
 
 arrow::Status Binder::BindValueConjunct(const sql::Expr& conjunct, SourceSpan element, bool group) {
@@ -8517,10 +8626,12 @@ arrow::Status Binder::BindSelectExpressions() {
       continue;
     }
     const sql::Expr& written = *select_.exprs[index];
-    // An EXISTS block's select list is dropped, as DuckDB drops it (ADR 0041's SQ2a): an item that
-    // holds a subquery and that no other clause reads binds as a dry run, for its bind errors, and
-    // plants nothing; a computed 0 keeps its place, which nothing reads.
-    if (exists_ != nullptr && !stmt_.distinct && HoldsSubquery(written) && !ReadOutsideItems(i)) {
+    // Bind unused subquery values and enclosing references for their errors without evaluating
+    // them. An aggregate still runs when EXISTS drops its output (D32).
+    const bool outer_exists_item = exists_ != nullptr && ReadsOuterColumn(written, visible_);
+    if (exists_ != nullptr && !stmt_.distinct &&
+        (HoldsSubquery(written) || (outer_exists_item && !ContainsAggregate(written))) &&
+        !ReadOutsideItems(i)) {
       dry_run_ = true;
       const arrow::Result<Typed> dropped = BindScoped(written);
       dry_run_ = false;  // restored on the error path too, before the status propagates
@@ -8540,6 +8651,12 @@ arrow::Status Binder::BindSelectExpressions() {
       continue;
     }
     ARROW_ASSIGN_OR_RAISE(const Typed t, BindScoped(written));
+    if (outer_exists_item && !CanEvaluateOnUnmatchedRow(*t.expr, nullptr)) {
+      return UnsupportedError(
+          "EXISTS with a potentially failing outer-dependent projection "
+          "is not supported",
+          written.span());
+    }
     BoundColumn column = ScopedColumn(t);
     select_.output[i].type = t.expr->type;
     select_.output[i].stored_as_float = t.stored_as_float;
@@ -9797,8 +9914,6 @@ std::string BindingName(const sql::FromItem& item, std::size_t& unnamed) {
 
 }  // namespace
 
-namespace {
-
 // The CTEs a block can see: its own list up to the one being bound, over the frames of the blocks
 // around it. `outer` of the frame a CTE was declared in is the scope its body binds against, which
 // is its definition site and not whatever block referenced it.
@@ -9843,6 +9958,8 @@ struct CteFrame {
     return nullptr;
   }
 };
+
+namespace {
 
 arrow::Result<BoundBlock> BindBlock(const sql::SelectStatement& stmt, const Catalog& catalog,
                                     const BindOptions& options, ColumnIdSource& ids,
@@ -10450,11 +10567,11 @@ arrow::Result<BoundBlock> BindBlock(const sql::SelectStatement& stmt, const Cata
     // an outer reference in it may be answered (ADR 0023). A derived table and a CTE get the scope
     // of the preceding FROM items or of the declaring block instead, where a reference out is a
     // lateral one, which ADR 0022 refuses.
-    return BindBlock(block, catalog, options, ids, estimates, &own, scope, /*outer_encloses=*/true,
-                     exists_block, scope_visible);
+    return BindBlock(block, catalog, options, ids, estimates, scope->cte_frame(), scope,
+                     /*outer_encloses=*/true, exists_block, scope_visible);
   };
   Binder binder(stmt, std::move(bindings), ids, options, estimates, outer, &bind_sub,
-                outer_encloses, exists, outer_visible, has_preceding_scope);
+                outer_encloses, exists, outer_visible, has_preceding_scope, &own);
   ARROW_ASSIGN_OR_RAISE(LogicalPlan plan, binder.Bind());
   if (binding_visibility.has_value() && stmt.from.size() == 2 && exists != nullptr &&
       std::ranges::count_if(sub_plans, [](const LogicalPlan& sub_plan) {

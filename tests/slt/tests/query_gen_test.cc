@@ -6156,6 +6156,8 @@ TEST(QueryGenerator, CorrelatedMembershipDrawsBothPolarities) {
   int negative = 0;
   int mixed_positive = 0;
   int mixed_negative = 0;
+  int grouped_positive = 0;
+  int grouped_negative = 0;
   int derived = 0;
   int joined = 0;
   for (uint64_t i = 0; i < 4000; ++i) {
@@ -6188,6 +6190,11 @@ TEST(QueryGenerator, CorrelatedMembershipDrawsBothPolarities) {
       EXPECT_FALSE(set.where.empty());
     }
     const bool mixed = q.features.Has(Feature::kMixedMembershipItem);
+    const bool grouped = q.features.Has(Feature::kGroupedMembershipItem);
+    if (grouped) {
+      EXPECT_EQ(set.group_by.size(), 1U);
+      EXPECT_FALSE(mixed);
+    }
     if (mixed) {
       EXPECT_EQ(parsed->from.size(), 1U);
       EXPECT_EQ(parsed->where.size(), 1U);
@@ -6195,9 +6202,11 @@ TEST(QueryGenerator, CorrelatedMembershipDrawsBothPolarities) {
     }
     if (q.sql.contains("NOT IN")) {
       mixed_negative += static_cast<int>(mixed);
+      grouped_negative += static_cast<int>(grouped);
       ++negative;
     } else {
       mixed_positive += static_cast<int>(mixed);
+      grouped_positive += static_cast<int>(grouped);
       ++positive;
     }
   }
@@ -6205,6 +6214,8 @@ TEST(QueryGenerator, CorrelatedMembershipDrawsBothPolarities) {
   EXPECT_GT(negative, 10);
   EXPECT_GT(mixed_negative, 0);
   EXPECT_GT(mixed_positive, 0);
+  EXPECT_GT(grouped_negative, 0);
+  EXPECT_GT(grouped_positive, 0);
   EXPECT_GT(derived, 0);
   EXPECT_GT(joined, 0);
 }

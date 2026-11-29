@@ -282,7 +282,10 @@ LogicalNodePtr Binding::Node() const {
 }
 
 Scope::Scope(std::vector<Binding> bindings, const Scope* outer, Visibility outer_visible)
-    : bindings_(std::move(bindings)), outer_(outer), outer_visible_(outer_visible) {
+    : bindings_(std::move(bindings)),
+      checks_aggregate_argument_(outer != nullptr && outer->checks_aggregate_argument()),
+      outer_(outer),
+      outer_visible_(outer_visible) {
   ANTB1_DCHECK(IdsAreUnique(bindings_));
 }
 

@@ -2640,6 +2640,19 @@ arrow::Result<Rewritten> ValueJoin(const Correlation& correlation, const Spine& 
   const bool has_domain = right != spine.below;
   // Decision 20's proof, over the values the subquery appends: INNER only where the reader of each
   // value rejects its empty value, LEFT otherwise (decision 21).
+  const bool outer_maps = std::ranges::any_of(spine.steps, [&](const Step& step) {
+    if (step.role != Role::kMap) {
+      return false;
+    }
+    if (const auto* project = std::get_if<ProjectNode>(step.node.get())) {
+      return std::ranges::any_of(project->columns, [&](const BoundColumn& column) {
+        return correlation.outer.contains(column.id);
+      });
+    }
+    return std::ranges::any_of(std::get<ComputeNode>(*step.node).exprs, [&](const ExprPtr& expr) {
+      return SidesOf(*expr, correlation.outer).outer;
+    });
+  });
   std::map<ColumnId, EmptyValue> appended;
   for (const ColumnId id : OutputIds(*join.right)) {
     const auto it = values.find(id);
@@ -2649,6 +2662,10 @@ arrow::Result<Rewritten> ValueJoin(const Correlation& correlation, const Spine& 
   const bool guarded = outer_condition != nullptr;
   const bool empty_outer = (computed_keys || guarded) && ReadsEmptyScan(join.left);
   JoinBack join_back = empty_outer ? JoinBack::kInner : ProveJoinBack(correlation.above, appended);
+  if (outer_maps && !empty_outer) {
+    // The selected expression needs the actual outer row, including for an empty group.
+    join_back = JoinBack::kLeft;
+  }
   if (!empty_outer && guarded && join_back == JoinBack::kInner &&
       !std::ranges::all_of(spine.steps, CanSkipEmptyScalarItem)) {
     join_back = JoinBack::kLeft;
@@ -2839,7 +2856,7 @@ arrow::Result<Rewritten> ValueJoin(const Correlation& correlation, const Spine& 
   // The steps above the static aggregate, bottom-up, where they are rebuilt rather than re-made
   // over the group: above a LEFT join back, and wherever a HAVING is a CASE over them.
   const bool rebuilt =
-      guarded || join_back == JoinBack::kLeft || having ||
+      guarded || outer_maps || join_back == JoinBack::kLeft || having ||
       std::ranges::any_of(spine.steps, [](const Step& step) { return step.role == Role::kJoin; });
   std::vector<const Step*> maps;
   for (const Step& step : std::ranges::reverse_view(spine.steps)) {
@@ -3059,7 +3076,7 @@ arrow::Result<Rewritten> ValueJoin(const Correlation& correlation, const Spine& 
 
   const std::optional<int64_t> left_rows = EstimateRows(*join.left);
   if (join_back == JoinBack::kInner) {
-    if (rebuilt && !guarded) {
+    if (rebuilt && !guarded && !outer_maps) {
       // Over the group: a HAVING's CASE reads it as it is, and a one-row join moves up with the
       // maps, which a Project's single input cannot carry.
       right = rebuild(std::move(right));
@@ -3078,7 +3095,7 @@ arrow::Result<Rewritten> ValueJoin(const Correlation& correlation, const Spine& 
                              : ChooseBuildSide(left_rows, right_rows, correlation.build_side_ratio),
         .estimate = left_rows,
         .span = join.span});
-    if (guarded) {
+    if (guarded || outer_maps) {
       out = rebuild(std::move(out));
     }
     return Rewritten{.node = std::move(out), .right = std::move(right)};
@@ -3360,6 +3377,7 @@ arrow::Result<Rewritten> PartitionedBlock(const Correlation& correlation, const 
     return step.role == Role::kSets;
   });
   bool at_most_one = false;
+  bool grouped = false;
   const bool needs_bindings =
       single || (correlation.join.membership.has_value() &&
                  (correlation.join.kind != JoinKind::kAnti || aggregate_set));
@@ -3389,9 +3407,26 @@ arrow::Result<Rewritten> PartitionedBlock(const Correlation& correlation, const 
           right = Make(std::move(out));
         } else {
           ComputeNode out = std::get<ComputeNode>(*step.node);
-          if (needs_bindings && !restricted &&
-              std::ranges::any_of(
-                  out.exprs, [](const ExprPtr& expr) { return !SafeBeforeMembership(*expr); })) {
+          const bool grouped_membership = grouped && correlation.join.membership.has_value();
+          if (single && !grouped && std::ranges::any_of(out.exprs, [&](const ExprPtr& expr) {
+                return SidesOf(*expr, correlation.outer).outer && !SafeBeforeMembership(*expr);
+              })) {
+            return correlation.Refuse("with a potentially failing outer-dependent projection");
+          }
+          if ((grouped_membership || single) &&
+              std::ranges::any_of(out.exprs, [&](const ExprPtr& expr) {
+                return ObservesBindingZeroSign(*expr, correlation.outer);
+              })) {
+            return correlation.Refuse(
+                "with a grouped projection that can observe the sign of a binding's zero");
+          }
+          // An outer-dependent map must not see a representative for an unbound group.
+          if (!restricted && (needs_bindings || grouped_membership) &&
+              std::ranges::any_of(out.exprs, [&](const ExprPtr& expr) {
+                return !SafeBeforeMembership(*expr) &&
+                       (needs_bindings ||
+                        (grouped_membership && SidesOf(*expr, correlation.outer).outer));
+              })) {
             ARROW_ASSIGN_OR_RAISE(right, RestrictBindingInput(correlation, right, carried,
                                                               representatives, equivalences));
             restricted = true;
@@ -3403,13 +3438,36 @@ arrow::Result<Rewritten> PartitionedBlock(const Correlation& correlation, const 
           right = Make(std::move(out));
         }
         break;
-      case Role::kHaving:
-        right = WithInputs(*step.node, {std::move(right)});
+      case Role::kHaving: {
+        FilterNode out = std::get<FilterNode>(*step.node);
+        out.input = std::move(right);
+        for (Predicate& predicate : out.predicates) {
+          for (auto* operand : {&predicate.column, &predicate.other}) {
+            if (operand->has_value()) {
+              if (const auto found = carried.find((*operand)->id); found != carried.end()) {
+                (*operand)->id = found->second.id;
+              }
+            }
+          }
+        }
+        right = Make(std::move(out));
         break;
-      case Role::kJoin:
+      }
+      case Role::kJoin: {
         at_most_one = false;
-        right = WithInputs(*step.node, {std::move(right), std::get<JoinNode>(*step.node).right});
+        JoinNode out = std::get<JoinNode>(*step.node);
+        out.left = std::move(right);
+        for (JoinKey& key : out.keys) {
+          if (const auto found = carried.find(key.left.id); found != carried.end()) {
+            key.left.id = found->second.id;
+          }
+        }
+        for (ExprPtr& expr : out.residual) {
+          expr = SubstituteBindings(expr, carried);
+        }
+        right = Make(std::move(out));
         break;
+      }
       case Role::kGroup: {
         GroupAggregateNode out = std::get<GroupAggregateNode>(*step.node);
         out.input = std::move(right);
@@ -3421,6 +3479,7 @@ arrow::Result<Rewritten> PartitionedBlock(const Correlation& correlation, const 
         });
         group_keys(out);
         right = Make(std::move(out));
+        grouped = true;
         break;
       }
       case Role::kSets: {
@@ -3449,6 +3508,7 @@ arrow::Result<Rewritten> PartitionedBlock(const Correlation& correlation, const 
           }
         }
         right = Make(std::move(out));
+        grouped = true;
         break;
       }
       case Role::kLimit: {
