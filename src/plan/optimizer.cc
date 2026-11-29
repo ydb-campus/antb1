@@ -66,6 +66,71 @@ LogicalNodePtr MapInputs(const LogicalNodePtr& node, const F& f) {
   return changed ? WithInputs(*node, std::move(inputs)) : node;
 }
 
+bool IsOrdinaryEquijoin(const JoinNode& join) {
+  return !join.keys.empty() && join.residual.empty() &&
+         !join.verify_dimension_business_field.has_value() &&
+         std::ranges::none_of(join.keys, &JoinKey::null_equal);
+}
+
+// A different build or probe order can skip work on rows that used to be evaluated. Only move
+// joins over scans, total filters and ordinary inner equijoins, with no checked computations.
+bool IsTotalJoinInput(const LogicalNode& node) {
+  if (const auto* filter = std::get_if<FilterNode>(&node)) {
+    return std::ranges::all_of(filter->predicates, CanSkipPredicate) &&
+           IsTotalJoinInput(*filter->input);
+  }
+  if (const auto* join = std::get_if<JoinNode>(&node)) {
+    return join->kind == JoinKind::kInner && IsOrdinaryEquijoin(*join) &&
+           IsTotalJoinInput(*join->left) && IsTotalJoinInput(*join->right);
+  }
+  return std::holds_alternative<ScanNode>(node);
+}
+
+LogicalNodePtr ReassociateLeftJoins(const LogicalNodePtr& node) {
+  const LogicalNodePtr current = MapInputs(node, ReassociateLeftJoins);
+  const auto* inner = std::get_if<JoinNode>(current.get());
+  if (inner == nullptr || inner->kind != JoinKind::kInner || !IsOrdinaryEquijoin(*inner) ||
+      !inner->estimate.has_value()) {
+    return current;
+  }
+  const auto* outer = std::get_if<JoinNode>(inner->left.get());
+  const bool outer_on_left = outer != nullptr && outer->kind == JoinKind::kLeft;
+  if (!outer_on_left) {
+    outer = std::get_if<JoinNode>(inner->right.get());
+  }
+  if (outer == nullptr || outer->kind != JoinKind::kLeft || outer->build != BuildSide::kRight ||
+      !IsOrdinaryEquijoin(*outer)) {
+    return current;
+  }
+  const std::optional<int64_t> preserved_rows = EstimateRows(*outer->left);
+  if (!preserved_rows.has_value() || *preserved_rows == std::numeric_limits<int64_t>::max() ||
+      *inner->estimate >= *preserved_rows) {
+    return current;
+  }
+  // Every row of the preserved side survives the left join at least once. The inner join's
+  // existing output estimate thus serves as a conservative estimate for its output below it.
+  const std::vector<ColumnId> preserved = OutputIds(*outer->left);
+  if (!std::ranges::all_of(inner->keys, [&](const JoinKey& key) {
+        return std::ranges::contains(preserved, (outer_on_left ? key.left : key.right).id);
+      })) {
+    return current;
+  }
+  const LogicalNodePtr& dimension = outer_on_left ? inner->right : inner->left;
+  if (!IsTotalJoinInput(*outer->left) || !IsTotalJoinInput(*outer->right) ||
+      !IsTotalJoinInput(*dimension)) {
+    return current;
+  }
+
+  JoinNode below = *inner;
+  (outer_on_left ? below.left : below.right) = outer->left;
+  below.needed_above.clear();
+  JoinNode above = *outer;
+  above.left = Make(std::move(below));
+  above.estimate = inner->estimate;
+  above.needed_above.clear();
+  return Make(std::move(above));
+}
+
 bool SameEquality(const Predicate& a, const Predicate& b) {
   return IsIntegerOrDateEquality(a) && IsIntegerOrDateEquality(b) && a.column.has_value() &&
          b.column.has_value() && a.column->id == b.column->id &&
@@ -1520,6 +1585,12 @@ arrow::Result<LogicalPlan> Optimize(const LogicalPlan& plan, const BindOptions& 
     return plan;
   }
   ARROW_ASSIGN_OR_RAISE(LogicalNodePtr root, Unnest(plan.root, options.build_side_ratio));
+  // Move a selective inner join into the preserved input of a left join before pruning its
+  // columns. Consumers resolve by id, but the root must preserve its positional output contract.
+  if (LogicalNodePtr reordered = ReassociateLeftJoins(root);
+      reordered != root && OutputIds(*reordered) == OutputIds(*root)) {
+    root = std::move(reordered);
+  }
   // WHERE conditions into the branches of the unions they sit on, and the branches they rule out
   // pruned (ADR 0036's X7a); before ExchangeAggregates, whose gate reads the unions' estimates.
   root = FilterIntoUnionBranches(root);

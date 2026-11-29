@@ -4890,11 +4890,8 @@ TEST_F(HashJoinPlanTest, AFilterFromAboveAJoinThatProbesItsRightInputFindsTheKey
   }
 }
 
-// D2 follows the same key, so a part of the probe holding none of the OUTER join's keys is now
-// skipped whole where before this there was no key to skip it with -- the innermost join published
-// nothing. An addition, not a change, and the one that can lose rows rather than merely read too
-// many: the control is the same plan over a table that reports no statistics, so it scans every
-// part, and the answers must agree.
+// The outer join can prune parts and offer a per-row filter when the innermost join publishes no
+// filter. The control reports no statistics, so it scans every part and must give the same answer.
 TEST_F(HashJoinPlanTest, APartHoldingNoKeyOfTheJoinAboveIsNotScannedEither) {
   const auto pool = MakeThreadPool();
   const auto ps = MixedColumn("p", 1);
@@ -4939,6 +4936,66 @@ TEST_F(HashJoinPlanTest, APartHoldingNoKeyOfTheJoinAboveIsNotScannedEither) {
     EXPECT_EQ(RowsOf(**got), RowsOf(**control));
     EXPECT_FALSE(RowsOf(**got).empty());
   }
+}
+
+TEST_F(HashJoinPlanTest, TwoJoinsPruneDifferentPartsWithAtMostOneRowFilter) {
+  constexpr int64_t kRowsPerPart = 80;
+  const auto upper = MixedTable("c", 1, 2, [](int64_t i) { return i * 2 * kRowsPerPart; });
+  for (const int64_t stride : {int64_t{1}, int64_t{1000}}) {
+    SCOPED_TRACE(stride);
+    // The innermost key is constant within each part. Its build misses part 2, while the upper
+    // build on the row id misses part 1. Only part 0 can satisfy both joins.
+    const auto first = MixedTable("b", 1, 2, [stride](int64_t i) { return i * stride; });
+    const auto fact = [stride] {
+      return MixedTable("p", 3, kRowsPerPart,
+                        [stride](int64_t i) { return (i / kRowsPerPart) * stride; });
+    };
+    const auto plan = [&](const std::shared_ptr<MemoryTable>& probe) {
+      return PlanOf(JoinOf(plan::JoinKind::kInner,
+                           JoinOf(plan::JoinKind::kInner, ScanOf(probe, "p"), ScanOf(first, "b"),
+                                  {MixedColumn("p", 0)}, {MixedColumn("b", 0)}),
+                           ScanOf(upper, "c"), {MixedColumn("p", 2)}, {MixedColumn("c", 0)}),
+                    9);
+    };
+    const auto probe = fact();
+    ProfileNode profile;
+    auto got = RunPlan(plan(probe), ContextOf(nullptr), &profile);
+    ASSERT_TRUE(got.ok()) << got.status().ToString();
+    EXPECT_EQ(probe->scanned_parts(), (std::vector<int64_t>{0}));
+    // A dense first build declines per-row filtering. A sparse first build uses it on part 0.
+    const bool direct = stride == 1;
+    EXPECT_EQ(DirectBuildsIn(profile), direct ? 1 : 0);
+    EXPECT_EQ(KeyFiltersIn(profile), direct ? 0 : 1);
+    EXPECT_EQ(probe->filtered_scans(), direct ? 0 : 1);
+
+    const auto control = fact();
+    control->set_stats(false);
+    auto expected = RunPlan(plan(control), ContextOf(nullptr));
+    ASSERT_TRUE(expected.ok()) << expected.status().ToString();
+    EXPECT_EQ(control->scanned_parts(), (std::vector<int64_t>{0, 1, 2}));
+    EXPECT_EQ((*got)->num_rows(), 1);
+    EXPECT_EQ(RowsOf(**got), RowsOf(**expected));
+  }
+}
+
+TEST_F(HashJoinPlanTest, AdditionalPruningKeepsAnEarlierJoinResidualError) {
+  constexpr int64_t kRowsPerPart = 80;
+  const auto probe =
+      MixedTable("p", 2, kRowsPerPart, [](int64_t i) { return 2 * (i / kRowsPerPart); });
+  const auto first = MixedTable("b", 1, 2, [](int64_t i) { return 2 * i; });
+  const auto upper = MixedTable("c", 1, 1, [](int64_t) { return 0; });
+  // The first join finds matches in both parts. Its residual overflows only in part 1, which
+  // the upper join's filter would otherwise prune.
+  const auto residual = Condition(
+      plan::CompareOp::kGe, 0,
+      Times(ColumnAt(0, LogicalType::kBigInt), ConstantOf(std::numeric_limits<int64_t>::max())));
+  const auto inner = JoinOf(plan::JoinKind::kInner, ScanOf(probe, "p"), ScanOf(first, "b"),
+                            {MixedColumn("p", 0)}, {MixedColumn("b", 0)}, {residual});
+  const auto outer = JoinOf(plan::JoinKind::kInner, inner, ScanOf(upper, "c"),
+                            {MixedColumn("p", 2)}, {MixedColumn("c", 0)});
+  const auto result = RunPlan(PlanOf(outer, 9), ContextOf(nullptr));
+  EXPECT_TRUE(result.status().IsExecutionError()) << result.status();
+  EXPECT_EQ(probe->scanned_parts(), (std::vector<int64_t>{0, 1}));
 }
 
 // A key of the join above that names a column of the join BELOW's build side is not this scan's at

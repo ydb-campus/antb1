@@ -39,6 +39,60 @@ LogicalPlan Optimized(std::string_view sql) {
   return plan.ok() ? Optimized(*plan) : LogicalPlan{};
 }
 
+TEST(OptimizerTest, MovesSelectiveInnerJoinToPreservedInput) {
+  static const Catalog catalog = MakeCatalog();
+  const auto bound = BindSql(
+      "SELECT a.i32, b.i32, d.i16 FROM t AS a LEFT JOIN t AS b ON a.i16 = b.i16, ok AS d "
+      "WHERE a.i16 = d.i16",
+      catalog);
+  ASSERT_TRUE(bound.ok()) << bound.status().ToString();
+  const auto* before = testing::FirstJoin(*bound);
+  ASSERT_NE(before, nullptr);
+  ASSERT_EQ(before->kind, JoinKind::kInner);
+  const auto* before_outer = std::get_if<JoinNode>(before->left.get());
+  if (before_outer == nullptr) {
+    before_outer = std::get_if<JoinNode>(before->right.get());
+  }
+  ASSERT_NE(before_outer, nullptr);
+  ASSERT_EQ(before_outer->kind, JoinKind::kLeft);
+
+  const auto plan = Optimized(*bound);
+  const auto* outer = testing::FirstJoin(plan);
+  ASSERT_NE(outer, nullptr);
+  ASSERT_EQ(outer->kind, JoinKind::kLeft) << Explain(plan);
+  const auto* inner = std::get_if<JoinNode>(outer->left.get());
+  ASSERT_NE(inner, nullptr);
+  EXPECT_EQ(inner->kind, JoinKind::kInner);
+  ASSERT_EQ(outer->keys.size(), 1U);
+  ASSERT_EQ(before_outer->keys.size(), 1U);
+  EXPECT_EQ(outer->keys.front().left.id, before_outer->keys.front().left.id);
+  EXPECT_EQ(outer->keys.front().right.id, before_outer->keys.front().right.id);
+  EXPECT_EQ(OutputIds(*plan.root), OutputIds(*bound->root));
+  EXPECT_EQ(PositionMismatch(plan), std::nullopt);
+  EXPECT_EQ(Explain(Optimized(plan)), Explain(plan));
+}
+
+TEST(OptimizerTest, LeavesIneligibleInnerJoinsAboveLeftJoin) {
+  for (const std::string_view sql : {
+           // The inner join must see the NULL-supplying side's columns.
+           "SELECT a.i32, b.i32 FROM t AS a LEFT JOIN t AS b ON a.i16 = b.i16, ok AS d "
+           "WHERE b.i16 = d.i16",
+           // The outer join also evaluates a residual.
+           "SELECT a.i32, b.i32 FROM t AS a LEFT JOIN t AS b ON a.i16 = b.i16 AND a.i32 > b.i32, "
+           "ok AS d WHERE a.i16 = d.i16",
+           // The upper join is estimated to retain every preserved row.
+           "SELECT a.i32, b.i32 FROM t AS a LEFT JOIN t AS b ON a.i16 = b.i16, t AS d "
+           "WHERE a.i16 = d.i16",
+       }) {
+    SCOPED_TRACE(sql);
+    const auto plan = Optimized(sql);
+    const auto* join = testing::FirstJoin(plan);
+    ASSERT_NE(join, nullptr);
+    EXPECT_EQ(join->kind, JoinKind::kInner) << Explain(plan);
+    EXPECT_EQ(PositionMismatch(plan), std::nullopt);
+  }
+}
+
 // Conditions on a union that the optimizer moves into its branches (ADR 0036's X7a): one branch
 // left with a condition, none left, a condition on every branch, a comparison of two columns, a
 // CTE referenced twice.
