@@ -270,9 +270,15 @@ TEST(Session, GroupedAndStaticMembershipMarksFitOneBuild) {
     int64_t matches;
   };
   for (const auto& test : {
-           Case{"1", "COUNT(*)", "GROUP BY i.fl_row", 12},
-           Case{"o.i32", "MIN(i.fl_row)", "GROUP BY i.fl_row", 0},
-           Case{"o.i32", "MIN(i.fl_row)", "HAVING COUNT(*) > 0", 0},
+           Case{.probe = "1", .item = "COUNT(*)", .tail = "GROUP BY i.fl_row", .matches = 12},
+           Case{.probe = "o.i32",
+                .item = "MIN(i.fl_row)",
+                .tail = "GROUP BY i.fl_row",
+                .matches = 0},
+           Case{.probe = "o.i32",
+                .item = "MIN(i.fl_row)",
+                .tail = "HAVING COUNT(*) > 0",
+                .matches = 0},
        }) {
     SCOPED_TRACE(test.tail);
     const auto count = Count(
