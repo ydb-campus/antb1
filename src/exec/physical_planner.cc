@@ -1965,11 +1965,16 @@ plan::LogicalNodePtr Substituted(
   return changed ? plan::WithInputs(*root, std::move(inputs)) : root;
 }
 
+enum class SharedPlanGuard { kNone, kSplitPartitions, kJoinedInput };
+
 OperatorResult BuildUnconditionalPlan(const plan::LogicalPlan& plan, ProfileNode* profile,
                                       const std::vector<plan::SharedSubPlan>& groups,
-                                      bool require_split = false) {
+                                      SharedPlanGuard guard = SharedPlanGuard::kNone) {
   if (!plan.root || plan.output.empty()) {
     return arrow::Status::Invalid("empty logical plan");
+  }
+  if (guard == SharedPlanGuard::kJoinedInput && profile != nullptr) {
+    profile = profile->Child(0);
   }
   // A sub-plan the plan computes more than once is computed once instead, into a table its
   // consumers scan (ADR 0030's E2). Each member becomes its own ScanNode over one shared Table
@@ -2063,7 +2068,7 @@ OperatorResult BuildUnconditionalPlan(const plan::LogicalPlan& plan, ProfileNode
     ARROW_RETURN_NOT_OK(add_group(group));
   }
 
-  if (require_split) {
+  if (guard == SharedPlanGuard::kSplitPartitions) {
     // No physical split survived (e.g. its lookup exceeds the exact-key cap). Leave the guard's
     // profile untouched so the ordinary plan can use its original root and scan boundaries.
     if (accepted_members.empty()) {
@@ -2102,7 +2107,7 @@ OperatorResult BuildUnconditionalPlan(const plan::LogicalPlan& plan, ProfileNode
     return root;
   }
   SharedBuildsOperator::Fallback fallback;
-  if (!require_split) {
+  if (guard == SharedPlanGuard::kNone) {
     fallback = [original = plan.root](ProfileNode* fallback_profile) {
       return Build(PreparePhysicalJoins(original), std::nullopt, fallback_profile);
     };
@@ -2137,14 +2142,14 @@ arrow::Result<std::unique_ptr<Operator>> BuildPhysicalPlan(const plan::LogicalPl
   if (std::ranges::any_of(groups, &plan::SharedSubPlan::separate_partition_states)) {
     const auto combined = [](const plan::LogicalPlan& p, ProfileNode* slot) {
       return BuildUnconditionalPlan(p, slot, plan::MaterializableSubPlans(p),
-                                    /*require_split=*/true);
+                                    SharedPlanGuard::kSplitPartitions);
     };
     return MakeGuardedSharedGroups(plan, profile, BuildIndependentGroups, combined);
   }
   if (std::ranges::any_of(groups, &plan::SharedSubPlan::joined_input)) {
     const auto materialized = [](const plan::LogicalPlan& p, ProfileNode* slot) {
-      return BuildUnconditionalPlan(p, slot == nullptr ? nullptr : slot->Child(0),
-                                    plan::MaterializableSubPlans(p));
+      return BuildUnconditionalPlan(p, slot, plan::MaterializableSubPlans(p),
+                                    SharedPlanGuard::kJoinedInput);
     };
     // Retained join batches compete with consumer aggregates and top-N for the query budget.
     // Retry the original readers if the whole speculative plan cannot run to completion.

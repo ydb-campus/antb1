@@ -47,19 +47,20 @@ using testing::MemoryTable;
 class SharedBuildsTest : public testing::ExecTest {};
 
 // Three batches of `k` (a BIGINT with repeats, so a GROUP BY reduces) and `v`.
-std::shared_ptr<MemoryTable> KeyedTable() {
+std::shared_ptr<MemoryTable> KeyedTable(bool null_join_key = false, int64_t copies = 1) {
   const auto schema =
       arrow::schema({arrow::field("k", arrow::int64()), arrow::field("v", arrow::int64())});
   arrow::RecordBatchVector batches;
   for (int64_t part = 0; part < 3; ++part) {
     std::vector<std::optional<int64_t>> keys;
     std::vector<std::optional<int64_t>> values;
-    for (int64_t r = 0; r < 20; ++r) {
-      keys.emplace_back(((part * 20) + r) % 7);  // 7 groups over 60 rows
-      values.emplace_back(r);
+    for (int64_t r = 0; r < 20 * copies; ++r) {
+      keys.emplace_back(((part * 20) + r) % 7);
+      values.emplace_back(null_join_key && part == 0 && r == 0 ? std::nullopt
+                                                               : std::optional(r % 20));
     }
     batches.push_back(arrow::RecordBatch::Make(
-        schema, 20, arrow::ArrayVector{testing::Int64s(keys), testing::Int64s(values)}));
+        schema, 20 * copies, arrow::ArrayVector{testing::Int64s(keys), testing::Int64s(values)}));
   }
   return std::make_shared<MemoryTable>(schema, std::move(batches), /*split=*/true);
 }
@@ -612,9 +613,10 @@ TEST_F(SharedBuildsTest, ALaterSuccessfulRunClearsTheFallbackProfile) {
 
 TEST_F(SharedBuildsTest, ReleasesBothProducersAndTheirReservationsBeforeBudgetFallback) {
   const auto schema = arrow::schema({arrow::field("k", arrow::int64())});
-  constexpr int64_t kRows = 8;
+  constexpr int64_t kRows = 128;
   constexpr int64_t kBatchBytes = kRows * 8;
-  MemoryBudget budget(4 * kBatchBytes);
+  constexpr int64_t kLimit = (4 * kBatchBytes) + 1024;
+  MemoryBudget budget(kLimit);
   const auto make_producer = [&](std::size_t batches) -> arrow::Result<std::unique_ptr<Operator>> {
     // The source itself retains its buffer after Close, just as an aggregate can retain its
     // grouper.
@@ -631,7 +633,7 @@ TEST_F(SharedBuildsTest, ReleasesBothProducersAndTheirReservationsBeforeBudgetFa
   builds.push_back({.table = first_table, .make_producer = [&] { return make_producer(1); }});
   builds.push_back({.table = second_table, .make_producer = [&] {
                       EXPECT_EQ(first_table->exact_row_count(), kRows);
-                      EXPECT_EQ(budget.bytes_allocated(), 2 * kBatchBytes);
+                      EXPECT_GT(budget.bytes_allocated(), 2 * kBatchBytes);
                       return make_producer(2);
                     }});
   auto consumer = std::make_unique<testing::ScriptedSource>(schema, std::vector<Batch>{});
@@ -639,9 +641,10 @@ TEST_F(SharedBuildsTest, ReleasesBothProducersAndTheirReservationsBeforeBudgetFa
   int fallbacks = 0;
   SharedBuildsOperator op(std::move(consumer), std::move(builds), [&](ProfileNode*) {
     ++fallbacks;
-    // Both 64-byte buffers and their first table reservations fit. The second table's next
+    // Both buffers and their first table reservations fit. The second table's next
     // reservation is refused, even though each table is well below the per-table cap.
-    EXPECT_EQ(budget.max_memory(), 4 * kBatchBytes);
+    EXPECT_GE(budget.max_memory(), 4 * kBatchBytes);
+    EXPECT_LE(budget.max_memory(), kLimit);
     EXPECT_EQ(budget.bytes_allocated(), 0);
     EXPECT_FALSE(first_table->exact_row_count().has_value());
     EXPECT_FALSE(second_table->exact_row_count().has_value());
@@ -1425,17 +1428,27 @@ std::string JoinedReaderSql(std::string_view join, std::string_view key,
       join, key, key, aggregate, key, aggregate, key);
 }
 
+struct JoinDimension {
+  int64_t key = 0;
+  std::optional<std::string> label = "west";
+};
+
 arrow::Result<plan::LogicalPlan> JoinedReaders(std::string_view sql,
-                                               const std::shared_ptr<MemoryTable>& fact) {
-  const auto schema = arrow::schema(
-      {arrow::field("k", arrow::int64()), arrow::field("active", arrow::int64()),
-       arrow::field("label", arrow::binary()), arrow::field("weight", arrow::float64())});
+                                               const std::shared_ptr<MemoryTable>& fact,
+                                               const JoinDimension& values = {}) {
+  const auto decimal = plan::ToArrow(plan::LogicalType::Decimal(12, 2));
+  const auto schema =
+      arrow::schema({arrow::field("k", arrow::int64()), arrow::field("active", arrow::int64()),
+                     arrow::field("label", arrow::binary()),
+                     arrow::field("weight", arrow::float64()), arrow::field("amount", decimal)});
   const auto dimension = std::make_shared<MemoryTable>(
       schema,
       arrow::RecordBatchVector{arrow::RecordBatch::Make(
           schema, 2,
-          {testing::Int64s({0, 100}), testing::Int64s({1, 0}), testing::Strings({"west", "east"}),
-           testing::ArrayOf<arrow::DoubleBuilder, double>(arrow::float64(), {1.5, 2.5})})},
+          {testing::Int64s({values.key, 100}), testing::Int64s({1, 0}),
+           testing::Strings({values.label, "east"}),
+           testing::ArrayOf<arrow::DoubleBuilder, double>(arrow::float64(), {1.5, 2.5}),
+           testing::Decimals(12, 2, {"250", "550"})})},
       /*split=*/true);
   plan::Catalog catalog;
   ARROW_RETURN_NOT_OK(catalog.Register("t", fact));
@@ -1520,6 +1533,67 @@ TEST_F(SharedBuildsTest, SharesExactAggregatesOverTheJoinedRows) {
   }
 }
 
+TEST_F(SharedBuildsTest, SharesIntegerSumAndNarrowDecimalSumAndAverage) {
+  constexpr std::string_view kSql =
+      "WITH j AS (SELECT d.label, d.amount, t.k AS v FROM t JOIN d ON t.v = d.k "
+      "WHERE d.active = 1) SELECT * FROM "
+      "(SELECT label, SUM(v) AS units, SUM(amount) AS total, AVG(amount) AS mean "
+      "FROM j GROUP BY label UNION ALL SELECT NULL, SUM(v), SUM(amount), AVG(amount) FROM j) "
+      "AS readers ORDER BY label LIMIT 10";
+  const auto fact = KeyedTable();
+  fact->set_claimed_rows(20'000'000);
+  const auto plan = JoinedReaders(kSql, fact);
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  const auto independent = JoinedReaders(kSql, KeyedTable());
+  ASSERT_TRUE(independent.ok()) << independent.status();
+  MemoryBudget budget(std::nullopt);
+  ProfileNode shared;
+  ProfileNode ordinary;
+  const auto result = RunPeriods(*plan, shared, budget);
+  const auto control = RunPeriods(*independent, ordinary, budget);
+  ASSERT_TRUE(result.ok()) << result.status();
+  ASSERT_TRUE(control.ok()) << control.status();
+  EXPECT_EQ(MetricSum(shared, "shared_rows"), 3);
+  EXPECT_EQ(fact->scanned_parts(), (std::vector<int64_t>{0, 1, 2}));
+  EXPECT_TRUE((*result)->field(1)->type()->Equals(*plan::ToArrow(plan::LogicalType::kHugeInt)));
+  EXPECT_TRUE((*control)->Equals(**result));
+}
+
+TEST_F(SharedBuildsTest, NullGroupWinsATopNTieAndAnEmptyJoinStillHasAGlobalCount) {
+  constexpr std::string_view kSql =
+      "WITH j AS (SELECT d.label FROM t JOIN d ON t.v = d.k WHERE d.active = 1) "
+      "SELECT label, branch, n FROM "
+      "(SELECT label, 1 AS branch, COUNT(*) AS n FROM j GROUP BY label "
+      "UNION ALL SELECT NULL, 2, COUNT(*) FROM j) AS readers ORDER BY label LIMIT 1";
+  const std::array cases{JoinDimension{.key = 0, .label = std::nullopt},
+                         JoinDimension{.key = 101, .label = std::nullopt}};
+  for (const auto& dimension : cases) {
+    SCOPED_TRACE(dimension.key);
+    const bool empty = dimension.key == 101;
+    const auto fact = KeyedTable(/*null_join_key=*/true);
+    fact->set_claimed_rows(20'000'000);
+    const auto plan = JoinedReaders(kSql, fact, dimension);
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    const auto independent = JoinedReaders(kSql, KeyedTable(/*null_join_key=*/true), dimension);
+    ASSERT_TRUE(independent.ok()) << independent.status();
+    MemoryBudget budget(std::nullopt);
+    ProfileNode shared;
+    ProfileNode ordinary;
+    const auto result = RunPeriods(*plan, shared, budget);
+    const auto control = RunPeriods(*independent, ordinary, budget);
+    ASSERT_TRUE(result.ok()) << result.status();
+    ASSERT_TRUE(control.ok()) << control.status();
+    EXPECT_EQ(shared.name(), "SharedJoinedInput");
+    EXPECT_EQ(MetricSum(shared, "shared_fallbacks"), 0);
+    EXPECT_EQ(MetricSum(shared, "shared_rows"), empty ? 0 : 2);
+    ASSERT_EQ((*result)->num_rows(), 1);
+    EXPECT_EQ((*result)->column(0)->null_count(), 1);
+    EXPECT_EQ(testing::Int64Column(**result, 2),
+              (std::vector<std::optional<int64_t>>{empty ? 0 : 2}));
+    EXPECT_TRUE((*control)->Equals(**result));
+  }
+}
+
 plan::LogicalNodePtr ChangeJoinEstimate(const plan::LogicalNodePtr& node,
                                         std::optional<int64_t> rows) {
   if (const auto* join = std::get_if<plan::JoinNode>(node.get())) {
@@ -1596,6 +1670,95 @@ TEST_F(SharedBuildsTest, RetriesTheIndependentReadersAfterASharedJoinReadFails) 
   const auto control = RunPeriods(*control_plan, ordinary, budget);
   ASSERT_TRUE(control.ok()) << control.status();
   EXPECT_TRUE((*control)->Equals(**result));
+}
+
+TEST_F(SharedBuildsTest, RetriesAfterTheJoinedRowsFitButTheConsumerRunsOutOfBudget) {
+  const auto sql = std::format("{} ORDER BY label LIMIT 10", kJoinedReaders);
+  const auto control_plan = JoinedReaders(sql, KeyedTable());
+  ASSERT_TRUE(control_plan.ok()) << control_plan.status();
+  ProfileNode ordinary;
+  MemoryBudget ordinary_budget(std::nullopt);
+  const auto control = RunPeriods(*control_plan, ordinary, ordinary_budget);
+  ASSERT_TRUE(control.ok()) << control.status();
+
+  const auto fact = KeyedTable();
+  fact->set_claimed_rows(20'000'000);
+  const auto plan = JoinedReaders(sql, fact);
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  ProfileNode profile;
+  MemoryBudget budget(ordinary_budget.max_memory());
+  const auto result = RunPeriods(*plan, profile, budget);
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_TRUE((*control)->Equals(**result));
+  ASSERT_EQ(profile.children().size(), 2U);
+  EXPECT_EQ(MetricSum(*profile.children().front(), "shared_rows"), 3);
+  EXPECT_EQ(MetricSum(*profile.children().front(), "shared_fallbacks"), 0);
+  EXPECT_EQ(MetricSum(profile, "shared_fallbacks"), 1);
+}
+
+TEST_F(SharedBuildsTest, RetriesWhenRetainingTheJoinedRowsExceedsTheBudget) {
+  constexpr int64_t kCopies = 128;
+  const auto make_fact = [] {
+    const auto table = KeyedTable(/*null_join_key=*/false, kCopies);
+    table->set_scan_filter(false);
+    return table;
+  };
+  const auto sql = std::format("{} ORDER BY label LIMIT 10", kJoinedReaders);
+  const auto control_plan = JoinedReaders(sql, make_fact());
+  ASSERT_TRUE(control_plan.ok()) << control_plan.status();
+  ProfileNode ordinary;
+  MemoryBudget ordinary_budget(std::nullopt);
+  const auto control = RunPeriods(*control_plan, ordinary, ordinary_budget);
+  ASSERT_TRUE(control.ok()) << control.status();
+
+  const auto fact = make_fact();
+  fact->set_claimed_rows(20'000'000);
+  const auto plan = JoinedReaders(sql, fact);
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  ProfileNode profile;
+  MemoryBudget budget(ordinary_budget.max_memory());
+  const auto result = RunPeriods(*plan, profile, budget);
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_TRUE((*control)->Equals(**result));
+  ASSERT_EQ(profile.children().size(), 2U);
+  EXPECT_EQ(MetricSum(*profile.children().front(), "shared_rows"), 0);
+  EXPECT_EQ(MetricSum(*profile.children().front(), "shared_fallbacks"), 0);
+  EXPECT_EQ(MetricSum(profile, "shared_fallbacks"), 1);
+}
+
+TEST_F(SharedBuildsTest, SharedReadersProjectOneSliceAndKeepTheirSnapshotCharged) {
+  const auto schema = arrow::schema({arrow::field("k", arrow::int64())});
+  const auto batch = arrow::RecordBatch::Make(schema, 3, {testing::Int64s({1, 2, 3})});
+  MemoryBudget budget(std::nullopt);
+  MaterializedTable table(schema);
+  table.Reset(&budget);
+  const auto appended = table.TryAppend(batch);
+  ASSERT_TRUE(appended.ok() && *appended) << appended.status();
+  table.Finish();
+  const int64_t retained = budget.bytes_allocated();
+  EXPECT_GT(retained, 3 * static_cast<int64_t>(sizeof(int64_t)));
+
+  auto first = table.Scan({0}, 1, &budget);
+  auto second = table.Scan({0}, 2, &budget);
+  ASSERT_TRUE(first.ok()) << first.status();
+  ASSERT_TRUE(second.ok()) << second.status();
+  EXPECT_EQ(budget.bytes_allocated(), retained);
+  table.Release();
+  EXPECT_EQ(budget.bytes_allocated(), retained);
+  const auto one = (*first)->Next();
+  const auto two = (*second)->Next();
+  ASSERT_TRUE(one.ok()) << one.status();
+  ASSERT_TRUE(two.ok()) << two.status();
+  ASSERT_NE(*one, nullptr);
+  ASSERT_NE(*two, nullptr);
+  EXPECT_EQ((*one)->num_rows(), 1);
+  EXPECT_EQ((*two)->num_rows(), 2);
+  EXPECT_TRUE((*one)->column(0)->Equals(*batch->column(0)->Slice(0, 1)));
+  EXPECT_TRUE((*two)->column(0)->Equals(*batch->column(0)->Slice(0, 2)));
+  first->reset();
+  EXPECT_EQ(budget.bytes_allocated(), retained);
+  second->reset();
+  EXPECT_EQ(budget.bytes_allocated(), 0);
 }
 
 TEST_F(SharedBuildsTest, LimitStopsBeforeALaterBatchWithAFailingCast) {

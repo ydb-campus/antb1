@@ -70,9 +70,11 @@ class MaterializedTable final : public plan::Table {
 
  private:
   friend class MaterializedGroupPartition;
+  class BatchesReader;
+  struct Batches;
   arrow::Result<std::unique_ptr<arrow::RecordBatchReader>> ProjectBatches(
       const std::vector<int>& fields, int64_t batch_size, int key = -1,
-      const arrow::Scalar* value = nullptr) const;
+      std::shared_ptr<arrow::Scalar> value = nullptr) const;
 
   std::shared_ptr<arrow::Schema> schema_;
   ProfileNode* shared_profile_ = nullptr;
@@ -80,10 +82,9 @@ class MaterializedTable final : public plan::Table {
   // Guards the batches against the consumer threads: filling happens before any of them starts,
   // but a scan is const and may run on any of them, so the handover needs the lock to be visible.
   mutable std::mutex mutex_;
-  arrow::RecordBatchVector batches_;
+  std::shared_ptr<Batches> batches_;
   int64_t rows_ = 0;
   bool filled_ = false;
-  MemoryReservation memory_;
 };
 
 // Each emitted batch of a split aggregate belongs to one reader. Keep its boundaries and
@@ -107,7 +108,7 @@ class MaterializedGroupPartition final : public plan::Table {
   arrow::Result<std::unique_ptr<arrow::RecordBatchReader>> DoScan(
       const std::vector<int>& fields, int64_t batch_size, arrow::MemoryPool* /*pool*/,
       const std::shared_ptr<plan::ScanContext>& /*context*/) const override {
-    return table_->ProjectBatches(fields, batch_size, key_, value_.get());
+    return table_->ProjectBatches(fields, batch_size, key_, value_);
   }
 
  private:

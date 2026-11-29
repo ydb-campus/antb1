@@ -1039,7 +1039,8 @@ void MapSortColumns(const ProjectNode& project, std::span<ColumnId> keys) {
   for (ColumnId& id : keys) {
     const auto it = std::ranges::find(project.ids, id);
     const auto index = Narrow<std::size_t>(it - project.ids.begin());
-    id = index < project.columns.size() ? project.columns[index].id : kNoColumnId;
+    id = it != project.ids.end() && index < project.columns.size() ? project.columns[index].id
+                                                                   : kNoColumnId;
   }
 }
 
