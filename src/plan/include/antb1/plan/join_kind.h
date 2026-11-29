@@ -83,7 +83,11 @@ constexpr JoinKindTraits Traits(JoinKind kind) {
               .residuals = true,
               .may_build_left = true};
     case JoinKind::kLeft:
-      return {.outputs_right = true, .pads_right = true, .nested_loop = true, .residuals = true};
+      return {.outputs_right = true,
+              .pads_right = true,
+              .nested_loop = true,
+              .residuals = true,
+              .may_build_left = true};
     case JoinKind::kSemi:
       return {.filters_left = true,
               .drops_unmatched_left = true,
@@ -165,8 +169,8 @@ constexpr bool EmitsBuildRows(JoinKind kind, BuildSide side) {
 
 // Whether a join of `kind` building on `side` outputs rows from both of its phases: pairs and
 // padded rows while it probes, as an inner or a left join does, and then its build rows that no
-// probe row matched (EmitsBuildRows), padded -- a FULL join (which the executor runs on a right
-// build only: its traits have no `may_build_left`). Its probe
+// probe row matched (EmitsBuildRows), padded. A FULL join and a left join building on its
+// preserved side do this. The probe
 // hands its rows on and marks the build rows it matched; the rows no mark selects come after the
 // whole probe (ADR 0037's OJ2).
 constexpr bool EmitsProbeAndBuildRows(JoinKind kind, BuildSide side) {

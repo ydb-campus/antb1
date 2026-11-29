@@ -169,7 +169,7 @@ const plan::ScanNode* PipelineScan(const plan::LogicalNodePtr& node,
   return nullptr;
 }
 
-// Resolve the existing semi/anti fallback before a consumer asks PipelineScan about its input.
+// Resolve build-side fallbacks before a consumer asks PipelineScan about its input.
 // Otherwise that consumer sees a left-building sink, chooses a serial implementation, and only
 // later discovers that Build turned the join into a streaming right build. Resolve children first:
 // a child falling back can restore the probe pipeline of its parent too. Shared producers are
@@ -189,8 +189,9 @@ plan::LogicalNodePtr PreparePhysicalJoins(const plan::LogicalNodePtr& node,
   auto current = changed ? plan::WithInputs(*node, std::move(inputs)) : node;
   if (const auto* join = std::get_if<plan::JoinNode>(current.get());
       join != nullptr && join->build == plan::BuildSide::kLeft &&
-      plan::Traits(join->kind).may_build_left && plan::Traits(join->kind).filters_left &&
-      PipelineScan(current, /*through_right_join=*/true) == nullptr) {
+      plan::Traits(join->kind).may_build_left && EmitsBuildRows(join->kind, join->build) &&
+      ((join->kind == plan::JoinKind::kLeft && join->keys.empty()) ||
+       PipelineScan(current, /*through_right_join=*/true) == nullptr)) {
     plan::JoinNode right = *join;
     right.build = plan::BuildSide::kRight;
     return std::make_shared<const plan::LogicalNode>(std::move(right));

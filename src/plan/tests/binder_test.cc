@@ -4692,6 +4692,32 @@ TEST(BinderTest, AKeyOverAPaddedSideIsComputedAboveTheUnit) {
   }
 }
 
+TEST(BinderTest, ALeftJoinBuildsThePreservedSideOnlyWhenDecisivelySmaller) {
+  const auto catalog = MakeCatalog();
+  struct Case {
+    std::string_view sql;
+    int64_t ratio = 100;
+    BuildSide expected = BuildSide::kRight;
+  };
+  for (const auto& c : std::vector<Case>{
+           {.sql = "SELECT ok.s FROM ok LEFT JOIN t ON ok.i16=t.i16", .expected = BuildSide::kLeft},
+           {.sql = "SELECT ok.s FROM ok LEFT JOIN t ON ok.i16=t.i16", .ratio = 2000},
+           {.sql = "SELECT t.s FROM t LEFT JOIN ok ON t.i16=ok.i16"},
+           {.sql = "SELECT ok.s FROM ok LEFT JOIN u ON ok.i16=u.i16"},
+           {.sql = "SELECT a.s FROM t a LEFT JOIN t b ON a.i16=b.i16"},
+           {.sql = "SELECT ok.s FROM ok LEFT JOIN t ON ok.i16<t.i16"},
+           {.sql = "SELECT ok.s FROM ok FULL JOIN t ON ok.i16=t.i16"}}) {
+    SCOPED_TRACE(c.sql);
+    const auto stmt = sql::Parse(c.sql);
+    ASSERT_TRUE(stmt.has_value()) << stmt.error().message;
+    const auto bound = Bind(*stmt, catalog, {.build_side_ratio = c.ratio});
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto* join = testing::FirstJoin(*bound);
+    ASSERT_NE(join, nullptr) << Explain(*bound);
+    EXPECT_EQ(join->build, c.expected) << Explain(*bound);
+  }
+}
+
 TEST(BinderTest, AnInSubqueryChoosesItsBuildSideFromTheEstimates) {
   struct Case {
     std::optional<int64_t> left;
