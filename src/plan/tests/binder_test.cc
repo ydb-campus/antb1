@@ -9999,6 +9999,10 @@ TEST(BinderTest, CorrelatedMembershipMarkRefusesUnprovedSetsAtTheirOperator) {
            {"SELECT MIN(u.i32) FROM u WHERE u.i64 = t.i64 GROUP BY u.i16 HAVING SUM(u.d) > 0",
             "order-sensitive"},
            {"SELECT 1 FROM u WHERE u.i64 = t.i64 HAVING SUM(u.d) > 0", "order-sensitive"},
+           {"SELECT 1 FROM u WHERE u.i64 = t.i64 HAVING AVG(u.d) > 0", "order-sensitive"},
+           {"SELECT MIN(q.i16) FROM (SELECT i16, i64 FROM u ORDER BY i16 LIMIT 1) q "
+            "WHERE q.i64 = t.i64 GROUP BY q.i16",
+            "order-sensitive"},
            {"SELECT MIN(u.i16) FROM u WHERE u.i64 = t.i64 GROUP BY ROLLUP(u.i16)",
             "not a plain FROM and WHERE"},
        })) {
@@ -10048,6 +10052,39 @@ TEST(BinderTest, StaticMembershipMarkJoinsTheEmptyValueBackOnce) {
   EXPECT_EQ(CountOf(plan, "GroupAggregate"), 1U) << plan;
   EXPECT_EQ(CountOf(plan, "Join LEFT"), 1U) << plan;
   EXPECT_EQ(CountOf(plan, "Join MARK"), 0U) << plan;
+  EXPECT_EQ(PositionMismatch(*optimized), std::nullopt);
+}
+
+TEST(BinderTest, StaticMembershipMarkAllowsOrderIndependentHavingAggregates) {
+  for (const std::string_view predicate : {"MIN(u.d) >= 0", "MAX(u.d) >= 0", "AVG(u.i32) >= 0"}) {
+    SCOPED_TRACE(predicate);
+    const auto bound =
+        BindSql(std::format("SELECT t.i16 FROM t WHERE t.i32 IN "
+                            "(SELECT COUNT(*) FROM u WHERE u.i64 = t.i64 HAVING {}) OR t.i16 = 0",
+                            predicate),
+                MakeCatalog());
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto optimized = Optimize(*bound);
+    ASSERT_TRUE(optimized.ok()) << optimized.status();
+    const auto plan = Explain(*optimized);
+    EXPECT_EQ(CountOf(plan, "GroupAggregate"), 1U) << plan;
+    EXPECT_EQ(CountOf(plan, "Join LEFT"), 1U) << plan;
+    EXPECT_EQ(PositionMismatch(*optimized), std::nullopt);
+  }
+}
+
+TEST(BinderTest, GroupedMembershipMarkKeepsNonNullProbeProofThroughSortAndLimit) {
+  const auto bound = BindSql(
+      "SELECT o.i16 FROM (SELECT i16, i64 FROM t WHERE i64 IS NOT NULL AND i16 IS NOT NULL "
+      "ORDER BY i16 LIMIT 10) o WHERE o.i16 IN "
+      "(SELECT COUNT(*) FROM u WHERE u.i64 = o.i64 GROUP BY u.i16) OR o.i16 = 0",
+      MakeCatalog());
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto optimized = Optimize(*bound);
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+  const auto plan = Explain(*optimized);
+  EXPECT_EQ(CountOf(plan, "Join MARK"), 1U) << plan;
+  EXPECT_EQ(CountOf(plan, "GroupAggregate"), 1U) << plan;
   EXPECT_EQ(PositionMismatch(*optimized), std::nullopt);
 }
 
