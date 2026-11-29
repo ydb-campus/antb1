@@ -4267,6 +4267,46 @@ KeySet KeyNames(const JoinNode& join) {
   return out;
 }
 
+TEST(BinderTest, JoinCostAppliesAComparisonBeforeFetchingWideOutput) {
+  Catalog catalog;
+  auto fact = std::make_shared<FakeTable>(
+      arrow::schema({arrow::field("item", arrow::int64()), arrow::field("bucket", arrow::int64()),
+                     arrow::field("value", arrow::int64())}),
+      1'000'000);
+  fact->WithStats(0, 0, PartStats{.min = 1, .max = 10, .null_count = 0, .rows = 1'000'000})
+      .WithStats(0, 1, PartStats{.min = 1, .max = 100, .null_count = 0, .rows = 1'000'000});
+  auto labels = std::make_shared<FakeTable>(
+      arrow::schema({arrow::field("id", arrow::int64()), arrow::field("label", arrow::utf8()),
+                     arrow::field("detail", arrow::utf8())}),
+      5);
+  labels->WithStats(0, 0, PartStats{.min = 1, .max = 5, .null_count = 0, .rows = 5});
+  auto bounds = std::make_shared<FakeTable>(
+      arrow::schema({arrow::field("id", arrow::int64()), arrow::field("maximum", arrow::int64())}),
+      100);
+  bounds->WithStats(0, 0, PartStats{.min = 1, .max = 100, .null_count = 0, .rows = 100});
+  ASSERT_TRUE(catalog.Register("fact", fact).ok());
+  ASSERT_TRUE(catalog.Register("labels", labels).ok());
+  ASSERT_TRUE(catalog.Register("bounds", bounds).ok());
+
+  const std::string sql =
+      "SELECT labels.label FROM fact JOIN labels ON fact.item = labels.id "
+      "JOIN bounds ON fact.bucket = bounds.id";
+  const auto baseline = BindSql(sql + " ORDER BY labels.detail", catalog);
+  ASSERT_TRUE(baseline.ok()) << baseline.status();
+  const auto* earlier = JoinBetween(*baseline->root, "fact", "labels");
+  ASSERT_NE(earlier, nullptr);
+  EXPECT_FALSE(ScannedTables(LogicalNode(*earlier)).contains("bounds"));
+
+  const auto changed =
+      BindSql(sql + " WHERE fact.value < bounds.maximum ORDER BY labels.detail", catalog);
+  ASSERT_TRUE(changed.ok()) << changed.status();
+  const auto* comparison = JoinBetween(*changed->root, "fact", "bounds");
+  ASSERT_NE(comparison, nullptr);
+  EXPECT_EQ(comparison->residual.size(), 1U);
+  EXPECT_FALSE(ScannedTables(LogicalNode(*comparison)).contains("labels"));
+  EXPECT_EQ(comparison->estimate, 1'000'000);
+}
+
 TEST(BinderTest, JoinBuildUsesTheDomainOfARegroupedKey) {
   const auto schema =
       arrow::schema({arrow::field("k", arrow::int64()), arrow::field("product", arrow::int64())});

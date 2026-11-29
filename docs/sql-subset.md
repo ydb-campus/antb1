@@ -1284,6 +1284,10 @@ For ordinary grouped aggregates, the row estimator caps the input estimate by th
 ranges, allowing one NULL value per key. It follows direct projections and earlier grouping keys back to scan fields
 and counts aliases of the same field in one scan only once. If a key's integer range is unavailable, the aggregate
 keeps the input estimate.
+For connected inner joins in flat projection blocks, the cost search accounts for comparisons between columns
+from different inputs. Once a subset contains the inputs of an eligible inequality, the search estimates that
+half the rows survive. It charges for the payload gathered before the comparison and for the columns still
+needed after it, using fixed type widths and 32 bytes for each VARCHAR. This discount is for search cost.
 See "Join order and build sides" under Semantics. Within an inner block, equalities on the same bound key form a class.
 The search can join two members before visiting a third that connects them in the written predicates. It costs
 independent equalities within each subset and keeps the keys needed to enforce them in the chosen tree. A class

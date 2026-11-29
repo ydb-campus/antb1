@@ -58,6 +58,20 @@ void InferJoinEdges(std::vector<JoinEdge>& edges);
 // copy and to union.
 using RelationSet = std::bitset<kMaxRelations>;
 
+// A column can leave a subset once all consumers inside the join block have run.
+struct JoinCostColumn {
+  std::size_t relation = 0;
+  int64_t bytes = 0;
+  bool needed_above = false;
+  std::vector<RelationSet> uses;
+};
+
+struct JoinCostInputs {
+  // Inequality comparisons eligible for the conservative selectivity estimate.
+  std::span<const RelationSet> comparisons;
+  std::span<const JoinCostColumn> columns;
+};
+
 // An input of a join step: a relation of the block, or the result of an earlier step. Naming the
 // inputs rather than "the relation this step adds" is what lets an order be something other than a
 // chain, since either input may be a composite (ADR 0026's C5).
@@ -130,7 +144,8 @@ inline constexpr std::size_t kSearchRelations = 12;
 std::vector<JoinStep> OrderJoins(std::span<const JoinRelation> relations,
                                  std::span<const JoinEdge> edges,
                                  int64_t build_side_ratio = kBuildSideRatio,
-                                 JoinOrderSearch search = JoinOrderSearch::kCost);
+                                 JoinOrderSearch search = JoinOrderSearch::kCost,
+                                 JoinCostInputs cost_inputs = {});
 
 // The rows the relations of `set` produce when joined, as the cost the search minimises reads them:
 // every relation's rows multiplied, divided per pair connected by an independent equality. The
