@@ -368,3 +368,48 @@ INTEGER	BIGINT
 6	0
 11	0
 40	0
+
+# Duplicate matches on the right and ordinary equality with NULL keys on both sides.
+query I nosort
+WITH ignored AS (
+    SELECT i16 AS k FROM edge WHERE id <= 2 OR id = 5
+    UNION ALL
+    SELECT i16 AS k FROM edge WHERE id = 2
+)
+SELECT e.id
+FROM edge e LEFT JOIN ignored r ON e.i16 = r.k
+WHERE r.k IS NULL
+ORDER BY e.id
+----
+INTEGER
+3
+4
+5
+6
+7
+8
+9
+10
+11
+
+query II nosort
+WITH ignored AS (
+    SELECT i16 AS k FROM edge WHERE id <= 2 OR id = 5
+    UNION ALL
+    SELECT i16 AS k FROM edge WHERE id = 2
+)
+SELECT d.i32 AS k, COUNT(*) AS n
+FROM edge d, edge e LEFT JOIN ignored r ON e.i16 = r.k
+WHERE d.id = e.id AND r.k IS NULL
+GROUP BY d.i32
+ORDER BY k
+----
+INTEGER	BIGINT
+-100000	1
+-7	1
+-1	1
+1	1
+7	1
+54321	1
+100000	1
+NULL	2

@@ -139,6 +139,9 @@ class JoinBuild {
   [[nodiscard]] const std::shared_ptr<const OneRowValues>& values() const { return values_; }
   [[nodiscard]] const std::shared_ptr<const JoinBuildSpec>& spec() const { return spec_; }
   [[nodiscard]] plan::JoinKind kind() const { return kind_; }
+  void SetProbeBuild(std::shared_ptr<JoinBuild> build) { probe_build_ = std::move(build); }
+  [[nodiscard]] const JoinBuild* probe_build() const { return probe_build_.get(); }
+  [[nodiscard]] bool ProbeBuildIsEmpty() const;
 
  private:
   arrow::Status BuildTable(ExecContext& ctx);
@@ -150,6 +153,7 @@ class JoinBuild {
   int64_t num_parts_ = 0;
   std::unique_ptr<Operator> input_;                 // a drained input
   std::vector<std::shared_ptr<JoinBuild>> builds_;  // the builds the pipeline input probes
+  std::shared_ptr<JoinBuild> probe_build_;          // prepared first for a reassociated anti join
   ProfileNode* profile_;
   plan::JoinKind kind_;
   std::optional<int> verify_dimension_business_field_;
