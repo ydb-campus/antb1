@@ -1,5 +1,6 @@
 #include "materialized_table.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -17,73 +18,131 @@
 
 #include "antb1/common/narrow.h"
 
+#include "group_vector.h"
+
 namespace antb1::exec {
-namespace {
 
-// The bytes a batch holds, which is what the budget is charged for. Arrow's own accounting, so a
-// buffer shared between columns is counted once and a slice is counted for what it references.
-int64_t BytesOf(const arrow::RecordBatch& batch) { return arrow::util::TotalBufferSize(batch); }
+// The snapshot owns its reservations. An open reader can outlive the table's current fill.
+struct MaterializedTable::Batches {
+  explicit Batches(MemoryBudget* budget) {
+    payload.Reset(budget);
+    index.Reset(budget);
+  }
+  MemoryReservation payload;
+  MemoryReservation index;
+  arrow::RecordBatchVector rows;
+};
 
-// The batches of a materialised table, projected to `fields` and cut to `batch_size`.
-class BatchesReader final : public arrow::RecordBatchReader {
+// Project only the next slice. Readers share the immutable index and keep independent cursors.
+class MaterializedTable::BatchesReader final : public arrow::RecordBatchReader {
  public:
-  BatchesReader(std::shared_ptr<arrow::Schema> schema, arrow::RecordBatchVector batches)
-      : schema_(std::move(schema)), batches_(std::move(batches)) {}
+  BatchesReader(std::shared_ptr<arrow::Schema> schema, std::shared_ptr<const Batches> batches,
+                std::vector<int> fields, int64_t batch_size, int key,
+                std::shared_ptr<arrow::Scalar> value)
+      : schema_(std::move(schema)),
+        batches_(std::move(batches)),
+        fields_(std::move(fields)),
+        batch_size_(batch_size),
+        key_(key),
+        value_(std::move(value)) {}
 
   [[nodiscard]] std::shared_ptr<arrow::Schema> schema() const override { return schema_; }
 
   arrow::Status ReadNext(std::shared_ptr<arrow::RecordBatch>* out) override {
-    if (next_ >= batches_.size()) {
-      *out = nullptr;
+    while (next_ < batches_->rows.size()) {
+      const auto& batch = batches_->rows[next_];
+      if (offset_ == 0 && value_ != nullptr) {
+        // Split aggregate producers emit batches for a single key.
+        ARROW_ASSIGN_OR_RAISE(auto actual, batch->column(key_)->GetScalar(0));
+        if (!actual->Equals(*value_)) {
+          ++next_;
+          continue;
+        }
+      }
+      const int64_t length = std::min(batch_size_, batch->num_rows() - offset_);
+      arrow::ArrayVector columns;
+      columns.reserve(fields_.size());
+      for (const int field : fields_) {
+        columns.push_back(batch->column(field)->Slice(offset_, length));
+      }
+      *out = arrow::RecordBatch::Make(schema_, length, std::move(columns));
+      offset_ += length;
+      if (offset_ == batch->num_rows()) {
+        ++next_;
+        offset_ = 0;
+      }
       return arrow::Status::OK();
     }
-    *out = batches_[next_++];
+    *out = nullptr;
     return arrow::Status::OK();
   }
 
  private:
   std::shared_ptr<arrow::Schema> schema_;
-  arrow::RecordBatchVector batches_;
+  std::shared_ptr<const Batches> batches_;
+  std::vector<int> fields_;
+  int64_t batch_size_;
+  int key_;
+  std::shared_ptr<arrow::Scalar> value_;
   std::size_t next_ = 0;
+  int64_t offset_ = 0;
 };
-
-}  // namespace
 
 void MaterializedTable::Reset(MemoryBudget* budget) {
   const std::scoped_lock lock(mutex_);
-  batches_.clear();
+  batches_ = std::make_shared<Batches>(budget);
   rows_ = 0;
   filled_ = false;
-  memory_.Reset(budget);
 }
 
 arrow::Result<bool> MaterializedTable::TryAppend(std::shared_ptr<arrow::RecordBatch> batch) {
   const std::scoped_lock lock(mutex_);
-  const int64_t bytes = BytesOf(*batch);
-  if (bytes > kMaxBytes - memory_.bytes()) {
+  if (batches_ == nullptr || filled_) {
+    return arrow::Status::Invalid("a shared sub-plan is not being filled");
+  }
+  if (batch->num_rows() == 0) {
+    return true;
+  }
+  // Arrow counts the referenced buffers. Also account for the retained batch and its per-column
+  // metadata, and reserve the actual pointer-vector capacity as it grows.
+  constexpr auto kChunkBytes = static_cast<int64_t>(sizeof(arrow::RecordBatch));
+  constexpr auto kColumnBytes =
+      static_cast<int64_t>(sizeof(arrow::ArrayData) + sizeof(std::shared_ptr<arrow::Array>));
+  const int64_t metadata = kChunkBytes + (int64_t{batch->num_columns()} * kColumnBytes);
+  const int64_t bytes = arrow::util::TotalBufferSize(*batch);
+  auto& storage = *batches_;
+  constexpr auto kEntryBytes = static_cast<int64_t>(sizeof(std::shared_ptr<arrow::RecordBatch>));
+  const auto remaining = [&] {
+    return kMaxBytes - storage.payload.bytes() - storage.index.bytes();
+  };
+  if (bytes > remaining() - metadata - kEntryBytes) {
     return false;
   }
-  const arrow::Status reserved = memory_.Resize(memory_.bytes() + bytes);
-  if (reserved.IsOutOfMemory()) {
+  const auto grown = ReserveGroupVector(storage.rows, storage.rows.size() + 1, storage.index);
+  if (grown.IsOutOfMemory() || bytes > remaining() - metadata) {
     return false;
   }
-  ARROW_RETURN_NOT_OK(reserved);
-  batches_.push_back(std::move(batch));
-  rows_ += batches_.back()->num_rows();
+  ARROW_RETURN_NOT_OK(grown);
+  const auto retained = storage.payload.Resize(storage.payload.bytes() + bytes + metadata);
+  if (retained.IsOutOfMemory()) {
+    return false;
+  }
+  ARROW_RETURN_NOT_OK(retained);
+  storage.rows.push_back(std::move(batch));
+  rows_ += storage.rows.back()->num_rows();
   return true;
 }
 
 void MaterializedTable::Release() {
   const std::scoped_lock lock(mutex_);
-  batches_.clear();
+  batches_.reset();
   rows_ = 0;
   filled_ = false;
-  memory_.Release();
 }
 
 void MaterializedTable::Finish() {
   const std::scoped_lock lock(mutex_);
-  filled_ = true;
+  filled_ = batches_ != nullptr;
 }
 
 std::optional<int64_t> MaterializedTable::exact_row_count() const {
@@ -100,20 +159,18 @@ arrow::Result<std::unique_ptr<arrow::RecordBatchReader>> MaterializedTable::DoSc
 }
 
 arrow::Result<std::unique_ptr<arrow::RecordBatchReader>> MaterializedTable::ProjectBatches(
-    const std::vector<int>& fields, int64_t batch_size, int key, const arrow::Scalar* value) const {
-  // The batches are taken under the lock and sliced outside it: filling is over before any scan
-  // starts, so this only publishes the handover, and holding it through the slicing would serialise
-  // consumers that open at the same time -- which the ones this exists for do.
-  arrow::RecordBatchVector batches;
+    const std::vector<int>& fields, int64_t batch_size, int key,
+    std::shared_ptr<arrow::Scalar> value) const {
+  if (batch_size <= 0) {
+    return arrow::Status::Invalid("shared scan batch size must be positive");
+  }
+  std::shared_ptr<const Batches> batches;
   {
     const std::scoped_lock lock(mutex_);
     if (!filled_) {
-      // The operator that owns this fills it before it opens the consumers, so this cannot happen
-      // from a plan the planner built -- and if it ever did, reading no rows would be a wrong
-      // answer rather than an error, which is the one outcome worth refusing outright.
       return arrow::Status::Invalid("a shared sub-plan was read before it was computed");
     }
-    batches = batches_;  // the shared_ptrs, not the rows
+    batches = batches_;
   }
   arrow::FieldVector out_fields;
   out_fields.reserve(fields.size());
@@ -123,28 +180,8 @@ arrow::Result<std::unique_ptr<arrow::RecordBatchReader>> MaterializedTable::Proj
     }
     out_fields.push_back(schema_->field(field));
   }
-  auto out_schema = arrow::schema(std::move(out_fields));
-  arrow::RecordBatchVector out;
-  for (const std::shared_ptr<arrow::RecordBatch>& batch : batches) {
-    if (value != nullptr) {
-      // The partition lanes build batches for exactly one key value, and FillTable omits empty
-      // ones.
-      ARROW_ASSIGN_OR_RAISE(auto actual, batch->column(key)->GetScalar(0));
-      if (!actual->Equals(*value)) {
-        continue;
-      }
-    }
-    for (int64_t start = 0; start < batch->num_rows(); start += batch_size) {
-      const std::shared_ptr<arrow::RecordBatch> slice = batch->Slice(start, batch_size);
-      arrow::ArrayVector columns;
-      columns.reserve(fields.size());
-      for (const int field : fields) {
-        columns.push_back(slice->column(field));
-      }
-      out.push_back(arrow::RecordBatch::Make(out_schema, slice->num_rows(), std::move(columns)));
-    }
-  }
-  return std::make_unique<BatchesReader>(std::move(out_schema), std::move(out));
+  return std::make_unique<BatchesReader>(arrow::schema(std::move(out_fields)), std::move(batches),
+                                         fields, batch_size, key, std::move(value));
 }
 
 }  // namespace antb1::exec

@@ -241,11 +241,9 @@ class VerifiedPlanOperator final : public Operator {
   std::size_t next_ = 0;
 };
 
-arrow::Result<std::unique_ptr<Operator>> MakeVerifiedPlan(Proof proof, plan::LogicalPlan fast,
-                                                          plan::LogicalPlan original,
-                                                          ProfileNode* profile,
-                                                          DimensionPlanBuilder build,
-                                                          DimensionPlanBuilder build_fast) {
+arrow::Result<std::unique_ptr<Operator>> MakeVerifiedPlan(
+    Proof proof, plan::LogicalPlan fast, plan::LogicalPlan original, ProfileNode* profile,
+    DimensionPlanBuilder build, DimensionPlanBuilder build_fast, bool joined_input = false) {
   ARROW_ASSIGN_OR_RAISE(auto ordinary, build(original, nullptr));
   auto schema = ordinary->output_schema();
   ordinary.reset();
@@ -275,8 +273,9 @@ arrow::Result<std::unique_ptr<Operator>> MakeVerifiedPlan(Proof proof, plan::Log
       return build(original, profile);
     }
     if (profile != nullptr) {
-      profile->set_name("SharedGroupPartitions");
-      profile->set_detail("scan once with independent grouped sums");
+      profile->set_name(joined_input ? "SharedJoinedInput" : "SharedGroupPartitions");
+      profile->set_detail(joined_input ? "materialize a joined input for independent aggregates"
+                                       : "scan once with independent grouped sums");
     }
   }
   if (!first.ok()) {
@@ -310,8 +309,10 @@ arrow::Result<std::unique_ptr<Operator>> MakeDeferredDimensionJoin(
 arrow::Result<std::unique_ptr<Operator>> MakeGuardedSharedGroups(const plan::LogicalPlan& plan,
                                                                  ProfileNode* profile,
                                                                  DimensionPlanBuilder independent,
-                                                                 DimensionPlanBuilder combined) {
-  return MakeVerifiedPlan(Proof::kSharedGroups, plan, plan, profile, independent, combined);
+                                                                 DimensionPlanBuilder combined,
+                                                                 bool joined_input) {
+  return MakeVerifiedPlan(Proof::kSharedGroups, plan, plan, profile, independent, combined,
+                          joined_input);
 }
 
 }  // namespace antb1::exec

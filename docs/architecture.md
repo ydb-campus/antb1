@@ -510,6 +510,24 @@ If the shared attempt fails or returns an empty joined result, the executor can 
 independent aggregates with deferred lookup and a fresh scan context. Only the winning attempt
 contributes files to final validation.
 
+**Sharing a joined input across UNION ALL branches.** A top-N can share a repeated inner
+equijoin without residual predicates feeding independent aggregates. It drains every branch,
+and its sort keys must distinguish the groups within each sharing branch. Grouping keys cannot
+be DOUBLE. The rule admits COUNT and COUNT(*), and MIN, MAX, SUM and AVG on inputs that preserve
+results when partitions are combined. It excludes DOUBLE for these four aggregates and excludes
+SUM and AVG with checked intermediate arithmetic. The planner sums the input row counts over
+all scans of the join, including dimension scans. It requires at least ten million input rows,
+estimates at most one output row per eight input rows, and expects the widest reader's rows to
+fit the 256 MiB shared-result cap.
+
+The executor builds the join once, measures the retained buffers against the cap and query
+budget, including the retained batch bookkeeping. Each reader projects the columns it needs
+as it pulls a batch. The executor buffers the top-N result
+until the shared run finishes and its scans validate. If the attempt cannot finish, it releases
+the materialization and retries the independent readers before returning rows. A late failure
+can cost most of the shared run plus the independent run. The profile counts these retries in
+`shared_fallbacks`. This extends the shared-build mechanism in [ADR 0030](adr/0030-shared-sub-plans.md).
+
 **Sharing a fact scan between grouped sums.** Two branches of an inner join may sum the same
 DOUBLE expression for different values of a lookup column. When both group by that column and
 one other key, one producer can read the two lookup values together and probe the fact table once.

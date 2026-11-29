@@ -23,6 +23,7 @@ arrow::Result<std::unique_ptr<Operator>> MakeDeferredDimensionJoin(
 arrow::Result<std::unique_ptr<Operator>> MakeGuardedSharedGroups(const plan::LogicalPlan& plan,
                                                                  ProfileNode* profile,
                                                                  DimensionPlanBuilder independent,
-                                                                 DimensionPlanBuilder combined);
+                                                                 DimensionPlanBuilder combined,
+                                                                 bool joined_input = false);
 
 }  // namespace antb1::exec
