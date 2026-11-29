@@ -26,6 +26,8 @@
 
 namespace antb1::plan {
 
+struct CteFrame;
+
 // Mints the ids of a query's columns (plan::ColumnId): from 1, in binding order. One per query,
 // shared by its bindings and its binder; not thread-safe.
 class ColumnIdSource {
@@ -179,6 +181,11 @@ class Scope {
 
   [[nodiscard]] const std::vector<Binding>& bindings() const { return bindings_; }
   [[nodiscard]] const Scope* outer() const { return outer_; }
+  [[nodiscard]] Visibility outer_visibility() const { return outer_visible_; }
+  void set_cte_frame(const CteFrame* frame) { cte_frame_ = frame; }
+  [[nodiscard]] const CteFrame* cte_frame() const { return cte_frame_; }
+  void check_aggregate_argument() { checks_aggregate_argument_ = true; }
+  [[nodiscard]] bool checks_aggregate_argument() const { return checks_aggregate_argument_; }
 
   // Where `ref` resolves among the `visible` bindings, level by level (Visibility): a qualified
   // name among the bindings it names (rules 2 and 3 of ADR 0022), an unqualified one among all of
@@ -286,7 +293,9 @@ class Scope {
  private:
   std::vector<Binding> bindings_;
   SubqueryPlace subquery_place_ = SubqueryPlace::kOther;
+  bool checks_aggregate_argument_ = false;
   const Scope* outer_ = nullptr;
+  const CteFrame* cte_frame_ = nullptr;
   Visibility outer_visible_;  // of `outer_`, where this block is written
 };
 

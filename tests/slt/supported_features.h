@@ -234,13 +234,15 @@ enum class Feature : std::uint8_t {
   kKeyedDomainAggregate,  // SQ9: a second outer column in a correlated aggregate inequality
   // SQ9: a scalar aggregate whose correlation has no equality key.
   kKeylessDomainAggregate,
-  kCorrelatedSingle,      // SQ4b: zero or one row per binding, checked at probe time
-  kWidenedScalarKey,      // SQ10: an aggregate correlation over two exact numeric types
-  kComputedScalarKey,     // SQ10: side-local expressions in a scalar aggregate equality
-  kScalarOuterCondition,  // SQ10: a keyed scalar aggregate with an enclosing-row WHERE conjunct
-  kMixedMembershipItem,   // SQ10: a plain correlated IN/NOT IN item reads both rows
-  kDerivedCorrelation,    // SQ10: an equality inside a sole derived-table or CTE input
-  kJoinedCorrelation,     // SQ10: both projected inputs carry the same correlation bindings
+  kCorrelatedSingle,       // SQ4b: zero or one row per binding, checked at probe time
+  kWidenedScalarKey,       // SQ10: an aggregate correlation over two exact numeric types
+  kComputedScalarKey,      // SQ10: side-local expressions in a scalar aggregate equality
+  kScalarOuterCondition,   // SQ10: a keyed scalar aggregate with an enclosing-row WHERE conjunct
+  kMixedMembershipItem,    // SQ10: a plain correlated IN/NOT IN item reads both rows
+  kGroupedMembershipItem,  // SQ10: a correlated IN/NOT IN item reads an enclosing key after
+                           // grouping
+  kDerivedCorrelation,     // SQ10: an equality inside a sole derived-table or CTE input
+  kJoinedCorrelation,      // SQ10: both projected inputs carry the same correlation bindings
   // Out-of-scope marker, the last Feature (new ones go above it): never in kSupportedFeatures and
   // never generated. The harness self-tests tag their "pending" canary query with it, so that path
   // stays tested.
@@ -440,6 +442,8 @@ constexpr std::string_view FeatureName(Feature feature) {
       return "derived_correlation";
     case Feature::kMixedMembershipItem:
       return "mixed_membership_item";
+    case Feature::kGroupedMembershipItem:
+      return "grouped_membership_item";
     case Feature::kKeyedDomainAggregate:
       return "keyed_domain_aggregate";
     case Feature::kCorrelatedSingle:
@@ -678,6 +682,7 @@ inline constexpr FeatureSet kSupportedFeatures = {
     Feature::kCorrelatedExistsBlock,
     Feature::kCorrelatedIn,
     Feature::kMixedMembershipItem,
+    Feature::kGroupedMembershipItem,
     Feature::kDerivedCorrelation,
     Feature::kJoinedCorrelation,
     Feature::kNestedCorrelation,

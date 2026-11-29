@@ -3162,9 +3162,19 @@ class Builder {
         item = pair.first;
         probe = pair.second;
       }
-      OuterValue(c, *probe);
     }
-    if (corr_rng_.Percent(kNotExistsPercent)) {
+    const bool negated = corr_rng_.Percent(kNotExistsPercent);
+    Rng item_rng = corr_rng_;
+    const auto item_bucket = item_rng.Next() % 100U;
+    // Use the unjoined half of the derived projection draw. This keeps both the two-input and
+    // nested-key draws available to the other variants.
+    const bool grouped_item = membership && allowed_.Has(Feature::kGroupedMembershipItem) &&
+                              allowed_.Has(Feature::kGroupBy) && item_bucket >= 75 &&
+                              !item_rng.Percent(50);
+    if (membership) {
+      OuterValue(c, grouped_item ? *c.outer_key : *probe);
+    }
+    if (negated) {
       Keyword("NOT");
     }
     Keyword(membership ? "IN" : "EXISTS");
@@ -3172,8 +3182,8 @@ class Builder {
     // Use the upper quarter of the same draw that reserves the lower quarter for mixed items.
     // Copy the stream so disabling either projection form preserves the ordinary query.
     Rng derived_rng = corr_rng_;
-    if (allowed_.Has(Feature::kDerivedCorrelation) && allowed_.Has(Feature::kDerivedTable) &&
-        !derived_rng.Percent(75)) {
+    if (!grouped_item && allowed_.Has(Feature::kDerivedCorrelation) &&
+        allowed_.Has(Feature::kDerivedTable) && !derived_rng.Percent(75)) {
       used_.Add(Feature::kDerivedCorrelation);
       used_.Add(Feature::kDerivedTable);
       // The nested join belongs to this shape. The general join features describe outer FROM.
@@ -3220,11 +3230,13 @@ class Builder {
       return;
     }
     Keyword("SELECT");
-    Rng item_rng = corr_rng_;
     // General outer predicates and join residuals may contain checked expressions.
     const bool mixed_item = membership && plain_outer_scan && bounded_membership &&
-                            allowed_.Has(Feature::kMixedMembershipItem) && item_rng.Percent(25);
-    if (mixed_item) {
+                            allowed_.Has(Feature::kMixedMembershipItem) && item_bucket < 25;
+    if (grouped_item) {
+      used_.Add(Feature::kGroupedMembershipItem);
+      OuterColumn(c);
+    } else if (mixed_item) {
       used_.Add(Feature::kMixedMembershipItem);
       Keyword("COALESCE");
       Symbol("(");
@@ -3292,7 +3304,7 @@ class Builder {
         Symbol(")");
       }
     }
-    if (!mixed_item && bounded_membership && ordinary_key &&
+    if (!grouped_item && !mixed_item && bounded_membership && ordinary_key &&
         !used_.Has(Feature::kNestedCorrelation) && allowed_.Has(Feature::kMiddleEqualityExists)) {
       // Reuse the middle table name in the innermost block. It shadows the middle binding and
       // differs from the outer binding, so the equality must read two blocks out.
@@ -3323,6 +3335,11 @@ class Builder {
         }
         Symbol(")");
       }
+    }
+    if (grouped_item) {
+      Keyword("GROUP");
+      Keyword("BY");
+      InnerColumn(c, *c.inner_key);
     }
     Symbol(")");
   }

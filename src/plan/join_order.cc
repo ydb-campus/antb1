@@ -332,7 +332,7 @@ class Searcher {
   // Take a single 50% discount even if several comparisons are ready: their selectivities may
   // be correlated. Leave the estimates stored on executable join steps independent of this guess.
   static int64_t Discount(int64_t rows, bool comparison_ready) {
-    return comparison_ready ? rows / 2 + rows % 2 : rows;
+    return comparison_ready ? (rows / 2) + (rows % 2) : rows;
   }
 
   Int128 PayloadCost(Mask left, Mask right) {
@@ -353,7 +353,7 @@ class Searcher {
     const Int128 build = left_rows < right_rows ? left_bytes : right_bytes;
     const bool comparison_here = s.comparisons_ready > comparisons_below;
     const Int128 gather = comparison_here ? Int128{candidates} * (a.width + b.width) : 0;
-    return build + gather + Int128{survivors} * s.width;
+    return build + gather + (Int128{survivors} * s.width);
   }
 
  private:
