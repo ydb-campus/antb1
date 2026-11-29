@@ -11,6 +11,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -21,9 +22,14 @@
 
 #include "antb1/engine/format.h"
 #include "antb1/exec/memory_budget.h"
+#include "antb1/exec/physical_planner.h"
+#include "antb1/plan/binder.h"
+#include "antb1/plan/explain.h"
 #include "antb1/plan/logical_plan.h"
+#include "antb1/plan/optimizer.h"
 #include "antb1/plan/sql_status.h"
 #include "antb1/plan/types.h"
+#include "antb1/sql/parser.h"
 
 #include "../memory_fallback.h"
 
@@ -1308,6 +1314,130 @@ TEST_F(SessionTest, SkippedRowGroupsDoNotChangeAnswers) {
     EXPECT_EQ(rows("SELECT COUNT(*) FROM s WHERE v >= 7"), (R{{"0"}}));
     EXPECT_EQ(rows("SELECT COUNT(*) FROM s WHERE id + v > 5 AND id < 50"), (R{{"47"}}));
   }
+}
+
+TEST_F(SessionTest, ReplacesJoinToAverageOfRepeatedGroupsWithPartitionWindow) {
+  auto session = Session::Make().ValueOrDie();
+  const auto type = arrow::decimal128(9, 0);
+  arrow::Int64Builder keys;
+  arrow::Int32Builder items;
+  arrow::Decimal128Builder amounts(type);
+  using Row = std::tuple<std::optional<int64_t>, int32_t, std::optional<int64_t>>;
+  for (const auto& [key, item, amount] :
+       {Row{1, 1, 1}, Row{1, 1, 3}, Row{1, 2, 14}, Row{2, 1, std::nullopt}, Row{std::nullopt, 1, 1},
+        Row{std::nullopt, 2, 11}}) {
+    ASSERT_TRUE((key ? keys.Append(*key) : keys.AppendNull()).ok());
+    ASSERT_TRUE(items.Append(item).ok());
+    ASSERT_TRUE((amount ? amounts.Append(arrow::Decimal128(*amount)) : amounts.AppendNull()).ok());
+  }
+  const auto data = arrow::Table::Make(
+      arrow::schema({arrow::field("k", arrow::int64()), arrow::field("item", arrow::int32()),
+                     arrow::field("amount", type)}),
+      {keys.Finish().ValueOrDie(), items.Finish().ValueOrDie(), amounts.Finish().ValueOrDie()});
+  const auto path = (dir_ / "amounts.parquet").string();
+  const auto stream = arrow::io::FileOutputStream::Open(path).ValueOrDie();
+  ASSERT_TRUE(parquet::arrow::WriteTable(*data, arrow::default_memory_pool(), stream, 2).ok());
+  ASSERT_TRUE(stream->Close().ok());
+  ASSERT_TRUE(session->RegisterParquet("amounts", {path}).ok());
+
+  for (const auto* equality : {"=", "IS NOT DISTINCT FROM"}) {
+    const auto sql = std::format(
+        "WITH line AS (SELECT k, item, SUM(amount) AS total FROM amounts GROUP BY k, item) "
+        "SELECT a.k, a.item, b.mean FROM line a JOIN "
+        "(SELECT k, AVG(total) AS mean FROM line GROUP BY k) b "
+        "ON a.k {} b.k AND a.total < b.mean ORDER BY a.k NULLS LAST, a.item",
+        equality);
+    const auto physical = session->ExplainPhysical(sql);
+    ASSERT_TRUE(physical.ok()) << physical.status();
+    EXPECT_TRUE(physical->contains("Window")) << *physical;
+    EXPECT_FALSE(physical->contains("HashJoin")) << *physical;
+    const auto result = session->Execute(sql);
+    ASSERT_TRUE(result.ok()) << result.status();
+    const bool include_null = std::string_view(equality) != "=";
+    ASSERT_EQ(result->table->num_rows(), include_null ? 2 : 1);
+    EXPECT_EQ(result->table->column(0)->GetScalar(0).ValueOrDie()->ToString(), "1");
+    EXPECT_EQ(result->table->column(1)->GetScalar(0).ValueOrDie()->ToString(), "1");
+    EXPECT_EQ(result->table->column(2)->GetScalar(0).ValueOrDie()->ToString(), "9");
+    if (include_null) {
+      EXPECT_FALSE(result->table->column(0)->GetScalar(1).ValueOrDie()->is_valid);
+      EXPECT_EQ(result->table->column(2)->GetScalar(1).ValueOrDie()->ToString(), "6");
+    }
+  }
+
+  // An otherwise matching detail branch filtered before grouping can have a different average.
+  const auto different = session->ExplainPhysical(
+      "WITH line AS (SELECT k, item, SUM(amount) AS total FROM amounts GROUP BY k, item) "
+      "SELECT a.item, b.mean FROM line a JOIN "
+      "(SELECT k, AVG(total) AS mean FROM (SELECT k, item, SUM(amount) AS total FROM amounts "
+      "WHERE amount > 2 GROUP BY k, item) pruned GROUP BY k) b "
+      "ON a.k = b.k AND a.total < b.mean ORDER BY a.item");
+  ASSERT_TRUE(different.ok()) << different.status();
+  EXPECT_FALSE(different->contains("Window")) << *different;
+}
+
+TEST_F(SessionTest, RetriesTheOriginalJoinWhenTheAggregateWindowExceedsTheBudget) {
+  constexpr int64_t kLimit = int64_t{8} * 1024 * 1024;
+  auto session = Session::Make({.memory_limit = kLimit}).ValueOrDie();
+  const auto type = arrow::decimal128(9, 2);
+  arrow::Int16Builder keys;
+  arrow::Int16Builder items;
+  arrow::Decimal128Builder amounts(type);
+  for (int16_t item = 0; item < 12; ++item) {
+    ASSERT_TRUE(keys.Append(1).ok());
+    ASSERT_TRUE(items.Append(item).ok());
+    ASSERT_TRUE(amounts.Append(arrow::Decimal128(item % 17)).ok());
+  }
+  const auto data = arrow::Table::Make(
+      arrow::schema({arrow::field("k", arrow::int16()), arrow::field("item", arrow::int16()),
+                     arrow::field("amount", type)}),
+      {keys.Finish().ValueOrDie(), items.Finish().ValueOrDie(), amounts.Finish().ValueOrDie()});
+  const auto path = (dir_ / "amounts.parquet").string();
+  const auto stream = arrow::io::FileOutputStream::Open(path).ValueOrDie();
+  ASSERT_TRUE(parquet::arrow::WriteTable(*data, arrow::default_memory_pool(), stream, 2048).ok());
+  ASSERT_TRUE(stream->Close().ok());
+  ASSERT_TRUE(session->RegisterParquet("amounts", {path}).ok());
+
+  constexpr std::string_view kSql =
+      "WITH d AS (SELECT k, item, SUM(amount) AS total FROM amounts GROUP BY k, item) "
+      "SELECT COUNT(*) FROM d a JOIN (SELECT k, AVG(total) AS m FROM d GROUP BY k) b "
+      "ON a.k = b.k AND a.total < b.m";
+  const auto stmt = sql::Parse(kSql);
+  ASSERT_TRUE(stmt.has_value());
+  const plan::BindOptions options{.memory_limit = kLimit};
+  const auto bound = plan::Bind(*stmt, session->catalog(), options);
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  plan::LogicalPlan fallback;
+  const auto optimized = plan::Optimize(*bound, options, &fallback);
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+  ASSERT_NE(fallback.root, nullptr);
+  EXPECT_TRUE(plan::Explain(*optimized).contains("Window"));
+  EXPECT_TRUE(plan::Explain(fallback).contains("Join INNER"));
+  EXPECT_FALSE(plan::Explain(fallback).contains("Window"));
+  const auto control = session->Execute(kSql);
+  ASSERT_TRUE(control.ok()) << control.status();
+  exec::MemoryBudget budget(kLimit);
+  std::vector<bool> attempts;
+  const auto run = [&](const plan::LogicalPlan& chosen,
+                       std::atomic<bool>* ready) -> arrow::Result<std::shared_ptr<arrow::Table>> {
+    EXPECT_EQ(budget.bytes_allocated(), 0);
+    const bool first = &chosen == &*optimized;
+    attempts.push_back(first);
+    // Refuse actual allocations during the first execution. The transient reservation
+    // is released when the attempt exits, so the same budget can serve the retry.
+    exec::MemoryReservation held;
+    held.Reset(&budget);
+    ARROW_RETURN_NOT_OK(held.Resize(first ? kLimit : 0));
+    ARROW_ASSIGN_OR_RAISE(auto op, exec::BuildPhysicalPlan(chosen));
+    auto result = exec::Drain(*op, {.pool = &budget, .budget = &budget, .ready_probe_used = ready});
+    if (first) {
+      EXPECT_TRUE(result.status().IsOutOfMemory()) << result.status();
+    }
+    return result;
+  };
+  const auto actual = RunWithMemoryFallback(*optimized, fallback, run);
+  ASSERT_TRUE(actual.ok()) << actual.status();
+  EXPECT_EQ(attempts, (std::vector<bool>{true, false}));
+  EXPECT_TRUE((*actual)->column(0)->Equals(*control->table->column(0)));
 }
 
 TEST_F(SessionTest, SupportedWindowsAcrossSessionEntryPoints) {

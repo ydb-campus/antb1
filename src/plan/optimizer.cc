@@ -1311,6 +1311,232 @@ LogicalNodePtr PreserveSharedAggregates(const LogicalNodePtr& root, SharingEstim
   return next;
 }
 
+// The input joins can have different physical build sides, so require total filters
+// and no residuals before eliminating one branch. A narrow DECIMAL times at most
+// INT64_MAX rows fits in DECIMAL(38, s), in any accumulation and merge order.
+std::optional<int64_t> WindowSourceRowBound(const LogicalNode& node) {
+  if (const auto* scan = std::get_if<ScanNode>(&node)) {
+    return scan->table ? scan->table->exact_row_count() : std::nullopt;
+  }
+  if (const auto* filter = std::get_if<FilterNode>(&node)) {
+    return std::ranges::all_of(filter->predicates, CanSkipPredicate)
+               ? WindowSourceRowBound(*filter->input)
+               : std::nullopt;
+  }
+  const auto* join = std::get_if<JoinNode>(&node);
+  if (join == nullptr || join->kind != JoinKind::kInner || !join->residual.empty()) {
+    return std::nullopt;
+  }
+  const auto left = WindowSourceRowBound(*join->left);
+  const auto right = WindowSourceRowBound(*join->right);
+  int64_t product = 0;
+  if (!left || !right || __builtin_mul_overflow(*left, *right, &product)) {
+    return std::nullopt;
+  }
+  return product;
+}
+
+const ProjectNode* DirectProject(const LogicalNodePtr& node) {
+  const auto* project = std::get_if<ProjectNode>(node.get());
+  if (project == nullptr || project->columns.size() != project->ids.size() ||
+      std::ranges::any_of(project->constants,
+                          [](const auto& constant) { return constant.has_value(); })) {
+    return nullptr;
+  }
+  return project;
+}
+
+bool ExactWindowDetail(const ProjectNode& detail, const BoundColumn& avg_argument) {
+  const auto* group = std::get_if<GroupAggregateNode>(detail.input.get());
+  const auto arg = std::ranges::find(detail.ids, avg_argument.id);
+  if (group == nullptr || group->aggregates.size() != 1 || arg == detail.ids.end() ||
+      !std::ranges::all_of(group->keys,
+                           [](const BoundColumn& key) { return IsInteger(key.type); })) {
+    return false;
+  }
+  const auto& sum = group->aggregates.front();
+  return detail.columns[Narrow<std::size_t>(arg - detail.ids.begin())].id == sum.id &&
+         sum.kind == AggKind::kSum && sum.arg && sum.arg->type == LogicalType::kDecimal &&
+         sum.arg->type.width() <= LogicalType::kMaxNarrowDecimalWidth &&
+         WindowSourceRowBound(*group->input).has_value();
+}
+
+// Admit a single numeric comparison in DOUBLE and require total operands.
+bool TotalWindowResidual(const LogicalNodePtr& node, const JoinNode& join) {
+  if (join.residual.empty()) {
+    return true;
+  }
+  if (join.residual.size() != 1) {
+    return false;
+  }
+  const ExprPtr& residual = join.residual.front();
+  const auto* pred = std::get_if<PredicateExpr>(&residual->node);
+  const auto numeric = [](const ExprPtr& operand) {
+    return IsNumeric(operand->type) || operand->type == LogicalType::kDecimal;
+  };
+  return pred != nullptr && pred->predicate.kind == Predicate::Kind::kCompareColumns &&
+         pred->operands.size() == 2 && std::ranges::all_of(pred->operands, numeric) &&
+         (pred->operands.front()->type == LogicalType::kDouble ||
+          pred->operands.back()->type == LogicalType::kDouble) &&
+         CanPrecomputeScalarKey(*residual, node);
+}
+
+// A structural group compares scan names. Dropping a branch also requires that its
+// scans read the same Table objects at the same input paths.
+bool SameWindowTables(const LogicalNodePtr& source, const LogicalNodePtr& peer) {
+  if (const auto* scan = std::get_if<ScanNode>(source.get())) {
+    const auto* other = std::get_if<ScanNode>(peer.get());
+    return other != nullptr && scan->table == other->table;
+  }
+  return std::ranges::equal(InputsOf(*source), InputsOf(*peer), SameWindowTables);
+}
+
+std::vector<BoundColumn> WindowPeerColumns(const SharedSubPlan& group, const LogicalNodePtr& source,
+                                           const LogicalNodePtr& peer, const ProjectNode& detail) {
+  const auto from = std::ranges::find(group.members, source);
+  const auto to = std::ranges::find(group.members, peer);
+  if (from == group.members.end() || to == group.members.end() || group.combined_producer ||
+      group.separate_partition_states || !group.reader_predicates.empty() ||
+      !SameWindowTables(source, peer)) {
+    return {};
+  }
+  const auto& source_columns = group.columns[Narrow<std::size_t>(from - group.members.begin())];
+  const auto& peer_columns = group.columns[Narrow<std::size_t>(to - group.members.begin())];
+  std::vector<BoundColumn> result;
+  for (const int column : peer_columns) {
+    const auto found = std::ranges::find(source_columns, column);
+    if (found == source_columns.end()) {
+      return {};
+    }
+    const auto slot = Narrow<std::size_t>(found - source_columns.begin());
+    result.push_back(detail.columns[slot]);
+    result.back().id = detail.ids[slot];
+  }
+  return result;
+}
+
+LogicalNodePtr TryAggregateWindow(const LogicalNodePtr& node, const JoinNode& join,
+                                  bool summary_left, const LogicalNodePtr& root,
+                                  std::optional<std::vector<SharedSubPlan>>& shared,
+                                  ColumnId& last_id) {
+  const auto* summary = DirectProject(summary_left ? join.left : join.right);
+  const auto& peer_node = summary_left ? join.right : join.left;
+  const auto* peer = DirectProject(peer_node);
+  if (summary == nullptr || peer == nullptr) {
+    return node;
+  }
+  const auto* group = std::get_if<GroupAggregateNode>(summary->input.get());
+  if (group == nullptr || group->keys.size() != 1 || group->aggregates.size() != 1 ||
+      !IsInteger(group->keys.front().type)) {
+    return node;
+  }
+  const auto& avg = group->aggregates.front();
+  const auto* avg_argument = avg.arg ? &*avg.arg : nullptr;
+  const auto* detail = DirectProject(group->input);
+  const auto& partition = group->keys.front();
+  const auto& key = join.keys.front();
+  const auto summary_key = summary_left ? key.left.id : key.right.id;
+  const auto peer_key = summary_left ? key.right.id : key.left.id;
+  const auto key_slot = std::ranges::find(summary->ids, summary_key);
+  if (avg.kind != AggKind::kAvg || avg_argument == nullptr || detail == nullptr ||
+      key_slot == summary->ids.end() ||
+      summary->columns[Narrow<std::size_t>(key_slot - summary->ids.begin())].id !=
+          group->key_ids.front() ||
+      !ExactWindowDetail(*detail, *avg_argument) || !TotalWindowResidual(node, join)) {
+    return node;
+  }
+  if (!shared.has_value()) {
+    shared = SharedSubPlans({.root = root, .output = {}});
+  }
+  std::vector<BoundColumn> peer_columns;
+  for (const auto& match : *shared) {
+    peer_columns = WindowPeerColumns(match, group->input, peer_node, *detail);
+    if (!peer_columns.empty()) {
+      break;
+    }
+  }
+  const auto peer_slot = std::ranges::find(peer->ids, peer_key);
+  if (peer_columns.size() != peer->ids.size() || peer_slot == peer->ids.end() ||
+      peer_columns[Narrow<std::size_t>(peer_slot - peer->ids.begin())].id != partition.id) {
+    return node;
+  }
+
+  ProjectNode output{.ids = OutputIds(*node), .span = join.span};
+  std::vector<BoundColumn> summary_columns;
+  for (const auto& column : summary->columns) {
+    if (column.id != group->key_ids.front() && column.id != avg.id) {
+      return node;
+    }
+    auto& mapped = summary_columns.emplace_back(column);
+    mapped.id = column.id == avg.id ? avg.id : partition.id;
+  }
+  const auto& left = summary_left ? summary_columns : peer_columns;
+  const auto& right = summary_left ? peer_columns : summary_columns;
+  output.columns = left;
+  output.columns.insert(output.columns.end(), right.begin(), right.end());
+  auto window_input = group->input;
+  // An ordinary equality rejects the NULL partition. The proven bound makes the
+  // skipped average total, and the detail aggregate still consumes its full input.
+  if (!key.null_equal) {
+    window_input =
+        Make(FilterNode{.input = std::move(window_input),
+                        .predicates = {{.kind = Predicate::Kind::kIsNotNull, .column = partition}},
+                        .span = join.span});
+  }
+  output.input = Make(WindowNode{.input = std::move(window_input),
+                                 .calls = {{.aggregate = avg.kind,
+                                            .arguments = {*avg_argument},
+                                            .partition_by = {partition},
+                                            .frame = WindowCall::Frame::kWholePartition,
+                                            .type = avg.type,
+                                            .name = "avg",
+                                            .id = avg.id,
+                                            .span = avg.span}},
+                                 .span = join.span});
+  if (!join.residual.empty()) {
+    if (last_id == kNoColumnId) {
+      last_id = MaxColumnId(*root);
+    }
+    last_id = ColumnId{std::to_underlying(last_id) + 1};
+    const ColumnId id = last_id;
+    const auto expr = MapColumns(join.residual.front(), [&](const ColumnExpr& column) {
+      const auto slot = std::ranges::find(output.ids, column.id);
+      ANTB1_CHECK(slot != output.ids.end());
+      return ColumnExpr{.id = output.columns[Narrow<std::size_t>(slot - output.ids.begin())].id};
+    });
+    auto computed = Make(ComputeNode{
+        .input = std::move(output.input), .exprs = {expr}, .ids = {id}, .span = join.span});
+    output.input = Make(
+        FilterNode{.input = std::move(computed),
+                   .predicates = {{.kind = Predicate::Kind::kIsTrue,
+                                   .column = BoundColumn{.id = id, .type = LogicalType::kBoolean}}},
+                   .span = join.span});
+  }
+  return Make(std::move(output));
+}
+
+// Match against the original tree. A successful match replaces the entire subtree.
+LogicalNodePtr RewriteAggregateWindow(const LogicalNodePtr& root) {
+  ColumnId last_id = kNoColumnId;
+  std::optional<std::vector<SharedSubPlan>> shared;
+  const auto rewrite = [&](this const auto& self, const LogicalNodePtr& node,
+                           GroupFilterContext context) -> LogicalNodePtr {
+    if (const auto* join = std::get_if<JoinNode>(node.get());
+        context.CanMove() && join != nullptr && join->kind == JoinKind::kInner &&
+        join->keys.size() == 1) {
+      for (const bool summary_left : {true, false}) {
+        if (auto candidate = TryAggregateWindow(node, *join, summary_left, root, shared, last_id);
+            candidate != node) {
+          return candidate;
+        }
+      }
+    }
+    return MapInputs(
+        node, [&](const LogicalNodePtr& input) { return self(input, context.ForInput(*node)); });
+  };
+  return rewrite(root, {});
+}
+
 }  // namespace
 
 // These tests read already computed columns and can evaluate every value of their bound types.
@@ -1619,12 +1845,13 @@ arrow::Result<LogicalPlan> Optimize(const LogicalPlan& plan, const BindOptions& 
         ColumnId last_union = last_exchanged;
         return RewriteUnionAggregates(root, options, last_union, state.preserve);
       });
-  // Both alternatives may need an OOM retry. Give an admitted UNION placement its original
-  // fallback. Otherwise reconsider only groups that gained a restriction in this pass.
+  // These alternatives may need an OOM retry. Give an admitted UNION placement priority over
+  // reconsidering a build on groups that gained a restriction in this pass.
   auto candidate = rewritten;
   if (candidate == root && reconsider_groups) {
     candidate = PreferGroupedBuild(root, filters, options.build_side_ratio);
   }
+  candidate = RewriteAggregateWindow(candidate);
   if (candidate != root) {
     if (memory_fallback != nullptr && options.memory_limit.has_value()) {
       *memory_fallback = ResolvePositions({.root = root, .output = plan.output});
