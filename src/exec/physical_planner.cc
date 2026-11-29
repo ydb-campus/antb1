@@ -762,18 +762,15 @@ constexpr int64_t kFilterKeySpanShare = 8;
 //
 //   - any join of the pipeline is a candidate, and `KeyScanOf` checks them. A key index
 //     from a join above the innermost is not a column index at the scan as it stands: the chain
-//     down passes through joins, each of which prepends its left input's width where the pipeline
-//     continues into its right, so the walk subtracts that width as it descends -- the hazard
-//     LeadingKeyField states, answered rather than avoided. Only FilterNodes and JoinNodes may
-//     stand in the chain; a Compute appends and a Project reorders, so either ends the walk.
+//     down translates direct Project columns back to their input slots. An inner equality can
+//     also translate a key from the build input to the probe input. A Compute ends the walk.
 //   - the join must not emit an unmatched probe row, or dropping one would lose an answer
 //     (plan::ProbeDropsUnmatchedRows): INNER and SEMI never do; ANTI and LEFT only when they build
 //     on their left and emit build rows, the form ADR 0026's C2b gave them. A null-aware anti join
 //     is excluded outright -- it answers from the whole set, not row by row -- and so is a one-row
 //     join, which has no key.
-//   - one key, whose column maps to a field of the scan through FilterNodes alone (a Compute
-//     appends, a Project reorders), and whose type the build hashed and a scan decodes the same
-//     (CanPublishKeyFilter).
+//   - one key whose column maps to a field of the scan and whose type the build and scan hash the
+//     same way (CanPublishKeyFilter).
 //   - the build must have published a filter, which the type above makes possible and nothing
 //     guarantees: its keys may not have fit the budget.
 //
@@ -794,7 +791,26 @@ struct ProbeKey {
   // here where it is not worth reading at the innermost join.
   bool joins_below = false;
   bool crosses_probe_error_check = false;
+  bool remapped_key = false;
 };
+
+// A comparison of two already computed columns of the same type cannot raise a value error.
+bool CanSkipJoinComparison(const plan::ExprPtr& expr) {
+  const auto* comparison =
+      expr == nullptr ? nullptr : std::get_if<plan::PredicateExpr>(&expr->node);
+  if (comparison == nullptr ||
+      comparison->predicate.kind != plan::Predicate::Kind::kCompareColumns ||
+      !plan::CanSkipPredicate(comparison->predicate) || comparison->operands.size() != 2) {
+    return false;
+  }
+  const auto& operands = comparison->operands;
+  const auto& predicate = comparison->predicate;
+  return predicate.column && predicate.other && predicate.column->index == 0 &&
+         predicate.other->index == 1 && operands[0] != nullptr && operands[1] != nullptr &&
+         std::holds_alternative<plan::ColumnExpr>(operands[0]->node) &&
+         std::holds_alternative<plan::ColumnExpr>(operands[1]->node) &&
+         operands[0]->type == predicate.column->type && operands[1]->type == predicate.other->type;
+}
 
 // The conditions on the join and the chain down to the scan are facts of the plan. KeyScanOf
 // checks at run time whether the build actually published a filter; KeyFilterCandidates uses
@@ -833,7 +849,10 @@ std::optional<ProbeKey> ProbeKeyAt(const plan::ScanNode& scan, const PipelineBui
   if (!shape.ok() || shape->probe_keys.size() != 1) {
     return std::nullopt;
   }
-  int column = shape->probe_keys.front();
+  const auto& probe_key =
+      join->build == plan::BuildSide::kLeft ? join->keys.front().right : join->keys.front().left;
+  int column = probe_key.index;
+  plan::ColumnId id = probe_key.id;
   if (column < 0) {
     return std::nullopt;
   }
@@ -844,16 +863,10 @@ std::optional<ProbeKey> ProbeKeyAt(const plan::ScanNode& scan, const PipelineBui
   // into the RIGHT input carries them behind the left's, so the left's width comes off -- the
   // hazard LeadingKeyField states, answered rather than avoided.
   //
-  // **A column that is not this scan's at all is caught by the bounds.** The outer join's key may
-  // name a column of some input the chain does not run through -- a build side's -- and the walk
-  // carries that position down all the same. It cannot land inside this scan's fields: a position
-  // at or past a node's output width stays at or past the width of the input it descends into, so
-  // such a key ends at or past `scan.fields.size()` and is refused below (or under zero, where a
-  // prefix came off). The two bounds are the whole of that argument, so each has a test.
-  //
-  // Nothing but a Filter and a Join may stand in the chain: a Compute appends, a Project reorders
-  // and an aggregate replaces the row, so any of them ends the walk.
   bool crosses_probe_error_check = false;
+  bool remapped_key = false;
+  bool crosses_residual = false;
+  bool crosses_fallible_residual = false;
   for (const plan::LogicalNode* n = PipelineInput(*join); n != nullptr;) {
     if (std::holds_alternative<plan::ScanNode>(*n)) {
       if (&std::get<plan::ScanNode>(*n) != &scan) {
@@ -865,6 +878,24 @@ std::optional<ProbeKey> ProbeKeyAt(const plan::ScanNode& scan, const PipelineBui
       crosses_probe_error_check = crosses_probe_error_check ||
                                   !std::ranges::all_of(filter->predicates, plan::CanSkipPredicate);
       n = filter->input.get();
+      continue;
+    }
+    if (const auto* project = std::get_if<plan::ProjectNode>(n)) {
+      const auto slot = static_cast<std::size_t>(column);
+      if (slot >= project->columns.size() || slot >= project->ids.size() ||
+          id == plan::kNoColumnId || project->ids[slot] != id ||
+          (!project->constants.empty() &&
+           (project->constants.size() != project->columns.size() || project->constants[slot]))) {
+        return std::nullopt;
+      }
+      const plan::BoundColumn& source = project->columns[slot];
+      if (source.index < 0 || source.id == plan::kNoColumnId || source.type != probe_key.type) {
+        return std::nullopt;
+      }
+      column = source.index;
+      id = source.id;
+      remapped_key = true;
+      n = project->input.get();
       continue;
     }
     const auto* below = std::get_if<plan::JoinNode>(n);
@@ -881,41 +912,55 @@ std::optional<ProbeKey> ProbeKeyAt(const plan::ScanNode& scan, const PipelineBui
     if (IsRightJoin(*n)) {
       return std::nullopt;
     }
-    crosses_probe_error_check = crosses_probe_error_check || !below->residual.empty() ||
-                                plan::Traits(below->kind).single_match;
-    // Which input the pipeline descends into, asked of the join and not of the pointer: the two
-    // inputs of a join are distinct nodes today, and `next == below->right.get()` would be the
-    // same test, but it leans on that where `build` says it outright.
-    if (below->build == plan::BuildSide::kLeft) {
-      // Its output must put its left input's columns first for the subtraction below to mean
-      // anything, and SEMI, ANTI and null-aware ANTI put their left input's columns and no others
-      // there whatever side they build on (plan's `JoinIds`). **Unreachable as the code stands**,
-      // and kept because what makes it so lives in two other files: a non-inner join building on
-      // its left satisfies `EmitsBuildRows` (but a one-row one, which `Make` refuses), so
-      // `IsRightJoin` above has already ended the walk, and `HashJoinOperator::Make` admits
-      // build=left only where `may_build_left`. A descent to
-      // the right therefore implies a kind whose output concatenates -- by proof, not by
-      // construction, which is the kind of reasoning worth one comparison to not depend on.
-      if (!plan::Traits(below->kind).outputs_right) {
-        return std::nullopt;
-      }
-      // The width comes from the ids the node reports, so a node that reports none would subtract
-      // nothing and leave the position naming another column -- the quiet half of this hazard,
-      // which drops rows that match rather than failing. An unnamed column cannot be counted on,
-      // so it ends the walk instead.
-      //
-      // **What this trusts is one id per output column**, which is ADR 0023's one output-id
-      // contract and what `plan::JoinIds` builds. It is the one assumption the bounds below cannot
-      // check: a vector of the wrong length subtracts the wrong width and can land inside this
-      // scan's fields, where no later test can tell it from the right answer. Every other way of
-      // getting the width wrong ends up outside them.
-      const std::vector<plan::ColumnId> prefix = plan::OutputIds(*below->left);
-      if (prefix.empty() || std::ranges::contains(prefix, plan::kNoColumnId)) {
-        return std::nullopt;
-      }
-      column -= static_cast<int>(prefix.size());
-      if (column < 0) {
-        return std::nullopt;
+    crosses_probe_error_check = crosses_probe_error_check || plan::Traits(below->kind).single_match;
+    crosses_residual = crosses_residual || !below->residual.empty();
+    crosses_fallible_residual =
+        crosses_fallible_residual || !std::ranges::all_of(below->residual, CanSkipJoinComparison);
+    const bool build_left = below->build == plan::BuildSide::kLeft;
+    if (build_left && !plan::Traits(below->kind).outputs_right) {
+      return std::nullopt;
+    }
+    const bool can_remap_right_key =
+        !build_left && below->kind == plan::JoinKind::kInner && id != plan::kNoColumnId &&
+        std::ranges::any_of(below->keys,
+                            [&](const plan::JoinKey& key) { return key.right.id == id; });
+    if (build_left || can_remap_right_key) {
+      const auto left_ids = plan::OutputIds(*below->left);
+      const bool on_left = std::cmp_less(column, left_ids.size());
+      if (on_left == build_left) {
+        // The key comes from the build input. Only an ordinary inner equality proves that every
+        // output row has that same key in the probe. Check the slots on both sides before using it.
+        if (below->kind != plan::JoinKind::kInner || left_ids.empty() ||
+            std::ranges::contains(left_ids, plan::kNoColumnId)) {
+          return std::nullopt;
+        }
+        const auto right_ids = plan::OutputIds(*below->right);
+        const int build_slot = build_left ? column : column - Narrow<int>(left_ids.size());
+        const auto& build_ids = build_left ? left_ids : right_ids;
+        const auto& probe_ids = build_left ? right_ids : left_ids;
+        const auto equality = std::ranges::find_if(below->keys, [&](const plan::JoinKey& key) {
+          const auto& from = build_left ? key.left : key.right;
+          const auto& to = build_left ? key.right : key.left;
+          return !key.null_equal && from.type == probe_key.type && to.type == probe_key.type &&
+                 from.id == id && id != plan::kNoColumnId && from.index == build_slot &&
+                 std::cmp_less(from.index, build_ids.size()) &&
+                 build_ids[static_cast<std::size_t>(from.index)] == from.id &&
+                 to.id != plan::kNoColumnId && to.index >= 0 &&
+                 std::cmp_less(to.index, probe_ids.size()) &&
+                 probe_ids[static_cast<std::size_t>(to.index)] == to.id;
+        });
+        if (equality == below->keys.end()) {
+          return std::nullopt;
+        }
+        const auto& target = build_left ? equality->right : equality->left;
+        column = target.index;
+        id = target.id;
+        remapped_key = true;
+      } else if (build_left) {
+        if (left_ids.empty() || std::ranges::contains(left_ids, plan::kNoColumnId)) {
+          return std::nullopt;
+        }
+        column -= Narrow<int>(left_ids.size());
       }
     }
     n = next;
@@ -923,10 +968,19 @@ std::optional<ProbeKey> ProbeKeyAt(const plan::ScanNode& scan, const PipelineBui
   if (std::cmp_greater_equal(column, scan.fields.size())) {
     return std::nullopt;
   }
-  return ProbeKey{.build = build.get(),
-                  .column = column,
-                  .joins_below = from_innermost > 0,
-                  .crosses_probe_error_check = crosses_probe_error_check};
+  if (remapped_key) {
+    const auto slot = static_cast<std::size_t>(column);
+    if (slot >= scan.ids.size() || scan.ids[slot] != id || crosses_probe_error_check ||
+        crosses_fallible_residual) {
+      return std::nullopt;
+    }
+  }
+  return ProbeKey{
+      .build = build.get(),
+      .column = column,
+      .joins_below = from_innermost > 0,
+      .crosses_probe_error_check = crosses_probe_error_check || (!remapped_key && crosses_residual),
+      .remapped_key = remapped_key};
 }
 
 // The field of `scan` a key filter could be applied to, as a position in `scan.fields`: every
@@ -1097,7 +1151,10 @@ arrow::Result<std::optional<TableScanOperator::KeyScan>> KeyScanOf(
     if (filter == nullptr) {
       continue;
     }
-    const bool filter_rows = choose_rows && CanFilterRows(scan, *key);
+    // The innermost build can supply only part pruning. A remapped filter can still be worth
+    // applying row by row before the intervening joins.
+    const bool remapped_choice = key->remapped_key && !row_filter && !narrow_filter;
+    const bool filter_rows = (choose_rows || remapped_choice) && CanFilterRows(scan, *key);
     // Keep the original key choice, including its row filter. Additional pruning must preserve
     // intervening predicate, residual and scalar cardinality checks.
     const bool original_pruning_key = choose_rows && (i == 0 || filter_rows);

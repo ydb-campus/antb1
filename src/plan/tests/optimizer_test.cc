@@ -43,6 +43,54 @@ LogicalPlan Optimized(std::string_view sql) {
   return plan.ok() ? Optimized(*plan) : LogicalPlan{};
 }
 
+TEST(OptimizerTest, RemovesRepeatedSelfJoinFromAnExistingMembershipTest) {
+  auto catalog = MakeCatalog();
+  const auto add = [&](std::string_view name, int64_t rows) {
+    EXPECT_TRUE(catalog
+                    .Register(std::string(name),
+                              std::make_shared<testing::FakeTable>(testing::AllTypesSchema(), rows))
+                    .ok());
+  };
+  add("picked", 1);
+  add("events", 100'000);
+  add("flags", 1'000);
+  for (const std::string_view other_value : {"i16", "i64"}) {
+    SCOPED_TRACE(other_value);
+    const auto bound =
+        BindSql(std::format("SELECT p.i32 FROM picked p WHERE p.i32 IN "
+                            "(SELECT a.i32 FROM events a JOIN events b "
+                            "ON a.i32 = b.i32 AND a.i16 <> b.i16) "
+                            "AND p.i32 IN (SELECT f.i32 FROM flags f JOIN "
+                            "(SELECT c.i32 AS k FROM events c JOIN events d "
+                            "ON c.i32 = d.i32 AND c.{} <> d.{}) variants ON f.i32 = variants.k)",
+                            other_value, other_value),
+                catalog);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto plan = Optimized(*bound);
+    const auto count_events = [](this const auto& self, const LogicalNode& node) -> int {
+      if (const auto* scan = std::get_if<ScanNode>(&node)) {
+        return static_cast<int>(scan->table_name == "events");
+      }
+      int total = 0;
+      for (const auto& input : InputsOf(node)) {
+        total += self(*input);
+      }
+      return total;
+    };
+    EXPECT_EQ(count_events(*plan.root), other_value == "i16" ? 2 : 4) << Explain(plan);
+    if (other_value == "i16") {
+      const auto* second = testing::FirstJoin(plan);
+      ASSERT_NE(second, nullptr);
+      ASSERT_EQ(second->kind, JoinKind::kSemi);
+      const auto* scan = std::get_if<ScanNode>(second->right.get());
+      ASSERT_NE(scan, nullptr);
+      EXPECT_EQ(scan->table_name, "flags");
+    }
+    EXPECT_EQ(PositionMismatch(plan), std::nullopt);
+    EXPECT_EQ(Explain(Optimized(plan)), Explain(plan));
+  }
+}
+
 TEST(OptimizerTest, ReplacesLeftJoinNullKeyFilterWithAntiJoin) {
   const auto plan = Optimized(
       "SELECT a.i32 FROM t a LEFT JOIN t b ON a.i16 = b.i16, ok d "
