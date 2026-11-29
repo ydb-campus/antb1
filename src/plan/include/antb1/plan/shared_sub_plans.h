@@ -42,6 +42,8 @@ struct SharedSubPlan {
   bool widens_join_build = false;
   // Each reader needs its own per-part accumulation, merge and emission order for DOUBLE SUM.
   bool separate_partition_states = false;
+  // A join shared by independent aggregates under a guarded Top-N.
+  bool joined_input = false;
   // Empty for exact matches, otherwise one equality on each member's own output column.
   std::vector<Predicate> reader_predicates;
 };
@@ -104,7 +106,8 @@ std::vector<SharedSubPlan> SharedSubPlans(const LogicalPlan& plan);
 // The physical planner's non-overlapping, worthwhile producers, including compound queries
 // and candidates inside their branches. It leaves the logical EXPLAIN's structural groups alone.
 // Ordered inner joins can share a scan between two differently filtered DOUBLE sums using
-// independent states. The guarded deferred-dimension alternative also admits exact aggregates.
+// independent states. A Top-N over UNION ALL can share a selective join feeding exact
+// aggregates. The guarded deferred-dimension alternative also admits exact aggregates.
 std::vector<SharedSubPlan> MaterializableSubPlans(const LogicalPlan& plan,
                                                   bool share_filtered_groups = false);
 

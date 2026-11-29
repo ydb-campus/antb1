@@ -1411,6 +1411,194 @@ TEST_F(SharedBuildsTest, SharesAnIntersectJoinAndScalarAggregateAcrossUnionBranc
   EXPECT_EQ(shared_keys, control_keys);
 }
 
+constexpr std::string_view kJoinedReaders =
+    "WITH j AS (SELECT d.label, t.k AS v FROM t JOIN d ON t.v = d.k WHERE d.active = 1) "
+    "SELECT label, score FROM (SELECT label, AVG(v) AS score FROM j GROUP BY label "
+    "UNION ALL SELECT NULL, AVG(v) FROM j) AS readers";
+
+std::string JoinedReaderSql(std::string_view join, std::string_view key,
+                            std::string_view aggregate) {
+  return std::format(
+      "WITH j AS (SELECT d.label, d.weight, t.k AS v FROM {}) "
+      "SELECT {}, score FROM (SELECT {}, {} AS score FROM j GROUP BY {} "
+      "UNION ALL SELECT NULL, {} FROM j) AS readers ORDER BY {} LIMIT 10",
+      join, key, key, aggregate, key, aggregate, key);
+}
+
+arrow::Result<plan::LogicalPlan> JoinedReaders(std::string_view sql,
+                                               const std::shared_ptr<MemoryTable>& fact) {
+  const auto schema = arrow::schema(
+      {arrow::field("k", arrow::int64()), arrow::field("active", arrow::int64()),
+       arrow::field("label", arrow::binary()), arrow::field("weight", arrow::float64())});
+  const auto dimension = std::make_shared<MemoryTable>(
+      schema,
+      arrow::RecordBatchVector{arrow::RecordBatch::Make(
+          schema, 2,
+          {testing::Int64s({0, 100}), testing::Int64s({1, 0}), testing::Strings({"west", "east"}),
+           testing::ArrayOf<arrow::DoubleBuilder, double>(arrow::float64(), {1.5, 2.5})})},
+      /*split=*/true);
+  plan::Catalog catalog;
+  ARROW_RETURN_NOT_OK(catalog.Register("t", fact));
+  ARROW_RETURN_NOT_OK(catalog.Register("d", dimension));
+  const auto parsed = sql::Parse(sql);
+  if (!parsed.has_value()) {
+    return arrow::Status::Invalid("parse failed");
+  }
+  ARROW_ASSIGN_OR_RAISE(const auto bound, plan::Bind(*parsed, catalog, plan::BindOptions{}));
+  return plan::Optimize(bound);
+}
+
+TEST_F(SharedBuildsTest, SharesASelectiveJoinAcrossOrderedAggregateBranches) {
+  const auto fact = KeyedTable();
+  fact->set_claimed_rows(20'000'000);
+  const auto sql = std::format("{} ORDER BY label LIMIT 10", kJoinedReaders);
+  const auto optimized = JoinedReaders(sql, fact);
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+  const auto control_plan = JoinedReaders(sql, KeyedTable());
+  ASSERT_TRUE(control_plan.ok()) << control_plan.status();
+
+  ProfileNode profile;
+  MemoryBudget budget(std::nullopt);
+  const auto shared = RunPeriods(*optimized, profile, budget);
+  ASSERT_TRUE(shared.ok()) << shared.status();
+  EXPECT_EQ(profile.name(), "SharedJoinedInput");
+  EXPECT_EQ(fact->scanned_parts(), (std::vector<int64_t>{0, 1, 2}));
+  EXPECT_EQ(MetricSum(profile, "shared_rows"), 3);
+  EXPECT_EQ(MetricSum(profile, "shared_fallbacks"), 0);
+
+  ProfileNode ordinary;
+  const auto control = RunPeriods(*control_plan, ordinary, budget);
+  ASSERT_TRUE(control.ok()) << control.status();
+  EXPECT_TRUE((*control)->Equals(**shared));
+  EXPECT_EQ(MetricSum(ordinary, "shared_rows"), 0);
+}
+
+TEST_F(SharedBuildsTest, RequiresDrainingOrderedReadersAndPartitionIndependentAggregates) {
+  constexpr std::string_view kJoin = "t JOIN d ON t.v = d.k WHERE d.active = 1";
+  constexpr std::string_view kScans =
+      "SELECT k, score FROM (SELECT k, AVG(v) AS score FROM t GROUP BY k"
+      " UNION ALL SELECT NULL, AVG(v) FROM t) AS readers ORDER BY k LIMIT 10";
+  const std::vector<std::string> queries{
+      std::format("{} LIMIT 1", kJoinedReaders),
+      std::format("{} ORDER BY score LIMIT 1", kJoinedReaders),
+      JoinedReaderSql(kJoin, "label", "AVG(weight)"),
+      JoinedReaderSql(kJoin, "weight", "AVG(v)"),
+      JoinedReaderSql(kJoin, "label", "COUNT(DISTINCT v)"),
+      std::string(kScans),
+  };
+  for (const auto& sql : queries) {
+    SCOPED_TRACE(sql);
+    const auto fact = KeyedTable();
+    fact->set_claimed_rows(20'000'000);
+    const auto optimized = JoinedReaders(sql, fact);
+    ASSERT_TRUE(optimized.ok()) << optimized.status();
+    ProfileNode profile;
+    MemoryBudget budget(std::nullopt);
+    const auto result = RunPeriods(*optimized, profile, budget);
+    ASSERT_TRUE(result.ok()) << result.status();
+    EXPECT_NE(profile.name(), "SharedJoinedInput");
+  }
+}
+
+TEST_F(SharedBuildsTest, SharesExactAggregatesOverTheJoinedRows) {
+  const std::vector<std::pair<std::string_view, int64_t>> aggregates{
+      {"COUNT(*)", 3}, {"COUNT(v)", 3}, {"MIN(v)", 0}, {"MAX(v)", 6}};
+  for (const auto& [aggregate, expected] : aggregates) {
+    SCOPED_TRACE(aggregate);
+    const auto fact = KeyedTable();
+    fact->set_claimed_rows(20'000'000);
+    const auto optimized = JoinedReaders(
+        JoinedReaderSql("t JOIN d ON t.v = d.k WHERE d.active = 1", "label", aggregate), fact);
+    ASSERT_TRUE(optimized.ok()) << optimized.status();
+    ProfileNode profile;
+    MemoryBudget budget(std::nullopt);
+    const auto result = RunPeriods(*optimized, profile, budget);
+    ASSERT_TRUE(result.ok()) << result.status();
+    EXPECT_EQ(profile.name(), "SharedJoinedInput");
+    EXPECT_EQ(testing::Int64Column(**result, 1),
+              (std::vector<std::optional<int64_t>>{expected, expected}));
+  }
+}
+
+plan::LogicalNodePtr ChangeJoinEstimate(const plan::LogicalNodePtr& node,
+                                        std::optional<int64_t> rows) {
+  if (const auto* join = std::get_if<plan::JoinNode>(node.get())) {
+    auto copy = *join;
+    copy.estimate = rows;
+    return Node(std::move(copy));
+  }
+  auto inputs = plan::InputsOf(*node);
+  for (auto& input : inputs) {
+    input = ChangeJoinEstimate(input, rows);
+  }
+  return inputs.empty() ? node : plan::WithInputs(*node, std::move(inputs));
+}
+
+TEST_F(SharedBuildsTest, RequiresAnEstimateForASmallJoinedResult) {
+  const auto fact = KeyedTable();
+  fact->set_claimed_rows(100'000'000);
+  const auto optimized =
+      JoinedReaders(std::format("{} ORDER BY label LIMIT 10", kJoinedReaders), fact);
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+
+  // Five million rows are selective enough, but the widest rows with strings exceed the cap.
+  for (const auto rows : {std::optional<int64_t>{}, std::optional<int64_t>{20'000'000},
+                          std::optional<int64_t>{5'000'000}}) {
+    SCOPED_TRACE(rows.value_or(-1));
+    auto changed = *optimized;
+    changed.root = ChangeJoinEstimate(changed.root, rows);
+    ProfileNode profile;
+    MemoryBudget budget(std::nullopt);
+    const auto result = RunPeriods(changed, profile, budget);
+    ASSERT_TRUE(result.ok()) << result.status();
+    EXPECT_EQ((*result)->num_rows(), 2);
+    EXPECT_NE(profile.name(), "SharedJoinedInput");
+  }
+}
+
+TEST_F(SharedBuildsTest, RequiresPlainInnerEquijoinsEvenWithASmallEstimate) {
+  for (const std::string_view join :
+       {"t LEFT JOIN d ON t.v = d.k AND d.active = 1",
+        "t, d WHERE d.active = 1",
+        "t JOIN d ON t.v = d.k AND t.k > d.active WHERE d.active = 1",
+        "t JOIN (SELECT label, weight, k + 1 AS shifted FROM d WHERE active = 1) AS d "
+        "ON t.v = d.shifted"}) {
+    SCOPED_TRACE(join);
+    const auto fact = KeyedTable();
+    fact->set_claimed_rows(20'000'000);
+    auto optimized = JoinedReaders(JoinedReaderSql(join, "label", "AVG(v)"), fact);
+    ASSERT_TRUE(optimized.ok()) << optimized.status();
+    optimized->root = ChangeJoinEstimate(optimized->root, 1);
+    ProfileNode profile;
+    MemoryBudget budget(std::nullopt);
+    const auto result = RunPeriods(*optimized, profile, budget);
+    ASSERT_TRUE(result.ok()) << result.status();
+    EXPECT_NE(profile.name(), "SharedJoinedInput");
+  }
+}
+
+TEST_F(SharedBuildsTest, RetriesTheIndependentReadersAfterASharedJoinReadFails) {
+  const auto fact = KeyedTable();
+  fact->set_claimed_rows(20'000'000);
+  fact->FailNextPart();
+  const auto sql = std::format("{} ORDER BY label LIMIT 10", kJoinedReaders);
+  const auto optimized = JoinedReaders(sql, fact);
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+  const auto control_plan = JoinedReaders(sql, KeyedTable());
+  ASSERT_TRUE(control_plan.ok()) << control_plan.status();
+
+  ProfileNode profile;
+  MemoryBudget budget(std::nullopt);
+  const auto result = RunPeriods(*optimized, profile, budget);
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_EQ(profile.name(), "SharedJoinedInput");
+  EXPECT_EQ(MetricSum(profile, "shared_fallbacks"), 1);
+  ProfileNode ordinary;
+  const auto control = RunPeriods(*control_plan, ordinary, budget);
+  ASSERT_TRUE(control.ok()) << control.status();
+  EXPECT_TRUE((*control)->Equals(**result));
+}
+
 TEST_F(SharedBuildsTest, LimitStopsBeforeALaterBatchWithAFailingCast) {
   const auto schema = arrow::schema({arrow::field("k", arrow::int64())});
   const auto batch = arrow::RecordBatch::Make(schema, 2, {testing::Int64s({7, 100'000})});

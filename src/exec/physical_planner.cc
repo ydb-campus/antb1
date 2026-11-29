@@ -2141,6 +2141,16 @@ arrow::Result<std::unique_ptr<Operator>> BuildPhysicalPlan(const plan::LogicalPl
     };
     return MakeGuardedSharedGroups(plan, profile, BuildIndependentGroups, combined);
   }
+  if (std::ranges::any_of(groups, &plan::SharedSubPlan::joined_input)) {
+    const auto materialized = [](const plan::LogicalPlan& p, ProfileNode* slot) {
+      return BuildUnconditionalPlan(p, slot == nullptr ? nullptr : slot->Child(0),
+                                    plan::MaterializableSubPlans(p));
+    };
+    // Retained join batches compete with consumer aggregates and top-N for the query budget.
+    // Retry the original readers if the whole speculative plan cannot run to completion.
+    return MakeGuardedSharedGroups(plan, profile, BuildIndependentGroups, materialized,
+                                   /*joined_input=*/true);
+  }
   return BuildUnconditionalPlan(plan, profile, groups);
 }
 

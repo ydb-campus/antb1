@@ -510,6 +510,18 @@ If the shared attempt fails or returns an empty joined result, the executor can 
 independent aggregates with deferred lookup and a fresh scan context. Only the winning attempt
 contributes files to final validation.
 
+**Sharing a joined input across UNION ALL branches.** A top-N can share a repeated inner
+equijoin feeding independent aggregates. It drains every branch, and its sort keys must
+distinguish the groups within each sharing branch. The aggregates must produce the same result
+after the join's original partitions are combined. The planner checks that the join reads at
+least ten million input rows, estimates at most one output row per eight input rows, and expects
+the widest reader's rows to fit the 256 MiB shared-result cap.
+
+The executor builds the join once, measures the retained buffers against the cap and query
+budget, and lets each reader scan the columns its aggregate needs. It buffers the top-N result
+until the shared run finishes and its scans validate. If the attempt cannot finish, it releases
+the materialization and retries the independent readers before returning rows.
+
 **Sharing a fact scan between grouped sums.** Two branches of an inner join may sum the same
 DOUBLE expression for different values of a lookup column. When both group by that column and
 one other key, one producer can read the two lookup values together and probe the fact table once.

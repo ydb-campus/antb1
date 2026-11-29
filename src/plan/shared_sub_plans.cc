@@ -25,6 +25,7 @@
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/types.h"
 
+#include "compute_safety.h"
 #include "join_order.h"
 #include "predicate_domain.h"
 
@@ -1010,6 +1011,185 @@ bool WorthSharingCompound(const LogicalNode& node) {
   return *rows <= kMaxSharedResultBytes / width;
 }
 
+// A joined result erases the input's partition boundaries. Admit only aggregates whose
+// result is independent of how their inputs are partitioned and merged.
+bool CanReadSharedJoin(const AggregateCall& call) {
+  switch (call.kind) {
+    case AggKind::kCountStar:
+    case AggKind::kCount:
+      return true;
+    case AggKind::kMin:
+    case AggKind::kMax:
+    case AggKind::kSum:
+    case AggKind::kAvg:
+      return call.arg && call.arg->type != LogicalType::kDouble && !CanFailOnGroup(call);
+    default:
+      return false;
+  }
+}
+
+const LogicalNode* ThroughProjects(const LogicalNode* node) {
+  while (const auto* project = std::get_if<ProjectNode>(node)) {
+    node = project->input.get();
+  }
+  return node;
+}
+
+void MapSortColumns(const ProjectNode& project, std::span<ColumnId> keys) {
+  for (ColumnId& id : keys) {
+    const auto it = std::ranges::find(project.ids, id);
+    const auto index = Narrow<std::size_t>(it - project.ids.begin());
+    id = index < project.columns.size() ? project.columns[index].id : kNoColumnId;
+  }
+}
+
+// Top-N drains each UNION ALL input and can be replayed before releasing any rows. Within a
+// branch its sort keys must distinguish different groups, even if several branches tie.
+std::unordered_set<const LogicalNode*> JoinedAggregateInputs(const LogicalPlan& plan) {
+  const auto* limit = std::get_if<LimitNode>(ThroughProjects(plan.root.get()));
+  if (limit == nullptr || !limit->limit || *limit->limit <= 0) {
+    return {};
+  }
+  const auto* sort = std::get_if<SortNode>(limit->input.get());
+  const auto* union_node = sort == nullptr ? nullptr : ThroughProjects(sort->input.get());
+  const auto* union_all = std::get_if<UnionAllNode>(union_node);
+  if (union_all == nullptr || union_all->columns.size() != union_all->inputs.size()) {
+    return {};
+  }
+  std::vector<ColumnId> sorted;
+  sorted.reserve(sort->keys.size());
+  for (const SortKey& key : sort->keys) {
+    sorted.push_back(key.column.id);
+  }
+  for (const LogicalNode* node = sort->input.get(); node != union_node;) {
+    const auto& project = std::get<ProjectNode>(*node);
+    MapSortColumns(project, sorted);
+    node = project.input.get();
+  }
+
+  std::unordered_set<const LogicalNode*> joins;
+  for (std::size_t i = 0; i < union_all->inputs.size(); ++i) {
+    const auto& columns = union_all->columns[i];
+    if (columns.size() != union_all->ids.size()) {
+      return {};
+    }
+    std::vector<ColumnId> keys;
+    keys.reserve(sorted.size());
+    for (std::size_t j = 0; j < columns.size(); ++j) {
+      if (std::ranges::contains(sorted, union_all->ids[j])) {
+        keys.push_back(columns[j].id);
+      }
+    }
+    const LogicalNode* node = union_all->inputs[i].get();
+    while (node != nullptr) {
+      if (const auto* project = std::get_if<ProjectNode>(node)) {
+        MapSortColumns(*project, keys);
+        node = project->input.get();
+      } else if (const auto* compute = std::get_if<ComputeNode>(node)) {
+        node = compute->input.get();
+      } else {
+        break;
+      }
+    }
+    const LogicalNodePtr* input = nullptr;
+    if (const auto* group = std::get_if<GroupAggregateNode>(node);
+        group != nullptr && group->keys.size() == group->key_ids.size() &&
+        std::ranges::none_of(group->keys,
+                             [](const auto& key) { return key.type == LogicalType::kDouble; }) &&
+        std::ranges::all_of(
+            group->key_ids,
+            [&](ColumnId id) { return id != kNoColumnId && std::ranges::contains(keys, id); }) &&
+        std::ranges::all_of(group->aggregates, CanReadSharedJoin)) {
+      input = &group->input;
+    } else if (const auto* global = std::get_if<AggregateNode>(node);
+               global != nullptr && std::ranges::all_of(global->aggregates, CanReadSharedJoin)) {
+      input = &global->input;
+    }
+    if (input != nullptr) {
+      const auto* join = ThroughProjects(input->get());
+      if (std::get_if<JoinNode>(join) != nullptr) {
+        joins.insert(join);
+      }
+    }
+  }
+  return joins;
+}
+
+int64_t EstimatedSharedColumnBytes(LogicalType type) {
+  // Strings have no fixed width. Execution measures the real retained buffers before accepting
+  // the materialization, so this estimate only decides which producers to attempt.
+  return 1 + (type == LogicalType::kVarchar ? 32 : FixedBytes(type));
+}
+
+// Check the physical properties omitted by the structural fingerprint, and estimate the
+// number of bytes in the widest member's output. The producer is a tree of plain lookup joins.
+std::optional<int64_t> SharedJoinWidth(const LogicalNode& widest, const LogicalNode& member) {
+  if (widest.index() != member.index()) {
+    return std::nullopt;
+  }
+  if (const auto* scan = std::get_if<ScanNode>(&widest)) {
+    if (scan->table != std::get<ScanNode>(member).table) {
+      return std::nullopt;
+    }
+    int64_t width = 0;
+    for (int field : scan->fields) {
+      if (field < 0 || field >= scan->table->schema()->num_fields()) {
+        return std::nullopt;
+      }
+      const auto type = FromArrow(*scan->table->schema()->field(field)->type());
+      if (!type.ok()) {
+        return std::nullopt;
+      }
+      width += EstimatedSharedColumnBytes(*type);
+    }
+    return width;
+  }
+  if (const auto* join = std::get_if<JoinNode>(&widest);
+      join != nullptr && (join->kind != JoinKind::kInner || join->keys.empty() ||
+                          !join->residual.empty() || join->verify_dimension_business_field ||
+                          std::get<JoinNode>(member).verify_dimension_business_field ||
+                          join->build != std::get<JoinNode>(member).build)) {
+    return std::nullopt;
+  }
+  if (const auto* filter = std::get_if<FilterNode>(&widest);
+      filter != nullptr && !std::ranges::all_of(filter->predicates, CanSkipPredicate)) {
+    return std::nullopt;
+  }
+  if (!std::holds_alternative<JoinNode>(widest) && !std::holds_alternative<FilterNode>(widest)) {
+    return std::nullopt;
+  }
+  const auto inputs = InputsOf(widest);
+  const auto other = InputsOf(member);
+  int64_t width = 0;
+  for (std::size_t i = 0; i < inputs.size(); ++i) {
+    const auto bytes = SharedJoinWidth(*inputs[i], *other[i]);
+    if (!bytes) {
+      return std::nullopt;
+    }
+    width += *bytes;
+  }
+  return width;
+}
+
+bool WorthSharingJoin(const SharedSubPlan& group,
+                      const std::unordered_set<const LogicalNode*>& joined_inputs) {
+  if (!std::ranges::all_of(group.members, [&](const auto& member) {
+        return joined_inputs.contains(member.get());
+      })) {
+    return false;
+  }
+  const auto& widest = *group.members[group.widest];
+  const auto rows = EstimateRows(widest);
+  const auto input_rows = InputRows(widest).value_or(0);
+  if (!rows || input_rows < kMinSharedRows || *rows > input_rows / 8) {
+    return false;
+  }
+  return std::ranges::all_of(group.members, [&](const auto& member) {
+    const auto width = SharedJoinWidth(widest, *member);
+    return width && *width > 0 && *rows <= kMaxSharedResultBytes / *width;
+  });
+}
+
 void Cover(const LogicalNodePtr& node, std::unordered_set<const LogicalNode*>& covered) {
   if (node != nullptr && covered.insert(node.get()).second) {
     for (const LogicalNodePtr& input : InputsOf(*node)) {
@@ -1503,6 +1683,9 @@ std::vector<SharedSubPlan> FindSharedSubPlans(
   const bool share_filtered_groups = mode == SharingMode::kDeferredDimension;
   const auto* order = mode == SharingMode::kSeparateStates ? FullyOrderedJoin(plan) : nullptr;
   FilteredGroups filtered(order != nullptr ? &plan : nullptr);
+  const auto joined_inputs = mode == SharingMode::kSeparateStates
+                                 ? JoinedAggregateInputs(plan)
+                                 : std::unordered_set<const LogicalNode*>{};
   std::unordered_set<const LogicalNode*> covered;
   for (const auto& member : accepted_members) {
     Cover(member, covered);
@@ -1581,8 +1764,12 @@ std::vector<SharedSubPlan> FindSharedSubPlans(
           std::erase_if(members, [&](const auto& member) { return Overlaps(member, covered); });
         }
         auto group = GroupOf(std::move(members), origins);
-        if (group.has_value() && (!executable || WorthSharing(*group, remaining) ||
-                                  WorthSharingCompound(*group->members[group->widest]))) {
+        if (group.has_value()) {
+          group->joined_input = !joined_inputs.empty() && WorthSharingJoin(*group, joined_inputs);
+        }
+        if (group.has_value() &&
+            (!executable || WorthSharing(*group, remaining) ||
+             WorthSharingCompound(*group->members[group->widest]) || group->joined_input)) {
           if (executable) {
             for (const LogicalNodePtr& member : group->members) {
               Cover(member, covered);
