@@ -854,6 +854,28 @@ TEST_F(SharedBuildsTest, AReaderKeyCannotHideACheckedCastInAnUnusedGroup) {
   }
 }
 
+TEST_F(SharedBuildsTest, AppliesCommonHavingBeforeRetainingSharedGroups) {
+  const auto table = KeyedTable();
+  for (const bool common : {true, false}) {
+    // The two readers project the group count at different positions.
+    const auto sql = std::format(
+        "WITH grouped AS (SELECT k, COUNT(*) AS n FROM t GROUP BY k) "
+        "SELECT k FROM (SELECT k FROM grouped WHERE n >= 9 UNION ALL "
+        "SELECT k FROM (SELECT n AS size, k FROM grouped) r WHERE size {} 9) u ORDER BY k",
+        common ? ">=" : "<");
+    table->set_claimed_rows(60);
+    const auto control = Execute(sql, table);
+    ASSERT_TRUE(control.ok()) << control.status();
+    table->set_claimed_rows(20'000'000);
+    const auto shared = Execute(sql, table);
+    ASSERT_TRUE(shared.ok()) << shared.status();
+    EXPECT_EQ(shared->shared_rows, common ? 4 : 7);
+    EXPECT_EQ(shared->shared_fallbacks, 0);
+    EXPECT_EQ(shared->rows->num_rows(), common ? 8 : 7);
+    EXPECT_TRUE(shared->rows->Equals(*control->rows));
+  }
+}
+
 TEST_F(SharedBuildsTest, ReaderKeysAboveAnOrderedLimitCannotChangeItsFirstGroups) {
   const auto table = KeyedTable();  // Keys 0 through 6.
   table->set_claimed_rows(20'000'000);

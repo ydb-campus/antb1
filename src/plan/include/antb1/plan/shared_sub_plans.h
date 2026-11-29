@@ -56,6 +56,8 @@ class SharedConsumerFilters {
  private:
   static bool HasBoundedDomain(const Predicate& predicate);
   std::vector<Predicate> ReaderPredicates(const LogicalNode* member) const;
+  static LogicalNodePtr GroupKeyProducer(const SharedSubPlan& group,
+                                         const std::vector<std::vector<Predicate>>& readers);
   static LogicalNodePtr PushGroupKey(const LogicalNodePtr& producer, const Predicate& predicate);
   std::unordered_map<const LogicalNode*, const LogicalNode*> parents_;
 };

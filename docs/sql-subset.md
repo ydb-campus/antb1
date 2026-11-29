@@ -1469,7 +1469,9 @@ in plan order, starting at 1, so every scan of one result carries the same `N`. 
 lookup value is `source=shared-group-partition#N` with that same `N`. The operators that produce the
 retained result are drawn in full under the first of those scans, in the same left-then-right order as
 the rest of the plan. Each later scan with that `N` names the source and, under `--analyze`, its own
-rows and time, without the subtree.
+rows and time, without the subtree. When all readers require the same comparison to an exact
+same-type literal on a grouped result, the producer can apply it after grouping and before
+materializing. The reader filters still appear in the plan.
 
 ```text
 Output: x:INTEGER n:BIGINT

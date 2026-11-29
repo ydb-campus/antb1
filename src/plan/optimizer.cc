@@ -1939,7 +1939,8 @@ std::vector<Predicate> SharedConsumerFilters::ReaderPredicates(const LogicalNode
       }
       const auto ids = OutputIds(*filter->input);
       for (const auto& predicate : filter->predicates) {
-        if (!predicate.column || !HasBoundedDomain(predicate) ||
+        if (!predicate.column ||
+            (!HasBoundedDomain(predicate) && predicate.kind != Predicate::Kind::kCompare) ||
             !ReadsSlot(*predicate.column, ids)) {
           continue;
         }
