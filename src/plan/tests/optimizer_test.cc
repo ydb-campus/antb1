@@ -1247,6 +1247,71 @@ LogicalPlan PlanOver(LogicalNodePtr root) {
   return LogicalPlan{.root = std::move(root), .output = std::move(output)};
 }
 
+TEST(OptimizerTest, PlacesScalarEqualityOnTheFirstBuild) {
+  const auto fact_key = FieldOf(1, 0);
+  const auto dimension_key = FieldOf(11, 0);
+  const auto dimension_value = FieldOf(11, 1);
+  const auto other_key = FieldOf(21, 0);
+  const auto scalar_value = FieldOf(51, 1);
+  for (const auto build_side : {BuildSide::kLeft, BuildSide::kRight}) {
+    JoinNode dimension{.left = FourFields(1),
+                       .right = FourFields(11),
+                       .keys = {JoinKey{.left = fact_key, .right = dimension_key}}};
+    dimension.build = build_side;
+    if (build_side == BuildSide::kLeft) {
+      std::swap(dimension.left, dimension.right);
+      std::swap(dimension.keys.front().left, dimension.keys.front().right);
+    }
+    for (const bool uses_dimension : {false, true}) {
+      const auto joined =
+          Node(JoinNode{.left = Node(dimension),
+                        .right = FourFields(21),
+                        .keys = {JoinKey{.left = uses_dimension ? dimension_key : fact_key,
+                                         .right = other_key}}});
+      const auto scalar =
+          Node(AggregateNode{.input = FourFields(31),
+                             .aggregates = {AggregateCall{.kind = AggKind::kSingleValue,
+                                                          .arg = FieldOf(31, 1),
+                                                          .type = scalar_value.type,
+                                                          .id = scalar_value.id}}});
+      const auto filtered = Node(FilterNode{
+          .input = Node(JoinNode{.kind = JoinKind::kOneRow, .left = joined, .right = scalar}),
+          .predicates = {Predicate{
+              .kind = Predicate::Kind::kCompareColumns,
+              .column = build_side == BuildSide::kLeft ? scalar_value : dimension_value,
+              .other = build_side == BuildSide::kLeft ? dimension_value : scalar_value}}});
+      const auto input = PlanOver(Node(ProjectNode{.input = filtered,
+                                                   .columns = {fact_key, other_key},
+                                                   .ids = {ColumnId{41}, ColumnId{42}}}));
+      const auto plan = Optimized(input);
+      const auto* top = testing::FirstJoin(plan);
+      ASSERT_NE(top, nullptr);
+      EXPECT_EQ(PositionMismatch(plan), std::nullopt);
+      EXPECT_EQ(OutputIds(*plan.root), OutputIds(*input.root));
+      EXPECT_EQ(Explain(Optimized(plan)), Explain(plan));
+      if (uses_dimension) {
+        EXPECT_EQ(top->kind, JoinKind::kOneRow) << Explain(plan);
+        continue;
+      }
+      ASSERT_EQ(top->kind, JoinKind::kInner) << Explain(plan);
+      EXPECT_EQ(top->build, build_side);
+      const auto& build = build_side == BuildSide::kLeft ? top->left : top->right;
+      const auto& probe = build_side == BuildSide::kLeft ? top->right : top->left;
+      const auto* selection = std::get_if<FilterNode>(build.get());
+      ASSERT_NE(selection, nullptr) << Explain(plan);
+      const auto* one_row = std::get_if<JoinNode>(selection->input.get());
+      ASSERT_NE(one_row, nullptr);
+      EXPECT_EQ(one_row->kind, JoinKind::kOneRow);
+      EXPECT_EQ(testing::ScannedTable(*one_row->left), "t11");
+      EXPECT_EQ(testing::ScannedTable(*one_row->right), "t31");
+      const auto* remaining = std::get_if<JoinNode>(probe.get());
+      ASSERT_NE(remaining, nullptr);
+      EXPECT_EQ(testing::ScannedTable(*remaining->left), "t1");
+      EXPECT_EQ(testing::ScannedTable(*remaining->right), "t21");
+    }
+  }
+}
+
 // A Project of `columns` over a join of FourFields(1) and FourFields(11) on t1.i32 = t11.i32.
 LogicalPlan ProjectOverJoin(JoinKind kind, const std::vector<BoundColumn>& columns,
                             std::vector<ExprPtr> residual = {}) {

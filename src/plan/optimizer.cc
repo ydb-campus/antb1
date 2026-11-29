@@ -86,6 +86,116 @@ bool IsTotalJoinInput(const LogicalNode& node) {
   return std::holds_alternative<ScanNode>(node);
 }
 
+struct ExtractedJoin {
+  JoinNode join;
+  LogicalNodePtr remaining;
+};
+
+// Take the join whose build defines the column from the probe pipeline. A join above it can
+// stay in the pipeline only if its probe keys still exist without that build.
+std::optional<ExtractedJoin> ExtractJoinForColumn(const LogicalNodePtr& node, ColumnId column) {
+  const auto* join = std::get_if<JoinNode>(node.get());
+  if (join == nullptr || join->kind != JoinKind::kInner || !IsOrdinaryEquijoin(*join)) {
+    return std::nullopt;
+  }
+  const bool build_left = join->build == BuildSide::kLeft;
+  const auto& build = build_left ? join->left : join->right;
+  const auto& probe = build_left ? join->right : join->left;
+  if (std::ranges::contains(OutputIds(*build), column)) {
+    if (join->keys.size() != 1) {
+      return std::nullopt;
+    }
+    return ExtractedJoin{.join = *join, .remaining = probe};
+  }
+
+  auto extracted = ExtractJoinForColumn(probe, column);
+  if (!extracted) {
+    return std::nullopt;
+  }
+  const auto remaining = OutputIds(*extracted->remaining);
+  if (!std::ranges::all_of(join->keys, [&](const JoinKey& key) {
+        return std::ranges::contains(remaining, (build_left ? key.right : key.left).id);
+      })) {
+    return std::nullopt;
+  }
+  JoinNode out = *join;
+  (build_left ? out.right : out.left) = std::move(extracted->remaining);
+  (build_left ? out.right_input_estimate : out.left_input_estimate).reset();
+  out.estimate.reset();
+  extracted->remaining = Make(std::move(out));
+  return extracted;
+}
+
+bool ScanProvidesProbeKey(const LogicalNode& node, ColumnId key) {
+  if (const auto* scan = std::get_if<ScanNode>(&node)) {
+    return std::ranges::contains(scan->ids, key);
+  }
+  if (const auto* filter = std::get_if<FilterNode>(&node)) {
+    return ScanProvidesProbeKey(*filter->input, key);
+  }
+  if (const auto* join = std::get_if<JoinNode>(&node)) {
+    return ScanProvidesProbeKey(*(join->build == BuildSide::kLeft ? join->right : join->left), key);
+  }
+  return false;
+}
+
+LogicalNodePtr PlaceScalarEqualityOnBuild(const LogicalNodePtr& node) {
+  LogicalNodePtr current = MapInputs(node, PlaceScalarEqualityOnBuild);
+  const auto* filter = std::get_if<FilterNode>(current.get());
+  if (filter == nullptr || filter->predicates.size() != 1) {
+    return current;
+  }
+  const auto* scalar = std::get_if<JoinNode>(filter->input.get());
+  const Predicate& predicate = filter->predicates.front();
+  if (scalar == nullptr || scalar->kind != JoinKind::kOneRow ||
+      predicate.kind != Predicate::Kind::kCompareColumns || predicate.op != CompareOp::kEq ||
+      !predicate.column || !predicate.other || predicate.column->type != predicate.other->type ||
+      (!IsInteger(predicate.column->type) && predicate.column->type != LogicalType::kDate) ||
+      !IsTotalJoinInput(*scalar->left)) {
+    return current;
+  }
+
+  const auto scalar_ids = OutputIds(*scalar->right);
+  if (scalar_ids.size() != 1) {
+    return current;
+  }
+  const ColumnId value = scalar_ids.front();
+  const bool value_on_left = predicate.column->id == value;
+  if (value_on_left == (predicate.other->id == value)) {
+    return current;
+  }
+  const ColumnId column = (value_on_left ? predicate.other : predicate.column)->id;
+  auto extracted = ExtractJoinForColumn(scalar->left, column);
+  if (!extracted) {
+    return current;
+  }
+
+  // The executor prepares builds from the outside in and can stop at an empty one. Make the
+  // filtered join outermost so the scalar is still checked before any other build can stop it.
+  // Keep the original scalar plan and comparison, including the NULL and cardinality rules.
+  JoinNode& join = extracted->join;
+  const bool build_left = join.build == BuildSide::kLeft;
+  const JoinKey& key = join.keys.front();
+  const BoundColumn& probe_key = build_left ? key.right : key.left;
+  if ((!IsInteger(probe_key.type) && probe_key.type != LogicalType::kDate) ||
+      !ScanProvidesProbeKey(*extracted->remaining, probe_key.id)) {
+    return current;
+  }
+  auto& build = build_left ? join.left : join.right;
+  auto& probe = build_left ? join.right : join.left;
+  JoinNode one_row = *scalar;
+  one_row.left = std::move(build);
+  one_row.estimate = EstimateRows(*one_row.left);
+  FilterNode selection = *filter;
+  selection.input = Make(std::move(one_row));
+  build = Make(std::move(selection));
+  probe = std::move(extracted->remaining);
+  join.estimate = scalar->estimate;
+  join.left_input_estimate.reset();
+  join.right_input_estimate.reset();
+  return Make(std::move(join));
+}
+
 LogicalNodePtr ReassociateLeftJoins(const LogicalNodePtr& node) {
   LogicalNodePtr current = MapInputs(node, ReassociateLeftJoins);
   const auto* inner = std::get_if<JoinNode>(current.get());
@@ -1876,6 +1986,10 @@ arrow::Result<LogicalPlan> Optimize(const LogicalPlan& plan, const BindOptions& 
   if (LogicalNodePtr reordered = ReassociateLeftJoins(root);
       reordered != root && OutputIds(*reordered) == OutputIds(*root)) {
     root = std::move(reordered);
+  }
+  if (LogicalNodePtr placed = PlaceScalarEqualityOnBuild(root);
+      placed != root && OutputIds(*placed) == OutputIds(*root)) {
+    root = std::move(placed);
   }
   // WHERE conditions into the branches of the unions they sit on, and the branches they rule out
   // pruned (ADR 0036's X7a); before ExchangeAggregates, whose gate reads the unions' estimates.

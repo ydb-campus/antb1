@@ -684,6 +684,40 @@ std::vector<std::vector<std::string>> Rows(const QueryResult& result) {
   return rows;
 }
 
+TEST_F(SessionTest, ScalarEqualityOnJoinBuildKeepsTheScalarCardinalityCheck) {
+  auto session = Session::Make().ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("events", {path_}).ok());
+  const auto query = [](std::string_view dimension, std::string_view scalar,
+                        std::string_view other) {
+    return std::format(
+        "SELECT f.AdvEngineID FROM events f "
+        "JOIN events d ON f.AdvEngineID = d.AdvEngineID "
+        "JOIN events e ON f.AdvEngineID = e.AdvEngineID "
+        "WHERE d.AdvEngineID < {} AND e.AdvEngineID < {} AND d.EventDate = "
+        "(SELECT s.EventDate FROM events s WHERE {}) ORDER BY f.AdvEngineID",
+        dimension, other, scalar);
+  };
+  const std::string one = query("3", "s.AdvEngineID = 1", "5");
+  const auto plan = session->Explain(one);
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  ASSERT_TRUE(plan->contains("Join INNER")) << *plan;
+  ASSERT_TRUE(plan->contains("Join ONE-ROW")) << *plan;
+  EXPECT_LT(plan->find("Join INNER"), plan->find("Join ONE-ROW")) << *plan;
+  const auto selected = session->Execute(one);
+  ASSERT_TRUE(selected.ok()) << selected.status();
+  EXPECT_EQ(Rows(*selected), (std::vector<std::vector<std::string>>{{"0"}, {"1"}, {"2"}}));
+  const auto empty = session->Execute(query("3", "s.AdvEngineID < 0", "5"));
+  ASSERT_TRUE(empty.ok()) << empty.status();
+  EXPECT_TRUE(Rows(*empty).empty());
+  for (const auto& [dimension, other] :
+       {std::pair{"0", "5"}, std::pair{"3", "0"}, std::pair{"3", "5"}}) {
+    const auto invalid = session->Execute(query(dimension, "s.AdvEngineID < 2", other));
+    EXPECT_TRUE(invalid.status().IsExecutionError()) << invalid.status();
+    EXPECT_NE(invalid.status().message().find("More than one row"), std::string::npos)
+        << invalid.status();
+  }
+}
+
 // Every query shape of the grammar runs; results carry the output names (also as the table's
 // field names) and types.
 TEST_F(SessionTest, ExecutesAggregatesProjectionsFiltersAndLimits) {

@@ -14,6 +14,7 @@
 
 #include <arrow/api.h>
 
+#include "antb1/common/int128.h"
 #include "antb1/common/narrow.h"
 #include "antb1/exec/compute.h"
 #include "antb1/exec/filter.h"
@@ -935,17 +936,33 @@ std::string ScanFieldName(const plan::ScanNode& scan, int column) {
 }
 
 // Whether `scan` can reject rows with the build's filter, row by row as it decodes them (ADR
-// 0029's D1). Beyond ProbeKeyAt's conditions this needs the table to support a scan filter at all
-// over the fields it reads, the build to have come out hashed rather than direct, and the build to
-// be small enough that the filter's own cost is worth paying.
-bool CanFilterRows(const plan::ScanNode& scan, const ProbeKey& key) {
+// 0029's D1). When an earlier build has claimed part pruning only, a dense direct build above
+// it can supply a row filter if its key span is narrow relative to the part being scanned.
+bool CanFilterRows(const plan::ScanNode& scan, const ProbeKey& key,
+                   std::optional<int64_t> narrow_part = std::nullopt) {
   if (!scan.table->supports_scan_filter(ReadFields(scan, nullptr))) {
     return false;
   }
   const std::shared_ptr<const JoinTable>& table = key.build->table();
   const std::optional<int64_t> probe_rows = scan.table->exact_row_count();
-  if (table == nullptr || !probe_rows.has_value()) {
+  if (table == nullptr || !probe_rows.has_value() ||
+      table->num_rows() > *probe_rows / kFilterBuildShare) {
     return false;
+  }
+  const bool direct = table->layout() == JoinTable::Layout::kDirect;
+  if (narrow_part.has_value()) {
+    if (!direct || !key.joins_below || key.crosses_probe_error_check) {
+      return false;
+    }
+    const int64_t span = table->key_span();
+    const auto stats =
+        scan.table->part_stats(*narrow_part, scan.fields[Narrow<std::size_t>(key.column)]);
+    if (span <= 0 || !stats || !stats->min || !stats->max || *stats->max < *stats->min) {
+      return false;
+    }
+    Int128 distance = 0;
+    return __builtin_sub_overflow(*stats->max, *stats->min, &distance) ||
+           distance >= Int128{span} * kFilterKeySpanShare - 1;
   }
   // **Not for a direct-layout build, whatever it would reject.** A direct probe is two loads of
   // `offsets_` and no hash at all, about half a nanosecond a row, where the filter costs about five
@@ -978,14 +995,14 @@ bool CanFilterRows(const plan::ScanNode& scan, const ProbeKey& key) {
   // measure of it to hand: no statistics, and `num_rows() >= distinct keys`, so it reads high and
   // the gate errs towards refusing. It is exact where the two sides draw their keys from the same
   // domain, which a foreign key does, and pessimistic for a build whose range is far narrower than
-  // the probe's -- that case keeps D2, which prunes whole parts from the same interval, and is not
-  // what this is weighing. Measured over the 22 at 14 threads, both sides of the gate: Q09, where
+  // the probe's. The part-specific fallback above accounts for this case. Measured over the 22
+  // at 14 threads, both sides of the gate: Q09, where
   // the build covers 0.054 of its span, goes **0.849x**, four joins above the scan losing 17s of
   // summed self time; Q05, where it covers 0.200, rejects 480,000,000 of 600,037,902 probe rows
   // all the same and still **loses 6%** -- its scan pays 5.2s of summed filter time for 3.1s saved
   // at the two cheap probes above it. Ungated, admitting this case is 1.005x geomean over the 22
   // and gated it is 0.993x, with Q09 keeping all of its 0.849x.
-  if (table->layout() == JoinTable::Layout::kDirect) {
+  if (direct) {
     if (!key.joins_below) {
       return false;
     }
@@ -1003,7 +1020,7 @@ bool CanFilterRows(const plan::ScanNode& scan, const ProbeKey& key) {
   // share separates them by an order of magnitude either way. It bounds the build's ROWS against
   // the probe table's and so says nothing about key coverage, which is why the layout test above
   // does the work for the shape that covers everything.
-  return table->num_rows() <= *probe_rows / kFilterBuildShare;
+  return true;
 }
 
 // Whether part `part` of `scan` holds no key the build `key` names published, so that it matches
@@ -1042,6 +1059,7 @@ arrow::Result<std::optional<TableScanOperator::KeyScan>> KeyScanOf(
     const plan::ScanNode& scan, const PipelineBuilds* builds, const std::optional<LateScan>& late,
     int64_t part) {
   std::optional<TableScanOperator::KeyScan> row_filter;
+  std::optional<TableScanOperator::KeyScan> narrow_filter;
   bool choose_rows = true;
   const std::size_t joins = builds == nullptr ? 0 : builds->joins.size();
   for (std::size_t i = 0; i < joins; ++i) {
@@ -1070,10 +1088,12 @@ arrow::Result<std::optional<TableScanOperator::KeyScan>> KeyScanOf(
     }
     if (filter_rows) {
       row_filter = TableScanOperator::KeyScan{.filter = filter, .column = key->column};
+    } else if (!choose_rows && !row_filter && !narrow_filter && CanFilterRows(scan, *key, part)) {
+      narrow_filter = TableScanOperator::KeyScan{.filter = filter, .column = key->column};
     }
     choose_rows = choose_rows && !original_pruning_key;
   }
-  return row_filter;
+  return row_filter ? row_filter : narrow_filter;
 }
 
 // One overload per logical node type: a node type without one fails to compile.
