@@ -994,8 +994,9 @@ HashJoinOperator::HashJoinOperator(std::unique_ptr<Operator> probe,
             keys, [](const plan::BoundColumn& key) { return KeyEqualityIsBytewise(key.type); }) &&
         std::ranges::all_of(residual_,
                             [](const plan::ExprPtr& e) { return plan::IsDeterministic(e); });
+    // A membership mark can add a key that gates probes while leaving many candidates per key.
     may_stop_at_match_ =
-        !emits_build_ && keys.empty() && !candidates_alike_ &&
+        !emits_build_ && (keys.empty() || kind_ == plan::JoinKind::kMark) && !candidates_alike_ &&
         std::ranges::all_of(residual_, [](const plan::ExprPtr& expr) {
           return plan::IsDeterministic(expr) && plan::CanEvaluateOnUnmatchedRow(*expr, nullptr);
         });
@@ -1636,7 +1637,8 @@ arrow::Result<int64_t> HashJoinOperator::NextSlots(std::span<const std::uint8_t>
   constexpr int64_t kKeylessCandidateRows = 2048;
   const plan::JoinKindTraits traits = plan::Traits(kind_);
   int64_t limit = std::min<int64_t>(batch_size_, std::numeric_limits<std::uint32_t>::max());
-  if (probe_keys_.empty() && (traits.single_match || traits.filters_left || traits.appends_mark)) {
+  if ((probe_keys_.empty() || (traits.appends_mark && may_stop_at_match_)) &&
+      (traits.single_match || traits.filters_left || traits.appends_mark)) {
     limit = std::min(limit, kKeylessCandidateRows);
     const auto budget = ctx_.budget == nullptr ? std::nullopt : ctx_.budget->limit();
     if (!traits.single_match && budget.has_value()) {

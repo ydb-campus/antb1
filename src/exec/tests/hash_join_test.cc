@@ -3222,10 +3222,13 @@ TEST_F(HashJoinTest, ResidualsOverTheBuildKeysMeetOneCandidatePerRow) {
           auto batches = Batches(*join, ContextOf(executor, batch_size));
           ASSERT_TRUE(batches.ok()) << batches.status().ToString();
           EXPECT_EQ(RowsOf(join->output_schema(), *batches), expected);
-          // Inner applies its residuals to its output, every candidate pair of it (no alike
-          // candidates: those are a filter's).
-          EXPECT_EQ(MetricOf(profile, "pairs"),
-                    one_pair && kind != plan::JoinKind::kInner ? 5 : 124);
+          const auto pairs = MetricOf(profile, "pairs");
+          if (kind == plan::JoinKind::kMark && !one_pair) {
+            // A total residual can stop at a witness. Batch size controls the speculative window.
+            EXPECT_LT(pairs, 124);
+          } else {
+            EXPECT_EQ(pairs, one_pair ? 5 : 124);
+          }
         }
       }
     }

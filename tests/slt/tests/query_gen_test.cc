@@ -90,6 +90,22 @@ GenKeyStats Stats(int64_t non_null, int64_t distinct, int64_t max_multiplicity) 
       .non_null = non_null, .distinct = distinct, .max_multiplicity = max_multiplicity};
 }
 
+std::vector<GenTable> BoundedMembershipTables() {
+  auto tables = Tables();
+  tables.back().rows = 100;
+  tables.front().refs = {GenRef{.columns = {"i"},
+                                .table = tables.back().name,
+                                .ref_columns = {"i"},
+                                .stats = Stats(12, 12, 1),
+                                .ref_stats = Stats(100, 100, 1)}};
+  tables.back().refs = {GenRef{.columns = {"i"},
+                               .table = tables.front().name,
+                               .ref_columns = {"i"},
+                               .stats = Stats(100, 100, 1),
+                               .ref_stats = Stats(12, 12, 1)}};
+  return tables;
+}
+
 // `tables` without their refs: no query joins.
 std::vector<GenTable> WithoutRefs(std::vector<GenTable> tables) {
   for (GenTable& t : tables) {
@@ -286,23 +302,19 @@ TEST(QueryGenerator, RowsPrefixWindowsHaveAnIndependentStream) {
 TEST(QueryGenerator, TargetSamplesCoverTheWholeGrammar) {
   // A Feature without generator support fails here (runner/query_gen.cc must learn it), unless it
   // waits in kGeneratorPending. Keyless membership needs refs and bounded candidate pairs.
-  auto bounded = Tables();
-  bounded.back().rows = 100;
-  bounded.front().refs = {GenRef{.columns = {"i"},
-                                 .table = bounded.back().name,
-                                 .ref_columns = {"i"},
-                                 .stats = Stats(12, 12, 1),
-                                 .ref_stats = Stats(100, 100, 1)}};
+  const FeatureSet expected = FeatureSet::All().Minus(kNeverGenerated).Minus(kGeneratorPending);
   FeatureSet seen;
-  for (const auto& tables : {Tables(), JoinTables(), bounded}) {
+  const auto sample = [&](const std::vector<GenTable>& tables, uint64_t limit) {
     const auto gen = MakeOver(tables, 11, {.supported = kSupportedFeatures, .target_percent = 100});
-    for (uint64_t i = 0; i < 4000; ++i) {
+    for (uint64_t i = 0; i < limit && seen != expected; ++i) {
       const auto q = gen.Generate(i);
       EXPECT_TRUE(q.target_sample);
       seen.Add(q.features);
     }
-  }
-  const FeatureSet expected = FeatureSet::All().Minus(kNeverGenerated).Minus(kGeneratorPending);
+  };
+  sample(Tables(), 4000);
+  sample(JoinTables(), 4000);
+  sample(BoundedMembershipTables(), 32'000);
   EXPECT_EQ(seen, expected) << "never generated: " << expected.Minus(seen).Names();
 }
 
@@ -6221,10 +6233,13 @@ TEST(QueryGenerator, KeylessExistenceBoundsCandidatePairs) {
 
 TEST(QueryGenerator, CorrelatedMembershipDrawsBothPolarities) {
   const auto supported = kSupportedFeatures.Minus({Feature::kLayout, Feature::kKeywordCase});
-  const auto gen = MakeOver(JoinTables(), 71, {.supported = supported, .target_percent = 0});
+  const auto tables = JoinTables();
+  const auto gen = MakeOver(tables, 71, {.supported = supported, .target_percent = 0});
   const auto without_marks = MakeOver(
-      JoinTables(), 71,
-      {.supported = supported.Minus({Feature::kKeyedMembershipMark}), .target_percent = 0});
+      tables, 71,
+      {.supported =
+           supported.Minus({Feature::kKeyedMembershipMark, Feature::kResidualMembershipMark}),
+       .target_percent = 0});
   int positive = 0;
   int negative = 0;
   int mixed_positive = 0;
@@ -6238,6 +6253,7 @@ TEST(QueryGenerator, CorrelatedMembershipDrawsBothPolarities) {
   int derived = 0;
   int joined = 0;
   int marks = 0;
+  int residual_marks = 0;
   int retained_plain = 0;
   int retained_nested = 0;
   for (uint64_t i = 0; i < 4000; ++i) {
@@ -6247,10 +6263,12 @@ TEST(QueryGenerator, CorrelatedMembershipDrawsBothPolarities) {
     }
     SCOPED_TRACE(q.sql);
     const auto original = without_marks.Generate(i);
-    if (q.features.Has(Feature::kKeyedMembershipMark)) {
+    if (q.features.Has(Feature::kKeyedMembershipMark) ||
+        q.features.Has(Feature::kResidualMembershipMark)) {
       EXPECT_NE(q.sql, original.sql);
       EXPECT_FALSE(original.features.Has(Feature::kMiddleEqualityExists));
       ++marks;
+      residual_marks += static_cast<int>(q.features.Has(Feature::kResidualMembershipMark));
     } else {
       EXPECT_EQ(q.sql, original.sql);
     }
@@ -6284,14 +6302,19 @@ TEST(QueryGenerator, CorrelatedMembershipDrawsBothPolarities) {
       ++retained_nested;
     } else if (!mixed && !grouped && !keyless && !q.features.Has(Feature::kDerivedCorrelation) &&
                !q.features.Has(Feature::kKeyedMembershipMark) && set.where.size() == 1 &&
-               parsed->from.size() == 1) {
+               !q.features.Has(Feature::kResidualMembershipMark) && parsed->from.size() == 1) {
       ++retained_plain;
     }
     if (keyless) {
       ASSERT_EQ(set.where.size(), 1U);
-      const auto* predicate = std::get_if<sql::BinaryExpr>(&set.where.front());
-      ASSERT_NE(predicate, nullptr);
-      EXPECT_EQ(predicate->op, sql::BinaryOp::kLt);
+      if (const auto* predicate = std::get_if<sql::BinaryExpr>(&set.where.front())) {
+        EXPECT_EQ(predicate->op, sql::BinaryOp::kLt);
+      } else {
+        const auto* gate = std::get_if<sql::IsNullExpr>(&set.where.front());
+        ASSERT_NE(gate, nullptr);
+        EXPECT_TRUE(gate->negated);
+        EXPECT_TRUE(q.features.Has(Feature::kResidualMembershipMark));
+      }
       ASSERT_NE(set.items.front().expr(), nullptr);
       const auto* selected = AsColumn(*set.items.front().expr());
       ASSERT_NE(selected, nullptr);
@@ -6336,8 +6359,66 @@ TEST(QueryGenerator, CorrelatedMembershipDrawsBothPolarities) {
   EXPECT_GT(derived, 0);
   EXPECT_GT(joined, 0);
   EXPECT_GT(marks, 0);
+  EXPECT_GT(residual_marks, 0);
   EXPECT_GT(retained_plain, 0);
   EXPECT_GT(retained_nested, 0);
+}
+
+TEST(QueryGenerator, KeylessMembershipMarksDrawGateCaseAndNot) {
+  // Give the keyless marks small tables and exclude unrelated subquery families.
+  const FeatureSet supported = {
+      Feature::kColumns,
+      Feature::kIntegerColumns,
+      Feature::kIntegerLiteral,
+      Feature::kTableName,
+      Feature::kQualifiedName,
+      Feature::kWhere,
+      Feature::kCompareColumns,
+      Feature::kCorrelatedExists,
+      Feature::kCorrelatedIn,
+      Feature::kKeylessMembership,
+      Feature::kResidualMembershipMark,
+      Feature::kBooleanExpressions,
+      Feature::kCase,
+  };
+  const auto gen =
+      MakeOver(BoundedMembershipTables(), 71, {.supported = supported, .target_percent = 0});
+  bool saw_gate = false;
+  bool saw_case = false;
+  bool saw_not = false;
+  for (uint64_t i = 0; i < 8000 && !(saw_gate && saw_case && saw_not); ++i) {
+    const auto q = gen.Generate(i);
+    if (!q.features.Contains({Feature::kKeylessMembership, Feature::kResidualMembershipMark})) {
+      continue;
+    }
+    SCOPED_TRACE(q.sql);
+    const auto parsed = sql::Parse(q.sql);
+    ASSERT_TRUE(parsed.has_value()) << parsed.error().message;
+    std::vector<const sql::SubqueryExpr*> blocks;
+    DeepSubqueries(*parsed, blocks);
+    ASSERT_EQ(blocks.size(), 1U);
+    const auto& set = *blocks.front()->query;
+    ASSERT_EQ(set.where.size(), 1U);
+    if (const auto* gate = std::get_if<sql::IsNullExpr>(&set.where.front())) {
+      EXPECT_TRUE(gate->negated);
+      const auto* column = AsColumn(*gate->operand);
+      ASSERT_NE(column, nullptr);
+      ASSERT_EQ(set.from.size(), 1U);
+      ASSERT_NE(set.from.front().table(), nullptr);
+      EXPECT_NE(column->qualifier, set.from.front().table()->name);
+      saw_gate = true;
+    }
+    for (const auto& where : parsed->where) {
+      ForEachNode(where, [&](const sql::Expr& expr) {
+        saw_case |= std::holds_alternative<sql::CaseExpr>(expr);
+        const auto* unary = std::get_if<sql::UnaryExpr>(&expr);
+        saw_not |= unary != nullptr && unary->op == sql::UnaryOp::kNot;
+      });
+    }
+  }
+  EXPECT_TRUE(saw_gate);
+  EXPECT_TRUE(saw_case);
+  EXPECT_TRUE(saw_not);
 }
 
 // SQ8b's seven block shapes retain SQ8a's keyed correlation and expose their feature tag.

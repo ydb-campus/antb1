@@ -3182,6 +3182,41 @@ class Builder {
                               allowed_.Has(Feature::kGroupBy) && item_bucket >= 75 &&
                               !item_rng.Percent(50);
     const std::size_t predicate_start = tokens_.size();
+    const auto draws_mark = [&](Feature feature) {
+      return plain_outer_scan && allowed_.Contains({feature, Feature::kBooleanExpressions}) &&
+             item_rng.Percent(50);
+    };
+    const auto membership_mark = [&](Feature feature) {
+      used_.Add({feature, Feature::kBooleanExpressions});
+      const auto form = item_rng.Below(4);
+      const bool use_case =
+          form >= 2 && allowed_.Contains({Feature::kCase, Feature::kIntegerLiteral});
+      const std::size_t prefix = tokens_.size();
+      if (use_case) {
+        used_.Add({Feature::kCase, Feature::kIntegerLiteral});
+        Keyword("CASE");
+        Keyword("WHEN");
+      } else if (form == 1) {
+        Keyword("NOT");
+      }
+      Symbol("(");
+      std::rotate(tokens_.begin() + static_cast<std::ptrdiff_t>(predicate_start),
+                  tokens_.begin() + static_cast<std::ptrdiff_t>(prefix), tokens_.end());
+      Keyword("OR");
+      OuterColumn(c);
+      Keyword("IS");
+      Keyword("NULL");
+      Symbol(")");
+      if (use_case) {
+        Keyword("THEN");
+        ValueNumber(1);
+        Keyword("ELSE");
+        ValueNumber(0);
+        Keyword("END");
+        Symbol("=");
+        ValueNumber(1);
+      }
+    };
     if (membership) {
       OuterValue(c, grouped_item ? *c.outer_key : *probe);
     }
@@ -3275,6 +3310,16 @@ class Builder {
       const bool checked = !negated && !outer_item && c.inner_key->kind == ValueKind::kInteger &&
                            allowed_.Contains({Feature::kArithmetic, Feature::kIntegerLiteral}) &&
                            item_rng.Percent(50);
+      const bool mark = !checked && !outer_item && draws_mark(Feature::kResidualMembershipMark);
+      if (mark && item_rng.Percent(50)) {
+        OuterColumn(c);
+        Keyword("IS");
+        Keyword("NOT");
+        Keyword("NULL");
+        Symbol(")");
+        membership_mark(Feature::kResidualMembershipMark);
+        return;
+      }
       if (checked) {
         used_.Add({Feature::kArithmetic, Feature::kIntegerLiteral});
         Keyword("CAST");
@@ -3291,6 +3336,9 @@ class Builder {
       Symbol("<");
       OuterColumn(c);
       Symbol(")");
+      if (mark) {
+        membership_mark(Feature::kResidualMembershipMark);
+      }
       return;
     }
     if (keyless_exists) {
@@ -3400,21 +3448,13 @@ class Builder {
       InnerColumn(c, *c.inner_key);
     }
     Symbol(")");
-    // Wrap a subset of plain equality predicates after drawing their possible nested block
-    // and residual. Keep those shapes and some top-level predicates in the same stream.
-    if (membership && plain_outer_scan && item_bucket >= 50 && item_bucket < 75 && !residual &&
-        !used_.Has(Feature::kMiddleEqualityExists) &&
-        allowed_.Contains({Feature::kKeyedMembershipMark, Feature::kBooleanExpressions}) &&
-        item_rng.Percent(50)) {
-      used_.Add({Feature::kKeyedMembershipMark, Feature::kBooleanExpressions});
-      Symbol("(");
-      std::rotate(tokens_.begin() + static_cast<std::ptrdiff_t>(predicate_start), tokens_.end() - 1,
-                  tokens_.end());
-      Keyword("OR");
-      OuterColumn(c);
-      Keyword("IS");
-      Keyword("NULL");
-      Symbol(")");
+    // Keep the nested draw and some top-level predicates in the same stream.
+    const Feature mark_feature =
+        residual ? Feature::kResidualMembershipMark : Feature::kKeyedMembershipMark;
+    if (membership && !mixed_item && !grouped_item &&
+        (residual ? bounded_membership : item_bucket >= 50 && item_bucket < 75) &&
+        !used_.Has(Feature::kMiddleEqualityExists) && draws_mark(mark_feature)) {
+      membership_mark(mark_feature);
     }
   }
 

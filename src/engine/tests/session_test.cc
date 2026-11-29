@@ -1075,9 +1075,10 @@ TEST_F(SessionTest, CorrelatedSubqueriesAreUnsupportedInEveryEntryPoint) {
            // The binding source contains a LIMIT: computing it twice could pick different rows.
            "SELECT COUNT(*) FROM (SELECT AdvEngineID FROM t LIMIT 3) o WHERE AdvEngineID = "
            "(SELECT MIN(u.AdvEngineID) FROM u WHERE u.AdvEngineID < o.AdvEngineID)",
-           // A membership mark without an equality correlation is still pending SQ12.
+           // A membership mark cannot skip a potentially failing correlation predicate.
            "SELECT COUNT(*) FROM t WHERE AdvEngineID > 0 OR AdvEngineID IN "
-           "(SELECT u.AdvEngineID FROM u WHERE u.AdvEngineID < t.AdvEngineID)",
+           "(SELECT u.AdvEngineID FROM u WHERE CAST(u.AdvEngineID * 10000 AS SMALLINT) < "
+           "t.AdvEngineID)",
            // The shapes the binder itself rejects, each with its own rule.
            "SELECT COUNT(*) FROM t WHERE AdvEngineID IN (SELECT t.AdvEngineID FROM u)",
            // A lateral reference: the derived table's enclosing scope is the FROM items before it,
@@ -1112,6 +1113,8 @@ TEST_F(SessionTest, CorrelatedSubqueriesAreUnsupportedInEveryEntryPoint) {
         "(SELECT u.AdvEngineID FROM u WHERE u.AdvEngineID = t.AdvEngineID)",
         "SELECT COUNT(*) FROM t WHERE AdvEngineID > 0 OR AdvEngineID IN "
         "(SELECT u.AdvEngineID FROM u WHERE u.AdvEngineID = t.AdvEngineID)",
+        "SELECT COUNT(*) FROM t WHERE AdvEngineID > 0 OR AdvEngineID IN "
+        "(SELECT u.AdvEngineID FROM u WHERE u.AdvEngineID < t.AdvEngineID)",
         "SELECT COUNT(*) FROM t WHERE EXISTS "
         "(SELECT * FROM u WHERE u.AdvEngineID = t.AdvEngineID)"}) {
     EXPECT_TRUE(session->Execute(answered).ok()) << answered;
@@ -1358,6 +1361,42 @@ TEST_F(SessionTest, MemoryLimit) {
   const auto tiny = run(64);
   EXPECT_TRUE(tiny.status().IsOutOfMemory()) << tiny.status().ToString();
   EXPECT_NE(tiny.status().message().find("memory limit of 64 bytes"), std::string::npos);
+}
+
+TEST_F(SessionTest, KeylessMembershipMarkBatchesNullCandidatesUnderMemoryLimit) {
+  constexpr int kRowsPerSide = 1024;
+  arrow::Int32Builder keys;
+  arrow::Int32Builder items;
+  for (int i = 0; i < 2 * kRowsPerSide; ++i) {
+    ASSERT_TRUE(keys.Append(i).ok());
+    ASSERT_TRUE((i % 17 == 0 ? items.AppendNull() : items.Append(i)).ok());
+  }
+  const auto data = arrow::Table::Make(
+      arrow::schema({arrow::field("k", arrow::int32()), arrow::field("v", arrow::int32())}),
+      {keys.Finish().ValueOrDie(), items.Finish().ValueOrDie()});
+  const auto path = (dir_ / "mark-input.parquet").string();
+  const auto stream = arrow::io::FileOutputStream::Open(path).ValueOrDie();
+  ASSERT_TRUE(parquet::arrow::WriteTable(*data, arrow::default_memory_pool(), stream, 512).ok());
+  ASSERT_TRUE(stream->Close().ok());
+
+  constexpr int64_t kLimit = int64_t{512} * 1024;
+  auto session = Session::Make({.threads = 1, .memory_limit = kLimit}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("mark_input", {path}).ok());
+  const auto profile = session->ExplainAnalyze(
+      "SELECT o.k FROM mark_input o WHERE o.k >= 1024 AND "
+      "(o.v IN (SELECT i.v FROM mark_input i WHERE i.k < 1024 AND i.k > o.k) OR o.k < 0)");
+  ASSERT_TRUE(profile.ok()) << profile.status();
+  EXPECT_EQ(profile->rows, 0);
+  EXPECT_LE(profile->peak_memory, kLimit);
+
+  const auto first_witness = session->ExplainAnalyze(
+      "SELECT o.k FROM (SELECT k, CASE WHEN k >= 0 THEN NULL ELSE v END AS p FROM mark_input) o "
+      "WHERE o.k >= 1024 AND "
+      "(o.p NOT IN (SELECT i.k FROM mark_input i WHERE i.k < 1024 AND i.k < o.k) OR o.k < 0)");
+  ASSERT_TRUE(first_witness.ok()) << first_witness.status();
+  EXPECT_EQ(first_witness->rows, 0);
+  const auto report = FormatProfile(*first_witness, ProfileFormat::kText);
+  EXPECT_TRUE(report.contains(" pairs=1024]")) << report;
 }
 
 // QueryResult::peak_memory: each Execute starts its peak from the bytes held at the time. With one
