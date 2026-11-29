@@ -277,6 +277,11 @@ steps (only step 7 uses more than one thread):
    scan columns needed for the final grouping, counting only the offset for a string. The
    choice applies at every thread count to preserve the probe and accumulation order. A
    finite memory limit keeps the previous build side for an OOM retry.
+   An integer or DATE equality against an uncorrelated scalar subquery can move into the
+   build of a key join. The executor prepares that build first to preserve the scalar
+   subquery's cardinality check. The filtered build can supply a key filter to its probe
+   scan. If preparing the reordered build exhausts a finite memory budget, the session
+   retries the original build order.
    A comparison against a completed aggregate such as a decimal sum or an integer count can also
    run on the grouped probe of a residual-free inner join. The planner moves the filter as a whole
    when its predicates can safely read the probe alone. The aggregate still evaluates every input

@@ -1248,6 +1248,7 @@ LogicalPlan PlanOver(LogicalNodePtr root) {
 }
 
 TEST(OptimizerTest, PlacesScalarEqualityOnTheFirstBuild) {
+  enum class InterveningJoin : std::uint8_t { kIndependent, kDependsOnDimension, kHasResidual };
   const auto fact_key = FieldOf(1, 0);
   const auto dimension_key = FieldOf(11, 0);
   const auto dimension_value = FieldOf(11, 1);
@@ -1262,12 +1263,20 @@ TEST(OptimizerTest, PlacesScalarEqualityOnTheFirstBuild) {
       std::swap(dimension.left, dimension.right);
       std::swap(dimension.keys.front().left, dimension.keys.front().right);
     }
-    for (const bool uses_dimension : {false, true}) {
+    for (const auto intervening :
+         {InterveningJoin::kIndependent, InterveningJoin::kDependsOnDimension,
+          InterveningJoin::kHasResidual}) {
+      const auto& intervening_key =
+          intervening == InterveningJoin::kDependsOnDimension ? dimension_key : fact_key;
+      std::vector<ExprPtr> residual;
+      if (intervening == InterveningJoin::kHasResidual) {
+        residual.push_back(Less(FieldOf(1, 1), FieldOf(21, 1)));
+      }
       const auto joined =
           Node(JoinNode{.left = Node(dimension),
                         .right = FourFields(21),
-                        .keys = {JoinKey{.left = uses_dimension ? dimension_key : fact_key,
-                                         .right = other_key}}});
+                        .keys = {JoinKey{.left = intervening_key, .right = other_key}},
+                        .residual = std::move(residual)});
       const auto scalar =
           Node(AggregateNode{.input = FourFields(31),
                              .aggregates = {AggregateCall{.kind = AggKind::kSingleValue,
@@ -1289,7 +1298,7 @@ TEST(OptimizerTest, PlacesScalarEqualityOnTheFirstBuild) {
       EXPECT_EQ(PositionMismatch(plan), std::nullopt);
       EXPECT_EQ(OutputIds(*plan.root), OutputIds(*input.root));
       EXPECT_EQ(Explain(Optimized(plan)), Explain(plan));
-      if (uses_dimension) {
+      if (intervening != InterveningJoin::kIndependent) {
         EXPECT_EQ(top->kind, JoinKind::kOneRow) << Explain(plan);
         continue;
       }

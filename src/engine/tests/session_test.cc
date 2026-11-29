@@ -718,6 +718,81 @@ TEST_F(SessionTest, ScalarEqualityOnJoinBuildKeepsTheScalarCardinalityCheck) {
   }
 }
 
+TEST_F(SessionTest, RetriesOriginalJoinOrderWhenTheScalarBuildExceedsTheBudget) {
+  constexpr int64_t kLimit = int64_t{4} * 1024 * 1024;
+  constexpr int64_t kFactRows = 2'000'000;
+  constexpr int64_t kDimensionRows = 250'000;
+  constexpr int64_t kSiblingRows = 10'000;
+  constexpr int64_t kRowsPerPart = 122'880;
+  auto session =
+      Session::Make({.memory_limit = kLimit, .join_order = plan::JoinOrderSearch::kGreedy})
+          .ValueOrDie();
+  const auto write = [&](std::string_view name,
+                         const std::shared_ptr<arrow::Table>& table) -> arrow::Status {
+    const auto path = (dir_ / std::format("{}.parquet", name)).string();
+    ARROW_ASSIGN_OR_RAISE(const auto file, arrow::io::FileOutputStream::Open(path));
+    ARROW_RETURN_NOT_OK(
+        parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), file, kRowsPerPart));
+    ARROW_RETURN_NOT_OK(file->Close());
+    return session->RegisterParquet(std::string(name), {path});
+  };
+  const auto constant = [](int64_t value, int64_t rows) {
+    return arrow::MakeArrayFromScalar(arrow::Int64Scalar(value), rows).ValueOrDie();
+  };
+  const auto field = [](std::string name) { return arrow::field(std::move(name), arrow::int64()); };
+
+  arrow::Int64Builder dimension_keys;
+  arrow::Int64Builder sibling_keys;
+  ASSERT_TRUE(dimension_keys.Reserve(kFactRows).ok());
+  ASSERT_TRUE(sibling_keys.Reserve(kFactRows).ok());
+  for (int64_t i = 0; i < kFactRows; ++i) {
+    dimension_keys.UnsafeAppend(i);
+    sibling_keys.UnsafeAppend(i % 10);
+  }
+  ASSERT_TRUE(write("fact", arrow::Table::Make(arrow::schema({field("dk"), field("sk")}),
+                                               {dimension_keys.Finish().ValueOrDie(),
+                                                sibling_keys.Finish().ValueOrDie()}))
+                  .ok());
+  ASSERT_TRUE(write("dimension",
+                    arrow::Table::Make(arrow::schema({field("dk"), field("label")}),
+                                       {constant(0, kDimensionRows), constant(1, kDimensionRows)}))
+                  .ok());
+
+  arrow::Int64Builder keys;
+  arrow::Int64Builder markers;
+  ASSERT_TRUE(keys.Reserve(kSiblingRows).ok());
+  ASSERT_TRUE(markers.Reserve(kSiblingRows).ok());
+  for (int64_t i = 0; i < kSiblingRows; ++i) {
+    keys.UnsafeAppend(i % 10);
+    markers.UnsafeAppend(2 * (i % 2));
+  }
+  ASSERT_TRUE(write("sibling",
+                    arrow::Table::Make(arrow::schema({field("sk"), field("marker")}),
+                                       {keys.Finish().ValueOrDie(), markers.Finish().ValueOrDie()}))
+                  .ok());
+  ASSERT_TRUE(
+      write("setting", arrow::Table::Make(arrow::schema({field("label")}), {constant(1, 1)})).ok());
+
+  constexpr std::string_view kSql =
+      "SELECT COUNT(*) FROM fact f JOIN dimension d ON f.dk = d.dk "
+      "JOIN sibling s ON f.sk = s.sk WHERE s.marker = 1 "
+      "AND d.label = (SELECT MIN(label) FROM setting)";
+  const auto planned = session->Explain(kSql);
+  ASSERT_TRUE(planned.ok()) << planned.status();
+  ASSERT_TRUE(planned->contains("Join ONE-ROW")) << *planned;
+  EXPECT_LT(planned->find("Join INNER"), planned->find("Join ONE-ROW")) << *planned;
+
+  // The sibling build is empty. The original plan reaches it before allocating the dimension.
+  const auto result = session->Execute(kSql);
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_EQ(Rows(*result), (std::vector<std::vector<std::string>>{{"0"}}));
+  const auto profile = session->ExplainAnalyze(kSql);
+  ASSERT_TRUE(profile.ok()) << profile.status();
+  const auto executed = FormatProfile(*profile, ProfileFormat::kText);
+  ASSERT_TRUE(executed.contains("ONE-ROW")) << executed;
+  EXPECT_LT(executed.find("ONE-ROW"), executed.find("INNER")) << executed;
+}
+
 // Every query shape of the grammar runs; results carry the output names (also as the table's
 // field names) and types.
 TEST_F(SessionTest, ExecutesAggregatesProjectionsFiltersAndLimits) {

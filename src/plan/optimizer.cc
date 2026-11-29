@@ -149,8 +149,12 @@ LogicalNodePtr PlaceScalarEqualityOnBuild(const LogicalNodePtr& node) {
   const Predicate& predicate = filter->predicates.front();
   if (scalar == nullptr || scalar->kind != JoinKind::kOneRow ||
       predicate.kind != Predicate::Kind::kCompareColumns || predicate.op != CompareOp::kEq ||
-      !predicate.column || !predicate.other || predicate.column->type != predicate.other->type ||
-      (!IsInteger(predicate.column->type) && predicate.column->type != LogicalType::kDate) ||
+      !predicate.column || !predicate.other) {
+    return current;
+  }
+  const BoundColumn& left = *predicate.column;
+  const BoundColumn& right = *predicate.other;
+  if (left.type != right.type || (!IsInteger(left.type) && left.type != LogicalType::kDate) ||
       !IsTotalJoinInput(*scalar->left)) {
     return current;
   }
@@ -160,11 +164,11 @@ LogicalNodePtr PlaceScalarEqualityOnBuild(const LogicalNodePtr& node) {
     return current;
   }
   const ColumnId value = scalar_ids.front();
-  const bool value_on_left = predicate.column->id == value;
-  if (value_on_left == (predicate.other->id == value)) {
+  const bool value_on_left = left.id == value;
+  if (value_on_left == (right.id == value)) {
     return current;
   }
-  const ColumnId column = (value_on_left ? predicate.other : predicate.column)->id;
+  const ColumnId column = value_on_left ? right.id : left.id;
   auto extracted = ExtractJoinForColumn(scalar->left, column);
   if (!extracted) {
     return current;
@@ -1987,10 +1991,6 @@ arrow::Result<LogicalPlan> Optimize(const LogicalPlan& plan, const BindOptions& 
       reordered != root && OutputIds(*reordered) == OutputIds(*root)) {
     root = std::move(reordered);
   }
-  if (LogicalNodePtr placed = PlaceScalarEqualityOnBuild(root);
-      placed != root && OutputIds(*placed) == OutputIds(*root)) {
-    root = std::move(placed);
-  }
   // WHERE conditions into the branches of the unions they sit on, and the branches they rule out
   // pruned (ADR 0036's X7a); before ExchangeAggregates, whose gate reads the unions' estimates.
   root = FilterIntoUnionBranches(root);
@@ -2041,6 +2041,12 @@ arrow::Result<LogicalPlan> Optimize(const LogicalPlan& plan, const BindOptions& 
     candidate = PreferGroupedBuild(root, filters, options.build_side_ratio);
   }
   candidate = RewriteAggregateWindow(candidate);
+  // The reordered build might exhaust the budget before a sibling build proves the join empty.
+  // Keep this with the other memory-sensitive alternatives so the retry uses the original order.
+  if (LogicalNodePtr placed = PlaceScalarEqualityOnBuild(candidate);
+      placed != candidate && OutputIds(*placed) == output) {
+    candidate = std::move(placed);
+  }
   if (candidate != root) {
     if (memory_fallback != nullptr && options.memory_limit.has_value()) {
       *memory_fallback = ResolvePositions({.root = root, .output = plan.output});

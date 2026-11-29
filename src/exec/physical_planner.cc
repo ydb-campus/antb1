@@ -962,7 +962,7 @@ bool CanFilterRows(const plan::ScanNode& scan, const ProbeKey& key,
     }
     Int128 distance = 0;
     return __builtin_sub_overflow(*stats->max, *stats->min, &distance) ||
-           distance >= Int128{span} * kFilterKeySpanShare - 1;
+           distance >= (Int128{span} * kFilterKeySpanShare) - 1;
   }
   // **Not for a direct-layout build, whatever it would reject.** A direct probe is two loads of
   // `offsets_` and no hash at all, about half a nanosecond a row, where the filter costs about five
