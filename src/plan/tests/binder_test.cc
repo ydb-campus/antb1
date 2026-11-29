@@ -9999,6 +9999,8 @@ TEST(BinderTest, CorrelatedMembershipMarkRefusesUnprovedSetsAtTheirOperator) {
            {"SELECT MIN(u.i32) FROM u WHERE u.i64 = t.i64 GROUP BY u.i16 HAVING SUM(u.d) > 0",
             "order-sensitive"},
            {"SELECT 1 FROM u WHERE u.i64 = t.i64 HAVING SUM(u.d) > 0", "order-sensitive"},
+           {"SELECT MIN(u.i16) FROM u WHERE u.i64 = t.i64 GROUP BY ROLLUP(u.i16)",
+            "not a plain FROM and WHERE"},
        })) {
     const auto sql = std::format("SELECT i16 FROM t WHERE i16 < 10 OR i32 NOT IN ({})", subquery);
     const auto bound = BindSql(sql, catalog);
@@ -10068,12 +10070,51 @@ TEST(BinderTest, GroupedMembershipMarkWithNonNullItemsBuildsOnce) {
   }
 }
 
+TEST(BinderTest, GroupedMembershipMarkKeepsNullLookupWhenEitherOperandCanBeNull) {
+  for (const auto& [probe, item, grouping, filter] :
+       std::to_array<std::array<std::string_view, 4>>({
+           {"0", "MIN(u.i32)", "u.i16", ""},
+           {"0", "MAX(u.i32)", "u.i16", ""},
+           {"0", "u.i16", "u.i16", ""},
+           {"0", "u.i16", "GROUPING SETS ((u.i16), (u.i32))", " AND u.i16 IS NOT NULL"},
+           {"t.i32", "COUNT(*)", "u.i16", ""},
+       })) {
+    const auto sql = std::format(
+        "SELECT t.i16 FROM t WHERE {} IN (SELECT {} FROM u WHERE u.i64 = t.i64{} "
+        "GROUP BY {}) OR t.i16 = 0",
+        probe, item, filter, grouping);
+    const auto bound = BindSql(sql, MakeCatalog());
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto optimized = Optimize(*bound);
+    ASSERT_TRUE(optimized.ok()) << optimized.status();
+    const auto plan = Explain(*optimized);
+    EXPECT_EQ(CountOf(plan, "Join MARK"), 2U) << plan;
+    EXPECT_EQ(PositionMismatch(*optimized), std::nullopt);
+  }
+}
+
+TEST(BinderTest, SingleGroupMembershipMarkUsesOneLeftJoin) {
+  const auto bound = BindSql(
+      "SELECT t.i16 FROM t WHERE t.i32 IN (SELECT MIN(u.i32) FROM u "
+      "WHERE u.i64 IS NOT DISTINCT FROM t.i64 GROUP BY u.i64) OR t.i16 = 0",
+      MakeCatalog());
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto optimized = Optimize(*bound);
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+  const auto plan = Explain(*optimized);
+  EXPECT_EQ(CountOf(plan, "Join LEFT"), 1U) << plan;
+  EXPECT_EQ(CountOf(plan, "GroupAggregate"), 1U) << plan;
+  EXPECT_EQ(PositionMismatch(*optimized), std::nullopt);
+}
+
 TEST(BinderTest, GroupedMembershipMarksSkipTheSetForAnEmptyProbe) {
-  for (const std::string_view grouping : {"", "GROUP BY u.i32"}) {
+  for (const auto& [item, grouping] :
+       {std::pair{"MIN(u.i16)", ""}, std::pair{"MIN(u.i16)", "GROUP BY u.i32"},
+        std::pair{"MAX(CAST(u.i64 AS SMALLINT))", "GROUP BY u.i32"}}) {
     const auto sql = std::format(
         "SELECT o.i16 FROM (SELECT i16, i64 FROM t LIMIT 0) o "
-        "WHERE o.i16 IN (SELECT MIN(u.i16) FROM u WHERE u.i64 = o.i64 {}) OR o.i16 = 0",
-        grouping);
+        "WHERE o.i16 IN (SELECT {} FROM u WHERE u.i64 = o.i64 {}) OR o.i16 = 0",
+        item, grouping);
     const auto bound = BindSql(sql, MakeCatalog());
     ASSERT_TRUE(bound.ok()) << bound.status();
     const auto optimized = Optimize(*bound);
@@ -10083,6 +10124,25 @@ TEST(BinderTest, GroupedMembershipMarksSkipTheSetForAnEmptyProbe) {
     EXPECT_EQ(testing::FirstJoin(*optimized), nullptr) << plan;
     EXPECT_EQ(PositionMismatch(*optimized), std::nullopt);
   }
+}
+
+TEST(BinderTest, EmptyMembershipScanKeepsTheGroupedSetSafetyCheck) {
+  auto catalog = MakeCatalog();
+  ASSERT_TRUE(
+      catalog.Register("empty_outer", std::make_shared<FakeTable>(testing::AllTypesSchema(), 0))
+          .ok());
+  const auto bound = BindSql(
+      "SELECT o.i16 FROM empty_outer o WHERE o.i16 IN "
+      "(SELECT MAX(CAST(u.i64 AS SMALLINT)) FROM u WHERE u.i64 = o.i64 GROUP BY u.i32) "
+      "OR o.i16 = 0",
+      catalog);
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto optimized = Optimize(*bound);
+  ASSERT_FALSE(optimized.ok());
+  const auto detail = GetSqlError(optimized.status());
+  ASSERT_NE(detail, nullptr);
+  EXPECT_EQ(detail->kind(), kUnsupported);
+  EXPECT_TRUE(optimized.status().message().contains("potentially failing")) << optimized.status();
 }
 
 TEST(BinderTest, ResidualMembershipMarkKeepsTheCorrelationOnBothLookups) {

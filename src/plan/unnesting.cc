@@ -198,17 +198,17 @@ bool NeedsKeyRestriction(const LogicalNodePtr& node, ColumnId key) {
   });
 }
 
-const Expr& BeforeExactWidening(const Expr& expr) {
-  if (const auto* cast = std::get_if<CastExpr>(&expr.node);
-      cast != nullptr && IsExactWidening(cast->operand->type, expr.type)) {
-    return BeforeExactWidening(*cast->operand);
+const Expr* BeforeExactWidening(const Expr* expr) {
+  if (const auto* cast = std::get_if<CastExpr>(&expr->node);
+      cast != nullptr && IsExactWidening(cast->operand->type, expr->type)) {
+    return BeforeExactWidening(cast->operand.get());
   }
   return expr;
 }
 
 // A column and its exact widening casts are safe to evaluate on extra binding or probe rows.
 std::optional<ColumnId> WidenedColumn(const Expr& expr) {
-  if (const auto* column = std::get_if<ColumnExpr>(&BeforeExactWidening(expr).node)) {
+  if (const auto* column = std::get_if<ColumnExpr>(&BeforeExactWidening(&expr)->node)) {
     return column->id;
   }
   return std::nullopt;
@@ -1100,11 +1100,11 @@ bool MembershipValueIsNonNull(const LogicalNodePtr& node, ColumnId id) {
   }
   if (const auto* compute = std::get_if<ComputeNode>(node.get())) {
     if (const ExprPtr* expr = DefinedBy(*compute, id)) {
-      const Expr& value = BeforeExactWidening(**expr);
-      if (const auto* constant = std::get_if<ConstantExpr>(&value.node)) {
+      const Expr* value = BeforeExactWidening(expr->get());
+      if (const auto* constant = std::get_if<ConstantExpr>(&value->node)) {
         return !std::holds_alternative<std::monostate>(constant->value.value);
       }
-      const auto* column = std::get_if<ColumnExpr>(&value.node);
+      const auto* column = std::get_if<ColumnExpr>(&value->node);
       return column != nullptr && MembershipValueIsNonNull(compute->input, column->id);
     }
     return MembershipValueIsNonNull(compute->input, id);
@@ -1542,11 +1542,17 @@ const LogicalNode* FirstUnsafeInnerNode(const LogicalNodePtr& input, bool guarde
 bool ReadsEmptyScan(const LogicalNodePtr& input, bool recognize_zero_limit = false,
                     const LogicalNode** zero_limit = nullptr);
 
-bool SafeEmptyMembershipProbe(const LogicalNodePtr& input) {
+bool SafeEmptyMembershipProbe(const LogicalNodePtr& input, bool* has_zero_limit = nullptr) {
   const LogicalNode* zero_limit = nullptr;
   // A zero limit never requests rows from its input. Check the operators above that boundary.
-  return ReadsEmptyScan(input, /*recognize_zero_limit=*/true, &zero_limit) &&
-         FirstUnsafeInnerNode(input, /*guarded=*/true, {zero_limit}) == nullptr;
+  if (!ReadsEmptyScan(input, /*recognize_zero_limit=*/true, &zero_limit) ||
+      FirstUnsafeInnerNode(input, /*guarded=*/true, {zero_limit}) != nullptr) {
+    return false;
+  }
+  if (has_zero_limit != nullptr) {
+    *has_zero_limit = zero_limit != nullptr;
+  }
+  return true;
 }
 
 // Preserve inner maps, with Projects as maps so correlation columns remain available. An
@@ -4089,6 +4095,29 @@ arrow::Result<Rewritten> PartitionedBlock(const Correlation& correlation, const 
         MembershipValueIsNonNull(join.right, membership.right.id)) {
       out.node = CandidateMembershipMarks(std::move(join), membership, /*probe_non_null=*/true,
                                           /*item_non_null=*/true, last_id);
+    } else if (at_most_one && membership.right.type != LogicalType::kVarchar) {
+      // A LEFT join copies its item for each probe. Wide strings stay in the hash lookup.
+      last_id = ColumnId{std::to_underlying(last_id) + 1};
+      const BoundColumn present{
+          .id = last_id, .name = "membership_row", .type = LogicalType::kInteger};
+      const auto one = std::make_shared<const Expr>(
+          Expr{.node = ConstantExpr{.value = {.type = present.type, .value = Int128{1}}},
+               .type = present.type,
+               .name = "1"});
+      join.right = Make(
+          ComputeNode{.input = join.right, .exprs = {one}, .ids = {present.id}, .span = join.span});
+      join.kind = JoinKind::kLeft;
+      join.mark = kNoColumnId;
+      const auto exists = std::make_shared<const Expr>(
+          Expr{.node = BoolExpr{.op = BoolOp::kNot, .args = {IsNullValue(present)}},
+               .type = LogicalType::kBoolean,
+               .name = present.name});
+      const auto value = std::make_shared<const Expr>(Expr{
+          .node =
+              BoolExpr{.op = BoolOp::kAnd, .args = {exists, MembershipMatch(membership, false)}},
+          .type = LogicalType::kBoolean,
+          .name = "membership"});
+      out.node = ExistenceValue(correlation, Make(std::move(join)), value);
     } else {
       out.node = MembershipLookups(std::move(join), membership, last_id);
     }
@@ -4405,18 +4434,19 @@ arrow::Result<Rewritten> MembershipJoin(const Correlation& correlation) {
         })) {
       return correlation.Refuse("over a set other than a plain or grouped query block");
     }
-    if (FirstUnsafeInnerNode(input, /*guarded=*/true) != nullptr || UnsafeToClone(input) ||
-        HasOrderSensitiveAggregate(input)) {
+    bool zero_limit = false;
+    const bool empty_probe = SafeEmptyMembershipProbe(correlation.join.left, &zero_limit);
+    // DuckDB can evaluate a grouped set eagerly when only the outer scan is empty.
+    if (!zero_limit && (FirstUnsafeInnerNode(input, /*guarded=*/true) != nullptr ||
+                        UnsafeToClone(input) || HasOrderSensitiveAggregate(input))) {
       return correlation.Refuse(
           "over a grouped set with potentially failing or order-sensitive evaluation");
     }
+    if (empty_probe) {
+      return Rewritten{.node = EmptyExistence(correlation), .right = nullptr};
+    }
   }
-  ARROW_ASSIGN_OR_RAISE(auto out, static_set ? StaticExistence(correlation, input)
-                                             : PartitionedBlock(correlation, *spine));
-  if (marked && SafeEmptyMembershipProbe(correlation.join.left)) {
-    return Rewritten{.node = EmptyExistence(correlation), .right = nullptr};
-  }
-  return out;
+  return static_set ? StaticExistence(correlation, input) : PartitionedBlock(correlation, *spine);
 }
 
 // Same-type keys in this block's own correlated filter may replace an enclosing probe below

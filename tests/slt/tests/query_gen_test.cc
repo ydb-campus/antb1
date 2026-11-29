@@ -6298,7 +6298,8 @@ TEST(QueryGenerator, CorrelatedMembershipDrawsBothPolarities) {
       EXPECT_FALSE(set.where.empty());
     }
     const bool mixed = q.features.Has(Feature::kMixedMembershipItem);
-    const bool grouped = q.features.Has(Feature::kGroupedMembershipItem);
+    const bool grouped = q.features.Has(Feature::kGroupedMembershipItem) ||
+                         q.features.Has(Feature::kGroupedMembershipMark);
     const bool keyless = q.features.Has(Feature::kKeylessMembership);
     if (q.features.Has(Feature::kMiddleEqualityExists)) {
       ++retained_nested;
@@ -6328,7 +6329,7 @@ TEST(QueryGenerator, CorrelatedMembershipDrawsBothPolarities) {
       }
     }
     if (grouped) {
-      EXPECT_EQ(set.group_by.size(), 1U);
+      EXPECT_FALSE(set.group_by.empty());
       EXPECT_FALSE(mixed);
     }
     if (mixed) {
@@ -6438,25 +6439,47 @@ TEST(QueryGenerator, GroupedMembershipMarksKeepTheGrouping) {
       Feature::kGroupedMembershipItem,
       Feature::kGroupedMembershipMark,
       Feature::kBooleanExpressions,
+      Feature::kCountColumn,
+      Feature::kCountStar,
+      Feature::kMin,
+      Feature::kHaving,
   };
   const auto gen =
       MakeOver(BoundedMembershipTables(), 71, {.supported = supported, .target_percent = 0});
-  for (uint64_t i = 0; i < 4000; ++i) {
+  int positives = 0;
+  int negatives = 0;
+  int counts = 0;
+  int minima = 0;
+  int guarded = 0;
+  for (uint64_t i = 0;
+       i < 8000 && (positives == 0 || negatives == 0 || counts == 0 || minima == 0 || guarded == 0);
+       ++i) {
     const auto q = gen.Generate(i);
     if (!q.features.Has(Feature::kGroupedMembershipMark)) {
       continue;
     }
     SCOPED_TRACE(q.sql);
-    EXPECT_TRUE(q.features.Has(Feature::kGroupedMembershipItem));
     const auto parsed = sql::Parse(q.sql);
     ASSERT_TRUE(parsed.has_value()) << parsed.error().message;
     std::vector<const sql::SubqueryExpr*> blocks;
     DeepSubqueries(*parsed, blocks);
     ASSERT_EQ(blocks.size(), 1U);
-    EXPECT_EQ(blocks.front()->query->group_by.size(), 1U);
-    return;
+    const auto& set = *blocks.front()->query;
+    EXPECT_FALSE(set.group_by.empty());
+    positives += static_cast<int>(!blocks.front()->negated);
+    negatives += static_cast<int>(blocks.front()->negated);
+    ASSERT_EQ(set.items.size(), 1U);
+    ASSERT_NE(set.items.front().expr(), nullptr);
+    const auto* call = std::get_if<sql::AggregateCall>(set.items.front().expr());
+    counts += static_cast<int>(call != nullptr && call->kind == sql::AggKind::kCount);
+    minima += static_cast<int>(call != nullptr && call->kind == sql::AggKind::kMin);
+    guarded += static_cast<int>(!set.having.empty());
   }
-  FAIL() << "No grouped membership mark generated";
+  EXPECT_GT(positives, 0);
+  EXPECT_GT(negatives, 0);
+  EXPECT_GT(counts, 0);
+  EXPECT_GT(minima, 0);
+  EXPECT_GT(guarded, 0);
 }
 
 // SQ8b's seven block shapes retain SQ8a's keyed correlation and expose their feature tag.

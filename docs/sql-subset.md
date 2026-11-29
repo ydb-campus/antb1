@@ -713,11 +713,16 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
   Equality-only sets use grouped NULL counts. Residual predicates restrict the candidate pairs
   before the NULL check, including when there is no correlation equality key. An outer-only
   predicate can use one independent lookup and gives an empty set when it is FALSE or NULL. The mark requires
-  deterministic, nonthrowing residuals and a safe probe, set input and materialized item. A grouped set must be
-  safe to evaluate twice. A static aggregate compares its single item after applying the empty input defaults.
+  deterministic, nonthrowing residuals and a safe probe, set input and materialized item. Multi-item grouped
+  sets can need two lookups. A proof of at most one group per binding allows one LEFT join with a row-presence
+  flag for fixed-width items. VARCHAR items use hash lookups to avoid copying the item for each probe.
+  The safety check is conservative even for a single build, since regrouping can also change aggregate
+  evaluation order. A static aggregate compares its single item after applying the empty input defaults.
   If `HAVING` rejects that row, the mark sees an empty set.
   Deferred membership projections remain SQ12 work. A per-binding `LIMIT` or `OFFSET` that selects set values
   remains SQ14. `LIMIT 0` gives an empty set for both a membership conjunct and a membership mark.
+  A proven empty probe skips a safe grouped build. An explicit probe `LIMIT 0` can also skip a grouped
+  set with potentially failing expressions after its clauses have bound.
   A plain correlated `EXISTS` or `NOT EXISTS` with no usable equality uses a nested-loop semi, anti, or
   two-valued mark join (SQ11). Each build row is a candidate and only a TRUE correlation predicate makes it a
   match. An empty build makes `EXISTS` false and `NOT EXISTS` true. Candidate pairs are processed in bounded

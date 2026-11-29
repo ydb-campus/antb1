@@ -1321,7 +1321,10 @@ The grouped membership slice carries the equality representatives through DISTIN
 nonempty keys, regular grouping and HAVING. The membership and NULL lookups both use the surviving items for
 each binding. The set must be safe to replay. A static aggregate instead joins its one value and HAVING flag
 back once, with the empty input defaults. It yields FALSE for a rejected HAVING row and compares the item
-using three-valued equality when the row survives. LIMIT 0 gives FALSE for any probe.
+using three-valued equality when the row survives. A group determined by the binding keys can also use one LEFT
+join back for a fixed-width item, with a row-presence flag to distinguish an absent group from a NULL item. The safety
+check also excludes order-sensitive aggregates on one-build paths because regrouping can change evaluation
+order. LIMIT 0 gives FALSE for any probe. See the [grouped mark profiles](../benchmarks.md#membership-marks-over-grouped-sets).
 Per-binding projections that need deferred evaluation still need SQ12 work.
 
 After SQ12 and SQ13, the remaining order is SQ15, SQ16, SQ14 and SQ17, subject to the dependencies above.
