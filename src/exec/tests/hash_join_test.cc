@@ -4983,6 +4983,36 @@ TEST_F(HashJoinPlanTest, TwoJoinsPruneDifferentPartsWithAtMostOneRowFilter) {
   }
 }
 
+TEST_F(HashJoinPlanTest, NarrowDirectBuildFiltersWidePartsThroughAnEarlierJoin) {
+  constexpr int64_t kRowsPerPart = 80;
+  const auto first = MixedTable("b", 1, kRowsPerPart, [](int64_t i) { return i; });
+  const auto upper = MixedTable("c", 1, 4, [](int64_t i) { return i + 10; });
+  const auto fact = [] {
+    return MixedTable("p", 6, kRowsPerPart, [](int64_t i) { return i % kRowsPerPart; });
+  };
+  const auto plan = [&](const std::shared_ptr<MemoryTable>& probe) {
+    const auto key = MixedColumn("p", 0);
+    const auto inner = JoinOf(ScanOf(probe, "p"), ScanOf(first, "b"), {key}, {MixedColumn("b", 0)});
+    return PlanOf(JoinOf(inner, ScanOf(upper, "c"), {key}, {MixedColumn("c", 0)}), 9);
+  };
+
+  const auto probe = fact();
+  ProfileNode profile;
+  const auto got = RunPlan(plan(probe), ContextOf(nullptr), &profile);
+  ASSERT_TRUE(got.ok()) << got.status();
+  EXPECT_EQ(DirectBuildsIn(profile), 2);
+  EXPECT_EQ(KeyFiltersIn(profile), 1);
+  EXPECT_EQ(probe->filtered_scans(), 6);
+
+  const auto control = fact();
+  control->set_stats(false);
+  const auto expected = RunPlan(plan(control), ContextOf(nullptr));
+  ASSERT_TRUE(expected.ok()) << expected.status();
+  EXPECT_EQ(control->filtered_scans(), 0);
+  EXPECT_EQ((*got)->num_rows(), 24);
+  EXPECT_EQ(RowsOf(**got), RowsOf(**expected));
+}
+
 TEST_F(HashJoinPlanTest, AdditionalPruningKeepsAnEarlierJoinResidualError) {
   constexpr int64_t kRowsPerPart = 80;
   const auto probe =
