@@ -90,6 +90,22 @@ GenKeyStats Stats(int64_t non_null, int64_t distinct, int64_t max_multiplicity) 
       .non_null = non_null, .distinct = distinct, .max_multiplicity = max_multiplicity};
 }
 
+std::vector<GenTable> BoundedMembershipTables() {
+  auto tables = Tables();
+  tables.back().rows = 100;
+  tables.front().refs = {GenRef{.columns = {"i"},
+                                .table = tables.back().name,
+                                .ref_columns = {"i"},
+                                .stats = Stats(12, 12, 1),
+                                .ref_stats = Stats(100, 100, 1)}};
+  tables.back().refs = {GenRef{.columns = {"i"},
+                               .table = tables.front().name,
+                               .ref_columns = {"i"},
+                               .stats = Stats(100, 100, 1),
+                               .ref_stats = Stats(12, 12, 1)}};
+  return tables;
+}
+
 // `tables` without their refs: no query joins.
 std::vector<GenTable> WithoutRefs(std::vector<GenTable> tables) {
   for (GenTable& t : tables) {
@@ -286,28 +302,19 @@ TEST(QueryGenerator, RowsPrefixWindowsHaveAnIndependentStream) {
 TEST(QueryGenerator, TargetSamplesCoverTheWholeGrammar) {
   // A Feature without generator support fails here (runner/query_gen.cc must learn it), unless it
   // waits in kGeneratorPending. Keyless membership needs refs and bounded candidate pairs.
-  auto bounded = Tables();
-  bounded.back().rows = 100;
-  bounded.front().refs = {GenRef{.columns = {"i"},
-                                 .table = bounded.back().name,
-                                 .ref_columns = {"i"},
-                                 .stats = Stats(12, 12, 1),
-                                 .ref_stats = Stats(100, 100, 1)}};
+  const FeatureSet expected = FeatureSet::All().Minus(kNeverGenerated).Minus(kGeneratorPending);
   FeatureSet seen;
-  const auto sample = [&](const std::vector<GenTable>& tables, uint64_t seed) {
-    const auto gen = MakeOver(tables, seed, {.supported = kSupportedFeatures, .target_percent = 100});
-    for (uint64_t i = 0; i < 4000; ++i) {
+  const auto sample = [&](const std::vector<GenTable>& tables, uint64_t limit) {
+    const auto gen = MakeOver(tables, 11, {.supported = kSupportedFeatures, .target_percent = 100});
+    for (uint64_t i = 0; i < limit && seen != expected; ++i) {
       const auto q = gen.Generate(i);
       EXPECT_TRUE(q.target_sample);
       seen.Add(q.features);
     }
   };
-  sample(Tables(), 11);
-  sample(JoinTables(), 11);
-  sample(bounded, 11);
-  // Include the rarer residual membership marks in the target sample.
-  sample(bounded, 71);
-  const FeatureSet expected = FeatureSet::All().Minus(kNeverGenerated).Minus(kGeneratorPending);
+  sample(Tables(), 4000);
+  sample(JoinTables(), 4000);
+  sample(BoundedMembershipTables(), 32'000);
   EXPECT_EQ(seen, expected) << "never generated: " << expected.Minus(seen).Names();
 }
 
@@ -6226,9 +6233,12 @@ TEST(QueryGenerator, KeylessExistenceBoundsCandidatePairs) {
 
 TEST(QueryGenerator, CorrelatedMembershipDrawsBothPolarities) {
   const auto supported = kSupportedFeatures.Minus({Feature::kLayout, Feature::kKeywordCase});
-  const auto gen = MakeOver(JoinTables(), 71, {.supported = supported, .target_percent = 0});
+  auto tables = JoinTables();
+  const auto bounded = BoundedMembershipTables();
+  tables.insert(tables.end(), bounded.begin(), bounded.end());
+  const auto gen = MakeOver(tables, 71, {.supported = supported, .target_percent = 0});
   const auto without_marks = MakeOver(
-      JoinTables(), 71,
+      tables, 71,
       {.supported =
            supported.Minus({Feature::kKeyedMembershipMark, Feature::kResidualMembershipMark}),
        .target_percent = 0});
@@ -6246,9 +6256,12 @@ TEST(QueryGenerator, CorrelatedMembershipDrawsBothPolarities) {
   int joined = 0;
   int marks = 0;
   int residual_marks = 0;
+  int outer_gate_marks = 0;
+  int case_marks = 0;
+  int not_marks = 0;
   int retained_plain = 0;
   int retained_nested = 0;
-  for (uint64_t i = 0; i < 4000; ++i) {
+  for (uint64_t i = 0; i < 32'000; ++i) {
     const auto q = gen.Generate(i);
     if (!q.features.Has(Feature::kCorrelatedIn)) {
       continue;
@@ -6268,6 +6281,15 @@ TEST(QueryGenerator, CorrelatedMembershipDrawsBothPolarities) {
     ASSERT_NO_FATAL_FAILURE(CheckRowShape(q));
     const auto parsed = sql::Parse(q.sql);
     ASSERT_TRUE(parsed.has_value()) << parsed.error().message;
+    if (q.features.Contains({Feature::kCorrelatedIn, Feature::kBooleanExpressions})) {
+      for (const auto& where : parsed->where) {
+        ForEachNode(where, [&](const sql::Expr& expr) {
+          case_marks += static_cast<int>(std::holds_alternative<sql::CaseExpr>(expr));
+          const auto* unary = std::get_if<sql::UnaryExpr>(&expr);
+          not_marks += static_cast<int>(unary != nullptr && unary->op == sql::UnaryOp::kNot);
+        });
+      }
+    }
     std::vector<const sql::SubqueryExpr*> blocks;
     DeepSubqueries(*parsed, blocks);
     ASSERT_EQ(blocks.size(), q.features.Has(Feature::kMiddleEqualityExists) ? 2U : 1U);
@@ -6299,9 +6321,13 @@ TEST(QueryGenerator, CorrelatedMembershipDrawsBothPolarities) {
     }
     if (keyless) {
       ASSERT_EQ(set.where.size(), 1U);
-      const auto* predicate = std::get_if<sql::BinaryExpr>(&set.where.front());
-      ASSERT_NE(predicate, nullptr);
-      EXPECT_EQ(predicate->op, sql::BinaryOp::kLt);
+      if (const auto* predicate = std::get_if<sql::BinaryExpr>(&set.where.front())) {
+        EXPECT_EQ(predicate->op, sql::BinaryOp::kLt);
+      } else {
+        EXPECT_TRUE(q.features.Has(Feature::kResidualMembershipMark));
+        EXPECT_TRUE(q.sql.contains("IS NOT NULL"));
+        ++outer_gate_marks;
+      }
       ASSERT_NE(set.items.front().expr(), nullptr);
       const auto* selected = AsColumn(*set.items.front().expr());
       ASSERT_NE(selected, nullptr);
@@ -6347,6 +6373,9 @@ TEST(QueryGenerator, CorrelatedMembershipDrawsBothPolarities) {
   EXPECT_GT(joined, 0);
   EXPECT_GT(marks, 0);
   EXPECT_GT(residual_marks, 0);
+  EXPECT_GT(outer_gate_marks, 0);
+  EXPECT_GT(case_marks, 0);
+  EXPECT_GT(not_marks, 0);
   EXPECT_GT(retained_plain, 0);
   EXPECT_GT(retained_nested, 0);
 }

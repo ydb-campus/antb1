@@ -10049,6 +10049,59 @@ TEST(BinderTest, OuterOnlyMembershipMarkSharesOneIndependentSet) {
   EXPECT_EQ(PositionMismatch(*optimized), std::nullopt);
 }
 
+TEST(BinderTest, KeyedMembershipMarkKeepsGroupedLookupWithOuterGate) {
+  const auto bound = BindSql(
+      "SELECT t.i16 FROM t WHERE t.i32 IN "
+      "(SELECT u.i32 FROM u WHERE u.i64 = t.i64 AND t.i16 > 0) OR t.i16 = 0",
+      MakeCatalog());
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto optimized = Optimize(*bound);
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+  const auto plan = Explain(*optimized);
+  EXPECT_EQ(CountOf(plan, "Join MARK"), 2U) << plan;
+  EXPECT_EQ(CountOf(plan, "Aggregate"), 1U) << plan;
+  EXPECT_EQ(PositionMismatch(*optimized), std::nullopt);
+}
+
+TEST(BinderTest, ResidualMembershipMarkUsesNonNullStatsAndProbeFilter) {
+  Catalog catalog;
+  for (const auto& [name, nulls] : {std::pair{"required", 0}, std::pair{"nullable", 1}}) {
+    const auto table =
+        std::make_shared<FakeTable>(arrow::schema({arrow::field("v", arrow::int32())}), 20);
+    table->WithParts({10, 10})
+        .WithStats(0, 0, PartStats{.min = 0, .max = 9, .null_count = 0, .rows = 10})
+        .WithStats(1, 0, PartStats{.min = 10, .max = 19, .null_count = nulls, .rows = 10});
+    ASSERT_TRUE(catalog.Register(name, table).ok());
+  }
+  for (const auto& [input, count] :
+       {std::pair{"required", 1U}, std::pair{"nullable", 2U},
+        std::pair{"(SELECT v FROM nullable WHERE v IS NOT NULL)", 1U}}) {
+    const auto sql = std::format(
+        "SELECT o.v FROM {} o WHERE o.v IN "
+        "(SELECT i.v FROM required i WHERE i.v < o.v) OR o.v = 0",
+        input);
+    const auto bound = BindSql(sql, catalog);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto optimized = Optimize(*bound);
+    ASSERT_TRUE(optimized.ok()) << optimized.status();
+    const auto plan = Explain(*optimized);
+    EXPECT_EQ(CountOf(plan, "Join MARK"), count) << plan;
+    EXPECT_EQ(CountOf(plan, "NULL probe key") > 0U, count == 2U) << plan;
+    EXPECT_EQ(PositionMismatch(*optimized), std::nullopt);
+  }
+  const auto bound = BindSql(
+      "SELECT o.v FROM nullable o WHERE o.v IN "
+      "(SELECT i.v FROM (SELECT v AS k, CASE WHEN v > 0 THEN v END AS v FROM nullable) i "
+      "WHERE i.k = o.v AND o.v > 0) OR o.v = 0",
+      catalog);
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto optimized = Optimize(*bound);
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+  const auto plan = Explain(*optimized);
+  EXPECT_EQ(CountOf(plan, "Join MARK"), 2U) << plan;
+  EXPECT_EQ(CountOf(plan, "Aggregate"), 0U) << plan;
+}
+
 TEST(BinderTest, ResidualMembershipMarkNeedsNoNullLookupForNonNullLiterals) {
   const auto bound =
       BindSql("SELECT i16 FROM t WHERE 0 IN (SELECT 1 FROM u WHERE u.i64 < t.i64) OR i16 = 0",

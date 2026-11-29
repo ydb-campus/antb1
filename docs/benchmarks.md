@@ -588,9 +588,12 @@ AND (o.tr_dropoff IN (
 ) OR o.tr_row < 0);
 ```
 
-Every binding is empty after correlation. The NULL lookup examined 1,048,576 pairs on macOS. The five-run
-Debug median was 102.20 ms and tracked peak memory was 187.60 KB. Setting the upper probe bound to 1,040 and
-the set's row bound to 64 reduced the NULL lookup to 1,024 pairs, the median to 1.61 ms, and the peak to 75.96 KB.
+Every binding is empty after correlation. The set item is known to be non-NULL, so only the 60 NULL probes enter
+the NULL lookup. It examined 61,440 pairs on macOS, down from 1,048,576 without the probe restriction. The five-run
+Debug median was 7.66 ms and tracked peak memory was 213.70 KB. Setting the upper probe bound to 1,040 and the
+set's row bound to 64 reduced the NULL lookup to 64 pairs, the median to 1.85 ms, and the peak to 41.69 KB.
+
+The plan audit against the #452 merge found zero changes among 1,402 previously plannable membership queries.
 
 The following case uses an outer-only predicate. Register `--table edge=build/dev/fixtures/edge.parquet` as well.
 The independent lookup visited no candidate pairs and used 327.18 KB.
