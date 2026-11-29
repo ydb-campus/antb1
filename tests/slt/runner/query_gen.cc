@@ -3186,6 +3186,11 @@ class Builder {
       return plain_outer_scan && allowed_.Contains({feature, Feature::kBooleanExpressions}) &&
              item_rng.Percent(50);
     };
+    const bool grouped_mark = grouped_item && draws_mark(Feature::kGroupedMembershipMark);
+    const bool grouped_count = grouped_mark && probe->kind == ValueKind::kInteger &&
+                               allowed_.Has(Feature::kCountColumn) && item_rng.Percent(50);
+    const bool grouped_min =
+        grouped_mark && !grouped_count && allowed_.Has(Feature::kMin) && Orderable(Agg::kMin, item);
     const auto membership_mark = [&](Feature feature) {
       used_.Add({feature, Feature::kBooleanExpressions});
       const auto form = item_rng.Below(4);
@@ -3218,7 +3223,7 @@ class Builder {
       }
     };
     if (membership) {
-      OuterValue(c, grouped_item ? *c.outer_key : *probe);
+      OuterValue(c, grouped_item && !grouped_count && !grouped_min ? *c.outer_key : *probe);
     }
     if (negated) {
       Keyword("NOT");
@@ -3281,8 +3286,16 @@ class Builder {
                             allowed_.Has(Feature::kMixedMembershipItem) && item_bucket < 25;
     const bool outer_item = keyless_membership && item_rng.Percent(50);
     if (grouped_item) {
-      used_.Add(Feature::kGroupedMembershipItem);
-      OuterColumn(c);
+      if (grouped_count || grouped_min) {
+        used_.Add(grouped_count ? Feature::kCountColumn : Feature::kMin);
+        Keyword(grouped_count ? "COUNT" : "MIN");
+        Symbol("(");
+        InnerColumn(c, *item);
+        Symbol(")");
+      } else {
+        used_.Add(Feature::kGroupedMembershipItem);
+        OuterColumn(c);
+      }
     } else if (mixed_item) {
       used_.Add(Feature::kMixedMembershipItem);
       Keyword("COALESCE");
@@ -3446,14 +3459,32 @@ class Builder {
       Keyword("GROUP");
       Keyword("BY");
       InnerColumn(c, *c.inner_key);
+      if ((grouped_count || grouped_min) && item != c.inner_key && item_rng.Percent(50)) {
+        Symbol(",");
+        InnerColumn(c, *item);
+      }
+      if (grouped_mark &&
+          allowed_.Contains({Feature::kHaving, Feature::kCountStar, Feature::kIntegerLiteral}) &&
+          item_rng.Percent(50)) {
+        used_.Add({Feature::kHaving, Feature::kCountStar, Feature::kIntegerLiteral});
+        Keyword("HAVING");
+        Keyword("COUNT");
+        Symbol("(");
+        Symbol("*");
+        Symbol(")");
+        Symbol(">");
+        ValueNumber(Narrow<int64_t>(item_rng.Below(3)));
+      }
     }
     Symbol(")");
     // Keep the nested draw and some top-level predicates in the same stream.
     const Feature mark_feature =
         residual ? Feature::kResidualMembershipMark : Feature::kKeyedMembershipMark;
-    if (membership && !mixed_item && !grouped_item &&
-        (residual ? bounded_membership : item_bucket >= 50 && item_bucket < 75) &&
-        !used_.Has(Feature::kMiddleEqualityExists) && draws_mark(mark_feature)) {
+    if (grouped_mark) {
+      membership_mark(Feature::kGroupedMembershipMark);
+    } else if (membership && !mixed_item && !grouped_item &&
+               (residual ? bounded_membership : item_bucket >= 50 && item_bucket < 75) &&
+               !used_.Has(Feature::kMiddleEqualityExists) && draws_mark(mark_feature)) {
       membership_mark(mark_feature);
     }
   }

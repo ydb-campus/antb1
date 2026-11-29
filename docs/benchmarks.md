@@ -604,6 +604,29 @@ SELECT o.id, CASE WHEN o.id IN (SELECT i.fl_row FROM fleet i WHERE o.id >= 0)
 FROM edge o;
 ```
 
+## Membership marks over grouped sets
+
+Generate the synthetic fixtures with `pixi run test -R '^fixtures[.]generate$'`. Save the query as
+`grouped-mark.sql` and profile it with the one-thread Debug CLI.
+
+```sh
+pixi run antb1 explain --analyze --threads 1 --memory-limit 8MiB -f grouped-mark.sql \
+  --table fleet=build/dev/fixtures/star/fleet.parquet
+```
+
+```sql
+SELECT COUNT(*) FROM fleet o WHERE o.fl_row IN (
+  SELECT MIN(i.fl_row) FROM fleet i WHERE i.fl_zone = o.fl_zone
+  GROUP BY i.fl_model HAVING COUNT(*) > 0
+) OR o.fl_row < 0;
+```
+
+The build grouped 72 items across three bindings. The probe and the grouped MIN are proven
+non-NULL, so one mark was enough. The plan used 2.27 MB of tracked peak memory. Removing
+`GROUP BY i.fl_model` gave a static aggregate with one LEFT join back and 2.25 MB of tracked peak
+memory. The integration tests pin a 2,600 KiB limit for a grouped COUNT, a nullable probe with one group
+per binding, and the equivalent static aggregate. They also cover an empty probe under 256 KiB.
+
 ## Queries derived from TPC-H
 
 No benchmark runs them yet. When one does, it uses the static build, and its numbers (per-query seconds and their

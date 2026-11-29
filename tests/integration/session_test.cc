@@ -165,8 +165,10 @@ TEST(Session, KeyedMembershipMarkRejectsUnprovedProbeKeysAndInputs) {
            {"o.fl_row",
             "SELECT COALESCE(i.fl_row, o.fl_row) FROM fleet i WHERE i.fl_zone = o.fl_zone",
             "potentially failing expression"},
-           {"o.fl_row", "SELECT DISTINCT i.fl_row FROM fleet i WHERE i.fl_zone = o.fl_zone",
-            "plain query block"},
+           {"o.fl_row",
+            "SELECT DISTINCT i.fl_row FROM fleet i WHERE i.fl_zone = o.fl_zone "
+            "AND i.fl_row < o.fl_row",
+            "no inner equivalent"},
            {"o.fl_row",
             "SELECT i.fl_row FROM fleet i WHERE i.fl_zone = o.fl_zone "
             "AND EXISTS (SELECT 1 FROM fleet f WHERE f.fl_zone = i.fl_zone)",
@@ -271,6 +273,68 @@ TEST(Session, SelectiveAndConstantMembershipProbesFitTheMemoryBudget) {
     ASSERT_TRUE(count.ok()) << count.status();
     EXPECT_EQ(*count, 0);
   }
+}
+
+TEST(Session, GroupedAndStaticMembershipMarksFitOneBuild) {
+  auto session =
+      engine::Session::Make({.threads = 1, .memory_limit = int64_t{2600} * 1024}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("edge", {Fixture("edge.parquet")}).ok());
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  struct Case {
+    std::string_view probe;
+    std::string_view item;
+    std::string_view tail;
+    int64_t matches;
+  };
+  for (const auto& test : {
+           Case{.probe = "1", .item = "COUNT(*)", .tail = "GROUP BY i.fl_row", .matches = 12},
+           Case{.probe = "o.i32",
+                .item = "MIN(i.fl_row)",
+                .tail = "GROUP BY i.fl_row",
+                .matches = 0},
+           Case{.probe = "o.i32",
+                .item = "MIN(i.fl_row)",
+                .tail = "HAVING COUNT(*) > 0",
+                .matches = 0},
+       }) {
+    SCOPED_TRACE(test.tail);
+    const auto count = Count(
+        *session, std::format("SELECT COUNT(*) FROM edge o WHERE {} IN (SELECT {} FROM fleet i "
+                              "WHERE i.fl_row = o.id {}) OR o.id < 0",
+                              test.probe, test.item, test.tail));
+    ASSERT_TRUE(count.ok()) << count.status();
+    EXPECT_EQ(*count, test.matches);
+  }
+}
+
+TEST(Session, EmptyGroupedMembershipProbeNeedsNoBuildMemory) {
+  auto session =
+      engine::Session::Make({.threads = 1, .memory_limit = int64_t{256} * 1024}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("edge", {Fixture("edge.parquet")}).ok());
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  const auto count =
+      Count(*session,
+            "SELECT COUNT(*) FROM (SELECT id, i32 FROM edge LIMIT 0) o "
+            "WHERE o.i32 IN (SELECT MIN(i.fl_row) FROM fleet i WHERE i.fl_row = o.id "
+            "GROUP BY i.fl_zone) OR o.id < 0");
+  ASSERT_TRUE(count.ok()) << count.status();
+  EXPECT_EQ(*count, 0);
+}
+
+TEST(Session, GroupedMembershipMarksKeepWideItemsInTheHashLookup) {
+  auto session =
+      engine::Session::Make({.threads = 1, .memory_limit = int64_t{4} * 1024 * 1024}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("edge", {Fixture("edge.parquet")}).ok());
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  const auto count = Count(
+      *session,
+      std::format(
+          "SELECT COUNT(*) FROM (SELECT fl_zone AS k, CASE WHEN fl_row > 0 THEN 'short' END AS p "
+          "FROM fleet) o WHERE o.p IN (SELECT MIN(CASE WHEN i.id >= 0 THEN '{}' END) FROM edge i "
+          "WHERE i.id = o.k GROUP BY i.id) OR o.k < 0",
+          std::string(4096, 'a')));
+  ASSERT_TRUE(count.ok()) << count.status();
+  EXPECT_EQ(*count, 0);
 }
 
 TEST(Session, SelectiveOuterScalarGuardFitsTheMemoryBudget) {
