@@ -1151,6 +1151,36 @@ TEST(OptimizerTest, AggregateWindowRewritesIndependentJoinsInOnePass) {
   EXPECT_EQ(Explain(Optimized(plan)), Explain(plan));
 }
 
+TEST(OptimizerTest, AggregateWindowFindsTheSummaryOnEitherBuildSide) {
+  const auto bound = BindSql(
+      "WITH d AS (SELECT i,b,SUM(p) AS v FROM dec GROUP BY i,b)"
+      " SELECT a.i,a.b,m.mean FROM d a JOIN (SELECT i,AVG(v) AS mean FROM d GROUP BY i) m"
+      " ON a.i=m.i ORDER BY a.i,a.b",
+      MakeCatalog());
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  for (const auto build : {BuildSide::kLeft, BuildSide::kRight}) {
+    const auto set_build = [&](this const auto& self,
+                               const LogicalNodePtr& node) -> LogicalNodePtr {
+      if (const auto* join = std::get_if<JoinNode>(node.get())) {
+        auto copy = *join;
+        copy.build = build;
+        return Node(std::move(copy));
+      }
+      auto inputs = InputsOf(*node);
+      for (auto& input : inputs) {
+        input = self(input);
+      }
+      return WithInputs(*node, std::move(inputs));
+    };
+    auto plan = *bound;
+    plan.root = set_build(plan.root);
+    const auto optimized = Optimized(plan);
+    EXPECT_NE(Find<WindowNode>(optimized.root), nullptr) << Explain(optimized);
+    EXPECT_EQ(Find<JoinNode>(optimized.root), nullptr) << Explain(optimized);
+    EXPECT_EQ(PositionMismatch(optimized), std::nullopt);
+  }
+}
+
 TEST(OptimizerTest, FiltersCompletedScalarSumAndCountBeforeProbingTheJoin) {
   auto catalog = MakeCatalog();
   auto events = std::make_shared<testing::FakeTable>(

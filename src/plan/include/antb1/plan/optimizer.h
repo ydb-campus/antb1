@@ -58,7 +58,8 @@ class GroupFilterContext {
 //     refreshes the changed join's and filters' column demand.
 //  9. An inner join from grouped detail to its own one-key average can compute that average in a
 //     whole-partition window. Require structurally equivalent inputs over the same tables,
-//     exact arithmetic with a proven bound, and a total residual. Ordinary equality discards
+//     exact arithmetic with a proven bound, and a total residual. Either side can supply the
+//     summary. Respect contexts that need to preserve input batches. Ordinary equality discards
 //     NULL grouping keys before the window.
 // Rules 5 and 8 preserve materializable aggregates shared across consumers. A shared partial
 // aggregate can still serve those consumers after their outer groups specialize.
