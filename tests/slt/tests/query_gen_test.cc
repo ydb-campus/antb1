@@ -6233,9 +6233,7 @@ TEST(QueryGenerator, KeylessExistenceBoundsCandidatePairs) {
 
 TEST(QueryGenerator, CorrelatedMembershipDrawsBothPolarities) {
   const auto supported = kSupportedFeatures.Minus({Feature::kLayout, Feature::kKeywordCase});
-  auto tables = JoinTables();
-  const auto bounded = BoundedMembershipTables();
-  tables.insert(tables.end(), bounded.begin(), bounded.end());
+  const auto tables = JoinTables();
   const auto gen = MakeOver(tables, 71, {.supported = supported, .target_percent = 0});
   const auto without_marks = MakeOver(
       tables, 71,
@@ -6256,12 +6254,9 @@ TEST(QueryGenerator, CorrelatedMembershipDrawsBothPolarities) {
   int joined = 0;
   int marks = 0;
   int residual_marks = 0;
-  int outer_gate_marks = 0;
-  int case_marks = 0;
-  int not_marks = 0;
   int retained_plain = 0;
   int retained_nested = 0;
-  for (uint64_t i = 0; i < 32'000; ++i) {
+  for (uint64_t i = 0; i < 4000; ++i) {
     const auto q = gen.Generate(i);
     if (!q.features.Has(Feature::kCorrelatedIn)) {
       continue;
@@ -6281,15 +6276,6 @@ TEST(QueryGenerator, CorrelatedMembershipDrawsBothPolarities) {
     ASSERT_NO_FATAL_FAILURE(CheckRowShape(q));
     const auto parsed = sql::Parse(q.sql);
     ASSERT_TRUE(parsed.has_value()) << parsed.error().message;
-    if (q.features.Contains({Feature::kCorrelatedIn, Feature::kBooleanExpressions})) {
-      for (const auto& where : parsed->where) {
-        ForEachNode(where, [&](const sql::Expr& expr) {
-          case_marks += static_cast<int>(std::holds_alternative<sql::CaseExpr>(expr));
-          const auto* unary = std::get_if<sql::UnaryExpr>(&expr);
-          not_marks += static_cast<int>(unary != nullptr && unary->op == sql::UnaryOp::kNot);
-        });
-      }
-    }
     std::vector<const sql::SubqueryExpr*> blocks;
     DeepSubqueries(*parsed, blocks);
     ASSERT_EQ(blocks.size(), q.features.Has(Feature::kMiddleEqualityExists) ? 2U : 1U);
@@ -6324,9 +6310,10 @@ TEST(QueryGenerator, CorrelatedMembershipDrawsBothPolarities) {
       if (const auto* predicate = std::get_if<sql::BinaryExpr>(&set.where.front())) {
         EXPECT_EQ(predicate->op, sql::BinaryOp::kLt);
       } else {
+        const auto* gate = std::get_if<sql::IsNullExpr>(&set.where.front());
+        ASSERT_NE(gate, nullptr);
+        EXPECT_TRUE(gate->negated);
         EXPECT_TRUE(q.features.Has(Feature::kResidualMembershipMark));
-        EXPECT_TRUE(q.sql.contains("IS NOT NULL"));
-        ++outer_gate_marks;
       }
       ASSERT_NE(set.items.front().expr(), nullptr);
       const auto* selected = AsColumn(*set.items.front().expr());
@@ -6373,11 +6360,65 @@ TEST(QueryGenerator, CorrelatedMembershipDrawsBothPolarities) {
   EXPECT_GT(joined, 0);
   EXPECT_GT(marks, 0);
   EXPECT_GT(residual_marks, 0);
-  EXPECT_GT(outer_gate_marks, 0);
-  EXPECT_GT(case_marks, 0);
-  EXPECT_GT(not_marks, 0);
   EXPECT_GT(retained_plain, 0);
   EXPECT_GT(retained_nested, 0);
+}
+
+TEST(QueryGenerator, KeylessMembershipMarksDrawGateCaseAndNot) {
+  // Give the keyless marks small tables and exclude unrelated subquery families.
+  const FeatureSet supported = {
+      Feature::kColumns,
+      Feature::kIntegerColumns,
+      Feature::kIntegerLiteral,
+      Feature::kTableName,
+      Feature::kQualifiedName,
+      Feature::kWhere,
+      Feature::kCompareColumns,
+      Feature::kCorrelatedExists,
+      Feature::kCorrelatedIn,
+      Feature::kKeylessMembership,
+      Feature::kResidualMembershipMark,
+      Feature::kBooleanExpressions,
+      Feature::kCase,
+  };
+  const auto gen =
+      MakeOver(BoundedMembershipTables(), 71, {.supported = supported, .target_percent = 0});
+  bool saw_gate = false;
+  bool saw_case = false;
+  bool saw_not = false;
+  for (uint64_t i = 0; i < 8000 && !(saw_gate && saw_case && saw_not); ++i) {
+    const auto q = gen.Generate(i);
+    if (!q.features.Contains({Feature::kKeylessMembership, Feature::kResidualMembershipMark})) {
+      continue;
+    }
+    SCOPED_TRACE(q.sql);
+    const auto parsed = sql::Parse(q.sql);
+    ASSERT_TRUE(parsed.has_value()) << parsed.error().message;
+    std::vector<const sql::SubqueryExpr*> blocks;
+    DeepSubqueries(*parsed, blocks);
+    ASSERT_EQ(blocks.size(), 1U);
+    const auto& set = *blocks.front()->query;
+    ASSERT_EQ(set.where.size(), 1U);
+    if (const auto* gate = std::get_if<sql::IsNullExpr>(&set.where.front())) {
+      EXPECT_TRUE(gate->negated);
+      const auto* column = AsColumn(*gate->operand);
+      ASSERT_NE(column, nullptr);
+      ASSERT_EQ(set.from.size(), 1U);
+      ASSERT_NE(set.from.front().table(), nullptr);
+      EXPECT_NE(column->qualifier, set.from.front().table()->name);
+      saw_gate = true;
+    }
+    for (const auto& where : parsed->where) {
+      ForEachNode(where, [&](const sql::Expr& expr) {
+        saw_case |= std::holds_alternative<sql::CaseExpr>(expr);
+        const auto* unary = std::get_if<sql::UnaryExpr>(&expr);
+        saw_not |= unary != nullptr && unary->op == sql::UnaryOp::kNot;
+      });
+    }
+  }
+  EXPECT_TRUE(saw_gate);
+  EXPECT_TRUE(saw_case);
+  EXPECT_TRUE(saw_not);
 }
 
 // SQ8b's seven block shapes retain SQ8a's keyed correlation and expose their feature tag.
