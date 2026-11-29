@@ -2213,7 +2213,7 @@ TEST(OptimizerTest, Path1KeysANullEqualCorrelationNullEqual) {
 }
 
 // A conjunct that reads both sides and is no key becomes a residual, evaluated over the candidate
-// pairs; the equality still has to be there, since a correlated EXISTS without a key exits 4.
+// pairs. With a hash key, the residual only sees the pairs matched by it.
 TEST(OptimizerTest, Path1MakesANonEqualityAResidual) {
   const LogicalPlan plan = Optimized(PlanOver(Node(DependentJoinNode{
       .kind = JoinKind::kSemi,
@@ -2277,22 +2277,20 @@ TEST(OptimizerTest, Path1MakesAnOuterOnlyConjunctAResidual) {
   }
 }
 
-// Without a key the pass refuses: the hash table and the candidate pairs need one (ADR 0023). A
-// mark is refused in the same words (keyless marks are SQ11's).
-TEST(OptimizerTest, Path1RefusesABlockWithoutAKey) {
-  for (const JoinKind kind : {JoinKind::kSemi, JoinKind::kMark}) {
-    const auto status =
-        Optimize(PlanOver(Node(DependentJoinNode{
-                     .kind = kind,
-                     .left = FourFields(1),
-                     .right = CorrelatedBlock(
-                         {Compare(FieldOf(11, 1), FieldOf(1, 1), CompareOp::kLt)}, 50),
-                     .mark = kind == JoinKind::kMark ? ColumnId{90} : kNoColumnId,
-                     .span = {}})))
-            .status();
-    ASSERT_NE(GetSqlError(status), nullptr) << status.ToString();
-    EXPECT_EQ(GetSqlError(status)->kind(), SqlErrorDetail::Kind::kUnsupported);
-    EXPECT_EQ(status.message(), "a correlated EXISTS without a key is not supported");
+TEST(OptimizerTest, Path1UsesANestedLoopForExistenceWithoutAKey) {
+  for (const JoinKind kind : {JoinKind::kSemi, JoinKind::kAnti, JoinKind::kMark}) {
+    const LogicalPlan plan = Optimized(PlanOver(Node(DependentJoinNode{
+        .kind = kind,
+        .left = FourFields(1),
+        .right = CorrelatedBlock({Compare(FieldOf(11, 1), FieldOf(1, 1), CompareOp::kLt)}, 50),
+        .mark = kind == JoinKind::kMark ? ColumnId{90} : kNoColumnId,
+        .span = {}})));
+    const auto* join = std::get_if<JoinNode>(plan.root.get());
+    ASSERT_NE(join, nullptr) << Explain(plan);
+    EXPECT_EQ(join->kind, kind);
+    EXPECT_TRUE(join->keys.empty());
+    EXPECT_EQ(join->residual.size(), 1U);
+    EXPECT_EQ(PositionMismatch(plan), std::nullopt);
   }
 }
 
@@ -3467,6 +3465,56 @@ TEST(OptimizerTest, KeylessScalarDomainBuildsAKnownEmptyInnerInput) {
     EXPECT_EQ(product->build, rows == 0 ? BuildSide::kLeft : BuildSide::kRight) << Explain(plan);
     EXPECT_EQ(PositionMismatch(plan), std::nullopt) << Explain(plan);
   }
+}
+
+TEST(OptimizerTest, KeylessExistenceLimitsAnOuterOnlyCorrelationToOneSafeBuildRow) {
+  for (const auto& [kind, condition] : {std::pair{JoinKind::kSemi, "EXISTS"},
+                                        {JoinKind::kAnti, "NOT EXISTS"},
+                                        {JoinKind::kMark, "ok.i16 = 0 OR EXISTS"}}) {
+    const LogicalPlan safe = Optimized(std::format(
+        "SELECT i16 FROM ok WHERE {} (SELECT 1 FROM t WHERE ok.i16 % 2 < 1)", condition));
+    const auto* join = JoinUnder(safe);
+    ASSERT_NE(join, nullptr) << Explain(safe);
+    EXPECT_EQ(join->kind, kind);
+    EXPECT_EQ(join->build, BuildSide::kRight);
+    EXPECT_TRUE(join->keys.empty());
+    const auto* limit = std::get_if<LimitNode>(join->right.get());
+    ASSERT_NE(limit, nullptr) << Explain(safe);
+    EXPECT_EQ(limit->limit, 1);
+  }
+
+  const LogicalPlan checked = Optimized(
+      "SELECT i16 FROM t WHERE EXISTS (SELECT 1 FROM u WHERE t.i16 > 0 "
+      "AND CAST(u.i64 AS SMALLINT) <> 50000)");
+  const auto* full = JoinUnder(checked);
+  ASSERT_NE(full, nullptr) << Explain(checked);
+  EXPECT_FALSE(std::holds_alternative<LimitNode>(*full->right)) << Explain(checked);
+}
+
+TEST(OptimizerTest, KeylessExistenceNeedsNoSafeBuildForAProvenEmptyOuterInput) {
+  for (const JoinKind kind : {JoinKind::kSemi, JoinKind::kAnti, JoinKind::kMark}) {
+    const LogicalPlan plan = Optimized(PlanOver(Node(DependentJoinNode{
+        .kind = kind,
+        .left = FourFieldsRows(1, 0),
+        .right = CorrelatedBlock({Compare(FieldOf(11, 1), FieldOf(1, 1), CompareOp::kLt)}, 50),
+        .mark = kind == JoinKind::kMark ? ColumnId{90} : kNoColumnId,
+        .span = {}})));
+    const auto* join = std::get_if<JoinNode>(plan.root.get());
+    ASSERT_NE(join, nullptr) << Explain(plan);
+    const auto* limit = std::get_if<LimitNode>(join->right.get());
+    ASSERT_NE(limit, nullptr) << Explain(plan);
+    EXPECT_EQ(limit->limit, 0);
+  }
+
+  const LogicalPlan plan = Optimized(
+      "SELECT o.i16 FROM (SELECT i16 FROM t LIMIT 0) o WHERE "
+      "o.i16 = 0 OR EXISTS (SELECT 1 FROM u WHERE u.i16 < o.i16)");
+  const auto* mark = JoinUnder(plan);
+  ASSERT_NE(mark, nullptr) << Explain(plan);
+  EXPECT_EQ(mark->kind, JoinKind::kMark);
+  const auto* limit = std::get_if<LimitNode>(mark->right.get());
+  ASSERT_NE(limit, nullptr) << Explain(plan);
+  EXPECT_EQ(limit->limit, 0);
 }
 
 // A plan with no dependent join is unaffected: the pass is an identity and the other rules run.

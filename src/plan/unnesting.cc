@@ -21,6 +21,7 @@
 #include "antb1/common/narrow.h"
 #include "antb1/plan/branch_truth.h"
 #include "antb1/plan/logical_plan.h"
+#include "antb1/plan/optimizer.h"
 #include "antb1/plan/sql_status.h"
 
 #include "arithmetic_rewrite.h"
@@ -1269,6 +1270,7 @@ bool SafeBeforeMembership(const Expr& expr) {
 const LogicalNode* FirstUnsafeInnerNode(const LogicalNodePtr& input, bool guarded = false,
                                         const std::set<const LogicalNode*>& existing_inputs = {},
                                         const Expr* deferred_match = nullptr);
+bool ReadsEmptyScan(const LogicalNodePtr& input, bool recognize_zero_limit = false);
 
 // Preserve inner maps, with Projects as maps so correlation columns remain available. An
 // item that needs the outer row runs in the final residual, after correlation. Only the selected
@@ -1497,11 +1499,28 @@ arrow::Result<Rewritten> LiftJoin(const Correlation& correlation, const Spine& s
     ARROW_ASSIGN_OR_RAISE(auto mapped, MembershipMaps(correlation, spine, item, false));
     right = std::move(mapped.right);
   }
-  if (keys.empty() && !Traits(join.kind).single_match &&
-      (!join.membership.has_value() || join.kind != JoinKind::kSemi || deferred_item != nullptr)) {
-    // ADR 0023: as a LEFT JOIN without one does in ADR 0022, since the hash table and the
-    // candidate pairs need a key (ADR 0040's decision 3).
+  if (keys.empty() && join.membership.has_value() &&
+      (join.kind != JoinKind::kSemi || deferred_item != nullptr)) {
+    // SQ11's existence joins can use residuals alone. Membership still needs a key where the
+    // selected item is deferred or the join has to track NULLs per binding.
     return correlation.Refuse("without a key");
+  }
+  bool limited_existence_build = false;
+  if (keys.empty() && !join.membership.has_value() &&
+      (join.kind == JoinKind::kSemi || join.kind == JoinKind::kAnti ||
+       join.kind == JoinKind::kMark)) {
+    const bool empty_outer = ReadsEmptyScan(left, /*recognize_zero_limit=*/true) &&
+                             FirstUnsafeInnerNode(left, /*guarded=*/true) == nullptr;
+    const bool outer_only = std::ranges::all_of(residual, [&](const ExprPtr& predicate) {
+      return !SidesOf(*predicate, correlation.outer).inner && IsDeterministic(predicate);
+    });
+    if ((empty_outer || outer_only) && FirstUnsafeInnerNode(right, /*guarded=*/true) == nullptr) {
+      // An empty outer input needs no pairs. Otherwise one inner row proves nonemptiness for
+      // every binding whose predicates read only the outer input. Keep potentially failing builds.
+      right = Make(
+          LimitNode{.input = std::move(right), .limit = empty_outer ? 0 : 1, .span = join.span});
+      limited_existence_build = true;
+    }
   }
 
   if (!outer_keys.empty()) {
@@ -1534,8 +1553,9 @@ arrow::Result<Rewritten> LiftJoin(const Correlation& correlation, const Spine& s
   // EXISTS over a large relation has, where ADR 0022's rule built the whole of that relation to
   // probe it with far fewer rows.
   const std::optional<int64_t> left_rows = EstimateRows(*left);
+  // EstimateRows looks through LIMIT. The witness build's proven bound is at most one row.
   const BuildSide build =
-      Traits(join.kind).may_build_left
+      Traits(join.kind).may_build_left && !limited_existence_build
           ? ChooseBuildSide(left_rows, EstimateRows(*right), correlation.build_side_ratio)
           : BuildSide::kRight;
   Rewritten rewritten = MembershipNode(
@@ -2176,14 +2196,17 @@ arrow::Result<LogicalNodePtr> RestrictBindingInput(const Correlation& correlatio
 
 // These unary operators cannot emit a row from an empty scan. Join estimates are
 // deliberately excluded: zero estimated rows is not a proof that a LEFT join may drop rows.
-bool ReadsEmptyScan(const LogicalNodePtr& input) {
+bool ReadsEmptyScan(const LogicalNodePtr& input, bool recognize_zero_limit) {
   if (const auto* scan = std::get_if<ScanNode>(input.get())) {
     return scan->table->exact_row_count() == 0;
   }
+  if (const auto* limit = std::get_if<LimitNode>(input.get())) {
+    return (recognize_zero_limit && limit->limit == 0) ||
+           ReadsEmptyScan(limit->input, recognize_zero_limit);
+  }
   if (std::holds_alternative<ProjectNode>(*input) || std::holds_alternative<ComputeNode>(*input) ||
-      std::holds_alternative<FilterNode>(*input) || std::holds_alternative<LimitNode>(*input) ||
-      std::holds_alternative<SortNode>(*input)) {
-    return ReadsEmptyScan(InputsOf(*input).front());
+      std::holds_alternative<FilterNode>(*input) || std::holds_alternative<SortNode>(*input)) {
+    return ReadsEmptyScan(InputsOf(*input).front(), recognize_zero_limit);
   }
   return false;
 }

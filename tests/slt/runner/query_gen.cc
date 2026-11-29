@@ -3143,8 +3143,8 @@ class Builder {
   }
 
   // `[NOT] EXISTS (SELECT * FROM inner WHERE inner.k = outer.k [AND inner.x <op> outer.x])`, ADR
-  // 0023's Path 1: a plain block, at least one key, and an optional non-equality residual. The
-  // select list is `*`, which U2 checks but does not expand, and records no shape feature.
+  // 0023's Path 1: a plain block with a key and optional residual, or a bounded keyless variant.
+  // The select list is `*`, which U2 checks but does not expand, and records no shape feature.
   void CorrelatedExists(const CorrelatedCandidate& c, bool plain_outer_scan) {
     const bool membership = allowed_.Has(Feature::kCorrelatedIn) && corr_rng_.Percent(25);
     used_.Add(membership ? Feature::kCorrelatedIn : Feature::kCorrelatedExists);
@@ -3166,6 +3166,12 @@ class Builder {
     const bool negated = corr_rng_.Percent(kNotExistsPercent);
     Rng item_rng = corr_rng_;
     const auto item_bucket = item_rng.Next() % 100U;
+    // For a single outer input, the base row counts bound every pair the join can consider.
+    const bool keyless = !membership && allowed_.Has(Feature::kKeylessExists) &&
+                         allowed_.Has(Feature::kCompareColumns) && item_bucket >= 75 &&
+                         from_->bindings.size() == 1 &&
+                         SaturatingProduct(c.outer->table->rows, c.inner->rows) <= kMaxJoinRows &&
+                         !item_rng.Percent(50);
     // Use the unjoined half of the derived projection draw. This keeps both the two-input and
     // nested-key draws available to the other variants.
     const bool grouped_item = membership && allowed_.Has(Feature::kGroupedMembershipItem) &&
@@ -3182,7 +3188,7 @@ class Builder {
     // Use the upper quarter of the same draw that reserves the lower quarter for mixed items.
     // Copy the stream so disabling either projection form preserves the ordinary query.
     Rng derived_rng = corr_rng_;
-    if (!grouped_item && allowed_.Has(Feature::kDerivedCorrelation) &&
+    if (!grouped_item && !keyless && allowed_.Has(Feature::kDerivedCorrelation) &&
         allowed_.Has(Feature::kDerivedTable) && !derived_rng.Percent(75)) {
       used_.Add(Feature::kDerivedCorrelation);
       used_.Add(Feature::kDerivedTable);
@@ -3253,6 +3259,23 @@ class Builder {
     used_.Add(Feature::kTableName);
     tokens_.push_back({.kind = Token::Kind::kIdentifier, .text = c.inner->name});
     Keyword("WHERE");
+    if (keyless) {
+      used_.Add(Feature::kKeylessExists);
+      const Literal bound = MakeLiteral(item_rng, *c.outer_key);
+      if (item_rng.Percent(50) && allowed_.Contains(bound.features)) {
+        OuterColumn(c);
+        Symbol("<");
+        Emit(bound.tokens);
+        used_.Add(bound.features);
+      } else {
+        InnerColumn(c, *c.inner_key);
+        used_.Add(Feature::kCompareColumns);
+        Symbol("<");
+        OuterColumn(c);
+      }
+      Symbol(")");
+      return;
+    }
     InnerColumn(c, *c.inner_key);
     const bool ordinary_key = CorrelatedKeyComparison();
     OuterColumn(c);

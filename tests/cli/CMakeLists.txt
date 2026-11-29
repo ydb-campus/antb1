@@ -913,7 +913,7 @@ antb1_add_cli_golden(
     --table
     "riders=${_f}/star/riders.parquet"
 )
-# A nested EXISTS without a key is refused at its own span, not at the outer one's.
+# A nested grouped EXISTS whose binding has no representative is refused at its own span.
 antb1_add_cli_golden(
   unsupported_unnest_nested_refusal
   EXIT_CODE 4
@@ -923,7 +923,7 @@ antb1_add_cli_golden(
     --threads
     1
     -c
-    "SELECT zn_id FROM zones z WHERE EXISTS (SELECT 1 FROM cities c WHERE c.ct_id = z.zn_city AND EXISTS (SELECT 1 FROM riders r WHERE r.rd_city < c.ct_id)) ORDER BY zn_id"
+    "SELECT zn_id FROM zones z WHERE EXISTS (SELECT 1 FROM cities c WHERE c.ct_id = z.zn_city AND EXISTS (SELECT 1 FROM riders r WHERE r.rd_city < c.ct_id GROUP BY r.rd_city)) ORDER BY zn_id"
     --table
     "zones=${_f}/star/zones.parquet"
     --table
@@ -941,7 +941,7 @@ antb1_add_cli_golden(
     --threads
     1
     -c
-    "SELECT zn_id FROM zones z WHERE EXISTS (SELECT 1 FROM cities c WHERE c.ct_id < z.zn_city AND EXISTS (SELECT 1 FROM riders r WHERE r.rd_city < c.ct_id)) ORDER BY zn_id"
+    "SELECT zn_id FROM zones z WHERE EXISTS (SELECT 1 FROM cities c WHERE c.ct_id < z.zn_city AND EXISTS (SELECT 1 FROM riders r WHERE r.rd_city < c.ct_id GROUP BY r.rd_city) GROUP BY c.ct_id) ORDER BY zn_id"
     --table
     "zones=${_f}/star/zones.parquet"
     --table

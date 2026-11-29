@@ -12,9 +12,7 @@
 #include <span>
 #include <string_view>
 #include <tuple>
-#include <type_traits>
 #include <utility>
-#include <variant>
 #include <vector>
 
 #include <arrow/api.h>
@@ -33,6 +31,7 @@
 #include "antb1/exec/operator.h"
 #include "antb1/exec/profile.h"
 #include "antb1/plan/logical_plan.h"
+#include "antb1/plan/optimizer.h"
 #include "antb1/plan/shared_sub_plans.h"
 
 #include "gather.h"
@@ -195,60 +194,6 @@ bool KeyEqualityIsBytewise(plan::LogicalType type) {
       return false;
   }
   return false;
-}
-
-bool IsDeterministic(plan::Function function) {
-  switch (function) {  // no default: a function added later (random(), now()) is decided here
-    case plan::Function::kStrlen:
-    case plan::Function::kRegexpReplace:
-    case plan::Function::kEpochMs:
-    case plan::Function::kExtract:
-    case plan::Function::kDateTrunc:
-    case plan::Function::kSubstring:
-    case plan::Function::kRound:
-    case plan::Function::kAbs:
-    case plan::Function::kUpper:
-    case plan::Function::kLower:
-    case plan::Function::kConcat:
-      return true;
-  }
-  return false;
-}
-
-// Whether `expr` gives the same value, or the same error, on rows that hold the same values in the
-// columns it reads. Every kind is listed, as in shared_sub_plans.cc's ExprKey, so that a new kind
-// does not compile until it is decided.
-bool IsDeterministic(const plan::ExprPtr& expr) {
-  if (expr == nullptr) {
-    return true;  // a CASE without ELSE, or THEN NULL
-  }
-  const auto all = [](const std::vector<plan::ExprPtr>& list) {
-    return std::ranges::all_of(list, [](const plan::ExprPtr& e) { return IsDeterministic(e); });
-  };
-  return std::visit(
-      [&](const auto& e) -> bool {
-        using T = std::decay_t<decltype(e)>;
-        if constexpr (std::is_same_v<T, plan::ColumnExpr> ||
-                      std::is_same_v<T, plan::ConstantExpr>) {
-          return true;
-        } else if constexpr (std::is_same_v<T, plan::ArithExpr>) {
-          return IsDeterministic(e.left) && IsDeterministic(e.right);
-        } else if constexpr (std::is_same_v<T, plan::NegateExpr> ||
-                             std::is_same_v<T, plan::CastExpr>) {
-          return IsDeterministic(e.operand);
-        } else if constexpr (std::is_same_v<T, plan::FunctionExpr>) {
-          return IsDeterministic(e.function) && all(e.args);
-        } else if constexpr (std::is_same_v<T, plan::PredicateExpr>) {
-          return all(e.operands);
-        } else if constexpr (std::is_same_v<T, plan::BoolExpr>) {
-          return all(e.args);
-        } else if constexpr (std::is_same_v<T, plan::CaseExpr>) {
-          return all(e.whens) && all(e.thens) && IsDeterministic(e.otherwise);
-        } else {
-          static_assert(false, "an expression kind not known to be deterministic");
-        }
-      },
-      expr->node);
 }
 
 }  // namespace
@@ -1047,7 +992,13 @@ HashJoinOperator::HashJoinOperator(std::unique_ptr<Operator> probe,
         std::ranges::all_of(pair_build_, is_key) &&
         std::ranges::all_of(
             keys, [](const plan::BoundColumn& key) { return KeyEqualityIsBytewise(key.type); }) &&
-        std::ranges::all_of(residual_, [](const plan::ExprPtr& e) { return IsDeterministic(e); });
+        std::ranges::all_of(residual_,
+                            [](const plan::ExprPtr& e) { return plan::IsDeterministic(e); });
+    may_stop_at_match_ =
+        !emits_build_ && keys.empty() && !candidates_alike_ &&
+        std::ranges::all_of(residual_, [](const plan::ExprPtr& expr) {
+          return plan::IsDeterministic(expr) && plan::CanEvaluateOnUnmatchedRow(*expr, nullptr);
+        });
   }
 }
 
@@ -1657,18 +1608,28 @@ arrow::Result<int64_t> HashJoinOperator::KeepPassingOrPadded(int64_t count, int6
   return kept;
 }
 
-arrow::Result<int64_t> HashJoinOperator::NextSlots() {
+arrow::Result<int64_t> HashJoinOperator::NextSlots(std::span<const std::uint8_t> already_matched,
+                                                   bool first_only) {
   const int64_t length = batch_.data->num_rows();
   // A keyless scalar needs at most two passing pairs to report a cardinality error.
   // Test short vectorized windows before allocating space for further candidates.
-  constexpr int64_t kScalarCandidateRows = 2048;
-  const int64_t max_slots = plan::Traits(kind_).single_match && probe_keys_.empty()
-                                ? kScalarCandidateRows
-                                : std::numeric_limits<std::uint32_t>::max();
-  const int64_t limit = std::min(batch_size_, max_slots);
+  constexpr int64_t kKeylessCandidateRows = 2048;
+  const plan::JoinKindTraits traits = plan::Traits(kind_);
+  int64_t limit = std::min<int64_t>(batch_size_, std::numeric_limits<std::uint32_t>::max());
+  if (probe_keys_.empty() && (traits.single_match || traits.filters_left || traits.appends_mark)) {
+    limit = std::min(limit, kKeylessCandidateRows);
+    const auto budget = ctx_.budget == nullptr ? std::nullopt : ctx_.budget->limit();
+    if (!traits.single_match && budget.has_value()) {
+      // Leave room for the persistent build and the other workers. This estimates temporary
+      // slot, gather and residual storage, with extra room for each gathered column.
+      constexpr int64_t kBytesPerField = 64;
+      const int64_t bytes_per_pair = kBytesPerField * (int64_t{pair_schema_->num_fields()} + 1);
+      const int64_t slots = *budget / ctx_.threads / bytes_per_pair;
+      limit = std::min(limit, std::max<int64_t>(1, slots));
+    }
+  }
   // A probe row without a match is padded where the kind pads the probe's side: the left input's
   // rows (`pads_right`) for a right build, the right input's (`pads_left`) for a left one.
-  const plan::JoinKindTraits traits = plan::Traits(kind_);
   const bool pads = build_side_ == plan::BuildSide::kRight ? traits.pads_right : traits.pads_left;
   // Calls emit(probe row, candidate (kPadded: none), slot, whether it is the row's last candidate)
   // for the slots from (row_, taken_) on, at most `limit` of them; the position after the last.
@@ -1677,10 +1638,16 @@ arrow::Result<int64_t> HashJoinOperator::NextSlots() {
     std::uint32_t taken = taken_;
     int64_t count = 0;
     while (row < length && count < limit) {
+      if (!already_matched.empty() && already_matched[static_cast<std::size_t>(row)] != 0) {
+        ++row;
+        taken = 0;
+        continue;
+      }
       const JoinMatches& m = matches_[static_cast<std::size_t>(row)];
       // An alike row takes one slot, its first candidate, which stands for the others.
-      const std::uint32_t candidates =
-          candidates_alike_ ? std::min(m.end - m.begin, std::uint32_t{1}) : m.end - m.begin;
+      const std::uint32_t candidates = (first_only || candidates_alike_)
+                                           ? std::min(m.end - m.begin, std::uint32_t{1})
+                                           : m.end - m.begin;
       if (candidates == 0) {
         if (pads && Selected(row)) {
           emit(row, kPadded, count, true);
@@ -1827,16 +1794,32 @@ arrow::Result<std::shared_ptr<arrow::RecordBatch>> HashJoinOperator::PairBatch(i
 arrow::Status HashJoinOperator::EvaluatePairs() {
   ARROW_RETURN_NOT_OK(Fit(passed_, static_cast<std::size_t>(batch_.data->num_rows()), memory_));
   std::ranges::fill(passed_, std::uint8_t{0});
-  while (true) {
-    ARROW_ASSIGN_OR_RAISE(const int64_t count, NextSlots());
-    if (count == 0) {
-      break;
+  const std::span<const std::uint8_t> already_matched =
+      may_stop_at_match_ ? std::span<const std::uint8_t>(passed_) : std::span<const std::uint8_t>{};
+  const auto evaluate = [&](bool first_only) -> arrow::Status {
+    while (true) {
+      ARROW_ASSIGN_OR_RAISE(const int64_t count, NextSlots(already_matched, first_only));
+      if (count == 0) {
+        return arrow::Status::OK();
+      }
+      ARROW_ASSIGN_OR_RAISE(const int64_t passing, PassingSlots(count));
+      for (int64_t i = 0; i < passing; ++i) {
+        passed_[probe_rows_[pair_slots_[static_cast<std::size_t>(i)]]] = 1;
+      }
+      if (first_only) {
+        // Each slot visited one probe row's first candidate. Leave only its untested range.
+        for (const std::uint32_t row :
+             std::span(probe_rows_).first(static_cast<std::size_t>(count))) {
+          ++matches_[row].begin;
+        }
+      }
     }
-    ARROW_ASSIGN_OR_RAISE(const int64_t passing, PassingSlots(count));
-    for (int64_t i = 0; i < passing; ++i) {
-      passed_[probe_rows_[pair_slots_[static_cast<std::size_t>(i)]]] = 1;
-    }
+  };
+  if (may_stop_at_match_) {
+    ARROW_RETURN_NOT_OK(evaluate(/*first_only=*/true));
+    row_ = 0;
   }
+  ARROW_RETURN_NOT_OK(evaluate(/*first_only=*/false));
   evaluated_ = true;
   return arrow::Status::OK();
 }

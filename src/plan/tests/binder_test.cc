@@ -9438,7 +9438,7 @@ TEST(BinderTest, TheGroupBySpeculationReadsAKeysMark) {
 
 // What SQ8b leaves refused, each in its words: a mark in
 // HAVING or over the block's aggregates (SQ13),
-// inside a padded unit's ON, keyless (SQ11, the unnesting's refusal), in a LEFT JOIN's ON and as a
+// inside a padded unit's ON, in a LEFT JOIN's ON and as a
 // BOOLEAN value (decision 3).
 INSTANTIATE_TEST_SUITE_P(
     CorrelatedExistsMarks, BindErrorTest,
@@ -9450,19 +9450,19 @@ INSTANTIATE_TEST_SUITE_P(
                   "WHERE u.i64 = t.i64) OR ok.i16 > 0)",
                   kUnsupported, "EXISTS", "EXISTS (subqueries) is not supported here"}));
 
-// A keyless mark is the unnesting's refusal, in an EXISTS's words, as a top-level one's is: the
-// binder answers it, and Optimize refuses it at the EXISTS (SQ11).
-TEST(BinderTest, AKeylessMarkIsTheUnnestingsRefusal) {
+TEST(BinderTest, AKeylessExistsMarkKeepsItsPredicate) {
   const Catalog catalog = MakeCatalog();
   constexpr std::string_view kSql =
       "SELECT i16 FROM t WHERE i32 = 1 OR EXISTS (SELECT 1 FROM u WHERE u.i64 < t.i64)";
   auto plan = BindSql(kSql, catalog);
   ASSERT_TRUE(plan.ok()) << plan.status().ToString();
   const auto optimized = Optimize(*plan);
-  ASSERT_FALSE(optimized.ok()) << Explain(*optimized);
-  ASSERT_NE(GetSqlError(optimized.status()), nullptr) << optimized.status().ToString();
-  EXPECT_EQ(SpanText(kSql, optimized.status()), "EXISTS") << optimized.status().ToString();
-  EXPECT_EQ(optimized.status().message(), "a correlated EXISTS without a key is not supported");
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+  const JoinNode* join = testing::FirstJoin(*optimized);
+  ASSERT_NE(join, nullptr) << Explain(*optimized);
+  EXPECT_EQ(join->kind, JoinKind::kMark);
+  EXPECT_TRUE(join->keys.empty());
+  EXPECT_EQ(join->residual.size(), 1U);
 }
 
 TEST(BinderTest, CorrelatedExistsBlocksBindAndUnnest) {

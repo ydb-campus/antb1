@@ -217,11 +217,17 @@ TEST(UnnestingTest, ALiftedMarkKeepsItsIdKeysAndResiduals) {
   EXPECT_EQ(outputs.back(), mark);
 }
 
-// A dependent mark is refused where a semi join is, in an EXISTS's words: without a key.
-TEST(UnnestingTest, AMarkWithoutAKeyIsRefusedAsAnExists) {
-  EXPECT_EQ(
-      RefusalOf("SELECT i16 FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.i32 > t.i32)", AsMark),
-      "a correlated EXISTS without a key is not supported");
+TEST(UnnestingTest, AMarkWithoutAKeyUsesItsResidual) {
+  const auto plan = BindSql("SELECT i16 FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.i32 > t.i32)",
+                            MakeCatalog());
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  const auto out = Unnest(AsMark(plan->root), kBuildSideRatio);
+  ASSERT_TRUE(out.ok()) << out.status();
+  const auto& join = std::get<JoinNode>(*std::get<ProjectNode>(**out).input);
+  EXPECT_EQ(join.kind, JoinKind::kMark);
+  EXPECT_TRUE(join.keys.empty());
+  EXPECT_EQ(join.residual.size(), 1U);
+  EXPECT_NE(join.mark, kNoColumnId);
 }
 
 // A dependent join whose mark disagrees with its kind is a binder bug, which the pass reports as an

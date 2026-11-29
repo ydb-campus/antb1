@@ -1770,15 +1770,14 @@ TEST_F(HashJoinTest, MisuseIsInvalid) {
                                        BuildSide::kLeft, {}, true)
                     .ok());
   }
-  // A keyless build: a one-row join's, or a nested loop's (inner, left, full: ADR 0040), but never
-  // a semi, anti, null-aware anti or mark join's.
+  // A keyless build belongs to a one-row or nested-loop join. Null-aware joins still need a key.
   for (const plan::JoinKind kind :
-       {plan::JoinKind::kSemi, plan::JoinKind::kAnti, plan::JoinKind::kNullAwareAnti,
-        plan::JoinKind::kNullAwareMark, plan::JoinKind::kMark}) {
+       {plan::JoinKind::kNullAwareAnti, plan::JoinKind::kNullAwareMark}) {
     EXPECT_TRUE(make(probe(), build_of(kind, keyless), {}, {}).IsInvalid());
   }
   for (const plan::JoinKind kind :
-       {plan::JoinKind::kInner, plan::JoinKind::kLeft, plan::JoinKind::kFull}) {
+       {plan::JoinKind::kInner, plan::JoinKind::kLeft, plan::JoinKind::kFull, plan::JoinKind::kSemi,
+        plan::JoinKind::kAnti, plan::JoinKind::kMark}) {
     EXPECT_TRUE(make(probe(), build_of(kind, keyless), {}, {}).ok()) << plan::ToString(kind);
     EXPECT_TRUE(make(probe(), build_of(kind, keyless), {}, {residual}).ok());
     EXPECT_TRUE(make(probe(), build_of(kind, keyless), {0}, {}).IsInvalid()) << "a probe key";
@@ -5996,9 +5995,12 @@ TEST_F(HashJoinTest, EveryKindDoesWhatItsTraitsSay) {
           if (empty_build && plan::EmptyBuildEmptiesJoin(kind)) {
             EXPECT_EQ(rows.size(), 0U) << "EmptyBuildEmptiesJoin";
           }
-          if (keyless && traits.nested_loop) {  // every pair is a match: a cross product, padded
+          if (keyless && traits.nested_loop && traits.outputs_right) {
             const auto pairs = static_cast<std::size_t>(build_rows) * pids.size();
             EXPECT_EQ(rows.size(), build_rows == 0 && traits.pads_right ? pids.size() : pairs);
+          } else if (keyless && traits.filters_left) {
+            const bool keeps = traits.drops_unmatched_left == (build_rows > 0);
+            EXPECT_EQ(rows.size(), keeps ? pids.size() : 0U);
           }
         }
       }
@@ -6350,6 +6352,39 @@ int64_t PairsIn(const ProfileNode& node) {
   return found;
 }
 
+TEST_F(HashJoinPlanTest, KeylessExistenceTestsAWitnessBeforeExpandingCandidateWindows) {
+  const auto probe = MixedTable("p", 1, 256, [](int64_t) { return 10'000; });
+  const auto build = MixedTable("b", 1, 256, [](int64_t i) { return i; });
+  const auto outer = ColumnAt(0, LogicalType::kBigInt);
+  const auto inner = ColumnAt(5, LogicalType::kBigInt);
+  for (const auto kind : {plan::JoinKind::kSemi, plan::JoinKind::kAnti, plan::JoinKind::kMark}) {
+    SCOPED_TRACE(plan::ToString(kind));
+    MemoryBudget budget(1024 * 1024);
+    const auto run = [&](const plan::ExprPtr& predicate, ProfileNode* profile) {
+      const auto join = JoinOf(kind, ScanOf(probe, "p"), ScanOf(build, "b"), {}, {}, {predicate});
+      return RunPlan(PlanOf(join, kind == plan::JoinKind::kMark ? 4U : 3U),
+                     ContextOf(nullptr, 65'536, &budget), profile);
+    };
+    for (const bool has_match : {false, true}) {
+      ProfileNode profile;
+      const auto op = has_match ? plan::CompareOp::kLt : plan::CompareOp::kGt;
+      const auto result = run(Comparison(op, inner, outer), &profile);
+      ASSERT_TRUE(result.ok()) << result.status();
+      const bool keeps =
+          kind == plan::JoinKind::kMark || (kind == plan::JoinKind::kSemi) == has_match;
+      EXPECT_EQ((*result)->num_rows(), keeps ? 256 : 0);
+      EXPECT_EQ(PairsIn(profile), has_match ? 256 : 256 * 256);
+    }
+    // The first pair matches, but a later checked multiplication must still fail.
+    const auto checked =
+        run(Comparison(plan::CompareOp::kLt,
+                       Times(inner, ConstantOf(std::numeric_limits<int64_t>::max())), outer),
+            nullptr);
+    EXPECT_FALSE(checked.ok());
+    EXPECT_NE(checked.status().message().find("Overflow in multiplication"), std::string::npos);
+  }
+}
+
 // A join without keys is a nested loop (ADR 0040): every build row is a candidate of every probe
 // row, and the residuals alone decide which pairs match. Inner (building on either input), left
 // and full joins over builds of no row, one row and fifteen, with no condition (a cross product),
@@ -6411,6 +6446,7 @@ TEST_F(HashJoinPlanTest, NestedLoopsMatchTheReference) {
         std::string label;
         plan::LogicalNodePtr root;
         Rows expected;
+        std::size_t width = 6;
       };
       std::vector<Case> cases;
       cases.push_back(Case{.label = "inner",
@@ -6439,8 +6475,26 @@ TEST_F(HashJoinPlanTest, NestedLoopsMatchTheReference) {
                            .root = JoinOf(plan::JoinKind::kFull, ScanOf(probe_table, "p"),
                                           ScanOf(build_table, "b"), {}, {}, residual_of(0, 3)),
                            .expected = ReferenceFull(probe_rows, build_rows, {}, {}, 3, 3, holds)});
+      for (const auto kind :
+           {plan::JoinKind::kSemi, plan::JoinKind::kAnti, plan::JoinKind::kMark}) {
+        const auto expected = ReferenceOf(kind, probe_rows, build_rows, {}, {}, 3, holds);
+        for (const auto side : {BuildSide::kRight, BuildSide::kLeft}) {
+          if (side == BuildSide::kLeft && !plan::Traits(kind).may_build_left) {
+            continue;
+          }
+          cases.push_back(Case{.label = std::format("{} building on its {}", plan::ToString(kind),
+                                                    plan::ToString(side)),
+                               .root = Node(plan::JoinNode{.kind = kind,
+                                                           .left = ScanOf(probe_table, "p"),
+                                                           .right = ScanOf(build_table, "b"),
+                                                           .residual = residual_of(0, 3),
+                                                           .build = side}),
+                               .expected = expected,
+                               .width = plan::Traits(kind).appends_mark ? 4U : 3U});
+        }
+      }
       for (const Case& c : cases) {
-        const auto plan = PlanOf(c.root, 6);
+        const auto plan = PlanOf(c.root, c.width);
         const Rows expected = sorted(c.expected);
         if (conditions == 0 && rows > 0 && c.label == "inner") {
           EXPECT_EQ(expected.size(), probe_rows.size() * build_rows.size()) << "a cross product";

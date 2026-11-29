@@ -31,6 +31,7 @@
 #include "antb1/plan/catalog.h"
 #include "antb1/plan/literal.h"
 #include "antb1/plan/logical_plan.h"
+#include "antb1/plan/optimizer.h"
 #include "antb1/plan/sql_status.h"
 #include "antb1/plan/type_fold.h"
 #include "antb1/plan/types.h"

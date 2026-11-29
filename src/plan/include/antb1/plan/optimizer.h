@@ -7,6 +7,12 @@
 
 namespace antb1::plan {
 
+// Whether the same input column values always give the same result or error.
+bool IsDeterministic(const ExprPtr& expr);
+
+// Whether an expression can run on an unmatched row without raising a value error.
+bool CanEvaluateOnUnmatchedRow(const Expr& expr, const LogicalNodePtr& input);
+
 // Moving a grouped filter can change which qualifying rows share one join-output batch.
 class GroupFilterContext {
  public:

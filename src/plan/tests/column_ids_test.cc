@@ -582,14 +582,14 @@ TEST(ColumnIdsTest, PositionMismatchNamesBrokenJoins) {
   EXPECT_EQ(PositionMismatch(Plan(Node(types))),
             "Join: key #2 = #5 has two types, BIGINT and INTEGER");
 
-  // An inner, left, full or single join may probe without keys.
+  // An ordinary existence join may probe without keys, as a single or a cross join can.
   JoinNode keyless = Join(JoinKind::kInner);
   keyless.keys.clear();
   EXPECT_EQ(PositionMismatch(Plan(Node(keyless))), std::nullopt);
   keyless.kind = JoinKind::kSingle;
   EXPECT_EQ(PositionMismatch(Plan(Node(keyless))), std::nullopt);
   keyless.kind = JoinKind::kSemi;
-  EXPECT_EQ(PositionMismatch(Plan(Node(keyless))), "Join: SEMI join without keys");
+  EXPECT_EQ(PositionMismatch(Plan(Node(keyless))), std::nullopt);
   keyless.kind = JoinKind::kNullAwareAnti;
   EXPECT_EQ(PositionMismatch(Plan(Node(keyless))), "Join: NULL-AWARE ANTI join without keys");
   EXPECT_EQ(PositionMismatch(Plan(Node(Join(JoinKind::kOneRow)))),
@@ -917,9 +917,10 @@ TEST(ColumnIdsDeathTest, BrokenPlansAbort) {
   // Optimize is [[nodiscard]] since ADR 0023's unnesting pass; the abort is what is under test.
   EXPECT_DEATH(static_cast<void>(Optimize(FilterPlan(Column(ColumnId{99}, 0)))),
                "Filter: column #99 is not in its input");
-  JoinNode keyless = Join(JoinKind::kSemi);
+  JoinNode keyless = Join(JoinKind::kNullAwareAnti);
   keyless.keys.clear();
-  EXPECT_DEATH(static_cast<void>(Optimize(Plan(Node(keyless)))), "Join: SEMI join without keys");
+  EXPECT_DEATH(static_cast<void>(Optimize(Plan(Node(keyless)))),
+               "Join: NULL-AWARE ANTI join without keys");
 }
 
 }  // namespace

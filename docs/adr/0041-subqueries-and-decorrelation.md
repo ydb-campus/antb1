@@ -1288,14 +1288,19 @@ aggregates in clauses that permit them remain SQ13 work. The #443 comparison aga
 identical logical and physical plans for all 4,832 previously plannable queries. The six pending SQ10 records
 now plan, and the workload ratchet stays at 99.
 
-**Next is SQ11.** Amend ADR 0040's decision 3 for correlated subqueries whose correlation has no usable equality
-key. Start with EXISTS and NOT EXISTS as conjuncts and as marks, using the keyless records in
-`tests/slt/cases/subqueries/exists_marks.slt` and adding empty-input and NULL-predicate cases. Then cover IN and
-NOT IN conjuncts. Membership must apply the correlation predicate before checking for an equal item or a NULL
-item, and an empty correlated set must keep even a NULL probe under NOT IN. Check the keyless candidate work and
-peak memory as distinct outer bindings and inner rows grow. SQ12 owns correlated membership under OR, NOT and
-CASE. After SQ12 and SQ13, the remaining order is SQ15, SQ16, SQ14 and SQ17, subject to the dependencies above.
-The plan comparison and benchmark rule applies to each slice.
+**SQ11's existence slice** amends ADR 0040's decision 3. Plain correlated EXISTS and NOT EXISTS with no usable
+equality now use nested-loop semi, anti or two-valued mark joins. The SQL logic tests cover empty builds and NULL
+predicates. With no matching pairs, increasing from 16 outer rows and 64 inner rows to 1,024 rows on each side
+increased residual work from 1,024 to 1,048,576 pairs and tracked peak memory from about 78 KB to 143 KB.
+An outer-only correlation over a safe inner input needs only one witness row. See the
+[synthetic profiling commands](../benchmarks.md#keyless-correlated-existence).
+
+**Next is SQ11's membership slice.** Cover IN and NOT IN conjuncts without a usable correlation key. Membership
+must apply the correlation predicate before checking for an equal item or a NULL item, and an empty correlated set
+must keep even a NULL probe under NOT IN. Check candidate work and peak memory as distinct outer bindings and inner
+rows grow. SQ12 owns correlated membership under OR, NOT and CASE. After SQ12 and SQ13, the remaining order is
+SQ15, SQ16, SQ14 and SQ17, subject to the dependencies above. The plan comparison and benchmark rule applies to each
+slice.
 
 ## Consequences
 

@@ -1776,8 +1776,8 @@ TEST_F(PhysicalPlannerTest, EveryJoinKindRunsEverywhere) {
 // What a correct plan never holds is Invalid, never unsupported: a join without its inputs or
 // keys, a key of two types, a DOUBLE or BOOLEAN key, a key outside its input on either side, a
 // residual that is missing, not BOOLEAN or outside the join; a join of another kind than inner
-// that builds on its left input, a one-row join with keys or residuals, a semi, anti, null-aware
-// anti or mark join (of either kind) without keys, a null-aware anti join of two keys or with a
+// that builds on its left input, a one-row join with keys or residuals, a null-aware anti or mark
+// join without keys, a null-aware anti join of two keys or with a
 // residual, a null-aware mark join with a residual, a semi, anti, mark or left join with a residual
 // that is missing, not BOOLEAN or outside the join, or with a key of two types; in a part pipeline
 // and over a serial probe input alike, with and without a profile (whose lines name the join by its
@@ -1822,8 +1822,6 @@ TEST_F(PhysicalPlannerTest, MalformedJoinsAreInvalidNotUnsupported) {
   };
   expect_invalid(Node(plan::JoinNode{}), "no inputs");
   for (const plan::LogicalNodePtr& probe : {scan, sorted}) {
-    // A nested loop (inner, left, full: ADR 0040) may have no keys; a semi join may not.
-    expect_invalid(join_of(probe, {}, {}, plan::JoinKind::kSemi), "no keys");
     expect_invalid(join_of(probe, key(x, Column(0, "x", LogicalType::kInteger)), {}),
                    "a key of two types");
     expect_invalid(
@@ -1873,13 +1871,10 @@ TEST_F(PhysicalPlannerTest, MalformedJoinsAreInvalidNotUnsupported) {
     expect_invalid(kind_of(plan::JoinKind::kOneRow, key(x, x), {}), "a one-row join with a key");
     expect_invalid(kind_of(plan::JoinKind::kOneRow, {}, {boolean}),
                    "a one-row join with a residual");
-    expect_invalid(kind_of(plan::JoinKind::kSemi, {}, {}), "a semi join without keys");
-    expect_invalid(kind_of(plan::JoinKind::kAnti, {}, {}), "an anti join without keys");
     expect_invalid(kind_of(plan::JoinKind::kNullAwareAnti, {}, {}),
                    "a null-aware anti join without keys");
     expect_invalid(kind_of(plan::JoinKind::kNullAwareMark, {}, {}),
                    "a null-aware mark join without keys");
-    expect_invalid(kind_of(plan::JoinKind::kMark, {}, {}), "a mark join without keys");
     expect_invalid(kind_of(plan::JoinKind::kNullAwareMark, key(x, x), {boolean}),
                    "a null-aware mark join with a residual");
     // A left join without keys is a nested loop (ADR 0040), and well formed.
@@ -1913,14 +1908,15 @@ TEST_F(PhysicalPlannerTest, MalformedJoinsAreInvalidNotUnsupported) {
   }
   // A malformed join in a build input: in its part pipeline, and drained.
   for (const plan::LogicalNodePtr& probe : {scan, sorted}) {
-    expect_invalid(Node(plan::JoinNode{.kind = plan::JoinKind::kInner,
-                                       .left = scan,
-                                       .right = join_of(probe, {}, {}, plan::JoinKind::kSemi),
-                                       .keys = key(x, x),
-                                       .residual = {},
-                                       .build = plan::BuildSide::kRight,
-                                       .span = {}}),
-                   "no keys in a build input");
+    expect_invalid(
+        Node(plan::JoinNode{.kind = plan::JoinKind::kInner,
+                            .left = scan,
+                            .right = join_of(probe, {}, {}, plan::JoinKind::kNullAwareAnti),
+                            .keys = key(x, x),
+                            .residual = {},
+                            .build = plan::BuildSide::kRight,
+                            .span = {}}),
+        "no keys in a build input");
   }
 }
 

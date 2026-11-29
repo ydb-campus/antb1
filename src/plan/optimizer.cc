@@ -1407,6 +1407,62 @@ bool CanPrecomputeScalarKey(const Expr& expr, const LogicalNodePtr& input) {
   return SafeScalarOperand(expr, input, false);
 }
 
+namespace {
+
+bool IsDeterministic(Function function) {
+  switch (function) {  // no default: a function added later (random(), now()) is decided here
+    case Function::kStrlen:
+    case Function::kRegexpReplace:
+    case Function::kEpochMs:
+    case Function::kExtract:
+    case Function::kDateTrunc:
+    case Function::kSubstring:
+    case Function::kRound:
+    case Function::kAbs:
+    case Function::kUpper:
+    case Function::kLower:
+    case Function::kConcat:
+      return true;
+  }
+  return false;
+}
+
+}  // namespace
+
+// Whether `expr` gives the same value, or the same error, on rows that hold the same values in the
+// columns it reads. Every kind is listed, as in shared_sub_plans.cc's ExprKey, so that a new kind
+// does not compile until it is decided.
+bool IsDeterministic(const ExprPtr& expr) {
+  if (expr == nullptr) {
+    return true;  // a CASE without ELSE, or THEN NULL
+  }
+  const auto all = [](const std::vector<ExprPtr>& list) {
+    return std::ranges::all_of(list, [](const ExprPtr& e) { return IsDeterministic(e); });
+  };
+  return std::visit(
+      [&](const auto& e) -> bool {
+        using T = std::decay_t<decltype(e)>;
+        if constexpr (std::is_same_v<T, ColumnExpr> || std::is_same_v<T, ConstantExpr>) {
+          return true;
+        } else if constexpr (std::is_same_v<T, ArithExpr>) {
+          return IsDeterministic(e.left) && IsDeterministic(e.right);
+        } else if constexpr (std::is_same_v<T, NegateExpr> || std::is_same_v<T, CastExpr>) {
+          return IsDeterministic(e.operand);
+        } else if constexpr (std::is_same_v<T, FunctionExpr>) {
+          return IsDeterministic(e.function) && all(e.args);
+        } else if constexpr (std::is_same_v<T, PredicateExpr>) {
+          return all(e.operands);
+        } else if constexpr (std::is_same_v<T, BoolExpr>) {
+          return all(e.args);
+        } else if constexpr (std::is_same_v<T, CaseExpr>) {
+          return all(e.whens) && all(e.thens) && IsDeterministic(e.otherwise);
+        } else {
+          static_assert(false, "an expression kind not known to be deterministic");
+        }
+      },
+      expr->node);
+}
+
 bool CanEvaluateOnUnmatchedRow(const Expr& expr, const LogicalNodePtr& input) {
   return SafeScalarOperand(expr, input, true);
 }

@@ -1000,3 +1000,175 @@ INTEGER
 onlyif duckdb
 statement error ^Binder Error: Ambiguous reference to table "z"
 SELECT COUNT(*) FROM trips WHERE EXISTS (SELECT * FROM zones AS z, cities AS z WHERE z.zn_id = tr_pickup AND z.zn_city = z.ct_id)
+
+# ---- SQ11: keyless correlated EXISTS and NOT EXISTS ----
+
+# A keyless semi join preserves one outer row for each binding with a passing pair.
+query I nosort
+SELECT o.id FROM edge o WHERE o.id < 4 AND EXISTS (SELECT 1 FROM edge i WHERE i.id < o.id) ORDER BY 1
+----
+INTEGER
+1
+2
+3
+
+# A NULL outer value sees no passing pair even when the build contains non-NULL values.
+query I nosort
+SELECT o.id FROM edge o WHERE NOT EXISTS (SELECT 1 FROM edge i WHERE i.i16 < o.i16 AND i.id <= 5) ORDER BY 1
+----
+INTEGER
+0
+5
+8
+
+# An empty build preserves every anti-join probe, including NULL bindings.
+query I nosort
+SELECT o.id FROM edge o WHERE NOT EXISTS (SELECT 1 FROM promos p WHERE p.pm_id < o.i16) ORDER BY 1
+----
+INTEGER
+0
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+
+# The keyless inner subquery can be unnested inside a keyed EXISTS.
+query I nosort
+SELECT z.zn_id FROM zones z WHERE EXISTS (SELECT 1 FROM cities c WHERE c.ct_id = z.zn_city
+AND EXISTS (SELECT 1 FROM riders r WHERE r.rd_city < c.ct_id)) ORDER BY 1
+----
+INTEGER
+2
+3
+4
+5
+7
+8
+9
+10
+12
+13
+14
+15
+17
+18
+19
+20
+22
+23
+24
+25
+27
+28
+29
+30
+32
+33
+34
+35
+37
+40
+
+query I nosort
+SELECT c.ct_id FROM cities c JOIN zones z ON z.zn_city = c.ct_id
+AND EXISTS (SELECT 1 FROM riders r WHERE r.rd_city > c.ct_id)
+WHERE z.zn_row < 8 ORDER BY 1, z.zn_row
+----
+SMALLINT
+1
+1
+2
+2
+
+# Outer-only correlations can use one row from a safe inner input as a witness.
+query I
+SELECT COUNT(*) FROM edge o WHERE EXISTS (SELECT 1 FROM fleet i WHERE o.id < 4)
+----
+BIGINT
+4
+
+# A checked inner predicate still evaluates rows after the first potential witness.
+statement error can't be cast
+SELECT COUNT(*) FROM edge o WHERE EXISTS (SELECT 1 FROM edge i WHERE o.id < 4 AND CAST(i.i32 AS SMALLINT) <> 50000)
+
+# Outer-only predicates evaluate TRUE, FALSE and NULL over the same witness input.
+query I nosort
+SELECT o.id FROM edge o WHERE EXISTS (SELECT 1 FROM cities c WHERE o.i16 > 0) ORDER BY 1
+----
+INTEGER
+1
+4
+6
+9
+11
+
+query I nosort
+SELECT o.id FROM edge o WHERE NOT EXISTS (SELECT 1 FROM cities c WHERE o.i16 > 0) ORDER BY 1
+----
+INTEGER
+0
+2
+3
+5
+7
+8
+10
+
+# The witness limit must respect a limit in a derived inner input.
+query I nosort
+SELECT o.id FROM edge o WHERE EXISTS
+  (SELECT 1 FROM (SELECT DISTINCT ct_id FROM cities ORDER BY 1 LIMIT 1 OFFSET 1) c WHERE o.i16 > 0)
+ORDER BY 1
+----
+INTEGER
+1
+4
+6
+9
+11
+
+query I
+SELECT COUNT(*) FROM edge o WHERE NOT EXISTS (SELECT 1 FROM promos p WHERE o.i16 > 0)
+----
+BIGINT
+12
+
+query I
+SELECT COUNT(*) FROM promos o WHERE EXISTS (SELECT 1 FROM fleet i, zones z WHERE i.fl_row > o.pm_id)
+----
+BIGINT
+0
+
+# The witness is shared across bindings, while deterministic scalar functions read each outer row.
+query I nosort
+SELECT c.ct_id FROM cities c WHERE EXISTS (SELECT 1 FROM fleet i
+  WHERE strlen(c.label) >= 6 AND upper(c.label) <> 'CENTER' AND lower(c.label) <> 'airport'
+    AND concat(c.label, '!') <> 'old town!' AND substring(c.label, 1, 1) <> 'h'
+    AND abs(c.ct_pop) > 0)
+ORDER BY 1
+----
+SMALLINT
+6
+
+# An explicit positive outer limit still leaves a binding to check.
+query I
+SELECT COUNT(*) FROM (SELECT id FROM edge LIMIT 1) o
+WHERE EXISTS (SELECT 1 FROM cities i WHERE i.ct_id > o.id)
+----
+BIGINT
+1
+
+# A checked projection under the empty outer limit must stay behind that limit.
+query I
+SELECT COUNT(*) FROM (SELECT CAST(i32 AS SMALLINT) AS k FROM edge LIMIT 0) o
+WHERE NOT EXISTS (SELECT 1 FROM cities i WHERE i.ct_id < o.k)
+----
+BIGINT
+0
