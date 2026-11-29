@@ -340,3 +340,31 @@ SMALLINT	BIGINT
 4	0
 5	0
 6	0
+
+# The small preserved input builds the hash table. Two left rows share a key, the residual
+# rejects some candidates, and NULL and missing keys must still produce one padded row each.
+query III nosort
+SELECT z.zn_id, COUNT(t.tr_row), SUM(t.tr_row)
+FROM zones z LEFT JOIN trips t ON z.zn_parent = t.tr_promo AND z.zn_id < t.tr_pickup
+WHERE z.zn_id IN (1, 6, 11, 40)
+GROUP BY z.zn_id ORDER BY z.zn_id
+----
+INTEGER	BIGINT	HUGEINT
+1	0	NULL
+6	13	18200
+11	11	14400
+40	0	NULL
+
+# The right input produces no rows after filtering.
+query II nosort
+SELECT z.zn_id, COUNT(t.tr_row)
+FROM zones z LEFT JOIN (SELECT tr_promo, tr_row FROM trips WHERE tr_row < 0) t
+ON z.zn_parent = t.tr_promo
+WHERE z.zn_id IN (1, 6, 11, 40)
+GROUP BY z.zn_id ORDER BY z.zn_id
+----
+INTEGER	BIGINT
+1	0
+6	0
+11	0
+40	0

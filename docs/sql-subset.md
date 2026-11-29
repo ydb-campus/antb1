@@ -2010,8 +2010,13 @@ are not prerequisites for using the 2.0 oracle. Intentional differences are regi
   nodes over a scan -- a sorted or aggregated subquery, say -- keeps building on its right input, since there is no
   pipeline for the join to be the sink of. This fallback is resolved before planning its consumers, so they can
   retain their part pipelines. A probe scan whose row groups the statistics all prune does take this
-  plan, and returns the whole preserved side for `NOT EXISTS` and no row for `EXISTS`. An `EXISTS` or `NOT EXISTS`
-  that is not correlated, a `NOT IN`, a `LEFT JOIN` and a `FULL JOIN` always build on their right input.
+  plan, and returns the whole preserved side for `NOT EXISTS` and no row for `EXISTS`. A keyed
+  `LEFT JOIN` can also build on its preserved input when the right input is estimated at more
+  than twice its size and exceeds `--build-side-ratio`. It emits passing pairs during the
+  right-input probe, then emits each unmatched left row with NULLs for the right columns.
+  It uses a right build when the right input has no part pipeline or a streaming `LIMIT` can stop
+  the join early. An uncorrelated `EXISTS` or `NOT EXISTS`, a `NOT IN`, a keyless `LEFT JOIN`
+  and a `FULL JOIN` build on their right input.
 - Execution: the row groups of a query run on `--threads` threads (default: the hardware threads), 64Ki-row
   batches; their results are combined in file and row group order, so a result is the same for any number of
   threads, and deterministic. A DOUBLE `SUM` or `AVG` adds up every row group (per group with `GROUP BY`),

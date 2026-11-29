@@ -358,6 +358,14 @@ changes.
   withhold its own NULL-key rows rather than emit them; a left outer join emits matched pairs *during* the probe as
   well as padded rows after it, so the sink would carry two emission paths. Until a profile of Q13 or Q22 at SF 100
   or above asks for them, `HashJoinOperator::Make` refuses both and says so.
+  - **Update (#446):** a keyed LEFT join can build its preserved input when the estimated right input exceeds both
+    twice the left size and the configured build-side ratio. The scan-backed probe emits passing pairs and marks
+    their build rows. Once all parts finish, the sink emits each unmarked build row once with NULLs on the right.
+    The sink buffers each part's pairs before handing them on. Physical planning restores the right build when
+    the probe lacks a part pipeline or a streaming LIMIT can stop it before its parts finish. Operators above
+    the sink consume a single stream. The ratio compares estimates, which can overstate rows after a filter.
+    A 2x margin limits when the planner takes on the extra emission phase. The null-aware anti direction remains
+    deferred.
 - **C3, feat(plan): choose the build side for semi, anti and outer joins.** C1's estimates with C2b's and C2c's
   operators, one kind at a time as each lands. This is where Q21's 36 GB, its 10.8x and its 1.08x thread scaling go,
   and with them Q4, Q22 and Q13. The largest single win of this ADR.

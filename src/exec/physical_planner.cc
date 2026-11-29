@@ -169,28 +169,45 @@ const plan::ScanNode* PipelineScan(const plan::LogicalNodePtr& node,
   return nullptr;
 }
 
-// Resolve the existing semi/anti fallback before a consumer asks PipelineScan about its input.
+// A limit can stop a streaming input, including a branch of UNION ALL, before the input
+// finishes. A sort or aggregate consumes the whole input before a limit can stop it.
+bool InputMayStopEarly(const plan::LogicalNode& node, bool may_stop_early) {
+  if (const auto* limit = std::get_if<plan::LimitNode>(&node)) {
+    return may_stop_early || limit->limit.has_value();
+  }
+  return may_stop_early && (std::holds_alternative<plan::FilterNode>(node) ||
+                            std::holds_alternative<plan::ProjectNode>(node) ||
+                            std::holds_alternative<plan::ComputeNode>(node) ||
+                            std::holds_alternative<plan::JoinNode>(node) ||
+                            std::holds_alternative<plan::UnionAllNode>(node));
+}
+
+// Resolve build-side fallbacks before a consumer asks PipelineScan about its input.
 // Otherwise that consumer sees a left-building sink, chooses a serial implementation, and only
 // later discovers that Build turned the join into a streaming right build. Resolve children first:
 // a child falling back can restore the probe pipeline of its parent too. Shared producers are
 // normalized separately from the substituted consumer tree, after sharing has chosen its scans.
 plan::LogicalNodePtr PreparePhysicalJoins(const plan::LogicalNodePtr& node,
-                                          plan::GroupFilterContext context = {}) {
+                                          plan::GroupFilterContext context = {},
+                                          bool may_stop_early = false) {
   if (node == nullptr) {
     return node;
   }
   std::vector<plan::LogicalNodePtr> inputs = plan::InputsOf(*node);
   bool changed = false;
+  const bool input_may_stop_early = InputMayStopEarly(*node, may_stop_early);
   for (auto& input : inputs) {
-    auto normalized = PreparePhysicalJoins(input, context.ForInput(*node));
+    auto normalized = PreparePhysicalJoins(input, context.ForInput(*node), input_may_stop_early);
     changed = changed || normalized != input;
     input = std::move(normalized);
   }
   auto current = changed ? plan::WithInputs(*node, std::move(inputs)) : node;
   if (const auto* join = std::get_if<plan::JoinNode>(current.get());
       join != nullptr && join->build == plan::BuildSide::kLeft &&
-      plan::Traits(join->kind).may_build_left && plan::Traits(join->kind).filters_left &&
-      PipelineScan(current, /*through_right_join=*/true) == nullptr) {
+      plan::Traits(join->kind).may_build_left && EmitsBuildRows(join->kind, join->build) &&
+      // The preserved-build sink buffers a part's pairs before yielding its first row.
+      ((join->kind == plan::JoinKind::kLeft && (join->keys.empty() || may_stop_early)) ||
+       PipelineScan(current, /*through_right_join=*/true) == nullptr)) {
     plan::JoinNode right = *join;
     right.build = plan::BuildSide::kRight;
     return std::make_shared<const plan::LogicalNode>(std::move(right));
@@ -1889,10 +1906,9 @@ OperatorResult Build(const plan::LogicalNodePtr& node, std::optional<int64_t> pa
       const auto rebuilt = std::make_shared<const plan::LogicalNode>(plan::LogicalNode(right));
       return Build(rebuilt, part, slot, late, top_n, builds);
     }
-    // A FULL join emits its probe's rows and then its unmatched build rows whatever side it builds
-    // on, so flipping the side would not end the recursion: its serial probe prepares its own
-    // build and marks and emits the build rows itself once its input ends (ADR 0037's OJ2), as
-    // the plain join path below builds it.
+    // A FULL join needs a build tail in either direction. The plain join path below lets it
+    // prepare its own build and marks, then emit unmatched build rows after its serial probe
+    // ends (ADR 0037's OJ2). PreparePhysicalJoins already normalizes LEFT joins without parts.
   }
   if (!part.has_value()) {
     if (const plan::ScanNode* scan = PipelineScan(node)) {

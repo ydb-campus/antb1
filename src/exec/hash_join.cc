@@ -90,18 +90,23 @@ arrow::Status Fit(std::vector<T>& values, std::size_t size, MemoryReservation& m
   return arrow::Status::OK();
 }
 
-// The join's output: the left input's fields, then the right input's; the build's are nullable,
-// because a left join pads a probe row without a match with NULLs. An inner join no longer produces
-// one of those -- its paths emit the rows that matched and nothing else (ADR 0026's C8) -- so for
-// inner joins this is wider than it has to be, which costs a validity bitmap nobody reads and never
-// a wrong answer. The probe's are nullable too where `nullable_probe`: a FULL join pads the build's
-// unmatched rows with NULLs in the probe's columns (ADR 0037's OJ2).
-std::shared_ptr<arrow::Schema> JoinSchema(const arrow::Schema& probe, const arrow::Schema& build,
-                                          plan::BuildSide build_side, bool nullable_probe) {
-  arrow::FieldVector build_fields;
-  build_fields.reserve(static_cast<std::size_t>(build.num_fields()));
-  for (const std::shared_ptr<arrow::Field>& field : build.fields()) {
-    build_fields.push_back(field->WithNullable(true));
+// The join outputs the left fields, then the right fields. The probe and build nullability
+// reflect padding. A preserved build can also emit NULL keys or stand-ins for discarded columns.
+std::shared_ptr<arrow::Schema> JoinSchema(const arrow::Schema& probe, const JoinBuildSpec& build,
+                                          plan::BuildSide build_side, bool nullable_probe,
+                                          bool nullable_build = true) {
+  arrow::FieldVector build_fields = build.schema()->fields();
+  for (int c = 0; c < build.schema()->num_fields(); ++c) {
+    if (nullable_build || !build.retains(c)) {
+      auto& field = build_fields[static_cast<std::size_t>(c)];
+      field = field->WithNullable(true);
+    }
+  }
+  if (!nullable_build && build.keep_null_keys()) {
+    for (const plan::BoundColumn& key : build.keys()) {
+      auto& field = build_fields[static_cast<std::size_t>(key.index)];
+      field = field->WithNullable(true);
+    }
   }
   arrow::FieldVector probe_fields = probe.fields();
   if (nullable_probe) {
@@ -504,27 +509,15 @@ arrow::Status BuildsFirstOperator::Close() {
 
 // ---- BuildRowEmitter ----
 
-BuildRowEmitter::BuildRowEmitter(std::shared_ptr<arrow::Schema> schema, int left_width,
+BuildRowEmitter::BuildRowEmitter(std::shared_ptr<arrow::Schema> schema, int build_offset,
                                  bool unmatched)
-    : schema_(std::move(schema)), left_width_(left_width), unmatched_(unmatched) {}
+    : schema_(std::move(schema)), build_offset_(build_offset), unmatched_(unmatched) {}
 
 void BuildRowEmitter::Reset(int64_t position) {
   position_ = position;
   null_chunk_ = 0;
   null_row_ = 0;
   rows_.clear();
-}
-
-arrow::Result<arrow::ArrayVector> BuildRowEmitter::LeftNulls(int64_t rows,
-                                                             arrow::MemoryPool* pool) const {
-  arrow::ArrayVector columns;
-  columns.reserve(static_cast<std::size_t>(left_width_));
-  for (int c = 0; c < left_width_; ++c) {
-    ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Array> null,
-                          arrow::MakeArrayOfNull(schema_->field(c)->type(), rows, pool));
-    columns.push_back(std::move(null));
-  }
-  return columns;
 }
 
 arrow::Result<std::optional<Batch>> BuildRowEmitter::Next(JoinBuild& build, int64_t batch_size,
@@ -557,15 +550,15 @@ arrow::Result<std::optional<Batch>> BuildRowEmitter::Next(JoinBuild& build, int6
   }
   const ProfileTimer gather(profile, "gather");
   const auto rows = static_cast<int64_t>(rows_.size());
-  ARROW_ASSIGN_OR_RAISE(arrow::ArrayVector columns, LeftNulls(rows, pool));
+  arrow::ArrayVector columns;
   columns.reserve(static_cast<std::size_t>(schema_->num_fields()));
   const JoinBuildSpec& spec = build_columns->table->spec();
-  for (int c = left_width_; c < schema_->num_fields(); ++c) {
-    const int b = c - left_width_;  // the build's column
+  for (int c = 0; c < schema_->num_fields(); ++c) {
+    const int b = c - build_offset_;  // the build's column
     // A column the build did not retain: the schema still has the field and nothing above the join
     // reads it, which is why it was dropped, so NULLs of its type satisfy the contract without the
     // build having held the data. Cheaper than the gather it replaces, not just smaller.
-    if (!spec.retains(b)) {
+    if (b < 0 || b >= spec.schema()->num_fields() || !spec.retains(b)) {
       ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Array> null,
                             arrow::MakeArrayOfNull(schema_->field(c)->type(), rows, pool));
       columns.push_back(std::move(null));
@@ -603,9 +596,18 @@ arrow::Result<std::optional<Batch>> BuildRowEmitter::NextNullKeyed(const JoinTab
     }
     // The slice's own schema is the build input's; the output carries the join's, whose key fields
     // are nullable because of exactly these rows. The build's columns are the same arrays: no copy.
-    ARROW_ASSIGN_OR_RAISE(arrow::ArrayVector columns, LeftNulls(rows, pool));
-    const arrow::ArrayVector& build_columns = slice->columns();
-    columns.insert(columns.end(), build_columns.begin(), build_columns.end());
+    arrow::ArrayVector columns;
+    columns.reserve(static_cast<std::size_t>(schema_->num_fields()));
+    for (int c = 0; c < schema_->num_fields(); ++c) {
+      const int b = c - build_offset_;
+      if (b >= 0 && b < slice->num_columns()) {
+        columns.push_back(slice->column(b));
+      } else {
+        ARROW_ASSIGN_OR_RAISE(auto nulls,
+                              arrow::MakeArrayOfNull(schema_->field(c)->type(), rows, pool));
+        columns.push_back(std::move(nulls));
+      }
+    }
     return Batch{.data = arrow::RecordBatch::Make(schema_, rows, std::move(columns)),
                  .selection = {}};
   }
@@ -642,12 +644,11 @@ PartRightJoinOperator::PartRightJoinOperator(PartPipeline pipeline, int64_t num_
   ANTB1_CHECK(build_->spec() != nullptr);
   const plan::JoinKind kind = build_->kind();
   hands_on_ = plan::EmitsProbeAndBuildRows(kind, build_side);
-  // The output is the probe's columns, then the build's, for a join whose probe hands rows on; the
-  // build's alone otherwise.
-  const int left_width =
-      hands_on_ ? schema_->num_fields() - build_->spec()->schema()->num_fields() : 0;
-  ANTB1_CHECK(left_width >= 0);
-  emitter_ = BuildRowEmitter(schema_, left_width, EmitsUnmatchedBuildRows(kind, build_side));
+  const int build_offset = hands_on_ && build_side == plan::BuildSide::kRight
+                               ? schema_->num_fields() - build_->spec()->schema()->num_fields()
+                               : 0;
+  ANTB1_CHECK(build_offset >= 0);
+  emitter_ = BuildRowEmitter(schema_, build_offset, EmitsUnmatchedBuildRows(kind, build_side));
 }
 
 PartRightJoinOperator::~PartRightJoinOperator() = default;
@@ -809,10 +810,8 @@ arrow::Result<std::unique_ptr<HashJoinOperator>> HashJoinOperator::Make(
   const bool emits_unmatched = EmitsUnmatchedBuildRows(kind, build_side);
   if (build_side == plan::BuildSide::kLeft && !traits.may_build_left) {
     // A kind the operator cannot build on its left input (plan::JoinKindTraits::may_build_left). A
-    // null-aware anti join would have to suppress every row once any probe key is NULL, a left
-    // outer join emits matched pairs during the probe as well as padded rows after it -- neither
-    // of which this operator does -- a one-row join builds its single row, and a mark join marks
-    // the rows it probes (ADR 0041's decision 13). Semi is ADR 0026's C2b, anti its C2c.
+    // null-aware anti join would have to suppress every row once any probe key is NULL, a
+    // one-row join builds its single row, and a mark join marks the rows it probes.
     return arrow::Status::Invalid("a ", kind_name,
                                   " hash join that builds on its left input is not implemented");
   }
@@ -864,12 +863,12 @@ arrow::Result<std::unique_ptr<HashJoinOperator>> HashJoinOperator::Make(
   const bool pass_through = traits.filters_left;
   // A join that emits its build rows and none of its probe's outputs the build's own schema object,
   // for the same reason the pass-through kinds output the probe's: a build above it takes the
-  // object as it is. One that emits both (a FULL join) outputs both inputs' columns, every one of
-  // them nullable, since either side's unmatched rows are padded.
+  // object as it is. An outer join that emits both outputs both inputs' columns.
   const bool both = plan::EmitsProbeAndBuildRows(kind, build_side);
   std::shared_ptr<arrow::Schema> schema;
   if (both) {
-    schema = JoinSchema(probe_schema, *spec.schema(), build_side, /*nullable_probe=*/true);
+    schema = JoinSchema(probe_schema, spec, build_side, /*nullable_probe=*/true,
+                        /*nullable_build=*/traits.pads_left);
   } else if (emits_unmatched) {
     // Its tail emits the rows whose keys are NULL, so those columns really can carry one even where
     // the build input's field says they cannot. Every other column keeps the input's nullability.
@@ -890,7 +889,7 @@ arrow::Result<std::unique_ptr<HashJoinOperator>> HashJoinOperator::Make(
     fields.push_back(arrow::field("mark", arrow::boolean(), /*nullable=*/true));
     schema = arrow::schema(std::move(fields));
   } else {
-    schema = JoinSchema(probe_schema, *spec.schema(), build_side, /*nullable_probe=*/false);
+    schema = JoinSchema(probe_schema, spec, build_side, /*nullable_probe=*/false);
   }
   // A residual reads the left input's columns, then the right one's (the probe's and the build's,
   // in the order of the sides).
@@ -925,9 +924,10 @@ HashJoinOperator::HashJoinOperator(std::unique_ptr<Operator> probe,
       emits_build_(EmitsBuildRows(build_->kind(), build_side)) {
   if (prepares_ && plan::EmitsProbeAndBuildRows(kind_, build_side)) {
     own_tail_ = true;
-    tail_rows_ =
-        BuildRowEmitter(schema_, schema_->num_fields() - build_->spec()->schema()->num_fields(),
-                        EmitsUnmatchedBuildRows(kind_, build_side));
+    const int build_offset = build_side == plan::BuildSide::kLeft
+                                 ? 0
+                                 : schema_->num_fields() - build_->spec()->schema()->num_fields();
+    tail_rows_ = BuildRowEmitter(schema_, build_offset, EmitsUnmatchedBuildRows(kind_, build_side));
   }
   // A join whose output is its matches alone (inner) filters the pairs by its residuals as it
   // forms them; any other kind reads them per candidate, to decide what to keep or pad.
@@ -1039,11 +1039,14 @@ arrow::Status HashJoinOperator::Start() {
       build_side_ == plan::BuildSide::kLeft ? traits.pads_left : traits.pads_right;
   if (emits_build_ && EmitsUnmatchedBuildRows(kind_, build_side_) && !pads_probe &&
       table_->num_rows() == 0) {
-    // No mark can be set, so the probe cannot change which build rows come out: all of them do.
-    // End() leaves the input unopened, as EmptiesJoin does for the mirrored kinds, and the sink
-    // still emits the retained NULL-key rows. It also keeps Keep::kAll off this path, where Pull
-    // never fits matches_ and both of MarkMatches' branches read it.
-    End();
+    // No mark can be set. Skip opening the probe, but emit the retained NULL-key rows.
+    if (own_tail_) {
+      ARROW_RETURN_NOT_OK(build_->PrepareMarks(ctx_));
+      done_ = true;
+      tailing_ = true;
+    } else {
+      End();
+    }
     return arrow::Status::OK();
   }
   if (emits_build_) {
@@ -1164,6 +1167,10 @@ arrow::Result<std::optional<Batch>> HashJoinOperator::NextOutput() {
     case plan::JoinKind::kSingle:
       return residual_.empty() ? NextLeftWindow() : NextPadded();
     case plan::JoinKind::kLeft:
+      if (build_side_ == plan::BuildSide::kLeft) {
+        return table_->unique() && residual_.empty() ? NextWindow() : NextPadded();
+      }
+      [[fallthrough]];
     // A FULL join probes as a left join does, and marks the build rows its pairs match on the way
     // (marks_), so that the rows no mark selects come out after the probe (ADR 0037's OJ2).
     case plan::JoinKind::kFull:
@@ -1297,9 +1304,10 @@ arrow::Status HashJoinOperator::Pull() {
   if (std::cmp_greater(in.data->num_rows(), std::numeric_limits<std::uint32_t>::max())) {
     return arrow::Status::CapacityError("a join probe batch of ", in.data->num_rows(), " rows");
   }
-  if (own_tail_ && !bounded_consumer_ && ctx_.ready_probe_used != nullptr &&
-      ctx_.executor != nullptr && ctx_.threads > 1 && table_->unique() && residual_.empty() &&
-      !probe_keys_.empty() && (ctx_.budget == nullptr || !ctx_.budget->under_pressure())) {
+  if (own_tail_ && kind_ == plan::JoinKind::kFull && !bounded_consumer_ &&
+      ctx_.ready_probe_used != nullptr && ctx_.executor != nullptr && ctx_.threads > 1 &&
+      table_->unique() && residual_.empty() && !probe_keys_.empty() &&
+      (ctx_.budget == nullptr || !ctx_.budget->under_pressure())) {
     try {
       ARROW_RETURN_NOT_OK(StartReadyProbes(in));
     } catch (const std::bad_alloc&) {
@@ -1528,8 +1536,9 @@ arrow::Result<std::optional<Batch>> HashJoinOperator::NextPadded() {
     batch_ = Batch{};
     return std::nullopt;
   }
-  // A FULL join marks the build rows of the pairs it emits: every candidate without residuals,
-  // the pairs that pass them otherwise -- before the slots are compacted to the rows that come out.
+  // An outer join with a build tail marks the build rows of the pairs it emits: every candidate
+  // without residuals, the pairs that pass them otherwise -- before the slots are compacted to the
+  // rows that come out.
   if (marks_ != nullptr && residual_.empty()) {
     for (int64_t slot = 0; slot < rows; ++slot) {
       const std::uint32_t at = build_positions_[static_cast<std::size_t>(slot)];
@@ -1545,7 +1554,18 @@ arrow::Result<std::optional<Batch>> HashJoinOperator::NextPadded() {
         marks_->Mark(build_positions_[pair_slots_[static_cast<std::size_t>(i)]]);
       }
     }
-    ARROW_ASSIGN_OR_RAISE(rows, KeepPassingOrPadded(rows, passing, continues));
+    if (kind_ == plan::JoinKind::kLeft && build_side_ == plan::BuildSide::kLeft) {
+      // The right probe is not preserved. Compact to the passing pairs without reading last_,
+      // which NextSlots allocates only when the probe needs padding.
+      for (int64_t i = 0; i < passing; ++i) {
+        const auto slot = pair_slots_[static_cast<std::size_t>(i)];
+        probe_rows_[static_cast<std::size_t>(i)] = probe_rows_[slot];
+        build_rows_[static_cast<std::size_t>(i)] = build_rows_[slot];
+      }
+      rows = passing;
+    } else {
+      ARROW_ASSIGN_OR_RAISE(rows, KeepPassingOrPadded(rows, passing, continues));
+    }
     if (rows == 0) {
       return std::nullopt;
     }
@@ -1914,6 +1934,13 @@ arrow::Result<std::optional<Batch>> HashJoinOperator::NextWindow() {
       std::ranges::count_if(matches, [](const JoinMatches& m) { return m.end > m.begin; });
   if (matched == 0) {
     return std::nullopt;
+  }
+  if (marks_ != nullptr) {
+    for (const JoinMatches& match : matches) {
+      if (match.end > match.begin) {
+        marks_->Mark(match.begin);
+      }
+    }
   }
   if (profile() != nullptr) {
     profile()->Add("window_rows", MetricUnit::kCount, rows);

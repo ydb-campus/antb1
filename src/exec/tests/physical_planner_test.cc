@@ -1859,7 +1859,7 @@ TEST_F(PhysicalPlannerTest, MalformedJoinsAreInvalidNotUnsupported) {
     const auto boolean = expr(0, LogicalType::kBoolean);
     // A semi join (ADR 0026's C2b) and an anti join (its C2c) that build on their left input run:
     // they are the two KeepTheSameRows cases below, not malformed plans.
-    for (const plan::JoinKind kind : {plan::JoinKind::kNullAwareAnti, plan::JoinKind::kLeft,
+    for (const plan::JoinKind kind : {plan::JoinKind::kNullAwareAnti, plan::JoinKind::kFull,
                                       plan::JoinKind::kNullAwareMark, plan::JoinKind::kMark}) {
       expect_invalid(kind_of(kind, key(x, x), {}, plan::BuildSide::kLeft),
                      "a join that builds on its left input and cannot emit its rows");

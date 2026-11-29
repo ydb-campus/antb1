@@ -6637,6 +6637,140 @@ Rows Sorted(Rows rows) {
   return rows;
 }
 
+TEST_F(HashJoinTest, PreservedLeftBuildKeepsMatchesAndPadsItsUnmatchedRows) {
+  const auto pool = MakeThreadPool();
+  const auto unique = KeyTable("u", 3, 5, [](int64_t i) -> std::optional<int64_t> {
+    return i == 2 ? std::nullopt : std::optional(i);
+  });
+  const auto repeated = KeyTable("l", 3, 5, [](int64_t i) -> std::optional<int64_t> {
+    return i % 7 == 2 ? std::nullopt : std::optional(i % 5);
+  });
+  const auto right = KeyTable("r", 8, 7, [](int64_t i) -> std::optional<int64_t> {
+    return i % 9 == 0 ? std::nullopt : std::optional(i % 8);
+  });
+  const auto all_null =
+      KeyTable("n", 2, 5, [](int64_t) -> std::optional<int64_t> { return std::nullopt; });
+  const auto no_rows = [](const plan::LogicalNodePtr& input) {
+    return Node(
+        plan::FilterNode{.input = input, .predicates = {{.kind = plan::Predicate::Kind::kFalse}}});
+  };
+  const auto left_key = Column(0, "lk", LogicalType::kBigInt);
+  const auto right_key = Column(0, "rk", LogicalType::kBigInt);
+  const auto left_id = ColumnAt(1, LogicalType::kBigInt);
+  const std::vector<plan::ExprPtr> residuals = {
+      Condition(plan::CompareOp::kLt, 9, left_id),
+      Comparison(plan::CompareOp::kLt, left_id, ColumnAt(3, LogicalType::kBigInt))};
+  for (const auto& left : {unique, repeated, all_null}) {
+    for (const bool null_equal : {false, true}) {
+      for (const bool with_residual : {false, true}) {
+        for (const int empty_side : {-1, 0, 1}) {
+          SCOPED_TRACE(std::format("NULL equal {}, residual {}, empty side {}", null_equal,
+                                   with_residual, empty_side));
+          auto left_scan = ScanOf(left, "l");
+          auto right_scan = ScanOf(right, "r");
+          plan::JoinNode join{
+              .kind = plan::JoinKind::kLeft,
+              .left = empty_side == 0 ? no_rows(left_scan) : left_scan,
+              .right = empty_side == 1 ? no_rows(right_scan) : right_scan,
+              .keys = {{.left = left_key, .right = right_key, .null_equal = null_equal}},
+              .residual = with_residual ? residuals : std::vector<plan::ExprPtr>{},
+              .build = BuildSide::kLeft};
+          const auto plan = PlanOf(Node(join), 4);
+          join.build = BuildSide::kRight;
+          const auto reference = RunPlan(PlanOf(Node(join), 4), ContextOf(nullptr, 3));
+          ASSERT_TRUE(reference.ok()) << reference.status();
+          const auto serial = RunPlan(plan, ContextOf(nullptr, 3));
+          ASSERT_TRUE(serial.ok()) << serial.status();
+          EXPECT_EQ(Sorted(RowsOf(**serial)), Sorted(RowsOf(**reference)));
+          ProfileNode profile;
+          const auto parallel = RunPlan(plan, ContextOf(pool.get(), 3), &profile);
+          ASSERT_TRUE(parallel.ok()) << parallel.status();
+          EXPECT_TRUE((*parallel)->Equals(**serial));
+          EXPECT_EQ(profile.name(), "RightJoin");
+          EXPECT_TRUE(profile.detail().contains("Join LEFT build=left"));
+        }
+      }
+    }
+  }
+
+  const auto sorted =
+      Node(plan::SortNode{.input = ScanOf(right, "r"), .keys = {{.column = right_key}}});
+  const plan::JoinNode join{.kind = plan::JoinKind::kLeft,
+                            .left = ScanOf(repeated, "l"),
+                            .right = sorted,
+                            .keys = {{.left = left_key, .right = right_key}},
+                            .build = BuildSide::kLeft};
+  ProfileNode profile;
+  const auto fallback = RunPlan(PlanOf(Node(join), 4), ContextOf(pool.get(), 3), &profile);
+  ASSERT_TRUE(fallback.ok()) << fallback.status();
+  EXPECT_EQ(profile.name(), "PartUnion");
+  const auto children = profile.children();
+  ASSERT_FALSE(children.empty());
+  EXPECT_TRUE(children.front()->detail().contains("Join LEFT build=right"))
+      << children.front()->detail();
+  auto right_build = join;
+  right_build.build = BuildSide::kRight;
+  const auto reference = RunPlan(PlanOf(Node(right_build), 4), ContextOf(nullptr, 3));
+  ASSERT_TRUE(reference.ok()) << reference.status();
+  EXPECT_TRUE((*fallback)->Equals(**reference));
+
+  auto keyless = join;
+  keyless.right = ScanOf(right, "r");
+  keyless.keys.clear();
+  ProfileNode keyless_profile;
+  const auto nested_loop =
+      RunPlan(PlanOf(Node(keyless), 4), ContextOf(nullptr, 3), &keyless_profile);
+  ASSERT_TRUE(nested_loop.ok()) << nested_loop.status();
+  EXPECT_EQ((*nested_loop)->num_rows(), 15 * 56);
+  EXPECT_EQ(keyless_profile.name(), "PartUnion");
+}
+
+TEST_F(HashJoinTest, SerialPreservedBuildEmitsTheEntireNullKeyTail) {
+  const auto schema = arrow::schema(
+      {arrow::field("k", arrow::int64(), false), arrow::field("v", arrow::int64(), false)});
+  const auto key = Column(0, "k", LogicalType::kBigInt);
+  const auto spec = SpecOf(schema, {key}, /*keep_null_keys=*/true, {true, false});
+  auto build = std::make_shared<JoinBuild>(
+      spec, SourceOf(schema, {Int64s({std::nullopt, std::nullopt}), Int64s({1, 2})}), nullptr,
+      plan::JoinKind::kLeft);
+  auto join = MakeJoin(SourceOf(schema, {Int64s({1}), Int64s({3})}), std::move(build), {0},
+                       /*prepares=*/true, BuildSide::kLeft);
+  ASSERT_NE(join, nullptr);
+  const auto result = Drain(*join, ContextOf(nullptr, 1));
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_TRUE((*result)->schema()->field(0)->nullable());
+  EXPECT_TRUE((*result)->schema()->field(1)->nullable());
+  EXPECT_TRUE((*result)->ValidateFull().ok());
+  EXPECT_EQ(RowsOf(**result),
+            (Rows{{"null", "null", "null", "null"}, {"null", "null", "null", "null"}}));
+}
+
+TEST_F(HashJoinTest, SerialPreservedBuildSplitsDuplicateMatchesAndEmitsItsTail) {
+  const auto schema = Int64Schema({"k", "v"});
+  const auto key = Column(0, "k", LogicalType::kBigInt);
+  const auto spec = SpecOf(schema, {key}, /*keep_null_keys=*/true);
+  const std::optional<int64_t> null;
+  auto build = std::make_shared<JoinBuild>(
+      spec, SourceOf(schema, {Int64s({1, 1, 1, 2, null}), Int64s({1, 2, 3, 4, 5})}), nullptr,
+      plan::JoinKind::kLeft);
+  auto probe = std::make_unique<ScriptedSource>(
+      schema, std::vector<Batch>{{.data = BatchOf(schema, {Int64s({1, 99}), Int64s({3, 9})})},
+                                 {.data = BatchOf(schema, {Int64s({1, 2}), Int64s({4, 4})})}});
+  auto join = MakeJoin(std::move(probe), std::move(build), {0}, /*prepares=*/true, BuildSide::kLeft,
+                       {Comparison(plan::CompareOp::kLt, ColumnAt(1, LogicalType::kBigInt),
+                                   ColumnAt(3, LogicalType::kBigInt))});
+  ASSERT_NE(join, nullptr);
+  const auto result = Drain(*join, ContextOf(nullptr, 1));
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_EQ(Sorted(RowsOf(**result)), (Rows{{"1", "1", "1", "3"},
+                                            {"1", "1", "1", "4"},
+                                            {"1", "2", "1", "3"},
+                                            {"1", "2", "1", "4"},
+                                            {"1", "3", "1", "4"},
+                                            {"2", "4", "null", "null"},
+                                            {"null", "5", "null", "null"}}));
+}
+
 // A FULL join on a serial probe that prepares its own build makes its own marks and emits the
 // build rows no probe row matched once its input ends: the reference's rows, over unique build
 // keys (the 1:1 window path) and repeated ones, NULL keys on both sides, with and without a

@@ -9216,14 +9216,20 @@ LogicalNodePtr Binder::RelationNode(std::size_t r) {
   return node;
 }
 
-// The join of an outer join unit's two inputs: its ON's keys and residual, built on its right
-// input, which is what the executor requires of an outer join (ADR 0022, "Build sides").
+// Construct the outer join node for a join-order unit.
 LogicalNodePtr Binder::UnitNode(std::size_t u) {
   Unit& unit = units_[u];
   // JoinTree moves each input's scan predicates out of the binder.
   const std::optional<int64_t> left_rows = BlockEstimate(unit.left);
   const std::optional<int64_t> right_rows = BlockEstimate(unit.right);
   const std::optional<int64_t> rows = UnitEstimate(u, left_rows, right_rows);
+  // A preserved build tracks matches and needs a second output phase, so require a 2x minimum.
+  constexpr int64_t kPreservedBuildRatio = 200;
+  const BuildSide build =
+      unit.kind == JoinKind::kLeft && !unit.keys.empty()
+          ? ChooseBuildSide(left_rows, right_rows,
+                            std::max(kPreservedBuildRatio, options_.build_side_ratio))
+          : BuildSide::kRight;
   // Its left input's slot inside that input, below the unit, which pads what the slot's filters
   // keep (ADR 0041's decision 9).
   return Make(JoinNode{
@@ -9232,7 +9238,7 @@ LogicalNodePtr Binder::UnitNode(std::size_t u) {
       .right = JoinTree(unit.right),
       .keys = std::move(unit.keys),
       .residual = std::move(unit.residual),
-      .build = BuildSide::kRight,
+      .build = build,
       .estimate = rows,
       .left_input_estimate = left_rows,
       .right_input_estimate = right_rows,

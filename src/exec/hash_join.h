@@ -220,14 +220,13 @@ class BuildsFirstOperator final : public Operator {
 // -- or, for a join that emits its unmatched rows (EmitsUnmatchedBuildRows), those they do not,
 // and then the build's retained NULL-key rows, which are unmatched by definition -- in
 // JoinTable::rows() order, then the NULL-key batches' order, in batches of at most `batch_size`
-// rows. Each batch has `schema`: `left_width` NULL columns (the probe's, for a FULL join, ADR
-// 0037's OJ2; none for a semi or an anti join, whose output is the build's), then the build's
-// columns, NULL where the build did not retain one. The cursor of the PartRightJoinOperator sink
-// and of a serial FULL HashJoinOperator alike. Profile: gather and emitted (the rows it emits).
+// rows. The build columns start at `build_offset`; the rest of the schema is padded with NULLs.
+// A build column that was not retained is also NULL. The cursor of the part sink and of a serial
+// HashJoinOperator alike. Profile: gather and emitted (the rows it emits).
 class BuildRowEmitter {
  public:
   BuildRowEmitter() = default;
-  BuildRowEmitter(std::shared_ptr<arrow::Schema> schema, int left_width, bool unmatched);
+  BuildRowEmitter(std::shared_ptr<arrow::Schema> schema, int build_offset, bool unmatched);
 
   // The next batch of `build`'s rows, or nullopt once every one is emitted. Every batch holds rows.
   arrow::Result<std::optional<Batch>> Next(JoinBuild& build, int64_t batch_size,
@@ -238,13 +237,11 @@ class BuildRowEmitter {
   void Reset(int64_t position = 0);
 
  private:
-  // `rows` NULLs of each of the first left_width_ fields.
-  arrow::Result<arrow::ArrayVector> LeftNulls(int64_t rows, arrow::MemoryPool* pool) const;
   arrow::Result<std::optional<Batch>> NextNullKeyed(const JoinTable& table, int64_t batch_size,
                                                     arrow::MemoryPool* pool, ProfileNode* profile);
 
   std::shared_ptr<arrow::Schema> schema_;
-  int left_width_ = 0;
+  int build_offset_ = 0;
   bool unmatched_ = false;
   int64_t position_ = 0;          // the next build row to consider emitting
   std::size_t null_chunk_ = 0;    // and the retained NULL-key batch the tail reaches afterwards
@@ -301,8 +298,11 @@ class BuildRowEmitter {
 //     gathered by match and NULL elsewhere; a window without a selected row is skipped.
 //   - Otherwise: batches of at most batch_size slots, each a (probe row, match) pair or a padded
 //     row, the probe's columns taken (Take) and the build's gathered; no selection.
-// - Residuals of semi, anti and left joins (BOOLEAN expressions over the probe's columns, then the
-//   build's): they decide which candidates (the build rows of a probe row's key) are matches. The
+// - Left (building on the left). The probe emits every passing pair and marks its build row.
+//   The build tail emits the rows no probe matched, including retained NULL-key rows, with
+//   NULL right columns. Both phases output the left columns first.
+// - Residuals of semi, anti and left joins (BOOLEAN expressions in left-then-right column order):
+//   they decide which candidates (the build rows of a probe row's key) are matches. The
 //   candidate pairs go through them in chunks of at most batch_size pairs, with EvaluateExpr, each
 //   chunk with only the columns the residuals read: each residual in order, on the pairs the ones
 //   before it passed (NULL is false). Every pair is evaluated, with no early stop once a row has a
@@ -630,7 +630,8 @@ class PartRightJoinOperator final : public PartSink {
   int64_t num_parts_;
   std::shared_ptr<arrow::Schema> schema_;
   std::shared_ptr<JoinBuild> build_;
-  // Its parts hand on rows of their own (a FULL join): they are collected per part and handed on
+  // Parts of a FULL join or a LEFT join building on the left can hand on their own rows.
+  // Those rows are collected per part and handed on
   // in part order before the build rows; otherwise a part that hands one on is an error.
   bool hands_on_ = false;
   arrow::Status StartGather();

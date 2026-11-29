@@ -4693,6 +4693,73 @@ TEST(BinderTest, AKeyOverAPaddedSideIsComputedAboveTheUnit) {
   }
 }
 
+TEST(BinderTest, ALeftJoinBuildsThePreservedSideOnlyWhenDecisivelySmaller) {
+  const auto catalog = MakeCatalog();
+  struct Case {
+    std::string_view sql;
+    int64_t ratio = 100;
+    BuildSide expected = BuildSide::kRight;
+  };
+  for (const auto& c : std::vector<Case>{
+           {.sql = "SELECT ok.s FROM ok LEFT JOIN t ON ok.i16=t.i16", .expected = BuildSide::kLeft},
+           {.sql = "SELECT ok.s FROM ok LEFT JOIN t ON ok.i16=t.i16", .ratio = 2000},
+           {.sql = "SELECT t.s FROM t LEFT JOIN ok ON t.i16=ok.i16"},
+           {.sql = "SELECT ok.s FROM ok LEFT JOIN u ON ok.i16=u.i16"},
+           {.sql = "SELECT a.s FROM t a LEFT JOIN t b ON a.i16=b.i16"},
+           {.sql = "SELECT ok.s FROM ok LEFT JOIN t ON ok.i16<t.i16"},
+           {.sql = "SELECT ok.s FROM ok FULL JOIN t ON ok.i16=t.i16"}}) {
+    SCOPED_TRACE(c.sql);
+    const auto stmt = sql::Parse(c.sql);
+    ASSERT_TRUE(stmt.has_value()) << stmt.error().message;
+    const auto bound = Bind(*stmt, catalog, {.build_side_ratio = c.ratio});
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto* join = testing::FirstJoin(*bound);
+    ASSERT_NE(join, nullptr) << Explain(*bound);
+    EXPECT_EQ(join->build, c.expected) << Explain(*bound);
+  }
+}
+
+TEST(BinderTest, PreservedBuildRequiresTwoPositiveEstimatesAndAStrictMargin) {
+  struct Case {
+    std::optional<int64_t> left;
+    std::optional<int64_t> right;
+    BuildSide expected = BuildSide::kRight;
+  };
+  const auto schema = arrow::schema({arrow::field("k", arrow::int64())});
+  const auto stmt = sql::Parse("SELECT a.k FROM a LEFT JOIN b ON a.k=b.k");
+  ASSERT_TRUE(stmt.has_value()) << stmt.error().message;
+  for (const Case& c :
+       {Case{.left = 5, .right = 5}, Case{.left = 5, .right = 10},
+        Case{.left = 5, .right = 11, .expected = BuildSide::kLeft}, Case{.left = 0, .right = 11},
+        Case{.left = 5, .right = 0}, Case{.left = std::nullopt, .right = 11},
+        Case{.left = 5, .right = std::nullopt}}) {
+    SCOPED_TRACE(c.left.value_or(-1));
+    SCOPED_TRACE(c.right.value_or(-1));
+    Catalog catalog;
+    ASSERT_TRUE(catalog.Register("a", std::make_shared<FakeTable>(schema, c.left)).ok());
+    ASSERT_TRUE(catalog.Register("b", std::make_shared<FakeTable>(schema, c.right)).ok());
+    const auto bound = Bind(*stmt, catalog);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto* join = testing::FirstJoin(*bound);
+    ASSERT_NE(join, nullptr);
+    EXPECT_EQ(join->build, c.expected);
+  }
+
+  // A filter inside a derived input may leave its row estimate at the scan's upper bound.
+  Catalog catalog;
+  ASSERT_TRUE(catalog.Register("a", std::make_shared<FakeTable>(schema, 5)).ok());
+  ASSERT_TRUE(catalog.Register("b", std::make_shared<FakeTable>(schema, 11)).ok());
+  const auto filtered =
+      sql::Parse("SELECT a.k FROM a LEFT JOIN (SELECT k FROM b WHERE k = 1) r ON a.k = r.k");
+  ASSERT_TRUE(filtered.has_value()) << filtered.error().message;
+  const auto bound = Bind(*filtered, catalog);
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto* join = testing::FirstJoin(*bound);
+  ASSERT_NE(join, nullptr);
+  EXPECT_EQ(join->right_input_estimate, 11);
+  EXPECT_EQ(join->build, BuildSide::kLeft);
+}
+
 TEST(BinderTest, AnInSubqueryChoosesItsBuildSideFromTheEstimates) {
   struct Case {
     std::optional<int64_t> left;
