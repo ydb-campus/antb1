@@ -856,24 +856,92 @@ TEST_F(SharedBuildsTest, AReaderKeyCannotHideACheckedCastInAnUnusedGroup) {
 
 TEST_F(SharedBuildsTest, AppliesCommonHavingBeforeRetainingSharedGroups) {
   const auto table = KeyedTable();
-  for (const bool common : {true, false}) {
+  struct Case {
+    std::string_view condition;
+    int64_t retained;
+    int64_t rows;
+  };
+  for (const auto& c :
+       {Case{"WHERE size >= 9", 4, 8}, Case{"WHERE size < 9", 7, 7}, Case{"WHERE size >= 8", 7, 11},
+        Case{"", 7, 11}, Case{"WHERE size >= 9 AND size <= 20", 4, 8}}) {
+    SCOPED_TRACE(c.condition);
     // The two readers project the group count at different positions.
     const auto sql = std::format(
         "WITH grouped AS (SELECT k, COUNT(*) AS n FROM t GROUP BY k) "
         "SELECT k FROM (SELECT k FROM grouped WHERE n >= 9 UNION ALL "
-        "SELECT k FROM (SELECT n AS size, k FROM grouped) r WHERE size {} 9) u ORDER BY k",
-        common ? ">=" : "<");
+        "SELECT k FROM (SELECT n AS size, k FROM grouped) r {}) u ORDER BY k",
+        c.condition);
     table->set_claimed_rows(60);
     const auto control = Execute(sql, table);
     ASSERT_TRUE(control.ok()) << control.status();
     table->set_claimed_rows(20'000'000);
     const auto shared = Execute(sql, table);
     ASSERT_TRUE(shared.ok()) << shared.status();
-    EXPECT_EQ(shared->shared_rows, common ? 4 : 7);
+    EXPECT_EQ(shared->shared_rows, c.retained);
     EXPECT_EQ(shared->shared_fallbacks, 0);
-    EXPECT_EQ(shared->rows->num_rows(), common ? 8 : 7);
+    EXPECT_EQ(shared->rows->num_rows(), c.rows);
     EXPECT_TRUE(shared->rows->Equals(*control->rows));
   }
+}
+
+TEST_F(SharedBuildsTest, AppliesExactHavingLiteralsToTypedAndNullableGroups) {
+  const auto schema =
+      arrow::schema({arrow::field("k", arrow::int64()), arrow::field("v", arrow::int64()),
+                     arrow::field("d", arrow::date32())});
+  const auto batch = arrow::RecordBatch::Make(
+      schema, 6,
+      {testing::Int64s({std::nullopt, std::nullopt, 1, 1, 2, 3}),
+       testing::Int64s({7, 8, 4, 5, 9, 2}), testing::Dates({7, 8, 4, 5, 9, 2})});
+  const auto table = std::make_shared<MemoryTable>(schema, arrow::RecordBatchVector{batch}, true);
+  struct Case {
+    std::string_view aggregate;
+    std::string_view literal;
+    int64_t groups;
+  };
+  for (const auto& c : {Case{"MIN(d)", "DATE '1970-01-05'", 3},
+                        Case{"MIN(CAST(v AS DECIMAL(8, 2)))", "4.01", 2}, Case{"SUM(v)", "9", 3}}) {
+    const auto sql = std::format(
+        "WITH g AS (SELECT k, {} AS m FROM t GROUP BY k) "
+        "SELECT k FROM (SELECT k FROM g WHERE m >= {} UNION ALL "
+        "SELECT k FROM g WHERE m >= {}) u ORDER BY k",
+        c.aggregate, c.literal, c.literal);
+    SCOPED_TRACE(sql);
+    table->set_claimed_rows(6);
+    const auto control = Execute(sql, table);
+    ASSERT_TRUE(control.ok()) << control.status();
+    table->set_claimed_rows(20'000'000);
+    const auto shared = Execute(sql, table);
+    ASSERT_TRUE(shared.ok()) << shared.status();
+    EXPECT_EQ(shared->shared_rows, c.groups);
+    EXPECT_EQ(shared->rows->num_rows(), 2 * c.groups);
+    EXPECT_EQ(shared->rows->column(0)->null_count(), 2);
+    EXPECT_TRUE(shared->rows->Equals(*control->rows));
+  }
+}
+
+TEST_F(SharedBuildsTest, ProfilesTheHavingFilterOnAProducerSharedAcrossAJoin) {
+  const auto table = KeyedTable();
+  table->set_claimed_rows(20'000'000);
+  const auto plan = PlanOf(
+      "WITH g AS (SELECT k, COUNT(*) AS n FROM t GROUP BY k) "
+      "SELECT a.k FROM g a JOIN g b ON a.k = b.k WHERE a.n >= 9 AND b.n >= 9",
+      table);
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  ProfileNode profile;
+  const auto op = BuildPhysicalPlan(*plan, &profile);
+  ASSERT_TRUE(op.ok()) << op.status();
+  const auto count_readers = [&](const auto& self, const ProfileNode& node) -> int {
+    int readers = 0;
+    if (const auto* producer = node.shared_producer(); producer != nullptr) {
+      EXPECT_EQ(producer->name(), "Filter");
+      ++readers;
+    }
+    for (const ProfileNode* child : node.children()) {
+      readers += self(self, *child);
+    }
+    return readers;
+  };
+  EXPECT_EQ(count_readers(count_readers, profile), 2);
 }
 
 TEST_F(SharedBuildsTest, ReaderKeysAboveAnOrderedLimitCannotChangeItsFirstGroups) {
@@ -1252,6 +1320,46 @@ plan::LogicalPlan Joined(const plan::LogicalNodePtr& left, const plan::LogicalNo
                             .name = "n", .type = plan::LogicalType::kBigInt, .id = Id(900)}}});
 }
 
+TEST_F(SharedBuildsTest, CommonHavingFollowsPhysicalProjectionSlot) {
+  const auto schema =
+      arrow::schema({arrow::field("k", arrow::int64()), arrow::field("v", arrow::int64())});
+  const auto keys = testing::Int64s({1, 1, 2, 3});
+  auto table = std::make_shared<MemoryTable>(
+      schema, arrow::RecordBatchVector{arrow::RecordBatch::Make(schema, 4, {keys, keys})}, true);
+  const auto group = [&](std::uint32_t first) {
+    return std::get<plan::ProjectNode>(*Grouped(table, first)).input;
+  };
+  const auto where = [](plan::LogicalNodePtr input, plan::BoundColumn column) {
+    return Node(plan::FilterNode{
+        .input = std::move(input),
+        .predicates = {{.column = column,
+                        .op = plan::CompareOp::kGt,
+                        .constant = {.type = plan::LogicalType::kBigInt, .value = Int128{1}}}}});
+  };
+  const auto select = [](plan::LogicalNodePtr input, plan::ColumnId id, plan::ColumnId alias) {
+    return Node(
+        plan::ProjectNode{.input = std::move(input), .columns = {Bigint(id)}, .ids = {alias}});
+  };
+  auto count = Bigint(Id(13));
+  count.index = 1;
+  const auto projected = Node(plan::ProjectNode{
+      .input = group(10), .columns = {Bigint(Id(12)), count}, .ids = {Id(14), Id(14)}});
+  auto reader = Bigint(Id(14));
+  reader.index = 1;
+  const auto left = select(where(projected, reader), Id(14), Id(15));
+  const auto right = select(where(group(20), Bigint(Id(22))), Id(22), Id(25));
+  const auto root = UnionOf(left, right, 30);
+  const plan::LogicalPlan query{.root = root, .output = {{.name = "k", .id = Id(30)}}};
+  const auto control = ExecutePlan(query, table);
+  ASSERT_TRUE(control.ok()) << control.status();
+  ASSERT_EQ(control->rows->num_rows(), 3);
+  table->set_claimed_rows(20'000'000);
+  const auto shared = ExecutePlan(query, table);
+  ASSERT_TRUE(shared.ok()) << shared.status();
+  EXPECT_EQ(shared->rows->num_rows(), 3);
+  EXPECT_TRUE(shared->rows->Equals(*control->rows));
+}
+
 TEST_F(SharedBuildsTest, ASharedAggregateProbeKeepsASemiOrAntiJoinsLeftBuild) {
   for (const plan::JoinKind kind : {plan::JoinKind::kSemi, plan::JoinKind::kAnti}) {
     SCOPED_TRACE(static_cast<int>(kind));
@@ -1448,6 +1556,27 @@ TEST_F(SharedBuildsTest, LimitStopsBeforeALaterBatchWithAFailingCast) {
   EXPECT_EQ(limited->parts_scanned, 1);
 
   // Reading the second batch really does evaluate the narrowing cast.
+  const auto unlimited = Execute(kQuery, table);
+  ASSERT_FALSE(unlimited.ok());
+  EXPECT_TRUE(unlimited.status().message().contains("out of range")) << unlimited.status();
+}
+
+TEST_F(SharedBuildsTest, LimitSkipsCheckedCastsInReadersOfTheSameHavingFilter) {
+  const auto schema =
+      arrow::schema({arrow::field("k", arrow::int64()), arrow::field("v", arrow::int64())});
+  const auto batch =
+      arrow::RecordBatch::Make(schema, 2, {testing::Int64s({7, 8}), testing::Int64s({7, 100'000})});
+  const auto table = std::make_shared<MemoryTable>(schema, arrow::RecordBatchVector{batch}, true);
+  table->set_claimed_rows(20'000'000);
+  constexpr std::string_view kQuery =
+      "WITH g AS (SELECT k, MIN(v) AS n FROM t GROUP BY k) "
+      "SELECT x FROM (SELECT k AS x FROM t UNION ALL "
+      "SELECT CAST(n AS SMALLINT) FROM g WHERE n > 0 UNION ALL "
+      "SELECT n FROM g WHERE n > 0) u";
+  const auto limited = Execute(std::string(kQuery) + " LIMIT 1", table);
+  ASSERT_TRUE(limited.ok()) << limited.status();
+  EXPECT_EQ(testing::SingleInt64(*limited->rows), 7);
+  EXPECT_EQ(limited->parts_scanned, 1);
   const auto unlimited = Execute(kQuery, table);
   ASSERT_FALSE(unlimited.ok());
   EXPECT_TRUE(unlimited.status().message().contains("out of range")) << unlimited.status();

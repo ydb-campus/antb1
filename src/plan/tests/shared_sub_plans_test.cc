@@ -1026,6 +1026,57 @@ LogicalNodePtr JoinedOnFirst(const LogicalNodePtr& left, const LogicalNodePtr& r
       .span = {}});
 }
 
+TEST(SharedSubPlansTest, MapsSharedHavingToTheProducerCountSlot) {
+  const auto left = Grouped("t", 10);
+  const auto right = Grouped("t", 20);
+  const auto reader = [](const LogicalNodePtr& group, std::uint32_t first, bool reordered,
+                         bool computed = false) {
+    const auto ids = OutputIds(*group);
+    ProjectNode project{.input = group,
+                        .columns = {{.index = 0, .id = ids.at(0)}, {.index = 1, .id = ids.at(1)}},
+                        .ids = {ColumnId{first}, ColumnId{first + 1}}};
+    if (reordered) {
+      std::swap(project.columns.front(), project.columns.back());
+    }
+    const int index = reordered ? 0 : 1;
+    BoundColumn column{.index = index, .id = project.ids.at(Narrow<std::size_t>(index))};
+    auto input = Node(std::move(project));
+    if (computed) {
+      column = BoundColumn{.index = 2, .id = ColumnId{first + 2}};
+      auto literal = std::make_shared<const Expr>(
+          Expr{.node = ConstantExpr{.value = {.type = LogicalType::kBigInt, .value = Int128{9}}},
+               .type = LogicalType::kBigInt});
+      input = Node(ComputeNode{.input = input, .exprs = {literal}, .ids = {column.id}});
+    }
+    const Predicate having{.column = column,
+                           .op = CompareOp::kGe,
+                           .constant = {.type = LogicalType::kBigInt, .value = Int128{9}}};
+    return Node(FilterNode{.input = std::move(input), .predicates = {having}});
+  };
+  const auto root = JoinedOnFirst(reader(left, 30, false), reader(right, 40, true));
+  const SharedConsumerFilters filters({.root = root, .output = {}});
+  SharedSubPlan shared{.members = {left, right}, .columns = {{0, 1}, {0, 1}}};
+  const auto producer = filters.Producer(shared);
+  const auto* filter = std::get_if<FilterNode>(producer.get());
+  ASSERT_NE(filter, nullptr);
+  EXPECT_EQ(filter->input, left);
+  ASSERT_EQ(filter->predicates.size(), 1U);
+  const auto& having = filter->predicates.front();
+  ASSERT_TRUE(having.column.has_value());
+  EXPECT_EQ(having.column->index, 1);
+  EXPECT_EQ(having.column->id, OutputIds(*left).at(1));
+  EXPECT_EQ(having.op, CompareOp::kGe);
+  EXPECT_EQ(std::get<Int128>(having.constant.value), 9);
+  const auto with_compute = JoinedOnFirst(reader(left, 30, false), reader(right, 40, true, true));
+  EXPECT_EQ(SharedConsumerFilters({.root = with_compute, .output = {}}).Producer(shared), left);
+  for (const int invalid : {-1, 2}) {
+    shared.columns[1][1] = invalid;
+    EXPECT_EQ(filters.Producer(shared), left);
+  }
+  shared.columns[1].pop_back();
+  EXPECT_EQ(filters.Producer(shared), left);
+}
+
 TEST(SharedSubPlansTest, MapsOnlyAliasesOfAGroupingKeyToTheUnderlyingScan) {
   const auto left = Grouped("t", 10);
   const auto right = Grouped("t", 20);
@@ -1077,6 +1128,16 @@ TEST(SharedSubPlansTest, MapsOnlyAliasesOfAGroupingKeyToTheUnderlyingScan) {
     EXPECT_EQ(std::get<Int128>(predicate.values[0].value), 4);
     EXPECT_EQ(std::get<Int128>(predicate.values[1].value), 9);
   }
+  const auto same_key =
+      JoinedOnFirst(reader(left, 30, 4, Alias::kGroupKey), reader(right, 40, 4, Alias::kGroupKey));
+  const auto producer = SharedConsumerFilters({.root = same_key, .output = {}}).Producer(shared);
+  const auto* group = std::get_if<GroupAggregateNode>(producer.get());
+  ASSERT_NE(group, nullptr);
+  const auto* below = std::get_if<FilterNode>(group->input.get());
+  ASSERT_NE(below, nullptr);
+  ASSERT_EQ(below->predicates.size(), 1U);
+  ASSERT_EQ(below->predicates.front().values.size(), 1U);
+  EXPECT_EQ(std::get<Int128>(below->predicates.front().values.front().value), 4);
 }
 
 TEST(SharedSubPlansTest, PreservesTheSlotOfAProjectedKeyInsideTheProducer) {

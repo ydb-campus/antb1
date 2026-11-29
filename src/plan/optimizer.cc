@@ -257,11 +257,19 @@ bool SameEquality(const Predicate& a, const Predicate& b) {
 std::optional<Predicate> ThroughProject(const ProjectNode& project, const Predicate& predicate,
                                         bool check_input_slot = false) {
   ANTB1_CHECK(predicate.column.has_value());  // the equality reads a column
-  const auto at = std::ranges::find(project.ids, predicate.column->id);
-  if (at == project.ids.end()) {
-    return std::nullopt;
+  std::size_t index = 0;
+  if (check_input_slot) {
+    if (!ReadsSlot(*predicate.column, project.ids)) {
+      return std::nullopt;
+    }
+    index = Narrow<std::size_t>(predicate.column->index);
+  } else {
+    const auto at = std::ranges::find(project.ids, predicate.column->id);
+    if (at == project.ids.end()) {
+      return std::nullopt;
+    }
+    index = Narrow<std::size_t>(at - project.ids.begin());
   }
-  const auto index = Narrow<std::size_t>(at - project.ids.begin());
   if (index >= project.columns.size() ||
       (!project.constants.empty() &&
        (index >= project.constants.size() || project.constants[index].has_value())) ||
