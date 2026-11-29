@@ -1558,8 +1558,7 @@ TEST_F(SharedBuildsTest, RequiresAnEstimateForASmallJoinedResult) {
 
 TEST_F(SharedBuildsTest, RequiresPlainInnerEquijoinsEvenWithASmallEstimate) {
   for (const std::string_view join :
-       {"t LEFT JOIN d ON t.v = d.k AND d.active = 1",
-        "t, d WHERE d.active = 1",
+       {"t LEFT JOIN d ON t.v = d.k AND d.active = 1", "t, d WHERE d.active = 1",
         "t JOIN d ON t.v = d.k AND t.k > d.active WHERE d.active = 1",
         "t JOIN (SELECT label, weight, k + 1 AS shifted FROM d WHERE active = 1) AS d "
         "ON t.v = d.shifted"}) {
