@@ -1304,10 +1304,19 @@ pairs and used about 143 KB for IN and 152 KB for NOT IN under a 1 MiB limit. Se
 **SQ12's first slice** answers three-valued correlated membership marks under OR, NOT and CASE for plain
 equality-correlated sets. One mark looks up the item and the other checks a grouped count of rows and non-NULL
 items for each binding. The match wins over NULL. An absent group returns FALSE, including for a NULL probe.
-The right input can be read twice only when its evaluation is safe. Residual and keyless correlations, per-binding
-projections that need deferred evaluation, and grouped mark sets still need SQ12 work. The largest one-thread
+The right input can be read twice only when its evaluation is safe. The largest one-thread
 synthetic case visited 7,488 pairs and used 2.46 MB of tracked peak memory. See the
 [mark profiling commands](../benchmarks.md#keyed-correlated-membership-marks).
+
+The residual membership slice uses the same two flags. The match can hash the item because every correlation
+predicate it skips is deterministic and nonthrowing. The NULL lookup retains the correlation keys and evaluates
+the remaining predicates before checking the probe and item for NULL. Without an equality correlation it uses
+bounded batches of candidate pairs. An outer-only condition gates an independent membership lookup.
+Proven non-NULL operands can eliminate the NULL lookup. With a non-NULL probe and a nullable item, that lookup
+reads only NULL items.
+Per-binding projections that need deferred evaluation and grouped mark sets
+still need SQ12 work. The 1,024-by-1,024 synthetic case visited 1,048,576 pairs in its NULL lookup.
+See the [residual mark profiling commands](../benchmarks.md#residual-correlated-membership-marks).
 
 After SQ12 and SQ13, the remaining order is SQ15, SQ16, SQ14 and SQ17, subject to the dependencies above.
 The plan comparison and benchmark rule applies to each slice.

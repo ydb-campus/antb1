@@ -3182,6 +3182,21 @@ class Builder {
                               allowed_.Has(Feature::kGroupBy) && item_bucket >= 75 &&
                               !item_rng.Percent(50);
     const std::size_t predicate_start = tokens_.size();
+    const auto maybe_mark = [&](Feature feature) {
+      if (!plain_outer_scan || !allowed_.Contains({feature, Feature::kBooleanExpressions}) ||
+          !item_rng.Percent(50)) {
+        return;
+      }
+      used_.Add({feature, Feature::kBooleanExpressions});
+      Symbol("(");
+      std::rotate(tokens_.begin() + static_cast<std::ptrdiff_t>(predicate_start), tokens_.end() - 1,
+                  tokens_.end());
+      Keyword("OR");
+      OuterColumn(c);
+      Keyword("IS");
+      Keyword("NULL");
+      Symbol(")");
+    };
     if (membership) {
       OuterValue(c, grouped_item ? *c.outer_key : *probe);
     }
@@ -3291,6 +3306,9 @@ class Builder {
       Symbol("<");
       OuterColumn(c);
       Symbol(")");
+      if (!checked && !outer_item) {
+        maybe_mark(Feature::kResidualMembershipMark);
+      }
       return;
     }
     if (keyless_exists) {
@@ -3400,21 +3418,10 @@ class Builder {
       InnerColumn(c, *c.inner_key);
     }
     Symbol(")");
-    // Wrap a subset of plain equality predicates after drawing their possible nested block
-    // and residual. Keep those shapes and some top-level predicates in the same stream.
-    if (membership && plain_outer_scan && item_bucket >= 50 && item_bucket < 75 && !residual &&
-        !used_.Has(Feature::kMiddleEqualityExists) &&
-        allowed_.Contains({Feature::kKeyedMembershipMark, Feature::kBooleanExpressions}) &&
-        item_rng.Percent(50)) {
-      used_.Add({Feature::kKeyedMembershipMark, Feature::kBooleanExpressions});
-      Symbol("(");
-      std::rotate(tokens_.begin() + static_cast<std::ptrdiff_t>(predicate_start), tokens_.end() - 1,
-                  tokens_.end());
-      Keyword("OR");
-      OuterColumn(c);
-      Keyword("IS");
-      Keyword("NULL");
-      Symbol(")");
+    // Keep the nested draw and some top-level predicates in the same stream.
+    if (membership && item_bucket >= 50 && item_bucket < 75 && (!residual || bounded_membership) &&
+        !used_.Has(Feature::kMiddleEqualityExists)) {
+      maybe_mark(residual ? Feature::kResidualMembershipMark : Feature::kKeyedMembershipMark);
     }
   }
 

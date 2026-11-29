@@ -1011,6 +1011,158 @@ struct Rewritten {
   bool pending_keyless_set_safety = false;
 };
 
+LogicalNodePtr FinishMembershipMark(JoinNode join, ColumnId null_mark, ColumnId& last_id) {
+  const ColumnId output = join.mark;
+  const ColumnId match{std::to_underlying(last_id) + 1};
+  last_id = match;
+  join.kind = JoinKind::kMark;
+  join.mark = match;
+  const auto flag = [](ColumnId id, std::string name) {
+    return ColumnValue(
+        BoundColumn{.id = id, .name = std::move(name), .type = LogicalType::kBoolean});
+  };
+  const auto found = flag(match, "membership_match");
+  const auto unknown = std::make_shared<const Expr>(Expr{
+      .node = ConstantExpr{.value = {.type = LogicalType::kBoolean, .value = std::monostate{}}},
+      .type = LogicalType::kBoolean,
+      .name = "NULL"});
+  const auto value = std::make_shared<const Expr>(
+      Expr{.node = CaseExpr{.whens = {found, flag(null_mark, "membership_unknown")},
+                            .thens = {found, unknown},
+                            .otherwise = found},
+           .type = LogicalType::kBoolean,
+           .name = "membership"});
+  const SourceSpan span = join.span;
+  return Make(
+      ComputeNode{.input = Make(std::move(join)), .exprs = {value}, .ids = {output}, .span = span});
+}
+
+ExprPtr CorrelationGate(std::span<const ExprPtr> predicates) {
+  if (predicates.size() == 1) {
+    return predicates.front();
+  }
+  return std::make_shared<const Expr>(
+      Expr{.node = BoolExpr{.op = BoolOp::kAnd, .args = {predicates.begin(), predicates.end()}},
+           .type = LogicalType::kBoolean,
+           .name = "correlation"});
+}
+
+// Each outer binding sees either an independent set or an empty set.
+LogicalNodePtr OuterGatedMembershipMark(JoinNode join, const JoinKey& membership,
+                                        ColumnId& last_id) {
+  const ColumnId output = join.mark;
+  const BoundColumn mark{.id = ColumnId{std::to_underlying(last_id) + 1},
+                         .name = "membership_match",
+                         .type = LogicalType::kBoolean};
+  last_id = mark.id;
+  const auto gate = CorrelationGate(join.residual);
+  join.keys = {membership};
+  join.residual.clear();
+  join.mark = mark.id;
+  const auto empty = IsNullValue(std::make_shared<const Expr>(
+      Expr{.node = ConstantExpr{.value = {.type = LogicalType::kInteger, .value = Int128{1}}},
+           .type = LogicalType::kInteger,
+           .name = "1"}));
+  const auto value = std::make_shared<const Expr>(
+      Expr{.node = CaseExpr{.whens = {gate}, .thens = {ColumnValue(mark)}, .otherwise = empty},
+           .type = LogicalType::kBoolean,
+           .name = "membership"});
+  const SourceSpan span = join.span;
+  return Make(
+      ComputeNode{.input = Make(std::move(join)), .exprs = {value}, .ids = {output}, .span = span});
+}
+
+// Follow only maps and row-removing operators. A join can introduce NULLs even for a
+// required input column, so do not look through it.
+bool MembershipValueIsNonNull(const LogicalNodePtr& node, ColumnId id) {
+  if (const auto* scan = std::get_if<ScanNode>(node.get())) {
+    const auto at = std::ranges::find(scan->ids, id);
+    if (at == scan->ids.end()) {
+      return false;
+    }
+    const int field = scan->fields.at(Narrow<std::size_t>(at - scan->ids.begin()));
+    for (int64_t part = 0; part < scan->table->num_parts(); ++part) {
+      const auto stats = scan->table->part_stats(part, field);
+      if (!stats.has_value() || stats->null_count != 0) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (const auto* project = std::get_if<ProjectNode>(node.get())) {
+    const auto at = std::ranges::find(project->ids, id);
+    if (at == project->ids.end()) {
+      return false;
+    }
+    const auto index = Narrow<std::size_t>(at - project->ids.begin());
+    if (!project->constants.empty() && project->constants[index].has_value()) {
+      return !std::holds_alternative<std::monostate>(project->constants[index]->value);
+    }
+    return MembershipValueIsNonNull(project->input, project->columns[index].id);
+  }
+  if (const auto* compute = std::get_if<ComputeNode>(node.get())) {
+    if (const ExprPtr* expr = DefinedBy(*compute, id)) {
+      if (const auto* constant = std::get_if<ConstantExpr>(&(*expr)->node)) {
+        return !std::holds_alternative<std::monostate>(constant->value.value);
+      }
+      const auto column = WidenedColumn(**expr);
+      return column.has_value() && MembershipValueIsNonNull(compute->input, *column);
+    }
+    return MembershipValueIsNonNull(compute->input, id);
+  }
+  if (std::holds_alternative<FilterNode>(*node) || std::holds_alternative<SortNode>(*node) ||
+      std::holds_alternative<LimitNode>(*node)) {
+    return MembershipValueIsNonNull(InputsOf(*node).front(), id);
+  }
+  return false;
+}
+
+// A residual needs the actual probe row to decide which candidates belong to its binding.
+// Hash the item for the match lookup. The second lookup tests NULLs only among surviving pairs.
+LogicalNodePtr CandidateMembershipMarks(JoinNode join, const JoinKey& membership,
+                                        ColumnId& last_id) {
+  const bool probe_non_null = MembershipValueIsNonNull(join.left, membership.left.id);
+  if (probe_non_null && MembershipValueIsNonNull(join.right, membership.right.id)) {
+    join.kind = JoinKind::kMark;
+    join.keys.push_back(membership);
+    return Make(std::move(join));
+  }
+  const ClonedInput input = CloneInput(join.right, last_id);
+  JoinNode unknown = join;
+  unknown.kind = JoinKind::kMark;
+  unknown.right = input.node;
+  for (JoinKey& key : unknown.keys) {
+    key.right = input.Rename(key.right);
+  }
+  for (ExprPtr& expr : unknown.residual) {
+    expr = MapColumns(expr, [&input](ColumnExpr column) {
+      if (const auto found = input.ids.find(column.id); found != input.ids.end()) {
+        column.id = found->second;
+      }
+      return column;
+    });
+  }
+  const BoundColumn item = input.Rename(membership.right);
+  if (probe_non_null) {
+    unknown.right =
+        Make(FilterNode{.input = unknown.right,
+                        .predicates = {{.kind = Predicate::Kind::kIsNull, .column = item}},
+                        .span = join.span});
+  } else {
+    unknown.residual.push_back(std::make_shared<const Expr>(Expr{
+        .node =
+            BoolExpr{.op = BoolOp::kOr, .args = {IsNullValue(membership.left), IsNullValue(item)}},
+        .type = LogicalType::kBoolean,
+        .name = "NULL membership"}));
+  }
+  const ColumnId null_mark{std::to_underlying(last_id) + 1};
+  last_id = null_mark;
+  unknown.mark = null_mark;
+  join.left = Make(std::move(unknown));
+  join.keys.push_back(membership);
+  return FinishMembershipMark(std::move(join), null_mark, last_id);
+}
+
 // Keyed NOT IN and membership marks use the membership key and per-binding row/NULL counts.
 // The grouped lookup visits at most one pair per outer row. Empty tuples have no group, so
 // they are FALSE even for a NULL probe. A mark needs both results because a match wins over NULL.
@@ -1077,28 +1229,7 @@ LogicalNodePtr MembershipLookups(JoinNode join, const JoinKey& membership, Colum
   if (!marked) {
     return Make(std::move(join));
   }
-  const ColumnId output = join.mark;
-  const ColumnId match = fresh();
-  join.kind = JoinKind::kMark;
-  join.mark = match;
-  const auto flag = [](ColumnId id, std::string name) {
-    return ColumnValue(
-        BoundColumn{.id = id, .name = std::move(name), .type = LogicalType::kBoolean});
-  };
-  const auto found = flag(match, "membership_match");
-  const auto unknown = std::make_shared<const Expr>(Expr{
-      .node = ConstantExpr{.value = {.type = LogicalType::kBoolean, .value = std::monostate{}}},
-      .type = LogicalType::kBoolean,
-      .name = "NULL"});
-  const auto value = std::make_shared<const Expr>(
-      Expr{.node = CaseExpr{.whens = {found, flag(null_mark, "membership_unknown")},
-                            .thens = {found, unknown},
-                            .otherwise = found},
-           .type = LogicalType::kBoolean,
-           .name = "membership"});
-  const SourceSpan span = join.span;
-  return Make(
-      ComputeNode{.input = Make(std::move(join)), .exprs = {value}, .ids = {output}, .span = span});
+  return FinishMembershipMark(std::move(join), null_mark, last_id);
 }
 
 // Each hash-based NOT IN reads its set twice. Keep the candidate-pair plan around a nested
@@ -1574,8 +1705,13 @@ arrow::Result<Rewritten> LiftJoin(const Correlation& correlation, const Spine& s
     right = std::move(mapped.right);
   }
   if (join.kind == JoinKind::kNullAwareMark) {
-    if (keys.empty() || !residual.empty()) {
-      return correlation.Refuse("without an equality key or with a candidate-pair predicate");
+    if (!residual.empty()) {
+      const auto pairs = Make(JoinNode{.kind = JoinKind::kInner, .left = left, .right = right});
+      if (!std::ranges::all_of(residual, [&](const ExprPtr& expr) {
+            return IsDeterministic(expr) && CanEvaluateOnUnmatchedRow(*expr, pairs);
+          })) {
+        return correlation.Refuse("with a potentially failing correlation predicate");
+      }
     }
     if (deferred_item != nullptr ||
         !std::ranges::all_of(
@@ -1592,7 +1728,8 @@ arrow::Result<Rewritten> LiftJoin(const Correlation& correlation, const Spine& s
   const bool keyless_existence = keys.empty() && !join.membership.has_value() &&
                                  (join.kind == JoinKind::kSemi || join.kind == JoinKind::kAnti ||
                                   join.kind == JoinKind::kMark);
-  const bool keyless_membership = keys.empty() && join.membership.has_value();
+  const bool keyless_membership =
+      keys.empty() && join.membership.has_value() && join.kind != JoinKind::kNullAwareMark;
   if (keyless_existence || keyless_membership) {
     const bool empty_outer =
         ReadsEmptyScan(left, /*recognize_zero_limit=*/true) &&
@@ -1651,14 +1788,24 @@ arrow::Result<Rewritten> LiftJoin(const Correlation& correlation, const Spine& s
       right = Make(LimitNode{.input = std::move(right), .limit = 0, .span = join.span});
     }
     Rewritten rewritten{.node = nullptr, .right = right};
-    rewritten.node = MembershipLookups(JoinNode{.kind = join.kind,
-                                                .left = std::move(left),
-                                                .right = std::move(right),
-                                                .keys = std::move(keys),
-                                                .mark = join.mark,
-                                                .estimate = left_rows,
-                                                .span = join.span},
-                                       *join.membership, last_id);
+    JoinNode mark{.kind = join.kind,
+                  .left = std::move(left),
+                  .right = std::move(right),
+                  .keys = std::move(keys),
+                  .residual = std::move(residual),
+                  .mark = join.mark,
+                  .build = BuildSide::kRight,
+                  .estimate = left_rows,
+                  .span = join.span};
+    if (!mark.keys.empty() && mark.residual.empty()) {
+      rewritten.node = MembershipLookups(std::move(mark), *join.membership, last_id);
+    } else if (mark.keys.empty() && std::ranges::all_of(mark.residual, [&](const ExprPtr& expr) {
+                 return !SidesOf(*expr, correlation.outer).inner;
+               })) {
+      rewritten.node = OuterGatedMembershipMark(std::move(mark), *join.membership, last_id);
+    } else {
+      rewritten.node = CandidateMembershipMarks(std::move(mark), *join.membership, last_id);
+    }
     return rewritten;
   }
   // EstimateRows looks through LIMIT. The limited build's proven bound is at most one row.
@@ -2188,13 +2335,7 @@ LogicalNodePtr IndependentNotIn(const JoinNode& join, const JoinKey& membership,
   lookup.mark = mark.id;
   lookup.build = BuildSide::kRight;
 
-  auto gate = predicates.front();
-  if (predicates.size() > 1) {
-    gate = std::make_shared<const Expr>(
-        Expr{.node = BoolExpr{.op = BoolOp::kAnd, .args = {predicates.begin(), predicates.end()}},
-             .type = LogicalType::kBoolean,
-             .name = "correlation"});
-  }
+  auto gate = CorrelationGate(predicates);
   const auto no_match = std::make_shared<const Expr>(
       Expr{.node = BoolExpr{.op = BoolOp::kNot, .args = {ColumnValue(mark)}},
            .type = LogicalType::kBoolean,

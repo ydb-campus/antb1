@@ -575,6 +575,32 @@ With `--memory-limit 8MiB`, the five-run median fell from 4.80 ms at `d304a73b` 
 memory fell from 2.53 MB to 66.44 KB. At `--memory-limit 1MiB`, the earlier plan fails and the new plan
 returns zero.
 
+## Residual correlated membership marks
+
+Generate the synthetic fixtures with `pixi run test -R '^fixtures[.]generate$'`. Use
+`pixi run antb1 explain --analyze --threads 1 --memory-limit 8MiB` and register
+`--table trips=build/dev/fixtures/star/trips.parquet` and `--table fleet=build/dev/fixtures/star/fleet.parquet`.
+
+```sql
+SELECT COUNT(*) FROM trips o WHERE o.tr_row >= 1024 AND o.tr_row < 2048
+AND (o.tr_dropoff IN (
+  SELECT i.fl_row FROM fleet i WHERE i.fl_row < 1024 AND i.fl_row > o.tr_row
+) OR o.tr_row < 0);
+```
+
+Every binding is empty after correlation. The NULL lookup examined 1,048,576 pairs on macOS. The five-run
+Debug median was 102.20 ms and tracked peak memory was 187.60 KB. Setting the upper probe bound to 1,040 and
+the set's row bound to 64 reduced the NULL lookup to 1,024 pairs, the median to 1.61 ms, and the peak to 75.96 KB.
+
+The following case uses an outer-only predicate. Register `--table edge=build/dev/fixtures/edge.parquet` as well.
+The independent lookup visited no candidate pairs and used 327.18 KB.
+
+```sql
+SELECT o.id, CASE WHEN o.id IN (SELECT i.fl_row FROM fleet i WHERE o.id >= 0)
+                  THEN 1 ELSE 0 END
+FROM edge o;
+```
+
 ## Queries derived from TPC-H
 
 No benchmark runs them yet. When one does, it uses the static build, and its numbers (per-query seconds and their

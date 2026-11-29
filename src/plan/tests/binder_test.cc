@@ -9986,9 +9986,10 @@ TEST(BinderTest, CorrelatedMembershipMarkRefusesUnprovedSetsAtTheirOperator) {
   const auto catalog = MakeCatalog();
   for (const auto& [subquery, reason] :
        std::to_array<std::pair<std::string_view, std::string_view>>({
-           {"SELECT u.i16 FROM u WHERE u.i64 < t.i64", "without an equality key"},
-           {"SELECT u.i16 FROM u WHERE u.i64 = t.i64 AND u.i32 > t.i32",
-            "candidate-pair predicate"},
+           {"SELECT u.i16 FROM u WHERE CAST(u.i64 AS SMALLINT) < t.i64",
+            "potentially failing correlation predicate"},
+           {"SELECT u.i16 FROM u WHERE u.i64 = t.i64 AND CAST(u.i32 AS SMALLINT) > t.i32",
+            "potentially failing correlation predicate"},
            {"SELECT CAST(u.i64 AS SMALLINT) FROM u WHERE u.i64 = t.i64", "failing"},
            {"SELECT u.i16 FROM u WHERE u.i64 = t.i64 ORDER BY CAST(u.i32 AS SMALLINT)",
             "ORDER BY item"},
@@ -10005,6 +10006,59 @@ TEST(BinderTest, CorrelatedMembershipMarkRefusesUnprovedSetsAtTheirOperator) {
     EXPECT_EQ(SpanText(sql, optimized.status()), "NOT IN");
     EXPECT_TRUE(optimized.status().message().contains(reason)) << optimized.status();
   }
+}
+
+TEST(BinderTest, ResidualMembershipMarkKeepsTheCorrelationOnBothLookups) {
+  const auto catalog = MakeCatalog();
+  for (const bool keyed : {false, true}) {
+    const auto sql = std::format(
+        "SELECT t.i16 FROM t WHERE t.i32 NOT IN (SELECT u.i16 FROM u "
+        "WHERE {}u.i64 < t.i64) OR t.i16 = 0",
+        keyed ? "u.i16 IS NOT DISTINCT FROM t.i16 AND " : "");
+    const auto bound = BindSql(sql, catalog);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto optimized = Optimize(*bound);
+    ASSERT_TRUE(optimized.ok()) << optimized.status();
+    const auto* match = testing::FirstJoin(*optimized);
+    ASSERT_NE(match, nullptr);
+    EXPECT_EQ(match->kind, JoinKind::kMark);
+    EXPECT_EQ(match->keys.size(), keyed ? 2U : 1U);
+    EXPECT_EQ(match->residual.size(), 1U);
+    const auto* unknown = testing::FirstJoin(LogicalPlan{.root = match->left, .output = {}});
+    ASSERT_NE(unknown, nullptr) << Explain(*optimized);
+    EXPECT_EQ(unknown->kind, JoinKind::kMark);
+    EXPECT_EQ(unknown->keys.size(), keyed ? 1U : 0U);
+    EXPECT_EQ(unknown->residual.size(), 2U);
+    EXPECT_EQ(PositionMismatch(*optimized), std::nullopt);
+  }
+}
+
+TEST(BinderTest, OuterOnlyMembershipMarkSharesOneIndependentSet) {
+  const auto bound = BindSql(
+      "SELECT t.i16 FROM t WHERE t.i32 IN "
+      "(SELECT u.i32 FROM u WHERE t.i16 > 0 AND t.i64 > 0) OR t.i16 = 0",
+      MakeCatalog());
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto optimized = Optimize(*bound);
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+  const auto* mark = testing::FirstJoin(*optimized);
+  ASSERT_NE(mark, nullptr);
+  EXPECT_EQ(mark->kind, JoinKind::kNullAwareMark);
+  EXPECT_EQ(mark->keys.size(), 1U);
+  EXPECT_TRUE(mark->residual.empty());
+  EXPECT_EQ(PositionMismatch(*optimized), std::nullopt);
+}
+
+TEST(BinderTest, ResidualMembershipMarkNeedsNoNullLookupForNonNullLiterals) {
+  const auto bound =
+      BindSql("SELECT i16 FROM t WHERE 0 IN (SELECT 1 FROM u WHERE u.i64 < t.i64) OR i16 = 0",
+              MakeCatalog());
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto optimized = Optimize(*bound);
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+  const auto plan = Explain(*optimized);
+  EXPECT_EQ(CountOf(plan, "Join MARK"), 1U) << plan;
+  EXPECT_EQ(PositionMismatch(*optimized), std::nullopt);
 }
 
 TEST(BinderTest, KeyedMembershipMarkLimitsBothBuildsOnlyForSafeEmptyProbes) {

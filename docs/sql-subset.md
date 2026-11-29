@@ -705,10 +705,14 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
   outer input, the query is unsupported (SQ9's general binding domains); a nonthrowing column or exact widening
   needs no such restriction. An equality between computed expressions on separate sides can supply that key.
   `IN`, `NOT IN`, `= ANY`, and `<> ALL` under `OR`, `NOT`, or `CASE` can use a three-valued
-  mark for a plain set correlated solely by equality or `IS NOT DISTINCT FROM`. An equal item
+  mark for a plain set with equality keys, safe residual predicates, or both. An equal item
   gives TRUE for `IN`, even alongside NULL items. Without a match, a NULL item or a NULL probe
   against a nonempty binding gives UNKNOWN. An empty binding gives FALSE even for a NULL probe.
-  The mark requires a safe probe, set input and materialized item. Other correlated marks remain
+  Equality-only sets use grouped NULL counts. Residual predicates restrict the candidate pairs
+  before the NULL check, including when there is no correlation equality key. An outer-only
+  predicate can use one independent lookup and gives an empty set when it is FALSE or NULL. The mark requires
+  deterministic, nonthrowing residuals and a safe probe, set input and materialized item.
+  Other correlated marks remain
   SQ12 work. A per-binding `LIMIT` or `OFFSET` that selects set values remains SQ14. A `LIMIT 0` in a
   membership conjunct already gives an empty set.
   A plain correlated `EXISTS` or `NOT EXISTS` with no usable equality uses a nested-loop semi, anti, or
