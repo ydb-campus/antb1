@@ -110,14 +110,60 @@ TEST(OptimizerTest, MovesSelectiveInnerJoinBelowAntiAfterFilterPushdown) {
   dimension->WithStats(0, 0, {.min = 1, .max = 20, .rows = 20})
       .WithStats(0, 1, {.min = 1, .max = 10, .rows = 20});
   ASSERT_TRUE(catalog.Register("dim", dimension).ok());
-  for (const auto& [filter, cast, moves] :
-       {std::tuple{" WHERE k = 4", "", true}, std::tuple{"", "", false},
-        std::tuple{" WHERE k = 4", " AND CAST(b.i32 AS SMALLINT) = 1", false}}) {
+  const auto fanout = std::make_shared<testing::FakeTable>(testing::AllTypesSchema(), 20);
+  fanout->WithStats(0, 0, {.min = 1, .max = 10, .rows = 20})
+      .WithStats(0, 1, {.min = 1, .max = 10, .rows = 20});
+  ASSERT_TRUE(catalog.Register("fanout", fanout).ok());
+  const auto flat = std::make_shared<testing::FakeTable>(testing::AllTypesSchema(), 20);
+  flat->WithStats(0, 0, {.min = 1, .max = 20, .rows = 20})
+      .WithStats(0, 1, {.min = 4, .max = 4, .rows = 20});
+  ASSERT_TRUE(catalog.Register("flat", flat).ok());
+  const auto large_dim = std::make_shared<testing::FakeTable>(testing::AllTypesSchema(), 200);
+  large_dim->WithStats(0, 0, {.min = 1, .max = 200, .rows = 200})
+      .WithStats(0, 1, {.min = 1, .max = 10, .rows = 200});
+  ASSERT_TRUE(catalog.Register("large_dim", large_dim).ok());
+  ASSERT_TRUE(catalog
+                  .Register("no_stats",
+                            std::make_shared<testing::FakeTable>(testing::AllTypesSchema(), 100))
+                  .ok());
+  ASSERT_TRUE(catalog
+                  .Register("almost_full",
+                            std::make_shared<testing::FakeTable>(testing::AllTypesSchema(), 95))
+                  .ok());
+  for (const auto& [from, filter, extra, moves, dimension_side] :
+       {std::tuple{"t a LEFT JOIN ok b ON a.i16 = b.i16, dim d", " WHERE k = 4", "", true,
+                   BuildSide::kRight},
+        std::tuple{"dim d, t a LEFT JOIN ok b ON a.i16 = b.i16", " WHERE k = 4", "", true,
+                   BuildSide::kLeft},
+        std::tuple{"t a LEFT JOIN ok b ON a.i16 = b.i16, dim d", "", "", false, BuildSide::kRight},
+        std::tuple{"t a LEFT JOIN ok b ON a.i16 = b.i16, dim d", " WHERE k = 11", "", false,
+                   BuildSide::kRight},
+        std::tuple{"t a LEFT JOIN ok b ON a.i16 = b.i16, fanout d", " WHERE k = 4", "", false,
+                   BuildSide::kRight},
+        std::tuple{"t a LEFT JOIN ok b ON a.i16 = b.i16, flat d", " WHERE k = 4", "", false,
+                   BuildSide::kRight},
+        std::tuple{"t a LEFT JOIN ok b ON a.i16 = b.i16, large_dim d", " WHERE k = 4", "", false,
+                   BuildSide::kRight},
+        std::tuple{"t a LEFT JOIN ok b ON a.i16 = b.i16, no_stats d", " WHERE k = 4", "", false,
+                   BuildSide::kRight},
+        std::tuple{"no_stats a LEFT JOIN ok b ON a.i16 = b.i16, dim d", " WHERE k = 4", "", false,
+                   BuildSide::kRight},
+        std::tuple{"t a LEFT JOIN u b ON a.i16 = b.i16, dim d", " WHERE k = 4", "", false,
+                   BuildSide::kRight},
+        std::tuple{"t a LEFT JOIN almost_full b ON a.i16 = b.i16, dim d", " WHERE k = 4", "", false,
+                   BuildSide::kRight},
+        std::tuple{"t a LEFT JOIN t b ON a.i16 = b.i16, dim d", " WHERE k = 4", "", false,
+                   BuildSide::kRight},
+        std::tuple{"t a LEFT JOIN ok b ON a.i16 = b.i16, dim d", " WHERE k = 4",
+                   " AND a.i32 = d.i32", false, BuildSide::kRight},
+        std::tuple{"t a LEFT JOIN t b ON a.i16 = b.i16 AND CAST(b.i32 AS SMALLINT) = 1, dim d", "",
+                   " AND d.i32 = 4", false, BuildSide::kRight},
+        std::tuple{"t a LEFT JOIN ok b ON a.i16 = b.i16, dim d", "",
+                   " AND d.i32 = 4 AND CAST(a.i32 AS SMALLINT) = 1", false, BuildSide::kRight}}) {
     const auto sql = std::format(
-        "SELECT k, n FROM (SELECT d.i32 AS k, COUNT(*) AS n FROM t a "
-        "LEFT JOIN t b ON a.i16 = b.i16{}, dim d "
-        "WHERE b.i16 IS NULL AND a.i16 = d.i16 GROUP BY d.i32) g{}",
-        cast, filter);
+        "SELECT k, n FROM (SELECT d.i32 AS k, COUNT(*) AS n FROM {} "
+        "WHERE b.i16 IS NULL AND a.i16 = d.i16{} GROUP BY d.i32) g{}",
+        from, extra, filter);
     SCOPED_TRACE(sql);
     const auto bound = BindSql(sql, catalog);
     ASSERT_TRUE(bound.ok()) << bound.status();
@@ -134,7 +180,8 @@ TEST(OptimizerTest, MovesSelectiveInnerJoinBelowAntiAfterFilterPushdown) {
       ASSERT_NE(inner, nullptr);
       EXPECT_EQ(inner->kind, JoinKind::kInner);
       EXPECT_EQ(inner->estimate, 10);
-      EXPECT_EQ(inner->build, BuildSide::kRight);
+      EXPECT_EQ(inner->build, dimension_side);
+      EXPECT_TRUE(top->prepare_probe_build_first);
       ASSERT_NE(testing::FirstJoin(fallback), nullptr);
       EXPECT_EQ(testing::FirstJoin(fallback)->kind, JoinKind::kInner);
       EXPECT_EQ(Explain(Optimized(*plan)), Explain(*plan));

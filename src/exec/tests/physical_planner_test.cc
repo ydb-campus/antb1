@@ -1362,6 +1362,61 @@ TEST_F(PhysicalPlannerTest, GroupedProbeRequiresBoundTypesAndIdsForEveryConjunct
   }
 }
 
+TEST_F(PhysicalPlannerTest, ReassociatedAntiPreparesDimensionBeforeReturns) {
+  for (const bool dimension_on_left : {false, true}) {
+    for (const bool empty_dimension : {false, true}) {
+      SCOPED_TRACE(dimension_on_left);
+      SCOPED_TRACE(empty_dimension);
+      const auto sales = Table(true);
+      const auto dim = Table(true);
+      const auto schema = arrow::schema({arrow::field("k", arrow::int64())});
+      const auto returns =
+          std::make_shared<MemoryTable>(schema,
+                                        arrow::RecordBatchVector{arrow::RecordBatch::Make(
+                                            schema, 3, {Int64s({10, 10, std::nullopt})})},
+                                        /*split=*/true);
+      if (empty_dimension) {
+        returns->FailPart(0);
+      }
+      const auto s = Node(plan::ScanNode{.table = sales, .fields = {0, 1}});
+      auto d = Node(plan::ScanNode{.table = dim, .fields = {0, 1}});
+      if (empty_dimension) {
+        // 45 falls inside a part's footer range, but is absent from the rows.
+        d = Node(
+            plan::FilterNode{.input = d,
+                             .predicates = {testing::Compare(Column(1, "y", LogicalType::kBigInt),
+                                                             plan::CompareOp::kEq, BigInt(45))}});
+      }
+      const auto id = Column(0, "x", LogicalType::kBigInt);
+      const auto inner = Node(plan::JoinNode{
+          .left = dimension_on_left ? d : s,
+          .right = dimension_on_left ? s : d,
+          .keys = {{.left = id, .right = id}},
+          .build = dimension_on_left ? plan::BuildSide::kLeft : plan::BuildSide::kRight});
+      const auto key = Column(dimension_on_left ? 3 : 1, "y", LogicalType::kBigInt);
+      const auto anti = Node(
+          plan::JoinNode{.kind = plan::JoinKind::kAnti,
+                         .left = inner,
+                         .right = Node(plan::ScanNode{.table = returns, .fields = {0}}),
+                         .keys = {{.left = key, .right = Column(0, "k", LogicalType::kBigInt)}},
+                         .prepare_probe_build_first = true});
+      const auto rows = Run(PlanOf(anti, 4));
+      ASSERT_NE(rows, nullptr);
+      if (empty_dimension) {
+        EXPECT_EQ(rows->num_rows(), 0);
+        EXPECT_FALSE(dim->scanned_parts().empty());
+        EXPECT_TRUE(returns->scanned_parts().empty());
+      } else {
+        auto keys = Int64Column(*rows, key.index);
+        std::ranges::sort(keys);
+        EXPECT_EQ(keys,
+                  (std::vector<std::optional<int64_t>>{std::nullopt, std::nullopt, std::nullopt,
+                                                       std::nullopt, 20, 40, 50, 70, 80}));
+      }
+    }
+  }
+}
+
 TEST_F(PhysicalPlannerTest, AnEmptyBuildPreservesErrorsFromInvalidGroupedProbeConstants) {
   const auto x = Column(0, "x", LogicalType::kBigInt);
   const auto scan = Node(plan::ScanNode{.table = Table(), .fields = {0}});

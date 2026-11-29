@@ -57,8 +57,8 @@ namespace {
 
 using OperatorResult = arrow::Result<std::unique_ptr<Operator>>;
 
-// The joins whose probes run in one part pipeline, and their builds, outermost join first: the
-// order in which the operator that runs the pipeline prepares them (PrepareBuilds). Made once per
+// The joins whose probes run in one part pipeline, and their builds, outermost join first.
+// PrepareBuilds can prepare a moved INNER's build before its ANTI parent. Made once per
 // pipeline, before the factory of its parts, so every part's probe reads the same build and no
 // part number of the pipeline ever reaches a build input.
 struct PipelineBuilds {
@@ -479,6 +479,10 @@ arrow::Result<std::shared_ptr<const PipelineBuilds>> PipelineBuildsOf(
                       consumer == nullptr ? nullptr : consumer->Child(1 + builds->builds.size())));
     builds->joins.push_back(join);
     builds->builds.push_back(std::move(build));
+    const auto count = builds->joins.size();
+    if (count >= 2 && builds->joins[count - 2]->prepare_probe_build_first) {
+      builds->builds[count - 2]->SetProbeBuild(builds->builds.back());
+    }
   }
   if (builds->builds.empty()) {
     return nullptr;

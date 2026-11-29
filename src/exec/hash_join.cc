@@ -446,12 +446,33 @@ bool EmptiesJoin(plan::JoinKind kind, const JoinTable& table) {
   return plan::EmptyBuildEmptiesJoin(kind) && table.num_rows() == 0;
 }
 
+bool JoinBuild::ProbeBuildIsEmpty() const {
+  return probe_build_ != nullptr && probe_build_->table() != nullptr &&
+         EmptiesJoin(probe_build_->kind(), *probe_build_->table());
+}
+
 arrow::Status PrepareBuilds(std::span<const std::shared_ptr<JoinBuild>> builds, ExecContext& ctx) {
-  for (const std::shared_ptr<JoinBuild>& build : builds) {
-    if (arrow::Status status = build->Prepare(ctx); !status.ok()) {
+  const auto prepare = [&](JoinBuild& build) {
+    const auto status = build.Prepare(ctx);
+    if (!status.ok()) {
       ReleaseBuilds(builds);
-      return status;
     }
+    return status;
+  };
+  for (std::size_t i = 0; i < builds.size(); ++i) {
+    const auto& build = builds[i];
+    if (build->probe_build() != nullptr) {
+      // The moved INNER is immediately below this ANTI in the pipeline. Keep its original
+      // build priority and skip both the anti build and later builds if it proves the probe empty.
+      ++i;
+      ANTB1_CHECK(i < builds.size());
+      ANTB1_CHECK(builds[i].get() == build->probe_build());
+      ARROW_RETURN_NOT_OK(prepare(*builds[i]));
+      if (build->ProbeBuildIsEmpty()) {
+        break;
+      }
+    }
+    ARROW_RETURN_NOT_OK(prepare(*build));
     if (EmptiesJoin(build->kind(), *build->table())) {
       break;  // no row comes out of its join: the joins below it are never probed
     }
@@ -1020,6 +1041,10 @@ arrow::Status HashJoinOperator::Open(ExecContext& ctx) {
 }
 
 arrow::Status HashJoinOperator::Start() {
+  if (build_->ProbeBuildIsEmpty()) {
+    End();
+    return arrow::Status::OK();
+  }
   if (prepares_) {
     ARROW_RETURN_NOT_OK(build_->Prepare(ctx_));
   }

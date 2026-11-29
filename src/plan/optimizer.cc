@@ -221,14 +221,15 @@ std::optional<int64_t> FilteredJoinRows(int64_t probe_rows, const LogicalNode& i
   }
   const auto domain =
       ColumnDomain(*scan->table, *key_field, estimates.Range(scan->table, *key_field));
-  if (!domain || *domain <= 0) {
+  // A domain below the table row count is evidence that one probe may expand into many rows.
+  if (!domain || *domain < *rows) {
     return std::nullopt;
   }
 
   // Use the strongest single restriction. Several filters may describe the same set of rows.
   int64_t kept = *rows;
   for (const Predicate& predicate : filter->predicates) {
-    if (!IsIntegerOrDateEquality(predicate)) {
+    if (!predicate.column || !IsIntegerOrDateEquality(predicate)) {
       continue;
     }
     if (const auto field = field_of(predicate.column->id)) {
@@ -246,6 +247,23 @@ std::optional<int64_t> FilteredJoinRows(int64_t probe_rows, const LogicalNode& i
   // alone gives a larger estimate than using the larger of the two key domains.
   const Int128 joined = Int128{probe_rows} * kept / *domain;
   return Int128ToInt64(std::max(Int128{1}, joined));
+}
+
+std::optional<int64_t> AntiSurvivorEstimate(const JoinNode& anti, int64_t probe_rows,
+                                            RowEstimates& estimates) {
+  std::vector<ColumnId> keys;
+  keys.reserve(anti.keys.size());
+  for (const JoinKey& key : anti.keys) {
+    keys.push_back(key.left.id);
+  }
+  const auto domain = DistinctValues(*anti.left, keys);
+  const auto build_rows = estimates.Rows(*anti.right);
+  if (!domain || !build_rows || *domain <= *build_rows || *build_rows < 0) {
+    return std::nullopt;
+  }
+  // In the uniform-key estimate, every build row can cover one distinct probe key. Counting
+  // all build rows allows for overlap even when the build's own filters lack estimates.
+  return Int128ToInt64(Int128{probe_rows} * (*domain - *build_rows) / *domain);
 }
 
 LogicalNodePtr ReassociatePreservedJoins(const LogicalNodePtr& node, JoinKind kind,
@@ -283,8 +301,8 @@ LogicalNodePtr ReassociatePreservedJoins(const LogicalNodePtr& node, JoinKind ki
   }
   std::optional<int64_t> joined = inner->estimate;
   if (kind == JoinKind::kAnti) {
-    // Keep both hash builds on the same inputs and require substantial estimated reduction
-    // before the anti probe. Its own selectivity is unknown.
+    // Keep both hash builds on the same inputs. Date-first has to produce fewer rows for
+    // the second join to probe than anti-first.
     const BuildSide dimension_build = outer_on_left ? BuildSide::kRight : BuildSide::kLeft;
     if (inner->keys.size() != 1 || inner->build != dimension_build) {
       return current;
@@ -292,7 +310,8 @@ LogicalNodePtr ReassociatePreservedJoins(const LogicalNodePtr& node, JoinKind ki
     const JoinKey& key = inner->keys.front();
     joined = FilteredJoinRows(*preserved_rows, *dimension, outer_on_left ? key.right : key.left,
                               estimates);
-    if (!joined || *joined > *preserved_rows / 2) {
+    const auto survivors = AntiSurvivorEstimate(*outer, *preserved_rows, estimates);
+    if (!joined || !survivors || *joined >= *survivors) {
       return current;
     }
   } else if (!joined || *joined >= *preserved_rows) {
@@ -307,6 +326,7 @@ LogicalNodePtr ReassociatePreservedJoins(const LogicalNodePtr& node, JoinKind ki
   below.needed_above.clear();
   JoinNode above = *outer;
   above.left = Make(std::move(below));
+  above.prepare_probe_build_first = kind == JoinKind::kAnti;
   above.estimate = kind == JoinKind::kAnti ? std::nullopt : joined;
   above.left_input_estimate = joined;
   above.needed_above.clear();

@@ -592,6 +592,9 @@ struct JoinNode {
   // Only on the lookup join in a deferred-dimension alternative. Verify that this column of
   // the right build and its surrogate join key each identify one non-NULL row before probing.
   std::optional<int> verify_dimension_business_field;
+  // A reassociated anti join still checks the INNER join's build first. An empty build
+  // eliminates the whole probe and must skip reading the anti join's right input.
+  bool prepare_probe_build_first = false;
 };
 
 // A correlated subquery before unnesting (ADR 0023), the formalization's dependent join: for each
