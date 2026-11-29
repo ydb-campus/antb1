@@ -1203,6 +1203,194 @@ void NoteSharedProducer(ProfileNode& slot, const plan::Table& table) {
   }
 }
 
+// All removed expressions must belong to this family. A single original value is used
+// unchanged, and unmatched rows supply NULL. Keep the original call slots distinct so
+// the group tables build and merge one accumulator per literal.
+std::optional<RoutedSums> FindRoutedSums(const plan::GroupAggregateNode& node,
+                                         const plan::ComputeNode& compute) {
+  const auto input_width = Narrow<int>(plan::OutputIds(*compute.input).size());
+  if (compute.exprs.size() != node.aggregates.size() || compute.exprs.size() < 2 ||
+      compute.exprs.size() > RoutedSums::kMaxBuckets ||
+      std::ranges::any_of(node.keys,
+                          [input_width](const auto& key) { return key.index >= input_width; })) {
+    return std::nullopt;
+  }
+  RoutedSums result;
+  for (std::size_t i = 0; i < node.aggregates.size(); ++i) {
+    const auto& call = node.aggregates[i];
+    if (call.kind != plan::AggKind::kSum || !call.arg || call.arg->index < input_width ||
+        std::cmp_greater_equal(call.arg->index - input_width, compute.exprs.size())) {
+      return std::nullopt;
+    }
+    const auto& expr = *compute.exprs[Narrow<std::size_t>(call.arg->index - input_width)];
+    const bool exact_sum =
+        (plan::IsInteger(expr.type) && expr.type != plan::LogicalType::kHugeInt) ||
+        (expr.type == plan::LogicalType::kDecimal &&
+         expr.type.width() <= plan::LogicalType::kMaxNarrowDecimalWidth);
+    const auto* conditional = std::get_if<plan::CaseExpr>(&expr.node);
+    if (!exact_sum || call.arg->type != expr.type || conditional == nullptr ||
+        conditional->whens.size() != 1 || conditional->thens.size() != 1 ||
+        !conditional->whens.front() || !conditional->thens.front() ||
+        conditional->thens.front()->type != expr.type) {
+      return std::nullopt;
+    }
+    if (conditional->otherwise) {
+      const auto* fallback = std::get_if<plan::ConstantExpr>(&conditional->otherwise->node);
+      if (fallback == nullptr || !std::holds_alternative<std::monostate>(fallback->value.value)) {
+        return std::nullopt;
+      }
+    }
+    const auto* value = std::get_if<plan::ColumnExpr>(&conditional->thens.front()->node);
+    const auto* condition = std::get_if<plan::PredicateExpr>(&conditional->whens.front()->node);
+    if (value == nullptr || condition == nullptr ||
+        condition->predicate.kind != plan::Predicate::Kind::kCompare ||
+        condition->predicate.op != plan::CompareOp::kEq || condition->operands.size() != 1 ||
+        !condition->operands.front() ||
+        condition->operands.front()->type != plan::LogicalType::kVarchar) {
+      return std::nullopt;
+    }
+    const auto* selector = std::get_if<plan::ColumnExpr>(&condition->operands.front()->node);
+    const auto* literal = std::get_if<std::string>(&condition->predicate.constant.value);
+    if (selector == nullptr || literal == nullptr || selector->index < 0 ||
+        selector->index >= input_width || value->index < 0 || value->index >= input_width ||
+        (i != 0 && (result.selector != selector->index || result.value != value->index))) {
+      return std::nullopt;
+    }
+    result.selector = selector->index;
+    result.value = value->index;
+    result.buckets.emplace_back(*literal, i);
+  }
+  std::ranges::sort(result.buckets, {}, &RoutedSums::Bucket::first);
+  if (std::ranges::adjacent_find(result.buckets, {}, &RoutedSums::Bucket::first) !=
+      result.buckets.end()) {
+    return std::nullopt;
+  }
+  return result;
+}
+
+// An integer key's inclusive range bounds its number of groups. Include a slot if
+// any part contains NULL, since the pre-aggregate groups even rows the join will drop.
+std::optional<Int128> ScanGroupDomain(const plan::ScanNode& scan, int field) {
+  std::optional<Int128> min;
+  std::optional<Int128> max;
+  bool nullable = false;
+  for (int64_t part = 0; part < scan.table->num_parts(); ++part) {
+    const auto stats = scan.table->part_stats(part, field);
+    if (!stats || stats->null_count < 0 || stats->null_count > stats->rows) {
+      return std::nullopt;
+    }
+    nullable |= stats->null_count > 0;
+    if (stats->rows == stats->null_count) {
+      continue;
+    }
+    if (!stats->min || !stats->max || *stats->min > *stats->max) {
+      return std::nullopt;
+    }
+    min = std::min(min.value_or(*stats->min), *stats->min);
+    max = std::max(max.value_or(*stats->max), *stats->max);
+  }
+  return (min ? *max - *min + 1 : Int128{0}) + (nullable ? 1 : 0);
+}
+
+// If all SUMs use the same exact value and the selector comes entirely from the
+// lookup, factor them into one subtotal per fact key and join key. Only those
+// subtotals need to probe the lookup and evaluate the CASE expressions.
+plan::LogicalNodePtr PreaggregateConditionalSums(const plan::LogicalNodePtr& node) {
+  if (const auto* project = std::get_if<plan::ProjectNode>(node.get())) {
+    auto input = PreaggregateConditionalSums(project->input);
+    return input == project->input ? node : plan::WithInputs(*node, {std::move(input)});
+  }
+  const auto* group = std::get_if<plan::GroupAggregateNode>(node.get());
+  const auto* compute =
+      group == nullptr ? nullptr : std::get_if<plan::ComputeNode>(group->input.get());
+  const auto* join =
+      compute == nullptr ? nullptr : std::get_if<plan::JoinNode>(compute->input.get());
+  if (join == nullptr || join->kind != plan::JoinKind::kInner ||
+      join->build != plan::BuildSide::kRight || join->keys.size() != 1 || !join->residual.empty() ||
+      join->keys.front().null_equal || join->keys.front().left.type != plan::LogicalType::kBigInt ||
+      join->verify_dimension_business_field || group->keys.size() != 2) {
+    return node;
+  }
+  const auto* fact = std::get_if<plan::ScanNode>(join->left.get());
+  const auto sums = FindRoutedSums(*group, *compute);
+  if (fact == nullptr || !sums) {
+    return node;
+  }
+  const auto width = Narrow<int>(fact->fields.size());
+  const auto fact_key = group->keys[0].index < width ? 0U : 1U;
+  const auto& key = group->keys[fact_key];
+  const auto& join_key = join->keys.front().left;
+  if (sums->selector < width || sums->value >= width || key.index >= width ||
+      group->keys[1U - fact_key].index < width || key.id == join_key.id ||
+      !plan::IsInteger(key.type) || key.type == plan::LogicalType::kHugeInt) {
+    return node;
+  }
+  // Cap the size of the extra hash table, even with a very large fact scan.
+  constexpr int64_t kMaxSubtotals = 1 << 20;
+  constexpr int64_t kMinReduction = 16;
+  const auto limit =
+      std::min(kMaxSubtotals, fact->table->exact_row_count().value_or(0) / kMinReduction);
+  if (limit <= 0) {
+    return node;
+  }
+  const auto group_domain = ScanGroupDomain(*fact, fact->fields[Narrow<std::size_t>(key.index)]);
+  const auto join_domain =
+      ScanGroupDomain(*fact, fact->fields[Narrow<std::size_t>(join_key.index)]);
+  if (!group_domain || !join_domain || *group_domain == 0 || *join_domain > limit / *group_domain) {
+    return node;
+  }
+
+  const auto first_id = std::to_underlying(plan::MaxColumnId(*node));
+  if (first_id > std::numeric_limits<std::uint32_t>::max() - 3) {
+    return node;
+  }
+  const plan::ColumnId grouped_key{first_id + 1};
+  const plan::ColumnId grouped_join_key{first_id + 2};
+  const plan::ColumnId subtotal_id{first_id + 3};
+  const auto& expr = *compute->exprs.front();
+  const auto sum_type = group->aggregates.front().type;
+  const plan::BoundColumn value{.index = sums->value,
+                                .id = fact->ids[Narrow<std::size_t>(sums->value)],
+                                .name = std::get<plan::CaseExpr>(expr.node).thens.front()->name,
+                                .type = expr.type};
+  // Each contribution fits a 64-bit value and the row count fits int64. A subtotal
+  // therefore fits both HUGEINT and DECIMAL(38, scale), even for unmatched groups.
+  plan::JoinNode lookup = *join;
+  lookup.left = std::make_shared<const plan::LogicalNode>(
+      plan::GroupAggregateNode{.input = join->left,
+                               .keys = {key, join_key},
+                               .key_ids = {grouped_key, grouped_join_key},
+                               .aggregates = {{.kind = plan::AggKind::kSum,
+                                               .arg = value,
+                                               .type = sum_type,
+                                               .id = subtotal_id,
+                                               .span = group->aggregates.front().span}},
+                               .span = group->span});
+  lookup.keys.front().left.id = grouped_join_key;
+  lookup.needed_above.clear();
+  lookup.estimate = limit;
+  lookup.left_input_estimate = limit;
+
+  auto routed = *compute;
+  routed.input = std::make_shared<const plan::LogicalNode>(std::move(lookup));
+  for (auto& current : routed.exprs) {
+    auto conditional = std::get<plan::CaseExpr>(current->node);
+    const auto name = conditional.thens.front()->name;
+    conditional.thens.front() = std::make_shared<const plan::Expr>(
+        plan::Expr{.node = plan::ColumnExpr{.id = subtotal_id}, .type = sum_type, .name = name});
+    conditional.otherwise.reset();  // the original fallback was NULL
+    current = std::make_shared<const plan::Expr>(
+        plan::Expr{.node = std::move(conditional), .type = sum_type, .name = current->name});
+  }
+  auto final = *group;
+  final.input = std::make_shared<const plan::LogicalNode>(std::move(routed));
+  final.keys[fact_key].id = grouped_key;
+  for (auto& call : final.aggregates) {
+    call.arg->type = sum_type;
+  }
+  return plan::ResolveSubtreePositions(std::make_shared<const plan::LogicalNode>(std::move(final)));
+}
+
 struct Builder {
   std::optional<int64_t> part;     // inside the pipeline of this part
   ProfileNode* slot = nullptr;     // the profile node of the operator built (nullptr: no profile)
@@ -1528,6 +1716,11 @@ struct Builder {
                          const std::vector<plan::Predicate>* split = nullptr,
                          ProfileNode* guard_profile = nullptr) const {
     if (const plan::ScanNode* scan = PipelineScan(node.input)) {
+      const auto* compute = std::get_if<plan::ComputeNode>(node.input.get());
+      auto routed_sums = compute != nullptr && split == nullptr && !check_widened_build
+                             ? FindRoutedSums(node, *compute)
+                             : std::nullopt;
+      const auto& input = routed_sums ? compute->input : node.input;
       // A filter the join above offered, if its key is one this aggregate **groups by**: then the
       // filter drops whole groups and never changes a surviving group's value, which is the whole
       // correctness argument. On any other column it would corrupt every aggregate, so the key has
@@ -1544,7 +1737,7 @@ struct Builder {
         }
       }
       // Grouped per part, the parts' groups merged in part order.
-      ARROW_ASSIGN_OR_RAISE(Parts parts, PartsOf(node.input, *scan, slot, nullptr, below));
+      ARROW_ASSIGN_OR_RAISE(Parts parts, PartsOf(input, *scan, slot, nullptr, below));
       // The widened producer contains at most one join. Refuse it without reading its lookup
       // when the probe would request D2 and the lookup is certain to exceed its exact-key cap.
       if (check_widened_build && parts.count > 0 &&
@@ -1553,7 +1746,10 @@ struct Builder {
         return std::unique_ptr<Operator>{};
       }
       ARROW_ASSIGN_OR_RAISE(auto sample, parts.pipeline(0));
-      const int width = sample->output_schema()->num_fields();
+      // The accumulator declarations keep their original, distinct computed argument slots.
+      // The routed update reads the common source value column instead.
+      const int width = sample->output_schema()->num_fields() +
+                        (routed_sums ? Narrow<int>(routed_sums->buckets.size()) : 0);
       std::vector<PredicateEvaluator> domain_predicates;
       if (split != nullptr) {
         for (auto predicate : *split) {
@@ -1587,6 +1783,9 @@ struct Builder {
           std::move(parts.pipeline), parts.count, width, node.keys, node.aggregates,
           serial.output_schema(),
           top_n == nullptr ? std::nullopt : std::optional<PartitionTopN>(*top_n));
+      if (routed_sums) {
+        op->RouteConditionalSums(std::move(*routed_sums));
+      }
       if (!domain_predicates.empty()) {
         op->SplitDomains(std::move(domain_predicates),
                          guard_profile == nullptr ? nullptr : guard_profile->Child(0));
@@ -1990,6 +2189,10 @@ OperatorResult BuildUnconditionalPlan(const plan::LogicalPlan& plan, ProfileNode
       consumer_filters.emplace(plan);
     }
     auto node = PreparePhysicalJoins(consumer_filters->Producer(group));
+    if (group.require_unique_join_build && !group.widens_join_build &&
+        !group.separate_partition_states) {
+      node = PreaggregateConditionalSums(node);
+    }
     const auto* widened =
         group.widens_join_build ? std::get_if<plan::GroupAggregateNode>(node.get()) : nullptr;
     const bool split = group.separate_partition_states;
@@ -2061,7 +2264,8 @@ OperatorResult BuildUnconditionalPlan(const plan::LogicalPlan& plan, ProfileNode
     shared.push_back(SharedBuild{.table = std::move(table),
                                  .first_producer = std::move(op),
                                  .make_producer = std::move(make_producer),
-                                 .join_filter = join_filter});
+                                 .join_filter = join_filter,
+                                 .require_unique_join_build = group.require_unique_join_build});
     return arrow::Status::OK();
   };
   for (const auto& group : groups) {

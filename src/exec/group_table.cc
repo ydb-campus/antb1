@@ -376,8 +376,14 @@ arrow::Status GroupTable::Consume(const arrow::RecordBatch& rows,
   return Update([&] { return ConsumeRows(rows, group_ids_out); });
 }
 
+arrow::Status GroupTable::ConsumeRouted(const arrow::RecordBatch& rows, const RoutedSums& routing) {
+  ANTB1_CHECK(!program_);
+  return Update([&] { return ConsumeRows(rows, nullptr, &routing); });
+}
+
 arrow::Status GroupTable::ConsumeRows(const arrow::RecordBatch& rows,
-                                      std::vector<std::uint32_t>* group_ids_out) {
+                                      std::vector<std::uint32_t>* group_ids_out,
+                                      const RoutedSums* routing) {
   const std::int64_t n = rows.num_rows();
   std::vector<std::uint32_t> no_keys;
   KeyIds ids;  // holds the group ids until the states have consumed the rows
@@ -413,6 +419,10 @@ arrow::Status GroupTable::ConsumeRows(const arrow::RecordBatch& rows,
       }
       ARROW_RETURN_NOT_OK(AddGroups(after, std::move(first)));
     }
+  }
+  if (routing != nullptr) {
+    ARROW_RETURN_NOT_OK(ConsumeRoutedSums(*routing, rows, group_ids, states_));
+    return Account();
   }
   for (std::size_t i = 0; i < aggregates_.size(); ++i) {
     const plan::AggregateCall& call = aggregates_[i];

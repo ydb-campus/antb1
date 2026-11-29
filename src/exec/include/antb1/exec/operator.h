@@ -51,6 +51,8 @@ struct ExecContext {
   std::shared_ptr<plan::ScanContext> scans = nullptr;
   // A combined equality-domain producer may only scan the union of its members' parts.
   CombinedJoinFilter join_filter = CombinedJoinFilter::kOrdinary;
+  // A shared aggregate's result only passed its size estimate with a unique lookup.
+  bool require_unique_join_build = false;
   // The caller can retry this execution with a fresh tree after an allocation failure. Set
   // before fetching speculative probe input, including when only the backend limits allocations.
   // A null pointer requests serial probes (the retry, or a caller without a retry boundary).

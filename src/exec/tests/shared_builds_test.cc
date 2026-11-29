@@ -23,6 +23,7 @@
 #include <arrow/api.h>
 #include <gtest/gtest.h>
 
+#include "antb1/common/narrow.h"
 #include "antb1/exec/key_filter.h"
 #include "antb1/exec/memory_budget.h"
 #include "antb1/exec/operator.h"
@@ -184,6 +185,70 @@ int64_t MetricSum(const ProfileNode& node, std::string_view name) {
     result += MetricSum(*child, name);
   }
   return result;
+}
+
+TEST_F(SharedBuildsTest, RoutesExclusiveConditionalSumsOnOriginalValues) {
+  const auto decimal = plan::ToArrow(plan::LogicalType::Decimal(12, 2));
+  const auto schema =
+      arrow::schema({arrow::field("k", arrow::int64()), arrow::field("tag", arrow::binary()),
+                     arrow::field("amount", decimal)});
+  std::vector<std::optional<int64_t>> keys;
+  std::vector<std::optional<std::string>> tags;
+  std::vector<std::optional<std::string>> amounts;
+  for (int i = 0; i < 400; ++i) {
+    keys.emplace_back(1);
+    tags.emplace_back("x");
+    amounts.emplace_back("10");
+  }
+  keys.insert(keys.end(), {1, 1, 2, 2, 3, 4});
+  tags.insert(tags.end(), {"y", "x", "other", std::nullopt, "x", "y"});
+  amounts.insert(amounts.end(), {"0", "-15", "100", "200", std::nullopt, "7"});
+  const auto batch = arrow::RecordBatch::Make(
+      schema, Narrow<int64_t>(keys.size()),
+      {testing::Int64s(keys), testing::Strings(tags), testing::Decimals(12, 2, amounts)});
+  const auto table = std::make_shared<MemoryTable>(
+      schema, arrow::RecordBatchVector{batch->Slice(0, 300), batch->Slice(300)}, /*split=*/true);
+
+  constexpr std::string_view kQuery =
+      "SELECT k, SUM(CASE WHEN {} THEN amount ELSE {} END) AS a,"
+      " SUM(CASE WHEN tag='y' THEN amount END) AS b FROM t GROUP BY k ORDER BY k";
+  auto run = [&](const std::shared_ptr<MemoryTable>& source, int64_t batch_size,
+                 std::string_view condition, std::string_view otherwise,
+                 ProfileNode& profile) -> arrow::Result<std::shared_ptr<arrow::Table>> {
+    ARROW_ASSIGN_OR_RAISE(const auto plan,
+                          PlanOf(std::format(kQuery, condition, otherwise), source));
+    ARROW_ASSIGN_OR_RAISE(auto op, BuildPhysicalPlan(plan, &profile));
+    ExecContext ctx{.batch_size = batch_size};
+    return Drain(*op, ctx);
+  };
+  for (const std::string_view otherwise : {"NULL", "0"}) {
+    SCOPED_TRACE(otherwise);
+    ProfileNode routed_profile;
+    ProfileNode control_profile;
+    const auto routed = run(table, 1024, "tag='x'", otherwise, routed_profile);
+    ASSERT_TRUE(routed.ok()) << routed.status();
+    const auto control = run(table, 1024, "tag IN ('x','never')", otherwise, control_profile);
+    ASSERT_TRUE(control.ok()) << control.status();
+    EXPECT_TRUE((*routed)->Equals(**control));
+    EXPECT_EQ(MetricSum(routed_profile, "routed_sums"), otherwise == "NULL" ? 2 : 0);
+    EXPECT_EQ(MetricSum(control_profile, "routed_sums"), 0);
+  }
+
+  for (std::size_t i = 0; i < keys.size(); ++i) {
+    keys[i] = Narrow<int64_t>(i);
+  }
+  const auto distinct = batch->SetColumn(0, schema->field(0), testing::Int64s(keys)).ValueOrDie();
+  const auto many_groups =
+      std::make_shared<MemoryTable>(schema, arrow::RecordBatchVector{distinct}, /*split=*/true);
+  ProfileNode routed_profile;
+  ProfileNode control_profile;
+  const auto routed = run(many_groups, 64, "tag='x'", "NULL", routed_profile);
+  ASSERT_TRUE(routed.ok()) << routed.status();
+  const auto control = run(many_groups, 64, "tag IN ('x','never')", "NULL", control_profile);
+  ASSERT_TRUE(control.ok()) << control.status();
+  EXPECT_TRUE((*routed)->Equals(**control));
+  EXPECT_EQ(MetricSum(routed_profile, "routed_sums"), 2);
+  EXPECT_GT(MetricSum(routed_profile, "raw_rows"), 0);
 }
 
 arrow::Result<std::shared_ptr<arrow::Table>> RunPeriods(const plan::LogicalPlan& plan,
@@ -1619,6 +1684,169 @@ TEST_F(SharedBuildsTest, SharesASelectiveJoinAcrossOrderedAggregateBranches) {
   ASSERT_TRUE(control.ok()) << control.status();
   EXPECT_TRUE((*control)->Equals(**shared));
   EXPECT_EQ(MetricSum(ordinary, "shared_rows"), 0);
+}
+
+TEST_F(SharedBuildsTest, SizesSharedGroupsUsingTheRangeOfAUniqueJoinBuild) {
+  constexpr std::string_view kSql =
+      "WITH g AS (SELECT f.shop, d.bucket, SUM(f.shop + d.bucket) AS total "
+      "FROM f {} d ON {} GROUP BY {}) "
+      "SELECT a.shop,a.bucket,a.total,b.total FROM g a JOIN g b "
+      "ON a.shop=b.shop AND a.bucket=b.bucket ORDER BY a.shop,a.bucket";
+  constexpr int64_t kShops = 200;
+  constexpr int64_t kDimensionRows = 60'000;
+  const auto fact_schema =
+      arrow::schema({arrow::field("shop", arrow::int64()), arrow::field("day", arrow::int64())});
+  const auto dimension_schema =
+      arrow::schema({arrow::field("day", arrow::int64()), arrow::field("bucket", arrow::int64())});
+  std::vector<std::optional<int64_t>> shops;
+  std::vector<std::optional<int64_t>> days;
+  for (int64_t shop = 0; shop < kShops; ++shop) {
+    shops.emplace_back(shop);
+    days.emplace_back(shop % 2);
+  }
+  const auto fact_batch = arrow::RecordBatch::Make(fact_schema, kShops,
+                                                   {testing::Int64s(shops), testing::Int64s(days)});
+  for (bool duplicate_key : {false, true}) {
+    SCOPED_TRACE(duplicate_key);
+    std::vector<std::optional<int64_t>> keys;
+    std::vector<std::optional<int64_t>> buckets;
+    for (int64_t row = 0; row < kDimensionRows; ++row) {
+      keys.emplace_back(duplicate_key && row == 2 ? 0 : row);
+      buckets.emplace_back(row);
+    }
+    const auto dimension_batch = arrow::RecordBatch::Make(
+        dimension_schema, kDimensionRows, {testing::Int64s(keys), testing::Int64s(buckets)});
+    const auto dimension = std::make_shared<MemoryTable>(
+        dimension_schema, arrow::RecordBatchVector{dimension_batch}, /*split=*/true);
+    auto run = [&](std::string_view query, bool large,
+                   bool expect_unique_guard) -> arrow::Result<ExecutionResult> {
+      const auto parsed = sql::Parse(query);
+      if (!parsed) {
+        return arrow::Status::Invalid("parse failed");
+      }
+      const auto fact = std::make_shared<MemoryTable>(
+          fact_schema, arrow::RecordBatchVector{fact_batch}, /*split=*/true);
+      if (large) {
+        fact->set_claimed_rows(20'000'000);
+      }
+      plan::Catalog catalog;
+      ARROW_RETURN_NOT_OK(catalog.Register("f", fact));
+      ARROW_RETURN_NOT_OK(catalog.Register("d", dimension));
+      ARROW_ASSIGN_OR_RAISE(const auto bound, plan::Bind(*parsed, catalog, {}));
+      ARROW_ASSIGN_OR_RAISE(const auto optimized, plan::Optimize(bound));
+      EXPECT_EQ(std::ranges::any_of(plan::MaterializableSubPlans(optimized),
+                                    &plan::SharedSubPlan::require_unique_join_build),
+                expect_unique_guard);
+      return ExecutePlan(optimized, fact);
+    };
+    const auto query = std::format(kSql, "JOIN", "f.day=d.day", "d.bucket,f.shop");
+    const auto actual = run(query, true, true);
+    ASSERT_TRUE(actual.ok()) << actual.status();
+    const auto independent = run(query, false, false);
+    ASSERT_TRUE(independent.ok()) << independent.status();
+    EXPECT_TRUE(actual->rows->Equals(*independent->rows));
+    EXPECT_EQ(independent->parts_scanned, 2);
+    EXPECT_EQ(actual->parts_scanned, duplicate_key ? 2 : 1);
+    EXPECT_EQ(actual->shared_fallbacks, duplicate_key ? 1 : 0);
+    if (!duplicate_key) {
+      EXPECT_EQ(actual->shared_rows, kShops);
+      for (const auto& rejected :
+           {std::format(kSql, "LEFT JOIN", "f.day=d.day", "f.shop,d.bucket"),
+            std::format(kSql, "JOIN", "f.day IS NOT DISTINCT FROM d.day", "f.shop,d.bucket"),
+            std::format(kSql, "JOIN", "f.day=d.day AND f.shop<>d.bucket", "f.shop,d.bucket"),
+            std::format(kSql, "JOIN", "f.day=d.day", "f.shop,d.bucket,f.day")}) {
+        SCOPED_TRACE(rejected);
+        const auto declined = run(rejected, true, false);
+        ASSERT_TRUE(declined.ok()) << declined.status();
+      }
+    }
+  }
+}
+
+TEST_F(SharedBuildsTest, PreaggregatesExactConditionalSumsBeforeTheLookup) {
+  constexpr std::string_view kSql =
+      "WITH g AS (SELECT f.site, d.cohort, "
+      "SUM(CASE WHEN d.kind='a' THEN f.amount END) AS a, "
+      "SUM(CASE WHEN d.kind='b' THEN f.amount ELSE NULL END) AS b "
+      "FROM f JOIN d ON f.code=d.code GROUP BY f.site,d.cohort) "
+      "SELECT x.site,x.cohort,x.a,x.b,y.a,y.b FROM g x JOIN g y "
+      "ON x.site IS NOT DISTINCT FROM y.site AND x.cohort=y.cohort ORDER BY x.site,x.cohort";
+  const auto fact_schema =
+      arrow::schema({arrow::field("site", arrow::int64()), arrow::field("code", arrow::int64()),
+                     arrow::field("amount", plan::ToArrow(plan::LogicalType::Decimal(18, 2)))});
+  const auto dimension_schema =
+      arrow::schema({arrow::field("code", arrow::int64()), arrow::field("cohort", arrow::int64()),
+                     arrow::field("kind", arrow::binary())});
+  std::vector<std::optional<int64_t>> sites{0, 0, 0, 0, 0, 0, 199, std::nullopt, 0};
+  std::vector<std::optional<int64_t>> fact_codes{0, 1, 0, 2, 3, 4, 0, 1, std::nullopt};
+  std::vector<std::optional<std::string>> amounts{
+      "900000000000000000", "2", "900000000000000000", "7", "8", "9", std::nullopt, "10", "-11"};
+  for (int64_t site = 1; site < 199; ++site) {
+    sites.emplace_back(site);
+    fact_codes.emplace_back(site % 2);
+    amounts.emplace_back("1");
+  }
+  const auto fact_batch = arrow::RecordBatch::Make(
+      fact_schema, Narrow<int64_t>(sites.size()),
+      {testing::Int64s(sites), testing::Int64s(fact_codes), testing::Decimals(18, 2, amounts)});
+  constexpr int64_t kDimensionRows = 60'000;
+  MemoryBudget budget(std::nullopt);
+  for (const bool duplicate : {false, true}) {
+    SCOPED_TRACE(duplicate);
+    std::vector<std::optional<int64_t>> codes;
+    std::vector<std::optional<int64_t>> cohorts;
+    std::vector<std::optional<std::string>> kinds;
+    for (int64_t row = 0; row < kDimensionRows; ++row) {
+      codes.emplace_back((duplicate && row == 4) ? 0 : (row == 4 ? 5 : row));
+      cohorts.emplace_back(row < 4 ? 0 : row);
+      kinds.emplace_back(row < 2 ? "a" : (row == 2 ? "b" : "other"));
+    }
+    // Leave code 4 unmatched. The duplicate case builds two rows for code 0.
+    codes[5] = kDimensionRows;
+    kinds[3] = std::nullopt;
+    const auto dimension_batch = arrow::RecordBatch::Make(
+        dimension_schema, kDimensionRows,
+        {testing::Int64s(codes), testing::Int64s(cohorts), testing::Strings(kinds)});
+    const auto dimension = std::make_shared<MemoryTable>(
+        dimension_schema, arrow::RecordBatchVector{dimension_batch}, /*split=*/true);
+    auto run = [&](bool large,
+                   ProfileNode& profile) -> arrow::Result<std::shared_ptr<arrow::Table>> {
+      const auto fact = std::make_shared<MemoryTable>(
+          fact_schema, arrow::RecordBatchVector{fact_batch->Slice(0, 2), fact_batch->Slice(2)},
+          /*split=*/true);
+      if (large) {
+        fact->set_claimed_rows(20'000'000);
+      }
+      plan::Catalog catalog;
+      ARROW_RETURN_NOT_OK(catalog.Register("f", fact));
+      ARROW_RETURN_NOT_OK(catalog.Register("d", dimension));
+      const auto parsed = sql::Parse(kSql);
+      if (!parsed) {
+        return arrow::Status::Invalid("parse failed");
+      }
+      ARROW_ASSIGN_OR_RAISE(const auto bound, plan::Bind(*parsed, catalog, {}));
+      ARROW_ASSIGN_OR_RAISE(const auto optimized, plan::Optimize(bound));
+      EXPECT_EQ(std::ranges::any_of(plan::MaterializableSubPlans(optimized),
+                                    &plan::SharedSubPlan::require_unique_join_build),
+                large);
+      ARROW_ASSIGN_OR_RAISE(auto rows, RunPeriods(optimized, profile, budget));
+      EXPECT_EQ(fact->scanned_parts().size(), large && !duplicate ? 2U : 4U);
+      return rows;
+    };
+    ProfileNode shared;
+    ProfileNode ordinary;
+    const auto actual = run(true, shared);
+    const auto control = run(false, ordinary);
+    ASSERT_TRUE(actual.ok()) << actual.status();
+    ASSERT_TRUE(control.ok()) << control.status();
+    EXPECT_TRUE((*actual)->Equals(**control));
+    EXPECT_EQ(MetricSum(shared, "shared_fallbacks"), duplicate ? 1 : 0);
+    if (!duplicate) {
+      EXPECT_EQ(MetricSum(shared, "shared_rows"), 201);
+      EXPECT_EQ(MetricSum(shared, "routed_sums"), 0);
+      EXPECT_EQ(MetricSum(ordinary, "routed_sums"), 4);
+    }
+  }
 }
 
 TEST_F(SharedBuildsTest, RequiresDrainingOrderedReadersAndPartitionIndependentAggregates) {

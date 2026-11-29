@@ -38,7 +38,11 @@ arrow::Result<bool> Prepare(SharedBuild& build, ExecContext& ctx) {
   auto producer = std::move(build.first_producer);
   ExecContext combined = ctx;
   combined.join_filter = build.join_filter;
-  ExecContext& run = build.join_filter == CombinedJoinFilter::kOrdinary ? ctx : combined;
+  combined.require_unique_join_build = build.require_unique_join_build;
+  ExecContext& run =
+      build.join_filter != CombinedJoinFilter::kOrdinary || build.require_unique_join_build
+          ? combined
+          : ctx;
   bool kept = false;
   try {
     build.table->Reset(ctx.budget);
