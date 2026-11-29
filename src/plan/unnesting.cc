@@ -2012,8 +2012,8 @@ arrow::Result<Representatives> RepresentativesOf(const Correlation& correlation,
   return out;
 }
 
-LogicalNodePtr FilterScalarBindings(LogicalNodePtr input, const ExprPtr& condition,
-                                    ColumnId& last_id, SourceSpan span) {
+LogicalNodePtr FilterOnExpression(LogicalNodePtr input, const ExprPtr& condition, ColumnId& last_id,
+                                  SourceSpan span) {
   last_id = ColumnId{std::to_underlying(last_id) + 1};
   const BoundColumn tested{.id = last_id, .name = condition->name, .type = LogicalType::kBoolean};
   auto computed = Make(ComputeNode{
@@ -2021,6 +2021,127 @@ LogicalNodePtr FilterScalarBindings(LogicalNodePtr input, const ExprPtr& conditi
   return Make(FilterNode{.input = std::move(computed),
                          .predicates = {{.kind = Predicate::Kind::kIsTrue, .column = tested}},
                          .span = span});
+}
+
+// A few probes can end the nested loop early without paying for a hash table. Estimate one
+// simple scan predicate. A computed predicate or a conjunction can be much more selective.
+bool HasEnoughMembershipProbes(const LogicalNodePtr& outer, ColumnId probe) {
+  constexpr int64_t kMinProbes = 32;
+  const LogicalNode* input = outer.get();
+  const Predicate* predicate = nullptr;
+  while (true) {
+    if (const auto* scan = std::get_if<ScanNode>(input)) {
+      const int64_t rows = scan->table->exact_row_count().value_or(0);
+      const auto key = std::ranges::find(scan->ids, probe);
+      if (key == scan->ids.end()) {
+        return false;
+      }
+      const int key_field = scan->fields.at(Narrow<std::size_t>(key - scan->ids.begin()));
+      if (KeyDomain(*scan->table, key_field).value_or(2) < 2) {
+        return false;
+      }
+      if (rows < kMinProbes || predicate == nullptr) {
+        return rows >= kMinProbes;
+      }
+      if (!predicate->column.has_value()) {
+        return false;
+      }
+      const auto at = std::ranges::find(scan->ids, predicate->column->id);
+      if (at == scan->ids.end()) {
+        return false;
+      }
+      const int field = scan->fields.at(Narrow<std::size_t>(at - scan->ids.begin()));
+      const auto range = ColumnRangeOf(*scan->table, field);
+      return range.exact && PredicateRows(rows, *predicate, range,
+                                          ColumnDomain(*scan->table, field, range)) >= kMinProbes;
+    }
+    if (const auto* compute = std::get_if<ComputeNode>(input)) {
+      if (const ExprPtr* expr = DefinedBy(*compute, probe)) {
+        auto column = WidenedColumn(**expr);
+        if (!column.has_value()) {
+          // An integer offset preserves the number of distinct probes. Other computed
+          // probes can collapse to a constant even when they read an outer column.
+          const auto* arith = std::get_if<ArithExpr>(&(*expr)->node);
+          if (arith != nullptr && (arith->op == ArithOp::kAdd || arith->op == ArithOp::kSubtract)) {
+            const auto* literal = std::get_if<ConstantExpr>(&arith->right->node);
+            if (literal != nullptr && std::holds_alternative<Int128>(literal->value.value)) {
+              column = WidenedColumn(*arith->left);
+            }
+          }
+        }
+        if (!column.has_value()) {
+          return false;
+        }
+        probe = *column;
+      }
+      input = compute->input.get();
+    } else if (const auto* filter = std::get_if<FilterNode>(input)) {
+      if (predicate != nullptr || filter->predicates.size() != 1) {
+        return false;
+      }
+      predicate = &filter->predicates.front();
+      input = filter->input.get();
+    } else if (const auto* limit = std::get_if<LimitNode>(input);
+               limit != nullptr && limit->offset == 0 &&
+               limit->limit.value_or(kMinProbes) >= kMinProbes) {
+      input = limit->input.get();
+    } else {
+      return false;
+    }
+  }
+}
+
+// A total outer-only filter gives each binding either the same independent set or an empty set.
+LogicalNodePtr IndependentNotIn(const JoinNode& join, const JoinKey& membership,
+                                ColumnId& last_id) {
+  if (join.build != BuildSide::kRight || !join.keys.empty() || join.residual.size() < 2 ||
+      !HasEnoughMembershipProbes(join.left, membership.left.id)) {
+    return nullptr;
+  }
+  const auto ids = OutputIds(*join.left);
+  const std::set<ColumnId> outer(ids.begin(), ids.end());
+  const auto predicates = std::span(join.residual).first(join.residual.size() - 1);
+  if (!std::ranges::all_of(predicates,
+                           [&](const ExprPtr& expr) {
+                             return !SidesOf(*expr, outer).inner && IsDeterministic(expr) &&
+                                    CanEvaluateOnUnmatchedRow(*expr, join.left);
+                           }) ||
+      FirstUnsafeInnerNode(join.left, /*guarded=*/true) != nullptr ||
+      FirstUnsafeInnerNode(join.right, /*guarded=*/true) != nullptr) {
+    return nullptr;
+  }
+
+  const BoundColumn mark{.id = ColumnId{std::to_underlying(last_id) + 1},
+                         .name = "membership",
+                         .type = LogicalType::kBoolean};
+  last_id = mark.id;
+  JoinNode lookup = join;
+  lookup.kind = JoinKind::kNullAwareMark;
+  lookup.keys = {membership};
+  lookup.residual.clear();
+  lookup.mark = mark.id;
+  lookup.build = BuildSide::kRight;
+
+  auto gate = predicates.front();
+  if (predicates.size() > 1) {
+    gate = std::make_shared<const Expr>(
+        Expr{.node = BoolExpr{.op = BoolOp::kAnd, .args = {predicates.begin(), predicates.end()}},
+             .type = LogicalType::kBoolean,
+             .name = "correlation"});
+  }
+  const auto no_match = std::make_shared<const Expr>(
+      Expr{.node = BoolExpr{.op = BoolOp::kNot, .args = {ColumnValue(mark)}},
+           .type = LogicalType::kBoolean,
+           .name = "NOT IN"});
+  const auto empty_set = IsNullValue(std::make_shared<const Expr>(Expr{
+      .node = ConstantExpr{.value = {.type = LogicalType::kInteger, .value = std::monostate{}}},
+      .type = LogicalType::kInteger,
+      .name = "NULL"}));
+  const auto keep = std::make_shared<const Expr>(Expr{
+      .node = CaseExpr{.whens = {std::move(gate)}, .thens = {no_match}, .otherwise = empty_set},
+      .type = LogicalType::kBoolean,
+      .name = "correlated NOT IN"});
+  return FilterOnExpression(Make(std::move(lookup)), keep, last_id, join.span);
 }
 
 // A range wider than its population can contain mostly gaps and one very frequent value.
@@ -2182,7 +2303,7 @@ LogicalNodePtr PrefilterScalarGroups(const Correlation& correlation, const Logic
       Expr{.node = BoolExpr{.op = BoolOp::kOr, .args = std::move(possible)},
            .type = LogicalType::kBoolean,
            .name = "possibly enabled"});
-  return FilterScalarBindings(std::move(marked), keep, correlation.last_id, span);
+  return FilterOnExpression(std::move(marked), keep, correlation.last_id, span);
 }
 
 // Evaluate error-prone maps only for actual bindings.
@@ -2213,8 +2334,8 @@ arrow::Result<LogicalNodePtr> RestrictBindingInput(const Correlation& correlatio
         "LIMIT");
   }
   if (condition != nullptr) {
-    outer = FilterScalarBindings(std::move(outer), condition, correlation.last_id,
-                                 correlation.join.span);
+    outer =
+        FilterOnExpression(std::move(outer), condition, correlation.last_id, correlation.join.span);
   }
   const ClonedInput domain = CloneInput(outer, correlation.last_id);
   std::vector<JoinKey> keys;
@@ -3152,7 +3273,7 @@ arrow::Result<Rewritten> ValueJoin(const Correlation& correlation, const Spine& 
     const std::optional<int64_t> right_rows = EstimateRows(*right);
     LogicalNodePtr out = Make(JoinNode{
         .kind = JoinKind::kInner,
-        .left = guarded ? FilterScalarBindings(join.left, outer_condition, last_id, join.span)
+        .left = guarded ? FilterOnExpression(join.left, outer_condition, last_id, join.span)
                         : join.left,
         .right = right,
         .keys = std::move(keys),
@@ -4263,12 +4384,31 @@ class Walker {
         }
       }
       ARROW_ASSIGN_OR_RAISE(auto result, std::move(walked));
-      if (rewritten.pending_keyless_set_safety &&
-          FirstUnsafeInnerNode(std::get<JoinNode>(*result).right, /*guarded=*/true) != nullptr) {
-        return UnsupportedError(
-            std::format("a correlated {} with a potentially failing set input is not supported",
-                        dependent->kind == JoinKind::kAnti ? "NOT IN" : "IN"),
-            dependent->span);
+      if (rewritten.pending_keyless_set_safety) {
+        const auto& join = std::get<JoinNode>(*result);
+        if (FirstUnsafeInnerNode(join.right, /*guarded=*/true) != nullptr) {
+          return UnsupportedError(
+              std::format("a correlated {} with a potentially failing set input is not supported",
+                          dependent->kind == JoinKind::kAnti ? "NOT IN" : "IN"),
+              dependent->span);
+        }
+        // This proof was blocked by the dependent join in the set. Revisit it after unnesting.
+        if (ReadsEmptyScan(join.left, /*recognize_zero_limit=*/true) &&
+            FirstUnsafeInnerNode(join.left, /*guarded=*/true) == nullptr) {
+          JoinNode empty = join;
+          empty.right = Make(LimitNode{.input = join.right, .limit = 0, .span = join.span});
+          empty.build = BuildSide::kRight;
+          return Make(std::move(empty));
+        }
+      }
+      if (!guarded && dependent->kind == JoinKind::kAnti && dependent->membership.has_value() &&
+          rewritten.deferred_match == nullptr) {
+        if (const auto* join = std::get_if<JoinNode>(result.get());
+            join != nullptr && join->kind == JoinKind::kAnti) {
+          if (auto independent = IndependentNotIn(*join, *dependent->membership, last_id_)) {
+            return independent;
+          }
+        }
       }
       if (rewritten.pending_lookups.has_value()) {
         const auto& join = std::get<JoinNode>(*result);

@@ -9862,6 +9862,65 @@ TEST(BinderTest, KeylessMembershipRefusesUnsafeHiddenEvaluation) {
   }
 }
 
+TEST(BinderTest, OuterOnlyNotInUsesAnIndependentNullAwareLookupWhenSafe) {
+  const Catalog catalog = MakeCatalog();
+  for (const bool safe : {false, true}) {
+    const auto sql =
+        std::format("SELECT t.i16 FROM t WHERE t.i32 NOT IN (SELECT u.i32 FROM u WHERE {})",
+                    safe ? "t.i16 % 2 = 0 AND t.i16 IS NOT NULL" : "CAST(t.i32 AS SMALLINT) > 0");
+    const auto bound = BindSql(sql, catalog);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto optimized = Optimize(*bound);
+    ASSERT_TRUE(optimized.ok()) << optimized.status();
+    const auto* join = testing::FirstJoin(*optimized);
+    ASSERT_NE(join, nullptr) << Explain(*optimized);
+    EXPECT_EQ(join->kind, safe ? JoinKind::kNullAwareMark : JoinKind::kAnti) << Explain(*optimized);
+    EXPECT_EQ(join->keys.size(), safe ? 1U : 0U);
+    EXPECT_EQ(join->residual.size(), safe ? 0U : 2U);
+    EXPECT_EQ(PositionMismatch(*optimized), std::nullopt);
+  }
+}
+
+TEST(BinderTest, OuterOnlyNotInKeepsTheSmallerLeftBuild) {
+  const auto bound = BindSql(
+      "SELECT o.i16 FROM ok o WHERE o.i16 NOT IN (SELECT i.i16 FROM t i WHERE o.i16 % 2 = 0)",
+      MakeCatalog());
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto optimized = Optimize(*bound);
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+  const auto* join = testing::FirstJoin(*optimized);
+  ASSERT_NE(join, nullptr) << Explain(*optimized);
+  EXPECT_EQ(join->kind, JoinKind::kAnti);
+  EXPECT_EQ(join->build, BuildSide::kLeft);
+  EXPECT_TRUE(join->keys.empty());
+}
+
+TEST(BinderTest, EmptyOuterKeylessNotInSkipsTheSetAfterNestedUnnesting) {
+  Catalog catalog = MakeCatalog();
+  ASSERT_TRUE(
+      catalog.Register("empty_outer", std::make_shared<FakeTable>(testing::AllTypesSchema(), 0))
+          .ok());
+  const auto bound = BindSql(
+      "SELECT o.i32 FROM empty_outer o WHERE o.i32 NOT IN "
+      "(SELECT m.i32 FROM t m, u f WHERE m.i32 > o.i32 "
+      "AND EXISTS (SELECT 1 FROM ok p WHERE p.i16 = m.i16))",
+      catalog);
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto optimized = Optimize(*bound);
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+  const auto* join = testing::FirstJoin(*optimized);
+  ASSERT_NE(join, nullptr) << Explain(*optimized);
+  EXPECT_EQ(join->kind, JoinKind::kAnti);
+  EXPECT_EQ(join->build, BuildSide::kRight);
+  const LogicalNode* build = join->right.get();
+  if (const auto* compute = std::get_if<ComputeNode>(build)) {
+    build = compute->input.get();
+  }
+  const auto* limit = std::get_if<LimitNode>(build);
+  ASSERT_NE(limit, nullptr) << Explain(*optimized);
+  EXPECT_EQ(limit->limit, 0);
+}
+
 TEST(BinderTest, MixedMembershipRequiresSafeExpressions) {
   const Catalog catalog = MakeCatalog();
   for (const std::string_view op : {"IN", "NOT IN"}) {

@@ -88,6 +88,36 @@ TEST(Session, KeylessCountOverEmptyTableFitsTheMemoryBudget) {
   EXPECT_EQ(*count, 7488);
 }
 
+TEST(Session, EmptyProbeSkipsNestedKeylessMembershipBuild) {
+  auto session = engine::Session::Make({.threads = 1, .memory_limit = 1024 * 1024}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  ASSERT_TRUE(session->RegisterParquet("promos", {Fixture("star/promos.parquet")}).ok());
+  ASSERT_TRUE(session->RegisterParquet("zones", {Fixture("star/zones.parquet")}).ok());
+  ASSERT_TRUE(session->RegisterParquet("cities", {Fixture("star/cities.parquet")}).ok());
+  const auto count = Count(*session,
+                           "SELECT COUNT(*) FROM promos o WHERE o.pm_id NOT IN "
+                           "(SELECT i.fl_row FROM fleet i, zones z WHERE i.fl_row > o.pm_id "
+                           "AND EXISTS (SELECT 1 FROM cities c WHERE c.ct_id = z.zn_city))");
+  ASSERT_TRUE(count.ok()) << count.status();
+  EXPECT_EQ(*count, 0);
+}
+
+TEST(Session, SelectiveAndConstantMembershipProbesFitTheMemoryBudget) {
+  auto session = engine::Session::Make({.threads = 1, .memory_limit = 192 * 1024}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  for (const std::string_view probe :
+       {"o.fl_row = 0 AND o.fl_row", "o.fl_row % 7488 = 0 AND o.fl_row",
+        "o.fl_row < 4000 AND o.fl_row >= 3999 AND o.fl_row", "0", "o.fl_row % 1"}) {
+    SCOPED_TRACE(probe);
+    const auto count =
+        Count(*session, std::format("SELECT COUNT(*) FROM fleet o WHERE {} NOT IN "
+                                    "(SELECT i.fl_row FROM fleet i WHERE o.fl_row >= 0)",
+                                    probe));
+    ASSERT_TRUE(count.ok()) << count.status();
+    EXPECT_EQ(*count, 0);
+  }
+}
+
 TEST(Session, SelectiveOuterScalarGuardFitsTheMemoryBudget) {
   auto session = engine::Session::Make({.threads = 1, .memory_limit = 2304 * 1024}).ValueOrDie();
   ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());

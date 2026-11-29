@@ -88,6 +88,12 @@ It was to be accepted when OJ4c was built, and it was. Decisions 7 and 8 were re
    its membership hash key when the item and the skipped correlation tests are safe. Correlated membership
    marks belong to SQ12.
 
+   A safe `NOT IN` with only outer correlation predicates can use one null-aware lookup of the independent
+   set, with a conditional filter for the empty binding. This requires a materialized set item and a right
+   build. Small estimated probe counts and constant probes keep the candidate-pair plan, which can finish
+   after a few matches without allocating a hash table. The empty-outer rule also applies when the set's
+   safety is established after rewriting a nested subquery.
+
 ### The plan
 
 1. **The traits** ([ADR 0037](0037-tpcds-roadmap.md)'s OJ1 table, `join_kind.h`):

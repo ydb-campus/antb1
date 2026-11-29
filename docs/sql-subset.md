@@ -673,6 +673,9 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
   evaluated before the membership comparison. `IN` can hash a safely materialized item when that lookup can
   skip correlation tests without hiding a value error. `NOT IN` tests NULLs among surviving pairs for each
   outer row. An empty binding keeps a NULL probe even when other bindings see NULL items.
+  A safe outer-only correlation can reuse an independent `NOT IN` lookup when the join already builds on the
+  right and enough varying probes are expected. A FALSE or NULL correlation uses the empty-set result, so it
+  keeps the outer row.
   Newly supported keyless pair plans require a safe set input and a safe unused `ORDER BY` expression.
   Checked selected items in the current block still run after correlation. Expressions that can distinguish
   the sign of a correlated floating-point zero remain unsupported where DuckDB can merge those bindings.

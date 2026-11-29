@@ -1205,3 +1205,37 @@ INTEGER
 2
 3
 4
+
+# An independent set can be hashed once when the correlation only reads the outer row.
+query I
+SELECT COUNT(*) FROM fleet o WHERE o.fl_row < 64 AND o.fl_row NOT IN
+  (SELECT i.fl_row FROM fleet i WHERE i.fl_row < 32 AND o.fl_row % 2 = 0 AND o.fl_row < 48)
+----
+BIGINT
+48
+
+# For a NULL-only build, a false or NULL correlation still gives an empty set.
+query I
+SELECT COUNT(*) FROM fleet o WHERE o.fl_row < 64 AND o.fl_row NOT IN
+  (SELECT i.i16 FROM edge i WHERE i.id = 5
+   AND CASE WHEN o.fl_row % 3 = 0 THEN o.fl_row ELSE NULL END < 32)
+----
+BIGINT
+53
+
+# A globally empty set keeps NULL probes even when correlation is TRUE.
+query I
+SELECT COUNT(*) FROM zones o WHERE o.zn_parent NOT IN
+  (SELECT i.pm_id FROM promos i WHERE o.zn_row >= 0)
+----
+BIGINT
+40
+
+# A proven-empty probe still avoids the build when a nested filter is safe after unnesting.
+query I
+SELECT COUNT(*) FROM promos o WHERE o.pm_id NOT IN
+  (SELECT i.fl_row FROM fleet i, zones z WHERE i.fl_row > o.pm_id
+   AND EXISTS (SELECT 1 FROM cities c WHERE c.ct_id = z.zn_city))
+----
+BIGINT
+0
