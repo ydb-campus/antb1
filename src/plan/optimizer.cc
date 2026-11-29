@@ -1381,12 +1381,23 @@ bool TotalWindowResidual(const LogicalNodePtr& node, const JoinNode& join) {
          CanPrecomputeScalarKey(*residual, node);
 }
 
+// A structural group compares scan names. Dropping a branch also requires that its
+// scans read the same Table objects at the same input paths.
+bool SameWindowTables(const LogicalNodePtr& source, const LogicalNodePtr& peer) {
+  if (const auto* scan = std::get_if<ScanNode>(source.get())) {
+    const auto* other = std::get_if<ScanNode>(peer.get());
+    return other != nullptr && scan->table == other->table;
+  }
+  return std::ranges::equal(InputsOf(*source), InputsOf(*peer), SameWindowTables);
+}
+
 std::vector<BoundColumn> WindowPeerColumns(const SharedSubPlan& group, const LogicalNodePtr& source,
                                            const LogicalNodePtr& peer, const ProjectNode& detail) {
   const auto from = std::ranges::find(group.members, source);
   const auto to = std::ranges::find(group.members, peer);
   if (from == group.members.end() || to == group.members.end() || group.combined_producer ||
-      group.separate_partition_states || !group.reader_predicates.empty()) {
+      group.separate_partition_states || !group.reader_predicates.empty() ||
+      !SameWindowTables(source, peer)) {
     return {};
   }
   const auto& source_columns = group.columns[Narrow<std::size_t>(from - group.members.begin())];
@@ -1405,7 +1416,8 @@ std::vector<BoundColumn> WindowPeerColumns(const SharedSubPlan& group, const Log
 }
 
 LogicalNodePtr TryAggregateWindow(const LogicalNodePtr& node, const LogicalNodePtr& root,
-                                  std::optional<std::vector<SharedSubPlan>>& shared) {
+                                  std::optional<std::vector<SharedSubPlan>>& shared,
+                                  ColumnId& last_id) {
   const auto* join = std::get_if<JoinNode>(node.get());
   if (join == nullptr || join->kind != JoinKind::kInner || join->keys.size() != 1) {
     return node;
@@ -1423,17 +1435,18 @@ LogicalNodePtr TryAggregateWindow(const LogicalNodePtr& node, const LogicalNodeP
     return node;
   }
   const auto& avg = group->aggregates.front();
+  const auto* avg_argument = avg.arg ? &*avg.arg : nullptr;
   const auto* detail = DirectProject(group->input);
   const auto& partition = group->keys.front();
   const auto& key = join->keys.front();
   const auto summary_key = build_left ? key.left.id : key.right.id;
   const auto peer_key = build_left ? key.right.id : key.left.id;
   const auto key_slot = std::ranges::find(summary->ids, summary_key);
-  if (avg.kind != AggKind::kAvg || !avg.arg || detail == nullptr ||
+  if (avg.kind != AggKind::kAvg || avg_argument == nullptr || detail == nullptr ||
       key_slot == summary->ids.end() ||
       summary->columns[Narrow<std::size_t>(key_slot - summary->ids.begin())].id !=
           group->key_ids.front() ||
-      !ExactWindowDetail(*detail, *avg.arg) || !TotalWindowResidual(node, *join)) {
+      !ExactWindowDetail(*detail, *avg_argument) || !TotalWindowResidual(node, *join)) {
     return node;
   }
   if (!shared.has_value()) {
@@ -1465,9 +1478,18 @@ LogicalNodePtr TryAggregateWindow(const LogicalNodePtr& node, const LogicalNodeP
   const auto& right = build_left ? peer_columns : summary_columns;
   output.columns = left;
   output.columns.insert(output.columns.end(), right.begin(), right.end());
-  output.input = Make(WindowNode{.input = group->input,
+  auto window_input = group->input;
+  // An ordinary equality rejects the NULL partition. The proven bound makes the
+  // skipped average total, and the detail aggregate still consumes its full input.
+  if (!key.null_equal) {
+    window_input =
+        Make(FilterNode{.input = std::move(window_input),
+                        .predicates = {{.kind = Predicate::Kind::kIsNotNull, .column = partition}},
+                        .span = join->span});
+  }
+  output.input = Make(WindowNode{.input = std::move(window_input),
                                  .calls = {{.aggregate = avg.kind,
-                                            .arguments = {*avg.arg},
+                                            .arguments = {*avg_argument},
                                             .partition_by = {partition},
                                             .frame = WindowCall::Frame::kWholePartition,
                                             .type = avg.type,
@@ -1475,15 +1497,12 @@ LogicalNodePtr TryAggregateWindow(const LogicalNodePtr& node, const LogicalNodeP
                                             .id = avg.id,
                                             .span = avg.span}},
                                  .span = join->span});
-  // The original summary includes the NULL partition, but ordinary equality never matches it.
-  if (!key.null_equal) {
-    output.input =
-        Make(FilterNode{.input = std::move(output.input),
-                        .predicates = {{.kind = Predicate::Kind::kIsNotNull, .column = partition}},
-                        .span = join->span});
-  }
   if (!join->residual.empty()) {
-    const auto id = ColumnId{std::to_underlying(MaxColumnId(*root)) + 1};
+    if (last_id == kNoColumnId) {
+      last_id = MaxColumnId(*root);
+    }
+    last_id = ColumnId{std::to_underlying(last_id) + 1};
+    const ColumnId id = last_id;
     const auto expr = MapColumns(join->residual.front(), [&](const ColumnExpr& column) {
       const auto slot = std::ranges::find(output.ids, column.id);
       ANTB1_CHECK(slot != output.ids.end());
@@ -1500,18 +1519,14 @@ LogicalNodePtr TryAggregateWindow(const LogicalNodePtr& node, const LogicalNodeP
   return Make(std::move(output));
 }
 
-// Limit the experiment to one rewrite per plan. Keep matching against the original tree.
+// Match against the original tree. A successful match replaces the entire subtree.
 LogicalNodePtr RewriteAggregateWindow(const LogicalNodePtr& root) {
-  bool changed = false;
+  ColumnId last_id = kNoColumnId;
   std::optional<std::vector<SharedSubPlan>> shared;
   const auto rewrite = [&](this const auto& self, const LogicalNodePtr& node,
                            GroupFilterContext context) -> LogicalNodePtr {
-    if (changed) {
-      return node;
-    }
     if (context.CanMove()) {
-      if (auto candidate = TryAggregateWindow(node, root, shared); candidate != node) {
-        changed = true;
+      if (auto candidate = TryAggregateWindow(node, root, shared, last_id); candidate != node) {
         return candidate;
       }
     }

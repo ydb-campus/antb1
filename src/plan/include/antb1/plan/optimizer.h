@@ -57,8 +57,9 @@ class GroupFilterContext {
 //     from a residual-free INNER join to its grouped probe, above the aggregation. Rule 7 then
 //     refreshes the changed join's and filters' column demand.
 //  9. An inner join from grouped detail to its own one-key average can compute that average in a
-//     whole-partition window. Use structurally equivalent inputs, exact arithmetic with a
-//     proven bound, and a residual that can evaluate every value of its operand types.
+//     whole-partition window. Require structurally equivalent inputs over the same tables,
+//     exact arithmetic with a proven bound, and a total residual. Ordinary equality discards
+//     NULL grouping keys before the window.
 // Rules 5 and 8 preserve materializable aggregates shared across consumers. A shared partial
 // aggregate can still serve those consumers after their outer groups specialize.
 // Rules 1 to 9 find columns by their ids and ignore the input's indices; last,

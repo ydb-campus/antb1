@@ -1071,6 +1071,86 @@ const T* Find(const LogicalNodePtr& node) {
   return nullptr;
 }
 
+TEST(OptimizerTest, AggregateWindowRequiresIdenticalScanTables) {
+  auto catalog = MakeCatalog();
+  ASSERT_TRUE(catalog
+                  .Register("other",
+                            std::make_shared<testing::FakeTable>(catalog.Find("dec")->schema(), 10))
+                  .ok());
+  const auto bound = BindSql(
+      "WITH d AS (SELECT i,b,SUM(p) AS v FROM dec GROUP BY i,b),"
+      " e AS (SELECT i,b,SUM(p) AS v FROM other GROUP BY i,b)"
+      " SELECT a.i,a.b,m.mean FROM e a JOIN (SELECT i,AVG(v) AS mean FROM d GROUP BY i) m"
+      " ON a.i=m.i AND a.v < m.mean ORDER BY a.i,a.b",
+      catalog);
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto rename = [](this const auto& self, const LogicalNodePtr& node) -> LogicalNodePtr {
+    if (const auto* scan = std::get_if<ScanNode>(node.get()); scan && scan->table_name == "other") {
+      auto copy = *scan;
+      copy.table_name = "dec";
+      return Node(std::move(copy));
+    }
+    auto inputs = InputsOf(*node);
+    for (auto& input : inputs) {
+      input = self(input);
+    }
+    return WithInputs(*node, std::move(inputs));
+  };
+  auto plan = *bound;
+  plan.root = rename(plan.root);
+  const auto optimized = Optimized(plan);
+  EXPECT_EQ(Find<WindowNode>(optimized.root), nullptr) << Explain(optimized);
+  EXPECT_NE(Find<JoinNode>(optimized.root), nullptr);
+}
+
+TEST(OptimizerTest, AggregateWindowFiltersNullKeysBeforeAveragingForOrdinaryEquality) {
+  for (const bool null_equal : {false, true}) {
+    const auto plan = Optimized(std::format(
+        "WITH d AS (SELECT i,b,SUM(p) AS v FROM dec GROUP BY i,b)"
+        " SELECT a.i,a.b,m.mean FROM d a JOIN (SELECT i,AVG(v) AS mean FROM d GROUP BY i) m"
+        " ON a.i {} m.i AND a.v < m.mean ORDER BY a.i,a.b",
+        null_equal ? "IS NOT DISTINCT FROM" : "="));
+    const auto* window = Find<WindowNode>(plan.root);
+    ASSERT_NE(window, nullptr) << Explain(plan);
+    const auto* filter = std::get_if<FilterNode>(window->input.get());
+    if (null_equal) {
+      EXPECT_EQ(filter, nullptr) << Explain(plan);
+    } else {
+      ASSERT_NE(filter, nullptr) << Explain(plan);
+      ASSERT_EQ(filter->predicates.size(), 1U);
+      const auto& predicate = filter->predicates.front();
+      EXPECT_EQ(predicate.kind, Predicate::Kind::kIsNotNull);
+      EXPECT_EQ(predicate.column.value_or(BoundColumn{}).id,
+                window->calls.front().partition_by.front().id);
+    }
+  }
+}
+
+TEST(OptimizerTest, AggregateWindowRewritesIndependentJoinsInOnePass) {
+  auto catalog = MakeCatalog();
+  ASSERT_TRUE(catalog
+                  .Register("other",
+                            std::make_shared<testing::FakeTable>(catalog.Find("dec")->schema(), 10))
+                  .ok());
+  const auto bound = BindSql(
+      "WITH d AS (SELECT i,b,SUM(p) AS v FROM dec GROUP BY i,b),"
+      " e AS (SELECT i,b,SUM(p) AS v FROM other GROUP BY i,b),"
+      " x AS (SELECT a.i,a.b FROM d a JOIN (SELECT i,AVG(v) AS mean FROM d GROUP BY i) m"
+      " ON a.i=m.i AND a.v < m.mean),"
+      " y AS (SELECT a.i,a.b FROM e a JOIN (SELECT i,AVG(v) AS mean FROM e GROUP BY i) m"
+      " ON a.i=m.i AND a.v < m.mean)"
+      " SELECT x.i,x.b FROM x JOIN y ON x.i=y.i ORDER BY x.i,x.b",
+      catalog);
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto plan = Optimized(*bound);
+  const auto* join = Find<JoinNode>(plan.root);
+  ASSERT_NE(join, nullptr) << Explain(plan);
+  EXPECT_NE(Find<WindowNode>(join->left), nullptr) << Explain(plan);
+  EXPECT_NE(Find<WindowNode>(join->right), nullptr) << Explain(plan);
+  EXPECT_EQ(PositionMismatch(plan), std::nullopt);
+  EXPECT_EQ(Explain(Optimized(plan)), Explain(plan));
+}
+
 TEST(OptimizerTest, FiltersCompletedScalarSumAndCountBeforeProbingTheJoin) {
   auto catalog = MakeCatalog();
   auto events = std::make_shared<testing::FakeTable>(
