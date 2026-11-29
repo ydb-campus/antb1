@@ -147,6 +147,9 @@ struct WithInputsOfNode {
   }
   LogicalNodePtr operator()(const JoinNode& node) const {
     JoinNode out = node;
+    if (inputs[1] != node.right) {
+      out.right_input_estimate.reset();
+    }
     out.left = std::move(inputs[0]);
     out.right = std::move(inputs[1]);
     return std::make_shared<const LogicalNode>(std::move(out));

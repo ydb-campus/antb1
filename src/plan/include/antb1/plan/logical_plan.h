@@ -573,6 +573,8 @@ struct JoinNode {
   // For a bound outer join, the estimate of the left input after its filters, before padding
   // or multiplying rows. Join reassociation uses this as the original probe count.
   std::optional<int64_t> left_input_estimate;
+  // A bound outer join's right input after its filters, on the same basis as estimate.
+  std::optional<int64_t> right_input_estimate;
   // The ids of this join's own output that a node ABOVE it reads: what its inputs must carry past
   // it, and nothing more. Set by Prune, which has exactly this set in hand before it adds the
   // join's own keys and residual to it; empty where nothing set it, which every hand-built plan and
