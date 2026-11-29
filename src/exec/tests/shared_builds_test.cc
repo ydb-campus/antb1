@@ -862,8 +862,11 @@ TEST_F(SharedBuildsTest, AppliesCommonHavingBeforeRetainingSharedGroups) {
     int64_t rows;
   };
   for (const auto& c :
-       {Case{"WHERE size >= 9", 4, 8}, Case{"WHERE size < 9", 7, 7}, Case{"WHERE size >= 8", 7, 11},
-        Case{"", 7, 11}, Case{"WHERE size >= 9 AND size <= 20", 4, 8}}) {
+       {Case{.condition = "WHERE size >= 9", .retained = 4, .rows = 8},
+        Case{.condition = "WHERE size < 9", .retained = 7, .rows = 7},
+        Case{.condition = "WHERE size >= 8", .retained = 7, .rows = 11},
+        Case{.condition = "", .retained = 7, .rows = 11},
+        Case{.condition = "WHERE size >= 9 AND size <= 20", .retained = 4, .rows = 8}}) {
     SCOPED_TRACE(c.condition);
     // The two readers project the group count at different positions.
     const auto sql = std::format(
@@ -898,8 +901,10 @@ TEST_F(SharedBuildsTest, AppliesExactHavingLiteralsToTypedAndNullableGroups) {
     std::string_view literal;
     int64_t groups;
   };
-  for (const auto& c : {Case{"MIN(d)", "DATE '1970-01-05'", 3},
-                        Case{"MIN(CAST(v AS DECIMAL(8, 2)))", "4.01", 2}, Case{"SUM(v)", "9", 3}}) {
+  for (const auto& c :
+       {Case{.aggregate = "MIN(d)", .literal = "DATE '1970-01-05'", .groups = 3},
+        Case{.aggregate = "MIN(CAST(v AS DECIMAL(8, 2)))", .literal = "4.01", .groups = 2},
+        Case{.aggregate = "SUM(v)", .literal = "9", .groups = 3}}) {
     const auto sql = std::format(
         "WITH g AS (SELECT k, {} AS m FROM t GROUP BY k) "
         "SELECT k FROM (SELECT k FROM g WHERE m >= {} UNION ALL "

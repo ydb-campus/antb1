@@ -1063,8 +1063,9 @@ TEST(SharedSubPlansTest, MapsSharedHavingToTheProducerCountSlot) {
   ASSERT_EQ(filter->predicates.size(), 1U);
   const auto& having = filter->predicates.front();
   ASSERT_TRUE(having.column.has_value());
-  EXPECT_EQ(having.column->index, 1);
-  EXPECT_EQ(having.column->id, OutputIds(*left).at(1));
+  const auto column = having.column.value_or(BoundColumn{});
+  EXPECT_EQ(column.index, 1);
+  EXPECT_EQ(column.id, OutputIds(*left).at(1));
   EXPECT_EQ(having.op, CompareOp::kGe);
   EXPECT_EQ(std::get<Int128>(having.constant.value), 9);
   const auto with_compute = JoinedOnFirst(reader(left, 30, false), reader(right, 40, true, true));

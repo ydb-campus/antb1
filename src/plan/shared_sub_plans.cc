@@ -893,8 +893,9 @@ LogicalNodePtr SharedConsumerFilters::Producer(const SharedSubPlan& group) const
       }
       const int position = group.columns[i][static_cast<std::size_t>(predicate.column->index)];
       const auto id = ids[static_cast<std::size_t>(position)];
-      if (applied && predicate.op == CompareOp::kEq && applied->column->id == id &&
-          applied->column->index == position && applied->values.size() == 1 &&
+      if (applied && applied->column && predicate.op == CompareOp::kEq &&
+          applied->column->id == id && applied->column->index == position &&
+          applied->values.size() == 1 &&
           applied->values.front().value == predicate.constant.value) {
         continue;
       }
