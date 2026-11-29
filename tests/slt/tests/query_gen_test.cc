@@ -6256,6 +6256,7 @@ TEST(QueryGenerator, CorrelatedMembershipDrawsBothPolarities) {
   int marks = 0;
   int residual_marks = 0;
   int deferred_marks = 0;
+  int deferred_outer_items = 0;
   int retained_plain = 0;
   int retained_nested = 0;
   for (uint64_t i = 0; i < 4000; ++i) {
@@ -6304,6 +6305,7 @@ TEST(QueryGenerator, CorrelatedMembershipDrawsBothPolarities) {
     const bool grouped = q.features.Has(Feature::kGroupedMembershipItem) ||
                          q.features.Has(Feature::kGroupedMembershipMark);
     const bool keyless = q.features.Has(Feature::kKeylessMembership);
+    const bool deferred = q.features.Has(Feature::kDeferredMembershipMark);
     if (q.features.Has(Feature::kMiddleEqualityExists)) {
       ++retained_nested;
     } else if (!mixed && !grouped && !keyless && !q.features.Has(Feature::kDerivedCorrelation) &&
@@ -6322,13 +6324,20 @@ TEST(QueryGenerator, CorrelatedMembershipDrawsBothPolarities) {
         EXPECT_TRUE(q.features.Has(Feature::kResidualMembershipMark));
       }
       ASSERT_NE(set.items.front().expr(), nullptr);
-      const auto* selected = AsColumn(*set.items.front().expr());
+      const auto& item = *set.items.front().expr();
+      const auto* arithmetic = std::get_if<sql::BinaryExpr>(&item);
+      if (arithmetic != nullptr) {
+        ASSERT_TRUE(deferred);
+        EXPECT_EQ(arithmetic->op, sql::BinaryOp::kModulo);
+      }
+      const auto* selected = AsColumn(arithmetic == nullptr ? item : *arithmetic->left);
       ASSERT_NE(selected, nullptr);
       ASSERT_NE(set.from.front().table(), nullptr);
       if (selected->qualifier == set.from.front().table()->name) {
         ++keyless_inner_item;
       } else {
         ++keyless_outer_item;
+        deferred_outer_items += static_cast<int>(deferred);
       }
     }
     if (grouped) {
@@ -6340,8 +6349,8 @@ TEST(QueryGenerator, CorrelatedMembershipDrawsBothPolarities) {
       EXPECT_EQ(parsed->where.size(), 1U);
       EXPECT_TRUE(q.sql.contains("COALESCE")) << q.sql;
     }
-    if (q.features.Has(Feature::kDeferredMembershipMark)) {
-      EXPECT_TRUE(mixed);
+    if (deferred) {
+      EXPECT_TRUE(mixed || keyless);
     }
     if (q.sql.contains("NOT IN")) {
       mixed_negative += static_cast<int>(mixed);
@@ -6358,6 +6367,7 @@ TEST(QueryGenerator, CorrelatedMembershipDrawsBothPolarities) {
   EXPECT_GT(positive, 10);
   EXPECT_GT(negative, 10);
   EXPECT_GT(deferred_marks, 0);
+  EXPECT_GT(deferred_outer_items, 0);
   EXPECT_GT(mixed_negative, 0);
   EXPECT_GT(mixed_positive, 0);
   EXPECT_GT(grouped_negative, 0);
@@ -6429,6 +6439,49 @@ TEST(QueryGenerator, KeylessMembershipMarksDrawGateCaseAndNot) {
   EXPECT_TRUE(saw_gate);
   EXPECT_TRUE(saw_case);
   EXPECT_TRUE(saw_not);
+}
+
+TEST(QueryGenerator, KeylessDeferredMembershipMarksDrawBothItemShapes) {
+  const FeatureSet supported = {Feature::kColumns,
+                                Feature::kIntegerColumns,
+                                Feature::kIntegerLiteral,
+                                Feature::kArithmetic,
+                                Feature::kTableName,
+                                Feature::kQualifiedName,
+                                Feature::kWhere,
+                                Feature::kCompareColumns,
+                                Feature::kCorrelatedExists,
+                                Feature::kCorrelatedIn,
+                                Feature::kKeylessMembership,
+                                Feature::kDeferredMembershipMark,
+                                Feature::kBooleanExpressions};
+  const auto gen =
+      MakeOver(BoundedMembershipTables(), 71, {.supported = supported, .target_percent = 0});
+  bool outer_item = false;
+  bool inner_item = false;
+  for (uint64_t i = 0; i < 8000 && !(outer_item && inner_item); ++i) {
+    const auto q = gen.Generate(i);
+    if (!q.features.Has(Feature::kDeferredMembershipMark)) {
+      continue;
+    }
+    SCOPED_TRACE(q.sql);
+    const auto parsed = sql::Parse(q.sql);
+    ASSERT_TRUE(parsed.has_value()) << parsed.error().message;
+    std::vector<const sql::SubqueryExpr*> blocks;
+    DeepSubqueries(*parsed, blocks);
+    ASSERT_EQ(blocks.size(), 1U);
+    const auto* item = blocks.front()->query->items.front().expr();
+    ASSERT_NE(item, nullptr);
+    if (const auto* arith = std::get_if<sql::BinaryExpr>(item)) {
+      EXPECT_EQ(arith->op, sql::BinaryOp::kModulo);
+      inner_item = true;
+    } else {
+      EXPECT_NE(AsColumn(*item), nullptr);
+      outer_item = true;
+    }
+  }
+  EXPECT_TRUE(outer_item);
+  EXPECT_TRUE(inner_item);
 }
 
 TEST(QueryGenerator, GroupedMembershipMarksKeepTheGrouping) {

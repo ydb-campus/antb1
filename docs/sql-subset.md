@@ -793,7 +793,7 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
   The inner plan must be safe to evaluate for middle rows whose key no outer row binds. A checked
   expression that could fail on such a row gives exit code 4. This check also covers the rewritten
   membership set, including its filters and eager projections, and sibling predicates over middle and inner rows.
-  A deferred membership item still runs only on matching bindings after the correlation predicates.
+  A deferred item in this middle-key rewrite runs only on matching bindings after the correlation predicates.
   Derived `UNION`, `INTERSECT` and `EXCEPT` (including `ALL`) are safe here when their inputs and
   conversions are safe. FLOAT columns cannot establish an equality for substitution (D11). The unnesting's
   refusals (for example, an inequality-only scalar aggregate whose binding source contains a LIMIT)

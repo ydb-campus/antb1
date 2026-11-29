@@ -4294,7 +4294,112 @@ INTEGER
 4
 5
 
+# Widened, VARCHAR and DECIMAL items use the same three-valued comparison.
+
+query I nosort
+SELECT o.id FROM edge o WHERE o.i16 IN (SELECT COALESCE(i.i64, o.i16) FROM edge i WHERE i.id < o.id) OR o.id = 5 ORDER BY o.id
+----
+INTEGER
+5
+6
+7
+9
+10
+11
+
+query I nosort
+SELECT o.id FROM edge o WHERE o.s NOT IN (SELECT COALESCE(i.s, o.s) FROM edge i WHERE i.id < o.id) OR o.id = 5 ORDER BY o.id
+----
+INTEGER
+0
+1
+2
+3
+4
+5
+
+query I nosort
+SELECT o.id FROM edge o WHERE CAST(o.i16 AS DECIMAL(12,2)) IN (SELECT COALESCE(CAST(i.i16 AS DECIMAL(12,2)), CAST(o.i16 AS DECIMAL(12,2))) FROM edge i WHERE i.id < o.id) OR o.id = 5 ORDER BY o.id
+----
+INTEGER
+5
+6
+7
+9
+10
+11
+
+# A nullable probe still yields UNKNOWN against a nonempty set even when both COALESCE inputs are non-NULL.
+
+query I nosort
+SELECT o.id FROM edge o WHERE o.i32 NOT IN (SELECT COALESCE(i.i16, o.i16) FROM edge i WHERE i.id < o.id AND i.id BETWEEN 1 AND 2) OR o.id = 5 ORDER BY o.id
+----
+INTEGER
+0
+1
+2
+3
+4
+5
+6
+7
+8
+10
+11
+
+# A non-NULL probe can still see a qualifying NULL COALESCE item.
+
+query II nosort
+SELECT o.id, CASE WHEN o.id IN (SELECT COALESCE(i.i32, o.i32) FROM edge i WHERE i.id <= o.id) THEN 1 WHEN o.id NOT IN (SELECT COALESCE(i.i32, o.i32) FROM edge i WHERE i.id <= o.id) THEN 0 ELSE -1 END FROM edge o ORDER BY o.id
+----
+INTEGER	INTEGER
+0	0
+1	0
+2	0
+3	0
+4	0
+5	-1
+6	0
+7	0
+8	0
+9	-1
+10	0
+11	0
+
+query I nosort
+SELECT o.id FROM edge o WHERE EXISTS (SELECT 1 FROM edge x WHERE x.id = o.id) AND (o.i32 IN (SELECT COALESCE(i.i32, o.i32) FROM edge i WHERE i.i16 = o.i16) OR o.id = 0) ORDER BY o.id
+----
+INTEGER
+0
+1
+2
+3
+4
+6
+7
+10
+11
+
 # ---- pending: additional correlated marks and enclosing-block probes (ADR 0041, SQ12) ----
+
+# A selected value can be the only enclosing reference. The plain lift currently needs a WHERE.
+
+pending SQ12
+query I nosort
+SELECT o.id FROM edge o WHERE o.i32 IN (SELECT o.i32 FROM edge i) OR o.id = 5 ORDER BY o.id
+----
+INTEGER
+0
+1
+2
+3
+4
+5
+6
+7
+8
+10
+11
 
 # Conjuncts and a mark with a computed key the safety check cannot prove. The final two cases
 # use an enclosing-block probe inside a correlated EXISTS. The conjunct passes and its OR form is pending.

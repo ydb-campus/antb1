@@ -10020,14 +10020,22 @@ TEST(BinderTest, CorrelatedMembershipMarkRefusesUnprovedSetsAtTheirOperator) {
             "potentially failing correlation predicate"},
            {"SELECT u.i16 FROM u WHERE u.i64 = t.i64 AND CAST(u.i32 AS SMALLINT) > t.i32",
             "potentially failing correlation predicate"},
-           {"SELECT CAST(u.i64 AS SMALLINT) FROM u WHERE u.i64 = t.i64", "failing"},
+           {"SELECT CAST(u.i64 AS SMALLINT) FROM u WHERE u.i64 = t.i64",
+            "potentially failing membership projection"},
+           {"SELECT CAST(t.i64 AS SMALLINT) FROM u WHERE u.i64 = t.i64",
+            "potentially failing membership projection"},
+           {"SELECT COALESCE(CAST(u.i64 AS INTEGER), t.i32) FROM u WHERE u.i64 = t.i64",
+            "potentially failing mixed projection"},
            {"SELECT t.i32 FROM u WHERE u.i64 < t.i64 AND EXISTS "
             "(SELECT 1 FROM u x WHERE x.i16 = u.i16 AND CAST(x.i64 AS SMALLINT) > 0)",
+            "potentially failing set input"},
+           {"SELECT t.i32 FROM u WHERE u.i64 < t.i64 AND EXISTS "
+            "(SELECT 1 FROM u x WHERE x.i16 = u.i16)",
             "potentially failing set input"},
            {"SELECT COALESCE(q.x, t.i32) FROM "
             "(SELECT i16, MIN(i32) AS x FROM u GROUP BY i16 HAVING SUM(d) > 0) q "
             "WHERE q.i16 < t.i16",
-            "order-sensitive"},
+            "order-sensitive aggregate in the set input"},
            {"SELECT u.i16 FROM u WHERE u.i64 = t.i64 ORDER BY CAST(u.i32 AS SMALLINT)",
             "ORDER BY item"},
            {"SELECT MAX(u.i16) FROM u WHERE u.i64 = t.i64 LIMIT 1", "LIMIT or OFFSET"},
@@ -10339,6 +10347,7 @@ TEST(BinderTest, DeferredMembershipMarkUsesCoalesceNullability) {
                                 std::size_t>>({
            {"t", "t", "COALESCE(i.v, o.v)", 1, 1},
            {"t", "u", "COALESCE(i.v, o.v)", 1, 0},
+           {"t", "u", "COALESCE(i.v, 0)", 1, 1},
            {"u", "u", "COALESCE(i.v, o.v, 0)", 2, 0},
        })) {
     const auto sql = std::format(

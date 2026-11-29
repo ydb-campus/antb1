@@ -276,6 +276,118 @@ TEST(Session, SelectiveAndConstantMembershipProbesFitTheMemoryBudget) {
   }
 }
 
+TEST(Session, DeferredMembershipMarksRestrictCandidatePairs) {
+  auto session = engine::Session::Make({.threads = 1, .memory_limit = 512 * 1024}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  const auto fleet = [](std::string_view columns, std::string_view filter) {
+    return std::format("(SELECT {} FROM fleet WHERE {})", columns, filter);
+  };
+  const auto outer = fleet("fl_row AS id, CASE WHEN fl_row = 1024 THEN NULL ELSE fl_row END AS v",
+                           "fl_row >= 1024 AND fl_row < 2048");
+  const auto inner =
+      fleet("fl_row AS k, CASE WHEN fl_row = 0 THEN NULL ELSE fl_row END AS v", "fl_row < 1024");
+  const auto required = fleet("fl_row AS k", "fl_row < 1024");
+  struct ProfileCase {
+    std::string_view item;
+    std::string_view source;
+    std::string_view predicate;
+    int64_t matches;
+    std::vector<int64_t> pairs;
+  };
+  for (const auto& test : {
+           ProfileCase{"COALESCE(i.k, o.id)", required, "i.k <= o.id", 0, {0}},
+           ProfileCase{"COALESCE(i.v, o.id)", inner, "i.k <= o.id", 1024, {1024}},
+           ProfileCase{"COALESCE(i.v, o.id)", inner, "i.k > o.id", 0, {1'048'576}},
+           ProfileCase{"COALESCE(i.v, o.v)", inner, "i.k <= o.id", 1023, {1, 2047}},
+           ProfileCase{"COALESCE(o.v, i.v)", inner, "i.k <= o.id", 1023, {1, 2047}},
+           ProfileCase{"o.id", required, "o.id >= 0", 1024, {1024}},
+       }) {
+    const auto sql = std::format(
+        "SELECT COUNT(*) FROM {} o WHERE o.id IN "
+        "(SELECT {} FROM {} i WHERE {}) OR o.id < 0",
+        outer, test.item, test.source, test.predicate);
+    SCOPED_TRACE(sql);
+    const auto count = Count(*session, sql);
+    ASSERT_TRUE(count.ok()) << count.status();
+    EXPECT_EQ(*count, test.matches);
+    const auto profile = session->ExplainAnalyze(sql);
+    ASSERT_TRUE(profile.ok()) << profile.status();
+    ASSERT_NE(profile->root, nullptr);
+    std::vector<int64_t> pairs;
+    const auto walk = [&](const auto& self, const exec::ProfileNode& node) -> void {
+      if (node.name() == "HashJoin" && node.detail().contains("Join MARK")) {
+        int64_t visited = 0;
+        for (const auto& metric : node.metrics()) {
+          if (metric.name == "pairs") {
+            visited = metric.value;
+          }
+        }
+        pairs.push_back(visited);
+      }
+      for (const auto* child : node.children()) {
+        self(self, *child);
+      }
+    };
+    walk(walk, *profile->root);
+    ASSERT_EQ(pairs.size(), test.pairs.size());
+    std::ranges::sort(pairs);
+    for (std::size_t i = 0; i < pairs.size(); ++i) {
+      EXPECT_LE(pairs[i], test.pairs[i]);
+    }
+  }
+
+  const auto empty_count = Count(
+      *session, std::format("SELECT COUNT(*) FROM "
+                            "(SELECT fl_row AS id, fl_row AS v FROM fleet LIMIT 0) o "
+                            "WHERE o.id IN (SELECT COALESCE(i.v, o.v) FROM {} i WHERE i.k <= o.id) "
+                            "OR o.id < 0",
+                            inner));
+  ASSERT_TRUE(empty_count.ok()) << empty_count.status();
+  EXPECT_EQ(*empty_count, 0);
+}
+
+TEST(Session, DeferredMembershipMarkRefusesAnUnsafeOuterSubquery) {
+  auto session = NewSession();
+  ASSERT_NE(session, nullptr);
+  ASSERT_TRUE(session->RegisterParquet("edge", {Fixture("edge.parquet")}).ok());
+  const auto result = session->Execute(
+      "SELECT COUNT(*) FROM edge o WHERE EXISTS (SELECT 1 FROM edge x WHERE x.id = o.id "
+      "AND CAST(x.i64 AS SMALLINT) > 0) AND (o.i32 IN "
+      "(SELECT COALESCE(i.i32, o.i32) FROM edge i WHERE i.i16 = o.i16) OR o.id = 0)");
+  ASSERT_FALSE(result.ok());
+  EXPECT_TRUE(
+      result.status().message().contains("mixed projection over a potentially failing "
+                                         "outer input"))
+      << result.status();
+}
+
+TEST(Session, DeferredMembershipMarkKeepsTheKeylessBuildForASmallProbe) {
+  auto session = engine::Session::Make({.threads = 1, .memory_limit = 384 * 1024}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("edge", {Fixture("edge.parquet")}).ok());
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  const auto count = Count(
+      *session,
+      "SELECT COUNT(*) FROM (SELECT id, CASE WHEN id >= 0 THEN NULL ELSE id END AS v FROM edge) o "
+      "WHERE o.id NOT IN (SELECT COALESCE(i.v, o.v) "
+      "FROM (SELECT fl_row AS k, CASE WHEN fl_row >= 0 THEN NULL ELSE fl_row END AS v "
+      "FROM fleet WHERE fl_row < 7488) i WHERE i.k <= o.id) OR o.id < 0");
+  ASSERT_TRUE(count.ok()) << count.status();
+  EXPECT_EQ(*count, 0);
+}
+
+TEST(Session, DeferredMembershipMarkAvoidsGroupingNonNullItemsOnUniqueKeys) {
+  auto session = engine::Session::Make({.threads = 1, .memory_limit = 1024 * 1024}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("edge", {Fixture("edge.parquet")}).ok());
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  const auto count =
+      Count(*session,
+            "SELECT COUNT(*) FROM edge o WHERE o.i32 IN (SELECT COALESCE(i.v, 0) "
+            "FROM (SELECT fl_row AS k, CASE WHEN fl_row = 0 THEN NULL ELSE fl_row END AS v "
+            "FROM fleet) i WHERE i.k = o.id) OR o.id < 0");
+  ASSERT_TRUE(count.ok()) << count.status();
+  EXPECT_EQ(*count, 0);
+}
+
 TEST(Session, GroupedAndStaticMembershipMarksFitOneBuild) {
   auto session =
       engine::Session::Make({.threads = 1, .memory_limit = int64_t{2600} * 1024}).ValueOrDie();
