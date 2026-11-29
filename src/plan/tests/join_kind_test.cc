@@ -106,6 +106,7 @@ TEST(JoinKindTest, EveryRowIsConsistent) {
       EXPECT_FALSE(traits.null_aware);
     }
     if (traits.nested_loop) {
+      EXPECT_TRUE(traits.outputs_right || traits.filters_left || traits.appends_mark);
       EXPECT_TRUE(traits.residuals);
       EXPECT_FALSE(traits.null_aware);
     }

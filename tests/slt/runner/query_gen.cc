@@ -3259,15 +3259,24 @@ class Builder {
     used_.Add(Feature::kTableName);
     tokens_.push_back({.kind = Token::Kind::kIdentifier, .text = c.inner->name});
     Keyword("WHERE");
-    InnerColumn(c, *c.inner_key);
     if (keyless) {
       used_.Add(Feature::kKeylessExists);
-      used_.Add(Feature::kCompareColumns);
-      Symbol("<");
-      OuterColumn(c);
+      const Literal bound = MakeLiteral(item_rng, *c.outer_key);
+      if (item_rng.Percent(50) && allowed_.Contains(bound.features)) {
+        OuterColumn(c);
+        Symbol("<");
+        Emit(bound.tokens);
+        used_.Add(bound.features);
+      } else {
+        InnerColumn(c, *c.inner_key);
+        used_.Add(Feature::kCompareColumns);
+        Symbol("<");
+        OuterColumn(c);
+      }
       Symbol(")");
       return;
     }
+    InnerColumn(c, *c.inner_key);
     const bool ordinary_key = CorrelatedKeyComparison();
     OuterColumn(c);
     // An optional non-equality over the same pair, which only a residual can evaluate: it keeps

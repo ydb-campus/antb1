@@ -470,7 +470,8 @@ class HashJoinOperator final : public Operator {
   // each selected row without a candidate (a
   // padded row: its build row's chunk is kNoChunk); for a left join with residuals, last_ marks
   // the slot of each row's last candidate. Their number: 0 at the batch's end.
-  arrow::Result<int64_t> NextSlots();
+  arrow::Result<int64_t> NextSlots(std::span<const std::uint8_t> already_matched = {},
+                                   bool first_only = false);
   // The pairs among slots [0, count) that pass every residual: their number, and their slots, in
   // order, at the front of pair_slots_. The residuals read batches of pairs (PairBatch), each
   // narrowed to the pairs that passed the ones before. A left join's padded slots are no pairs, so
@@ -480,7 +481,7 @@ class HashJoinOperator final : public Operator {
   // columns that the residuals read, taken, then the build's, gathered.
   arrow::Result<std::shared_ptr<arrow::RecordBatch>> PairBatch(int64_t pairs);
   // A semi, anti or mark join with residuals: passed_ of the current probe batch, from all its
-  // pairs (a pair per row with alike candidates).
+  // pairs (one per row with alike candidates, or until a match if later tests cannot fail).
   arrow::Status EvaluatePairs();
   // A left join with residuals: slots [0, count) without the pairs that failed, but for the last
   // candidate of a row none of whose pairs passed, which becomes a padded row; `passing` passing
@@ -539,6 +540,7 @@ class HashJoinOperator final : public Operator {
   // candidate; MarkMatches marks the row's whole range when that pair passes. A fact of the plan,
   // the same in every part's probe.
   bool candidates_alike_ = false;
+  bool may_stop_at_match_ = false;
 
   ExecContext ctx_;  // a copy: the context of the first Next of a probe that prepares its build
   int64_t batch_size_ = 1;

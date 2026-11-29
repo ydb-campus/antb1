@@ -1290,9 +1290,10 @@ now plan, and the workload ratchet stays at 99.
 
 **SQ11's existence slice** amends ADR 0040's decision 3. Plain correlated EXISTS and NOT EXISTS with no usable
 equality now use nested-loop semi, anti or two-valued mark joins. The SQL logic tests cover empty builds and NULL
-predicates. In a one-thread synthetic run with no matching pairs, increasing from 16 outer rows and 64 inner rows
-to 1,024 rows on each side increased residual work from 1,024 to 1,048,576 pairs and tracked peak memory from about
-78 KB to 2.69 MB. An outer-only correlation over a safe inner input needs only one witness row.
+predicates. With no matching pairs, increasing from 16 outer rows and 64 inner rows to 1,024 rows on each side
+increased residual work from 1,024 to 1,048,576 pairs and tracked peak memory from about 78 KB to 143 KB.
+An outer-only correlation over a safe inner input needs only one witness row. See the
+[synthetic profiling commands](../benchmarks.md#keyless-correlated-existence).
 
 **Next is SQ11's membership slice.** Cover IN and NOT IN conjuncts without a usable correlation key. Membership
 must apply the correlation predicate before checking for an equal item or a NULL item, and an empty correlated set

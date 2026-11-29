@@ -3000,3 +3000,30 @@ statement error [Cc]annot compare
 SELECT c.ct_id FROM cities c
 WHERE (c.ct_id = 6 OR EXISTS (SELECT * FROM riders r WHERE r.rd_city = c.ct_id)) AND c.ct_id > DATE '2020-01-01'
 ORDER BY 1
+
+# A single witness preserves the Boolean result for TRUE, FALSE and NULL outer predicates.
+query III nosort
+SELECT o.id, CASE WHEN EXISTS (SELECT 1 FROM cities c WHERE o.i16 > 0) THEN 1 ELSE 0 END,
+  CASE WHEN EXISTS (SELECT 1 FROM promos p WHERE o.i16 > 0) THEN 1 ELSE 0 END
+FROM edge o ORDER BY 1
+----
+INTEGER	INTEGER	INTEGER
+0	0	0
+1	1	0
+2	0	0
+3	0	0
+4	1	0
+5	0	0
+6	1	0
+7	0	0
+8	0	0
+9	1	0
+10	0	0
+11	1	0
+
+# LIMIT 0 also proves the outer input empty when its scan has data.
+query II
+SELECT o.id, CASE WHEN EXISTS (SELECT 1 FROM fleet i, zones z WHERE i.fl_row > o.id)
+  THEN 1 ELSE 0 END FROM (SELECT id FROM edge LIMIT 0) o
+----
+INTEGER	INTEGER

@@ -507,6 +507,28 @@ The Arrow kernels and the scan gain most: Arrow is built with Clang at `-O3` for
 antb1. `BM_Int128AvgAccumulate` is the one clear loss, 1.38 times slower and steady across runs, and needs its own
 look. Large group counts gain 6-16%.
 
+## Keyless correlated existence
+
+Generate the synthetic fixtures with `pixi run test -R '^fixtures[.]generate$'`. Run the following statements
+individually with `pixi run antb1 explain --analyze --threads 1`, registering
+`--table fleet=build/dev/fixtures/star/fleet.parquet` and `--table zones=build/dev/fixtures/star/zones.parquet`.
+Pass each statement with `-c` and read `pairs` on the join and `peak_memory` on the `Total` line.
+
+```sql
+SELECT COUNT(*) FROM fleet o WHERE o.fl_row < 16
+AND EXISTS (SELECT 1 FROM fleet i WHERE i.fl_row < 64 AND i.fl_row > o.fl_row + 100000);
+
+SELECT COUNT(*) FROM fleet o WHERE o.fl_row >= 256 AND o.fl_row < 512
+AND EXISTS (SELECT 1 FROM fleet i WHERE i.fl_row < 256 AND i.fl_row < o.fl_row);
+
+SELECT COUNT(*) FROM zones o WHERE EXISTS (SELECT 1 FROM fleet i WHERE o.zn_id > 0);
+```
+
+The first statement has no matches. Change the two row bounds to 1,024 to measure the largest case in ADR 0041.
+The second statement has a match on the first candidate for each outer row. On macOS with `--memory-limit 1MiB`,
+it examined 256 pairs and peaked at about 51 KB. The third measures the outer-only witness. It examined 40 pairs
+with `--memory-limit 512KiB`.
+
 ## Queries derived from TPC-H
 
 No benchmark runs them yet. When one does, it uses the static build, and its numbers (per-query seconds and their

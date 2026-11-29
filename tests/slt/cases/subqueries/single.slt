@@ -222,3 +222,15 @@ FROM (SELECT 1 AS k FROM edge UNION ALL SELECT 2 AS k FROM edge) o LIMIT 1
 ----
 INTEGER	INTEGER
 1	0
+
+# An outer LIMIT allows this scalar to check each demanded binding during the probe.
+# A one-row existence witness must never hide a second scalar match.
+statement error More than one row returned by a subquery used as an expression
+SELECT (SELECT c.ct_id FROM cities c WHERE z.zn_city > 0) FROM zones z LIMIT 2
+
+query I nosort
+SELECT (SELECT c.ct_id FROM cities c WHERE z.zn_city > 0 AND c.ct_id = 1) FROM zones z LIMIT 2
+----
+SMALLINT
+1
+1

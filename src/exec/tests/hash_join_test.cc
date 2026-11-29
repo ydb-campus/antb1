@@ -6352,6 +6352,39 @@ int64_t PairsIn(const ProfileNode& node) {
   return found;
 }
 
+TEST_F(HashJoinPlanTest, KeylessExistenceTestsAWitnessBeforeExpandingCandidateWindows) {
+  const auto probe = MixedTable("p", 1, 256, [](int64_t) { return 10'000; });
+  const auto build = MixedTable("b", 1, 256, [](int64_t i) { return i; });
+  const auto outer = ColumnAt(0, LogicalType::kBigInt);
+  const auto inner = ColumnAt(5, LogicalType::kBigInt);
+  for (const auto kind : {plan::JoinKind::kSemi, plan::JoinKind::kAnti, plan::JoinKind::kMark}) {
+    SCOPED_TRACE(plan::ToString(kind));
+    MemoryBudget budget(1024 * 1024);
+    const auto run = [&](const plan::ExprPtr& predicate, ProfileNode* profile) {
+      const auto join = JoinOf(kind, ScanOf(probe, "p"), ScanOf(build, "b"), {}, {}, {predicate});
+      return RunPlan(PlanOf(join, kind == plan::JoinKind::kMark ? 4U : 3U),
+                     ContextOf(nullptr, 65'536, &budget), profile);
+    };
+    for (const bool has_match : {false, true}) {
+      ProfileNode profile;
+      const auto op = has_match ? plan::CompareOp::kLt : plan::CompareOp::kGt;
+      const auto result = run(Comparison(op, inner, outer), &profile);
+      ASSERT_TRUE(result.ok()) << result.status();
+      const bool keeps =
+          kind == plan::JoinKind::kMark || (kind == plan::JoinKind::kSemi) == has_match;
+      EXPECT_EQ((*result)->num_rows(), keeps ? 256 : 0);
+      EXPECT_EQ(PairsIn(profile), has_match ? 256 : 256 * 256);
+    }
+    // The first pair matches, but a later checked multiplication must still fail.
+    const auto checked =
+        run(Comparison(plan::CompareOp::kLt,
+                       Times(inner, ConstantOf(std::numeric_limits<int64_t>::max())), outer),
+            nullptr);
+    EXPECT_FALSE(checked.ok());
+    EXPECT_NE(checked.status().message().find("Overflow in multiplication"), std::string::npos);
+  }
+}
+
 // A join without keys is a nested loop (ADR 0040): every build row is a candidate of every probe
 // row, and the residuals alone decide which pairs match. Inner (building on either input), left
 // and full joins over builds of no row, one row and fifteen, with no condition (a cross product),

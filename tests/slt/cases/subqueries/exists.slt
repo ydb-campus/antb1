@@ -1097,3 +1097,78 @@ BIGINT
 # A checked inner predicate still evaluates rows after the first potential witness.
 statement error can't be cast
 SELECT COUNT(*) FROM edge o WHERE EXISTS (SELECT 1 FROM edge i WHERE o.id < 4 AND CAST(i.i32 AS SMALLINT) <> 50000)
+
+# Outer-only predicates evaluate TRUE, FALSE and NULL over the same witness input.
+query I nosort
+SELECT o.id FROM edge o WHERE EXISTS (SELECT 1 FROM cities c WHERE o.i16 > 0) ORDER BY 1
+----
+INTEGER
+1
+4
+6
+9
+11
+
+query I nosort
+SELECT o.id FROM edge o WHERE NOT EXISTS (SELECT 1 FROM cities c WHERE o.i16 > 0) ORDER BY 1
+----
+INTEGER
+0
+2
+3
+5
+7
+8
+10
+
+# The witness limit must respect a limit in a derived inner input.
+query I nosort
+SELECT o.id FROM edge o WHERE EXISTS
+  (SELECT 1 FROM (SELECT DISTINCT ct_id FROM cities ORDER BY 1 LIMIT 1 OFFSET 1) c WHERE o.i16 > 0)
+ORDER BY 1
+----
+INTEGER
+1
+4
+6
+9
+11
+
+query I
+SELECT COUNT(*) FROM edge o WHERE NOT EXISTS (SELECT 1 FROM promos p WHERE o.i16 > 0)
+----
+BIGINT
+12
+
+query I
+SELECT COUNT(*) FROM promos o WHERE EXISTS (SELECT 1 FROM fleet i, zones z WHERE i.fl_row > o.pm_id)
+----
+BIGINT
+0
+
+# The witness is shared across bindings, while deterministic scalar functions read each outer row.
+query I nosort
+SELECT c.ct_id FROM cities c WHERE EXISTS (SELECT 1 FROM fleet i
+  WHERE strlen(c.label) >= 6 AND upper(c.label) <> 'CENTER' AND lower(c.label) <> 'airport'
+    AND concat(c.label, '!') <> 'old town!' AND substring(c.label, 1, 1) <> 'h'
+    AND abs(c.ct_pop) > 0)
+ORDER BY 1
+----
+SMALLINT
+6
+
+# An explicit positive outer limit still leaves a binding to check.
+query I
+SELECT COUNT(*) FROM (SELECT id FROM edge LIMIT 1) o
+WHERE EXISTS (SELECT 1 FROM cities i WHERE i.ct_id > o.id)
+----
+BIGINT
+1
+
+# A checked projection under the empty outer limit must stay behind that limit.
+query I
+SELECT COUNT(*) FROM (SELECT CAST(i32 AS SMALLINT) AS k FROM edge LIMIT 0) o
+WHERE NOT EXISTS (SELECT 1 FROM cities i WHERE i.ct_id < o.k)
+----
+BIGINT
+0

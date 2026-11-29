@@ -76,7 +76,10 @@ It was to be accepted when OJ4c was built, and it was. Decisions 7 and 8 were re
    Such a mark is TRUE if at least one pair passes and FALSE for an empty build or if every residual is FALSE
    or NULL. The ordinary semi and anti joins can use either build side, and the mark builds on the right.
    When the correlation reads only outer columns and the inner input is safe to truncate, keep one inner row
-   to witness nonemptiness. A potentially failing inner input keeps its full evaluation.
+   to witness nonemptiness. A proven-empty outer input skips reading a safe inner input. A potentially failing
+   inner input keeps its full evaluation. Keyless existence joins use smaller candidate windows under a memory
+   limit. When probing the right build for existence, test the first candidate per probe row before expanding the
+   remaining pairs. This shortcut requires deterministic residuals that cannot raise a value error.
    The keyless membership rules are a separate SQ11 slice.
 
 ### The plan
