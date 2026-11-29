@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <unordered_map>
 #include <vector>
@@ -55,7 +56,12 @@ class SharedConsumerFilters {
 
  private:
   static bool HasBoundedDomain(const Predicate& predicate);
+  // Returns safe literal comparisons and bounded domains. Check HasBoundedDomain before
+  // interpreting a predicate as an equality or IN list for group-key pushdown.
   std::vector<Predicate> ReaderPredicates(const LogicalNode* member) const;
+  static LogicalNodePtr GroupKeyProducer(const SharedSubPlan& group,
+                                         const std::vector<std::vector<Predicate>>& readers,
+                                         std::optional<Predicate>& applied);
   static LogicalNodePtr PushGroupKey(const LogicalNodePtr& producer, const Predicate& predicate);
   std::unordered_map<const LogicalNode*, const LogicalNode*> parents_;
 };

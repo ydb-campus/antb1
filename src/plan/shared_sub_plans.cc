@@ -855,6 +855,77 @@ LogicalNodePtr SharedConsumerFilters::Producer(const SharedSubPlan& group) const
     return group.combined_producer;
   }
   const auto& widest = group.members[group.widest];
+  const auto ids = OutputIds(*widest);
+  if (group.columns.size() != group.members.size()) {
+    return widest;
+  }
+  std::vector<std::vector<Predicate>> readers;
+  readers.reserve(group.members.size());
+  for (std::size_t i = 0; i < group.members.size(); ++i) {
+    const auto& member = group.members[i];
+    const auto& mapping = group.columns[i];
+    if (mapping.size() != OutputIds(*member).size() || std::ranges::any_of(mapping, [&](int pos) {
+          return pos < 0 || std::cmp_greater_equal(pos, ids.size());
+        })) {
+      return widest;
+    }
+    readers.push_back(ReaderPredicates(member.get()));
+  }
+  std::optional<Predicate> applied;
+  auto producer = GroupKeyProducer(group, readers, applied);
+  const auto size = SharedAggregateSize(producer);
+  if (!size || size->grouped == nullptr) {
+    return producer;
+  }
+
+  // Apply identical comparisons after grouping, before retaining the result. Keep the reader
+  // predicates in place: the fallback uses the original plan, and readers can have other filters.
+  std::vector<Predicate> common;
+  for (std::size_t i = 0; i < readers.size(); ++i) {
+    std::vector<Predicate> mapped;
+    const auto reader_ids = OutputIds(*group.members[i]);
+    for (const auto& predicate : readers[i]) {
+      if (predicate.kind != Predicate::Kind::kCompare || !predicate.column || predicate.other ||
+          !ReadsSlot(*predicate.column, reader_ids) ||
+          predicate.column->type != predicate.constant.type ||
+          !std::holds_alternative<Int128>(predicate.constant.value)) {
+        continue;
+      }
+      const int position = group.columns[i][static_cast<std::size_t>(predicate.column->index)];
+      const auto id = ids[static_cast<std::size_t>(position)];
+      if (applied && applied->column && predicate.op == CompareOp::kEq &&
+          applied->column->id == id && applied->column->index == position &&
+          applied->values.size() == 1 &&
+          applied->values.front().value == predicate.constant.value) {
+        continue;
+      }
+      Predicate comparison = predicate;
+      comparison.column->index = position;
+      comparison.column->id = id;
+      mapped.push_back(std::move(comparison));
+    }
+    if (i == 0) {
+      common = std::move(mapped);
+    } else {
+      std::erase_if(common, [&](const Predicate& p) {
+        return !std::ranges::any_of(mapped, [&](const Predicate& q) {
+          return p.column->index == q.column->index && p.column->type == q.column->type &&
+                 p.op == q.op && p.constant.value == q.constant.value;
+        });
+      });
+    }
+    if (common.empty()) {
+      return producer;
+    }
+  }
+  return std::make_shared<const LogicalNode>(
+      FilterNode{.input = std::move(producer), .predicates = std::move(common)});
+}
+
+LogicalNodePtr SharedConsumerFilters::GroupKeyProducer(
+    const SharedSubPlan& group, const std::vector<std::vector<Predicate>>& readers,
+    std::optional<Predicate>& applied) {
+  const auto& widest = group.members[group.widest];
   // Intersect the constrained output positions across readers, unioning their allowed values.
   // Map by origin-derived producer position: every reference has its own ids and projection.
   using Domains = std::map<int, std::set<Int128>>;
@@ -863,16 +934,12 @@ LogicalNodePtr SharedConsumerFilters::Producer(const SharedSubPlan& group) const
   for (std::size_t i = 0; i < group.members.size(); ++i) {
     const auto ids = OutputIds(*group.members[i]);
     Domains local;
-    for (const Predicate& p : ReaderPredicates(group.members[i].get())) {
-      if (!p.column || p.column->id == kNoColumnId) {
+    for (const Predicate& p : readers[i]) {
+      if (!HasBoundedDomain(p) || !p.column || !ReadsSlot(*p.column, ids)) {
         continue;
       }
       const auto& column = *p.column;
-      const auto at = std::ranges::find(ids, column.id);
-      if (at == ids.end()) {
-        continue;
-      }
-      const int position = group.columns[i][static_cast<std::size_t>(at - ids.begin())];
+      const int position = group.columns[i][static_cast<std::size_t>(column.index)];
       if (i == group.widest) {
         producer_columns.try_emplace(position, column);
       }
@@ -911,6 +978,7 @@ LogicalNodePtr SharedConsumerFilters::Producer(const SharedSubPlan& group) const
     }
     auto filtered = PushGroupKey(widest, combined);
     if (filtered != widest) {
+      applied = std::move(combined);
       return filtered;
     }
   }

@@ -1471,6 +1471,10 @@ retained result are drawn in full under the first of those scans, in the same le
 the rest of the plan. Each later scan with that `N` names the source and, under `--analyze`, its own
 rows and time, without the subtree.
 
+For an ordinary shared grouped result, a common comparison to a same-type integer, DATE or
+DECIMAL literal can appear as a `Filter` in the producer subtree. That filter runs after grouping
+and before materializing. The reader filters still appear in the plan.
+
 ```text
 Output: x:INTEGER n:BIGINT
 Project x, n
