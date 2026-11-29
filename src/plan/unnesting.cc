@@ -940,15 +940,33 @@ ExprPtr MembershipMatch(const JoinKey& pair, bool nulls_match, ExprPtr item = nu
       .name = "NOT IN match"});
 }
 
-void AddMembership(const DependentJoinNode& join, std::vector<JoinKey>& keys,
-                   std::vector<ExprPtr>& residual, const ExprPtr& deferred_item = nullptr) {
+bool MembershipUsesHashKey(JoinKind kind, std::span<const JoinKey> correlation_keys,
+                           std::span<const ExprPtr> residual, const ExprPtr& deferred_item,
+                           const LogicalNodePtr& left, const LogicalNodePtr& right) {
+  // Keep the existing keyed path. Without a correlation key, hashing the selected item can
+  // skip correlation predicates for rows with unequal items. Do that only for safe predicates.
+  if (kind != JoinKind::kSemi || deferred_item != nullptr) {
+    return false;
+  }
+  if (!correlation_keys.empty()) {
+    return true;
+  }
+  const auto candidates = Make(JoinNode{.kind = JoinKind::kInner, .left = left, .right = right});
+  return std::ranges::all_of(residual, [&](const ExprPtr& expr) {
+    return IsDeterministic(expr) && CanEvaluateOnUnmatchedRow(*expr, candidates);
+  });
+}
+
+void AddMembership(const DependentJoinNode& join, JoinNode& rewritten,
+                   const ExprPtr& deferred_item) {
   if (!join.membership.has_value()) {
     return;
   }
-  if (join.kind == JoinKind::kSemi && deferred_item == nullptr) {
-    keys.push_back(*join.membership);
+  if (MembershipUsesHashKey(join.kind, rewritten.keys, rewritten.residual, deferred_item,
+                            rewritten.left, rewritten.right)) {
+    rewritten.keys.push_back(*join.membership);
   } else {
-    residual.push_back(
+    rewritten.residual.push_back(
         MembershipMatch(*join.membership, join.kind == JoinKind::kAnti, deferred_item));
   }
 }
@@ -986,6 +1004,7 @@ struct Rewritten {
   // Decide whether to split this membership after the nested joins have been rewritten.
   std::optional<JoinKey> pending_lookups = std::nullopt;
   LogicalNodePtr pending_outer_safety = nullptr;
+  bool pending_keyless_set_safety = false;
 };
 
 // Equality-correlated NOT IN needs two lookups: the membership key, and per-binding row/NULL
@@ -1166,7 +1185,7 @@ Rewritten MembershipNode(const Correlation& correlation, JoinNode join,
       return out;
     }
   }
-  AddMembership(correlation.join, join.keys, join.residual, deferred_item);
+  AddMembership(correlation.join, join, deferred_item);
   if (deferred_item != nullptr) {
     out.deferred_match = join.residual.back();
   }
@@ -1243,6 +1262,7 @@ struct MembershipInput {
   LogicalNodePtr right;
   ExprPtr deferred_item;
   bool mixed;
+  bool pending_set_safety = false;
 };
 
 // This is deliberately a proof of harmless evaluation, not IsStrict: a strict cast can still
@@ -1280,7 +1300,8 @@ bool ReadsEmptyScan(const LogicalNodePtr& input, bool recognize_zero_limit = fal
 // qualifying pairs are evaluated, including later items that can fail after an earlier item
 // matched.
 arrow::Result<MembershipInput> MembershipMaps(const Correlation& correlation, const Spine& spine,
-                                              const BoundColumn& item, bool has_residual) {
+                                              const BoundColumn& item, bool has_residual,
+                                              bool keyless = false) {
   LogicalNodePtr input = spine.below;
   std::set<ColumnId> outer = correlation.outer;
   bool mixed = false;
@@ -1333,31 +1354,50 @@ arrow::Result<MembershipInput> MembershipMaps(const Correlation& correlation, co
   ExprPtr selected = outer.contains(item.id) || values.contains(item.id)
                          ? InlineValues(ColumnValue(item), values)
                          : nullptr;
+  const bool keyless_pairs = keyless && (correlation.join.kind == JoinKind::kAnti || selected);
+  const bool pending_set_safety =
+      keyless_pairs && !mixed && FirstDependentJoin(spine.below) != nullptr;
+  const auto safe = [](const ExprPtr& expr) { return CanEvaluateOnUnmatchedRow(*expr, nullptr); };
   if (mixed) {
     // A checked expression can raise on a different set of rows when DuckDB substitutes an
     // equality key. Include hidden sort items, correlation predicates and derived inputs in
     // the proof: a harmless selected column can name a checked expression below the filter.
-    const auto safe = [](const ExprPtr& expr) { return CanEvaluateOnUnmatchedRow(*expr, nullptr); };
     for (const Step& step : spine.steps) {
       const auto* compute = std::get_if<ComputeNode>(step.node.get());
       if (compute != nullptr && !std::ranges::all_of(compute->exprs, safe)) {
         return correlation.Refuse("with a potentially failing mixed projection or sort item");
       }
     }
+  }
+  if (mixed || keyless_pairs) {
     if ((selected && ObservesBindingZeroSign(*selected, correlation.outer)) ||
         std::ranges::any_of(spine.computed->exprs, [&](const ExprPtr& expr) {
           return ObservesBindingZeroSign(*expr, correlation.outer);
         })) {
       return correlation.Refuse(
-          "with a mixed projection that can observe the sign of a binding's zero");
+          mixed ? "with a mixed projection that can observe the sign of a binding's zero"
+                : "with a projection or predicate that can observe the sign of a binding's zero");
     }
-    if (!std::ranges::all_of(spine.computed->exprs, safe) ||
-        FirstUnsafeInnerNode(spine.below, true) != nullptr) {
-      return correlation.Refuse("with a mixed projection over a potentially failing set input");
+    if ((mixed && !std::ranges::all_of(spine.computed->exprs, safe)) ||
+        (!pending_set_safety && FirstUnsafeInnerNode(spine.below, true) != nullptr)) {
+      return correlation.Refuse(mixed
+                                    ? "with a mixed projection over a potentially failing set input"
+                                    : "with a potentially failing set input");
     }
   }
-  return MembershipInput{
-      .right = std::move(input), .deferred_item = std::move(selected), .mixed = mixed};
+  if (keyless_pairs && std::ranges::any_of(spine.steps, [&](const Step& step) {
+        const auto* sort = std::get_if<SortNode>(step.node.get());
+        return sort != nullptr && std::ranges::any_of(sort->keys, [&](const SortKey& key) {
+                 const auto found = values.find(key.column.id);
+                 return found != values.end() && !safe(found->second);
+               });
+      })) {
+    return correlation.Refuse("with a potentially failing ORDER BY item");
+  }
+  return MembershipInput{.right = std::move(input),
+                         .deferred_item = std::move(selected),
+                         .mixed = mixed,
+                         .pending_set_safety = pending_set_safety};
 }
 
 // Equality can supply every outer value in a mixed item. Compute it once per set row.
@@ -1487,39 +1527,41 @@ arrow::Result<Rewritten> LiftJoin(const Correlation& correlation, const Spine& s
   LogicalNodePtr right = spine.below;
   ExprPtr deferred_item;
   bool mixed = false;
+  bool pending_set_safety = false;
   if (join.membership.has_value()) {
-    ARROW_ASSIGN_OR_RAISE(
-        auto mapped, MembershipMaps(correlation, spine, join.membership->right, !residual.empty()));
+    ARROW_ASSIGN_OR_RAISE(auto mapped, MembershipMaps(correlation, spine, join.membership->right,
+                                                      !residual.empty(), keys.empty()));
     right = std::move(mapped.right);
     deferred_item = std::move(mapped.deferred_item);
     mixed = mapped.mixed;
+    pending_set_safety = mapped.pending_set_safety;
   } else if (Traits(join.kind).single_match) {
     // PlainScalarMaps proves these maps can run on the build before the residual.
     const auto& item = std::get<ProjectNode>(*join.right).columns.front();
     ARROW_ASSIGN_OR_RAISE(auto mapped, MembershipMaps(correlation, spine, item, false));
     right = std::move(mapped.right);
   }
-  if (keys.empty() && join.membership.has_value() &&
-      (join.kind != JoinKind::kSemi || deferred_item != nullptr)) {
-    // SQ11's existence joins can use residuals alone. Membership still needs a key where the
-    // selected item is deferred or the join has to track NULLs per binding.
-    return correlation.Refuse("without a key");
-  }
-  bool limited_existence_build = false;
-  if (keys.empty() && !join.membership.has_value() &&
-      (join.kind == JoinKind::kSemi || join.kind == JoinKind::kAnti ||
-       join.kind == JoinKind::kMark)) {
-    const bool empty_outer = ReadsEmptyScan(left, /*recognize_zero_limit=*/true) &&
-                             FirstUnsafeInnerNode(left, /*guarded=*/true) == nullptr;
-    const bool outer_only = std::ranges::all_of(residual, [&](const ExprPtr& predicate) {
-      return !SidesOf(*predicate, correlation.outer).inner && IsDeterministic(predicate);
-    });
+  bool limited_keyless_build = false;
+  const bool keyless_existence = keys.empty() && !join.membership.has_value() &&
+                                 (join.kind == JoinKind::kSemi || join.kind == JoinKind::kAnti ||
+                                  join.kind == JoinKind::kMark);
+  const bool keyless_membership = keys.empty() && join.membership.has_value();
+  if (keyless_existence || keyless_membership) {
+    const bool empty_outer =
+        ReadsEmptyScan(left, /*recognize_zero_limit=*/true) &&
+        (!keyless_membership ||
+         !MembershipUsesHashKey(join.kind, keys, residual, deferred_item, left, right)) &&
+        FirstUnsafeInnerNode(left, /*guarded=*/true) == nullptr;
+    const bool outer_only =
+        keyless_existence && std::ranges::all_of(residual, [&](const ExprPtr& predicate) {
+          return !SidesOf(*predicate, correlation.outer).inner && IsDeterministic(predicate);
+        });
     if ((empty_outer || outer_only) && FirstUnsafeInnerNode(right, /*guarded=*/true) == nullptr) {
       // An empty outer input needs no pairs. Otherwise one inner row proves nonemptiness for
       // every binding whose predicates read only the outer input. Keep potentially failing builds.
       right = Make(
           LimitNode{.input = std::move(right), .limit = empty_outer ? 0 : 1, .span = join.span});
-      limited_existence_build = true;
+      limited_keyless_build = true;
     }
   }
 
@@ -1553,9 +1595,9 @@ arrow::Result<Rewritten> LiftJoin(const Correlation& correlation, const Spine& s
   // EXISTS over a large relation has, where ADR 0022's rule built the whole of that relation to
   // probe it with far fewer rows.
   const std::optional<int64_t> left_rows = EstimateRows(*left);
-  // EstimateRows looks through LIMIT. The witness build's proven bound is at most one row.
+  // EstimateRows looks through LIMIT. The limited build's proven bound is at most one row.
   const BuildSide build =
-      Traits(join.kind).may_build_left && !limited_existence_build
+      Traits(join.kind).may_build_left && !limited_keyless_build
           ? ChooseBuildSide(left_rows, EstimateRows(*right), correlation.build_side_ratio)
           : BuildSide::kRight;
   Rewritten rewritten = MembershipNode(
@@ -1574,6 +1616,7 @@ arrow::Result<Rewritten> LiftJoin(const Correlation& correlation, const Spine& s
                .span = join.span},
       deferred_item);
   rewritten.pending_outer_safety = std::move(pending_outer_safety);
+  rewritten.pending_keyless_set_safety = pending_set_safety;
   return rewritten;
 }
 
@@ -4220,6 +4263,13 @@ class Walker {
         }
       }
       ARROW_ASSIGN_OR_RAISE(auto result, std::move(walked));
+      if (rewritten.pending_keyless_set_safety &&
+          FirstUnsafeInnerNode(std::get<JoinNode>(*result).right, /*guarded=*/true) != nullptr) {
+        return UnsupportedError(
+            std::format("a correlated {} with a potentially failing set input is not supported",
+                        dependent->kind == JoinKind::kAnti ? "NOT IN" : "IN"),
+            dependent->span);
+      }
       if (rewritten.pending_lookups.has_value()) {
         const auto& join = std::get<JoinNode>(*result);
         if (WorthNestedLookups(join, above_) && !UnsafeToClone(join.right) &&

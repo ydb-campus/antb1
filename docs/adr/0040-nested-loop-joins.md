@@ -80,7 +80,13 @@ It was to be accepted when OJ4c was built, and it was. Decisions 7 and 8 were re
    inner input keeps its full evaluation. Keyless existence joins use smaller candidate windows under a memory
    limit. When probing the right build for existence, test the first candidate per probe row before expanding the
    remaining pairs. This shortcut requires deterministic residuals that cannot raise a value error.
-   The keyless membership rules are a separate SQ11 slice.
+
+   Update (2026-11-29, SQ11 membership). Plain correlated IN and NOT IN conjuncts also use the bounded
+   candidate windows when there is no usable equality correlation. The join tests the correlation first, then
+   the selected item. An IN semi join matches on equality. A NOT IN anti join also treats either membership
+   value being NULL as a match, after correlation. An empty binding keeps even a NULL probe. An IN may keep
+   its membership hash key when the item and the skipped correlation tests are safe. Correlated membership
+   marks belong to SQ12.
 
 ### The plan
 

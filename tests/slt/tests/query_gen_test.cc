@@ -285,9 +285,16 @@ TEST(QueryGenerator, RowsPrefixWindowsHaveAnIndependentStream) {
 
 TEST(QueryGenerator, TargetSamplesCoverTheWholeGrammar) {
   // A Feature without generator support fails here (runner/query_gen.cc must learn it), unless it
-  // waits in kGeneratorPending. The joins need tables with refs.
+  // waits in kGeneratorPending. Keyless membership needs refs and bounded candidate pairs.
+  auto bounded = Tables();
+  bounded.back().rows = 100;
+  bounded.front().refs = {GenRef{.columns = {"i"},
+                                 .table = bounded.back().name,
+                                 .ref_columns = {"i"},
+                                 .stats = Stats(12, 12, 1),
+                                 .ref_stats = Stats(100, 100, 1)}};
   FeatureSet seen;
-  for (const auto& tables : {Tables(), JoinTables()}) {
+  for (const auto& tables : {Tables(), JoinTables(), bounded}) {
     const auto gen = MakeOver(tables, 11, {.supported = kSupportedFeatures, .target_percent = 100});
     for (uint64_t i = 0; i < 4000; ++i) {
       const auto q = gen.Generate(i);
@@ -6142,6 +6149,7 @@ TEST(QueryGenerator, CorrelatedMembershipBoundsRepeatedKeys) {
     sampled_mixed |= small.features.Has(Feature::kMixedMembershipItem);
     EXPECT_FALSE(nested_membership(large)) << i;
     EXPECT_FALSE(large.features.Has(Feature::kMixedMembershipItem)) << i;
+    EXPECT_FALSE(large.features.Has(Feature::kKeylessMembership)) << i;
   }
   EXPECT_TRUE(sampled);
   EXPECT_TRUE(sampled_mixed);
@@ -6207,6 +6215,10 @@ TEST(QueryGenerator, CorrelatedMembershipDrawsBothPolarities) {
   int mixed_negative = 0;
   int grouped_positive = 0;
   int grouped_negative = 0;
+  int keyless_positive = 0;
+  int keyless_negative = 0;
+  int keyless_outer_item = 0;
+  int keyless_inner_item = 0;
   int derived = 0;
   int joined = 0;
   for (uint64_t i = 0; i < 4000; ++i) {
@@ -6240,6 +6252,22 @@ TEST(QueryGenerator, CorrelatedMembershipDrawsBothPolarities) {
     }
     const bool mixed = q.features.Has(Feature::kMixedMembershipItem);
     const bool grouped = q.features.Has(Feature::kGroupedMembershipItem);
+    const bool keyless = q.features.Has(Feature::kKeylessMembership);
+    if (keyless) {
+      ASSERT_EQ(set.where.size(), 1U);
+      const auto* predicate = std::get_if<sql::BinaryExpr>(&set.where.front());
+      ASSERT_NE(predicate, nullptr);
+      EXPECT_EQ(predicate->op, sql::BinaryOp::kLt);
+      ASSERT_NE(set.items.front().expr(), nullptr);
+      const auto* selected = AsColumn(*set.items.front().expr());
+      ASSERT_NE(selected, nullptr);
+      ASSERT_NE(set.from.front().table(), nullptr);
+      if (selected->qualifier == set.from.front().table()->name) {
+        ++keyless_inner_item;
+      } else {
+        ++keyless_outer_item;
+      }
+    }
     if (grouped) {
       EXPECT_EQ(set.group_by.size(), 1U);
       EXPECT_FALSE(mixed);
@@ -6252,10 +6280,12 @@ TEST(QueryGenerator, CorrelatedMembershipDrawsBothPolarities) {
     if (q.sql.contains("NOT IN")) {
       mixed_negative += static_cast<int>(mixed);
       grouped_negative += static_cast<int>(grouped);
+      keyless_negative += static_cast<int>(keyless);
       ++negative;
     } else {
       mixed_positive += static_cast<int>(mixed);
       grouped_positive += static_cast<int>(grouped);
+      keyless_positive += static_cast<int>(keyless);
       ++positive;
     }
   }
@@ -6265,6 +6295,10 @@ TEST(QueryGenerator, CorrelatedMembershipDrawsBothPolarities) {
   EXPECT_GT(mixed_positive, 0);
   EXPECT_GT(grouped_negative, 0);
   EXPECT_GT(grouped_positive, 0);
+  EXPECT_GT(keyless_positive, 0);
+  EXPECT_GT(keyless_negative, 0);
+  EXPECT_GT(keyless_outer_item, 0);
+  EXPECT_GT(keyless_inner_item, 0);
   EXPECT_GT(derived, 0);
   EXPECT_GT(joined, 0);
 }

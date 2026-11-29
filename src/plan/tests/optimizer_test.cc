@@ -2137,7 +2137,7 @@ TEST(OptimizerTest, CorrelatedMembershipRefusesUnimplementedShapes) {
   const Catalog catalog = MakeCatalog();
   for (const char* sql :
        {"SELECT i16 FROM t WHERE i32 IN (SELECT t.i64 FROM u)",
-        "SELECT i16 FROM t WHERE i32 NOT IN (SELECT i16 FROM u WHERE u.i64 < t.i64)",
+        "SELECT i16 FROM t WHERE i32 NOT IN (SELECT i16 FROM u WHERE u.i64 < t.i64 GROUP BY i16)",
         "SELECT i16 FROM t WHERE i32 IN (SELECT i16 FROM u WHERE u.i64 = t.i64 LIMIT 1)",
         "SELECT i16 FROM t WHERE i32 NOT IN (SELECT i16 FROM u WHERE u.i64 = t.i64 OFFSET 1)"}) {
     SCOPED_TRACE(sql);

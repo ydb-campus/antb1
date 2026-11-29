@@ -1112,3 +1112,96 @@ INTEGER
 9
 10
 11
+
+# ---- SQ11: membership with no equality correlation ----
+
+# Each outer binding sees its own set. NULL items outside the set have no effect.
+query I nosort
+SELECT o.id FROM edge o WHERE o.i16 NOT IN
+  (SELECT i.i16 FROM edge i WHERE i.id < o.id) ORDER BY 1
+----
+INTEGER
+0
+1
+2
+3
+4
+
+query I nosort
+SELECT o.id FROM edge o WHERE o.i16 IN
+  (SELECT i.i16 FROM edge i WHERE i.id < o.id) ORDER BY 1
+----
+INTEGER
+
+# A NULL probe survives an empty binding even though the inner table has rows.
+query I nosort
+SELECT o.id FROM edge o WHERE o.i16 IS NULL AND o.i16 NOT IN
+  (SELECT i.i16 FROM edge i WHERE i.id > o.id + 100) ORDER BY 1
+----
+INTEGER
+5
+8
+
+# Deferred items run on the surviving pairs and see the current outer fallback.
+query I nosort
+SELECT o.id FROM edge o WHERE o.i16 IN
+  (SELECT COALESCE(i.i16, o.i16) FROM edge i WHERE i.id < o.id) ORDER BY 1
+----
+INTEGER
+6
+7
+9
+10
+11
+
+query I nosort
+SELECT o.id FROM edge o WHERE o.i16 <> ALL
+  (SELECT COALESCE(i.i16, o.i16) FROM edge i WHERE i.id < o.id) ORDER BY 1
+----
+INTEGER
+0
+1
+2
+3
+4
+
+# The membership conjunct in an inner ON preserves duplicate outer bindings.
+query II nosort
+SELECT c.ct_id, COUNT(*) FROM cities c JOIN zones z ON z.zn_city = c.ct_id
+AND c.ct_id NOT IN (SELECT r.rd_city FROM riders r WHERE r.rd_row < c.ct_id)
+GROUP BY c.ct_id ORDER BY 1
+----
+SMALLINT	BIGINT
+4	7
+5	8
+
+# A proven-empty outer input has no candidate pairs even with a large independent build.
+query I
+SELECT COUNT(*) FROM promos o WHERE o.pm_id NOT IN
+  (SELECT i.fl_row FROM fleet i, zones z WHERE i.fl_row > o.pm_id)
+----
+BIGINT
+0
+
+# A keyless membership conjunct can run inside a keyed EXISTS and uses the middle binding.
+query I nosort
+SELECT z.zn_id FROM zones z WHERE EXISTS (SELECT 1 FROM cities c WHERE c.ct_id = z.zn_city
+  AND c.ct_id = ANY (SELECT r.rd_city FROM riders r WHERE r.rd_row > c.ct_id))
+ORDER BY 1
+----
+INTEGER
+23 values hashing to 1f1ca65db29ffd6df8fd75b0467fee3e6aecea36d49225b2cf8648485b8fb7c3
+
+# A safe nested filter inside the set is checked after its own unnesting.
+query I nosort
+SELECT o.id FROM edge o WHERE o.i16 NOT IN
+  (SELECT i.i16 FROM edge i WHERE i.id < o.id
+    AND EXISTS (SELECT 1 FROM cities c WHERE c.ct_id = i.id))
+ORDER BY 1
+----
+INTEGER
+0
+1
+2
+3
+4

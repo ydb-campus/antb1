@@ -13,6 +13,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -9789,12 +9790,83 @@ TEST(BinderTest, MixedMembershipHashesItemsSuppliedByCorrelationKeys) {
   }
 }
 
-TEST(BinderTest, MixedMembershipRequiresAKeyAndSafeExpressions) {
+TEST(BinderTest, KeylessMembershipPreservesCorrelationAndComparisonOrder) {
+  const Catalog catalog = MakeCatalog();
+  for (const auto& [op, item, predicate, keys, residuals] :
+       {std::tuple{"IN", "u.i32", "u.i64 < t.i64", 1U, 1U},
+        {"IN", "u.i32", "u.i64 + t.i64 < 0", 0U, 2U},
+        {"NOT IN", "u.i32", "u.i64 < t.i64", 0U, 2U},
+        {"IN", "COALESCE(u.i32,t.i32)", "u.i64 < t.i64", 0U, 2U},
+        {"NOT IN", "COALESCE(u.i32,t.i32)", "u.i64 < t.i64", 0U, 2U}}) {
+    const std::string sql = std::format(
+        "SELECT t.i32 FROM t WHERE t.i32 {} (SELECT {} FROM u WHERE {})", op, item, predicate);
+    const auto bound = BindSql(sql, catalog);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto optimized = Optimize(*bound);
+    ASSERT_TRUE(optimized.ok()) << optimized.status();
+    const JoinNode* join = testing::FirstJoin(*optimized);
+    ASSERT_NE(join, nullptr) << Explain(*optimized);
+    EXPECT_EQ(join->kind, std::string_view(op) == "IN" ? JoinKind::kSemi : JoinKind::kAnti);
+    EXPECT_EQ(join->keys.size(), keys) << Explain(*optimized);
+    EXPECT_EQ(join->residual.size(), residuals) << Explain(*optimized);
+    EXPECT_EQ(PositionMismatch(*optimized), std::nullopt);
+  }
+}
+
+TEST(BinderTest, KeylessInKeepsHashMembershipWhenBothOperandsHaveSafeRanges) {
+  for (const bool bounded : {false, true}) {
+    Catalog catalog;
+    const auto schema = arrow::schema({arrow::field("v", arrow::int64())});
+    auto outer = std::make_shared<FakeTable>(schema, 2);
+    auto inner = std::make_shared<FakeTable>(schema, 2);
+    outer->WithStats(0, 0, {.min = 1, .max = 2, .rows = 2});
+    inner->WithStats(
+        0, 0, {.min = 1, .max = bounded ? 2 : std::numeric_limits<int64_t>::max(), .rows = 2});
+    ASSERT_TRUE(catalog.Register("o", outer).ok());
+    ASSERT_TRUE(catalog.Register("i", inner).ok());
+    const auto bound = BindSql(
+        "SELECT o.v FROM o WHERE o.v IN "
+        "(SELECT i.v FROM i WHERE i.v + o.v > 0)",
+        catalog);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto plan = Optimize(*bound);
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    const auto* join = testing::FirstJoin(*plan);
+    ASSERT_NE(join, nullptr) << Explain(*plan);
+    EXPECT_EQ(join->keys.size(), bounded ? 1U : 0U) << Explain(*plan);
+    EXPECT_EQ(join->residual.size(), bounded ? 1U : 2U) << Explain(*plan);
+  }
+}
+
+TEST(BinderTest, KeylessMembershipRefusesUnsafeHiddenEvaluation) {
+  const Catalog catalog = MakeCatalog();
+  for (const auto& [item, reason] : std::to_array<std::pair<std::string_view, std::string_view>>({
+           {"SELECT u.i32 FROM u WHERE u.i64 < t.i64 ORDER BY CAST(u.i64 AS SMALLINT)",
+            "ORDER BY item"},
+           {"SELECT x.v FROM (SELECT i64, CAST(i32 AS SMALLINT) AS v FROM u) x WHERE x.i64 < t.i64",
+            "set input"},
+           {"SELECT u.i32 FROM u WHERE u.i64 < t.i64 AND CAST(u.i32 AS SMALLINT) > 0", "set input"},
+           {"SELECT CASE WHEN 1.0/t.d < 0 THEN 1 ELSE 0 END FROM u WHERE u.i64 < t.i64",
+            "sign of a binding's zero"},
+       })) {
+    const std::string sql = std::format("SELECT i16 FROM t WHERE i32 NOT IN ({})", item);
+    const auto bound = BindSql(sql, catalog);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto plan = Optimize(*bound);
+    ASSERT_FALSE(plan.ok()) << Explain(*plan);
+    const auto detail = GetSqlError(plan.status());
+    ASSERT_NE(detail, nullptr);
+    EXPECT_EQ(detail->kind(), kUnsupported);
+    EXPECT_EQ(SpanText(sql, plan.status()), "NOT IN");
+    EXPECT_TRUE(plan.status().message().contains(reason)) << plan.status();
+  }
+}
+
+TEST(BinderTest, MixedMembershipRequiresSafeExpressions) {
   const Catalog catalog = MakeCatalog();
   for (const std::string_view op : {"IN", "NOT IN"}) {
     for (const auto& [block, reason] :
          std::to_array<std::pair<std::string_view, std::string_view>>({
-             {"SELECT COALESCE(u.i32,t.i32) FROM u WHERE u.i64<t.i64", "without a key"},
              {"SELECT CASE WHEN u.i32/t.d<0 THEN 1 ELSE 0 END FROM u WHERE u.i32=t.i32",
               "sign of a binding's zero"},
              {"SELECT CAST(u.i64 AS SMALLINT)+t.i32 FROM u WHERE u.i32=t.i32",
