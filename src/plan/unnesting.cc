@@ -427,9 +427,8 @@ enum class Mode : std::uint8_t {
   kPartitioned,
 };
 
-// std::nullopt where the pass answers no correlated subquery of the kind: a null-aware anti join
-// and a null-aware mark take no residual, so their correlation cannot move into them (SQ12), and
-// the binder makes no dependent inner, LEFT or FULL join.
+// A membership mark uses lift mode to find its correlation keys, then becomes ordinary marks
+// and a Boolean expression. The binder makes no dependent null-aware anti, inner, LEFT or FULL.
 std::optional<Mode> ModeOf(JoinKind kind) {
   const JoinKindTraits traits = Traits(kind);
   if (traits.single_match) {
@@ -438,7 +437,8 @@ std::optional<Mode> ModeOf(JoinKind kind) {
   if (traits.one_row) {
     return Mode::kValue;
   }
-  if ((traits.filters_left || traits.appends_mark) && traits.residuals) {
+  if (kind == JoinKind::kNullAwareMark ||
+      ((traits.filters_left || traits.appends_mark) && traits.residuals)) {
     return Mode::kLift;
   }
   return std::nullopt;
@@ -454,9 +454,12 @@ struct Correlation {
   std::span<const Ancestor> above;  // the plan's root down to the join's parent
   UnnestReport* report = nullptr;
 
-  // The refusal of a shape, in the wording each mode has always had, at the subquery's span: a
-  // mark's is an EXISTS's, whose NOT, where it has one, stands above the mark.
+  // Refuse a shape at the subquery operator. Negation of a mark stands above the join.
   [[nodiscard]] arrow::Status Refuse(std::string_view what) const {
+    if (join.kind == JoinKind::kNullAwareMark) {
+      return UnsupportedError(std::format("a correlated membership mark {} is not supported", what),
+                              join.span);
+    }
     if (join.membership.has_value()) {
       return UnsupportedError(std::format("a correlated {} {} is not supported",
                                           join.kind == JoinKind::kAnti ? "NOT IN" : "IN", what),
@@ -1007,11 +1010,9 @@ struct Rewritten {
   bool pending_keyless_set_safety = false;
 };
 
-// Equality-correlated NOT IN needs two lookups: the membership key, and per-binding row/NULL
-// counts. The second has one row per correlation tuple, so even its residual visits at most one
-// pair per outer row. Empty tuples have no group and therefore keep even a NULL probe. Residual
-// correlations retain the general candidate-pair path; do not clone pending dependent joins or
-// LIMITs that could choose different rows on their second evaluation.
+// Keyed NOT IN and membership marks use the membership key and per-binding row/NULL counts.
+// The grouped lookup visits at most one pair per outer row. Empty tuples have no group, so
+// they are FALSE even for a NULL probe. A mark needs both results because a match wins over NULL.
 LogicalNodePtr MembershipLookups(JoinNode join, const JoinKey& membership, ColumnId& last_id) {
   const auto fresh = [&last_id] {
     last_id = ColumnId{std::to_underlying(last_id) + 1};
@@ -1054,8 +1055,10 @@ LogicalNodePtr MembershipLookups(JoinNode join, const JoinKey& membership, Colum
                             .operands = {ColumnValue(rows), ColumnValue(values)}},
       .type = LogicalType::kBoolean,
       .name = "membership_has_null"});
+  const bool marked = join.kind == JoinKind::kNullAwareMark;
+  const ColumnId null_mark = marked ? fresh() : kNoColumnId;
   join.left = Make(JoinNode{
-      .kind = JoinKind::kAnti,
+      .kind = marked ? JoinKind::kMark : JoinKind::kAnti,
       .left = join.left,
       .right = Make(std::move(groups)),
       .keys = std::move(keys),
@@ -1063,13 +1066,38 @@ LogicalNodePtr MembershipLookups(JoinNode join, const JoinKey& membership, Colum
           .node = BoolExpr{.op = BoolOp::kOr, .args = {IsNullValue(membership.left), has_null}},
           .type = LogicalType::kBoolean,
           .name = "NULL membership"})},
+      .mark = null_mark,
       .build = BuildSide::kRight,
       .estimate = join.estimate,
       .span = join.span});
   join.keys.push_back(membership);
   // Preserve duplicates on the outer side without enumerating them as build-side candidates.
   join.build = BuildSide::kRight;
-  return Make(std::move(join));
+  if (!marked) {
+    return Make(std::move(join));
+  }
+  const ColumnId output = join.mark;
+  const ColumnId match = fresh();
+  join.kind = JoinKind::kMark;
+  join.mark = match;
+  const auto flag = [](ColumnId id, std::string name) {
+    return ColumnValue(
+        BoundColumn{.id = id, .name = std::move(name), .type = LogicalType::kBoolean});
+  };
+  const auto found = flag(match, "membership_match");
+  const auto unknown = std::make_shared<const Expr>(Expr{
+      .node = ConstantExpr{.value = {.type = LogicalType::kBoolean, .value = std::monostate{}}},
+      .type = LogicalType::kBoolean,
+      .name = "NULL"});
+  const auto value = std::make_shared<const Expr>(
+      Expr{.node = CaseExpr{.whens = {found, flag(null_mark, "membership_unknown")},
+                            .thens = {found, unknown},
+                            .otherwise = found},
+           .type = LogicalType::kBoolean,
+           .name = "membership"});
+  const SourceSpan span = join.span;
+  return Make(
+      ComputeNode{.input = Make(std::move(join)), .exprs = {value}, .ids = {output}, .span = span});
 }
 
 // Each hash-based NOT IN reads its set twice. Keep the candidate-pair plan around a nested
@@ -1336,7 +1364,8 @@ arrow::Result<MembershipInput> MembershipMaps(const Correlation& correlation, co
       const bool reads_deferred =
           std::ranges::any_of(reads, [&values](ColumnId id) { return values.contains(id); });
       if (sides.outer || reads_deferred ||
-          ((has_residual || correlation.join.kind == JoinKind::kSemi) &&
+          ((has_residual || correlation.join.kind == JoinKind::kSemi ||
+            correlation.join.kind == JoinKind::kNullAwareMark) &&
            !SafeBeforeMembership(*maps.exprs[i]))) {
         values.emplace(maps.ids[i], InlineValues(maps.exprs[i], values));
         if (sides.outer) {
@@ -1355,6 +1384,7 @@ arrow::Result<MembershipInput> MembershipMaps(const Correlation& correlation, co
                          ? InlineValues(ColumnValue(item), values)
                          : nullptr;
   const bool keyless_pairs = keyless && (correlation.join.kind == JoinKind::kAnti || selected);
+  const bool marked = correlation.join.kind == JoinKind::kNullAwareMark;
   const bool pending_set_safety =
       keyless_pairs && !mixed && FirstDependentJoin(spine.below) != nullptr;
   const auto safe = [](const ExprPtr& expr) { return CanEvaluateOnUnmatchedRow(*expr, nullptr); };
@@ -1369,7 +1399,7 @@ arrow::Result<MembershipInput> MembershipMaps(const Correlation& correlation, co
       }
     }
   }
-  if (mixed || keyless_pairs) {
+  if (mixed || keyless_pairs || marked) {
     if ((selected && ObservesBindingZeroSign(*selected, correlation.outer)) ||
         std::ranges::any_of(spine.computed->exprs, [&](const ExprPtr& expr) {
           return ObservesBindingZeroSign(*expr, correlation.outer);
@@ -1385,7 +1415,7 @@ arrow::Result<MembershipInput> MembershipMaps(const Correlation& correlation, co
                                     : "with a potentially failing set input");
     }
   }
-  if (keyless_pairs && std::ranges::any_of(spine.steps, [&](const Step& step) {
+  if ((keyless_pairs || marked) && std::ranges::any_of(spine.steps, [&](const Step& step) {
         const auto* sort = std::get_if<SortNode>(step.node.get());
         return sort != nullptr && std::ranges::any_of(sort->keys, [&](const SortKey& key) {
                  const auto found = values.find(key.column.id);
@@ -1541,6 +1571,21 @@ arrow::Result<Rewritten> LiftJoin(const Correlation& correlation, const Spine& s
     ARROW_ASSIGN_OR_RAISE(auto mapped, MembershipMaps(correlation, spine, item, false));
     right = std::move(mapped.right);
   }
+  if (join.kind == JoinKind::kNullAwareMark) {
+    if (keys.empty() || !residual.empty()) {
+      return correlation.Refuse("without equality-only correlation");
+    }
+    if (deferred_item != nullptr ||
+        !std::ranges::all_of(
+            outer_keys,
+            [&](const ExprPtr& expr) { return CanEvaluateOnUnmatchedRow(*expr, left); }) ||
+        !std::ranges::all_of(
+            inner_keys,
+            [&](const ExprPtr& expr) { return CanEvaluateOnUnmatchedRow(*expr, right); }) ||
+        UnsafeToClone(right) || !FreeVariables(*right).empty()) {
+      return correlation.Refuse("with a potentially failing expression or a dependent set input");
+    }
+  }
   bool limited_keyless_build = false;
   const bool keyless_existence = keys.empty() && !join.membership.has_value() &&
                                  (join.kind == JoinKind::kSemi || join.kind == JoinKind::kAnti ||
@@ -1595,6 +1640,22 @@ arrow::Result<Rewritten> LiftJoin(const Correlation& correlation, const Spine& s
   // EXISTS over a large relation has, where ADR 0022's rule built the whole of that relation to
   // probe it with far fewer rows.
   const std::optional<int64_t> left_rows = EstimateRows(*left);
+  if (join.kind == JoinKind::kNullAwareMark && join.membership.has_value()) {
+    if (ReadsEmptyScan(left, /*recognize_zero_limit=*/true) &&
+        FirstUnsafeInnerNode(left, /*guarded=*/true) == nullptr) {
+      right = Make(LimitNode{.input = std::move(right), .limit = 0, .span = join.span});
+    }
+    Rewritten rewritten{.node = nullptr, .right = right};
+    rewritten.node = MembershipLookups(JoinNode{.kind = join.kind,
+                                                .left = std::move(left),
+                                                .right = std::move(right),
+                                                .keys = std::move(keys),
+                                                .mark = join.mark,
+                                                .estimate = left_rows,
+                                                .span = join.span},
+                                       *join.membership, last_id);
+    return rewritten;
+  }
   // EstimateRows looks through LIMIT. The limited build's proven bound is at most one row.
   const BuildSide build =
       Traits(join.kind).may_build_left && !limited_keyless_build
@@ -4016,6 +4077,9 @@ arrow::Result<Rewritten> MembershipJoin(const Correlation& correlation) {
   if (const auto plain = Descend(Mode::kLift, input, &declined, correlation.outer)) {
     return LiftJoin(correlation, *plain);
   }
+  if (correlation.join.kind == JoinKind::kNullAwareMark) {
+    return correlation.Refuse("over a set other than a plain query block");
+  }
   const auto spine = Descend(Mode::kPartitioned, input, &declined, correlation.outer);
   if (!spine.has_value()) {
     return correlation.RefuseShape();
@@ -4227,7 +4291,8 @@ arrow::Result<Rewritten> UnnestJoin(DependentJoinNode join, ColumnId& last_id,
                             join.span);
   }
   const std::optional<Mode> mode = ModeOf(join.kind);
-  if (!mode.has_value()) {
+  if (!mode.has_value() ||
+      (join.kind == JoinKind::kNullAwareMark && !join.membership.has_value())) {
     return UnsupportedError("a correlated subquery is not supported", join.span);
   }
   if ((join.mark != kNoColumnId) != Traits(join.kind).appends_mark) {

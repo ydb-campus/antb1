@@ -3342,7 +3342,145 @@ SELECT COUNT(*), SUM(id) FROM edge WHERE i32 IN (SELECT 10 / (i32 - i32) FROM ed
 BIGINT	HUGEINT
 1	0
 
-# ---- pending: correlated IN, and IN probes of an enclosing block (ADR 0041; roadmap PRs SQ8 and SQ12) ----
+# ---- Plain equality-correlated membership marks (ADR 0041, SQ12) ----
+
+# Keep FALSE and UNKNOWN distinct and prefer an equal item over a NULL item in the same binding.
+query II nosort
+SELECT o.id,
+       CASE WHEN o.i32 IN (SELECT i.i32 FROM edge i WHERE i.i16 = o.i16 AND i.id < 10) THEN 1
+            WHEN o.i32 NOT IN (SELECT i.i32 FROM edge i WHERE i.i16 = o.i16 AND i.id < 10) THEN 0
+            ELSE -1 END
+FROM edge o ORDER BY o.id
+----
+INTEGER	INTEGER
+0	1
+1	1
+2	1
+3	1
+4	1
+5	0
+6	1
+7	1
+8	0
+9	-1
+10	0
+11	0
+
+# NULL-equal correlation can reach a nonempty binding for a NULL-valued key.
+query II nosort
+SELECT o.id,
+       CASE WHEN o.i16 = ANY (SELECT i.i16 FROM edge i WHERE i.i32 IS NOT DISTINCT FROM o.i32) THEN 1
+            WHEN o.i16 <> ALL (SELECT i.i16 FROM edge i WHERE i.i32 IS NOT DISTINCT FROM o.i32) THEN 0
+            ELSE -1 END
+FROM edge o ORDER BY o.id
+----
+INTEGER	INTEGER
+0	1
+1	1
+2	1
+3	1
+4	1
+5	-1
+6	1
+7	1
+8	-1
+9	1
+10	1
+11	1
+
+# An empty set makes NOT of IN true even for a NULL probe.
+query I nosort
+SELECT o.id FROM edge o
+WHERE NOT (o.i16 IN (SELECT p.pm_id FROM promos p WHERE p.pm_id = o.i32) OR o.id = 11)
+ORDER BY o.id
+----
+INTEGER
+0
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+
+# Correlation and membership use separate keys in an inner ON.
+query II nosort
+SELECT o.id, m.id FROM edge o JOIN edge m
+ON o.id = m.id AND (o.i32 IN (SELECT i.i32 FROM edge i WHERE i.i16 = m.i16) OR o.id = 5)
+ORDER BY o.id, m.id
+----
+INTEGER	INTEGER
+0	0
+1	1
+2	2
+3	3
+4	4
+5	5
+6	6
+7	7
+10	10
+11	11
+
+# Two unrelated sets can contribute different marks to one condition.
+query I nosort
+SELECT o.id FROM edge o WHERE o.i32 IN (SELECT i.i32 FROM edge i WHERE i.i16 = o.i16 AND i.id < 6)
+OR o.i32 NOT IN (SELECT j.i32 FROM edge j WHERE j.i16 = o.i16 AND j.id > 8)
+ORDER BY o.id
+----
+INTEGER
+0
+1
+2
+3
+4
+5
+6
+7
+8
+
+# Multiple correlation fields and a safe computed key.
+query I nosort
+SELECT o.id FROM edge o WHERE
+  o.i32 IN (SELECT i.i32 FROM edge i WHERE i.i16 = o.i16 AND i.id % 2 = o.id % 2) OR o.id = 5
+ORDER BY o.id
+----
+INTEGER
+0
+1
+2
+3
+4
+5
+6
+7
+10
+11
+
+# An ON and a select item resolving the same mark see the same three-valued binding.
+query II nosort
+SELECT o.id,
+       CASE WHEN o.i16 IN (SELECT i.i16 FROM edge i WHERE i.i32 = o.i32) THEN 1 ELSE 0 END
+FROM edge o JOIN edge m ON o.id = m.id
+  AND (o.i16 IN (SELECT i.i16 FROM edge i WHERE i.i32 = o.i32) OR m.id = 5)
+ORDER BY o.id
+----
+INTEGER	INTEGER
+0	1
+1	1
+2	1
+3	1
+4	1
+5	0
+6	1
+7	1
+10	1
+11	1
+
+# ---- pending: additional correlated marks and enclosing-block probes (ADR 0041, SQ12) ----
 
 # A correlated IN set: as a conjunct (SQ8), under OR (SQ12), NOT IN, and correlated on the IN's own pair. Then an IN
 # inside a correlated EXISTS whose probe reads the outer block, as a conjunct and under OR (SQ12).

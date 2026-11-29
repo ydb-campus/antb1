@@ -1301,9 +1301,14 @@ correlated set keeps even a NULL probe under NOT IN. The largest one-thread synt
 pairs and used about 143 KB for IN and 152 KB for NOT IN under a 1 MiB limit. See the
 [membership profiling commands](../benchmarks.md#keyless-correlated-membership).
 
-**Next is SQ12.** Add three-valued correlated membership marks under OR, NOT and CASE. After SQ12 and SQ13, the
-remaining order is SQ15, SQ16, SQ14 and SQ17, subject to the dependencies above. The plan comparison and benchmark
-rule applies to each slice.
+**SQ12's first slice** answers three-valued correlated membership marks under OR, NOT and CASE for plain
+equality-correlated sets. One mark looks up the item and the other checks a grouped count of rows and non-NULL
+items for each binding. The match wins over NULL. An absent group returns FALSE, including for a NULL probe.
+The right input can be read twice only when its evaluation is safe. Residual and keyless correlations, per-binding
+projections that need deferred evaluation, and grouped mark sets still need SQ12 work.
+
+After SQ12 and SQ13, the remaining order is SQ15, SQ16, SQ14 and SQ17, subject to the dependencies above.
+The plan comparison and benchmark rule applies to each slice.
 
 ## Consequences
 

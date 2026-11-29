@@ -1437,13 +1437,16 @@ class Resolver {
       case JoinKind::kOneRow:
       case JoinKind::kMark:
         break;
+      case JoinKind::kNullAwareMark:
+        if (!join.membership.has_value()) {
+          Fail("DependentJoin: a membership mark has no membership operands");
+        }
+        break;
       case JoinKind::kInner:
       case JoinKind::kLeft:
       case JoinKind::kNullAwareAnti:
       case JoinKind::kFull:
-      case JoinKind::kNullAwareMark:
-        // Only the four kinds the binder plans (ADR 0023, ADR 0041's SQ8): a correlation is a
-        // predicate of the right input, so there is nothing for the other kinds to match on.
+        // A correlation is a predicate of the right input. These kinds cannot consume it.
         Fail(std::format("DependentJoin: a {} dependent join", ToString(join.kind)));
         break;
     }
@@ -1463,8 +1466,9 @@ class Resolver {
     DependentJoinNode out = join;
     bool changed = left.node != join.left || right.node != join.right;
     if (out.membership.has_value()) {
-      if (join.kind != JoinKind::kSemi && join.kind != JoinKind::kAnti) {
-        Fail("DependentJoin: membership requires a semi or anti join");
+      if (join.kind != JoinKind::kSemi && join.kind != JoinKind::kAnti &&
+          join.kind != JoinKind::kNullAwareMark) {
+        Fail("DependentJoin: membership requires a semi, anti or null-aware mark join");
       }
       changed |= Resolve("DependentJoin membership probe", out.membership->left, left.ids);
       changed |= Resolve("DependentJoin membership item", out.membership->right, right.ids);

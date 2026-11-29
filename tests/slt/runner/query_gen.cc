@@ -3166,6 +3166,34 @@ class Builder {
     const bool negated = corr_rng_.Percent(kNotExistsPercent);
     Rng item_rng = corr_rng_;
     const auto item_bucket = item_rng.Next() % 100U;
+    // Use a separate part of the existing draw for plain equality-correlated marks. Keep
+    // OR factoring from turning this back into a top-level semi or anti join.
+    if (membership && plain_outer_scan && item_bucket >= 50 && item_bucket < 75 &&
+        allowed_.Contains({Feature::kKeyedMembershipMark, Feature::kBooleanExpressions})) {
+      used_.Add({Feature::kKeyedMembershipMark, Feature::kBooleanExpressions, Feature::kTableName});
+      Symbol("(");
+      OuterValue(c, *probe);
+      if (negated) {
+        Keyword("NOT");
+      }
+      Keyword("IN");
+      Symbol("(");
+      Keyword("SELECT");
+      InnerColumn(c, *item);
+      Keyword("FROM");
+      tokens_.push_back({.kind = Token::Kind::kIdentifier, .text = c.inner->name});
+      Keyword("WHERE");
+      InnerColumn(c, *c.inner_key);
+      static_cast<void>(CorrelatedKeyComparison());
+      OuterColumn(c);
+      Symbol(")");
+      Keyword("OR");
+      OuterColumn(c);
+      Keyword("IS");
+      Keyword("NULL");
+      Symbol(")");
+      return;
+    }
     // For a single outer input, the base row counts bound every pair the join can consider.
     const bool bounded_pairs =
         from_->bindings.size() == 1 &&

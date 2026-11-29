@@ -370,7 +370,7 @@ TEST(ColumnIdsTest, ADependentJoinHasAMarkExactlyWhereItsKindAppendsOne) {
   EXPECT_EQ(PositionMismatch(dependent(JoinKind::kSemi, ColumnId{12})),
             "DependentJoin: SEMI dependent join with a mark");
   EXPECT_EQ(PositionMismatch(dependent(JoinKind::kNullAwareMark, ColumnId{12})),
-            "DependentJoin: a NULL-AWARE MARK dependent join");
+            "DependentJoin: a membership mark has no membership operands");
 }
 
 // A plan's free variables (ADR 0023): the ids it reads that none of its own nodes defines. A

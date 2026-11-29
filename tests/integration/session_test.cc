@@ -102,6 +102,18 @@ TEST(Session, EmptyProbeSkipsNestedKeylessMembershipBuild) {
   EXPECT_EQ(*count, 0);
 }
 
+TEST(Session, EmptyKeyedMembershipProbeSkipsBothBuilds) {
+  auto session = engine::Session::Make({.threads = 1, .memory_limit = 1024 * 1024}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("promos", {Fixture("star/promos.parquet")}).ok());
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  const auto count = Count(*session,
+                           "SELECT COUNT(*) FROM promos o WHERE o.pm_id IN "
+                           "(SELECT i.fl_row FROM fleet i WHERE i.fl_zone = o.pm_id) "
+                           "OR o.pm_id = 0");
+  ASSERT_TRUE(count.ok()) << count.status();
+  EXPECT_EQ(*count, 0);
+}
+
 TEST(Session, KeylessMembershipRefusesAnUnsafeSetAfterNestedUnnesting) {
   auto session = NewSession();
   ASSERT_NE(session, nullptr);

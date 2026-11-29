@@ -1416,16 +1416,9 @@ INSTANTIATE_TEST_SUITE_P(
         ErrorCase{"SELECT i16 FROM t WHERE i64 IN (1.5e0, (SELECT MIN(i64) FROM u))", kUnsupported,
                   "IN", "IN of a DOUBLE value and a BIGINT"},
         // Under an OR, NOT or CASE an IN is a mark (ADR 0041's SQ7a), with a top-level IN's
-        // probe and set: a NULL literal probe, a correlated set (SQ8, SQ12) and a DOUBLE key stay
-        // refused.
+        // probe and set: a NULL literal probe and a DOUBLE key stay refused.
         ErrorCase{"SELECT i16 FROM t WHERE i16 < 10 OR NULL IN (SELECT i16 FROM u)", kUnsupported,
                   "NULL", "NULL literals are not supported"},
-        ErrorCase{"SELECT i16 FROM t WHERE i16 < 10 OR i32 IN (SELECT u.i16 FROM u WHERE u.i64 = "
-                  "t.i64)",
-                  kUnsupported, "IN", "a correlated subquery of IN is not supported"},
-        ErrorCase{"SELECT i16 FROM t WHERE i16 < 10 OR i32 NOT IN (SELECT u.i16 FROM u WHERE "
-                  "u.i64 = t.i64)",
-                  kUnsupported, "NOT IN", "a correlated subquery of NOT IN is not supported"},
         ErrorCase{"SELECT i16 FROM t WHERE i16 < 10 OR d IN (SELECT i16 FROM u)", kUnsupported,
                   "IN", "IN (subquery) over a DOUBLE is not supported"},
         // A mark as a BOOLEAN value, here IS NULL's operand (ADR 0041's decision 3).
@@ -9878,6 +9871,59 @@ TEST(BinderTest, OuterOnlyNotInUsesAnIndependentNullAwareLookupWhenSafe) {
     EXPECT_EQ(join->keys.size(), safe ? 1U : 0U);
     EXPECT_EQ(join->residual.size(), safe ? 0U : 2U);
     EXPECT_EQ(PositionMismatch(*optimized), std::nullopt);
+  }
+}
+
+TEST(BinderTest, CorrelatedMembershipMarkSharesTwoKeyedLookupsAcrossPolarities) {
+  const auto bound = BindSql(
+      "SELECT CASE WHEN t.i32 IN (SELECT u.i16 FROM u WHERE u.i64 = t.i64) THEN 1 "
+      "WHEN t.i32 NOT IN (SELECT u.i16 FROM u WHERE u.i64 = t.i64) THEN 0 ELSE -1 END FROM t",
+      MakeCatalog());
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto optimized = Optimize(*bound);
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+  const auto plan = Explain(*optimized);
+  EXPECT_EQ(CountOf(plan, "Join MARK"), 2U) << plan;
+  EXPECT_EQ(CountOf(plan, "Join NULL-AWARE MARK"), 0U) << plan;
+  EXPECT_EQ(PositionMismatch(*optimized), std::nullopt);
+}
+
+TEST(BinderTest, CorrelatedMembershipMarkReusesAnInnerOnBindingInTheSelectList) {
+  const auto bound = BindSql(
+      "SELECT CASE WHEN o.i32 IN (SELECT u.i32 FROM u WHERE u.i64 = o.i64) THEN 1 ELSE 0 END "
+      "FROM t o JOIN t m ON o.i32 = m.i32 AND "
+      "(o.i32 IN (SELECT u.i32 FROM u WHERE u.i64 = o.i64) OR m.i32 = 5)",
+      MakeCatalog());
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto optimized = Optimize(*bound);
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+  const auto plan = Explain(*optimized);
+  EXPECT_EQ(CountOf(plan, "Join MARK"), 2U) << plan;
+  EXPECT_EQ(PositionMismatch(*optimized), std::nullopt);
+}
+
+TEST(BinderTest, CorrelatedMembershipMarkRefusesUnprovedSetsAtTheirOperator) {
+  const auto catalog = MakeCatalog();
+  for (const auto& [subquery, reason] :
+       std::to_array<std::pair<std::string_view, std::string_view>>({
+           {"SELECT u.i16 FROM u WHERE u.i64 < t.i64", "equality-only correlation"},
+           {"SELECT u.i16 FROM u WHERE u.i64 = t.i64 AND u.i32 > t.i32",
+            "equality-only correlation"},
+           {"SELECT CAST(u.i64 AS SMALLINT) FROM u WHERE u.i64 = t.i64", "failing"},
+           {"SELECT u.i16 FROM u WHERE u.i64 = t.i64 ORDER BY CAST(u.i32 AS SMALLINT)",
+            "ORDER BY item"},
+           {"SELECT MAX(u.i16) FROM u WHERE u.i64 = t.i64", "plain query block"},
+       })) {
+    const auto sql = std::format("SELECT i16 FROM t WHERE i16 < 10 OR i32 NOT IN ({})", subquery);
+    const auto bound = BindSql(sql, catalog);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto optimized = Optimize(*bound);
+    ASSERT_FALSE(optimized.ok()) << Explain(*optimized);
+    const auto detail = GetSqlError(optimized.status());
+    ASSERT_NE(detail, nullptr) << optimized.status();
+    EXPECT_EQ(detail->kind(), kUnsupported);
+    EXPECT_EQ(SpanText(sql, optimized.status()), "NOT IN");
+    EXPECT_TRUE(optimized.status().message().contains(reason)) << optimized.status();
   }
 }
 
