@@ -9216,14 +9216,14 @@ LogicalNodePtr Binder::RelationNode(std::size_t r) {
   return node;
 }
 
-// Build a keyed LEFT join on its preserved input when it is decisively smaller. This direction
-// also tracks matches and drains the probe before emitting unmatched build rows.
+// Construct the outer join node for a join-order unit.
 LogicalNodePtr Binder::UnitNode(std::size_t u) {
   Unit& unit = units_[u];
   // JoinTree moves each input's scan predicates out of the binder.
   const std::optional<int64_t> left_rows = BlockEstimate(unit.left);
   const std::optional<int64_t> right_rows = BlockEstimate(unit.right);
   const std::optional<int64_t> rows = UnitEstimate(u, left_rows, right_rows);
+  // A preserved build tracks matches and needs a second output phase, so require a 2x minimum.
   constexpr int64_t kPreservedBuildRatio = 200;
   const BuildSide build =
       unit.kind == JoinKind::kLeft && !unit.keys.empty()

@@ -6713,21 +6713,62 @@ TEST_F(HashJoinTest, PreservedLeftBuildKeepsMatchesAndPadsItsUnmatchedRows) {
   const auto reference = RunPlan(PlanOf(Node(right_build), 4), ContextOf(nullptr, 3));
   ASSERT_TRUE(reference.ok()) << reference.status();
   EXPECT_TRUE((*fallback)->Equals(**reference));
+
+  auto keyless = join;
+  keyless.right = ScanOf(right, "r");
+  keyless.keys.clear();
+  ProfileNode keyless_profile;
+  const auto nested_loop =
+      RunPlan(PlanOf(Node(keyless), 4), ContextOf(nullptr, 3), &keyless_profile);
+  ASSERT_TRUE(nested_loop.ok()) << nested_loop.status();
+  EXPECT_EQ((*nested_loop)->num_rows(), 15 * 56);
+  EXPECT_EQ(keyless_profile.name(), "PartUnion");
 }
 
 TEST_F(HashJoinTest, SerialPreservedBuildEmitsTheEntireNullKeyTail) {
-  const auto schema = arrow::schema({arrow::field("k", arrow::int64())});
+  const auto schema = arrow::schema(
+      {arrow::field("k", arrow::int64(), false), arrow::field("v", arrow::int64(), false)});
   const auto key = Column(0, "k", LogicalType::kBigInt);
-  const auto spec = SpecOf(schema, {key}, /*keep_null_keys=*/true);
-  auto build =
-      std::make_shared<JoinBuild>(spec, SourceOf(schema, {Int64s({std::nullopt, std::nullopt})}),
-                                  nullptr, plan::JoinKind::kLeft);
-  auto join = MakeJoin(SourceOf(schema, {Int64s({1})}), std::move(build), {0}, /*prepares=*/true,
-                       BuildSide::kLeft);
+  const auto spec = SpecOf(schema, {key}, /*keep_null_keys=*/true, {true, false});
+  auto build = std::make_shared<JoinBuild>(
+      spec, SourceOf(schema, {Int64s({std::nullopt, std::nullopt}), Int64s({1, 2})}), nullptr,
+      plan::JoinKind::kLeft);
+  auto join = MakeJoin(SourceOf(schema, {Int64s({1}), Int64s({3})}), std::move(build), {0},
+                       /*prepares=*/true, BuildSide::kLeft);
   ASSERT_NE(join, nullptr);
   const auto result = Drain(*join, ContextOf(nullptr, 1));
   ASSERT_TRUE(result.ok()) << result.status();
-  EXPECT_EQ(RowsOf(**result), (Rows{{"null", "null"}, {"null", "null"}}));
+  EXPECT_TRUE((*result)->schema()->field(0)->nullable());
+  EXPECT_TRUE((*result)->schema()->field(1)->nullable());
+  EXPECT_TRUE((*result)->ValidateFull().ok());
+  EXPECT_EQ(RowsOf(**result),
+            (Rows{{"null", "null", "null", "null"}, {"null", "null", "null", "null"}}));
+}
+
+TEST_F(HashJoinTest, SerialPreservedBuildSplitsDuplicateMatchesAndEmitsItsTail) {
+  const auto schema = Int64Schema({"k", "v"});
+  const auto key = Column(0, "k", LogicalType::kBigInt);
+  const auto spec = SpecOf(schema, {key}, /*keep_null_keys=*/true);
+  const std::optional<int64_t> null;
+  auto build = std::make_shared<JoinBuild>(
+      spec, SourceOf(schema, {Int64s({1, 1, 1, 2, null}), Int64s({1, 2, 3, 4, 5})}), nullptr,
+      plan::JoinKind::kLeft);
+  auto probe = std::make_unique<ScriptedSource>(
+      schema, std::vector<Batch>{{.data = BatchOf(schema, {Int64s({1, 99}), Int64s({3, 9})})},
+                                 {.data = BatchOf(schema, {Int64s({1, 2}), Int64s({4, 4})})}});
+  auto join = MakeJoin(std::move(probe), std::move(build), {0}, /*prepares=*/true, BuildSide::kLeft,
+                       {Comparison(plan::CompareOp::kLt, ColumnAt(1, LogicalType::kBigInt),
+                                   ColumnAt(3, LogicalType::kBigInt))});
+  ASSERT_NE(join, nullptr);
+  const auto result = Drain(*join, ContextOf(nullptr, 1));
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_EQ(Sorted(RowsOf(**result)), (Rows{{"1", "1", "1", "3"},
+                                            {"1", "1", "1", "4"},
+                                            {"1", "2", "1", "3"},
+                                            {"1", "2", "1", "4"},
+                                            {"1", "3", "1", "4"},
+                                            {"2", "4", "null", "null"},
+                                            {"null", "5", "null", "null"}}));
 }
 
 // A FULL join on a serial probe that prepares its own build makes its own marks and emits the

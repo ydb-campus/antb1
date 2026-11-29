@@ -2002,8 +2002,9 @@ are not prerequisites for using the 2.0 oracle. Intentional differences are regi
   `LEFT JOIN` can also build on its preserved input when the right input is estimated at more
   than twice its size and exceeds `--build-side-ratio`. It emits passing pairs during the
   right-input probe, then emits each unmatched left row with NULLs for the right columns.
-  It uses a right build when the right input has no part pipeline. An uncorrelated `EXISTS` or
-  `NOT EXISTS`, a `NOT IN`, a keyless `LEFT JOIN` and a `FULL JOIN` build on their right input.
+  It uses a right build when the right input has no part pipeline or a streaming `LIMIT` can stop
+  the join early. An uncorrelated `EXISTS` or `NOT EXISTS`, a `NOT IN`, a keyless `LEFT JOIN`
+  and a `FULL JOIN` build on their right input.
 - Execution: the row groups of a query run on `--threads` threads (default: the hardware threads), 64Ki-row
   batches; their results are combined in file and row group order, so a result is the same for any number of
   threads, and deterministic. A DOUBLE `SUM` or `AVG` adds up every row group (per group with `GROUP BY`),

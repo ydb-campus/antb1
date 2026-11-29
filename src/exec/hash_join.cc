@@ -90,18 +90,21 @@ arrow::Status Fit(std::vector<T>& values, std::size_t size, MemoryReservation& m
   return arrow::Status::OK();
 }
 
-// The join's output: the left input's fields, then the right input's; the build's are nullable,
-// because a left join pads a probe row without a match with NULLs. An inner join no longer produces
-// one of those -- its paths emit the rows that matched and nothing else (ADR 0026's C8) -- so for
-// inner joins this is wider than it has to be, which costs a validity bitmap nobody reads and never
-// a wrong answer. The probe's are nullable too where `nullable_probe`: a FULL join pads the build's
-// unmatched rows with NULLs in the probe's columns (ADR 0037's OJ2).
-std::shared_ptr<arrow::Schema> JoinSchema(const arrow::Schema& probe, const arrow::Schema& build,
+// The join outputs the left fields, then the right fields. The probe and build nullability
+// reflect padding. A preserved build can also emit NULL keys or stand-ins for discarded columns.
+std::shared_ptr<arrow::Schema> JoinSchema(const arrow::Schema& probe, const JoinBuildSpec& build,
                                           plan::BuildSide build_side, bool nullable_probe,
                                           bool nullable_build = true) {
-  arrow::FieldVector build_fields = build.fields();
-  if (nullable_build) {
-    for (std::shared_ptr<arrow::Field>& field : build_fields) {
+  arrow::FieldVector build_fields = build.schema()->fields();
+  for (int c = 0; c < build.schema()->num_fields(); ++c) {
+    if (nullable_build || !build.retains(c)) {
+      auto& field = build_fields[static_cast<std::size_t>(c)];
+      field = field->WithNullable(true);
+    }
+  }
+  if (!nullable_build && build.keep_null_keys()) {
+    for (const plan::BoundColumn& key : build.keys()) {
+      auto& field = build_fields[static_cast<std::size_t>(key.index)];
       field = field->WithNullable(true);
     }
   }
@@ -860,12 +863,11 @@ arrow::Result<std::unique_ptr<HashJoinOperator>> HashJoinOperator::Make(
   const bool pass_through = traits.filters_left;
   // A join that emits its build rows and none of its probe's outputs the build's own schema object,
   // for the same reason the pass-through kinds output the probe's: a build above it takes the
-  // object as it is. One that emits both (a FULL join) outputs both inputs' columns, every one of
-  // them nullable when the corresponding side may be padded.
+  // object as it is. An outer join that emits both outputs both inputs' columns.
   const bool both = plan::EmitsProbeAndBuildRows(kind, build_side);
   std::shared_ptr<arrow::Schema> schema;
   if (both) {
-    schema = JoinSchema(probe_schema, *spec.schema(), build_side, /*nullable_probe=*/true,
+    schema = JoinSchema(probe_schema, spec, build_side, /*nullable_probe=*/true,
                         /*nullable_build=*/traits.pads_left);
   } else if (emits_unmatched) {
     // Its tail emits the rows whose keys are NULL, so those columns really can carry one even where
@@ -887,7 +889,7 @@ arrow::Result<std::unique_ptr<HashJoinOperator>> HashJoinOperator::Make(
     fields.push_back(arrow::field("mark", arrow::boolean(), /*nullable=*/true));
     schema = arrow::schema(std::move(fields));
   } else {
-    schema = JoinSchema(probe_schema, *spec.schema(), build_side, /*nullable_probe=*/false);
+    schema = JoinSchema(probe_schema, spec, build_side, /*nullable_probe=*/false);
   }
   // A residual reads the left input's columns, then the right one's (the probe's and the build's,
   // in the order of the sides).

@@ -400,6 +400,44 @@ TEST_F(SessionTest, RegroupingHasTheSameMatchesWithEitherJoinBuild) {
   }
 }
 
+TEST_F(SessionTest, LimitKeepsALeftJoinFromBufferingItsDuplicateMatches) {
+  const auto schema =
+      arrow::schema({arrow::field("k", arrow::int64()), arrow::field("v", arrow::int64())});
+  const auto write = [&](const std::string& path, int64_t rows) {
+    arrow::Int64Builder keys;
+    arrow::Int64Builder payload;
+    for (int64_t i = 0; i < rows; ++i) {
+      ASSERT_TRUE(keys.Append(1).ok());
+      ASSERT_TRUE(payload.Append(i).ok());
+    }
+    const auto table =
+        arrow::Table::Make(schema, {keys.Finish().ValueOrDie(), payload.Finish().ValueOrDie()});
+    auto file = arrow::io::FileOutputStream::Open(path).ValueOrDie();
+    ASSERT_TRUE(parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), file, rows).ok());
+    ASSERT_TRUE(file->Close().ok());
+  };
+  const auto left = (dir_ / "left.parquet").string();
+  const auto right = (dir_ / "right.parquet").string();
+  ASSERT_NO_FATAL_FAILURE(write(left, 900));
+  ASSERT_NO_FATAL_FAILURE(write(right, 2200));
+
+  // Materializing one part's 1.98 million pairs exceeds the budget. A streaming join can
+  // return the requested row while it is still probing its first part.
+  auto session = Session::Make({.memory_limit = 16'000'000}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("a", {left}).ok());
+  ASSERT_TRUE(session->RegisterParquet("b", {right}).ok());
+  constexpr std::string_view kSql = "SELECT a.v, b.v FROM a LEFT JOIN b ON a.k = b.k LIMIT 1";
+  const auto logical = session->Explain(kSql);
+  ASSERT_TRUE(logical.ok()) << logical.status();
+  EXPECT_TRUE(logical->contains("Join LEFT build=left")) << *logical;
+  const auto physical = session->ExplainPhysical(kSql);
+  ASSERT_TRUE(physical.ok()) << physical.status();
+  EXPECT_TRUE(physical->contains("Join LEFT build=right")) << *physical;
+  const auto result = session->Execute(kSql);
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_EQ(result->table->num_rows(), 1);
+}
+
 TEST_F(SessionTest, GroupKeyFilterPreservesOverflowInDiscardedDecimalRows) {
   // The second row fits the physical INT32 but exceeds its declared precision. Doubling
   // it overflows DECIMAL(5,1), even though the consumer only wants the first group.
