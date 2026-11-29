@@ -4898,6 +4898,9 @@ TEST_F(HashJoinPlanTest, APartHoldingNoKeyOfTheJoinAboveIsNotScannedEither) {
   const auto bs = MixedColumn("b", 1);
   const auto pk = MixedColumn("p", 0);
   const auto ck = MixedColumn("c", 0);
+  // The higher key is the original choice for this pipeline. It can still prune across a
+  // lower residual when the innermost join has no key filter.
+  const auto residual = Condition(plan::CompareOp::kGe, 0, ConstantOf(0));
   // The probe's 6 parts tile the key domain 80 at a time: part 0 holds 0..79, part 1 80..159 and
   // so on, which is the shape a sorted Parquet column has.
   const auto probe_keys = [](int64_t i) -> std::optional<int64_t> { return i; };
@@ -4915,7 +4918,7 @@ TEST_F(HashJoinPlanTest, APartHoldingNoKeyOfTheJoinAboveIsNotScannedEither) {
     ProfileNode got_profile;
     auto got = RunPlan(PlanOf(JoinOf(plan::JoinKind::kInner,
                                      JoinOf(plan::JoinKind::kInner, ScanOf(one, "p"),
-                                            ScanOf(strings, "b"), {ps}, {bs}),
+                                            ScanOf(strings, "b"), {ps}, {bs}, {residual}),
                                      ScanOf(keyed, "c"), {pk}, {ck}),
                               9),
                        ContextOf(executor), &got_profile);
@@ -4927,7 +4930,7 @@ TEST_F(HashJoinPlanTest, APartHoldingNoKeyOfTheJoinAboveIsNotScannedEither) {
     two->set_stats(false);
     auto control = RunPlan(PlanOf(JoinOf(plan::JoinKind::kInner,
                                          JoinOf(plan::JoinKind::kInner, ScanOf(two, "p"),
-                                                ScanOf(strings, "b"), {ps}, {bs}),
+                                                ScanOf(strings, "b"), {ps}, {bs}, {residual}),
                                          ScanOf(keyed, "c"), {pk}, {ck}),
                                   9),
                            ContextOf(executor));
@@ -4951,11 +4954,14 @@ TEST_F(HashJoinPlanTest, TwoJoinsPruneDifferentPartsWithAtMostOneRowFilter) {
                         [stride](int64_t i) { return (i / kRowsPerPart) * stride; });
     };
     const auto plan = [&](const std::shared_ptr<MemoryTable>& probe) {
-      return PlanOf(JoinOf(plan::JoinKind::kInner,
-                           JoinOf(plan::JoinKind::kInner, ScanOf(probe, "p"), ScanOf(first, "b"),
-                                  {MixedColumn("p", 0)}, {MixedColumn("b", 0)}),
-                           ScanOf(upper, "c"), {MixedColumn("p", 2)}, {MixedColumn("c", 0)}),
-                    9);
+      // A residual on the publishing join cannot run for a probe key with no match.
+      const auto residual = Condition(plan::CompareOp::kGe, 0, ConstantOf(0));
+      return PlanOf(
+          JoinOf(plan::JoinKind::kInner,
+                 JoinOf(plan::JoinKind::kInner, ScanOf(probe, "p"), ScanOf(first, "b"),
+                        {MixedColumn("p", 0)}, {MixedColumn("b", 0)}),
+                 ScanOf(upper, "c"), {MixedColumn("p", 2)}, {MixedColumn("c", 0)}, {residual}),
+          9);
     };
     const auto probe = fact();
     ProfileNode profile;
@@ -5012,6 +5018,40 @@ TEST_F(HashJoinPlanTest, AdditionalPruningKeepsScalarCardinalityErrors) {
   ASSERT_TRUE(result.status().IsExecutionError()) << result.status();
   EXPECT_TRUE(result.status().message().contains("More than one row returned by a subquery"));
   EXPECT_EQ(probe->scanned_parts(), (std::vector<int64_t>{0, 1}));
+}
+
+TEST_F(HashJoinPlanTest, AdditionalPruningRequiresSkippableProbeFilters) {
+  const auto schema =
+      arrow::schema({arrow::field("pk", arrow::int64()), arrow::field("pid", arrow::int32())});
+  const auto first = MixedTable("b", 1, 2, [](int64_t i) { return i; });
+  const auto upper = MixedTable("c", 1, 1, [](int64_t) { return 0; });
+  for (bool mixed_types : {false, true}) {
+    SCOPED_TRACE(mixed_types);
+    const auto probe = std::make_shared<MemoryTable>(
+        schema,
+        arrow::RecordBatchVector{BatchOf(schema, {Int64s({0}), Int32s({0})}),
+                                 BatchOf(schema, {Int64s({1}), Int32s({1})})},
+        /*split=*/true);
+    const auto key = MixedColumn("p", 0);
+    const auto id = Column(1, "pid", LogicalType::kInteger);
+    const plan::Predicate predicate{.kind = plan::Predicate::Kind::kCompareColumns,
+                                    .column = mixed_types ? key : id,
+                                    .other = id,
+                                    .op = plan::CompareOp::kEq};
+    const auto filtered =
+        Node(plan::FilterNode{.input = ScanOf(probe, "p"), .predicates = {predicate}});
+    // The first build admits both parts and owns the original pruning slot. The higher build
+    // misses part 1, which can be skipped only if the probe filter is safe to bypass.
+    const auto inner =
+        JoinOf(plan::JoinKind::kInner, filtered, ScanOf(first, "b"), {key}, {MixedColumn("b", 0)});
+    const auto outer =
+        JoinOf(plan::JoinKind::kInner, inner, ScanOf(upper, "c"), {key}, {MixedColumn("c", 0)});
+    auto got = RunPlan(PlanOf(outer, 8), ContextOf(nullptr));
+    ASSERT_TRUE(got.ok()) << got.status();
+    EXPECT_EQ((*got)->num_rows(), 1);
+    const auto parts = mixed_types ? std::vector<int64_t>{0, 1} : std::vector<int64_t>{0};
+    EXPECT_EQ(probe->scanned_parts(), parts);
+  }
 }
 
 // A key of the join above that names a column of the join BELOW's build side is not this scan's at

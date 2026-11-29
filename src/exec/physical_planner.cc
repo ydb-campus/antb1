@@ -760,10 +760,8 @@ constexpr int64_t kFilterKeySpanShare = 8;
 // require different things of the scan itself.
 //
 // Called per part, from the part's own pipeline build, which is why the build has already finished
-// and `key_filter()` is there to read (hash_join.cc's PrepareBuilds). The last condition is the
-// only one of these a plan cannot decide, which is why it is a step of its own (ProbeKeyAt) --
-// and why the type test has to be stated there rather than ridden in on a null filter, which is
-// how it used to be enforced.
+// and `key_filter()` is there to read (hash_join.cc's PrepareBuilds). KeyScanOf checks whether
+// the finished build published a filter after ProbeKeyAt checks the shape and key type.
 struct ProbeKey {
   const JoinBuild* build = nullptr;
   int column = 0;  // a position in scan.fields, of the probe's one key
@@ -841,8 +839,10 @@ std::optional<ProbeKey> ProbeKeyAt(const plan::ScanNode& scan, const PipelineBui
       }
       break;
     }
-    if (std::holds_alternative<plan::FilterNode>(*n)) {
-      n = PipelineInput(*n);
+    if (const auto* filter = std::get_if<plan::FilterNode>(n)) {
+      crosses_probe_error_check = crosses_probe_error_check ||
+                                  !std::ranges::all_of(filter->predicates, plan::CanSkipPredicate);
+      n = filter->input.get();
       continue;
     }
     const auto* below = std::get_if<plan::JoinNode>(n);
@@ -1049,9 +1049,9 @@ arrow::Result<std::optional<TableScanOperator::KeyScan>> KeyScanOf(
     if (!key.has_value()) {
       continue;
     }
-    // A range over several combined domains can admit files that their independent builds
-    // would skip. Retry before opening such a probe part.
-    if (key->build->needs_pruning_retry()) {
+    // Retry if the build belongs to the original search or can provide additional pruning.
+    // A combined build can request a retry even when it did not publish a filter.
+    if ((choose_rows || !key->crosses_probe_error_check) && key->build->needs_pruning_retry()) {
       return arrow::Status::Invalid("cannot preserve part pruning for a combined join build");
     }
     const auto& filter = key->build->key_filter();
@@ -1059,11 +1059,12 @@ arrow::Result<std::optional<TableScanOperator::KeyScan>> KeyScanOf(
       continue;
     }
     const bool filter_rows = choose_rows && CanFilterRows(scan, *key);
-    // Preserve pruning by the original filter choice. Additional filters must not skip an
-    // intervening join that can raise a residual or scalar cardinality error during probing.
+    // Keep the original key choice, including its row filter. Additional pruning must preserve
+    // intervening predicate, residual and scalar cardinality checks.
     const bool original_pruning_key = choose_rows && (i == 0 || filter_rows);
     if ((original_pruning_key || !key->crosses_probe_error_check) &&
         PartHasNoKey(scan, *key, part)) {
+      // TableScanOperator skips the part before opening it or using a row filter.
       return TableScanOperator::KeyScan{
           .filter = nullptr, .column = key->column, .part_has_no_key = true};
     }

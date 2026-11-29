@@ -186,6 +186,10 @@ struct Predicate {
   SourceSpan span;               // the comparison in the query
 };
 
+// True if a row can be dropped before evaluating this bound predicate without hiding a value
+// error.
+bool CanSkipPredicate(const Predicate& predicate);
+
 // An integer or DATE column compared for equality with a constant of its own type.
 bool IsIntegerOrDateEquality(const Predicate& predicate);
 

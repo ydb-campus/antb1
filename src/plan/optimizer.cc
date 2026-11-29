@@ -87,7 +87,7 @@ bool IsTotalJoinInput(const LogicalNode& node) {
 }
 
 LogicalNodePtr ReassociateLeftJoins(const LogicalNodePtr& node) {
-  const LogicalNodePtr current = MapInputs(node, ReassociateLeftJoins);
+  LogicalNodePtr current = MapInputs(node, ReassociateLeftJoins);
   const auto* inner = std::get_if<JoinNode>(current.get());
   if (inner == nullptr || inner->kind != JoinKind::kInner || !IsOrdinaryEquijoin(*inner) ||
       !inner->estimate.has_value()) {
@@ -121,6 +121,8 @@ LogicalNodePtr ReassociateLeftJoins(const LogicalNodePtr& node) {
     return current;
   }
 
+  // Keep the binder's build choice. The dimension's filtered estimate is unavailable here,
+  // and replacing the outer join with its preserved input can only shrink that input.
   JoinNode below = *inner;
   (outer_on_left ? below.left : below.right) = outer->left;
   below.needed_above.clear();
@@ -1587,7 +1589,8 @@ arrow::Result<LogicalPlan> Optimize(const LogicalPlan& plan, const BindOptions& 
   }
   ARROW_ASSIGN_OR_RAISE(LogicalNodePtr root, Unnest(plan.root, options.build_side_ratio));
   // Move a selective inner join into the preserved input of a left join before pruning its
-  // columns. Consumers resolve by id, but the root must preserve its positional output contract.
+  // columns. Consumers resolve by id. If the root's positional output changes, discard the
+  // entire trial.
   if (LogicalNodePtr reordered = ReassociateLeftJoins(root);
       reordered != root && OutputIds(*reordered) == OutputIds(*root)) {
     root = std::move(reordered);
