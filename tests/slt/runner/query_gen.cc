@@ -3451,9 +3451,11 @@ class Builder {
     // Keep the nested draw and some top-level predicates in the same stream.
     const Feature mark_feature =
         residual ? Feature::kResidualMembershipMark : Feature::kKeyedMembershipMark;
-    if (membership && !mixed_item && !grouped_item &&
-        (residual ? bounded_membership : item_bucket >= 50 && item_bucket < 75) &&
-        !used_.Has(Feature::kMiddleEqualityExists) && draws_mark(mark_feature)) {
+    if (grouped_item && draws_mark(Feature::kGroupedMembershipMark)) {
+      membership_mark(Feature::kGroupedMembershipMark);
+    } else if (membership && !mixed_item && !grouped_item &&
+               (residual ? bounded_membership : item_bucket >= 50 && item_bucket < 75) &&
+               !used_.Has(Feature::kMiddleEqualityExists) && draws_mark(mark_feature)) {
       membership_mark(mark_feature);
     }
   }

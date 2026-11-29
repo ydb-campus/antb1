@@ -604,6 +604,23 @@ SELECT o.id, CASE WHEN o.id IN (SELECT i.fl_row FROM fleet i WHERE o.id >= 0)
 FROM edge o;
 ```
 
+## Membership marks over grouped sets
+
+Use the synthetic `fleet` fixture and the same one-thread Debug profiling command as above.
+
+```sql
+SELECT COUNT(*) FROM fleet o WHERE o.fl_row IN (
+  SELECT MIN(i.fl_row) FROM fleet i WHERE i.fl_zone = o.fl_zone
+  GROUP BY i.fl_model HAVING COUNT(*) > 0
+) OR o.fl_row < 0;
+```
+
+The build grouped 72 items across three bindings. The probe and the grouped MIN are proven
+non-NULL, so one mark was enough. The plan used 2.27 MB of tracked peak memory. Removing
+`GROUP BY i.fl_model` gave a static aggregate with one LEFT join back and 2.25 MB of tracked peak
+memory. A separate grouped COUNT case fits a 2,600 KiB limit once it uses one build. With a
+proven empty probe, the planner removes the build entirely.
+
 ## Queries derived from TPC-H
 
 No benchmark runs them yet. When one does, it uses the static build, and its numbers (per-query seconds and their

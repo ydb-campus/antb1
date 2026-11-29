@@ -705,16 +705,19 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
   outer input, the query is unsupported (SQ9's general binding domains); a nonthrowing column or exact widening
   needs no such restriction. An equality between computed expressions on separate sides can supply that key.
   `IN`, `NOT IN`, `= ANY`, and `<> ALL` under `OR`, `NOT`, or `CASE` can use a three-valued
-  mark for a plain set with equality keys, safe residual predicates, or both. An equal item
+  mark for a plain set with equality keys, safe residual predicates, or both. They can also mark
+  a partitioned set formed by `DISTINCT`, `GROUP BY` or nonempty grouping sets, with `HAVING`
+  applied inside each binding. Each enclosing reference needs an inner equivalent. An equal item
   gives TRUE for `IN`, even alongside NULL items. Without a match, a NULL item or a NULL probe
   against a nonempty binding gives UNKNOWN. An empty binding gives FALSE even for a NULL probe.
   Equality-only sets use grouped NULL counts. Residual predicates restrict the candidate pairs
   before the NULL check, including when there is no correlation equality key. An outer-only
   predicate can use one independent lookup and gives an empty set when it is FALSE or NULL. The mark requires
-  deterministic, nonthrowing residuals and a safe probe, set input and materialized item.
-  Other correlated marks remain
-  SQ12 work. A per-binding `LIMIT` or `OFFSET` that selects set values remains SQ14. A `LIMIT 0` in a
-  membership conjunct already gives an empty set.
+  deterministic, nonthrowing residuals and a safe probe, set input and materialized item. A grouped set must be
+  safe to evaluate twice. A static aggregate compares its single item after applying the empty input defaults.
+  If `HAVING` rejects that row, the mark sees an empty set.
+  Deferred membership projections remain SQ12 work. A per-binding `LIMIT` or `OFFSET` that selects set values
+  remains SQ14. `LIMIT 0` gives an empty set for both a membership conjunct and a membership mark.
   A plain correlated `EXISTS` or `NOT EXISTS` with no usable equality uses a nested-loop semi, anti, or
   two-valued mark join (SQ11). Each build row is a candidate and only a TRUE correlation predicate makes it a
   match. An empty build makes `EXISTS` false and `NOT EXISTS` true. Candidate pairs are processed in bounded

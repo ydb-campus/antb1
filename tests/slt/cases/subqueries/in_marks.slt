@@ -3863,6 +3863,142 @@ INTEGER	INTEGER
 10	1
 11	1
 
+# DISTINCT and HAVING act per binding. A discarded group supplies neither an item nor a NULL.
+query III nosort
+SELECT o.id,
+       CASE WHEN o.i32 = ANY (SELECT DISTINCT i.i32 FROM edge i
+                               WHERE i.i16 IS NOT DISTINCT FROM o.i16 AND i.i16 <= o.i16) THEN 1
+            WHEN o.i32 <> ALL (SELECT DISTINCT i.i32 FROM edge i
+                                WHERE i.i16 IS NOT DISTINCT FROM o.i16 AND i.i16 <= o.i16) THEN 0
+            ELSE -1 END,
+       CASE WHEN o.i32 IN (SELECT MIN(i.i32) FROM edge i
+                           WHERE i.i16 IS NOT DISTINCT FROM o.i16
+                           GROUP BY i.id HAVING COUNT(i.i32) = 0) THEN 1
+            WHEN o.i32 NOT IN (SELECT MIN(i.i32) FROM edge i
+                               WHERE i.i16 IS NOT DISTINCT FROM o.i16
+                               GROUP BY i.id HAVING COUNT(i.i32) = 0) THEN 0
+            ELSE -1 END
+FROM edge o ORDER BY o.id
+----
+INTEGER	INTEGER	INTEGER
+0	1	0
+1	1	0
+2	1	0
+3	1	0
+4	1	0
+5	0	-1
+6	1	0
+7	1	0
+8	0	-1
+9	-1	-1
+10	1	0
+11	1	0
+
+# GROUPING SETS can pad a written key but must retain the binding key in every set.
+query II nosort
+SELECT o.id,
+       CASE WHEN o.i32 IN (SELECT i.i32 FROM edge i WHERE i.i16 IS NOT DISTINCT FROM o.i16
+                            GROUP BY GROUPING SETS ((i.i32), (i.id))) THEN 1
+            WHEN o.i32 NOT IN (SELECT i.i32 FROM edge i WHERE i.i16 IS NOT DISTINCT FROM o.i16
+                                GROUP BY GROUPING SETS ((i.i32), (i.id))) THEN 0
+            ELSE -1 END
+FROM edge o ORDER BY o.id
+----
+INTEGER	INTEGER
+0	1
+1	1
+2	1
+3	1
+4	1
+5	-1
+6	1
+7	1
+8	1
+9	-1
+10	1
+11	1
+
+# The static aggregate still returns a row over an empty binding. Its HAVING can remove that row.
+query III nosort
+SELECT o.id,
+       CASE WHEN o.i32 IN (SELECT MIN(i.i32) FROM edge i WHERE i.id < 0 AND i.i16 = o.i16) THEN 1
+            WHEN o.i32 NOT IN (SELECT MIN(i.i32) FROM edge i WHERE i.id < 0 AND i.i16 = o.i16) THEN 0
+            ELSE -1 END,
+       CASE WHEN o.i32 IN (SELECT MIN(i.i32) FROM edge i WHERE i.id < 0 AND i.i16 = o.i16
+                            HAVING COUNT(*) > 0) THEN 1
+            WHEN o.i32 NOT IN (SELECT MIN(i.i32) FROM edge i WHERE i.id < 0 AND i.i16 = o.i16
+                                HAVING COUNT(*) > 0) THEN 0
+            ELSE -1 END
+FROM edge o ORDER BY o.id
+----
+INTEGER	INTEGER	INTEGER
+0	-1	0
+1	-1	0
+2	-1	0
+3	-1	0
+4	-1	0
+5	-1	0
+6	-1	0
+7	-1	0
+8	-1	0
+9	-1	0
+10	-1	0
+11	-1	0
+
+# HAVING can probe the same aggregate the set projects.
+query III nosort
+SELECT o.id,
+       CASE WHEN o.i32 IN (SELECT MIN(i.i32) FROM edge i WHERE i.i16 IS NOT DISTINCT FROM o.i16
+                            HAVING MIN(i.i32) IN (SELECT x.i32 FROM edge x)) THEN 1
+            WHEN o.i32 NOT IN (SELECT MIN(i.i32) FROM edge i WHERE i.i16 IS NOT DISTINCT FROM o.i16
+                                HAVING MIN(i.i32) IN (SELECT x.i32 FROM edge x)) THEN 0
+            ELSE -1 END,
+       CASE WHEN o.i32 IN (SELECT MIN(i.i32) FROM edge i WHERE i.i16 IS NOT DISTINCT FROM o.i16
+                            HAVING MIN(i.i32) NOT IN (SELECT x.i32 FROM edge x WHERE x.id < 2))
+            THEN 1 ELSE 0 END
+FROM edge o ORDER BY o.id
+----
+INTEGER	INTEGER	INTEGER
+0	1	0
+1	1	0
+2	1	1
+3	1	1
+4	1	1
+5	-1	0
+6	1	1
+7	1	1
+8	1	1
+9	0	0
+10	1	1
+11	1	1
+
+query I nosort
+SELECT o.id FROM edge o
+WHERE NOT (o.id NOT IN (SELECT COUNT(*) FROM edge i WHERE i.i16 = o.i16 GROUP BY ()) OR o.id < 0)
+ORDER BY o.id
+----
+INTEGER
+1
+
+query I nosort
+SELECT o.id FROM edge o WHERE (o.i32 NOT IN (SELECT MAX(i.i32) FROM edge i
+                                            WHERE i.i16 = o.i16 LIMIT 0) OR o.id < 0)
+ORDER BY o.id
+----
+INTEGER
+0
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+
 # ---- pending: additional correlated marks and enclosing-block probes (ADR 0041, SQ12) ----
 
 # Conjuncts and a mark with a computed key the safety check cannot prove. The final two cases

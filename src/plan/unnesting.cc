@@ -198,14 +198,18 @@ bool NeedsKeyRestriction(const LogicalNodePtr& node, ColumnId key) {
   });
 }
 
-// A column and its exact widening casts are safe to evaluate on extra binding or probe rows.
-std::optional<ColumnId> WidenedColumn(const Expr& expr) {
-  if (const auto* column = std::get_if<ColumnExpr>(&expr.node)) {
-    return column->id;
-  }
+const Expr& BeforeExactWidening(const Expr& expr) {
   if (const auto* cast = std::get_if<CastExpr>(&expr.node);
       cast != nullptr && IsExactWidening(cast->operand->type, expr.type)) {
-    return WidenedColumn(*cast->operand);
+    return BeforeExactWidening(*cast->operand);
+  }
+  return expr;
+}
+
+// A column and its exact widening casts are safe to evaluate on extra binding or probe rows.
+std::optional<ColumnId> WidenedColumn(const Expr& expr) {
+  if (const auto* column = std::get_if<ColumnExpr>(&BeforeExactWidening(expr).node)) {
+    return column->id;
   }
   return std::nullopt;
 }
@@ -1064,8 +1068,8 @@ LogicalNodePtr GateMembershipMark(LogicalNodePtr input, const BoundColumn& mark,
       ComputeNode{.input = std::move(input), .exprs = {value}, .ids = {output}, .span = span});
 }
 
-// Follow only maps and row-removing operators. A join can introduce NULLs even for a
-// required input column, so do not look through it.
+// Follow maps and operators that preserve the proof. Joins and grouping sets can pad
+// a required column with NULL, so stop at them.
 bool MembershipValueIsNonNull(const LogicalNodePtr& node, ColumnId id) {
   if (const auto* scan = std::get_if<ScanNode>(node.get())) {
     const auto at = std::ranges::find(scan->ids, id);
@@ -1096,11 +1100,12 @@ bool MembershipValueIsNonNull(const LogicalNodePtr& node, ColumnId id) {
   }
   if (const auto* compute = std::get_if<ComputeNode>(node.get())) {
     if (const ExprPtr* expr = DefinedBy(*compute, id)) {
-      if (const auto* constant = std::get_if<ConstantExpr>(&(*expr)->node)) {
+      const Expr& value = BeforeExactWidening(**expr);
+      if (const auto* constant = std::get_if<ConstantExpr>(&value.node)) {
         return !std::holds_alternative<std::monostate>(constant->value.value);
       }
-      const auto column = WidenedColumn(**expr);
-      return column.has_value() && MembershipValueIsNonNull(compute->input, *column);
+      const auto* column = std::get_if<ColumnExpr>(&value.node);
+      return column != nullptr && MembershipValueIsNonNull(compute->input, column->id);
     }
     return MembershipValueIsNonNull(compute->input, id);
   }
@@ -1111,6 +1116,24 @@ bool MembershipValueIsNonNull(const LogicalNodePtr& node, ColumnId id) {
                                         predicate.column.has_value() && predicate.column->id == id;
                                }) ||
            MembershipValueIsNonNull(filter->input, id);
+  }
+  if (const auto* group = std::get_if<GroupAggregateNode>(node.get())) {
+    const auto key = std::ranges::find(group->key_ids, id);
+    if (key != group->key_ids.end()) {
+      const auto index = Narrow<std::size_t>(key - group->key_ids.begin());
+      return MembershipValueIsNonNull(group->input, group->keys.at(index).id);
+    }
+    const auto call = std::ranges::find(group->aggregates, id, &AggregateCall::id);
+    if (call == group->aggregates.end()) {
+      return false;
+    }
+    if (call->kind == AggKind::kCountStar || call->kind == AggKind::kCount ||
+        call->kind == AggKind::kCountDistinct) {
+      return true;
+    }
+    // Each ordinary group with a key has at least one input row.
+    return !group->keys.empty() && (call->kind == AggKind::kMin || call->kind == AggKind::kMax) &&
+           call->arg.has_value() && MembershipValueIsNonNull(group->input, call->arg->id);
   }
   if (std::holds_alternative<SortNode>(*node) || std::holds_alternative<LimitNode>(*node)) {
     return MembershipValueIsNonNull(InputsOf(*node).front(), id);
@@ -1519,6 +1542,13 @@ const LogicalNode* FirstUnsafeInnerNode(const LogicalNodePtr& input, bool guarde
 bool ReadsEmptyScan(const LogicalNodePtr& input, bool recognize_zero_limit = false,
                     const LogicalNode** zero_limit = nullptr);
 
+bool SafeEmptyMembershipProbe(const LogicalNodePtr& input) {
+  const LogicalNode* zero_limit = nullptr;
+  // A zero limit never requests rows from its input. Check the operators above that boundary.
+  return ReadsEmptyScan(input, /*recognize_zero_limit=*/true, &zero_limit) &&
+         FirstUnsafeInnerNode(input, /*guarded=*/true, {zero_limit}) == nullptr;
+}
+
 // Preserve inner maps, with Projects as maps so correlation columns remain available. An
 // item that needs the outer row runs in the final residual, after correlation. Only the selected
 // value is inlined; aliases reuse their definition.
@@ -1846,11 +1876,7 @@ arrow::Result<Rewritten> LiftJoin(const Correlation& correlation, const Spine& s
   // probe it with far fewer rows.
   const std::optional<int64_t> left_rows = EstimateRows(*left);
   if (join.kind == JoinKind::kNullAwareMark && join.membership.has_value()) {
-    const LogicalNode* zero_limit = nullptr;
-    // A zero limit never requests rows from its input. Still check the outer operators
-    // above that boundary and leave the outer plan in place.
-    if (ReadsEmptyScan(left, /*recognize_zero_limit=*/true, &zero_limit) &&
-        FirstUnsafeInnerNode(left, /*guarded=*/true, {zero_limit}) == nullptr) {
+    if (SafeEmptyMembershipProbe(left)) {
       right = Make(LimitNode{.input = std::move(right), .limit = 0, .span = join.span});
     }
     Rewritten rewritten{.node = nullptr, .right = right};
@@ -3473,8 +3499,16 @@ arrow::Result<Rewritten> ValueJoin(const Correlation& correlation, const Spine& 
     };
     for (const Step* step : maps) {
       if (step->role == Role::kJoin) {
-        // Its right input reads no column below it, so it stands over the new top as it stood.
-        top = WithInputs(*step->node, {std::move(top), std::get<JoinNode>(*step->node).right});
+        JoinNode out = std::get<JoinNode>(*step->node);
+        out.left = std::move(top);
+        // A HAVING mark can probe a selected aggregate under its fresh, ungated ID.
+        for (JoinKey& key : out.keys) {
+          key.left.id = rename(key.left.id);
+        }
+        for (ExprPtr& expr : out.residual) {
+          expr = rename_reads(expr);
+        }
+        top = Make(std::move(out));
         continue;
       }
       if (step->role == Role::kHaving) {
@@ -3628,8 +3662,8 @@ arrow::Result<Rewritten> ValueJoin(const Correlation& correlation, const Spine& 
   return Rewritten{.node = rebuild(std::move(top)), .right = std::move(right)};
 }
 
-// Apply an existence value to the outer rows. A mark is two-valued; semi/anti consumers filter
-// that same value. In particular, a static aggregate's absent HAVING row is FALSE, never NULL.
+// Append a mark or filter on the same value. EXISTS is two-valued, whereas membership
+// of the one row of a static aggregate can be UNKNOWN. A rejected HAVING row is absent.
 LogicalNodePtr ExistenceValue(const Correlation& correlation, LogicalNodePtr input, ExprPtr value) {
   const DependentJoinNode& join = correlation.join;
   if (join.kind == JoinKind::kAnti) {
@@ -4039,16 +4073,28 @@ arrow::Result<Rewritten> PartitionedBlock(const Correlation& correlation, const 
                            .right = inner,
                            .null_equal = representatives.null_equal.contains(outer)});
   }
-  return MembershipNode(
-      correlation, JoinNode{.kind = single && at_most_one ? JoinKind::kLeft : correlation.join.kind,
-                            .left = correlation.join.left,
-                            .right = std::move(right),
-                            .keys = std::move(keys),
-                            .residual = {},
-                            .mark = correlation.join.mark,
-                            .build = BuildSide::kRight,
-                            .estimate = EstimateRows(*correlation.join.left),
-                            .span = correlation.join.span});
+  JoinNode join{.kind = single && at_most_one ? JoinKind::kLeft : correlation.join.kind,
+                .left = correlation.join.left,
+                .right = std::move(right),
+                .keys = std::move(keys),
+                .residual = {},
+                .mark = correlation.join.mark,
+                .build = BuildSide::kRight,
+                .estimate = EstimateRows(*correlation.join.left),
+                .span = correlation.join.span};
+  if (join.kind == JoinKind::kNullAwareMark) {
+    Rewritten out{.node = nullptr, .right = join.right};
+    const JoinKey& membership = *correlation.join.membership;
+    if (MembershipValueIsNonNull(join.left, membership.left.id) &&
+        MembershipValueIsNonNull(join.right, membership.right.id)) {
+      out.node = CandidateMembershipMarks(std::move(join), membership, /*probe_non_null=*/true,
+                                          /*item_non_null=*/true, last_id);
+    } else {
+      out.node = MembershipLookups(std::move(join), membership, last_id);
+    }
+    return out;
+  }
+  return MembershipNode(correlation, std::move(join));
 }
 
 // GROUP BY () is the single empty grouping set, hence a static aggregate. Mixed
@@ -4310,15 +4356,33 @@ arrow::Result<Rewritten> ExistsJoin(const Correlation& correlation) {
   return PartitionedBlock(correlation, *spine);
 }
 
+bool HasOrderSensitiveAggregate(const LogicalNodePtr& input) {
+  const auto sensitive = [](const AggregateCall& call) {
+    if (call.type != LogicalType::kDouble || call.kind == AggKind::kMin ||
+        call.kind == AggKind::kMax) {
+      return false;
+    }
+    // Integer and fixed-point AVG round an exact sum only after merging the groups.
+    return call.kind != AggKind::kAvg || !call.arg.has_value() ||
+           call.arg->type == LogicalType::kDouble;
+  };
+  const auto calls = [&]<typename Node>(const Node& node) {
+    if constexpr (std::is_same_v<Node, AggregateNode> || std::is_same_v<Node, GroupAggregateNode> ||
+                  std::is_same_v<Node, GroupingSetsNode>) {
+      return std::ranges::any_of(node.aggregates, sensitive);
+    }
+    return false;
+  };
+  return std::visit(calls, *input) ||
+         std::ranges::any_of(InputsOf(*input), HasOrderSensitiveAggregate);
+}
+
 arrow::Result<Rewritten> MembershipJoin(const Correlation& correlation) {
   ARROW_ASSIGN_OR_RAISE(auto input,
                         LiftJoinedBindings(correlation, StaticGrouping(correlation.join.right)));
   LogicalNodePtr declined;
   if (const auto plain = Descend(Mode::kLift, input, &declined, correlation.outer)) {
     return LiftJoin(correlation, *plain);
-  }
-  if (correlation.join.kind == JoinKind::kNullAwareMark) {
-    return correlation.Refuse("over a set other than a plain query block");
   }
   const auto spine = Descend(Mode::kPartitioned, input, &declined, correlation.outer);
   if (!spine.has_value()) {
@@ -4332,11 +4396,27 @@ arrow::Result<Rewritten> MembershipJoin(const Correlation& correlation) {
       return correlation.Refuse("with LIMIT or OFFSET");
     }
   }
-  if (std::ranges::any_of(spine->steps,
-                          [](const Step& step) { return step.role == Role::kStatic; })) {
-    return StaticExistence(correlation, input);
+  const bool static_set = std::ranges::any_of(
+      spine->steps, [](const Step& step) { return step.role == Role::kStatic; });
+  const bool marked = correlation.join.kind == JoinKind::kNullAwareMark;
+  if (marked) {
+    if (!static_set && std::ranges::none_of(spine->steps, [](const Step& step) {
+          return step.role == Role::kGroup || step.role == Role::kSets;
+        })) {
+      return correlation.Refuse("over a set other than a plain or grouped query block");
+    }
+    if (FirstUnsafeInnerNode(input, /*guarded=*/true) != nullptr || UnsafeToClone(input) ||
+        HasOrderSensitiveAggregate(input)) {
+      return correlation.Refuse(
+          "over a grouped set with potentially failing or order-sensitive evaluation");
+    }
   }
-  return PartitionedBlock(correlation, *spine);
+  ARROW_ASSIGN_OR_RAISE(auto out, static_set ? StaticExistence(correlation, input)
+                                             : PartitionedBlock(correlation, *spine));
+  if (marked && SafeEmptyMembershipProbe(correlation.join.left)) {
+    return Rewritten{.node = EmptyExistence(correlation), .right = nullptr};
+  }
+  return out;
 }
 
 // Same-type keys in this block's own correlated filter may replace an enclosing probe below

@@ -148,8 +148,10 @@ TEST(Session, KeyedMembershipMarkRejectsUnprovedProbeKeysAndInputs) {
            {"o.fl_row",
             "SELECT COALESCE(i.fl_row, o.fl_row) FROM fleet i WHERE i.fl_zone = o.fl_zone",
             "potentially failing expression"},
-           {"o.fl_row", "SELECT DISTINCT i.fl_row FROM fleet i WHERE i.fl_zone = o.fl_zone",
-            "plain query block"},
+           {"o.fl_row",
+            "SELECT DISTINCT i.fl_row FROM fleet i WHERE i.fl_zone = o.fl_zone "
+            "AND i.fl_row < o.fl_row",
+            "no inner equivalent"},
            {"o.fl_row",
             "SELECT i.fl_row FROM fleet i WHERE i.fl_zone = o.fl_zone "
             "AND EXISTS (SELECT 1 FROM fleet f WHERE f.fl_zone = i.fl_zone)",

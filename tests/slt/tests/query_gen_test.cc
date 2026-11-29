@@ -6238,7 +6238,8 @@ TEST(QueryGenerator, CorrelatedMembershipDrawsBothPolarities) {
   const auto without_marks = MakeOver(
       tables, 71,
       {.supported =
-           supported.Minus({Feature::kKeyedMembershipMark, Feature::kResidualMembershipMark}),
+           supported.Minus({Feature::kKeyedMembershipMark, Feature::kResidualMembershipMark,
+                            Feature::kGroupedMembershipMark}),
        .target_percent = 0});
   int positive = 0;
   int negative = 0;
@@ -6264,7 +6265,8 @@ TEST(QueryGenerator, CorrelatedMembershipDrawsBothPolarities) {
     SCOPED_TRACE(q.sql);
     const auto original = without_marks.Generate(i);
     if (q.features.Has(Feature::kKeyedMembershipMark) ||
-        q.features.Has(Feature::kResidualMembershipMark)) {
+        q.features.Has(Feature::kResidualMembershipMark) ||
+        q.features.Has(Feature::kGroupedMembershipMark)) {
       EXPECT_NE(q.sql, original.sql);
       EXPECT_FALSE(original.features.Has(Feature::kMiddleEqualityExists));
       ++marks;
@@ -6419,6 +6421,42 @@ TEST(QueryGenerator, KeylessMembershipMarksDrawGateCaseAndNot) {
   EXPECT_TRUE(saw_gate);
   EXPECT_TRUE(saw_case);
   EXPECT_TRUE(saw_not);
+}
+
+TEST(QueryGenerator, GroupedMembershipMarksKeepTheGrouping) {
+  const FeatureSet supported = {
+      Feature::kColumns,
+      Feature::kIntegerColumns,
+      Feature::kIntegerLiteral,
+      Feature::kTableName,
+      Feature::kQualifiedName,
+      Feature::kWhere,
+      Feature::kCompareColumns,
+      Feature::kCorrelatedExists,
+      Feature::kCorrelatedIn,
+      Feature::kGroupBy,
+      Feature::kGroupedMembershipItem,
+      Feature::kGroupedMembershipMark,
+      Feature::kBooleanExpressions,
+  };
+  const auto gen =
+      MakeOver(BoundedMembershipTables(), 71, {.supported = supported, .target_percent = 0});
+  for (uint64_t i = 0; i < 4000; ++i) {
+    const auto q = gen.Generate(i);
+    if (!q.features.Has(Feature::kGroupedMembershipMark)) {
+      continue;
+    }
+    SCOPED_TRACE(q.sql);
+    EXPECT_TRUE(q.features.Has(Feature::kGroupedMembershipItem));
+    const auto parsed = sql::Parse(q.sql);
+    ASSERT_TRUE(parsed.has_value()) << parsed.error().message;
+    std::vector<const sql::SubqueryExpr*> blocks;
+    DeepSubqueries(*parsed, blocks);
+    ASSERT_EQ(blocks.size(), 1U);
+    EXPECT_EQ(blocks.front()->query->group_by.size(), 1U);
+    return;
+  }
+  FAIL() << "No grouped membership mark generated";
 }
 
 // SQ8b's seven block shapes retain SQ8a's keyed correlation and expose their feature tag.
