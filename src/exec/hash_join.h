@@ -38,6 +38,7 @@
 namespace antb1::exec {
 
 class ProfileNode;
+struct PeriodRoutes;
 
 // The build row of a one-row join as constant columns, one per column of the build input, each of
 // `rows` rows (at most ExecContext::batch_size, fewer when the row's VARCHAR values are long: the
@@ -140,6 +141,10 @@ class JoinBuild {
   [[nodiscard]] const std::shared_ptr<const JoinBuildSpec>& spec() const { return spec_; }
   [[nodiscard]] plan::JoinKind kind() const { return kind_; }
   void SetProbeBuild(std::shared_ptr<JoinBuild> build) { probe_build_ = std::move(build); }
+  void EnablePeriodRouting() { route_periods_ = true; }
+  [[nodiscard]] const std::shared_ptr<const PeriodRoutes>& period_routes() const {
+    return period_routes_;
+  }
   [[nodiscard]] const JoinBuild* probe_build() const { return probe_build_.get(); }
   [[nodiscard]] bool ProbeBuildIsEmpty() const;
 
@@ -162,6 +167,8 @@ class JoinBuild {
   std::shared_ptr<const OneRowValues> values_;
   std::unique_ptr<JoinMarks> marks_;
   std::shared_ptr<const KeyFilter> key_filter_;
+  std::shared_ptr<const PeriodRoutes> period_routes_;
+  bool route_periods_ = false;
   bool needs_pruning_retry_ = false;
 };
 

@@ -41,7 +41,81 @@ std::shared_ptr<arrow::Schema> FieldsOf(const plan::Table& table, const std::vec
   return arrow::schema(std::move(out));
 }
 
+class RoutedPeriodScan final : public Operator {
+ public:
+  RoutedPeriodScan(const plan::ScanNode& scan, int64_t part, int key, const arrow::Schema& lookup,
+                   std::shared_ptr<const PeriodRoutes> routes, bool pruned)
+      : table_(scan.table),
+        fields_(scan.fields),
+        part_(part),
+        key_(key),
+        pruned_(pruned),
+        filter_(MakePeriodScanFilter(std::move(routes), key)) {
+    auto fields = FieldsOf(*table_, fields_, std::nullopt)->fields();
+    for (const auto& field : lookup.fields()) {
+      fields.push_back(field->WithNullable(true));
+    }
+    schema_ = arrow::schema(std::move(fields));
+  }
+
+  [[nodiscard]] const std::shared_ptr<arrow::Schema>& output_schema() const override {
+    return schema_;
+  }
+  arrow::Status Open(ExecContext& ctx) override {
+    ARROW_RETURN_NOT_OK(Close());
+    if (!pruned_) {
+      ARROW_ASSIGN_OR_RAISE(reader_, table_->ScanPart(part_, fields_, ctx.batch_size, ctx.pool,
+                                                      filter_, false, std::nullopt, ctx.scans));
+    }
+    return arrow::Status::OK();
+  }
+  arrow::Result<Batch> Next() override {
+    if (pruned_) {
+      return Batch{};
+    }
+    if (!reader_) {
+      return arrow::Status::Invalid("period scan: Next() before Open()");
+    }
+    std::shared_ptr<arrow::RecordBatch> batch;
+    ARROW_RETURN_NOT_OK(reader_->ReadNext(&batch));
+    if (!batch) {
+      return Batch{};
+    }
+    if (batch->num_columns() != schema_->num_fields() - 1) {
+      return arrow::Status::Invalid("a period scan did not emit its mapped column");
+    }
+    auto columns = batch->columns();
+    // The build key equals the retained probe key. Both outputs can share the same array.
+    columns.insert(columns.end() - 1, batch->column(key_));
+    return Batch{.data = arrow::RecordBatch::Make(schema_, batch->num_rows(), std::move(columns))};
+  }
+  arrow::Status Close() override {
+    if (!reader_) {
+      return arrow::Status::OK();
+    }
+    auto reader = std::move(reader_);
+    return reader->Close();
+  }
+
+ private:
+  std::shared_ptr<plan::Table> table_;
+  std::vector<int> fields_;
+  int64_t part_;
+  int key_;
+  bool pruned_;
+  std::shared_ptr<const plan::ScanFilter> filter_;
+  std::shared_ptr<arrow::Schema> schema_;
+  std::unique_ptr<arrow::RecordBatchReader> reader_;
+};
+
 }  // namespace
+
+std::unique_ptr<Operator> MakeRoutedPeriodScan(const plan::ScanNode& scan, int64_t part, int key,
+                                               const arrow::Schema& lookup,
+                                               std::shared_ptr<const PeriodRoutes> routes,
+                                               bool pruned) {
+  return std::make_unique<RoutedPeriodScan>(scan, part, key, lookup, std::move(routes), pruned);
+}
 
 TableScanOperator::TableScanOperator(std::shared_ptr<plan::Table> table, std::vector<int> fields,
                                      std::optional<int64_t> part, std::optional<LateScan> late,

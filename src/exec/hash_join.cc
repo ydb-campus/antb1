@@ -30,6 +30,7 @@
 #include "antb1/exec/memory_budget.h"
 #include "antb1/exec/operator.h"
 #include "antb1/exec/profile.h"
+#include "antb1/exec/scan_filter.h"
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/optimizer.h"
 #include "antb1/plan/shared_sub_plans.h"
@@ -266,6 +267,7 @@ void JoinBuild::Release() {
   values_.reset();
   marks_.reset();
   key_filter_.reset();
+  period_routes_.reset();
   needs_pruning_retry_ = false;
   ReleaseBuilds(builds_);
 }
@@ -388,6 +390,14 @@ arrow::Status JoinBuild::BuildTable(ExecContext& ctx) {
     // Before Finish: it frees the parts the per-row hashes live in (ADR 0029's D1).
     ARROW_ASSIGN_OR_RAISE(key_filter_, builder->MakeKeyFilter());
     ARROW_ASSIGN_OR_RAISE(table_, builder->Finish());
+    if (route_periods_) {
+      auto routes = MakePeriodRoutes(*table_, ctx.pool);
+      if (routes.ok()) {
+        period_routes_ = *std::move(routes);
+      } else if (!routes.status().IsOutOfMemory()) {
+        return routes.status();
+      }
+    }
     if (ctx.join_filter != CombinedJoinFilter::kOrdinary && !table_->empty()) {
       // Above the publication limit independent copies of the same build also have at most its
       // range. Below it, a reservation refusal here could lose exact keys a reader would retain.

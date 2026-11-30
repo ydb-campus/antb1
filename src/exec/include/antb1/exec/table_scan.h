@@ -15,6 +15,14 @@
 
 namespace antb1::exec {
 
+struct PeriodRoutes;
+
+// An inner lookup with unique date keys. The scan returns the lookup's period column in one pass.
+std::unique_ptr<Operator> MakeRoutedPeriodScan(const plan::ScanNode& scan, int64_t part, int key,
+                                               const arrow::Schema& lookup,
+                                               std::shared_ptr<const PeriodRoutes> routes,
+                                               bool pruned);
+
 // The narrow scan of a part for late materialization (docs/adr/0016-late-materialization.md): the
 // late output columns are not read; each is a NullArray of the batch's length, except `row_id`,
 // which carries every row's id instead: RowId(ordinal, the row's position in the part).

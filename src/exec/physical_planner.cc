@@ -40,6 +40,7 @@
 #include "antb1/plan/types.h"
 
 #include "deferred_dimension_join.h"
+#include "group_key_dictionary.h"
 #include "grouping_sets_shape.h"
 #include "hash_join.h"
 #include "materialized_table.h"
@@ -349,6 +350,58 @@ arrow::Result<JoinShape> ShapeOf(const plan::JoinNode& join) {
   return shape;
 }
 
+struct DictionaryGroupKey {
+  const plan::JoinNode* join;
+  int build_column;
+  int group_column;
+  std::shared_ptr<GroupKeyDictionary> dictionary;
+};
+
+// The period producer only uses this lookup payload as a group key. Its join key stays
+// unchanged. Limit encoding to small build scans, where interning runs on far fewer rows
+// than the grouping over the fact side.
+std::optional<DictionaryGroupKey> FindDictionaryGroupKey(const plan::GroupAggregateNode& group) {
+  const auto* lookup = std::get_if<plan::JoinNode>(group.input.get());
+  if (group.aggregates.size() != 1 || group.aggregates.front().kind != plan::AggKind::kSum ||
+      lookup == nullptr || lookup->kind != plan::JoinKind::kInner ||
+      lookup->build != plan::BuildSide::kRight || lookup->keys.size() != 1 ||
+      !lookup->residual.empty() || lookup->verify_dimension_business_field) {
+    return std::nullopt;
+  }
+  const auto* period = std::get_if<plan::JoinNode>(lookup->left.get());
+  const auto* build = std::get_if<plan::ScanNode>(lookup->right.get());
+  if (period == nullptr || !period->routes_periods || build == nullptr || build->table == nullptr) {
+    return std::nullopt;
+  }
+  constexpr int64_t kMaxDictionaryRows = 1'000'000;
+  const auto rows = build->table->exact_row_count();
+  const auto* fact = std::get_if<plan::ScanNode>(period->left.get());
+  if (!rows || *rows <= 0 || *rows > kMaxDictionaryRows || fact == nullptr ||
+      fact->table == nullptr || *rows > fact->table->exact_row_count().value_or(0) / 8) {
+    return std::nullopt;
+  }
+  std::optional<DictionaryGroupKey> result;
+  for (std::size_t i = 0; i < group.keys.size(); ++i) {
+    const auto& key = group.keys[i];
+    const auto field = std::ranges::find(build->ids, key.id);
+    if (key.type != plan::LogicalType::kVarchar || key.id == plan::kNoColumnId ||
+        field == build->ids.end()) {
+      continue;
+    }
+    if (result || lookup->keys.front().right.id == key.id ||
+        (group.aggregates.front().arg && group.aggregates.front().arg->id == key.id)) {
+      return std::nullopt;
+    }
+    result = DictionaryGroupKey{.join = lookup,
+                                .build_column = Narrow<int>(field - build->ids.begin()),
+                                .group_column = Narrow<int>(i)};
+  }
+  if (result) {
+    result->dictionary = std::make_shared<GroupKeyDictionary>();
+  }
+  return result;
+}
+
 // The pipelines of the parts a part pipeline reads: every part of the scan's table but those its
 // filters rule out by their statistics (part_pruning.h), in part order, numbered 0 .. count - 1.
 struct Parts {
@@ -365,15 +418,17 @@ struct Parts {
 arrow::Result<Parts> PartsOf(const plan::LogicalNodePtr& node, const plan::ScanNode& scan,
                              ProfileNode* consumer = nullptr,
                              const std::shared_ptr<const LateScan>& late = nullptr,
-                             const AggregateFilter* above = nullptr);
+                             const AggregateFilter* above = nullptr,
+                             const DictionaryGroupKey* dictionary_key = nullptr);
 
 // The build of a join of shape `shape`, profiled into `slot` (nullptr: not profiled): keyless for
 // a one-row join, which keeps every column, and for a nested loop (ADR 0040), which keeps those
 // read above or by its residuals. A build input that is a part pipeline is built from its parts,
 // with the builds of its own joins, which the build prepares first; any other input's operator is
 // drained.
-arrow::Result<std::shared_ptr<JoinBuild>> MakeJoinBuild(const plan::JoinNode& join,
-                                                        const JoinShape& shape, ProfileNode* slot) {
+arrow::Result<std::shared_ptr<JoinBuild>> MakeJoinBuild(
+    const plan::JoinNode& join, const JoinShape& shape, ProfileNode* slot,
+    const DictionaryGroupKey* dictionary_key = nullptr) {
   if (slot != nullptr) {
     slot->set_name("HashBuild");
     slot->set_detail(plan::ExplainNode(plan::LogicalNode(join)));
@@ -445,6 +500,15 @@ arrow::Result<std::shared_ptr<JoinBuild>> MakeJoinBuild(const plan::JoinNode& jo
     return JoinBuildSpec::Make(std::move(schema), shape.build_keys, keep_null_keys,
                                std::move(retain), shape.null_equal);
   };
+  if (dictionary_key != nullptr) {
+    ARROW_ASSIGN_OR_RAISE(
+        auto input, Build(shape.build, std::nullopt, slot == nullptr ? nullptr : slot->Child(0)));
+    auto encoded = std::make_unique<EncodeLookupKey>(std::move(input), dictionary_key->build_column,
+                                                     dictionary_key->dictionary);
+    ARROW_RETURN_NOT_OK(encoded->Init());
+    ARROW_ASSIGN_OR_RAISE(auto spec, spec_of(encoded->output_schema()));
+    return std::make_shared<JoinBuild>(std::move(spec), std::move(encoded), slot, join.kind);
+  }
   if (const plan::ScanNode* scan = PipelineScan(shape.build)) {
     ARROW_ASSIGN_OR_RAISE(Parts parts, PartsOf(shape.build, *scan, slot));
     ARROW_ASSIGN_OR_RAISE(auto sample, parts.pipeline(0));  // for the schema; never opened
@@ -465,7 +529,8 @@ arrow::Result<std::shared_ptr<JoinBuild>> MakeJoinBuild(const plan::JoinNode& jo
 // has none. With the profile node of the operator that runs the pipeline (`consumer`), the k-th
 // build is profiled into its child 1 + k (child 0 is the pipeline's).
 arrow::Result<std::shared_ptr<const PipelineBuilds>> PipelineBuildsOf(
-    const plan::LogicalNodePtr& top, ProfileNode* consumer) {
+    const plan::LogicalNodePtr& top, ProfileNode* consumer,
+    const DictionaryGroupKey* dictionary_key) {
   auto builds = std::make_shared<PipelineBuilds>();
   for (const plan::LogicalNode* n = top.get(); n != nullptr; n = PipelineInput(*n)) {
     const auto* join = std::get_if<plan::JoinNode>(n);
@@ -475,8 +540,13 @@ arrow::Result<std::shared_ptr<const PipelineBuilds>> PipelineBuildsOf(
     ARROW_ASSIGN_OR_RAISE(const JoinShape shape, ShapeOf(*join));
     ARROW_ASSIGN_OR_RAISE(
         auto build,
-        MakeJoinBuild(*join, shape,
-                      consumer == nullptr ? nullptr : consumer->Child(1 + builds->builds.size())));
+        MakeJoinBuild(
+            *join, shape,
+            consumer == nullptr ? nullptr : consumer->Child(1 + builds->builds.size()),
+            dictionary_key != nullptr && dictionary_key->join == join ? dictionary_key : nullptr));
+    if (join->routes_periods) {
+      build->EnablePeriodRouting();
+    }
     builds->joins.push_back(join);
     builds->builds.push_back(std::move(build));
     const auto count = builds->joins.size();
@@ -496,7 +566,8 @@ arrow::Result<std::shared_ptr<const PipelineBuilds>> PipelineBuildsOf(
 // its row-id column), every part's scan is narrow (LateScan), numbered by the part's number.
 arrow::Result<Parts> PartsOf(const plan::LogicalNodePtr& node, const plan::ScanNode& scan,
                              ProfileNode* consumer, const std::shared_ptr<const LateScan>& late,
-                             const AggregateFilter* above) {
+                             const AggregateFilter* above,
+                             const DictionaryGroupKey* dictionary_key) {
   // Copied into the factory: the aggregate above outlives no part task, so the pointer must not.
   const std::optional<AggregateFilter> inherited =
       above == nullptr ? std::nullopt : std::optional<AggregateFilter>(*above);
@@ -510,7 +581,7 @@ arrow::Result<Parts> PartsOf(const plan::LogicalNodePtr& node, const plan::ScanN
     consumer->Max("skipped", MetricUnit::kCount, scan.table->num_parts() - count);
   }
   ARROW_ASSIGN_OR_RAISE(std::shared_ptr<const PipelineBuilds> builds,
-                        PipelineBuildsOf(node, consumer));
+                        PipelineBuildsOf(node, consumer, dictionary_key));
   int64_t sample = 0;
   int64_t rows = 0;
   while (sample < count && rows < kTwoLevelSampleRows) {
@@ -792,6 +863,7 @@ struct ProbeKey {
   bool joins_below = false;
   bool crosses_probe_error_check = false;
   bool remapped_key = false;
+  bool shared_group_prefilter = false;
 };
 
 // A comparison of two already computed columns of the same type cannot raise a value error.
@@ -980,13 +1052,14 @@ std::optional<ProbeKey> ProbeKeyAt(const plan::ScanNode& scan, const PipelineBui
       .column = column,
       .joins_below = from_innermost > 0,
       .crosses_probe_error_check = crosses_probe_error_check || (!remapped_key && crosses_residual),
-      .remapped_key = remapped_key};
+      .remapped_key = remapped_key,
+      .shared_group_prefilter = join->shared_group_prefilter};
 }
 
 // The field of `scan` a key filter could be applied to, as a position in `scan.fields`: every
 // condition a plan decides holds, and none of the four only a run can test -- whether the build
 // published a filter at all, whether it stayed small enough for D1's share gate, which layout it
-// chose (a direct build takes no per-row filter), and whether a part's statistics exclude its keys.
+// chose, and whether a part's statistics exclude its keys.
 // For `explain --physical`, which reports what the planner decided and must not claim what it
 // cannot know, so what this finds is a *candidate*.
 std::vector<int> KeyFilterCandidates(const plan::ScanNode& scan, const PipelineBuilds* builds,
@@ -1077,7 +1150,9 @@ bool CanFilterRows(const plan::ScanNode& scan, const ProbeKey& key,
   // all the same and still **loses 6%** -- its scan pays 5.2s of summed filter time for 3.1s saved
   // at the two cheap probes above it. Ungated, admitting this case is 1.005x geomean over the 22
   // and gated it is 0.993x, with Q09 keeping all of its 0.849x.
-  if (direct) {
+  // The shared producer's lookup can avoid decoding and grouping fact rows.
+  // It has already priced the bounded lookup against the fact scan.
+  if (direct && !key.shared_group_prefilter) {
     if (!key.joins_below) {
       return false;
     }
@@ -1373,7 +1448,12 @@ plan::LogicalNodePtr PreaggregateConditionalSums(const plan::LogicalNodePtr& nod
       join->verify_dimension_business_field || group->keys.size() != 2) {
     return node;
   }
-  const auto* fact = std::get_if<plan::ScanNode>(join->left.get());
+  const auto* prefilter = std::get_if<plan::JoinNode>(join->left.get());
+  const auto* fact = std::get_if<plan::ScanNode>(prefilter != nullptr &&
+                                                         prefilter->kind == plan::JoinKind::kSemi &&
+                                                         prefilter->shared_group_prefilter
+                                                     ? prefilter->left.get()
+                                                     : join->left.get());
   const auto sums = FindRoutedSums(*group, *compute);
   if (fact == nullptr || !sums) {
     return node;
@@ -1804,8 +1884,17 @@ struct Builder {
           }
         }
       }
+      const auto dictionary_key =
+          split == nullptr && top_n == nullptr && above == nullptr && !check_widened_build
+              ? FindDictionaryGroupKey(node)
+              : std::nullopt;
+      auto keys = node.keys;
+      if (dictionary_key) {
+        keys[Narrow<std::size_t>(dictionary_key->group_column)].type = plan::LogicalType::kInteger;
+      }
       // Grouped per part, the parts' groups merged in part order.
-      ARROW_ASSIGN_OR_RAISE(Parts parts, PartsOf(input, *scan, slot, nullptr, below));
+      ARROW_ASSIGN_OR_RAISE(Parts parts, PartsOf(input, *scan, slot, nullptr, below,
+                                                 dictionary_key ? &*dictionary_key : nullptr));
       // The widened producer contains at most one join. Refuse it without reading its lookup
       // when the probe would request D2 and the lookup is certain to exceed its exact-key cap.
       if (check_widened_build && parts.count > 0 &&
@@ -1832,7 +1921,7 @@ struct Builder {
         }
       }
       // The output schema, as the serial operator names it.
-      const GroupAggregateOperator serial(std::move(sample), node.keys, node.aggregates);
+      const GroupAggregateOperator serial(std::move(sample), keys, node.aggregates);
       if (TwoLevelAggregation(node.keys, node.aggregates)) {
         // COUNT(DISTINCT): an inner GROUP BY of the keys and each distinct column, an outer one
         // of the keys, both partitioned with the heavy keys spread (ADR 0014).
@@ -1848,7 +1937,7 @@ struct Builder {
                             : std::format("{} top-N per partition keep={}",
                                           plan::ExplainNode(plan::LogicalNode(node)), top_n->keep));
       auto op = std::make_unique<PartGroupAggregateOperator>(
-          std::move(parts.pipeline), parts.count, width, node.keys, node.aggregates,
+          std::move(parts.pipeline), parts.count, width, std::move(keys), node.aggregates,
           serial.output_schema(),
           top_n == nullptr ? std::nullopt : std::optional<PartitionTopN>(*top_n));
       if (routed_sums) {
@@ -1858,7 +1947,14 @@ struct Builder {
         op->SplitDomains(std::move(domain_predicates),
                          guard_profile == nullptr ? nullptr : guard_profile->Child(0));
       }
-      return WithBuilds(std::move(op), parts.builds, slot);
+      auto grouped = WithBuilds(std::move(op), parts.builds, slot);
+      if (!dictionary_key) {
+        return grouped;
+      }
+      auto decoded = std::make_unique<DecodeGroupKey>(
+          std::move(grouped), dictionary_key->group_column, dictionary_key->dictionary, slot);
+      ARROW_RETURN_NOT_OK(decoded->Init());
+      return decoded;
     }
     if (split != nullptr) {
       return std::unique_ptr<Operator>{};
@@ -2015,7 +2111,7 @@ struct Builder {
   OperatorResult operator()(const plan::JoinNode& node) const {
     // A join is a hash join (ADR 0022): a build of one input, probed by the other.
     ARROW_ASSIGN_OR_RAISE(JoinShape shape, ShapeOf(node));
-    Name("HashJoin");
+    Name(node.routes_periods ? "PeriodLookup" : "HashJoin");
     std::shared_ptr<JoinBuild> build;
     std::unique_ptr<Operator> probe;
     if (part.has_value()) {
@@ -2025,6 +2121,20 @@ struct Builder {
       build = builds == nullptr ? nullptr : builds->Find(&node);
       if (build == nullptr) {
         return arrow::Status::Invalid("a hash join probe without its build");
+      }
+      if (const auto* scan = std::get_if<plan::ScanNode>(shape.probe.get());
+          node.routes_periods && node.kind == plan::JoinKind::kInner &&
+          node.build == plan::BuildSide::kRight && node.residual.empty() && scan != nullptr &&
+          scan->table != nullptr && shape.probe_keys.size() == 1 && build->period_routes() &&
+          scan->table->supports_mapped_scan_filter() &&
+          scan->table->supports_scan_filter(scan->fields)) {
+        ARROW_ASSIGN_OR_RAISE(const auto hint, KeyScanOf(*scan, builds, std::nullopt, *part));
+        if (slot != nullptr) {
+          slot->Max("period_route", MetricUnit::kCount, 1);
+        }
+        return MakeRoutedPeriodScan(*scan, *part, shape.probe_keys.front(),
+                                    *build->spec()->schema(), build->period_routes(),
+                                    hint && hint->part_has_no_key);
       }
       ARROW_ASSIGN_OR_RAISE(probe, Build(shape.probe, part, Input(), nullptr, nullptr, builds));
     } else {
@@ -2252,12 +2362,16 @@ OperatorResult BuildUnconditionalPlan(const plan::LogicalPlan& plan, ProfileNode
   std::vector<plan::LogicalNodePtr> accepted_members;
   std::unordered_map<const plan::LogicalNode*, plan::LogicalNodePtr> replacements;
   std::optional<plan::SharedConsumerFilters> consumer_filters;
-  auto add_group = [&](const plan::SharedSubPlan& group) -> arrow::Status {
+  auto add_group = [&](const plan::SharedSubPlan& original_group) -> arrow::Status {
     if (!consumer_filters.has_value()) {
       consumer_filters.emplace(plan);
     }
+    const auto compact = guard == SharedPlanGuard::kNone
+                             ? consumer_filters->CompactPeriods(original_group)
+                             : std::nullopt;
+    const auto& group = compact ? *compact : original_group;
     auto node = PreparePhysicalJoins(consumer_filters->Producer(group));
-    if (group.require_unique_join_build && !group.widens_join_build &&
+    if (!compact && group.require_unique_join_build && !group.widens_join_build &&
         !group.separate_partition_states) {
       node = PreaggregateConditionalSums(node);
     }
@@ -2325,7 +2439,7 @@ OperatorResult BuildUnconditionalPlan(const plan::LogicalPlan& plan, ProfileNode
       replacements.emplace(member.get(), std::move(reader));
     }
     auto join_filter = CombinedJoinFilter::kOrdinary;
-    if (group.combined_producer) {
+    if (group.combined_producer && !compact) {
       join_filter = group.widens_join_build ? CombinedJoinFilter::kWidenedBuild
                                             : CombinedJoinFilter::kUnchangedBuild;
     }

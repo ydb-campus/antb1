@@ -1149,6 +1149,336 @@ LogicalNodePtr JoinedOnFirst(const LogicalNodePtr& left, const LogicalNodePtr& r
       .span = {}});
 }
 
+enum class PeriodVariant {
+  kDefault,
+  kNoFilter,
+  kEmptyFilter,
+  kUnsafeFilter,
+  kUnknownLookup,
+  kNegativeLookup,
+  kMissingLookupTable,
+  kProjectedLookup,
+  kSmallFact,
+  kUnknownFact,
+  kAddressJoin,
+  kAddressLeftBuild,
+  kAddressLeftJoin,
+  kSortedAddress,
+  kNullEqualAddress,
+  kDateFromAddress,
+  kComputedFact,
+  kFilteredFact,
+  kOuterJoin,
+  kNullEqual,
+  kCompositeJoin,
+  kLookupFirst,
+  kAlias,
+  kStaleAlias,
+  kStaleProbeKey,
+  kStaleLookupKey,
+  kOtherDailyKey,
+  kSamePeriod,
+  kRangeOnly,
+  kDifferentYear,
+  kYearRange,
+  kDateKey,
+  kIntegerDateKey,
+  kDoubleKey,
+  kSmallPeriod,
+  kWideSum,
+  kCountSubtotal,
+  kFinalCount,
+  kDifferentSumArg,
+  kDifferentSumType,
+  kDifferentArgumentType,
+  kIncompatibleJoinKey,
+  kGroupByDailyKey,
+  kGroupByLookupKey,
+  kGroupByDouble,
+  kExtraGroupingKey,
+  kMissingGroupingOutput,
+  kUnknownGroupingKey,
+  kDifferentGroupingSource,
+  kNoRegroup,
+  kJoinOnSubtotal,
+};
+
+struct PeriodBranch {
+  LogicalNodePtr daily;
+  LogicalNodePtr reader;
+};
+
+PeriodBranch MakePeriodBranch(std::uint32_t first, int period, PeriodVariant variant) {
+  using enum PeriodVariant;
+  const auto column = [first](std::uint32_t id, int index = 0,
+                              LogicalType type = LogicalType::kBigInt) {
+    return BoundColumn{.index = index, .id = ColumnId{first + id}, .type = type};
+  };
+  const auto filter = [](const BoundColumn& key, Int128 value, CompareOp op = CompareOp::kEq) {
+    return Predicate{.column = key, .op = op, .constant = {.type = key.type, .value = value}};
+  };
+  LogicalType date_type = LogicalType::kBigInt;
+  if (variant == kDateKey) {
+    date_type = LogicalType::kDate;
+  } else if (variant == kIntegerDateKey) {
+    date_type = LogicalType::kInteger;
+  } else if (variant == kDoubleKey) {
+    date_type = LogicalType::kDouble;
+  }
+  const auto period_type = variant == kSmallPeriod ? LogicalType::kSmallInt : LogicalType::kBigInt;
+  const auto scan = [&](const std::string& name, std::uint32_t id, std::optional<int64_t> rows) {
+    auto schema = arrow::schema(
+        {arrow::field("day", ToArrow(date_type)),
+         arrow::field("code", ToArrow(name == "bands" ? period_type : LogicalType::kBigInt)),
+         arrow::field("amount", arrow::int64())});
+    return Node(ScanNode{.table = std::make_shared<testing::FakeTable>(std::move(schema), rows),
+                         .table_name = name,
+                         .fields = {0, 1, 2},
+                         .ids = {column(id).id, column(id + 1).id, column(id + 2).id}});
+  };
+
+  const auto day = column(1, 0, date_type);
+  const auto account = column(2, 1);
+  std::optional<int64_t> fact_rows = 20'000'000;
+  if (variant == kUnknownFact) {
+    fact_rows.reset();
+  } else if (variant == kSmallFact) {
+    fact_rows = 500;
+  }
+  auto facts = scan("facts", 1, fact_rows);
+  if (variant == kAddressJoin || variant == kAddressLeftBuild || variant == kAddressLeftJoin ||
+      variant == kSortedAddress || variant == kNullEqualAddress || variant == kDateFromAddress) {
+    auto accounts = ScanOf("accounts", first + 4);
+    if (variant == kSortedAddress) {
+      accounts = Node(SortNode{.input = accounts, .keys = {{.column = column(4)}}});
+    }
+    facts = Node(JoinNode{
+        .kind = variant == kAddressLeftJoin ? JoinKind::kLeft : JoinKind::kInner,
+        .left = facts,
+        .right = std::move(accounts),
+        .keys = {{.left = account, .right = column(4), .null_equal = variant == kNullEqualAddress}},
+        .build = variant == kAddressLeftBuild ? BuildSide::kLeft : BuildSide::kRight});
+  } else if (variant == kComputedFact) {
+    facts = Node(ComputeNode{
+        .input = facts,
+        .exprs = {std::make_shared<const Expr>(
+            Expr{.node = ConstantExpr{.value = {.type = LogicalType::kBigInt, .value = Int128{0}}},
+                 .type = LogicalType::kBigInt})},
+        .ids = {column(4).id}});
+  } else if (variant == kFilteredFact) {
+    facts = Node(FilterNode{.input = facts, .predicates = {filter(account, 0, CompareOp::kGe)}});
+  }
+  const auto amount =
+      column(3, 2, variant == kWideSum ? LogicalType::kHugeInt : LogicalType::kBigInt);
+  const auto subtotal = column(13, 2, LogicalType::kHugeInt);
+  const auto daily = Node(GroupAggregateNode{
+      .input = facts,
+      .keys = {variant == kDateFromAddress ? column(4, 3) : day, account},
+      .key_ids = {column(11).id, column(12).id},
+      .aggregates = {{.kind = variant == kCountSubtotal ? AggKind::kCount : AggKind::kSum,
+                      .arg = amount,
+                      .type = subtotal.type,
+                      .id = subtotal.id}}});
+  auto reader_day = column(11, 0, date_type);
+  auto reader_account = column(12, 1);
+  auto reader_subtotal = subtotal;
+  LogicalNodePtr probe = daily;
+  if (variant == kAlias || variant == kStaleAlias) {
+    probe = Node(
+        ProjectNode{.input = daily,
+                    .columns = {reader_account,
+                                column(11, variant == kStaleAlias ? 1 : 0, date_type), subtotal},
+                    .ids = {column(14).id, column(15).id, column(16).id}});
+    reader_account = column(14);
+    reader_day = column(15, 1, date_type);
+    reader_subtotal = column(16, 2, subtotal.type);
+  }
+
+  const auto date = column(21, 0, date_type);
+  const auto band = column(22, 1, period_type);
+  const auto year = column(23, 2);
+  std::optional<int64_t> lookup_rows = 100;
+  if (variant == kUnknownLookup) {
+    lookup_rows.reset();
+  } else if (variant == kNegativeLookup) {
+    lookup_rows = -1;
+  }
+  auto lookup = scan("bands", 21, lookup_rows);
+  if (variant == kMissingLookupTable) {
+    auto scan_without_table = std::get<ScanNode>(*lookup);
+    scan_without_table.table.reset();
+    lookup = Node(std::move(scan_without_table));
+  } else if (variant == kProjectedLookup) {
+    lookup = Node(ProjectNode{
+        .input = lookup, .columns = {date, band, year}, .ids = {date.id, band.id, year.id}});
+  }
+  if (variant != kNoFilter) {
+    std::vector<Predicate> predicates;
+    if (variant != kEmptyFilter) {
+      predicates.push_back(filter(band, variant == kSamePeriod ? 1 : period,
+                                  variant == kRangeOnly ? CompareOp::kGe : CompareOp::kEq));
+      predicates.push_back(filter(year, variant == kDifferentYear ? 7 : 4,
+                                  variant == kYearRange ? CompareOp::kGe : CompareOp::kEq));
+    }
+    if (variant == kUnsafeFilter) {
+      predicates.front().constant.type = LogicalType::kDouble;
+      predicates.front().constant.value = 1.0;
+    }
+    lookup = Node(FilterNode{.input = lookup, .predicates = std::move(predicates)});
+  }
+
+  auto left_key = variant == kOtherDailyKey ? reader_account : reader_day;
+  auto right_key = date;
+  if (variant == kJoinOnSubtotal) {
+    left_key = reader_subtotal;
+    left_key.type = right_key.type;
+  }
+  if (variant == kIncompatibleJoinKey) {
+    right_key.type = LogicalType::kInteger;
+  }
+  if (variant == kStaleProbeKey) {
+    left_key.index = 2;
+  }
+  if (variant == kStaleLookupKey) {
+    right_key.index = 2;
+  }
+  const bool lookup_first = variant == kLookupFirst;
+  auto join = JoinNode{.kind = variant == kOuterJoin ? JoinKind::kLeft : JoinKind::kInner,
+                       .left = lookup_first ? lookup : probe,
+                       .right = lookup_first ? probe : lookup,
+                       .keys = {{.left = lookup_first ? right_key : left_key,
+                                 .right = lookup_first ? left_key : right_key,
+                                 .null_equal = variant == kNullEqual}}};
+  if (variant == kCompositeJoin) {
+    join.keys.push_back({.left = reader_account, .right = year});
+  }
+  auto joined = Node(std::move(join));
+  if (variant == kNoRegroup) {
+    return {.daily = daily, .reader = std::move(joined)};
+  }
+  auto keys = std::vector<BoundColumn>{band, year, reader_account};
+  if (variant == kGroupByDailyKey || variant == kGroupByLookupKey) {
+    keys.back() = variant == kGroupByDailyKey ? reader_day : date;
+  } else if (variant == kGroupByDouble) {
+    keys.back().type = LogicalType::kDouble;
+  } else if (variant == kDifferentGroupingSource) {
+    keys.back() = band;
+  } else if (variant == kExtraGroupingKey) {
+    keys.pop_back();
+  } else if (variant == kUnknownGroupingKey) {
+    keys.back() = column(24, 5);
+  }
+  std::vector<ColumnId> key_ids;
+  key_ids.reserve(keys.size());
+  for (std::size_t k = 0; k < keys.size(); ++k) {
+    key_ids.push_back(column(31 + Narrow<std::uint32_t>(k)).id);
+  }
+  if (variant == kMissingGroupingOutput) {
+    key_ids.pop_back();
+  }
+  if (variant == kDifferentArgumentType) {
+    reader_subtotal.type = LogicalType::kBigInt;
+  }
+  return {.daily = daily,
+          .reader = Node(GroupAggregateNode{
+              .input = std::move(joined),
+              .keys = std::move(keys),
+              .key_ids = std::move(key_ids),
+              .aggregates = {{.kind = variant == kFinalCount ? AggKind::kCount : AggKind::kSum,
+                              .arg = variant == kDifferentSumArg ? reader_account : reader_subtotal,
+                              .type = variant == kDifferentSumType ? LogicalType::kBigInt
+                                                                   : LogicalType::kHugeInt,
+                              .id = column(34).id}}})};
+}
+
+TEST(SharedSubPlansTest, CompactsOnlyCompatibleFilteredPeriodReaders) {
+  using enum PeriodVariant;
+  struct Case {
+    PeriodVariant first = kDefault;
+    PeriodVariant second;
+    bool compact = false;
+    bool pushed = false;
+  };
+  const std::vector<Case> cases = {
+      {.second = kDefault, .compact = true, .pushed = true},
+      {.first = kAddressJoin, .second = kAddressJoin, .compact = true, .pushed = true},
+      {.first = kAddressLeftBuild, .second = kAddressLeftBuild},
+      {.first = kAddressLeftJoin, .second = kAddressLeftJoin},
+      {.first = kSortedAddress, .second = kSortedAddress},
+      {.first = kNullEqualAddress, .second = kNullEqualAddress},
+      {.first = kDateFromAddress, .second = kDateFromAddress},
+      {.first = kComputedFact, .second = kComputedFact, .pushed = true},
+      {.first = kFilteredFact, .second = kFilteredFact, .pushed = true},
+      {.first = kSmallFact, .second = kSmallFact},
+      {.first = kUnknownFact, .second = kUnknownFact},
+      {.first = kDateKey, .second = kDateKey, .compact = true, .pushed = true},
+      {.first = kIntegerDateKey, .second = kIntegerDateKey, .compact = true, .pushed = true},
+      {.first = kSmallPeriod, .second = kSmallPeriod, .compact = true, .pushed = true},
+      {.first = kDoubleKey, .second = kDoubleKey},
+      {.first = kWideSum, .second = kWideSum},
+      {.first = kCountSubtotal, .second = kCountSubtotal, .pushed = true},
+      {.second = kLookupFirst, .compact = true, .pushed = true},
+      {.second = kAlias, .compact = true, .pushed = true},
+      {.second = kStaleAlias},
+      {.second = kNoFilter},
+      {.second = kEmptyFilter},
+      {.second = kUnsafeFilter},
+      {.second = kUnknownLookup},
+      {.second = kNegativeLookup},
+      {.second = kMissingLookupTable},
+      {.second = kProjectedLookup},
+      {.second = kOuterJoin},
+      {.second = kNullEqual},
+      {.second = kCompositeJoin},
+      {.second = kStaleProbeKey},
+      {.second = kStaleLookupKey},
+      {.second = kOtherDailyKey},
+      {.first = kJoinOnSubtotal, .second = kJoinOnSubtotal},
+      {.second = kIncompatibleJoinKey},
+      {.second = kSamePeriod, .pushed = true},
+      {.second = kRangeOnly, .pushed = true},
+      {.second = kDifferentYear, .compact = true, .pushed = true},
+      {.second = kYearRange, .compact = true, .pushed = true},
+      {.second = kFinalCount, .pushed = true},
+      {.second = kDifferentSumArg, .pushed = true},
+      {.second = kDifferentSumType, .pushed = true},
+      {.second = kDifferentArgumentType, .pushed = true},
+      {.second = kGroupByDailyKey, .pushed = true},
+      {.second = kGroupByLookupKey, .pushed = true},
+      {.second = kGroupByDouble, .pushed = true},
+      {.second = kExtraGroupingKey, .pushed = true},
+      {.second = kMissingGroupingOutput, .pushed = true},
+      {.second = kUnknownGroupingKey, .pushed = true},
+      {.second = kSmallPeriod, .pushed = true},
+      {.second = kDifferentGroupingSource, .pushed = true},
+      {.second = kNoRegroup, .pushed = true},
+  };
+  for (const auto& test : cases) {
+    SCOPED_TRACE(std::format("period variants {}, {}", static_cast<int>(test.first),
+                             static_cast<int>(test.second)));
+    const auto first = MakePeriodBranch(100, 1, test.first);
+    const auto second = MakePeriodBranch(200, 2, test.second);
+    const auto root = Node(UnionAllNode{.inputs = {first.reader, second.reader}});
+    const SharedConsumerFilters filters({.root = root, .output = {}});
+    const SharedSubPlan shared{.members = {first.daily, second.daily},
+                               .columns = {{0, 1, 2}, {0, 1, 2}}};
+    EXPECT_EQ(filters.CompactPeriods(shared).has_value(), test.compact);
+    EXPECT_EQ(filters.Producer(shared) != first.daily, test.pushed);
+  }
+  const auto branch = MakePeriodBranch(100, 1, kDefault);
+  const SharedConsumerFilters filters({.root = branch.reader, .output = {}});
+  EXPECT_FALSE(filters.CompactPeriods(SharedSubPlan{}).has_value());
+  EXPECT_FALSE(
+      filters.CompactPeriods(SharedSubPlan{.members = {branch.daily, branch.daily}}).has_value());
+  EXPECT_FALSE(filters
+                   .CompactPeriods(SharedSubPlan{.members = {branch.daily, branch.daily},
+                                                 .widest = 3,
+                                                 .columns = {{0, 1, 2}, {0, 1, 2}}})
+                   .has_value());
+  EXPECT_FALSE(
+      filters.CompactPeriods(SharedSubPlan{.combined_producer = branch.daily}).has_value());
+}
+
 TEST(SharedSubPlansTest, MapsSharedHavingToTheProducerCountSlot) {
   const auto left = Grouped("t", 10);
   const auto right = Grouped("t", 20);

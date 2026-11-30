@@ -819,6 +819,200 @@ TEST_F(SharedBuildsTest, UnionsEveryReadersKeyValuesBeforeMaterializing) {
   }
 }
 
+TEST_F(SharedBuildsTest, UnionsFilteredLookupKeysAtTheSharedFactScan) {
+  const auto facts_schema =
+      arrow::schema({arrow::field("account", arrow::int64()), arrow::field("day", arrow::int64()),
+                     arrow::field("amount", arrow::int64())});
+  const auto facts = std::make_shared<MemoryTable>(
+      facts_schema,
+      arrow::RecordBatchVector{
+          arrow::RecordBatch::Make(
+              facts_schema, 5,
+              {testing::Int64s({1, 1, 1, 1, 1}), testing::Int64s({10, 10, 11, 12, std::nullopt}),
+               testing::Int64s({2, 3, 7, 13, 17})}),
+          arrow::RecordBatch::Make(
+              facts_schema, 1,
+              {testing::Int64s({2}), testing::Int64s({99}), testing::Int64s({11})})},
+      true);
+  const auto accounts_schema = arrow::schema(
+      {arrow::field("account", arrow::int64()), arrow::field("region", arrow::int64())});
+  const auto accounts = std::make_shared<MemoryTable>(
+      accounts_schema,
+      arrow::RecordBatchVector{arrow::RecordBatch::Make(
+          accounts_schema, 2, {testing::Int64s({1, 2}), testing::Int64s({100, 200})})},
+      true);
+  const auto bands_schema =
+      arrow::schema({arrow::field("day", arrow::int64()), arrow::field("period", arrow::int64())});
+  const auto bands =
+      std::make_shared<MemoryTable>(bands_schema,
+                                    arrow::RecordBatchVector{arrow::RecordBatch::Make(
+                                        bands_schema, 7,
+                                        {testing::Int64s({10, 10, 10, 11, 12, 99, std::nullopt}),
+                                         testing::Int64s({1, 1, 2, 2, 3, 4, 1})})},
+                                    true);
+  plan::Catalog catalog;
+  ASSERT_TRUE(catalog.Register("facts", facts).ok());
+  ASSERT_TRUE(catalog.Register("accounts", accounts).ok());
+  ASSERT_TRUE(catalog.Register("bands", bands).ok());
+
+  constexpr std::string_view kQuery =
+      "WITH g AS (SELECT a.region, f.day, COUNT(DISTINCT f.amount) AS total FROM facts f "
+      "JOIN accounts a ON f.account=a.account GROUP BY a.region,f.day) "
+      "SELECT day,total,branch FROM ("
+      "SELECT g.day,g.total,1 AS branch FROM g JOIN bands b ON g.day=b.day WHERE b.period=1 "
+      "UNION ALL SELECT g.day,g.total,2 AS branch FROM g JOIN bands b ON g.day=b.day {}) u "
+      "ORDER BY branch,day,total";
+  for (const auto filtered : {true, false}) {
+    SCOPED_TRACE(filtered);
+    const auto sql = std::format(kQuery, filtered ? "WHERE b.period=2" : "");
+    const auto parsed = sql::Parse(sql);
+    ASSERT_TRUE(parsed.has_value());
+    const auto execute = [&] -> arrow::Result<ExecutionResult> {
+      ARROW_ASSIGN_OR_RAISE(auto bound, plan::Bind(*parsed, catalog, plan::BindOptions{}));
+      ARROW_ASSIGN_OR_RAISE(auto optimized, plan::Optimize(bound));
+      return ExecutePlan(optimized, facts);
+    };
+    facts->set_claimed_rows(20'000'000);
+    const auto scanned_parts = Narrow<int>(facts->scanned_parts().size());
+    const auto shared = execute();
+    ASSERT_TRUE(shared.ok()) << shared.status();
+    EXPECT_EQ(shared->shared_rows, filtered ? 2 : 5);
+    EXPECT_EQ(shared->shared_fallbacks, 0);
+    EXPECT_EQ(shared->parts_scanned - scanned_parts, filtered ? 1 : 2);
+    facts->set_claimed_rows(6);
+    const auto independent = execute();
+    ASSERT_TRUE(independent.ok()) << independent.status();
+    EXPECT_EQ(independent->shared_rows, std::nullopt);
+    EXPECT_TRUE(shared->rows->Equals(*independent->rows));
+    EXPECT_EQ(shared->rows->num_rows(), filtered ? 4 : 8);
+  }
+}
+
+TEST_F(SharedBuildsTest, SharesFinalPeriodSumsAndRetriesDuplicateLookups) {
+  const auto facts_schema =
+      arrow::schema({arrow::field("day", arrow::int64()), arrow::field("amount", arrow::int64())});
+  const auto facts = std::make_shared<MemoryTable>(
+      facts_schema,
+      arrow::RecordBatchVector{arrow::RecordBatch::Make(
+          facts_schema, 7,
+          {testing::Int64s({10, 10, 11, 12, 13, 99, std::nullopt}),
+           testing::Int64s({2, 3, -1, std::nullopt, std::nullopt, 100, 200})})},
+      true);
+  const auto bands_schema =
+      arrow::schema({arrow::field("day", arrow::int64()), arrow::field("period", arrow::int64()),
+                     arrow::field("cycle", arrow::int64())});
+  const auto query = sql::Parse(
+      "WITH daily AS (SELECT day,SUM(amount) AS subtotal FROM events GROUP BY day) "
+      "SELECT period,cycle,total FROM ("
+      "SELECT b.period,b.cycle,SUM(d.subtotal) AS total FROM daily d JOIN bands b ON d.day=b.day "
+      "WHERE b.period=1 AND b.cycle=4 GROUP BY b.period,b.cycle UNION ALL "
+      "SELECT b.period,b.cycle,SUM(d.subtotal) AS total FROM daily d JOIN bands b ON d.day=b.day "
+      "WHERE b.period=2 AND b.cycle=4 GROUP BY b.period,b.cycle) u ORDER BY period");
+  ASSERT_TRUE(query.has_value());
+  for (const bool duplicate : {false, true}) {
+    SCOPED_TRACE(duplicate);
+    const auto bands = std::make_shared<MemoryTable>(
+        bands_schema,
+        arrow::RecordBatchVector{arrow::RecordBatch::Make(
+            bands_schema, 5,
+            {testing::Int64s({10, 11, 12, 13, duplicate ? 10 : 99}),
+             testing::Int64s({1, 1, 2, 2, duplicate ? 1 : 3}), testing::Int64s({4, 4, 4, 4, 4})})},
+        true);
+    plan::Catalog catalog;
+    ASSERT_TRUE(catalog.Register("events", facts).ok());
+    ASSERT_TRUE(catalog.Register("bands", bands).ok());
+    const auto execute = [&] -> arrow::Result<ExecutionResult> {
+      ARROW_ASSIGN_OR_RAISE(auto bound, plan::Bind(*query, catalog, plan::BindOptions{}));
+      ARROW_ASSIGN_OR_RAISE(auto optimized, plan::Optimize(bound));
+      return ExecutePlan(optimized, facts);
+    };
+    facts->set_claimed_rows(20'000'000);
+    const int mapped_before = facts->mapped_scans();
+    const auto shared = execute();
+    ASSERT_TRUE(shared.ok()) << shared.status();
+    EXPECT_EQ(shared->shared_fallbacks, duplicate ? 1 : 0);
+    EXPECT_EQ(facts->mapped_scans() > mapped_before, !duplicate);
+    if (!duplicate) {
+      EXPECT_EQ(shared->shared_rows, 2);
+    }
+    facts->set_claimed_rows(7);
+    const auto independent = execute();
+    ASSERT_TRUE(independent.ok()) << independent.status();
+    EXPECT_EQ(independent->shared_rows, std::nullopt);
+    const auto named = shared->rows->RenameColumns(independent->rows->ColumnNames());
+    ASSERT_TRUE(named.ok()) << named.status();
+    EXPECT_TRUE((*named)->Equals(*independent->rows));
+    EXPECT_EQ(shared->rows->num_rows(), 2);
+  }
+}
+
+TEST_F(SharedBuildsTest, EncodesLookupStringsAcrossPartsAndRestoresGroupedValues) {
+  const auto facts_schema =
+      arrow::schema({arrow::field("day", arrow::int64()), arrow::field("account", arrow::int64()),
+                     arrow::field("amount", arrow::int64())});
+  const auto fact_rows = arrow::RecordBatch::Make(
+      facts_schema, 7,
+      {testing::Int64s({10, 11, 10, 11, 12, 12, 99}), testing::Int64s({1, 2, 3, 4, 4, 1, 1}),
+       testing::Int64s({2, 3, 5, 7, std::nullopt, 11, 99})});
+  const auto facts = std::make_shared<MemoryTable>(
+      facts_schema, arrow::RecordBatchVector{fact_rows->Slice(0, 3), fact_rows->Slice(3)}, true);
+  const auto accounts_schema =
+      arrow::schema({arrow::field("id", arrow::int64()), arrow::field("label", arrow::binary())});
+  const auto accounts = std::make_shared<MemoryTable>(
+      accounts_schema,
+      arrow::RecordBatchVector{
+          arrow::RecordBatch::Make(accounts_schema, 2,
+                                   {testing::Int64s({1, 3}), testing::Strings({"west", ""})}),
+          arrow::RecordBatch::Make(
+              accounts_schema, 2,
+              {testing::Int64s({2, 4}), testing::Strings({"west", std::nullopt})})},
+      true);
+  const auto bands_schema =
+      arrow::schema({arrow::field("day", arrow::int64()), arrow::field("period", arrow::int64())});
+  const auto bands = std::make_shared<MemoryTable>(
+      bands_schema,
+      arrow::RecordBatchVector{arrow::RecordBatch::Make(
+          bands_schema, 3, {testing::Int64s({10, 11, 12}), testing::Int64s({1, 1, 2})})},
+      true);
+  const auto query = sql::Parse(
+      "WITH daily AS (SELECT e.day,a.label,SUM(e.amount) AS subtotal FROM events e "
+      "JOIN accounts a ON e.account=a.id GROUP BY e.day,a.label) "
+      "SELECT label,period,total FROM ("
+      "SELECT d.label,b.period,SUM(d.subtotal) AS total FROM daily d JOIN bands b ON d.day=b.day "
+      "WHERE b.period=1 GROUP BY d.label,b.period UNION ALL "
+      "SELECT d.label,b.period,SUM(d.subtotal) AS total FROM daily d JOIN bands b ON d.day=b.day "
+      "WHERE b.period=2 GROUP BY d.label,b.period) u ORDER BY period,label");
+  ASSERT_TRUE(query.has_value());
+  plan::Catalog catalog;
+  ASSERT_TRUE(catalog.Register("events", facts).ok());
+  ASSERT_TRUE(catalog.Register("accounts", accounts).ok());
+  ASSERT_TRUE(catalog.Register("bands", bands).ok());
+  const auto execute = [&](int64_t claimed_rows,
+                           ProfileNode& profile) -> arrow::Result<std::shared_ptr<arrow::Table>> {
+    facts->set_claimed_rows(claimed_rows);
+    ARROW_ASSIGN_OR_RAISE(const auto bound, plan::Bind(*query, catalog, plan::BindOptions{}));
+    // Keep the exact fact-side sums in this fixture. With its tiny key ranges logical
+    // aggregate placement would add a pre-aggregation ahead of the dimension join.
+    ARROW_ASSIGN_OR_RAISE(auto op, BuildPhysicalPlan(bound, &profile));
+    return Drain(*op, ExecContext{});
+  };
+  ProfileNode encoded_profile;
+  const auto encoded = execute(20'000'000, encoded_profile);
+  ASSERT_TRUE(encoded.ok()) << encoded.status();
+  const auto* producer = FindSharedProducer(encoded_profile);
+  ASSERT_NE(producer, nullptr);
+  EXPECT_EQ(MetricSum(*producer, "group_key_dictionary_values"), 2);
+  EXPECT_EQ(MetricSum(encoded_profile, "shared_fallbacks"), 0);
+  ProfileNode original_profile;
+  const auto original = execute(7, original_profile);
+  ASSERT_TRUE(original.ok()) << original.status();
+  EXPECT_EQ(FindSharedProducer(original_profile), nullptr);
+  const auto renamed = (*encoded)->RenameColumns((*original)->ColumnNames());
+  ASSERT_TRUE(renamed.ok()) << renamed.status();
+  EXPECT_TRUE((*renamed)->Equals(**original));
+  EXPECT_EQ((*encoded)->num_rows(), 5);
+}
+
 TEST_F(SharedBuildsTest, KeepsReaderKeyRestrictionsAlongsideLikeAndNotLike) {
   const auto schema =
       arrow::schema({arrow::field("k", arrow::int64()), arrow::field("tag", arrow::binary())});
