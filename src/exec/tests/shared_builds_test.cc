@@ -1218,15 +1218,17 @@ TEST_F(SharedBuildsTest, EncodesLookupStringsAcrossPartsAndRestoresGroupedValues
 // This test checks the ids. It stays green if FinishDelta comes back.
 TEST(EncodeLookupKeyTest, RepeatedBatchDoesNotReadPastOffsetBuffer) {
   constexpr int64_t kDistinct = 32;
-  std::vector<std::optional<std::string>> values;
-  values.reserve(static_cast<std::size_t>(kDistinct));
+  std::vector<std::string> labels;
+  labels.reserve(static_cast<std::size_t>(kDistinct));
   for (int64_t i = 0; i < kDistinct; ++i) {
-    values.push_back(std::format("{:05}", i));
+    labels.emplace_back(std::format("{:05}", i));
   }
+  std::vector<std::optional<std::string>> column(labels.begin(), labels.end());
   const auto schema = arrow::schema({arrow::field("label", arrow::binary())});
-  const auto first = arrow::RecordBatch::Make(schema, kDistinct, {testing::Strings(values)});
-  const auto second = arrow::RecordBatch::Make(
-      schema, 3, {testing::Strings({values.front(), values.back(), std::nullopt})});
+  const auto first = arrow::RecordBatch::Make(schema, kDistinct, {testing::Strings(column)});
+  const std::vector<std::optional<std::string>> repeated{labels.front(), labels.back(),
+                                                         std::nullopt};
+  const auto second = arrow::RecordBatch::Make(schema, 3, {testing::Strings(repeated)});
   auto dictionary = std::make_shared<GroupKeyDictionary>();
   EncodeLookupKey encode(
       std::make_unique<testing::ScriptedSource>(
@@ -1245,8 +1247,8 @@ TEST(EncodeLookupKeyTest, RepeatedBatchDoesNotReadPastOffsetBuffer) {
   ASSERT_NE(dictionary->values, nullptr);
   const auto& dict = static_cast<const arrow::BinaryArray&>(*dictionary->values);
   ASSERT_EQ(dict.length(), kDistinct);
-  EXPECT_EQ(dict.GetString(0), *values.front());
-  EXPECT_EQ(dict.GetString(kDistinct - 1), *values.back());
+  EXPECT_EQ(dict.GetString(0), labels.front());
+  EXPECT_EQ(dict.GetString(kDistinct - 1), labels.back());
   const auto& first_ids = static_cast<const arrow::Int32Array&>(*encoded_first->data->column(0));
   EXPECT_EQ(first_ids.Value(0), 0);
   EXPECT_EQ(first_ids.Value(kDistinct - 1), static_cast<int32_t>(kDistinct - 1));
