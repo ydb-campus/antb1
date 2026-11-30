@@ -166,6 +166,129 @@ TEST(SharedSubPlansTest, CostsARepeatedIntersectionAgainstItsFullInput) {
   }
 }
 
+TEST(SharedSubPlansTest, BoundsUniqueJoinSharingByTheOverlapOfBigIntKeys) {
+  constexpr auto kLowest = std::numeric_limits<int64_t>::min();
+  constexpr auto kHighest = std::numeric_limits<int64_t>::max();
+  constexpr int64_t kFactRows = 20'000'000;
+  constexpr int64_t kLookupRows = 60'000;
+  enum class Shape { kBothScans, kFactOnly, kLookupOnly, kTwoJoinKeys };
+  struct Case {
+    int64_t probe_min = kLowest;
+    int64_t probe_max = kLowest + 1;
+    int64_t lookup_min = kLowest;
+    int64_t lookup_max = kLowest + kLookupRows - 1;
+    int64_t nulls = 0;
+    bool stats = true;
+    bool lookup_stats = true;
+    bool narrow_probe = false;
+    bool narrow_lookup = false;
+    bool reverse_build = false;
+    Shape shape = Shape::kBothScans;
+    bool accepts = true;
+  };
+  for (const auto& test :
+       {Case{.nulls = 10}, Case{.reverse_build = true},
+        Case{.probe_min = kHighest - 1,
+             .probe_max = kHighest,
+             .lookup_min = kHighest - kLookupRows + 1,
+             .lookup_max = kHighest},
+        Case{.probe_min = kHighest - 1, .probe_max = kHighest},
+        Case{.stats = false, .accepts = false}, Case{.lookup_stats = false, .accepts = false},
+        Case{.nulls = kFactRows, .accepts = false},
+        Case{.probe_min = 0,
+             .probe_max = 1,
+             .lookup_min = 0,
+             .lookup_max = kLookupRows - 1,
+             .narrow_lookup = true,
+             .accepts = false},
+        Case{.probe_min = 0,
+             .probe_max = 1,
+             .lookup_min = 0,
+             .lookup_max = kLookupRows - 1,
+             .narrow_probe = true,
+             .accepts = false},
+        Case{.probe_min = 0,
+             .probe_max = 1,
+             .lookup_min = 0,
+             .lookup_max = kLookupRows - 1,
+             .narrow_probe = true,
+             .narrow_lookup = true,
+             .accepts = false},
+        Case{.shape = Shape::kFactOnly, .accepts = false},
+        Case{.shape = Shape::kLookupOnly, .accepts = false},
+        Case{.shape = Shape::kTwoJoinKeys, .accepts = false},
+        Case{.probe_min = kLowest, .probe_max = kHighest, .accepts = false}}) {
+    SCOPED_TRACE(std::format("{}..{} x {}..{} stats={}/{} narrow={}/{} left={} shape={}",
+                             test.probe_min, test.probe_max, test.lookup_min, test.lookup_max,
+                             test.stats, test.lookup_stats, test.narrow_probe, test.narrow_lookup,
+                             test.reverse_build, std::to_underlying(test.shape)));
+    auto fact = std::make_shared<testing::FakeTable>(
+        arrow::schema({arrow::field("site", arrow::int64()),
+                       arrow::field("code", test.narrow_probe ? arrow::int32() : arrow::int64()),
+                       arrow::field("extra", arrow::int64())}),
+        kFactRows);
+    auto lookup = std::make_shared<testing::FakeTable>(
+        arrow::schema({arrow::field("code", test.narrow_lookup ? arrow::int32() : arrow::int64()),
+                       arrow::field("sector", arrow::int64()),
+                       arrow::field("extra", arrow::int64())}),
+        kLookupRows);
+    fact->WithStats(0, 0, {.min = 0, .max = 199, .rows = kFactRows});
+    fact->WithStats(0, 2, {.min = 0, .max = kLookupRows - 1, .rows = kFactRows});
+    if (test.stats) {
+      fact->WithStats(0, 1,
+                      {.min = test.probe_min,
+                       .max = test.probe_max,
+                       .null_count = test.nulls,
+                       .rows = kFactRows});
+    }
+    if (test.lookup_stats) {
+      lookup->WithStats(0, 0,
+                        {.min = test.lookup_min, .max = test.lookup_max, .rows = kLookupRows});
+    }
+    lookup->WithStats(0, 1, {.min = 0, .max = kLookupRows - 1, .rows = kLookupRows});
+    lookup->WithStats(0, 2, {.min = 0, .max = kLookupRows - 1, .rows = kLookupRows});
+    Catalog catalog;
+    ASSERT_TRUE(catalog.Register("f", fact).ok());
+    ASSERT_TRUE(catalog.Register("d", lookup).ok());
+    const std::string_view first_key = test.shape == Shape::kLookupOnly ? "d.extra" : "f.site";
+    const std::string_view second_key = test.shape == Shape::kFactOnly ? "f.extra" : "d.sector";
+    const std::string_view join_extra =
+        test.shape == Shape::kTwoJoinKeys ? " AND f.extra=d.extra" : "";
+    auto bound =
+        BindSql(std::format("WITH g AS (SELECT {0} AS k, {1} AS j, SUM(f.site+d.sector) AS n "
+                            "FROM f JOIN d ON f.code=d.code{2} GROUP BY {0},{1}) "
+                            "SELECT a.k,a.j,a.n,b.n FROM g a JOIN g b "
+                            "ON a.k=b.k AND a.j=b.j ORDER BY a.k,a.j",
+                            first_key, second_key, join_extra),
+                catalog);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    auto plan = Optimized(*bound);
+    // Exercise this bound independently of the row estimate for each test's join.
+    const auto fix_join_estimates = [&](const auto& self,
+                                        const LogicalNodePtr& node) -> LogicalNodePtr {
+      if (const auto* join = std::get_if<JoinNode>(node.get());
+          join && std::holds_alternative<ScanNode>(*join->left) &&
+          std::holds_alternative<ScanNode>(*join->right)) {
+        auto rated = *join;
+        rated.estimate = kFactRows;
+        if (test.reverse_build) {
+          rated.build = rated.build == BuildSide::kRight ? BuildSide::kLeft : BuildSide::kRight;
+        }
+        return std::make_shared<const LogicalNode>(std::move(rated));
+      }
+      auto inputs = InputsOf(*node);
+      for (auto& input : inputs) {
+        input = self(self, input);
+      }
+      return inputs.empty() ? node : WithInputs(*node, std::move(inputs));
+    };
+    plan.root = fix_join_estimates(fix_join_estimates, plan.root);
+    EXPECT_EQ(std::ranges::any_of(MaterializableSubPlans(plan),
+                                  &SharedSubPlan::require_unique_join_build),
+              test.accepts);
+  }
+}
+
 std::string BandCount(std::string_view predicate, std::string_view key = "p.band",
                       std::string_view aggregate = "COUNT(*)",
                       std::string_view from = "packets p") {

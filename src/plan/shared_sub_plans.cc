@@ -731,7 +731,57 @@ FilteredScan CheckFilteredGroups(const LogicalNode& node, const GroupSizeLimit& 
   return {};
 }
 
-bool FitsSharedResult(const AggregateSize& size, int64_t columns, int& remaining) {
+// An inner equijoin can only emit build rows in the probe's key range. If the build key is
+// unique, the overlap bounds the domain of any grouping column from the build scan.
+bool FitsWithUniqueBuild(const LogicalNode& input, std::span<const ScanKeyDomain> sources,
+                         int64_t limit) {
+  const LogicalNode* node = &input;
+  while (const auto* compute = std::get_if<ComputeNode>(node)) {
+    node = compute->input.get();
+  }
+  const auto* join = std::get_if<JoinNode>(node);
+  if (join == nullptr || join->kind != JoinKind::kInner || join->keys.size() != 1 ||
+      !join->residual.empty() || join->keys.front().null_equal ||
+      join->keys.front().left.type != LogicalType::kBigInt || sources.size() != 2) {
+    return false;
+  }
+  const auto* probe = std::get_if<ScanNode>(join->left.get());
+  const auto* build = std::get_if<ScanNode>(join->right.get());
+  if (probe == nullptr || build == nullptr) {
+    return false;
+  }
+  const BoundColumn* probe_key = &join->keys.front().left;
+  const BoundColumn* build_key = &join->keys.front().right;
+  if (join->build == BuildSide::kLeft) {
+    std::swap(probe, build);
+    std::swap(probe_key, build_key);
+  }
+  const std::size_t probe_index = sources.front().scan == probe ? 0 : 1;
+  const auto& probe_source = sources[probe_index];
+  if (probe_source.scan != probe || sources[1 - probe_index].scan != build ||
+      !probe_source.max_values.has_value()) {
+    return false;
+  }
+  const auto range = [](const ScanNode& scan, const BoundColumn& key) -> ColumnRange {
+    return ColumnRangeOf(*scan.table, scan.fields[Narrow<std::size_t>(key.index)]);
+  };
+  const auto probe_range = range(*probe, *probe_key);
+  const auto build_range = range(*build, *build_key);
+  // ColumnRangeOf either supplies paired extrema or has no non-NULL range.
+  if (!probe_range.min || !build_range.min) {
+    return false;
+  }
+  const Int128 low = std::max(*probe_range.min, *build_range.min);
+  constexpr int64_t kLargestKey = std::numeric_limits<int64_t>::max();
+  const Int128 high =
+      std::min(probe_range.max.value_or(kLargestKey), build_range.max.value_or(kLargestKey));
+  // Both bounds are BIGINT, so the inclusive span fits in Int128.
+  const Int128 overlap = std::max(Int128{0}, high - low + 1);
+  return overlap <= limit / std::max<int64_t>(*probe_source.max_values, 1);
+}
+
+bool FitsSharedResult(const AggregateSize& size, int64_t columns, int& remaining,
+                      bool* require_unique_build) {
   if (size.grouped == nullptr) {
     return size.fixed_row_bytes <= kMaxSharedResultBytes;
   }
@@ -758,11 +808,18 @@ bool FitsSharedResult(const AggregateSize& size, int64_t columns, int& remaining
   // batch rounds each column's bitmap up to whole bytes: one byte per row and column
   // covers even a one-row batch, independently of which output columns turn out nullable.
   const int64_t refined_limit = kMaxSharedResultBytes / (size.fixed_row_bytes + columns);
-  return CheckFilteredGroups(*group.input, {.keys = keys,
-                                            .sources = sources,
-                                            .max_groups = refined_limit,
-                                            .remaining = remaining})
-      .fits;
+  if (CheckFilteredGroups(
+          *group.input,
+          {.keys = keys, .sources = sources, .max_groups = refined_limit, .remaining = remaining})
+          .fits) {
+    return true;
+  }
+  if (require_unique_build != nullptr &&
+      FitsWithUniqueBuild(*group.input, sources, refined_limit)) {
+    *require_unique_build = true;
+    return true;
+  }
+  return false;
 }
 
 // The group of `members`, or none when their outputs do not nest -- when no member's output columns
@@ -986,7 +1043,9 @@ LogicalNodePtr SharedConsumerFilters::GroupKeyProducer(
   return widest;
 }
 
-bool WorthSharing(const SharedSubPlan& group, int& remaining) {
+namespace {
+
+bool WorthSharingResult(const SharedSubPlan& group, int& remaining, bool* require_unique_build) {
   if (group.members.size() < 2 || group.widest >= group.members.size() ||
       group.columns.size() != group.members.size()) {
     return false;
@@ -994,7 +1053,14 @@ bool WorthSharing(const SharedSubPlan& group, int& remaining) {
   const LogicalNodePtr& widest = group.members[group.widest];
   const auto size = SharedAggregateSize(widest);
   return size.has_value() && InputRows(*widest).value_or(0) >= kMinSharedRows &&
-         FitsSharedResult(*size, std::ssize(group.columns[group.widest]), remaining);
+         FitsSharedResult(*size, std::ssize(group.columns[group.widest]), remaining,
+                          require_unique_build);
+}
+
+}  // namespace
+
+bool WorthSharing(const SharedSubPlan& group, int& remaining) {
+  return WorthSharingResult(group, remaining, nullptr);
 }
 
 bool WorthSharing(const SharedSubPlan& group) {
@@ -1837,7 +1903,11 @@ std::vector<SharedSubPlan> FindSharedSubPlans(
           group->joined_input = !joined_inputs.empty() && WorthSharingJoin(*group, joined_inputs);
         }
         if (group.has_value() &&
-            (!executable || WorthSharing(*group, remaining) ||
+            (!executable ||
+             WorthSharingResult(*group, remaining,
+                                mode == SharingMode::kSeparateStates
+                                    ? &group->require_unique_join_build
+                                    : nullptr) ||
              WorthSharingCompound(*group->members[group->widest]) || group->joined_input)) {
           if (executable) {
             for (const LogicalNodePtr& member : group->members) {

@@ -109,6 +109,7 @@ class GroupTable {
   // copied.
   arrow::Status Consume(const arrow::RecordBatch& rows,
                         std::vector<std::uint32_t>* group_ids = nullptr);
+  arrow::Status ConsumeRouted(const arrow::RecordBatch& rows, const RoutedSums& routing);
   // Updates a batch-program table from the selected rows of the original payload arrays.
   arrow::Status ConsumeSelected(const arrow::RecordBatch& rows,
                                 const arrow::BooleanArray* selection);
@@ -231,7 +232,8 @@ class GroupTable {
   arrow::Status MergeProjectedGroups(const GroupTable& source,
                                      const arrow::compute::ExecBatch& keys,
                                      std::span<const std::uint32_t> from);
-  arrow::Status ConsumeRows(const arrow::RecordBatch& rows, std::vector<std::uint32_t>* group_ids);
+  arrow::Status ConsumeRows(const arrow::RecordBatch& rows, std::vector<std::uint32_t>* group_ids,
+                            const RoutedSums* routing = nullptr);
   // Key and source rows may differ when selected DOUBLE key values were compacted. Aggregate
   // arguments and first-seen key spellings always refer to the original record batch.
   arrow::Status ConsumeProgram(const arrow::RecordBatch& rows,

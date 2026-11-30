@@ -1,10 +1,12 @@
 #include "antb1/exec/grouped_aggregate_state.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -1254,6 +1256,57 @@ class GroupedCountDistinct final : public GroupedAggregateState {
 };
 
 }  // namespace
+
+arrow::Status ConsumeRoutedSums(const RoutedSums& routing, const arrow::RecordBatch& rows,
+                                GroupIds ids,
+                                std::span<const std::unique_ptr<GroupedAggregateState>> states) {
+  const auto& selector_column = *rows.column(routing.selector);
+  if (selector_column.type_id() != arrow::Type::BINARY) {
+    return arrow::Status::Invalid("conditional SUM selector must be a BINARY array");
+  }
+  const auto& selector = static_cast<const arrow::BinaryArray&>(selector_column);
+  const auto* values = rows.column(routing.value).get();
+  // Keep bounded scratch on the stack and keep input order within every state update.
+  constexpr std::size_t kChunkRows = 256;
+  struct Selection {
+    std::array<std::uint32_t, kChunkRows> rows;
+    std::array<std::uint32_t, kChunkRows> groups;
+  };
+  std::array<Selection, RoutedSums::kMaxBuckets> selected;
+  std::array<BatchAggregateState*, RoutedSums::kMaxBuckets> sums;
+  for (std::size_t i = 0; i < routing.buckets.size(); ++i) {
+    sums[i] = dynamic_cast<BatchAggregateState*>(states[routing.buckets[i].second].get());
+    ANTB1_CHECK(sums[i] != nullptr);
+  }
+  for (std::size_t begin = 0; begin < ids.size(); begin += kChunkRows) {
+    std::array<std::size_t, RoutedSums::kMaxBuckets> counts{};
+    const std::size_t end = std::min(begin + kChunkRows, ids.size());
+    for (std::size_t row = begin; row < end; ++row) {
+      const auto index = Narrow<std::int64_t>(row);
+      if (selector.IsNull(index)) {
+        continue;
+      }
+      const auto value = selector.GetView(index);
+      const auto match = std::ranges::lower_bound(routing.buckets, value, std::less<>{},
+                                                  &RoutedSums::Bucket::first);
+      if (match == routing.buckets.end() || match->first != value) {
+        continue;
+      }
+      const auto bucket = Narrow<std::size_t>(match - routing.buckets.begin());
+      const std::size_t slot = counts[bucket]++;
+      selected[bucket].rows[slot] = Narrow<std::uint32_t>(row);
+      selected[bucket].groups[slot] = ids[row];
+    }
+    for (std::size_t i = 0; i < routing.buckets.size(); ++i) {
+      if (counts[i] != 0) {
+        ARROW_RETURN_NOT_OK(
+            sums[i]->ConsumeSelected(values, std::span(selected[i].rows).first(counts[i]),
+                                     std::span(selected[i].groups).first(counts[i])));
+      }
+    }
+  }
+  return arrow::Status::OK();
+}
 
 arrow::Result<GroupedAggregateProgram> GroupedAggregateProgram::Make(
     std::span<const plan::AggregateCall> calls,

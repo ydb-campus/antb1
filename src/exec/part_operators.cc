@@ -553,10 +553,12 @@ class GroupScanWindow {
 arrow::Result<PartGrouper> PartGrouper::Make(const std::vector<plan::BoundColumn>& keys,
                                              const std::vector<plan::AggregateCall>& aggregates,
                                              int input_width, const ExecContext& part_ctx,
-                                             LocalGroupLayout layout) {
+                                             LocalGroupLayout layout,
+                                             const RoutedSums* routed_sums) {
   PartGrouper grouper;
   grouper.layout_ = layout;
   grouper.pool_ = part_ctx.pool;
+  grouper.routed_sums_ = routed_sums;
   if (layout != LocalGroupLayout::kAdaptive) {
     ARROW_ASSIGN_OR_RAISE(
         grouper.groups_, KeyTableNoBadAlloc([&] -> arrow::Result<std::shared_ptr<PartGroups>> {
@@ -635,7 +637,8 @@ arrow::Status PartGrouper::Add(const arrow::RecordBatch& rows, ProfileNode* prof
   }
   {
     const ProfileTimer local(profile, "local_path");
-    ARROW_RETURN_NOT_OK(table.Consume(rows));
+    ARROW_RETURN_NOT_OK(routed_sums_ == nullptr ? table.Consume(rows)
+                                                : table.ConsumeRouted(rows, *routed_sums_));
   }
   groups_->local_rows += rows.num_rows();
   // A part that reduces less than 4 to 1 would insert most of its groups twice (its table, then the
@@ -752,13 +755,18 @@ arrow::Status PartGroupAggregateOperator::Open(ExecContext& ctx) {
   threads_ = ctx.executor == nullptr ? 1 : static_cast<std::size_t>(std::max(ctx.threads, 1));
   merged_ = false;
   opened_ = true;
+  if (routed_sums_ && profile() != nullptr) {
+    profile()->Max("routed_sums", MetricUnit::kCount,
+                   Narrow<int64_t>(routed_sums_->buckets.size()));
+  }
   auto task = [pipeline = pipeline_, part_ctx = PartContext(ctx), keys = keys_,
                aggregates = aggregates_, width = input_width_, profile = profile(),
-               layout = layout_, routing_key = routing_key_, predicates = domain_predicates_](
+               layout = layout_, routing_key = routing_key_, routed_sums = routed_sums_,
+               predicates = domain_predicates_](
                   int64_t part, const std::atomic<bool>& stop) -> arrow::Result<PartTable> {
     const ProfileTimer part_time(profile, "part_time");
-    ARROW_ASSIGN_OR_RAISE(PartGrouper grouper,
-                          PartGrouper::Make(keys, aggregates, width, part_ctx, layout));
+    ARROW_ASSIGN_OR_RAISE(PartGrouper grouper, PartGrouper::Make(keys, aggregates, width, part_ctx,
+                                                                 layout, routed_sums.get()));
     if (routing_key) {
       grouper.SetRoutingKey(routing_key);
     }
@@ -861,7 +869,8 @@ arrow::Status PartGroupAggregateOperator::Merge() {
           if (p < groups->rows.size()) {  // the part's other rows, after its first batch's groups
             const ProfileTimer merging(profile(), "routed_path");
             for (const auto& rows : groups->rows[p]) {
-              ARROW_RETURN_NOT_OK(tables_[lane]->Consume(*rows));
+              ARROW_RETURN_NOT_OK(routed_sums_ ? tables_[lane]->ConsumeRouted(*rows, *routed_sums_)
+                                               : tables_[lane]->Consume(*rows));
             }
           }
           return arrow::Status::OK();

@@ -5,6 +5,8 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include <arrow/result.h>
@@ -19,6 +21,19 @@ namespace antb1::exec {
 
 class BatchAggregateState;
 class MemoryReservation;
+
+// Mutually exclusive SUM(CASE ...) calls share one selector and one value column.
+struct RoutedSums {
+  using Bucket = std::pair<std::string, std::size_t>;
+  static constexpr std::size_t kMaxBuckets = 8;
+  int selector = -1;
+  int value = -1;
+  std::vector<Bucket> buckets;  // sorted literal and state index
+};
+
+arrow::Status ConsumeRoutedSums(const RoutedSums& routing, const arrow::RecordBatch& rows,
+                                std::span<const std::uint32_t> ids,
+                                std::span<const std::unique_ptr<GroupedAggregateState>> states);
 
 // The ordered state updates of an ordinary fixed-key aggregation. The states are owned and
 // resized by GroupTable and finalized by their usual Finalize and CheckFinalize methods.

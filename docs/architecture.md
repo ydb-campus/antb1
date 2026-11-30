@@ -510,6 +510,14 @@ If the shared attempt fails or returns an empty joined result, the executor can 
 independent aggregates with deferred lookup and a fresh scan context. Only the winning attempt
 contributes files to final validation.
 
+**Sizing a shared aggregate over a unique join build.** If the grouping domains alone
+exceed the shared-result cap, a single BIGINT inner equijoin can still qualify. For a
+grouping key from each of its two scans, intersect the join-key ranges and use the overlap
+to bound the build-side grouping domain, conditional on a unique build key. Multiply it by
+the probe-side grouping domain, including NULL where possible. The producer checks build
+uniqueness before opening its probe, then uses that same build. The shared-result cap still
+applies, and a declined build retries the independent readers.
+
 **Sharing a joined input across UNION ALL branches.** A top-N can share a repeated inner
 equijoin without residual predicates feeding independent aggregates. It drains every branch,
 and its sort keys must distinguish the groups within each sharing branch. Grouping keys cannot
@@ -576,6 +584,20 @@ and the files to validate.
 | `RowCountOperator` | `RowCount` | one BIGINT row from the table's exact row count |
 | `UnionAllOperator` | `UnionAll` | the batches of each input in input order, on the consumer's thread (an input that is a part pipeline runs its own parts); an input is opened when the previous one is exhausted and closed before the next one opens, so one input's resources at a time and none of an input a `Limit` never reaches; each batch rebuilt in the union's schema (input 0's names, nullable fields) with its selection kept, no row copied; the first failing input in order decides the error ([ADR 0036](adr/0036-union-all.md)) |
 | `SetOperationOperator` | `SetOperation` | pure `UNION DISTINCT` hashes all columns and assigns each hash to a worker-owned index. Equal hashes compare full rows. Bounded windows compact the first occurrences in input order, and the indexes are released before the first output batch. Small inputs use one index. Mixed set operations use one `GroupTable` keyed on every column, the inputs read in full in written order, one open at a time as in `UnionAllOperator`; the rows of a starter (an input that can bring a row into the result: `plan::SetStarters`) insert their groups, every other input's only look theirs up (`KeyTable::Lookup`) and add none; per group and input a presence bit, or a count where the formula reads one (`plan::SetCounted`), charged to the budget; after the last input the formula gives each group its copies, in chunks: under a DISTINCT root each kept group once with its keys as first seen among the starters, selected over the table's chunks; under an ALL root each group repeated by its copies with its normalized keys, in batches of at most 64Ki rows; the first failing input in order decides the error ([ADR 0039](adr/0039-set-operations.md)) |
+
+A grouped part pipeline can route a family of conditional SUMs over the same value column.
+The physical planner recognizes distinct VARCHAR equality literals and single-arm CASE
+expressions with a NULL fallback, over integer or narrow DECIMAL values of unchanged type.
+The group table classifies each row once and updates its corresponding SUM with the original
+value array. Group creation, per-part state merges and finalization follow the ordinary path.
+
+A shared grouped producer that verifies a unique lookup build can also pre-aggregate that
+same family of sums. If the fact keys have bounded integer domains and their product is
+small relative to the scan, it sums the value by the fact grouping key and join key before
+probing the lookup. The lookup and conditional sums then run on exact subtotals. The
+lookup is prepared and checked for uniqueness before the pre-aggregate opens its input.
+DOUBLE lookup grouping keys retain the original plan so the first representation of each
+floating-point key is preserved.
 
 For a rollup over a part pipeline, wide decimal SUM and AVG can reuse the finest groups when
 all intermediate sums fit in 38 digits. The exact scan row count bounds the number of inputs

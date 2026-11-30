@@ -511,6 +511,11 @@ arrow::Result<Batch> BuildsFirstOperator::Next() {
   }
   if (!sink_opened_) {
     ARROW_RETURN_NOT_OK(PrepareBuilds(builds_, ctx_));
+    if (ctx_.require_unique_join_build && !std::ranges::all_of(builds_, [](const auto& build) {
+          return build->table() != nullptr && build->table()->unique();
+        })) {
+      return arrow::Status::Invalid("shared aggregate requires a unique join build");
+    }
     sink_opened_ = true;  // Close closes it even if its Open fails
     ARROW_RETURN_NOT_OK(sink_->Open(ctx_));
   }
@@ -1053,6 +1058,9 @@ arrow::Status HashJoinOperator::Start() {
   columns_ = build_->columns();
   if (table_ == nullptr || columns_ == nullptr) {
     return arrow::Status::Invalid("a hash join probe before its build is prepared");
+  }
+  if (prepares_ && ctx_.require_unique_join_build && !table_->unique()) {
+    return arrow::Status::Invalid("shared aggregate requires a unique join build");
   }
   if (EmptiesJoin(kind_, *table_)) {
     End();  // no row can come out: the input is never opened

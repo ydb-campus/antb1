@@ -15,6 +15,7 @@
 #include <arrow/status.h>
 #include <arrow/type_fwd.h>
 
+#include "antb1/common/check.h"
 #include "antb1/exec/filter.h"
 #include "antb1/exec/operator.h"
 #include "antb1/exec/sort.h"
@@ -191,7 +192,8 @@ class PartGrouper {
   static arrow::Result<PartGrouper> Make(const std::vector<plan::BoundColumn>& keys,
                                          const std::vector<plan::AggregateCall>& aggregates,
                                          int input_width, const ExecContext& part_ctx,
-                                         LocalGroupLayout layout = LocalGroupLayout::kAdaptive);
+                                         LocalGroupLayout layout = LocalGroupLayout::kAdaptive,
+                                         const RoutedSums* routed_sums = nullptr);
   void SetRoutingKey(std::optional<std::size_t> key) { groups_->table->set_routing_key(key); }
   arrow::Status Add(const Batch& batch, ProfileNode* profile);
   // Adds a batch's rows (without a selection).
@@ -206,6 +208,7 @@ class PartGrouper {
   std::unique_ptr<CardinalityLocalGroups> cardinality_;
   LocalGroupLayout layout_ = LocalGroupLayout::kAdaptive;
   arrow::MemoryPool* pool_ = nullptr;
+  const RoutedSums* routed_sums_ = nullptr;
   int64_t decide_after_ = 0;
   bool decided_ = true;
   bool route_ = false;
@@ -237,6 +240,10 @@ class PartGroupAggregateOperator final : public PartSink {
     domain_predicates_ = std::move(predicates);
     domain_counters_ = counters;
   }
+  void RouteConditionalSums(RoutedSums routing) {
+    ANTB1_CHECK(requested_layout_ == LocalGroupLayout::kAdaptive);
+    routed_sums_ = std::make_shared<const RoutedSums>(std::move(routing));
+  }
 
   [[nodiscard]] const std::shared_ptr<arrow::Schema>& output_schema() const override {
     return schema_;
@@ -267,6 +274,7 @@ class PartGroupAggregateOperator final : public PartSink {
   std::shared_ptr<arrow::Schema> schema_;
   std::optional<PartitionTopN> top_n_;
   LocalGroupLayout requested_layout_;
+  std::shared_ptr<const RoutedSums> routed_sums_;
   std::vector<PredicateEvaluator> domain_predicates_;
   ProfileNode* domain_counters_ = nullptr;
   LocalGroupLayout layout_ = LocalGroupLayout::kAdaptive;
