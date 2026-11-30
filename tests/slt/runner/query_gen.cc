@@ -3644,8 +3644,11 @@ class Builder {
     }
     Symbol(")");
     // Replace a plain EXISTS draw to keep the other subquery families in their streams.
+    // Remainders can collapse many keys into one bucket. The oracle may join each
+    // distinct outer binding to all inner rows, even when the original key is unique.
     Rng computed_rng = item_rng;
     if (!membership && from_->bindings.size() == 1 && c.inner_key->kind == ValueKind::kInteger &&
+        SaturatingProduct(c.binding_bound, c.inner->rows) <= kMaxJoinRows &&
         !used_.Has(Feature::kNestedCorrelation) && !used_.Has(Feature::kMiddleEqualityExists) &&
         !used_.Has(Feature::kEnclosingMembershipProbe) &&
         allowed_.Contains({Feature::kComputedMembershipMark, Feature::kCorrelatedIn,
