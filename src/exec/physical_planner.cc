@@ -1289,7 +1289,8 @@ std::optional<Int128> ScanGroupDomain(const plan::ScanNode& scan, int field) {
     min = std::min(min.value_or(*stats->min), *stats->min);
     max = std::max(max.value_or(*stats->max), *stats->max);
   }
-  return (min ? *max - *min + 1 : Int128{0}) + (nullable ? 1 : 0);
+  const Int128 non_null = min && max ? *max - *min + 1 : Int128{0};
+  return non_null + (nullable ? 1 : 0);
 }
 
 // If all SUMs use the same exact value and the selector comes entirely from the
@@ -1326,7 +1327,7 @@ plan::LogicalNodePtr PreaggregateConditionalSums(const plan::LogicalNodePtr& nod
     return node;
   }
   // Cap the size of the extra hash table, even with a very large fact scan.
-  constexpr int64_t kMaxSubtotals = 1 << 20;
+  constexpr int64_t kMaxSubtotals = 1'048'576;
   constexpr int64_t kMinReduction = 16;
   const auto limit =
       std::min(kMaxSubtotals, fact->table->exact_row_count().value_or(0) / kMinReduction);
@@ -1386,6 +1387,9 @@ plan::LogicalNodePtr PreaggregateConditionalSums(const plan::LogicalNodePtr& nod
   final.input = std::make_shared<const plan::LogicalNode>(std::move(routed));
   final.keys[fact_key].id = grouped_key;
   for (auto& call : final.aggregates) {
+    if (!call.arg) {
+      return node;
+    }
     call.arg->type = sum_type;
   }
   return plan::ResolveSubtreePositions(std::make_shared<const plan::LogicalNode>(std::move(final)));

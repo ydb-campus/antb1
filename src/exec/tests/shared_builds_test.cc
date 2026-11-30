@@ -1797,12 +1797,14 @@ TEST_F(SharedBuildsTest, PreaggregatesExactConditionalSumsBeforeTheLookup) {
     std::vector<std::optional<int64_t>> cohorts;
     std::vector<std::optional<std::string>> kinds;
     for (int64_t row = 0; row < kDimensionRows; ++row) {
-      codes.emplace_back((duplicate && row == 4) ? 0 : (row == 4 ? 5 : row));
+      codes.emplace_back(row);
       cohorts.emplace_back(row < 4 ? 0 : row);
-      kinds.emplace_back(row < 2 ? "a" : (row == 2 ? "b" : "other"));
+      kinds.emplace_back(row < 2 ? "a" : "other");
     }
     // Leave code 4 unmatched. The duplicate case builds two rows for code 0.
+    codes[4] = duplicate ? 0 : 5;
     codes[5] = kDimensionRows;
+    kinds[2] = "b";
     kinds[3] = std::nullopt;
     const auto dimension_batch = arrow::RecordBatch::Make(
         dimension_schema, kDimensionRows,
