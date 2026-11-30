@@ -68,6 +68,7 @@ void KeyFilter::Add(std::span<const std::uint64_t> hashes) {
 
 void KeyFilter::PublishKeys(std::vector<Int128> keys, const Int128& min, const Int128& max) {
   key_range_ = KeyRange{.min = min, .max = max};
+  dense_range_.reset();
   if (keys.empty()) {
     return;  // the interval alone: above kMaxPublishedKeys the values were never collected
   }
@@ -81,6 +82,13 @@ void KeyFilter::PublishKeys(std::vector<Int128> keys, const Int128& min, const I
     return;
   }
   std::ranges::sort(keys);
+  const auto low = Int128ToInt64(min);
+  const auto high = Int128ToInt64(max);
+  if (low && high && keys.front() == min && keys.back() == max &&
+      std::ranges::adjacent_find(keys, [](Int128 a, Int128 b) { return a < b && a != b - 1; }) ==
+          keys.end()) {
+    dense_range_ = std::pair{*low, *high};
+  }
   key_values_ = std::move(keys);
 }
 

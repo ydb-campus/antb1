@@ -1,5 +1,6 @@
 #include "../aggregate_placement.h"
 
+#include <format>
 #include <numeric>
 #include <string>
 #include <string_view>
@@ -10,6 +11,7 @@
 #include "antb1/plan/catalog.h"
 #include "antb1/plan/explain.h"
 #include "antb1/plan/logical_plan.h"
+#include "antb1/plan/shared_sub_plans.h"
 
 #include "plan_test_util.h"
 
@@ -235,6 +237,169 @@ TEST(AggregatePlacementTest, TheGateAdmitsAReductionTheJoinKeeps) {
   EXPECT_EQ(Verdicts("SELECT wide.dk, SUM(facts.v) FROM facts, wide WHERE facts.few = wide.dk "
                      "GROUP BY wide.dk"),
             (std::vector<std::string>{"worth"}));
+}
+
+TEST(AggregatePlacementTest, PricesPartialGroupingAfterAFilteredLookup) {
+  constexpr int64_t kEvents = 100'000;
+  constexpr int64_t kCalendar = 1'000;
+  constexpr int64_t kActors = 100;
+  struct Case {
+    int64_t first_slot = 101;
+    int64_t last_slot = 150;
+    int64_t calendar_max = kCalendar;
+    int64_t calendar_nulls = 0;
+    int64_t last_bucket = 200;
+    bool known_slots = true;
+    bool known_calendar_keys = true;
+    bool known_buckets = true;
+    std::string_view select = "c.bucket = 10";
+    bool expect_partial = false;
+    bool expect_ordinary = false;
+  };
+  for (const auto& c :
+       {Case{.expect_partial = true}, Case{.last_slot = 1100}, Case{.first_slot = 0},
+        Case{.first_slot = 1, .last_slot = kCalendar}, Case{.known_slots = false},
+        Case{.known_calendar_keys = false}, Case{.calendar_max = 2000}, Case{.calendar_nulls = 1},
+        Case{.known_buckets = false}, Case{.last_bucket = 10, .expect_ordinary = true},
+        Case{.select = "c.bucket = 10 AND c.slot > 120"},
+        Case{.select = "c.bucket = 10 AND c.bucket IN (20, 21)"},
+        Case{.select = "c.bucket = 10 AND c.bucket IN (10, 11)", .expect_partial = true},
+        Case{.select = "c.slot = 105"}}) {
+    SCOPED_TRACE(std::format("fact [{},{}], lookup end {}, nulls {}, bucket end {}, filter {}",
+                             c.first_slot, c.last_slot, c.calendar_max, c.calendar_nulls,
+                             c.last_bucket, c.select));
+    Catalog catalog;
+    const auto events = std::make_shared<testing::FakeTable>(
+        arrow::schema({arrow::field("actor", arrow::int32()), arrow::field("slot", arrow::int32()),
+                       arrow::field("score", arrow::int32())}),
+        kEvents);
+    events->WithStats(0, 0, {.min = 1, .max = kActors, .rows = kEvents});
+    if (c.known_slots) {
+      events->WithStats(0, 1, {.min = c.first_slot, .max = c.last_slot, .rows = kEvents});
+    }
+    const auto calendar = std::make_shared<testing::FakeTable>(
+        arrow::schema(
+            {arrow::field("slot", arrow::int32()), arrow::field("bucket", arrow::int32())}),
+        kCalendar);
+    if (c.known_calendar_keys) {
+      calendar->WithStats(
+          0, 0,
+          {.min = 1, .max = c.calendar_max, .null_count = c.calendar_nulls, .rows = kCalendar});
+    }
+    if (c.known_buckets) {
+      calendar->WithStats(0, 1, {.min = 1, .max = c.last_bucket, .rows = kCalendar});
+    }
+    const auto actors =
+        std::make_shared<testing::FakeTable>(arrow::schema({arrow::field("actor", arrow::int32()),
+                                                            arrow::field("name", arrow::binary())}),
+                                             kActors);
+    actors->WithStats(0, 0, {.min = 1, .max = kActors, .rows = kActors});
+    ASSERT_TRUE(catalog.Register("events", events).ok());
+    ASSERT_TRUE(catalog.Register("calendar", calendar).ok());
+    ASSERT_TRUE(catalog.Register("actors", actors).ok());
+    const auto plan =
+        BindSql(std::format("SELECT a.name, c.bucket, SUM(e.score) FROM events e "
+                            "JOIN calendar c ON e.slot = c.slot JOIN actors a ON e.actor = a.actor "
+                            "WHERE {} GROUP BY a.name, c.bucket",
+                            c.select),
+                catalog);
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    const auto placements = AggregatePlacements(*plan);
+    ASSERT_EQ(placements.size(), 1U);
+    const auto& placement = placements.front();
+    EXPECT_EQ(placement.filtered_lookup, c.expect_partial);
+    if (c.expect_partial) {
+      EXPECT_EQ(placement.verdict, AggregatePlacement::Verdict::kWorth);
+      EXPECT_EQ(placement.rows_below, 10'000);
+      EXPECT_EQ(placement.groups, 100);
+    } else if (!c.expect_ordinary) {
+      EXPECT_NE(placement.verdict, AggregatePlacement::Verdict::kWorth);
+    }
+    const auto check_partial = [&](const LogicalPlan& bound) {
+      const auto optimized = Optimized(bound);
+      EXPECT_EQ(PositionMismatch(optimized), std::nullopt);
+      const std::string text = Explain(optimized);
+      const std::size_t group = text.find("GroupAggregate");
+      ASSERT_NE(group, std::string::npos);
+      EXPECT_EQ(text.find("GroupAggregate", group + 1) != std::string::npos,
+                c.expect_partial || c.expect_ordinary)
+          << text;
+      EXPECT_EQ(Explain(Optimized(optimized)), text);
+    };
+    check_partial(*plan);
+    if (c.select != "c.bucket = 10") {
+      continue;
+    }
+    const auto late = BindSql(
+        "SELECT name, bucket, total FROM ("
+        "SELECT a.name, c.bucket, SUM(e.score) AS total FROM events e "
+        "JOIN calendar c ON e.slot = c.slot JOIN actors a ON e.actor = a.actor "
+        "WHERE c.bucket IN (10, 11) GROUP BY a.name, c.bucket) g WHERE bucket = 10",
+        catalog);
+    ASSERT_TRUE(late.ok()) << late.status();
+    check_partial(*late);
+  }
+}
+
+TEST(AggregatePlacementTest, SharesExactPartialsBelowTheFinalDecimalRollup) {
+  constexpr int64_t kEvents = 30'000'000;
+  constexpr int64_t kActors = 300'000;
+  constexpr int64_t kCalendar = 1'000;
+  struct Case {
+    std::uint8_t precision;
+    int64_t actor_rows = kActors;
+    bool shares = true;
+  };
+  for (const auto c :
+       {Case{.precision = 8}, Case{.precision = 18}, Case{.precision = 0, .shares = false},
+        Case{.precision = 18, .actor_rows = 50'000'000'000, .shares = false}}) {
+    SCOPED_TRACE(std::format("precision {} with {} lookup rows", c.precision, c.actor_rows));
+    const auto score_type =
+        c.precision == 0 ? arrow::int64() : ToArrow(LogicalType::Decimal(c.precision, 0));
+    Catalog catalog;
+    const auto events = std::make_shared<testing::FakeTable>(
+        arrow::schema({arrow::field("actor", arrow::int32()), arrow::field("slot", arrow::int32()),
+                       arrow::field("score", score_type)}),
+        kEvents);
+    events->WithStats(0, 0, {.min = 1, .max = kActors, .rows = kEvents})
+        .WithStats(0, 1, {.min = 101, .max = 150, .rows = kEvents});
+    const auto calendar = std::make_shared<testing::FakeTable>(
+        arrow::schema(
+            {arrow::field("slot", arrow::int32()), arrow::field("bucket", arrow::int32())}),
+        kCalendar);
+    calendar->WithStats(0, 0, {.min = 1, .max = kCalendar, .rows = kCalendar})
+        .WithStats(0, 1, {.min = 1, .max = 200, .rows = kCalendar});
+    const auto actors =
+        std::make_shared<testing::FakeTable>(arrow::schema({arrow::field("actor", arrow::int32()),
+                                                            arrow::field("name", arrow::binary())}),
+                                             c.actor_rows);
+    actors->WithStats(0, 0, {.min = 1, .max = kActors, .rows = c.actor_rows});
+    ASSERT_TRUE(catalog.Register("events", events).ok());
+    ASSERT_TRUE(catalog.Register("calendar", calendar).ok());
+    ASSERT_TRUE(catalog.Register("actors", actors).ok());
+    const auto branch = [](int bucket) {
+      return std::format(
+          "SELECT a.name, SUM(e.score) AS total "
+          "FROM events e JOIN calendar c ON e.slot=c.slot JOIN actors a ON e.actor=a.actor "
+          "WHERE c.bucket={} GROUP BY a.name,c.bucket",
+          bucket);
+    };
+    const auto bound =
+        BindSql(std::format("SELECT x.name, x.total AS a, y.total AS b "
+                            "FROM ({}) x JOIN ({}) y ON x.name=y.name ORDER BY x.name LIMIT 2",
+                            branch(10), branch(11)),
+                catalog);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto optimized = Optimized(*bound);
+    const auto groups = MaterializableSubPlans(optimized);
+    const auto shared = std::ranges::find_if(
+        groups, [](const auto& group) { return group.combined_producer != nullptr; });
+    ASSERT_EQ(shared != groups.end(), c.shares) << Explain(optimized);
+    if (shared != groups.end()) {
+      EXPECT_EQ(shared->members.size(), 2U);
+      EXPECT_FALSE(shared->separate_partition_states);
+    }
+  }
 }
 
 // Each refusal the gate can decide, and what decides it.

@@ -1195,6 +1195,9 @@ arrow::Result<Batch> HashJoinOperator::Next() {
 }
 
 arrow::Result<std::optional<Batch>> HashJoinOperator::NextOutput() {
+  if (grouped_values_) {
+    return NextGroupedValues();
+  }
   switch (kind_) {
     case plan::JoinKind::kInner:
       return table_->unique() ? NextWindow() : NextPairs();
@@ -1351,7 +1354,10 @@ arrow::Status HashJoinOperator::Pull() {
       return arrow::Status::OK();
     }
   }
-  if (keep_ != Keep::kAll) {  // the rows' matches decide
+  // This consumer only needs one payload value and a selection. Skip the match array
+  // for a direct lookup that can produce them together.
+  grouped_values_ = CanProbeGroupedValues();
+  if (keep_ != Keep::kAll && !grouped_values_) {  // the rows' matches decide
     ARROW_RETURN_NOT_OK(FindMatches(in, keys_, matches_, memory_));
   }
   // Find gives unselected rows empty ranges. Duplicates of unprobed keys never reach this check.
@@ -1957,6 +1963,115 @@ arrow::Result<std::optional<Batch>> HashJoinOperator::CompactWindow(
   return ApplyResiduals(Batch{.data = Assemble(probe, build, matched), .selection = {}});
 }
 
+bool HashJoinOperator::CanProbeGroupedValues() const {
+  constexpr int64_t kMaxLookupRows = 1024;
+  const auto field = grouped_lookup_;
+  if (!field || kind_ != plan::JoinKind::kInner || !residual_.empty() || !table_->unique() ||
+      table_->layout() != JoinTable::Layout::kDirect || table_->num_rows() > kMaxLookupRows ||
+      probe_keys_.size() != 1 || table_->spec().keys().front().type != plan::LogicalType::kBigInt) {
+    return false;
+  }
+  const auto& spec = table_->spec();
+  const auto& schema = *spec.schema();
+  return *field >= 0 && *field < schema.num_fields() && spec.retains(*field) &&
+         schema.field(*field)->type()->id() == arrow::Type::INT64 &&
+         std::ranges::all_of(
+             columns_->arrays.column(*field),
+             [](const auto* array) { return array->null_count() == 0; });
+}
+
+arrow::Result<std::optional<Batch>> HashJoinOperator::NextGroupedValues() {
+  const auto range = NextRange(batch_size_);
+  if (!range) {
+    return std::nullopt;
+  }
+  const auto [begin, rows] = *range;
+  const auto selection = SelectionOf(begin, rows);
+  if (!selection) {
+    return std::nullopt;
+  }
+  ANTB1_CHECK(grouped_lookup_.has_value());
+  const auto field = *grouped_lookup_;
+  const auto key = batch_.data->column(probe_keys_.front())->Slice(begin, rows);
+  ARROW_ASSIGN_OR_RAISE(auto values,
+                        arrow::AllocateBuffer(rows * Narrow<int64_t>(sizeof(int64_t)), ctx_.pool));
+  ARROW_ASSIGN_OR_RAISE(auto mask, arrow::AllocateEmptyBitmap(rows, ctx_.pool));
+  int64_t matched = 0;
+  {
+    const ProfileTimer find(profile(), "grouped_lookup_find");
+    ARROW_ASSIGN_OR_RAISE(
+        matched, table_->FindGroupedValues(static_cast<const arrow::Int64Array&>(*key),
+                                           selection->get(), columns_->arrays.column(field),
+                                           values->mutable_data_as<int64_t>(), mask->mutable_data(),
+                                           ctx_.pool));
+  }
+  if (matched == 0) {
+    return std::nullopt;
+  }
+  if (profile() != nullptr) {
+    profile()->Add("one_pass_lookup_rows", MetricUnit::kCount, matched);
+  }
+  return AssembleGroupedValues(field, begin, rows, matched, std::move(values), std::move(mask));
+}
+
+arrow::Result<std::optional<Batch>> HashJoinOperator::GroupedWindow(
+    int field, int64_t begin, std::span<const JoinMatches> matches, int64_t matched) {
+  const auto& spec = table_->spec();
+  const auto& schema = *spec.schema();
+  if (field < 0 || field >= schema.num_fields() || !spec.retains(field) ||
+      schema.field(field)->type()->id() != arrow::Type::INT64) {
+    return std::nullopt;
+  }
+  const auto arrays = columns_->arrays.column(field);
+  if (!std::ranges::all_of(arrays, [](const auto* array) { return array->null_count() == 0; })) {
+    return std::nullopt;
+  }
+  const auto table_rows = table_->rows();
+  const auto rows = Narrow<int64_t>(matches.size());
+  ARROW_ASSIGN_OR_RAISE(auto value_buf,
+                        arrow::AllocateBuffer(rows * Narrow<int64_t>(sizeof(int64_t)), ctx_.pool));
+  ARROW_ASSIGN_OR_RAISE(auto mask, arrow::AllocateEmptyBitmap(rows, ctx_.pool));
+  auto* values = value_buf->mutable_data_as<int64_t>();
+  for (std::size_t i = 0; i < matches.size(); ++i) {
+    const auto& match = matches[i];
+    if (match.begin < match.end) {
+      const auto& ref = table_rows[match.begin];
+      values[i] = static_cast<const arrow::Int64Array&>(*arrays[ref.chunk]).Value(ref.row);
+      arrow::bit_util::SetBit(mask->mutable_data(), Narrow<int64_t>(i));
+    } else {
+      values[i] = 0;
+    }
+  }
+  return AssembleGroupedValues(field, begin, rows, matched, std::move(value_buf), std::move(mask));
+}
+
+arrow::Result<Batch> HashJoinOperator::AssembleGroupedValues(int field, int64_t begin, int64_t rows,
+                                                             int64_t matched,
+                                                             std::shared_ptr<arrow::Buffer> values,
+                                                             std::shared_ptr<arrow::Buffer> mask) {
+  const auto& schema = *table_->spec().schema();
+  // Keep the normal join schema. The planner proved that the aggregate reads only `field`
+  // from the build. Its other columns only need typed placeholders.
+  arrow::ArrayVector build;
+  build.reserve(Narrow<std::size_t>(schema.num_fields()));
+  for (int c = 0; c < schema.num_fields(); ++c) {
+    if (c == field) {
+      build.push_back(std::make_shared<arrow::Int64Array>(rows, std::move(values)));
+    } else {
+      ARROW_ASSIGN_OR_RAISE(auto unused,
+                            arrow::MakeArrayOfNull(schema.field(c)->type(), rows, ctx_.pool));
+      build.push_back(std::move(unused));
+    }
+  }
+  if (profile() != nullptr) {
+    profile()->Add("grouped_lookup_rows", MetricUnit::kCount, matched);
+  }
+  const auto probe = batch_.data->Slice(begin, rows);
+  return Batch{
+      .data = Assemble(probe->columns(), build, rows),
+      .selection = matched == rows ? nullptr : std::make_shared<arrow::BooleanArray>(rows, mask)};
+}
+
 arrow::Result<std::optional<Batch>> HashJoinOperator::NextWindow() {
   const std::optional<std::pair<int64_t, int64_t>> range = NextRange(batch_size_);
   if (!range.has_value()) {
@@ -1982,6 +2097,16 @@ arrow::Result<std::optional<Batch>> HashJoinOperator::NextWindow() {
     // The rows of the window that matched, beside the rows it holds: together they say how much of
     // the gather the join keeps, which is what sent this path's build gather to CompactWindow.
     profile()->Add("window_matched", MetricUnit::kCount, matched);
+  }
+  constexpr int64_t kMaxGroupedLookupRows = 1024;
+  if (const auto field = grouped_lookup_; field && kind_ == plan::JoinKind::kInner &&
+                                          residual_.empty() &&
+                                          table_->layout() == JoinTable::Layout::kDirect &&
+                                          table_->num_rows() <= kMaxGroupedLookupRows) {
+    ARROW_ASSIGN_OR_RAISE(auto fused, GroupedWindow(*field, begin, matches, matched));
+    if (fused) {
+      return fused;
+    }
   }
   const std::span<const JoinRowRef> table_rows = table_->rows();
   if (matched < rows) {

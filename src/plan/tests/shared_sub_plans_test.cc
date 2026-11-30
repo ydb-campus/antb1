@@ -38,6 +38,47 @@ LogicalPlan Planned(std::string_view sql) {
   return plan.ok() ? Optimized(*plan) : LogicalPlan{};
 }
 
+TEST(SharedSubPlansTest, TopNPartitionGuardNeedsProjectedComparableKeysAndAnExtraRow) {
+  const auto catalog = MakeCatalog();
+  struct Case {
+    std::string_view projection;
+    std::string_view order;
+    std::string_view limit;
+    std::vector<int> slots;
+  };
+  for (const auto& c :
+       {Case{.projection = "x.s,x.i16,x.dt",
+             .order = "x.i16,x.dt",
+             .limit = "LIMIT 2",
+             .slots = {1, 2}},
+        Case{.projection = "x.s,x.i16", .order = "x.s", .limit = "LIMIT 2", .slots = {0}},
+        Case{.projection = "x.i16", .order = "x.s", .limit = "LIMIT 2", .slots = {}},
+        Case{.projection = "x.i16,x.d", .order = "x.d", .limit = "LIMIT 2", .slots = {}},
+        Case{.projection = "x.i16", .order = "x.i16", .limit = "LIMIT 0", .slots = {}},
+        Case{.projection = "x.i16", .order = "x.i16", .limit = "LIMIT 2 OFFSET 1", .slots = {}},
+        Case{.projection = "x.i16",
+             .order = "x.i16",
+             .limit = "LIMIT 9223372036854775807",
+             .slots = {}},
+        Case{.projection = "x.i16", .order = "x.i16", .limit = "", .slots = {}}}) {
+    SCOPED_TRACE(c.limit);
+    const auto plan = BindSql(std::format("SELECT {} FROM t x JOIN t y ON x.i16=y.i16 "
+                                          "ORDER BY {} {}",
+                                          c.projection, c.order, c.limit),
+                              catalog);
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    const auto guard = SharedPartitionTopN(Optimized(*plan));
+    if (c.slots.empty()) {
+      EXPECT_FALSE(guard);
+    } else if (guard) {
+      EXPECT_EQ(guard->limit, 2);
+      EXPECT_EQ(guard->keys, c.slots);
+    } else {
+      ADD_FAILURE() << "expected a Top-N guard";
+    }
+  }
+}
+
 // Which node heads each group, with how many members and how many fields: "Join 2x3". The head is
 // what matters as much as the count -- two references to one table almost always repeat their
 // *scan*, so a test that only counted groups would pass while the node it cares about went

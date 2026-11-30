@@ -249,6 +249,8 @@ std::optional<int64_t> DistinctValues(const LogicalNode& node, std::span<const C
 // The same product and input-row cap, when the caller already has the individual estimates.
 std::optional<int64_t> GroupCountFromDomains(const LogicalNode& node,
                                              std::span<const std::optional<int64_t>> domains);
+std::optional<int64_t> GroupCountFromDomains(std::span<const std::optional<int64_t>> domains,
+                                             std::optional<int64_t> rows);
 
 struct ScanKeyDomain {
   const ScanNode* scan = nullptr;

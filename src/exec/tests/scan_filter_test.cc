@@ -1,6 +1,7 @@
 #include "antb1/exec/scan_filter.h"
 
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -19,6 +20,7 @@
 #include <gtest/gtest.h>
 
 #include "antb1/common/int128.h"
+#include "antb1/common/narrow.h"
 #include "antb1/exec/filter.h"
 #include "antb1/exec/key_filter.h"
 #include "antb1/exec/table_scan.h"
@@ -282,6 +284,40 @@ TEST_F(ScanFilterTest, TheConjunctionOfTwoKeepsWhatBothKeep) {
   EXPECT_TRUE((*keys)->Apply(0, values, -1, mask.data()).IsInvalid());
   EXPECT_TRUE(
       (*keys)->Apply(0, values, std::numeric_limits<int64_t>::max(), mask.data()).IsInvalid());
+}
+
+TEST_F(ScanFilterTest, DenseKeyRangeIntersectsAnUnalignedSelection) {
+  auto built = KeyFilter::Make(4, nullptr);
+  ASSERT_TRUE(built.ok()) << built.status();
+  ASSERT_NE(*built, nullptr);
+  (*built)->PublishKeys({3, 4, 4, 5}, 3, 5);
+  ASSERT_TRUE((*built)->dense_range());
+  auto dropped = std::make_shared<std::atomic<int64_t>>(0);
+  auto filter = MakeKeyScanFilter(*built, 0, dropped, /*use_dense_range=*/true);
+  ASSERT_TRUE(filter.ok()) << filter.status();
+  const auto array =
+      testing::Int64s({0, 2, 3, 4, 5, 6, std::nullopt, 5, 1, 3, 4, 5, 6, 0, 3, 4, 5});
+  const auto& ints = static_cast<const arrow::Int64Array&>(*array);
+  const auto sliced = array->Slice(1, 16);
+  constexpr int64_t kOffset = 3;
+  std::array<std::uint8_t, 3> selected{0xff, 0xff, 0xff};
+  arrow::bit_util::ClearBit(selected.data(), kOffset + 1);  // clear a matching row first
+  const plan::ScanValues values{.array = sliced, .strings = {}, .rows = sliced->length()};
+  ASSERT_TRUE((*filter)->Apply(0, values, kOffset, selected.data()).ok());
+  for (int64_t bit = 0; bit < 24; ++bit) {
+    const int64_t row = bit - kOffset;
+    const bool keep =
+        row < 0 || row >= sliced->length() ||
+        (row != 1 && sliced->IsValid(row) && ints.Value(row + 1) >= 3 && ints.Value(row + 1) <= 5);
+    EXPECT_EQ(arrow::bit_util::GetBit(selected.data(), Narrow<std::uint64_t>(bit)), keep) << bit;
+  }
+  EXPECT_EQ(dropped->load(), 6);
+
+  auto sparse = KeyFilter::Make(3, nullptr);
+  ASSERT_TRUE(sparse.ok()) << sparse.status();
+  ASSERT_NE(*sparse, nullptr);
+  (*sparse)->PublishKeys({3, 5, 5}, 3, 5);
+  EXPECT_FALSE((*sparse)->dense_range());
 }
 
 // Every pushed predicate kind, on every column type and NULL pattern, keeps exactly the rows the

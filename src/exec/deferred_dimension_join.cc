@@ -1,13 +1,16 @@
 #include "deferred_dimension_join.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <new>
 #include <optional>
+#include <span>
 #include <utility>
 #include <vector>
 
+#include <arrow/array.h>
 #include <arrow/record_batch.h>
 #include <arrow/status.h>
 #include <arrow/stl_allocator.h>
@@ -44,14 +47,16 @@ class VerifiedPlanOperator final : public Operator {
  public:
   VerifiedPlanOperator(Proof proof, plan::LogicalPlan fast, plan::LogicalPlan original,
                        DimensionPlanBuilder build, DimensionPlanBuilder build_fast,
-                       std::shared_ptr<arrow::Schema> schema, std::unique_ptr<Operator> first)
+                       std::shared_ptr<arrow::Schema> schema, std::unique_ptr<Operator> first,
+                       std::optional<plan::SharedPartitionOrder> order)
       : proof_(proof),
         fast_(std::move(fast)),
         original_(std::move(original)),
         build_(build),
         build_fast_(build_fast),
         schema_(std::move(schema)),
-        first_(std::move(first)) {}
+        first_(std::move(first)),
+        order_(std::move(order)) {}
 
   const std::shared_ptr<arrow::Schema>& output_schema() const override { return schema_; }
 
@@ -143,12 +148,30 @@ class VerifiedPlanOperator final : public Operator {
     next_ = 0;
   }
 
+  static bool HasAdjacentTie(const arrow::RecordBatch& rows, const arrow::RecordBatch* previous,
+                             std::span<const int> keys) {
+    for (int64_t i = 0; i < rows.num_rows(); ++i) {
+      const auto* prior = i == 0 ? previous : &rows;
+      if (prior == nullptr) {
+        continue;
+      }
+      const int64_t at = i == 0 ? prior->num_rows() - 1 : i - 1;
+      if (std::ranges::all_of(keys, [&](int key) {
+            return prior->column(key)->RangeEquals(at, at + 1, i, *rows.column(key));
+          })) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   // The planner admits a blocking sort. Keep its final batches until every expression and scan
   // has succeeded: a failure even in a later projected batch can then retry without mixing rows.
   arrow::Result<bool> Collect(Operator& fast, ExecContext& run) {
     ARROW_RETURN_NOT_OK(fast.Open(run));
     auto& output = output_.emplace(OutputAllocator(run.pool));
     int64_t retained_bytes = 0;
+    int64_t verified = 0;
     while (true) {
       ARROW_ASSIGN_OR_RAISE(auto batch, fast.Next());
       if (batch.end()) {
@@ -157,6 +180,19 @@ class VerifiedPlanOperator final : public Operator {
       ARROW_ASSIGN_OR_RAISE(auto rows, Materialize(batch, run.pool));
       if (rows->num_rows() == 0) {
         continue;
+      }
+      if (order_) {
+        const int64_t take = order_->limit - verified;
+        if (HasAdjacentTie(*rows, output.empty() ? nullptr : output.back().get(), order_->keys)) {
+          return false;
+        }
+        verified += rows->num_rows();
+        if (take <= 0) {
+          continue;  // the extra row has served as the boundary check
+        }
+        if (rows->num_rows() > take) {
+          rows = rows->Slice(0, take);
+        }
       }
       // The original group calls its outputs key0, key1, ...; the late scan names the table
       // fields. Preserve the operator schema, also for callers outside the SQL session.
@@ -232,6 +268,7 @@ class VerifiedPlanOperator final : public Operator {
   DimensionPlanBuilder build_fast_;
   std::shared_ptr<arrow::Schema> schema_;
   std::unique_ptr<Operator> first_;
+  std::optional<plan::SharedPartitionOrder> order_;
   std::unique_ptr<Operator> original_op_;
   std::optional<ExecContext> ctx_;
   bool finish_fallback_ = false;
@@ -241,9 +278,26 @@ class VerifiedPlanOperator final : public Operator {
   std::size_t next_ = 0;
 };
 
+// Both transformations can change the arrival order of tied rows. Compare one row
+// beyond the requested window before returning the candidate's original limit.
+bool RequestBoundaryRow(plan::LogicalPlan& fast, const plan::SharedPartitionOrder& order) {
+  const auto candidate_order = plan::SharedPartitionTopN(fast);
+  if (!candidate_order || candidate_order->limit != order.limit ||
+      candidate_order->keys != order.keys) {
+    return false;
+  }
+  auto project = std::get<plan::ProjectNode>(*fast.root);
+  auto limit = std::get<plan::LimitNode>(*project.input);
+  limit.limit = order.limit + 1;
+  project.input = std::make_shared<plan::LogicalNode>(std::move(limit));
+  fast.root = std::make_shared<plan::LogicalNode>(std::move(project));
+  return true;
+}
+
 arrow::Result<std::unique_ptr<Operator>> MakeVerifiedPlan(
     Proof proof, plan::LogicalPlan fast, plan::LogicalPlan original, ProfileNode* profile,
-    DimensionPlanBuilder build, DimensionPlanBuilder build_fast, bool joined_input = false) {
+    DimensionPlanBuilder build, DimensionPlanBuilder build_fast, bool joined_input = false,
+    std::optional<plan::SharedPartitionOrder> order = std::nullopt) {
   ARROW_ASSIGN_OR_RAISE(auto ordinary, build(original, nullptr));
   auto schema = ordinary->output_schema();
   ordinary.reset();
@@ -287,9 +341,9 @@ arrow::Result<std::unique_ptr<Operator>> MakeVerifiedPlan(
     profile->set_detail("original plan after planning fallback");
     return std::make_unique<ProfiledOperator>(std::move(fallback), profile);
   }
-  auto guarded =
-      std::make_unique<VerifiedPlanOperator>(proof, std::move(fast), std::move(original), build,
-                                             build_fast, std::move(schema), *std::move(first));
+  auto guarded = std::make_unique<VerifiedPlanOperator>(proof, std::move(fast), std::move(original),
+                                                        build, build_fast, std::move(schema),
+                                                        *std::move(first), std::move(order));
   if (profile == nullptr) {
     return guarded;
   }
@@ -302,17 +356,28 @@ arrow::Result<std::unique_ptr<Operator>> MakeVerifiedPlan(
 arrow::Result<std::unique_ptr<Operator>> MakeDeferredDimensionJoin(
     plan::LogicalPlan fast, plan::LogicalPlan original, ProfileNode* profile,
     DimensionPlanBuilder build, DimensionPlanBuilder build_fast) {
+  auto order = plan::FullyOrderedJoin(original) == nullptr ? plan::SharedPartitionTopN(original)
+                                                           : std::nullopt;
+  if (order && !RequestBoundaryRow(fast, *order)) {
+    return build(original, profile);
+  }
   return MakeVerifiedPlan(Proof::kUniqueDimension, std::move(fast), std::move(original), profile,
-                          build, build_fast);
+                          build, build_fast, /*joined_input=*/false, std::move(order));
 }
 
-arrow::Result<std::unique_ptr<Operator>> MakeGuardedSharedGroups(const plan::LogicalPlan& plan,
-                                                                 ProfileNode* profile,
-                                                                 DimensionPlanBuilder independent,
-                                                                 DimensionPlanBuilder combined,
-                                                                 bool joined_input) {
-  return MakeVerifiedPlan(Proof::kSharedGroups, plan, plan, profile, independent, combined,
-                          joined_input);
+arrow::Result<std::unique_ptr<Operator>> MakeGuardedSharedGroups(
+    const plan::LogicalPlan& plan, ProfileNode* profile, DimensionPlanBuilder independent,
+    DimensionPlanBuilder combined, bool joined_input, bool require_unique_order) {
+  auto fast = plan;
+  std::optional<plan::SharedPartitionOrder> order;
+  if (require_unique_order) {
+    order = plan::SharedPartitionTopN(plan);
+    if (!order || !RequestBoundaryRow(fast, *order)) {
+      return independent(plan, profile);
+    }
+  }
+  return MakeVerifiedPlan(Proof::kSharedGroups, std::move(fast), plan, profile, independent,
+                          combined, joined_input, std::move(order));
 }
 
 }  // namespace antb1::exec

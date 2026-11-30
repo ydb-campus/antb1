@@ -142,6 +142,22 @@ arrow::Result<Run> Execute(std::string_view sql, const std::shared_ptr<MemoryTab
   return ExecutePlan(plan);
 }
 
+TEST_F(AggregateFilterTest, UsesADenseLookupRangeOnlyWithASufficientlyWidePart) {
+  constexpr std::string_view kQuery = "SELECT COUNT(*) FROM f JOIN d ON f.k=d.dk WHERE d.flag=1";
+  auto facts = Facts();
+  const auto filtered = Execute(kQuery, facts, Dimension());
+  ASSERT_TRUE(filtered.ok()) << filtered.status();
+  EXPECT_EQ(testing::SingleInt64(*filtered->rows), 18);
+  EXPECT_EQ(filtered->dropped, 72);
+
+  facts = Facts();
+  facts->set_stats(false);
+  const auto control = Execute(kQuery, facts, Dimension());
+  ASSERT_TRUE(control.ok()) << control.status();
+  EXPECT_EQ(testing::SingleInt64(*control->rows), 18);
+  EXPECT_EQ(control->dropped, 0);
+}
+
 // The shape: a grouped aggregate joined to a filtered dimension on the key it groups by. Two of
 // the dimension's ten keys pass, so eight of the aggregate's ten groups are built and discarded --
 // unless the join's published keys reach the aggregate's own input first.

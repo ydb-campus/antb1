@@ -57,6 +57,7 @@ class TableScanOperator final : public Operator {
     std::shared_ptr<const KeyFilter> filter;
     int column = 0;  // a position in `fields`, of the probe's one key column
     bool part_has_no_key = false;
+    bool use_dense_range = false;
   };
 
   // `filter_only` (empty: none) marks, per field, a field read only so that a pushed predicate can

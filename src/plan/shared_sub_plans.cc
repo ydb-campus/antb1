@@ -1567,6 +1567,111 @@ bool CanSeparateStates(const GroupAggregateNode& group) {
          std::get_if<ScanNode>(lookup->input.get()) != nullptr;
 }
 
+// An exact partial can group the widened lookup in one set of states. Keep its grouping
+// narrow and the lookup path simple enough to continue using the existing pruning guard.
+bool CanCombineExactPartitions(const GroupAggregateNode& group) {
+  if (group.keys.size() != 2 || group.aggregates.empty() ||
+      !std::ranges::all_of(group.aggregates, [](const auto& call) {
+        return FixedBytes(call.type) > 0 && CanReadSharedJoin(call);
+      })) {
+    return false;
+  }
+  const auto* join = std::get_if<JoinNode>(group.input.get());
+  if (join == nullptr || join->kind != JoinKind::kInner || join->keys.size() != 1 ||
+      join->keys.front().null_equal || !join->residual.empty() ||
+      join->verify_dimension_business_field) {
+    return false;
+  }
+  const bool left_build = join->build == BuildSide::kLeft;
+  const auto* fact = std::get_if<ScanNode>((left_build ? join->right : join->left).get());
+  const auto* lookup = std::get_if<FilterNode>((left_build ? join->left : join->right).get());
+  return fact != nullptr && fact->table && lookup != nullptr &&
+         std::get_if<ScanNode>(lookup->input.get()) != nullptr &&
+         std::ranges::all_of(lookup->predicates, CanSkipPredicate);
+}
+
+// Bound the absolute value of a rollup's SUM, even before its final group is complete.
+// Grouped inputs only reduce the number of rows. Their sums still represent the original
+// rows, so count the unreduced cross product, including any duplicates from the lookups.
+std::optional<Int128> CrossProductRows(const LogicalNode& node) {
+  if (const auto* scan = std::get_if<ScanNode>(&node)) {
+    if (scan->table != nullptr) {
+      const auto rows = scan->table->exact_row_count();
+      if (rows && *rows >= 0) {
+        return *rows;
+      }
+    }
+    return std::nullopt;
+  }
+  if (const auto* join = std::get_if<JoinNode>(&node);
+      join != nullptr && (join->kind != JoinKind::kInner || !join->residual.empty())) {
+    return std::nullopt;
+  }
+  if (!std::holds_alternative<JoinNode>(node) && !std::holds_alternative<FilterNode>(node) &&
+      !std::holds_alternative<GroupAggregateNode>(node)) {
+    return std::nullopt;
+  }
+  Int128 rows = 1;
+  for (const auto& input : InputsOf(node)) {
+    const auto n = input == nullptr ? std::nullopt : CrossProductRows(*input);
+    if (!n || __builtin_mul_overflow(rows, *n, &rows)) {
+      return std::nullopt;
+    }
+  }
+  return rows;
+}
+
+Int128 DecimalMagnitude(int precision) {
+  Int128 magnitude = 1;
+  for (int digit = 0; digit < precision; ++digit) {
+    magnitude *= 10;
+  }
+  return magnitude - 1;
+}
+
+bool CanDiscoverBelowRollup(const GroupAggregateNode& group) {
+  if (std::ranges::any_of(group.keys,
+                          [](const auto& key) { return key.type == LogicalType::kDouble; })) {
+    return false;
+  }
+  if (std::ranges::all_of(group.aggregates, CanReadSharedJoin)) {
+    return true;
+  }
+  const auto* join = std::get_if<JoinNode>(group.input.get());
+  if (join == nullptr || join->kind != JoinKind::kInner || !join->residual.empty()) {
+    return false;
+  }
+  const auto rows = CrossProductRows(*group.input);
+  if (!rows) {
+    return false;
+  }
+  return std::ranges::all_of(group.aggregates, [&](const AggregateCall& call) {
+    if (CanReadSharedJoin(call)) {
+      return true;
+    }
+    if (call.kind != AggKind::kSum || !call.arg || call.type != LogicalType::kDecimal ||
+        call.type.width() <= 0 || call.type.width() > LogicalType::kMaxDecimalWidth) {
+      return false;
+    }
+    for (const auto& input : {join->left, join->right}) {
+      const auto* partial = std::get_if<GroupAggregateNode>(input.get());
+      if (partial == nullptr) {
+        continue;
+      }
+      const auto sum = std::ranges::find(partial->aggregates, call.arg->id, &AggregateCall::id);
+      if (sum == partial->aggregates.end() || sum->kind != AggKind::kSum || !sum->arg ||
+          sum->arg->type != LogicalType::kDecimal || CanFailOnGroup(*sum)) {
+        continue;
+      }
+      const int precision = sum->arg->type.width();
+      Int128 bound = 0;
+      return precision > 0 && !__builtin_mul_overflow(*rows, DecimalMagnitude(precision), &bound) &&
+             bound <= DecimalMagnitude(call.type.width());
+    }
+    return false;
+  });
+}
+
 // A row from the sorted result proves these inputs were actually used. A preserved outer
 // input, an empty global aggregate, or a sibling UNION ALL branch cannot prove that.
 bool NonemptyRequiresInputs(const LogicalNode& node) {
@@ -1697,7 +1802,8 @@ bool FitsOrderedOutput(const LogicalPlan& plan) {
 
 class FilteredGroups {
  public:
-  explicit FilteredGroups(const LogicalPlan* ordered_join) : ordered_join_(ordered_join) {}
+  FilteredGroups(const LogicalPlan* ordered_join, bool exact)
+      : ordered_join_(ordered_join), exact_(exact) {}
 
   void Collect(const LogicalNodePtr& node, const Origins& origins) {
     const auto* group = std::get_if<GroupAggregateNode>(node.get());
@@ -1710,7 +1816,7 @@ class FilteredGroups {
       return;
     }
     if (ordered_join_ != nullptr
-            ? !CanSeparateStates(*group)
+            ? !(exact_ ? CanCombineExactPartitions(*group) : CanSeparateStates(*group))
             : !std::ranges::all_of(group->aggregates, [](const auto& call) {
                 return FixedBytes(call.type) > 0 && call.type != LogicalType::kDouble &&
                        (call.kind == AggKind::kCountStar || call.kind == AggKind::kCount ||
@@ -1776,7 +1882,7 @@ class FilteredGroups {
         if (!*safe_root_) {
           return std::nullopt;
         }
-        group->separate_partition_states = true;
+        group->separate_partition_states = !exact_;
       }
       group->combined_producer =
           WithPartitions(widest.member, widest.equality, values, group->widens_join_build);
@@ -1795,6 +1901,7 @@ class FilteredGroups {
 
  private:
   const LogicalPlan* ordered_join_;
+  bool exact_;
   std::optional<bool> safe_root_;
   using Bucket = std::vector<GroupPartition>;
   // Bucket addresses survive rehashing, and a member need not store another copy of the
@@ -1816,8 +1923,17 @@ std::vector<SharedSubPlan> FindSharedSubPlans(
   KeyMemo memo;
   const bool executable = mode != SharingMode::kStructural;
   const bool share_filtered_groups = mode == SharingMode::kDeferredDimension;
-  const auto* order = mode == SharingMode::kSeparateStates ? FullyOrderedJoin(plan) : nullptr;
-  FilteredGroups filtered(order != nullptr ? &plan : nullptr);
+  const auto* fully_ordered =
+      mode == SharingMode::kSeparateStates ? FullyOrderedJoin(plan) : nullptr;
+  const bool exact_partitions = mode == SharingMode::kSeparateStates && fully_ordered == nullptr &&
+                                SharedPartitionTopN(plan).has_value();
+  const auto* order = fully_ordered;
+  if (exact_partitions) {
+    const auto& project = std::get<ProjectNode>(*plan.root);
+    const auto& limit = std::get<LimitNode>(*project.input);
+    order = std::get_if<SortNode>(limit.input.get());
+  }
+  FilteredGroups filtered(order != nullptr ? &plan : nullptr, exact_partitions);
   const auto joined_inputs = mode == SharingMode::kSeparateStates
                                  ? JoinedAggregateInputs(plan)
                                  : std::unordered_set<const LogicalNode*>{};
@@ -1863,9 +1979,11 @@ std::vector<SharedSubPlan> FindSharedSubPlans(
     }
     // The first grouped node in each deferred dimension branch is its verified fact partial.
     // Deeper groups can feed an order-sensitive computation even when the final sort is complete.
-    const bool descend = discover_partitions &&
-                         (order != nullptr ? NonemptyRequiresInputs(*node)
-                                           : !std::holds_alternative<GroupAggregateNode>(*node));
+    const auto* grouped = std::get_if<GroupAggregateNode>(node.get());
+    const bool descend =
+        discover_partitions &&
+        (order != nullptr ? NonemptyRequiresInputs(*node) : grouped == nullptr) &&
+        (!exact_partitions || grouped == nullptr || CanDiscoverBelowRollup(*grouped));
     for (const LogicalNodePtr& input : InputsOf(*node)) {
       self(self, input, descend);
     }
@@ -1937,6 +2055,40 @@ std::vector<SharedSubPlan> FindSharedSubPlans(
 }
 
 }  // namespace
+
+std::optional<SharedPartitionOrder> SharedPartitionTopN(const LogicalPlan& plan) {
+  const auto* output = std::get_if<ProjectNode>(plan.root.get());
+  const auto* limit = output == nullptr ? nullptr : std::get_if<LimitNode>(output->input.get());
+  if (limit == nullptr || !limit->limit || *limit->limit <= 0 ||
+      *limit->limit >= std::numeric_limits<int64_t>::max() || limit->offset != 0) {
+    return std::nullopt;
+  }
+  const auto* sort = std::get_if<SortNode>(limit->input.get());
+  if (sort == nullptr || sort->keys.empty() ||
+      std::get_if<JoinNode>(sort->input.get()) == nullptr ||
+      (!output->constants.empty() && output->constants.size() != output->columns.size())) {
+    return std::nullopt;
+  }
+  SharedPartitionOrder order{.limit = *limit->limit, .keys = {}};
+  for (const auto& key : sort->keys) {
+    // Scalar equality agrees with sort equality on the supported types, including NULL peers.
+    if (!IsInteger(key.column.type) && key.column.type != LogicalType::kVarchar &&
+        key.column.type != LogicalType::kDate) {
+      return std::nullopt;
+    }
+    const auto column = std::ranges::find(output->columns, key.column.id, &BoundColumn::id);
+    if (column == output->columns.end() || key.column.id == kNoColumnId) {
+      return std::nullopt;
+    }
+    const auto index = Narrow<std::size_t>(column - output->columns.begin());
+    if (column->type != key.column.type ||
+        (!output->constants.empty() && output->constants[index])) {
+      return std::nullopt;
+    }
+    order.keys.push_back(Narrow<int>(index));
+  }
+  return order;
+}
 
 std::vector<SharedSubPlan> SharedSubPlans(const LogicalPlan& plan) {
   return FindSharedSubPlans(plan, SharingMode::kStructural);
