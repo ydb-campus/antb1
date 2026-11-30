@@ -878,7 +878,7 @@ std::optional<SharedSubPlan> GroupOf(std::vector<LogicalNodePtr> members, const 
 
 }  // namespace
 
-SharedConsumerFilters::SharedConsumerFilters(const LogicalPlan& plan) {
+SharedConsumerFilters::SharedConsumerFilters(const LogicalPlan& plan) : root_(plan.root) {
   const auto visit = [&](const auto& self, const LogicalNodePtr& node,
                          const LogicalNode* parent) -> void {
     if (node == nullptr) {
@@ -931,6 +931,7 @@ LogicalNodePtr SharedConsumerFilters::Producer(const SharedSubPlan& group) const
   }
   std::optional<Predicate> applied;
   auto producer = GroupKeyProducer(group, readers, applied);
+  producer = JoinKeyProducer(group, producer);
   const auto size = SharedAggregateSize(producer);
   if (!size || size->grouped == nullptr) {
     return producer;

@@ -599,6 +599,20 @@ lookup is prepared and checked for uniqueness before the pre-aggregate opens its
 DOUBLE lookup grouping keys retain the original plan so the first representation of each
 floating-point key is preserved.
 
+**Sharing exact sums across disjoint lookup slices.** Readers that join a shared aggregate
+to small filtered lookups can restrict its fact scan with a distinct union of their lookup
+keys. Each reader's own join still determines multiplicity. For compatible disjoint slices
+of an exact SUM, the planner can instead join the lookup before grouping and share the final
+groups. The executor checks that the lookup builds are unique before probing. If the attempt
+fails, it retries the original plan. For eligible integer lookups, the Parquet scan maps each
+matched key to its period before decoding the remaining fact columns.
+
+A shared period aggregate can encode a VARCHAR grouping key from a small dimension build.
+The build assigns one INTEGER ID per distinct byte string across all dimension batches and
+keeps NULLs as NULLs. The join carries those IDs into the fact-side aggregation. The
+producer decodes the grouped keys before its consumers read them, so those consumers still
+see the original VARCHAR values for comparisons and ordering.
+
 For a rollup over a part pipeline, wide decimal SUM and AVG can reuse the finest groups when
 all intermediate sums fit in 38 digits. The exact scan row count bounds the number of inputs
 through filters, computations, projections and joins that emit at most one row per probe row.

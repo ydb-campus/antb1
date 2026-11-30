@@ -595,6 +595,10 @@ struct JoinNode {
   // A reassociated anti join still checks the INNER join's build first. An empty build
   // eliminates the whole probe and must skip reading the anti join's right input.
   bool prepare_probe_build_first = false;
+  // A selective lookup that supplies a key filter before the shared producer groups.
+  bool shared_group_prefilter = false;
+  // The build has exactly two outputs, the lookup key and the period to carry.
+  bool routes_periods = false;
 };
 
 // A correlated subquery before unnesting (ADR 0023), the formalization's dependent join: for each

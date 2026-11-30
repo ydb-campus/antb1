@@ -1,0 +1,132 @@
+#pragma once
+
+#include <memory>
+#include <utility>
+
+#include <arrow/api.h>
+#include <arrow/compute/api_vector.h>
+#include <arrow/compute/exec.h>
+
+#include "antb1/exec/operator.h"
+#include "antb1/exec/profile.h"
+
+namespace antb1::exec {
+
+// The small join build assigns the IDs on its consumer thread before any fact part runs.
+// The grouped result owns the dictionary independently of the join build, which is released
+// as soon as its probes finish.
+struct GroupKeyDictionary {
+  std::shared_ptr<arrow::Array> values;
+};
+
+class EncodeLookupKey final : public Operator {
+ public:
+  EncodeLookupKey(std::unique_ptr<Operator> input, int column,
+                  std::shared_ptr<GroupKeyDictionary> dictionary)
+      : input_(std::move(input)), column_(column), dictionary_(std::move(dictionary)) {}
+
+  arrow::Status Init() {
+    const auto& schema = input_->output_schema();
+    ARROW_ASSIGN_OR_RAISE(
+        schema_, schema->SetField(column_, schema->field(column_)->WithType(arrow::int32())));
+    return arrow::Status::OK();
+  }
+
+  const std::shared_ptr<arrow::Schema>& output_schema() const override { return schema_; }
+
+  arrow::Status Open(ExecContext& ctx) override {
+    dictionary_->values.reset();
+    ids_ = std::make_unique<arrow::BinaryDictionary32Builder>(ctx.pool);
+    return input_->Open(ctx);
+  }
+
+  arrow::Result<Batch> Next() override {
+    ARROW_ASSIGN_OR_RAISE(auto batch, input_->Next());
+    if (batch.end()) {
+      ARROW_ASSIGN_OR_RAISE(const auto encoded, ids_->Finish());
+      dictionary_->values = static_cast<const arrow::DictionaryArray&>(*encoded).dictionary();
+      return batch;
+    }
+    ARROW_RETURN_NOT_OK(ids_->AppendArray(*batch.data->column(column_)));
+    // Keep the memo across batches without copying the dictionary accumulated so far.
+    std::shared_ptr<arrow::Array> indices;
+    std::shared_ptr<arrow::Array> delta;
+    ARROW_RETURN_NOT_OK(ids_->FinishDelta(&indices, &delta));
+    ARROW_ASSIGN_OR_RAISE(batch.data,
+                          batch.data->SetColumn(column_, schema_->field(column_), indices));
+    return batch;
+  }
+
+  arrow::Status Close() override {
+    ids_.reset();
+    return input_->Close();
+  }
+
+ private:
+  std::unique_ptr<Operator> input_;
+  int column_;
+  std::shared_ptr<GroupKeyDictionary> dictionary_;
+  std::shared_ptr<arrow::Schema> schema_;
+  std::unique_ptr<arrow::BinaryDictionary32Builder> ids_;
+};
+
+class DecodeGroupKey final : public Operator {
+ public:
+  DecodeGroupKey(std::unique_ptr<Operator> input, int column,
+                 std::shared_ptr<GroupKeyDictionary> dictionary, ProfileNode* profile_node)
+      : input_(std::move(input)),
+        column_(column),
+        dictionary_(std::move(dictionary)),
+        profile_node_(profile_node) {}
+
+  arrow::Status Init() {
+    const auto& schema = input_->output_schema();
+    ARROW_ASSIGN_OR_RAISE(
+        schema_, schema->SetField(column_, schema->field(column_)->WithType(arrow::binary())));
+    return arrow::Status::OK();
+  }
+
+  const std::shared_ptr<arrow::Schema>& output_schema() const override { return schema_; }
+
+  arrow::Status Open(ExecContext& ctx) override {
+    pool_ = ctx.pool;
+    return input_->Open(ctx);
+  }
+
+  arrow::Result<Batch> Next() override {
+    ARROW_ASSIGN_OR_RAISE(auto batch, input_->Next());
+    if (batch.end()) {
+      return batch;
+    }
+    const auto& values = dictionary_->values;
+    if (values == nullptr) {
+      return arrow::Status::Invalid("group key dictionary was not prepared");
+    }
+    arrow::compute::ExecContext kernels(pool_);
+    ARROW_ASSIGN_OR_RAISE(auto decoded,
+                          arrow::compute::Take(*values, *batch.data->column(column_),
+                                               arrow::compute::TakeOptions::Defaults(), &kernels));
+    ARROW_ASSIGN_OR_RAISE(batch.data,
+                          batch.data->SetColumn(column_, schema_->field(column_), decoded));
+    if (profile_node_ != nullptr) {
+      profile_node_->Max("group_key_dictionary_values", MetricUnit::kCount, values->length());
+    }
+    return batch;
+  }
+
+  arrow::Status Close() override {
+    const auto status = input_->Close();
+    dictionary_->values.reset();
+    return status;
+  }
+
+ private:
+  std::unique_ptr<Operator> input_;
+  int column_;
+  std::shared_ptr<GroupKeyDictionary> dictionary_;
+  ProfileNode* profile_node_;
+  std::shared_ptr<arrow::Schema> schema_;
+  arrow::MemoryPool* pool_ = nullptr;
+};
+
+}  // namespace antb1::exec

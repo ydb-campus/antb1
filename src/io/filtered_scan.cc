@@ -385,6 +385,7 @@ class FilteredScanReader final : public arrow::RecordBatchReader {
     // live until the next read), keeping the values of the rows still selected.
     std::vector<std::unique_ptr<Candidates>> candidates(columns_.size());
     std::vector<std::shared_ptr<arrow::Array>> whole(columns_.size());
+    std::shared_ptr<arrow::Array> mapped;
     for (const int position : filter_->columns()) {
       const auto p = static_cast<std::size_t>(position);
       ColumnState& state = columns_[p];
@@ -395,13 +396,20 @@ class FilteredScanReader final : public arrow::RecordBatchReader {
         ARROW_RETURN_NOT_OK(FilterStrings(state, index, rows, selected, *candidates[p]));
       } else {
         ARROW_ASSIGN_OR_RAISE(whole[p], ReadFixed(state, rows, nullptr, 0));
-        ARROW_RETURN_NOT_OK(filter_->Apply(
-            index,
-            plan::ScanValues{.array = whole[p], .strings = {}, .validity = nullptr, .rows = rows},
-            0, selected));
+        const plan::ScanValues values{.array = whole[p], .rows = rows};
+        if (schema_->num_fields() > returned_ && !positions_) {
+          ARROW_ASSIGN_OR_RAISE(mapped, filter_->Map(values, selected, pool_));
+        } else {
+          ARROW_RETURN_NOT_OK(filter_->Apply(index, values, 0, selected));
+        }
       }
     }
     const int64_t count = arrow::internal::CountSetBits(selected, 0, rows);
+    if (schema_->num_fields() > returned_ && !positions_ &&
+        (mapped == nullptr || mapped->length() != count ||
+         !mapped->type()->Equals(schema_->fields().back()->type()))) {
+      return arrow::Status::Invalid("a mapped scan filter returned the wrong array");
+    }
     for (std::size_t p = 0; p < columns_.size(); ++p) {
       ColumnState& state = columns_[p];
       if (!state.returned) {
@@ -434,6 +442,9 @@ class FilteredScanReader final : public arrow::RecordBatchReader {
     if (positions_) {
       ARROW_ASSIGN_OR_RAISE(auto position, Positions(selected, rows, count, first));
       arrays.push_back(std::move(position));
+    }
+    if (mapped != nullptr) {
+      arrays.push_back(std::move(mapped));
     }
     return arrow::RecordBatch::Make(schema_, count, std::move(arrays));
   }
@@ -1022,6 +1033,13 @@ arrow::Result<std::unique_ptr<arrow::RecordBatchReader>> MakeFilteredScan(
     ARROW_ASSIGN_OR_RAISE(
         schema, schema->AddField(schema->num_fields(),
                                  arrow::field("position", arrow::int64(), /*nullable=*/false)));
+  } else if (auto field = filter->mapped_field()) {
+    if (filter->columns().size() != 1 ||
+        columns[static_cast<std::size_t>(filter->columns().front())].physical ==
+            Physical::kByteArray) {
+      return arrow::Status::Invalid("a mapped scan needs one fixed-width filter column");
+    }
+    ARROW_ASSIGN_OR_RAISE(schema, schema->AddField(schema->num_fields(), field));
   }
   return std::make_unique<FilteredScanReader>(std::move(segment), std::move(columns),
                                               std::move(schema), batch_size, pool,

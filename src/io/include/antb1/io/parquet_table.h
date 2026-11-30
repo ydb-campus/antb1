@@ -60,6 +60,7 @@ class ParquetTable final : public plan::Table {
   // The filtered path (docs/adr/0020-filter-pushdown.md) reads flat INT16, INT32, USMALLINT,
   // DATE, BIGINT, DOUBLE (also stored as FLOAT) and VARCHAR columns.
   [[nodiscard]] bool supports_scan_filter(const std::vector<int>& fields) const override;
+  [[nodiscard]] bool supports_mapped_scan_filter() const override { return true; }
   // The sum of the file sizes (total_bytes()).
   std::optional<int64_t> data_size() const override { return total_bytes_; }
   std::shared_ptr<plan::TableScanState> MakeScanState() const override;
