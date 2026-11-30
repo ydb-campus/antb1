@@ -2011,7 +2011,7 @@ arrow::Result<std::optional<Batch>> HashJoinOperator::NextGroupedValues() {
   if (profile() != nullptr) {
     profile()->Add("one_pass_lookup_rows", MetricUnit::kCount, matched);
   }
-  return AssembleGroupedValues(field, begin, rows, matched, values, mask);
+  return AssembleGroupedValues(field, begin, rows, matched, std::move(values), mask);
 }
 
 arrow::Result<std::optional<Batch>> HashJoinOperator::GroupedWindow(
@@ -2042,7 +2042,7 @@ arrow::Result<std::optional<Batch>> HashJoinOperator::GroupedWindow(
       values[i] = 0;
     }
   }
-  return AssembleGroupedValues(field, begin, rows, matched, value_buf, mask);
+  return AssembleGroupedValues(field, begin, rows, matched, std::move(value_buf), mask);
 }
 
 arrow::Result<Batch> HashJoinOperator::AssembleGroupedValues(
