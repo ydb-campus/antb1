@@ -10143,9 +10143,11 @@ TEST(BinderTest, CorrelatedMembershipMarkRestrictsCheckedItemsToUnfilteredBindin
     bool grouped = false;
   };
   for (const auto& [source, filter, accepted, grouped] :
-       {Example{"t", "", true}, Example{"large", "", true, true},
-        Example{"t", "t.i16 = 7 AND ", false}, Example{"empty", "", false},
-        Example{"u", "", false}}) {
+       {Example{.source = "t", .filter = "", .accepted = true},
+        Example{.source = "large", .filter = "", .accepted = true, .grouped = true},
+        Example{.source = "t", .filter = "t.i16 = 7 AND ", .accepted = false},
+        Example{.source = "empty", .filter = "", .accepted = false},
+        Example{.source = "u", .filter = "", .accepted = false}}) {
     const auto sql = std::format("SELECT t.i16 FROM {} t WHERE {}({})", source, filter, kCondition);
     SCOPED_TRACE(sql);
     const auto bound = BindSql(sql, catalog);
