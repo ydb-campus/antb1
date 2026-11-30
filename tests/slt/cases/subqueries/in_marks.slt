@@ -4788,6 +4788,57 @@ INTEGER
 10
 11
 
+# NOT EXISTS consumes a mark moved to the enclosing input.
+query I nosort
+SELECT o.id FROM edge o WHERE NOT EXISTS (SELECT 1 FROM edge m WHERE m.id = o.id AND (m.id = 0 OR o.i32 NOT IN (SELECT i.i32 FROM edge i WHERE i.id IN (2, 3)))) ORDER BY o.id
+----
+INTEGER
+2
+3
+5
+9
+
+# A correlated membership set and a single-row scalar both consume a lifted mark.
+query I nosort
+SELECT o.id FROM edge o WHERE o.i16 NOT IN (SELECT m.i16 FROM edge m WHERE m.id = o.id AND (m.id = 0 OR o.i32 IN (SELECT i.i32 FROM edge i WHERE i.id IN (2, 5)))) ORDER BY o.id
+----
+INTEGER
+1
+3
+4
+5
+6
+7
+8
+9
+10
+11
+
+query II nosort
+SELECT o.id, (SELECT m.i16 FROM edge m WHERE m.id = o.id AND (m.id = 0 OR o.i32 IN (SELECT i.i32 FROM edge i WHERE i.id IN (2, 3)))) AS v FROM edge o ORDER BY o.id
+----
+INTEGER	SMALLINT
+0	-32768
+1	NULL
+2	0
+3	-1
+4	NULL
+5	NULL
+6	NULL
+7	NULL
+8	NULL
+9	NULL
+10	NULL
+11	NULL
+
+# Grouped existence evaluates the equivalent inner probe below GROUP BY and HAVING.
+query I nosort
+SELECT o.id FROM edge o WHERE EXISTS (SELECT 1 FROM edge m WHERE m.i32 IS NOT DISTINCT FROM o.i32 AND (m.id = 0 OR o.i32 IN (SELECT i.i32 FROM edge i WHERE i.id = 2)) GROUP BY m.i32 HAVING COUNT(*) > 0) ORDER BY o.id
+----
+INTEGER
+0
+2
+
 # ---- pending: ORDER BY and LIMIT on a set operation (ADR 0036; roadmap PR X5 removes these guards) ----
 
 # A set operation with its own ORDER BY, LIMIT or OFFSET as the set: IN over a UNION's first three, over LIMIT 0;

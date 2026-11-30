@@ -1427,6 +1427,9 @@ INSTANTIATE_TEST_SUITE_P(
         ErrorCase{"SELECT i16 FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.i16 = t.i16 AND (u.i32 "
                   "< 0 OR t.i32 + u.i32 IN (SELECT i16 FROM ok)))",
                   kUnsupported, "IN", "probe mixing inner and enclosing columns"},
+        ErrorCase{"SELECT i16 FROM t WHERE EXISTS (SELECT 1 FROM u JOIN ok ON ok.i16 = u.i16 "
+                  "AND (ok.i16 < 0 OR t.i32 IN (SELECT i16 FROM ok)) WHERE u.i16 = t.i16)",
+                  kUnsupported, "IN", "probe reads a column of an enclosing query block"},
         // A mark above a correlated block's aggregation, where ADR 0023's Path 2 does not look.
         ErrorCase{"SELECT i16 FROM t WHERE i32 > (SELECT CASE WHEN COUNT(*) IN (SELECT i16 FROM "
                   "ok) THEN 1 ELSE 0 END FROM u WHERE u.i64 = t.i64)",

@@ -538,6 +538,50 @@ TEST(Session, EmptyGroupedMembershipProbeNeedsNoBuildMemory) {
   EXPECT_EQ(*count, 0);
 }
 
+TEST(Session, EmptyExistenceWithAnEnclosingProbeNeedsNoBuildMemory) {
+  auto session =
+      engine::Session::Make({.threads = 1, .memory_limit = int64_t{256} * 1024}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  ASSERT_TRUE(session->RegisterParquet("promos", {Fixture("star/promos.parquet")}).ok());
+  for (const std::string_view op : {"<", "="}) {
+    SCOPED_TRACE(op);
+    const auto count =
+        Count(*session,
+              std::format("SELECT COUNT(*) FROM fleet f WHERE NOT EXISTS (SELECT 1 FROM promos p "
+                          "WHERE p.pm_id {} f.fl_row AND "
+                          "(p.pm_id < 0 OR f.fl_row IN (SELECT i.fl_row FROM fleet i)))",
+                          op));
+    ASSERT_TRUE(count.ok()) << count.status();
+    EXPECT_EQ(*count, 7488);
+  }
+}
+
+TEST(Session, EmptySemiJoinWithAnEnclosingProbeCanStillSkipACheckedOuterInput) {
+  auto session = NewSession();
+  ASSERT_TRUE(session->RegisterParquet("edge", {Fixture("edge.parquet")}).ok());
+  ASSERT_TRUE(session->RegisterParquet("promos", {Fixture("star/promos.parquet")}).ok());
+  const auto result = session->Execute(
+      "SELECT o.id FROM edge o JOIN (SELECT id, CAST(i64 AS SMALLINT) AS bad FROM edge) d "
+      "ON o.id = d.id "
+      "WHERE EXISTS (SELECT 1 FROM promos p WHERE p.pm_id < o.id "
+      "AND (p.pm_id < 0 OR o.id IN (SELECT i.id FROM edge i))) ORDER BY 1");
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_EQ(result->table->num_rows(), 0);
+}
+
+TEST(Session, EmptySemiJoinWithAnEnclosingProbeCanStillSkipAnExpensiveOuterInput) {
+  auto session =
+      engine::Session::Make({.threads = 1, .memory_limit = int64_t{256} * 1024}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  ASSERT_TRUE(session->RegisterParquet("promos", {Fixture("star/promos.parquet")}).ok());
+  const auto count = Count(*session,
+                           "SELECT COUNT(*) FROM fleet f JOIN fleet g ON f.fl_row = g.fl_row "
+                           "WHERE EXISTS (SELECT 1 FROM promos p WHERE p.pm_id < f.fl_row "
+                           "AND (p.pm_id < 0 OR f.fl_row IN (SELECT i.fl_row FROM fleet i)))");
+  ASSERT_TRUE(count.ok()) << count.status();
+  EXPECT_EQ(*count, 0);
+}
+
 TEST(Session, GroupedMembershipMarksKeepWideItemsInTheHashLookup) {
   auto session =
       engine::Session::Make({.threads = 1, .memory_limit = int64_t{4} * 1024 * 1024}).ValueOrDie();

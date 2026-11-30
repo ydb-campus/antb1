@@ -752,6 +752,9 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
   the probe reads only the enclosing block and the set is independent. The probe, its source and
   both inner blocks must be safe to evaluate before applying the correlation. A probe mixing local
   and enclosing columns or containing another subquery remains unsupported.
+  In an inner `ON`, an enclosing-block membership probe is supported as a standalone conjunct.
+  A mark under a compound condition must appear in `WHERE`. The safety check also refuses
+  blocks with dependent or single-row subquery joins and order-sensitive aggregates.
   A conjunct of a correlated block that reads the enclosing block and holds an uncorrelated value is answered:
   the value's join stands in the block's slot, below the filter of its correlated conjuncts, and the conjunct is a
   residual of the unnesting (ADR 0041's decision 8). A correlated scalar subquery compared with an uncorrelated one,
