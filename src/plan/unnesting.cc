@@ -1313,7 +1313,7 @@ LogicalNodePtr CandidateMembershipMarks(JoinNode join, const JoinKey& membership
 LogicalNodePtr ProjectionOnlyCoalesceMark(const JoinNode& mark, const JoinKey& membership,
                                           const Expr& item, const std::set<ColumnId>& outer,
                                           ColumnId& last_id) {
-  const auto* arms = std::get_if<CaseExpr>(&item.node);
+  const auto* arms = std::get_if<CaseExpr>(&BeforeExactWidening(&item)->node);
   if (arms == nullptr || arms->whens.size() != 1 || arms->whens.front() != nullptr ||
       arms->thens.front() == nullptr || arms->otherwise == nullptr) {
     return nullptr;
@@ -1558,6 +1558,8 @@ MembershipDomain MembershipKeyDomain(const LogicalNodePtr& input, ColumnId id, i
   return {};
 }
 
+constexpr int64_t kNestedLookupPairsPerRow = 32;
+
 // Count probes only across row-preserving maps. A filter, LIMIT or another join could leave a
 // single probe; avoid building the nested set a second time on a speculative row count.
 bool WorthNestedLookups(const JoinNode& join, std::span<const Ancestor> above) {
@@ -1575,8 +1577,7 @@ bool WorthNestedLookups(const JoinNode& join, std::span<const Ancestor> above) {
   const int64_t probes = EstimateRows(*probe).value_or(0);
   const int64_t rows = EstimateRows(*join.right).value_or(0);
   // Two hash builds and a grouped count cost more than a few candidate tests per row.
-  constexpr int64_t kPairsPerRow = 32;
-  if (std::min(rows, probes) <= kPairsPerRow) {
+  if (std::min(rows, probes) <= kNestedLookupPairsPerRow) {
     return false;
   }
   Int128 pairs = Int128{rows} * probes;
@@ -1589,7 +1590,7 @@ bool WorthNestedLookups(const JoinNode& join, std::span<const Ancestor> above) {
     }
     pairs /= std::max({int64_t{1}, *outer.values, *inner.values});
   }
-  return pairs >= kPairsPerRow * (Int128{rows} + probes);
+  return pairs >= kNestedLookupPairsPerRow * (Int128{rows} + probes);
 }
 
 Rewritten MembershipNode(const Correlation& correlation, JoinNode join,
@@ -2101,14 +2102,18 @@ arrow::Result<Rewritten> LiftJoin(const Correlation& correlation, const Spine& s
                   .estimate = left_rows,
                   .span = join.span};
     if (deferred_item != nullptr) {
-      if (spine.filter == nullptr) {
-        rewritten.node = ProjectionOnlyCoalesceMark(mark, *join.membership, *deferred_item,
-                                                    correlation.outer, last_id);
-        if (rewritten.node != nullptr) {
-          return rewritten;
-        }
-      }
       if (SidesOf(*deferred_item, correlation.outer).inner) {
+        // A large build can cost less memory as a candidate lookup when few rows probe it.
+        if (spine.filter == nullptr &&
+            (left_rows.value_or(kNestedLookupPairsPerRow + 1) > kNestedLookupPairsPerRow ||
+             ChooseBuildSide(left_rows, EstimateRows(*mark.right), correlation.build_side_ratio) ==
+                 BuildSide::kRight)) {
+          if (auto split = ProjectionOnlyCoalesceMark(mark, *join.membership, *deferred_item,
+                                                      correlation.outer, last_id)) {
+            rewritten.node = std::move(split);
+            return rewritten;
+          }
+        }
         const bool probe_non_null = MembershipValueIsNonNull(mark.left, join.membership->left.id);
         const bool item_non_null =
             DeferredMembershipItemIsNonNull(*deferred_item, mark.left, mark.right);
@@ -4675,6 +4680,10 @@ arrow::Result<Rewritten> MembershipJoin(const Correlation& correlation) {
   const auto spine = Descend(Mode::kPartitioned, input, &declined, correlation.outer);
   if (!spine.has_value()) {
     if (correlation.join.kind == JoinKind::kNullAwareMark) {
+      if (const auto* limit = std::get_if<LimitNode>(input.get());
+          limit != nullptr && limit->limit == 0) {
+        return Rewritten{.node = EmptyExistence(correlation), .right = nullptr};
+      }
       if (const auto projection = ProjectionOnlyMembershipSpine(input)) {
         return LiftJoin(correlation, *projection);
       }

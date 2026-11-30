@@ -4383,6 +4383,23 @@ INTEGER
 # ---- Membership marks correlated only by the selected value (ADR 0041, SQ12) ----
 
 query I nosort
+SELECT o.id FROM edge o WHERE o.i32 NOT IN (SELECT o.i32 FROM edge i LIMIT 0) OR o.id = 5 ORDER BY o.id
+----
+INTEGER
+0
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+
+query I nosort
 SELECT o.id FROM edge o WHERE o.i32 IN (SELECT o.i32 FROM edge i) OR o.id = 5 ORDER BY o.id
 ----
 INTEGER

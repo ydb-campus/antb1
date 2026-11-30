@@ -386,20 +386,24 @@ TEST(Session, DeferredMembershipMarkRefusesAnUnsafeOuterSubquery) {
 }
 
 TEST(Session, ProjectionOnlyMembershipMarkUsesOneBuildRow) {
-  auto session = engine::Session::Make({.threads = 1, .memory_limit = 192 * 1024}).ValueOrDie();
+  auto session = engine::Session::Make({.threads = 1, .memory_limit = 96 * 1024}).ValueOrDie();
   ASSERT_TRUE(session->RegisterParquet("edge", {Fixture("edge.parquet")}).ok());
   ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
-  const std::string sql =
-      "SELECT COUNT(*) FROM edge o WHERE o.id IN (SELECT o.id FROM fleet f) OR o.id < 0";
-  const auto count = Count(*session, sql);
-  ASSERT_TRUE(count.ok()) << count.status();
-  EXPECT_EQ(*count, 12);
-  const auto profile = session->ExplainAnalyze(sql);
-  ASSERT_TRUE(profile.ok()) << profile.status();
-  ASSERT_NE(profile->root, nullptr);
-  const auto* build = FindNode(*profile->root, "HashBuild");
-  ASSERT_NE(build, nullptr);
-  EXPECT_EQ(build->rows(), 1);
+  for (const auto& [item, matches] :
+       {std::pair{"o.i32", 10}, std::pair{"COALESCE(o.i32, 0)", 10}}) {
+    const auto sql = std::format(
+        "SELECT COUNT(*) FROM edge o WHERE o.i32 IN (SELECT {} FROM fleet f) OR o.id < 0", item);
+    SCOPED_TRACE(sql);
+    const auto count = Count(*session, sql);
+    ASSERT_TRUE(count.ok()) << count.status();
+    EXPECT_EQ(*count, matches);
+    const auto profile = session->ExplainAnalyze(sql);
+    ASSERT_TRUE(profile.ok()) << profile.status();
+    ASSERT_NE(profile->root, nullptr);
+    const auto* build = FindNode(*profile->root, "HashBuild");
+    ASSERT_NE(build, nullptr);
+    EXPECT_EQ(build->rows(), 1);
+  }
 }
 
 TEST(Session, ProjectionOnlyMembershipMarkHashesBothCoalesceOrders) {
@@ -409,6 +413,7 @@ TEST(Session, ProjectionOnlyMembershipMarkHashesBothCoalesceOrders) {
     std::string_view item;
     std::string_view inner_value;
     int64_t matches;
+    std::string_view probe = "o.id";
   };
   for (const auto& test : {
            TestCase{.item = "COALESCE(i.v, o.id)", .inner_value = "fl_row", .matches = 1024},
@@ -416,14 +421,18 @@ TEST(Session, ProjectionOnlyMembershipMarkHashesBothCoalesceOrders) {
            TestCase{.item = "COALESCE(i.v, o.id)",
                     .inner_value = "CAST(0 AS SMALLINT)",
                     .matches = 1024},
+           TestCase{.item = "COALESCE(i.v, o.id)",
+                    .inner_value = "fl_row",
+                    .matches = 1024,
+                    .probe = "CAST(o.id AS BIGINT)"},
        }) {
     const auto sql = std::format(
         "SELECT COUNT(*) FROM (SELECT fl_row AS id, "
         "CASE WHEN fl_row = 1024 THEN NULL ELSE fl_row END AS v "
-        "FROM fleet WHERE fl_row >= 1024 AND fl_row < 2048) o WHERE o.id IN "
+        "FROM fleet WHERE fl_row >= 1024 AND fl_row < 2048) o WHERE {} IN "
         "(SELECT {} FROM (SELECT CASE WHEN fl_row = 1023 THEN NULL ELSE {} END AS v "
         "FROM fleet WHERE fl_row < 1024) i) OR o.id < 0",
-        test.item, test.inner_value);
+        test.probe, test.item, test.inner_value);
     SCOPED_TRACE(sql);
     const auto count = Count(*session, sql);
     ASSERT_TRUE(count.ok()) << count.status();
@@ -434,12 +443,26 @@ TEST(Session, ProjectionOnlyMembershipMarkHashesBothCoalesceOrders) {
     const auto* lookup = FindNode(*profile->root, "HashJoin");
     ASSERT_NE(lookup, nullptr);
     EXPECT_TRUE(lookup->detail().contains("NULL-AWARE MARK"));
+    EXPECT_FALSE(lookup->detail().contains("keys=[]"));
+    // The profile only publishes a pairs metric when at least one pair was visited.
     for (const auto& metric : lookup->metrics()) {
       if (metric.name == "pairs") {
         EXPECT_EQ(metric.value, 0);
       }
     }
   }
+}
+
+TEST(Session, ProjectionOnlyMembershipMarkKeepsCandidateLookupForASmallProbe) {
+  auto session = engine::Session::Make({.threads = 1, .memory_limit = 256 * 1024}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("edge", {Fixture("edge.parquet")}).ok());
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  const auto count = Count(
+      *session,
+      "SELECT COUNT(*) FROM (SELECT id, CASE WHEN id < 0 THEN NULL ELSE id END AS v FROM edge) o "
+      "WHERE o.id IN (SELECT COALESCE(o.v, i.fl_row) FROM fleet i) OR o.id < 0");
+  ASSERT_TRUE(count.ok()) << count.status();
+  EXPECT_EQ(*count, 12);
 }
 
 TEST(Session, DeferredMembershipMarkKeepsTheKeylessBuildForASmallProbe) {

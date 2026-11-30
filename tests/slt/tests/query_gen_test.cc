@@ -6321,27 +6321,39 @@ TEST(QueryGenerator, CorrelatedMembershipDrawsBothPolarities) {
       } else {
         const auto* gate = std::get_if<sql::IsNullExpr>(&set.where.front());
         ASSERT_NE(gate, nullptr);
-        EXPECT_TRUE(gate->negated);
-        EXPECT_TRUE(q.features.Has(Feature::kResidualMembershipMark));
+        if (q.features.Has(Feature::kResidualMembershipMark)) {
+          EXPECT_TRUE(gate->negated);
+        } else {
+          EXPECT_TRUE(deferred);
+          const auto* column = AsColumn(*gate->operand);
+          ASSERT_NE(column, nullptr);
+          ASSERT_NE(set.from.front().table(), nullptr);
+          EXPECT_EQ(column->qualifier, set.from.front().table()->name);
+        }
       }
     }
     if (keyless) {
       ASSERT_NE(set.items.front().expr(), nullptr);
       const auto& item = *set.items.front().expr();
-      const auto* arithmetic = std::get_if<sql::BinaryExpr>(&item);
-      if (arithmetic != nullptr) {
-        ASSERT_TRUE(deferred);
-        EXPECT_EQ(arithmetic->op, sql::BinaryOp::kModulo);
-      }
-      const auto* selected = AsColumn(arithmetic == nullptr ? item : *arithmetic->left);
-      ASSERT_NE(selected, nullptr);
-      ASSERT_NE(set.from.front().table(), nullptr);
-      if (selected->qualifier == set.from.front().table()->name) {
-        EXPECT_FALSE(set.where.empty());
-        ++keyless_inner_item;
+      if (const auto* call = std::get_if<sql::FunctionCall>(&item)) {
+        EXPECT_TRUE(deferred);
+        EXPECT_EQ(Lower(call->name), "coalesce");
       } else {
-        ++keyless_outer_item;
-        deferred_outer_items += static_cast<int>(deferred);
+        const auto* arithmetic = std::get_if<sql::BinaryExpr>(&item);
+        if (arithmetic != nullptr) {
+          ASSERT_TRUE(deferred);
+          EXPECT_EQ(arithmetic->op, sql::BinaryOp::kModulo);
+        }
+        const auto* selected = AsColumn(arithmetic == nullptr ? item : *arithmetic->left);
+        ASSERT_NE(selected, nullptr);
+        ASSERT_NE(set.from.front().table(), nullptr);
+        if (selected->qualifier == set.from.front().table()->name) {
+          EXPECT_FALSE(set.where.empty());
+          ++keyless_inner_item;
+        } else {
+          ++keyless_outer_item;
+          deferred_outer_items += static_cast<int>(deferred);
+        }
       }
     }
     if (grouped) {
@@ -6464,7 +6476,10 @@ TEST(QueryGenerator, KeylessDeferredMembershipMarksDrawBothItemShapes) {
   bool outer_item = false;
   bool inner_item = false;
   bool projection_only = false;
-  for (uint64_t i = 0; i < 8000 && !(outer_item && inner_item && projection_only); ++i) {
+  bool outer_first = false;
+  bool inner_first = false;
+  bool local_where = false;
+  for (uint64_t i = 0; i < 8000; ++i) {
     const auto q = gen.Generate(i);
     if (!q.features.Has(Feature::kDeferredMembershipMark)) {
       continue;
@@ -6475,20 +6490,41 @@ TEST(QueryGenerator, KeylessDeferredMembershipMarksDrawBothItemShapes) {
     std::vector<const sql::SubqueryExpr*> blocks;
     DeepSubqueries(*parsed, blocks);
     ASSERT_EQ(blocks.size(), 1U);
-    const auto* item = blocks.front()->query->items.front().expr();
+    const auto& set = *blocks.front()->query;
+    const auto* item = set.items.front().expr();
     ASSERT_NE(item, nullptr);
     if (const auto* arith = std::get_if<sql::BinaryExpr>(item)) {
       EXPECT_EQ(arith->op, sql::BinaryOp::kModulo);
       inner_item = true;
+    } else if (const auto* call = std::get_if<sql::FunctionCall>(item)) {
+      EXPECT_EQ(Lower(call->name), "coalesce");
+      ASSERT_EQ(call->args.size(), 2U);
+      const auto* first = AsColumn(call->args.front());
+      const auto* second = AsColumn(call->args.back());
+      ASSERT_NE(first, nullptr);
+      ASSERT_NE(second, nullptr);
+      ASSERT_NE(set.from.front().table(), nullptr);
+      const auto& table = set.from.front().table()->name;
+      EXPECT_NE(first->qualifier == table, second->qualifier == table);
+      inner_first |= first->qualifier == table;
+      outer_first |= second->qualifier == table;
+      local_where |= !set.where.empty();
     } else {
       EXPECT_NE(AsColumn(*item), nullptr);
-      projection_only |= blocks.front()->query->where.empty();
-      outer_item |= !blocks.front()->query->where.empty();
+      projection_only |= set.where.empty();
+      outer_item |=
+          !set.where.empty() && std::holds_alternative<sql::BinaryExpr>(set.where.front());
+    }
+    if (outer_item && inner_item && projection_only && outer_first && inner_first && local_where) {
+      break;
     }
   }
   EXPECT_TRUE(outer_item);
   EXPECT_TRUE(inner_item);
   EXPECT_TRUE(projection_only);
+  EXPECT_TRUE(outer_first);
+  EXPECT_TRUE(inner_first);
+  EXPECT_TRUE(local_where);
 }
 
 TEST(QueryGenerator, GroupedMembershipMarksKeepTheGrouping) {

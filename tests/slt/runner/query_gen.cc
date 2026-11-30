@@ -3300,6 +3300,8 @@ class Builder {
                         allowed_.Contains({Feature::kArithmetic, Feature::kIntegerLiteral}))) &&
         deferred_rng.Percent(50);
     const bool projection_only_mark = deferred_keyless && outer_item && deferred_rng.Percent(50);
+    const bool projection_coalesce = projection_only_mark && deferred_rng.Percent(67);
+    const bool outer_first = projection_coalesce && deferred_rng.Percent(50);
     if (grouped_item) {
       if (grouped_count || grouped_min) {
         used_.Add(grouped_count ? Feature::kCountColumn : Feature::kMin);
@@ -3311,13 +3313,21 @@ class Builder {
         used_.Add(Feature::kGroupedMembershipItem);
         OuterColumn(c);
       }
-    } else if (mixed_item) {
-      used_.Add(Feature::kMixedMembershipItem);
+    } else if (mixed_item || projection_coalesce) {
+      if (mixed_item) {
+        used_.Add(Feature::kMixedMembershipItem);
+      }
       Keyword("COALESCE");
       Symbol("(");
-      InnerColumn(c, *item);
-      Symbol(",");
-      OuterValue(c, *probe);
+      if (outer_first) {
+        OuterValue(c, *probe);
+        Symbol(",");
+        InnerColumn(c, *item);
+      } else {
+        InnerColumn(c, *item);
+        Symbol(",");
+        OuterValue(c, *probe);
+      }
       Symbol(")");
     } else if (outer_item) {
       OuterValue(c, *probe);
@@ -3336,6 +3346,15 @@ class Builder {
     tokens_.push_back({.kind = Token::Kind::kIdentifier, .text = c.inner->name});
     if (projection_only_mark) {
       used_.Add(Feature::kKeylessMembership);
+      if (deferred_rng.Percent(50)) {
+        Keyword("WHERE");
+        InnerColumn(c, *c.inner_key);
+        Keyword("IS");
+        if (deferred_rng.Percent(50)) {
+          Keyword("NOT");
+        }
+        Keyword("NULL");
+      }
       Symbol(")");
       membership_mark(Feature::kDeferredMembershipMark);
       return;
