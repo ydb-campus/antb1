@@ -1553,7 +1553,7 @@ MembershipDomain MembershipKeyDomain(const LogicalNodePtr& input, ColumnId id, i
             literal == nullptr ? nullptr : std::get_if<Int128>(&literal->value.value);
         if (divisor != nullptr && *divisor > 0 && *divisor < rows) {
           // A signed remainder can be negative as well as positive.
-          const auto values = static_cast<int64_t>(std::min<Int128>(rows, 2 * *divisor - 1));
+          const auto values = static_cast<int64_t>(std::min<Int128>(rows, (2 * *divisor) - 1));
           if (shifted) {
             return {.values = values};
           }
