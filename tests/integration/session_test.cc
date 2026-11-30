@@ -569,6 +569,44 @@ TEST(Session, EmptyComputedMembershipSetDoesNotHashTheBindingSource) {
   EXPECT_EQ(*count, 0);
 }
 
+TEST(Session, BoundedRemainderCastInMembershipNeedsNoBindingGuard) {
+  auto session =
+      engine::Session::Make({.threads = 1, .memory_limit = int64_t{2450} * 1024}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  const auto count = Count(*session,
+                           "SELECT COUNT(*) FROM fleet f WHERE f.fl_row IN "
+                           "(SELECT CAST(i.fl_row % 3 AS SMALLINT) FROM fleet i "
+                           "WHERE i.fl_row % 5 = f.fl_row % 5) OR f.fl_row < 0");
+  ASSERT_TRUE(count.ok()) << count.status();
+  EXPECT_EQ(*count, 3);
+}
+
+TEST(Session, CheckedMembershipGuardBuildsDistinctBindingsForANonemptySet) {
+  auto session =
+      engine::Session::Make({.threads = 1, .memory_limit = int64_t{2450} * 1024}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  const auto count =
+      Count(*session,
+            "SELECT COUNT(*) FROM fleet f WHERE f.fl_row IN "
+            "(SELECT CAST(CASE WHEN i.fl_row % 5 BETWEEN 1 AND 3 THEN i.fl_row ELSE 40000 END "
+            "AS SMALLINT) FROM fleet i WHERE i.fl_row % 5 = f.fl_row % 3 + 1) OR f.fl_row < 0");
+  ASSERT_TRUE(count.ok()) << count.status();
+  EXPECT_EQ(*count, 1497);
+}
+
+TEST(Session, CheckedMembershipGuardDoesNotGroupDistinctOuterKeys) {
+  auto session =
+      engine::Session::Make({.threads = 1, .memory_limit = int64_t{2425} * 1024}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  const auto count = Count(*session,
+                           "SELECT COUNT(*) FROM fleet f WHERE f.fl_row IN "
+                           "(SELECT CAST(CASE WHEN i.fl_row < 0 THEN 40000 ELSE i.fl_row END "
+                           "AS SMALLINT) FROM fleet i WHERE i.fl_row = f.fl_row + 10000) "
+                           "OR f.fl_row < 0");
+  ASSERT_TRUE(count.ok()) << count.status();
+  EXPECT_EQ(*count, 0);
+}
+
 TEST(Session, EmptySemiJoinWithAnEnclosingProbeCanStillSkipACheckedOuterInput) {
   auto session = NewSession();
   ASSERT_TRUE(session->RegisterParquet("edge", {Fixture("edge.parquet")}).ok());

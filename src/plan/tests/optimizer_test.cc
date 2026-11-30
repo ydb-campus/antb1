@@ -3709,6 +3709,53 @@ TEST(OptimizerTest, ComputedScalarProjectionUsesExactNarrowingBounds) {
   }
 }
 
+TEST(OptimizerTest, RemainderBoundsProveCheckedArithmeticOnlyWhenItFits) {
+  struct Example {
+    int64_t min;
+    int64_t max;
+    std::optional<int64_t> divisor;
+    ArithOp op;
+    int64_t constant;
+    bool safe;
+  };
+  const auto small = LogicalType::kSmallInt;
+  const auto literal = [](int64_t value, LogicalType type) {
+    return std::make_shared<const Expr>(
+        Expr{.node = ConstantExpr{.value = {.type = type, .value = Int128{value}}}, .type = type});
+  };
+  const auto col = FieldOf(1, 0);
+  for (const auto& [min, max, divisor, op, constant, safe] : {
+           Example{-100, -80, 32767, ArithOp::kAdd, 32767, true},
+           Example{-100, 100, 32767, ArithOp::kAdd, 32700, false},
+           Example{-100, -80, 32767, ArithOp::kSubtract, 32700, false},
+           Example{1, 100, 32767, ArithOp::kSubtract, -32600, true},
+           Example{-32768, 32767, 1, ArithOp::kAdd, 32767, true},
+           Example{-3, 3, 5, ArithOp::kMultiply, 100, true},
+           Example{-32768, 32767, 32767, ArithOp::kMultiply, 32767, false},
+           Example{-3, 3, 0, ArithOp::kAdd, 1, false},
+           Example{-3, 3, -5, ArithOp::kAdd, 1, false},
+           Example{-3, 3, 32768, ArithOp::kAdd, 1, false},
+           Example{-3, 3, std::nullopt, ArithOp::kAdd, 1, false},
+       }) {
+    auto table = std::make_shared<testing::FakeTable>(testing::AllTypesSchema(), 2);
+    table->WithStats(0, /*field=*/0, {.min = min, .max = max, .rows = 2});
+    const auto input = Node(ScanNode{.table = std::move(table), .fields = {0}, .ids = {col.id}});
+    const auto right =
+        divisor ? literal(*divisor, *divisor > 32767 ? LogicalType::kInteger : small) : Ref(col);
+    const auto remainder = std::make_shared<const Expr>(
+        Expr{.node = ArithExpr{.op = ArithOp::kModulo, .left = Ref(col), .right = right},
+             .type = small});
+    const Expr key{
+        .node = ArithExpr{.op = op, .left = remainder, .right = literal(constant, small)},
+        .type = small};
+    EXPECT_EQ(CanPrecomputeScalarKey(key, input), safe)
+        << min << ", " << max << ", divisor " << divisor.value_or(-999) << ", " << ToString(op)
+        << " " << constant;
+  }
+  CheckScalarRewrite(MakeCatalog(),
+                     "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 = t.i32 % 5 + 1) FROM t", true);
+}
+
 TEST(OptimizerTest, CheckedScalarProjectionsRequireAllMatchingBindings) {
   const auto catalog = MakeCatalog();
   struct Example {

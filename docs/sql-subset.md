@@ -707,7 +707,7 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
   `IN`, `NOT IN`, `= ANY`, and `<> ALL` under `OR`, `NOT`, or `CASE` can use a three-valued
   mark for a plain set with equality keys, safe residual predicates, or both. An equality can use
   expressions on separate inputs when each key is safe to compute before matching. The integer
-  range proof includes arithmetic over a remainder with a positive constant divisor. The operators can also mark
+  range proof includes arithmetic over a remainder with a positive constant divisor. These marks can also use
   a partitioned set formed by `DISTINCT`, `GROUP BY` or nonempty grouping sets, with `HAVING`
   applied inside each binding. Each enclosing reference needs an inner equivalent. An equal item
   gives TRUE for `IN`, even alongside NULL items. Without a match, a NULL item or a NULL probe
@@ -717,8 +717,12 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
   predicate can use one independent lookup and gives an empty set when it is FALSE or NULL. The mark requires
   deterministic, nonthrowing residuals and a safe probe and set input. In an equality-only plain set,
   a deterministic checked item that reads only the set row can run after a semi join restricts its input
-  to the exact outer bindings. This rule requires an outer key computed by integer arithmetic over
-  an unfiltered, nonempty scan with safe projections. Each item in a surviving
+  to the exact outer bindings. If the semi join hashes a large outer input with a small estimated key domain,
+  it first groups the distinct binding keys.
+  This rule requires an outer key computed by integer arithmetic over an unfiltered scan with safe projections
+  and a known positive row count. DuckDB can evaluate a checked set eagerly for direct keys or an empty outer
+  scan, so unproven evaluation orders return exit code 4. A remainder proven to fit a narrowing integer cast can
+  be evaluated without a binding guard. Each item in a surviving
   binding is evaluated, including when an earlier item already matched the probe. Other selected
   expressions must be safe to evaluate at their planned location. In a plain set,
   the selected expression may read the enclosing row, the set row or both. The selected expression may

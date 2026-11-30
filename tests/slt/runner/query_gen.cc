@@ -3164,6 +3164,8 @@ class Builder {
       Symbol(")");
       Symbol("%");
       ValueNumber(31);
+      Symbol("+");
+      ValueNumber(1);
       Keyword("AS");
       Keyword("SMALLINT");
       Symbol(")");
@@ -3641,7 +3643,6 @@ class Builder {
       }
     }
     Symbol(")");
-    // Keep the nested draw and some top-level predicates in the same stream.
     // Replace a plain EXISTS draw to keep the other subquery families in their streams.
     Rng computed_rng = item_rng;
     if (!membership && from_->bindings.size() == 1 && c.inner_key->kind == ValueKind::kInteger &&
@@ -3652,10 +3653,13 @@ class Builder {
                            Feature::kIntegerLiteral}) &&
         computed_rng.Percent(75)) {
       tokens_.resize(predicate_start);
+      // This plain branch writes only tokens and feature flags. Its random draws
+      // stay consumed so later clauses keep their own stream positions.
       used_ = original_features;
       ComputedMembershipMark(c, negated, plain_outer_scan && computed_rng.Percent(60));
       return;
     }
+    // Keep the nested draw and some top-level predicates in the same stream.
     const Feature mark_feature =
         residual ? Feature::kResidualMembershipMark : Feature::kKeyedMembershipMark;
     if (grouped_mark) {

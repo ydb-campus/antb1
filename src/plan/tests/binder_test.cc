@@ -10129,20 +10129,44 @@ TEST(BinderTest, CorrelatedMembershipMarkRefusesUnprovedSetsAtTheirOperator) {
 }
 
 TEST(BinderTest, CorrelatedMembershipMarkRestrictsCheckedItemsToUnfilteredBindings) {
-  const auto catalog = MakeCatalog();
+  auto catalog = MakeCatalog();
+  ASSERT_TRUE(
+      catalog.Register("empty", std::make_shared<FakeTable>(testing::AllTypesSchema(), 0)).ok());
+  ASSERT_TRUE(
+      catalog.Register("large", std::make_shared<FakeTable>(testing::AllTypesSchema(), 8192)).ok());
   constexpr std::string_view kCondition =
       "t.i32 IN (SELECT CAST(u.i64 AS SMALLINT) FROM u WHERE u.i16 = t.i16 % 5 + 1) OR t.i32 < 0";
-  for (const std::string_view filter : {"", "t.i16 = 7 AND "}) {
-    const auto sql = std::format("SELECT t.i16 FROM t WHERE {}({})", filter, kCondition);
+  struct Example {
+    std::string_view source;
+    std::string_view filter;
+    bool accepted;
+    bool grouped = false;
+  };
+  for (const auto& [source, filter, accepted, grouped] :
+       {Example{"t", "", true}, Example{"large", "", true, true},
+        Example{"t", "t.i16 = 7 AND ", false}, Example{"empty", "", false},
+        Example{"u", "", false}}) {
+    const auto sql = std::format("SELECT t.i16 FROM {} t WHERE {}({})", source, filter, kCondition);
     SCOPED_TRACE(sql);
     const auto bound = BindSql(sql, catalog);
     ASSERT_TRUE(bound.ok()) << bound.status();
     const auto optimized = Optimize(*bound);
-    if (filter.empty()) {
+    if (accepted) {
       ASSERT_TRUE(optimized.ok()) << optimized.status();
       const auto plan = Explain(*optimized);
-      EXPECT_TRUE(plan.contains("Join SEMI")) << plan;
-      EXPECT_TRUE(plan.contains("Join MARK")) << plan;
+      const auto* mark = testing::FirstJoin(*optimized);
+      ASSERT_NE(mark, nullptr) << plan;
+      EXPECT_EQ(mark->kind, JoinKind::kMark) << plan;
+      const auto* guard = testing::FirstJoin(LogicalPlan{.root = mark->right, .output = {}});
+      ASSERT_NE(guard, nullptr) << plan;
+      EXPECT_EQ(guard->kind, JoinKind::kSemi);
+      EXPECT_EQ(testing::ScannedTable(*guard->left), "u");
+      EXPECT_EQ(testing::ScannedTable(*guard->right), source);
+      const auto* null_mark = testing::FirstJoin(LogicalPlan{.root = mark->left, .output = {}});
+      ASSERT_NE(null_mark, nullptr) << plan;
+      EXPECT_EQ(null_mark->kind, JoinKind::kMark);
+      EXPECT_EQ(testing::ScannedTable(*null_mark->left), source);
+      EXPECT_EQ(std::holds_alternative<GroupAggregateNode>(*guard->right), grouped) << plan;
       EXPECT_EQ(PositionMismatch(*optimized), std::nullopt);
     } else {
       ASSERT_FALSE(optimized.ok()) << Explain(*optimized);

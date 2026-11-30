@@ -4750,6 +4750,30 @@ INTEGER
 10
 11
 
+# A derived outer source and a two-column binding preserve NULL items under NOT IN.
+query II nosort
+SELECT o.key_id, CASE WHEN o.probe NOT IN (SELECT CAST(i.i64 AS SMALLINT) FROM edge i WHERE i.id = o.key_id % 1 + 5 AND i.i32 IS NOT DISTINCT FROM o.key_tag) THEN 1 WHEN o.probe IN (SELECT CAST(i.i64 AS SMALLINT) FROM edge i WHERE i.id = o.key_id % 1 + 5 AND i.i32 IS NOT DISTINCT FROM o.key_tag) THEN 0 ELSE -1 END FROM (SELECT id AS key_id, i32 AS key_tag, i16 AS probe FROM edge) o ORDER BY o.key_id
+----
+INTEGER	INTEGER
+0	1
+1	1
+2	1
+3	1
+4	1
+5	-1
+6	1
+7	1
+8	1
+9	-1
+10	1
+11	1
+
+query I rowsort
+SELECT COUNT(*) FROM fleet f WHERE f.fl_row IN (SELECT CAST(CASE WHEN i.fl_row % 5 BETWEEN 1 AND 3 THEN i.fl_row ELSE 40000 END AS SMALLINT) FROM fleet i WHERE i.fl_row % 5 = f.fl_row % 3 + 1) OR f.fl_row < 0
+----
+BIGINT
+1497
+
 # A checked cast in a qualifying binding still raises when the membership test is a mark.
 statement error out of range for the destination type INT16
 SELECT o.id FROM edge o WHERE o.i16 IN (SELECT CAST(i.i64 AS SMALLINT) FROM edge i WHERE i.id = o.id % 12) OR o.id < 0

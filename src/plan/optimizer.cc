@@ -664,6 +664,12 @@ class ComputeSafety {
     return &it->second;
   }
 
+  bool IntegerCastFits(const Expr& operand, LogicalType type, const LogicalNodePtr& input) {
+    const auto bounds = OperandBounds(operand, input, operand.type);
+    const auto target = RangeOf(type);
+    return bounds && bounds->min >= target.min && bounds->max <= target.max;
+  }
+
  private:
   static bool NarrowExact(LogicalType type) {
     return (IsInteger(type) && type != LogicalType::kHugeInt) ||
@@ -2185,6 +2191,20 @@ bool CanEvaluateUnboundProjection(const Expr& expr, const LogicalNodePtr& input)
   return range != nullptr && range->exact &&
          (range->non_null == 0 ||
           (range->min && *range->min >= target.min && range->max && *range->max <= target.max));
+}
+
+bool CanEvaluateBoundedRemainderCast(const Expr& expr, const LogicalNodePtr& input) {
+  const auto* cast = std::get_if<CastExpr>(&expr.node);
+  if (cast == nullptr || !IsInteger(cast->operand->type) || !IsInteger(expr.type)) {
+    return false;
+  }
+  const auto* op = std::get_if<ArithExpr>(&cast->operand->node);
+  if (op == nullptr || op->op != ArithOp::kModulo) {
+    return false;
+  }
+  ComputeSafety safety;
+  safety.use = ComputeSafety::Use::kScalarKey;
+  return safety.IntegerCastFits(*cast->operand, expr.type, input);
 }
 
 GroupFilterContext GroupFilterContext::ForInput(const LogicalNode& parent) const {
