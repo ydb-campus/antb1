@@ -6,8 +6,10 @@
 // match and the test would pass while testing nothing.
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <format>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -18,6 +20,7 @@
 #include <arrow/api.h>
 #include <gtest/gtest.h>
 
+#include "antb1/common/narrow.h"
 #include "antb1/exec/memory_budget.h"
 #include "antb1/exec/operator.h"
 #include "antb1/exec/physical_planner.h"
@@ -156,6 +159,131 @@ TEST_F(AggregateFilterTest, UsesADenseLookupRangeOnlyWithASufficientlyWidePart) 
   ASSERT_TRUE(control.ok()) << control.status();
   EXPECT_EQ(testing::SingleInt64(*control->rows), 18);
   EXPECT_EQ(control->dropped, 0);
+}
+
+TEST_F(AggregateFilterTest, DenseKeyFilterRespectsTheExactSpanLimits) {
+  constexpr std::string_view kQuery = "SELECT COUNT(*) FROM f JOIN d ON f.k=d.dk";
+  const auto table = [](std::string name, int32_t size, int32_t repeats) {
+    const auto schema = arrow::schema({arrow::field(std::move(name), arrow::int32())});
+    std::vector<std::optional<int32_t>> values;
+    values.reserve(Narrow<std::size_t>(int64_t{size} * repeats));
+    for (int32_t i = 0; i < size * repeats; ++i) {
+      values.emplace_back(i % size);
+    }
+    return std::make_shared<MemoryTable>(
+        schema,
+        arrow::RecordBatchVector{
+            arrow::RecordBatch::Make(schema, int64_t{size} * repeats, {testing::Int32s(values)})},
+        true);
+  };
+  struct Case {
+    int32_t keys;
+    int32_t span;
+    bool filtered;
+  };
+  for (const auto c : {Case{.keys = 1024, .span = 4095, .filtered = false},
+                       Case{.keys = 1024, .span = 4096, .filtered = true},
+                       Case{.keys = 1025, .span = 4100, .filtered = false}}) {
+    SCOPED_TRACE(c.span);
+    const auto result = Execute(kQuery, table("k", c.span, 4), table("dk", c.keys, 1));
+    ASSERT_TRUE(result.ok()) << result.status();
+    EXPECT_EQ(testing::SingleInt64(*result->rows), int64_t{c.keys} * 4);
+    EXPECT_EQ(result->dropped, c.filtered ? int64_t{c.span - c.keys} * 4 : 0);
+  }
+}
+
+TEST_F(AggregateFilterTest, FilteredLookupPlacementPreservesCastsAndDoubleSum) {
+  constexpr int32_t kActors = 100;
+  constexpr int32_t kEvents = 100'000;
+  std::vector<std::optional<int32_t>> actors;
+  std::vector<std::optional<int32_t>> slots;
+  std::vector<std::optional<int32_t>> costs;
+  std::vector<std::optional<double>> scores;
+  actors.reserve(kEvents);
+  slots.reserve(kEvents);
+  costs.reserve(kEvents);
+  scores.reserve(kEvents);
+  for (int32_t i = 0; i < kEvents; ++i) {
+    const int32_t actor = (i % kActors) + 1;
+    actors.emplace_back(actor);
+    slots.emplace_back(101 + ((i / kActors) % 50));
+    costs.emplace_back(actor == 50 ? std::numeric_limits<int32_t>::max() : 2);
+    double score = 0.;
+    if (actor <= 2) {
+      score = actor == 1 ? 1e308 : -1e308;
+    }
+    scores.emplace_back(score);
+  }
+  const auto facts = arrow::schema(
+      {arrow::field("actor", arrow::int32()), arrow::field("slot", arrow::int32()),
+       arrow::field("cost", arrow::int32()), arrow::field("score", arrow::float64())});
+  const auto calendar =
+      arrow::schema({arrow::field("slot", arrow::int32()), arrow::field("bucket", arrow::int32())});
+  std::vector<std::optional<int32_t>> calendar_slots;
+  std::vector<std::optional<int32_t>> buckets;
+  calendar_slots.reserve(1000);
+  buckets.reserve(1000);
+  for (int32_t slot = 1; slot <= 1000; ++slot) {
+    calendar_slots.emplace_back(slot);
+    buckets.emplace_back(slot >= 101 && slot <= 105 ? 10 : (slot % 200) + 1);
+  }
+  const auto lookup =
+      arrow::schema({arrow::field("actor", arrow::int32()), arrow::field("name", arrow::binary())});
+  const auto table = [](const auto& schema, int64_t rows, arrow::ArrayVector arrays) {
+    return std::make_shared<MemoryTable>(
+        schema, arrow::RecordBatchVector{arrow::RecordBatch::Make(schema, rows, std::move(arrays))},
+        true);
+  };
+  for (const bool cast : {true, false}) {
+    plan::Catalog catalog;
+    ASSERT_TRUE(
+        catalog
+            .Register(
+                "facts",
+                table(facts, kEvents,
+                      {testing::Int32s(actors), testing::Int32s(slots), testing::Int32s(costs),
+                       testing::ArrayOf<arrow::DoubleBuilder, double>(arrow::float64(), scores)}))
+            .ok());
+    ASSERT_TRUE(catalog
+                    .Register("calendar",
+                              table(calendar, 1000,
+                                    {testing::Int32s(calendar_slots), testing::Int32s(buckets)}))
+                    .ok());
+    std::vector<std::optional<int32_t>> ids;
+    std::vector<std::optional<std::string>> names;
+    ids.reserve(kActors);
+    names.reserve(kActors);
+    for (int32_t actor = 1; actor <= kActors; ++actor) {
+      // Keep the footer's row count and range in both cases. An unmatched bad cast may
+      // still lie inside the key range a join believes it covers.
+      const int32_t id = cast && actor == 50 ? 1 : actor;
+      ids.emplace_back(id);
+      names.emplace_back(cast ? std::to_string(id) : "matched");
+    }
+    ASSERT_TRUE(catalog
+                    .Register("actors", table(lookup, kActors,
+                                              {testing::Int32s(ids), testing::Strings(names)}))
+                    .ok());
+    const auto sql = sql::Parse(std::format(
+        "SELECT a.name, c.bucket, SUM({}) FROM facts f JOIN calendar c ON f.slot=c.slot "
+        "JOIN actors a ON f.actor=a.actor WHERE c.bucket=10 GROUP BY a.name,c.bucket "
+        "ORDER BY a.name",
+        cast ? "CAST(f.cost AS SMALLINT)" : "f.score"));
+    ASSERT_TRUE(sql);
+    const auto bound = plan::Bind(*sql, catalog, {});
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto optimized = plan::Optimize(*bound);
+    ASSERT_TRUE(optimized.ok()) << optimized.status();
+    const auto result = ExecutePlan(*optimized);
+    ASSERT_TRUE(result.ok()) << result.status();
+    ASSERT_EQ(result->rows->num_rows(), cast ? 99 : 1);
+    if (!cast) {
+      const auto& totals =
+          static_cast<const arrow::DoubleArray&>(*result->rows->column(2)->chunk(0));
+      ASSERT_FALSE(totals.IsNull(0));
+      EXPECT_EQ(totals.Value(0), 0.);
+    }
+  }
 }
 
 // The shape: a grouped aggregate joined to a filtered dimension on the key it groups by. Two of

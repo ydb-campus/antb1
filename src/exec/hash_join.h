@@ -498,10 +498,10 @@ class HashJoinOperator final : public Operator {
   arrow::Result<int64_t> KeepPassingOrPadded(int64_t count, int64_t passing, bool continues);
   // The probe batch's columns of rows `rows` (a Take).
   arrow::Result<arrow::ArrayVector> TakeProbe(std::span<const std::uint32_t> rows);
-  arrow::Result<std::optional<Batch>> GroupedWindow(int field, int64_t begin,
-                                                    std::span<const JoinMatches> matches,
-                                                    int64_t matched);
-  [[nodiscard]] bool CanProbeGroupedValues() const;
+  enum class GroupedLookupMode { kOrdinary, kWindow, kDirect };
+  [[nodiscard]] GroupedLookupMode ChooseGroupedLookup() const;
+  arrow::Result<Batch> GroupedWindow(int field, int64_t begin, std::span<const JoinMatches> matches,
+                                     int64_t matched);
   arrow::Result<std::optional<Batch>> NextGroupedValues();
   arrow::Result<Batch> AssembleGroupedValues(int field, int64_t begin, int64_t rows,
                                              int64_t matched,
@@ -530,7 +530,8 @@ class HashJoinOperator final : public Operator {
   std::vector<plan::ExprPtr> residual_;
   bool prepares_;
   std::optional<int> grouped_lookup_;
-  bool grouped_values_ = false;
+  GroupedLookupMode grouped_mode_ = GroupedLookupMode::kOrdinary;
+  arrow::ArrayVector grouped_placeholders_;
   std::shared_ptr<arrow::Schema> schema_;
   plan::JoinKind kind_;  // the build's
   // A semi, anti or left join with residuals: the columns they read, the probe's, then the build's,

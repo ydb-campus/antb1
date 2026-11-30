@@ -1764,10 +1764,12 @@ int64_t OrderedRows(const LogicalNodePtr& node, std::span<const ColumnId> fixed,
   return ceiling;
 }
 
+}  // namespace
+
 // The guard retains the final projection as well as the producers. A finite LIMIT bounds its
 // rows directly. Without one, require a bounded fixed-width result. Variable data in a top-N
 // and the allocator's actual buffers still have to pass the runtime cap.
-bool FitsOrderedOutput(const LogicalPlan& plan) {
+bool FitsSharedOrderedOutput(const LogicalPlan& plan) {
   const auto& output = std::get<ProjectNode>(*plan.root);
   const auto* limit = std::get_if<LimitNode>(output.input.get());
   const auto limit_rows = limit != nullptr ? limit->limit : std::nullopt;
@@ -1799,6 +1801,8 @@ bool FitsOrderedOutput(const LogicalPlan& plan) {
   const auto& sort = std::get<SortNode>(*(limit != nullptr ? limit->input : output.input));
   return OrderedRows(sort.input, {}, max_rows + 1) <= max_rows;
 }
+
+namespace {
 
 class FilteredGroups {
  public:
@@ -1877,7 +1881,7 @@ class FilteredGroups {
         // A hand-built plan can carry stale slots or malformed maps. Verify all reader paths
         // once, after finding a pair whose scan is actually worth sharing.
         if (!safe_root_.has_value()) {
-          safe_root_ = !PositionMismatch(*ordered_join_) && FitsOrderedOutput(*ordered_join_);
+          safe_root_ = !PositionMismatch(*ordered_join_) && FitsSharedOrderedOutput(*ordered_join_);
         }
         if (!*safe_root_) {
           return std::nullopt;

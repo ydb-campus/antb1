@@ -148,6 +148,7 @@ class VerifiedPlanOperator final : public Operator {
     next_ = 0;
   }
 
+  // SharedPartitionTopN admits only sort types for which RangeEquals agrees with the comparator.
   static bool HasAdjacentTie(const arrow::RecordBatch& rows, const arrow::RecordBatch* previous,
                              std::span<const int> keys) {
     for (int64_t i = 0; i < rows.num_rows(); ++i) {
@@ -288,6 +289,8 @@ bool RequestBoundaryRow(plan::LogicalPlan& fast, const plan::SharedPartitionOrde
   }
   auto project = std::get<plan::ProjectNode>(*fast.root);
   auto limit = std::get<plan::LimitNode>(*project.input);
+  // SharedPartitionTopN rejected INT64_MAX, so incrementing is safe. If the widened plan's
+  // limit is INT64_MAX, its sharing search can decline and leave the independent plan available.
   limit.limit = order.limit + 1;
   project.input = std::make_shared<plan::LogicalNode>(std::move(limit));
   fast.root = std::make_shared<plan::LogicalNode>(std::move(project));

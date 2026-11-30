@@ -1,6 +1,7 @@
 #include "../aggregate_placement.h"
 
 #include <format>
+#include <limits>
 #include <numeric>
 #include <string>
 #include <string_view>
@@ -252,34 +253,49 @@ TEST(AggregatePlacementTest, PricesPartialGroupingAfterAFilteredLookup) {
     bool known_slots = true;
     bool known_calendar_keys = true;
     bool known_buckets = true;
+    bool date_slots = false;
     std::string_view select = "c.bucket = 10";
+    std::string_view amount = "e.score";
     bool expect_partial = false;
     bool expect_ordinary = false;
   };
   for (const auto& c :
-       {Case{.expect_partial = true}, Case{.last_slot = 1100}, Case{.first_slot = 0},
-        Case{.first_slot = 1, .last_slot = kCalendar}, Case{.known_slots = false},
-        Case{.known_calendar_keys = false}, Case{.calendar_max = 2000}, Case{.calendar_nulls = 1},
-        Case{.known_buckets = false}, Case{.last_bucket = 10, .expect_ordinary = true},
+       {Case{.expect_partial = true},
+        Case{.last_slot = 1100},
+        Case{.first_slot = 0},
+        Case{.first_slot = 1, .last_slot = kCalendar},
+        Case{.known_slots = false},
+        Case{.known_calendar_keys = false},
+        Case{.calendar_max = 2000},
+        Case{.calendar_nulls = 1},
+        Case{.known_buckets = false},
+        Case{.last_bucket = 10, .expect_ordinary = true},
         Case{.select = "c.bucket = 10 AND c.slot > 120"},
         Case{.select = "c.bucket = 10 AND c.bucket IN (20, 21)"},
         Case{.select = "c.bucket = 10 AND c.bucket IN (10, 11)", .expect_partial = true},
-        Case{.select = "c.slot = 105"}}) {
+        Case{.select = "c.slot = 105"},
+        Case{.select = "c.bucket = 999"},
+        Case{.select = "c.bucket = 10 AND c.slot IN (101,102)"},
+        Case{.amount = "CAST(e.score AS BIGINT)", .expect_partial = true},
+        Case{.date_slots = true, .expect_partial = true},
+        Case{.amount = "e.real_score"},
+        Case{.amount = "CAST(e.score AS HUGEINT)"}}) {
     SCOPED_TRACE(std::format("fact [{},{}], lookup end {}, nulls {}, bucket end {}, filter {}",
                              c.first_slot, c.last_slot, c.calendar_max, c.calendar_nulls,
                              c.last_bucket, c.select));
     Catalog catalog;
+    const auto slot_type = c.date_slots ? arrow::date32() : arrow::int32();
     const auto events = std::make_shared<testing::FakeTable>(
-        arrow::schema({arrow::field("actor", arrow::int32()), arrow::field("slot", arrow::int32()),
-                       arrow::field("score", arrow::int32())}),
+        arrow::schema({arrow::field("actor", arrow::int32()), arrow::field("slot", slot_type),
+                       arrow::field("score", arrow::int32()),
+                       arrow::field("real_score", arrow::float64())}),
         kEvents);
     events->WithStats(0, 0, {.min = 1, .max = kActors, .rows = kEvents});
     if (c.known_slots) {
       events->WithStats(0, 1, {.min = c.first_slot, .max = c.last_slot, .rows = kEvents});
     }
     const auto calendar = std::make_shared<testing::FakeTable>(
-        arrow::schema(
-            {arrow::field("slot", arrow::int32()), arrow::field("bucket", arrow::int32())}),
+        arrow::schema({arrow::field("slot", slot_type), arrow::field("bucket", arrow::int32())}),
         kCalendar);
     if (c.known_calendar_keys) {
       calendar->WithStats(
@@ -298,10 +314,10 @@ TEST(AggregatePlacementTest, PricesPartialGroupingAfterAFilteredLookup) {
     ASSERT_TRUE(catalog.Register("calendar", calendar).ok());
     ASSERT_TRUE(catalog.Register("actors", actors).ok());
     const auto plan =
-        BindSql(std::format("SELECT a.name, c.bucket, SUM(e.score) FROM events e "
+        BindSql(std::format("SELECT a.name, c.bucket, SUM({}) FROM events e "
                             "JOIN calendar c ON e.slot = c.slot JOIN actors a ON e.actor = a.actor "
                             "WHERE {} GROUP BY a.name, c.bucket",
-                            c.select),
+                            c.amount, c.select),
                 catalog);
     ASSERT_TRUE(plan.ok()) << plan.status();
     const auto placements = AggregatePlacements(*plan);
@@ -310,6 +326,8 @@ TEST(AggregatePlacementTest, PricesPartialGroupingAfterAFilteredLookup) {
     EXPECT_EQ(placement.filtered_lookup, c.expect_partial);
     if (c.expect_partial) {
       EXPECT_EQ(placement.verdict, AggregatePlacement::Verdict::kWorth);
+      // The estimate assigns all five selected calendar keys to the event range of 50
+      // slots. The footer statistics cannot establish where those five keys lie.
       EXPECT_EQ(placement.rows_below, 10'000);
       EXPECT_EQ(placement.groups, 100);
     } else if (!c.expect_ordinary) {
@@ -327,7 +345,101 @@ TEST(AggregatePlacementTest, PricesPartialGroupingAfterAFilteredLookup) {
       EXPECT_EQ(Explain(Optimized(optimized)), text);
     };
     check_partial(*plan);
-    if (c.select != "c.bucket = 10") {
+    if (c.expect_partial && !c.date_slots && c.select == "c.bucket = 10" && c.amount == "e.score") {
+      const auto& outer = std::get<JoinNode>(*placement.join);
+      const auto& source = placement.left_is_aggregated ? outer.left : outer.right;
+      const auto& inner = std::get<JoinNode>(*source);
+      const bool fact_left = std::holds_alternative<ScanNode>(*inner.left);
+      const auto check_lookup = [&](std::string_view name, auto edit, bool accepts = false) {
+        SCOPED_TRACE(name);
+        auto changed = inner;
+        auto& fact = fact_left ? changed.left : changed.right;
+        auto& lookup = fact_left ? changed.right : changed.left;
+        edit(changed, fact, lookup);
+        const auto replace = [&](auto& self, const LogicalNodePtr& node) -> LogicalNodePtr {
+          if (node == source) {
+            return std::make_shared<LogicalNode>(changed);
+          }
+          auto inputs = InputsOf(*node);
+          for (auto& input : inputs) {
+            input = self(self, input);
+          }
+          return WithInputs(*node, std::move(inputs));
+        };
+        const auto plans =
+            AggregatePlacements({.root = replace(replace, plan->root), .output = plan->output});
+        ASSERT_EQ(plans.size(), 1U);
+        EXPECT_EQ(plans.front().filtered_lookup, accepts);
+      };
+      check_lookup(
+          "fact on the other side",
+          [](JoinNode& join, auto&, auto&) {
+            std::swap(join.left, join.right);
+            std::swap(join.keys.front().left, join.keys.front().right);
+          },
+          true);
+      check_lookup("NULL-equal key",
+                   [](JoinNode& join, auto&, auto&) { join.keys.front().null_equal = true; });
+      check_lookup("pad unmatched rows",
+                   [](JoinNode& join, auto&, auto&) { join.kind = JoinKind::kFull; });
+      check_lookup("two keys",
+                   [](JoinNode& join, auto&, auto&) { join.keys.push_back(join.keys.front()); });
+      check_lookup("unknown fact cardinality", [&](JoinNode&, auto& fact, auto&) {
+        auto scan = std::get<ScanNode>(*fact);
+        auto unknown = std::make_shared<testing::FakeTable>(events->schema(), std::nullopt);
+        unknown->WithStats(0, 0, {.min = 1, .max = kActors, .rows = kEvents})
+            .WithStats(0, 1, {.min = 101, .max = 150, .rows = kEvents});
+        scan.table = std::move(unknown);
+        fact = std::make_shared<LogicalNode>(std::move(scan));
+      });
+
+      const auto change_lookup_stats = [&](std::optional<int64_t> rows, int64_t last_bucket,
+                                           int64_t null_slots = 0) {
+        return [&, rows, last_bucket, null_slots](JoinNode&, auto&, auto& lookup) {
+          auto filter = std::get<FilterNode>(*lookup);
+          auto scan = std::get<ScanNode>(*filter.input);
+          auto stats = std::make_shared<testing::FakeTable>(calendar->schema(), rows);
+          stats
+              ->WithStats(0, 0,
+                          {.min = 1, .max = kCalendar, .null_count = null_slots, .rows = kCalendar})
+              .WithStats(0, 1, {.min = 1, .max = last_bucket, .rows = kCalendar});
+          scan.table = std::move(stats);
+          filter.input = std::make_shared<LogicalNode>(std::move(scan));
+          lookup = std::make_shared<LogicalNode>(std::move(filter));
+        };
+      };
+      check_lookup("unknown lookup cardinality", change_lookup_stats(std::nullopt, 200));
+      check_lookup("empty lookup", change_lookup_stats(0, 200));
+      check_lookup("all lookup slots NULL", change_lookup_stats(kCalendar, 200, kCalendar));
+      check_lookup("estimated slice outside the filter range", change_lookup_stats(kCalendar, 5));
+      check_lookup("slice at least as wide as the probe range", change_lookup_stats(kCalendar, 10));
+      const auto change_fact_stats = [&](int64_t null_slots) {
+        return [&, null_slots](JoinNode&, auto& fact, auto&) {
+          auto scan = std::get<ScanNode>(*fact);
+          auto stats = std::make_shared<testing::FakeTable>(events->schema(), kEvents);
+          stats->WithStats(0, 0, {.min = 1, .max = kActors, .rows = kEvents})
+              .WithStats(0, 1, {.min = 101, .max = 150, .null_count = null_slots, .rows = kEvents});
+          scan.table = std::move(stats);
+          fact = std::make_shared<LogicalNode>(std::move(scan));
+        };
+      };
+      check_lookup("no non-NULL probe keys", change_fact_stats(kEvents));
+      check_lookup("ordinary estimate already larger", change_fact_stats(kEvents - 1000));
+      check_lookup("lookup filter over a projection", [](JoinNode&, auto&, auto& lookup) {
+        auto filter = std::get<FilterNode>(*lookup);
+        ProjectNode project{.input = filter.input};
+        const auto& scan = std::get<ScanNode>(*filter.input);
+        int position = 0;
+        for (const auto id : scan.ids) {
+          project.columns.push_back(
+              BoundColumn{.index = position++, .id = id, .type = LogicalType::kInteger});
+          project.ids.push_back(id);
+        }
+        filter.input = std::make_shared<LogicalNode>(std::move(project));
+        lookup = std::make_shared<LogicalNode>(std::move(filter));
+      });
+    }
+    if (c.select != "c.bucket = 10" || c.amount != "e.score") {
       continue;
     }
     const auto late = BindSql(
@@ -398,6 +510,74 @@ TEST(AggregatePlacementTest, SharesExactPartialsBelowTheFinalDecimalRollup) {
     if (shared != groups.end()) {
       EXPECT_EQ(shared->members.size(), 2U);
       EXPECT_FALSE(shared->separate_partition_states);
+    }
+    if (!c.shares) {
+      continue;
+    }
+
+    const auto no_sharing_through = [&](bool outer_join) {
+      const auto change_rollup = [&](auto& self, const LogicalNodePtr& node) -> LogicalNodePtr {
+        const auto* aggregate = std::get_if<GroupAggregateNode>(node.get());
+        const auto* join =
+            aggregate == nullptr ? nullptr : std::get_if<JoinNode>(aggregate->input.get());
+        if (join != nullptr && std::ranges::any_of(aggregate->aggregates, [](const auto& call) {
+              return call.arg && call.arg->type.width() == LogicalType::kMaxDecimalWidth;
+            })) {
+          auto changed = *join;
+          if (outer_join) {
+            changed.kind = JoinKind::kLeft;
+          } else {
+            changed.left =
+                std::make_shared<LogicalNode>(LimitNode{.input = changed.left, .limit = kEvents});
+          }
+          return WithInputs(*node, {std::make_shared<LogicalNode>(std::move(changed))});
+        }
+        auto inputs = InputsOf(*node);
+        for (auto& input : inputs) {
+          input = self(self, input);
+        }
+        return WithInputs(*node, std::move(inputs));
+      };
+      const auto revised = MaterializableSubPlans(
+          {.root = change_rollup(change_rollup, optimized.root), .output = optimized.output});
+      EXPECT_FALSE(std::ranges::any_of(
+          revised, [](const auto& group) { return group.combined_producer != nullptr; }));
+    };
+    no_sharing_through(/*outer_join=*/true);
+    no_sharing_through(/*outer_join=*/false);
+
+    // The rewrite already exists. Change only the scan sizes so we exercise the
+    // rollup proof independently of the gate that originally placed its partials.
+    const auto huge_events =
+        std::make_shared<testing::FakeTable>(events->schema(), std::numeric_limits<int64_t>::max());
+    const auto huge_actors =
+        std::make_shared<testing::FakeTable>(actors->schema(), std::numeric_limits<int64_t>::max());
+    const auto many_events = std::make_shared<testing::FakeTable>(events->schema(), 50'000'000'000);
+    const auto unknown_actors =
+        std::make_shared<testing::FakeTable>(actors->schema(), std::nullopt);
+    for (const auto& [events_stats, actor_stats] :
+         {std::pair(huge_events, huge_actors), std::pair(events, unknown_actors),
+          std::pair(many_events, huge_actors)}) {
+      const auto replace_scans = [&](auto& self, const LogicalNodePtr& node) -> LogicalNodePtr {
+        if (const auto* scan = std::get_if<ScanNode>(node.get())) {
+          auto revised = *scan;
+          if (revised.table == events) {
+            revised.table = events_stats;
+          } else if (revised.table == actors) {
+            revised.table = actor_stats;
+          }
+          return std::make_shared<LogicalNode>(std::move(revised));
+        }
+        auto inputs = InputsOf(*node);
+        for (auto& input : inputs) {
+          input = self(self, input);
+        }
+        return WithInputs(*node, std::move(inputs));
+      };
+      const auto revised = MaterializableSubPlans(
+          {.root = replace_scans(replace_scans, optimized.root), .output = optimized.output});
+      EXPECT_FALSE(std::ranges::any_of(
+          revised, [](const auto& group) { return group.combined_producer != nullptr; }));
     }
   }
 }

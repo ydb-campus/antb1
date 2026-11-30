@@ -59,6 +59,10 @@ struct SharedPartitionOrder {
 
 std::optional<SharedPartitionOrder> SharedPartitionTopN(const LogicalPlan& plan);
 
+// Whether the ordered result can fit the guard's buffer. The caller has checked positions and
+// established FullyOrderedJoin or SharedPartitionTopN.
+bool FitsSharedOrderedOutput(const LogicalPlan& plan);
+
 // Index parents once so a shared producer can find restrictions common to all its readers.
 // A consumer with no restriction on a key needs its full domain.
 class SharedConsumerFilters {

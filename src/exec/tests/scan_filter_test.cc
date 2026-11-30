@@ -313,6 +313,13 @@ TEST_F(ScanFilterTest, DenseKeyRangeIntersectsAnUnalignedSelection) {
   }
   EXPECT_EQ(dropped->load(), 6);
 
+  const auto short_array = testing::Int32s({2, 3, std::nullopt, 4, 6});
+  const plan::ScanValues short_values{.array = short_array, .strings = {}, .rows = 5};
+  std::uint8_t rest = 0xff;
+  ASSERT_TRUE((*filter)->Apply(0, short_values, 1, &rest).ok());
+  EXPECT_EQ(rest, 0xd5);
+  EXPECT_EQ(dropped->load(), 9);
+
   auto sparse = KeyFilter::Make(3, nullptr);
   ASSERT_TRUE(sparse.ok()) << sparse.status();
   ASSERT_NE(*sparse, nullptr);

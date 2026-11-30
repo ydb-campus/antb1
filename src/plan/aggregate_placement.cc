@@ -18,6 +18,7 @@
 #include "antb1/common/int128.h"
 #include "antb1/common/narrow.h"
 #include "antb1/plan/logical_plan.h"
+#include "antb1/plan/optimizer.h"
 
 #include "compute_safety.h"
 #include "join_order.h"
@@ -297,9 +298,9 @@ std::optional<int64_t> JoinRows(const JoinNode& join) {
 
 // The candidate partial can sit above a small filtered lookup, with one of its grouping
 // columns fixed by that lookup. Price the surviving lookup keys against the fact's key domain
-// when that domain is contained in a larger, dense lookup domain. A footer has no correlation
-// between the lookup key and the filter column, so overlap of the selected keys with the fact
-// range is a costing assumption. No filter or rewrite legality depends on it.
+// when that domain is contained in a larger lookup range whose width equals its row count. This
+// is consistent with dense, unique keys, but does not prove uniqueness. For costing, assume
+// the selected lookup keys all fall within the fact range. Neither assumption proves legality.
 struct LookupSlice {
   ColumnId fixed_key;
   int64_t estimated_rows;
@@ -576,7 +577,15 @@ std::optional<AggregatePlacement> PlacementAt(const LogicalNodePtr& node,
   out.groups = DistinctValues(*aggregated_side, out.pre_grouping);
   if (Judge(out) == AggregatePlacement::Verdict::kNoReduction && join.kind == JoinKind::kInner &&
       out.rows_below && *out.rows_below > 0 && out.rows_now &&
-      std::ranges::none_of(aggregate->aggregates, CanFailOnGroup)) {
+      std::ranges::all_of(aggregate->aggregates,
+                          [](const AggregateCall& call) {
+                            return !CanFailOnGroup(call) &&
+                                   (call.kind == AggKind::kCount || !call.arg ||
+                                    call.arg->type != LogicalType::kDouble);
+                          }) &&
+      std::ranges::none_of(aggregate->keys, [](const BoundColumn& key) {
+        return key.type == LogicalType::kDouble;
+      })) {
     if (const auto slice = EstimateLookupSlice(*aggregated_side, out.pre_grouping);
         slice && slice->estimated_rows > *out.rows_below) {
       auto domains = EachDistinctValues(*aggregated_side, out.pre_grouping);
@@ -822,6 +831,10 @@ std::optional<LogicalNodePtr> Exchange(const AggregatePlacement& placement, Colu
       }
       std::vector<ColumnId> reads;
       for (const ExprPtr& expr : compute->exprs) {
+        // The filtered lookup estimate cannot prove that later joins match every row.
+        if (placement.filtered_lookup && !CanEvaluateOnUnmatchedRow(*expr, aggregated_side)) {
+          return std::nullopt;
+        }
         CollectColumnIds(*expr, reads);
       }
       if (std::ranges::any_of(

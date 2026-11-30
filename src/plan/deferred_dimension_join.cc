@@ -339,7 +339,8 @@ std::optional<Reduced> Rewrite::Tree(const LogicalNodePtr& node) {
 
 std::optional<LogicalPlan> Rewrite::Run(const LogicalPlan& plan) {
   const auto* sort = FullyOrderedJoin(plan);
-  if (sort == nullptr && !SharedPartitionTopN(plan)) {
+  const bool partial_order = sort == nullptr;
+  if (partial_order && !SharedPartitionTopN(plan)) {
     return std::nullopt;
   }
   const auto* output = std::get_if<ProjectNode>(plan.root.get());
@@ -353,6 +354,9 @@ std::optional<LogicalPlan> Rewrite::Run(const LogicalPlan& plan) {
   root_ = plan.root.get();
   auto fast = Tree(sort->input);
   if (!fast || business_field_ == -1 || !dimension_.table || PositionMismatch(plan)) {
+    return std::nullopt;
+  }
+  if (partial_order && !FitsSharedOrderedOutput(plan)) {
     return std::nullopt;
   }
   if (!HasType(*dimension_.table->schema(), business_field_, LogicalType::kVarchar)) {
