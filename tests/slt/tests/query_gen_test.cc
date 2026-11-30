@@ -6298,7 +6298,8 @@ TEST(QueryGenerator, CorrelatedMembershipDrawsBothPolarities) {
         ASSERT_NE(input, nullptr);
         EXPECT_EQ(input->query->where.size(), 1U);
       }
-    } else {
+    } else if (!q.features.Contains(
+                   {Feature::kKeylessMembership, Feature::kDeferredMembershipMark})) {
       EXPECT_FALSE(set.where.empty());
     }
     const bool mixed = q.features.Has(Feature::kMixedMembershipItem);
@@ -6313,7 +6314,7 @@ TEST(QueryGenerator, CorrelatedMembershipDrawsBothPolarities) {
                !q.features.Has(Feature::kResidualMembershipMark) && parsed->from.size() == 1) {
       ++retained_plain;
     }
-    if (keyless) {
+    if (keyless && !set.where.empty()) {
       ASSERT_EQ(set.where.size(), 1U);
       if (const auto* predicate = std::get_if<sql::BinaryExpr>(&set.where.front())) {
         EXPECT_EQ(predicate->op, sql::BinaryOp::kLt);
@@ -6323,6 +6324,8 @@ TEST(QueryGenerator, CorrelatedMembershipDrawsBothPolarities) {
         EXPECT_TRUE(gate->negated);
         EXPECT_TRUE(q.features.Has(Feature::kResidualMembershipMark));
       }
+    }
+    if (keyless) {
       ASSERT_NE(set.items.front().expr(), nullptr);
       const auto& item = *set.items.front().expr();
       const auto* arithmetic = std::get_if<sql::BinaryExpr>(&item);
@@ -6334,6 +6337,7 @@ TEST(QueryGenerator, CorrelatedMembershipDrawsBothPolarities) {
       ASSERT_NE(selected, nullptr);
       ASSERT_NE(set.from.front().table(), nullptr);
       if (selected->qualifier == set.from.front().table()->name) {
+        EXPECT_FALSE(set.where.empty());
         ++keyless_inner_item;
       } else {
         ++keyless_outer_item;
@@ -6459,7 +6463,8 @@ TEST(QueryGenerator, KeylessDeferredMembershipMarksDrawBothItemShapes) {
       MakeOver(BoundedMembershipTables(), 71, {.supported = supported, .target_percent = 0});
   bool outer_item = false;
   bool inner_item = false;
-  for (uint64_t i = 0; i < 8000 && !(outer_item && inner_item); ++i) {
+  bool projection_only = false;
+  for (uint64_t i = 0; i < 8000 && !(outer_item && inner_item && projection_only); ++i) {
     const auto q = gen.Generate(i);
     if (!q.features.Has(Feature::kDeferredMembershipMark)) {
       continue;
@@ -6477,11 +6482,13 @@ TEST(QueryGenerator, KeylessDeferredMembershipMarksDrawBothItemShapes) {
       inner_item = true;
     } else {
       EXPECT_NE(AsColumn(*item), nullptr);
-      outer_item = true;
+      projection_only |= blocks.front()->query->where.empty();
+      outer_item |= !blocks.front()->query->where.empty();
     }
   }
   EXPECT_TRUE(outer_item);
   EXPECT_TRUE(inner_item);
+  EXPECT_TRUE(projection_only);
 }
 
 TEST(QueryGenerator, GroupedMembershipMarksKeepTheGrouping) {

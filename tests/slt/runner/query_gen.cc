@@ -3299,6 +3299,7 @@ class Builder {
         (outer_item || (item->kind == ValueKind::kInteger &&
                         allowed_.Contains({Feature::kArithmetic, Feature::kIntegerLiteral}))) &&
         deferred_rng.Percent(50);
+    const bool projection_only_mark = deferred_keyless && outer_item && deferred_rng.Percent(50);
     if (grouped_item) {
       if (grouped_count || grouped_min) {
         used_.Add(grouped_count ? Feature::kCountColumn : Feature::kMin);
@@ -3333,6 +3334,12 @@ class Builder {
     Keyword("FROM");
     used_.Add(Feature::kTableName);
     tokens_.push_back({.kind = Token::Kind::kIdentifier, .text = c.inner->name});
+    if (projection_only_mark) {
+      used_.Add(Feature::kKeylessMembership);
+      Symbol(")");
+      membership_mark(Feature::kDeferredMembershipMark);
+      return;
+    }
     Keyword("WHERE");
     if (keyless_membership) {
       used_.Add(Feature::kKeylessMembership);

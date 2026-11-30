@@ -385,6 +385,63 @@ TEST(Session, DeferredMembershipMarkRefusesAnUnsafeOuterSubquery) {
       << result.status();
 }
 
+TEST(Session, ProjectionOnlyMembershipMarkUsesOneBuildRow) {
+  auto session = engine::Session::Make({.threads = 1, .memory_limit = 192 * 1024}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("edge", {Fixture("edge.parquet")}).ok());
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  const std::string sql =
+      "SELECT COUNT(*) FROM edge o WHERE o.id IN (SELECT o.id FROM fleet f) OR o.id < 0";
+  const auto count = Count(*session, sql);
+  ASSERT_TRUE(count.ok()) << count.status();
+  EXPECT_EQ(*count, 12);
+  const auto profile = session->ExplainAnalyze(sql);
+  ASSERT_TRUE(profile.ok()) << profile.status();
+  ASSERT_NE(profile->root, nullptr);
+  const auto* build = FindNode(*profile->root, "HashBuild");
+  ASSERT_NE(build, nullptr);
+  EXPECT_EQ(build->rows(), 1);
+}
+
+TEST(Session, ProjectionOnlyMembershipMarkHashesBothCoalesceOrders) {
+  auto session = engine::Session::Make({.threads = 1, .memory_limit = 512 * 1024}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  struct TestCase {
+    std::string_view item;
+    std::string_view inner_value;
+    int64_t matches;
+  };
+  for (const auto& test : {
+           TestCase{.item = "COALESCE(i.v, o.id)", .inner_value = "fl_row", .matches = 1024},
+           TestCase{.item = "COALESCE(o.v, i.v)", .inner_value = "fl_row", .matches = 1023},
+           TestCase{.item = "COALESCE(i.v, o.id)",
+                    .inner_value = "CAST(0 AS SMALLINT)",
+                    .matches = 1024},
+       }) {
+    const auto sql = std::format(
+        "SELECT COUNT(*) FROM (SELECT fl_row AS id, "
+        "CASE WHEN fl_row = 1024 THEN NULL ELSE fl_row END AS v "
+        "FROM fleet WHERE fl_row >= 1024 AND fl_row < 2048) o WHERE o.id IN "
+        "(SELECT {} FROM (SELECT CASE WHEN fl_row = 1023 THEN NULL ELSE {} END AS v "
+        "FROM fleet WHERE fl_row < 1024) i) OR o.id < 0",
+        test.item, test.inner_value);
+    SCOPED_TRACE(sql);
+    const auto count = Count(*session, sql);
+    ASSERT_TRUE(count.ok()) << count.status();
+    EXPECT_EQ(*count, test.matches);
+    const auto profile = session->ExplainAnalyze(sql);
+    ASSERT_TRUE(profile.ok()) << profile.status();
+    ASSERT_NE(profile->root, nullptr);
+    const auto* lookup = FindNode(*profile->root, "HashJoin");
+    ASSERT_NE(lookup, nullptr);
+    EXPECT_TRUE(lookup->detail().contains("NULL-AWARE MARK"));
+    for (const auto& metric : lookup->metrics()) {
+      if (metric.name == "pairs") {
+        EXPECT_EQ(metric.value, 0);
+      }
+    }
+  }
+}
+
 TEST(Session, DeferredMembershipMarkKeepsTheKeylessBuildForASmallProbe) {
   auto session = engine::Session::Make({.threads = 1, .memory_limit = 384 * 1024}).ValueOrDie();
   ASSERT_TRUE(session->RegisterParquet("edge", {Fixture("edge.parquet")}).ok());

@@ -10431,6 +10431,55 @@ TEST(BinderTest, DeferredMembershipMarkRestrictsNullPairsOnlyForEligibleCoalesce
   }
 }
 
+TEST(BinderTest, ProjectionOnlyMembershipMarkUsesOneWitness) {
+  const auto catalog = MakeCatalog();
+  for (const std::string_view set : {
+           "SELECT t.i32 FROM u",
+           "SELECT t.i32 FROM u WHERE u.i16 > 0",
+           "SELECT t.i32 AS value FROM u ORDER BY value",
+       }) {
+    SCOPED_TRACE(set);
+    const auto bound =
+        BindSql(std::format("SELECT t.i16 FROM t WHERE t.i32 IN ({}) OR t.i16 = 0", set), catalog);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto optimized = Optimize(*bound);
+    ASSERT_TRUE(optimized.ok()) << optimized.status();
+    const auto plan = Explain(*optimized);
+    EXPECT_EQ(CountOf(plan, "Join MARK"), 1U) << plan;
+    const auto* mark = testing::FirstJoin(*optimized);
+    ASSERT_NE(mark, nullptr);
+    EXPECT_TRUE(mark->keys.empty());
+    EXPECT_TRUE(mark->residual.empty());
+    const auto* limit = std::get_if<LimitNode>(mark->right.get());
+    ASSERT_NE(limit, nullptr) << plan;
+    EXPECT_EQ(limit->limit, 1);
+    EXPECT_EQ(PositionMismatch(*optimized), std::nullopt);
+  }
+}
+
+TEST(BinderTest, ProjectionOnlyMembershipMarkRefusesCheckedExpressions) {
+  const auto catalog = MakeCatalog();
+  for (const auto& [set, reason] : {
+           std::pair{"SELECT CAST(t.i64 AS SMALLINT) FROM u",
+                     "potentially failing membership projection"},
+           std::pair{"SELECT t.i32 FROM u WHERE CAST(u.i64 AS SMALLINT) > 0",
+                     "potentially failing set input"},
+           std::pair{"SELECT t.i32 FROM u ORDER BY CAST(u.i64 AS SMALLINT)", "ORDER BY item"},
+       }) {
+    const auto sql = std::format("SELECT t.i16 FROM t WHERE t.i32 IN ({}) OR t.i16 = 0", set);
+    SCOPED_TRACE(sql);
+    const auto bound = BindSql(sql, catalog);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto optimized = Optimize(*bound);
+    ASSERT_FALSE(optimized.ok()) << Explain(*optimized);
+    const auto detail = GetSqlError(optimized.status());
+    ASSERT_NE(detail, nullptr);
+    EXPECT_EQ(detail->kind(), kUnsupported);
+    EXPECT_EQ(SpanText(sql, optimized.status()), "IN");
+    EXPECT_TRUE(optimized.status().message().contains(reason)) << optimized.status();
+  }
+}
+
 TEST(BinderTest, MaterializedMembershipMarkKeepsGroupingWhenItReducesTheBuild) {
   auto catalog = MakeCatalog();
   const auto repeated = std::make_shared<FakeTable>(testing::AllTypesSchema(), 100);
