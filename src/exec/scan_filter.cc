@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -366,8 +367,11 @@ class PredicateScanFilter final : public plan::ScanFilter {
 class KeyScanFilter final : public plan::ScanFilter {
  public:
   KeyScanFilter(std::shared_ptr<const KeyFilter> filter, int column,
-                std::shared_ptr<std::atomic<int64_t>> dropped)
-      : filter_(std::move(filter)), columns_{column}, dropped_(std::move(dropped)) {}
+                std::shared_ptr<std::atomic<int64_t>> dropped, bool use_dense_range)
+      : filter_(std::move(filter)),
+        columns_{column},
+        dropped_(std::move(dropped)),
+        use_dense_range_(use_dense_range) {}
 
   [[nodiscard]] const std::vector<int>& columns() const override { return columns_; }
 
@@ -392,6 +396,18 @@ class KeyScanFilter final : public plan::ScanFilter {
     }
     if (offset < 0 || offset > std::numeric_limits<int64_t>::max() - values.rows) {
       return arrow::Status::Invalid("a scan filter's offset is outside the selection: ", offset);
+    }
+    if (const auto range = filter_->dense_range(); use_dense_range_ && range) {
+      switch (values.array->type_id()) {
+        case arrow::Type::INT32:
+          return ApplyRange(static_cast<const arrow::Int32Array&>(*values.array), *range, offset,
+                            selected);
+        case arrow::Type::INT64:
+          return ApplyRange(static_cast<const arrow::Int64Array&>(*values.array), *range, offset,
+                            selected);
+        default:
+          break;
+      }
     }
     // KeyHashes, not a hash of our own: the build hashed with it (JoinBuildPart's HashRows), and a
     // hash that differed by one bit would make the filter miss rows the join must keep.
@@ -443,9 +459,52 @@ class KeyScanFilter final : public plan::ScanFilter {
   }
 
  private:
+  template <typename Array>
+  arrow::Status ApplyRange(const Array& array, std::pair<int64_t, int64_t> range, int64_t offset,
+                           std::uint8_t* selected) const {
+    const auto* values = array.raw_values();
+    const auto* validity = array.null_bitmap_data();
+    int64_t dropped = 0;
+    constexpr int64_t kRowsPerByte = 8;
+    int64_t row = 0;
+    const auto keep_row = [&](int64_t i) {
+      return (validity == nullptr || BitAt(validity, array.offset() + i)) &&
+             values[i] >= range.first && values[i] <= range.second;
+    };
+    const auto apply_one = [&](int64_t i) {
+      const int64_t bit = offset + i;
+      if (BitAt(selected, bit) && !keep_row(i)) {
+        ++dropped;
+        arrow::bit_util::ClearBit(selected, bit);
+      }
+    };
+    while (row < array.length() && (offset + row) % kRowsPerByte != 0) {
+      apply_one(row);
+      ++row;
+    }
+    for (; row <= array.length() - kRowsPerByte; row += kRowsPerByte) {
+      unsigned mask = 0;
+      for (unsigned i = 0; i < kRowsPerByte; ++i) {
+        mask |= static_cast<unsigned>(keep_row(row + i)) << i;
+      }
+      auto& byte = selected[(offset + row) / kRowsPerByte];
+      const unsigned before = byte;
+      dropped += std::popcount(before & ~mask);
+      byte = static_cast<std::uint8_t>(before & mask);
+    }
+    for (; row < array.length(); ++row) {
+      apply_one(row);
+    }
+    if (dropped_ != nullptr && dropped > 0) {
+      dropped_->fetch_add(dropped, std::memory_order_relaxed);
+    }
+    return arrow::Status::OK();
+  }
+
   std::shared_ptr<const KeyFilter> filter_;
   std::vector<int> columns_;
   std::shared_ptr<std::atomic<int64_t>> dropped_;  // nullptr: the scan is not counting
+  bool use_dense_range_;
 };
 
 constexpr int64_t kMissingPeriod = std::numeric_limits<int64_t>::min();
@@ -762,14 +821,15 @@ bool PushableToScan(const plan::Predicate& predicate) {
 
 arrow::Result<std::shared_ptr<const plan::ScanFilter>> MakeKeyScanFilter(
     std::shared_ptr<const KeyFilter> filter, int column,
-    std::shared_ptr<std::atomic<int64_t>> dropped) {
+    std::shared_ptr<std::atomic<int64_t>> dropped, bool use_dense_range) {
   if (filter == nullptr) {
     return arrow::Status::Invalid("a key scan filter without a filter");
   }
   if (column < 0) {
     return arrow::Status::Invalid("a key scan filter on a column outside the scan");
   }
-  return std::make_shared<KeyScanFilter>(std::move(filter), column, std::move(dropped));
+  return std::make_shared<KeyScanFilter>(std::move(filter), column, std::move(dropped),
+                                         use_dense_range);
 }
 
 arrow::Result<std::shared_ptr<const plan::ScanFilter>> MakeScanFilter(

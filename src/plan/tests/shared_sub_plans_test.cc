@@ -38,6 +38,90 @@ LogicalPlan Planned(std::string_view sql) {
   return plan.ok() ? Optimized(*plan) : LogicalPlan{};
 }
 
+TEST(SharedSubPlansTest, TopNPartitionGuardNeedsProjectedComparableKeysAndAnExtraRow) {
+  const auto catalog = MakeCatalog();
+  struct Case {
+    std::string_view projection;
+    std::string_view order;
+    std::string_view limit;
+    std::vector<int> slots;
+    int64_t count = 2;
+  };
+  for (const auto& c :
+       {Case{.projection = "x.s,x.i16,x.dt",
+             .order = "x.i16,x.dt",
+             .limit = "LIMIT 2",
+             .slots = {1, 2}},
+        Case{.projection = "x.s,x.i16", .order = "x.s", .limit = "LIMIT 2", .slots = {0}},
+        Case{.projection = "x.i16", .order = "x.s", .limit = "LIMIT 2", .slots = {}},
+        Case{.projection = "x.i16,x.d", .order = "x.d", .limit = "LIMIT 2", .slots = {}},
+        Case{.projection = "x.i16", .order = "x.i16", .limit = "LIMIT 0", .slots = {}},
+        Case{.projection = "x.i16", .order = "x.i16", .limit = "LIMIT 2 OFFSET 1", .slots = {}},
+        Case{.projection = "x.i16",
+             .order = "x.i16",
+             .limit = "LIMIT 9223372036854775806",
+             .slots = {0},
+             .count = std::numeric_limits<int64_t>::max() - 1},
+        Case{.projection = "x.i16",
+             .order = "x.i16",
+             .limit = "LIMIT 9223372036854775807",
+             .slots = {}},
+        Case{.projection = "x.i16", .order = "x.i16", .limit = "", .slots = {}}}) {
+    SCOPED_TRACE(c.limit);
+    const auto plan = BindSql(std::format("SELECT {} FROM t x JOIN t y ON x.i16=y.i16 "
+                                          "ORDER BY {} {}",
+                                          c.projection, c.order, c.limit),
+                              catalog);
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    const auto guard = SharedPartitionTopN(Optimized(*plan));
+    if (c.slots.empty()) {
+      EXPECT_FALSE(guard);
+    } else if (guard) {
+      EXPECT_EQ(guard->limit, c.count);
+      EXPECT_EQ(guard->keys, c.slots);
+    } else {
+      ADD_FAILURE() << "expected a Top-N guard";
+    }
+  }
+}
+
+TEST(SharedSubPlansTest, RejectsTopNKeysThatCannotBeReadFromItsProjection) {
+  const auto plan =
+      Planned("SELECT x.i16,x.s FROM t x JOIN t y ON x.i16=y.i16 ORDER BY x.i16 LIMIT 2");
+  ASSERT_TRUE(SharedPartitionTopN(plan));
+  const auto source = std::get<ProjectNode>(*plan.root);
+  auto with_constant = source;
+  with_constant.constants.resize(with_constant.columns.size());
+  with_constant.constants.back() =
+      Constant{.type = LogicalType::kVarchar, .value = std::string("constant")};
+  EXPECT_TRUE(SharedPartitionTopN(
+      {.root = std::make_shared<LogicalNode>(std::move(with_constant)), .output = plan.output}));
+  const auto test = [&](auto mutate) {
+    auto project = source;
+    auto limit = std::get<LimitNode>(*project.input);
+    auto sort = std::get<SortNode>(*limit.input);
+    mutate(project, sort);
+    limit.input = std::make_shared<LogicalNode>(std::move(sort));
+    project.input = std::make_shared<LogicalNode>(std::move(limit));
+    EXPECT_FALSE(SharedPartitionTopN(
+        {.root = std::make_shared<LogicalNode>(std::move(project)), .output = plan.output}));
+  };
+  test([](auto&, auto& sort) { sort.keys.clear(); });
+  test([](auto&, auto& sort) { sort.input = std::get<JoinNode>(*sort.input).left; });
+  test([](auto& project, auto&) { project.columns.front().type = LogicalType::kBigInt; });
+  test([](auto& project, auto& sort) {
+    project.columns.front().id = kNoColumnId;
+    sort.keys.front().column.id = kNoColumnId;
+  });
+  test([](auto& project, auto&) {
+    project.constants = {Constant{.type = LogicalType::kBigInt, .value = Int128{1}}};
+  });
+  test([](auto& project, auto&) {
+    project.constants.resize(project.columns.size());
+    project.constants.front() = Constant{.type = LogicalType::kBigInt, .value = Int128{1}};
+  });
+}
+
 // Which node heads each group, with how many members and how many fields: "Join 2x3". The head is
 // what matters as much as the count -- two references to one table almost always repeat their
 // *scan*, so a test that only counted groups would pass while the node it cares about went
@@ -366,6 +450,59 @@ TEST_F(SharedSubPlansFilteredGroupsTest, OrderedJoinSharesTwoLookupBandsWithInde
   EXPECT_FALSE(std::ranges::any_of(invalid, &SharedSubPlan::separate_partition_states));
   for (const auto& tail : {"", " LIMIT 3", " ORDER BY x", " ORDER BY x,y LIMIT 0"}) {
     EXPECT_TRUE(Combined(sql + tail, false).empty()) << tail;
+  }
+}
+
+TEST_F(SharedSubPlansFilteredGroupsTest, PartialTopNSharesOnlyExactScanLookupGroups) {
+  auto lookup = std::make_shared<testing::FakeTable>(packets_->schema(), 20);
+  lookup->WithStats(0, 0, {.min = 1, .max = 20, .rows = 20})
+      .WithStats(0, 1, {.min = 1, .max = 20, .rows = 20});
+  ASSERT_TRUE(catalog_.Register("lookup", lookup).ok());
+  struct Case {
+    std::string_view from = "packets p JOIN lookup d ON p.slot=d.slot";
+    std::string_view predicate = "d.band={}";
+    std::string_view output = "p.slot, d.band, COUNT(*) AS n";
+    std::string_view keys = "p.slot, d.band";
+    bool shares = false;
+  };
+  for (const auto& c : {
+           Case{.shares = true},
+           Case{.output = "p.slot, d.band, p.slot AS n"},
+           Case{.output = "p.slot, d.band, p.band, COUNT(*) AS n",
+                .keys = "p.slot, d.band, p.band"},
+           Case{.output = "p.slot, d.band, SUM(p.voltage) AS n"},
+           Case{.output = "p.slot, d.band, MIN(p.label) AS n"},
+           Case{.from = "packets p LEFT JOIN lookup d ON p.slot=d.slot AND d.band>0",
+                .predicate = "p.band={}",
+                .output = "p.slot, p.band, COUNT(*) AS n",
+                .keys = "p.slot,p.band"},
+           Case{.from = "packets p JOIN lookup d ON p.slot IS NOT DISTINCT FROM d.slot"},
+           Case{.from = "packets p JOIN lookup d ON p.slot=d.slot AND p.band=d.band"},
+           Case{.from = "packets p JOIN lookup d ON p.slot=d.slot AND p.voltage<d.voltage"},
+           Case{.predicate = "d.band={} AND p.slot>0"},
+           Case{.predicate = "p.band={}",
+                .output = "p.slot, p.band, COUNT(*) AS n",
+                .keys = "p.slot,p.band"},
+           Case{.predicate = "d.band={} AND d.voltage > d.band"},
+       }) {
+    SCOPED_TRACE(std::format("{} | {} | {}", c.from, c.predicate, c.output));
+    const auto branch = [&](int band) {
+      return std::format("SELECT {} FROM {} WHERE {} GROUP BY {}", c.output, c.from,
+                         std::vformat(c.predicate, std::make_format_args(band)), c.keys);
+    };
+    const auto bound =
+        BindSql(std::format("SELECT a.slot,a.n,b.n FROM ({}) a JOIN ({}) b ON a.slot=b.slot "
+                            "ORDER BY a.slot LIMIT 2",
+                            branch(4), branch(7)),
+                catalog_);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto groups = MaterializableSubPlans(Optimized(*bound));
+    EXPECT_EQ(std::ranges::any_of(groups,
+                                  [](const auto& group) {
+                                    return group.combined_producer &&
+                                           !group.separate_partition_states;
+                                  }),
+              c.shares);
   }
 }
 

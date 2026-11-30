@@ -364,6 +364,7 @@ class JoinTable {
 
  private:
   friend class JoinTableBuilder;
+  friend class HashJoinOperator;
 
   // One key column of a batch, addressed by the batch's row: a fixed-width value is `width` bytes
   // at values + row * width; a VARCHAR value is values[offsets[row], offsets[row + 1]). A
@@ -424,6 +425,15 @@ class JoinTable {
   // The views of probe or build `keys` (one array per key) for KeysEqual.
   [[nodiscard]] std::vector<KeyView> ViewsOf(
       std::span<const std::shared_ptr<arrow::Array>> keys) const;
+  // Called by the grouped probe after checking that this is a unique direct BIGINT build
+  // and its BIGINT payload has no NULLs. The value buffer has one slot per probe row and
+  // the selection bitmap starts clear. Rejected payload slots are initialized to zero.
+  arrow::Result<int64_t> FindGroupedValues(const arrow::Int64Array& key,
+                                           const arrow::BooleanArray* selection,
+                                           std::span<const arrow::Array* const> payload,
+                                           std::int64_t* values, std::uint8_t* selected,
+                                           arrow::MemoryPool* pool) const;
+
   [[nodiscard]] arrow::Status DoFind(std::span<const std::shared_ptr<arrow::Array>> keys,
                                      const arrow::BooleanArray* selection, arrow::MemoryPool* pool,
                                      std::span<JoinMatches> out) const;

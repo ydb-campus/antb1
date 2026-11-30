@@ -51,6 +51,18 @@ struct SharedSubPlan {
   std::vector<Predicate> reader_predicates;
 };
 
+// A guarded Top-N can verify that its projected sort keys have no ties by reading one extra row.
+struct SharedPartitionOrder {
+  int64_t limit;
+  std::vector<int> keys;
+};
+
+std::optional<SharedPartitionOrder> SharedPartitionTopN(const LogicalPlan& plan);
+
+// Whether the ordered result can fit the guard's buffer. The caller has checked positions and
+// established FullyOrderedJoin or SharedPartitionTopN.
+bool FitsSharedOrderedOutput(const LogicalPlan& plan);
+
 // Index parents once so a shared producer can find restrictions common to all its readers.
 // A consumer with no restriction on a key needs its full domain.
 class SharedConsumerFilters {
@@ -118,7 +130,8 @@ std::vector<SharedSubPlan> SharedSubPlans(const LogicalPlan& plan);
 // and candidates inside their branches. It leaves the logical EXPLAIN's structural groups alone.
 // Ordered inner joins can share a scan between two differently filtered DOUBLE sums using
 // independent states. A Top-N over UNION ALL can share a selective join feeding exact
-// aggregates. The guarded deferred-dimension alternative also admits exact aggregates.
+// aggregates. The guarded deferred-dimension and verified Top-N alternatives also admit exact
+// aggregates that differ on a grouping key.
 std::vector<SharedSubPlan> MaterializableSubPlans(const LogicalPlan& plan,
                                                   bool share_filtered_groups = false);
 

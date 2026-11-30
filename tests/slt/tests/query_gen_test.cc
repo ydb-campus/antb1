@@ -2658,7 +2658,8 @@ TEST(QueryGenerator, CorrelatedExistsWritesAKeyAndAnOptionalResidual) {
       Union(kSupportedFeatures, {Feature::kCorrelatedExists})
           .Minus({Feature::kLayout, Feature::kKeywordCase, Feature::kCorrelatedIn,
                   Feature::kNestedCorrelation, Feature::kMiddleEqualityExists,
-                  Feature::kDerivedCorrelation, Feature::kKeylessExists});
+                  Feature::kDerivedCorrelation, Feature::kKeylessExists,
+                  Feature::kEnclosingMembershipProbe});
   const auto gen = MakeOver(JoinTables(), 71, {.supported = plain, .target_percent = 0});
   int exists = 0;
   int negated = 0;
@@ -6077,7 +6078,7 @@ TEST(QueryGenerator, NestedCorrelationsHaveThreeQueryBlocks) {
 TEST(QueryGenerator, MiddleEqualityExistsReachesPastTheMiddleTable) {
   const auto features =
       kSupportedFeatures.Minus({Feature::kLayout, Feature::kKeywordCase, Feature::kIdentifierCase,
-                                Feature::kQuotedIdentifier});
+                                Feature::kQuotedIdentifier, Feature::kEnclosingMembershipProbe});
   const auto gen = MakeOver(JoinTables(), 71, {.supported = features, .target_percent = 0});
   const auto control = MakeOver(
       JoinTables(), 71,
@@ -6128,6 +6129,88 @@ TEST(QueryGenerator, MiddleEqualityExistsReachesPastTheMiddleTable) {
   EXPECT_GT(negative, 0);
   EXPECT_TRUE(saw_in);
   EXPECT_TRUE(saw_not_in);
+}
+
+TEST(QueryGenerator, EnclosingMembershipProbesUseAnIndependentSet) {
+  const auto features =
+      kSupportedFeatures.Minus({Feature::kLayout, Feature::kKeywordCase, Feature::kIdentifierCase,
+                                Feature::kQuotedIdentifier});
+  const auto gen = MakeOver(JoinTables(), 71, {.supported = features, .target_percent = 0});
+  bool positive = false;
+  bool negative = false;
+  bool filtered = false;
+  bool alternate_probe = false;
+  bool compared = false;
+  bool negated_or = false;
+  bool conditional_or = false;
+  for (uint64_t i = 0; i < 2500; ++i) {
+    if (positive && negative && filtered && alternate_probe && compared && negated_or &&
+        conditional_or) {
+      break;
+    }
+    const auto q = gen.Generate(i);
+    if (!q.features.Has(Feature::kEnclosingMembershipProbe)) {
+      continue;
+    }
+    SCOPED_TRACE(q.sql);
+    const auto parsed = sql::Parse(q.sql);
+    ASSERT_TRUE(parsed.has_value()) << parsed.error().message;
+    std::vector<const sql::SubqueryExpr*> blocks;
+    DeepSubqueries(*parsed, blocks);
+    ASSERT_EQ(blocks.size(), 2U);
+    EXPECT_EQ(blocks.front()->kind, sql::SubqueryExpr::Kind::kExists);
+    const auto& mark = *blocks.back();
+    EXPECT_EQ(mark.kind, sql::SubqueryExpr::Kind::kIn);
+    ASSERT_TRUE(mark.operand.has_value());
+    ASSERT_EQ(mark.query->from.size(), 1U);
+    ASSERT_NE(mark.query->from.front().table(), nullptr);
+    const auto* probe = std::get_if<sql::ColumnRef>(&**mark.operand);
+    ASSERT_NE(probe, nullptr);
+    const auto& inner = mark.query->from.front().table()->name;
+    EXPECT_NE(probe->qualifier, inner);
+    ASSERT_FALSE(blocks.front()->query->where.empty());
+    const auto key_condition = sql::ToSql(blocks.front()->query->where.front());
+    alternate_probe |= !key_condition.contains(sql::ToSql(**mark.operand));
+    for (const auto& conjunct : blocks.front()->query->where) {
+      ForEachNode(conjunct, [&](const sql::Expr& node) {
+        if (const auto* unary = std::get_if<sql::UnaryExpr>(&node);
+            unary != nullptr && unary->op == sql::UnaryOp::kNot) {
+          const auto* binary = std::get_if<sql::BinaryExpr>(&*unary->operand);
+          negated_or |= binary != nullptr && binary->op == sql::BinaryOp::kOr;
+        }
+        conditional_or |= std::holds_alternative<sql::CaseExpr>(node);
+        const auto* either = std::get_if<sql::BinaryExpr>(&node);
+        if (either == nullptr || either->op != sql::BinaryOp::kOr) {
+          return;
+        }
+        const auto* comparison = std::get_if<sql::BinaryExpr>(&*either->right);
+        if (comparison != nullptr && comparison->op == sql::BinaryOp::kGt) {
+          const auto* column = std::get_if<sql::ColumnRef>(&*comparison->left);
+          ASSERT_NE(column, nullptr);
+          EXPECT_EQ(column->qualifier, inner);
+          EXPECT_FALSE(key_condition.contains(sql::ToSql(*comparison->left)));
+          compared = true;
+        }
+      });
+    }
+    for (const auto& conjunct : mark.query->where) {
+      filtered = true;
+      ForEachNode(conjunct, [&](const sql::Expr& node) {
+        if (const auto* column = std::get_if<sql::ColumnRef>(&node)) {
+          EXPECT_EQ(column->qualifier, inner);
+        }
+      });
+    }
+    positive |= !mark.negated;
+    negative |= mark.negated;
+  }
+  EXPECT_TRUE(positive);
+  EXPECT_TRUE(negative);
+  EXPECT_TRUE(filtered);
+  EXPECT_TRUE(alternate_probe);
+  EXPECT_TRUE(compared);
+  EXPECT_TRUE(negated_or);
+  EXPECT_TRUE(conditional_or);
 }
 
 TEST(QueryGenerator, CorrelatedMembershipBoundsRepeatedKeys) {

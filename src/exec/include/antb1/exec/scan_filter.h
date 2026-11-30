@@ -65,9 +65,10 @@ arrow::Result<std::shared_ptr<const plan::ScanFilter>> MakeScanFilter(
 // the filter did (D3). It is counted here and not above because the operator over the scan is
 // handed the survivors alone and so cannot see the difference; one add per call and not per row,
 // and atomic because a ScanFilter is documented to be applied by several parts at once.
+// use_dense_range selects the equivalent packed comparison for a published contiguous range.
 arrow::Result<std::shared_ptr<const plan::ScanFilter>> MakeKeyScanFilter(
     std::shared_ptr<const KeyFilter> filter, int column,
-    std::shared_ptr<std::atomic<int64_t>> dropped = nullptr);
+    std::shared_ptr<std::atomic<int64_t>> dropped = nullptr, bool use_dense_range = false);
 
 // Both filters over one scan: the rows that pass are those that pass each. Its own column list is
 // the **union** of theirs -- each column once, as plan::ScanFilter requires, in `first`'s order and

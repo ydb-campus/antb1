@@ -48,6 +48,7 @@
 #include "or_factoring.h"
 #include "relation_count.h"
 #include "scope.h"
+#include "unnesting.h"
 
 // The binding rules are documented in docs/sql-subset.md and
 // docs/adr/0004-types-null-overflow-semantics.md.
@@ -4443,6 +4444,7 @@ class Binder {
   bool has_preceding_scope_ = false;  // sibling FROM items remain a lateral scope
   bool in_correlated_ = false;        // a correlated conjunct is binding: see InputColumn
   bool outer_membership_conjunct_ = false;
+  std::optional<SourceSpan> enclosing_membership_mark_;
   const SubqueryContext* membership_ = nullptr;
   // The EXISTS conjunct this block is bound for, if any. ADR 0023's Path 1 and ADR 0041's
   // uncorrelated EXISTS drop its select list, so a star here, `*` or `t.*`, is checked by name (ADR
@@ -4619,6 +4621,7 @@ class Binder {
     // uncorrelated value and a mark, whose text is their binding.
     std::vector<ColumnId> free;
     std::optional<std::size_t> on_position;
+    bool enclosing_probe_checked = false;
   };
   std::vector<BoundValue> values_;
   // The marks and the correlated values (ADR 0041's SQ7a, SQ5b) the select list plants -- its bare
@@ -7670,12 +7673,14 @@ arrow::Result<Typed> Binder::MarkValue(const sql::SubqueryExpr& s, const BindFn&
   // must not hide; an aggregate in it before the rule below, as a top-level IN conjunct's.
   ANTB1_CHECK(s.operand.has_value());  // the parser writes no kIn node without one
   const sql::Expr& operand = **s.operand;
+  const bool reads_enclosing = ReadsOuterColumn(operand, visible_);
+  const bool enclosing_mark = reads_enclosing && !outer_membership_conjunct_ && !group &&
+                              in_correlated_ && clause_ == Clause::kWhere;
   const auto outer_probe = [&] -> arrow::Status {
-    if (!ReadsOuterColumn(operand, visible_) || outer_membership_conjunct_) {
+    if (!reads_enclosing || outer_membership_conjunct_ || enclosing_mark) {
       return arrow::Status::OK();
     }
-    // Its mark would stand below the correlated filter with the probe's free variable on its outer
-    // side, which neither unnesting path of ADR 0023 takes.
+    // Only a correlated WHERE has the unnesting rule that moves or remaps this mark.
     return Reject(Rejection{
         .span = s.op_span,
         .message = "an IN subquery whose probe reads a column of an enclosing query block is not "
@@ -7689,15 +7694,16 @@ arrow::Result<Typed> Binder::MarkValue(const sql::SubqueryExpr& s, const BindFn&
   if (aggregate) {
     ARROW_RETURN_NOT_OK(outer_probe());
   }
-  if (outer_membership_conjunct_) {
+  std::vector<ColumnId> probe_columns;
+  if (outer_membership_conjunct_ || enclosing_mark) {
     if (HoldsSubquery(operand)) {
       return Reject(Rejection{.span = s.op_span,
                               .message = "an IN subquery probe containing another subquery is not "
                                          "supported"});
     }
-    std::vector<ColumnId> reads;
-    CollectColumnIds(*probe.expr, reads);
-    if (std::ranges::any_of(reads, [this](ColumnId id) { return scope_.Find(id).has_value(); })) {
+    CollectColumnIds(*probe.expr, probe_columns);
+    if (std::ranges::any_of(probe_columns,
+                            [this](ColumnId id) { return scope_.Find(id).has_value(); })) {
       return Reject(Rejection{.span = s.op_span,
                               .message = "an IN subquery probe mixing inner and enclosing columns "
                                          "is not supported"});
@@ -7711,12 +7717,10 @@ arrow::Result<Typed> Binder::MarkValue(const sql::SubqueryExpr& s, const BindFn&
            SameExpr(*bound.probe, *probe.expr) &&
            sql::EqualIgnoringSpans(*bound.written.query, *written.query);
   };
-  if (const auto known = std::ranges::find_if(
-          values_,
-          [&](const BoundValue& bound) {
-            return same_mark(bound) && (bound.free.empty() || bound.on_position == on_position_);
-          });
-      known != values_.end()) {
+  const auto known = std::ranges::find_if(values_, [&](const BoundValue& bound) {
+    return same_mark(bound) && (bound.free.empty() || bound.on_position == on_position_);
+  });
+  if (known != values_.end() && (!enclosing_mark || known->enclosing_probe_checked)) {
     if (!known->free.empty() && !dry_run_) {
       ARROW_RETURN_NOT_OK(AdmitCorrelatedValue(s));
     }
@@ -7735,7 +7739,7 @@ arrow::Result<Typed> Binder::MarkValue(const sql::SubqueryExpr& s, const BindFn&
   }
   const SubqueryConjunct form{.subquery = &s, .other = &operand, .negated = s.negated};
   ARROW_ASSIGN_OR_RAISE(SubqueryBlock bound, BindSubqueryBlock(form, group));
-  if (bound.correlated && outer_membership_conjunct_) {
+  if (bound.correlated && (outer_membership_conjunct_ || enclosing_mark)) {
     return Reject(Rejection{.span = s.op_span,
                             .message = std::format("a correlated subquery of {} is not supported",
                                                    s.negated ? "NOT IN" : "IN")});
@@ -7748,6 +7752,35 @@ arrow::Result<Typed> Binder::MarkValue(const sql::SubqueryExpr& s, const BindFn&
     // nothing is planted.
     return ColumnLeaf(ids_.Next(), LogicalType::kBoolean, name, /*stored_as_float=*/false);
   }
+  if (enclosing_mark) {
+    // A reference to a derived column can hide a checked expression. Check its
+    // source before the mark makes that column live on the enclosing input.
+    const Scope& outer = *scope_.outer();
+    const auto safe_source = [&outer](ColumnId id) {
+      const auto at = outer.Find(id);
+      const auto* plan =
+          at ? std::get_if<PlanSource>(&outer.bindings()[at->binding].source()) : nullptr;
+      return plan == nullptr || SafeForEnclosingMembershipMark(plan->root);
+    };
+    if (!CanEvaluateOnUnmatchedRow(*typed.expr, nullptr) ||
+        !SafeForEnclosingMembershipMark(bound.right) ||
+        !std::ranges::all_of(probe_columns, safe_source)) {
+      return UnsupportedError(
+          "an enclosing-block membership mark with potentially failing or order-sensitive "
+          "evaluation is not supported",
+          s.op_span);
+    }
+    if (!enclosing_membership_mark_.has_value()) {
+      enclosing_membership_mark_ = s.op_span;
+    }
+    // A standalone conjunct may already have planted this mark without the
+    // enclosing-probe proof. Reuse it only after checking the new placement.
+    if (known != values_.end()) {
+      known->enclosing_probe_checked = true;
+      TakeFromTail(*known, group);
+      return known->value;
+    }
+  }
   if (bound.correlated) {
     ARROW_RETURN_NOT_OK(AdmitCorrelatedValue(s));
     if (!CanEvaluateOnUnmatchedRow(*typed.expr, nullptr)) {
@@ -7758,12 +7791,12 @@ arrow::Result<Typed> Binder::MarkValue(const sql::SubqueryExpr& s, const BindFn&
     }
     // Different clauses can see different FROM items. Rebind first for their own errors,
     // then reuse the mark when the subquery resolves to the same enclosing columns.
-    if (const auto known = std::ranges::find_if(
+    if (const auto same_binding = std::ranges::find_if(
             values_,
             [&](const BoundValue& value) { return same_mark(value) && value.free == bound.free; });
-        known != values_.end()) {
-      TakeFromTail(*known, group);
-      return known->value;
+        same_binding != values_.end()) {
+      TakeFromTail(*same_binding, group);
+      return same_binding->value;
     }
   }
   SubqueryJoin join{.kind = JoinKind::kNullAwareMark,
@@ -7794,7 +7827,8 @@ arrow::Result<Typed> Binder::MarkValue(const sql::SubqueryExpr& s, const BindFn&
                                .right = right,
                                .deferred = deferred,
                                .free = std::move(bound.free),
-                               .on_position = bound.correlated ? on_position_ : std::nullopt});
+                               .on_position = bound.correlated ? on_position_ : std::nullopt,
+                               .enclosing_probe_checked = enclosing_mark});
   return value;
 }
 
@@ -9200,7 +9234,16 @@ arrow::Result<LogicalPlan> Binder::Bind() {
   ARROW_RETURN_NOT_OK(BindHaving());
   ARROW_RETURN_NOT_OK(BindOrderBy());
   ARROW_RETURN_NOT_OK(OrderRelations());
-  return Assemble();
+  auto plan = Assemble();
+  // Unnesting can read middle rows without a matching outer row. A sibling computation
+  // may otherwise fail before the correlation or the extracted mark has a chance to filter it.
+  if (enclosing_membership_mark_ && !SafeForEnclosingMembershipMark(plan.root)) {
+    return UnsupportedError(
+        "an enclosing-block membership mark in a block with potentially failing or "
+        "order-sensitive evaluation is not supported",
+        *enclosing_membership_mark_);
+  }
+  return plan;
 }
 
 LogicalNodePtr Binder::RelationNode(std::size_t r) {

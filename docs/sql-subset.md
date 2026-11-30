@@ -747,8 +747,14 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
   a column probe (possibly widened exactly) uses an equivalent inner column when a same-type correlation key
   supplies one, including inside grouped or static aggregates and EXISTS with OFFSET. Otherwise its three-valued
   mark is computed on the enclosing rows and consumed by the correlated filter, under the existing representative
-  requirements. Both preserve the outer rows of `NOT EXISTS` when the condition has no match. A probe mixing local and enclosing
-  columns, a probe containing another subquery, and an enclosing-block probe under `OR` or `CASE` remain unsupported.
+  requirements. Both preserve the outer rows of `NOT EXISTS` when the condition has no match.
+  In a correlated `WHERE`, the same rule handles a membership mark under `OR`, `NOT`, or `CASE` when
+  the probe reads only the enclosing block and the set is independent. The probe, its source and
+  both inner blocks must be safe to evaluate before applying the correlation. A probe mixing local
+  and enclosing columns or containing another subquery remains unsupported.
+  In an inner `ON`, an enclosing-block membership probe is supported as a standalone conjunct.
+  A mark under a compound condition must appear in `WHERE`. The safety check also refuses
+  blocks with dependent or single-row subquery joins and order-sensitive aggregates.
   A conjunct of a correlated block that reads the enclosing block and holds an uncorrelated value is answered:
   the value's join stands in the block's slot, below the filter of its correlated conjuncts, and the conjunct is a
   residual of the unnesting (ADR 0041's decision 8). A correlated scalar subquery compared with an uncorrelated one,
@@ -1579,9 +1585,9 @@ PartAggregate Aggregate COUNT(*)
 **A candidate is not a fact, and the word is load-bearing.** Four of the conditions behind a key filter are not
 properties of a plan at all: whether the build really published a filter (it makes one as it finishes, and its keys
 may not fit the budget), whether it stayed small enough against the probe for the filter to be worth its cost,
-**which layout the build chose** -- a build that came out in the direct layout takes no per-row filter at the
-innermost join, because its probe is two array loads and the filter costs more than they do, and takes one from a
-join further up only where it covers a small enough share of its own key range to reject nearly every probe row --
+**which layout the build chose** -- an innermost direct join can use a packed comparison when its published
+integer keys are contiguous and cover a small share of the scan part's key range. A direct join further up can use
+a filter where it covers a small enough share of its own key range to reject nearly every probe row --
 and whether a part's statistics exclude every published key. It is also why a scan under several joins names
 several columns: which of them a run reads follows from those conditions, so a plan naming one alone would be
 read as a claim it cannot make. Everything a plan *can* settle — the join's kind, one key
@@ -1644,19 +1650,27 @@ only with `--analyze`); its errors and exit codes are those of `antb1 query`.
   - `part_time` (the part tasks' time, summed);
   - `DeferredDimensionJoin` shows a guarded plan that fetches dimension attributes after joining grouped
     branches on an integer key. Its final `HashBuild` reports `dimension_check`, the time spent verifying the keys.
-    `dimension_verified` counts completed runs of the guarded plan. `dimension_fallbacks` counts retries
+    With a finite Top-N over projected sort keys, the guard can also verify the sorted result for ties
+    through one row beyond the limit. `dimension_verified` counts completed runs of the guarded plan.
+    `dimension_fallbacks` counts retries
     with the original plan, which appears as a second input when executed. Inside the guarded plan,
     grouped branches that differ only by an integer or DATE equality on a retained key can share
     one aggregate. Each reader filters the materialized groups for its own value. The guarded
     input reports `shared_rows` for a completed shared build. Its `shared_fallbacks` counter
     includes retries that keep the deferred lookup and run the per-value aggregates independently.
-  - `SharedGroupPartitions` shows two grouped DOUBLE sums sharing a fact scan and lookup join.
-    Each `source=shared-group-partition#N` reader receives the groups for its own lookup value.
-    `N` is the shared result those readers share.
+  - `SharedGroupPartitions` shows grouped readers sharing a fact scan and lookup join.
+    For DOUBLE sums, each `source=shared-group-partition#N` reader receives the groups from its own
+    accumulation state. Exact aggregates under a guarded Top-N can share a grouped result that retains
+    the lookup value in its grouping keys. Each reader filters `source=shared#N` for its own value.
+    The guard checks for ties in the returned sort keys and at the limit boundary before returning rows.
     `split_scan_parts` counts fact parts processed by the shared producers.
     `split_rows_0` and `split_rows_1` count joined rows routed to the first and second aggregate
     states in reader order. These counters are summed across producers. `shared_fallbacks` records
     a retry with the independent aggregates.
+  - `grouped_lookup_rows` counts matches handed directly from a small, unique lookup build to a
+    grouped producer. The producer uses a selection over the probe's existing columns and gathers
+    only its BIGINT grouping key from the build. For a direct BIGINT lookup, `one_pass_lookup_rows`
+    counts matches whose key and selection bit were produced during the probe.
   - on the query's root, `shared` is time spent preparing shared sub-plans and `shared_rows` is
     the number of rows retained when sharing succeeds. The producer's operators are profiled as
     well and printed under the first `source=shared#N` scan; their rows and time are their own, not

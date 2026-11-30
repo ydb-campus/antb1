@@ -1346,6 +1346,11 @@ std::optional<int64_t> DistinctValues(const LogicalNode& node, std::span<const C
 
 std::optional<int64_t> GroupCountFromDomains(const LogicalNode& node,
                                              std::span<const std::optional<int64_t>> domains) {
+  return GroupCountFromDomains(domains, EstimateRows(node));
+}
+
+std::optional<int64_t> GroupCountFromDomains(std::span<const std::optional<int64_t>> domains,
+                                             std::optional<int64_t> rows) {
   if (domains.empty()) {
     return std::nullopt;
   }
@@ -1357,7 +1362,6 @@ std::optional<int64_t> GroupCountFromDomains(const LogicalNode& node,
     product = Multiplied(product, std::max<int64_t>(*domain, 1));
   }
   const int64_t groups = Saturated(product);
-  const std::optional<int64_t> rows = EstimateRows(node);
   return rows.has_value() ? std::min(groups, std::max<int64_t>(*rows, 1)) : groups;
 }
 

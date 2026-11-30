@@ -1424,12 +1424,12 @@ INSTANTIATE_TEST_SUITE_P(
         // A mark as a BOOLEAN value, here IS NULL's operand (ADR 0041's decision 3).
         ErrorCase{"SELECT i16 FROM t WHERE (i32 IN (SELECT i16 FROM u)) IS NULL", kUnsupported,
                   "IN", "IN (subquery) is not supported"},
-        // A mark whose probe reads an enclosing block would stand below that block's correlated
-        // filter with a free variable, which neither unnesting path takes.
         ErrorCase{"SELECT i16 FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.i16 = t.i16 AND (u.i32 "
-                  "< 0 OR t.i32 IN (SELECT i16 FROM ok)))",
-                  kUnsupported, "IN",
-                  "an IN subquery whose probe reads a column of an enclosing query block"},
+                  "< 0 OR t.i32 + u.i32 IN (SELECT i16 FROM ok)))",
+                  kUnsupported, "IN", "probe mixing inner and enclosing columns"},
+        ErrorCase{"SELECT i16 FROM t WHERE EXISTS (SELECT 1 FROM u JOIN ok ON ok.i16 = u.i16 "
+                  "AND (ok.i16 < 0 OR t.i32 IN (SELECT i16 FROM ok)) WHERE u.i16 = t.i16)",
+                  kUnsupported, "IN", "probe reads a column of an enclosing query block"},
         // A mark above a correlated block's aggregation, where ADR 0023's Path 2 does not look.
         ErrorCase{"SELECT i16 FROM t WHERE i32 > (SELECT CASE WHEN COUNT(*) IN (SELECT i16 FROM "
                   "ok) THEN 1 ELSE 0 END FROM u WHERE u.i64 = t.i64)",
@@ -9969,6 +9969,66 @@ TEST(BinderTest, CorrelatedMembershipMarkReusesAnInnerOnBindingInTheSelectList) 
   EXPECT_EQ(PositionMismatch(*optimized), std::nullopt);
 }
 
+TEST(BinderTest, EnclosingMembershipMarkMovesOrReusesAnEquivalentInnerProbe) {
+  const auto catalog = MakeCatalog();
+  for (const std::string_view key : {"i32", "i64"}) {
+    const auto query = std::format(
+        "SELECT t.i16 FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.{0} = t.{0} "
+        "AND (u.i16 < 0 OR t.i32 IN (SELECT i16 FROM ok)))",
+        key);
+    SCOPED_TRACE(query);
+    const auto bound = BindSql(query, catalog);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto optimized = Optimize(*bound);
+    ASSERT_TRUE(optimized.ok()) << optimized.status();
+    const auto* semi = testing::FirstJoin(*optimized);
+    ASSERT_NE(semi, nullptr);
+    EXPECT_EQ(semi->kind, JoinKind::kSemi) << Explain(*optimized);
+    const auto* mark = testing::FirstJoin(
+        LogicalPlan{.root = key == "i32" ? semi->right : semi->left, .output = {}});
+    ASSERT_NE(mark, nullptr) << Explain(*optimized);
+    EXPECT_EQ(mark->kind, JoinKind::kNullAwareMark) << Explain(*optimized);
+    EXPECT_EQ(PositionMismatch(*optimized), std::nullopt);
+  }
+}
+
+TEST(BinderTest, EnclosingMembershipMarkRequiresSafeEvaluation) {
+  const auto catalog = MakeCatalog();
+  for (const auto& [probe, set] : std::to_array<std::pair<std::string_view, std::string_view>>({
+           {"CAST(t.i64 AS SMALLINT)", "SELECT i16 FROM ok"},
+           {"t.i32", "SELECT CAST(i.i64 AS SMALLINT) FROM u i"},
+           {"t.i32", "SELECT COUNT(*) FROM u HAVING SUM(d) > 0"},
+       })) {
+    const auto query = std::format(
+        "SELECT t.i16 FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.i64 = t.i64 "
+        "AND (u.i16 < 0 OR {} IN ({})))",
+        probe, set);
+    SCOPED_TRACE(query);
+    const auto bound = BindSql(query, catalog);
+    ASSERT_FALSE(bound.ok());
+    const auto detail = GetSqlError(bound.status());
+    ASSERT_NE(detail, nullptr) << bound.status();
+    EXPECT_EQ(detail->kind(), SqlErrorDetail::Kind::kUnsupported);
+    EXPECT_EQ(SpanText(query, bound.status()), "IN");
+    EXPECT_TRUE(
+        bound.status().message().contains("potentially failing or order-sensitive evaluation"))
+        << bound.status();
+  }
+}
+
+TEST(BinderTest, EnclosingMembershipMarkReusesAStandaloneConjunct) {
+  const auto bound = BindSql(
+      "SELECT t.i16 FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.i16 = t.i16 "
+      "AND t.i32 IN (SELECT i16 FROM ok) AND (u.i32 < 0 OR t.i32 NOT IN (SELECT i16 FROM ok)))",
+      MakeCatalog());
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto optimized = Optimize(*bound);
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+  const auto plan = Explain(*optimized);
+  EXPECT_EQ(CountOf(plan, "Join NULL-AWARE MARK"), 1U) << plan;
+  EXPECT_EQ(PositionMismatch(*optimized), std::nullopt);
+}
+
 TEST(BinderTest, DeferredMembershipMarkUsesPresencePairsOrAHashableItem) {
   const auto catalog = MakeCatalog();
   for (const auto& [item, correlation, mark_count, keys, residuals] : std::to_array<
@@ -11041,7 +11101,18 @@ INSTANTIATE_TEST_SUITE_P(
                   kUnsupported, "NOT IN", "an IN subquery probe containing another subquery"},
         ErrorCase{"SELECT i16 FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.i16 = t.i16 AND "
                   "t.i32 IN (SELECT ok.i16 FROM ok WHERE ok.i16 = u.i16))",
-                  kUnsupported, "IN", "a correlated subquery of IN is not supported"}));
+                  kUnsupported, "IN", "a correlated subquery of IN is not supported"},
+        ErrorCase{"SELECT i16 FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.i16 = t.i16 AND "
+                  "(u.i32 < 0 OR t.i32 IN (SELECT i16 FROM ok)) AND CAST(u.i64 AS SMALLINT) = 0)",
+                  kUnsupported, "IN", "a block with potentially failing or order-sensitive"},
+        ErrorCase{"SELECT i16 FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.i16 = t.i16 AND "
+                  "t.i32 IN (SELECT i16 FROM ok) AND (u.i32 < 0 OR t.i32 NOT IN (SELECT i16 "
+                  "FROM ok)) AND CAST(u.i64 AS SMALLINT) = 0)",
+                  kUnsupported, "NOT IN", "a block with potentially failing or order-sensitive"},
+        ErrorCase{"SELECT o.i16 FROM (SELECT i16, CAST(i64 AS SMALLINT) AS k FROM t) o "
+                  "WHERE EXISTS (SELECT 1 FROM u WHERE u.i16 = o.i16 AND "
+                  "(u.i32 < 0 OR o.k IN (SELECT i16 FROM ok)))",
+                  kUnsupported, "IN", "with potentially failing or order-sensitive"}));
 
 std::vector<const WindowNode*> FindWindows(const LogicalNodePtr& root) {
   std::vector<const WindowNode*> out;

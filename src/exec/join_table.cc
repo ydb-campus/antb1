@@ -1314,6 +1314,32 @@ arrow::Status JoinTable::DoFind(std::span<const std::shared_ptr<arrow::Array>> k
   return arrow::Status::OK();
 }
 
+arrow::Result<int64_t> JoinTable::FindGroupedValues(const arrow::Int64Array& key,
+                                                    const arrow::BooleanArray* selection,
+                                                    std::span<const arrow::Array* const> payload,
+                                                    std::int64_t* values, std::uint8_t* selected,
+                                                    arrow::MemoryPool* pool) const {
+  const arrow::Array* key_array = &key;
+  ARROW_ASSIGN_OR_RAISE(const auto mask,
+                        RowMask::Make(std::span(&key_array, 1), selection, key.length(), pool));
+  std::fill_n(values, key.length(), int64_t{0});
+  const auto* input = key.raw_values();
+  int64_t matched = 0;
+  mask.ForEachRun([&](int64_t start, int64_t count) {
+    for (int64_t row = start; row < start + count; ++row) {
+      const auto index =
+          static_cast<std::uint64_t>(input[row]) - static_cast<std::uint64_t>(min_key_);
+      if (index <= span_ && offsets_[index] != offsets_[index + 1]) {
+        const auto& ref = rows_[offsets_[index]];
+        values[row] = static_cast<const arrow::Int64Array&>(*payload[ref.chunk]).Value(ref.row);
+        arrow::bit_util::SetBit(selected, row);
+        ++matched;
+      }
+    }
+  });
+  return matched;
+}
+
 arrow::Status JoinTable::FindEvery(int64_t length, const arrow::BooleanArray* selection,
                                    arrow::MemoryPool* pool, std::span<JoinMatches> out) const {
   if (!spec_->keys().empty()) {

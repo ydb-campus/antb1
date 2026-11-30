@@ -235,9 +235,9 @@ arrow::Status TableScanOperator::Open(ExecContext& ctx) {
     }
     if (key_scan_.has_value() && key_scan_->filter != nullptr) {
       key_dropped_ = std::make_shared<std::atomic<int64_t>>(0);
-      ARROW_ASSIGN_OR_RAISE(
-          keys,
-          MakeKeyScanFilter(key_scan_->filter, ScanPositionOf(key_scan_->column), key_dropped_));
+      ARROW_ASSIGN_OR_RAISE(keys,
+                            MakeKeyScanFilter(key_scan_->filter, ScanPositionOf(key_scan_->column),
+                                              key_dropped_, key_scan_->use_dense_range));
     }
     if (filter == nullptr) {
       filter = std::move(keys);

@@ -2935,25 +2935,38 @@ arrow::Result<LogicalNodePtr> RestrictBindingInput(const Correlation& correlatio
 
 // These unary operators cannot emit a row from an empty scan. Join estimates are
 // deliberately excluded: zero estimated rows is not a proof that a LEFT join may drop rows.
-bool ReadsEmptyScan(const LogicalNodePtr& input, bool recognize_zero_limit,
-                    const LogicalNode** zero_limit) {
+LogicalNodePtr FindEmptyScan(const LogicalNodePtr& input, bool recognize_zero_limit,
+                             const LogicalNode** zero_limit, bool through_membership_marks) {
   if (const auto* scan = std::get_if<ScanNode>(input.get())) {
-    return scan->table->exact_row_count() == 0;
+    return scan->table->exact_row_count() == 0 ? input : nullptr;
   }
   if (const auto* limit = std::get_if<LimitNode>(input.get())) {
     if (recognize_zero_limit && limit->limit == 0) {
       if (zero_limit != nullptr) {
         *zero_limit = input.get();
       }
-      return true;
+      return input;
     }
-    return ReadsEmptyScan(limit->input, recognize_zero_limit, zero_limit);
+    return FindEmptyScan(limit->input, recognize_zero_limit, zero_limit, through_membership_marks);
   }
   if (std::holds_alternative<ProjectNode>(*input) || std::holds_alternative<ComputeNode>(*input) ||
       std::holds_alternative<FilterNode>(*input) || std::holds_alternative<SortNode>(*input)) {
-    return ReadsEmptyScan(InputsOf(*input).front(), recognize_zero_limit, zero_limit);
+    return FindEmptyScan(InputsOf(*input).front(), recognize_zero_limit, zero_limit,
+                         through_membership_marks);
   }
-  return false;
+  // A NULL-aware mark emits exactly one row per probe row. Its build still needs
+  // a separate evaluation-safety proof when the caller discards the join.
+  if (const auto* join = std::get_if<JoinNode>(input.get());
+      through_membership_marks && join != nullptr && join->kind == JoinKind::kNullAwareMark) {
+    return FindEmptyScan(join->left, recognize_zero_limit, zero_limit, through_membership_marks);
+  }
+  return nullptr;
+}
+
+bool ReadsEmptyScan(const LogicalNodePtr& input, bool recognize_zero_limit,
+                    const LogicalNode** zero_limit) {
+  return FindEmptyScan(input, recognize_zero_limit, zero_limit,
+                       /*through_membership_marks=*/false) != nullptr;
 }
 
 // A derived table may hide a checked expression behind an ordinary column reference.
@@ -4932,7 +4945,21 @@ arrow::Result<Rewritten> UnnestJoin(DependentJoinNode join, ColumnId& last_id,
     sibling_inputs.insert(join.left.get());
     CollectIndependentInputs(join.right, sibling_inputs);
   }
+  const LogicalNodePtr original_left = join.left;
+  const LogicalNodePtr original_right = join.right;
   join.right = RewriteOuterMembership(join.right, join.left, equivalents);
+  // An existence test over an empty middle scan never reads the mark, whether
+  // it was lifted or remapped. Check the original right input, including the build.
+  LogicalNodePtr empty_scan;
+  if (join.right != original_right && *mode == Mode::kLift && !join.membership.has_value()) {
+    empty_scan = FindEmptyScan(join.right, /*recognize_zero_limit=*/false,
+                               /*zero_limit=*/nullptr, /*through_membership_marks=*/true);
+  }
+  const bool empty_marked_exists =
+      empty_scan != nullptr && SafeForEnclosingMembershipMark(original_right);
+  if (empty_marked_exists) {
+    join.left = original_left;
+  }
   const std::vector<ColumnId> outer_ids = OutputIds(*join.left);
   const Correlation correlation{.join = join,
                                 .mode = *mode,
@@ -4942,7 +4969,18 @@ arrow::Result<Rewritten> UnnestJoin(DependentJoinNode join, ColumnId& last_id,
                                 .above = above,
                                 .report = report};
   Rewritten out;
-  if (join.membership.has_value()) {
+  if (empty_marked_exists && join.kind == JoinKind::kSemi) {
+    // Keep a semi join so its empty build can skip opening the outer input.
+    out = Rewritten{.node = Make(JoinNode{.kind = JoinKind::kSemi,
+                                          .left = join.left,
+                                          .right = empty_scan,
+                                          .build = BuildSide::kRight,
+                                          .estimate = 0,
+                                          .span = join.span}),
+                    .right = empty_scan};
+  } else if (empty_marked_exists) {
+    out = Rewritten{.node = EmptyExistence(correlation), .right = nullptr};
+  } else if (join.membership.has_value()) {
     ARROW_ASSIGN_OR_RAISE(out, MembershipJoin(correlation));
   } else if (Traits(join.kind).single_match) {
     ARROW_ASSIGN_OR_RAISE(out, SingleJoin(correlation));
@@ -5233,6 +5271,11 @@ const DependentJoinNode* FirstDependentJoin(const LogicalNodePtr& node) {
     }
   }
   return nullptr;
+}
+
+bool SafeForEnclosingMembershipMark(const LogicalNodePtr& input) {
+  return FirstUnsafeInnerNode(input, /*guarded=*/true) == nullptr &&
+         !HasOrderSensitiveAggregate(input);
 }
 
 arrow::Result<LogicalNodePtr> Unnest(const LogicalNodePtr& root, int64_t build_side_ratio,

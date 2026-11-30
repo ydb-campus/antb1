@@ -20,10 +20,8 @@ arrow::Result<std::unique_ptr<Operator>> MakeDeferredDimensionJoin(
 
 // An empty combined inner join need not have read both original inputs. Verify the sorted
 // attempt and its scans before returning any rows; otherwise retry the independent groups.
-arrow::Result<std::unique_ptr<Operator>> MakeGuardedSharedGroups(const plan::LogicalPlan& plan,
-                                                                 ProfileNode* profile,
-                                                                 DimensionPlanBuilder independent,
-                                                                 DimensionPlanBuilder combined,
-                                                                 bool joined_input = false);
+arrow::Result<std::unique_ptr<Operator>> MakeGuardedSharedGroups(
+    const plan::LogicalPlan& plan, ProfileNode* profile, DimensionPlanBuilder independent,
+    DimensionPlanBuilder combined, bool joined_input = false, bool require_unique_order = false);
 
 }  // namespace antb1::exec
