@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <format>
 #include <limits>
 #include <memory>
@@ -39,6 +40,7 @@
 #include "antb1/plan/shared_sub_plans.h"
 #include "antb1/sql/parser.h"
 
+#include "../group_key_dictionary.h"
 #include "exec_test_util.h"
 
 namespace antb1::exec {
@@ -1207,6 +1209,66 @@ TEST_F(SharedBuildsTest, EncodesLookupStringsAcrossPartsAndRestoresGroupedValues
   ASSERT_TRUE(renamed.ok()) << renamed.status();
   EXPECT_TRUE((*renamed)->Equals(**original));
   EXPECT_EQ((*encoded)->num_rows(), 5);
+}
+
+// A power-of-two dictionary fills Arrow's offset buffer exactly (it doubles). The next
+// batch interns nothing, and FinishDelta reads one past those offsets. Whether that
+// faults depends on the allocator's spare bytes, which is why one file split crashes
+// and another does not. Recycle dirty slabs, then check the ids and the dictionary.
+void DirtyBufferSlabs() {
+  std::vector<std::unique_ptr<arrow::Buffer>> held;
+  for (int n = 0; n < 64; ++n) {
+    for (const int64_t bytes : {64, 128, 256, 512, 1024, 2048, 4096}) {
+      auto buf = arrow::AllocateBuffer(bytes);
+      ASSERT_TRUE(buf.ok()) << buf.status();
+      std::memset((*buf)->mutable_data(), 0xFF, static_cast<std::size_t>((*buf)->size()));
+      held.push_back(std::move(*buf));
+    }
+  }
+  held.clear();
+}
+
+TEST(EncodeLookupKeyTest, RepeatedBatchDoesNotReadPastOffsetBuffer) {
+  DirtyBufferSlabs();
+  constexpr int64_t kDistinct = 32;
+  std::vector<std::optional<std::string>> values;
+  values.reserve(static_cast<std::size_t>(kDistinct));
+  for (int64_t i = 0; i < kDistinct; ++i) {
+    values.push_back(std::format("{:05}", i));
+  }
+  const auto schema = arrow::schema({arrow::field("label", arrow::binary())});
+  const auto first = arrow::RecordBatch::Make(schema, kDistinct, {testing::Strings(values)});
+  const auto second = arrow::RecordBatch::Make(
+      schema, 3, {testing::Strings({values.front(), values.back(), std::nullopt})});
+  auto dictionary = std::make_shared<GroupKeyDictionary>();
+  EncodeLookupKey encode(
+      std::make_unique<testing::ScriptedSource>(
+          schema, std::vector<Batch>{Batch{.data = first}, Batch{.data = second}}),
+      /*column=*/0, dictionary);
+  ASSERT_TRUE(encode.Init().ok());
+  ExecContext ctx;
+  ASSERT_TRUE(encode.Open(ctx).ok());
+  const auto encoded_first = encode.Next();
+  ASSERT_TRUE(encoded_first.ok()) << encoded_first.status();
+  const auto encoded_second = encode.Next();
+  ASSERT_TRUE(encoded_second.ok()) << encoded_second.status();
+  const auto end = encode.Next();
+  ASSERT_TRUE(end.ok()) << end.status();
+  ASSERT_TRUE(end->end());
+  ASSERT_NE(dictionary->values, nullptr);
+  const auto& dict = static_cast<const arrow::BinaryArray&>(*dictionary->values);
+  ASSERT_EQ(dict.length(), kDistinct);
+  EXPECT_EQ(dict.GetString(0), *values.front());
+  EXPECT_EQ(dict.GetString(kDistinct - 1), *values.back());
+  const auto& first_ids = static_cast<const arrow::Int32Array&>(*encoded_first->data->column(0));
+  EXPECT_EQ(first_ids.Value(0), 0);
+  EXPECT_EQ(first_ids.Value(kDistinct - 1), static_cast<int32_t>(kDistinct - 1));
+  const auto& ids = static_cast<const arrow::Int32Array&>(*encoded_second->data->column(0));
+  ASSERT_EQ(ids.length(), 3);
+  EXPECT_EQ(ids.Value(0), 0);
+  EXPECT_EQ(ids.Value(1), static_cast<int32_t>(kDistinct - 1));
+  EXPECT_TRUE(ids.IsNull(2));
+  ASSERT_TRUE(encode.Close().ok());
 }
 
 TEST_F(SharedBuildsTest, KeepsReaderKeyRestrictionsAlongsideLikeAndNotLike) {
