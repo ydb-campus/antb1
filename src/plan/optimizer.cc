@@ -1,6 +1,7 @@
 #include "antb1/plan/optimizer.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <format>
@@ -99,6 +100,17 @@ std::optional<int> ScanField(const ScanNode& scan, ColumnId id) {
   return slot < scan.fields.size() ? std::optional(scan.fields[slot]) : std::nullopt;
 }
 
+// A self-join field must be identified on both sides, with a distinct ID for each scan.
+std::optional<int> MatchingScanField(const ScanNode& left, ColumnId left_id, const ScanNode& right,
+                                     ColumnId right_id) {
+  const auto field = ScanField(left, left_id);
+  if (!field || field != ScanField(right, right_id) || ScanField(right, left_id) ||
+      ScanField(left, right_id)) {
+    return std::nullopt;
+  }
+  return field;
+}
+
 struct SelfJoinMembership {
   const Table* table;
   int key;
@@ -127,32 +139,32 @@ std::optional<SelfJoinMembership> UnequalSelfJoin(const LogicalNode* node, Colum
       left->table != right->table) {
     return std::nullopt;
   }
-  const auto field = ScanField(*left, key.left.id);
-  if (!field || field != ScanField(*right, key.right.id) || ScanField(*right, key.left.id) ||
-      ScanField(*left, key.right.id)) {
+  const auto field = MatchingScanField(*left, key.left.id, *right, key.right.id);
+  if (!field) {
     return std::nullopt;
   }
   const auto* expr = std::get_if<PredicateExpr>(&join->residual.front()->node);
   if (expr == nullptr || expr->predicate.kind != Predicate::Kind::kCompareColumns ||
-      expr->predicate.op != CompareOp::kNe || !CanSkipPredicate(expr->predicate) ||
-      !expr->predicate.column || !expr->predicate.other || expr->predicate.column->index != 0 ||
-      expr->predicate.other->index != 1 || expr->operands.size() != 2 ||
-      expr->operands[0] == nullptr || expr->operands[1] == nullptr ||
-      expr->operands[0]->type != expr->predicate.column->type ||
-      expr->operands[1]->type != expr->predicate.other->type) {
+      expr->predicate.op != CompareOp::kNe || expr->operands.size() != 2) {
     return std::nullopt;
   }
-  const auto* a = std::get_if<ColumnExpr>(&expr->operands[0]->node);
-  const auto* b = std::get_if<ColumnExpr>(&expr->operands[1]->node);
-  if (a == nullptr || b == nullptr) {
+  const auto read = [&](const std::optional<BoundColumn>& operand, int index) -> const ColumnExpr* {
+    const auto& value = expr->operands[static_cast<std::size_t>(index)];
+    if (!operand || operand->index != index || value == nullptr || value->type != operand->type) {
+      return nullptr;
+    }
+    return std::get_if<ColumnExpr>(&value->node);
+  };
+  const auto* a = read(expr->predicate.column, 0);
+  const auto* b = read(expr->predicate.other, 1);
+  if (a == nullptr || b == nullptr || !CanSkipPredicate(expr->predicate)) {
     return std::nullopt;
   }
   if (!ScanField(*left, a->id)) {
     std::swap(a, b);
   }
-  const auto compared = ScanField(*left, a->id);
-  if (!compared || compared != ScanField(*right, b->id) || ScanField(*right, a->id) ||
-      ScanField(*left, b->id)) {
+  const auto compared = MatchingScanField(*left, a->id, *right, b->id);
+  if (!compared) {
     return std::nullopt;
   }
   return SelfJoinMembership{.table = left->table.get(), .key = *field, .compared = *compared};
@@ -190,11 +202,12 @@ LogicalNodePtr RemoveRepeatedSelfJoinMembership(const LogicalNodePtr& node) {
   const auto& build_key = build_left ? equal.left : equal.right;
   const auto& probe_key = build_left ? equal.right : equal.left;
   const auto* scan = std::get_if<ScanNode>(build_input.get());
+  const std::array equalities{&first->keys.front(), &second_key, &equal};
   if (id != build_key.id || scan == nullptr || scan->table == nullptr || !ScanField(*scan, id) ||
-      first->keys.front().left.type != second_key.left.type ||
-      first->keys.front().right.type != second_key.left.type ||
-      second_key.right.type != second_key.left.type || build_key.type != second_key.left.type ||
-      probe_key.type != second_key.left.type) {
+      !std::ranges::all_of(equalities, [&](const JoinKey* equality) {
+        return equality->left.type == second_key.left.type &&
+               equality->right.type == second_key.left.type;
+      })) {
     return current;
   }
   const auto known = UnequalSelfJoin(first->right.get(), first->keys.front().right.id);
