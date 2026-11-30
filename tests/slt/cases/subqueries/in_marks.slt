@@ -4115,7 +4115,291 @@ INTEGER
 10
 11
 
+# ---- Deferred selected expressions in plain sets (ADR 0041, SQ12) ----
+
+# Keep matching, absent and NULL items distinct. The NULL lookup for a mixed item must read the
+# cloned set's columns and use the same correlation as the match lookup.
+
+query II nosort
+SELECT o.id, CASE WHEN o.i32 IN (SELECT COALESCE(i.i32, o.i32) FROM edge i WHERE i.i16 IS NOT DISTINCT FROM o.i16 AND i.id < o.id) THEN 1 WHEN o.i32 NOT IN (SELECT COALESCE(i.i32, o.i32) FROM edge i WHERE i.i16 IS NOT DISTINCT FROM o.i16 AND i.id < o.id) THEN 0 ELSE -1 END FROM edge o ORDER BY o.id
+----
+INTEGER	INTEGER
+0	0
+1	0
+2	0
+3	0
+4	0
+5	0
+6	0
+7	0
+8	1
+9	0
+10	0
+11	0
+
+query II nosort
+SELECT o.id, CASE WHEN o.i32 IN (SELECT COALESCE(i.i32, o.i32) FROM edge i WHERE i.id < o.id) THEN 1 WHEN o.i32 NOT IN (SELECT COALESCE(i.i32, o.i32) FROM edge i WHERE i.id < o.id) THEN 0 ELSE -1 END FROM edge o ORDER BY o.id
+----
+INTEGER	INTEGER
+0	0
+1	0
+2	0
+3	0
+4	0
+5	-1
+6	1
+7	1
+8	1
+9	-1
+10	1
+11	1
+
+# A non-NULL probe still yields UNKNOWN against a NULL item. A later match wins.
+
+query II nosort
+SELECT o.id, CASE WHEN o.id IN (SELECT CASE WHEN i.i32 IS NULL THEN i.i32 ELSE o.id END FROM edge i WHERE i.id BETWEEN 5 AND 6 AND i.id < o.id) THEN 1 WHEN NOT (o.id IN (SELECT CASE WHEN i.i32 IS NULL THEN i.i32 ELSE o.id END FROM edge i WHERE i.id BETWEEN 5 AND 6 AND i.id < o.id)) THEN 0 ELSE -1 END FROM edge o ORDER BY o.id
+----
+INTEGER	INTEGER
+0	0
+1	0
+2	0
+3	0
+4	0
+5	0
+6	-1
+7	1
+8	1
+9	1
+10	1
+11	1
+
+# A non-NULL fallback removes the NULL-item lookup. A NULL probe still needs
+# to distinguish a nonempty set from an empty one.
+
+query I nosort
+SELECT o.id FROM edge o WHERE o.id IN (SELECT COALESCE(i.i32, o.id) FROM edge i WHERE i.id < o.id) OR o.id = 5 ORDER BY o.id
+----
+INTEGER
+5
+6
+7
+8
+9
+10
+11
+
+query I nosort
+SELECT o.id FROM edge o WHERE o.i32 NOT IN (SELECT COALESCE(i.i32, o.i32, 0) FROM edge i WHERE i.id > o.id AND i.id < 9) OR o.id = 5 ORDER BY o.id
+----
+INTEGER
+5
+6
+7
+8
+9
+10
+11
+
+# An outer-only item needs one presence lookup. It must yield FALSE for an empty binding even
+# when the item and probe are both NULL. Include keyed, pairwise and outer-only correlation.
+
+query II nosort
+SELECT o.id, CASE WHEN o.i32 = ANY (SELECT o.i32 FROM edge i WHERE i.i16 IS NOT DISTINCT FROM o.i16 AND i.id < o.id) THEN 1 WHEN o.i32 <> ALL (SELECT o.i32 FROM edge i WHERE i.i16 IS NOT DISTINCT FROM o.i16 AND i.id < o.id) THEN 0 ELSE -1 END FROM edge o ORDER BY o.id
+----
+INTEGER	INTEGER
+0	0
+1	0
+2	0
+3	0
+4	0
+5	0
+6	0
+7	0
+8	1
+9	0
+10	0
+11	0
+
+query I nosort
+SELECT o.id FROM edge o WHERE o.i32 NOT IN (SELECT o.i32 FROM edge i WHERE i.id < o.id AND i.id > 6) OR o.id = 2 ORDER BY o.id
+----
+INTEGER
+0
+1
+2
+3
+4
+5
+6
+7
+
+query I nosort
+SELECT o.id FROM edge o WHERE o.i32 NOT IN (SELECT o.i32 FROM edge i WHERE o.i32 > 0) OR o.id = 2 ORDER BY o.id
+----
+INTEGER
+0
+2
+3
+5
+7
+9
+11
+
+query I nosort
+SELECT o.id FROM edge o WHERE o.i32 NOT IN (SELECT o.i32 FROM promos p WHERE o.i32 > 0) OR o.id = 2 ORDER BY o.id
+----
+INTEGER
+0
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+
+# An equality representative or an inner-only expression can supply a materialized item.
+
+query I nosort
+SELECT o.id FROM edge o WHERE o.id IN (SELECT COALESCE(i.id, o.id) FROM edge i WHERE i.id < o.id) OR o.id = 5 ORDER BY o.id
+----
+INTEGER
+5
+
+query I nosort
+SELECT o.id FROM edge o WHERE o.i32 IN (SELECT COALESCE(i.i32, o.i32) FROM edge i WHERE i.i32 = o.i32) OR o.id = 5 ORDER BY o.id
+----
+INTEGER
+0
+1
+2
+3
+4
+5
+6
+7
+8
+10
+11
+
+query I nosort
+SELECT o.id FROM edge o WHERE o.i32 IN (SELECT i.id % 2 FROM edge i WHERE i.id < o.id) OR o.id = 5 ORDER BY o.id
+----
+INTEGER
+2
+4
+5
+
+# Widened, VARCHAR and DECIMAL items use the same three-valued comparison.
+
+query I nosort
+SELECT o.id FROM edge o WHERE o.i16 IN (SELECT COALESCE(i.i64, o.i16) FROM edge i WHERE i.id < o.id) OR o.id = 5 ORDER BY o.id
+----
+INTEGER
+5
+6
+7
+9
+10
+11
+
+query I nosort
+SELECT o.id FROM edge o WHERE o.s NOT IN (SELECT COALESCE(i.s, o.s) FROM edge i WHERE i.id < o.id) OR o.id = 5 ORDER BY o.id
+----
+INTEGER
+0
+1
+2
+3
+4
+5
+
+query I nosort
+SELECT o.id FROM edge o WHERE CAST(o.i16 AS DECIMAL(12,2)) IN (SELECT COALESCE(CAST(i.i16 AS DECIMAL(12,2)), CAST(o.i16 AS DECIMAL(12,2))) FROM edge i WHERE i.id < o.id) OR o.id = 5 ORDER BY o.id
+----
+INTEGER
+5
+6
+7
+9
+10
+11
+
+# A nullable probe still yields UNKNOWN against a nonempty set even when both COALESCE inputs are non-NULL.
+
+query I nosort
+SELECT o.id FROM edge o WHERE o.i32 NOT IN (SELECT COALESCE(i.i16, o.i16) FROM edge i WHERE i.id < o.id AND i.id BETWEEN 1 AND 2) OR o.id = 5 ORDER BY o.id
+----
+INTEGER
+0
+1
+2
+3
+4
+5
+6
+7
+8
+10
+11
+
+# A non-NULL probe can still see a qualifying NULL COALESCE item.
+
+query II nosort
+SELECT o.id, CASE WHEN o.id IN (SELECT COALESCE(i.i32, o.i32) FROM edge i WHERE i.id <= o.id) THEN 1 WHEN o.id NOT IN (SELECT COALESCE(i.i32, o.i32) FROM edge i WHERE i.id <= o.id) THEN 0 ELSE -1 END FROM edge o ORDER BY o.id
+----
+INTEGER	INTEGER
+0	0
+1	0
+2	0
+3	0
+4	0
+5	-1
+6	0
+7	0
+8	0
+9	-1
+10	0
+11	0
+
+query I nosort
+SELECT o.id FROM edge o WHERE EXISTS (SELECT 1 FROM edge x WHERE x.id = o.id) AND (o.i32 IN (SELECT COALESCE(i.i32, o.i32) FROM edge i WHERE i.i16 = o.i16) OR o.id = 0) ORDER BY o.id
+----
+INTEGER
+0
+1
+2
+3
+4
+6
+7
+10
+11
+
 # ---- pending: additional correlated marks and enclosing-block probes (ADR 0041, SQ12) ----
+
+# A selected value can be the only enclosing reference. The plain lift currently needs a WHERE.
+
+pending SQ12
+query I nosort
+SELECT o.id FROM edge o WHERE o.i32 IN (SELECT o.i32 FROM edge i) OR o.id = 5 ORDER BY o.id
+----
+INTEGER
+0
+1
+2
+3
+4
+5
+6
+7
+8
+10
+11
 
 # Conjuncts and a mark with a computed key the safety check cannot prove. The final two cases
 # use an enclosing-block probe inside a correlated EXISTS. The conjunct passes and its OR form is pending.

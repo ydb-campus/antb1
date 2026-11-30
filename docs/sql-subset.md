@@ -713,14 +713,18 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
   Equality-only sets use grouped NULL counts. Residual predicates restrict the candidate pairs
   before the NULL check, including when there is no correlation equality key. An outer-only
   predicate can use one independent lookup and gives an empty set when it is FALSE or NULL. The mark requires
-  deterministic, nonthrowing residuals and a safe probe, set input and materialized item. Multi-item grouped
-  sets can need two lookups. A proof of at most one group per binding allows one LEFT join with a row-presence
-  flag for fixed-width items. VARCHAR items use hash lookups to avoid copying the item for each probe.
+  deterministic, nonthrowing residuals and a safe probe, set input and selected expression. In a plain set,
+  the selected expression may read the enclosing row, the set row or both. Equality can supply outer values
+  and let the build compute the item once per set row. A remaining outer-only item needs one presence
+  lookup and is compared only for a nonempty binding. A remaining mixed item is evaluated on qualifying
+  pairs in the match lookup and, when needed, the NULL lookup. Multi-item grouped sets can need two lookups.
+  A proof of at most one group per binding allows one LEFT join with a row-presence flag for fixed-width items.
+  VARCHAR items use hash lookups to avoid copying the item for each probe.
   The safety check is conservative even for a single build, since regrouping can also change aggregate
   evaluation order. A static aggregate compares its single item after applying the empty input defaults.
   If `HAVING` rejects that row, the mark sees an empty set.
-  Deferred membership projections remain SQ12 work. A per-binding `LIMIT` or `OFFSET` that selects set values
-  remains SQ14. `LIMIT 0` gives an empty set for both a membership conjunct and a membership mark.
+  A per-binding `LIMIT` or `OFFSET` that selects set values remains SQ14.
+  `LIMIT 0` gives an empty set for both a membership conjunct and a membership mark.
   A proven empty probe skips a safe grouped build. An explicit probe `LIMIT 0` can also skip a grouped
   set with potentially failing expressions after its clauses have bound.
   A plain correlated `EXISTS` or `NOT EXISTS` with no usable equality uses a nested-loop semi, anti, or
@@ -789,7 +793,7 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
   The inner plan must be safe to evaluate for middle rows whose key no outer row binds. A checked
   expression that could fail on such a row gives exit code 4. This check also covers the rewritten
   membership set, including its filters and eager projections, and sibling predicates over middle and inner rows.
-  A deferred membership item still runs only on matching bindings after the correlation predicates.
+  A deferred item in this middle-key rewrite runs only on matching bindings after the correlation predicates.
   Derived `UNION`, `INTERSECT` and `EXCEPT` (including `ALL`) are safe here when their inputs and
   conversions are safe. FLOAT columns cannot establish an equality for substitution (D11). The unnesting's
   refusals (for example, an inequality-only scalar aggregate whose binding source contains a LIMIT)

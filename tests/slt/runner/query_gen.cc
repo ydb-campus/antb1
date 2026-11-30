@@ -3285,6 +3285,20 @@ class Builder {
     const bool mixed_item = membership && plain_outer_scan && bounded_membership &&
                             allowed_.Has(Feature::kMixedMembershipItem) && item_bucket < 25;
     const bool outer_item = keyless_membership && item_rng.Percent(50);
+    Rng deferred_rng = item_rng;
+    // The remainder always fits SMALLINT. The checked cast makes plain-item IN evaluate
+    // the correlation on candidate pairs instead of skipping unequal membership items.
+    const bool checked =
+        keyless_membership && !negated && !outer_item && c.inner_key->kind == ValueKind::kInteger &&
+        allowed_.Contains({Feature::kArithmetic, Feature::kIntegerLiteral}) && item_rng.Percent(50);
+    const bool residual_mark = keyless_membership && !checked && !outer_item &&
+                               draws_mark(Feature::kResidualMembershipMark);
+    const bool deferred_keyless =
+        keyless_membership && !residual_mark && plain_outer_scan &&
+        allowed_.Contains({Feature::kDeferredMembershipMark, Feature::kBooleanExpressions}) &&
+        (outer_item || (item->kind == ValueKind::kInteger &&
+                        allowed_.Contains({Feature::kArithmetic, Feature::kIntegerLiteral}))) &&
+        deferred_rng.Percent(50);
     if (grouped_item) {
       if (grouped_count || grouped_min) {
         used_.Add(grouped_count ? Feature::kCountColumn : Feature::kMin);
@@ -3308,6 +3322,11 @@ class Builder {
       OuterValue(c, *probe);
     } else if (membership) {
       InnerColumn(c, *item);
+      if (deferred_keyless) {
+        used_.Add({Feature::kArithmetic, Feature::kIntegerLiteral});
+        Symbol("%");
+        ValueNumber(2);
+      }
     } else {
       Symbol("*");
     }
@@ -3318,13 +3337,7 @@ class Builder {
     if (keyless_membership) {
       used_.Add(Feature::kKeylessMembership);
       used_.Add(Feature::kCompareColumns);
-      // The remainder always fits SMALLINT. The checked cast makes plain-item IN evaluate
-      // the correlation on candidate pairs instead of skipping unequal membership items.
-      const bool checked = !negated && !outer_item && c.inner_key->kind == ValueKind::kInteger &&
-                           allowed_.Contains({Feature::kArithmetic, Feature::kIntegerLiteral}) &&
-                           item_rng.Percent(50);
-      const bool mark = !checked && !outer_item && draws_mark(Feature::kResidualMembershipMark);
-      if (mark && item_rng.Percent(50)) {
+      if (residual_mark && item_rng.Percent(50)) {
         OuterColumn(c);
         Keyword("IS");
         Keyword("NOT");
@@ -3333,13 +3346,13 @@ class Builder {
         membership_mark(Feature::kResidualMembershipMark);
         return;
       }
-      if (checked) {
+      if (checked && !deferred_keyless) {
         used_.Add({Feature::kArithmetic, Feature::kIntegerLiteral});
         Keyword("CAST");
         Symbol("(");
       }
       InnerColumn(c, *c.inner_key);
-      if (checked) {
+      if (checked && !deferred_keyless) {
         Symbol("%");
         ValueNumber(16);
         Keyword("AS");
@@ -3349,7 +3362,9 @@ class Builder {
       Symbol("<");
       OuterColumn(c);
       Symbol(")");
-      if (mark) {
+      if (deferred_keyless) {
+        membership_mark(Feature::kDeferredMembershipMark);
+      } else if (residual_mark) {
         membership_mark(Feature::kResidualMembershipMark);
       }
       return;
@@ -3482,6 +3497,8 @@ class Builder {
         residual ? Feature::kResidualMembershipMark : Feature::kKeyedMembershipMark;
     if (grouped_mark) {
       membership_mark(Feature::kGroupedMembershipMark);
+    } else if (mixed_item && draws_mark(Feature::kDeferredMembershipMark)) {
+      membership_mark(Feature::kDeferredMembershipMark);
     } else if (membership && !mixed_item && !grouped_item &&
                (residual ? bounded_membership : item_bucket >= 50 && item_bucket < 75) &&
                !used_.Has(Feature::kMiddleEqualityExists) && draws_mark(mark_feature)) {

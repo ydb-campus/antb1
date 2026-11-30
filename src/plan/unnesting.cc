@@ -1053,15 +1053,14 @@ ExprPtr CorrelationGate(std::span<const ExprPtr> predicates) {
 }
 
 // A disabled outer binding sees an empty set even when its probe is NULL.
-LogicalNodePtr GateMembershipMark(LogicalNodePtr input, const BoundColumn& mark, ColumnId output,
+LogicalNodePtr GateMembershipMark(LogicalNodePtr input, ExprPtr match, ColumnId output,
                                   ExprPtr gate, SourceSpan span) {
   const auto empty = IsNullValue(std::make_shared<const Expr>(
       Expr{.node = ConstantExpr{.value = {.type = LogicalType::kInteger, .value = Int128{1}}},
            .type = LogicalType::kInteger,
            .name = "1"}));
   const auto value = std::make_shared<const Expr>(Expr{
-      .node =
-          CaseExpr{.whens = {std::move(gate)}, .thens = {ColumnValue(mark)}, .otherwise = empty},
+      .node = CaseExpr{.whens = {std::move(gate)}, .thens = {std::move(match)}, .otherwise = empty},
       .type = LogicalType::kBoolean,
       .name = "membership"});
   return Make(
@@ -1141,6 +1140,44 @@ bool MembershipValueIsNonNull(const LogicalNodePtr& node, ColumnId id) {
   return false;
 }
 
+bool DeferredMembershipItemIsNonNull(const Expr& expr, const LogicalNodePtr& left,
+                                     const LogicalNodePtr& right) {
+  const Expr& value = *BeforeExactWidening(&expr);
+  if (const auto* column = std::get_if<ColumnExpr>(&value.node)) {
+    return (right != nullptr && MembershipValueIsNonNull(right, column->id)) ||
+           (left != nullptr && MembershipValueIsNonNull(left, column->id));
+  }
+  if (const auto* constant = std::get_if<ConstantExpr>(&value.node)) {
+    return !std::holds_alternative<std::monostate>(constant->value.value);
+  }
+  const auto* arms = std::get_if<CaseExpr>(&value.node);
+  if (arms == nullptr ||
+      !std::ranges::all_of(arms->whens, [](const ExprPtr& when) { return when == nullptr; })) {
+    return false;
+  }
+  // COALESCE tests each value for NULL before accepting it.
+  const auto non_null = [&](const ExprPtr& arm) {
+    return arm != nullptr && DeferredMembershipItemIsNonNull(*arm, left, right);
+  };
+  return std::ranges::any_of(arms->thens, non_null) || non_null(arms->otherwise);
+}
+
+// Once the safety proof covers the whole item, a required first COALESCE value
+// makes every later arm redundant.
+ExprPtr SimplifyMembershipItem(const ExprPtr& item, const LogicalNodePtr& left,
+                               const LogicalNodePtr& right) {
+  const auto* arms = std::get_if<CaseExpr>(&item->node);
+  if (arms == nullptr || arms->whens.empty() || arms->whens.front() != nullptr) {
+    return item;
+  }
+  const ExprPtr& value = arms->thens.front();
+  if (value != nullptr && value->type == item->type &&
+      DeferredMembershipItemIsNonNull(*value, left, right)) {
+    return value;
+  }
+  return item;
+}
+
 // An ordinary equality skips a probe with a NULL key before enumerating candidates.
 void MatchOnlyNullProbes(JoinNode& join, const BoundColumn& probe, ColumnId& last_id) {
   const auto one = std::make_shared<const Expr>(
@@ -1163,51 +1200,106 @@ void MatchOnlyNullProbes(JoinNode& join, const BoundColumn& probe, ColumnId& las
   join.keys.push_back({.left = left, .right = right});
 }
 
+LogicalNodePtr KeepNullMembershipItems(LogicalNodePtr input, const BoundColumn& item,
+                                       SourceSpan span) {
+  return Make(FilterNode{.input = std::move(input),
+                         .predicates = {{.kind = Predicate::Kind::kIsNull, .column = item}},
+                         .span = span});
+}
+
+// For a non-NULL probe, a two-column COALESCE contributes UNKNOWN only when both
+// columns are NULL. Apply those restrictions before visiting candidate pairs.
+bool RestrictCoalesceNullPairs(JoinNode& join, const ExprPtr& item, const ClonedInput& build,
+                               ColumnId& last_id) {
+  const auto* arms =
+      item == nullptr ? nullptr : std::get_if<CaseExpr>(&BeforeExactWidening(item.get())->node);
+  if (arms == nullptr || arms->whens.size() != 1 || arms->thens.size() != 1 ||
+      arms->whens.front() != nullptr || arms->thens.front() == nullptr ||
+      arms->otherwise == nullptr) {
+    return false;
+  }
+  const Expr* outer = BeforeExactWidening(arms->thens.front().get());
+  const Expr* inner = BeforeExactWidening(arms->otherwise.get());
+  if (const auto id = WidenedColumn(*outer); id.has_value() && build.ids.contains(*id)) {
+    std::swap(outer, inner);
+  }
+  const auto outer_id = WidenedColumn(*outer);
+  const auto inner_id = WidenedColumn(*inner);
+  if (!outer_id.has_value() || !inner_id.has_value() || build.ids.contains(*outer_id) ||
+      !build.ids.contains(*inner_id)) {
+    return false;
+  }
+  if (join.keys.empty()) {
+    // A constant hash key adds build state. Keep the keyless lookup when the
+    // build is larger than the probe or the planner cannot compare their sizes.
+    const auto probe_rows = EstimateRows(*join.left);
+    const auto build_rows = EstimateRows(*join.right);
+    if (!probe_rows.has_value() || !build_rows.has_value() || *build_rows > *probe_rows) {
+      return false;
+    }
+  }
+  join.right = KeepNullMembershipItems(
+      join.right,
+      BoundColumn{.id = build.ids.at(*inner_id), .name = inner->name, .type = inner->type},
+      join.span);
+  MatchOnlyNullProbes(join, BoundColumn{.id = *outer_id, .name = outer->name, .type = outer->type},
+                      last_id);
+  return true;
+}
+
 // A residual needs the actual probe row to decide which candidates belong to its binding.
-// Hash the item for the match lookup. The second lookup tests NULLs only among surviving pairs.
+// Hash a materialized item for the match lookup. Both lookups apply the correlation before
+// evaluating a deferred item, using the build's own column IDs.
 LogicalNodePtr CandidateMembershipMarks(JoinNode join, const JoinKey& membership,
-                                        bool probe_non_null, bool item_non_null,
-                                        ColumnId& last_id) {
-  if (probe_non_null && item_non_null) {
-    join.kind = JoinKind::kMark;
+                                        bool probe_non_null, bool item_non_null, ColumnId& last_id,
+                                        const ExprPtr& deferred_item = nullptr) {
+  const bool needs_null_mark = !probe_non_null || !item_non_null;
+  join.kind = JoinKind::kMark;
+  JoinNode unknown = needs_null_mark ? join : JoinNode{};
+  if (deferred_item == nullptr) {
     join.keys.push_back(membership);
+  } else {
+    join.residual.push_back(MembershipMatch(membership, /*nulls_match=*/false, deferred_item));
+  }
+  if (!needs_null_mark) {
     return Make(std::move(join));
   }
-  const ClonedInput input = CloneInput(join.right, last_id);
-  JoinNode unknown = join;
-  unknown.kind = JoinKind::kMark;
+  const ClonedInput input = CloneInput(unknown.right, last_id);
   unknown.right = input.node;
   for (JoinKey& key : unknown.keys) {
     key.right = input.Rename(key.right);
   }
+  const auto rename = [&input](ColumnExpr column) {
+    if (const auto found = input.ids.find(column.id); found != input.ids.end()) {
+      column.id = found->second;
+    }
+    return column;
+  };
   for (ExprPtr& expr : unknown.residual) {
-    expr = MapColumns(expr, [&input](ColumnExpr column) {
-      if (const auto found = input.ids.find(column.id); found != input.ids.end()) {
-        column.id = found->second;
-      }
-      return column;
-    });
+    expr = MapColumns(expr, rename);
   }
-  const BoundColumn item = input.Rename(membership.right);
-  if (probe_non_null) {
+  if (probe_non_null && deferred_item == nullptr) {
     unknown.right =
-        Make(FilterNode{.input = unknown.right,
-                        .predicates = {{.kind = Predicate::Kind::kIsNull, .column = item}},
-                        .span = join.span});
+        KeepNullMembershipItems(unknown.right, input.Rename(membership.right), join.span);
   } else if (item_non_null) {
     MatchOnlyNullProbes(unknown, membership.left, last_id);
-  } else {
-    unknown.residual.push_back(std::make_shared<const Expr>(Expr{
-        .node =
-            BoolExpr{.op = BoolOp::kOr, .args = {IsNullValue(membership.left), IsNullValue(item)}},
-        .type = LogicalType::kBoolean,
-        .name = "NULL membership"}));
+  } else if (!probe_non_null ||
+             !RestrictCoalesceNullPairs(unknown, deferred_item, input, last_id)) {
+    const auto item = deferred_item == nullptr ? ColumnValue(input.Rename(membership.right))
+                                               : MapColumns(deferred_item, rename);
+    auto null_item = IsNullValue(item);
+    unknown.residual.push_back(
+        probe_non_null ? std::move(null_item)
+                       : std::make_shared<const Expr>(Expr{
+                             .node = BoolExpr{.op = BoolOp::kOr,
+                                              .args = {IsNullValue(membership.left), null_item}},
+                             .type = LogicalType::kBoolean,
+                             .name = "NULL membership"}));
   }
   const ColumnId null_mark{std::to_underlying(last_id) + 1};
   last_id = null_mark;
   unknown.mark = null_mark;
   join.left = Make(std::move(unknown));
-  join.keys.push_back(membership);
   return FinishMembershipMark(std::move(join), null_mark, last_id);
 }
 
@@ -1541,6 +1633,7 @@ const LogicalNode* FirstUnsafeInnerNode(const LogicalNodePtr& input, bool guarde
                                         const Expr* deferred_match = nullptr);
 bool ReadsEmptyScan(const LogicalNodePtr& input, bool recognize_zero_limit = false,
                     const LogicalNode** zero_limit = nullptr);
+bool HasOrderSensitiveAggregate(const LogicalNodePtr& input);
 
 bool SafeEmptyMembershipProbe(const LogicalNodePtr& input, bool* has_zero_limit = nullptr) {
   const LogicalNode* zero_limit = nullptr;
@@ -1621,7 +1714,7 @@ arrow::Result<MembershipInput> MembershipMaps(const Correlation& correlation, co
   const bool keyless_pairs = keyless && (correlation.join.kind == JoinKind::kAnti || selected);
   const bool marked = correlation.join.kind == JoinKind::kNullAwareMark;
   const bool pending_set_safety =
-      keyless_pairs && !mixed && FirstDependentJoin(spine.below) != nullptr;
+      keyless_pairs && !mixed && !marked && FirstDependentJoin(spine.below) != nullptr;
   const auto safe = [](const ExprPtr& expr) { return CanEvaluateOnUnmatchedRow(*expr, nullptr); };
   if (mixed) {
     // A checked expression can raise on a different set of rows when DuckDB substitutes an
@@ -1807,16 +1900,25 @@ arrow::Result<Rewritten> LiftJoin(const Correlation& correlation, const Spine& s
     right = std::move(mapped.right);
   }
   if (join.kind == JoinKind::kNullAwareMark) {
-    if (!residual.empty()) {
+    if (!residual.empty() || deferred_item != nullptr) {
       const auto pairs = Make(JoinNode{.kind = JoinKind::kInner, .left = left, .right = right});
-      if (!std::ranges::all_of(residual, [&](const ExprPtr& expr) {
-            return IsDeterministic(expr) && CanEvaluateOnUnmatchedRow(*expr, pairs);
-          })) {
+      const auto safe = [&](const ExprPtr& expr) {
+        return IsDeterministic(expr) && CanEvaluateOnUnmatchedRow(*expr, pairs);
+      };
+      if (!std::ranges::all_of(residual, safe)) {
         return correlation.Refuse("with a potentially failing correlation predicate");
       }
+      if (deferred_item != nullptr) {
+        if (!safe(deferred_item)) {
+          return correlation.Refuse("with a potentially failing membership projection");
+        }
+        if (HasOrderSensitiveAggregate(right)) {
+          return correlation.Refuse("with an order-sensitive aggregate in the set input");
+        }
+        deferred_item = SimplifyMembershipItem(deferred_item, left, right);
+      }
     }
-    if (deferred_item != nullptr ||
-        !std::ranges::all_of(
+    if (!std::ranges::all_of(
             outer_keys,
             [&](const ExprPtr& expr) { return CanEvaluateOnUnmatchedRow(*expr, left); }) ||
         !std::ranges::all_of(
@@ -1867,6 +1969,7 @@ arrow::Result<Rewritten> LiftJoin(const Correlation& correlation, const Spine& s
     right = Make(ComputeNode{
         .input = std::move(right), .exprs = inner_casts, .ids = inner_cast_ids, .span = join.span});
   }
+  const bool had_deferred_item = deferred_item != nullptr;
   LogicalNodePtr pending_outer_safety;
   if (mixed && join.membership.has_value()) {
     if (FirstDependentJoin(join.left) != nullptr) {
@@ -1882,10 +1985,25 @@ arrow::Result<Rewritten> LiftJoin(const Correlation& correlation, const Spine& s
   // probe it with far fewer rows.
   const std::optional<int64_t> left_rows = EstimateRows(*left);
   if (join.kind == JoinKind::kNullAwareMark && join.membership.has_value()) {
+    if (deferred_item != nullptr && !SidesOf(*deferred_item, correlation.outer).outer) {
+      right = Make(ComputeNode{.input = std::move(right),
+                               .exprs = {deferred_item},
+                               .ids = {join.membership->right.id},
+                               .span = join.span});
+      deferred_item.reset();
+    }
+    bool materialized_non_null = false;
+    if (had_deferred_item && deferred_item == nullptr) {
+      // One of the two materialization paths just installed the item as a build expression.
+      const auto& compute = std::get<ComputeNode>(*right);
+      materialized_non_null =
+          DeferredMembershipItemIsNonNull(*compute.exprs.front(), compute.input, nullptr);
+    }
     if (SafeEmptyMembershipProbe(left)) {
       right = Make(LimitNode{.input = std::move(right), .limit = 0, .span = join.span});
     }
-    Rewritten rewritten{.node = nullptr, .right = right};
+    Rewritten rewritten{
+        .node = nullptr, .right = right, .pending_outer_safety = std::move(pending_outer_safety)};
     JoinNode mark{.kind = join.kind,
                   .left = std::move(left),
                   .right = std::move(right),
@@ -1895,6 +2013,33 @@ arrow::Result<Rewritten> LiftJoin(const Correlation& correlation, const Spine& s
                   .build = BuildSide::kRight,
                   .estimate = left_rows,
                   .span = join.span};
+    if (deferred_item != nullptr) {
+      if (SidesOf(*deferred_item, correlation.outer).inner) {
+        const bool probe_non_null = MembershipValueIsNonNull(mark.left, join.membership->left.id);
+        const bool item_non_null =
+            DeferredMembershipItemIsNonNull(*deferred_item, mark.left, mark.right);
+        rewritten.node = CandidateMembershipMarks(std::move(mark), *join.membership, probe_non_null,
+                                                  item_non_null, last_id, deferred_item);
+      } else {
+        // Every qualifying row supplies the same item. Only presence needs a join.
+        mark.kind = JoinKind::kMark;
+        last_id = ColumnId{std::to_underlying(last_id) + 1};
+        mark.mark = last_id;
+        const ExprPtr present = ColumnValue(BoundColumn{
+            .id = mark.mark, .name = "membership_present", .type = LogicalType::kBoolean});
+        if (mark.keys.empty() && std::ranges::none_of(mark.residual, [&](const ExprPtr& expr) {
+              return SidesOf(*expr, correlation.outer).inner;
+            })) {
+          mark.right =
+              Make(LimitNode{.input = std::move(mark.right), .limit = 1, .span = join.span});
+          rewritten.right = mark.right;
+        }
+        rewritten.node = GateMembershipMark(Make(std::move(mark)),
+                                            MembershipMatch(*join.membership, false, deferred_item),
+                                            join.mark, present, join.span);
+      }
+      return rewritten;
+    }
     ExprPtr gate;
     BoundColumn gated_mark;
     if (!mark.residual.empty() && std::ranges::all_of(mark.residual, [&](const ExprPtr& expr) {
@@ -1909,11 +2054,15 @@ arrow::Result<Rewritten> LiftJoin(const Correlation& correlation, const Spine& s
     if (mark.residual.empty() && mark.keys.empty()) {
       mark.keys.push_back(*join.membership);
       rewritten.node = Make(std::move(mark));
-    } else if (mark.residual.empty() && gate == nullptr) {
+    } else if (mark.residual.empty() && gate == nullptr &&
+               (!materialized_non_null ||
+                (!MembershipValueIsNonNull(mark.left, join.membership->left.id) &&
+                 GroupedLookupReducesBuild(mark)))) {
       rewritten.node = MembershipLookups(std::move(mark), *join.membership, last_id);
     } else {
       const bool probe_non_null = MembershipValueIsNonNull(mark.left, join.membership->left.id);
-      const bool item_non_null = MembershipValueIsNonNull(mark.right, join.membership->right.id);
+      const bool item_non_null =
+          materialized_non_null || MembershipValueIsNonNull(mark.right, join.membership->right.id);
       if (mark.residual.empty() && !probe_non_null && !item_non_null &&
           GroupedLookupReducesBuild(mark)) {
         rewritten.node = MembershipLookups(std::move(mark), *join.membership, last_id);
@@ -1923,8 +2072,8 @@ arrow::Result<Rewritten> LiftJoin(const Correlation& correlation, const Spine& s
       }
     }
     if (gate != nullptr) {
-      rewritten.node = GateMembershipMark(std::move(rewritten.node), gated_mark, join.mark,
-                                          std::move(gate), join.span);
+      rewritten.node = GateMembershipMark(std::move(rewritten.node), ColumnValue(gated_mark),
+                                          join.mark, std::move(gate), join.span);
     }
     return rewritten;
   }

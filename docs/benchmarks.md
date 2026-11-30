@@ -627,6 +627,30 @@ non-NULL, so one mark was enough. The plan used 2.27 MB of tracked peak memory. 
 memory. The integration tests pin a 2,600 KiB limit for a grouped COUNT, a nullable probe with one group
 per binding, and the equivalent static aggregate. They also cover an empty probe under 256 KiB.
 
+## Deferred membership projections
+
+Use the same one-thread profiling command with the synthetic `fleet` fixture.
+
+```sql
+SELECT COUNT(*)
+FROM (SELECT fl_row AS id FROM fleet WHERE fl_row >= 1024 AND fl_row < 2048) o
+WHERE o.id IN (
+  SELECT COALESCE(i.fl_row, o.id) FROM fleet i WHERE i.fl_row < 1024 AND i.fl_row <= o.id
+) OR o.id < 0;
+```
+
+The first item is proven non-NULL, so the mark hashes it and visits no candidate pairs. Tracked peak memory
+was 89.10 KB, the same as selecting `i.fl_row` directly. To keep the fallback live, use a derived input that
+selects `fl_row AS k` and `CASE WHEN fl_row = 0 THEN NULL ELSE fl_row END AS v` from those same build rows.
+Selecting `COALESCE(i.v, o.id)` and correlating on `i.k <= o.id` uses one mark and visits 1,024 pairs.
+Every probe matches the first candidate because that candidate's `v` is NULL. Reversing the inequality to
+`i.k > o.id` gives no match and visits all 1,048,576 pairs. The non-NULL fallback removes the second lookup
+in both cases.
+
+If the outer input also supplies `CASE WHEN fl_row = 1024 THEN NULL ELSE fl_row END AS v`, selecting
+`COALESCE(i.v, o.v)` with `i.k <= o.id` needs a second lookup. The NULL restrictions leave one candidate
+pair for that lookup, down from 1,047,553 pairs before the restrictions.
+
 ## Queries derived from TPC-H
 
 No benchmark runs them yet. When one does, it uses the static build, and its numbers (per-query seconds and their

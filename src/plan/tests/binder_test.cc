@@ -9969,6 +9969,36 @@ TEST(BinderTest, CorrelatedMembershipMarkReusesAnInnerOnBindingInTheSelectList) 
   EXPECT_EQ(PositionMismatch(*optimized), std::nullopt);
 }
 
+TEST(BinderTest, DeferredMembershipMarkUsesPresencePairsOrAHashableItem) {
+  const auto catalog = MakeCatalog();
+  for (const auto& [item, correlation, mark_count, keys, residuals] : std::to_array<
+           std::tuple<std::string_view, std::string_view, std::size_t, std::size_t, std::size_t>>({
+           {"t.i32", "u.i64 = t.i64", 1, 1, 0},
+           {"t.i32", "t.i64 > 0", 1, 0, 1},
+           {"COALESCE(u.i32, t.i32)", "u.i64 IS NOT DISTINCT FROM t.i64", 2, 1, 1},
+           {"COALESCE(u.i32, t.i32)", "u.i64 < t.i64", 2, 0, 2},
+           {"COALESCE(u.i32, t.i32)", "u.i32 = t.i32", 2, 2, 0},
+           {"u.i32 % 2", "u.i64 < t.i64", 2, 1, 1},
+       })) {
+    const auto sql =
+        std::format("SELECT t.i16 FROM t WHERE t.i32 IN (SELECT {} FROM u WHERE {}) OR t.i16 = 0",
+                    item, correlation);
+    SCOPED_TRACE(sql);
+    const auto bound = BindSql(sql, catalog);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto optimized = Optimize(*bound);
+    ASSERT_TRUE(optimized.ok()) << optimized.status();
+    const auto plan = Explain(*optimized);
+    EXPECT_EQ(CountOf(plan, "Join MARK"), mark_count) << plan;
+    const auto* mark = testing::FirstJoin(*optimized);
+    ASSERT_NE(mark, nullptr);
+    EXPECT_EQ(mark->kind, JoinKind::kMark);
+    EXPECT_EQ(mark->keys.size(), keys) << plan;
+    EXPECT_EQ(mark->residual.size(), residuals) << plan;
+    EXPECT_EQ(PositionMismatch(*optimized), std::nullopt);
+  }
+}
+
 TEST(BinderTest, CorrelatedMembershipMarkRebindsTheSetAcrossVisibilityScopes) {
   const auto bound = BindSql(
       "SELECT CASE WHEN o.i32 IN (SELECT i.i16 FROM ok i WHERE i.i16 = i64) THEN 1 ELSE 0 END "
@@ -9990,7 +10020,22 @@ TEST(BinderTest, CorrelatedMembershipMarkRefusesUnprovedSetsAtTheirOperator) {
             "potentially failing correlation predicate"},
            {"SELECT u.i16 FROM u WHERE u.i64 = t.i64 AND CAST(u.i32 AS SMALLINT) > t.i32",
             "potentially failing correlation predicate"},
-           {"SELECT CAST(u.i64 AS SMALLINT) FROM u WHERE u.i64 = t.i64", "failing"},
+           {"SELECT CAST(u.i64 AS SMALLINT) FROM u WHERE u.i64 = t.i64",
+            "potentially failing membership projection"},
+           {"SELECT CAST(t.i64 AS SMALLINT) FROM u WHERE u.i64 = t.i64",
+            "potentially failing membership projection"},
+           {"SELECT COALESCE(CAST(u.i64 AS INTEGER), t.i32) FROM u WHERE u.i64 = t.i64",
+            "potentially failing mixed projection"},
+           {"SELECT t.i32 FROM u WHERE u.i64 < t.i64 AND EXISTS "
+            "(SELECT 1 FROM u x WHERE x.i16 = u.i16 AND CAST(x.i64 AS SMALLINT) > 0)",
+            "potentially failing set input"},
+           {"SELECT t.i32 FROM u WHERE u.i64 < t.i64 AND EXISTS "
+            "(SELECT 1 FROM u x WHERE x.i16 = u.i16)",
+            "potentially failing set input"},
+           {"SELECT COALESCE(q.x, t.i32) FROM "
+            "(SELECT i16, MIN(i32) AS x FROM u GROUP BY i16 HAVING SUM(d) > 0) q "
+            "WHERE q.i16 < t.i16",
+            "order-sensitive aggregate in the set input"},
            {"SELECT u.i16 FROM u WHERE u.i64 = t.i64 ORDER BY CAST(u.i32 AS SMALLINT)",
             "ORDER BY item"},
            {"SELECT MAX(u.i16) FROM u WHERE u.i64 = t.i64 LIMIT 1", "LIMIT or OFFSET"},
@@ -10286,6 +10331,132 @@ TEST(BinderTest, ResidualMembershipMarkNeedsNoNullLookupForNonNullLiterals) {
   const auto plan = Explain(*optimized);
   EXPECT_EQ(CountOf(plan, "Join MARK"), 1U) << plan;
   EXPECT_EQ(PositionMismatch(*optimized), std::nullopt);
+}
+
+TEST(BinderTest, DeferredMembershipMarkUsesCoalesceNullability) {
+  const auto table =
+      std::make_shared<FakeTable>(arrow::schema({arrow::field("v", arrow::int32())}), 20);
+  table->WithStats(0, 0, PartStats{.min = 0, .max = 19, .null_count = 0, .rows = 20});
+  Catalog catalog;
+  ASSERT_TRUE(catalog.Register("t", table).ok());
+  const auto nullable =
+      std::make_shared<FakeTable>(arrow::schema({arrow::field("v", arrow::int32())}), 20);
+  ASSERT_TRUE(catalog.Register("u", nullable).ok());
+  for (const auto& [probe, input, item, marks, keys] :
+       std::to_array<std::tuple<std::string_view, std::string_view, std::string_view, std::size_t,
+                                std::size_t>>({
+           {"t", "t", "COALESCE(i.v, o.v)", 1, 1},
+           {"t", "u", "COALESCE(i.v, o.v)", 1, 0},
+           {"t", "u", "COALESCE(i.v, 0)", 1, 1},
+           {"u", "u", "COALESCE(i.v, o.v, 0)", 2, 0},
+       })) {
+    const auto sql = std::format(
+        "SELECT o.v FROM {} o WHERE o.v IN "
+        "(SELECT {} FROM {} i WHERE i.v <= o.v) OR o.v < 0",
+        probe, item, input);
+    SCOPED_TRACE(sql);
+    const auto bound = BindSql(sql, catalog);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto optimized = Optimize(*bound);
+    ASSERT_TRUE(optimized.ok()) << optimized.status();
+    const auto plan = Explain(*optimized);
+    EXPECT_EQ(CountOf(plan, "Join MARK"), marks) << plan;
+    EXPECT_EQ(plan.contains("NULL probe key"), marks == 2) << plan;
+    const auto* mark = testing::FirstJoin(*optimized);
+    ASSERT_NE(mark, nullptr);
+    EXPECT_EQ(mark->keys.size(), keys) << plan;
+    EXPECT_EQ(PositionMismatch(*optimized), std::nullopt);
+  }
+}
+
+TEST(BinderTest, DeferredMembershipMarkRestrictsNullPairsOnlyForEligibleCoalesce) {
+  const auto catalog = MakeCatalog();
+  struct TestCase {
+    std::string_view probe;
+    std::string_view set;
+    std::string_view item;
+    std::string_view condition;
+    bool restrict_null_pairs;
+  };
+  for (const auto& test : {
+           TestCase{.probe = "t",
+                    .set = "u",
+                    .item = "COALESCE(i.i32, o.i32)",
+                    .condition = "i.i16 = o.i16",
+                    .restrict_null_pairs = true},
+           TestCase{.probe = "u",
+                    .set = "t",
+                    .item = "COALESCE(i.i32, o.i32)",
+                    .condition = "i.i16 < o.i16",
+                    .restrict_null_pairs = false},
+           TestCase{.probe = "t",
+                    .set = "u",
+                    .item = "COALESCE(i.i32, o.i32)",
+                    .condition = "i.i16 < o.i16",
+                    .restrict_null_pairs = false},
+           TestCase{.probe = "t",
+                    .set = "t",
+                    .item = "COALESCE(i.i32, o.i32, o.i16)",
+                    .condition = "i.i16 < o.i16",
+                    .restrict_null_pairs = false},
+           TestCase{.probe = "t",
+                    .set = "t",
+                    .item = "COALESCE(i.i32, o.i32 % 2)",
+                    .condition = "i.i16 < o.i16",
+                    .restrict_null_pairs = false},
+           TestCase{.probe = "t",
+                    .set = "t",
+                    .item = "COALESCE(o.i32, i.i32 % 2)",
+                    .condition = "i.i16 < o.i16",
+                    .restrict_null_pairs = false},
+           TestCase{.probe = "t",
+                    .set = "t",
+                    .item = "COALESCE(o.i32 % 2, i.i32)",
+                    .condition = "i.i16 < o.i16",
+                    .restrict_null_pairs = false},
+       }) {
+    const auto sql = std::format(
+        "SELECT o.i16 FROM {} o WHERE 0 IN "
+        "(SELECT {} FROM {} i WHERE {}) OR o.i16 = 0",
+        test.probe, test.item, test.set, test.condition);
+    SCOPED_TRACE(sql);
+    const auto bound = BindSql(sql, catalog);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto optimized = Optimize(*bound);
+    ASSERT_TRUE(optimized.ok()) << optimized.status();
+    const auto plan = Explain(*optimized);
+    EXPECT_EQ(CountOf(plan, "Join MARK"), 2U) << plan;
+    EXPECT_EQ(plan.contains("NULL probe key"), test.restrict_null_pairs) << plan;
+    EXPECT_EQ(PositionMismatch(*optimized), std::nullopt);
+  }
+}
+
+TEST(BinderTest, MaterializedMembershipMarkKeepsGroupingWhenItReducesTheBuild) {
+  auto catalog = MakeCatalog();
+  const auto repeated = std::make_shared<FakeTable>(testing::AllTypesSchema(), 100);
+  repeated->WithDistinctCount(0, 0, 2);
+  ASSERT_TRUE(catalog.Register("repeated", repeated).ok());
+  for (const auto& [probe, table, aggregates, marks] :
+       std::to_array<std::tuple<std::string_view, std::string_view, std::size_t, std::size_t>>({
+           {"0", "repeated", 0, 1},
+           {"o.i32", "repeated", 1, 2},
+           {"o.i32", "t", 0, 2},
+       })) {
+    const auto sql = std::format(
+        "SELECT o.i16 FROM t o WHERE {} IN (SELECT COALESCE(i.v, 0) "
+        "FROM (SELECT i32 AS v, i16 AS k FROM {} WHERE i64 > 0 ORDER BY k) i "
+        "WHERE i.k = o.i16) OR o.i16 = 0",
+        probe, table);
+    SCOPED_TRACE(sql);
+    const auto bound = BindSql(sql, catalog);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto optimized = Optimize(*bound);
+    ASSERT_TRUE(optimized.ok()) << optimized.status();
+    const auto plan = Explain(*optimized);
+    EXPECT_EQ(CountOf(plan, "Aggregate"), aggregates) << plan;
+    EXPECT_EQ(CountOf(plan, "Join MARK"), marks) << plan;
+    EXPECT_EQ(PositionMismatch(*optimized), std::nullopt);
+  }
 }
 
 TEST(BinderTest, KeyedMembershipMarkLimitsBothBuildsOnlyForSafeEmptyProbes) {
