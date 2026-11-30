@@ -701,6 +701,19 @@ class ComputeSafety {
                use == Use::kScalarKey && cast != nullptr &&
                IsExactWidening(cast->operand->type, expr.type)) {
       return OperandBounds(*cast->operand, input, target);
+    } else if (const auto* op = std::get_if<ArithExpr>(&expr.node);
+               use == Use::kScalarKey && op != nullptr && op->op == ArithOp::kModulo &&
+               IsInteger(expr.type)) {
+      const auto* divisor = std::get_if<ConstantExpr>(&op->right->node);
+      const auto* value = divisor == nullptr ? nullptr : std::get_if<Int128>(&divisor->value.value);
+      const auto operand = OperandBounds(*op->left, input, expr.type);
+      if (value == nullptr || *value <= 0 || *value > RangeOf(expr.type).max || !operand) {
+        return std::nullopt;
+      }
+      // A positive divisor bounds the magnitude and the remainder has the dividend's sign.
+      const Int128 magnitude = *value - 1;
+      bounds = {.min = std::min(Int128{0}, std::max(operand->min, -magnitude)),
+                .max = std::max(Int128{0}, std::min(operand->max, magnitude))};
     } else if (const auto* arms = std::get_if<CaseExpr>(&expr.node);
                arms != nullptr && arms->thens.size() == arms->whens.size() &&
                std::ranges::all_of(arms->whens, [](const ExprPtr& when) { return !when; })) {

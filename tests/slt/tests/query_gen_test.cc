@@ -6314,8 +6314,46 @@ TEST(QueryGenerator, KeylessExistenceBoundsCandidatePairs) {
   EXPECT_TRUE(mixed);
 }
 
+TEST(QueryGenerator, ComputedMembershipMarksDrawPlainAndCheckedItems) {
+  const auto features = kSupportedFeatures.Minus(
+      {Feature::kLayout, Feature::kKeywordCase, Feature::kCorrelatedAggregate,
+       Feature::kNestedCorrelation, Feature::kMiddleEqualityExists,
+       Feature::kEnclosingMembershipProbe, Feature::kDerivedCorrelation});
+  const auto gen =
+      MakeOver(BoundedMembershipTables(), 71, {.supported = features, .target_percent = 0});
+  bool plain = false;
+  bool checked = false;
+  for (uint64_t i = 0; i < 2500 && !(plain && checked); ++i) {
+    const auto query = gen.Generate(i);
+    if (!query.features.Has(Feature::kComputedMembershipMark)) {
+      continue;
+    }
+    SCOPED_TRACE(query.sql);
+    const auto parsed = sql::Parse(query.sql);
+    ASSERT_TRUE(parsed.has_value()) << parsed.error().message;
+    std::vector<const sql::SubqueryExpr*> blocks;
+    DeepSubqueries(*parsed, blocks);
+    ASSERT_EQ(blocks.size(), 1U);
+    const auto& mark = *blocks.front();
+    EXPECT_EQ(mark.kind, sql::SubqueryExpr::Kind::kIn);
+    ASSERT_EQ(mark.query->where.size(), 1U);
+    const std::string key = sql::ToSql(mark.query->where.front());
+    EXPECT_EQ(std::ranges::count(key, '%'), 2);
+    EXPECT_TRUE(key.contains("+ 1"));
+    ASSERT_EQ(mark.query->items.size(), 1U);
+    const auto* item = mark.query->items.front().expr();
+    ASSERT_NE(item, nullptr);
+    const bool cast = std::holds_alternative<sql::CastExpr>(*item);
+    checked |= cast;
+    plain |= !cast;
+  }
+  EXPECT_TRUE(plain);
+  EXPECT_TRUE(checked);
+}
+
 TEST(QueryGenerator, CorrelatedMembershipDrawsBothPolarities) {
-  const auto supported = kSupportedFeatures.Minus({Feature::kLayout, Feature::kKeywordCase});
+  const auto supported = kSupportedFeatures.Minus(
+      {Feature::kLayout, Feature::kKeywordCase, Feature::kComputedMembershipMark});
   const auto tables = JoinTables();
   const auto gen = MakeOver(tables, 71, {.supported = supported, .target_percent = 0});
   const auto without_marks = MakeOver(

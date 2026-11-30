@@ -705,7 +705,9 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
   outer input, the query is unsupported (SQ9's general binding domains); a nonthrowing column or exact widening
   needs no such restriction. An equality between computed expressions on separate sides can supply that key.
   `IN`, `NOT IN`, `= ANY`, and `<> ALL` under `OR`, `NOT`, or `CASE` can use a three-valued
-  mark for a plain set with equality keys, safe residual predicates, or both. They can also mark
+  mark for a plain set with equality keys, safe residual predicates, or both. An equality can use
+  expressions on separate inputs when each key is safe to compute before matching. The integer
+  range proof includes arithmetic over a remainder with a positive constant divisor. The operators can also mark
   a partitioned set formed by `DISTINCT`, `GROUP BY` or nonempty grouping sets, with `HAVING`
   applied inside each binding. Each enclosing reference needs an inner equivalent. An equal item
   gives TRUE for `IN`, even alongside NULL items. Without a match, a NULL item or a NULL probe
@@ -713,7 +715,12 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
   Equality-only sets use grouped NULL counts. Residual predicates restrict the candidate pairs
   before the NULL check, including when there is no correlation equality key. An outer-only
   predicate can use one independent lookup and gives an empty set when it is FALSE or NULL. The mark requires
-  deterministic, nonthrowing residuals and a safe probe, set input and selected expression. In a plain set,
+  deterministic, nonthrowing residuals and a safe probe and set input. In an equality-only plain set,
+  a deterministic checked item that reads only the set row can run after a semi join restricts its input
+  to the exact outer bindings. This rule requires an outer key computed by integer arithmetic over
+  an unfiltered, nonempty scan with safe projections. Each item in a surviving
+  binding is evaluated, including when an earlier item already matched the probe. Other selected
+  expressions must be safe to evaluate at their planned location. In a plain set,
   the selected expression may read the enclosing row, the set row or both. The selected expression may
   supply the entire correlation, with an independent `FROM` and optional inner-only `WHERE`.
   Equality can supply outer values and let the build compute the item once per set row.

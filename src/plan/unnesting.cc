@@ -1716,6 +1716,8 @@ const LogicalNode* FirstUnsafeInnerNode(const LogicalNodePtr& input, bool guarde
 bool ReadsEmptyScan(const LogicalNodePtr& input, bool recognize_zero_limit = false,
                     const LogicalNode** zero_limit = nullptr);
 bool HasOrderSensitiveAggregate(const LogicalNodePtr& input);
+LogicalNodePtr GuardMembershipItem(const Correlation& correlation, const LogicalNodePtr& left,
+                                   const LogicalNodePtr& right, std::span<const JoinKey> keys);
 
 bool SafeEmptyMembershipProbe(const LogicalNodePtr& input, bool* has_zero_limit = nullptr) {
   const LogicalNode* zero_limit = nullptr;
@@ -1970,6 +1972,7 @@ arrow::Result<Rewritten> LiftJoin(const Correlation& correlation, const Spine& s
   ExprPtr deferred_item;
   bool mixed = false;
   bool pending_set_safety = false;
+  bool guard_item = false;
   if (join.membership.has_value()) {
     ARROW_ASSIGN_OR_RAISE(auto mapped, MembershipMaps(correlation, spine, join.membership->right,
                                                       !residual.empty(), keys.empty()));
@@ -1997,13 +2000,25 @@ arrow::Result<Rewritten> LiftJoin(const Correlation& correlation, const Spine& s
         return correlation.Refuse("with a potentially failing correlation predicate");
       }
       if (deferred_item != nullptr) {
-        if (!safe(deferred_item)) {
-          return correlation.Refuse("with a potentially failing membership projection");
+        guard_item = !safe(deferred_item);
+        if (guard_item) {
+          // A computed key must actually depend on arithmetic. DuckDB can
+          // collapse identity casts and single-argument COALESCE calls into direct keys.
+          const bool arithmetic_binding = std::ranges::any_of(outer_keys, [](const ExprPtr& key) {
+            const Expr& expr = *BeforeExactWidening(key.get());
+            return IsInteger(expr.type) && std::holds_alternative<ArithExpr>(expr.node);
+          });
+          if (!arithmetic_binding || keys.empty() || !residual.empty() ||
+              SidesOf(*deferred_item, correlation.outer).outer || !IsDeterministic(deferred_item)) {
+            return correlation.Refuse("with a potentially failing membership projection");
+          }
         }
         if (HasOrderSensitiveAggregate(right)) {
           return correlation.Refuse("with an order-sensitive aggregate in the set input");
         }
-        deferred_item = SimplifyMembershipItem(deferred_item, left, right);
+        if (!guard_item) {
+          deferred_item = SimplifyMembershipItem(deferred_item, left, right);
+        }
       }
     }
     if (!std::ranges::all_of(
@@ -2073,6 +2088,17 @@ arrow::Result<Rewritten> LiftJoin(const Correlation& correlation, const Spine& s
   // probe it with far fewer rows.
   const std::optional<int64_t> left_rows = EstimateRows(*left);
   if (join.kind == JoinKind::kNullAwareMark && join.membership.has_value()) {
+    if (guard_item) {
+      // Restrict the build after computing both sides' keys. Evaluate every item in
+      // the surviving bindings, including ones a successful lookup would skip.
+      auto guarded = GuardMembershipItem(correlation, left, right, keys);
+      if (guarded == nullptr) {
+        return correlation.Refuse(
+            "with a potentially failing membership projection over an "
+            "outer input that cannot supply the exact bindings");
+      }
+      right = std::move(guarded);
+    }
     if (deferred_item != nullptr && !SidesOf(*deferred_item, correlation.outer).outer) {
       right = Make(ComputeNode{.input = std::move(right),
                                .exprs = {deferred_item},
@@ -2382,6 +2408,40 @@ LogicalNodePtr ExactBindingSource(LogicalNodePtr node, std::set<ColumnId> bindin
     return kept.input == nullptr || kept.ids.empty() ? kept.input : Make(std::move(kept));
   }
   return nullptr;
+}
+
+LogicalNodePtr GuardMembershipItem(const Correlation& correlation, const LogicalNodePtr& left,
+                                   const LogicalNodePtr& right, std::span<const JoinKey> keys) {
+  // DuckDB may form the mark before filtering the enclosing rows. Only replay a
+  // plain, unfiltered binding source for a checked build.
+  const LogicalNode* base = left.get();
+  while (std::holds_alternative<ComputeNode>(*base) || std::holds_alternative<ProjectNode>(*base)) {
+    base = InputsOf(*base).front().get();
+  }
+  const auto* scan = std::get_if<ScanNode>(base);
+  if (scan == nullptr || scan->table->exact_row_count().value_or(0) == 0 ||
+      !SafeForEnclosingMembershipMark(left)) {
+    return nullptr;
+  }
+  if (ReadsEmptyScan(right)) {
+    return right;
+  }
+  const ClonedInput domain = CloneInput(left, correlation.last_id);
+  std::vector<JoinKey> guard_keys;
+  guard_keys.reserve(keys.size());
+  for (const JoinKey& key : keys) {
+    guard_keys.push_back(
+        {.left = key.right, .right = domain.Rename(key.left), .null_equal = key.null_equal});
+  }
+  return Make(JoinNode{.kind = JoinKind::kSemi,
+                       .left = right,
+                       .right = domain.node,
+                       .keys = std::move(guard_keys),
+                       .residual = {},
+                       .build = ChooseBuildSide(EstimateRows(*right), EstimateRows(*left),
+                                                correlation.build_side_ratio),
+                       .estimate = EstimateRows(*right),
+                       .span = correlation.join.span});
 }
 
 // A boolean combination stays one residual: an equality inside OR or NOT cannot key the join.

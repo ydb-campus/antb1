@@ -556,6 +556,19 @@ TEST(Session, EmptyExistenceWithAnEnclosingProbeNeedsNoBuildMemory) {
   }
 }
 
+TEST(Session, EmptyComputedMembershipSetDoesNotHashTheBindingSource) {
+  auto session =
+      engine::Session::Make({.threads = 1, .memory_limit = int64_t{256} * 1024}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  ASSERT_TRUE(session->RegisterParquet("promos", {Fixture("star/promos.parquet")}).ok());
+  const auto count = Count(*session,
+                           "SELECT COUNT(*) FROM fleet f WHERE f.fl_row IN "
+                           "(SELECT CAST(i.pm_row * i.pm_row AS SMALLINT) FROM promos i "
+                           "WHERE i.pm_id = f.fl_row % 3 + 2) OR f.fl_row < 0");
+  ASSERT_TRUE(count.ok()) << count.status();
+  EXPECT_EQ(*count, 0);
+}
+
 TEST(Session, EmptySemiJoinWithAnEnclosingProbeCanStillSkipACheckedOuterInput) {
   auto session = NewSession();
   ASSERT_TRUE(session->RegisterParquet("edge", {Fixture("edge.parquet")}).ok());

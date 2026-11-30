@@ -10082,6 +10082,10 @@ TEST(BinderTest, CorrelatedMembershipMarkRefusesUnprovedSetsAtTheirOperator) {
             "potentially failing correlation predicate"},
            {"SELECT CAST(u.i64 AS SMALLINT) FROM u WHERE u.i64 = t.i64",
             "potentially failing membership projection"},
+           {"SELECT CAST(u.i64 AS SMALLINT) FROM u WHERE u.i32 = CAST(t.i32 AS INTEGER)",
+            "potentially failing membership projection"},
+           {"SELECT CAST(u.i64 AS SMALLINT) FROM u WHERE u.i32 = COALESCE(t.i32)",
+            "potentially failing membership projection"},
            {"SELECT CAST(t.i64 AS SMALLINT) FROM u WHERE u.i64 = t.i64",
             "potentially failing membership projection"},
            {"SELECT COALESCE(CAST(u.i64 AS INTEGER), t.i32) FROM u WHERE u.i64 = t.i64",
@@ -10121,6 +10125,33 @@ TEST(BinderTest, CorrelatedMembershipMarkRefusesUnprovedSetsAtTheirOperator) {
     EXPECT_EQ(detail->kind(), kUnsupported);
     EXPECT_EQ(SpanText(sql, optimized.status()), "NOT IN");
     EXPECT_TRUE(optimized.status().message().contains(reason)) << optimized.status();
+  }
+}
+
+TEST(BinderTest, CorrelatedMembershipMarkRestrictsCheckedItemsToUnfilteredBindings) {
+  const auto catalog = MakeCatalog();
+  constexpr std::string_view kCondition =
+      "t.i32 IN (SELECT CAST(u.i64 AS SMALLINT) FROM u WHERE u.i16 = t.i16 % 5 + 1) OR t.i32 < 0";
+  for (const std::string_view filter : {"", "t.i16 = 7 AND "}) {
+    const auto sql = std::format("SELECT t.i16 FROM t WHERE {}({})", filter, kCondition);
+    SCOPED_TRACE(sql);
+    const auto bound = BindSql(sql, catalog);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto optimized = Optimize(*bound);
+    if (filter.empty()) {
+      ASSERT_TRUE(optimized.ok()) << optimized.status();
+      const auto plan = Explain(*optimized);
+      EXPECT_TRUE(plan.contains("Join SEMI")) << plan;
+      EXPECT_TRUE(plan.contains("Join MARK")) << plan;
+      EXPECT_EQ(PositionMismatch(*optimized), std::nullopt);
+    } else {
+      ASSERT_FALSE(optimized.ok()) << Explain(*optimized);
+      const auto detail = GetSqlError(optimized.status());
+      ASSERT_NE(detail, nullptr) << optimized.status();
+      EXPECT_EQ(detail->kind(), kUnsupported);
+      EXPECT_EQ(SpanText(sql, optimized.status()), "IN");
+      EXPECT_TRUE(optimized.status().message().contains("cannot supply the exact bindings"));
+    }
   }
 }
 

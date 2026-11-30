@@ -251,6 +251,7 @@ enum class Feature : std::uint8_t {
   kGroupedMembershipMark,     // SQ12: a three-valued membership mark over a grouped set
   kDeferredMembershipMark,    // SQ12: a three-valued mark whose item may supply all correlation
   kEnclosingMembershipProbe,  // SQ12: a membership mark whose probe reads an enclosing block
+  kComputedMembershipMark,    // SQ12: a computed equality key, optionally with a checked item
   // Out-of-scope marker, the last Feature (new ones go above it): never in kSupportedFeatures and
   // never generated. The harness self-tests tag their "pending" canary query with it, so that path
   // stays tested.
@@ -460,6 +461,8 @@ constexpr std::string_view FeatureName(Feature feature) {
       return "deferred_membership_mark";
     case Feature::kEnclosingMembershipProbe:
       return "enclosing_membership_probe";
+    case Feature::kComputedMembershipMark:
+      return "computed_membership_mark";
     case Feature::kDerivedCorrelation:
       return "derived_correlation";
     case Feature::kMixedMembershipItem:
@@ -714,6 +717,7 @@ inline constexpr FeatureSet kSupportedFeatures = {
     Feature::kGroupedMembershipMark,
     Feature::kDeferredMembershipMark,
     Feature::kEnclosingMembershipProbe,
+    Feature::kComputedMembershipMark,
     Feature::kNestedCorrelation,
     Feature::kMiddleEqualityExists,
     Feature::kKeyedDomainAggregate,
