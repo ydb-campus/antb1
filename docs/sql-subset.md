@@ -747,8 +747,14 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
   a column probe (possibly widened exactly) uses an equivalent inner column when a same-type correlation key
   supplies one, including inside grouped or static aggregates and EXISTS with OFFSET. Otherwise its three-valued
   mark is computed on the enclosing rows and consumed by the correlated filter, under the existing representative
-  requirements. Both preserve the outer rows of `NOT EXISTS` when the condition has no match. A probe mixing local and enclosing
-  columns, a probe containing another subquery, and an enclosing-block probe under `OR` or `CASE` remain unsupported.
+  requirements. Both preserve the outer rows of `NOT EXISTS` when the condition has no match.
+  In a correlated `WHERE`, the same rule handles a membership mark under `OR`, `NOT`, or `CASE` when
+  the probe reads only the enclosing block and the set is independent. The probe, its source and
+  both inner blocks must be safe to evaluate before applying the correlation. A probe mixing local
+  and enclosing columns or containing another subquery remains unsupported.
+  In an inner `ON`, an enclosing-block membership probe is supported as a standalone conjunct.
+  A mark under a compound condition must appear in `WHERE`. The safety check also refuses
+  blocks with dependent or single-row subquery joins and order-sensitive aggregates.
   A conjunct of a correlated block that reads the enclosing block and holds an uncorrelated value is answered:
   the value's join stands in the block's slot, below the filter of its correlated conjuncts, and the conjunct is a
   residual of the unnesting (ADR 0041's decision 8). A correlated scalar subquery compared with an uncorrelated one,

@@ -3496,6 +3496,79 @@ class Builder {
         Symbol(")");
       }
     }
+    Rng enclosing_rng = corr_rng_;
+    // The nested-key variant already draws from the start of this copy.
+    enclosing_rng = Rng(enclosing_rng.Next());
+    const auto branch_column = std::ranges::find_if(c.inner->columns, [&](const GenColumn& column) {
+      return &column != c.inner_key && Usable(column, from_->any_path);
+    });
+    if (!membership && c.outer->table->name != c.inner->name &&
+        !used_.Has(Feature::kNestedCorrelation) && !used_.Has(Feature::kMiddleEqualityExists) &&
+        allowed_.Contains({Feature::kEnclosingMembershipProbe, Feature::kBooleanExpressions}) &&
+        branch_column != c.inner->columns.end() && enclosing_rng.Percent(50)) {
+      used_.Add({Feature::kEnclosingMembershipProbe, Feature::kBooleanExpressions});
+      const GenColumn* mark_item = c.inner_key;
+      const GenColumn* mark_probe = c.outer_key;
+      if (enclosing_rng.Percent(50)) {
+        auto pairs = ResidualPairs(c);
+        std::erase_if(pairs, [&c](const auto& pair) { return pair.second == c.outer_key; });
+        if (!pairs.empty()) {
+          std::tie(mark_item, mark_probe) = pairs[enclosing_rng.Below(pairs.size())];
+        }
+      }
+      Keyword("AND");
+      const auto form = enclosing_rng.Below(3);
+      const bool use_case =
+          form == 2 && allowed_.Contains({Feature::kCase, Feature::kIntegerLiteral});
+      if (use_case) {
+        used_.Add({Feature::kCase, Feature::kIntegerLiteral});
+        Keyword("CASE");
+        Keyword("WHEN");
+      } else if (form == 1) {
+        Keyword("NOT");
+      }
+      Symbol("(");
+      OuterValue(c, *mark_probe);
+      if (enclosing_rng.Percent(50)) {
+        Keyword("NOT");
+      }
+      Keyword("IN");
+      Symbol("(");
+      Keyword("SELECT");
+      InnerColumn(c, *mark_item);
+      Keyword("FROM");
+      tokens_.push_back({.kind = Token::Kind::kIdentifier, .text = c.inner->name});
+      const Literal cutoff = MakeLiteral(enclosing_rng, *mark_item);
+      if (allowed_.Contains(cutoff.features) && enclosing_rng.Percent(75)) {
+        used_.Add(cutoff.features);
+        Keyword("WHERE");
+        InnerColumn(c, *mark_item);
+        Symbol(">");
+        Emit(cutoff.tokens);
+      }
+      Symbol(")");
+      Keyword("OR");
+      InnerColumn(c, *branch_column);
+      const Literal threshold = MakeLiteral(enclosing_rng, *branch_column);
+      if (allowed_.Contains(threshold.features)) {
+        used_.Add(threshold.features);
+        Symbol(">");
+        Emit(threshold.tokens);
+      } else {
+        Keyword("IS");
+        Keyword("NULL");
+      }
+      Symbol(")");
+      if (use_case) {
+        Keyword("THEN");
+        ValueNumber(1);
+        Keyword("ELSE");
+        ValueNumber(0);
+        Keyword("END");
+        Symbol("=");
+        ValueNumber(1);
+      }
+    }
     if (grouped_item) {
       Keyword("GROUP");
       Keyword("BY");
