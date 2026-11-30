@@ -12,7 +12,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <format>
 #include <limits>
 #include <memory>
@@ -1211,25 +1210,13 @@ TEST_F(SharedBuildsTest, EncodesLookupStringsAcrossPartsAndRestoresGroupedValues
   EXPECT_EQ((*encoded)->num_rows(), 5);
 }
 
-// A power-of-two dictionary fills Arrow's offset buffer exactly (it doubles). The next
-// batch interns nothing, and FinishDelta reads one past those offsets. Whether that
-// faults depends on the allocator's spare bytes, which is why one file split crashes
-// and another does not. Recycle dirty slabs, then check the ids and the dictionary.
-void DirtyBufferSlabs() {
-  std::vector<std::unique_ptr<arrow::Buffer>> held;
-  for (int n = 0; n < 64; ++n) {
-    for (const int64_t bytes : {64, 128, 256, 512, 1024, 2048, 4096}) {
-      auto buf = arrow::AllocateBuffer(bytes);
-      ASSERT_TRUE(buf.ok()) << buf.status();
-      std::memset((*buf)->mutable_data(), 0xFF, static_cast<std::size_t>((*buf)->size()));
-      held.push_back(std::move(*buf));
-    }
-  }
-  held.clear();
-}
-
+// Ids for a second batch that interns nothing. FinishDelta already returned these
+// ids; its bug is reading offsets[size] and offsets[size + 1]. That read does not
+// fault on Arrow 26.0.1: BinaryBuilder reserves one extra offset, and PoolBuffer
+// rounds the allocation up to 64 bytes, so both slots stay inside the buffer. A
+// guard page at the end of each pool allocation was checked and does not catch it.
+// This test checks the ids. It stays green if FinishDelta comes back.
 TEST(EncodeLookupKeyTest, RepeatedBatchDoesNotReadPastOffsetBuffer) {
-  DirtyBufferSlabs();
   constexpr int64_t kDistinct = 32;
   std::vector<std::optional<std::string>> values;
   values.reserve(static_cast<std::size_t>(kDistinct));

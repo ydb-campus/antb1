@@ -48,11 +48,12 @@ class EncodeLookupKey final : public Operator {
       return batch;
     }
     ARROW_RETURN_NOT_OK(ids_->AppendArray(*batch.data->column(column_)));
-    // Positions in the whole memo. FinishDelta would also build the new slice of
-    // that memo, and Arrow reads one past its offset buffer when the slice is
-    // empty. A later scan batch whose values are already interned hits that read.
-    // It faults only when the allocation ends on an unmapped page, so the same
-    // query passes or crashes with the file's batch split (row groups and parts).
+    // Positions in the whole memo. FinishDelta would also build the new slice.
+    // On an empty slice Arrow reads offsets[size] and offsets[size + 1]: GetView
+    // treats size as a value, and size is not the last stored offset. A later
+    // batch whose values are already interned hits that read. It faults only
+    // when those bytes are unmapped, so one file split crashes and another does
+    // not.
     ARROW_ASSIGN_OR_RAISE(const auto indices, ids_->FinishIndices());
     ARROW_ASSIGN_OR_RAISE(batch.data,
                           batch.data->SetColumn(column_, schema_->field(column_), indices));
@@ -65,7 +66,10 @@ class EncodeLookupKey final : public Operator {
   }
 
  private:
-  // Int32 indices, memo kept. Finish() at the end of the input builds the dictionary.
+  // Int32 indices, memo kept. Same steps as DictionaryBuilderBase::FinishWithDictOffset
+  // except the dictionary slice: finishing indices_builder_ resets it, and
+  // ArrayBuilder::Reset() clears the outer length. Finish() at the end of the
+  // input builds the dictionary from offset 0.
   class Indices final : public arrow::BinaryDictionary32Builder {
    public:
     using arrow::BinaryDictionary32Builder::BinaryDictionary32Builder;
