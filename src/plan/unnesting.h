@@ -65,6 +65,9 @@ struct UnnestReport {
 // found is the one whose span names the whole correlated subquery.
 const DependentJoinNode* FirstDependentJoin(const LogicalNodePtr& node);
 
+// A block evaluated independently of the original correlation must be safe for unmatched rows.
+bool SafeForEnclosingMembershipMark(const LogicalNodePtr& input);
+
 // `root` with every dependent join rewritten into ordinary joins, or the refusal of the first one
 // the pass does not answer (exit code 4 at the subquery's span). `root` itself when it holds none.
 arrow::Result<LogicalNodePtr> Unnest(const LogicalNodePtr& root, int64_t build_side_ratio,

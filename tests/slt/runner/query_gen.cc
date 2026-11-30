@@ -3496,6 +3496,48 @@ class Builder {
         Symbol(")");
       }
     }
+    Rng enclosing_rng = corr_rng_;
+    if (!membership && c.outer->table->name != c.inner->name &&
+        !used_.Has(Feature::kNestedCorrelation) && !used_.Has(Feature::kMiddleEqualityExists) &&
+        allowed_.Contains({Feature::kEnclosingMembershipProbe, Feature::kBooleanExpressions}) &&
+        enclosing_rng.Percent(50)) {
+      used_.Add({Feature::kEnclosingMembershipProbe, Feature::kBooleanExpressions});
+      const GenColumn* mark_item = c.inner_key;
+      const GenColumn* mark_probe = c.outer_key;
+      if (enclosing_rng.Percent(50)) {
+        auto pairs = ResidualPairs(c);
+        std::erase_if(pairs, [&c](const auto& pair) { return pair.second == c.outer_key; });
+        if (!pairs.empty()) {
+          std::tie(mark_item, mark_probe) = pairs[enclosing_rng.Below(pairs.size())];
+        }
+      }
+      Keyword("AND");
+      Symbol("(");
+      OuterValue(c, *mark_probe);
+      if (enclosing_rng.Percent(50)) {
+        Keyword("NOT");
+      }
+      Keyword("IN");
+      Symbol("(");
+      Keyword("SELECT");
+      InnerColumn(c, *mark_item);
+      Keyword("FROM");
+      tokens_.push_back({.kind = Token::Kind::kIdentifier, .text = c.inner->name});
+      const Literal cutoff = MakeLiteral(enclosing_rng, *mark_item);
+      if (allowed_.Contains(cutoff.features) && enclosing_rng.Percent(75)) {
+        used_.Add(cutoff.features);
+        Keyword("WHERE");
+        InnerColumn(c, *mark_item);
+        Symbol(">");
+        Emit(cutoff.tokens);
+      }
+      Symbol(")");
+      Keyword("OR");
+      InnerColumn(c, *c.inner_key);
+      Keyword("IS");
+      Keyword("NULL");
+      Symbol(")");
+    }
     if (grouped_item) {
       Keyword("GROUP");
       Keyword("BY");

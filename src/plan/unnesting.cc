@@ -5235,6 +5235,11 @@ const DependentJoinNode* FirstDependentJoin(const LogicalNodePtr& node) {
   return nullptr;
 }
 
+bool SafeForEnclosingMembershipMark(const LogicalNodePtr& input) {
+  return FirstUnsafeInnerNode(input, /*guarded=*/true) == nullptr &&
+         !HasOrderSensitiveAggregate(input);
+}
+
 arrow::Result<LogicalNodePtr> Unnest(const LogicalNodePtr& root, int64_t build_side_ratio,
                                      UnnestReport* report) {
   if (FirstDependentJoin(root) == nullptr) {
