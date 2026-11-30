@@ -1320,10 +1320,13 @@ plan::LogicalNodePtr PreaggregateConditionalSums(const plan::LogicalNodePtr& nod
   const auto width = Narrow<int>(fact->fields.size());
   const auto fact_key = group->keys[0].index < width ? 0U : 1U;
   const auto& key = group->keys[fact_key];
+  const auto& lookup_key = group->keys[1U - fact_key];
   const auto& join_key = join->keys.front().left;
+  // Subtotals can change which representation of a DOUBLE group arrives first.
   if (sums->selector < width || sums->value >= width || key.index >= width ||
-      group->keys[1U - fact_key].index < width || key.id == join_key.id ||
-      !plan::IsInteger(key.type) || key.type == plan::LogicalType::kHugeInt) {
+      lookup_key.index < width || lookup_key.type == plan::LogicalType::kDouble ||
+      key.id == join_key.id || !plan::IsInteger(key.type) ||
+      key.type == plan::LogicalType::kHugeInt) {
     return node;
   }
   // Cap the size of the extra hash table, even with a very large fact scan.

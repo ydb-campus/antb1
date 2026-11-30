@@ -1260,7 +1260,11 @@ class GroupedCountDistinct final : public GroupedAggregateState {
 arrow::Status ConsumeRoutedSums(const RoutedSums& routing, const arrow::RecordBatch& rows,
                                 GroupIds ids,
                                 std::span<const std::unique_ptr<GroupedAggregateState>> states) {
-  const auto& selector = static_cast<const arrow::BinaryArray&>(*rows.column(routing.selector));
+  const auto& selector_column = *rows.column(routing.selector);
+  if (selector_column.type_id() != arrow::Type::BINARY) {
+    return arrow::Status::Invalid("conditional SUM selector must be a BINARY array");
+  }
+  const auto& selector = static_cast<const arrow::BinaryArray&>(selector_column);
   const auto* values = rows.column(routing.value).get();
   // Keep bounded scratch on the stack and keep input order within every state update.
   constexpr std::size_t kChunkRows = 256;

@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <format>
@@ -251,12 +252,81 @@ TEST_F(SharedBuildsTest, RoutesExclusiveConditionalSumsOnOriginalValues) {
   EXPECT_GT(MetricSum(routed_profile, "raw_rows"), 0);
 }
 
+TEST_F(SharedBuildsTest, DeclinesConditionalSumsOutsideTheRoutingShape) {
+  const auto wide = testing::Decimals(19, 2, {"1", "2", "3"});
+  const auto schema =
+      arrow::schema({arrow::field("k", arrow::int64()), arrow::field("tag", arrow::binary()),
+                     arrow::field("other_tag", arrow::binary()),
+                     arrow::field("amount", arrow::int64()), arrow::field("wide", wide->type())});
+  const auto batch = arrow::RecordBatch::Make(
+      schema, 3,
+      {testing::Int64s({1, 1, 2}), testing::Strings({"a", "b", "c"}),
+       testing::Strings({"b", "c", "a"}), testing::Int64s({1, 2, 3}), wide});
+  const auto table =
+      std::make_shared<MemoryTable>(schema, arrow::RecordBatchVector{batch}, /*split=*/true);
+  constexpr std::string_view kFirst = "SUM(CASE WHEN tag='a' THEN amount END)";
+  constexpr std::string_view kHugeSums =
+      "SUM(CASE WHEN tag='a' THEN CAST(amount AS HUGEINT) END), "
+      "SUM(CASE WHEN tag='b' THEN CAST(amount AS HUGEINT) END)";
+  const std::vector<std::string> cases{
+      std::format("{}, SUM(CASE WHEN tag='a' THEN amount ELSE NULL END)", kFirst),
+      std::format("{}, SUM(CASE WHEN other_tag='b' THEN amount END)", kFirst),
+      std::format("{}, SUM(CASE WHEN tag='b' THEN k END)", kFirst),
+      std::format("{}, SUM(CASE WHEN tag<>'a' THEN amount END)", kFirst),
+      "SUM(CASE WHEN tag='a' THEN wide END), SUM(CASE WHEN tag='b' THEN wide END)",
+      std::string(kHugeSums),
+  };
+  auto run = [&](std::string_view sums, int64_t expected_routed) {
+    SCOPED_TRACE(sums);
+    const auto plan = PlanOf(std::format("SELECT k, {} FROM t GROUP BY k", sums), table);
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    ProfileNode profile;
+    auto op = BuildPhysicalPlan(*plan, &profile);
+    ASSERT_TRUE(op.ok()) << op.status();
+    ExecContext ctx;
+    ASSERT_TRUE(Drain(**op, ctx).ok());
+    EXPECT_EQ(MetricSum(profile, "routed_sums"), expected_routed);
+  };
+  run(std::format("{}, SUM(CASE WHEN tag='b' THEN amount END)", kFirst), 2);
+  for (const auto& sums : cases) {
+    run(sums, 0);
+  }
+  std::string sums(kFirst);
+  for (const char tag : std::string_view("bcdefghi")) {
+    sums += std::format(", SUM(CASE WHEN tag='{}' THEN amount END)", tag);
+  }
+  run(sums, 0);
+}
+
 arrow::Result<std::shared_ptr<arrow::Table>> RunPeriods(const plan::LogicalPlan& plan,
-                                                        ProfileNode& profile,
-                                                        MemoryBudget& budget) {
+                                                        ProfileNode& profile, MemoryBudget& budget,
+                                                        int64_t batch_size = 1) {
   ARROW_ASSIGN_OR_RAISE(auto op, BuildPhysicalPlan(plan, &profile));
-  ExecContext ctx{.pool = &budget, .batch_size = 1, .budget = &budget};
+  ExecContext ctx{.pool = &budget, .batch_size = batch_size, .budget = &budget};
   return Drain(*op, ctx);
+}
+
+const ProfileNode* FindSharedProducer(const ProfileNode& node) {
+  if (const auto* producer = node.shared_producer(); producer != nullptr) {
+    return producer;
+  }
+  for (const auto* input : node.children()) {
+    if (const auto* producer = FindSharedProducer(*input); producer != nullptr) {
+      return producer;
+    }
+  }
+  return nullptr;
+}
+
+int64_t PreaggregatedLookupRows(const ProfileNode& node) {
+  int64_t result = 0;
+  for (const auto* input : node.children()) {
+    if (node.name() == "HashJoin" && input->name() == "PartGroupAggregate") {
+      result += input->rows();
+    }
+    result += PreaggregatedLookupRows(*input);
+  }
+  return result;
 }
 
 TEST_F(SharedBuildsTest, OneScanKeepsEachPartitionSumNullsAndJoinMultiplicity) {
@@ -1771,28 +1841,48 @@ TEST_F(SharedBuildsTest, PreaggregatesExactConditionalSumsBeforeTheLookup) {
       "FROM f JOIN d ON f.code=d.code GROUP BY f.site,d.cohort) "
       "SELECT x.site,x.cohort,x.a,x.b,y.a,y.b FROM g x JOIN g y "
       "ON x.site IS NOT DISTINCT FROM y.site AND x.cohort=y.cohort ORDER BY x.site,x.cohort";
-  const auto fact_schema =
-      arrow::schema({arrow::field("site", arrow::int64()), arrow::field("code", arrow::int64()),
-                     arrow::field("amount", plan::ToArrow(plan::LogicalType::Decimal(18, 2)))});
-  const auto dimension_schema =
-      arrow::schema({arrow::field("code", arrow::int64()), arrow::field("cohort", arrow::int64()),
-                     arrow::field("kind", arrow::binary())});
   std::vector<std::optional<int64_t>> sites{0, 0, 0, 0, 0, 0, 199, std::nullopt, 0};
   std::vector<std::optional<int64_t>> fact_codes{0, 1, 0, 2, 3, 4, 0, 1, std::nullopt};
-  std::vector<std::optional<std::string>> amounts{
-      "900000000000000000", "2", "900000000000000000", "7", "8", "9", std::nullopt, "10", "-11"};
+  constexpr int64_t kAmount = 900'000'000'000'000'000;
+  std::vector<std::optional<int64_t>> amounts{kAmount, 2, kAmount, 7, 8, 9, std::nullopt, 10, -11};
+  // Both a matched and an unmatched subtotal need more than int64, in both value types.
+  for (int i = 0; i < 11; ++i) {
+    sites.insert(sites.end(), {0, 0});
+    fact_codes.insert(fact_codes.end(), {0, 4});
+    amounts.insert(amounts.end(), {kAmount, kAmount});
+  }
   for (int64_t site = 1; site < 199; ++site) {
     sites.emplace_back(site);
     fact_codes.emplace_back(site % 2);
-    amounts.emplace_back("1");
+    amounts.emplace_back(1);
   }
-  const auto fact_batch = arrow::RecordBatch::Make(
-      fact_schema, Narrow<int64_t>(sites.size()),
-      {testing::Int64s(sites), testing::Int64s(fact_codes), testing::Decimals(18, 2, amounts)});
   constexpr int64_t kDimensionRows = 60'000;
   MemoryBudget budget(std::nullopt);
-  for (const bool duplicate : {false, true}) {
+  struct Case {
+    bool decimal = false;
+    bool duplicate = false;
+    bool doubles = false;
+  };
+  for (const auto [decimal, duplicate, doubles] :
+       {Case{.decimal = true}, Case{}, Case{.duplicate = true}, Case{.doubles = true}}) {
+    SCOPED_TRACE(decimal);
     SCOPED_TRACE(duplicate);
+    SCOPED_TRACE(doubles);
+    auto values = testing::Int64s(amounts);
+    if (decimal) {
+      std::vector<std::optional<std::string>> unscaled;
+      unscaled.reserve(amounts.size());
+      for (auto amount : amounts) {
+        unscaled.push_back(amount.transform([](int64_t n) { return std::to_string(n); }));
+      }
+      values = testing::Decimals(18, 2, unscaled);
+    }
+    const auto fact_schema =
+        arrow::schema({arrow::field("site", arrow::int64()), arrow::field("code", arrow::int64()),
+                       arrow::field("amount", values->type())});
+    const auto fact_batch = arrow::RecordBatch::Make(
+        fact_schema, Narrow<int64_t>(sites.size()),
+        {testing::Int64s(sites), testing::Int64s(fact_codes), std::move(values)});
     std::vector<std::optional<int64_t>> codes;
     std::vector<std::optional<int64_t>> cohorts;
     std::vector<std::optional<std::string>> kinds;
@@ -1806,16 +1896,34 @@ TEST_F(SharedBuildsTest, PreaggregatesExactConditionalSumsBeforeTheLookup) {
     codes[5] = kDimensionRows;
     kinds[2] = "b";
     kinds[3] = std::nullopt;
+    auto cohort_values = testing::Int64s(cohorts);
+    if (doubles) {
+      std::vector<std::optional<double>> double_cohorts;
+      double_cohorts.reserve(cohorts.size());
+      for (int64_t row = 0; row < kDimensionRows; ++row) {
+        double_cohorts.emplace_back(row < 4 ? 0.0 : static_cast<double>(row));
+      }
+      double_cohorts.front() = -0.0;
+      cohort_values = testing::ArrayOf<arrow::DoubleBuilder>(arrow::float64(), double_cohorts);
+    }
+    const auto dimension_schema = arrow::schema({arrow::field("code", arrow::int64()),
+                                                 arrow::field("cohort", cohort_values->type()),
+                                                 arrow::field("kind", arrow::binary())});
     const auto dimension_batch = arrow::RecordBatch::Make(
         dimension_schema, kDimensionRows,
-        {testing::Int64s(codes), testing::Int64s(cohorts), testing::Strings(kinds)});
+        {testing::Int64s(codes), std::move(cohort_values), testing::Strings(kinds)});
     const auto dimension = std::make_shared<MemoryTable>(
         dimension_schema, arrow::RecordBatchVector{dimension_batch}, /*split=*/true);
+    if (doubles) {
+      dimension->set_distinct_count(1, kDimensionRows - 3);
+    }
     auto run = [&](bool large,
                    ProfileNode& profile) -> arrow::Result<std::shared_ptr<arrow::Table>> {
       const auto fact = std::make_shared<MemoryTable>(
           fact_schema, arrow::RecordBatchVector{fact_batch->Slice(0, 2), fact_batch->Slice(2)},
           /*split=*/true);
+      // Retain the unmatched rows through the subtotal stage to exercise their widening.
+      fact->set_scan_filter(false);
       if (large) {
         fact->set_claimed_rows(20'000'000);
       }
@@ -1831,7 +1939,7 @@ TEST_F(SharedBuildsTest, PreaggregatesExactConditionalSumsBeforeTheLookup) {
       EXPECT_EQ(std::ranges::any_of(plan::MaterializableSubPlans(optimized),
                                     &plan::SharedSubPlan::require_unique_join_build),
                 large);
-      ARROW_ASSIGN_OR_RAISE(auto rows, RunPeriods(optimized, profile, budget));
+      ARROW_ASSIGN_OR_RAISE(auto rows, RunPeriods(optimized, profile, budget, 1024));
       EXPECT_EQ(fact->scanned_parts().size(), large && !duplicate ? 2U : 4U);
       return rows;
     };
@@ -1843,10 +1951,26 @@ TEST_F(SharedBuildsTest, PreaggregatesExactConditionalSumsBeforeTheLookup) {
     ASSERT_TRUE(control.ok()) << control.status();
     EXPECT_TRUE((*actual)->Equals(**control));
     EXPECT_EQ(MetricSum(shared, "shared_fallbacks"), duplicate ? 1 : 0);
+    const auto* producer = FindSharedProducer(shared);
+    ASSERT_NE(producer, nullptr);
+    if (duplicate || doubles) {
+      EXPECT_EQ(PreaggregatedLookupRows(*producer), 0);
+    } else {
+      EXPECT_EQ(PreaggregatedLookupRows(*producer), 206);
+    }
     if (!duplicate) {
       EXPECT_EQ(MetricSum(shared, "shared_rows"), 201);
-      EXPECT_EQ(MetricSum(shared, "routed_sums"), 0);
+      EXPECT_EQ(MetricSum(*producer, "routed_sums"), doubles ? 2 : 0);
       EXPECT_EQ(MetricSum(ordinary, "routed_sums"), 4);
+      const auto value = (*actual)->column(2)->GetScalar(0);
+      ASSERT_TRUE(value.ok()) << value.status();
+      ASSERT_EQ((*value)->type->id(), arrow::Type::DECIMAL128);
+      const auto& sum = static_cast<const arrow::Decimal128Scalar&>(**value);
+      EXPECT_EQ(sum.value.ToIntegerString(), "11700000000000000002");
+    }
+    if (doubles) {
+      const auto& result = static_cast<const arrow::DoubleArray&>(*(*actual)->column(1)->chunk(0));
+      EXPECT_TRUE(std::signbit(result.Value(0)));
     }
   }
 }

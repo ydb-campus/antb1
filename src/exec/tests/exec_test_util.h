@@ -323,6 +323,13 @@ class MemoryTable final : public plan::Table {
   // sub-plan only where it reads enough rows to be worth not reading twice) without carrying a
   // large fixture to get there.
   void set_claimed_rows(int64_t rows) { claimed_rows_ = rows; }
+  // Give the first part a writer's distinct-count hint for one column.
+  void set_distinct_count(int field, int64_t count) { distinct_count_ = {field, count}; }
+  std::optional<int64_t> part_distinct_count(int64_t part, int field) const override {
+    return part == 0 && distinct_count_ && distinct_count_->first == field
+               ? std::optional(distinct_count_->second)
+               : std::nullopt;
+  }
   std::optional<int64_t> exact_row_count() const override {
     if (claimed_rows_.has_value()) {
       return claimed_rows_;
@@ -623,6 +630,7 @@ class MemoryTable final : public plan::Table {
   bool track_scan_contexts_ = false;
   mutable std::vector<ScanCall> scan_calls_;
   std::optional<int64_t> claimed_rows_;
+  std::optional<std::pair<int, int64_t>> distinct_count_;
   mutable std::atomic<int> filtered_scans_ = 0;
   mutable std::atomic<int> scans_ = 0;
   mutable std::mutex mutex_;

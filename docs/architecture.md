@@ -596,6 +596,8 @@ same family of sums. If the fact keys have bounded integer domains and their pro
 small relative to the scan, it sums the value by the fact grouping key and join key before
 probing the lookup. The lookup and conditional sums then run on exact subtotals. The
 lookup is prepared and checked for uniqueness before the pre-aggregate opens its input.
+DOUBLE lookup grouping keys retain the original plan so the first representation of each
+floating-point key is preserved.
 
 For a rollup over a part pipeline, wide decimal SUM and AVG can reuse the finest groups when
 all intermediate sums fit in 38 digits. The exact scan row count bounds the number of inputs

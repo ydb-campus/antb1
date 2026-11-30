@@ -15,6 +15,7 @@
 #include <arrow/status.h>
 #include <arrow/type_fwd.h>
 
+#include "antb1/common/check.h"
 #include "antb1/exec/filter.h"
 #include "antb1/exec/operator.h"
 #include "antb1/exec/sort.h"
@@ -240,6 +241,7 @@ class PartGroupAggregateOperator final : public PartSink {
     domain_counters_ = counters;
   }
   void RouteConditionalSums(RoutedSums routing) {
+    ANTB1_CHECK(requested_layout_ == LocalGroupLayout::kAdaptive);
     routed_sums_ = std::make_shared<const RoutedSums>(std::move(routing));
   }
 
