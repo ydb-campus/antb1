@@ -490,9 +490,23 @@ const BindingColumn& Scope::column(ColumnLocation where) const {
   return columns[where.column];
 }
 
+std::optional<ColumnId> Scope::GroupOutput::OutputOf(ColumnId id) const {
+  const auto key = std::ranges::find(input, id, &BoundColumn::id);
+  if (key == input.end()) {
+    return std::nullopt;
+  }
+  return output[Narrow<std::size_t>(key - input.begin())];
+}
+
+ColumnId Scope::GroupOutput::InputOf(ColumnId id) const {
+  const auto key = std::ranges::find(output, id);
+  return key == output.end() ? id : input[Narrow<std::size_t>(key - output.begin())].id;
+}
+
 bool Scope::StoredAsFloat(ColumnId id) const {
   for (const Scope* scope = this; scope != nullptr; scope = scope->outer_) {
-    if (const auto where = scope->Find(id)) {
+    const ColumnId input = scope->group_output_ ? scope->group_output_->InputOf(id) : id;
+    if (const auto where = scope->Find(input)) {
       return scope->column(*where).stored_as_float;
     }
   }

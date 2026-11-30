@@ -1,0 +1,102 @@
+# SQ13: scalar subqueries above an enclosing GROUP BY read its output keys, including rollup NULLs.
+
+query III rowsort
+SELECT r.rd_city, GROUPING(r.rd_city),
+       (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = r.rd_city) AS n
+FROM riders r GROUP BY ROLLUP(r.rd_city)
+----
+SMALLINT	BIGINT	BIGINT
+1	0	23
+2	0	22
+3	0	22
+NULL	0	0
+NULL	1	0
+
+query III rowsort
+SELECT r.rd_city, GROUPING(r.rd_city),
+       (SELECT COUNT(*) FROM drivers d WHERE d.dv_city IS NOT DISTINCT FROM r.rd_city) AS n
+FROM riders r GROUP BY GROUPING SETS ((r.rd_city), ())
+----
+SMALLINT	BIGINT	BIGINT
+1	0	23
+2	0	22
+3	0	22
+NULL	0	8
+NULL	1	8
+
+query II nosort
+SELECT r.rd_city, (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = r.rd_city) + COUNT(*) AS n
+FROM riders r GROUP BY r.rd_city HAVING n > 10 ORDER BY 1
+----
+SMALLINT	BIGINT
+1	100
+2	99
+3	100
+
+query II nosort
+SELECT r.rd_city, (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = r.rd_city) AS n
+FROM riders r GROUP BY r.rd_city
+HAVING COUNT(*) > (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = r.rd_city)
+ORDER BY n, 1
+----
+SMALLINT	BIGINT
+NULL	0
+2	22
+3	22
+1	23
+
+statement error must appear in the GROUP BY clause
+SELECT (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = r.rd_city)
+FROM riders r GROUP BY r.rd_row
+
+# A previous select alias can name the grouped value in DuckDB.
+pending SQ13
+query II nosort
+SELECT r.rd_city AS city, (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = city) AS n
+FROM riders r GROUP BY r.rd_city ORDER BY 1
+----
+SMALLINT	BIGINT
+1	23
+2	22
+3	22
+NULL	0
+
+pending SQ13
+query I nosort
+SELECT r.rd_city AS city FROM riders r GROUP BY r.rd_city
+ORDER BY (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = city), 1
+----
+SMALLINT
+NULL
+2
+3
+1
+
+pending SQ13
+query I nosort
+SELECT r.rd_city AS city FROM riders r GROUP BY city
+HAVING (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = city) > 0 ORDER BY 1
+----
+SMALLINT
+1
+2
+3
+
+# A previous alias can collide with a FROM column. Do not select one by accident.
+pending SQ13
+statement error
+SELECT r.rd_city AS rd_row,
+       (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = rd_row) AS n
+FROM riders r GROUP BY r.rd_city, r.rd_row
+
+pending SQ13
+statement error
+SELECT (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = rd_row) AS n,
+       r.rd_city AS rd_row
+FROM riders r GROUP BY r.rd_city, r.rd_row
+
+pending SQ13
+statement error
+SELECT r.rd_city AS rd_row, COUNT(*)
+FROM riders r GROUP BY r.rd_city, r.rd_row
+HAVING (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = rd_row) > 0
