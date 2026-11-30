@@ -714,10 +714,15 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
   before the NULL check, including when there is no correlation equality key. An outer-only
   predicate can use one independent lookup and gives an empty set when it is FALSE or NULL. The mark requires
   deterministic, nonthrowing residuals and a safe probe, set input and selected expression. In a plain set,
-  the selected expression may read the enclosing row, the set row or both. Equality can supply outer values
-  and let the build compute the item once per set row. A remaining outer-only item needs one presence
+  the selected expression may read the enclosing row, the set row or both. The selected expression may
+  supply the entire correlation, with an independent `FROM` and optional inner-only `WHERE`.
+  Equality can supply outer values and let the build compute the item once per set row.
+  A remaining outer-only item needs one presence
   lookup and is compared only for a nonempty binding. A remaining mixed item is evaluated on qualifying
-  pairs in the match lookup and, when needed, the NULL lookup. Multi-item grouped sets can need two lookups.
+  pairs in the match lookup and, when needed, the NULL lookup. With projection-only correlation,
+  a two-argument `COALESCE` of an inner expression and an outer value can use an independent hash lookup
+  and a single witness row. In the inner-first form the witness must be NULL. In the outer-first form
+  any row suffices to compare a non-NULL outer value. Multi-item grouped sets can need two lookups.
   A proof of at most one group per binding allows one LEFT join with a row-presence flag for fixed-width items.
   VARCHAR items use hash lookups to avoid copying the item for each probe.
   The safety check is conservative even for a single build, since regrouping can also change aggregate

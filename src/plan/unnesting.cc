@@ -507,7 +507,8 @@ struct Step {
   Role role = Role::kDropped;
 };
 
-// The way from the dependent join down to its correlated filter, as the descent found it.
+// The way from the dependent join down to its correlated filter, or to the independent
+// input of a mark whose selected expression supplies the entire correlation.
 struct Spine {
   std::vector<Step> steps;                // top-down
   const FilterNode* filter = nullptr;     // the correlated conjuncts, as kIsTrue over `computed`
@@ -876,6 +877,9 @@ arrow::Status CheckStatic(const Correlation& correlation, const Spine& spine,
 arrow::Result<std::vector<const ExprPtr*>> ConjunctsOf(const Correlation& correlation,
                                                        const Spine& spine) {
   std::vector<const ExprPtr*> conjuncts;
+  if (spine.filter == nullptr) {
+    return conjuncts;
+  }
   for (const Predicate& predicate : spine.filter->predicates) {
     const ExprPtr* defined =
         predicate.kind == Predicate::Kind::kIsTrue && predicate.column.has_value()
@@ -1303,6 +1307,83 @@ LogicalNodePtr CandidateMembershipMarks(JoinNode join, const JoinKey& membership
   return FinishMembershipMark(std::move(join), null_mark, last_id);
 }
 
+// The inner expression in a projection-only COALESCE forms an independent membership
+// set. If it comes first, a NULL inner row contributes the fallback once per probe.
+// If the outer value comes first, any build row supplies that value when it is non-NULL.
+LogicalNodePtr ProjectionOnlyCoalesceMark(const JoinNode& mark, const JoinKey& membership,
+                                          const Expr& item, const std::set<ColumnId>& outer,
+                                          ColumnId& last_id) {
+  const auto* arms = std::get_if<CaseExpr>(&BeforeExactWidening(&item)->node);
+  if (arms == nullptr || arms->whens.size() != 1 || arms->whens.front() != nullptr ||
+      arms->thens.front() == nullptr || arms->otherwise == nullptr) {
+    return nullptr;
+  }
+  const bool outer_first = SidesOf(*arms->thens.front(), outer).outer_only();
+  const ExprPtr& inner_arm = outer_first ? arms->otherwise : arms->thens.front();
+  const ExprPtr& outer_arm = outer_first ? arms->thens.front() : arms->otherwise;
+  const LogicalType type = membership.right.type;
+  if (SidesOf(*inner_arm, outer).outer || !SidesOf(*outer_arm, outer).outer_only() ||
+      !IsExactWidening(inner_arm->type, type) || !IsExactWidening(outer_arm->type, type)) {
+    return nullptr;
+  }
+  const auto inner_value = WidenTo(inner_arm, type);
+  const auto outer_value = WidenTo(outer_arm, type);
+  BoundColumn column{.name = inner_value->name, .type = inner_value->type};
+  LogicalNodePtr input = mark.right;
+  if (const auto* inner = std::get_if<ColumnExpr>(&inner_value->node)) {
+    column.id = inner->id;
+  } else {
+    last_id = ColumnId{std::to_underlying(last_id) + 1};
+    column.id = last_id;
+    input = Make(ComputeNode{
+        .input = mark.right, .exprs = {inner_value}, .ids = {column.id}, .span = mark.span});
+  }
+  const auto flag = [&](std::string name) {
+    last_id = ColumnId{std::to_underlying(last_id) + 1};
+    return BoundColumn{.id = last_id, .name = std::move(name), .type = LogicalType::kBoolean};
+  };
+  const auto build = CloneInput(input, last_id);
+  const auto present = flag("membership_present");
+  const auto fallback = flag("membership_fallback");
+  const auto found = flag("membership_match");
+  const auto witness = Make(LimitNode{
+      .input = outer_first ? build.node
+                           : KeepNullMembershipItems(build.node, build.Rename(column), mark.span),
+      .limit = 1,
+      .span = mark.span});
+  const auto presence = Make(JoinNode{.kind = JoinKind::kMark,
+                                      .left = mark.left,
+                                      .right = witness,
+                                      .mark = present.id,
+                                      .estimate = mark.estimate,
+                                      .span = mark.span});
+  JoinNode lookup = mark;
+  lookup.right = input;
+  lookup.left = GateMembershipMark(presence, MembershipMatch(membership, false, outer_value),
+                                   fallback.id, ColumnValue(present), mark.span);
+  if (!outer_first) {
+    lookup.right =
+        Make(FilterNode{.input = input,
+                        .predicates = {{.kind = Predicate::Kind::kIsNotNull, .column = column}},
+                        .span = mark.span});
+  }
+  lookup.keys.push_back({.left = membership.left, .right = column});
+  lookup.mark = found.id;
+  Expr value{
+      .node = BoolExpr{.op = BoolOp::kOr, .args = {ColumnValue(found), ColumnValue(fallback)}},
+      .type = LogicalType::kBoolean,
+      .name = "membership"};
+  if (outer_first) {
+    value.node = CaseExpr{.whens = {IsNullValue(outer_value)},
+                          .thens = {ColumnValue(found)},
+                          .otherwise = ColumnValue(fallback)};
+  }
+  return Make(ComputeNode{.input = Make(std::move(lookup)),
+                          .exprs = {std::make_shared<const Expr>(std::move(value))},
+                          .ids = {mark.mark},
+                          .span = mark.span});
+}
+
 // Grouping a broad key domain adds count state without substantially shrinking the lookup.
 bool GroupedLookupReducesBuild(const JoinNode& join) {
   std::vector<ColumnId> keys;
@@ -1477,6 +1558,8 @@ MembershipDomain MembershipKeyDomain(const LogicalNodePtr& input, ColumnId id, i
   return {};
 }
 
+constexpr int64_t kNestedLookupPairsPerRow = 32;
+
 // Count probes only across row-preserving maps. A filter, LIMIT or another join could leave a
 // single probe; avoid building the nested set a second time on a speculative row count.
 bool WorthNestedLookups(const JoinNode& join, std::span<const Ancestor> above) {
@@ -1494,8 +1577,7 @@ bool WorthNestedLookups(const JoinNode& join, std::span<const Ancestor> above) {
   const int64_t probes = EstimateRows(*probe).value_or(0);
   const int64_t rows = EstimateRows(*join.right).value_or(0);
   // Two hash builds and a grouped count cost more than a few candidate tests per row.
-  constexpr int64_t kPairsPerRow = 32;
-  if (std::min(rows, probes) <= kPairsPerRow) {
+  if (std::min(rows, probes) <= kNestedLookupPairsPerRow) {
     return false;
   }
   Int128 pairs = Int128{rows} * probes;
@@ -1508,7 +1590,7 @@ bool WorthNestedLookups(const JoinNode& join, std::span<const Ancestor> above) {
     }
     pairs /= std::max({int64_t{1}, *outer.values, *inner.values});
   }
-  return pairs >= kPairsPerRow * (Int128{rows} + probes);
+  return pairs >= kNestedLookupPairsPerRow * (Int128{rows} + probes);
 }
 
 Rewritten MembershipNode(const Correlation& correlation, JoinNode join,
@@ -1715,6 +1797,8 @@ arrow::Result<MembershipInput> MembershipMaps(const Correlation& correlation, co
   const bool marked = correlation.join.kind == JoinKind::kNullAwareMark;
   const bool pending_set_safety =
       keyless_pairs && !mixed && !marked && FirstDependentJoin(spine.below) != nullptr;
+  const auto correlation_exprs =
+      spine.computed == nullptr ? std::span<const ExprPtr>{} : std::span{spine.computed->exprs};
   const auto safe = [](const ExprPtr& expr) { return CanEvaluateOnUnmatchedRow(*expr, nullptr); };
   if (mixed) {
     // A checked expression can raise on a different set of rows when DuckDB substitutes an
@@ -1729,14 +1813,14 @@ arrow::Result<MembershipInput> MembershipMaps(const Correlation& correlation, co
   }
   if (mixed || keyless_pairs || marked) {
     if ((selected && ObservesBindingZeroSign(*selected, correlation.outer)) ||
-        std::ranges::any_of(spine.computed->exprs, [&](const ExprPtr& expr) {
+        std::ranges::any_of(correlation_exprs, [&](const ExprPtr& expr) {
           return ObservesBindingZeroSign(*expr, correlation.outer);
         })) {
       return correlation.Refuse(
           mixed ? "with a mixed projection that can observe the sign of a binding's zero"
                 : "with a projection or predicate that can observe the sign of a binding's zero");
     }
-    if ((mixed && !std::ranges::all_of(spine.computed->exprs, safe)) ||
+    if ((mixed && !std::ranges::all_of(correlation_exprs, safe)) ||
         (!pending_set_safety && FirstUnsafeInnerNode(spine.below, true) != nullptr)) {
       return correlation.Refuse(mixed
                                     ? "with a mixed projection over a potentially failing set input"
@@ -1893,6 +1977,10 @@ arrow::Result<Rewritten> LiftJoin(const Correlation& correlation, const Spine& s
     deferred_item = std::move(mapped.deferred_item);
     mixed = mapped.mixed;
     pending_set_safety = mapped.pending_set_safety;
+    if (spine.filter == nullptr &&
+        (deferred_item == nullptr || !SidesOf(*deferred_item, correlation.outer).outer)) {
+      return correlation.RefuseShape();
+    }
   } else if (Traits(join.kind).single_match) {
     // PlainScalarMaps proves these maps can run on the build before the residual.
     const auto& item = std::get<ProjectNode>(*join.right).columns.front();
@@ -2015,6 +2103,17 @@ arrow::Result<Rewritten> LiftJoin(const Correlation& correlation, const Spine& s
                   .span = join.span};
     if (deferred_item != nullptr) {
       if (SidesOf(*deferred_item, correlation.outer).inner) {
+        // A large build can cost less memory as a candidate lookup when few rows probe it.
+        if (spine.filter == nullptr &&
+            (left_rows.value_or(kNestedLookupPairsPerRow + 1) > kNestedLookupPairsPerRow ||
+             ChooseBuildSide(left_rows, EstimateRows(*mark.right), correlation.build_side_ratio) ==
+                 BuildSide::kRight)) {
+          if (auto split = ProjectionOnlyCoalesceMark(mark, *join.membership, *deferred_item,
+                                                      correlation.outer, last_id)) {
+            rewritten.node = std::move(split);
+            return rewritten;
+          }
+        }
         const bool probe_non_null = MembershipValueIsNonNull(mark.left, join.membership->left.id);
         const bool item_non_null =
             DeferredMembershipItemIsNonNull(*deferred_item, mark.left, mark.right);
@@ -4555,6 +4654,22 @@ bool HasOrderSensitiveAggregate(const LogicalNodePtr& input) {
          std::ranges::any_of(InputsOf(*input), HasOrderSensitiveAggregate);
 }
 
+// Only the selected value may depend on the outer row. Retain the plain set's
+// independent FROM and WHERE as the build, and give LiftJoin no correlation predicates.
+std::optional<Spine> ProjectionOnlyMembershipSpine(const LogicalNodePtr& input) {
+  Spine spine{.below = input};
+  while (std::holds_alternative<ProjectNode>(*spine.below) ||
+         std::holds_alternative<ComputeNode>(*spine.below) ||
+         std::holds_alternative<SortNode>(*spine.below)) {
+    spine.steps.push_back({.node = spine.below, .role = Role::kDropped});
+    spine.below = InputsOf(*spine.below).front();
+  }
+  if (!FreeVariables(*spine.below).empty()) {
+    return std::nullopt;
+  }
+  return spine;
+}
+
 arrow::Result<Rewritten> MembershipJoin(const Correlation& correlation) {
   ARROW_ASSIGN_OR_RAISE(auto input,
                         LiftJoinedBindings(correlation, StaticGrouping(correlation.join.right)));
@@ -4564,6 +4679,15 @@ arrow::Result<Rewritten> MembershipJoin(const Correlation& correlation) {
   }
   const auto spine = Descend(Mode::kPartitioned, input, &declined, correlation.outer);
   if (!spine.has_value()) {
+    if (correlation.join.kind == JoinKind::kNullAwareMark) {
+      if (const auto* limit = std::get_if<LimitNode>(input.get());
+          limit != nullptr && limit->limit == 0) {
+        return Rewritten{.node = EmptyExistence(correlation), .right = nullptr};
+      }
+      if (const auto projection = ProjectionOnlyMembershipSpine(input)) {
+        return LiftJoin(correlation, *projection);
+      }
+    }
     return correlation.RefuseShape();
   }
   for (const Step& step : spine->steps) {

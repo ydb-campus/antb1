@@ -249,7 +249,7 @@ enum class Feature : std::uint8_t {
   // SQ12: a three-valued membership mark with a safe residual.
   kResidualMembershipMark,
   kGroupedMembershipMark,   // SQ12: a three-valued membership mark over a grouped set
-  kDeferredMembershipMark,  // SQ12: a three-valued mark with a deferred membership item
+  kDeferredMembershipMark,  // SQ12: a three-valued mark whose item may supply all correlation
   // Out-of-scope marker, the last Feature (new ones go above it): never in kSupportedFeatures and
   // never generated. The harness self-tests tag their "pending" canary query with it, so that path
   // stays tested.
