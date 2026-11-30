@@ -3709,6 +3709,149 @@ TEST(OptimizerTest, ComputedScalarProjectionUsesExactNarrowingBounds) {
   }
 }
 
+TEST(OptimizerTest, RemainderBoundsProveCheckedArithmeticOnlyWhenItFits) {
+  struct Example {
+    int64_t min;
+    int64_t max;
+    std::optional<int64_t> divisor;
+    ArithOp op;
+    int64_t constant;
+    bool safe;
+  };
+  const auto small = LogicalType::kSmallInt;
+  const auto literal = [](int64_t value, LogicalType type) {
+    return std::make_shared<const Expr>(
+        Expr{.node = ConstantExpr{.value = {.type = type, .value = Int128{value}}}, .type = type});
+  };
+  const auto col = FieldOf(1, 0);
+  for (const auto& [min, max, divisor, op, constant, safe] : {
+           Example{.min = -100,
+                   .max = -80,
+                   .divisor = 32767,
+                   .op = ArithOp::kAdd,
+                   .constant = 32767,
+                   .safe = true},
+           Example{.min = -100,
+                   .max = 100,
+                   .divisor = 32767,
+                   .op = ArithOp::kAdd,
+                   .constant = 32700,
+                   .safe = false},
+           Example{.min = -100,
+                   .max = -80,
+                   .divisor = 32767,
+                   .op = ArithOp::kSubtract,
+                   .constant = 32700,
+                   .safe = false},
+           Example{.min = 1,
+                   .max = 100,
+                   .divisor = 32767,
+                   .op = ArithOp::kSubtract,
+                   .constant = -32600,
+                   .safe = true},
+           Example{.min = -32768,
+                   .max = 32767,
+                   .divisor = 1,
+                   .op = ArithOp::kAdd,
+                   .constant = 32767,
+                   .safe = true},
+           Example{.min = -3,
+                   .max = 3,
+                   .divisor = 5,
+                   .op = ArithOp::kMultiply,
+                   .constant = 100,
+                   .safe = true},
+           Example{.min = -32768,
+                   .max = 32767,
+                   .divisor = 32767,
+                   .op = ArithOp::kMultiply,
+                   .constant = 32767,
+                   .safe = false},
+           Example{.min = -3,
+                   .max = 3,
+                   .divisor = 0,
+                   .op = ArithOp::kAdd,
+                   .constant = 1,
+                   .safe = false},
+           Example{.min = -3,
+                   .max = 3,
+                   .divisor = -5,
+                   .op = ArithOp::kAdd,
+                   .constant = 1,
+                   .safe = false},
+           Example{.min = -3,
+                   .max = 3,
+                   .divisor = 32768,
+                   .op = ArithOp::kAdd,
+                   .constant = 1,
+                   .safe = false},
+           Example{.min = -3,
+                   .max = 3,
+                   .divisor = std::nullopt,
+                   .op = ArithOp::kAdd,
+                   .constant = 1,
+                   .safe = false},
+       }) {
+    auto table = std::make_shared<testing::FakeTable>(testing::AllTypesSchema(), 2);
+    table->WithStats(0, /*field=*/0, {.min = min, .max = max, .rows = 2});
+    const auto input = Node(ScanNode{.table = std::move(table), .fields = {0}, .ids = {col.id}});
+    const auto right =
+        divisor ? literal(*divisor, *divisor > 32767 ? LogicalType::kInteger : small) : Ref(col);
+    const auto remainder = std::make_shared<const Expr>(
+        Expr{.node = ArithExpr{.op = ArithOp::kModulo, .left = Ref(col), .right = right},
+             .type = small});
+    const Expr key{
+        .node = ArithExpr{.op = op, .left = remainder, .right = literal(constant, small)},
+        .type = small};
+    EXPECT_EQ(CanPrecomputeScalarKey(key, input), safe)
+        << min << ", " << max << ", divisor " << divisor.value_or(-999) << ", " << ToString(op)
+        << " " << constant;
+  }
+  CheckScalarRewrite(MakeCatalog(),
+                     "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 = t.i32 % 5 + 1) FROM t", true);
+}
+
+TEST(OptimizerTest, BoundedRemainderCastRequiresASafeIntegerRemainder) {
+  const auto col = FieldOf(1, 2);
+  const auto input =
+      Node(ScanNode{.table = std::make_shared<testing::FakeTable>(testing::AllTypesSchema(), 2),
+                    .fields = {2},
+                    .ids = {col.id}});
+  const auto literal = [](int64_t value) {
+    return std::make_shared<const Expr>(
+        Expr{.node = ConstantExpr{.value = {.type = LogicalType::kBigInt, .value = Int128{value}}},
+             .type = LogicalType::kBigInt});
+  };
+  const auto arith = [](ArithOp op, ExprPtr left, ExprPtr right) {
+    return std::make_shared<const Expr>(
+        Expr{.node = ArithExpr{.op = op, .left = std::move(left), .right = std::move(right)},
+             .type = LogicalType::kBigInt});
+  };
+  const auto cast = [](ExprPtr operand, LogicalType type = LogicalType::kSmallInt) {
+    return Expr{.node = CastExpr{.operand = std::move(operand)}, .type = type};
+  };
+  const auto bounded = arith(ArithOp::kModulo, Ref(col), literal(32768));
+  EXPECT_TRUE(CanEvaluateBoundedRemainderCast(cast(bounded), input));
+  EXPECT_FALSE(CanEvaluateBoundedRemainderCast(*bounded, input));
+  EXPECT_FALSE(CanEvaluateBoundedRemainderCast(cast(bounded, LogicalType::kDouble), input));
+  const auto floating = std::make_shared<const Expr>(cast(Ref(col), LogicalType::kDouble));
+  EXPECT_FALSE(CanEvaluateBoundedRemainderCast(cast(floating), input));
+  EXPECT_FALSE(CanEvaluateBoundedRemainderCast(cast(Ref(col)), input));
+  const auto checked_add = arith(ArithOp::kAdd, Ref(col), literal(1));
+  EXPECT_FALSE(CanEvaluateBoundedRemainderCast(cast(checked_add), input));
+  EXPECT_FALSE(CanEvaluateBoundedRemainderCast(
+      cast(arith(ArithOp::kModulo, checked_add, literal(5))), input));
+  EXPECT_FALSE(
+      CanEvaluateBoundedRemainderCast(cast(arith(ArithOp::kModulo, Ref(col), Ref(col))), input));
+  for (const auto& [dividend, fits] :
+       {std::pair{-32769, false}, {-32768, true}, {32767, true}, {32768, false}}) {
+    EXPECT_EQ(CanEvaluateBoundedRemainderCast(
+                  cast(arith(ArithOp::kModulo, literal(dividend), literal(32770))), input),
+              fits)
+        << dividend;
+  }
+}
+
 TEST(OptimizerTest, CheckedScalarProjectionsRequireAllMatchingBindings) {
   const auto catalog = MakeCatalog();
   struct Example {

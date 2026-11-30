@@ -170,9 +170,8 @@ TEST(QueryGenerator, EachIndexIsAPureFunctionOfTheSeed) {
   EXPECT_GT(differ, 50) << "another seed must give other queries";
 }
 
-// Over tables without refs (Tables()) and with them (JoinTables()) together, so that the join
-// features kSupportedFeatures declares count as seen. 2500 queries each: SQ8a's correlated EXISTS
-// marks, drawn after every other subquery feature, take about 1 in 500 over JoinTables().
+// Sample tables without refs, tables with refs, and small tables that can also generate computed
+// membership marks. SQ8a's correlated EXISTS marks take about 1 in 500 over JoinTables().
 TEST(QueryGenerator, SupportedQueriesUseOnlySupportedFeatures) {
   const FeatureSet richer = {Feature::kCountStar,      Feature::kSum,
                              Feature::kTableName,      Feature::kWhere,
@@ -181,7 +180,7 @@ TEST(QueryGenerator, SupportedQueriesUseOnlySupportedFeatures) {
   for (const FeatureSet& supported :
        {kSupportedFeatures, richer, Union(kSupportedFeatures, kJoinFeatures)}) {
     FeatureSet seen;
-    for (const auto& tables : {Tables(), JoinTables()}) {
+    for (const auto& tables : {Tables(), JoinTables(), BoundedMembershipTables()}) {
       const auto gen = MakeOver(tables, 7, {.supported = supported, .target_percent = 0});
       for (uint64_t i = 0; i < 2500; ++i) {
         const auto q = gen.Generate(i);
@@ -6314,8 +6313,73 @@ TEST(QueryGenerator, KeylessExistenceBoundsCandidatePairs) {
   EXPECT_TRUE(mixed);
 }
 
+TEST(QueryGenerator, ComputedMembershipMarksDrawPlainAndCheckedItems) {
+  const auto features = kSupportedFeatures.Minus(
+      {Feature::kLayout, Feature::kKeywordCase, Feature::kCorrelatedAggregate,
+       Feature::kNestedCorrelation, Feature::kMiddleEqualityExists,
+       Feature::kEnclosingMembershipProbe, Feature::kDerivedCorrelation});
+  const auto gen =
+      MakeOver(BoundedMembershipTables(), 71, {.supported = features, .target_percent = 0});
+  bool plain = false;
+  bool checked = false;
+  for (uint64_t i = 0; i < 2500 && !(plain && checked); ++i) {
+    const auto query = gen.Generate(i);
+    if (!query.features.Has(Feature::kComputedMembershipMark)) {
+      continue;
+    }
+    SCOPED_TRACE(query.sql);
+    const auto parsed = sql::Parse(query.sql);
+    ASSERT_TRUE(parsed.has_value()) << parsed.error().message;
+    std::vector<const sql::SubqueryExpr*> blocks;
+    DeepSubqueries(*parsed, blocks);
+    ASSERT_EQ(blocks.size(), 1U);
+    const auto& mark = *blocks.front();
+    EXPECT_EQ(mark.kind, sql::SubqueryExpr::Kind::kIn);
+    ASSERT_EQ(mark.query->where.size(), 1U);
+    const std::string key = sql::ToSql(mark.query->where.front());
+    EXPECT_EQ(std::ranges::count(key, '%'), 2);
+    EXPECT_TRUE(key.contains("+ 1"));
+    ASSERT_EQ(mark.query->items.size(), 1U);
+    const auto* item = mark.query->items.front().expr();
+    ASSERT_NE(item, nullptr);
+    const bool cast = std::holds_alternative<sql::CastExpr>(*item);
+    checked |= cast;
+    plain |= !cast;
+  }
+  EXPECT_TRUE(plain);
+  EXPECT_TRUE(checked);
+}
+
+TEST(QueryGenerator, ComputedMembershipMarksBoundDistinctBindingsTimesInnerRows) {
+  const auto features = kSupportedFeatures.Minus(
+      {Feature::kLayout, Feature::kKeywordCase, Feature::kCommaJoin, Feature::kJoinOn,
+       Feature::kCorrelatedAggregate, Feature::kNestedCorrelation, Feature::kMiddleEqualityExists,
+       Feature::kEnclosingMembershipProbe, Feature::kDerivedCorrelation});
+  const auto generator = [](int64_t distinct, FeatureSet supported) {
+    auto tables = BoundedMembershipTables();
+    for (auto& table : tables) {
+      table.rows = 1000;
+      table.refs.front().stats = Stats(1000, distinct, 100);
+      table.refs.front().ref_stats = Stats(1000, distinct, 100);
+    }
+    return MakeOver(std::move(tables), 71, {.supported = supported, .target_percent = 0});
+  };
+  const auto within = generator(10, features);
+  const auto above = generator(11, features);
+  const auto without_marks = generator(11, features.Minus({Feature::kComputedMembershipMark}));
+  bool drew_mark = false;
+  for (uint64_t i = 0; i < 2000; ++i) {
+    drew_mark |= within.Generate(i).features.Has(Feature::kComputedMembershipMark);
+    const auto query = above.Generate(i);
+    ASSERT_FALSE(query.features.Has(Feature::kComputedMembershipMark)) << query.sql;
+    ASSERT_EQ(query.sql, without_marks.Generate(i).sql) << i;
+  }
+  EXPECT_TRUE(drew_mark);
+}
+
 TEST(QueryGenerator, CorrelatedMembershipDrawsBothPolarities) {
-  const auto supported = kSupportedFeatures.Minus({Feature::kLayout, Feature::kKeywordCase});
+  const auto supported = kSupportedFeatures.Minus(
+      {Feature::kLayout, Feature::kKeywordCase, Feature::kComputedMembershipMark});
   const auto tables = JoinTables();
   const auto gen = MakeOver(tables, 71, {.supported = supported, .target_percent = 0});
   const auto without_marks = MakeOver(

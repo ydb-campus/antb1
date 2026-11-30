@@ -665,6 +665,12 @@ class ComputeSafety {
     return &it->second;
   }
 
+  bool IntegerCastFits(const Expr& operand, LogicalType type, const LogicalNodePtr& input) {
+    const auto bounds = OperandBounds(operand, input, operand.type);
+    const auto target = RangeOf(type);
+    return bounds && bounds->min >= target.min && bounds->max <= target.max;
+  }
+
  private:
   static bool NarrowExact(LogicalType type) {
     return (IsInteger(type) && type != LogicalType::kHugeInt) ||
@@ -702,6 +708,19 @@ class ComputeSafety {
                use == Use::kScalarKey && cast != nullptr &&
                IsExactWidening(cast->operand->type, expr.type)) {
       return OperandBounds(*cast->operand, input, target);
+    } else if (const auto* op = std::get_if<ArithExpr>(&expr.node);
+               use == Use::kScalarKey && op != nullptr && op->op == ArithOp::kModulo &&
+               IsInteger(expr.type)) {
+      const auto* divisor = std::get_if<ConstantExpr>(&op->right->node);
+      const auto* value = divisor == nullptr ? nullptr : std::get_if<Int128>(&divisor->value.value);
+      const auto operand = OperandBounds(*op->left, input, expr.type);
+      if (value == nullptr || *value <= 0 || *value > RangeOf(expr.type).max || !operand) {
+        return std::nullopt;
+      }
+      // A positive divisor bounds the magnitude and the remainder has the dividend's sign.
+      const Int128 magnitude = *value - 1;
+      bounds = {.min = std::min(Int128{0}, std::max(operand->min, -magnitude)),
+                .max = std::max(Int128{0}, std::min(operand->max, magnitude))};
     } else if (const auto* arms = std::get_if<CaseExpr>(&expr.node);
                arms != nullptr && arms->thens.size() == arms->whens.size() &&
                std::ranges::all_of(arms->whens, [](const ExprPtr& when) { return !when; })) {
@@ -2173,6 +2192,20 @@ bool CanEvaluateUnboundProjection(const Expr& expr, const LogicalNodePtr& input)
   return range != nullptr && range->exact &&
          (range->non_null == 0 ||
           (range->min && *range->min >= target.min && range->max && *range->max <= target.max));
+}
+
+bool CanEvaluateBoundedRemainderCast(const Expr& expr, const LogicalNodePtr& input) {
+  const auto* cast = std::get_if<CastExpr>(&expr.node);
+  if (cast == nullptr || !IsInteger(cast->operand->type) || !IsInteger(expr.type)) {
+    return false;
+  }
+  const auto* op = std::get_if<ArithExpr>(&cast->operand->node);
+  if (op == nullptr || op->op != ArithOp::kModulo) {
+    return false;
+  }
+  ComputeSafety safety;
+  safety.use = ComputeSafety::Use::kScalarKey;
+  return safety.IntegerCastFits(*cast->operand, expr.type, input);
 }
 
 GroupFilterContext GroupFilterContext::ForInput(const LogicalNode& parent) const {

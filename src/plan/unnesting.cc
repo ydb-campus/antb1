@@ -1512,7 +1512,8 @@ struct MembershipDomain {
   std::optional<Int128> max;
 };
 
-MembershipDomain MembershipKeyDomain(const LogicalNodePtr& input, ColumnId id, int64_t rows) {
+MembershipDomain MembershipKeyDomain(const LogicalNodePtr& input, ColumnId id, int64_t rows,
+                                     bool count_shifted_remainders = false) {
   if (const auto* scan = std::get_if<ScanNode>(input.get())) {
     const auto at = std::ranges::find(scan->ids, id);
     if (at == scan->ids.end()) {
@@ -1528,32 +1529,44 @@ MembershipDomain MembershipKeyDomain(const LogicalNodePtr& input, ColumnId id, i
                ? MembershipDomain{}
                : MembershipKeyDomain(
                      project->input,
-                     project->columns.at(Narrow<std::size_t>(at - project->ids.begin())).id, rows);
+                     project->columns.at(Narrow<std::size_t>(at - project->ids.begin())).id, rows,
+                     count_shifted_remainders);
   }
   if (const auto* compute = std::get_if<ComputeNode>(input.get())) {
     if (const auto* definition = DefinedBy(*compute, id)) {
       if (const auto column = WidenedColumn(**definition)) {
-        return MembershipKeyDomain(compute->input, *column, rows);
+        return MembershipKeyDomain(compute->input, *column, rows, count_shifted_remainders);
       }
-      const auto* op = std::get_if<ArithExpr>(&(*definition)->node);
+      const Expr& expr =
+          count_shifted_remainders ? *BeforeExactWidening(definition->get()) : **definition;
+      const auto* op = std::get_if<ArithExpr>(&expr.node);
+      bool shifted = false;
+      if (count_shifted_remainders && IsInteger(expr.type) && op != nullptr &&
+          (op->op == ArithOp::kAdd || op->op == ArithOp::kSubtract) &&
+          std::holds_alternative<ConstantExpr>(op->right->node)) {
+        op = std::get_if<ArithExpr>(&BeforeExactWidening(op->left.get())->node);
+        shifted = true;
+      }
       if (op != nullptr && op->op == ArithOp::kModulo) {
         const auto* literal = std::get_if<ConstantExpr>(&op->right->node);
         const auto* divisor =
             literal == nullptr ? nullptr : std::get_if<Int128>(&literal->value.value);
         if (divisor != nullptr && *divisor > 0 && *divisor < rows) {
           // A signed remainder can be negative as well as positive.
-          return {.values = static_cast<int64_t>(std::min<Int128>(rows, 2 * *divisor - 1)),
-                  .min = 1 - *divisor,
-                  .max = *divisor - 1};
+          const auto values = static_cast<int64_t>(std::min<Int128>(rows, (2 * *divisor) - 1));
+          if (shifted) {
+            return {.values = values};
+          }
+          return {.values = values, .min = 1 - *divisor, .max = *divisor - 1};
         }
       }
       return {};
     }
-    return MembershipKeyDomain(compute->input, id, rows);
+    return MembershipKeyDomain(compute->input, id, rows, count_shifted_remainders);
   }
   if (const auto* join = std::get_if<JoinNode>(input.get());
       join != nullptr && Traits(join->kind).filters_left) {
-    return MembershipKeyDomain(join->left, id, rows);
+    return MembershipKeyDomain(join->left, id, rows, count_shifted_remainders);
   }
   return {};
 }
@@ -1716,6 +1729,8 @@ const LogicalNode* FirstUnsafeInnerNode(const LogicalNodePtr& input, bool guarde
 bool ReadsEmptyScan(const LogicalNodePtr& input, bool recognize_zero_limit = false,
                     const LogicalNode** zero_limit = nullptr);
 bool HasOrderSensitiveAggregate(const LogicalNodePtr& input);
+LogicalNodePtr GuardMembershipItem(const Correlation& correlation, const LogicalNodePtr& left,
+                                   const LogicalNodePtr& right, std::span<const JoinKey> keys);
 
 bool SafeEmptyMembershipProbe(const LogicalNodePtr& input, bool* has_zero_limit = nullptr) {
   const LogicalNode* zero_limit = nullptr;
@@ -1970,6 +1985,7 @@ arrow::Result<Rewritten> LiftJoin(const Correlation& correlation, const Spine& s
   ExprPtr deferred_item;
   bool mixed = false;
   bool pending_set_safety = false;
+  bool guard_item = false;
   if (join.membership.has_value()) {
     ARROW_ASSIGN_OR_RAISE(auto mapped, MembershipMaps(correlation, spine, join.membership->right,
                                                       !residual.empty(), keys.empty()));
@@ -1997,13 +2013,26 @@ arrow::Result<Rewritten> LiftJoin(const Correlation& correlation, const Spine& s
         return correlation.Refuse("with a potentially failing correlation predicate");
       }
       if (deferred_item != nullptr) {
-        if (!safe(deferred_item)) {
-          return correlation.Refuse("with a potentially failing membership projection");
+        guard_item = !safe(deferred_item) && !CanEvaluateBoundedRemainderCast(
+                                                 *BeforeExactWidening(deferred_item.get()), pairs);
+        if (guard_item) {
+          // A computed key must actually depend on arithmetic. DuckDB can
+          // collapse identity casts and single-argument COALESCE calls into direct keys.
+          const bool arithmetic_binding = std::ranges::any_of(outer_keys, [](const ExprPtr& key) {
+            const Expr& expr = *BeforeExactWidening(key.get());
+            return IsInteger(expr.type) && std::holds_alternative<ArithExpr>(expr.node);
+          });
+          if (!arithmetic_binding || keys.empty() || !residual.empty() ||
+              SidesOf(*deferred_item, correlation.outer).outer || !IsDeterministic(deferred_item)) {
+            return correlation.Refuse("with a potentially failing membership projection");
+          }
         }
         if (HasOrderSensitiveAggregate(right)) {
           return correlation.Refuse("with an order-sensitive aggregate in the set input");
         }
-        deferred_item = SimplifyMembershipItem(deferred_item, left, right);
+        if (!guard_item) {
+          deferred_item = SimplifyMembershipItem(deferred_item, left, right);
+        }
       }
     }
     if (!std::ranges::all_of(
@@ -2073,6 +2102,17 @@ arrow::Result<Rewritten> LiftJoin(const Correlation& correlation, const Spine& s
   // probe it with far fewer rows.
   const std::optional<int64_t> left_rows = EstimateRows(*left);
   if (join.kind == JoinKind::kNullAwareMark && join.membership.has_value()) {
+    if (guard_item) {
+      // Restrict the build after computing both sides' keys. Evaluate every item in
+      // the surviving bindings, including ones a successful lookup would skip.
+      auto guarded = GuardMembershipItem(correlation, left, right, keys);
+      if (guarded == nullptr) {
+        return correlation.Refuse(
+            "with a potentially failing membership projection over an "
+            "outer input that cannot supply the exact bindings");
+      }
+      right = std::move(guarded);
+    }
     if (deferred_item != nullptr && !SidesOf(*deferred_item, correlation.outer).outer) {
       right = Make(ComputeNode{.input = std::move(right),
                                .exprs = {deferred_item},
@@ -2382,6 +2422,70 @@ LogicalNodePtr ExactBindingSource(LogicalNodePtr node, std::set<ColumnId> bindin
     return kept.input == nullptr || kept.ids.empty() ? kept.input : Make(std::move(kept));
   }
   return nullptr;
+}
+
+LogicalNodePtr GuardMembershipItem(const Correlation& correlation, const LogicalNodePtr& left,
+                                   const LogicalNodePtr& right, std::span<const JoinKey> keys) {
+  // DuckDB may form the mark before filtering the enclosing rows, and a known-empty
+  // outer can lead to an eager independent build. Replay only a plain, unfiltered
+  // scan whose nonemptiness is known.
+  const LogicalNode* base = left.get();
+  while (std::holds_alternative<ComputeNode>(*base) || std::holds_alternative<ProjectNode>(*base)) {
+    base = InputsOf(*base).front().get();
+  }
+  const auto* scan = std::get_if<ScanNode>(base);
+  const int64_t rows = scan == nullptr ? 0 : scan->table->exact_row_count().value_or(0);
+  if (rows == 0 || !SafeForEnclosingMembershipMark(left)) {
+    return nullptr;
+  }
+  if (ReadsEmptyScan(right)) {
+    return right;
+  }
+  const ClonedInput domain = CloneInput(left, correlation.last_id);
+  const auto build =
+      ChooseBuildSide(EstimateRows(*right), EstimateRows(*left), correlation.build_side_ratio);
+  // A separate grouping hash only pays off if the tuple domain is much smaller
+  // than the scan. Divide the budget per key to avoid overflowing their product.
+  bool group_bindings = build == BuildSide::kRight && rows >= kMinRestrictionRows;
+  if (group_bindings) {
+    int64_t remaining = rows / 2;
+    for (const JoinKey& key : keys) {
+      const auto values =
+          MembershipKeyDomain(left, key.left.id, rows, /*count_shifted_remainders=*/true).values;
+      if (!values || *values >= remaining) {
+        group_bindings = false;
+        break;
+      }
+      remaining /= *values + 1;  // reserve one value for NULL
+    }
+  }
+  GroupAggregateNode distinct{.input = domain.node, .span = correlation.join.span};
+  std::map<ColumnId, ColumnId> grouped_ids;
+  std::vector<JoinKey> guard_keys;
+  guard_keys.reserve(keys.size());
+  for (const JoinKey& key : keys) {
+    BoundColumn outer = domain.Rename(key.left);
+    if (group_bindings) {
+      auto [grouped, inserted] = grouped_ids.try_emplace(outer.id, kNoColumnId);
+      if (inserted) {
+        correlation.last_id = ColumnId{std::to_underlying(correlation.last_id) + 1};
+        grouped->second = correlation.last_id;
+        distinct.keys.push_back(outer);
+        distinct.key_ids.push_back(grouped->second);
+      }
+      outer.id = grouped->second;
+    }
+    guard_keys.push_back(
+        {.left = key.right, .right = std::move(outer), .null_equal = key.null_equal});
+  }
+  return Make(JoinNode{.kind = JoinKind::kSemi,
+                       .left = right,
+                       .right = group_bindings ? Make(std::move(distinct)) : domain.node,
+                       .keys = std::move(guard_keys),
+                       .residual = {},
+                       .build = build,
+                       .estimate = EstimateRows(*right),
+                       .span = correlation.join.span});
 }
 
 // A boolean combination stays one residual: an equality inside OR or NOT cannot key the join.

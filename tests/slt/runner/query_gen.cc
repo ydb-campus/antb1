@@ -3142,10 +3142,62 @@ class Builder {
     tokens_.push_back({.kind = Token::Kind::kIdentifier, .text = column.name});
   }
 
+  void ComputedMembershipMark(const CorrelatedCandidate& c, bool negated, bool checked_item) {
+    used_.Add({Feature::kComputedMembershipMark, Feature::kCorrelatedIn,
+               Feature::kBooleanExpressions, Feature::kWhere});
+    Symbol("(");
+    OuterColumn(c);
+    if (negated) {
+      Keyword("NOT");
+    }
+    Keyword("IN");
+    Symbol("(");
+    Keyword("SELECT");
+    if (checked_item) {
+      Keyword("CAST");
+      Symbol("(");
+      Keyword("CAST");
+      Symbol("(");
+      InnerColumn(c, *c.inner_key);
+      Keyword("AS");
+      Keyword("BIGINT");
+      Symbol(")");
+      Symbol("%");
+      ValueNumber(31);
+      Symbol("+");
+      ValueNumber(1);
+      Keyword("AS");
+      Keyword("SMALLINT");
+      Symbol(")");
+    } else {
+      InnerColumn(c, *c.inner_key);
+    }
+    Keyword("FROM");
+    used_.Add({Feature::kTableName, Feature::kArithmetic, Feature::kIntegerLiteral});
+    tokens_.push_back({.kind = Token::Kind::kIdentifier, .text = c.inner->name});
+    Keyword("WHERE");
+    InnerColumn(c, *c.inner_key);
+    Symbol("%");
+    ValueNumber(5);
+    CorrelatedKeyComparison();
+    OuterColumn(c);
+    Symbol("%");
+    ValueNumber(5);
+    Symbol("+");
+    ValueNumber(1);
+    Symbol(")");
+    Keyword("OR");
+    OuterColumn(c);
+    Keyword("IS");
+    Keyword("NULL");
+    Symbol(")");
+  }
+
   // `[NOT] EXISTS (SELECT * FROM inner WHERE inner.k = outer.k [AND inner.x <op> outer.x])`, ADR
   // 0023's Path 1: a plain block with a key and optional residual, or a bounded keyless variant.
   // The select list is `*`, which U2 checks but does not expand, and records no shape feature.
   void CorrelatedExists(const CorrelatedCandidate& c, bool plain_outer_scan) {
+    const auto original_features = used_;
     const bool membership = allowed_.Has(Feature::kCorrelatedIn) && corr_rng_.Percent(25);
     used_.Add(membership ? Feature::kCorrelatedIn : Feature::kCorrelatedExists);
     // A mixed item or a nested NOT IN can visit every pair sharing the correlation key.
@@ -3591,6 +3643,25 @@ class Builder {
       }
     }
     Symbol(")");
+    // Replace a plain EXISTS draw to keep the other subquery families in their streams.
+    // Remainders can collapse many keys into one bucket. The oracle may join each
+    // distinct outer binding to all inner rows, even when the original key is unique.
+    Rng computed_rng = item_rng;
+    if (!membership && from_->bindings.size() == 1 && c.inner_key->kind == ValueKind::kInteger &&
+        SaturatingProduct(c.binding_bound, c.inner->rows) <= kMaxJoinRows &&
+        !used_.Has(Feature::kNestedCorrelation) && !used_.Has(Feature::kMiddleEqualityExists) &&
+        !used_.Has(Feature::kEnclosingMembershipProbe) &&
+        allowed_.Contains({Feature::kComputedMembershipMark, Feature::kCorrelatedIn,
+                           Feature::kBooleanExpressions, Feature::kArithmetic,
+                           Feature::kIntegerLiteral}) &&
+        computed_rng.Percent(75)) {
+      tokens_.resize(predicate_start);
+      // This plain branch writes only tokens and feature flags. Its random draws
+      // stay consumed so later clauses keep their own stream positions.
+      used_ = original_features;
+      ComputedMembershipMark(c, negated, plain_outer_scan && computed_rng.Percent(60));
+      return;
+    }
     // Keep the nested draw and some top-level predicates in the same stream.
     const Feature mark_feature =
         residual ? Feature::kResidualMembershipMark : Feature::kKeyedMembershipMark;
