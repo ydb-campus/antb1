@@ -504,8 +504,9 @@ class HashJoinOperator final : public Operator {
   [[nodiscard]] bool CanProbeGroupedValues() const;
   arrow::Result<std::optional<Batch>> NextGroupedValues();
   arrow::Result<Batch> AssembleGroupedValues(int field, int64_t begin, int64_t rows,
-                                             int64_t matched, std::shared_ptr<arrow::Buffer> values,
-                                             std::shared_ptr<arrow::Buffer> mask);
+                                             int64_t matched,
+                                             const std::shared_ptr<arrow::Buffer>& values,
+                                             const std::shared_ptr<arrow::Buffer>& mask);
   // The build's columns of build_rows_[0, rows).
   template <bool kWithNulls>
   arrow::Result<arrow::ArrayVector> GatherBuild(int64_t rows) const {

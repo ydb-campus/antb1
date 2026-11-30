@@ -2011,7 +2011,7 @@ arrow::Result<std::optional<Batch>> HashJoinOperator::NextGroupedValues() {
   if (profile() != nullptr) {
     profile()->Add("one_pass_lookup_rows", MetricUnit::kCount, matched);
   }
-  return AssembleGroupedValues(field, begin, rows, matched, std::move(values), std::move(mask));
+  return AssembleGroupedValues(field, begin, rows, matched, values, mask);
 }
 
 arrow::Result<std::optional<Batch>> HashJoinOperator::GroupedWindow(
@@ -2042,13 +2042,12 @@ arrow::Result<std::optional<Batch>> HashJoinOperator::GroupedWindow(
       values[i] = 0;
     }
   }
-  return AssembleGroupedValues(field, begin, rows, matched, std::move(value_buf), std::move(mask));
+  return AssembleGroupedValues(field, begin, rows, matched, value_buf, mask);
 }
 
-arrow::Result<Batch> HashJoinOperator::AssembleGroupedValues(int field, int64_t begin, int64_t rows,
-                                                             int64_t matched,
-                                                             std::shared_ptr<arrow::Buffer> values,
-                                                             std::shared_ptr<arrow::Buffer> mask) {
+arrow::Result<Batch> HashJoinOperator::AssembleGroupedValues(
+    int field, int64_t begin, int64_t rows, int64_t matched,
+    const std::shared_ptr<arrow::Buffer>& values, const std::shared_ptr<arrow::Buffer>& mask) {
   const auto& schema = *table_->spec().schema();
   // Keep the normal join schema. The planner proved that the aggregate reads only `field`
   // from the build. Its other columns only need typed placeholders.
@@ -2056,7 +2055,7 @@ arrow::Result<Batch> HashJoinOperator::AssembleGroupedValues(int field, int64_t 
   build.reserve(Narrow<std::size_t>(schema.num_fields()));
   for (int c = 0; c < schema.num_fields(); ++c) {
     if (c == field) {
-      build.push_back(std::make_shared<arrow::Int64Array>(rows, std::move(values)));
+      build.push_back(std::make_shared<arrow::Int64Array>(rows, values));
     } else {
       ARROW_ASSIGN_OR_RAISE(auto unused,
                             arrow::MakeArrayOfNull(schema.field(c)->type(), rows, ctx_.pool));
