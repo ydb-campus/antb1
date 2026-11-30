@@ -36,7 +36,7 @@ class EncodeLookupKey final : public Operator {
 
   arrow::Status Open(ExecContext& ctx) override {
     dictionary_->values.reset();
-    ids_ = std::make_unique<arrow::BinaryDictionary32Builder>(ctx.pool);
+    ids_ = std::make_unique<Indices>(ctx.pool);
     return input_->Open(ctx);
   }
 
@@ -48,10 +48,13 @@ class EncodeLookupKey final : public Operator {
       return batch;
     }
     ARROW_RETURN_NOT_OK(ids_->AppendArray(*batch.data->column(column_)));
-    // Keep the memo across batches without copying the dictionary accumulated so far.
-    std::shared_ptr<arrow::Array> indices;
-    std::shared_ptr<arrow::Array> delta;
-    ARROW_RETURN_NOT_OK(ids_->FinishDelta(&indices, &delta));
+    // Positions in the whole memo. FinishDelta would also build the new slice.
+    // On an empty slice Arrow reads offsets[size] and offsets[size + 1]: GetView
+    // treats size as a value, and size is not the last stored offset. A later
+    // batch whose values are already interned hits that read. It faults only
+    // when those bytes are unmapped, so one file split crashes and another does
+    // not.
+    ARROW_ASSIGN_OR_RAISE(const auto indices, ids_->FinishIndices());
     ARROW_ASSIGN_OR_RAISE(batch.data,
                           batch.data->SetColumn(column_, schema_->field(column_), indices));
     return batch;
@@ -63,11 +66,27 @@ class EncodeLookupKey final : public Operator {
   }
 
  private:
+  // Int32 indices, memo kept. Same steps as DictionaryBuilderBase::FinishWithDictOffset
+  // except the dictionary slice. Reset() is that class's partial reset: the outer
+  // length and the index builder, not the memo (ResetFull would drop it). Finish()
+  // at the end of the input builds the dictionary from offset 0.
+  class Indices final : public arrow::BinaryDictionary32Builder {
+   public:
+    using arrow::BinaryDictionary32Builder::BinaryDictionary32Builder;
+
+    arrow::Result<std::shared_ptr<arrow::Array>> FinishIndices() {
+      std::shared_ptr<arrow::Int32Array> indices;
+      ARROW_RETURN_NOT_OK(indices_builder_.Finish(&indices));
+      Reset();
+      return indices;
+    }
+  };
+
   std::unique_ptr<Operator> input_;
   int column_;
   std::shared_ptr<GroupKeyDictionary> dictionary_;
   std::shared_ptr<arrow::Schema> schema_;
-  std::unique_ptr<arrow::BinaryDictionary32Builder> ids_;
+  std::unique_ptr<Indices> ids_;
 };
 
 class DecodeGroupKey final : public Operator {

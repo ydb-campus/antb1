@@ -39,6 +39,7 @@
 #include "antb1/plan/shared_sub_plans.h"
 #include "antb1/sql/parser.h"
 
+#include "../group_key_dictionary.h"
 #include "exec_test_util.h"
 
 namespace antb1::exec {
@@ -1207,6 +1208,56 @@ TEST_F(SharedBuildsTest, EncodesLookupStringsAcrossPartsAndRestoresGroupedValues
   ASSERT_TRUE(renamed.ok()) << renamed.status();
   EXPECT_TRUE((*renamed)->Equals(**original));
   EXPECT_EQ((*encoded)->num_rows(), 5);
+}
+
+// Ids for a second batch that interns nothing. FinishDelta already returned these
+// ids; its bug is reading offsets[size] and offsets[size + 1]. That read does not
+// fault on Arrow 26.0.1: BinaryBuilder reserves one extra offset, and PoolBuffer
+// rounds the allocation up to 64 bytes, so both slots stay inside the buffer. A
+// guard page at the end of each pool allocation was checked and does not catch it.
+// This test checks the ids. It stays green if FinishDelta comes back.
+TEST(EncodeLookupKeyTest, RepeatedBatchDoesNotReadPastOffsetBuffer) {
+  constexpr int64_t kDistinct = 32;
+  std::vector<std::string> labels;
+  labels.reserve(static_cast<std::size_t>(kDistinct));
+  for (int64_t i = 0; i < kDistinct; ++i) {
+    labels.emplace_back(std::format("{:05}", i));
+  }
+  std::vector<std::optional<std::string>> column(labels.begin(), labels.end());
+  const auto schema = arrow::schema({arrow::field("label", arrow::binary())});
+  const auto first = arrow::RecordBatch::Make(schema, kDistinct, {testing::Strings(column)});
+  const std::vector<std::optional<std::string>> repeated{labels.front(), labels.back(),
+                                                         std::nullopt};
+  const auto second = arrow::RecordBatch::Make(schema, 3, {testing::Strings(repeated)});
+  auto dictionary = std::make_shared<GroupKeyDictionary>();
+  EncodeLookupKey encode(
+      std::make_unique<testing::ScriptedSource>(
+          schema, std::vector<Batch>{Batch{.data = first}, Batch{.data = second}}),
+      /*column=*/0, dictionary);
+  ASSERT_TRUE(encode.Init().ok());
+  ExecContext ctx;
+  ASSERT_TRUE(encode.Open(ctx).ok());
+  const auto encoded_first = encode.Next();
+  ASSERT_TRUE(encoded_first.ok()) << encoded_first.status();
+  const auto encoded_second = encode.Next();
+  ASSERT_TRUE(encoded_second.ok()) << encoded_second.status();
+  const auto end = encode.Next();
+  ASSERT_TRUE(end.ok()) << end.status();
+  ASSERT_TRUE(end->end());
+  ASSERT_NE(dictionary->values, nullptr);
+  const auto& dict = static_cast<const arrow::BinaryArray&>(*dictionary->values);
+  ASSERT_EQ(dict.length(), kDistinct);
+  EXPECT_EQ(dict.GetString(0), labels.front());
+  EXPECT_EQ(dict.GetString(kDistinct - 1), labels.back());
+  const auto& first_ids = static_cast<const arrow::Int32Array&>(*encoded_first->data->column(0));
+  EXPECT_EQ(first_ids.Value(0), 0);
+  EXPECT_EQ(first_ids.Value(kDistinct - 1), static_cast<int32_t>(kDistinct - 1));
+  const auto& ids = static_cast<const arrow::Int32Array&>(*encoded_second->data->column(0));
+  ASSERT_EQ(ids.length(), 3);
+  EXPECT_EQ(ids.Value(0), 0);
+  EXPECT_EQ(ids.Value(1), static_cast<int32_t>(kDistinct - 1));
+  EXPECT_TRUE(ids.IsNull(2));
+  ASSERT_TRUE(encode.Close().ok());
 }
 
 TEST_F(SharedBuildsTest, KeepsReaderKeyRestrictionsAlongsideLikeAndNotLike) {
