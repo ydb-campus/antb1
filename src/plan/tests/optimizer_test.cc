@@ -3811,6 +3811,47 @@ TEST(OptimizerTest, RemainderBoundsProveCheckedArithmeticOnlyWhenItFits) {
                      "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 = t.i32 % 5 + 1) FROM t", true);
 }
 
+TEST(OptimizerTest, BoundedRemainderCastRequiresASafeIntegerRemainder) {
+  const auto col = FieldOf(1, 2);
+  const auto input =
+      Node(ScanNode{.table = std::make_shared<testing::FakeTable>(testing::AllTypesSchema(), 2),
+                    .fields = {2},
+                    .ids = {col.id}});
+  const auto literal = [](int64_t value) {
+    return std::make_shared<const Expr>(
+        Expr{.node = ConstantExpr{.value = {.type = LogicalType::kBigInt, .value = Int128{value}}},
+             .type = LogicalType::kBigInt});
+  };
+  const auto arith = [](ArithOp op, ExprPtr left, ExprPtr right) {
+    return std::make_shared<const Expr>(
+        Expr{.node = ArithExpr{.op = op, .left = std::move(left), .right = std::move(right)},
+             .type = LogicalType::kBigInt});
+  };
+  const auto cast = [](ExprPtr operand, LogicalType type = LogicalType::kSmallInt) {
+    return Expr{.node = CastExpr{.operand = std::move(operand)}, .type = type};
+  };
+  const auto bounded = arith(ArithOp::kModulo, Ref(col), literal(32768));
+  EXPECT_TRUE(CanEvaluateBoundedRemainderCast(cast(bounded), input));
+  EXPECT_FALSE(CanEvaluateBoundedRemainderCast(*bounded, input));
+  EXPECT_FALSE(CanEvaluateBoundedRemainderCast(cast(bounded, LogicalType::kDouble), input));
+  const auto floating = std::make_shared<const Expr>(cast(Ref(col), LogicalType::kDouble));
+  EXPECT_FALSE(CanEvaluateBoundedRemainderCast(cast(floating), input));
+  EXPECT_FALSE(CanEvaluateBoundedRemainderCast(cast(Ref(col)), input));
+  const auto checked_add = arith(ArithOp::kAdd, Ref(col), literal(1));
+  EXPECT_FALSE(CanEvaluateBoundedRemainderCast(cast(checked_add), input));
+  EXPECT_FALSE(CanEvaluateBoundedRemainderCast(
+      cast(arith(ArithOp::kModulo, checked_add, literal(5))), input));
+  EXPECT_FALSE(
+      CanEvaluateBoundedRemainderCast(cast(arith(ArithOp::kModulo, Ref(col), Ref(col))), input));
+  for (const auto& [dividend, fits] :
+       {std::pair{-32769, false}, {-32768, true}, {32767, true}, {32768, false}}) {
+    EXPECT_EQ(CanEvaluateBoundedRemainderCast(
+                  cast(arith(ArithOp::kModulo, literal(dividend), literal(32770))), input),
+              fits)
+        << dividend;
+  }
+}
+
 TEST(OptimizerTest, CheckedScalarProjectionsRequireAllMatchingBindings) {
   const auto catalog = MakeCatalog();
   struct Example {

@@ -10134,21 +10134,34 @@ TEST(BinderTest, CorrelatedMembershipMarkRestrictsCheckedItemsToUnfilteredBindin
       catalog.Register("empty", std::make_shared<FakeTable>(testing::AllTypesSchema(), 0)).ok());
   ASSERT_TRUE(
       catalog.Register("large", std::make_shared<FakeTable>(testing::AllTypesSchema(), 8192)).ok());
-  constexpr std::string_view kCondition =
-      "t.i32 IN (SELECT CAST(u.i64 AS SMALLINT) FROM u WHERE u.i16 = t.i16 % 5 + 1) OR t.i32 < 0";
   struct Example {
     std::string_view source;
     std::string_view filter;
     bool accepted;
     bool grouped = false;
+    std::string_view key = "u.i16 = t.i16 % 5 + 1";
   };
-  for (const auto& [source, filter, accepted, grouped] :
+  for (const auto& [source, filter, accepted, grouped, key] :
        {Example{.source = "t", .filter = "", .accepted = true},
         Example{.source = "large", .filter = "", .accepted = true, .grouped = true},
+        Example{.source = "large",
+                .filter = "",
+                .accepted = true,
+                .grouped = true,
+                .key = "u.i16 = t.i16 % 5"},
+        Example{.source = "large",
+                .filter = "",
+                .accepted = true,
+                .grouped = true,
+                .key = "u.i16 = t.i16 % 5 - 1"},
+        Example{.source = "large", .filter = "", .accepted = true, .key = "u.i32 = t.i32 % 8191"},
         Example{.source = "t", .filter = "t.i16 = 7 AND ", .accepted = false},
         Example{.source = "empty", .filter = "", .accepted = false},
         Example{.source = "u", .filter = "", .accepted = false}}) {
-    const auto sql = std::format("SELECT t.i16 FROM {} t WHERE {}({})", source, filter, kCondition);
+    const auto sql = std::format(
+        "SELECT t.i16 FROM {} t WHERE {}(t.i32 IN "
+        "(SELECT CAST(u.i64 AS SMALLINT) FROM u WHERE {}) OR t.i32 < 0)",
+        source, filter, key);
     SCOPED_TRACE(sql);
     const auto bound = BindSql(sql, catalog);
     ASSERT_TRUE(bound.ok()) << bound.status();
