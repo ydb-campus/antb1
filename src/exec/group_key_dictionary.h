@@ -67,9 +67,9 @@ class EncodeLookupKey final : public Operator {
 
  private:
   // Int32 indices, memo kept. Same steps as DictionaryBuilderBase::FinishWithDictOffset
-  // except the dictionary slice: finishing indices_builder_ resets it, and
-  // ArrayBuilder::Reset() clears the outer length. Finish() at the end of the
-  // input builds the dictionary from offset 0.
+  // except the dictionary slice. Reset() is that class's partial reset: the outer
+  // length and the index builder, not the memo (ResetFull would drop it). Finish()
+  // at the end of the input builds the dictionary from offset 0.
   class Indices final : public arrow::BinaryDictionary32Builder {
    public:
     using arrow::BinaryDictionary32Builder::BinaryDictionary32Builder;
@@ -77,7 +77,7 @@ class EncodeLookupKey final : public Operator {
     arrow::Result<std::shared_ptr<arrow::Array>> FinishIndices() {
       std::shared_ptr<arrow::Int32Array> indices;
       ARROW_RETURN_NOT_OK(indices_builder_.Finish(&indices));
-      arrow::ArrayBuilder::Reset();
+      Reset();
       return indices;
     }
   };
