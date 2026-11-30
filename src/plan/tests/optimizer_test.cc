@@ -43,6 +43,196 @@ LogicalPlan Optimized(std::string_view sql) {
   return plan.ok() ? Optimized(*plan) : LogicalPlan{};
 }
 
+TEST(OptimizerTest, RemovesRepeatedSelfJoinFromAnExistingMembershipTest) {
+  auto catalog = MakeCatalog();
+  const auto add = [&](std::string_view name, int64_t rows) {
+    EXPECT_TRUE(catalog
+                    .Register(std::string(name),
+                              std::make_shared<testing::FakeTable>(testing::AllTypesSchema(), rows))
+                    .ok());
+  };
+  add("picked", 1);
+  add("events", 100'000);
+  add("flags", 1'000);
+  add("other_events", 100'000);
+  struct Case {
+    std::string_view name;
+    std::string_view condition;
+    std::string_view right_column = "c.i32";
+    std::string_view left_input = "events c";
+    std::string_view right_input = "events d";
+    std::string_view selected = "f.i32";
+    std::string_view outer_key = "p.i32";
+    std::string_view self_operator = "JOIN";
+    std::string_view wrapper_operator = "JOIN";
+    std::string_view wrapper_condition = "f.i32 = variants.k";
+    std::string_view first_condition = "a.i32 = b.i32 AND a.i16 <> b.i16";
+    int remaining_event_scans = 4;
+  };
+  const std::vector<Case> cases = {
+      {.name = "same test",
+       .condition = "c.i32 = d.i32 AND c.i16 <> d.i16",
+       .remaining_event_scans = 2},
+      {.name = "opposite operand order",
+       .condition = "c.i32 = d.i32 AND d.i16 <> c.i16",
+       .right_column = "d.i32",
+       .remaining_event_scans = 2},
+      {.name = "different field", .condition = "c.i32 = d.i32 AND c.i64 <> d.i64"},
+      {.name = "different residual", .condition = "c.i32 = d.i32 AND c.i16 < d.i16"},
+      {.name = "additional residual",
+       .condition = "c.i32 = d.i32 AND c.i16 <> d.i16 AND c.i64 < d.i64"},
+      {.name = "additional equality",
+       .condition = "c.i32 = d.i32 AND c.i16 = d.i16 AND c.i64 <> d.i64"},
+      {.name = "ordinary equality required",
+       .condition = "c.i32 IS NOT DISTINCT FROM d.i32 AND c.i16 <> d.i16"},
+      {.name = "different relations",
+       .condition = "c.i32 = d.i32 AND c.i16 <> d.i16",
+       .right_input = "other_events d",
+       .remaining_event_scans = 3},
+      {.name = "different self join",
+       .condition = "c.i32 = d.i32 AND c.i16 <> d.i16",
+       .left_input = "other_events c",
+       .right_input = "other_events d",
+       .remaining_event_scans = 2},
+      {.name = "different equality key on the same relation",
+       .condition = R"(c."Mixed Case" = d."Mixed Case" AND c.i16 <> d.i16)",
+       .right_column = R"(c."Mixed Case")"},
+      {.name = "filtered left input",
+       .condition = "c.i32 = d.i32 AND c.i16 <> d.i16",
+       .left_input = "(SELECT i32, i16 FROM events WHERE i16 > 0) c"},
+      {.name = "filtered right input",
+       .condition = "c.i32 = d.i32 AND c.i16 <> d.i16",
+       .right_input = "(SELECT i32, i16 FROM events WHERE i16 > 0) d"},
+      {.name = "different membership key", .condition = "c.i16 = d.i16 AND c.i64 <> d.i64"},
+      {.name = "different projected field",
+       .condition = "c.i32 = d.i32 AND c.i16 <> d.i16",
+       .selected = "f.i64",
+       .outer_key = "p.i64"},
+      {.name = "projected constant",
+       .condition = "c.i32 = d.i32 AND c.i16 <> d.i16",
+       .selected = "CAST(1 AS INTEGER)"},
+      {.name = "wrapper projects the other side",
+       .condition = "c.i32 = d.i32 AND c.i16 <> d.i16",
+       .selected = "variants.k"},
+      {.name = "outer wrapper",
+       .condition = "c.i32 = d.i32 AND c.i16 <> d.i16",
+       .wrapper_operator = "LEFT JOIN"},
+      {.name = "wrapper does not use ordinary equality",
+       .condition = "c.i32 = d.i32 AND c.i16 <> d.i16",
+       .wrapper_condition = "f.i32 IS NOT DISTINCT FROM variants.k"},
+      {.name = "filtered wrapper",
+       .condition = "c.i32 = d.i32 AND c.i16 <> d.i16",
+       .wrapper_condition = "f.i32 = variants.k AND f.i16 > variants.k"},
+      {.name = "first membership does not prove variation",
+       .condition = "c.i32 = d.i32 AND c.i16 <> d.i16",
+       .first_condition = "a.i32 = b.i32"},
+      {.name = "first membership uses a different equality",
+       .condition = "c.i32 = d.i32 AND c.i16 <> d.i16",
+       .first_condition = "a.i64 = b.i64 AND a.i16 <> b.i16"},
+      {.name = "different equality fields within one self join",
+       .condition = "c.i32 = d.i64 AND c.i16 <> d.i16"},
+      {.name = "different fields of the same equality type",
+       .condition = R"(c.i32 = d."Mixed Case" AND c.i16 <> d.i16)"},
+      {.name = "different fields of the same inequality type",
+       .condition = R"(c.i32 = d.i32 AND c.i32 <> d."Mixed Case")"},
+      {.name = "outer self join",
+       .condition = "c.i32 = d.i32 AND c.i16 <> d.i16",
+       .self_operator = "LEFT JOIN"},
+      {.name = "different inequality fields within one self join",
+       .condition = "c.i32 = d.i32 AND c.i16 <> d.u16"},
+      {.name = "same-side comparison", .condition = "c.i32 = d.i32 AND c.i16 <> c.u16"},
+      {.name = "fallible residual",
+       .condition = "c.i32 = d.i32 AND CAST(c.i64 AS SMALLINT) <> d.i16"},
+      {.name = "boolean residual",
+       .condition = "c.i32 = d.i32 AND (c.i16 <> d.i16 OR c.i64 <> d.i64)"},
+  };
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.name);
+    const auto bound = BindSql(
+        std::format("SELECT p.i32 FROM picked p WHERE p.i32 IN "
+                    "(SELECT a.i32 FROM events a JOIN events b "
+                    "ON {}) "
+                    "AND {} IN (SELECT {} FROM flags f {} "
+                    "(SELECT {} AS k FROM {} {} {} ON {}) variants ON {})",
+                    c.first_condition, c.outer_key, c.selected, c.wrapper_operator, c.right_column,
+                    c.left_input, c.self_operator, c.right_input, c.condition, c.wrapper_condition),
+        catalog);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto plan = Optimized(*bound);
+    const auto count_events = [](this const auto& self, const LogicalNode& node) -> int {
+      if (const auto* scan = std::get_if<ScanNode>(&node)) {
+        return static_cast<int>(scan->table_name == "events");
+      }
+      int total = 0;
+      for (const auto& input : InputsOf(node)) {
+        total += self(*input);
+      }
+      return total;
+    };
+    EXPECT_EQ(count_events(*plan.root), c.remaining_event_scans) << Explain(plan);
+    if (c.name == "same test" || c.name == "opposite operand order") {
+      const auto* second = testing::FirstJoin(plan);
+      ASSERT_NE(second, nullptr);
+      ASSERT_EQ(second->kind, JoinKind::kSemi);
+      const auto* scan = std::get_if<ScanNode>(second->right.get());
+      ASSERT_NE(scan, nullptr);
+      EXPECT_EQ(scan->table_name, "flags");
+    }
+    EXPECT_EQ(PositionMismatch(plan), std::nullopt);
+    EXPECT_EQ(Explain(Optimized(plan)), Explain(plan));
+  }
+}
+
+TEST(OptimizerTest, RejectsIncompleteOrMixedTypePredicatesWhenSkippingRows) {
+  using enum Predicate::Kind;
+  const BoundColumn number{.type = LogicalType::kInteger};
+  const BoundColumn text{.type = LogicalType::kVarchar};
+  const Constant integer{.type = LogicalType::kInteger, .value = Int128{1}};
+  const Constant pattern{.type = LogicalType::kVarchar, .value = std::string("tag%")};
+  const Constant null_pattern{.type = LogicalType::kVarchar};
+  EXPECT_FALSE(CanSkipPredicate({.kind = kCompare, .constant = integer}));
+  EXPECT_FALSE(CanSkipPredicate({.kind = kCompare, .column = text, .constant = integer}));
+  EXPECT_TRUE(CanSkipPredicate({.kind = kLike, .column = text, .constant = pattern}));
+  EXPECT_FALSE(CanSkipPredicate({.kind = kLike, .column = number, .constant = pattern}));
+  EXPECT_FALSE(CanSkipPredicate({.kind = kLike, .column = text, .constant = integer}));
+  EXPECT_FALSE(CanSkipPredicate({.kind = kNotLike, .column = text, .constant = null_pattern}));
+  EXPECT_FALSE(CanSkipPredicate({.kind = kCompareColumns, .column = text}));
+  EXPECT_FALSE(CanSkipPredicate({.kind = kCompareColumns, .column = text, .other = number}));
+  EXPECT_TRUE(CanSkipPredicate({.kind = kCompareColumns, .column = text, .other = text}));
+}
+
+TEST(OptimizerTest, BuiltinScalarFunctionsAreDeterministicOverDeterministicOperands) {
+  const auto operand = std::make_shared<const Expr>(Expr{.node = ColumnExpr{}});
+  for (const Function function :
+       {Function::kRegexpReplace, Function::kEpochMs, Function::kExtract, Function::kDateTrunc,
+        Function::kRound, Function::kStrlen, Function::kAbs, Function::kSubstring, Function::kUpper,
+        Function::kLower, Function::kConcat}) {
+    SCOPED_TRACE(static_cast<int>(function));
+    EXPECT_TRUE(IsDeterministic(std::make_shared<const Expr>(
+        Expr{.node = FunctionExpr{.function = function, .args = {operand}}})));
+  }
+}
+
+TEST(OptimizerTest, UnknownScalarFunctionPreventsMovingItsWholeExpression) {
+  const auto node = [](auto value) {
+    return std::make_shared<const Expr>(Expr{.node = std::move(value)});
+  };
+  const auto column = node(ColumnExpr{});
+  // An unclassified function must stay in place even when it appears inside a larger expression.
+  const auto unknown =
+      node(FunctionExpr{.function = static_cast<Function>(std::numeric_limits<std::uint8_t>::max()),
+                        .args = {column}});
+  EXPECT_FALSE(IsDeterministic(unknown));
+  const auto call = node(FunctionExpr{.function = Function::kAbs, .args = {unknown}});
+  EXPECT_FALSE(IsDeterministic(call));
+  EXPECT_FALSE(IsDeterministic(node(ArithExpr{.left = unknown, .right = column})));
+  EXPECT_FALSE(IsDeterministic(node(ArithExpr{.left = column, .right = unknown})));
+  EXPECT_FALSE(IsDeterministic(node(CaseExpr{.whens = {unknown}, .thens = {column}})));
+  EXPECT_FALSE(IsDeterministic(node(CaseExpr{.whens = {column}, .thens = {unknown}})));
+  EXPECT_FALSE(
+      IsDeterministic(node(CaseExpr{.whens = {column}, .thens = {column}, .otherwise = unknown})));
+}
+
 TEST(OptimizerTest, ReplacesLeftJoinNullKeyFilterWithAntiJoin) {
   const auto plan = Optimized(
       "SELECT a.i32 FROM t a LEFT JOIN t b ON a.i16 = b.i16, ok d "
@@ -1393,6 +1583,119 @@ LogicalPlan PlanOver(LogicalNodePtr root) {
   return LogicalPlan{.root = std::move(root), .output = std::move(output)};
 }
 
+TEST(OptimizerTest, MembershipEliminationPreservesJoinPreconditions) {
+  enum class Variation : std::uint8_t {
+    kBuildRight,
+    kFirstBuildRight,
+    kBareFirst,
+    kBareSecond,
+    kNullAwareSecond,
+    kMultipleWrapperKeys,
+    kCheckedBuild,
+    kCheckedWrapper,
+    kRangedWrapper,
+    kFilteredWitness,
+    kSameSideResidual,
+    kConstantOperand,
+    kDistinctResidual,
+    kConstantProjection,
+  };
+  const auto event_scan = FourFieldsRows(11, 100'000);
+  const auto table = std::get<ScanNode>(*event_scan).table;
+  const auto self_join = [&](std::uint32_t first, std::uint32_t second, Variation v) {
+    auto left = std::get<ScanNode>(*FourFields(first));
+    auto right = std::get<ScanNode>(*FourFields(second));
+    left.table = table;
+    right.table = table;
+    auto residual = *Less(FieldOf(first, 0), FieldOf(second, 0));
+    auto& comparison = std::get<PredicateExpr>(residual.node);
+    comparison.predicate.op = CompareOp::kNe;
+    if (v == Variation::kSameSideResidual) {
+      comparison.operands[1] = Ref(FieldOf(first, 0));
+    }
+    if (v == Variation::kConstantOperand) {
+      comparison.operands[1] = std::make_shared<const Expr>(Expr{
+          .node =
+              ConstantExpr{.value = Constant{.type = LogicalType::kSmallInt, .value = Int128{1}}},
+          .type = LogicalType::kSmallInt});
+    }
+    if (v == Variation::kDistinctResidual) {
+      comparison.predicate.kind = Predicate::Kind::kIsDistinct;
+    }
+    return Node(JoinNode{.left = Node(std::move(left)),
+                         .right = Node(std::move(right)),
+                         .keys = {{.left = FieldOf(first, 1), .right = FieldOf(second, 1)}},
+                         .residual = {std::make_shared<const Expr>(std::move(residual))},
+                         .verify_dimension_business_field =
+                             v == Variation::kCheckedBuild ? std::optional(1) : std::nullopt});
+  };
+  constexpr auto kLeft = BuildSide::kLeft;
+  constexpr auto kRight = BuildSide::kRight;
+  for (const auto v :
+       {Variation::kBuildRight, Variation::kFirstBuildRight, Variation::kBareFirst,
+        Variation::kBareSecond, Variation::kNullAwareSecond, Variation::kMultipleWrapperKeys,
+        Variation::kCheckedBuild, Variation::kCheckedWrapper, Variation::kRangedWrapper,
+        Variation::kFilteredWitness, Variation::kSameSideResidual, Variation::kConstantOperand,
+        Variation::kDistinctResidual, Variation::kConstantProjection}) {
+    SCOPED_TRACE(static_cast<int>(v));
+    JoinNode first{.kind = JoinKind::kSemi,
+                   .left = FourFieldsRows(1, 1),
+                   .right = self_join(11, 21, Variation::kBuildRight),
+                   .keys = {{.left = FieldOf(1, 1), .right = FieldOf(11, 1)}},
+                   .build = v == Variation::kFirstBuildRight ? kRight : kLeft};
+    if (v == Variation::kBareFirst) {
+      first.right = event_scan;
+    }
+    const auto witness = FourFieldsRows(31, 1'000);
+    auto build_input = witness;
+    if (v == Variation::kFilteredWitness) {
+      FilterNode filter{.input = witness};
+      const Predicate not_null{.kind = Predicate::Kind::kIsNotNull, .column = FieldOf(31, 1)};
+      filter.predicates.push_back(not_null);
+      build_input = Node(std::move(filter));
+    }
+    JoinNode wrapper{.left = build_input,
+                     .right = self_join(41, 51, v),
+                     .keys = {{.left = FieldOf(31, 1), .right = FieldOf(41, 1)}},
+                     .build = kLeft};
+    if (v == Variation::kBuildRight) {
+      std::swap(wrapper.left, wrapper.right);
+      std::swap(wrapper.keys.front().left, wrapper.keys.front().right);
+      wrapper.build = kRight;
+    }
+    if (v == Variation::kCheckedWrapper) {
+      wrapper.verify_dimension_business_field = 1;
+    }
+    if (v == Variation::kMultipleWrapperKeys) {
+      wrapper.keys.push_back({.left = FieldOf(31, 2), .right = FieldOf(41, 2)});
+    }
+    if (v == Variation::kRangedWrapper) {
+      wrapper.residual.push_back(Less(FieldOf(31, 1), FieldOf(41, 1)));
+    }
+    JoinNode second{
+        .kind = v == Variation::kNullAwareSecond ? JoinKind::kNullAwareAnti : JoinKind::kSemi,
+        .left = Node(std::move(first)),
+        .right = v == Variation::kBareSecond ? witness : Node(std::move(wrapper)),
+        .keys = {{.left = FieldOf(1, 1), .right = FieldOf(31, 1)}},
+        .build = v == Variation::kNullAwareSecond ? kRight : kLeft};
+    if (v == Variation::kConstantProjection) {
+      const ColumnId constant_id{61};
+      second.right = Node(
+          ProjectNode{.input = second.right,
+                      .columns = {{.index = -1, .id = kNoColumnId, .type = LogicalType::kInteger}},
+                      .constants = {Constant{.type = LogicalType::kInteger, .value = Int128{1}}},
+                      .ids = {constant_id}});
+      second.keys.front().right.id = constant_id;
+    }
+    const auto plan = Optimized(PlanOver(Node(std::move(second))));
+    const auto* result = testing::FirstJoin(plan);
+    ASSERT_NE(result, nullptr);
+    EXPECT_EQ(std::holds_alternative<ScanNode>(*result->right),
+              v == Variation::kBuildRight || v == Variation::kBareSecond)
+        << Explain(plan);
+  }
+}
+
 TEST(OptimizerTest, PlacesScalarEqualityOnTheFirstBuild) {
   enum class InterveningJoin : std::uint8_t { kIndependent, kDependsOnDimension, kHasResidual };
   const auto fact_key = FieldOf(1, 0);
@@ -2092,26 +2395,48 @@ TEST(OptimizerTest, ReconsidersFilteredGroupsForAParallelJoinProbe) {
     int64_t ratio = 100;
     std::string_view restriction = " WHERE bucket=2";
     bool wide_sum = false;
+    int64_t fact_min = 0;
+    bool known_fact_range = true;
+    bool all_null_facts = false;
+    bool all_null_labels = false;
+    bool compact_labels = false;
+    bool variable_width_group = false;
+    bool date_key = false;
   };
   const auto run = [&](Scenario sample, bool expect_flip) {
     SCOPED_TRACE(std::format("parts={} complete={} max={} threads={} ratio={} filtered={} wide={}",
                              sample.multipart, sample.complete, sample.fact_max, sample.threads,
                              sample.ratio, sample.restriction, sample.wide_sum));
+    SCOPED_TRACE(std::format(
+        "min={} known={} null_facts={} null_labels={} compact={} variable={} date={}",
+        sample.fact_min, sample.known_fact_range, sample.all_null_facts, sample.all_null_labels,
+        sample.compact_labels, sample.variable_width_group, sample.date_key));
     Catalog catalog;
+    const auto key_type = sample.date_key ? arrow::date32() : arrow::int32();
+    const auto numeric_value_type = sample.wide_sum ? arrow::decimal128(26, 2) : arrow::float64();
+    const auto value_type = sample.variable_width_group ? arrow::binary() : numeric_value_type;
     auto readings = std::make_shared<testing::FakeTable>(
-        arrow::schema(
-            {arrow::field("k", arrow::int32()), arrow::field("bucket", arrow::int32()),
-             arrow::field("v", sample.wide_sum ? arrow::decimal128(26, 2) : arrow::float64())}),
+        arrow::schema({arrow::field("k", key_type), arrow::field("bucket", arrow::int32()),
+                       arrow::field("v", value_type)}),
         kReadings);
-    readings->WithStats(0, 0,
-                        {.min = 0, .max = sample.fact_max, .null_count = 1, .rows = kReadings});
+    if (sample.all_null_facts) {
+      readings->WithStats(0, 0, {.null_count = kReadings, .rows = kReadings});
+    } else if (sample.known_fact_range) {
+      readings->WithStats(
+          0, 0,
+          {.min = sample.fact_min, .max = sample.fact_max, .null_count = 1, .rows = kReadings});
+    }
     readings->WithStats(0, 1, {.min = 0, .max = 6, .rows = kReadings});
     auto labels = std::make_shared<testing::FakeTable>(
-        arrow::schema({arrow::field("k", arrow::int32()), arrow::field("a", arrow::binary()),
+        arrow::schema({arrow::field("k", key_type), arrow::field("a", arrow::binary()),
                        arrow::field("b", arrow::binary()), arrow::field("c", arrow::binary()),
                        arrow::field("d", arrow::binary())}),
         kLabels);
-    if (sample.multipart) {
+    if (sample.all_null_labels) {
+      labels->WithParts({kPart, kPart})
+          .WithStats(0, 0, {.null_count = kPart, .rows = kPart})
+          .WithStats(1, 0, {.null_count = kPart, .rows = kPart});
+    } else if (sample.multipart) {
       labels->WithParts({kPart, kPart})
           .WithStats(0, 0, {.min = 0, .max = kPart - 1, .rows = kPart});
       if (sample.complete) {
@@ -2122,10 +2447,12 @@ TEST(OptimizerTest, ReconsidersFilteredGroupsForAParallelJoinProbe) {
     }
     ASSERT_TRUE(catalog.Register("readings", readings).ok());
     ASSERT_TRUE(catalog.Register("labels", labels).ok());
-    const std::string sql =
-        "SELECT a,b,c,d,bucket,n FROM (SELECT a,b,c,d,bucket,SUM(v) AS n "
+    const std::string_view labels_used = sample.compact_labels ? "a,b,c" : "a,b,c,d";
+    const auto sql = std::format(
+        "SELECT {0},bucket,n FROM (SELECT {0},bucket,{1}(v) AS n "
         "FROM readings JOIN labels ON readings.k=labels.k "
-        "GROUP BY a,b,c,d,bucket) g";
+        "GROUP BY {0},bucket) g",
+        labels_used, sample.variable_width_group ? "MAX" : "SUM");
     const auto bound = BindSql(sql + std::string(sample.restriction), catalog);
     ASSERT_TRUE(bound.ok()) << bound.status();
     const BindOptions options{.build_side_ratio = sample.ratio,
@@ -2157,6 +2484,13 @@ TEST(OptimizerTest, ReconsidersFilteredGroupsForAParallelJoinProbe) {
   run({.multipart = false}, false);
   run({.complete = false}, false);    // missing bounds in one scan part
   run({.fact_max = kLabels}, false);  // the old scan build can prune a grouped key
+  run({.fact_min = -1}, false);
+  run({.known_fact_range = false}, false);
+  run({.all_null_facts = true}, false);
+  run({.all_null_labels = true}, false);
+  run({.compact_labels = true}, false);
+  run({.variable_width_group = true}, false);
+  run({.date_key = true}, true);
   run({.ratio = 200}, false);
   run({.restriction = ""}, false);                 // another grouping key still varies
   run({.restriction = " WHERE bucket>2"}, false);  // multiple buckets can survive for each join key

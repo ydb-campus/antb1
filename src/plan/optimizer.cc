@@ -1,6 +1,7 @@
 #include "antb1/plan/optimizer.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <format>
@@ -70,6 +71,153 @@ bool IsOrdinaryEquijoin(const JoinNode& join) {
   return !join.keys.empty() && join.residual.empty() &&
          !join.verify_dimension_business_field.has_value() &&
          std::ranges::none_of(join.keys, &JoinKey::null_equal);
+}
+
+// Follow a membership key through projections that only read columns. Positions are resolved
+// after the optimizer finishes, so the proof is expressed in column IDs.
+const LogicalNode* MembershipKeyInput(const LogicalNode* node, ColumnId& id) {
+  while (const auto* project = std::get_if<ProjectNode>(node)) {
+    const auto at = std::ranges::find(project->ids, id);
+    if (id == kNoColumnId || at == project->ids.end() || !project->constants.empty()) {
+      return nullptr;
+    }
+    const auto slot = static_cast<std::size_t>(at - project->ids.begin());
+    if (slot >= project->columns.size()) {
+      return nullptr;
+    }
+    id = project->columns[slot].id;
+    node = project->input.get();
+  }
+  return id == kNoColumnId ? nullptr : node;
+}
+
+std::optional<int> ScanField(const ScanNode& scan, ColumnId id) {
+  const auto at = std::ranges::find(scan.ids, id);
+  if (id == kNoColumnId || at == scan.ids.end()) {
+    return std::nullopt;
+  }
+  const auto slot = static_cast<std::size_t>(at - scan.ids.begin());
+  return slot < scan.fields.size() ? std::optional(scan.fields[slot]) : std::nullopt;
+}
+
+// A self-join field must be identified on both sides, with a distinct ID for each scan.
+std::optional<int> MatchingScanField(const ScanNode& left, ColumnId left_id, const ScanNode& right,
+                                     ColumnId right_id) {
+  const auto field = ScanField(left, left_id);
+  if (!field || field != ScanField(right, right_id) || ScanField(right, left_id) ||
+      ScanField(left, right_id)) {
+    return std::nullopt;
+  }
+  return field;
+}
+
+struct SelfJoinMembership {
+  const Table* table;
+  int key;
+  int compared;
+
+  bool operator==(const SelfJoinMembership&) const = default;
+};
+
+// Either copy of the equality key witnesses membership. For a self-join, the table, key field
+// and unequal field identify the same key set even when the two scans have different aliases.
+std::optional<SelfJoinMembership> UnequalSelfJoin(const LogicalNode* node, ColumnId id) {
+  const auto* join = std::get_if<JoinNode>(MembershipKeyInput(node, id));
+  if (join == nullptr || join->kind != JoinKind::kInner || join->keys.size() != 1 ||
+      join->residual.size() != 1 || join->residual.front() == nullptr ||
+      join->verify_dimension_business_field.has_value()) {
+    return std::nullopt;
+  }
+  const auto& key = join->keys.front();
+  if (key.null_equal || key.left.type != key.right.type ||
+      (id != key.left.id && id != key.right.id)) {
+    return std::nullopt;
+  }
+  const auto* left = std::get_if<ScanNode>(join->left.get());
+  const auto* right = std::get_if<ScanNode>(join->right.get());
+  if (left == nullptr || right == nullptr || left->table == nullptr ||
+      left->table != right->table) {
+    return std::nullopt;
+  }
+  const auto field = MatchingScanField(*left, key.left.id, *right, key.right.id);
+  if (!field) {
+    return std::nullopt;
+  }
+  const auto* expr = std::get_if<PredicateExpr>(&join->residual.front()->node);
+  if (expr == nullptr || expr->predicate.kind != Predicate::Kind::kCompareColumns ||
+      expr->predicate.op != CompareOp::kNe || expr->operands.size() != 2) {
+    return std::nullopt;
+  }
+  const auto read = [&](const std::optional<BoundColumn>& operand, int index) -> const ColumnExpr* {
+    const auto& value = expr->operands[static_cast<std::size_t>(index)];
+    if (!operand || operand->index != index || value == nullptr || value->type != operand->type) {
+      return nullptr;
+    }
+    return std::get_if<ColumnExpr>(&value->node);
+  };
+  const auto* a = read(expr->predicate.column, 0);
+  const auto* b = read(expr->predicate.other, 1);
+  if (a == nullptr || b == nullptr || !CanSkipPredicate(expr->predicate)) {
+    return std::nullopt;
+  }
+  if (!ScanField(*left, a->id)) {
+    std::swap(a, b);
+  }
+  const auto compared = MatchingScanField(*left, a->id, *right, b->id);
+  if (!compared) {
+    return std::nullopt;
+  }
+  return SelfJoinMembership{.table = left->table.get(), .key = *field, .compared = *compared};
+}
+
+// Semi(Semi(outer, S), R INNER JOIN S) is Semi(Semi(outer, S), R) when all three
+// equalities use the same key. Keep the build order: R is read only after the first semi
+// leaves survivors, and the discarded self-join has already been evaluated for that key.
+LogicalNodePtr RemoveRepeatedSelfJoinMembership(const LogicalNodePtr& node) {
+  auto current = MapInputs(node, RemoveRepeatedSelfJoinMembership);
+  const auto* second = std::get_if<JoinNode>(current.get());
+  const auto left_semi = [](const JoinNode* join) {
+    return join != nullptr && join->kind == JoinKind::kSemi && join->build == BuildSide::kLeft &&
+           join->keys.size() == 1 && IsOrdinaryEquijoin(*join);
+  };
+  if (!left_semi(second)) {
+    return current;
+  }
+  const auto* first = std::get_if<JoinNode>(second->left.get());
+  const auto& second_key = second->keys.front();
+  if (!left_semi(first) || second_key.left.id == kNoColumnId ||
+      first->keys.front().left.id != second_key.left.id) {
+    return current;
+  }
+  ColumnId id = second_key.right.id;
+  const auto* inner = std::get_if<JoinNode>(MembershipKeyInput(second->right.get(), id));
+  if (inner == nullptr || inner->kind != JoinKind::kInner || inner->keys.size() != 1 ||
+      !IsOrdinaryEquijoin(*inner)) {
+    return current;
+  }
+  const bool build_left = inner->build == BuildSide::kLeft;
+  const auto& build_input = build_left ? inner->left : inner->right;
+  const auto& probe_input = build_left ? inner->right : inner->left;
+  const auto& equal = inner->keys.front();
+  const auto& build_key = build_left ? equal.left : equal.right;
+  const auto& probe_key = build_left ? equal.right : equal.left;
+  const auto* scan = std::get_if<ScanNode>(build_input.get());
+  const std::array equalities{&first->keys.front(), &second_key, &equal};
+  if (id != build_key.id || scan == nullptr || scan->table == nullptr || !ScanField(*scan, id) ||
+      !std::ranges::all_of(equalities, [&](const JoinKey* equality) {
+        return equality->left.type == second_key.left.type &&
+               equality->right.type == second_key.left.type;
+      })) {
+    return current;
+  }
+  const auto known = UnequalSelfJoin(first->right.get(), first->keys.front().right.id);
+  if (!known || known != UnequalSelfJoin(probe_input.get(), probe_key.id)) {
+    return current;
+  }
+  JoinNode out = *second;
+  out.right = build_input;
+  out.keys.front().right = build_key;
+  return Make(std::move(out));
 }
 
 // A different build or probe order can skip work on rows that used to be evaluated. Only move
@@ -2173,6 +2321,7 @@ arrow::Result<LogicalPlan> Optimize(const LogicalPlan& plan, const BindOptions& 
     candidate = PreferGroupedBuild(root, filters, options.build_side_ratio);
   }
   candidate = RewriteAggregateWindow(candidate);
+  candidate = RemoveRepeatedSelfJoinMembership(candidate);
   // Price the anti alternative after restrictions on the dimension reach its scan. Keep the
   // original build order available for the memory retry.
   candidate = ReassociatePreservedJoins(candidate, JoinKind::kAnti, join_estimates);

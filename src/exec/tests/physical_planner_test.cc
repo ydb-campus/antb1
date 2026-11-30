@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <format>
 #include <memory>
 #include <optional>
 #include <string>
@@ -30,6 +31,7 @@
 namespace antb1::exec {
 namespace {
 
+using plan::ColumnId;
 using plan::LogicalType;
 using testing::BigInt;
 using testing::Column;
@@ -699,6 +701,136 @@ TEST_F(PhysicalPlannerTest, AnAntiJoinOnItsLeftInputOverNullKeysAndAnEmptyProbe)
   ASSERT_TRUE(rows.ok()) << rows.status().ToString();
   ASSERT_EQ(root.children().size(), 2U) << "the probe pipeline, then the build";
   EXPECT_EQ(root.children()[0]->rows(), 0) << "the probe never ran";
+}
+
+TEST_F(PhysicalPlannerTest, SemiJoinPrunesProbePartsThroughReorderedAndRenamedProjectKeys) {
+  const auto build = Node(plan::FilterNode{
+      .input = Node(
+          plan::ScanNode{.table = Table(), .table_name = "b", .fields = {0}, .ids = {ColumnId{1}}}),
+      .predicates = {{.kind = plan::Predicate::Kind::kCompare,
+                      .column = plan::BoundColumn{.index = 0, .id = ColumnId{1}, .name = "x"},
+                      .op = plan::CompareOp::kEq,
+                      .constant = BigInt(5)}}});
+  for (const auto& source : {plan::BoundColumn{.index = 0, .id = ColumnId{2}, .name = "x"},
+                             plan::BoundColumn{.index = 0, .id = ColumnId{3}, .name = "y"}}) {
+    const auto table = Table(/*split=*/true);
+    const auto scan = Node(plan::ScanNode{
+        .table = table, .table_name = "p", .fields = {0, 1}, .ids = {ColumnId{2}, ColumnId{3}}});
+    const auto reorder =
+        Node(plan::ProjectNode{.input = scan,
+                               .columns = {{.index = 1, .id = ColumnId{3}, .name = "y"}, source},
+                               .ids = {ColumnId{4}, ColumnId{5}}});
+    const auto rename =
+        Node(plan::ProjectNode{.input = reorder,
+                               .columns = {{.index = 1, .id = ColumnId{5}, .name = "k"}},
+                               .ids = {ColumnId{6}}});
+    const auto semi =
+        Node(plan::JoinNode{.kind = plan::JoinKind::kSemi,
+                            .left = build,
+                            .right = rename,
+                            .keys = {{.left = {.index = 0, .id = ColumnId{1}, .name = "x"},
+                                      .right = {.index = 0, .id = ColumnId{6}, .name = "k"}}},
+                            .build = plan::BuildSide::kLeft});
+    const auto rows = Run(PlanOf(semi));
+    ASSERT_NE(rows, nullptr);
+    EXPECT_EQ(testing::SingleInt64(*rows), 5);
+    // A hand-built plan can have a stale source ID. The physical projection still reads slot 0.
+    EXPECT_EQ(table->scanned_parts(), source.id == ColumnId{2} ? (std::vector<int64_t>{1})
+                                                               : (std::vector<int64_t>{0, 1, 2}));
+  }
+}
+
+TEST_F(PhysicalPlannerTest, RemappedSemiJoinOffersRowFilterWhenInnerJoinOnlyOffersPartPruning) {
+  const auto schema = arrow::schema({arrow::field("k", arrow::int64())});
+  const auto make_table = [&](const std::vector<std::optional<int64_t>>& keys) {
+    auto batch =
+        arrow::RecordBatch::Make(schema, static_cast<int64_t>(keys.size()), {Int64s(keys)});
+    auto table = std::make_shared<MemoryTable>(schema, arrow::RecordBatchVector{batch}, true);
+    table->set_stats(false);
+    return table;
+  };
+  constexpr int64_t kDenseKeys = 128;
+  std::vector<std::optional<int64_t>> keys;
+  keys.reserve(static_cast<std::size_t>(kDenseKeys + 2));
+  for (int64_t k = 0; k < kDenseKeys; ++k) {
+    keys.emplace_back(k);
+  }
+  keys.emplace_back(1005);
+  keys.emplace_back(40'000);
+  const auto scan = [&](const std::shared_ptr<MemoryTable>& table, plan::ColumnId id) {
+    return Node(plan::ScanNode{.table = table, .table_name = "t", .fields = {0}, .ids = {id}});
+  };
+  const auto key = [](plan::ColumnId id) { return plan::BoundColumn{.id = id, .name = "k"}; };
+  struct Case {
+    plan::BuildSide build;
+    bool project_build_key = false;
+    bool stale_probe_id = false;
+    bool narrowing_cast = false;
+  };
+  using enum plan::BuildSide;
+  for (const Case& c : {Case{.build = kRight}, Case{.build = kLeft, .project_build_key = true},
+                        Case{.build = kRight, .project_build_key = true},
+                        Case{.build = kLeft, .project_build_key = true, .stale_probe_id = true},
+                        Case{.build = kLeft, .project_build_key = true, .narrowing_cast = true}}) {
+    SCOPED_TRACE(
+        std::format("left_build={} project_build_key={} stale_probe_id={} narrowing_cast={}",
+                    c.build == kLeft, c.project_build_key, c.stale_probe_id, c.narrowing_cast));
+    const bool build_left = c.build == kLeft;
+    const auto probe = make_table(keys);
+    const auto type = c.narrowing_cast ? LogicalType::kSmallInt : LogicalType::kBigInt;
+    const auto operand = [&](int index) -> plan::ExprPtr {
+      auto column = std::make_shared<const plan::Expr>(
+          plan::Expr{.node = plan::ColumnExpr{.index = index}, .type = LogicalType::kBigInt});
+      if (c.narrowing_cast) {
+        return std::make_shared<const plan::Expr>(
+            plan::Expr{.node = plan::CastExpr{.operand = std::move(column)}, .type = type});
+      }
+      return column;
+    };
+    const auto compare = std::make_shared<const plan::Expr>(plan::Expr{
+        .node = plan::PredicateExpr{.predicate = {.kind = plan::Predicate::Kind::kCompareColumns,
+                                                  .column = Column(0, "a", type),
+                                                  .other = Column(1, "b", type)},
+                                    .operands = {operand(0), operand(1)}},
+        .type = LogicalType::kBoolean});
+    const auto build_input = scan(make_table(keys), ColumnId{1});
+    const auto probe_input = scan(probe, ColumnId{2});
+    const auto build_key = key(ColumnId{1});
+    const auto probe_key = key(c.stale_probe_id ? ColumnId{9} : ColumnId{2});
+    const auto inner = Node(plan::JoinNode{.kind = plan::JoinKind::kInner,
+                                           .left = build_left ? build_input : probe_input,
+                                           .right = build_left ? probe_input : build_input,
+                                           .keys = {{.left = build_left ? build_key : probe_key,
+                                                     .right = build_left ? probe_key : build_key}},
+                                           .residual = {compare},
+                                           .build = c.build});
+    auto projected = key(c.project_build_key ? ColumnId{1} : ColumnId{2});
+    projected.index = (c.project_build_key == build_left) ? 0 : 1;
+    const auto project =
+        Node(plan::ProjectNode{.input = inner, .columns = {projected}, .ids = {ColumnId{3}}});
+    const auto semi =
+        Node(plan::JoinNode{.kind = plan::JoinKind::kSemi,
+                            .left = scan(make_table({5, 1005}), ColumnId{4}),
+                            .right = project,
+                            .keys = {{.left = key(ColumnId{4}), .right = key(ColumnId{3})}},
+                            .build = plan::BuildSide::kLeft});
+    auto op = BuildPhysicalPlan(PlanOf(semi));
+    ASSERT_TRUE(op.ok()) << op.status().ToString();
+    ExecContext ctx{.pool = arrow::default_memory_pool(), .batch_size = 64};
+    const auto rows = Drain(**op, ctx);
+    if (c.narrowing_cast) {
+      // The rejected order still reaches the inner join's residual and raises an error.
+      ASSERT_FALSE(rows.ok());
+      EXPECT_NE(rows.status().message().find("40000"), std::string::npos) << rows.status();
+      EXPECT_EQ(probe->filtered_scans(), 0);
+    } else {
+      ASSERT_TRUE(rows.ok()) << rows.status();
+      auto result = Int64Column(**rows, 0);
+      std::ranges::sort(result);
+      EXPECT_EQ(result, (std::vector<std::optional<int64_t>>{5, 1005}));
+      EXPECT_EQ(probe->filtered_scans(), c.stale_probe_id ? 0 : 1);
+    }
+  }
 }
 
 TEST_F(PhysicalPlannerTest, JoinsBuildingOnTheirLeftInputKeepTheSameRows) {
