@@ -112,6 +112,40 @@ class DeferredDimensionJoinPlanTest : public ::testing::Test {
   LogicalPlan plan_;
 };
 
+TEST_F(DeferredDimensionJoinPlanTest, PartialTopNRequiresABoundedOrderedResult) {
+  const auto sensors = catalog_.Find("sensors");
+  const auto large_sensors = std::make_shared<testing::FakeTable>(sensors->schema(), 50'000'000);
+  const auto enlarge_dimension = [&](auto& self, const LogicalNodePtr& node) -> LogicalNodePtr {
+    if (const auto* scan = std::get_if<ScanNode>(node.get());
+        scan != nullptr && scan->table == sensors) {
+      auto enlarged = *scan;
+      enlarged.table = large_sensors;
+      return std::make_shared<LogicalNode>(std::move(enlarged));
+    }
+    auto inputs = InputsOf(*node);
+    for (auto& input : inputs) {
+      input = self(self, input);
+    }
+    return WithInputs(*node, std::move(inputs));
+  };
+  const auto plan_with_limit = [&](int64_t count, bool large) {
+    auto project = std::get<ProjectNode>(*plan_.root);
+    auto sort = std::get<SortNode>(*project.input);
+    sort.keys.resize(1);
+    if (large) {
+      sort.input = enlarge_dimension(enlarge_dimension, sort.input);
+    }
+    project.input = std::make_shared<LogicalNode>(
+        LimitNode{.input = std::make_shared<LogicalNode>(std::move(sort)), .limit = count});
+    return LogicalPlan{.root = std::make_shared<LogicalNode>(std::move(project)),
+                       .output = plan_.output};
+  };
+  constexpr int64_t kLastExpandableLimit = std::numeric_limits<int64_t>::max() - 1;
+  EXPECT_TRUE(FindDeferredDimensionJoin(plan_with_limit(1, true)));
+  EXPECT_TRUE(FindDeferredDimensionJoin(plan_with_limit(kLastExpandableLimit, false)));
+  EXPECT_FALSE(FindDeferredDimensionJoin(plan_with_limit(kLastExpandableLimit, true)));
+}
+
 TEST_F(DeferredDimensionJoinPlanTest, SingletonMinAndMaxPreserveExactValues) {
   for (const std::string_view aggregate : {"MIN(f.sample)", "MAX(f.sample)"}) {
     SCOPED_TRACE(aggregate);

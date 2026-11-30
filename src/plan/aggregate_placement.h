@@ -61,6 +61,7 @@ struct AggregatePlacement {
   // So "the aggregate over the empty set" is the right rule for every call but COUNT(*), which is
   // over one row and not none.
   bool needs_identity = false;
+  bool filtered_lookup = false;  // the cost gate used a fixed key from a filtered lookup
 
   // What the gate of ADR 0032 makes of this placement: `worth` only when every condition it can
   // decide holds. The estimates are the ones a plan node can reach, so an unknown is a refusal --
@@ -189,6 +190,7 @@ std::vector<AggregatePlacement> AggregatePlacements(const LogicalPlan& plan);
 //     is the one kind whose rewrite changes the node's output arity, and no query of the 22 has an
 //     AVG in a position the gate admits.
 LogicalNodePtr ExchangeAggregates(const LogicalNodePtr& root, ColumnId& last_id,
-                                  const std::set<const LogicalNode*>& preserve = {});
+                                  const std::set<const LogicalNode*>& preserve = {},
+                                  bool filtered_lookups_only = false);
 
 }  // namespace antb1::plan

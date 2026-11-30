@@ -446,14 +446,25 @@ TEST_F(DeferredDimensionJoinTest, OuterDimensionJoinKeepsTheOriginalPlan) {
   EXPECT_NE(profile.name(), "DeferredDimensionJoin");
 }
 
-TEST_F(DeferredDimensionJoinTest, TopNWithPartialOrderingKeepsTheOriginalPlan) {
+TEST_F(DeferredDimensionJoinTest, PartialTopNOrderingVerifiesItsLimitBoundary) {
+  const auto query = [](std::string_view table) {
+    auto sql = Query(table);
+    sql.replace(sql.find("ORDER BY"), std::string::npos, "ORDER BY a.site LIMIT 1");
+    return sql;
+  };
   ASSERT_NO_FATAL_FAILURE(RegisterSensors(2, "a", "yard"));
-  auto query = Query("sensors");
-  query.replace(query.find("ORDER BY"), std::string::npos, "ORDER BY a.site LIMIT 1");
-  ProfileNode profile;
-  const auto actual = Execute(query, profile);
-  ASSERT_TRUE(actual.ok()) << actual.status();
-  EXPECT_NE(profile.name(), "DeferredDimensionJoin");
+  CheckQueries(query("sensors"), query("sensor_copy"), true, 1);
+
+  for (const char* name : {"tied_sensors", "tied_copy"}) {
+    ASSERT_TRUE(catalog_.Register(name, Sensors(2, "a", "lab")).ok());
+  }
+  const auto tied = [&](std::string_view first, std::string_view second) {
+    auto sql = query(second);
+    sql.replace(sql.find("JOIN sensors"), std::string_view("JOIN sensors").size(),
+                std::string("JOIN ") + std::string(first));
+    return sql;
+  };
+  CheckQueries(tied("tied_sensors", "tied_sensors"), tied("tied_sensors", "tied_copy"), false, 1);
 }
 
 TEST_F(DeferredDimensionJoinTest, RejectsOnlyErrorsFromMatchingDimensionKeys) {

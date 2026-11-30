@@ -2320,6 +2320,18 @@ arrow::Result<LogicalPlan> Optimize(const LogicalPlan& plan, const BindOptions& 
   if (candidate == root && reconsider_groups) {
     candidate = PreferGroupedBuild(root, filters, options.build_side_ratio);
   }
+  if (reconsider_groups) {
+    // A reader's equality can reach its lookup scan only after group-filter pushdown. Retry just
+    // the placements whose estimates now use that restriction.
+    const ColumnId last_filtered = MaxColumnId(*candidate);
+    PushdownState filtered_exchange;
+    candidate = PreserveSharedAggregates(
+        candidate, estimates, filtered_exchange, [&](const PushdownState& state) {
+          ColumnId last_partial = last_filtered;
+          return ExchangeAggregates(candidate, last_partial, state.preserve,
+                                    /*filtered_lookups_only=*/true);
+        });
+  }
   candidate = RewriteAggregateWindow(candidate);
   candidate = RemoveRepeatedSelfJoinMembership(candidate);
   // Price the anti alternative after restrictions on the dimension reach its scan. Keep the

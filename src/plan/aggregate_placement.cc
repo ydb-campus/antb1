@@ -16,9 +16,13 @@
 #include <vector>
 
 #include "antb1/common/int128.h"
+#include "antb1/common/narrow.h"
 #include "antb1/plan/logical_plan.h"
+#include "antb1/plan/optimizer.h"
 
+#include "compute_safety.h"
 #include "join_order.h"
+#include "predicate_domain.h"
 #include "strictness.h"
 
 namespace antb1::plan {
@@ -292,6 +296,111 @@ std::optional<int64_t> JoinRows(const JoinNode& join) {
   return PaddedJoinRows(join.kind, rows, *left, *right);
 }
 
+// The candidate partial can sit above a small filtered lookup, with one of its grouping
+// columns fixed by that lookup. Price the surviving lookup keys against the fact's key domain
+// when that domain is contained in a larger lookup range whose width equals its row count. This
+// is consistent with dense, unique keys, but does not prove uniqueness. For costing, assume
+// the selected lookup keys all fall within the fact range. Neither assumption proves legality.
+struct LookupSlice {
+  ColumnId fixed_key;
+  int64_t estimated_rows;
+};
+
+std::optional<LookupSlice> EstimateLookupSlice(const LogicalNode& input,
+                                               std::span<const ColumnId> group_keys) {
+  const auto* join = std::get_if<JoinNode>(&input);
+  if (join == nullptr || join->kind != JoinKind::kInner || join->keys.size() != 1 ||
+      !join->residual.empty() || join->keys.front().null_equal) {
+    return std::nullopt;
+  }
+  const auto& key = join->keys.front();
+  const auto field = [](const ScanNode* scan, ColumnId id) -> std::optional<int> {
+    if (scan == nullptr || scan->table == nullptr || id == kNoColumnId ||
+        scan->ids.size() != scan->fields.size()) {
+      return std::nullopt;
+    }
+    const auto it = std::ranges::find(scan->ids, id);
+    return it == scan->ids.end()
+               ? std::nullopt
+               : std::optional(scan->fields[Narrow<std::size_t>(it - scan->ids.begin())]);
+  };
+  for (const bool fact_left : {true, false}) {
+    const auto* fact = std::get_if<ScanNode>((fact_left ? join->left : join->right).get());
+    const auto* filter = std::get_if<FilterNode>((fact_left ? join->right : join->left).get());
+    if (fact == nullptr || filter == nullptr) {
+      continue;
+    }
+    const auto fixed = std::ranges::find_if(filter->predicates, IsIntegerOrDateEquality);
+    if (fixed == filter->predicates.end()) {
+      continue;
+    }
+    const Predicate& predicate = *fixed;
+    const auto& column = predicate.column;
+    if (!column || !std::ranges::contains(group_keys, column->id)) {
+      continue;
+    }
+    const ColumnId fixed_key = column->id;
+    // A broader IN pushed into the producer can sit beside the reader's exact equality.
+    if (!std::ranges::all_of(filter->predicates, [&](const Predicate& p) {
+          return &p == &predicate ||
+                 (p.kind == Predicate::Kind::kIn && p.column && p.column->id == fixed_key &&
+                  std::ranges::any_of(p.values, [&](const Constant& value) {
+                    return value.type == predicate.constant.type &&
+                           value.value == predicate.constant.value;
+                  }));
+        })) {
+      continue;
+    }
+    const auto* lookup = std::get_if<ScanNode>(filter->input.get());
+    const auto& fact_key = fact_left ? key.left : key.right;
+    const auto& lookup_key = fact_left ? key.right : key.left;
+    const auto fact_field = field(fact, fact_key.id);
+    const auto lookup_field = field(lookup, lookup_key.id);
+    const auto filter_field = field(lookup, fixed_key);
+    if (!fact_field || !lookup_field || !filter_field || fact_key.type != lookup_key.type ||
+        (!IsInteger(fact_key.type) && fact_key.type != LogicalType::kDate) ||
+        fact_key.type == LogicalType::kHugeInt) {
+      continue;
+    }
+    const auto lookup_rows = lookup->table->exact_row_count();
+    const auto fact_rows = fact->table->exact_row_count();
+    if (!lookup_rows || !fact_rows || *lookup_rows <= 0 || *lookup_rows >= *fact_rows) {
+      continue;
+    }
+    const auto lookup_range = ColumnRangeOf(*lookup->table, *lookup_field);
+    if (!lookup_range.exact || !lookup_range.min || !lookup_range.max ||
+        lookup_range.non_null != *lookup_rows ||
+        *lookup_range.min < std::numeric_limits<int64_t>::min() ||
+        *lookup_range.max > std::numeric_limits<int64_t>::max() ||
+        *lookup_range.max - *lookup_range.min + 1 != Int128{*lookup_rows}) {
+      continue;
+    }
+    const auto fact_range = ColumnRangeOf(*fact->table, *fact_field);
+    if (!fact_range.exact || !fact_range.min || !fact_range.max ||
+        *fact_range.min < *lookup_range.min || *fact_range.max > *lookup_range.max) {
+      continue;
+    }
+    const Int128 fact_span = *fact_range.max - *fact_range.min + 1;
+    if (fact_span >= Int128{*lookup_rows}) {
+      continue;
+    }
+    const auto filter_range = ColumnRangeOf(*lookup->table, *filter_field);
+    const auto domain = ColumnDomain(*lookup->table, *filter_field, filter_range);
+    if (!filter_range.exact || !domain) {
+      continue;
+    }
+    const int64_t selected = PredicateRows(*lookup_rows, predicate, filter_range, domain);
+    if (selected <= 0 || Int128{selected} >= fact_span) {
+      continue;
+    }
+    return LookupSlice{
+        .fixed_key = fixed_key,
+        .estimated_rows = Int128ToInt64(Int128{fact_range.non_null} * selected / fact_span)
+                              .value_or(kLargestRows)};
+  }
+  return std::nullopt;
+}
+
 // Whether the gate admits a placement: both of the two arguments for one, and nothing else. Asked
 // by the finder's choice of candidate and by the rewrite, which must not drift apart.
 bool Admitted(AggregatePlacement::Verdict verdict) {
@@ -466,6 +575,29 @@ std::optional<AggregatePlacement> PlacementAt(const LogicalNodePtr& node,
     out.rows_below = EstimateRows(*aggregated_side);
   }
   out.groups = DistinctValues(*aggregated_side, out.pre_grouping);
+  if (Judge(out) == AggregatePlacement::Verdict::kNoReduction && join.kind == JoinKind::kInner &&
+      out.rows_below && *out.rows_below > 0 && out.rows_now &&
+      std::ranges::all_of(aggregate->aggregates,
+                          [](const AggregateCall& call) {
+                            return !CanFailOnGroup(call) &&
+                                   (call.kind == AggKind::kCount || !call.arg ||
+                                    call.arg->type != LogicalType::kDouble);
+                          }) &&
+      std::ranges::none_of(aggregate->keys, [](const BoundColumn& key) {
+        return key.type == LogicalType::kDouble;
+      })) {
+    if (const auto slice = EstimateLookupSlice(*aggregated_side, out.pre_grouping);
+        slice && slice->estimated_rows > *out.rows_below) {
+      auto domains = EachDistinctValues(*aggregated_side, out.pre_grouping);
+      const auto at = std::ranges::find(out.pre_grouping, slice->fixed_key);
+      domains[Narrow<std::size_t>(at - out.pre_grouping.begin())] = 1;
+      out.rows_now = Int128ToInt64(Int128{*out.rows_now} * slice->estimated_rows / *out.rows_below)
+                         .value_or(kLargestRows);
+      out.rows_below = slice->estimated_rows;
+      out.filtered_lookup = true;
+      out.groups = GroupCountFromDomains(domains, out.rows_below);
+    }
+  }
   out.verdict = Judge(out);
   out.joins_down = below->joins;
   out.path = below->path;
@@ -699,6 +831,10 @@ std::optional<LogicalNodePtr> Exchange(const AggregatePlacement& placement, Colu
       }
       std::vector<ColumnId> reads;
       for (const ExprPtr& expr : compute->exprs) {
+        // The filtered lookup estimate cannot prove that later joins match every row.
+        if (placement.filtered_lookup && !CanEvaluateOnUnmatchedRow(*expr, aggregated_side)) {
+          return std::nullopt;
+        }
         CollectColumnIds(*expr, reads);
       }
       if (std::ranges::any_of(
@@ -838,14 +974,15 @@ std::optional<LogicalNodePtr> Exchange(const AggregatePlacement& placement, Colu
 }  // namespace
 
 LogicalNodePtr ExchangeAggregates(const LogicalNodePtr& root, ColumnId& last_id,
-                                  const std::set<const LogicalNode*>& preserve) {
+                                  const std::set<const LogicalNode*>& preserve,
+                                  bool filtered_lookups_only) {
   if (root == nullptr || preserve.contains(root.get())) {
     return root;
   }
   std::vector<LogicalNodePtr> inputs = InputsOf(*root);
   bool changed = false;
   for (LogicalNodePtr& input : inputs) {
-    LogicalNodePtr rewritten = ExchangeAggregates(input, last_id, preserve);
+    LogicalNodePtr rewritten = ExchangeAggregates(input, last_id, preserve, filtered_lookups_only);
     changed = changed || rewritten != input;
     input = std::move(rewritten);
   }
@@ -853,6 +990,9 @@ LogicalNodePtr ExchangeAggregates(const LogicalNodePtr& root, ColumnId& last_id,
   // Deepest first, falling back to a nearer one: the gate admitting a placement does not mean the
   // rewrite can build it, and the nearer candidate may be both.
   for (const AggregatePlacement& placement : AdmittedPlacements(here)) {
+    if (filtered_lookups_only && !placement.filtered_lookup) {
+      continue;
+    }
     if (std::optional<LogicalNodePtr> exchanged = Exchange(placement, last_id);
         exchanged.has_value()) {
       return *exchanged;

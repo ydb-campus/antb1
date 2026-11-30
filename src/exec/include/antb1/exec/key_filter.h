@@ -5,6 +5,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include <arrow/result.h>
@@ -141,6 +142,12 @@ class KeyFilter {
   // every part -- so the interval is only consulted when the values are not there.
   [[nodiscard]] bool MayHoldAKeyIn(const Int128& min, const Int128& max) const;
 
+  // Every integer in the closed interval is a published key. NULL-equal builds holding NULL
+  // do not publish a range.
+  [[nodiscard]] std::optional<std::pair<int64_t, int64_t>> dense_range() const {
+    return dense_range_;
+  }
+
   // Whether any part can be ruled out at all: whether PublishKeys was called with anything.
   [[nodiscard]] bool prunes_parts() const { return key_range_.has_value(); }
   [[nodiscard]] bool has_exact_keys() const { return !key_values_.empty(); }
@@ -198,6 +205,7 @@ class KeyFilter {
   // The published key values, sorted; empty when there were too many to publish or no room for
   // them, and then the interval is all a part is tested against.
   std::vector<Int128> key_values_;
+  std::optional<std::pair<int64_t, int64_t>> dense_range_;
 };
 
 }  // namespace antb1::exec

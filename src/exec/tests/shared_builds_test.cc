@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <format>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -380,6 +381,201 @@ TEST_F(SharedBuildsTest, OneScanKeepsEachPartitionSumNullsAndJoinMultiplicity) {
   EXPECT_EQ(y.Value(1), 4.);
   EXPECT_TRUE(x.IsNull(2));
   EXPECT_TRUE(y.IsNull(2));
+}
+
+TEST_F(SharedBuildsTest, SharesExactPartitionsAndChecksTheTopNBoundary) {
+  plan::Catalog catalog;
+  const auto events_schema =
+      arrow::schema({arrow::field("account", arrow::int64()), arrow::field("day", arrow::int64()),
+                     arrow::field("amount", plan::ToArrow(plan::LogicalType::Decimal(8, 0)))});
+  const auto events_batch = arrow::RecordBatch::Make(
+      events_schema, 10,
+      {testing::Int64s({1, 2, 2, 3, 1, 2, 1, 3, 2, 3}),
+       testing::Int64s({1, 5, 1, 2, 3, 4, std::nullopt, 4, 1, 2}),
+       testing::Decimals(8, 0, {"1", "9", "2", "2", "4", "5", "9", std::nullopt, "2", "2"})});
+  auto events =
+      std::make_shared<MemoryTable>(events_schema, arrow::RecordBatchVector{events_batch}, true);
+  ASSERT_TRUE(catalog.Register("events", events).ok());
+  const auto int_days = testing::Int32s({1, 5, 1, 2, 3, 4, std::nullopt, 4, 1, 2});
+  const auto int_events_schema = events_schema->SetField(1, arrow::field("day", arrow::int32()));
+  ASSERT_TRUE(int_events_schema.ok()) << int_events_schema.status();
+  auto int_events = std::make_shared<MemoryTable>(
+      *int_events_schema,
+      arrow::RecordBatchVector{
+          arrow::RecordBatch::Make(*int_events_schema, events_batch->num_rows(),
+                                   {events_batch->column(0), int_days, events_batch->column(2)})},
+      true);
+  ASSERT_TRUE(catalog.Register("int_events", int_events).ok());
+  const auto bands_schema =
+      arrow::schema({arrow::field("day", arrow::int64()), arrow::field("period", arrow::int64())});
+  for (const bool duplicate : {false, true}) {
+    std::vector<std::optional<int64_t>> days{1, 2, 3, 4};
+    std::vector<std::optional<int64_t>> periods{5, 5, 7, 7};
+    if (duplicate) {
+      days.emplace_back(1);
+      periods.emplace_back(5);
+    }
+    const auto bands = arrow::RecordBatch::Make(bands_schema, Narrow<int64_t>(days.size()),
+                                                {testing::Int64s(days), testing::Int64s(periods)});
+    ASSERT_TRUE(catalog
+                    .Register(duplicate ? "bands_duplicate" : "bands",
+                              std::make_shared<MemoryTable>(bands_schema,
+                                                            arrow::RecordBatchVector{bands}, true))
+                    .ok());
+  }
+  const auto int_bands_schema = bands_schema->SetField(0, arrow::field("day", arrow::int32()));
+  ASSERT_TRUE(int_bands_schema.ok()) << int_bands_schema.status();
+  const auto int_bands = arrow::RecordBatch::Make(
+      *int_bands_schema, 4, {testing::Int32s({1, 2, 3, 4}), testing::Int64s({5, 5, 7, 7})});
+  ASSERT_TRUE(
+      catalog
+          .Register("int_bands", std::make_shared<MemoryTable>(
+                                     *int_bands_schema, arrow::RecordBatchVector{int_bands}, true))
+          .ok());
+  const auto branch = [](std::string_view events_table, std::string_view lookup,
+                         std::string_view value, int period) {
+    return std::format(
+        "SELECT e.account AS k, b.period AS p, SUM({}) AS total, COUNT(e.amount) AS n "
+        "FROM {} e JOIN {} b ON e.day=b.day WHERE b.period IN (5,7) AND b.period={} "
+        "GROUP BY e.account,b.period",
+        value, events_table, lookup, period);
+  };
+  const auto query = [&](std::string_view lookup, std::string_view order, std::string_view value,
+                         bool large, int64_t limit = 2) -> arrow::Result<plan::LogicalPlan> {
+    const bool int_key = lookup == "int_bands";
+    const std::string_view events_table = int_key ? "int_events" : "events";
+    (int_key ? int_events : events)->set_claimed_rows(large ? 20'000'000 : 10);
+    const auto parsed =
+        sql::Parse(std::format("SELECT a.k, a.total, b.total, a.n, b.n FROM ({}) a JOIN ({}) b ON "
+                               "a.k=b.k ORDER BY {} LIMIT {}",
+                               branch(events_table, lookup, value, 5),
+                               branch(events_table, lookup, value, 7), order, limit));
+    if (!parsed) {
+      return arrow::Status::Invalid("parse failed");
+    }
+    ARROW_ASSIGN_OR_RAISE(auto bound, plan::Bind(*parsed, catalog, {}));
+    return plan::Optimize(bound);
+  };
+  struct Case {
+    std::string_view lookup;
+    std::string_view order;
+    bool fuses;
+    std::string_view value = "e.amount";
+  };
+  for (const auto& c :
+       {Case{.lookup = "bands", .order = "a.k", .fuses = true},
+        Case{.lookup = "bands", .order = "a.n", .fuses = true},
+        Case{.lookup = "int_bands", .order = "a.k", .fuses = true},
+        Case{.lookup = "bands_duplicate", .order = "a.k", .fuses = false},
+        Case{.lookup = "bands", .order = "a.k", .fuses = false, .value = "b.day"}}) {
+    SCOPED_TRACE(c.lookup);
+    SCOPED_TRACE(c.order);
+    SCOPED_TRACE(c.value);
+    auto original = query(c.lookup, c.order, c.value, /*large=*/false);
+    ASSERT_TRUE(original.ok()) << original.status();
+    ProfileNode original_profile;
+    MemoryBudget original_budget(std::nullopt);
+    auto expected = RunPeriods(*original, original_profile, original_budget, /*batch_size=*/2);
+    ASSERT_TRUE(expected.ok()) << expected.status();
+    auto shared = query(c.lookup, c.order, c.value, /*large=*/true);
+    ASSERT_TRUE(shared.ok()) << shared.status();
+    ProfileNode shared_profile;
+    MemoryBudget shared_budget(std::nullopt);
+    auto actual = RunPeriods(*shared, shared_profile, shared_budget, /*batch_size=*/2);
+    ASSERT_TRUE(actual.ok()) << actual.status();
+    EXPECT_EQ((*actual)->num_rows(), 2);
+    EXPECT_TRUE((*actual)->Equals(**expected));
+    const auto* producer = FindSharedProducer(shared_profile);
+    ASSERT_NE(producer, nullptr);
+    EXPECT_EQ(MetricSum(*producer, "grouped_lookup_rows"), c.fuses ? 8 : 0);
+    EXPECT_EQ(MetricSum(*producer, "one_pass_lookup_rows"),
+              c.fuses && c.lookup != "int_bands" ? 8 : 0);
+    if (c.order == "a.k") {
+      EXPECT_EQ(MetricSum(shared_profile, "shared_rows"), 6);
+      EXPECT_EQ(MetricSum(shared_profile, "shared_fallbacks"), 0);
+    } else {
+      EXPECT_EQ(MetricSum(shared_profile, "shared_fallbacks"), 1);
+    }
+  }
+  // The widened guard may decline when the additional row brings the limit to INT64_MAX.
+  constexpr int64_t kLimit = std::numeric_limits<int64_t>::max() - 1;
+  const auto ordinary = query("bands", "a.k", "e.amount", /*large=*/false, kLimit);
+  ASSERT_TRUE(ordinary.ok()) << ordinary.status();
+  MemoryBudget budget(std::nullopt);
+  ProfileNode ordinary_profile;
+  const auto expected = RunPeriods(*ordinary, ordinary_profile, budget);
+  ASSERT_TRUE(expected.ok()) << expected.status();
+  const auto guarded = query("bands", "a.k", "e.amount", /*large=*/true, kLimit);
+  ASSERT_TRUE(guarded.ok()) << guarded.status();
+  ProfileNode guarded_profile;
+  const auto actual = RunPeriods(*guarded, guarded_profile, budget);
+  ASSERT_TRUE(actual.ok()) << actual.status();
+  EXPECT_TRUE((*actual)->Equals(**expected));
+  EXPECT_EQ(FindSharedProducer(guarded_profile), nullptr);
+}
+
+TEST_F(SharedBuildsTest, FusedLookupKeepsHighCardinalityGroups) {
+  constexpr int64_t kAccounts = 40'000;
+  const auto schema =
+      arrow::schema({arrow::field("account", arrow::int64()), arrow::field("day", arrow::int64())});
+  std::vector<std::optional<int64_t>> accounts;
+  std::vector<std::optional<int64_t>> days;
+  accounts.reserve(2 * kAccounts);
+  days.reserve(2 * kAccounts);
+  for (int64_t account = 1; account <= kAccounts; ++account) {
+    for (const int64_t day : {1, 2}) {
+      accounts.emplace_back(account);
+      days.emplace_back(day);
+    }
+  }
+  auto events = std::make_shared<MemoryTable>(
+      schema,
+      arrow::RecordBatchVector{arrow::RecordBatch::Make(
+          schema, 2 * kAccounts, {testing::Int64s(accounts), testing::Int64s(days)})},
+      true);
+  const auto lookup =
+      arrow::schema({arrow::field("day", arrow::int64()), arrow::field("period", arrow::int64())});
+  auto bands = std::make_shared<MemoryTable>(
+      lookup,
+      arrow::RecordBatchVector{
+          arrow::RecordBatch::Make(lookup, 2, {testing::Int64s({1, 2}), testing::Int64s({5, 7})})},
+      true);
+  plan::Catalog catalog;
+  ASSERT_TRUE(catalog.Register("events", events).ok());
+  ASSERT_TRUE(catalog.Register("bands", bands).ok());
+  const auto branch = [](int period) {
+    return std::format(
+        "SELECT e.account AS k, b.period AS p, COUNT(*) AS n "
+        "FROM events e JOIN bands b ON e.day=b.day WHERE b.period={} "
+        "GROUP BY e.account,b.period",
+        period);
+  };
+  const auto parsed = sql::Parse(
+      std::format("SELECT a.k,a.n,b.n FROM ({}) a JOIN ({}) b ON a.k=b.k ORDER BY a.k DESC LIMIT 2",
+                  branch(5), branch(7)));
+  ASSERT_TRUE(parsed);
+  const auto run = [&](int64_t rows, ProfileNode& profile,
+                       MemoryBudget& budget) -> arrow::Result<std::shared_ptr<arrow::Table>> {
+    events->set_claimed_rows(rows);
+    ARROW_ASSIGN_OR_RAISE(const auto bound, plan::Bind(*parsed, catalog, {}));
+    ARROW_ASSIGN_OR_RAISE(const auto optimized, plan::Optimize(bound));
+    return RunPeriods(optimized, profile, budget, /*batch_size=*/4096);
+  };
+  MemoryBudget budget(std::nullopt);
+  ProfileNode independent;
+  const auto expected = run(2 * kAccounts, independent, budget);
+  ASSERT_TRUE(expected.ok()) << expected.status();
+  ProfileNode shared;
+  const auto actual = run(20'000'000, shared, budget);
+  ASSERT_TRUE(actual.ok()) << actual.status();
+  ASSERT_TRUE((*actual)->Equals(**expected));
+  ASSERT_EQ((*actual)->num_rows(), 2);
+  const auto* producer = FindSharedProducer(shared);
+  ASSERT_NE(producer, nullptr);
+  EXPECT_EQ(MetricSum(*producer, "one_pass_lookup_rows"), 2 * kAccounts);
+  EXPECT_EQ(MetricSum(*producer, "single_local_parts"), 1);
+  EXPECT_EQ(MetricSum(shared, "shared_rows"), 2 * kAccounts);
+  EXPECT_EQ(MetricSum(shared, "shared_fallbacks"), 0);
 }
 
 TEST_F(SharedBuildsTest, EmptyJoinedPartitionsRetryWithTheOriginalScans) {
