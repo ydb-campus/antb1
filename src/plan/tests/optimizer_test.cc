@@ -1647,12 +1647,13 @@ TEST(OptimizerTest, MembershipEliminationPreservesJoinPreconditions) {
       first.right = event_scan;
     }
     const auto witness = FourFieldsRows(31, 1'000);
-    const auto build_input =
-        v == Variation::kFilteredWitness
-            ? Node(FilterNode{
-                  .input = witness,
-                  .predicates = {{.kind = Predicate::Kind::kIsNotNull, .column = FieldOf(31, 1)}}})
-            : witness;
+    auto build_input = witness;
+    if (v == Variation::kFilteredWitness) {
+      FilterNode filter{.input = witness};
+      const Predicate not_null{.kind = Predicate::Kind::kIsNotNull, .column = FieldOf(31, 1)};
+      filter.predicates.push_back(not_null);
+      build_input = Node(std::move(filter));
+    }
     JoinNode wrapper{.left = build_input,
                      .right = self_join(41, 51, v),
                      .keys = {{.left = FieldOf(31, 1), .right = FieldOf(41, 1)}},
