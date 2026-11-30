@@ -724,12 +724,13 @@ TEST_F(PhysicalPlannerTest, SemiJoinPrunesProbePartsThroughReorderedAndRenamedPr
         Node(plan::ProjectNode{.input = reorder,
                                .columns = {{.index = 1, .id = ColumnId{5}, .name = "k"}},
                                .ids = {ColumnId{6}}});
-    const auto semi = Node(plan::JoinNode{.kind = plan::JoinKind::kSemi,
-                                          .left = build,
-                                          .right = rename,
-                                          .keys = {{{.index = 0, .id = ColumnId{1}, .name = "x"},
-                                                    {.index = 0, .id = ColumnId{6}, .name = "k"}}},
-                                          .build = plan::BuildSide::kLeft});
+    const auto semi =
+        Node(plan::JoinNode{.kind = plan::JoinKind::kSemi,
+                            .left = build,
+                            .right = rename,
+                            .keys = {{.left = {.index = 0, .id = ColumnId{1}, .name = "x"},
+                                      .right = {.index = 0, .id = ColumnId{6}, .name = "k"}}},
+                            .build = plan::BuildSide::kLeft});
     const auto rows = Run(PlanOf(semi));
     ASSERT_NE(rows, nullptr);
     EXPECT_EQ(testing::SingleInt64(*rows), 5);
@@ -748,8 +749,10 @@ TEST_F(PhysicalPlannerTest, RemappedSemiJoinOffersRowFilterWhenInnerJoinOnlyOffe
     table->set_stats(false);
     return table;
   };
+  constexpr int64_t kDenseKeys = 128;
   std::vector<std::optional<int64_t>> keys;
-  for (int64_t k = 0; k < 128; ++k) {
+  keys.reserve(static_cast<std::size_t>(kDenseKeys + 2));
+  for (int64_t k = 0; k < kDenseKeys; ++k) {
     keys.emplace_back(k);
   }
   keys.emplace_back(1005);
@@ -765,8 +768,10 @@ TEST_F(PhysicalPlannerTest, RemappedSemiJoinOffersRowFilterWhenInnerJoinOnlyOffe
     bool narrowing_cast = false;
   };
   using enum plan::BuildSide;
-  for (const Case& c : {Case{kRight}, Case{kLeft, true}, Case{kRight, true},
-                        Case{kLeft, true, true}, Case{kLeft, true, false, true}}) {
+  for (const Case& c : {Case{.build = kRight}, Case{.build = kLeft, .project_build_key = true},
+                        Case{.build = kRight, .project_build_key = true},
+                        Case{.build = kLeft, .project_build_key = true, .stale_probe_id = true},
+                        Case{.build = kLeft, .project_build_key = true, .narrowing_cast = true}}) {
     SCOPED_TRACE(
         std::format("left_build={} project_build_key={} stale_probe_id={} narrowing_cast={}",
                     c.build == kLeft, c.project_build_key, c.stale_probe_id, c.narrowing_cast));

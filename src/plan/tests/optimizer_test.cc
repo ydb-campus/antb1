@@ -95,8 +95,8 @@ TEST(OptimizerTest, RemovesRepeatedSelfJoinFromAnExistingMembershipTest) {
        .right_input = "other_events d",
        .remaining_event_scans = 2},
       {.name = "different equality key on the same relation",
-       .condition = "c.\"Mixed Case\" = d.\"Mixed Case\" AND c.i16 <> d.i16",
-       .right_column = "c.\"Mixed Case\""},
+       .condition = R"(c."Mixed Case" = d."Mixed Case" AND c.i16 <> d.i16)",
+       .right_column = R"(c."Mixed Case")"},
       {.name = "filtered left input",
        .condition = "c.i32 = d.i32 AND c.i16 <> d.i16",
        .left_input = "(SELECT i32, i16 FROM events WHERE i16 > 0) c"},
@@ -132,9 +132,9 @@ TEST(OptimizerTest, RemovesRepeatedSelfJoinFromAnExistingMembershipTest) {
       {.name = "different equality fields within one self join",
        .condition = "c.i32 = d.i64 AND c.i16 <> d.i16"},
       {.name = "different fields of the same equality type",
-       .condition = "c.i32 = d.\"Mixed Case\" AND c.i16 <> d.i16"},
+       .condition = R"(c.i32 = d."Mixed Case" AND c.i16 <> d.i16)"},
       {.name = "different fields of the same inequality type",
-       .condition = "c.i32 = d.i32 AND c.i32 <> d.\"Mixed Case\""},
+       .condition = R"(c.i32 = d.i32 AND c.i32 <> d."Mixed Case")"},
       {.name = "outer self join",
        .condition = "c.i32 = d.i32 AND c.i16 <> d.i16",
        .self_operator = "LEFT JOIN"},
@@ -2413,9 +2413,8 @@ TEST(OptimizerTest, ReconsidersFilteredGroupsForAParallelJoinProbe) {
         sample.compact_labels, sample.variable_width_group, sample.date_key));
     Catalog catalog;
     const auto key_type = sample.date_key ? arrow::date32() : arrow::int32();
-    const auto value_type = sample.variable_width_group
-                                ? arrow::binary()
-                                : (sample.wide_sum ? arrow::decimal128(26, 2) : arrow::float64());
+    const auto numeric_value_type = sample.wide_sum ? arrow::decimal128(26, 2) : arrow::float64();
+    const auto value_type = sample.variable_width_group ? arrow::binary() : numeric_value_type;
     auto readings = std::make_shared<testing::FakeTable>(
         arrow::schema({arrow::field("k", key_type), arrow::field("bucket", arrow::int32()),
                        arrow::field("v", value_type)}),
