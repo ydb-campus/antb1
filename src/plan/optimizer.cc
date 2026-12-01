@@ -415,6 +415,34 @@ std::optional<int64_t> AntiSurvivorEstimate(const JoinNode& anti, int64_t probe_
   return Int128ToInt64(Int128{probe_rows} * (*domain - *build_rows) / *domain);
 }
 
+int64_t FilteredDimensionRows(const LogicalNode& node, int64_t rows, RowEstimates& estimates) {
+  const auto* filter = std::get_if<FilterNode>(&node);
+  const auto* scan = filter == nullptr ? nullptr : std::get_if<ScanNode>(filter->input.get());
+  if (scan == nullptr || scan->table == nullptr || scan->ids.size() != scan->fields.size()) {
+    return rows;
+  }
+  int64_t kept = rows;
+  for (const Predicate& predicate : filter->predicates) {
+    if (!predicate.column) {
+      continue;
+    }
+    const auto at = std::ranges::find(scan->ids, predicate.column->id);
+    if (at == scan->ids.end()) {
+      continue;
+    }
+    const int field = scan->fields[Narrow<std::size_t>(at - scan->ids.begin())];
+    const auto range = estimates.Range(scan->table, field);
+    kept = std::min(
+        kept, PredicateRows(rows, predicate, range, ColumnDomain(*scan->table, field, range)));
+  }
+  return kept;
+}
+
+bool CanReassociate(const JoinNode& join) {
+  return IsOrdinaryEquijoin(join) && !join.prepare_probe_build_first &&
+         !join.shared_group_prefilter && !join.routes_periods && !join.build_row_limit;
+}
+
 // (A LEFT JOIN B) INNER JOIN C on B's columns rejects the NULL-extended rows
 // of B. Build the A/B join from the smaller B/C result when the estimates
 // predict a reduction. Bind by column ID until the final position resolution.
@@ -424,7 +452,8 @@ LogicalNodePtr ReassociateNullRejectedLeftJoin(const LogicalNodePtr& node, RowEs
     return ReassociateNullRejectedLeftJoin(input, estimates, build_ratio);
   });
   const auto* inner = std::get_if<JoinNode>(current.get());
-  if (inner == nullptr || inner->kind != JoinKind::kInner || !IsOrdinaryEquijoin(*inner)) {
+  if (inner == nullptr || inner->kind != JoinKind::kInner || inner->keys.size() != 1 ||
+      !CanReassociate(*inner)) {
     return current;
   }
   const auto* outer = std::get_if<JoinNode>(inner->left.get());
@@ -432,7 +461,7 @@ LogicalNodePtr ReassociateNullRejectedLeftJoin(const LogicalNodePtr& node, RowEs
   if (!outer_on_left) {
     outer = std::get_if<JoinNode>(inner->right.get());
   }
-  if (outer == nullptr || outer->kind != JoinKind::kLeft || !IsOrdinaryEquijoin(*outer) ||
+  if (outer == nullptr || outer->kind != JoinKind::kLeft || !CanReassociate(*outer) ||
       !IsTotalJoinInput(*outer->left) || !IsTotalJoinInput(*outer->right)) {
     return current;
   }
@@ -441,31 +470,31 @@ LogicalNodePtr ReassociateNullRejectedLeftJoin(const LogicalNodePtr& node, RowEs
     return current;
   }
   const auto padded_ids = OutputIds(*outer->right);
-  std::vector<ColumnId> keys;
-  for (const JoinKey& key : inner->keys) {
-    const ColumnId id = (outer_on_left ? key.left : key.right).id;
-    if (!std::ranges::contains(padded_ids, id)) {
-      return current;
-    }
-    keys.push_back(id);
-  }
-  const auto domain = DistinctValues(*outer->right, keys);
-  const auto build_rows = estimates.Rows(*outer->right);
-  const auto unfiltered_dimension_rows = estimates.Rows(*dimension);
-  if (!domain || !build_rows || !unfiltered_dimension_rows) {
+  const JoinKey& key = inner->keys.front();
+  const ColumnId id = (outer_on_left ? key.left : key.right).id;
+  if (!std::ranges::contains(padded_ids, id)) {
     return current;
   }
-  int64_t dimension_rows = *unfiltered_dimension_rows;
-  if (const auto* filter = std::get_if<FilterNode>(dimension.get())) {
-    for (const Predicate& predicate : filter->predicates) {
-      dimension_rows = std::min(dimension_rows, PredicateRows(*unfiltered_dimension_rows, predicate,
-                                                              ColumnRange{}, std::nullopt));
-    }
+  const auto domain = DistinctValues(*outer->right, std::span(&id, 1));
+  const auto build_rows = estimates.Rows(*outer->right);
+  const auto preserved_rows = estimates.Rows(*outer->left);
+  const auto unfiltered_dimension_rows = estimates.Rows(*dimension);
+  if (!domain || !build_rows || !preserved_rows || !unfiltered_dimension_rows) {
+    return current;
   }
+  const int64_t dimension_rows =
+      FilteredDimensionRows(*dimension, *unfiltered_dimension_rows, estimates);
   if (dimension_rows >= *domain || dimension_rows >= *build_rows) {
     return current;
   }
   const auto reduced = Int128ToInt64(Int128{*build_rows} * dimension_rows / *domain);
+  // An extra pass over B must buy a smaller hash build. Bound that build during execution,
+  // since skew and duplicates can invalidate the estimate from the column's range.
+  const int64_t build_limit = std::min(*build_rows, *preserved_rows) / 2;
+  if (!reduced || *reduced > build_limit ||
+      ChooseBuildSide(preserved_rows, reduced, build_ratio) != BuildSide::kRight) {
+    return current;
+  }
   JoinNode below = *inner;
   (outer_on_left ? below.left : below.right) = outer->right;
   below.left_input_estimate = outer_on_left ? build_rows : dimension_rows;
@@ -476,9 +505,10 @@ LogicalNodePtr ReassociateNullRejectedLeftJoin(const LogicalNodePtr& node, RowEs
   JoinNode above = *outer;
   above.kind = JoinKind::kInner;
   above.right = Make(std::move(below));
-  above.left_input_estimate = estimates.Rows(*outer->left);
+  above.left_input_estimate = preserved_rows;
   above.right_input_estimate = reduced;
-  above.build = ChooseBuildSide(above.left_input_estimate, above.right_input_estimate, build_ratio);
+  above.build = BuildSide::kRight;
+  above.build_row_limit = build_limit;
   above.estimate = inner->estimate;
   above.needed_above.clear();
   return Make(std::move(above));
@@ -2962,10 +2992,14 @@ arrow::Result<LogicalPlan> Optimize(const LogicalPlan& plan, const BindOptions& 
   }
   candidate = RewriteAggregateWindow(candidate);
   candidate = RemoveRepeatedSelfJoinMembership(candidate);
-  if (LogicalNodePtr reordered =
-          ReassociateNullRejectedLeftJoin(candidate, join_estimates, options.build_side_ratio);
-      reordered != candidate && OutputIds(*reordered) == output) {
-    candidate = std::move(reordered);
+  bool guarded_reassociation = false;
+  if (memory_fallback != nullptr) {
+    if (LogicalNodePtr reordered =
+            ReassociateNullRejectedLeftJoin(candidate, join_estimates, options.build_side_ratio);
+        reordered != candidate && OutputIds(*reordered) == output) {
+      candidate = std::move(reordered);
+      guarded_reassociation = true;
+    }
   }
   // Price the anti alternative after restrictions on the dimension reach its scan. Keep the
   // original build order available for the memory retry.
@@ -2977,7 +3011,7 @@ arrow::Result<LogicalPlan> Optimize(const LogicalPlan& plan, const BindOptions& 
     candidate = std::move(placed);
   }
   if (candidate != root) {
-    if (memory_fallback != nullptr && options.memory_limit.has_value()) {
+    if (memory_fallback != nullptr && (options.memory_limit.has_value() || guarded_reassociation)) {
       *memory_fallback = ResolvePositions({.root = root, .output = plan.output});
     }
     root = Prune(candidate, Needed(output.begin(), output.end()));

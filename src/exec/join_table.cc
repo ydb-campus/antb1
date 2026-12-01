@@ -26,6 +26,7 @@
 #include "antb1/common/narrow.h"
 #include "antb1/exec/memory_budget.h"
 #include "antb1/exec/operator.h"
+#include "antb1/exec/profile.h"
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/types.h"
 
@@ -264,6 +265,27 @@ void ForEachRowHash(const RowMask& mask, const RowHashes& hashed, const Visit& v
       visit(row, hashed.hashes[at]);
     }
   });
+}
+
+bool UseCompositeFilter(const KeyFilter& filter, const RowMask& mask, const RowHashes& hashed) {
+  constexpr std::size_t kSamples = 32;
+  constexpr std::size_t kMinSamples = 8;
+  const std::size_t stride = hashed.hashes.size() / kSamples;
+  if (stride < 4) {
+    return false;
+  }
+  std::size_t sampled = 0;
+  std::size_t rejected = 0;
+  for (std::size_t i = 0; i < kSamples; ++i) {
+    const std::size_t at = (i * stride) + (stride / 2);
+    if (hashed.compact || mask.selected(Narrow<int64_t>(at))) {
+      ++sampled;
+      if (!filter.MayContain(hashed.hashes[at])) {
+        ++rejected;
+      }
+    }
+  }
+  return sampled >= kMinSamples && rejected * 4 >= sampled * 3;
 }
 
 }  // namespace
@@ -1039,22 +1061,32 @@ arrow::Status JoinTable::BuildHashed(const Segments& segments,
       ForEach(OneAtATime(budget_, parallel_bytes) ? nullptr : executor, kJoinPartitions,
               [&](std::size_t p) { return BuildDirectory(p, segments[p], first[p], repeats[p]); }));
   unique_ = std::ranges::none_of(repeats, std::identity{});
-  // Keep the filter small enough to amortize a cache lookup against the hash directory.
+  return arrow::Status::OK();
+}
+
+arrow::Status JoinTable::MakeCompositeFilter(std::atomic<bool>* speculative_memory_used) {
+  // Two integer keys are the measured shape. At most 1M build rows cap the filter at 2 MiB.
   constexpr std::uint64_t kMaxCompositeFilterRows = 1'048'576;
-  if (spec_->keys().size() == 2 && rows <= kMaxCompositeFilterRows &&
-      (budget_ == nullptr || !budget_->under_pressure()) &&
-      std::ranges::all_of(spec_->keys(),
-                          [](const auto& key) { return plan::IsInteger(key.type); })) {
-    auto maybe_filter = NoBadAlloc("a composite join filter",
-                                   [&] { return KeyFilter::Make(Narrow<int64_t>(rows), budget_); });
-    if (maybe_filter.ok() && *maybe_filter != nullptr) {
-      for (const Directory& directory : directories_) {
-        for (const KeySlot& slot : directory.slots) {
-          (*maybe_filter)->Add(slot.hash);
-        }
+  if (speculative_memory_used == nullptr || layout_ != Layout::kHashed ||
+      spec_->keys().size() != 2 || rows_.size() > kMaxCompositeFilterRows ||
+      (budget_ != nullptr && budget_->under_pressure()) ||
+      !std::ranges::all_of(spec_->keys(),
+                           [](const auto& key) { return plan::IsInteger(key.type); })) {
+    return arrow::Status::OK();
+  }
+  auto filter = NoBadAlloc("a composite join filter",
+                           [&] { return KeyFilter::Make(Narrow<int64_t>(rows_.size()), budget_); });
+  if (!filter.ok()) {
+    return filter.status().IsOutOfMemory() ? arrow::Status::OK() : filter.status();
+  }
+  if (*filter != nullptr) {
+    for (const Directory& directory : directories_) {
+      for (const KeySlot& slot : directory.slots) {
+        (*filter)->Add(slot.hash);
       }
-      composite_filter_ = std::move(*maybe_filter);
     }
+    composite_filter_ = std::move(*filter);
+    speculative_memory_used->store(true, std::memory_order_relaxed);
   }
   return arrow::Status::OK();
 }
@@ -1230,13 +1262,13 @@ arrow::Result<std::size_t> JoinTable::GroupBucket(std::uint32_t first,
 
 arrow::Status JoinTable::Find(std::span<const std::shared_ptr<arrow::Array>> keys,
                               const arrow::BooleanArray* selection, arrow::MemoryPool* pool,
-                              std::span<JoinMatches> out) const {
-  return NoBadAlloc("a join probe", [&] { return DoFind(keys, selection, pool, out); });
+                              std::span<JoinMatches> out, ProfileNode* profile) const {
+  return NoBadAlloc("a join probe", [&] { return DoFind(keys, selection, pool, out, profile); });
 }
 
 arrow::Status JoinTable::DoFind(std::span<const std::shared_ptr<arrow::Array>> keys,
                                 const arrow::BooleanArray* selection, arrow::MemoryPool* pool,
-                                std::span<JoinMatches> out) const {
+                                std::span<JoinMatches> out, ProfileNode* profile) const {
   const std::vector<plan::BoundColumn>& build_keys = spec_->keys();
   if (build_keys.empty()) {  // before any key is read: there is none
     return arrow::Status::Invalid("a probe of a join build without keys");
@@ -1306,17 +1338,14 @@ arrow::Status JoinTable::DoFind(std::span<const std::shared_ptr<arrow::Array>> k
   MemoryReservation scratch;  // a probe's own: counted, not charged
   ARROW_ASSIGN_OR_RAISE(const RowHashes hashed, HashRows(keys, mask, kept, pool, scratch));
   const std::vector<KeyView> views = ViewsOf(keys);
-  // Sample existing hashes to avoid filtering batches where most probes might match.
-  constexpr std::size_t kSampleSize = 32;
-  const bool use_filter =
-      composite_filter_ != nullptr && hashed.hashes.size() >= 4 * kSampleSize &&
-      std::ranges::count_if(std::span(hashed.hashes).first(kSampleSize), [&](std::uint64_t hash) {
-        return !composite_filter_->MayContain(hash);
-      }) > static_cast<std::ptrdiff_t>(kSampleSize / 2);
+  const KeyFilter* filter = composite_filter_.get();
+  const bool use_filter = filter != nullptr && UseCompositeFilter(*filter, mask, hashed);
+  int64_t rejected = 0;
   const auto probe = [&]<bool kValidity, bool kFiltered> {
     ForEachRowHash(mask, hashed, [&](int64_t row, std::uint64_t hash) {
       if constexpr (kFiltered) {
-        if (!composite_filter_->MayContain(hash)) {
+        if (!filter->MayContain(hash)) {
+          ++rejected;
           return;
         }
       }
@@ -1344,8 +1373,15 @@ arrow::Status JoinTable::DoFind(std::span<const std::shared_ptr<arrow::Array>> k
   };
   if (use_filter) {
     with_validity.operator()<true>();
+    if (profile != nullptr) {
+      profile->AddNoThrow("composite_filter_tested", MetricUnit::kCount, kept);
+      profile->AddNoThrow("composite_filter_rejected", MetricUnit::kCount, rejected);
+    }
   } else {
     with_validity.operator()<false>();
+    if (filter != nullptr && profile != nullptr) {
+      profile->AddNoThrow("composite_filter_bypassed_batches", MetricUnit::kCount, 1);
+    }
   }
   return arrow::Status::OK();
 }
@@ -1623,13 +1659,15 @@ arrow::Result<std::shared_ptr<const KeyFilter>> JoinTableBuilder::MakeKeyFilter(
   return filter;
 }
 
-arrow::Result<std::shared_ptr<const JoinTable>> JoinTableBuilder::Finish() {
+arrow::Result<std::shared_ptr<const JoinTable>> JoinTableBuilder::Finish(
+    std::atomic<bool>* speculative_memory_used) {
   if (finished_) {
     return arrow::Status::Invalid("a join build finished twice");
   }
   finished_ = true;
-  arrow::Result<std::shared_ptr<const JoinTable>> table =
-      NoBadAlloc("a join build", [this] -> arrow::Result<std::shared_ptr<const JoinTable>> {
+  arrow::Result<std::shared_ptr<const JoinTable>> table = NoBadAlloc(
+      "a join build",
+      [this, speculative_memory_used] -> arrow::Result<std::shared_ptr<const JoinTable>> {
         ARROW_RETURN_NOT_OK(Merged());
         if (next_part_ < num_parts_) {
           return arrow::Status::Invalid("join build part ", next_part_, " was not added");
@@ -1639,6 +1677,7 @@ arrow::Result<std::shared_ptr<const JoinTable>> JoinTableBuilder::Finish() {
         built->null_key_rows_ = null_key_rows_;
         built->null_equal_nulls_ = holds_null_equal_nulls_;
         ARROW_RETURN_NOT_OK(built->Build(parts_, segments_, min_key_, max_key_, executor_));
+        ARROW_RETURN_NOT_OK(built->MakeCompositeFilter(speculative_memory_used));
         return built;
       });
   // Whatever the outcome, the parts' hashes and the runs go; a table holds the parts' rows it

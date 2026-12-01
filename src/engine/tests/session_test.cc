@@ -1,5 +1,6 @@
 #include "antb1/engine/session.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -23,6 +24,7 @@
 #include "antb1/engine/format.h"
 #include "antb1/exec/memory_budget.h"
 #include "antb1/exec/physical_planner.h"
+#include "antb1/exec/profile.h"
 #include "antb1/plan/binder.h"
 #include "antb1/plan/explain.h"
 #include "antb1/plan/logical_plan.h"
@@ -136,6 +138,62 @@ class SessionTest : public ::testing::Test {
   fs::path dir_;
   std::string path_;
 };
+
+TEST_F(SessionTest, CompositeFilterIsReleasedBeforeTheMemoryRetry) {
+  constexpr int32_t kBuildRows = 30'000;
+  constexpr int32_t kProbeRows = 350'000;
+  const auto write = [](const std::string& path, int32_t rows) -> arrow::Status {
+    arrow::Int32Builder key;
+    arrow::Int32Builder tag;
+    arrow::Int64Builder value;
+    for (int32_t row = 0; row < rows; ++row) {
+      ARROW_RETURN_NOT_OK(key.Append(row % kBuildRows));
+      ARROW_RETURN_NOT_OK(tag.Append((row % kBuildRows) / 3));
+      ARROW_RETURN_NOT_OK(value.Append(row));
+    }
+    ARROW_ASSIGN_OR_RAISE(auto keys, key.Finish());
+    ARROW_ASSIGN_OR_RAISE(auto tags, tag.Finish());
+    ARROW_ASSIGN_OR_RAISE(auto values, value.Finish());
+    const auto table = arrow::Table::Make(
+        arrow::schema({arrow::field("k", arrow::int32()), arrow::field("tag", arrow::int32()),
+                       arrow::field("v", arrow::int64())}),
+        {keys, tags, values});
+    ARROW_ASSIGN_OR_RAISE(auto sink, arrow::io::FileOutputStream::Open(path));
+    ARROW_RETURN_NOT_OK(
+        parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), sink, 122'880));
+    return sink->Close();
+  };
+  const auto probe = (dir_ / "probe.parquet").string();
+  const auto build = (dir_ / "build.parquet").string();
+  ASSERT_TRUE(write(probe, kProbeRows).ok());
+  ASSERT_TRUE(write(build, kBuildRows).ok());
+  constexpr std::string_view kSql =
+      "SELECT p.v, COUNT(*) FROM probe p JOIN build b ON p.k=b.k AND p.tag=b.tag GROUP BY p.v";
+  const auto profile = [&](std::optional<int64_t> limit) -> arrow::Result<QueryProfile> {
+    ARROW_ASSIGN_OR_RAISE(auto session, Session::Make({.threads = 1, .memory_limit = limit}));
+    ARROW_RETURN_NOT_OK(session->RegisterParquet("probe", {probe}));
+    ARROW_RETURN_NOT_OK(session->RegisterParquet("build", {build}));
+    return session->ExplainAnalyze(kSql);
+  };
+  const auto filter_used = [](const auto& self, const exec::ProfileNode& node) -> bool {
+    return std::ranges::any_of(node.metrics(),
+                               [](const auto& metric) {
+                                 return metric.name == "composite_filter_bypassed_batches";
+                               }) ||
+           std::ranges::any_of(node.children(),
+                               [&](const auto* child) { return self(self, *child); });
+  };
+  const auto normal = profile(std::nullopt);
+  ASSERT_TRUE(normal.ok()) << normal.status();
+  EXPECT_TRUE(filter_used(filter_used, *normal->root));
+  // The all-hit build reserves 64 KiB for the filter. Place the budget inside that margin.
+  constexpr int64_t kHalfFilter = 32'768;
+  ASSERT_GT(normal->peak_memory, kHalfFilter);
+  const auto retried = profile(normal->peak_memory - kHalfFilter);
+  ASSERT_TRUE(retried.ok()) << retried.status();
+  EXPECT_EQ(retried->rows, kProbeRows);
+  EXPECT_FALSE(filter_used(filter_used, *retried->root));
+}
 
 TEST_F(SessionTest, RankingAndRegroupingReuseTheSameGroupingBuckets) {
   auto session = Session::Make().ValueOrDie();

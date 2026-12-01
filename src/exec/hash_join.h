@@ -142,6 +142,7 @@ class JoinBuild {
   [[nodiscard]] plan::JoinKind kind() const { return kind_; }
   void SetProbeBuild(std::shared_ptr<JoinBuild> build) { probe_build_ = std::move(build); }
   void EnablePeriodRouting() { route_periods_ = true; }
+  void SetBuildRowLimit(std::optional<int64_t> limit) { build_row_limit_ = limit; }
   [[nodiscard]] const std::shared_ptr<const PeriodRoutes>& period_routes() const {
     return period_routes_;
   }
@@ -151,7 +152,8 @@ class JoinBuild {
  private:
   arrow::Status BuildTable(ExecContext& ctx);
   // The batches of the drained input that have selected rows, their vector charged to `memory`.
-  arrow::Result<std::vector<Batch>> DrainInput(ExecContext& ctx, MemoryReservation& memory);
+  arrow::Result<std::vector<Batch>> DrainInput(ExecContext& ctx, MemoryReservation& memory,
+                                               std::atomic<int64_t>* remaining);
 
   std::shared_ptr<const JoinBuildSpec> spec_;
   std::shared_ptr<const PartPipeline> pipeline_;  // a pipeline input, of num_parts_ parts
@@ -162,6 +164,7 @@ class JoinBuild {
   ProfileNode* profile_;
   plan::JoinKind kind_;
   std::optional<int> verify_dimension_business_field_;
+  std::optional<int64_t> build_row_limit_;
   std::shared_ptr<const JoinTable> table_;
   std::shared_ptr<const JoinColumns> columns_;
   std::shared_ptr<const OneRowValues> values_;

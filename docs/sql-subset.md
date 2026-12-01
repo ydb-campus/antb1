@@ -1637,6 +1637,11 @@ only with `--analyze`); its errors and exit codes are those of `antb1 query`.
   - In the JSON, a `HashBuild` stays an entry of the `inputs` of the operator that prepares it.
 - Metrics:
   - `parts`, `skipped` (by statistics);
+  - `composite_filter_tested` and `composite_filter_rejected` count eligible rows tested by a hashed join's
+    two-integer-key Bloom filter and the definite misses it skipped. `composite_filter_bypassed_batches`
+    counts batches that had a filter but did not use it. The probe samples selected hashes across the batch.
+    A build of up to 1,048,576 rows can reserve at most 2 MiB for this filter. On an allocation failure,
+    a query that reserved filter memory retries without composite filters or speculative probe lookahead;
   - of a dynamic join filter on a `Scan`, where this scan is the probe side of a hash join whose build published
     one ([ADR 0029](adr/0029-dynamic-join-filters.md)): `key_filter` (1 where the scan applies the filter row by
     row), `key_dropped` (the rows it rejected, which the scan's own `rows` no longer counts) and `key_pruned` (the

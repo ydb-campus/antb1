@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -28,6 +29,7 @@
 #include "antb1/common/narrow.h"
 #include "antb1/exec/memory_budget.h"
 #include "antb1/exec/operator.h"
+#include "antb1/exec/profile.h"
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/types.h"
 
@@ -146,7 +148,7 @@ arrow::Result<std::shared_ptr<const JoinTable>> Assemble(
     const std::shared_ptr<const JoinBuildSpec>& spec,
     const std::vector<std::shared_ptr<const JoinBuildPart>>& parts,
     arrow::internal::Executor* executor, std::vector<std::size_t> order = {},
-    MemoryBudget* budget = nullptr) {
+    MemoryBudget* budget = nullptr, std::atomic<bool>* optional_memory = nullptr) {
   if (order.empty()) {
     order.resize(parts.size());
     std::ranges::iota(order, std::size_t{0});
@@ -158,7 +160,7 @@ arrow::Result<std::shared_ptr<const JoinTable>> Assemble(
     ARROW_RETURN_NOT_OK(builder->Add(static_cast<int64_t>(part), parts[part]));
   }
   ARROW_RETURN_NOT_OK(builder->Merged());
-  return builder->Finish();
+  return builder->Finish(optional_memory);
 }
 
 // The table of `data`: its parts appended on this thread, added in `order`.
@@ -198,10 +200,11 @@ Ids MatchIds(const JoinTable& table, std::span<const JoinMatches> matches) {
 
 // Find over `probe`: every probe row's matches, empty ones as {0, 0}.
 std::vector<JoinMatches> FindAll(const JoinTable& table, const Probe& probe,
-                                 arrow::MemoryPool* pool = arrow::default_memory_pool()) {
+                                 arrow::MemoryPool* pool = arrow::default_memory_pool(),
+                                 ProfileNode* profile = nullptr) {
   std::vector<JoinMatches> out(static_cast<std::size_t>(probe.keys.front()->length()),
                                JoinMatches{.begin = 7, .end = 7});
-  const arrow::Status found = table.Find(probe.keys, probe.selection.get(), pool, out);
+  const arrow::Status found = table.Find(probe.keys, probe.selection.get(), pool, out, profile);
   EXPECT_TRUE(found.ok()) << found.ToString();
   for (const JoinMatches& match : out) {
     EXPECT_TRUE(match.begin < match.end || (match.begin == 0 && match.end == 0));
@@ -663,15 +666,17 @@ TEST_F(JoinTableTest, KeysOfEveryTypeAndSeveralColumns) {
   }
 }
 
-// Every row of a key's range holds the probe row's key in every key column, byte for byte and never
-// NULL. A semi or anti join with alike candidates relies on it (ADR 0022's E2c): one pair stands
-// for the others. Over the direct layout (dense integers), the hashed one (sparse integers) and
-// every key type, several columns too.
 TEST_F(JoinTableTest, CompositeFilterKeepsDuplicateMatchesAndRespectsSelection) {
   BuildData data({LogicalType::kInteger, LogicalType::kInteger});
   data.Add(0, {Int32s({1, 1, 2, std::nullopt}), Int32s({2, 2, 1, 2})});
-  const auto table = BuildTable(data, nullptr);
+  const auto spec = JoinBuildSpec::Make(data.schema(), data.keys(), false, {}, {true, false});
+  ASSERT_TRUE(spec.ok()) << spec.status();
+  const auto parts = MakeParts(data, *spec);
+  ASSERT_TRUE(parts.ok()) << parts.status();
+  std::atomic<bool> used = false;
+  const auto table = Assemble(*spec, *parts, nullptr, {}, nullptr, &used);
   ASSERT_TRUE(table.ok()) << table.status();
+  ASSERT_TRUE(used.load());
   constexpr std::size_t kRows = 256;
   std::vector<std::optional<int32_t>> first(kRows, 1);
   std::vector<std::optional<int32_t>> second(kRows, 1);
@@ -680,16 +685,86 @@ TEST_F(JoinTableTest, CompositeFilterKeepsDuplicateMatchesAndRespectsSelection) 
   second[101] = 2;
   selected[101] = false;
   first[102] = std::nullopt;
-  second[102] = 2;
+  second[102] = std::nullopt;
   first[103] = 2;
+  first[104] = std::nullopt;
+  second[104] = 2;
   Ids expected(kRows);
   expected[100] = {0, 1};
   expected[103] = {2};
-  EXPECT_EQ(
-      Matches(**table, {.keys = {Int32s(first), Int32s(second)}, .selection = Bools(selected)}),
-      expected);
+  expected[104] = {3};
+  const Probe probe{.keys = {Int32s(first), Int32s(second)}, .selection = Bools(selected)};
+  ProfileNode profile;
+  EXPECT_EQ(MatchIds(**table, FindAll(**table, probe, arrow::default_memory_pool(), &profile)),
+            expected);
+  const auto metrics = profile.metrics();
+  const auto rejected =
+      std::ranges::find(metrics, "composite_filter_rejected", &ProfileMetric::name);
+  ASSERT_NE(rejected, metrics.end());
+  EXPECT_GT(rejected->value, 0);
+
+  const auto bypassed = [&](const Probe& input, const Ids& matches) {
+    ProfileNode skipped;
+    EXPECT_EQ(MatchIds(**table, FindAll(**table, input, arrow::default_memory_pool(), &skipped)),
+              matches);
+    const auto counts = skipped.metrics();
+    ASSERT_EQ(counts.size(), 1U);
+    EXPECT_EQ(counts.front().name, "composite_filter_bypassed_batches");
+    EXPECT_EQ(counts.front().value, 1);
+  };
+  bypassed({.keys = {Int32s(std::vector<std::optional<int32_t>>(kRows, 1)),
+                     Int32s(std::vector<std::optional<int32_t>>(kRows, 2))},
+            .selection = nullptr},
+           Ids(kRows, {0, 1}));
+  // A leading block of misses does not make the rest of the batch worth filtering.
+  constexpr std::size_t kLeadingMisses = 32;
+  std::vector<std::optional<int32_t>> clustered(kRows, 2);
+  std::ranges::fill(std::span(clustered).first(kLeadingMisses), 1);
+  Ids clustered_expected(kRows, {0, 1});
+  std::ranges::fill(std::span(clustered_expected).first(kLeadingMisses), std::vector<int64_t>{});
+  bypassed({.keys = {Int32s(std::vector<std::optional<int32_t>>(kRows, 1)), Int32s(clustered)},
+            .selection = nullptr},
+           clustered_expected);
+  std::ranges::fill(selected, false);
+  selected[100] = true;
+  expected[103].clear();
+  expected[104].clear();
+  bypassed({.keys = probe.keys, .selection = Bools(selected)}, expected);
+
+  constexpr std::size_t kSparseRows = 1'024;
+  constexpr std::size_t kSelectedStride = 5;
+  std::vector<std::optional<bool>> sparse_selection(kSparseRows, false);
+  for (std::size_t row = 0; row < kSparseRows; row += kSelectedStride) {
+    sparse_selection[row] = true;
+  }
+  std::vector<std::optional<int32_t>> sparse_second(kSparseRows, 1);
+  sparse_second[100] = 2;
+  const Probe sparse{
+      .keys = {Int32s(std::vector<std::optional<int32_t>>(kSparseRows, 1)), Int32s(sparse_second)},
+      .selection = Bools(sparse_selection)};
+  Ids sparse_expected(kSparseRows);
+  sparse_expected[100] = {0, 1};
+  ProfileNode compact;
+  EXPECT_EQ(MatchIds(**table, FindAll(**table, sparse, arrow::default_memory_pool(), &compact)),
+            sparse_expected);
+  const auto compact_metrics = compact.metrics();
+  const auto tested =
+      std::ranges::find(compact_metrics, "composite_filter_tested", &ProfileMetric::name);
+  ASSERT_NE(tested, compact_metrics.end());
+  EXPECT_EQ(tested->value, 205);
+
+  const auto retry = Assemble(*spec, *parts, nullptr);
+  ASSERT_TRUE(retry.ok()) << retry.status();
+  ProfileNode disabled;
+  EXPECT_EQ(MatchIds(**retry, FindAll(**retry, probe, arrow::default_memory_pool(), &disabled)),
+            Matches(**table, probe));
+  EXPECT_TRUE(disabled.metrics().empty());
 }
 
+// Every row of a key's range holds the probe row's key in every key column, byte for byte and never
+// NULL. A semi or anti join with alike candidates relies on it (ADR 0022's E2c): one pair stands
+// for the others. Over the direct layout (dense integers), the hashed one (sparse integers) and
+// every key type, several columns too.
 TEST_F(JoinTableTest, TheRowsOfAKeyHoldItsProbeKeyBytes) {
   const auto pool = MakeThreadPool();
   const auto check = [&pool](const BuildData& data, const Probe& probe, JoinTable::Layout layout) {

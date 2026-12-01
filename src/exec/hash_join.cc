@@ -10,6 +10,7 @@
 #include <new>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <tuple>
 #include <utility>
@@ -204,6 +205,30 @@ bool KeyEqualityIsBytewise(plan::LogicalType type) {
 
 }  // namespace
 
+namespace {
+
+class JoinReassociationRejection final : public arrow::StatusDetail {
+ public:
+  static constexpr const char* kTypeId = "antb1::exec::JoinReassociationRejection";
+  const char* type_id() const override { return kTypeId; }
+  std::string ToString() const override { return "reassociated join build exceeded its row limit"; }
+};
+
+arrow::Status CheckBuildRows(std::atomic<int64_t>* remaining, int64_t rows) {
+  if (remaining != nullptr && remaining->fetch_sub(rows, std::memory_order_relaxed) < rows) {
+    return arrow::Status::CapacityError("reassociated join build exceeded its row limit")
+        .WithDetail(std::make_shared<JoinReassociationRejection>());
+  }
+  return arrow::Status::OK();
+}
+
+}  // namespace
+
+bool JoinReassociationRejected(const arrow::Status& status) {
+  return status.detail() != nullptr &&
+         std::string_view(status.detail()->type_id()) == JoinReassociationRejection::kTypeId;
+}
+
 // ---- JoinBuild ----
 
 JoinBuild::JoinBuild(std::shared_ptr<const JoinBuildSpec> spec, PartPipeline pipeline,
@@ -272,8 +297,8 @@ void JoinBuild::Release() {
   ReleaseBuilds(builds_);
 }
 
-arrow::Result<std::vector<Batch>> JoinBuild::DrainInput(ExecContext& ctx,
-                                                        MemoryReservation& memory) {
+arrow::Result<std::vector<Batch>> JoinBuild::DrainInput(ExecContext& ctx, MemoryReservation& memory,
+                                                        std::atomic<int64_t>* remaining) {
   std::vector<Batch> batches;
   arrow::Status status;
   bool out_of_memory = false;
@@ -288,8 +313,13 @@ arrow::Result<std::vector<Batch>> JoinBuild::DrainInput(ExecContext& ctx,
       if (batch->end()) {
         break;
       }
-      if (batch->selected_rows() == 0) {
+      const int64_t rows = batch->selected_rows();
+      if (rows == 0) {
         continue;
+      }
+      status = CheckBuildRows(remaining, rows);
+      if (!status.ok()) {
+        break;
       }
       if (batches.size() == batches.capacity()) {
         const std::size_t capacity = std::max<std::size_t>(16, 2 * batches.capacity());
@@ -324,20 +354,25 @@ arrow::Status JoinBuild::BuildTable(ExecContext& ctx) {
   std::vector<Batch> batches;
   PartScheduler<BuildPart>::Task task;
   int64_t num_parts = num_parts_;
+  std::atomic<int64_t> remaining{build_row_limit_.value_or(0)};
+  auto* row_cap = build_row_limit_ ? &remaining : nullptr;
   if (pipeline_ != nullptr) {
-    task = [pipeline = pipeline_, part_ctx = PartContext(ctx), spec = spec_, profile = profile_](
-               int64_t part, const std::atomic<bool>& stop) -> arrow::Result<BuildPart> {
+    task = [pipeline = pipeline_, part_ctx = PartContext(ctx), spec = spec_, profile = profile_,
+            row_cap](int64_t part, const std::atomic<bool>& stop) -> arrow::Result<BuildPart> {
       const ProfileTimer part_time(profile, "part_time");
       auto rows = std::make_shared<JoinBuildPart>(spec, part_ctx.budget);
       ARROW_RETURN_NOT_OK(
           RunPart(*pipeline, part, part_ctx, stop, [&](const Batch& batch) -> arrow::Result<bool> {
+            if (row_cap != nullptr) {
+              ARROW_RETURN_NOT_OK(CheckBuildRows(row_cap, batch.selected_rows()));
+            }
             ARROW_RETURN_NOT_OK(rows->Append(batch, part_ctx.pool));
             return true;
           }));
       return rows;
     };
   } else {
-    ARROW_ASSIGN_OR_RAISE(batches, DrainInput(ctx, batch_memory));
+    ARROW_ASSIGN_OR_RAISE(batches, DrainInput(ctx, batch_memory, row_cap));
     num_parts = static_cast<int64_t>(batches.size());
     task = [drained = &batches, spec = spec_, pool = ctx.pool, budget = ctx.budget,
             profile = profile_](int64_t part,
@@ -389,7 +424,7 @@ arrow::Status JoinBuild::BuildTable(ExecContext& ctx) {
     const ProfileTimer finish(profile_, "finish");
     // Before Finish: it frees the parts the per-row hashes live in (ADR 0029's D1).
     ARROW_ASSIGN_OR_RAISE(key_filter_, builder->MakeKeyFilter());
-    ARROW_ASSIGN_OR_RAISE(table_, builder->Finish());
+    ARROW_ASSIGN_OR_RAISE(table_, builder->Finish(ctx.composite_filter_used));
     if (route_periods_) {
       auto routes = MakePeriodRoutes(*table_, ctx.pool);
       if (routes.ok()) {
@@ -1329,7 +1364,7 @@ arrow::Status HashJoinOperator::FindMatches(const Batch& in, arrow::ArrayVector&
     // A nested loop (ADR 0040): every build row is a candidate of every selected row.
     return table_->FindEvery(in.data->num_rows(), in.selection.get(), ctx_.pool, matches);
   }
-  return table_->Find(keys, in.selection.get(), ctx_.pool, matches);
+  return table_->Find(keys, in.selection.get(), ctx_.pool, matches, profile());
 }
 
 arrow::Status HashJoinOperator::Pull() {

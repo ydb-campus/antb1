@@ -123,9 +123,10 @@ TEST(Session, NullRejectedLeftJoinPreservesDuplicateMatches) {
     ASSERT_TRUE((*file)->Close().ok());
     ASSERT_TRUE(session->RegisterParquet(name, {path}).ok());
   };
-  write("items", {1, 2, 9, std::nullopt, 3}, {0, 0, 0, 0, 0});
-  write("details", {1, 1, 2, 3, 4}, {2, 2, std::nullopt, 8, 7});
+  write("items", {1, 2, 9, std::nullopt, 3, 3, 3, 3, 3, 3}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
+  write("details", {1, 1, 2, 3, 4, 10, 11, 12, 13, 14}, {2, 2, std::nullopt, 8, 7, 9, 9, 9, 9, 15});
   write("labels", {0, 0, 0}, {2, 2, std::nullopt});
+  write("skewed", {0, 0, 0, 0}, {2, 2, 2, 2});
   const std::string query =
       "SELECT COUNT(*) FROM items a LEFT JOIN details b ON a.k=b.k JOIN labels c ON b.tag ";
   const auto plan = session->Explain(query + "= c.tag");
@@ -137,6 +138,24 @@ TEST(Session, NullRejectedLeftJoinPreservesDuplicateMatches) {
   const auto null_equal = Count(*session, query + "IS NOT DISTINCT FROM c.tag");
   ASSERT_TRUE(null_equal.ok()) << null_equal.status();
   EXPECT_EQ(*null_equal, 7);
+
+  // Four dimension rows were estimated to build at most five rows, but duplicates make eight.
+  const std::string skewed =
+      "SELECT COUNT(*) FROM items a LEFT JOIN details b ON a.k=b.k JOIN skewed c ON b.tag=c.tag";
+  const auto estimated = session->Explain(skewed);
+  ASSERT_TRUE(estimated.ok()) << estimated.status();
+  EXPECT_FALSE(estimated->contains("Join LEFT")) << *estimated;
+  const auto retried = Count(*session, skewed);
+  ASSERT_TRUE(retried.ok()) << retried.status();
+  EXPECT_EQ(*retried, 8);
+  const auto profile = session->ExplainAnalyze(skewed);
+  ASSERT_TRUE(profile.ok()) << profile.status();
+  const auto contains_left = [](const auto& self, const exec::ProfileNode& node) -> bool {
+    return (node.name() == "HashJoin" && node.detail().contains("LEFT")) ||
+           std::ranges::any_of(node.children(),
+                               [&](const auto* child) { return self(self, *child); });
+  };
+  EXPECT_TRUE(contains_left(contains_left, *profile->root));
 }
 
 TEST(Session, KeylessCountOverEmptyTableFitsTheMemoryBudget) {
