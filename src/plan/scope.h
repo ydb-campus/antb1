@@ -307,6 +307,11 @@ class Scope {
     struct Alias {
       std::string_view name;
       bool visible;
+      std::optional<BoundColumn> key;
+      bool stored_as_float = false;
+      bool in_having = false;
+      bool positional_conflict = false;
+      bool* used = nullptr;  // records validation even when the subquery discards the reference
     };
     std::span<const BoundColumn> input;
     std::span<const ColumnId> output;

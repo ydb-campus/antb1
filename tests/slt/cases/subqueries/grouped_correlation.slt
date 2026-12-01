@@ -186,7 +186,6 @@ SMALLINT	BIGINT
 6	NULL
 
 # A previous select alias can name the grouped value in DuckDB.
-pending SQ13
 query II nosort
 SELECT r.rd_city AS city, (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = city) AS n
 FROM riders r GROUP BY r.rd_city ORDER BY 1
@@ -197,7 +196,6 @@ SMALLINT	BIGINT
 3	22
 NULL	0
 
-pending SQ13
 query I nosort
 SELECT r.rd_city AS city FROM riders r GROUP BY r.rd_city
 ORDER BY (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = city), 1
@@ -208,7 +206,6 @@ NULL
 3
 1
 
-pending SQ13
 query I nosort
 SELECT r.rd_city AS city FROM riders r GROUP BY city
 HAVING (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = city) > 0 ORDER BY 1
@@ -219,20 +216,140 @@ SMALLINT
 3
 
 # A previous alias can collide with a FROM column. Do not select one by accident.
-pending SQ13
-statement error
+statement error must appear in the GROUP BY clause
 SELECT r.rd_city AS rd_row,
        (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = rd_row) AS n
 FROM riders r GROUP BY r.rd_city, r.rd_row
 
-pending SQ13
-statement error
+statement error must appear in the GROUP BY clause
 SELECT (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = rd_row) AS n,
        r.rd_city AS rd_row
 FROM riders r GROUP BY r.rd_city, r.rd_row
 
-pending SQ13
-statement error
+statement error [Hh][Aa][Vv][Ii][Nn][Gg] clause cannot reference alias
 SELECT r.rd_city AS rd_row, COUNT(*)
 FROM riders r GROUP BY r.rd_city, r.rd_row
 HAVING (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = rd_row) > 0
+
+# A grouped expression can be named directly and rolled-up keys supply NULL.
+query II nosort
+SELECT r.rd_city + 1 AS city, (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = city)
+FROM riders r GROUP BY r.rd_city + 1 ORDER BY 1
+----
+SMALLINT	BIGINT
+2	22
+3	22
+4	22
+NULL	0
+
+query II nosort
+SELECT r.rd_city AS city, (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = city)
+FROM riders r GROUP BY ROLLUP(r.rd_city) ORDER BY GROUPING(r.rd_city), city
+----
+SMALLINT	BIGINT
+1	23
+2	22
+3	22
+NULL	0
+NULL	0
+
+# A correlated mark uses the same grouping output as a scalar subquery.
+query II nosort
+SELECT r.rd_city AS city, CASE WHEN EXISTS (SELECT 1 FROM drivers d WHERE d.dv_city = city) THEN 1 ELSE 0 END
+FROM riders r GROUP BY r.rd_city ORDER BY 1
+----
+SMALLINT	INTEGER
+1	1
+2	1
+3	1
+NULL	0
+
+# A local FROM column wins over the enclosing alias.
+query II nosort
+SELECT r.rd_city AS dv_city, (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = dv_city)
+FROM riders r GROUP BY r.rd_city ORDER BY 1
+----
+SMALLINT	BIGINT
+1	89
+2	89
+3	89
+NULL	89
+
+# An explicitly qualified FROM column still binds even when an alias has the same spelling.
+query II nosort
+SELECT r.rd_city AS rd_row, (SELECT COUNT(*) FROM drivers d WHERE d.dv_row = r.rd_row)
+FROM riders r GROUP BY r.rd_city, r.rd_row ORDER BY r.rd_row LIMIT 3
+----
+SMALLINT	BIGINT
+1	1
+2	1
+3	1
+
+statement error cannot be referenced before it is defined
+SELECT (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = city), r.rd_city AS city
+FROM riders r GROUP BY r.rd_city
+
+statement error [Hh][Aa][Vv][Ii][Nn][Gg] clause cannot reference alias
+SELECT r.rd_city AS city FROM riders r GROUP BY r.rd_city
+HAVING (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = city) > 0
+
+# An inner JOIN ON cannot see the subquery's own SELECT aliases.
+query II nosort
+SELECT o.id AS k, CASE WHEN EXISTS (SELECT i.ct_row AS k FROM cities i JOIN zones j ON j.zn_city = k) THEN 1 ELSE 0 END
+FROM edge o GROUP BY o.id ORDER BY 1
+----
+INTEGER	INTEGER
+0	0
+1	1
+2	1
+3	1
+4	1
+5	1
+6	0
+7	0
+8	0
+9	1
+10	0
+11	0
+
+# Dropped EXISTS items and factored OR branches still have to bind in each clause.
+statement error [Hh][Aa][Vv][Ii][Nn][Gg] clause cannot reference alias
+SELECT o.id AS k, CASE WHEN EXISTS (SELECT k FROM cities i) THEN 1 ELSE 0 END
+FROM edge o GROUP BY o.id HAVING EXISTS (SELECT k FROM cities i) ORDER BY 1
+
+statement error [Hh][Aa][Vv][Ii][Nn][Gg] clause cannot reference alias
+SELECT o.id AS k, (SELECT COUNT(*) FROM cities i WHERE i.ct_id = 1 OR (i.ct_id = 1 AND k = 3))
+FROM edge o GROUP BY o.id
+HAVING (SELECT COUNT(*) FROM cities i WHERE i.ct_id = 1 OR (i.ct_id = 1 AND k = 3)) > 0
+
+statement error [Hh][Aa][Vv][Ii][Nn][Gg] clause cannot reference alias
+SELECT o.id AS k, CASE WHEN o.id IN (SELECT i.ct_row FROM cities i WHERE i.ct_id = 1 OR (i.ct_id = 1 AND k = 3)) THEN 1 ELSE 0 END
+FROM edge o GROUP BY o.id
+HAVING COUNT(*) = 0 OR o.id IN (SELECT i.ct_row FROM cities i WHERE i.ct_id = 1 OR (i.ct_id = 1 AND k = 3))
+
+# DuckDB's correlated binding changes if an ordinal comes before the same item's alias.
+query I nosort
+SELECT o.id AS k FROM edge o GROUP BY k, 1
+HAVING EXISTS (SELECT 1 FROM cities i WHERE i.ct_id = k) ORDER BY 1
+----
+INTEGER
+1
+2
+3
+4
+5
+6
+
+pending SQ13
+query I nosort
+SELECT o.id AS k FROM edge o GROUP BY 1, k
+HAVING EXISTS (SELECT 1 FROM cities i WHERE i.ct_id = k) ORDER BY 1
+----
+INTEGER
+
+pending SQ13
+query I nosort
+SELECT o.id AS k FROM edge o GROUP BY ROLLUP(1, k)
+HAVING EXISTS (SELECT 1 FROM cities i WHERE i.ct_id = k) ORDER BY 1
+----
+INTEGER
