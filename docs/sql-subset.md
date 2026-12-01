@@ -757,8 +757,8 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
   without an inner equivalent, a correlated scalar subquery with `LIMIT` or `OFFSET` or whose outer
   column has neither an inner equivalent nor a supported scalar binding domain, an `IN` or `NOT IN` conjunct in a
   correlated scalar subquery's `HAVING`, or a compound with an arm that reads an enclosing block.
-  In the enclosing block's `HAVING`, scalar and `EXISTS` correlation through grouped FROM columns is supported.
-  Correlated membership above grouping and correlation above a global aggregate still exit 4.
+  In a grouped block's `HAVING`, scalar, `EXISTS` and membership subqueries can correlate through grouped FROM
+  columns. Correlated subqueries above a global aggregate still exit 4.
   An `IN`/`NOT IN` conjunct whose probe reads only the enclosing block and whose set is independent is answered:
   a column probe (possibly widened exactly) uses an equivalent inner column when a same-type correlation key
   supplies one, including inside grouped or static aggregates and EXISTS with OFFSET. Otherwise its three-valued
@@ -792,9 +792,12 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
   where one occurrence is a direct operand, unless its names resolve differently (decision 10): the `ON`s of two comma
   groups resolve a name in their own groups first, so one text there can be two values, and a copy in `WHERE`, which
   sees more FROM items than an inner `ON`, binds again and reports its own bind errors (an ambiguous name). A correlated
-  scalar value or `EXISTS` condition in a grouped block's `HAVING`, select item or `ORDER BY` can read grouped
-  columns (SQ13). The join sees the grouping output, including NULL where a grouping set rolls up the key.
-  A scalar value or existence mark used only by the select list or sort runs after the enclosing `HAVING`.
+  scalar value, `EXISTS` condition or `IN`/`NOT IN` condition in a grouped block's `HAVING`, select item or
+  `ORDER BY` can read grouped columns (SQ13). The join sees the grouping output, including NULL where a grouping
+  set rolls up the key. A membership test uses the set for that binding. An empty set makes `IN` false and
+  `NOT IN` true even for a NULL probe, and a matching item takes precedence over NULL items.
+  Correlated grouped membership requires a probe that is safe to evaluate before testing the set.
+  A scalar value or mark used only by the select list or sort runs after the enclosing `HAVING`.
   A standalone `HAVING EXISTS` or `HAVING NOT EXISTS` can use a semi or anti join when both inputs are safe
   to skip and the predicate's mark has no other consumer.
   Correlation above a global aggregate still exits 4. SQ8c also answers a nested correlated scalar value

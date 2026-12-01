@@ -254,6 +254,7 @@ enum class Feature : std::uint8_t {
   kComputedMembershipMark,    // SQ12: a computed equality key, optionally with a checked item
   kGroupedScalarValue,        // SQ13: a scalar subquery reads the enclosing grouping output
   kGroupedExistsMark,         // SQ13: an EXISTS condition reads the enclosing grouping output
+  kGroupedMembership,         // SQ13: a membership set reads the enclosing grouping output
   // Out-of-scope marker, the last Feature (new ones go above it): never in kSupportedFeatures and
   // never generated. The harness self-tests tag their "pending" canary query with it, so that path
   // stays tested.
@@ -469,6 +470,8 @@ constexpr std::string_view FeatureName(Feature feature) {
       return "grouped_scalar_value";
     case Feature::kGroupedExistsMark:
       return "grouped_exists_mark";
+    case Feature::kGroupedMembership:
+      return "grouped_membership";
     case Feature::kDerivedCorrelation:
       return "derived_correlation";
     case Feature::kMixedMembershipItem:
@@ -619,6 +622,7 @@ inline constexpr FeatureSet kGeneratorPending = {
     Feature::kWindowQuantifier,     // W10a supplies the independent random stream
     Feature::kWindowFilter,         // W10b supplies the independent random stream
     Feature::kGroupedExistsMark,    // SQ13: covered by exists_marks.slt
+    Feature::kGroupedMembership,    // SQ13: covered by in_marks.slt
     Feature::kGroupedScalarValue,   // SQ13: covered by grouped_correlation.slt
 };
 

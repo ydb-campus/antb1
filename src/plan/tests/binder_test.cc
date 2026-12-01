@@ -1267,6 +1267,12 @@ INSTANTIATE_TEST_SUITE_P(
         ErrorCase{"SELECT COUNT(*) FROM t HAVING COUNT(*) > "
                   "(SELECT COUNT(*) FROM u WHERE u.i32 = t.i32)",
                   kUnsupported, "(", "a correlated subquery in HAVING is not supported"},
+        ErrorCase{"SELECT COUNT(*) FROM t HAVING MIN(t.i32) IN "
+                  "(SELECT u.i32 FROM u WHERE u.i16 = t.i16)",
+                  kUnsupported, "IN", "a correlated subquery in HAVING is not supported"},
+        ErrorCase{"SELECT t.i16 FROM t GROUP BY t.i16, t.i64 HAVING CAST(t.i64 AS SMALLINT) IN "
+                  "(SELECT u.i16 FROM u WHERE u.i16 = t.i16)",
+                  kUnsupported, "IN", "potentially failing probe"},
         ErrorCase{"SELECT RANK() OVER (), (SELECT COUNT(*) FROM u WHERE u.i32 = t.i32) "
                   "FROM t GROUP BY t.i32",
                   kUnsupported, "(", "W11g/SQ17"},
@@ -9033,6 +9039,61 @@ TEST(BinderTest, GroupedExistsRetainsMarksWhenEvaluationOrderMatters) {
     ASSERT_TRUE(bound.ok()) << bound.status();
     const auto explain = Explain(*bound);
     EXPECT_EQ(CountOf(explain, "DependentJoin MARK"), marks) << explain;
+  }
+}
+
+TEST(BinderTest, GroupedMembershipMarkSharedAcrossClausesAndPolarities) {
+  const auto bound = BindSql(
+      "SELECT CASE WHEN t.i32 IN (SELECT u.i32 FROM u WHERE u.i16 = t.i16) THEN 1 ELSE 0 "
+      "END FROM t GROUP BY t.i16, t.i32 "
+      "HAVING COUNT(*) > 1 OR t.i32 NOT IN (SELECT u.i32 FROM u WHERE u.i16 = t.i16) "
+      "ORDER BY CASE WHEN t.i32 IN (SELECT u.i32 FROM u WHERE u.i16 = t.i16) THEN 1 ELSE 0 END",
+      MakeCatalog());
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto explain = Explain(*bound);
+  EXPECT_EQ(CountOf(explain, "DependentJoin NULL-AWARE MARK"), 1U) << explain;
+  EXPECT_TRUE(FreeVariables(*bound->root).empty()) << explain;
+  const auto optimized = Optimize(*bound);
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+  EXPECT_EQ(PositionMismatch(*optimized), std::nullopt) << Explain(*optimized);
+}
+
+TEST(BinderTest, GroupedMembershipConjunctUsesMatchedBinding) {
+  for (const bool negated : {false, true}) {
+    const auto bound =
+        BindSql(std::format("SELECT t.i16 FROM t GROUP BY t.i16, t.i32 HAVING t.i32 {}IN "
+                            "(SELECT u.i32 FROM u WHERE u.i16 = t.i16)",
+                            negated ? "NOT " : ""),
+                MakeCatalog());
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto explain = Explain(*bound);
+    EXPECT_EQ(CountOf(explain, negated ? "DependentJoin ANTI" : "DependentJoin SEMI"), 1U)
+        << explain;
+    EXPECT_TRUE(FreeVariables(*bound->root).empty()) << explain;
+    const auto optimized = Optimize(*bound);
+    ASSERT_TRUE(optimized.ok()) << optimized.status();
+    EXPECT_EQ(PositionMismatch(*optimized), std::nullopt) << Explain(*optimized);
+  }
+}
+
+TEST(BinderTest, GroupedMembershipConjunctSharesMarkWithSelectAndOrderBy) {
+  for (const char* sql :
+       {"SELECT CASE WHEN t.i32 IN (SELECT u.i32 FROM u WHERE u.i16 = t.i16) THEN 1 ELSE 0 "
+        "END FROM t GROUP BY t.i16, t.i32 "
+        "HAVING t.i32 IN (SELECT u.i32 FROM u WHERE u.i16 = t.i16)",
+        "SELECT t.i32 FROM t GROUP BY t.i16, t.i32 "
+        "HAVING t.i32 IN (SELECT u.i32 FROM u WHERE u.i16 = t.i16) "
+        "ORDER BY CASE WHEN t.i32 NOT IN (SELECT u.i32 FROM u WHERE u.i16 = t.i16) "
+        "THEN 0 ELSE 1 END"}) {
+    SCOPED_TRACE(sql);
+    const auto bound = BindSql(sql, MakeCatalog());
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto explain = Explain(*bound);
+    EXPECT_EQ(CountOf(explain, "DependentJoin NULL-AWARE MARK"), 1U) << explain;
+    EXPECT_EQ(CountOf(explain, "DependentJoin SEMI"), 0U) << explain;
+    const auto optimized = Optimize(*bound);
+    ASSERT_TRUE(optimized.ok()) << optimized.status();
+    EXPECT_EQ(PositionMismatch(*optimized), std::nullopt) << Explain(*optimized);
   }
 }
 

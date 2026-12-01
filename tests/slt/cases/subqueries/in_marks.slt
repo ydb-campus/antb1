@@ -4971,3 +4971,125 @@ SELECT COUNT(*), SUM(tr_row) FROM trips WHERE tr_pickup IN (SELECT zn_id FROM zo
 ----
 BIGINT	HUGEINT
 346	519257
+
+# ---- Membership correlated to the enclosing grouping output (SQ13) ----
+
+# Standalone semi and anti predicates. The zero-row set for an ordinary NULL key keeps
+# that group under NOT IN. Repeated correlation bindings still emit each qualifying group.
+query II nosort
+SELECT r.rd_row, r.rd_city FROM riders r WHERE r.rd_row < 12 GROUP BY r.rd_row, r.rd_city
+HAVING r.rd_city IN (SELECT d.dv_city FROM drivers d WHERE d.dv_city = r.rd_city) ORDER BY 1
+----
+INTEGER	SMALLINT
+0	1
+1	2
+2	3
+3	1
+4	2
+5	3
+6	1
+7	2
+8	3
+9	1
+10	2
+11	3
+
+query II nosort
+SELECT r.rd_city, GROUPING(r.rd_city) FROM riders r GROUP BY ROLLUP(r.rd_city)
+HAVING r.rd_city NOT IN (SELECT d.dv_city FROM drivers d WHERE d.dv_city = r.rd_city) ORDER BY 2, 1
+----
+SMALLINT	BIGINT
+NULL	0
+NULL	1
+
+# A nonempty NULL-equal binding with a NULL probe yields UNKNOWN. A NULL probe over
+# the empty ordinary-equality binding yields FALSE. Check the actual and rolled-up NULLs.
+query III nosort
+SELECT r.rd_city, GROUPING(r.rd_city),
+  CASE WHEN r.rd_city IN (SELECT d.dv_city FROM drivers d WHERE d.dv_city IS NOT DISTINCT FROM r.rd_city) THEN 1
+       WHEN r.rd_city NOT IN (SELECT d.dv_city FROM drivers d WHERE d.dv_city IS NOT DISTINCT FROM r.rd_city) THEN 0
+       ELSE -1 END
+FROM riders r GROUP BY GROUPING SETS ((r.rd_city), ()) ORDER BY 2, 1
+----
+SMALLINT	BIGINT	INTEGER
+1	0	1
+2	0	1
+3	0	1
+NULL	0	-1
+NULL	1	-1
+
+query III nosort
+SELECT r.rd_city, GROUPING(r.rd_city),
+  CASE WHEN r.rd_city IN (SELECT d.dv_city FROM drivers d WHERE d.dv_city = r.rd_city) THEN 1
+       WHEN r.rd_city NOT IN (SELECT d.dv_city FROM drivers d WHERE d.dv_city = r.rd_city) THEN 0
+       ELSE -1 END
+FROM riders r GROUP BY ROLLUP(r.rd_city) ORDER BY 2, 1
+----
+SMALLINT	BIGINT	INTEGER
+1	0	1
+2	0	1
+3	0	1
+NULL	0	0
+NULL	1	0
+
+# The set reads the grouped city, while the probe reads the group's own aggregate.
+query II nosort
+SELECT r.rd_city, MIN(r.rd_row) FROM riders r GROUP BY r.rd_city
+HAVING COUNT(*) < 10 OR MIN(r.rd_row) IN (SELECT d.dv_row FROM drivers d WHERE d.dv_city = r.rd_city)
+ORDER BY CASE WHEN MIN(r.rd_row) NOT IN (SELECT d.dv_row FROM drivers d WHERE d.dv_city = r.rd_city)
+              THEN 0 ELSE 1 END, 1
+----
+SMALLINT	INTEGER
+NULL	13
+1	0
+2	1
+3	2
+
+# An inequality can leave the set empty for one binding and nonempty for the next.
+query II nosort
+SELECT c.ct_id, CASE WHEN c.ct_id IN (SELECT d.dv_city FROM drivers d WHERE d.dv_city >= c.ct_id)
+                     THEN 1 ELSE 0 END
+FROM cities c GROUP BY c.ct_id ORDER BY 1
+----
+SMALLINT	INTEGER
+1	1
+2	1
+3	1
+4	1
+5	0
+6	0
+
+# The selected item itself can read the grouped binding.
+query II nosort
+SELECT c.ct_id, CASE WHEN c.ct_id IN (SELECT c.ct_id FROM drivers d WHERE d.dv_city = c.ct_id)
+                     THEN 1 ELSE 0 END
+FROM cities c GROUP BY c.ct_id ORDER BY 1
+----
+SMALLINT	INTEGER
+1	1
+2	1
+3	1
+4	1
+5	0
+6	0
+
+statement error must appear in the GROUP BY clause
+SELECT r.rd_city FROM riders r GROUP BY r.rd_city
+HAVING r.rd_city IN (SELECT d.dv_city FROM drivers d WHERE d.dv_row = r.rd_row)
+
+# An empty set still exposes a checked aggregate argument.
+statement error ([Oo]ut of range|[Oo]ut of bounds|overflow)
+SELECT o.id, SUM(CAST(o.i64 AS SMALLINT)) FROM edge o GROUP BY o.id
+HAVING o.id IN (SELECT p.pm_id FROM promos p WHERE p.pm_id = o.id)
+
+# The direct HAVING conjunct reuses the select mark, including for the opposite polarity.
+query II nosort
+SELECT c.ct_row,
+       CASE WHEN c.ct_row NOT IN (SELECT f.fl_row FROM fleet f WHERE f.fl_zone = c.ct_id)
+            THEN 0 ELSE 1 END
+FROM cities c GROUP BY c.ct_row, c.ct_id
+HAVING c.ct_row IN (SELECT f.fl_row FROM fleet f WHERE f.fl_zone = c.ct_id)
+ORDER BY 1
+----
+INTEGER	INTEGER
+0	1
