@@ -3030,7 +3030,7 @@ SMALLINT
 # ---- decision 23's select-list half: aggregates in the WHERE or ON of a subquery in the select list or ORDER BY ----
 
 # An aggregate of the enclosing block's columns there is that block's (an outer aggregate), which DuckDB answers and
-# antb1 refuses until SQ13: under a select item, in a global block, under ORDER BY, under DISTINCT, in an ON, and
+# SQ13 covers enclosing aggregates in grouped and global select items. This section also tests ORDER BY, DISTINCT, ON, and
 # through a subquery inside an aggregate's argument of a select-list subquery.
 
 pending SQ13
@@ -3079,7 +3079,6 @@ NULL
 2
 5
 
-pending SQ13
 query I nosort
 SELECT (SELECT COUNT(*) FROM cities WHERE ct_id < MAX(z.zn_city)) AS n FROM zones z
 ----
@@ -3107,7 +3106,6 @@ BIGINT
 0
 6
 
-pending SQ13
 query II nosort
 SELECT (SELECT COUNT(*) FROM cities WHERE ct_id < MAX(z.zn_city)) AS n, zn_city FROM zones z WHERE zn_city < 3 GROUP BY zn_city ORDER BY zn_city
 ----

@@ -1283,14 +1283,8 @@ INSTANTIATE_TEST_SUITE_P(
                   "(SELECT COUNT(*) FROM u WHERE u.i32 = t.i32)",
                   kUnsupported, "(", "W11g/SQ17"},
         // ADR 0041's decision 23: an aggregate in a WHERE or ON inside a subquery that a HAVING
-        // encloses belongs to the nearest block whose columns it reads. The enclosing block's,
-        // through its HAVING, is an outer aggregate (SQ13); one of the subquery's own columns, of
-        // no column, a mix, or one owned through a WHERE nearer in, is DuckDB's bind error.
-        ErrorCase{"SELECT i16 FROM t GROUP BY i16 HAVING (SELECT COUNT(*) FROM u WHERE u.i32 < "
-                  "SUM(t.i32)) > 3",
-                  kUnsupported, "SUM(t.i32)",
-                  "an aggregate of an enclosing query block's columns inside a subquery is not "
-                  "supported"},
+        // encloses belongs to the nearest block whose columns it reads. A reference skipping
+        // a block still exits 4. Local aggregates in WHERE produce DuckDB's bind error.
         ErrorCase{"SELECT i16 FROM t GROUP BY i16 HAVING (SELECT COUNT(*) FROM u WHERE u.i32 < "
                   "(SELECT MAX(ok.i16) FROM ok WHERE ok.i16 > SUM(t.i32))) > 3",
                   kUnsupported, "SUM(t.i32)",
@@ -1312,25 +1306,11 @@ INSTANTIATE_TEST_SUITE_P(
                   "SUM(u.i32 + t.i32) IN (SELECT ok.i16 FROM ok))",
                   kBind, "SUM(u.i32 + t.i32)", "WHERE clause cannot contain aggregates!"},
         ErrorCase{"SELECT i16 FROM t GROUP BY i16 HAVING COUNT(*) > (SELECT COUNT(*) FROM u WHERE "
-                  "SUM(t.i32) IN (SELECT ok.i16 FROM ok))",
-                  kUnsupported, "SUM(t.i32)",
-                  "an aggregate of an enclosing query block's columns inside a subquery is not "
-                  "supported"},
-        ErrorCase{"SELECT i16 FROM t GROUP BY i16 HAVING COUNT(*) > (SELECT COUNT(*) FROM u WHERE "
                   "u.i32 < (SELECT MAX(ok.i16) FROM ok WHERE ok.i16 > SUM(u.i32)))",
                   kBind, "SUM(u.i32)", "WHERE clause cannot contain aggregates!"},
         // SQ2b: under a subquery in the select list or ORDER BY too, the owner's place deciding:
         // its select list or ORDER BY an outer aggregate, its GROUP BY or an aggregate's argument
         // DuckDB's bind error of each.
-        ErrorCase{"SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < MAX(t.i32)) FROM t", kUnsupported,
-                  "MAX(t.i32)",
-                  "an aggregate of an enclosing query block's columns inside a subquery is not "
-                  "supported"},
-        ErrorCase{"SELECT i16 FROM t GROUP BY i16 ORDER BY (SELECT COUNT(*) FROM u WHERE u.i32 < "
-                  "MAX(t.i32))",
-                  kUnsupported, "MAX(t.i32)",
-                  "an aggregate of an enclosing query block's columns inside a subquery is not "
-                  "supported"},
         ErrorCase{"SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < MAX(t.i32)) AS n FROM t GROUP BY n",
                   kBind, "MAX(t.i32)", "GROUP BY clause cannot contain aggregates!"},
         ErrorCase{"SELECT i16, (SELECT SUM(u.i32 * (SELECT COUNT(*) FROM ok WHERE ok.i16 < "
@@ -1347,9 +1327,9 @@ INSTANTIATE_TEST_SUITE_P(
                   "MIN(t.i32)", "WHERE clause cannot contain aggregates!"},
         ErrorCase{"SELECT COUNT(*) FROM t GROUP BY (SELECT MAX(t.i32) FROM u)", kBind, "MAX(t.i32)",
                   "GROUP BY clause cannot contain aggregates!"},
-        ErrorCase{"SELECT (SELECT MAX(t.i32) FROM u) FROM t", kUnsupported, "MAX(t.i32)",
-                  "an aggregate of an enclosing query block's columns inside a subquery is not "
-                  "supported"},
+        ErrorCase{"SELECT t.i16 AS grp, (SELECT COUNT(*) FROM u WHERE u.i16 < MAX(grp)) "
+                  "FROM t GROUP BY t.i16",
+                  kUnsupported, "grp", "correlation through an enclosing select alias"},
         // A correlated value inside a FULL JOIN's left input remains unsupported.
         ErrorCase{"SELECT t.i16 FROM t JOIN u ON t.i16 = u.i16 AND u.i32 > (SELECT MIN(dec.i) FROM "
                   "dec WHERE dec.i = u.i32) + 1 FULL JOIN ok ON u.i16 = ok.i16",
