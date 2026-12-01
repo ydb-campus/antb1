@@ -3164,12 +3164,17 @@ struct SubqueryJoin {
 // what it computes and its predicates, over the entries of its slot bound before it -- never on one
 // relation's branch, since it reads a value that no relation has.
 struct SlotFilter {
+  struct ExistenceJoin {
+    ColumnId mark;
+    JoinKind kind;
+  };
+
   std::vector<ExprPtr> exprs;
   std::vector<ColumnId> ids;  // per expression: its column
   std::vector<Predicate> filter;
   SourceSpan span;  // the conjunct
   // A standalone grouped EXISTS can use this join kind instead of reading its adjacent mark.
-  std::optional<JoinKind> existence_join = std::nullopt;
+  std::optional<ExistenceJoin> existence_join = std::nullopt;
 };
 
 // One entry of a slot (ADR 0041's decision 9): a subquery's join -- a value's one-row join, an IN's
@@ -7413,7 +7418,9 @@ LogicalNodePtr SlotNodes(LogicalNodePtr node, std::vector<SlotEntry>& slot,
                          int64_t build_side_ratio) {
   using enum DependentJoinNode::MiddleKey;
   const auto slot_key = SlotMiddleKey(slot, node);
+  bool safe_existence_input = false;
   for (std::size_t i = 0; i < slot.size(); ++i) {
+    const bool follows_safe_existence = std::exchange(safe_existence_input, false);
     SlotEntry& entry = slot[i];
     if (auto* join = std::get_if<SubqueryJoin>(&entry)) {
       const auto middle_key = join->used_middle_key || slot_key == kNone ? slot_key : kSibling;
@@ -7422,9 +7429,14 @@ LogicalNodePtr SlotNodes(LogicalNodePtr node, std::vector<SlotEntry>& slot,
         // A semi or anti join can skip evaluating one input. Keep the mark if
         // either side could raise a value error that the mark would expose.
         if (filter != nullptr && filter->existence_join.has_value() &&
-            SafeForEnclosingMembershipMark(node) && SafeForEnclosingMembershipMark(join->right)) {
-          join->kind = *filter->existence_join;
+            filter->existence_join->mark == join->mark &&
+            (follows_safe_existence || SafeForEnclosingMembershipMark(node)) &&
+            SafeForEnclosingMembershipMark(join->right)) {
+          join->kind = filter->existence_join->kind;
           join->mark = kNoColumnId;
+          // Both inputs were checked for this existence join. A consecutive conjunct can
+          // reuse that proof while the join is still dependent.
+          safe_existence_input = true;
           ++i;
         }
       }
@@ -9034,7 +9046,9 @@ arrow::Status Binder::BindGroupConjunct(const sql::Expr& conjunct, const BindFn&
                        SameSubquery(other, *form->subquery);
               });
             })) {
-          filter.existence_join = form->negated ? JoinKind::kAnti : JoinKind::kSemi;
+          filter.existence_join =
+              SlotFilter::ExistenceJoin{.mark = std::get<ColumnExpr>(value.expr->node).id,
+                                        .kind = form->negated ? JoinKind::kAnti : JoinKind::kSemi};
         }
         if (form->negated) {
           value = Leaf(Expr{.node = BoolExpr{.op = BoolOp::kNot, .args = {std::move(value.expr)}},

@@ -2763,6 +2763,94 @@ statement error ([Oo]ut of range|[Oo]ut of bounds|overflow)
 SELECT o.id, SUM(CAST(o.i64 AS SMALLINT)) FROM edge o GROUP BY o.id
 HAVING EXISTS (SELECT 1 FROM promos p WHERE p.pm_id = o.id)
 
+query I nosort
+SELECT c.ct_row FROM cities c GROUP BY c.ct_row
+HAVING EXISTS (SELECT 1 FROM cities d WHERE d.ct_row = c.ct_row)
+   AND EXISTS (SELECT 1 FROM fleet f WHERE f.fl_row = c.ct_row)
+ORDER BY 1
+----
+INTEGER
+0
+1
+2
+3
+4
+5
+
+# Ordinary equality keeps both NULL groups under NOT EXISTS, including the total row.
+query II nosort
+SELECT r.rd_city, GROUPING(r.rd_city)
+FROM riders r GROUP BY ROLLUP(r.rd_city)
+HAVING NOT EXISTS (SELECT 1 FROM drivers d WHERE d.dv_city = r.rd_city) ORDER BY 2, 1
+----
+SMALLINT	BIGINT
+NULL	0
+NULL	1
+
+query II nosort
+SELECT DISTINCT r.rd_city, CASE WHEN EXISTS (SELECT 1 FROM drivers d WHERE d.dv_city = r.rd_city)
+  THEN 1 ELSE 0 END
+FROM riders r GROUP BY r.rd_city ORDER BY 2, 1 LIMIT 3
+----
+SMALLINT	INTEGER
+NULL	0
+1	1
+2	1
+
+query II nosort
+SELECT r.rd_city, RANK() OVER (ORDER BY r.rd_city) FROM riders r GROUP BY r.rd_city
+HAVING EXISTS (SELECT 1 FROM drivers d WHERE d.dv_city = r.rd_city) ORDER BY 1
+----
+SMALLINT	BIGINT
+1	1
+2	2
+3	3
+
+query I nosort
+SELECT c.ct_row FROM cities c GROUP BY c.ct_row
+HAVING EXISTS (SELECT 1 FROM cities) AND NOT EXISTS (SELECT 1 FROM promos) ORDER BY 1
+----
+INTEGER
+0
+1
+2
+3
+4
+5
+
+# Correlation inside a window operand remains W11f work.
+pending W11f
+query II nosort
+SELECT r.rd_city, SUM(CASE WHEN EXISTS (SELECT 1 FROM drivers d WHERE d.dv_city = r.rd_city)
+  THEN COUNT(*) ELSE 0 END) OVER () FROM riders r GROUP BY r.rd_city ORDER BY 1
+----
+SMALLINT	HUGEINT
+1	232
+2	232
+3	232
+NULL	232
+
+# An enclosing aggregate inside the EXISTS remains SQ13 work in grouped and global blocks.
+pending SQ13
+query I rowsort
+SELECT r.rd_city FROM riders r GROUP BY r.rd_city
+HAVING EXISTS (SELECT 1 FROM drivers d WHERE d.dv_city = r.rd_city AND d.dv_row > MAX(r.rd_row))
+----
+SMALLINT
+
+# A grouped block with its own correlation and correlated HAVING remains unsupported.
+pending SQ13
+query I nosort
+SELECT c.ct_id FROM cities c WHERE 0 < (
+  SELECT COUNT(*) FROM riders r WHERE r.rd_city = c.ct_id GROUP BY r.rd_city
+  HAVING EXISTS (SELECT 1 FROM drivers d WHERE d.dv_city = r.rd_city)
+) ORDER BY 1
+----
+SMALLINT
+1
+2
+3
+
 # Pending SQ13 support for an enclosing aggregate inside the mark's block. DuckDB: 240 and y.
 pending SQ13
 query IT nosort

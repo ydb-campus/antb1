@@ -110,10 +110,9 @@ SELECT date_trunc('month', tr_day) AS m, MIN(tr_fare) FROM trips GROUP BY 1 ORDE
   `ORDER BY` item, a `GROUP BY` key or an aggregate's argument that reads a column (ADR 0041's SQ8a, below). Above
   grouping, correlated `EXISTS` can read grouped FROM columns in `HAVING` or in a `CASE WHEN` in a select item or
   `ORDER BY` (SQ13). It retains the scalar slice's restrictions on enclosing aliases and window compositions.
-  Correlated `EXISTS` above a global aggregation, `TRY_CAST`, a
-  lateral reference, more than 256
-  relations counting every sub-plan and every subquery: exit code 4 as well. A query in parentheses that starts with
-  neither
+  Correlated `EXISTS` above a global aggregation still exits 4.
+  `TRY_CAST`, lateral references and more than 256 relations counting every sub-plan and subquery also exit 4.
+  A query in parentheses that starts with neither
   `SELECT` nor `WITH` is refused at its first token: in an expression `(FROM t)` and `(TABLE t)` are, since those
   words are reserved, while `(VALUES (1))` and `(PIVOT ...)` are not — `VALUES` and the `PIVOT`, `SHOW`,
   `SUMMARIZE` and `DESCRIBE` family are names there (divergence D21), so `VALUES(1)` is a call and

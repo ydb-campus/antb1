@@ -8990,20 +8990,50 @@ TEST(BinderTest, StandaloneGroupedExistsUsesAnExistenceJoin) {
     ASSERT_NE(join, nullptr) << Explain(*optimized);
     EXPECT_EQ(join->kind, negated ? JoinKind::kAnti : JoinKind::kSemi) << Explain(*optimized);
     if (!negated) {
+      // The 6-to-8192 estimate clears the default build-side ratio.
       EXPECT_EQ(join->build, BuildSide::kLeft) << Explain(*optimized);
     }
     EXPECT_EQ(PositionMismatch(*optimized), std::nullopt) << Explain(*optimized);
   }
 }
 
-TEST(BinderTest, GroupedExistsRetainsMarkOverPotentiallyFailingAggregate) {
+TEST(BinderTest, ConsecutiveGroupedExistsUseExistenceJoins) {
   const auto bound = BindSql(
-      "SELECT t.i32, SUM(CAST(t.i64 AS SMALLINT)) FROM t GROUP BY t.i32 "
-      "HAVING EXISTS (SELECT 1 FROM u WHERE u.i32 = t.i32)",
+      "SELECT t.i32 FROM t GROUP BY t.i32 "
+      "HAVING EXISTS (SELECT 1 FROM u WHERE u.i32 = t.i32) "
+      "AND NOT EXISTS (SELECT 1 FROM t i WHERE i.i32 = t.i32)",
       MakeCatalog());
   ASSERT_TRUE(bound.ok()) << bound.status();
-  const auto explain = Explain(*bound);
-  EXPECT_EQ(CountOf(explain, "DependentJoin MARK"), 1U) << explain;
+  const auto optimized = Optimize(*bound);
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+  const auto explain = Explain(*optimized);
+  EXPECT_EQ(CountOf(explain, "Join SEMI"), 1U) << explain;
+  EXPECT_EQ(CountOf(explain, "Join ANTI"), 1U) << explain;
+  EXPECT_EQ(PositionMismatch(*optimized), std::nullopt) << explain;
+}
+
+TEST(BinderTest, GroupedExistsRetainsMarksWhenEvaluationOrderMatters) {
+  for (const auto& [sql, marks] :
+       {std::pair{"SELECT t.i32, SUM(CAST(t.i64 AS SMALLINT)) FROM t GROUP BY t.i32 "
+                  "HAVING EXISTS (SELECT 1 FROM u WHERE u.i32 = t.i32)",
+                  1U},
+        std::pair{"SELECT t.i32 FROM t GROUP BY t.i32, CAST(t.i64 AS SMALLINT) "
+                  "HAVING EXISTS (SELECT 1 FROM u WHERE u.i32 = t.i32)",
+                  1U},
+        std::pair{"SELECT t.i32, SUM(t.d) FROM t GROUP BY t.i32 "
+                  "HAVING EXISTS (SELECT 1 FROM u WHERE u.i32 = t.i32)",
+                  1U},
+        std::pair{"SELECT t.i32 FROM t GROUP BY t.i32 "
+                  "HAVING EXISTS (SELECT 1 FROM u WHERE u.i32 = t.i32 "
+                  "AND u.i64 + 9223372036854775807 > t.i32) "
+                  "AND EXISTS (SELECT 1 FROM t i WHERE i.i32 = t.i32)",
+                  2U}}) {
+    SCOPED_TRACE(sql);
+    const auto bound = BindSql(sql, MakeCatalog());
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto explain = Explain(*bound);
+    EXPECT_EQ(CountOf(explain, "DependentJoin MARK"), marks) << explain;
+  }
 }
 
 TEST(BinderTest, GroupedScalarValueIsSharedBySelectHavingAndOrderBy) {
