@@ -324,7 +324,8 @@ bool ShareableWindow(const WindowCall& call, const LogicalNode& input) {
       return true;
     case AggKind::kMin:
     case AggKind::kMax:
-      return call.arguments.size() == 1 && call.arguments.front().type != LogicalType::kDouble;
+      return call.arguments.size() == 1 && call.arguments.front().type != LogicalType::kDouble &&
+             call.type != LogicalType::kVarchar;
     case AggKind::kSum:
     case AggKind::kAvg: {
       if (call.arguments.size() != 1) {
@@ -744,6 +745,12 @@ std::optional<AggregateSize> SharedAggregateSize(const LogicalNodePtr& node) {
     if (size.has_value()) {
       for (const auto& call : window->calls) {
         size->fixed_row_bytes += FixedBytes(call.type);
+      }
+      if (std::ranges::any_of(window->calls, [](const auto& call) {
+            return call.kind == WindowCall::Kind::kRank && !call.order_by.empty();
+          })) {
+        // A shared ordered rank can retain a permutation, its inverse and partition starts.
+        size->fixed_row_bytes += Narrow<int64_t>(2 * sizeof(std::uint32_t) + sizeof(std::uint8_t));
       }
       size->window = true;
     }

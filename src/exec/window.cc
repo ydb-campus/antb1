@@ -592,7 +592,8 @@ arrow::Status PrepareOrdered(Specification& spec, const std::vector<plan::Window
       ARROW_RETURN_NOT_OK(neighbors.positions.Resize(rows));
       const auto& ranks = static_cast<const arrow::Int64Array&>(*spec.ranks);
       int64_t expected = 0;
-      for (std::size_t i = 0; i < rows; ++i) {
+      std::size_t i = 0;
+      for (; i < rows; ++i) {
         expected = layout.starts[i] != 0 ? 1 : expected + 1;
         const RowRef ref = layout.permutation[i];
         const auto row = layout.offsets[ref.chunk] + ref.row;
@@ -602,11 +603,11 @@ arrow::Status PrepareOrdered(Specification& spec, const std::vector<plan::Window
         }
         neighbors.order[i] = Narrow<std::uint32_t>(row);
         neighbors.positions[row] = Narrow<std::uint32_t>(i);
-        neighbors.ready = i + 1 == rows;
       }
-      if (neighbors.ready) {
+      if (i == rows) {
         ARROW_RETURN_NOT_OK(neighbors.starts.Resize(rows));
         std::ranges::copy(std::span(layout.starts.data(), rows), neighbors.starts.data());
+        neighbors.ready = true;
       }
     }
   }
@@ -1092,8 +1093,14 @@ arrow::Result<Batch> WindowOperator::NextBatch() {
         continue;
       }
       if (spec.ranks) {
-        ARROW_ASSIGN_OR_RAISE(const auto ranks, SliceColumn(*spec.ranks, Narrow<int64_t>(s.offset),
-                                                            Narrow<int64_t>(count)));
+        // Each output owns a disjoint view of the values buffer. Keeping the slice in the
+        // buffer rather than the array offset lets a shared table charge just these rows.
+        constexpr int64_t kRankBytes = sizeof(int64_t);
+        auto values = arrow::SliceBuffer(spec.ranks->data()->buffers[1],
+                                         Narrow<int64_t>(s.offset) * kRankBytes,
+                                         Narrow<int64_t>(count) * kRankBytes);
+        const auto ranks =
+            std::make_shared<arrow::Int64Array>(Narrow<int64_t>(count), std::move(values));
         for (const auto call : spec.calls) {
           if (calls_[call].kind == plan::WindowCall::Kind::kRank) {
             columns[width + call] = ranks;

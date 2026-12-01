@@ -23,6 +23,7 @@
 #include "antb1/plan/sql_status.h"
 #include "antb1/plan/types.h"
 
+#include "../rank_neighbors.h"
 #include "exec_test_util.h"
 
 namespace antb1::exec {
@@ -151,6 +152,32 @@ TEST_F(WindowTest, WholeAverageReusesRankOrderAndKeepsInputOrder) {
     }
   }
   EXPECT_EQ(budget.bytes_allocated(), 0);
+}
+
+TEST_F(WindowTest, RankNeighborsUseSelectedRowOrdinalsAndRejectPeers) {
+  const auto schema =
+      arrow::schema({arrow::field("k", arrow::int64()), arrow::field("v", arrow::int64())});
+  const auto rows = arrow::RecordBatch::Make(
+      schema, 5, {testing::Int64s({1, 1, 1, 1, 1}), testing::Int64s({30, 20, 10, 10, 40})});
+  for (const bool keep_peer : {false, true}) {
+    const std::vector<Batch> input = {
+        {.data = rows->Slice(0, 3), .selection = testing::Bools({true, false, true})},
+        {.data = rows->Slice(3), .selection = testing::Bools({keep_peer, true})}};
+    auto rank = Rank();
+    rank.id = plan::ColumnId{1};
+    RankNeighborLayout layout(rank.id, arrow::default_memory_pool());
+    WindowOperator window(std::make_unique<ScriptedSource>(schema, input), {rank});
+    const auto result = Drain(window, ExecContext{.batch_size = 1, .rank_neighbors = &layout});
+    ASSERT_TRUE(result.ok()) << result.status();
+    ASSERT_EQ(layout.ready, !keep_peer);
+    if (!keep_peer) {
+      EXPECT_EQ(testing::Int64Column(**result, 1),
+                (std::vector<std::optional<int64_t>>{30, 10, 40}));
+      EXPECT_EQ(layout.Neighbor(0, -1), 1U);
+      EXPECT_EQ(layout.Neighbor(0, 1), 2U);
+      EXPECT_EQ(layout.Neighbor(2, 1), std::nullopt);
+    }
+  }
 }
 
 TEST_F(WindowTest, RankOrderUsesOriginalOverflowOrderForWideAverage) {

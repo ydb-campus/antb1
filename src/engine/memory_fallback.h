@@ -15,7 +15,7 @@ auto RunWithMemoryFallback(const plan::LogicalPlan& logical, const plan::Logical
                            Run run) {
   auto attempt = [&run](const plan::LogicalPlan& chosen) {
     // Even with an unlimited query budget, the backend can refuse an allocation while a probe
-    // holds probe batches, a filter, a shared window result, or lookup dictionaries.
+    // holds probe batches, a filter, or a shared window result.
     // Drop the tree and retry without those allocations.
     std::atomic<bool> used = false;
     auto result = run(chosen, &used);

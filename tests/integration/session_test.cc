@@ -174,6 +174,35 @@ TEST(Session, ReusesWindowResultsAcrossFilteredCteReaders) {
     const auto neighbor_count = Count(*session, neighbors);
     ASSERT_TRUE(neighbor_count.ok()) << neighbor_count.status();
     EXPECT_EQ(*neighbor_count, step == 1 ? 1 : 0);
+#ifdef ANTB1_INTEGRATION_HAVE_DUCKDB
+    if (step == 1) {
+      duckdb_database database = nullptr;
+      duckdb_connection connection = nullptr;
+      ASSERT_EQ(duckdb_open(nullptr, &database), DuckDBSuccess);
+      if (duckdb_connect(database, &connection) != DuckDBSuccess) {
+        duckdb_close(&database);
+        FAIL() << "could not connect to the DuckDB oracle";
+      }
+      const auto oracle_sql = "SET threads TO 1; CREATE VIEW t AS SELECT * FROM read_parquet('" +
+                              path + "'); " + neighbors;
+      duckdb_result oracle;
+      const auto status = duckdb_query(connection, oracle_sql.c_str(), &oracle);
+      if (status == DuckDBSuccess) {
+        auto chunk = duckdb_fetch_chunk(oracle);
+        if (chunk != nullptr && duckdb_data_chunk_get_size(chunk) == 1) {
+          const auto column = duckdb_data_chunk_get_vector(chunk, 0);
+          EXPECT_EQ(*static_cast<const int64_t*>(duckdb_vector_get_data(column)), *neighbor_count);
+        } else {
+          ADD_FAILURE() << "the DuckDB oracle did not return one count";
+        }
+        duckdb_destroy_data_chunk(&chunk);
+      }
+      duckdb_destroy_result(&oracle);
+      duckdb_disconnect(&connection);
+      duckdb_close(&database);
+      ASSERT_EQ(status, DuckDBSuccess);
+    }
+#endif
     const auto neighbor_profile = session->ExplainAnalyze(neighbors);
     ASSERT_TRUE(neighbor_profile.ok()) << neighbor_profile.status();
     ASSERT_NE(neighbor_profile->root, nullptr);
@@ -185,84 +214,6 @@ TEST(Session, ReusesWindowResultsAcrossFilteredCteReaders) {
       EXPECT_EQ(neighbor_scan, nullptr);
       EXPECT_NE(FindNode(*neighbor_profile->root, "HashJoin"), nullptr);
     }
-  }
-}
-
-TEST(Session, RetriesOrdinaryGroupingWhenLookupDictionaryIsTooWide) {
-  const auto dir = std::filesystem::path(::testing::TempDir());
-  const auto path = (dir / "antb1_lookup_dictionary_fact.parquet").string();
-  const auto fact_schema =
-      arrow::schema({arrow::field("id", arrow::int64()), arrow::field("k", arrow::int64())});
-  arrow::Int64Builder ids;
-  ASSERT_TRUE(ids.AppendValues({0, 1, 2, 3, 4}).ok());
-  const auto matched_ids = ids.Finish();
-  ASSERT_TRUE(matched_ids.ok()) << matched_ids.status();
-  const auto matched_keys = arrow::MakeArrayFromScalar(arrow::Int64Scalar(1), 5);
-  ASSERT_TRUE(matched_keys.ok()) << matched_keys.status();
-  constexpr int64_t kPartRows = 1'000'000;
-  ASSERT_TRUE(ids.Reserve(kPartRows).ok());
-  for (int64_t i = 0; i < kPartRows; ++i) {
-    ids.UnsafeAppend(10'000'000 + i);
-  }
-  const auto unmatched = ids.Finish();
-  ASSERT_TRUE(unmatched.ok()) << unmatched.status();
-  const auto file = arrow::io::FileOutputStream::Open(path);
-  ASSERT_TRUE(file.ok()) << file.status();
-  auto writer = parquet::arrow::FileWriter::Open(*fact_schema, arrow::default_memory_pool(), *file);
-  ASSERT_TRUE(writer.ok()) << writer.status();
-  const auto matched = arrow::Table::Make(fact_schema, {*matched_ids, *matched_keys});
-  ASSERT_TRUE((*writer)->WriteTable(*matched, matched->num_rows()).ok());
-  // The ten large parts make grouping after the join worthwhile. Their keys cannot match.
-  const auto padding = arrow::Table::Make(fact_schema, {*unmatched, *unmatched});
-  for (int i = 0; i < 10; ++i) {
-    ASSERT_TRUE((*writer)->WriteTable(*padding, kPartRows).ok());
-  }
-  ASSERT_TRUE((*writer)->Close().ok());
-  ASSERT_TRUE((*file)->Close().ok());
-
-  const auto dim_schema =
-      arrow::schema({arrow::field("id", arrow::int64()), arrow::field("label", arrow::binary())});
-  const std::string sql =
-      "SELECT COUNT(*) FROM (SELECT t.id,d.label,SUM(t.id) AS total FROM t "
-      "JOIN d ON t.k=d.id GROUP BY t.id,d.label) g WHERE total>=0";
-  for (const bool wide : {false, true}) {
-    SCOPED_TRACE(wide);
-    auto session = NewSession();
-    ASSERT_NE(session, nullptr);
-    ASSERT_TRUE(session->RegisterParquet("t", {path}).ok());
-    const auto dim_path =
-        (dir / (wide ? "antb1_lookup_wide.parquet" : "antb1_lookup_short.parquet")).string();
-    const auto dim_file = arrow::io::FileOutputStream::Open(dim_path);
-    ASSERT_TRUE(dim_file.ok()) << dim_file.status();
-    auto dim_writer =
-        parquet::arrow::FileWriter::Open(*dim_schema, arrow::default_memory_pool(), *dim_file);
-    ASSERT_TRUE(dim_writer.ok()) << dim_writer.status();
-    constexpr std::size_t kMiB = std::size_t{1024} * 1024;
-    const auto label =
-        arrow::MakeArrayFromScalar(arrow::BinaryScalar(std::string(wide ? kMiB : 1, 'x')), 1);
-    ASSERT_TRUE(label.ok()) << label.status();
-    for (int64_t i = 1; i <= 65; ++i) {
-      const auto key = arrow::MakeArrayFromScalar(arrow::Int64Scalar(i), 1);
-      ASSERT_TRUE(key.ok()) << key.status();
-      ASSERT_TRUE(
-          (*dim_writer)->WriteTable(*arrow::Table::Make(dim_schema, {*key, *label}), 1).ok());
-    }
-    ASSERT_TRUE((*dim_writer)->Close().ok());
-    ASSERT_TRUE((*dim_file)->Close().ok());
-    ASSERT_TRUE(session->RegisterParquet("d", {dim_path}).ok());
-
-    const auto result = Count(*session, sql);
-    ASSERT_TRUE(result.ok()) << result.status();
-    EXPECT_EQ(*result, 5);
-    const auto profile = session->ExplainAnalyze(sql);
-    ASSERT_TRUE(profile.ok()) << profile.status();
-    ASSERT_NE(profile->root, nullptr);
-    const auto* group = FindNode(*profile->root, "PartGroupAggregate");
-    ASSERT_NE(group, nullptr);
-    EXPECT_EQ(group->fallback_plan() != nullptr, wide);
-    EXPECT_TRUE(std::ranges::any_of(group->metrics(), [](const exec::ProfileMetric& metric) {
-      return metric.name == "group_key_dictionary_columns" && metric.value == 1;
-    }));
   }
 }
 

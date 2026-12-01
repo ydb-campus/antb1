@@ -120,11 +120,20 @@ class MaterializedTable::RankNeighborReader final : public arrow::RecordBatchRea
     if (rows_ == 0) {
       return arrow::Status::OK();
     }
-    ARROW_RETURN_NOT_OK(memory_.Resize(ChunkColumns::MemoryUsage(batches_->rows.size(), width_)));
+    using PartitionColumn = std::span<const arrow::Array* const>;
+    const auto partition_bytes =
+        Narrow<int64_t>(partition_fields_.size()) * Narrow<int64_t>(sizeof(PartitionColumn));
+    ARROW_RETURN_NOT_OK(
+        memory_.Resize(ChunkColumns::MemoryUsage(batches_->rows.size(), width_) + partition_bytes));
     columns_ = ChunkColumns(batches_->rows, width_);
+    partition_columns_.reserve(partition_fields_.size());
+    for (const int field : partition_fields_) {
+      partition_columns_.push_back(columns_.column(field));
+    }
     ARROW_RETURN_NOT_OK(positions_.Resize(rows_));
+    const auto capacity = std::min(rows_, Narrow<std::size_t>(batch_size_));
     for (auto& refs : refs_) {
-      ARROW_RETURN_NOT_OK(refs.Resize(Narrow<std::size_t>(batch_size_)));
+      ARROW_RETURN_NOT_OK(refs.Resize(capacity));
     }
     std::size_t at = 0;
     for (std::size_t chunk = 0; chunk < batches_->rows.size(); ++chunk) {
@@ -155,8 +164,8 @@ class MaterializedTable::RankNeighborReader final : public arrow::RecordBatchRea
         const auto origin = positions_[row];
         const auto first = layout->Neighbor(row, first_distance_);
         const auto last = layout->Neighbor(row, first_distance_ + 2);
-        if (!first || !last || std::ranges::any_of(partition_fields_, [&](int field) {
-              return columns_.column(field)[origin.chunk]->IsNull(origin.row);
+        if (!first || !last || std::ranges::any_of(partition_columns_, [&](const auto column) {
+              return column[origin.chunk]->IsNull(origin.row);
             })) {
           continue;
         }
@@ -214,6 +223,7 @@ class MaterializedTable::RankNeighborReader final : public arrow::RecordBatchRea
   arrow::MemoryPool* pool_;
   MemoryReservation memory_;
   ChunkColumns columns_;
+  std::vector<std::span<const arrow::Array* const>> partition_columns_;
   PoolVector<JoinRowRef> positions_;
   std::array<PoolVector<JoinRowRef>, 3> refs_;
   std::size_t next_ = 0;

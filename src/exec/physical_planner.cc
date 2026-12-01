@@ -4,7 +4,6 @@
 #include <array>
 #include <cstdint>
 #include <format>
-#include <functional>
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -47,7 +46,6 @@
 #include "group_key_dictionary.h"
 #include "grouping_sets_shape.h"
 #include "hash_join.h"
-#include "key_table.h"
 #include "materialized_table.h"
 #include "parallel_compute.h"
 #include "part_operators.h"
@@ -364,7 +362,6 @@ struct DictionaryGroupKey {
   int build_column;
   int group_column;
   std::shared_ptr<GroupKeyDictionary> dictionary;
-  bool guarded = false;
 };
 
 // Encode a lookup payload used only as a group key. Interning on the build preserves equality
@@ -483,144 +480,6 @@ std::vector<int> LiveGroupedComputeInput(const plan::GroupAggregateNode& group,
   return live;
 }
 
-// Carry integers through a chain of equijoins when their string payloads are read only
-// by the final group. A join key cannot be encoded: its other side uses the original values.
-std::vector<DictionaryGroupKey> FindLookupDictionaries(const plan::GroupAggregateNode& group,
-                                                       const plan::ScanNode& fact) {
-  constexpr int64_t kMinFactRows = 10'000'000;
-  if (fact.table == nullptr || fact.table->exact_row_count().value_or(0) < kMinFactRows ||
-      group.aggregates.size() != 1 || group.aggregates.front().kind != plan::AggKind::kSum) {
-    return {};
-  }
-  const auto& arg = group.aggregates.front().arg;
-  if (!arg || arg->id == plan::kNoColumnId) {
-    return {};
-  }
-  const auto type = arg->type;
-  const bool narrow_integer = plan::IsInteger(type) && type != plan::LogicalType::kHugeInt;
-  const bool narrow_decimal = type == plan::LogicalType::kDecimal &&
-                              type.width() <= plan::LogicalType::kMaxNarrowDecimalWidth;
-  if (!narrow_integer && !narrow_decimal) {
-    return {};
-  }
-  constexpr int64_t kMaxDictionaryKeys = 4;
-  const int64_t strings =
-      std::ranges::count(group.keys, plan::LogicalType::kVarchar, &plan::BoundColumn::type);
-  if (strings == 0 || strings > kMaxDictionaryKeys ||
-      std::ranges::contains(group.keys, plan::LogicalType::kDouble, &plan::BoundColumn::type)) {
-    return {};
-  }
-  std::vector<DictionaryGroupKey> keys;
-  std::vector<plan::ColumnId> read{arg->id};
-  const auto* node = group.input.get();
-  for (const auto* join = std::get_if<plan::JoinNode>(node); join != nullptr;
-       join = std::get_if<plan::JoinNode>(node)) {
-    if (join->kind != plan::JoinKind::kInner || join->keys.empty() || !join->residual.empty() ||
-        join->verify_dimension_business_field || join->routes_periods) {
-      return {};
-    }
-    for (const auto& key : join->keys) {
-      if (key.left.id == plan::kNoColumnId || key.right.id == plan::kNoColumnId) {
-        return {};
-      }
-      read.push_back(key.left.id);
-      read.push_back(key.right.id);
-    }
-    const auto& build_input = join->build == plan::BuildSide::kLeft ? join->left : join->right;
-    const auto* build = std::get_if<plan::ScanNode>(build_input.get());
-    if (build != nullptr && build->table != nullptr) {
-      constexpr int64_t kMaxDictionaryRows = 1'000'000;
-      const int64_t rows = build->table->exact_row_count().value_or(0);
-      if (rows > 0 && rows <= kMaxDictionaryRows) {
-        for (std::size_t i = 0; i < group.keys.size(); ++i) {
-          const auto& key = group.keys[i];
-          if (key.type != plan::LogicalType::kVarchar || key.id == plan::kNoColumnId ||
-              std::ranges::contains(read, key.id)) {
-            continue;
-          }
-          const auto field = std::ranges::find(build->ids, key.id);
-          if (field != build->ids.end()) {
-            keys.push_back({.join = join,
-                            .build_column = Narrow<int>(field - build->ids.begin()),
-                            .group_column = Narrow<int>(i),
-                            .dictionary = std::make_shared<GroupKeyDictionary>(),
-                            .guarded = true});
-          }
-        }
-      }
-    }
-    node = PipelineInput(*join);
-  }
-  if (std::get_if<plan::ScanNode>(node) != &fact || std::ssize(keys) != strings) {
-    return {};
-  }
-  return keys;
-}
-
-// Ordinary execution is built only by callers without a whole-query retry boundary or on retry.
-// The encoded aggregate publishes decoded batches, so both paths expose its ordinary schema.
-class GuardedLookupDictionaries final : public Operator {
- public:
-  using Factory = std::function<OperatorResult(ProfileNode*)>;
-
-  GuardedLookupDictionaries(std::unique_ptr<Operator> encoded, Factory ordinary, ProfileNode* slot)
-      : encoded_(std::move(encoded)), make_ordinary_(std::move(ordinary)), slot_(slot) {}
-
-  const std::shared_ptr<arrow::Schema>& output_schema() const override {
-    return encoded_->output_schema();
-  }
-
-  arrow::Status Open(ExecContext& ctx) override {
-    ARROW_RETURN_NOT_OK(Close());
-    auto opened = KeyTableNoBadAlloc([&] -> arrow::Status {
-      if (ctx.lookup_dictionaries_used == nullptr) {
-        if (ordinary_ == nullptr) {
-          ordinary_profile_ = slot_ == nullptr ? nullptr : slot_->Child(slot_->children().size());
-          ARROW_ASSIGN_OR_RAISE(ordinary_, make_ordinary_(ordinary_profile_));
-        }
-        active_ = ordinary_.get();
-      } else {
-        ctx.lookup_dictionaries_used->store(true, std::memory_order_relaxed);
-        active_ = encoded_.get();
-      }
-      if (slot_ != nullptr) {
-        slot_->set_fallback_plan(active_ == ordinary_.get() ? ordinary_profile_ : nullptr);
-      }
-      return active_->Open(ctx);
-    });
-    if (!opened.ok()) {
-      static_cast<void>(Close());
-    }
-    return opened;
-  }
-
-  arrow::Result<Batch> Next() override {
-    if (active_ == nullptr) {
-      return arrow::Status::Invalid("lookup dictionary group: Next() before Open()");
-    }
-    auto batch = KeyTableNoBadAlloc([&] { return active_->Next(); });
-    if (active_ == encoded_.get() && batch.status().IsCapacityError()) {
-      // Repeating a large dictionary value can exceed the decoded batch's offset capacity.
-      // The ordinary plan can use a different group layout and batch shape.
-      return arrow::Status::OutOfMemory(batch.status().message());
-    }
-    return batch;
-  }
-
-  arrow::Status Close() override {
-    auto* active = std::exchange(active_, nullptr);
-    return active == nullptr ? arrow::Status::OK() : active->Close();
-  }
-
- private:
-  std::unique_ptr<Operator> encoded_;
-  std::unique_ptr<Operator> ordinary_;
-  Factory make_ordinary_;
-  ProfileNode* slot_;
-  ProfileNode* ordinary_profile_ = nullptr;
-  Operator* active_ = nullptr;
-};
-
 // The pipelines of the parts a part pipeline reads: every part of the scan's table but those its
 // filters rule out by their statistics (part_pruning.h), in part order, numbered 0 .. count - 1.
 struct Parts {
@@ -650,7 +509,7 @@ arrow::Result<Parts> PartsOf(const plan::LogicalNodePtr& node, const plan::ScanN
 // drained.
 arrow::Result<std::shared_ptr<JoinBuild>> MakeJoinBuild(
     const plan::JoinNode& join, const JoinShape& shape, ProfileNode* slot,
-    std::span<const DictionaryGroupKey> dictionary_keys = {}) {
+    const DictionaryGroupKey* dictionary_key = nullptr) {
   if (slot != nullptr) {
     slot->set_name("HashBuild");
     slot->set_detail(plan::ExplainNode(plan::LogicalNode(join)));
@@ -726,20 +585,15 @@ arrow::Result<std::shared_ptr<JoinBuild>> MakeJoinBuild(
     build->SetBuildRowLimit(join.build_row_limit);
     return build;
   };
-  if (std::ranges::contains(dictionary_keys, &join, &DictionaryGroupKey::join)) {
+  if (dictionary_key != nullptr) {
     ARROW_ASSIGN_OR_RAISE(
         auto input, Build(shape.build, std::nullopt, slot == nullptr ? nullptr : slot->Child(0)));
-    for (const auto& key : dictionary_keys) {
-      if (key.join == &join) {
-        auto encoded = std::make_unique<EncodeLookupKey>(std::move(input), key.build_column,
-                                                         key.dictionary, key.guarded);
-        ARROW_RETURN_NOT_OK(encoded->Init());
-        input = std::move(encoded);
-      }
-    }
-    ARROW_ASSIGN_OR_RAISE(auto spec, spec_of(input->output_schema()));
+    auto encoded = std::make_unique<EncodeLookupKey>(std::move(input), dictionary_key->build_column,
+                                                     dictionary_key->dictionary);
+    ARROW_RETURN_NOT_OK(encoded->Init());
+    ARROW_ASSIGN_OR_RAISE(auto spec, spec_of(encoded->output_schema()));
     return with_row_limit(
-        std::make_shared<JoinBuild>(std::move(spec), std::move(input), slot, join.kind));
+        std::make_shared<JoinBuild>(std::move(spec), std::move(encoded), slot, join.kind));
   }
   if (const plan::ScanNode* scan = PipelineScan(shape.build)) {
     ARROW_ASSIGN_OR_RAISE(Parts parts, PartsOf(shape.build, *scan, slot));
@@ -774,11 +628,12 @@ arrow::Result<std::shared_ptr<const PipelineBuilds>> PipelineBuildsOf(
       continue;
     }
     ARROW_ASSIGN_OR_RAISE(const JoinShape shape, ShapeOf(*join));
+    const auto dictionary = std::ranges::find(dictionary_keys, join, &DictionaryGroupKey::join);
     ARROW_ASSIGN_OR_RAISE(
         auto build,
         MakeJoinBuild(*join, shape,
                       consumer == nullptr ? nullptr : consumer->Child(1 + builds->builds.size()),
-                      dictionary_keys));
+                      dictionary == dictionary_keys.end() ? nullptr : &*dictionary));
     if (join->routes_periods) {
       build->EnablePeriodRouting();
     }
@@ -2200,8 +2055,7 @@ struct Builder {
   }
   OperatorResult Grouped(const plan::GroupAggregateNode& node, bool check_widened_build,
                          const std::vector<plan::Predicate>* split = nullptr,
-                         ProfileNode* guard_profile = nullptr,
-                         bool allow_lookup_dictionaries = true) const {
+                         ProfileNode* guard_profile = nullptr) const {
     if (const plan::ScanNode* scan = PipelineScan(node.input)) {
       const auto* compute = std::get_if<plan::ComputeNode>(node.input.get());
       auto routed_sums = compute != nullptr && split == nullptr && !check_widened_build
@@ -2223,15 +2077,9 @@ struct Builder {
           }
         }
       }
-      std::vector<DictionaryGroupKey> dictionary_keys;
-      if (split == nullptr && above == nullptr && !check_widened_build) {
-        if (top_n == nullptr && allow_lookup_dictionaries) {
-          dictionary_keys = FindLookupDictionaries(node, *scan);
-        }
-        if (dictionary_keys.empty()) {
-          dictionary_keys = FindDictionaryGroupKeys(node, *scan);
-        }
-      }
+      const auto dictionary_keys = split == nullptr && above == nullptr && !check_widened_build
+                                       ? FindDictionaryGroupKeys(node, *scan)
+                                       : std::vector<DictionaryGroupKey>{};
       if (slot != nullptr && !dictionary_keys.empty()) {
         slot->Max("group_key_dictionaries", MetricUnit::kCount,
                   Narrow<int64_t>(dictionary_keys.size()));
@@ -2318,26 +2166,11 @@ struct Builder {
                          guard_profile == nullptr ? nullptr : guard_profile->Child(0));
       }
       auto grouped = WithBuilds(std::move(op), parts.builds, slot);
-      for (const auto& key : dictionary_keys) {
-        auto decoded = std::make_unique<DecodeGroupKey>(std::move(grouped), key.group_column,
-                                                        key.dictionary, slot);
+      for (const auto& dictionary : dictionary_keys) {
+        auto decoded = std::make_unique<DecodeGroupKey>(std::move(grouped), dictionary.group_column,
+                                                        dictionary.dictionary, slot);
         ARROW_RETURN_NOT_OK(decoded->Init());
         grouped = std::move(decoded);
-      }
-      if (!dictionary_keys.empty() && dictionary_keys.front().guarded) {
-        if (slot != nullptr) {
-          slot->Max("group_key_dictionary_columns", MetricUnit::kCount,
-                    std::ssize(dictionary_keys));
-        }
-        auto ordinary =
-            [saved = std::make_shared<const plan::LogicalNode>(node)](ProfileNode* ordinary_slot) {
-              return Profiled(
-                  Builder{.slot = ordinary_slot}.Grouped(std::get<plan::GroupAggregateNode>(*saved),
-                                                         false, nullptr, nullptr, false),
-                  saved, ordinary_slot);
-            };
-        return std::make_unique<GuardedLookupDictionaries>(std::move(grouped), std::move(ordinary),
-                                                           slot);
       }
       return grouped;
     }

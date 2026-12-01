@@ -64,9 +64,6 @@ struct ExecContext {
   // Set once a shared window result is retained. A null pointer requests the
   // existing aggregate-only sharing path.
   std::atomic<bool>* shared_window_used = nullptr;
-  // Set before preparing optional lookup dictionaries. A null pointer requests ordinary
-  // grouping for candidates that need the caller's memory retry.
-  std::atomic<bool>* lookup_dictionaries_used = nullptr;
   // Only a shared window producer can publish a sorted layout for its readers.
   RankNeighborLayout* rank_neighbors = nullptr;
 };

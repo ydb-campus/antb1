@@ -526,7 +526,8 @@ applies, and a declined build retries the independent readers.
 inputs can share the windowed result above a reusable aggregate. The matcher compares the window arguments,
 partition keys, ordering directions, NULL placement and frame. Reader predicates stay above the window.
 The shared result uses the existing 256 MiB cap. If retention fails or the shared result prevents a later
-allocation, retry with aggregate sharing below the independent windows.
+allocation, replan exact aggregate sharing below the independent windows. This retry can recover
+aggregate candidates covered by the original shared window.
 
 **Reusing rank order inside a window.** An exact whole-partition AVG can identify its groups from
 the rank sort when its partition keys form a prefix of that layout. The aggregate still reads
@@ -534,18 +535,12 @@ values in input order, including for checked wide sums. Large compatible windows
 independent rank partitions in parallel and keep the original output row positions.
 
 **Reading adjacent ranks.** Three readers of one shared window linked by inner equijoins can read
-consecutive ranks directly from the window's sorted row positions. The planner requires ordinary
+consecutive ranks directly from the window's sorted row positions through a scan profiled as
+`RankNeighbors`. The planner requires ordinary
 equality on every partition key, and the rank keys must cover the complete grouping key so each
 rank identifies one row. The reader keeps the original probe order, excludes NULL partition keys,
 and omits rows without both neighbors. If the layout cannot be retained, execution retries the
 original joins.
-
-**Encoding lookup group keys.** An exact SUM over a large fact scan and inner lookup joins can
-carry integer IDs for string group keys supplied by small builds. The planner requires every
-string group key to qualify and keeps join keys in their original representation. The aggregate
-decodes the grouped output using the original lookup values, including NULL and empty strings.
-Each dictionary has a bounded input size. The session retries ordinary grouping if it cannot
-allocate the encoded pipeline within the query budget.
 
 **Sharing a joined input across UNION ALL branches.** A top-N can share a repeated inner
 equijoin without residual predicates feeding independent aggregates. It drains every branch,
