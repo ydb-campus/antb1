@@ -3688,9 +3688,9 @@ class Binder {
       if (outer.has_value()) {
         return std::move(*outer);
       }
-    } else if (outer_encloses_ && call.arg.has_value()) {
-      ARROW_ASSIGN_OR_RAISE(const auto owner, OuterAggregateOwner(call));
-      if (owner.has_value() && (!has_preceding_scope_ || owner->scope != scope_.outer())) {
+    } else {
+      ARROW_ASSIGN_OR_RAISE(const auto owner, OutputAggregateOwner(call, clause_));
+      if (owner.has_value()) {
         return ForwardAggregate(call, *owner);
       }
     }
@@ -4103,10 +4103,13 @@ class Binder {
   [[nodiscard]] arrow::Result<Scope::AggregateOutput> BindEnclosingAggregate(
       const sql::AggregateCall& call);
   [[nodiscard]] arrow::Result<std::optional<Scope::OuterLookup>> OuterAggregateOwner(
-      const sql::AggregateCall& call) const;
+      const sql::AggregateCall& call, Clause clause) const;
+  [[nodiscard]] arrow::Result<std::optional<Scope::OuterLookup>> OutputAggregateOwner(
+      const sql::AggregateCall& call, Clause clause) const;
   [[nodiscard]] arrow::Result<std::optional<Typed>> SelectAggregateOwner(
       const sql::AggregateCall& call);
   [[nodiscard]] bool CanForwardAggregate(const Scope::OuterLookup& owner) const;
+  [[nodiscard]] bool HasLocalAggregate(const sql::Expr& expr, Clause clause) const;
   [[nodiscard]] bool IsLocalAggregateQuery() const;
   [[nodiscard]] static arrow::Status OuterAggregateError(Scope::SubqueryPlace place,
                                                          SourceSpan span);
@@ -4510,6 +4513,7 @@ class Binder {
     return BindEnclosingAggregate(call);
   };
   bool implicit_global_ = false;
+  bool local_aggregate_ = false;
   bool needs_global_rebind_ = false;
   std::set<ColumnId> forwarded_aggregate_ids_;
   const Scope::OuterLookup* aggregate_owner_ = nullptr;  // only during aggregate argument checks
@@ -4869,8 +4873,7 @@ arrow::Status Binder::BindSelectList() {
     }
     if (const auto* ref = std::get_if<sql::ColumnRef>(&expr)) {
       ARROW_ASSIGN_OR_RAISE(BoundColumn column, Resolve(*ref));
-      if (OuterSelectItem() &&
-          (exists_ != nullptr || HasGroupBy(stmt_) || IsLocalAggregateQuery()) &&
+      if (OuterSelectItem() && (exists_ != nullptr || HasGroupBy(stmt_) || local_aggregate_) &&
           !scope_.Find(column.id).has_value()) {
         // An enclosing value is constant for each binding and does not need an inner GROUP BY key.
         list.output.push_back(plan::OutputColumn{.name = item.alias.value_or(column.name)});
@@ -4905,8 +4908,7 @@ arrow::Status Binder::BindSelectList() {
     list.implicit_names.emplace_back();
     list.exprs.push_back(&expr);
   }
-  if (!HasGroupBy(stmt_) && (implicit_global_ || IsLocalAggregateQuery()) &&
-      first_column.has_value()) {
+  if (!HasGroupBy(stmt_) && (implicit_global_ || local_aggregate_) && first_column.has_value()) {
     return BindError(std::format("column '{}' must be inside an aggregate function: a query with "
                                  "aggregates cannot also select plain columns (there is no "
                                  "GROUP BY)",
@@ -8041,7 +8043,7 @@ arrow::Status Binder::CheckInsidePaddedLeft(const sql::Expr& conjunct, SourceSpa
 
 // An aggregate with only enclosing references belongs to the nearest block it reads.
 arrow::Result<std::optional<Scope::OuterLookup>> Binder::OuterAggregateOwner(
-    const sql::AggregateCall& call) const {
+    const sql::AggregateCall& call, Clause clause) const {
   std::vector<const sql::ColumnRef*> refs;
   if (call.arg.has_value()) {
     CollectRefs(**call.arg, refs);
@@ -8055,12 +8057,12 @@ arrow::Result<std::optional<Scope::OuterLookup>> Binder::OuterAggregateOwner(
     }
     const std::optional<Scope::OuterLookup> outer = scope_.LookUpOuter(*ref);
     if (ref->qualifier.empty() &&
-        (clause_ == Clause::kSelect || clause_ == Clause::kHaving || clause_ == Clause::kOrderBy)) {
+        (clause == Clause::kSelect || clause == Clause::kHaving || clause == Clause::kOrderBy)) {
       const auto alias = std::ranges::find_if(stmt_.items, [&](const sql::SelectItem& item) {
         return item.alias.has_value() && AsciiLower(*item.alias) == AsciiLower(ref->name);
       });
       if (alias != stmt_.items.end()) {
-        if (outer.has_value() && clause_ == Clause::kSelect &&
+        if (outer.has_value() && clause == Clause::kSelect &&
             alias->span.offset + alias->span.length > call.span.offset) {
           return BindError(
               std::format("SELECT alias '{}' cannot be referenced before it is defined", ref->name),
@@ -8086,33 +8088,41 @@ arrow::Result<std::optional<Scope::OuterLookup>> Binder::OuterAggregateOwner(
   return own ? std::nullopt : owner;
 }
 
+bool Binder::HasLocalAggregate(const sql::Expr& expr, Clause clause) const {
+  if (const auto* call = std::get_if<sql::AggregateCall>(&expr)) {
+    const auto owner = OutputAggregateOwner(*call, clause);
+    return !owner.ok() || !owner->has_value() || !CanForwardAggregate(**owner);
+  }
+  return std::ranges::any_of(sql::ChildExpressions(expr), [&](const sql::Expr* child) {
+    return HasLocalAggregate(*child, clause);
+  });
+}
+
 bool Binder::IsLocalAggregateQuery() const {
   if (!outer_encloses_ || !stmt_.having.empty()) {
     return IsAggregateQuery(stmt_);
   }
-  const auto local = [this](this const auto& self, const sql::Expr& expr) -> bool {
-    if (const auto* call = std::get_if<sql::AggregateCall>(&expr)) {
-      const auto owner = OuterAggregateOwner(*call);
-      return !owner.ok() || !owner->has_value() || !CanForwardAggregate(**owner);
-    }
-    return std::ranges::any_of(sql::ChildExpressions(expr),
-                               [&](const sql::Expr* child) { return self(*child); });
-  };
   return std::ranges::any_of(stmt_.items,
                              [&](const sql::SelectItem& item) {
-                               return item.expr() != nullptr && local(*item.expr());
+                               return item.expr() != nullptr &&
+                                      HasLocalAggregate(*item.expr(), Clause::kSelect);
                              }) ||
-         std::ranges::any_of(stmt_.order_by,
-                             [&](const sql::OrderItem& item) { return local(item.expr); });
+         std::ranges::any_of(stmt_.order_by, [&](const sql::OrderItem& item) {
+           return HasLocalAggregate(item.expr, Clause::kOrderBy);
+         });
 }
 
-arrow::Result<std::optional<Typed>> Binder::SelectAggregateOwner(const sql::AggregateCall& call) {
+arrow::Result<std::optional<Scope::OuterLookup>> Binder::OutputAggregateOwner(
+    const sql::AggregateCall& call, Clause clause) const {
   if (!outer_encloses_ || !call.arg.has_value()) {
     return std::nullopt;
   }
-  ARROW_ASSIGN_OR_RAISE(const auto owner, OuterAggregateOwner(call));
+  ARROW_ASSIGN_OR_RAISE(const auto owner, OuterAggregateOwner(call, clause));
   if (!owner.has_value() || (has_preceding_scope_ && owner->scope == scope_.outer())) {
     return std::nullopt;
+  }
+  if (!HasGroupBy(stmt_)) {
+    return owner;
   }
   // A correlated GROUP BY can bind the enclosing reference as this block's group key.
   std::vector<const sql::ColumnRef*> refs;
@@ -8139,6 +8149,15 @@ arrow::Result<std::optional<Typed>> Binder::SelectAggregateOwner(const sql::Aggr
                           [&](const sql::Expr* key) { return groups_argument(*key); })) {
     return std::nullopt;
   }
+  return owner;
+}
+
+arrow::Result<std::optional<Typed>> Binder::SelectAggregateOwner(const sql::AggregateCall& call) {
+  ARROW_ASSIGN_OR_RAISE(const auto owner, OutputAggregateOwner(call, Clause::kSelect));
+  if (!owner.has_value()) {
+    return std::nullopt;
+  }
+  ANTB1_CHECK(call.arg.has_value());
   if (CanForwardAggregate(*owner)) {
     ARROW_ASSIGN_OR_RAISE(Typed value, ForwardAggregate(call, *owner));
     return std::optional<Typed>{std::move(value)};
@@ -8175,7 +8194,7 @@ arrow::Status Binder::OuterAggregateError(Scope::SubqueryPlace place, SourceSpan
 }
 
 arrow::Result<Typed> Binder::AggregateInCondition(const sql::AggregateCall& call) const {
-  ARROW_ASSIGN_OR_RAISE(const auto owner, OuterAggregateOwner(call));
+  ARROW_ASSIGN_OR_RAISE(const auto owner, OuterAggregateOwner(call, clause_));
   if (!owner.has_value()) {
     return OuterAggregateError(Scope::SubqueryPlace::kCondition, call.span);
   }
@@ -9477,6 +9496,7 @@ arrow::Result<LogicalPlan> Binder::Bind() {
   });
   ARROW_RETURN_NOT_OK(GateCorrelatedExists());
   BuildBlocks();
+  local_aggregate_ = !HasGroupBy(stmt_) && IsLocalAggregateQuery();
   deferring_ = true;
   const arrow::Status items = BindSelectList();
   deferring_ = false;
@@ -9486,7 +9506,7 @@ arrow::Result<LogicalPlan> Binder::Bind() {
     shape_ = Shape::kGrouped;
     ARROW_RETURN_NOT_OK(BindGroupBy());
     ARROW_RETURN_NOT_OK(CheckGrouped());
-  } else if (implicit_global_ || IsLocalAggregateQuery() || !select_.aggregates.empty()) {
+  } else if (implicit_global_ || local_aggregate_ || !select_.aggregates.empty()) {
     shape_ = Shape::kGlobal;  // an aggregate anywhere or HAVING makes one row, even of constants
   }
   if (stmt_.limit.has_value() && *stmt_.limit < 0) {

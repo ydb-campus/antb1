@@ -2358,10 +2358,78 @@ NULL	6
 
 # Binding an enclosing aggregate's own uncorrelated scalar argument must restore the child's scope.
 query I rowsort
-SELECT CASE WHEN 1 IN (SELECT SUM(o.id + (SELECT COUNT(*) FROM cities j)) FROM cities i WHERE i.ct_id = 1) THEN 1 ELSE 0 END AS x FROM edge o
+SELECT CASE WHEN 7 IN (SELECT SUM(o.id + (SELECT COUNT(*) FROM cities j)) FROM cities i WHERE i.ct_id = 1) THEN 1 ELSE 0 END AS x FROM edge o WHERE o.id = 1
 ----
 INTEGER
-0
+1
+
+# A child's HAVING reads the same enclosing aggregate as its WHERE equality. The inner
+# COUNT is local, and a rejected HAVING row produces a NULL scalar.
+query I rowsort
+SELECT (SELECT COUNT(*) FROM cities i WHERE i.ct_id = MAX(o.ct_id) HAVING MAX(o.ct_id) > 0) FROM cities o
+----
+BIGINT
+1
+
+query I rowsort
+SELECT (SELECT COUNT(*) FROM cities i WHERE i.ct_id = MAX(o.ct_id) HAVING MAX(o.ct_id) > 100) FROM cities o
+----
+BIGINT
+NULL
+
+# Forwarded SUM with a constant addition computes its rewritten value even without an owner HAVING.
+query I rowsort
+SELECT CASE WHEN EXISTS (SELECT 1 FROM cities i WHERE i.ct_id < SUM(o.ct_id + 1)) THEN 1 ELSE 0 END FROM cities o
+----
+INTEGER
+1
+
+# EXISTS discards the item but binding that item still determines the block's aggregate shape.
+# Its input is empty, so a projection would make EXISTS false and a global aggregate makes it true.
+query I rowsort
+SELECT CASE WHEN EXISTS (SELECT (SELECT COUNT(*) FROM cities i WHERE i.ct_id < MAX(m.zn_city)) FROM zones m WHERE m.zn_id < 0) THEN 1 ELSE 0 END FROM cities o WHERE o.ct_id = 1
+----
+INTEGER
+1
+
+# An empty owner produces a NULL probe and the correlation leaves an empty set.
+query I rowsort
+SELECT CASE WHEN MAX(o.ct_id) IN (SELECT i.ct_id FROM cities i WHERE i.ct_id = MAX(o.ct_id)) THEN 1 WHEN MAX(o.ct_id) NOT IN (SELECT i.ct_id FROM cities i WHERE i.ct_id = MAX(o.ct_id)) THEN 2 ELSE 3 END FROM cities o WHERE o.ct_id < 0
+----
+INTEGER
+2
+
+query I rowsort
+SELECT CASE WHEN EXISTS (SELECT 1 FROM cities i WHERE i.ct_id = COUNT(DISTINCT o.ct_id)) THEN 1 ELSE 0 END FROM cities o
+----
+INTEGER
+1
+
+# DuckDB binds the aggregate locally when the subquery groups by its argument.
+# antb1 refuses the bare enclosing GROUP BY column before reaching the aggregate.
+pending SQ13
+query I rowsort
+SELECT (SELECT COUNT(*) FROM cities i GROUP BY o.ct_id HAVING SUM(o.ct_id) > 0) FROM cities o
+----
+BIGINT
+6
+6
+6
+6
+6
+6
+
+pending SQ13
+query I rowsort
+SELECT (SELECT COUNT(*) FROM cities i GROUP BY o.ct_id ORDER BY MAX(o.ct_id) LIMIT 1) FROM cities o
+----
+BIGINT
+6
+6
+6
+6
+6
+6
 
 # A scalar inside the enclosing aggregate's argument sees the owner's input rows, before grouping.
 query I rowsort

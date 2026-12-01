@@ -9125,6 +9125,28 @@ TEST(BinderTest, GroupedMembershipConjunctSharesMarkWithSelectAndOrderBy) {
   }
 }
 
+TEST(BinderTest, AnEnclosingAggregateDoesNotMakeTheChildSingleRow) {
+  const auto bound = BindSql("SELECT (SELECT MAX(t.i32) FROM u) FROM t", MakeCatalog());
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto explain = Explain(*bound);
+  EXPECT_EQ(CountOf(explain, "DependentJoin SINGLE"), 1U) << explain;
+  EXPECT_EQ(CountOf(explain, "Aggregate MAX(i32)"), 1U) << explain;
+  EXPECT_TRUE(FreeVariables(*bound->root).empty()) << explain;
+  EXPECT_EQ(PositionMismatch(*bound), std::nullopt) << explain;
+}
+
+TEST(BinderTest, AForwardedAggregateReusesTheOwnerSelectAggregate) {
+  const auto bound = BindSql(
+      "SELECT MAX(t.i32), (SELECT COUNT(*) FROM u WHERE u.i32 = MAX(t.i32)) FROM t", MakeCatalog());
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto explain = Explain(*bound);
+  EXPECT_EQ(CountOf(explain, "DependentJoin ONE-ROW"), 1U) << explain;
+  EXPECT_EQ(CountOf(explain, "MAX(i32)"), 1U) << explain;
+  const auto optimized = Optimize(*bound);
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+  EXPECT_EQ(PositionMismatch(*optimized), std::nullopt) << Explain(*optimized);
+}
+
 TEST(BinderTest, GroupedScalarValueIsSharedBySelectHavingAndOrderBy) {
   const auto bound = BindSql(
       "SELECT (SELECT COUNT(*) FROM u WHERE u.i16 = t.i16) + COUNT(*) AS n FROM t "
