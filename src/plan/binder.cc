@@ -12,6 +12,7 @@
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <ranges>
 #include <set>
 #include <span>
 #include <string>
@@ -4057,6 +4058,7 @@ class Binder {
     // The ids its plan reads from the blocks enclosing it (FreeVariables): empty exactly when it is
     // not correlated. One text binds to the ids its outer names resolve to (ADR 0041's SQ5).
     std::vector<ColumnId> free;
+    bool used_group_alias = false;
   };
   arrow::Result<SubqueryBlock> BindSubqueryBlock(const SubqueryConjunct& form, bool having,
                                                  bool where_exists = false);
@@ -4317,19 +4319,67 @@ class Binder {
 
   bool alias_fallback_ = false;  // binding an ORDER BY or HAVING expression
 
-  [[nodiscard]] bool ReadsEnclosingSelectAlias(
-      const sql::ColumnRef& ref, const std::optional<Scope::OuterLookup>& outer) const {
+  [[nodiscard]] const Scope::GroupOutput::Alias* FindEnclosingSelectAlias(
+      const sql::ColumnRef& ref) const {
     const Scope* enclosing = scope_.outer();
     if (!outer_encloses_ || has_preceding_scope_ || !ref.qualifier.empty() ||
         enclosing == nullptr || !enclosing->group_output().has_value()) {
-      return false;
+      return nullptr;
     }
     const auto name = AsciiLower(ref.name);
-    return std::ranges::any_of(enclosing->group_output()->aliases, [&](const auto& alias) {
-      return (alias.visible || (outer.has_value() && outer->scope == enclosing)) &&
-             AsciiLower(alias.name) == name;
-    });
+    const auto aliases = enclosing->group_output()->aliases;
+    // DuckDB selects the last item with this alias, even when it is a forward reference.
+    for (const auto& alias : std::views::reverse(aliases)) {
+      if (AsciiLower(alias.name) == name) {
+        return &alias;
+      }
+    }
+    return nullptr;
   }
+
+  [[nodiscard]] arrow::Result<BoundColumn> ResolveEnclosingSelectAlias(
+      const sql::ColumnRef& ref, const Scope::GroupOutput::Alias& alias,
+      const std::optional<Scope::OuterLookup>& outer) const {
+    *alias.used = true;
+    const bool collides = outer.has_value() && outer->scope == scope_.outer();
+    if (alias.in_having && (collides || !alias.visible)) {
+      return BindError(
+          std::format("HAVING clause cannot reference alias '{}' in correlated subquery", ref.name),
+          ref.span);
+    }
+    if (collides) {
+      return NotGrouped(WrittenName(ref), ref.span);
+    }
+    if (!alias.visible) {
+      return BindError(
+          std::format("SELECT alias '{}' cannot be referenced before it is defined", ref.name),
+          ref.span);
+    }
+    const auto names_relation = [&](const Scope& scope, Visibility visible) {
+      const auto bindings = std::span(scope.bindings());
+      return std::ranges::any_of(bindings.first(std::min(visible.end, bindings.size())),
+                                 [&](const Binding& binding) { return binding.Named(ref.name); });
+    };
+    if (names_relation(scope_, visible_) ||
+        names_relation(*scope_.outer(), scope_.outer_visibility())) {
+      return UnsupportedError("row-valued FROM references are not supported", ref.span);
+    }
+    if (alias.positional_conflict) {
+      return UnsupportedError(
+          "correlation through a grouping alias named after its ordinal is "
+          "not supported",
+          ref.span);
+    }
+    if ((!WhereClause(clause_) && !OuterSelectItem()) || aggregate_argument_ ||
+        !alias.key.has_value()) {
+      return UnsupportedError(
+          "correlation through an enclosing select alias requires a grouped key", ref.span);
+    }
+    return *alias.key;
+  }
+
+  [[nodiscard]] std::vector<Scope::GroupOutput::Alias> GroupedSubqueryAliases(SourceSpan subquery,
+                                                                              bool& used) const;
 
   // Every name resolves through here, so that no clause can forget the visibility it binds in: an
   // ON sees only its own join group and the comma siblings before it (rule 10 of ADR 0022), every
@@ -4340,20 +4390,22 @@ class Binder {
   [[nodiscard]] arrow::Result<BoundColumn> Resolve(const sql::ColumnRef& ref,
                                                    std::string* expr_name = nullptr) const {
     auto resolved = scope_.Resolve(ref, visible_);
-    if (resolved.ok() || (ref.qualifier.empty() && FindAlias(select_, ref.name).has_value())) {
+    if (resolved.ok()) {
       return resolved;
     }
-    // Only a name this block does not have at all is an outer reference. One that is ambiguous
-    // here, or whose column has no engine type, keeps its own error: an enclosing block that
-    // happens to have the name must not turn a bind error into a refusal, nor make an ambiguous
-    // name silently read the outer column.
+    // A name present in FROM keeps its own error. An inner ON cannot see this block's
+    // select aliases when looking for an enclosing grouping key.
     if (scope_.LookUp(ref, visible_).outcome != Lookup::Outcome::kMissing) {
       return resolved;
     }
+    const auto* enclosing_alias = FindEnclosingSelectAlias(ref);
+    if (ref.qualifier.empty() && FindAlias(select_, ref.name).has_value() &&
+        (clause_ != Clause::kInnerOn || enclosing_alias == nullptr)) {
+      return resolved;
+    }
     const std::optional<Scope::OuterLookup> outer = scope_.LookUpOuter(ref);
-    if (ReadsEnclosingSelectAlias(ref, outer)) {
-      return UnsupportedError("correlation through an enclosing select alias is not supported",
-                              ref.span);
+    if (enclosing_alias != nullptr) {
+      return ResolveEnclosingSelectAlias(ref, *enclosing_alias, outer);
     }
     if (!outer.has_value()) {
       return resolved;  // no enclosing block has the name: a bind error, as rule 9 says
@@ -4414,9 +4466,11 @@ class Binder {
   // which makes its conjunct one for the block-top filter rather than one to classify by the
   // relations it reads (ADR 0023). A name a select alias of this block also has is that alias, as
   // in Resolve.
-  [[nodiscard]] bool ReadsOuterColumn(const sql::Expr& expr, Visibility visible) const {
-    return ReadsOuterColumnWith(expr, visible, [this](const sql::ColumnRef& ref) {
-      return FindAlias(select_, ref.name).has_value();
+  [[nodiscard]] bool ReadsOuterColumn(const sql::Expr& expr, Visibility visible,
+                                      Clause clause) const {
+    return ReadsOuterColumnWith(expr, visible, [this, clause](const sql::ColumnRef& ref) {
+      return FindAlias(select_, ref.name).has_value() &&
+             (clause != Clause::kInnerOn || FindEnclosingSelectAlias(ref) == nullptr);
     });
   }
   // ReadsOuterColumn, with `is_alias` telling whether an unqualified reference names a select
@@ -4432,7 +4486,8 @@ class Binder {
     CollectRefs(expr, refs);
     return std::ranges::any_of(refs, [&](const sql::ColumnRef* ref) {
       return scope_.LookUp(*ref, visible).outcome == Lookup::Outcome::kMissing &&
-             !(ref->qualifier.empty() && is_alias(*ref)) && scope_.LookUpOuter(*ref).has_value();
+             !(ref->qualifier.empty() && is_alias(*ref)) &&
+             (scope_.LookUpOuter(*ref).has_value() || FindEnclosingSelectAlias(*ref) != nullptr);
     });
   }
 
@@ -4446,12 +4501,12 @@ class Binder {
   [[nodiscard]] bool Correlated() const {
     if (!correlated_.has_value()) {
       correlated_ = std::ranges::any_of(stmt_.where, [this](const sql::Expr& conjunct) {
-        return ReadsOuterColumn(conjunct, Visibility{});
+        return ReadsOuterColumn(conjunct, Visibility{}, Clause::kWhere);
       });
       for (std::size_t i = 0; i < stmt_.from.size() && !*correlated_; ++i) {
         const Visibility on = OnVisibility(stmt_.from, i);
         correlated_ = std::ranges::any_of(stmt_.from[i].on, [this, on](const sql::Expr& conjunct) {
-          return ReadsOuterColumn(conjunct, on);
+          return ReadsOuterColumn(conjunct, on, Clause::kInnerOn);
         });
       }
     }
@@ -4682,7 +4737,12 @@ class Binder {
     std::optional<std::size_t> on_position;
     bool enclosing_probe_checked = false;
     bool bound_in_having = false;
+    std::optional<Clause> alias_clause;
     ColumnId replaceable_membership_mark = kNoColumnId;
+
+    [[nodiscard]] bool AliasScopeMatches(Clause clause) const {
+      return !alias_clause.has_value() || alias_clause == clause;
+    }
 
     [[nodiscard]] bool MatchesMembership(const sql::SubqueryExpr& query, const Expr& operand,
                                          std::optional<std::size_t> slot, bool window) const {
@@ -6947,6 +7007,83 @@ std::optional<BoundColumn> Binder::MiddleEqualityKey(ColumnId outer) const {
   return it->second;
 }
 
+std::vector<Scope::GroupOutput::Alias> Binder::GroupedSubqueryAliases(SourceSpan subquery,
+                                                                      bool& used) const {
+  std::vector<Scope::GroupOutput::Alias> aliases;
+  if (std::ranges::none_of(select_.aliases, [](const auto& alias) { return alias.has_value(); })) {
+    return aliases;
+  }
+  // DuckDB distinguishes an alias named by GROUP BY from one merely selected over a key.
+  // An ordinal for that same item before its first bare alias changes the correlated value.
+  struct GroupAliasUse {
+    bool ordinal = false;
+    bool named = false;
+    bool conflict = false;
+  };
+  std::vector<GroupAliasUse> grouping(select_.aliases.size());
+  const auto remember_key = [&](const sql::Expr& key) {
+    if (const auto* ref = std::get_if<sql::ColumnRef>(&key);
+        ref != nullptr && ref->qualifier.empty()) {
+      if (const auto index = FindAlias(select_, ref->name); index.has_value()) {
+        auto& use = grouping[*index];
+        if (!use.named) {
+          use.conflict = use.ordinal;
+          use.named = true;
+        }
+      }
+    } else if (const auto* literal = std::get_if<sql::Literal>(&key); literal != nullptr) {
+      const auto result = PositionOf(*literal, select_, "GROUP BY");
+      if (result.ok()) {
+        const auto& position = *result;
+        if (position.has_value()) {
+          grouping[*position].ordinal = true;
+        }
+      }
+    }
+  };
+  for (const sql::Expr& key : stmt_.group_by) {
+    remember_key(key);
+  }
+  for (const sql::Expr* key : sql::GroupingExprs(stmt_.grouping)) {
+    remember_key(*key);
+  }
+  for (std::size_t i = 0; i < select_.aliases.size(); ++i) {
+    const auto& name = select_.aliases[i];
+    if (!name.has_value()) {
+      continue;
+    }
+    const SourceSpan item = select_.spans[i];
+    Scope::GroupOutput::Alias alias{
+        .name = *name,
+        .visible = clause_ == Clause::kOrderBy ||
+                   (clause_ == Clause::kSelect && item.offset + item.length <= subquery.offset) ||
+                   (clause_ == Clause::kHaving && grouping[i].named),
+        .in_having = clause_ == Clause::kHaving,
+        .positional_conflict = grouping[i].conflict,
+        .used = &used};
+    if (alias.visible) {
+      const auto [kind, index] = select_.items[i];
+      if (kind == ItemKind::kColumn) {
+        const auto& column = select_.columns[index];
+        if (const auto key = KeyOf(column.id); key.has_value()) {
+          BoundColumn output = column;
+          output.id = key_ids_[*key];
+          alias.key = std::move(output);
+          alias.stored_as_float = scope_.StoredAsFloat(column.id);
+        }
+      } else if (kind == ItemKind::kExpression && index < select_.expr_columns.size()) {
+        const auto& column = select_.expr_columns[index];
+        if (std::ranges::contains(key_ids_, column.id)) {
+          alias.key = column;
+          alias.stored_as_float = select_.output[i].stored_as_float;
+        }
+      }
+    }
+    aliases.push_back(std::move(alias));
+  }
+  return aliases;
+}
+
 arrow::Result<Binder::SubqueryBlock> Binder::BindSubqueryBlock(const SubqueryConjunct& form,
                                                                bool having, bool where_exists) {
   // CheckConjuncts accepted this conjunct, and it runs over the same conjuncts: a Binder with no
@@ -6994,35 +7131,11 @@ arrow::Result<Binder::SubqueryBlock> Binder::BindSubqueryBlock(const SubqueryCon
   const auto previous_group = parent->group_output();
   parent->set_subquery_place(place);
   parent->set_group_output(std::nullopt);
-  std::vector<Scope::GroupOutput::Alias> aliases;
+  bool used_group_alias = false;
+  const auto aliases = grouped_value
+                           ? GroupedSubqueryAliases(form.subquery->op_span, used_group_alias)
+                           : std::vector<Scope::GroupOutput::Alias>{};
   if (grouped_value) {
-    if (clause_ == Clause::kHaving) {
-      // HAVING can see a select alias through a GROUP BY key that names it.
-      const auto add_group_alias = [&](const sql::Expr& key) {
-        if (const auto* ref = std::get_if<sql::ColumnRef>(&key);
-            ref != nullptr && ref->qualifier.empty() && FindAlias(select_, ref->name)) {
-          aliases.push_back({.name = ref->name, .visible = true});
-        }
-      };
-      for (const sql::Expr& key : stmt_.group_by) {
-        add_group_alias(key);
-      }
-      for (const sql::Expr* key : sql::GroupingExprs(stmt_.grouping)) {
-        add_group_alias(*key);
-      }
-    }
-    // SELECT sees previous items and ORDER BY sees the whole list. Even an alias the
-    // clause cannot read can collide with a FROM name.
-    for (std::size_t i = 0; i < select_.aliases.size(); ++i) {
-      const SourceSpan item = select_.spans[i];
-      if (const auto& alias = select_.aliases[i]; alias.has_value()) {
-        aliases.push_back(
-            {.name = *alias,
-             .visible = clause_ == Clause::kOrderBy ||
-                        (clause_ == Clause::kSelect &&
-                         item.offset + item.length <= form.subquery->op_span.offset)});
-      }
-    }
     parent->set_group_output(
         Scope::GroupOutput{.input = keys_, .output = key_ids_, .aliases = aliases});
   }
@@ -7080,7 +7193,8 @@ arrow::Result<Binder::SubqueryBlock> Binder::BindSubqueryBlock(const SubqueryCon
                            .type = LogicalType::kBigInt,
                            .correlated = true,
                            .used_middle_key = exists.used_middle_key,
-                           .free = std::move(free)};
+                           .free = std::move(free),
+                           .used_group_alias = used_group_alias};
     }
     // An uncorrelated EXISTS is DuckDB's own plan (ADR 0041's decision 5): COUNT(*) over LIMIT 1 of
     // the block, a one-row value, without the block's select list (WithoutSelectList).
@@ -7103,7 +7217,8 @@ arrow::Result<Binder::SubqueryBlock> Binder::BindSubqueryBlock(const SubqueryCon
                                                  .stored_as_float = false},
                          .type = LogicalType::kBigInt,
                          .correlated = false,
-                         .free = {}};
+                         .free = {},
+                         .used_group_alias = used_group_alias};
   }
   // The column count first, whatever the shape: a subquery of two columns is DuckDB's bind error.
   if (bound.columns.size() != 1) {
@@ -7169,7 +7284,8 @@ arrow::Result<Binder::SubqueryBlock> Binder::BindSubqueryBlock(const SubqueryCon
                        .type = type,
                        .correlated = correlated,
                        .used_middle_key = exists.used_middle_key,
-                       .free = std::move(free)};
+                       .free = std::move(free),
+                       .used_group_alias = used_group_alias};
 }
 
 template <class BindFn>
@@ -7299,7 +7415,7 @@ arrow::Status Binder::JoinSubquery(const sql::Expr& conjunct, const SubqueryConj
     const auto known = std::ranges::find_if(values_, [&](const BoundValue& value) {
       return value.MatchesMembership(*form.subquery, *bound.expr, std::nullopt,
                                      /*window=*/false) &&
-             value.free == block.free;
+             value.AliasScopeMatches(clause_) && value.free == block.free;
     });
     SlotFilter filter{.exprs = {}, .ids = {}, .filter = {}, .span = conjunct.span()};
     Typed mark;
@@ -7314,15 +7430,17 @@ arrow::Status Binder::JoinSubquery(const sql::Expr& conjunct, const SubqueryConj
       join.mark = filter.join_replacement->mark;
       mark = ColumnLeaf(join.mark, LogicalType::kBoolean, ExprName(conjunct),
                         /*stored_as_float=*/false);
-      values_.push_back(BoundValue{.block = std::nullopt,
-                                   .written = *form.subquery,
-                                   .value = mark,
-                                   .probe = bound.expr,
-                                   .right = join.right.get(),
-                                   .free = std::move(block.free),
-                                   .on_position = on_position_,
-                                   .bound_in_having = true,
-                                   .replaceable_membership_mark = join.mark});
+      values_.push_back(
+          BoundValue{.block = std::nullopt,
+                     .written = *form.subquery,
+                     .value = mark,
+                     .probe = bound.expr,
+                     .right = join.right.get(),
+                     .free = std::move(block.free),
+                     .on_position = on_position_,
+                     .bound_in_having = true,
+                     .alias_clause = block.used_group_alias ? std::optional(clause_) : std::nullopt,
+                     .replaceable_membership_mark = join.mark});
       group_slot_.emplace_back(std::move(join));
     }
     if (form.negated) {
@@ -7649,7 +7767,8 @@ Binder::BoundValue* Binder::FindValue(const sql::SubqueryExpr& s, bool group,
   const std::optional<std::size_t> block = group ? std::nullopt : std::optional(RowBlock());
   const auto found = std::ranges::find_if(values_, [&](const BoundValue& bound) {
     return bound.post_window == PostWindow() && bound.block == block &&
-           SameSubquery(bound.written, s) && (!also || also(bound));
+           bound.AliasScopeMatches(clause_) && SameSubquery(bound.written, s) &&
+           (!also || also(bound));
   });
   return found == values_.end() ? nullptr : &*found;
 }
@@ -7794,16 +7913,18 @@ Typed Binder::PlantValue(const sql::SubqueryExpr& s, SubqueryBlock block, bool g
   } else {
     ValueSlot(group).emplace_back(std::move(join));
   }
-  values_.push_back(BoundValue{.block = group ? std::nullopt : std::optional(RowBlock()),
-                               .post_window = PostWindow(),
-                               .written = s,
-                               .value = value,
-                               .probe = nullptr,
-                               .right = right,
-                               .deferred = deferred,
-                               .free = std::move(block.free),
-                               .on_position = dependent ? on_position_ : std::nullopt,
-                               .bound_in_having = clause_ == Clause::kHaving});
+  values_.push_back(
+      BoundValue{.block = group ? std::nullopt : std::optional(RowBlock()),
+                 .post_window = PostWindow(),
+                 .written = s,
+                 .value = value,
+                 .probe = nullptr,
+                 .right = right,
+                 .deferred = deferred,
+                 .free = std::move(block.free),
+                 .on_position = dependent ? on_position_ : std::nullopt,
+                 .bound_in_having = clause_ == Clause::kHaving,
+                 .alias_clause = block.used_group_alias ? std::optional(clause_) : std::nullopt});
   return value;
 }
 
@@ -7865,7 +7986,7 @@ arrow::Result<Typed> Binder::MarkValue(const sql::SubqueryExpr& s, const BindFn&
   // must not hide; an aggregate in it before the rule below, as a top-level IN conjunct's.
   ANTB1_CHECK(s.operand.has_value());  // the parser writes no kIn node without one
   const sql::Expr& operand = **s.operand;
-  const bool reads_enclosing = ReadsOuterColumn(operand, visible_);
+  const bool reads_enclosing = ReadsOuterColumn(operand, visible_, clause_);
   const bool enclosing_mark = reads_enclosing && !outer_membership_conjunct_ && !group &&
                               in_correlated_ && clause_ == Clause::kWhere;
   const auto outer_probe = [&] -> arrow::Status {
@@ -7905,7 +8026,8 @@ arrow::Result<Typed> Binder::MarkValue(const sql::SubqueryExpr& s, const BindFn&
   written.negated = false;
   const std::optional<std::size_t> block = group ? std::nullopt : std::optional(RowBlock());
   const auto same_mark = [&](const BoundValue& bound) {
-    return bound.MatchesMembership(written, *probe.expr, block, PostWindow());
+    return bound.AliasScopeMatches(clause_) &&
+           bound.MatchesMembership(written, *probe.expr, block, PostWindow());
   };
   const bool grouped_value = group && shape_ == Shape::kGrouped;
   const bool in_having = clause_ == Clause::kHaving;
@@ -8014,17 +8136,19 @@ arrow::Result<Typed> Binder::MarkValue(const sql::SubqueryExpr& s, const BindFn&
   } else {
     ValueSlot(group).emplace_back(std::move(join));
   }
-  values_.push_back(BoundValue{.block = block,
-                               .post_window = PostWindow(),
-                               .written = std::move(written),
-                               .value = value,
-                               .probe = probe.expr,
-                               .right = right,
-                               .deferred = deferred,
-                               .free = std::move(bound.free),
-                               .on_position = bound.correlated ? on_position_ : std::nullopt,
-                               .enclosing_probe_checked = enclosing_mark,
-                               .bound_in_having = in_having});
+  values_.push_back(
+      BoundValue{.block = block,
+                 .post_window = PostWindow(),
+                 .written = std::move(written),
+                 .value = value,
+                 .probe = probe.expr,
+                 .right = right,
+                 .deferred = deferred,
+                 .free = std::move(bound.free),
+                 .on_position = bound.correlated ? on_position_ : std::nullopt,
+                 .enclosing_probe_checked = enclosing_mark,
+                 .bound_in_having = in_having,
+                 .alias_clause = bound.used_group_alias ? std::optional(clause_) : std::nullopt});
   return value;
 }
 
@@ -8071,7 +8195,7 @@ arrow::Result<std::optional<Scope::OuterLookup>> Binder::OuterAggregateOwner(
         return scope_.Resolve(*ref, visible_).status();
       }
     }
-    if (ReadsEnclosingSelectAlias(*ref, outer)) {
+    if (FindEnclosingSelectAlias(*ref) != nullptr) {
       return UnsupportedError("correlation through an enclosing select alias is not supported",
                               ref->span);
     }
@@ -8272,7 +8396,7 @@ arrow::Status Binder::BindValueConjunct(const sql::Expr& conjunct, SourceSpan el
 arrow::Status Binder::BindRowConjunct(const sql::Expr& conjunct, SourceSpan element) {
   const std::optional<SubqueryConjunct> form = AsSubqueryConjunct(conjunct);
   const bool in = form.has_value() && !form->scalar() && !form->exists();
-  const bool outer = ReadsOuterColumn(conjunct, visible_);
+  const bool outer = ReadsOuterColumn(conjunct, visible_, clause_);
   // An aggregate in an IN's probe, which the parser admits only inside a subquery in HAVING:
   // binding the probe reaches it, and AggregateInCondition judges it by the block it belongs to
   // (ADR 0041's decision 23), before the rule below would read its outer columns as the probe's.
@@ -9065,7 +9189,8 @@ arrow::Status Binder::BindSelectExpressions() {
     const sql::Expr& written = *select_.exprs[index];
     // Bind unused subquery values and enclosing references for their errors without evaluating
     // them. An aggregate still runs when EXISTS drops its output (D32).
-    const bool outer_exists_item = exists_ != nullptr && ReadsOuterColumn(written, visible_);
+    const bool outer_exists_item =
+        exists_ != nullptr && ReadsOuterColumn(written, visible_, clause_);
     if (exists_ != nullptr && !stmt_.distinct &&
         (HoldsSubquery(written) || (outer_exists_item && !ContainsAggregate(written))) &&
         !ReadOutsideItems(i)) {

@@ -93,9 +93,14 @@ SELECT date_trunc('month', tr_day) AS m, MIN(tr_fare) FROM trips GROUP BY 1 ORDE
   block's grouped FROM columns in `HAVING`, a select item or `ORDER BY` (SQ13). A rolled-up key supplies NULL.
   A correlated reference to an ungrouped column is a bind error. A subquery can also read a supported
   aggregate of its immediate enclosing block (SQ13). Above a global aggregation the subquery can only
-  correlate through those aggregate results. Correlation through an enclosing select alias still exits 4.
-  The alias refusal includes an unqualified reference that matches both an explicit
-  select alias and a FROM column. A qualified reference can read the grouped FROM column.
+  correlate through those aggregate results. A grouped block can also expose a grouping key through an
+  explicit select alias. A subquery in the select list can use an earlier alias, one in `ORDER BY` can use
+  any alias, and one in `HAVING` can use an alias named by a bare `GROUP BY` key. The subquery's own
+  columns take precedence. An unqualified reference that matches both an enclosing explicit alias
+  and a FROM column is a bind error. A qualified reference can read the grouped FROM column.
+  Aliases of other select expressions and aliases inside an enclosing aggregate's argument still exit 4.
+  A bare name that refers to a whole FROM row also exits 4. If a GROUP BY ordinal precedes the same
+  item's alias among the grouping keys, correlation through that alias exits 4.
   Other unsupported placements exit 4, including an `IN` subquery outside a condition (a BOOLEAN value,
   `SELECT x IN (query)` or `(x IN (query)) IS NULL`), one whose `x` is the `NULL` literal, reads an enclosing
   block or is correlated, every quantified comparison but `= ANY`, `= SOME` and `<> ALL` (or `!= ALL`) over a

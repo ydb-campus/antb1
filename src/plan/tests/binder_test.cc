@@ -1330,6 +1330,12 @@ INSTANTIATE_TEST_SUITE_P(
         ErrorCase{"SELECT t.i16 AS grp, (SELECT COUNT(*) FROM u WHERE u.i16 < MAX(grp)) "
                   "FROM t GROUP BY t.i16",
                   kUnsupported, "grp", "correlation through an enclosing select alias"},
+        ErrorCase{"SELECT t.i16 AS ok, (SELECT COUNT(*) FROM ok WHERE ok.i16 = OK) "
+                  "FROM t GROUP BY t.i16",
+                  kUnsupported, "OK", "row-valued FROM references are not supported"},
+        ErrorCase{"SELECT t.i16 AS t, (SELECT COUNT(*) FROM ok WHERE ok.i16 = T) "
+                  "FROM t GROUP BY t.i16",
+                  kUnsupported, "T", "row-valued FROM references are not supported"},
         // A correlated value inside a FULL JOIN's left input remains unsupported.
         ErrorCase{"SELECT t.i16 FROM t JOIN u ON t.i16 = u.i16 AND u.i32 > (SELECT MIN(dec.i) FROM "
                   "dec WHERE dec.i = u.i32) + 1 FULL JOIN ok ON u.i16 = ok.i16",
@@ -9142,6 +9148,19 @@ TEST(BinderTest, AForwardedAggregateReusesTheOwnerSelectAggregate) {
   const auto explain = Explain(*bound);
   EXPECT_EQ(CountOf(explain, "DependentJoin ONE-ROW"), 1U) << explain;
   EXPECT_EQ(CountOf(explain, "MAX(i32)"), 1U) << explain;
+  const auto optimized = Optimize(*bound);
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+  EXPECT_EQ(PositionMismatch(*optimized), std::nullopt) << Explain(*optimized);
+}
+
+TEST(BinderTest, AnEnclosingAliasReadsTheGroupingOutput) {
+  const auto bound = BindSql(
+      "SELECT t.i16 AS grp, (SELECT COUNT(*) FROM u WHERE u.i16 = grp) "
+      "FROM t GROUP BY t.i16",
+      MakeCatalog());
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  EXPECT_TRUE(FreeVariables(*bound->root).empty()) << Explain(*bound);
+  EXPECT_EQ(PositionMismatch(*bound), std::nullopt) << Explain(*bound);
   const auto optimized = Optimize(*bound);
   ASSERT_TRUE(optimized.ok()) << optimized.status();
   EXPECT_EQ(PositionMismatch(*optimized), std::nullopt) << Explain(*optimized);
