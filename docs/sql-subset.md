@@ -107,8 +107,10 @@ SELECT date_trunc('month', tr_day) AS m, MIN(tr_fare) FROM trips GROUP BY 1 ORDE
   inside a condition of `WHERE`, of an inner `ON` or of `HAVING` (under `AND`, `OR`, `NOT` and `CASE WHEN`) and in a
   `CASE WHEN` of such a select item or `ORDER BY` item, though not a value of its own (`SELECT EXISTS (query)`); a
   correlated one anywhere inside a condition of `WHERE` or of an inner `ON`, and in a `CASE WHEN` of a select item, an
-  `ORDER BY` item, a `GROUP BY` key or an aggregate's argument that reads a column (ADR 0041's SQ8a, below), but not in
-  `HAVING` nor above a block's aggregation (SQ13); `TRY_CAST`, a
+  `ORDER BY` item, a `GROUP BY` key or an aggregate's argument that reads a column (ADR 0041's SQ8a, below). Above
+  grouping, correlated `EXISTS` can read grouped FROM columns in `HAVING` or in a `CASE WHEN` in a select item or
+  `ORDER BY` (SQ13). It retains the scalar slice's restrictions on enclosing aliases and window compositions.
+  Correlated `EXISTS` above a global aggregation, `TRY_CAST`, a
   lateral reference, more than 256
   relations counting every sub-plan and every subquery: exit code 4 as well. A query in parentheses that starts with
   neither
@@ -756,8 +758,8 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
   without an inner equivalent, a correlated scalar subquery with `LIMIT` or `OFFSET` or whose outer
   column has neither an inner equivalent nor a supported scalar binding domain, an `IN` or `NOT IN` conjunct in a
   correlated scalar subquery's `HAVING`, or a compound with an arm that reads an enclosing block.
-  In the enclosing block's `HAVING`, scalar correlation through grouped FROM columns is supported.
-  Correlated `EXISTS`, correlated membership and scalar correlation above a global aggregate still exit 4.
+  In the enclosing block's `HAVING`, scalar and `EXISTS` correlation through grouped FROM columns is supported.
+  Correlated membership above grouping and correlation above a global aggregate still exit 4.
   An `IN`/`NOT IN` conjunct whose probe reads only the enclosing block and whose set is independent is answered:
   a column probe (possibly widened exactly) uses an equivalent inner column when a same-type correlation key
   supplies one, including inside grouped or static aggregates and EXISTS with OFFSET. Otherwise its three-valued
@@ -791,10 +793,12 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
   where one occurrence is a direct operand, unless its names resolve differently (decision 10): the `ON`s of two comma
   groups resolve a name in their own groups first, so one text there can be two values, and a copy in `WHERE`, which
   sees more FROM items than an inner `ON`, binds again and reports its own bind errors (an ambiguous name). A correlated
-  scalar value in `HAVING`, a select item or `ORDER BY` can read grouped columns (SQ13). The join sees the
-  grouping output, including NULL in the sets that roll up the key. A scalar value used only by the select list
-  or sort runs after the enclosing `HAVING`. Scalar correlation over a global aggregate and correlated `EXISTS`
-  above aggregation still exit 4. SQ8c also answers a nested correlated scalar value
+  scalar value or `EXISTS` condition in a grouped block's `HAVING`, select item or `ORDER BY` can read grouped
+  columns (SQ13). The join sees the grouping output, including NULL where a grouping set rolls up the key.
+  A scalar value or existence mark used only by the select list or sort runs after the enclosing `HAVING`.
+  A standalone `HAVING EXISTS` or `HAVING NOT EXISTS` can use a semi or anti join when both inputs are safe
+  to skip and the predicate's mark has no other consumer.
+  Correlation above a global aggregate still exits 4. SQ8c also answers a nested correlated scalar value
   or EXISTS in a conjunct that reads the enclosing block itself: each nested subquery binds to its immediate
   enclosing block, and the outer reference stays in the containing block's correlated filter. The existing key
   and representative requirements still apply. In a nested `[NOT] EXISTS` conjunct in the `WHERE` of an
