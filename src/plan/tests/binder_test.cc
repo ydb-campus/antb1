@@ -1264,6 +1264,15 @@ INSTANTIATE_TEST_SUITE_P(
         ErrorCase{"SELECT i32 FROM t GROUP BY i32 HAVING MIN(i16) = "
                   "(SELECT MIN(u.i16) FROM u WHERE u.i32 = t.i64)",
                   kBind, "t.i64", "must appear in the GROUP BY clause"},
+        ErrorCase{"SELECT COUNT(*) FROM t HAVING COUNT(*) > "
+                  "(SELECT COUNT(*) FROM u WHERE u.i32 = t.i32)",
+                  kUnsupported, "(", "a correlated subquery in HAVING is not supported"},
+        ErrorCase{"SELECT RANK() OVER (), (SELECT COUNT(*) FROM u WHERE u.i32 = t.i32) "
+                  "FROM t GROUP BY t.i32",
+                  kUnsupported, "(", "W11g/SQ17"},
+        ErrorCase{"SELECT RANK() OVER () FROM t GROUP BY t.i32 ORDER BY "
+                  "(SELECT COUNT(*) FROM u WHERE u.i32 = t.i32)",
+                  kUnsupported, "(", "W11g/SQ17"},
         // ADR 0041's decision 23: an aggregate in a WHERE or ON inside a subquery that a HAVING
         // encloses belongs to the nearest block whose columns it reads. The enclosing block's,
         // through its HAVING, is an outer aggregate (SQ13); one of the subquery's own columns, of
@@ -8962,6 +8971,28 @@ TEST(BinderTest, GroupedScalarValueIsSharedBySelectHavingAndOrderBy) {
   const auto optimized = Optimize(*bound);
   ASSERT_TRUE(optimized.ok()) << optimized.status();
   EXPECT_EQ(PositionMismatch(*optimized), std::nullopt) << Explain(*optimized);
+}
+
+TEST(BinderTest, NestedGroupedHavingBindsEachScalarOnce) {
+  constexpr int kDepth = 8;
+  auto sql =
+      std::format("SELECT COUNT(*) FROM t q{0} WHERE q{0}.i16 = q{1}.i16", kDepth, kDepth - 1);
+  for (int level = kDepth - 1; level > 0; --level) {
+    sql = std::format(
+        "SELECT COUNT(*) FROM t q{0} WHERE q{0}.i16 = q{1}.i16 "
+        "GROUP BY q{0}.i16 HAVING COUNT(*) >= ({2})",
+        level, level - 1, sql);
+  }
+  const auto bound =
+      BindSql(std::format("SELECT COUNT(*) FROM t q0 GROUP BY q0.i16 HAVING COUNT(*) >= ({})", sql),
+              MakeCatalog());
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  EXPECT_EQ(CountOf(Explain(*bound), "DependentJoin"), static_cast<std::size_t>(kDepth));
+  // A discarded rebind still consumes ids. Each level needs only its table columns and
+  // the ids for its filter, grouping key, aggregate and projection.
+  EXPECT_LT(std::to_underlying(MaxColumnId(*bound->root)),
+            Narrow<std::uint32_t>(24 * (kDepth + 1)));
+  EXPECT_EQ(PositionMismatch(*bound), std::nullopt);
 }
 
 TEST(BinderTest, ScalarAggregateWidensItsEqualityKeyWithoutABindingDomain) {

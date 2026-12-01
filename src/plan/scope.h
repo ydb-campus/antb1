@@ -300,6 +300,7 @@ class Scope {
     std::span<const BoundColumn> input;
     std::span<const ColumnId> output;
     std::span<const Alias> aliases;
+    // Like Binder::KeyOf, match the input id rather than comparing written names.
     [[nodiscard]] std::optional<ColumnId> OutputOf(ColumnId id) const;
     [[nodiscard]] ColumnId InputOf(ColumnId id) const;
   };

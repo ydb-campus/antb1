@@ -91,12 +91,13 @@ SELECT date_trunc('month', tr_day) AS m, MIN(tr_fare) FROM trips GROUP BY 1 ORDE
   read a column, in any block (SQ5b), and must be an aggregate over every row — no `GROUP BY`, `LIMIT` or `OFFSET`, each
   of which could leave no row or several (a `HAVING` is answered, below). Above grouping it can read the enclosing
   block's grouped FROM columns in `HAVING`, a select item or `ORDER BY` (SQ13). A rolled-up key supplies NULL.
-  A correlated reference to an ungrouped column is a bind error. Correlation above a global aggregation
-  and correlation through an enclosing select alias still require SQ13, as do enclosing aggregates used inside
-  the correlated block. Other unsupported placements
-  exit 4, including an `IN` subquery outside a condition (a
-  BOOLEAN value, `SELECT x IN (query)` or `(x IN (query)) IS NULL`), one whose `x` is the `NULL` literal, reads an
-  enclosing block or is correlated, every quantified comparison but `= ANY`, `= SOME` and `<> ALL` (or `!= ALL`) over a
+  A correlated reference to an ungrouped column is a bind error. Correlation above a global aggregation,
+  correlation through an enclosing select alias, and enclosing aggregates used inside the correlated block
+  still require SQ13. The alias refusal includes an unqualified reference that matches both an explicit
+  select alias and a FROM column. A qualified reference can read the grouped FROM column.
+  Other unsupported placements exit 4, including an `IN` subquery outside a condition (a BOOLEAN value,
+  `SELECT x IN (query)` or `(x IN (query)) IS NULL`), one whose `x` is the `NULL` literal, reads an enclosing
+  block or is correlated, every quantified comparison but `= ANY`, `= SOME` and `<> ALL` (or `!= ALL`) over a
   query (`< ANY`, `= ALL`), a value written inside a `ROLLUP`, `CUBE` or `GROUPING SETS` element (a plain key next to
   them, and an alias or a position of a value item inside them, are answered), as an aggregate's whole argument or in
   one of values and literals alone (`SUM((query))`, until constant aggregate arguments), an `IN` over the aggregate of a
@@ -754,9 +755,9 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
   is exit code 4: a correlated `EXISTS` whose grouping or offset needs an outer column
   without an inner equivalent, a correlated scalar subquery with `LIMIT` or `OFFSET` or whose outer
   column has neither an inner equivalent nor a supported scalar binding domain, an `IN` or `NOT IN` conjunct in a
-  correlated scalar subquery's `HAVING`, a compound
-  with an arm that reads an enclosing block; at the subquery
-  for one in `HAVING`, whose outer references would read the outer block's groups and not its rows.
+  correlated scalar subquery's `HAVING`, or a compound with an arm that reads an enclosing block.
+  In the enclosing block's `HAVING`, scalar correlation through grouped FROM columns is supported.
+  Correlated `EXISTS`, correlated membership and scalar correlation above a global aggregate still exit 4.
   An `IN`/`NOT IN` conjunct whose probe reads only the enclosing block and whose set is independent is answered:
   a column probe (possibly widened exactly) uses an equivalent inner column when a same-type correlation key
   supplies one, including inside grouped or static aggregates and EXISTS with OFFSET. Otherwise its three-valued
@@ -794,7 +795,7 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
   grouping output, including NULL in the sets that roll up the key. A scalar value used only by the select list
   or sort runs after the enclosing `HAVING`. Scalar correlation over a global aggregate and correlated `EXISTS`
   above aggregation still exit 4. SQ8c also answers a nested correlated scalar value
-or EXISTS in a conjunct that reads the enclosing block itself: each nested subquery binds to its immediate
+  or EXISTS in a conjunct that reads the enclosing block itself: each nested subquery binds to its immediate
   enclosing block, and the outer reference stays in the containing block's correlated filter. The existing key
   and representative requirements still apply. In a nested `[NOT] EXISTS` conjunct in the `WHERE` of an
   `EXISTS`, `IN` or `NOT IN` block, an ordinary equality between an inner column and a column two blocks

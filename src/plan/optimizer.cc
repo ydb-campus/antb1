@@ -642,6 +642,22 @@ class ComputeSafety {
         const auto index = Narrow<std::size_t>(at - project->ids.begin());
         return RangeFor(project->input, project->columns.at(index).id);
       }
+      // Group outputs keep the input key's non-NULL bounds. Grouping sets can
+      // also produce NULL, which does not widen the range of non-NULL operands.
+      const auto key_range = [&](const auto& group) -> const ColumnRange* {
+        const auto at = std::ranges::find(group.key_ids, id);
+        if (at == group.key_ids.end()) {
+          return nullptr;
+        }
+        const auto index = Narrow<std::size_t>(at - group.key_ids.begin());
+        return RangeFor(group.input, group.keys.at(index).id);
+      };
+      if (const auto* group = std::get_if<GroupAggregateNode>(node.get())) {
+        return key_range(*group);
+      }
+      if (const auto* group = std::get_if<GroupingSetsNode>(node.get())) {
+        return key_range(*group);
+      }
     }
     if (const auto* join = std::get_if<JoinNode>(node.get());
         join != nullptr && (join->kind == JoinKind::kInner ||

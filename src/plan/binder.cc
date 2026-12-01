@@ -4339,7 +4339,7 @@ class Binder {
     }
     const bool checking_aggregate =
         aggregate_owner_ != nullptr || scope_.checks_aggregate_argument();
-    const auto resolve_outer = [&]() -> arrow::Result<BoundColumn> {
+    const auto resolve_outer = [&] -> arrow::Result<BoundColumn> {
       ARROW_ASSIGN_OR_RAISE(auto column, outer->scope->Resolve(ref, outer->visible));
       if (const auto& group = outer->scope->group_output(); group && !checking_aggregate) {
         const auto output = group->OutputOf(column.id);
@@ -4645,6 +4645,7 @@ class Binder {
     std::vector<ColumnId> free;
     std::optional<std::size_t> on_position;
     bool enclosing_probe_checked = false;
+    bool bound_in_having = false;
   };
   std::vector<BoundValue> values_;
   // The marks and the correlated values (ADR 0041's SQ7a, SQ5b) the select list plants -- its bare
@@ -6962,9 +6963,9 @@ arrow::Result<Binder::SubqueryBlock> Binder::BindSubqueryBlock(const SubqueryCon
     // clause cannot read can collide with a FROM name.
     for (std::size_t i = 0; i < select_.aliases.size(); ++i) {
       const SourceSpan item = select_.spans[i];
-      if (select_.aliases[i].has_value()) {
+      if (const auto& alias = select_.aliases[i]; alias.has_value()) {
         aliases.push_back(
-            {.name = *select_.aliases[i],
+            {.name = *alias,
              .visible = clause_ == Clause::kOrderBy ||
                         (clause_ == Clause::kSelect &&
                          item.offset + item.length <= form.subquery->op_span.offset)});
@@ -7592,13 +7593,16 @@ arrow::Result<Typed> Binder::SubqueryValue(const sql::SubqueryExpr& s, bool grou
   // an inner ON before it, or the ON of another comma group, which resolves a name in its own group
   // first -- it is bound again below, for this occurrence's own bind errors, and matched by the ids
   // it reads.
-  if (BoundValue* const same = FindValue(s, group,
-                                         [this](const BoundValue& bound) {
-                                           return !bound.free.empty() &&
-                                                  bound.on_position == on_position_;
-                                         });
-      same != nullptr &&
-      !(group && shape_ == Shape::kGrouped && s.kind == sql::SubqueryExpr::Kind::kScalar)) {
+  const bool grouped_scalar =
+      group && shape_ == Shape::kGrouped && s.kind == sql::SubqueryExpr::Kind::kScalar;
+  const bool in_having = clause_ == Clause::kHaving;
+  if (BoundValue* const same =
+          FindValue(s, group,
+                    [&](const BoundValue& bound) {
+                      return !bound.free.empty() && bound.on_position == on_position_ &&
+                             (!grouped_scalar || (in_having && bound.bound_in_having));
+                    });
+      same != nullptr) {
     // A dry run returns before Admit, as below. Since SQ5b no refusal is left for one to meet here:
     // in_correlated_ is set only inside BindCorrelatedConjunct, which no dry run enters, and a
     // value or a mark is remembered inside a padded unit's left input only by a bind that is then
@@ -7630,6 +7634,7 @@ arrow::Result<Typed> Binder::SubqueryValue(const sql::SubqueryExpr& s, bool grou
     if (BoundValue* const bound_alike = FindValue(
             s, group, [&bound](const BoundValue& known) { return known.free == bound.free; });
         bound_alike != nullptr) {
+      bound_alike->bound_in_having |= in_having;
       TakeFromTail(*bound_alike, group);
       return bound_alike->value;
     }
@@ -7677,7 +7682,8 @@ Typed Binder::PlantValue(const sql::SubqueryExpr& s, SubqueryBlock block, bool g
                                .right = right,
                                .deferred = deferred,
                                .free = std::move(block.free),
-                               .on_position = dependent ? on_position_ : std::nullopt});
+                               .on_position = dependent ? on_position_ : std::nullopt,
+                               .bound_in_having = clause_ == Clause::kHaving});
   return value;
 }
 
@@ -9012,7 +9018,7 @@ arrow::Status Binder::BindGroupConjunct(const sql::Expr& conjunct, const BindFn&
       value = known->value;
     } else {
       ARROW_ASSIGN_OR_RAISE(SubqueryBlock block, BindSubqueryBlock(*form, /*having=*/true));
-      ANTB1_CHECK(!form->exists() || !block.correlated);
+      ANTB1_CHECK(!(form->exists() && block.correlated));
       value = PlantValue(*form->subquery, std::move(block), /*group=*/true);
     }
     if (form->exists()) {
