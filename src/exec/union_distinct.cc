@@ -224,8 +224,8 @@ arrow::Status DistinctSet::Append(const std::shared_ptr<arrow::RecordBatch>& row
     int64_t window = kWindowRows;
     if (limit.has_value()) {
       const int64_t route_bytes = static_cast<int64_t>(sizeof(std::uint64_t)) +
-                                  (kind_ == Kind::kIntersect && input_ != 0 ? 1 : 2) *
-                                      static_cast<int64_t>(sizeof(std::uint32_t));
+                                  ((kind_ == Kind::kIntersect && input_ != 0 ? 1 : 2) *
+                                   static_cast<int64_t>(sizeof(std::uint32_t)));
       const auto available = *limit - ctx_.budget->bytes_allocated();
       window = std::clamp<int64_t>(available / (2 * route_bytes), 1, kWindowRows);
       if (pending_rows_ >= window) {
