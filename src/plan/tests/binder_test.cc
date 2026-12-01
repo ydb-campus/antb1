@@ -1172,7 +1172,7 @@ INSTANTIATE_TEST_SUITE_P(
         ErrorCase{"SELECT nope FROM t WHERE EXISTS (SELECT u.i16 FROM u WHERE u.i32 = t.i32 "
                   "GROUP BY u.i16)",
                   kBind, "nope", "column 'nope' does not exist"},
-        ErrorCase{"SELECT i32, COUNT(*) FROM t GROUP BY i32 HAVING EXISTS "
+        ErrorCase{"SELECT COUNT(*) FROM t HAVING EXISTS "
                   "(SELECT u.i16 FROM u WHERE u.i32 = t.i32)",
                   kUnsupported, "EXISTS", "EXISTS in HAVING is not supported"},
         // The block's own bind errors are no longer hidden by its shape...
@@ -1405,10 +1405,9 @@ INSTANTIATE_TEST_SUITE_P(
                   "t.i32)",
                   kBind, "t.i32", "must appear in the GROUP BY clause"},
         ErrorCase{
-            "SELECT i16, CASE WHEN EXISTS (SELECT 1 FROM u WHERE u.i16 = t.i16) THEN 1 ELSE 0 "
+            "SELECT i16, CASE WHEN EXISTS (SELECT 1 FROM u WHERE u.i32 = t.i32) THEN 1 ELSE 0 "
             "END FROM t GROUP BY i16",
-            kUnsupported, "EXISTS",
-            "a correlated EXISTS over a query block's aggregates is not supported"},
+            kBind, "t.i32", "must appear in the GROUP BY clause"},
         // An IN list's values read no column: a subquery's value among literals (ADR 0041's SQ1),
         // typed as DuckDB types the list, all its values in one type.
         ErrorCase{"SELECT i16 FROM t WHERE i32 IN ((SELECT COUNT(*) FROM u), i16)", kUnsupported,
@@ -1484,10 +1483,10 @@ INSTANTIATE_TEST_SUITE_P(
                   "u.i32 LIMIT 1) FROM u)",
                   kUnsupported, "(", "with LIMIT or OFFSET"},
         // A correlated EXISTS's mark stands in a select item as a correlated value does (ADR
-        // 0041's SQ8a, SQ5b), but not over the block's aggregates (SQ13), nor alone in an
+        // 0041's SQ8a, SQ5b), but not over a global aggregate (SQ13), nor alone in an
         // aggregate's argument (as `SUM((q))`).
-        ErrorCase{"SELECT i64, CASE WHEN EXISTS (SELECT 1 FROM u WHERE u.i64 = t.i64) THEN 1 ELSE "
-                  "0 END FROM t GROUP BY i64",
+        ErrorCase{"SELECT COUNT(*), CASE WHEN EXISTS (SELECT 1 FROM u WHERE u.i64 = t.i64) "
+                  "THEN 1 ELSE 0 END FROM t",
                   kUnsupported, "EXISTS", "over a query block's aggregates"},
         ErrorCase{"SELECT SUM(CASE WHEN EXISTS (SELECT 1 FROM u WHERE u.i64 = t.i64) THEN 1 ELSE 0 "
                   "END) FROM t",
@@ -8957,6 +8956,86 @@ INSTANTIATE_TEST_SUITE_P(
         ErrorCase{"SELECT i16, (SELECT COUNT(*) FROM u WHERE u.i64 < t.i64) FROM t ORDER BY nope",
                   kBind, "nope", "column 'nope' does not exist"}));
 
+TEST(BinderTest, GroupedExistsMarkCanServeTheSelectListAndHaving) {
+  const auto bound = BindSql(
+      "SELECT CASE WHEN EXISTS (SELECT 1 FROM u WHERE u.i16 = t.i16) THEN 1 ELSE 0 END "
+      "FROM t GROUP BY ROLLUP(t.i16) HAVING EXISTS (SELECT 1 FROM u WHERE u.i16 = t.i16)",
+      MakeCatalog());
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto explain = Explain(*bound);
+  EXPECT_EQ(CountOf(explain, "DependentJoin MARK"), 1U) << explain;
+  EXPECT_TRUE(FreeVariables(*bound->root).empty()) << explain;
+  EXPECT_EQ(PositionMismatch(*bound), std::nullopt) << explain;
+  const auto optimized = Optimize(*bound);
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+  EXPECT_EQ(PositionMismatch(*optimized), std::nullopt) << Explain(*optimized);
+}
+
+TEST(BinderTest, StandaloneGroupedExistsUsesAnExistenceJoin) {
+  auto catalog = MakeCatalog();
+  ASSERT_TRUE(
+      catalog.Register("tiny", std::make_shared<FakeTable>(testing::AllTypesSchema(), 6)).ok());
+  ASSERT_TRUE(
+      catalog.Register("large", std::make_shared<FakeTable>(testing::AllTypesSchema(), 8192)).ok());
+  for (const bool negated : {false, true}) {
+    const auto bound =
+        BindSql(std::format("SELECT o.i32 FROM tiny o GROUP BY o.i32 HAVING {}EXISTS "
+                            "(SELECT 1 FROM large i WHERE i.i32 = o.i32)",
+                            negated ? "NOT " : ""),
+                catalog);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto optimized = Optimize(*bound);
+    ASSERT_TRUE(optimized.ok()) << optimized.status();
+    const auto* join = testing::FirstJoin(*optimized);
+    ASSERT_NE(join, nullptr) << Explain(*optimized);
+    EXPECT_EQ(join->kind, negated ? JoinKind::kAnti : JoinKind::kSemi) << Explain(*optimized);
+    if (!negated) {
+      // The 6-to-8192 estimate clears the default build-side ratio.
+      EXPECT_EQ(join->build, BuildSide::kLeft) << Explain(*optimized);
+    }
+    EXPECT_EQ(PositionMismatch(*optimized), std::nullopt) << Explain(*optimized);
+  }
+}
+
+TEST(BinderTest, ConsecutiveGroupedExistsUseExistenceJoins) {
+  const auto bound = BindSql(
+      "SELECT t.i32 FROM t GROUP BY t.i32 "
+      "HAVING EXISTS (SELECT 1 FROM u WHERE u.i32 = t.i32) "
+      "AND NOT EXISTS (SELECT 1 FROM t i WHERE i.i32 = t.i32)",
+      MakeCatalog());
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto optimized = Optimize(*bound);
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+  const auto explain = Explain(*optimized);
+  EXPECT_EQ(CountOf(explain, "Join SEMI"), 1U) << explain;
+  EXPECT_EQ(CountOf(explain, "Join ANTI"), 1U) << explain;
+  EXPECT_EQ(PositionMismatch(*optimized), std::nullopt) << explain;
+}
+
+TEST(BinderTest, GroupedExistsRetainsMarksWhenEvaluationOrderMatters) {
+  for (const auto& [sql, marks] :
+       {std::pair{"SELECT t.i32, SUM(CAST(t.i64 AS SMALLINT)) FROM t GROUP BY t.i32 "
+                  "HAVING EXISTS (SELECT 1 FROM u WHERE u.i32 = t.i32)",
+                  1U},
+        std::pair{"SELECT t.i32 FROM t GROUP BY t.i32, CAST(t.i64 AS SMALLINT) "
+                  "HAVING EXISTS (SELECT 1 FROM u WHERE u.i32 = t.i32)",
+                  1U},
+        std::pair{"SELECT t.i32, SUM(t.d) FROM t GROUP BY t.i32 "
+                  "HAVING EXISTS (SELECT 1 FROM u WHERE u.i32 = t.i32)",
+                  1U},
+        std::pair{"SELECT t.i32 FROM t GROUP BY t.i32 "
+                  "HAVING EXISTS (SELECT 1 FROM u WHERE u.i32 = t.i32 "
+                  "AND u.i64 + 9223372036854775807 > t.i32) "
+                  "AND EXISTS (SELECT 1 FROM t i WHERE i.i32 = t.i32)",
+                  2U}}) {
+    SCOPED_TRACE(sql);
+    const auto bound = BindSql(sql, MakeCatalog());
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto explain = Explain(*bound);
+    EXPECT_EQ(CountOf(explain, "DependentJoin MARK"), marks) << explain;
+  }
+}
+
 TEST(BinderTest, GroupedScalarValueIsSharedBySelectHavingAndOrderBy) {
   const auto bound = BindSql(
       "SELECT (SELECT COUNT(*) FROM u WHERE u.i16 = t.i16) + COUNT(*) AS n FROM t "
@@ -9534,14 +9613,13 @@ TEST(BinderTest, TheGroupBySpeculationReadsAKeysMark) {
   }
 }
 
-// What SQ8b leaves refused, each in its words: a mark in
-// HAVING or over the block's aggregates (SQ13),
+// Remaining refusals for a correlated mark: over a global aggregate (SQ13),
 // inside a padded unit's ON, in a LEFT JOIN's ON and as a
 // BOOLEAN value (decision 3).
 INSTANTIATE_TEST_SUITE_P(
     CorrelatedExistsMarks, BindErrorTest,
     ::testing::Values(
-        ErrorCase{"SELECT i16, COUNT(*) FROM t GROUP BY i16 HAVING COUNT(*) > 1 OR EXISTS (SELECT "
+        ErrorCase{"SELECT COUNT(*) FROM t HAVING COUNT(*) > 1 OR EXISTS (SELECT "
                   "1 FROM u WHERE u.i16 = t.i16)",
                   kUnsupported, "EXISTS", "EXISTS in HAVING is not supported"},
         ErrorCase{"SELECT t.i16 FROM t LEFT JOIN ok ON ok.i16 = t.i16 AND (EXISTS (SELECT 1 FROM u "
@@ -9703,7 +9781,7 @@ TEST(BinderTest, ProjectedInputCorrelationPreservesAncestorCteVisibility) {
   EXPECT_TRUE(bound.status().message().contains("a lateral qualified column")) << bound.status();
 }
 
-TEST(BinderTest, ProjectedInputCorrelationRejectsExistsAboveGrouping) {
+TEST(BinderTest, ProjectedInputCorrelationBindsExistsAboveGrouping) {
   const Catalog catalog = MakeCatalog();
   constexpr const char* kHaving =
       "SELECT t.i32 FROM t GROUP BY t.i32 "
@@ -9714,11 +9792,11 @@ TEST(BinderTest, ProjectedInputCorrelationRejectsExistsAboveGrouping) {
   for (const char* sql : {kHaving, kGroupedItem}) {
     SCOPED_TRACE(sql);
     const auto bound = BindSql(sql, catalog);
-    ASSERT_FALSE(bound.ok());
-    const auto detail = GetSqlError(bound.status());
-    ASSERT_NE(detail, nullptr) << bound.status();
-    EXPECT_EQ(detail->kind(), kUnsupported);
-    EXPECT_EQ(SpanText(sql, bound.status()), "EXISTS");
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    EXPECT_TRUE(FreeVariables(*bound->root).empty());
+    const auto optimized = Optimize(*bound);
+    ASSERT_TRUE(optimized.ok()) << optimized.status();
+    EXPECT_EQ(PositionMismatch(*optimized), std::nullopt) << Explain(*optimized);
   }
 }
 
