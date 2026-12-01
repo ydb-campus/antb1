@@ -1194,16 +1194,17 @@ TEST_F(SharedBuildsTest, EncodesComputedLookupLabelsBeforeGroupingAndDecodesBefo
   EXPECT_EQ(MetricSum(read_profile, "group_key_dictionary_values"), 0);
 }
 
-TEST_F(SharedBuildsTest, EncodesIndependentGroupLabelsAcrossAJoinChain) {
+TEST_F(SharedBuildsTest, PlansDenseJoinWindowsForGroupedLiveColumnCompaction) {
   const auto fact_schema =
       arrow::schema({arrow::field("a", arrow::int64()), arrow::field("b", arrow::int64()),
                      arrow::field("v", arrow::int64())});
   const auto facts = std::make_shared<MemoryTable>(
       fact_schema,
       arrow::RecordBatchVector{arrow::RecordBatch::Make(
-          fact_schema, 5,
-          {testing::Int64s({1, 2, 3, 3, 4}), testing::Int64s({1, 2, 3, 2, 1}),
-           testing::Int64s({4, 5, 6, 8, 9})})},
+          fact_schema, 16,
+          {testing::Int64s({1, 2, 3, 3, 1, 2, 3, 3, 1, 2, 3, 3, 1, 2, 3, 4}),
+           testing::Int64s({1, 2, 3, 2, 1, 2, 3, 2, 1, 2, 3, 2, 1, 2, 4, 1}),
+           testing::Int64s({4, 5, 6, 8, 4, 5, 6, 8, 4, 5, 6, 8, 4, 5, 6, 9})})},
       true);
   const auto labels_schema =
       arrow::schema({arrow::field("k", arrow::int64()), arrow::field("label", arrow::binary())});
@@ -1219,28 +1220,43 @@ TEST_F(SharedBuildsTest, EncodesIndependentGroupLabelsAcrossAJoinChain) {
   ASSERT_TRUE(catalog.Register("facts", facts).ok());
   ASSERT_TRUE(catalog.Register("label_a", table("a")).ok());
   ASSERT_TRUE(catalog.Register("label_b", table("b")).ok());
-  const auto parsed = sql::Parse(
-      "SELECT la.label,lb.label,SUM(f.v+1) FROM facts f "
-      "JOIN label_a la ON f.a=la.k JOIN label_b lb ON f.b=lb.k "
-      "GROUP BY la.label,lb.label ORDER BY la.label,lb.label");
-  ASSERT_TRUE(parsed.has_value());
-  const auto run = [&](int64_t count,
+  constexpr std::string_view kFrom =
+      " FROM facts f JOIN label_a la ON f.a=la.k JOIN label_b lb ON f.b=lb.k ";
+  const auto grouped = std::format(
+      "SELECT la.label,lb.label,SUM(CASE WHEN f.v<5 THEN 1 ELSE 0 END) AS low,"
+      "SUM(CASE WHEN f.v>=5 THEN 1 ELSE 0 END) AS high,SUM(f.v) AS total{}"
+      "GROUP BY la.label,lb.label ORDER BY la.label,lb.label",
+      kFrom);
+  const auto run = [&](std::string_view sql, int64_t count, int64_t batch_size,
                        ProfileNode& profile) -> arrow::Result<std::shared_ptr<arrow::Table>> {
     facts->set_claimed_rows(count);
+    const auto parsed = sql::Parse(sql);
+    if (!parsed) {
+      return arrow::Status::Invalid("failed to parse test query");
+    }
     ARROW_ASSIGN_OR_RAISE(const auto bound, plan::Bind(*parsed, catalog, plan::BindOptions{}));
     ARROW_ASSIGN_OR_RAISE(auto op, BuildPhysicalPlan(bound, &profile));
-    return Drain(*op, ExecContext{});
+    return Drain(*op, ExecContext{.batch_size = batch_size});
   };
   ProfileNode encoded_profile;
-  const auto encoded = run(10'000, encoded_profile);
+  const auto encoded = run(grouped, 10'000, 16, encoded_profile);
   ASSERT_TRUE(encoded.ok()) << encoded.status();
   EXPECT_EQ(MetricSum(encoded_profile, "group_key_dictionaries"), 2);
+  // Both joins emit a 16-row masked window. The outer one feeds the compact grouped compute.
+  EXPECT_EQ(MetricSum(encoded_profile, "masked_window_rows"), 32);
   ProfileNode plain_profile;
-  const auto plain = run(5, plain_profile);
+  const auto plain = run(grouped, 16, 1, plain_profile);
   ASSERT_TRUE(plain.ok()) << plain.status();
   EXPECT_EQ(MetricSum(plain_profile, "group_key_dictionaries"), 0);
+  EXPECT_EQ(MetricSum(plain_profile, "masked_window_rows"), 0);
   EXPECT_TRUE((*encoded)->Equals(**plain));
   EXPECT_EQ((*encoded)->num_rows(), 3);
+
+  ProfileNode ungrouped_profile;
+  const auto ungrouped = run(std::format("SELECT f.v{}", kFrom), 10'000, 16, ungrouped_profile);
+  ASSERT_TRUE(ungrouped.ok()) << ungrouped.status();
+  EXPECT_EQ((*ungrouped)->num_rows(), 14);
+  EXPECT_EQ(MetricSum(ungrouped_profile, "masked_window_rows"), 0);
 }
 
 TEST_F(SharedBuildsTest, EncodesLookupStringsAcrossPartsAndRestoresGroupedValues) {

@@ -1815,6 +1815,22 @@ TEST_F(ComputeTest, CaseBucketsPreserveBoundariesNullsAndOutputOrder) {
   ASSERT_TRUE(empty.ok()) << empty.status();
   EXPECT_TRUE((*empty)[0]->Equals(*Int32s({})));
   EXPECT_TRUE((*empty)[1]->Equals(*Int32s({})));
+
+  const auto i32 = ColumnAt(0, LogicalType::kInteger);
+  const auto below = indicator(Condition(Kind::kCompare, Op::kLt, 0, i32));
+  const auto zero = indicator(Condition(Kind::kCompare, Op::kEq, 0, i32));
+  const auto above = indicator(Condition(Kind::kCompare, Op::kGt, 0, i32));
+  const arrow::ArrayVector values = {Int32s(
+      {std::numeric_limits<int32_t>::min(), 0, std::numeric_limits<int32_t>::max(), std::nullopt})};
+  const auto integer = Appended({above, zero, below}, values);
+  ASSERT_TRUE(integer.ok()) << integer.status();
+  EXPECT_TRUE((*integer)[0]->Equals(*Int32s({0, 0, 1, 0})));
+  EXPECT_TRUE((*integer)[1]->Equals(*Int32s({0, 1, 0, 0})));
+  EXPECT_TRUE((*integer)[2]->Equals(*Int32s({1, 0, 0, 0})));
+  const auto nonzero = indicator(Condition(Kind::kCompare, Op::kNe, 0, i32));
+  const auto generic = Appended({above, nonzero}, values);
+  ASSERT_TRUE(generic.ok()) << generic.status();
+  EXPECT_TRUE((*generic)[1]->Equals(*Int32s({1, 0, 1, 0})));
 }
 
 // The shape a SUM-heavy grouped query computes: one expression is a whole subtree of the next, so

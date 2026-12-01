@@ -1729,7 +1729,7 @@ struct Builder {
   // nodes that keep every row carry it on: a Filter as it is, a Project and a Compute with the key
   // remapped, and every other node drops it.
   const AggregateFilter* above = nullptr;
-  bool keep_dense_probe = false;  // the next inner join can carry a selection
+  bool keep_dense_probe = false;  // this chain feeds live-column compaction
 
   // The profile node of the operator's input `k` (per part as the operator is). A node's name,
   // detail and per-part flag are written by the first build of its plan (at planning time, before
@@ -2074,8 +2074,8 @@ struct Builder {
         slot->Max("group_key_dictionaries", MetricUnit::kCount,
                   Narrow<int64_t>(dictionary_keys.size()));
       }
-      // IDs have dictionary order. If this label sorts the groups, the final TopN must compare
-      // the decoded labels instead of letting the partitions compare their IDs.
+      // IDs are assigned in first-seen order. When a label is a sort key, compare decoded labels
+      // in the final TopN.
       const auto* partition_top_n = top_n;
       if (top_n != nullptr && std::ranges::any_of(dictionary_keys, [&](const auto& dictionary) {
             return std::ranges::any_of(top_n->keys, [&](const auto& key) {
@@ -2322,8 +2322,10 @@ struct Builder {
     Name(node.routes_periods ? "PeriodLookup" : "HashJoin");
     std::shared_ptr<JoinBuild> build;
     std::unique_ptr<Operator> probe;
-    const bool carry_selection =
-        node.kind == plan::JoinKind::kInner && !shape.probe_keys.empty() && node.residual.empty();
+    // Keep selections inside the probe chain rooted at a grouped compute that compacts only
+    // live columns. A join with any other consumer still compacts windows with misses.
+    const bool carry_selection = keep_dense_probe && node.kind == plan::JoinKind::kInner &&
+                                 !shape.probe_keys.empty() && node.residual.empty();
     if (part.has_value()) {
       // A probe of the part pipeline: its build was made with the pipeline (PartsOf), once for
       // all parts, and the operator that runs the pipeline prepares it. The part reaches the

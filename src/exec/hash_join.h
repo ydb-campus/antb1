@@ -273,9 +273,9 @@ class BuildRowEmitter {
 // - Inner. Output: the left input's columns, then the right input's (whichever side builds); the
 //   build's columns are nullable.
 //   - A build of unique keys (the 1:1 path): fully matched windows keep the probe slice.
-//     A downstream inner join can also read a densely matched window as a probe slice with a
-//     selection, gathering NULL build slots for misses. Otherwise, gather the matching rows
-//     into a compact batch. A window without a match is skipped.
+//     A chain feeding live-column compaction can also keep densely matched windows as probe
+//     slices with selections, gathering NULL build slots for misses. Otherwise, gather the
+//     matching rows into a compact batch. A window without a match is skipped.
 //   - Otherwise (1:N): the probe columns are taken (Take) and the build columns gathered for each
 //     (probe row, match) pair; no selection.
 //   - Residuals (BOOLEAN expressions over the output columns, in order): each is evaluated on the
@@ -386,7 +386,7 @@ class HashJoinOperator final : public Operator {
   // The only build column an immediate grouped aggregate reads. Such a consumer can use a
   // selection over the original probe columns instead of taking the matched rows into a batch.
   void UseGroupedLookup(int field) { grouped_lookup_ = field; }
-  // The next inner join consumes selections without materializing the probe.
+  // The probe chain ends at a grouped compute that compacts only live input columns.
   void KeepDenseProbe() { keep_dense_probe_ = true; }
 
   [[nodiscard]] const std::shared_ptr<arrow::Schema>& output_schema() const override {
@@ -554,7 +554,7 @@ class HashJoinOperator final : public Operator {
   // marks and, once its input ends, emits the build rows no probe row matched through tail_rows_
   // before it releases the build (ADR 0037's OJ2).
   bool own_tail_ = false;
-  bool keep_dense_probe_ = false;  // the next inner join can carry our selection
+  bool keep_dense_probe_ = false;
   bool bounded_consumer_ = false;
   bool tailing_ = false;  // its input ended and tail_rows_ is emitting
   BuildRowEmitter tail_rows_;
