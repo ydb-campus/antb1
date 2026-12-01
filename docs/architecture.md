@@ -522,6 +522,13 @@ the probe-side grouping domain, including NULL where possible. The producer chec
 uniqueness before opening its probe, then uses that same build. The shared-result cap still
 applies, and a declined build retries the independent readers.
 
+**Encoding lookup group keys.** An exact SUM over a large fact scan and inner lookup joins can
+carry integer IDs for string group keys supplied by small builds. The planner requires every
+string group key to qualify and keeps join keys in their original representation. The aggregate
+decodes the grouped output using the original lookup values, including NULL and empty strings.
+Each of up to four guarded dictionaries has a 64 MiB input limit. The session retries ordinary grouping if it cannot
+allocate the encoded pipeline within the query budget.
+
 **Sharing a joined input across UNION ALL branches.** A top-N can share a repeated inner
 equijoin without residual predicates feeding independent aggregates. It drains every branch,
 and its sort keys must distinguish the groups within each sharing branch. Grouping keys cannot

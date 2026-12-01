@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -1324,6 +1325,143 @@ TEST_F(SharedBuildsTest, EncodesLookupStringsAcrossPartsAndRestoresGroupedValues
   ASSERT_TRUE(renamed.ok()) << renamed.status();
   EXPECT_TRUE((*renamed)->Equals(**original));
   EXPECT_EQ((*encoded)->num_rows(), 5);
+}
+
+TEST_F(SharedBuildsTest, RestoresLookupGroupKeysAndCanRetryWithoutDictionaries) {
+  const auto sales =
+      arrow::schema({arrow::field("a", arrow::int64()), arrow::field("b", arrow::int64()),
+                     arrow::field("amount", arrow::int64())});
+  const auto rows = arrow::RecordBatch::Make(
+      sales, 6,
+      {testing::Int64s({1, 2, 1, 3, 4, 1}), testing::Int64s({1, 1, 2, 2, 1, 9}),
+       testing::Int64s({2, 3, 7, 11, std::nullopt, 99})});
+  const auto facts = std::make_shared<MemoryTable>(
+      sales, arrow::RecordBatchVector{rows->Slice(0, 3), rows->Slice(3)}, true);
+  facts->set_claimed_rows(20'000'000);
+  const auto vendors =
+      arrow::schema({arrow::field("id", arrow::int64()), arrow::field("label", arrow::binary()),
+                     arrow::field("region", arrow::binary())});
+  const auto vendor_rows = arrow::RecordBatch::Make(
+      vendors, 4,
+      {testing::Int64s({1, 2, 3, 4}), testing::Strings({"shop", "shop", std::nullopt, ""}),
+       testing::Strings({"east", "east", "west", "east"})});
+  const auto zones =
+      arrow::schema({arrow::field("id", arrow::int64()), arrow::field("label", arrow::binary())});
+  const auto zone_rows = arrow::RecordBatch::Make(
+      zones, 2, {testing::Int64s({1, 2}), testing::Strings({"local", ""})});
+  plan::Catalog catalog;
+  ASSERT_TRUE(catalog.Register("sales", facts).ok());
+  ASSERT_TRUE(catalog
+                  .Register("vendors", std::make_shared<MemoryTable>(
+                                           vendors,
+                                           arrow::RecordBatchVector{vendor_rows->Slice(0, 1),
+                                                                    vendor_rows->Slice(1)},
+                                           true))
+                  .ok());
+  ASSERT_TRUE(catalog
+                  .Register("zones", std::make_shared<MemoryTable>(
+                                         zones, arrow::RecordBatchVector{zone_rows}, true))
+                  .ok());
+  const auto query = sql::Parse(
+      "SELECT v.label,v.region,z.label,SUM(s.amount) FROM sales s "
+      "JOIN vendors v ON s.a=v.id JOIN zones z ON s.b=z.id "
+      "GROUP BY v.label,v.region,z.label ORDER BY 1,2,3");
+  ASSERT_TRUE(query.has_value());
+  const auto plan = plan::Bind(*query, catalog, plan::BindOptions{});
+  ASSERT_TRUE(plan.ok()) << plan.status();
+
+  ProfileNode profile;
+  auto optimized = BuildPhysicalPlan(*plan, &profile);
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+  std::atomic<bool> used = false;
+  const auto encoded = Drain(**optimized, ExecContext{.lookup_dictionaries_used = &used});
+  ASSERT_TRUE(encoded.ok()) << encoded.status();
+  EXPECT_TRUE(used.load());
+  EXPECT_EQ(MetricSum(profile, "group_key_dictionary_columns"), 3);
+  EXPECT_EQ((*encoded)->num_rows(), 4);
+
+  MemoryBudget refused(0);
+  used = false;
+  const auto failed =
+      Drain(**optimized,
+            ExecContext{.pool = &refused, .budget = &refused, .lookup_dictionaries_used = &used});
+  EXPECT_TRUE(failed.status().IsOutOfMemory()) << failed.status();
+  EXPECT_TRUE(used.load());
+  EXPECT_EQ(refused.bytes_allocated(), 0);
+
+  auto ordinary = BuildPhysicalPlan(*plan);
+  ASSERT_TRUE(ordinary.ok()) << ordinary.status();
+  const auto replayed = Drain(**ordinary, ExecContext{});
+  ASSERT_TRUE(replayed.ok()) << replayed.status();
+  EXPECT_TRUE((*encoded)->Equals(**replayed));
+
+  const auto joins_on_string = sql::Parse(
+      "SELECT v.label,v.region,SUM(s.amount) FROM sales s "
+      "JOIN vendors v ON s.a=v.id JOIN zones z ON v.region=z.label "
+      "GROUP BY v.label,v.region");
+  ASSERT_TRUE(joins_on_string.has_value());
+  const auto string_join_plan = plan::Bind(*joins_on_string, catalog, plan::BindOptions{});
+  ASSERT_TRUE(string_join_plan.ok()) << string_join_plan.status();
+  auto unencoded = BuildPhysicalPlan(*string_join_plan);
+  ASSERT_TRUE(unencoded.ok()) << unencoded.status();
+  used = false;
+  const auto joined = Drain(**unencoded, ExecContext{.lookup_dictionaries_used = &used});
+  ASSERT_TRUE(joined.ok()) << joined.status();
+  EXPECT_FALSE(used.load());
+}
+
+TEST_F(SharedBuildsTest, GuardedLookupDictionaryDeclinesUtf8Storage) {
+  const auto fact_schema =
+      arrow::schema({arrow::field("k", arrow::int64()), arrow::field("v", arrow::int64())});
+  const auto dim_schema =
+      arrow::schema({arrow::field("k", arrow::int64()), arrow::field("label", arrow::utf8())});
+  const auto facts = std::make_shared<MemoryTable>(
+      fact_schema,
+      arrow::RecordBatchVector{
+          arrow::RecordBatch::Make(fact_schema, 1, {testing::Int64s({1}), testing::Int64s({2})})},
+      true);
+  arrow::StringBuilder labels;
+  ASSERT_TRUE(labels.Append("one").ok());
+  const auto lookup = std::make_shared<MemoryTable>(
+      dim_schema,
+      arrow::RecordBatchVector{arrow::RecordBatch::Make(
+          dim_schema, 1, {testing::Int64s({1}), labels.Finish().ValueOrDie()})},
+      true);
+  facts->set_claimed_rows(20'000'000);
+  lookup->set_claimed_rows(1'025);
+  plan::Catalog catalog;
+  ASSERT_TRUE(catalog.Register("f", facts).ok());
+  ASSERT_TRUE(catalog.Register("d", lookup).ok());
+  const auto sql = sql::Parse("SELECT d.label,SUM(f.v) FROM f JOIN d ON f.k=d.k GROUP BY d.label");
+  ASSERT_TRUE(sql.has_value());
+  const auto plan = plan::Bind(*sql, catalog, plan::BindOptions{});
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  ProfileNode profile;
+  const auto op = BuildPhysicalPlan(*plan, &profile);
+  ASSERT_TRUE(op.ok()) << op.status();
+  EXPECT_EQ(MetricSum(profile, "group_key_dictionary_columns"), 0);
+}
+
+TEST(EncodeLookupKeyTest, BoundsTheInputBytesAcrossLookupBatches) {
+  const auto schema = arrow::schema({arrow::field("label", arrow::binary())});
+  const auto row = arrow::RecordBatch::Make(
+      schema, 1, {testing::Strings({std::string(std::size_t{1024} * 1024, 'x')})});
+  auto dictionary = std::make_shared<GroupKeyDictionary>();
+  EncodeLookupKey encode(
+      std::make_unique<testing::ScriptedSource>(schema, std::vector<Batch>(65, Batch{.data = row})),
+      0, dictionary, /*guarded=*/true);
+  ASSERT_TRUE(encode.Init().ok());
+  ExecContext ctx;
+  ASSERT_TRUE(encode.Open(ctx).ok());
+  for (int i = 0; i < 64; ++i) {
+    const auto batch = encode.Next();
+    ASSERT_TRUE(batch.ok()) << batch.status();
+    EXPECT_FALSE(batch->end());
+  }
+  const auto declined = encode.Next();
+  EXPECT_TRUE(declined.status().IsOutOfMemory()) << declined.status();
+  EXPECT_EQ(dictionary->values, nullptr);
+  ASSERT_TRUE(encode.Close().ok());
 }
 
 // Ids for a second batch that interns nothing. FinishDelta already returned these
