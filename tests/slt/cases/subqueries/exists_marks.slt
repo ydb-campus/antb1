@@ -2830,8 +2830,7 @@ SMALLINT	HUGEINT
 3	232
 NULL	232
 
-# An enclosing aggregate inside the EXISTS remains SQ13 work in grouped and global blocks.
-pending SQ13
+# An EXISTS in HAVING can read an aggregate of the enclosing group.
 query I rowsort
 SELECT r.rd_city FROM riders r GROUP BY r.rd_city
 HAVING EXISTS (SELECT 1 FROM drivers d WHERE d.dv_city = r.rd_city AND d.dv_row > MAX(r.rd_row))
@@ -2851,8 +2850,7 @@ SMALLINT
 2
 3
 
-# Pending SQ13 support for an enclosing aggregate inside the mark's block. DuckDB: 240 and y.
-pending SQ13
+# An EXISTS mark above a global aggregation can also read that aggregate.
 query IT nosort
 SELECT COUNT(*), CASE WHEN EXISTS (SELECT * FROM drivers d WHERE d.dv_city = MAX(r.rd_city)) THEN 'y' ELSE 'n' END AS e
 FROM riders r

@@ -3663,7 +3663,6 @@ pending SQ13
 statement error
 SELECT COUNT(*) + (SELECT COUNT(*) FROM riders r WHERE r.rd_city = c.ct_id) AS n FROM cities c
 
-pending SQ13
 query II nosort
 SELECT COUNT(*), (SELECT SUM(d.dv_row) FROM drivers d WHERE d.dv_city = MIN(r.rd_city)) FROM riders r
 ----

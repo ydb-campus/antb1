@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -290,6 +291,16 @@ class Scope {
   void set_subquery_place(SubqueryPlace place) { subquery_place_ = place; }
   [[nodiscard]] SubqueryPlace subquery_place() const { return subquery_place_; }
 
+  // An aggregate written in a subquery can belong to this block. Only a query
+  // block's binder installs the callback; a lateral scope cannot register one.
+  struct AggregateOutput {
+    BoundColumn column;
+    bool stored_as_float = false;
+  };
+  using AggregateBinder = std::function<arrow::Result<AggregateOutput>(const sql::AggregateCall&)>;
+  void set_aggregate_binder(const AggregateBinder* bind) { aggregate_binder_ = bind; }
+  [[nodiscard]] const AggregateBinder* aggregate_binder() const { return aggregate_binder_; }
+
   // While binding a subquery above grouping, names still resolve against FROM, but a reference
   // to a grouped column reads its output id. The enclosing binder owns both spans.
   struct GroupOutput {
@@ -310,6 +321,7 @@ class Scope {
  private:
   std::vector<Binding> bindings_;
   SubqueryPlace subquery_place_ = SubqueryPlace::kOther;
+  const AggregateBinder* aggregate_binder_ = nullptr;
   std::optional<GroupOutput> group_output_;
   bool checks_aggregate_argument_ = false;
   const Scope* outer_ = nullptr;

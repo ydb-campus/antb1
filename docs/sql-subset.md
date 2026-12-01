@@ -91,9 +91,10 @@ SELECT date_trunc('month', tr_day) AS m, MIN(tr_fare) FROM trips GROUP BY 1 ORDE
   read a column, in any block (SQ5b), and must be an aggregate over every row — no `GROUP BY`, `LIMIT` or `OFFSET`, each
   of which could leave no row or several (a `HAVING` is answered, below). Above grouping it can read the enclosing
   block's grouped FROM columns in `HAVING`, a select item or `ORDER BY` (SQ13). A rolled-up key supplies NULL.
-  A correlated reference to an ungrouped column is a bind error. Correlation above a global aggregation,
-  correlation through an enclosing select alias, and enclosing aggregates used inside the correlated block
-  still require SQ13. The alias refusal includes an unqualified reference that matches both an explicit
+  A correlated reference to an ungrouped column is a bind error. A subquery can also read a supported
+  aggregate of its immediate enclosing block (SQ13). Above a global aggregation the subquery can only
+  correlate through those aggregate results. Correlation through an enclosing select alias still exits 4.
+  The alias refusal includes an unqualified reference that matches both an explicit
   select alias and a FROM column. A qualified reference can read the grouped FROM column.
   Other unsupported placements exit 4, including an `IN` subquery outside a condition (a BOOLEAN value,
   `SELECT x IN (query)` or `(x IN (query)) IS NULL`), one whose `x` is the `NULL` literal, reads an enclosing
@@ -110,7 +111,8 @@ SELECT date_trunc('month', tr_day) AS m, MIN(tr_fare) FROM trips GROUP BY 1 ORDE
   `ORDER BY` item, a `GROUP BY` key or an aggregate's argument that reads a column (ADR 0041's SQ8a, below). Above
   grouping, correlated `EXISTS` can read grouped FROM columns in `HAVING` or in a `CASE WHEN` in a select item or
   `ORDER BY` (SQ13). It retains the scalar slice's restrictions on enclosing aliases and window compositions.
-  Correlated `EXISTS` above a global aggregation still exits 4.
+  Above a global aggregation, `EXISTS`, `IN` and `NOT IN` subqueries can correlate through aggregate results
+  of the enclosing block. A correlation through a FROM column of that block exits 4.
   `TRY_CAST`, lateral references and more than 256 relations counting every sub-plan and subquery also exit 4.
   A query in parentheses that starts with neither
   `SELECT` nor `WITH` is refused at its first token: in an expression `(FROM t)` and `(TABLE t)` are, since those
@@ -578,13 +580,16 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
   turns out empty, the order of these joins decides which builds run and which errors are reported (divergence D35).
   An `IN` query may have its own `GROUP BY` and `HAVING`. An aggregate in a subquery's select list whose argument
   reads only enclosing columns belongs to the nearest block it reads. The enclosing `WHERE`, inner `ON` and
-  `GROUP BY` reject it as a bind error (exit code 1), at the aggregate call. Outer aggregates owned by an enclosing
-  select list, `HAVING` or `ORDER BY` require SQ13 (exit code 4).
+  `GROUP BY` reject it as a bind error (exit code 1), at the aggregate call. These clause errors also apply to
+  an outer aggregate written in the subquery's `HAVING`. An aggregate owned by the immediate enclosing
+  select list, `HAVING` or `ORDER BY` runs in that block (SQ13), including when it is the only aggregate of
+  the block and makes that block a global aggregation. Existing correlated plan requirements still apply.
   An aggregate in a subquery's `WHERE` or `ON` is a parse error (exit code 1) unless a
   subquery around it stands in `HAVING`, the select list or `ORDER BY`; there it belongs to the nearest block whose
   columns its argument reads (ADR 0041's decision 23). One of an enclosing block whose subquery stands in that block's
-  `HAVING`, select list or `ORDER BY` is an outer aggregate, exit code 4 until ADR 0041's SQ13 answers it, as DuckDB
-  does; one whose subquery stands in that block's `GROUP BY` or an aggregate's argument is DuckDB's bind error, `GROUP
+  `HAVING`, select list or `ORDER BY` is an outer aggregate. SQ13 evaluates it in the immediate enclosing block.
+  An aggregate owned by a more distant block still exits 4. One whose subquery stands in the owner's
+  `GROUP BY` or an aggregate's argument is DuckDB's bind error, `GROUP
   BY clause cannot contain aggregates!` or `aggregate function calls cannot be nested` (where no subquery of the select
   list, `HAVING` or `ORDER BY` encloses it, it keeps the parse error, exit code 1 as well); any other -- of the
   subquery's own columns, of no column, a mix, or owned through a `WHERE` or `ON` -- is a bind error, `WHERE clause
@@ -758,7 +763,7 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
   column has neither an inner equivalent nor a supported scalar binding domain, an `IN` or `NOT IN` conjunct in a
   correlated scalar subquery's `HAVING`, or a compound with an arm that reads an enclosing block.
   In a grouped block's `HAVING`, scalar, `EXISTS` and membership subqueries can correlate through grouped FROM
-  columns. Correlated subqueries above a global aggregate still exit 4.
+  columns or through aggregates of the enclosing block. Above a global aggregate only the latter is supported.
   An `IN`/`NOT IN` conjunct whose probe reads only the enclosing block and whose set is independent is answered:
   a column probe (possibly widened exactly) uses an equivalent inner column when a same-type correlation key
   supplies one, including inside grouped or static aggregates and EXISTS with OFFSET. Otherwise its three-valued
@@ -805,7 +810,8 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
   The mark evaluates the set before the surrounding `CASE` decides, under the evaluation rules of D16.
   Standalone `EXISTS`, `NOT EXISTS`, `IN` and `NOT IN` predicates in `HAVING` can use a semi or anti join
   when both inputs are safe to skip and the predicate's mark has no other consumer.
-  Correlation above a global aggregate still exits 4. SQ8c also answers a nested correlated scalar value
+  A subquery above a global aggregate can correlate through aggregate results of the enclosing block.
+  SQ8c also answers a nested correlated scalar value
   or EXISTS in a conjunct that reads the enclosing block itself: each nested subquery binds to its immediate
   enclosing block, and the outer reference stays in the containing block's correlated filter. The existing key
   and representative requirements still apply. In a nested `[NOT] EXISTS` conjunct in the `WHERE` of an
@@ -2131,7 +2137,7 @@ formatter:
 | 1 | query error: syntax, bind, execution or memory error | `SELECT COUNT(*) FORM t`; `FROM t semi` (a word that is never a table alias); an unknown table or column; `SUM` of a VARCHAR column; a `SUM`, or arithmetic on a `SUM`, outside HUGEINT's range; an invalid `regexp_replace` pattern; `UNION ALL` blocks of different column counts; a scalar subquery that returns more than one row; an aggregate in a subquery's `WHERE` that belongs to the subquery's own block (`WHERE clause cannot contain aggregates!`), and one of an enclosing block whose subquery stands in its `GROUP BY` or an aggregate's argument; a query that needs more memory than `--memory-limit`; a worker thread the operating system refuses to start |
 | 2 | usage error | unknown option; neither or both of `-c` and `-f`; a malformed `--table`, `--column-type` or `--memory-limit`; a column that `--column-type` cannot read as DATE; a table name registered twice |
 | 3 | I/O error | a missing or unreadable file; not a Parquet file; schemas that differ; a glob that matches nothing; a schema nested deeper than 100 levels; a column chunk of a compression codec Parquet does not define |
-| 4 | unsupported: valid-looking SQL outside the supported subset | `row_number() OVER ()`; `IS TRUE`; an unknown function; `SELECT 1e3`; `SUM(DISTINCT ...)`; `CAST(a AS FLOAT)`; a string literal as a DECIMAL `CASE` value; a column of an unsupported type; `FROM a RIGHT JOIN b ON a.k = b.k`; `FROM t semi JOIN u ON ...`; `a IN (SELECT ...)` outside a top-level `AND` conjunct; `EXISTS (SELECT ...)` and `(SELECT ...)` outside a condition of `WHERE`, of an inner `ON` or of `HAVING` and outside the select items, `GROUP BY` keys, aggregate arguments and `ORDER BY` of a block (`EXISTS` there only in a `CASE WHEN`), so in `LIMIT`, in a `LEFT JOIN`'s `ON` and in a `ROLLUP`, `CUBE` or `GROUPING SETS` element; `SUM((SELECT ...))`, an aggregate of subquery values alone; an `IN` over the aggregate of a correlated subquery; a correlated `(SELECT ...)` above a global aggregation, and a correlated `EXISTS` other than a top-level conjunct; an aggregate of an enclosing block's columns inside a subquery in that block's `HAVING`, select list or `ORDER BY`, and any aggregate in the `WHERE` or `ON` of a derived table or a CTE body within such a subquery; more than 256 relations; `UNION` without `ALL`; `ORDER BY` on a `UNION ALL`; a `UNION ALL` of INTEGER and VARCHAR values ([ADR 0036](adr/0036-union-all.md)) |
+| 4 | unsupported: valid-looking SQL outside the supported subset | `row_number() OVER ()`; `IS TRUE`; an unknown function; `SELECT 1e3`; `SUM(DISTINCT ...)`; `CAST(a AS FLOAT)`; a string literal as a DECIMAL `CASE` value; a column of an unsupported type; `FROM a RIGHT JOIN b ON a.k = b.k`; `FROM t semi JOIN u ON ...`; `a IN (SELECT ...)` outside a top-level `AND` conjunct; `EXISTS (SELECT ...)` and `(SELECT ...)` outside a condition of `WHERE`, of an inner `ON` or of `HAVING` and outside the select items, `GROUP BY` keys, aggregate arguments and `ORDER BY` of a block (`EXISTS` there only in a `CASE WHEN`), so in `LIMIT`, in a `LEFT JOIN`'s `ON` and in a `ROLLUP`, `CUBE` or `GROUPING SETS` element; `SUM((SELECT ...))`, an aggregate of subquery values alone; an `IN` over the aggregate of a correlated subquery; a correlated `(SELECT ...)` above a global aggregation that reads a FROM column of that block; an aggregate of a more distant enclosing block's columns inside a subquery, and any aggregate in the `WHERE` or `ON` of a derived table or a CTE body within such a subquery; more than 256 relations; `UNION` without `ALL`; `ORDER BY` on a `UNION ALL`; a `UNION ALL` of INTEGER and VARCHAR values ([ADR 0036](adr/0036-union-all.md)) |
 | 70 | internal error: anything else, which is a bug | an uncaught exception; an Arrow `NotImplemented` or type error without SQL context; a one-row join whose right input is not one row |
 
 Exit code 4 is used only for errors that the parser, the binder or the physical planner marks as unsupported
