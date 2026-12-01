@@ -70,6 +70,7 @@
 namespace antb1::exec {
 
 class PartitionLanes;
+class ProfileNode;
 class RowMask;
 
 // The partitions of a build: a constant of its own, never the number of threads. Independent of
@@ -318,7 +319,7 @@ class JoinTable {
   // length, a selection of another length or a short `out`.
   arrow::Status Find(std::span<const std::shared_ptr<arrow::Array>> keys,
                      const arrow::BooleanArray* selection, arrow::MemoryPool* pool,
-                     std::span<JoinMatches> out) const;
+                     std::span<JoinMatches> out, ProfileNode* profile = nullptr) const;
   // A keyless build's probe (ADR 0040's nested loop): the first `length` entries of `out` get
   // every row, rows()[0, num_rows), for a probe row `selection` selects (every row without one),
   // and none ({0, 0}) for the others. Invalid for a build with keys, for a selection of another
@@ -436,7 +437,8 @@ class JoinTable {
 
   [[nodiscard]] arrow::Status DoFind(std::span<const std::shared_ptr<arrow::Array>> keys,
                                      const arrow::BooleanArray* selection, arrow::MemoryPool* pool,
-                                     std::span<JoinMatches> out) const;
+                                     std::span<JoinMatches> out, ProfileNode* profile) const;
+  arrow::Status MakeCompositeFilter(std::atomic<bool>* speculative_memory_used);
   // The views of chunk `chunk`'s keys.
   [[nodiscard]] std::span<const KeyView> ChunkKeys(std::uint32_t chunk) const;
   // Whether the keys of row `row` of `keys` (one view per key) equal those of build row `ref`;
@@ -465,6 +467,7 @@ class JoinTable {
   std::vector<std::uint32_t> offsets_;
   // Hashed: one directory per partition (the partition is the hash modulo kJoinPartitions).
   std::array<Directory, kJoinPartitions> directories_;
+  std::shared_ptr<const KeyFilter> composite_filter_;
   MemoryReservation memory_;  // widths_, chunks_, chunk_keys_, rows_ and offsets_
 };
 
@@ -497,7 +500,8 @@ class JoinTableBuilder {
   arrow::Status Merged();
   // The table, once every part is added: Invalid for a second call; otherwise the build's failure
   // first (as Merged), then Invalid for a missing part; OutOfMemory past the budget.
-  arrow::Result<std::shared_ptr<const JoinTable>> Finish();
+  arrow::Result<std::shared_ptr<const JoinTable>> Finish(
+      std::atomic<bool>* speculative_memory_used = nullptr);
 
   // A Bloom filter over the key hash of every row the parts kept, for the scan of a probe side to
   // reject rows that can match nothing (docs/adr/0029-dynamic-join-filters.md, D1). Null -- not an

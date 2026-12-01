@@ -10,6 +10,9 @@
 #include <arrow/memory_pool.h>
 #include <arrow/result.h>
 #include <arrow/util/bit_run_reader.h>
+#include <arrow/util/bit_util.h>
+
+#include "antb1/common/narrow.h"
 
 // Private to exec: the rows of one batch that an aggregate or a join reads.
 
@@ -32,6 +35,9 @@ class RowMask {
 
   [[nodiscard]] int64_t length() const { return length_; }
   [[nodiscard]] bool all() const { return bits_ == nullptr; }
+  [[nodiscard]] bool selected(int64_t row) const {
+    return all() || arrow::bit_util::GetBit(bits_, Narrow<uint64_t>(offset_ + row));
+  }
   // The number of rows in the mask.
   [[nodiscard]] int64_t CountRows() const;
 

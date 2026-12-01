@@ -599,6 +599,8 @@ struct JoinNode {
   bool shared_group_prefilter = false;
   // The build has exactly two outputs, the lookup key and the period to carry.
   bool routes_periods = false;
+  // A speculative reassociation must build fewer rows than the inputs it replaces.
+  std::optional<int64_t> build_row_limit;
 };
 
 // A correlated subquery before unnesting (ADR 0023), the formalization's dependent join: for each

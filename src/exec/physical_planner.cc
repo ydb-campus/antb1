@@ -503,6 +503,10 @@ arrow::Result<std::shared_ptr<JoinBuild>> MakeJoinBuild(
     return JoinBuildSpec::Make(std::move(schema), shape.build_keys, keep_null_keys,
                                std::move(retain), shape.null_equal);
   };
+  const auto with_row_limit = [&](std::shared_ptr<JoinBuild> build) {
+    build->SetBuildRowLimit(join.build_row_limit);
+    return build;
+  };
   if (dictionary_key != nullptr) {
     ARROW_ASSIGN_OR_RAISE(
         auto input, Build(shape.build, std::nullopt, slot == nullptr ? nullptr : slot->Child(0)));
@@ -510,22 +514,23 @@ arrow::Result<std::shared_ptr<JoinBuild>> MakeJoinBuild(
                                                      dictionary_key->dictionary);
     ARROW_RETURN_NOT_OK(encoded->Init());
     ARROW_ASSIGN_OR_RAISE(auto spec, spec_of(encoded->output_schema()));
-    return std::make_shared<JoinBuild>(std::move(spec), std::move(encoded), slot, join.kind);
+    return with_row_limit(
+        std::make_shared<JoinBuild>(std::move(spec), std::move(encoded), slot, join.kind));
   }
   if (const plan::ScanNode* scan = PipelineScan(shape.build)) {
     ARROW_ASSIGN_OR_RAISE(Parts parts, PartsOf(shape.build, *scan, slot));
     ARROW_ASSIGN_OR_RAISE(auto sample, parts.pipeline(0));  // for the schema; never opened
     ARROW_ASSIGN_OR_RAISE(auto spec, spec_of(sample->output_schema()));
-    return std::make_shared<JoinBuild>(
+    return with_row_limit(std::make_shared<JoinBuild>(
         std::move(spec), std::move(parts.pipeline), parts.count,
         parts.builds == nullptr ? std::vector<std::shared_ptr<JoinBuild>>{} : parts.builds->builds,
-        slot, join.kind, join.verify_dimension_business_field);
+        slot, join.kind, join.verify_dimension_business_field));
   }
   ARROW_ASSIGN_OR_RAISE(
       auto input, Build(shape.build, std::nullopt, slot == nullptr ? nullptr : slot->Child(0)));
   ARROW_ASSIGN_OR_RAISE(auto spec, spec_of(input->output_schema()));
-  return std::make_shared<JoinBuild>(std::move(spec), std::move(input), slot, join.kind,
-                                     join.verify_dimension_business_field);
+  return with_row_limit(std::make_shared<JoinBuild>(
+      std::move(spec), std::move(input), slot, join.kind, join.verify_dimension_business_field));
 }
 
 // The builds of the joins in the part pipeline whose top is `top`, outermost first; nullptr when it

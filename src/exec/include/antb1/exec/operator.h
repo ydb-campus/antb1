@@ -57,7 +57,13 @@ struct ExecContext {
   // before fetching speculative probe input, including when only the backend limits allocations.
   // A null pointer requests serial probes (the retry, or a caller without a retry boundary).
   std::atomic<bool>* ready_probe_used = nullptr;
+  // Set when a join build retains an optional composite filter. A null pointer skips the filter.
+  // A caller can use the same retry flag for the filter and probe lookahead.
+  std::atomic<bool>* composite_filter_used = nullptr;
 };
+
+// A guarded join order exceeded its intermediate build size. Retry the original logical plan.
+[[nodiscard]] bool JoinReassociationRejected(const arrow::Status& status);
 
 // Rows flowing from one operator to the next: the columns and, optionally, a selection. A selection
 // is a boolean array of the batch's length without NULLs; a row takes part only where it is true.
