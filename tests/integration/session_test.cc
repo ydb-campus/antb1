@@ -183,14 +183,15 @@ TEST(Session, ReusesWindowResultsAcrossFilteredCteReaders) {
         duckdb_close(&database);
         FAIL() << "could not connect to the DuckDB oracle";
       }
-      const auto oracle_sql = "SET threads TO 1; CREATE VIEW t AS SELECT * FROM read_parquet('" +
-                              path + "'); " + neighbors;
+      const auto oracle_sql =
+          std::format("SET threads TO 1; CREATE VIEW t AS SELECT * FROM read_parquet('{}'); {}",
+                      path, neighbors);
       duckdb_result oracle;
       const auto status = duckdb_query(connection, oracle_sql.c_str(), &oracle);
       if (status == DuckDBSuccess) {
-        auto chunk = duckdb_fetch_chunk(oracle);
+        auto* chunk = duckdb_fetch_chunk(oracle);
         if (chunk != nullptr && duckdb_data_chunk_get_size(chunk) == 1) {
-          const auto column = duckdb_data_chunk_get_vector(chunk, 0);
+          auto* const column = duckdb_data_chunk_get_vector(chunk, 0);
           EXPECT_EQ(*static_cast<const int64_t*>(duckdb_vector_get_data(column)), *neighbor_count);
         } else {
           ADD_FAILURE() << "the DuckDB oracle did not return one count";

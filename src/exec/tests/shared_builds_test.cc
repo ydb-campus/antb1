@@ -815,7 +815,7 @@ TEST_F(SharedBuildsTest, SharedWindowFitsWithManyRankSlices) {
 }
 
 TEST_F(SharedBuildsTest, ReleasesRetainedWindowAfterConsumerExhaustsBudget) {
-  constexpr int64_t kBudget = 32 * 1024 * 1024;
+  constexpr int64_t kBudget = int64_t{32} * 1024 * 1024;
   const auto table = KeyedTable();
   table->set_claimed_rows(20'000'000);
   const auto plan = PlanOf(

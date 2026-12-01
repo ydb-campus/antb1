@@ -750,7 +750,8 @@ std::optional<AggregateSize> SharedAggregateSize(const LogicalNodePtr& node) {
             return call.kind == WindowCall::Kind::kRank && !call.order_by.empty();
           })) {
         // A shared ordered rank can retain a permutation, its inverse and partition starts.
-        size->fixed_row_bytes += Narrow<int64_t>(2 * sizeof(std::uint32_t) + sizeof(std::uint8_t));
+        size->fixed_row_bytes +=
+            Narrow<int64_t>((2 * sizeof(std::uint32_t)) + sizeof(std::uint8_t));
       }
       size->window = true;
     }
