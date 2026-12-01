@@ -1723,6 +1723,22 @@ bool SafeBeforeMembership(const Expr& expr) {
       expr.node);
 }
 
+bool SafeMembershipCorrelation(const Expr& expr, const LogicalNodePtr& input,
+                               const std::set<ColumnId>& bindings) {
+  if (CanEvaluateOnUnmatchedRow(expr, input)) {
+    return true;
+  }
+  if (const auto* boolean = std::get_if<BoolExpr>(&expr.node)) {
+    return std::ranges::all_of(boolean->args, [&](const ExprPtr& arg) {
+      return SafeMembershipCorrelation(*arg, input, bindings);
+    });
+  }
+  // Both operands must be plain columns on opposite sides. An integer common
+  // type holds both operands exactly, for residual comparisons as well as keys.
+  const auto columns = ComparedColumns(expr, bindings);
+  return columns && IsInteger(columns->key_type);
+}
+
 const LogicalNode* FirstUnsafeInnerNode(const LogicalNodePtr& input, bool guarded = false,
                                         const std::set<const LogicalNode*>& existing_inputs = {},
                                         const Expr* deferred_match = nullptr,
@@ -2010,7 +2026,10 @@ arrow::Result<Rewritten> LiftJoin(const Correlation& correlation, const Spine& s
       const auto safe = [&](const ExprPtr& expr) {
         return IsDeterministic(expr) && CanEvaluateOnUnmatchedRow(*expr, pairs);
       };
-      if (!std::ranges::all_of(residual, safe)) {
+      if (!std::ranges::all_of(residual, [&](const ExprPtr& expr) {
+            return IsDeterministic(expr) &&
+                   SafeMembershipCorrelation(*expr, pairs, correlation.outer);
+          })) {
         return correlation.Refuse("with a potentially failing correlation predicate");
       }
       if (deferred_item != nullptr) {
@@ -3096,15 +3115,9 @@ const LogicalNode* FirstUnsafeInnerNode(const LogicalNodePtr& input, bool guarde
             if (!guarded) {
               return CanEvaluateUnboundProjection(*expr, node.input);
             }
-            if (CanEvaluateOnUnmatchedRow(*expr, node.input)) {
-              return true;
-            }
-            // Before lifting, a correlation equality can still carry both integer
-            // types. AsKey recognizes the same equality the join will widen.
-            const auto key =
-                widening_bindings == nullptr ? std::nullopt : AsKey(*expr, *widening_bindings);
-            // KeyType constructs an integer type that holds both columns exactly.
-            return key && IsInteger(key->key_type);
+            return widening_bindings == nullptr
+                       ? CanEvaluateOnUnmatchedRow(*expr, node.input)
+                       : SafeMembershipCorrelation(*expr, node.input, *widening_bindings);
           });
         } else if constexpr (std::is_same_v<Node, FilterNode>) {
           return !guarded || std::ranges::all_of(node.predicates, CanSkipPredicate);

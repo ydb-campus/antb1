@@ -799,6 +799,8 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
   Correlated grouped membership requires a probe that is safe to evaluate before testing the set. A grouped
   column, an exact widening cast or integer remainder with a positive constant divisor can qualify.
   A narrowing cast or integer addition that could overflow exits 4.
+  Correlation comparisons between plain integer columns can use different widths when a common integer
+  type holds both exactly. This applies to equality and inequality, including keyless membership.
   A scalar value or mark used only by the select list or sort runs after the enclosing `HAVING`.
   The mark evaluates the set before the surrounding `CASE` decides, under the evaluation rules of D16.
   Standalone `EXISTS`, `NOT EXISTS`, `IN` and `NOT IN` predicates in `HAVING` can use a semi or anti join

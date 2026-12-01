@@ -7479,12 +7479,10 @@ LogicalNodePtr SlotNodes(LogicalNodePtr node, std::vector<SlotEntry>& slot,
         const auto* filter = std::get_if<SlotFilter>(&slot[i + 1]);
         // A semi or anti join can skip evaluating one input. Keep the mark if
         // either side could raise a value error that the mark would expose.
+        // A replaceable membership mark's probe and its widening were checked at bind time.
         if (filter != nullptr && filter->join_replacement.has_value() &&
             filter->join_replacement->mark == join->mark &&
             (follows_safe_join || SafeForEnclosingMembershipMark(node)) &&
-            std::ranges::all_of(
-                join->exprs,
-                [&](const ExprPtr& expr) { return CanEvaluateOnUnmatchedRow(*expr, node); }) &&
             SafeForEnclosingMembershipMark(join->right,
                                            /*allow_integer_widening=*/
                                            join->kind == JoinKind::kNullAwareMark)) {

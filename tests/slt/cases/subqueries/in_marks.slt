@@ -5298,3 +5298,166 @@ ORDER BY 1
 ----
 INTEGER
 1
+
+# A keyless correlation compares SMALLINT to INTEGER without a checked conversion.
+query I nosort
+SELECT o.id FROM edge o GROUP BY o.id, o.i16
+HAVING o.id IN (SELECT i.id FROM edge i WHERE i.i32 < o.i16)
+ORDER BY 1
+----
+INTEGER
+0
+7
+11
+
+# A nonempty set with a NULL item or a NULL probe still gives UNKNOWN for NOT IN.
+# When the rolled-up key makes the set empty, NOT IN is true even for the NULL probe.
+query III nosort
+SELECT o.id, o.i32, GROUPING(o.i16)
+FROM edge o GROUP BY ROLLUP(o.id, o.i16), o.i32
+HAVING o.i32 NOT IN (SELECT i.i32 FROM edge i WHERE i.id >= o.i16)
+ORDER BY 3, 1, 2
+----
+INTEGER	INTEGER	BIGINT
+1	2147483647	0
+5	NULL	0
+6	100000	0
+8	7	0
+9	NULL	0
+0	-2147483648	1
+1	2147483647	1
+2	0	1
+3	-1	1
+4	1	1
+5	NULL	1
+6	100000	1
+7	-100000	1
+8	7	1
+9	NULL	1
+10	54321	1
+11	-7	1
+NULL	-2147483648	1
+NULL	-100000	1
+NULL	-7	1
+NULL	-1	1
+NULL	0	1
+NULL	1	1
+NULL	7	1
+NULL	54321	1
+NULL	100000	1
+NULL	2147483647	1
+NULL	NULL	1
+
+# Under CASE and OR, exact comparisons in Boolean residuals can use the same proof.
+query II nosort
+SELECT o.id,
+       CASE WHEN o.i32 IN (SELECT i.i32 FROM edge i
+                            WHERE i.id < o.i16 OR i.i32 > o.i16) THEN 1
+            WHEN o.i32 NOT IN (SELECT i.i32 FROM edge i
+                                WHERE i.id < o.i16 OR i.i32 > o.i16) THEN 0
+            ELSE -1 END
+FROM edge o GROUP BY o.id, o.i16, o.i32
+HAVING COUNT(*) > 1 OR o.id NOT IN (SELECT i.id FROM edge i WHERE i.i32 < o.i16)
+ORDER BY 1
+----
+INTEGER	INTEGER
+1	1
+2	0
+3	0
+4	0
+5	0
+6	1
+8	0
+9	-1
+10	1
+
+# An exact comparison does not make its sibling's checked cast safe.
+pending SQ12
+statement error
+SELECT o.id FROM edge o GROUP BY o.id, o.i16
+HAVING o.id IN (SELECT i.id FROM edge i
+                 WHERE i.i32 < o.i16 OR CAST(i.i64 AS SMALLINT) > 0) OR COUNT(*) = 0
+
+# A keyed mark applies its mixed-width residual before testing the item for NULL.
+query II nosort
+SELECT o.id,
+       CASE WHEN o.i32 NOT IN (SELECT i.i32 FROM edge i
+                                WHERE i.i16 IS NOT DISTINCT FROM o.i16 AND i.id < o.i16) THEN 1
+            WHEN o.i32 IN (SELECT i.i32 FROM edge i
+                            WHERE i.i16 IS NOT DISTINCT FROM o.i16 AND i.id < o.i16) THEN 0
+            ELSE -1 END
+FROM edge o GROUP BY o.id, o.i16, o.i32 ORDER BY 1
+----
+INTEGER	INTEGER
+0	1
+1	0
+2	1
+3	1
+4	1
+5	1
+6	0
+7	1
+8	1
+9	-1
+10	1
+11	1
+
+# Negating the residual preserves UNKNOWN for a NULL correlation key.
+query I nosort
+SELECT o.id FROM edge o GROUP BY o.id, o.i16
+HAVING o.id NOT IN (SELECT i.id FROM edge i WHERE NOT (i.i32 >= o.i16))
+ORDER BY 1
+----
+INTEGER
+1
+2
+3
+4
+5
+6
+8
+9
+10
+
+# A plain unsigned key widens exactly when compared with a signed integer column.
+query II nosort
+SELECT o.id,
+       CASE WHEN o.id IN (SELECT i.id FROM edge i WHERE i.i32 IS DISTINCT FROM o.key)
+            THEN 1 ELSE 0 END
+FROM (SELECT id, CAST(id AS USMALLINT) AS key FROM edge) o
+GROUP BY o.id, o.key ORDER BY 1
+----
+INTEGER	INTEGER
+0	1
+1	1
+2	1
+3	1
+4	1
+5	1
+6	1
+7	1
+8	1
+9	1
+10	1
+11	1
+
+# A checked projected item still needs the equality-only safety proof.
+pending SQ12
+query I nosort
+SELECT o.id FROM edge o GROUP BY o.id, o.i16
+HAVING o.i16 NOT IN (SELECT CAST(i.i64 AS SMALLINT) FROM edge i
+                      WHERE i.id = o.id % 3 + 2 AND i.i16 < o.id)
+   OR COUNT(*) = 0
+ORDER BY 1
+----
+INTEGER
+0
+1
+2
+3
+4
+6
+7
+9
+10
+11
