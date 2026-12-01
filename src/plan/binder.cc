@@ -4077,8 +4077,10 @@ class Binder {
   Typed PlantValue(const sql::SubqueryExpr& s, SubqueryBlock block, bool group);
   // The value of a subquery written alike in the same slot before, or nullptr.
   struct BoundValue;
+  enum class AliasLookup : std::uint8_t { kSameClause, kValidated };
   [[nodiscard]] BoundValue* FindValue(const sql::SubqueryExpr& s, bool group,
-                                      const std::function<bool(const BoundValue&)>& also = nullptr);
+                                      const std::function<bool(const BoundValue&)>& also = nullptr,
+                                      AliasLookup alias_lookup = AliasLookup::kSameClause);
   // A value or mark read by a clause after the select list: from its slot's tail to the end of the
   // slot's own entries (ADR 0041's SQ7a, SQ5b); nothing for one that is not in the tail.
   void TakeFromTail(BoundValue& known, bool group);
@@ -7415,11 +7417,14 @@ arrow::Status Binder::JoinSubquery(const sql::Expr& conjunct, const SubqueryConj
     const auto known = std::ranges::find_if(values_, [&](const BoundValue& value) {
       return value.MatchesMembership(*form.subquery, *bound.expr, std::nullopt,
                                      /*window=*/false) &&
-             value.AliasScopeMatches(clause_) && value.free == block.free;
+             value.free == block.free;
     });
     SlotFilter filter{.exprs = {}, .ids = {}, .filter = {}, .span = conjunct.span()};
     Typed mark;
     if (known != values_.end()) {
+      if (block.used_group_alias) {
+        known->alias_clause = clause_;
+      }
       known->bound_in_having = true;
       TakeFromTail(*known, /*group=*/true);
       mark = known->value;
@@ -7763,12 +7768,13 @@ arrow::Status Binder::BindWhere() {
 }
 
 Binder::BoundValue* Binder::FindValue(const sql::SubqueryExpr& s, bool group,
-                                      const std::function<bool(const BoundValue&)>& also) {
+                                      const std::function<bool(const BoundValue&)>& also,
+                                      AliasLookup alias_lookup) {
   const std::optional<std::size_t> block = group ? std::nullopt : std::optional(RowBlock());
   const auto found = std::ranges::find_if(values_, [&](const BoundValue& bound) {
     return bound.post_window == PostWindow() && bound.block == block &&
-           bound.AliasScopeMatches(clause_) && SameSubquery(bound.written, s) &&
-           (!also || also(bound));
+           (alias_lookup == AliasLookup::kValidated || bound.AliasScopeMatches(clause_)) &&
+           SameSubquery(bound.written, s) && (!also || also(bound));
   });
   return found == values_.end() ? nullptr : &*found;
 }
@@ -7882,6 +7888,19 @@ arrow::Result<Typed> Binder::SubqueryValue(const sql::SubqueryExpr& s, bool grou
 }
 
 Typed Binder::PlantValue(const sql::SubqueryExpr& s, SubqueryBlock block, bool group) {
+  // Alias visibility has been checked for this occurrence, including references discarded
+  // from the subplan. The same runtime bindings can now share the earlier value.
+  if (block.used_group_alias) {
+    if (BoundValue* const known = FindValue(
+            s, group, [&block](const BoundValue& value) { return value.free == block.free; },
+            AliasLookup::kValidated);
+        known != nullptr) {
+      known->alias_clause = clause_;
+      known->bound_in_having |= clause_ == Clause::kHaving;
+      TakeFromTail(*known, group);
+      return known->value;
+    }
+  }
   // A correlated block is a dependent join (ADR 0041's SQ5), which the unnesting replaces by its
   // join back, still defining this column; an uncorrelated one a one-row join (SQ1). A correlated
   // EXISTS is a dependent mark join instead (SQ8a): its value is the two-valued mark, a BOOLEAN of
@@ -8026,13 +8045,12 @@ arrow::Result<Typed> Binder::MarkValue(const sql::SubqueryExpr& s, const BindFn&
   written.negated = false;
   const std::optional<std::size_t> block = group ? std::nullopt : std::optional(RowBlock());
   const auto same_mark = [&](const BoundValue& bound) {
-    return bound.AliasScopeMatches(clause_) &&
-           bound.MatchesMembership(written, *probe.expr, block, PostWindow());
+    return bound.MatchesMembership(written, *probe.expr, block, PostWindow());
   };
   const bool grouped_value = group && shape_ == Shape::kGrouped;
   const bool in_having = clause_ == Clause::kHaving;
   const auto known = std::ranges::find_if(values_, [&](const BoundValue& bound) {
-    return same_mark(bound) &&
+    return same_mark(bound) && bound.AliasScopeMatches(clause_) &&
            (bound.free.empty() || (bound.on_position == on_position_ &&
                                    (!grouped_value || (in_having && bound.bound_in_having))));
   });
@@ -8105,12 +8123,17 @@ arrow::Result<Typed> Binder::MarkValue(const sql::SubqueryExpr& s, const BindFn&
           "not supported",
           s.op_span);
     }
+  }
+  if (bound.correlated || bound.used_group_alias) {
     // Different clauses can see different FROM items. Rebind first for their own errors,
     // then reuse the mark when the subquery resolves to the same enclosing columns.
     if (const auto same_binding = std::ranges::find_if(
             values_,
             [&](const BoundValue& value) { return same_mark(value) && value.free == bound.free; });
         same_binding != values_.end()) {
+      if (bound.used_group_alias) {
+        same_binding->alias_clause = clause_;
+      }
       same_binding->bound_in_having |= in_having;
       TakeFromTail(*same_binding, group);
       return same_binding->value;

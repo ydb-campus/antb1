@@ -9166,6 +9166,21 @@ TEST(BinderTest, AnEnclosingAliasReadsTheGroupingOutput) {
   EXPECT_EQ(PositionMismatch(*optimized), std::nullopt) << Explain(*optimized);
 }
 
+TEST(BinderTest, AnEnclosingAliasSharesAValidatedScalarAcrossClauses) {
+  const auto bound = BindSql(
+      "SELECT t.i16 AS k, (SELECT COUNT(*) FROM u WHERE u.i16 = k) AS n FROM t "
+      "GROUP BY k HAVING (SELECT COUNT(*) FROM u WHERE u.i16 = k) > 0 "
+      "ORDER BY (SELECT COUNT(*) FROM u WHERE u.i16 = k), 1",
+      MakeCatalog());
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto explain = Explain(*bound);
+  EXPECT_EQ(CountOf(explain, "DependentJoin ONE-ROW"), 1U) << explain;
+  const auto optimized = Optimize(*bound);
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+  EXPECT_EQ(CountOf(Explain(*optimized), "Scan table=u"), 1U) << Explain(*optimized);
+  EXPECT_EQ(PositionMismatch(*optimized), std::nullopt) << Explain(*optimized);
+}
+
 TEST(BinderTest, GroupedScalarValueIsSharedBySelectHavingAndOrderBy) {
   const auto bound = BindSql(
       "SELECT (SELECT COUNT(*) FROM u WHERE u.i16 = t.i16) + COUNT(*) AS n FROM t "
