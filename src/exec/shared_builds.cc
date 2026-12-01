@@ -1,6 +1,7 @@
 #include "shared_builds.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <new>
@@ -35,17 +36,16 @@ arrow::Result<bool> FillTable(Operator& producer, MaterializedTable& table,
 }
 
 arrow::Result<bool> Prepare(SharedBuild& build, ExecContext& ctx) {
+  if (build.window_result && ctx.shared_window_used == nullptr) {
+    return false;
+  }
   auto producer = std::move(build.first_producer);
   ExecContext combined = ctx;
   combined.join_filter = build.join_filter;
   combined.require_unique_join_build = build.require_unique_join_build;
-  ExecContext& run =
-      build.join_filter != CombinedJoinFilter::kOrdinary || build.require_unique_join_build
-          ? combined
-          : ctx;
   bool kept = false;
   try {
-    build.table->Reset(ctx.budget);
+    build.table->Reset(ctx.budget, ctx.pool);
     if (producer == nullptr) {
       auto rebuilt = build.make_producer();
       if (!rebuilt.ok() || !*rebuilt) {
@@ -53,6 +53,12 @@ arrow::Result<bool> Prepare(SharedBuild& build, ExecContext& ctx) {
       }
       producer = std::move(*rebuilt);
     }
+    combined.rank_neighbors = build.table->rank_layout();
+    ExecContext& run = combined.rank_neighbors != nullptr ||
+                               build.join_filter != CombinedJoinFilter::kOrdinary ||
+                               build.require_unique_join_build
+                           ? combined
+                           : ctx;
     const arrow::Status opened = producer->Open(run);
     if (opened.ok()) {
       const auto filled = FillTable(*producer, *build.table, run);
@@ -67,8 +73,11 @@ arrow::Result<bool> Prepare(SharedBuild& build, ExecContext& ctx) {
   if (producer != nullptr) {
     ARROW_RETURN_NOT_OK(producer->Close());
   }
-  if (kept) {
+  if (kept && build.table->RankLayoutReady()) {
     build.table->Finish();
+    if (build.window_result) {
+      ctx.shared_window_used->store(true, std::memory_order_relaxed);
+    }
     return true;
   }
   return false;

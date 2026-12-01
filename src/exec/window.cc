@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <new>
@@ -16,6 +17,7 @@
 #include <vector>
 
 #include <arrow/api.h>
+#include <arrow/compute/api_vector.h>
 #include <arrow/util/byte_size.h>
 
 #include "antb1/common/narrow.h"
@@ -27,9 +29,11 @@
 
 #include "gather.h"
 #include "group_table.h"
+#include "grouped_aggregate_program.h"
 #include "packed_order.h"
 #include "partition_lanes.h"
 #include "pool_vector.h"
+#include "rank_neighbors.h"
 #include "slice.h"
 #include "window_prefix.h"
 
@@ -95,11 +99,39 @@ struct Specification {
   PoolVector<RowRef> positions;   // input row -> running result chunk/row
   int64_t packed_rows = 0;
   std::size_t rank_splits = 0;
+  bool local_rank_order = false;
   std::vector<Results> results;
   std::vector<arrow::ArrayVector> direct;
   PoolVector<std::size_t> direct_first;
   std::shared_ptr<arrow::Array> ranks;  // shared by identical RANK calls, in input row order
+  std::shared_ptr<arrow::Array> ordered_average;  // one value per consecutive sorted partition
 };
+
+bool SharesRankOrder(const plan::WindowCall& average, const plan::WindowCall& rank) {
+  if (average.kind != plan::WindowCall::Kind::kAggregate ||
+      average.frame != plan::WindowCall::Frame::kWholePartition ||
+      average.aggregate != plan::AggKind::kAvg || average.arguments.size() != 1 ||
+      rank.kind != plan::WindowCall::Kind::kRank || rank.order_by.empty()) {
+    return false;
+  }
+  const auto type = average.arguments.front().type;
+  if (!plan::IsInteger(type) && type != plan::LogicalType::kDecimal) {
+    return false;
+  }
+  const auto n = rank.partition_by.size();
+  const auto m = average.partition_by.size();
+  if (m < n || m - n > rank.order_by.size()) {
+    return false;
+  }
+  const auto same_column = [](const auto& a, const auto& b) {
+    return a.index == b.index && a.type == b.type;
+  };
+  return std::ranges::equal(rank.partition_by, std::span(average.partition_by).first(n),
+                            same_column) &&
+         std::ranges::equal(std::span(average.partition_by).subspan(n),
+                            std::span(rank.order_by).first(m - n), same_column, std::identity{},
+                            &plan::SortKey::column);
+}
 
 struct DirectColumn {
   struct Storage {
@@ -420,10 +452,74 @@ arrow::Result<OrderedLayout> OrderRows(const plan::WindowCall& call,
   return layout;
 }
 
+arrow::Status PrepareAverageFromRank(Specification& spec, const plan::WindowCall& average,
+                                     const plan::WindowCall& rank, const OrderedLayout& layout,
+                                     const arrow::RecordBatchVector& input,
+                                     const ExecContext& ctx) {
+  MemoryReservation scratch;
+  scratch.Reset(ctx.budget);
+  std::vector<plan::SortKey> extra;
+  const auto prefix = rank.partition_by.size();
+  ARROW_RETURN_NOT_OK(Reserve(extra, average.partition_by.size() - prefix, scratch));
+  for (const auto& key : std::span(average.partition_by).subspan(prefix)) {
+    extra.push_back({.column = key});
+  }
+  ARROW_ASSIGN_OR_RAISE(const auto compare,
+                        RowComparator::Make(input.front()->schema(), extra, &scratch));
+  std::vector<RowComparator::KeyArrays> arrays;
+  ARROW_RETURN_NOT_OK(Reserve(arrays, input.size(), scratch));
+  for (const auto& batch : input) {
+    auto& keys = arrays.emplace_back();
+    ARROW_RETURN_NOT_OK(Reserve(keys, extra.size(), scratch));
+    for (const auto& key : extra) {
+      keys.push_back(batch->columns()[Narrow<std::size_t>(key.column.index)].get());
+    }
+  }
+  PoolVector<std::uint32_t> ids(ctx.pool);
+  ARROW_RETURN_NOT_OK(ids.Resize(layout.permutation.size()));
+  std::uint32_t groups = 0;
+  RowRef previous{};
+  for (std::size_t i = 0; i < ids.size(); ++i) {
+    const RowRef row = layout.permutation[i];
+    if (layout.starts[i] != 0 ||
+        (!extra.empty() &&
+         compare.Compare(arrays[previous.chunk], previous.row, arrays[row.chunk], row.row) != 0)) {
+      if (groups == std::numeric_limits<std::uint32_t>::max()) {
+        return arrow::Status::CapacityError("window rank layout has too many average groups");
+      }
+      ++groups;
+    }
+    ids[layout.offsets[row.chunk] + row.row] = groups - 1;
+    previous = row;
+  }
+  const std::array calls{plan::AggregateCall{
+      .kind = average.aggregate, .arg = average.arguments.front(), .type = average.type}};
+  std::array<std::unique_ptr<GroupedAggregateState>, 1> states;
+  ARROW_ASSIGN_OR_RAISE(states.front(),
+                        MakeGroupedAggregateState(average.aggregate, average.arguments.front().type,
+                                                  average.type, ctx.pool, &scratch));
+  ARROW_ASSIGN_OR_RAISE(const auto program, GroupedAggregateProgram::Make(calls, states, ctx.pool));
+  if (!program.supports_updates()) {
+    return arrow::Status::OK();
+  }
+  ARROW_RETURN_NOT_OK(program.Resize(groups, scratch));
+  // The sort only finds the partitions. Accumulate in the original input order so the
+  // same values trigger checked overflow, including wide integers and decimals.
+  for (std::size_t i = 0; i < input.size(); ++i) {
+    ARROW_ASSIGN_OR_RAISE(const auto batch, program.Bind(*input[i]));
+    ARROW_RETURN_NOT_OK(batch.Consume(
+        0, {ids.data() + layout.offsets[i], Narrow<std::size_t>(input[i]->num_rows())}));
+  }
+  ARROW_RETURN_NOT_OK(states.front()->CheckFinalize());
+  ARROW_ASSIGN_OR_RAISE(spec.ordered_average, states.front()->Finalize(ctx.pool));
+  spec.ids = std::move(ids);
+  return arrow::Status::OK();
+}
+
 arrow::Status PrepareOrdered(Specification& spec, const std::vector<plan::WindowCall>& calls,
                              const arrow::RecordBatchVector& input, std::size_t rows,
                              MemoryReservation& memory, const ExecContext& ctx,
-                             const WindowBuckets& buckets) {
+                             const WindowBuckets& buckets, Specification* average = nullptr) {
   const bool rank = std::ranges::any_of(
       spec.calls, [&](std::size_t i) { return calls[i].kind == plan::WindowCall::Kind::kRank; });
   const bool prefix = std::ranges::any_of(spec.calls, [&](std::size_t i) {
@@ -442,14 +538,14 @@ arrow::Status PrepareOrdered(Specification& spec, const std::vector<plan::Window
   }
   // Raw DOUBLE hashes distinguish signed zeros and NaN payloads that the comparator treats
   // as peers. Other first keys route an entire SQL partition to the same worker.
-  const bool local = !rank && buckets.source == nullptr && !first.partition_by.empty() &&
-                     first.partition_by.front().type != plan::LogicalType::kDouble &&
-                     ctx.executor != nullptr && ctx.threads > 1 &&
-                     rows >= std::size_t{4} * kChunkRows;
+  const bool local =
+      (!rank || average != nullptr) && buckets.source == nullptr && !first.partition_by.empty() &&
+      first.partition_by.front().type != plan::LogicalType::kDouble && ctx.executor != nullptr &&
+      ctx.threads > 1 && rows >= (rank ? std::size_t{2} : std::size_t{4}) * kChunkRows;
   MemoryReservation direct_memory;
   direct_memory.Reset(ctx.budget);
   std::vector<DirectColumn> direct;
-  if (local) {
+  if (local && !rank) {
     auto made = MakeDirectColumns(spec, calls, input, ctx, direct_memory);
     if (made.ok()) {
       direct = *std::move(made);
@@ -461,6 +557,7 @@ arrow::Status PrepareOrdered(Specification& spec, const std::vector<plan::Window
     }
   }
   auto ordered = OrderRows(first, input, rows, rank, ctx, buckets, local, direct);
+  spec.local_rank_order = local && rank && ordered.ok();
   if (local && ordered.status().IsOutOfMemory()) {
     std::vector<DirectColumn>().swap(direct);
     direct_memory.Release();
@@ -486,6 +583,43 @@ arrow::Status PrepareOrdered(Specification& spec, const std::vector<plan::Window
     return arrow::Status::OK();
   }
   spec.ranks = std::move(layout.ranks);
+  if (ctx.rank_neighbors != nullptr && spec.ranks != nullptr &&
+      std::ranges::any_of(
+          spec.calls, [&](std::size_t i) { return calls[i].id == ctx.rank_neighbors->rank_id; })) {
+    auto& neighbors = *ctx.rank_neighbors;
+    if (std::in_range<std::uint32_t>(rows)) {
+      ARROW_RETURN_NOT_OK(neighbors.order.Resize(rows));
+      ARROW_RETURN_NOT_OK(neighbors.positions.Resize(rows));
+      const auto& ranks = static_cast<const arrow::Int64Array&>(*spec.ranks);
+      int64_t expected = 0;
+      std::size_t i = 0;
+      for (; i < rows; ++i) {
+        expected = layout.starts[i] != 0 ? 1 : expected + 1;
+        const RowRef ref = layout.permutation[i];
+        const auto row = layout.offsets[ref.chunk] + ref.row;
+        if (ranks.Value(Narrow<int64_t>(row)) != expected) {
+          // Defensive check for peers before making the map visible to readers.
+          break;
+        }
+        neighbors.order[i] = Narrow<std::uint32_t>(row);
+        neighbors.positions[row] = Narrow<std::uint32_t>(i);
+      }
+      if (i == rows) {
+        ARROW_RETURN_NOT_OK(neighbors.starts.Resize(rows));
+        std::ranges::copy(std::span(layout.starts.data(), rows), neighbors.starts.data());
+        neighbors.ready = true;
+      }
+    }
+  }
+  if (average != nullptr) {
+    const auto status = KeyTableNoBadAlloc([&] {
+      return PrepareAverageFromRank(*average, calls[average->calls.front()], first, layout, input,
+                                    ctx);
+    });
+    if (!status.ok() && !status.IsOutOfMemory() && !status.IsCapacityError()) {
+      return status;
+    }
+  }
   if (!prefix) {
     return arrow::Status::OK();
   }
@@ -769,21 +903,60 @@ arrow::Status WindowOperator::Prepare() {
     ARROW_RETURN_NOT_OK(Reserve(at->calls, at->calls.size() + 1, s.memory));
     at->calls.push_back(i);
   }
+  const auto order = [&](Specification& spec, Specification* average) -> arrow::Status {
+    ARROW_RETURN_NOT_OK(
+        PrepareOrdered(spec, calls_, s.input, s.rows, s.memory, s.ctx, s.buckets, average));
+    if (profile() != nullptr && spec.rank_splits > 0) {
+      profile()->Add("rank_bucket_splits", MetricUnit::kCount, Narrow<int64_t>(spec.rank_splits));
+    }
+    if (profile() != nullptr && spec.packed_rows > 0) {
+      profile()->Add("packed_sort_rows", MetricUnit::kCount, spec.packed_rows);
+    }
+    if (profile() != nullptr && spec.local_rank_order) {
+      profile()->Add("local_rank_order_rows", MetricUnit::kCount, Narrow<int64_t>(s.rows));
+    }
+    if (profile() != nullptr && !spec.direct.empty()) {
+      profile()->Add("direct_prefix_columns", MetricUnit::kCount,
+                     Narrow<int64_t>(spec.direct.size()));
+    }
+    if (profile() != nullptr && average != nullptr && average->ordered_average) {
+      profile()->Add("rank_layout_average_rows", MetricUnit::kCount, Narrow<int64_t>(s.rows));
+    }
+    return arrow::Status::OK();
+  };
+  const auto pure_rank = [&](const Specification& spec) {
+    return std::ranges::all_of(
+        spec.calls, [&](std::size_t i) { return calls_[i].kind == plan::WindowCall::Kind::kRank; });
+  };
   for (Specification& spec : s.specifications) {
-    if (calls_[spec.calls.front()].frame != plan::WindowCall::Frame::kWholePartition) {
-      ARROW_RETURN_NOT_OK(
-          PrepareOrdered(spec, calls_, s.input, s.rows, s.memory, s.ctx, s.buckets));
-      if (profile() != nullptr && spec.rank_splits > 0) {
-        profile()->Add("rank_bucket_splits", MetricUnit::kCount, Narrow<int64_t>(spec.rank_splits));
-      }
-      if (profile() != nullptr && spec.packed_rows > 0) {
-        profile()->Add("packed_sort_rows", MetricUnit::kCount, spec.packed_rows);
-      }
-      if (profile() != nullptr && !spec.direct.empty()) {
-        profile()->Add("direct_prefix_columns", MetricUnit::kCount,
-                       Narrow<int64_t>(spec.direct.size()));
-      }
+    if (spec.ranks || spec.ordered_average) {
       continue;
+    }
+    const auto& first_call = calls_[spec.calls.front()];
+    if (first_call.frame != plan::WindowCall::Frame::kWholePartition) {
+      const auto average =
+          pure_rank(spec)
+              ? std::ranges::find_if(
+                    s.specifications,
+                    [&](const Specification& candidate) {
+                      return candidate.calls.size() == 1 && candidate.ids.empty() &&
+                             SharesRankOrder(calls_[candidate.calls.front()], first_call);
+                    })
+              : s.specifications.end();
+      ARROW_RETURN_NOT_OK(order(spec, average != s.specifications.end() ? &*average : nullptr));
+      continue;
+    }
+    if (spec.calls.size() == 1) {
+      const auto rank = std::ranges::find_if(s.specifications, [&](const Specification& candidate) {
+        return !candidate.ranks && pure_rank(candidate) &&
+               SharesRankOrder(first_call, calls_[candidate.calls.front()]);
+      });
+      if (rank != s.specifications.end()) {
+        ARROW_RETURN_NOT_OK(order(*rank, &spec));
+        if (spec.ordered_average) {
+          continue;
+        }
+      }
     }
     MemoryReservation scratch;
     scratch.Reset(s.ctx.budget);
@@ -895,6 +1068,17 @@ arrow::Result<Batch> WindowOperator::NextBatch() {
     }
     arrow::Status status;
     for (const auto& spec : s.specifications) {
+      if (spec.ordered_average) {
+        const auto ids = std::make_shared<arrow::UInt32Array>(
+            Narrow<int64_t>(count), arrow::Buffer::Wrap(spec.ids.data() + s.offset, count));
+        arrow::compute::ExecContext kernels(s.ctx.pool);
+        ARROW_ASSIGN_OR_RAISE(
+            auto values,
+            arrow::compute::Take(spec.ordered_average, ids,
+                                 arrow::compute::TakeOptions::NoBoundsCheck(), &kernels));
+        columns[width + spec.calls.front()] = values.make_array();
+        continue;
+      }
       if (!spec.direct.empty()) {
         for (std::size_t i = 0; i < spec.calls.size(); ++i) {
           const auto& chunk = spec.direct[i][spec.direct_first[s.chunk] + (s.row / piece_rows)];
@@ -909,8 +1093,14 @@ arrow::Result<Batch> WindowOperator::NextBatch() {
         continue;
       }
       if (spec.ranks) {
-        ARROW_ASSIGN_OR_RAISE(const auto ranks, SliceColumn(*spec.ranks, Narrow<int64_t>(s.offset),
-                                                            Narrow<int64_t>(count)));
+        // Each output owns a disjoint view of the values buffer. Keeping the slice in the
+        // buffer rather than the array offset lets a shared table charge just these rows.
+        constexpr int64_t kRankBytes = sizeof(int64_t);
+        auto values = arrow::SliceBuffer(spec.ranks->data()->buffers[1],
+                                         Narrow<int64_t>(s.offset) * kRankBytes,
+                                         Narrow<int64_t>(count) * kRankBytes);
+        const auto ranks =
+            std::make_shared<arrow::Int64Array>(Narrow<int64_t>(count), std::move(values));
         for (const auto call : spec.calls) {
           if (calls_[call].kind == plan::WindowCall::Kind::kRank) {
             columns[width + call] = ranks;
