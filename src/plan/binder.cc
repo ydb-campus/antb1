@@ -4653,7 +4653,13 @@ class Binder {
     std::optional<std::size_t> on_position;
     bool enclosing_probe_checked = false;
     bool bound_in_having = false;
-    std::optional<std::size_t> grouped_membership_filter = std::nullopt;
+    ColumnId replaceable_membership_mark = kNoColumnId;
+
+    [[nodiscard]] bool MatchesMembership(const sql::SubqueryExpr& query, const Expr& operand,
+                                         std::optional<std::size_t> slot, bool window) const {
+      return block == slot && post_window == window && probe != nullptr &&
+             SameExpr(*probe, operand) && sql::EqualIgnoringSpans(*written.query, *query.query);
+    }
   };
   std::vector<BoundValue> values_;
   // The marks and the correlated values (ADR 0041's SQ7a, SQ5b) the select list plants -- its bare
@@ -7089,7 +7095,8 @@ arrow::Result<Binder::SubqueryBlock> Binder::BindSubqueryBlock(const SubqueryCon
                   .message = "a correlated scalar subquery with LIMIT or OFFSET is not supported"});
   }
   if (correlated && having && !grouped_value) {
-    // Outside the grouped binding path, the aggregation's output cannot supply these ids.
+    // Outside the grouped binding path, a dependent join above the aggregation would
+    // read ids the aggregation does not emit. Refuse before ResolvePositions sees them.
     return Reject(Rejection{.span = form.subquery->op_span,
                             .message = clause_ == Clause::kHaving
                                            ? "a correlated subquery in HAVING is not supported"
@@ -7250,9 +7257,9 @@ arrow::Status Binder::JoinSubquery(const sql::Expr& conjunct, const SubqueryConj
     // and its filter unless assembly can prove the inputs are safe to skip and the
     // mark has no other consumer.
     const auto known = std::ranges::find_if(values_, [&](const BoundValue& value) {
-      return !value.block.has_value() && !value.post_window && value.probe != nullptr &&
-             value.free == block.free && SameExpr(*value.probe, *bound.expr) &&
-             sql::EqualIgnoringSpans(*value.written.query, *form.subquery->query);
+      return value.MatchesMembership(*form.subquery, *bound.expr, std::nullopt,
+                                     /*window=*/false) &&
+             value.free == block.free;
     });
     SlotFilter filter{.exprs = {}, .ids = {}, .filter = {}, .span = conjunct.span()};
     Typed mark;
@@ -7275,7 +7282,7 @@ arrow::Status Binder::JoinSubquery(const sql::Expr& conjunct, const SubqueryConj
                                    .free = std::move(block.free),
                                    .on_position = on_position_,
                                    .bound_in_having = true,
-                                   .grouped_membership_filter = group_slot_.size() + 1});
+                                   .replaceable_membership_mark = join.mark});
       group_slot_.emplace_back(std::move(join));
     }
     if (form.negated) {
@@ -7478,7 +7485,9 @@ LogicalNodePtr SlotNodes(LogicalNodePtr node, std::vector<SlotEntry>& slot,
             std::ranges::all_of(
                 join->exprs,
                 [&](const ExprPtr& expr) { return CanEvaluateOnUnmatchedRow(*expr, node); }) &&
-            SafeForEnclosingMembershipMark(join->right)) {
+            SafeForEnclosingMembershipMark(join->right,
+                                           /*allow_integer_widening=*/
+                                           join->kind == JoinKind::kNullAwareMark)) {
           join->kind = filter->join_replacement->kind;
           join->mark = kNoColumnId;
           // Both inputs were checked for this join. A consecutive conjunct can
@@ -7761,11 +7770,18 @@ Typed Binder::PlantValue(const sql::SubqueryExpr& s, SubqueryBlock block, bool g
 }
 
 void Binder::TakeFromTail(BoundValue& known, bool group) {
-  // Group-slot entries are appended until assembly. A second reader keeps the mark
-  // that the first standalone membership filter could otherwise replace.
-  if (!dry_run_ && known.grouped_membership_filter.has_value()) {
-    std::get<SlotFilter>(group_slot_.at(*known.grouped_membership_filter)).join_replacement.reset();
-    known.grouped_membership_filter.reset();
+  // A second reader keeps the mark that the first standalone membership filter
+  // could otherwise replace. Find that filter by the output column it consumes.
+  if (!dry_run_ && known.replaceable_membership_mark != kNoColumnId) {
+    for (SlotEntry& entry : group_slot_) {
+      if (auto* filter = std::get_if<SlotFilter>(&entry);
+          filter != nullptr && filter->join_replacement.has_value() &&
+          filter->join_replacement->mark == known.replaceable_membership_mark) {
+        filter->join_replacement.reset();
+        break;
+      }
+    }
+    known.replaceable_membership_mark = kNoColumnId;
   }
   // Read by a clause after the select list: from the slot's tail to the end of its own entries,
   // below the reader, which plants its own entry after it. Never while the select list binds, nor
@@ -7851,9 +7867,7 @@ arrow::Result<Typed> Binder::MarkValue(const sql::SubqueryExpr& s, const BindFn&
   written.negated = false;
   const std::optional<std::size_t> block = group ? std::nullopt : std::optional(RowBlock());
   const auto same_mark = [&](const BoundValue& bound) {
-    return bound.post_window == PostWindow() && bound.block == block && bound.probe != nullptr &&
-           SameExpr(*bound.probe, *probe.expr) &&
-           sql::EqualIgnoringSpans(*bound.written.query, *written.query);
+    return bound.MatchesMembership(written, *probe.expr, block, PostWindow());
   };
   const bool grouped_value = group && shape_ == Shape::kGrouped;
   const bool in_having = clause_ == Clause::kHaving;
@@ -9087,7 +9101,8 @@ arrow::Status Binder::BindGroupConjunct(const sql::Expr& conjunct, const BindFn&
   const SourceSpan span = conjunct.span();
   if (const std::optional<SubqueryConjunct> form = AsSubqueryConjunct(conjunct)) {
     if (!form->scalar() && !form->exists()) {
-      // A standalone membership filter uses the semi or anti path with the grouped binding.
+      // The standalone filter can use semi or anti over this block's groups. If this
+      // grouped block also reads its own enclosing block, unnesting still refuses it.
       return BindSubqueryConjunct(conjunct, *form, /*having=*/true, bind);
     }
     if (form->exists()) {

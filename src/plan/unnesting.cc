@@ -1725,7 +1725,8 @@ bool SafeBeforeMembership(const Expr& expr) {
 
 const LogicalNode* FirstUnsafeInnerNode(const LogicalNodePtr& input, bool guarded = false,
                                         const std::set<const LogicalNode*>& existing_inputs = {},
-                                        const Expr* deferred_match = nullptr);
+                                        const Expr* deferred_match = nullptr,
+                                        const std::set<ColumnId>* widening_bindings = nullptr);
 bool ReadsEmptyScan(const LogicalNodePtr& input, bool recognize_zero_limit = false,
                     const LogicalNode** zero_limit = nullptr);
 bool HasOrderSensitiveAggregate(const LogicalNodePtr& input);
@@ -3076,22 +3077,34 @@ bool ReadsEmptyScan(const LogicalNodePtr& input, bool recognize_zero_limit,
 // A derived table may hide a checked expression behind an ordinary column reference.
 const LogicalNode* FirstUnsafeInnerNode(const LogicalNodePtr& input, bool guarded,
                                         const std::set<const LogicalNode*>& existing_inputs,
-                                        const Expr* deferred_match) {
+                                        const Expr* deferred_match,
+                                        const std::set<ColumnId>* widening_bindings) {
   if (existing_inputs.contains(input.get())) {
     return nullptr;
   }
   for (const auto& child : InputsOf(*input)) {
-    if (const auto* unsafe = FirstUnsafeInnerNode(child, guarded, existing_inputs)) {
+    if (const auto* unsafe =
+            FirstUnsafeInnerNode(child, guarded, existing_inputs, nullptr, widening_bindings)) {
       return unsafe;
     }
   }
   const bool safe = std::visit(
-      [guarded, deferred_match](const auto& node) {
+      [guarded, deferred_match, widening_bindings](const auto& node) {
         using Node = std::decay_t<decltype(node)>;
         if constexpr (std::is_same_v<Node, ComputeNode>) {
           return std::ranges::all_of(node.exprs, [&](const ExprPtr& expr) {
-            return guarded ? CanEvaluateOnUnmatchedRow(*expr, node.input)
-                           : CanEvaluateUnboundProjection(*expr, node.input);
+            if (!guarded) {
+              return CanEvaluateUnboundProjection(*expr, node.input);
+            }
+            if (CanEvaluateOnUnmatchedRow(*expr, node.input)) {
+              return true;
+            }
+            // Before lifting, a correlation equality can still carry both integer
+            // types. AsKey recognizes the same equality the join will widen.
+            const auto key =
+                widening_bindings == nullptr ? std::nullopt : AsKey(*expr, *widening_bindings);
+            // KeyType constructs an integer type that holds both columns exactly.
+            return key && IsInteger(key->key_type);
           });
         } else if constexpr (std::is_same_v<Node, FilterNode>) {
           return !guarded || std::ranges::all_of(node.predicates, CanSkipPredicate);
@@ -5377,8 +5390,14 @@ const DependentJoinNode* FirstDependentJoin(const LogicalNodePtr& node) {
   return nullptr;
 }
 
-bool SafeForEnclosingMembershipMark(const LogicalNodePtr& input) {
-  return FirstUnsafeInnerNode(input, /*guarded=*/true) == nullptr &&
+bool SafeForEnclosingMembershipMark(const LogicalNodePtr& input, bool allow_integer_widening) {
+  std::set<ColumnId> bindings;
+  if (allow_integer_widening) {
+    const auto free = FreeVariables(*input);
+    bindings.insert(free.begin(), free.end());
+  }
+  return FirstUnsafeInnerNode(input, /*guarded=*/true, {}, nullptr,
+                              allow_integer_widening ? &bindings : nullptr) == nullptr &&
          !HasOrderSensitiveAggregate(input);
 }
 

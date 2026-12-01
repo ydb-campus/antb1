@@ -1273,6 +1273,9 @@ INSTANTIATE_TEST_SUITE_P(
         ErrorCase{"SELECT t.i16 FROM t GROUP BY t.i16, t.i64 HAVING CAST(t.i64 AS SMALLINT) IN "
                   "(SELECT u.i16 FROM u WHERE u.i16 = t.i16)",
                   kUnsupported, "IN", "potentially failing probe"},
+        ErrorCase{"SELECT t.i16 FROM t GROUP BY t.i16, t.i32 HAVING t.i32 + 1 NOT IN "
+                  "(SELECT u.i32 FROM u WHERE u.i16 = t.i16)",
+                  kUnsupported, "NOT IN", "potentially failing probe"},
         ErrorCase{"SELECT RANK() OVER (), (SELECT COUNT(*) FROM u WHERE u.i32 = t.i32) "
                   "FROM t GROUP BY t.i32",
                   kUnsupported, "(", "W11g/SQ17"},
@@ -9072,8 +9075,50 @@ TEST(BinderTest, GroupedMembershipConjunctUsesMatchedBinding) {
     EXPECT_TRUE(FreeVariables(*bound->root).empty()) << explain;
     const auto optimized = Optimize(*bound);
     ASSERT_TRUE(optimized.ok()) << optimized.status();
+    const auto physical_input = Explain(*optimized);
+    EXPECT_EQ(CountOf(physical_input, negated ? "Join ANTI" : "Join SEMI"), negated ? 2U : 1U)
+        << physical_input;
     EXPECT_EQ(PositionMismatch(*optimized), std::nullopt) << Explain(*optimized);
   }
+}
+
+TEST(BinderTest, ConsecutiveGroupedMembershipAndExistsUseSemiJoins) {
+  constexpr std::string_view kIn = "t.i32 IN (SELECT u.i32 FROM u WHERE u.i16 = t.i16)";
+  constexpr std::string_view kOtherIn = "t.i16 IN (SELECT u.i16 FROM u WHERE u.i32 = t.i32)";
+  constexpr std::string_view kExists = "EXISTS (SELECT 1 FROM u WHERE u.i32 = t.i32)";
+  for (const auto& [first, second] :
+       {std::pair{kIn, kExists}, std::pair{kExists, kIn}, std::pair{kIn, kOtherIn}}) {
+    const auto sql =
+        std::format("SELECT t.i16 FROM t GROUP BY t.i16, t.i32 HAVING {} AND {}", first, second);
+    SCOPED_TRACE(sql);
+    const auto bound = BindSql(sql, MakeCatalog());
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto optimized = Optimize(*bound);
+    ASSERT_TRUE(optimized.ok()) << optimized.status();
+    const auto explain = Explain(*optimized);
+    EXPECT_EQ(CountOf(explain, "Join SEMI"), 2U) << explain;
+    EXPECT_EQ(PositionMismatch(*optimized), std::nullopt) << explain;
+  }
+}
+
+TEST(BinderTest, GroupedMembershipWidensTheCorrelationKeyForALeftBuild) {
+  auto catalog = MakeCatalog();
+  ASSERT_TRUE(
+      catalog.Register("tiny", std::make_shared<FakeTable>(testing::AllTypesSchema(), 6)).ok());
+  ASSERT_TRUE(
+      catalog.Register("large", std::make_shared<FakeTable>(testing::AllTypesSchema(), 8192)).ok());
+  const auto bound = BindSql(
+      "SELECT o.i32 FROM tiny o GROUP BY o.i16, o.i32 "
+      "HAVING o.i32 IN (SELECT i.i32 FROM large i WHERE i.i32 = o.i16)",
+      catalog);
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto optimized = Optimize(*bound);
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+  const auto* join = testing::FirstJoin(*optimized);
+  ASSERT_NE(join, nullptr) << Explain(*optimized);
+  EXPECT_EQ(join->kind, JoinKind::kSemi);
+  EXPECT_EQ(join->build, BuildSide::kLeft);
+  EXPECT_EQ(PositionMismatch(*optimized), std::nullopt) << Explain(*optimized);
 }
 
 TEST(BinderTest, GroupedMembershipConjunctSharesMarkWithSelectAndOrderBy) {
@@ -9084,7 +9129,10 @@ TEST(BinderTest, GroupedMembershipConjunctSharesMarkWithSelectAndOrderBy) {
         "SELECT t.i32 FROM t GROUP BY t.i16, t.i32 "
         "HAVING t.i32 IN (SELECT u.i32 FROM u WHERE u.i16 = t.i16) "
         "ORDER BY CASE WHEN t.i32 NOT IN (SELECT u.i32 FROM u WHERE u.i16 = t.i16) "
-        "THEN 0 ELSE 1 END"}) {
+        "THEN 0 ELSE 1 END",
+        "SELECT t.i32 FROM t GROUP BY t.i16, t.i32 "
+        "HAVING t.i32 IN (SELECT u.i32 FROM u WHERE u.i16 = t.i16) "
+        "AND t.i32 IN (SELECT u.i32 FROM u WHERE u.i16 = t.i16)"}) {
     SCOPED_TRACE(sql);
     const auto bound = BindSql(sql, MakeCatalog());
     ASSERT_TRUE(bound.ok()) << bound.status();

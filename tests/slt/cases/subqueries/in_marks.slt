@@ -5142,3 +5142,159 @@ HAVING c.ct_id IN (SELECT f.fl_zone FROM fleet f WHERE f.fl_row = c.ct_id) ORDER
 ----
 SMALLINT	INTEGER
 1	1
+
+# A standalone anti join must distinguish a NULL item from an empty set. Here id 8
+# has a nonmatching probe and a NULL item, and ids 5 and 9 have a NULL probe and a
+# nonempty set. Id 10 has an empty set even when CUBE rolls up its probe.
+query IIII nosort
+SELECT o.id, o.i32, GROUPING(o.id), GROUPING(o.i32)
+FROM edge o WHERE o.id IN (0, 5, 8, 9, 10)
+GROUP BY CUBE (o.id, o.i32)
+HAVING o.i32 NOT IN (SELECT i.i16 FROM edge i WHERE i.id = o.id AND i.id <> 10)
+ORDER BY 3, 4, 1, 2
+----
+INTEGER	INTEGER	BIGINT	BIGINT
+0	-2147483648	0	0
+10	54321	0	0
+10	NULL	0	1
+NULL	-2147483648	1	0
+NULL	7	1	0
+NULL	54321	1	0
+NULL	NULL	1	0
+NULL	NULL	1	1
+
+# A nonthrowing remainder can probe a keyless correlated set.
+query II nosort
+SELECT o.id, o.i32 FROM edge o GROUP BY o.id, o.i32
+HAVING o.i32 % 17 NOT IN (SELECT i.i16 FROM edge i WHERE i.id >= o.id AND i.id < 10)
+ORDER BY 1
+----
+INTEGER	INTEGER
+10	54321
+11	-7
+
+# Bind an INTEGER correlation key against SMALLINT using exact widening.
+query I nosort
+SELECT c.ct_row FROM cities c GROUP BY c.ct_row, c.ct_id
+HAVING c.ct_row IN (SELECT f.fl_row FROM fleet f WHERE f.fl_zone = c.ct_id)
+ORDER BY 1
+----
+INTEGER
+0
+
+# A membership predicate in the HAVING of an already-correlated grouped scalar block.
+pending SQ13
+query I nosort
+SELECT c.ct_id FROM cities c WHERE 0 < (
+  SELECT COUNT(*) FROM riders r WHERE r.rd_city = c.ct_id GROUP BY r.rd_city
+  HAVING r.rd_city IN (SELECT d.dv_city FROM drivers d WHERE d.dv_city = r.rd_city)
+) ORDER BY 1
+----
+SMALLINT
+1
+2
+3
+
+# NULL-safe widening of one component in a grouped binding never masks the other component.
+query III nosort
+SELECT o.id, o.i16, GROUPING(o.i16)
+FROM edge o WHERE o.id IN (2, 5, 8, 9) GROUP BY ROLLUP(o.id, o.i16)
+HAVING o.id IN (SELECT i.id FROM edge i
+  WHERE i.i32 IS NOT DISTINCT FROM o.i16 AND i.id = o.id)
+ORDER BY 3, 1, 2
+----
+INTEGER	SMALLINT	BIGINT
+2	0	0
+5	NULL	0
+5	NULL	1
+9	NULL	1
+
+# A character binding and a decimal binding preserve the grouped membership type.
+query I nosort
+SELECT o.id FROM edge o GROUP BY o.id, o.s
+HAVING o.id IN (SELECT i.id FROM edge i WHERE i.s IS NOT DISTINCT FROM o.s)
+ORDER BY 1
+----
+INTEGER
+0
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+
+query I nosort
+SELECT o.id FROM decimals o GROUP BY o.id, o.d9_2
+HAVING o.id IN (SELECT i.id FROM decimals i WHERE i.d18_4 = o.d9_2)
+ORDER BY 1
+----
+INTEGER
+15
+37
+
+# A later reader of the second mark leaves the first standalone filter's replacement available.
+query I nosort
+SELECT c.ct_id FROM cities c GROUP BY c.ct_id
+HAVING c.ct_id IN (SELECT d.dv_city FROM drivers d WHERE d.dv_city = c.ct_id)
+   AND c.ct_id NOT IN (SELECT z.zn_city FROM zones z WHERE z.zn_city = c.ct_id AND z.zn_id > 35)
+ORDER BY CASE WHEN c.ct_id IN (SELECT z.zn_city FROM zones z WHERE z.zn_city = c.ct_id AND z.zn_id > 35)
+              THEN 0 ELSE 1 END, 1
+----
+SMALLINT
+3
+4
+
+# The HAVING join runs before the window and does not share the independent select mark.
+query II nosort
+SELECT c.ct_id, CASE WHEN c.ct_id IN (SELECT d.dv_city FROM drivers d)
+                    THEN RANK() OVER (ORDER BY c.ct_id) ELSE 0 END
+FROM cities c GROUP BY c.ct_id
+HAVING c.ct_id IN (SELECT d.dv_city FROM drivers d WHERE d.dv_city = c.ct_id)
+ORDER BY 1
+----
+SMALLINT	BIGINT
+1	1
+2	2
+3	3
+4	4
+
+statement error [Cc]annot compare
+SELECT o.id FROM edge o GROUP BY o.id
+HAVING o.id IN (SELECT i.s FROM edge i WHERE i.id = o.id)
+
+# A checked cast in the set still needs the SQ12 evaluation-safety proof.
+pending SQ12
+statement error
+SELECT o.id FROM edge o GROUP BY o.id
+HAVING o.id IN (SELECT i.id FROM edge i WHERE i.id = o.id AND CAST(i.i64 AS SMALLINT) > 0)
+
+# A second reader inside HAVING keeps the mark. An earlier scalar filter in the same slot
+# consumes no mark and must not be changed when the membership filter is found.
+query I nosort
+SELECT c.ct_id FROM cities c GROUP BY c.ct_id
+HAVING c.ct_id > (SELECT COUNT(*) FROM promos)
+   AND c.ct_id IN (SELECT d.dv_city FROM drivers d WHERE d.dv_city = c.ct_id)
+   AND (c.ct_id IN (SELECT d.dv_city FROM drivers d WHERE d.dv_city = c.ct_id) OR COUNT(*) = 0)
+ORDER BY 1
+----
+SMALLINT
+1
+2
+3
+4
+
+# A correlated window-containing membership set still requires SQ17.
+pending SQ17
+query I nosort
+SELECT o.id FROM edge o GROUP BY o.id, o.i16
+HAVING o.id IN (SELECT RANK() OVER (ORDER BY i.id) FROM edge i WHERE i.i16 = o.i16)
+ORDER BY 1
+----
+INTEGER
+1
