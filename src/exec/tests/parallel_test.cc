@@ -968,7 +968,7 @@ void CheckDistinctUnion(arrow::internal::Executor* executor) {
 }
 
 // A duplicate-only input still needs routing scratch for every buffered candidate.
-void CheckDistinctUnionWindow(arrow::internal::Executor* executor) {
+void CheckDistinctSetWindow(arrow::internal::Executor* executor) {
   constexpr int64_t kDistinct = 32'768;
   const auto schema = arrow::schema({arrow::field("k", arrow::int64())});
   std::vector<std::optional<int64_t>> keys(kDistinct);
@@ -978,24 +978,56 @@ void CheckDistinctUnionWindow(arrow::internal::Executor* executor) {
       schema, kDistinct, {Int64s(std::vector<std::optional<int64_t>>(kDistinct, 1))});
   for (const int64_t mib : {5, 8}) {
     SCOPED_TRACE(mib);
-    MemoryBudget budget(mib * 1024 * 1024);
-    std::vector<std::unique_ptr<Operator>> sources;
-    sources.push_back(
-        std::make_unique<testing::ScriptedSource>(schema, std::vector<Batch>{{.data = prefix}}));
-    sources.push_back(std::make_unique<testing::ScriptedSource>(
-        schema, std::vector<Batch>(8, Batch{.data = repeated})));
-    auto op = SetOperationOperator::Make(std::move(sources), {{0}, {0}}, {LogicalType::kBigInt},
-                                         {{.kind = plan::SetTermKind::kInput, .input = 0},
-                                          {.kind = plan::SetTermKind::kInput, .input = 1},
-                                          {.kind = plan::SetTermKind::kUnion, .operands = 2}});
-    ASSERT_TRUE(op.ok()) << op.status();
-    {
-      auto result = Drain(
-          **op, {.pool = &budget, .executor = executor, .threads = kThreads, .budget = &budget});
-      ASSERT_TRUE(result.ok()) << result.status();
-      ASSERT_TRUE((*result)->column(0)->Equals(arrow::ChunkedArray(prefix->column(0))));
+    for (const auto kind : {plan::SetTermKind::kUnion, plan::SetTermKind::kIntersect}) {
+      MemoryBudget budget(mib * 1024 * 1024);
+      std::vector<std::unique_ptr<Operator>> sources;
+      sources.push_back(
+          std::make_unique<testing::ScriptedSource>(schema, std::vector<Batch>{{.data = prefix}}));
+      sources.push_back(std::make_unique<testing::ScriptedSource>(
+          schema, std::vector<Batch>(8, Batch{.data = repeated})));
+      auto op = SetOperationOperator::Make(std::move(sources), {{0}, {0}}, {LogicalType::kBigInt},
+                                           {{.kind = plan::SetTermKind::kInput, .input = 0},
+                                            {.kind = plan::SetTermKind::kInput, .input = 1},
+                                            {.kind = kind, .operands = 2}});
+      ASSERT_TRUE(op.ok()) << op.status();
+      ProfileNode profile;
+      (*op)->set_profile(&profile);
+      std::atomic<bool> used{false};
+      {
+        auto result = Drain(**op, {.pool = &budget,
+                                   .executor = executor,
+                                   .threads = kThreads,
+                                   .budget = &budget,
+                                   .partitioned_set_used = &used});
+        ASSERT_TRUE(result.ok()) << result.status();
+        if (kind == plan::SetTermKind::kUnion) {
+          ASSERT_TRUE((*result)->column(0)->Equals(arrow::ChunkedArray(prefix->column(0))));
+        } else {
+          EXPECT_EQ(Int64Column(**result, 0), (std::vector<std::optional<int64_t>>{1}));
+          EXPECT_EQ(used.load(), executor != nullptr);
+          if (executor != nullptr) {
+            EXPECT_GE(MetricValue(profile, "intersect_parallel_windows"), 2);
+          }
+        }
+      }
+      EXPECT_EQ(budget.bytes_allocated(), 0);
+      if (kind == plan::SetTermKind::kIntersect && executor != nullptr && mib == 5) {
+        MemoryBudget tiny(1024);
+        used.store(false);
+        const auto failed = Drain(**op, {.pool = &tiny,
+                                         .executor = executor,
+                                         .threads = kThreads,
+                                         .budget = &tiny,
+                                         .partitioned_set_used = &used});
+        ASSERT_TRUE(failed.status().IsOutOfMemory()) << failed.status();
+        EXPECT_TRUE(used.load());
+        EXPECT_EQ(tiny.bytes_allocated(), 0);
+        const auto retried = Drain(
+            **op, {.pool = &budget, .executor = executor, .threads = kThreads, .budget = &budget});
+        ASSERT_TRUE(retried.ok()) << retried.status();
+        EXPECT_EQ(Int64Column(**retried, 0), (std::vector<std::optional<int64_t>>{1}));
+      }
     }
-    EXPECT_EQ(budget.bytes_allocated(), 0);
   }
 }
 
@@ -1069,11 +1101,13 @@ void PartOperatorsTest::CheckPartIntersections(arrow::internal::Executor* execut
     ProfileNode profile;
     auto op = BuildPhysicalPlan(plan, &profile);
     ASSERT_TRUE(op.ok()) << op.status();
+    std::atomic<bool> used{false};
     ExecContext ctx{.pool = &memory,
                     .batch_size = 4096,
                     .executor = executor,
                     .threads = executor == nullptr ? 1 : kThreads,
-                    .budget = &memory};
+                    .budget = &memory,
+                    .partitioned_set_used = &used};
     auto result = Drain(**op, ctx);
     ASSERT_TRUE(result.ok()) << result.status();
     if (kind != Kind::kIntersect) {
@@ -1099,6 +1133,8 @@ void PartOperatorsTest::CheckPartIntersections(arrow::internal::Executor* execut
     EXPECT_EQ(value(2), 1.0);
     EXPECT_EQ(MetricValue(profile, "starter_rows"), 22);
     EXPECT_EQ(MetricValue(profile, "lookup_rows"), 22);
+    EXPECT_EQ(used.load(), executor != nullptr);
+    EXPECT_EQ(MetricValue(profile, "intersect_parallel_windows"), 0);
     const auto children = profile.children();
     ASSERT_EQ(children.size(), 2U);
     for (const ProfileNode* child : children) {
@@ -1333,7 +1369,7 @@ void CheckDedupProfileAfterRetry(arrow::internal::Executor* pool);
 // part of input 1, and the first failing input decides the error.
 TEST_F(PartOperatorsTest, UnionsKeepInputThenPartOrder) {
   const auto pool = Pool();
-  CheckDistinctUnionWindow(pool.get());
+  CheckDistinctSetWindow(pool.get());
   CheckDedupProfileAfterRetry(pool.get());
   const auto x = Column(0, "x", LogicalType::kBigInt);
   const auto branch = [&x](const std::shared_ptr<MemoryTable>& table) {

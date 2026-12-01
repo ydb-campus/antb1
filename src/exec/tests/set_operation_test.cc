@@ -171,6 +171,39 @@ TEST_F(SetOperationTest, PartitionedIntersectionKeepsFirstSeenRows) {
   EXPECT_EQ(Sorted(**result), (Rows{R(std::nullopt, std::nullopt), R(2), R(9)}));
 }
 
+TEST_F(SetOperationTest, IntersectionKeepsWideBinaryFragmentsSeparate) {
+  // The repeated fragments share one buffer. Concatenating would need 32-bit offsets into
+  // 2.25 GiB of values.
+  constexpr std::int32_t kWidth = 72 * 1024 * 1024;
+  auto buffer = arrow::AllocateBuffer(kWidth).ValueOrDie();
+  std::fill_n(buffer->mutable_data(), kWidth, std::uint8_t{'x'});
+  const std::shared_ptr<arrow::Buffer> values = std::move(buffer);
+  const auto offsets = arrow::Buffer::FromVector(std::vector<std::int32_t>{0, kWidth});
+  const auto schema = arrow::schema({arrow::field("v", arrow::binary())});
+  const auto wide = arrow::RecordBatch::Make(
+      schema, 1, {std::make_shared<arrow::BinaryArray>(1, offsets, values)});
+  const auto small = arrow::RecordBatch::Make(schema, 1, {Strings({"small"})});
+  ProfileNode profile;
+  DistinctSet set(ExecContext{.threads = 2}, DistinctSet::Kind::kIntersect, &profile);
+  ASSERT_TRUE(set.Append(small).ok());
+  ASSERT_TRUE(set.EndInput().ok());
+  for (int i = 0; i < 32; ++i) {
+    ASSERT_TRUE(set.Append(wide).ok());
+  }
+  const auto ended = set.EndInput();
+  ASSERT_TRUE(ended.ok()) << ended.ToString();
+  // The final operand has the starter key, but the preceding operand eliminated it.
+  ASSERT_TRUE(set.Append(small).ok());
+  ASSERT_TRUE(set.EndInput().ok());
+  ASSERT_TRUE(set.Finish().ok());
+  EXPECT_TRUE(set.Next().end());
+  for (const auto& metric : profile.metrics()) {
+    if (metric.name == "lookup_hits") {
+      EXPECT_EQ(metric.value, 0);
+    }
+  }
+}
+
 // Each operator on its own, NULL a value like any other, and the DISTINCT forms remove the left
 // input's duplicates even where nothing matches.
 TEST_F(SetOperationTest, EachOperator) {

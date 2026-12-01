@@ -32,6 +32,22 @@ constexpr std::size_t kMaxLanes = 32;
 constexpr std::uint32_t kFirst = 1U << 31U;
 constexpr int64_t kTileRows = 32'768;
 constexpr int64_t kWindowRows = 16 * kTileRows;
+constexpr int64_t kTileBinaryBytes = GroupTable::kMaxJoinedKeyBytes;
+
+int64_t BinaryBytes(const arrow::RecordBatch& rows, int64_t start, int64_t count) {
+  int64_t bytes = 0;
+  for (const auto& column : rows.columns()) {
+    if (column->type_id() == arrow::Type::BINARY || column->type_id() == arrow::Type::STRING) {
+      const auto& binary = static_cast<const arrow::BinaryArray&>(*column);
+      bytes += binary.value_offset(start + count) - binary.value_offset(start);
+      if (bytes >= kTileBinaryBytes) {
+        return kTileBinaryBytes;
+      }
+    }
+  }
+  return bytes;
+}
+
 arrow::Result<std::unique_ptr<arrow::Buffer>> Hashes(const arrow::compute::ExecBatch& keys,
                                                      arrow::MemoryPool* pool) {
   ARROW_ASSIGN_OR_RAISE(
@@ -76,21 +92,24 @@ class DistinctSet::Index {
   Entry& entry(std::size_t id) { return entries_[id]; }
 
   arrow::Status TrackMatches() { return matched_.Assign(entries_.size(), 0); }
-  bool Matched(std::size_t id, std::size_t input) const { return matched_[id] == input; }
+  bool Matched(std::size_t id, std::uint32_t input) const { return matched_[id] == input; }
 
+  enum class Match : std::uint8_t { kMiss, kHit, kAdvanced };
   template <class Equal>
-  void Mark(std::uint64_t hash, std::size_t input, const Equal& equal) {
+  Match Mark(std::uint64_t hash, std::uint32_t input, const Equal& equal) {
     if (slots_.empty()) {
-      return;
+      return Match::kMiss;
     }
     const auto packed = slots_[FindSlot(hash, equal)];
-    if (packed != 0) {
-      ++hits;
-      auto& matched = matched_[static_cast<std::uint32_t>(packed) - 1];
-      if (matched == input - 1) {
-        matched = input;
-      }
+    if (packed == 0) {
+      return Match::kMiss;
     }
+    auto& matched = matched_[static_cast<std::uint32_t>(packed) - 1];
+    if (matched == input - 1) {
+      matched = input;
+      return Match::kAdvanced;
+    }
+    return Match::kHit;
   }
 
   template <class Equal>
@@ -124,6 +143,7 @@ class DistinctSet::Index {
   }
 
   int64_t hits = 0;
+  int64_t advanced = 0;
   std::chrono::nanoseconds elapsed{};
 
  private:
@@ -156,13 +176,14 @@ class DistinctSet::Index {
   static constexpr std::uint64_t kTagMask = 0xffffffff00000000ULL;
   PoolVector<std::uint64_t> slots_;
   PoolVector<Entry> entries_;
-  PoolVector<std::size_t> matched_;
+  PoolVector<std::uint32_t> matched_;
 };
 
 struct DistinctSet::Piece {
   std::shared_ptr<arrow::RecordBatch> rows;
   arrow::RecordBatchVector fragments;
   int64_t length = 0;
+  int64_t binary_bytes = 0;
   std::unique_ptr<arrow::Buffer> hashes;
   std::array<std::uint32_t, kMaxLanes + 1> offsets{};
   std::unique_ptr<arrow::Buffer> order;
@@ -180,7 +201,7 @@ DistinctSet::DistinctSet(const ExecContext& ctx, Kind kind, ProfileNode* profile
       output_(arrow::stl::allocator<std::shared_ptr<arrow::RecordBatch>>(ctx.pool)) {}
 
 arrow::Status DistinctSet::Append(const std::shared_ptr<arrow::RecordBatch>& rows) {
-  if (kind_ == Kind::kIntersect && input_ > 0 && output_.empty()) {
+  if (no_matches_) {
     return arrow::Status::OK();
   }
   const auto limit = ctx_.budget == nullptr ? std::nullopt : ctx_.budget->limit();
@@ -198,13 +219,15 @@ arrow::Status DistinctSet::Append(const std::shared_ptr<arrow::RecordBatch>& row
       }
       ARROW_RETURN_NOT_OK(SeedLanes());
     }
-    // Route retains a hash, an order and a rank for every candidate, even duplicates.
+    // Route retains a hash and an order for every candidate, and a rank for rows it can insert.
     // Leave the other half of the available space for input, directory growth and compaction.
     int64_t window = kWindowRows;
     if (limit.has_value()) {
-      constexpr int64_t kRouteBytes = sizeof(std::uint64_t) + (2 * sizeof(std::uint32_t));
+      const int64_t route_bytes = static_cast<int64_t>(sizeof(std::uint64_t)) +
+                                  (kind_ == Kind::kIntersect && input_ != 0 ? 1 : 2) *
+                                      static_cast<int64_t>(sizeof(std::uint32_t));
       const auto available = *limit - ctx_.budget->bytes_allocated();
-      window = std::clamp<int64_t>(available / (2 * kRouteBytes), 1, kWindowRows);
+      window = std::clamp<int64_t>(available / (2 * route_bytes), 1, kWindowRows);
       if (pending_rows_ >= window) {
         ARROW_RETURN_NOT_OK(Flush());
         continue;
@@ -214,10 +237,18 @@ arrow::Status DistinctSet::Append(const std::shared_ptr<arrow::RecordBatch>& row
         pending_.back().fragments.size() >= 64) {
       pending_.emplace_back();
     }
+    const auto count = std::min(
+        {kTileRows - pending_.back().length, rows->num_rows() - start, window - pending_rows_});
+    const auto binary_bytes = BinaryBytes(*rows, start, count);
+    // Keep an oversized valid slice on its own. Only concatenate fragments whose total
+    // variable-width bytes fit the tile limit, well below a binary array's 32-bit offset limit.
+    if (pending_.back().length != 0 &&
+        binary_bytes >= kTileBinaryBytes - pending_.back().binary_bytes) {
+      pending_.emplace_back();
+    }
     auto& piece = pending_.back();
-    const auto count =
-        std::min({kTileRows - piece.length, rows->num_rows() - start, window - pending_rows_});
     piece.fragments.push_back(rows->Slice(start, count));
+    piece.binary_bytes += binary_bytes;
     start += count;
     piece.length += count;
     pending_rows_ += count;
@@ -229,14 +260,26 @@ arrow::Status DistinctSet::Append(const std::shared_ptr<arrow::RecordBatch>& row
   return arrow::Status::OK();
 }
 
+arrow::internal::Executor* DistinctSet::ExecutorFor(int64_t rows) const {
+  auto* executor = ctx_.executor;
+  if (executor == nullptr || executor->IsCurrentExecutor() ||
+      (kind_ == Kind::kIntersect && rows < kTileRows / 2)) {
+    return nullptr;
+  }
+  return executor;
+}
+
 arrow::Status DistinctSet::Flush() {
   if (pending_.empty()) {
     return arrow::Status::OK();
   }
   if (output_.size() > std::numeric_limits<std::uint32_t>::max() - pending_.size()) {
-    return arrow::Status::OutOfMemory("too many batches of distinct UNION rows");
+    return arrow::Status::OutOfMemory("too many batches of distinct set operation rows");
   }
-  auto* executor = ctx_.executor;
+  auto* executor = ExecutorFor(pending_rows_);
+  if (kind_ == Kind::kIntersect && executor != nullptr) {
+    ++parallel_windows_;
+  }
   ARROW_RETURN_NOT_OK(ForEach(executor, pending_.size(), [&](std::size_t i) {
     auto& piece = pending_[i];
     if (piece.fragments.size() == 1) {
@@ -296,18 +339,29 @@ arrow::Status DistinctSet::Flush() {
 
 arrow::Status DistinctSet::EndInput() {
   ARROW_RETURN_NOT_OK(Flush());
-  if (kind_ == Kind::kIntersect && input_ == 0) {
-    ARROW_RETURN_NOT_OK(ForEach(ctx_.executor, lanes_.size(),
-                                [&](std::size_t lane) { return lanes_[lane].TrackMatches(); }));
+  if (kind_ == Kind::kIntersect && !no_matches_) {
+    if (input_ == 0) {
+      no_matches_ = groups_ == 0;
+      ARROW_RETURN_NOT_OK(ForEach(ExecutorFor(groups_), lanes_.size(),
+                                  [&](std::size_t lane) { return lanes_[lane].TrackMatches(); }));
+    } else {
+      no_matches_ =
+          std::ranges::none_of(lanes_, [](const auto& lane) { return lane.advanced > 0; });
+      for (auto& lane : lanes_) {
+        lane.advanced = 0;
+      }
+    }
+    ++input_;
   }
-  ++input_;
   return arrow::Status::OK();
 }
 
 arrow::Status DistinctSet::FinishIntersection() {
-  if (output_.empty()) {
+  if (no_matches_) {
+    output_.clear();
     return arrow::Status::OK();
   }
+  auto* executor = ExecutorFor(groups_);
   PoolVector<std::size_t> offsets(ctx_.pool);
   ARROW_RETURN_NOT_OK(offsets.Resize(output_.size()));
   std::size_t offset = 0;
@@ -317,7 +371,7 @@ arrow::Status DistinctSet::FinishIntersection() {
   }
   PoolVector<std::uint8_t> kept(ctx_.pool);
   ARROW_RETURN_NOT_OK(kept.Assign(offset, 0));
-  ARROW_RETURN_NOT_OK(ForEach(ctx_.executor, lanes_.size(), [&](std::size_t lane) {
+  ARROW_RETURN_NOT_OK(ForEach(executor, lanes_.size(), [&](std::size_t lane) {
     auto& index = lanes_[lane];
     for (std::size_t id = 0; id < index.size(); ++id) {
       if (index.Matched(id, input_ - 1)) {
@@ -329,7 +383,7 @@ arrow::Status DistinctSet::FinishIntersection() {
     return arrow::Status::OK();
   }));
   lanes_.clear();
-  return ForEach(ctx_.executor, output_.size(), [&](std::size_t batch) -> arrow::Status {
+  return ForEach(executor, output_.size(), [&](std::size_t batch) -> arrow::Status {
     auto& rows = output_[batch];
     arrow::UInt32Builder selected(ctx_.pool);
     for (std::uint32_t row = 0; row < rows->num_rows(); ++row) {
@@ -357,6 +411,7 @@ arrow::Status DistinctSet::Finish() {
     profile_->Add("distinct_lanes", MetricUnit::kCount,
                   Narrow<int64_t>(serial_ != nullptr ? 1U : lanes_.size()));
     if (kind_ == Kind::kIntersect) {
+      profile_->Add("intersect_parallel_windows", MetricUnit::kCount, parallel_windows_);
       for (std::size_t lane = 0; lane < lanes_.size(); ++lane) {
         profile_->Add("lookup_hits", MetricUnit::kCount, lanes_[lane].hits);
         profile_->Add("intersect_lane_" + std::to_string(lane) + "_ns", MetricUnit::kNanos,
@@ -460,7 +515,9 @@ arrow::Status DistinctSet::Route(Piece& piece) {
   const auto hashes =
       std::span(piece.hashes->data_as<std::uint64_t>(), Narrow<std::size_t>(keys.length));
   const auto bytes = piece.rows->num_rows() * static_cast<int64_t>(sizeof(std::uint32_t));
-  ARROW_ASSIGN_OR_RAISE(piece.ranks, arrow::AllocateBuffer(bytes, ctx_.pool));
+  if (kind_ == Kind::kUnion || input_ == 0) {
+    ARROW_ASSIGN_OR_RAISE(piece.ranks, arrow::AllocateBuffer(bytes, ctx_.pool));
+  }
   for (const auto hash : hashes) {
     ++piece.offsets[Lane(hash) + 1];
   }
@@ -477,6 +534,8 @@ arrow::Status DistinctSet::Route(Piece& piece) {
 arrow::Status DistinctSet::ProcessLane(std::size_t lane) {
   const auto base = output_.size();
   auto& index = lanes_[lane];
+  int64_t hits = 0;
+  int64_t advanced = 0;
   for (std::size_t j = 0; j < pending_.size(); ++j) {
     auto& piece = pending_[j];
     const auto& columns = piece.rows->columns();
@@ -503,7 +562,9 @@ arrow::Status DistinctSet::ProcessLane(std::size_t lane) {
         return true;
       };
       if (kind_ == Kind::kIntersect && input_ != 0) {
-        index.Mark(hashes[row], input_, equal);
+        const auto match = index.Mark(hashes[row], input_, equal);
+        hits += match != Index::Match::kMiss ? 1 : 0;
+        advanced += match == Index::Match::kAdvanced ? 1 : 0;
       } else {
         ARROW_ASSIGN_OR_RAISE(
             const bool first,
@@ -514,6 +575,8 @@ arrow::Status DistinctSet::ProcessLane(std::size_t lane) {
       }
     }
   }
+  index.hits += hits;
+  index.advanced += advanced;
   return arrow::Status::OK();
 }
 

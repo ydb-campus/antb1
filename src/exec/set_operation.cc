@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -161,6 +162,7 @@ arrow::Status SetOperationOperator::Open(ExecContext& ctx) {
   });
   const bool parallel_intersection =
       ctx.executor != nullptr && ctx.threads > 1 && !ctx.executor->IsCurrentExecutor() &&
+      inputs_.size() <= std::numeric_limits<std::uint32_t>::max() &&
       (ctx.budget == nullptr ||
        (ctx.partitioned_set_used != nullptr && !ctx.budget->under_pressure())) &&
       std::ranges::all_of(formula_, [](const auto& term) {

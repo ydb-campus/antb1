@@ -42,6 +42,7 @@ class DistinctSet {
  private:
   class Index;
   struct Piece;
+  arrow::internal::Executor* ExecutorFor(int64_t rows) const;
   std::size_t Lane(std::uint64_t hash) const;
   arrow::Status Flush();
   arrow::Status SeedLanes();
@@ -62,7 +63,9 @@ class DistinctSet {
               arrow::stl::allocator<std::shared_ptr<arrow::RecordBatch>>>
       output_;
   std::size_t next_ = 0;
-  std::size_t input_ = 0;
+  std::uint32_t input_ = 0;
+  bool no_matches_ = false;
+  int64_t parallel_windows_ = 0;
   int64_t pending_rows_ = 0;
   int64_t groups_ = 0;
 };
