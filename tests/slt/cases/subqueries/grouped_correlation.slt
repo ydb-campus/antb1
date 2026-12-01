@@ -1,0 +1,238 @@
+# SQ13: scalar subqueries above an enclosing GROUP BY read its output keys, including rollup NULLs.
+
+query III rowsort
+SELECT r.rd_city, GROUPING(r.rd_city),
+       (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = r.rd_city) AS n
+FROM riders r GROUP BY ROLLUP(r.rd_city)
+----
+SMALLINT	BIGINT	BIGINT
+1	0	23
+2	0	22
+3	0	22
+NULL	0	0
+NULL	1	0
+
+query III rowsort
+SELECT r.rd_city, GROUPING(r.rd_city),
+       (SELECT COUNT(*) FROM drivers d WHERE d.dv_city IS NOT DISTINCT FROM r.rd_city) AS n
+FROM riders r GROUP BY GROUPING SETS ((r.rd_city), ())
+----
+SMALLINT	BIGINT	BIGINT
+1	0	23
+2	0	22
+3	0	22
+NULL	0	8
+NULL	1	8
+
+query II nosort
+SELECT r.rd_city, (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = r.rd_city) + COUNT(*) AS n
+FROM riders r GROUP BY r.rd_city HAVING n > 10 ORDER BY 1
+----
+SMALLINT	BIGINT
+1	100
+2	99
+3	100
+
+query II nosort
+SELECT r.rd_city, (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = r.rd_city) AS n
+FROM riders r GROUP BY r.rd_city
+HAVING COUNT(*) > (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = r.rd_city)
+ORDER BY n, 1
+----
+SMALLINT	BIGINT
+NULL	0
+2	22
+3	22
+1	23
+
+statement error must appear in the GROUP BY clause
+SELECT (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = r.rd_city)
+FROM riders r GROUP BY r.rd_row
+
+# Exact input bounds still prove computed keys safe above grouping, including rollup NULLs.
+query II nosort
+SELECT r.rd_city, (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = r.rd_city + 1) AS n
+FROM riders r GROUP BY r.rd_city ORDER BY 1
+----
+SMALLINT	BIGINT
+1	22
+2	22
+3	22
+NULL	0
+
+query III rowsort
+SELECT r.rd_city, GROUPING(r.rd_city),
+       (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = r.rd_city + 1) AS n
+FROM riders r GROUP BY ROLLUP(r.rd_city)
+----
+SMALLINT	BIGINT	BIGINT
+1	0	22
+2	0	22
+3	0	22
+NULL	0	0
+NULL	1	0
+
+# Multiple groups can share a binding. Only the second key rolls up in each subtotal.
+query III rowsort
+SELECT r.rd_row, r.rd_city, (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = r.rd_city) AS n
+FROM riders r WHERE r.rd_row < 8 GROUP BY ROLLUP(r.rd_row, r.rd_city)
+----
+INTEGER	SMALLINT	BIGINT
+0	1	23
+0	NULL	0
+1	2	22
+1	NULL	0
+2	3	22
+2	NULL	0
+3	1	23
+3	NULL	0
+4	2	22
+4	NULL	0
+5	3	22
+5	NULL	0
+6	1	23
+6	NULL	0
+7	2	22
+7	NULL	0
+NULL	NULL	0
+
+query II nosort
+SELECT DISTINCT r.rd_city, (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = r.rd_city) AS n
+FROM riders r WHERE r.rd_row < 8 GROUP BY r.rd_city, r.rd_row ORDER BY 1, 2
+----
+SMALLINT	BIGINT
+1	23
+2	22
+3	22
+
+query III nosort
+SELECT r.rd_city, COUNT(*), RANK() OVER (ORDER BY r.rd_city) AS p
+FROM riders r GROUP BY r.rd_city
+HAVING (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = r.rd_city) > 0 ORDER BY 1
+----
+SMALLINT	BIGINT	BIGINT
+1	77	1
+2	77	2
+3	78	3
+
+query II nosort
+SELECT r.rd_city, COUNT(*) FROM riders r GROUP BY r.rd_city
+HAVING (SELECT COUNT(*) FROM drivers d WHERE d.dv_city IS NOT DISTINCT FROM r.rd_city) = 8
+ORDER BY 1
+----
+SMALLINT	BIGINT
+NULL	8
+
+# The scalar result's cast runs only for the groups left by the enclosing HAVING.
+query II nosort
+SELECT c.ct_id, (SELECT CAST(MAX(r.rd_row) + 32765 AS SMALLINT) FROM riders r
+                 WHERE r.rd_city = c.ct_id) AS n
+FROM cities c GROUP BY c.ct_id HAVING c.ct_id > 3 ORDER BY 1
+----
+SMALLINT	SMALLINT
+4	NULL
+5	NULL
+6	NULL
+
+statement error (out of range|out of bounds)
+SELECT c.ct_id, (SELECT CAST(MAX(r.rd_row) + 32765 AS SMALLINT) FROM riders r
+                 WHERE r.rd_city = c.ct_id) AS n
+FROM cities c GROUP BY c.ct_id ORDER BY 1
+
+# A nested EXISTS can substitute its middle equality inside a grouped scalar.
+query II nosort
+SELECT c.ct_id, (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = c.ct_id
+  AND EXISTS (SELECT * FROM riders r WHERE r.rd_city = d.dv_city
+    AND EXISTS (SELECT * FROM zones z WHERE z.zn_city = d.dv_city))) AS n
+FROM cities c GROUP BY c.ct_id ORDER BY 1
+----
+SMALLINT	BIGINT
+1	23
+2	22
+3	22
+4	0
+5	0
+6	0
+
+# The binder handles nested grouped scalars, but decorrelating the grouped inner
+# stages still requires the correlated grouped-block rules.
+pending SQ13
+query II nosort
+SELECT c.ct_id, (SELECT COUNT(*) FROM riders r WHERE r.rd_city = c.ct_id
+  GROUP BY r.rd_city HAVING (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = r.rd_city) > 0) AS n
+FROM cities c GROUP BY c.ct_id ORDER BY 1
+----
+SMALLINT	BIGINT
+1	77
+2	77
+3	78
+4	NULL
+5	NULL
+6	NULL
+
+pending SQ13
+query II nosort
+SELECT c.ct_id, (SELECT COUNT(*) FROM riders r WHERE r.rd_city = c.ct_id GROUP BY r.rd_city
+  HAVING (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = r.rd_city GROUP BY d.dv_city
+    HAVING (SELECT COUNT(*) FROM zones z WHERE z.zn_city = d.dv_city) > 0) > 0) AS n
+FROM cities c GROUP BY c.ct_id ORDER BY 1
+----
+SMALLINT	BIGINT
+1	77
+2	77
+3	78
+4	NULL
+5	NULL
+6	NULL
+
+# A previous select alias can name the grouped value in DuckDB.
+pending SQ13
+query II nosort
+SELECT r.rd_city AS city, (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = city) AS n
+FROM riders r GROUP BY r.rd_city ORDER BY 1
+----
+SMALLINT	BIGINT
+1	23
+2	22
+3	22
+NULL	0
+
+pending SQ13
+query I nosort
+SELECT r.rd_city AS city FROM riders r GROUP BY r.rd_city
+ORDER BY (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = city), 1
+----
+SMALLINT
+NULL
+2
+3
+1
+
+pending SQ13
+query I nosort
+SELECT r.rd_city AS city FROM riders r GROUP BY city
+HAVING (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = city) > 0 ORDER BY 1
+----
+SMALLINT
+1
+2
+3
+
+# A previous alias can collide with a FROM column. Do not select one by accident.
+pending SQ13
+statement error
+SELECT r.rd_city AS rd_row,
+       (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = rd_row) AS n
+FROM riders r GROUP BY r.rd_city, r.rd_row
+
+pending SQ13
+statement error
+SELECT (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = rd_row) AS n,
+       r.rd_city AS rd_row
+FROM riders r GROUP BY r.rd_city, r.rd_row
+
+pending SQ13
+statement error
+SELECT r.rd_city AS rd_row, COUNT(*)
+FROM riders r GROUP BY r.rd_city, r.rd_row
+HAVING (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = rd_row) > 0

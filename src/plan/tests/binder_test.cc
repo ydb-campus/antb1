@@ -1261,15 +1261,18 @@ INSTANTIATE_TEST_SUITE_P(
                   "(SELECT i16 FROM ok WHERE i16 = t.i64))",
                   kUnsupported, "t.i64",
                   "a qualified column of a query block further out than the enclosing one"},
-        // Two shapes that aborted the process until the binder refused them (ADR 0023). Both
-        // became reachable when U1 made an outer reference resolve instead of refusing at once.
-        // A correlated subquery in HAVING: the clause gate cannot catch it, since the reference
-        // sits in the WHERE of the subquery's own block while this block's HAVING holds the
-        // subquery, and the dependent join would be stacked above the aggregation, whose output
-        // does not define the free variable.
         ErrorCase{"SELECT i32 FROM t GROUP BY i32 HAVING MIN(i16) = "
-                  "(SELECT MIN(u.i16) FROM u WHERE u.i32 = t.i32)",
+                  "(SELECT MIN(u.i16) FROM u WHERE u.i32 = t.i64)",
+                  kBind, "t.i64", "must appear in the GROUP BY clause"},
+        ErrorCase{"SELECT COUNT(*) FROM t HAVING COUNT(*) > "
+                  "(SELECT COUNT(*) FROM u WHERE u.i32 = t.i32)",
                   kUnsupported, "(", "a correlated subquery in HAVING is not supported"},
+        ErrorCase{"SELECT RANK() OVER (), (SELECT COUNT(*) FROM u WHERE u.i32 = t.i32) "
+                  "FROM t GROUP BY t.i32",
+                  kUnsupported, "(", "W11g/SQ17"},
+        ErrorCase{"SELECT RANK() OVER () FROM t GROUP BY t.i32 ORDER BY "
+                  "(SELECT COUNT(*) FROM u WHERE u.i32 = t.i32)",
+                  kUnsupported, "(", "W11g/SQ17"},
         // ADR 0041's decision 23: an aggregate in a WHERE or ON inside a subquery that a HAVING
         // encloses belongs to the nearest block whose columns it reads. The enclosing block's,
         // through its HAVING, is an outer aggregate (SQ13); one of the subquery's own columns, of
@@ -1397,11 +1400,10 @@ INSTANTIATE_TEST_SUITE_P(
                   kUnsupported, "(", "a scalar subquery is not supported"},
         ErrorCase{"SELECT i16 FROM t WHERE s LIKE (SELECT s FROM u)", kUnsupported, "(",
                   "a scalar subquery is not supported"},
-        // A correlated one over a block's aggregates names the place (ADR 0041's SQ2b).
+        // A scalar above grouping can only read the enclosing grouping output (SQ13).
         ErrorCase{"SELECT i16 FROM t GROUP BY i16 ORDER BY (SELECT MIN(u.i32) FROM u WHERE u.i16 = "
-                  "t.i16)",
-                  kUnsupported, "(",
-                  "a correlated subquery over a query block's aggregates is not supported"},
+                  "t.i32)",
+                  kBind, "t.i32", "must appear in the GROUP BY clause"},
         ErrorCase{
             "SELECT i16, CASE WHEN EXISTS (SELECT 1 FROM u WHERE u.i16 = t.i16) THEN 1 ELSE 0 "
             "END FROM t GROUP BY i16",
@@ -8934,29 +8936,64 @@ TEST(BinderTest, CorrelatedSelectValuePlacements) {
   }
 }
 
-// What SQ5b leaves refused, and the errors that come first: a correlated value above the
-// aggregation (SQ13), a GROUP BY key spelled otherwise among them (D38); the bind errors of a
-// later clause come before the unnesting's refusal of an item's subquery.
+// Grouped references must match a key, including a GROUP BY expression spelled alike (D38).
+// Bind errors of a later clause come before the unnesting's refusal of an item's subquery.
 INSTANTIATE_TEST_SUITE_P(
     CorrelatedSelectValues, BindErrorTest,
     ::testing::Values(
         ErrorCase{"SELECT (SELECT COUNT(*) FROM u WHERE u.i64 = t.i64) AS k, COUNT(*) FROM t GROUP "
                   "BY (SELECT COUNT(*) FROM u AS U WHERE U.i64 = t.i64)",
-                  kUnsupported, "(",
-                  "a correlated subquery over a query block's aggregates is not supported"},
+                  kBind, "t.i64", "must appear in the GROUP BY clause"},
         ErrorCase{"SELECT (SELECT COUNT(*) FROM u WHERE u.i64 = t.i64) AS n, SUM(i32 * (SELECT "
                   "COUNT(*) FROM u WHERE u.i64 = t.i64)) FROM t GROUP BY i16 % 2",
-                  kUnsupported, "(",
-                  "a correlated subquery over a query block's aggregates is not supported"},
+                  kBind, "t.i64", "must appear in the GROUP BY clause"},
         ErrorCase{"SELECT i16 % 2, SUM(i32 * (SELECT COUNT(*) FROM u WHERE u.i64 = t.i64)) FROM t "
                   "GROUP BY 1 HAVING (SELECT COUNT(*) FROM u WHERE u.i64 = t.i64) > 0",
-                  kUnsupported, "(", "a correlated subquery in HAVING is not supported"},
+                  kBind, "t.i64", "must appear in the GROUP BY clause"},
         ErrorCase{
             "SELECT SUM(i32 * (SELECT COUNT(*) FROM u WHERE u.i64 = t.i64)) FROM t WHERE nope "
             "> 0",
             kBind, "nope", "column 'nope' does not exist"},
         ErrorCase{"SELECT i16, (SELECT COUNT(*) FROM u WHERE u.i64 < t.i64) FROM t ORDER BY nope",
                   kBind, "nope", "column 'nope' does not exist"}));
+
+TEST(BinderTest, GroupedScalarValueIsSharedBySelectHavingAndOrderBy) {
+  const auto bound = BindSql(
+      "SELECT (SELECT COUNT(*) FROM u WHERE u.i16 = t.i16) + COUNT(*) AS n FROM t "
+      "GROUP BY t.i16 HAVING n > 0 ORDER BY "
+      "(SELECT COUNT(*) FROM u WHERE u.i16 = t.i16)",
+      MakeCatalog());
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto explain = Explain(*bound);
+  EXPECT_EQ(CountOf(explain, "DependentJoin ONE-ROW"), 1U) << explain;
+  EXPECT_TRUE(FreeVariables(*bound->root).empty()) << explain;
+  EXPECT_EQ(PositionMismatch(*bound), std::nullopt) << explain;
+  const auto optimized = Optimize(*bound);
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+  EXPECT_EQ(PositionMismatch(*optimized), std::nullopt) << Explain(*optimized);
+}
+
+TEST(BinderTest, NestedGroupedHavingBindsEachScalarOnce) {
+  constexpr int kDepth = 8;
+  auto sql =
+      std::format("SELECT COUNT(*) FROM t q{0} WHERE q{0}.i16 = q{1}.i16", kDepth, kDepth - 1);
+  for (int level = kDepth - 1; level > 0; --level) {
+    sql = std::format(
+        "SELECT COUNT(*) FROM t q{0} WHERE q{0}.i16 = q{1}.i16 "
+        "GROUP BY q{0}.i16 HAVING COUNT(*) >= ({2})",
+        level, level - 1, sql);
+  }
+  const auto bound =
+      BindSql(std::format("SELECT COUNT(*) FROM t q0 GROUP BY q0.i16 HAVING COUNT(*) >= ({})", sql),
+              MakeCatalog());
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  EXPECT_EQ(CountOf(Explain(*bound), "DependentJoin"), static_cast<std::size_t>(kDepth));
+  // A discarded rebind still consumes ids. Each level needs only its table columns and
+  // the ids for its filter, grouping key, aggregate and projection.
+  EXPECT_LT(std::to_underlying(MaxColumnId(*bound->root)),
+            Narrow<std::uint32_t>(24 * (kDepth + 1)));
+  EXPECT_EQ(PositionMismatch(*bound), std::nullopt);
+}
 
 TEST(BinderTest, ScalarAggregateWidensItsEqualityKeyWithoutABindingDomain) {
   const auto plan =

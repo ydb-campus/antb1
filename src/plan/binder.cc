@@ -4077,7 +4077,7 @@ class Binder {
   template <class BindFn>
   arrow::Result<Typed> MarkValue(const sql::SubqueryExpr& s, const BindFn& bind, bool group);
   // Moves each mark in HAVING's slot tail that `expr` reads to the end of the slot's own entries.
-  void PromoteTailMarks(const Expr& expr);
+  void PromoteGroupTailValues(const Expr& expr);
   // A WHERE, inner-ON or (`group`) HAVING conjunct that holds a value: a filter of its own at the
   // end of its slot.
   arrow::Status BindValueConjunct(const sql::Expr& conjunct, SourceSpan element,
@@ -4314,6 +4314,18 @@ class Binder {
       return resolved;
     }
     const std::optional<Scope::OuterLookup> outer = scope_.LookUpOuter(ref);
+    if (const Scope* enclosing = scope_.outer(); outer_encloses_ && !has_preceding_scope_ &&
+                                                 ref.qualifier.empty() && enclosing != nullptr &&
+                                                 enclosing->group_output().has_value()) {
+      const auto name = AsciiLower(ref.name);
+      if (std::ranges::any_of(enclosing->group_output()->aliases, [&](const auto& alias) {
+            return (alias.visible || (outer.has_value() && outer->scope == enclosing)) &&
+                   AsciiLower(alias.name) == name;
+          })) {
+        return UnsupportedError("correlation through an enclosing select alias is not supported",
+                                ref.span);
+      }
+    }
     if (!outer.has_value()) {
       return resolved;  // no enclosing block has the name: a bind error, as rule 9 says
     }
@@ -4327,6 +4339,17 @@ class Binder {
     }
     const bool checking_aggregate =
         aggregate_owner_ != nullptr || scope_.checks_aggregate_argument();
+    const auto resolve_outer = [&] -> arrow::Result<BoundColumn> {
+      ARROW_ASSIGN_OR_RAISE(auto column, outer->scope->Resolve(ref, outer->visible));
+      if (const auto& group = outer->scope->group_output(); group && !checking_aggregate) {
+        const auto output = group->OutputOf(column.id);
+        if (!output.has_value()) {
+          return NotGrouped(WrittenName(ref), ref.span);
+        }
+        column.id = *output;
+      }
+      return column;
+    };
     if (!WhereClause(clause_) && !OuterSelectItem() && !checking_aggregate) {
       return Scope::CorrelationError(ref, Scope::Refusal::kClause);
     }
@@ -4334,7 +4357,7 @@ class Binder {
     if (outer->distance > enclosing_distance && !checking_aggregate) {
       if (outer->distance == 2 && exists_ != nullptr && exists_->middle != nullptr &&
           middle_key_ref_ == ref.span) {
-        ARROW_ASSIGN_OR_RAISE(const auto column, outer->scope->Resolve(ref, outer->visible));
+        ARROW_ASSIGN_OR_RAISE(const auto column, resolve_outer());
         if (auto key = exists_->middle->MiddleEqualityKey(column.id)) {
           exists_->used_middle_key = true;
           if (expr_name != nullptr) {
@@ -4349,7 +4372,7 @@ class Binder {
     // the sub-plan has it as a free variable and becomes a dependent join. An outer name that is
     // ambiguous there keeps that scope's own bind error, as it does in DuckDB, and it is resolved
     // in the visibility it was found in: an ON's for a subquery of that ON (rule 10).
-    return outer->scope->Resolve(ref, outer->visible);
+    return resolve_outer();
   }
 
   [[nodiscard]] bool OuterSelectItem() const {
@@ -4622,6 +4645,7 @@ class Binder {
     std::vector<ColumnId> free;
     std::optional<std::size_t> on_position;
     bool enclosing_probe_checked = false;
+    bool bound_in_having = false;
   };
   std::vector<BoundValue> values_;
   // The marks and the correlated values (ADR 0041's SQ7a, SQ5b) the select list plants -- its bare
@@ -6916,16 +6940,54 @@ arrow::Result<Binder::SubqueryBlock> Binder::BindSubqueryBlock(const SubqueryCon
   } else {
     parent->set_subquery_place(Scope::SubqueryPlace::kOther);
   }
-  ARROW_ASSIGN_OR_RAISE(BoundBlock bound, (*bind_block_)(*form.subquery->query, parent, visible,
-                                                         !form.scalar() ? &exists : nullptr));
+  const bool grouped_scalar = having && form.scalar() && shape_ == Shape::kGrouped &&
+                              !PostWindow() && !window_input_ && parent == &scope_;
+  std::vector<Scope::GroupOutput::Alias> aliases;
+  if (grouped_scalar) {
+    if (clause_ == Clause::kHaving) {
+      // HAVING can see a select alias through a GROUP BY key that names it.
+      const auto add_group_alias = [&](const sql::Expr& key) {
+        if (const auto* ref = std::get_if<sql::ColumnRef>(&key);
+            ref != nullptr && ref->qualifier.empty() && FindAlias(select_, ref->name)) {
+          aliases.push_back({.name = ref->name, .visible = true});
+        }
+      };
+      for (const sql::Expr& key : stmt_.group_by) {
+        add_group_alias(key);
+      }
+      for (const sql::Expr* key : sql::GroupingExprs(stmt_.grouping)) {
+        add_group_alias(*key);
+      }
+    }
+    // SELECT sees previous items and ORDER BY sees the whole list. Even an alias the
+    // clause cannot read can collide with a FROM name.
+    for (std::size_t i = 0; i < select_.aliases.size(); ++i) {
+      const SourceSpan item = select_.spans[i];
+      if (const auto& alias = select_.aliases[i]; alias.has_value()) {
+        aliases.push_back(
+            {.name = *alias,
+             .visible = clause_ == Clause::kOrderBy ||
+                        (clause_ == Clause::kSelect &&
+                         item.offset + item.length <= form.subquery->op_span.offset)});
+      }
+    }
+    parent->set_group_output(
+        Scope::GroupOutput{.input = keys_, .output = key_ids_, .aliases = aliases});
+  }
+  auto inner =
+      (*bind_block_)(*form.subquery->query, parent, visible, !form.scalar() ? &exists : nullptr);
+  if (grouped_scalar) {
+    parent->set_group_output(std::nullopt);
+  }
+  ARROW_ASSIGN_OR_RAISE(BoundBlock bound, std::move(inner));
   // A subquery whose plan reads ids its own nodes do not define is correlated, and becomes a
   // dependent join over the block's plan at this point, which defines them (ADR 0023). An
   // uncorrelated one keeps ADR 0022's direct join, so an IN subquery with GROUP BY or HAVING stays
   // allowed. The binder plants an EXISTS as a top-level conjunct of WHERE or an inner ON, a semi
   // or anti join, and as a mark wherever a value stands (ADR 0041's SQ8a), and a scalar subquery
   // as a value in any expression of a condition there (SQ5a), of a select item, an ORDER BY item, a
-  // GROUP BY key or an aggregate's argument (SQ5b), never above the block's aggregation (below);
-  // the unnesting pass then rewrites it or rejects the query.
+  // GROUP BY key or an aggregate's argument (SQ5b). A scalar over a grouped block reads the
+  // grouping output ids. The unnesting pass then rewrites it or rejects the query.
   std::vector<ColumnId> free = FreeVariables(*bound.plan.root);
   const bool correlated = !free.empty();
   if (correlated && (PostWindow() || window_input_ || sql::WindowSpan(*form.subquery->query))) {
@@ -7018,7 +7080,7 @@ arrow::Result<Binder::SubqueryBlock> Binder::BindSubqueryBlock(const SubqueryCon
         Rejection{.span = form.subquery->op_span,
                   .message = "a correlated scalar subquery with LIMIT or OFFSET is not supported"});
   }
-  if (correlated && having) {
+  if (correlated && having && !grouped_scalar) {
     // ADR 0023: a correlated subquery in HAVING exits 4, since its outer references would read the
     // outer block's groups and not its rows. The clause gate of an outer reference cannot catch
     // this one: the reference sits in the WHERE of the subquery's own block, so that block's
@@ -7482,8 +7544,8 @@ bool Binder::KeyReads(const Typed& value) const {
 
 arrow::Status Binder::AdmitCorrelatedValue(const sql::SubqueryExpr& s) const {
   // A correlated value stands where ADR 0041's consumer proof answers it, and a correlated EXISTS's
-  // mark wherever such a value does (SQ8a): in any clause below the block's aggregation (SQ5a,
-  // SQ5b; above it BindSubqueryBlock refuses both, SQ13), but never inside a padded unit's left
+  // mark wherever its consumer is supported, below aggregation (SQ5 and SQ8a) or for a scalar
+  // over grouped columns (SQ13), but never inside a padded unit's left
   // input. Nested values and marks bind to this block; their containing conjunct may also
   // read its enclosing block (SQ8c).
   std::string message;
@@ -7531,11 +7593,15 @@ arrow::Result<Typed> Binder::SubqueryValue(const sql::SubqueryExpr& s, bool grou
   // an inner ON before it, or the ON of another comma group, which resolves a name in its own group
   // first -- it is bound again below, for this occurrence's own bind errors, and matched by the ids
   // it reads.
-  if (BoundValue* const same = FindValue(s, group,
-                                         [this](const BoundValue& bound) {
-                                           return !bound.free.empty() &&
-                                                  bound.on_position == on_position_;
-                                         });
+  const bool grouped_scalar =
+      group && shape_ == Shape::kGrouped && s.kind == sql::SubqueryExpr::Kind::kScalar;
+  const bool in_having = clause_ == Clause::kHaving;
+  if (BoundValue* const same =
+          FindValue(s, group,
+                    [&](const BoundValue& bound) {
+                      return !bound.free.empty() && bound.on_position == on_position_ &&
+                             (!grouped_scalar || (in_having && bound.bound_in_having));
+                    });
       same != nullptr) {
     // A dry run returns before Admit, as below. Since SQ5b no refusal is left for one to meet here:
     // in_correlated_ is set only inside BindCorrelatedConjunct, which no dry run enters, and a
@@ -7547,6 +7613,8 @@ arrow::Result<Typed> Binder::SubqueryValue(const sql::SubqueryExpr& s, bool grou
     TakeFromTail(*same, group);
     return same->value;
   }
+  // Grouped scalar occurrences can see different select aliases in each clause. Resolve their
+  // names here before sharing a value with the same free variables.
   const SubqueryConjunct form{.subquery = &s, .other = nullptr, .negated = s.negated};
   ARROW_ASSIGN_OR_RAISE(SubqueryBlock bound, BindSubqueryBlock(form, group));
   if (dry_run_) {
@@ -7566,6 +7634,7 @@ arrow::Result<Typed> Binder::SubqueryValue(const sql::SubqueryExpr& s, bool grou
     if (BoundValue* const bound_alike = FindValue(
             s, group, [&bound](const BoundValue& known) { return known.free == bound.free; });
         bound_alike != nullptr) {
+      bound_alike->bound_in_having |= in_having;
       TakeFromTail(*bound_alike, group);
       return bound_alike->value;
     }
@@ -7600,11 +7669,8 @@ Typed Binder::PlantValue(const sql::SubqueryExpr& s, SubqueryBlock block, bool g
                     .span = s.op_span,
                     .mark = mark_id};
   if (deferred) {
-    // The select list binds per row (BindSubqueryBlock refuses one above the aggregation), outside
-    // every ON.
-    ANTB1_CHECK(!group);
     ANTB1_CHECK(!padded_unit_.has_value());
-    row_tail_.emplace_back(std::move(join));
+    (group ? group_tail_ : row_tail_).emplace_back(std::move(join));
   } else {
     ValueSlot(group).emplace_back(std::move(join));
   }
@@ -7616,7 +7682,8 @@ Typed Binder::PlantValue(const sql::SubqueryExpr& s, SubqueryBlock block, bool g
                                .right = right,
                                .deferred = deferred,
                                .free = std::move(block.free),
-                               .on_position = dependent ? on_position_ : std::nullopt});
+                               .on_position = dependent ? on_position_ : std::nullopt,
+                               .bound_in_having = clause_ == Clause::kHaving});
   return value;
 }
 
@@ -7639,7 +7706,7 @@ void Binder::TakeFromTail(BoundValue& known, bool group) {
   known.deferred = false;
 }
 
-void Binder::PromoteTailMarks(const Expr& expr) {
+void Binder::PromoteGroupTailValues(const Expr& expr) {
   std::vector<ColumnId> reads;
   CollectColumnIds(expr, reads);
   // Through the computed columns over the aggregation it reads, too.
@@ -7652,18 +7719,10 @@ void Binder::PromoteTailMarks(const Expr& expr) {
     if (!value.deferred || value.block.has_value()) {
       continue;
     }
-    const ColumnId mark = std::get<ColumnExpr>(value.value.expr->node).id;
-    if (std::ranges::find(reads, mark) == reads.end()) {
-      continue;
+    const ColumnId id = std::get<ColumnExpr>(value.value.expr->node).id;
+    if (std::ranges::contains(reads, id)) {
+      TakeFromTail(value, /*group=*/true);
     }
-    const auto entry = std::ranges::find_if(group_tail_, [&](const SlotEntry& e) {
-      const auto* join = std::get_if<SubqueryJoin>(&e);
-      return join != nullptr && join->mark == mark;
-    });
-    ANTB1_CHECK(entry != group_tail_.end());
-    group_slot_.push_back(std::move(*entry));
-    group_tail_.erase(entry);
-    value.deferred = false;
   }
 }
 
@@ -8902,9 +8961,8 @@ arrow::Result<std::optional<Typed>> Binder::ResolveHavingName(const sql::ColumnR
         item->expr = post_exprs_.at(Narrow<std::size_t>(post - post_ids_.begin()));
       }
     }
-    // A mark the item planted waits in the slot's tail, above where HAVING reads it: it stands
-    // where HAVING binds instead, as a memo hit would put it.
-    PromoteTailMarks(*item->expr);
+    // A value the item planted waits in the slot's tail, above where HAVING reads it.
+    PromoteGroupTailValues(*item->expr);
   }
   return item;
 }
@@ -8959,11 +9017,8 @@ arrow::Status Binder::BindGroupConjunct(const sql::Expr& conjunct, const BindFn&
     if (known != nullptr) {
       value = known->value;
     } else {
-      // A block in HAVING that reads an enclosing one is refused while it binds ("a correlated
-      // subquery in HAVING", "EXISTS in HAVING"), so none is correlated here. In a correlated
-      // block its one-row join moves up with the block's value (ADR 0041's SQ6).
       ARROW_ASSIGN_OR_RAISE(SubqueryBlock block, BindSubqueryBlock(*form, /*having=*/true));
-      ANTB1_CHECK(!block.correlated);
+      ANTB1_CHECK(!(form->exists() && block.correlated));
       value = PlantValue(*form->subquery, std::move(block), /*group=*/true);
     }
     if (form->exists()) {

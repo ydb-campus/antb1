@@ -290,9 +290,27 @@ class Scope {
   void set_subquery_place(SubqueryPlace place) { subquery_place_ = place; }
   [[nodiscard]] SubqueryPlace subquery_place() const { return subquery_place_; }
 
+  // While binding a subquery above grouping, names still resolve against FROM, but a reference
+  // to a grouped column reads its output id. The enclosing binder owns both spans.
+  struct GroupOutput {
+    struct Alias {
+      std::string_view name;
+      bool visible;
+    };
+    std::span<const BoundColumn> input;
+    std::span<const ColumnId> output;
+    std::span<const Alias> aliases;
+    // Like Binder::KeyOf, match the input id rather than comparing written names.
+    [[nodiscard]] std::optional<ColumnId> OutputOf(ColumnId id) const;
+    [[nodiscard]] ColumnId InputOf(ColumnId id) const;
+  };
+  void set_group_output(std::optional<GroupOutput> group) { group_output_ = group; }
+  [[nodiscard]] const std::optional<GroupOutput>& group_output() const { return group_output_; }
+
  private:
   std::vector<Binding> bindings_;
   SubqueryPlace subquery_place_ = SubqueryPlace::kOther;
+  std::optional<GroupOutput> group_output_;
   bool checks_aggregate_argument_ = false;
   const Scope* outer_ = nullptr;
   const CteFrame* cte_frame_ = nullptr;

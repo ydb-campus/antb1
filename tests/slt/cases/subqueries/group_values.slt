@@ -2897,10 +2897,9 @@ SELECT SUM(ct_id * (SELECT COUNT(*) FROM zones z WHERE z.zn_city = c.ct_id)) AS 
 HUGEINT
 113
 
-# ---- pending: a correlated value over a group's aggregate (ADR 0041; roadmap PR SQ13 removes this guard) ----
+# ---- a correlated value over a group's aggregate (SQ13) ----
 
-# Added to COUNT(*) per group, it reads the group's key: its free variable is the key's output (SQ13 remaps it).
-pending SQ13
+# The scalar join reads the grouped key and adds the result to the enclosing aggregate.
 query II nosort
 SELECT ct_id, COUNT(*) + (SELECT COUNT(*) FROM zones z WHERE z.zn_city = c.ct_id) AS n FROM cities c GROUP BY ct_id ORDER BY ct_id
 ----
