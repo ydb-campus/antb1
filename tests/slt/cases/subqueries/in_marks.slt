@@ -5093,3 +5093,52 @@ ORDER BY 1
 ----
 INTEGER	INTEGER
 0	1
+
+# The HAVING predicates use distinct sets. The later ORDER BY reuses only the first mark.
+query I nosort
+SELECT c.ct_id FROM cities c GROUP BY c.ct_id
+HAVING c.ct_id IN (SELECT d.dv_city FROM drivers d WHERE d.dv_city = c.ct_id)
+   AND c.ct_id NOT IN (SELECT z.zn_city FROM zones z WHERE z.zn_city = c.ct_id AND z.zn_id > 35)
+ORDER BY CASE WHEN c.ct_id NOT IN (SELECT d.dv_city FROM drivers d WHERE d.dv_city = c.ct_id)
+              THEN 0 ELSE 1 END, 1
+----
+SMALLINT
+3
+4
+
+# Equal sets with different probes cannot share a mark.
+query I nosort
+SELECT z.zn_city FROM zones z GROUP BY z.zn_city
+HAVING MIN(z.zn_id) IN (SELECT r.rd_id FROM riders r WHERE r.rd_city = z.zn_city)
+   AND MAX(z.zn_id) NOT IN (SELECT r.rd_id FROM riders r WHERE r.rd_city = z.zn_city)
+ORDER BY 1
+----
+SMALLINT
+1
+2
+
+# A row-stage mark and an existence mark above grouping cannot supply this membership test.
+query II nosort
+SELECT c.ct_id, CASE WHEN EXISTS (SELECT 1 FROM zones z WHERE z.zn_city = c.ct_id)
+                     THEN 1 ELSE 0 END
+FROM cities c
+WHERE c.ct_id = 6 OR c.ct_id IN (SELECT d.dv_city FROM drivers d WHERE d.dv_city = c.ct_id)
+GROUP BY c.ct_id
+HAVING c.ct_id IN (SELECT d.dv_city FROM drivers d WHERE d.dv_city = c.ct_id)
+ORDER BY 1
+----
+SMALLINT	INTEGER
+1	1
+2	1
+3	1
+4	1
+
+# Equal probes do not merge marks that correlate on different grouped columns.
+query II nosort
+SELECT c.ct_id, CASE WHEN c.ct_id IN (SELECT f.fl_zone FROM fleet f WHERE f.fl_row = c.ct_row)
+                     THEN 1 ELSE 0 END
+FROM cities c GROUP BY c.ct_id, c.ct_row
+HAVING c.ct_id IN (SELECT f.fl_zone FROM fleet f WHERE f.fl_row = c.ct_id) ORDER BY 1
+----
+SMALLINT	INTEGER
+1	1
