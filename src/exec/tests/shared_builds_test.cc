@@ -861,12 +861,19 @@ TEST_F(SharedBuildsTest, RankedNeighborsRequireUniqueRanksAndOrdinaryPartitionEq
   constexpr std::string_view kSql =
       "WITH g AS (SELECT k,v,SUM(v) AS payload FROM t GROUP BY k,v), "
       "w AS (SELECT k,v,payload,RANK() OVER (PARTITION BY k ORDER BY {}) AS n FROM g) "
-      "SELECT m.k,m.v,p.payload,q.payload FROM w m JOIN w p ON m.k {} p.k AND m.n=p.n+1 "
-      "JOIN w q ON m.k {} q.k AND m.n=q.n-1 ORDER BY m.k,m.v";
-  for (const auto& [order, equality, expected_rows] :
-       {std::tuple{"v", "=", 3}, std::tuple{"k", "=", 0},
-        std::tuple{"v", "IS NOT DISTINCT FROM", 4}}) {
-    const auto plan = PlanOf(std::format(kSql, order, equality, equality), table);
+      "SELECT m.k,m.v,p.payload,q.payload FROM w m JOIN w p ON m.k {} p.k AND m.n=p.n{} "
+      "JOIN w q ON m.k {} q.k AND {}.n=q.n{} ORDER BY m.k,m.v";
+  // A batch size of one requires three reader batches on each successful neighbor scan.
+  // Place the anchor at the middle, first and last rank to cover both signed boundaries.
+  for (const auto& [order, equality, first_shift, second_from, second_shift, expected_rows] :
+       {std::tuple{"v", "=", "+1", "m", "-1", 3}, std::tuple{"v", "=", "-1", "p", "-1", 3},
+        std::tuple{"v", "=", "+1", "p", "+1", 3}, std::tuple{"k", "=", "+1", "m", "-1", 0},
+        std::tuple{"v", "IS NOT DISTINCT FROM", "+1", "m", "-1", 4}}) {
+    SCOPED_TRACE(
+        std::format("{} {} {} {} {}", order, equality, first_shift, second_from, second_shift));
+    const auto plan =
+        PlanOf(std::format(kSql, order, equality, first_shift, equality, second_from, second_shift),
+               table);
     ASSERT_TRUE(plan.ok()) << plan.status();
     const auto has_neighbor_scan = [](const auto& walk, const ProfileNode& profile) -> bool {
       return (profile.name() == "RankNeighbors" && profile.instances() != 0) ||
