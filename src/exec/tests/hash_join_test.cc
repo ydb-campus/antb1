@@ -733,8 +733,8 @@ TEST_F(HashJoinTest, AnInnerJoinChainCarriesDenseProbeSelections) {
   std::vector<std::optional<bool>> selected;
   for (int64_t i = 0; i < kRows; ++i) {
     keys.push_back(i == 7 ? std::nullopt : std::optional<int64_t>(i));
-    values.push_back(i + 100);
-    selected.push_back(i != 4);
+    values.emplace_back(i + 100);
+    selected.emplace_back(i != 4);
   }
   auto probe = std::make_unique<ScriptedSource>(
       schema, std::vector<Batch>{Batch{.data = BatchOf(schema, {Int64s(keys), Int64s(values)}),
@@ -744,8 +744,8 @@ TEST_F(HashJoinTest, AnInnerJoinChainCarriesDenseProbeSelections) {
     std::vector<std::optional<int64_t>> build_values;
     for (int64_t i = 0; i < kRows; ++i) {
       if (i != missing) {
-        build_keys.push_back(i);
-        build_values.push_back(i + base);
+        build_keys.emplace_back(i);
+        build_values.emplace_back(i + base);
       }
     }
     return DrainedBuild(SourceOf(schema, {Int64s(build_keys), Int64s(build_values)}), {0});
