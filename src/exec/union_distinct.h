@@ -23,32 +23,37 @@ arrow::Result<KeyIds> ConsumeDistinctKeys(const arrow::RecordBatch& rows,
 arrow::Result<std::shared_ptr<arrow::UInt32Array>> FirstDistinctRows(const KeyIds& ids,
                                                                      arrow::MemoryPool* pool);
 
-// A blocking pure UNION. Hash partitions have a single writer. Only first occurrences survive
-// into the output batches, which also hold the rows used for exact comparisons on hash hits.
-class UnionDistinct {
+// A blocking pure UNION or INTERSECT DISTINCT. Hash partitions have a single writer. The output
+// batches retain first occurrences and also hold the rows used for exact comparisons.
+class DistinctSet {
  public:
-  explicit UnionDistinct(const ExecContext& ctx);
-  ~UnionDistinct();
-  UnionDistinct(const UnionDistinct&) = delete;
-  UnionDistinct& operator=(const UnionDistinct&) = delete;
+  enum class Kind : std::uint8_t { kUnion, kIntersect };
+  explicit DistinctSet(const ExecContext& ctx, Kind kind, ProfileNode* profile);
+  ~DistinctSet();
+  DistinctSet(const DistinctSet&) = delete;
+  DistinctSet& operator=(const DistinctSet&) = delete;
 
   arrow::Status Append(const std::shared_ptr<arrow::RecordBatch>& rows);
   // Complete earlier input work before the next input opens.
-  arrow::Status Flush();
-  void Finish(ProfileNode* profile);
+  arrow::Status EndInput();
+  arrow::Status Finish();
   Batch Next();
 
  private:
   class Index;
   struct Piece;
   std::size_t Lane(std::uint64_t hash) const;
+  arrow::Status Flush();
   arrow::Status SeedLanes();
   arrow::Status ConsumeSerial(const std::shared_ptr<arrow::RecordBatch>& rows);
   arrow::Status Route(Piece& piece);
-  arrow::Status Insert(std::size_t lane);
+  arrow::Status ProcessLane(std::size_t lane);
   arrow::Status Compact(Piece& piece) const;
+  arrow::Status FinishIntersection();
 
   ExecContext ctx_;
+  Kind kind_;
+  ProfileNode* profile_;
   arrow::compute::ExecContext kernels_;
   std::unique_ptr<KeyTable> serial_;
   std::vector<Index> lanes_;
@@ -57,6 +62,7 @@ class UnionDistinct {
               arrow::stl::allocator<std::shared_ptr<arrow::RecordBatch>>>
       output_;
   std::size_t next_ = 0;
+  std::size_t input_ = 0;
   int64_t pending_rows_ = 0;
   int64_t groups_ = 0;
 };

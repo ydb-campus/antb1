@@ -28,6 +28,7 @@
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/types.h"
 
+#include "../union_distinct.h"
 #include "exec_test_util.h"
 
 namespace antb1::exec {
@@ -133,6 +134,42 @@ Rows RunSet(const std::vector<Rows>& inputs, std::vector<SetTerm> formula, std::
 Row R(std::optional<int64_t> k, std::optional<std::string> s = "x") { return {k, std::move(s)}; }
 
 class SetOperationTest : public testing::ExecTest {};
+
+TEST_F(SetOperationTest, PartitionedIntersectionKeepsFirstSeenRows) {
+  const std::vector<Rows> inputs{
+      {R(9), R(std::nullopt, std::nullopt), R(9), R(4), R(2), R(2, "other")},
+      {R(2), R(9), R(std::nullopt, std::nullopt), R(9), R(2, "different")},
+      {R(4), R(2), R(std::nullopt, std::nullopt), R(9), R(2, "other")}};
+  ExecContext ctx{.threads = 4};
+  ProfileNode profile;
+  DistinctSet set(ctx, DistinctSet::Kind::kIntersect, &profile);
+  for (const auto& rows : inputs) {
+    auto source = Source(rows, /*batch=*/2);
+    ASSERT_TRUE(source->Open(ctx).ok());
+    while (true) {
+      auto batch = source->Next();
+      ASSERT_TRUE(batch.ok()) << batch.status().ToString();
+      if (batch->end()) {
+        break;
+      }
+      const auto appended = set.Append(batch->data);
+      ASSERT_TRUE(appended.ok()) << appended.ToString();
+    }
+    ASSERT_TRUE(source->Close().ok());
+    const auto ended = set.EndInput();
+    ASSERT_TRUE(ended.ok()) << ended.ToString();
+  }
+  const auto finished = set.Finish();
+  ASSERT_TRUE(finished.ok()) << finished.ToString();
+  arrow::RecordBatchVector batches;
+  for (Batch batch = set.Next(); !batch.end(); batch = set.Next()) {
+    batches.push_back(std::move(batch.data));
+  }
+  const auto result = arrow::Table::FromRecordBatches(RowSchema(), batches);
+  ASSERT_TRUE(result.ok()) << result.status().ToString();
+  EXPECT_EQ(testing::Int64Column(**result, 0), (std::vector<std::optional<int64_t>>{9, {}, 2}));
+  EXPECT_EQ(Sorted(**result), (Rows{R(std::nullopt, std::nullopt), R(2), R(9)}));
+}
 
 // Each operator on its own, NULL a value like any other, and the DISTINCT forms remove the left
 // input's duplicates even where nothing matches.

@@ -2461,8 +2461,28 @@ struct Builder {
                  term.kind == plan::SetTermKind::kIntersect;
         });
     for (std::size_t k = 0; k < node.inputs.size(); ++k) {
-      const auto& input = node.inputs[k];
+      auto input = node.inputs[k];
       const auto* scan = distinct_intersect ? PipelineScan(input) : nullptr;
+      // Only membership matters. Bypass a keys-only aggregate directly below the set
+      // operation; a limit or offset above it would make the deduplication observable.
+      // Keep worker-local adaptive deduplication to bound work on duplicate-heavy parts.
+      if (distinct_intersect) {
+        const auto* group = std::get_if<plan::GroupAggregateNode>(input.get());
+        if (group != nullptr && !group->keys.empty() && group->aggregates.empty() &&
+            std::ranges::all_of(node.columns[k], [&](const auto& column) {
+              return column.index >= 0 && std::cmp_less(column.index, group->keys.size()) &&
+                     column.type == group->keys[static_cast<std::size_t>(column.index)].type &&
+                     (k != 0 || column.type != plan::LogicalType::kDouble);
+            })) {
+          if (const auto* group_scan = PipelineScan(group->input)) {
+            for (int& column : columns[k]) {
+              column = group->keys[static_cast<std::size_t>(column)].index;
+            }
+            input = group->input;
+            scan = group_scan;
+          }
+        }
+      }
       ProfileNode* input_profile = Input(k);
       ARROW_ASSIGN_OR_RAISE(auto op, scan == nullptr
                                          ? Build(input, std::nullopt, input_profile)

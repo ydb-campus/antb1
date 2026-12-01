@@ -3,12 +3,14 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -25,7 +27,8 @@
 
 namespace antb1::exec {
 namespace {
-constexpr std::size_t kMaxLanes = 16;
+constexpr std::size_t kMaxUnionLanes = 16;
+constexpr std::size_t kMaxLanes = 32;
 constexpr std::uint32_t kFirst = 1U << 31U;
 constexpr int64_t kTileRows = 32'768;
 constexpr int64_t kWindowRows = 16 * kTileRows;
@@ -55,14 +58,15 @@ arrow::Result<arrow::compute::ExecBatch> NormalizedKeys(const arrow::RecordBatch
 // Index a union's retained rows by hash. Equal hashes still compare the complete row.
 // Each worker owns one directory. Dense entries let a window translate its newly inserted
 // locations to the compact output without probing a second time.
-class UnionDistinct::Index {
+class DistinctSet::Index {
  public:
   struct Entry {
     std::uint64_t hash;
     std::uint32_t batch;
     std::uint32_t row;
   };
-  explicit Index(arrow::MemoryPool* pool) : pool_(pool), slots_(pool), entries_(pool) {}
+  explicit Index(arrow::MemoryPool* pool)
+      : pool_(pool), slots_(pool), entries_(pool), matched_(pool) {}
   std::size_t size() const { return entries_.size(); }
   void Prefetch(std::uint64_t hash) const {
     if (!slots_.empty()) {
@@ -71,25 +75,36 @@ class UnionDistinct::Index {
   }
   Entry& entry(std::size_t id) { return entries_[id]; }
 
+  arrow::Status TrackMatches() { return matched_.Assign(entries_.size(), 0); }
+  bool Matched(std::size_t id, std::size_t input) const { return matched_[id] == input; }
+
+  template <class Equal>
+  void Mark(std::uint64_t hash, std::size_t input, const Equal& equal) {
+    if (slots_.empty()) {
+      return;
+    }
+    const auto packed = slots_[FindSlot(hash, equal)];
+    if (packed != 0) {
+      ++hits;
+      auto& matched = matched_[static_cast<std::uint32_t>(packed) - 1];
+      if (matched == input - 1) {
+        matched = input;
+      }
+    }
+  }
+
   template <class Equal>
   arrow::Result<bool> Insert(Entry value, const Equal& equal) {
     if (slots_.empty()) {
       ARROW_RETURN_NOT_OK(slots_.Assign(256, 0));
     }
-    const auto mask = slots_.size() - 1;
-    auto slot = static_cast<std::size_t>(value.hash) & mask;
+    auto slot = FindSlot(value.hash, equal);
     const auto tag = value.hash & kTagMask;
-    while (const auto packed = slots_[slot]) {
-      if ((packed & kTagMask) == tag) {
-        const auto& previous = entries_[static_cast<std::uint32_t>(packed) - 1];
-        if (value.hash == previous.hash && equal(previous)) {
-          return false;
-        }
-      }
-      slot = (slot + 1) & mask;
+    if (slots_[slot] != 0) {
+      return false;
     }
     if (entries_.size() >= kMaxKeyTableGroups) {
-      return arrow::Status::OutOfMemory("too many distinct rows in a UNION partition");
+      return arrow::Status::OutOfMemory("too many distinct rows in a set operation partition");
     }
     if (entries_.size() == entries_.capacity()) {
       ARROW_RETURN_NOT_OK(entries_.Reserve(std::max<std::size_t>(256, 2 * entries_.size())));
@@ -108,7 +123,27 @@ class UnionDistinct::Index {
     return true;
   }
 
+  int64_t hits = 0;
+  std::chrono::nanoseconds elapsed{};
+
  private:
+  template <class Equal>
+  std::size_t FindSlot(std::uint64_t hash, const Equal& equal) const {
+    const auto mask = slots_.size() - 1;
+    auto slot = static_cast<std::size_t>(hash) & mask;
+    const auto tag = hash & kTagMask;
+    while (const auto packed = slots_[slot]) {
+      if ((packed & kTagMask) == tag) {
+        const auto& previous = entries_[static_cast<std::uint32_t>(packed) - 1];
+        if (hash == previous.hash && equal(previous)) {
+          break;
+        }
+      }
+      slot = (slot + 1) & mask;
+    }
+    return slot;
+  }
+
   static std::size_t Vacant(std::uint64_t hash, const PoolVector<std::uint64_t>& slots) {
     const auto mask = slots.size() - 1;
     auto at = static_cast<std::size_t>(hash) & mask;
@@ -121,9 +156,10 @@ class UnionDistinct::Index {
   static constexpr std::uint64_t kTagMask = 0xffffffff00000000ULL;
   PoolVector<std::uint64_t> slots_;
   PoolVector<Entry> entries_;
+  PoolVector<std::size_t> matched_;
 };
 
-struct UnionDistinct::Piece {
+struct DistinctSet::Piece {
   std::shared_ptr<arrow::RecordBatch> rows;
   arrow::RecordBatchVector fragments;
   int64_t length = 0;
@@ -134,21 +170,27 @@ struct UnionDistinct::Piece {
   std::uint32_t output = 0;
 };
 
-UnionDistinct::~UnionDistinct() = default;
+DistinctSet::~DistinctSet() = default;
 
-UnionDistinct::UnionDistinct(const ExecContext& ctx)
+DistinctSet::DistinctSet(const ExecContext& ctx, Kind kind, ProfileNode* profile)
     : ctx_(ctx),
+      kind_(kind),
+      profile_(profile),
       kernels_(ctx.pool),
       output_(arrow::stl::allocator<std::shared_ptr<arrow::RecordBatch>>(ctx.pool)) {}
 
-arrow::Status UnionDistinct::Append(const std::shared_ptr<arrow::RecordBatch>& rows) {
+arrow::Status DistinctSet::Append(const std::shared_ptr<arrow::RecordBatch>& rows) {
+  if (kind_ == Kind::kIntersect && input_ > 0 && output_.empty()) {
+    return arrow::Status::OK();
+  }
   const auto limit = ctx_.budget == nullptr ? std::nullopt : ctx_.budget->limit();
   for (int64_t start = 0; start < rows->num_rows();) {
     if (lanes_.empty()) {
       // Observe actual distinct rows before paying to repartition. A union running inside an
       // executor task must consume serially: nested waits could exhaust the shared executor.
-      if (groups_ < kTileRows / 2 || ctx_.threads <= 1 || ctx_.executor == nullptr ||
-          ctx_.executor->IsCurrentExecutor()) {
+      if (kind_ == Kind::kUnion &&
+          (groups_ < kTileRows / 2 || ctx_.threads <= 1 || ctx_.executor == nullptr ||
+           ctx_.executor->IsCurrentExecutor())) {
         const auto count = std::min(kTileRows, rows->num_rows() - start);
         ARROW_RETURN_NOT_OK(ConsumeSerial(rows->Slice(start, count)));
         start += count;
@@ -187,7 +229,7 @@ arrow::Status UnionDistinct::Append(const std::shared_ptr<arrow::RecordBatch>& r
   return arrow::Status::OK();
 }
 
-arrow::Status UnionDistinct::Flush() {
+arrow::Status DistinctSet::Flush() {
   if (pending_.empty()) {
     return arrow::Status::OK();
   }
@@ -213,8 +255,19 @@ arrow::Status UnionDistinct::Flush() {
   std::array<std::size_t, kMaxLanes> before{};
   ARROW_RETURN_NOT_OK(ForEach(executor, lanes_.size(), [&](std::size_t lane) {
     before[lane] = lanes_[lane].size();
-    return Insert(lane);
+    if (profile_ == nullptr || kind_ == Kind::kUnion) {
+      return ProcessLane(lane);
+    }
+    const auto start = std::chrono::steady_clock::now();
+    const auto status = ProcessLane(lane);
+    lanes_[lane].elapsed += std::chrono::steady_clock::now() - start;
+    return status;
   }));
+  if (kind_ == Kind::kIntersect && input_ != 0) {
+    pending_.clear();
+    pending_rows_ = 0;
+    return arrow::Status::OK();
+  }
   ARROW_RETURN_NOT_OK(
       ForEach(executor, pending_.size(), [&](std::size_t i) { return Compact(pending_[i]); }));
   const auto base = output_.size();
@@ -241,23 +294,94 @@ arrow::Status UnionDistinct::Flush() {
   return arrow::Status::OK();
 }
 
-void UnionDistinct::Finish(ProfileNode* profile) {
-  if (profile != nullptr) {
-    profile->Add("groups", MetricUnit::kCount, groups_);
-    profile->Add("distinct_lanes", MetricUnit::kCount,
-                 Narrow<int64_t>(serial_ != nullptr ? 1U : lanes_.size()));
+arrow::Status DistinctSet::EndInput() {
+  ARROW_RETURN_NOT_OK(Flush());
+  if (kind_ == Kind::kIntersect && input_ == 0) {
+    ARROW_RETURN_NOT_OK(ForEach(ctx_.executor, lanes_.size(),
+                                [&](std::size_t lane) { return lanes_[lane].TrackMatches(); }));
+  }
+  ++input_;
+  return arrow::Status::OK();
+}
+
+arrow::Status DistinctSet::FinishIntersection() {
+  if (output_.empty()) {
+    return arrow::Status::OK();
+  }
+  PoolVector<std::size_t> offsets(ctx_.pool);
+  ARROW_RETURN_NOT_OK(offsets.Resize(output_.size()));
+  std::size_t offset = 0;
+  for (std::size_t batch = 0; batch < output_.size(); ++batch) {
+    offsets[batch] = offset;
+    offset += Narrow<std::size_t>(output_[batch]->num_rows());
+  }
+  PoolVector<std::uint8_t> kept(ctx_.pool);
+  ARROW_RETURN_NOT_OK(kept.Assign(offset, 0));
+  ARROW_RETURN_NOT_OK(ForEach(ctx_.executor, lanes_.size(), [&](std::size_t lane) {
+    auto& index = lanes_[lane];
+    for (std::size_t id = 0; id < index.size(); ++id) {
+      if (index.Matched(id, input_ - 1)) {
+        const auto& ref = index.entry(id);
+        // Each first-seen location has exactly one owner even when batches span lanes.
+        kept[offsets[ref.batch] + ref.row] = 1;
+      }
+    }
+    return arrow::Status::OK();
+  }));
+  lanes_.clear();
+  return ForEach(ctx_.executor, output_.size(), [&](std::size_t batch) -> arrow::Status {
+    auto& rows = output_[batch];
+    arrow::UInt32Builder selected(ctx_.pool);
+    for (std::uint32_t row = 0; row < rows->num_rows(); ++row) {
+      if (kept[offsets[batch] + row] != 0) {
+        ARROW_RETURN_NOT_OK(selected.Append(row));
+      }
+    }
+    if (selected.length() == 0) {
+      rows.reset();
+    } else if (selected.length() != rows->num_rows()) {
+      ARROW_ASSIGN_OR_RAISE(auto ids, selected.Finish());
+      arrow::compute::ExecContext kernels(ctx_.pool);
+      ARROW_ASSIGN_OR_RAISE(
+          auto taken,
+          arrow::compute::Take(rows, ids, arrow::compute::TakeOptions::NoBoundsCheck(), &kernels));
+      rows = taken.record_batch();
+    }
+    return arrow::Status::OK();
+  });
+}
+
+arrow::Status DistinctSet::Finish() {
+  if (profile_ != nullptr) {
+    profile_->Add("groups", MetricUnit::kCount, groups_);
+    profile_->Add("distinct_lanes", MetricUnit::kCount,
+                  Narrow<int64_t>(serial_ != nullptr ? 1U : lanes_.size()));
+    if (kind_ == Kind::kIntersect) {
+      for (std::size_t lane = 0; lane < lanes_.size(); ++lane) {
+        profile_->Add("lookup_hits", MetricUnit::kCount, lanes_[lane].hits);
+        profile_->Add("intersect_lane_" + std::to_string(lane) + "_ns", MetricUnit::kNanos,
+                      lanes_[lane].elapsed.count());
+      }
+    }
+  }
+  if (kind_ == Kind::kIntersect) {
+    ARROW_RETURN_NOT_OK(FinishIntersection());
   }
   lanes_.clear();
   serial_.reset();
+  return arrow::Status::OK();
 }
-Batch UnionDistinct::Next() {
+Batch DistinctSet::Next() {
+  while (next_ < output_.size() && output_[next_] == nullptr) {
+    ++next_;
+  }
   if (next_ == output_.size()) {
     return {};
   }
   return {.data = std::move(output_[next_++]), .selection = nullptr};
 }
 
-std::size_t UnionDistinct::Lane(std::uint64_t hash) const {
+std::size_t DistinctSet::Lane(std::uint64_t hash) const {
   return (hash >> 32U) & (lanes_.size() - 1);
 }
 arrow::Result<KeyIds> ConsumeDistinctKeys(const arrow::RecordBatch& rows,
@@ -289,7 +413,7 @@ arrow::Result<std::shared_ptr<arrow::UInt32Array>> FirstDistinctRows(const KeyId
   return positions;
 }
 
-arrow::Status UnionDistinct::ConsumeSerial(const std::shared_ptr<arrow::RecordBatch>& rows) {
+arrow::Status DistinctSet::ConsumeSerial(const std::shared_ptr<arrow::RecordBatch>& rows) {
   ARROW_ASSIGN_OR_RAISE(const auto ids, ConsumeDistinctKeys(*rows, serial_, kernels_, ctx_.budget));
   const auto added = ids.after - ids.before;
   if (added == 0) {
@@ -306,11 +430,12 @@ arrow::Status UnionDistinct::ConsumeSerial(const std::shared_ptr<arrow::RecordBa
   return arrow::Status::OK();
 }
 
-arrow::Status UnionDistinct::SeedLanes() {
+arrow::Status DistinctSet::SeedLanes() {
   // Reuse the first occurrences already retained for output. Release the serial hash table
   // before allocating its replacements under the same query memory limit.
   serial_.reset();
-  const auto count = std::bit_ceil(std::min(kMaxLanes, Narrow<std::size_t>(ctx_.threads)));
+  const auto max_lanes = kind_ == Kind::kIntersect ? kMaxLanes : kMaxUnionLanes;
+  const auto count = std::bit_ceil(std::min(max_lanes, Narrow<std::size_t>(ctx_.threads)));
   for (std::size_t i = 0; i < count; ++i) {
     lanes_.emplace_back(ctx_.pool);
   }
@@ -329,7 +454,7 @@ arrow::Status UnionDistinct::SeedLanes() {
   return arrow::Status::OK();
 }
 
-arrow::Status UnionDistinct::Route(Piece& piece) {
+arrow::Status DistinctSet::Route(Piece& piece) {
   ARROW_ASSIGN_OR_RAISE(const auto keys, NormalizedKeys(*piece.rows, ctx_.pool));
   ARROW_ASSIGN_OR_RAISE(piece.hashes, Hashes(keys, ctx_.pool));
   const auto hashes =
@@ -349,7 +474,7 @@ arrow::Status UnionDistinct::Route(Piece& piece) {
   return arrow::Status::OK();
 }
 
-arrow::Status UnionDistinct::Insert(std::size_t lane) {
+arrow::Status DistinctSet::ProcessLane(std::size_t lane) {
   const auto base = output_.size();
   auto& index = lanes_[lane];
   for (std::size_t j = 0; j < pending_.size(); ++j) {
@@ -377,18 +502,22 @@ arrow::Status UnionDistinct::Insert(std::size_t lane) {
         }
         return true;
       };
-      ARROW_ASSIGN_OR_RAISE(
-          const bool first,
-          index.Insert({.hash = hashes[row], .batch = batch_id, .row = row}, equal));
-      if (first) {
-        order[i] |= kFirst;
+      if (kind_ == Kind::kIntersect && input_ != 0) {
+        index.Mark(hashes[row], input_, equal);
+      } else {
+        ARROW_ASSIGN_OR_RAISE(
+            const bool first,
+            index.Insert({.hash = hashes[row], .batch = batch_id, .row = row}, equal));
+        if (first) {
+          order[i] |= kFirst;
+        }
       }
     }
   }
   return arrow::Status::OK();
 }
 
-arrow::Status UnionDistinct::Compact(Piece& piece) const {
+arrow::Status DistinctSet::Compact(Piece& piece) const {
   arrow::UInt32Builder selected(ctx_.pool);
   ARROW_RETURN_NOT_OK(selected.Reserve(piece.rows->num_rows()));
   auto* flags = piece.ranks->mutable_data_as<std::uint32_t>();

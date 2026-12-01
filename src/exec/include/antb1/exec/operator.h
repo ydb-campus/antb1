@@ -60,6 +60,9 @@ struct ExecContext {
   // Set when a join build retains an optional composite filter. A null pointer skips the filter.
   // A caller can use the same retry flag for the filter and probe lookahead.
   std::atomic<bool>* composite_filter_used = nullptr;
+  // Set when a set operation uses partition windows. Without a retry boundary, use its
+  // streaming implementation for a bounded query.
+  std::atomic<bool>* partitioned_set_used = nullptr;
 };
 
 // A guarded join order exceeded its intermediate build size. Retry the original logical plan.
