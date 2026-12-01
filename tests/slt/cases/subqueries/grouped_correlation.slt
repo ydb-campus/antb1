@@ -154,9 +154,7 @@ SMALLINT	BIGINT
 5	0
 6	0
 
-# The binder handles nested grouped scalars, but decorrelating the grouped inner
-# stages still requires the correlated grouped-block rules.
-pending SQ13
+# Rewrite each grouped stage before binding the scalar over its completed groups.
 query II nosort
 SELECT c.ct_id, (SELECT COUNT(*) FROM riders r WHERE r.rd_city = c.ct_id
   GROUP BY r.rd_city HAVING (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = r.rd_city) > 0) AS n
@@ -170,7 +168,6 @@ SMALLINT	BIGINT
 5	NULL
 6	NULL
 
-pending SQ13
 query II nosort
 SELECT c.ct_id, (SELECT COUNT(*) FROM riders r WHERE r.rd_city = c.ct_id GROUP BY r.rd_city
   HAVING (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = r.rd_city GROUP BY d.dv_city
@@ -184,6 +181,64 @@ SMALLINT	BIGINT
 4	NULL
 5	NULL
 6	NULL
+
+# Rollup supplies a NULL binding. NULL-equal joins preserve it at both nested levels.
+query II nosort
+SELECT z.zn_city, (SELECT COUNT(*) FROM riders r WHERE r.rd_city IS NOT DISTINCT FROM z.zn_city
+  GROUP BY r.rd_city HAVING (SELECT COUNT(*) FROM drivers d WHERE d.dv_city IS NOT DISTINCT FROM r.rd_city) > 0)
+FROM zones z GROUP BY ROLLUP(z.zn_city) ORDER BY GROUPING(z.zn_city), z.zn_city
+----
+SMALLINT	BIGINT
+1	77
+2	77
+3	78
+4	NULL
+5	NULL
+9	NULL
+NULL	8
+NULL	8
+
+# A missing nested group still has the static COUNT's zero, while a missing middle group
+# gives NULL for the grouped scalar.
+query II nosort
+SELECT c.ct_id, (SELECT COUNT(*) FROM riders r WHERE r.rd_city = c.ct_id
+  GROUP BY r.rd_city HAVING (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = r.rd_city AND d.dv_row < 0) = 0)
+FROM cities c GROUP BY c.ct_id ORDER BY 1
+----
+SMALLINT	BIGINT
+1	77
+2	77
+3	78
+4	NULL
+5	NULL
+6	NULL
+
+# More than one surviving middle group still violates the outer scalar's cardinality.
+statement error More than one row returned by a subquery used as an expression
+SELECT (SELECT COUNT(*) FROM riders r WHERE r.rd_city = c.ct_id GROUP BY r.rd_city, r.rd_row
+  HAVING (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = r.rd_city) > 0)
+FROM cities c WHERE c.ct_id = 1 GROUP BY c.ct_id
+
+# The build may visit rider groups outside the city binding. A nested scalar's
+# cardinality check requires an exact domain, which this shape still lacks.
+pending SQ13
+query II nosort
+SELECT c.ct_id, (SELECT COUNT(*) FROM riders r WHERE r.rd_city = c.ct_id
+  GROUP BY r.rd_city HAVING (SELECT d.dv_row FROM drivers d WHERE d.dv_city = r.rd_city) > 0)
+FROM cities c WHERE c.ct_id = 6 GROUP BY c.ct_id ORDER BY 1
+----
+SMALLINT	BIGINT
+6	NULL
+
+# A keyless nested scalar would compare drivers with rider groups the city does not bind.
+pending SQ13
+query II nosort
+SELECT c.ct_id, (SELECT COUNT(*) FROM riders r WHERE r.rd_city = c.ct_id
+  GROUP BY r.rd_city HAVING (SELECT COUNT(*) FROM drivers d WHERE d.dv_city < r.rd_city) = 0)
+FROM cities c WHERE c.ct_id = 1 GROUP BY c.ct_id ORDER BY 1
+----
+SMALLINT	BIGINT
+1	77
 
 # A previous select alias can name the grouped value in DuckDB.
 query II nosort

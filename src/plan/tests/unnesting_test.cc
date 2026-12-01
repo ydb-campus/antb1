@@ -885,6 +885,40 @@ TEST(UnnestingTest, ScalarDomainRequiresARepeatableSourceAndAScalarConsumer) {
   EXPECT_NE(fast.text.find("keys=[\"t.i16\" = \"u.i16\"]"), std::string::npos) << fast.text;
 }
 
+TEST(UnnestingTest, NestedGroupedScalarsRejectPotentiallyFailingBuilds) {
+  constexpr std::string_view kSql =
+      "SELECT (SELECT COUNT(*) FROM u WHERE u.i16 = t.i16 GROUP BY u.i16 "
+      "HAVING (SELECT {} FROM ok WHERE ok.i16 = u.i16) > 0) FROM t GROUP BY t.i16";
+  const auto unchanged = [](const LogicalNodePtr& root) { return root; };
+  for (const std::string_view item : {"ok.i16", "MAX(CAST(ok.i16 + 40000 AS SMALLINT))"}) {
+    const auto refusal = RefusalOf(std::format(kSql, item), unchanged);
+    EXPECT_NE(refusal.find("potentially failing or order-sensitive nested evaluation"),
+              std::string::npos)
+        << item << ": " << refusal;
+  }
+}
+
+TEST(UnnestingTest, NestedGroupedScalarsSkipTheBuildForAKnownEmptyProbe) {
+  Catalog catalog = MakeCatalog();
+  ASSERT_TRUE(
+      catalog.Register("empty", std::make_shared<testing::FakeTable>(testing::AllTypesSchema(), 0))
+          .ok());
+  constexpr std::string_view kSql =
+      "SELECT (SELECT COUNT(*) FROM u WHERE u.i16 = e.i16 GROUP BY u.i16 "
+      "HAVING (SELECT COUNT(*) FROM ok WHERE ok.i16 = u.i16) > 0) FROM empty e";
+  for (const auto& [grouping, empty] :
+       {std::pair{"", true}, std::pair{" GROUP BY e.i16", true},
+        std::pair{" GROUP BY GROUPING SETS ((e.i16), (e.i16, e.i32))", true},
+        std::pair{" GROUP BY ROLLUP(e.i16)", false}}) {
+    const auto bound = BindSql(std::format("{}{}", kSql, grouping), catalog);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto unnested = Unnest(bound->root, kBuildSideRatio);
+    ASSERT_TRUE(unnested.ok()) << unnested.status();
+    const auto text = TreeText(*unnested);
+    EXPECT_EQ(text.find("Limit 0") != std::string::npos, empty) << text;
+  }
+}
+
 TEST(UnnestingTest, StackedDomainAggregatesCloneTheOuterScanOncePerDomain) {
   for (const std::string_view anchor : {"u.i16 = t.i16 AND ", ""}) {
     std::string sql = "SELECT i16";
