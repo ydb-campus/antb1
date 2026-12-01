@@ -8090,8 +8090,12 @@ arrow::Result<std::optional<Scope::OuterLookup>> Binder::OuterAggregateOwner(
 
 bool Binder::HasLocalAggregate(const sql::Expr& expr, Clause clause) const {
   if (const auto* call = std::get_if<sql::AggregateCall>(&expr)) {
-    const auto owner = OutputAggregateOwner(*call, clause);
-    return !owner.ok() || !owner->has_value() || !CanForwardAggregate(**owner);
+    const auto result = OutputAggregateOwner(*call, clause);
+    if (!result.ok()) {
+      return true;
+    }
+    const auto& owner = *result;
+    return !owner.has_value() || !CanForwardAggregate(*owner);
   }
   return std::ranges::any_of(sql::ChildExpressions(expr), [&](const sql::Expr* child) {
     return HasLocalAggregate(*child, clause);
