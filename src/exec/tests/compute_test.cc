@@ -36,6 +36,7 @@ using plan::LogicalType;
 using testing::Bools;
 using testing::Decimals;
 using testing::Int16s;
+using testing::Int32s;
 using testing::Int64s;
 using testing::UnscaledText;
 
@@ -580,6 +581,25 @@ TEST_F(ComputeTest, ComputesOnlyTheSelectedRows) {
   ASSERT_TRUE(table.ok()) << table.status().ToString();
   ASSERT_EQ((*table)->num_rows(), 2);
   EXPECT_EQ((*table)->column(1)->chunk(0)->ToString(), "[\n  2,\n  4\n]");
+}
+
+TEST_F(ComputeTest, CompactsOnlyTheLiveInputColumns) {
+  const auto schema =
+      arrow::schema({arrow::field("unused", arrow::binary()), arrow::field("v", arrow::int16())});
+  const Batch batch{.data = arrow::RecordBatch::Make(
+                        schema, 3, {testing::Strings({"a", "b", "c"}), Int16s({1, 32767, 3})}),
+                    .selection = Bools({true, false, true})};
+  ComputeOperator op(std::make_unique<testing::ScriptedSource>(schema, std::vector<Batch>{batch}),
+                     {Arith(ArithOp::kAdd, ColumnAt(1, LogicalType::kSmallInt),
+                            ConstantOf(1, LogicalType::kInteger), LogicalType::kSmallInt)},
+                     {1});
+  ExecContext ctx;
+  const auto table = Drain(op, ctx);
+  ASSERT_TRUE(table.ok()) << table.status();
+  ASSERT_EQ((*table)->num_rows(), 2);
+  EXPECT_EQ((*table)->column(0)->null_count(), 2);
+  EXPECT_TRUE((*table)->column(1)->chunk(0)->Equals(*Int16s({1, 3})));
+  EXPECT_TRUE((*table)->column(2)->chunk(0)->Equals(*Int16s({2, 4})));
 }
 
 // Two columns compare in their common type: a BIGINT with a DOUBLE in DOUBLE (a value beyond 2^53
@@ -1750,6 +1770,51 @@ arrow::Result<arrow::ArrayVector> Appended(const std::vector<plan::ExprPtr>& exp
     appended.push_back(out.data->column(i));
   }
   return appended;
+}
+
+TEST_F(ComputeTest, CaseBucketsPreserveBoundariesNullsAndOutputOrder) {
+  using Kind = plan::Predicate::Kind;
+  using Op = plan::CompareOp;
+  const auto left = ColumnAt(0, LogicalType::kBigInt);
+  const auto right = ColumnAt(1, LogicalType::kBigInt);
+  const auto difference = Arith(ArithOp::kSubtract, left, right, LogicalType::kBigInt);
+  const auto test = [&](Op op, int64_t bound) {
+    return Condition(Kind::kCompare, op, bound, difference);
+  };
+  const auto indicator = [](plan::ExprPtr condition) {
+    return std::make_shared<const plan::Expr>(
+        plan::Expr{.node = plan::CaseExpr{.whens = {std::move(condition)},
+                                          .thens = {ConstantOf(1, LogicalType::kInteger)},
+                                          .otherwise = ConstantOf(0, LogicalType::kInteger)},
+                   .type = LogicalType::kInteger,
+                   .name = "indicator"});
+  };
+  // Deliberately unordered, with a gap at zero and both inclusive and exclusive bounds.
+  const auto high = indicator(test(Op::kGt, 3));
+  const auto low = indicator(test(Op::kLt, 0));
+  const auto middle = indicator(Bool(plan::BoolOp::kAnd, {test(Op::kGe, 1), test(Op::kLe, 3)}));
+  const arrow::ArrayVector rows = {Int64s({4, 5, 6, 8, 9, std::nullopt, 9}),
+                                   Int64s({5, 5, 5, 5, 5, 5, std::nullopt})};
+  const auto result = Appended({high, low, middle}, rows);
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_TRUE((*result)[0]->Equals(*Int32s({0, 0, 0, 0, 1, 0, 0})));
+  EXPECT_TRUE((*result)[1]->Equals(*Int32s({1, 0, 0, 0, 0, 0, 0})));
+  EXPECT_TRUE((*result)[2]->Equals(*Int32s({0, 0, 1, 1, 0, 0, 0})));
+
+  // Overlapping intervals can both be true and must retain independent CASE evaluation.
+  const auto overlap = Appended({high, indicator(test(Op::kGe, 3))}, rows);
+  ASSERT_TRUE(overlap.ok()) << overlap.status();
+  EXPECT_TRUE((*overlap)[0]->Equals(*Int32s({0, 0, 0, 0, 1, 0, 0})));
+  EXPECT_TRUE((*overlap)[1]->Equals(*Int32s({0, 0, 0, 1, 1, 0, 0})));
+
+  const auto overflow =
+      Appended({high, low}, {Int64s({std::numeric_limits<int64_t>::min()}), Int64s({1})});
+  EXPECT_TRUE(overflow.status().IsExecutionError()) << overflow.status();
+
+  const auto empty = Appended({high, low}, {Int64s({}), Int64s({})});
+  ASSERT_TRUE(empty.ok()) << empty.status();
+  EXPECT_TRUE((*empty)[0]->Equals(*Int32s({})));
+  EXPECT_TRUE((*empty)[1]->Equals(*Int32s({})));
 }
 
 // The shape a SUM-heavy grouped query computes: one expression is a whole subtree of the next, so

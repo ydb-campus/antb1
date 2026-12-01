@@ -25,7 +25,9 @@ arrow::Result<std::shared_ptr<arrow::Array>> EvaluateExpr(const plan::Expr& expr
 // then the expressions' types; batches without a selection.
 class ComputeOperator final : public Operator {
  public:
-  ComputeOperator(std::unique_ptr<Operator> input, std::vector<plan::ExprPtr> exprs);
+  // When supplied, live_input contains every input column read here or by the consumer.
+  ComputeOperator(std::unique_ptr<Operator> input, std::vector<plan::ExprPtr> exprs,
+                  std::vector<int> live_input = {});
 
   [[nodiscard]] const std::shared_ptr<arrow::Schema>& output_schema() const override {
     return schema_;
@@ -38,6 +40,7 @@ class ComputeOperator final : public Operator {
  private:
   std::unique_ptr<Operator> input_;
   std::vector<plan::ExprPtr> exprs_;
+  std::vector<int> live_input_;
   std::shared_ptr<arrow::Schema> schema_;
   arrow::MemoryPool* pool_ = arrow::default_memory_pool();
 };

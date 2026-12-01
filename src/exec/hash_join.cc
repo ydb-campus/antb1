@@ -1946,7 +1946,7 @@ arrow::Result<arrow::ArrayVector> HashJoinOperator::TakeProbe(std::span<const st
   return taken.record_batch()->columns();
 }
 
-// A window most of whose rows found nothing: its matched rows alone, gathered and output densely.
+// A window with enough misses to justify copying the probe: emit the matched rows densely.
 // The window path leaves the probe where it is and gathers the build for every row of the window,
 // which is the cheaper pair when most rows match -- it copies no probe column at all. When most
 // rows do not, it is the build of rows nobody keeps: across the 22 TPC-H-derived queries at SF 100,
@@ -2114,17 +2114,37 @@ arrow::Result<std::optional<Batch>> HashJoinOperator::NextWindow() {
     return GroupedWindow(*grouped_lookup_, begin, matches, matched);
   }
   const std::span<const JoinRowRef> table_rows = table_->rows();
-  if (matched < rows) {
+  // Keep the probe's buffers when almost every row matches. In a chain of lookup joins, a few
+  // misses would otherwise cause each join to copy every probe column into a new dense batch.
+  constexpr int64_t kDenseWindowDivisor = 8;
+  if (matched < rows &&
+      (!keep_dense_probe_ || !residual_.empty() || rows - matched > rows / kDenseWindowDivisor)) {
     return CompactWindow(begin, matches, matched, table_rows);
   }
-  // Every row of the window matched, so the probe stays where it is -- its buffers, at an offset --
-  // nothing is masked off, and no row needs a NULL build side.
   ARROW_RETURN_NOT_OK(Fit(build_rows_, static_cast<std::size_t>(rows), memory_));
+  const std::shared_ptr<arrow::RecordBatch> probe = batch_.data->Slice(begin, rows);
+  if (matched < rows) {
+    ARROW_ASSIGN_OR_RAISE(auto mask, arrow::AllocateEmptyBitmap(rows, ctx_.pool));
+    for (std::size_t i = 0; i < matches.size(); ++i) {
+      const auto& match = matches[i];
+      build_rows_[i] = JoinRowRef{.chunk = kNoChunk, .row = 0};
+      if (match.end > match.begin) {
+        build_rows_[i] = table_rows[match.begin];
+        arrow::bit_util::SetBit(mask->mutable_data(), Narrow<int64_t>(i));
+      }
+    }
+    ARROW_ASSIGN_OR_RAISE(const arrow::ArrayVector build, GatherBuild<true>(rows));
+    if (profile() != nullptr) {
+      profile()->Add("masked_window_rows", MetricUnit::kCount, rows);
+    }
+    return Batch{.data = Assemble(probe->columns(), build, rows),
+                 .selection = std::make_shared<arrow::BooleanArray>(rows, std::move(mask))};
+  }
+  // Every row matched. No selection or NULL build slots are needed.
   for (std::size_t i = 0; i < matches.size(); ++i) {
     build_rows_[i] = table_rows[matches[i].begin];
   }
   ARROW_ASSIGN_OR_RAISE(const arrow::ArrayVector build, GatherBuild<false>(rows));
-  const std::shared_ptr<arrow::RecordBatch> probe = batch_.data->Slice(begin, rows);
   return ApplyResiduals(Batch{.data = Assemble(probe->columns(), build, rows), .selection = {}});
 }
 

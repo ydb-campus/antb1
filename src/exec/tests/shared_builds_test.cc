@@ -1143,6 +1143,106 @@ TEST_F(SharedBuildsTest, SharesFinalPeriodSumsAndRetriesDuplicateLookups) {
   }
 }
 
+TEST_F(SharedBuildsTest, EncodesComputedLookupLabelsBeforeGroupingAndDecodesBeforeTopN) {
+  const auto fact_schema =
+      arrow::schema({arrow::field("k", arrow::int64()), arrow::field("v", arrow::int64())});
+  const auto rows = arrow::RecordBatch::Make(
+      fact_schema, 5, {testing::Int64s({1, 2, 3, 4, 99}), testing::Int64s({10, 20, 30, 40, 50})});
+  const auto facts = std::make_shared<MemoryTable>(
+      fact_schema, arrow::RecordBatchVector{rows->Slice(0, 3), rows->Slice(3)}, true);
+  const auto lookup_schema =
+      arrow::schema({arrow::field("k", arrow::int64()), arrow::field("label", arrow::binary())});
+  const auto lookup =
+      std::make_shared<MemoryTable>(lookup_schema,
+                                    arrow::RecordBatchVector{arrow::RecordBatch::Make(
+                                        lookup_schema, 5,
+                                        {testing::Int64s({1, 2, 2, 3, 4}),
+                                         testing::Strings({"z", "a", "a", "Z", std::nullopt})})},
+                                    true);
+  plan::Catalog catalog;
+  ASSERT_TRUE(catalog.Register("facts", facts).ok());
+  ASSERT_TRUE(catalog.Register("labels", lookup).ok());
+  const auto run = [&](std::string_view argument, int64_t fact_rows,
+                       ProfileNode& profile) -> arrow::Result<std::shared_ptr<arrow::Table>> {
+    facts->set_claimed_rows(fact_rows);
+    const auto parsed =
+        sql::Parse(std::format("SELECT d.name,SUM(f.v+1),SUM({}) FROM facts f "
+                               "JOIN (SELECT k,upper(label) AS name FROM labels) d ON f.k=d.k "
+                               "GROUP BY d.name ORDER BY d.name NULLS FIRST LIMIT 2",
+                               argument));
+    if (!parsed) {
+      return arrow::Status::Invalid("failed to parse test query");
+    }
+    ARROW_ASSIGN_OR_RAISE(const auto bound, plan::Bind(*parsed, catalog, plan::BindOptions{}));
+    ARROW_ASSIGN_OR_RAISE(auto op, BuildPhysicalPlan(bound, &profile));
+    return Drain(*op, ExecContext{});
+  };
+  ProfileNode encoded_profile;
+  const auto encoded = run("f.v-1", 10'000, encoded_profile);
+  ASSERT_TRUE(encoded.ok()) << encoded.status();
+  EXPECT_EQ(MetricSum(encoded_profile, "group_key_dictionary_values"), 2);
+  ProfileNode plain_profile;
+  const auto plain = run("f.v-1", 5, plain_profile);
+  ASSERT_TRUE(plain.ok()) << plain.status();
+  EXPECT_EQ(MetricSum(plain_profile, "group_key_dictionary_values"), 0);
+  EXPECT_TRUE((*encoded)->Equals(**plain));
+  ASSERT_EQ((*encoded)->num_rows(), 2);
+
+  ProfileNode read_profile;
+  const auto reads_label = run("strlen(d.name)", 10'000, read_profile);
+  ASSERT_TRUE(reads_label.ok()) << reads_label.status();
+  EXPECT_EQ(MetricSum(read_profile, "group_key_dictionary_values"), 0);
+}
+
+TEST_F(SharedBuildsTest, EncodesIndependentGroupLabelsAcrossAJoinChain) {
+  const auto fact_schema =
+      arrow::schema({arrow::field("a", arrow::int64()), arrow::field("b", arrow::int64()),
+                     arrow::field("v", arrow::int64())});
+  const auto facts = std::make_shared<MemoryTable>(
+      fact_schema,
+      arrow::RecordBatchVector{arrow::RecordBatch::Make(
+          fact_schema, 5,
+          {testing::Int64s({1, 2, 3, 3, 4}), testing::Int64s({1, 2, 3, 2, 1}),
+           testing::Int64s({4, 5, 6, 8, 9})})},
+      true);
+  const auto labels_schema =
+      arrow::schema({arrow::field("k", arrow::int64()), arrow::field("label", arrow::binary())});
+  const auto table = [&](const std::string& value) {
+    return std::make_shared<MemoryTable>(
+        labels_schema,
+        arrow::RecordBatchVector{arrow::RecordBatch::Make(
+            labels_schema, 3,
+            {testing::Int64s({1, 2, 3}), testing::Strings({value, value, std::nullopt})})},
+        true);
+  };
+  plan::Catalog catalog;
+  ASSERT_TRUE(catalog.Register("facts", facts).ok());
+  ASSERT_TRUE(catalog.Register("label_a", table("a")).ok());
+  ASSERT_TRUE(catalog.Register("label_b", table("b")).ok());
+  const auto parsed = sql::Parse(
+      "SELECT la.label,lb.label,SUM(f.v+1) FROM facts f "
+      "JOIN label_a la ON f.a=la.k JOIN label_b lb ON f.b=lb.k "
+      "GROUP BY la.label,lb.label ORDER BY la.label,lb.label");
+  ASSERT_TRUE(parsed.has_value());
+  const auto run = [&](int64_t count,
+                       ProfileNode& profile) -> arrow::Result<std::shared_ptr<arrow::Table>> {
+    facts->set_claimed_rows(count);
+    ARROW_ASSIGN_OR_RAISE(const auto bound, plan::Bind(*parsed, catalog, plan::BindOptions{}));
+    ARROW_ASSIGN_OR_RAISE(auto op, BuildPhysicalPlan(bound, &profile));
+    return Drain(*op, ExecContext{});
+  };
+  ProfileNode encoded_profile;
+  const auto encoded = run(10'000, encoded_profile);
+  ASSERT_TRUE(encoded.ok()) << encoded.status();
+  EXPECT_EQ(MetricSum(encoded_profile, "group_key_dictionaries"), 2);
+  ProfileNode plain_profile;
+  const auto plain = run(5, plain_profile);
+  ASSERT_TRUE(plain.ok()) << plain.status();
+  EXPECT_EQ(MetricSum(plain_profile, "group_key_dictionaries"), 0);
+  EXPECT_TRUE((*encoded)->Equals(**plain));
+  EXPECT_EQ((*encoded)->num_rows(), 3);
+}
+
 TEST_F(SharedBuildsTest, EncodesLookupStringsAcrossPartsAndRestoresGroupedValues) {
   const auto facts_schema =
       arrow::schema({arrow::field("day", arrow::int64()), arrow::field("account", arrow::int64()),
