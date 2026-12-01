@@ -1039,6 +1039,23 @@ arrow::Status JoinTable::BuildHashed(const Segments& segments,
       ForEach(OneAtATime(budget_, parallel_bytes) ? nullptr : executor, kJoinPartitions,
               [&](std::size_t p) { return BuildDirectory(p, segments[p], first[p], repeats[p]); }));
   unique_ = std::ranges::none_of(repeats, std::identity{});
+  // Keep the filter small enough to amortize a cache lookup against the hash directory.
+  constexpr std::uint64_t kMaxCompositeFilterRows = 1'048'576;
+  if (spec_->keys().size() == 2 && rows <= kMaxCompositeFilterRows &&
+      (budget_ == nullptr || !budget_->under_pressure()) &&
+      std::ranges::all_of(spec_->keys(),
+                          [](const auto& key) { return plan::IsInteger(key.type); })) {
+    auto maybe_filter = NoBadAlloc("a composite join filter",
+                                   [&] { return KeyFilter::Make(Narrow<int64_t>(rows), budget_); });
+    if (maybe_filter.ok() && *maybe_filter != nullptr) {
+      for (const Directory& directory : directories_) {
+        for (const KeySlot& slot : directory.slots) {
+          (*maybe_filter)->Add(slot.hash);
+        }
+      }
+      composite_filter_ = std::move(*maybe_filter);
+    }
+  }
   return arrow::Status::OK();
 }
 
@@ -1289,8 +1306,20 @@ arrow::Status JoinTable::DoFind(std::span<const std::shared_ptr<arrow::Array>> k
   MemoryReservation scratch;  // a probe's own: counted, not charged
   ARROW_ASSIGN_OR_RAISE(const RowHashes hashed, HashRows(keys, mask, kept, pool, scratch));
   const std::vector<KeyView> views = ViewsOf(keys);
-  const auto probe = [&]<bool kValidity> {
+  // Sample existing hashes to avoid filtering batches where most probes might match.
+  constexpr std::size_t kSampleSize = 32;
+  const bool use_filter =
+      composite_filter_ != nullptr && hashed.hashes.size() >= 4 * kSampleSize &&
+      std::ranges::count_if(std::span(hashed.hashes).first(kSampleSize), [&](std::uint64_t hash) {
+        return !composite_filter_->MayContain(hash);
+      }) > static_cast<std::ptrdiff_t>(kSampleSize / 2);
+  const auto probe = [&]<bool kValidity, bool kFiltered> {
     ForEachRowHash(mask, hashed, [&](int64_t row, std::uint64_t hash) {
+      if constexpr (kFiltered) {
+        if (!composite_filter_->MayContain(hash)) {
+          return;
+        }
+      }
       const Directory& directory = directories_[hash % kJoinPartitions];
       if (directory.slots.empty()) {
         return;
@@ -1306,10 +1335,17 @@ arrow::Status JoinTable::DoFind(std::span<const std::shared_ptr<arrow::Array>> k
       }
     });
   };
-  if (null_equal_nulls_) {
-    probe.operator()<true>();
+  const auto with_validity = [&]<bool kFiltered> {
+    if (null_equal_nulls_) {
+      probe.operator()<true, kFiltered>();
+    } else {
+      probe.operator()<false, kFiltered>();
+    }
+  };
+  if (use_filter) {
+    with_validity.operator()<true>();
   } else {
-    probe.operator()<false>();
+    with_validity.operator()<false>();
   }
   return arrow::Status::OK();
 }

@@ -10,13 +10,16 @@
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
 #include <arrow/api.h>
+#include <arrow/io/file.h>
 #include <gtest/gtest.h>
+#include <parquet/arrow/writer.h>
 #include <parquet/column_reader.h>
 #include <parquet/file_reader.h>
 #include <parquet/metadata.h>
@@ -91,6 +94,49 @@ TEST(Session, AntiJoinFromLeftJoinKeepsOnlyUnmatchedRows) {
   const auto count = Count(*session, sql);
   ASSERT_TRUE(count.ok()) << count.status();
   EXPECT_EQ(*count, 9);
+}
+
+TEST(Session, NullRejectedLeftJoinPreservesDuplicateMatches) {
+  auto session = NewSession();
+  ASSERT_NE(session, nullptr);
+  const auto write = [&](const std::string& name, const std::vector<std::optional<int32_t>>& keys,
+                         const std::vector<std::optional<int32_t>>& tags) {
+    const auto path =
+        (std::filesystem::path(::testing::TempDir()) / ("antb1_null_rejected_" + name + ".parquet"))
+            .string();
+    arrow::ArrayVector arrays;
+    for (const auto* values : {&keys, &tags}) {
+      arrow::Int32Builder builder;
+      for (const auto value : *values) {
+        ASSERT_TRUE((value ? builder.Append(*value) : builder.AppendNull()).ok());
+      }
+      const auto array = builder.Finish();
+      ASSERT_TRUE(array.ok()) << array.status();
+      arrays.push_back(*array);
+    }
+    const auto table = arrow::Table::Make(
+        arrow::schema({arrow::field("k", arrow::int32()), arrow::field("tag", arrow::int32())}),
+        arrays);
+    const auto file = arrow::io::FileOutputStream::Open(path);
+    ASSERT_TRUE(file.ok()) << file.status();
+    ASSERT_TRUE(parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), *file, 8).ok());
+    ASSERT_TRUE((*file)->Close().ok());
+    ASSERT_TRUE(session->RegisterParquet(name, {path}).ok());
+  };
+  write("items", {1, 2, 9, std::nullopt, 3}, {0, 0, 0, 0, 0});
+  write("details", {1, 1, 2, 3, 4}, {2, 2, std::nullopt, 8, 7});
+  write("labels", {0, 0, 0}, {2, 2, std::nullopt});
+  const std::string query =
+      "SELECT COUNT(*) FROM items a LEFT JOIN details b ON a.k=b.k JOIN labels c ON b.tag ";
+  const auto plan = session->Explain(query + "= c.tag");
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  EXPECT_FALSE(plan->contains("Join LEFT")) << *plan;
+  const auto ordinary = Count(*session, query + "= c.tag");
+  ASSERT_TRUE(ordinary.ok()) << ordinary.status();
+  EXPECT_EQ(*ordinary, 4);
+  const auto null_equal = Count(*session, query + "IS NOT DISTINCT FROM c.tag");
+  ASSERT_TRUE(null_equal.ok()) << null_equal.status();
+  EXPECT_EQ(*null_equal, 7);
 }
 
 TEST(Session, KeylessCountOverEmptyTableFitsTheMemoryBudget) {

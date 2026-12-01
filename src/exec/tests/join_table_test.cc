@@ -667,6 +667,29 @@ TEST_F(JoinTableTest, KeysOfEveryTypeAndSeveralColumns) {
 // NULL. A semi or anti join with alike candidates relies on it (ADR 0022's E2c): one pair stands
 // for the others. Over the direct layout (dense integers), the hashed one (sparse integers) and
 // every key type, several columns too.
+TEST_F(JoinTableTest, CompositeFilterKeepsDuplicateMatchesAndRespectsSelection) {
+  BuildData data({LogicalType::kInteger, LogicalType::kInteger});
+  data.Add(0, {Int32s({1, 1, 2, std::nullopt}), Int32s({2, 2, 1, 2})});
+  const auto table = BuildTable(data, nullptr);
+  ASSERT_TRUE(table.ok()) << table.status();
+  constexpr std::size_t kRows = 256;
+  std::vector<std::optional<int32_t>> first(kRows, 1);
+  std::vector<std::optional<int32_t>> second(kRows, 1);
+  std::vector<std::optional<bool>> selected(kRows, true);
+  second[100] = 2;  // A match after the sampled misses.
+  second[101] = 2;
+  selected[101] = false;
+  first[102] = std::nullopt;
+  second[102] = 2;
+  first[103] = 2;
+  Ids expected(kRows);
+  expected[100] = {0, 1};
+  expected[103] = {2};
+  EXPECT_EQ(
+      Matches(**table, {.keys = {Int32s(first), Int32s(second)}, .selection = Bools(selected)}),
+      expected);
+}
+
 TEST_F(JoinTableTest, TheRowsOfAKeyHoldItsProbeKeyBytes) {
   const auto pool = MakeThreadPool();
   const auto check = [&pool](const BuildData& data, const Probe& probe, JoinTable::Layout layout) {

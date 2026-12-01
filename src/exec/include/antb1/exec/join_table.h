@@ -465,6 +465,7 @@ class JoinTable {
   std::vector<std::uint32_t> offsets_;
   // Hashed: one directory per partition (the partition is the hash modulo kJoinPartitions).
   std::array<Directory, kJoinPartitions> directories_;
+  std::shared_ptr<const KeyFilter> composite_filter_;
   MemoryReservation memory_;  // widths_, chunks_, chunk_keys_, rows_ and offsets_
 };
 

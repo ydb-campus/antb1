@@ -462,9 +462,9 @@ TEST(OptimizerTest, ReassociationKeepsRootOutputOrder) {
 
 TEST(OptimizerTest, LeavesIneligibleInnerJoinsAboveLeftJoin) {
   for (const std::string_view sql : {
-           // The inner join must see the NULL-supplying side's columns.
+           // The inner join needs columns from both sides of the left join.
            "SELECT a.i32, b.i32 FROM t AS a LEFT JOIN t AS b ON a.i16 = b.i16, ok AS d "
-           "WHERE b.i16 = d.i16",
+           "WHERE a.i16 = d.i16 AND b.i16 = d.i16",
            // The outer join also evaluates a residual.
            "SELECT a.i32, b.i32 FROM t AS a LEFT JOIN t AS b ON a.i16 = b.i16 AND a.i32 > b.i32, "
            "ok AS d WHERE a.i16 = d.i16",
@@ -2380,6 +2380,41 @@ TEST(OptimizerTest, KeepsSharedDomainsAboveUncheckedProducerFiltersAndTheirJoins
             std::ranges::contains(placed->predicates, Predicate::Kind::kIn, &Predicate::kind));
       }
     }
+  }
+}
+
+TEST(OptimizerTest, ReordersLeftJoinWhenInnerJoinRejectsPaddedRows) {
+  const auto table = [](int64_t rows, int64_t max_key) {
+    auto result = std::make_shared<testing::FakeTable>(
+        arrow::schema({arrow::field("k", arrow::int32()), arrow::field("tag", arrow::int32())}),
+        rows);
+    result->WithStats(0, 1, {.min = 1, .max = max_key, .rows = rows});
+    return result;
+  };
+  Catalog catalog;
+  ASSERT_TRUE(catalog.Register("records", table(100'000, 100)).ok());
+  ASSERT_TRUE(catalog.Register("details", table(10'000, 100)).ok());
+  ASSERT_TRUE(catalog.Register("tags", table(2, 2)).ok());
+  for (const bool null_equal : {false, true}) {
+    const auto bound =
+        BindSql(std::format("SELECT a.k,b.tag,c.k FROM records a LEFT JOIN details b ON a.k=b.k "
+                            "JOIN tags c ON b.tag {} c.tag",
+                            null_equal ? "IS NOT DISTINCT FROM" : "="),
+                catalog);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto optimized = Optimize(*bound);
+    ASSERT_TRUE(optimized.ok()) << optimized.status();
+    const auto* join = Find<JoinNode>(optimized->root);
+    ASSERT_NE(join, nullptr);
+    const auto* build_join = std::get_if<JoinNode>(join->right.get());
+    if (null_equal) {
+      EXPECT_TRUE(Explain(*optimized).contains("Join LEFT"));
+    } else {
+      ASSERT_NE(build_join, nullptr) << Explain(*optimized);
+      EXPECT_EQ(build_join->kind, JoinKind::kInner);
+      EXPECT_FALSE(Explain(*optimized).contains("Join LEFT"));
+    }
+    EXPECT_EQ(PositionMismatch(*optimized), std::nullopt);
   }
 }
 
