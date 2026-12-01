@@ -47,6 +47,8 @@ struct SharedSubPlan {
   bool joined_input = false;
   // The result fits only if the producer's inner join builds unique keys.
   bool require_unique_join_build = false;
+  // A shared aggregate result with one or more row-preserving window stages above it.
+  bool window_result = false;
   // Empty for exact matches, otherwise one equality on each member's own output column.
   std::vector<Predicate> reader_predicates;
 };
@@ -117,7 +119,7 @@ class SharedConsumerFilters {
 //
 // A sub-plan that holds a Sort, a Limit, a Window, a RowCount or a dependent join is never a
 // member. Order and row limits are not properties a shared result can hand to two consumers without
-// deciding whose order wins; windows may depend on that order. A metadata row count is not worth
+// deciding whose order wins. A metadata row count is not worth
 // sharing, and a dependent join cannot reach here (plan::Optimize removes every one). Refusing is
 // always safe: it reports less.
 //
@@ -128,6 +130,7 @@ std::vector<SharedSubPlan> SharedSubPlans(const LogicalPlan& plan);
 
 // The physical planner's non-overlapping, worthwhile producers, including compound queries
 // and candidates inside their branches. It leaves the logical EXPLAIN's structural groups alone.
+// Identical peer-insensitive windows over reusable aggregate results can also share.
 // Ordered inner joins can share a scan between two differently filtered DOUBLE sums using
 // independent states. A Top-N over UNION ALL can share a selective join feeding exact
 // aggregates. The guarded deferred-dimension and verified Top-N alternatives also admit exact
@@ -138,7 +141,8 @@ std::vector<SharedSubPlan> MaterializableSubPlans(const LogicalPlan& plan,
 // Recompute exact shares, excluding the subtrees already used by physically accepted partitions.
 // An independent fallback has no such exclusions.
 std::vector<SharedSubPlan> MaterializableIndependentSubPlans(
-    const LogicalPlan& plan, std::span<const LogicalNodePtr> accepted_members = {});
+    const LogicalPlan& plan, std::span<const LogicalNodePtr> accepted_members = {},
+    bool share_windows = true);
 
 // The cap used for both the plan-time estimate and the bytes held at execution.
 inline constexpr int64_t kMaxSharedResultBytes = int64_t{256} * 1024 * 1024;

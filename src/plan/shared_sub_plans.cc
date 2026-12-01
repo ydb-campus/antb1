@@ -34,6 +34,8 @@ namespace {
 
 // Defined below, and used by Origins: a constant as its type and its text.
 std::string ConstantKey(const Constant& constant);
+class Origins;
+std::string WindowKey(const WindowCall& call, const Origins& origins, const LogicalNode& at);
 
 // A column's plan-wide ordinal: two columns get the same one exactly when they come from the same
 // place. This is the whole trick of the pass. A ColumnId is minted per reference, so two references
@@ -70,6 +72,7 @@ class Origins {
     const auto it = of_.find(static_cast<std::uint32_t>(id));
     return it == of_.end() ? kUnknown : it->second;
   }
+  [[nodiscard]] bool has_window() const { return has_window_; }
 
   // A column reference that `at` reads, as a key: its ordinal and its path, or its position when it
   // has no id (the executor's positional plans, which never reach here from the binder).
@@ -158,9 +161,10 @@ class Origins {
       Set(node.ids[i], std::format("{}#{}", node.table_name, node.fields[i]));
     }
   }
-  void Define(const WindowNode& node, const LogicalNode& /*at*/) {
+  void Define(const WindowNode& node, const LogicalNode& at) {
+    has_window_ = true;
     for (const WindowCall& call : node.calls) {
-      Set(call.id, std::format("window#{}", std::to_underlying(call.id)));
+      Set(call.id, WindowKey(call, *this, at));
     }
   }
   void Define(const ComputeNode& node, const LogicalNode& at);
@@ -257,7 +261,84 @@ class Origins {
   std::unordered_map<std::string, int> interned_;
   // Per node, the path of each column it outputs (Trace).
   std::unordered_map<const LogicalNode*, std::unordered_map<std::uint32_t, std::string>> paths_;
+  bool has_window_ = false;
 };
+
+std::string WindowKey(const WindowCall& call, const Origins& origins, const LogicalNode& at) {
+  std::string key = std::format(
+      "window({},{},{},{},{})", std::to_underlying(call.kind), std::to_underlying(call.aggregate),
+      call.frame ? static_cast<int>(*call.frame) : -1, call.frame_omitted, ToString(call.type));
+  for (const auto& arg : call.arguments) {
+    key += std::format("a{};", origins.Key(arg, at));
+  }
+  for (const auto& part : call.partition_by) {
+    key += std::format("p{};", origins.Key(part, at));
+  }
+  for (const auto& order : call.order_by) {
+    key += std::format("o{},{},{};", origins.Key(order.column, at), order.descending,
+                       order.nulls_first);
+  }
+  return key;
+}
+
+bool NarrowSummand(LogicalType type) {
+  return (IsInteger(type) && type != LogicalType::kHugeInt) ||
+         (type == LogicalType::kDecimal && type.width() <= LogicalType::kMaxNarrowDecimalWidth);
+}
+
+bool SumOfNarrowValues(const LogicalNode& node, ColumnId id) {
+  if (const auto* group = std::get_if<GroupAggregateNode>(&node)) {
+    const auto at = std::ranges::find(group->aggregates, id, &AggregateCall::id);
+    return at != group->aggregates.end() && at->kind == AggKind::kSum && at->arg &&
+           NarrowSummand(at->arg->type);
+  }
+  if (const auto* project = std::get_if<ProjectNode>(&node)) {
+    const auto at = std::ranges::find(project->ids, id);
+    if (at == project->ids.end()) {
+      return false;
+    }
+    const auto i = Narrow<std::size_t>(at - project->ids.begin());
+    return i < project->columns.size() &&
+           (i >= project->constants.size() || !project->constants[i]) &&
+           SumOfNarrowValues(*project->input, project->columns[i].id);
+  }
+  if (const auto* compute = std::get_if<ComputeNode>(&node)) {
+    return SumOfNarrowValues(*compute->input, id);
+  }
+  return false;
+}
+
+bool ShareableWindow(const WindowCall& call, const LogicalNode& input) {
+  if (call.kind == WindowCall::Kind::kRank) {
+    return call.frame_omitted && !call.frame;
+  }
+  // Whole partitions do not depend on peer order. Reject accumulations that could round
+  // or overflow in one traversal order only.
+  if (!call.frame_omitted || call.frame != WindowCall::Frame::kWholePartition ||
+      !call.order_by.empty()) {
+    return false;
+  }
+  switch (call.aggregate) {
+    case AggKind::kCountStar:
+    case AggKind::kCount:
+      return true;
+    case AggKind::kMin:
+    case AggKind::kMax:
+      return call.arguments.size() == 1 && call.arguments.front().type != LogicalType::kDouble;
+    case AggKind::kSum:
+    case AggKind::kAvg: {
+      if (call.arguments.size() != 1) {
+        return false;
+      }
+      const auto& arg = call.arguments.front();
+      // Disjoint grouped sums of narrow values still contribute each original value
+      // once, even though the intermediate SUM result is a wide type.
+      return NarrowSummand(arg.type) || SumOfNarrowValues(input, arg.id);
+    }
+    default:
+      return false;
+  }
+}
 
 // A constant as a key: **its type and its text**, never the text alone. ToString is a display
 // format, which renders 1 the same whatever integer type it has and says nothing about a DECIMAL's
@@ -445,6 +526,18 @@ std::optional<std::string> NodeKey(const LogicalNode& node, const Origins& origi
                             origins.Key(call.arg, node, partition != nullptr), ToString(call.type));
           }
           return key + ')';
+        } else if constexpr (std::is_same_v<T, WindowNode>) {
+          if (partition != nullptr || n.input == nullptr ||
+              !std::ranges::all_of(
+                  n.calls, [&](const auto& call) { return ShareableWindow(call, *n.input); })) {
+            return std::nullopt;
+          }
+          std::string key = "windows(";
+          for (const WindowCall& call : n.calls) {
+            key += WindowKey(call, origins, node);
+            key += '|';
+          }
+          return key + ')';
         } else if constexpr (std::is_same_v<T, JoinNode>) {
           std::string key = std::format("join({},", static_cast<int>(n.kind));
           if (partition != nullptr) {
@@ -494,7 +587,7 @@ std::optional<std::string> NodeKey(const LogicalNode& node, const Origins& origi
         } else if constexpr (std::is_same_v<T, SortNode> || std::is_same_v<T, LimitNode> ||
                              std::is_same_v<T, RowCountNode> ||
                              std::is_same_v<T, DependentJoinNode> ||
-                             std::is_same_v<T, GroupingSetsNode> || std::is_same_v<T, WindowNode>) {
+                             std::is_same_v<T, GroupingSetsNode>) {
           // Not shareable, so no sub-plan holding one is a candidate (shared_sub_plans.h).
           return std::nullopt;
         } else {
@@ -507,6 +600,25 @@ std::optional<std::string> NodeKey(const LogicalNode& node, const Origins& origi
 // The key of a whole sub-tree, memoised by node pointer: two references to one CTE are distinct
 // pointers, so the memo never conflates them.
 using KeyMemo = std::unordered_map<const LogicalNode*, std::optional<std::string>>;
+
+void ExcludeWindows(const LogicalNodePtr& node, KeyMemo& memo) {
+  if (node == nullptr) {
+    return;
+  }
+  if (std::holds_alternative<WindowNode>(*node)) {
+    memo.try_emplace(node.get(), std::nullopt);
+  }
+  for (const auto& input : InputsOf(*node)) {
+    ExcludeWindows(input, memo);
+  }
+}
+
+bool ContainsWindow(const LogicalNode& node) {
+  return std::holds_alternative<WindowNode>(node) ||
+         std::ranges::any_of(InputsOf(node), [](const auto& input) {
+           return input != nullptr && ContainsWindow(*input);
+         });
+}
 
 const std::optional<std::string>& SubtreeKey(const LogicalNodePtr& node, const Origins& origins,
                                              KeyMemo& memo, const Predicate* partition = nullptr) {
@@ -597,10 +709,10 @@ int64_t FixedBytes(LogicalType type) {
 struct AggregateSize {
   const GroupAggregateNode* grouped = nullptr;  // a global aggregate has one output row
   int64_t fixed_row_bytes = 0;
+  bool window = false;
 };
 
-// Only aggregate results qualify: scans, joins and set operations can produce more data than
-// they read. Look through row-preserving projects and computes, accounting for their output.
+// Only aggregate results qualify here. Account for row-preserving projects, computes and windows.
 std::optional<AggregateSize> SharedAggregateSize(const LogicalNodePtr& node) {
   if (const auto* project = std::get_if<ProjectNode>(node.get())) {
     auto size = SharedAggregateSize(project->input);
@@ -624,6 +736,16 @@ std::optional<AggregateSize> SharedAggregateSize(const LogicalNodePtr& node) {
       for (const ExprPtr& expr : compute->exprs) {
         size->fixed_row_bytes += FixedBytes(expr->type);
       }
+    }
+    return size;
+  }
+  if (const auto* window = std::get_if<WindowNode>(node.get())) {
+    auto size = SharedAggregateSize(window->input);
+    if (size.has_value()) {
+      for (const auto& call : window->calls) {
+        size->fixed_row_bytes += FixedBytes(call.type);
+      }
+      size->window = true;
     }
     return size;
   }
@@ -933,7 +1055,7 @@ LogicalNodePtr SharedConsumerFilters::Producer(const SharedSubPlan& group) const
   auto producer = GroupKeyProducer(group, readers, applied);
   producer = JoinKeyProducer(group, producer);
   const auto size = SharedAggregateSize(producer);
-  if (!size || size->grouped == nullptr) {
+  if (!size || size->grouped == nullptr || size->window) {
     return producer;
   }
 
@@ -1046,16 +1168,20 @@ LogicalNodePtr SharedConsumerFilters::GroupKeyProducer(
 
 namespace {
 
-bool WorthSharingResult(const SharedSubPlan& group, int& remaining, bool* require_unique_build) {
+bool WorthSharingResult(const SharedSubPlan& group, int& remaining, bool* require_unique_build,
+                        bool* window_result = nullptr) {
   if (group.members.size() < 2 || group.widest >= group.members.size() ||
       group.columns.size() != group.members.size()) {
     return false;
   }
   const LogicalNodePtr& widest = group.members[group.widest];
   const auto size = SharedAggregateSize(widest);
+  if (window_result != nullptr && size.has_value()) {
+    *window_result = size->window;
+  }
   return size.has_value() && InputRows(*widest).value_or(0) >= kMinSharedRows &&
          FitsSharedResult(*size, std::ssize(group.columns[group.widest]), remaining,
-                          require_unique_build);
+                          size->window ? nullptr : require_unique_build);
 }
 
 }  // namespace
@@ -1917,9 +2043,9 @@ class FilteredGroups {
 
 enum class SharingMode { kStructural, kIndependent, kSeparateStates, kDeferredDimension };
 
-std::vector<SharedSubPlan> FindSharedSubPlans(
-    const LogicalPlan& plan, SharingMode mode,
-    std::span<const LogicalNodePtr> accepted_members = {}) {
+std::vector<SharedSubPlan> FindSharedSubPlans(const LogicalPlan& plan, SharingMode mode,
+                                              std::span<const LogicalNodePtr> accepted_members = {},
+                                              bool share_windows = true) {
   if (plan.root == nullptr) {
     return {};
   }
@@ -1927,6 +2053,9 @@ std::vector<SharedSubPlan> FindSharedSubPlans(
   origins.Walk(plan.root);
   KeyMemo memo;
   const bool executable = mode != SharingMode::kStructural;
+  if (origins.has_window() && (!executable || !share_windows)) {
+    ExcludeWindows(plan.root, memo);
+  }
   const bool share_filtered_groups = mode == SharingMode::kDeferredDimension;
   const auto* fully_ordered =
       mode == SharingMode::kSeparateStates ? FullyOrderedJoin(plan) : nullptr;
@@ -2025,13 +2154,22 @@ std::vector<SharedSubPlan> FindSharedSubPlans(
         if (group.has_value()) {
           group->joined_input = !joined_inputs.empty() && WorthSharingJoin(*group, joined_inputs);
         }
-        if (group.has_value() &&
-            (!executable ||
-             WorthSharingResult(*group, remaining,
-                                mode == SharingMode::kSeparateStates
-                                    ? &group->require_unique_join_build
-                                    : nullptr) ||
-             WorthSharingCompound(*group->members[group->widest]) || group->joined_input)) {
+        const auto eligible = [&] {
+          if (!group || !executable) {
+            return group.has_value();
+          }
+          const bool fits = WorthSharingResult(
+              *group, remaining,
+              mode == SharingMode::kSeparateStates ? &group->require_unique_join_build : nullptr,
+              &group->window_result);
+          if (group->window_result) {
+            return fits;
+          }
+          const auto& widest = *group->members[group->widest];
+          return (!origins.has_window() || !ContainsWindow(widest)) &&
+                 (fits || WorthSharingCompound(widest) || group->joined_input);
+        };
+        if (eligible()) {
           if (executable) {
             for (const LogicalNodePtr& member : group->members) {
               Cover(member, covered);
@@ -2106,8 +2244,8 @@ std::vector<SharedSubPlan> MaterializableSubPlans(const LogicalPlan& plan,
 }
 
 std::vector<SharedSubPlan> MaterializableIndependentSubPlans(
-    const LogicalPlan& plan, std::span<const LogicalNodePtr> accepted_members) {
-  return FindSharedSubPlans(plan, SharingMode::kIndependent, accepted_members);
+    const LogicalPlan& plan, std::span<const LogicalNodePtr> accepted_members, bool share_windows) {
+  return FindSharedSubPlans(plan, SharingMode::kIndependent, accepted_members, share_windows);
 }
 
 }  // namespace antb1::plan

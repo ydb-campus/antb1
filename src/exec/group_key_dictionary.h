@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <utility>
 
@@ -22,11 +23,17 @@ struct GroupKeyDictionary {
 class EncodeLookupKey final : public Operator {
  public:
   EncodeLookupKey(std::unique_ptr<Operator> input, int column,
-                  std::shared_ptr<GroupKeyDictionary> dictionary)
-      : input_(std::move(input)), column_(column), dictionary_(std::move(dictionary)) {}
+                  std::shared_ptr<GroupKeyDictionary> dictionary, bool guarded = false)
+      : input_(std::move(input)),
+        column_(column),
+        dictionary_(std::move(dictionary)),
+        guarded_(guarded) {}
 
   arrow::Status Init() {
     const auto& schema = input_->output_schema();
+    if (guarded_ && schema->field(column_)->type()->id() != arrow::Type::BINARY) {
+      return arrow::Status::Invalid("lookup dictionary requires a binary column");
+    }
     ARROW_ASSIGN_OR_RAISE(
         schema_, schema->SetField(column_, schema->field(column_)->WithType(arrow::int32())));
     return arrow::Status::OK();
@@ -36,6 +43,7 @@ class EncodeLookupKey final : public Operator {
 
   arrow::Status Open(ExecContext& ctx) override {
     dictionary_->values.reset();
+    input_bytes_ = 0;
     ids_ = std::make_unique<Indices>(ctx.pool);
     return input_->Open(ctx);
   }
@@ -46,6 +54,16 @@ class EncodeLookupKey final : public Operator {
       ARROW_ASSIGN_OR_RAISE(const auto encoded, ids_->Finish());
       dictionary_->values = static_cast<const arrow::DictionaryArray&>(*encoded).dictionary();
       return batch;
+    }
+    if (guarded_) {
+      const auto& values = static_cast<const arrow::BinaryArray&>(*batch.data->column(column_));
+      // Bound the memo input even when metadata describes few rows of unusually wide strings.
+      // The session retries ordinary grouping after releasing the candidate.
+      constexpr int64_t kMaxDictionaryInputBytes = int64_t{64} * 1024 * 1024;
+      input_bytes_ += values.total_values_length();
+      if (input_bytes_ > kMaxDictionaryInputBytes) {
+        return arrow::Status::OutOfMemory("lookup dictionary input exceeds its byte limit");
+      }
     }
     ARROW_RETURN_NOT_OK(ids_->AppendArray(*batch.data->column(column_)));
     // Positions in the whole memo. FinishDelta would also build the new slice.
@@ -87,6 +105,8 @@ class EncodeLookupKey final : public Operator {
   std::shared_ptr<GroupKeyDictionary> dictionary_;
   std::shared_ptr<arrow::Schema> schema_;
   std::unique_ptr<Indices> ids_;
+  bool guarded_;
+  int64_t input_bytes_ = 0;
 };
 
 class DecodeGroupKey final : public Operator {

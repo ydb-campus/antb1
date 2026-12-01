@@ -79,6 +79,193 @@ TEST(Session, CountStarOverEveryFixtureTable) {
   }
 }
 
+TEST(Session, ReusesWindowResultsAcrossFilteredCteReaders) {
+  auto session = NewSession();
+  ASSERT_NE(session, nullptr);
+  arrow::Int64Builder keys;
+  ASSERT_TRUE(keys.AppendValues({1, 1, 2, 2, 2, 3}).ok());
+  const auto small_part = keys.Finish();
+  ASSERT_TRUE(small_part.ok()) << small_part.status();
+  const auto large_part = arrow::MakeArrayFromScalar(arrow::Int64Scalar(100), 1'000'000);
+  ASSERT_TRUE(large_part.ok()) << large_part.status();
+  // Only the small row group passes the scan filter. The remaining rows make sharing worthwhile.
+  arrow::ArrayVector parts(10, *large_part);
+  parts.insert(parts.begin(), *small_part);
+  const auto table = arrow::Table::Make(arrow::schema({arrow::field("k", arrow::int64())}),
+                                        {std::make_shared<arrow::ChunkedArray>(parts)});
+  const auto path =
+      (std::filesystem::path(::testing::TempDir()) / "antb1_shared_windows.parquet").string();
+  const auto file = arrow::io::FileOutputStream::Open(path);
+  ASSERT_TRUE(file.ok()) << file.status();
+  auto writer =
+      parquet::arrow::FileWriter::Open(*table->schema(), arrow::default_memory_pool(), *file);
+  ASSERT_TRUE(writer.ok()) << writer.status();
+  ASSERT_TRUE((*writer)->WriteTable(*table->Slice(0, 6), 6).ok());
+  ASSERT_TRUE((*writer)->WriteTable(*table->Slice(6), 1'000'000).ok());
+  ASSERT_TRUE((*writer)->Close().ok());
+  ASSERT_TRUE((*file)->Close().ok());
+  ASSERT_TRUE(session->RegisterParquet("t", {path}).ok());
+
+  const std::string sql =
+      "WITH g AS (SELECT k, SUM(k) AS total FROM t WHERE k<=3 GROUP BY k), "
+      "w AS (SELECT k, AVG(total) OVER () AS mean, MIN(k) OVER () AS first_key, "
+      "COUNT(*) OVER () AS groups, RANK() OVER (ORDER BY total) AS r FROM g) "
+      "SELECT COUNT(*) FROM w a JOIN w b ON a.k=b.k "
+      "WHERE a.k>=2 AND b.k<=2 AND a.r=3 AND b.r=3 AND a.mean=b.mean "
+      "AND a.first_key=1 AND b.first_key=1 AND a.groups=3 AND b.groups=3";
+  const auto count = Count(*session, sql);
+  ASSERT_TRUE(count.ok()) << count.status();
+  EXPECT_EQ(*count, 1);
+  const auto profile = session->ExplainAnalyze(sql);
+  ASSERT_TRUE(profile.ok()) << profile.status();
+  ASSERT_NE(profile->root, nullptr);
+  const auto* reader = FindNode(*profile->root, "Scan");
+  ASSERT_NE(reader, nullptr);
+  const auto* producer = reader->shared_producer();
+  ASSERT_NE(producer, nullptr);
+  EXPECT_NE(FindNode(*producer, "Window"), nullptr);
+
+  // An arbitrary HUGEINT group result cannot prove that the window's exact sum is
+  // independent of input order. The grouped result can still be shared.
+  for (const std::string_view expression :
+       {"MAX(CAST(k AS HUGEINT))", "SUM(CAST(k AS HUGEINT))", "SUM(k) + CAST(k AS HUGEINT)"}) {
+    SCOPED_TRACE(expression);
+    const std::string wide_sql = std::format(
+        "WITH g AS (SELECT k, {} AS n FROM t WHERE k<=3 GROUP BY k), "
+        "w AS (SELECT k, AVG(n) OVER () AS mean FROM g) "
+        "SELECT COUNT(*) FROM w a JOIN w b ON a.k=b.k WHERE a.mean=b.mean",
+        expression);
+    const auto wide_count = Count(*session, wide_sql);
+    ASSERT_TRUE(wide_count.ok()) << wide_count.status();
+    EXPECT_EQ(*wide_count, 3);
+    const auto wide_profile = session->ExplainAnalyze(wide_sql);
+    ASSERT_TRUE(wide_profile.ok()) << wide_profile.status();
+    ASSERT_NE(wide_profile->root, nullptr);
+    const auto* wide_reader = FindNode(*wide_profile->root, "Scan");
+    ASSERT_NE(wide_reader, nullptr);
+    const auto* wide_producer = wide_reader->shared_producer();
+    ASSERT_NE(wide_producer, nullptr);
+    EXPECT_EQ(FindNode(*wide_producer, "Window"), nullptr);
+  }
+
+  const std::string ordered_average =
+      "SELECT COUNT(*) FROM (SELECT k, AVG(total) OVER (PARTITION BY k) AS mean, "
+      "RANK() OVER (ORDER BY k,total) AS r "
+      "FROM (SELECT k,SUM(k) AS total FROM t WHERE k<=3 GROUP BY k) g) w "
+      "WHERE mean>0 AND r>0";
+  const auto ordered_count = Count(*session, ordered_average);
+  ASSERT_TRUE(ordered_count.ok()) << ordered_count.status();
+  EXPECT_EQ(*ordered_count, 3);
+  const auto ordered_profile = session->ExplainAnalyze(ordered_average);
+  ASSERT_TRUE(ordered_profile.ok()) << ordered_profile.status();
+  ASSERT_NE(ordered_profile->root, nullptr);
+  const auto* window = FindNode(*ordered_profile->root, "Window");
+  ASSERT_NE(window, nullptr);
+  EXPECT_TRUE(std::ranges::any_of(window->metrics(), [](const exec::ProfileMetric& metric) {
+    return metric.name == "rank_layout_average_rows" && metric.value == 3;
+  }));
+
+  for (const int step : {1, 2}) {
+    const std::string neighbors = std::format(
+        "WITH g AS (SELECT k, SUM(k) AS total FROM t WHERE k<=3 GROUP BY k), "
+        "w AS (SELECT k,total,RANK() OVER (ORDER BY k) AS n FROM g) "
+        "SELECT COUNT(*) FROM w m JOIN w a ON m.n=a.n+1 JOIN w b ON m.n=b.n-{}",
+        step);
+    const auto neighbor_count = Count(*session, neighbors);
+    ASSERT_TRUE(neighbor_count.ok()) << neighbor_count.status();
+    EXPECT_EQ(*neighbor_count, step == 1 ? 1 : 0);
+    const auto neighbor_profile = session->ExplainAnalyze(neighbors);
+    ASSERT_TRUE(neighbor_profile.ok()) << neighbor_profile.status();
+    ASSERT_NE(neighbor_profile->root, nullptr);
+    const auto* neighbor_scan = FindNode(*neighbor_profile->root, "RankNeighbors");
+    if (step == 1) {
+      ASSERT_NE(neighbor_scan, nullptr);
+      EXPECT_EQ(neighbor_scan->rows(), 1);
+    } else {
+      EXPECT_EQ(neighbor_scan, nullptr);
+      EXPECT_NE(FindNode(*neighbor_profile->root, "HashJoin"), nullptr);
+    }
+  }
+}
+
+TEST(Session, RetriesOrdinaryGroupingWhenLookupDictionaryIsTooWide) {
+  const auto dir = std::filesystem::path(::testing::TempDir());
+  const auto path = (dir / "antb1_lookup_dictionary_fact.parquet").string();
+  const auto fact_schema =
+      arrow::schema({arrow::field("id", arrow::int64()), arrow::field("k", arrow::int64())});
+  arrow::Int64Builder ids;
+  ASSERT_TRUE(ids.AppendValues({0, 1, 2, 3, 4}).ok());
+  const auto matched_ids = ids.Finish();
+  ASSERT_TRUE(matched_ids.ok()) << matched_ids.status();
+  const auto matched_keys = arrow::MakeArrayFromScalar(arrow::Int64Scalar(1), 5);
+  ASSERT_TRUE(matched_keys.ok()) << matched_keys.status();
+  constexpr int64_t kPartRows = 1'000'000;
+  ASSERT_TRUE(ids.Reserve(kPartRows).ok());
+  for (int64_t i = 0; i < kPartRows; ++i) {
+    ids.UnsafeAppend(10'000'000 + i);
+  }
+  const auto unmatched = ids.Finish();
+  ASSERT_TRUE(unmatched.ok()) << unmatched.status();
+  const auto file = arrow::io::FileOutputStream::Open(path);
+  ASSERT_TRUE(file.ok()) << file.status();
+  auto writer = parquet::arrow::FileWriter::Open(*fact_schema, arrow::default_memory_pool(), *file);
+  ASSERT_TRUE(writer.ok()) << writer.status();
+  const auto matched = arrow::Table::Make(fact_schema, {*matched_ids, *matched_keys});
+  ASSERT_TRUE((*writer)->WriteTable(*matched, matched->num_rows()).ok());
+  // The ten large parts make grouping after the join worthwhile. Their keys cannot match.
+  const auto padding = arrow::Table::Make(fact_schema, {*unmatched, *unmatched});
+  for (int i = 0; i < 10; ++i) {
+    ASSERT_TRUE((*writer)->WriteTable(*padding, kPartRows).ok());
+  }
+  ASSERT_TRUE((*writer)->Close().ok());
+  ASSERT_TRUE((*file)->Close().ok());
+
+  const auto dim_schema =
+      arrow::schema({arrow::field("id", arrow::int64()), arrow::field("label", arrow::binary())});
+  const std::string sql =
+      "SELECT COUNT(*) FROM (SELECT t.id,d.label,SUM(t.id) AS total FROM t "
+      "JOIN d ON t.k=d.id GROUP BY t.id,d.label) g WHERE total>=0";
+  for (const bool wide : {false, true}) {
+    SCOPED_TRACE(wide);
+    auto session = NewSession();
+    ASSERT_NE(session, nullptr);
+    ASSERT_TRUE(session->RegisterParquet("t", {path}).ok());
+    const auto dim_path =
+        (dir / (wide ? "antb1_lookup_wide.parquet" : "antb1_lookup_short.parquet")).string();
+    const auto dim_file = arrow::io::FileOutputStream::Open(dim_path);
+    ASSERT_TRUE(dim_file.ok()) << dim_file.status();
+    auto dim_writer =
+        parquet::arrow::FileWriter::Open(*dim_schema, arrow::default_memory_pool(), *dim_file);
+    ASSERT_TRUE(dim_writer.ok()) << dim_writer.status();
+    constexpr std::size_t kMiB = std::size_t{1024} * 1024;
+    const auto label =
+        arrow::MakeArrayFromScalar(arrow::BinaryScalar(std::string(wide ? kMiB : 1, 'x')), 1);
+    ASSERT_TRUE(label.ok()) << label.status();
+    for (int64_t i = 1; i <= 65; ++i) {
+      const auto key = arrow::MakeArrayFromScalar(arrow::Int64Scalar(i), 1);
+      ASSERT_TRUE(key.ok()) << key.status();
+      ASSERT_TRUE(
+          (*dim_writer)->WriteTable(*arrow::Table::Make(dim_schema, {*key, *label}), 1).ok());
+    }
+    ASSERT_TRUE((*dim_writer)->Close().ok());
+    ASSERT_TRUE((*dim_file)->Close().ok());
+    ASSERT_TRUE(session->RegisterParquet("d", {dim_path}).ok());
+
+    const auto result = Count(*session, sql);
+    ASSERT_TRUE(result.ok()) << result.status();
+    EXPECT_EQ(*result, 5);
+    const auto profile = session->ExplainAnalyze(sql);
+    ASSERT_TRUE(profile.ok()) << profile.status();
+    ASSERT_NE(profile->root, nullptr);
+    const auto* group = FindNode(*profile->root, "PartGroupAggregate");
+    ASSERT_NE(group, nullptr);
+    EXPECT_EQ(group->fallback_plan() != nullptr, wide);
+    EXPECT_TRUE(std::ranges::any_of(group->metrics(), [](const exec::ProfileMetric& metric) {
+      return metric.name == "group_key_dictionary_columns" && metric.value == 1;
+    }));
+  }
+}
+
 TEST(Session, AntiJoinFromLeftJoinKeepsOnlyUnmatchedRows) {
   auto session = NewSession();
   ASSERT_NE(session, nullptr);

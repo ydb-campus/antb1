@@ -25,6 +25,7 @@ struct SharedBuild {
   std::function<arrow::Result<std::unique_ptr<Operator>>()> make_producer;
   CombinedJoinFilter join_filter = CombinedJoinFilter::kOrdinary;
   bool require_unique_join_build = false;
+  bool window_result = false;
 };
 
 // Runs every shared sub-plan to completion before it opens `input`, and owns the results.

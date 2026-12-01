@@ -17,6 +17,8 @@
 #include "antb1/plan/shared_sub_plans.h"
 #include "antb1/plan/table.h"
 
+#include "rank_neighbors.h"
+
 // A table whose rows are held in memory: a sub-plan computed once and read by several consumers
 // (docs/adr/0030-shared-sub-plans.md, E2).
 
@@ -48,7 +50,7 @@ class MaterializedTable final : public plan::Table {
   [[nodiscard]] std::size_t shared_id() const { return shared_id_; }
 
   // Charges what it holds to `budget` from now on (nullptr: no budget).
-  void Reset(MemoryBudget* budget);
+  void Reset(MemoryBudget* budget, arrow::MemoryPool* pool = arrow::default_memory_pool());
   // False if retaining the batch would exceed the cap or the query budget.
   [[nodiscard]] arrow::Result<bool> TryAppend(std::shared_ptr<arrow::RecordBatch> batch);
   // Says the rows are all here. Until this, a scan is an error rather than an empty answer, and
@@ -56,6 +58,11 @@ class MaterializedTable final : public plan::Table {
   void Finish();
   // Gives the rows and the bytes back.
   void Release();
+  void set_rank_keys(RankNeighborKeys keys) { rank_keys_ = std::move(keys); }
+  [[nodiscard]] const std::optional<RankNeighborKeys>& rank_keys() const { return rank_keys_; }
+  void EnableRankNeighbors() { rank_neighbors_enabled_ = true; }
+  [[nodiscard]] RankNeighborLayout* rank_layout();
+  [[nodiscard]] bool RankLayoutReady() const;
 
   const std::shared_ptr<arrow::Schema>& schema() const override { return schema_; }
   std::optional<int64_t> exact_row_count() const override;
@@ -70,21 +77,51 @@ class MaterializedTable final : public plan::Table {
 
  private:
   friend class MaterializedGroupPartition;
+  friend class MaterializedRankJoin;
   class BatchesReader;
+  class RankNeighborReader;
   struct Batches;
   arrow::Result<std::unique_ptr<arrow::RecordBatchReader>> ProjectBatches(
       const std::vector<int>& fields, int64_t batch_size, int key = -1,
       std::shared_ptr<arrow::Scalar> value = nullptr) const;
+  arrow::Result<std::unique_ptr<arrow::RecordBatchReader>> ReadRankNeighbors(
+      std::shared_ptr<arrow::Schema> schema, std::vector<RankNeighborField> fields,
+      int first_distance, int64_t batch_size, arrow::MemoryPool* pool) const;
 
   std::shared_ptr<arrow::Schema> schema_;
   ProfileNode* shared_profile_ = nullptr;
   std::size_t shared_id_ = 0;
+  std::optional<RankNeighborKeys> rank_keys_;
+  bool rank_neighbors_enabled_ = false;
   // Guards the batches against the consumer threads: filling happens before any of them starts,
   // but a scan is const and may run on any of them, so the handover needs the lock to be visible.
   mutable std::mutex mutex_;
   std::shared_ptr<Batches> batches_;
   int64_t rows_ = 0;
   bool filled_ = false;
+};
+
+// An inner join chain between readers of one shared ranked result.
+class MaterializedRankJoin final : public plan::Table {
+ public:
+  MaterializedRankJoin(std::shared_ptr<MaterializedTable> table,
+                       std::shared_ptr<arrow::Schema> schema, std::vector<RankNeighborField> fields)
+      : table_(std::move(table)), schema_(std::move(schema)), fields_(std::move(fields)) {}
+
+  const std::shared_ptr<arrow::Schema>& schema() const override { return schema_; }
+  std::optional<int64_t> exact_row_count() const override { return std::nullopt; }
+  std::string Describe() const override { return "rank-neighbors"; }
+  [[nodiscard]] ProfileNode* shared_profile() const { return table_->shared_profile(); }
+
+ protected:
+  arrow::Result<std::unique_ptr<arrow::RecordBatchReader>> DoScan(
+      const std::vector<int>& fields, int64_t batch_size, arrow::MemoryPool* pool,
+      const std::shared_ptr<plan::ScanContext>& context) const override;
+
+ private:
+  std::shared_ptr<MaterializedTable> table_;
+  std::shared_ptr<arrow::Schema> schema_;
+  std::vector<RankNeighborField> fields_;
 };
 
 // Each emitted batch of a split aggregate belongs to one reader. Keep its boundaries and

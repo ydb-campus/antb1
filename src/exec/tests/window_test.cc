@@ -107,6 +107,73 @@ TEST_F(WindowTest, RowsPrefixesShareRankLayoutsAndKeepInputIdentity) {
   }
 }
 
+TEST_F(WindowTest, WholeAverageReusesRankOrderAndKeepsInputOrder) {
+  const auto decimal = LogicalType::Decimal(30, 2);
+  const auto schema = arrow::schema(
+      {arrow::field("k", arrow::int64()), arrow::field("period", arrow::int64()),
+       arrow::field("sequence", arrow::int64()), arrow::field("v", plan::ToArrow(decimal))});
+  const auto batch = arrow::RecordBatch::Make(
+      schema, 8,
+      {testing::Int64s({1, 2, 1, 1, 2, 1, std::nullopt, std::nullopt}),
+       testing::Int64s({9, 8, 9, std::nullopt, 8, 9, 7, 7}),
+       testing::Int64s({3, 5, 1, 3, 2, 2, 9, 9}),
+       testing::Decimals(decimal,
+                         {"300", "800", "100", std::nullopt, "20", std::nullopt, "-600", "200"})});
+  const std::vector<Batch> input = {
+      {.data = batch->Slice(0, 3), .selection = testing::Bools({true, false, true})},
+      {.data = batch->Slice(3), .selection = nullptr}};
+  auto rank = Rank(LogicalType::kBigInt, true, true);
+  rank.order_by.push_back({.column = Column(2, "sequence", LogicalType::kBigInt)});
+  auto average = Call(AggKind::kAvg, decimal, LogicalType::kDouble);
+  average.arguments = {Column(3, "v", decimal)};
+  average.partition_by.push_back(rank.order_by.front().column);
+  MemoryBudget budget(1024 * 1024);
+  ExecContext ctx{.pool = &budget, .batch_size = 2, .budget = &budget};
+  {
+    WindowOperator avg_only(std::make_unique<ScriptedSource>(schema, input), {average});
+    const auto expected = Drain(avg_only, ctx);
+    ASSERT_TRUE(expected.ok()) << expected.status();
+    const auto averages = (*expected)->column(4);
+    for (const bool rank_first : {false, true}) {
+      SCOPED_TRACE(rank_first);
+      ProfileNode profile;
+      WindowOperator both(std::make_unique<ScriptedSource>(schema, input),
+                          rank_first ? std::vector{rank, average} : std::vector{average, rank});
+      both.set_profile(&profile);
+      const auto result = Drain(both, ctx);
+      ASSERT_TRUE(result.ok()) << result.status();
+      EXPECT_TRUE((*result)->column(rank_first ? 5 : 4)->Equals(*averages));
+      EXPECT_EQ(testing::Int64Column(**result, rank_first ? 4 : 5),
+                (std::vector<std::optional<int64_t>>{4, 2, 1, 1, 3, 1, 1}));
+      EXPECT_TRUE(std::ranges::any_of(profile.metrics(), [](const ProfileMetric& metric) {
+        return metric.name == "rank_layout_average_rows" && metric.value == 7;
+      }));
+    }
+  }
+  EXPECT_EQ(budget.bytes_allocated(), 0);
+}
+
+TEST_F(WindowTest, RankOrderUsesOriginalOverflowOrderForWideAverage) {
+  const auto decimal = LogicalType::Decimal(38, 0);
+  const auto schema =
+      arrow::schema({arrow::field("k", arrow::int64()), arrow::field("sequence", arrow::int64()),
+                     arrow::field("v", plan::ToArrow(decimal))});
+  const std::string largest(38, '9');
+  const auto batch =
+      arrow::RecordBatch::Make(schema, 3,
+                               {testing::Int64s({1, 1, 1}), testing::Int64s({1, 3, 2}),
+                                testing::Decimals(decimal, {largest, largest, "-" + largest})});
+  auto average = Call(AggKind::kAvg, decimal, LogicalType::kDouble);
+  average.arguments = {Column(2, "v", decimal)};
+  const std::vector<Batch> input{{.data = batch, .selection = nullptr}};
+  WindowOperator separate(std::make_unique<ScriptedSource>(schema, input), {average});
+  WindowOperator combined(std::make_unique<ScriptedSource>(schema, input), {Rank(), average});
+  const auto expected = Drain(separate, ExecContext{});
+  ASSERT_TRUE(expected.status().IsExecutionError()) << expected.status();
+  const auto result = Drain(combined, ExecContext{});
+  EXPECT_EQ(result.status(), expected.status());
+}
+
 TEST_F(WindowTest, RowsPrefixesCarryStateAcrossChunksAndResetPartitions) {
   constexpr int64_t kRows = 65539;
   arrow::Int64Builder keys;
@@ -286,6 +353,22 @@ TEST_F(WindowTest, OversizedRankBucketsSplitOnlyBetweenCompletePartitions) {
     } else {
       EXPECT_EQ(splits, metrics.end());
     }
+    auto average = Call(AggKind::kAvg, LogicalType::kBigInt, LogicalType::kDouble);
+    auto calls = std::vector{Rank(), average};
+    WindowOperator plain(std::make_unique<ScriptedSource>(schema, batches), calls);
+    WindowOperator local(std::make_unique<ScriptedSource>(schema, batches), std::move(calls));
+    ProfileNode local_profile;
+    local.set_profile(&local_profile);
+    const auto plain_result = Drain(plain, one);
+    const auto local_result = Drain(local, ctx);
+    ASSERT_TRUE(plain_result.ok()) << plain_result.status();
+    ASSERT_TRUE(local_result.ok()) << local_result.status();
+    EXPECT_TRUE((*plain_result)->Equals(**local_result));
+    const auto local_metrics = local_profile.metrics();
+    const auto ordered =
+        std::ranges::find(local_metrics, "local_rank_order_rows", &ProfileMetric::name);
+    ASSERT_NE(ordered, local_metrics.end());
+    EXPECT_EQ(ordered->value, kRows);
   }
 }
 
