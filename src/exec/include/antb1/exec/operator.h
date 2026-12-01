@@ -31,6 +31,7 @@ namespace antb1::exec {
 
 class MemoryBudget;
 class ProfileNode;
+struct RankNeighborLayout;
 
 // A shared producer can change the lookup's build or select more rows on its probe.
 enum class CombinedJoinFilter : std::uint8_t { kOrdinary, kUnchangedBuild, kWidenedBuild };
@@ -60,6 +61,11 @@ struct ExecContext {
   // Set when a join build retains an optional composite filter. A null pointer skips the filter.
   // A caller can use the same retry flag for the filter and probe lookahead.
   std::atomic<bool>* composite_filter_used = nullptr;
+  // Set once a shared window result is retained. A null pointer requests the
+  // existing aggregate-only sharing path.
+  std::atomic<bool>* shared_window_used = nullptr;
+  // Only a shared window producer can publish a sorted layout for its readers.
+  RankNeighborLayout* rank_neighbors = nullptr;
   // Set when a set operation uses partition windows. Without a retry boundary, use its
   // streaming implementation for a bounded query.
   std::atomic<bool>* partitioned_set_used = nullptr;

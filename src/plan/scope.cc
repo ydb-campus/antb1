@@ -505,9 +505,16 @@ ColumnId Scope::GroupOutput::InputOf(ColumnId id) const {
 
 bool Scope::StoredAsFloat(ColumnId id) const {
   for (const Scope* scope = this; scope != nullptr; scope = scope->outer_) {
-    const ColumnId input = scope->group_output_ ? scope->group_output_->InputOf(id) : id;
+    const auto& group = scope->group_output_;
+    const ColumnId input = group.has_value() ? group->InputOf(id) : id;
     if (const auto where = scope->Find(input)) {
       return scope->column(*where).stored_as_float;
+    }
+    if (group.has_value() &&
+        std::ranges::any_of(group->aliases, [id](const GroupOutput::Alias& alias) {
+          return alias.stored_as_float && alias.key.has_value() && alias.key->id == id;
+        })) {
+      return true;
     }
   }
   return false;

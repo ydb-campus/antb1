@@ -4971,3 +4971,493 @@ SELECT COUNT(*), SUM(tr_row) FROM trips WHERE tr_pickup IN (SELECT zn_id FROM zo
 ----
 BIGINT	HUGEINT
 346	519257
+
+# ---- Membership correlated to the enclosing grouping output (SQ13) ----
+
+# Standalone semi and anti predicates. The zero-row set for an ordinary NULL key keeps
+# that group under NOT IN. Repeated correlation bindings still emit each qualifying group.
+query II nosort
+SELECT r.rd_row, r.rd_city FROM riders r WHERE r.rd_row < 12 GROUP BY r.rd_row, r.rd_city
+HAVING r.rd_city IN (SELECT d.dv_city FROM drivers d WHERE d.dv_city = r.rd_city) ORDER BY 1
+----
+INTEGER	SMALLINT
+0	1
+1	2
+2	3
+3	1
+4	2
+5	3
+6	1
+7	2
+8	3
+9	1
+10	2
+11	3
+
+query II nosort
+SELECT r.rd_city, GROUPING(r.rd_city) FROM riders r GROUP BY ROLLUP(r.rd_city)
+HAVING r.rd_city NOT IN (SELECT d.dv_city FROM drivers d WHERE d.dv_city = r.rd_city) ORDER BY 2, 1
+----
+SMALLINT	BIGINT
+NULL	0
+NULL	1
+
+# A nonempty NULL-equal binding with a NULL probe yields UNKNOWN. A NULL probe over
+# the empty ordinary-equality binding yields FALSE. Check the actual and rolled-up NULLs.
+query III nosort
+SELECT r.rd_city, GROUPING(r.rd_city),
+  CASE WHEN r.rd_city IN (SELECT d.dv_city FROM drivers d WHERE d.dv_city IS NOT DISTINCT FROM r.rd_city) THEN 1
+       WHEN r.rd_city NOT IN (SELECT d.dv_city FROM drivers d WHERE d.dv_city IS NOT DISTINCT FROM r.rd_city) THEN 0
+       ELSE -1 END
+FROM riders r GROUP BY GROUPING SETS ((r.rd_city), ()) ORDER BY 2, 1
+----
+SMALLINT	BIGINT	INTEGER
+1	0	1
+2	0	1
+3	0	1
+NULL	0	-1
+NULL	1	-1
+
+query III nosort
+SELECT r.rd_city, GROUPING(r.rd_city),
+  CASE WHEN r.rd_city IN (SELECT d.dv_city FROM drivers d WHERE d.dv_city = r.rd_city) THEN 1
+       WHEN r.rd_city NOT IN (SELECT d.dv_city FROM drivers d WHERE d.dv_city = r.rd_city) THEN 0
+       ELSE -1 END
+FROM riders r GROUP BY ROLLUP(r.rd_city) ORDER BY 2, 1
+----
+SMALLINT	BIGINT	INTEGER
+1	0	1
+2	0	1
+3	0	1
+NULL	0	0
+NULL	1	0
+
+# The set reads the grouped city, while the probe reads the group's own aggregate.
+query II nosort
+SELECT r.rd_city, MIN(r.rd_row) FROM riders r GROUP BY r.rd_city
+HAVING COUNT(*) < 10 OR MIN(r.rd_row) IN (SELECT d.dv_row FROM drivers d WHERE d.dv_city = r.rd_city)
+ORDER BY CASE WHEN MIN(r.rd_row) NOT IN (SELECT d.dv_row FROM drivers d WHERE d.dv_city = r.rd_city)
+              THEN 0 ELSE 1 END, 1
+----
+SMALLINT	INTEGER
+NULL	13
+1	0
+2	1
+3	2
+
+# An inequality can leave the set empty for one binding and nonempty for the next.
+query II nosort
+SELECT c.ct_id, CASE WHEN c.ct_id IN (SELECT d.dv_city FROM drivers d WHERE d.dv_city >= c.ct_id)
+                     THEN 1 ELSE 0 END
+FROM cities c GROUP BY c.ct_id ORDER BY 1
+----
+SMALLINT	INTEGER
+1	1
+2	1
+3	1
+4	1
+5	0
+6	0
+
+# The selected item itself can read the grouped binding.
+query II nosort
+SELECT c.ct_id, CASE WHEN c.ct_id IN (SELECT c.ct_id FROM drivers d WHERE d.dv_city = c.ct_id)
+                     THEN 1 ELSE 0 END
+FROM cities c GROUP BY c.ct_id ORDER BY 1
+----
+SMALLINT	INTEGER
+1	1
+2	1
+3	1
+4	1
+5	0
+6	0
+
+statement error must appear in the GROUP BY clause
+SELECT r.rd_city FROM riders r GROUP BY r.rd_city
+HAVING r.rd_city IN (SELECT d.dv_city FROM drivers d WHERE d.dv_row = r.rd_row)
+
+# An empty set still exposes a checked aggregate argument.
+statement error ([Oo]ut of range|[Oo]ut of bounds|overflow)
+SELECT o.id, SUM(CAST(o.i64 AS SMALLINT)) FROM edge o GROUP BY o.id
+HAVING o.id IN (SELECT p.pm_id FROM promos p WHERE p.pm_id = o.id)
+
+# The direct HAVING conjunct reuses the select mark, including for the opposite polarity.
+query II nosort
+SELECT c.ct_row,
+       CASE WHEN c.ct_row NOT IN (SELECT f.fl_row FROM fleet f WHERE f.fl_zone = c.ct_id)
+            THEN 0 ELSE 1 END
+FROM cities c GROUP BY c.ct_row, c.ct_id
+HAVING c.ct_row IN (SELECT f.fl_row FROM fleet f WHERE f.fl_zone = c.ct_id)
+ORDER BY 1
+----
+INTEGER	INTEGER
+0	1
+
+# The HAVING predicates use distinct sets. The later ORDER BY reuses only the first mark.
+query I nosort
+SELECT c.ct_id FROM cities c GROUP BY c.ct_id
+HAVING c.ct_id IN (SELECT d.dv_city FROM drivers d WHERE d.dv_city = c.ct_id)
+   AND c.ct_id NOT IN (SELECT z.zn_city FROM zones z WHERE z.zn_city = c.ct_id AND z.zn_id > 35)
+ORDER BY CASE WHEN c.ct_id NOT IN (SELECT d.dv_city FROM drivers d WHERE d.dv_city = c.ct_id)
+              THEN 0 ELSE 1 END, 1
+----
+SMALLINT
+3
+4
+
+# Equal sets with different probes cannot share a mark.
+query I nosort
+SELECT z.zn_city FROM zones z GROUP BY z.zn_city
+HAVING MIN(z.zn_id) IN (SELECT r.rd_id FROM riders r WHERE r.rd_city = z.zn_city)
+   AND MAX(z.zn_id) NOT IN (SELECT r.rd_id FROM riders r WHERE r.rd_city = z.zn_city)
+ORDER BY 1
+----
+SMALLINT
+1
+2
+
+# A row-stage mark and an existence mark above grouping cannot supply this membership test.
+query II nosort
+SELECT c.ct_id, CASE WHEN EXISTS (SELECT 1 FROM zones z WHERE z.zn_city = c.ct_id)
+                     THEN 1 ELSE 0 END
+FROM cities c
+WHERE c.ct_id = 6 OR c.ct_id IN (SELECT d.dv_city FROM drivers d WHERE d.dv_city = c.ct_id)
+GROUP BY c.ct_id
+HAVING c.ct_id IN (SELECT d.dv_city FROM drivers d WHERE d.dv_city = c.ct_id)
+ORDER BY 1
+----
+SMALLINT	INTEGER
+1	1
+2	1
+3	1
+4	1
+
+# Equal probes do not merge marks that correlate on different grouped columns.
+query II nosort
+SELECT c.ct_id, CASE WHEN c.ct_id IN (SELECT f.fl_zone FROM fleet f WHERE f.fl_row = c.ct_row)
+                     THEN 1 ELSE 0 END
+FROM cities c GROUP BY c.ct_id, c.ct_row
+HAVING c.ct_id IN (SELECT f.fl_zone FROM fleet f WHERE f.fl_row = c.ct_id) ORDER BY 1
+----
+SMALLINT	INTEGER
+1	1
+
+# A standalone anti join must distinguish a NULL item from an empty set. Here id 8
+# has a nonmatching probe and a NULL item, and ids 5 and 9 have a NULL probe and a
+# nonempty set. Id 10 has an empty set even when CUBE rolls up its probe.
+query IIII nosort
+SELECT o.id, o.i32, GROUPING(o.id), GROUPING(o.i32)
+FROM edge o WHERE o.id IN (0, 5, 8, 9, 10)
+GROUP BY CUBE (o.id, o.i32)
+HAVING o.i32 NOT IN (SELECT i.i16 FROM edge i WHERE i.id = o.id AND i.id <> 10)
+ORDER BY 3, 4, 1, 2
+----
+INTEGER	INTEGER	BIGINT	BIGINT
+0	-2147483648	0	0
+10	54321	0	0
+10	NULL	0	1
+NULL	-2147483648	1	0
+NULL	7	1	0
+NULL	54321	1	0
+NULL	NULL	1	0
+NULL	NULL	1	1
+
+# A nonthrowing remainder can probe a keyless correlated set.
+query II nosort
+SELECT o.id, o.i32 FROM edge o GROUP BY o.id, o.i32
+HAVING o.i32 % 17 NOT IN (SELECT i.i16 FROM edge i WHERE i.id >= o.id AND i.id < 10)
+ORDER BY 1
+----
+INTEGER	INTEGER
+10	54321
+11	-7
+
+# Bind an INTEGER correlation key against SMALLINT using exact widening.
+query I nosort
+SELECT c.ct_row FROM cities c GROUP BY c.ct_row, c.ct_id
+HAVING c.ct_row IN (SELECT f.fl_row FROM fleet f WHERE f.fl_zone = c.ct_id)
+ORDER BY 1
+----
+INTEGER
+0
+
+# A membership predicate in the HAVING of an already-correlated grouped scalar block.
+pending SQ13
+query I nosort
+SELECT c.ct_id FROM cities c WHERE 0 < (
+  SELECT COUNT(*) FROM riders r WHERE r.rd_city = c.ct_id GROUP BY r.rd_city
+  HAVING r.rd_city IN (SELECT d.dv_city FROM drivers d WHERE d.dv_city = r.rd_city)
+) ORDER BY 1
+----
+SMALLINT
+1
+2
+3
+
+# NULL-safe widening of one component in a grouped binding never masks the other component.
+query III nosort
+SELECT o.id, o.i16, GROUPING(o.i16)
+FROM edge o WHERE o.id IN (2, 5, 8, 9) GROUP BY ROLLUP(o.id, o.i16)
+HAVING o.id IN (SELECT i.id FROM edge i
+  WHERE i.i32 IS NOT DISTINCT FROM o.i16 AND i.id = o.id)
+ORDER BY 3, 1, 2
+----
+INTEGER	SMALLINT	BIGINT
+2	0	0
+5	NULL	0
+5	NULL	1
+9	NULL	1
+
+# A character binding and a decimal binding preserve the grouped membership type.
+query I nosort
+SELECT o.id FROM edge o GROUP BY o.id, o.s
+HAVING o.id IN (SELECT i.id FROM edge i WHERE i.s IS NOT DISTINCT FROM o.s)
+ORDER BY 1
+----
+INTEGER
+0
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+
+query I nosort
+SELECT o.id FROM decimals o GROUP BY o.id, o.d9_2
+HAVING o.id IN (SELECT i.id FROM decimals i WHERE i.d18_4 = o.d9_2)
+ORDER BY 1
+----
+INTEGER
+15
+37
+
+# A later reader of the second mark leaves the first standalone filter's replacement available.
+query I nosort
+SELECT c.ct_id FROM cities c GROUP BY c.ct_id
+HAVING c.ct_id IN (SELECT d.dv_city FROM drivers d WHERE d.dv_city = c.ct_id)
+   AND c.ct_id NOT IN (SELECT z.zn_city FROM zones z WHERE z.zn_city = c.ct_id AND z.zn_id > 35)
+ORDER BY CASE WHEN c.ct_id IN (SELECT z.zn_city FROM zones z WHERE z.zn_city = c.ct_id AND z.zn_id > 35)
+              THEN 0 ELSE 1 END, 1
+----
+SMALLINT
+3
+4
+
+# The HAVING join runs before the window and does not share the independent select mark.
+query II nosort
+SELECT c.ct_id, CASE WHEN c.ct_id IN (SELECT d.dv_city FROM drivers d)
+                    THEN RANK() OVER (ORDER BY c.ct_id) ELSE 0 END
+FROM cities c GROUP BY c.ct_id
+HAVING c.ct_id IN (SELECT d.dv_city FROM drivers d WHERE d.dv_city = c.ct_id)
+ORDER BY 1
+----
+SMALLINT	BIGINT
+1	1
+2	2
+3	3
+4	4
+
+statement error [Cc]annot compare
+SELECT o.id FROM edge o GROUP BY o.id
+HAVING o.id IN (SELECT i.s FROM edge i WHERE i.id = o.id)
+
+# A checked cast in the set still needs the SQ12 evaluation-safety proof.
+pending SQ12
+statement error
+SELECT o.id FROM edge o GROUP BY o.id
+HAVING o.id IN (SELECT i.id FROM edge i WHERE i.id = o.id AND CAST(i.i64 AS SMALLINT) > 0)
+
+# A second reader inside HAVING keeps the mark. An earlier scalar filter in the same slot
+# consumes no mark and must not be changed when the membership filter is found.
+query I nosort
+SELECT c.ct_id FROM cities c GROUP BY c.ct_id
+HAVING c.ct_id > (SELECT COUNT(*) FROM promos)
+   AND c.ct_id IN (SELECT d.dv_city FROM drivers d WHERE d.dv_city = c.ct_id)
+   AND (c.ct_id IN (SELECT d.dv_city FROM drivers d WHERE d.dv_city = c.ct_id) OR COUNT(*) = 0)
+ORDER BY 1
+----
+SMALLINT
+1
+2
+3
+4
+
+# A correlated window-containing membership set still requires SQ17.
+pending SQ17
+query I nosort
+SELECT o.id FROM edge o GROUP BY o.id, o.i16
+HAVING o.id IN (SELECT RANK() OVER (ORDER BY i.id) FROM edge i WHERE i.i16 = o.i16)
+ORDER BY 1
+----
+INTEGER
+1
+
+# A keyless correlation compares SMALLINT to INTEGER without a checked conversion.
+query I nosort
+SELECT o.id FROM edge o GROUP BY o.id, o.i16
+HAVING o.id IN (SELECT i.id FROM edge i WHERE i.i32 < o.i16)
+ORDER BY 1
+----
+INTEGER
+0
+7
+11
+
+# A nonempty set with a NULL item or a NULL probe still gives UNKNOWN for NOT IN.
+# When the rolled-up key makes the set empty, NOT IN is true even for the NULL probe.
+query III nosort
+SELECT o.id, o.i32, GROUPING(o.i16)
+FROM edge o GROUP BY ROLLUP(o.id, o.i16), o.i32
+HAVING o.i32 NOT IN (SELECT i.i32 FROM edge i WHERE i.id >= o.i16)
+ORDER BY 3, 1, 2
+----
+INTEGER	INTEGER	BIGINT
+1	2147483647	0
+5	NULL	0
+6	100000	0
+8	7	0
+9	NULL	0
+0	-2147483648	1
+1	2147483647	1
+2	0	1
+3	-1	1
+4	1	1
+5	NULL	1
+6	100000	1
+7	-100000	1
+8	7	1
+9	NULL	1
+10	54321	1
+11	-7	1
+NULL	-2147483648	1
+NULL	-100000	1
+NULL	-7	1
+NULL	-1	1
+NULL	0	1
+NULL	1	1
+NULL	7	1
+NULL	54321	1
+NULL	100000	1
+NULL	2147483647	1
+NULL	NULL	1
+
+# Under CASE and OR, exact comparisons in Boolean residuals can use the same proof.
+query II nosort
+SELECT o.id,
+       CASE WHEN o.i32 IN (SELECT i.i32 FROM edge i
+                            WHERE i.id < o.i16 OR i.i32 > o.i16) THEN 1
+            WHEN o.i32 NOT IN (SELECT i.i32 FROM edge i
+                                WHERE i.id < o.i16 OR i.i32 > o.i16) THEN 0
+            ELSE -1 END
+FROM edge o GROUP BY o.id, o.i16, o.i32
+HAVING COUNT(*) > 1 OR o.id NOT IN (SELECT i.id FROM edge i WHERE i.i32 < o.i16)
+ORDER BY 1
+----
+INTEGER	INTEGER
+1	1
+2	0
+3	0
+4	0
+5	0
+6	1
+8	0
+9	-1
+10	1
+
+# An exact comparison does not make its sibling's checked cast safe.
+pending SQ12
+statement error
+SELECT o.id FROM edge o GROUP BY o.id, o.i16
+HAVING o.id IN (SELECT i.id FROM edge i
+                 WHERE i.i32 < o.i16 OR CAST(i.i64 AS SMALLINT) > 0) OR COUNT(*) = 0
+
+# A keyed mark applies its mixed-width residual before testing the item for NULL.
+query II nosort
+SELECT o.id,
+       CASE WHEN o.i32 NOT IN (SELECT i.i32 FROM edge i
+                                WHERE i.i16 IS NOT DISTINCT FROM o.i16 AND i.id < o.i16) THEN 1
+            WHEN o.i32 IN (SELECT i.i32 FROM edge i
+                            WHERE i.i16 IS NOT DISTINCT FROM o.i16 AND i.id < o.i16) THEN 0
+            ELSE -1 END
+FROM edge o GROUP BY o.id, o.i16, o.i32 ORDER BY 1
+----
+INTEGER	INTEGER
+0	1
+1	0
+2	1
+3	1
+4	1
+5	1
+6	0
+7	1
+8	1
+9	-1
+10	1
+11	1
+
+# Negating the residual preserves UNKNOWN for a NULL correlation key.
+query I nosort
+SELECT o.id FROM edge o GROUP BY o.id, o.i16
+HAVING o.id NOT IN (SELECT i.id FROM edge i WHERE NOT (i.i32 >= o.i16))
+ORDER BY 1
+----
+INTEGER
+1
+2
+3
+4
+5
+6
+8
+9
+10
+
+# A plain unsigned key widens exactly when compared with a signed integer column.
+query II nosort
+SELECT o.id,
+       CASE WHEN o.id IN (SELECT i.id FROM edge i WHERE i.i32 IS DISTINCT FROM o.key)
+            THEN 1 ELSE 0 END
+FROM (SELECT id, CAST(id AS USMALLINT) AS key FROM edge) o
+GROUP BY o.id, o.key ORDER BY 1
+----
+INTEGER	INTEGER
+0	1
+1	1
+2	1
+3	1
+4	1
+5	1
+6	1
+7	1
+8	1
+9	1
+10	1
+11	1
+
+# A checked projected item still needs the equality-only safety proof.
+pending SQ12
+query I nosort
+SELECT o.id FROM edge o GROUP BY o.id, o.i16
+HAVING o.i16 NOT IN (SELECT CAST(i.i64 AS SMALLINT) FROM edge i
+                      WHERE i.id = o.id % 3 + 2 AND i.i16 < o.id)
+   OR COUNT(*) = 0
+ORDER BY 1
+----
+INTEGER
+0
+1
+2
+3
+4
+6
+7
+9
+10
+11

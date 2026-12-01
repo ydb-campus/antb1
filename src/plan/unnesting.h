@@ -66,7 +66,8 @@ struct UnnestReport {
 const DependentJoinNode* FirstDependentJoin(const LogicalNodePtr& node);
 
 // A block evaluated independently of the original correlation must be safe for unmatched rows.
-bool SafeForEnclosingMembershipMark(const LogicalNodePtr& input);
+bool SafeForEnclosingMembershipMark(const LogicalNodePtr& input,
+                                    bool allow_integer_widening = false);
 
 // `root` with every dependent join rewritten into ordinary joins, or the refusal of the first one
 // the pass does not answer (exit code 4 at the subquery's span). `root` itself when it holds none.

@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -18,6 +19,8 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -33,6 +36,7 @@
 #include "antb1/exec/profile.h"
 #include "antb1/plan/binder.h"
 #include "antb1/plan/catalog.h"
+#include "antb1/plan/explain.h"
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/optimizer.h"
 #include "antb1/plan/plan_options.h"
@@ -731,6 +735,169 @@ TEST_F(SharedBuildsTest, ComputesARepeatedSubPlanOnceAndKeepsTheAnswer) {
       << "sharing changes what is computed, never what is answered\n"
       << with->rows->ToString() << "\nagainst\n"
       << without->rows->ToString();
+}
+
+TEST_F(SharedBuildsTest, SharesIdenticalWindowsAndKeepsAggregateSharingOnRetry) {
+  constexpr std::string_view kSql =
+      "WITH g AS (SELECT k, COUNT(*) AS n FROM t GROUP BY k), "
+      "w AS (SELECT k, AVG(n) OVER () AS mean, RANK() OVER (ORDER BY n) AS r FROM g) "
+      "SELECT a.k,a.mean,b.mean,a.r,b.r FROM w a JOIN w b ON a.k=b.k "
+      "WHERE a.k>=2 AND b.k<=5 ORDER BY a.k";
+  std::shared_ptr<arrow::Table> shared;
+  for (const bool enable : {true, false}) {
+    SCOPED_TRACE(enable);
+    const auto table = KeyedTable();
+    table->set_claimed_rows(20'000'000);
+    const auto plan = PlanOf(kSql, table);
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    ProfileNode profile;
+    auto op = BuildPhysicalPlan(*plan, &profile);
+    ASSERT_TRUE(op.ok()) << op.status();
+    std::atomic<bool> used = false;
+    ExecContext ctx{.shared_window_used = enable ? &used : nullptr};
+    const auto rows = Drain(**op, ctx);
+    ASSERT_TRUE(rows.ok()) << rows.status();
+    EXPECT_EQ((*rows)->num_rows(), 4);
+    EXPECT_EQ(used.load(), enable);
+    EXPECT_EQ(table->scanned_parts().size(), 3U);
+    const auto* active = enable ? &profile : profile.fallback_plan();
+    ASSERT_NE(active, nullptr);
+    std::unordered_set<const ProfileNode*> visited;
+    const auto windows = [&](const auto& self, const ProfileNode* node) -> int {
+      if (node == nullptr || !visited.insert(node).second) {
+        return 0;
+      }
+      int count = node->name() == "Window" && node->instances() != 0 ? 1 : 0;
+      count += self(self, node->shared_producer());
+      for (const auto* input : node->children()) {
+        count += self(self, input);
+      }
+      return count;
+    };
+    EXPECT_EQ(windows(windows, active), enable ? 1 : 2);
+    if (enable) {
+      shared = *rows;
+    } else {
+      ASSERT_NE(shared, nullptr);
+      EXPECT_TRUE(shared->Equals(**rows));
+    }
+  }
+}
+
+TEST_F(SharedBuildsTest, SharedWindowFitsWithManyRankSlices) {
+  constexpr int64_t kRows = 6'000;
+  arrow::Int64Builder keys;
+  ASSERT_TRUE(keys.Reserve(kRows).ok());
+  for (int64_t key = 0; key < kRows; ++key) {
+    keys.UnsafeAppend(key);
+  }
+  const auto values = keys.Finish();
+  ASSERT_TRUE(values.ok()) << values.status();
+  const auto schema = arrow::schema({arrow::field("k", arrow::int64())});
+  const auto batch = arrow::RecordBatch::Make(schema, kRows, {*values});
+  const auto table = std::make_shared<MemoryTable>(schema, arrow::RecordBatchVector{batch}, true);
+  table->set_claimed_rows(20'000'000);
+  const auto plan = PlanOf(
+      "WITH g AS (SELECT k, COUNT(*) AS n FROM t GROUP BY k), "
+      "w AS (SELECT k, RANK() OVER (ORDER BY n,k) AS r FROM g) "
+      "SELECT COUNT(*) FROM w a JOIN w b ON a.r=b.r",
+      table);
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  ProfileNode profile;
+  const auto op = BuildPhysicalPlan(*plan, &profile);
+  ASSERT_TRUE(op.ok()) << op.status();
+  std::atomic<bool> used = false;
+  const auto answer = Drain(**op, ExecContext{.batch_size = 1, .shared_window_used = &used});
+  ASSERT_TRUE(answer.ok()) << answer.status();
+  EXPECT_TRUE(used.load());
+  EXPECT_EQ(MetricSum(profile, "shared_fallbacks"), 0);
+  EXPECT_EQ((*answer)->column(0)->GetScalar(0).ValueOrDie()->ToString(), "6000");
+}
+
+TEST_F(SharedBuildsTest, ReleasesRetainedWindowAfterConsumerExhaustsBudget) {
+  constexpr int64_t kBudget = int64_t{32} * 1024 * 1024;
+  const auto table = KeyedTable();
+  table->set_claimed_rows(20'000'000);
+  const auto plan = PlanOf(
+      "WITH g AS (SELECT k, COUNT(*) AS n FROM t GROUP BY k), "
+      "w AS (SELECT k, RANK() OVER (ORDER BY n,k) AS r FROM g) "
+      "SELECT COUNT(*) FROM w a JOIN w b ON a.r=b.r",
+      table);
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  ProfileNode profile;
+  const auto op = BuildPhysicalPlan(*plan, &profile);
+  ASSERT_TRUE(op.ok()) << op.status();
+  MemoryBudget budget(kBudget);
+  std::atomic<bool> used = false;
+  ExecContext ctx{.pool = &budget, .budget = &budget, .shared_window_used = &used};
+  ASSERT_TRUE((*op)->Open(ctx).ok());
+  ASSERT_TRUE(used.load());
+  ASSERT_GT(budget.bytes_allocated(), 0);
+  MemoryReservation held;
+  held.Reset(&budget);
+  ASSERT_TRUE(held.Resize(kBudget - budget.bytes_allocated()).ok());
+  EXPECT_TRUE((*op)->Next().status().IsOutOfMemory());
+  ASSERT_TRUE((*op)->Close().ok());
+  held.Release();
+  EXPECT_EQ(budget.bytes_allocated(), 0);
+
+  ctx.shared_window_used = nullptr;
+  const auto answer = Drain(**op, ctx);
+  ASSERT_TRUE(answer.ok()) << answer.status();
+  ASSERT_NE(profile.fallback_plan(), nullptr);
+  EXPECT_EQ((*answer)->column(0)->GetScalar(0).ValueOrDie()->ToString(), "7");
+}
+
+TEST_F(SharedBuildsTest, RankedNeighborsRequireUniqueRanksAndOrdinaryPartitionEquality) {
+  const auto schema =
+      arrow::schema({arrow::field("k", arrow::int64()), arrow::field("v", arrow::int64())});
+  const auto rows = arrow::RecordBatch::Make(
+      schema, 10,
+      {testing::Int64s({1, 1, 1, 1, 1, 2, 2, std::nullopt, std::nullopt, std::nullopt}),
+       testing::Int64s({10, 20, 30, 40, std::nullopt, 1, 2, 10, 20, 30})});
+  const auto table = std::make_shared<MemoryTable>(
+      schema, arrow::RecordBatchVector{rows->Slice(0, 3), rows->Slice(3)}, true);
+  table->set_claimed_rows(20'000'000);
+  constexpr std::string_view kSql =
+      "WITH g AS (SELECT k,v,SUM(v) AS payload FROM t GROUP BY k,v), "
+      "w AS (SELECT k,v,payload,RANK() OVER (PARTITION BY k ORDER BY {}) AS n FROM g) "
+      "SELECT m.k,m.v,p.payload,q.payload FROM w m JOIN w p ON m.k {} p.k AND m.n=p.n{} "
+      "JOIN w q ON m.k {} q.k AND {}.n=q.n{} ORDER BY m.k,m.v";
+  // A batch size of one requires three reader batches on each successful neighbor scan.
+  // Place the anchor at the middle, first and last rank to cover both signed boundaries.
+  for (const auto& [order, equality, first_shift, second_from, second_shift, expected_rows] :
+       {std::tuple{"v", "=", "+1", "m", "-1", 3}, std::tuple{"v", "=", "-1", "p", "-1", 3},
+        std::tuple{"v", "=", "+1", "p", "+1", 3}, std::tuple{"k", "=", "+1", "m", "-1", 0},
+        std::tuple{"v", "IS NOT DISTINCT FROM", "+1", "m", "-1", 4}}) {
+    SCOPED_TRACE(
+        std::format("{} {} {} {} {}", order, equality, first_shift, second_from, second_shift));
+    const auto plan =
+        PlanOf(std::format(kSql, order, equality, first_shift, equality, second_from, second_shift),
+               table);
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    const auto has_neighbor_scan = [](const auto& walk, const ProfileNode& profile) -> bool {
+      return (profile.name() == "RankNeighbors" && profile.instances() != 0) ||
+             std::ranges::any_of(profile.children(),
+                                 [&](const auto* child) { return walk(walk, *child); });
+    };
+    ProfileNode profile;
+    auto active = BuildPhysicalPlan(*plan, &profile);
+    ASSERT_TRUE(active.ok()) << active.status();
+    std::atomic<bool> used = false;
+    const auto actual = Drain(**active, ExecContext{.batch_size = 1, .shared_window_used = &used});
+    ASSERT_TRUE(actual.ok()) << actual.status();
+    EXPECT_EQ((*actual)->num_rows(), expected_rows);
+    EXPECT_EQ(has_neighbor_scan(has_neighbor_scan, profile), expected_rows == 3)
+        << plan::Explain(*plan);
+
+    auto independent = BuildPhysicalPlan(*plan);
+    ASSERT_TRUE(independent.ok()) << independent.status();
+    const auto expected = Drain(**independent, ExecContext{});
+    ASSERT_TRUE(expected.ok()) << expected.status();
+    const auto named = (*actual)->RenameColumns((*expected)->ColumnNames());
+    ASSERT_TRUE(named.ok()) << named.status();
+    EXPECT_TRUE((*named)->Equals(**expected));
+  }
 }
 
 TEST_F(SharedBuildsTest, ProfilesTheProducerAndPointsEveryReaderAtIt) {

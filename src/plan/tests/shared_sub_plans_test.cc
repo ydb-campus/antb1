@@ -222,6 +222,50 @@ TEST(SharedSubPlansTest, SharesNoOrderedOrLimitedSubPlan) {
   }
 }
 
+TEST(SharedSubPlansTest, WindowSharingRequiresMatchingPeerAndPartitionRules) {
+  constexpr std::string_view kPair =
+      "WITH g AS (SELECT i64,i32,i16,SUM(d) AS d,MAX(s) AS s FROM t GROUP BY i64,i32,i16) "
+      "SELECT a.r,b.r FROM (SELECT i64, {} AS r FROM g) a "
+      "JOIN (SELECT i64, {} AS r FROM g) b ON a.i64=b.i64";
+  constexpr std::string_view kRank = "RANK() OVER (PARTITION BY i32 ORDER BY i64 NULLS LAST)";
+  const auto schema = testing::AllTypesSchema();
+  constexpr int64_t kRows = 20'000'000;
+  auto table = std::make_shared<testing::FakeTable>(schema, kRows);
+  for (const std::string& field : {std::string("i64"), std::string("i32"), std::string("i16")}) {
+    table->WithStats(0, schema->GetFieldIndex(field), {.min = 0, .max = 10, .rows = kRows});
+  }
+  Catalog catalog;
+  ASSERT_TRUE(catalog.Register("t", table).ok());
+  const auto shares_window = [&](std::string_view a, std::string_view b) {
+    const auto bound = BindSql(std::format(kPair, a, b), catalog);
+    EXPECT_TRUE(bound.ok()) << bound.status();
+    return bound.ok() && std::ranges::any_of(MaterializableSubPlans(Optimized(*bound)),
+                                             &SharedSubPlan::window_result);
+  };
+  EXPECT_TRUE(shares_window(kRank, kRank));
+  EXPECT_FALSE(shares_window(kRank, "RANK() OVER (PARTITION BY i32 ORDER BY i64 NULLS FIRST)"));
+  EXPECT_FALSE(shares_window(kRank, "RANK() OVER (PARTITION BY i32 ORDER BY i64 DESC)"));
+  EXPECT_FALSE(shares_window(kRank, "RANK() OVER (PARTITION BY i16 ORDER BY i64)"));
+  constexpr std::string_view kPrefix =
+      "SUM(i32) OVER (ORDER BY i64 ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)";
+  EXPECT_FALSE(shares_window(kPrefix, kPrefix));
+  EXPECT_FALSE(shares_window("AVG(d) OVER ()", "AVG(d) OVER ()"));
+  constexpr std::string_view kWideSum = "SUM(CAST(i64 AS HUGEINT)) OVER ()";
+  EXPECT_FALSE(shares_window(kWideSum, kWideSum));
+  for (const std::string_view eligible :
+       {"COUNT(*) OVER ()", "MIN(i64) OVER ()", "MAX(i16) OVER ()",
+        "AVG(CAST(i16 AS DECIMAL(9,2))) OVER ()"}) {
+    EXPECT_TRUE(shares_window(eligible, eligible)) << eligible;
+  }
+  for (const std::string_view ineligible :
+       {"MIN(d) OVER ()", "MAX(d) OVER ()", "AVG(CAST(i64 AS DECIMAL(38,2))) OVER ()",
+        "MAX(s) OVER ()"}) {
+    EXPECT_FALSE(shares_window(ineligible, ineligible)) << ineligible;
+  }
+  EXPECT_FALSE(shares_window("RANK() OVER (PARTITION BY i32,i16 ORDER BY i64)",
+                             "RANK() OVER (PARTITION BY i16,i32 ORDER BY i64)"));
+}
+
 // Three references give one group of three, not three groups of two.
 TEST(SharedSubPlansTest, GroupsEveryMemberTogether) {
   EXPECT_EQ(Groups("WITH g AS (SELECT i64 AS k, COUNT(*) AS n FROM t GROUP BY i64) "

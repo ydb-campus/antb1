@@ -79,6 +79,145 @@ TEST(Session, CountStarOverEveryFixtureTable) {
   }
 }
 
+TEST(Session, ReusesWindowResultsAcrossFilteredCteReaders) {
+  auto session = NewSession();
+  ASSERT_NE(session, nullptr);
+  arrow::Int64Builder keys;
+  ASSERT_TRUE(keys.AppendValues({1, 1, 2, 2, 2, 3}).ok());
+  const auto small_part = keys.Finish();
+  ASSERT_TRUE(small_part.ok()) << small_part.status();
+  const auto large_part = arrow::MakeArrayFromScalar(arrow::Int64Scalar(100), 1'000'000);
+  ASSERT_TRUE(large_part.ok()) << large_part.status();
+  // Only the small row group passes the scan filter. The remaining rows make sharing worthwhile.
+  arrow::ArrayVector parts(10, *large_part);
+  parts.insert(parts.begin(), *small_part);
+  const auto table = arrow::Table::Make(arrow::schema({arrow::field("k", arrow::int64())}),
+                                        {std::make_shared<arrow::ChunkedArray>(parts)});
+  const auto path =
+      (std::filesystem::path(::testing::TempDir()) / "antb1_shared_windows.parquet").string();
+  const auto file = arrow::io::FileOutputStream::Open(path);
+  ASSERT_TRUE(file.ok()) << file.status();
+  auto writer =
+      parquet::arrow::FileWriter::Open(*table->schema(), arrow::default_memory_pool(), *file);
+  ASSERT_TRUE(writer.ok()) << writer.status();
+  ASSERT_TRUE((*writer)->WriteTable(*table->Slice(0, 6), 6).ok());
+  ASSERT_TRUE((*writer)->WriteTable(*table->Slice(6), 1'000'000).ok());
+  ASSERT_TRUE((*writer)->Close().ok());
+  ASSERT_TRUE((*file)->Close().ok());
+  ASSERT_TRUE(session->RegisterParquet("t", {path}).ok());
+
+  const std::string sql =
+      "WITH g AS (SELECT k, SUM(k) AS total FROM t WHERE k<=3 GROUP BY k), "
+      "w AS (SELECT k, AVG(total) OVER () AS mean, MIN(k) OVER () AS first_key, "
+      "COUNT(*) OVER () AS groups, RANK() OVER (ORDER BY total) AS r FROM g) "
+      "SELECT COUNT(*) FROM w a JOIN w b ON a.k=b.k "
+      "WHERE a.k>=2 AND b.k<=2 AND a.r=3 AND b.r=3 AND a.mean=b.mean "
+      "AND a.first_key=1 AND b.first_key=1 AND a.groups=3 AND b.groups=3";
+  const auto count = Count(*session, sql);
+  ASSERT_TRUE(count.ok()) << count.status();
+  EXPECT_EQ(*count, 1);
+  const auto profile = session->ExplainAnalyze(sql);
+  ASSERT_TRUE(profile.ok()) << profile.status();
+  ASSERT_NE(profile->root, nullptr);
+  const auto* reader = FindNode(*profile->root, "Scan");
+  ASSERT_NE(reader, nullptr);
+  const auto* producer = reader->shared_producer();
+  ASSERT_NE(producer, nullptr);
+  EXPECT_NE(FindNode(*producer, "Window"), nullptr);
+
+  // An arbitrary HUGEINT group result cannot prove that the window's exact sum is
+  // independent of input order. The grouped result can still be shared.
+  for (const std::string_view expression :
+       {"MAX(CAST(k AS HUGEINT))", "SUM(CAST(k AS HUGEINT))", "SUM(k) + CAST(k AS HUGEINT)"}) {
+    SCOPED_TRACE(expression);
+    const std::string wide_sql = std::format(
+        "WITH g AS (SELECT k, {} AS n FROM t WHERE k<=3 GROUP BY k), "
+        "w AS (SELECT k, AVG(n) OVER () AS mean FROM g) "
+        "SELECT COUNT(*) FROM w a JOIN w b ON a.k=b.k WHERE a.mean=b.mean",
+        expression);
+    const auto wide_count = Count(*session, wide_sql);
+    ASSERT_TRUE(wide_count.ok()) << wide_count.status();
+    EXPECT_EQ(*wide_count, 3);
+    const auto wide_profile = session->ExplainAnalyze(wide_sql);
+    ASSERT_TRUE(wide_profile.ok()) << wide_profile.status();
+    ASSERT_NE(wide_profile->root, nullptr);
+    const auto* wide_reader = FindNode(*wide_profile->root, "Scan");
+    ASSERT_NE(wide_reader, nullptr);
+    const auto* wide_producer = wide_reader->shared_producer();
+    ASSERT_NE(wide_producer, nullptr);
+    EXPECT_EQ(FindNode(*wide_producer, "Window"), nullptr);
+  }
+
+  const std::string ordered_average =
+      "SELECT COUNT(*) FROM (SELECT k, AVG(total) OVER (PARTITION BY k) AS mean, "
+      "RANK() OVER (ORDER BY k,total) AS r "
+      "FROM (SELECT k,SUM(k) AS total FROM t WHERE k<=3 GROUP BY k) g) w "
+      "WHERE mean>0 AND r>0";
+  const auto ordered_count = Count(*session, ordered_average);
+  ASSERT_TRUE(ordered_count.ok()) << ordered_count.status();
+  EXPECT_EQ(*ordered_count, 3);
+  const auto ordered_profile = session->ExplainAnalyze(ordered_average);
+  ASSERT_TRUE(ordered_profile.ok()) << ordered_profile.status();
+  ASSERT_NE(ordered_profile->root, nullptr);
+  const auto* window = FindNode(*ordered_profile->root, "Window");
+  ASSERT_NE(window, nullptr);
+  EXPECT_TRUE(std::ranges::any_of(window->metrics(), [](const exec::ProfileMetric& metric) {
+    return metric.name == "rank_layout_average_rows" && metric.value == 3;
+  }));
+
+  for (const int step : {1, 2}) {
+    const std::string neighbors = std::format(
+        "WITH g AS (SELECT k, SUM(k) AS total FROM t WHERE k<=3 GROUP BY k), "
+        "w AS (SELECT k,total,RANK() OVER (ORDER BY k) AS n FROM g) "
+        "SELECT COUNT(*) FROM w m JOIN w a ON m.n=a.n+1 JOIN w b ON m.n=b.n-{}",
+        step);
+    const auto neighbor_count = Count(*session, neighbors);
+    ASSERT_TRUE(neighbor_count.ok()) << neighbor_count.status();
+    EXPECT_EQ(*neighbor_count, step == 1 ? 1 : 0);
+#ifdef ANTB1_INTEGRATION_HAVE_DUCKDB
+    if (step == 1) {
+      duckdb_database database = nullptr;
+      duckdb_connection connection = nullptr;
+      ASSERT_EQ(duckdb_open(nullptr, &database), DuckDBSuccess);
+      if (duckdb_connect(database, &connection) != DuckDBSuccess) {
+        duckdb_close(&database);
+        FAIL() << "could not connect to the DuckDB oracle";
+      }
+      const auto oracle_sql =
+          std::format("SET threads TO 1; CREATE VIEW t AS SELECT * FROM read_parquet('{}'); {}",
+                      path, neighbors);
+      duckdb_result oracle;
+      const auto status = duckdb_query(connection, oracle_sql.c_str(), &oracle);
+      if (status == DuckDBSuccess) {
+        auto* chunk = duckdb_fetch_chunk(oracle);
+        if (chunk != nullptr && duckdb_data_chunk_get_size(chunk) == 1) {
+          auto* const column = duckdb_data_chunk_get_vector(chunk, 0);
+          EXPECT_EQ(*static_cast<const int64_t*>(duckdb_vector_get_data(column)), *neighbor_count);
+        } else {
+          ADD_FAILURE() << "the DuckDB oracle did not return one count";
+        }
+        duckdb_destroy_data_chunk(&chunk);
+      }
+      duckdb_destroy_result(&oracle);
+      duckdb_disconnect(&connection);
+      duckdb_close(&database);
+      ASSERT_EQ(status, DuckDBSuccess);
+    }
+#endif
+    const auto neighbor_profile = session->ExplainAnalyze(neighbors);
+    ASSERT_TRUE(neighbor_profile.ok()) << neighbor_profile.status();
+    ASSERT_NE(neighbor_profile->root, nullptr);
+    const auto* neighbor_scan = FindNode(*neighbor_profile->root, "RankNeighbors");
+    if (step == 1) {
+      ASSERT_NE(neighbor_scan, nullptr);
+      EXPECT_EQ(neighbor_scan->rows(), 1);
+    } else {
+      EXPECT_EQ(neighbor_scan, nullptr);
+      EXPECT_NE(FindNode(*neighbor_profile->root, "HashJoin"), nullptr);
+    }
+  }
+}
+
 TEST(Session, AntiJoinFromLeftJoinKeepsOnlyUnmatchedRows) {
   auto session = NewSession();
   ASSERT_NE(session, nullptr);
@@ -280,8 +419,8 @@ TEST(Session, KeyedMembershipMarkRejectsUnsupportedPlacement) {
                   "WHERE m.fl_row = o.fl_row AND (m.fl_row IN (SELECT i.fl_row FROM fleet i "
                   "WHERE i.fl_zone = m.fl_zone AND i.fl_model = o.fl_model) OR m.fl_row = 0))",
                   "further out than the enclosing one"},
-        std::pair{"SELECT COUNT(*) FROM fleet o GROUP BY o.fl_zone HAVING o.fl_zone = 0 OR "
-                  "o.fl_zone IN (SELECT i.fl_zone FROM fleet i WHERE i.fl_model = o.fl_zone)",
+        std::pair{"SELECT COUNT(*) FROM fleet o HAVING COUNT(*) = 0 OR "
+                  "MIN(o.fl_zone) IN (SELECT i.fl_zone FROM fleet i WHERE i.fl_model = o.fl_zone)",
                   "a correlated subquery in HAVING"},
         std::pair{"SELECT COUNT(*) FROM edge o WHERE o.i32 IN (SELECT i.i32 FROM edge i "
                   "WHERE i.i16 = o.i16 AND 1.0/o.d < i.i32) OR o.id = 0",

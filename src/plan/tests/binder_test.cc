@@ -1267,6 +1267,15 @@ INSTANTIATE_TEST_SUITE_P(
         ErrorCase{"SELECT COUNT(*) FROM t HAVING COUNT(*) > "
                   "(SELECT COUNT(*) FROM u WHERE u.i32 = t.i32)",
                   kUnsupported, "(", "a correlated subquery in HAVING is not supported"},
+        ErrorCase{"SELECT COUNT(*) FROM t HAVING MIN(t.i32) IN "
+                  "(SELECT u.i32 FROM u WHERE u.i16 = t.i16)",
+                  kUnsupported, "IN", "a correlated subquery in HAVING is not supported"},
+        ErrorCase{"SELECT t.i16 FROM t GROUP BY t.i16, t.i64 HAVING CAST(t.i64 AS SMALLINT) IN "
+                  "(SELECT u.i16 FROM u WHERE u.i16 = t.i16)",
+                  kUnsupported, "IN", "potentially failing probe"},
+        ErrorCase{"SELECT t.i16 FROM t GROUP BY t.i16, t.i32 HAVING t.i32 + 1 NOT IN "
+                  "(SELECT u.i32 FROM u WHERE u.i16 = t.i16)",
+                  kUnsupported, "NOT IN", "potentially failing probe"},
         ErrorCase{"SELECT RANK() OVER (), (SELECT COUNT(*) FROM u WHERE u.i32 = t.i32) "
                   "FROM t GROUP BY t.i32",
                   kUnsupported, "(", "W11g/SQ17"},
@@ -1274,14 +1283,8 @@ INSTANTIATE_TEST_SUITE_P(
                   "(SELECT COUNT(*) FROM u WHERE u.i32 = t.i32)",
                   kUnsupported, "(", "W11g/SQ17"},
         // ADR 0041's decision 23: an aggregate in a WHERE or ON inside a subquery that a HAVING
-        // encloses belongs to the nearest block whose columns it reads. The enclosing block's,
-        // through its HAVING, is an outer aggregate (SQ13); one of the subquery's own columns, of
-        // no column, a mix, or one owned through a WHERE nearer in, is DuckDB's bind error.
-        ErrorCase{"SELECT i16 FROM t GROUP BY i16 HAVING (SELECT COUNT(*) FROM u WHERE u.i32 < "
-                  "SUM(t.i32)) > 3",
-                  kUnsupported, "SUM(t.i32)",
-                  "an aggregate of an enclosing query block's columns inside a subquery is not "
-                  "supported"},
+        // encloses belongs to the nearest block whose columns it reads. A reference skipping
+        // a block still exits 4. Local aggregates in WHERE produce DuckDB's bind error.
         ErrorCase{"SELECT i16 FROM t GROUP BY i16 HAVING (SELECT COUNT(*) FROM u WHERE u.i32 < "
                   "(SELECT MAX(ok.i16) FROM ok WHERE ok.i16 > SUM(t.i32))) > 3",
                   kUnsupported, "SUM(t.i32)",
@@ -1303,25 +1306,11 @@ INSTANTIATE_TEST_SUITE_P(
                   "SUM(u.i32 + t.i32) IN (SELECT ok.i16 FROM ok))",
                   kBind, "SUM(u.i32 + t.i32)", "WHERE clause cannot contain aggregates!"},
         ErrorCase{"SELECT i16 FROM t GROUP BY i16 HAVING COUNT(*) > (SELECT COUNT(*) FROM u WHERE "
-                  "SUM(t.i32) IN (SELECT ok.i16 FROM ok))",
-                  kUnsupported, "SUM(t.i32)",
-                  "an aggregate of an enclosing query block's columns inside a subquery is not "
-                  "supported"},
-        ErrorCase{"SELECT i16 FROM t GROUP BY i16 HAVING COUNT(*) > (SELECT COUNT(*) FROM u WHERE "
                   "u.i32 < (SELECT MAX(ok.i16) FROM ok WHERE ok.i16 > SUM(u.i32)))",
                   kBind, "SUM(u.i32)", "WHERE clause cannot contain aggregates!"},
         // SQ2b: under a subquery in the select list or ORDER BY too, the owner's place deciding:
         // its select list or ORDER BY an outer aggregate, its GROUP BY or an aggregate's argument
         // DuckDB's bind error of each.
-        ErrorCase{"SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < MAX(t.i32)) FROM t", kUnsupported,
-                  "MAX(t.i32)",
-                  "an aggregate of an enclosing query block's columns inside a subquery is not "
-                  "supported"},
-        ErrorCase{"SELECT i16 FROM t GROUP BY i16 ORDER BY (SELECT COUNT(*) FROM u WHERE u.i32 < "
-                  "MAX(t.i32))",
-                  kUnsupported, "MAX(t.i32)",
-                  "an aggregate of an enclosing query block's columns inside a subquery is not "
-                  "supported"},
         ErrorCase{"SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < MAX(t.i32)) AS n FROM t GROUP BY n",
                   kBind, "MAX(t.i32)", "GROUP BY clause cannot contain aggregates!"},
         ErrorCase{"SELECT i16, (SELECT SUM(u.i32 * (SELECT COUNT(*) FROM ok WHERE ok.i16 < "
@@ -1338,9 +1327,15 @@ INSTANTIATE_TEST_SUITE_P(
                   "MIN(t.i32)", "WHERE clause cannot contain aggregates!"},
         ErrorCase{"SELECT COUNT(*) FROM t GROUP BY (SELECT MAX(t.i32) FROM u)", kBind, "MAX(t.i32)",
                   "GROUP BY clause cannot contain aggregates!"},
-        ErrorCase{"SELECT (SELECT MAX(t.i32) FROM u) FROM t", kUnsupported, "MAX(t.i32)",
-                  "an aggregate of an enclosing query block's columns inside a subquery is not "
-                  "supported"},
+        ErrorCase{"SELECT t.i16 AS grp, (SELECT COUNT(*) FROM u WHERE u.i16 < MAX(grp)) "
+                  "FROM t GROUP BY t.i16",
+                  kUnsupported, "grp", "correlation through an enclosing select alias"},
+        ErrorCase{"SELECT t.i16 AS ok, (SELECT COUNT(*) FROM ok WHERE ok.i16 = OK) "
+                  "FROM t GROUP BY t.i16",
+                  kUnsupported, "OK", "row-valued FROM references are not supported"},
+        ErrorCase{"SELECT t.i16 AS t, (SELECT COUNT(*) FROM ok WHERE ok.i16 = T) "
+                  "FROM t GROUP BY t.i16",
+                  kUnsupported, "T", "row-valued FROM references are not supported"},
         // A correlated value inside a FULL JOIN's left input remains unsupported.
         ErrorCase{"SELECT t.i16 FROM t JOIN u ON t.i16 = u.i16 AND u.i32 > (SELECT MIN(dec.i) FROM "
                   "dec WHERE dec.i = u.i32) + 1 FULL JOIN ok ON u.i16 = ok.i16",
@@ -9034,6 +9029,156 @@ TEST(BinderTest, GroupedExistsRetainsMarksWhenEvaluationOrderMatters) {
     const auto explain = Explain(*bound);
     EXPECT_EQ(CountOf(explain, "DependentJoin MARK"), marks) << explain;
   }
+}
+
+TEST(BinderTest, GroupedMembershipMarkSharedAcrossClausesAndPolarities) {
+  const auto bound = BindSql(
+      "SELECT CASE WHEN t.i32 IN (SELECT u.i32 FROM u WHERE u.i16 = t.i16) THEN 1 ELSE 0 "
+      "END FROM t GROUP BY t.i16, t.i32 "
+      "HAVING COUNT(*) > 1 OR t.i32 NOT IN (SELECT u.i32 FROM u WHERE u.i16 = t.i16) "
+      "ORDER BY CASE WHEN t.i32 IN (SELECT u.i32 FROM u WHERE u.i16 = t.i16) THEN 1 ELSE 0 END",
+      MakeCatalog());
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto explain = Explain(*bound);
+  EXPECT_EQ(CountOf(explain, "DependentJoin NULL-AWARE MARK"), 1U) << explain;
+  EXPECT_TRUE(FreeVariables(*bound->root).empty()) << explain;
+  const auto optimized = Optimize(*bound);
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+  EXPECT_EQ(PositionMismatch(*optimized), std::nullopt) << Explain(*optimized);
+}
+
+TEST(BinderTest, GroupedMembershipConjunctUsesMatchedBinding) {
+  for (const bool negated : {false, true}) {
+    const auto bound =
+        BindSql(std::format("SELECT t.i16 FROM t GROUP BY t.i16, t.i32 HAVING t.i32 {}IN "
+                            "(SELECT u.i32 FROM u WHERE u.i16 = t.i16)",
+                            negated ? "NOT " : ""),
+                MakeCatalog());
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto explain = Explain(*bound);
+    EXPECT_EQ(CountOf(explain, negated ? "DependentJoin ANTI" : "DependentJoin SEMI"), 1U)
+        << explain;
+    EXPECT_TRUE(FreeVariables(*bound->root).empty()) << explain;
+    const auto optimized = Optimize(*bound);
+    ASSERT_TRUE(optimized.ok()) << optimized.status();
+    const auto physical_input = Explain(*optimized);
+    EXPECT_EQ(CountOf(physical_input, negated ? "Join ANTI" : "Join SEMI"), negated ? 2U : 1U)
+        << physical_input;
+    EXPECT_EQ(PositionMismatch(*optimized), std::nullopt) << Explain(*optimized);
+  }
+}
+
+TEST(BinderTest, ConsecutiveGroupedMembershipAndExistsUseSemiJoins) {
+  constexpr std::string_view kIn = "t.i32 IN (SELECT u.i32 FROM u WHERE u.i16 = t.i16)";
+  constexpr std::string_view kOtherIn = "t.i16 IN (SELECT u.i16 FROM u WHERE u.i32 = t.i32)";
+  constexpr std::string_view kExists = "EXISTS (SELECT 1 FROM u WHERE u.i32 = t.i32)";
+  for (const auto& [first, second] :
+       {std::pair{kIn, kExists}, std::pair{kExists, kIn}, std::pair{kIn, kOtherIn}}) {
+    const auto sql =
+        std::format("SELECT t.i16 FROM t GROUP BY t.i16, t.i32 HAVING {} AND {}", first, second);
+    SCOPED_TRACE(sql);
+    const auto bound = BindSql(sql, MakeCatalog());
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto optimized = Optimize(*bound);
+    ASSERT_TRUE(optimized.ok()) << optimized.status();
+    const auto explain = Explain(*optimized);
+    EXPECT_EQ(CountOf(explain, "Join SEMI"), 2U) << explain;
+    EXPECT_EQ(PositionMismatch(*optimized), std::nullopt) << explain;
+  }
+}
+
+TEST(BinderTest, GroupedMembershipWidensTheCorrelationKeyForALeftBuild) {
+  auto catalog = MakeCatalog();
+  ASSERT_TRUE(
+      catalog.Register("tiny", std::make_shared<FakeTable>(testing::AllTypesSchema(), 6)).ok());
+  ASSERT_TRUE(
+      catalog.Register("large", std::make_shared<FakeTable>(testing::AllTypesSchema(), 8192)).ok());
+  const auto bound = BindSql(
+      "SELECT o.i32 FROM tiny o GROUP BY o.i16, o.i32 "
+      "HAVING o.i32 IN (SELECT i.i32 FROM large i WHERE i.i32 = o.i16)",
+      catalog);
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto optimized = Optimize(*bound);
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+  const auto* join = testing::FirstJoin(*optimized);
+  ASSERT_NE(join, nullptr) << Explain(*optimized);
+  EXPECT_EQ(join->kind, JoinKind::kSemi);
+  EXPECT_EQ(join->build, BuildSide::kLeft);
+  EXPECT_EQ(PositionMismatch(*optimized), std::nullopt) << Explain(*optimized);
+}
+
+TEST(BinderTest, GroupedMembershipConjunctSharesMarkWithSelectAndOrderBy) {
+  for (const char* sql :
+       {"SELECT CASE WHEN t.i32 IN (SELECT u.i32 FROM u WHERE u.i16 = t.i16) THEN 1 ELSE 0 "
+        "END FROM t GROUP BY t.i16, t.i32 "
+        "HAVING t.i32 IN (SELECT u.i32 FROM u WHERE u.i16 = t.i16)",
+        "SELECT t.i32 FROM t GROUP BY t.i16, t.i32 "
+        "HAVING t.i32 IN (SELECT u.i32 FROM u WHERE u.i16 = t.i16) "
+        "ORDER BY CASE WHEN t.i32 NOT IN (SELECT u.i32 FROM u WHERE u.i16 = t.i16) "
+        "THEN 0 ELSE 1 END",
+        "SELECT t.i32 FROM t GROUP BY t.i16, t.i32 "
+        "HAVING t.i32 IN (SELECT u.i32 FROM u WHERE u.i16 = t.i16) "
+        "AND t.i32 IN (SELECT u.i32 FROM u WHERE u.i16 = t.i16)"}) {
+    SCOPED_TRACE(sql);
+    const auto bound = BindSql(sql, MakeCatalog());
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto explain = Explain(*bound);
+    EXPECT_EQ(CountOf(explain, "DependentJoin NULL-AWARE MARK"), 1U) << explain;
+    EXPECT_EQ(CountOf(explain, "DependentJoin SEMI"), 0U) << explain;
+    const auto optimized = Optimize(*bound);
+    ASSERT_TRUE(optimized.ok()) << optimized.status();
+    EXPECT_EQ(PositionMismatch(*optimized), std::nullopt) << Explain(*optimized);
+  }
+}
+
+TEST(BinderTest, AnEnclosingAggregateDoesNotMakeTheChildSingleRow) {
+  const auto bound = BindSql("SELECT (SELECT MAX(t.i32) FROM u) FROM t", MakeCatalog());
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto explain = Explain(*bound);
+  EXPECT_EQ(CountOf(explain, "DependentJoin SINGLE"), 1U) << explain;
+  EXPECT_EQ(CountOf(explain, "Aggregate MAX(i32)"), 1U) << explain;
+  EXPECT_TRUE(FreeVariables(*bound->root).empty()) << explain;
+  EXPECT_EQ(PositionMismatch(*bound), std::nullopt) << explain;
+}
+
+TEST(BinderTest, AForwardedAggregateReusesTheOwnerSelectAggregate) {
+  const auto bound = BindSql(
+      "SELECT MAX(t.i32), (SELECT COUNT(*) FROM u WHERE u.i32 = MAX(t.i32)) FROM t", MakeCatalog());
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto explain = Explain(*bound);
+  EXPECT_EQ(CountOf(explain, "DependentJoin ONE-ROW"), 1U) << explain;
+  EXPECT_EQ(CountOf(explain, "MAX(i32)"), 1U) << explain;
+  const auto optimized = Optimize(*bound);
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+  EXPECT_EQ(PositionMismatch(*optimized), std::nullopt) << Explain(*optimized);
+}
+
+TEST(BinderTest, AnEnclosingAliasReadsTheGroupingOutput) {
+  const auto bound = BindSql(
+      "SELECT t.i16 AS grp, (SELECT COUNT(*) FROM u WHERE u.i16 = grp) "
+      "FROM t GROUP BY t.i16",
+      MakeCatalog());
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  EXPECT_TRUE(FreeVariables(*bound->root).empty()) << Explain(*bound);
+  EXPECT_EQ(PositionMismatch(*bound), std::nullopt) << Explain(*bound);
+  const auto optimized = Optimize(*bound);
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+  EXPECT_EQ(PositionMismatch(*optimized), std::nullopt) << Explain(*optimized);
+}
+
+TEST(BinderTest, AnEnclosingAliasSharesAValidatedScalarAcrossClauses) {
+  const auto bound = BindSql(
+      "SELECT t.i16 AS k, (SELECT COUNT(*) FROM u WHERE u.i16 = k) AS n FROM t "
+      "GROUP BY k HAVING (SELECT COUNT(*) FROM u WHERE u.i16 = k) > 0 "
+      "ORDER BY (SELECT COUNT(*) FROM u WHERE u.i16 = k), 1",
+      MakeCatalog());
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto explain = Explain(*bound);
+  EXPECT_EQ(CountOf(explain, "DependentJoin ONE-ROW"), 1U) << explain;
+  const auto optimized = Optimize(*bound);
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+  EXPECT_EQ(CountOf(Explain(*optimized), "Scan table=u"), 1U) << Explain(*optimized);
+  EXPECT_EQ(PositionMismatch(*optimized), std::nullopt) << Explain(*optimized);
 }
 
 TEST(BinderTest, GroupedScalarValueIsSharedBySelectHavingAndOrderBy) {
