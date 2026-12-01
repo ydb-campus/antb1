@@ -18,11 +18,11 @@
 
 namespace antb1::exec {
 
-class UnionDistinct;
+class DistinctSet;
 
 // UNION [DISTINCT], INTERSECT [ALL] and EXCEPT [ALL] of one or more inputs, one tree of them
-// (plan::SetOperationNode, docs/adr/0039-set-operations.md). A pure union routes large
-// windows by normalized key and keeps original rows at their first input position.
+// (plan::SetOperationNode, docs/adr/0039-set-operations.md). Pure unions and eligible distinct
+// intersections route windows by normalized key and keep original rows at their first position.
 //
 // Mixed formulas use one GroupTable keyed on every column. The inputs are read in written
 // order, one at a time as UnionAllOperator reads them -- input k opens after input k - 1 has
@@ -85,7 +85,7 @@ class SetOperationOperator final : public Operator {
   bool all_root_ = false;  // the root is INTERSECT ALL or EXCEPT ALL: copies, normalized keys
   std::shared_ptr<arrow::Schema> schema_;
 
-  std::unique_ptr<UnionDistinct> distinct_;
+  std::unique_ptr<DistinctSet> distinct_;
   ExecContext ctx_;  // a copy: the inputs are opened after Open has returned
   bool opened_ = false;
   bool built_ = false;

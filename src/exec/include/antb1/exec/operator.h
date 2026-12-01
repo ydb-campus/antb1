@@ -66,6 +66,9 @@ struct ExecContext {
   std::atomic<bool>* shared_window_used = nullptr;
   // Only a shared window producer can publish a sorted layout for its readers.
   RankNeighborLayout* rank_neighbors = nullptr;
+  // Set when a set operation uses partition windows. Without a retry boundary, use its
+  // streaming implementation for a bounded query.
+  std::atomic<bool>* partitioned_set_used = nullptr;
 };
 
 // A guarded join order exceeded its intermediate build size. Retry the original logical plan.

@@ -164,7 +164,8 @@ arrow::Result<QueryResult> Session::Execute(std::string_view sql) {
                           .budget = memory_.get(),
                           .ready_probe_used = speculative_memory_used,
                           .composite_filter_used = speculative_memory_used,
-                          .shared_window_used = speculative_memory_used};
+                          .shared_window_used = speculative_memory_used,
+                          .partitioned_set_used = speculative_memory_used};
     ARROW_ASSIGN_OR_RAISE(auto op, exec::BuildPhysicalPlan(chosen));
     return exec::Drain(*op, ctx);
   };
@@ -219,7 +220,8 @@ arrow::Result<QueryProfile> Session::ExplainAnalyze(std::string_view sql) {
                           .budget = memory_.get(),
                           .ready_probe_used = speculative_memory_used,
                           .composite_filter_used = speculative_memory_used,
-                          .shared_window_used = speculative_memory_used};
+                          .shared_window_used = speculative_memory_used,
+                          .partitioned_set_used = speculative_memory_used};
     ARROW_ASSIGN_OR_RAISE(auto table, exec::Drain(*op, ctx));
     return table->num_rows();
   };
