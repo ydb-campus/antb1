@@ -9,6 +9,7 @@
 #include <format>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -2364,6 +2365,136 @@ arrow::Result<ArrayPtr> EvaluateReusing(const plan::Expr& expr, const arrow::Rec
   return values;
 }
 
+// Mutually exclusive CASE indicators over the same INTEGER or BIGINT expression can classify
+// each row once. Keep the existing INTEGER columns so the aggregate consumes its usual inputs.
+struct CaseBucket {
+  int64_t first;
+  int64_t last;
+  std::size_t output;
+};
+
+bool IntersectBucket(const plan::Expr& condition, const plan::Expr*& input, Int128& first,
+                     Int128& last) {
+  const auto* test = std::get_if<plan::PredicateExpr>(&condition.node);
+  if (test == nullptr || test->predicate.kind != plan::Predicate::Kind::kCompare ||
+      test->operands.size() != 1 || test->predicate.op == plan::CompareOp::kNe) {
+    return false;
+  }
+  const plan::Expr& operand = *test->operands.front();
+  const plan::Constant& constant = test->predicate.constant;
+  const auto* bound = std::get_if<Int128>(&constant.value);
+  if (bound == nullptr || constant.type != operand.type ||
+      *bound < std::numeric_limits<int64_t>::min() ||
+      *bound > std::numeric_limits<int64_t>::max() ||
+      (operand.type != plan::LogicalType::kInteger && operand.type != plan::LogicalType::kBigInt) ||
+      (input != nullptr && !plan::SameExpr(*input, operand))) {
+    return false;
+  }
+  input = &operand;
+  const auto op = test->predicate.op;
+  if (op == plan::CompareOp::kEq || op == plan::CompareOp::kGe || op == plan::CompareOp::kGt) {
+    first = std::max(first, *bound + (op == plan::CompareOp::kGt ? 1 : 0));
+  }
+  if (op == plan::CompareOp::kEq || op == plan::CompareOp::kLe || op == plan::CompareOp::kLt) {
+    last = std::min(last, *bound - (op == plan::CompareOp::kLt ? 1 : 0));
+  }
+  return first <= last;
+}
+
+bool CaseBucketBounds(const plan::Expr& condition, const plan::Expr*& input, Int128& first,
+                      Int128& last) {
+  const auto* both = std::get_if<plan::BoolExpr>(&condition.node);
+  if (both == nullptr) {
+    return IntersectBucket(condition, input, first, last);
+  }
+  return both->op == plan::BoolOp::kAnd && both->args.size() == 2 &&
+         IntersectBucket(*both->args[0], input, first, last) &&
+         IntersectBucket(*both->args[1], input, first, last);
+}
+
+struct CaseBuckets {
+  const plan::Expr* input = nullptr;
+  std::vector<CaseBucket> buckets;
+};
+
+std::optional<CaseBuckets> FindCaseBuckets(const std::vector<plan::ExprPtr>& exprs) {
+  if (exprs.size() < 2) {
+    return std::nullopt;
+  }
+  CaseBuckets result;
+  for (std::size_t i = 0; i < exprs.size(); ++i) {
+    const plan::Expr& expr = *exprs[i];
+    const auto* branch = std::get_if<plan::CaseExpr>(&expr.node);
+    if (expr.type != plan::LogicalType::kInteger || branch == nullptr ||
+        branch->whens.size() != 1 || branch->whens.front() == nullptr ||
+        branch->thens.size() != 1 || branch->thens.front() == nullptr ||
+        branch->otherwise == nullptr || UnscaledConstant(*branch->thens.front()) != 1 ||
+        UnscaledConstant(*branch->otherwise) != 0 || branch->thens.front()->type != expr.type ||
+        branch->otherwise->type != expr.type) {
+      return std::nullopt;
+    }
+    Int128 first = std::numeric_limits<int64_t>::min();
+    Int128 last = std::numeric_limits<int64_t>::max();
+    if (!CaseBucketBounds(*branch->whens.front(), result.input, first, last)) {
+      return std::nullopt;
+    }
+    // The intersection is nonempty and starts within the signed 64-bit domain.
+    result.buckets.push_back(
+        {.first = static_cast<int64_t>(first), .last = static_cast<int64_t>(last), .output = i});
+  }
+  std::ranges::sort(result.buckets, {}, &CaseBucket::first);
+  for (std::size_t i = 1; i < result.buckets.size(); ++i) {
+    if (result.buckets[i - 1].last >= result.buckets[i].first) {
+      return std::nullopt;
+    }
+  }
+  return result;
+}
+
+template <typename Array>
+void ClassifyCaseBuckets(const Array& values, std::span<const CaseBucket> buckets,
+                         std::span<int32_t* const> outputs) {
+  for (int64_t row = 0; row < values.length(); ++row) {
+    if (!values.IsValid(row)) {
+      continue;  // A NULL comparison takes the ELSE (zero) in every CASE.
+    }
+    const int64_t value = values.Value(row);
+    const auto bucket = std::ranges::lower_bound(buckets, value, {}, &CaseBucket::last);
+    if (bucket != buckets.end() && value >= bucket->first) {
+      outputs[bucket->output][row] = 1;
+    }
+  }
+}
+
+arrow::Status AppendCaseBuckets(const CaseBuckets& plan, const arrow::RecordBatch& rows,
+                                arrow::MemoryPool* pool, arrow::ArrayVector& columns) {
+  // The first CASE's first comparison already evaluates this input on every selected row.
+  // Evaluating it once here therefore preserves checked arithmetic errors and short circuiting.
+  ARROW_ASSIGN_OR_RAISE(const ArrayPtr values, EvaluateReusing(*plan.input, rows, {}, pool));
+  constexpr auto kWidth = static_cast<int64_t>(sizeof(int32_t));
+  if (rows.num_rows() > std::numeric_limits<int64_t>::max() / kWidth) {
+    return arrow::Status::CapacityError("CASE bucket output size overflow");
+  }
+  const int64_t bytes = rows.num_rows() * kWidth;
+  std::vector<int32_t*> outputs;
+  outputs.reserve(plan.buckets.size());
+  for (std::size_t i = 0; i < plan.buckets.size(); ++i) {
+    ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Buffer> buffer,
+                          arrow::AllocateBuffer(bytes, pool));
+    auto* output = buffer->mutable_data_as<int32_t>();
+    std::fill_n(output, rows.num_rows(), 0);
+    outputs.push_back(output);
+    columns.push_back(arrow::MakeArray(
+        arrow::ArrayData::Make(arrow::int32(), rows.num_rows(), {nullptr, std::move(buffer)}, 0)));
+  }
+  if (values->type_id() == arrow::Type::INT32) {
+    ClassifyCaseBuckets(static_cast<const arrow::Int32Array&>(*values), plan.buckets, outputs);
+  } else {
+    ClassifyCaseBuckets(static_cast<const arrow::Int64Array&>(*values), plan.buckets, outputs);
+  }
+  return arrow::Status::OK();
+}
+
 arrow::FieldVector ComputedFields(const arrow::Schema& input,
                                   const std::vector<plan::ExprPtr>& exprs) {
   arrow::FieldVector fields = input.fields();
@@ -2371,6 +2502,30 @@ arrow::FieldVector ComputedFields(const arrow::Schema& input,
     fields.push_back(arrow::field("e" + std::to_string(i), plan::ToArrow(exprs[i]->type)));
   }
   return fields;
+}
+
+// Compact the columns the compute and its aggregate actually read. Keep typed placeholders
+// in the other slots so resolved expression and aggregate indices still name the same fields.
+arrow::Result<Batch> MaterializeLive(const Batch& in, const std::vector<int>& live,
+                                     arrow::MemoryPool* pool) {
+  ARROW_ASSIGN_OR_RAISE(auto projected, in.data->SelectColumns(live));
+  ARROW_ASSIGN_OR_RAISE(auto rows,
+                        Materialize({.data = projected, .selection = in.selection}, pool));
+  arrow::ArrayVector columns;
+  columns.reserve(Narrow<std::size_t>(in.data->num_columns()));
+  std::size_t next = 0;
+  for (int i = 0; i < in.data->num_columns(); ++i) {
+    if (next < live.size() && live[next] == i) {
+      columns.push_back(rows->column(Narrow<int>(next++)));
+    } else {
+      ARROW_ASSIGN_OR_RAISE(auto unused, arrow::MakeArrayOfNull(in.data->schema()->field(i)->type(),
+                                                                rows->num_rows(), pool));
+      columns.push_back(std::move(unused));
+    }
+  }
+  return Batch{
+      .data = arrow::RecordBatch::Make(in.data->schema(), rows->num_rows(), std::move(columns)),
+      .selection = {}};
 }
 
 }  // namespace
@@ -2392,23 +2547,28 @@ arrow::Result<Batch> ComputeBatch(const Batch& in, const std::vector<plan::ExprP
   // Only the selected rows are computed: an expression never fails on a row a filter dropped.
   ARROW_ASSIGN_OR_RAISE(auto rows, Materialize(in, pool));
   arrow::ArrayVector columns = rows->columns();
-  // Each expression may read the values of an earlier one of this node that it is, rather than
-  // computing the same subtree again (ComputedExpr). Order is the node's own, so the error a batch
-  // raises does not move.
-  std::vector<ComputedExpr> computed;
-  computed.reserve(exprs.size());
-  for (const plan::ExprPtr& expr : exprs) {
-    ARROW_ASSIGN_OR_RAISE(auto values, EvaluateReusing(*expr, *rows, computed, pool));
-    computed.push_back(ComputedExpr{.expr = expr.get(), .values = values});
-    columns.push_back(std::move(values));
+  if (const auto buckets = FindCaseBuckets(exprs); buckets.has_value()) {
+    ARROW_RETURN_NOT_OK(AppendCaseBuckets(*buckets, *rows, pool, columns));
+  } else {
+    // Each expression can reuse the values of an earlier output (ComputedExpr). Keep the node's
+    // evaluation order so the first error a batch raises stays the same.
+    std::vector<ComputedExpr> computed;
+    computed.reserve(exprs.size());
+    for (const plan::ExprPtr& expr : exprs) {
+      ARROW_ASSIGN_OR_RAISE(auto values, EvaluateReusing(*expr, *rows, computed, pool));
+      computed.push_back(ComputedExpr{.expr = expr.get(), .values = values});
+      columns.push_back(std::move(values));
+    }
   }
   return Batch{.data = arrow::RecordBatch::Make(schema, rows->num_rows(), std::move(columns)),
                .selection = {}};
 }
 
-ComputeOperator::ComputeOperator(std::unique_ptr<Operator> input, std::vector<plan::ExprPtr> exprs)
+ComputeOperator::ComputeOperator(std::unique_ptr<Operator> input, std::vector<plan::ExprPtr> exprs,
+                                 std::vector<int> live_input)
     : input_(std::move(input)),
       exprs_(std::move(exprs)),
+      live_input_(std::move(live_input)),
       schema_(ComputedSchema(*input_->output_schema(), exprs_)) {}
 
 arrow::Status ComputeOperator::Open(ExecContext& ctx) {
@@ -2420,6 +2580,9 @@ arrow::Result<Batch> ComputeOperator::Next() {
   ARROW_ASSIGN_OR_RAISE(Batch in, input_->Next());
   if (in.end()) {
     return in;
+  }
+  if (in.selection != nullptr && !live_input_.empty()) {
+    ARROW_ASSIGN_OR_RAISE(in, MaterializeLive(in, live_input_, pool_));
   }
   return ComputeBatch(in, exprs_, schema_, pool_);
 }

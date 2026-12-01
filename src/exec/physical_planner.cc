@@ -6,6 +6,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -66,6 +67,8 @@ struct PipelineBuilds {
   std::vector<const plan::JoinNode*> joins;
   // A payload read only by the grouped consumer directly above the pipeline's first join.
   std::optional<int> grouped_lookup;
+  const plan::ComputeNode* compact_compute = nullptr;
+  std::vector<int> live_compute_input;
   std::vector<std::shared_ptr<JoinBuild>> builds;  // of each join
 
   // The build of `join`; nullptr if it is none of the pipeline's joins.
@@ -109,7 +112,7 @@ struct AggregateFilter {
 OperatorResult Build(const plan::LogicalNodePtr& node, std::optional<int64_t> part = std::nullopt,
                      ProfileNode* slot = nullptr, const LateScan* late = nullptr,
                      const PartitionTopN* top_n = nullptr, const PipelineBuilds* builds = nullptr,
-                     const AggregateFilter* above = nullptr);
+                     const AggregateFilter* above = nullptr, bool keep_dense_probe = false);
 // The operator profiled into `slot` (with the node's EXPLAIN line when it has no detail yet); the
 // operator itself without a slot.
 OperatorResult Profiled(OperatorResult op, const plan::LogicalNodePtr& node, ProfileNode* slot);
@@ -359,49 +362,120 @@ struct DictionaryGroupKey {
   std::shared_ptr<GroupKeyDictionary> dictionary;
 };
 
-// The period producer only uses this lookup payload as a group key. Its join key stays
-// unchanged. Limit encoding to small build scans, where interning runs on far fewer rows
-// than the grouping over the fact side.
-std::optional<DictionaryGroupKey> FindDictionaryGroupKey(const plan::GroupAggregateNode& group) {
-  const auto* lookup = std::get_if<plan::JoinNode>(group.input.get());
-  if (group.aggregates.size() != 1 || group.aggregates.front().kind != plan::AggKind::kSum ||
-      lookup == nullptr || lookup->kind != plan::JoinKind::kInner ||
-      lookup->build != plan::BuildSide::kRight || lookup->keys.size() != 1 ||
-      !lookup->residual.empty() || lookup->verify_dimension_business_field) {
+// Encode a lookup payload used only as a group key. Interning on the build preserves equality
+// across join keys with the same label, and the join still probes with its original key.
+std::optional<DictionaryGroupKey> FindDictionaryGroupKey(const plan::GroupAggregateNode& group,
+                                                         const plan::ScanNode& fact,
+                                                         const plan::JoinNode& lookup,
+                                                         std::span<const int> other_reads) {
+  if (lookup.verify_dimension_business_field) {
     return std::nullopt;
   }
-  const auto* period = std::get_if<plan::JoinNode>(lookup->left.get());
-  const auto* build = std::get_if<plan::ScanNode>(lookup->right.get());
-  if (period == nullptr || !period->routes_periods || build == nullptr || build->table == nullptr) {
+  const auto* build_scan = PipelineScan(lookup.right);
+  if (build_scan == nullptr) {
     return std::nullopt;
   }
-  constexpr int64_t kMaxDictionaryRows = 1'000'000;
-  const auto rows = build->table->exact_row_count();
-  const auto* fact = std::get_if<plan::ScanNode>(period->left.get());
-  if (!rows || *rows <= 0 || *rows > kMaxDictionaryRows || fact == nullptr ||
-      fact->table == nullptr || *rows > fact->table->exact_row_count().value_or(0) / 8) {
+  for (const auto* n = lookup.right.get(); n != nullptr; n = PipelineInput(*n)) {
+    if (std::holds_alternative<plan::JoinNode>(*n)) {
+      return std::nullopt;
+    }
+  }
+  const auto* period = std::get_if<plan::JoinNode>(lookup.left.get());
+  const auto rows = build_scan->table->exact_row_count();
+  constexpr int64_t kMaxPeriodDictionaryRows = 1'000'000;
+  constexpr int64_t kMaxLookupDictionaryRows = 1024;
+  const int64_t limit = period != nullptr && period->routes_periods ? kMaxPeriodDictionaryRows
+                                                                    : kMaxLookupDictionaryRows;
+  if (!rows || *rows <= 0 || *rows > limit ||
+      *rows > fact.table->exact_row_count().value_or(0) / 8) {
     return std::nullopt;
   }
+  const auto build_ids = plan::OutputIds(*lookup.right);
+  const auto probe_width = Narrow<int>(plan::OutputIds(*lookup.left).size());
   std::optional<DictionaryGroupKey> result;
   for (std::size_t i = 0; i < group.keys.size(); ++i) {
     const auto& key = group.keys[i];
-    const auto field = std::ranges::find(build->ids, key.id);
+    const auto field = std::ranges::find(build_ids, key.id);
     if (key.type != plan::LogicalType::kVarchar || key.id == plan::kNoColumnId ||
-        field == build->ids.end()) {
+        field == build_ids.end()) {
       continue;
     }
-    if (result || lookup->keys.front().right.id == key.id ||
-        (group.aggregates.front().arg && group.aggregates.front().arg->id == key.id)) {
+    const int build_column = Narrow<int>(field - build_ids.begin());
+    if (result || lookup.keys.front().right.index == build_column || key.index < probe_width ||
+        key.index - probe_width != build_column || std::ranges::contains(other_reads, key.index)) {
       return std::nullopt;
     }
-    result = DictionaryGroupKey{.join = lookup,
-                                .build_column = Narrow<int>(field - build->ids.begin()),
-                                .group_column = Narrow<int>(i)};
+    result = DictionaryGroupKey{
+        .join = &lookup, .build_column = build_column, .group_column = Narrow<int>(i)};
   }
   if (result) {
     result->dictionary = std::make_shared<GroupKeyDictionary>();
   }
   return result;
+}
+
+// Along a right-building probe chain, each join appends columns. A probe column keeps its
+// position all the way to the aggregate. Track every non-grouping reader before encoding it.
+std::vector<DictionaryGroupKey> FindDictionaryGroupKeys(const plan::GroupAggregateNode& group,
+                                                        const plan::ScanNode& fact) {
+  if (group.aggregates.empty() || !std::ranges::all_of(group.aggregates, [](const auto& call) {
+        return call.kind == plan::AggKind::kSum;
+      })) {
+    return {};
+  }
+  const auto* compute = std::get_if<plan::ComputeNode>(group.input.get());
+  std::vector<int> reads;
+  if (compute != nullptr) {
+    for (const auto& expr : compute->exprs) {
+      plan::CollectColumns(*expr, reads);
+    }
+  }
+  for (const auto& call : group.aggregates) {
+    if (call.arg) {
+      reads.push_back(call.arg->index);
+    }
+  }
+  std::vector<DictionaryGroupKey> result;
+  const auto* next = (compute == nullptr ? group.input : compute->input).get();
+  while (const auto* join = std::get_if<plan::JoinNode>(next)) {
+    if (join->kind != plan::JoinKind::kInner || join->build != plan::BuildSide::kRight ||
+        join->keys.size() != 1 || !join->residual.empty() || join->left == nullptr ||
+        join->right == nullptr) {
+      break;
+    }
+    if (auto key = FindDictionaryGroupKey(group, fact, *join, reads)) {
+      result.push_back(std::move(*key));
+    }
+    reads.push_back(join->keys.front().left.index);
+    next = join->left.get();
+  }
+  return result;
+}
+
+std::vector<int> LiveGroupedComputeInput(const plan::GroupAggregateNode& group,
+                                         const plan::ComputeNode& compute) {
+  const int width = Narrow<int>(plan::OutputIds(*compute.input).size());
+  std::vector<int> live;
+  for (const auto& expr : compute.exprs) {
+    plan::CollectColumns(*expr, live);
+  }
+  for (const auto& key : group.keys) {
+    if (key.index < width) {
+      live.push_back(key.index);
+    }
+  }
+  for (const auto& call : group.aggregates) {
+    if (call.arg && call.arg->index < width) {
+      live.push_back(call.arg->index);
+    }
+  }
+  std::ranges::sort(live);
+  live.erase(std::ranges::unique(live).begin(), live.end());
+  if (live.empty() || live.front() < 0 || live.back() >= width ||
+      std::cmp_equal(live.size(), width)) {
+    return {};
+  }
+  return live;
 }
 
 // The pipelines of the parts a part pipeline reads: every part of the scan's table but those its
@@ -422,7 +496,9 @@ arrow::Result<Parts> PartsOf(const plan::LogicalNodePtr& node, const plan::ScanN
                              const std::shared_ptr<const LateScan>& late = nullptr,
                              const AggregateFilter* above = nullptr,
                              std::optional<int> grouped_lookup = std::nullopt,
-                             const DictionaryGroupKey* dictionary_key = nullptr);
+                             std::span<const DictionaryGroupKey> dictionary_keys = {},
+                             const plan::ComputeNode* compact_compute = nullptr,
+                             std::vector<int> live_compute_input = {});
 
 // The build of a join of shape `shape`, profiled into `slot` (nullptr: not profiled): keyless for
 // a one-row join, which keeps every column, and for a nested loop (ADR 0040), which keeps those
@@ -538,21 +614,24 @@ arrow::Result<std::shared_ptr<JoinBuild>> MakeJoinBuild(
 // build is profiled into its child 1 + k (child 0 is the pipeline's).
 arrow::Result<std::shared_ptr<const PipelineBuilds>> PipelineBuildsOf(
     const plan::LogicalNodePtr& top, ProfileNode* consumer, std::optional<int> grouped_lookup,
-    const DictionaryGroupKey* dictionary_key) {
+    std::span<const DictionaryGroupKey> dictionary_keys, const plan::ComputeNode* compact_compute,
+    std::vector<int> live_compute_input) {
   auto builds = std::make_shared<PipelineBuilds>();
   builds->grouped_lookup = grouped_lookup;
+  builds->compact_compute = compact_compute;
+  builds->live_compute_input = std::move(live_compute_input);
   for (const plan::LogicalNode* n = top.get(); n != nullptr; n = PipelineInput(*n)) {
     const auto* join = std::get_if<plan::JoinNode>(n);
     if (join == nullptr) {
       continue;
     }
     ARROW_ASSIGN_OR_RAISE(const JoinShape shape, ShapeOf(*join));
+    const auto dictionary = std::ranges::find(dictionary_keys, join, &DictionaryGroupKey::join);
     ARROW_ASSIGN_OR_RAISE(
         auto build,
-        MakeJoinBuild(
-            *join, shape,
-            consumer == nullptr ? nullptr : consumer->Child(1 + builds->builds.size()),
-            dictionary_key != nullptr && dictionary_key->join == join ? dictionary_key : nullptr));
+        MakeJoinBuild(*join, shape,
+                      consumer == nullptr ? nullptr : consumer->Child(1 + builds->builds.size()),
+                      dictionary == dictionary_keys.end() ? nullptr : &*dictionary));
     if (join->routes_periods) {
       build->EnablePeriodRouting();
     }
@@ -576,7 +655,9 @@ arrow::Result<std::shared_ptr<const PipelineBuilds>> PipelineBuildsOf(
 arrow::Result<Parts> PartsOf(const plan::LogicalNodePtr& node, const plan::ScanNode& scan,
                              ProfileNode* consumer, const std::shared_ptr<const LateScan>& late,
                              const AggregateFilter* above, std::optional<int> grouped_lookup,
-                             const DictionaryGroupKey* dictionary_key) {
+                             std::span<const DictionaryGroupKey> dictionary_keys,
+                             const plan::ComputeNode* compact_compute,
+                             std::vector<int> live_compute_input) {
   // Copied into the factory: the aggregate above outlives no part task, so the pointer must not.
   const std::optional<AggregateFilter> inherited =
       above == nullptr ? std::nullopt : std::optional<AggregateFilter>(*above);
@@ -590,7 +671,8 @@ arrow::Result<Parts> PartsOf(const plan::LogicalNodePtr& node, const plan::ScanN
     consumer->Max("skipped", MetricUnit::kCount, scan.table->num_parts() - count);
   }
   ARROW_ASSIGN_OR_RAISE(std::shared_ptr<const PipelineBuilds> builds,
-                        PipelineBuildsOf(node, consumer, grouped_lookup, dictionary_key));
+                        PipelineBuildsOf(node, consumer, grouped_lookup, dictionary_keys,
+                                         compact_compute, std::move(live_compute_input)));
   int64_t sample = 0;
   int64_t rows = 0;
   while (sample < count && rows < kTwoLevelSampleRows) {
@@ -1652,6 +1734,7 @@ struct Builder {
   // nodes that keep every row carry it on: a Filter as it is, a Project and a Compute with the key
   // remapped, and every other node drops it.
   const AggregateFilter* above = nullptr;
+  bool keep_dense_probe = false;  // this chain feeds live-column compaction
 
   // The profile node of the operator's input `k` (per part as the operator is). A node's name,
   // detail and per-part flag are written by the first build of its plan (at planning time, before
@@ -1887,12 +1970,14 @@ struct Builder {
     if (carried != nullptr && std::ranges::contains(node.ids, carried->key)) {
       carried = nullptr;
     }
-    ARROW_ASSIGN_OR_RAISE(auto input,
-                          Build(node.input, part, Input(), late, nullptr, builds, carried));
+    const bool compact = builds != nullptr && builds->compact_compute == &node;
+    ARROW_ASSIGN_OR_RAISE(
+        auto input, Build(node.input, part, Input(), late, nullptr, builds, carried, compact));
     if (!part.has_value()) {  // over a whole input (an aggregation, a sort): batches in parallel
       return std::make_unique<ParallelComputeOperator>(std::move(input), node.exprs);
     }
-    return std::make_unique<ComputeOperator>(std::move(input), node.exprs);
+    return std::make_unique<ComputeOperator>(
+        std::move(input), node.exprs, compact ? builds->live_compute_input : std::vector<int>{});
   }
   OperatorResult operator()(const plan::ProjectNode& node) const {
     Name("Project");
@@ -1987,20 +2072,39 @@ struct Builder {
           }
         }
       }
-      const auto dictionary_key =
-          split == nullptr && top_n == nullptr && above == nullptr && !check_widened_build
-              ? FindDictionaryGroupKey(node)
-              : std::nullopt;
+      const auto dictionary_keys = split == nullptr && above == nullptr && !check_widened_build
+                                       ? FindDictionaryGroupKeys(node, *scan)
+                                       : std::vector<DictionaryGroupKey>{};
+      if (slot != nullptr && !dictionary_keys.empty()) {
+        slot->Max("group_key_dictionaries", MetricUnit::kCount,
+                  Narrow<int64_t>(dictionary_keys.size()));
+      }
+      // IDs are assigned in first-seen order. When a label is a sort key, compare decoded labels
+      // in the final TopN.
+      const auto* partition_top_n = top_n;
+      if (top_n != nullptr && std::ranges::any_of(dictionary_keys, [&](const auto& dictionary) {
+            return std::ranges::any_of(top_n->keys, [&](const auto& key) {
+              return key.column.index == dictionary.group_column;
+            });
+          })) {
+        partition_top_n = nullptr;
+      }
       auto keys = node.keys;
-      if (dictionary_key) {
-        keys[Narrow<std::size_t>(dictionary_key->group_column)].type = plan::LogicalType::kInteger;
+      for (const auto& dictionary : dictionary_keys) {
+        keys[Narrow<std::size_t>(dictionary.group_column)].type = plan::LogicalType::kInteger;
       }
       const auto grouped_lookup = check_widened_build && split == nullptr && top_n == nullptr
                                       ? GroupedLookupField(node)
                                       : std::nullopt;
+      auto live_input = compute != nullptr && compute->input != nullptr && !routed_sums &&
+                                std::holds_alternative<plan::JoinNode>(*compute->input)
+                            ? LiveGroupedComputeInput(node, *compute)
+                            : std::vector<int>{};
+      const auto* compact_compute = live_input.empty() ? nullptr : compute;
       // Grouped per part, the parts' groups merged in part order.
-      ARROW_ASSIGN_OR_RAISE(Parts parts, PartsOf(input, *scan, slot, nullptr, below, grouped_lookup,
-                                                 dictionary_key ? &*dictionary_key : nullptr));
+      ARROW_ASSIGN_OR_RAISE(
+          Parts parts, PartsOf(input, *scan, slot, nullptr, below, grouped_lookup, dictionary_keys,
+                               compact_compute, std::move(live_input)));
       // The widened producer contains at most one join. Refuse it without reading its lookup
       // when the probe would request D2 and the lookup is certain to exceed its exact-key cap.
       if (check_widened_build && parts.count > 0 &&
@@ -2039,13 +2143,15 @@ struct Builder {
                           parts.builds, slot);
       }
       Name("PartGroupAggregate",
-           top_n == nullptr ? std::string()
-                            : std::format("{} top-N per partition keep={}",
-                                          plan::ExplainNode(plan::LogicalNode(node)), top_n->keep));
+           partition_top_n == nullptr
+               ? std::string()
+               : std::format("{} top-N per partition keep={}",
+                             plan::ExplainNode(plan::LogicalNode(node)), partition_top_n->keep));
       auto op = std::make_unique<PartGroupAggregateOperator>(
           std::move(parts.pipeline), parts.count, width, std::move(keys), node.aggregates,
           serial.output_schema(),
-          top_n == nullptr ? std::nullopt : std::optional<PartitionTopN>(*top_n),
+          partition_top_n == nullptr ? std::nullopt
+                                     : std::optional<PartitionTopN>(*partition_top_n),
           grouped_lookup ? LocalGroupLayout::kSingle : LocalGroupLayout::kAdaptive);
       if (routed_sums) {
         op->RouteConditionalSums(std::move(*routed_sums));
@@ -2055,13 +2161,13 @@ struct Builder {
                          guard_profile == nullptr ? nullptr : guard_profile->Child(0));
       }
       auto grouped = WithBuilds(std::move(op), parts.builds, slot);
-      if (!dictionary_key) {
-        return grouped;
+      for (const auto& dictionary : dictionary_keys) {
+        auto decoded = std::make_unique<DecodeGroupKey>(std::move(grouped), dictionary.group_column,
+                                                        dictionary.dictionary, slot);
+        ARROW_RETURN_NOT_OK(decoded->Init());
+        grouped = std::move(decoded);
       }
-      auto decoded = std::make_unique<DecodeGroupKey>(
-          std::move(grouped), dictionary_key->group_column, dictionary_key->dictionary, slot);
-      ARROW_RETURN_NOT_OK(decoded->Init());
-      return decoded;
+      return grouped;
     }
     if (split != nullptr) {
       return std::unique_ptr<Operator>{};
@@ -2221,6 +2327,10 @@ struct Builder {
     Name(node.routes_periods ? "PeriodLookup" : "HashJoin");
     std::shared_ptr<JoinBuild> build;
     std::unique_ptr<Operator> probe;
+    // Keep selections inside the probe chain rooted at a grouped compute that compacts only
+    // live columns. A join with any other consumer still compacts windows with misses.
+    const bool carry_selection = keep_dense_probe && node.kind == plan::JoinKind::kInner &&
+                                 !shape.probe_keys.empty() && node.residual.empty();
     if (part.has_value()) {
       // A probe of the part pipeline: its build was made with the pipeline (PartsOf), once for
       // all parts, and the operator that runs the pipeline prepares it. The part reaches the
@@ -2243,7 +2353,8 @@ struct Builder {
                                     *build->spec()->schema(), build->period_routes(),
                                     hint && hint->part_has_no_key);
       }
-      ARROW_ASSIGN_OR_RAISE(probe, Build(shape.probe, part, Input(), nullptr, nullptr, builds));
+      ARROW_ASSIGN_OR_RAISE(probe, Build(shape.probe, part, Input(), nullptr, nullptr, builds,
+                                         nullptr, carry_selection));
     } else {
       // A probe over a serial input (no part pipeline below it) prepares its own build at its
       // first Next, profiled under it after its input.
@@ -2258,13 +2369,17 @@ struct Builder {
       // attaches. Reading one too early cannot produce a wrong answer, only a missed filter, which
       // is why no test can catch the difference.
       const AggregateFilter offered = ProbeAggregateFilter(node, shape, build);
-      ARROW_ASSIGN_OR_RAISE(probe, Build(shape.probe, std::nullopt, Input(), nullptr, nullptr,
-                                         nullptr, offered.build == nullptr ? nullptr : &offered));
+      ARROW_ASSIGN_OR_RAISE(probe,
+                            Build(shape.probe, std::nullopt, Input(), nullptr, nullptr, nullptr,
+                                  offered.build == nullptr ? nullptr : &offered, carry_selection));
     }
     ARROW_ASSIGN_OR_RAISE(
         std::unique_ptr<HashJoinOperator> join,
         HashJoinOperator::Make(std::move(probe), std::move(build), std::move(shape.probe_keys),
                                node.build, node.residual, /*prepares=*/!part.has_value()));
+    if (keep_dense_probe && node.kind == plan::JoinKind::kInner) {
+      join->KeepDenseProbe();
+    }
     if (builds != nullptr && builds->grouped_lookup && !builds->joins.empty() &&
         builds->joins.front() == &node) {
       join->UseGroupedLookup(*builds->grouped_lookup);
@@ -2391,7 +2506,8 @@ OperatorResult Profiled(OperatorResult op, const plan::LogicalNodePtr& node, Pro
 
 OperatorResult Build(const plan::LogicalNodePtr& node, std::optional<int64_t> part,
                      ProfileNode* slot, const LateScan* late, const PartitionTopN* top_n,
-                     const PipelineBuilds* builds, const AggregateFilter* above) {
+                     const PipelineBuilds* builds, const AggregateFilter* above,
+                     bool keep_dense_probe) {
   if (node == nullptr) {
     return arrow::Status::Invalid("logical plan node without its input");
   }
@@ -2428,7 +2544,8 @@ OperatorResult Build(const plan::LogicalNodePtr& node, std::optional<int64_t> pa
                                      .late = late,
                                      .top_n = top_n,
                                      .builds = builds,
-                                     .above = above},
+                                     .above = above,
+                                     .keep_dense_probe = keep_dense_probe},
                              *node),
                   node, slot);
 }

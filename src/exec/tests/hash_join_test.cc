@@ -680,7 +680,7 @@ TEST_F(HashJoinTest, AWindowOfMostlyMissesGathersOnlyTheRowsThatMatched) {
       .selection = nullptr}};
   const auto probe_schema = arrow::schema(
       {arrow::field("a", arrow::int64()), arrow::field("b", arrow::int64(), /*nullable=*/false)});
-  // Sixteen rows, two of which match: well under the one in four the compacting path needs.
+  // Sixteen rows, two of which match: a sparse window.
   std::vector<std::optional<int64_t>> probe_keys(16, 50);
   probe_keys[3] = 1;
   probe_keys[11] = 4;
@@ -722,6 +722,55 @@ TEST_F(HashJoinTest, AWindowOfMostlyMissesGathersOnlyTheRowsThatMatched) {
       EXPECT_EQ(rows, both);  // the two paths answer the same, in the same order
     }
   }
+}
+
+TEST_F(HashJoinTest, AnInnerJoinChainCarriesDenseProbeSelections) {
+  const auto schema =
+      arrow::schema({arrow::field("k", arrow::int64()), arrow::field("v", arrow::int64())});
+  constexpr int64_t kRows = 32;
+  std::vector<std::optional<int64_t>> keys;
+  std::vector<std::optional<int64_t>> values;
+  std::vector<std::optional<bool>> selected;
+  for (int64_t i = 0; i < kRows; ++i) {
+    keys.push_back(i == 7 ? std::nullopt : std::optional<int64_t>(i));
+    values.emplace_back(i + 100);
+    selected.emplace_back(i != 4);
+  }
+  auto probe = std::make_unique<ScriptedSource>(
+      schema, std::vector<Batch>{Batch{.data = BatchOf(schema, {Int64s(keys), Int64s(values)}),
+                                       .selection = Bools(selected)}});
+  const auto build = [&](int64_t missing, int64_t base) {
+    std::vector<std::optional<int64_t>> build_keys;
+    std::vector<std::optional<int64_t>> build_values;
+    for (int64_t i = 0; i < kRows; ++i) {
+      if (i != missing) {
+        build_keys.emplace_back(i);
+        build_values.emplace_back(i + base);
+      }
+    }
+    return DrainedBuild(SourceOf(schema, {Int64s(build_keys), Int64s(build_values)}), {0});
+  };
+  ProfileNode first_profile;
+  auto first = MakeJoin(std::move(probe), build(9, 200), {0}, /*prepares=*/true);
+  ASSERT_NE(first, nullptr);
+  first->KeepDenseProbe();
+  first->set_profile(&first_profile);
+  auto second = MakeJoin(std::move(first), build(20, 300), {0}, /*prepares=*/true);
+  ASSERT_NE(second, nullptr);
+  auto batches = Batches(*second, ContextOf(nullptr, kRows));
+  ASSERT_TRUE(batches.ok()) << batches.status().ToString();
+  EXPECT_EQ(MetricOf(first_profile, "masked_window_rows"), kRows);
+
+  Rows expected;
+  for (int64_t i = 0; i < kRows; ++i) {
+    if (i == 4 || i == 7 || i == 9 || i == 20) {
+      continue;
+    }
+    const std::string key = std::to_string(i);
+    expected.push_back(
+        {key, std::to_string(i + 100), key, std::to_string(i + 200), key, std::to_string(i + 300)});
+  }
+  EXPECT_EQ(RowsOf(second->output_schema(), *batches), expected);
 }
 
 // A build of unique keys: each window of at most batch_size rows of a probe batch comes out as long
