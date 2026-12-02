@@ -1732,7 +1732,6 @@ SMALLINT
 5
 6
 
-pending SQ13
 query I nosort
 SELECT zn_city FROM zones GROUP BY zn_city HAVING (SELECT COUNT(*) FROM drivers WHERE dv_city < SUM(zones.zn_id) / 40) > 30 ORDER BY zn_city
 ----
@@ -1780,7 +1779,6 @@ SMALLINT
 2
 5
 
-pending SQ13
 query I rowsort
 SELECT COUNT(*) FROM zones HAVING (SELECT COUNT(*) FROM cities WHERE ct_id * 100 < SUM(zones.zn_id)) > 3
 ----
@@ -1897,7 +1895,6 @@ SMALLINT
 5
 6
 
-pending SQ13
 query I nosort
 SELECT zn_city FROM zones GROUP BY zn_city HAVING (SELECT COUNT(*) FROM cities JOIN drivers ON dv_city = ct_id AND dv_city * 40 < SUM(zones.zn_id)) > 60 ORDER BY zn_city
 ----

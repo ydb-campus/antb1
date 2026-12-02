@@ -259,6 +259,7 @@ enum class Feature : std::uint8_t {
   kEnclosingGroupedAlias,     // SQ13: a subquery reads a grouping key alias
   kNestedGroupedScalar,       // SQ13: a scalar reads another grouped scalar stage
   kMixedWidthScalarDomain,    // SQ13: integer residuals keep each side's type in a keyless domain
+  kComputedScalarDomain,      // SQ13: safe side-local numeric operands in a keyless scalar domain
   // Out-of-scope marker, the last Feature (new ones go above it): never in kSupportedFeatures and
   // never generated. The harness self-tests tag their "pending" canary query with it, so that path
   // stays tested.
@@ -484,6 +485,8 @@ constexpr std::string_view FeatureName(Feature feature) {
       return "nested_grouped_scalar";
     case Feature::kMixedWidthScalarDomain:
       return "mixed_width_scalar_domain";
+    case Feature::kComputedScalarDomain:
+      return "computed_scalar_domain";
     case Feature::kDerivedCorrelation:
       return "derived_correlation";
     case Feature::kMixedMembershipItem:
@@ -641,6 +644,7 @@ inline constexpr FeatureSet kGeneratorPending = {
     Feature::kEnclosingGroupedAlias,
     Feature::kNestedGroupedScalar,
     Feature::kMixedWidthScalarDomain,
+    Feature::kComputedScalarDomain,
 };
 
 // What antb1 answers today: the whole slice grammar of docs/sql-subset.md (global and grouped

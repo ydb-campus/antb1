@@ -906,6 +906,31 @@ TEST(UnnestingTest, KeylessScalarDomainKeepsTheEnclosingAggregateType) {
   }
 }
 
+TEST(UnnestingTest, KeylessScalarDomainAcceptsSafeComputedInequalities) {
+  for (const std::string_view sql :
+       {"SELECT (SELECT COUNT(*) FROM u WHERE CAST(u.i16 AS INTEGER) * 100 < COUNT(t.i16)) "
+        "FROM t GROUP BY t.i16",
+        "SELECT (SELECT COUNT(*) FROM u WHERE u.i16 < SUM(t.i32) / 40) FROM t GROUP BY t.i16"}) {
+    const auto plan = UnnestedOf(sql);
+    EXPECT_TRUE(plan.text.contains("Join INNER")) << plan.text;
+    EXPECT_TRUE(plan.text.contains("IS NOT DISTINCT FROM")) << plan.text;
+  }
+}
+
+TEST(UnnestingTest, KeylessScalarDomainRejectsCheckedOrMixedOperands) {
+  const auto unchanged = [](const LogicalNodePtr& root) { return root; };
+  for (const std::string_view sql :
+       {"SELECT (SELECT COUNT(*) FROM u WHERE u.i32 * 1000 < COUNT(t.i16)) FROM t GROUP BY t.i16",
+        "SELECT (SELECT COUNT(*) FROM u WHERE u.i16 + t.i16 < t.i32) FROM t",
+        "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < t.i32 % 2) FROM t",
+        "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < t.i16 / 0) FROM t",
+        "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < t.i16 / 0.1) FROM t",
+        "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < t.i16 / t.i32) FROM t"}) {
+    const auto refusal = RefusalOf(sql, unchanged);
+    EXPECT_TRUE(refusal.contains("no inner equivalent")) << sql << ": " << refusal;
+  }
+}
+
 TEST(UnnestingTest, NestedGroupedScalarsRejectPotentiallyFailingBuilds) {
   constexpr std::string_view kSql =
       "SELECT (SELECT COUNT(*) FROM u WHERE u.i16 = t.i16 GROUP BY u.i16 "

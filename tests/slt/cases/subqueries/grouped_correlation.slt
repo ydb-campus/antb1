@@ -517,6 +517,20 @@ SMALLINT	BIGINT
 NULL	89
 NULL	89
 
+# Computed operands may compare in DOUBLE. NULL aggregate bindings still reach
+# the scalar consumer, which sees COUNT's empty-input value.
+query III rowsort
+SELECT r.rd_city, GROUPING(r.rd_city), (SELECT COUNT(*) FROM drivers d
+  WHERE d.dv_row * 2 < SUM(r.rd_city) / 2)
+FROM riders r GROUP BY ROLLUP(r.rd_city)
+----
+SMALLINT	BIGINT	BIGINT
+1	0	20
+2	0	39
+3	0	59
+NULL	0	0
+NULL	1	97
+
 # DuckDB's correlated binding changes if an ordinal comes before the same item's alias.
 query I nosort
 SELECT o.id AS k FROM edge o GROUP BY k, 1

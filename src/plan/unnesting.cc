@@ -2531,18 +2531,78 @@ LogicalNodePtr GuardMembershipItem(const Correlation& correlation, const Logical
                        .span = correlation.join.span});
 }
 
+// A computed comparison can divide an integer binding without using the
+// DOUBLE result as a grouping or join-back key.
+const Expr* IntegerDomainBinding(const Expr& expr) {
+  const Expr* operand = &expr;
+  if (expr.type == LogicalType::kDouble) {
+    const auto* divide = std::get_if<ArithExpr>(&expr.node);
+    if (divide == nullptr || divide->op != ArithOp::kDivide || !IsInteger(divide->right->type)) {
+      return nullptr;
+    }
+    const auto* literal = std::get_if<ConstantExpr>(&divide->right->node);
+    const auto* divisor = literal == nullptr ? nullptr : std::get_if<Int128>(&literal->value.value);
+    if (divisor == nullptr || *divisor <= 0) {
+      return nullptr;
+    }
+    operand = divide->left.get();
+  }
+  const Expr* binding = BeforeExactWidening(operand);
+  return IsInteger(operand->type) && IsInteger(binding->type) &&
+                 std::holds_alternative<ColumnExpr>(binding->node)
+             ? binding
+             : nullptr;
+}
+
+bool CollectComputedDomainComparison(const Expr& expr, const std::set<ColumnId>& outer_ids,
+                                     const LogicalNodePtr& input,
+                                     const std::vector<ColumnId>& inner_ids,
+                                     std::map<ColumnId, BoundColumn>& columns) {
+  const auto* predicate = std::get_if<PredicateExpr>(&expr.node);
+  if (predicate == nullptr || predicate->predicate.kind != Predicate::Kind::kCompareColumns ||
+      predicate->predicate.op == CompareOp::kEq || predicate->operands.size() != 2) {
+    return false;
+  }
+  const Expr* outer = predicate->operands.front().get();
+  const Expr* inner = predicate->operands.back().get();
+  if (!SidesOf(*outer, outer_ids).outer_only()) {
+    std::swap(outer, inner);
+  }
+  const Expr* binding = IntegerDomainBinding(*outer);
+  if (binding == nullptr || !IsInteger(inner->type) || !CanPrecomputeScalarKey(*inner, input)) {
+    return false;
+  }
+  const ColumnId id = std::get<ColumnExpr>(binding->node).id;
+  std::vector<ColumnId> inner_reads;
+  CollectColumnIds(*inner, inner_reads);
+  if (!outer_ids.contains(id) || inner_reads.empty() ||
+      !std::ranges::all_of(inner_reads,
+                           [&](ColumnId read) { return std::ranges::contains(inner_ids, read); })) {
+    return false;
+  }
+  columns.emplace(id, BoundColumn{.id = id, .name = binding->name, .type = binding->type});
+  return true;
+}
+
 // A boolean combination stays one residual: an equality inside OR or NOT cannot key the join.
 // Collect every outer column it reads so a NULL in one comparison can still pass another.
 bool CollectDomainColumns(const Expr& expr, const std::set<ColumnId>& outer_ids,
-                          const std::vector<ColumnId>& inner_ids,
-                          std::map<ColumnId, BoundColumn>& columns, bool& mixed_width) {
+                          const LogicalNodePtr& input, const std::vector<ColumnId>& inner_ids,
+                          std::map<ColumnId, BoundColumn>& columns, bool& guarded) {
   if (const auto* boolean = std::get_if<BoolExpr>(&expr.node)) {
     return std::ranges::all_of(boolean->args, [&](const ExprPtr& arg) {
-      return CollectDomainColumns(*arg, outer_ids, inner_ids, columns, mixed_width);
+      return CollectDomainColumns(*arg, outer_ids, input, inner_ids, columns, guarded);
     });
   }
   const auto pair = ComparedColumns(expr, outer_ids);
-  if (!pair.has_value() || std::ranges::find(inner_ids, pair->inner.id) == inner_ids.end()) {
+  if (!pair.has_value()) {
+    if (!CollectComputedDomainComparison(expr, outer_ids, input, inner_ids, columns)) {
+      return false;
+    }
+    guarded = true;
+    return true;
+  }
+  if (!std::ranges::contains(inner_ids, pair->inner.id)) {
     return false;
   }
   if (pair->inner_type != pair->outer_type) {
@@ -2551,7 +2611,7 @@ bool CollectDomainColumns(const Expr& expr, const std::set<ColumnId>& outer_ids,
         !IsExactWidening(pair->outer_type, pair->key_type)) {
       return false;
     }
-    mixed_width = true;
+    guarded = true;
   }
   columns.emplace(
       pair->outer.id,
@@ -2577,10 +2637,10 @@ arrow::Result<Representatives> ScalarDomain(const Correlation& correlation, cons
   std::map<ColumnId, BoundColumn> columns;
   std::vector<JoinKey> anchors;
   std::vector<ExprPtr> residual;
-  bool mixed_width = false;
+  bool guarded = false;
   ARROW_ASSIGN_OR_RAISE(const auto conjuncts, ConjunctsOf(correlation, spine));
   for (const ExprPtr* conjunct : conjuncts) {
-    if (!CollectDomainColumns(**conjunct, correlation.outer, inner, columns, mixed_width)) {
+    if (!CollectDomainColumns(**conjunct, correlation.outer, input, inner, columns, guarded)) {
       return refuse();
     }
     if (const auto pair = AsKey(**conjunct, correlation.outer); pair.has_value()) {
@@ -2597,10 +2657,10 @@ arrow::Result<Representatives> ScalarDomain(const Correlation& correlation, cons
       residual.push_back(*conjunct);
     }
   }
-  if (mixed_width && (correlation.mode != Mode::kValue || !anchors.empty() ||
-                      FirstUnsafeInnerNode(source, /*guarded=*/true) != nullptr ||
-                      FirstUnsafeInnerNode(input, /*guarded=*/true) != nullptr ||
-                      HasOrderSensitiveAggregate(source))) {
+  if (guarded && (correlation.mode != Mode::kValue || !anchors.empty() ||
+                  FirstUnsafeInnerNode(source, /*guarded=*/true) != nullptr ||
+                  FirstUnsafeInnerNode(input, /*guarded=*/true) != nullptr ||
+                  HasOrderSensitiveAggregate(source))) {
     return refuse();
   }
   if (!std::ranges::all_of(bindings, [&columns](ColumnId id) { return columns.contains(id); })) {

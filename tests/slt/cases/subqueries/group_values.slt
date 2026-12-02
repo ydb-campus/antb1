@@ -3045,14 +3045,12 @@ SMALLINT	BIGINT
 9	0
 NULL	0
 
-pending SQ13
 query I nosort
 SELECT (SELECT COUNT(*) FROM cities WHERE ct_id * 10 < COUNT(z.zn_id)) AS n FROM zones z
 ----
 BIGINT
 3
 
-pending SQ13
 query II nosort
 SELECT zn_city, (SELECT COUNT(*) FROM cities WHERE ct_id < MAX(zn_id) / 8) AS n FROM zones GROUP BY zn_city ORDER BY zn_city
 ----
@@ -3065,7 +3063,6 @@ SMALLINT	BIGINT
 9	4
 NULL	4
 
-pending SQ13
 query I nosort
 SELECT zn_city FROM zones z GROUP BY zn_city ORDER BY (SELECT COUNT(*) FROM cities WHERE ct_id <= COUNT(z.zn_id) / 2), zn_city
 ----
@@ -3110,7 +3107,6 @@ BIGINT	SMALLINT
 0	1
 1	2
 
-pending SQ13
 query II nosort
 SELECT zn_city, COUNT(*) AS c FROM zones GROUP BY zn_city HAVING COUNT(*) > 1 ORDER BY (SELECT COUNT(*) FROM cities WHERE ct_id < MAX(zones.zn_id) / 8), zn_city
 ----
