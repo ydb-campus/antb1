@@ -1688,7 +1688,9 @@ TEST_F(SharedBuildsTest, DecodesRepeatedWideTupleLabelsInBoundedChunks) {
   auto input =
       std::make_unique<testing::ScriptedSource>(source_schema, std::vector<Batch>{{.data = rows}});
   const auto label = arrow::MakeArrayFromScalar(
-      arrow::BinaryScalar(arrow::Buffer::FromString(std::string(9 * 1024 * 1024, 'x'))), 1);
+      arrow::BinaryScalar(
+          arrow::Buffer::FromString(std::string(std::size_t{9} * 1024 * 1024, 'x'))),
+      1);
   ASSERT_TRUE(label.ok()) << label.status();
   auto dictionary = std::make_shared<GroupKeyDictionary>();
   dictionary->tuple_values = {*label, testing::Strings({std::nullopt})};

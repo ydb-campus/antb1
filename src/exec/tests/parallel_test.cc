@@ -3386,6 +3386,7 @@ void CheckSharedLocalGroupTables(arrow::internal::Executor* executor) {
   std::array<std::shared_ptr<arrow::RecordBatch>, kUniqueParts> unique;
   for (std::size_t part = 0; part < unique.size(); ++part) {
     std::vector<std::optional<int64_t>> values;
+    values.reserve(kRowsPerPart);
     for (int64_t row = 0; row < kRowsPerPart; ++row) {
       values.emplace_back(3 + (Narrow<int64_t>(part) * kRowsPerPart) + row);
     }
