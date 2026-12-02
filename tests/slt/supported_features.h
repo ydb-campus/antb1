@@ -257,6 +257,7 @@ enum class Feature : std::uint8_t {
   kGroupedMembership,         // SQ13: a membership set reads the enclosing grouping output
   kEnclosingAggregate,        // SQ13: an aggregate inside a subquery belongs to its enclosing block
   kEnclosingGroupedAlias,     // SQ13: a subquery reads a grouping key alias
+  kNestedGroupedScalar,       // SQ13: a scalar reads another grouped scalar stage
   // Out-of-scope marker, the last Feature (new ones go above it): never in kSupportedFeatures and
   // never generated. The harness self-tests tag their "pending" canary query with it, so that path
   // stays tested.
@@ -478,6 +479,8 @@ constexpr std::string_view FeatureName(Feature feature) {
       return "enclosing_aggregate";
     case Feature::kEnclosingGroupedAlias:
       return "enclosing_grouped_alias";
+    case Feature::kNestedGroupedScalar:
+      return "nested_grouped_scalar";
     case Feature::kDerivedCorrelation:
       return "derived_correlation";
     case Feature::kMixedMembershipItem:
@@ -633,6 +636,7 @@ inline constexpr FeatureSet kGeneratorPending = {
     Feature::kGroupedScalarValue,   // SQ13: covered by grouped_correlation.slt
 
     Feature::kEnclosingGroupedAlias,
+    Feature::kNestedGroupedScalar,
 };
 
 // What antb1 answers today: the whole slice grammar of docs/sql-subset.md (global and grouped

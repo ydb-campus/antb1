@@ -88,8 +88,9 @@ SELECT date_trunc('month', tr_day) AS m, MIN(tr_fare) FROM trips GROUP BY 1 ORDE
   list is the block's rows (a `SELECT DISTINCT`'s, a compound's), or it stands in an aggregate's argument, which is
   computed (divergence D32). A correlated scalar subquery is a value in any expression of a condition of `WHERE` or of
   an inner `ON` (ADR 0041's SQ5a), and in the select items, `ORDER BY`, `GROUP BY` keys and aggregate arguments that
-  read a column, in any block (SQ5b), and must be an aggregate over every row — no `GROUP BY`, `LIMIT` or `OFFSET`, each
-  of which could leave no row or several (a `HAVING` is answered, below). Above grouping it can read the enclosing
+  read a column, in any block (SQ5b). Supported inner plans include ungrouped aggregates and grouped or plain
+  subqueries with supported correlation. A scalar returns NULL for no row and rejects more than one row.
+  `LIMIT` and `OFFSET` in a correlated scalar still exit 4. Above grouping it can read the enclosing
   block's grouped FROM columns in `HAVING`, a select item or `ORDER BY` (SQ13). A rolled-up key supplies NULL.
   A correlated reference to an ungrouped column is a bind error. A subquery can also read a supported
   aggregate of its immediate enclosing block (SQ13). Above a global aggregation the subquery can only
@@ -769,6 +770,11 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
   correlated scalar subquery's `HAVING`, or a compound with an arm that reads an enclosing block.
   In a grouped block's `HAVING`, scalar, `EXISTS` and membership subqueries can correlate through grouped FROM
   columns or through aggregates of the enclosing block. Above a global aggregate only the latter is supported.
+  A correlated grouped scalar can itself contain a scalar subquery over its completed groups, including
+  in `HAVING` and select items. Each nested scalar can read its immediate grouping output. The planner
+  checks the entire build for potentially failing expressions, order-sensitive aggregates, and keyless
+  nested-loop joins. Those shapes exit 4, as does a nested scalar whose at-most-one-row bound cannot
+  be proved. After these checks, a provably empty probe skips the build.
   An `IN`/`NOT IN` conjunct whose probe reads only the enclosing block and whose set is independent is answered:
   a column probe (possibly widened exactly) uses an equivalent inner column when a same-type correlation key
   supplies one, including inside grouped or static aggregates and EXISTS with OFFSET. Otherwise its three-valued

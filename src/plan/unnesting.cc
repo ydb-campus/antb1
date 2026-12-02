@@ -458,6 +458,7 @@ struct Correlation {
   int64_t build_side_ratio;
   std::span<const Ancestor> above;  // the plan's root down to the join's parent
   UnnestReport* report = nullptr;
+  bool in_nested_scalar_build = false;
 
   // Refuse a shape at the subquery operator. Negation of a mark stands above the join.
   [[nodiscard]] arrow::Status Refuse(std::string_view what) const {
@@ -500,6 +501,9 @@ enum class Role : std::uint8_t {
   kGroup,      // EXISTS: append the representatives to the grouping keys
   kSets,       // EXISTS: append them to every nonempty grouping set
   kLimit,      // EXISTS: count surviving rows per binding for OFFSET
+
+  // A scalar over the completed groups of a partitioned scalar.
+  kNestedScalar,
 };
 
 struct Step {
@@ -529,6 +533,7 @@ struct Descent {
   Mode mode;
   const std::set<ColumnId>& outer;
   bool exists_value = false;
+  bool allow_nested_scalar = false;
   Stage stage = Stage::kAbove;
   Spine spine;
   LogicalNodePtr node;  // the node the rule is called on
@@ -651,7 +656,18 @@ struct Descent {
     }
     return Record(Role::kJoin);
   }
-  Next operator()(const DependentJoinNode& /*join*/) { return Next::kDeclined; }
+  Next operator()(const DependentJoinNode& join) {
+    if (!allow_nested_scalar ||
+        (join.kind != JoinKind::kOneRow && join.kind != JoinKind::kSingle)) {
+      return Next::kDeclined;
+    }
+    const auto ids = OutputIds(*join.left);
+    if (!std::ranges::all_of(FreeVariables(*join.right),
+                             [&](ColumnId id) { return std::ranges::contains(ids, id); })) {
+      return Next::kDeclined;
+    }
+    return Record(Role::kNestedScalar);
+  }
   Next operator()(const ScanNode& /*scan*/) { return Next::kDeclined; }
   Next operator()(const RowCountNode& /*row_count*/) { return Next::kDeclined; }
 };
@@ -659,10 +675,12 @@ struct Descent {
 // The spine of `root`, a dependent join's right input, or std::nullopt where a rule declines, the
 // node it declined at in `declined`.
 std::optional<Spine> Descend(Mode mode, const LogicalNodePtr& root, LogicalNodePtr* declined,
-                             const std::set<ColumnId>& outer, bool exists_value = false) {
+                             const std::set<ColumnId>& outer, bool exists_value = false,
+                             bool allow_nested_scalar = false) {
   Descent descent{.mode = mode,
                   .outer = outer,
                   .exists_value = exists_value,
+                  .allow_nested_scalar = allow_nested_scalar,
                   .stage = Descent::Stage::kAbove,
                   .spine = {},
                   .node = root};
@@ -678,6 +696,10 @@ std::optional<Spine> Descend(Mode mode, const LogicalNodePtr& root, LogicalNodeP
     }
     if (const auto* join = std::get_if<JoinNode>(descent.node.get())) {
       descent.node = join->left;  // the admitted join's correlated input
+      continue;
+    }
+    if (const auto* join = std::get_if<DependentJoinNode>(descent.node.get())) {
+      descent.node = join->left;
       continue;
     }
     const std::vector<LogicalNodePtr> inputs = InputsOf(*descent.node);
@@ -1017,6 +1039,7 @@ struct Rewritten {
   std::optional<JoinKey> pending_lookups = std::nullopt;
   LogicalNodePtr pending_outer_safety = nullptr;
   bool pending_keyless_set_safety = false;
+  bool pending_nested_scalar_safety = false;
 };
 
 LogicalNodePtr FinishMembershipMark(JoinNode join, ColumnId null_mark, ColumnId& last_id) {
@@ -1744,7 +1767,7 @@ const LogicalNode* FirstUnsafeInnerNode(const LogicalNodePtr& input, bool guarde
                                         const Expr* deferred_match = nullptr,
                                         const std::set<ColumnId>* widening_bindings = nullptr);
 bool ReadsEmptyScan(const LogicalNodePtr& input, bool recognize_zero_limit = false,
-                    const LogicalNode** zero_limit = nullptr);
+                    const LogicalNode** zero_limit = nullptr, bool through_nonempty_groups = false);
 bool HasOrderSensitiveAggregate(const LogicalNodePtr& input);
 LogicalNodePtr GuardMembershipItem(const Correlation& correlation, const LogicalNodePtr& left,
                                    const LogicalNodePtr& right, std::span<const JoinKey> keys);
@@ -3060,7 +3083,8 @@ arrow::Result<LogicalNodePtr> RestrictBindingInput(const Correlation& correlatio
 // These unary operators cannot emit a row from an empty scan. Join estimates are
 // deliberately excluded: zero estimated rows is not a proof that a LEFT join may drop rows.
 LogicalNodePtr FindEmptyScan(const LogicalNodePtr& input, bool recognize_zero_limit,
-                             const LogicalNode** zero_limit, bool through_membership_marks) {
+                             const LogicalNode** zero_limit, bool through_membership_marks,
+                             bool through_nonempty_groups = false) {
   if (const auto* scan = std::get_if<ScanNode>(input.get())) {
     return scan->table->exact_row_count() == 0 ? input : nullptr;
   }
@@ -3071,26 +3095,41 @@ LogicalNodePtr FindEmptyScan(const LogicalNodePtr& input, bool recognize_zero_li
       }
       return input;
     }
-    return FindEmptyScan(limit->input, recognize_zero_limit, zero_limit, through_membership_marks);
+    return FindEmptyScan(limit->input, recognize_zero_limit, zero_limit, through_membership_marks,
+                         through_nonempty_groups);
   }
   if (std::holds_alternative<ProjectNode>(*input) || std::holds_alternative<ComputeNode>(*input) ||
       std::holds_alternative<FilterNode>(*input) || std::holds_alternative<SortNode>(*input)) {
     return FindEmptyScan(InputsOf(*input).front(), recognize_zero_limit, zero_limit,
-                         through_membership_marks);
+                         through_membership_marks, through_nonempty_groups);
+  }
+  if (through_nonempty_groups) {
+    if (const auto* group = std::get_if<GroupAggregateNode>(input.get());
+        group != nullptr && !group->keys.empty()) {
+      return FindEmptyScan(group->input, recognize_zero_limit, zero_limit, through_membership_marks,
+                           through_nonempty_groups);
+    }
+    if (const auto* sets = std::get_if<GroupingSetsNode>(input.get());
+        sets != nullptr &&
+        std::ranges::none_of(sets->sets, [](const auto& set) { return set.empty(); })) {
+      return FindEmptyScan(sets->input, recognize_zero_limit, zero_limit, through_membership_marks,
+                           through_nonempty_groups);
+    }
   }
   // A NULL-aware mark emits exactly one row per probe row. Its build still needs
   // a separate evaluation-safety proof when the caller discards the join.
   if (const auto* join = std::get_if<JoinNode>(input.get());
       through_membership_marks && join != nullptr && join->kind == JoinKind::kNullAwareMark) {
-    return FindEmptyScan(join->left, recognize_zero_limit, zero_limit, through_membership_marks);
+    return FindEmptyScan(join->left, recognize_zero_limit, zero_limit, through_membership_marks,
+                         through_nonempty_groups);
   }
   return nullptr;
 }
 
 bool ReadsEmptyScan(const LogicalNodePtr& input, bool recognize_zero_limit,
-                    const LogicalNode** zero_limit) {
+                    const LogicalNode** zero_limit, bool through_nonempty_groups) {
   return FindEmptyScan(input, recognize_zero_limit, zero_limit,
-                       /*through_membership_marks=*/false) != nullptr;
+                       /*through_membership_marks=*/false, through_nonempty_groups) != nullptr;
 }
 
 // A derived table may hide a checked expression behind an ordinary column reference.
@@ -3488,7 +3527,8 @@ arrow::Result<Rewritten> NormalizeScalarCorrelation(const Correlation& correlati
                             .last_id = correlation.last_id,
                             .build_side_ratio = correlation.build_side_ratio,
                             .above = correlation.above,
-                            .report = correlation.report};
+                            .report = correlation.report,
+                            .in_nested_scalar_build = correlation.in_nested_scalar_build};
   // Each retry either normalizes an equality or removes the outer conditions in one pass.
   return ValueJoin(widened, spine, computed_keys, outer_condition,
                    outer_condition != nullptr ? &equivalences : nullptr);
@@ -3507,6 +3547,53 @@ bool CanSkipEmptyScalarItem(const Step& step) {
     return std::ranges::all_of(std::get<FilterNode>(*step.node).predicates, CanSkipPredicate);
   }
   return step.role != Role::kJoin;
+}
+
+bool CanCloneGroupedProbe(const LogicalNodePtr& probe) {
+  const auto* group = std::get_if<GroupAggregateNode>(probe.get());
+  if (group == nullptr) {
+    return false;
+  }
+  auto input = group->input;
+  while (std::holds_alternative<FilterNode>(*input) ||
+         std::holds_alternative<ComputeNode>(*input) ||
+         std::holds_alternative<ProjectNode>(*input)) {
+    input = InputsOf(*input).front();
+  }
+  return std::holds_alternative<ScanNode>(*input);
+}
+
+// If the child reads the middle group key that was already restricted, reuse the small
+// binding source. Cloning the middle group instead repeats all the earlier reductions.
+LogicalNodePtr RestrictNestedGroupInput(const Correlation& correlation, LogicalNodePtr input,
+                                        const Representatives& representatives,
+                                        const Equivalences& equivalences) {
+  const auto* group = std::get_if<GroupAggregateNode>(correlation.join.left.get());
+  const auto* semi = group == nullptr ? nullptr : std::get_if<JoinNode>(group->input.get());
+  if (semi == nullptr || semi->kind != JoinKind::kSemi || semi->keys.size() != 1) {
+    return input;
+  }
+  const JoinKey& binding = semi->keys.front();
+  const auto key = std::ranges::find(group->keys, binding.left.id, &BoundColumn::id);
+  if (key == group->keys.end()) {
+    return input;
+  }
+  const ColumnId grouped_id = group->key_ids.at(Narrow<std::size_t>(key - group->keys.begin()));
+  const auto inner = representatives.of.find(grouped_id);
+  if (inner == representatives.of.end()) {
+    return input;
+  }
+  auto described = equivalences.described;
+  described.insert_or_assign(binding.right.id, binding.right);
+  std::set<ColumnId> null_equal;
+  if (binding.null_equal && representatives.null_equal.contains(grouped_id)) {
+    null_equal.insert(binding.right.id);
+  }
+  DependentJoinNode child = correlation.join;
+  child.left = semi->right;
+  return RestrictToTheOuterKeys(std::move(input), child, {{binding.right.id, inner->second}},
+                                null_equal, described, JoinBack::kLeft, correlation.last_id,
+                                correlation.build_side_ratio);
 }
 
 // Value mode's rewrite (ADR 0023's Path 2; the formalization's Lemmas 4.14 and 4.2): each outer
@@ -3783,11 +3870,18 @@ arrow::Result<Rewritten> ValueJoin(const Correlation& correlation, const Spine& 
       }
       case Role::kStatic: {
         GroupAggregateNode node = grouped;  // the one static step
-        node.input = (restricted || prefilter)
-                         ? std::move(right)
-                         : RestrictToTheOuterKeys(std::move(right), join, equivalent,
-                                                  representatives.null_equal, described, join_back,
-                                                  last_id, correlation.build_side_ratio);
+        if (!restricted && !prefilter) {
+          // A group over one scan and its local filters and maps has no earlier reduction to copy.
+          if (!correlation.in_nested_scalar_build || CanCloneGroupedProbe(join.left)) {
+            right = RestrictToTheOuterKeys(std::move(right), join, equivalent,
+                                           representatives.null_equal, described, join_back,
+                                           last_id, correlation.build_side_ratio);
+          } else {
+            right = RestrictNestedGroupInput(correlation, std::move(right), representatives,
+                                             equivalences);
+          }
+        }
+        node.input = std::move(right);
         right = Make(std::move(node));
         break;
       }
@@ -3825,6 +3919,7 @@ arrow::Result<Rewritten> ValueJoin(const Correlation& correlation, const Spine& 
         right = Make(std::move(out));
         break;
       }
+      case Role::kNestedScalar:
       case Role::kDropped:
       case Role::kGroup:
       case Role::kSets:
@@ -4204,7 +4299,8 @@ arrow::Result<Rewritten> StaticExistence(const Correlation& correlation,
                           .last_id = last_id,
                           .build_side_ratio = correlation.build_side_ratio,
                           .above = {},
-                          .report = correlation.report};
+                          .report = correlation.report,
+                          .in_nested_scalar_build = correlation.in_nested_scalar_build};
   Spine bounded = *spine;
   const bool risky_arguments = std::ranges::any_of(spine->steps, [](const Step& step) {
     const auto* compute = std::get_if<ComputeNode>(step.node.get());
@@ -4249,6 +4345,16 @@ arrow::Result<Rewritten> StaticExistence(const Correlation& correlation,
   return out;
 }
 
+// A partitioned build can evaluate extra groups, so a nested loop over two
+// independent inputs can multiply work even for one outer binding.
+bool HasKeylessPairJoin(const LogicalNodePtr& node) {
+  if (const auto* join = std::get_if<JoinNode>(node.get());
+      join != nullptr && join->keys.empty() && Traits(join->kind).nested_loop) {
+    return true;
+  }
+  return std::ranges::any_of(InputsOf(*node), HasKeylessPairJoin);
+}
+
 // A grouped EXISTS (or an OFFSET) keeps its rows partitioned by the representatives, through
 // every Project and aggregation. The correlation filter is substituted below them, so HAVING
 // and DISTINCT operate on the same rows as a separately evaluated block for each outer binding.
@@ -4275,6 +4381,24 @@ arrow::Result<Rewritten> PartitionedBlock(const Correlation& correlation, const 
   }
   ARROW_ASSIGN_OR_RAISE(right, FilterBindingRows(correlation, spine, representatives, equivalences,
                                                  carried, right, restricted));
+  const bool has_nested_scalar = std::ranges::any_of(
+      spine.steps, [](const Step& step) { return step.role == Role::kNestedScalar; });
+  const auto& outer_input = correlation.join.left;
+  const auto inner_rows = has_nested_scalar ? EstimateRows(*right) : std::nullopt;
+  if (has_nested_scalar && !restricted && correlation.in_nested_scalar_build) {
+    right = RestrictNestedGroupInput(correlation, std::move(right), representatives, equivalences);
+  } else if (has_nested_scalar && !restricted && !carried.empty() &&
+             inner_rows.value_or(0) >= kMinRestrictionRows &&
+             RestrictionIsWorth(EstimateRows(*outer_input), inner_rows) &&
+             FreeVariables(*outer_input).empty() && !UnsafeToClone(outer_input) &&
+             FirstUnsafeInnerNode(outer_input, /*guarded=*/true) == nullptr &&
+             !HasOrderSensitiveAggregate(outer_input) && !HasKeylessPairJoin(outer_input)) {
+    // Restrict the input before building groups for the nested scalar. A LEFT join back
+    // cannot publish a probe key filter to this build.
+    ARROW_ASSIGN_OR_RAISE(
+        right, RestrictBindingInput(correlation, right, carried, representatives, equivalences));
+    restricted = true;
+  }
   const auto group_keys = [&](auto& node) {
     for (auto& [outer, column] : carried) {
       const auto at = std::ranges::find(node.keys, column.id, &BoundColumn::id);
@@ -4385,6 +4509,17 @@ arrow::Result<Rewritten> PartitionedBlock(const Correlation& correlation, const 
           expr = SubstituteBindings(expr, carried);
         }
         right = Make(std::move(out));
+        break;
+      }
+      case Role::kNestedScalar: {
+        if (!grouped) {
+          return correlation.RefuseShape();
+        }
+        // The child's right reads only the original group outputs. Their IDs survive
+        // partitioning, so the walker can unnest it against the extended group.
+        DependentJoinNode child = std::get<DependentJoinNode>(*step.node);
+        child.left = std::move(right);
+        right = Make(std::move(child));
         break;
       }
       case Role::kGroup: {
@@ -4514,7 +4649,9 @@ arrow::Result<Rewritten> PartitionedBlock(const Correlation& correlation, const 
     }
     return out;
   }
-  return MembershipNode(correlation, std::move(join));
+  auto out = MembershipNode(correlation, std::move(join));
+  out.pending_nested_scalar_safety = has_nested_scalar;
+  return out;
 }
 
 // GROUP BY () is the single empty grouping set, hence a static aggregate. Mixed
@@ -4983,7 +5120,8 @@ LogicalNodePtr RewriteOuterMembership(const LogicalNodePtr& node, LogicalNodePtr
 arrow::Result<Rewritten> SingleJoin(const Correlation& correlation) {
   const LogicalNodePtr input = StaticGrouping(correlation.join.right);
   LogicalNodePtr declined;
-  const auto spine = Descend(Mode::kPartitioned, input, &declined, correlation.outer);
+  const auto spine = Descend(Mode::kPartitioned, input, &declined, correlation.outer,
+                             /*exists_value=*/false, /*allow_nested_scalar=*/true);
   if (!spine.has_value()) {
     return correlation.RefuseShape();
   }
@@ -5048,7 +5186,7 @@ void CollectIndependentInputs(const LogicalNodePtr& node, std::set<const Logical
 // The dependent join's rule: its mode, the descent, the mode's rewrite, then Lemma 3.1's check.
 arrow::Result<Rewritten> UnnestJoin(DependentJoinNode join, ColumnId& last_id,
                                     int64_t build_side_ratio, std::span<const Ancestor> above,
-                                    UnnestReport* report) {
+                                    UnnestReport* report, bool in_nested_scalar_build) {
   const auto holds_window = [](this const auto& self, const LogicalNodePtr& node) -> bool {
     return std::holds_alternative<WindowNode>(*node) || std::ranges::any_of(InputsOf(*node), self);
   };
@@ -5097,7 +5235,8 @@ arrow::Result<Rewritten> UnnestJoin(DependentJoinNode join, ColumnId& last_id,
                                 .last_id = last_id,
                                 .build_side_ratio = build_side_ratio,
                                 .above = above,
-                                .report = report};
+                                .report = report,
+                                .in_nested_scalar_build = in_nested_scalar_build};
   Rewritten out;
   if (empty_marked_exists && join.kind == JoinKind::kSemi) {
     // Keep a semi join so its empty build can skip opening the outer input.
@@ -5215,7 +5354,8 @@ class Walker {
     }
     if (const auto* dependent = std::get_if<DependentJoinNode>(node.get())) {
       ARROW_ASSIGN_OR_RAISE(const Rewritten rewritten,
-                            UnnestJoin(*dependent, last_id_, build_side_ratio_, above_, report_));
+                            UnnestJoin(*dependent, last_id_, build_side_ratio_, above_, report_,
+                                       in_nested_scalar_build_));
       if (dependent->middle_key == DependentJoinNode::MiddleKey::kUnsafeConsumer) {
         return UnsupportedError(
             "nested EXISTS with a middle-block key and a potentially failing sibling expression is "
@@ -5227,7 +5367,12 @@ class Walker {
       if (rewritten.pending_outer_safety != nullptr) {
         tracked_inputs_.push_back(rewritten.pending_outer_safety);
       }
+      const LogicalNode* const enclosing_nested_join = nested_scalar_join_;
+      if (rewritten.pending_nested_scalar_safety) {
+        nested_scalar_join_ = rewritten.node.get();
+      }
       auto walked = guarded ? WalkSubstituted(rewritten, *dependent) : Walk(rewritten.node);
+      nested_scalar_join_ = enclosing_nested_join;
       if (rewritten.pending_outer_safety != nullptr) {
         LogicalNodePtr outer = std::move(tracked_inputs_.back());
         tracked_inputs_.pop_back();
@@ -5240,6 +5385,31 @@ class Walker {
         }
       }
       ARROW_ASSIGN_OR_RAISE(auto result, std::move(walked));
+      if (rewritten.pending_nested_scalar_safety) {
+        const auto& join = std::get<JoinNode>(*result);
+        // A grouped build can visit groups that no outer row reads. Check the completed
+        // plan so that an already-proved at-most-one scalar counts as an ordinary LEFT join.
+        if (FirstUnsafeInnerNode(join.right, /*guarded=*/true) != nullptr ||
+            HasOrderSensitiveAggregate(join.right)) {
+          return UnsupportedError(
+              "a correlated grouped scalar subquery with potentially failing or "
+              "order-sensitive nested evaluation is not supported",
+              dependent->span);
+        }
+        if (HasKeylessPairJoin(join.right)) {
+          return UnsupportedError(
+              "a correlated grouped scalar subquery with keyless nested evaluation needs "
+              "an exact outer binding domain",
+              dependent->span);
+        }
+        // Keep the build's schema without opening its grouped inputs if the probe has no rows.
+        if (ReadsEmptyScan(join.left, /*recognize_zero_limit=*/true, /*zero_limit=*/nullptr,
+                           /*through_nonempty_groups=*/true)) {
+          JoinNode empty = join;
+          empty.right = Make(LimitNode{.input = join.right, .limit = 0, .span = join.span});
+          return Make(std::move(empty));
+        }
+      }
       if (rewritten.pending_keyless_set_safety) {
         const auto& join = std::get<JoinNode>(*result);
         if (FirstUnsafeInnerNode(join.right, /*guarded=*/true) != nullptr) {
@@ -5286,7 +5456,10 @@ class Walker {
         continue;
       }
       above_.back().input = i;  // which input of this node the proof below comes up from
+      const bool was_in_nested_scalar_build = in_nested_scalar_build_;
+      in_nested_scalar_build_ |= i == 1 && node.get() == nested_scalar_join_;
       arrow::Result<LogicalNodePtr> rewritten = Walk(input);
+      in_nested_scalar_build_ = was_in_nested_scalar_build;
       if (!rewritten.ok()) {
         above_.pop_back();
         return rewritten.status();
@@ -5305,6 +5478,8 @@ class Walker {
   int64_t build_side_ratio_;
   UnnestReport* report_;
   std::vector<Ancestor> above_;
+  const LogicalNode* nested_scalar_join_ = nullptr;
+  bool in_nested_scalar_build_ = false;
 };
 }  // namespace
 

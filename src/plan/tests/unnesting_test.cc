@@ -885,6 +885,163 @@ TEST(UnnestingTest, ScalarDomainRequiresARepeatableSourceAndAScalarConsumer) {
   EXPECT_NE(fast.text.find("keys=[\"t.i16\" = \"u.i16\"]"), std::string::npos) << fast.text;
 }
 
+TEST(UnnestingTest, NestedGroupedScalarsRejectPotentiallyFailingBuilds) {
+  constexpr std::string_view kSql =
+      "SELECT (SELECT COUNT(*) FROM u WHERE u.i16 = t.i16 GROUP BY u.i16 "
+      "HAVING (SELECT {} FROM ok WHERE ok.i16 = u.i16) > 0) FROM t GROUP BY t.i16";
+  const auto unchanged = [](const LogicalNodePtr& root) { return root; };
+  for (const std::string_view item : {"ok.i16", "MAX(CAST(ok.i16 + 40000 AS SMALLINT))"}) {
+    const auto refusal = RefusalOf(std::format(kSql, item), unchanged);
+    EXPECT_NE(refusal.find("potentially failing or order-sensitive nested evaluation"),
+              std::string::npos)
+        << item << ": " << refusal;
+  }
+}
+
+TEST(UnnestingTest, NestedGroupedScalarsRejectOrderSensitiveAggregates) {
+  constexpr std::string_view kSql =
+      "SELECT (SELECT {} FROM u WHERE u.i16 = t.i16 GROUP BY u.i16 "
+      "HAVING (SELECT {} FROM t v WHERE v.i16 = u.i16) > 0) FROM t GROUP BY t.i16";
+  for (const auto& [middle, child] :
+       {std::pair{"SUM(u.d)", "COUNT(*)"}, std::pair{"COUNT(*)", "SUM(v.d)"}}) {
+    const auto refusal = RefusalOf(std::format(kSql, middle, child),
+                                   [](const LogicalNodePtr& root) { return root; });
+    EXPECT_TRUE(refusal.contains("potentially failing or order-sensitive nested evaluation"))
+        << middle << ", " << child << ": " << refusal;
+  }
+}
+
+TEST(UnnestingTest, NestedGroupedScalarsSkipTheBuildForAKnownEmptyProbe) {
+  Catalog catalog = MakeCatalog();
+  ASSERT_TRUE(
+      catalog.Register("empty", std::make_shared<testing::FakeTable>(testing::AllTypesSchema(), 0))
+          .ok());
+  constexpr std::string_view kSql =
+      "SELECT (SELECT COUNT(*) FROM u WHERE u.i16 = e.i16 GROUP BY u.i16 "
+      "HAVING (SELECT COUNT(*) FROM ok WHERE ok.i16 = u.i16) > 0) FROM empty e";
+  for (const auto& [grouping, empty] :
+       {std::pair{"", true}, std::pair{" GROUP BY e.i16", true},
+        std::pair{" GROUP BY GROUPING SETS ((e.i16), (e.i16, e.i32))", true},
+        std::pair{" GROUP BY ROLLUP(e.i16)", false}}) {
+    const auto bound = BindSql(std::format("{}{}", kSql, grouping), catalog);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto unnested = Unnest(bound->root, kBuildSideRatio);
+    ASSERT_TRUE(unnested.ok()) << unnested.status();
+    const auto text = TreeText(*unnested);
+    EXPECT_EQ(text.contains("Limit 0"), empty) << text;
+  }
+}
+
+TEST(UnnestingTest, NestedGroupedScalarsReuseTheSmallBindingSource) {
+  Catalog catalog = MakeCatalog();
+  ASSERT_TRUE(
+      catalog
+          .Register("many", std::make_shared<testing::FakeTable>(testing::AllTypesSchema(), 10000))
+          .ok());
+  constexpr std::string_view kSql =
+      "SELECT (SELECT COUNT(*) % 2 FROM many u WHERE u.i16 {0} t.i16 GROUP BY u.i16 "
+      "HAVING (SELECT COUNT(*) FROM many v WHERE v.i16 {0} u.i16 GROUP BY v.i16 "
+      "HAVING (SELECT COUNT(*) FROM many w WHERE w.i16 {1} v.i16) > 0) > 0) FROM t";
+  const auto count_semi_joins = [](this const auto& count, const LogicalNode& node) -> int {
+    const auto* join = std::get_if<JoinNode>(&node);
+    int total = join != nullptr && join->kind == JoinKind::kSemi ? 1 : 0;
+    for (const auto& input : InputsOf(node)) {
+      total += count(*input);
+    }
+    return total;
+  };
+  for (const auto& [parent, child] : {std::pair{"=", "="}, std::pair{"IS NOT DISTINCT FROM", "="},
+                                      std::pair{"IS NOT DISTINCT FROM", "IS NOT DISTINCT FROM"}}) {
+    const auto bound = BindSql(std::format(kSql, parent, child), catalog);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto unnested = Unnest(bound->root, kBuildSideRatio);
+    ASSERT_TRUE(unnested.ok()) << unnested.status();
+    EXPECT_EQ(count_semi_joins(**unnested), 3) << TreeText(*unnested);
+  }
+}
+
+TEST(UnnestingTest, NestedGroupedScalarsDoNotReuseUnrelatedBindingKeys) {
+  Catalog catalog = MakeCatalog();
+  ASSERT_TRUE(
+      catalog
+          .Register("many", std::make_shared<testing::FakeTable>(testing::AllTypesSchema(), 10000))
+          .ok());
+  constexpr std::string_view kSql =
+      "SELECT (SELECT COUNT(*) FROM many u WHERE u.i16 = t.i16 {} GROUP BY u.i32 "
+      "HAVING (SELECT COUNT(*) FROM many v WHERE v.i32 = u.i32) > 0) FROM t";
+  for (const std::string_view extra_key : {"", "AND u.i32 = t.i32"}) {
+    const auto bound = BindSql(std::format(kSql, extra_key), catalog);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto unnested = Unnest(bound->root, kBuildSideRatio);
+    ASSERT_TRUE(unnested.ok()) << unnested.status();
+    const auto text = TreeText(*unnested);
+    EXPECT_TRUE(text.contains("Join SEMI build=right keys=[\"u.i16\" = \"t.i16\"")) << text;
+    EXPECT_FALSE(text.contains("Join SEMI build=right keys=[\"v.i32\"")) << text;
+  }
+}
+
+TEST(UnnestingTest, NestedGroupedScalarsOnlyCloneRepeatableOuterBindings) {
+  Catalog catalog = MakeCatalog();
+  ASSERT_TRUE(
+      catalog
+          .Register("many", std::make_shared<testing::FakeTable>(testing::AllTypesSchema(), 10000))
+          .ok());
+  constexpr std::string_view kSql =
+      "SELECT {}(SELECT COUNT(*) FROM many u WHERE u.i16 = p.i16 GROUP BY u.i16 "
+      "HAVING (SELECT COUNT(*) FROM ok v WHERE v.i16 = u.i16) > 0) FROM {}";
+  for (const auto& [prefix, outer] :
+       {std::pair{"", "(SELECT i16 FROM t LIMIT 1) p"},
+        std::pair{"SUM(p.d), ", "t p GROUP BY p.i16"}, std::pair{"", "t p CROSS JOIN ok"}}) {
+    const auto bound = BindSql(std::format(kSql, prefix, outer), catalog);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto unnested = Unnest(bound->root, kBuildSideRatio);
+    ASSERT_TRUE(unnested.ok()) << unnested.status();
+    const auto text = TreeText(*unnested);
+    EXPECT_FALSE(text.contains("Join SEMI")) << text;
+  }
+}
+
+TEST(UnnestingTest, NestedGroupedScalarsPreserveTheSiblingBindingRestriction) {
+  Catalog catalog = MakeCatalog();
+  ASSERT_TRUE(
+      catalog
+          .Register("many", std::make_shared<testing::FakeTable>(testing::AllTypesSchema(), 10000))
+          .ok());
+  constexpr std::string_view kSibling = "(SELECT COUNT(*) FROM many o WHERE o.i16 = t.i16)";
+  constexpr std::string_view kNested =
+      "(SELECT COUNT(*) FROM many u WHERE u.i16 = t.i16 GROUP BY u.i16 "
+      "HAVING (SELECT COUNT(*) FROM ok v WHERE v.i16 = u.i16) > 0)";
+  for (const auto& [first, second] : {std::pair{kSibling, kNested}, std::pair{kNested, kSibling}}) {
+    const auto bound = BindSql(std::format("SELECT {}, {} FROM t", first, second), catalog);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto unnested = Unnest(bound->root, kBuildSideRatio);
+    ASSERT_TRUE(unnested.ok()) << unnested.status();
+    const auto text = TreeText(*unnested);
+    EXPECT_TRUE(text.contains("Join SEMI build=right keys=[\"o.i16\" = \"t.i16\"]")) << text;
+  }
+}
+
+TEST(UnnestingTest, NestedGroupedScalarsCanRestrictAChildOverASmallMiddleScan) {
+  Catalog catalog = MakeCatalog();
+  ASSERT_TRUE(
+      catalog
+          .Register("many", std::make_shared<testing::FakeTable>(testing::AllTypesSchema(), 10000))
+          .ok());
+  constexpr std::string_view kSql =
+      "SELECT (SELECT (SELECT COUNT(*) FROM many z WHERE z.i32 = u.i32) "
+      "FROM {0} u WHERE u.i32 = t.i32 {1} GROUP BY u.i32) FROM t";
+  for (const auto& [middle, filter] :
+       {std::pair{"t", ""}, std::pair{"t", "AND u.i32 < 3"},
+        std::pair{"(SELECT CAST(i16 AS INTEGER) AS i32 FROM ok)", ""}}) {
+    const auto bound = BindSql(std::format(kSql, middle, filter), catalog);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto unnested = Unnest(bound->root, kBuildSideRatio);
+    ASSERT_TRUE(unnested.ok()) << unnested.status();
+    const auto text = TreeText(*unnested);
+    EXPECT_TRUE(text.contains("Join SEMI build=right keys=[\"z.i32\" = \"u.i32\"]")) << text;
+  }
+}
+
 TEST(UnnestingTest, StackedDomainAggregatesCloneTheOuterScanOncePerDomain) {
   for (const std::string_view anchor : {"u.i16 = t.i16 AND ", ""}) {
     std::string sql = "SELECT i16";
