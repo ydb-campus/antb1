@@ -3335,6 +3335,48 @@ void CheckGroupScanLookahead(arrow::internal::Executor* executor) {
   EXPECT_EQ(MetricValue(profile, "wide_scan_parts"), 0);
 }
 
+void CheckSharedLocalGroupTables(arrow::internal::Executor* executor) {
+  constexpr int64_t kParts = (4 * int64_t{kThreads} * 16) + 1;
+  const auto schema =
+      arrow::schema({arrow::field("k", arrow::int64()), arrow::field("s", arrow::utf8())});
+  const std::vector<plan::BoundColumn> keys{Column(0, "k", LogicalType::kBigInt),
+                                            Column(1, "s", LogicalType::kVarchar)};
+  const plan::AggregateCall count{.kind = plan::AggKind::kCountStar, .type = LogicalType::kBigInt};
+  const auto batch = arrow::RecordBatch::Make(
+      schema, 3, {Int64s({1, 1, 2}), testing::Strings({"a", std::nullopt, "b"})});
+  const auto output =
+      arrow::schema({schema->field(0), schema->field(1), arrow::field("n", arrow::int64())});
+  const auto run = [&](arrow::internal::Executor* pool, bool fail, ProfileNode& profile) {
+    std::atomic<int> attempts = 0;
+    const PartPipeline pipeline = [&](int64_t part) -> arrow::Result<std::unique_ptr<Operator>> {
+      if (fail && part == 17 && attempts.fetch_add(1, std::memory_order_relaxed) < 2) {
+        return arrow::Status::OutOfMemory("retry with one scan part per group table");
+      }
+      return std::make_unique<testing::ScriptedSource>(schema, std::vector<Batch>{{.data = batch}});
+    };
+    PartGroupAggregateOperator op(pipeline, kParts, 2, keys, {count}, output);
+    op.set_profile(&profile);
+    return Drain(op, {.executor = pool, .threads = pool == nullptr ? 1 : kThreads});
+  };
+  ProfileNode single;
+  const auto expected = run(nullptr, false, single);
+  ASSERT_TRUE(expected.ok()) << expected.status();
+  for (const bool fail : {false, true}) {
+    SCOPED_TRACE(fail);
+    ProfileNode profile;
+    const auto actual = run(executor, fail, profile);
+    ASSERT_TRUE(actual.ok()) << actual.status();
+    EXPECT_TRUE((*actual)->Equals(**expected));
+    EXPECT_EQ(MetricValue(profile, "group_scan_parts_per_task"), 16);
+    EXPECT_EQ(MetricValue(profile, "group_task_lookahead"), 2 * kThreads);
+    EXPECT_EQ(MetricValue(profile, "group_bundle_retries"), fail ? 1 : 0);
+    if (!fail) {
+      EXPECT_EQ(MetricValue(profile, "local_groups"), 3 * ((kParts / 16) + 1));
+      EXPECT_EQ(MetricValue(profile, "local_rows"), 3 * kParts);
+    }
+  }
+}
+
 // A part whose first batch hardly reduces sends its other rows straight to the partitions: the
 // groups are those of the serial GROUP BY (as a set) and the same on any number of threads, byte
 // for byte, for unique and repeated keys, DOUBLE keys (-0.0 with 0.0, one NaN), NULL keys and every
@@ -3343,6 +3385,7 @@ void CheckGroupScanLookahead(arrow::internal::Executor* executor) {
 TEST_F(PartOperatorsTest, RoutedRowsGiveTheSameGroups) {
   const auto pool = Pool();
   CheckGroupScanLookahead(pool.get());
+  CheckSharedLocalGroupTables(pool.get());
   const auto u = Column(0, "u", LogicalType::kBigInt);
   const auto k = Column(1, "k", LogicalType::kBigInt);
   const auto d = Column(2, "d", LogicalType::kDouble);

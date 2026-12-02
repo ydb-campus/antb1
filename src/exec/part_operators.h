@@ -195,6 +195,7 @@ class PartGrouper {
                                          LocalGroupLayout layout = LocalGroupLayout::kAdaptive,
                                          const RoutedSums* routed_sums = nullptr);
   void SetRoutingKey(std::optional<std::size_t> key) { groups_->table->set_routing_key(key); }
+  void KeepRowsLocal() { decided_ = true; }
   arrow::Status Add(const Batch& batch, ProfileNode* profile);
   // Adds a batch's rows (without a selection).
   arrow::Status Add(const arrow::RecordBatch& rows, ProfileNode* profile);
@@ -236,6 +237,7 @@ class PartGroupAggregateOperator final : public PartSink {
                              std::optional<PartitionTopN> top_n = std::nullopt,
                              LocalGroupLayout layout = LocalGroupLayout::kAdaptive);
   ~PartGroupAggregateOperator() override;
+  void SetEncodedStringKeys() { encoded_string_keys_ = true; }
   void SplitDomains(std::vector<PredicateEvaluator> predicates, ProfileNode* counters) {
     domain_predicates_ = std::move(predicates);
     domain_counters_ = counters;
@@ -274,6 +276,7 @@ class PartGroupAggregateOperator final : public PartSink {
   std::shared_ptr<arrow::Schema> schema_;
   std::optional<PartitionTopN> top_n_;
   LocalGroupLayout requested_layout_;
+  bool encoded_string_keys_ = false;
   std::shared_ptr<const RoutedSums> routed_sums_;
   std::vector<PredicateEvaluator> domain_predicates_;
   ProfileNode* domain_counters_ = nullptr;
@@ -293,12 +296,15 @@ class PartGroupAggregateOperator final : public PartSink {
   bool opened_ = false;
   bool merged_ = false;
 
+  [[nodiscard]] int64_t PartsPerGroupTask(const ExecContext& ctx) const;
+  arrow::Status OpenParts(ExecContext& ctx, int64_t parts_per_task);
   // Runs every part and merges it into tables_, each partition in its own lane (PartitionLanes).
   arrow::Status Merge();
   // Builds the rows of the next partitions (from built_ on) in parallel.
   arrow::Status BuildRows();
   int64_t window_ = 1;
   std::unique_ptr<PartScheduler<PartTable>> scheduler_;
+  std::optional<ExecContext> unbundled_retry_;
 };
 
 // ROLLUP, CUBE and GROUPING SETS over a part pipeline (plan::GroupingSetsNode;

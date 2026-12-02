@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <vector>
 
 #include <arrow/type_fwd.h>
@@ -13,6 +14,9 @@
 namespace antb1::exec {
 
 class GroupTable;  // src/exec/group_table.h
+
+[[nodiscard]] std::shared_ptr<arrow::Schema> GroupAggregateSchema(
+    std::span<const plan::BoundColumn> keys, std::span<const plan::AggregateCall> aggregates);
 
 // Grouped aggregation (GROUP BY). Materializes the selected rows of each input batch, maps their
 // keys to group ids with arrow::compute::Grouper (NULL is a key value; DOUBLE keys are normalized

@@ -18,8 +18,8 @@
 namespace antb1::exec {
 namespace {
 
-arrow::Result<bool> FillTable(Operator& producer, MaterializedTable& table,
-                              const ExecContext& ctx) {
+arrow::Result<bool> FillTable(Operator& producer, MaterializedTable& table, const ExecContext& ctx,
+                              int64_t max_bytes) {
   while (true) {
     ARROW_ASSIGN_OR_RAISE(const Batch batch, producer.Next());
     if (batch.end()) {
@@ -27,7 +27,7 @@ arrow::Result<bool> FillTable(Operator& producer, MaterializedTable& table,
     }
     ARROW_ASSIGN_OR_RAISE(auto rows, Materialize(batch, ctx.pool));
     if (rows->num_rows() > 0) {
-      ARROW_ASSIGN_OR_RAISE(const bool kept, table.TryAppend(std::move(rows)));
+      ARROW_ASSIGN_OR_RAISE(const bool kept, table.TryAppend(std::move(rows), max_bytes));
       if (!kept) {
         return false;
       }
@@ -38,6 +38,16 @@ arrow::Result<bool> FillTable(Operator& producer, MaterializedTable& table,
 arrow::Result<bool> Prepare(SharedBuild& build, ExecContext& ctx) {
   if (build.window_result && ctx.shared_window_used == nullptr) {
     return false;
+  }
+  int64_t max_bytes = MaterializedTable::kMaxBytes;
+  if (build.window_input != nullptr) {
+    max_bytes =
+        std::clamp(ctx.shared_window_retention_limit.value_or(max_bytes), int64_t{0}, max_bytes) -
+        build.window_input->retained_bytes();
+    const auto rows = build.window_input->exact_row_count();
+    if (!rows || max_bytes <= 0 || *rows > max_bytes / build.window_bytes_per_row) {
+      return false;
+    }
   }
   auto producer = std::move(build.first_producer);
   ExecContext combined = ctx;
@@ -61,7 +71,7 @@ arrow::Result<bool> Prepare(SharedBuild& build, ExecContext& ctx) {
                            : ctx;
     const arrow::Status opened = producer->Open(run);
     if (opened.ok()) {
-      const auto filled = FillTable(*producer, *build.table, run);
+      const auto filled = FillTable(*producer, *build.table, run, max_bytes);
       kept = filled.ok() && *filled;
     }
     // A producer can fail when its original consumers would have skipped it. Let the original
@@ -75,7 +85,7 @@ arrow::Result<bool> Prepare(SharedBuild& build, ExecContext& ctx) {
   }
   if (kept && build.table->RankLayoutReady()) {
     build.table->Finish();
-    if (build.window_result) {
+    if (build.window_result && build.window_input == nullptr) {
       ctx.shared_window_used->store(true, std::memory_order_relaxed);
     }
     return true;
@@ -86,6 +96,7 @@ arrow::Result<bool> Prepare(SharedBuild& build, ExecContext& ctx) {
 }  // namespace
 
 arrow::Status SharedBuildsOperator::Open(ExecContext& ctx) {
+  active_input_ = input_.get();
   use_fallback_ = false;
   retry_if_empty_ = false;
   // A previous Open may have fallen back. This run starts from the shared plan; PrepareFallback
@@ -94,6 +105,8 @@ arrow::Status SharedBuildsOperator::Open(ExecContext& ctx) {
     profile()->set_fallback_plan(nullptr);
   }
   int64_t shared_rows = 0;
+  int64_t shared_window_rows = 0;
+  bool retained_windows = false;
   for (SharedBuild& build : builds_) {
     const ProfileTimer timer(profile(), "shared");
     const auto kept = Prepare(build, ctx);
@@ -102,6 +115,22 @@ arrow::Status SharedBuildsOperator::Open(ExecContext& ctx) {
       return kept.status();
     }
     if (!*kept) {
+      if (build.window_input != nullptr) {
+        // The independent windows still read the completed aggregate tables.
+        for (SharedBuild& window : builds_) {
+          if (window.window_input != nullptr) {
+            window.first_producer.reset();
+            window.table->Release();
+          }
+        }
+        retained_windows = false;
+        const auto fallback = PrepareWindowFallback();
+        if (!fallback.ok()) {
+          ReleaseBuilds();
+          return fallback;
+        }
+        break;
+      }
       ReleaseBuilds();
       if (!fallback_) {
         // The guard must release any buffered result and run the independent root
@@ -111,8 +140,18 @@ arrow::Status SharedBuildsOperator::Open(ExecContext& ctx) {
       ARROW_RETURN_NOT_OK(PrepareFallback(ctx));
       break;
     }
-    shared_rows += build.table->exact_row_count().value_or(0);
+    const auto rows = build.table->exact_row_count().value_or(0);
+    if (build.window_input != nullptr) {
+      shared_window_rows += rows;
+      retained_windows = true;
+    } else {
+      shared_rows += rows;
+    }
     retry_if_empty_ |= build.join_filter != CombinedJoinFilter::kOrdinary;
+  }
+  if (retained_windows) {
+    ctx.shared_window_used->store(true, std::memory_order_relaxed);
+    shared_rows += shared_window_rows;
   }
   if (!use_fallback_ && profile() != nullptr) {
     profile()->Add("shared_rows", MetricUnit::kCount, shared_rows);
@@ -122,6 +161,24 @@ arrow::Status SharedBuildsOperator::Open(ExecContext& ctx) {
     static_cast<void>(Close());
   }
   return opened;
+}
+
+arrow::Status SharedBuildsOperator::PrepareWindowFallback() {
+  try {
+    if (independent_windows_ == nullptr) {
+      window_fallback_profile_ =
+          profile() == nullptr ? nullptr : profile()->Child(profile()->children().size());
+      ARROW_ASSIGN_OR_RAISE(independent_windows_, window_fallback_(window_fallback_profile_));
+    }
+    active_input_ = independent_windows_.get();
+    if (profile() != nullptr) {
+      profile()->set_fallback_plan(window_fallback_profile_);
+      profile()->Add("shared_window_fallbacks", MetricUnit::kCount, 1);
+    }
+    return arrow::Status::OK();
+  } catch (const std::bad_alloc&) {
+    return arrow::Status::OutOfMemory("out of memory preparing independent windows");
+  }
 }
 
 arrow::Status SharedBuildsOperator::PrepareFallback(ExecContext& ctx) {
@@ -137,6 +194,7 @@ arrow::Status SharedBuildsOperator::PrepareFallback(ExecContext& ctx) {
       ARROW_ASSIGN_OR_RAISE(unshared_, fallback_(fallback_profile_));
     }
     use_fallback_ = true;
+    active_input_ = unshared_.get();
     if (profile() != nullptr) {
       profile()->set_fallback_plan(fallback_profile_);
       profile()->Add("shared_fallbacks", MetricUnit::kCount, 1);

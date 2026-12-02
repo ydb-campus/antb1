@@ -459,6 +459,8 @@ bool MayRouteRows(const std::vector<plan::BoundColumn>& keys,
 // the default size, so that the decision sees the part's repetition (its first few thousand rows
 // look more distinct than the part).
 constexpr int64_t kRouteDecisionRows = int64_t{64} * 1024;
+constexpr int64_t kScanPartsPerGroupTask = 16;
+constexpr int64_t kMinGroupTasksPerThread = 4;
 
 // Whether a part's table has to keep its groups' first-seen key values, rather than let the merge
 // take them from the normalized keys it hands over anyway (GroupTable::AddUniqueGroups): only for
@@ -732,6 +734,31 @@ const BatchPartition* PartGroupAggregateOperator::RequestPartitioning(int column
 }
 
 arrow::Status PartGroupAggregateOperator::Open(ExecContext& ctx) {
+  return OpenParts(ctx, PartsPerGroupTask(ctx));
+}
+
+int64_t PartGroupAggregateOperator::PartsPerGroupTask(const ExecContext& ctx) const {
+  if (ctx.executor == nullptr || requested_layout_ != LocalGroupLayout::kAdaptive || top_n_ ||
+      routing_key_ || !domain_predicates_.empty() || routed_sums_ ||
+      (ctx.budget != nullptr && ctx.budget->under_pressure()) ||
+      num_parts_ / kScanPartsPerGroupTask < kMinGroupTasksPerThread * std::max(ctx.threads, 1)) {
+    return 1;
+  }
+  // Keep the experiment's scope to composite keys with string payload and aggregates whose
+  // intermediate states can be combined in any order.
+  const bool string_key =
+      keys_.size() > 1 && (encoded_string_keys_ || std::ranges::any_of(keys_, [](const auto& key) {
+                             return key.type == plan::LogicalType::kVarchar;
+                           }));
+  const bool exact_calls =
+      !aggregates_.empty() && std::ranges::all_of(aggregates_, [](const auto& call) {
+        return call.kind == plan::AggKind::kCountStar || call.kind == plan::AggKind::kCount ||
+               (call.kind == plan::AggKind::kSum && call.arg.has_value());
+      });
+  return string_key && exact_calls && MayRouteRows(keys_, aggregates_) ? kScanPartsPerGroupTask : 1;
+}
+
+arrow::Status PartGroupAggregateOperator::OpenParts(ExecContext& ctx, int64_t parts_per_task) {
   ARROW_RETURN_NOT_OK(Close());
   layout_ = LocalGroupLayout::kAdaptive;
   if (num_parts_ > 0 && requested_layout_ != LocalGroupLayout::kAdaptive && !top_n_ &&
@@ -751,7 +778,18 @@ arrow::Status PartGroupAggregateOperator::Open(ExecContext& ctx) {
   pool_ = ctx.pool;
   budget_ = ctx.budget;
   executor_ = ctx.executor;
-  window_ = MergeWindow(ctx);
+  const bool bundle = parts_per_task > 1;
+  window_ = bundle ? PartWindow(ctx) : MergeWindow(ctx);
+  const int64_t num_tasks =
+      (num_parts_ / parts_per_task) + (num_parts_ % parts_per_task == 0 ? 0 : 1);
+  if (bundle) {
+    unbundled_retry_ = ctx;
+    if (profile() != nullptr) {
+      profile()->Max("group_scan_parts_per_task", MetricUnit::kCount, parts_per_task);
+      profile()->Max("group_tasks", MetricUnit::kCount, num_tasks);
+      profile()->Max("group_task_lookahead", MetricUnit::kCount, window_);
+    }
+  }
   threads_ = ctx.executor == nullptr ? 1 : static_cast<std::size_t>(std::max(ctx.threads, 1));
   merged_ = false;
   opened_ = true;
@@ -762,7 +800,7 @@ arrow::Status PartGroupAggregateOperator::Open(ExecContext& ctx) {
   auto task = [pipeline = pipeline_, part_ctx = PartContext(ctx), keys = keys_,
                aggregates = aggregates_, width = input_width_, profile = profile(),
                layout = layout_, routing_key = routing_key_, routed_sums = routed_sums_,
-               predicates = domain_predicates_](
+               predicates = domain_predicates_, parts_per_task, num_parts = num_parts_](
                   int64_t part, const std::atomic<bool>& stop) -> arrow::Result<PartTable> {
     const ProfileTimer part_time(profile, "part_time");
     ARROW_ASSIGN_OR_RAISE(PartGrouper grouper, PartGrouper::Make(keys, aggregates, width, part_ctx,
@@ -772,11 +810,18 @@ arrow::Status PartGroupAggregateOperator::Open(ExecContext& ctx) {
     }
     PartTable result;
     if (predicates.empty()) {
-      ARROW_RETURN_NOT_OK(
-          RunPart(*pipeline, part, part_ctx, stop, [&](const Batch& batch) -> arrow::Result<bool> {
-            ARROW_RETURN_NOT_OK(grouper.Add(batch, profile));
-            return true;
-          }));
+      if (parts_per_task > 1) {
+        grouper.KeepRowsLocal();
+      }
+      const auto first = part * parts_per_task;
+      const auto last = first + std::min(parts_per_task, num_parts - first);
+      for (int64_t scan_part = first; scan_part < last; ++scan_part) {
+        ARROW_RETURN_NOT_OK(RunPart(*pipeline, scan_part, part_ctx, stop,
+                                    [&](const Batch& batch) -> arrow::Result<bool> {
+                                      ARROW_RETURN_NOT_OK(grouper.Add(batch, profile));
+                                      return true;
+                                    }));
+      }
     } else {
       const bool separate_states =
           predicates.size() == 2 && !routing_key && layout == LocalGroupLayout::kAdaptive;
@@ -795,7 +840,7 @@ arrow::Status PartGroupAggregateOperator::Open(ExecContext& ctx) {
     return result;
   };
   // Merge keeps this full backlog for destination lanes. Its scan lookahead can be smaller.
-  scheduler_ = std::make_unique<PartScheduler<PartTable>>(num_parts_, std::move(task), ctx.executor,
+  scheduler_ = std::make_unique<PartScheduler<PartTable>>(num_tasks, std::move(task), ctx.executor,
                                                           window_, ctx.budget);
   return arrow::Status::OK();
 }
@@ -880,7 +925,11 @@ arrow::Status PartGroupAggregateOperator::Merge() {
     }
     if (tune_scans) {
       if (profile() != nullptr) {
-        profile()->Add(narrow ? "narrow_scan_parts" : "wide_scan_parts", MetricUnit::kCount, 1);
+        const auto count =
+            unbundled_retry_
+                ? std::min(kScanPartsPerGroupTask, num_parts_ - (index * kScanPartsPerGroupTask))
+                : int64_t{1};
+        profile()->Add(narrow ? "narrow_scan_parts" : "wide_scan_parts", MetricUnit::kCount, count);
       }
       scan_window.Observe(index, part_local_rows, part_local_groups, part_raw_rows);
     }
@@ -920,7 +969,19 @@ arrow::Result<Batch> PartGroupAggregateOperator::Next() {
     return arrow::Status::Invalid("part group aggregate: Next() before Open() or after Close()");
   }
   if (!merged_) {
-    ARROW_RETURN_NOT_OK(Merge());
+    auto status = Merge();
+    if (status.IsOutOfMemory() && unbundled_retry_) {
+      // No rows have been emitted. Discard the bundled accumulators and let the ordinary
+      // scheduler replay the parts with its original memory window.
+      auto retry = *unbundled_retry_;
+      if (profile() != nullptr) {
+        profile()->AddNoThrow("group_bundle_retries", MetricUnit::kCount, 1);
+      }
+      ARROW_RETURN_NOT_OK(OpenParts(retry, 1));
+      status = Merge();
+    }
+    ARROW_RETURN_NOT_OK(status);
+    unbundled_retry_.reset();
     merged_ = true;
     scheduler_.reset();
     PartsDone();
@@ -1009,6 +1070,7 @@ arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> KeepFirstRows(
 
 arrow::Status PartGroupAggregateOperator::Close() {
   scheduler_.reset();
+  unbundled_retry_.reset();
   tables_.clear();
   rows_.clear();
   next_table_ = 0;

@@ -2166,9 +2166,10 @@ class FilteredGroups {
 
 enum class SharingMode { kStructural, kIndependent, kSeparateStates, kDeferredDimension };
 
-std::vector<SharedSubPlan> FindSharedSubPlans(const LogicalPlan& plan, SharingMode mode,
-                                              std::span<const LogicalNodePtr> accepted_members = {},
-                                              bool share_windows = true) {
+std::vector<SharedSubPlan> FindSharedSubPlans(
+    const LogicalPlan& plan, SharingMode mode,
+    std::span<const LogicalNodePtr> accepted_members = {}, bool share_windows = true,
+    std::vector<SharedSubPlan>* deferred_windows = nullptr) {
   if (plan.root == nullptr) {
     return {};
   }
@@ -2291,6 +2292,13 @@ std::vector<SharedSubPlan> FindSharedSubPlans(const LogicalPlan& plan, SharingMo
               mode == SharingMode::kSeparateStates ? &group->require_unique_join_build : nullptr,
               &group->window_result);
           if (group->window_result) {
+            if (!fits && deferred_windows != nullptr && std::holds_alternative<WindowNode>(*node)) {
+              const auto& widest = group->members[group->widest];
+              if (InputRows(*widest).value_or(0) >= kMinSharedRows) {
+                group->window_bytes_per_row = SharedAggregateSize(widest)->fixed_row_bytes;
+                deferred_windows->push_back(*group);
+              }
+            }
             return fits;
           }
           const auto& widest = *group->members[group->widest];
@@ -2374,9 +2382,11 @@ std::vector<SharedSubPlan> SharedSubPlans(const LogicalPlan& plan) {
 }
 
 std::vector<SharedSubPlan> MaterializableSubPlans(const LogicalPlan& plan,
-                                                  bool share_filtered_groups) {
+                                                  bool share_filtered_groups,
+                                                  std::vector<SharedSubPlan>* deferred_windows) {
   return FindSharedSubPlans(
-      plan, share_filtered_groups ? SharingMode::kDeferredDimension : SharingMode::kSeparateStates);
+      plan, share_filtered_groups ? SharingMode::kDeferredDimension : SharingMode::kSeparateStates,
+      {}, true, deferred_windows);
 }
 
 std::vector<SharedSubPlan> MaterializableIndependentSubPlans(

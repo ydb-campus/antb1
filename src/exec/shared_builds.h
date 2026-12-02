@@ -26,6 +26,8 @@ struct SharedBuild {
   CombinedJoinFilter join_filter = CombinedJoinFilter::kOrdinary;
   bool require_unique_join_build = false;
   bool window_result = false;
+  std::shared_ptr<MaterializedTable> window_input;
+  int64_t window_bytes_per_row = 0;
 };
 
 // Runs every shared sub-plan to completion before it opens `input`, and owns the results.
@@ -50,8 +52,11 @@ class SharedBuildsOperator final : public Operator {
   using Fallback = std::function<arrow::Result<std::unique_ptr<Operator>>(ProfileNode*)>;
 
   SharedBuildsOperator(std::unique_ptr<Operator> input, std::vector<SharedBuild> builds,
-                       Fallback fallback)
-      : input_(std::move(input)), builds_(std::move(builds)), fallback_(std::move(fallback)) {}
+                       Fallback fallback, Fallback window_fallback = {})
+      : input_(std::move(input)),
+        builds_(std::move(builds)),
+        fallback_(std::move(fallback)),
+        window_fallback_(std::move(window_fallback)) {}
 
   [[nodiscard]] const std::shared_ptr<arrow::Schema>& output_schema() const override {
     return ActiveInput().output_schema();
@@ -64,14 +69,19 @@ class SharedBuildsOperator final : public Operator {
   [[nodiscard]] bool UsedCombinedDomains() const;
 
  private:
-  [[nodiscard]] Operator& ActiveInput() const { return use_fallback_ ? *unshared_ : *input_; }
+  [[nodiscard]] Operator& ActiveInput() const { return *active_input_; }
   arrow::Status PrepareFallback(ExecContext& ctx);
+  arrow::Status PrepareWindowFallback();
   void ReleaseBuilds();
 
   std::unique_ptr<Operator> input_;
   std::vector<SharedBuild> builds_;
   Fallback fallback_;
   std::unique_ptr<Operator> unshared_;
+  Fallback window_fallback_;
+  std::unique_ptr<Operator> independent_windows_;
+  ProfileNode* window_fallback_profile_ = nullptr;
+  Operator* active_input_ = input_.get();
   // The profile node `unshared_` was built into. Cleared at each Open and set again only when
   // that Open actually runs the original plan.
   ProfileNode* fallback_profile_ = nullptr;

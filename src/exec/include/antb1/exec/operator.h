@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 
 #include <arrow/array/array_primitive.h>
 #include <arrow/memory_pool.h>
@@ -64,6 +65,8 @@ struct ExecContext {
   // Set once a shared window result is retained. A null pointer requests the
   // existing aggregate-only sharing path.
   std::atomic<bool>* shared_window_used = nullptr;
+  // An optional lower retention limit for a shared aggregate and its adaptive window result.
+  std::optional<int64_t> shared_window_retention_limit = std::nullopt;
   // Only a shared window producer can publish a sorted layout for its readers.
   RankNeighborLayout* rank_neighbors = nullptr;
   // Set when a set operation uses partition windows. Without a retry boundary, use its

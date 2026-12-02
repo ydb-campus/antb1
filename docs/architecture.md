@@ -537,6 +537,10 @@ partition keys, ordering directions, NULL placement and frame. Reader predicates
 The shared result uses the existing 256 MiB cap. If retention fails or the shared result prevents a later
 allocation, replan exact aggregate sharing below the independent windows. This retry can recover
 aggregate candidates covered by the original shared window.
+When the estimate rules out a window but all its readers already share an exact aggregate,
+the executor can try the window again using the aggregate's actual row count and retained bytes.
+Both retained results must fit under the cap, including any rank layout. If the optional window
+cannot be retained, each reader runs its own window over the same completed aggregate.
 
 **Reusing rank order inside a window.** An exact whole-partition AVG can identify its groups from
 the rank sort when its partition keys form a prefix of that layout. The aggregate still reads
@@ -591,6 +595,23 @@ still checks the actual string bytes at execution. The executor buffers the sort
 result and validates the scans before publication. An empty result can mean that a join skipped
 a reader. In that case, or if the attempt fails, the original execution determines the result
 and the files to validate.
+
+**Reusing a local group table across scan parts.** For composite grouping keys with a string
+and exact COUNT or SUM calls, the parallel aggregate can process 16 adjacent parts in one task.
+It requires at least four full tasks for each worker and limits lookahead to twice the worker
+count. A task keeps all its rows in the local table so keys can combine across its parts. If
+allocation fails after the scheduler's normal retry, the aggregate releases the partial tables
+and replays the original parts before producing any rows. EXPLAIN reports the task size, the
+lookahead limit, and any replay.
+
+**Encoding lookup tuples for grouping.** A chain of inner equijoins can replace multiple
+string grouping fields from each eligible lookup with one integer ID per lookup. Each
+join still matches on its original key. Equal tuples receive the same ID, including
+tuples with NULL fields, and the aggregate restores the original column order after grouping.
+Part grouping can still reuse a local table when encoding removes all string keys. Tuple encoding applies to
+exact sums when the labels are read only as grouping keys and an existing scalar dictionary
+is unavailable. A failed allocation or dictionary input beyond 64 MiB can replay the
+ordinary grouped pipeline before any output is emitted.
 
 | Operator | Logical node | Does |
 | --- | --- | --- |
