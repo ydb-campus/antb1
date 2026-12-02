@@ -941,7 +941,7 @@ TEST(UnnestingTest, NestedGroupedScalarsReuseTheSmallBindingSource) {
   constexpr std::string_view kSql =
       "SELECT (SELECT COUNT(*) % 2 FROM many u WHERE u.i16 {0} t.i16 GROUP BY u.i16 "
       "HAVING (SELECT COUNT(*) FROM many v WHERE v.i16 {0} u.i16 GROUP BY v.i16 "
-      "HAVING (SELECT COUNT(*) FROM many w WHERE w.i16 {0} v.i16) > 0) > 0) FROM t";
+      "HAVING (SELECT COUNT(*) FROM many w WHERE w.i16 {1} v.i16) > 0) > 0) FROM t";
   const auto count_semi_joins = [](this const auto& count, const LogicalNode& node) -> int {
     const auto* join = std::get_if<JoinNode>(&node);
     int total = join != nullptr && join->kind == JoinKind::kSemi ? 1 : 0;
@@ -950,12 +950,54 @@ TEST(UnnestingTest, NestedGroupedScalarsReuseTheSmallBindingSource) {
     }
     return total;
   };
-  for (const std::string_view comparison : {"=", "IS NOT DISTINCT FROM"}) {
-    const auto bound = BindSql(std::format(kSql, comparison), catalog);
+  for (const auto& [parent, child] : {std::pair{"=", "="}, std::pair{"IS NOT DISTINCT FROM", "="},
+                                      std::pair{"IS NOT DISTINCT FROM", "IS NOT DISTINCT FROM"}}) {
+    const auto bound = BindSql(std::format(kSql, parent, child), catalog);
     ASSERT_TRUE(bound.ok()) << bound.status();
     const auto unnested = Unnest(bound->root, kBuildSideRatio);
     ASSERT_TRUE(unnested.ok()) << unnested.status();
     EXPECT_EQ(count_semi_joins(**unnested), 3) << TreeText(*unnested);
+  }
+}
+
+TEST(UnnestingTest, NestedGroupedScalarsDoNotReuseUnrelatedBindingKeys) {
+  Catalog catalog = MakeCatalog();
+  ASSERT_TRUE(
+      catalog
+          .Register("many", std::make_shared<testing::FakeTable>(testing::AllTypesSchema(), 10000))
+          .ok());
+  constexpr std::string_view kSql =
+      "SELECT (SELECT COUNT(*) FROM many u WHERE u.i16 = t.i16 {} GROUP BY u.i32 "
+      "HAVING (SELECT COUNT(*) FROM many v WHERE v.i32 = u.i32) > 0) FROM t";
+  for (const std::string_view extra_key : {"", "AND u.i32 = t.i32"}) {
+    const auto bound = BindSql(std::format(kSql, extra_key), catalog);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto unnested = Unnest(bound->root, kBuildSideRatio);
+    ASSERT_TRUE(unnested.ok()) << unnested.status();
+    const auto text = TreeText(*unnested);
+    EXPECT_TRUE(text.contains("Join SEMI build=right keys=[\"u.i16\" = \"t.i16\"")) << text;
+    EXPECT_FALSE(text.contains("Join SEMI build=right keys=[\"v.i32\"")) << text;
+  }
+}
+
+TEST(UnnestingTest, NestedGroupedScalarsOnlyCloneRepeatableOuterBindings) {
+  Catalog catalog = MakeCatalog();
+  ASSERT_TRUE(
+      catalog
+          .Register("many", std::make_shared<testing::FakeTable>(testing::AllTypesSchema(), 10000))
+          .ok());
+  constexpr std::string_view kSql =
+      "SELECT {}(SELECT COUNT(*) FROM many u WHERE u.i16 = p.i16 GROUP BY u.i16 "
+      "HAVING (SELECT COUNT(*) FROM ok v WHERE v.i16 = u.i16) > 0) FROM {}";
+  for (const auto& [prefix, outer] :
+       {std::pair{"", "(SELECT i16 FROM t LIMIT 1) p"},
+        std::pair{"SUM(p.d), ", "t p GROUP BY p.i16"}, std::pair{"", "t p CROSS JOIN ok"}}) {
+    const auto bound = BindSql(std::format(kSql, prefix, outer), catalog);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto unnested = Unnest(bound->root, kBuildSideRatio);
+    ASSERT_TRUE(unnested.ok()) << unnested.status();
+    const auto text = TreeText(*unnested);
+    EXPECT_FALSE(text.contains("Join SEMI")) << text;
   }
 }
 
@@ -986,15 +1028,17 @@ TEST(UnnestingTest, NestedGroupedScalarsCanRestrictAChildOverASmallMiddleScan) {
           .Register("many", std::make_shared<testing::FakeTable>(testing::AllTypesSchema(), 10000))
           .ok());
   constexpr std::string_view kSql =
-      "SELECT (SELECT (SELECT COUNT(*) FROM many z WHERE z.i16 = u.i16) "
-      "FROM ok u WHERE u.i16 = t.i16 {} GROUP BY u.i16) FROM t";
-  for (const std::string_view filter : {"", "AND u.i16 < 3"}) {
-    const auto bound = BindSql(std::format(kSql, filter), catalog);
+      "SELECT (SELECT (SELECT COUNT(*) FROM many z WHERE z.i32 = u.i32) "
+      "FROM {0} u WHERE u.i32 = t.i32 {1} GROUP BY u.i32) FROM t";
+  for (const auto& [middle, filter] :
+       {std::pair{"t", ""}, std::pair{"t", "AND u.i32 < 3"},
+        std::pair{"(SELECT CAST(i16 AS INTEGER) AS i32 FROM ok)", ""}}) {
+    const auto bound = BindSql(std::format(kSql, middle, filter), catalog);
     ASSERT_TRUE(bound.ok()) << bound.status();
     const auto unnested = Unnest(bound->root, kBuildSideRatio);
     ASSERT_TRUE(unnested.ok()) << unnested.status();
     const auto text = TreeText(*unnested);
-    EXPECT_TRUE(text.contains("Join SEMI build=right keys=[\"z.i16\" = \"u.i16\"]")) << text;
+    EXPECT_TRUE(text.contains("Join SEMI build=right keys=[\"z.i32\" = \"u.i32\"]")) << text;
   }
 }
 
