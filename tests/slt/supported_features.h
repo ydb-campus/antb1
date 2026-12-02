@@ -638,7 +638,7 @@ inline constexpr FeatureSet kGeneratorPending = {
     Feature::kWindowFilter,         // W10b supplies the independent random stream
     Feature::kEnclosingAggregate,   // SQ13: covered by having_conditions.slt
     Feature::kGroupedExistsMark,    // SQ13: covered by exists_marks.slt
-    Feature::kGroupedMembership,    // SQ13: covered by in_marks.slt
+    Feature::kGroupedMembership,    // SQ13: covered by in_marks.slt and having_conditions.slt
     Feature::kGroupedScalarValue,   // SQ13: covered by grouped_correlation.slt
 
     Feature::kEnclosingGroupedAlias,

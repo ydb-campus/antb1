@@ -4530,6 +4530,7 @@ class Binder {
   arrow::Status BindCorrelatedConjunct(const sql::Expr& conjunct);
 
   arrow::Result<LogicalPlan> Assemble();
+  // A grouped HAVING may defer its probe proof until the grouping input is available.
   arrow::Status CheckMembershipProbe(const ExprPtr& expr, SourceSpan span, std::string_view message,
                                      bool use_group_bounds);
 
@@ -4721,7 +4722,7 @@ class Binder {
   struct GroupedMembershipProbe {
     ExprPtr expr;
     SourceSpan span;
-    std::string_view message;
+    std::string message;
   };
   std::vector<GroupedMembershipProbe> grouped_membership_probes_;
   // ADR 0041's decision 10: each subquery value is bound once per slot. The first binding plants
@@ -7310,8 +7311,9 @@ arrow::Status Binder::CheckMembershipProbe(const ExprPtr& expr, SourceSpan span,
   if (CanEvaluateOnUnmatchedRow(*expr, nullptr)) {
     return arrow::Status::OK();
   }
-  if (use_group_bounds) {
-    grouped_membership_probes_.push_back({.expr = expr, .span = span, .message = message});
+  if (use_group_bounds && shape_ == Shape::kGrouped) {
+    grouped_membership_probes_.push_back(
+        {.expr = expr, .span = span, .message = std::string(message)});
     return arrow::Status::OK();
   }
   return UnsupportedError(std::string(message), span);
@@ -7428,7 +7430,7 @@ arrow::Status Binder::JoinSubquery(const sql::Expr& conjunct, const SubqueryConj
     ARROW_RETURN_NOT_OK(CheckMembershipProbe(probe.expr, form.subquery->op_span,
                                              "a correlated grouped membership predicate with a "
                                              "potentially failing probe is not supported",
-                                             shape_ == Shape::kGrouped));
+                                             /*use_group_bounds=*/true));
     // A semi join can skip the entire aggregation if the set is empty. Keep a mark
     // and its filter unless assembly can prove the inputs are safe to skip and the
     // mark has no other consumer.
@@ -7660,7 +7662,8 @@ LogicalNodePtr SlotNodes(LogicalNodePtr node, std::vector<SlotEntry>& slot,
         const auto* filter = std::get_if<SlotFilter>(&slot[i + 1]);
         // A semi or anti join can skip evaluating one input. Keep the mark if
         // either side could raise a value error that the mark would expose.
-        // A replaceable membership mark's probe and its widening were checked at bind time.
+        // The binder proves a replaceable mark's probe and widening safe before
+        // applying the slot, using the grouping output for deferred HAVING probes.
         if (filter != nullptr && filter->join_replacement.has_value() &&
             filter->join_replacement->mark == join->mark &&
             (follows_safe_join || SafeForEnclosingMembershipMark(node)) &&
@@ -8138,7 +8141,7 @@ arrow::Result<Typed> Binder::MarkValue(const sql::SubqueryExpr& s, const BindFn&
     ARROW_RETURN_NOT_OK(CheckMembershipProbe(
         typed.expr, s.op_span,
         "a correlated membership mark with a potentially failing probe is not supported",
-        grouped_value && in_having));
+        group && in_having));
   }
   if (bound.correlated || bound.used_group_alias) {
     // Different clauses can see different FROM items. Rebind first for their own errors,
@@ -10085,10 +10088,14 @@ arrow::Result<LogicalPlan> Binder::Assemble() {
                                        .span = stmt_.group_by_span});
       }
       // Check probes against the grouping output before any HAVING filters can remove rows.
+      std::vector<const Expr*> probes;
+      probes.reserve(grouped_membership_probes_.size());
       for (const GroupedMembershipProbe& probe : grouped_membership_probes_) {
-        if (!CanEvaluateOnUnmatchedRow(*probe.expr, node)) {
-          return UnsupportedError(std::string(probe.message), probe.span);
-        }
+        probes.push_back(probe.expr.get());
+      }
+      if (const auto failed = FirstUnsafeUnmatchedOperand(probes, node)) {
+        const auto& probe = grouped_membership_probes_.at(*failed);
+        return UnsupportedError(probe.message, probe.span);
       }
       above();
       // A plain column is the key it groups by (CheckGrouped made sure there is one).

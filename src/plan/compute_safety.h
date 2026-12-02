@@ -1,6 +1,9 @@
 #pragma once
 
+#include <cstddef>
+#include <optional>
 #include <set>
+#include <span>
 
 #include "antb1/plan/logical_plan.h"
 
@@ -8,6 +11,10 @@ namespace antb1::plan {
 
 // A value that can be computed before matching a scalar aggregate's correlation keys.
 bool CanPrecomputeScalarKey(const Expr& expr, const LogicalNodePtr& input);
+
+// The first operand that may fail on an unmatched row, using one range cache.
+std::optional<std::size_t> FirstUnsafeUnmatchedOperand(std::span<const Expr* const> operands,
+                                                       const LogicalNodePtr& input);
 
 // Total integer calculations on enclosing bindings, with one range cache for the domain.
 bool CanEvaluateScalarDomainArithmetic(const std::set<const Expr*>& operands,

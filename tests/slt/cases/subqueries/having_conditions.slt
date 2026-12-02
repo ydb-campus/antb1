@@ -1874,6 +1874,26 @@ HAVING c.ct_id - 1 NOT IN (SELECT z.zn_city FROM zones z WHERE z.zn_id <= SUM(c.
 SMALLINT	BIGINT
 1	0
 
+# The rolled-up NULL probe also sees an empty set when the total binding is disabled.
+query II rowsort
+SELECT c.ct_id, GROUPING(c.ct_id) FROM cities c GROUP BY ROLLUP(c.ct_id)
+HAVING c.ct_id - 1 NOT IN (
+  SELECT z.zn_city FROM zones z WHERE z.zn_id <= SUM(c.ct_id) AND SUM(c.ct_id) < 10
+)
+----
+SMALLINT	BIGINT
+1	0
+NULL	1
+
+query II rowsort
+SELECT c.ct_id, GROUPING(c.ct_id) FROM cities c GROUP BY ROLLUP(c.ct_id)
+HAVING c.ct_id - 1 NOT IN (SELECT z.zn_city FROM zones z WHERE z.zn_id <= SUM(c.ct_id))
+    OR c.ct_id = 3
+----
+SMALLINT	BIGINT
+1	0
+3	0
+
 query I nosort
 SELECT c.ct_id FROM cities c GROUP BY c.ct_id
 HAVING c.ct_id - 1 IN (SELECT z.zn_city FROM zones z WHERE z.zn_id <= SUM(c.ct_id))
