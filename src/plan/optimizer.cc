@@ -2250,11 +2250,14 @@ bool CanPrecomputeScalarKey(const Expr& expr, const LogicalNodePtr& input) {
   return SafeScalarOperand(expr, input, false);
 }
 
-bool CanEvaluateScalarDomainArithmetic(const Expr& expr, const LogicalNodePtr& source) {
+bool CanEvaluateScalarDomainArithmetic(const std::set<const Expr*>& operands,
+                                       const LogicalNodePtr& source) {
   ComputeSafety safety;
   safety.use = ComputeSafety::Use::kScalarKey;
   safety.use_aggregate_extrema = true;
-  return IsInteger(expr.type) && safety.Arithmetic(expr, source);
+  return std::ranges::all_of(operands, [&](const Expr* expr) {
+    return IsInteger(expr->type) && safety.Arithmetic(*expr, source);
+  });
 }
 
 namespace {

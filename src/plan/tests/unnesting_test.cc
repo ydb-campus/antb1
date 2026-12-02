@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <format>
 #include <functional>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -957,6 +958,64 @@ TEST(UnnestingTest, KeylessScalarDomainUsesBoundedEnclosingArithmetic) {
     EXPECT_TRUE(plan.text.contains("Join INNER")) << plan.text;
     EXPECT_TRUE(plan.text.contains("IS NOT DISTINCT FROM")) << plan.text;
   }
+}
+
+TEST(UnnestingTest, KeylessScalarDomainChecksExactExtremaAtTheArithmeticLimits) {
+  constexpr std::string_view kSql =
+      "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < {}) FROM bounded t GROUP BY t.i16";
+  constexpr auto kMax64 = std::numeric_limits<int64_t>::max();
+  struct Boundary {
+    std::string_view expression;
+    int field;
+    Int128 value;
+    bool supported;
+  };
+  for (const Boundary& boundary : {
+           Boundary{"CAST(MAX(t.i16) AS INTEGER) * 65537", 0, 32767, true},
+           Boundary{"CAST(MAX(t.i16) AS INTEGER) * 65537", 0, -32768, false},
+           Boundary{"CAST(MIN(t.i16) AS INTEGER) * -65537", 0, 32767, true},
+           Boundary{"CAST(MIN(t.i16) AS INTEGER) * -65537", 0, -32768, false},
+           Boundary{"MAX(t.i32) + 2147483646", 1, 1, true},
+           Boundary{"MAX(t.i32) + 2147483646", 1, 2, false},
+           Boundary{"MIN(t.i32) - 2147483647", 1, -1, true},
+           Boundary{"MIN(t.i32) - 2147483647", 1, -2, false},
+           Boundary{"MAX(t.i64) + CAST(1 AS BIGINT)", 2, kMax64 - 1, true},
+           Boundary{"MAX(t.i64) + CAST(1 AS BIGINT)", 2, kMax64, false},
+           Boundary{"CAST(MAX(t.u16) AS INTEGER) * 32768", 3, 65535, true},
+           Boundary{"CAST(MAX(t.u16) AS INTEGER) * 32769", 3, 65535, false},
+       }) {
+    SCOPED_TRACE(boundary.expression);
+    SCOPED_TRACE(Int128ToString(boundary.value));
+    Catalog catalog = MakeCatalog();
+    auto table = std::make_shared<testing::FakeTable>(testing::AllTypesSchema(), 1);
+    table->WithStats(0, boundary.field, {.min = boundary.value, .max = boundary.value, .rows = 1});
+    ASSERT_TRUE(catalog.Register("bounded", std::move(table)).ok());
+    const auto plan = BindSql(std::format(kSql, boundary.expression), catalog);
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    const auto result = Unnest(plan->root, kBuildSideRatio);
+    EXPECT_EQ(result.ok(), boundary.supported) << result.status();
+    if (result.ok()) {
+      EXPECT_TRUE(TreeText(*result).contains("Join INNER build=right keys=[]"))
+          << TreeText(*result);
+    } else {
+      EXPECT_TRUE(result.status().message().contains("no inner equivalent")) << result.status();
+    }
+  }
+}
+
+TEST(UnnestingTest, KeylessScalarDomainSharesFooterBoundsAcrossConjuncts) {
+  constexpr std::string_view kSql =
+      "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < MAX(t.i32) * 800 "
+      "AND u.i32 > MIN(t.i32) * -800) FROM bounded t GROUP BY t.i16";
+  Catalog catalog = MakeCatalog();
+  auto table = std::make_shared<testing::FakeTable>(testing::AllTypesSchema(), 1);
+  table->WithStats(0, 1, {.min = -1, .max = 1, .rows = 1});
+  ASSERT_TRUE(catalog.Register("bounded", table).ok());
+  const auto plan = BindSql(kSql, catalog);
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  const auto result = Unnest(plan->root, kBuildSideRatio);
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_EQ(table->stats_reads(), 1);
 }
 
 TEST(UnnestingTest, KeylessScalarDomainKeepsDivisionOnTheIntegerBinding) {

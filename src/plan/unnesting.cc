@@ -2616,12 +2616,20 @@ bool NeedsDomainInnerInput(const Spine& spine, const std::vector<ExprPtr>& resid
   });
 }
 
-// Creating strings for candidate pairs can dominate the join's memory.
-bool ComputesDomainString(const Expr& expr) {
+// Creating strings for candidate pairs can dominate the join's memory. A length
+// over a raw string can also force the join to gather that string for every pair.
+bool NeedsDomainStringProjection(const Expr& expr, bool include_length) {
+  if (include_length) {
+    const auto* function = std::get_if<FunctionExpr>(&expr.node);
+    if (function != nullptr && function->function == Function::kStrlen) {
+      return true;
+    }
+  }
   bool computes = false;
   VisitValueChildren(expr, [&](const ExprPtr& child) {
     if (child != nullptr) {
-      computes |= expr.type == LogicalType::kVarchar || ComputesDomainString(*child);
+      computes |=
+          expr.type == LogicalType::kVarchar || NeedsDomainStringProjection(*child, include_length);
     }
   });
   return computes;
@@ -2648,7 +2656,7 @@ bool CollectIntegerDomainBindings(const Expr& expr, const std::set<ColumnId>& ou
 }
 
 bool CollectComputedDomainComparison(const Expr& expr, const std::set<ColumnId>& outer_ids,
-                                     const LogicalNodePtr& source, const LogicalNodePtr& input,
+                                     const LogicalNodePtr& input,
                                      const std::vector<ColumnId>& inner_ids,
                                      DomainColumns& columns) {
   const auto* predicate = std::get_if<PredicateExpr>(&expr.node);
@@ -2665,9 +2673,9 @@ bool CollectComputedDomainComparison(const Expr& expr, const std::set<ColumnId>&
     return false;
   }
   const Expr* binding = IntegerDomainBinding(*outer);
-  if (binding == nullptr) {
-    if (!SidesOf(*outer, outer_ids).outer_only() ||
-        !CanEvaluateScalarDomainArithmetic(*outer, source)) {
+  const bool computed = binding == nullptr;
+  if (computed) {
+    if (!IsInteger(outer->type) || !SidesOf(*outer, outer_ids).outer_only()) {
       return false;
     }
     binding = outer;
@@ -2680,10 +2688,10 @@ bool CollectComputedDomainComparison(const Expr& expr, const std::set<ColumnId>&
       !CollectIntegerDomainBindings(*binding, outer_ids, columns.bindings)) {
     return false;
   }
-  if (binding == outer && !std::holds_alternative<ColumnExpr>(binding->node)) {
+  if (computed) {
     columns.computed_outer.insert(binding);
   }
-  if (ComputesDomainString(*inner)) {
+  if (NeedsDomainStringProjection(*inner, /*include_length=*/computed)) {
     columns.computed_inner.insert(inner);
   }
   return true;
@@ -2692,16 +2700,16 @@ bool CollectComputedDomainComparison(const Expr& expr, const std::set<ColumnId>&
 // A boolean combination stays one residual: an equality inside OR or NOT cannot key the join.
 // Collect every outer column it reads so a NULL in one comparison can still pass another.
 bool CollectDomainColumns(const Expr& expr, const std::set<ColumnId>& outer_ids,
-                          const LogicalNodePtr& source, const LogicalNodePtr& input,
-                          const std::vector<ColumnId>& inner_ids, DomainColumns& columns) {
+                          const LogicalNodePtr& input, const std::vector<ColumnId>& inner_ids,
+                          DomainColumns& columns) {
   if (const auto* boolean = std::get_if<BoolExpr>(&expr.node)) {
     return std::ranges::all_of(boolean->args, [&](const ExprPtr& arg) {
-      return CollectDomainColumns(*arg, outer_ids, source, input, inner_ids, columns);
+      return CollectDomainColumns(*arg, outer_ids, input, inner_ids, columns);
     });
   }
   const auto pair = ComparedColumns(expr, outer_ids);
   if (!pair.has_value()) {
-    if (!CollectComputedDomainComparison(expr, outer_ids, source, input, inner_ids, columns)) {
+    if (!CollectComputedDomainComparison(expr, outer_ids, input, inner_ids, columns)) {
       return false;
     }
     columns.guarded = true;
@@ -2768,7 +2776,7 @@ arrow::Result<Representatives> ScalarDomain(const Correlation& correlation, cons
   std::vector<ExprPtr> residual;
   ARROW_ASSIGN_OR_RAISE(const auto conjuncts, ConjunctsOf(correlation, spine));
   for (const ExprPtr* conjunct : conjuncts) {
-    if (!CollectDomainColumns(**conjunct, correlation.outer, source, input, inner, columns)) {
+    if (!CollectDomainColumns(**conjunct, correlation.outer, input, inner, columns)) {
       return refuse();
     }
     if (const auto pair = AsKey(**conjunct, correlation.outer); pair.has_value()) {
@@ -2784,6 +2792,10 @@ arrow::Result<Representatives> ScalarDomain(const Correlation& correlation, cons
     } else {
       residual.push_back(*conjunct);
     }
+  }
+  if (!columns.computed_outer.empty() &&
+      !CanEvaluateScalarDomainArithmetic(columns.computed_outer, source)) {
+    return refuse();
   }
   if (columns.guarded) {
     if (correlation.mode != Mode::kValue) {
@@ -5388,6 +5400,7 @@ arrow::Result<Rewritten> SingleJoin(const Correlation& correlation) {
     Equivalences equivalences;
     ARROW_ASSIGN_OR_RAISE(const auto bindings,
                           ScalarDomain(correlation, *spine, equivalences, values, single.right));
+    ANTB1_CHECK(bindings.computed_probe == nullptr);
     std::vector<JoinKey> keys;
     keys.reserve(bindings.of.size());
     for (const auto& [outer, binding] : bindings.of) {

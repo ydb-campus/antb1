@@ -719,6 +719,29 @@ TEST(Session, AComputedKeylessScalarOperandFitsTheMemoryBudget) {
   EXPECT_TRUE(actual->table->Equals(*expected->table));
 }
 
+TEST(Session, KeylessScalarDomainProjectsDirectStringLengthWithinTheMemoryBudget) {
+  auto session =
+      engine::Session::Make({.threads = 1, .memory_limit = 4 * 1024 * 1024}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  ASSERT_TRUE(
+      session->RegisterParquet("hits_like_required", {Fixture("hits_like_required.parquet")}).ok());
+  const auto actual = session->Execute(
+      "SELECT o.fl_row, (SELECT COUNT(*) FROM "
+      "(SELECT URL FROM hits_like_required ORDER BY URL LIMIT 512) i "
+      "WHERE strlen(i.URL) < MAX(o.fl_row) * 2) AS n "
+      "FROM fleet o WHERE o.fl_row < 512 GROUP BY o.fl_row ORDER BY o.fl_row");
+  ASSERT_TRUE(actual.ok()) << actual.status();
+  const auto control = session->Execute(
+      "SELECT o.fl_row, (SELECT COUNT(*) FROM "
+      "(SELECT strlen(URL) AS len FROM "
+      "(SELECT URL FROM hits_like_required ORDER BY URL LIMIT 512) src) i "
+      "WHERE i.len < MAX(o.fl_row) * 2) AS n "
+      "FROM fleet o WHERE o.fl_row < 512 GROUP BY o.fl_row ORDER BY o.fl_row");
+  ASSERT_TRUE(control.ok()) << control.status();
+  ASSERT_EQ(actual->table->num_rows(), 512);
+  EXPECT_TRUE(actual->table->Equals(*control->table));
+}
+
 TEST(Session, KeylessScalarDomainSharesAnEnclosingArithmeticThreshold) {
   constexpr std::string_view kSql =
       "SELECT (SELECT COUNT(*) FROM (SELECT fl_row FROM fleet WHERE fl_row < 512) i "
@@ -764,6 +787,26 @@ TEST(Session, KeylessScalarDomainSharesAnEnclosingArithmeticThreshold) {
   ASSERT_TRUE(mapped_profile.ok()) << mapped_profile.status();
   ASSERT_NE(mapped_profile->root, nullptr);
   EXPECT_EQ(pairs(*mapped_profile->root), 512);
+
+  // The groups reuse three thresholds, with different scalar results at each one.
+  constexpr std::string_view kVarying =
+      "SELECT o.fl_row, (SELECT COUNT(*) FROM (SELECT fl_row FROM fleet WHERE fl_row < 512) i "
+      "WHERE i.fl_row <= MAX(o.fl_row) % 3 + 0) AS n "
+      "FROM fleet o WHERE o.fl_row < 512 GROUP BY o.fl_row ORDER BY o.fl_row";
+  const auto varied = session->Execute(kVarying);
+  ASSERT_TRUE(varied.ok()) << varied.status();
+  const auto varied_control = session->Execute(
+      "SELECT o.fl_row, (SELECT COUNT(*) FROM (SELECT fl_row FROM fleet WHERE fl_row < 512) i "
+      "WHERE i.fl_row <= o.threshold) AS n FROM "
+      "(SELECT fl_row, MAX(fl_row) % 3 + 0 AS threshold FROM fleet WHERE fl_row < 512 "
+      "GROUP BY fl_row) o ORDER BY o.fl_row");
+  ASSERT_TRUE(varied_control.ok()) << varied_control.status();
+  ASSERT_EQ(varied->table->num_rows(), 512);
+  EXPECT_TRUE(varied->table->Equals(*varied_control->table));
+  const auto varied_profile = session->ExplainAnalyze(kVarying);
+  ASSERT_TRUE(varied_profile.ok()) << varied_profile.status();
+  ASSERT_NE(varied_profile->root, nullptr);
+  EXPECT_EQ(pairs(*varied_profile->root), 3 * 512);
 }
 
 TEST(Session, GroupedAndStaticMembershipMarksFitOneBuild) {
