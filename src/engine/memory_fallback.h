@@ -14,9 +14,8 @@ template <class Run>
 auto RunWithMemoryFallback(const plan::LogicalPlan& logical, const plan::LogicalPlan& fallback,
                            Run run) {
   auto attempt = [&run](const plan::LogicalPlan& chosen) {
-    // Even with an unlimited query budget, the backend can refuse an allocation while a probe
-    // holds probe batches, a filter, or a shared window result.
-    // Drop the tree and retry without those allocations.
+    // The backend can refuse an allocation while an operator holds optional state, even with
+    // an unlimited query budget. Drop the tree and retry without those allocations.
     std::atomic<bool> used = false;
     auto result = run(chosen, &used);
     if (!result.ok() && result.status().IsOutOfMemory() && used.load(std::memory_order_relaxed)) {
