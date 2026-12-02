@@ -1371,7 +1371,10 @@ arrow::Result<std::optional<TableScanOperator::KeyScan>> KeyScanOf(
     } else if (!choose_rows && !row_filter && !narrow_filter && CanFilterRows(scan, *key, part)) {
       narrow_filter = TableScanOperator::KeyScan{.filter = filter, .column = key->column};
     }
-    if (i == 0 && !row_filter && CanFilterDenseRange(scan, *key, part)) {
+    // A dense interval is cheap to test even when the innermost build only offered part pruning.
+    // Keep the first safe interval as a fallback to the existing row-filter choices.
+    if ((i == 0 || !choose_rows) && !row_filter && !range_filter &&
+        CanFilterDenseRange(scan, *key, part)) {
       range_filter = TableScanOperator::KeyScan{
           .filter = filter, .column = key->column, .use_dense_range = true};
     }
