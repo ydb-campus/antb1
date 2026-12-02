@@ -486,6 +486,73 @@ SELECT o.id AS k, CASE WHEN o.id IN (SELECT i.ct_row FROM cities i WHERE i.ct_id
 FROM edge o GROUP BY o.id
 HAVING COUNT(*) = 0 OR o.id IN (SELECT i.ct_row FROM cities i WHERE i.ct_id = 1 OR (i.ct_id = 1 AND k = 3))
 
+# A HUGEINT binding can exceed the range of the BIGINT inner column.
+query II nosort
+SELECT SUM(o.i64), (SELECT COUNT(*) FROM edge i WHERE i.i64 < SUM(o.i64))
+FROM (SELECT i64 FROM edge WHERE i64 = 9223372036854775807
+      UNION ALL SELECT i64 FROM edge WHERE i64 = 9223372036854775807) o
+----
+HUGEINT	BIGINT
+18446744073709551614	10
+
+# Adjacent HUGEINT bindings round to the same DOUBLE quotient. Keep the
+# integer binding through the join back and compare at the original precision.
+query III nosort
+SELECT o.k, SUM(o.i64), (SELECT COUNT(*) FROM edge i WHERE i.i64 < SUM(o.i64) / 2)
+FROM (SELECT 1 AS k, i64 FROM edge WHERE i64 = 9223372036854775807
+      UNION ALL SELECT 1, i64 FROM edge WHERE i64 = 9223372036854775807
+      UNION ALL SELECT 2, i64 FROM edge WHERE i64 = 9223372036854775807
+      UNION ALL SELECT 2, CAST(9223372036854775806 AS BIGINT) FROM edge WHERE i64 = 9223372036854775807) o
+GROUP BY o.k ORDER BY o.k
+----
+INTEGER	HUGEINT	BIGINT
+1	18446744073709551614	9
+2	18446744073709551613	9
+
+# A positive divisor also accepts a negative outer binding.
+query II nosort
+SELECT SUM(o.i64), (SELECT COUNT(*) FROM edge i WHERE i.i64 < SUM(o.i64) / 2)
+FROM edge o WHERE o.i64 = -9223372036854775808
+----
+HUGEINT	BIGINT
+-9223372036854775808	1
+
+# Both outer aggregate values are part of the domain. Do not drop a match
+# from one side of the OR when the other comparison evaluates to NULL.
+query III rowsort
+SELECT r.rd_city, GROUPING(r.rd_city), (SELECT COUNT(*) FROM drivers d
+  WHERE d.dv_row < COUNT(r.rd_row) OR d.dv_row IS NOT DISTINCT FROM SUM(r.rd_city))
+FROM riders r GROUP BY ROLLUP(r.rd_city)
+----
+SMALLINT	BIGINT	BIGINT
+1	0	78
+2	0	77
+3	0	78
+NULL	0	8
+NULL	1	97
+
+query II rowsort
+SELECT r.rd_city, (SELECT COUNT(*) FROM drivers d WHERE d.dv_city IS DISTINCT FROM SUM(r.rd_city))
+FROM riders r WHERE r.rd_city IS NULL GROUP BY ROLLUP(r.rd_city)
+----
+SMALLINT	BIGINT
+NULL	89
+NULL	89
+
+# Computed operands may compare in DOUBLE. NULL aggregate bindings still reach
+# the scalar consumer, which sees COUNT's empty-input value.
+query III rowsort
+SELECT r.rd_city, GROUPING(r.rd_city), (SELECT COUNT(*) FROM drivers d
+  WHERE d.dv_row * 2 < SUM(r.rd_city) / 2)
+FROM riders r GROUP BY ROLLUP(r.rd_city)
+----
+SMALLINT	BIGINT	BIGINT
+1	0	20
+2	0	39
+3	0	59
+NULL	0	0
+NULL	1	97
+
 # DuckDB's correlated binding changes if an ordinal comes before the same item's alias.
 query I nosort
 SELECT o.id AS k FROM edge o GROUP BY k, 1

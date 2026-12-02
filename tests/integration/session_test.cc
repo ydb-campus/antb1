@@ -696,6 +696,29 @@ TEST(Session, DeferredMembershipMarkAvoidsGroupingNonNullItemsOnUniqueKeys) {
   EXPECT_EQ(*count, 0);
 }
 
+TEST(Session, AComputedKeylessScalarOperandFitsTheMemoryBudget) {
+  auto session =
+      engine::Session::Make({.threads = 1, .memory_limit = 4 * 1024 * 1024}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  ASSERT_TRUE(
+      session->RegisterParquet("hits_like_required", {Fixture("hits_like_required.parquet")}).ok());
+  const auto actual = session->Execute(
+      "SELECT o.fl_row, (SELECT COUNT(*) FROM "
+      "(SELECT URL FROM hits_like_required ORDER BY URL LIMIT 512) i "
+      "WHERE strlen(lower(i.URL)) < o.fl_row) AS n "
+      "FROM fleet o WHERE o.fl_row < 512 ORDER BY 1");
+  ASSERT_TRUE(actual.ok()) << actual.status();
+  const auto expected = session->Execute(
+      "SELECT o.fl_row, (SELECT COUNT(*) FROM "
+      "(SELECT strlen(lower(URL)) AS len FROM "
+      "(SELECT URL FROM hits_like_required ORDER BY URL LIMIT 512) src) i "
+      "WHERE i.len < o.fl_row) AS n "
+      "FROM fleet o WHERE o.fl_row < 512 ORDER BY 1");
+  ASSERT_TRUE(expected.ok()) << expected.status();
+  ASSERT_EQ(actual->table->num_rows(), 512);
+  EXPECT_TRUE(actual->table->Equals(*expected->table));
+}
+
 TEST(Session, GroupedAndStaticMembershipMarksFitOneBuild) {
   auto session =
       engine::Session::Make({.threads = 1, .memory_limit = int64_t{2600} * 1024}).ValueOrDie();
