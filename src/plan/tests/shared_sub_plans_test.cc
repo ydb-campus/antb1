@@ -274,6 +274,33 @@ TEST(SharedSubPlansTest, GroupsEveryMemberTogether) {
             (std::vector<std::string>{"Project 3x1"}));
 }
 
+TEST(SharedSubPlansTest, CostsRepeatedAggregatesByTheInputWorkTheyAvoid) {
+  const auto schema = arrow::schema({arrow::field("k", arrow::int64())});
+  constexpr std::string_view kTwoReaders =
+      "WITH g AS (SELECT k, COUNT(*) AS n FROM t GROUP BY k) "
+      "SELECT a.n, b.n FROM g a JOIN g b ON a.k = b.k";
+  constexpr std::string_view kThreeReaders =
+      "WITH g AS (SELECT k, COUNT(*) AS n FROM t GROUP BY k) "
+      "SELECT a.n, b.n, c.n FROM g a JOIN g b ON a.k = b.k JOIN g c ON b.k = c.k";
+  for (const int64_t rows : {4'999'999, 5'000'000, 10'000'000}) {
+    SCOPED_TRACE(rows);
+    auto table = std::make_shared<testing::FakeTable>(schema, rows);
+    table->WithStats(0, 0, PartStats{.min = 1, .max = 100, .rows = rows});
+    Catalog catalog;
+    ASSERT_TRUE(catalog.Register("t", table).ok());
+    const auto two = BindSql(kTwoReaders, catalog);
+    ASSERT_TRUE(two.ok()) << two.status();
+    const auto three = BindSql(kThreeReaders, catalog);
+    ASSERT_TRUE(three.ok()) << three.status();
+    EXPECT_EQ(MaterializableSubPlans(Optimized(*two)).size(), rows >= 10'000'000 ? 1U : 0U);
+    const auto shared = MaterializableSubPlans(Optimized(*three));
+    ASSERT_EQ(shared.size(), rows >= 5'000'000 ? 1U : 0U);
+    if (!shared.empty()) {
+      EXPECT_EQ(shared.front().members.size(), 3U);
+    }
+  }
+}
+
 TEST(SharedSubPlansTest, CostsARepeatedIntersectionAgainstItsFullInput) {
   const auto schema = arrow::schema({arrow::field("k", arrow::int64())});
   const auto small = std::make_shared<testing::FakeTable>(schema, 11'000'000);

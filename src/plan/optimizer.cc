@@ -2134,6 +2134,11 @@ LogicalNodePtr RewriteAggregateWindow(const LogicalNodePtr& root) {
 
 }  // namespace
 
+LogicalNodePtr PruneForMaterialization(const LogicalNodePtr& producer) {
+  const auto outputs = OutputIds(*producer);
+  return ResolveSubtreePositions(Prune(producer, Needed(outputs.begin(), outputs.end())));
+}
+
 // These tests read already computed columns and can evaluate every value of their bound types.
 bool CanSkipPredicate(const Predicate& p) {
   using enum Predicate::Kind;

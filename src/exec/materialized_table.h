@@ -29,17 +29,17 @@ class ProfileNode;
 // Made empty, filled once, then read. The planner makes it and rewrites each consumer to a scan of
 // it; the operator that owns it fills it before the consumers run and releases it with the query.
 //
-// **One part, deliberately.** The physical planner reads num_parts() while it *builds* operators
-// (PartsOf), which is before anything has run and therefore before this can hold a row -- so a
-// chunk-per-part table would hand its consumers zero parts and they would read nothing. One part
-// read at Open is the shape that works, and it costs the consumers part-parallelism over a result
-// that is small by the gate that chose it (E2 shares a sub-plan only where it reduces).
+// The planner reads num_parts() before the table holds any rows. Parallel readers use a fixed
+// number of slots, each an ordered range of batches assigned once the snapshot is complete.
 class MaterializedTable final : public plan::Table {
  public:
   // The planner estimates fixed-width storage. Enforce the cap on actual batches as they arrive.
   static constexpr int64_t kMaxBytes = plan::kMaxSharedResultBytes;
 
-  explicit MaterializedTable(std::shared_ptr<arrow::Schema> schema) : schema_(std::move(schema)) {}
+  explicit MaterializedTable(std::shared_ptr<arrow::Schema> schema,
+                             std::optional<std::vector<int>> parallel_decimal_columns = {})
+      : schema_(std::move(schema)),
+        parallel_decimal_columns_(std::move(parallel_decimal_columns)) {}
 
   // The profile of the operator tree that fills this table. Scans of the table point at it.
   void set_shared_profile(ProfileNode* node) { shared_profile_ = node; }
@@ -66,6 +66,10 @@ class MaterializedTable final : public plan::Table {
 
   const std::shared_ptr<arrow::Schema>& schema() const override { return schema_; }
   std::optional<int64_t> exact_row_count() const override;
+  int64_t num_parts() const override { return parallel_decimal_columns_ ? 16 : 1; }
+  std::optional<int64_t> part_rows(int64_t part) const override {
+    return num_parts() == 1 ? plan::Table::part_rows(part) : std::nullopt;
+  }
   std::string Describe() const override {
     return shared_id_ == 0 ? std::string("shared") : "shared#" + std::to_string(shared_id_);
   }
@@ -73,6 +77,9 @@ class MaterializedTable final : public plan::Table {
  protected:
   arrow::Result<std::unique_ptr<arrow::RecordBatchReader>> DoScan(
       const std::vector<int>& fields, int64_t batch_size, arrow::MemoryPool* pool,
+      const std::shared_ptr<plan::ScanContext>& context) const override;
+  arrow::Result<std::unique_ptr<arrow::RecordBatchReader>> DoScanPart(
+      int64_t part, const std::vector<int>& fields, int64_t batch_size, arrow::MemoryPool* pool,
       const std::shared_ptr<plan::ScanContext>& context) const override;
 
  private:
@@ -83,12 +90,14 @@ class MaterializedTable final : public plan::Table {
   struct Batches;
   arrow::Result<std::unique_ptr<arrow::RecordBatchReader>> ProjectBatches(
       const std::vector<int>& fields, int64_t batch_size, int key = -1,
-      std::shared_ptr<arrow::Scalar> value = nullptr) const;
+      std::shared_ptr<arrow::Scalar> value = nullptr,
+      std::optional<int64_t> part = std::nullopt) const;
   arrow::Result<std::unique_ptr<arrow::RecordBatchReader>> ReadRankNeighbors(
       std::shared_ptr<arrow::Schema> schema, std::vector<RankNeighborField> fields,
       int first_distance, int64_t batch_size, arrow::MemoryPool* pool) const;
 
   std::shared_ptr<arrow::Schema> schema_;
+  std::optional<std::vector<int>> parallel_decimal_columns_;
   ProfileNode* shared_profile_ = nullptr;
   std::size_t shared_id_ = 0;
   std::optional<RankNeighborKeys> rank_keys_;

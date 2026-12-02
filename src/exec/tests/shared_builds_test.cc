@@ -2480,6 +2480,316 @@ TEST_F(SharedBuildsTest, SharesASelectiveJoinAcrossOrderedAggregateBranches) {
   EXPECT_EQ(MetricSum(ordinary, "shared_rows"), 0);
 }
 
+std::string NestedSharedJoinQuery(std::string_view totals = "COUNT(*)",
+                                  std::string_view sizes = "COUNT(*)",
+                                  std::string_view membership = "k IN (SELECT k FROM enabled)",
+                                  std::string_view tail = "ORDER BY e.label, e.hits LIMIT 8",
+                                  std::string_view join_keys = "totals.k = d.k") {
+  return std::format(
+      "WITH totals AS (SELECT k, {} AS hits FROM t GROUP BY k), "
+      "enabled AS (SELECT totals.k, totals.hits, d.label FROM totals "
+      "JOIN d ON {} WHERE d.active = 1), "
+      "sizes AS (SELECT k, {} AS n FROM totals WHERE {} GROUP BY k) "
+      "SELECT e.label, e.hits FROM enabled e JOIN sizes s ON e.k = s.k "
+      "WHERE e.hits >= s.n {}",
+      totals, join_keys, sizes, membership, tail);
+}
+
+TEST_F(SharedBuildsTest, SharesAJoinBuildThatReadsAnAlreadySharedAggregate) {
+  const auto query = NestedSharedJoinQuery();
+  auto fact = KeyedTable();
+  fact->set_claimed_rows(12'000'000);
+  const auto optimized = JoinedReaders(query, fact);
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+  const auto groups = plan::MaterializableSubPlans(*optimized);
+  ASSERT_EQ(groups.size(), 2U) << plan::Explain(*optimized);
+  EXPECT_EQ(groups[0].members.size(), 3U);
+  EXPECT_EQ(groups[0].parallel_decimal_columns, std::vector<int>{});
+  EXPECT_TRUE(groups[1].joined_input);
+  EXPECT_EQ(groups[1].members.size(), 2U);
+
+  const auto partial_order =
+      JoinedReaders(NestedSharedJoinQuery("COUNT(*)", "COUNT(*)", "k IN (SELECT k FROM enabled)",
+                                          "ORDER BY e.label LIMIT 8"),
+                    fact);
+  ASSERT_TRUE(partial_order.ok()) << partial_order.status();
+  EXPECT_EQ(plan::MaterializableSubPlans(*partial_order).size(), 1U);
+
+  const auto independent = JoinedReaders(query, KeyedTable());
+  ASSERT_TRUE(independent.ok()) << independent.status();
+  ProfileNode shared;
+  ProfileNode control;
+  MemoryBudget budget(std::nullopt);
+  const auto expected = RunPeriods(*independent, control, budget);
+  ASSERT_TRUE(expected.ok()) << expected.status();
+  const auto actual = RunPeriods(*optimized, shared, budget);
+  ASSERT_TRUE(actual.ok()) << actual.status();
+  EXPECT_TRUE((*expected)->Equals(**actual));
+  EXPECT_EQ(shared.name(), "SharedJoinedInput");
+  EXPECT_EQ(MetricSum(shared, "shared_rows"), 8);
+  EXPECT_EQ(MetricSum(shared, "shared_fallbacks"), 0);
+  EXPECT_EQ(fact->scanned_parts(), (std::vector<int64_t>{0, 1, 2}));
+}
+
+TEST_F(SharedBuildsTest, NestedShareKeepsTheMembershipReadersFilterColumn) {
+  constexpr std::string_view kQuery =
+      "WITH totals AS (SELECT k, COUNT(*) AS hits FROM t GROUP BY k), "
+      "enabled AS (SELECT totals.k, totals.hits, d.label FROM totals "
+      "JOIN d ON totals.k = d.k WHERE d.active >= 1), "
+      "sizes AS (SELECT k, COUNT(*) AS n FROM totals WHERE k IN ("
+      "SELECT d.active FROM totals JOIN d ON totals.k = d.k WHERE d.active >= 1) GROUP BY k) "
+      "SELECT e.label, e.hits FROM enabled e JOIN sizes s ON e.k = s.k "
+      "WHERE e.hits >= s.n ORDER BY e.label, e.hits LIMIT 8";
+  auto fact = KeyedTable();
+  fact->set_claimed_rows(12'000'000);
+  const auto plan = JoinedReaders(kQuery, fact, {.key = 1});
+  const auto independent = JoinedReaders(kQuery, KeyedTable(), {.key = 1});
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  ASSERT_TRUE(independent.ok()) << independent.status();
+  MemoryBudget budget(std::nullopt);
+  ProfileNode shared;
+  ProfileNode ordinary;
+  const auto expected = RunPeriods(*independent, ordinary, budget);
+  const auto actual = RunPeriods(*plan, shared, budget);
+  ASSERT_TRUE(expected.ok()) << expected.status();
+  ASSERT_TRUE(actual.ok()) << actual.status();
+  ASSERT_EQ((*expected)->num_rows(), 1);
+  EXPECT_TRUE((*expected)->Equals(**actual));
+  EXPECT_EQ(shared.name(), "SharedJoinedInput");
+  EXPECT_EQ(MetricSum(shared, "shared_fallbacks"), 0);
+}
+
+TEST_F(SharedBuildsTest, NestedShareRetriesWhenTheParallelDecimalBoundFails) {
+  const auto schema = arrow::schema(
+      {arrow::field("k", arrow::int64()), arrow::field("v", arrow::decimal64(18, 0))});
+  const auto make_fact = [&] {
+    constexpr int64_t kRows = 140;
+    std::vector<std::optional<int64_t>> keys;
+    keys.reserve(kRows);
+    for (int64_t row = 0; row < kRows; ++row) {
+      keys.emplace_back(row % 7);
+    }
+    const std::vector<std::optional<std::string>> values(keys.size(), "900000000000000000");
+    const auto batch = arrow::RecordBatch::Make(
+        schema, kRows, {testing::Int64s(keys), testing::Decimals(18, 0, values)});
+    return std::make_shared<MemoryTable>(schema, arrow::RecordBatchVector{batch}, /*split=*/true);
+  };
+  const auto query = NestedSharedJoinQuery("SUM(v)", "AVG(hits)");
+  const auto fact = make_fact();
+  fact->set_claimed_rows(12'000'000);
+  const auto plan = JoinedReaders(query, fact);
+  const auto independent = JoinedReaders(query, make_fact());
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  ASSERT_TRUE(independent.ok()) << independent.status();
+  const auto groups = plan::MaterializableSubPlans(*plan);
+  ASSERT_EQ(groups.size(), 2U) << plan::Explain(*plan);
+  EXPECT_TRUE(groups.front().parallel_decimal_columns);
+  MemoryBudget budget(std::nullopt);
+  ProfileNode shared;
+  ProfileNode ordinary;
+  const auto expected = RunPeriods(*independent, ordinary, budget);
+  const auto actual = RunPeriods(*plan, shared, budget);
+  ASSERT_TRUE(expected.ok()) << expected.status();
+  ASSERT_TRUE(actual.ok()) << actual.status();
+  EXPECT_EQ((*expected)->num_rows(), 1);
+  EXPECT_TRUE((*expected)->Equals(**actual));
+  EXPECT_EQ(MetricSum(shared, "shared_fallbacks"), 1);
+}
+
+TEST_F(SharedBuildsTest, ParallelNestedReuseRequiresExactMerges) {
+  auto fact = KeyedTable();
+  fact->set_claimed_rows(12'000'000);
+  for (const std::string_view aggregate :
+       {"AVG(hits)", "AVG(hits) + SUM(hits)", "STDDEV_POP(hits)", "COUNT(DISTINCT hits)"}) {
+    SCOPED_TRACE(aggregate);
+    auto plan =
+        JoinedReaders(NestedSharedJoinQuery("SUM(CAST(v AS DECIMAL(12, 0)))", aggregate), fact);
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    const auto groups = plan::MaterializableSubPlans(*plan);
+    ASSERT_EQ(groups.size(), 2U) << plan::Explain(*plan);
+    ASSERT_TRUE(groups[1].joined_input);
+    const bool exact = aggregate.starts_with("AVG");
+    EXPECT_EQ(groups[0].parallel_decimal_columns.has_value(), exact);
+    if (const auto& columns = groups[0].parallel_decimal_columns; columns) {
+      EXPECT_EQ(*columns, (std::vector<int>{1})) << "the total follows the grouping key";
+    }
+  }
+  const auto huge = JoinedReaders(NestedSharedJoinQuery("SUM(v)", "AVG(hits)"), fact);
+  ASSERT_TRUE(huge.ok()) << huge.status();
+  const auto groups = plan::MaterializableSubPlans(*huge);
+  ASSERT_EQ(groups.size(), 2U) << plan::Explain(*huge);
+  EXPECT_FALSE(groups[0].parallel_decimal_columns);
+
+  auto floating_key = NestedSharedJoinQuery("AVG(v)");
+  constexpr std::string_view kGroup = "GROUP BY k) SELECT e.label";
+  floating_key.replace(floating_key.find(kGroup), kGroup.size(),
+                       "GROUP BY k, hits) SELECT e.label");
+  const auto floating = JoinedReaders(floating_key, fact);
+  ASSERT_TRUE(floating.ok()) << floating.status();
+  const auto floating_groups = plan::MaterializableSubPlans(*floating);
+  ASSERT_EQ(floating_groups.size(), 2U) << plan::Explain(*floating);
+  EXPECT_FALSE(floating_groups.front().parallel_decimal_columns);
+}
+
+TEST_F(SharedBuildsTest, NestedReuseRequiresATopNAndMatchingMembershipInput) {
+  auto fact = KeyedTable();
+  fact->set_claimed_rows(12'000'000);
+  for (const std::string_view tail :
+       {"", "LIMIT 8", "ORDER BY e.label, e.hits", "ORDER BY e.label, e.hits LIMIT 0",
+        "ORDER BY e.label, e.hits OFFSET 1"}) {
+    SCOPED_TRACE(tail);
+    const auto plan = JoinedReaders(
+        NestedSharedJoinQuery("COUNT(*)", "COUNT(*)", "k IN (SELECT k FROM enabled)", tail), fact);
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    EXPECT_TRUE(std::ranges::none_of(plan::MaterializableSubPlans(*plan),
+                                     &plan::SharedSubPlan::joined_input));
+  }
+  for (const std::string_view membership :
+       {"k NOT IN (SELECT k FROM enabled)", "k IN (SELECT k FROM totals)",
+        "EXISTS (SELECT 1 FROM enabled e WHERE e.k = totals.k AND e.hits > totals.hits)",
+        "k IN (SELECT totals.k FROM totals JOIN d ON totals.k = d.k WHERE d.active = 0)"}) {
+    SCOPED_TRACE(membership);
+    const auto plan =
+        JoinedReaders(NestedSharedJoinQuery("COUNT(*)", "COUNT(*)", membership), fact);
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    const auto groups = plan::MaterializableSubPlans(*plan);
+    EXPECT_TRUE(std::ranges::none_of(groups, &plan::SharedSubPlan::joined_input))
+        << plan::Explain(*plan);
+  }
+
+  auto different_probe = NestedSharedJoinQuery();
+  constexpr std::string_view kProbe = "FROM totals WHERE";
+  different_probe.replace(different_probe.find(kProbe), kProbe.size(),
+                          "FROM (SELECT k, COUNT(v) AS hits FROM t GROUP BY k) other WHERE");
+  const auto different = JoinedReaders(different_probe, fact);
+  ASSERT_TRUE(different.ok()) << different.status();
+  const auto groups = plan::MaterializableSubPlans(*different);
+  ASSERT_EQ(groups.size(), 1U) << plan::Explain(*different);
+  EXPECT_EQ(groups.front().members.size(), 2U);
+  EXPECT_FALSE(groups.front().joined_input);
+
+  const auto large_limit =
+      NestedSharedJoinQuery("COUNT(*)", "COUNT(*)", "k IN (SELECT k FROM enabled)",
+                            "ORDER BY e.label, e.hits LIMIT 1000000000");
+  const auto bounded = JoinedReaders(large_limit, fact);
+  ASSERT_TRUE(bounded.ok()) << bounded.status();
+  EXPECT_TRUE(std::ranges::any_of(plan::MaterializableSubPlans(*bounded),
+                                  &plan::SharedSubPlan::joined_input));
+  fact->set_stats(false);
+  const auto unbounded = JoinedReaders(large_limit, fact);
+  ASSERT_TRUE(unbounded.ok()) << unbounded.status();
+  EXPECT_TRUE(std::ranges::none_of(plan::MaterializableSubPlans(*unbounded),
+                                   &plan::SharedSubPlan::joined_input));
+
+  const auto residual =
+      JoinedReaders(NestedSharedJoinQuery("COUNT(*)", "COUNT(*)", "k IN (SELECT k FROM enabled)",
+                                          "ORDER BY e.label, e.hits LIMIT 8",
+                                          "totals.k = d.k AND totals.hits >= d.active"),
+                    fact);
+  ASSERT_TRUE(residual.ok()) << residual.status();
+  EXPECT_TRUE(std::ranges::none_of(plan::MaterializableSubPlans(*residual),
+                                   &plan::SharedSubPlan::joined_input));
+}
+
+TEST_F(SharedBuildsTest, NestedReuseLooksThroughTheFilterAboveTheOrderedInnerJoin) {
+  auto fact = KeyedTable();
+  fact->set_claimed_rows(12'000'000);
+  const auto seed = JoinedReaders(NestedSharedJoinQuery(), fact);
+  ASSERT_TRUE(seed.ok()) << seed.status();
+  const auto& output = std::get<plan::ProjectNode>(*seed->root);
+  const auto& limit = std::get<plan::LimitNode>(*output.input);
+  const auto& sort = std::get<plan::SortNode>(*limit.input);
+  const auto& join = std::get<plan::JoinNode>(*sort.input);
+  const auto replace = [&](plan::LogicalNodePtr order_input) {
+    return plan::LogicalPlan{
+        .root = plan::WithInputs(
+            *seed->root,
+            {plan::WithInputs(*output.input,
+                              {plan::WithInputs(*limit.input, {std::move(order_input)})})}),
+        .output = seed->output};
+  };
+  const auto filtered = replace(std::make_shared<const plan::LogicalNode>(
+      plan::FilterNode{.input = sort.input, .predicates = {}}));
+  EXPECT_EQ(plan::FullyOrderedJoin(filtered), nullptr);
+  EXPECT_NE(plan::FullyOrderedJoin(filtered, /*allow_filters=*/true), nullptr);
+  EXPECT_TRUE(std::ranges::any_of(plan::MaterializableSubPlans(filtered),
+                                  &plan::SharedSubPlan::joined_input));
+
+  auto left = join;
+  left.kind = plan::JoinKind::kLeft;
+  const auto outer = replace(std::make_shared<const plan::LogicalNode>(std::move(left)));
+  EXPECT_TRUE(std::ranges::none_of(plan::MaterializableSubPlans(outer),
+                                   &plan::SharedSubPlan::joined_input));
+
+  auto swapped = join;
+  swapped.build = plan::BuildSide::kRight;
+  const auto right = replace(std::make_shared<const plan::LogicalNode>(std::move(swapped)));
+  EXPECT_TRUE(std::ranges::none_of(plan::MaterializableSubPlans(right),
+                                   &plan::SharedSubPlan::joined_input));
+
+  auto reversed = join;
+  std::swap(reversed.left, reversed.right);
+  for (auto& key : reversed.keys) {
+    std::swap(key.left, key.right);
+  }
+  reversed.build = plan::BuildSide::kRight;
+  const auto flipped = plan::ResolvePositions(
+      replace(std::make_shared<const plan::LogicalNode>(std::move(reversed))));
+  EXPECT_TRUE(std::ranges::any_of(plan::MaterializableSubPlans(flipped),
+                                  &plan::SharedSubPlan::joined_input));
+
+  auto cross = join;
+  cross.keys.clear();
+  const auto keyless = replace(std::make_shared<const plan::LogicalNode>(std::move(cross)));
+  EXPECT_TRUE(std::ranges::none_of(plan::MaterializableSubPlans(keyless),
+                                   &plan::SharedSubPlan::joined_input));
+
+  const auto change_build = [](const auto& self, const plan::LogicalNodePtr& node,
+                               bool verify) -> plan::LogicalNodePtr {
+    if (const auto* project = std::get_if<plan::ProjectNode>(node.get())) {
+      return plan::WithInputs(*node, {self(self, project->input, verify)});
+    }
+    auto nested = std::get<plan::JoinNode>(*node);
+    if (verify) {
+      nested.verify_dimension_business_field = 0;
+    } else {
+      nested.build =
+          nested.build == plan::BuildSide::kLeft ? plan::BuildSide::kRight : plan::BuildSide::kLeft;
+    }
+    return std::make_shared<const plan::LogicalNode>(std::move(nested));
+  };
+  for (const bool verify : {false, true}) {
+    SCOPED_TRACE(verify);
+    auto changed = join;
+    changed.left = change_build(change_build, join.left, verify);
+    const auto plan = replace(std::make_shared<const plan::LogicalNode>(std::move(changed)));
+    EXPECT_TRUE(std::ranges::none_of(plan::MaterializableSubPlans(plan),
+                                     &plan::SharedSubPlan::joined_input));
+  }
+
+  const auto& summary = std::get<plan::ProjectNode>(*join.right);
+  const auto& grouped = std::get<plan::GroupAggregateNode>(*summary.input);
+  const auto& membership = std::get<plan::JoinNode>(*grouped.input);
+  const auto replace_membership = [&](plan::JoinNode replacement) {
+    auto changed = join;
+    changed.right = plan::WithInputs(
+        *join.right,
+        {plan::WithInputs(*summary.input,
+                          {std::make_shared<const plan::LogicalNode>(std::move(replacement))})});
+    return replace(std::make_shared<const plan::LogicalNode>(std::move(changed)));
+  };
+  auto left_membership = membership;
+  left_membership.build = plan::BuildSide::kLeft;
+  EXPECT_TRUE(std::ranges::none_of(
+      plan::MaterializableSubPlans(replace_membership(std::move(left_membership))),
+      &plan::SharedSubPlan::joined_input));
+  auto verified_membership = membership;
+  verified_membership.right = change_build(change_build, membership.right, true);
+  EXPECT_TRUE(std::ranges::none_of(
+      plan::MaterializableSubPlans(replace_membership(std::move(verified_membership))),
+      &plan::SharedSubPlan::joined_input));
+}
+
 TEST_F(SharedBuildsTest, SizesSharedGroupsUsingTheRangeOfAUniqueJoinBuild) {
   constexpr std::string_view kSql =
       "WITH g AS (SELECT f.shop, d.bucket, SUM(f.shop + d.bucket) AS total "
@@ -2972,6 +3282,73 @@ TEST_F(SharedBuildsTest, SharedReadersProjectOneSliceAndKeepTheirSnapshotCharged
   EXPECT_EQ(budget.bytes_allocated(), retained);
   second->reset();
   EXPECT_EQ(budget.bytes_allocated(), 0);
+}
+
+TEST_F(SharedBuildsTest, ParallelSharedReadersCoverTheSnapshotInBatchOrder) {
+  const auto schema = arrow::schema({arrow::field("k", arrow::decimal128(38, 0))});
+  MaterializedTable table(schema, std::vector<int>{0});
+  EXPECT_EQ(table.num_parts(), 16);
+  EXPECT_FALSE(table.ScanPart(0, {0}, 1).ok());
+  table.Reset(nullptr);
+  const auto append = [&](const std::string& value, bool fits) {
+    const auto kept =
+        table.TryAppend(arrow::RecordBatch::Make(schema, 1, {testing::Decimals(38, 0, {value})}));
+    ASSERT_TRUE(kept.ok()) << kept.status();
+    EXPECT_EQ(*kept, fits);
+  };
+  append("9223372036854775808", false);
+  append("-9223372036854775809", false);
+  append("-9223372036854775808", true);
+  append("9223372036854775807", true);
+  table.Finish();
+
+  const auto whole = table.Scan({0}, 1);
+  ASSERT_TRUE(whole.ok()) << whole.status();
+  for (int64_t part = 0; part < table.num_parts(); ++part) {
+    const auto reader = table.ScanPart(part, {0}, 1);
+    ASSERT_TRUE(reader.ok()) << reader.status();
+    const auto batch = (*reader)->Next();
+    ASSERT_TRUE(batch.ok()) << batch.status();
+    if (part < 2) {
+      const auto expected = (*whole)->Next();
+      ASSERT_TRUE(expected.ok()) << expected.status();
+      ASSERT_NE(*batch, nullptr);
+      EXPECT_TRUE((*batch)->Equals(**expected));
+    } else {
+      EXPECT_EQ(*batch, nullptr);
+    }
+    const auto end = (*reader)->Next();
+    ASSERT_TRUE(end.ok()) << end.status();
+    EXPECT_EQ(*end, nullptr);
+  }
+  EXPECT_FALSE(table.ScanPart(table.num_parts(), {0}, 1).ok());
+
+  table.Reset(nullptr);
+  for (int64_t batch = 0; batch < 19; ++batch) {
+    append(std::to_string(batch), true);
+  }
+  table.Finish();
+  const auto uneven = table.Scan({0}, 1);
+  ASSERT_TRUE(uneven.ok()) << uneven.status();
+  for (int64_t part = 0; part < table.num_parts(); ++part) {
+    const auto reader = table.ScanPart(part, {0}, 1);
+    ASSERT_TRUE(reader.ok()) << reader.status();
+    for (int64_t count = 0; count < (part < 3 ? 2 : 1); ++count) {
+      const auto batch = (*reader)->Next();
+      const auto expected = (*uneven)->Next();
+      ASSERT_TRUE(batch.ok()) << batch.status();
+      ASSERT_TRUE(expected.ok()) << expected.status();
+      ASSERT_NE(*batch, nullptr);
+      ASSERT_NE(*expected, nullptr);
+      EXPECT_TRUE((*batch)->Equals(**expected));
+    }
+    const auto end = (*reader)->Next();
+    ASSERT_TRUE(end.ok()) << end.status();
+    EXPECT_EQ(*end, nullptr);
+  }
+  const auto end = (*uneven)->Next();
+  ASSERT_TRUE(end.ok()) << end.status();
+  EXPECT_EQ(*end, nullptr);
 }
 
 TEST_F(SharedBuildsTest, LimitStopsBeforeALaterBatchWithAFailingCast) {

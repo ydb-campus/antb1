@@ -679,9 +679,7 @@ int64_t FieldUnion(const std::vector<LogicalNodePtr>& members) {
   return total;
 }
 
-// ADR 0030: below this threshold, rescanning costs less than materializing a result and scanning
-// it twice. Unknown input row counts decline sharing. Keep the total to compare it with the
-// output of a compound candidate, saturating only when it exceeds the representable row count.
+// ADR 0030: minimum input work to avoid to justify materializing a shared result.
 constexpr int64_t kMinSharedRows = 10'000'000;
 // Fixed-width IN evaluates one comparison per value. The scan selectivity heuristic expects
 // ten equality values to cover the domain; avoid adding that work below a group.
@@ -1187,7 +1185,14 @@ bool WorthSharingResult(const SharedSubPlan& group, int& remaining, bool* requir
   if (window_result != nullptr && size.has_value()) {
     *window_result = size->window;
   }
-  return size.has_value() && InputRows(*widest).value_or(0) >= kMinSharedRows &&
+  if (!size) {
+    return false;
+  }
+  // Sharing N copies of an aggregate avoids N - 1 executions. Keep the window cutoff unchanged
+  // because its materialization can retain additional ordering state.
+  const int64_t avoided = size->window ? 1 : std::ssize(group.members) - 1;
+  const int64_t min_rows = 1 + ((kMinSharedRows - 1) / avoided);
+  return InputRows(*widest).value_or(0) >= min_rows &&
          FitsSharedResult(*size, std::ssize(group.columns[group.widest]), remaining,
                           size->window ? nullptr : require_unique_build);
 }
@@ -1393,9 +1398,19 @@ int64_t EstimatedSharedColumnBytes(LogicalType type) {
 
 // Check the physical properties omitted by the structural fingerprint, and estimate the
 // number of bytes in the widest member's output. The producer is a tree of plain lookup joins.
-std::optional<int64_t> SharedJoinWidth(const LogicalNode& widest, const LogicalNode& member) {
+std::optional<int64_t> SharedJoinWidth(const LogicalNode& widest, const LogicalNode& member,
+                                       std::span<const LogicalNodePtr> shared_input = {}) {
   if (widest.index() != member.index()) {
     return std::nullopt;
+  }
+  if (const auto* project = std::get_if<ProjectNode>(&widest);
+      project != nullptr && std::ranges::contains(shared_input, &widest, &LogicalNodePtr::get) &&
+      std::ranges::contains(shared_input, &member, &LogicalNodePtr::get)) {
+    int64_t width = 0;
+    for (const auto& column : project->columns) {
+      width += EstimatedSharedColumnBytes(column.type);
+    }
+    return width;
   }
   if (const auto* scan = std::get_if<ScanNode>(&widest)) {
     if (scan->table != std::get<ScanNode>(member).table) {
@@ -1432,7 +1447,7 @@ std::optional<int64_t> SharedJoinWidth(const LogicalNode& widest, const LogicalN
   const auto other = InputsOf(member);
   int64_t width = 0;
   for (std::size_t i = 0; i < inputs.size(); ++i) {
-    const auto bytes = SharedJoinWidth(*inputs[i], *other[i]);
+    const auto bytes = SharedJoinWidth(*inputs[i], *other[i], shared_input);
     if (!bytes) {
       return std::nullopt;
     }
@@ -1441,13 +1456,7 @@ std::optional<int64_t> SharedJoinWidth(const LogicalNode& widest, const LogicalN
   return width;
 }
 
-bool WorthSharingJoin(const SharedSubPlan& group,
-                      const std::unordered_set<const LogicalNode*>& joined_inputs) {
-  if (!std::ranges::all_of(group.members, [&](const auto& member) {
-        return joined_inputs.contains(member.get());
-      })) {
-    return false;
-  }
+bool FitsSharedJoin(const SharedSubPlan& group, std::span<const LogicalNodePtr> shared_input = {}) {
   const auto& widest = *group.members[group.widest];
   const auto rows = EstimateRows(widest);
   const auto input_rows = InputRows(widest).value_or(0);
@@ -1455,9 +1464,115 @@ bool WorthSharingJoin(const SharedSubPlan& group,
     return false;
   }
   return std::ranges::all_of(group.members, [&](const auto& member) {
-    const auto width = SharedJoinWidth(widest, *member);
+    const auto width = SharedJoinWidth(widest, *member, shared_input);
     return width && *width > 0 && *rows <= kMaxSharedResultBytes / *width;
   });
+}
+
+// The semi join preserves its probe columns and can only discard rows. Nonfloating aggregates
+// can merge the probe's new parts if every wide summand fits in 64 bits.
+std::optional<std::vector<int>> ParallelAggregateColumns(const GroupAggregateNode& aggregate,
+                                                         const SharedSubPlan& dependency,
+                                                         std::size_t reader) {
+  // Two occurrences feed the shared join's builds. The third feeds the semi join's probe,
+  // whose only consumer is the aggregate checked here. Extra readers may be order-sensitive.
+  constexpr std::size_t kCheckedReaders = 3;
+  if (dependency.members.size() != kCheckedReaders ||
+      std::ranges::any_of(aggregate.keys,
+                          [](const auto& key) { return key.type == LogicalType::kDouble; })) {
+    return std::nullopt;
+  }
+  const auto ids = OutputIds(*dependency.members[reader]);
+  std::vector<int> checked_columns;
+  for (const auto& call : aggregate.aggregates) {
+    if (CanReadSharedJoin(call)) {
+      continue;
+    }
+    if ((call.kind != AggKind::kSum && call.kind != AggKind::kAvg) || !call.arg ||
+        call.arg->type != LogicalType::kDecimal) {
+      return std::nullopt;
+    }
+    const auto at = std::ranges::find(ids, call.arg->id);
+    if (at == ids.end()) {
+      return std::nullopt;
+    }
+    const int column = dependency.columns[reader][Narrow<std::size_t>(at - ids.begin())];
+    if (!std::ranges::contains(checked_columns, column)) {
+      checked_columns.push_back(column);
+    }
+  }
+  return checked_columns;
+}
+
+// An ordered top-N may build an inner join from the same selective relation that a semi join
+// uses for membership. Reuse that relation after (and only with) its already selected aggregate.
+std::optional<SharedSubPlan> SharedTopNBuild(const LogicalPlan& plan, const Origins& origins,
+                                             KeyMemo& memo, std::span<SharedSubPlan> groups) {
+  const auto* output = std::get_if<ProjectNode>(plan.root.get());
+  const auto* limit = output == nullptr ? nullptr : std::get_if<LimitNode>(output->input.get());
+  const auto* sort = FullyOrderedJoin(plan, /*allow_filters=*/true);
+  if (limit == nullptr || !limit->limit || *limit->limit <= 0 || sort == nullptr ||
+      !FitsSharedOrderedOutput(plan)) {
+    return std::nullopt;
+  }
+  const LogicalNode* input = sort->input.get();
+  while (const auto* filter = std::get_if<FilterNode>(input)) {
+    input = filter->input.get();
+  }
+  const auto& inner = std::get<JoinNode>(*input);
+  if (inner.kind != JoinKind::kInner || inner.keys.empty()) {
+    return std::nullopt;
+  }
+  const auto& probe = inner.build == BuildSide::kLeft ? inner.right : inner.left;
+  input = ThroughProjects(probe.get());
+  while (const auto* compute = std::get_if<ComputeNode>(input)) {
+    input = ThroughProjects(compute->input.get());
+  }
+  const auto* aggregate = std::get_if<GroupAggregateNode>(input);
+  const auto* semi = aggregate == nullptr ? nullptr : std::get_if<JoinNode>(aggregate->input.get());
+  // Both join builds can read the same result. The semi join preserves the probe rows'
+  // multiplicity, so its aggregate can also read more parts when its states merge exactly.
+  if (semi == nullptr || semi->kind != JoinKind::kSemi || semi->build != BuildSide::kRight ||
+      semi->keys.empty() || !semi->residual.empty()) {
+    return std::nullopt;
+  }
+  const auto join_below_projects = [](LogicalNodePtr node) {
+    while (const auto* project = std::get_if<ProjectNode>(node.get())) {
+      node = project->input;
+    }
+    return node;
+  };
+  const auto build =
+      join_below_projects(inner.build == BuildSide::kLeft ? inner.left : inner.right);
+  const auto membership = join_below_projects(semi->right);
+  if (build == membership || !std::holds_alternative<JoinNode>(*build)) {
+    return std::nullopt;
+  }
+  const auto key = SubtreeKey(build, origins, memo);
+  if (!key || key != SubtreeKey(membership, origins, memo)) {
+    return std::nullopt;
+  }
+  auto group = GroupOf({build, membership}, origins);
+  if (!group) {
+    return std::nullopt;
+  }
+  for (auto& dependency : groups) {
+    const auto reader = std::ranges::find(dependency.members, semi->left);
+    if (dependency.members.size() < 3 || reader == dependency.members.end() ||
+        !std::ranges::all_of(dependency.members, [](const auto& member) {
+          const auto* project = std::get_if<ProjectNode>(member.get());
+          return project != nullptr && std::holds_alternative<GroupAggregateNode>(*project->input);
+        })) {
+      continue;
+    }
+    if (FitsSharedJoin(*group, dependency.members)) {
+      group->joined_input = true;
+      dependency.parallel_decimal_columns = ParallelAggregateColumns(
+          *aggregate, dependency, Narrow<std::size_t>(reader - dependency.members.begin()));
+      return group;
+    }
+  }
+  return std::nullopt;
 }
 
 void Cover(const LogicalNodePtr& node, std::unordered_set<const LogicalNode*>& covered) {
@@ -2160,7 +2275,12 @@ std::vector<SharedSubPlan> FindSharedSubPlans(const LogicalPlan& plan, SharingMo
         }
         auto group = GroupOf(std::move(members), origins);
         if (group.has_value()) {
-          group->joined_input = !joined_inputs.empty() && WorthSharingJoin(*group, joined_inputs);
+          group->joined_input = !joined_inputs.empty() &&
+                                std::ranges::all_of(group->members,
+                                                    [&](const auto& member) {
+                                                      return joined_inputs.contains(member.get());
+                                                    }) &&
+                                FitsSharedJoin(*group);
         }
         const auto eligible = [&] {
           if (!group || !executable) {
@@ -2202,6 +2322,14 @@ std::vector<SharedSubPlan> FindSharedSubPlans(const LogicalPlan& plan, SharingMo
     }
   };
   emit(plan.root);
+  if (mode == SharingMode::kSeparateStates && !out.empty() &&
+      std::ranges::none_of(out, [](const auto& group) {
+        return group.combined_producer != nullptr || group.joined_input;
+      })) {
+    if (auto group = SharedTopNBuild(plan, origins, memo, out)) {
+      out.push_back(std::move(*group));
+    }
+  }
   return out;
 }
 

@@ -13,6 +13,9 @@ bool IsDeterministic(const ExprPtr& expr);
 // Whether an expression can run on an unmatched row without raising a value error.
 bool CanEvaluateOnUnmatchedRow(const Expr& expr, const LogicalNodePtr& input);
 
+// Refresh column demand for a producer whose full logical output will be materialized.
+LogicalNodePtr PruneForMaterialization(const LogicalNodePtr& producer);
+
 // Moving a grouped filter can change which qualifying rows share one join-output batch.
 class GroupFilterContext {
  public:

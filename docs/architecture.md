@@ -367,6 +367,14 @@ The scheduler drains already-submitted parts when the cap shrinks. Memory pressu
 further. The merge lanes can accept up to four parts per worker ahead of completion. Both stages share the
 query's worker pool.
 
+**Shared results.** Aggregate reuse is priced by the input work it avoids across consumers.
+A fully ordered top-N can share a selective join as the build for an inner join and a semi join
+when both read an already shared aggregate. The materialized join retains its full logical output
+for both consumers. The aggregate can expose 16 ordered ranges of retained batches when all
+three uses are accounted for and the consuming aggregate can merge its parts exactly.
+For wide decimal sums and averages, the producer checks that each summand fits in 64 bits.
+If the check fails, the guarded plan retries with its original readers.
+
 **Skipping parts.** The physical planner reads only the parts a pipeline's WHERE can match: for each part it asks
 `plan::Table::part_stats` (for Parquet, the row group's column chunk statistics from the footer: exact min, max and
 NULL count of integer-valued columns, including a DATE read from day numbers, but not HUGEINT, whose decimal
@@ -380,7 +388,8 @@ skip, so a skipped part never holds a matching row and results do not change.
 Runtime join key filters can also skip parts (ADR 0029's D2). Multiple builds in the same probe pipeline can
 rule out a part independently. Additional pruning requires that all intervening filters can safely be skipped
 and that the intervening joins have neither residual predicates nor scalar cardinality checks. A surviving scan
-still has at most one per-row key filter (D1) and uses the existing candidate order and cost gate.
+still has at most one per-row key filter (D1). An eligible higher join can fill the slot when a nearer join only
+prunes parts and the intervening checks remain intact.
 
 **Filtering while scanning.** Within the parts it reads, the scan applies the predicates of that `Filter` that read
 one column against literals (`<op>`, `[NOT] IN`, `[NOT] LIKE`, `IS NOT NULL`; `exec::PushableToScan`), when the
