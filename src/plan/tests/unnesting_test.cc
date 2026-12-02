@@ -885,6 +885,27 @@ TEST(UnnestingTest, ScalarDomainRequiresARepeatableSourceAndAScalarConsumer) {
   EXPECT_NE(fast.text.find("keys=[\"t.i16\" = \"u.i16\"]"), std::string::npos) << fast.text;
 }
 
+TEST(UnnestingTest, KeylessScalarDomainKeepsTheEnclosingAggregateType) {
+  const auto plan =
+      UnnestedOf("SELECT (SELECT COUNT(*) FROM u WHERE u.i16 < SUM(t.i32)) FROM t GROUP BY t.i16");
+  EXPECT_TRUE(plan.text.contains("Join INNER")) << plan.text;
+  EXPECT_TRUE(plan.text.contains("IS NOT DISTINCT FROM")) << plan.text;
+  EXPECT_FALSE(plan.text.contains("CAST(")) << plan.text;
+
+  const auto unchanged = [](const LogicalNodePtr& root) { return root; };
+  for (const std::string_view sql :
+       {"SELECT SUM(t.d), (SELECT COUNT(*) FROM u WHERE u.i16 < COUNT(t.i32)) FROM t",
+        "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < o.cutoff) "
+        "FROM (SELECT i32, CAST(i32 + 26768 AS SMALLINT) AS cutoff FROM t) o "
+        "WHERE o.i32 < 4 LIMIT 1",
+        "SELECT (SELECT MAX(i.v) FROM (SELECT i16, CAST(i64 AS SMALLINT) AS v FROM u) i "
+        "WHERE i.i16 < t.i32) FROM t WHERE t.i16 = 2",
+        "SELECT (SELECT COUNT(*) FROM u WHERE u.i16 = t.i16 AND u.i16 < t.i32) FROM t"}) {
+    const auto refusal = RefusalOf(sql, unchanged);
+    EXPECT_TRUE(refusal.contains("no inner equivalent")) << sql << ": " << refusal;
+  }
+}
+
 TEST(UnnestingTest, NestedGroupedScalarsRejectPotentiallyFailingBuilds) {
   constexpr std::string_view kSql =
       "SELECT (SELECT COUNT(*) FROM u WHERE u.i16 = t.i16 GROUP BY u.i16 "

@@ -2535,16 +2535,23 @@ LogicalNodePtr GuardMembershipItem(const Correlation& correlation, const Logical
 // Collect every outer column it reads so a NULL in one comparison can still pass another.
 bool CollectDomainColumns(const Expr& expr, const std::set<ColumnId>& outer_ids,
                           const std::vector<ColumnId>& inner_ids,
-                          std::map<ColumnId, BoundColumn>& columns) {
+                          std::map<ColumnId, BoundColumn>& columns, bool& mixed_width) {
   if (const auto* boolean = std::get_if<BoolExpr>(&expr.node)) {
     return std::ranges::all_of(boolean->args, [&](const ExprPtr& arg) {
-      return CollectDomainColumns(*arg, outer_ids, inner_ids, columns);
+      return CollectDomainColumns(*arg, outer_ids, inner_ids, columns, mixed_width);
     });
   }
   const auto pair = ComparedColumns(expr, outer_ids);
-  if (!pair.has_value() || pair->inner_type != pair->outer_type ||
-      std::ranges::find(inner_ids, pair->inner.id) == inner_ids.end()) {
+  if (!pair.has_value() || std::ranges::find(inner_ids, pair->inner.id) == inner_ids.end()) {
     return false;
+  }
+  if (pair->inner_type != pair->outer_type) {
+    // Keep a residual in its original comparison types.
+    if (!IsInteger(pair->key_type) || !IsExactWidening(pair->inner_type, pair->key_type) ||
+        !IsExactWidening(pair->outer_type, pair->key_type)) {
+      return false;
+    }
+    mixed_width = true;
   }
   columns.emplace(
       pair->outer.id,
@@ -2570,12 +2577,16 @@ arrow::Result<Representatives> ScalarDomain(const Correlation& correlation, cons
   std::map<ColumnId, BoundColumn> columns;
   std::vector<JoinKey> anchors;
   std::vector<ExprPtr> residual;
+  bool mixed_width = false;
   ARROW_ASSIGN_OR_RAISE(const auto conjuncts, ConjunctsOf(correlation, spine));
   for (const ExprPtr* conjunct : conjuncts) {
-    if (!CollectDomainColumns(**conjunct, correlation.outer, inner, columns)) {
+    if (!CollectDomainColumns(**conjunct, correlation.outer, inner, columns, mixed_width)) {
       return refuse();
     }
     if (const auto pair = AsKey(**conjunct, correlation.outer); pair.has_value()) {
+      if (pair->inner_type != pair->outer_type) {
+        return refuse();  // let the equality-key rule normalize its inputs first
+      }
       anchors.push_back(JoinKey{
           .left =
               BoundColumn{.id = pair->inner.id, .name = pair->inner_name, .type = pair->inner_type},
@@ -2585,6 +2596,12 @@ arrow::Result<Representatives> ScalarDomain(const Correlation& correlation, cons
     } else {
       residual.push_back(*conjunct);
     }
+  }
+  if (mixed_width && (correlation.mode != Mode::kValue || !anchors.empty() ||
+                      FirstUnsafeInnerNode(source, /*guarded=*/true) != nullptr ||
+                      FirstUnsafeInnerNode(input, /*guarded=*/true) != nullptr ||
+                      HasOrderSensitiveAggregate(source))) {
+    return refuse();
   }
   if (!std::ranges::all_of(bindings, [&columns](ColumnId id) { return columns.contains(id); })) {
     return refuse();

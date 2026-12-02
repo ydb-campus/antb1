@@ -3033,7 +3033,6 @@ SMALLINT
 # SQ13 covers enclosing aggregates in grouped and global select items. This section also tests ORDER BY, DISTINCT, ON, and
 # through a subquery inside an aggregate's argument of a select-list subquery.
 
-pending SQ13
 query II nosort
 SELECT zn_city, (SELECT COUNT(*) FROM cities WHERE ct_id < COUNT(z.zn_id)) AS n FROM zones z GROUP BY zn_city ORDER BY zn_city
 ----
@@ -3085,7 +3084,6 @@ SELECT (SELECT COUNT(*) FROM cities WHERE ct_id < MAX(z.zn_city)) AS n FROM zone
 BIGINT
 6
 
-pending SQ13
 query II nosort
 SELECT zn_city, (SELECT COUNT(*) FROM cities a JOIN cities b ON a.ct_id = b.ct_id AND a.ct_id < COUNT(z.zn_id)) AS n FROM zones z GROUP BY zn_city ORDER BY zn_city
 ----
@@ -3098,7 +3096,6 @@ SMALLINT	BIGINT
 9	0
 NULL	0
 
-pending SQ13
 query I nosort
 SELECT DISTINCT (SELECT COUNT(*) FROM cities WHERE ct_id < COUNT(z.zn_id)) AS n FROM zones z GROUP BY zn_city ORDER BY n
 ----
