@@ -1,5 +1,6 @@
 #include "../unnesting.h"
 
+#include <array>
 #include <cstddef>
 #include <format>
 #include <functional>
@@ -891,56 +892,94 @@ TEST(UnnestingTest, KeylessScalarDomainKeepsTheEnclosingAggregateType) {
   EXPECT_TRUE(plan.text.contains("Join INNER")) << plan.text;
   EXPECT_TRUE(plan.text.contains("IS NOT DISTINCT FROM")) << plan.text;
   EXPECT_FALSE(plan.text.contains("CAST(")) << plan.text;
+}
 
+TEST(UnnestingTest, KeylessScalarDomainExplainsGuardedRefusals) {
+  constexpr std::string_view kUnsafeSource =
+      "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < o.cutoff) "
+      "FROM (SELECT i32, CAST(i32 + 26768 AS SMALLINT) AS cutoff FROM t) o "
+      "WHERE o.i32 < 4 LIMIT 1";
+  constexpr std::string_view kUnsafeInner =
+      "SELECT (SELECT MAX(i.v) FROM (SELECT i16, CAST(i64 AS SMALLINT) AS v FROM u) i "
+      "WHERE i.i16 < t.i32) FROM t WHERE t.i16 = 2";
+  constexpr std::string_view kOrderSensitive =
+      "SELECT SUM(t.d), (SELECT COUNT(*) FROM u WHERE u.i16 < COUNT(t.i32)) FROM t";
+  constexpr std::string_view kMixedWithAnchor =
+      "SELECT (SELECT COUNT(*) FROM u WHERE u.i16 = t.i16 AND u.i16 < t.i32) FROM t";
+  constexpr std::string_view kComputedWithAnchor =
+      "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 = t.i32 AND strlen(lower(u.s)) < t.i16) FROM t";
+  constexpr std::string_view kPlainScalar =
+      "SELECT (SELECT u.i16 FROM u WHERE u.i16 < t.i32) FROM t";
   const auto unchanged = [](const LogicalNodePtr& root) { return root; };
-  for (const std::string_view sql :
-       {"SELECT SUM(t.d), (SELECT COUNT(*) FROM u WHERE u.i16 < COUNT(t.i32)) FROM t",
-        "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < o.cutoff) "
-        "FROM (SELECT i32, CAST(i32 + 26768 AS SMALLINT) AS cutoff FROM t) o "
-        "WHERE o.i32 < 4 LIMIT 1",
-        "SELECT (SELECT MAX(i.v) FROM (SELECT i16, CAST(i64 AS SMALLINT) AS v FROM u) i "
-        "WHERE i.i16 < t.i32) FROM t WHERE t.i16 = 2",
-        "SELECT (SELECT COUNT(*) FROM u WHERE u.i16 = t.i16 AND u.i16 < t.i32) FROM t"}) {
-    const auto refusal = RefusalOf(sql, unchanged);
-    EXPECT_TRUE(refusal.contains("no inner equivalent")) << sql << ": " << refusal;
+
+  for (const std::string_view sql : {kUnsafeSource, kUnsafeInner}) {
+    EXPECT_TRUE(
+        RefusalOf(sql, unchanged).contains("potentially failing binding source or inner input"))
+        << sql;
   }
+  for (const std::string_view sql : {kMixedWithAnchor, kComputedWithAnchor}) {
+    EXPECT_TRUE(RefusalOf(sql, unchanged)
+                    .contains("both an equality anchor and a mixed-width or computed comparison"))
+        << sql;
+  }
+  EXPECT_TRUE(RefusalOf(kOrderSensitive, unchanged)
+                  .contains("order-sensitive aggregate in the binding source"));
+  EXPECT_TRUE(RefusalOf(kPlainScalar, unchanged).contains("outside a scalar aggregate"));
 }
 
 TEST(UnnestingTest, KeylessScalarDomainAcceptsSafeComputedInequalities) {
-  for (const std::string_view sql :
-       {"SELECT (SELECT COUNT(*) FROM u WHERE CAST(u.i16 AS INTEGER) * 100 < COUNT(t.i16)) "
-        "FROM t GROUP BY t.i16",
-        "SELECT (SELECT COUNT(*) FROM u WHERE SUM(t.i32) / 40 > u.i16) FROM t GROUP BY t.i16",
-        "SELECT (SELECT COUNT(*) FROM u WHERE CAST(t.i16 AS BIGINT) < "
-        "CAST(u.i16 AS BIGINT) * 100) FROM t",
-        "SELECT (SELECT MAX(u.i16) FROM u WHERE strlen(lower(u.s)) < t.i32) FROM t",
-        "SELECT (SELECT MAX(CAST(u.i16 AS BIGINT) * 100) FROM u "
-        "WHERE strlen(lower(u.s)) < t.i32) FROM t"}) {
+  constexpr std::string_view kScaled =
+      "SELECT (SELECT COUNT(*) FROM u WHERE CAST(u.i16 AS INTEGER) * 100 < COUNT(t.i16)) "
+      "FROM t GROUP BY t.i16";
+  constexpr std::string_view kWideCast =
+      "SELECT (SELECT COUNT(*) FROM u WHERE CAST(t.i16 AS BIGINT) < "
+      "CAST(u.i16 AS BIGINT) * 100) FROM t";
+  constexpr std::string_view kDirectArgument =
+      "SELECT (SELECT MAX(u.i16) FROM u WHERE strlen(lower(u.s)) < t.i32) FROM t";
+  constexpr std::string_view kComputedArgument =
+      "SELECT (SELECT MAX(CAST(u.i16 AS BIGINT) * 100) FROM u "
+      "WHERE strlen(lower(u.s)) < t.i32) FROM t";
+  for (const auto sql : {kScaled, kWideCast, kDirectArgument, kComputedArgument}) {
     const auto plan = UnnestedOf(sql);
     EXPECT_TRUE(plan.text.contains("Join INNER")) << plan.text;
     EXPECT_TRUE(plan.text.contains("IS NOT DISTINCT FROM")) << plan.text;
   }
 }
 
+TEST(UnnestingTest, KeylessScalarDomainKeepsDivisionOnTheIntegerBinding) {
+  constexpr std::string_view kSql =
+      "SELECT (SELECT COUNT(*) FROM u WHERE SUM(t.i32) / {} > u.i16) FROM t GROUP BY t.i16";
+  for (const std::string_view divisor : {"1", "40", "9223372036854775808"}) {
+    const auto plan = UnnestedOf(std::format(kSql, divisor));
+    EXPECT_TRUE(plan.text.contains("Join INNER")) << plan.text;
+    EXPECT_TRUE(plan.text.contains(std::format("residual=[((sum(t.i32) / {}) > u.i16)]", divisor)))
+        << plan.text;
+    EXPECT_TRUE(plan.text.contains(R"key("sum(t.i32)" IS NOT DISTINCT FROM "sum(t.i32)")key"))
+        << plan.text;
+  }
+}
+
 TEST(UnnestingTest, KeylessScalarDomainRejectsCheckedOrMixedOperands) {
+  constexpr std::string_view kInnerOnlyDisjunct =
+      "SELECT (SELECT COUNT(*) FROM u WHERE strlen(lower(u.s)) < u.i16 "
+      "OR u.i32 < t.i32) FROM t";
   const auto unchanged = [](const LogicalNodePtr& root) { return root; };
-  for (const std::string_view sql :
-       {"SELECT (SELECT COUNT(*) FROM u WHERE u.i32 * 1000 < COUNT(t.i16)) FROM t GROUP BY t.i16",
-        "SELECT (SELECT COUNT(*) FROM u WHERE u.i16 + t.i16 < t.i32) FROM t",
-        "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < t.i32 % 2) FROM t",
-        "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < t.i16 / 0) FROM t",
-        "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < t.i16 / 0.1) FROM t",
-        "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < t.i16 / t.i32) FROM t",
-        "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < t.d / 2) FROM t",
-        "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < (t.i32 + 1) / 2) FROM t",
-        "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < t.i32 * CAST(2 AS DOUBLE)) FROM t",
-        "SELECT (SELECT COUNT(*) FROM u WHERE u.d < t.i16 / 2) FROM t",
-        "SELECT (SELECT COUNT(*) FROM u WHERE strlen(lower(u.s)) = t.i16 / 2) FROM t",
-        "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 = t.i32 "
-        "AND strlen(lower(u.s)) < t.i16) FROM t",
-        "SELECT (SELECT COUNT(*) FROM u WHERE strlen(lower(u.s)) < u.i16 "
-        "OR u.i32 < t.i32) FROM t",
-        "SELECT (SELECT COUNT(*) FROM u WHERE 3 < t.i16 / 2) FROM t"}) {
+  constexpr auto kQueries = std::to_array<std::string_view>(
+      {"SELECT (SELECT COUNT(*) FROM u WHERE u.i32 * 1000 < COUNT(t.i16)) FROM t GROUP BY t.i16",
+       "SELECT (SELECT COUNT(*) FROM u WHERE u.i16 + t.i16 < t.i32) FROM t",
+       "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < t.i32 % 2) FROM t",
+       "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < t.i16 / 0) FROM t",
+       "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < t.i16 / -1) FROM t",
+       "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < t.i16 / -2) FROM t",
+       "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < t.i16 / 0.1) FROM t",
+       "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < t.i16 / t.i32) FROM t",
+       "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < t.d / 2) FROM t",
+       "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < (t.i32 + 1) / 2) FROM t",
+       "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < t.i32 * CAST(2 AS DOUBLE)) FROM t",
+       "SELECT (SELECT COUNT(*) FROM u WHERE u.d < t.i16 / 2) FROM t",
+       "SELECT (SELECT COUNT(*) FROM u WHERE strlen(lower(u.s)) = t.i16 / 2) FROM t",
+       kInnerOnlyDisjunct, "SELECT (SELECT COUNT(*) FROM u WHERE 3 < t.i16 / 2) FROM t"});
+  for (const std::string_view sql : kQueries) {
     const auto refusal = RefusalOf(sql, unchanged);
     EXPECT_TRUE(refusal.contains("no inner equivalent")) << sql << ": " << refusal;
   }

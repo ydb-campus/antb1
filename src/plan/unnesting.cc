@@ -2730,11 +2730,22 @@ arrow::Result<Representatives> ScalarDomain(const Correlation& correlation, cons
       residual.push_back(*conjunct);
     }
   }
-  if (columns.guarded && (correlation.mode != Mode::kValue || !anchors.empty() ||
-                          FirstUnsafeInnerNode(source, /*guarded=*/true) != nullptr ||
-                          FirstUnsafeInnerNode(input, /*guarded=*/true) != nullptr ||
-                          HasOrderSensitiveAggregate(source))) {
-    return refuse();
+  if (columns.guarded) {
+    if (correlation.mode != Mode::kValue) {
+      return correlation.Refuse(
+          "with a mixed-width or computed comparison outside a scalar aggregate");
+    }
+    if (!anchors.empty()) {
+      return correlation.Refuse(
+          "with both an equality anchor and a mixed-width or computed comparison");
+    }
+    if (FirstUnsafeInnerNode(source, /*guarded=*/true) != nullptr ||
+        FirstUnsafeInnerNode(input, /*guarded=*/true) != nullptr) {
+      return correlation.Refuse("with a potentially failing binding source or inner input");
+    }
+    if (HasOrderSensitiveAggregate(source)) {
+      return correlation.Refuse("with an order-sensitive aggregate in the binding source");
+    }
   }
   if (!std::ranges::all_of(bindings,
                            [&columns](ColumnId id) { return columns.bindings.contains(id); })) {

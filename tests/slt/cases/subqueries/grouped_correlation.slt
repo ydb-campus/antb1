@@ -495,6 +495,28 @@ FROM (SELECT i64 FROM edge WHERE i64 = 9223372036854775807
 HUGEINT	BIGINT
 18446744073709551614	10
 
+# Adjacent HUGEINT bindings round to the same DOUBLE quotient. Keep the
+# integer binding through the join back and compare at the original precision.
+query III nosort
+SELECT o.k, SUM(o.i64), (SELECT COUNT(*) FROM edge i WHERE i.i64 < SUM(o.i64) / 2)
+FROM (SELECT 1 AS k, i64 FROM edge WHERE i64 = 9223372036854775807
+      UNION ALL SELECT 1, i64 FROM edge WHERE i64 = 9223372036854775807
+      UNION ALL SELECT 2, i64 FROM edge WHERE i64 = 9223372036854775807
+      UNION ALL SELECT 2, CAST(9223372036854775806 AS BIGINT) FROM edge WHERE i64 = 9223372036854775807) o
+GROUP BY o.k ORDER BY o.k
+----
+INTEGER	HUGEINT	BIGINT
+1	18446744073709551614	9
+2	18446744073709551613	9
+
+# A positive divisor also accepts a negative outer binding.
+query II nosort
+SELECT SUM(o.i64), (SELECT COUNT(*) FROM edge i WHERE i.i64 < SUM(o.i64) / 2)
+FROM edge o WHERE o.i64 = -9223372036854775808
+----
+HUGEINT	BIGINT
+-9223372036854775808	1
+
 # Both outer aggregate values are part of the domain. Do not drop a match
 # from one side of the OR when the other comparison evaluates to NULL.
 query III rowsort
