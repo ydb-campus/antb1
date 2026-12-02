@@ -910,7 +910,12 @@ TEST(UnnestingTest, KeylessScalarDomainAcceptsSafeComputedInequalities) {
   for (const std::string_view sql :
        {"SELECT (SELECT COUNT(*) FROM u WHERE CAST(u.i16 AS INTEGER) * 100 < COUNT(t.i16)) "
         "FROM t GROUP BY t.i16",
-        "SELECT (SELECT COUNT(*) FROM u WHERE u.i16 < SUM(t.i32) / 40) FROM t GROUP BY t.i16"}) {
+        "SELECT (SELECT COUNT(*) FROM u WHERE SUM(t.i32) / 40 > u.i16) FROM t GROUP BY t.i16",
+        "SELECT (SELECT COUNT(*) FROM u WHERE CAST(t.i16 AS BIGINT) < "
+        "CAST(u.i16 AS BIGINT) * 100) FROM t",
+        "SELECT (SELECT MAX(u.i16) FROM u WHERE strlen(lower(u.s)) < t.i32) FROM t",
+        "SELECT (SELECT MAX(CAST(u.i16 AS BIGINT) * 100) FROM u "
+        "WHERE strlen(lower(u.s)) < t.i32) FROM t"}) {
     const auto plan = UnnestedOf(sql);
     EXPECT_TRUE(plan.text.contains("Join INNER")) << plan.text;
     EXPECT_TRUE(plan.text.contains("IS NOT DISTINCT FROM")) << plan.text;
@@ -925,10 +930,33 @@ TEST(UnnestingTest, KeylessScalarDomainRejectsCheckedOrMixedOperands) {
         "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < t.i32 % 2) FROM t",
         "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < t.i16 / 0) FROM t",
         "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < t.i16 / 0.1) FROM t",
-        "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < t.i16 / t.i32) FROM t"}) {
+        "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < t.i16 / t.i32) FROM t",
+        "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < t.d / 2) FROM t",
+        "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < (t.i32 + 1) / 2) FROM t",
+        "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < t.i32 * CAST(2 AS DOUBLE)) FROM t",
+        "SELECT (SELECT COUNT(*) FROM u WHERE u.d < t.i16 / 2) FROM t",
+        "SELECT (SELECT COUNT(*) FROM u WHERE strlen(lower(u.s)) = t.i16 / 2) FROM t",
+        "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 = t.i32 "
+        "AND strlen(lower(u.s)) < t.i16) FROM t",
+        "SELECT (SELECT COUNT(*) FROM u WHERE strlen(lower(u.s)) < u.i16 "
+        "OR u.i32 < t.i32) FROM t",
+        "SELECT (SELECT COUNT(*) FROM u WHERE 3 < t.i16 / 2) FROM t"}) {
     const auto refusal = RefusalOf(sql, unchanged);
     EXPECT_TRUE(refusal.contains("no inner equivalent")) << sql << ": " << refusal;
   }
+}
+
+TEST(UnnestingTest, KeylessScalarDomainSharesAComputedInnerOperandAcrossResiduals) {
+  const auto plan = UnnestedOf(
+      "SELECT (SELECT COUNT(*) FROM u WHERE strlen(lower(u.s)) < t.i32 "
+      "OR t.i64 < strlen(lower(u.s)) OR u.i16 > t.i16) FROM t");
+  EXPECT_TRUE(plan.text.contains("Compute strlen(lower(u.s))\n")) << plan.text;
+}
+
+TEST(UnnestingTest, KeylessScalarDomainKeepsDirectLengthInTheResidual) {
+  const auto plan = UnnestedOf("SELECT (SELECT COUNT(*) FROM u WHERE strlen(u.s) < t.i32) FROM t");
+  EXPECT_TRUE(plan.text.contains("strlen(u.s)")) << plan.text;
+  EXPECT_FALSE(plan.text.contains("Compute strlen(u.s)")) << plan.text;
 }
 
 TEST(UnnestingTest, NestedGroupedScalarsRejectPotentiallyFailingBuilds) {
