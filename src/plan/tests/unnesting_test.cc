@@ -970,20 +970,45 @@ TEST(UnnestingTest, KeylessScalarDomainChecksExactExtremaAtTheArithmeticLimits) 
     Int128 value;
     bool supported;
   };
-  for (const Boundary& boundary : {
-           Boundary{"CAST(MAX(t.i16) AS INTEGER) * 65537", 0, 32767, true},
-           Boundary{"CAST(MAX(t.i16) AS INTEGER) * 65537", 0, -32768, false},
-           Boundary{"CAST(MIN(t.i16) AS INTEGER) * -65537", 0, 32767, true},
-           Boundary{"CAST(MIN(t.i16) AS INTEGER) * -65537", 0, -32768, false},
-           Boundary{"MAX(t.i32) + 2147483646", 1, 1, true},
-           Boundary{"MAX(t.i32) + 2147483646", 1, 2, false},
-           Boundary{"MIN(t.i32) - 2147483647", 1, -1, true},
-           Boundary{"MIN(t.i32) - 2147483647", 1, -2, false},
-           Boundary{"MAX(t.i64) + CAST(1 AS BIGINT)", 2, kMax64 - 1, true},
-           Boundary{"MAX(t.i64) + CAST(1 AS BIGINT)", 2, kMax64, false},
-           Boundary{"CAST(MAX(t.u16) AS INTEGER) * 32768", 3, 65535, true},
-           Boundary{"CAST(MAX(t.u16) AS INTEGER) * 32769", 3, 65535, false},
-       }) {
+  constexpr auto kBoundaries = std::to_array<Boundary>({
+      {.expression = "CAST(MAX(t.i16) AS INTEGER) * 65537",
+       .field = 0,
+       .value = 32767,
+       .supported = true},
+      {.expression = "CAST(MAX(t.i16) AS INTEGER) * 65537",
+       .field = 0,
+       .value = -32768,
+       .supported = false},
+      {.expression = "CAST(MIN(t.i16) AS INTEGER) * -65537",
+       .field = 0,
+       .value = 32767,
+       .supported = true},
+      {.expression = "CAST(MIN(t.i16) AS INTEGER) * -65537",
+       .field = 0,
+       .value = -32768,
+       .supported = false},
+      {.expression = "MAX(t.i32) + 2147483646", .field = 1, .value = 1, .supported = true},
+      {.expression = "MAX(t.i32) + 2147483646", .field = 1, .value = 2, .supported = false},
+      {.expression = "MIN(t.i32) - 2147483647", .field = 1, .value = -1, .supported = true},
+      {.expression = "MIN(t.i32) - 2147483647", .field = 1, .value = -2, .supported = false},
+      {.expression = "MAX(t.i64) + CAST(1 AS BIGINT)",
+       .field = 2,
+       .value = kMax64 - 1,
+       .supported = true},
+      {.expression = "MAX(t.i64) + CAST(1 AS BIGINT)",
+       .field = 2,
+       .value = kMax64,
+       .supported = false},
+      {.expression = "CAST(MAX(t.u16) AS INTEGER) * 32768",
+       .field = 3,
+       .value = 65535,
+       .supported = true},
+      {.expression = "CAST(MAX(t.u16) AS INTEGER) * 32769",
+       .field = 3,
+       .value = 65535,
+       .supported = false},
+  });
+  for (const Boundary& boundary : kBoundaries) {
     SCOPED_TRACE(boundary.expression);
     SCOPED_TRACE(Int128ToString(boundary.value));
     Catalog catalog = MakeCatalog();
