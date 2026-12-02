@@ -116,7 +116,7 @@ arrow::Status SharedBuildsOperator::Open(ExecContext& ctx) {
     }
     if (!*kept) {
       if (build.window_input != nullptr) {
-        // The independent windows still read the completed aggregate tables.
+        // The fallback tree drops every deferred window and reads the completed aggregate tables.
         for (SharedBuild& window : builds_) {
           if (window.window_input != nullptr) {
             window.first_producer.reset();

@@ -756,11 +756,13 @@ arrow::Status PartGroupAggregateOperator::Open(ExecContext& ctx) {
 }
 
 int64_t PartGroupAggregateOperator::PartsPerGroupTask(const ExecContext& ctx) const {
-  if (ctx.executor == nullptr || requested_layout_ != LocalGroupLayout::kAdaptive || top_n_ ||
+  if (ctx.executor == nullptr || ctx.multi_part_grouping_used == nullptr ||
+      requested_layout_ != LocalGroupLayout::kAdaptive || top_n_ ||
       ctx.join_filter != CombinedJoinFilter::kOrdinary || ctx.require_unique_join_build ||
       routing_key_ || !domain_predicates_.empty() || routed_sums_ ||
       (ctx.budget != nullptr && ctx.budget->under_pressure()) ||
-      num_parts_ / kScanPartsPerGroupTask < kMinGroupTasksPerThread * std::max(ctx.threads, 1)) {
+      (num_parts_ - kGroupSampleParts) / kScanPartsPerGroupTask <
+          kMinGroupTasksPerThread * std::max(ctx.threads, 1)) {
     return 1;
   }
   // Composite string keys benefit from local reuse even after their strings become tuple IDs.
@@ -776,7 +778,8 @@ int64_t PartGroupAggregateOperator::PartsPerGroupTask(const ExecContext& ctx) co
   return string_key && exact_calls && MayRouteRows(keys_, aggregates_) ? kScanPartsPerGroupTask : 1;
 }
 
-arrow::Status PartGroupAggregateOperator::OpenParts(ExecContext& ctx, int64_t parts_per_task) {
+arrow::Status PartGroupAggregateOperator::OpenParts(ExecContext& ctx,
+                                                    int64_t preferred_parts_per_task) {
   ARROW_RETURN_NOT_OK(Close());
   layout_ = LocalGroupLayout::kAdaptive;
   if (num_parts_ > 0 && requested_layout_ != LocalGroupLayout::kAdaptive && !top_n_ &&
@@ -796,17 +799,10 @@ arrow::Status PartGroupAggregateOperator::OpenParts(ExecContext& ctx, int64_t pa
   pool_ = ctx.pool;
   budget_ = ctx.budget;
   executor_ = ctx.executor;
-  const bool bundle = parts_per_task > 1;
-  window_ = bundle ? PartWindow(ctx) : MergeWindow(ctx);
-  const int64_t num_tasks =
-      (num_parts_ / parts_per_task) + (num_parts_ % parts_per_task == 0 ? 0 : 1);
-  if (bundle) {
+  const bool prefer_small_bundles = preferred_parts_per_task > 1;
+  window_ = MergeWindow(ctx);
+  if (prefer_small_bundles) {
     unbundled_retry_ = ctx;
-    if (profile() != nullptr) {
-      profile()->Max("group_scan_parts_per_task", MetricUnit::kCount, parts_per_task);
-      profile()->Max("group_tasks", MetricUnit::kCount, num_tasks);
-      profile()->Max("group_task_lookahead", MetricUnit::kCount, window_);
-    }
   }
   threads_ = ctx.executor == nullptr ? 1 : static_cast<std::size_t>(std::max(ctx.threads, 1));
   merged_ = false;
@@ -817,15 +813,17 @@ arrow::Status PartGroupAggregateOperator::OpenParts(ExecContext& ctx, int64_t pa
   }
   // Leave several tasks per worker after sampling, so large tasks don't strand workers.
   const auto workers = Narrow<int64_t>(threads_);
-  sampling_groups_ = !bundle && ctx.multi_part_grouping_used != nullptr &&
-                     (ctx.budget == nullptr || !ctx.budget->under_pressure()) &&
-                     (num_parts_ - kGroupSampleParts) / kGroupPartsPerTask >= 4 * workers &&
-                     layout_ == LocalGroupLayout::kAdaptive && !top_n_ && !routing_key_ &&
-                     !routed_sums_ && domain_predicates_.empty() &&
-                     ctx.join_filter == CombinedJoinFilter::kOrdinary &&
-                     !ctx.require_unique_join_build && CanGroupMultipleParts(aggregates_);
-  parts_per_task_ = parts_per_task;
-  if (sampling_groups_) {
+  const bool sample_exact_sums =
+      !prefer_small_bundles && ctx.multi_part_grouping_used != nullptr &&
+      (ctx.budget == nullptr || !ctx.budget->under_pressure()) &&
+      (num_parts_ - kGroupSampleParts) / kGroupPartsPerTask >= 4 * workers &&
+      layout_ == LocalGroupLayout::kAdaptive && !top_n_ && !routing_key_ && !routed_sums_ &&
+      domain_predicates_.empty() && ctx.join_filter == CombinedJoinFilter::kOrdinary &&
+      !ctx.require_unique_join_build && CanGroupMultipleParts(aggregates_);
+  sampling_groups_ = prefer_small_bundles || sample_exact_sums;
+  preferred_parts_per_task_ = prefer_small_bundles ? preferred_parts_per_task : kGroupPartsPerTask;
+  parts_per_task_ = 1;
+  if (sample_exact_sums) {
     ctx.multi_part_grouping_used->store(true, std::memory_order_relaxed);
   }
   group_task_ =
@@ -890,7 +888,7 @@ void PartGroupAggregateOperator::ScheduleGroupTasks(int64_t begin, int64_t end,
                                                           budget_);
 }
 
-arrow::Status PartGroupAggregateOperator::Merge() {
+arrow::Status PartGroupAggregateOperator::Merge(bool& retry_bundle) {
   // Partitions are disjoint: each merges the parts in part order in its own lane.
   std::unique_ptr<PartitionLanes> lanes;
   // A part that runs out of memory runs again alone once the earlier parts are merged and freed.
@@ -901,6 +899,8 @@ arrow::Status PartGroupAggregateOperator::Merge() {
   };
   scheduler_->set_before_retry(before_retry);
   arrow::Status status;
+  bool part_failed = false;
+  ProfileNode accepted_counts;
   const bool may_tune_scans = executor_ != nullptr && layout_ == LocalGroupLayout::kAdaptive &&
                               MayRouteRows(keys_, aggregates_);
   const auto narrow_window = Narrow<int64_t>(threads_);
@@ -914,6 +914,7 @@ arrow::Status PartGroupAggregateOperator::Merge() {
       return scheduler_->Next(narrow ? narrow_window : window_);
     }();
     if (!part.ok()) {
+      part_failed = true;
       status = part.status();
       // A larger local table can exceed an Arrow array's capacity even with spare budget.
       // Let the session retry with one part per task, which preserves the original error if
@@ -930,23 +931,37 @@ arrow::Status PartGroupAggregateOperator::Merge() {
       if (profile() != nullptr) {
         profile()->Add("group_sample_rows", MetricUnit::kCount, rows);
         profile()->Add("group_sample_groups", MetricUnit::kCount, groups);
+        if (unbundled_retry_) {
+          accepted_counts.Add("wide_scan_parts", MetricUnit::kCount, kGroupSampleParts);
+        }
       }
       const bool budget_allows = budget_ == nullptr || !budget_->under_pressure();
       if (budget_allows && rows >= kGroupSampleRows &&
           std::cmp_less_equal(groups, rows - (rows / 4))) {
-        parts_per_task_ = kGroupPartsPerTask;
-        window_ = narrow_window;
+        parts_per_task_ = preferred_parts_per_task_;
+        window_ = unbundled_retry_ ? PartWindow(*unbundled_retry_) : narrow_window;
         if (profile() != nullptr) {
-          profile()->Max("group_parts_per_task", MetricUnit::kCount, parts_per_task_);
-          profile()->Max("group_task_backlog", MetricUnit::kCount, window_);
+          if (unbundled_retry_) {
+            const auto remaining = num_parts_ - kGroupSampleParts;
+            const auto tasks =
+                1 + (remaining / parts_per_task_) + (remaining % parts_per_task_ != 0 ? 1 : 0);
+            profile()->Max("group_scan_parts_per_task", MetricUnit::kCount, parts_per_task_);
+            profile()->Max("group_tasks", MetricUnit::kCount, tasks);
+            profile()->Max("group_task_lookahead", MetricUnit::kCount, window_);
+          } else {
+            profile()->Max("group_parts_per_task", MetricUnit::kCount, parts_per_task_);
+            profile()->Max("group_task_backlog", MetricUnit::kCount, window_);
+          }
         }
+      } else {
+        unbundled_retry_.reset();
       }
       sampling_groups_ = false;
       ScheduleGroupTasks(kGroupSampleParts, num_parts_, parts_per_task_);
       scheduler_->set_before_retry(before_retry);
     }
     if (profile() != nullptr) {
-      RecordGroupCounts(*profile(), *part->first, layout_);
+      RecordGroupCounts(accepted_counts, *part->first, layout_);
     }
     const std::size_t per_domain =
         part->first->partitioned ? GroupTable::kPartitions : part->first->table->num_partitions();
@@ -1001,11 +1016,12 @@ arrow::Status PartGroupAggregateOperator::Merge() {
     }
     if (tune_scans) {
       if (profile() != nullptr) {
-        const auto count =
-            unbundled_retry_
-                ? std::min(kScanPartsPerGroupTask, num_parts_ - (index * kScanPartsPerGroupTask))
-                : int64_t{1};
-        profile()->Add(narrow ? "narrow_scan_parts" : "wide_scan_parts", MetricUnit::kCount, count);
+        const auto count = parts_per_task_ > 1
+                               ? std::min(parts_per_task_, num_parts_ - kGroupSampleParts -
+                                                               ((index - 1) * parts_per_task_))
+                               : int64_t{1};
+        accepted_counts.Add(narrow ? "narrow_scan_parts" : "wide_scan_parts", MetricUnit::kCount,
+                            count);
       }
       scan_window.Observe(index, part_local_rows, part_local_groups, part_raw_rows);
     }
@@ -1015,6 +1031,12 @@ arrow::Status PartGroupAggregateOperator::Merge() {
   if (lanes != nullptr) {
     const ProfileTimer tail(profile(), "lanes_tail");  // merging after the last part came
     ARROW_RETURN_NOT_OK(lanes->Finish());
+  }
+  retry_bundle = part_failed && status.IsOutOfMemory() && unbundled_retry_.has_value();
+  if (status.ok() && profile() != nullptr) {
+    for (const auto& metric : accepted_counts.metrics()) {
+      profile()->Add(metric.name, metric.unit, metric.value);
+    }
   }
   return status;
 }
@@ -1045,8 +1067,9 @@ arrow::Result<Batch> PartGroupAggregateOperator::Next() {
     return arrow::Status::Invalid("part group aggregate: Next() before Open() or after Close()");
   }
   if (!merged_) {
-    auto status = Merge();
-    if (status.IsOutOfMemory() && unbundled_retry_) {
+    bool retry_bundle = false;
+    auto status = Merge(retry_bundle);
+    if (retry_bundle && unbundled_retry_) {
       // No rows have been emitted. Discard the bundled accumulators and let the ordinary
       // scheduler replay the parts with its original memory window.
       auto retry = *unbundled_retry_;
@@ -1055,7 +1078,7 @@ arrow::Result<Batch> PartGroupAggregateOperator::Next() {
         profile()->AddNoThrow("group_bundle_retries", MetricUnit::kCount, 1);
       }
       ARROW_RETURN_NOT_OK(OpenParts(retry, 1));
-      status = Merge();
+      status = Merge(retry_bundle);
     }
     ARROW_RETURN_NOT_OK(status);
     unbundled_retry_.reset();

@@ -297,6 +297,7 @@ class PartGroupAggregateOperator final : public PartSink {
   std::size_t next_chunk_ = 0;  // and its next batch
   std::size_t built_ = 0;       // the partitions whose rows are built
   int64_t parts_per_task_ = 1;
+  int64_t preferred_parts_per_task_ = 1;
   bool sampling_groups_ = false;
   GroupTask group_task_;
   std::size_t threads_ = 1;
@@ -304,9 +305,9 @@ class PartGroupAggregateOperator final : public PartSink {
   bool merged_ = false;
 
   [[nodiscard]] int64_t PartsPerGroupTask(const ExecContext& ctx) const;
-  arrow::Status OpenParts(ExecContext& ctx, int64_t parts_per_task);
+  arrow::Status OpenParts(ExecContext& ctx, int64_t preferred_parts_per_task);
   // Runs every part and merges it into tables_, each partition in its own lane (PartitionLanes).
-  arrow::Status Merge();
+  arrow::Status Merge(bool& retry_bundle);
   // Builds the rows of the next partitions (from built_ on) in parallel.
   arrow::Status BuildRows();
   int64_t window_ = 1;

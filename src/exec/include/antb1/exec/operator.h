@@ -65,7 +65,7 @@ struct ExecContext {
   // Set once a shared window result is retained. A null pointer requests the
   // existing aggregate-only sharing path.
   std::atomic<bool>* shared_window_used = nullptr;
-  // An optional lower retention limit for a shared aggregate and its adaptive window result.
+  // Test seam: lower the cap for one adaptive window and its already-retained input.
   std::optional<int64_t> shared_window_retention_limit = std::nullopt;
   // Only a shared window producer can publish a sorted layout for its readers.
   RankNeighborLayout* rank_neighbors = nullptr;

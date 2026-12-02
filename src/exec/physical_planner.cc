@@ -2185,12 +2185,11 @@ struct Builder {
       // IDs are assigned in first-seen order. When a label is a sort key, compare decoded labels
       // in the final TopN.
       const auto* partition_top_n = top_n;
-      if (!tuples.empty() ||
-          (top_n != nullptr && std::ranges::any_of(dictionary_keys, [&](const auto& dictionary) {
-             return std::ranges::any_of(top_n->keys, [&](const auto& key) {
-               return key.column.index == dictionary.group_column;
-             });
-           }))) {
+      if (top_n != nullptr && std::ranges::any_of(dictionary_keys, [&](const auto& dictionary) {
+            return std::ranges::any_of(top_n->keys, [&](const auto& key) {
+              return key.column.index == dictionary.group_column;
+            });
+          })) {
         partition_top_n = nullptr;
       }
       auto keys = node.keys;

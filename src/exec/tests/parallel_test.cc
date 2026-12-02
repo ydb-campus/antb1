@@ -3367,45 +3367,77 @@ void CheckGroupScanLookahead(arrow::internal::Executor* executor) {
 }
 
 void CheckSharedLocalGroupTables(arrow::internal::Executor* executor) {
-  constexpr int64_t kParts = (4 * int64_t{kThreads} * 16) + 1;
+  constexpr int64_t kParts = (4 * int64_t{kThreads} * 16) + 5;
+  constexpr int64_t kRowsPerPart = 1024;
+  constexpr int64_t kUniqueParts = 4;
   const auto schema =
       arrow::schema({arrow::field("k", arrow::int64()), arrow::field("s", arrow::utf8())});
   const std::vector<plan::BoundColumn> keys{Column(0, "k", LogicalType::kBigInt),
                                             Column(1, "s", LogicalType::kVarchar)};
-  const plan::AggregateCall count{.kind = plan::AggKind::kCountStar, .type = LogicalType::kBigInt};
-  const auto batch = arrow::RecordBatch::Make(
-      schema, 3, {Int64s({1, 1, 2}), testing::Strings({"a", std::nullopt, "b"})});
-  const auto output =
-      arrow::schema({schema->field(0), schema->field(1), arrow::field("n", arrow::int64())});
-  const auto run = [&](arrow::internal::Executor* pool, bool fail, ProfileNode& profile) {
+  const plan::AggregateCall sum{
+      .kind = plan::AggKind::kSum, .arg = keys.front(), .type = LogicalType::kHugeInt};
+  const auto strings = arrow::MakeArrayOfNull(arrow::utf8(), kRowsPerPart).ValueOrDie();
+  const auto batch = [&](const std::vector<std::optional<int64_t>>& values) {
+    return arrow::RecordBatch::Make(schema, kRowsPerPart, {Int64s(values), strings});
+  };
+  std::array<std::shared_ptr<arrow::RecordBatch>, 2> alternating{
+      batch(std::vector<std::optional<int64_t>>(kRowsPerPart, 1)),
+      batch(std::vector<std::optional<int64_t>>(kRowsPerPart, 2))};
+  std::array<std::shared_ptr<arrow::RecordBatch>, kUniqueParts> unique;
+  for (std::size_t part = 0; part < unique.size(); ++part) {
+    std::vector<std::optional<int64_t>> values;
+    for (int64_t row = 0; row < kRowsPerPart; ++row) {
+      values.emplace_back(3 + (Narrow<int64_t>(part) * kRowsPerPart) + row);
+    }
+    unique[part] = batch(values);
+  }
+  const auto output = GroupAggregateSchema(keys, std::span(&sum, 1));
+  const auto run = [&](arrow::internal::Executor* pool, const arrow::Status& refusal,
+                       bool unique_sample, ProfileNode& profile) {
     std::atomic<int> attempts = 0;
     const PartPipeline pipeline = [&](int64_t part) -> arrow::Result<std::unique_ptr<Operator>> {
-      if (fail && part == 17 && attempts.fetch_add(1, std::memory_order_relaxed) < 2) {
-        return arrow::Status::OutOfMemory("retry with one scan part per group table");
+      if (!refusal.ok() && part == 17 &&
+          attempts.fetch_add(1, std::memory_order_relaxed) < (refusal.IsOutOfMemory() ? 2 : 1)) {
+        return refusal;
       }
-      return std::make_unique<testing::ScriptedSource>(schema, std::vector<Batch>{{.data = batch}});
+      const auto i = Narrow<std::size_t>(part);
+      auto rows = unique_sample && i < unique.size() ? unique[i] : alternating[i % 2];
+      return std::make_unique<testing::ScriptedSource>(
+          schema, std::vector<Batch>{{.data = std::move(rows)}});
     };
-    PartGroupAggregateOperator op(pipeline, kParts, 2, keys, {count}, output);
+    PartGroupAggregateOperator op(pipeline, kParts, 2, keys, {sum}, output);
     op.set_profile(&profile);
-    return Drain(op, {.executor = pool, .threads = pool == nullptr ? 1 : kThreads});
+    std::atomic<bool> used = false;
+    return Drain(op, {.executor = pool,
+                      .threads = pool == nullptr ? 1 : kThreads,
+                      .multi_part_grouping_used = pool == nullptr ? nullptr : &used});
   };
   ProfileNode single;
-  const auto expected = run(nullptr, false, single);
+  const auto expected = run(nullptr, arrow::Status::OK(), false, single);
   ASSERT_TRUE(expected.ok()) << expected.status();
-  for (const bool fail : {false, true}) {
-    SCOPED_TRACE(fail);
+  for (const auto& status : {arrow::Status::OK(), arrow::Status::OutOfMemory("group task budget"),
+                             arrow::Status::CapacityError("group task capacity")}) {
+    SCOPED_TRACE(status);
     ProfileNode profile;
-    const auto actual = run(executor, fail, profile);
+    const auto actual = run(executor, status, false, profile);
     ASSERT_TRUE(actual.ok()) << actual.status();
     EXPECT_TRUE((*actual)->Equals(**expected));
     EXPECT_EQ(MetricValue(profile, "group_scan_parts_per_task"), 16);
     EXPECT_EQ(MetricValue(profile, "group_task_lookahead"), 2 * kThreads);
-    EXPECT_EQ(MetricValue(profile, "group_bundle_retries"), fail ? 1 : 0);
-    if (!fail) {
-      EXPECT_EQ(MetricValue(profile, "local_groups"), 3 * ((kParts / 16) + 1));
-      EXPECT_EQ(MetricValue(profile, "local_rows"), 3 * kParts);
-    }
+    EXPECT_EQ(MetricValue(profile, "group_bundle_retries"), status.ok() ? 0 : 1);
+    EXPECT_EQ(MetricValue(profile, "group_tasks"), 18);
+    EXPECT_EQ(MetricValue(profile, "local_groups"), status.ok() ? 35 : kParts);
+    EXPECT_EQ(MetricValue(profile, "local_rows"), kRowsPerPart * kParts);
   }
+  ProfileNode unique_serial;
+  const auto plain = run(nullptr, arrow::Status::OK(), true, unique_serial);
+  ASSERT_TRUE(plain.ok()) << plain.status();
+  ProfileNode unique_parallel;
+  const auto declined = run(executor, arrow::Status::OK(), true, unique_parallel);
+  ASSERT_TRUE(declined.ok()) << declined.status();
+  EXPECT_TRUE(SameRows(*SortedRows(*declined), *SortedRows(*plain)));
+  EXPECT_EQ(MetricValue(unique_parallel, "group_scan_parts_per_task"), 0);
+  EXPECT_EQ(MetricValue(unique_parallel, "group_sample_groups"), kUniqueParts * kRowsPerPart);
 }
 
 // A part whose first batch hardly reduces sends its other rows straight to the partitions: the

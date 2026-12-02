@@ -1,8 +1,10 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <new>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -14,8 +16,11 @@
 #include <arrow/compute/row/grouper.h>
 #include <arrow/util/byte_size.h>
 
+#include "antb1/common/check.h"
 #include "antb1/exec/operator.h"
 #include "antb1/exec/profile.h"
+
+#include "group_table.h"
 
 namespace antb1::exec {
 
@@ -25,6 +30,7 @@ namespace antb1::exec {
 struct GroupKeyDictionary {
   std::shared_ptr<arrow::Array> values;
   std::vector<arrow::Datum> tuple_values;
+  bool encoding_failed = false;
 };
 
 // Keep join column positions fixed. Only the first field carries a payload after encoding.
@@ -47,25 +53,46 @@ class EncodeLookupTuple final : public Operator {
 
   arrow::Status Open(ExecContext& ctx) override {
     dictionary_->tuple_values.clear();
+    dictionary_->encoding_failed = false;
     input_bytes_ = 0;
     kernels_ = std::make_unique<arrow::compute::ExecContext>(ctx.pool);
-    ARROW_ASSIGN_OR_RAISE(grouper_, arrow::compute::Grouper::Make(types_, kernels_.get()));
+    auto grouper = arrow::compute::Grouper::Make(types_, kernels_.get());
+    if (!grouper.ok()) {
+      dictionary_->encoding_failed = grouper.status().IsOutOfMemory();
+      return grouper.status();
+    }
+    grouper_ = std::move(*grouper);
     return input_->Open(ctx);
   }
 
   arrow::Result<Batch> Next() override {
     ARROW_ASSIGN_OR_RAISE(auto batch, input_->Next());
+    auto encoded = Encode(std::move(batch));
+    dictionary_->encoding_failed = encoded.status().IsOutOfMemory();
+    return encoded;
+  }
+
+  arrow::Status Close() override {
+    grouper_.reset();
+    kernels_.reset();
+    return input_->Close();
+  }
+
+ private:
+  arrow::Result<Batch> Encode(Batch batch) {
     if (batch.end()) {
       ARROW_ASSIGN_OR_RAISE(auto unique, grouper_->GetUniques());
       dictionary_->tuple_values = std::move(unique.values);
       return batch;
     }
+    ARROW_ASSIGN_OR_RAISE(batch.data, Materialize(batch, kernels_->memory_pool()));
+    batch.selection.reset();
     auto arrays = batch.data->columns();
     std::vector<arrow::Datum> input;
     input.reserve(columns_.size());
     for (const int column : columns_) {
       const auto& array = arrays[static_cast<std::size_t>(column)];
-      const auto bytes = arrow::util::TotalBufferSize(*array);
+      ARROW_ASSIGN_OR_RAISE(const auto bytes, arrow::util::ReferencedBufferSize(*array));
       if (bytes > kMaxTupleInputBytes - input_bytes_) {
         return arrow::Status::OutOfMemory("tuple group key dictionary input exceeds its byte cap");
       }
@@ -87,13 +114,6 @@ class EncodeLookupTuple final : public Operator {
     return batch;
   }
 
-  arrow::Status Close() override {
-    grouper_.reset();
-    kernels_.reset();
-    return input_->Close();
-  }
-
- private:
   static constexpr int64_t kMaxTupleInputBytes = int64_t{64} * 1024 * 1024;
   int64_t input_bytes_ = 0;
   std::unique_ptr<Operator> input_;
@@ -140,7 +160,8 @@ class DecodeGroupTuple final : public Operator {
   arrow::Status Open(ExecContext& ctx) override {
     pool_ = ctx.pool;
     retry_ = ctx;
-    independent_.reset();
+    using_independent_ = false;
+    rows_per_chunk_ = 0;
     if (profile_node_ != nullptr) {
       profile_node_->set_fallback_plan(nullptr);
     }
@@ -148,64 +169,120 @@ class DecodeGroupTuple final : public Operator {
   }
 
   arrow::Result<Batch> Next() override {
-    if (independent_ != nullptr) {
+    if (using_independent_) {
       return independent_->Next();
     }
-    auto encoded = NextEncoded();
-    if (encoded.status().IsOutOfMemory() && retry_) {
-      auto& retry_context = *retry_;
-      // The join builds and the grouped input are blocking. No row has reached a consumer.
-      ARROW_RETURN_NOT_OK(input_->Close());
-      ReleaseDictionaries();
-      ProfileNode* slot = nullptr;
-      if (profile_node_ != nullptr) {
-        slot = profile_node_->Child(profile_node_->children().size());
+    if (pending_.end()) {
+      auto input = input_->Next();
+      if (!input.ok()) {
+        if (input.status().IsOutOfMemory() && retry_ &&
+            std::ranges::any_of(
+                tuples_, [](const auto& tuple) { return tuple.dictionary->encoding_failed; })) {
+          return Retry();
+        }
+        return input.status();
       }
-      ARROW_ASSIGN_OR_RAISE(independent_, fallback_(slot));
-      if (slot != nullptr) {
-        slot->AddNoThrow("tuple_group_key_fallbacks", MetricUnit::kCount, 1);
-        profile_node_->set_fallback_plan(slot);
+      pending_ = std::move(*input);
+      if (pending_.end()) {
+        return pending_;
       }
-      ARROW_RETURN_NOT_OK(independent_->Open(retry_context));
-      return independent_->Next();
+    }
+    auto decoded = DecodeChunk();
+    if (decoded.status().IsOutOfMemory() && retry_) {
+      return Retry();
     }
     retry_.reset();
-    return encoded;
+    return decoded;
   }
 
   arrow::Status Close() override {
-    const auto status = independent_ != nullptr ? independent_->Close() : input_->Close();
+    const auto status = using_independent_ ? independent_->Close() : input_->Close();
     retry_.reset();
     ReleaseDictionaries();
     return status;
   }
 
  private:
-  void ReleaseDictionaries() {
-    for (const auto& tuple : tuples_) {
-      tuple.dictionary->tuple_values.clear();
+  arrow::Result<Batch> Retry() {
+    ANTB1_CHECK(retry_.has_value());
+    auto& context = *retry_;
+    ARROW_RETURN_NOT_OK(input_->Close());
+    ReleaseDictionaries();
+    context.ready_probe_used = nullptr;
+    context.composite_filter_used = nullptr;
+    context.multi_part_grouping_used = nullptr;
+    try {
+      if (independent_ == nullptr) {
+        if (profile_node_ != nullptr && fallback_profile_ == nullptr) {
+          fallback_profile_ = profile_node_->Child(profile_node_->children().size());
+        }
+        ARROW_ASSIGN_OR_RAISE(independent_, fallback_(fallback_profile_));
+        if (independent_ == nullptr) {
+          return arrow::Status::Invalid("tuple group fallback has no operator");
+        }
+      }
+      using_independent_ = true;
+      if (fallback_profile_ != nullptr) {
+        fallback_profile_->AddNoThrow("tuple_group_key_fallbacks", MetricUnit::kCount, 1);
+        profile_node_->set_fallback_plan(fallback_profile_);
+      }
+      ARROW_RETURN_NOT_OK(independent_->Open(context));
+      return independent_->Next();
+    } catch (const std::bad_alloc&) {
+      return arrow::Status::OutOfMemory("running the tuple group fallback");
     }
   }
 
-  arrow::Result<Batch> NextEncoded() {
-    ARROW_ASSIGN_OR_RAISE(auto batch, input_->Next());
-    if (batch.end()) {
-      return batch;
+  void ReleaseDictionaries() {
+    pending_ = {};
+    offset_ = 0;
+    for (const auto& tuple : tuples_) {
+      tuple.dictionary->tuple_values.clear();
+      tuple.dictionary->encoding_failed = false;
     }
-    if (!std::cmp_equal(batch.data->num_columns(), kept_.size())) {
-      return arrow::Status::Invalid("unexpected width of encoded grouping result");
-    }
-    arrow::ArrayVector arrays(static_cast<std::size_t>(schema_->num_fields()));
-    for (std::size_t i = 0; i < kept_.size(); ++i) {
-      arrays[kept_[i]] = batch.data->columns()[i];
-    }
-    arrow::compute::ExecContext kernels(pool_);
-    int64_t entries = 0;
+  }
+
+  // Bound each decoded batch even when one dictionary entry repeats in every group.
+  arrow::Status SizeChunks() {
+    int64_t bytes_per_row = 0;
     for (const auto& tuple : tuples_) {
       const auto& values = tuple.dictionary->tuple_values;
       if (values.size() != tuple.columns.size()) {
         return arrow::Status::Invalid("group key tuple dictionary was not prepared");
       }
+      for (const auto& value : values) {
+        const auto array = value.array_as<arrow::BinaryArray>();
+        int64_t widest = 0;
+        for (int64_t row = 0; row < array->length(); ++row) {
+          widest = std::max<int64_t>(widest, array->value_length(row));
+        }
+        bytes_per_row += widest;
+      }
+    }
+    rows_per_chunk_ =
+        std::max<int64_t>(1, GroupTable::kMaxJoinedKeyBytes / std::max<int64_t>(1, bytes_per_row));
+    return arrow::Status::OK();
+  }
+
+  arrow::Result<Batch> DecodeChunk() {
+    if (!std::cmp_equal(pending_.data->num_columns(), kept_.size())) {
+      return arrow::Status::Invalid("unexpected width of encoded grouping result");
+    }
+    if (rows_per_chunk_ == 0) {
+      ARROW_RETURN_NOT_OK(SizeChunks());
+    }
+    const auto remaining = pending_.data->num_rows() - offset_;
+    const auto length = std::min(rows_per_chunk_, remaining);
+    const auto slice =
+        length == remaining && offset_ == 0 ? pending_.data : pending_.data->Slice(offset_, length);
+    arrow::ArrayVector arrays(static_cast<std::size_t>(schema_->num_fields()));
+    for (std::size_t i = 0; i < kept_.size(); ++i) {
+      arrays[kept_[i]] = slice->columns()[i];
+    }
+    arrow::compute::ExecContext kernels(pool_);
+    int64_t entries = 0;
+    for (const auto& tuple : tuples_) {
+      const auto& values = tuple.dictionary->tuple_values;
       const auto ids = arrays[static_cast<std::size_t>(tuple.columns.front())];
       for (std::size_t i = 0; i < tuple.columns.size(); ++i) {
         ARROW_ASSIGN_OR_RAISE(
@@ -216,11 +293,15 @@ class DecodeGroupTuple final : public Operator {
       }
       entries += values.front().length();
     }
-    batch.data = arrow::RecordBatch::Make(schema_, batch.data->num_rows(), std::move(arrays));
+    offset_ += length;
+    if (offset_ == pending_.data->num_rows()) {
+      pending_ = {};
+      offset_ = 0;
+    }
     if (profile_node_ != nullptr) {
       profile_node_->Max("group_key_dictionary_values", MetricUnit::kCount, entries);
     }
-    return batch;
+    return Batch{.data = arrow::RecordBatch::Make(schema_, length, std::move(arrays))};
   }
 
   std::unique_ptr<Operator> input_;
@@ -230,6 +311,11 @@ class DecodeGroupTuple final : public Operator {
   ProfileNode* profile_node_;
   Fallback fallback_;
   std::unique_ptr<Operator> independent_;
+  ProfileNode* fallback_profile_ = nullptr;
+  bool using_independent_ = false;
+  Batch pending_;
+  int64_t offset_ = 0;
+  int64_t rows_per_chunk_ = 0;
   std::optional<ExecContext> retry_;
   arrow::MemoryPool* pool_ = nullptr;
 };

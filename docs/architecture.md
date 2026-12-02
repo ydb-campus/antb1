@@ -539,8 +539,9 @@ allocation, replan exact aggregate sharing below the independent windows. This r
 aggregate candidates covered by the original shared window.
 When the estimate rules out a window but all its readers already share an exact aggregate,
 the executor can try the window again using the aggregate's actual row count and retained bytes.
-Both retained results must fit under the cap, including any rank layout. If the optional window
-cannot be retained, each reader runs its own window over the same completed aggregate.
+The cap applies to each window and its retained input, including any rank layout. If any deferred
+window cannot be retained, the fallback runs all deferred windows independently over the completed
+aggregate tables.
 
 **Reusing rank order inside a window.** An exact whole-partition AVG can identify its groups from
 the rank sort when its partition keys form a prefix of that layout. The aggregate still reads
@@ -597,8 +598,9 @@ a reader. In that case, or if the attempt fails, the original execution determin
 and the files to validate.
 
 **Reusing a local group table across scan parts.** For composite grouping keys with a string
-and exact COUNT or SUM calls, the parallel aggregate can process 16 adjacent parts in one task
-without sampling.
+and exact COUNT or SUM calls, the parallel aggregate samples four parts before it assigns up to
+16 adjacent parts to a task. It uses single-part tasks when the sample eliminates fewer than a
+quarter of its rows or is too small to estimate reduction.
 It requires at least four full tasks for each worker and limits lookahead to twice the worker
 count. A task keeps all its rows in the local table so keys can combine across its parts. If
 allocation fails after the scheduler's normal retry, the aggregate releases the partial tables
@@ -609,10 +611,11 @@ lookahead limit, and any replay.
 string grouping fields from each eligible lookup with one integer ID per lookup. Each
 join still matches on its original key. Equal tuples receive the same ID, including
 tuples with NULL fields, and the aggregate restores the original column order after grouping.
-Part grouping can still reuse a local table when encoding removes all string keys. Tuple encoding applies to
-exact sums when the labels are read only as grouping keys and an existing scalar dictionary
-is unavailable. A failed allocation or dictionary input beyond 64 MiB can replay the
-ordinary grouped pipeline before any output is emitted.
+Part grouping can still reuse a local table when two or more tuple dictionaries remove all
+string keys. Tuple encoding applies to exact sums when the labels are read only as grouping keys
+and an existing scalar dictionary is unavailable. The decoder bounds the size of reconstructed
+string batches. Before any output, a failed dictionary allocation, an input over 64 MiB, or a
+decode allocation failure can replay the ordinary grouped pipeline.
 
 | Operator | Logical node | Does |
 | --- | --- | --- |
