@@ -1856,11 +1856,32 @@ SMALLINT
 3
 4
 
-pending SQ13
 query I nosort
 SELECT ct_id FROM cities GROUP BY ct_id HAVING ct_id - 1 IN (SELECT zn_city FROM zones WHERE zn_id <= SUM(cities.ct_id)) ORDER BY ct_id
 ----
 SMALLINT
+2
+3
+4
+5
+6
+
+# Bound the probe from the grouping inputs before evaluating the membership set.
+query II rowsort
+SELECT c.ct_id, GROUPING(c.ct_id) FROM cities c GROUP BY ROLLUP(c.ct_id)
+HAVING c.ct_id - 1 NOT IN (SELECT z.zn_city FROM zones z WHERE z.zn_id <= SUM(c.ct_id))
+----
+SMALLINT	BIGINT
+1	0
+
+query I nosort
+SELECT c.ct_id FROM cities c GROUP BY c.ct_id
+HAVING c.ct_id - 1 IN (SELECT z.zn_city FROM zones z WHERE z.zn_id <= SUM(c.ct_id))
+    OR c.ct_id = 1
+ORDER BY c.ct_id
+----
+SMALLINT
+1
 2
 3
 4

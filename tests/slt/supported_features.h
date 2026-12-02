@@ -254,7 +254,7 @@ enum class Feature : std::uint8_t {
   kComputedMembershipMark,    // SQ12: a computed equality key, optionally with a checked item
   kGroupedScalarValue,        // SQ13: a scalar subquery reads the enclosing grouping output
   kGroupedExistsMark,         // SQ13: an EXISTS condition reads the enclosing grouping output
-  kGroupedMembership,         // SQ13: a membership set reads the enclosing grouping output
+  kGroupedMembership,         // SQ13: grouped set bindings and bounded HAVING probes
   kEnclosingAggregate,        // SQ13: an aggregate inside a subquery belongs to its enclosing block
   kEnclosingGroupedAlias,     // SQ13: a subquery reads a grouping key alias
   kNestedGroupedScalar,       // SQ13: a scalar reads another grouped scalar stage

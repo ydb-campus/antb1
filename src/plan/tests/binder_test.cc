@@ -1504,6 +1504,37 @@ INSTANTIATE_TEST_SUITE_P(
 // too: the doubling chain of CTEs referenced only from a subquery in WHERE would otherwise expand
 // to 2^11 relations from eleven lines of SQL. A subquery has no FROM item of the outer block to
 // report at, so the limit reports at its operator -- where the subquery's own refusal points too.
+TEST(BinderTest, GroupedHavingMembershipProbeRespectsExactInputBounds) {
+  constexpr std::string_view kTest =
+      "SELECT b.i16 FROM bounded b GROUP BY b.i16 "
+      "HAVING b.i16 - 1 IN (SELECT u.i16 FROM u WHERE u.i16 <= b.i16)";
+  constexpr std::string_view kMark =
+      "SELECT b.i16 FROM bounded b GROUP BY ROLLUP(b.i16) "
+      "HAVING b.i16 - 1 IN (SELECT u.i16 FROM u WHERE u.i16 <= b.i16) OR b.i16 IS NULL";
+  constexpr int64_t kMin = std::numeric_limits<int16_t>::min();
+  for (const int64_t lower_bound : {kMin, kMin + 1}) {
+    Catalog catalog = MakeCatalog();
+    auto table = std::make_shared<FakeTable>(testing::AllTypesSchema(), 2);
+    table->WithStats(0, 0, {.min = lower_bound, .max = 1, .rows = 2});
+    ASSERT_TRUE(catalog.Register("bounded", std::move(table)).ok());
+    for (const std::string_view sql : {kTest, kMark}) {
+      SCOPED_TRACE(sql);
+      auto bound = BindSql(sql, catalog);
+      if (lower_bound == kMin) {
+        ASSERT_FALSE(bound.ok());
+        const auto detail = GetSqlError(bound.status());
+        ASSERT_NE(detail, nullptr);
+        EXPECT_EQ(detail->kind(), SqlErrorDetail::Kind::kUnsupported);
+        EXPECT_TRUE(bound.status().message().contains("potentially failing probe"));
+      } else {
+        ASSERT_TRUE(bound.ok()) << bound.status();
+        const auto optimized = Optimize(*bound);
+        EXPECT_TRUE(optimized.ok()) << optimized.status();
+      }
+    }
+  }
+}
+
 TEST(BinderTest, TheRelationLimitCountsAChainBehindASubquery) {
   std::string sql = "WITH c0 AS (SELECT i16 FROM t)";
   for (int i = 1; i <= 10; ++i) {

@@ -4529,7 +4529,9 @@ class Binder {
   // whole block, whose column the block-top filter then tests (ADR 0023).
   arrow::Status BindCorrelatedConjunct(const sql::Expr& conjunct);
 
-  LogicalPlan Assemble();
+  arrow::Result<LogicalPlan> Assemble();
+  arrow::Status CheckMembershipProbe(const ExprPtr& expr, SourceSpan span, std::string_view message,
+                                     bool use_group_bounds);
 
   const sql::SelectStatement& stmt_;
   Scope scope_;
@@ -4716,6 +4718,12 @@ class Binder {
   // HAVING's slot (ADR 0041's decision 9), directly above the filter of HAVING's other conjuncts
   // and below the select list's computed columns.
   std::vector<SlotEntry> group_slot_;
+  struct GroupedMembershipProbe {
+    ExprPtr expr;
+    SourceSpan span;
+    std::string_view message;
+  };
+  std::vector<GroupedMembershipProbe> grouped_membership_probes_;
   // ADR 0041's decision 10: each subquery value is bound once per slot. The first binding plants
   // its one-row join in the slot, and a later binding of a subquery written alike reads its column.
   // An IN subquery's mark (ADR 0041's SQ7) is remembered alike, by its set's query and its probe
@@ -7297,6 +7305,18 @@ arrow::Status Binder::BindSubqueryConjunct(const sql::Expr& conjunct, const Subq
   return JoinSubquery(conjunct, form, having, bind, std::move(block));
 }
 
+arrow::Status Binder::CheckMembershipProbe(const ExprPtr& expr, SourceSpan span,
+                                           std::string_view message, bool use_group_bounds) {
+  if (CanEvaluateOnUnmatchedRow(*expr, nullptr)) {
+    return arrow::Status::OK();
+  }
+  if (use_group_bounds) {
+    grouped_membership_probes_.push_back({.expr = expr, .span = span, .message = message});
+    return arrow::Status::OK();
+  }
+  return UnsupportedError(std::string(message), span);
+}
+
 template <class BindFn>
 arrow::Status Binder::JoinSubquery(const sql::Expr& conjunct, const SubqueryConjunct& form,
                                    bool having, const BindFn& bind, SubqueryBlock block) {
@@ -7405,12 +7425,10 @@ arrow::Status Binder::JoinSubquery(const sql::Expr& conjunct, const SubqueryConj
     join.kind = block.correlated ? JoinKind::kAnti : JoinKind::kNullAwareAnti;
   }
   if (block.correlated && having) {
-    if (!CanEvaluateOnUnmatchedRow(*probe.expr, nullptr)) {
-      return UnsupportedError(
-          "a correlated grouped membership predicate with a potentially "
-          "failing probe is not supported",
-          form.subquery->op_span);
-    }
+    ARROW_RETURN_NOT_OK(CheckMembershipProbe(probe.expr, form.subquery->op_span,
+                                             "a correlated grouped membership predicate with a "
+                                             "potentially failing probe is not supported",
+                                             shape_ == Shape::kGrouped));
     // A semi join can skip the entire aggregation if the set is empty. Keep a mark
     // and its filter unless assembly can prove the inputs are safe to skip and the
     // mark has no other consumer.
@@ -8117,12 +8135,10 @@ arrow::Result<Typed> Binder::MarkValue(const sql::SubqueryExpr& s, const BindFn&
   }
   if (bound.correlated) {
     ARROW_RETURN_NOT_OK(AdmitCorrelatedValue(s));
-    if (!CanEvaluateOnUnmatchedRow(*typed.expr, nullptr)) {
-      return UnsupportedError(
-          "a correlated membership mark with a potentially failing probe is "
-          "not supported",
-          s.op_span);
-    }
+    ARROW_RETURN_NOT_OK(CheckMembershipProbe(
+        typed.expr, s.op_span,
+        "a correlated membership mark with a potentially failing probe is not supported",
+        grouped_value && in_having));
   }
   if (bound.correlated || bound.used_group_alias) {
     // Different clauses can see different FROM items. Rebind first for their own errors,
@@ -9674,7 +9690,7 @@ arrow::Result<LogicalPlan> Binder::Bind() {
   ARROW_RETURN_NOT_OK(BindHaving());
   ARROW_RETURN_NOT_OK(BindOrderBy());
   ARROW_RETURN_NOT_OK(OrderRelations());
-  auto plan = Assemble();
+  ARROW_ASSIGN_OR_RAISE(auto plan, Assemble());
   // Unnesting can read middle rows without a matching outer row. A sibling computation
   // may otherwise fail before the correlation or the extracted mark has a chance to filter it.
   if (enclosing_membership_mark_ && !SafeForEnclosingMembershipMark(plan.root)) {
@@ -9928,7 +9944,7 @@ void Binder::PushSemiJoinsDown() {
   blocks_.front().slot = std::move(kept);
 }
 
-LogicalPlan Binder::Assemble() {
+arrow::Result<LogicalPlan> Binder::Assemble() {
   // SELECT DISTINCT over more than one row (ADR 0037's AG3): a GROUP BY of the select list's
   // columns, without calls, between the Project that makes them and the Sort.
   const bool distinct = stmt_.distinct && shape_ != Shape::kGlobal;
@@ -10067,6 +10083,12 @@ LogicalPlan Binder::Assemble() {
                                        .key_ids = key_ids_,
                                        .aggregates = select_.aggregates,
                                        .span = stmt_.group_by_span});
+      }
+      // Check probes against the grouping output before any HAVING filters can remove rows.
+      for (const GroupedMembershipProbe& probe : grouped_membership_probes_) {
+        if (!CanEvaluateOnUnmatchedRow(*probe.expr, node)) {
+          return UnsupportedError(std::string(probe.message), probe.span);
+        }
       }
       above();
       // A plain column is the key it groups by (CheckGrouped made sure there is one).

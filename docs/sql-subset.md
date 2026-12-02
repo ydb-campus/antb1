@@ -826,7 +826,8 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
   `NOT IN` true even for a NULL probe, and a matching item takes precedence over NULL items.
   Correlated grouped membership requires a probe that is safe to evaluate before testing the set. A grouped
   column, an exact widening cast or integer remainder with a positive constant divisor can qualify.
-  A narrowing cast or integer addition that could overflow exits 4.
+  In HAVING, exact input column bounds can prove that integer arithmetic on grouping keys fits
+  the probe's type. A narrowing cast or arithmetic that could overflow exits 4.
   Correlation comparisons between plain integer columns can use different widths when a common integer
   type holds both exactly. This applies to equality and inequality, including keyless membership.
   A scalar value or mark used only by the select list or sort runs after the enclosing `HAVING`.
