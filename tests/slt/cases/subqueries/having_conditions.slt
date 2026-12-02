@@ -2433,9 +2433,7 @@ SELECT CASE WHEN EXISTS (SELECT 1 FROM cities i WHERE i.ct_id = COUNT(DISTINCT o
 INTEGER
 1
 
-# DuckDB binds the aggregate locally when the subquery groups by its argument.
-# antb1 refuses the bare enclosing GROUP BY column before reaching the aggregate.
-pending SQ13
+# A grouped block can own an aggregate that reads its bare enclosing GROUP BY key.
 query I rowsort
 SELECT (SELECT COUNT(*) FROM cities i GROUP BY o.ct_id HAVING SUM(o.ct_id) > 0) FROM cities o
 ----
@@ -2447,7 +2445,6 @@ BIGINT
 6
 6
 
-pending SQ13
 query I rowsort
 SELECT (SELECT COUNT(*) FROM cities i GROUP BY o.ct_id ORDER BY MAX(o.ct_id) LIMIT 1) FROM cities o
 ----
@@ -2458,6 +2455,32 @@ BIGINT
 6
 6
 6
+
+# Duplicate and NULL outer bindings are joined back, and a missing inner group yields NULL.
+query III rowsort
+SELECT o.rd_row, o.rd_city,
+  (SELECT COUNT(*) FROM cities i GROUP BY o.rd_city HAVING COUNT(o.rd_city) = 6)
+FROM riders o WHERE o.rd_row < 5 OR (o.rd_row < 30 AND o.rd_city IS NULL)
+----
+INTEGER	SMALLINT	BIGINT
+0	1	6
+1	2	6
+13	NULL	NULL
+2	3	6
+3	1	6
+4	2	6
+
+query II nosort
+SELECT o.ct_id, (SELECT COUNT(*) FROM empty i GROUP BY o.ct_id LIMIT 1)
+FROM cities o ORDER BY o.ct_id
+----
+SMALLINT	BIGINT
+1	NULL
+2	NULL
+3	NULL
+4	NULL
+5	NULL
+6	NULL
 
 # A scalar inside the enclosing aggregate's argument sees the owner's input rows, before grouping.
 query I rowsort

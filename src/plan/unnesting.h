@@ -17,6 +17,9 @@
 
 namespace antb1::plan {
 
+// Rebind one subplan's free references to the columns of a binding domain.
+LogicalNodePtr RebindFreeColumns(const LogicalNodePtr& node, std::map<ColumnId, ColumnId> bindings);
+
 // A column's value when the static aggregation below it had no input row (ADR 0041's decision 19):
 // a Constant, whose std::monostate is NULL as branch_truth.h spells it, or std::nullopt where the
 // pass does not know it.

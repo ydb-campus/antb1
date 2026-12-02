@@ -3658,8 +3658,7 @@ SMALLINT
 2
 3
 
-# An ungrouped outer block and ownership of outer aggregates are later SQ13 work.
-pending SQ13
+# A global aggregate cannot expose an ungrouped input column to its select subquery.
 statement error
 SELECT COUNT(*) + (SELECT COUNT(*) FROM riders r WHERE r.rd_city = c.ct_id) AS n FROM cities c
 
