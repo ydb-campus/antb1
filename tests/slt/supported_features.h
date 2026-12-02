@@ -259,7 +259,7 @@ enum class Feature : std::uint8_t {
   kEnclosingGroupedAlias,     // SQ13: a subquery reads a grouping key alias
   kNestedGroupedScalar,       // SQ13: a scalar reads another grouped scalar stage
   kMixedWidthScalarDomain,    // SQ13: integer residuals keep each side's type in a keyless domain
-  kComputedScalarDomain,      // SQ13: safe side-local numeric operands in a keyless scalar domain
+  kComputedScalarDomain,  // SQ13: safe numeric operands on either side of a keyless scalar domain
   // Out-of-scope marker, the last Feature (new ones go above it): never in kSupportedFeatures and
   // never generated. The harness self-tests tag their "pending" canary query with it, so that path
   // stays tested.

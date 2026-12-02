@@ -946,6 +946,19 @@ TEST(UnnestingTest, KeylessScalarDomainAcceptsSafeComputedInequalities) {
   }
 }
 
+TEST(UnnestingTest, KeylessScalarDomainUsesBoundedEnclosingArithmetic) {
+  constexpr std::string_view kSql =
+      "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < {}) FROM t GROUP BY ROLLUP(t.i16)";
+  for (const std::string_view bound :
+       {"CAST(MAX(t.i16) AS INTEGER) * 800", "CAST(MIN(t.i16) AS INTEGER) - 800",
+        "CAST(MIN(t.i16) AS INTEGER) + MAX(t.i16)",
+        "COALESCE(CAST(MAX(t.i16) AS INTEGER), 0) * 800"}) {
+    const auto plan = UnnestedOf(std::format(kSql, bound));
+    EXPECT_TRUE(plan.text.contains("Join INNER")) << plan.text;
+    EXPECT_TRUE(plan.text.contains("IS NOT DISTINCT FROM")) << plan.text;
+  }
+}
+
 TEST(UnnestingTest, KeylessScalarDomainKeepsDivisionOnTheIntegerBinding) {
   constexpr std::string_view kSql =
       "SELECT (SELECT COUNT(*) FROM u WHERE SUM(t.i32) / {} > u.i16) FROM t GROUP BY t.i16";
@@ -968,6 +981,7 @@ TEST(UnnestingTest, KeylessScalarDomainRejectsCheckedOrMixedOperands) {
       {"SELECT (SELECT COUNT(*) FROM u WHERE u.i32 * 1000 < COUNT(t.i16)) FROM t GROUP BY t.i16",
        "SELECT (SELECT COUNT(*) FROM u WHERE u.i16 + t.i16 < t.i32) FROM t",
        "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < t.i32 % 2) FROM t",
+       "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < MAX(t.i32) * 800) FROM t GROUP BY t.i16",
        "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < t.i16 / 0) FROM t",
        "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < t.i16 / -1) FROM t",
        "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < t.i16 / -2) FROM t",

@@ -622,6 +622,7 @@ class ComputeSafety {
  public:
   enum class Use : std::uint8_t { kFilter, kSharedProducer, kScalarKey };
   Use use = Use::kFilter;
+  bool use_aggregate_extrema = false;
 
   bool Total(const Expr& expr, const LogicalNodePtr& input) {
     if (std::holds_alternative<ColumnExpr>(expr.node) ||
@@ -743,19 +744,35 @@ class ComputeSafety {
       }
       // Group outputs keep the input key's non-NULL bounds. Grouping sets can
       // also produce NULL, which does not widen the range of non-NULL operands.
-      const auto key_range = [&](const auto& group) -> const ColumnRange* {
-        const auto at = std::ranges::find(group.key_ids, id);
-        if (at == group.key_ids.end()) {
+      const auto aggregate_range = [&](const auto& group) -> const ColumnRange* {
+        if constexpr (requires { group.key_ids; }) {
+          const auto at = std::ranges::find(group.key_ids, id);
+          if (at != group.key_ids.end()) {
+            const auto index = Narrow<std::size_t>(at - group.key_ids.begin());
+            return RangeFor(group.input, group.keys.at(index).id);
+          }
+        }
+        if (!use_aggregate_extrema) {
           return nullptr;
         }
-        const auto index = Narrow<std::size_t>(at - group.key_ids.begin());
-        return RangeFor(group.input, group.keys.at(index).id);
+        const auto call = std::ranges::find(group.aggregates, id, &AggregateCall::id);
+        if (call == group.aggregates.end() ||
+            (call->kind != AggKind::kMin && call->kind != AggKind::kMax) || !call->arg) {
+          return nullptr;
+        }
+        // Every non-NULL extremum was an input value, including in a rollup.
+        return RangeFor(group.input, call->arg->id);
       };
       if (const auto* group = std::get_if<GroupAggregateNode>(node.get())) {
-        return key_range(*group);
+        return aggregate_range(*group);
       }
       if (const auto* group = std::get_if<GroupingSetsNode>(node.get())) {
-        return key_range(*group);
+        return aggregate_range(*group);
+      }
+      if (use_aggregate_extrema) {
+        if (const auto* aggregate = std::get_if<AggregateNode>(node.get())) {
+          return aggregate_range(*aggregate);
+        }
       }
     }
     if (const auto* join = std::get_if<JoinNode>(node.get());
@@ -2231,6 +2248,13 @@ bool SafeScalarOperand(const Expr& expr, const LogicalNodePtr& input, bool check
 
 bool CanPrecomputeScalarKey(const Expr& expr, const LogicalNodePtr& input) {
   return SafeScalarOperand(expr, input, false);
+}
+
+bool CanEvaluateScalarDomainArithmetic(const Expr& expr, const LogicalNodePtr& source) {
+  ComputeSafety safety;
+  safety.use = ComputeSafety::Use::kScalarKey;
+  safety.use_aggregate_extrema = true;
+  return IsInteger(expr.type) && safety.Arithmetic(expr, source);
 }
 
 namespace {
