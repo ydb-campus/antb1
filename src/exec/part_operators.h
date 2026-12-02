@@ -184,9 +184,8 @@ struct PartGroups {
 enum class LocalGroupLayout { kAdaptive, kSingle, kPartitioned, kCardinality };
 
 // Makes the PartGroups of one task, batch by batch. An ordinary task covers one part.
-// After its first kRouteDecisionRows rows (or batch), a part
-// whose groups are more than 1/4 of its rows stops aggregating on its own and routes its other rows
-// to the partitions, when its keys and calls allow it (MayRouteRows).
+// An ordinary task that does not reduce its first batch enough can route its remaining rows
+// to the partitions (MayRouteRows). Multi-part tasks aggregate all their rows locally.
 class PartGrouper {
  public:
   static arrow::Result<PartGrouper> Make(const std::vector<plan::BoundColumn>& keys,
@@ -196,6 +195,7 @@ class PartGrouper {
                                          const RoutedSums* routed_sums = nullptr);
   void SetRoutingKey(std::optional<std::size_t> key) { groups_->table->set_routing_key(key); }
   void KeepGroupingLocally() { decided_ = true; }
+  [[nodiscard]] std::uint32_t local_group_count() const { return groups_->table->num_groups(); }
   arrow::Status Add(const Batch& batch, ProfileNode* profile);
   // Adds a batch's rows (without a selection).
   arrow::Status Add(const arrow::RecordBatch& rows, ProfileNode* profile);
@@ -266,6 +266,7 @@ class PartGroupAggregateOperator final : public PartSink {
     // A split producer routes rows into two independent part tables. A reader sees the
     // same grouping order and the same per-part subtotals as in its standalone aggregation.
     std::shared_ptr<PartGroups> second;
+    std::uint32_t first_part_groups = 0;
   };
 
   using GroupTask = std::function<arrow::Result<PartTable>(int64_t begin, int64_t end,
@@ -296,23 +297,20 @@ class PartGroupAggregateOperator final : public PartSink {
   std::size_t next_table_ = 0;  // the partition being emitted
   std::size_t next_chunk_ = 0;  // and its next batch
   std::size_t built_ = 0;       // the partitions whose rows are built
-  int64_t parts_per_task_ = 1;
-  int64_t preferred_parts_per_task_ = 1;
-  bool sampling_groups_ = false;
+  int64_t sample_parts_ = 0;
+  int64_t group_parts_per_task_ = 1;
+  std::atomic<bool>* multi_part_grouping_used_ = nullptr;
   GroupTask group_task_;
   std::size_t threads_ = 1;
   bool opened_ = false;
   bool merged_ = false;
 
-  [[nodiscard]] int64_t PartsPerGroupTask(const ExecContext& ctx) const;
-  arrow::Status OpenParts(ExecContext& ctx, int64_t preferred_parts_per_task);
   // Runs every part and merges it into tables_, each partition in its own lane (PartitionLanes).
-  arrow::Status Merge(bool& retry_bundle);
+  arrow::Status Merge();
   // Builds the rows of the next partitions (from built_ on) in parallel.
   arrow::Status BuildRows();
   int64_t window_ = 1;
   std::unique_ptr<PartScheduler<PartTable>> scheduler_;
-  std::optional<ExecContext> unbundled_retry_;
 };
 
 // ROLLUP, CUBE and GROUPING SETS over a part pipeline (plan::GroupingSetsNode;
