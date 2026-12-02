@@ -1191,7 +1191,7 @@ bool WorthSharingResult(const SharedSubPlan& group, int& remaining, bool* requir
   // Sharing N copies of an aggregate avoids N - 1 executions. Keep the window cutoff unchanged
   // because its materialization can retain additional ordering state.
   const int64_t avoided = size->window ? 1 : std::ssize(group.members) - 1;
-  const int64_t min_rows = 1 + (kMinSharedRows - 1) / avoided;
+  const int64_t min_rows = 1 + ((kMinSharedRows - 1) / avoided);
   return InputRows(*widest).value_or(0) >= min_rows &&
          FitsSharedResult(*size, std::ssize(group.columns[group.widest]), remaining,
                           size->window ? nullptr : require_unique_build);

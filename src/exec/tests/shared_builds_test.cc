@@ -2480,16 +2480,23 @@ TEST_F(SharedBuildsTest, SharesASelectiveJoinAcrossOrderedAggregateBranches) {
   EXPECT_EQ(MetricSum(ordinary, "shared_rows"), 0);
 }
 
-TEST_F(SharedBuildsTest, SharesAJoinBuildThatReadsAnAlreadySharedAggregate) {
-  constexpr std::string_view kQueryBody =
-      "WITH totals AS (SELECT k, COUNT(*) AS hits FROM t GROUP BY k), "
+std::string NestedSharedJoinQuery(std::string_view totals = "COUNT(*)",
+                                  std::string_view sizes = "COUNT(*)",
+                                  std::string_view membership = "k IN (SELECT k FROM enabled)",
+                                  std::string_view tail = "ORDER BY e.label, e.hits LIMIT 8",
+                                  std::string_view join_keys = "totals.k = d.k") {
+  return std::format(
+      "WITH totals AS (SELECT k, {} AS hits FROM t GROUP BY k), "
       "enabled AS (SELECT totals.k, totals.hits, d.label FROM totals "
-      "JOIN d ON totals.k = d.k WHERE d.active = 1), "
-      "sizes AS (SELECT k, COUNT(*) AS n FROM totals "
-      "WHERE k IN (SELECT k FROM enabled) GROUP BY k) "
+      "JOIN d ON {} WHERE d.active = 1), "
+      "sizes AS (SELECT k, {} AS n FROM totals WHERE {} GROUP BY k) "
       "SELECT e.label, e.hits FROM enabled e JOIN sizes s ON e.k = s.k "
-      "WHERE e.hits >= s.n";
-  const auto query = std::format("{} ORDER BY e.label, e.hits LIMIT 8", kQueryBody);
+      "WHERE e.hits >= s.n {}",
+      totals, join_keys, sizes, membership, tail);
+}
+
+TEST_F(SharedBuildsTest, SharesAJoinBuildThatReadsAnAlreadySharedAggregate) {
+  const auto query = NestedSharedJoinQuery();
   auto fact = KeyedTable();
   fact->set_claimed_rows(12'000'000);
   const auto optimized = JoinedReaders(query, fact);
@@ -2502,7 +2509,9 @@ TEST_F(SharedBuildsTest, SharesAJoinBuildThatReadsAnAlreadySharedAggregate) {
   EXPECT_EQ(groups[1].members.size(), 2U);
 
   const auto partial_order =
-      JoinedReaders(std::format("{} ORDER BY e.label LIMIT 8", kQueryBody), fact);
+      JoinedReaders(NestedSharedJoinQuery("COUNT(*)", "COUNT(*)", "k IN (SELECT k FROM enabled)",
+                                          "ORDER BY e.label LIMIT 8"),
+                    fact);
   ASSERT_TRUE(partial_order.ok()) << partial_order.status();
   EXPECT_EQ(plan::MaterializableSubPlans(*partial_order).size(), 1U);
 
@@ -2520,6 +2529,200 @@ TEST_F(SharedBuildsTest, SharesAJoinBuildThatReadsAnAlreadySharedAggregate) {
   EXPECT_EQ(MetricSum(shared, "shared_rows"), 8);
   EXPECT_EQ(MetricSum(shared, "shared_fallbacks"), 0);
   EXPECT_EQ(fact->scanned_parts(), (std::vector<int64_t>{0, 1, 2}));
+}
+
+TEST_F(SharedBuildsTest, ParallelNestedReuseRequiresExactMerges) {
+  auto fact = KeyedTable();
+  fact->set_claimed_rows(12'000'000);
+  for (const std::string_view aggregate :
+       {"AVG(hits)", "AVG(hits) + SUM(hits)", "STDDEV_POP(hits)", "COUNT(DISTINCT hits)"}) {
+    SCOPED_TRACE(aggregate);
+    auto plan =
+        JoinedReaders(NestedSharedJoinQuery("SUM(CAST(v AS DECIMAL(12, 0)))", aggregate), fact);
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    const auto groups = plan::MaterializableSubPlans(*plan);
+    ASSERT_EQ(groups.size(), 2U) << plan::Explain(*plan);
+    ASSERT_TRUE(groups[1].joined_input);
+    const bool exact = aggregate.starts_with("AVG");
+    EXPECT_EQ(groups[0].parallel_decimal_columns.has_value(), exact);
+    if (const auto& columns = groups[0].parallel_decimal_columns; columns) {
+      EXPECT_EQ(columns->size(), 1U);
+    }
+  }
+  const auto huge = JoinedReaders(NestedSharedJoinQuery("SUM(v)", "AVG(hits)"), fact);
+  ASSERT_TRUE(huge.ok()) << huge.status();
+  const auto groups = plan::MaterializableSubPlans(*huge);
+  ASSERT_EQ(groups.size(), 2U) << plan::Explain(*huge);
+  EXPECT_FALSE(groups[0].parallel_decimal_columns);
+
+  auto floating_key = NestedSharedJoinQuery("AVG(v)");
+  constexpr std::string_view kGroup = "GROUP BY k) SELECT e.label";
+  floating_key.replace(floating_key.find(kGroup), kGroup.size(),
+                       "GROUP BY k, hits) SELECT e.label");
+  const auto floating = JoinedReaders(floating_key, fact);
+  ASSERT_TRUE(floating.ok()) << floating.status();
+  const auto floating_groups = plan::MaterializableSubPlans(*floating);
+  ASSERT_EQ(floating_groups.size(), 2U) << plan::Explain(*floating);
+  EXPECT_FALSE(floating_groups.front().parallel_decimal_columns);
+}
+
+TEST_F(SharedBuildsTest, NestedReuseRequiresATopNAndMatchingMembershipInput) {
+  auto fact = KeyedTable();
+  fact->set_claimed_rows(12'000'000);
+  for (const std::string_view tail :
+       {"", "LIMIT 8", "ORDER BY e.label, e.hits", "ORDER BY e.label, e.hits LIMIT 0",
+        "ORDER BY e.label, e.hits OFFSET 1"}) {
+    SCOPED_TRACE(tail);
+    const auto plan = JoinedReaders(
+        NestedSharedJoinQuery("COUNT(*)", "COUNT(*)", "k IN (SELECT k FROM enabled)", tail), fact);
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    EXPECT_TRUE(std::ranges::none_of(plan::MaterializableSubPlans(*plan),
+                                     &plan::SharedSubPlan::joined_input));
+  }
+  for (const std::string_view membership :
+       {"k NOT IN (SELECT k FROM enabled)", "k IN (SELECT k FROM totals)",
+        "EXISTS (SELECT 1 FROM enabled e WHERE e.k = totals.k AND e.hits > totals.hits)",
+        "k IN (SELECT totals.k FROM totals JOIN d ON totals.k = d.k WHERE d.active = 0)"}) {
+    SCOPED_TRACE(membership);
+    const auto plan =
+        JoinedReaders(NestedSharedJoinQuery("COUNT(*)", "COUNT(*)", membership), fact);
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    const auto groups = plan::MaterializableSubPlans(*plan);
+    EXPECT_TRUE(std::ranges::none_of(groups, &plan::SharedSubPlan::joined_input))
+        << plan::Explain(*plan);
+  }
+
+  auto different_probe = NestedSharedJoinQuery();
+  constexpr std::string_view kProbe = "FROM totals WHERE";
+  different_probe.replace(different_probe.find(kProbe), kProbe.size(),
+                          "FROM (SELECT k, COUNT(v) AS hits FROM t GROUP BY k) other WHERE");
+  const auto different = JoinedReaders(different_probe, fact);
+  ASSERT_TRUE(different.ok()) << different.status();
+  const auto groups = plan::MaterializableSubPlans(*different);
+  ASSERT_EQ(groups.size(), 1U) << plan::Explain(*different);
+  EXPECT_EQ(groups.front().members.size(), 2U);
+  EXPECT_FALSE(groups.front().joined_input);
+
+  const auto large_limit =
+      NestedSharedJoinQuery("COUNT(*)", "COUNT(*)", "k IN (SELECT k FROM enabled)",
+                            "ORDER BY e.label, e.hits LIMIT 1000000000");
+  const auto bounded = JoinedReaders(large_limit, fact);
+  ASSERT_TRUE(bounded.ok()) << bounded.status();
+  EXPECT_TRUE(std::ranges::any_of(plan::MaterializableSubPlans(*bounded),
+                                  &plan::SharedSubPlan::joined_input));
+  fact->set_stats(false);
+  const auto unbounded = JoinedReaders(large_limit, fact);
+  ASSERT_TRUE(unbounded.ok()) << unbounded.status();
+  EXPECT_TRUE(std::ranges::none_of(plan::MaterializableSubPlans(*unbounded),
+                                   &plan::SharedSubPlan::joined_input));
+
+  const auto residual =
+      JoinedReaders(NestedSharedJoinQuery("COUNT(*)", "COUNT(*)", "k IN (SELECT k FROM enabled)",
+                                          "ORDER BY e.label, e.hits LIMIT 8",
+                                          "totals.k = d.k AND totals.hits >= d.active"),
+                    fact);
+  ASSERT_TRUE(residual.ok()) << residual.status();
+  EXPECT_TRUE(std::ranges::none_of(plan::MaterializableSubPlans(*residual),
+                                   &plan::SharedSubPlan::joined_input));
+}
+
+TEST_F(SharedBuildsTest, NestedReuseLooksThroughTheFilterAboveTheOrderedInnerJoin) {
+  auto fact = KeyedTable();
+  fact->set_claimed_rows(12'000'000);
+  const auto seed = JoinedReaders(NestedSharedJoinQuery(), fact);
+  ASSERT_TRUE(seed.ok()) << seed.status();
+  const auto& output = std::get<plan::ProjectNode>(*seed->root);
+  const auto& limit = std::get<plan::LimitNode>(*output.input);
+  const auto& sort = std::get<plan::SortNode>(*limit.input);
+  const auto& join = std::get<plan::JoinNode>(*sort.input);
+  const auto replace = [&](plan::LogicalNodePtr order_input) {
+    return plan::LogicalPlan{
+        .root = plan::WithInputs(
+            *seed->root,
+            {plan::WithInputs(*output.input,
+                              {plan::WithInputs(*limit.input, {std::move(order_input)})})}),
+        .output = seed->output};
+  };
+  const auto filtered = replace(std::make_shared<const plan::LogicalNode>(
+      plan::FilterNode{.input = sort.input, .predicates = {}}));
+  EXPECT_EQ(plan::FullyOrderedJoin(filtered), nullptr);
+  EXPECT_NE(plan::FullyOrderedJoin(filtered, /*allow_filters=*/true), nullptr);
+  EXPECT_TRUE(std::ranges::any_of(plan::MaterializableSubPlans(filtered),
+                                  &plan::SharedSubPlan::joined_input));
+
+  auto left = join;
+  left.kind = plan::JoinKind::kLeft;
+  const auto outer = replace(std::make_shared<const plan::LogicalNode>(std::move(left)));
+  EXPECT_TRUE(std::ranges::none_of(plan::MaterializableSubPlans(outer),
+                                   &plan::SharedSubPlan::joined_input));
+
+  auto swapped = join;
+  swapped.build = plan::BuildSide::kRight;
+  const auto right = replace(std::make_shared<const plan::LogicalNode>(std::move(swapped)));
+  EXPECT_TRUE(std::ranges::none_of(plan::MaterializableSubPlans(right),
+                                   &plan::SharedSubPlan::joined_input));
+
+  auto reversed = join;
+  std::swap(reversed.left, reversed.right);
+  for (auto& key : reversed.keys) {
+    std::swap(key.left, key.right);
+  }
+  reversed.build = plan::BuildSide::kRight;
+  const auto flipped = plan::ResolvePositions(
+      replace(std::make_shared<const plan::LogicalNode>(std::move(reversed))));
+  EXPECT_TRUE(std::ranges::any_of(plan::MaterializableSubPlans(flipped),
+                                  &plan::SharedSubPlan::joined_input));
+
+  auto cross = join;
+  cross.keys.clear();
+  const auto keyless = replace(std::make_shared<const plan::LogicalNode>(std::move(cross)));
+  EXPECT_TRUE(std::ranges::none_of(plan::MaterializableSubPlans(keyless),
+                                   &plan::SharedSubPlan::joined_input));
+
+  const auto change_build = [](const auto& self, const plan::LogicalNodePtr& node,
+                               bool verify) -> plan::LogicalNodePtr {
+    if (const auto* project = std::get_if<plan::ProjectNode>(node.get())) {
+      return plan::WithInputs(*node, {self(self, project->input, verify)});
+    }
+    auto nested = std::get<plan::JoinNode>(*node);
+    if (verify) {
+      nested.verify_dimension_business_field = 0;
+    } else {
+      nested.build =
+          nested.build == plan::BuildSide::kLeft ? plan::BuildSide::kRight : plan::BuildSide::kLeft;
+    }
+    return std::make_shared<const plan::LogicalNode>(std::move(nested));
+  };
+  for (const bool verify : {false, true}) {
+    SCOPED_TRACE(verify);
+    auto changed = join;
+    changed.left = change_build(change_build, join.left, verify);
+    const auto plan = replace(std::make_shared<const plan::LogicalNode>(std::move(changed)));
+    EXPECT_TRUE(std::ranges::none_of(plan::MaterializableSubPlans(plan),
+                                     &plan::SharedSubPlan::joined_input));
+  }
+
+  const auto& summary = std::get<plan::ProjectNode>(*join.right);
+  const auto& grouped = std::get<plan::GroupAggregateNode>(*summary.input);
+  const auto& membership = std::get<plan::JoinNode>(*grouped.input);
+  const auto replace_membership = [&](plan::JoinNode replacement) {
+    auto changed = join;
+    changed.right = plan::WithInputs(
+        *join.right,
+        {plan::WithInputs(*summary.input,
+                          {std::make_shared<const plan::LogicalNode>(std::move(replacement))})});
+    return replace(std::make_shared<const plan::LogicalNode>(std::move(changed)));
+  };
+  auto left_membership = membership;
+  left_membership.build = plan::BuildSide::kLeft;
+  EXPECT_TRUE(std::ranges::none_of(
+      plan::MaterializableSubPlans(replace_membership(std::move(left_membership))),
+      &plan::SharedSubPlan::joined_input));
+  auto verified_membership = membership;
+  verified_membership.right = change_build(change_build, membership.right, true);
+  EXPECT_TRUE(std::ranges::none_of(
+      plan::MaterializableSubPlans(replace_membership(std::move(verified_membership))),
+      &plan::SharedSubPlan::joined_input));
 }
 
 TEST_F(SharedBuildsTest, SizesSharedGroupsUsingTheRangeOfAUniqueJoinBuild) {
