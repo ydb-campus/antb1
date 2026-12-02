@@ -5086,6 +5086,22 @@ TEST_F(HashJoinPlanTest, AdditionalPruningKeepsAnEarlierJoinResidualError) {
   EXPECT_EQ(probe->scanned_parts(), (std::vector<int64_t>{0, 1}));
 }
 
+TEST_F(HashJoinPlanTest, HigherRowFilterKeepsAnEarlierJoinResidualError) {
+  const auto probe = MixedTable("p", 3, 80, [](int64_t i) { return i == 1 ? 2 : 0; });
+  const auto first = MixedTable("b", 1, 3, [](int64_t i) { return i; });
+  const auto upper = MixedTable("c", 1, 2, [](int64_t i) { return i * 80; });
+  const auto residual = Condition(
+      plan::CompareOp::kGe, 0,
+      Times(ColumnAt(0, LogicalType::kBigInt), ConstantOf(std::numeric_limits<int64_t>::max())));
+  const auto inner = JoinOf(plan::JoinKind::kInner, ScanOf(probe, "p"), ScanOf(first, "b"),
+                            {MixedColumn("p", 0)}, {MixedColumn("b", 0)}, {residual});
+  const auto outer =
+      JoinOf(inner, ScanOf(upper, "c"), {MixedColumn("p", 2)}, {MixedColumn("c", 0)});
+  const auto result = RunPlan(PlanOf(outer, 9), ContextOf(nullptr));
+  EXPECT_TRUE(result.status().IsExecutionError()) << result.status();
+  EXPECT_EQ(probe->filtered_scans(), 0);
+}
+
 TEST_F(HashJoinPlanTest, AdditionalPruningKeepsScalarCardinalityErrors) {
   const auto probe = MixedTable("p", 2, 1, [](int64_t i) { return i; });
   const auto first = MixedTable("b", 1, 3, [](int64_t i) { return std::min<int64_t>(i, 1); });

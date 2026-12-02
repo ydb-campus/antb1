@@ -2870,8 +2870,10 @@ OperatorResult BuildUnconditionalPlan(const plan::LogicalPlan& plan, ProfileNode
                              : std::nullopt;
     const auto& group = compact ? *compact : original_group;
     auto node = consumer_filters->Producer(group);
-    if (group.joined_input && !replacements.empty()) {
-      node = Substituted(node, replacements);
+    if (group.joined_input) {
+      // The selected occurrence carries pruning metadata for only its original reader. A
+      // materialized reader can ask for any of the producer's output slots.
+      node = plan::PruneForMaterialization(Substituted(node, replacements));
     }
     node = PreparePhysicalJoins(node);
     if (!compact && group.require_unique_join_build && !group.widens_join_build &&

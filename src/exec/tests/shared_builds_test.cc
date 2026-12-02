@@ -2531,6 +2531,69 @@ TEST_F(SharedBuildsTest, SharesAJoinBuildThatReadsAnAlreadySharedAggregate) {
   EXPECT_EQ(fact->scanned_parts(), (std::vector<int64_t>{0, 1, 2}));
 }
 
+TEST_F(SharedBuildsTest, NestedShareKeepsTheMembershipReadersFilterColumn) {
+  constexpr std::string_view kQuery =
+      "WITH totals AS (SELECT k, COUNT(*) AS hits FROM t GROUP BY k), "
+      "enabled AS (SELECT totals.k, totals.hits, d.label FROM totals "
+      "JOIN d ON totals.k = d.k WHERE d.active >= 1), "
+      "sizes AS (SELECT k, COUNT(*) AS n FROM totals WHERE k IN ("
+      "SELECT d.active FROM totals JOIN d ON totals.k = d.k WHERE d.active >= 1) GROUP BY k) "
+      "SELECT e.label, e.hits FROM enabled e JOIN sizes s ON e.k = s.k "
+      "WHERE e.hits >= s.n ORDER BY e.label, e.hits LIMIT 8";
+  auto fact = KeyedTable();
+  fact->set_claimed_rows(12'000'000);
+  const auto plan = JoinedReaders(kQuery, fact, {.key = 1});
+  const auto independent = JoinedReaders(kQuery, KeyedTable(), {.key = 1});
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  ASSERT_TRUE(independent.ok()) << independent.status();
+  MemoryBudget budget(std::nullopt);
+  ProfileNode shared;
+  ProfileNode ordinary;
+  const auto expected = RunPeriods(*independent, ordinary, budget);
+  const auto actual = RunPeriods(*plan, shared, budget);
+  ASSERT_TRUE(expected.ok()) << expected.status();
+  ASSERT_TRUE(actual.ok()) << actual.status();
+  ASSERT_EQ((*expected)->num_rows(), 1);
+  EXPECT_TRUE((*expected)->Equals(**actual));
+  EXPECT_EQ(shared.name(), "SharedJoinedInput");
+  EXPECT_EQ(MetricSum(shared, "shared_fallbacks"), 0);
+}
+
+TEST_F(SharedBuildsTest, NestedShareRetriesWhenTheParallelDecimalBoundFails) {
+  const auto schema = arrow::schema(
+      {arrow::field("k", arrow::int64()), arrow::field("v", arrow::decimal64(18, 0))});
+  const auto make_fact = [&] {
+    std::vector<std::optional<int64_t>> keys;
+    for (int64_t row = 0; row < 140; ++row) {
+      keys.emplace_back(row % 7);
+    }
+    const std::vector<std::optional<std::string>> values(keys.size(), "900000000000000000");
+    const auto batch = arrow::RecordBatch::Make(
+        schema, 140, {testing::Int64s(keys), testing::Decimals(18, 0, values)});
+    return std::make_shared<MemoryTable>(schema, arrow::RecordBatchVector{batch}, /*split=*/true);
+  };
+  const auto query = NestedSharedJoinQuery("SUM(v)", "AVG(hits)");
+  const auto fact = make_fact();
+  fact->set_claimed_rows(12'000'000);
+  const auto plan = JoinedReaders(query, fact);
+  const auto independent = JoinedReaders(query, make_fact());
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  ASSERT_TRUE(independent.ok()) << independent.status();
+  const auto groups = plan::MaterializableSubPlans(*plan);
+  ASSERT_EQ(groups.size(), 2U) << plan::Explain(*plan);
+  EXPECT_TRUE(groups.front().parallel_decimal_columns);
+  MemoryBudget budget(std::nullopt);
+  ProfileNode shared;
+  ProfileNode ordinary;
+  const auto expected = RunPeriods(*independent, ordinary, budget);
+  const auto actual = RunPeriods(*plan, shared, budget);
+  ASSERT_TRUE(expected.ok()) << expected.status();
+  ASSERT_TRUE(actual.ok()) << actual.status();
+  EXPECT_EQ((*expected)->num_rows(), 1);
+  EXPECT_TRUE((*expected)->Equals(**actual));
+  EXPECT_EQ(MetricSum(shared, "shared_fallbacks"), 1);
+}
+
 TEST_F(SharedBuildsTest, ParallelNestedReuseRequiresExactMerges) {
   auto fact = KeyedTable();
   fact->set_claimed_rows(12'000'000);
@@ -2546,7 +2609,7 @@ TEST_F(SharedBuildsTest, ParallelNestedReuseRequiresExactMerges) {
     const bool exact = aggregate.starts_with("AVG");
     EXPECT_EQ(groups[0].parallel_decimal_columns.has_value(), exact);
     if (const auto& columns = groups[0].parallel_decimal_columns; columns) {
-      EXPECT_EQ(columns->size(), 1U);
+      EXPECT_EQ(*columns, (std::vector<int>{1})) << "the total follows the grouping key";
     }
   }
   const auto huge = JoinedReaders(NestedSharedJoinQuery("SUM(v)", "AVG(hits)"), fact);
@@ -3257,6 +3320,33 @@ TEST_F(SharedBuildsTest, ParallelSharedReadersCoverTheSnapshotInBatchOrder) {
     EXPECT_EQ(*end, nullptr);
   }
   EXPECT_FALSE(table.ScanPart(table.num_parts(), {0}, 1).ok());
+
+  table.Reset(nullptr);
+  for (int64_t batch = 0; batch < 19; ++batch) {
+    append(std::to_string(batch), true);
+  }
+  table.Finish();
+  const auto uneven = table.Scan({0}, 1);
+  ASSERT_TRUE(uneven.ok()) << uneven.status();
+  for (int64_t part = 0; part < table.num_parts(); ++part) {
+    const auto reader = table.ScanPart(part, {0}, 1);
+    ASSERT_TRUE(reader.ok()) << reader.status();
+    for (int64_t count = 0; count < (part < 3 ? 2 : 1); ++count) {
+      const auto batch = (*reader)->Next();
+      const auto expected = (*uneven)->Next();
+      ASSERT_TRUE(batch.ok()) << batch.status();
+      ASSERT_TRUE(expected.ok()) << expected.status();
+      ASSERT_NE(*batch, nullptr);
+      ASSERT_NE(*expected, nullptr);
+      EXPECT_TRUE((*batch)->Equals(**expected));
+    }
+    const auto end = (*reader)->Next();
+    ASSERT_TRUE(end.ok()) << end.status();
+    EXPECT_EQ(*end, nullptr);
+  }
+  const auto end = (*uneven)->Next();
+  ASSERT_TRUE(end.ok()) << end.status();
+  EXPECT_EQ(*end, nullptr);
 }
 
 TEST_F(SharedBuildsTest, LimitStopsBeforeALaterBatchWithAFailingCast) {

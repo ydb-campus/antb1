@@ -1474,9 +1474,12 @@ bool FitsSharedJoin(const SharedSubPlan& group, std::span<const LogicalNodePtr> 
 std::optional<std::vector<int>> ParallelAggregateColumns(const GroupAggregateNode& aggregate,
                                                          const SharedSubPlan& dependency,
                                                          std::size_t reader) {
-  if (dependency.members.size() != 3 || std::ranges::any_of(aggregate.keys, [](const auto& key) {
-        return key.type == LogicalType::kDouble;
-      })) {
+  // Two occurrences feed the shared join's builds. The third feeds the semi join's probe,
+  // whose only consumer is the aggregate checked here. Extra readers may be order-sensitive.
+  constexpr std::size_t kCheckedReaders = 3;
+  if (dependency.members.size() != kCheckedReaders ||
+      std::ranges::any_of(aggregate.keys,
+                          [](const auto& key) { return key.type == LogicalType::kDouble; })) {
     return std::nullopt;
   }
   const auto ids = OutputIds(*dependency.members[reader]);
@@ -1527,8 +1530,8 @@ std::optional<SharedSubPlan> SharedTopNBuild(const LogicalPlan& plan, const Orig
   }
   const auto* aggregate = std::get_if<GroupAggregateNode>(input);
   const auto* semi = aggregate == nullptr ? nullptr : std::get_if<JoinNode>(aggregate->input.get());
-  // Only the membership build is replaced. The aggregate still reads the same probe partitions
-  // in the same order, including for checked sums and averages.
+  // Both join builds can read the same result. The semi join preserves the probe rows'
+  // multiplicity, so its aggregate can also read more parts when its states merge exactly.
   if (semi == nullptr || semi->kind != JoinKind::kSemi || semi->build != BuildSide::kRight ||
       semi->keys.empty() || !semi->residual.empty()) {
     return std::nullopt;
