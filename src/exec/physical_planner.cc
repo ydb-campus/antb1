@@ -1373,7 +1373,11 @@ arrow::Result<std::optional<TableScanOperator::KeyScan>> KeyScanOf(
     } else if (!choose_rows && !row_filter && !narrow_filter && CanFilterRows(scan, *key, part)) {
       narrow_filter = TableScanOperator::KeyScan{.filter = filter, .column = key->column};
     }
-    if (i == 0 && !row_filter && CanFilterDenseRange(scan, *key, part)) {
+    // Retain the innermost interval path. A later interval can fill the unused row-filter slot
+    // after an earlier build claimed the original pruning choice. If no earlier build claimed
+    // that choice, the later join still uses the original row-filter rules.
+    if ((i == 0 || !choose_rows) && !row_filter && !range_filter &&
+        CanFilterDenseRange(scan, *key, part)) {
       range_filter = TableScanOperator::KeyScan{
           .filter = filter, .column = key->column, .use_dense_range = true};
     }

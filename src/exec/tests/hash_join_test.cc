@@ -5037,33 +5037,72 @@ TEST_F(HashJoinPlanTest, TwoJoinsPruneDifferentPartsWithAtMostOneRowFilter) {
 }
 
 TEST_F(HashJoinPlanTest, NarrowDirectBuildFiltersWidePartsThroughAnEarlierJoin) {
-  constexpr int64_t kRowsPerPart = 80;
+  // The four-key lookup can use an interval at 4x its span. At 8x the existing
+  // general-purpose filter can also run. A 24-key part exercises only the interval.
+  for (const int64_t rows_per_part : {24, 80}) {
+    SCOPED_TRACE(rows_per_part);
+    const auto first = MixedTable("b", 1, rows_per_part, [](int64_t i) { return i; });
+    const auto upper = MixedTable("c", 1, 4, [](int64_t i) { return i + 10; });
+    const auto fact = [rows_per_part] {
+      const auto part_size = rows_per_part + 1;
+      return MixedTable("p", 6, part_size,
+                        [rows_per_part, part_size](int64_t i) -> std::optional<int64_t> {
+                          const auto key = i % part_size;
+                          return key == rows_per_part ? std::nullopt : std::optional(key);
+                        });
+    };
+    const auto plan = [&](const std::shared_ptr<MemoryTable>& probe) {
+      const auto key = MixedColumn("p", 0);
+      const auto inner =
+          JoinOf(ScanOf(probe, "p"), ScanOf(first, "b"), {key}, {MixedColumn("b", 0)});
+      return PlanOf(JoinOf(inner, ScanOf(upper, "c"), {key}, {MixedColumn("c", 0)}), 9);
+    };
+
+    const auto probe = fact();
+    ProfileNode profile;
+    const auto got = RunPlan(plan(probe), ContextOf(nullptr), &profile);
+    ASSERT_TRUE(got.ok()) << got.status();
+    EXPECT_EQ(DirectBuildsIn(profile), 2);
+    EXPECT_EQ(KeyFiltersIn(profile), 1);
+    EXPECT_EQ(probe->filtered_scans(), 6);
+
+    const auto control = fact();
+    control->set_stats(false);
+    const auto expected = RunPlan(plan(control), ContextOf(nullptr));
+    ASSERT_TRUE(expected.ok()) << expected.status();
+    EXPECT_EQ(control->filtered_scans(), 0);
+    EXPECT_EQ((*got)->num_rows(), 24);
+    EXPECT_EQ(RowsOf(**got), RowsOf(**expected));
+  }
+}
+
+TEST_F(HashJoinPlanTest, DenseRangeFromAHigherJoinKeepsEarlierJoinErrorsInTheSamePart) {
+  constexpr int64_t kRowsPerPart = 24;
   const auto first = MixedTable("b", 1, kRowsPerPart, [](int64_t i) { return i; });
-  const auto upper = MixedTable("c", 1, 4, [](int64_t i) { return i + 10; });
-  const auto fact = [] {
-    return MixedTable("p", 6, kRowsPerPart, [](int64_t i) { return i % kRowsPerPart; });
-  };
-  const auto plan = [&](const std::shared_ptr<MemoryTable>& probe) {
-    const auto key = MixedColumn("p", 0);
+  const auto upper = MixedTable("d", 1, 4, [](int64_t i) { return i; });
+  const auto key = MixedColumn("p", 0);
+  for (const bool single : {false, true}) {
+    SCOPED_TRACE(single);
+    const auto probe = MixedTable("p", 6, kRowsPerPart, [](int64_t i) { return i % kRowsPerPart; });
+    const auto guarded = MixedTable("c", 1, kRowsPerPart + (single ? 1 : 0),
+                                    [](int64_t i) { return std::min(i, kRowsPerPart - 1); });
     const auto inner = JoinOf(ScanOf(probe, "p"), ScanOf(first, "b"), {key}, {MixedColumn("b", 0)});
-    return PlanOf(JoinOf(inner, ScanOf(upper, "c"), {key}, {MixedColumn("c", 0)}), 9);
-  };
-
-  const auto probe = fact();
-  ProfileNode profile;
-  const auto got = RunPlan(plan(probe), ContextOf(nullptr), &profile);
-  ASSERT_TRUE(got.ok()) << got.status();
-  EXPECT_EQ(DirectBuildsIn(profile), 2);
-  EXPECT_EQ(KeyFiltersIn(profile), 1);
-  EXPECT_EQ(probe->filtered_scans(), 6);
-
-  const auto control = fact();
-  control->set_stats(false);
-  const auto expected = RunPlan(plan(control), ContextOf(nullptr));
-  ASSERT_TRUE(expected.ok()) << expected.status();
-  EXPECT_EQ(control->filtered_scans(), 0);
-  EXPECT_EQ((*got)->num_rows(), 24);
-  EXPECT_EQ(RowsOf(**got), RowsOf(**expected));
+    // The later interval would retain keys 0 through 3. On the other keys in the same part,
+    // the residual overflows, or the scalar join finds a duplicate for key 23.
+    const auto residual = Condition(plan::CompareOp::kGe, 0,
+                                    Times(ColumnAt(0, LogicalType::kBigInt),
+                                          ConstantOf(std::numeric_limits<int64_t>::max() / 3)));
+    const auto middle = JoinOf(single ? plan::JoinKind::kSingle : plan::JoinKind::kInner, inner,
+                               ScanOf(guarded, "c"), {key}, {MixedColumn("c", 0)},
+                               single ? std::vector<plan::ExprPtr>{} : std::vector{residual});
+    const auto outer = JoinOf(middle, ScanOf(upper, "d"), {key}, {MixedColumn("d", 0)});
+    const auto result = RunPlan(PlanOf(outer, 12), ContextOf(nullptr));
+    EXPECT_TRUE(result.status().IsExecutionError()) << result.status();
+    if (single) {
+      EXPECT_TRUE(result.status().message().contains("More than one row returned by a subquery"));
+    }
+    EXPECT_EQ(probe->filtered_scans(), 0);
+  }
 }
 
 TEST_F(HashJoinPlanTest, AdditionalPruningKeepsAnEarlierJoinResidualError) {
