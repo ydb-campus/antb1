@@ -5019,11 +5019,12 @@ TEST_F(HashJoinPlanTest, TwoJoinsPruneDifferentPartsWithAtMostOneRowFilter) {
     auto got = RunPlan(plan(probe), ContextOf(nullptr), &profile);
     ASSERT_TRUE(got.ok()) << got.status().ToString();
     EXPECT_EQ(probe->scanned_parts(), (std::vector<int64_t>{0}));
-    // A dense first build declines per-row filtering. A sparse first build uses it on part 0.
+    // A dense first build leaves the row-filter slot to the higher join. With either layout
+    // only one filter is attached to the part that survives both builds' pruning.
     const bool direct = stride == 1;
     EXPECT_EQ(DirectBuildsIn(profile), direct ? 1 : 0);
-    EXPECT_EQ(KeyFiltersIn(profile), direct ? 0 : 1);
-    EXPECT_EQ(probe->filtered_scans(), direct ? 0 : 1);
+    EXPECT_EQ(KeyFiltersIn(profile), 1);
+    EXPECT_EQ(probe->filtered_scans(), 1);
 
     const auto control = fact();
     control->set_stats(false);

@@ -1328,9 +1328,9 @@ bool PartHasNoKey(const plan::ScanNode& scan, const ProbeKey& key, int64_t part)
   return !key.build->key_filter()->MayHoldAKeyIn(*stats->min, *stats->max);
 }
 
-// Any eligible build can rule out a part (D2). For parts that survive, D1 still prefers the
-// innermost join: if it published a filter, it alone gets the row-filter slot, subject to the
-// cost gate. Otherwise take the first higher join that passes the gate.
+// Any eligible build can rule out a part (D2). Prefer the innermost join for row filtering (D1).
+// When it only prunes parts, a higher join may fill the unused slot if filtering can safely skip
+// the intervening probe work.
 arrow::Result<std::optional<TableScanOperator::KeyScan>> KeyScanOf(
     const plan::ScanNode& scan, const PipelineBuilds* builds, const std::optional<LateScan>& late,
     int64_t part) {
@@ -1355,8 +1355,10 @@ arrow::Result<std::optional<TableScanOperator::KeyScan>> KeyScanOf(
     }
     // The innermost build can supply only part pruning. A remapped filter can still be worth
     // applying row by row before the intervening joins.
-    const bool remapped_choice = key->remapped_key && !row_filter && !narrow_filter;
-    const bool filter_rows = (choose_rows || remapped_choice) && CanFilterRows(scan, *key);
+    const bool additional_choice =
+        !row_filter && !narrow_filter &&
+        (key->remapped_key || (!range_filter && !key->crosses_probe_error_check));
+    const bool filter_rows = (choose_rows || additional_choice) && CanFilterRows(scan, *key);
     // Keep the original key choice, including its row filter. Additional pruning must preserve
     // intervening predicate, residual and scalar cardinality checks.
     const bool original_pruning_key = choose_rows && (i == 0 || filter_rows);
@@ -2867,7 +2869,11 @@ OperatorResult BuildUnconditionalPlan(const plan::LogicalPlan& plan, ProfileNode
                              ? consumer_filters->CompactPeriods(original_group)
                              : std::nullopt;
     const auto& group = compact ? *compact : original_group;
-    auto node = PreparePhysicalJoins(consumer_filters->Producer(group));
+    auto node = consumer_filters->Producer(group);
+    if (group.joined_input && !replacements.empty()) {
+      node = Substituted(node, replacements);
+    }
+    node = PreparePhysicalJoins(node);
     if (!compact && group.require_unique_join_build && !group.widens_join_build &&
         !group.separate_partition_states) {
       node = PreaggregateConditionalSums(node);
@@ -2907,7 +2913,8 @@ OperatorResult BuildUnconditionalPlan(const plan::LogicalPlan& plan, ProfileNode
     if (group.combined_producer) {
       accepted_members.insert(accepted_members.end(), group.members.begin(), group.members.end());
     }
-    auto table = std::make_shared<MaterializedTable>(op->output_schema());
+    auto table =
+        std::make_shared<MaterializedTable>(op->output_schema(), group.parallel_decimal_columns);
     table->set_shared_profile(producer_profile);
     if (guard == SharedPlanGuard::kNone && group.window_result) {
       if (auto rank = FindRankNeighborKeys(*node)) {

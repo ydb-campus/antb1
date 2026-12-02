@@ -331,7 +331,7 @@ arrow::Result<std::unique_ptr<Operator>> MakeVerifiedPlan(
     }
     if (profile != nullptr) {
       profile->set_name(joined_input ? "SharedJoinedInput" : "SharedGroupPartitions");
-      profile->set_detail(joined_input ? "materialize a joined input for independent aggregates"
+      profile->set_detail(joined_input ? "materialize a join shared by multiple consumers"
                                        : "scan once with independent grouped sums");
     }
   }

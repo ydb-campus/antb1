@@ -18,6 +18,7 @@
 #include <arrow/status.h>
 #include <arrow/type.h>
 #include <arrow/util/byte_size.h>
+#include <arrow/util/decimal.h>
 
 #include "antb1/common/narrow.h"
 #include "antb1/exec/join_table.h"
@@ -45,18 +46,20 @@ class MaterializedTable::BatchesReader final : public arrow::RecordBatchReader {
  public:
   BatchesReader(std::shared_ptr<arrow::Schema> schema, std::shared_ptr<const Batches> batches,
                 std::vector<int> fields, int64_t batch_size, int key,
-                std::shared_ptr<arrow::Scalar> value)
+                std::shared_ptr<arrow::Scalar> value, std::size_t begin, std::size_t end)
       : schema_(std::move(schema)),
         batches_(std::move(batches)),
         fields_(std::move(fields)),
         batch_size_(batch_size),
         key_(key),
-        value_(std::move(value)) {}
+        value_(std::move(value)),
+        next_(begin),
+        end_(end) {}
 
   [[nodiscard]] std::shared_ptr<arrow::Schema> schema() const override { return schema_; }
 
   arrow::Status ReadNext(std::shared_ptr<arrow::RecordBatch>* out) override {
-    while (next_ < batches_->rows.size()) {
+    while (next_ < end_) {
       const auto& batch = batches_->rows[next_];
       if (offset_ == 0 && value_ != nullptr) {
         // Split aggregate producers emit batches for a single key.
@@ -91,7 +94,8 @@ class MaterializedTable::BatchesReader final : public arrow::RecordBatchReader {
   int64_t batch_size_;
   int key_;
   std::shared_ptr<arrow::Scalar> value_;
-  std::size_t next_ = 0;
+  std::size_t next_;
+  std::size_t end_;
   int64_t offset_ = 0;
 };
 
@@ -247,6 +251,29 @@ arrow::Result<bool> MaterializedTable::TryAppend(std::shared_ptr<arrow::RecordBa
   if (batch->num_rows() == 0) {
     return true;
   }
+  if (parallel_decimal_columns_) {
+    // At most INT64_MAX summands fitting int64 cannot overflow Int128 in any partition or
+    // merge order. Decline the speculative plan if the actual values do not prove that.
+    for (const int column : *parallel_decimal_columns_) {
+      if (column < 0 || column >= batch->num_columns()) {
+        return false;
+      }
+      const auto& array = *batch->column(column);
+      if (array.type_id() != arrow::Type::DECIMAL128) {
+        return false;
+      }
+      const auto& decimals = static_cast<const arrow::Decimal128Array&>(array);
+      for (int64_t row = 0; row < decimals.length(); ++row) {
+        if (decimals.IsValid(row)) {
+          const arrow::Decimal128 value(decimals.GetValue(row));
+          const auto sign = (value.low_bits() >> 63U) == 0 ? 0 : -1;
+          if (value.high_bits() != sign) {
+            return false;
+          }
+        }
+      }
+    }
+  }
   // Arrow counts the referenced buffers. Also account for the retained batch and its per-column
   // metadata, and reserve the actual pointer-vector capacity as it grows.
   constexpr auto kChunkBytes = static_cast<int64_t>(sizeof(arrow::RecordBatch));
@@ -352,9 +379,18 @@ arrow::Result<std::unique_ptr<arrow::RecordBatchReader>> MaterializedTable::DoSc
   return ProjectBatches(fields, batch_size);
 }
 
+arrow::Result<std::unique_ptr<arrow::RecordBatchReader>> MaterializedTable::DoScanPart(
+    int64_t part, const std::vector<int>& fields, int64_t batch_size, arrow::MemoryPool* /*pool*/,
+    const std::shared_ptr<plan::ScanContext>& /*context*/) const {
+  if (part < 0 || part >= num_parts()) {
+    return arrow::Status::Invalid("no part ", part, " of a shared sub-plan");
+  }
+  return ProjectBatches(fields, batch_size, -1, nullptr, part);
+}
+
 arrow::Result<std::unique_ptr<arrow::RecordBatchReader>> MaterializedTable::ProjectBatches(
     const std::vector<int>& fields, int64_t batch_size, int key,
-    std::shared_ptr<arrow::Scalar> value) const {
+    std::shared_ptr<arrow::Scalar> value, std::optional<int64_t> part) const {
   if (batch_size <= 0) {
     return arrow::Status::Invalid("shared scan batch size must be positive");
   }
@@ -374,8 +410,20 @@ arrow::Result<std::unique_ptr<arrow::RecordBatchReader>> MaterializedTable::Proj
     }
     out_fields.push_back(schema_->field(field));
   }
+  const std::size_t size = batches->rows.size();
+  std::size_t begin = 0;
+  std::size_t end = size;
+  if (part && size != 0) {
+    const auto count = std::min(Narrow<std::size_t>(num_parts()), size);
+    const auto index = std::min(Narrow<std::size_t>(*part), count);
+    const auto boundary = [size, count](std::size_t p) {
+      return (p * (size / count)) + std::min(p, size % count);
+    };
+    begin = boundary(index);
+    end = boundary(std::min(index + 1, count));
+  }
   return std::make_unique<BatchesReader>(arrow::schema(std::move(out_fields)), std::move(batches),
-                                         fields, batch_size, key, std::move(value));
+                                         fields, batch_size, key, std::move(value), begin, end);
 }
 
 }  // namespace antb1::exec

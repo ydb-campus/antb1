@@ -1885,7 +1885,7 @@ LogicalPlan ResolvePositions(const LogicalPlan& plan, std::source_location locat
   return LogicalPlan{.root = std::move(root.node), .output = plan.output};
 }
 
-const SortNode* FullyOrderedJoin(const LogicalPlan& plan) {
+const SortNode* FullyOrderedJoin(const LogicalPlan& plan, bool allow_filters) {
   const auto* output = std::get_if<ProjectNode>(plan.root.get());
   if (output == nullptr ||
       (!output->constants.empty() && output->constants.size() != output->columns.size())) {
@@ -1897,7 +1897,14 @@ const SortNode* FullyOrderedJoin(const LogicalPlan& plan) {
   }
   const auto* sort =
       std::get_if<SortNode>(limit != nullptr ? limit->input.get() : output->input.get());
-  if (sort == nullptr || std::get_if<JoinNode>(sort->input.get()) == nullptr) {
+  if (sort == nullptr) {
+    return nullptr;
+  }
+  const LogicalNode* input = sort->input.get();
+  while (const auto* filter = allow_filters ? std::get_if<FilterNode>(input) : nullptr) {
+    input = filter->input.get();
+  }
+  if (std::get_if<JoinNode>(input) == nullptr) {
     return nullptr;
   }
   // Sort consumes the whole candidate before emitting anything. Cover all observable values

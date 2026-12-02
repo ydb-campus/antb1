@@ -2480,6 +2480,48 @@ TEST_F(SharedBuildsTest, SharesASelectiveJoinAcrossOrderedAggregateBranches) {
   EXPECT_EQ(MetricSum(ordinary, "shared_rows"), 0);
 }
 
+TEST_F(SharedBuildsTest, SharesAJoinBuildThatReadsAnAlreadySharedAggregate) {
+  constexpr std::string_view kQueryBody =
+      "WITH totals AS (SELECT k, COUNT(*) AS hits FROM t GROUP BY k), "
+      "enabled AS (SELECT totals.k, totals.hits, d.label FROM totals "
+      "JOIN d ON totals.k = d.k WHERE d.active = 1), "
+      "sizes AS (SELECT k, COUNT(*) AS n FROM totals "
+      "WHERE k IN (SELECT k FROM enabled) GROUP BY k) "
+      "SELECT e.label, e.hits FROM enabled e JOIN sizes s ON e.k = s.k "
+      "WHERE e.hits >= s.n";
+  const auto query = std::format("{} ORDER BY e.label, e.hits LIMIT 8", kQueryBody);
+  auto fact = KeyedTable();
+  fact->set_claimed_rows(12'000'000);
+  const auto optimized = JoinedReaders(query, fact);
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+  const auto groups = plan::MaterializableSubPlans(*optimized);
+  ASSERT_EQ(groups.size(), 2U) << plan::Explain(*optimized);
+  EXPECT_EQ(groups[0].members.size(), 3U);
+  EXPECT_EQ(groups[0].parallel_decimal_columns, std::vector<int>{});
+  EXPECT_TRUE(groups[1].joined_input);
+  EXPECT_EQ(groups[1].members.size(), 2U);
+
+  const auto partial_order =
+      JoinedReaders(std::format("{} ORDER BY e.label LIMIT 8", kQueryBody), fact);
+  ASSERT_TRUE(partial_order.ok()) << partial_order.status();
+  EXPECT_EQ(plan::MaterializableSubPlans(*partial_order).size(), 1U);
+
+  const auto independent = JoinedReaders(query, KeyedTable());
+  ASSERT_TRUE(independent.ok()) << independent.status();
+  ProfileNode shared;
+  ProfileNode control;
+  MemoryBudget budget(std::nullopt);
+  const auto expected = RunPeriods(*independent, control, budget);
+  ASSERT_TRUE(expected.ok()) << expected.status();
+  const auto actual = RunPeriods(*optimized, shared, budget);
+  ASSERT_TRUE(actual.ok()) << actual.status();
+  EXPECT_TRUE((*expected)->Equals(**actual));
+  EXPECT_EQ(shared.name(), "SharedJoinedInput");
+  EXPECT_EQ(MetricSum(shared, "shared_rows"), 8);
+  EXPECT_EQ(MetricSum(shared, "shared_fallbacks"), 0);
+  EXPECT_EQ(fact->scanned_parts(), (std::vector<int64_t>{0, 1, 2}));
+}
+
 TEST_F(SharedBuildsTest, SizesSharedGroupsUsingTheRangeOfAUniqueJoinBuild) {
   constexpr std::string_view kSql =
       "WITH g AS (SELECT f.shop, d.bucket, SUM(f.shop + d.bucket) AS total "
@@ -2972,6 +3014,46 @@ TEST_F(SharedBuildsTest, SharedReadersProjectOneSliceAndKeepTheirSnapshotCharged
   EXPECT_EQ(budget.bytes_allocated(), retained);
   second->reset();
   EXPECT_EQ(budget.bytes_allocated(), 0);
+}
+
+TEST_F(SharedBuildsTest, ParallelSharedReadersCoverTheSnapshotInBatchOrder) {
+  const auto schema = arrow::schema({arrow::field("k", arrow::decimal128(38, 0))});
+  MaterializedTable table(schema, std::vector<int>{0});
+  EXPECT_EQ(table.num_parts(), 16);
+  EXPECT_FALSE(table.ScanPart(0, {0}, 1).ok());
+  table.Reset(nullptr);
+  const auto append = [&](const std::string& value, bool fits) {
+    const auto kept =
+        table.TryAppend(arrow::RecordBatch::Make(schema, 1, {testing::Decimals(38, 0, {value})}));
+    ASSERT_TRUE(kept.ok()) << kept.status();
+    EXPECT_EQ(*kept, fits);
+  };
+  append("9223372036854775808", false);
+  append("-9223372036854775809", false);
+  append("-9223372036854775808", true);
+  append("9223372036854775807", true);
+  table.Finish();
+
+  const auto whole = table.Scan({0}, 1);
+  ASSERT_TRUE(whole.ok()) << whole.status();
+  for (int64_t part = 0; part < table.num_parts(); ++part) {
+    const auto reader = table.ScanPart(part, {0}, 1);
+    ASSERT_TRUE(reader.ok()) << reader.status();
+    const auto batch = (*reader)->Next();
+    ASSERT_TRUE(batch.ok()) << batch.status();
+    if (part < 2) {
+      const auto expected = (*whole)->Next();
+      ASSERT_TRUE(expected.ok()) << expected.status();
+      ASSERT_NE(*batch, nullptr);
+      EXPECT_TRUE((*batch)->Equals(**expected));
+    } else {
+      EXPECT_EQ(*batch, nullptr);
+    }
+    const auto end = (*reader)->Next();
+    ASSERT_TRUE(end.ok()) << end.status();
+    EXPECT_EQ(*end, nullptr);
+  }
+  EXPECT_FALSE(table.ScanPart(table.num_parts(), {0}, 1).ok());
 }
 
 TEST_F(SharedBuildsTest, LimitStopsBeforeALaterBatchWithAFailingCast) {

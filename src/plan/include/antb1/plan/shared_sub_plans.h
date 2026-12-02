@@ -43,8 +43,10 @@ struct SharedSubPlan {
   bool widens_join_build = false;
   // Each reader needs its own per-part accumulation, merge and emission order for DOUBLE SUM.
   bool separate_partition_states = false;
-  // A join shared by independent aggregates under a guarded Top-N.
+  // A joined result shared under a guarded Top-N.
   bool joined_input = false;
+  // Parallel readers of a shared aggregate. Check that the listed wide sum inputs fit int64.
+  std::optional<std::vector<int>> parallel_decimal_columns;
   // The result fits only if the producer's inner join builds unique keys.
   bool require_unique_join_build = false;
   // A shared aggregate result with one or more row-preserving window stages above it.
@@ -128,13 +130,14 @@ class SharedConsumerFilters {
 // visits their branches and continues past matches that are ineligible.
 std::vector<SharedSubPlan> SharedSubPlans(const LogicalPlan& plan);
 
-// The physical planner's non-overlapping, worthwhile producers, including compound queries
-// and candidates inside their branches. It leaves the logical EXPLAIN's structural groups alone.
+// The physical planner's worthwhile producers, in dependency order, including candidates inside
+// compound queries. It leaves the logical EXPLAIN's structural groups alone.
 // Identical peer-insensitive windows over reusable aggregate results can also share.
 // Ordered inner joins can share a scan between two differently filtered DOUBLE sums using
 // independent states. A Top-N over UNION ALL can share a selective join feeding exact
-// aggregates. The guarded deferred-dimension and verified Top-N alternatives also admit exact
-// aggregates that differ on a grouping key.
+// aggregates. An ordered inner join and a semi join can also reuse the same build result over
+// an already shared aggregate. The guarded deferred-dimension and verified Top-N alternatives
+// admit exact aggregates that differ on a grouping key.
 std::vector<SharedSubPlan> MaterializableSubPlans(const LogicalPlan& plan,
                                                   bool share_filtered_groups = false);
 
