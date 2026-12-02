@@ -771,10 +771,10 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
   In a grouped block's `HAVING`, scalar, `EXISTS` and membership subqueries can correlate through grouped FROM
   columns or through aggregates of the enclosing block. Above a global aggregate only the latter is supported.
   A correlated grouped scalar can itself contain a scalar subquery over its completed groups, including
-  in `HAVING`. Each nested scalar can read its immediate grouping output. The grouped build can visit
-  groups that no outer row reads, so this path requires nested evaluation that cannot fail or depend on
-  evaluation order. A nested scalar whose at-most-one-row bound cannot be proved still exits 4.
-  A keyless nested join also exits 4 where the build can evaluate groups outside the actual bindings.
+  in `HAVING` and select items. Each nested scalar can read its immediate grouping output. The planner
+  checks the entire build for potentially failing expressions, order-sensitive aggregates, and keyless
+  nested-loop joins. Those shapes exit 4, as does a nested scalar whose at-most-one-row bound cannot
+  be proved. After these checks, a provably empty probe skips the build.
   An `IN`/`NOT IN` conjunct whose probe reads only the enclosing block and whose set is independent is answered:
   a column probe (possibly widened exactly) uses an equivalent inner column when a same-type correlation key
   supplies one, including inside grouped or static aggregates and EXISTS with OFFSET. Otherwise its three-valued
