@@ -1702,6 +1702,12 @@ only with `--analyze`); its errors and exit codes are those of `antb1 query`.
   - `narrow_scan_parts` and `wide_scan_parts` count accepted parts in parallel grouped aggregation when it
     adjusts scan lookahead. The narrow target requests one outstanding part per worker and the wide target
     requests four. Memory pressure may reduce the actual number of outstanding parts.
+  - For multi-part grouped aggregation, `group_sample_rows` and `group_sample_local_groups` count the rows and local
+    groups from the per-part sample. `group_sample_groups` counts its groups after merging, or zero when
+    the sample is rejected before that count. `group_parts_per_task` and `group_task_backlog` report the part and
+    backlog limits while reuse is enabled. `group_task_downgrades` counts transitions to per-part grouping on
+    low reduction or memory pressure. `group_task_retries` counts transitions that replay from the first unmerged
+    part following a memory or capacity refusal.
   - `part_time` (the part tasks' time, summed);
   - `DeferredDimensionJoin` shows a guarded plan that fetches dimension attributes after joining grouped
     branches on an integer key. Its final `HashBuild` reports `dimension_check`, the time spent verifying the keys.
