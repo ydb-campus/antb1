@@ -183,8 +183,8 @@ struct PartGroups {
 // every selected row locally and use the same stored-key backend and destination tables.
 enum class LocalGroupLayout { kAdaptive, kSingle, kPartitioned, kCardinality };
 
-// Makes the PartGroups of one part, batch by batch (PartGroupAggregateOperator's parts and each
-// root of PartGroupingSetsOperator's): after its first kRouteDecisionRows rows (or batch), a part
+// Makes the PartGroups of one task, batch by batch. An ordinary task covers one part.
+// After its first kRouteDecisionRows rows (or batch), a part
 // whose groups are more than 1/4 of its rows stops aggregating on its own and routes its other rows
 // to the partitions, when its keys and calls allow it (MayRouteRows).
 class PartGrouper {
@@ -195,7 +195,7 @@ class PartGrouper {
                                          LocalGroupLayout layout = LocalGroupLayout::kAdaptive,
                                          const RoutedSums* routed_sums = nullptr);
   void SetRoutingKey(std::optional<std::size_t> key) { groups_->table->set_routing_key(key); }
-  void KeepRowsLocal() { decided_ = true; }
+  void KeepGroupingLocally() { decided_ = true; }
   arrow::Status Add(const Batch& batch, ProfileNode* profile);
   // Adds a batch's rows (without a selection).
   arrow::Status Add(const arrow::RecordBatch& rows, ProfileNode* profile);
@@ -217,8 +217,8 @@ class PartGrouper {
   std::chrono::nanoseconds promotion_elapsed_{};
 };
 
-// Grouped aggregation over a part pipeline: every part is grouped into its own GroupTable on the
-// executor and split into partitions by the hash of its keys (GroupTable::Partition). The parts are
+// Grouped aggregation over a part pipeline: each task groups one or several adjacent parts in a
+// local GroupTable and splits its groups by key hash (GroupTable::Partition). The tasks are
 // merged in part order into one table per partition, each partition in its own lane on the
 // executor (PartitionLanes): a partition never waits for another. Then the partitions' rows are
 // built in parallel, as many partitions at a time as threads (one under memory pressure), and
@@ -268,6 +268,10 @@ class PartGroupAggregateOperator final : public PartSink {
     std::shared_ptr<PartGroups> second;
   };
 
+  using GroupTask = std::function<arrow::Result<PartTable>(int64_t begin, int64_t end,
+                                                           const std::atomic<bool>& stop)>;
+  void ScheduleGroupTasks(int64_t begin, int64_t end, int64_t parts_per_task);
+
   std::shared_ptr<const PartPipeline> pipeline_;
   int64_t num_parts_;
   int input_width_;
@@ -292,6 +296,9 @@ class PartGroupAggregateOperator final : public PartSink {
   std::size_t next_table_ = 0;  // the partition being emitted
   std::size_t next_chunk_ = 0;  // and its next batch
   std::size_t built_ = 0;       // the partitions whose rows are built
+  int64_t parts_per_task_ = 1;
+  bool sampling_groups_ = false;
+  GroupTask group_task_;
   std::size_t threads_ = 1;
   bool opened_ = false;
   bool merged_ = false;

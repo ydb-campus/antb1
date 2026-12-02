@@ -1906,6 +1906,37 @@ void CheckMixedCardinalityParts(arrow::internal::Executor* pool) {
   }
 }
 
+TEST_F(PartOperatorsTest, MultiPartGroupingCapacityRefusalCanBeRetried) {
+  constexpr int64_t kRowsPerPart = 1024;
+  constexpr int64_t kScenarioParts = 133;
+  const auto schema = arrow::schema({arrow::field("k", arrow::int64())});
+  const auto key = Column(0, "k", LogicalType::kBigInt);
+  const plan::AggregateCall sum{
+      .kind = plan::AggKind::kSum, .arg = key, .type = LogicalType::kHugeInt};
+  const auto keys = Int64s(std::vector<std::optional<int64_t>>(kRowsPerPart, 1));
+  const auto batch = arrow::RecordBatch::Make(schema, kRowsPerPart, {keys});
+  const auto table =
+      std::make_shared<MemoryTable>(schema, arrow::RecordBatchVector(kScenarioParts, batch), true);
+  const auto capacity = arrow::Status::CapacityError("test capacity refusal");
+  const PartPipeline pipeline = [&](int64_t part) -> arrow::Result<std::unique_ptr<Operator>> {
+    if (part == 4) {
+      return capacity;
+    }
+    return std::make_unique<TableScanOperator>(table, std::vector<int>{0}, part);
+  };
+  const GroupAggregateOperator serial(pipeline(0).ValueOrDie(), {key}, {sum});
+  const auto run = [&](std::atomic<bool>* used) {
+    PartGroupAggregateOperator op(pipeline, kScenarioParts, 1, {key}, {sum},
+                                  serial.output_schema());
+    return Drain(op, {.multi_part_grouping_used = used});
+  };
+  std::atomic<bool> used = false;
+  const auto speculative = run(&used);
+  EXPECT_TRUE(used.load());
+  EXPECT_TRUE(speculative.status().IsOutOfMemory()) << speculative.status();
+  EXPECT_EQ(run(nullptr).status(), capacity);
+}
+
 // PartsOf can prune every part before Open. None of the grouping policies needs an index.
 TEST_F(PartOperatorsTest, FullyPrunedGroupingNeedsNoQueryMemory) {
   const PartPipeline pipeline = [](int64_t) -> arrow::Result<std::unique_ptr<Operator>> {

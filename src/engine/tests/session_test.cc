@@ -195,6 +195,89 @@ TEST_F(SessionTest, CompositeFilterIsReleasedBeforeTheMemoryRetry) {
   EXPECT_FALSE(filter_used(filter_used, *retried->root));
 }
 
+TEST_F(SessionTest, MultiPartGroupingRetriesPerPartUnderMemoryPressure) {
+  constexpr int64_t kRowsPerPart = 1024;
+  constexpr int64_t kParts = 133;
+  arrow::Int64Builder keys;
+  arrow::Int64Builder values;
+  for (int64_t row = 0; row < kRowsPerPart * kParts; ++row) {
+    ASSERT_TRUE(row % 7 == 0 ? keys.AppendNull().ok() : keys.Append(row % 5).ok());
+    ASSERT_TRUE(values.Append(row - 2000).ok());
+  }
+  const auto table = arrow::Table::Make(
+      arrow::schema({arrow::field("k", arrow::int64()), arrow::field("v", arrow::int64())}),
+      {keys.Finish().ValueOrDie(), values.Finish().ValueOrDie()});
+  const auto path = (dir_ / "groups.parquet").string();
+  const auto sink = arrow::io::FileOutputStream::Open(path).ValueOrDie();
+  ASSERT_TRUE(
+      parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), sink, kRowsPerPart).ok());
+  ASSERT_TRUE(sink->Close().ok());
+  auto session = Session::Make({.threads = 1}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("events", {path}).ok());
+
+  constexpr std::string_view kSql = "SELECT k, SUM(v) FROM events GROUP BY k";
+  const auto profile = session->ExplainAnalyze(kSql);
+  ASSERT_TRUE(profile.ok()) << profile.status();
+  const auto has_metric = [](const auto& self, const exec::ProfileNode& node, std::string_view name,
+                             int64_t value) -> bool {
+    return std::ranges::any_of(
+               node.metrics(),
+               [&](const auto& metric) { return metric.name == name && metric.value == value; }) ||
+           std::ranges::any_of(node.children(),
+                               [&](const auto* child) { return self(self, *child, name, value); });
+  };
+  ASSERT_NE(profile->root, nullptr);
+  EXPECT_TRUE(has_metric(has_metric, *profile->root, "group_parts_per_task", 32));
+  const auto mixed = session->ExplainAnalyze("SELECT k, SUM(v), COUNT(*) FROM events GROUP BY k");
+  ASSERT_TRUE(mixed.ok()) << mixed.status();
+  ASSERT_NE(mixed->root, nullptr);
+  EXPECT_FALSE(has_metric(has_metric, *mixed->root, "group_parts_per_task", 32));
+  const auto distinct = session->ExplainAnalyze("SELECT v, SUM(k) FROM events GROUP BY v");
+  ASSERT_TRUE(distinct.ok()) << distinct.status();
+  ASSERT_NE(distinct->root, nullptr);
+  EXPECT_TRUE(has_metric(has_metric, *distinct->root, "group_sample_groups", 4096));
+  EXPECT_FALSE(has_metric(has_metric, *distinct->root, "group_parts_per_task", 32));
+  const auto expected = session->Execute(kSql);
+  ASSERT_TRUE(expected.ok()) << expected.status();
+  EXPECT_EQ(expected->table->num_rows(), 6);
+
+  const auto stmt = sql::Parse(kSql);
+  ASSERT_TRUE(stmt.has_value());
+  const auto bound = plan::Bind(*stmt, session->catalog(), {});
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  constexpr int64_t kLimit = int64_t{8} * 1024 * 1024;
+  exec::MemoryBudget budget(kLimit);
+  std::vector<bool> attempts;
+  const auto run = [&](const plan::LogicalPlan& chosen,
+                       std::atomic<bool>* used) -> arrow::Result<std::shared_ptr<arrow::Table>> {
+    EXPECT_EQ(budget.bytes_allocated(), 0);
+    attempts.push_back(used != nullptr);
+    ARROW_ASSIGN_OR_RAISE(auto op, exec::BuildPhysicalPlan(chosen));
+    exec::ExecContext ctx{.pool = &budget, .budget = &budget, .multi_part_grouping_used = used};
+    if (used == nullptr) {
+      return exec::Drain(*op, ctx);
+    }
+    ARROW_RETURN_NOT_OK(op->Open(ctx));
+    EXPECT_TRUE(used->load());
+    // Refuse the next allocation after the operator has selected multi-part grouping.
+    exec::MemoryReservation held;
+    held.Reset(&budget);
+    ARROW_RETURN_NOT_OK(held.Resize(kLimit - budget.bytes_allocated()));
+    const auto batch = op->Next();
+    const auto closed = op->Close();
+    EXPECT_TRUE(batch.status().IsOutOfMemory()) << batch.status();
+    if (batch.ok()) {
+      return arrow::Status::Invalid("expected a budget refusal");
+    }
+    return batch.status() & closed;
+  };
+  const auto actual = RunWithMemoryFallback(*bound, {}, run);
+  ASSERT_TRUE(actual.ok()) << actual.status();
+  EXPECT_EQ(attempts, (std::vector<bool>{true, false}));
+  EXPECT_TRUE((*actual)->column(0)->Equals(*expected->table->column(0)));
+  EXPECT_TRUE((*actual)->column(1)->Equals(*expected->table->column(1)));
+}
+
 TEST_F(SessionTest, RankingAndRegroupingReuseTheSameGroupingBuckets) {
   auto session = Session::Make().ValueOrDie();
   // More logical partitions than hash buckets, nullable keys and peers across input parts.

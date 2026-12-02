@@ -72,6 +72,8 @@ struct ExecContext {
   // Set when a set operation uses partition windows. Without a retry boundary, use its
   // streaming implementation for a bounded query.
   std::atomic<bool>* partitioned_set_used = nullptr;
+  // Set when a group task retains partial sums across parts. A null flag uses per-part grouping.
+  std::atomic<bool>* multi_part_grouping_used = nullptr;
 };
 
 // A guarded join order exceeded its intermediate build size. Retry the original logical plan.

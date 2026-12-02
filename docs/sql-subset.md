@@ -94,10 +94,22 @@ SELECT date_trunc('month', tr_day) AS m, MIN(tr_fare) FROM trips GROUP BY 1 ORDE
   block's grouped FROM columns in `HAVING`, a select item or `ORDER BY` (SQ13). A rolled-up key supplies NULL.
   A correlated reference to an ungrouped column is a bind error. A subquery can also read a supported
   aggregate of its immediate enclosing block (SQ13). Above a global aggregation the subquery can only
-  correlate through those aggregate results. A grouped block can also expose a grouping key through an
-  explicit select alias. A subquery in the select list can use an earlier alias, one in `ORDER BY` can use
-  any alias, and one in `HAVING` can use an alias named by a bare `GROUP BY` key. The subquery's own
-  columns take precedence. An unqualified reference that matches both an enclosing explicit alias
+  correlate through those aggregate results. A scalar aggregate with no equality key can compare an
+  inner integer column with an enclosing integer of another width when both fit exactly in a common
+  integer type. An inequality can use integer arithmetic on the inner side when the planner proves
+  it safe. The enclosing side can use a single integer addition, subtraction or multiplication
+  when the planner proves it fits the result type. Its operand proof handles columns, integer literals,
+  exact widening casts, remainders by positive integer literals and COALESCE. For MIN and MAX, the
+  planner can use the exact bounds of the aggregate's input
+  column. The domain groups by the computed integer threshold and retains any original bindings
+  that the subquery also reads. Dividing an integer binding by a positive integer literal compares
+  in DOUBLE and keeps the original integer binding as the key. The binding source must be safe to
+  replay and order independent. The independent inner input must also be safe to evaluate before
+  comparing any rows.
+  A grouped block can expose a grouping key through an explicit select alias. A subquery in the
+  select list can use an earlier alias, one in `ORDER BY` can use any alias, and one in `HAVING` can use
+  an alias named by a bare `GROUP BY` key. The subquery's own columns take precedence. An unqualified
+  reference that matches both an enclosing explicit alias
   and a FROM column is a bind error. A qualified reference can read the grouped FROM column.
   Aliases of other select expressions and aliases inside an enclosing aggregate's argument still exit 4.
   A bare name that refers to a whole FROM row also exits 4. If a GROUP BY ordinal precedes the same

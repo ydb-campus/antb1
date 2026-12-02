@@ -725,6 +725,119 @@ TEST(Session, DeferredMembershipMarkAvoidsGroupingNonNullItemsOnUniqueKeys) {
   EXPECT_EQ(*count, 0);
 }
 
+TEST(Session, AComputedKeylessScalarOperandFitsTheMemoryBudget) {
+  auto session =
+      engine::Session::Make({.threads = 1, .memory_limit = 4 * 1024 * 1024}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  ASSERT_TRUE(
+      session->RegisterParquet("hits_like_required", {Fixture("hits_like_required.parquet")}).ok());
+  const auto actual = session->Execute(
+      "SELECT o.fl_row, (SELECT COUNT(*) FROM "
+      "(SELECT URL FROM hits_like_required ORDER BY URL LIMIT 512) i "
+      "WHERE strlen(lower(i.URL)) < o.fl_row) AS n "
+      "FROM fleet o WHERE o.fl_row < 512 ORDER BY 1");
+  ASSERT_TRUE(actual.ok()) << actual.status();
+  const auto expected = session->Execute(
+      "SELECT o.fl_row, (SELECT COUNT(*) FROM "
+      "(SELECT strlen(lower(URL)) AS len FROM "
+      "(SELECT URL FROM hits_like_required ORDER BY URL LIMIT 512) src) i "
+      "WHERE i.len < o.fl_row) AS n "
+      "FROM fleet o WHERE o.fl_row < 512 ORDER BY 1");
+  ASSERT_TRUE(expected.ok()) << expected.status();
+  ASSERT_EQ(actual->table->num_rows(), 512);
+  EXPECT_TRUE(actual->table->Equals(*expected->table));
+}
+
+TEST(Session, KeylessScalarDomainProjectsDirectStringLengthWithinTheMemoryBudget) {
+  auto session =
+      engine::Session::Make({.threads = 1, .memory_limit = 4 * 1024 * 1024}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  ASSERT_TRUE(
+      session->RegisterParquet("hits_like_required", {Fixture("hits_like_required.parquet")}).ok());
+  const auto actual = session->Execute(
+      "SELECT o.fl_row, (SELECT COUNT(*) FROM "
+      "(SELECT URL FROM hits_like_required ORDER BY URL LIMIT 512) i "
+      "WHERE strlen(i.URL) < MAX(o.fl_row) * 2) AS n "
+      "FROM fleet o WHERE o.fl_row < 512 GROUP BY o.fl_row ORDER BY o.fl_row");
+  ASSERT_TRUE(actual.ok()) << actual.status();
+  const auto control = session->Execute(
+      "SELECT o.fl_row, (SELECT COUNT(*) FROM "
+      "(SELECT strlen(URL) AS len FROM "
+      "(SELECT URL FROM hits_like_required ORDER BY URL LIMIT 512) src) i "
+      "WHERE i.len < MAX(o.fl_row) * 2) AS n "
+      "FROM fleet o WHERE o.fl_row < 512 GROUP BY o.fl_row ORDER BY o.fl_row");
+  ASSERT_TRUE(control.ok()) << control.status();
+  ASSERT_EQ(actual->table->num_rows(), 512);
+  EXPECT_TRUE(actual->table->Equals(*control->table));
+}
+
+TEST(Session, KeylessScalarDomainSharesAnEnclosingArithmeticThreshold) {
+  constexpr std::string_view kSql =
+      "SELECT (SELECT COUNT(*) FROM (SELECT fl_row FROM fleet WHERE fl_row < 512) i "
+      "WHERE i.fl_row <= MAX(o.fl_row) - MIN(o.fl_row)) AS n "
+      "FROM fleet o WHERE o.fl_row < 512 GROUP BY o.fl_row";
+  auto session = engine::Session::Make({.threads = 1}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  const auto actual = session->Execute(kSql);
+  ASSERT_TRUE(actual.ok()) << actual.status();
+  const auto control = session->Execute(
+      "SELECT (SELECT COUNT(*) FROM (SELECT fl_row FROM fleet WHERE fl_row < 512) i "
+      "WHERE i.fl_row <= o.threshold) AS n FROM "
+      "(SELECT MAX(fl_row) - MIN(fl_row) AS threshold FROM fleet WHERE fl_row < 512 "
+      "GROUP BY fl_row) o");
+  ASSERT_TRUE(control.ok()) << control.status();
+  ASSERT_EQ(actual->table->num_rows(), 512);
+  EXPECT_TRUE(actual->table->Equals(*control->table));
+
+  const auto profile = session->ExplainAnalyze(kSql);
+  ASSERT_TRUE(profile.ok()) << profile.status();
+  ASSERT_NE(profile->root, nullptr);
+  const auto pairs = [](this const auto& self, const exec::ProfileNode& node) -> int64_t {
+    int64_t visited = node.name() == "HashJoin" ? MetricOf(node, "pairs").value_or(0) : 0;
+    for (const auto* child : node.children()) {
+      visited += self(*child);
+    }
+    return visited;
+  };
+  EXPECT_EQ(pairs(*profile->root), 512);
+
+  // The select item can use the original probe value after the join back.
+  constexpr std::string_view kSelectMap =
+      "SELECT (SELECT COUNT(*) + o.fl_row FROM (SELECT fl_row FROM fleet WHERE fl_row < 512) i "
+      "WHERE i.fl_row <= o.fl_row * 0) AS n FROM fleet o WHERE o.fl_row < 512 ORDER BY o.fl_row";
+  const auto mapped = session->Execute(kSelectMap);
+  ASSERT_TRUE(mapped.ok()) << mapped.status();
+  const auto mapped_control = session->Execute(
+      "SELECT (SELECT COUNT(*) FROM (SELECT fl_row FROM fleet WHERE fl_row < 512) i "
+      "WHERE i.fl_row <= 0) + o.fl_row AS n FROM fleet o WHERE o.fl_row < 512 ORDER BY o.fl_row");
+  ASSERT_TRUE(mapped_control.ok()) << mapped_control.status();
+  EXPECT_TRUE(mapped->table->Equals(*mapped_control->table));
+  const auto mapped_profile = session->ExplainAnalyze(kSelectMap);
+  ASSERT_TRUE(mapped_profile.ok()) << mapped_profile.status();
+  ASSERT_NE(mapped_profile->root, nullptr);
+  EXPECT_EQ(pairs(*mapped_profile->root), 512);
+
+  // The groups reuse three thresholds, with different scalar results at each one.
+  constexpr std::string_view kVarying =
+      "SELECT o.fl_row, (SELECT COUNT(*) FROM (SELECT fl_row FROM fleet WHERE fl_row < 512) i "
+      "WHERE i.fl_row <= MAX(o.fl_row) % 3 + 0) AS n "
+      "FROM fleet o WHERE o.fl_row < 512 GROUP BY o.fl_row ORDER BY o.fl_row";
+  const auto varied = session->Execute(kVarying);
+  ASSERT_TRUE(varied.ok()) << varied.status();
+  const auto varied_control = session->Execute(
+      "SELECT o.fl_row, (SELECT COUNT(*) FROM (SELECT fl_row FROM fleet WHERE fl_row < 512) i "
+      "WHERE i.fl_row <= o.threshold) AS n FROM "
+      "(SELECT fl_row, MAX(fl_row) % 3 + 0 AS threshold FROM fleet WHERE fl_row < 512 "
+      "GROUP BY fl_row) o ORDER BY o.fl_row");
+  ASSERT_TRUE(varied_control.ok()) << varied_control.status();
+  ASSERT_EQ(varied->table->num_rows(), 512);
+  EXPECT_TRUE(varied->table->Equals(*varied_control->table));
+  const auto varied_profile = session->ExplainAnalyze(kVarying);
+  ASSERT_TRUE(varied_profile.ok()) << varied_profile.status();
+  ASSERT_NE(varied_profile->root, nullptr);
+  EXPECT_EQ(pairs(*varied_profile->root), 3 * 512);
+}
+
 TEST(Session, GroupedAndStaticMembershipMarksFitOneBuild) {
   auto session =
       engine::Session::Make({.threads = 1, .memory_limit = int64_t{2600} * 1024}).ValueOrDie();

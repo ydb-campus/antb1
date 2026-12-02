@@ -2407,6 +2407,7 @@ struct Representatives {
   std::map<ColumnId, ColumnId> of;  // outer id -> inner column; the map's order is the keys' order
   std::set<ColumnId> null_equal;    // the outer ids whose key is NULL-equal
   std::set<const NullEqualLink*> used_links;
+  LogicalNodePtr computed_probe;  // the original outer stream with new domain keys
 };
 
 // A scalar or a mark appends one value per left row. Stacked subqueries over left columns can
@@ -2531,25 +2532,228 @@ LogicalNodePtr GuardMembershipItem(const Correlation& correlation, const Logical
                        .span = correlation.join.span});
 }
 
+// A computed comparison can divide an integer binding without using the
+// DOUBLE result as a grouping or join-back key.
+const Expr* IntegerDomainBinding(const Expr& expr) {
+  const Expr* operand = &expr;
+  if (expr.type == LogicalType::kDouble) {
+    const auto* divide = std::get_if<ArithExpr>(&expr.node);
+    if (divide == nullptr || divide->op != ArithOp::kDivide || !IsInteger(divide->right->type)) {
+      return nullptr;
+    }
+    const auto* literal = std::get_if<ConstantExpr>(&divide->right->node);
+    const auto* divisor = literal == nullptr ? nullptr : std::get_if<Int128>(&literal->value.value);
+    if (divisor == nullptr || *divisor <= 0) {
+      return nullptr;
+    }
+    operand = divide->left.get();
+  }
+  if (!IsInteger(operand->type)) {
+    return nullptr;
+  }
+  const Expr* binding = BeforeExactWidening(operand);
+  return std::holds_alternative<ColumnExpr>(binding->node) ? binding : nullptr;
+}
+
+// Repeated keys on one side share their computed column.
+ExprPtr ScalarKeyColumn(const ExprPtr& value, ComputeNode& keys, ColumnId& last_id) {
+  if (std::holds_alternative<ColumnExpr>(value->node)) {
+    return value;
+  }
+  const auto existing =
+      std::ranges::find_if(keys.exprs, [&](const ExprPtr& e) { return SameExpr(*e, *value); });
+  const auto index = Narrow<std::size_t>(existing - keys.exprs.begin());
+  if (existing == keys.exprs.end()) {
+    last_id = ColumnId{std::to_underlying(last_id) + 1};
+    keys.exprs.push_back(value);
+    keys.ids.push_back(last_id);
+  }
+  return ColumnValue(
+      BoundColumn{.id = keys.ids.at(index), .name = value->name, .type = value->type});
+}
+
+struct DomainColumns {
+  std::map<ColumnId, BoundColumn> bindings;
+  std::set<const Expr*> computed_inner;
+  std::set<const Expr*> computed_outer;
+  bool guarded = false;
+};
+
+// Only the operands already proved safe are computed before candidate pairs are formed.
+ExprPtr ComputeDomainValues(const ExprPtr& expr, const std::set<const Expr*>& computed,
+                            ComputeNode& values, ColumnId& last_id) {
+  if (computed.contains(expr.get())) {
+    return ScalarKeyColumn(expr, values, last_id);
+  }
+  if (expr->type != LogicalType::kBoolean) {
+    return expr;
+  }
+  Expr out = *expr;
+  VisitValueChildren(out, [&](ExprPtr& operand) {
+    operand = ComputeDomainValues(operand, computed, values, last_id);
+  });
+  return std::make_shared<const Expr>(std::move(out));
+}
+
+// When the residual and the aggregate only need the computed columns, avoid
+// gathering their source columns for every pair in the keyless join.
+bool NeedsDomainInnerInput(const Spine& spine, const std::vector<ExprPtr>& residual,
+                           std::span<const ColumnId> inner) {
+  const auto reads_inner = [inner](const std::vector<ColumnId>& reads) {
+    return std::ranges::any_of(reads,
+                               [&](ColumnId id) { return std::ranges::contains(inner, id); });
+  };
+  std::vector<ColumnId> reads;
+  for (const ExprPtr& expr : residual) {
+    CollectColumnIds(*expr, reads);
+  }
+  if (reads_inner(reads)) {
+    return true;
+  }
+  return std::ranges::any_of(spine.steps, [&](const Step& step) {
+    return (step.role == Role::kArguments || step.role == Role::kStatic) &&
+           reads_inner(FreeVariables(*WithInputs(*step.node, {nullptr})));
+  });
+}
+
+// Creating strings for candidate pairs can dominate the join's memory. A length
+// over a raw string can also force the join to gather that string for every pair.
+bool NeedsDomainStringProjection(const Expr& expr, bool include_length) {
+  if (include_length) {
+    const auto* function = std::get_if<FunctionExpr>(&expr.node);
+    if (function != nullptr && function->function == Function::kStrlen) {
+      return true;
+    }
+  }
+  bool computes = false;
+  VisitValueChildren(expr, [&](const ExprPtr& child) {
+    if (child != nullptr) {
+      computes |=
+          expr.type == LogicalType::kVarchar || NeedsDomainStringProjection(*child, include_length);
+    }
+  });
+  return computes;
+}
+
+// Keep each original binding as a key. The residual still evaluates the arithmetic
+// on the binding's value with the original operand and result types.
+bool CollectIntegerDomainBindings(const Expr& expr, const std::set<ColumnId>& outer,
+                                  std::map<ColumnId, BoundColumn>& bindings) {
+  if (const auto* column = std::get_if<ColumnExpr>(&expr.node)) {
+    if (!IsInteger(expr.type) || !outer.contains(column->id)) {
+      return false;
+    }
+    bindings.emplace(column->id,
+                     BoundColumn{.id = column->id, .name = expr.name, .type = expr.type});
+    return true;
+  }
+  bool collected = true;
+  VisitValueChildren(expr, [&](const ExprPtr& child) {
+    collected =
+        collected && (child == nullptr || CollectIntegerDomainBindings(*child, outer, bindings));
+  });
+  return collected;
+}
+
+bool CollectComputedDomainComparison(const Expr& expr, const std::set<ColumnId>& outer_ids,
+                                     const LogicalNodePtr& input,
+                                     const std::vector<ColumnId>& inner_ids,
+                                     DomainColumns& columns) {
+  const auto* predicate = std::get_if<PredicateExpr>(&expr.node);
+  if (predicate == nullptr || predicate->predicate.kind != Predicate::Kind::kCompareColumns ||
+      predicate->predicate.op == CompareOp::kEq || predicate->operands.size() != 2) {
+    return false;
+  }
+  const Expr* outer = predicate->operands.front().get();
+  const Expr* inner = predicate->operands.back().get();
+  if (!SidesOf(*outer, outer_ids).outer_only()) {
+    std::swap(outer, inner);
+  }
+  if (!IsInteger(inner->type) || !CanPrecomputeScalarKey(*inner, input)) {
+    return false;
+  }
+  const Expr* binding = IntegerDomainBinding(*outer);
+  const bool computed = binding == nullptr;
+  if (computed) {
+    if (!IsInteger(outer->type) || !SidesOf(*outer, outer_ids).outer_only()) {
+      return false;
+    }
+    binding = outer;
+  }
+  std::vector<ColumnId> inner_reads;
+  CollectColumnIds(*inner, inner_reads);
+  if (inner_reads.empty() ||
+      !std::ranges::all_of(inner_reads,
+                           [&](ColumnId read) { return std::ranges::contains(inner_ids, read); }) ||
+      !CollectIntegerDomainBindings(*binding, outer_ids, columns.bindings)) {
+    return false;
+  }
+  if (computed) {
+    columns.computed_outer.insert(binding);
+  }
+  if (NeedsDomainStringProjection(*inner, /*include_length=*/computed)) {
+    columns.computed_inner.insert(inner);
+  }
+  return true;
+}
+
 // A boolean combination stays one residual: an equality inside OR or NOT cannot key the join.
 // Collect every outer column it reads so a NULL in one comparison can still pass another.
 bool CollectDomainColumns(const Expr& expr, const std::set<ColumnId>& outer_ids,
-                          const std::vector<ColumnId>& inner_ids,
-                          std::map<ColumnId, BoundColumn>& columns) {
+                          const LogicalNodePtr& input, const std::vector<ColumnId>& inner_ids,
+                          DomainColumns& columns) {
   if (const auto* boolean = std::get_if<BoolExpr>(&expr.node)) {
     return std::ranges::all_of(boolean->args, [&](const ExprPtr& arg) {
-      return CollectDomainColumns(*arg, outer_ids, inner_ids, columns);
+      return CollectDomainColumns(*arg, outer_ids, input, inner_ids, columns);
     });
   }
   const auto pair = ComparedColumns(expr, outer_ids);
-  if (!pair.has_value() || pair->inner_type != pair->outer_type ||
-      std::ranges::find(inner_ids, pair->inner.id) == inner_ids.end()) {
+  if (!pair.has_value()) {
+    if (!CollectComputedDomainComparison(expr, outer_ids, input, inner_ids, columns)) {
+      return false;
+    }
+    columns.guarded = true;
+    return true;
+  }
+  if (!std::ranges::contains(inner_ids, pair->inner.id)) {
     return false;
   }
-  columns.emplace(
+  if (pair->inner_type != pair->outer_type) {
+    // An integer common key type exactly represents both inputs. Keep the
+    // residual in its original comparison types.
+    if (!IsInteger(pair->key_type)) {
+      return false;
+    }
+    columns.guarded = true;
+  }
+  columns.bindings.emplace(
       pair->outer.id,
       BoundColumn{.id = pair->outer.id, .name = pair->outer_name, .type = pair->outer_type});
   return true;
+}
+
+// A binding still read by a residual or by a step above the filter must keep
+// its own key even when another comparison can use a computed threshold.
+void RetainDomainBindings(const Spine& spine, const std::vector<ExprPtr>& residual,
+                          std::span<const ColumnId> outputs,
+                          std::map<ColumnId, BoundColumn>& bindings) {
+  LogicalNodePtr above;
+  for (const Step& step : std::ranges::reverse_view(spine.steps)) {
+    // A select map that reads the outer row is rebuilt above the LEFT join.
+    if (step.role == Role::kMap) {
+      continue;
+    }
+    auto children = InputsOf(*step.node);
+    children.front() = std::move(above);
+    above = WithInputs(*step.node, std::move(children));
+  }
+  std::vector<ColumnId> reads = FreeVariables(*above);
+  reads.insert(reads.end(), outputs.begin(), outputs.end());
+  for (const ExprPtr& expr : residual) {
+    CollectColumnIds(*expr, reads);
+  }
+  std::erase_if(bindings,
+                [&](const auto& entry) { return !std::ranges::contains(reads, entry.first); });
 }
 
 // SQ9's second terminal. D has one row per complete binding. Without an equality anchor
@@ -2567,15 +2771,18 @@ arrow::Result<Representatives> ScalarDomain(const Correlation& correlation, cons
     return refuse();
   }
   const std::vector<ColumnId> inner = OutputIds(*input);
-  std::map<ColumnId, BoundColumn> columns;
+  DomainColumns columns;
   std::vector<JoinKey> anchors;
   std::vector<ExprPtr> residual;
   ARROW_ASSIGN_OR_RAISE(const auto conjuncts, ConjunctsOf(correlation, spine));
   for (const ExprPtr* conjunct : conjuncts) {
-    if (!CollectDomainColumns(**conjunct, correlation.outer, inner, columns)) {
+    if (!CollectDomainColumns(**conjunct, correlation.outer, input, inner, columns)) {
       return refuse();
     }
     if (const auto pair = AsKey(**conjunct, correlation.outer); pair.has_value()) {
+      if (pair->inner_type != pair->outer_type) {
+        return refuse();  // let the equality-key rule normalize its inputs first
+      }
       anchors.push_back(JoinKey{
           .left =
               BoundColumn{.id = pair->inner.id, .name = pair->inner_name, .type = pair->inner_type},
@@ -2586,13 +2793,51 @@ arrow::Result<Representatives> ScalarDomain(const Correlation& correlation, cons
       residual.push_back(*conjunct);
     }
   }
-  if (!std::ranges::all_of(bindings, [&columns](ColumnId id) { return columns.contains(id); })) {
+  if (!columns.computed_outer.empty() &&
+      !CanEvaluateScalarDomainArithmetic(columns.computed_outer, source)) {
     return refuse();
   }
-  const ClonedInput clone = CloneInput(source, correlation.last_id);
-  GroupAggregateNode domain{.input = clone.node, .span = correlation.join.span};
+  if (columns.guarded) {
+    if (correlation.mode != Mode::kValue) {
+      return correlation.Refuse(
+          "with a mixed-width or computed comparison outside a scalar aggregate");
+    }
+    if (!anchors.empty()) {
+      return correlation.Refuse(
+          "with both an equality anchor and a mixed-width or computed comparison");
+    }
+    if (FirstUnsafeInnerNode(source, /*guarded=*/true) != nullptr ||
+        FirstUnsafeInnerNode(input, /*guarded=*/true) != nullptr) {
+      return correlation.Refuse("with a potentially failing binding source or inner input");
+    }
+    if (HasOrderSensitiveAggregate(source)) {
+      return correlation.Refuse("with an order-sensitive aggregate in the binding source");
+    }
+  }
+  if (!std::ranges::all_of(bindings,
+                           [&columns](ColumnId id) { return columns.bindings.contains(id); })) {
+    return refuse();
+  }
+  LogicalNodePtr domain_source = source;
   Representatives out;
-  for (const auto& [id, column] : columns) {
+  if (!columns.computed_outer.empty()) {
+    ComputeNode values{.input = source, .span = correlation.join.span};
+    for (ExprPtr& expr : residual) {
+      expr = ComputeDomainValues(expr, columns.computed_outer, values, correlation.last_id);
+    }
+    RetainDomainBindings(spine, residual, OutputIds(*correlation.join.right), columns.bindings);
+    for (std::size_t i = 0; i < values.ids.size(); ++i) {
+      const Expr& expr = *values.exprs[i];
+      columns.bindings.emplace(
+          values.ids[i], BoundColumn{.id = values.ids[i], .name = expr.name, .type = expr.type});
+    }
+    domain_source = Make(values);
+    values.input = correlation.join.left;
+    out.computed_probe = Make(std::move(values));
+  }
+  const ClonedInput clone = CloneInput(domain_source, correlation.last_id);
+  GroupAggregateNode domain{.input = clone.node, .span = correlation.join.span};
+  for (const auto& [id, column] : columns.bindings) {
     domain.keys.push_back(clone.Rename(column));
     const ColumnId fresh{std::to_underlying(correlation.last_id) + 1};
     correlation.last_id = fresh;
@@ -2608,6 +2853,25 @@ arrow::Result<Representatives> ScalarDomain(const Correlation& correlation, cons
     key.right.id = out.of.at(key.right.id);
   }
   equivalences.kept.clear();
+  if (!columns.computed_inner.empty()) {
+    ComputeNode values{.input = std::move(input), .span = correlation.join.span};
+    for (ExprPtr& expr : residual) {
+      expr = ComputeDomainValues(expr, columns.computed_inner, values, correlation.last_id);
+    }
+    if (NeedsDomainInnerInput(spine, residual, inner)) {
+      input = Make(std::move(values));
+    } else {
+      ProjectNode project{.ids = values.ids, .span = values.span};
+      project.columns.reserve(values.exprs.size());
+      for (std::size_t i = 0; i < values.exprs.size(); ++i) {
+        const Expr& expr = *values.exprs[i];
+        project.columns.push_back(
+            BoundColumn{.id = values.ids[i], .name = expr.name, .type = expr.type});
+      }
+      project.input = Make(std::move(values));
+      input = Make(std::move(project));
+    }
+  }
   if (anchors.empty()) {
     for (ExprPtr& expr : residual) {
       expr = MapColumns(expr, [&out](ColumnExpr column) {
@@ -3354,23 +3618,6 @@ arrow::Result<Rewritten> ValueJoin(const Correlation& correlation, const Spine& 
                                    const ExprPtr& outer_condition = nullptr,
                                    Equivalences* enabled = nullptr);
 
-// Repeated keys on one side share their computed column.
-ExprPtr ScalarKeyColumn(const ExprPtr& value, ComputeNode& keys, ColumnId& last_id) {
-  if (std::holds_alternative<ColumnExpr>(value->node)) {
-    return value;
-  }
-  const auto existing =
-      std::ranges::find_if(keys.exprs, [&](const ExprPtr& e) { return SameExpr(*e, *value); });
-  const auto index = Narrow<std::size_t>(existing - keys.exprs.begin());
-  if (existing == keys.exprs.end()) {
-    last_id = ColumnId{std::to_underlying(last_id) + 1};
-    keys.exprs.push_back(value);
-    keys.ids.push_back(last_id);
-  }
-  return ColumnValue(
-      BoundColumn{.id = keys.ids.at(index), .name = value->name, .type = value->type});
-}
-
 // Identify a side by every column it reads. A constant, a mixed expression or a reference
 // to a different query block cannot supply an independent key.
 ComputeNode* ScalarKeyInput(const Expr& expr, const std::set<ColumnId>& outer_ids,
@@ -4088,7 +4335,9 @@ arrow::Result<Rewritten> ValueJoin(const Correlation& correlation, const Spine& 
                                         : Make(std::move(guarded_values));
   };
 
-  const std::optional<int64_t> left_rows = EstimateRows(*join.left);
+  const LogicalNodePtr& probe =
+      representatives.computed_probe == nullptr ? join.left : representatives.computed_probe;
+  const std::optional<int64_t> left_rows = EstimateRows(*probe);
   if (join_back == JoinBack::kInner) {
     if (rebuilt && !guarded && !outer_maps) {
       // Over the group: a HAVING's CASE reads it as it is, and a one-row join moves up with the
@@ -4100,8 +4349,7 @@ arrow::Result<Rewritten> ValueJoin(const Correlation& correlation, const Spine& 
     const std::optional<int64_t> right_rows = EstimateRows(*right);
     LogicalNodePtr out = Make(JoinNode{
         .kind = JoinKind::kInner,
-        .left = guarded ? FilterOnExpression(join.left, outer_condition, last_id, join.span)
-                        : join.left,
+        .left = guarded ? FilterOnExpression(probe, outer_condition, last_id, join.span) : probe,
         .right = right,
         .keys = std::move(keys),
         .residual = {},
@@ -4117,7 +4365,7 @@ arrow::Result<Rewritten> ValueJoin(const Correlation& correlation, const Spine& 
   // LEFT builds its right input: it pads that side, which only a probe of the left one can tell
   // (JoinKindTraits: no may_build_left).
   LogicalNodePtr top = Make(JoinNode{.kind = JoinKind::kLeft,
-                                     .left = join.left,
+                                     .left = probe,
                                      .right = right,
                                      .keys = std::move(keys),
                                      .residual = {},
@@ -5152,6 +5400,7 @@ arrow::Result<Rewritten> SingleJoin(const Correlation& correlation) {
     Equivalences equivalences;
     ARROW_ASSIGN_OR_RAISE(const auto bindings,
                           ScalarDomain(correlation, *spine, equivalences, values, single.right));
+    ANTB1_CHECK(bindings.computed_probe == nullptr);
     std::vector<JoinKey> keys;
     keys.reserve(bindings.of.size());
     for (const auto& [outer, binding] : bindings.of) {

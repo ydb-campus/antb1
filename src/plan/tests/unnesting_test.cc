@@ -1,8 +1,10 @@
 #include "../unnesting.h"
 
+#include <array>
 #include <cstddef>
 #include <format>
 #include <functional>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -883,6 +885,215 @@ TEST(UnnestingTest, ScalarDomainRequiresARepeatableSourceAndAScalarConsumer) {
   const auto fast = UnnestedOf("SELECT (SELECT MIN(u.i32) FROM u WHERE u.i16 = t.i16) FROM t");
   EXPECT_EQ(fast.text.find("Join INNER"), std::string::npos) << fast.text;
   EXPECT_NE(fast.text.find("keys=[\"t.i16\" = \"u.i16\"]"), std::string::npos) << fast.text;
+}
+
+TEST(UnnestingTest, KeylessScalarDomainKeepsTheEnclosingAggregateType) {
+  const auto plan =
+      UnnestedOf("SELECT (SELECT COUNT(*) FROM u WHERE u.i16 < SUM(t.i32)) FROM t GROUP BY t.i16");
+  EXPECT_TRUE(plan.text.contains("Join INNER")) << plan.text;
+  EXPECT_TRUE(plan.text.contains("IS NOT DISTINCT FROM")) << plan.text;
+  EXPECT_FALSE(plan.text.contains("CAST(")) << plan.text;
+}
+
+TEST(UnnestingTest, KeylessScalarDomainExplainsGuardedRefusals) {
+  constexpr std::string_view kUnsafeSource =
+      "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < o.cutoff) "
+      "FROM (SELECT i32, CAST(i32 + 26768 AS SMALLINT) AS cutoff FROM t) o "
+      "WHERE o.i32 < 4 LIMIT 1";
+  constexpr std::string_view kUnsafeInner =
+      "SELECT (SELECT MAX(i.v) FROM (SELECT i16, CAST(i64 AS SMALLINT) AS v FROM u) i "
+      "WHERE i.i16 < t.i32) FROM t WHERE t.i16 = 2";
+  constexpr std::string_view kOrderSensitive =
+      "SELECT SUM(t.d), (SELECT COUNT(*) FROM u WHERE u.i16 < COUNT(t.i32)) FROM t";
+  constexpr std::string_view kMixedWithAnchor =
+      "SELECT (SELECT COUNT(*) FROM u WHERE u.i16 = t.i16 AND u.i16 < t.i32) FROM t";
+  constexpr std::string_view kComputedWithAnchor =
+      "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 = t.i32 AND strlen(lower(u.s)) < t.i16) FROM t";
+  constexpr std::string_view kPlainScalar =
+      "SELECT (SELECT u.i16 FROM u WHERE u.i16 < t.i32) FROM t";
+  const auto unchanged = [](const LogicalNodePtr& root) { return root; };
+
+  for (const std::string_view sql : {kUnsafeSource, kUnsafeInner}) {
+    EXPECT_TRUE(
+        RefusalOf(sql, unchanged).contains("potentially failing binding source or inner input"))
+        << sql;
+  }
+  for (const std::string_view sql : {kMixedWithAnchor, kComputedWithAnchor}) {
+    EXPECT_TRUE(RefusalOf(sql, unchanged)
+                    .contains("both an equality anchor and a mixed-width or computed comparison"))
+        << sql;
+  }
+  EXPECT_TRUE(RefusalOf(kOrderSensitive, unchanged)
+                  .contains("order-sensitive aggregate in the binding source"));
+  EXPECT_TRUE(RefusalOf(kPlainScalar, unchanged).contains("outside a scalar aggregate"));
+}
+
+TEST(UnnestingTest, KeylessScalarDomainAcceptsSafeComputedInequalities) {
+  constexpr std::string_view kScaled =
+      "SELECT (SELECT COUNT(*) FROM u WHERE CAST(u.i16 AS INTEGER) * 100 < COUNT(t.i16)) "
+      "FROM t GROUP BY t.i16";
+  constexpr std::string_view kWideCast =
+      "SELECT (SELECT COUNT(*) FROM u WHERE CAST(t.i16 AS BIGINT) < "
+      "CAST(u.i16 AS BIGINT) * 100) FROM t";
+  constexpr std::string_view kDirectArgument =
+      "SELECT (SELECT MAX(u.i16) FROM u WHERE strlen(lower(u.s)) < t.i32) FROM t";
+  constexpr std::string_view kComputedArgument =
+      "SELECT (SELECT MAX(CAST(u.i16 AS BIGINT) * 100) FROM u "
+      "WHERE strlen(lower(u.s)) < t.i32) FROM t";
+  for (const auto sql : {kScaled, kWideCast, kDirectArgument, kComputedArgument}) {
+    const auto plan = UnnestedOf(sql);
+    EXPECT_TRUE(plan.text.contains("Join INNER")) << plan.text;
+    EXPECT_TRUE(plan.text.contains("IS NOT DISTINCT FROM")) << plan.text;
+  }
+}
+
+TEST(UnnestingTest, KeylessScalarDomainUsesBoundedEnclosingArithmetic) {
+  constexpr std::string_view kSql =
+      "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < {}) FROM t GROUP BY ROLLUP(t.i16)";
+  for (const std::string_view bound :
+       {"CAST(MAX(t.i16) AS INTEGER) * 800", "CAST(MIN(t.i16) AS INTEGER) - 800",
+        "CAST(MIN(t.i16) AS INTEGER) + MAX(t.i16)",
+        "COALESCE(CAST(MAX(t.i16) AS INTEGER), 0) * 800"}) {
+    const auto plan = UnnestedOf(std::format(kSql, bound));
+    EXPECT_TRUE(plan.text.contains("Join INNER")) << plan.text;
+    EXPECT_TRUE(plan.text.contains("IS NOT DISTINCT FROM")) << plan.text;
+  }
+}
+
+TEST(UnnestingTest, KeylessScalarDomainChecksExactExtremaAtTheArithmeticLimits) {
+  constexpr std::string_view kSql =
+      "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < {}) FROM bounded t GROUP BY t.i16";
+  constexpr auto kMax64 = std::numeric_limits<int64_t>::max();
+  struct Boundary {
+    std::string_view expression;
+    int field;
+    Int128 value;
+    bool supported;
+  };
+  constexpr auto kBoundaries = std::to_array<Boundary>({
+      {.expression = "CAST(MAX(t.i16) AS INTEGER) * 65537",
+       .field = 0,
+       .value = 32767,
+       .supported = true},
+      {.expression = "CAST(MAX(t.i16) AS INTEGER) * 65537",
+       .field = 0,
+       .value = -32768,
+       .supported = false},
+      {.expression = "CAST(MIN(t.i16) AS INTEGER) * -65537",
+       .field = 0,
+       .value = 32767,
+       .supported = true},
+      {.expression = "CAST(MIN(t.i16) AS INTEGER) * -65537",
+       .field = 0,
+       .value = -32768,
+       .supported = false},
+      {.expression = "MAX(t.i32) + 2147483646", .field = 1, .value = 1, .supported = true},
+      {.expression = "MAX(t.i32) + 2147483646", .field = 1, .value = 2, .supported = false},
+      {.expression = "MIN(t.i32) - 2147483647", .field = 1, .value = -1, .supported = true},
+      {.expression = "MIN(t.i32) - 2147483647", .field = 1, .value = -2, .supported = false},
+      {.expression = "MAX(t.i64) + CAST(1 AS BIGINT)",
+       .field = 2,
+       .value = kMax64 - 1,
+       .supported = true},
+      {.expression = "MAX(t.i64) + CAST(1 AS BIGINT)",
+       .field = 2,
+       .value = kMax64,
+       .supported = false},
+      {.expression = "CAST(MAX(t.u16) AS INTEGER) * 32768",
+       .field = 3,
+       .value = 65535,
+       .supported = true},
+      {.expression = "CAST(MAX(t.u16) AS INTEGER) * 32769",
+       .field = 3,
+       .value = 65535,
+       .supported = false},
+  });
+  for (const Boundary& boundary : kBoundaries) {
+    SCOPED_TRACE(boundary.expression);
+    SCOPED_TRACE(Int128ToString(boundary.value));
+    Catalog catalog = MakeCatalog();
+    auto table = std::make_shared<testing::FakeTable>(testing::AllTypesSchema(), 1);
+    table->WithStats(0, boundary.field, {.min = boundary.value, .max = boundary.value, .rows = 1});
+    ASSERT_TRUE(catalog.Register("bounded", std::move(table)).ok());
+    const auto plan = BindSql(std::format(kSql, boundary.expression), catalog);
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    const auto result = Unnest(plan->root, kBuildSideRatio);
+    EXPECT_EQ(result.ok(), boundary.supported) << result.status();
+    if (result.ok()) {
+      EXPECT_TRUE(TreeText(*result).contains("Join INNER build=right keys=[]"))
+          << TreeText(*result);
+    } else {
+      EXPECT_TRUE(result.status().message().contains("no inner equivalent")) << result.status();
+    }
+  }
+}
+
+TEST(UnnestingTest, KeylessScalarDomainSharesFooterBoundsAcrossConjuncts) {
+  constexpr std::string_view kSql =
+      "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < MAX(t.i32) * 800 "
+      "AND u.i32 > MIN(t.i32) * -800) FROM bounded t GROUP BY t.i16";
+  Catalog catalog = MakeCatalog();
+  auto table = std::make_shared<testing::FakeTable>(testing::AllTypesSchema(), 1);
+  table->WithStats(0, 1, {.min = -1, .max = 1, .rows = 1});
+  ASSERT_TRUE(catalog.Register("bounded", table).ok());
+  const auto plan = BindSql(kSql, catalog);
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  const auto result = Unnest(plan->root, kBuildSideRatio);
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_EQ(table->stats_reads(), 1);
+}
+
+TEST(UnnestingTest, KeylessScalarDomainKeepsDivisionOnTheIntegerBinding) {
+  constexpr std::string_view kSql =
+      "SELECT (SELECT COUNT(*) FROM u WHERE SUM(t.i32) / {} > u.i16) FROM t GROUP BY t.i16";
+  for (const std::string_view divisor : {"1", "40", "9223372036854775808"}) {
+    const auto plan = UnnestedOf(std::format(kSql, divisor));
+    EXPECT_TRUE(plan.text.contains("Join INNER")) << plan.text;
+    EXPECT_TRUE(plan.text.contains(std::format("residual=[((sum(t.i32) / {}) > u.i16)]", divisor)))
+        << plan.text;
+    EXPECT_TRUE(plan.text.contains(R"key("sum(t.i32)" IS NOT DISTINCT FROM "sum(t.i32)")key"))
+        << plan.text;
+  }
+}
+
+TEST(UnnestingTest, KeylessScalarDomainRejectsCheckedOrMixedOperands) {
+  constexpr std::string_view kInnerOnlyDisjunct =
+      "SELECT (SELECT COUNT(*) FROM u WHERE strlen(lower(u.s)) < u.i16 "
+      "OR u.i32 < t.i32) FROM t";
+  const auto unchanged = [](const LogicalNodePtr& root) { return root; };
+  constexpr auto kQueries = std::to_array<std::string_view>(
+      {"SELECT (SELECT COUNT(*) FROM u WHERE u.i32 * 1000 < COUNT(t.i16)) FROM t GROUP BY t.i16",
+       "SELECT (SELECT COUNT(*) FROM u WHERE u.i16 + t.i16 < t.i32) FROM t",
+       "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < t.i32 % 2) FROM t",
+       "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < MAX(t.i32) * 800) FROM t GROUP BY t.i16",
+       "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < t.i16 / 0) FROM t",
+       "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < t.i16 / -1) FROM t",
+       "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < t.i16 / -2) FROM t",
+       "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < t.i16 / 0.1) FROM t",
+       "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < t.i16 / t.i32) FROM t",
+       "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < t.d / 2) FROM t",
+       "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < (t.i32 + 1) / 2) FROM t",
+       "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 < t.i32 * CAST(2 AS DOUBLE)) FROM t",
+       "SELECT (SELECT COUNT(*) FROM u WHERE u.d < t.i16 / 2) FROM t",
+       "SELECT (SELECT COUNT(*) FROM u WHERE strlen(lower(u.s)) = t.i16 / 2) FROM t",
+       kInnerOnlyDisjunct, "SELECT (SELECT COUNT(*) FROM u WHERE 3 < t.i16 / 2) FROM t"});
+  for (const std::string_view sql : kQueries) {
+    const auto refusal = RefusalOf(sql, unchanged);
+    EXPECT_TRUE(refusal.contains("no inner equivalent")) << sql << ": " << refusal;
+  }
+}
+
+TEST(UnnestingTest, KeylessScalarDomainSharesAComputedInnerOperandAcrossResiduals) {
+  const auto plan = UnnestedOf(
+      "SELECT (SELECT COUNT(*) FROM u WHERE strlen(lower(u.s)) < t.i32 "
+      "OR t.i64 < strlen(lower(u.s)) OR u.i16 > t.i16) FROM t");
+  EXPECT_TRUE(plan.text.contains("Compute strlen(lower(u.s))\n")) << plan.text;
+}
+
+TEST(UnnestingTest, KeylessScalarDomainKeepsDirectLengthInTheResidual) {
+  const auto plan = UnnestedOf("SELECT (SELECT COUNT(*) FROM u WHERE strlen(u.s) < t.i32) FROM t");
+  EXPECT_TRUE(plan.text.contains("strlen(u.s)")) << plan.text;
+  EXPECT_FALSE(plan.text.contains("Compute strlen(u.s)")) << plan.text;
 }
 
 TEST(UnnestingTest, NestedGroupedScalarsRejectPotentiallyFailingBuilds) {
