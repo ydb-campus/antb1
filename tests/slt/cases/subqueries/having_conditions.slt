@@ -1742,7 +1742,6 @@ SMALLINT
 4
 5
 
-pending SQ13
 query II nosort
 SELECT zn_city, COUNT(*) FROM zones GROUP BY zn_city HAVING (SELECT COUNT(*) FROM cities WHERE ct_pop > MAX(zn_id) * 800) >= 3 ORDER BY zn_city
 ----
@@ -1751,6 +1750,50 @@ SMALLINT	BIGINT
 2	8
 3	7
 4	7
+
+# Use both enclosing extrema as bindings in detail groups and in the rollup total.
+query I rowsort
+SELECT z.zn_city FROM zones z GROUP BY ROLLUP(z.zn_city)
+HAVING (SELECT COUNT(*) FROM cities i WHERE i.ct_id < MAX(z.zn_id) - MIN(z.zn_parent)) > 2
+----
+SMALLINT
+1
+2
+3
+4
+5
+9
+NULL
+NULL
+
+# A literal on either side keeps the original integer binding, including a global aggregate.
+query II nosort
+SELECT MAX(z.zn_id), (SELECT COUNT(*) FROM cities i WHERE i.ct_pop > 800 * MAX(z.zn_id))
+FROM zones z
+----
+INTEGER	BIGINT
+40	2
+
+# Empty global groups pass NULL through the binding. COALESCE can still supply an operand.
+query III nosort
+SELECT MAX(z.zn_id),
+  (SELECT COUNT(*) FROM cities i WHERE i.ct_pop > MAX(z.zn_id) * 800),
+  (SELECT COUNT(*) FROM cities i WHERE i.ct_pop > COALESCE(MAX(z.zn_id), 0) * 800)
+FROM zones z WHERE z.zn_id < 0
+----
+INTEGER	BIGINT	BIGINT
+NULL	0	5
+
+# Retain a raw binding when another comparison also reads it.
+query II nosort
+SELECT o.fl_row, (SELECT COUNT(*) FROM fleet i
+  WHERE i.fl_row <= o.fl_row - o.fl_row OR i.fl_row < o.fl_row)
+FROM fleet o WHERE o.fl_row < 3 ORDER BY o.fl_row
+----
+INTEGER	BIGINT
+0	1
+1	1
+2	2
 
 pending SQ13
 query I nosort
