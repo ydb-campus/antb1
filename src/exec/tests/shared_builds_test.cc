@@ -2563,13 +2563,15 @@ TEST_F(SharedBuildsTest, NestedShareRetriesWhenTheParallelDecimalBoundFails) {
   const auto schema = arrow::schema(
       {arrow::field("k", arrow::int64()), arrow::field("v", arrow::decimal64(18, 0))});
   const auto make_fact = [&] {
+    constexpr int64_t kRows = 140;
     std::vector<std::optional<int64_t>> keys;
-    for (int64_t row = 0; row < 140; ++row) {
+    keys.reserve(kRows);
+    for (int64_t row = 0; row < kRows; ++row) {
       keys.emplace_back(row % 7);
     }
     const std::vector<std::optional<std::string>> values(keys.size(), "900000000000000000");
     const auto batch = arrow::RecordBatch::Make(
-        schema, 140, {testing::Int64s(keys), testing::Decimals(18, 0, values)});
+        schema, kRows, {testing::Int64s(keys), testing::Decimals(18, 0, values)});
     return std::make_shared<MemoryTable>(schema, arrow::RecordBatchVector{batch}, /*split=*/true);
   };
   const auto query = NestedSharedJoinQuery("SUM(v)", "AVG(hits)");
