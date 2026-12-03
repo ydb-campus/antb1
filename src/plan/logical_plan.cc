@@ -27,8 +27,8 @@
 #include "antb1/plan/literal.h"
 #include "antb1/plan/types.h"
 
+#include "logical_plan_internal.h"
 #include "predicate_domain.h"
-#include "unnesting.h"
 
 namespace antb1::plan {
 namespace {

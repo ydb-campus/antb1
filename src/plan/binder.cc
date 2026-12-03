@@ -1528,9 +1528,11 @@ bool IsFoldableConstant(const sql::Expr& expr);
 // never NULL as it is: against NULL, IS [NOT] NULL; against a value c, `x = c AND x IS NOT NULL` or
 // `x <> c OR x IS NULL`. std::nullopt when neither side is a literal or a folded constant
 // (RejectCondition refuses both being one).
-std::optional<sql::Expr> LoweredDistinctFrom(const sql::DistinctFromExpr& distinct) {
-  const auto constant = [](const sql::Expr& side) {
-    return std::holds_alternative<sql::Literal>(side) || IsFoldableConstant(side);
+std::optional<sql::Expr> LoweredDistinctFrom(const sql::DistinctFromExpr& distinct,
+                                             const auto& reads_group) {
+  const auto constant = [&](const sql::Expr& side) {
+    return (std::holds_alternative<sql::Literal>(side) || IsFoldableConstant(side)) &&
+           !reads_group(side);
   };
   const bool right_constant = constant(*distinct.right);
   if (!right_constant && !constant(*distinct.left)) {
@@ -1560,6 +1562,10 @@ std::optional<sql::Expr> LoweredDistinctFrom(const sql::DistinctFromExpr& distin
                       .right = sql::Box<sql::Expr>(is_null(distinct.negated)),
                       .op_span = distinct.op_span,
                       .span = distinct.span});
+}
+
+std::optional<sql::Expr> LoweredDistinctFrom(const sql::DistinctFromExpr& distinct) {
+  return LoweredDistinctFrom(distinct, [](const sql::Expr&) { return false; });
 }
 
 // Whether `stmt` aggregates every row it reads rather than projecting them (Shape::kGlobal when it
@@ -2289,8 +2295,9 @@ struct SelectList {
   std::vector<BoundColumn> columns;       // plain columns and stars' columns, in select order
   std::vector<AggregateCall> aggregates;  // aggregates, in select order (hidden ones appended)
   std::vector<Constant> constants;        // constants, in select order
-  std::vector<const sql::Expr*> exprs;    // other expressions, in select order
-  std::vector<BoundColumn> expr_columns;  // per entry of `exprs`: its column (once bound)
+  std::vector<std::size_t> duplicate_literals;  // entries of constants written as INTEGER 42
+  std::vector<const sql::Expr*> exprs;          // other expressions, in select order
+  std::vector<BoundColumn> expr_columns;        // per entry of `exprs`: its column (once bound)
   std::vector<OutputColumn> output;
   // Per output column: its kind and an index into `columns`, `aggregates`, `constants` or `exprs`.
   // A star gives one per column it expands to.
@@ -3319,7 +3326,8 @@ class Binder {
 
   // A function call with its first argument bound by `bind_arg` (the scope's binder).
   template <class BindArg>
-  arrow::Result<Typed> BindFunction(const sql::FunctionCall& call, const BindArg& bind_arg) {
+  arrow::Result<Typed> BindFunction(const sql::FunctionCall& call, const BindArg& bind_arg,
+                                    bool group_output = false) {
     if (IsCoalesce(call)) {
       return BindCoalesce(call, bind_arg);
     }
@@ -3373,7 +3381,9 @@ class Binder {
       if (spec->KindAt(i) == ArgKind::kPrecision) {
         // A constant integer expression of at least 0, as DuckDB's INTEGER precision; any other
         // precision (a negative one, a column) is unsupported.
-        std::optional<arrow::Result<TypedConstant>> folded = FoldTyped(call.args[i]);
+        const auto folded = group_output && ReadsDuplicateGroupValue(call.args[i])
+                                ? std::nullopt
+                                : FoldTyped(call.args[i]);
         if (folded.has_value() && !folded->ok()) {
           return folded->status();
         }
@@ -3793,6 +3803,9 @@ class Binder {
       const auto* ref = std::get_if<sql::ColumnRef>(&call.args[i]);
       const auto alias_key = ref == nullptr ? std::nullopt : RepeatedNamedGroupKey(*ref);
       auto key = alias_key;
+      if (!key && duplicate_group_key_ && IsDuplicateGroupLiteral(call.args[i])) {
+        key = duplicate_group_key_;
+      }
       if (!key && args[i]) {
         key = MatchingGroupKey(*args[i]);
       }
@@ -3860,6 +3873,8 @@ class Binder {
     return kind == ItemKind::kColumn ? KeyOf(select_.columns[index].id) : std::nullopt;
   }
 
+  // A name written after its ordinal denotes the duplicate slot, independently
+  // of the expression and select-item lookups above.
   [[nodiscard]] std::optional<std::size_t> RepeatedNamedGroupKey(const sql::ColumnRef& ref) const {
     if (!ref.qualifier.empty() ||
         scope_.LookUp(ref, visible_).outcome != Lookup::Outcome::kMissing) {
@@ -3877,6 +3892,58 @@ class Binder {
         .node = ConstantExpr{.value = Constant{.type = LogicalType::kInteger, .value = Int128{42}}},
         .type = LogicalType::kInteger,
         .name = "42"});
+  }
+
+  static bool IsDuplicateGroupLiteral(const sql::Literal& literal) {
+    return literal.kind == sql::Literal::Kind::kInteger && !literal.negative &&
+           literal.text == "42";
+  }
+
+  static bool IsDuplicateGroupLiteral(const sql::Expr& expr) {
+    const auto* literal = std::get_if<sql::Literal>(&expr);
+    return literal != nullptr && IsDuplicateGroupLiteral(*literal);
+  }
+
+  [[nodiscard]] std::optional<std::size_t> PaddedDuplicateGroupKey() const {
+    return stmt_.grouping.empty() ? std::nullopt : duplicate_group_key_;
+  }
+
+  [[nodiscard]] bool ReadsDuplicateGroupValue(const sql::Expr& expr) const {
+    if (!PaddedDuplicateGroupKey() || std::holds_alternative<sql::AggregateCall>(expr)) {
+      return false;
+    }
+    if (IsDuplicateGroupLiteral(expr)) {
+      return true;
+    }
+    return std::ranges::any_of(sql::ChildExpressions(expr), [this](const sql::Expr* child) {
+      return ReadsDuplicateGroupValue(*child);
+    });
+  }
+
+  [[nodiscard]] std::optional<sql::Expr> LoweredGroupedDistinctFrom(
+      const sql::DistinctFromExpr& distinct, bool input) const {
+    return LoweredDistinctFrom(
+        distinct, [&](const sql::Expr& side) { return !input && ReadsDuplicateGroupValue(side); });
+  }
+
+  [[nodiscard]] bool InListReadsDuplicateGroupValue(const sql::Expr& expr) const {
+    const auto* in = std::get_if<sql::InExpr>(&expr);
+    return in != nullptr && PaddedDuplicateGroupKey() &&
+           std::ranges::any_of(in->list, [this](const sql::Expr& value) {
+             return ReadsDuplicateGroupValue(value);
+           });
+  }
+
+  [[nodiscard]] std::optional<std::size_t> GroupedLiteralKey(std::size_t constant) const {
+    return std::ranges::contains(select_.duplicate_literals, constant) ? PaddedDuplicateGroupKey()
+                                                                       : std::nullopt;
+  }
+
+  [[nodiscard]] std::optional<Typed> GroupedLiteralItem(std::size_t item) const {
+    if (const auto key = GroupedLiteralKey(select_.items[item].second)) {
+      return ColumnLeaf(key_ids_[*key], LogicalType::kInteger, select_.output[item].name, false);
+    }
+    return std::nullopt;
   }
 
   Typed RepeatedGroupAliasValue(const sql::ColumnRef& ref, std::size_t key) const {
@@ -3941,7 +4008,9 @@ class Binder {
       if (IsGroupingCall(call)) {
         return binder.GroupingOutput(call);
       }
-      return binder.BindFunction(call, [this](const sql::Expr& e) { return binder.BindOutput(e); });
+      return binder.BindFunction(
+          call, [this](const sql::Expr& e) { return binder.BindOutput(e); },
+          /*group_output=*/true);
     }
     arrow::Result<Typed> operator()(const sql::CaseExpr& c) const {
       return binder.BindCase(
@@ -3951,7 +4020,9 @@ class Binder {
       return binder.BindExtract(e, [this](const sql::Expr& x) { return binder.BindOutput(x); });
     }
     arrow::Result<Typed> operator()(const sql::CastExpr& cast) const {
-      return binder.BindCast(cast, [this](const sql::Expr& e) { return binder.BindOutput(e); });
+      return binder.BindCast(
+          cast, [this](const sql::Expr& e) { return binder.BindOutput(e); },
+          /*group_output=*/true);
     }
     // A scalar subquery's value, in HAVING's slot (ADR 0041's decision 9).
     arrow::Result<Typed> operator()(const sql::SubqueryExpr& s) const {
@@ -3965,6 +4036,9 @@ class Binder {
   // An expression over the aggregation's output: a subexpression equal to a GROUP BY key is that
   // key, an aggregate its column; any other column is a bind error.
   arrow::Result<Typed> BindOutput(const sql::Expr& expr) {
+    if (const auto key = PaddedDuplicateGroupKey(); key && IsDuplicateGroupLiteral(expr)) {
+      return ColumnLeaf(key_ids_[*key], LogicalType::kInteger, "42", false);
+    }
     if (const auto* ref = std::get_if<sql::ColumnRef>(&expr); ref != nullptr) {
       if (const auto key = RepeatedNamedGroupKey(*ref)) {
         return RepeatedGroupAliasValue(*ref, *key);
@@ -4258,7 +4332,8 @@ class Binder {
   template <class BindFn>
   arrow::Result<Typed> BindCoalesce(const sql::FunctionCall& call, const BindFn& bind);
   template <class BindFn>
-  arrow::Result<Typed> BindCast(const sql::CastExpr& cast, const BindFn& bind);
+  arrow::Result<Typed> BindCast(const sql::CastExpr& cast, const BindFn& bind,
+                                bool group_output = false);
   struct Moved {
     enum class Outcome : std::uint8_t { kCompare, kFalse, kNotNull };
     ExprPtr operand;  // bound
@@ -4346,6 +4421,9 @@ class Binder {
     }
     const auto [kind, index] = select_.items[*alias];
     if (kind == ItemKind::kConstant) {
+      if (auto grouped = GroupedLiteralItem(*alias)) {
+        return *std::move(grouped);
+      }
       const Constant& constant = select_.constants[index];
       return Leaf(Expr{.node = ConstantExpr{.value = constant},
                        .type = constant.type,
@@ -4752,6 +4830,7 @@ class Binder {
   std::vector<std::uint8_t> select_group_keys_;  // per key with grouping sets: named or ordinal
   std::vector<std::optional<std::size_t>> group_key_of_item_;  // per item: its original slot
   std::vector<std::optional<std::size_t>> repeated_named_group_keys_;
+  std::optional<std::size_t> duplicate_group_key_;  // last synthesized INTEGER 42
   // GROUP BY in grouping-set syntax (ADR 0038): each set as indices into keys_, ascending, in
   // DuckDB's order, duplicates kept; empty for a plain GROUP BY.
   std::vector<std::vector<std::size_t>> grouping_sets_;
@@ -4987,6 +5066,9 @@ arrow::Status Binder::BindSelectList() {
                              .null_item = null_item});
       list.items.emplace_back(ItemKind::kConstant, list.constants.size());
       list.implicit_names.emplace_back();
+      if (HasGroupBy(stmt_) && IsDuplicateGroupLiteral(*lit)) {
+        list.duplicate_literals.push_back(list.constants.size());
+      }
       list.constants.push_back(std::move(constant.first));
       continue;
     }
@@ -5421,10 +5503,14 @@ struct Binder::BindConditionOf {
     // of its own type, which DuckDB casts the operand to (MoveConstants).
     for (const bool left : {true, false}) {
       const sql::Expr& side = left ? *binary.left : *binary.right;
-      if (std::holds_alternative<sql::Literal>(side) || !IsFoldableConstant(side)) {
+      if (std::holds_alternative<sql::Literal>(side) || !IsFoldableConstant(side) ||
+          (!input && binder.ReadsDuplicateGroupValue(side))) {
         continue;
       }
       ARROW_ASSIGN_OR_RAISE(sql::Literal folded, FoldConstant(side));
+      if (!input && binder.PaddedDuplicateGroupKey() && IsDuplicateGroupLiteral(folded)) {
+        continue;
+      }
       sql::BinaryExpr literal = binary;
       (left ? literal.left : literal.right) = sql::Box<sql::Expr>(sql::Expr(std::move(folded)));
       BindConditionOf typed = *this;
@@ -5434,8 +5520,13 @@ struct Binder::BindConditionOf {
       return typed(literal);
     }
     const sql::CompareOp op = SqlCompareOp(binary.op);
-    const auto* left_literal = std::get_if<sql::Literal>(&*binary.left);
-    const auto* right_literal = std::get_if<sql::Literal>(&*binary.right);
+    const auto literal_of = [&](const sql::Expr& operand) {
+      return !input && binder.PaddedDuplicateGroupKey() && IsDuplicateGroupLiteral(operand)
+                 ? nullptr
+                 : std::get_if<sql::Literal>(&operand);
+    };
+    const auto* left_literal = literal_of(*binary.left);
+    const auto* right_literal = literal_of(*binary.right);
     if (right_literal != nullptr || left_literal != nullptr) {
       const sql::Expr& operand_expr = right_literal != nullptr ? *binary.left : *binary.right;
       const sql::Literal& literal = right_literal != nullptr ? *right_literal : *left_literal;
@@ -5509,7 +5600,8 @@ struct Binder::BindConditionOf {
   // [NOT] NULL; IS NOT DISTINCT FROM a value keeps the rows `=` keeps, a NULL failing both. The
   // rest (IS DISTINCT FROM a value, an OR, and any nested one) BindBool binds lowered.
   arrow::Result<Predicate> operator()(const sql::DistinctFromExpr& distinct) const {
-    if (const std::optional<sql::Expr> lowered = LoweredDistinctFrom(distinct)) {
+    if (const std::optional<sql::Expr> lowered =
+            binder.LoweredGroupedDistinctFrom(distinct, input)) {
       if (nested) {
         return arrow::Status::Invalid("a nested IS [NOT] DISTINCT FROM a constant binds lowered");
       }
@@ -5745,7 +5837,8 @@ arrow::Result<Typed> Binder::BindBool(const sql::Expr& expr, const BindFn& bind,
   }
   if (const auto* in = std::get_if<sql::InExpr>(&expr);
       in != nullptr &&
-      std::ranges::any_of(in->list, [](const sql::Expr& v) { return HoldsSubquery(v); })) {
+      (std::ranges::any_of(in->list, [](const sql::Expr& v) { return HoldsSubquery(v); }) ||
+       (!input && InListReadsDuplicateGroupValue(expr)))) {
     // An IN list that holds a subquery's value (ADR 0041's SQ1): the OR of its equalities, which
     // is IN exactly in three-valued logic, under a NOT for NOT IN; checked against DuckDB's typing
     // of the list in one type first (CheckInListTypes).
@@ -5810,7 +5903,7 @@ arrow::Result<Typed> Binder::BindBool(const sql::Expr& expr, const BindFn& bind,
     // keeps one comparison, whose constants it moves as for = and <> (MoveConstants, `distinct`):
     // so the null test reads the operand they leave, which is NULL exactly where the operand as
     // written is, and computes nothing that comparison does not.
-    if (const std::optional<sql::Expr> lowered = LoweredDistinctFrom(*distinct)) {
+    if (const std::optional<sql::Expr> lowered = LoweredGroupedDistinctFrom(*distinct, input)) {
       const auto* both = std::get_if<sql::BinaryExpr>(&*lowered);
       if (both == nullptr) {
         ARROW_ASSIGN_OR_RAISE(const Typed bound, BindBool(*lowered, bind, input));
@@ -6049,7 +6142,8 @@ arrow::Result<LogicalType> DecimalCaseType(const std::vector<Typed>& values,
       if (string_literal == nullptr) {
         string_literal = &expr;
       }
-    } else if (const auto literal = CaseIntegerLiteral(expr)) {
+    } else if (const auto literal =
+                   IsConstantExpr(*values[i].expr) ? CaseIntegerLiteral(expr) : std::nullopt) {
       next = Folded{.kind = kInteger, .type = literal->type, .value = literal->value};
     }
     if (first && first_kept) {
@@ -6383,7 +6477,8 @@ std::optional<arrow::Result<Constant>> CastConstant(const sql::Expr& expr, Logic
 // constant DuckDB would fail to convert.
 // Named as DuckDB names a cast.
 template <class BindFn>
-arrow::Result<Typed> Binder::BindCast(const sql::CastExpr& cast, const BindFn& bind) {
+arrow::Result<Typed> Binder::BindCast(const sql::CastExpr& cast, const BindFn& bind,
+                                      bool group_output) {
   ARROW_ASSIGN_OR_RAISE(const std::optional<CastTarget> target, CastTargetOf(cast));
   if (!target.has_value()) {
     return UnsupportedError(std::format("CAST to {} is not supported", Clip(TypeText(cast))),
@@ -6402,7 +6497,9 @@ arrow::Result<Typed> Binder::BindCast(const sql::CastExpr& cast, const BindFn& b
     return folded.has_value() && folded->ok() && (*folded)->type == to;
   }();
   if (std::optional<arrow::Result<Constant>> constant =
-          own_type ? std::nullopt : CastConstant(*cast.operand, to)) {
+          own_type || (group_output && ReadsDuplicateGroupValue(*cast.operand))
+              ? std::nullopt
+              : CastConstant(*cast.operand, to)) {
     ARROW_ASSIGN_OR_RAISE(Constant value, *std::move(constant));
     return Leaf(Expr{.node = ConstantExpr{.value = std::move(value)}, .type = to, .name = name});
   }
@@ -8485,7 +8582,7 @@ arrow::Status Binder::BindValueConjunct(const sql::Expr& conjunct, SourceSpan el
   SlotFilter filter{.exprs = {}, .ids = {}, .filter = {}, .span = conjunct.span()};
   in_slot_ = &filter;
   const arrow::Status status = [&] -> arrow::Status {
-    if (IsCompound(conjunct) && group) {
+    if (group && (IsCompound(conjunct) || InListReadsDuplicateGroupValue(conjunct))) {
       ARROW_ASSIGN_OR_RAISE(
           const Typed condition,
           BindBool(
@@ -9101,14 +9198,15 @@ arrow::Status Binder::BindGroupBy() {
     }
     if (separate_keys) {
       const auto input = InputColumn(DuplicateGroupValue());
-      // Only the written key may name this slot. A different expression can
-      // fold to the same constant without grouping by it.
+      // Only the literal or its named key may address this slot. A different
+      // expression can fold to the same value without grouping by it.
       key = append(ColumnLeaf(input.id, input.type, input.name, false), /*from_item=*/true);
     } else {
       // The constant never splits a plain group. Compute it above grouping only
       // when a consumer references the duplicate name.
       key = other;
     }
+    duplicate_group_key_ = key;
     if (named) {
       if (repeated_named_group_keys_.empty()) {
         repeated_named_group_keys_.resize(select_.items.size());
@@ -9415,7 +9513,7 @@ arrow::Result<std::optional<Typed>> Binder::ItemOutput(std::size_t i) {
   const auto [kind, index] = select_.items[i];
   switch (kind) {
     case ItemKind::kConstant:
-      return std::nullopt;
+      return GroupedLiteralItem(i);
     case ItemKind::kAggregate:
       return std::optional(ColumnLeaf(select_.aggregates[index].id, select_.aggregates[index].type,
                                       select_.output[i].name, false));
@@ -9458,7 +9556,7 @@ arrow::Result<std::optional<Typed>> Binder::ResolveHavingName(const sql::ColumnR
   if (!alias.has_value()) {
     return std::nullopt;
   }
-  if (select_.items[*alias].first == ItemKind::kConstant) {
+  if (select_.items[*alias].first == ItemKind::kConstant && !GroupedLiteralItem(*alias)) {
     return UnsupportedError("HAVING on a constant select item is not supported", ref.span);
   }
   if (has_windows_ && select_.items[*alias].first == ItemKind::kExpression) {
@@ -9594,7 +9692,7 @@ arrow::Status Binder::BindGroupConjunct(const sql::Expr& conjunct, const BindFn&
     }
     return BindValueConjunct(conjunct, span, /*group=*/true);
   }
-  if (IsCompound(conjunct)) {
+  if (IsCompound(conjunct) || InListReadsDuplicateGroupValue(conjunct)) {
     ARROW_ASSIGN_OR_RAISE(const Typed condition, BindBool(conjunct, bind, /*input=*/false));
     having_.push_back(IsTrue(HavingColumn(condition), span));
     return arrow::Status::OK();
@@ -10184,7 +10282,11 @@ LogicalPlan Binder::Assemble() {
           column.id = select_.aggregates[index].id;
           break;
         case ItemKind::kConstant:
-          constant = select_.constants[index];
+          if (const auto key = GroupedLiteralKey(index)) {
+            column.id = key_ids_[*key];
+          } else {
+            constant = select_.constants[index];
+          }
           break;
         case ItemKind::kExpression:
           column.id = select_.expr_columns[index].id;

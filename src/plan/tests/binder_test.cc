@@ -1108,6 +1108,14 @@ INSTANTIATE_TEST_SUITE_P(
         ErrorCase{"SELECT i16 FROM t WHERE i32 = (SELECT COUNT(*) FROM u WHERE u.i64 = t.i64 "
                   "OFFSET 1)",
                   kUnsupported, "(", "with LIMIT or OFFSET"},
+        ErrorCase{"SELECT (SELECT COUNT(*) FROM u GROUP BY t.i32 LIMIT 0) FROM t", kUnsupported,
+                  "(", "with LIMIT or OFFSET"},
+        ErrorCase{"SELECT (SELECT COUNT(*) FROM u GROUP BY t.i32 OFFSET 1) FROM t", kUnsupported,
+                  "(", "with LIMIT or OFFSET"},
+        ErrorCase{"SELECT (SELECT COUNT(*) FROM u GROUP BY u.i32, t.i32 LIMIT 1) FROM t",
+                  kUnsupported, "t.i32", "supported only in WHERE"},
+        ErrorCase{"SELECT i32 AS k, ROUND(AVG(i32), 42) FROM t GROUP BY ROLLUP(1, k)", kUnsupported,
+                  "42", "precision other than an integer constant"},
         // A HAVING is answered, as a CASE over the block's value (ADR 0041's SQ6). An IN or NOT IN
         // conjunct of it binds in full, so its bind errors come first, as in DuckDB; the unnesting
         // refuses it afterwards (unnesting_test).
@@ -3071,6 +3079,33 @@ TEST(BinderTest, KeylessScalarChecksCardinalityWhileProbing) {
   EXPECT_EQ(plan.find("Join INNER"), std::string::npos) << plan;
 }
 
+TEST(BinderTest, GroupedExistenceReadsOnlyOneIndependentRow) {
+  const auto bound =
+      BindSql("SELECT i32 FROM t WHERE EXISTS (SELECT 1 FROM u GROUP BY t.i32)", MakeCatalog());
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto optimized = Optimize(*bound);
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+  const auto plan = Explain(*optimized);
+  EXPECT_NE(plan.find("Limit 1"), std::string::npos) << plan;
+  EXPECT_EQ(plan.find("GroupAggregate"), std::string::npos) << plan;
+}
+
+TEST(BinderTest, BindingSortKeepsOnlyCheckedKeysThatWouldOtherwiseBeDropped) {
+  const Catalog catalog = MakeCatalog();
+  for (const std::string_view key : {"COUNT(*)", "1"}) {
+    const auto bound =
+        BindSql(std::format("SELECT (SELECT CAST(COUNT(*) AS SMALLINT) FROM u GROUP BY t.i32 "
+                            "ORDER BY {} LIMIT 1) FROM t",
+                            key),
+                catalog);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto optimized = Optimize(*bound);
+    ASSERT_TRUE(optimized.ok()) << optimized.status();
+    const auto plan = Explain(*optimized);
+    EXPECT_EQ(plan.find("Sort"), std::string::npos) << plan;
+  }
+}
+
 TEST(BinderTest, RefusesAnUnsafeDistantAggregateArgument) {
   const Catalog catalog = MakeCatalog();
   for (const std::string_view sql : {
@@ -3099,6 +3134,10 @@ TEST(BinderTest, BindingGroupsRefuseUnsafeDomainInputs) {
   for (const std::string_view sql : {
            "SELECT o.k FROM (SELECT i64 // i32 AS k FROM t) o "
            "WHERE EXISTS (SELECT COUNT(*) FROM u GROUP BY o.k)",
+           "SELECT COUNT(*) FROM (SELECT CAST(i32 AS SMALLINT) AS k FROM t) o "
+           "WHERE EXISTS (SELECT 1 FROM u WHERE i32 < 0 GROUP BY o.k)",
+           "SELECT COUNT(*) FROM t WHERE EXISTS (SELECT 1 "
+           "FROM (SELECT i32 FROM u WHERE i64 // i32 > 0) i GROUP BY t.i32)",
            "SELECT t.i32 FROM t WHERE EXISTS (SELECT COUNT(*) "
            "FROM (SELECT i32 FROM u WHERE i64 // i32 > 0) i GROUP BY t.i32)",
            "SELECT o.k, o.mean FROM (SELECT MAX(i32) AS k, AVG(d) AS mean FROM t) o "

@@ -3399,7 +3399,7 @@ statement error ([Nn]o function matches|SUM needs a numeric column)
 SELECT (SELECT SUM(o.u) FROM edge i) FROM edge o
 
 # An enclosing key does not turn a checked local aggregate argument into a literal.
-statement error
+statement error Overflow in addition
 SELECT o.id FROM edge o WHERE EXISTS (
   SELECT COUNT(*) FROM edge i GROUP BY o.id HAVING MAX(o.id + 2147483647) >= 0)
 
@@ -3559,6 +3559,39 @@ query I nosort
 SELECT o.id FROM edge o WHERE o.id < 3 AND EXISTS (
   SELECT COUNT(*) FROM edge i WHERE i.id = o.id
   GROUP BY o.id HAVING SUM(CAST(o.id AS HUGEINT)) >= 0)
+ORDER BY o.id
+----
+INTEGER
+0
+1
+2
+
+# An aggregate-free group tests independent row presence, even for NULL bindings.
+query I nosort
+SELECT COUNT(*) FROM riders o WHERE EXISTS (SELECT 1 FROM cities i GROUP BY o.rd_city)
+----
+BIGINT
+240
+
+query I nosort
+SELECT COUNT(*) FROM riders o WHERE NOT EXISTS (SELECT 1 FROM empty i GROUP BY o.rd_city)
+----
+BIGINT
+240
+
+query I nosort
+SELECT o.id FROM edge o WHERE o.id < 3 AND NOT EXISTS (
+  SELECT 1 FROM edge i GROUP BY o.id OFFSET 1)
+ORDER BY o.id
+----
+INTEGER
+0
+1
+2
+
+query I nosort
+SELECT o.id FROM edge o WHERE o.id < 3 AND NOT EXISTS (
+  SELECT 1 FROM edge i GROUP BY o.id HAVING 0 IS NULL)
 ORDER BY o.id
 ----
 INTEGER

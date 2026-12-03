@@ -29,6 +29,7 @@
 #include "compute_safety.h"
 #include "join_order.h"
 #include "key_type.h"
+#include "logical_plan_internal.h"
 #include "strictness.h"
 
 // The unnesting pass (ADR 0023; ADR 0041's decisions 16 to 20), the first and only fallible step of
@@ -4702,6 +4703,38 @@ bool HasKeylessPairJoin(const LogicalNodePtr& node) {
   return std::ranges::any_of(InputsOf(*node), HasKeylessPairJoin);
 }
 
+// Group keys and aggregate arguments remain live without a sort. Trace the
+// sort's own columns through the maps above grouping to keep checked expressions.
+bool BindingSortNeedsEvaluation(const SortNode& sort, std::span<const BoundColumn> projected) {
+  std::vector<ColumnId> reads;
+  for (const SortKey& key : sort.keys) {
+    if (std::ranges::find(projected, key.column.id, &BoundColumn::id) == projected.end()) {
+      reads.push_back(key.column.id);
+    }
+  }
+  auto input = sort.input;
+  while (!reads.empty()) {
+    if (const auto* compute = std::get_if<ComputeNode>(input.get())) {
+      for (std::size_t i = 0; i < compute->ids.size(); ++i) {
+        if (!std::ranges::contains(reads, compute->ids[i])) {
+          continue;
+        }
+        const Expr& expr = *compute->exprs[i];
+        if (!CanEvaluateOnUnmatchedRow(expr, compute->input)) {
+          return true;
+        }
+        CollectColumnIds(expr, reads);
+      }
+      input = compute->input;
+    } else if (const auto* filter = std::get_if<FilterNode>(input.get())) {
+      input = filter->input;
+    } else {
+      return !std::holds_alternative<GroupAggregateNode>(*input);
+    }
+  }
+  return false;
+}
+
 // A grouped EXISTS (or an OFFSET) keeps its rows partitioned by the representatives, through
 // every Project and aggregation. The correlation filter is substituted below them, so HAVING
 // and DISTINCT operate on the same rows as a separately evaluated block for each outer binding.
@@ -4795,7 +4828,25 @@ arrow::Result<Rewritten> PartitionedBlock(const Correlation& correlation, const 
   for (const Step& step : std::ranges::reverse_view(spine.steps)) {
     switch (step.role) {
       case Role::kDropped:
-        break;  // existence, including OFFSET, does not depend on row order
+        if (single && grouped_on_bindings) {
+          const auto* project = std::get_if<ProjectNode>(correlation.join.right.get());
+          const auto projected =
+              project == nullptr ? std::span<const BoundColumn>{} : std::span{project->columns};
+          if (const auto* sort = std::get_if<SortNode>(step.node.get());
+              sort != nullptr && BindingSortNeedsEvaluation(*sort, projected)) {
+            // The order of one row per binding is immaterial, but computing an
+            // ORDER BY item can still fail after that binding's HAVING.
+            SortNode out = *sort;
+            out.input = std::move(right);
+            for (SortKey& key : out.keys) {
+              if (const auto found = carried.find(key.column.id); found != carried.end()) {
+                key.column.id = found->second.id;
+              }
+            }
+            right = Make(std::move(out));
+          }
+        }
+        break;
       case Role::kMap:
         if (const auto* project = std::get_if<ProjectNode>(step.node.get())) {
           ProjectNode out = *project;
@@ -5294,6 +5345,21 @@ arrow::Result<Rewritten> ExistsJoin(const Correlation& correlation) {
   const auto spine = Descend(Mode::kPartitioned, input, &declined, correlation.outer);
   if (!spine.has_value()) {
     return correlation.RefuseShape();
+  }
+  const auto* group = BindingGroup(*spine, correlation.outer);
+  if (group != nullptr && offset == 0 && spine->filter == nullptr && group->aggregates.empty() &&
+      group->input == spine->below &&
+      std::ranges::all_of(spine->steps,
+                          [](const Step& step) {
+                            return step.role == Role::kGroup ||
+                                   std::holds_alternative<ProjectNode>(*step.node);
+                          }) &&
+      FirstUnsafeInnerNode(spine->below, /*guarded=*/true) == nullptr &&
+      FirstUnsafeInnerNode(correlation.join.left, /*guarded=*/true) == nullptr &&
+      !HasOrderSensitiveAggregate(spine->below)) {
+    // Every binding has a group exactly when the same independent input has a
+    // row. The plain existence join can stop reading after its first row.
+    return LiftJoin(correlation, Spine{.below = spine->below});
   }
   if (std::ranges::any_of(spine->steps,
                           [](const Step& step) { return step.role == Role::kStatic; })) {

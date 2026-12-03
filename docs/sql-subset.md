@@ -116,7 +116,9 @@ SELECT date_trunc('month', tr_day) AS m, MIN(tr_fare) FROM trips GROUP BY 1 ORDE
   Aliases of other select expressions and aliases inside an enclosing aggregate's argument still exit 4.
   A bare name that refers to a whole FROM row also exits 4. If a GROUP BY ordinal precedes the same
   item's named key, the alias reads DuckDB's duplicate grouping key, INTEGER 42, or NULL when a
-  grouping set omits that key. The selected item still reads its original grouping key.
+  grouping set omits that key. The selected item still reads its original grouping key. A written
+  INTEGER literal `42` above grouping reads the last synthesized key and follows its NULL padding.
+  A function argument that requires a constant, such as ROUND precision, still requires a constant.
   Other unsupported placements exit 4, including an `IN` subquery outside a condition (a BOOLEAN value,
   `SELECT x IN (query)` or `(x IN (query)) IS NULL`), one whose `x` is the `NULL` literal, reads an enclosing
   block or is correlated, every quantified comparison but `= ANY`, `= SOME` and `<> ALL` (or `!= ALL`) over a
