@@ -6152,10 +6152,9 @@ std::optional<MembershipArms> SplitMembershipArms(const LogicalNode& node) {
 }
 
 Rewritten CombineMembershipArms(const Correlation& correlation, JoinNode join,
-                                const LogicalNodePtr& independent) {
+                                const LogicalNodePtr& independent, const JoinKey& membership) {
   const auto& dependent = correlation.join;
-  const auto& membership = *dependent.membership;
-  const auto fresh_mark = [&]() {
+  const auto fresh_mark = [&] {
     auto& id = correlation.last_id;
     id = ColumnId{std::to_underlying(id) + 1};
     return BoundColumn{.id = id, .name = "union_membership", .type = LogicalType::kBoolean};
@@ -6231,8 +6230,10 @@ arrow::Result<Rewritten> UnionJoin(const Correlation& correlation) {
     return correlation.Refuse("with a potentially failing or order-sensitive UNION input");
   }
   UnionBindings domain(correlation, std::move(source), columns);
-  const bool existence = correlation.mode == Mode::kLift && !dependent.membership;
-  const int64_t witness_limit = existence ? 1 : (Traits(dependent.kind).single_match ? 2 : 0);
+  int64_t witness_limit = Traits(dependent.kind).single_match ? 2 : 0;
+  if (correlation.mode == Mode::kLift && !dependent.membership) {
+    witness_limit = 1;
+  }
   auto split = dependent.membership ? SplitMembershipArms(*dependent.right) : std::nullopt;
   if (split && dependent.kind != JoinKind::kSemi && UnsafeToClone(split->correlated)) {
     split.reset();
@@ -6249,16 +6250,17 @@ arrow::Result<Rewritten> UnionJoin(const Correlation& correlation) {
   for (std::size_t i = 0; i < columns.size(); ++i) {
     join.keys.push_back({.left = columns[i], .right = rows.bindings[i], .null_equal = true});
   }
-  if (split) {
-    return CombineMembershipArms(correlation, std::move(join), split->independent);
-  }
-  if (dependent.membership && dependent.kind == JoinKind::kNullAwareMark) {
-    if (UnsafeToClone(rows.node)) {
-      return correlation.Refuse("whose UNION membership set cannot be replayed");
+  if (const auto& membership = dependent.membership; membership) {
+    if (split) {
+      return CombineMembershipArms(correlation, std::move(join), split->independent, *membership);
     }
-    return Rewritten{
-        .node = MembershipLookups(std::move(join), *dependent.membership, correlation.last_id),
-        .right = rows.node};
+    if (dependent.kind == JoinKind::kNullAwareMark) {
+      if (UnsafeToClone(rows.node)) {
+        return correlation.Refuse("whose UNION membership set cannot be replayed");
+      }
+      return Rewritten{.node = MembershipLookups(std::move(join), *membership, correlation.last_id),
+                       .right = rows.node};
+    }
   }
   return MembershipNode(correlation, std::move(join));
 }
