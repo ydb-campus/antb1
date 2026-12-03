@@ -1170,18 +1170,31 @@ TEST(UnnestingTest, CorrelatedUnionRefusesUnsupportedBindingInputs) {
   constexpr std::string_view kPrefix = "SELECT t.i16 FROM t WHERE EXISTS ";
   for (const auto& [subquery, message] :
        {std::pair{"(SELECT u.i16 FROM u WHERE u.d < t.d UNION SELECT i16 FROM ok)",
-                  "unsupported UNION binding type"},
+                  "unsupported set-operation binding type"},
         std::pair{"(SELECT u.i16 FROM u WHERE u.i16 = t.i16 "
                   "UNION SELECT CAST(u.i64 AS SMALLINT) FROM u)",
-                  "potentially failing or order-sensitive UNION input"},
+                  "potentially failing or order-sensitive set-operation input"},
         std::pair{"(SELECT i16 FROM ok "
                   "UNION (SELECT u.i16 FROM u WHERE u.i16 = t.i16 LIMIT 1))",
-                  "unsupported correlated UNION arm"},
-        std::pair{"(SELECT i16 FROM u UNION "
-                  "(SELECT i16 FROM u EXCEPT SELECT ok.i16 FROM ok WHERE ok.i16 = t.i16))",
-                  "EXCEPT or INTERSECT mixed into a correlated UNION DISTINCT"}}) {
+                  "unsupported correlated set-operation arm"}}) {
     const auto refusal = RefusalOf(std::format("{}{}", kPrefix, subquery), unchanged);
     EXPECT_TRUE(refusal.contains(message)) << subquery << ": " << refusal;
+  }
+}
+
+TEST(UnnestingTest, CorrelatedSetOperationsUseExistenceOfIndependentRightRows) {
+  for (const auto& [operation, join] :
+       {std::pair{"EXCEPT", "Join ANTI build=right keys=["},
+        std::pair{"INTERSECT", "Join SEMI build=right keys=["},
+        std::pair{"INTERSECT ALL", "Join SEMI build=right keys=["}}) {
+    const auto plan = UnnestedOf(
+        std::format("SELECT t.i16 FROM t WHERE EXISTS (SELECT u.i16 FROM u WHERE u.i16 = t.i16 "
+                    "{} SELECT ok.i16 FROM ok)",
+                    operation));
+    EXPECT_TRUE(plan.text.contains("SetOperation inputs=1")) << plan.text;
+    EXPECT_TRUE(plan.text.contains(join)) << plan.text;
+    EXPECT_TRUE(plan.text.contains("IS NOT DISTINCT FROM")) << plan.text;
+    EXPECT_FALSE(plan.text.contains("Limit 1")) << plan.text;
   }
 }
 

@@ -2911,12 +2911,10 @@ INTEGER	VARCHAR
 1	none
 2	none
 
-# ---- DuckDB only until correlated set operations get a PR (ADR 0041's SQ15) ----
+# ---- Correlated set operations (ADR 0041's SQ15) ----
 
-# A UNION ALL of two correlated arms under OR, and NOT EXISTS over an EXCEPT whose right arm is uncorrelated. antb1
-# refuses both at the compound ("a correlated subquery over a UNION ALL", "over an EXCEPT"). DuckDB: cities 1, 2, 3, 4
-# and 6; then 3, 4, 5 and 6 (city 3's riders are all gold or plus).
-onlyif duckdb
+# A UNION ALL of two correlated arms under OR, and NOT EXISTS over an EXCEPT whose right arm is
+# independent.
 query I nosort
 SELECT c.ct_id FROM cities c WHERE c.ct_id = 6 OR EXISTS (SELECT r.rd_id FROM riders r WHERE r.rd_city = c.ct_id
 UNION ALL SELECT d.dv_id FROM drivers d WHERE d.dv_city = c.ct_id) ORDER BY 1
@@ -2928,7 +2926,6 @@ SMALLINT
 4
 6
 
-onlyif duckdb
 query I nosort
 SELECT c.ct_id FROM cities c WHERE NOT EXISTS (SELECT r.rd_tier FROM riders r WHERE r.rd_city = c.ct_id
 EXCEPT SELECT g.rd_tier FROM riders g WHERE g.rd_tier <> 'basic') ORDER BY 1

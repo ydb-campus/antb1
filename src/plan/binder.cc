@@ -47,7 +47,6 @@
 #include "compute_safety.h"
 #include "join_order.h"
 #include "key_type.h"
-#include "logical_plan_internal.h"
 #include "or_factoring.h"
 #include "relation_count.h"
 #include "scope.h"
@@ -7369,19 +7368,7 @@ arrow::Result<Binder::SubqueryBlock> Binder::BindSubqueryBlock(const SubqueryCon
                             form.subquery->op_span);
   }
   const sql::SelectStatement& query = *form.subquery->query;
-  const auto correlated_compound = [&] -> std::optional<Rejection> {
-    if (!correlated || query.set_operation.empty() || IsUnionRooted(*bound.plan.root)) {
-      return std::nullopt;
-    }
-    // SQ15 handles mixed compounds and correlated EXCEPT / INTERSECT separately.
-    return Rejection{.span = form.subquery->op_span,
-                     .message = std::format("a correlated subquery over {} is not supported",
-                                            CompoundName(query))};
-  };
   if (form.exists()) {
-    if (auto r = correlated_compound()) {
-      return Reject(*r);
-    }
     // The scope gate sees expressions of the current block. An admitted projected input can
     // supply the free variables from below its FROM item, so check the bound plan as well.
     if (correlated && having && !grouped_value && !reads_only_aggregates) {
@@ -7446,9 +7433,6 @@ arrow::Result<Binder::SubqueryBlock> Binder::BindSubqueryBlock(const SubqueryCon
                                                    column.name, column.unsupported_type)});
   }
   const LogicalType type = *column.type;
-  if (auto r = correlated_compound()) {
-    return Reject(*r);
-  }
   if (correlated && form.scalar() && (query.limit.has_value() || query.offset.has_value())) {
     const auto* limit = std::get_if<LimitNode>(bound.plan.root.get());
     if (limit == nullptr || limit->limit <= 0 || limit->offset != 0 ||

@@ -381,14 +381,16 @@ and `OFFSET` -- the outermost compound's, or a parenthesized one's -- are unsupp
 them, after any construct in its branches that is unsupported anyway, until ADR 0036's X5; a parenthesized block's own
 are answered. A compound as the query of a scalar or `EXISTS` subquery is answered where no arm reads an enclosing
 block (X6, [ADR 0041](adr/0041-subqueries-and-decorrelation.md)'s SQ4a). An uncorrelated membership subquery can
-also read a compound (SQ7b). Correlated `UNION ALL` and `UNION DISTINCT` work in scalar, existence and membership
-subqueries (SQ15). Each arm evaluates for the enclosing binding, and DISTINCT removes duplicates within that
-binding. A scalar checks cardinality after the union. A static aggregate arm produces one row on an empty
-binding unless its HAVING rejects that row (see D40). An empty set and NULL items follow the usual membership rules.
+also read a compound (SQ7b). Correlated `UNION`, `EXCEPT`, and `INTERSECT` work in scalar, existence, and
+membership subqueries (SQ15), in both ALL and DISTINCT forms and in mixed expressions. Every arm evaluates for the
+enclosing binding. DISTINCT operations compare rows within that binding, and ALL operations use each arm's
+multiplicity within that binding. A scalar checks cardinality after the whole expression. A static aggregate arm
+produces one row on an empty binding unless its HAVING rejects that row (see D40). An empty set and NULL items
+follow the usual membership rules.
 The binding keys must support hash equality, and both the binding source and the arms must be safe to evaluate
-before the join back. A correlated arm can filter, project and aggregate. Per-binding limits, correlated joins and
-grouping sets inside an arm still exit 4. A correlated set expression that combines `UNION DISTINCT` with
-`EXCEPT` or `INTERSECT` also exits 4. An independent set expression on one side of `UNION ALL` is supported.
+before the join back. A correlated arm can filter, project and aggregate. Membership marks also require a set that
+can be replayed safely. An independently limited arm can therefore cause a membership mark to exit 4. Per-binding
+limits, correlated joins and grouping sets inside an arm still exit 4.
 A compound in the FROM list of a subquery's query is answered. A compound in a CTE that nothing references
 is never checked or bound, tail included, as no such CTE is.
 
@@ -2261,7 +2263,7 @@ compare against DuckDB, so an unregistered difference is a bug.
 | D37 | An `ORDER BY` expression over the alias of a select item that holds a subquery | binds the item's expression again inside the `ORDER BY` expression, which reads the same value or mark, one join (ADR 0041's decision 10), a correlated value's too (SQ5b), and answers: `SELECT ct_id, (SELECT COUNT(*) FROM cities) AS n FROM cities ORDER BY n - ct_id` | a bind error, `Alias "n" referenced in a SELECT clause - but the expression has a subquery`, where the item still holds the value once its `GROUP BY` keys and aggregates are taken out; it answers the alias alone, the item's position, and the alias of a `GROUP BY` key or of an aggregate over a value | `tests/slt/cases/subqueries/select_values.slt`, `group_values.slt`, `in_marks.slt` and `correlated_values.slt` pin both engines' outcomes under `onlyif`; the random generator orders by no expression over the alias of an item that holds a value or a mark |
 | D38 | A `GROUP BY` key that holds a subquery, written again in the select list, `HAVING` or `ORDER BY` | matches the key only where the subquery is written alike as parsed (ADR 0041's SQ2b): another select alias inside it, or another case or quoting of a name, is another expression, whose columns are not grouped, a bind error (exit code 1): `SELECT zn_city + (SELECT MIN(CT_ID) FROM cities), COUNT(*) FROM zones GROUP BY zn_city + (SELECT MIN(ct_id) FROM cities)`; the same rule applies to a correlated value whose outer references are ungrouped | ignores both and answers | `tests/slt/cases/subqueries/group_values.slt` pins both engines' outcomes under `onlyif`, and `correlated_values.slt` pins the correlated cases; the alias or the position of the key's item answers in both, and the generator repeats no key |
 | D39 | Errors in correlated scalar subqueries | checks cardinality for bindings that reach the single join and can restrict a checked select item or inner derived projection to actual bindings | can check other bindings or evaluate projections for unprobed keys | DuckDB can raise a cardinality, arithmetic or cast error where antb1 returns the value for the probed key or returns no rows |
-| D40 | Empty aggregate arms of correlated scalar unions | preserves the row of a static aggregate on empty input, including a NULL result, unless HAVING rejects it | can omit the empty aggregate row when the projection propagates NULL and every aggregate returns NULL on empty input | cardinality or the scalar result can differ; `correlated_union.slt` pins both outcomes |
+| D40 | Empty aggregate arms of correlated scalar set expressions | preserves the row of a static aggregate on empty input, including a NULL result, unless HAVING rejects it | can omit the empty aggregate row when the projection propagates NULL and every aggregate returns NULL on empty input | cardinality or the scalar result can differ; `correlated_union.slt` and `correlated_set_operations.slt` pin both outcomes |
 
 ## ClickBench status
 

@@ -5839,18 +5839,31 @@ arrow::Result<Rewritten> SingleJoin(const Correlation& correlation) {
   return PartitionedBlock(correlation, *spine);
 }
 
-// Each arm emits its result with the complete binding tuple. UNION DISTINCT
-// compares that tuple along with the result columns, so deduplication never
-// combines rows that belong to different evaluations of the subquery.
-class UnionBindings {
+bool IsUnionFormula(const SetOperationNode& node) {
+  return std::ranges::all_of(node.formula, [](const SetTerm& term) {
+    return term.kind == SetTermKind::kInput || term.kind == SetTermKind::kUnion;
+  });
+}
+
+bool IsSetOperationRooted(const LogicalNode& node) {
+  if (const auto* compute = std::get_if<ComputeNode>(&node)) {
+    return IsSetOperationRooted(*compute->input);
+  }
+  return std::holds_alternative<UnionAllNode>(node) ||
+         std::holds_alternative<SetOperationNode>(node);
+}
+
+// Set comparisons and multiplicities operate on the payload plus the complete
+// binding tuple, so each outer binding has its own set result.
+class SetBindings {
  public:
   struct Rows {
     LogicalNodePtr node;
     std::vector<BoundColumn> bindings;
   };
 
-  UnionBindings(const Correlation& correlation, LogicalNodePtr source,
-                std::vector<BoundColumn> bindings)
+  SetBindings(const Correlation& correlation, LogicalNodePtr source,
+              std::vector<BoundColumn> bindings)
       : correlation_(correlation), source_(std::move(source)), bindings_(std::move(bindings)) {}
 
   arrow::Result<Rows> Apply(const LogicalNodePtr& node, int64_t witness_limit = 0) {
@@ -5868,12 +5881,7 @@ class UnionBindings {
       return Combine(*all, witness_limit);
     }
     if (const auto* set = std::get_if<SetOperationNode>(node.get())) {
-      if (std::ranges::all_of(set->formula, [](const SetTerm& term) {
-            return term.kind == SetTermKind::kInput || term.kind == SetTermKind::kUnion;
-          })) {
-        return Combine(*set, existence ? 1 : 0);
-      }
-      return correlation_.Refuse("with EXCEPT or INTERSECT mixed into a correlated UNION DISTINCT");
+      return CombineSet(*set, existence);
     }
     if (const auto* filter = std::get_if<FilterNode>(node.get())) {
       if (const auto* compute = std::get_if<ComputeNode>(filter->input.get());
@@ -5913,7 +5921,7 @@ class UnionBindings {
         !std::holds_alternative<ProjectNode>(*node) && !std::holds_alternative<SortNode>(*node) &&
         !std::holds_alternative<AggregateNode>(*node) &&
         !std::holds_alternative<GroupAggregateNode>(*node)) {
-      return correlation_.Refuse("with an unsupported correlated UNION arm");
+      return correlation_.Refuse("with an unsupported correlated set-operation arm");
     }
     const bool preserve_witness = std::holds_alternative<ProjectNode>(*node) ||
                                   std::holds_alternative<ComputeNode>(*node) ||
@@ -6076,8 +6084,51 @@ class UnionBindings {
     }
   }
 
-  template <class Union>
-  arrow::Result<Rows> Combine(Union node, int64_t witness_limit) {
+  arrow::Result<Rows> CombineSet(SetOperationNode node, bool existence) {
+    if (node.inputs.empty() || node.inputs.size() != node.columns.size() || node.formula.empty()) {
+      return correlation_.RefuseShape();
+    }
+    const auto root = node.formula.back().kind;
+    const bool test_presence = root == SetTermKind::kExcept || root == SetTermKind::kIntersect ||
+                               (existence && root == SetTermKind::kIntersectAll);
+    if (test_presence && node.formula.size() - 1 == node.inputs.size() &&
+        std::ranges::all_of(
+            std::span(node.inputs).subspan(1),
+            [](const LogicalNodePtr& input) { return FreeVariables(*input).empty(); }) &&
+        std::ranges::all_of(node.columns.front(), [](const BoundColumn& column) {
+          return KeyType(column.type, column.type).has_value();
+        })) {
+      ARROW_ASSIGN_OR_RAISE(auto left, Apply(node.inputs.front()));
+      // Independent right arms test payload existence without replicating
+      // their rows over the domain. Deduplicate after filtering the left payload.
+      for (std::size_t i = 1; i < node.inputs.size(); ++i) {
+        JoinNode filter{.kind = root == SetTermKind::kExcept ? JoinKind::kAnti : JoinKind::kSemi,
+                        .left = std::move(left.node),
+                        .right = node.inputs[i],
+                        .build = BuildSide::kRight,
+                        .span = node.span};
+        for (std::size_t j = 0; j < node.columns.front().size(); ++j) {
+          filter.keys.push_back({.left = node.columns.front()[j],
+                                 .right = node.columns[i].at(j),
+                                 .null_equal = true});
+        }
+        left.node = Make(std::move(filter));
+      }
+      node.inputs = {std::move(left.node)};
+      node.columns.resize(1);
+      node.formula = {{.kind = SetTermKind::kInput}, {.kind = SetTermKind::kUnion, .operands = 1}};
+      node.columns.front().insert(node.columns.front().end(), left.bindings.begin(),
+                                  left.bindings.end());
+      return WithOutputBindings(std::move(node));
+    }
+    // EXCEPT and INTERSECT depend on which rows each arm emits, even for
+    // EXISTS. Select witnesses early only when all terms are unions.
+    const bool witnesses = existence && IsUnionFormula(node);
+    return Combine(std::move(node), witnesses ? 1 : 0);
+  }
+
+  template <class Set>
+  arrow::Result<Rows> Combine(Set node, int64_t witness_limit) {
     if (node.inputs.empty() || node.inputs.size() != node.columns.size()) {
       return correlation_.RefuseShape();
     }
@@ -6086,6 +6137,11 @@ class UnionBindings {
       node.inputs[i] = std::move(input.node);
       node.columns[i].insert(node.columns[i].end(), input.bindings.begin(), input.bindings.end());
     }
+    return WithOutputBindings(std::move(node));
+  }
+
+  template <class Set>
+  Rows WithOutputBindings(Set node) const {
     auto columns = bindings_;
     for (auto& column : columns) {
       column.id = Fresh();
@@ -6143,9 +6199,7 @@ std::optional<MembershipArms> SplitMembershipArms(const LogicalNode& node) {
     return split(*all);
   }
   if (const auto* set = std::get_if<SetOperationNode>(&node);
-      set != nullptr && std::ranges::all_of(set->formula, [](const SetTerm& term) {
-        return term.kind == SetTermKind::kInput || term.kind == SetTermKind::kUnion;
-      })) {
+      set != nullptr && IsUnionFormula(*set)) {
     return split(*set);
   }
   return std::nullopt;
@@ -6205,31 +6259,31 @@ Rewritten CombineMembershipArms(const Correlation& correlation, JoinNode join,
           .right = right};
 }
 
-arrow::Result<Rewritten> UnionJoin(const Correlation& correlation) {
+arrow::Result<Rewritten> CorrelatedSetJoin(const Correlation& correlation) {
   const auto& dependent = correlation.join;
   auto columns = DescribeFreeVariables(*dependent.right);
   if (columns.empty()) {
-    return correlation.Refuse("with no UNION binding tuple");
+    return correlation.Refuse("with no set-operation binding tuple");
   }
   std::set<ColumnId> ids;
   for (const auto& column : columns) {
     if (!correlation.outer.contains(column.id) || !KeyType(column.type, column.type)) {
-      return correlation.Refuse("with an unsupported UNION binding type or scope");
+      return correlation.Refuse("with an unsupported set-operation binding type or scope");
     }
     ids.insert(column.id);
   }
   auto source = ExactBindingSource(dependent.left, std::move(ids));
   if (source == nullptr) {
-    return correlation.Refuse("without an exact, replayable UNION binding source");
+    return correlation.Refuse("without an exact, replayable set-operation binding source");
   }
   if (FirstUnsafeInnerNode(source, /*guarded=*/true) != nullptr ||
       HasOrderSensitiveAggregate(source) ||
       FirstUnsafeInnerNode(dependent.right, /*guarded=*/true, {}, nullptr, &correlation.outer) !=
           nullptr ||
       HasOrderSensitiveAggregate(dependent.right)) {
-    return correlation.Refuse("with a potentially failing or order-sensitive UNION input");
+    return correlation.Refuse("with a potentially failing or order-sensitive set-operation input");
   }
-  UnionBindings domain(correlation, std::move(source), columns);
+  SetBindings domain(correlation, std::move(source), columns);
   int64_t witness_limit = Traits(dependent.kind).single_match ? 2 : 0;
   if (correlation.mode == Mode::kLift && !dependent.membership) {
     witness_limit = 1;
@@ -6256,7 +6310,7 @@ arrow::Result<Rewritten> UnionJoin(const Correlation& correlation) {
     }
     if (dependent.kind == JoinKind::kNullAwareMark) {
       if (UnsafeToClone(rows.node)) {
-        return correlation.Refuse("whose UNION membership set cannot be replayed");
+        return correlation.Refuse("whose membership set cannot be replayed");
       }
       return Rewritten{.node = MembershipLookups(std::move(join), *membership, correlation.last_id),
                        .right = rows.node};
@@ -6345,8 +6399,8 @@ arrow::Result<Rewritten> UnnestJoin(DependentJoinNode join, ColumnId& last_id,
                     .right = empty_scan};
   } else if (empty_marked_exists) {
     out = Rewritten{.node = EmptyExistence(correlation), .right = nullptr};
-  } else if (IsUnionRooted(*join.right)) {
-    ARROW_ASSIGN_OR_RAISE(out, UnionJoin(correlation));
+  } else if (IsSetOperationRooted(*join.right)) {
+    ARROW_ASSIGN_OR_RAISE(out, CorrelatedSetJoin(correlation));
   } else if (join.membership.has_value()) {
     ARROW_ASSIGN_OR_RAISE(out, MembershipJoin(correlation));
   } else if (Traits(join.kind).single_match) {

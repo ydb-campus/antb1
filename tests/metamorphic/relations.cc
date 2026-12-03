@@ -2027,6 +2027,22 @@ std::vector<Relation> AllRelations() {
                      "rd_city = {1} UNION ALL SELECT ct_id FROM cities WHERE "
                      "ct_id < 0) FROM cities WHERE ct_id = {0}"),
                  .check = FirstIsUnionOfRest()});
+    for (const auto& [name, operation, feature] :
+         {std::tuple{"except", "EXCEPT", kExcept}, std::tuple{"except_all", "EXCEPT ALL", kExcept},
+          std::tuple{"intersect", "INTERSECT", kIntersect},
+          std::tuple{"intersect_all", "INTERSECT ALL", kIntersect}}) {
+      const auto query = [&](std::string_view filter, std::string_view binding) {
+        return std::format(
+            "SELECT ct_id FROM cities WHERE {}EXISTS (SELECT MAX(rd_city) FROM riders "
+            "WHERE rd_city = {} {} SELECT rd_city FROM riders WHERE rd_id < 30)",
+            filter, binding, operation);
+      };
+      r.push_back(
+          {.name = std::format("correlated_{}_is_its_bindings_as_literals", name),
+           .features = SetWith(value, kCorrelatedExists, kUnionAll, kSetOpAll, kMax, feature),
+           .probes = per_binding(query("", "cities.ct_id"), query("ct_id = {} AND ", "{}")),
+           .check = FirstIsUnionOfRest()});
+    }
     r.push_back(
         {.name = "correlated_exists_is_its_bindings_as_literals",
          .features = SetWith(value, kColumns, kQualifiedName, kWhereAnd, kCorrelatedExists),
