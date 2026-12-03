@@ -259,7 +259,9 @@ enum class Feature : std::uint8_t {
   kEnclosingGroupedAlias,     // SQ13: a subquery reads a grouping alias, including after an ordinal
   kNestedGroupedScalar,       // SQ13: a scalar reads another grouped scalar stage
   kMixedWidthScalarDomain,    // SQ13: integer residuals keep each side's type in a keyless domain
-  kComputedScalarDomain,  // SQ13: safe numeric operands on either side of a keyless scalar domain
+  kComputedScalarDomain,    // SQ13: safe numeric operands on either side of a keyless scalar domain
+  kNestedGroupedCondition,  // SQ13: correlated EXISTS or membership in a correlated scalar's HAVING
+  kEnclosingAverageThreshold,  // SQ13: an enclosing integer AVG as a scalar correlation threshold
   // Out-of-scope marker, the last Feature (new ones go above it): never in kSupportedFeatures and
   // never generated. The harness self-tests tag their "pending" canary query with it, so that path
   // stays tested.
@@ -487,6 +489,10 @@ constexpr std::string_view FeatureName(Feature feature) {
       return "mixed_width_scalar_domain";
     case Feature::kComputedScalarDomain:
       return "computed_scalar_domain";
+    case Feature::kNestedGroupedCondition:
+      return "nested_grouped_condition";
+    case Feature::kEnclosingAverageThreshold:
+      return "enclosing_average_threshold";
     case Feature::kDerivedCorrelation:
       return "derived_correlation";
     case Feature::kMixedMembershipItem:
@@ -645,6 +651,8 @@ inline constexpr FeatureSet kGeneratorPending = {
     Feature::kNestedGroupedScalar,
     Feature::kMixedWidthScalarDomain,
     Feature::kComputedScalarDomain,
+    Feature::kNestedGroupedCondition,
+    Feature::kEnclosingAverageThreshold,
 };
 
 // What antb1 answers today: the whole slice grammar of docs/sql-subset.md (global and grouped

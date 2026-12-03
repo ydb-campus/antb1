@@ -2837,8 +2837,7 @@ HAVING EXISTS (SELECT 1 FROM drivers d WHERE d.dv_city = r.rd_city AND d.dv_row 
 ----
 SMALLINT
 
-# A grouped block with its own correlation and correlated HAVING remains unsupported.
-pending SQ13
+# A correlated HAVING mark consumes the output of the middle grouped block.
 query I nosort
 SELECT c.ct_id FROM cities c WHERE 0 < (
   SELECT COUNT(*) FROM riders r WHERE r.rd_city = c.ct_id GROUP BY r.rd_city

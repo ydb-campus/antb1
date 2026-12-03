@@ -4508,6 +4508,7 @@ class Binder {
   [[nodiscard]] bool GroupsOuterColumn(const sql::ColumnRef& written,
                                        const Scope::OuterLookup& column) const;
   [[nodiscard]] bool HasOnlyEnclosingGroupKeys() const;
+  [[nodiscard]] bool SafeGroupedMembershipProbe(const Expr& expr) const;
 
   // Every name resolves through here, so that no clause can forget the visibility it binds in: an
   // ON sees only its own join group and the comma siblings before it (rule 10 of ADR 0022), every
@@ -4569,6 +4570,15 @@ class Binder {
     }
     const std::size_t enclosing_distance = has_preceding_scope_ ? 2 : 1;
     if (outer->distance > enclosing_distance && !checking_aggregate) {
+      if (outer->distance == 2 && middle_key_ref_ == ref.span) {
+        const auto& group = scope_.outer()->group_output();
+        if (group && group->equivalent_key) {
+          ARROW_ASSIGN_OR_RAISE(const auto column, resolve_outer());
+          if (auto key = group->equivalent_key(column.id)) {
+            return *key;
+          }
+        }
+      }
       if (outer->distance == 2 && exists_ != nullptr && exists_->middle != nullptr &&
           middle_key_ref_ == ref.span) {
         ARROW_ASSIGN_OR_RAISE(const auto column, resolve_outer());
@@ -4593,7 +4603,7 @@ class Binder {
     return outer_encloses_ && clause_ == Clause::kSelect && !aggregate_argument_;
   }
 
-  std::optional<BoundColumn> MiddleEqualityKey(ColumnId outer) const;
+  std::optional<BoundColumn> MiddleEqualityKey(ColumnId outer, bool grouped = false) const;
 
   // Whether `expr`, bound in `visible`, reads a column that only an enclosing query block has,
   // which makes its conjunct one for the block-top filter rather than one to classify by the
@@ -4668,6 +4678,7 @@ class Binder {
   std::optional<SourceSpan> middle_key_ref_;
   // Populated only when a nested EXISTS first asks for a column two blocks out.
   mutable std::optional<std::unordered_map<ColumnId, BoundColumn>> middle_keys_;
+  mutable std::optional<std::unordered_map<ColumnId, BoundColumn>> middle_group_keys_;
   std::map<const sql::BinaryExpr*, WrittenComparison> written_comparisons_;
   Visibility visible_;  // the clause being bound (the default: every binding, in one level)
   mutable std::optional<bool> correlated_;  // Correlated(), once asked
@@ -6937,7 +6948,10 @@ std::optional<std::pair<const sql::ColumnRef*, const sql::ColumnRef*>> EqualityC
 
 arrow::Status Binder::BindCorrelatedConjunct(const sql::Expr& conjunct) {
   in_correlated_ = true;
-  if (exists_ != nullptr && exists_->middle != nullptr && clause_ == Clause::kWhere) {
+  const bool grouped_middle = scope_.outer() != nullptr && scope_.outer()->group_output() &&
+                              scope_.outer()->group_output()->equivalent_key;
+  if (clause_ == Clause::kWhere &&
+      (grouped_middle || (exists_ != nullptr && exists_->middle != nullptr))) {
     if (const auto columns = EqualityColumns(conjunct)) {
       const auto [left, right] = *columns;
       if (scope_.LookUp(*left).outcome == Lookup::Outcome::kFound) {
@@ -7095,15 +7109,23 @@ BoundColumn Binder::SubqueryColumn(SubqueryJoin& join, const Typed& t) {
 bool ExactlyOneRow(const LogicalNode& node);
 
 // A positive LIMIT is redundant when every written key is fixed by the binding.
-bool AtMostOneGroupPerBinding(const LogicalNode& node, std::span<const ColumnId> bindings) {
+// In a grouped value slot a static aggregate also produces at most one row.
+bool AtMostOneGroupPerBinding(const LogicalNode& node, std::span<const ColumnId> bindings,
+                              bool allow_static) {
+  if (allow_static && std::holds_alternative<AggregateNode>(node)) {
+    return true;
+  }
   if (const auto* group = std::get_if<GroupAggregateNode>(&node)) {
     return !group->keys.empty() && std::ranges::all_of(group->keys, [&](const BoundColumn& key) {
       return std::ranges::contains(bindings, key.id);
     });
   }
-  if (std::holds_alternative<SortNode>(node) || std::holds_alternative<ProjectNode>(node) ||
-      std::holds_alternative<ComputeNode>(node) || std::holds_alternative<FilterNode>(node)) {
-    return AtMostOneGroupPerBinding(*InputsOf(node).front(), bindings);
+  if (std::holds_alternative<SortNode>(node)) {
+    return AtMostOneGroupPerBinding(*InputsOf(node).front(), bindings, /*allow_static=*/false);
+  }
+  if (std::holds_alternative<ProjectNode>(node) || std::holds_alternative<ComputeNode>(node) ||
+      std::holds_alternative<FilterNode>(node)) {
+    return AtMostOneGroupPerBinding(*InputsOf(node).front(), bindings, allow_static);
   }
   return false;
 }
@@ -7127,8 +7149,9 @@ LogicalNodePtr WithoutSelectList(const LogicalNodePtr& node, bool under_sort = f
   return node;
 }
 
-std::optional<BoundColumn> Binder::MiddleEqualityKey(ColumnId outer) const {
-  if (!middle_keys_) {
+std::optional<BoundColumn> Binder::MiddleEqualityKey(ColumnId outer, bool grouped) const {
+  auto& cache = grouped ? middle_group_keys_ : middle_keys_;
+  if (!cache) {
     ColumnClasses classes;
     std::vector<BoundColumn> local;
     std::vector<ColumnId> enclosing;
@@ -7157,21 +7180,29 @@ std::optional<BoundColumn> Binder::MiddleEqualityKey(ColumnId outer) const {
       }
     }
     std::unordered_map<ColumnId, BoundColumn> representatives;
-    for (const auto& column : local) {
-      representatives.try_emplace(classes.Find(column.id), column);
+    for (auto& column : local) {
+      const ColumnId equivalent = classes.Find(column.id);
+      if (grouped) {
+        const auto key = KeyOf(column.id);
+        if (!key) {
+          continue;
+        }
+        column.id = key_ids_[*key];
+      }
+      representatives.try_emplace(equivalent, column);
     }
-    middle_keys_.emplace();
+    cache.emplace();
     for (const ColumnId id : enclosing) {
       if (const auto it = representatives.find(classes.Find(id)); it != representatives.end()) {
-        middle_keys_->try_emplace(id, it->second);
+        cache->try_emplace(id, it->second);
       }
     }
   }
-  const auto it = middle_keys_->find(outer);
-  if (it == middle_keys_->end()) {
+  const auto it = cache->find(outer);
+  if (it == cache->end()) {
     return std::nullopt;
   }
-  if (membership_ != nullptr) {
+  if (!grouped && membership_ != nullptr) {
     membership_->used_middle_key = true;
   }
   return it->second;
@@ -7290,16 +7321,27 @@ arrow::Result<Binder::SubqueryBlock> Binder::BindSubqueryBlock(const SubqueryCon
   parent->set_subquery_place(place);
   parent->set_group_output(std::nullopt);
   bool used_group_alias = false;
+  std::vector<ColumnId> forwarded_aggregates;
   const auto aliases = grouped_value
                            ? GroupedSubqueryAliases(form.subquery->op_span, used_group_alias)
                            : std::vector<Scope::GroupOutput::Alias>{};
   if (grouped_value) {
-    parent->set_group_output(
-        Scope::GroupOutput{.input = keys_, .output = key_ids_, .aliases = aliases});
+    Scope::GroupOutput group{.input = keys_, .output = key_ids_, .aliases = aliases};
+    if (form.scalar() && Correlated() && stmt_.grouping.empty()) {
+      // The middle WHERE requires the equality on every row entering grouping. Only
+      // a grouping key can carry that value to the nested equality above grouping.
+      group.equivalent_key = [this](ColumnId id) -> std::optional<BoundColumn> {
+        const Clause previous = std::exchange(clause_, Clause::kWhere);
+        auto value = MiddleEqualityKey(id, /*grouped=*/true);
+        clause_ = previous;
+        return value;
+      };
+    }
+    parent->set_group_output(std::move(group));
   } else if (having && shape_ == Shape::kGlobal && aggregate_owner_ == nullptr) {
     // The global aggregate has no group keys. Keep its input names visible so that
     // a bare reference gets a grouping error while an aggregate can still find its owner.
-    parent->set_group_output(Scope::GroupOutput{});
+    parent->set_group_output(Scope::GroupOutput{.forwarded_aggregates = &forwarded_aggregates});
   }
   auto inner =
       (*bind_block_)(*form.subquery->query, parent, visible, !form.scalar() ? &exists : nullptr);
@@ -7317,8 +7359,10 @@ arrow::Result<Binder::SubqueryBlock> Binder::BindSubqueryBlock(const SubqueryCon
   std::vector<ColumnId> free = FreeVariables(*bound.plan.root);
   const bool correlated = !free.empty();
   const bool reads_only_aggregates =
-      shape_ == Shape::kGlobal &&
-      std::ranges::all_of(free, [&](ColumnId id) { return forwarded_aggregate_ids_.contains(id); });
+      shape_ == Shape::kGlobal && std::ranges::all_of(free, [&](ColumnId id) {
+        return forwarded_aggregate_ids_.contains(id) ||
+               std::ranges::contains(forwarded_aggregates, id);
+      });
   if (correlated && (PostWindow() || window_input_ || sql::WindowSpan(*form.subquery->query))) {
     return UnsupportedError("W11g/SQ17: correlated window compositions are not supported",
                             form.subquery->op_span);
@@ -7408,7 +7452,7 @@ arrow::Result<Binder::SubqueryBlock> Binder::BindSubqueryBlock(const SubqueryCon
   if (correlated && form.scalar() && (query.limit.has_value() || query.offset.has_value())) {
     const auto* limit = std::get_if<LimitNode>(bound.plan.root.get());
     if (limit == nullptr || limit->limit <= 0 || limit->offset != 0 ||
-        !AtMostOneGroupPerBinding(*limit->input, free)) {
+        !AtMostOneGroupPerBinding(*limit->input, free, /*allow_static=*/grouped_value)) {
       // A limit that changes the rows of a binding needs SQ14.
       return Reject(Rejection{
           .span = form.subquery->op_span,
@@ -7570,7 +7614,7 @@ arrow::Status Binder::JoinSubquery(const sql::Expr& conjunct, const SubqueryConj
     join.kind = block.correlated ? JoinKind::kAnti : JoinKind::kNullAwareAnti;
   }
   if (block.correlated && having) {
-    if (!CanEvaluateOnUnmatchedRow(*probe.expr, nullptr)) {
+    if (!SafeGroupedMembershipProbe(*probe.expr)) {
       return UnsupportedError(
           "a correlated grouped membership predicate with a potentially "
           "failing probe is not supported",
@@ -8282,7 +8326,8 @@ arrow::Result<Typed> Binder::MarkValue(const sql::SubqueryExpr& s, const BindFn&
   }
   if (bound.correlated) {
     ARROW_RETURN_NOT_OK(AdmitCorrelatedValue(s));
-    if (!CanEvaluateOnUnmatchedRow(*typed.expr, nullptr)) {
+    if (!(grouped_value ? SafeGroupedMembershipProbe(*typed.expr)
+                        : CanEvaluateOnUnmatchedRow(*typed.expr, nullptr))) {
       return UnsupportedError(
           "a correlated membership mark with a potentially failing probe is "
           "not supported",
@@ -8493,6 +8538,20 @@ bool Binder::HasOnlyEnclosingGroupKeys() const {
          });
 }
 
+bool Binder::SafeGroupedMembershipProbe(const Expr& expr) const {
+  if (CanEvaluateOnUnmatchedRow(expr, nullptr)) {
+    return true;
+  }
+  if (shape_ != Shape::kGrouped || scope_.bindings().size() != 1) {
+    return false;
+  }
+  // A grouped key's non-NULL values are a subset of its source values. Ignore
+  // row filters and keep the wider scan bounds for this proof.
+  const auto group = Make(GroupAggregateNode{
+      .input = scope_.bindings().front().Node(), .keys = keys_, .key_ids = key_ids_});
+  return CanEvaluateOnUnmatchedRow(expr, group);
+}
+
 arrow::Result<std::optional<Typed>> Binder::SelectAggregateOwner(const sql::AggregateCall& call) {
   ARROW_ASSIGN_OR_RAISE(const auto owner, OutputAggregateOwner(call, Clause::kSelect));
   if (!owner.has_value()) {
@@ -8548,13 +8607,20 @@ arrow::Result<Typed> Binder::ForwardAggregate(const sql::AggregateCall& call,
     return OuterAggregateError(owner.scope->subquery_place(), call.span);
   }
   ARROW_ASSIGN_OR_RAISE(const auto value, (*owner.scope->aggregate_binder())(call));
+  if (owner.distance == 2) {
+    const auto& group = scope_.outer()->group_output();
+    if (group && group->forwarded_aggregates != nullptr) {
+      group->forwarded_aggregates->push_back(value.column.id);
+    }
+  }
   return ColumnLeaf(value.column.id, value.column.type, value.column.name, value.stored_as_float);
 }
 
 bool Binder::CanForwardAggregate(const Scope::OuterLookup& owner) const {
-  const bool in_argument = owner.distance == 2 && scope_.outer()->subquery_place() ==
-                                                      Scope::SubqueryPlace::kAggregateArgument;
-  return outer_encloses_ && !has_preceding_scope_ && (owner.distance == 1 || in_argument) &&
+  const bool through_middle = owner.distance == 2 && (owner.scope->group_output().has_value() ||
+                                                      scope_.outer()->subquery_place() ==
+                                                          Scope::SubqueryPlace::kAggregateArgument);
+  return outer_encloses_ && !has_preceding_scope_ && (owner.distance == 1 || through_middle) &&
          owner.scope->aggregate_binder() != nullptr &&
          owner.scope->subquery_place() == Scope::SubqueryPlace::kOther;
 }

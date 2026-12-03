@@ -1112,6 +1112,12 @@ INSTANTIATE_TEST_SUITE_P(
                   "(", "with LIMIT or OFFSET"},
         ErrorCase{"SELECT (SELECT COUNT(*) FROM u GROUP BY t.i32 OFFSET 1) FROM t", kUnsupported,
                   "(", "with LIMIT or OFFSET"},
+        ErrorCase{"SELECT t.i16 FROM t GROUP BY t.i16 HAVING "
+                  "(SELECT COUNT(*) FROM u WHERE u.i16 < t.i16 LIMIT 1 OFFSET 1) > 0",
+                  kUnsupported, "(", "with LIMIT or OFFSET"},
+        ErrorCase{"SELECT t.i16 FROM t GROUP BY t.i16 HAVING "
+                  "(SELECT COUNT(*) FROM u WHERE u.i16 < t.i16 LIMIT 0) > 0",
+                  kUnsupported, "(", "with LIMIT or OFFSET"},
         ErrorCase{"SELECT (SELECT COUNT(*) FROM u GROUP BY u.i32, t.i32 LIMIT 1) FROM t",
                   kUnsupported, "t.i32", "supported only in WHERE"},
         ErrorCase{"SELECT i32 AS k, ROUND(AVG(i32), 42) FROM t GROUP BY ROLLUP(1, k)", kUnsupported,
@@ -1284,6 +1290,15 @@ INSTANTIATE_TEST_SUITE_P(
         ErrorCase{"SELECT t.i16 FROM t GROUP BY t.i16, t.i32 HAVING t.i32 + 1 NOT IN "
                   "(SELECT u.i32 FROM u WHERE u.i16 = t.i16)",
                   kUnsupported, "NOT IN", "potentially failing probe"},
+        ErrorCase{"SELECT COUNT(*) FROM t HAVING CAST(SUM(t.i32) AS SMALLINT) IN "
+                  "(SELECT u.i16 FROM u WHERE u.i16 < SUM(t.i32))",
+                  kUnsupported, "IN", "potentially failing probe"},
+        ErrorCase{"SELECT t.i16 FROM t CROSS JOIN ok GROUP BY t.i16 HAVING t.i16 - 1 IN "
+                  "(SELECT u.i16 FROM u WHERE u.i16 = t.i16)",
+                  kUnsupported, "IN", "potentially failing probe"},
+        ErrorCase{"SELECT (SELECT COUNT(*) FROM u WHERE u.i16 = t.i16 GROUP BY u.i32 "
+                  "HAVING (SELECT COUNT(*) FROM ok WHERE ok.i16 = t.i16) > 0) FROM t",
+                  kUnsupported, "t.i16", "further out than the enclosing one"},
         ErrorCase{"SELECT RANK() OVER (), (SELECT COUNT(*) FROM u WHERE u.i32 = t.i32) "
                   "FROM t GROUP BY t.i32",
                   kUnsupported, "(", "W11g/SQ17"},
@@ -1291,10 +1306,11 @@ INSTANTIATE_TEST_SUITE_P(
                   "(SELECT COUNT(*) FROM u WHERE u.i32 = t.i32)",
                   kUnsupported, "(", "W11g/SQ17"},
         // ADR 0041's decision 23: an aggregate in a WHERE or ON inside a subquery that a HAVING
-        // encloses belongs to the nearest block whose columns it reads. A reference skipping
-        // a block still exits 4. Local aggregates in WHERE produce DuckDB's bind error.
+        // encloses belongs to the nearest block whose columns it reads. The supported distant
+        // reference crosses one middle block. Local aggregates in WHERE produce DuckDB's error.
         ErrorCase{"SELECT i16 FROM t GROUP BY i16 HAVING (SELECT COUNT(*) FROM u WHERE u.i32 < "
-                  "(SELECT MAX(ok.i16) FROM ok WHERE ok.i16 > SUM(t.i32))) > 3",
+                  "(SELECT MAX(m.i16) FROM ok m WHERE m.i16 > "
+                  "(SELECT MAX(i.i16) FROM ok i WHERE i.i16 > SUM(t.i32)))) > 3",
                   kUnsupported, "SUM(t.i32)",
                   "an aggregate of an enclosing query block's columns inside a subquery is not "
                   "supported"},
@@ -9325,6 +9341,29 @@ TEST(BinderTest, NestedGroupedHavingBindsEachScalarOnce) {
   EXPECT_LT(std::to_underlying(MaxColumnId(*bound->root)),
             Narrow<std::uint32_t>(24 * (kDepth + 1)));
   EXPECT_EQ(PositionMismatch(*bound), std::nullopt);
+}
+
+TEST(BinderTest, FloatingDomainRequiresAnExactIntegerAverage) {
+  const Catalog catalog = MakeCatalog();
+  for (const std::string_view sql : {
+           "SELECT (SELECT COUNT(*) FROM u WHERE u.i16 < AVG(t.d)) FROM t GROUP BY t.i16",
+           "SELECT (SELECT COUNT(*) FROM u WHERE u.i16 < MAX(t.d)) FROM t GROUP BY t.i16",
+           "SELECT (SELECT COUNT(*) FROM u WHERE u.i16 < t.d) FROM t GROUP BY t.d",
+           "SELECT (SELECT COUNT(*) FROM u WHERE u.i16 < AVG(t.i16)) FROM t GROUP BY t.d",
+           "SELECT (SELECT COUNT(*) FROM u WHERE u.i64 < AVG(t.i16)) FROM t GROUP BY t.i16",
+           "SELECT (SELECT COUNT(*) FROM u WHERE u.i16 = AVG(t.i16)) FROM t GROUP BY t.i16",
+           "SELECT (SELECT COUNT(*) + AVG(t.i32) FROM u WHERE u.i16 < AVG(t.i32)) "
+           "FROM t GROUP BY t.i16",
+       }) {
+    SCOPED_TRACE(sql);
+    const auto plan = BindSql(sql, catalog);
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    const auto optimized = Optimize(*plan);
+    ASSERT_FALSE(optimized.ok());
+    const auto detail = GetSqlError(optimized.status());
+    ASSERT_NE(detail, nullptr);
+    EXPECT_EQ(detail->kind(), SqlErrorDetail::Kind::kUnsupported);
+  }
 }
 
 TEST(BinderTest, ScalarAggregateWidensItsEqualityKeyWithoutABindingDomain) {

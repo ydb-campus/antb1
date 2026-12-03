@@ -299,8 +299,7 @@ FROM empty e
 BIGINT
 1
 
-# A nested scalar that reads both levels still needs a binding domain.
-pending SQ13
+# An ordinary equality through the middle grouping key can supply the distant key.
 query II nosort
 SELECT c.ct_id, (SELECT COUNT(*) FROM riders r WHERE r.rd_city = c.ct_id GROUP BY r.rd_city
   HAVING (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = r.rd_city AND d.dv_city = c.ct_id) > 0)
@@ -314,8 +313,23 @@ SMALLINT	BIGINT
 5	NULL
 6	NULL
 
-# Empty input does not widen support for keyless nested scalars.
-pending SQ13
+# Equivalent columns are considered together when choosing a grouped representative.
+query II nosort
+SELECT c.ct_row,
+  (SELECT COUNT(*) FROM zones z WHERE z.zn_id = c.ct_row AND z.zn_row = c.ct_row
+   GROUP BY z.zn_row
+   HAVING (SELECT COUNT(*) FROM drivers d WHERE d.dv_row = z.zn_row AND d.dv_row = c.ct_row) > 0)
+FROM cities c ORDER BY 1
+----
+INTEGER	BIGINT
+0	NULL
+1	NULL
+2	NULL
+3	NULL
+4	NULL
+5	NULL
+
+# An empty outer domain keeps the keyless nested aggregate out of the result.
 query I rowsort
 SELECT (SELECT COUNT(*) FROM fleet r WHERE r.fl_row = e.RegionID GROUP BY r.fl_row
   HAVING (SELECT COUNT(*) FROM fleet z WHERE z.fl_row < r.fl_row) > 0)
@@ -323,9 +337,7 @@ FROM empty e GROUP BY e.RegionID
 ----
 BIGINT
 
-# The build may visit rider groups outside the city binding. A nested scalar's
-# cardinality check requires an exact domain, which this shape still lacks.
-pending SQ13
+# Cardinality is checked only for groups belonging to the city binding.
 query II nosort
 SELECT c.ct_id, (SELECT COUNT(*) FROM riders r WHERE r.rd_city = c.ct_id
   GROUP BY r.rd_city HAVING (SELECT d.dv_row FROM drivers d WHERE d.dv_city = r.rd_city) > 0)
@@ -334,8 +346,12 @@ FROM cities c WHERE c.ct_id = 6 GROUP BY c.ct_id ORDER BY 1
 SMALLINT	BIGINT
 6	NULL
 
-# A keyless nested scalar would compare drivers with rider groups the city does not bind.
-pending SQ13
+statement error More than one row returned by a subquery used as an expression
+SELECT c.ct_id, (SELECT COUNT(*) FROM riders r WHERE r.rd_city = c.ct_id
+  GROUP BY r.rd_city HAVING (SELECT d.dv_row FROM drivers d WHERE d.dv_city = r.rd_city) > 0)
+FROM cities c WHERE c.ct_id = 1 GROUP BY c.ct_id
+
+# Restrict the rider groups to the city binding before the keyless comparison.
 query II nosort
 SELECT c.ct_id, (SELECT COUNT(*) FROM riders r WHERE r.rd_city = c.ct_id
   GROUP BY r.rd_city HAVING (SELECT COUNT(*) FROM drivers d WHERE d.dv_city < r.rd_city) = 0)

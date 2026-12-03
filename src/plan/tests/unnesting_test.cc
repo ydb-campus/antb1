@@ -1101,12 +1101,14 @@ TEST(UnnestingTest, NestedGroupedScalarsRejectPotentiallyFailingBuilds) {
       "SELECT (SELECT COUNT(*) FROM u WHERE u.i16 = t.i16 GROUP BY u.i16 "
       "HAVING (SELECT {} FROM ok WHERE ok.i16 = u.i16) > 0) FROM t GROUP BY t.i16";
   const auto unchanged = [](const LogicalNodePtr& root) { return root; };
-  for (const std::string_view item : {"ok.i16", "MAX(CAST(ok.i16 + 40000 AS SMALLINT))"}) {
-    const auto refusal = RefusalOf(std::format(kSql, item), unchanged);
-    EXPECT_NE(refusal.find("potentially failing or order-sensitive nested evaluation"),
-              std::string::npos)
-        << item << ": " << refusal;
-  }
+  const auto refusal =
+      RefusalOf(std::format(kSql, "MAX(CAST(ok.i16 + 40000 AS SMALLINT))"), unchanged);
+  EXPECT_TRUE(refusal.contains("potentially failing or order-sensitive nested evaluation"))
+      << refusal;
+
+  const auto exact = UnnestedOf(std::format(kSql, "ok.i16"));
+  EXPECT_TRUE(exact.text.contains("Join SEMI")) << exact.text;
+  EXPECT_TRUE(exact.text.contains("Join SINGLE")) << exact.text;
 }
 
 TEST(UnnestingTest, NestedGroupedScalarsRejectOrderSensitiveAggregates) {
@@ -1120,6 +1122,22 @@ TEST(UnnestingTest, NestedGroupedScalarsRejectOrderSensitiveAggregates) {
     EXPECT_TRUE(refusal.contains("potentially failing or order-sensitive nested evaluation"))
         << middle << ", " << child << ": " << refusal;
   }
+}
+
+TEST(UnnestingTest, NestedScalarChecksNeedAConsumedBindingDomain) {
+  const auto refusal = RefusalOf(
+      "SELECT (SELECT COUNT(*) FROM u WHERE u.i16 = t.i16 GROUP BY u.i16 "
+      "HAVING (SELECT ok.i16 FROM ok WHERE ok.i16 = u.i16) > 0) FROM t GROUP BY t.i16 LIMIT 1",
+      [](const LogicalNodePtr& root) { return root; });
+  EXPECT_TRUE(refusal.contains("exact outer binding domain")) << refusal;
+}
+
+TEST(UnnestingTest, AverageDomainKeepsTheGroupingKeyThroughAnOuterFilter) {
+  const auto plan = UnnestedOf(
+      "SELECT t.i16 FROM t GROUP BY t.i16 HAVING SUM(t.i32) > 0 AND "
+      "(SELECT COUNT(*) FROM u WHERE AVG(t.i32) > u.d) >= 1");
+  EXPECT_TRUE(plan.text.contains("keys=[i16 IS NOT DISTINCT FROM i16]")) << plan.text;
+  EXPECT_TRUE(plan.text.contains("residual=[IS NOT DISTINCT FROM]")) << plan.text;
 }
 
 TEST(UnnestingTest, NestedGroupedScalarsSkipTheBuildForAKnownEmptyProbe) {

@@ -90,8 +90,9 @@ SELECT date_trunc('month', tr_day) AS m, MIN(tr_fare) FROM trips GROUP BY 1 ORDE
   an inner `ON` (ADR 0041's SQ5a), and in the select items, `ORDER BY`, `GROUP BY` keys and aggregate arguments that
   read a column, in any block (SQ5b). Supported inner plans include ungrouped aggregates and grouped or plain
   subqueries with supported correlation. A scalar returns NULL for no row and rejects more than one row.
-  `LIMIT` and `OFFSET` in a correlated scalar still exit 4, except for a positive limit with zero
-  offset when every grouping key is a bare enclosing column and each binding has at most one group.
+  A correlated scalar can use a positive limit with zero offset when every grouping key is a bare
+  enclosing column. In a grouped value slot, a static aggregate without a sort also qualifies.
+  Limits and offsets that can select or omit rows within a binding exit 4.
   Above grouping it can read the enclosing
   block's grouped FROM columns in `HAVING`, a select item or `ORDER BY` (SQ13). A rolled-up key supplies NULL.
   A correlated reference to an ungrouped column is a bind error. A subquery can also read a supported
@@ -107,7 +108,9 @@ SELECT date_trunc('month', tr_day) AS m, MIN(tr_fare) FROM trips GROUP BY 1 ORDE
   that the subquery also reads. Dividing an integer binding by a positive integer literal compares
   in DOUBLE and keeps the original integer binding as the key. The binding source must be safe to
   replay and order independent. The independent inner input must also be safe to evaluate before
-  comparing any rows.
+  comparing any rows. An order-independent AVG of enclosing integer inputs can supply a DOUBLE
+  inequality threshold. Its domain uses the enclosing hashable grouping keys and a NULL-equal
+  threshold comparison to join the results back.
   A grouped block can expose a grouping key through an explicit select alias. A subquery in the
   select list can use an earlier alias, one in `ORDER BY` can use any alias, and one in `HAVING` can use
   an alias named by a bare `GROUP BY` key. The subquery's own columns take precedence. An unqualified
@@ -616,9 +619,11 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
   subquery around it stands in `HAVING`, the select list or `ORDER BY`; there it belongs to the nearest block whose
   columns its argument reads (ADR 0041's decision 23). One of an enclosing block whose subquery stands in that block's
   `HAVING`, select list or `ORDER BY` is an outer aggregate. SQ13 evaluates it in the immediate enclosing block.
-  A scalar combined with local columns in an aggregate argument can also use an aggregate owned
-  two blocks out, when the scalar reads only that enclosing binding and its inputs are safe to
-  evaluate once per distinct binding.
+  A child subquery that reads only an aggregate owned two blocks out can supply a scalar value in
+  the middle block's aggregate argument, WHERE or HAVING, or an EXISTS or NOT EXISTS test in its WHERE. Its
+  independent inputs must be safe to evaluate once per binding. A middle HAVING over an independent
+  static aggregate applies after that aggregate, including its row over empty input.
+  When existence enables an entire independent input to COUNT(*), the count is computed once.
   Other aggregates owned by a more distant block still exit 4. One whose subquery stands in the owner's
   `GROUP BY` or an aggregate's argument is DuckDB's bind error, `GROUP
   BY clause cannot contain aggregates!` or `aggregate function calls cannot be nested` (where no subquery of the select
@@ -839,7 +844,8 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
   `NOT IN` true even for a NULL probe, and a matching item takes precedence over NULL items.
   Correlated grouped membership requires a probe that is safe to evaluate before testing the set. A grouped
   column, an exact widening cast or integer remainder with a positive constant divisor can qualify.
-  A narrowing cast or integer addition that could overflow exits 4.
+  Exact bounds for a single grouping source can also prove an integer expression safe. A narrowing
+  cast or integer addition that could overflow exits 4.
   Correlation comparisons between plain integer columns can use different widths when a common integer
   type holds both exactly. This applies to equality and inequality, including keyless membership.
   A scalar value or mark used only by the select list or sort runs after the enclosing `HAVING`.
@@ -847,6 +853,10 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
   Standalone `EXISTS`, `NOT EXISTS`, `IN` and `NOT IN` predicates in `HAVING` can use a semi or anti join
   when both inputs are safe to skip and the predicate's mark has no other consumer.
   A subquery above a global aggregate can correlate through aggregate results of the enclosing block.
+  A correlated scalar with GROUP BY can evaluate a nested scalar, EXISTS or membership condition
+  in HAVING. A plain equality guaranteed by the middle WHERE can supply a distant column through
+  a middle grouping key. When extra groups could trigger a scalar cardinality error or keyless work,
+  the planner requires an exact restriction to the outer bindings before forming those groups.
   SQ8c also answers a nested correlated scalar value
   or EXISTS in a conjunct that reads the enclosing block itself: each nested subquery binds to its immediate
   enclosing block, and the outer reference stays in the containing block's correlated filter. The existing key

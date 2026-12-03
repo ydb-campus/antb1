@@ -9,6 +9,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -315,11 +316,13 @@ class Scope {
     std::span<const BoundColumn> input;
     std::span<const ColumnId> output;
     std::span<const Alias> aliases;
+    std::function<std::optional<BoundColumn>(ColumnId)> equivalent_key;
+    std::vector<ColumnId>* forwarded_aggregates = nullptr;
     // Like Binder::KeyOf, match the input id rather than comparing written names.
     [[nodiscard]] std::optional<ColumnId> OutputOf(ColumnId id) const;
     [[nodiscard]] ColumnId InputOf(ColumnId id) const;
   };
-  void set_group_output(std::optional<GroupOutput> group) { group_output_ = group; }
+  void set_group_output(std::optional<GroupOutput> group) { group_output_ = std::move(group); }
   [[nodiscard]] const std::optional<GroupOutput>& group_output() const { return group_output_; }
 
  private:

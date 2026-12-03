@@ -5183,7 +5183,6 @@ INTEGER
 0
 
 # A membership predicate in the HAVING of an already-correlated grouped scalar block.
-pending SQ13
 query I nosort
 SELECT c.ct_id FROM cities c WHERE 0 < (
   SELECT COUNT(*) FROM riders r WHERE r.rd_city = c.ct_id GROUP BY r.rd_city
