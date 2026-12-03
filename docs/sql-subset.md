@@ -706,11 +706,14 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
   enclosing values. A top-level equality conjunct (`=` or `IS NOT DISTINCT FROM`) supplies a hash key.
   Without one, a nested loop tests the condition on each inner row for each distinct tuple. As with an
   explicit inequality join, the estimated pair count has no cutoff and the execution memory budget applies.
-  Each aggregate joins back to every occurrence of its tuple, including NULLs.
-  The enclosing input can include previously appended scalar or mark values when the bindings come from
-  their left input, including through aliases in a derived table's select list. A binding source that
-  needs a pending subquery's result, or contains a LIMIT, a window, or an unresolved correlated filter
-  is unsupported.
+  Each aggregate joins back to every occurrence of its tuple, including NULLs. A locally owned
+  scalar aggregate can also read enclosing columns in its argument. If equality cannot supply one of
+  those columns, the domain carries it to the argument after the per-binding predicate. An argument
+  can supply the entire correlation. The inputs to this domain must be safe to evaluate before
+  matching pairs. Empty input still gives zero for COUNT and NULL for SUM.
+  When a binding depends on a pending outer filter or appended value, the planner can finish that
+  input before cloning the domain. The resulting binding source must be safe to repeat. A source
+  with a LIMIT, a window, or a filter that itself requires another probe replay is unsupported.
   A correlated scalar select can return an ordinary row or a group (SQ4b). For each outer row, zero
   qualifying rows give NULL, one gives its selected value, and two raise the scalar-subquery row
   error (exit 1), even if both values are equal or NULL. HAVING filters groups before this check.
@@ -885,7 +888,10 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
   projects columns or literals without its own filter, grouping, ordering or row limit. The correlation
   key stays available even when it is omitted from the projection, and aliases keep their written scope.
   Two such inputs can also be joined with CROSS, INNER, LEFT or FULL JOIN inside a plain EXISTS or membership
-  subquery. Each input must supply the same enclosing columns through plain equalities of matching types.
+  subquery. Substitution can use the same enclosing columns on both inputs through plain equalities of matching
+  types. When the inputs read different subsets of the binding, SQ9 carries the full tuple through them as needed.
+  An independently evaluated preserved side of a padded join receives the tuple too. A scalar over a pair
+  of such inputs can project a column or compute a static aggregate.
   Ordinary equality filters out NULL keys on its own input. The join compares the resulting binding keys
   NULL-equal in addition to its written ON. The ON can compare local columns, and the planner must prove
   the inputs and predicates safe on unbound rows. For FULL JOIN, a padded row uses the surviving input's key.
@@ -911,7 +917,11 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
   A subquery in an inner join's `ON` sees its block's FROM items as that `ON` does (rule 10 of
   [ADR 0022](adr/0022-joins-and-query-blocks.md)): an outer name there never resolves to a later item, as in DuckDB. An
   outer reference can be read in a `WHERE` conjunct of the subquery's own block, an inner join's `ON` included, or
-  in the supported select-item forms above. A reference can reach two blocks out through the middle-block equality.
+  in the supported select-item and aggregate-argument forms above. A reference in WHERE or inner ON can reach
+  two blocks out. The planner uses a middle-block equality when one supplies the value and carries the binding
+  through the middle block otherwise. This also supports relational division with nested NOT EXISTS. Carrying a
+  distant binding requires safe, repeatable inputs and declines a nested scalar that can raise a cardinality
+  error. A distant grouped alias without a qualified column remains unsupported.
   Other distant references, unsupported select items, references in `GROUP BY`, `ORDER BY`, `HAVING` or
   a `LEFT JOIN`'s or `FULL JOIN`'s `ON`, and references in a
   derived table or a CTE outside the single-input projection rule above (a lateral reference) give exit code 4

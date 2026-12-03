@@ -2937,12 +2937,10 @@ SMALLINT
 5
 6
 
-# ---- DuckDB only until references two blocks out get a PR (ADR 0041's SQ9) ----
+# ---- Bindings two blocks out (ADR 0041's SQ9) ----
 
-# The innermost block reads c.ct_pop, which the middle block does not equate. antb1 refuses it at that reference ("a
-# qualified column of a query block further out than the enclosing one"). DuckDB: cities 2, 3 and 6 (no rider of city 1
-# has rd_row * 500 above 120000).
-onlyif duckdb
+# The innermost block reads c.ct_pop through the binding domain. City 1
+# has no rider whose row number times 500 exceeds its population.
 query I nosort
 SELECT c.ct_id FROM cities c WHERE c.ct_id = 6 OR EXISTS (SELECT * FROM zones z WHERE z.zn_city = c.ct_id
 AND EXISTS (SELECT * FROM riders r WHERE r.rd_city = z.zn_parent AND r.rd_row * 500 > c.ct_pop)) ORDER BY 1

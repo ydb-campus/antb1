@@ -264,6 +264,7 @@ enum class Feature : std::uint8_t {
   kEnclosingAverageThreshold,  // SQ13: an enclosing integer AVG as a scalar correlation threshold
   kCorrelatedUnion,  // SQ15: covered by setops/correlated_union.slt; generator support is pending
   kCorrelatedSetOperations,  // SQ15: correlated EXCEPT, INTERSECT, and mixed set operations
+  kExtendedBindingDomain,    // SQ9: arguments, distant bindings, and padded joins
   // Out-of-scope marker, the last Feature (new ones go above it): never in kSupportedFeatures and
   // never generated. The harness self-tests tag their "pending" canary query with it, so that path
   // stays tested.
@@ -499,6 +500,8 @@ constexpr std::string_view FeatureName(Feature feature) {
       return "correlated_union";
     case Feature::kCorrelatedSetOperations:
       return "correlated_set_operations";
+    case Feature::kExtendedBindingDomain:
+      return "extended_binding_domain";
     case Feature::kDerivedCorrelation:
       return "derived_correlation";
     case Feature::kMixedMembershipItem:
@@ -661,6 +664,7 @@ inline constexpr FeatureSet kGeneratorPending = {
     Feature::kEnclosingAverageThreshold,
     Feature::kCorrelatedUnion,
     Feature::kCorrelatedSetOperations,  // Covered by setops/correlated_set_operations.slt.
+    Feature::kExtendedBindingDomain,    // Covered by subqueries/binding_domains.slt.
 };
 
 // What antb1 answers today: the whole slice grammar of docs/sql-subset.md (global and grouped

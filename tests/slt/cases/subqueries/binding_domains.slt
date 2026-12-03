@@ -1,0 +1,179 @@
+# SQ9. Carry bindings that substitution cannot represent.
+
+# An argument reads an outer key absent from the correlation. Duplicate outer
+# probes keep their multiplicity, and a NULL argument contributes to neither SUM nor COUNT.
+query IIII nosort
+SELECT o.id, c.ct_id,
+  (SELECT SUM(i.id + o.i16) FROM edge i WHERE i.id = o.id),
+  (SELECT COUNT(i.id + o.i16) FROM edge i WHERE i.id = o.id)
+FROM edge o CROSS JOIN cities c WHERE o.id IN (1, 5) AND c.ct_id <= 2 ORDER BY 1, 2
+----
+INTEGER	SMALLINT	HUGEINT	BIGINT
+1	1	32768	1
+1	2	32768	1
+5	1	NULL	0
+5	2	NULL	0
+
+# A binding used only in the argument needs a domain even without a WHERE.
+query III nosort
+SELECT o.id,
+  (SELECT SUM(i.id + o.i16) FROM edge i),
+  (SELECT COUNT(i.id + o.i16) FROM edge i)
+FROM edge o WHERE o.id IN (1, 5) ORDER BY 1
+----
+INTEGER	HUGEINT	BIGINT
+1	393270	12
+5	NULL	0
+
+# Empty input contributes zero for COUNT. No argument is evaluated.
+query II nosort
+SELECT o.id, (SELECT COUNT(e.RegionID + o.i32) FROM empty e)
+FROM edge o WHERE o.id < 3 ORDER BY 1
+----
+INTEGER	BIGINT
+0	0
+1	0
+2	0
+
+# The checked argument runs only after the join evaluates the predicate.
+query I nosort
+SELECT (SELECT SUM(i.i64 + o.i16) FROM edge i WHERE i.id <> o.id)
+FROM edge o WHERE o.id = 1
+----
+HUGEINT
+-9223372036854480898
+
+statement error [Oo]verflow
+SELECT (SELECT SUM(i.i64 + o.i16) FROM edge i WHERE i.id = o.id)
+FROM edge o WHERE o.id = 1
+
+# A domain must not suppress a checked input just because it has no bindings.
+onlyif duckdb
+statement error out of range
+SELECT o.RegionID, (SELECT SUM(d.v + o.RegionID) FROM
+  (SELECT CAST(i.i64 AS SMALLINT) AS v FROM edge i) d)
+FROM empty o
+
+# The middle block requires every value 0 and 1 to have an inner witness
+# smaller than the grandparent ID. The empty required set is vacuously satisfied.
+query II nosort
+SELECT o.id, CASE WHEN NOT EXISTS (
+  SELECT required.id FROM edge required WHERE required.id < 2 AND NOT EXISTS (
+    SELECT 1 FROM edge i WHERE i.id = required.id AND i.id < o.id
+  )
+) THEN 1 ELSE 0 END
+FROM edge o WHERE o.id < 4 ORDER BY 1
+----
+INTEGER	INTEGER
+0	0
+1	0
+2	1
+3	1
+
+query I nosort
+SELECT o.id FROM edge o WHERE o.id < 3 AND NOT EXISTS (
+  SELECT p.RegionID FROM empty p WHERE NOT EXISTS (
+    SELECT 1 FROM edge i WHERE i.id = p.RegionID AND i.id < o.id
+  )
+) ORDER BY 1
+----
+INTEGER
+0
+1
+2
+
+# The independent side of a LEFT join must emit padded rows for each binding.
+query III nosort
+SELECT o.id, (SELECT COUNT(*) FROM edge l LEFT JOIN
+                 (SELECT i.id FROM edge i WHERE i.i16 IS NOT DISTINCT FROM o.i16) r ON l.id = r.id),
+  (SELECT COUNT(r.id) FROM edge l LEFT JOIN
+     (SELECT i.id FROM edge i WHERE i.i16 IS NOT DISTINCT FROM o.i16) r ON l.id = r.id)
+FROM edge o WHERE o.id IN (1, 5, 8) ORDER BY 1
+----
+INTEGER	BIGINT	BIGINT
+1	12	1
+5	12	2
+8	12	2
+
+# Each input of the FULL join needs both components. The binding is recovered
+# through padding, even when the nullable component survives only on one side.
+query I nosort
+SELECT o.id FROM edge o WHERE o.id IN (
+  SELECT r.v FROM (SELECT i.id AS v FROM edge i WHERE i.i16 = o.i16) l
+  FULL JOIN (SELECT j.id AS v FROM edge j WHERE j.id = o.id) r ON l.v = r.v
+) ORDER BY 1
+----
+INTEGER
+0
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+
+# Padded NULL items make NOT IN UNKNOWN when no equality match wins.
+query II nosort
+SELECT o.id, CASE WHEN o.id NOT IN (
+  SELECT r.member FROM edge l LEFT JOIN
+     (SELECT j.id AS member FROM edge j WHERE j.i16 = o.i16) r ON l.id = r.member
+) THEN 1 WHEN o.id IN (
+  SELECT r.member FROM edge l LEFT JOIN
+     (SELECT j.id AS member FROM edge j WHERE j.i16 = o.i16) r ON l.id = r.member
+) THEN 0 ELSE -1 END
+FROM edge o WHERE o.id IN (1, 5, 8) ORDER BY 1
+----
+INTEGER	INTEGER
+1	0
+5	-1
+8	-1
+
+# The pending probe filter has to run before the domain reads it.
+query II nosort
+SELECT o.id, (SELECT COUNT(*) FROM edge i WHERE i.id < o.i16) AS n
+FROM edge o WHERE EXISTS (SELECT 1 FROM edge m WHERE m.id = o.id AND m.id < 3)
+ORDER BY 1
+----
+INTEGER	BIGINT
+0	0
+1	12
+2	0
+
+# The binding reads a value produced by another dependent join.
+query II nosort
+SELECT o.id, (SELECT COUNT(*) FROM edge j WHERE j.id <= o.n)
+FROM (SELECT e.id, (SELECT COUNT(*) FROM edge i WHERE i.id = e.id) AS n FROM edge e) o
+WHERE o.id < 2 ORDER BY 1
+----
+INTEGER	BIGINT
+0	2
+1	2
+
+# A static scalar in the middle SELECT can also read across the middle block.
+query II nosort
+SELECT o.id, (SELECT (SELECT MAX(i.id) FROM edge i WHERE i.id = o.id)
+              FROM edge m WHERE m.id = 0)
+FROM edge o WHERE o.id < 3 ORDER BY 1
+----
+INTEGER	INTEGER
+0	0
+1	1
+2	2
+
+# A middle equality still anchors the domain when another conjunct reads a mark.
+query I nosort
+SELECT COUNT(*) FROM fleet o WHERE o.fl_row < 20 AND EXISTS (
+  SELECT 1 FROM fleet m WHERE m.fl_row = o.fl_row AND (
+    m.fl_zone < o.fl_zone OR EXISTS (
+      SELECT 1 FROM edge i WHERE i.id = m.fl_row AND i.i16 IS NOT DISTINCT FROM o.fl_model
+    )
+  )
+)
+----
+BIGINT
+0

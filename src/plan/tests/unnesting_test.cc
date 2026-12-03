@@ -336,16 +336,20 @@ TEST(UnnestingTest, EachModeRefusesTheNodesItHasNoRuleFor) {
     // carries the same binding keys. Scalar values keep their narrower rules.
     const std::string exists = RefusalOf(kExists, over(make));
     const std::string not_exists = RefusalOf(kNotExists, over(make));
-    if (name == "a Sort" || name == "a Limit" || name == "a GroupAggregate" || name == "a Join") {
+    if (name == "a Sort" || name == "a Limit" || name == "a GroupAggregate" || name == "a Join" ||
+        name == "a second DependentJoin") {
       EXPECT_EQ(exists, "");
       EXPECT_EQ(not_exists, "");
     } else {
       EXPECT_EQ(exists, std::format("a correlated EXISTS {} is not supported", kLift));
       EXPECT_EQ(not_exists, std::format("a correlated NOT EXISTS {} is not supported", kLift));
     }
-    // Value mode admits nothing over its static aggregate but the maps.
-    EXPECT_EQ(RefusalOf(kScalar, over(make)),
-              std::format("a correlated scalar subquery {} is not supported", kValue));
+    const auto scalar = RefusalOf(kScalar, over(make));
+    if (name == "a second DependentJoin") {
+      EXPECT_EQ(scalar, "");
+    } else {
+      EXPECT_EQ(scalar, std::format("a correlated scalar subquery {} is not supported", kValue));
+    }
   }
   // A leaf in place of the block, and a join or a union over it: no correlated filter on the way.
   const Catalog catalog = MakeCatalog();
@@ -871,8 +875,6 @@ TEST(UnnestingTest, ScalarDomainRequiresARepeatableSourceAndAScalarConsumer) {
        {"SELECT (SELECT MIN(u.i16) FROM u WHERE u.i32 > o.i32) FROM (SELECT i32 FROM t LIMIT 3) o",
         "SELECT (SELECT MIN(u.i16) FROM u WHERE u.i16 = o.i16 AND u.i32 > o.i32) "
         "FROM (SELECT i16, i32 FROM t LIMIT 3) o",
-        "SELECT (SELECT MIN(u.i16) FROM u WHERE u.i16 = t.i16 AND u.i32 > t.i32) FROM t "
-        "WHERE EXISTS (SELECT 1 FROM u WHERE u.i16 = t.i16)",
         "SELECT (SELECT COUNT(*) FROM u WHERE u.i16 = o.k AND u.i32 <= o.cutoff) "
         "FROM (SELECT t.i16 AS k, (SELECT MAX(u.i32) FROM u WHERE u.i16 = t.i16) + 1 AS cutoff "
         "FROM t) o",
@@ -1153,6 +1155,26 @@ TEST(UnnestingTest, BindingOnlyExistenceCountsIndependentRowsOnce) {
   EXPECT_TRUE(count_non_null.text.contains("COUNT(i16)\n")) << count_non_null.text;
 }
 
+TEST(UnnestingTest, DistantBindingKeepsAMiddleEqualityBelowTheChildMark) {
+  const auto plan = UnnestedOf(
+      "SELECT o.i16 FROM t o WHERE EXISTS (SELECT 1 FROM u m WHERE m.i32 = o.i32 "
+      "AND (m.i64 < o.i64 OR EXISTS (SELECT 1 FROM ok i WHERE i.i16 = m.i16 "
+      "AND i.i16 IS NOT DISTINCT FROM o.i16)))");
+  EXPECT_TRUE(plan.text.contains("Join MARK")) << plan.text;
+  EXPECT_TRUE(plan.text.contains("keys=[\"o.i32\" = \"m.i32\"]")) << plan.text;
+}
+
+TEST(UnnestingTest, ArgumentBindingDomainRefusesACheckedDerivedInput) {
+  for (const std::string_view predicate : {"", "WHERE d.i16 < o.i16"}) {
+    const auto refusal = RefusalOf(
+        std::format("SELECT (SELECT SUM(d.v + o.i16) FROM "
+                    "(SELECT i.i16, CAST(i.i64 AS SMALLINT) AS v FROM t i) d {}) FROM ok o",
+                    predicate),
+        [](const LogicalNodePtr& root) { return root; });
+    EXPECT_TRUE(refusal.contains("potentially failing or order-sensitive input")) << refusal;
+  }
+}
+
 TEST(UnnestingTest, UnionExistenceBoundsTheIndependentArmAfterHaving) {
   const auto plan = UnnestedOf(
       "SELECT t.i16 FROM t WHERE EXISTS (SELECT COUNT(*) FROM ok HAVING COUNT(*) > 2 "
@@ -1170,7 +1192,7 @@ TEST(UnnestingTest, CorrelatedUnionRefusesUnsupportedBindingInputs) {
   constexpr std::string_view kPrefix = "SELECT t.i16 FROM t WHERE EXISTS ";
   for (const auto& [subquery, message] :
        {std::pair{"(SELECT u.i16 FROM u WHERE u.d < t.d UNION SELECT i16 FROM ok)",
-                  "unsupported set-operation binding type"},
+                  "unsupported binding type"},
         std::pair{"(SELECT u.i16 FROM u WHERE u.i16 = t.i16 "
                   "UNION SELECT CAST(u.i64 AS SMALLINT) FROM u)",
                   "potentially failing or order-sensitive set-operation input"},
