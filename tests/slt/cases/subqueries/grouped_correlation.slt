@@ -754,3 +754,45 @@ INTEGER	DECIMAL(12,2)
 1	1.25
 1	42.00
 NULL	1.25
+
+# Arithmetic around the written key still reads the padded slot during HAVING.
+query II rowsort
+SELECT o.id AS k, 42 AS duplicate_key
+FROM edge o WHERE o.id = 1 GROUP BY ROLLUP(1, k)
+HAVING COUNT(*) < (42 + 1)
+----
+INTEGER	INTEGER
+1	42
+
+# Folded constants, an ordinary IN list and a cast of a local aggregate do not
+# read the padded slot even though it is part of the grouping sets.
+query III rowsort
+SELECT o.id AS k, 42 AS duplicate_key, CAST(COUNT(*) AS SMALLINT) AS n
+FROM edge o WHERE o.id = 1 GROUP BY ROLLUP(1, k)
+HAVING COUNT(*) < (40 + 3) AND COUNT(*) IN (1, 2)
+----
+INTEGER	INTEGER	SMALLINT
+1	42	1
+1	NULL	1
+NULL	NULL	1
+
+query II rowsort
+SELECT o.id AS k, 42 AS duplicate_key
+FROM edge o WHERE o.id = 1 GROUP BY ROLLUP(1, k)
+HAVING COUNT(*) < (40 + 2)
+----
+INTEGER	INTEGER
+1	42
+1	NULL
+NULL	NULL
+
+# Multiple repeated items can name the synthesized value, even when both
+# original keys have been padded.
+query III rowsort
+SELECT o.id AS k, o.id + 1 AS next_id, GROUPING(k, next_id, 42)
+FROM edge o WHERE o.id = 1 GROUP BY GROUPING SETS ((1, 2), (k, next_id), ())
+----
+INTEGER	INTEGER	BIGINT
+1	2	7
+NULL	NULL	0
+NULL	NULL	7
