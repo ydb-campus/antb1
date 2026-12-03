@@ -814,6 +814,66 @@ TEST_F(SharedBuildsTest, SharedWindowFitsWithManyRankSlices) {
   EXPECT_EQ((*answer)->column(0)->GetScalar(0).ValueOrDie()->ToString(), "6000");
 }
 
+TEST_F(SharedBuildsTest, DecidesWhetherToShareWindowsAfterGrouping) {
+  const auto schema = arrow::schema({arrow::field("k", arrow::int64())});
+  const auto batch = arrow::RecordBatch::Make(schema, 4, {testing::Int64s({0, 0, 0, 11'999'999})});
+  const auto table =
+      std::make_shared<MemoryTable>(schema, arrow::RecordBatchVector{batch}, /*split=*/true);
+  table->set_claimed_rows(12'000'000);
+  table->set_stats(false);
+  table->set_distinct_count(0, 12'000'000);
+  const auto plan = PlanOf(
+      "WITH g AS (SELECT k, COUNT(*) AS n FROM t GROUP BY k), "
+      "w AS (SELECT k, AVG(n) OVER () AS mean, RANK() OVER (ORDER BY n,k) AS r FROM g) "
+      "SELECT a.k,a.mean,b.mean,c.mean,a.r,b.r,c.r FROM w a JOIN w b ON a.k=b.k "
+      "JOIN w c ON b.k=c.k WHERE a.k>=0 ORDER BY a.k",
+      table);
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  std::vector<plan::SharedSubPlan> windows;
+  const auto groups =
+      plan::MaterializableSubPlans(*plan, /*share_filtered_groups=*/false, &windows);
+  ASSERT_EQ(groups.size(), 1U);
+  EXPECT_FALSE(groups.front().window_result);
+  ASSERT_EQ(windows.size(), 1U);
+  EXPECT_EQ(windows.front().members.size(), 3U);
+
+  ProfileNode profile;
+  const auto op = BuildPhysicalPlan(*plan, &profile);
+  ASSERT_TRUE(op.ok()) << op.status();
+  std::atomic<bool> used = false;
+  ExecContext ctx{.shared_window_used = &used};
+  const auto shared = Drain(**op, ctx);
+  ASSERT_TRUE(shared.ok()) << shared.status();
+  EXPECT_TRUE(used.load());
+  EXPECT_EQ((*shared)->num_rows(), 2);
+  EXPECT_EQ(table->scanned_parts().size(), 1U);
+  EXPECT_EQ(profile.fallback_plan(), nullptr);
+
+  used.store(false);
+  ctx.shared_window_retention_limit = 1;
+  const auto independent = Drain(**op, ctx);
+  ASSERT_TRUE(independent.ok()) << independent.status();
+  EXPECT_FALSE(used.load());
+  EXPECT_TRUE((*shared)->Equals(**independent));
+  EXPECT_EQ(table->scanned_parts().size(), 2U);
+  EXPECT_NE(profile.fallback_plan(), nullptr);
+  EXPECT_EQ(MetricSum(profile, "shared_window_fallbacks"), 1);
+  const auto* fallback_profile = profile.fallback_plan();
+  ctx.shared_window_used = nullptr;
+  const auto retried = Drain(**op, ctx);
+  ASSERT_TRUE(retried.ok()) << retried.status();
+  EXPECT_TRUE((*shared)->Equals(**retried));
+  EXPECT_EQ(profile.fallback_plan(), fallback_profile);
+  EXPECT_EQ(table->scanned_parts().size(), 3U);
+  ctx.shared_window_used = &used;
+  ctx.shared_window_retention_limit.reset();
+  const auto reopened = Drain(**op, ctx);
+  ASSERT_TRUE(reopened.ok()) << reopened.status();
+  EXPECT_TRUE((*shared)->Equals(**reopened));
+  EXPECT_TRUE(used.load());
+  EXPECT_EQ(profile.fallback_plan(), nullptr);
+}
+
 TEST_F(SharedBuildsTest, ReleasesRetainedWindowAfterConsumerExhaustsBudget) {
   constexpr int64_t kBudget = int64_t{32} * 1024 * 1024;
   const auto table = KeyedTable();
@@ -846,6 +906,45 @@ TEST_F(SharedBuildsTest, ReleasesRetainedWindowAfterConsumerExhaustsBudget) {
   ASSERT_TRUE(answer.ok()) << answer.status();
   ASSERT_NE(profile.fallback_plan(), nullptr);
   EXPECT_EQ((*answer)->column(0)->GetScalar(0).ValueOrDie()->ToString(), "7");
+}
+
+TEST_F(SharedBuildsTest, ReleasesEarlierDeferredWindowsWhenALaterOneCannotFit) {
+  const auto schema = arrow::schema({arrow::field("k", arrow::int64())});
+  const auto batch = arrow::RecordBatch::Make(schema, 1, {testing::Int64s({42})});
+  const auto source = [&] {
+    return std::make_unique<testing::ScriptedSource>(schema, std::vector<Batch>{{.data = batch}});
+  };
+  const auto aggregate = std::make_shared<MaterializedTable>(schema);
+  const auto earlier = std::make_shared<MaterializedTable>(schema);
+  const auto later = std::make_shared<MaterializedTable>(schema);
+  std::vector<SharedBuild> builds;
+  builds.push_back({.table = aggregate, .first_producer = source()});
+  builds.push_back({.table = earlier,
+                    .first_producer = source(),
+                    .window_result = true,
+                    .window_input = aggregate,
+                    .window_bytes_per_row = 8});
+  builds.push_back({.table = later,
+                    .first_producer = source(),
+                    .window_result = true,
+                    .window_input = aggregate,
+                    .window_bytes_per_row = MaterializedTable::kMaxBytes});
+  SharedBuildsOperator op(source(), std::move(builds), {},
+                          [&](ProfileNode*) -> arrow::Result<std::unique_ptr<Operator>> {
+                            EXPECT_EQ(aggregate->exact_row_count(), 1);
+                            EXPECT_FALSE(earlier->exact_row_count().has_value());
+                            EXPECT_FALSE(later->exact_row_count().has_value());
+                            return source();
+                          });
+  ProfileNode profile;
+  op.set_profile(&profile);
+  std::atomic<bool> used = false;
+  const auto answer = Drain(op, {.shared_window_used = &used});
+  ASSERT_TRUE(answer.ok()) << answer.status();
+  EXPECT_EQ(testing::SingleInt64(**answer), 42);
+  EXPECT_FALSE(used.load());
+  EXPECT_EQ(MetricSum(profile, "shared_window_fallbacks"), 1);
+  EXPECT_EQ(MetricSum(profile, "shared_rows"), 1);
 }
 
 TEST_F(SharedBuildsTest, RankedNeighborsRequireUniqueRanksAndOrdinaryPartitionEquality) {
@@ -1359,6 +1458,253 @@ TEST_F(SharedBuildsTest, EncodesComputedLookupLabelsBeforeGroupingAndDecodesBefo
   const auto reads_label = run("strlen(d.name)", 10'000, read_profile);
   ASSERT_TRUE(reads_label.ok()) << reads_label.status();
   EXPECT_EQ(MetricSum(read_profile, "group_key_dictionary_values"), 0);
+}
+
+TEST_F(SharedBuildsTest, EncodesLookupTuplesOnEitherBuildSide) {
+  const auto fact_schema =
+      arrow::schema({arrow::field("k", arrow::int64()), arrow::field("bucket", arrow::int64()),
+                     arrow::field("v", arrow::int64())});
+  const auto facts = std::make_shared<MemoryTable>(
+      fact_schema,
+      arrow::RecordBatchVector{arrow::RecordBatch::Make(
+          fact_schema, 6,
+          {testing::Int64s({1, 2, 3, 4, 5, 6}), testing::Int64s({0, 0, 0, 0, 0, 1}),
+           testing::Int64s({10, 20, 30, 40, 50, 60})})},
+      true);
+  const auto label_schema =
+      arrow::schema({arrow::field("k", arrow::int64()), arrow::field("topic", arrow::binary()),
+                     arrow::field("shade", arrow::binary())});
+  const auto rows = arrow::RecordBatch::Make(
+      label_schema, 6,
+      {testing::Int64s({1, 2, 3, 4, 5, 6}),
+       testing::Strings({"red", "red", std::nullopt, std::nullopt, "red", "red"}),
+       testing::Strings({std::nullopt, std::nullopt, "warm", "warm", "warm", "warm"})});
+  const auto labels = std::make_shared<MemoryTable>(
+      label_schema, arrow::RecordBatchVector{rows->Slice(0, 1), rows->Slice(1, 2), rows->Slice(3)},
+      true);
+  labels->set_claimed_rows(2'048);
+  plan::Catalog catalog;
+  ASSERT_TRUE(catalog.Register("events", facts).ok());
+  ASSERT_TRUE(catalog.Register("labels", labels).ok());
+  const auto run = [&](std::string_view from, std::string_view argument, int64_t fact_rows,
+                       ProfileNode& profile) -> arrow::Result<std::shared_ptr<arrow::Table>> {
+    facts->set_claimed_rows(fact_rows);
+    const auto parsed =
+        sql::Parse(std::format("SELECT d.topic,f.bucket,d.shade,SUM({}) FROM {} ON f.k=d.k "
+                               "GROUP BY d.topic,f.bucket,d.shade ORDER BY d.topic NULLS "
+                               "FIRST,f.bucket,d.shade NULLS FIRST",
+                               argument, from));
+    if (!parsed) {
+      return arrow::Status::Invalid("failed to parse test query");
+    }
+    ARROW_ASSIGN_OR_RAISE(const auto bound, plan::Bind(*parsed, catalog, plan::BindOptions{}));
+    ARROW_ASSIGN_OR_RAISE(auto op, BuildPhysicalPlan(bound, &profile));
+    return Drain(*op, ExecContext{});
+  };
+  for (const std::string_view from : {"events f JOIN labels d", "labels d JOIN events f"}) {
+    SCOPED_TRACE(from);
+    ProfileNode encoded_profile;
+    const auto encoded = run(from, "f.v", 24'000, encoded_profile);
+    ASSERT_TRUE(encoded.ok()) << encoded.status();
+    EXPECT_EQ(MetricSum(encoded_profile, "tuple_group_key_columns"), 2);
+    EXPECT_EQ(MetricSum(encoded_profile, "group_key_dictionary_values"), 3);
+    ProfileNode plain_profile;
+    const auto plain = run(from, "f.v", 8'000, plain_profile);
+    ASSERT_TRUE(plain.ok()) << plain.status();
+    EXPECT_TRUE((*encoded)->Equals(**plain));
+    EXPECT_EQ(MetricSum(plain_profile, "tuple_group_key_columns"), 0);
+    EXPECT_EQ((*encoded)->num_rows(), 4);
+    ProfileNode read_profile;
+    const auto reads_label = run(from, "f.v+strlen(d.topic)", 24'000, read_profile);
+    ASSERT_TRUE(reads_label.ok()) << reads_label.status();
+    EXPECT_EQ(MetricSum(read_profile, "tuple_group_key_columns"), 0);
+  }
+}
+
+TEST_F(SharedBuildsTest, EncodesTwoLookupTuplesBelowALeftBuild) {
+  const auto fact_schema = arrow::schema({arrow::field("topic_key", arrow::int64()),
+                                          arrow::field("shop_key", arrow::int64()),
+                                          arrow::field("amount", arrow::int64())});
+  const auto facts =
+      std::make_shared<MemoryTable>(fact_schema,
+                                    arrow::RecordBatchVector{arrow::RecordBatch::Make(
+                                        fact_schema, 8,
+                                        {testing::Int64s({1, 2, 1, 2, 3, 4, 3, 4}),
+                                         testing::Int64s({10, 11, 12, 10, 10, 11, 12, 12}),
+                                         testing::Int64s({1, 2, 3, 4, 5, 6, 7, 8})})},
+                                    true);
+  const auto label_schema =
+      arrow::schema({arrow::field("k", arrow::int64()), arrow::field("label", arrow::binary()),
+                     arrow::field("zone", arrow::binary())});
+  const auto topic_rows = arrow::RecordBatch::Make(
+      label_schema, 4,
+      {testing::Int64s({1, 2, 3, 4}), testing::Strings({"red", "red", std::nullopt, std::nullopt}),
+       testing::Strings({std::nullopt, std::nullopt, "blue", "blue"})});
+  const auto topics =
+      std::make_shared<MemoryTable>(label_schema, arrow::RecordBatchVector{topic_rows}, true);
+  const auto shops = std::make_shared<MemoryTable>(
+      label_schema,
+      arrow::RecordBatchVector{arrow::RecordBatch::Make(
+          label_schema, 3,
+          {testing::Int64s({10, 11, 12}), testing::Strings({"oak", "oak", std::nullopt}),
+           testing::Strings({std::nullopt, std::nullopt, "green"})})},
+      true);
+  topics->set_claimed_rows(2'048);
+  const auto parsed = sql::Parse(
+      "SELECT t.label,s.label,t.zone,s.zone,SUM(e.amount) "
+      "FROM events e JOIN shops s ON e.shop_key=s.k JOIN topics t ON e.topic_key=t.k "
+      "GROUP BY t.label,s.label,t.zone,s.zone "
+      "ORDER BY t.label NULLS FIRST,s.label NULLS FIRST,t.zone NULLS FIRST,s.zone NULLS FIRST");
+  ASSERT_TRUE(parsed.has_value());
+  const auto run = [&](int64_t fact_rows, const std::shared_ptr<MemoryTable>& lookup,
+                       ProfileNode& profile) -> arrow::Result<std::shared_ptr<arrow::Table>> {
+    facts->set_claimed_rows(fact_rows);
+    plan::Catalog catalog;
+    ARROW_RETURN_NOT_OK(catalog.Register("events", facts));
+    ARROW_RETURN_NOT_OK(catalog.Register("topics", lookup));
+    ARROW_RETURN_NOT_OK(catalog.Register("shops", shops));
+    ARROW_ASSIGN_OR_RAISE(auto bound, plan::Bind(*parsed, catalog, plan::BindOptions{}));
+    // Put the outer lookup on the left so the inner lookup's output slots have a prefix.
+    const auto left_build = [](const auto& self,
+                               const plan::LogicalNodePtr& node) -> plan::LogicalNodePtr {
+      if (const auto* group = std::get_if<plan::GroupAggregateNode>(node.get())) {
+        auto join = std::get<plan::JoinNode>(*group->input);
+        std::swap(join.left, join.right);
+        std::swap(join.keys.front().left, join.keys.front().right);
+        join.build = plan::BuildSide::kLeft;
+        return plan::WithInputs(*node,
+                                {std::make_shared<const plan::LogicalNode>(std::move(join))});
+      }
+      auto inputs = plan::InputsOf(*node);
+      for (auto& input : inputs) {
+        input = self(self, input);
+      }
+      return plan::WithInputs(*node, std::move(inputs));
+    };
+    bound.root = left_build(left_build, bound.root);
+    const auto resolved = plan::ResolvePositions(bound);
+    ARROW_ASSIGN_OR_RAISE(auto op, BuildPhysicalPlan(resolved, &profile));
+    return Drain(*op, ExecContext{});
+  };
+  ProfileNode encoded_profile;
+  const auto encoded = run(24'000, topics, encoded_profile);
+  ASSERT_TRUE(encoded.ok()) << encoded.status();
+  EXPECT_EQ(MetricSum(encoded_profile, "tuple_group_key_dictionaries"), 2);
+  EXPECT_EQ(MetricSum(encoded_profile, "tuple_group_key_columns"), 4);
+  EXPECT_EQ(MetricSum(encoded_profile, "group_key_dictionary_values"), 4);
+  ProfileNode plain_profile;
+  const auto plain = run(8, topics, plain_profile);
+  ASSERT_TRUE(plain.ok()) << plain.status();
+  EXPECT_EQ(MetricSum(plain_profile, "tuple_group_key_dictionaries"), 0);
+  EXPECT_EQ((*encoded)->num_rows(), 4);
+  EXPECT_TRUE((*encoded)->Equals(**plain));
+
+  // An unmatched lookup row crosses the dictionary cap, but its label never reaches grouping.
+  constexpr std::size_t kOversized = std::size_t{64} * 1024 * 1024;
+  const auto long_label = arrow::MakeArrayFromScalar(
+      arrow::BinaryScalar(arrow::Buffer::FromString(std::string(kOversized, 'x'))), 1);
+  ASSERT_TRUE(long_label.ok()) << long_label.status();
+  const auto overflow = arrow::RecordBatch::Make(
+      label_schema, 1, {testing::Int64s({99}), *long_label, testing::Strings({std::nullopt})});
+  const auto oversized = std::make_shared<MemoryTable>(
+      label_schema, arrow::RecordBatchVector{topic_rows, overflow}, true);
+  oversized->set_claimed_rows(2'048);
+  ProfileNode fallback_profile;
+  const auto replayed = run(24'000, oversized, fallback_profile);
+  ASSERT_TRUE(replayed.ok()) << replayed.status();
+  EXPECT_EQ(MetricSum(fallback_profile, "tuple_group_key_fallbacks"), 1);
+  EXPECT_TRUE((*replayed)->Equals(**plain));
+}
+
+TEST_F(SharedBuildsTest, TupleGroupDictionaryRetriesOutOfMemoryBeforeOutput) {
+  const auto schema =
+      arrow::schema({arrow::field("topic", arrow::binary()), arrow::field("shade", arrow::binary()),
+                     arrow::field("shop", arrow::binary()), arrow::field("zone", arrow::binary())});
+  auto input = std::make_unique<testing::ScriptedSource>(schema, std::vector<Batch>{});
+  input->FailAt(0, arrow::Status::OutOfMemory("tuple build budget"));
+  const auto rows =
+      arrow::RecordBatch::Make(schema, 1,
+                               {testing::Strings({std::nullopt}), testing::Strings({"warm"}),
+                                testing::Strings({"oak"}), testing::Strings({std::nullopt})});
+  auto first = std::make_shared<GroupKeyDictionary>();
+  auto second = std::make_shared<GroupKeyDictionary>();
+  first->tuple_values.emplace_back(rows->column(0));
+  first->encoding_failed = true;
+  second->tuple_values.emplace_back(rows->column(2));
+  ProfileNode profile;
+  DecodeGroupTuple decoder(
+      std::move(input),
+      {{.columns = {0, 1}, .dictionary = first}, {.columns = {2, 3}, .dictionary = second}}, schema,
+      &profile, [&](ProfileNode*) -> arrow::Result<std::unique_ptr<Operator>> {
+        EXPECT_TRUE(first->tuple_values.empty());
+        EXPECT_TRUE(second->tuple_values.empty());
+        return std::make_unique<testing::ScriptedSource>(schema,
+                                                         std::vector<Batch>{{.data = rows}});
+      });
+  const auto result = Drain(decoder, ExecContext{});
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_EQ((*result)->num_rows(), 1);
+  EXPECT_EQ(MetricSum(profile, "tuple_group_key_fallbacks"), 1);
+  const auto* fallback_profile = profile.fallback_plan();
+  first->encoding_failed = true;
+  const auto reopened = Drain(decoder, ExecContext{});
+  ASSERT_TRUE(reopened.ok()) << reopened.status();
+  EXPECT_TRUE((*result)->Equals(**reopened));
+  EXPECT_EQ(profile.fallback_plan(), fallback_profile);
+  EXPECT_EQ(MetricSum(profile, "tuple_group_key_fallbacks"), 2);
+  EXPECT_TRUE(Drain(decoder, ExecContext{}).status().IsOutOfMemory());
+  EXPECT_EQ(MetricSum(profile, "tuple_group_key_fallbacks"), 2);
+}
+
+TEST_F(SharedBuildsTest, EncodesOnlySelectedLookupTupleRows) {
+  const auto schema = arrow::schema(
+      {arrow::field("topic", arrow::binary()), arrow::field("zone", arrow::binary())});
+  const auto rows = arrow::RecordBatch::Make(
+      schema, 4,
+      {testing::Strings({"outside slice", "kept", "filtered", "kept"}),
+       testing::Strings({"irrelevant", std::nullopt, "different", std::nullopt})});
+  auto input = std::make_unique<testing::ScriptedSource>(
+      schema, std::vector<Batch>{
+                  {.data = rows->Slice(1), .selection = testing::Bools({true, false, true})}});
+  auto dictionary = std::make_shared<GroupKeyDictionary>();
+  EncodeLookupTuple encoder(std::move(input), {0, 1}, dictionary);
+  const auto encoded = Drain(encoder, ExecContext{});
+  ASSERT_TRUE(encoded.ok()) << encoded.status();
+  EXPECT_EQ((*encoded)->num_rows(), 2);
+  EXPECT_TRUE((*encoded)->column(0)->Equals(arrow::ChunkedArray(testing::Int32s({0, 0}))));
+  ASSERT_EQ(dictionary->tuple_values.size(), 2);
+  EXPECT_TRUE(dictionary->tuple_values[0].Equals(rows->column(0)->Slice(1, 1)));
+  EXPECT_TRUE(dictionary->tuple_values[1].Equals(rows->column(1)->Slice(1, 1)));
+}
+
+TEST_F(SharedBuildsTest, DecodesRepeatedWideTupleLabelsInBoundedChunks) {
+  const auto source_schema = arrow::schema(
+      {arrow::field("tuple_id", arrow::int32()), arrow::field("other_key", arrow::int64())});
+  const auto result_schema = arrow::schema({arrow::field("topic", arrow::binary()),
+                                            arrow::field("other_key", arrow::int64()),
+                                            arrow::field("zone", arrow::binary())});
+  const auto rows = arrow::RecordBatch::Make(
+      source_schema, 3, {testing::Int32s({0, 0, 0}), testing::Int64s({1, 2, 3})});
+  auto input =
+      std::make_unique<testing::ScriptedSource>(source_schema, std::vector<Batch>{{.data = rows}});
+  const auto label = arrow::MakeArrayFromScalar(
+      arrow::BinaryScalar(
+          arrow::Buffer::FromString(std::string(std::size_t{9} * 1024 * 1024, 'x'))),
+      1);
+  ASSERT_TRUE(label.ok()) << label.status();
+  auto dictionary = std::make_shared<GroupKeyDictionary>();
+  dictionary->tuple_values = {*label, testing::Strings({std::nullopt})};
+  DecodeGroupTuple decoder(std::move(input), {{.columns = {0, 2}, .dictionary = dictionary}},
+                           result_schema, nullptr, {});
+  const auto output = Drain(decoder, ExecContext{});
+  ASSERT_TRUE(output.ok()) << output.status();
+  ASSERT_EQ((*output)->num_rows(), 3);
+  ASSERT_EQ((*output)->column(0)->num_chunks(), 3);
+  for (int i = 0; i < 3; ++i) {
+    EXPECT_TRUE((*output)->column(0)->chunk(i)->Equals(**label));
+  }
+  EXPECT_TRUE((*output)->column(1)->Equals(arrow::ChunkedArray(rows->column(1))));
+  EXPECT_EQ((*output)->column(2)->null_count(), 3);
 }
 
 TEST_F(SharedBuildsTest, PlansDenseJoinWindowsForGroupedLiveColumnCompaction) {

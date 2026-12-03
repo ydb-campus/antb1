@@ -512,6 +512,7 @@ void RecordGroupCounts(ProfileNode& profile, const PartGroups& part, LocalGroupL
 // A task reads adjacent parts in order. Exact sums of narrow inputs can move partial-sum
 // boundaries without changing rounding or the range of any checked subtotal.
 constexpr int64_t kGroupPartsPerTask = 32;
+constexpr int64_t kCompositeStringPartsPerTask = 16;
 constexpr int64_t kMinGroupSampleParts = 4;
 constexpr int64_t kGroupSampleRows = 4096;
 
@@ -519,8 +520,12 @@ bool ReducesGroups(int64_t remaining, int64_t original) {
   return original > 0 && Int128{4} * remaining <= Int128{3} * original;
 }
 
-bool CanGroupMultipleParts(const std::vector<plan::AggregateCall>& aggregates) {
-  return !aggregates.empty() && std::ranges::all_of(aggregates, [](const auto& call) {
+bool CanGroupMultipleParts(const std::vector<plan::AggregateCall>& aggregates, bool allow_counts) {
+  return !aggregates.empty() && std::ranges::all_of(aggregates, [allow_counts](const auto& call) {
+    if (allow_counts &&
+        (call.kind == plan::AggKind::kCountStar || call.kind == plan::AggKind::kCount)) {
+      return true;
+    }
     if (call.kind != plan::AggKind::kSum || !call.arg) {
       return false;
     }
@@ -784,13 +789,18 @@ arrow::Status PartGroupAggregateOperator::Open(ExecContext& ctx) {
   // Measure ordinary per-part grouping in parallel before committing to larger tasks.
   const auto workers = Narrow<int64_t>(threads_);
   const auto sample_parts = std::max(kMinGroupSampleParts, workers);
-  const bool sample = ctx.multi_part_grouping_used != nullptr &&
-                      (ctx.budget == nullptr || !ctx.budget->under_pressure()) &&
-                      (num_parts_ - sample_parts) / kGroupPartsPerTask >= 4 * workers &&
-                      layout_ == LocalGroupLayout::kAdaptive && !top_n_ && !routing_key_ &&
-                      !routed_sums_ && domain_predicates_.empty() &&
-                      ctx.join_filter == CombinedJoinFilter::kOrdinary &&
-                      !ctx.require_unique_join_build && CanGroupMultipleParts(aggregates_);
+  const bool composite_strings =
+      keys_.size() > 1 && (encoded_string_keys_ || std::ranges::any_of(keys_, [](const auto& key) {
+                             return key.type == plan::LogicalType::kVarchar;
+                           }));
+  group_parts_per_task_ = composite_strings ? kCompositeStringPartsPerTask : kGroupPartsPerTask;
+  const bool sample =
+      ctx.multi_part_grouping_used != nullptr &&
+      (ctx.budget == nullptr || !ctx.budget->under_pressure()) &&
+      (num_parts_ - sample_parts) / group_parts_per_task_ >= 4 * workers &&
+      layout_ == LocalGroupLayout::kAdaptive && !top_n_ && !routing_key_ && !routed_sums_ &&
+      domain_predicates_.empty() && ctx.join_filter == CombinedJoinFilter::kOrdinary &&
+      !ctx.require_unique_join_build && CanGroupMultipleParts(aggregates_, composite_strings);
   sample_parts_ = sample ? sample_parts : 0;
   multi_part_grouping_used_ = ctx.multi_part_grouping_used;
   group_task_ =
@@ -1024,10 +1034,10 @@ arrow::Status PartGroupAggregateOperator::Merge() {
         multi_part_grouping_used_->store(true, std::memory_order_relaxed);
         reset_lanes(narrow_window);
         if (profile() != nullptr) {
-          profile()->Max("group_parts_per_task", MetricUnit::kCount, kGroupPartsPerTask);
+          profile()->Max("group_parts_per_task", MetricUnit::kCount, group_parts_per_task_);
           profile()->Max("group_task_backlog", MetricUnit::kCount, narrow_window);
         }
-        schedule(kGroupPartsPerTask);
+        schedule(group_parts_per_task_);
       } else {
         schedule(1);
       }

@@ -237,6 +237,7 @@ class PartGroupAggregateOperator final : public PartSink {
                              std::optional<PartitionTopN> top_n = std::nullopt,
                              LocalGroupLayout layout = LocalGroupLayout::kAdaptive);
   ~PartGroupAggregateOperator() override;
+  void SetEncodedStringKeys() { encoded_string_keys_ = true; }
   void SplitDomains(std::vector<PredicateEvaluator> predicates, ProfileNode* counters) {
     domain_predicates_ = std::move(predicates);
     domain_counters_ = counters;
@@ -280,6 +281,7 @@ class PartGroupAggregateOperator final : public PartSink {
   std::shared_ptr<arrow::Schema> schema_;
   std::optional<PartitionTopN> top_n_;
   LocalGroupLayout requested_layout_;
+  bool encoded_string_keys_ = false;
   std::shared_ptr<const RoutedSums> routed_sums_;
   std::vector<PredicateEvaluator> domain_predicates_;
   ProfileNode* domain_counters_ = nullptr;
@@ -296,6 +298,7 @@ class PartGroupAggregateOperator final : public PartSink {
   std::size_t next_chunk_ = 0;  // and its next batch
   std::size_t built_ = 0;       // the partitions whose rows are built
   int64_t sample_parts_ = 0;
+  int64_t group_parts_per_task_ = 1;
   std::atomic<bool>* multi_part_grouping_used_ = nullptr;
   GroupTask group_task_;
   std::size_t threads_ = 1;

@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdint>
 #include <format>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -362,6 +363,8 @@ struct DictionaryGroupKey {
   int build_column;
   int group_column;
   std::shared_ptr<GroupKeyDictionary> dictionary;
+  std::vector<int> tuple_build_columns;
+  std::vector<int> tuple_group_columns;
 };
 
 // Encode a lookup payload used only as a group key. Interning on the build preserves equality
@@ -369,31 +372,42 @@ struct DictionaryGroupKey {
 std::optional<DictionaryGroupKey> FindDictionaryGroupKey(const plan::GroupAggregateNode& group,
                                                          const plan::ScanNode& fact,
                                                          const plan::JoinNode& lookup,
-                                                         std::span<const int> other_reads) {
+                                                         std::span<const int> other_reads,
+                                                         bool allow_tuples, int probe_offset) {
   if (lookup.verify_dimension_business_field) {
     return std::nullopt;
   }
-  const auto* build_scan = PipelineScan(lookup.right);
+  const bool build_left = lookup.build == plan::BuildSide::kLeft;
+  const bool allow_scalar = !build_left && probe_offset == 0;
+  if (!allow_scalar && !allow_tuples) {
+    return std::nullopt;
+  }
+  const auto& build = build_left ? lookup.left : lookup.right;
+  const auto& probe = build_left ? lookup.right : lookup.left;
+  const auto* build_scan = PipelineScan(build);
   if (build_scan == nullptr) {
     return std::nullopt;
   }
-  for (const auto* n = lookup.right.get(); n != nullptr; n = PipelineInput(*n)) {
+  for (const auto* n = build.get(); n != nullptr; n = PipelineInput(*n)) {
     if (std::holds_alternative<plan::JoinNode>(*n)) {
       return std::nullopt;
     }
   }
-  const auto* period = std::get_if<plan::JoinNode>(lookup.left.get());
+  const auto* period = std::get_if<plan::JoinNode>(probe.get());
   const auto rows = build_scan->table->exact_row_count();
   constexpr int64_t kMaxPeriodDictionaryRows = 1'000'000;
   constexpr int64_t kMaxLookupDictionaryRows = 1024;
   const int64_t limit = period != nullptr && period->routes_periods ? kMaxPeriodDictionaryRows
                                                                     : kMaxLookupDictionaryRows;
-  if (!rows || *rows <= 0 || *rows > limit ||
+  if (!rows || *rows <= 0 || *rows > (allow_tuples ? kMaxPeriodDictionaryRows : limit) ||
       *rows > fact.table->exact_row_count().value_or(0) / 8) {
     return std::nullopt;
   }
-  const auto build_ids = plan::OutputIds(*lookup.right);
-  const auto probe_width = Narrow<int>(plan::OutputIds(*lookup.left).size());
+  const auto build_ids = plan::OutputIds(*build);
+  const int build_offset =
+      probe_offset + (build_left ? 0 : Narrow<int>(plan::OutputIds(*probe).size()));
+  const auto& join_key = lookup.keys.front();
+  const int build_key = (build_left ? join_key.left : join_key.right).index;
   std::optional<DictionaryGroupKey> result;
   for (std::size_t i = 0; i < group.keys.size(); ++i) {
     const auto& key = group.keys[i];
@@ -403,12 +417,28 @@ std::optional<DictionaryGroupKey> FindDictionaryGroupKey(const plan::GroupAggreg
       continue;
     }
     const int build_column = Narrow<int>(field - build_ids.begin());
-    if (result || lookup.keys.front().right.index == build_column || key.index < probe_width ||
-        key.index - probe_width != build_column || std::ranges::contains(other_reads, key.index)) {
+    if ((!allow_tuples && result) || build_key == build_column || key.index < build_offset ||
+        key.index - build_offset != build_column || std::ranges::contains(other_reads, key.index)) {
       return std::nullopt;
     }
-    result = DictionaryGroupKey{
-        .join = &lookup, .build_column = build_column, .group_column = Narrow<int>(i)};
+    if (!result) {
+      result = DictionaryGroupKey{
+          .join = &lookup, .build_column = build_column, .group_column = Narrow<int>(i)};
+    }
+    if (allow_tuples) {
+      if (std::ranges::contains(result->tuple_build_columns, build_column)) {
+        return std::nullopt;
+      }
+      result->tuple_build_columns.push_back(build_column);
+      result->tuple_group_columns.push_back(Narrow<int>(i));
+    }
+  }
+  if (allow_tuples && result && result->tuple_build_columns.size() < 2) {
+    if (!allow_scalar || *rows > limit) {
+      return std::nullopt;
+    }
+    result->tuple_build_columns.clear();
+    result->tuple_group_columns.clear();
   }
   if (result) {
     result->dictionary = std::make_shared<GroupKeyDictionary>();
@@ -416,15 +446,25 @@ std::optional<DictionaryGroupKey> FindDictionaryGroupKey(const plan::GroupAggreg
   return result;
 }
 
-// Along a right-building probe chain, each join appends columns. A probe column keeps its
-// position all the way to the aggregate. Track every non-grouping reader before encoding it.
+// Track positions in the aggregate's input as we descend the probe chain. Each left build
+// adds a prefix to the probe's columns. Join keys and aggregate expressions stay unencoded.
 std::vector<DictionaryGroupKey> FindDictionaryGroupKeys(const plan::GroupAggregateNode& group,
-                                                        const plan::ScanNode& fact) {
+                                                        const plan::ScanNode& fact,
+                                                        bool allow_tuples) {
   if (group.aggregates.empty() || !std::ranges::all_of(group.aggregates, [](const auto& call) {
         return call.kind == plan::AggKind::kSum;
       })) {
     return {};
   }
+  allow_tuples = allow_tuples && std::ranges::all_of(group.aggregates, [](const auto& call) {
+                   if (!call.arg) {
+                     return false;
+                   }
+                   const auto type = call.arg->type;
+                   return (plan::IsInteger(type) && type != plan::LogicalType::kHugeInt) ||
+                          (type == plan::LogicalType::kDecimal &&
+                           type.width() <= plan::LogicalType::kMaxNarrowDecimalWidth);
+                 });
   const auto* compute = std::get_if<plan::ComputeNode>(group.input.get());
   std::vector<int> reads;
   if (compute != nullptr) {
@@ -438,18 +478,35 @@ std::vector<DictionaryGroupKey> FindDictionaryGroupKeys(const plan::GroupAggrega
     }
   }
   std::vector<DictionaryGroupKey> result;
+  std::vector<DictionaryGroupKey> tuples;
+  int probe_offset = 0;
   const auto* next = (compute == nullptr ? group.input : compute->input).get();
   while (const auto* join = std::get_if<plan::JoinNode>(next)) {
-    if (join->kind != plan::JoinKind::kInner || join->build != plan::BuildSide::kRight ||
-        join->keys.size() != 1 || !join->residual.empty() || join->left == nullptr ||
-        join->right == nullptr) {
+    if (join->kind != plan::JoinKind::kInner || join->keys.size() != 1 || !join->residual.empty() ||
+        join->left == nullptr || join->right == nullptr) {
       break;
     }
-    if (auto key = FindDictionaryGroupKey(group, fact, *join, reads)) {
-      result.push_back(std::move(*key));
+    if (auto key = FindDictionaryGroupKey(group, fact, *join, reads, allow_tuples, probe_offset)) {
+      if (!key->tuple_build_columns.empty()) {
+        tuples.push_back(std::move(*key));
+      } else {
+        result.push_back(std::move(*key));
+      }
     }
-    reads.push_back(join->keys.front().left.index);
-    next = join->left.get();
+    if (join->build == plan::BuildSide::kLeft) {
+      if (!allow_tuples) {
+        break;
+      }
+      probe_offset += Narrow<int>(plan::OutputIds(*join->left).size());
+      reads.push_back(probe_offset + join->keys.front().right.index);
+      next = join->right.get();
+    } else {
+      reads.push_back(probe_offset + join->keys.front().left.index);
+      next = join->left.get();
+    }
+  }
+  if (result.empty()) {
+    return tuples;
   }
   return result;
 }
@@ -572,6 +629,14 @@ arrow::Result<std::shared_ptr<JoinBuild>> MakeJoinBuild(
   };
   const auto spec_of = [&](std::shared_ptr<arrow::Schema> schema) {
     std::vector<bool> retain = retain_of(*schema);
+    if (dictionary_key != nullptr && !dictionary_key->tuple_build_columns.empty()) {
+      if (retain.empty()) {
+        retain.resize(static_cast<std::size_t>(schema->num_fields()), true);
+      }
+      for (const int column : std::span(dictionary_key->tuple_build_columns).subspan(1)) {
+        retain[static_cast<std::size_t>(column)] = false;
+      }
+    }
     if (plan::Traits(join.kind).one_row) {
       return JoinBuildSpec::Keyless(std::move(schema));
     }
@@ -588,6 +653,13 @@ arrow::Result<std::shared_ptr<JoinBuild>> MakeJoinBuild(
   if (dictionary_key != nullptr) {
     ARROW_ASSIGN_OR_RAISE(
         auto input, Build(shape.build, std::nullopt, slot == nullptr ? nullptr : slot->Child(0)));
+    if (!dictionary_key->tuple_build_columns.empty()) {
+      auto encoded = std::make_unique<EncodeLookupTuple>(
+          std::move(input), dictionary_key->tuple_build_columns, dictionary_key->dictionary);
+      ARROW_ASSIGN_OR_RAISE(auto spec, spec_of(encoded->output_schema()));
+      return with_row_limit(
+          std::make_shared<JoinBuild>(std::move(spec), std::move(encoded), slot, join.kind));
+    }
     auto encoded = std::make_unique<EncodeLookupKey>(std::move(input), dictionary_key->build_column,
                                                      dictionary_key->dictionary);
     ARROW_RETURN_NOT_OK(encoded->Init());
@@ -2061,7 +2133,7 @@ struct Builder {
   }
   OperatorResult Grouped(const plan::GroupAggregateNode& node, bool check_widened_build,
                          const std::vector<plan::Predicate>* split = nullptr,
-                         ProfileNode* guard_profile = nullptr) const {
+                         ProfileNode* guard_profile = nullptr, bool allow_tuples = true) const {
     if (const plan::ScanNode* scan = PipelineScan(node.input)) {
       const auto* compute = std::get_if<plan::ComputeNode>(node.input.get());
       auto routed_sums = compute != nullptr && split == nullptr && !check_widened_build
@@ -2083,12 +2155,32 @@ struct Builder {
           }
         }
       }
-      const auto dictionary_keys = split == nullptr && above == nullptr && !check_widened_build
-                                       ? FindDictionaryGroupKeys(node, *scan)
-                                       : std::vector<DictionaryGroupKey>{};
+      const auto dictionary_keys =
+          split == nullptr && above == nullptr && !check_widened_build
+              ? FindDictionaryGroupKeys(node, *scan,
+                                        allow_tuples && top_n == nullptr && !part &&
+                                            late == nullptr && builds == nullptr)
+              : std::vector<DictionaryGroupKey>{};
+      std::vector<DecodeGroupTuple::Tuple> tuples;
+      std::vector<int> omitted;
+      int64_t tuple_columns = 0;
+      for (const auto& dictionary : dictionary_keys) {
+        if (!dictionary.tuple_group_columns.empty()) {
+          tuples.push_back(
+              {.columns = dictionary.tuple_group_columns, .dictionary = dictionary.dictionary});
+          omitted.insert(omitted.end(), dictionary.tuple_group_columns.begin() + 1,
+                         dictionary.tuple_group_columns.end());
+          tuple_columns += Narrow<int64_t>(dictionary.tuple_group_columns.size());
+        }
+      }
       if (slot != nullptr && !dictionary_keys.empty()) {
         slot->Max("group_key_dictionaries", MetricUnit::kCount,
                   Narrow<int64_t>(dictionary_keys.size()));
+      }
+      if (slot != nullptr && !tuples.empty()) {
+        slot->Max("tuple_group_key_columns", MetricUnit::kCount, tuple_columns);
+        slot->Max("tuple_group_key_dictionaries", MetricUnit::kCount,
+                  Narrow<int64_t>(tuples.size()));
       }
       // IDs are assigned in first-seen order. When a label is a sort key, compare decoded labels
       // in the final TopN.
@@ -2103,6 +2195,10 @@ struct Builder {
       auto keys = node.keys;
       for (const auto& dictionary : dictionary_keys) {
         keys[Narrow<std::size_t>(dictionary.group_column)].type = plan::LogicalType::kInteger;
+      }
+      std::ranges::sort(omitted, std::greater{});
+      for (const int column : omitted) {
+        keys.erase(keys.begin() + column);
       }
       const auto grouped_lookup = check_widened_build && split == nullptr && top_n == nullptr
                                       ? GroupedLookupField(node)
@@ -2164,6 +2260,9 @@ struct Builder {
           partition_top_n == nullptr ? std::nullopt
                                      : std::optional<PartitionTopN>(*partition_top_n),
           grouped_lookup ? LocalGroupLayout::kSingle : LocalGroupLayout::kAdaptive);
+      if (tuples.size() > 1) {
+        op->SetEncodedStringKeys();
+      }
       if (routed_sums) {
         op->RouteConditionalSums(std::move(*routed_sums));
       }
@@ -2172,6 +2271,19 @@ struct Builder {
                          guard_profile == nullptr ? nullptr : guard_profile->Child(0));
       }
       auto grouped = WithBuilds(std::move(op), parts.builds, slot);
+      if (!tuples.empty()) {
+        auto fallback = [logical = std::make_shared<const plan::LogicalNode>(node)](
+                            ProfileNode* fallback_slot) {
+          return Profiled(
+              Builder{.slot = fallback_slot}.Grouped(std::get<plan::GroupAggregateNode>(*logical),
+                                                     /*check_widened_build=*/false, nullptr,
+                                                     nullptr, /*allow_tuples=*/false),
+              logical, fallback_slot);
+        };
+        return std::make_unique<DecodeGroupTuple>(std::move(grouped), std::move(tuples),
+                                                  GroupAggregateSchema(node.keys, node.aggregates),
+                                                  slot, std::move(fallback));
+      }
       for (const auto& dictionary : dictionary_keys) {
         auto decoded = std::make_unique<DecodeGroupKey>(std::move(grouped), dictionary.group_column,
                                                         dictionary.dictionary, slot);
@@ -2601,6 +2713,27 @@ plan::LogicalNodePtr Substituted(
   return changed ? plan::WithInputs(*root, std::move(inputs)) : root;
 }
 
+// Only row-preserving unary stages may stand between a window and its exact shared input.
+std::shared_ptr<MaterializedTable> SharedWindowInput(
+    const plan::LogicalNodePtr& window,
+    const std::unordered_map<const plan::LogicalNode*, plan::LogicalNodePtr>& replacements) {
+  const auto* node = std::get<plan::WindowNode>(*window).input.get();
+  while (node != nullptr) {
+    if (const auto found = replacements.find(node); found != replacements.end()) {
+      const auto* scan = std::get_if<plan::ScanNode>(found->second.get());
+      return scan == nullptr ? nullptr : std::dynamic_pointer_cast<MaterializedTable>(scan->table);
+    }
+    if (const auto* project = std::get_if<plan::ProjectNode>(node)) {
+      node = project->input.get();
+    } else if (const auto* compute = std::get_if<plan::ComputeNode>(node)) {
+      node = compute->input.get();
+    } else {
+      return nullptr;
+    }
+  }
+  return nullptr;
+}
+
 // A group emits one row per full grouping key. Covering that key with the rank
 // partition and ordering columns proves that there are no peers within a partition.
 bool RankCoversGroupingKeys(const plan::WindowNode& window, const plan::WindowCall& rank) {
@@ -2849,7 +2982,8 @@ enum class SharedPlanGuard { kNone, kGroupPartitions, kJoinedInput };
 
 OperatorResult BuildUnconditionalPlan(const plan::LogicalPlan& plan, ProfileNode* profile,
                                       const std::vector<plan::SharedSubPlan>& groups,
-                                      SharedPlanGuard guard = SharedPlanGuard::kNone) {
+                                      SharedPlanGuard guard = SharedPlanGuard::kNone,
+                                      std::span<const plan::SharedSubPlan> deferred_windows = {}) {
   if (!plan.root || plan.output.empty()) {
     return arrow::Status::Invalid("empty logical plan");
   }
@@ -2865,15 +2999,17 @@ OperatorResult BuildUnconditionalPlan(const plan::LogicalPlan& plan, ProfileNode
   std::vector<plan::LogicalNodePtr> accepted_members;
   std::unordered_map<const plan::LogicalNode*, plan::LogicalNodePtr> replacements;
   std::optional<plan::SharedConsumerFilters> consumer_filters;
-  auto add_group = [&](const plan::SharedSubPlan& original_group) -> arrow::Status {
+  auto add_group = [&](const plan::SharedSubPlan& original_group,
+                       std::shared_ptr<MaterializedTable> window_input = {}) -> arrow::Status {
     if (!consumer_filters.has_value()) {
       consumer_filters.emplace(plan);
     }
-    const auto compact = guard == SharedPlanGuard::kNone
+    const auto compact = guard == SharedPlanGuard::kNone && window_input == nullptr
                              ? consumer_filters->CompactPeriods(original_group)
                              : std::nullopt;
     const auto& group = compact ? *compact : original_group;
-    auto node = consumer_filters->Producer(group);
+    auto node = window_input == nullptr ? consumer_filters->Producer(group)
+                                        : Substituted(group.members[group.widest], replacements);
     if (group.joined_input) {
       // The selected occurrence carries pruning metadata for only its original reader. A
       // materialized reader can ask for any of the producer's output slots.
@@ -2923,7 +3059,8 @@ OperatorResult BuildUnconditionalPlan(const plan::LogicalPlan& plan, ProfileNode
         std::make_shared<MaterializedTable>(op->output_schema(), group.parallel_decimal_columns);
     table->set_shared_profile(producer_profile);
     if (guard == SharedPlanGuard::kNone && group.window_result) {
-      if (auto rank = FindRankNeighborKeys(*node)) {
+      if (auto rank = FindRankNeighborKeys(
+              window_input == nullptr ? *node : *group.members[group.widest])) {
         table->set_rank_keys(std::move(*rank));
       }
     }
@@ -2963,7 +3100,9 @@ OperatorResult BuildUnconditionalPlan(const plan::LogicalPlan& plan, ProfileNode
                                  .make_producer = std::move(make_producer),
                                  .join_filter = join_filter,
                                  .require_unique_join_build = group.require_unique_join_build,
-                                 .window_result = group.window_result});
+                                 .window_result = group.window_result,
+                                 .window_input = std::move(window_input),
+                                 .window_bytes_per_row = group.window_bytes_per_row});
     return arrow::Status::OK();
   };
   for (const auto& group : groups) {
@@ -2995,6 +3134,25 @@ OperatorResult BuildUnconditionalPlan(const plan::LogicalPlan& plan, ProfileNode
     }
     profile = profile == nullptr ? nullptr : profile->Child(0);
   }
+  SharedBuildsOperator::Fallback window_fallback;
+  for (const auto& group : deferred_windows) {
+    auto base = SharedWindowInput(group.members[group.widest], replacements);
+    if (base == nullptr || group.window_bytes_per_row <= 0 ||
+        !std::ranges::all_of(group.members, [&](const auto& member) {
+          return !replacements.contains(member.get()) &&
+                 SharedWindowInput(member, replacements) == base;
+        })) {
+      continue;
+    }
+    if (!window_fallback) {
+      // Keep the aggregate replacements in the alternative consumer tree. The window attempt
+      // never has to rerun a fact-side producer when it cannot keep its own result.
+      window_fallback = [base_root = Substituted(plan.root, replacements)](ProfileNode* slot) {
+        return Build(PreparePhysicalJoins(base_root), std::nullopt, slot);
+      };
+    }
+    ARROW_RETURN_NOT_OK(add_group(group, std::move(base)));
+  }
   for (std::size_t i = 0; i < shared.size(); ++i) {
     shared[i].table->set_shared_id(i + 1);
   }
@@ -3013,7 +3171,9 @@ OperatorResult BuildUnconditionalPlan(const plan::LogicalPlan& plan, ProfileNode
     return root;
   }
   SharedBuildsOperator::Fallback fallback;
-  if (guard == SharedPlanGuard::kNone && std::ranges::any_of(shared, &SharedBuild::window_result)) {
+  if (guard == SharedPlanGuard::kNone && std::ranges::any_of(shared, [](const auto& build) {
+        return build.window_result && build.window_input == nullptr;
+      })) {
     fallback = [plan](ProfileNode* fallback_profile) {
       return BuildUnconditionalPlan(
           plan, fallback_profile,
@@ -3024,8 +3184,8 @@ OperatorResult BuildUnconditionalPlan(const plan::LogicalPlan& plan, ProfileNode
       return Build(PreparePhysicalJoins(original), std::nullopt, fallback_profile);
     };
   }
-  auto builds = std::make_unique<SharedBuildsOperator>(std::move(root), std::move(shared),
-                                                       std::move(fallback));
+  auto builds = std::make_unique<SharedBuildsOperator>(
+      std::move(root), std::move(shared), std::move(fallback), std::move(window_fallback));
   // `shared` and `shared_rows` stay on this node. The producer tree is parked beside it and each
   // consumer scan points at that tree, so EXPLAIN can draw it once under the first scan.
   builds->set_profile(profile);
@@ -3050,7 +3210,9 @@ arrow::Result<std::unique_ptr<Operator>> BuildPhysicalPlan(const plan::LogicalPl
     return MakeDeferredDimensionJoin(std::move(*candidate), plan, profile, BuildIndependentGroups,
                                      guarded);
   }
-  const auto groups = plan::MaterializableSubPlans(plan);
+  std::vector<plan::SharedSubPlan> deferred_windows;
+  const auto groups =
+      plan::MaterializableSubPlans(plan, /*share_filtered_groups=*/false, &deferred_windows);
   if (std::ranges::any_of(groups,
                           [](const auto& group) { return group.combined_producer != nullptr; })) {
     const bool require_unique_order = std::ranges::any_of(groups, [](const auto& group) {
@@ -3073,7 +3235,7 @@ arrow::Result<std::unique_ptr<Operator>> BuildPhysicalPlan(const plan::LogicalPl
     return MakeGuardedSharedGroups(plan, profile, BuildIndependentGroups, materialized,
                                    /*joined_input=*/true);
   }
-  return BuildUnconditionalPlan(plan, profile, groups);
+  return BuildUnconditionalPlan(plan, profile, groups, SharedPlanGuard::kNone, deferred_windows);
 }
 
 }  // namespace antb1::exec

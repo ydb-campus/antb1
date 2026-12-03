@@ -537,6 +537,11 @@ partition keys, ordering directions, NULL placement and frame. Reader predicates
 The shared result uses the existing 256 MiB cap. If retention fails or the shared result prevents a later
 allocation, replan exact aggregate sharing below the independent windows. This retry can recover
 aggregate candidates covered by the original shared window.
+When the estimate rules out a window but all its readers already share an exact aggregate,
+the executor can try the window again using the aggregate's actual row count and retained bytes.
+The cap applies to each window and its retained input, including any rank layout. If any deferred
+window cannot be retained, the fallback runs all deferred windows independently over the completed
+aggregate tables.
 
 **Reusing rank order inside a window.** An exact whole-partition AVG can identify its groups from
 the rank sort when its partition keys form a prefix of that layout. The aggregate still reads
@@ -591,6 +596,23 @@ still checks the actual string bytes at execution. The executor buffers the sort
 result and validates the scans before publication. An empty result can mean that a join skipped
 a reader. In that case, or if the attempt fails, the original execution determines the result
 and the files to validate.
+
+**Reusing a local group table across scan parts.** For composite grouping keys with a string
+and exact COUNT or SUM calls, the adaptive scheduler uses tasks of up to 16 adjacent parts.
+It measures reduction across single-part group tables before switching and checks it again
+for each multi-part task. If a task cannot fit or does not reduce its input enough, execution
+continues with single-part tasks from the first unmerged part. EXPLAIN reports the task size,
+the backlog, and any replay or downgrade.
+
+**Encoding lookup tuples for grouping.** A chain of inner equijoins can replace multiple
+string grouping fields from each eligible lookup with one integer ID per lookup. Each
+join still matches on its original key. Equal tuples receive the same ID, including
+tuples with NULL fields, and the aggregate restores the original column order after grouping.
+Part grouping can still reuse a local table when two or more tuple dictionaries remove all
+string keys. Tuple encoding applies to exact sums when the labels are read only as grouping keys
+and an existing scalar dictionary is unavailable. The decoder bounds the size of reconstructed
+string batches. Before any output, a failed dictionary allocation, an input over 64 MiB, or a
+decode allocation failure can replay the ordinary grouped pipeline.
 
 | Operator | Logical node | Does |
 | --- | --- | --- |

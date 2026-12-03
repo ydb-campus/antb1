@@ -30,8 +30,12 @@
 #include <duckdb.h>
 #endif
 
+#include "antb1/plan/binder.h"
+#include "antb1/plan/optimizer.h"
+#include "antb1/plan/shared_sub_plans.h"
 #include "antb1/plan/sql_status.h"
 #include "antb1/plan/types.h"
+#include "antb1/sql/parser.h"
 
 #include "integration_util.h"
 
@@ -77,6 +81,31 @@ TEST(Session, CountStarOverEveryFixtureTable) {
     ASSERT_TRUE(count.ok()) << count.status().ToString();
     EXPECT_EQ(*count, t.rows) << t.name;
   }
+}
+
+TEST(Session, LeavesSmallUnorderedWindowsIndependent) {
+  auto session = NewSession();
+  ASSERT_NE(session, nullptr);
+  ASSERT_TRUE(session->RegisterParquet("edge", {Fixture("edge.parquet")}).ok());
+  const std::string query =
+      "WITH g AS (SELECT id, COUNT(*) AS n FROM edge GROUP BY id), "
+      "w AS (SELECT id, SUM(n) OVER () AS total, RANK() OVER () AS r FROM g) "
+      "SELECT COUNT(*) FROM w a JOIN w b ON a.id=b.id "
+      "WHERE a.total=12 AND b.total=12 AND a.r=1 AND b.r=1";
+  const auto statement = sql::Parse(query);
+  ASSERT_TRUE(statement.has_value());
+  const auto bound = plan::Bind(*statement, session->catalog());
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto optimized = plan::Optimize(*bound);
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+  std::vector<plan::SharedSubPlan> deferred;
+  EXPECT_TRUE(plan::MaterializableSubPlans(*optimized, false, &deferred).empty());
+  EXPECT_TRUE(deferred.empty());
+  EXPECT_TRUE(plan::MaterializableIndependentSubPlans(*optimized).empty());
+
+  const auto count = Count(*session, query);
+  ASSERT_TRUE(count.ok()) << count.status();
+  EXPECT_EQ(*count, 12);
 }
 
 TEST(Session, ReusesWindowResultsAcrossFilteredCteReaders) {

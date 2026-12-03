@@ -92,7 +92,7 @@ std::vector<exec::ProfileMetric> DisplayMetrics(const exec::ProfileNode& node,
   }
   for (const exec::ProfileMetric& metric : abandoned->metrics()) {
     if (metric.name != "shared" && metric.name != "shared_rows" &&
-        metric.name != "shared_fallbacks") {
+        metric.name != "shared_fallbacks" && metric.name != "shared_window_fallbacks") {
       continue;
     }
     if (std::ranges::contains(metrics, metric.name, &exec::ProfileMetric::name)) {
