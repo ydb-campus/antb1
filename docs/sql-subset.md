@@ -380,10 +380,18 @@ whole statement, a derived table's query and a CTE's query ([Binding](#binding))
 and `OFFSET` -- the outermost compound's, or a parenthesized one's -- are unsupported (exit code 4) at the first of
 them, after any construct in its branches that is unsupported anyway, until ADR 0036's X5; a parenthesized block's own
 are answered. A compound as the query of a scalar or `EXISTS` subquery is answered where no arm reads an enclosing
-block (X6, [ADR 0041](adr/0041-subqueries-and-decorrelation.md)'s SQ4a); one with such an arm is unsupported at the
-subquery's `EXISTS` or `(`, until SQ15; so is a compound as the query of an `IN` subquery, which is answered where
-no arm reads an enclosing block (SQ7b). A compound in the FROM list of a subquery's query is answered. A
-compound in a CTE that nothing references is never checked or bound, tail included, as no such CTE is.
+block (X6, [ADR 0041](adr/0041-subqueries-and-decorrelation.md)'s SQ4a). An uncorrelated membership subquery can
+also read a compound (SQ7b). Correlated `UNION ALL` and `UNION DISTINCT` work in scalar, existence and membership
+subqueries (SQ15). Each arm evaluates for the enclosing binding, and DISTINCT removes duplicates within that
+binding. A scalar checks cardinality after the union. As in DuckDB, a correlated scalar arm with a NULL-propagating
+projection and only NULL-on-empty aggregates omits the row for an empty binding. A row from a matching input
+still counts even when its value is NULL. An empty set and NULL items follow the usual membership rules.
+The binding keys must support hash equality, and both the binding source and the arms must be safe to evaluate
+before the join back. A correlated arm can filter, project and aggregate. Per-binding limits, correlated joins and
+grouping sets inside an arm still exit 4. A correlated set expression that combines `UNION DISTINCT` with
+`EXCEPT` or `INTERSECT` also exits 4. An independent set expression on one side of `UNION ALL` is supported.
+A compound in the FROM list of a subquery's query is answered. A compound in a CTE that nothing references
+is never checked or bound, tail included, as no such CTE is.
 
 Lexical rules: an `identifier` is a letter or `_` followed by letters, digits or `_`, or any text in double quotes
 (`""` escapes a quote); a `string_literal` is text in single quotes (`''` escapes a quote); an `integer` is a

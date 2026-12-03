@@ -1982,7 +1982,6 @@ INTEGER
 5
 6
 
-pending SQ15
 query I nosort
 SELECT ct_id FROM cities GROUP BY ct_id HAVING (SELECT COUNT(*) FROM zones WHERE zn_id < SUM(cities.ct_id) UNION ALL SELECT 0 FROM promos) > 3 ORDER BY ct_id
 ----

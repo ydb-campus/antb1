@@ -1,0 +1,281 @@
+# SQ15. Every UNION row belongs to its own enclosing binding.
+
+# UNION ALL keeps every row but does not combine rows from different probes.
+query II nosort
+SELECT o.id, (SELECT i.id FROM edge i WHERE i.id = o.id AND i.id < 3
+              UNION ALL SELECT j.id FROM edge j WHERE j.id = o.id AND j.id = 3)
+FROM edge o WHERE o.id < 5 ORDER BY 1
+----
+INTEGER	INTEGER
+0	0
+1	1
+2	2
+3	3
+4	NULL
+
+# Both arms emit the same item, so UNION has one row per binding.
+query II nosort
+SELECT o.id, (SELECT i.i16 FROM edge i WHERE i.id = o.id
+              UNION SELECT j.i16 FROM edge j WHERE j.id = o.id)
+FROM edge o ORDER BY 1
+----
+INTEGER	SMALLINT
+0	-32768
+1	32767
+2	0
+3	-1
+4	1
+5	NULL
+6	100
+7	-100
+8	NULL
+9	12345
+10	-12345
+11	7
+
+# Preserve duplicate probes even though their binding appears once in the domain.
+query II rowsort
+SELECT o.id, (SELECT i.id FROM edge i WHERE i.id = o.id
+              UNION SELECT j.id FROM edge j WHERE j.id = o.id)
+FROM edge o CROSS JOIN cities c WHERE o.id < 3 AND c.ct_id <= 2
+----
+INTEGER	INTEGER
+0	0
+0	0
+1	1
+1	1
+2	2
+2	2
+
+statement error More than one row returned by a subquery used as an expression
+SELECT (SELECT i.id FROM edge i WHERE i.id = o.id
+        UNION ALL SELECT j.id FROM edge j WHERE j.id = o.id)
+FROM edge o WHERE o.id = 1
+
+# Two NULL rows still violate UNION ALL's scalar cardinality check.
+statement error More than one row returned by a subquery used as an expression
+SELECT (SELECT i.i16 FROM edge i WHERE i.id = o.id
+        UNION ALL SELECT j.i16 FROM edge j WHERE j.id = o.id)
+FROM edge o WHERE o.i16 IS NULL
+
+statement error More than one row returned by a subquery used as an expression
+SELECT (SELECT i.id FROM edge i WHERE i.id = o.id
+        UNION SELECT j.id FROM edge j WHERE j.id = 2 AND o.id = 1)
+FROM edge o WHERE o.id = 1
+
+# A selected outer column can supply the correlation without a join predicate.
+query II nosort
+SELECT o.id, (SELECT o.i16 FROM cities c WHERE c.ct_id = 1
+              UNION SELECT o.i16 FROM cities d WHERE d.ct_id = 2)
+FROM edge o ORDER BY 1
+----
+INTEGER	SMALLINT
+0	-32768
+1	32767
+2	0
+3	-1
+4	1
+5	NULL
+6	100
+7	-100
+8	NULL
+9	12345
+10	-12345
+11	7
+
+# Equality and NULL-equal correlation are independent of UNION's NULL deduplication.
+query II nosort
+SELECT c.ct_id, CASE WHEN EXISTS (
+  SELECT i.id FROM edge i WHERE i.i16 = c.ct_id AND i.id < 3
+  UNION SELECT j.id FROM edge j WHERE j.i16 < c.ct_id AND j.id = 4
+) THEN 1 ELSE 0 END
+FROM cities c ORDER BY 1
+----
+SMALLINT	INTEGER
+1	0
+2	1
+3	1
+4	1
+5	1
+6	1
+
+query I nosort
+SELECT o.id FROM edge o
+WHERE NOT EXISTS (SELECT i.id FROM edge i WHERE i.id = o.id AND i.id <= 1
+                  UNION ALL SELECT j.id FROM edge j WHERE j.id = o.id AND j.id = 3)
+ORDER BY 1
+----
+INTEGER
+2
+4
+5
+6
+7
+8
+9
+10
+11
+
+query I nosort
+SELECT o.id FROM edge o WHERE o.i16 IS NULL AND EXISTS (
+  SELECT i.id FROM edge i WHERE i.i16 IS NOT DISTINCT FROM o.i16
+  UNION SELECT j.id FROM edge j WHERE j.id = o.id AND j.id < 0
+) ORDER BY 1
+----
+INTEGER
+5
+8
+
+# All three membership outcomes survive a compound. NULL probes against an empty
+# set give FALSE, and an ordinary match wins over a NULL from the other arm.
+query II nosort
+SELECT o.id, CASE WHEN o.i16 IN (
+  SELECT i.i16 FROM edge i WHERE i.id = o.id AND o.id < 6
+  UNION ALL SELECT NULL FROM edge j WHERE j.id = 1 AND o.id < 4
+) THEN 1 WHEN o.i16 NOT IN (
+  SELECT i.i16 FROM edge i WHERE i.id = o.id AND o.id < 6
+  UNION ALL SELECT NULL FROM edge j WHERE j.id = 1 AND o.id < 4
+) THEN 0 ELSE -1 END
+FROM edge o ORDER BY 1
+----
+INTEGER	INTEGER
+0	1
+1	1
+2	1
+3	1
+4	1
+5	-1
+6	0
+7	0
+8	0
+9	0
+10	0
+11	0
+
+query I nosort
+SELECT o.id FROM edge o WHERE o.i16 NOT IN (
+  SELECT i.i16 FROM edge i WHERE i.id = o.id AND o.id < 5
+  UNION SELECT NULL FROM edge j WHERE j.id = 1 AND o.id < 3
+) ORDER BY 1
+----
+INTEGER
+5
+6
+7
+8
+9
+10
+11
+
+query I nosort
+SELECT o.id FROM edge o WHERE o.id IN (
+  SELECT i.i16 FROM edge i WHERE i.id = o.id
+  UNION ALL SELECT j.id FROM edge j WHERE j.id = o.id AND j.id < 2
+) ORDER BY 1
+----
+INTEGER
+0
+1
+
+# When there are no matches, COUNT(*) and COUNT of an expression must both
+# see zero rows, even if the expression would return a value for a padded row.
+query III nosort
+SELECT c.ct_id,
+  (SELECT COUNT(*) FROM edge i WHERE i.id = c.ct_id AND i.id <= 2
+   UNION ALL SELECT e.RegionID FROM empty e),
+  (SELECT COUNT(COALESCE(i.i16, CAST(1 AS SMALLINT))) FROM edge i
+   WHERE i.id = c.ct_id AND i.id <= 2 UNION SELECT e.RegionID FROM empty e)
+FROM cities c ORDER BY 1
+----
+SMALLINT	BIGINT	BIGINT
+1	1	1
+2	1	1
+3	0	0
+4	0	0
+5	0	0
+6	0	0
+
+# HAVING may delete the static aggregate's empty row. A nonempty grouping is
+# independent per binding even when DISTINCT wraps UNION ALL.
+query II nosort
+SELECT c.ct_id, (
+  SELECT COUNT(*) FROM edge i WHERE i.id = c.ct_id AND i.id <= 2 HAVING COUNT(*) > 0
+  UNION
+  (SELECT COUNT(*) FROM edge j WHERE j.id = c.ct_id AND j.id = 3 GROUP BY j.id
+   UNION ALL SELECT e.RegionID FROM empty e)
+)
+FROM cities c ORDER BY 1
+----
+SMALLINT	BIGINT
+1	1
+2	1
+3	1
+4	NULL
+5	NULL
+6	NULL
+
+# A NULL-propagating aggregate arm with no matching rows leaves a scalar
+# sibling's value intact. A real row with a NULL argument still counts.
+query II nosort
+SELECT o.id, (SELECT i.id FROM edge i WHERE i.id = o.id
+              UNION ALL SELECT MAX(j.id) FROM edge j WHERE j.id = o.id AND j.id < 0)
+FROM edge o WHERE o.id < 2 ORDER BY 1
+----
+INTEGER	INTEGER
+0	0
+1	1
+
+query II nosort
+SELECT o.id, (SELECT i.id FROM edge i WHERE i.id = o.id
+              UNION SELECT MAX(j.id) FROM edge j WHERE j.id = o.id AND j.id < 0
+              HAVING MAX(j.id) IS NULL)
+FROM edge o WHERE o.id < 2 ORDER BY 1
+----
+INTEGER	INTEGER
+0	0
+1	1
+
+statement error More than one row returned by a subquery used as an expression
+SELECT (SELECT i.id FROM edge i WHERE i.id = o.id
+        UNION ALL SELECT MAX(j.i16) FROM edge j WHERE j.id = o.id)
+FROM edge o WHERE o.id = 5
+
+statement error More than one row returned by a subquery used as an expression
+SELECT (SELECT i.id FROM edge i WHERE i.id = o.id
+        UNION ALL SELECT MAX(j.id) FROM edge j WHERE j.id = o.id AND j.id < 0
+        HAVING COUNT(*) = 0)
+FROM edge o WHERE o.id = 1
+
+query II nosort
+SELECT o.id, (SELECT COALESCE(MAX(j.id), -1) FROM edge j
+              WHERE j.id = o.id AND j.id < 0
+              UNION ALL SELECT e.RegionID FROM empty e)
+FROM edge o WHERE o.id < 2 ORDER BY 1
+----
+INTEGER	INTEGER
+0	-1
+1	-1
+
+query II nosort
+SELECT o.id, CASE WHEN EXISTS (
+  SELECT MAX(i.id) FROM edge i WHERE i.id = o.id AND i.id < 0
+  UNION ALL SELECT e.RegionID FROM empty e
+) THEN 1 ELSE 0 END
+FROM edge o WHERE o.id < 2 ORDER BY 1
+----
+INTEGER	INTEGER
+0	1
+1	1
+
+# Each arm reads a different component of the outer binding.
+query III rowsort
+SELECT o.id, c.ct_id, (SELECT i.id FROM edge i WHERE i.id = o.id AND i.id = 1
+                      UNION SELECT j.id FROM edge j WHERE j.id = c.ct_id AND j.id = 2)
+FROM edge o CROSS JOIN cities c WHERE o.id < 2 AND c.ct_id <= 3 AND NOT (o.id = 1 AND c.ct_id = 2)
+----
+INTEGER	SMALLINT	INTEGER
+0	1	NULL
+0	2	2
+0	3	NULL
+1	1	1
+1	3	1

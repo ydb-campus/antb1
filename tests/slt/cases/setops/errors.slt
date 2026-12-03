@@ -130,7 +130,6 @@ SELECT COUNT(*) FROM trips WHERE tr_pickup IN (SELECT zn_id FROM zones WHERE zn_
 BIGINT
 420
 
-pending SQ15
 query I nosort
 SELECT COUNT(*) FROM cities AS c WHERE EXISTS (SELECT * FROM zones AS z WHERE z.zn_city = c.ct_id UNION ALL SELECT * FROM zones AS z WHERE z.zn_id = c.ct_id)
 ----

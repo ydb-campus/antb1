@@ -5839,6 +5839,368 @@ arrow::Result<Rewritten> SingleJoin(const Correlation& correlation) {
   return PartitionedBlock(correlation, *spine);
 }
 
+// Each arm emits its result with the complete binding tuple. UNION DISTINCT
+// compares that tuple along with the result columns, so deduplication never
+// combines rows that belong to different evaluations of the subquery.
+class UnionBindings {
+ public:
+  struct Rows {
+    LogicalNodePtr node;
+    std::vector<BoundColumn> bindings;
+  };
+
+  UnionBindings(const Correlation& correlation, LogicalNodePtr source,
+                std::vector<BoundColumn> bindings)
+      : correlation_(correlation), source_(std::move(source)), bindings_(std::move(bindings)) {}
+
+  arrow::Result<Rows> Apply(const LogicalNodePtr& node, bool existence = false,
+                            bool omit_empty_aggregate = false,
+                            const FilterNode* consumer = nullptr) {
+    if (FreeVariables(*node).empty()) {
+      if (existence) {
+        // The whole independent arm supplies a single witness to every binding.
+        // Its own filters, HAVING and LIMIT must run before selecting that row.
+        return Attach(Make(LimitNode{.input = node, .limit = 1, .span = correlation_.join.span}),
+                      {});
+      }
+      return Attach(node, {});
+    }
+    if (const auto* all = std::get_if<UnionAllNode>(node.get())) {
+      return Combine(*all, existence);
+    }
+    if (const auto* set = std::get_if<SetOperationNode>(node.get())) {
+      if (std::ranges::all_of(set->formula, [](const SetTerm& term) {
+            return term.kind == SetTermKind::kInput || term.kind == SetTermKind::kUnion;
+          })) {
+        return Combine(*set, existence);
+      }
+      return correlation_.Refuse("with a correlated EXCEPT or INTERSECT arm");
+    }
+    if (const auto* filter = std::get_if<FilterNode>(node.get())) {
+      if (const auto* compute = std::get_if<ComputeNode>(filter->input.get());
+          compute != nullptr && FreeVariables(*compute->input).empty()) {
+        auto predicates = FilterExpressions(*filter, *compute);
+        if (!predicates.empty()) {
+          auto input = compute->input;
+          if (existence && std::ranges::all_of(predicates, [&](const ExprPtr& expr) {
+                std::vector<ColumnId> reads;
+                CollectColumnIds(*expr, reads);
+                return std::ranges::all_of(
+                    reads, [&](ColumnId id) { return correlation_.outer.contains(id); });
+              })) {
+            input = Make(LimitNode{.input = std::move(input), .limit = 1, .span = filter->span});
+          }
+          Rows rows = Attach(input, predicates);
+          rows.node = RebindFreeColumns(WithInputs(*filter->input, {rows.node}),
+                                        Replacements(rows.bindings));
+          return rows;
+        }
+      }
+    }
+    if (!std::holds_alternative<FilterNode>(*node) && !std::holds_alternative<ComputeNode>(*node) &&
+        !std::holds_alternative<ProjectNode>(*node) && !std::holds_alternative<SortNode>(*node) &&
+        !std::holds_alternative<AggregateNode>(*node) &&
+        !std::holds_alternative<GroupAggregateNode>(*node)) {
+      return correlation_.Refuse("with an unsupported correlated UNION arm");
+    }
+    if (omit_empty_aggregate) {
+      omit_empty_aggregate = ProjectsNullOnEmpty(*node, consumer);
+    }
+    const bool preserve_witness = existence && (std::holds_alternative<ProjectNode>(*node) ||
+                                                std::holds_alternative<ComputeNode>(*node) ||
+                                                std::holds_alternative<SortNode>(*node));
+    ARROW_ASSIGN_OR_RAISE(Rows rows,
+                          Apply(InputsOf(*node).front(), preserve_witness, omit_empty_aggregate,
+                                std::get_if<FilterNode>(node.get())));
+    auto rebound = RebindFreeColumns(WithInputs(*node, {nullptr}), Replacements(rows.bindings));
+    if (const auto* aggregate = std::get_if<AggregateNode>(rebound.get())) {
+      return Aggregate(*aggregate, std::move(rows), omit_empty_aggregate);
+    }
+    if (const auto* group = std::get_if<GroupAggregateNode>(rebound.get())) {
+      auto grouped = *group;
+      AddGroupKeys(grouped, rows.bindings);
+      grouped.input = std::move(rows.node);
+      rows.node = Make(std::move(grouped));
+    } else if (const auto* project = std::get_if<ProjectNode>(rebound.get())) {
+      auto out = *project;
+      for (const BoundColumn& binding : rows.bindings) {
+        out.columns.push_back(binding);
+        out.ids.push_back(binding.id);
+        if (!out.constants.empty()) {
+          out.constants.emplace_back();
+        }
+      }
+      out.input = std::move(rows.node);
+      rows.node = Make(std::move(out));
+    } else {
+      rows.node = WithInputs(*rebound, {std::move(rows.node)});
+    }
+    return rows;
+  }
+
+ private:
+  // A scalar UNION arm can omit an empty aggregate row only when its projection
+  // propagates NULL. A predicate computed for HAVING is part of the filter.
+  static bool ProjectsNullOnEmpty(const LogicalNode& node, const FilterNode* consumer) {
+    if (const auto* project = std::get_if<ProjectNode>(&node)) {
+      const auto local = OutputIds(*project->input);
+      for (std::size_t i = 0; i < project->columns.size(); ++i) {
+        if (i < project->constants.size() && project->constants[i]) {
+          if (!IsNull(project->constants[i])) {
+            return false;
+          }
+        } else if (std::ranges::find(local, project->columns[i].id) == local.end()) {
+          return false;
+        }
+      }
+    } else if (const auto* compute = std::get_if<ComputeNode>(&node)) {
+      if (consumer != nullptr && !FilterExpressions(*consumer, *compute).empty()) {
+        return true;
+      }
+      const auto local = OutputIds(*compute->input);
+      for (const auto& expr : compute->exprs) {
+        if (const auto* constant = std::get_if<ConstantExpr>(&expr->node);
+            constant != nullptr && IsNull(constant->value)) {
+          continue;
+        }
+        std::vector<ColumnId> reads;
+        CollectColumnIds(*expr, reads);
+        if (!IsStrict(*expr) || std::ranges::none_of(reads, [&](ColumnId id) {
+              return std::ranges::find(local, id) != local.end();
+            })) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  ColumnId Fresh() const {
+    auto& id = correlation_.last_id;
+    id = ColumnId{std::to_underlying(id) + 1};
+    return id;
+  }
+
+  Rows Domain() const {
+    const auto clone = CloneInput(source_, correlation_.last_id);
+    GroupAggregateNode distinct{.input = clone.node, .span = correlation_.join.span};
+    auto columns = bindings_;
+    for (auto& column : columns) {
+      distinct.keys.push_back(clone.Rename(column));
+      column.id = Fresh();
+      distinct.key_ids.push_back(column.id);
+    }
+    return {.node = Make(std::move(distinct)), .bindings = std::move(columns)};
+  }
+
+  std::map<ColumnId, ColumnId> Replacements(std::span<const BoundColumn> columns) const {
+    std::map<ColumnId, ColumnId> ids;
+    for (std::size_t i = 0; i < columns.size(); ++i) {
+      ids.emplace(bindings_[i].id, columns[i].id);
+    }
+    return ids;
+  }
+
+  static std::vector<ExprPtr> FilterExpressions(const FilterNode& filter,
+                                                const ComputeNode& compute) {
+    std::vector<ExprPtr> predicates;
+    for (const Predicate& predicate : filter.predicates) {
+      const auto* expr = predicate.kind == Predicate::Kind::kIsTrue && predicate.column
+                             ? DefinedBy(compute, predicate.column->id)
+                             : nullptr;
+      if (expr == nullptr) {
+        return {};
+      }
+      predicates.push_back(*expr);
+    }
+    return predicates;
+  }
+
+  Rows Attach(const LogicalNodePtr& input, std::span<const ExprPtr> predicates) const {
+    Rows domain = Domain();
+    const auto bindings = Replacements(domain.bindings);
+    ComputeNode outer_keys{.input = domain.node, .span = correlation_.join.span};
+    ComputeNode inner_keys{.input = input, .span = correlation_.join.span};
+    JoinNode join{.kind = JoinKind::kInner,
+                  .left = domain.node,
+                  .right = input,
+                  .build = ChooseBuildSide(EstimateRows(*domain.node), EstimateRows(*input),
+                                           correlation_.build_side_ratio),
+                  .span = correlation_.join.span};
+    for (const ExprPtr& expr : predicates) {
+      const auto key = AsKey(*expr, correlation_.outer);
+      if (key && IsExactWidening(key->outer_type, key->key_type) &&
+          IsExactWidening(key->inner_type, key->key_type)) {
+        const auto key_column = [&](BoundColumn column, ComputeNode& compute) {
+          const auto value = ScalarKeyColumn(WidenTo(ColumnValue(column), key->key_type), compute,
+                                             correlation_.last_id);
+          column.id = std::get<ColumnExpr>(value->node).id;
+          column.type = value->type;
+          column.name = value->name;
+          return column;
+        };
+        join.keys.push_back(JoinKey{
+            .left = key_column({.id = bindings.at(key->outer.id),
+                                .name = key->outer_name,
+                                .type = key->outer_type},
+                               outer_keys),
+            .right =
+                key_column({.id = key->inner.id, .name = key->inner_name, .type = key->inner_type},
+                           inner_keys),
+            .null_equal = key->null_equal});
+      } else {
+        join.residual.push_back(MapColumns(expr, [&](ColumnExpr column) {
+          if (const auto at = bindings.find(column.id); at != bindings.end()) {
+            column.id = at->second;
+          }
+          return column;
+        }));
+      }
+    }
+    if (!outer_keys.ids.empty()) {
+      join.left = Make(std::move(outer_keys));
+    }
+    if (!inner_keys.ids.empty()) {
+      join.right = Make(std::move(inner_keys));
+    }
+    domain.node = Make(std::move(join));
+    return domain;
+  }
+
+  Rows Aggregate(const AggregateNode& aggregate, Rows input, bool omit_empty) const {
+    GroupAggregateNode group{.aggregates = aggregate.aggregates, .span = aggregate.span};
+    if (omit_empty && std::ranges::all_of(group.aggregates, [](const AggregateCall& call) {
+          return IsNull(EmptyValueOf(call));
+        })) {
+      group.input = std::move(input.node);
+      AddGroupKeys(group, input.bindings);
+      input.node = Make(std::move(group));
+      return input;
+    }
+    // Pad after computing arguments so COUNT(COALESCE(x, 0)) sees no input value.
+    Rows domain = Domain();
+    JoinNode padded{.kind = JoinKind::kLeft,
+                    .left = domain.node,
+                    .right = std::move(input.node),
+                    .build = BuildSide::kRight,
+                    .span = aggregate.span};
+    for (std::size_t i = 0; i < domain.bindings.size(); ++i) {
+      padded.keys.push_back(
+          {.left = domain.bindings[i], .right = input.bindings[i], .null_equal = true});
+    }
+    if (std::ranges::any_of(group.aggregates, [](const AggregateCall& call) {
+          return call.kind == AggKind::kCountStar;
+        })) {
+      const BoundColumn present{
+          .id = Fresh(), .name = "union_input_row", .type = LogicalType::kInteger};
+      padded.right = Make(
+          ComputeNode{.input = std::move(padded.right),
+                      .exprs = {std::make_shared<const Expr>(Expr{
+                          .node = ConstantExpr{.value = {.type = present.type, .value = Int128{1}}},
+                          .type = present.type,
+                          .name = "1"})},
+                      .ids = {present.id},
+                      .span = aggregate.span});
+      for (auto& call : group.aggregates) {
+        if (call.kind == AggKind::kCountStar) {
+          call.kind = AggKind::kCount;
+          call.arg = present;
+        }
+      }
+    }
+    group.input = Make(std::move(padded));
+    AddGroupKeys(group, domain.bindings);
+    domain.node = Make(std::move(group));
+    return domain;
+  }
+
+  void AddGroupKeys(GroupAggregateNode& group, std::vector<BoundColumn>& columns) const {
+    for (auto& column : columns) {
+      group.keys.push_back(column);
+      column.id = Fresh();
+      group.key_ids.push_back(column.id);
+    }
+  }
+
+  template <class Union>
+  arrow::Result<Rows> Combine(Union node, bool existence) {
+    if (node.inputs.empty() || node.inputs.size() != node.columns.size()) {
+      return correlation_.RefuseShape();
+    }
+    for (std::size_t i = 0; i < node.inputs.size(); ++i) {
+      ARROW_ASSIGN_OR_RAISE(auto input, Apply(node.inputs[i], existence,
+                                              Traits(correlation_.join.kind).single_match));
+      node.inputs[i] = std::move(input.node);
+      node.columns[i].insert(node.columns[i].end(), input.bindings.begin(), input.bindings.end());
+    }
+    auto columns = bindings_;
+    for (auto& column : columns) {
+      column.id = Fresh();
+      node.ids.push_back(column.id);
+    }
+    return Rows{.node = Make(std::move(node)), .bindings = std::move(columns)};
+  }
+
+  const Correlation& correlation_;
+  LogicalNodePtr source_;
+  std::vector<BoundColumn> bindings_;
+};
+
+bool StartsWithUnion(const LogicalNode& node) {
+  if (const auto* compute = std::get_if<ComputeNode>(&node)) {
+    return StartsWithUnion(*compute->input);
+  }
+  if (const auto* set = std::get_if<SetOperationNode>(&node)) {
+    return !set->formula.empty() && set->formula.back().kind == SetTermKind::kUnion;
+  }
+  return std::holds_alternative<UnionAllNode>(node);
+}
+
+arrow::Result<Rewritten> UnionJoin(const Correlation& correlation) {
+  const auto& dependent = correlation.join;
+  auto columns = DescribeFreeVariables(*dependent.right);
+  if (columns.empty()) {
+    return correlation.Refuse("with no UNION binding tuple");
+  }
+  std::set<ColumnId> ids;
+  for (const auto& column : columns) {
+    if (!correlation.outer.contains(column.id) || !KeyType(column.type, column.type)) {
+      return correlation.Refuse("with an unsupported UNION binding type or scope");
+    }
+    ids.insert(column.id);
+  }
+  auto source = ExactBindingSource(dependent.left, std::move(ids));
+  if (source == nullptr || FirstUnsafeInnerNode(source, /*guarded=*/true) != nullptr ||
+      HasOrderSensitiveAggregate(source) ||
+      FirstUnsafeInnerNode(dependent.right, /*guarded=*/true, {}, nullptr, &correlation.outer) !=
+          nullptr ||
+      HasOrderSensitiveAggregate(dependent.right)) {
+    return correlation.Refuse("with a potentially failing or order-sensitive UNION input");
+  }
+  UnionBindings domain(correlation, std::move(source), columns);
+  const bool existence = correlation.mode == Mode::kLift && !dependent.membership;
+  ARROW_ASSIGN_OR_RAISE(auto rows, domain.Apply(dependent.right, existence));
+  JoinNode join{.kind = dependent.kind,
+                .left = dependent.left,
+                .right = rows.node,
+                .mark = dependent.mark,
+                .build = BuildSide::kRight,
+                .estimate = EstimateRows(*dependent.left),
+                .span = dependent.span};
+  for (std::size_t i = 0; i < columns.size(); ++i) {
+    join.keys.push_back({.left = columns[i], .right = rows.bindings[i], .null_equal = true});
+  }
+  if (dependent.membership && dependent.kind == JoinKind::kNullAwareMark) {
+    if (UnsafeToClone(rows.node)) {
+      return correlation.Refuse("whose UNION membership set cannot be replayed");
+    }
+    return Rewritten{
+        .node = MembershipLookups(std::move(join), *dependent.membership, correlation.last_id),
+        .right = rows.node};
+  }
+  return MembershipNode(correlation, std::move(join));
+}
+
 // A sibling still evaluates its own independent inputs as before (D23). Only operations
 // that acquire extra middle bindings need the SQ10 check. Match an unchanged input by identity.
 void CollectIndependentInputs(const LogicalNodePtr& node, std::set<const LogicalNode*>& inputs) {
@@ -5919,6 +6281,8 @@ arrow::Result<Rewritten> UnnestJoin(DependentJoinNode join, ColumnId& last_id,
                     .right = empty_scan};
   } else if (empty_marked_exists) {
     out = Rewritten{.node = EmptyExistence(correlation), .right = nullptr};
+  } else if (StartsWithUnion(*join.right)) {
+    ARROW_ASSIGN_OR_RAISE(out, UnionJoin(correlation));
   } else if (join.membership.has_value()) {
     ARROW_ASSIGN_OR_RAISE(out, MembershipJoin(correlation));
   } else if (Traits(join.kind).single_match) {

@@ -938,25 +938,6 @@ INSTANTIATE_TEST_SUITE_P(
                   "ORDER BY 1", "ORDER BY on a UNION ALL is not supported"},
         ErrorCase{"SELECT i16 FROM t UNION ALL SELECT md5(s) FROM t ORDER BY 1", kUnsupported,
                   "md5", "function md5() is not supported"},
-        // A scalar's, an EXISTS's and an IN's UNION ALL is answered where no arm reads an enclosing
-        // column (ADR 0041's SQ4a and SQ7b); a correlated arm is SQ15's, refused at the subquery.
-        ErrorCase{"SELECT i16 FROM t WHERE i16 IN (SELECT i16 FROM u WHERE u.i32 = t.i32 UNION ALL "
-                  "SELECT i16 FROM t)",
-                  kUnsupported, "IN", "a correlated subquery over a UNION ALL is not supported"},
-        ErrorCase{"SELECT i16 FROM t WHERE i16 > (SELECT MAX(i16) FROM u WHERE u.i32 = t.i32 UNION "
-                  "ALL SELECT MAX(i16) FROM t)",
-                  kUnsupported, "(", "a correlated subquery over a UNION ALL is not supported"},
-        ErrorCase{"SELECT i16 FROM t WHERE EXISTS (SELECT i16 FROM u WHERE u.i32 = t.i32 UNION ALL "
-                  "SELECT i16 FROM t)",
-                  kUnsupported, "EXISTS",
-                  "a correlated subquery over a UNION ALL is not supported"},
-        ErrorCase{"SELECT i16 FROM t WHERE NOT EXISTS (SELECT i16 FROM u UNION ALL SELECT i16 "
-                  "FROM u WHERE u.i32 = t.i32)",
-                  kUnsupported, "EXISTS",
-                  "a correlated subquery over a UNION ALL is not supported"},
-        ErrorCase{"SELECT i16 FROM t GROUP BY i16 HAVING COUNT(*) > (SELECT MAX(i16) FROM u WHERE "
-                  "u.i16 = t.i16 UNION ALL SELECT MAX(i16) FROM t)",
-                  kUnsupported, "(", "a correlated subquery over a UNION ALL is not supported"},
         ErrorCase{"SELECT i16 FROM t WHERE md5(s) IN (SELECT s FROM u UNION ALL SELECT s FROM t)",
                   kUnsupported, "md5", "function md5() is not supported"},
         ErrorCase{"SELECT i16 FROM t WHERE i16 IN (SELECT md5(s) FROM u UNION ALL SELECT s FROM "
@@ -6585,6 +6566,37 @@ TEST(BinderTest, StarsExpandWhereTheyStand) {
 
 // A UNION ALL refusal points at the select item a column comes from, found by its place in the
 // query: the star it expands from, or an item after a star.
+TEST(BinderTest, CorrelatedUnionBindsForEachSubqueryConsumer) {
+  const Catalog catalog = MakeCatalog();
+  for (const auto& [sql, join] :
+       {std::pair{"SELECT i16 FROM t WHERE i16 IN (SELECT i16 FROM u WHERE u.i32 = t.i32 UNION ALL "
+                  "SELECT i16 FROM t)",
+                  "DependentJoin SEMI"},
+        std::pair{"SELECT i16 FROM t WHERE i16 > (SELECT MAX(i16) FROM u WHERE u.i32 = t.i32 "
+                  "UNION ALL SELECT MAX(i16) FROM t)",
+                  "DependentJoin SINGLE"},
+        std::pair{"SELECT i16 FROM t WHERE EXISTS (SELECT i16 FROM u WHERE u.i32 = t.i32 UNION ALL "
+                  "SELECT i16 FROM t)",
+                  "DependentJoin SEMI"},
+        std::pair{"SELECT i16 FROM t WHERE NOT EXISTS (SELECT i16 FROM u UNION ALL SELECT i16 "
+                  "FROM u WHERE u.i32 = t.i32)",
+                  "DependentJoin ANTI"},
+        std::pair{"SELECT i16 FROM t GROUP BY i16 HAVING COUNT(*) > (SELECT MAX(i16) FROM u WHERE "
+                  "u.i16 = t.i16 UNION ALL SELECT MAX(i16) FROM t)",
+                  "DependentJoin SINGLE"}}) {
+    SCOPED_TRACE(sql);
+    const auto plan = BindSql(sql, catalog);
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    const auto text = Explain(*plan);
+    EXPECT_TRUE(text.contains(join)) << text;
+    EXPECT_TRUE(text.contains("UnionAll")) << text;
+    EXPECT_EQ(PositionMismatch(*plan), std::nullopt);
+    const auto optimized = Optimize(*plan);
+    ASSERT_TRUE(optimized.ok()) << optimized.status();
+    EXPECT_EQ(PositionMismatch(*optimized), std::nullopt);
+  }
+}
+
 TEST(BinderTest, UnionAllRefusalsPointAtTheItemAColumnComesFrom) {
   const Catalog catalog = MakeCatalog();
   const auto refused_at = [&catalog](std::string_view sql) {

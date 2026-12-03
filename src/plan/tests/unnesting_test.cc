@@ -1153,6 +1153,34 @@ TEST(UnnestingTest, BindingOnlyExistenceCountsIndependentRowsOnce) {
   EXPECT_TRUE(count_non_null.text.contains("COUNT(i16)\n")) << count_non_null.text;
 }
 
+TEST(UnnestingTest, UnionExistenceBoundsTheIndependentArmAfterHaving) {
+  const auto plan = UnnestedOf(
+      "SELECT t.i16 FROM t WHERE EXISTS (SELECT COUNT(*) FROM ok HAVING COUNT(*) > 2 "
+      "UNION ALL SELECT u.i32 FROM u WHERE u.i16 = t.i16)");
+  EXPECT_TRUE(plan.text.contains("Limit 1\n")) << plan.text;
+  EXPECT_TRUE(plan.text.contains("UnionAll")) << plan.text;
+}
+
+TEST(UnnestingTest, CorrelatedUnionRefusesUnsupportedBindingInputs) {
+  const auto unchanged = [](const LogicalNodePtr& root) { return root; };
+  constexpr std::string_view kPrefix = "SELECT t.i16 FROM t WHERE EXISTS ";
+  for (const auto& [subquery, message] :
+       {std::pair{"(SELECT u.i16 FROM u WHERE u.d < t.d UNION SELECT i16 FROM ok)",
+                  "unsupported UNION binding type"},
+        std::pair{"(SELECT u.i16 FROM u WHERE u.i16 = t.i16 "
+                  "UNION SELECT CAST(u.i64 AS SMALLINT) FROM u)",
+                  "potentially failing or order-sensitive UNION input"},
+        std::pair{"(SELECT i16 FROM ok "
+                  "UNION (SELECT u.i16 FROM u WHERE u.i16 = t.i16 LIMIT 1))",
+                  "unsupported correlated UNION arm"},
+        std::pair{"(SELECT i16 FROM u UNION "
+                  "(SELECT i16 FROM u EXCEPT SELECT ok.i16 FROM ok WHERE ok.i16 = t.i16))",
+                  "correlated EXCEPT or INTERSECT arm"}}) {
+    const auto refusal = RefusalOf(std::format("{}{}", kPrefix, subquery), unchanged);
+    EXPECT_TRUE(refusal.contains(message)) << subquery << ": " << refusal;
+  }
+}
+
 TEST(UnnestingTest, NestedGroupedScalarsSkipTheBuildForAKnownEmptyProbe) {
   Catalog catalog = MakeCatalog();
   ASSERT_TRUE(

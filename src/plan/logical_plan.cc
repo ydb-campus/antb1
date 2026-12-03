@@ -872,10 +872,14 @@ struct OutputIdsOf {
 struct IdsOfNode {
   std::set<ColumnId>& reads;
   std::set<ColumnId>& defines;
+  std::map<ColumnId, BoundColumn>* columns = nullptr;
 
   void Read(const BoundColumn& column) const {
     if (column.id != kNoColumnId) {
       reads.insert(column.id);
+      if (columns != nullptr) {
+        columns->try_emplace(column.id, column);
+      }
     }
   }
   void Read(const std::optional<BoundColumn>& column) const {
@@ -885,6 +889,16 @@ struct IdsOfNode {
   }
   void Read(const ExprPtr& expr) const {
     if (expr == nullptr) {
+      return;
+    }
+    if (columns != nullptr) {
+      if (const auto* column = std::get_if<ColumnExpr>(&expr->node)) {
+        Read(BoundColumn{.id = column->id, .name = expr->name, .type = expr->type});
+      }
+      Expr copy = *expr;
+      for (const ExprPtr* child : Children(copy)) {
+        Read(*child);
+      }
       return;
     }
     std::vector<ColumnId> ids;
@@ -1019,11 +1033,11 @@ struct IdsOfNode {
   }
 };
 
-void CollectIds(const LogicalNode& node, std::set<ColumnId>& reads, std::set<ColumnId>& defines) {
-  std::visit(IdsOfNode{.reads = reads, .defines = defines}, node);
+void CollectIds(const LogicalNode& node, IdsOfNode visitor) {
+  std::visit(visitor, node);
   for (const LogicalNodePtr& input : InputsOf(node)) {
     if (input != nullptr) {
-      CollectIds(*input, reads, defines);
+      CollectIds(*input, visitor);
     }
   }
 }
@@ -1631,7 +1645,7 @@ LogicalNodePtr FilterGroupedProbe(const FilterNode& filter, GroupedProbeFilterMo
 ColumnId MaxColumnId(const LogicalNode& node) {
   std::set<ColumnId> reads;
   std::set<ColumnId> defines;
-  CollectIds(node, reads, defines);
+  CollectIds(node, IdsOfNode{.reads = reads, .defines = defines});
   const ColumnId read = reads.empty() ? kNoColumnId : *reads.rbegin();
   const ColumnId defined = defines.empty() ? kNoColumnId : *defines.rbegin();
   return std::max(read, defined);
@@ -1640,9 +1654,23 @@ ColumnId MaxColumnId(const LogicalNode& node) {
 std::vector<ColumnId> FreeVariables(const LogicalNode& node) {
   std::set<ColumnId> reads;
   std::set<ColumnId> defines;
-  CollectIds(node, reads, defines);
+  CollectIds(node, IdsOfNode{.reads = reads, .defines = defines});
   std::vector<ColumnId> free;
   std::ranges::set_difference(reads, defines, std::back_inserter(free));
+  return free;
+}
+
+std::vector<BoundColumn> DescribeFreeVariables(const LogicalNode& node) {
+  std::set<ColumnId> reads;
+  std::set<ColumnId> defines;
+  std::map<ColumnId, BoundColumn> columns;
+  CollectIds(node, IdsOfNode{.reads = reads, .defines = defines, .columns = &columns});
+  std::vector<BoundColumn> free;
+  for (auto& [id, column] : columns) {
+    if (!defines.contains(id)) {
+      free.push_back(std::move(column));
+    }
+  }
   return free;
 }
 
