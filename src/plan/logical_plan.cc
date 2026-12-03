@@ -1659,16 +1659,6 @@ std::vector<ColumnId> FreeVariables(const LogicalNode& node) {
   return free;
 }
 
-bool IsUnionRooted(const LogicalNode& node) {
-  if (const auto* compute = std::get_if<ComputeNode>(&node)) {
-    return IsUnionRooted(*compute->input);
-  }
-  if (const auto* set = std::get_if<SetOperationNode>(&node)) {
-    return !set->formula.empty() && set->formula.back().kind == SetTermKind::kUnion;
-  }
-  return std::holds_alternative<UnionAllNode>(node);
-}
-
 std::vector<BoundColumn> DescribeFreeVariables(const LogicalNode& node) {
   std::set<ColumnId> reads;
   std::set<ColumnId> defines;
