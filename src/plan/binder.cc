@@ -47,6 +47,7 @@
 #include "compute_safety.h"
 #include "join_order.h"
 #include "key_type.h"
+#include "logical_plan_internal.h"
 #include "or_factoring.h"
 #include "relation_count.h"
 #include "scope.h"
@@ -7369,11 +7370,10 @@ arrow::Result<Binder::SubqueryBlock> Binder::BindSubqueryBlock(const SubqueryCon
   }
   const sql::SelectStatement& query = *form.subquery->query;
   const auto correlated_compound = [&] -> std::optional<Rejection> {
-    if (!correlated || query.set_operation.empty()) {
+    if (!correlated || query.set_operation.empty() || IsUnionRooted(*bound.plan.root)) {
       return std::nullopt;
     }
-    // Its arms bound as the subquery's blocks (SetOperationBinder): one reads an enclosing column,
-    // which a set operation's arms do not answer yet (ADR 0041's SQ15).
+    // SQ15 handles mixed compounds and correlated EXCEPT / INTERSECT separately.
     return Rejection{.span = form.subquery->op_span,
                      .message = std::format("a correlated subquery over {} is not supported",
                                             CompoundName(query))};

@@ -2001,6 +2001,32 @@ std::vector<Relation> AllRelations() {
       }
       return probes;
     };
+    for (const auto& [name, test, feature] :
+         {std::tuple{"exists", "EXISTS", kCorrelatedExists},
+          std::tuple{"not_exists", "NOT EXISTS", kCorrelatedExists},
+          std::tuple{"in", "ct_id IN", kCorrelatedIn},
+          std::tuple{"not_in", "ct_id NOT IN", kCorrelatedIn}}) {
+      const auto query = [&](std::string_view outer_filter, std::string_view binding) {
+        return std::format(
+            "SELECT ct_id FROM cities WHERE {}{} ("
+            "SELECT rd_city FROM riders WHERE rd_city = {} AND rd_id < 10 "
+            "UNION ALL SELECT ct_id FROM cities WHERE ct_id = 5)",
+            outer_filter, test, binding);
+      };
+      r.push_back({.name = std::format("correlated_union_{}_is_its_bindings_as_literals", name),
+                   .features = SetWith(value, feature, kUnionAll, kWhereAnd),
+                   .probes = per_binding(query("", "cities.ct_id"), query("ct_id = {} AND ", "{}")),
+                   .check = FirstIsUnionOfRest()});
+    }
+    r.push_back({.name = "correlated_union_scalar_is_its_bindings_as_literals",
+                 .features = SetWith(value, kCorrelatedAggregate, kUnionAll, kMax),
+                 .probes = per_binding(
+                     "SELECT ct_id, (SELECT MAX(rd_city) FROM riders WHERE rd_city = cities.ct_id "
+                     "UNION ALL SELECT ct_id FROM cities WHERE ct_id < 0) FROM cities",
+                     "SELECT ct_id, (SELECT MAX(rd_city) FROM riders WHERE "
+                     "rd_city = {1} UNION ALL SELECT ct_id FROM cities WHERE "
+                     "ct_id < 0) FROM cities WHERE ct_id = {0}"),
+                 .check = FirstIsUnionOfRest()});
     r.push_back(
         {.name = "correlated_exists_is_its_bindings_as_literals",
          .features = SetWith(value, kColumns, kQualifiedName, kWhereAnd, kCorrelatedExists),
