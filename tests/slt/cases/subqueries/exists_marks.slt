@@ -2913,8 +2913,9 @@ INTEGER	VARCHAR
 
 # ---- Correlated set operations (ADR 0041's SQ15) ----
 
-# A UNION ALL of two correlated arms under OR, and NOT EXISTS over an EXCEPT whose right arm is
-# independent.
+# The UNION ALL finds cities 1, 2, 3 and 4. The outer OR adds city 6. The EXCEPT keeps
+# basic riders for each city, so NOT EXISTS finds cities 3 through 6. City 3 has only gold or
+# plus riders, and cities 4 through 6 have none.
 query I nosort
 SELECT c.ct_id FROM cities c WHERE c.ct_id = 6 OR EXISTS (SELECT r.rd_id FROM riders r WHERE r.rd_city = c.ct_id
 UNION ALL SELECT d.dv_id FROM drivers d WHERE d.dv_city = c.ct_id) ORDER BY 1

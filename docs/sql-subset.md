@@ -390,7 +390,8 @@ follow the usual membership rules.
 The binding keys must support hash equality, and both the binding source and the arms must be safe to evaluate
 before the join back. A correlated arm can filter, project and aggregate. Membership marks also require a set that
 can be replayed safely. An independently limited arm can therefore cause a membership mark to exit 4. Per-binding
-limits, correlated joins and grouping sets inside an arm still exit 4.
+limits, correlated joins and grouping sets inside an arm still exit 4. An independent set expression on one side
+of `UNION ALL` is supported.
 A compound in the FROM list of a subquery's query is answered. A compound in a CTE that nothing references
 is never checked or bound, tail included, as no such CTE is.
 

@@ -158,3 +158,104 @@ FROM edge o WHERE o.id = 1
 ----
 INTEGER
 1
+
+# An independent INTERSECT ALL arm can supply an existence witness after
+# unmatched rows, with VARCHAR and nullable integer components in the payload.
+query I nosort
+SELECT o.id FROM edge o WHERE EXISTS (
+  SELECT i.u, i.i16 FROM edge i WHERE i.id <= o.id
+  INTERSECT ALL SELECT j.u, j.i16 FROM edge j WHERE j.id = 5
+) ORDER BY 1
+----
+INTEGER
+5
+6
+7
+8
+9
+10
+11
+
+# Both independent right arms participate in the n-ary intersection.
+query I nosort
+SELECT o.id FROM edge o WHERE EXISTS (
+  SELECT i.u, i.i16 FROM edge i WHERE i.id = o.id
+  INTERSECT SELECT j.u, j.i16 FROM edge j WHERE j.id >= 5
+  INTERSECT SELECT k.u, k.i16 FROM edge k WHERE k.id <= 5
+) ORDER BY 1
+----
+INTEGER
+5
+
+# Repeated subtraction removes one copy at each stage.
+query I nosort
+SELECT (SELECT i.id FROM edge i CROSS JOIN cities c WHERE i.id = o.id AND c.ct_id <= 3
+        EXCEPT ALL SELECT j.id FROM edge j CROSS JOIN cities d WHERE j.id = 1 AND d.ct_id = 1
+        EXCEPT ALL SELECT k.id FROM edge k CROSS JOIN cities e WHERE k.id = 1 AND e.ct_id = 1) AS item
+FROM edge o WHERE o.id = 1 ORDER BY 1
+----
+INTEGER
+1
+
+statement error More than one row returned by a subquery used as an expression
+SELECT (SELECT i.id FROM edge i CROSS JOIN cities c WHERE i.id = o.id AND c.ct_id <= 3
+        INTERSECT ALL SELECT j.id FROM edge j CROSS JOIN cities d WHERE j.id = 1 AND d.ct_id <= 2)
+FROM edge o WHERE o.id = 1
+
+# The nullable binding is shared by two outer rows, and the cross join
+# repeats both probes. Plain equality matches neither on the inner side.
+query IIIII nosort
+SELECT o.id, c.ct_id,
+  (SELECT COUNT(*) FROM edge i WHERE i.i16 = o.i16
+   EXCEPT ALL SELECT e.RegionID FROM empty e),
+  CASE WHEN EXISTS (
+    SELECT MAX(i.i16) FROM edge i WHERE i.i16 = o.i16
+    INTERSECT SELECT j.i16 FROM edge j WHERE j.id = 5
+  ) THEN 1 ELSE 0 END,
+  CASE WHEN NOT EXISTS (
+    SELECT i.i16 FROM edge i WHERE i.i16 = o.i16
+    INTERSECT ALL SELECT j.i16 FROM edge j WHERE j.id = 5
+  ) AND o.i16 NOT IN (
+    SELECT i.i16 FROM edge i WHERE i.i16 = o.i16
+    EXCEPT SELECT j.i16 FROM edge j WHERE j.id = 5
+  ) THEN 1 ELSE 0 END
+FROM edge o CROSS JOIN cities c WHERE o.i16 IS NULL AND c.ct_id <= 2 ORDER BY 1, 2
+----
+INTEGER	SMALLINT	BIGINT	INTEGER	INTEGER
+5	1	0	1	1
+5	2	0	1	1
+8	1	0	1	1
+8	2	0	1	1
+
+# A non-UNION operand keeps its own formula before joining the other membership marks.
+query II nosort
+SELECT o.id, CASE WHEN o.i16 IN (
+  SELECT i.i16 FROM edge i WHERE i.id = o.id AND i.id < 3
+  UNION (SELECT j.i16 FROM edge j WHERE j.id IN (5, 6)
+         EXCEPT SELECT k.i16 FROM edge k WHERE k.id = 6)
+  UNION (SELECT j.i16 FROM edge j WHERE j.id IN (2, 4)
+         INTERSECT SELECT k.i16 FROM edge k WHERE k.id = 2)
+) THEN 1 ELSE 0 END
+FROM edge o WHERE o.id < 7 ORDER BY 1
+----
+INTEGER	INTEGER
+0	1
+1	1
+2	1
+3	0
+4	0
+5	0
+6	0
+
+# N-ary DISTINCT subtraction applies both independent arms before deduplicating.
+query I nosort
+SELECT o.id FROM edge o WHERE o.id < 5 AND EXISTS (
+  SELECT i.id FROM edge i WHERE i.id = o.id
+  EXCEPT SELECT j.id FROM edge j WHERE j.id = 0
+  EXCEPT SELECT k.id FROM edge k WHERE k.id = 1
+) ORDER BY 1
+----
+INTEGER
+2
+3
+4

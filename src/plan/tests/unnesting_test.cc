@@ -1184,16 +1184,38 @@ TEST(UnnestingTest, CorrelatedUnionRefusesUnsupportedBindingInputs) {
 
 TEST(UnnestingTest, CorrelatedSetOperationsUseExistenceOfIndependentRightRows) {
   for (const auto& [operation, join] :
-       {std::pair{"EXCEPT", "Join ANTI build=right keys=["},
-        std::pair{"INTERSECT", "Join SEMI build=right keys=["},
-        std::pair{"INTERSECT ALL", "Join SEMI build=right keys=["}}) {
+       {std::pair{"EXCEPT", "Join ANTI build="}, std::pair{"INTERSECT", "Join SEMI build="},
+        std::pair{"INTERSECT ALL", "Join SEMI build="}}) {
+    SCOPED_TRACE(operation);
     const auto plan = UnnestedOf(
         std::format("SELECT t.i16 FROM t WHERE EXISTS (SELECT u.i16 FROM u WHERE u.i16 = t.i16 "
                     "{} SELECT ok.i16 FROM ok)",
                     operation));
-    EXPECT_TRUE(plan.text.contains("SetOperation inputs=1")) << plan.text;
-    EXPECT_TRUE(plan.text.contains(join)) << plan.text;
-    EXPECT_TRUE(plan.text.contains("IS NOT DISTINCT FROM")) << plan.text;
+    EXPECT_TRUE(plan.text.contains("SetOperation inputs=1")) << "deduplicated left\n" << plan.text;
+    EXPECT_TRUE(plan.text.contains(join)) << "payload join\n" << plan.text;
+    EXPECT_TRUE(plan.text.contains("IS NOT DISTINCT FROM")) << "NULL-equal keys\n" << plan.text;
+    EXPECT_FALSE(plan.text.contains("Limit 1")) << "all payload values retained\n" << plan.text;
+    const auto once = [&](std::string_view needle) {
+      const auto first = plan.text.find(needle);
+      return first != std::string::npos && plan.text.find(needle, first + 1) == std::string::npos;
+    };
+    EXPECT_TRUE(once("Scan table=ok ")) << "one right scan\n" << plan.text;
+    EXPECT_TRUE(once("GroupAggregate")) << "one binding domain\n" << plan.text;
+  }
+}
+
+TEST(UnnestingTest, CorrelatedSetOperationsKeepTheirFormulaWhenPresenceJoinsAreIneligible) {
+  for (const auto& [subquery, inputs] :
+       {std::pair{"SELECT u.i16 FROM u WHERE u.i16 = t.i16 EXCEPT "
+                  "SELECT ok.i16 FROM ok WHERE ok.i16 = t.i16",
+                  2},
+        std::pair{"SELECT u.d FROM u WHERE u.i16 = t.i16 INTERSECT SELECT v.d FROM u v", 2},
+        std::pair{"SELECT u.i16 FROM u WHERE u.i16 = t.i16 EXCEPT "
+                  "(SELECT ok.i16 FROM ok INTERSECT SELECT v.i16 FROM t v)",
+                  3}}) {
+    SCOPED_TRACE(subquery);
+    const auto plan = UnnestedOf(std::format("SELECT t.i16 FROM t WHERE EXISTS ({})", subquery));
+    EXPECT_TRUE(plan.text.contains(std::format("SetOperation inputs={}", inputs))) << plan.text;
     EXPECT_FALSE(plan.text.contains("Limit 1")) << plan.text;
   }
 }

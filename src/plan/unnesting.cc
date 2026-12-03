@@ -6084,45 +6084,156 @@ class SetBindings {
     }
   }
 
+  // Ordinals distinguish copies only within a payload and binding. Comparing
+  // them with an independent arm's grouped counts implements bag subtraction
+  // or intersection. Renumber after each subtraction in a flattened chain.
+  LogicalNodePtr ApplyRightCount(JoinNode join, std::span<const BoundColumn> bindings) const {
+    const BoundColumn ordinal{.id = Fresh(), .name = "set_ordinal", .type = LogicalType::kBigInt};
+    const BoundColumn count{.id = Fresh(), .name = "set_count", .type = LogicalType::kBigInt};
+    WindowCall prefix{.partition_by = {bindings.begin(), bindings.end()},
+                      .frame = WindowCall::Frame::kRowsPrefix,
+                      .frame_omitted = false,
+                      .name = ordinal.name,
+                      .id = ordinal.id,
+                      .span = join.span,
+                      .over_span = join.span};
+    GroupAggregateNode counts{.input = std::move(join.right),
+                              .aggregates = {{.kind = AggKind::kCountStar,
+                                              .type = count.type,
+                                              .id = count.id,
+                                              .span = join.span}},
+                              .span = join.span};
+    for (auto& key : join.keys) {
+      if (!std::ranges::contains(prefix.partition_by, key.left.id, &BoundColumn::id)) {
+        prefix.partition_by.push_back(key.left);
+      }
+      const auto grouped = std::ranges::find(counts.keys, key.right.id, &BoundColumn::id);
+      if (grouped == counts.keys.end()) {
+        counts.keys.push_back(key.right);
+        counts.key_ids.push_back(Fresh());
+        key.right.id = counts.key_ids.back();
+      } else {
+        key.right.id = counts.key_ids.at(Narrow<std::size_t>(grouped - counts.keys.begin()));
+      }
+    }
+    join.left = Make(
+        WindowNode{.input = std::move(join.left), .calls = {std::move(prefix)}, .span = join.span});
+    join.right = Make(std::move(counts));
+    join.residual.push_back(std::make_shared<const Expr>(Expr{
+        .node = PredicateExpr{.predicate =
+                                  Predicate{.kind = Predicate::Kind::kCompareColumns,
+                                            .column = BoundColumn{.index = 0, .type = ordinal.type},
+                                            .other = BoundColumn{.index = 1, .type = count.type},
+                                            .op = CompareOp::kLe},
+                              .operands = {ColumnValue(ordinal), ColumnValue(count)}},
+        .type = LogicalType::kBoolean,
+        .name = "set_ordinal <= set_count"}));
+    return Make(std::move(join));
+  }
+
+  Rows IndependentRights(SetOperationNode node, Rows left, bool count_copies) const {
+    const auto kind = node.formula.back().kind;
+    const bool subtract = kind == SetTermKind::kExcept || kind == SetTermKind::kExceptAll;
+    for (std::size_t i = 1; i < node.inputs.size(); ++i) {
+      JoinNode filter{.kind = subtract ? JoinKind::kAnti : JoinKind::kSemi,
+                      .left = std::move(left.node),
+                      .right = node.inputs[i],
+                      .span = node.span};
+      filter.estimate = EstimateRows(*filter.left);
+      filter.build = ChooseBuildSide(filter.estimate, EstimateRows(*filter.right),
+                                     correlation_.build_side_ratio);
+      for (std::size_t j = 0; j < node.columns.front().size(); ++j) {
+        filter.keys.push_back(
+            {.left = node.columns.front()[j], .right = node.columns[i].at(j), .null_equal = true});
+      }
+      left.node = count_copies ? ApplyRightCount(std::move(filter), left.bindings)
+                               : Make(std::move(filter));
+    }
+    auto payload = std::move(node.columns.front());
+    payload.insert(payload.end(), left.bindings.begin(), left.bindings.end());
+    if (count_copies) {
+      return WithOutputBindings(ProjectNode{.input = std::move(left.node),
+                                            .columns = std::move(payload),
+                                            .ids = std::move(node.ids),
+                                            .span = node.span});
+    }
+    node.inputs = {std::move(left.node)};
+    node.columns = {std::move(payload)};
+    node.formula = {{.kind = SetTermKind::kInput}, {.kind = SetTermKind::kUnion, .operands = 1}};
+    return WithOutputBindings(std::move(node));
+  }
+
+  static bool WorthCountingIndependentRights(const SetOperationNode& node) {
+    // The native set operator streams its inputs. Keep it when numbering the
+    // left arm would materialize many rows just to avoid a small lookup.
+    constexpr int64_t kMaxEstimatedLeftRows = 65'536;
+    constexpr int64_t kLeftToRightRatio = 4;
+    const auto left = EstimateRows(*node.inputs.front());
+    if (!left || *left > kMaxEstimatedLeftRows) {
+      return false;
+    }
+    return std::ranges::all_of(std::span(node.inputs).subspan(1), [&](const auto& input) {
+      const auto right = EstimateRows(*input);
+      return right && Int128{*left} <= Int128{*right} * kLeftToRightRatio;
+    });
+  }
+
+  static std::optional<Int128> EstimateRankRows(const LogicalNode& node) {
+    if (const auto rows = EstimateRows(node)) {
+      return *rows;
+    }
+    if (const auto* join = std::get_if<JoinNode>(&node)) {
+      const auto left = EstimateRows(*join->left);
+      const auto right = EstimateRows(*join->right);
+      if (!left || !right) {
+        return std::nullopt;
+      }
+      std::vector<ColumnId> keys;
+      keys.reserve(join->keys.size());
+      for (const auto& key : join->keys) {
+        keys.push_back(key.right.id);
+      }
+      const auto distinct = keys.empty() ? std::nullopt : DistinctValues(*join->right, keys);
+      return Int128{*left} * *right / std::max<int64_t>(1, distinct.value_or(1));
+    }
+    const auto inputs = InputsOf(node);
+    return inputs.size() == 1 ? EstimateRankRows(*inputs.front()) : std::nullopt;
+  }
+
   arrow::Result<Rows> CombineSet(SetOperationNode node, bool existence) {
     if (node.inputs.empty() || node.inputs.size() != node.columns.size() || node.formula.empty()) {
       return correlation_.RefuseShape();
     }
     const auto root = node.formula.back().kind;
+    // INTERSECT ALL can discard its counts when the enclosing consumer only
+    // observes existence. EXCEPT ALL always needs both sides' counts.
+    const bool count_copies =
+        root == SetTermKind::kExceptAll || (root == SetTermKind::kIntersectAll && !existence);
     const bool test_presence = root == SetTermKind::kExcept || root == SetTermKind::kIntersect ||
                                (existence && root == SetTermKind::kIntersectAll);
-    if (test_presence && node.formula.size() - 1 == node.inputs.size() &&
+    const auto& join = correlation_.join;
+    const bool can_rank = !correlation_.in_nested_scalar_build && !join.guard_membership &&
+                          join.middle_key != DependentJoinNode::MiddleKey::kSubstituted;
+    if ((test_presence || (count_copies && can_rank && WorthCountingIndependentRights(node))) &&
+        node.formula.size() - 1 == node.inputs.size() &&
         std::ranges::all_of(
             std::span(node.inputs).subspan(1),
             [](const LogicalNodePtr& input) { return FreeVariables(*input).empty(); }) &&
         std::ranges::all_of(node.columns.front(), [](const BoundColumn& column) {
           return KeyType(column.type, column.type).has_value();
         })) {
+      const ColumnId before = correlation_.last_id;
       ARROW_ASSIGN_OR_RAISE(auto left, Apply(node.inputs.front()));
-      // Independent right arms test payload existence without replicating
-      // their rows over the domain. Deduplicate after filtering the left payload.
-      for (std::size_t i = 1; i < node.inputs.size(); ++i) {
-        JoinNode filter{.kind = root == SetTermKind::kExcept ? JoinKind::kAnti : JoinKind::kSemi,
-                        .left = std::move(left.node),
-                        .right = node.inputs[i],
-                        .build = BuildSide::kRight,
-                        .span = node.span};
-        for (std::size_t j = 0; j < node.columns.front().size(); ++j) {
-          filter.keys.push_back({.left = node.columns.front()[j],
-                                 .right = node.columns[i].at(j),
-                                 .null_equal = true});
-        }
-        left.node = Make(std::move(filter));
+      // Check the bound arm as well as the original input. Attaching D can
+      // duplicate even a small scan when the correlation only projects a value.
+      constexpr int64_t kMaxEstimatedRankRows = 65'536;
+      const auto rows = count_copies ? EstimateRankRows(*left.node) : std::nullopt;
+      if (!count_copies || (rows && *rows <= kMaxEstimatedRankRows)) {
+        return IndependentRights(std::move(node), std::move(left), count_copies);
       }
-      node.inputs = {std::move(left.node)};
-      node.columns.resize(1);
-      node.formula = {{.kind = SetTermKind::kInput}, {.kind = SetTermKind::kUnion, .operands = 1}};
-      node.columns.front().insert(node.columns.front().end(), left.bindings.begin(),
-                                  left.bindings.end());
-      return WithOutputBindings(std::move(node));
+      correlation_.last_id = before;
     }
-    // EXCEPT and INTERSECT depend on which rows each arm emits, even for
-    // EXISTS. Select witnesses early only when all terms are unions.
+    // A mixed formula needs the actual result of each operand, even for EXISTS.
     const bool witnesses = existence && IsUnionFormula(node);
     return Combine(std::move(node), witnesses ? 1 : 0);
   }
@@ -6160,18 +6271,66 @@ struct MembershipArms {
   LogicalNodePtr correlated;
 };
 
+// A DISTINCT set node stores its whole expression in postfix. Recover the
+// root UNION's operands and keep non-UNION subexpressions intact.
+UnionAllNode MembershipUnion(const SetOperationNode& node, ColumnId& last_id) {
+  UnionAllNode out{.ids = node.ids, .span = node.span};
+  std::vector<std::size_t> starts;
+  const auto formula = std::span(node.formula);
+  for (std::size_t i = 0; i + 1 < formula.size(); ++i) {
+    const auto& term = formula[i];
+    if (term.kind == SetTermKind::kInput) {
+      starts.push_back(i);
+    } else {
+      starts.resize(starts.size() - term.operands + 1);
+    }
+  }
+  starts.push_back(formula.size() - 1);
+  for (std::size_t i = 0; i + 1 < starts.size(); ++i) {
+    const auto terms = formula.subspan(starts[i], starts[i + 1] - starts[i]);
+    const auto first = terms.front().input;
+    if (terms.size() == 1) {
+      out.inputs.push_back(node.inputs.at(first));
+      out.columns.push_back(node.columns.at(first));
+      continue;
+    }
+    const auto count =
+        Narrow<std::size_t>(std::ranges::count(terms, SetTermKind::kInput, &SetTerm::kind));
+    const auto inputs = std::span(node.inputs).subspan(first, count);
+    const auto columns = std::span(node.columns).subspan(first, count);
+    SetOperationNode part{.inputs = {inputs.begin(), inputs.end()},
+                          .columns = {columns.begin(), columns.end()},
+                          .formula = {terms.begin(), terms.end()},
+                          .span = node.span};
+    for (auto& term : part.formula) {
+      if (term.kind == SetTermKind::kInput) {
+        term.input -= first;
+      }
+    }
+    auto output = columns.front();
+    for (auto& column : output) {
+      last_id = ColumnId{std::to_underlying(last_id) + 1};
+      column.id = last_id;
+      part.ids.push_back(last_id);
+    }
+    out.inputs.push_back(Make(std::move(part)));
+    out.columns.push_back(std::move(output));
+  }
+  return out;
+}
+
 // For membership, duplicates cannot affect a match or the presence of NULL.
 // Both halves can therefore use UNION ALL even when the original removes duplicates.
-std::optional<MembershipArms> SplitMembershipArms(const LogicalNode& node) {
+std::optional<MembershipArms> SplitMembershipArms(const LogicalNode& node, ColumnId& last_id) {
   if (const auto* compute = std::get_if<ComputeNode>(&node)) {
-    auto split = SplitMembershipArms(*compute->input);
+    auto split = SplitMembershipArms(*compute->input, last_id);
     if (split) {
       split->independent = WithInputs(node, {std::move(split->independent)});
       split->correlated = WithInputs(node, {std::move(split->correlated)});
     }
     return split;
   }
-  const auto split = [](const auto& operation) -> std::optional<MembershipArms> {
+  const auto split = [&last_id](const auto& operation) -> std::optional<MembershipArms> {
     UnionAllNode independent{.ids = operation.ids, .span = operation.span};
     UnionAllNode correlated{.ids = operation.ids, .span = operation.span};
     for (std::size_t i = 0; i < operation.inputs.size(); ++i) {
@@ -6182,7 +6341,7 @@ std::optional<MembershipArms> SplitMembershipArms(const LogicalNode& node) {
       };
       if (FreeVariables(*input).empty()) {
         append(independent, input);
-      } else if (auto inner = SplitMembershipArms(*input)) {
+      } else if (auto inner = SplitMembershipArms(*input, last_id)) {
         append(independent, std::move(inner->independent));
         append(correlated, std::move(inner->correlated));
       } else {
@@ -6199,8 +6358,8 @@ std::optional<MembershipArms> SplitMembershipArms(const LogicalNode& node) {
     return split(*all);
   }
   if (const auto* set = std::get_if<SetOperationNode>(&node);
-      set != nullptr && IsUnionFormula(*set)) {
-    return split(*set);
+      set != nullptr && !set->formula.empty() && set->formula.back().kind == SetTermKind::kUnion) {
+    return IsUnionFormula(*set) ? split(*set) : split(MembershipUnion(*set, last_id));
   }
   return std::nullopt;
 }
@@ -6288,9 +6447,13 @@ arrow::Result<Rewritten> CorrelatedSetJoin(const Correlation& correlation) {
   if (correlation.mode == Mode::kLift && !dependent.membership) {
     witness_limit = 1;
   }
-  auto split = dependent.membership ? SplitMembershipArms(*dependent.right) : std::nullopt;
+  auto next_id = correlation.last_id;
+  auto split = dependent.membership ? SplitMembershipArms(*dependent.right, next_id) : std::nullopt;
   if (split && dependent.kind != JoinKind::kSemi && UnsafeToClone(split->correlated)) {
     split.reset();
+  }
+  if (split) {
+    correlation.last_id = next_id;
   }
   ARROW_ASSIGN_OR_RAISE(auto rows,
                         domain.Apply(split ? split->correlated : dependent.right, witness_limit));
@@ -6308,8 +6471,12 @@ arrow::Result<Rewritten> CorrelatedSetJoin(const Correlation& correlation) {
     if (split) {
       return CombineMembershipArms(correlation, std::move(join), split->independent, *membership);
     }
-    if (dependent.kind == JoinKind::kNullAwareMark) {
-      if (UnsafeToClone(rows.node)) {
+    const bool replayable = !UnsafeToClone(dependent.right);
+    // Duplicate ordinals can choose any representative of equal payloads,
+    // so the generated windows replay the same multiset.
+    if (dependent.kind == JoinKind::kNullAwareMark ||
+        (dependent.kind == JoinKind::kAnti && replayable)) {
+      if (!replayable) {
         return correlation.Refuse("whose membership set cannot be replayed");
       }
       return Rewritten{.node = MembershipLookups(std::move(join), *membership, correlation.last_id),

@@ -2031,18 +2031,39 @@ std::vector<Relation> AllRelations() {
          {std::tuple{"except", "EXCEPT", kExcept}, std::tuple{"except_all", "EXCEPT ALL", kExcept},
           std::tuple{"intersect", "INTERSECT", kIntersect},
           std::tuple{"intersect_all", "INTERSECT ALL", kIntersect}}) {
-      const auto query = [&](std::string_view filter, std::string_view binding) {
+      const auto block = [&](std::string_view binding) {
         return std::format(
-            "SELECT ct_id FROM cities WHERE {}EXISTS (SELECT MAX(rd_city) FROM riders "
-            "WHERE rd_city = {} {} SELECT rd_city FROM riders WHERE rd_id < 30)",
-            filter, binding, operation);
+            "SELECT MAX(rd_city) FROM riders WHERE rd_city = {} {} "
+            "SELECT rd_city FROM riders WHERE rd_id < 30",
+            binding, operation);
       };
+      auto features = SetWith(value, kMax, feature);
+      if (std::string_view(operation).ends_with(" ALL")) {
+        features.Add(kSetOpAll);
+      }
+      for (const auto& [consumer, test, correlation] :
+           {std::tuple{"exists", "EXISTS", kCorrelatedExists},
+            std::tuple{"not_exists", "NOT EXISTS", kCorrelatedExists},
+            std::tuple{"in", "ct_id IN", kCorrelatedIn},
+            std::tuple{"not_in", "ct_id NOT IN", kCorrelatedIn}}) {
+        r.push_back(
+            {.name = std::format("correlated_{}_{}_is_its_bindings_as_literals", name, consumer),
+             .features = SetWith(features, correlation),
+             .probes = per_binding(
+                 std::format("SELECT ct_id FROM cities WHERE {} ({})", test, block("cities.ct_id")),
+                 std::format("SELECT ct_id FROM cities WHERE ct_id = {{}} AND {} ({})", test,
+                             block("{}"))),
+             .check = FirstIsUnionOfRest()});
+      }
       r.push_back(
-          {.name = std::format("correlated_{}_is_its_bindings_as_literals", name),
-           .features = SetWith(value, kCorrelatedExists, kUnionAll, kSetOpAll, kMax, feature),
-           .probes = per_binding(query("", "cities.ct_id"), query("ct_id = {} AND ", "{}")),
+          {.name = std::format("correlated_{}_scalar_is_its_bindings_as_literals", name),
+           .features = SetWith(features, kCorrelatedAggregate),
+           .probes = per_binding(
+               std::format("SELECT ct_id, ({}) FROM cities", block("cities.ct_id")),
+               std::format("SELECT ct_id, ({}) FROM cities WHERE ct_id = {{0}}", block("{1}"))),
            .check = FirstIsUnionOfRest()});
     }
+
     r.push_back(
         {.name = "correlated_exists_is_its_bindings_as_literals",
          .features = SetWith(value, kColumns, kQualifiedName, kWhereAnd, kCorrelatedExists),
