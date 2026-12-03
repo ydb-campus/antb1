@@ -1108,6 +1108,14 @@ INSTANTIATE_TEST_SUITE_P(
         ErrorCase{"SELECT i16 FROM t WHERE i32 = (SELECT COUNT(*) FROM u WHERE u.i64 = t.i64 "
                   "OFFSET 1)",
                   kUnsupported, "(", "with LIMIT or OFFSET"},
+        ErrorCase{"SELECT (SELECT COUNT(*) FROM u GROUP BY t.i32 LIMIT 0) FROM t", kUnsupported,
+                  "(", "with LIMIT or OFFSET"},
+        ErrorCase{"SELECT (SELECT COUNT(*) FROM u GROUP BY t.i32 OFFSET 1) FROM t", kUnsupported,
+                  "(", "with LIMIT or OFFSET"},
+        ErrorCase{"SELECT (SELECT COUNT(*) FROM u GROUP BY u.i32, t.i32 LIMIT 1) FROM t",
+                  kUnsupported, "t.i32", "supported only in WHERE"},
+        ErrorCase{"SELECT i32 AS k, ROUND(AVG(i32), 42) FROM t GROUP BY ROLLUP(1, k)", kUnsupported,
+                  "42", "precision other than an integer constant"},
         // A HAVING is answered, as a CASE over the block's value (ADR 0041's SQ6). An IN or NOT IN
         // conjunct of it binds in full, so its bind errors come first, as in DuckDB; the unnesting
         // refuses it afterwards (unnesting_test).
@@ -1174,7 +1182,7 @@ INSTANTIATE_TEST_SUITE_P(
                   kBind, "nope", "column 'nope' does not exist"},
         ErrorCase{"SELECT COUNT(*) FROM t HAVING EXISTS "
                   "(SELECT u.i16 FROM u WHERE u.i32 = t.i32)",
-                  kUnsupported, "EXISTS", "EXISTS in HAVING is not supported"},
+                  kBind, "t.i32", "must appear in the GROUP BY clause"},
         // The block's own bind errors are no longer hidden by its shape...
         ErrorCase{"SELECT i16 FROM t WHERE EXISTS (SELECT nope FROM u WHERE u.i32 = t.i32 "
                   "GROUP BY u.i16)",
@@ -1266,10 +1274,10 @@ INSTANTIATE_TEST_SUITE_P(
                   kBind, "t.i64", "must appear in the GROUP BY clause"},
         ErrorCase{"SELECT COUNT(*) FROM t HAVING COUNT(*) > "
                   "(SELECT COUNT(*) FROM u WHERE u.i32 = t.i32)",
-                  kUnsupported, "(", "a correlated subquery in HAVING is not supported"},
+                  kBind, "t.i32", "must appear in the GROUP BY clause"},
         ErrorCase{"SELECT COUNT(*) FROM t HAVING MIN(t.i32) IN "
                   "(SELECT u.i32 FROM u WHERE u.i16 = t.i16)",
-                  kUnsupported, "IN", "a correlated subquery in HAVING is not supported"},
+                  kBind, "t.i16", "must appear in the GROUP BY clause"},
         ErrorCase{"SELECT t.i16 FROM t GROUP BY t.i16, t.i64 HAVING CAST(t.i64 AS SMALLINT) IN "
                   "(SELECT u.i16 FROM u WHERE u.i16 = t.i16)",
                   kUnsupported, "IN", "potentially failing probe"},
@@ -1482,7 +1490,7 @@ INSTANTIATE_TEST_SUITE_P(
         // aggregate's argument (as `SUM((q))`).
         ErrorCase{"SELECT COUNT(*), CASE WHEN EXISTS (SELECT 1 FROM u WHERE u.i64 = t.i64) "
                   "THEN 1 ELSE 0 END FROM t",
-                  kUnsupported, "EXISTS", "over a query block's aggregates"},
+                  kBind, "t.i64", "must appear in the GROUP BY clause"},
         ErrorCase{"SELECT SUM(CASE WHEN EXISTS (SELECT 1 FROM u WHERE u.i64 = t.i64) THEN 1 ELSE 0 "
                   "END) FROM t",
                   kUnsupported,
@@ -3015,6 +3023,10 @@ TEST(BinderTest, GroupingCallsAreColumnsOfTheNode) {
             "GROUPING child \"s\" must be a grouping column"},
            {"SELECT i16 AS k, GROUPING(k) FROM t GROUP BY ROLLUP (i16)",
             "GROUPING child \"k\" must be a grouping column"},
+           {"SELECT i16, GROUPING(missing) FROM t GROUP BY i16, 'x'",
+            "GROUPING child \"missing\" must be a grouping column"},
+           {"SELECT i16, GROUPING(i32) FROM t GROUP BY i16, 'x'",
+            "GROUPING child \"i32\" must be a grouping column"},
            {"SELECT i16, GROUPING(1) FROM t GROUP BY ROLLUP (i16)",
             "GROUPING child \"1\" must be a grouping column"},
            {"SELECT i16 FROM t WHERE GROUPING(i16) = 0 GROUP BY i16",
@@ -3071,6 +3083,99 @@ TEST(BinderTest, KeylessScalarChecksCardinalityWhileProbing) {
   EXPECT_EQ(plan.find("Join INNER"), std::string::npos) << plan;
 }
 
+TEST(BinderTest, GroupedExistenceReadsOnlyOneIndependentRow) {
+  const auto bound =
+      BindSql("SELECT i32 FROM t WHERE EXISTS (SELECT 1 FROM u GROUP BY t.i32)", MakeCatalog());
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto optimized = Optimize(*bound);
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+  const auto plan = Explain(*optimized);
+  EXPECT_NE(plan.find("Limit 1"), std::string::npos) << plan;
+  EXPECT_EQ(plan.find("GroupAggregate"), std::string::npos) << plan;
+}
+
+TEST(BinderTest, BindingSortKeepsOnlyCheckedKeysThatWouldOtherwiseBeDropped) {
+  const Catalog catalog = MakeCatalog();
+  for (const std::string_view key : {"COUNT(*)", "1"}) {
+    const auto bound =
+        BindSql(std::format("SELECT (SELECT CAST(COUNT(*) AS SMALLINT) FROM u GROUP BY t.i32 "
+                            "ORDER BY {} LIMIT 1) FROM t",
+                            key),
+                catalog);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto optimized = Optimize(*bound);
+    ASSERT_TRUE(optimized.ok()) << optimized.status();
+    const auto plan = Explain(*optimized);
+    EXPECT_EQ(plan.find("Sort"), std::string::npos) << plan;
+  }
+}
+
+TEST(BinderTest, RefusesAnUnsafeDistantAggregateArgument) {
+  const Catalog catalog = MakeCatalog();
+  for (const std::string_view sql : {
+           "SELECT (SELECT SUM(m.i16 * (SELECT COUNT(*) FROM u c "
+           "WHERE c.i32 // c.i16 < MAX(t.i32))) FROM u m) FROM t",
+           "SELECT (SELECT SUM(m.i16 * (SELECT COUNT(*) FROM u c "
+           "WHERE c.i32 < MAX(o.k))) FROM u m) FROM (SELECT i32 // i16 AS k FROM t) o",
+           "SELECT (SELECT SUM(m.i16 * (SELECT COUNT(*) FROM u c WHERE c.i32 < MAX(t.i32))) "
+           "FROM (SELECT i16 FROM u WHERE i64 // i32 > 0) m) FROM t",
+           "SELECT (SELECT SUM(m.i16 * (SELECT COUNT(*) FROM u c "
+           "WHERE c.i32 < COALESCE(MAX(t.i32), 0))) FROM u m) FROM t",
+       }) {
+    SCOPED_TRACE(sql);
+    const auto bound = BindSql(sql, catalog);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto optimized = Optimize(*bound);
+    ASSERT_FALSE(optimized.ok());
+    const auto detail = GetSqlError(optimized.status());
+    ASSERT_NE(detail, nullptr);
+    EXPECT_EQ(detail->kind(), SqlErrorDetail::Kind::kUnsupported);
+  }
+}
+
+TEST(BinderTest, BindingGroupsRefuseUnsafeDomainInputs) {
+  const Catalog catalog = MakeCatalog();
+  for (const std::string_view sql : {
+           "SELECT o.k FROM (SELECT i64 // i32 AS k FROM t) o "
+           "WHERE EXISTS (SELECT COUNT(*) FROM u GROUP BY o.k)",
+           "SELECT COUNT(*) FROM (SELECT CAST(i32 AS SMALLINT) AS k FROM t) o "
+           "WHERE EXISTS (SELECT 1 FROM u WHERE i32 < 0 GROUP BY o.k)",
+           "SELECT COUNT(*) FROM t WHERE EXISTS (SELECT 1 "
+           "FROM (SELECT i32 FROM u WHERE i64 // i32 > 0) i GROUP BY t.i32)",
+           "SELECT t.i32 FROM t WHERE EXISTS (SELECT COUNT(*) "
+           "FROM (SELECT i32 FROM u WHERE i64 // i32 > 0) i GROUP BY t.i32)",
+           "SELECT o.k, o.mean FROM (SELECT MAX(i32) AS k, AVG(d) AS mean FROM t) o "
+           "WHERE EXISTS (SELECT COUNT(*) FROM u GROUP BY o.k)",
+           "SELECT t.i32 FROM t WHERE EXISTS (SELECT COUNT(*) "
+           "FROM (SELECT AVG(d) AS mean FROM u) i GROUP BY t.i32 HAVING MAX(i.mean) > 0)",
+       }) {
+    SCOPED_TRACE(sql);
+    const auto bound = BindSql(sql, catalog);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto optimized = Optimize(*bound);
+    ASSERT_FALSE(optimized.ok());
+    const auto detail = GetSqlError(optimized.status());
+    ASSERT_NE(detail, nullptr);
+    EXPECT_EQ(detail->kind(), SqlErrorDetail::Kind::kUnsupported);
+    EXPECT_TRUE(optimized.status().message().contains("potentially failing"));
+  }
+}
+
+TEST(BinderTest, BindingGroupsRefuseUnsupportedDomainKeyTypes) {
+  const Catalog catalog = MakeCatalog();
+  for (const std::string_view key : {"t.s", "t.d"}) {
+    const auto bound = BindSql(
+        std::format("SELECT t.i32 FROM t WHERE EXISTS (SELECT COUNT(*) FROM u GROUP BY {})", key),
+        catalog);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto optimized = Optimize(*bound);
+    ASSERT_FALSE(optimized.ok()) << key;
+    const auto detail = GetSqlError(optimized.status());
+    ASSERT_NE(detail, nullptr);
+    EXPECT_EQ(detail->kind(), SqlErrorDetail::Kind::kUnsupported);
+  }
+}
+
 TEST(BinderTest, GroupingSetsMakeAGroupedBlock) {
   const Catalog catalog = MakeCatalog();
   // SQ8b answers plain grouping; a ROLLUP's empty set remains SQ16. Scalar grouped
@@ -3102,10 +3207,13 @@ TEST(BinderTest, GroupingSetsMakeAGroupedBlock) {
       EXPECT_EQ(GetSqlError(optimized.status())->kind(), SqlErrorDetail::Kind::kUnsupported);
     }
   }
-  // Correlated through the grouping keys alone, every spelling of them is correlated alike: the
-  // gate reads a grouping set's keys as it reads a GROUP BY list's.
+  // SQ13 answers plain grouping over enclosing bindings. Correlated grouping sets remain SQ16.
+  const auto enclosing_keys = BindSql(
+      "SELECT i16 FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.i16 > 0 GROUP BY t.i32)", catalog);
+  ASSERT_TRUE(enclosing_keys.ok()) << enclosing_keys.status();
+  EXPECT_TRUE(Optimize(*enclosing_keys).ok());
   for (const std::string_view keys :
-       {"t.i32", "ROLLUP (t.i32)", "CUBE (t.i32)", "GROUPING SETS ((t.i32), ())"}) {
+       {"ROLLUP (t.i32)", "CUBE (t.i32)", "GROUPING SETS ((t.i32), ())"}) {
     const std::string sql =
         std::vformat("SELECT i16 FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.i16 > 0 GROUP BY {})",
                      std::make_format_args(keys));
@@ -9766,7 +9874,7 @@ INSTANTIATE_TEST_SUITE_P(
     ::testing::Values(
         ErrorCase{"SELECT COUNT(*) FROM t HAVING COUNT(*) > 1 OR EXISTS (SELECT "
                   "1 FROM u WHERE u.i16 = t.i16)",
-                  kUnsupported, "EXISTS", "EXISTS in HAVING is not supported"},
+                  kBind, "t.i16", "must appear in the GROUP BY clause"},
         ErrorCase{"SELECT t.i16 FROM t LEFT JOIN ok ON ok.i16 = t.i16 AND (EXISTS (SELECT 1 FROM u "
                   "WHERE u.i64 = t.i64) OR ok.i16 > 0)",
                   kUnsupported, "EXISTS", "EXISTS (subqueries) is not supported here"}));

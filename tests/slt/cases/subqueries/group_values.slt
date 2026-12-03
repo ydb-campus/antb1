@@ -3117,7 +3117,6 @@ SMALLINT	BIGINT
 4	7
 5	8
 
-pending SQ13
 query I nosort
 SELECT (SELECT SUM(ct_id * (SELECT COUNT(*) FROM zones WHERE zn_id < MAX(c.ct_pop))) FROM cities c2) AS n FROM cities c
 ----
@@ -3378,8 +3377,7 @@ SMALLINT
 statement error [Aa]mbiguous
 SELECT (SELECT SUM(id) FROM fleet) FROM edge a JOIN edge b ON a.id = b.id
 
-# An explicit outer GROUP BY key remains outside the select-item rule.
-pending SQ13
+# A bare enclosing GROUP BY column makes the aggregate of that key local.
 query I nosort
 SELECT o.id FROM edge o WHERE EXISTS (SELECT MAX(o.id + 10) FROM edge i GROUP BY o.id) ORDER BY o.id
 ----
@@ -3399,6 +3397,11 @@ INTEGER
 
 statement error ([Nn]o function matches|SUM needs a numeric column)
 SELECT (SELECT SUM(o.u) FROM edge i) FROM edge o
+
+# An enclosing key does not turn a checked local aggregate argument into a literal.
+statement error Overflow in addition
+SELECT o.id FROM edge o WHERE EXISTS (
+  SELECT COUNT(*) FROM edge i GROUP BY o.id HAVING MAX(o.id + 2147483647) >= 0)
 
 statement error WHERE clause cannot contain aggregates
 SELECT o.id FROM edge o WHERE EXISTS (SELECT MAX(o.id + 10) FROM edge i GROUP BY o.i16)
@@ -3498,3 +3501,100 @@ INTEGER	DOUBLE
 9	NULL
 10	NULL
 11	NULL
+
+# The spelling of the key determines aggregate ownership before column resolution.
+query II rowsort
+SELECT o.rd_city, (SELECT COUNT(o.rd_city) FROM cities i GROUP BY rd_city)
+FROM riders o GROUP BY o.rd_city
+----
+SMALLINT	BIGINT
+1	77
+2	77
+3	78
+NULL	0
+
+# A derived table's own LIMIT still limits the grouped input.
+query I nosort
+SELECT o.ct_id FROM cities o WHERE EXISTS (
+  SELECT COUNT(*) FROM (SELECT i.ct_id FROM cities i LIMIT 0) d GROUP BY o.ct_id)
+ORDER BY o.ct_id
+----
+SMALLINT
+
+# Equality representatives only evaluate checked aggregate arguments for actual bindings.
+query I nosort
+SELECT o.id FROM edge o WHERE o.id = 0 AND EXISTS (
+  SELECT COUNT(*) FROM edge i WHERE i.id = o.id
+  GROUP BY o.id HAVING MAX(o.id + 2147483647) >= 0)
+ORDER BY o.id
+----
+INTEGER
+0
+
+# A distant aggregate can yield different and NULL bindings in different groups.
+query II rowsort
+SELECT r.rd_city,
+  (SELECT SUM(c.ct_id * (SELECT COUNT(*) FROM zones z WHERE z.zn_id < MAX(r.rd_city)))
+   FROM cities c)
+FROM riders r GROUP BY r.rd_city
+----
+SMALLINT	HUGEINT
+1	0
+2	21
+3	42
+NULL	0
+
+# A missing middle input still gives the enclosing scalar SUM's empty value.
+query I nosort
+SELECT (SELECT SUM(c2.ct_id * (SELECT COUNT(*) FROM zones z WHERE z.zn_id < MAX(c.ct_pop)))
+  FROM cities c2 WHERE c2.ct_id > 100)
+FROM cities c
+----
+HUGEINT
+NULL
+
+# A checked aggregate state can also require the actual bindings. The widening
+# cast itself is total and does not trigger the argument-expression guard.
+query I nosort
+SELECT o.id FROM edge o WHERE o.id < 3 AND EXISTS (
+  SELECT COUNT(*) FROM edge i WHERE i.id = o.id
+  GROUP BY o.id HAVING SUM(CAST(o.id AS HUGEINT)) >= 0)
+ORDER BY o.id
+----
+INTEGER
+0
+1
+2
+
+# An aggregate-free group tests independent row presence, even for NULL bindings.
+query I nosort
+SELECT COUNT(*) FROM riders o WHERE EXISTS (SELECT 1 FROM cities i GROUP BY o.rd_city)
+----
+BIGINT
+240
+
+query I nosort
+SELECT COUNT(*) FROM riders o WHERE NOT EXISTS (SELECT 1 FROM empty i GROUP BY o.rd_city)
+----
+BIGINT
+240
+
+query I nosort
+SELECT o.id FROM edge o WHERE o.id < 3 AND NOT EXISTS (
+  SELECT 1 FROM edge i GROUP BY o.id OFFSET 1)
+ORDER BY o.id
+----
+INTEGER
+0
+1
+2
+
+query I nosort
+SELECT o.id FROM edge o WHERE o.id < 3 AND NOT EXISTS (
+  SELECT 1 FROM edge i GROUP BY o.id HAVING 0 IS NULL)
+ORDER BY o.id
+----
+INTEGER
+0
+1
+2

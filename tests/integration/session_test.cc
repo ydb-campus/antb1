@@ -448,9 +448,6 @@ TEST(Session, KeyedMembershipMarkRejectsUnsupportedPlacement) {
                   "WHERE m.fl_row = o.fl_row AND (m.fl_row IN (SELECT i.fl_row FROM fleet i "
                   "WHERE i.fl_zone = m.fl_zone AND i.fl_model = o.fl_model) OR m.fl_row = 0))",
                   "further out than the enclosing one"},
-        std::pair{"SELECT COUNT(*) FROM fleet o HAVING COUNT(*) = 0 OR "
-                  "MIN(o.fl_zone) IN (SELECT i.fl_zone FROM fleet i WHERE i.fl_model = o.fl_zone)",
-                  "a correlated subquery in HAVING"},
         std::pair{"SELECT COUNT(*) FROM edge o WHERE o.i32 IN (SELECT i.i32 FROM edge i "
                   "WHERE i.i16 = o.i16 AND 1.0/o.d < i.i32) OR o.id = 0",
                   "sign of a binding's zero"},
@@ -466,6 +463,22 @@ TEST(Session, KeyedMembershipMarkRejectsUnsupportedPlacement) {
     EXPECT_EQ(detail->kind(), plan::SqlErrorDetail::Kind::kUnsupported);
     EXPECT_TRUE(result.status().message().contains(reason)) << result.status();
   }
+}
+
+TEST(Session, GlobalAggregateMembershipRejectsAnUngroupedOuterReference) {
+  auto session = NewSession();
+  ASSERT_NE(session, nullptr);
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  constexpr std::string_view kSql =
+      "SELECT COUNT(*) FROM fleet o HAVING COUNT(*) = 0 OR "
+      "MIN(o.fl_zone) IN (SELECT i.fl_zone FROM fleet i WHERE i.fl_model = o.fl_zone)";
+  const auto result = session->Execute(kSql);
+  ASSERT_FALSE(result.ok());
+  const auto detail = plan::GetSqlError(result.status());
+  ASSERT_NE(detail, nullptr);
+  EXPECT_EQ(detail->kind(), plan::SqlErrorDetail::Kind::kBind);
+  EXPECT_EQ(kSql.substr(detail->span().offset, detail->span().length), "o.fl_zone");
+  EXPECT_TRUE(result.status().message().contains("must appear in the GROUP BY clause"));
 }
 
 TEST(Session, KeylessMembershipRefusesAnUnsafeSetAfterNestedUnnesting) {

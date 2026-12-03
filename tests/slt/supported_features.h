@@ -255,8 +255,8 @@ enum class Feature : std::uint8_t {
   kGroupedScalarValue,        // SQ13: a scalar subquery reads the enclosing grouping output
   kGroupedExistsMark,         // SQ13: an EXISTS condition reads the enclosing grouping output
   kGroupedMembership,         // SQ13: a membership set reads the enclosing grouping output
-  kEnclosingAggregate,        // SQ13: an aggregate inside a subquery belongs to its enclosing block
-  kEnclosingGroupedAlias,     // SQ13: a subquery reads a grouping key alias
+  kEnclosingAggregate,        // SQ13: enclosing aggregates and local aggregates of binding keys
+  kEnclosingGroupedAlias,     // SQ13: a subquery reads a grouping alias, including after an ordinal
   kNestedGroupedScalar,       // SQ13: a scalar reads another grouped scalar stage
   kMixedWidthScalarDomain,    // SQ13: integer residuals keep each side's type in a keyless domain
   kComputedScalarDomain,  // SQ13: safe numeric operands on either side of a keyless scalar domain

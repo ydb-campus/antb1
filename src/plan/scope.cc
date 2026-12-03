@@ -491,11 +491,14 @@ const BindingColumn& Scope::column(ColumnLocation where) const {
 }
 
 std::optional<ColumnId> Scope::GroupOutput::OutputOf(ColumnId id) const {
-  const auto key = std::ranges::find(input, id, &BoundColumn::id);
-  if (key == input.end()) {
-    return std::nullopt;
+  // Distinct spellings can group on the same input. A reference to the
+  // expression reads the last matching slot, as in DuckDB.
+  for (std::size_t i = input.size(); i > 0; --i) {
+    if (input[i - 1].id == id) {
+      return output[i - 1];
+    }
   }
-  return output[Narrow<std::size_t>(key - input.begin())];
+  return std::nullopt;
 }
 
 ColumnId Scope::GroupOutput::InputOf(ColumnId id) const {

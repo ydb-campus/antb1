@@ -566,16 +566,233 @@ INTEGER
 5
 6
 
-pending SQ13
 query I nosort
 SELECT o.id AS k FROM edge o GROUP BY 1, k
 HAVING EXISTS (SELECT 1 FROM cities i WHERE i.ct_id = k) ORDER BY 1
 ----
 INTEGER
 
-pending SQ13
 query I nosort
 SELECT o.id AS k FROM edge o GROUP BY ROLLUP(1, k)
 HAVING EXISTS (SELECT 1 FROM cities i WHERE i.ct_id = k) ORDER BY 1
 ----
 INTEGER
+
+# The written alias and the selected value are padded independently. trips has pickup 42.
+query III rowsort
+SELECT o.ct_id AS k, GROUPING(k), (SELECT COUNT(*) FROM trips i WHERE i.tr_pickup = k)
+FROM cities o GROUP BY GROUPING SETS ((1), (k), ())
+----
+SMALLINT	BIGINT	BIGINT
+1	1	0
+2	1	0
+3	1	0
+4	1	0
+5	1	0
+6	1	0
+NULL	0	69
+NULL	1	0
+
+# When the alias comes first it exposes the selected key, including a NULL subtotal.
+query III rowsort
+SELECT o.id AS k, GROUPING(o.id), (SELECT COUNT(*) FROM edge i WHERE i.id = k)
+FROM edge o WHERE o.id < 2 GROUP BY ROLLUP(k, 1)
+----
+INTEGER	BIGINT	BIGINT
+0	0	1
+0	0	1
+1	0	1
+1	0	1
+NULL	1	0
+
+# The directly written key, positional key and alias have distinct grouping-set slots.
+query II rowsort
+SELECT ct_id AS k, (SELECT COUNT(*) FROM edge e WHERE e.id = k)
+FROM cities WHERE ct_id <= 3 GROUP BY GROUPING SETS ((ct_id), (1), (k), ())
+----
+SMALLINT	BIGINT
+1	0
+2	0
+3	0
+NULL	0
+NULL	0
+NULL	0
+NULL	0
+NULL	0
+
+statement error GROUPING child .* must be a grouping column
+SELECT ct_id AS k, GROUPING(CAST(42 AS INTEGER))
+FROM cities GROUP BY ROLLUP(1, k)
+
+# A reference to the expression itself reads the last matching key. The
+# positional item still uses its own key.
+query III rowsort
+SELECT o.ct_id AS k, GROUPING(o.ct_id), (SELECT COUNT(*) FROM cities i WHERE i.ct_id = o.ct_id)
+FROM cities o WHERE o.ct_id <= 2 GROUP BY GROUPING SETS ((1), (o.ct_id), ())
+----
+SMALLINT	BIGINT	BIGINT
+1	1	0
+2	1	0
+NULL	0	1
+NULL	0	1
+NULL	1	0
+
+# Direct HAVING expressions see the same duplicate alias as a subquery.
+query II nosort
+SELECT o.id AS k, GROUPING(k)
+FROM edge o WHERE o.id < 3 GROUP BY 1, k HAVING k + 0 = 42 ORDER BY 1
+----
+INTEGER	BIGINT
+0	0
+1	0
+2	0
+
+query II nosort
+SELECT o.id AS k, GROUPING(k)
+FROM edge o WHERE o.id < 3 GROUP BY ROLLUP(1, k) HAVING k + 0 = 42 ORDER BY 1
+----
+INTEGER	BIGINT
+0	0
+1	0
+2	0
+
+# A computed select item still projects its original positional slot.
+query II rowsort
+SELECT o.ct_id + 0 AS k, (SELECT COUNT(*) FROM trips i WHERE i.tr_pickup = k)
+FROM cities o WHERE o.ct_id <= 2 GROUP BY GROUPING SETS ((1), (k), ())
+----
+SMALLINT	BIGINT
+1	0
+2	0
+NULL	0
+NULL	69
+
+# A literal naming the duplicate key follows the key's NULL padding.
+query III rowsort
+SELECT o.id AS k, 42 AS duplicate_key, (SELECT COUNT(*) FROM edge i WHERE i.id = k)
+FROM edge o WHERE o.id = 1 GROUP BY ROLLUP(1, k)
+----
+INTEGER	INTEGER	BIGINT
+1	42	0
+1	NULL	0
+NULL	NULL	0
+
+query II rowsort
+SELECT o.id AS k, (SELECT COUNT(*) FROM edge i WHERE i.id = k)
+FROM edge o WHERE o.id = 1 GROUP BY ROLLUP(1, k) HAVING 42 IS NULL
+----
+INTEGER	BIGINT
+1	0
+NULL	0
+
+query III rowsort
+SELECT o.id AS k, GROUPING(42), CAST(42 AS BIGINT)
+FROM edge o WHERE o.id = 1 GROUP BY ROLLUP(k, 1)
+----
+INTEGER	BIGINT	BIGINT
+1	0	42
+1	1	NULL
+NULL	1	NULL
+
+query II rowsort
+SELECT o.id AS k, 42 AS duplicate_key
+FROM edge o WHERE o.id = 1 GROUP BY ROLLUP(1, k)
+HAVING k IS DISTINCT FROM 42
+----
+INTEGER	INTEGER
+
+query II rowsort
+SELECT o.id AS k, 42 AS duplicate_key
+FROM edge o WHERE o.id = 1 GROUP BY ROLLUP(1, k)
+HAVING k NOT IN (0, 42)
+----
+INTEGER	INTEGER
+
+# A different literal spelling is independent of the synthesized key.
+query II rowsort
+SELECT o.id AS k, 042 AS v FROM edge o WHERE o.id = 1 GROUP BY ROLLUP(1, k)
+----
+INTEGER	INTEGER
+1	42
+1	42
+NULL	42
+
+statement error GROUPING child .* must be a grouping column
+SELECT o.id AS k, GROUPING(042) FROM edge o GROUP BY ROLLUP(1, k)
+
+query II nosort
+SELECT o.id AS k, 42 AS v FROM edge o WHERE o.id = 1 GROUP BY ROLLUP(1, k)
+HAVING v IS NULL ORDER BY v + 1, 1
+----
+INTEGER	INTEGER
+1	NULL
+NULL	NULL
+
+# A folded expression yielding 42 is distinct from the written literal.
+query I rowsort
+SELECT o.id AS k FROM edge o WHERE o.id = 1 GROUP BY ROLLUP(1, k)
+HAVING k IS DISTINCT FROM (40 + 2)
+----
+INTEGER
+1
+NULL
+
+query II rowsort
+SELECT o.id AS k, 42 AS v FROM edge o WHERE o.id = 1 GROUP BY ROLLUP(1, k)
+HAVING (SELECT COUNT(*) FROM edge i WHERE i.id = k) IN (0, 42)
+----
+INTEGER	INTEGER
+1	42
+1	NULL
+NULL	NULL
+
+query ID rowsort
+SELECT o.id AS k, COALESCE(42, CAST(1.25 AS DECIMAL(4, 2))) AS v
+FROM edge o WHERE o.id = 1 GROUP BY ROLLUP(1, k)
+----
+INTEGER	DECIMAL(12,2)
+1	1.25
+1	42.00
+NULL	1.25
+
+# Arithmetic around the written key still reads the padded slot during HAVING.
+query II rowsort
+SELECT o.id AS k, 42 AS duplicate_key
+FROM edge o WHERE o.id = 1 GROUP BY ROLLUP(1, k)
+HAVING COUNT(*) < (42 + 1)
+----
+INTEGER	INTEGER
+1	42
+
+# Folded constants, an ordinary IN list and a cast of a local aggregate do not
+# read the padded slot even though it is part of the grouping sets.
+query III rowsort
+SELECT o.id AS k, 42 AS duplicate_key, CAST(COUNT(*) AS SMALLINT) AS n
+FROM edge o WHERE o.id = 1 GROUP BY ROLLUP(1, k)
+HAVING COUNT(*) < (40 + 3) AND COUNT(*) IN (1, 2)
+----
+INTEGER	INTEGER	SMALLINT
+1	42	1
+1	NULL	1
+NULL	NULL	1
+
+query II rowsort
+SELECT o.id AS k, 42 AS duplicate_key
+FROM edge o WHERE o.id = 1 GROUP BY ROLLUP(1, k)
+HAVING COUNT(*) < (40 + 2)
+----
+INTEGER	INTEGER
+1	42
+1	NULL
+NULL	NULL
+
+# Multiple repeated items can name the synthesized value, even when both
+# original keys have been padded.
+query III rowsort
+SELECT o.id AS k, o.id + 1 AS next_id, GROUPING(k, next_id, 42)
+FROM edge o WHERE o.id = 1 GROUP BY GROUPING SETS ((1, 2), (k, next_id), ())
+----
+INTEGER	INTEGER	BIGINT
+1	2	7
+NULL	NULL	0
+NULL	NULL	7

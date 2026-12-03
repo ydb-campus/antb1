@@ -27,6 +27,7 @@
 #include "antb1/plan/literal.h"
 #include "antb1/plan/types.h"
 
+#include "logical_plan_internal.h"
 #include "predicate_domain.h"
 
 namespace antb1::plan {
@@ -1659,7 +1660,7 @@ struct FreshIds {
   ColumnId* last_id;
 
   ColumnId Mint(ColumnId id) const {
-    if (id == kNoColumnId) {
+    if (id == kNoColumnId || last_id == nullptr) {
       return id;
     }
     *last_id = ColumnId{std::to_underlying(*last_id) + 1};
@@ -1837,7 +1838,7 @@ struct FreshIds {
 };
 
 LogicalNodePtr Cloned(const LogicalNodePtr& node, std::map<ColumnId, ColumnId>& renamed,
-                      ColumnId& last_id) {
+                      ColumnId* last_id) {
   if (node == nullptr) {
     return node;
   }
@@ -1848,7 +1849,7 @@ LogicalNodePtr Cloned(const LogicalNodePtr& node, std::map<ColumnId, ColumnId>& 
   for (const LogicalNodePtr& input : InputsOf(*node)) {
     inputs.push_back(Cloned(input, renamed, last_id));
   }
-  const LogicalNode here = std::visit(FreshIds{.renamed = &renamed, .last_id = &last_id}, *node);
+  const LogicalNode here = std::visit(FreshIds{.renamed = &renamed, .last_id = last_id}, *node);
   return inputs.empty() ? MakeNode(here) : WithInputs(here, std::move(inputs));
 }
 
@@ -1856,7 +1857,12 @@ LogicalNodePtr Cloned(const LogicalNodePtr& node, std::map<ColumnId, ColumnId>& 
 
 LogicalNodePtr CloneWithFreshIds(const LogicalNodePtr& node, ColumnId& last_id) {
   std::map<ColumnId, ColumnId> renamed;
-  return Cloned(node, renamed, last_id);
+  return Cloned(node, renamed, &last_id);
+}
+
+LogicalNodePtr RebindFreeColumns(const LogicalNodePtr& node,
+                                 std::map<ColumnId, ColumnId> bindings) {
+  return Cloned(node, bindings, nullptr);
 }
 
 LogicalNodePtr ResolveSubtreePositions(const LogicalNodePtr& node, std::source_location location) {

@@ -90,7 +90,9 @@ SELECT date_trunc('month', tr_day) AS m, MIN(tr_fare) FROM trips GROUP BY 1 ORDE
   an inner `ON` (ADR 0041's SQ5a), and in the select items, `ORDER BY`, `GROUP BY` keys and aggregate arguments that
   read a column, in any block (SQ5b). Supported inner plans include ungrouped aggregates and grouped or plain
   subqueries with supported correlation. A scalar returns NULL for no row and rejects more than one row.
-  `LIMIT` and `OFFSET` in a correlated scalar still exit 4. Above grouping it can read the enclosing
+  `LIMIT` and `OFFSET` in a correlated scalar still exit 4, except for a positive limit with zero
+  offset when every grouping key is a bare enclosing column and each binding has at most one group.
+  Above grouping it can read the enclosing
   block's grouped FROM columns in `HAVING`, a select item or `ORDER BY` (SQ13). A rolled-up key supplies NULL.
   A correlated reference to an ungrouped column is a bind error. A subquery can also read a supported
   aggregate of its immediate enclosing block (SQ13). Above a global aggregation the subquery can only
@@ -113,7 +115,10 @@ SELECT date_trunc('month', tr_day) AS m, MIN(tr_fare) FROM trips GROUP BY 1 ORDE
   and a FROM column is a bind error. A qualified reference can read the grouped FROM column.
   Aliases of other select expressions and aliases inside an enclosing aggregate's argument still exit 4.
   A bare name that refers to a whole FROM row also exits 4. If a GROUP BY ordinal precedes the same
-  item's alias among the grouping keys, correlation through that alias exits 4.
+  item's named key, the alias reads DuckDB's duplicate grouping key, INTEGER 42, or NULL when a
+  grouping set omits that key. The selected item still reads its original grouping key. A written
+  INTEGER literal `42` above grouping reads the last synthesized key and follows its NULL padding.
+  A function argument that requires a constant, such as ROUND precision, still requires a constant.
   Other unsupported placements exit 4, including an `IN` subquery outside a condition (a BOOLEAN value,
   `SELECT x IN (query)` or `(x IN (query)) IS NULL`), one whose `x` is the `NULL` literal, reads an enclosing
   block or is correlated, every quantified comparison but `= ANY`, `= SOME` and `<> ALL` (or `!= ALL`) over a
@@ -601,12 +606,20 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
   `GROUP BY` reject it as a bind error (exit code 1), at the aggregate call. These clause errors also apply to
   an outer aggregate written in the subquery's `HAVING`. An aggregate owned by the immediate enclosing
   select list, `HAVING` or `ORDER BY` runs in that block (SQ13), including when it is the only aggregate of
-  the block and makes that block a global aggregation. Existing correlated plan requirements still apply.
+  the block and makes that block a global aggregation. A subquery can group entirely by bare columns
+  of its immediate enclosing block. An aggregate argument that matches the written key, including
+  its qualification, can make the aggregate local to the subquery. If no inner equality supplies the keys,
+  the planner attaches distinct outer bindings to the inner input and joins the groups back using
+  NULL-equal keys. Empty inner input produces no group, so a scalar over it returns NULL.
+  Existing correlated plan and input safety requirements still apply.
   An aggregate in a subquery's `WHERE` or `ON` is a parse error (exit code 1) unless a
   subquery around it stands in `HAVING`, the select list or `ORDER BY`; there it belongs to the nearest block whose
   columns its argument reads (ADR 0041's decision 23). One of an enclosing block whose subquery stands in that block's
   `HAVING`, select list or `ORDER BY` is an outer aggregate. SQ13 evaluates it in the immediate enclosing block.
-  An aggregate owned by a more distant block still exits 4. One whose subquery stands in the owner's
+  A scalar combined with local columns in an aggregate argument can also use an aggregate owned
+  two blocks out, when the scalar reads only that enclosing binding and its inputs are safe to
+  evaluate once per distinct binding.
+  Other aggregates owned by a more distant block still exit 4. One whose subquery stands in the owner's
   `GROUP BY` or an aggregate's argument is DuckDB's bind error, `GROUP
   BY clause cannot contain aggregates!` or `aggregate function calls cannot be nested` (where no subquery of the select
   list, `HAVING` or `ORDER BY` encloses it, it keeps the parse error, exit code 1 as well); any other -- of the
@@ -918,16 +931,17 @@ its rows twice. More than 65535 sets is DuckDB's bind error, "Maximum grouping s
 in a `ROLLUP`, a `CUBE`, a `GROUPING SETS` or a composite (a constant select item named by alias or position) is refused
 with exit code 4: DuckDB groups by it, NULL in the sets without it, which the select list's constant would not show. So
 is a constant `GROUP BY` item next to grouping sets, which DuckDB groups by in every set: no set is then `()`, and no
-input rows give no row. One divergence: antb1 groups by one key however a column is written, while DuckDB keeps two
-spellings of it in one list (`t.a` and `a`, or a column and its position or alias) as two grouping expressions, each
-NULL in its own sets, so that its `HAVING` can read a different one than its select list (`GROUP BY 1, ROLLUP (a)` with
-`a` the first item and `HAVING a = 1`). A single set of every key (`GROUP BY (a, b)`, or `a, ()`) is a plain `GROUP BY`,
+input rows give no row. A directly written key and a select-item key can occupy distinct slots even when both compute
+the same expression. Each can be NULL independently. One divergence remains when the same column is written both
+as `t.a` and as `a`: antb1 groups by one key, while DuckDB can give those spellings distinct slots.
+A single set of every key (`GROUP BY (a, b)`, or `a, ()`) is a plain `GROUP BY`,
 as DuckDB plans it; otherwise the plan is a `GroupingSets` node ([ADR 0038](adr/0038-grouping-sets.md)), run in two
 levels where every call merges exactly. `GROUPING(k1, ..., kn)` and its alias `GROUPING_ID(...)` (RU4) are a BIGINT per
 row, bit n-1-i set when `ki` is not in the row's set (so `GROUPING(a)` is 1 in a row where `a` is rolled up, and 0 over
 a plain `GROUP BY`), in the select list, `HAVING`, `ORDER BY` and expressions there. Each argument must be a `GROUP BY`
-key written as an expression (not an alias or a position), and DuckDB's errors are antb1's: `GROUPING` without a `GROUP
-BY`, in `WHERE` or inside an aggregate, and with 64 or more arguments ("cannot have more than 64 groups"). A `GROUPING`
+key written as an expression or a duplicate named key after its ordinal. DuckDB's errors are antb1's: `GROUPING`
+without a `GROUP BY`, in `WHERE` or inside an aggregate, and with 64 or more arguments
+("cannot have more than 64 groups"). A `GROUPING`
 of a constant `GROUP BY` item, which DuckDB answers with 0, is refused with exit code 4.
 
 Outside the grammar, the parser recognizes common SQL and rejects it with exit code 4 and a source span, among others: a
