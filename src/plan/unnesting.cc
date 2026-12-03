@@ -6051,7 +6051,14 @@ class DomainBindings {
     if (compute == nullptr) {
       return nullptr;
     }
-    const auto* dependent = std::get_if<DependentJoinNode>(compute->input.get());
+    std::vector<LogicalNodePtr> intervening;
+    auto input = compute->input;
+    while (input != nullptr && (std::holds_alternative<FilterNode>(*input) ||
+                                std::holds_alternative<ComputeNode>(*input))) {
+      intervening.push_back(input);
+      input = InputsOf(*input).front();
+    }
+    const auto* dependent = std::get_if<DependentJoinNode>(input.get());
     if (dependent == nullptr) {
       return nullptr;
     }
@@ -6085,14 +6092,25 @@ class DomainBindings {
     }
     // The domain's safety check proved these expressions total. Apply the
     // independent conjuncts before the subquery reads the middle rows.
-    early_filter.input =
-        early_compute.ids.empty() ? dependent->left : Make(std::move(early_compute));
+    early_filter.input = dependent->left;
+    if (!early_compute.ids.empty()) {
+      early_filter.input = Make(std::move(early_compute));
+    }
     auto out = *dependent;
     out.left = Make(std::move(early_filter));
     late_compute.input = Make(std::move(out));
-    late_filter.input =
-        late_compute.ids.empty() ? late_compute.input : Make(std::move(late_compute));
-    return late_filter.predicates.empty() ? late_filter.input : Make(std::move(late_filter));
+    for (const auto& step : std::ranges::reverse_view(intervening)) {
+      late_compute.input = WithInputs(*step, {std::move(late_compute.input)});
+    }
+    if (late_compute.ids.empty()) {
+      late_filter.input = std::move(late_compute.input);
+    } else {
+      late_filter.input = Make(std::move(late_compute));
+    }
+    if (late_filter.predicates.empty()) {
+      return late_filter.input;
+    }
+    return Make(std::move(late_filter));
   }
 
   arrow::Result<Rows> ApplyJoin(JoinNode join) {

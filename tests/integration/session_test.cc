@@ -446,7 +446,8 @@ TEST(Session, KeyedMembershipMarkRejectsUnsupportedPlacement) {
                   "FULL JOIN's left input"},
         std::pair{"SELECT COUNT(*) FROM fleet o WHERE EXISTS (SELECT 1 FROM fleet m "
                   "WHERE m.fl_row = o.fl_row AND (m.fl_row IN (SELECT i.fl_row FROM fleet i "
-                  "WHERE i.fl_zone = m.fl_zone AND i.fl_model = o.fl_model) OR m.fl_row = 0))",
+                  "WHERE i.fl_zone = m.fl_zone AND EXISTS "
+                  "(SELECT 1 FROM edge e WHERE e.id = o.fl_row)) OR m.fl_row = 0))",
                   "further out than the enclosing one"},
         std::pair{"SELECT COUNT(*) FROM edge o WHERE o.i32 IN (SELECT i.i32 FROM edge i "
                   "WHERE i.i16 = o.i16 AND 1.0/o.d < i.i32) OR o.id = 0",

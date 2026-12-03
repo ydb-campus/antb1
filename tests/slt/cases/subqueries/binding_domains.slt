@@ -177,3 +177,17 @@ SELECT COUNT(*) FROM fleet o WHERE o.fl_row < 20 AND EXISTS (
 ----
 BIGINT
 0
+
+# A membership mark can leave several filter and compute steps above the join.
+# The separate middle equality still avoids evaluating the Cartesian product.
+query I nosort
+SELECT COUNT(*) FROM fleet o WHERE EXISTS (
+  SELECT 1 FROM fleet m WHERE m.fl_row = o.fl_row AND (
+    m.fl_row IN (
+      SELECT i.fl_row FROM fleet i WHERE i.fl_zone = m.fl_zone AND i.fl_model = o.fl_model
+    ) OR m.fl_row = 0
+  )
+)
+----
+BIGINT
+7488
