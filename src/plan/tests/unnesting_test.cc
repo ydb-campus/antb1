@@ -1157,7 +1157,11 @@ TEST(UnnestingTest, UnionExistenceBoundsTheIndependentArmAfterHaving) {
   const auto plan = UnnestedOf(
       "SELECT t.i16 FROM t WHERE EXISTS (SELECT COUNT(*) FROM ok HAVING COUNT(*) > 2 "
       "UNION ALL SELECT u.i32 FROM u WHERE u.i16 = t.i16)");
-  EXPECT_TRUE(plan.text.contains("Limit 1\n")) << plan.text;
+  const std::string_view text = plan.text;
+  const auto witness = text.find("Limit 1\n");
+  ASSERT_NE(witness, std::string_view::npos) << text;
+  const auto child = text.substr(witness + std::string_view("Limit 1\n").size());
+  EXPECT_TRUE(child.substr(0, child.find('\n')).contains("Filter")) << text;
   EXPECT_TRUE(plan.text.contains("UnionAll")) << plan.text;
 }
 
@@ -1175,7 +1179,7 @@ TEST(UnnestingTest, CorrelatedUnionRefusesUnsupportedBindingInputs) {
                   "unsupported correlated UNION arm"},
         std::pair{"(SELECT i16 FROM u UNION "
                   "(SELECT i16 FROM u EXCEPT SELECT ok.i16 FROM ok WHERE ok.i16 = t.i16))",
-                  "correlated EXCEPT or INTERSECT arm"}}) {
+                  "EXCEPT or INTERSECT mixed into a correlated UNION DISTINCT"}}) {
     const auto refusal = RefusalOf(std::format("{}{}", kPrefix, subquery), unchanged);
     EXPECT_TRUE(refusal.contains(message)) << subquery << ": " << refusal;
   }

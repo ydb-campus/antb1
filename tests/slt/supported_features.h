@@ -262,7 +262,7 @@ enum class Feature : std::uint8_t {
   kComputedScalarDomain,    // SQ13: safe numeric operands on either side of a keyless scalar domain
   kNestedGroupedCondition,  // SQ13: correlated EXISTS or membership in a correlated scalar's HAVING
   kEnclosingAverageThreshold,  // SQ13: an enclosing integer AVG as a scalar correlation threshold
-  kCorrelatedUnion,            // SQ15: UNION ALL / DISTINCT over arms evaluated per binding
+  kCorrelatedUnion,  // SQ15: covered by setops/correlated_union.slt; generator support is pending
   // Out-of-scope marker, the last Feature (new ones go above it): never in kSupportedFeatures and
   // never generated. The harness self-tests tag their "pending" canary query with it, so that path
   // stays tested.

@@ -10,6 +10,8 @@ namespace antb1::plan {
 // replace the original subplan when installing the result.
 LogicalNodePtr RebindFreeColumns(const LogicalNodePtr& node, std::map<ColumnId, ColumnId> bindings);
 
+bool IsUnionRooted(const LogicalNode& node);
+
 // Free references with the types and names carried by their reads.
 std::vector<BoundColumn> DescribeFreeVariables(const LogicalNode& node);
 

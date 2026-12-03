@@ -47,6 +47,7 @@
 #include "compute_safety.h"
 #include "join_order.h"
 #include "key_type.h"
+#include "logical_plan_internal.h"
 #include "or_factoring.h"
 #include "relation_count.h"
 #include "scope.h"
@@ -7369,10 +7370,7 @@ arrow::Result<Binder::SubqueryBlock> Binder::BindSubqueryBlock(const SubqueryCon
   }
   const sql::SelectStatement& query = *form.subquery->query;
   const auto correlated_compound = [&] -> std::optional<Rejection> {
-    const auto* set = std::get_if<SetOperationNode>(bound.plan.root.get());
-    if (!correlated || query.set_operation.empty() ||
-        std::holds_alternative<UnionAllNode>(*bound.plan.root) ||
-        (set != nullptr && set->formula.back().kind == SetTermKind::kUnion)) {
+    if (!correlated || query.set_operation.empty() || IsUnionRooted(*bound.plan.root)) {
       return std::nullopt;
     }
     // SQ15 handles mixed compounds and correlated EXCEPT / INTERSECT separately.

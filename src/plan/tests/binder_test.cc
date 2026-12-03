@@ -6564,8 +6564,6 @@ TEST(BinderTest, StarsExpandWhereTheyStand) {
   EXPECT_EQ(kSql.substr(project.span.offset, project.span.length), "*, i16, ok.*");
 }
 
-// A UNION ALL refusal points at the select item a column comes from, found by its place in the
-// query: the star it expands from, or an item after a star.
 TEST(BinderTest, CorrelatedUnionBindsForEachSubqueryConsumer) {
   const Catalog catalog = MakeCatalog();
   for (const auto& [sql, join] :
@@ -6597,6 +6595,8 @@ TEST(BinderTest, CorrelatedUnionBindsForEachSubqueryConsumer) {
   }
 }
 
+// A UNION ALL refusal points at the select item a column comes from, found by its place in the
+// query: the star it expands from, or an item after a star.
 TEST(BinderTest, UnionAllRefusalsPointAtTheItemAColumnComesFrom) {
   const Catalog catalog = MakeCatalog();
   const auto refused_at = [&catalog](std::string_view sql) {
