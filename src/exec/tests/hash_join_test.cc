@@ -4769,6 +4769,87 @@ TEST_F(HashJoinPlanTest, AKeyFilterDropsProbeRowsAndKeepsTheAnswer) {
   }
 }
 
+TEST_F(HashJoinPlanTest, FusedSemiAntiKeepsAnExistsMatchUntilARestrictedMatchRejectsIt) {
+  const auto candidates_schema = arrow::schema(
+      {arrow::field("ticket", arrow::int64()), arrow::field("owner", arrow::int64())});
+  const auto activity_schema =
+      arrow::schema({arrow::field("ticket", arrow::int64()), arrow::field("owner", arrow::int64()),
+                     arrow::field("done", arrow::date32()), arrow::field("due", arrow::date32())});
+  const auto candidates = std::make_shared<MemoryTable>(
+      candidates_schema,
+      arrow::RecordBatchVector{BatchOf(
+          candidates_schema,
+          {Int64s({1, 2, 2, 3, 4, std::nullopt}), Int64s({10, 10, 10, 10, std::nullopt, 10})})},
+      /*split=*/true);
+  const auto activity = std::make_shared<MemoryTable>(
+      activity_schema,
+      arrow::RecordBatchVector{
+          BatchOf(activity_schema, {Int64s({1, 2, 3}), Int64s({20, 20, 10}),
+                                    Dates({1, std::nullopt, 2}), Dates({1, 1, 1})}),
+          BatchOf(activity_schema, {Int64s({1, 2, 4, std::nullopt}), Int64s({20, 10, 20, 20}),
+                                    Dates({2, 2, 1, 2}), Dates({1, 1, 1, 1})})},
+      /*split=*/true);
+  const auto column = [](int pos, std::uint32_t id, const char* name, LogicalType type) {
+    auto result = Column(pos, name, type);
+    result.id = plan::ColumnId{id};
+    return result;
+  };
+  const auto owner = [](int pos, std::uint32_t id) {
+    return std::make_shared<const plan::Expr>(
+        plan::Expr{.node = plan::ColumnExpr{.index = pos, .id = plan::ColumnId{id}},
+                   .type = LogicalType::kBigInt});
+  };
+  const auto ticket = column(0, 1, "ticket", LogicalType::kBigInt);
+  const auto all = ScanOf(activity, "all_activity", 3);
+  const auto restricted =
+      Node(plan::FilterNode{.input = ScanOf(activity, "restricted_activity", 7),
+                            .predicates = {{.kind = plan::Predicate::Kind::kCompareColumns,
+                                            .column = column(2, 9, "done", LogicalType::kDate),
+                                            .other = column(3, 10, "due", LogicalType::kDate),
+                                            .op = plan::CompareOp::kGt}}});
+  const auto semi = Node(plan::JoinNode{
+      .kind = plan::JoinKind::kSemi,
+      .left = ScanOf(candidates, "candidates", 1),
+      .right = all,
+      .keys = {{.left = ticket, .right = column(0, 3, "ticket", LogicalType::kBigInt)}},
+      .residual = {Comparison(plan::CompareOp::kNe, owner(1, 2), owner(3, 4))},
+      .build = BuildSide::kLeft});
+  plan::JoinNode anti{
+      .kind = plan::JoinKind::kAnti,
+      .left = semi,
+      .right = restricted,
+      .keys = {{.left = ticket, .right = column(0, 7, "ticket", LogicalType::kBigInt)}},
+      .residual = {Comparison(plan::CompareOp::kNe, owner(1, 2), owner(3, 8))},
+      .build = BuildSide::kLeft};
+  ProfileNode fused;
+  auto result = RunPlan(PlanOf(Node(anti), 2), ContextOf(nullptr, 1), &fused);
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_EQ(fused.name(), "FusedSemiAntiJoin");
+  EXPECT_EQ(RowsOf(**result), (Rows{{"2", "10"}, {"2", "10"}}));
+
+  anti.residual = {Comparison(plan::CompareOp::kEq, owner(1, 2), owner(3, 8))};
+  ProfileNode separate;
+  auto distinct_predicates = RunPlan(PlanOf(Node(anti), 2), ContextOf(nullptr, 1), &separate);
+  ASSERT_TRUE(distinct_predicates.ok()) << distinct_predicates.status();
+  EXPECT_EQ(separate.name(), "RightJoin");
+  EXPECT_EQ(RowsOf(**distinct_predicates), (Rows{{"1", "10"}}));
+}
+
+TEST_F(HashJoinPlanTest, SparseDirectBuildFiltersPayloadAtTheScan) {
+  const auto probe = MixedTable("p", 2, 120, [](int64_t i) { return i % 80; });
+  const auto build = MixedTable("b", 1, 5, [](int64_t i) { return i * 16; });
+  ProfileNode profile;
+  const auto plan = PlanOf(
+      JoinOf(ScanOf(probe, "p"), ScanOf(build, "b"), {MixedColumn("p", 0)}, {MixedColumn("b", 0)}),
+      6);
+  auto result = RunPlan(plan, ContextOf(nullptr), &profile);
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_EQ(DirectBuildsIn(profile), 1);
+  EXPECT_EQ(KeyFiltersIn(profile), 1);
+  EXPECT_EQ(RowsOf(**result),
+            ReferenceJoin(RowsOf(*probe), RowsOf(*build), {0}, {0}, BuildSide::kRight));
+}
+
 // The direct layout's prefix sum is handed to the executor above a span threshold, and every other
 // fixture in this file is orders of magnitude below it -- so without this case **the parallel path
 // is reached by no hermetic test at all**, only by a benchmark. Measured, not assumed: asserting

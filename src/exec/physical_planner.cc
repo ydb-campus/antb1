@@ -807,14 +807,120 @@ OperatorResult BuildPartUnion(const plan::LogicalNodePtr& node, const plan::Scan
                     parts.builds, slot);
 }
 
+struct FusedSemiAnti {
+  plan::JoinNode join;
+  std::pair<int, int> probe_dates;
+};
+
+// The two existential tests must disagree only in which probe rows they consider. A single
+// candidate build can then collect both marks and emit the rows with a match and no rejection.
+std::optional<FusedSemiAnti> FuseSemiAnti(const plan::JoinNode& anti) {
+  using plan::BuildSide;
+  using plan::CompareOp;
+  using plan::JoinKind;
+  using plan::LogicalType;
+  using plan::Predicate;
+  const auto ordinary_left_build = [](const plan::JoinNode& join, JoinKind kind) {
+    return join.kind == kind && join.build == BuildSide::kLeft && join.keys.size() == 1 &&
+           !join.keys.front().null_equal && join.residual.size() == 1 &&
+           join.residual.front() != nullptr && !join.prepare_probe_build_first &&
+           !join.build_row_limit && !join.verify_dimension_business_field &&
+           !join.shared_group_prefilter && !join.routes_periods;
+  };
+  if (!ordinary_left_build(anti, JoinKind::kAnti)) {
+    return std::nullopt;
+  }
+  const auto* semi = std::get_if<plan::JoinNode>(anti.left.get());
+  const auto* restricted_probe = std::get_if<plan::FilterNode>(anti.right.get());
+  if (semi == nullptr || !ordinary_left_build(*semi, JoinKind::kSemi) || semi->left == nullptr ||
+      restricted_probe == nullptr || restricted_probe->predicates.size() != 1) {
+    return std::nullopt;
+  }
+  const auto* all = std::get_if<plan::ScanNode>(semi->right.get());
+  const auto* restricted = std::get_if<plan::ScanNode>(restricted_probe->input.get());
+  if (all == nullptr || restricted == nullptr || all->table == nullptr ||
+      all->table != restricted->table || all->ids.size() != all->fields.size() ||
+      restricted->ids.size() != restricted->fields.size()) {
+    return std::nullopt;
+  }
+  const auto field = [](const plan::ScanNode& scan, plan::ColumnId id) -> std::optional<int> {
+    const auto at = std::ranges::find(scan.ids, id);
+    if (id == plan::kNoColumnId || at == scan.ids.end()) {
+      return std::nullopt;
+    }
+    return scan.fields[Narrow<std::size_t>(at - scan.ids.begin())];
+  };
+  const auto& anti_key = anti.keys.front();
+  const auto& semi_key = semi->keys.front();
+  const auto key_field = field(*all, semi_key.right.id);
+  if (anti_key.left.id != semi_key.left.id || anti_key.left.type != semi_key.left.type ||
+      anti_key.right.type != semi_key.right.type || !key_field ||
+      field(*restricted, anti_key.right.id) != key_field) {
+    return std::nullopt;
+  }
+
+  // An integer inequality between a candidate and a probe column is total apart from NULL and
+  // has no fallible expressions. Compare probe field identities across the two scan aliases.
+  const auto compared =
+      [&](const plan::JoinNode& join,
+          const plan::ScanNode& probe) -> std::optional<std::pair<plan::ColumnId, int>> {
+    const auto* pred = std::get_if<plan::PredicateExpr>(&join.residual.front()->node);
+    if (pred == nullptr || pred->predicate.kind != Predicate::Kind::kCompareColumns ||
+        pred->predicate.op != CompareOp::kNe || pred->operands.size() != 2 ||
+        pred->operands[0] == nullptr || pred->operands[1] == nullptr) {
+      return std::nullopt;
+    }
+    const auto* left = std::get_if<plan::ColumnExpr>(&pred->operands[0]->node);
+    const auto* right = std::get_if<plan::ColumnExpr>(&pred->operands[1]->node);
+    const auto type = pred->operands[0]->type;
+    if (left == nullptr || right == nullptr || type != pred->operands[1]->type ||
+        (type != LogicalType::kBigInt && type != LogicalType::kInteger)) {
+      return std::nullopt;
+    }
+    if (field(probe, left->id)) {
+      std::swap(left, right);
+    }
+    const auto probe_field = field(probe, right->id);
+    if (!probe_field || left->id == plan::kNoColumnId || field(probe, left->id)) {
+      return std::nullopt;
+    }
+    return std::pair(left->id, *probe_field);
+  };
+  const auto all_compared = compared(*semi, *all);
+  if (!all_compared || compared(anti, *restricted) != all_compared) {
+    return std::nullopt;
+  }
+  const auto& check = restricted_probe->predicates.front();
+  const auto& later = check.column;
+  const auto& earlier = check.other;
+  const auto reads_date = [&](const plan::BoundColumn& column) {
+    return column.type == LogicalType::kDate && column.index >= 0 &&
+           std::cmp_less(column.index, restricted->ids.size()) &&
+           restricted->ids[Narrow<std::size_t>(column.index)] == column.id;
+  };
+  if (check.kind != Predicate::Kind::kCompareColumns || check.op != CompareOp::kGt ||
+      !later.has_value() || !earlier.has_value() || !reads_date(*later) || !reads_date(*earlier)) {
+    return std::nullopt;
+  }
+
+  // Removing the Filter preserves the probe's positions. Removing the semi join leaves the
+  // same build columns, so the anti join's keys, residual and pruning metadata apply as-is.
+  auto fused = anti;
+  fused.kind = JoinKind::kSemi;
+  fused.left = semi->left;
+  fused.right = restricted_probe->input;
+  return FusedSemiAnti{.join = std::move(fused), .probe_dates = {later->index, earlier->index}};
+}
+
 // A join that emits its build rows (EmitsBuildRows; ADR 0026's C2b) as the sink of its own probe
 // pipeline, whose top `node` is the join itself: its parts' probes mark, and it emits the build
 // rows the marks select. The one sink whose own build is among the pipeline's builds -- the
 // operator that prepares them must prepare it before this one opens, which WithBuilds arranges.
 OperatorResult BuildRightJoin(const plan::JoinNode& join, const plan::LogicalNodePtr& node,
-                              const plan::ScanNode& scan, ProfileNode* slot) {
+                              const plan::ScanNode& scan, ProfileNode* slot,
+                              std::optional<std::pair<int, int>> reject_fields = {}) {
   if (slot != nullptr) {
-    slot->set_name("RightJoin");
+    slot->set_name(reject_fields ? "FusedSemiAntiJoin" : "RightJoin");
     slot->set_detail(plan::ExplainNode(plan::LogicalNode(join)));
   }
   ARROW_ASSIGN_OR_RAISE(Parts parts, PartsOf(node, scan, slot));
@@ -822,6 +928,9 @@ OperatorResult BuildRightJoin(const plan::JoinNode& join, const plan::LogicalNod
       parts.builds == nullptr ? nullptr : parts.builds->Find(&join);
   if (build == nullptr) {
     return arrow::Status::Invalid("a join that emits its build rows without its build");
+  }
+  if (reject_fields) {
+    build->SetRejectFields(*reject_fields);
   }
   ARROW_ASSIGN_OR_RAISE(auto sample, parts.pipeline(0));  // for the output schema; never opened
   return WithBuilds(
@@ -1277,13 +1386,13 @@ bool CanFilterRows(const plan::ScanNode& scan, const ProbeKey& key,
     return __builtin_sub_overflow(*stats->max, *stats->min, &distance) ||
            distance >= (Int128{span} * kFilterKeySpanShare) - 1;
   }
-  // **Not for a direct-layout build, whatever it would reject.** A direct probe is two loads of
-  // `offsets_` and no hash at all, about half a nanosecond a row, where the filter costs about five
-  // -- so it cannot pay there even when it rejects almost everything, and it is the one shape where
-  // it can lose badly. Measured (ADR 0029's D1): refusing it is 0.999x over the 22 **while removing
-  // filters that reject 137,992,368 and 58,293,472 probe rows**, which is the mechanism confirmed
-  // by removal rather than by addition; and a dense-key build of 5,000,000 keys under a
-  // 200,000,000-row probe it covers entirely goes 0.691x, the filter having cost 45% for nothing.
+  // **Do not add a Bloom filter to an innermost direct-layout build.** A direct probe is two
+  // loads of `offsets_` and no hash. Hashing every probe key in the scan can cost more than the
+  // work it prevents, even when it rejects almost everything. Measured (ADR 0029's D1): refusing it
+  // is 0.999x over the 22 **while removing filters that reject 137,992,368 and 58,293,472 probe
+  // rows**, which is the mechanism confirmed by removal rather than by addition; and a dense-key
+  // build of 5,000,000 keys under a 200,000,000-row probe it covers entirely goes 0.691x, the
+  // filter having cost 45% for nothing.
   //
   // **This gates the probe-side arm of D1, and deliberately not the other two paths.** D2 keeps the
   // interval it prunes parts with, because the build still publishes its filter and `KeyScanOf`
@@ -1319,7 +1428,20 @@ bool CanFilterRows(const plan::ScanNode& scan, const ProbeKey& key,
   // It has already priced the bounded lookup against the fact scan.
   if (direct && !key.shared_group_prefilter) {
     if (!key.joins_below) {
-      return false;
+      // The exact bitmap uses a bounded offset lookup. Require payload columns to save copying
+      // and use only cases where early rejection cannot hide checks in the probe pipeline.
+      const auto& filter = key.build->key_filter();
+      if (filter == nullptr || !filter->has_exact_bitmap() || scan.fields.size() <= 1 ||
+          key.crosses_probe_error_check) {
+        return false;
+      }
+      const int field = scan.fields[Narrow<std::size_t>(key.column)];
+      const auto& schema = scan.table->schema();
+      if (field < 0 || field >= schema->num_fields()) {
+        return false;
+      }
+      const auto type = schema->field(field)->type()->id();
+      return type == arrow::Type::INT32 || type == arrow::Type::INT64;
     }
     const int64_t span = table->key_span();
     if (span <= 0 || table->num_rows() > span / kFilterKeySpanShare) {
@@ -2655,6 +2777,12 @@ OperatorResult Build(const plan::LogicalNodePtr& node, std::optional<int64_t> pa
     return arrow::Status::Invalid("logical plan node without its input");
   }
   if (!part.has_value() && IsRightJoin(*node)) {
+    if (auto fused = FuseSemiAnti(std::get<plan::JoinNode>(*node))) {
+      const auto merged = std::make_shared<const plan::LogicalNode>(std::move(fused->join));
+      const auto& join = std::get<plan::JoinNode>(*merged);
+      const auto& scan = std::get<plan::ScanNode>(*join.right);
+      return Profiled(BuildRightJoin(join, merged, scan, slot, fused->probe_dates), merged, slot);
+    }
     // It emits the build's rows, so it has to see every part's marks before it emits one: it is
     // the sink of its own probe pipeline.
     if (const plan::ScanNode* scan = PipelineScan(node, /*through_right_join=*/true)) {

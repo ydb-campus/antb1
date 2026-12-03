@@ -208,6 +208,28 @@ TEST(KeyFilterTest, NeverRulesOutARangeHoldingAKey) {
   EXPECT_FALSE((*filter)->MayHoldAKeyIn(keys.back() + 1, keys.back() + 100));
 }
 
+TEST(KeyFilterTest, ExactBitmapKeepsSignedKeysAndRejectsGaps) {
+  auto filter = KeyFilter::Make(4, nullptr);
+  ASSERT_TRUE(filter.ok()) << filter.status();
+  ASSERT_NE(*filter, nullptr);
+  (*filter)->PublishKeys({-64, -64, 0, 65}, -64, 65);
+  ASSERT_TRUE((*filter)->has_exact_bitmap());
+  for (int64_t key = -65; key <= 130; ++key) {
+    EXPECT_EQ((*filter)->ContainsExact(key), (key == -64 || key == 0 || key == 65)) << key;
+  }
+}
+
+TEST(KeyFilterTest, BitmapBudgetRefusalKeepsExactPartPruning) {
+  MemoryBudget budget(256);
+  auto filter = KeyFilter::Make(4, &budget);
+  ASSERT_TRUE(filter.ok()) << filter.status();
+  ASSERT_NE(*filter, nullptr);
+  (*filter)->PublishKeys({-4096, -1, 0, 4096}, -4096, 4096);
+  EXPECT_FALSE((*filter)->has_exact_bitmap());
+  EXPECT_TRUE((*filter)->has_exact_keys());
+  EXPECT_FALSE((*filter)->MayHoldAKeyIn(1, 4095));
+}
+
 // Above kMaxPublishedKeys the values are not collected, so only the interval is published. It rules
 // out less -- a gap inside it is invisible -- and must still never rule out a range holding a key.
 TEST(KeyFilterTest, FallsBackToTheIntervalWithoutTheValues) {

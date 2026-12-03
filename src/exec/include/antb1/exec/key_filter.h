@@ -151,6 +151,13 @@ class KeyFilter {
   // Whether any part can be ruled out at all: whether PublishKeys was called with anything.
   [[nodiscard]] bool prunes_parts() const { return key_range_.has_value(); }
   [[nodiscard]] bool has_exact_keys() const { return !key_values_.empty(); }
+  // A bounded integer span with every key published and enough room for an exact row filter.
+  [[nodiscard]] bool has_exact_bitmap() const { return !exact_bits_.empty(); }
+  [[nodiscard]] bool ContainsExact(int64_t key) const {
+    const auto index = static_cast<std::uint64_t>(key) - exact_base_;
+    return index / 64 < exact_bits_.size() &&
+           (exact_bits_[index / 64] & (std::uint64_t{1} << (index % 64))) != 0;
+  }
 
   // The keys it was sized for, and its bytes.
   [[nodiscard]] int64_t keys() const { return keys_; }
@@ -205,6 +212,8 @@ class KeyFilter {
   // The published key values, sorted; empty when there were too many to publish or no room for
   // them, and then the interval is all a part is tested against.
   std::vector<Int128> key_values_;
+  std::vector<std::uint64_t> exact_bits_;
+  std::uint64_t exact_base_ = 0;
   std::optional<std::pair<int64_t, int64_t>> dense_range_;
 };
 

@@ -283,6 +283,9 @@ arrow::Status JoinBuild::PrepareMarks(ExecContext& ctx) {
     return arrow::Status::Invalid("marks for a join build that is not prepared");
   }
   ARROW_ASSIGN_OR_RAISE(marks_, JoinMarks::Make(table_->num_rows(), ctx.budget));
+  if (reject_fields_) {
+    ARROW_ASSIGN_OR_RAISE(rejected_, JoinMarks::Make(table_->num_rows(), ctx.budget));
+  }
   return arrow::Status::OK();
 }
 
@@ -291,6 +294,7 @@ void JoinBuild::Release() {
   columns_.reset();
   values_.reset();
   marks_.reset();
+  rejected_.reset();
   key_filter_.reset();
   period_routes_.reset();
   needs_pruning_retry_ = false;
@@ -597,6 +601,7 @@ arrow::Result<std::optional<Batch>> BuildRowEmitter::Next(JoinBuild& build, int6
   const std::shared_ptr<const JoinTable>& table = build.table();
   const std::shared_ptr<const JoinColumns>& build_columns = build.columns();
   const JoinMarks* marks = build.marks();
+  const JoinMarks* rejected = build.rejected();
   if (table == nullptr || build_columns == nullptr || marks == nullptr) {
     return arrow::Status::Invalid("a join that emits its build rows lost its build");
   }
@@ -605,7 +610,7 @@ arrow::Result<std::optional<Batch>> BuildRowEmitter::Next(JoinBuild& build, int6
   while (position_ < num_rows && std::cmp_less(rows_.size(), batch_size)) {
     const auto at = static_cast<std::uint32_t>(position_);
     ++position_;
-    if (marks->marked(at) != unmatched_) {
+    if (marks->marked(at) != unmatched_ && (rejected == nullptr || !rejected->marked(at))) {
       rows_.push_back(table->rows()[at]);
     }
   }
@@ -758,8 +763,8 @@ arrow::Status PartRightJoinOperator::Open(ExecContext& ctx) {
 
 arrow::Status PartRightJoinOperator::StartGather() {
   // Keep tiny inputs, tight budgets, and joins with an unmatched tail on the original path.
-  if (build_->kind() != plan::JoinKind::kSemi || context_.executor == nullptr ||
-      build_->table()->num_rows() <= context_.batch_size ||
+  if (build_->kind() != plan::JoinKind::kSemi || build_->rejected() != nullptr ||
+      context_.executor == nullptr || build_->table()->num_rows() <= context_.batch_size ||
       (context_.budget != nullptr && context_.budget->under_pressure())) {
     return arrow::Status::OK();
   }
@@ -1942,6 +1947,17 @@ arrow::Result<std::optional<Batch>> HashJoinOperator::MarkMatches() {
       }
     }
   } else {
+    JoinMarks* rejected = build_->rejected();
+    const arrow::Date32Array* later = nullptr;
+    const arrow::Date32Array* earlier = nullptr;
+    if (const auto& reject_fields = build_->reject_fields(); reject_fields.has_value()) {
+      const auto [later_field, earlier_field] = *reject_fields;
+      later = dynamic_cast<const arrow::Date32Array*>(batch_.data->column(later_field).get());
+      earlier = dynamic_cast<const arrow::Date32Array*>(batch_.data->column(earlier_field).get());
+      if (later == nullptr || earlier == nullptr) {
+        return arrow::Status::Invalid("fused join requires DATE probe columns");
+      }
+    }
     // The pairs that pass every residual are the matches, the same ones a left-sided semi join
     // would have counted: walk them as EvaluatePairs does, and mark each passing pair's build row.
     while (true) {
@@ -1952,13 +1968,20 @@ arrow::Result<std::optional<Batch>> HashJoinOperator::MarkMatches() {
       ARROW_ASSIGN_OR_RAISE(const int64_t passing, PassingSlots(count));
       for (int64_t i = 0; i < passing; ++i) {
         const std::uint32_t slot = pair_slots_[static_cast<std::size_t>(i)];
+        const std::uint32_t probe_row = probe_rows_[slot];
+        const bool reject = rejected != nullptr && later->IsValid(probe_row) &&
+                            earlier->IsValid(probe_row) &&
+                            later->Value(probe_row) > earlier->Value(probe_row);
+        // A rejecting match already proves existence. The rejection bit alone is sufficient,
+        // and both bitmaps use idempotent ORs if a probe part has to be retried.
+        JoinMarks* marks = reject ? rejected : marks_;
         if (candidates_alike_) {  // the row's one pair passed, so every candidate of it does
-          const JoinMatches& m = matches_[static_cast<std::size_t>(probe_rows_[slot])];
+          const JoinMatches& m = matches_[static_cast<std::size_t>(probe_row)];
           for (std::uint32_t at = m.begin; at < m.end; ++at) {
-            marks_->Mark(at);
+            marks->Mark(at);
           }
         } else {
-          marks_->Mark(build_positions_[slot]);
+          marks->Mark(build_positions_[slot]);
         }
       }
     }

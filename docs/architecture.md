@@ -481,6 +481,13 @@ emits the passing ones and, after a row's last candidate, the row padded when no
 or anti join whose residuals read no build column but its keys: a row's candidates would all give them the same values,
 so the row meets its first candidate only (ADR 0022's E2c).
 
+When adjacent semi and anti joins build on the same candidates and test the same key and integer
+inequality, the physical planner can share the build and probe scan. This applies when the anti
+probe adds only a DATE column comparison to the same table scan. The shared probe marks candidates
+that match and candidates that are rejected in separate bitmaps, then emits the marked rows with
+no rejection. A published sparse set of integer build keys can also use an exact bitmap to filter
+a scan before copying its payload columns.
+
 The physical planner plans every join so. It walks a part pipeline with one helper (`PipelineInput`: through `Filter`,
 `Compute`, `Project` and a join's probe input) to find its scan, the predicates its statistics and its scan use (only a
 `Filter` right on the scan: one above a join reads the join's columns) and its joins; each join's build is made then,
