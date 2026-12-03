@@ -1140,6 +1140,19 @@ TEST(UnnestingTest, AverageDomainKeepsTheGroupingKeyThroughAnOuterFilter) {
   EXPECT_TRUE(plan.text.contains("residual=[IS NOT DISTINCT FROM]")) << plan.text;
 }
 
+TEST(UnnestingTest, BindingOnlyExistenceCountsIndependentRowsOnce) {
+  constexpr std::string_view kSql =
+      "SELECT t.i16 FROM t GROUP BY t.i16 HAVING (SELECT {} FROM u "
+      "WHERE EXISTS (SELECT 1 FROM ok WHERE ok.i16 < SUM(t.i32))) > 0";
+  const auto count_all = UnnestedOf(std::format(kSql, "COUNT(*)"));
+  EXPECT_TRUE(count_all.text.contains("Aggregate COUNT(*)\n")) << count_all.text;
+  EXPECT_TRUE(count_all.text.contains("MAX(\"count_star()\")\n")) << count_all.text;
+
+  const auto count_non_null = UnnestedOf(std::format(kSql, "COUNT(u.i16)"));
+  EXPECT_FALSE(count_non_null.text.contains("Aggregate COUNT(*)\n")) << count_non_null.text;
+  EXPECT_TRUE(count_non_null.text.contains("COUNT(i16)\n")) << count_non_null.text;
+}
+
 TEST(UnnestingTest, NestedGroupedScalarsSkipTheBuildForAKnownEmptyProbe) {
   Catalog catalog = MakeCatalog();
   ASSERT_TRUE(

@@ -9352,8 +9352,8 @@ TEST(BinderTest, FloatingDomainRequiresAnExactIntegerAverage) {
            "SELECT (SELECT COUNT(*) FROM u WHERE u.i16 < AVG(t.i16)) FROM t GROUP BY t.d",
            "SELECT (SELECT COUNT(*) FROM u WHERE u.i64 < AVG(t.i16)) FROM t GROUP BY t.i16",
            "SELECT (SELECT COUNT(*) FROM u WHERE u.i16 = AVG(t.i16)) FROM t GROUP BY t.i16",
-           "SELECT (SELECT COUNT(*) + AVG(t.i32) FROM u WHERE u.i16 < AVG(t.i32)) "
-           "FROM t GROUP BY t.i16",
+           R"(SELECT (SELECT COUNT(*) + AVG(t.i32) FROM u WHERE u.i16 < AVG(t.i32))
+              FROM t GROUP BY t.i16)",
        }) {
     SCOPED_TRACE(sql);
     const auto plan = BindSql(sql, catalog);

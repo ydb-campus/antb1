@@ -1889,6 +1889,15 @@ SMALLINT
 5
 6
 
+# This spelling also needs BOOLEAN literals in CASE results.
+pending SQ13
+query I nosort
+SELECT ct_id FROM cities GROUP BY ct_id HAVING CASE WHEN (SELECT COUNT(*) FROM zones WHERE zn_id < SUM(cities.ct_id)) > 3 THEN true ELSE false END ORDER BY ct_id
+----
+SMALLINT
+5
+6
+
 query I nosort
 SELECT ct_id FROM cities GROUP BY ct_id HAVING ct_id IN (1, (SELECT COUNT(*) FROM zones WHERE zn_id < SUM(cities.ct_id))) ORDER BY ct_id
 ----
@@ -1957,6 +1966,16 @@ SMALLINT
 # The HAVING sits in a UNION ALL arm, a derived table or a CTE; the subquery's body is a UNION ALL.
 query I rowsort
 SELECT ct_id FROM cities GROUP BY ct_id HAVING (SELECT COUNT(*) FROM zones WHERE zn_id < SUM(cities.ct_id)) > 3 UNION ALL SELECT CAST(COUNT(*) AS INTEGER) FROM empty
+----
+INTEGER
+0
+5
+6
+
+# This spelling also needs SELECT without FROM in a UNION ALL arm.
+pending SQ13
+query I rowsort
+SELECT ct_id FROM cities GROUP BY ct_id HAVING (SELECT COUNT(*) FROM zones WHERE zn_id < SUM(cities.ct_id)) > 3 UNION ALL SELECT 0
 ----
 INTEGER
 0
