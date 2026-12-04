@@ -11973,7 +11973,8 @@ TEST(WindowBinding, InvalidCoreAndDeferredOwners) {
   for (const auto& [text, owner] : std::vector<std::pair<std::string, std::string>>{
            {"SELECT SUM(i16) OVER (ORDER BY i32) FROM t", "W6"},
            {"SELECT RANK() OVER w FROM t WINDOW w AS ()", "W7"},
-           {"SELECT ROW_NUMBER() OVER () FROM t", "W5"},
+           {"SELECT DENSE_RANK() OVER () FROM t", "W5"},
+           {"SELECT ROW_NUMBER() OVER (ROWS UNBOUNDED PRECEDING) FROM t", "W8a"},
            {"SELECT SUM(i16) OVER (ROWS 1 PRECEDING) FROM t", "W8a"},
            {"SELECT SUM(i16) OVER (RANGE 1 PRECEDING) FROM t", "W8b"},
            {"SELECT SUM(i16) OVER (GROUPS CURRENT ROW) FROM t", "W8c"},
@@ -12003,7 +12004,8 @@ TEST(WindowBinding, InvalidCoreAndDeferredOwners) {
     EXPECT_NE(result.status().message().find(owner), std::string::npos) << result.status();
   }
   for (const char* text :
-       {"SELECT RANK(i16) OVER () FROM t", "SELECT SUM(*) OVER () FROM t",
+       {"SELECT RANK(i16) OVER () FROM t", "SELECT ROW_NUMBER(i16) OVER () FROM t",
+        "SELECT ROW_NUMBER(*) OVER () FROM t", "SELECT SUM(*) OVER () FROM t",
         "SELECT SUM(s) OVER () FROM t", "SELECT SUM(nope) OVER () FROM t",
         "SELECT SUM(RANK() OVER ()) OVER () FROM t",
         "SELECT i16 AS x, RANK() OVER (ORDER BY x) FROM t",

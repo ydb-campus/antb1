@@ -67,6 +67,13 @@ plan::WindowCall Rank(LogicalType type = LogicalType::kBigInt, bool descending =
           .name = "rank"};
 }
 
+plan::WindowCall RowNumber() {
+  auto call = Rank();
+  call.kind = plan::WindowCall::Kind::kRowNumber;
+  call.name = "row_number";
+  return call;
+}
+
 TEST_F(WindowTest, RowsPrefixesShareRankLayoutsAndKeepInputIdentity) {
   const auto schema =
       arrow::schema({arrow::field("k", arrow::int64()), arrow::field("v", arrow::int64())});
@@ -84,7 +91,7 @@ TEST_F(WindowTest, RowsPrefixesShareRankLayoutsAndKeepInputIdentity) {
   auto descending = count;
   descending.order_by = Rank(LogicalType::kBigInt, true, true).order_by;
   WindowOperator op(std::move(source),
-                    {count, Rank(), descending, count,
+                    {count, Rank(), descending, count, RowNumber(),
                      Call(AggKind::kCountStar, LogicalType::kBigInt, LogicalType::kBigInt)});
   MemoryBudget budget(1024 * 1024);
   ExecContext ctx{.pool = &budget, .batch_size = 1, .budget = &budget};
@@ -99,7 +106,8 @@ TEST_F(WindowTest, RowsPrefixesShareRankLayoutsAndKeepInputIdentity) {
       EXPECT_EQ(testing::Int64Column(**result, 4),
                 (std::vector<std::optional<int64_t>>{1, 3, 2, 1, 1, 2}));
       EXPECT_EQ(testing::Int64Column(**result, 5), testing::Int64Column(**result, 2));
-      EXPECT_EQ(testing::Int64Column(**result, 6),
+      EXPECT_EQ(testing::Int64Column(**result, 6), testing::Int64Column(**result, 2));
+      EXPECT_EQ(testing::Int64Column(**result, 7),
                 (std::vector<std::optional<int64_t>>{3, 3, 3, 1, 2, 2}));
     }
     EXPECT_EQ(observed->opens(), run);
@@ -220,16 +228,20 @@ TEST_F(WindowTest, RowsPrefixesCarryStateAcrossChunksAndResetPartitions) {
   auto source = std::make_unique<ScriptedSource>(
       schema, std::vector<Batch>{{.data = batch->Slice(0, 65535), .selection = {}},
                                  {.data = batch->Slice(65535), .selection = {}}});
-  WindowOperator op(std::move(source),
-                    {Prefix(AggKind::kCountStar, LogicalType::kBigInt, LogicalType::kBigInt),
-                     Prefix(AggKind::kCount, LogicalType::kBigInt, LogicalType::kBigInt),
-                     Prefix(AggKind::kMin, LogicalType::kBigInt, LogicalType::kBigInt),
-                     Prefix(AggKind::kMax, LogicalType::kBigInt, LogicalType::kBigInt)});
+  auto row_number = RowNumber();
+  row_number.order_by.clear();
+  WindowOperator op(
+      std::move(source),
+      {Prefix(AggKind::kCountStar, LogicalType::kBigInt, LogicalType::kBigInt),
+       Prefix(AggKind::kCount, LogicalType::kBigInt, LogicalType::kBigInt),
+       Prefix(AggKind::kMin, LogicalType::kBigInt, LogicalType::kBigInt),
+       Prefix(AggKind::kMax, LogicalType::kBigInt, LogicalType::kBigInt), row_number});
   ExecContext ctx;
   ctx.batch_size = 65536;
   const auto result = Drain(op, ctx);
   ASSERT_TRUE(result.ok()) << result.status();
   const auto counts = testing::Int64Column(**result, 2);
+  EXPECT_EQ(testing::Int64Column(**result, 6), counts);
   ASSERT_EQ(counts.size(), static_cast<std::size_t>(kRows));
   for (std::size_t i = 0; i < counts.size(); ++i) {
     EXPECT_EQ(counts[i], static_cast<int64_t>(i < 65537 ? i + 1 : i - 65536));

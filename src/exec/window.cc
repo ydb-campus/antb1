@@ -74,6 +74,11 @@ bool SamePartition(const plan::WindowCall& a, const plan::WindowCall& b) {
                             });
 }
 
+bool UsesRowsPrefix(const plan::WindowCall& call) {
+  return call.kind == plan::WindowCall::Kind::kRowNumber ||
+         call.frame == plan::WindowCall::Frame::kRowsPrefix;
+}
+
 bool SameSpecification(const plan::WindowCall& a, const plan::WindowCall& b) {
   const auto whole = [](const plan::WindowCall& call) {
     return call.frame == plan::WindowCall::Frame::kWholePartition;
@@ -100,6 +105,7 @@ struct Specification {
   int64_t packed_rows = 0;
   std::size_t rank_splits = 0;
   bool local_rank_order = false;
+  bool input_row_numbers = false;
   std::vector<Results> results;
   std::vector<arrow::ArrayVector> direct;
   PoolVector<std::size_t> direct_first;
@@ -158,7 +164,7 @@ arrow::Result<std::vector<DirectColumn>> MakeDirectColumns(
   for (auto index : spec.calls) {
     const auto& call = calls[index];
     const auto type = plan::ToArrow(call.type);
-    if (call.frame != plan::WindowCall::Frame::kRowsPrefix || type->byte_width() <= 0) {
+    if (!UsesRowsPrefix(call) || type->byte_width() <= 0) {
       return std::vector<DirectColumn>{};
     }
     auto& column = result.emplace_back(call, ctx.pool);
@@ -522,19 +528,29 @@ arrow::Status PrepareOrdered(Specification& spec, const std::vector<plan::Window
                              const WindowBuckets& buckets, Specification* average = nullptr) {
   const bool rank = std::ranges::any_of(
       spec.calls, [&](std::size_t i) { return calls[i].kind == plan::WindowCall::Kind::kRank; });
-  const bool prefix = std::ranges::any_of(spec.calls, [&](std::size_t i) {
-    return calls[i].frame == plan::WindowCall::Frame::kRowsPrefix;
-  });
+  const bool prefix =
+      std::ranges::any_of(spec.calls, [&](std::size_t i) { return UsesRowsPrefix(calls[i]); });
   const auto& first = calls[spec.calls.front()];
-  if (!prefix && first.order_by.empty()) {
-    // Unordered RANK needs neither partitions nor a permutation.
-    arrow::Int64Builder builder(ctx.pool);
-    ARROW_RETURN_NOT_OK(builder.Reserve(Narrow<int64_t>(rows)));
-    for (std::size_t i = 0; i < rows; ++i) {
-      builder.UnsafeAppend(1);
+  if (first.order_by.empty()) {
+    spec.input_row_numbers = prefix && first.partition_by.empty() &&
+                             std::ranges::none_of(spec.calls, [&](std::size_t i) {
+                               return calls[i].kind == plan::WindowCall::Kind::kAggregate;
+                             });
+    if (!prefix || spec.input_row_numbers) {
+      // These calls can use input positions directly, with no permutation.
+      if (!std::in_range<int64_t>(rows)) {
+        return arrow::Status::CapacityError("window row count overflow");
+      }
+      if (rank) {
+        arrow::Int64Builder builder(ctx.pool);
+        ARROW_RETURN_NOT_OK(builder.Reserve(Narrow<int64_t>(rows)));
+        for (std::size_t i = 0; i < rows; ++i) {
+          builder.UnsafeAppend(1);
+        }
+        ARROW_ASSIGN_OR_RAISE(spec.ranks, builder.Finish());
+      }
+      return arrow::Status::OK();
     }
-    ARROW_ASSIGN_OR_RAISE(spec.ranks, builder.Finish());
-    return arrow::Status::OK();
   }
   // Raw DOUBLE hashes distinguish signed zeros and NaN payloads that the comparator treats
   // as peers. Other first keys route an entire SQL partition to the same worker.
@@ -776,13 +792,13 @@ arrow::Status WindowOperator::Open(ExecContext& ctx) {
       return arrow::Status::OK();
     };
     for (const auto& call : calls_) {
-      if (call.kind == plan::WindowCall::Kind::kRank) {
+      if (call.kind != plan::WindowCall::Kind::kAggregate) {
         if (call.frame || !call.frame_omitted) {
           return plan::UnsupportedError("W8: explicit ranking frames are not supported",
                                         call.over_span);
         }
         if (!call.arguments.empty() || call.type != plan::LogicalType::kBigInt) {
-          return arrow::Status::Invalid("window: invalid bound RANK call");
+          return arrow::Status::Invalid("window: invalid bound ranking call");
         }
       } else {
         const bool whole = call.frame == plan::WindowCall::Frame::kWholePartition &&
@@ -1091,6 +1107,22 @@ arrow::Result<Batch> WindowOperator::NextBatch() {
           }
         }
         continue;
+      }
+      if (spec.input_row_numbers) {
+        arrow::Int64Builder builder(s.ctx.pool);
+        ARROW_RETURN_NOT_OK(builder.Reserve(Narrow<int64_t>(count)));
+        for (std::size_t i = 0; i < count; ++i) {
+          builder.UnsafeAppend(Narrow<int64_t>(s.offset + i + 1));
+        }
+        ARROW_ASSIGN_OR_RAISE(const auto numbers, builder.Finish());
+        for (const auto call : spec.calls) {
+          if (calls_[call].kind == plan::WindowCall::Kind::kRowNumber) {
+            columns[width + call] = numbers;
+          }
+        }
+        if (!spec.ranks) {
+          continue;
+        }
       }
       if (spec.ranks) {
         // Each output owns a disjoint view of the values buffer. Keeping the slice in the

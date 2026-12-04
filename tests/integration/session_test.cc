@@ -525,6 +525,17 @@ TEST(Session, PaddedExistenceUsesOneIndependentWitnessWithinTheMemoryBudget) {
   EXPECT_EQ(*count, 7488);
 }
 
+TEST(Session, UnorderedRowNumberFitsWithoutASortLayout) {
+  auto session =
+      engine::Session::Make({.threads = 1, .memory_limit = int64_t{128} * 1024}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  const auto result = session->Execute("SELECT ROW_NUMBER() OVER () FROM fleet LIMIT 1");
+  ASSERT_TRUE(result.ok()) << result.status();
+  ASSERT_EQ(result->table->num_rows(), 1);
+  const auto& values = result->table->column(0)->chunk(0);
+  EXPECT_EQ(static_cast<const arrow::Int64Array&>(*values).Value(0), 1);
+}
+
 TEST(Session, MixedGroupingExistenceAvoidsUnneededBindingProducts) {
   auto session =
       engine::Session::Make({.threads = 1, .memory_limit = int64_t{4} * 1024 * 1024}).ValueOrDie();

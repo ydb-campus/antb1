@@ -2425,7 +2425,7 @@ struct Builder {
   }
   OperatorResult operator()(const plan::WindowNode& node) const {
     for (const auto& call : node.calls) {
-      if (call.kind == plan::WindowCall::Kind::kRank) {
+      if (call.kind != plan::WindowCall::Kind::kAggregate) {
         if (call.frame || !call.frame_omitted) {
           return plan::UnsupportedError("W8: explicit ranking frames are not supported",
                                         call.over_span);

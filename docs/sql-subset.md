@@ -272,7 +272,8 @@ such as `OVER (rows)`.
 | W2 | Existing aggregate calls with inline partition expressions and no ordering or frame | Whole-partition WindowNode | Supported |
 | W3 | RANK with inline partition/order expressions and omitted frame | BIGINT WindowNode result | Supported |
 | W4 | Aggregate with explicit ROWS UNBOUNDED PRECEDING, or BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW | ROWS-prefix WindowNode | Supported |
-| W5–W7 | Ranking functions, implicit ordered RANGE, named references/definitions and inheritance | Unsupported with owner | W5–W7 |
+| W5 (ROW_NUMBER) | ROW_NUMBER with inline partition and order expressions and omitted frame | BIGINT WindowNode result | Supported |
+| W5–W7 | Other ranking functions, implicit ordered RANGE, named references/definitions and inheritance | Unsupported with owner | W5–W7 |
 | W8a–d | ROWS/RANGE/GROUPS bounds, shorthand/BETWEEN, exclusions | Unsupported with owner | W8a–d |
 | W9a–d | Navigation/value calls, RESPECT/IGNORE NULLS, NTH_VALUE FROM FIRST/LAST | Unsupported with owner | W9a–d |
 | W10a–b | Explicit ALL/DISTINCT and FILTER (WHERE condition) | Unsupported with owner | W10a–b |
@@ -281,6 +282,11 @@ Window calls retain their function spelling, quoted names, modifiers, named vers
 ordering modifiers, frame bounds and source spans. Omitted frames remain omitted. An ordered aggregate with
 an omitted frame belongs to W6 and never becomes a ROWS prefix. Window keys bind as expressions, without final
 ORDER BY alias or ordinal interpretation. Named-window resolution and inheritance remain W7.
+
+`ROW_NUMBER()` assigns consecutive BIGINT values starting at one in each partition. Rows with equal
+ordering keys receive distinct numbers. Use a unique tie-breaker in the window ORDER BY to determine
+which peer gets each number. With no PARTITION BY there is one partition, and with no ORDER BY the
+numbers within each partition follow the order in which the window reads its input.
 
 The internal stages are input/grouping/HAVING, window inputs, WindowNode, post-window subqueries and consuming
 expressions, then projection/DISTINCT/final ordering/limit. Existing aggregate types and argument rules apply;

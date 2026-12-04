@@ -217,6 +217,7 @@ enum class Feature : std::uint8_t {
   kMiddleEqualityExists,  // SQ10: nested EXISTS reads a key equated by an EXISTS or IN block
   kWindowWholePartition,  // W2: whole-partition aggregates over raw rows or grouped output
   kWindowRank,            // W3: RANK over raw rows or grouped output
+  kWindowRowNumber,       // W5: ROW_NUMBER over a whole or partitioned input
   kWindowRowsPrefix,      // W4: running ROWS aggregates over raw rows or grouped output
   kWindowRanking,         // W5: parsed, execution and independent generator pending
   kWindowRangePrefix,     // W6: parsed, execution and independent generator pending
@@ -534,6 +535,8 @@ constexpr std::string_view FeatureName(Feature feature) {
       return "window_whole_partition";
     case Feature::kWindowRank:
       return "window_rank";
+    case Feature::kWindowRowNumber:
+      return "window_row_number";
     case Feature::kWindowRowsPrefix:
       return "window_rows_prefix";
     case Feature::kWindowRanking:
@@ -683,6 +686,7 @@ inline constexpr FeatureSet kGeneratorPending = {
 inline constexpr FeatureSet kSupportedFeatures = {
     Feature::kWindowWholePartition,
     Feature::kWindowRank,
+    Feature::kWindowRowNumber,
     Feature::kWindowRowsPrefix,
     Feature::kCountStar,
     Feature::kCountColumn,
