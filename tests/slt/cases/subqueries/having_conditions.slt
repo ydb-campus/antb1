@@ -2702,3 +2702,34 @@ SMALLINT	BIGINT
 4	6
 5	6
 6	6
+
+# The rolled-up key also uses the COALESCE fallback when forming the probe.
+query II rowsort
+SELECT c.ct_id, GROUPING(c.ct_id) FROM cities c GROUP BY ROLLUP(c.ct_id)
+HAVING COALESCE(c.ct_id, 3) * 2 NOT IN (
+  SELECT z.zn_city FROM zones z WHERE z.zn_id <= SUM(c.ct_id)
+)
+----
+SMALLINT	BIGINT
+1	0
+2	0
+3	0
+4	0
+5	0
+6	0
+NULL	1
+
+# A grouped select expression can still use exact source bounds.
+query II nosort
+SELECT c.ct_id,
+       CASE WHEN c.ct_id - 1 IN (SELECT z.zn_city FROM zones z WHERE z.zn_id <= SUM(c.ct_id))
+            THEN 1 ELSE 0 END
+FROM cities c GROUP BY c.ct_id ORDER BY c.ct_id
+----
+SMALLINT	INTEGER
+1	0
+2	1
+3	1
+4	1
+5	1
+6	1

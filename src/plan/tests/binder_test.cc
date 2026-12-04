@@ -1548,6 +1548,13 @@ TEST(BinderTest, GroupedHavingMembershipProbeChecksOverflowAndIncompleteStats) {
       {.arithmetic = "b.i16 - 1", .min = 0, .max = 1, .incomplete = true},
       {.arithmetic = "b.i16 - 1", .min = kMin, .max = 0, .where = "WHERE b.i16 > -32768 "},
       {.arithmetic = "b.i16 - 1", .min = kMin, .max = 0, .having = "b.i16 > -32768 AND "},
+      {.arithmetic = "CASE WHEN b.i16 + 1 > 0 THEN b.i16 ELSE 0 END", .min = 0, .max = kMax},
+      {.arithmetic = "COALESCE(CASE WHEN b.i16 > 0 THEN b.i16 ELSE 0 END, b.u16) + 1",
+       .min = 0,
+       .max = 1},
+      {.arithmetic = "COALESCE(b.i16, CASE WHEN b.u16 > 0 THEN 1 ELSE 0 END) + 1",
+       .min = 0,
+       .max = 1},
   });
   for (const auto& test : kCases) {
     const auto sql = std::format(
@@ -1574,6 +1581,20 @@ TEST(BinderTest, GroupedHavingMembershipProbeChecksOverflowAndIncompleteStats) {
       EXPECT_TRUE(bound.status().message().contains("potentially failing probe"));
     }
   }
+}
+
+TEST(BinderTest, GroupedHavingMembershipProbeDoesNotUseTheSourceRangeForAComputedKey) {
+  constexpr std::string_view kSql =
+      "SELECT b.k FROM (SELECT i16 % 2 AS k FROM bounded) b GROUP BY b.k "
+      "HAVING b.k + 1 NOT IN (SELECT u.i16 FROM u WHERE u.i16 <= b.k)";
+  Catalog catalog = MakeCatalog();
+  auto table = std::make_shared<FakeTable>(testing::AllTypesSchema(), 2);
+  table->WithStats(0, 0, {.min = 0, .max = 1, .rows = 2});
+  ASSERT_TRUE(catalog.Register("bounded", std::move(table)).ok());
+  const auto bound = BindSql(kSql, catalog);
+  ASSERT_FALSE(bound.ok());
+  EXPECT_EQ(SpanText(kSql, bound.status()), "NOT IN");
+  EXPECT_TRUE(bound.status().message().contains("potentially failing probe"));
 }
 
 TEST(BinderTest, GroupedHavingMembershipProbesShareBoundsAndKeepTheFirstFailureSpan) {
