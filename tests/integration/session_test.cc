@@ -567,6 +567,18 @@ TEST(Session, LimitedRowNumberWindowsReleaseUnreturnedOrdinals) {
   EXPECT_EQ(result->table->num_rows(), 16);
 }
 
+TEST(Session, OrderedScalarSliceDoesNotSortUnrequestedBindings) {
+  auto session =
+      engine::Session::Make({.threads = 1, .memory_limit = int64_t{256} * 1024}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("edge", {Fixture("edge.parquet")}).ok());
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  const auto value = Count(*session,
+                           "SELECT CAST((SELECT i.fl_model FROM fleet i WHERE i.fl_row = o.id "
+                           "ORDER BY i.fl_zone LIMIT 1) AS BIGINT) FROM edge o WHERE o.id = 1");
+  ASSERT_TRUE(value.ok()) << value.status();
+  EXPECT_EQ(*value, 2);
+}
+
 TEST(Session, MixedGroupingExistenceAvoidsUnneededBindingProducts) {
   auto session =
       engine::Session::Make({.threads = 1, .memory_limit = int64_t{4} * 1024 * 1024}).ValueOrDie();

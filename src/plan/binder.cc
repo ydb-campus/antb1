@@ -7458,14 +7458,17 @@ arrow::Result<Binder::SubqueryBlock> Binder::BindSubqueryBlock(const SubqueryCon
   const LogicalType type = *column.type;
   if (correlated && form.scalar() && (query.limit.has_value() || query.offset.has_value())) {
     const auto* limit = std::get_if<LimitNode>(bound.plan.root.get());
-    if (limit == nullptr || limit->limit <= 0 || limit->offset != 0 ||
-        !AtMostOneGroupPerBinding(*limit->input, free, /*allow_static=*/grouped_value)) {
-      // A limit that changes the rows of a binding needs SQ14.
+    if (limit != nullptr && limit->limit > 0 && limit->offset == 0 &&
+        AtMostOneGroupPerBinding(*limit->input, free, /*allow_static=*/grouped_value)) {
+      bound.plan.root = limit->input;
+    } else if (limit == nullptr || limit->limit == 0 || query.order_by.empty() ||
+               bound.global_aggregate || !query.group_by.empty() || !query.grouping.empty() ||
+               query.distinct || !query.set_operation.empty()) {
+      // SQ14 starts with ordered row selection in a scalar projection block.
       return Reject(Rejection{
           .span = form.subquery->op_span,
           .message = "a correlated scalar subquery with LIMIT or OFFSET is not supported"});
     }
-    bound.plan.root = limit->input;
   }
   if (correlated && having && !grouped_value && !reads_only_aggregates) {
     // Outside the grouped binding path, a dependent join above the aggregation would

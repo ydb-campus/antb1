@@ -797,6 +797,67 @@ std::optional<GeneratedQuery> RankingQuery(const std::vector<GenTable>& tables, 
   return q;
 }
 
+std::optional<GeneratedQuery> OrderedScalarSliceQuery(const std::vector<GenTable>& tables,
+                                                      FeatureSet allowed, Rng& rng) {
+  const FeatureSet required = {Feature::kOrderedScalarSlice,
+                               Feature::kTableName,
+                               Feature::kQuotedIdentifier,
+                               Feature::kTableAlias,
+                               Feature::kQualifiedName,
+                               Feature::kIntegerColumns,
+                               Feature::kColumns,
+                               Feature::kWhere,
+                               Feature::kCompareColumns,
+                               Feature::kOrderBy,
+                               Feature::kPosition,
+                               Feature::kLimit};
+  if (!allowed.Contains(required) || !rng.Percent(3)) {
+    return std::nullopt;
+  }
+  const auto& outer = rng.Pick(tables);
+  if (outer.rows > 1024 || outer.refs.empty()) {
+    return std::nullopt;
+  }
+  const auto& ref = rng.Pick(outer.refs);
+  const auto inner = std::ranges::find(tables, ref.table, &GenTable::name);
+  if (inner == tables.end() || inner->rows > 4096 || ref.columns.size() != 1 ||
+      ref.ref_columns.size() != 1) {
+    return std::nullopt;
+  }
+  const auto integer = [](const GenColumn& column) {
+    return column.kind == ValueKind::kInteger && !column.via_override;
+  };
+  const auto outer_key = std::ranges::find(outer.columns, ref.columns.front(), &GenColumn::name);
+  const auto inner_key =
+      std::ranges::find(inner->columns, ref.ref_columns.front(), &GenColumn::name);
+  if (outer_key == outer.columns.end() || inner_key == inner->columns.end() ||
+      !integer(*outer_key) || !integer(*inner_key) || outer_key->min != inner_key->min ||
+      outer_key->max != inner_key->max) {
+    return std::nullopt;
+  }
+  std::vector<const GenColumn*> integers;
+  for (const auto& column : inner->columns) {
+    if (integer(column)) {
+      integers.push_back(&column);
+    }
+  }
+  const auto order = QuoteIdentifier(rng.Pick(integers)->name);
+  // The value is also the order key, so ties cannot change the scalar result.
+  GeneratedQuery q{.table = outer.name,
+                   .row_bound = outer.rows,
+                   .features = required,
+                   .sort = SortMode::kNoSort};
+  q.sql = std::format("SELECT (SELECT i.{} FROM {} AS i WHERE i.{} = o.{} ORDER BY i.{} {} LIMIT 1",
+                      order, QuoteIdentifier(inner->name), QuoteIdentifier(inner_key->name),
+                      QuoteIdentifier(outer_key->name), order, rng.Percent(50) ? "ASC" : "DESC");
+  if (allowed.Has(Feature::kOffset) && rng.Percent(50)) {
+    q.sql += std::format(" OFFSET {}", 1 + rng.Below(3));
+    q.features.Add(Feature::kOffset);
+  }
+  q.sql += ") FROM " + QuoteIdentifier(outer.name) + " AS o ORDER BY 1";
+  return q;
+}
+
 // W4 has its own stream. Ordering by every column makes tied rows' arguments identical, so
 // the prefix-result multiset is independent of either engine's traversal within a tie.
 std::optional<GeneratedQuery> RowsPrefixQuery(const std::vector<GenTable>& tables,
@@ -9288,6 +9349,12 @@ GeneratedQuery QueryGenerator::Generate(uint64_t index) const {
     prefix->index = index;
     prefix->target_sample = target;
     return std::move(*prefix);
+  }
+  Rng slice_rng(Mix(state ^ 0x73712D6C696D6974ULL));
+  if (auto slice = OrderedScalarSliceQuery(tables_, allowed, slice_rng)) {
+    slice->index = index;
+    slice->target_sample = target;
+    return std::move(*slice);
   }
   // Make() proved that the supported set admits a query over these tables; All() is a superset.
   GeneratedQuery q =

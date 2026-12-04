@@ -140,6 +140,7 @@ bool HasSubquery(const GeneratedQuery& q) {
          q.features.Has(Feature::kInForm) || q.features.Has(Feature::kCorrelatedEmptyValue) ||
          q.features.Has(Feature::kCorrelatedConditionValue) ||
          q.features.Has(Feature::kCorrelatedItemValue) ||
+         q.features.Has(Feature::kOrderedScalarSlice) ||
          q.features.Has(Feature::kCorrelatedExistsMark);
 }
 
@@ -309,6 +310,41 @@ TEST(QueryGenerator, RowNumberWindowsHaveAnIndependentStream) {
   }
   EXPECT_GT(windows, 30);
   EXPECT_GT(with_keys, 25);
+}
+
+TEST(QueryGenerator, OrderedScalarSlicesHaveAnIndependentStream) {
+  const auto tables = BoundedMembershipTables();
+  const auto with = MakeOver(tables, 141, {.supported = kSupportedFeatures, .target_percent = 0});
+  const auto without = MakeOver(
+      tables, 141,
+      {.supported = kSupportedFeatures.Minus({Feature::kOrderedScalarSlice}), .target_percent = 0});
+  auto mixed_width_tables = tables;
+  auto& wider_key = mixed_width_tables.back().columns.front();
+  wider_key.min = std::numeric_limits<int64_t>::min();
+  wider_key.max = std::numeric_limits<int64_t>::max();
+  const auto mixed_width =
+      MakeOver(mixed_width_tables, 141, {.supported = kSupportedFeatures, .target_percent = 0});
+  int slices = 0;
+  int offsets = 0;
+  for (uint64_t i = 0; i < 5000; ++i) {
+    const auto q = with.Generate(i);
+    const auto plain = without.Generate(i);
+    EXPECT_FALSE(plain.features.Has(Feature::kOrderedScalarSlice));
+    EXPECT_FALSE(mixed_width.Generate(i).features.Has(Feature::kOrderedScalarSlice));
+    if (!q.features.Has(Feature::kOrderedScalarSlice)) {
+      EXPECT_EQ(q.sql, plain.sql) << i;
+      EXPECT_EQ(q.features, plain.features) << i;
+      continue;
+    }
+    ++slices;
+    offsets += q.features.Has(Feature::kOffset) ? 1 : 0;
+    EXPECT_TRUE(kSupportedFeatures.Contains(q.features));
+    EXPECT_TRUE(sql::Parse(q.sql).has_value()) << q.sql;
+    EXPECT_EQ(q.sort, SortMode::kNoSort);
+    EXPECT_LE(q.row_bound, 1024);
+  }
+  EXPECT_GT(slices, 20);
+  EXPECT_GT(offsets, 10);
 }
 
 TEST(QueryGenerator, RowsPrefixWindowsHaveAnIndependentStream) {
@@ -5393,7 +5429,8 @@ TEST(QueryGenerator, CorrelatedItemValuesAreBlocksInTheirPlaces) {
                     {Feature::kInSubquery, Feature::kScalarSubquery, Feature::kCorrelatedAggregate,
                      Feature::kUncorrelatedValue, Feature::kConditionValue, Feature::kHavingValue,
                      Feature::kItemValue, Feature::kGroupValue, Feature::kInMark, Feature::kInForm,
-                     Feature::kCorrelatedEmptyValue, Feature::kCorrelatedConditionValue}),
+                     Feature::kCorrelatedEmptyValue, Feature::kCorrelatedConditionValue,
+                     Feature::kOrderedScalarSlice}),
                 .target_percent = 0});
   std::map<std::string, int> places;
   std::map<std::string, int> forms;  // by place: of an expression outside an aggregate

@@ -1,0 +1,79 @@
+# SQ14: choose rows within each scalar binding, including bindings with no matching row.
+
+# The ORDER BY keys need not appear in the scalar's output.
+query II nosort
+SELECT c.ct_id,
+       (SELECT r.rd_id FROM riders r WHERE r.rd_city = c.ct_id
+        ORDER BY r.rd_joined DESC, r.rd_id DESC LIMIT 1 OFFSET 2)
+FROM cities c ORDER BY c.ct_id
+----
+SMALLINT	BIGINT
+1	207
+2	173
+3	138
+4	NULL
+5	NULL
+6	NULL
+
+# Repeated NULL bindings share a partition under null-safe equality. Ordinary equality matches none.
+query III nosort
+SELECT o.id,
+       (SELECT i.id FROM edge i WHERE i.i16 IS NOT DISTINCT FROM o.i16
+        ORDER BY i.i32 DESC NULLS FIRST, i.id LIMIT 1),
+       (SELECT i.id FROM edge i WHERE i.i16 = o.i16
+        ORDER BY i.i32 DESC NULLS FIRST, i.id LIMIT 1)
+FROM edge o ORDER BY o.id
+----
+INTEGER	INTEGER	INTEGER
+0	0	0
+1	1	1
+2	2	2
+3	3	3
+4	4	4
+5	5	NULL
+6	6	6
+7	7	7
+8	5	NULL
+9	9	9
+10	10	10
+11	11	11
+
+# OFFSET alone can leave zero or one row. The same offset is applied to every binding.
+query II nosort
+SELECT o.id, (SELECT i.id FROM edge i WHERE i.i16 IS NOT DISTINCT FROM o.i16
+              ORDER BY i.id OFFSET 1)
+FROM edge o ORDER BY o.id
+----
+INTEGER	INTEGER
+0	NULL
+1	NULL
+2	NULL
+3	NULL
+4	NULL
+5	8
+6	NULL
+7	NULL
+8	8
+9	NULL
+10	NULL
+11	NULL
+
+# A LIMIT greater than one still uses the scalar cardinality check.
+statement error More than one row returned by a subquery used as an expression
+SELECT c.ct_id, (SELECT r.rd_id FROM riders r WHERE r.rd_city = c.ct_id
+                 ORDER BY r.rd_id LIMIT 2 OFFSET 1)
+FROM cities c
+
+# The two bounds can add to more than BIGINT without changing the empty result.
+query II nosort
+SELECT c.ct_id, (SELECT r.rd_id FROM riders r WHERE r.rd_city = c.ct_id
+                 ORDER BY r.rd_id LIMIT 2 OFFSET 9223372036854775807)
+FROM cities c ORDER BY c.ct_id
+----
+SMALLINT	BIGINT
+1	NULL
+2	NULL
+3	NULL
+4	NULL
+5	NULL
+6	NULL
