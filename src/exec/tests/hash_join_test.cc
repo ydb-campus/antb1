@@ -4861,7 +4861,7 @@ TEST_F(HashJoinPlanTest, SharedCandidateEmptySeedSkipsOnlySemiAuxiliaryBuilds) {
   const auto schema = arrow::schema({arrow::field("k", arrow::int64())});
   const auto log = std::make_shared<ScanLog>();
   const auto scan = [&](const char* name, std::uint32_t id,
-                        std::vector<std::optional<int64_t>> keys) {
+                        const std::vector<std::optional<int64_t>>& keys) {
     auto table = std::make_shared<MemoryTable>(
         schema, arrow::RecordBatchVector{BatchOf(schema, {Int64s(keys)})}, /*split=*/true);
     return ScanOf(std::make_shared<LoggedTable>(std::move(table), name, log), name, id);
@@ -4927,12 +4927,12 @@ TEST_F(HashJoinPlanTest, SharedCandidateProbeSkipsInactiveDuplicatePairs) {
   };
   std::vector<std::optional<int64_t>> scores(130, 2);
   scores[129] = 0;
-  const auto stage = [&](plan::JoinKind kind, plan::LogicalNodePtr left, auto right,
-                         std::uint32_t id) {
+  const auto stage = [&](plan::JoinKind kind, const plan::LogicalNodePtr& left,
+                         const plan::LogicalNodePtr& right, std::uint32_t id) {
     return Node(plan::JoinNode{
         .kind = kind,
-        .left = std::move(left),
-        .right = std::move(right),
+        .left = left,
+        .right = right,
         .keys = {{.left = key(1), .right = key(id)}},
         .residual = {Comparison(plan::CompareOp::kLt, score(1, 2), score(3, id + 1))},
         .build = BuildSide::kLeft,
