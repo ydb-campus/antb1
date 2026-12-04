@@ -1651,6 +1651,9 @@ arrow::Result<Batch> GroupedFullJoinCountsOperator::CountGroups() {
   ARROW_RETURN_NOT_OK(probe_->Close());
   probe_opened_ = false;
 
+  if (!build_tables_->empty() && !probe_tables_->empty()) {
+    ANTB1_CHECK(build_tables_->size() == probe_tables_->size());
+  }
   const auto lanes = std::max(build_tables_->size(), probe_tables_->size());
   std::array<std::array<Int128, 4>, GroupTable::kPartitions> counts{};
   ANTB1_CHECK(lanes <= counts.size());
@@ -1665,7 +1668,9 @@ arrow::Result<Batch> GroupedFullJoinCountsOperator::CountGroups() {
     const int64_t build_nulls = build ? build->KeyNulls(build_column) : 0;
     int64_t probe_nulls = 0;
     int64_t matched = 0;
-    if (probe_rows != 0) {
+    if (build_rows == 0) {
+      probe_nulls = probe ? probe->KeyNulls(probe_column) : 0;
+    } else if (probe_rows != 0) {
       while (true) {
         ARROW_ASSIGN_OR_RAISE(auto rows, probe->NextChunk(probe_->output_schema()));
         if (rows == nullptr) {
@@ -1673,9 +1678,6 @@ arrow::Result<Batch> GroupedFullJoinCountsOperator::CountGroups() {
         }
         // The partitioned layout keeps probe keys in the table until it emits a chunk.
         probe_nulls += rows->column(Narrow<int>(probe_column))->null_count();
-        if (build_rows == 0) {
-          continue;
-        }
         ARROW_ASSIGN_OR_RAISE(auto ids, build->LookupOutputKeys(*rows));
         if (std::ranges::none_of(rows->columns(),
                                  [](const auto& column) { return column->null_count() != 0; })) {

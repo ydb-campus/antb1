@@ -359,6 +359,7 @@ arrow::Result<std::shared_ptr<arrow::UInt32Array>> GroupTable::Lookup(
 
 arrow::Result<std::shared_ptr<arrow::UInt32Array>> GroupTable::LookupOutputKeys(
     const arrow::RecordBatch& rows) {
+  ARROW_RETURN_NOT_OK(program_error_);
   ANTB1_CHECK(!frozen_);
   ANTB1_CHECK(!keys_.empty());
   ANTB1_CHECK(std::cmp_equal(rows.num_columns(), keys_.size()));

@@ -2340,10 +2340,9 @@ std::optional<unsigned> JoinKeyPresenceMask(const plan::Expr& expr, const plan::
   if (column == nullptr || column->id == plan::kNoColumnId) {
     return std::nullopt;
   }
-  const bool build_left = join.build == plan::BuildSide::kLeft;
   for (const auto& key : join.keys) {
-    const auto& probe = build_left ? key.right : key.left;
-    const auto& build = build_left ? key.left : key.right;
+    const auto& probe = key.left;
+    const auto& build = key.right;
     const bool on_probe = column->id == probe.id;
     if (!on_probe && column->id != build.id) {
       continue;
@@ -2372,7 +2371,7 @@ std::optional<HashJoinOperator::FullJoinCounts> FindFullJoinCounts(
     const plan::AggregateNode& aggregate, const plan::ComputeNode& compute,
     const plan::JoinNode& join) {
   if (aggregate.aggregates.empty() || join.kind != plan::JoinKind::kFull ||
-      !join.residual.empty() || join.keys.empty() ||
+      join.build != plan::BuildSide::kRight || !join.residual.empty() || join.keys.empty() ||
       std::ranges::any_of(join.keys, &plan::JoinKey::null_equal) ||
       PipelineScan(compute.input, /*through_right_join=*/true) != nullptr) {
     return std::nullopt;
@@ -2406,12 +2405,11 @@ std::optional<HashJoinOperator::FullJoinCounts> FindFullJoinCounts(
   if (!std::ranges::all_of(used, [](bool value) { return value; })) {
     return std::nullopt;
   }
-  const bool build_left = join.build == plan::BuildSide::kLeft;
   if (counts.probe_key < 0) {
-    counts.probe_key = (build_left ? join.keys.front().right : join.keys.front().left).index;
+    counts.probe_key = join.keys.front().left.index;
   }
   if (counts.build_key < 0) {
-    counts.build_key = (build_left ? join.keys.front().left : join.keys.front().right).index;
+    counts.build_key = join.keys.front().right.index;
   }
   return counts;
 }
@@ -2851,16 +2849,13 @@ struct Builder {
       }
       const auto index = Narrow<std::size_t>(*a);
       if (used[index] || left_group.keys[index].type != key.left.type ||
-          right_group.keys[index].type != key.left.type) {
+          right_group.keys[index].type != key.right.type || key.right.type != key.left.type) {
         return std::unique_ptr<Operator>{};
       }
       used[index] = true;
     }
-    const bool build_left = join.build == plan::BuildSide::kLeft;
-    const auto& probe = build_left ? *right : *left;
-    const auto& build = build_left ? *left : *right;
-    const auto probe_key = probe.GroupKey(counts.probe_key);
-    const auto build_key = build.GroupKey(counts.build_key);
+    const auto probe_key = left->GroupKey(counts.probe_key);
+    const auto build_key = right->GroupKey(counts.build_key);
     if (!probe_key || !build_key || *probe_key < 0 || *build_key < 0 ||
         std::cmp_greater_equal(*probe_key, used.size()) ||
         std::cmp_greater_equal(*build_key, used.size())) {
@@ -2883,8 +2878,8 @@ struct Builder {
                                                     false, nullptr, nullptr, false, &output);
       return Profiled(std::move(op), input.node, group_slot);
     };
-    ARROW_ASSIGN_OR_RAISE(auto probe_input, group_input(probe, *probe_tables, 0));
-    ARROW_ASSIGN_OR_RAISE(auto build_input, group_input(build, *build_tables, 1));
+    ARROW_ASSIGN_OR_RAISE(auto probe_input, group_input(*left, *probe_tables, 0));
+    ARROW_ASSIGN_OR_RAISE(auto build_input, group_input(*right, *build_tables, 1));
     Name("GroupedFullJoinCounts");
     return std::make_unique<GroupedFullJoinCountsOperator>(
         std::move(probe_input), std::move(build_input), std::move(probe_tables),
