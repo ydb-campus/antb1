@@ -601,14 +601,15 @@ TEST(Session, OrderedScalarSlicePrefilterKeepsNullsAndSkipsAnOuterLimit) {
   ASSERT_TRUE(session->RegisterParquet("edge", {Fixture("edge.parquet")}).ok());
   ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
   ASSERT_TRUE(session->RegisterParquet("zones", {Fixture("star/zones.parquet")}).ok());
-  const std::string inner =
+  constexpr std::string_view kInner =
       "SELECT i.fl_model FROM (SELECT f.fl_model, f.fl_row, z.zn_id AS k "
       "FROM fleet f LEFT JOIN zones z ON z.zn_id = f.fl_row) i "
       "WHERE i.k IS NOT DISTINCT FROM o.i32 ORDER BY i.fl_row DESC LIMIT 1";
   for (const bool limit : {false, true}) {
-    const std::string outer = limit ? "(SELECT id, i32 FROM edge ORDER BY id LIMIT 12)" : "edge";
-    const auto plan = session->Explain("SELECT o.id, (" + inner + ") FROM " + outer +
-                                       " o WHERE o.i32 IS NULL ORDER BY o.id");
+    const std::string_view outer =
+        limit ? "(SELECT id, i32 FROM edge ORDER BY id LIMIT 12)" : "edge";
+    const auto plan = session->Explain(std::format(
+        "SELECT o.id, ({}) FROM {} o WHERE o.i32 IS NULL ORDER BY o.id", kInner, outer));
     ASSERT_TRUE(plan.ok()) << plan.status();
     EXPECT_EQ(plan->contains("Join SEMI"), !limit) << *plan;
     EXPECT_TRUE(plan->contains("Window [binding_row_number]")) << *plan;
