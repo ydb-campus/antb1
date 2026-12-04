@@ -1823,7 +1823,9 @@ only with `--analyze`); its errors and exit codes are those of `antb1 query`.
     the anti join may use both prepared builds to reject rows before its own lookup and grouping.
     This applies to groups with no aggregate calls or only exact sums whose types rule out overflow.
     `early_quantity_tested` and `early_quantity_kept` count the rows tested and kept by this check.
-    `early_quantity_filter` sums its worker durations;
+    `early_quantity_bypassed_parts` counts parts where a short sample kept at least half the rows
+    and the early filter was disabled for that part. `early_quantity_filter` sums worker durations
+    for sampling and filtering;
   - a `HashBuild`'s `finish` (the table built from its parts, the arrays of its columns that its gathers read, and a
     one-row join's values), `null_keys` (rows with a NULL in a key that compares `=`, which no key's range holds and no
     lookup returns; a join that emits the build rows which did not match keeps their rows apart from the table it

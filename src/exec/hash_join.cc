@@ -1238,6 +1238,9 @@ arrow::Result<Batch> HashJoinOperator::Next() {
           Free(ready_batches_);
           ready_memory_.Release();
         }
+        if (out.data->num_rows() == 0) {
+          continue;
+        }
         if (profile() != nullptr) {
           profile()->Add("parallel_probe_batches", MetricUnit::kCount, 1);
           profile()->Add("window_rows", MetricUnit::kCount, out.data->num_rows());
@@ -1428,12 +1431,13 @@ arrow::Result<Batch> HashJoinOperator::ProbeQuantityFilter(const Batch& input,
   ARROW_RETURN_NOT_OK(Fit(other_matches, matches.size(), memory));
   {
     const ProfileTimer find(profile(), "quantity_filter_find");
-    ARROW_RETURN_NOT_OK(other.table->Find(keys, nullptr, ctx_.pool, other_matches, profile()));
+    ARROW_RETURN_NOT_OK(other.table->Find(keys, nullptr, ctx_.pool, other_matches));
   }
 
   const auto own_rows = table_->rows();
   const auto other_rows = other.table->rows();
   arrow::UInt32Builder selected(ctx_.pool);
+  ARROW_RETURN_NOT_OK(selected.Reserve(Narrow<int64_t>(matches.size())));
   std::vector<JoinRowRef> refs;
   ARROW_RETURN_NOT_OK(Fit(refs, matches.size(), memory));
   std::size_t kept_refs = 0;
@@ -1441,7 +1445,7 @@ arrow::Result<Batch> HashJoinOperator::ProbeQuantityFilter(const Batch& input,
     const auto ref = FirstMatch(matches[row], own_rows);
     if (PositiveQuantity(own_values, ref) ||
         PositiveQuantity(other_values, FirstMatch(other_matches[row], other_rows))) {
-      ARROW_RETURN_NOT_OK(selected.Append(Narrow<std::uint32_t>(row)));
+      selected.UnsafeAppend(Narrow<std::uint32_t>(row));
       refs[kept_refs++] = ref;
     }
   }
@@ -1450,17 +1454,21 @@ arrow::Result<Batch> HashJoinOperator::ProbeQuantityFilter(const Batch& input,
     profile()->Add("quantity_filter_kept", MetricUnit::kCount, selected.length());
   }
   const auto count = selected.length();
-  ARROW_ASSIGN_OR_RAISE(const auto indices, selected.Finish());
-  arrow::compute::ExecContext kernels(ctx_.pool);
-  ARROW_ASSIGN_OR_RAISE(
-      const auto kept,
-      arrow::compute::Take(input.data, indices, arrow::compute::TakeOptions::NoBoundsCheck(),
-                           &kernels));
+  auto kept = input.data;
+  if (count < input.data->num_rows()) {
+    ARROW_ASSIGN_OR_RAISE(const auto indices, selected.Finish());
+    arrow::compute::ExecContext kernels(ctx_.pool);
+    ARROW_ASSIGN_OR_RAISE(
+        const auto taken,
+        arrow::compute::Take(input.data, indices, arrow::compute::TakeOptions::NoBoundsCheck(),
+                             &kernels));
+    kept = taken.record_batch();
+  }
   ARROW_ASSIGN_OR_RAISE(const auto build, GatherBuild<true>(std::span(refs).first(kept_refs)));
-  return Batch{.data = Assemble(kept.record_batch()->columns(), build, count), .selection = {}};
+  return Batch{.data = Assemble(kept->columns(), build, count), .selection = {}};
 }
 
-arrow::Status HashJoinOperator::FilterProbeQuantities(Batch& input) const {
+arrow::Status HashJoinOperator::FilterProbeQuantities(Batch& input) {
   ANTB1_CHECK(early_quantity_filter_ != nullptr);
   const auto& probes = *early_quantity_filter_;
   for (const auto& probe : probes) {
@@ -1474,6 +1482,44 @@ arrow::Status HashJoinOperator::FilterProbeQuantities(Batch& input) const {
   ctx_.composite_filter_used->store(true, std::memory_order_relaxed);
   const ProfileTimer timer(profile(), "early_quantity_filter");
   const auto before = input.selected_rows();
+  // Check a short prefix before paying for two lookups on every row of a large part. A
+  // high retention rate only disables the optimization. The joins above still filter exactly.
+  constexpr int64_t kSampleRows = 64;
+  if (early_quantity_mode_ == EarlyQuantityMode::kSample &&
+      input.data->num_rows() >= 4 * kSampleRows) {
+    Batch sample{.data = input.data->Slice(0, kSampleRows)};
+    if (input.selection != nullptr) {
+      sample.selection =
+          std::static_pointer_cast<arrow::BooleanArray>(input.selection->Slice(0, kSampleRows));
+    }
+    const int64_t sampled = sample.selected_rows();
+    if (sampled >= kSampleRows / 2) {
+      ARROW_ASSIGN_OR_RAISE(const auto kept, QuantitySelection(sample));
+      if (kept->true_count() * 2 >= sampled) {
+        early_quantity_mode_ = EarlyQuantityMode::kBypass;
+        if (profile() != nullptr) {
+          profile()->AddNoThrow("early_quantity_bypassed_parts", MetricUnit::kCount, 1);
+        }
+        return arrow::Status::OK();
+      }
+      early_quantity_mode_ = EarlyQuantityMode::kFilter;
+    }
+  }
+  ARROW_ASSIGN_OR_RAISE(auto selection, QuantitySelection(input));
+  const int64_t kept = selection->true_count();
+  if (kept != before) {
+    input.selection = std::move(selection);
+  }
+  if (profile() != nullptr) {
+    profile()->AddNoThrow("early_quantity_tested", MetricUnit::kCount, before);
+    profile()->AddNoThrow("early_quantity_kept", MetricUnit::kCount, kept);
+  }
+  return arrow::Status::OK();
+}
+
+arrow::Result<std::shared_ptr<arrow::BooleanArray>> HashJoinOperator::QuantitySelection(
+    const Batch& input) const {
+  const auto& probes = *early_quantity_filter_;
   const auto length = input.data->num_rows();
   MemoryReservation memory;
   memory.Reset(ctx_.budget);
@@ -1487,7 +1533,7 @@ arrow::Status HashJoinOperator::FilterProbeQuantities(Batch& input) const {
     }
     ARROW_RETURN_NOT_OK(Fit(matches[p], Narrow<std::size_t>(length), memory));
     ARROW_RETURN_NOT_OK(
-        probe.build->table()->Find(keys, input.selection.get(), ctx_.pool, matches[p], profile()));
+        probe.build->table()->Find(keys, input.selection.get(), ctx_.pool, matches[p]));
   }
 
   const auto left_rows = probes[0].build->table()->rows();
@@ -1502,12 +1548,7 @@ arrow::Status HashJoinOperator::FilterProbeQuantities(Batch& input) const {
     return PositiveQuantity(left_values, FirstMatch(matches[0][i], left_rows)) ||
            PositiveQuantity(right_values, FirstMatch(matches[1][i], right_rows));
   });
-  input.selection = std::make_shared<arrow::BooleanArray>(length, std::move(bits));
-  if (profile() != nullptr) {
-    profile()->Add("early_quantity_tested", MetricUnit::kCount, before);
-    profile()->Add("early_quantity_kept", MetricUnit::kCount, input.selected_rows());
-  }
-  return arrow::Status::OK();
+  return std::make_shared<arrow::BooleanArray>(length, std::move(bits));
 }
 
 arrow::Status HashJoinOperator::FindMatches(const Batch& in, arrow::ArrayVector& keys,
@@ -1546,7 +1587,8 @@ arrow::Status HashJoinOperator::Pull() {
   if (std::cmp_greater(in.data->num_rows(), std::numeric_limits<std::uint32_t>::max())) {
     return arrow::Status::CapacityError("a join probe batch of ", in.data->num_rows(), " rows");
   }
-  if (early_quantity_filter_ != nullptr && ctx_.composite_filter_used != nullptr &&
+  if (early_quantity_filter_ != nullptr && early_quantity_mode_ != EarlyQuantityMode::kBypass &&
+      ctx_.composite_filter_used != nullptr &&
       (ctx_.budget == nullptr || !ctx_.budget->under_pressure())) {
     ARROW_RETURN_NOT_OK(FilterProbeQuantities(in));
     if (in.selected_rows() == 0) {
@@ -2481,6 +2523,7 @@ void HashJoinOperator::End() {
   Free(keys_);
   Free(matches_);
   grouped_mode_ = GroupedLookupMode::kOrdinary;
+  early_quantity_mode_ = EarlyQuantityMode::kSample;
   Free(grouped_placeholders_);
   Free(probe_rows_);
   Free(build_rows_);

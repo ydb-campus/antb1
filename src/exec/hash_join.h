@@ -460,7 +460,8 @@ class HashJoinOperator final : public Operator {
   arrow::Result<Batch> ProbeQuantityFilter(const Batch& input, std::span<const JoinMatches> matches,
                                            const JoinColumns& other,
                                            MemoryReservation& memory) const;
-  arrow::Status FilterProbeQuantities(Batch& input) const;
+  arrow::Status FilterProbeQuantities(Batch& input);
+  arrow::Result<std::shared_ptr<arrow::BooleanArray>> QuantitySelection(const Batch& input) const;
   arrow::Status FindMatches(const Batch& in, arrow::ArrayVector& keys,
                             std::vector<JoinMatches>& matches, MemoryReservation& memory) const;
   arrow::Result<Batch> LeftWindow(const Batch& input, int64_t begin,
@@ -578,6 +579,8 @@ class HashJoinOperator final : public Operator {
   };
   std::optional<JoinedQuantityFilter> quantity_filter_;
   std::shared_ptr<const JoinQuantityProbes> early_quantity_filter_;
+  enum class EarlyQuantityMode : std::uint8_t { kSample, kFilter, kBypass };
+  EarlyQuantityMode early_quantity_mode_ = EarlyQuantityMode::kSample;
   std::optional<int> grouped_lookup_;
   GroupedLookupMode grouped_mode_ = GroupedLookupMode::kOrdinary;
   arrow::ArrayVector grouped_placeholders_;
