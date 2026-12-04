@@ -567,6 +567,7 @@ TEST(JoinOrderTest, RowsOfRelationsAndSubPlans) {
   EXPECT_EQ(EstimateRows(*scan), std::optional<int64_t>(100));
   EXPECT_EQ(EstimateRows(RowCountNode{.table = table}), std::optional<int64_t>(1));
   EXPECT_EQ(EstimateRows(JoinNode{.left = scan, .right = scan}), std::nullopt);
+  EXPECT_EQ(EstimateRows(SetOperationNode{.inputs = {scan}}), std::nullopt);
   // A dependent join outputs at most its left input's rows, for every kind the unnesting pass
   // admits, so it reads through to that side. The pass rewrites top-down, so this is what the outer
   // of two nested dependent joins has to read to choose a build side at all (ADR 0026).
@@ -588,6 +589,32 @@ TEST(JoinOrderTest, RowsOfRelationsAndSubPlans) {
   const Binding sub = Binding::OfPlan(
       "sub", aggregate, {BindingColumn{.name = "n", .id = count, .type = LogicalType::kBigInt}});
   EXPECT_EQ(RowEstimates{}.Rows(sub), std::optional<int64_t>(1));
+}
+
+TEST(JoinOrderTest, GroupEstimatesDistinguishAliasesFromRepeatedScanOccurrences) {
+  const auto table = std::make_shared<FakeTable>(testing::AllTypesSchema(), 100);
+  table->WithParts({100}).WithStats(0, 0,
+                                    PartStats{.min = 1, .max = 2, .null_count = 0, .rows = 100});
+  const auto node = [](auto n) { return std::make_shared<const LogicalNode>(std::move(n)); };
+  const auto scan =
+      node(ScanNode{.table = table, .fields = {0, 1}, .ids = {ColumnId{1}, kNoColumnId}});
+  const auto key = [](std::uint32_t id) { return BoundColumn{.id = ColumnId{id}}; };
+  const auto twice = node(
+      ProjectNode{.input = scan, .columns = {key(1), key(1)}, .ids = {ColumnId{2}, ColumnId{3}}});
+  // Two aliases of a source column have the same values. A reused scan under two inputs can
+  // contribute independent values, even if both input plans refer to the same scan object.
+  EXPECT_EQ(EstimateRows(GroupAggregateNode{.input = twice, .keys = {key(2), key(3)}}), 3);
+  const auto left = node(ProjectNode{.input = scan, .columns = {key(1)}, .ids = {ColumnId{2}}});
+  const auto right = node(ProjectNode{.input = scan, .columns = {key(1)}, .ids = {ColumnId{3}}});
+  const auto joined = node(JoinNode{.left = left, .right = right, .estimate = 100});
+  EXPECT_EQ(EstimateRows(GroupAggregateNode{.input = joined, .keys = {key(2), key(3)}}), 9);
+
+  const auto unnamed = node(ProjectNode{.input = scan, .columns = {key(1)}, .ids = {kNoColumnId}});
+  EXPECT_EQ(EstimateRows(GroupAggregateNode{.input = unnamed, .keys = {key(2)}}), 100);
+  EXPECT_EQ(DistinctValues(*scan, {}), std::nullopt);
+
+  table->WithStats(0, 0, PartStats{.min = 1, .max = std::nullopt, .null_count = 0, .rows = 100});
+  EXPECT_EQ(KeyDomain(*table, 0), std::nullopt);
 }
 
 // The relation limit's worst cases stay cheap: a chain of 256 relations joins from its largest end,

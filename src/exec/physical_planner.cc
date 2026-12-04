@@ -562,7 +562,7 @@ arrow::Result<Parts> PartsOf(const plan::LogicalNodePtr& node, const plan::ScanN
                              std::span<const DictionaryGroupKey> dictionary_keys = {},
                              const plan::ComputeNode* compact_compute = nullptr,
                              std::vector<int> live_compute_input = {},
-                             std::shared_ptr<JoinBuild> shared_top = {});
+                             const std::shared_ptr<JoinBuild>& shared_top = {});
 
 // The build of a join of shape `shape`, profiled into `slot` (nullptr: not profiled): keyless for
 // a one-row join, which keeps every column, and for a nested loop (ADR 0040), which keeps those
@@ -744,7 +744,7 @@ arrow::Result<Parts> PartsOf(const plan::LogicalNodePtr& node, const plan::ScanN
                              std::span<const DictionaryGroupKey> dictionary_keys,
                              const plan::ComputeNode* compact_compute,
                              std::vector<int> live_compute_input,
-                             std::shared_ptr<JoinBuild> shared_top) {
+                             const std::shared_ptr<JoinBuild>& shared_top) {
   // Copied into the factory: the aggregate above outlives no part task, so the pointer must not.
   const std::optional<AggregateFilter> inherited =
       above == nullptr ? std::nullopt : std::optional<AggregateFilter>(*above);
@@ -1045,7 +1045,7 @@ bool SharedCandidatesSaveWork(const std::vector<const plan::JoinNode*>& chain, P
   const Int128 bitmap_words = (Int128{*candidates} + kRowsPerWord - 1) / kRowsPerWord;
   const Int128 extra_lookups = (later_probe_rows + kRowsPerWord - 1) / kRowsPerWord;
   const Int128 saved_inserts = Int128{*candidates} * (chain.size() - 1) / 2;
-  const Int128 extra_work = bitmap_words * chain.size() + extra_lookups;
+  const Int128 extra_work = (bitmap_words * chain.size()) + extra_lookups;
   if (slot != nullptr) {
     const auto metric = [&](std::string_view name, Int128 count) {
       slot->Max(name, MetricUnit::kCount,
