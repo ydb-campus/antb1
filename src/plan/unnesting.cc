@@ -6627,6 +6627,19 @@ Rewritten CombineMembershipArms(const Correlation& correlation, JoinNode join,
           .right = right};
 }
 
+LogicalNodePtr IndependentLeftExistence(const LogicalNodePtr& input) {
+  auto node = input;
+  while (std::holds_alternative<ProjectNode>(*node) || std::holds_alternative<ComputeNode>(*node) ||
+         std::holds_alternative<SortNode>(*node)) {
+    node = InputsOf(*node).front();
+  }
+  const auto* join = std::get_if<JoinNode>(node.get());
+  if (join == nullptr || join->kind != JoinKind::kLeft || !FreeVariables(*join->left).empty()) {
+    return nullptr;
+  }
+  return join->left;
+}
+
 arrow::Result<Rewritten> CorrelatedDomainJoin(const Correlation& correlation,
                                               bool carry_through_joins) {
   const auto& dependent = correlation.join;
@@ -6658,6 +6671,21 @@ arrow::Result<Rewritten> CorrelatedDomainJoin(const Correlation& correlation,
   DomainBindings domain(correlation, std::move(source), columns, carry_through_joins);
   int64_t witness_limit = Traits(dependent.kind).single_match ? 2 : 0;
   if (correlation.mode == Mode::kLift && !dependent.membership) {
+    if (carry_through_joins) {
+      if (auto left = IndependentLeftExistence(dependent.right)) {
+        // The safety proof above covers both inputs and the ON predicate.
+        // A padded join always emits a witness for each preserved input row.
+        return MembershipNode(
+            correlation,
+            JoinNode{.kind = dependent.kind,
+                     .left = dependent.left,
+                     .right = Make(
+                         LimitNode{.input = std::move(left), .limit = 1, .span = dependent.span}),
+                     .mark = dependent.mark,
+                     .build = BuildSide::kRight,
+                     .span = dependent.span});
+      }
+    }
     witness_limit = 1;
   }
   auto next_id = correlation.last_id;
@@ -6848,7 +6876,12 @@ arrow::Result<Rewritten> UnnestJoin(DependentJoinNode join, ColumnId& last_id,
         if (report != nullptr) {
           report->join_backs.resize(reported);
         }
-        ordinary = CorrelatedDomainJoin(correlation, /*carry_through_joins=*/true);
+        auto domain = CorrelatedDomainJoin(correlation, /*carry_through_joins=*/true);
+        const auto domain_error = GetSqlError(domain.status());
+        if (unresolved || !domain_error ||
+            domain_error->kind() != SqlErrorDetail::Kind::kUnsupported) {
+          ordinary = std::move(domain);
+        }
       }
     }
     ARROW_ASSIGN_OR_RAISE(out, std::move(ordinary));

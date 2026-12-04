@@ -11420,7 +11420,6 @@ TEST(BinderTest, DistantColumnsCanBindWithoutEqualitySubstitution) {
            {"m.i32 = o.i32", "i.i16 = o.i16"},
            {"m.i32 = o.i16", "i.i16 = o.i16"},
            {"m.i16 IS NOT DISTINCT FROM o.i16", "i.i16 = o.i16"},
-           {"m.i16 + 1 = o.i16", "i.i16 = o.i16"},
            {"(m.i16 = o.i16 OR m.i32 = 0)", "i.i16 = o.i16"},
            {"m.i16 = o.i16", "i.i16 > o.i16"},
            {"m.i16 = o.i16", "i.i16 IS NOT DISTINCT FROM o.i16"},
@@ -11433,6 +11432,9 @@ TEST(BinderTest, DistantColumnsCanBindWithoutEqualitySubstitution) {
     SCOPED_TRACE(sql);
     const auto bound = BindSql(sql, catalog);
     ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto plan = Optimize(*bound);
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    EXPECT_EQ(PositionMismatch(*plan), std::nullopt);
   }
 }
 
@@ -11458,6 +11460,20 @@ TEST(BinderTest, MiddleEqualityRejectsCheckedInnerExpressionsAfterBinding) {
     ASSERT_NE(GetSqlError(invalid.status()), nullptr);
     EXPECT_EQ(GetSqlError(invalid.status())->kind(), kBind);
   }
+}
+
+TEST(BinderTest, DistantBindingRefusesACheckedMiddlePredicate) {
+  const auto bound = BindSql(
+      "SELECT o.i16 FROM t o WHERE EXISTS (SELECT 1 FROM u m WHERE m.i16 + 1 = o.i16 "
+      "AND EXISTS (SELECT 1 FROM ok i WHERE i.i16 = o.i16))",
+      MakeCatalog());
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto plan = Optimize(*bound);
+  ASSERT_FALSE(plan.ok());
+  const auto detail = GetSqlError(plan.status());
+  ASSERT_NE(detail, nullptr);
+  EXPECT_EQ(detail->kind(), kUnsupported);
+  EXPECT_TRUE(plan.status().message().contains("potentially failing")) << plan.status();
 }
 
 TEST(BinderTest, MiddleEqualityPreservesFloatStorageTypeAcrossScopes) {

@@ -466,6 +466,45 @@ TEST(Session, KeyedMembershipMarkRejectsUnsupportedPlacement) {
   }
 }
 
+TEST(Session, DistantMembershipMarkReadsOnlyTheMatchingMiddleRows) {
+  auto session = NewSession();
+  ASSERT_NE(session, nullptr);
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  const auto profile = session->ExplainAnalyze(
+      "SELECT COUNT(*) FROM fleet o WHERE EXISTS (SELECT 1 FROM fleet m "
+      "WHERE m.fl_row = o.fl_row AND (m.fl_row IN (SELECT i.fl_row FROM fleet i "
+      "WHERE i.fl_zone = m.fl_zone AND i.fl_model = o.fl_model) OR m.fl_row = 0))");
+  ASSERT_TRUE(profile.ok()) << profile.status();
+  ASSERT_NE(profile->root, nullptr);
+  std::vector<int64_t> rows;
+  const auto walk = [&](const auto& self, const exec::ProfileNode& node) -> void {
+    if (node.name() == "HashJoin" && node.detail().contains("Join MARK")) {
+      rows.push_back(node.rows());
+    }
+    for (const auto* child : node.children()) {
+      self(self, *child);
+    }
+  };
+  walk(walk, *profile->root);
+  ASSERT_FALSE(rows.empty());
+  for (const int64_t count : rows) {
+    EXPECT_LE(count, 7488);
+  }
+}
+
+TEST(Session, PaddedExistenceUsesOneIndependentWitnessWithinTheMemoryBudget) {
+  auto session =
+      engine::Session::Make({.threads = 1, .memory_limit = int64_t{4} * 1024 * 1024}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  ASSERT_TRUE(session->RegisterParquet("edge", {Fixture("edge.parquet")}).ok());
+  const std::string sql =
+      "SELECT COUNT(*) FROM fleet o WHERE EXISTS (SELECT r.id FROM fleet l LEFT JOIN "
+      "(SELECT i.id FROM edge i WHERE i.id = o.fl_row) r ON l.fl_row = r.id)";
+  const auto count = Count(*session, sql);
+  ASSERT_TRUE(count.ok()) << count.status();
+  EXPECT_EQ(*count, 7488);
+}
+
 TEST(Session, GlobalAggregateMembershipRejectsAnUngroupedOuterReference) {
   auto session = NewSession();
   ASSERT_NE(session, nullptr);
