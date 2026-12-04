@@ -653,9 +653,13 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
   `LIMIT`, `OFFSET` and ungrouped aggregates. Grouping preserves the correlation keys; an ungrouped aggregate
   has one row even over empty input, which its `HAVING` may reject. A positive `LIMIT` does not change existence,
   `LIMIT 0` gives FALSE, and `OFFSET n` tests whether more than n rows survive per binding (after grouping,
-  `HAVING` and `DISTINCT`). Grouping and a nonzero offset require an inner equivalent of every outer column
-  the block reads. Grouping sets containing an empty set among other sets
-  remain SQ16. Under `OR`, `NOT` or `CASE`, and in the select items, `ORDER BY`, `GROUP BY` keys and
+  `HAVING` and `DISTINCT`). SQ8b requires an inner equivalent of every outer column the block reads
+  for grouping and nonzero offsets. SQ16 also supports correlated `EXISTS` and `NOT EXISTS` over grouping sets that mix
+  `()` with nonempty sets. The planner uses distinct bindings when needed. For a binding with no matching
+  rows, only each written `()` produces a row, with the usual aggregate defaults and every `GROUPING()`
+  bit set. `HAVING` and `OFFSET` apply to the resulting rows. This rewrite requires safely repeatable inputs
+  and expressions, with grouping-set keys bound inside the subquery. Under `OR`, `NOT` or `CASE`, and in the
+  select items, `ORDER BY`, `GROUP BY` keys and
   aggregate arguments where a correlated value stands, a correlated `EXISTS` over such a block is a two-valued
   mark join (ADR 0041's SQ8a). The mark is TRUE where the block has a row that passes its keys, if any, and its other
   conjuncts, and FALSE otherwise. `NOT EXISTS` negates the mark, so `EXISTS (q) OR NOT EXISTS (q)` keeps every row.
@@ -2291,6 +2295,7 @@ compare against DuckDB, so an unregistered difference is a bug.
 | D38 | A `GROUP BY` key that holds a subquery, written again in the select list, `HAVING` or `ORDER BY` | matches the key only where the subquery is written alike as parsed (ADR 0041's SQ2b): another select alias inside it, or another case or quoting of a name, is another expression, whose columns are not grouped, a bind error (exit code 1): `SELECT zn_city + (SELECT MIN(CT_ID) FROM cities), COUNT(*) FROM zones GROUP BY zn_city + (SELECT MIN(ct_id) FROM cities)`; the same rule applies to a correlated value whose outer references are ungrouped | ignores both and answers | `tests/slt/cases/subqueries/group_values.slt` pins both engines' outcomes under `onlyif`, and `correlated_values.slt` pins the correlated cases; the alias or the position of the key's item answers in both, and the generator repeats no key |
 | D39 | Errors in correlated scalar subqueries | checks cardinality for bindings that reach the single join and can restrict a checked select item or inner derived projection to actual bindings | can check other bindings or evaluate projections for unprobed keys | DuckDB can raise a cardinality, arithmetic or cast error where antb1 returns the value for the probed key or returns no rows |
 | D40 | Empty aggregate arms of correlated scalar set expressions | preserves the row of a static aggregate on empty input, including a NULL result, unless HAVING rejects it | can omit the empty aggregate row when the projection propagates NULL and every aggregate returns NULL on empty input | cardinality or the scalar result can differ; `correlated_union.slt` and `correlated_set_operations.slt` pin both outcomes |
+| D41 | Empty grouping sets in correlated existence subqueries | keeps each written `()` on an empty binding and computes its `GROUPING()` bits before HAVING and OFFSET | can yield different `GROUPING()` results or retain fewer empty rows in a correlated query than for the same binding written as a literal | `mixed_grouping_exists.slt` pins both engines and includes literal-binding controls |
 
 ## ClickBench status
 

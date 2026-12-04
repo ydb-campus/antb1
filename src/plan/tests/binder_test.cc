@@ -3306,8 +3306,8 @@ TEST(BinderTest, BindingGroupsRefuseUnsupportedDomainKeyTypes) {
 
 TEST(BinderTest, GroupingSetsMakeAGroupedBlock) {
   const Catalog catalog = MakeCatalog();
-  // SQ8b answers plain grouping; a ROLLUP's empty set remains SQ16. Scalar grouped
-  // subqueries check cardinality after grouping.
+  // SQ8b answers plain grouping and SQ16 supplies the ROLLUP total for existence.
+  // Scalar consumers still use the earlier grouped cardinality rule.
   const auto grouped_exists =
       BindSql("SELECT i16 FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.i16 = t.i16 GROUP BY u.i32)",
               catalog);
@@ -3318,8 +3318,8 @@ TEST(BinderTest, GroupingSetsMakeAGroupedBlock) {
       catalog);
   ASSERT_TRUE(rollup_exists.ok()) << rollup_exists.status();
   const auto rollup_plan = Optimize(*rollup_exists);
-  ASSERT_FALSE(rollup_plan.ok());
-  EXPECT_EQ(GetSqlError(rollup_plan.status())->kind(), SqlErrorDetail::Kind::kUnsupported);
+  ASSERT_TRUE(rollup_plan.ok()) << rollup_plan.status();
+  EXPECT_EQ(PositionMismatch(*rollup_plan), std::nullopt);
   for (const char* keys : {"u.i32", "ROLLUP(u.i32)"}) {
     const auto scalar = BindSql(std::format("SELECT i16 FROM t WHERE i16 = (SELECT COUNT(*) FROM u "
                                             "WHERE u.i16 = t.i16 GROUP BY {})",
@@ -3335,7 +3335,8 @@ TEST(BinderTest, GroupingSetsMakeAGroupedBlock) {
       EXPECT_EQ(GetSqlError(optimized.status())->kind(), SqlErrorDetail::Kind::kUnsupported);
     }
   }
-  // SQ13 answers plain grouping over enclosing bindings. Correlated grouping sets remain SQ16.
+  // SQ13 answers plain grouping over enclosing bindings. Grouping-set keys
+  // themselves still bind in the inner block.
   const auto enclosing_keys = BindSql(
       "SELECT i16 FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.i16 > 0 GROUP BY t.i32)", catalog);
   ASSERT_TRUE(enclosing_keys.ok()) << enclosing_keys.status();
@@ -10347,6 +10348,19 @@ TEST(BinderTest, PaddedJoinSuppliesBindingsToTheIndependentArm) {
   ASSERT_NE(full, joins.end()) << Explain(*optimized);
   EXPECT_EQ((*full)->keys.size(), 2) << Explain(*optimized);
   EXPECT_TRUE(std::ranges::any_of((*full)->keys, &JoinKey::null_equal)) << Explain(*optimized);
+}
+
+TEST(BinderTest, NestedRollupOffsetRejectsAnEnclosingLateralReference) {
+  constexpr std::string_view kSql =
+      "SELECT t.i16 FROM t WHERE EXISTS "
+      "(SELECT 1 FROM (SELECT u.i16 AS k FROM u WHERE u.i32 = t.i32 "
+      "GROUP BY ROLLUP(u.i16) OFFSET 1) d ORDER BY d.k + 1 LIMIT 3)";
+  const auto bound = BindSql(kSql, MakeCatalog());
+  ASSERT_FALSE(bound.ok());
+  const auto detail = GetSqlError(bound.status());
+  ASSERT_NE(detail, nullptr) << bound.status();
+  EXPECT_EQ(detail->kind(), kUnsupported);
+  EXPECT_EQ(SpanText(kSql, bound.status()), "t.i32");
 }
 
 TEST(BinderTest, TwoCorrelatedJoinInputsKeepEarlierAliasesInLateralScope) {

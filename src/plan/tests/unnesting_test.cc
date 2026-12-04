@@ -1175,6 +1175,52 @@ TEST(UnnestingTest, ArgumentBindingDomainRefusesACheckedDerivedInput) {
   }
 }
 
+TEST(UnnestingTest, EmptyGroupingSetSuppliesAnUnconditionalExistenceWitness) {
+  const auto plan = UnnestedOf(
+      "SELECT t.i16 FROM t WHERE EXISTS "
+      "(SELECT 1 FROM u WHERE u.i16 < t.i16 GROUP BY ROLLUP(u.i32) LIMIT 1)");
+  EXPECT_FALSE(plan.text.contains("Scan table=u")) << plan.text;
+  EXPECT_FALSE(plan.text.contains("GroupingSets")) << plan.text;
+}
+
+TEST(UnnestingTest, MixedGroupingExistenceRequiresSafeInputs) {
+  const auto refusal = RefusalOf(
+      "SELECT t.i16 FROM t WHERE EXISTS "
+      "(SELECT 1 FROM u WHERE u.i16 = t.i16 AND CAST(u.i64 AS SMALLINT) > 0 "
+      "GROUP BY ROLLUP(u.i32) HAVING COUNT(*) = 0)",
+      [](const LogicalNodePtr& root) { return root; });
+  EXPECT_TRUE(refusal.contains("potentially failing")) << refusal;
+}
+
+TEST(UnnestingTest, MixedGroupingExistenceCountsOffsetWithoutSorting) {
+  const auto plan = UnnestedOf(
+      "SELECT t.i16 FROM t WHERE EXISTS (SELECT COUNT(*) FROM u WHERE u.i16 = t.i16 "
+      "GROUP BY ROLLUP(u.i32) HAVING COUNT(*) > 0 ORDER BY CAST(COUNT(*) AS HUGEINT) OFFSET 1)");
+  EXPECT_TRUE(plan.text.contains("exists_count")) << plan.text;
+  EXPECT_FALSE(plan.text.contains("Sort")) << plan.text;
+}
+
+TEST(UnnestingTest, IndependentRollupKeepsTheOrdinaryExistenceJoin) {
+  const auto plan = UnnestedOf(
+      "SELECT t.i32 FROM t WHERE EXISTS "
+      "(SELECT 1 FROM (SELECT u.i32 AS k FROM u GROUP BY ROLLUP(u.i32)) d WHERE d.k = t.i32)");
+  const auto scan = plan.text.find("Scan table=t");
+  ASSERT_NE(scan, std::string::npos) << plan.text;
+  EXPECT_EQ(plan.text.find("Scan table=t", scan + 1), std::string::npos) << plan.text;
+  EXPECT_TRUE(plan.text.contains("GroupingSets")) << plan.text;
+}
+
+TEST(UnnestingTest, MixedGroupingScalarAndMembershipRemainUnsupported) {
+  for (const std::string_view sql : {
+           "SELECT (SELECT COUNT(*) FROM u WHERE u.i16 = t.i16 GROUP BY ROLLUP(u.i32)) FROM t",
+           "SELECT t.i16 FROM t WHERE t.i32 IN "
+           "(SELECT u.i32 FROM u WHERE u.i16 = t.i16 GROUP BY ROLLUP(u.i32))",
+       }) {
+    SCOPED_TRACE(sql);
+    EXPECT_FALSE(RefusalOf(sql, [](const LogicalNodePtr& root) { return root; }).empty());
+  }
+}
+
 TEST(UnnestingTest, UnionExistenceBoundsTheIndependentArmAfterHaving) {
   const auto plan = UnnestedOf(
       "SELECT t.i16 FROM t WHERE EXISTS (SELECT COUNT(*) FROM ok HAVING COUNT(*) > 2 "
