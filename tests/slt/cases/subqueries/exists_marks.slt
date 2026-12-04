@@ -2837,8 +2837,7 @@ HAVING EXISTS (SELECT 1 FROM drivers d WHERE d.dv_city = r.rd_city AND d.dv_row 
 ----
 SMALLINT
 
-# A grouped block with its own correlation and correlated HAVING remains unsupported.
-pending SQ13
+# A correlated HAVING mark consumes the output of the middle grouped block.
 query I nosort
 SELECT c.ct_id FROM cities c WHERE 0 < (
   SELECT COUNT(*) FROM riders r WHERE r.rd_city = c.ct_id GROUP BY r.rd_city
@@ -2912,12 +2911,11 @@ INTEGER	VARCHAR
 1	none
 2	none
 
-# ---- DuckDB only until correlated set operations get a PR (ADR 0041's SQ15) ----
+# ---- Correlated set operations (ADR 0041's SQ15) ----
 
-# A UNION ALL of two correlated arms under OR, and NOT EXISTS over an EXCEPT whose right arm is uncorrelated. antb1
-# refuses both at the compound ("a correlated subquery over a UNION ALL", "over an EXCEPT"). DuckDB: cities 1, 2, 3, 4
-# and 6; then 3, 4, 5 and 6 (city 3's riders are all gold or plus).
-onlyif duckdb
+# The UNION ALL finds cities 1, 2, 3 and 4. The outer OR adds city 6. The EXCEPT keeps
+# basic riders for each city, so NOT EXISTS finds cities 3 through 6. City 3 has only gold or
+# plus riders, and cities 4 through 6 have none.
 query I nosort
 SELECT c.ct_id FROM cities c WHERE c.ct_id = 6 OR EXISTS (SELECT r.rd_id FROM riders r WHERE r.rd_city = c.ct_id
 UNION ALL SELECT d.dv_id FROM drivers d WHERE d.dv_city = c.ct_id) ORDER BY 1
@@ -2929,7 +2927,6 @@ SMALLINT
 4
 6
 
-onlyif duckdb
 query I nosort
 SELECT c.ct_id FROM cities c WHERE NOT EXISTS (SELECT r.rd_tier FROM riders r WHERE r.rd_city = c.ct_id
 EXCEPT SELECT g.rd_tier FROM riders g WHERE g.rd_tier <> 'basic') ORDER BY 1
@@ -2940,12 +2937,10 @@ SMALLINT
 5
 6
 
-# ---- DuckDB only until references two blocks out get a PR (ADR 0041's SQ9) ----
+# ---- Bindings two blocks out (ADR 0041's SQ9) ----
 
-# The innermost block reads c.ct_pop, which the middle block does not equate. antb1 refuses it at that reference ("a
-# qualified column of a query block further out than the enclosing one"). DuckDB: cities 2, 3 and 6 (no rider of city 1
-# has rd_row * 500 above 120000).
-onlyif duckdb
+# The innermost block reads c.ct_pop through the binding domain. City 1
+# has no rider whose row number times 500 exceeds its population.
 query I nosort
 SELECT c.ct_id FROM cities c WHERE c.ct_id = 6 OR EXISTS (SELECT * FROM zones z WHERE z.zn_city = c.ct_id
 AND EXISTS (SELECT * FROM riders r WHERE r.rd_city = z.zn_parent AND r.rd_row * 500 > c.ct_pop)) ORDER BY 1

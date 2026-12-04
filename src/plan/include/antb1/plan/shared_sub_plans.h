@@ -51,6 +51,9 @@ struct SharedSubPlan {
   bool require_unique_join_build = false;
   // A shared aggregate result with one or more row-preserving window stages above it.
   bool window_result = false;
+  // The estimate ruled out eager window sharing. The executor can try it after an exact
+  // aggregate shared by all these readers is available. Zero for eager producers.
+  int64_t window_bytes_per_row = 0;
   // Empty for exact matches, otherwise one equality on each member's own output column.
   std::vector<Predicate> reader_predicates;
 };
@@ -138,8 +141,9 @@ std::vector<SharedSubPlan> SharedSubPlans(const LogicalPlan& plan);
 // aggregates. An ordered inner join and a semi join can also reuse the same build result over
 // an already shared aggregate. The guarded deferred-dimension and verified Top-N alternatives
 // admit exact aggregates that differ on a grouping key.
-std::vector<SharedSubPlan> MaterializableSubPlans(const LogicalPlan& plan,
-                                                  bool share_filtered_groups = false);
+std::vector<SharedSubPlan> MaterializableSubPlans(
+    const LogicalPlan& plan, bool share_filtered_groups = false,
+    std::vector<SharedSubPlan>* deferred_windows = nullptr);
 
 // Recompute exact shares, excluding the subtrees already used by physically accepted partitions.
 // An independent fallback has no such exclusions.

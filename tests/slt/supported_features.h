@@ -254,12 +254,17 @@ enum class Feature : std::uint8_t {
   kComputedMembershipMark,    // SQ12: a computed equality key, optionally with a checked item
   kGroupedScalarValue,        // SQ13: a scalar subquery reads the enclosing grouping output
   kGroupedExistsMark,         // SQ13: an EXISTS condition reads the enclosing grouping output
-  kGroupedMembership,         // SQ13: grouped set bindings and bounded HAVING probes
-  kEnclosingAggregate,        // SQ13: an aggregate inside a subquery belongs to its enclosing block
-  kEnclosingGroupedAlias,     // SQ13: a subquery reads a grouping key alias
+  kGroupedMembership,         // SQ13: grouping output bindings and bounded HAVING probes
+  kEnclosingAggregate,        // SQ13: enclosing aggregates and local aggregates of binding keys
+  kEnclosingGroupedAlias,     // SQ13: a subquery reads a grouping alias, including after an ordinal
   kNestedGroupedScalar,       // SQ13: a scalar reads another grouped scalar stage
   kMixedWidthScalarDomain,    // SQ13: integer residuals keep each side's type in a keyless domain
-  kComputedScalarDomain,  // SQ13: safe numeric operands on either side of a keyless scalar domain
+  kComputedScalarDomain,    // SQ13: safe numeric operands on either side of a keyless scalar domain
+  kNestedGroupedCondition,  // SQ13: correlated EXISTS or membership in a correlated scalar's HAVING
+  kEnclosingAverageThreshold,  // SQ13: an enclosing integer AVG as a scalar correlation threshold
+  kCorrelatedUnion,  // SQ15: covered by setops/correlated_union.slt; generator support is pending
+  kCorrelatedSetOperations,  // SQ15: correlated EXCEPT, INTERSECT, and mixed set operations
+  kExtendedBindingDomain,    // SQ9: arguments, distant bindings, and padded joins
   // Out-of-scope marker, the last Feature (new ones go above it): never in kSupportedFeatures and
   // never generated. The harness self-tests tag their "pending" canary query with it, so that path
   // stays tested.
@@ -487,6 +492,16 @@ constexpr std::string_view FeatureName(Feature feature) {
       return "mixed_width_scalar_domain";
     case Feature::kComputedScalarDomain:
       return "computed_scalar_domain";
+    case Feature::kNestedGroupedCondition:
+      return "nested_grouped_condition";
+    case Feature::kEnclosingAverageThreshold:
+      return "enclosing_average_threshold";
+    case Feature::kCorrelatedUnion:
+      return "correlated_union";
+    case Feature::kCorrelatedSetOperations:
+      return "correlated_set_operations";
+    case Feature::kExtendedBindingDomain:
+      return "extended_binding_domain";
     case Feature::kDerivedCorrelation:
       return "derived_correlation";
     case Feature::kMixedMembershipItem:
@@ -645,6 +660,11 @@ inline constexpr FeatureSet kGeneratorPending = {
     Feature::kNestedGroupedScalar,
     Feature::kMixedWidthScalarDomain,
     Feature::kComputedScalarDomain,
+    Feature::kNestedGroupedCondition,
+    Feature::kEnclosingAverageThreshold,
+    Feature::kCorrelatedUnion,
+    Feature::kCorrelatedSetOperations,  // Covered by setops/correlated_set_operations.slt.
+    Feature::kExtendedBindingDomain,    // Covered by subqueries/binding_domains.slt.
 };
 
 // What antb1 answers today: the whole slice grammar of docs/sql-subset.md (global and grouped

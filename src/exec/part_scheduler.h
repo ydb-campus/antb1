@@ -102,6 +102,13 @@ class PartScheduler {
     return result;
   }
 
+  // Drain only the tasks already submitted. After the last one the consumer can use a
+  // different task size for the unsubmitted suffix.
+  void StopSubmitting() { num_parts_ = std::max(next_submit_, next_result_); }
+
+  // Let the consumer retry with smaller tasks instead of retrying the same task alone.
+  void set_retry_alone(bool retry_alone) { retry_alone_ = retry_alone; }
+
   // The memory-adaptive window, before the consumer's cap for its next call.
   [[nodiscard]] int64_t window() const { return window_; }
 
@@ -173,7 +180,7 @@ class PartScheduler {
     in_flight_.pop_front();
     ARROW_RETURN_NOT_OK(future.status());
     arrow::Result<T> result = shared_->TakeSlot(next_result_);
-    if (result.ok() || !result.status().IsOutOfMemory()) {
+    if (result.ok() || !retry_alone_ || !result.status().IsOutOfMemory()) {
       return result;
     }
     // Out of memory in parallel: drop the parts ahead (their memory with them; they run again
@@ -249,6 +256,7 @@ class PartScheduler {
   int64_t next_submit_ = 0;  // with an executor: the next part to submit
   int64_t next_result_ = 0;  // the next part whose result Next() returns
   bool stopped_ = false;
+  bool retry_alone_ = true;
   std::function<void()> before_retry_;
   // With an executor: parts next_result_ .. next_submit_ - 1, submitted and not yet taken.
   std::deque<arrow::Future<>> in_flight_;

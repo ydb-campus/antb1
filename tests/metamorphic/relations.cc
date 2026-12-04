@@ -2001,6 +2001,69 @@ std::vector<Relation> AllRelations() {
       }
       return probes;
     };
+    for (const auto& [name, test, feature] :
+         {std::tuple{"exists", "EXISTS", kCorrelatedExists},
+          std::tuple{"not_exists", "NOT EXISTS", kCorrelatedExists},
+          std::tuple{"in", "ct_id IN", kCorrelatedIn},
+          std::tuple{"not_in", "ct_id NOT IN", kCorrelatedIn}}) {
+      const auto query = [&](std::string_view outer_filter, std::string_view binding) {
+        return std::format(
+            "SELECT ct_id FROM cities WHERE {}{} ("
+            "SELECT rd_city FROM riders WHERE rd_city = {} AND rd_id < 10 "
+            "UNION ALL SELECT ct_id FROM cities WHERE ct_id = 5)",
+            outer_filter, test, binding);
+      };
+      r.push_back({.name = std::format("correlated_union_{}_is_its_bindings_as_literals", name),
+                   .features = SetWith(value, feature, kUnionAll, kWhereAnd),
+                   .probes = per_binding(query("", "cities.ct_id"), query("ct_id = {} AND ", "{}")),
+                   .check = FirstIsUnionOfRest()});
+    }
+    r.push_back({.name = "correlated_union_scalar_is_its_bindings_as_literals",
+                 .features = SetWith(value, kCorrelatedAggregate, kUnionAll, kMax),
+                 .probes = per_binding(
+                     "SELECT ct_id, (SELECT MAX(rd_city) FROM riders WHERE rd_city = cities.ct_id "
+                     "UNION ALL SELECT ct_id FROM cities WHERE ct_id < 0) FROM cities",
+                     "SELECT ct_id, (SELECT MAX(rd_city) FROM riders WHERE "
+                     "rd_city = {1} UNION ALL SELECT ct_id FROM cities WHERE "
+                     "ct_id < 0) FROM cities WHERE ct_id = {0}"),
+                 .check = FirstIsUnionOfRest()});
+    for (const auto& [name, operation, feature] :
+         {std::tuple{"except", "EXCEPT", kExcept}, std::tuple{"except_all", "EXCEPT ALL", kExcept},
+          std::tuple{"intersect", "INTERSECT", kIntersect},
+          std::tuple{"intersect_all", "INTERSECT ALL", kIntersect}}) {
+      const auto block = [&](std::string_view binding) {
+        return std::format(
+            "SELECT MAX(rd_city) FROM riders WHERE rd_city = {} {} "
+            "SELECT rd_city FROM riders WHERE rd_id < 30",
+            binding, operation);
+      };
+      auto features = SetWith(value, kMax, feature);
+      if (std::string_view(operation).ends_with(" ALL")) {
+        features.Add(kSetOpAll);
+      }
+      for (const auto& [consumer, test, correlation] :
+           {std::tuple{"exists", "EXISTS", kCorrelatedExists},
+            std::tuple{"not_exists", "NOT EXISTS", kCorrelatedExists},
+            std::tuple{"in", "ct_id IN", kCorrelatedIn},
+            std::tuple{"not_in", "ct_id NOT IN", kCorrelatedIn}}) {
+        r.push_back(
+            {.name = std::format("correlated_{}_{}_is_its_bindings_as_literals", name, consumer),
+             .features = SetWith(features, correlation),
+             .probes = per_binding(
+                 std::format("SELECT ct_id FROM cities WHERE {} ({})", test, block("cities.ct_id")),
+                 std::format("SELECT ct_id FROM cities WHERE ct_id = {{}} AND {} ({})", test,
+                             block("{}"))),
+             .check = FirstIsUnionOfRest()});
+      }
+      r.push_back(
+          {.name = std::format("correlated_{}_scalar_is_its_bindings_as_literals", name),
+           .features = SetWith(features, kCorrelatedAggregate),
+           .probes = per_binding(
+               std::format("SELECT ct_id, ({}) FROM cities", block("cities.ct_id")),
+               std::format("SELECT ct_id, ({}) FROM cities WHERE ct_id = {{0}}", block("{1}"))),
+           .check = FirstIsUnionOfRest()});
+    }
+
     r.push_back(
         {.name = "correlated_exists_is_its_bindings_as_literals",
          .features = SetWith(value, kColumns, kQualifiedName, kWhereAnd, kCorrelatedExists),
@@ -2009,6 +2072,26 @@ std::vector<Relation> AllRelations() {
              "cities.ct_id AND zones.zn_id > 20)",
              "SELECT ct_id FROM cities WHERE ct_id = {} AND EXISTS (SELECT * FROM zones WHERE "
              "zones.zn_city = {} AND zones.zn_id > 20)"),
+         .check = FirstIsUnionOfRest()});
+    r.push_back(
+        {.name = "argument_only_domain_is_its_bindings_as_literals",
+         .features = SetWith(value, kCorrelatedAggregate, kArithmetic, kSum),
+         .probes = per_binding(
+             "SELECT ct_id, (SELECT SUM(r.rd_row + cities.ct_id) FROM riders r WHERE r.rd_row < 3) "
+             "FROM cities",
+             "SELECT ct_id, (SELECT SUM(r.rd_row + {1}) FROM riders r WHERE r.rd_row < 3) "
+             "FROM cities WHERE ct_id = {0}"),
+         .check = FirstIsUnionOfRest()});
+    r.push_back(
+        {.name = "nested_antijoin_domain_is_its_bindings_as_literals",
+         .features = SetWith(value, kCorrelatedExists, kWhereAnd),
+         .probes = per_binding(
+             "SELECT ct_id FROM cities WHERE NOT EXISTS (SELECT 1 FROM riders r WHERE r.rd_row < 2 "
+             "AND NOT EXISTS (SELECT 1 FROM riders i WHERE i.rd_row = r.rd_row "
+             "AND i.rd_row < cities.ct_id))",
+             "SELECT ct_id FROM cities WHERE ct_id = {} AND NOT EXISTS (SELECT 1 FROM riders r "
+             "WHERE r.rd_row < 2 AND NOT EXISTS (SELECT 1 FROM riders i WHERE i.rd_row = r.rd_row "
+             "AND i.rd_row < {}))"),
          .check = FirstIsUnionOfRest()});
     r.push_back(
         {.name = "correlated_not_exists_is_its_bindings_as_literals",

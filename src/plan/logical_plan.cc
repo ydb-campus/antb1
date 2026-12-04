@@ -15,6 +15,7 @@
 #include <source_location>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -27,6 +28,7 @@
 #include "antb1/plan/literal.h"
 #include "antb1/plan/types.h"
 
+#include "logical_plan_internal.h"
 #include "predicate_domain.h"
 
 namespace antb1::plan {
@@ -308,10 +310,11 @@ struct SameNode {
 
 // The children of an expression node, in order (a null ELSE included). Every node with operands
 // must be listed: MapColumns, CollectColumns and CollectColumnIds see only what it returns.
-std::vector<ExprPtr*> Children(Expr& expr) {
-  std::vector<ExprPtr*> out;
-  const auto all = [&](std::vector<ExprPtr>& exprs) {
-    for (ExprPtr& e : exprs) {
+template <class E>
+auto Children(E& expr) {
+  std::vector<std::conditional_t<std::is_const_v<E>, const ExprPtr*, ExprPtr*>> out;
+  const auto all = [&](auto& exprs) {
+    for (auto& e : exprs) {
       out.push_back(&e);
     }
   };
@@ -406,8 +409,7 @@ void CollectColumns(const Expr& expr, std::vector<int>& out) {
   if (const auto* column = std::get_if<ColumnExpr>(&expr.node)) {
     out.push_back(column->index);
   }
-  Expr copy = expr;  // Children takes a mutable node; the copy shares the children
-  for (const ExprPtr* child : Children(copy)) {
+  for (const ExprPtr* child : Children(expr)) {
     if (*child != nullptr) {
       CollectColumns(**child, out);
     }
@@ -418,8 +420,7 @@ void CollectColumnIds(const Expr& expr, std::vector<ColumnId>& out) {
   if (const auto* column = std::get_if<ColumnExpr>(&expr.node)) {
     out.push_back(column->id);
   }
-  Expr copy = expr;  // Children takes a mutable node; the copy shares the children
-  for (const ExprPtr* child : Children(copy)) {
+  for (const ExprPtr* child : Children(expr)) {
     if (*child != nullptr) {
       CollectColumnIds(**child, out);
     }
@@ -871,10 +872,14 @@ struct OutputIdsOf {
 struct IdsOfNode {
   std::set<ColumnId>& reads;
   std::set<ColumnId>& defines;
+  std::map<ColumnId, BoundColumn>* columns = nullptr;
 
   void Read(const BoundColumn& column) const {
     if (column.id != kNoColumnId) {
       reads.insert(column.id);
+      if (columns != nullptr) {
+        columns->try_emplace(column.id, column);
+      }
     }
   }
   void Read(const std::optional<BoundColumn>& column) const {
@@ -884,6 +889,15 @@ struct IdsOfNode {
   }
   void Read(const ExprPtr& expr) const {
     if (expr == nullptr) {
+      return;
+    }
+    if (columns != nullptr) {
+      if (const auto* column = std::get_if<ColumnExpr>(&expr->node)) {
+        Read(BoundColumn{.id = column->id, .name = expr->name, .type = expr->type});
+      }
+      for (const ExprPtr* child : Children(*expr)) {
+        Read(*child);
+      }
       return;
     }
     std::vector<ColumnId> ids;
@@ -1018,11 +1032,11 @@ struct IdsOfNode {
   }
 };
 
-void CollectIds(const LogicalNode& node, std::set<ColumnId>& reads, std::set<ColumnId>& defines) {
-  std::visit(IdsOfNode{.reads = reads, .defines = defines}, node);
+void CollectIds(const LogicalNode& node, IdsOfNode visitor) {
+  std::visit(visitor, node);
   for (const LogicalNodePtr& input : InputsOf(node)) {
     if (input != nullptr) {
-      CollectIds(*input, reads, defines);
+      CollectIds(*input, visitor);
     }
   }
 }
@@ -1630,7 +1644,7 @@ LogicalNodePtr FilterGroupedProbe(const FilterNode& filter, GroupedProbeFilterMo
 ColumnId MaxColumnId(const LogicalNode& node) {
   std::set<ColumnId> reads;
   std::set<ColumnId> defines;
-  CollectIds(node, reads, defines);
+  CollectIds(node, IdsOfNode{.reads = reads, .defines = defines});
   const ColumnId read = reads.empty() ? kNoColumnId : *reads.rbegin();
   const ColumnId defined = defines.empty() ? kNoColumnId : *defines.rbegin();
   return std::max(read, defined);
@@ -1639,9 +1653,23 @@ ColumnId MaxColumnId(const LogicalNode& node) {
 std::vector<ColumnId> FreeVariables(const LogicalNode& node) {
   std::set<ColumnId> reads;
   std::set<ColumnId> defines;
-  CollectIds(node, reads, defines);
+  CollectIds(node, IdsOfNode{.reads = reads, .defines = defines});
   std::vector<ColumnId> free;
   std::ranges::set_difference(reads, defines, std::back_inserter(free));
+  return free;
+}
+
+std::vector<BoundColumn> DescribeFreeVariables(const LogicalNode& node) {
+  std::set<ColumnId> reads;
+  std::set<ColumnId> defines;
+  std::map<ColumnId, BoundColumn> columns;
+  CollectIds(node, IdsOfNode{.reads = reads, .defines = defines, .columns = &columns});
+  std::vector<BoundColumn> free;
+  for (auto& [id, column] : columns) {
+    if (!defines.contains(id)) {
+      free.push_back(std::move(column));
+    }
+  }
   return free;
 }
 
@@ -1659,7 +1687,7 @@ struct FreshIds {
   ColumnId* last_id;
 
   ColumnId Mint(ColumnId id) const {
-    if (id == kNoColumnId) {
+    if (id == kNoColumnId || last_id == nullptr) {
       return id;
     }
     *last_id = ColumnId{std::to_underlying(*last_id) + 1};
@@ -1837,7 +1865,7 @@ struct FreshIds {
 };
 
 LogicalNodePtr Cloned(const LogicalNodePtr& node, std::map<ColumnId, ColumnId>& renamed,
-                      ColumnId& last_id) {
+                      ColumnId* last_id) {
   if (node == nullptr) {
     return node;
   }
@@ -1848,7 +1876,7 @@ LogicalNodePtr Cloned(const LogicalNodePtr& node, std::map<ColumnId, ColumnId>& 
   for (const LogicalNodePtr& input : InputsOf(*node)) {
     inputs.push_back(Cloned(input, renamed, last_id));
   }
-  const LogicalNode here = std::visit(FreshIds{.renamed = &renamed, .last_id = &last_id}, *node);
+  const LogicalNode here = std::visit(FreshIds{.renamed = &renamed, .last_id = last_id}, *node);
   return inputs.empty() ? MakeNode(here) : WithInputs(here, std::move(inputs));
 }
 
@@ -1856,7 +1884,12 @@ LogicalNodePtr Cloned(const LogicalNodePtr& node, std::map<ColumnId, ColumnId>& 
 
 LogicalNodePtr CloneWithFreshIds(const LogicalNodePtr& node, ColumnId& last_id) {
   std::map<ColumnId, ColumnId> renamed;
-  return Cloned(node, renamed, last_id);
+  return Cloned(node, renamed, &last_id);
+}
+
+LogicalNodePtr RebindFreeColumns(const LogicalNodePtr& node,
+                                 std::map<ColumnId, ColumnId> bindings) {
+  return Cloned(node, bindings, nullptr);
 }
 
 LogicalNodePtr ResolveSubtreePositions(const LogicalNodePtr& node, std::source_location location) {

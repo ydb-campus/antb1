@@ -184,9 +184,8 @@ struct PartGroups {
 enum class LocalGroupLayout { kAdaptive, kSingle, kPartitioned, kCardinality };
 
 // Makes the PartGroups of one task, batch by batch. An ordinary task covers one part.
-// After its first kRouteDecisionRows rows (or batch), a part
-// whose groups are more than 1/4 of its rows stops aggregating on its own and routes its other rows
-// to the partitions, when its keys and calls allow it (MayRouteRows).
+// An ordinary task that does not reduce its first batch enough can route its remaining rows
+// to the partitions (MayRouteRows). Multi-part tasks aggregate all their rows locally.
 class PartGrouper {
  public:
   static arrow::Result<PartGrouper> Make(const std::vector<plan::BoundColumn>& keys,
@@ -196,6 +195,7 @@ class PartGrouper {
                                          const RoutedSums* routed_sums = nullptr);
   void SetRoutingKey(std::optional<std::size_t> key) { groups_->table->set_routing_key(key); }
   void KeepGroupingLocally() { decided_ = true; }
+  [[nodiscard]] std::uint32_t local_group_count() const { return groups_->table->num_groups(); }
   arrow::Status Add(const Batch& batch, ProfileNode* profile);
   // Adds a batch's rows (without a selection).
   arrow::Status Add(const arrow::RecordBatch& rows, ProfileNode* profile);
@@ -237,6 +237,7 @@ class PartGroupAggregateOperator final : public PartSink {
                              std::optional<PartitionTopN> top_n = std::nullopt,
                              LocalGroupLayout layout = LocalGroupLayout::kAdaptive);
   ~PartGroupAggregateOperator() override;
+  void SetEncodedStringKeys() { encoded_string_keys_ = true; }
   void SplitDomains(std::vector<PredicateEvaluator> predicates, ProfileNode* counters) {
     domain_predicates_ = std::move(predicates);
     domain_counters_ = counters;
@@ -265,6 +266,7 @@ class PartGroupAggregateOperator final : public PartSink {
     // A split producer routes rows into two independent part tables. A reader sees the
     // same grouping order and the same per-part subtotals as in its standalone aggregation.
     std::shared_ptr<PartGroups> second;
+    std::uint32_t first_part_groups = 0;
   };
 
   using GroupTask = std::function<arrow::Result<PartTable>(int64_t begin, int64_t end,
@@ -279,6 +281,7 @@ class PartGroupAggregateOperator final : public PartSink {
   std::shared_ptr<arrow::Schema> schema_;
   std::optional<PartitionTopN> top_n_;
   LocalGroupLayout requested_layout_;
+  bool encoded_string_keys_ = false;
   std::shared_ptr<const RoutedSums> routed_sums_;
   std::vector<PredicateEvaluator> domain_predicates_;
   ProfileNode* domain_counters_ = nullptr;
@@ -294,8 +297,9 @@ class PartGroupAggregateOperator final : public PartSink {
   std::size_t next_table_ = 0;  // the partition being emitted
   std::size_t next_chunk_ = 0;  // and its next batch
   std::size_t built_ = 0;       // the partitions whose rows are built
-  int64_t parts_per_task_ = 1;
-  bool sampling_groups_ = false;
+  int64_t sample_parts_ = 0;
+  int64_t group_parts_per_task_ = 1;
+  std::atomic<bool>* multi_part_grouping_used_ = nullptr;
   GroupTask group_task_;
   std::size_t threads_ = 1;
   bool opened_ = false;

@@ -122,15 +122,13 @@ INTEGER
 
 # ---- a subquery over a UNION ALL (ADR 0036's X6) ----
 
-# A set operation with a correlated arm waits for ADR 0041's SQ15; a scalar's, an EXISTS's and an IN's with uncorrelated
-# arms are answered (SQ4a and SQ7b; more in cases/subqueries/values.slt, exists.slt and in_forms.slt).
+# Subqueries over set operations include independent arms (SQ4a and SQ7b) and correlated arms (SQ15).
 query I nosort
 SELECT COUNT(*) FROM trips WHERE tr_pickup IN (SELECT zn_id FROM zones WHERE zn_id < 3 UNION ALL SELECT ct_id FROM cities)
 ----
 BIGINT
 420
 
-pending SQ15
 query I nosort
 SELECT COUNT(*) FROM cities AS c WHERE EXISTS (SELECT * FROM zones AS z WHERE z.zn_city = c.ct_id UNION ALL SELECT * FROM zones AS z WHERE z.zn_id = c.ct_id)
 ----

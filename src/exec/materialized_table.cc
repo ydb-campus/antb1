@@ -243,7 +243,8 @@ void MaterializedTable::Reset(MemoryBudget* budget, arrow::MemoryPool* pool) {
   filled_ = false;
 }
 
-arrow::Result<bool> MaterializedTable::TryAppend(std::shared_ptr<arrow::RecordBatch> batch) {
+arrow::Result<bool> MaterializedTable::TryAppend(std::shared_ptr<arrow::RecordBatch> batch,
+                                                 int64_t max_bytes) {
   const std::scoped_lock lock(mutex_);
   if (batches_ == nullptr || filled_) {
     return arrow::Status::Invalid("a shared sub-plan is not being filled");
@@ -285,7 +286,7 @@ arrow::Result<bool> MaterializedTable::TryAppend(std::shared_ptr<arrow::RecordBa
   constexpr auto kEntryBytes = static_cast<int64_t>(sizeof(std::shared_ptr<arrow::RecordBatch>));
   const auto remaining = [&] {
     const auto rank_bytes = storage.rank_layout ? storage.rank_layout->bytes() : 0;
-    return kMaxBytes - storage.payload.bytes() - storage.index.bytes() - rank_bytes;
+    return max_bytes - storage.payload.bytes() - storage.index.bytes() - rank_bytes;
   };
   if (bytes > remaining() - metadata - kEntryBytes) {
     return false;
@@ -303,6 +304,15 @@ arrow::Result<bool> MaterializedTable::TryAppend(std::shared_ptr<arrow::RecordBa
   storage.rows.push_back(std::move(batch));
   rows_ += storage.rows.back()->num_rows();
   return true;
+}
+
+int64_t MaterializedTable::retained_bytes() const {
+  const std::scoped_lock lock(mutex_);
+  if (batches_ == nullptr) {
+    return 0;
+  }
+  const auto rank_bytes = batches_->rank_layout ? batches_->rank_layout->bytes() : 0;
+  return batches_->payload.bytes() + batches_->index.bytes() + rank_bytes;
 }
 
 void MaterializedTable::Release() {

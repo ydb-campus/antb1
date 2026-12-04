@@ -11,6 +11,7 @@
 #include <cstring>
 #include <exception>
 #include <functional>
+#include <latch>
 #include <limits>
 #include <map>
 #include <memory>
@@ -1925,16 +1926,186 @@ TEST_F(PartOperatorsTest, MultiPartGroupingCapacityRefusalCanBeRetried) {
     return std::make_unique<TableScanOperator>(table, std::vector<int>{0}, part);
   };
   const GroupAggregateOperator serial(pipeline(0).ValueOrDie(), {key}, {sum});
-  const auto run = [&](std::atomic<bool>* used) {
-    PartGroupAggregateOperator op(pipeline, kScenarioParts, 1, {key}, {sum},
-                                  serial.output_schema());
-    return Drain(op, {.multi_part_grouping_used = used});
-  };
+  ProfileNode profile;
+  PartGroupAggregateOperator op(pipeline, kScenarioParts, 1, {key}, {sum}, serial.output_schema());
+  op.set_profile(&profile);
   std::atomic<bool> used = false;
-  const auto speculative = run(&used);
+  EXPECT_EQ(Drain(op, {.multi_part_grouping_used = &used}).status(), capacity);
   EXPECT_TRUE(used.load());
-  EXPECT_TRUE(speculative.status().IsOutOfMemory()) << speculative.status();
-  EXPECT_EQ(run(nullptr).status(), capacity);
+  EXPECT_EQ(MetricValue(profile, "group_task_retries"), 1);
+}
+
+void CheckMultiPartGrouping(arrow::internal::Executor* executor) {
+  constexpr int64_t kPartRows = 1024;
+  constexpr int64_t kSample = 4;
+  constexpr int64_t kStride = 32;
+  constexpr int64_t kScenarioParts = kSample + (int64_t{4} * kThreads * kStride) + 5;
+  constexpr int64_t kLimit = int64_t{32} * 1024 * 1024;
+  constexpr int64_t kFailedPart = kSample + kStride + 1;
+  constexpr int64_t kAheadPart = kSample + (2 * kStride);
+  const auto decimal = LogicalType::Decimal(12, 2);
+  const auto schema = arrow::schema(
+      {arrow::field("k", arrow::int64()), arrow::field("a", arrow::int64()),
+       arrow::field("b", arrow::int32()), arrow::field("c", arrow::int16()),
+       arrow::field("d", arrow::uint16()), arrow::field("e", plan::ToArrow(decimal))});
+  const auto key = Column(0, "k", LogicalType::kBigInt);
+  const std::vector<plan::AggregateCall> sums = {{.kind = plan::AggKind::kSum,
+                                                  .arg = Column(1, "a", LogicalType::kBigInt),
+                                                  .type = LogicalType::kHugeInt},
+                                                 {.kind = plan::AggKind::kSum,
+                                                  .arg = Column(2, "b", LogicalType::kInteger),
+                                                  .type = LogicalType::kHugeInt},
+                                                 {.kind = plan::AggKind::kSum,
+                                                  .arg = Column(3, "c", LogicalType::kSmallInt),
+                                                  .type = LogicalType::kHugeInt},
+                                                 {.kind = plan::AggKind::kSum,
+                                                  .arg = Column(4, "d", LogicalType::kUSmallInt),
+                                                  .type = LogicalType::kHugeInt},
+                                                 {.kind = plan::AggKind::kSum,
+                                                  .arg = Column(5, "e", decimal),
+                                                  .type = LogicalType::Decimal(38, 2)}};
+  std::vector<std::optional<int64_t>> keys;
+  arrow::Int64Builder a;
+  arrow::Int32Builder b;
+  arrow::Int16Builder c;
+  arrow::UInt16Builder d;
+  arrow::Decimal64Builder e(plan::ToArrow(decimal));
+  for (int16_t i = 0; i < kPartRows; ++i) {
+    keys.emplace_back(i % 11 == 0 ? std::nullopt : std::optional<int64_t>(i % 7));
+    const bool null = i % 7 == 0 || i % 5 == 0;
+    ASSERT_TRUE((null ? a.AppendNull() : a.Append(i - 700)).ok());
+    ASSERT_TRUE((null ? b.AppendNull() : b.Append(i - 600)).ok());
+    ASSERT_TRUE((null ? c.AppendNull() : c.Append(i)).ok());
+    ASSERT_TRUE((null ? d.AppendNull() : d.Append(Narrow<std::uint16_t>(i))).ok());
+    ASSERT_TRUE((null ? e.AppendNull() : e.Append(arrow::Decimal64(i - 500))).ok());
+  }
+  const auto dense = arrow::RecordBatch::Make(
+      schema, kPartRows,
+      {Int64s(keys), a.Finish().ValueOrDie(), b.Finish().ValueOrDie(), c.Finish().ValueOrDie(),
+       d.Finish().ValueOrDie(), e.Finish().ValueOrDie()});
+  enum class Scenario {
+    kReuse,
+    kSampleDisjoint,
+    kSampleShort,
+    kSamplePressure,
+    kTailDistinct,
+    kTaskPressure,
+    kTaskRefusal
+  };
+  for (auto scenario : {Scenario::kReuse, Scenario::kSampleDisjoint, Scenario::kSampleShort,
+                        Scenario::kSamplePressure, Scenario::kTailDistinct, Scenario::kTaskPressure,
+                        Scenario::kTaskRefusal}) {
+    SCOPED_TRACE(static_cast<int>(scenario));
+    arrow::RecordBatchVector parts(kScenarioParts, dense);
+    if (scenario == Scenario::kReuse) {
+      std::fill_n(parts.begin() + kSample, kStride, dense->Slice(0, 0));
+    }
+    if (scenario == Scenario::kSampleDisjoint || scenario == Scenario::kSampleShort) {
+      for (int64_t part = 0; part < kSample; ++part) {
+        auto& batch = parts[Narrow<std::size_t>(part)];
+        batch = scenario == Scenario::kSampleShort
+                    ? dense->Slice(0, 256)
+                    : dense
+                          ->SetColumn(0, schema->field(0),
+                                      Int64s(std::vector<std::optional<int64_t>>(kPartRows, part)))
+                          .ValueOrDie();
+      }
+    }
+    if (scenario == Scenario::kTailDistinct) {
+      for (int64_t part = kSample; part < kSample + kStride; ++part) {
+        std::vector<std::optional<int64_t>> unique;
+        unique.reserve(kPartRows);
+        for (int64_t row = 0; row < kPartRows; ++row) {
+          unique.emplace_back((part * kPartRows) + row);
+        }
+        parts[Narrow<std::size_t>(part)] =
+            dense->SetColumn(0, schema->field(0), Int64s(unique)).ValueOrDie();
+      }
+    }
+    const auto table = std::make_shared<MemoryTable>(schema, std::move(parts), true);
+    std::array<std::atomic<int>, kScenarioParts> visits{};
+    std::latch ahead(1);
+    MemoryBudget memory(kLimit);
+    MemoryReservation pressure;
+    pressure.Reset(&memory);
+    std::atomic<bool> used = false;
+    const auto run = [&](ProfileNode& profile, std::atomic<bool>* enabled) {
+      const PartPipeline pipeline = [&](int64_t part) -> arrow::Result<std::unique_ptr<Operator>> {
+        if (enabled != nullptr) {
+          const auto visit = ++visits.at(Narrow<std::size_t>(part));
+          if (scenario == Scenario::kTaskRefusal && visit == 1) {
+            if (part == kAheadPart) {
+              ahead.count_down();
+            }
+            if (part == kFailedPart) {
+              ahead.wait();  // A later task is already running when the budget refuses this one.
+              auto allocation = arrow::AllocateBuffer(kLimit, &memory);
+              return allocation.ok() ? arrow::Status::Invalid("expected a budget refusal")
+                                     : allocation.status();
+            }
+          }
+          if ((scenario == Scenario::kSamplePressure && part == kSample - 1) ||
+              (scenario == Scenario::kTaskPressure && part == kSample)) {
+            ARROW_RETURN_NOT_OK(pressure.Resize((kLimit / 2) + 1));
+          }
+        }
+        return std::make_unique<TableScanOperator>(table, std::vector<int>{0, 1, 2, 3, 4, 5}, part);
+      };
+      const GroupAggregateOperator serial(
+          std::make_unique<TableScanOperator>(table, std::vector<int>{0, 1, 2, 3, 4, 5}, 0), {key},
+          sums);
+      PartGroupAggregateOperator op(pipeline, kScenarioParts, schema->num_fields(), {key}, sums,
+                                    serial.output_schema());
+      op.set_profile(&profile);
+      return Drain(op, {.pool = &memory,
+                        .executor = executor,
+                        .threads = kThreads,
+                        .budget = &memory,
+                        .multi_part_grouping_used = enabled});
+    };
+    ProfileNode baseline;
+    ProfileNode profile;
+    {
+      const auto expected = run(baseline, nullptr);
+      ASSERT_TRUE(expected.ok()) << expected.status();
+      const auto result = run(profile, &used);
+      ASSERT_TRUE(result.ok()) << result.status();
+      EXPECT_TRUE((*result)->Equals(**expected));
+      if (scenario == Scenario::kTaskRefusal) {
+        EXPECT_EQ(visits[kSample].load(), 1);
+        EXPECT_EQ(visits[kFailedPart - 1].load(), 2);
+        EXPECT_EQ(visits[kAheadPart].load(), 2);
+      } else if (scenario == Scenario::kTailDistinct) {
+        EXPECT_EQ(visits[kSample].load(), 2);
+        EXPECT_TRUE(
+            std::ranges::all_of(visits, [](const auto& count) { return count.load() >= 1; }));
+      } else {
+        EXPECT_TRUE(
+            std::ranges::all_of(visits, [](const auto& count) { return count.load() == 1; }));
+      }
+    }
+    pressure.Release();
+    EXPECT_EQ(memory.bytes_allocated(), 0);
+    const bool reuse = scenario == Scenario::kReuse || scenario == Scenario::kTailDistinct ||
+                       scenario == Scenario::kTaskPressure || scenario == Scenario::kTaskRefusal;
+    EXPECT_EQ(used.load(), reuse);
+    EXPECT_EQ(MetricValue(profile, "group_parts_per_task"), reuse ? kStride : 0);
+    EXPECT_EQ(MetricValue(profile, "group_task_retries"),
+              scenario == Scenario::kTaskRefusal ? 1 : 0);
+    const bool downgraded =
+        scenario == Scenario::kTailDistinct || scenario == Scenario::kTaskPressure;
+    EXPECT_EQ(MetricValue(profile, "group_task_downgrades"), downgraded ? 1 : 0);
+    if (scenario == Scenario::kSampleDisjoint) {
+      EXPECT_EQ(MetricValue(profile, "group_sample_local_groups"), kSample);
+      EXPECT_EQ(MetricValue(profile, "group_sample_groups"), kSample);
+    }
+    if (scenario == Scenario::kSampleShort || scenario == Scenario::kSamplePressure) {
+      EXPECT_EQ(MetricValue(profile, "group_sample_rows"),
+                kSample * (scenario == Scenario::kSampleShort ? 256 : kPartRows));
+      EXPECT_EQ(MetricValue(profile, "group_sample_groups"), 0);
+      EXPECT_EQ(MetricValue(profile, "wide_scan_parts"), kScenarioParts - 1);
+    }
+  }
 }
 
 // PartsOf can prune every part before Open. None of the grouping policies needs an index.
@@ -1971,6 +2142,7 @@ TEST_F(PartOperatorsTest, GroupingPerPartMergesInPartOrder) {
   const auto pool = Pool();
   CheckLocalGroupLayouts(pool.get());
   CheckMixedCardinalityParts(pool.get());
+  CheckMultiPartGrouping(pool.get());
   const auto k = Column(0, "k", LogicalType::kDouble);
   const auto g = Column(1, "g", LogicalType::kBigInt);
   const auto str = Column(2, "s", LogicalType::kVarchar);
@@ -3366,6 +3538,81 @@ void CheckGroupScanLookahead(arrow::internal::Executor* executor) {
   EXPECT_EQ(MetricValue(profile, "wide_scan_parts"), 0);
 }
 
+void CheckSharedLocalGroupTables(arrow::internal::Executor* executor) {
+  constexpr int64_t kParts = (4 * int64_t{kThreads} * 16) + 5;
+  constexpr int64_t kRowsPerPart = 1024;
+  constexpr int64_t kUniqueParts = 4;
+  const auto schema =
+      arrow::schema({arrow::field("k", arrow::int64()), arrow::field("s", arrow::utf8())});
+  const std::vector<plan::BoundColumn> keys{Column(0, "k", LogicalType::kBigInt),
+                                            Column(1, "s", LogicalType::kVarchar)};
+  const plan::AggregateCall sum{
+      .kind = plan::AggKind::kSum, .arg = keys.front(), .type = LogicalType::kHugeInt};
+  const std::vector<plan::AggregateCall> aggregates{
+      sum, {.kind = plan::AggKind::kCountStar, .type = LogicalType::kBigInt}};
+  const auto strings = arrow::MakeArrayOfNull(arrow::utf8(), kRowsPerPart).ValueOrDie();
+  const auto batch = [&](const std::vector<std::optional<int64_t>>& values) {
+    return arrow::RecordBatch::Make(schema, kRowsPerPart, {Int64s(values), strings});
+  };
+  std::array<std::shared_ptr<arrow::RecordBatch>, 2> alternating{
+      batch(std::vector<std::optional<int64_t>>(kRowsPerPart, 1)),
+      batch(std::vector<std::optional<int64_t>>(kRowsPerPart, 2))};
+  std::array<std::shared_ptr<arrow::RecordBatch>, kUniqueParts> unique;
+  for (std::size_t part = 0; part < unique.size(); ++part) {
+    std::vector<std::optional<int64_t>> values;
+    values.reserve(kRowsPerPart);
+    for (int64_t row = 0; row < kRowsPerPart; ++row) {
+      values.emplace_back(3 + (Narrow<int64_t>(part) * kRowsPerPart) + row);
+    }
+    unique[part] = batch(values);
+  }
+  const auto output = GroupAggregateSchema(keys, aggregates);
+  const auto run = [&](arrow::internal::Executor* pool, const arrow::Status& refusal,
+                       bool unique_sample, ProfileNode& profile) {
+    std::atomic<int> attempts = 0;
+    const PartPipeline pipeline = [&](int64_t part) -> arrow::Result<std::unique_ptr<Operator>> {
+      if (!refusal.ok() && part == 33 && attempts.fetch_add(1, std::memory_order_relaxed) == 0) {
+        return refusal;
+      }
+      const auto i = Narrow<std::size_t>(part);
+      auto rows = unique_sample && i < unique.size() ? unique[i] : alternating[i % 2];
+      return std::make_unique<testing::ScriptedSource>(
+          schema, std::vector<Batch>{{.data = std::move(rows)}});
+    };
+    PartGroupAggregateOperator op(pipeline, kParts, 2, keys, aggregates, output);
+    op.set_profile(&profile);
+    std::atomic<bool> used = false;
+    return Drain(op, {.executor = pool,
+                      .threads = pool == nullptr ? 1 : kThreads,
+                      .multi_part_grouping_used = pool == nullptr ? nullptr : &used});
+  };
+  ProfileNode single;
+  const auto expected = run(nullptr, arrow::Status::OK(), false, single);
+  ASSERT_TRUE(expected.ok()) << expected.status();
+  for (const auto& status : {arrow::Status::OK(), arrow::Status::OutOfMemory("group task budget"),
+                             arrow::Status::CapacityError("group task capacity")}) {
+    SCOPED_TRACE(status);
+    ProfileNode profile;
+    const auto actual = run(executor, status, false, profile);
+    ASSERT_TRUE(actual.ok()) << actual.status();
+    EXPECT_TRUE((*actual)->Equals(**expected));
+    EXPECT_EQ(MetricValue(profile, "group_parts_per_task"), 16);
+    EXPECT_EQ(MetricValue(profile, "group_task_backlog"), kThreads);
+    EXPECT_EQ(MetricValue(profile, "group_task_retries"), status.ok() ? 0 : 1);
+    EXPECT_EQ(MetricValue(profile, "local_groups"), status.ok() ? 37 : kParts - 14);
+    EXPECT_EQ(MetricValue(profile, "local_rows"), kRowsPerPart * kParts);
+  }
+  ProfileNode unique_serial;
+  const auto plain = run(nullptr, arrow::Status::OK(), true, unique_serial);
+  ASSERT_TRUE(plain.ok()) << plain.status();
+  ProfileNode unique_parallel;
+  const auto declined = run(executor, arrow::Status::OK(), true, unique_parallel);
+  ASSERT_TRUE(declined.ok()) << declined.status();
+  EXPECT_TRUE(SameRows(*SortedRows(*declined), *SortedRows(*plain)));
+  EXPECT_EQ(MetricValue(unique_parallel, "group_parts_per_task"), 0);
+  EXPECT_EQ(MetricValue(unique_parallel, "group_sample_groups"), kUniqueParts * kRowsPerPart);
+}
+
 // A part whose first batch hardly reduces sends its other rows straight to the partitions: the
 // groups are those of the serial GROUP BY (as a set) and the same on any number of threads, byte
 // for byte, for unique and repeated keys, DOUBLE keys (-0.0 with 0.0, one NaN), NULL keys and every
@@ -3374,6 +3621,7 @@ void CheckGroupScanLookahead(arrow::internal::Executor* executor) {
 TEST_F(PartOperatorsTest, RoutedRowsGiveTheSameGroups) {
   const auto pool = Pool();
   CheckGroupScanLookahead(pool.get());
+  CheckSharedLocalGroupTables(pool.get());
   const auto u = Column(0, "u", LogicalType::kBigInt);
   const auto k = Column(1, "k", LogicalType::kBigInt);
   const auto d = Column(2, "d", LogicalType::kDouble);

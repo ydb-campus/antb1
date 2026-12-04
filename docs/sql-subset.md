@@ -90,7 +90,10 @@ SELECT date_trunc('month', tr_day) AS m, MIN(tr_fare) FROM trips GROUP BY 1 ORDE
   an inner `ON` (ADR 0041's SQ5a), and in the select items, `ORDER BY`, `GROUP BY` keys and aggregate arguments that
   read a column, in any block (SQ5b). Supported inner plans include ungrouped aggregates and grouped or plain
   subqueries with supported correlation. A scalar returns NULL for no row and rejects more than one row.
-  `LIMIT` and `OFFSET` in a correlated scalar still exit 4. Above grouping it can read the enclosing
+  A correlated scalar can use a positive limit with zero offset when every grouping key is a bare
+  enclosing column. In a grouped value slot, a static aggregate without a sort also qualifies.
+  Limits and offsets that can select or omit rows within a binding exit 4.
+  Above grouping it can read the enclosing
   block's grouped FROM columns in `HAVING`, a select item or `ORDER BY` (SQ13). A rolled-up key supplies NULL.
   A correlated reference to an ungrouped column is a bind error. A subquery can also read a supported
   aggregate of its immediate enclosing block (SQ13). Above a global aggregation the subquery can only
@@ -105,7 +108,9 @@ SELECT date_trunc('month', tr_day) AS m, MIN(tr_fare) FROM trips GROUP BY 1 ORDE
   that the subquery also reads. Dividing an integer binding by a positive integer literal compares
   in DOUBLE and keeps the original integer binding as the key. The binding source must be safe to
   replay and order independent. The independent inner input must also be safe to evaluate before
-  comparing any rows.
+  comparing any rows. An order-independent AVG of enclosing integer inputs can supply a DOUBLE
+  inequality threshold. Its domain uses the enclosing hashable grouping keys and a NULL-equal
+  threshold comparison to join the results back.
   A grouped block can expose a grouping key through an explicit select alias. A subquery in the
   select list can use an earlier alias, one in `ORDER BY` can use any alias, and one in `HAVING` can use
   an alias named by a bare `GROUP BY` key. The subquery's own columns take precedence. An unqualified
@@ -113,7 +118,10 @@ SELECT date_trunc('month', tr_day) AS m, MIN(tr_fare) FROM trips GROUP BY 1 ORDE
   and a FROM column is a bind error. A qualified reference can read the grouped FROM column.
   Aliases of other select expressions and aliases inside an enclosing aggregate's argument still exit 4.
   A bare name that refers to a whole FROM row also exits 4. If a GROUP BY ordinal precedes the same
-  item's alias among the grouping keys, correlation through that alias exits 4.
+  item's named key, the alias reads DuckDB's duplicate grouping key, INTEGER 42, or NULL when a
+  grouping set omits that key. The selected item still reads its original grouping key. A written
+  INTEGER literal `42` above grouping reads the last synthesized key and follows its NULL padding.
+  A function argument that requires a constant, such as ROUND precision, still requires a constant.
   Other unsupported placements exit 4, including an `IN` subquery outside a condition (a BOOLEAN value,
   `SELECT x IN (query)` or `(x IN (query)) IS NULL`), one whose `x` is the `NULL` literal, reads an enclosing
   block or is correlated, every quantified comparison but `= ANY`, `= SOME` and `<> ALL` (or `!= ALL`) over a
@@ -372,10 +380,20 @@ whole statement, a derived table's query and a CTE's query ([Binding](#binding))
 and `OFFSET` -- the outermost compound's, or a parenthesized one's -- are unsupported (exit code 4) at the first of
 them, after any construct in its branches that is unsupported anyway, until ADR 0036's X5; a parenthesized block's own
 are answered. A compound as the query of a scalar or `EXISTS` subquery is answered where no arm reads an enclosing
-block (X6, [ADR 0041](adr/0041-subqueries-and-decorrelation.md)'s SQ4a); one with such an arm is unsupported at the
-subquery's `EXISTS` or `(`, until SQ15; so is a compound as the query of an `IN` subquery, which is answered where
-no arm reads an enclosing block (SQ7b). A compound in the FROM list of a subquery's query is answered. A
-compound in a CTE that nothing references is never checked or bound, tail included, as no such CTE is.
+block (X6, [ADR 0041](adr/0041-subqueries-and-decorrelation.md)'s SQ4a). An uncorrelated membership subquery can
+also read a compound (SQ7b). Correlated `UNION`, `EXCEPT`, and `INTERSECT` work in scalar, existence, and
+membership subqueries (SQ15), in both ALL and DISTINCT forms and in mixed expressions. Every arm evaluates for the
+enclosing binding. DISTINCT operations compare rows within that binding, and ALL operations use each arm's
+multiplicity within that binding. A scalar checks cardinality after the whole expression. A static aggregate arm
+produces one row on an empty binding unless its HAVING rejects that row (see D40). An empty set and NULL items
+follow the usual membership rules.
+The binding keys must support hash equality, and both the binding source and the arms must be safe to evaluate
+before the join back. A correlated arm can filter, project and aggregate. Membership marks also require a set that
+can be replayed safely. An independently limited arm can therefore cause a membership mark to exit 4. Per-binding
+limits, correlated joins and grouping sets inside an arm still exit 4. An independent set expression on one side
+of `UNION ALL` is supported.
+A compound in the FROM list of a subquery's query is answered. A compound in a CTE that nothing references
+is never checked or bound, tail included, as no such CTE is.
 
 Lexical rules: an `identifier` is a letter or `_` followed by letters, digits or `_`, or any text in double quotes
 (`""` escapes a quote); a `string_literal` is text in single quotes (`''` escapes a quote); an `integer` is a
@@ -601,12 +619,22 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
   `GROUP BY` reject it as a bind error (exit code 1), at the aggregate call. These clause errors also apply to
   an outer aggregate written in the subquery's `HAVING`. An aggregate owned by the immediate enclosing
   select list, `HAVING` or `ORDER BY` runs in that block (SQ13), including when it is the only aggregate of
-  the block and makes that block a global aggregation. Existing correlated plan requirements still apply.
+  the block and makes that block a global aggregation. A subquery can group entirely by bare columns
+  of its immediate enclosing block. An aggregate argument that matches the written key, including
+  its qualification, can make the aggregate local to the subquery. If no inner equality supplies the keys,
+  the planner attaches distinct outer bindings to the inner input and joins the groups back using
+  NULL-equal keys. Empty inner input produces no group, so a scalar over it returns NULL.
+  Existing correlated plan and input safety requirements still apply.
   An aggregate in a subquery's `WHERE` or `ON` is a parse error (exit code 1) unless a
   subquery around it stands in `HAVING`, the select list or `ORDER BY`; there it belongs to the nearest block whose
   columns its argument reads (ADR 0041's decision 23). One of an enclosing block whose subquery stands in that block's
   `HAVING`, select list or `ORDER BY` is an outer aggregate. SQ13 evaluates it in the immediate enclosing block.
-  An aggregate owned by a more distant block still exits 4. One whose subquery stands in the owner's
+  A child subquery that reads only an aggregate owned two blocks out can supply a scalar value in
+  the middle block's aggregate argument, WHERE or HAVING, or an EXISTS or NOT EXISTS test in its WHERE. Its
+  independent inputs must be safe to evaluate once per binding. A middle HAVING over an independent
+  static aggregate applies after that aggregate, including its row over empty input.
+  When existence enables an entire independent input to COUNT(*), the count is computed once.
+  Other aggregates owned by a more distant block still exit 4. One whose subquery stands in the owner's
   `GROUP BY` or an aggregate's argument is DuckDB's bind error, `GROUP
   BY clause cannot contain aggregates!` or `aggregate function calls cannot be nested` (where no subquery of the select
   list, `HAVING` or `ORDER BY` encloses it, it keeps the parse error, exit code 1 as well); any other -- of the
@@ -678,11 +706,14 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
   enclosing values. A top-level equality conjunct (`=` or `IS NOT DISTINCT FROM`) supplies a hash key.
   Without one, a nested loop tests the condition on each inner row for each distinct tuple. As with an
   explicit inequality join, the estimated pair count has no cutoff and the execution memory budget applies.
-  Each aggregate joins back to every occurrence of its tuple, including NULLs.
-  The enclosing input can include previously appended scalar or mark values when the bindings come from
-  their left input, including through aliases in a derived table's select list. A binding source that
-  needs a pending subquery's result, or contains a LIMIT, a window, or an unresolved correlated filter
-  is unsupported.
+  Each aggregate joins back to every occurrence of its tuple, including NULLs. A locally owned
+  scalar aggregate can also read enclosing columns in its argument. If equality cannot supply one of
+  those columns, the domain carries it to the argument after the per-binding predicate. An argument
+  can supply the entire correlation. The inputs to this domain must be safe to evaluate before
+  matching pairs. Empty input still gives zero for COUNT and NULL for SUM.
+  When a binding depends on a pending outer filter or appended value, the planner can finish that
+  input before cloning the domain. The resulting binding source must be safe to repeat. A source
+  with a LIMIT, a window, or a filter that itself requires another probe replay is unsupported.
   A correlated scalar select can return an ordinary row or a group (SQ4b). For each outer row, zero
   qualifying rows give NULL, one gives its selected value, and two raise the scalar-subquery row
   error (exit 1), even if both values are equal or NULL. HAVING filters groups before this check.
@@ -828,7 +859,8 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
   column, an exact widening cast or integer remainder with a positive constant divisor can qualify.
   In HAVING, exact input bounds can prove a single integer addition, subtraction or multiplication
   safe. Operand bounds can come from grouping columns, integer literals, exact widening casts,
-  bounded remainders or COALESCE. Narrowing casts and arithmetic that could overflow exit 4.
+  bounded remainders or COALESCE. Exact bounds from a single grouping source can also prove expressions
+  in grouped select and sort items safe. Narrowing casts and arithmetic that could overflow exit 4.
   Correlation comparisons between plain integer columns can use different widths when a common integer
   type holds both exactly. This applies to equality and inequality, including keyless membership.
   A scalar value or mark used only by the select list or sort runs after the enclosing `HAVING`.
@@ -836,6 +868,10 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
   Standalone `EXISTS`, `NOT EXISTS`, `IN` and `NOT IN` predicates in `HAVING` can use a semi or anti join
   when both inputs are safe to skip and the predicate's mark has no other consumer.
   A subquery above a global aggregate can correlate through aggregate results of the enclosing block.
+  A correlated scalar with GROUP BY can evaluate a nested scalar, EXISTS or membership condition
+  in HAVING. A plain equality guaranteed by the middle WHERE can supply a distant column through
+  a middle grouping key. When extra groups could trigger a scalar cardinality error or keyless work,
+  the planner requires an exact restriction to the outer bindings before forming those groups.
   SQ8c also answers a nested correlated scalar value
   or EXISTS in a conjunct that reads the enclosing block itself: each nested subquery binds to its immediate
   enclosing block, and the outer reference stays in the containing block's correlated filter. The existing key
@@ -854,7 +890,10 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
   projects columns or literals without its own filter, grouping, ordering or row limit. The correlation
   key stays available even when it is omitted from the projection, and aliases keep their written scope.
   Two such inputs can also be joined with CROSS, INNER, LEFT or FULL JOIN inside a plain EXISTS or membership
-  subquery. Each input must supply the same enclosing columns through plain equalities of matching types.
+  subquery. Substitution can use the same enclosing columns on both inputs through plain equalities of matching
+  types. When the inputs read different subsets of the binding, SQ9 carries the full tuple through them as needed.
+  An independently evaluated preserved side of a padded join receives the tuple too. A scalar over a pair
+  of such inputs can project a column or compute a static aggregate.
   Ordinary equality filters out NULL keys on its own input. The join compares the resulting binding keys
   NULL-equal in addition to its written ON. The ON can compare local columns, and the planner must prove
   the inputs and predicates safe on unbound rows. For FULL JOIN, a padded row uses the surviving input's key.
@@ -880,7 +919,11 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
   A subquery in an inner join's `ON` sees its block's FROM items as that `ON` does (rule 10 of
   [ADR 0022](adr/0022-joins-and-query-blocks.md)): an outer name there never resolves to a later item, as in DuckDB. An
   outer reference can be read in a `WHERE` conjunct of the subquery's own block, an inner join's `ON` included, or
-  in the supported select-item forms above. A reference can reach two blocks out through the middle-block equality.
+  in the supported select-item and aggregate-argument forms above. A reference in WHERE or inner ON can reach
+  two blocks out. The planner uses a middle-block equality when one supplies the value and carries the binding
+  through the middle block otherwise. This also supports relational division with nested NOT EXISTS. Carrying a
+  distant binding requires safe, repeatable inputs and declines a nested scalar that can raise a cardinality
+  error. A distant grouped alias without a qualified column remains unsupported.
   Other distant references, unsupported select items, references in `GROUP BY`, `ORDER BY`, `HAVING` or
   a `LEFT JOIN`'s or `FULL JOIN`'s `ON`, and references in a
   derived table or a CTE outside the single-input projection rule above (a lateral reference) give exit code 4
@@ -920,16 +963,17 @@ its rows twice. More than 65535 sets is DuckDB's bind error, "Maximum grouping s
 in a `ROLLUP`, a `CUBE`, a `GROUPING SETS` or a composite (a constant select item named by alias or position) is refused
 with exit code 4: DuckDB groups by it, NULL in the sets without it, which the select list's constant would not show. So
 is a constant `GROUP BY` item next to grouping sets, which DuckDB groups by in every set: no set is then `()`, and no
-input rows give no row. One divergence: antb1 groups by one key however a column is written, while DuckDB keeps two
-spellings of it in one list (`t.a` and `a`, or a column and its position or alias) as two grouping expressions, each
-NULL in its own sets, so that its `HAVING` can read a different one than its select list (`GROUP BY 1, ROLLUP (a)` with
-`a` the first item and `HAVING a = 1`). A single set of every key (`GROUP BY (a, b)`, or `a, ()`) is a plain `GROUP BY`,
+input rows give no row. A directly written key and a select-item key can occupy distinct slots even when both compute
+the same expression. Each can be NULL independently. One divergence remains when the same column is written both
+as `t.a` and as `a`: antb1 groups by one key, while DuckDB can give those spellings distinct slots.
+A single set of every key (`GROUP BY (a, b)`, or `a, ()`) is a plain `GROUP BY`,
 as DuckDB plans it; otherwise the plan is a `GroupingSets` node ([ADR 0038](adr/0038-grouping-sets.md)), run in two
 levels where every call merges exactly. `GROUPING(k1, ..., kn)` and its alias `GROUPING_ID(...)` (RU4) are a BIGINT per
 row, bit n-1-i set when `ki` is not in the row's set (so `GROUPING(a)` is 1 in a row where `a` is rolled up, and 0 over
 a plain `GROUP BY`), in the select list, `HAVING`, `ORDER BY` and expressions there. Each argument must be a `GROUP BY`
-key written as an expression (not an alias or a position), and DuckDB's errors are antb1's: `GROUPING` without a `GROUP
-BY`, in `WHERE` or inside an aggregate, and with 64 or more arguments ("cannot have more than 64 groups"). A `GROUPING`
+key written as an expression or a duplicate named key after its ordinal. DuckDB's errors are antb1's: `GROUPING`
+without a `GROUP BY`, in `WHERE` or inside an aggregate, and with 64 or more arguments
+("cannot have more than 64 groups"). A `GROUPING`
 of a constant `GROUP BY` item, which DuckDB answers with 0, is refused with exit code 4.
 
 Outside the grammar, the parser recognizes common SQL and rejects it with exit code 4 and a source span, among others: a
@@ -1710,6 +1754,12 @@ only with `--analyze`); its errors and exit codes are those of `antb1 query`.
   - `narrow_scan_parts` and `wide_scan_parts` count accepted parts in parallel grouped aggregation when it
     adjusts scan lookahead. The narrow target requests one outstanding part per worker and the wide target
     requests four. Memory pressure may reduce the actual number of outstanding parts.
+  - For multi-part grouped aggregation, `group_sample_rows` and `group_sample_local_groups` count the rows and local
+    groups from the per-part sample. `group_sample_groups` counts its groups after merging, or zero when
+    the sample is rejected before that count. `group_parts_per_task` and `group_task_backlog` report the part and
+    backlog limits while reuse is enabled. `group_task_downgrades` counts transitions to per-part grouping on
+    low reduction or memory pressure. `group_task_retries` counts transitions that replay from the first unmerged
+    part following a memory or capacity refusal.
   - `part_time` (the part tasks' time, summed);
   - `DeferredDimensionJoin` shows a guarded plan that fetches dimension attributes after joining grouped
     branches on an integer key. Its final `HashBuild` reports `dimension_check`, the time spent verifying the keys.
@@ -2226,6 +2276,7 @@ compare against DuckDB, so an unregistered difference is a bug.
 | D37 | An `ORDER BY` expression over the alias of a select item that holds a subquery | binds the item's expression again inside the `ORDER BY` expression, which reads the same value or mark, one join (ADR 0041's decision 10), a correlated value's too (SQ5b), and answers: `SELECT ct_id, (SELECT COUNT(*) FROM cities) AS n FROM cities ORDER BY n - ct_id` | a bind error, `Alias "n" referenced in a SELECT clause - but the expression has a subquery`, where the item still holds the value once its `GROUP BY` keys and aggregates are taken out; it answers the alias alone, the item's position, and the alias of a `GROUP BY` key or of an aggregate over a value | `tests/slt/cases/subqueries/select_values.slt`, `group_values.slt`, `in_marks.slt` and `correlated_values.slt` pin both engines' outcomes under `onlyif`; the random generator orders by no expression over the alias of an item that holds a value or a mark |
 | D38 | A `GROUP BY` key that holds a subquery, written again in the select list, `HAVING` or `ORDER BY` | matches the key only where the subquery is written alike as parsed (ADR 0041's SQ2b): another select alias inside it, or another case or quoting of a name, is another expression, whose columns are not grouped, a bind error (exit code 1): `SELECT zn_city + (SELECT MIN(CT_ID) FROM cities), COUNT(*) FROM zones GROUP BY zn_city + (SELECT MIN(ct_id) FROM cities)`; the same rule applies to a correlated value whose outer references are ungrouped | ignores both and answers | `tests/slt/cases/subqueries/group_values.slt` pins both engines' outcomes under `onlyif`, and `correlated_values.slt` pins the correlated cases; the alias or the position of the key's item answers in both, and the generator repeats no key |
 | D39 | Errors in correlated scalar subqueries | checks cardinality for bindings that reach the single join and can restrict a checked select item or inner derived projection to actual bindings | can check other bindings or evaluate projections for unprobed keys | DuckDB can raise a cardinality, arithmetic or cast error where antb1 returns the value for the probed key or returns no rows |
+| D40 | Empty aggregate arms of correlated scalar set expressions | preserves the row of a static aggregate on empty input, including a NULL result, unless HAVING rejects it | can omit the empty aggregate row when the projection propagates NULL and every aggregate returns NULL on empty input | cardinality or the scalar result can differ; `correlated_union.slt` and `correlated_set_operations.slt` pin both outcomes |
 
 ## ClickBench status
 

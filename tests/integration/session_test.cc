@@ -30,8 +30,12 @@
 #include <duckdb.h>
 #endif
 
+#include "antb1/plan/binder.h"
+#include "antb1/plan/optimizer.h"
+#include "antb1/plan/shared_sub_plans.h"
 #include "antb1/plan/sql_status.h"
 #include "antb1/plan/types.h"
+#include "antb1/sql/parser.h"
 
 #include "integration_util.h"
 
@@ -77,6 +81,31 @@ TEST(Session, CountStarOverEveryFixtureTable) {
     ASSERT_TRUE(count.ok()) << count.status().ToString();
     EXPECT_EQ(*count, t.rows) << t.name;
   }
+}
+
+TEST(Session, LeavesSmallUnorderedWindowsIndependent) {
+  auto session = NewSession();
+  ASSERT_NE(session, nullptr);
+  ASSERT_TRUE(session->RegisterParquet("edge", {Fixture("edge.parquet")}).ok());
+  const std::string query =
+      "WITH g AS (SELECT id, COUNT(*) AS n FROM edge GROUP BY id), "
+      "w AS (SELECT id, SUM(n) OVER () AS total, RANK() OVER () AS r FROM g) "
+      "SELECT COUNT(*) FROM w a JOIN w b ON a.id=b.id "
+      "WHERE a.total=12 AND b.total=12 AND a.r=1 AND b.r=1";
+  const auto statement = sql::Parse(query);
+  ASSERT_TRUE(statement.has_value());
+  const auto bound = plan::Bind(*statement, session->catalog());
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto optimized = plan::Optimize(*bound);
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+  std::vector<plan::SharedSubPlan> deferred;
+  EXPECT_TRUE(plan::MaterializableSubPlans(*optimized, false, &deferred).empty());
+  EXPECT_TRUE(deferred.empty());
+  EXPECT_TRUE(plan::MaterializableIndependentSubPlans(*optimized).empty());
+
+  const auto count = Count(*session, query);
+  ASSERT_TRUE(count.ok()) << count.status();
+  EXPECT_EQ(*count, 12);
 }
 
 TEST(Session, ReusesWindowResultsAcrossFilteredCteReaders) {
@@ -417,11 +446,9 @@ TEST(Session, KeyedMembershipMarkRejectsUnsupportedPlacement) {
                   "FULL JOIN's left input"},
         std::pair{"SELECT COUNT(*) FROM fleet o WHERE EXISTS (SELECT 1 FROM fleet m "
                   "WHERE m.fl_row = o.fl_row AND (m.fl_row IN (SELECT i.fl_row FROM fleet i "
-                  "WHERE i.fl_zone = m.fl_zone AND i.fl_model = o.fl_model) OR m.fl_row = 0))",
+                  "WHERE i.fl_zone = m.fl_zone AND EXISTS "
+                  "(SELECT 1 FROM edge e WHERE e.id = o.fl_row)) OR m.fl_row = 0))",
                   "further out than the enclosing one"},
-        std::pair{"SELECT COUNT(*) FROM fleet o HAVING COUNT(*) = 0 OR "
-                  "MIN(o.fl_zone) IN (SELECT i.fl_zone FROM fleet i WHERE i.fl_model = o.fl_zone)",
-                  "a correlated subquery in HAVING"},
         std::pair{"SELECT COUNT(*) FROM edge o WHERE o.i32 IN (SELECT i.i32 FROM edge i "
                   "WHERE i.i16 = o.i16 AND 1.0/o.d < i.i32) OR o.id = 0",
                   "sign of a binding's zero"},
@@ -437,6 +464,61 @@ TEST(Session, KeyedMembershipMarkRejectsUnsupportedPlacement) {
     EXPECT_EQ(detail->kind(), plan::SqlErrorDetail::Kind::kUnsupported);
     EXPECT_TRUE(result.status().message().contains(reason)) << result.status();
   }
+}
+
+TEST(Session, DistantMembershipMarkReadsOnlyTheMatchingMiddleRows) {
+  auto session = NewSession();
+  ASSERT_NE(session, nullptr);
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  const auto profile = session->ExplainAnalyze(
+      "SELECT COUNT(*) FROM fleet o WHERE EXISTS (SELECT 1 FROM fleet m "
+      "WHERE m.fl_row = o.fl_row AND (m.fl_row IN (SELECT i.fl_row FROM fleet i "
+      "WHERE i.fl_zone = m.fl_zone AND i.fl_model = o.fl_model) OR m.fl_row = 0))");
+  ASSERT_TRUE(profile.ok()) << profile.status();
+  ASSERT_NE(profile->root, nullptr);
+  std::vector<int64_t> rows;
+  const auto walk = [&](const auto& self, const exec::ProfileNode& node) -> void {
+    if (node.name() == "HashJoin" && node.detail().contains("Join MARK")) {
+      rows.push_back(node.rows());
+    }
+    for (const auto* child : node.children()) {
+      self(self, *child);
+    }
+  };
+  walk(walk, *profile->root);
+  ASSERT_FALSE(rows.empty());
+  for (const int64_t count : rows) {
+    EXPECT_LE(count, 7488);
+  }
+}
+
+TEST(Session, PaddedExistenceUsesOneIndependentWitnessWithinTheMemoryBudget) {
+  auto session =
+      engine::Session::Make({.threads = 1, .memory_limit = int64_t{4} * 1024 * 1024}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  ASSERT_TRUE(session->RegisterParquet("edge", {Fixture("edge.parquet")}).ok());
+  const std::string sql =
+      "SELECT COUNT(*) FROM fleet o WHERE EXISTS (SELECT r.id FROM fleet l LEFT JOIN "
+      "(SELECT i.id FROM edge i WHERE i.id = o.fl_row) r ON l.fl_row = r.id)";
+  const auto count = Count(*session, sql);
+  ASSERT_TRUE(count.ok()) << count.status();
+  EXPECT_EQ(*count, 7488);
+}
+
+TEST(Session, GlobalAggregateMembershipRejectsAnUngroupedOuterReference) {
+  auto session = NewSession();
+  ASSERT_NE(session, nullptr);
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  constexpr std::string_view kSql =
+      "SELECT COUNT(*) FROM fleet o HAVING COUNT(*) = 0 OR "
+      "MIN(o.fl_zone) IN (SELECT i.fl_zone FROM fleet i WHERE i.fl_model = o.fl_zone)";
+  const auto result = session->Execute(kSql);
+  ASSERT_FALSE(result.ok());
+  const auto detail = plan::GetSqlError(result.status());
+  ASSERT_NE(detail, nullptr);
+  EXPECT_EQ(detail->kind(), plan::SqlErrorDetail::Kind::kBind);
+  EXPECT_EQ(kSql.substr(detail->span().offset, detail->span().length), "o.fl_zone");
+  EXPECT_TRUE(result.status().message().contains("must appear in the GROUP BY clause"));
 }
 
 TEST(Session, KeylessMembershipRefusesAnUnsafeSetAfterNestedUnnesting) {

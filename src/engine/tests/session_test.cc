@@ -254,22 +254,18 @@ TEST_F(SessionTest, MultiPartGroupingRetriesPerPartUnderMemoryPressure) {
     attempts.push_back(used != nullptr);
     ARROW_ASSIGN_OR_RAISE(auto op, exec::BuildPhysicalPlan(chosen));
     exec::ExecContext ctx{.pool = &budget, .budget = &budget, .multi_part_grouping_used = used};
+    ARROW_ASSIGN_OR_RAISE(auto result, exec::Drain(*op, ctx));
     if (used == nullptr) {
-      return exec::Drain(*op, ctx);
+      return result;
     }
-    ARROW_RETURN_NOT_OK(op->Open(ctx));
     EXPECT_TRUE(used->load());
-    // Refuse the next allocation after the operator has selected multi-part grouping.
-    exec::MemoryReservation held;
-    held.Reset(&budget);
-    ARROW_RETURN_NOT_OK(held.Resize(kLimit - budget.bytes_allocated()));
-    const auto batch = op->Next();
-    const auto closed = op->Close();
-    EXPECT_TRUE(batch.status().IsOutOfMemory()) << batch.status();
-    if (batch.ok()) {
+    // Simulate a later allocation that cannot fit while the result is still held.
+    auto allocation = arrow::AllocateBuffer(kLimit, &budget);
+    EXPECT_TRUE(allocation.status().IsOutOfMemory()) << allocation.status();
+    if (allocation.ok()) {
       return arrow::Status::Invalid("expected a budget refusal");
     }
-    return batch.status() & closed;
+    return allocation.status();
   };
   const auto actual = RunWithMemoryFallback(*bound, {}, run);
   ASSERT_TRUE(actual.ok()) << actual.status();
