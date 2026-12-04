@@ -135,6 +135,20 @@ Row R(std::optional<int64_t> k, std::optional<std::string> s = "x") { return {k,
 
 class SetOperationTest : public testing::ExecTest {};
 
+TEST_F(SetOperationTest, LeftDistinctDifferenceRequiresOrderedInputsAndLeftAssociation) {
+  const auto except = Op(SetTermKind::kExcept);
+  EXPECT_TRUE(IsLeftDistinctDifference({In(0), In(1), except, In(2), except}));
+  EXPECT_TRUE(IsLeftDistinctDifference({In(0), In(1), In(2), Op(SetTermKind::kExcept, 3)}));
+  EXPECT_FALSE(IsLeftDistinctDifference({In(0), In(1), In(2), except, except}));
+  EXPECT_FALSE(IsLeftDistinctDifference({In(0), In(1), except, In(2), In(3), except, except}));
+  EXPECT_FALSE(IsLeftDistinctDifference({In(1), In(0), except}));
+  EXPECT_FALSE(IsLeftDistinctDifference({In(0), In(1), Op(SetTermKind::kExceptAll)}));
+  EXPECT_FALSE(
+      IsLeftDistinctDifference({In(0), In(1), Op(SetTermKind::kIntersect), In(2), except}));
+  EXPECT_FALSE(IsLeftDistinctDifference({In(0), In(1), Op(SetTermKind::kUnion), In(2), except}));
+  EXPECT_FALSE(IsLeftDistinctDifference({Op(SetTermKind::kExcept, 0)}));
+}
+
 TEST_F(SetOperationTest, PartitionedIntersectionKeepsFirstSeenRows) {
   const std::vector<Rows> inputs{
       {R(9), R(std::nullopt, std::nullopt), R(9), R(4), R(2), R(2, "other")},

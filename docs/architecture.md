@@ -668,6 +668,9 @@ For a count over a left-associated distinct difference, identical lookup scans c
 encoded build input. The first scan interns the projected label tuple, and later operands replay
 its encoded batches. Each join still builds on its original join key. The set operation compares
 tuple IDs and any other set keys, and the count does not need to decode the labels.
+The first decoded batch estimates the total tuple width before encoding. A wide sample or an
+encoding or cache allocation failure retries with ordinary lookup builds. Retained batches and
+their directory are charged to the query memory pool.
 
 A grouped part pipeline can route a family of conditional SUMs over the same value column.
 The physical planner recognizes distinct VARCHAR equality literals and single-arm CASE

@@ -14,9 +14,11 @@
 #include <arrow/compute/cast.h>
 #include <arrow/compute/exec.h>
 #include <arrow/compute/row/grouper.h>
+#include <arrow/stl_allocator.h>
 #include <arrow/util/byte_size.h>
 
 #include "antb1/common/check.h"
+#include "antb1/common/int128.h"
 #include "antb1/exec/operator.h"
 #include "antb1/exec/profile.h"
 
@@ -37,8 +39,12 @@ struct GroupKeyDictionary {
 class EncodeLookupTuple final : public Operator {
  public:
   EncodeLookupTuple(std::unique_ptr<Operator> input, std::vector<int> columns,
-                    std::shared_ptr<GroupKeyDictionary> dictionary)
-      : input_(std::move(input)), columns_(std::move(columns)), dictionary_(std::move(dictionary)) {
+                    std::shared_ptr<GroupKeyDictionary> dictionary,
+                    std::optional<int64_t> expected_rows = std::nullopt)
+      : input_(std::move(input)),
+        columns_(std::move(columns)),
+        dictionary_(std::move(dictionary)),
+        expected_rows_(expected_rows) {
     auto fields = input_->output_schema()->fields();
     types_.reserve(columns_.size());
     for (const int column : columns_) {
@@ -57,6 +63,7 @@ class EncodeLookupTuple final : public Operator {
       dictionary_->encoding_failed = false;
     }
     input_bytes_ = 0;
+    sampled_ = false;
     kernels_ = std::make_unique<arrow::compute::ExecContext>(ctx.pool);
     auto grouper = arrow::compute::Grouper::Make(types_, kernels_.get());
     if (!grouper.ok()) {
@@ -108,6 +115,14 @@ class EncodeLookupTuple final : public Operator {
       input.emplace_back(array);
     }
     const auto length = batch.data->num_rows();
+    if (!sampled_ && expected_rows_ && length > 0) {
+      sampled_ = true;
+      // Use decoded widths. Parquet's encoded byte sizes can be far smaller than these arrays.
+      if (static_cast<Int128>(input_bytes_) * *expected_rows_ >
+          static_cast<Int128>(kMaxTupleInputBytes) * length) {
+        return arrow::Status::OutOfMemory("sampled lookup tuple exceeds its estimated byte cap");
+      }
+    }
     const arrow::compute::ExecBatch keys(std::move(input), length);
     ARROW_ASSIGN_OR_RAISE(const auto ids, grouper_->Consume(arrow::compute::ExecSpan(keys)));
     ARROW_ASSIGN_OR_RAISE(
@@ -124,9 +139,11 @@ class EncodeLookupTuple final : public Operator {
 
   static constexpr int64_t kMaxTupleInputBytes = int64_t{64} * 1024 * 1024;
   int64_t input_bytes_ = 0;
+  bool sampled_ = false;
   std::unique_ptr<Operator> input_;
   std::vector<int> columns_;
   std::shared_ptr<GroupKeyDictionary> dictionary_;
+  std::optional<int64_t> expected_rows_;
   std::vector<arrow::TypeHolder> types_;
   std::shared_ptr<arrow::Schema> schema_;
   std::unique_ptr<arrow::compute::ExecContext> kernels_;
@@ -136,11 +153,12 @@ class EncodeLookupTuple final : public Operator {
 // The operands of a set operation open one at a time. Identical lookup scans can replay the
 // encoded batches in the same order, sharing tuple IDs even when join keys differ.
 struct EncodedLookupCache {
-  std::vector<Batch> batches;
+  std::optional<std::vector<Batch, arrow::stl::allocator<Batch>>> batches;
   bool complete = false;
+  bool out_of_memory = false;
 
-  void Reset() {
-    batches.clear();
+  void ReleaseBatches() {
+    batches.reset();
     complete = false;
   }
 };
@@ -160,23 +178,37 @@ class ReplayEncodedLookup final : public Operator {
     if (reading_cache_) {
       return arrow::Status::OK();
     }
-    cache_->Reset();
-    return input_->Open(ctx);
+    cache_->batches.emplace(arrow::stl::allocator<Batch>(ctx.pool));
+    used_ = ctx.encoded_lookup_used;
+    const auto status = KeyTableNoBadAlloc([&] { return input_->Open(ctx); });
+    cache_->out_of_memory = status.IsOutOfMemory();
+    return status;
   }
 
   arrow::Result<Batch> Next() override {
+    if (!cache_->batches) {
+      return arrow::Status::Invalid("encoded lookup is not open");
+    }
+    auto& batches = *cache_->batches;
     if (reading_cache_) {
-      if (next_ == cache_->batches.size()) {
+      if (next_ == batches.size()) {
         return Batch{};
       }
-      return cache_->batches[next_++];
+      return batches[next_++];
     }
-    ARROW_ASSIGN_OR_RAISE(auto batch, input_->Next());
-    if (batch.end()) {
-      cache_->complete = true;
-    } else {
-      cache_->batches.push_back(batch);
-    }
+    auto batch = KeyTableNoBadAlloc([&] -> arrow::Result<Batch> {
+      ARROW_ASSIGN_OR_RAISE(auto result, input_->Next());
+      if (result.end()) {
+        cache_->complete = true;
+      } else {
+        batches.push_back(result);
+        if (used_ != nullptr && batches.size() == 1) {
+          used_->store(true, std::memory_order_relaxed);
+        }
+      }
+      return result;
+    });
+    cache_->out_of_memory = batch.status().IsOutOfMemory();
     return batch;
   }
 
@@ -185,7 +217,7 @@ class ReplayEncodedLookup final : public Operator {
       return arrow::Status::OK();
     }
     if (!cache_->complete) {
-      cache_->Reset();
+      cache_->ReleaseBatches();
     }
     return input_->Close();
   }
@@ -195,6 +227,7 @@ class ReplayEncodedLookup final : public Operator {
   std::shared_ptr<EncodedLookupCache> cache_;
   std::size_t next_ = 0;
   bool reading_cache_ = false;
+  std::atomic<bool>* used_ = nullptr;
 };
 
 // Only the final scalar count leaves this operator. The original plan can therefore be retried
@@ -216,10 +249,13 @@ class CountWithEncodedLookup final : public Operator {
     if (profile() != nullptr) {
       profile()->set_fallback_plan(nullptr);
     }
+    if (ctx.budget != nullptr && ctx.encoded_lookup_used == nullptr) {
+      return OpenFallback(ctx);
+    }
     retry_ = ctx;
     active_ = encoded_.get();
-    const auto status = active_->Open(ctx);
-    return status.IsOutOfMemory() ? OpenFallback(ctx) : status;
+    const auto status = KeyTableNoBadAlloc([&] { return active_->Open(ctx); });
+    return status.IsOutOfMemory() && cache_->out_of_memory ? OpenFallback(ctx) : status;
   }
 
   arrow::Result<Batch> Next() override {
@@ -227,7 +263,7 @@ class CountWithEncodedLookup final : public Operator {
       return arrow::Status::Invalid("encoded lookup count is not open");
     }
     auto result = active_->Next();
-    if (result.status().IsOutOfMemory() && retry_) {
+    if (result.status().IsOutOfMemory() && cache_->out_of_memory && retry_) {
       auto ctx = *retry_;
       ARROW_RETURN_NOT_OK(OpenFallback(ctx));
       return active_->Next();
@@ -242,25 +278,35 @@ class CountWithEncodedLookup final : public Operator {
       status = active_->Close();
       active_ = nullptr;
     }
-    cache_->Reset();
+    cache_->ReleaseBatches();
+    cache_->out_of_memory = false;
     retry_.reset();
     return status;
   }
 
  private:
-  arrow::Status OpenFallback(ExecContext& ctx) {
+  arrow::Status OpenFallback(ExecContext ctx) {
     ARROW_RETURN_NOT_OK(Close());
-    if (independent_ == nullptr) {
-      if (profile() != nullptr && fallback_profile_ == nullptr) {
-        fallback_profile_ = profile()->Child(profile()->children().size());
+    ctx.ready_probe_used = nullptr;
+    ctx.composite_filter_used = nullptr;
+    ctx.shared_window_used = nullptr;
+    ctx.partitioned_set_used = nullptr;
+    ctx.encoded_lookup_used = nullptr;
+    ctx.multi_part_grouping_used = nullptr;
+    ctx.shared_candidates_used = nullptr;
+    return KeyTableNoBadAlloc([&] -> arrow::Status {
+      if (independent_ == nullptr) {
+        if (profile() != nullptr && fallback_profile_ == nullptr) {
+          fallback_profile_ = profile()->Child(profile()->children().size());
+        }
+        ARROW_ASSIGN_OR_RAISE(independent_, fallback_(fallback_profile_));
       }
-      ARROW_ASSIGN_OR_RAISE(independent_, fallback_(fallback_profile_));
-    }
-    if (profile() != nullptr) {
-      profile()->set_fallback_plan(fallback_profile_);
-    }
-    active_ = independent_.get();
-    return active_->Open(ctx);
+      if (profile() != nullptr) {
+        profile()->set_fallback_plan(fallback_profile_);
+      }
+      active_ = independent_.get();
+      return active_->Open(ctx);
+    });
   }
 
   std::unique_ptr<Operator> encoded_;

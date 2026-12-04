@@ -158,11 +158,15 @@ bool IsLeftDistinctDifference(const std::vector<plan::SetTerm>& formula) {
     return false;
   }
   std::size_t depth = 0;
+  std::size_t next = 0;
   for (const auto& term : formula) {
     if (term.kind == SetTermKind::kInput) {
+      if (term.input != next++) {
+        return false;
+      }
       ++depth;
     } else {
-      if (term.kind != SetTermKind::kExcept || term.operands != depth) {
+      if (term.kind != SetTermKind::kExcept || depth == 0 || term.operands != depth) {
         return false;
       }
       depth = 1;

@@ -375,6 +375,7 @@ struct DictionaryGroupKey {
   std::vector<int> tuple_build_columns;
   std::vector<int> tuple_group_columns;
   std::shared_ptr<EncodedLookupCache> cache;
+  std::optional<int64_t> lookup_rows;
 };
 
 // Encode a lookup payload used only as a group key. Interning on the build preserves equality
@@ -482,8 +483,9 @@ std::vector<DictionaryGroupKey> SharedSetLookupKeys(
       return {};
     }
     const auto* scan = std::get_if<plan::ScanNode>(join->right.get());
-    if (scan == nullptr || (shared_scan != nullptr && (scan->table != shared_scan->table ||
-                                                       scan->fields != shared_scan->fields))) {
+    if (scan == nullptr || scan->table == nullptr ||
+        (shared_scan != nullptr &&
+         (scan->table != shared_scan->table || scan->fields != shared_scan->fields))) {
       return {};
     }
     if (shared_scan == nullptr) {
@@ -499,7 +501,16 @@ std::vector<DictionaryGroupKey> SharedSetLookupKeys(
     }
     const auto probe_width = Narrow<int>(plan::OutputIds(*join->left).size());
     const auto schema = scan->table->schema();
-    DictionaryGroupKey key{.join = join, .build_column = 0, .group_column = 0, .cache = cache};
+    if (!schema || std::ranges::any_of(scan->fields, [&](int field) {
+          return field < 0 || field >= schema->num_fields();
+        })) {
+      return {};
+    }
+    DictionaryGroupKey key{.join = join,
+                           .build_column = 0,
+                           .group_column = 0,
+                           .cache = cache,
+                           .lookup_rows = lookup_rows};
     for (std::size_t k = 0; k < input.columns.size(); ++k) {
       const int output = input.columns[k];
       if (output < 0 ||
@@ -745,7 +756,8 @@ arrow::Result<std::shared_ptr<JoinBuild>> MakeJoinBuild(
         auto input, Build(shape.build, std::nullopt, slot == nullptr ? nullptr : slot->Child(0)));
     if (!dictionary_key->tuple_build_columns.empty()) {
       std::unique_ptr<Operator> encoded = std::make_unique<EncodeLookupTuple>(
-          std::move(input), dictionary_key->tuple_build_columns, dictionary_key->dictionary);
+          std::move(input), dictionary_key->tuple_build_columns, dictionary_key->dictionary,
+          dictionary_key->lookup_rows);
       if (dictionary_key->cache != nullptr) {
         encoded = std::make_unique<ReplayEncodedLookup>(std::move(encoded), dictionary_key->cache);
       }

@@ -708,6 +708,7 @@ class PartOperatorsTest : public testing::ExecTest {
   }
 
   static void CheckPartIntersections(arrow::internal::Executor* executor);
+  static void CheckEncodedDifference(arrow::internal::Executor* executor);
 
   static constexpr int64_t kParts = 20;
   static constexpr int64_t kRows = 7;
@@ -1100,7 +1101,7 @@ void PartOperatorsTest::CheckPartIntersections(arrow::internal::Executor* execut
   const auto k = Column(1, "k", LogicalType::kBigInt);
   const auto v = Column(2, "v", LogicalType::kDouble);
   const auto probe_v = Column(0, "v", LogicalType::kDouble);
-  for (const auto kind : {Kind::kIntersect, Kind::kIntersectAll, Kind::kExceptAll}) {
+  for (const auto kind : {Kind::kIntersect, Kind::kIntersectAll, Kind::kExcept, Kind::kExceptAll}) {
     SCOPED_TRACE(static_cast<int>(kind));
     plan::SetOperationNode set{
         .inputs = {input(true), input(false)},
@@ -1130,6 +1131,11 @@ void PartOperatorsTest::CheckPartIntersections(arrow::internal::Executor* execut
                     .partitioned_set_used = &used};
     auto result = Drain(**op, ctx);
     ASSERT_TRUE(result.ok()) << result.status();
+    if (kind == Kind::kExcept) {
+      EXPECT_EQ(Int64Column(**result, 1), (std::vector<std::optional<int64_t>>{10}));
+      EXPECT_EQ(used.load(), executor != nullptr);
+      continue;
+    }
     if (kind != Kind::kIntersect) {
       constexpr int64_t kInputRows = (2 * kSelectedPerPart) + 16;
       EXPECT_EQ((*result)->num_rows(),
@@ -1382,6 +1388,81 @@ TEST_F(PartOperatorsTest, IntersectDedupAcceptsLookupKeysAndPayloadWithNoValuesB
   }
 }
 
+void PartOperatorsTest::CheckEncodedDifference(arrow::internal::Executor* executor) {
+  using Kind = plan::SetTermKind;
+  const auto lookup_schema =
+      arrow::schema({arrow::field("k", arrow::int64()), arrow::field("other_k", arrow::int64()),
+                     arrow::field("a", arrow::binary()), arrow::field("b", arrow::binary())});
+  const auto lookup = std::make_shared<MemoryTable>(
+      lookup_schema, arrow::RecordBatchVector{arrow::RecordBatch::Make(
+                         lookup_schema, 5,
+                         {Int64s({1, 2, 3, 4, 5}), Int64s({11, 12, 13, 14, 15}),
+                          testing::Strings({"red", "red", std::nullopt, std::nullopt, "red"}),
+                          testing::Strings({"warm", "warm", "cool", "cool", std::nullopt})})});
+  const auto fact_schema = arrow::schema({arrow::field("k", arrow::int64())});
+  const auto facts = [&](const std::vector<std::optional<int64_t>>& values) {
+    std::vector<std::optional<int64_t>> many;
+    for (int i = 0; i < 8192; ++i) {
+      many.insert(many.end(), values.begin(), values.end());
+    }
+    const auto batch =
+        arrow::RecordBatch::Make(fact_schema, Narrow<int64_t>(many.size()), {Int64s(many)});
+    return std::make_shared<MemoryTable>(fact_schema, arrow::RecordBatchVector{batch, batch}, true);
+  };
+  const auto first = facts({1, 3, 5});
+  const auto second = facts({12, 14});
+  const auto a = Column(0, "a", LogicalType::kVarchar);
+  const auto b = Column(1, "b", LogicalType::kVarchar);
+  for (const bool different_fields : {false, true}) {
+    const auto operand = [&](const auto& events, bool alternate, std::uint32_t id) {
+      const auto scan = Node(plan::ScanNode{
+          .table = events, .table_name = "events", .fields = {0}, .ids = {plan::ColumnId{id}}});
+      const auto fields = different_fields && alternate ? std::vector<int>{1, 0, 2, 3}
+                                                        : std::vector<int>{0, 1, 2, 3};
+      const int key = alternate && !different_fields ? 1 : 0;
+      const auto joined = Node(plan::JoinNode{
+          .left = scan,
+          .right = Node(plan::ScanNode{.table = lookup,
+                                       .table_name = "lookup",
+                                       .fields = fields,
+                                       .ids = {plan::ColumnId{id + 1}, plan::ColumnId{id + 2},
+                                               plan::ColumnId{id + 3}, plan::ColumnId{id + 4}}}),
+          .keys = {{.left = Column(0, "k", LogicalType::kBigInt),
+                    .right = Column(key, "k", LogicalType::kBigInt)}},
+          .build = plan::BuildSide::kRight});
+      return Node(plan::ProjectNode{
+          .input = joined,
+          .columns = {Column(3, "a", LogicalType::kVarchar), Column(4, "b", LogicalType::kVarchar)},
+          .ids = {plan::ColumnId{id + 5}, plan::ColumnId{id + 6}}});
+    };
+    const auto set =
+        Node(plan::SetOperationNode{.inputs = {operand(first, false, 1), operand(second, true, 10)},
+                                    .columns = {{a, b}, {a, b}},
+                                    .formula = {{.kind = Kind::kInput, .input = 0},
+                                                {.kind = Kind::kInput, .input = 1},
+                                                {.kind = Kind::kExcept, .operands = 2}}});
+    const auto plan = PlanOf(
+        Node(plan::AggregateNode{
+            .input = set,
+            .aggregates = {{.kind = plan::AggKind::kCountStar, .type = LogicalType::kBigInt}}}),
+        1);
+    ProfileNode profile;
+    const auto op = BuildPhysicalPlan(plan, &profile);
+    ASSERT_TRUE(op.ok()) << op.status();
+    std::atomic<bool> used{false};
+    const auto result =
+        Drain(**op, {.executor = executor, .threads = kThreads, .partitioned_set_used = &used});
+    ASSERT_TRUE(result.ok()) << result.status();
+    EXPECT_EQ(testing::SingleInt64(**result), 1);
+    EXPECT_EQ(lookup->scans(), different_fields ? 3 : 1);
+    EXPECT_TRUE(used.load());
+    const auto* set_profile = profile.children().front();
+    EXPECT_EQ(MetricValue(*set_profile, "shared_lookup_tuple_columns"), different_fields ? 0 : 2);
+    EXPECT_EQ(MetricValue(*set_profile, "distinct_lanes"), kThreads);
+    EXPECT_GT(MetricValue(*set_profile->children().back(), "local_distinct_rows_removed"), 0);
+  }
+}
+
 void CheckDedupProfileAfterRetry(arrow::internal::Executor* pool);
 
 // A union runs its inputs one after another, each over its own parts (ADR 0036): every row of input
@@ -1390,6 +1471,7 @@ void CheckDedupProfileAfterRetry(arrow::internal::Executor* pool);
 TEST_F(PartOperatorsTest, UnionsKeepInputThenPartOrder) {
   const auto pool = Pool();
   CheckDistinctSetWindow(pool.get());
+  CheckEncodedDifference(pool.get());
   CheckDedupProfileAfterRetry(pool.get());
   const auto x = Column(0, "x", LogicalType::kBigInt);
   const auto branch = [&x](const std::shared_ptr<MemoryTable>& table) {
