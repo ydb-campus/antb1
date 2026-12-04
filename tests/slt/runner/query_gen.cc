@@ -928,6 +928,39 @@ std::optional<GeneratedQuery> CorrelatedSliceQuery(const std::vector<GenTable>& 
   return q;
 }
 
+std::optional<GeneratedQuery> AggregateFilterQuery(const GenTable& table, FeatureSet allowed,
+                                                   Rng& rng) {
+  const FeatureSet required = {
+      Feature::kWindowFilter,   Feature::kTableName, Feature::kQuotedIdentifier, Feature::kColumns,
+      Feature::kIntegerColumns, Feature::kCountStar, Feature::kIntegerLiteral,   Feature::kWhere};
+  if (!allowed.Contains(required) || !rng.Percent(15)) {
+    return std::nullopt;
+  }
+  const auto key = std::ranges::find_if(table.columns, [](const GenColumn& column) {
+    return column.kind == ValueKind::kInteger && !column.via_override;
+  });
+  if (key == table.columns.end() || table.rows > 10000) {
+    return std::nullopt;
+  }
+  const bool window = rng.Percent(60);
+  if (window && !allowed.Has(Feature::kWindowWholePartition)) {
+    return std::nullopt;
+  }
+  GeneratedQuery query{.table = table.name,
+                       .row_bound = table.rows,
+                       .features = required,
+                       .sort = SortMode::kRowSort};
+  const auto column = QuoteIdentifier(key->name);
+  query.sql =
+      std::format("SELECT COUNT(*) FILTER (WHERE {} {} 1)", column, rng.Percent(50) ? "<" : ">=");
+  if (window) {
+    query.sql += rng.Percent(50) ? " OVER (PARTITION BY " + column + ")" : " OVER ()";
+    query.features.Add(Feature::kWindowWholePartition);
+  }
+  query.sql += " FROM " + QuoteIdentifier(table.name);
+  return query;
+}
+
 // W4 has its own stream. Ordering by every column makes tied rows' arguments identical, so
 // the prefix-result multiset is independent of either engine's traversal within a tie.
 std::optional<GeneratedQuery> RowsPrefixQuery(const std::vector<GenTable>& tables,
@@ -9444,6 +9477,23 @@ GeneratedQuery QueryGenerator::Generate(uint64_t index) const {
               domain_rng, keyless_domain_rng, computed_key_rng, allowed)
           .Build()
           .value_or(GeneratedQuery{});
+  // Use only simple single-table draws so FILTER preserves the seeded coverage of other families.
+  constexpr FeatureSet kPlain = {
+      Feature::kTableName,   Feature::kTablePath,      Feature::kQuotedIdentifier,
+      Feature::kColumns,     Feature::kIntegerColumns, Feature::kDoubleColumns,
+      Feature::kDateColumns, Feature::kVarcharColumns, Feature::kDecimalColumns,
+      Feature::kCountStar,   Feature::kStar,           Feature::kMultipleItems,
+      Feature::kAlias,       Feature::kKeywordCase,    Feature::kIdentifierCase,
+      Feature::kLayout};
+  if (kPlain.Contains(q.features) && q.sort == SortMode::kRowSort) {
+    Rng filter_rng(Mix(state ^ 0x77696E646F772D46ULL));
+    const auto table = std::ranges::find(tables_, q.table, &GenTable::name);
+    if (table != tables_.end()) {
+      if (auto filtered = AggregateFilterQuery(*table, allowed, filter_rng)) {
+        q = std::move(*filtered);
+      }
+    }
+  }
   q.index = index;
   q.target_sample = target;
   return q;

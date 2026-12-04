@@ -231,7 +231,7 @@ enum class Feature : std::uint8_t {
   kWindowNullTreatment,   // W9c: parsed, execution and independent generator pending
   kWindowDirection,       // W9d: parsed, execution and independent generator pending
   kWindowQuantifier,      // W10a: parsed, execution and independent generator pending
-  kWindowFilter,          // W10b: parsed, execution and independent generator pending
+  kWindowFilter,          // W10b: aggregate FILTER and supported window frames
   kKeyedDomainAggregate,  // SQ9: a second outer column in a correlated aggregate inequality
   // SQ9: a scalar aggregate whose correlation has no equality key.
   kKeylessDomainAggregate,
@@ -665,7 +665,6 @@ inline constexpr FeatureSet kGeneratorPending = {
     Feature::kWindowNullTreatment,  // W9c supplies the independent random stream
     Feature::kWindowDirection,      // W9d supplies the independent random stream
     Feature::kWindowQuantifier,     // W10a supplies the independent random stream
-    Feature::kWindowFilter,         // W10b supplies the independent random stream
     Feature::kEnclosingAggregate,   // SQ13: covered by having_conditions.slt
     Feature::kGroupedExistsMark,    // SQ13: covered by exists_marks.slt
     Feature::kGroupedMembership,    // SQ13: covered by in_marks.slt and having_conditions.slt
@@ -694,6 +693,7 @@ inline constexpr FeatureSet kSupportedFeatures = {
     Feature::kWindowRank,
     Feature::kWindowRowNumber,
     Feature::kWindowRowsPrefix,
+    Feature::kWindowFilter,
     Feature::kOrderedScalarSlice,
     Feature::kPerBindingSlice,
     Feature::kCountStar,

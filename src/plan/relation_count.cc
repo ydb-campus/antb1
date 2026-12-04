@@ -70,7 +70,10 @@ struct SubqueryWalk {
       Of(*child);
     }
   }
-  void operator()(const sql::AggregateCall& a) const { Of(a.arg); }
+  void operator()(const sql::AggregateCall& a) const {
+    Of(a.arg);
+    Of(a.filter);
+  }
   void operator()(const sql::UnaryExpr& u) const { Of(*u.operand); }
   void operator()(const sql::BinaryExpr& b) const {
     Of(*b.left);

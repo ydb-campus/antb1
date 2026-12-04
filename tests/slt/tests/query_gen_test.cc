@@ -232,6 +232,33 @@ TEST(QueryGenerator, WholePartitionWindowsHaveAnIndependentStream) {
   EXPECT_GT(computed, 5);
 }
 
+TEST(QueryGenerator, AggregateFiltersHaveAnIndependentStream) {
+  const auto with = MakeOver(Tables(), 410, {.supported = kSupportedFeatures, .target_percent = 0});
+  const auto without = MakeOver(
+      Tables(), 410,
+      {.supported = kSupportedFeatures.Minus({Feature::kWindowFilter}), .target_percent = 0});
+  int ordinary = 0;
+  int window = 0;
+  for (uint64_t i = 0; i < 5000; ++i) {
+    const auto query = with.Generate(i);
+    const auto plain = without.Generate(i);
+    if (!query.features.Has(Feature::kWindowFilter)) {
+      EXPECT_EQ(query.sql, plain.sql) << i;
+      continue;
+    }
+    EXPECT_FALSE(plain.features.Has(Feature::kWindowFilter));
+    EXPECT_TRUE(sql::Parse(query.sql).has_value()) << query.sql;
+    EXPECT_TRUE(query.sql.contains(" FILTER (WHERE ")) << query.sql;
+    if (query.features.Has(Feature::kWindowWholePartition)) {
+      ++window;
+    } else {
+      ++ordinary;
+    }
+  }
+  EXPECT_GT(ordinary, 0);
+  EXPECT_GT(window, 0);
+}
+
 TEST(QueryGenerator, RankWindowsHaveAnIndependentStream) {
   const auto with = MakeOver(Tables(), 303, {.supported = kSupportedFeatures, .target_percent = 0});
   const auto without = MakeOver(

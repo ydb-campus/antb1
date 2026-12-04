@@ -214,10 +214,11 @@ primary     = column_ref | literal | "(" , expr , ")" | "(" , query , ")" | agg_
             | "EXTRACT" , "(" , identifier , "FROM" , expr , ")"
             | ( "CAST" | "TRY_CAST" ) , "(" , expr , "AS" , type , ")" ;
 type        = identifier , [ "(" , integer , { "," , integer } , ")" ] ;
-agg_call    = "COUNT" , "(" , "*" , ")"
+agg_call    = ( "COUNT" , "(" , "*" , ")"
             | "COUNT" , "(" , "DISTINCT" , expr , ")"
             | ( "COUNT" | "SUM" | "AVG" | "MIN" | "MAX" | "STDDEV_SAMP" | "STDDEV" | "STDDEV_POP"
-              | "VAR_SAMP" | "VARIANCE" | "VAR_POP" ) , "(" , expr , ")" ;
+              | "VAR_SAMP" | "VARIANCE" | "VAR_POP" ) , "(" , expr , ")" ) , [ agg_filter ] ;
+agg_filter  = "FILTER" , "(" , "WHERE" , ( expr | "TRUE" | "FALSE" | "NULL" ) , ")" ;
 cmp_op      = "=" | "<>" | "!=" | "<" | "<=" | ">" | ">=" ;
 literal     = [ "-" ] , integer | [ "-" ] , decimal | string_literal | "DATE" , string_literal
             | "TIMESTAMP" , string_literal ;
@@ -249,7 +250,7 @@ Parsing, internal binding and executable support are separate contracts:
 ```ebnf
 window_call = identifier , "(" , [ "ALL" | "DISTINCT" ] ,
               [ "*" | expr , { "," , expr } ] , ")" ,
-              [ "FILTER" , "(" , "WHERE" , expr , ")" ] ,
+              [ agg_filter ] ,
               [ "FROM" , ( "FIRST" | "LAST" ) ] , [ ( "RESPECT" | "IGNORE" ) , "NULLS" ] ,
               "OVER" , ( identifier | window_spec ) ;
 window_def  = identifier , "AS" , window_spec ;
@@ -274,7 +275,8 @@ such as `OVER (rows)`.
 | W5–W7 | Other ranking functions, implicit ordered RANGE, named references/definitions and inheritance | Unsupported with owner | W5–W7 |
 | W8a–d | ROWS/RANGE/GROUPS bounds, shorthand/BETWEEN, exclusions | Unsupported with owner | W8a–d |
 | W9a–d | Navigation/value calls, RESPECT/IGNORE NULLS, NTH_VALUE FROM FIRST/LAST | Unsupported with owner | W9a–d |
-| W10a–b | Explicit ALL/DISTINCT and FILTER (WHERE condition) | Unsupported with owner | W10a–b |
+| W10a | Explicit window ALL/DISTINCT | Unsupported with owner | W10a |
+| W10b | FILTER (WHERE condition) on ordinary and supported window aggregates | Per-aggregate argument mask | Supported for available aggregate and frame forms |
 
 Window calls retain their function spelling, quoted names, modifiers, named versus inherited specifications,
 ordering modifiers, frame bounds and source spans. Omitted frames remain omitted. An ordered aggregate with
@@ -285,6 +287,17 @@ ORDER BY alias or ordinal interpretation. Named-window resolution and inheritanc
 ordering keys receive distinct numbers. Use a unique tie-breaker in the window ORDER BY to determine
 which peer gets each number. With no PARTITION BY there is one partition, and with no ORDER BY the
 numbers within each partition follow the order in which the window reads its input.
+
+An aggregate's `FILTER (WHERE condition)` includes only rows whose condition is true. False and NULL
+exclude the row from that aggregate. The condition uses supported SQL conditions, or a standalone
+`TRUE`, `FALSE` or `NULL`. The aggregate argument and both sides of the filter's Boolean operators are
+evaluated before masking. CASE inside an argument or condition still evaluates its selected branch.
+With no included rows, COUNT returns zero and other supported aggregates return NULL.
+A filter changes neither output rows nor frame positions. Ordinary aggregates and whole-partition or
+ROWS-prefix window aggregates support FILTER, including a window filter over already grouped values.
+Ordinary filters can read uncorrelated subqueries. Correlated FILTER predicates and direct subqueries
+in window filters are subject to SQ17 and W11f respectively. Window DISTINCT combinations, additional
+frame forms and exclusions depend on their corresponding window items.
 
 The internal stages are input/grouping/HAVING, window inputs, WindowNode, post-window subqueries and consuming
 expressions, then projection/DISTINCT/final ordering/limit. Existing aggregate types and argument rules apply;

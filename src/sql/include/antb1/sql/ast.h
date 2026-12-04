@@ -60,8 +60,17 @@ struct ColumnRef {
 };
 
 struct Literal {
-  // kNull: NULL, only as a whole CASE value (THEN NULL; ELSE NULL END is a CASE without ELSE).
-  enum class Kind : std::uint8_t { kInteger, kDecimal, kString, kDate, kTimestamp, kNull };
+  // TRUE/FALSE are accepted as complete FILTER conditions. NULL can
+  // also be a whole CASE value or a NULL item in a set-operation arm.
+  enum class Kind : std::uint8_t {
+    kInteger,
+    kDecimal,
+    kString,
+    kDate,
+    kTimestamp,
+    kNull,
+    kBoolean
+  };
   Kind kind = Kind::kInteger;
   // Integers and decimals: the number is negated, by a '-' before it or by the unary minuses over
   // it, through parentheses, which the parser folds into it as DuckDB's parser does (-(-(1)) is 1).
@@ -93,6 +102,8 @@ struct AggregateCall {
   std::optional<Box<Expr>> arg;  // empty only for kCountStar
   bool distinct = false;         // COUNT(DISTINCT expr); only kCount
   SourceSpan span;
+  std::optional<Box<Expr>> filter;
+  SourceSpan filter_span;
 
   // The argument when it is a plain column, else nullptr (also for COUNT(*)).
   [[nodiscard]] const ColumnRef* arg_column() const;

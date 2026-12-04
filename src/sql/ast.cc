@@ -92,7 +92,7 @@ bool Eq(const std::vector<Expr>& a, const std::vector<Expr>& b) {
 }
 
 bool Eq(const AggregateCall& a, const AggregateCall& b) {
-  return a.kind == b.kind && a.distinct == b.distinct && Eq(a.arg, b.arg);
+  return a.kind == b.kind && a.distinct == b.distinct && Eq(a.arg, b.arg) && Eq(a.filter, b.filter);
 }
 
 bool Eq(const WindowBound& a, const WindowBound& b) {
@@ -735,7 +735,9 @@ struct DepthOf {
 
   std::size_t operator()(const ColumnRef& /*c*/) const { return 1; }
   std::size_t operator()(const Literal& /*l*/) const { return 1; }
-  std::size_t operator()(const AggregateCall& a) const { return 1 + Of(a.arg); }
+  std::size_t operator()(const AggregateCall& a) const {
+    return 1 + std::max(Of(a.arg), Of(a.filter));
+  }
   std::size_t operator()(const WindowCall& call) const {
     std::size_t deepest = 0;
     for (const Expr* child : WindowOperands(call)) {
@@ -910,6 +912,9 @@ std::vector<const Expr*> ChildExpressions(const Expr& expression) {
         } else if constexpr (std::is_same_v<T, AggregateCall>) {
           if (node.arg) {
             out.push_back(&**node.arg);
+          }
+          if (node.filter) {
+            out.push_back(&**node.filter);
           }
         } else if constexpr (std::is_same_v<T, CaseExpr>) {
           if (node.operand) {
