@@ -7456,6 +7456,19 @@ void CheckBoundQuantityFilter(arrow::internal::ThreadPool* pool) {
   ASSERT_NO_FATAL_FAILURE(check("k", "SUM(f.amount)", false, false, true));
   ASSERT_NO_FATAL_FAILURE(check("day", "SUM(f.amount)", true, false, false));
   ASSERT_NO_FATAL_FAILURE(check("k", "SUM(f.wide)", true, false, false));
+
+  // Defaults of unsupported types must be rejected even when an earlier literal is non-NULL.
+  const auto invalid_defaults = sql::Parse(
+      "SELECT COALESCE(0, 'first', 'second', SUM(CAST(qty AS DECIMAL(18,2)))) "
+      "FROM first_channel");
+  ASSERT_TRUE(invalid_defaults.has_value());
+  const auto rejected = plan::Bind(*invalid_defaults, catalog);
+  ASSERT_FALSE(rejected.ok());
+  const auto detail = plan::GetSqlError(rejected.status());
+  ASSERT_NE(detail, nullptr);
+  EXPECT_EQ(detail->kind(), plan::SqlErrorDetail::Kind::kUnsupported);
+  EXPECT_TRUE(rejected.status().message().contains("a string literal as a COALESCE argument"))
+      << rejected.status();
 }
 
 // A FULL join whose probe is a part pipeline ends it (it emits its build rows): the sink hands on
