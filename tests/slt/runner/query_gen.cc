@@ -728,12 +728,13 @@ std::optional<GeneratedQuery> WindowQuery(const std::vector<GenTable>& tables, F
   return q;
 }
 
-// W3 has a separate stream from W2 and the ordinary generator. Exact rank results are row-sorted,
-// so a peer group's unspecified traversal order never weakens the comparison.
-std::optional<GeneratedQuery> RankQuery(const std::vector<GenTable>& tables, FeatureSet allowed,
-                                        Rng& rng) {
-  const FeatureSet required = {Feature::kWindowRank, Feature::kTableName,
-                               Feature::kQuotedIdentifier, Feature::kColumns};
+// RANK gives peers the same value, so the comparison can project other columns.
+// For ROW_NUMBER project only partition and order keys, which are equal for peers.
+// The row-sorted comparison then checks numbering without depending on peer identity.
+std::optional<GeneratedQuery> RankingQuery(const std::vector<GenTable>& tables, FeatureSet allowed,
+                                           Rng& rng, Feature feature) {
+  const FeatureSet required = {feature, Feature::kTableName, Feature::kQuotedIdentifier,
+                               Feature::kColumns};
   if (!allowed.Contains(required) || !rng.Percent(3)) {
     return std::nullopt;
   }
@@ -761,19 +762,31 @@ std::optional<GeneratedQuery> RankQuery(const std::vector<GenTable>& tables, Fea
       allowed.Contains({Feature::kGroupBy, Feature::kCountStar}) && rng.Percent(35);
   const std::string order_sql = grouped ? "COUNT(*)" : QuoteIdentifier(value.name);
   std::string specification;
-  if (rng.Percent(60)) {
+  const bool partitioned = rng.Percent(60);
+  if (partitioned) {
     specification = "PARTITION BY " + key_sql + " ";
   }
-  if (rng.Percent(90)) {
+  const bool ordered = rng.Percent(90);
+  if (ordered) {
     specification += "ORDER BY " + order_sql + (rng.Percent(50) ? " DESC" : " ASC");
     if (allowed.Has(Feature::kNullsOrder)) {
       specification += rng.Percent(50) ? " NULLS FIRST" : " NULLS LAST";
       q.features.Add(Feature::kNullsOrder);
     }
   }
-  q.sql = "SELECT RANK() OVER (" + specification + ")";
-  if (allowed.Has(Feature::kMultipleItems) && rng.Percent(65)) {
+  const bool rank = feature == Feature::kWindowRank;
+  q.sql = (rank ? "SELECT RANK() OVER (" : "SELECT ROW_NUMBER() OVER (") + specification + ")";
+  if (rank && allowed.Has(Feature::kMultipleItems) && rng.Percent(65)) {
     q.sql += ", RANK() OVER (ORDER BY " + key_sql + " DESC), RANK() OVER (" + specification + ")";
+    q.features.Add(Feature::kMultipleItems);
+  }
+  if (!rank && allowed.Has(Feature::kMultipleItems) && (partitioned || ordered)) {
+    if (partitioned) {
+      q.sql += ", " + key_sql;
+    }
+    if (ordered) {
+      q.sql += ", " + order_sql;
+    }
     q.features.Add(Feature::kMultipleItems);
   }
   q.sql += " FROM " + QuoteIdentifier(table.name);
@@ -9260,10 +9273,15 @@ GeneratedQuery QueryGenerator::Generate(uint64_t index) const {
     return std::move(*window);
   }
   Rng rank_rng(Mix(state ^ 0x77696E646F772D33ULL));
-  if (auto rank = RankQuery(tables_, allowed, rank_rng)) {
-    rank->index = index;
-    rank->target_sample = target;
-    return std::move(*rank);
+  // Keep the existing ranking slots so the additional function does not displace other families.
+  Rng row_number_rng(Mix(state ^ 0x77696E646F772D35ULL));
+  const Feature ranking = allowed.Has(Feature::kWindowRowNumber) && row_number_rng.Percent(25)
+                              ? Feature::kWindowRowNumber
+                              : Feature::kWindowRank;
+  if (auto ranked = RankingQuery(tables_, allowed, rank_rng, ranking)) {
+    ranked->index = index;
+    ranked->target_sample = target;
+    return std::move(*ranked);
   }
   Rng prefix_rng(Mix(state ^ 0x77696E646F772D34ULL));
   if (auto prefix = RowsPrefixQuery(tables_, allowed, prefix_rng)) {

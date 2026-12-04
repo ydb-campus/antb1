@@ -278,10 +278,12 @@ arrow::Result<std::shared_ptr<arrow::Array>> WindowPrefixes(
     const plan::WindowCall& call, std::span<const arrow::Array* const> arrays,
     std::span<const RowRef> rows, std::span<const std::uint8_t> starts, WindowPrefixState& state,
     arrow::MemoryPool* pool, WindowPrefixTarget* target) {
-  if (call.aggregate == plan::AggKind::kCountStar || call.aggregate == plan::AggKind::kCount) {
+  const bool count_rows = call.kind == plan::WindowCall::Kind::kRowNumber ||
+                          call.aggregate == plan::AggKind::kCountStar;
+  if (count_rows || call.aggregate == plan::AggKind::kCount) {
     arrow::Int64Builder builder(pool);
     return PrefixLoop(rows, starts, state, builder, target, [&](RowRef row, auto& out) {
-      if (call.arguments.empty() || arrays[row.chunk]->IsValid(row.row)) {
+      if (count_rows || arrays[row.chunk]->IsValid(row.row)) {
         ++state.count;
       }
       return out.Append(state.count);

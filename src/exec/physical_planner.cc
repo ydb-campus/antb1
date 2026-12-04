@@ -2522,7 +2522,7 @@ struct Builder {
   }
   OperatorResult operator()(const plan::WindowNode& node) const {
     for (const auto& call : node.calls) {
-      if (call.kind == plan::WindowCall::Kind::kRank) {
+      if (call.kind != plan::WindowCall::Kind::kAggregate) {
         if (call.frame || !call.frame_omitted) {
           return plan::UnsupportedError("W8: explicit ranking frames are not supported",
                                         call.over_span);
@@ -3973,10 +3973,11 @@ OperatorResult BuildUnconditionalPlan(const plan::LogicalPlan& plan, ProfileNode
   if (guard == SharedPlanGuard::kNone && std::ranges::any_of(shared, [](const auto& build) {
         return build.window_result && build.window_input == nullptr;
       })) {
-    fallback = [plan](ProfileNode* fallback_profile) {
+    auto fallback_plan = plan;
+    fallback = [saved_plan = std::move(fallback_plan)](ProfileNode* fallback_profile) {
       return BuildUnconditionalPlan(
-          plan, fallback_profile,
-          plan::MaterializableIndependentSubPlans(plan, {}, /*share_windows=*/false));
+          saved_plan, fallback_profile,
+          plan::MaterializableIndependentSubPlans(saved_plan, {}, /*share_windows=*/false));
     };
   } else if (guard == SharedPlanGuard::kNone) {
     fallback = [original = plan.root](ProfileNode* fallback_profile) {

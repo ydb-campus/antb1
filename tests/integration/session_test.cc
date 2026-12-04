@@ -525,6 +525,48 @@ TEST(Session, PaddedExistenceUsesOneIndependentWitnessWithinTheMemoryBudget) {
   EXPECT_EQ(*count, 7488);
 }
 
+TEST(Session, UnorderedRowNumberFitsWithoutASortLayout) {
+  auto session =
+      engine::Session::Make({.threads = 1, .memory_limit = int64_t{128} * 1024}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  const auto result = session->Execute("SELECT ROW_NUMBER() OVER () FROM fleet LIMIT 1");
+  ASSERT_TRUE(result.ok()) << result.status();
+  ASSERT_EQ(result->table->num_rows(), 1);
+  const auto& values = result->table->column(0)->chunk(0);
+  EXPECT_EQ(static_cast<const arrow::Int64Array&>(*values).Value(0), 1);
+}
+
+TEST(Session, OrderedRowNumberFitsWithinTheWindowMemoryBudget) {
+  auto session =
+      engine::Session::Make({.threads = 1, .memory_limit = int64_t{256} * 1024}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  const auto sum =
+      Count(*session,
+            "SELECT CAST(SUM(d.n) AS BIGINT) FROM "
+            "(SELECT ROW_NUMBER() OVER (PARTITION BY fl_zone ORDER BY fl_row) AS n FROM fleet) d");
+  ASSERT_TRUE(sum.ok()) << sum.status();
+  EXPECT_EQ(*sum, 9348768);
+}
+
+TEST(Session, LimitedRowNumberWindowsReleaseUnreturnedOrdinals) {
+  auto session =
+      engine::Session::Make({.threads = 1, .memory_limit = int64_t{768} * 1024}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  std::string sql;
+  for (int offset = 0; offset < 16; ++offset) {
+    if (offset > 0) {
+      sql += " UNION ALL ";
+    }
+    sql += std::format(
+        "SELECT a.n FROM (SELECT ROW_NUMBER() OVER (PARTITION BY fl_zone ORDER BY fl_row) AS n "
+        "FROM fleet LIMIT 1 OFFSET {}) a",
+        offset);
+  }
+  const auto result = session->Execute(sql);
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_EQ(result->table->num_rows(), 16);
+}
+
 TEST(Session, MixedGroupingExistenceAvoidsUnneededBindingProducts) {
   auto session =
       engine::Session::Make({.threads = 1, .memory_limit = int64_t{4} * 1024 * 1024}).ValueOrDie();

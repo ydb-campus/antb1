@@ -264,6 +264,53 @@ TEST(QueryGenerator, RankWindowsHaveAnIndependentStream) {
   EXPECT_GT(computed, 5);
 }
 
+TEST(QueryGenerator, RowNumberWindowsHaveAnIndependentStream) {
+  const auto with = MakeOver(Tables(), 303, {.supported = kSupportedFeatures, .target_percent = 0});
+  const auto without = MakeOver(
+      Tables(), 303,
+      {.supported = kSupportedFeatures.Minus({Feature::kWindowRowNumber}), .target_percent = 0});
+  int windows = 0;
+  int with_keys = 0;
+  for (uint64_t i = 0; i < 10000; ++i) {
+    const auto q = with.Generate(i);
+    const auto plain = without.Generate(i);
+    EXPECT_FALSE(plain.features.Has(Feature::kWindowRowNumber));
+    if (!q.features.Has(Feature::kWindowRowNumber)) {
+      EXPECT_EQ(q.sql, plain.sql) << i;
+      EXPECT_EQ(q.features, plain.features) << i;
+      EXPECT_EQ(q.sort, plain.sort) << i;
+      continue;
+    }
+    ++windows;
+    EXPECT_TRUE(kSupportedFeatures.Contains(q.features));
+    EXPECT_EQ(q.sort, SortMode::kRowSort);
+    const auto parsed = sql::Parse(q.sql);
+    ASSERT_TRUE(parsed.has_value()) << q.sql;
+    ASSERT_FALSE(parsed->items.empty());
+    const auto* call = std::get_if<sql::WindowCall>(parsed->items.front().expr());
+    ASSERT_NE(call, nullptr) << q.sql;
+    EXPECT_EQ(call->name, "ROW_NUMBER");
+    const auto& spec = call->specification;
+    const auto keys = spec.partition_by.size() + spec.order_by.size();
+    ASSERT_EQ(parsed->items.size(), 1 + keys) << q.sql;
+    EXPECT_EQ(q.features.Has(Feature::kMultipleItems), keys != 0);
+    with_keys += keys != 0 ? 1 : 0;
+    std::size_t item = 1;
+    for (const auto& key : spec.partition_by) {
+      const auto* projected = parsed->items[item++].expr();
+      ASSERT_NE(projected, nullptr) << q.sql;
+      EXPECT_TRUE(sql::EqualIgnoringSpans(*projected, key)) << q.sql;
+    }
+    for (const auto& key : spec.order_by) {
+      const auto* projected = parsed->items[item++].expr();
+      ASSERT_NE(projected, nullptr) << q.sql;
+      EXPECT_TRUE(sql::EqualIgnoringSpans(*projected, *key.expr)) << q.sql;
+    }
+  }
+  EXPECT_GT(windows, 30);
+  EXPECT_GT(with_keys, 25);
+}
+
 TEST(QueryGenerator, RowsPrefixWindowsHaveAnIndependentStream) {
   const auto with = MakeOver(Tables(), 404, {.supported = kSupportedFeatures, .target_percent = 0});
   const auto without = MakeOver(

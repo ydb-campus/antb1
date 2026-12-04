@@ -477,16 +477,17 @@ struct SortKey {
   bool nulls_first = false;  // DuckDB's default: NULLS LAST for ASC and DESC
 };
 
-// W2 executes whole-partition aggregates, W3 executes RANK, and W4 executes ROWS prefixes.
+// Windows preserve the written frame separately from the function's evaluation rules.
+// W2 covers whole-partition aggregates, W3 RANK, W4 ROWS prefixes, and W5 ROW_NUMBER.
 struct WindowCall {
-  enum class Kind : std::uint8_t { kAggregate, kRank };
+  enum class Kind : std::uint8_t { kAggregate, kRank, kRowNumber };
   enum class Frame : std::uint8_t { kWholePartition, kRowsPrefix };
   Kind kind = Kind::kAggregate;
   AggKind aggregate = AggKind::kCountStar;
   std::vector<BoundColumn> arguments;
   std::vector<BoundColumn> partition_by;
   std::vector<SortKey> order_by;
-  std::optional<Frame> frame;  // RANK has no aggregate frame
+  std::optional<Frame> frame;  // Ranking functions have no aggregate frame
   bool frame_omitted = true;
   LogicalType type = LogicalType::kBigInt;
   std::string name;

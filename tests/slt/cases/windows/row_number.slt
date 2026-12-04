@@ -1,0 +1,115 @@
+# W5. Number rows inside each partition using its own order and NULL policy.
+query II nosort
+SELECT id, ROW_NUMBER() OVER (PARTITION BY i16 ORDER BY i32 DESC NULLS FIRST, id)
+FROM edge ORDER BY id
+----
+INTEGER	BIGINT
+0	1
+1	1
+2	1
+3	1
+4	1
+5	1
+6	1
+7	1
+8	2
+9	1
+10	1
+11	1
+
+# Peers have one rank and distinct row numbers. Their row identities are immaterial here.
+query III nosort
+SELECT i16, RANK() OVER (PARTITION BY i16 ORDER BY i16),
+       ROW_NUMBER() OVER (PARTITION BY i16 ORDER BY i16)
+FROM edge ORDER BY i16 NULLS LAST, 3
+----
+SMALLINT	BIGINT	BIGINT
+-32768	1	1
+-12345	1	1
+-100	1	1
+-1	1	1
+0	1	1
+1	1	1
+7	1	1
+100	1	1
+12345	1	1
+32767	1	1
+NULL	1	1
+NULL	1	2
+
+# Ranking and an aggregate prefix can share the order but return different values.
+query IIII nosort
+SELECT id % 3,
+       RANK() OVER (ORDER BY id % 3),
+       ROW_NUMBER() OVER (ORDER BY id % 3),
+       COUNT(id) OVER (ORDER BY id % 3 ROWS UNBOUNDED PRECEDING)
+FROM edge ORDER BY 2, 3
+----
+INTEGER	BIGINT	BIGINT	BIGINT
+0	1	1	1
+0	1	2	2
+0	1	3	3
+0	1	4	4
+1	5	5	5
+1	5	6	6
+1	5	7	7
+1	5	8	8
+2	9	9	9
+2	9	10	10
+2	9	11	11
+2	9	12	12
+
+# Consecutive per-binding numbers can drive a LIMIT/OFFSET filter above the window.
+query III nosort
+SELECT d.id, d.k, d.rn FROM (
+  SELECT id, id % 3 AS k, ROW_NUMBER() OVER (PARTITION BY id % 3 ORDER BY i32, id) AS rn
+  FROM edge
+) d WHERE d.rn > 1 AND d.rn <= 3 ORDER BY d.k, d.rn
+----
+INTEGER	INTEGER	BIGINT
+3	0	2
+6	0	3
+4	1	2
+10	1	3
+2	2	2
+8	2	3
+
+query IIII nosort
+SELECT d.i16, MIN(d.rn), MAX(d.rn), COUNT(DISTINCT d.rn) FROM (
+  SELECT i16, ROW_NUMBER() OVER (PARTITION BY i16) AS rn FROM edge
+) d GROUP BY d.i16 ORDER BY d.i16 NULLS LAST
+----
+SMALLINT	BIGINT	BIGINT	BIGINT
+-32768	1	1	1
+-12345	1	1	1
+-100	1	1	1
+-1	1	1	1
+0	1	1	1
+1	1	1	1
+7	1	1	1
+100	1	1	1
+12345	1	1	1
+32767	1	1	1
+NULL	1	2	2
+
+query II nosort
+SELECT ROW_NUMBER() OVER (), RANK() OVER () FROM edge ORDER BY 1
+----
+BIGINT	BIGINT
+1	1
+2	1
+3	1
+4	1
+5	1
+6	1
+7	1
+8	1
+9	1
+10	1
+11	1
+12	1
+
+query I nosort
+SELECT ROW_NUMBER() OVER (ORDER BY id) FROM edge WHERE id < 0 ORDER BY 1
+----
+BIGINT

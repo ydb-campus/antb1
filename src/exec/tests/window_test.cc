@@ -67,6 +67,13 @@ plan::WindowCall Rank(LogicalType type = LogicalType::kBigInt, bool descending =
           .name = "rank"};
 }
 
+plan::WindowCall RowNumber() {
+  auto call = Rank();
+  call.kind = plan::WindowCall::Kind::kRowNumber;
+  call.name = "row_number";
+  return call;
+}
+
 TEST_F(WindowTest, RowsPrefixesShareRankLayoutsAndKeepInputIdentity) {
   const auto schema =
       arrow::schema({arrow::field("k", arrow::int64()), arrow::field("v", arrow::int64())});
@@ -84,7 +91,7 @@ TEST_F(WindowTest, RowsPrefixesShareRankLayoutsAndKeepInputIdentity) {
   auto descending = count;
   descending.order_by = Rank(LogicalType::kBigInt, true, true).order_by;
   WindowOperator op(std::move(source),
-                    {count, Rank(), descending, count,
+                    {count, Rank(), descending, count, RowNumber(),
                      Call(AggKind::kCountStar, LogicalType::kBigInt, LogicalType::kBigInt)});
   MemoryBudget budget(1024 * 1024);
   ExecContext ctx{.pool = &budget, .batch_size = 1, .budget = &budget};
@@ -99,11 +106,51 @@ TEST_F(WindowTest, RowsPrefixesShareRankLayoutsAndKeepInputIdentity) {
       EXPECT_EQ(testing::Int64Column(**result, 4),
                 (std::vector<std::optional<int64_t>>{1, 3, 2, 1, 1, 2}));
       EXPECT_EQ(testing::Int64Column(**result, 5), testing::Int64Column(**result, 2));
-      EXPECT_EQ(testing::Int64Column(**result, 6),
+      EXPECT_EQ(testing::Int64Column(**result, 6), testing::Int64Column(**result, 2));
+      EXPECT_EQ(testing::Int64Column(**result, 7),
                 (std::vector<std::optional<int64_t>>{3, 3, 3, 1, 2, 2}));
     }
     EXPECT_EQ(observed->opens(), run);
     EXPECT_EQ(observed->closes(), run);
+    EXPECT_EQ(budget.bytes_allocated(), 0);
+  }
+}
+
+TEST_F(WindowTest, UnorderedRowNumberKeepsOffsetsAcrossSelectedInputBatches) {
+  const auto schema = arrow::schema({arrow::field("v", arrow::int64())});
+  const auto batch =
+      arrow::RecordBatch::Make(schema, 8, {testing::Int64s({10, 11, 12, 13, 14, 15, 16, 17})});
+  auto row_number = RowNumber();
+  row_number.partition_by.clear();
+  row_number.order_by.clear();
+  auto rank = Rank();
+  rank.partition_by.clear();
+  rank.order_by.clear();
+  for (const bool with_rank : {false, true}) {
+    auto source = std::make_unique<ScriptedSource>(
+        schema, std::vector<Batch>{
+                    {.data = batch->Slice(0, 3), .selection = testing::Bools({true, false, true})},
+                    {.data = batch->Slice(3, 2), .selection = testing::Bools({false, false})},
+                    {.data = batch->Slice(5), .selection = {}}});
+    std::vector<plan::WindowCall> calls{row_number};
+    if (with_rank) {
+      calls.push_back(rank);
+    }
+    WindowOperator op(std::move(source), std::move(calls));
+    MemoryBudget budget(1024 * 1024);
+    ExecContext ctx{.pool = &budget, .batch_size = 1, .budget = &budget};
+    {
+      const auto result = Drain(op, ctx);
+      ASSERT_TRUE(result.ok()) << result.status();
+      EXPECT_EQ(testing::Int64Column(**result, 0),
+                (std::vector<std::optional<int64_t>>{10, 12, 15, 16, 17}));
+      EXPECT_EQ(testing::Int64Column(**result, 1),
+                (std::vector<std::optional<int64_t>>{1, 2, 3, 4, 5}));
+      if (with_rank) {
+        EXPECT_EQ(testing::Int64Column(**result, 2),
+                  (std::vector<std::optional<int64_t>>{1, 1, 1, 1, 1}));
+      }
+    }
     EXPECT_EQ(budget.bytes_allocated(), 0);
   }
 }
@@ -220,16 +267,20 @@ TEST_F(WindowTest, RowsPrefixesCarryStateAcrossChunksAndResetPartitions) {
   auto source = std::make_unique<ScriptedSource>(
       schema, std::vector<Batch>{{.data = batch->Slice(0, 65535), .selection = {}},
                                  {.data = batch->Slice(65535), .selection = {}}});
-  WindowOperator op(std::move(source),
-                    {Prefix(AggKind::kCountStar, LogicalType::kBigInt, LogicalType::kBigInt),
-                     Prefix(AggKind::kCount, LogicalType::kBigInt, LogicalType::kBigInt),
-                     Prefix(AggKind::kMin, LogicalType::kBigInt, LogicalType::kBigInt),
-                     Prefix(AggKind::kMax, LogicalType::kBigInt, LogicalType::kBigInt)});
+  auto row_number = RowNumber();
+  row_number.order_by.clear();
+  WindowOperator op(
+      std::move(source),
+      {Prefix(AggKind::kCountStar, LogicalType::kBigInt, LogicalType::kBigInt),
+       Prefix(AggKind::kCount, LogicalType::kBigInt, LogicalType::kBigInt),
+       Prefix(AggKind::kMin, LogicalType::kBigInt, LogicalType::kBigInt),
+       Prefix(AggKind::kMax, LogicalType::kBigInt, LogicalType::kBigInt), row_number});
   ExecContext ctx;
   ctx.batch_size = 65536;
   const auto result = Drain(op, ctx);
   ASSERT_TRUE(result.ok()) << result.status();
   const auto counts = testing::Int64Column(**result, 2);
+  EXPECT_EQ(testing::Int64Column(**result, 6), counts);
   ASSERT_EQ(counts.size(), static_cast<std::size_t>(kRows));
   for (std::size_t i = 0; i < counts.size(); ++i) {
     EXPECT_EQ(counts[i], static_cast<int64_t>(i < 65537 ? i + 1 : i - 65536));
@@ -292,11 +343,13 @@ TEST_F(WindowTest, BucketWorkersWriteNullablePrefixesToTheirOriginalBatchPositio
   auto max = Prefix(AggKind::kMax, LogicalType::kBigInt, LogicalType::kBigInt);
   sum.order_by = {{.column = Column(2, "seq", LogicalType::kBigInt), .descending = true}};
   max.order_by = sum.order_by;
+  auto row_number = RowNumber();
+  row_number.order_by = sum.order_by;
   const auto run = [&](arrow::internal::Executor* executor, ProfileNode& profile) {
     auto source = std::make_unique<ScriptedSource>(
         schema, std::vector<Batch>{{.data = batch->Slice(0, 100003), .selection = {}},
                                    {.data = batch->Slice(100003), .selection = {}}});
-    WindowOperator op(std::move(source), {sum, max});
+    WindowOperator op(std::move(source), {sum, max, row_number});
     op.set_profile(&profile);
     ExecContext ctx{
         .batch_size = 509, .executor = executor, .threads = executor == nullptr ? 1 : 4};
@@ -313,7 +366,7 @@ TEST_F(WindowTest, BucketWorkersWriteNullablePrefixesToTheirOriginalBatchPositio
   const auto metrics = profile.metrics();
   const auto direct = std::ranges::find(metrics, "direct_prefix_columns", &ProfileMetric::name);
   ASSERT_NE(direct, metrics.end());
-  EXPECT_EQ(direct->value, 2);
+  EXPECT_EQ(direct->value, 3);
   const auto packed = std::ranges::find(metrics, "packed_sort_rows", &ProfileMetric::name);
   ASSERT_NE(packed, metrics.end());
   EXPECT_GT(packed->value, 0);
@@ -577,50 +630,53 @@ TEST_F(WindowTest, InvalidBoundRankColumnsAreRejectedBeforeFastPaths) {
   }
 }
 
-TEST_F(WindowTest, InvalidAndDeferredRankCallsAreRejectedBeforeOpeningInput) {
+TEST_F(WindowTest, InvalidAndDeferredRankingCallsAreRejectedBeforeOpeningInput) {
   const auto schema =
       arrow::schema({arrow::field("k", arrow::boolean()), arrow::field("v", arrow::int64())});
-  for (int variant = 0; variant < 6; ++variant) {
-    SCOPED_TRACE(variant);
-    auto call = Rank();
-    call.partition_by.clear();
-    switch (variant) {
-      case 0:
-        call.frame = plan::WindowCall::Frame::kWholePartition;
-        break;
-      case 1:
-        call.frame_omitted = false;
-        break;
-      case 2:
-        call.arguments = {Column(1, "v", LogicalType::kBigInt)};
-        break;
-      case 3:
-        call.type = LogicalType::kInteger;
-        break;
-      case 4:
-        call.partition_by = {Column(0, "k", LogicalType::kBoolean)};
-        break;
-      case 5:
-        call.order_by = {{.column = Column(0, "k", LogicalType::kBoolean)}};
-        break;
-      default:
-        FAIL() << "unhandled rank test variant";
+  for (const auto& ranking : {Rank(), RowNumber()}) {
+    SCOPED_TRACE(ranking.name);
+    for (int variant = 0; variant < 6; ++variant) {
+      SCOPED_TRACE(variant);
+      auto call = ranking;
+      call.partition_by.clear();
+      switch (variant) {
+        case 0:
+          call.frame = plan::WindowCall::Frame::kWholePartition;
+          break;
+        case 1:
+          call.frame_omitted = false;
+          break;
+        case 2:
+          call.arguments = {Column(1, "v", LogicalType::kBigInt)};
+          break;
+        case 3:
+          call.type = LogicalType::kInteger;
+          break;
+        case 4:
+          call.partition_by = {Column(0, "k", LogicalType::kBoolean)};
+          break;
+        case 5:
+          call.order_by = {{.column = Column(0, "k", LogicalType::kBoolean)}};
+          break;
+        default:
+          FAIL() << "unhandled ranking test variant";
+      }
+      auto source = std::make_unique<ScriptedSource>(schema, std::vector<Batch>{});
+      const auto* observed = source.get();
+      WindowOperator op(std::move(source), {call});
+      ExecContext ctx;
+      const auto status = op.Open(ctx);
+      if (variant == 2 || variant == 3) {
+        EXPECT_TRUE(status.IsInvalid()) << status;
+      } else {
+        const auto detail = plan::GetSqlError(status);
+        ASSERT_NE(detail, nullptr) << status;
+        EXPECT_EQ(detail->kind(), plan::SqlErrorDetail::Kind::kUnsupported);
+        EXPECT_NE(status.message().find(variant < 2 ? "W8" : "W11b"), std::string::npos);
+      }
+      EXPECT_EQ(observed->opens(), 0);
+      EXPECT_TRUE(op.Close().ok());
     }
-    auto source = std::make_unique<ScriptedSource>(schema, std::vector<Batch>{});
-    const auto* observed = source.get();
-    WindowOperator op(std::move(source), {call});
-    ExecContext ctx;
-    const auto status = op.Open(ctx);
-    if (variant == 2 || variant == 3) {
-      EXPECT_TRUE(status.IsInvalid()) << status;
-    } else {
-      const auto detail = plan::GetSqlError(status);
-      ASSERT_NE(detail, nullptr) << status;
-      EXPECT_EQ(detail->kind(), plan::SqlErrorDetail::Kind::kUnsupported);
-      EXPECT_NE(status.message().find(variant < 2 ? "W8" : "W11b"), std::string::npos);
-    }
-    EXPECT_EQ(observed->opens(), 0);
-    EXPECT_TRUE(op.Close().ok());
   }
 }
 

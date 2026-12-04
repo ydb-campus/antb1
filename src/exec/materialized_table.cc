@@ -277,13 +277,13 @@ arrow::Result<bool> MaterializedTable::TryAppend(std::shared_ptr<arrow::RecordBa
   }
   // Arrow counts the referenced buffers. Also account for the retained batch and its per-column
   // metadata, and reserve the actual pointer-vector capacity as it grows.
-  constexpr auto kChunkBytes = static_cast<int64_t>(sizeof(arrow::RecordBatch));
+  constexpr auto kChunkBytes = Narrow<int64_t>(sizeof(arrow::RecordBatch));
   constexpr auto kColumnBytes =
-      static_cast<int64_t>(sizeof(arrow::ArrayData) + sizeof(std::shared_ptr<arrow::Array>));
+      Narrow<int64_t>(sizeof(arrow::ArrayData) + sizeof(std::shared_ptr<arrow::Array>));
   const int64_t metadata = kChunkBytes + (int64_t{batch->num_columns()} * kColumnBytes);
   const int64_t bytes = arrow::util::TotalBufferSize(*batch);
   auto& storage = *batches_;
-  constexpr auto kEntryBytes = static_cast<int64_t>(sizeof(std::shared_ptr<arrow::RecordBatch>));
+  constexpr auto kEntryBytes = Narrow<int64_t>(sizeof(std::shared_ptr<arrow::RecordBatch>));
   const auto remaining = [&] {
     const auto rank_bytes = storage.rank_layout ? storage.rank_layout->bytes() : 0;
     return max_bytes - storage.payload.bytes() - storage.index.bytes() - rank_bytes;

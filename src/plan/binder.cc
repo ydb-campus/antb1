@@ -1108,8 +1108,8 @@ std::optional<Rejection> DeferredWindow(const sql::WindowCall& call) {
     return refuse(spec.name_span, "W7: named window resolution and inheritance is not supported");
   }
   const std::string name = AsciiLower(call.name);
-  if (name == "row_number" || name == "dense_rank" || name == "percent_rank" ||
-      name == "cume_dist" || name == "ntile") {
+  const bool ranking = name == "rank" || name == "row_number";
+  if (name == "dense_rank" || name == "percent_rank" || name == "cume_dist" || name == "ntile") {
     return refuse(call.name_span, "W5: this ranking function is not supported");
   }
   if (name == "lead" || name == "lag") {
@@ -1121,7 +1121,7 @@ std::optional<Rejection> DeferredWindow(const sql::WindowCall& call) {
   if (name == "fill") {
     return refuse(call.name_span, "WX3: fill is not supported");
   }
-  if (name != "rank" && !WindowAggregate(call)) {
+  if (!ranking && !WindowAggregate(call)) {
     return refuse(call.name_span, "W11h: this window function is not supported");
   }
   // An ordinary aggregate retains its existing input stage and argument capabilities. Only a
@@ -1160,10 +1160,10 @@ std::optional<Rejection> DeferredWindow(const sql::WindowCall& call) {
       return refuse(frame.span, prefix ? "W6: RANGE peer prefixes are not supported"
                                        : "W8b: general RANGE frames are not supported");
     }
-    if (!prefix || name == "rank") {
+    if (!prefix || ranking) {
       return refuse(frame.span, "W8a: this ROWS frame is not supported");
     }
-  } else if (name != "rank" && !spec.order_by.empty()) {
+  } else if (!ranking && !spec.order_by.empty()) {
     return refuse(spec.order_by.front().span,
                   "W6: ordered aggregates with omitted frames require RANGE peers");
   }
@@ -1197,7 +1197,7 @@ arrow::Status ValidateWindows(const sql::Expr& expr, bool allowed, bool aggregat
     const auto kind = WindowAggregate(*call);
     if ((kind && ((call->star && *kind != sql::AggKind::kCountStar) ||
                   (!call->star && call->args.size() != 1))) ||
-        (AsciiLower(call->name) == "rank" && (call->star || !call->args.empty()))) {
+        ((name == "rank" || name == "row_number") && (call->star || !call->args.empty()))) {
       return BindError("invalid arguments to window function " + call->name, call->span);
     }
   }
@@ -3582,12 +3582,16 @@ class Binder {
         return ColumnLeaf(known.id, known.type, known.name, window_float_[i]);
       }
     }
-    WindowCall bound{.kind = AsciiLower(call.name) == "rank" ? WindowCall::Kind::kRank
-                                                             : WindowCall::Kind::kAggregate,
-                     .frame_omitted = !call.specification.frame,
+    WindowCall bound{.frame_omitted = !call.specification.frame,
                      .name = sql::ToSql(sql::Expr(call)),
                      .span = call.span,
                      .over_span = call.over_span};
+    const std::string name = AsciiLower(call.name);
+    if (name == "rank") {
+      bound.kind = WindowCall::Kind::kRank;
+    } else if (name == "row_number") {
+      bound.kind = WindowCall::Kind::kRowNumber;
+    }
     const auto operand = [&](const sql::Expr& expr,
                              bool* stored_as_float = nullptr) -> arrow::Result<BoundColumn> {
       const bool previous = std::exchange(window_input_, true);
