@@ -139,6 +139,10 @@ class JoinBuild {
   void SetRejectFields(std::pair<int, int> fields) { reject_fields_ = fields; }
   [[nodiscard]] const auto& reject_fields() const { return reject_fields_; }
   [[nodiscard]] JoinMarks* rejected() const { return rejected_.get(); }
+  // The first phase is a semi join. Subsequent phases refine its survivor mask.
+  int64_t FinishProbePhase(bool keep_matched);
+  void PublishSurvivors();
+  [[nodiscard]] const JoinMarks* active_marks() const { return active_marks_.get(); }
   // A one-row join's values, while it holds its table; nullptr for any other kind.
   [[nodiscard]] const std::shared_ptr<const OneRowValues>& values() const { return values_; }
   [[nodiscard]] const std::shared_ptr<const JoinBuildSpec>& spec() const { return spec_; }
@@ -174,6 +178,7 @@ class JoinBuild {
   std::unique_ptr<JoinMarks> marks_;
   std::optional<std::pair<int, int>> reject_fields_;
   std::unique_ptr<JoinMarks> rejected_;
+  std::unique_ptr<JoinMarks> active_marks_;
   std::shared_ptr<const KeyFilter> key_filter_;
   std::shared_ptr<const PeriodRoutes> period_routes_;
   bool route_periods_ = false;
@@ -652,6 +657,17 @@ class PartRightJoinOperator final : public PartSink {
   PartRightJoinOperator(PartPipeline pipeline, int64_t num_parts,
                         std::shared_ptr<arrow::Schema> schema, std::shared_ptr<JoinBuild> build,
                         plan::BuildSide build_side);
+  struct ProbePhase {
+    std::shared_ptr<const PartPipeline> pipeline;
+    int64_t parts = 0;
+    std::vector<std::shared_ptr<JoinBuild>> auxiliary_builds;
+    bool keep_matched = false;
+  };
+  void SetProbeChain(std::vector<std::shared_ptr<JoinBuild>> first_builds,
+                     std::vector<ProbePhase> probes) {
+    first_builds_ = std::move(first_builds);
+    probes_ = std::move(probes);
+  }
   ~PartRightJoinOperator() override;
 
   [[nodiscard]] const std::shared_ptr<arrow::Schema>& output_schema() const override {
@@ -672,7 +688,12 @@ class PartRightJoinOperator final : public PartSink {
   // Those rows are collected per part and handed on
   // in part order before the build rows; otherwise a part that hands one on is an error.
   bool hands_on_ = false;
+  void StartProbe(const std::shared_ptr<const PartPipeline>& pipeline, int64_t count);
+  arrow::Status FinishProbePhase();
   arrow::Status StartGather();
+  std::vector<std::shared_ptr<JoinBuild>> first_builds_;
+  std::vector<ProbePhase> probes_;
+  std::size_t phases_started_ = 0;
   BuildRowEmitter emitter_;
   ExecContext context_;
   std::shared_ptr<arrow::Int64Array> starts_;

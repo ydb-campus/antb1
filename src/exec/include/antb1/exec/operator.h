@@ -74,6 +74,9 @@ struct ExecContext {
   std::atomic<bool>* partitioned_set_used = nullptr;
   // Set when a group task retains partial sums across parts. A null flag uses per-part grouping.
   std::atomic<bool>* multi_part_grouping_used = nullptr;
+  // Set when an existence-join chain retains its first hash table across probe phases.
+  // A null flag requests separate joins, including on the engine's memory retry.
+  std::atomic<bool>* shared_candidates_used = nullptr;
 };
 
 // A guarded join order exceeded its intermediate build size. Retry the original logical plan.

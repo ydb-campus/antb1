@@ -2,13 +2,17 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <format>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <memory>
+#include <new>
 #include <numeric>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <string>
 #include <string_view>
@@ -557,7 +561,8 @@ arrow::Result<Parts> PartsOf(const plan::LogicalNodePtr& node, const plan::ScanN
                              std::optional<int> grouped_lookup = std::nullopt,
                              std::span<const DictionaryGroupKey> dictionary_keys = {},
                              const plan::ComputeNode* compact_compute = nullptr,
-                             std::vector<int> live_compute_input = {});
+                             std::vector<int> live_compute_input = {},
+                             const std::shared_ptr<JoinBuild>& shared_top = {});
 
 // The build of a join of shape `shape`, profiled into `slot` (nullptr: not profiled): keyless for
 // a one-row join, which keeps every column, and for a nested loop (ADR 0040), which keeps those
@@ -689,7 +694,7 @@ arrow::Result<std::shared_ptr<JoinBuild>> MakeJoinBuild(
 arrow::Result<std::shared_ptr<const PipelineBuilds>> PipelineBuildsOf(
     const plan::LogicalNodePtr& top, ProfileNode* consumer, std::optional<int> grouped_lookup,
     std::span<const DictionaryGroupKey> dictionary_keys, const plan::ComputeNode* compact_compute,
-    std::vector<int> live_compute_input) {
+    std::vector<int> live_compute_input, const std::shared_ptr<JoinBuild>& shared_top) {
   auto builds = std::make_shared<PipelineBuilds>();
   builds->grouped_lookup = grouped_lookup;
   builds->compact_compute = compact_compute;
@@ -699,12 +704,19 @@ arrow::Result<std::shared_ptr<const PipelineBuilds>> PipelineBuildsOf(
     if (join == nullptr) {
       continue;
     }
+    if (shared_top != nullptr && n == top.get()) {
+      builds->joins.push_back(join);
+      builds->builds.push_back(shared_top);
+      continue;
+    }
     ARROW_ASSIGN_OR_RAISE(const JoinShape shape, ShapeOf(*join));
     const auto dictionary = std::ranges::find(dictionary_keys, join, &DictionaryGroupKey::join);
     ARROW_ASSIGN_OR_RAISE(
         auto build,
         MakeJoinBuild(*join, shape,
-                      consumer == nullptr ? nullptr : consumer->Child(1 + builds->builds.size()),
+                      consumer == nullptr ? nullptr
+                                          : consumer->Child((shared_top == nullptr ? 1 : 0) +
+                                                            builds->builds.size()),
                       dictionary == dictionary_keys.end() ? nullptr : &*dictionary));
     if (join->routes_periods) {
       build->EnablePeriodRouting();
@@ -731,7 +743,8 @@ arrow::Result<Parts> PartsOf(const plan::LogicalNodePtr& node, const plan::ScanN
                              const AggregateFilter* above, std::optional<int> grouped_lookup,
                              std::span<const DictionaryGroupKey> dictionary_keys,
                              const plan::ComputeNode* compact_compute,
-                             std::vector<int> live_compute_input) {
+                             std::vector<int> live_compute_input,
+                             const std::shared_ptr<JoinBuild>& shared_top) {
   // Copied into the factory: the aggregate above outlives no part task, so the pointer must not.
   const std::optional<AggregateFilter> inherited =
       above == nullptr ? std::nullopt : std::optional<AggregateFilter>(*above);
@@ -744,9 +757,10 @@ arrow::Result<Parts> PartsOf(const plan::LogicalNodePtr& node, const plan::ScanN
     consumer->Max("parts", MetricUnit::kCount, count);
     consumer->Max("skipped", MetricUnit::kCount, scan.table->num_parts() - count);
   }
-  ARROW_ASSIGN_OR_RAISE(std::shared_ptr<const PipelineBuilds> builds,
-                        PipelineBuildsOf(node, consumer, grouped_lookup, dictionary_keys,
-                                         compact_compute, std::move(live_compute_input)));
+  ARROW_ASSIGN_OR_RAISE(
+      std::shared_ptr<const PipelineBuilds> builds,
+      PipelineBuildsOf(node, consumer, grouped_lookup, dictionary_keys, compact_compute,
+                       std::move(live_compute_input), shared_top));
   int64_t sample = 0;
   int64_t rows = 0;
   while (sample < count && rows < kTwoLevelSampleRows) {
@@ -945,6 +959,216 @@ OperatorResult BuildRightJoin(const plan::JoinNode& join, const plan::LogicalNod
       std::make_unique<PartRightJoinOperator>(std::move(parts.pipeline), parts.count,
                                               sample->output_schema(), build, join.build),
       parts.builds, slot);
+}
+
+bool CanSkipJoinComparison(const plan::ExprPtr& expr);
+
+std::vector<const plan::JoinNode*> SharedCandidateChain(const plan::LogicalNodePtr& top) {
+  using plan::BuildSide;
+  using plan::JoinKind;
+  const auto* first = std::get_if<plan::JoinNode>(top.get());
+  if (first == nullptr || first->keys.empty()) {
+    return {};
+  }
+  std::vector<const plan::JoinNode*> chain;
+  for (auto node = top; node != nullptr;) {
+    const auto* join = std::get_if<plan::JoinNode>(node.get());
+    if (join == nullptr || (join->kind != JoinKind::kSemi && join->kind != JoinKind::kAnti) ||
+        join->build != BuildSide::kLeft || join->left == nullptr || join->right == nullptr ||
+        join->prepare_probe_build_first || join->build_row_limit ||
+        join->verify_dimension_business_field || join->shared_group_prefilter ||
+        join->routes_periods || PipelineScan(node, /*through_right_join=*/true) == nullptr ||
+        (!chain.empty() && FuseSemiAnti(*join).has_value()) ||
+        !std::ranges::all_of(join->residual, CanSkipJoinComparison)) {
+      break;
+    }
+    const auto same_key = [](const plan::JoinKey& a, const plan::JoinKey& b) {
+      return !a.null_equal && !b.null_equal && a.left.id != plan::kNoColumnId &&
+             a.left.id == b.left.id && a.left.index == b.left.index && a.left.type == b.left.type;
+    };
+    if (!std::ranges::equal(join->keys, first->keys, same_key)) {
+      break;
+    }
+    chain.push_back(join);
+    node = join->left;
+  }
+  // An initial semi proves that every survivor has a non-NULL build key. Later anti probes can
+  // therefore use the same marking probe without retaining the NULL-key payload.
+  if (chain.size() < 2 || chain.back()->kind != JoinKind::kSemi) {
+    return {};
+  }
+  std::ranges::reverse(chain);
+  return chain;
+}
+
+std::optional<Int128> CandidateProbeRows(const plan::LogicalNodePtr& probe) {
+  for (const auto* node = probe.get(); node != nullptr; node = PipelineInput(*node)) {
+    if (const auto* join = std::get_if<plan::JoinNode>(node)) {
+      // The topmost probe-side join may shrink or multiply the scan. Use its output estimate.
+      return join->estimate;
+    }
+  }
+  const auto* scan = PipelineScan(probe);
+  if (scan == nullptr) {
+    return std::nullopt;
+  }
+  Int128 total = 0;
+  for (const auto part : KeptParts(*scan->table, scan->fields, FiltersOnScan(probe))) {
+    const auto rows = scan->table->part_rows(part);
+    if (!rows || *rows < 0) {
+      return std::nullopt;
+    }
+    total += *rows;
+  }
+  return total;
+}
+
+bool SharedCandidatesSaveWork(const std::vector<const plan::JoinNode*>& chain, ProfileNode* slot) {
+  const auto candidates = chain.front()->estimate;
+  if (!candidates || *candidates <= 0) {
+    return false;
+  }
+  Int128 later_probe_rows = 0;
+  for (const auto* join : chain | std::views::drop(1)) {
+    const auto rows = CandidateProbeRows(join->right);
+    if (!rows || *rows < 0) {
+      return false;
+    }
+    later_probe_rows += *rows;
+  }
+
+  // Existence joins currently carry the preserved input estimate, with no survival estimate.
+  // Credit each skipped build with half of those rows and charge one unit per bitmap word per
+  // phase. A retained table also publishes its original key filter. Charge one extra lookup per
+  // 64 estimated input rows in later phases as a proxy for probes a tighter filter might skip.
+  constexpr int64_t kRowsPerWord = 64;
+  const Int128 bitmap_words = (Int128{*candidates} + kRowsPerWord - 1) / kRowsPerWord;
+  const Int128 extra_lookups = (later_probe_rows + kRowsPerWord - 1) / kRowsPerWord;
+  const Int128 saved_inserts = Int128{*candidates} * (chain.size() - 1) / 2;
+  const Int128 extra_work = (bitmap_words * chain.size()) + extra_lookups;
+  if (slot != nullptr) {
+    const auto metric = [&](std::string_view name, Int128 count) {
+      slot->Max(name, MetricUnit::kCount,
+                static_cast<int64_t>(std::min(count, Int128{std::numeric_limits<int64_t>::max()})));
+    };
+    metric("candidate_rows_estimate", *candidates);
+    metric("candidate_later_probe_rows_estimate", later_probe_rows);
+    metric("candidate_saved_inserts_estimate", saved_inserts);
+    metric("candidate_extra_work_estimate", extra_work);
+  }
+  return saved_inserts > extra_work;
+}
+
+// Sharing keeps the original build and an extra bitmap live across later probes. The engine can
+// retry the whole query with fresh operators if that state competes with any allocation.
+class SharedCandidateJoinOperator final : public Operator {
+ public:
+  using MakeSeparate = std::function<OperatorResult(ProfileNode*)>;
+
+  SharedCandidateJoinOperator(std::unique_ptr<Operator> fused, MakeSeparate make_separate)
+      : fused_(std::move(fused)), make_separate_(std::move(make_separate)) {}
+
+  [[nodiscard]] const std::shared_ptr<arrow::Schema>& output_schema() const override {
+    return fused_->output_schema();
+  }
+
+  arrow::Status Open(ExecContext& ctx) override try {
+    ARROW_RETURN_NOT_OK(Close());
+    if (profile() != nullptr) {
+      profile()->set_fallback_plan(nullptr);
+    }
+    if (ctx.shared_candidates_used != nullptr && !ctx.require_unique_join_build) {
+      ctx.shared_candidates_used->store(true, std::memory_order_relaxed);
+      active_ = fused_.get();
+    } else {
+      if (separate_ == nullptr) {
+        separate_profile_ = profile() == nullptr ? nullptr : profile()->Park();
+        ARROW_ASSIGN_OR_RAISE(separate_, make_separate_(separate_profile_));
+      }
+      if (profile() != nullptr) {
+        profile()->set_fallback_plan(separate_profile_);
+      }
+      active_ = separate_.get();
+    }
+    return active_->Open(ctx);
+  } catch (const std::bad_alloc&) {
+    return arrow::Status::OutOfMemory("out of memory opening an existence join chain");
+  }
+
+  arrow::Result<Batch> Next() override {
+    if (active_ == nullptr) {
+      return arrow::Status::Invalid("shared candidate join: Next() before Open()");
+    }
+    return active_->Next();
+  }
+
+  arrow::Status Close() override {
+    auto* active = std::exchange(active_, nullptr);
+    return active == nullptr ? arrow::Status::OK() : active->Close();
+  }
+
+ private:
+  std::unique_ptr<Operator> fused_;
+  MakeSeparate make_separate_;
+  std::unique_ptr<Operator> separate_;
+  ProfileNode* separate_profile_ = nullptr;
+  Operator* active_ = nullptr;
+};
+
+OperatorResult BuildSharedCandidateChain(const std::vector<const plan::JoinNode*>& chain,
+                                         ProfileNode* slot) {
+  auto seed = *chain.front();
+  seed.needed_above = chain.back()->needed_above;
+  if (std::ranges::any_of(chain, [](const auto* join) { return !join->residual.empty(); })) {
+    // Every residual can need different build columns. Preserve the already logically pruned
+    // build schema until the shared build can take a union of those requirements.
+    seed.needed_above.clear();
+  }
+  ARROW_ASSIGN_OR_RAISE(const auto shape, ShapeOf(seed));
+  if (slot != nullptr) {
+    slot->set_name("SharedCandidateJoin");
+    slot->set_detail(std::format("{} ordered existence checks", chain.size()));
+  }
+  ARROW_ASSIGN_OR_RAISE(auto shared, MakeJoinBuild(seed, shape, slot ? slot->Child(0) : nullptr));
+
+  std::vector<PartRightJoinOperator::ProbePhase> probes;
+  std::shared_ptr<arrow::Schema> schema;
+  for (std::size_t i = 0; i < chain.size(); ++i) {
+    auto probe = *chain[i];
+    probe.left = seed.left;
+    probe.kind = plan::JoinKind::kSemi;  // all probes mark; the phase decides which marks survive
+    const auto node = std::make_shared<const plan::LogicalNode>(std::move(probe));
+    const auto* scan = PipelineScan(node, /*through_right_join=*/true);
+    if (scan == nullptr) {
+      return arrow::Status::Invalid("shared candidate probe has no part pipeline");
+    }
+    ProfileNode* phase = slot == nullptr ? nullptr : slot->Child(i + 1);
+    if (phase != nullptr) {
+      phase->set_name("ExistenceProbe");
+      phase->set_detail(plan::ExplainNode(plan::LogicalNode(*chain[i])));
+    }
+    ARROW_ASSIGN_OR_RAISE(auto parts, PartsOf(node, *scan, phase, nullptr, nullptr, std::nullopt,
+                                              {}, nullptr, {}, shared));
+    // Initialize every phase's per-part profile before workers start building its operators.
+    ARROW_ASSIGN_OR_RAISE(auto sample, parts.pipeline(0));
+    if (i == 0) {
+      schema = sample->output_schema();
+    }
+    const auto& builds = parts.builds->builds;
+    probes.push_back(PartRightJoinOperator::ProbePhase{
+        .pipeline = std::make_shared<const PartPipeline>(std::move(parts.pipeline)),
+        .parts = parts.count,
+        .auxiliary_builds = {std::next(builds.begin()), builds.end()},
+        .keep_matched = chain[i]->kind == plan::JoinKind::kSemi});
+  }
+  auto first = std::move(probes.front());
+  probes.erase(probes.begin());
+  auto sink = std::make_unique<PartRightJoinOperator>(
+      *first.pipeline, first.parts, std::move(schema), shared, plan::BuildSide::kLeft);
+  sink->SetProbeChain(std::move(first.auxiliary_builds), std::move(probes));
+  sink->set_profile(slot);
+  return std::make_unique<BuildsFirstOperator>(
+      std::move(sink), std::vector<std::shared_ptr<JoinBuild>>{std::move(shared)});
 }
 
 // The column every call counts distinctly, when every call is COUNT(DISTINCT) of the same column.
@@ -2802,6 +3026,17 @@ OperatorResult Build(const plan::LogicalNodePtr& node, std::optional<int64_t> pa
       return Profiled(
           BuildRightJoin(join, merged, scan, slot, fused->probe_dates, fused->rejection), merged,
           slot);
+    }
+    if (auto chain = SharedCandidateChain(node);
+        !chain.empty() && SharedCandidatesSaveWork(chain, slot)) {
+      ARROW_ASSIGN_OR_RAISE(auto shared, BuildSharedCandidateChain(chain, slot));
+      auto separate = [node](ProfileNode* fallback) {
+        return Profiled(BuildRightJoin(std::get<plan::JoinNode>(*node), node,
+                                       *PipelineScan(node, /*through_right_join=*/true), fallback),
+                        node, fallback);
+      };
+      return Profiled(std::make_unique<SharedCandidateJoinOperator>(std::move(shared), separate),
+                      node, slot);
     }
     // It emits the build's rows, so it has to see every part's marks before it emits one: it is
     // the sink of its own probe pipeline.

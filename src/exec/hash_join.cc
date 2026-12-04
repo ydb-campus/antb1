@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <format>
 #include <limits>
 #include <memory>
 #include <new>
@@ -289,12 +290,25 @@ arrow::Status JoinBuild::PrepareMarks(ExecContext& ctx) {
   return arrow::Status::OK();
 }
 
+int64_t JoinBuild::FinishProbePhase(bool keep_matched) {
+  if (active_marks_ == nullptr) {
+    active_marks_ = std::move(marks_);
+    return active_marks_->KeepMatches(nullptr, true);
+  }
+  const int64_t survivors = active_marks_->KeepMatches(marks_.get(), keep_matched);
+  marks_.reset();
+  return survivors;
+}
+
+void JoinBuild::PublishSurvivors() { marks_ = std::move(active_marks_); }
+
 void JoinBuild::Release() {
   table_.reset();
   columns_.reset();
   values_.reset();
   marks_.reset();
   rejected_.reset();
+  active_marks_.reset();
   key_filter_.reset();
   period_routes_.reset();
   needs_pruning_retry_ = false;
@@ -741,10 +755,17 @@ arrow::Status PartRightJoinOperator::Open(ExecContext& ctx) {
   // The operator above prepared the build (BuildsFirstOperator) before opening this one, and no
   // part runs before the scheduler below exists, so this is the one moment at which the marks can
   // be made: every part's probe then finds them through the build they share.
+  ARROW_RETURN_NOT_OK(PrepareBuilds(first_builds_, ctx));
   ARROW_RETURN_NOT_OK(build_->PrepareMarks(ctx));
-  auto task = [pipeline = pipeline_, part_ctx = PartContext(ctx), profile = profile(),
-               hands_on = hands_on_](int64_t part,
-                                     const std::atomic<bool>& stop) -> arrow::Result<PartBatches> {
+  StartProbe(pipeline_, num_parts_);
+  return arrow::Status::OK();
+}
+
+void PartRightJoinOperator::StartProbe(const std::shared_ptr<const PartPipeline>& pipeline,
+                                       int64_t count) {
+  const auto& ctx = context_;
+  auto task = [pipeline, part_ctx = PartContext(ctx), profile = profile(), hands_on = hands_on_](
+                  int64_t part, const std::atomic<bool>& stop) -> arrow::Result<PartBatches> {
     const ProfileTimer part_time(profile, "part_time");
     auto batches = std::make_shared<std::vector<Batch>>();
     // A marking probe hands nothing on: a batch with no selected row never reaches `consume`
@@ -761,9 +782,8 @@ arrow::Status PartRightJoinOperator::Open(ExecContext& ctx) {
         }));
     return batches;
   };
-  scheduler_ = std::make_unique<PartScheduler<PartBatches>>(
-      num_parts_, std::move(task), ctx.executor, PartWindow(ctx), ctx.budget);
-  return arrow::Status::OK();
+  scheduler_ = std::make_unique<PartScheduler<PartBatches>>(count, std::move(task), ctx.executor,
+                                                            PartWindow(ctx), ctx.budget);
 }
 
 arrow::Status PartRightJoinOperator::StartGather() {
@@ -799,6 +819,36 @@ arrow::Status PartRightJoinOperator::StartGather() {
   return arrow::Status::OK();
 }
 
+arrow::Status PartRightJoinOperator::FinishProbePhase() {
+  const bool first = phases_started_ == 0;
+  ReleaseBuilds(first ? first_builds_ : probes_[phases_started_ - 1].auxiliary_builds);
+  const int64_t survivors =
+      build_->FinishProbePhase(first || probes_[phases_started_ - 1].keep_matched);
+  if (profile() != nullptr) {
+    profile()->Max(std::format("survivors_phase_{}", phases_started_ + 1), MetricUnit::kCount,
+                   survivors);
+  }
+  if (survivors > 0 && phases_started_ < probes_.size()) {
+    const auto& next = probes_[phases_started_++];
+    ARROW_RETURN_NOT_OK(PrepareBuilds(next.auxiliary_builds, context_));
+    ARROW_RETURN_NOT_OK(build_->PrepareMarks(context_));
+    StartProbe(next.pipeline, next.parts);
+    return arrow::Status::OK();
+  }
+  if (survivors == 0) {
+    // A separate left-built anti join still prepares auxiliary builds even when its probe never
+    // opens. Preserve any error from preparing those builds.
+    for (const auto& next : std::span(probes_).subspan(phases_started_)) {
+      if (!next.keep_matched) {
+        ARROW_RETURN_NOT_OK(PrepareBuilds(next.auxiliary_builds, context_));
+        ReleaseBuilds(next.auxiliary_builds);
+      }
+    }
+  }
+  build_->PublishSurvivors();
+  return arrow::Status::OK();
+}
+
 arrow::Result<Batch> PartRightJoinOperator::Next() {
   if (scheduler_ == nullptr && !probed_) {
     return arrow::Status::Invalid("right join: Next() before Open()");
@@ -810,8 +860,14 @@ arrow::Result<Batch> PartRightJoinOperator::Next() {
     current_.reset();
     next_ = 0;
     if (scheduler_->done()) {
-      probed_ = true;  // every part is in: no probe runs any more, so the marks are final
-      scheduler_.reset();
+      scheduler_.reset();  // every part is in, so the marks of this phase are final
+      if (!probes_.empty()) {
+        ARROW_RETURN_NOT_OK(FinishProbePhase());
+        if (scheduler_ != nullptr) {
+          continue;
+        }
+      }
+      probed_ = true;
       const ProfileTimer emit_wall(profile(), "emit_wall");
       ARROW_RETURN_NOT_OK(StartGather());
       break;
@@ -866,8 +922,13 @@ arrow::Status PartRightJoinOperator::Close() {
   gathers_.reset();  // join workers before their build or context can be released
   starts_.reset();
   next_gather_ = 0;
-  context_ = {};
   scheduler_.reset();  // stops the parts still running and waits for them
+  if (phases_started_ > 0) {
+    ReleaseBuilds(probes_[phases_started_ - 1].auxiliary_builds);
+  }
+  phases_started_ = 0;
+  ReleaseBuilds(first_builds_);
+  context_ = {};
   current_.reset();
   next_ = 0;
   emitter_.Reset();
@@ -1943,13 +2004,16 @@ arrow::Status HashJoinOperator::EvaluatePairs() {
 }
 
 arrow::Result<std::optional<Batch>> HashJoinOperator::MarkMatches() {
+  const JoinMarks* active = build_->active_marks();
   if (residual_.empty()) {
     const int64_t length = batch_.data->num_rows();
     for (int64_t row = 0; row < length; ++row) {
       // Find left an empty range for a row that the batch does not select, so no guard is needed.
       const JoinMatches& m = matches_[static_cast<std::size_t>(row)];
       for (std::uint32_t at = m.begin; at < m.end; ++at) {
-        marks_->Mark(at);
+        if (active == nullptr || active->marked(at)) {
+          marks_->Mark(at);
+        }
       }
     }
   } else {
@@ -1984,9 +2048,11 @@ arrow::Result<std::optional<Batch>> HashJoinOperator::MarkMatches() {
         if (candidates_alike_) {  // the row's one pair passed, so every candidate of it does
           const JoinMatches& m = matches_[static_cast<std::size_t>(probe_row)];
           for (std::uint32_t at = m.begin; at < m.end; ++at) {
-            marks->Mark(at);
+            if (active == nullptr || active->marked(at)) {
+              marks->Mark(at);
+            }
           }
-        } else {
+        } else if (active == nullptr || active->marked(build_positions_[slot])) {
           marks->Mark(build_positions_[slot]);
         }
       }

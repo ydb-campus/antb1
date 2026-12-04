@@ -171,6 +171,7 @@ TEST(JoinKindTest, PaddedJoinRowsBoundTheOutput) {
   EXPECT_EQ(PaddedJoinRows(JoinKind::kFull, 5, 100, 7), 112);
   EXPECT_EQ(PaddedJoinRows(JoinKind::kSingle, 500, 100, 7), 100);
   constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+  EXPECT_EQ(PaddedJoinRows(JoinKind::kFull, kMax, 1, 0), kMax);
   EXPECT_EQ(PaddedJoinRows(JoinKind::kFull, kMax - 1, 1, 1), kMax);
   // A mark join outputs each left row exactly once, whatever matches (ADR 0041's decision 13).
   EXPECT_EQ(PaddedJoinRows(JoinKind::kNullAwareMark, 5, 100, 7), 100);

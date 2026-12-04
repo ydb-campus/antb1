@@ -12,10 +12,12 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <format>
 #include <functional>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -4767,6 +4769,88 @@ TEST_F(HashJoinPlanTest, AKeyFilterDropsProbeRowsAndKeepsTheAnswer) {
     // build must be hashed, or the layout test refuses it first and the share gate is untested.
     EXPECT_EQ(DirectBuildsIn(large_profile), 0) << "the share gate must be what refuses it";
   }
+}
+
+TEST_F(HashJoinPlanTest, SharedCandidateCostSelectsFusionAndKeepsOrderedSurvivors) {
+  const auto schema = arrow::schema({arrow::field("k", arrow::int64())});
+  const auto scan =
+      [&](const char* name, std::uint32_t id,
+          std::initializer_list<std::initializer_list<std::optional<int64_t>>> parts) {
+        arrow::RecordBatchVector batches;
+        for (const auto& keys : parts) {
+          batches.push_back(BatchOf(schema, {Int64s(keys)}));
+        }
+        return ScanOf(std::make_shared<MemoryTable>(schema, std::move(batches), /*split=*/true),
+                      name, id);
+      };
+  const auto key = [](std::uint32_t id) {
+    auto column = Column(0, "k", LogicalType::kBigInt);
+    column.id = plan::ColumnId{id};
+    return column;
+  };
+  const auto chain = [&](std::optional<int64_t> estimate, bool empty_first) {
+    const auto candidates = scan("candidates", 1, {{1, 2, 2, 3}, {4, 5, std::nullopt}});
+    const auto approved =
+        empty_first ? scan("approved", 2, {{9}}) : scan("approved", 2, {{1, 2}, {3, 5}});
+    const auto blocked = scan("blocked", 3, {{1}, {8, std::nullopt}});
+    const auto checked = scan("checked", 4, {{2}, {4, 5}, {5}});
+    const auto first = Node(plan::JoinNode{.kind = plan::JoinKind::kSemi,
+                                           .left = candidates,
+                                           .right = approved,
+                                           .keys = {{.left = key(1), .right = key(2)}},
+                                           .build = BuildSide::kLeft,
+                                           .estimate = estimate});
+    const auto second = Node(plan::JoinNode{.kind = plan::JoinKind::kAnti,
+                                            .left = first,
+                                            .right = blocked,
+                                            .keys = {{.left = key(1), .right = key(3)}},
+                                            .build = BuildSide::kLeft,
+                                            .estimate = estimate});
+    return PlanOf(Node(plan::JoinNode{.kind = plan::JoinKind::kSemi,
+                                      .left = second,
+                                      .right = checked,
+                                      .keys = {{.left = key(1), .right = key(4)}},
+                                      .build = BuildSide::kLeft,
+                                      .estimate = estimate}),
+                  1);
+  };
+  const Rows expected{{"2"}, {"2"}, {"5"}};
+  std::atomic<bool> used{false};
+  auto ctx = ContextOf(nullptr, 1);
+  ctx.shared_candidates_used = &used;
+  ProfileNode fused;
+  auto result = RunPlan(chain(7, false), ctx, &fused);
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_EQ(fused.name(), "SharedCandidateJoin");
+  EXPECT_TRUE(used.load());
+  EXPECT_EQ(RowsOf(**result), expected);
+
+  ctx.shared_candidates_used = nullptr;
+  ProfileNode fallback;
+  auto separate = RunPlan(chain(7, false), ctx, &fallback);
+  ASSERT_TRUE(separate.ok()) << separate.status();
+  ASSERT_NE(fallback.fallback_plan(), nullptr);
+  EXPECT_EQ(fallback.fallback_plan()->name(), "RightJoin");
+  EXPECT_EQ(RowsOf(**separate), expected);
+
+  ctx.shared_candidates_used = &used;
+  for (const auto estimate : {std::optional<int64_t>{}, std::optional<int64_t>{1}}) {
+    used.store(false);
+    ProfileNode declined;
+    auto rows = RunPlan(chain(estimate, false), ctx, &declined);
+    ASSERT_TRUE(rows.ok()) << rows.status();
+    EXPECT_EQ(declined.name(), "RightJoin");
+    EXPECT_FALSE(used.load());
+    EXPECT_EQ(RowsOf(**rows), expected);
+  }
+
+  ProfileNode empty;
+  auto rows = RunPlan(chain(7, true), ctx, &empty);
+  ASSERT_TRUE(rows.ok()) << rows.status();
+  EXPECT_EQ(empty.name(), "SharedCandidateJoin");
+  EXPECT_TRUE(RowsOf(**rows).empty());
+  const auto metrics = empty.metrics();
+  EXPECT_FALSE(std::ranges::contains(metrics, "survivors_phase_2", &ProfileMetric::name));
 }
 
 TEST_F(HashJoinPlanTest, FusedSemiAntiKeepsAnExistsMatchUntilARestrictedMatchRejectsIt) {
