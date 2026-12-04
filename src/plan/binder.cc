@@ -4564,8 +4564,9 @@ class Binder {
     const bool reads_binding_group = (bare_group_key || aggregate_argument_) &&
                                      outer->distance == 1 && HasOnlyEnclosingGroupKeys() &&
                                      (bare_group_key || GroupsOuterColumn(ref, *outer));
+    const bool reads_local_argument = aggregate_argument_ && outer->distance == 1;
     if (!WhereClause(clause_) && !OuterSelectItem() && !checking_aggregate &&
-        !reads_binding_group) {
+        !reads_binding_group && !reads_local_argument) {
       return Scope::CorrelationError(ref, Scope::Refusal::kClause);
     }
     const std::size_t enclosing_distance = has_preceding_scope_ ? 2 : 1;
@@ -4590,7 +4591,16 @@ class Binder {
           return *key;
         }
       }
-      return Scope::CorrelationError(ref, Scope::Refusal::kDistance);
+      // SQ9 carries a binding across an enclosing WHERE or inner ON when
+      // equality substitution cannot supply it.
+      const auto& group = outer->scope->group_output();
+      const bool grouped_alias = ref.qualifier.empty() && group &&
+                                 std::ranges::any_of(group->aliases, [&](const auto& alias) {
+                                   return AsciiLower(alias.name) == AsciiLower(ref.name);
+                                 });
+      if (outer->distance != 2 || !WhereClause(clause_) || grouped_alias) {
+        return Scope::CorrelationError(ref, Scope::Refusal::kDistance);
+      }
     }
     // The outer reference ADR 0023 answers: resolved in the enclosing block's scope, by its id, so
     // the sub-plan has it as a free variable and becomes a dependent join. An outer name that is
@@ -10943,15 +10953,16 @@ arrow::Status ApplyColumnNames(std::vector<BindingColumn>& columns,
   return arrow::Status::OK();
 }
 
-// A single projection does not change the multiplicity of a binding. Keep this rule away from
-// aggregates, DISTINCT and row selection, which would need to operate per binding.
-bool IsPlainBindingProjection(const sql::SelectStatement& stmt) {
+// Derived arms must preserve row multiplicity. A scalar consumer can also
+// aggregate the joined rows for each binding.
+bool IsPlainBindingProjection(const sql::SelectStatement& stmt, bool allow_aggregate = false) {
   return !stmt.distinct && !HasGroupBy(stmt) && stmt.having.empty() && stmt.order_by.empty() &&
          !stmt.limit.has_value() && !stmt.offset.has_value() &&
-         std::ranges::all_of(stmt.items, [](const sql::SelectItem& item) {
+         std::ranges::all_of(stmt.items, [allow_aggregate](const sql::SelectItem& item) {
            const auto* expr = item.expr();
            return expr == nullptr || std::holds_alternative<sql::ColumnRef>(*expr) ||
-                  std::holds_alternative<sql::Literal>(*expr);
+                  std::holds_alternative<sql::Literal>(*expr) ||
+                  (allow_aggregate && std::holds_alternative<sql::AggregateCall>(*expr));
          });
 }
 
@@ -10973,15 +10984,15 @@ bool HasPlainBindingConditions(const std::vector<sql::Expr>& conditions) {
   });
 }
 
-// Admit the same simple projections on both arms of one join. The unnesting rule checks that
-// each input can supply the complete binding. Additional predicates and join levels need their
-// own placement rules.
-bool HasBindingInputs(const sql::SelectStatement& stmt) {
-  if (!IsPlainBindingProjection(stmt) || !stmt.where.empty()) {
+// Admit simple projections on the arms of one join. The unnesting rule
+// supplies any missing binding columns on an arm that needs them.
+bool HasBindingInputs(const sql::SelectStatement& stmt, bool scalar) {
+  if (!IsPlainBindingProjection(stmt, /*allow_aggregate=*/scalar && stmt.from.size() == 2) ||
+      !stmt.where.empty()) {
     return false;
   }
   if (stmt.from.size() == 1) {
-    return true;
+    return !scalar;
   }
   if (stmt.from.size() != 2) {
     return false;
@@ -11487,7 +11498,7 @@ arrow::Result<BoundBlock> BindBlock(const sql::SelectStatement& stmt, const Cata
   sub_plans.reserve(stmt.from.size());
   std::size_t unnamed = 0;
   const std::optional<Visibility> binding_visibility =
-      outer_encloses && exists != nullptr && HasBindingInputs(stmt)
+      outer_encloses && HasBindingInputs(stmt, /*scalar=*/exists == nullptr)
           ? std::optional<Visibility>{outer_visible}
           : std::nullopt;
   for (const sql::FromItem& item : stmt.from) {
@@ -11511,13 +11522,6 @@ arrow::Result<BoundBlock> BindBlock(const sql::SelectStatement& stmt, const Cata
   const auto finish = [&](const Binder& binder,
                           arrow::Result<LogicalPlan> result) -> arrow::Result<BoundBlock> {
     ARROW_ASSIGN_OR_RAISE(LogicalPlan plan, std::move(result));
-    if (binding_visibility.has_value() && stmt.from.size() == 2 && exists != nullptr &&
-        std::ranges::count_if(sub_plans, [](const LogicalPlan& sub_plan) {
-          return !FreeVariables(*sub_plan.root).empty();
-        }) == 1) {
-      return UnsupportedError("a joined subquery with just one correlated input is not supported",
-                              exists->op_span);
-    }
     BoundBlock bound = BoundBlockOf(std::move(plan));
     bound.spans = binder.OutputSpans();
     bound.global_aggregate = binder.GlobalAggregate();

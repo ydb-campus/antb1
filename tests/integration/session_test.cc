@@ -446,7 +446,8 @@ TEST(Session, KeyedMembershipMarkRejectsUnsupportedPlacement) {
                   "FULL JOIN's left input"},
         std::pair{"SELECT COUNT(*) FROM fleet o WHERE EXISTS (SELECT 1 FROM fleet m "
                   "WHERE m.fl_row = o.fl_row AND (m.fl_row IN (SELECT i.fl_row FROM fleet i "
-                  "WHERE i.fl_zone = m.fl_zone AND i.fl_model = o.fl_model) OR m.fl_row = 0))",
+                  "WHERE i.fl_zone = m.fl_zone AND EXISTS "
+                  "(SELECT 1 FROM edge e WHERE e.id = o.fl_row)) OR m.fl_row = 0))",
                   "further out than the enclosing one"},
         std::pair{"SELECT COUNT(*) FROM edge o WHERE o.i32 IN (SELECT i.i32 FROM edge i "
                   "WHERE i.i16 = o.i16 AND 1.0/o.d < i.i32) OR o.id = 0",
@@ -463,6 +464,45 @@ TEST(Session, KeyedMembershipMarkRejectsUnsupportedPlacement) {
     EXPECT_EQ(detail->kind(), plan::SqlErrorDetail::Kind::kUnsupported);
     EXPECT_TRUE(result.status().message().contains(reason)) << result.status();
   }
+}
+
+TEST(Session, DistantMembershipMarkReadsOnlyTheMatchingMiddleRows) {
+  auto session = NewSession();
+  ASSERT_NE(session, nullptr);
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  const auto profile = session->ExplainAnalyze(
+      "SELECT COUNT(*) FROM fleet o WHERE EXISTS (SELECT 1 FROM fleet m "
+      "WHERE m.fl_row = o.fl_row AND (m.fl_row IN (SELECT i.fl_row FROM fleet i "
+      "WHERE i.fl_zone = m.fl_zone AND i.fl_model = o.fl_model) OR m.fl_row = 0))");
+  ASSERT_TRUE(profile.ok()) << profile.status();
+  ASSERT_NE(profile->root, nullptr);
+  std::vector<int64_t> rows;
+  const auto walk = [&](const auto& self, const exec::ProfileNode& node) -> void {
+    if (node.name() == "HashJoin" && node.detail().contains("Join MARK")) {
+      rows.push_back(node.rows());
+    }
+    for (const auto* child : node.children()) {
+      self(self, *child);
+    }
+  };
+  walk(walk, *profile->root);
+  ASSERT_FALSE(rows.empty());
+  for (const int64_t count : rows) {
+    EXPECT_LE(count, 7488);
+  }
+}
+
+TEST(Session, PaddedExistenceUsesOneIndependentWitnessWithinTheMemoryBudget) {
+  auto session =
+      engine::Session::Make({.threads = 1, .memory_limit = int64_t{4} * 1024 * 1024}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  ASSERT_TRUE(session->RegisterParquet("edge", {Fixture("edge.parquet")}).ok());
+  const std::string sql =
+      "SELECT COUNT(*) FROM fleet o WHERE EXISTS (SELECT r.id FROM fleet l LEFT JOIN "
+      "(SELECT i.id FROM edge i WHERE i.id = o.fl_row) r ON l.fl_row = r.id)";
+  const auto count = Count(*session, sql);
+  ASSERT_TRUE(count.ok()) << count.status();
+  EXPECT_EQ(*count, 7488);
 }
 
 TEST(Session, GlobalAggregateMembershipRejectsAnUngroupedOuterReference) {

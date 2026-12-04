@@ -2074,6 +2074,26 @@ std::vector<Relation> AllRelations() {
              "zones.zn_city = {} AND zones.zn_id > 20)"),
          .check = FirstIsUnionOfRest()});
     r.push_back(
+        {.name = "argument_only_domain_is_its_bindings_as_literals",
+         .features = SetWith(value, kCorrelatedAggregate, kArithmetic, kSum),
+         .probes = per_binding(
+             "SELECT ct_id, (SELECT SUM(r.rd_row + cities.ct_id) FROM riders r WHERE r.rd_row < 3) "
+             "FROM cities",
+             "SELECT ct_id, (SELECT SUM(r.rd_row + {1}) FROM riders r WHERE r.rd_row < 3) "
+             "FROM cities WHERE ct_id = {0}"),
+         .check = FirstIsUnionOfRest()});
+    r.push_back(
+        {.name = "nested_antijoin_domain_is_its_bindings_as_literals",
+         .features = SetWith(value, kCorrelatedExists, kWhereAnd),
+         .probes = per_binding(
+             "SELECT ct_id FROM cities WHERE NOT EXISTS (SELECT 1 FROM riders r WHERE r.rd_row < 2 "
+             "AND NOT EXISTS (SELECT 1 FROM riders i WHERE i.rd_row = r.rd_row "
+             "AND i.rd_row < cities.ct_id))",
+             "SELECT ct_id FROM cities WHERE ct_id = {} AND NOT EXISTS (SELECT 1 FROM riders r "
+             "WHERE r.rd_row < 2 AND NOT EXISTS (SELECT 1 FROM riders i WHERE i.rd_row = r.rd_row "
+             "AND i.rd_row < {}))"),
+         .check = FirstIsUnionOfRest()});
+    r.push_back(
         {.name = "correlated_not_exists_is_its_bindings_as_literals",
          .features = SetWith(value, kColumns, kQualifiedName, kWhereAnd, kCorrelatedExists),
          .probes = per_binding(

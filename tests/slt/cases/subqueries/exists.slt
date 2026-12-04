@@ -502,10 +502,10 @@ INTEGER
 35
 40
 
-# ---- DuckDB only until references further out than the enclosing block get a PR (ADR 0023) ----
+# ---- Bindings two blocks out (ADR 0041's SQ9) ----
 
-# The innermost x is the outermost block's: the middle block's x is a FROM item after the ON the subquery is in.
-onlyif duckdb
+# The innermost x is the outermost block's. The middle block's x is a FROM
+# item after the ON containing the subquery.
 query I nosort
 SELECT COUNT(*) FROM cities AS x WHERE EXISTS (SELECT * FROM zones JOIN drivers ON zn_city = dv_city AND EXISTS (SELECT * FROM riders WHERE rd_city = x.ct_id) JOIN cities AS x ON x.ct_id = zn_city WHERE zn_id < 10)
 ----

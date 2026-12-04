@@ -1242,9 +1242,10 @@ INSTANTIATE_TEST_SUITE_P(
                   "u.i16 = ok.i16 AND ok.i16 = t.i64)",
                   kUnsupported, "t.i64",
                   "a qualified column of an enclosing query block is supported only in WHERE"},
-        // Two blocks out: the subquery may name only the block that directly encloses it.
+        // A direct correlation can cross two blocks. A third still needs
+        // a domain through another scope.
         ErrorCase{"SELECT i16 FROM t WHERE i32 IN (SELECT i16 FROM u WHERE i32 IN "
-                  "(SELECT i16 FROM ok WHERE i16 = t.i64))",
+                  "(SELECT i16 FROM ok WHERE EXISTS (SELECT 1 FROM u v WHERE v.i16 = t.i64)))",
                   kUnsupported, "t.i64",
                   "a qualified column of a query block further out than the enclosing one"},
         ErrorCase{"SELECT i32 FROM t GROUP BY i32 HAVING MIN(i16) = "
@@ -1268,9 +1269,6 @@ INSTANTIATE_TEST_SUITE_P(
         ErrorCase{"SELECT t.i16 FROM t CROSS JOIN ok GROUP BY t.i16 HAVING t.i16 - 1 IN "
                   "(SELECT u.i16 FROM u WHERE u.i16 = t.i16)",
                   kUnsupported, "IN", "potentially failing probe"},
-        ErrorCase{"SELECT (SELECT COUNT(*) FROM u WHERE u.i16 = t.i16 GROUP BY u.i32 "
-                  "HAVING (SELECT COUNT(*) FROM ok WHERE ok.i16 = t.i16) > 0) FROM t",
-                  kUnsupported, "t.i16", "further out than the enclosing one"},
         ErrorCase{"SELECT RANK() OVER (), (SELECT COUNT(*) FROM u WHERE u.i32 = t.i32) "
                   "FROM t GROUP BY t.i32",
                   kUnsupported, "(", "W11g/SQ17"},
@@ -8498,8 +8496,7 @@ TEST(BinderTest, ACorrelatedSumOfAnAdditionIsNotRewritten) {
 // A subquery in an inner join's ON sees its enclosing block as the ON does (rule 10): the FROM
 // items up to that JOIN. A name only a later item has is no outer reference (DuckDB: "Referenced
 // table not found"), an unqualified name that a later item also has is not ambiguous, and a name
-// that a later item hides from an enclosing block further out is that block's -- which exits 4,
-// being two blocks out, where it once read the later item's column.
+// that a later item hides from an enclosing block further out belongs to that enclosing block.
 TEST(BinderTest, ASubqueryInAnOnSeesTheItemsTheOnSees) {
   const auto catalog = testing::MakeCatalog();
   const auto error_of = [&catalog](std::string_view sql) {
@@ -8512,10 +8509,15 @@ TEST(BinderTest, ASubqueryInAnOnSeesTheItemsTheOnSees) {
   EXPECT_EQ(error_of("SELECT t.i16 FROM t JOIN ok ON t.i16 = ok.i16 AND EXISTS (SELECT * FROM dec "
                      "WHERE dec.i = x.i32) JOIN u AS x ON x.i16 = t.i16"),
             SqlErrorDetail::Kind::kBind);
-  EXPECT_EQ(error_of("SELECT x.i16 FROM u AS x WHERE EXISTS (SELECT * FROM t JOIN ok ON t.i16 = "
-                     "ok.i16 AND EXISTS (SELECT * FROM dec WHERE dec.i = x.i32) JOIN u AS x ON "
-                     "x.i16 = t.i16)"),
-            SqlErrorDetail::Kind::kUnsupported);
+  const auto distant = BindSql(
+      "SELECT x.i16 FROM u AS x WHERE EXISTS (SELECT * FROM t JOIN ok ON t.i16 = "
+      "ok.i16 AND EXISTS (SELECT * FROM dec WHERE dec.i = x.i32) JOIN u AS x ON "
+      "x.i16 = t.i16)",
+      catalog);
+  ASSERT_TRUE(distant.ok()) << distant.status();
+  const auto distant_plan = Optimize(*distant);
+  ASSERT_TRUE(distant_plan.ok()) << distant_plan.status();
+  EXPECT_EQ(PositionMismatch(*distant_plan), std::nullopt);
 
   // i32 is t's and u's; the ON of t JOIN ok sees only t's.
   auto plan = BindSql(
@@ -10158,25 +10160,17 @@ TEST(BinderTest, TwoCorrelatedJoinInputsCanBuildExistenceOnTheSmallerArm) {
   EXPECT_EQ((*inner)->build, BuildSide::kLeft) << Explain(*optimized);
 }
 
-TEST(BinderTest, TwoCorrelatedJoinInputsRequireTheSameRepresentableBinding) {
-  const Catalog catalog = MakeCatalog();
-  for (const std::string_view key : {"t.i32", "t.i64"}) {
-    const std::string sql = std::format(
-        "SELECT t.i32 FROM t WHERE EXISTS "
-        "(SELECT 1 FROM (SELECT u.i16 FROM u WHERE u.i32=t.i32) a FULL JOIN "
-        "(SELECT u.i16 FROM u WHERE u.i64={}) b ON a.i16=b.i16)",
-        key);
-    SCOPED_TRACE(sql);
-    const auto bound = BindSql(sql, catalog);
-    ASSERT_TRUE(bound.ok()) << bound.status();
-    const auto optimized = Optimize(*bound);
-    ASSERT_FALSE(optimized.ok());
-    const auto detail = GetSqlError(optimized.status());
-    ASSERT_NE(detail, nullptr) << optimized.status();
-    EXPECT_EQ(detail->kind(), kUnsupported);
-    EXPECT_EQ(SpanText(sql, optimized.status()), "EXISTS");
-    EXPECT_TRUE(optimized.status().message().contains("same plain binding keys"));
-  }
+TEST(BinderTest, TwoCorrelatedJoinInputsCarryDifferentBindingColumns) {
+  constexpr std::string_view kSql =
+      "SELECT t.i32 FROM t WHERE EXISTS "
+      "(SELECT 1 FROM (SELECT u.i16 FROM u WHERE u.i32=t.i32) a FULL JOIN "
+      "(SELECT u.i16 FROM u WHERE u.i64=t.i64) b ON a.i16=b.i16)";
+  const auto bound = BindSql(kSql, MakeCatalog());
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto optimized = Optimize(*bound);
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+  EXPECT_EQ(PositionMismatch(*optimized), std::nullopt);
+  EXPECT_TRUE(Explain(*optimized).contains("Join FULL")) << Explain(*optimized);
 }
 
 TEST(BinderTest, TwoCorrelatedJoinInputsDeclineAnEnclosingOnReference) {
@@ -10195,18 +10189,22 @@ TEST(BinderTest, TwoCorrelatedJoinInputsDeclineAnEnclosingOnReference) {
   EXPECT_TRUE(optimized.status().message().contains("additional filter"));
 }
 
-TEST(BinderTest, TwoCorrelatedJoinInputsDeclineASingleCorrelatedArm) {
+TEST(BinderTest, PaddedJoinSuppliesBindingsToTheIndependentArm) {
   constexpr std::string_view kSql =
       "SELECT t.i32 FROM t WHERE EXISTS "
       "(SELECT 1 FROM (SELECT u.i16 FROM u WHERE u.i32=t.i32) a FULL JOIN "
       "(SELECT u.i16 FROM u) b ON a.i16=b.i16)";
   const auto bound = BindSql(kSql, MakeCatalog());
-  ASSERT_FALSE(bound.ok());
-  const auto detail = GetSqlError(bound.status());
-  ASSERT_NE(detail, nullptr) << bound.status();
-  EXPECT_EQ(detail->kind(), kUnsupported);
-  EXPECT_EQ(SpanText(kSql, bound.status()), "EXISTS");
-  EXPECT_TRUE(bound.status().message().contains("just one correlated input"));
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto optimized = Optimize(*bound);
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+  EXPECT_EQ(PositionMismatch(*optimized), std::nullopt);
+  const auto joins = JoinsOf(*optimized->root);
+  const auto full = std::ranges::find_if(
+      joins, [](const JoinNode* join) { return join->kind == JoinKind::kFull; });
+  ASSERT_NE(full, joins.end()) << Explain(*optimized);
+  EXPECT_EQ((*full)->keys.size(), 2) << Explain(*optimized);
+  EXPECT_TRUE(std::ranges::any_of((*full)->keys, &JoinKey::null_equal)) << Explain(*optimized);
 }
 
 TEST(BinderTest, TwoCorrelatedJoinInputsKeepEarlierAliasesInLateralScope) {
@@ -11404,45 +11402,39 @@ TEST(BinderTest, MiddleEqualityMembershipChoosesLookupsAfterUnnesting) {
   check("repeated", "m.i32 NOT IN (SELECT x.i32 FROM t x WHERE x.i16=m.i16)", false);
 }
 
-TEST(BinderTest, MiddleEqualityMembershipRequiresAnOrdinaryEquality) {
+TEST(BinderTest, DistantMembershipCanUseANullEqualBinding) {
   const std::string sql =
       "SELECT g.i32 FROM t g WHERE g.i32 NOT IN (SELECT m.i32 FROM u m "
       "WHERE m.i16 IS NOT DISTINCT FROM g.i16 AND EXISTS "
       "(SELECT 1 FROM ok i WHERE i.i16 = g.i16))";
   const auto bound = BindSql(sql, MakeCatalog());
-  ASSERT_FALSE(bound.ok());
-  const auto detail = GetSqlError(bound.status());
-  ASSERT_NE(detail, nullptr);
-  EXPECT_EQ(detail->kind(), kUnsupported);
-  EXPECT_EQ(SpanText(sql, bound.status()), "g.i16");
-  EXPECT_TRUE(bound.status().message().contains("further out"));
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto plan = Optimize(*bound);
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  EXPECT_EQ(PositionMismatch(*plan), std::nullopt);
 }
 
-TEST(BinderTest, MiddleEqualityRequiresAnOrdinaryUnconditionalSameTypeKey) {
+TEST(BinderTest, DistantColumnsCanBindWithoutEqualitySubstitution) {
   const Catalog catalog = MakeCatalog();
   for (const auto& [proof, inner] : std::vector<std::pair<std::string_view, std::string_view>>{
            {"m.i32 = o.i32", "i.i16 = o.i16"},
            {"m.i32 = o.i16", "i.i16 = o.i16"},
            {"m.i16 IS NOT DISTINCT FROM o.i16", "i.i16 = o.i16"},
-           {"m.i16 + 1 = o.i16", "i.i16 = o.i16"},
            {"(m.i16 = o.i16 OR m.i32 = 0)", "i.i16 = o.i16"},
            {"m.i16 = o.i16", "i.i16 > o.i16"},
            {"m.i16 = o.i16", "i.i16 IS NOT DISTINCT FROM o.i16"},
            {"m.i16 = o.i16", "(i.i16 = o.i16 OR i.i16 = 0)"},
-           {"m.i16 = o.i16", "m.i16 = o.i16"},
-           {"m.i16 = o.i16", "EXISTS (SELECT 1 FROM t x WHERE x.i16 = o.i16)"}}) {
+           {"m.i16 = o.i16", "m.i16 = o.i16"}}) {
     const std::string sql = std::format(
         "SELECT o.i16 FROM t o WHERE EXISTS (SELECT 1 FROM u m WHERE {} AND EXISTS "
         "(SELECT 1 FROM ok i WHERE {}))",
         proof, inner);
     SCOPED_TRACE(sql);
     const auto bound = BindSql(sql, catalog);
-    ASSERT_FALSE(bound.ok());
-    const auto detail = GetSqlError(bound.status());
-    ASSERT_NE(detail, nullptr);
-    EXPECT_EQ(detail->kind(), kUnsupported);
-    EXPECT_EQ(SpanText(sql, bound.status()), "o.i16");
-    EXPECT_TRUE(bound.status().message().contains("further out"));
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto plan = Optimize(*bound);
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    EXPECT_EQ(PositionMismatch(*plan), std::nullopt);
   }
 }
 
@@ -11470,6 +11462,20 @@ TEST(BinderTest, MiddleEqualityRejectsCheckedInnerExpressionsAfterBinding) {
   }
 }
 
+TEST(BinderTest, DistantBindingRefusesACheckedMiddlePredicate) {
+  const auto bound = BindSql(
+      "SELECT o.i16 FROM t o WHERE EXISTS (SELECT 1 FROM u m WHERE m.i16 + 1 = o.i16 "
+      "AND EXISTS (SELECT 1 FROM ok i WHERE i.i16 = o.i16))",
+      MakeCatalog());
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto plan = Optimize(*bound);
+  ASSERT_FALSE(plan.ok());
+  const auto detail = GetSqlError(plan.status());
+  ASSERT_NE(detail, nullptr);
+  EXPECT_EQ(detail->kind(), kUnsupported);
+  EXPECT_TRUE(plan.status().message().contains("potentially failing")) << plan.status();
+}
+
 TEST(BinderTest, MiddleEqualityPreservesFloatStorageTypeAcrossScopes) {
   Catalog catalog;
   ASSERT_TRUE(catalog
@@ -11491,7 +11497,7 @@ TEST(BinderTest, MiddleEqualityPreservesFloatStorageTypeAcrossScopes) {
     const auto detail = GetSqlError(bound.status());
     ASSERT_NE(detail, nullptr);
     EXPECT_EQ(detail->kind(), kUnsupported);
-    EXPECT_TRUE(bound.status().message().contains(proof_first ? "FLOAT" : "further out"));
+    EXPECT_TRUE(bound.status().message().contains("FLOAT"));
   }
 }
 

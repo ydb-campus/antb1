@@ -1698,8 +1698,7 @@ SMALLINT
 5
 6
 
-# An outer column in the aggregate argument still needs the general SQ9 domain.
-onlyif duckdb
+# The aggregate argument uses the enclosing binding.
 query I nosort
 SELECT c.ct_id FROM cities c
 WHERE (SELECT SUM(r.rd_row + c.ct_id) FROM riders r WHERE r.rd_city = c.ct_id) > 0 ORDER BY 1
