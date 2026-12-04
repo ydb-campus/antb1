@@ -237,8 +237,7 @@ TEST(QueryGenerator, AggregateFiltersHaveAnIndependentStream) {
   const auto without = MakeOver(
       Tables(), 410,
       {.supported = kSupportedFeatures.Minus({Feature::kWindowFilter}), .target_percent = 0});
-  int ordinary = 0;
-  int window = 0;
+  FeatureSet seen;
   for (uint64_t i = 0; i < 5000; ++i) {
     const auto query = with.Generate(i);
     const auto plain = without.Generate(i);
@@ -249,14 +248,14 @@ TEST(QueryGenerator, AggregateFiltersHaveAnIndependentStream) {
     EXPECT_FALSE(plain.features.Has(Feature::kWindowFilter));
     EXPECT_TRUE(sql::Parse(query.sql).has_value()) << query.sql;
     EXPECT_TRUE(query.sql.contains(" FILTER (WHERE ")) << query.sql;
-    if (query.features.Has(Feature::kWindowWholePartition)) {
-      ++window;
-    } else {
-      ++ordinary;
-    }
+    seen.Add(query.features);
   }
-  EXPECT_GT(ordinary, 0);
-  EXPECT_GT(window, 0);
+  for (const Feature feature :
+       {Feature::kGroupBy, Feature::kWindowWholePartition, Feature::kWindowRowsPrefix,
+        Feature::kBooleanExpressions, Feature::kSum, Feature::kMin, Feature::kMax,
+        Feature::kCountDistinct}) {
+    EXPECT_TRUE(seen.Has(feature)) << FeatureName(feature);
+  }
 }
 
 TEST(QueryGenerator, RankWindowsHaveAnIndependentStream) {

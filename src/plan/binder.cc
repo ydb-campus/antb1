@@ -1232,15 +1232,13 @@ struct FirstUnsupportedOf {
       return refusal;
     }
     for (const sql::Expr* child : sql::WindowOperands(call)) {
-      if (call.filter && child == &**call.filter) {
-        if (!FilterConstant(*child)) {
-          if (auto refusal = RejectCondition(*child, /*having=*/true)) {
-            return refusal;
-          }
-        }
+      const bool filter = call.filter && child == &**call.filter;
+      if (filter && FilterConstant(*child)) {
         continue;
       }
-      if (auto refusal = FirstUnsupported(*child, values, where)) {
+      auto refusal = filter ? RejectCondition(*child, /*having=*/true)
+                            : FirstUnsupported(*child, values, where);
+      if (refusal) {
         if (!refusal->message.starts_with('W')) {
           const std::string owner = refusal->message.contains("conditions") ? "W11b" : "W11e";
           refusal->message = owner + ": " + refusal->message;
@@ -3742,15 +3740,28 @@ class Binder {
       bound.frame = call.specification.frame ? WindowCall::Frame::kRowsPrefix
                                              : WindowCall::Frame::kWholePartition;
     }
-    if (call.filter && !IsTrueFilterLiteral(**call.filter)) {
+    // A count of no rows has the same value in every partition. Keep evaluating
+    // keys that may fail, including columns produced by a derived input.
+    const bool constant_zero =
+        call.filter && FilterConstant(**call.filter) && !IsTrueFilterLiteral(**call.filter) &&
+        bound.kind == WindowCall::Kind::kAggregate && bound.aggregate == AggKind::kCountStar &&
+        bound.frame == WindowCall::Frame::kWholePartition && call.specification.order_by.empty() &&
+        shape_ == Shape::kProjection && !outer_encloses_ && scope_.bindings().size() == 1 &&
+        std::holds_alternative<TableSource>(scope_.bindings().front().source()) &&
+        std::ranges::all_of(call.specification.partition_by, [](const sql::Expr& key) {
+          return std::holds_alternative<sql::ColumnRef>(key);
+        });
+    if (call.filter && !IsTrueFilterLiteral(**call.filter) && !constant_zero) {
       if (ReadsOuterColumn(**call.filter, visible_, clause_)) {
         return UnsupportedError("SQ17: enclosing references in window FILTER are not supported",
                                 call.filter_span);
       }
       const bool previous = std::exchange(window_input_, true);
+      const bool previous_filter = std::exchange(aggregate_filter_, true);
       auto filter = BindAggregateFilter(
           **call.filter, [this](const sql::Expr& expr) { return BindScoped(expr); },
           /*input=*/shape_ == Shape::kProjection);
+      aggregate_filter_ = previous_filter;
       window_input_ = previous;
       ARROW_ASSIGN_OR_RAISE(auto typed, std::move(filter));
       const auto argument =
@@ -3777,6 +3788,11 @@ class Binder {
           SortKey{.column = std::move(column),
                   .descending = key.direction == sql::WindowOrder::Direction::kDesc,
                   .nulls_first = key.nulls == sql::WindowOrder::Nulls::kFirst});
+    }
+    if (constant_zero) {
+      return Leaf(Expr{.node = ConstantExpr{.value = {.type = bound.type, .value = Int128{0}}},
+                       .type = bound.type,
+                       .name = std::move(bound.name)});
     }
     bound.id = ids_.Next();
     windows_.push_back(bound);
@@ -4676,9 +4692,16 @@ class Binder {
       return resolved;
     }
     const auto* enclosing_alias = FindEnclosingSelectAlias(ref);
-    if (ref.qualifier.empty() && FindAlias(select_, ref.name).has_value() &&
-        (clause_ != Clause::kInnerOn || enclosing_alias == nullptr)) {
-      return resolved;
+    if (ref.qualifier.empty() && (clause_ != Clause::kInnerOn || enclosing_alias == nullptr)) {
+      if (const auto alias = FindAlias(select_, ref.name)) {
+        if (aggregate_filter_ && (clause_ == Clause::kSelect || clause_ == Clause::kOrderBy) &&
+            select_.items[*alias].first == ItemKind::kColumn &&
+            select_.spans[*alias].offset < ref.span.offset) {
+          return UnsupportedError("SELECT aliases in aggregate FILTER predicates are not supported",
+                                  ref.span);
+        }
+        return resolved;
+      }
     }
     const std::optional<Scope::OuterLookup> outer = scope_.LookUpOuter(ref);
     if (enclosing_alias != nullptr) {

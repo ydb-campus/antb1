@@ -931,33 +931,71 @@ std::optional<GeneratedQuery> CorrelatedSliceQuery(const std::vector<GenTable>& 
 std::optional<GeneratedQuery> AggregateFilterQuery(const GenTable& table, FeatureSet allowed,
                                                    Rng& rng) {
   const FeatureSet required = {
-      Feature::kWindowFilter,   Feature::kTableName, Feature::kQuotedIdentifier, Feature::kColumns,
-      Feature::kIntegerColumns, Feature::kCountStar, Feature::kIntegerLiteral,   Feature::kWhere};
+      Feature::kWindowFilter, Feature::kTableName,      Feature::kQuotedIdentifier,
+      Feature::kColumns,      Feature::kIntegerColumns, Feature::kIntegerLiteral,
+      Feature::kWhere};
   if (!allowed.Contains(required) || !rng.Percent(15)) {
     return std::nullopt;
   }
-  const auto key = std::ranges::find_if(table.columns, [](const GenColumn& column) {
-    return column.kind == ValueKind::kInteger && !column.via_override;
-  });
-  if (key == table.columns.end() || table.rows > 10000) {
+  if (table.rows > 10000) {
     return std::nullopt;
   }
-  const bool window = rng.Percent(60);
-  if (window && !allowed.Has(Feature::kWindowWholePartition)) {
+  std::vector<std::string> integers;
+  for (const GenColumn& column : table.columns) {
+    if (column.kind == ValueKind::kInteger && !column.via_override) {
+      integers.push_back(QuoteIdentifier(column.name));
+    }
+  }
+  if (integers.empty()) {
     return std::nullopt;
   }
+  const auto shape = rng.Pick(std::array<std::optional<Feature>, 4>{
+      std::nullopt, Feature::kGroupBy, Feature::kWindowWholePartition, Feature::kWindowRowsPrefix});
+  if (shape && !allowed.Has(*shape)) {
+    return std::nullopt;
+  }
+  const bool window =
+      shape == Feature::kWindowWholePartition || shape == Feature::kWindowRowsPrefix;
   GeneratedQuery query{.table = table.name,
                        .row_bound = table.rows,
                        .features = required,
                        .sort = SortMode::kRowSort};
-  const auto column = QuoteIdentifier(key->name);
-  query.sql =
-      std::format("SELECT COUNT(*) FILTER (WHERE {} {} 1)", column, rng.Percent(50) ? "<" : ">=");
-  if (window) {
-    query.sql += rng.Percent(50) ? " OVER (PARTITION BY " + column + ")" : " OVER ()";
-    query.features.Add(Feature::kWindowWholePartition);
+  if (shape) {
+    query.features.Add(*shape);
+  }
+  const auto& key = rng.Pick(integers);
+  const auto& arg = rng.Pick(integers);
+  std::vector<std::pair<Feature, std::string>> calls{{Feature::kCountStar, "COUNT(*)"},
+                                                     {Feature::kSum, "SUM(" + arg + ")"},
+                                                     {Feature::kMin, "MIN(" + arg + ")"},
+                                                     {Feature::kMax, "MAX(" + arg + ")"}};
+  if (!window) {
+    calls.emplace_back(Feature::kCountDistinct, "COUNT(DISTINCT " + arg + ")");
+  }
+  const auto& [function, call] = rng.Pick(calls);
+  if (!allowed.Has(function)) {
+    return std::nullopt;
+  }
+  query.features.Add(function);
+  const bool below = rng.Percent(50);
+  std::string predicate = std::format("{} {} 1", key, below ? "<" : ">=");
+  if (allowed.Has(Feature::kBooleanExpressions) && rng.Percent(50)) {
+    predicate +=
+        std::format(" {} {} {} 1", rng.Percent(50) ? "AND" : "OR", arg, below ? ">=" : "<");
+    query.features.Add(Feature::kBooleanExpressions);
+  }
+  query.sql = "SELECT " + call + " FILTER (WHERE " + predicate + ")";
+  if (shape == Feature::kWindowWholePartition) {
+    query.sql += " OVER (PARTITION BY " + key + ")";
+  } else if (shape == Feature::kWindowRowsPrefix) {
+    // Ties have the same aggregate argument and filter result.
+    const std::string order = key == arg ? key : key + ", " + arg;
+    query.sql += " OVER (ORDER BY " + order + " ROWS UNBOUNDED PRECEDING)";
   }
   query.sql += " FROM " + QuoteIdentifier(table.name);
+  if (shape == Feature::kGroupBy) {
+    query.sql += " GROUP BY " + key;
+  }
   return query;
 }
 

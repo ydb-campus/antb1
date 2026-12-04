@@ -2419,11 +2419,11 @@ class Parser {
       const Token& head = PeekAt(parens);
       if (depth_ + parens == kMaxDepth ||
           !(head.IsKeyword("TRUE") || head.IsKeyword("FALSE") || head.IsKeyword("NULL"))) {
-        return ParseExpr(context);
+        return context == Context::kSelect ? ParseWindowOperand() : ParseExpr(context);
       }
       for (std::size_t i = parens + 1; i <= (2 * parens) + 1; ++i) {
         if (PeekAt(i).kind != TokenKind::kRightParen) {
-          return ParseExpr(context);
+          return context == Context::kSelect ? ParseWindowOperand() : ParseExpr(context);
         }
       }
       peak_ = std::max(peak_, depth_ + parens + 1);

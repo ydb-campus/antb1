@@ -11921,6 +11921,11 @@ TEST(WindowBinding, AggregateFiltersKeepTheirScopeBoundaries) {
                   "SQ17"},
         std::pair{"SELECT COUNT(*) FILTER (WHERE i16 < (SELECT MAX(i16) FROM u)) OVER () FROM t",
                   "W11f"},
+        std::pair{"SELECT COUNT(*) FILTER (WHERE i16) OVER () FROM t", "W11b"},
+        std::pair{"SELECT i16 AS z, COUNT(*) FILTER (WHERE z > 0) FROM t GROUP BY z",
+                  "SELECT aliases"},
+        std::pair{"SELECT i16 AS z, COUNT(*) FILTER (WHERE z > 0) OVER () FROM t GROUP BY z",
+                  "SELECT aliases"},
         std::pair{"SELECT COUNT(DISTINCT i16) FILTER (WHERE i16 > 0) OVER () FROM t", "W10a"}}) {
     SCOPED_TRACE(sql);
     const auto bound = BindSql(sql, catalog);
@@ -11953,6 +11958,22 @@ TEST(WindowBinding, AlwaysTrueFilterKeepsCountStar) {
   ASSERT_EQ(windows.front()->calls.size(), 1U);
   EXPECT_EQ(windows.front()->calls.front().aggregate, AggKind::kCountStar);
   EXPECT_TRUE(windows.front()->calls.front().arguments.empty());
+}
+
+TEST(WindowBinding, ConstantEmptyCountSkipsOnlyHarmlessPartitioning) {
+  const auto catalog = MakeCatalog();
+  for (const auto& [text, window] :
+       {std::pair{"SELECT COUNT(*) FILTER (WHERE FALSE) OVER (PARTITION BY i16) FROM t", false},
+        std::pair{"SELECT COUNT(*) FILTER (WHERE NULL) OVER (PARTITION BY CAST(i32 AS SMALLINT)) "
+                  "FROM t",
+                  true},
+        std::pair{"SELECT COUNT(*) FILTER (WHERE FALSE) OVER (PARTITION BY k) "
+                  "FROM (SELECT CAST(i32 AS SMALLINT) AS k FROM t) d",
+                  true}}) {
+    const auto plan = BindSql(text, catalog);
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    EXPECT_EQ(!FindWindows(plan->root).empty(), window) << text;
+  }
 }
 
 TEST(WindowBinding, RawRowsKeepCardinalityAndAggregateTypes) {

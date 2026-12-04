@@ -498,7 +498,7 @@ enum class Role : std::uint8_t {
   kDropped,  // lift: the select list, its computed items or its sort, which the join reads none of
   kMap,      // value: a Project or Compute over the static aggregate, rebuilt above it
   kStatic,   // value: the ungrouped Aggregate, grouped by the representatives
-  kArguments,    // value: the Compute of the aggregate's arguments, substituted
+  kArguments,    // value: a Compute of the aggregate's arguments, substituted
   kInputFilter,  // value: a local filter reading a scalar supplied by the binding domain
   kHaving,       // value: a HAVING over the static aggregate, a CASE above it (decision 17)
   kJoin,         // a join with an independent right input; 1:1 above a static aggregate
@@ -634,10 +634,11 @@ struct Descent {
       case Stage::kAbove:
         return Record(mode == Mode::kLift ? Role::kDropped : Role::kMap);
       case Stage::kUnderStatic:
+      case Stage::kUnderArguments:
+        // A FILTER mask reads columns from the eager argument and predicate stage.
+        // Replay both stages in input order under the grouped aggregate.
         stage = Stage::kUnderArguments;
         return Record(Role::kArguments);
-      case Stage::kUnderArguments:
-        return Next::kDeclined;
     }
     return Next::kDeclined;
   }

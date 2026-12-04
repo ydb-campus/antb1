@@ -5587,6 +5587,7 @@ TEST(WindowSyntax, AdvancedOwnersAndDepth) {
            {"SELECT RANK() OVER (ORDER BY TRUE) FROM t", "W11b"},
            {"SELECT RANK() OVER (ORDER BY a COLLATE x) FROM t", "W11d"},
            {"SELECT SUM(a) OVER (RANGE INTERVAL '1' DAY PRECEDING) FROM t", "W11c"},
+           {"SELECT SUM(a) FILTER (WHERE a > INTERVAL '1 day') OVER () FROM t", "W11c"},
            {"SELECT SUM(a) OVER (PATTERN (A)) FROM t", "W13"},
            {"SELECT SUM(a) OVER (PARTITION BY a ORDER BY b ROWS CURRENT ROW PATTERN (A)) FROM t",
             "W13"},

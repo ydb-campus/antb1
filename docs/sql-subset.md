@@ -295,9 +295,11 @@ evaluated before masking. CASE inside an argument or condition still evaluates i
 With no included rows, COUNT returns zero and other supported aggregates return NULL.
 A filter changes neither output rows nor frame positions. Ordinary aggregates and whole-partition or
 ROWS-prefix window aggregates support FILTER, including a window filter over already grouped values.
-Ordinary filters can read uncorrelated subqueries. Correlated FILTER predicates and direct subqueries
-in window filters are subject to SQ17 and W11f respectively. Window DISTINCT combinations, additional
-frame forms and exclusions depend on their corresponding window items.
+Ordinary filters can read uncorrelated subqueries. A correlated scalar aggregate may use a filter
+on its local input. Correlated FILTER predicates and direct subqueries in window filters are subject
+to SQ17 and W11f respectively. A select-list alias cannot stand in for an input column in FILTER.
+Window DISTINCT combinations, additional frame forms and exclusions depend on their corresponding
+window items.
 
 The internal stages are input/grouping/HAVING, window inputs, WindowNode, post-window subqueries and consuming
 expressions, then projection/DISTINCT/final ordering/limit. Existing aggregate types and argument rules apply;
