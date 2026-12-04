@@ -10350,6 +10350,19 @@ TEST(BinderTest, PaddedJoinSuppliesBindingsToTheIndependentArm) {
   EXPECT_TRUE(std::ranges::any_of((*full)->keys, &JoinKey::null_equal)) << Explain(*optimized);
 }
 
+TEST(BinderTest, NestedRollupOffsetRejectsAnEnclosingLateralReference) {
+  constexpr std::string_view kSql =
+      "SELECT t.i16 FROM t WHERE EXISTS "
+      "(SELECT 1 FROM (SELECT u.i16 AS k FROM u WHERE u.i32 = t.i32 "
+      "GROUP BY ROLLUP(u.i16) OFFSET 1) d ORDER BY d.k + 1 LIMIT 3)";
+  const auto bound = BindSql(kSql, MakeCatalog());
+  ASSERT_FALSE(bound.ok());
+  const auto detail = GetSqlError(bound.status());
+  ASSERT_NE(detail, nullptr) << bound.status();
+  EXPECT_EQ(detail->kind(), kUnsupported);
+  EXPECT_EQ(SpanText(kSql, bound.status()), "t.i32");
+}
+
 TEST(BinderTest, TwoCorrelatedJoinInputsKeepEarlierAliasesInLateralScope) {
   constexpr std::string_view kSql =
       "SELECT t.i32 FROM t WHERE EXISTS "

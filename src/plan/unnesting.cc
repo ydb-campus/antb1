@@ -3950,9 +3950,10 @@ ComputeNode* ScalarKeyInput(const Expr& expr, const std::set<ColumnId>& outer_id
 }
 
 // Try a single predicate without changing either input until both operands are safe.
-ExprPtr NormalizeScalarKey(const ExprPtr& expr, bool computed_pass, const Correlation& correlation,
-                           const std::vector<ColumnId>& inner_ids, ComputeNode& left,
-                           ComputeNode& right) {
+ExprPtr NormalizeEqualityKey(const ExprPtr& expr, bool computed_pass,
+                             const std::set<ColumnId>& outer_ids,
+                             const std::vector<ColumnId>& inner_ids, ComputeNode& left,
+                             ComputeNode& right, ColumnId& last_id) {
   if (!IsEquality(*expr)) {
     return expr;
   }
@@ -3969,8 +3970,8 @@ ExprPtr NormalizeScalarKey(const ExprPtr& expr, bool computed_pass, const Correl
   if (!type || !IsExactWidening(ops[0]->type, *type) || !IsExactWidening(ops[1]->type, *type)) {
     return expr;
   }
-  auto* a = ScalarKeyInput(*ops[0], correlation.outer, inner_ids, left, right);
-  auto* b = ScalarKeyInput(*ops[1], correlation.outer, inner_ids, left, right);
+  auto* a = ScalarKeyInput(*ops[0], outer_ids, inner_ids, left, right);
+  auto* b = ScalarKeyInput(*ops[1], outer_ids, inner_ids, left, right);
   if (a == nullptr || b == nullptr || a == b) {
     return expr;
   }
@@ -3985,7 +3986,7 @@ ExprPtr NormalizeScalarKey(const ExprPtr& expr, bool computed_pass, const Correl
     if (value == ops[index] && std::holds_alternative<ColumnExpr>(value->node)) {
       return;
     }
-    keyed.operands[index] = ScalarKeyColumn(value, keys, correlation.last_id);
+    keyed.operands[index] = ScalarKeyColumn(value, keys, last_id);
     auto& column = index == 0 ? keyed.predicate.column : keyed.predicate.other;
     column = BoundColumn{.index = Narrow<int>(index), .name = value->name, .type = *type};
   };
@@ -4014,8 +4015,8 @@ arrow::Result<Rewritten> NormalizeScalarCorrelation(const Correlation& correlati
   // operands remain, so their original outer columns cannot get an accidental representative.
   for (const bool computed_pass : {false, true}) {
     for (const ExprPtr* defined : conjuncts) {
-      const ExprPtr key =
-          NormalizeScalarKey(*defined, computed_pass, correlation, inner_ids, left, right);
+      const ExprPtr key = NormalizeEqualityKey(*defined, computed_pass, correlation.outer,
+                                               inner_ids, left, right, correlation.last_id);
       if (key != *defined) {
         predicates.exprs.at(slot(defined)) = key;
         changed_key = true;
@@ -5381,7 +5382,7 @@ arrow::Result<Rewritten> PartitionedBlock(const Correlation& correlation, const 
 }
 
 // GROUP BY () is the single empty grouping set, hence a static aggregate. Mixed
-// grouping sets that include () still need SQ16's empty-binding rows.
+// grouping sets that include () use SQ16's binding domain for existence.
 LogicalNodePtr StaticGrouping(const LogicalNodePtr& node) {
   if (const auto* sets = std::get_if<GroupingSetsNode>(node.get());
       sets != nullptr && sets->sets.size() == 1 && sets->sets.front().empty() &&
@@ -5932,27 +5933,29 @@ bool CarriesLeftBinding(JoinKind kind) {
   return traits.filters_left || traits.appends_mark || traits.one_row;
 }
 
-bool IsMixedGroupingBlock(const LogicalNode& node) {
+const LogicalNode* MixedGroupingBlock(const LogicalNode& node) {
   if (const auto* sets = std::get_if<GroupingSetsNode>(&node)) {
-    return std::ranges::any_of(sets->sets, [](const auto& set) { return set.empty(); }) &&
-           std::ranges::any_of(sets->sets, [](const auto& set) { return !set.empty(); });
+    const auto empty =
+        std::ranges::count_if(sets->sets, [](const auto& set) { return set.empty(); });
+    return empty > 0 && empty < std::ssize(sets->sets) ? &node : nullptr;
   }
   if (const auto* limit = std::get_if<LimitNode>(&node)) {
-    return limit->limit != 0 && IsMixedGroupingBlock(*limit->input);
+    return limit->limit != 0 ? MixedGroupingBlock(*limit->input) : nullptr;
   }
   if (std::holds_alternative<ComputeNode>(node) || std::holds_alternative<ProjectNode>(node) ||
       std::holds_alternative<SortNode>(node) || std::holds_alternative<GroupAggregateNode>(node) ||
       std::holds_alternative<FilterNode>(node)) {
-    return IsMixedGroupingBlock(*InputsOf(node).front());
+    return MixedGroupingBlock(*InputsOf(node).front());
   }
   if (const auto* join = std::get_if<JoinNode>(&node)) {
-    return CarriesLeftBinding(join->kind) && FreeVariables(*join->right).empty() &&
-           IsMixedGroupingBlock(*join->left);
+    return CarriesLeftBinding(join->kind) && FreeVariables(*join->right).empty()
+               ? MixedGroupingBlock(*join->left)
+               : nullptr;
   }
   if (const auto* join = std::get_if<DependentJoinNode>(&node)) {
-    return CarriesLeftBinding(join->kind) && IsMixedGroupingBlock(*join->left);
+    return CarriesLeftBinding(join->kind) ? MixedGroupingBlock(*join->left) : nullptr;
   }
-  return false;
+  return nullptr;
 }
 
 // Every written empty set emits a row. A DISTINCT above the grouping can
@@ -5994,6 +5997,12 @@ class DomainBindings {
 
   arrow::Result<Rows> Apply(const LogicalNodePtr& node, int64_t witness_limit = 0) {
     const bool existence = witness_limit == 1;
+    if (mixed_grouping_ && existence &&
+        (std::holds_alternative<ProjectNode>(*node) ||
+         std::holds_alternative<ComputeNode>(*node))) {
+      // The witness may contain just the binding IDs after counting an OFFSET.
+      return Apply(InputsOf(*node).front(), witness_limit);
+    }
     if (FreeVariables(*node).empty()) {
       if (witness_limit != 0) {
         // Select the witnesses after the complete independent arm has run.
@@ -6019,7 +6028,7 @@ class DomainBindings {
       }
     }
     if (const auto* sort = std::get_if<SortNode>(node.get());
-        mixed_grouping_ && sort != nullptr && IsMixedGroupingBlock(*sort->input)) {
+        mixed_grouping_ && sort != nullptr && MixedGroupingBlock(*sort->input) != nullptr) {
       // OFFSET under EXISTS only counts surviving rows.
       return Apply(sort->input, witness_limit);
     }
@@ -6300,12 +6309,17 @@ class DomainBindings {
                            inner_keys),
             .null_equal = key->null_equal});
       } else {
-        join.residual.push_back(MapColumns(expr, [&](ColumnExpr column) {
+        const auto rebound = MapColumns(expr, [&](ColumnExpr column) {
           if (const auto at = bindings.find(column.id); at != bindings.end()) {
             column.id = at->second;
           }
           return column;
-        }));
+        });
+        if (mixed_grouping_ && IsEquality(*rebound) &&
+            AddComputedBindingKey(rebound, domain.bindings, outer_keys, inner_keys, join)) {
+          continue;
+        }
+        join.residual.push_back(rebound);
       }
     }
     if (!outer_keys.ids.empty()) {
@@ -6316,6 +6330,28 @@ class DomainBindings {
     }
     domain.node = Make(std::move(join));
     return domain;
+  }
+
+  bool AddComputedBindingKey(const ExprPtr& expr, std::span<const BoundColumn> bindings,
+                             ComputeNode& outer, ComputeNode& inner, JoinNode& join) const {
+    std::set<ColumnId> outer_ids;
+    for (const auto& binding : bindings) {
+      outer_ids.insert(binding.id);
+    }
+    const auto normalized =
+        NormalizeEqualityKey(expr, /*computed_pass=*/true, outer_ids, OutputIds(*inner.input),
+                             outer, inner, correlation_.last_id);
+    if (normalized == expr) {
+      return false;
+    }
+    outer_ids.insert(outer.ids.begin(), outer.ids.end());
+    const auto key = AsKey(*normalized, outer_ids);
+    ANTB1_CHECK(key.has_value());
+    join.keys.push_back(
+        {.left = {.id = key->outer.id, .name = key->outer_name, .type = key->key_type},
+         .right = {.id = key->inner.id, .name = key->inner_name, .type = key->key_type},
+         .null_equal = key->null_equal});
+    return true;
   }
 
   static JoinNode PadBindings(const Rows& domain, Rows input, SourceSpan span) {
@@ -6794,6 +6830,34 @@ LogicalNodePtr IndependentLeftExistence(const LogicalNodePtr& input) {
   return join->left;
 }
 
+// A zero GROUPING mask can only admit nonempty sets. If a written set
+// contains all its arguments, it supplies a witness whenever the input has a row.
+LogicalNodePtr DetailGroupingInput(LogicalNodePtr node) {
+  while (std::holds_alternative<ProjectNode>(*node) || std::holds_alternative<ComputeNode>(*node) ||
+         std::holds_alternative<SortNode>(*node)) {
+    node = InputsOf(*node).front();
+  }
+  const auto* filter = std::get_if<FilterNode>(node.get());
+  if (filter == nullptr || filter->predicates.size() != 1) {
+    return nullptr;
+  }
+  const auto* sets = std::get_if<GroupingSetsNode>(filter->input.get());
+  const auto& predicate = filter->predicates.front();
+  const auto* mask = std::get_if<Int128>(&predicate.constant.value);
+  if (sets == nullptr || predicate.kind != Predicate::Kind::kCompare ||
+      predicate.op != CompareOp::kEq || !predicate.column || mask == nullptr || *mask != 0) {
+    return nullptr;
+  }
+  const auto grouping = std::ranges::find(sets->grouping, predicate.column->id, &GroupingCall::id);
+  if (grouping == sets->grouping.end() || !std::ranges::any_of(sets->sets, [&](const auto& set) {
+        return std::ranges::all_of(grouping->args,
+                                   [&](auto arg) { return std::ranges::contains(set, arg); });
+      })) {
+    return nullptr;
+  }
+  return sets->input;
+}
+
 // A WHERE that only reads the binding lets the whole grouped block depend on
 // one bit: whether that WHERE admits the independent input. Keep FALSE and
 // UNKNOWN together, since both reject every input row.
@@ -6886,6 +6950,29 @@ arrow::Result<Rewritten> CorrelatedDomainJoin(const Correlation& correlation,
   }
   if (mixed_grouping && GuaranteedGroupingRows(*dependent.right) > 0) {
     return Rewritten{.node = FixedExistence(correlation, true), .right = nullptr};
+  }
+  if (mixed_grouping) {
+    if (auto detail = DetailGroupingInput(dependent.right)) {
+      LogicalNodePtr declined;
+      if (const auto spine = Descend(Mode::kLift, detail, &declined, correlation.outer)) {
+        ARROW_ASSIGN_OR_RAISE(const auto conjuncts, ConjunctsOf(correlation, *spine));
+        // Keep the domain's computed-key normalization for equalities a plain
+        // existence join would evaluate as a residual.
+        if (std::ranges::none_of(conjuncts, [&](const ExprPtr* expr) {
+              return IsEquality(**expr) && !AsKey(**expr, correlation.outer);
+            })) {
+          const auto last_id = correlation.last_id;
+          auto lifted = LiftJoin(correlation, *spine);
+          const auto error = GetSqlError(lifted.status());
+          const bool unresolved =
+              lifted.ok() && lifted->right != nullptr && !FreeVariables(*lifted->right).empty();
+          if (!unresolved && (!error || error->kind() != SqlErrorDetail::Kind::kUnsupported)) {
+            return lifted;
+          }
+          correlation.last_id = last_id;
+        }
+      }
+    }
   }
   LogicalNodePtr probe = dependent.left;
   LogicalNodePtr input = dependent.right;
@@ -7029,7 +7116,25 @@ arrow::Result<Rewritten> UnnestOrdinary(const Correlation& correlation) {
     return SingleJoin(correlation);
   }
   if (correlation.mode == Mode::kLift) {
-    if (IsMixedGroupingBlock(*join.right)) {
+    if (const auto* sets = MixedGroupingBlock(*join.right)) {
+      if (FreeVariables(*sets).empty()) {
+        // Keep the existing plan when correlation only wraps an independent
+        // aggregate. A wrapper such as OFFSET may still need the domain.
+        const auto last_id = correlation.last_id;
+        const auto reported =
+            correlation.report == nullptr ? 0 : correlation.report->join_backs.size();
+        auto ordinary = ExistsJoin(correlation);
+        const auto detail = GetSqlError(ordinary.status());
+        const bool unresolved =
+            ordinary.ok() && ordinary->right != nullptr && !FreeVariables(*ordinary->right).empty();
+        if (!unresolved && (!detail || detail->kind() != SqlErrorDetail::Kind::kUnsupported)) {
+          return ordinary;
+        }
+        correlation.last_id = last_id;
+        if (correlation.report != nullptr) {
+          correlation.report->join_backs.resize(reported);
+        }
+      }
       return CorrelatedDomainJoin(correlation, /*carry_through_joins=*/true,
                                   /*mixed_grouping=*/true);
     }

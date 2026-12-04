@@ -1195,9 +1195,19 @@ TEST(UnnestingTest, MixedGroupingExistenceRequiresSafeInputs) {
 TEST(UnnestingTest, MixedGroupingExistenceCountsOffsetWithoutSorting) {
   const auto plan = UnnestedOf(
       "SELECT t.i16 FROM t WHERE EXISTS (SELECT COUNT(*) FROM u WHERE u.i16 = t.i16 "
-      "GROUP BY ROLLUP(u.i32) HAVING COUNT(*) > 0 ORDER BY COUNT(*) OFFSET 1)");
+      "GROUP BY ROLLUP(u.i32) HAVING COUNT(*) > 0 ORDER BY CAST(COUNT(*) AS HUGEINT) OFFSET 1)");
   EXPECT_TRUE(plan.text.contains("exists_count")) << plan.text;
   EXPECT_FALSE(plan.text.contains("Sort")) << plan.text;
+}
+
+TEST(UnnestingTest, IndependentRollupKeepsTheOrdinaryExistenceJoin) {
+  const auto plan = UnnestedOf(
+      "SELECT t.i32 FROM t WHERE EXISTS "
+      "(SELECT 1 FROM (SELECT u.i32 AS k FROM u GROUP BY ROLLUP(u.i32)) d WHERE d.k = t.i32)");
+  const auto scan = plan.text.find("Scan table=t");
+  ASSERT_NE(scan, std::string::npos) << plan.text;
+  EXPECT_EQ(plan.text.find("Scan table=t", scan + 1), std::string::npos) << plan.text;
+  EXPECT_TRUE(plan.text.contains("GroupingSets")) << plan.text;
 }
 
 TEST(UnnestingTest, MixedGroupingScalarAndMembershipRemainUnsupported) {

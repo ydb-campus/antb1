@@ -13,6 +13,38 @@ SMALLINT
 5
 6
 
+query I nosort
+SELECT c.ct_id FROM cities c WHERE NOT EXISTS (
+  SELECT 1 FROM riders r WHERE r.rd_city = c.ct_id GROUP BY ROLLUP(r.rd_tier)
+) ORDER BY 1
+----
+SMALLINT
+
+query II nosort
+SELECT c.ct_id, CASE WHEN EXISTS (
+  SELECT 1 FROM riders r WHERE r.rd_city = c.ct_id GROUP BY ROLLUP(r.rd_tier)
+) THEN 1 ELSE 0 END
+FROM cities c ORDER BY 1
+----
+SMALLINT	INTEGER
+1	1
+2	1
+3	1
+4	1
+5	1
+6	1
+
+# A subquery in HAVING still sees the enclosing binding after grouping.
+query I nosort
+SELECT c.ct_id FROM cities c WHERE EXISTS (
+  SELECT 1 FROM riders r WHERE r.rd_city = c.ct_id GROUP BY ROLLUP(r.rd_tier)
+  HAVING EXISTS (SELECT 1 FROM edge e WHERE e.id = c.ct_id AND e.id < 3)
+) ORDER BY 1
+----
+SMALLINT
+1
+2
+
 # D41: DuckDB decorrelation can lose empty grouping rows or their GROUPING() bits.
 onlyif duckdb
 query I nosort
@@ -143,13 +175,35 @@ SMALLINT
 query I nosort
 SELECT c.ct_id FROM cities c WHERE EXISTS (
   SELECT 1 FROM riders r WHERE r.rd_city = c.ct_id GROUP BY ROLLUP(r.rd_tier)
-  HAVING COUNT(*) > 0 LIMIT 1 OFFSET 1
+  HAVING COUNT(*) > 0 ORDER BY CAST(COUNT(*) AS HUGEINT) LIMIT 1 OFFSET 1
 ) ORDER BY 1
 ----
 SMALLINT
 1
 2
 3
+
+# OFFSET can require the binding domain even when the derived ROLLUP is independent.
+query II nosort
+SELECT o.id, CASE WHEN EXISTS (
+  SELECT 1 FROM (SELECT i.i16 AS k FROM edge i GROUP BY ROLLUP(i.i16)) d
+  WHERE d.k < o.i16 OFFSET 1
+) THEN 1 ELSE 0 END
+FROM edge o ORDER BY 1
+----
+INTEGER	INTEGER
+0	0
+1	1
+2	1
+3	1
+4	1
+5	0
+6	1
+7	1
+8	0
+9	1
+10	0
+11	1
 
 query I nosort
 SELECT c.ct_id FROM cities c WHERE NOT EXISTS (
@@ -192,7 +246,28 @@ SMALLINT
 6
 
 
-# D41 control. DuckDB's literal binding preserves both empty sets and their bits.
+# D41 controls. An empty literal binding preserves empty sets, bits and aggregate values.
+query I nosort
+SELECT CASE WHEN NOT EXISTS (
+  SELECT 1 FROM riders r WHERE r.rd_city = 4 GROUP BY ROLLUP(r.rd_tier)
+  HAVING GROUPING(r.rd_tier) = 1 AND COUNT(*) = 0 AND SUM(r.rd_row) IS NULL
+) THEN 1 ELSE 0 END
+FROM cities c WHERE c.ct_id = 4
+----
+INTEGER
+0
+
+query I nosort
+SELECT CASE WHEN EXISTS (
+  SELECT 1 FROM edge i WHERE i.id < 0
+  GROUP BY CUBE(i.i16, i.i32)
+  HAVING GROUPING(i.i16, i.i32) = 3 AND COUNT(DISTINCT i.id) = 0 AND SUM(i.id) IS NULL
+) THEN 1 ELSE 0 END
+FROM cities c WHERE c.ct_id = 4
+----
+INTEGER
+1
+
 query I nosort
 SELECT CASE WHEN EXISTS (
   SELECT 1 FROM riders r WHERE r.rd_city = 4
@@ -225,3 +300,26 @@ INTEGER	INTEGER
 9	0
 10	0
 11	0
+
+# A detail witness can still require the outer binding inside a nested WHERE.
+query II nosort
+SELECT o.id, CASE WHEN EXISTS (
+  SELECT 1 FROM edge m WHERE m.i16 = o.i16 AND EXISTS (
+    SELECT 1 FROM edge i WHERE i.id = m.id AND i.i32 = o.i32
+  ) GROUP BY ROLLUP(m.i16) HAVING GROUPING(m.i16) = 0
+) THEN 1 ELSE 0 END
+FROM edge o ORDER BY 1
+----
+INTEGER	INTEGER
+0	1
+1	1
+2	1
+3	1
+4	1
+5	0
+6	1
+7	1
+8	0
+9	0
+10	1
+11	1

@@ -529,17 +529,31 @@ TEST(Session, MixedGroupingExistenceAvoidsUnneededBindingProducts) {
   auto session =
       engine::Session::Make({.threads = 1, .memory_limit = int64_t{4} * 1024 * 1024}).ValueOrDie();
   ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
-  for (const auto* sql : {
-           "SELECT COUNT(*) FROM fleet o WHERE EXISTS "
-           "(SELECT 1 FROM fleet i WHERE o.fl_row >= 0 "
-           "GROUP BY ROLLUP(i.fl_zone) HAVING COUNT(*) > 0)",
-           "SELECT COUNT(*) FROM fleet o WHERE EXISTS "
-           "(SELECT 1 FROM fleet i WHERE i.fl_row < o.fl_row "
-           "GROUP BY GROUPING SETS ((i.fl_zone), (), ()) OFFSET 1)",
+  for (const auto& [sql, expected] : {
+           std::pair{"SELECT COUNT(*) FROM fleet o WHERE EXISTS "
+                     "(SELECT 1 FROM fleet i WHERE o.fl_row >= 0 "
+                     "GROUP BY ROLLUP(i.fl_zone) HAVING COUNT(*) > 0)",
+                     7488},
+           std::pair{"SELECT COUNT(*) FROM fleet o WHERE EXISTS "
+                     "(SELECT 1 FROM fleet i WHERE i.fl_row < o.fl_row "
+                     "GROUP BY GROUPING SETS ((i.fl_zone), (), ()) OFFSET 1)",
+                     7488},
+           std::pair{"SELECT COUNT(*) FROM fleet o WHERE EXISTS "
+                     "(SELECT 1 FROM fleet i WHERE i.fl_row + 1 = o.fl_row "
+                     "GROUP BY ROLLUP(i.fl_zone) HAVING COUNT(*) > 0)",
+                     7487},
+           std::pair{"SELECT COUNT(*) FROM fleet o WHERE EXISTS "
+                     "(SELECT 1 FROM fleet i WHERE i.fl_row < o.fl_row "
+                     "GROUP BY ROLLUP(i.fl_zone) HAVING GROUPING(i.fl_zone) = 0)",
+                     7487},
+           std::pair{"SELECT COUNT(*) FROM fleet o WHERE EXISTS "
+                     "(SELECT 1 FROM fleet i WHERE i.fl_row + 1 = o.fl_row "
+                     "GROUP BY ROLLUP(i.fl_zone) HAVING GROUPING(i.fl_zone) = 0)",
+                     7487},
        }) {
     const auto count = Count(*session, sql);
     ASSERT_TRUE(count.ok()) << sql << ": " << count.status();
-    EXPECT_EQ(*count, 7488) << sql;
+    EXPECT_EQ(*count, expected) << sql;
   }
 }
 
