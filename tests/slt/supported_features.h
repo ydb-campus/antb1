@@ -254,7 +254,7 @@ enum class Feature : std::uint8_t {
   kComputedMembershipMark,    // SQ12: a computed equality key, optionally with a checked item
   kGroupedScalarValue,        // SQ13: a scalar subquery reads the enclosing grouping output
   kGroupedExistsMark,         // SQ13: an EXISTS condition reads the enclosing grouping output
-  kGroupedMembership,         // SQ13: a membership set reads the enclosing grouping output
+  kGroupedMembership,         // SQ13: grouping output bindings and bounded HAVING probes
   kEnclosingAggregate,        // SQ13: enclosing aggregates and local aggregates of binding keys
   kEnclosingGroupedAlias,     // SQ13: a subquery reads a grouping alias, including after an ordinal
   kNestedGroupedScalar,       // SQ13: a scalar reads another grouped scalar stage
@@ -653,7 +653,7 @@ inline constexpr FeatureSet kGeneratorPending = {
     Feature::kWindowFilter,         // W10b supplies the independent random stream
     Feature::kEnclosingAggregate,   // SQ13: covered by having_conditions.slt
     Feature::kGroupedExistsMark,    // SQ13: covered by exists_marks.slt
-    Feature::kGroupedMembership,    // SQ13: covered by in_marks.slt
+    Feature::kGroupedMembership,    // SQ13: covered by in_marks.slt and having_conditions.slt
     Feature::kGroupedScalarValue,   // SQ13: covered by grouped_correlation.slt
 
     Feature::kEnclosingGroupedAlias,

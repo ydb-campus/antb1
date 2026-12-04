@@ -1494,6 +1494,148 @@ INSTANTIATE_TEST_SUITE_P(
                   kUnsupported, "ORDER BY (SELECT MIN(i16) FROM ok)",
                   "ORDER BY on a UNION ALL is not supported"}));
 
+TEST(BinderTest, GroupedHavingMembershipProbeRespectsExactInputBounds) {
+  constexpr std::string_view kTest =
+      "SELECT b.i16 FROM bounded b GROUP BY b.i16 "
+      "HAVING b.i16 - 1 IN (SELECT u.i16 FROM u WHERE u.i16 <= b.i16)";
+  constexpr std::string_view kMark =
+      "SELECT b.i16 FROM bounded b GROUP BY ROLLUP(b.i16) "
+      "HAVING b.i16 - 1 IN (SELECT u.i16 FROM u WHERE u.i16 <= b.i16) OR b.i16 IS NULL";
+  constexpr int64_t kMin = std::numeric_limits<int16_t>::min();
+  for (const int64_t lower_bound : {kMin, kMin + 1}) {
+    Catalog catalog = MakeCatalog();
+    auto table = std::make_shared<FakeTable>(testing::AllTypesSchema(), 2);
+    table->WithStats(0, 0, {.min = lower_bound, .max = 1, .rows = 2});
+    ASSERT_TRUE(catalog.Register("bounded", std::move(table)).ok());
+    for (const std::string_view sql : {kTest, kMark}) {
+      SCOPED_TRACE(sql);
+      auto bound = BindSql(sql, catalog);
+      if (lower_bound == kMin) {
+        ASSERT_FALSE(bound.ok());
+        const auto detail = GetSqlError(bound.status());
+        ASSERT_NE(detail, nullptr);
+        EXPECT_EQ(detail->kind(), SqlErrorDetail::Kind::kUnsupported);
+        EXPECT_TRUE(bound.status().message().contains("potentially failing probe"));
+      } else {
+        ASSERT_TRUE(bound.ok()) << bound.status();
+        const auto optimized = Optimize(*bound);
+        EXPECT_TRUE(optimized.ok()) << optimized.status();
+      }
+    }
+  }
+}
+
+TEST(BinderTest, GroupedHavingMembershipProbeChecksOverflowAndIncompleteStats) {
+  constexpr int64_t kMin = std::numeric_limits<int16_t>::min();
+  constexpr int64_t kMax = std::numeric_limits<int16_t>::max();
+  struct ProbeCase {
+    std::string_view arithmetic;
+    int64_t min;
+    int64_t max;
+    int field = 0;
+    bool supported = false;
+    bool incomplete = false;
+    std::string_view where;
+    std::string_view having;
+  };
+  constexpr auto kCases = std::to_array<ProbeCase>({
+      {.arithmetic = "b.i16 + 1", .min = 0, .max = kMax},
+      {.arithmetic = "b.i16 + 1", .min = 0, .max = kMax - 1, .supported = true},
+      {.arithmetic = "b.u16 - 1", .min = 0, .max = 65535, .field = 3},
+      {.arithmetic = "b.u16 - 1", .min = 1, .max = 65535, .field = 3, .supported = true},
+      {.arithmetic = "b.i16 * 2", .min = -16384, .max = 16384},
+      {.arithmetic = "b.i16 * 2", .min = -16384, .max = 16383, .supported = true},
+      {.arithmetic = "b.i16 - 1", .min = 0, .max = 1, .incomplete = true},
+      {.arithmetic = "b.i16 - 1", .min = kMin, .max = 0, .where = "WHERE b.i16 > -32768 "},
+      {.arithmetic = "b.i16 - 1", .min = kMin, .max = 0, .having = "b.i16 > -32768 AND "},
+      {.arithmetic = "CASE WHEN b.i16 + 1 > 0 THEN b.i16 ELSE 0 END", .min = 0, .max = kMax},
+      {.arithmetic = "COALESCE(CASE WHEN b.i16 > 0 THEN b.i16 ELSE 0 END, b.u16) + 1",
+       .min = 0,
+       .max = 1},
+      {.arithmetic = "COALESCE(b.i16, CASE WHEN b.u16 > 0 THEN 1 ELSE 0 END) + 1",
+       .min = 0,
+       .max = 1},
+  });
+  for (const auto& test : kCases) {
+    const auto sql = std::format(
+        "SELECT b.i16 FROM bounded b {}GROUP BY b.i16, b.u16 HAVING {}{} NOT IN "
+        "(SELECT u.i16 FROM u WHERE u.i16 <= b.i16)",
+        test.where, test.having, test.arithmetic);
+    SCOPED_TRACE(sql);
+    Catalog catalog = MakeCatalog();
+    auto table = std::make_shared<FakeTable>(testing::AllTypesSchema(), 2);
+    if (test.incomplete) {
+      table->WithParts({1, 1});
+    }
+    table->WithStats(0, test.field,
+                     {.min = test.min, .max = test.max, .rows = test.incomplete ? 1 : 2});
+    ASSERT_TRUE(catalog.Register("bounded", std::move(table)).ok());
+    const auto bound = BindSql(sql, catalog);
+    if (test.supported) {
+      ASSERT_TRUE(bound.ok()) << bound.status();
+      const auto optimized = Optimize(*bound);
+      EXPECT_TRUE(optimized.ok()) << optimized.status();
+    } else {
+      ASSERT_FALSE(bound.ok());
+      EXPECT_EQ(SpanText(sql, bound.status()), "NOT IN");
+      EXPECT_TRUE(bound.status().message().contains("potentially failing probe"));
+    }
+  }
+}
+
+TEST(BinderTest, GroupedHavingMembershipProbeDoesNotUseTheSourceRangeForAComputedKey) {
+  constexpr std::string_view kSql =
+      "SELECT b.k FROM (SELECT i16 % 2 AS k FROM bounded) b GROUP BY b.k "
+      "HAVING b.k + 1 NOT IN (SELECT u.i16 FROM u WHERE u.i16 <= b.k)";
+  Catalog catalog = MakeCatalog();
+  auto table = std::make_shared<FakeTable>(testing::AllTypesSchema(), 2);
+  table->WithStats(0, 0, {.min = 0, .max = 1, .rows = 2});
+  ASSERT_TRUE(catalog.Register("bounded", std::move(table)).ok());
+  const auto bound = BindSql(kSql, catalog);
+  ASSERT_FALSE(bound.ok());
+  EXPECT_EQ(SpanText(kSql, bound.status()), "NOT IN");
+  EXPECT_TRUE(bound.status().message().contains("potentially failing probe"));
+}
+
+TEST(BinderTest, GroupedSelectMembershipProbeStillRejectsOverflow) {
+  constexpr std::string_view kSql =
+      "SELECT b.i16, CASE WHEN b.i16 + 1 IN (SELECT u.i16 FROM u WHERE u.i16 <= b.i16) "
+      "THEN 1 ELSE 0 END FROM bounded b GROUP BY b.i16";
+  Catalog catalog = MakeCatalog();
+  auto table = std::make_shared<FakeTable>(testing::AllTypesSchema(), 2);
+  table->WithStats(0, 0, {.min = 0, .max = std::numeric_limits<int16_t>::max(), .rows = 2});
+  ASSERT_TRUE(catalog.Register("bounded", std::move(table)).ok());
+  const auto bound = BindSql(kSql, catalog);
+  ASSERT_FALSE(bound.ok());
+  EXPECT_EQ(SpanText(kSql, bound.status()), "IN");
+  EXPECT_TRUE(bound.status().message().contains("potentially failing probe"));
+}
+
+TEST(BinderTest, GroupedHavingMembershipProbesShareBoundsAndKeepTheFirstFailureSpan) {
+  constexpr std::string_view kSql =
+      "SELECT b.i16 FROM bounded b GROUP BY b.i16 "
+      "HAVING b.i16 - 1 IN (SELECT u.i16 FROM u WHERE u.i16 <= b.i16) "
+      "AND b.i16 - 2 NOT IN (SELECT u.i16 FROM u WHERE u.i16 <= b.i16)";
+  constexpr int64_t kMin = std::numeric_limits<int16_t>::min();
+  for (const int64_t min : {kMin + 1, kMin + 2}) {
+    Catalog catalog = MakeCatalog();
+    auto table = std::make_shared<FakeTable>(testing::AllTypesSchema(), 2);
+    table->WithParts({1, 1});
+    table->WithStats(0, 0, {.min = min, .max = min, .rows = 1});
+    table->WithStats(1, 0, {.min = 1, .max = 1, .rows = 1});
+    ASSERT_TRUE(catalog.Register("bounded", table).ok());
+    const auto bound = BindSql(kSql, catalog);
+    EXPECT_EQ(table->stats_reads(), 2);
+    if (min == kMin + 1) {
+      ASSERT_FALSE(bound.ok());
+      EXPECT_EQ(SpanText(kSql, bound.status()), "NOT IN");
+      EXPECT_TRUE(bound.status().message().contains("potentially failing probe"));
+    } else {
+      EXPECT_TRUE(bound.ok()) << bound.status();
+    }
+  }
+}
+
 // The relation limit comes before every other check (ADR 0022), and it counts a subquery's query
 // too: the doubling chain of CTEs referenced only from a subquery in WHERE would otherwise expand
 // to 2^11 relations from eleven lines of SQL. A subquery has no FROM item of the outer block to

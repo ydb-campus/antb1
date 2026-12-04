@@ -2194,19 +2194,20 @@ bool CanFailOnGroup(const AggregateCall& call) {
 
 namespace {
 
-bool SafeScalarOperand(const Expr& expr, const LogicalNodePtr& input, bool check_comparisons) {
+bool SafeScalarOperand(const Expr& expr, const LogicalNodePtr& input, bool check_comparisons,
+                       ComputeSafety& safety) {
   if (std::holds_alternative<ColumnExpr>(expr.node) ||
       std::holds_alternative<ConstantExpr>(expr.node)) {
     return true;
   }
   if (const auto* cast = std::get_if<CastExpr>(&expr.node)) {
     return IsExactWidening(cast->operand->type, expr.type) &&
-           SafeScalarOperand(*cast->operand, input, check_comparisons);
+           SafeScalarOperand(*cast->operand, input, check_comparisons, safety);
   }
   if (const auto* fn = std::get_if<FunctionExpr>(&expr.node)) {
     return (fn->function == Function::kStrlen || fn->function == Function::kLower ||
             fn->function == Function::kUpper) &&
-           SafeScalarOperand(*fn->args.front(), input, check_comparisons);
+           SafeScalarOperand(*fn->args.front(), input, check_comparisons, safety);
   }
   if (const auto* op = std::get_if<ArithExpr>(&expr.node);
       op != nullptr && IsInteger(expr.type) &&
@@ -2215,10 +2216,10 @@ bool SafeScalarOperand(const Expr& expr, const LogicalNodePtr& input, bool check
     const auto* value = divisor == nullptr ? nullptr : std::get_if<Int128>(&divisor->value.value);
     return value != nullptr && *value > 0 && *value <= RangeOf(expr.type).max &&
            IsExactWidening(op->left->type, expr.type) &&
-           SafeScalarOperand(*op->left, input, check_comparisons);
+           SafeScalarOperand(*op->left, input, check_comparisons, safety);
   }
   const auto safe = [&](const ExprPtr& operand) {
-    return SafeScalarOperand(*operand, input, check_comparisons);
+    return SafeScalarOperand(*operand, input, check_comparisons, safety);
   };
   if (const auto* pred = std::get_if<PredicateExpr>(&expr.node)) {
     return (!check_comparisons || CanSkipPredicate(pred->predicate)) &&
@@ -2230,24 +2231,24 @@ bool SafeScalarOperand(const Expr& expr, const LogicalNodePtr& input, bool check
   if (const auto* arms = std::get_if<CaseExpr>(&expr.node)) {
     const auto safe_arm = [&](const ExprPtr& arm) {
       return arm == nullptr || (IsExactWidening(arm->type, expr.type) &&
-                                SafeScalarOperand(*arm, input, check_comparisons));
+                                SafeScalarOperand(*arm, input, check_comparisons, safety));
     };
     return std::ranges::all_of(arms->whens,
                                [&](const ExprPtr& when) {
                                  return when == nullptr ||
-                                        SafeScalarOperand(*when, input, check_comparisons);
+                                        SafeScalarOperand(*when, input, check_comparisons, safety);
                                }) &&
            std::ranges::all_of(arms->thens, safe_arm) && safe_arm(arms->otherwise);
   }
-  ComputeSafety safety;
-  safety.use = ComputeSafety::Use::kScalarKey;
   return safety.Arithmetic(expr, input);
 }
 
 }  // namespace
 
 bool CanPrecomputeScalarKey(const Expr& expr, const LogicalNodePtr& input) {
-  return SafeScalarOperand(expr, input, false);
+  ComputeSafety safety;
+  safety.use = ComputeSafety::Use::kScalarKey;
+  return SafeScalarOperand(expr, input, false, safety);
 }
 
 bool CanEvaluateScalarDomainArithmetic(const std::set<const Expr*>& operands,
@@ -2317,7 +2318,21 @@ bool IsDeterministic(const ExprPtr& expr) {
 }
 
 bool CanEvaluateOnUnmatchedRow(const Expr& expr, const LogicalNodePtr& input) {
-  return SafeScalarOperand(expr, input, true);
+  ComputeSafety safety;
+  safety.use = ComputeSafety::Use::kScalarKey;
+  return SafeScalarOperand(expr, input, true, safety);
+}
+
+std::optional<std::size_t> FirstUnsafeUnmatchedOperand(std::span<const Expr* const> operands,
+                                                       const LogicalNodePtr& input) {
+  ComputeSafety safety;
+  safety.use = ComputeSafety::Use::kScalarKey;
+  for (std::size_t i = 0; i < operands.size(); ++i) {
+    if (!SafeScalarOperand(*operands[i], input, /*check_comparisons=*/true, safety)) {
+      return i;
+    }
+  }
+  return std::nullopt;
 }
 
 bool CanEvaluateUnboundProjection(const Expr& expr, const LogicalNodePtr& input) {
