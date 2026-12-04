@@ -752,7 +752,8 @@ bool JoinMarks::marked(std::uint32_t row) const {
 }
 
 std::uint32_t JoinMarks::NextMarked(std::uint32_t begin, std::uint32_t end) const {
-  ANTB1_CHECK(begin <= end && std::cmp_less_equal(end, rows_));
+  ANTB1_CHECK(begin <= end);
+  ANTB1_CHECK(std::cmp_less_equal(end, rows_));
   constexpr std::uint32_t kBits = 64;
   while (begin < end) {
     const std::uint32_t word = begin / kBits;
