@@ -196,10 +196,10 @@ TEST_F(SessionTest, CompositeFilterIsReleasedBeforeTheMemoryRetry) {
 }
 
 TEST_F(SessionTest, SharedCandidateJoinReleasesItsBuildBeforeMemoryRetry) {
-  const auto write = [](const std::string& path, int64_t rows) -> arrow::Status {
+  const auto write = [](const std::string& path, int64_t rows, int64_t start) -> arrow::Status {
     arrow::Int64Builder keys;
     for (int64_t row = 0; row < rows; ++row) {
-      ARROW_RETURN_NOT_OK(keys.Append(row));
+      ARROW_RETURN_NOT_OK(keys.Append(start + row));
     }
     ARROW_ASSIGN_OR_RAISE(auto values, keys.Finish());
     const auto table =
@@ -209,49 +209,96 @@ TEST_F(SessionTest, SharedCandidateJoinReleasesItsBuildBeforeMemoryRetry) {
         parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), sink, 128));
     return sink->Close();
   };
-  constexpr int64_t kCandidates = 64;
+  constexpr int64_t kCandidates = 128;
   const auto candidate_path = (dir_ / "candidates.parquet").string();
   const auto probe_path = (dir_ / "probe.parquet").string();
-  ASSERT_TRUE(write(candidate_path, kCandidates).ok());
-  ASSERT_TRUE(write(probe_path, 256).ok());
+  const auto reject_path = (dir_ / "reject.parquet").string();
+  ASSERT_TRUE(write(candidate_path, kCandidates, 0).ok());
+  ASSERT_TRUE(write(probe_path, 256, 0).ok());
+  ASSERT_TRUE(write(reject_path, 256, kCandidates).ok());
   auto session = Session::Make({.threads = 1}).ValueOrDie();
   ASSERT_TRUE(session->RegisterParquet("c", {candidate_path}).ok());
   ASSERT_TRUE(session->RegisterParquet("p", {probe_path}).ok());
+  ASSERT_TRUE(session->RegisterParquet("r", {reject_path}).ok());
   constexpr std::string_view kSql =
       "SELECT c.k FROM c WHERE EXISTS (SELECT 1 FROM p WHERE p.k = c.k) "
-      "AND EXISTS (SELECT 1 FROM p q WHERE q.k = c.k)";
+      "AND NOT EXISTS (SELECT 1 FROM r WHERE r.k = c.k)";
   const auto stmt = sql::Parse(kSql);
   ASSERT_TRUE(stmt.has_value());
   const auto bound = plan::Bind(*stmt, session->catalog(), {});
   ASSERT_TRUE(bound.ok()) << bound.status();
   const auto optimized = plan::Optimize(*bound);
   ASSERT_TRUE(optimized.ok()) << optimized.status();
+  auto parent = *optimized;
+  constexpr auto kParentKey = plan::ColumnId{1'000'000};
+  const auto make_node = [](auto node) {
+    return std::make_shared<const plan::LogicalNode>(std::move(node));
+  };
+  parent.root = make_node(plan::JoinNode{
+      .kind = plan::JoinKind::kSemi,
+      .left = make_node(plan::ScanNode{.table = session->catalog().Find("p"),
+                                       .table_name = "p",
+                                       .fields = {0},
+                                       .ids = {kParentKey}}),
+      .right = optimized->root,
+      .keys = {{.left = {.index = 0, .id = kParentKey, .type = plan::LogicalType::kBigInt},
+                .right = {.index = 0,
+                          .id = plan::OutputIds(*optimized->root).front(),
+                          .type = plan::LogicalType::kBigInt}}},
+      .build = plan::BuildSide::kRight});
+
+  class PhaseFailingPool final : public arrow::ProxyMemoryPool {
+   public:
+    PhaseFailingPool() : arrow::ProxyMemoryPool(arrow::default_memory_pool()) {}
+    arrow::Status Allocate(int64_t bytes, int64_t alignment, std::uint8_t** out) override {
+      if (phase != nullptr && std::ranges::contains(phase->metrics(), "survivors_phase_1",
+                                                    &exec::ProfileMetric::name)) {
+        phase = nullptr;
+        return arrow::Status::OutOfMemory("injected survivor index allocation failure");
+      }
+      return ProxyMemoryPool::Allocate(bytes, alignment, out);
+    }
+
+    const exec::ProfileNode* phase = nullptr;
+  };
+  const auto shared_node = [](const auto& self,
+                              const exec::ProfileNode& node) -> const exec::ProfileNode* {
+    if (node.name() == "SharedCandidateJoin") {
+      return &node;
+    }
+    for (const auto* child : node.children()) {
+      if (const auto* found = self(self, *child)) {
+        return found;
+      }
+    }
+    return nullptr;
+  };
   constexpr int64_t kLimit = int64_t{8} * 1024 * 1024;
-  exec::MemoryBudget budget(kLimit);
+  PhaseFailingPool backend;
+  exec::MemoryBudget budget(kLimit, &backend);
   std::vector<bool> attempts;
   const auto run = [&](const plan::LogicalPlan& chosen,
                        std::atomic<bool>* used) -> arrow::Result<std::shared_ptr<arrow::Table>> {
     EXPECT_EQ(budget.bytes_allocated(), 0);
     attempts.push_back(used != nullptr);
-    ARROW_ASSIGN_OR_RAISE(auto op, exec::BuildPhysicalPlan(chosen));
+    exec::ProfileNode profile;
+    ARROW_ASSIGN_OR_RAISE(auto op, exec::BuildPhysicalPlan(chosen, &profile));
     exec::ExecContext ctx{.pool = &budget, .budget = &budget, .shared_candidates_used = used};
-    if (used == nullptr) {
-      return exec::Drain(*op, ctx);
+    if (used != nullptr) {
+      backend.phase = shared_node(shared_node, profile);
+      EXPECT_NE(backend.phase, nullptr);
     }
-    ARROW_RETURN_NOT_OK(op->Open(ctx));
-    const auto pending = op->Next();
-    const auto refused = arrow::AllocateBuffer(kLimit, &budget);
-    ARROW_RETURN_NOT_OK(op->Close());
-    ARROW_RETURN_NOT_OK(pending.status());
-    EXPECT_FALSE(pending->end());
-    EXPECT_TRUE(used->load());
-    EXPECT_TRUE(refused.status().IsOutOfMemory()) << refused.status();
-    if (refused.ok()) {
-      return arrow::Status::Invalid("expected a budget refusal");
+    auto result = exec::Drain(*op, ctx);
+    if (used != nullptr) {
+      EXPECT_TRUE(used->load());
+      EXPECT_TRUE(result.status().IsOutOfMemory()) << result.status();
+      EXPECT_NE(result.status().message().find("injected survivor index"), std::string::npos);
+      EXPECT_EQ(backend.phase, nullptr);
     }
-    return refused.status();
+    backend.phase = nullptr;
+    return result;
   };
-  const auto actual = RunWithMemoryFallback(*optimized, {}, run);
+  const auto actual = RunWithMemoryFallback(parent, {}, run);
   ASSERT_TRUE(actual.ok()) << actual.status();
   EXPECT_EQ(attempts, (std::vector<bool>{true, false}));
   EXPECT_EQ((*actual)->num_rows(), kCandidates);

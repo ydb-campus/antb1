@@ -1580,6 +1580,7 @@ TEST_F(JoinTableTest, RefinesSurvivorsAcrossBitmapWords) {
     matches->Mark(position);
   }
   EXPECT_EQ(active->KeepMatches(matches.get(), true), 3);
+  ASSERT_TRUE(active->IndexMarked(arrow::default_memory_pool()).ok());
   EXPECT_EQ(active->NextMarked(0, 131), 63U);
   EXPECT_EQ(active->NextMarked(64, 65), 65U);
   EXPECT_EQ(active->NextMarked(66, 131), 130U);
@@ -1588,6 +1589,7 @@ TEST_F(JoinTableTest, RefinesSurvivorsAcrossBitmapWords) {
   rejected->Mark(65);
   rejected->Mark(130);
   EXPECT_EQ(active->KeepMatches(rejected.get(), false), 1);
+  ASSERT_TRUE(active->IndexMarked(arrow::default_memory_pool()).ok());
   EXPECT_EQ(active->NextMarked(64, 131), 131U);
 }
 

@@ -498,8 +498,10 @@ its matches for a semi join or clears them for an anti join.
 The cost rule compares estimated avoided hash inserts with bitmap walks and extra lookups through
 the original key filter. It uses the top join's estimate for a probe with upstream joins and
 counts rows in kept scan parts for a scan probe. A nonfinal residual can leave holes in a
-duplicate-key range, so later probes carry a higher bitmap traversal charge. Separate joins handle
-unknown estimates, uniqueness-guarded builds, and the session's memory retry.
+duplicate-key range, so later probes carry a higher lookup charge. A successor index lets a probe
+skip empty bitmap words in one step even when a duplicate-key range is large. The cost rule
+charges for indexing and caps each later build credit by that stage's row estimate. Separate joins
+handle unknown estimates, uniqueness-guarded builds, and the session's memory retry.
 
 The physical planner plans every join so. It walks a part pipeline with one helper (`PipelineInput`: through `Filter`,
 `Compute`, `Project` and a join's probe input) to find its scan, the predicates its statistics and its scan use (only a

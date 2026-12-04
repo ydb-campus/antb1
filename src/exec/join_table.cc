@@ -761,12 +761,42 @@ std::uint32_t JoinMarks::NextMarked(std::uint32_t begin, std::uint32_t end) cons
     if (bits != 0) {
       return std::min(end, (word * kBits) + Narrow<std::uint32_t>(FirstMarkedBit(bits)));
     }
+    if (index_current_) {
+      const auto* next = next_marked_word_->data_as<std::uint32_t>();
+      const auto next_word = next[word];
+      if (next_word > (end - 1) / kBits) {
+        return end;
+      }
+      const auto next_bits = words_[next_word].load(kOrder);
+      return std::min(end, (next_word * kBits) + Narrow<std::uint32_t>(FirstMarkedBit(next_bits)));
+    }
     if ((end - (word * kBits)) <= kBits) {
       break;
     }
     begin = (word + 1) * kBits;
   }
   return end;
+}
+
+arrow::Status JoinMarks::IndexMarked(arrow::MemoryPool* pool) {
+  // A single word already has no empty words to skip.
+  if (words_.size() <= 1) {
+    return arrow::Status::OK();
+  }
+  if (next_marked_word_ == nullptr) {
+    const auto bytes = Narrow<int64_t>(words_.size() * sizeof(std::uint32_t));
+    ARROW_ASSIGN_OR_RAISE(next_marked_word_, arrow::AllocateBuffer(bytes, pool));
+  }
+  auto* index = next_marked_word_->mutable_data_as<std::uint32_t>();
+  auto next = Narrow<std::uint32_t>(words_.size());
+  for (std::size_t i = words_.size(); i > 0; --i) {
+    index[i - 1] = next;
+    if (words_[i - 1].load(kOrder) != 0) {
+      next = Narrow<std::uint32_t>(i - 1);
+    }
+  }
+  index_current_ = true;
+  return arrow::Status::OK();
 }
 
 arrow::Result<std::shared_ptr<arrow::Int64Array>> JoinMarks::MarkedBatchStarts(
@@ -803,6 +833,7 @@ arrow::Result<std::shared_ptr<arrow::Int64Array>> JoinMarks::MarkedBatchStarts(
 int64_t JoinMarks::KeepMatches(const JoinMarks* probe, bool keep_matched) {
   if (probe != nullptr) {
     ANTB1_CHECK(probe->num_rows() == num_rows());
+    index_current_ = false;
   }
   int64_t survivors = 0;
   for (std::size_t i = 0; i < words_.size(); ++i) {

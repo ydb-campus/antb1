@@ -1048,9 +1048,7 @@ bool SharedCandidatesSaveWork(const std::vector<const plan::JoinNode*>& chain, P
     later_probe_rows += *rows;
     remaining = std::min(remaining, join->estimate.value_or(remaining));
     saved_inserts += std::max<int64_t>(0, remaining) / 2;
-    // A residual can keep only some candidates in a duplicate-key range. A later probe can
-    // then scan bitmap words for that range repeatedly. Charge one per probe row
-    // without statistics that tell us how wide those ranges are.
+    // Charge for checking survivors for probes whose key range could have been split.
     extra_lookups += may_split_duplicates
                          ? *rows
                          : (*rows + kProbeRowsPerExtraLookup - 1) / kProbeRowsPerExtraLookup;
@@ -1058,11 +1056,13 @@ bool SharedCandidatesSaveWork(const std::vector<const plan::JoinNode*>& chain, P
   }
 
   // Existence joins currently carry the preserved input estimate, with no survival estimate.
-  // Credit each skipped build with half of those rows and charge one unit per bitmap word per
-  // phase. A retained table also publishes its original key filter. Charge one extra lookup per
-  // 64 estimated input rows when earlier phases preserve whole key ranges.
+  // Cap the surviving row estimate by each phase's estimate and credit half of it for each
+  // skipped build. Charge for scanning the bitmap after each phase and indexing it before the
+  // next one. A retained table also publishes its original key filter, for which the lookup
+  // charge is a proxy.
   const Int128 bitmap_words = (Int128{*candidates} + kRowsPerWord - 1) / kRowsPerWord;
-  const Int128 extra_work = (bitmap_words * chain.size()) + extra_lookups;
+  const Int128 index_passes = bitmap_words > 1 ? chain.size() - 1 : 0;
+  const Int128 extra_work = (bitmap_words * (chain.size() + index_passes)) + extra_lookups;
   if (slot != nullptr) {
     const auto metric = [&](std::string_view name, Int128 count) {
       slot->Max(name, MetricUnit::kCount,
@@ -1136,16 +1136,23 @@ OperatorResult BuildSharedCandidateChain(const std::vector<const plan::JoinNode*
                                          ProfileNode* slot) {
   auto seed = *chain.front();
   seed.needed_above = chain.back()->needed_above;
-  // MakeJoinBuild retains the columns used by these residuals as well as the final output.
-  for (const auto* join : chain | std::views::drop(1)) {
-    seed.residual.insert(seed.residual.end(), join->residual.begin(), join->residual.end());
-  }
-  for (const auto& residual : seed.residual) {
-    std::vector<plan::ColumnId> ids;
-    plan::CollectColumnIds(*residual, ids);
-    if (std::ranges::contains(ids, plan::kNoColumnId)) {
+  if (!seed.needed_above.empty()) {
+    std::vector<plan::ColumnId> reads;
+    for (const auto* join : chain) {
+      for (const auto& residual : join->residual) {
+        plan::CollectColumnIds(*residual, reads);
+      }
+    }
+    if (std::ranges::contains(reads, plan::kNoColumnId)) {
       seed.needed_above.clear();
-      break;
+    } else {
+      // Other probes also read the seed's columns. Retain them without changing its residual.
+      for (const auto id : plan::OutputIds(*seed.left)) {
+        if (std::ranges::contains(reads, id) && !std::ranges::contains(seed.needed_above, id)) {
+          seed.needed_above.push_back(id);
+        }
+      }
+      std::ranges::sort(seed.needed_above);
     }
   }
   ARROW_ASSIGN_OR_RAISE(const auto shape, ShapeOf(seed));

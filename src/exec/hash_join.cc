@@ -303,6 +303,10 @@ int64_t JoinBuild::FinishProbePhase(bool keep_matched) {
 
 void JoinBuild::PublishSurvivors() { marks_ = std::move(active_marks_); }
 
+arrow::Status JoinBuild::IndexActiveMarks(arrow::MemoryPool* pool) {
+  return active_marks_->IndexMarked(pool);
+}
+
 void JoinBuild::Release() {
   table_.reset();
   columns_.reset();
@@ -756,7 +760,8 @@ arrow::Status PartRightJoinOperator::Open(ExecContext& ctx) {
   // The operator above prepared the build (BuildsFirstOperator) before opening this one, and no
   // part runs before the scheduler below exists, so this is the one moment at which the marks can
   // be made: every part's probe then finds them through the build they share.
-  const bool empty = !probes_.empty() && EmptiesJoin(build_->kind(), *build_->table());
+  const auto& table = build_->table();
+  const bool empty = !probes_.empty() && table != nullptr && EmptiesJoin(build_->kind(), *table);
   if (!empty) {
     ARROW_RETURN_NOT_OK(PrepareBuilds(first_builds_, ctx));
   }
@@ -834,6 +839,7 @@ arrow::Status PartRightJoinOperator::FinishProbePhase() {
   }
   if (survivors > 0 && phases_started_ < probes_.size()) {
     const auto& next = probes_[phases_started_++];
+    ARROW_RETURN_NOT_OK(build_->IndexActiveMarks(context_.pool));
     ARROW_RETURN_NOT_OK(PrepareBuilds(next.auxiliary_builds, context_));
     ARROW_RETURN_NOT_OK(build_->PrepareMarks(context_));
     StartProbe(next.pipeline, next.parts);
