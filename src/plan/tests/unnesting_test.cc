@@ -1228,6 +1228,33 @@ TEST(UnnestingTest, MixedGroupingMembershipKeepsItsItem) {
   EXPECT_FALSE(plan.text.contains("Sort")) << plan.text;
 }
 
+TEST(UnnestingTest, MixedGroupingDetailMembershipUsesTheSelectedMaskKey) {
+  for (const auto& [test, join] :
+       {std::pair{"t.i32 IN", "Join SEMI"}, std::pair{"t.i32 NOT IN", "Join ANTI"},
+        std::pair{"t.i16 < 0 OR t.i32 IN", "Join MARK"}}) {
+    const auto plan =
+        UnnestedOf(std::format("SELECT t.i16 FROM t WHERE {} "
+                               "(SELECT u.i32 FROM u WHERE u.i16 = t.i16 "
+                               "GROUP BY CUBE(u.i16, u.i32) HAVING GROUPING(u.i16, u.i32) = 0)",
+                               test));
+    EXPECT_TRUE(plan.text.contains(join)) << plan.text;
+    EXPECT_FALSE(plan.text.contains("GroupingSets")) << plan.text;
+  }
+}
+
+TEST(UnnestingTest, MixedGroupingMembershipKeepsAComputedItemOrExtraHaving) {
+  for (const std::string_view sql : {
+           "SELECT t.i16 FROM t WHERE t.i32 IN "
+           "(SELECT CAST(u.i16 AS INTEGER) + 1 FROM u WHERE u.i16 = t.i16 "
+           "GROUP BY ROLLUP(u.i16) HAVING GROUPING(u.i16) = 0)",
+           "SELECT t.i16 FROM t WHERE t.i32 IN (SELECT u.i32 FROM u WHERE u.i16 = t.i16 "
+           "GROUP BY ROLLUP(u.i32) HAVING GROUPING(u.i32) = 0 AND COUNT(*) > 1)",
+       }) {
+    const auto plan = UnnestedOf(sql);
+    EXPECT_TRUE(plan.text.contains("GroupingSets")) << plan.text;
+  }
+}
+
 TEST(UnnestingTest, UnionExistenceBoundsTheIndependentArmAfterHaving) {
   const auto plan = UnnestedOf(
       "SELECT t.i16 FROM t WHERE EXISTS (SELECT COUNT(*) FROM ok HAVING COUNT(*) > 2 "

@@ -5979,6 +5979,13 @@ int64_t GuaranteedGroupingRows(const LogicalNode& node) {
   if (const auto* distinct = std::get_if<GroupAggregateNode>(&node)) {
     return std::min(int64_t{1}, GuaranteedGroupingRows(*distinct->input));
   }
+  if (const auto* all = std::get_if<UnionAllNode>(&node)) {
+    int64_t rows = 0;
+    for (const auto& arm : all->inputs) {
+      rows = std::max(rows, GuaranteedGroupingRows(*arm));
+    }
+    return rows;
+  }
   if (std::holds_alternative<ComputeNode>(node) || std::holds_alternative<ProjectNode>(node) ||
       std::holds_alternative<SortNode>(node)) {
     return GuaranteedGroupingRows(*InputsOf(node).front());
@@ -6002,9 +6009,10 @@ class DomainBindings {
         carry_through_joins_(carry_through_joins),
         mixed_grouping_(mixed_grouping) {}
 
-  arrow::Result<Rows> Apply(const LogicalNodePtr& node, int64_t witness_limit = 0) {
+  arrow::Result<Rows> Apply(const LogicalNodePtr& node, int64_t witness_limit = 0,
+                            bool preserve_payload = false) {
     const bool existence = witness_limit == 1;
-    if (mixed_grouping_ && existence &&
+    if (mixed_grouping_ && existence && !preserve_payload &&
         (std::holds_alternative<ProjectNode>(*node) ||
          std::holds_alternative<ComputeNode>(*node))) {
       // The witness may contain just the binding IDs after counting an OFFSET.
@@ -6025,7 +6033,7 @@ class DomainBindings {
     if (const auto* set = std::get_if<SetOperationNode>(node.get())) {
       return CombineSet(*set, existence);
     }
-    if (mixed_grouping_ && existence) {
+    if (mixed_grouping_ && existence && !preserve_payload) {
       if (const auto* limit = std::get_if<LimitNode>(node.get())) {
         ARROW_ASSIGN_OR_RAISE(auto rows, Apply(limit->input, limit->offset == 0 ? 1 : 0));
         if (limit->offset != 0) {
@@ -6038,7 +6046,7 @@ class DomainBindings {
         mixed_grouping_ && sort != nullptr && MixedGroupingBlock(*sort->input) != nullptr) {
       // These consumers do not observe row order. EXISTS counts past OFFSET.
       // Row-changing LIMIT or OFFSET in a scalar or membership block needs SQ14.
-      return Apply(sort->input, witness_limit);
+      return Apply(sort->input, witness_limit, preserve_payload);
     }
     if (carry_through_joins_) {
       if (const auto* dependent = std::get_if<DependentJoinNode>(node.get())) {
@@ -6080,14 +6088,15 @@ class DomainBindings {
         });
         if (!predicates.empty()) {
           auto input = compute->input;
-          if (existence && remaining.predicates.empty() &&
+          if (witness_limit != 0 && remaining.predicates.empty() &&
               std::ranges::all_of(predicates, [&](const ExprPtr& expr) {
                 std::vector<ColumnId> reads;
                 CollectColumnIds(*expr, reads);
                 return std::ranges::all_of(
                     reads, [&](ColumnId id) { return correlation_.outer.contains(id); });
               })) {
-            input = Make(LimitNode{.input = std::move(input), .limit = 1, .span = filter->span});
+            input = Make(
+                LimitNode{.input = std::move(input), .limit = witness_limit, .span = filter->span});
           }
           Rows rows = Attach(input, predicates);
           remaining.input = WithInputs(*filter->input, {rows.node});
@@ -6109,8 +6118,8 @@ class DomainBindings {
     const bool preserve_witness = std::holds_alternative<ProjectNode>(*node) ||
                                   std::holds_alternative<ComputeNode>(*node) ||
                                   std::holds_alternative<SortNode>(*node);
-    ARROW_ASSIGN_OR_RAISE(Rows rows,
-                          Apply(InputsOf(*node).front(), preserve_witness ? witness_limit : 0));
+    ARROW_ASSIGN_OR_RAISE(Rows rows, Apply(InputsOf(*node).front(),
+                                           preserve_witness ? witness_limit : 0, preserve_payload));
     auto rebound = RebindFreeColumns(WithInputs(*node, {nullptr}), Replacements(rows.bindings));
     if (const auto* aggregate = std::get_if<AggregateNode>(rebound.get())) {
       return Aggregate(*aggregate, std::move(rows));
@@ -6649,12 +6658,9 @@ class DomainBindings {
       return correlation_.RefuseShape();
     }
     for (std::size_t i = 0; i < node.inputs.size(); ++i) {
-      auto arm = node.inputs[i];
-      if (mixed_grouping_ && witness_limit != 0 && FreeVariables(*arm).empty()) {
-        // Limit independent witnesses after their projection so the set still has its payload.
-        arm = Make(LimitNode{.input = std::move(arm), .limit = witness_limit, .span = node.span});
-      }
-      ARROW_ASSIGN_OR_RAISE(auto input, Apply(arm, mixed_grouping_ ? 0 : witness_limit));
+      // The set operation reads its arms' payload columns even in witness mode.
+      ARROW_ASSIGN_OR_RAISE(auto input,
+                            Apply(node.inputs[i], witness_limit, /*preserve_payload=*/true));
       node.inputs[i] = std::move(input.node);
       node.columns[i].insert(node.columns[i].end(), input.bindings.begin(), input.bindings.end());
     }
@@ -6901,6 +6907,23 @@ LogicalNodePtr DetailGroupingInput(LogicalNodePtr node, const BoundColumn* item)
                           .span = sets->span});
 }
 
+bool KeepRepeatedDetailBindings(const Correlation& correlation, const LogicalNode& source,
+                                std::span<const BoundColumn> columns,
+                                std::span<const ExprPtr* const> conjuncts) {
+  const auto kind = correlation.join.kind;
+  if ((kind != JoinKind::kAnti && kind != JoinKind::kNullAwareMark) ||
+      !correlation.join.membership || std::ranges::any_of(conjuncts, [&](const ExprPtr* expr) {
+        return AsKey(**expr, correlation.outer).has_value();
+      })) {
+    return false;
+  }
+  // A keyless lookup can revisit the same candidate rows for every probe.
+  // Keep the domain when its estimated binding count is much smaller.
+  const auto ids =
+      columns | std::views::transform(&BoundColumn::id) | std::ranges::to<std::vector<ColumnId>>();
+  return RestrictionIsWorth(DistinctValues(source, ids), EstimateRows(source));
+}
+
 // A WHERE that only reads the binding lets the whole grouped block depend on
 // one bit: whether that WHERE admits the independent input. Keep FALSE and
 // UNKNOWN together, since both reject every input row.
@@ -6995,9 +7018,7 @@ arrow::Result<Rewritten> CorrelatedDomainJoin(const Correlation& correlation,
   if (mixed_grouping && existence && GuaranteedGroupingRows(*dependent.right) > 0) {
     return Rewritten{.node = FixedExistence(correlation, true), .right = nullptr};
   }
-  const BoundColumn* detail_item = dependent.kind == JoinKind::kSemi && dependent.membership
-                                       ? &dependent.membership->right
-                                       : nullptr;
+  const BoundColumn* detail_item = dependent.membership ? &dependent.membership->right : nullptr;
   if (mixed_grouping && (existence || detail_item != nullptr)) {
     if (const auto detail = DetailGroupingInput(dependent.right, detail_item)) {
       LogicalNodePtr declined;
@@ -7005,7 +7026,8 @@ arrow::Result<Rewritten> CorrelatedDomainJoin(const Correlation& correlation,
         ARROW_ASSIGN_OR_RAISE(const auto conjuncts, ConjunctsOf(correlation, *spine));
         // Keep the domain's computed-key normalization when the lifted join
         // would leave an equality as a residual.
-        if (std::ranges::none_of(conjuncts, [&](const ExprPtr* expr) {
+        if (!KeepRepeatedDetailBindings(correlation, *source, columns, conjuncts) &&
+            std::ranges::none_of(conjuncts, [&](const ExprPtr* expr) {
               return IsEquality(**expr) && !AsKey(**expr, correlation.outer);
             })) {
           const auto last_id = correlation.last_id;

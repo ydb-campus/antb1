@@ -148,6 +148,98 @@ INTEGER
 3
 4
 
+# The direct detail rewrite keeps real NULL keys and excludes the grand total.
+query I nosort
+SELECT o.id FROM edge o WHERE o.i16 IN (
+  SELECT i.i16 FROM edge i WHERE i.i16 IS NOT DISTINCT FROM o.i16
+  GROUP BY ROLLUP(i.i16) HAVING GROUPING(i.i16) = 0
+) ORDER BY 1
+----
+INTEGER
+0
+1
+2
+3
+4
+6
+7
+9
+10
+11
+
+query II nosort
+SELECT o.id, CASE
+  WHEN o.i16 IN (SELECT i.i16 FROM edge i WHERE i.id = o.id
+                 GROUP BY ROLLUP(i.i16) HAVING GROUPING(i.i16) = 0) THEN 1
+  WHEN o.i16 NOT IN (SELECT i.i16 FROM edge i WHERE i.id = o.id
+                     GROUP BY ROLLUP(i.i16) HAVING GROUPING(i.i16) = 0) THEN 0
+  ELSE 2 END
+FROM edge o ORDER BY 1
+----
+INTEGER	INTEGER
+0	1
+1	1
+2	1
+3	1
+4	1
+5	2
+6	1
+7	1
+8	2
+9	1
+10	1
+11	1
+
+query I nosort
+SELECT o.id FROM edge o WHERE o.i16 NOT IN (
+  SELECT i.i16 FROM edge i WHERE i.id < o.id
+  GROUP BY ROLLUP(i.i16) HAVING GROUPING(i.i16) = 0
+) ORDER BY 1
+----
+INTEGER
+0
+1
+2
+3
+4
+
+# Select the second mask argument and keep its identity through an alias.
+query I nosort
+SELECT o.id FROM edge o WHERE o.i32 IN (
+  SELECT i.i32 FROM edge i WHERE i.id <= o.id
+  GROUP BY CUBE(i.i16, i.i32) HAVING GROUPING(i.i16, i.i32) = 0
+) ORDER BY 1
+----
+INTEGER
+0
+1
+2
+3
+4
+6
+7
+8
+10
+11
+
+query I nosort
+SELECT o.id FROM edge o WHERE o.i32 IN (
+  SELECT d.k AS item FROM (SELECT i.id, i.i32 AS k FROM edge i) d WHERE d.id <= o.id
+  GROUP BY ROLLUP(d.k) HAVING GROUPING(d.k) = 0
+) ORDER BY 1
+----
+INTEGER
+0
+1
+2
+3
+4
+6
+7
+8
+10
+11
+
 # NULL-equal and inequality correlations keep the grouping payload per binding.
 query II nosort
 SELECT o.id, (SELECT SUM(i.id) FROM edge i WHERE i.i16 IS NOT DISTINCT FROM o.i16
