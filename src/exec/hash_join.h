@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -263,6 +264,13 @@ class BuildRowEmitter {
   std::vector<JoinRowRef> rows_;  // the refs of a batch's selected keyed rows
 };
 
+struct JoinQuantityProbe {
+  std::shared_ptr<JoinBuild> build;
+  std::vector<int> keys;
+  int quantity;
+};
+using JoinQuantityProbes = std::array<JoinQuantityProbe, 2>;
+
 // The probe of a hash join of its build's kind: for each batch of its input (the probe side),
 // JoinTable::Find of the selected rows, then the join's rows in batches of at most
 // max(ExecContext::batch_size, 1) rows, resuming inside a probe batch: rows keep the probe order,
@@ -392,6 +400,21 @@ class HashJoinOperator final : public Operator {
   // The probe chain ends at a grouped compute that compacts only live input columns.
   void KeepDenseProbe() { keep_dense_probe_ = true; }
 
+  // The next LEFT join prepares its build before this probe starts. Within a ready wave,
+  // keep only probe rows with a positive quantity from either unique build.
+  void UseJoinedQuantityFilter(std::shared_ptr<JoinBuild> other, std::vector<int> other_keys,
+                               int quantity, int other_quantity) {
+    quantity_filter_.emplace(JoinedQuantityFilter{.other = std::move(other),
+                                                  .other_keys = std::move(other_keys),
+                                                  .quantity = quantity,
+                                                  .other_quantity = other_quantity});
+  }
+
+  // The two builds are prepared by joins above the aggregate this anti probe feeds.
+  void UseEarlyQuantityFilter(std::shared_ptr<const JoinQuantityProbes> probes) {
+    early_quantity_filter_ = std::move(probes);
+  }
+
   [[nodiscard]] const std::shared_ptr<arrow::Schema>& output_schema() const override {
     return schema_;
   }
@@ -399,6 +422,8 @@ class HashJoinOperator final : public Operator {
     bounded_consumer_ = true;
     input_->SetMayStopEarly();  // The build is drained before probing.
   }
+  [[nodiscard]] std::size_t ReadyBatches(std::size_t limit, int64_t min_rows,
+                                         int64_t max_rows) const override;
   arrow::Status Open(ExecContext& ctx) override;
   arrow::Result<Batch> Next() override;
   arrow::Status Close() override;
@@ -432,6 +457,10 @@ class HashJoinOperator final : public Operator {
   // successors. On the serial path the caller retains first and the group cursor stays put.
   arrow::Status StartReadyProbes(Batch& first);
   arrow::Result<Batch> ProbeReady(const Batch& input) const;
+  arrow::Result<Batch> ProbeQuantityFilter(const Batch& input, std::span<const JoinMatches> matches,
+                                           const JoinColumns& other,
+                                           MemoryReservation& memory) const;
+  arrow::Status FilterProbeQuantities(Batch& input) const;
   arrow::Status FindMatches(const Batch& in, arrow::ArrayVector& keys,
                             std::vector<JoinMatches>& matches, MemoryReservation& memory) const;
   arrow::Result<Batch> LeftWindow(const Batch& input, int64_t begin,
@@ -541,6 +570,14 @@ class HashJoinOperator final : public Operator {
   plan::BuildSide build_side_;
   std::vector<plan::ExprPtr> residual_;
   bool prepares_;
+  struct JoinedQuantityFilter {
+    std::shared_ptr<JoinBuild> other;
+    std::vector<int> other_keys;
+    int quantity;
+    int other_quantity;
+  };
+  std::optional<JoinedQuantityFilter> quantity_filter_;
+  std::shared_ptr<const JoinQuantityProbes> early_quantity_filter_;
   std::optional<int> grouped_lookup_;
   GroupedLookupMode grouped_mode_ = GroupedLookupMode::kOrdinary;
   arrow::ArrayVector grouped_placeholders_;
@@ -614,7 +651,9 @@ class HashJoinOperator final : public Operator {
   std::vector<std::uint32_t> pair_slots_;  // and slots (after PassingSlots: those that passed)
   MemoryReservation memory_;               // matches_ and the vectors from probe_rows_ on
   MemoryReservation ready_memory_;         // the bounded array of batch references
-  std::vector<Batch> ready_inputs_;
+  // Inputs while workers are in flight. LEFT joins consume the whole wave into these same
+  // slots before exposing its output as ready input for another join.
+  std::vector<Batch> ready_batches_;
   std::size_t next_ready_ = 0;
   std::unique_ptr<PartScheduler<Batch>> ready_probes_;  // joined before the inputs or build go
 };
