@@ -20,6 +20,7 @@
 #include "antb1/common/check.h"
 #include "antb1/common/narrow.h"
 #include "antb1/plan/branch_truth.h"
+#include "antb1/plan/literal.h"
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/optimizer.h"
 #include "antb1/plan/sql_status.h"
@@ -5004,11 +5005,18 @@ bool BindingSortNeedsEvaluation(const SortNode& sort, std::span<const BoundColum
 struct OrderedScalarSlice {
   const LimitNode& limit;
   const SortNode& sort;
+
+  bool IsUnbounded() const {
+    return limit.offset == 0 && limit.limit == std::numeric_limits<int64_t>::max();
+  }
 };
 
 LogicalNodePtr NumberAndSliceBindings(LogicalNodePtr input, const OrderedScalarSlice& slice,
                                       const std::map<ColumnId, BoundColumn>& bindings,
                                       ColumnId id) {
+  if (slice.IsUnbounded()) {
+    return input;
+  }
   const BoundColumn ordinal{.id = id, .name = "binding_row_number", .type = LogicalType::kBigInt};
   WindowCall call{.kind = WindowCall::Kind::kRowNumber,
                   .order_by = slice.sort.keys,
@@ -5046,7 +5054,42 @@ LogicalNodePtr NumberAndSliceBindings(LogicalNodePtr input, const OrderedScalarS
       add_bound(CompareOp::kLe, upper);
     }
   }
-  return filter.predicates.empty() ? std::move(filter.input) : Make(std::move(filter));
+  return Make(std::move(filter));
+}
+
+LogicalNodePtr RestrictSliceToBindingRange(const LogicalNodePtr& input,
+                                           const Correlation& correlation,
+                                           const std::map<ColumnId, BoundColumn>& bindings,
+                                           const Representatives& representatives,
+                                           int64_t inner_rows) {
+  if (bindings.size() != 1) {
+    return input;
+  }
+  const auto& [outer, column] = *bindings.begin();
+  if (representatives.null_equal.contains(outer) || !IsInteger(column.type)) {
+    return input;
+  }
+  const auto& probe = correlation.join.left;
+  const auto domain = MembershipKeyDomain(probe, outer, EstimateRows(*probe).value_or(0));
+  const auto inner = MembershipKeyDomain(input, column.id, inner_rows);
+  if (!domain.min || !domain.max || !RestrictionIsWorth(domain.values, inner.values)) {
+    return input;
+  }
+  const auto type_range = RangeOf(column.type);
+  const Int128 lower = std::clamp(*domain.min, type_range.min, type_range.max);
+  const Int128 upper = std::clamp(*domain.max, type_range.min, type_range.max);
+  // Exact key bounds remove whole partitions without replaying a probe whose rows
+  // may repeat the same few bindings.
+  return Make(FilterNode{.input = input,
+                         .predicates = {{.kind = Predicate::Kind::kCompare,
+                                         .column = column,
+                                         .op = CompareOp::kGe,
+                                         .constant = {.type = column.type, .value = lower}},
+                                        {.kind = Predicate::Kind::kCompare,
+                                         .column = column,
+                                         .op = CompareOp::kLe,
+                                         .constant = {.type = column.type, .value = upper}}},
+                         .span = correlation.join.span});
 }
 
 // A grouped EXISTS (or an OFFSET) keeps its rows partitioned by the representatives, through
@@ -5095,13 +5138,39 @@ arrow::Result<Rewritten> PartitionedBlock(const Correlation& correlation, const 
     }
     carried.emplace(outer, found->second);
   }
+  if (slice != nullptr) {
+    if (std::ranges::any_of(
+            carried,
+            [](const auto& entry) { return entry.second.type == LogicalType::kBoolean; }) ||
+        std::ranges::any_of(slice->sort.keys, [](const SortKey& key) {
+          return key.column.type == LogicalType::kBoolean;
+        })) {
+      return correlation.Refuse("with a BOOLEAN per-binding ordering or partition key");
+    }
+    if (slice->limit.offset == std::numeric_limits<int64_t>::max()) {
+      // The row number is BIGINT, so no binding can reach this offset.
+      const auto& project = std::get<ProjectNode>(*slice->limit.input);
+      ComputeNode empty{.input = correlation.join.left, .ids = project.ids, .span = project.span};
+      for (const auto& column : project.columns) {
+        empty.exprs.push_back(std::make_shared<const Expr>(
+            Expr{.node = ConstantExpr{.value = {.type = column.type, .value = std::monostate{}}},
+                 .type = column.type,
+                 .name = column.name}));
+      }
+      return Rewritten{.node = Make(std::move(empty)), .right = nullptr};
+    }
+  }
   ARROW_ASSIGN_OR_RAISE(right, FilterBindingRows(correlation, spine, representatives, equivalences,
                                                  carried, right, restricted));
   const bool has_nested_scalar = std::ranges::any_of(
       spine.steps, [](const Step& step) { return step.role == Role::kNestedScalar; });
   const auto& outer_input = correlation.join.left;
-  const bool needs_partition_work = has_nested_scalar || slice != nullptr;
+  const bool rank_bindings = slice != nullptr && !slice->IsUnbounded();
+  const bool needs_partition_work = has_nested_scalar || rank_bindings;
   const auto inner_rows = needs_partition_work ? EstimateRows(*right) : std::nullopt;
+  const bool enough_inner_rows = inner_rows.value_or(0) >= kMinRestrictionRows;
+  const auto outer_rows = enough_inner_rows ? EstimateRows(*outer_input) : std::nullopt;
+  const bool few_rows = RestrictionIsWorth(outer_rows, inner_rows);
   const bool exact_nested = has_nested_scalar && correlation.exact_nested_bindings;
   if (exact_nested) {
     if (!ConsumesAllBindings(correlation.above, OutputIds(*correlation.join.right)) ||
@@ -5116,9 +5185,7 @@ arrow::Result<Rewritten> PartitionedBlock(const Correlation& correlation, const 
     }
   } else if (has_nested_scalar && !restricted && correlation.in_nested_scalar_build) {
     right = RestrictNestedGroupInput(correlation, std::move(right), representatives, equivalences);
-  } else if (needs_partition_work && !restricted && !carried.empty() &&
-             inner_rows.value_or(0) >= kMinRestrictionRows &&
-             RestrictionIsWorth(EstimateRows(*outer_input), inner_rows) &&
+  } else if (!restricted && !carried.empty() && enough_inner_rows && few_rows &&
              FreeVariables(*outer_input).empty() && !UnsafeToClone(outer_input) &&
              FirstUnsafeInnerNode(outer_input, /*guarded=*/true) == nullptr &&
              !HasOrderSensitiveAggregate(outer_input) && !HasKeylessPairJoin(outer_input)) {
@@ -5131,6 +5198,8 @@ arrow::Result<Rewritten> PartitionedBlock(const Correlation& correlation, const 
       ARROW_ASSIGN_OR_RAISE(right, std::move(selected));
       restricted = true;
     }
+  } else if (!restricted && rank_bindings && enough_inner_rows) {
+    right = RestrictSliceToBindingRange(right, correlation, carried, representatives, *inner_rows);
   }
   const auto group_keys = [&](auto& node) {
     for (auto& [outer, column] : carried) {
@@ -5162,14 +5231,6 @@ arrow::Result<Rewritten> PartitionedBlock(const Correlation& correlation, const 
     switch (step.role) {
       case Role::kDropped:
         if (slice != nullptr && std::get_if<SortNode>(step.node.get()) == &slice->sort) {
-          if (std::ranges::any_of(
-                  carried,
-                  [](const auto& entry) { return entry.second.type == LogicalType::kBoolean; }) ||
-              std::ranges::any_of(slice->sort.keys, [](const SortKey& key) {
-                return key.column.type == LogicalType::kBoolean;
-              })) {
-            return correlation.Refuse("with a BOOLEAN per-binding ordering or partition key");
-          }
           right = NumberAndSliceBindings(std::move(right), *slice, carried, fresh());
         } else if (single && grouped_on_bindings) {
           const auto* project = std::get_if<ProjectNode>(correlation.join.right.get());

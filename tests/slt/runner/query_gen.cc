@@ -809,9 +809,10 @@ std::optional<GeneratedQuery> OrderedScalarSliceQuery(const std::vector<GenTable
                                Feature::kWhere,
                                Feature::kCompareColumns,
                                Feature::kOrderBy,
-                               Feature::kPosition,
-                               Feature::kLimit};
-  if (!allowed.Contains(required) || !rng.Percent(3)) {
+                               Feature::kPosition};
+  const bool allow_limit = allowed.Has(Feature::kLimit);
+  const bool allow_offset = allowed.Has(Feature::kOffset);
+  if (!allowed.Contains(required) || (!allow_limit && !allow_offset) || !rng.Percent(3)) {
     return std::nullopt;
   }
   const auto& outer = rng.Pick(tables);
@@ -842,17 +843,36 @@ std::optional<GeneratedQuery> OrderedScalarSliceQuery(const std::vector<GenTable
     }
   }
   const auto order = QuoteIdentifier(rng.Pick(integers)->name);
+  const bool null_equal = rng.Percent(25) && allowed.Has(Feature::kNullEqualKeys);
   // The value is also the order key, so ties cannot change the scalar result.
   GeneratedQuery q{.table = outer.name,
                    .row_bound = outer.rows,
                    .features = required,
                    .sort = SortMode::kNoSort};
-  q.sql = std::format("SELECT (SELECT i.{} FROM {} AS i WHERE i.{} = o.{} ORDER BY i.{} {} LIMIT 1",
-                      order, QuoteIdentifier(inner->name), QuoteIdentifier(inner_key->name),
-                      QuoteIdentifier(outer_key->name), order, rng.Percent(50) ? "ASC" : "DESC");
-  if (allowed.Has(Feature::kOffset) && rng.Percent(50)) {
-    q.sql += std::format(" OFFSET {}", 1 + rng.Below(3));
+  q.sql = std::format("SELECT (SELECT i.{} FROM {} AS i WHERE i.{} {} o.{} ORDER BY i.{} {}", order,
+                      QuoteIdentifier(inner->name), QuoteIdentifier(inner_key->name),
+                      null_equal ? "IS NOT DISTINCT FROM" : "=", QuoteIdentifier(outer_key->name),
+                      order, rng.Percent(50) ? "ASC" : "DESC");
+  if (null_equal) {
+    q.features.Add(Feature::kNullEqualKeys);
+  }
+  if ((rng.Percent(30) || !allow_limit) && allow_offset) {
+    // Keep at most one row for every key, including the NULL partition when it matches.
+    const auto matches = std::max(ref.ref_stats.max_multiplicity,
+                                  null_equal ? inner->rows - ref.ref_stats.non_null : int64_t{0});
+    if (rng.Percent(50) && allow_limit) {
+      q.sql += std::format(" LIMIT {}", 2 + rng.Below(2));
+      q.features.Add(Feature::kLimit);
+    }
+    q.sql += std::format(" OFFSET {}", std::max(int64_t{1}, matches - 1));
     q.features.Add(Feature::kOffset);
+  } else {
+    q.sql += " LIMIT 1";
+    q.features.Add(Feature::kLimit);
+    if (rng.Percent(50) && allow_offset) {
+      q.sql += std::format(" OFFSET {}", 1 + rng.Below(3));
+      q.features.Add(Feature::kOffset);
+    }
   }
   q.sql += ") FROM " + QuoteIdentifier(outer.name) + " AS o ORDER BY 1";
   return q;

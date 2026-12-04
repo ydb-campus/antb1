@@ -1078,7 +1078,19 @@ INSTANTIATE_TEST_SUITE_P(
         ErrorCase{"SELECT (SELECT u.i16 FROM u WHERE u.i64 = t.i64 LIMIT 1) FROM t", kUnsupported,
                   "(", "with LIMIT or OFFSET"},
         ErrorCase{"SELECT (SELECT u.i16 FROM u WHERE u.i64 = t.i64 ORDER BY u.i32 LIMIT 0) FROM t",
-                  kUnsupported, "(", "with LIMIT or OFFSET"},
+                  kUnsupported, "(", "selects zero rows with LIMIT 0"},
+        ErrorCase{"SELECT (SELECT u.i16 FROM u WHERE u.i64 = t.i64 OFFSET 1) FROM t", kUnsupported,
+                  "(", "without an ordered row slice"},
+        ErrorCase{
+            "SELECT (SELECT DISTINCT u.i16 FROM u WHERE u.i64 = t.i64 ORDER BY u.i16 LIMIT 1) "
+            "FROM t",
+            kUnsupported, "(", "over an aggregate, grouping, DISTINCT or set operation"},
+        ErrorCase{"SELECT (SELECT u.i16 FROM u WHERE u.i64 = t.i64 GROUP BY u.i16 "
+                  "ORDER BY u.i16 LIMIT 1) FROM t",
+                  kUnsupported, "(", "over an aggregate, grouping, DISTINCT or set operation"},
+        ErrorCase{"SELECT (SELECT u.i16 FROM u WHERE u.i64 = t.i64 UNION ALL SELECT i16 FROM u "
+                  "ORDER BY 1 LIMIT 1) FROM t",
+                  kUnsupported, "ORDER BY 1", "ORDER BY on a UNION ALL is not supported"},
         ErrorCase{"SELECT i16 FROM t WHERE i32 = (SELECT COUNT(*) FROM u WHERE u.i64 = t.i64 "
                   "LIMIT 1)",
                   kUnsupported, "(", "with LIMIT or OFFSET"},
@@ -11807,6 +11819,24 @@ TEST(BinderTest, OrderedScalarSliceRefusesPotentiallyFailingValuesAndOrderKeys) 
     EXPECT_EQ(detail->kind(), kUnsupported);
     EXPECT_TRUE(optimized.status().message().contains("potentially failing"));
   }
+}
+
+TEST(BinderTest, OrderedScalarSliceRefusesBooleanOrderKeys) {
+  auto catalog = MakeCatalog();
+  ASSERT_TRUE(catalog
+                  .Register("flags", std::make_shared<FakeTable>(
+                                         arrow::schema({arrow::field("id", arrow::int64()),
+                                                        arrow::field("flag", arrow::boolean())}),
+                                         20))
+                  .ok());
+  const auto bound =
+      BindSql("SELECT (SELECT f.id FROM flags f WHERE f.id = t.i64 ORDER BY f.flag LIMIT 1) FROM t",
+              catalog);
+  ASSERT_FALSE(bound.ok());
+  const auto detail = GetSqlError(bound.status());
+  ASSERT_NE(detail, nullptr);
+  EXPECT_EQ(detail->kind(), kUnsupported);
+  EXPECT_TRUE(bound.status().message().contains("column 'flag' has the unsupported type bool"));
 }
 
 TEST(WindowBinding, RawRowsKeepCardinalityAndAggregateTypes) {

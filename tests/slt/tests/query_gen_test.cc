@@ -324,13 +324,25 @@ TEST(QueryGenerator, OrderedScalarSlicesHaveAnIndependentStream) {
   wider_key.max = std::numeric_limits<int64_t>::max();
   const auto mixed_width =
       MakeOver(mixed_width_tables, 141, {.supported = kSupportedFeatures, .target_percent = 0});
+  const auto only_offset = MakeOver(
+      tables, 141, {.supported = kSupportedFeatures.Minus({Feature::kLimit}), .target_percent = 0});
   int slices = 0;
   int offsets = 0;
+  int offset_only = 0;
+  int multiple_limit = 0;
+  int null_equal = 0;
+  int slices_without_limit = 0;
   for (uint64_t i = 0; i < 5000; ++i) {
     const auto q = with.Generate(i);
     const auto plain = without.Generate(i);
     EXPECT_FALSE(plain.features.Has(Feature::kOrderedScalarSlice));
     EXPECT_FALSE(mixed_width.Generate(i).features.Has(Feature::kOrderedScalarSlice));
+    const auto offset = only_offset.Generate(i);
+    if (offset.features.Has(Feature::kOrderedScalarSlice)) {
+      ++slices_without_limit;
+      EXPECT_TRUE(offset.features.Has(Feature::kOffset));
+      EXPECT_FALSE(offset.features.Has(Feature::kLimit));
+    }
     if (!q.features.Has(Feature::kOrderedScalarSlice)) {
       EXPECT_EQ(q.sql, plain.sql) << i;
       EXPECT_EQ(q.features, plain.features) << i;
@@ -338,13 +350,23 @@ TEST(QueryGenerator, OrderedScalarSlicesHaveAnIndependentStream) {
     }
     ++slices;
     offsets += q.features.Has(Feature::kOffset) ? 1 : 0;
+    null_equal += q.features.Has(Feature::kNullEqualKeys) ? 1 : 0;
     EXPECT_TRUE(kSupportedFeatures.Contains(q.features));
-    EXPECT_TRUE(sql::Parse(q.sql).has_value()) << q.sql;
+    const auto parsed = sql::Parse(q.sql);
+    ASSERT_TRUE(parsed.has_value()) << q.sql;
+    const auto* scalar = std::get_if<sql::SubqueryExpr>(parsed->items.front().expr());
+    ASSERT_NE(scalar, nullptr) << q.sql;
+    offset_only += !scalar->query->limit && scalar->query->offset ? 1 : 0;
+    multiple_limit += scalar->query->limit > 1 ? 1 : 0;
     EXPECT_EQ(q.sort, SortMode::kNoSort);
     EXPECT_LE(q.row_bound, 1024);
   }
   EXPECT_GT(slices, 20);
   EXPECT_GT(offsets, 10);
+  EXPECT_GT(offset_only, 0);
+  EXPECT_GT(multiple_limit, 0);
+  EXPECT_GT(null_equal, 0);
+  EXPECT_GT(slices_without_limit, 20);
 }
 
 TEST(QueryGenerator, RowsPrefixWindowsHaveAnIndependentStream) {
