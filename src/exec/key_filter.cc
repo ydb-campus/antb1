@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <new>
 #include <optional>
 #include <span>
 #include <utility>
@@ -90,6 +91,46 @@ void KeyFilter::PublishKeys(std::vector<Int128> keys, const Int128& min, const I
     dense_range_ = std::pair{*low, *high};
   }
   key_values_ = std::move(keys);
+}
+
+void KeyFilter::TryBuildExactBitmap() {
+  // The bitmap is optional. Leave room for the rest of the query, even when the reservation
+  // would fit by itself.
+  const auto* budget = memory_.budget();
+  if (key_values_.empty() || !exact_bits_.empty() ||
+      (budget != nullptr && budget->under_pressure())) {
+    return;
+  }
+  const int64_t bytes = memory_.bytes();
+  const auto low = Int128ToInt64(key_values_.front());
+  const auto high = Int128ToInt64(key_values_.back());
+  // For a sparse, bounded integer span the bitmap gives an exact scan test without hashing.
+  // Limit it to 512 KiB so a wider span can keep using the Bloom filter.
+  constexpr int64_t kMaxBitmapSpan = int64_t{4} * 1024 * 1024;
+  constexpr int64_t kSpanPerKey = 8;
+  if (low && high) {
+    const Int128 span = Int128{*high} - Int128{*low} + 1;
+    if (span <= kMaxBitmapSpan &&
+        span >= Int128{Narrow<int64_t>(key_values_.size())} * kSpanPerKey) {
+      const auto words = (static_cast<int64_t>(span) + 63) / 64;
+      const auto bitmap_bytes = words * Narrow<int64_t>(sizeof(std::uint64_t));
+      if (memory_.Resize(bytes + bitmap_bytes).ok()) {
+        try {
+          exact_bits_.resize(Narrow<std::size_t>(words));
+        } catch (const std::bad_alloc&) {
+          // The optional bitmap must not turn a usable Bloom filter into a failed build.
+          static_cast<void>(memory_.Resize(bytes));
+        }
+        if (!exact_bits_.empty()) {
+          exact_base_ = static_cast<std::uint64_t>(*low);
+          for (const Int128 key : key_values_) {
+            const auto index = static_cast<std::uint64_t>(key) - exact_base_;
+            exact_bits_[index / 64] |= std::uint64_t{1} << (index % 64);
+          }
+        }
+      }
+    }
+  }
 }
 
 bool KeyFilter::MayHoldAKeyIn(const Int128& min, const Int128& max) const {

@@ -83,6 +83,26 @@ TEST(Session, CountStarOverEveryFixtureTable) {
   }
 }
 
+TEST(Session, PlansFusedBookingExistenceChecksFromSql) {
+  auto session = NewSession();
+  ASSERT_NE(session, nullptr);
+  ASSERT_TRUE(session->RegisterParquet("bookings", {Fixture("star/bookings.parquet")}).ok());
+  ASSERT_TRUE(session->RegisterParquet("models", {Fixture("star/models.parquet")}).ok());
+  const auto profile = session->ExplainAnalyze(
+      "SELECT COUNT(*) FROM models a "
+      "WHERE EXISTS (SELECT * FROM bookings b "
+      "WHERE b.bk_model = a.md_id AND b.bk_vehicles <> a.md_id) "
+      "AND NOT EXISTS (SELECT * FROM bookings b "
+      "WHERE b.bk_model = a.md_id AND b.bk_vehicles <> a.md_id "
+      "AND b.bk_day > b.bk_pickup)");
+  ASSERT_TRUE(profile.ok()) << profile.status();
+  const auto* fused = FindNode(*profile->root, "FusedSemiAntiJoin");
+  ASSERT_NE(fused, nullptr);
+  EXPECT_NE(fused->detail().find("reject on match"), std::string::npos);
+  EXPECT_NE(fused->detail().find("bk_pickup"), std::string::npos);
+  EXPECT_NE(fused->detail().find("bk_day"), std::string::npos);
+}
+
 TEST(Session, LeavesSmallUnorderedWindowsIndependent) {
   auto session = NewSession();
   ASSERT_NE(session, nullptr);

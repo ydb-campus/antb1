@@ -397,14 +397,30 @@ class KeyScanFilter final : public plan::ScanFilter {
     if (offset < 0 || offset > std::numeric_limits<int64_t>::max() - values.rows) {
       return arrow::Status::Invalid("a scan filter's offset is outside the selection: ", offset);
     }
-    if (const auto range = filter_->dense_range(); use_dense_range_ && range) {
+    if (filter_->has_exact_bitmap()) {
+      const auto contains = [&](int64_t key) { return filter_->ContainsExact(key); };
       switch (values.array->type_id()) {
         case arrow::Type::INT32:
-          return ApplyRange(static_cast<const arrow::Int32Array&>(*values.array), *range, offset,
-                            selected);
+          return ApplyInteger(static_cast<const arrow::Int32Array&>(*values.array), contains,
+                              offset, selected);
         case arrow::Type::INT64:
-          return ApplyRange(static_cast<const arrow::Int64Array&>(*values.array), *range, offset,
-                            selected);
+          return ApplyInteger(static_cast<const arrow::Int64Array&>(*values.array), contains,
+                              offset, selected);
+        default:
+          break;
+      }
+    }
+    if (const auto range = filter_->dense_range(); use_dense_range_ && range) {
+      const auto contains = [&](int64_t key) {
+        return key >= range->first && key <= range->second;
+      };
+      switch (values.array->type_id()) {
+        case arrow::Type::INT32:
+          return ApplyInteger(static_cast<const arrow::Int32Array&>(*values.array), contains,
+                              offset, selected);
+        case arrow::Type::INT64:
+          return ApplyInteger(static_cast<const arrow::Int64Array&>(*values.array), contains,
+                              offset, selected);
         default:
           break;
       }
@@ -459,17 +475,16 @@ class KeyScanFilter final : public plan::ScanFilter {
   }
 
  private:
-  template <typename Array>
-  arrow::Status ApplyRange(const Array& array, std::pair<int64_t, int64_t> range, int64_t offset,
-                           std::uint8_t* selected) const {
+  template <typename Array, typename Contains>
+  arrow::Status ApplyInteger(const Array& array, const Contains& contains, int64_t offset,
+                             std::uint8_t* selected) const {
     const auto* values = array.raw_values();
     const auto* validity = array.null_bitmap_data();
     int64_t dropped = 0;
     constexpr int64_t kRowsPerByte = 8;
     int64_t row = 0;
     const auto keep_row = [&](int64_t i) {
-      return (validity == nullptr || BitAt(validity, array.offset() + i)) &&
-             values[i] >= range.first && values[i] <= range.second;
+      return (validity == nullptr || BitAt(validity, array.offset() + i)) && contains(values[i]);
     };
     const auto apply_one = [&](int64_t i) {
       const int64_t bit = offset + i;

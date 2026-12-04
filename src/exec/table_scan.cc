@@ -1,5 +1,6 @@
 #include "antb1/exec/table_scan.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -11,6 +12,9 @@
 
 #include <arrow/api.h>
 
+#include "antb1/common/narrow.h"
+#include "antb1/exec/key_filter.h"
+#include "antb1/exec/memory_budget.h"
 #include "antb1/exec/profile.h"
 #include "antb1/exec/scan_filter.h"
 #include "antb1/plan/logical_plan.h"
@@ -39,6 +43,42 @@ std::shared_ptr<arrow::Schema> FieldsOf(const plan::Table& table, const std::vec
     out.push_back(std::move(field));
   }
   return arrow::schema(std::move(out));
+}
+
+// A sparse build can still cover the whole probe. Read one key-only batch before committing this
+// part to the filtered decoder. Failure to obtain a sample leaves the ordinary scan in charge.
+bool SampleRejectsKeys(const plan::Table& table, int64_t part, int field, const KeyFilter& filter,
+                       const ExecContext& ctx) {
+  if (ctx.budget != nullptr && ctx.budget->under_pressure()) {
+    return false;
+  }
+  constexpr int64_t kSampleRows = 128;
+  auto sample = table.ScanPart(part, {field}, kSampleRows, ctx.pool, ctx.scans);
+  if (!sample.ok()) {
+    return false;
+  }
+  std::shared_ptr<arrow::RecordBatch> batch;
+  if (!(*sample)->ReadNext(&batch).ok() || batch == nullptr || batch->num_rows() == 0) {
+    return false;
+  }
+  const auto rejected = [&]<typename Array>(const Array& keys) {
+    const int64_t count = std::min(keys.length(), kSampleRows);
+    int64_t misses = 0;
+    for (int64_t i = 0; i < count; ++i) {
+      if (keys.IsNull(i) || !filter.ContainsExact(keys.Value(i))) {
+        ++misses;
+      }
+    }
+    return misses > count / 2;
+  };
+  const auto& keys = *batch->column(0);
+  if (keys.type_id() == arrow::Type::INT32) {
+    return rejected(static_cast<const arrow::Int32Array&>(keys));
+  }
+  if (keys.type_id() == arrow::Type::INT64) {
+    return rejected(static_cast<const arrow::Int64Array&>(keys));
+  }
+  return false;
 }
 
 class RoutedPeriodScan final : public Operator {
@@ -233,7 +273,13 @@ arrow::Status TableScanOperator::Open(ExecContext& ctx) {
       ARROW_ASSIGN_OR_RAISE(
           filter, MakeScanFilter(scan_pushed_, *scan_schema_, ctx.pool, dictionary_pieces_));
     }
-    if (key_scan_.has_value() && key_scan_->filter != nullptr) {
+    if (key_scan_.has_value() && key_scan_->filter != nullptr &&
+        (!key_scan_->sample_exact ||
+         SampleRejectsKeys(*table_, *part_, fields_[antb1::Narrow<std::size_t>(key_scan_->column)],
+                           *key_scan_->filter, ctx))) {
+      if (key_scan_->sample_exact && profile() != nullptr) {
+        profile()->Max("key_filter", MetricUnit::kCount, 1);
+      }
       key_dropped_ = std::make_shared<std::atomic<int64_t>>(0);
       ARROW_ASSIGN_OR_RAISE(keys,
                             MakeKeyScanFilter(key_scan_->filter, ScanPositionOf(key_scan_->column),

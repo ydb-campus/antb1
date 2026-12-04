@@ -136,6 +136,9 @@ class JoinBuild {
   // The marks of the table's rows while it holds them, for the probes to mark into and for the
   // join to read once they are done; nullptr unless PrepareMarks made them.
   [[nodiscard]] JoinMarks* marks() const { return marks_.get(); }
+  void SetRejectFields(std::pair<int, int> fields) { reject_fields_ = fields; }
+  [[nodiscard]] const auto& reject_fields() const { return reject_fields_; }
+  [[nodiscard]] JoinMarks* rejected() const { return rejected_.get(); }
   // A one-row join's values, while it holds its table; nullptr for any other kind.
   [[nodiscard]] const std::shared_ptr<const OneRowValues>& values() const { return values_; }
   [[nodiscard]] const std::shared_ptr<const JoinBuildSpec>& spec() const { return spec_; }
@@ -169,6 +172,8 @@ class JoinBuild {
   std::shared_ptr<const JoinColumns> columns_;
   std::shared_ptr<const OneRowValues> values_;
   std::unique_ptr<JoinMarks> marks_;
+  std::optional<std::pair<int, int>> reject_fields_;
+  std::unique_ptr<JoinMarks> rejected_;
   std::shared_ptr<const KeyFilter> key_filter_;
   std::shared_ptr<const PeriodRoutes> period_routes_;
   bool route_periods_ = false;

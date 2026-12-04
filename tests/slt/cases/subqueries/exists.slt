@@ -1172,3 +1172,15 @@ WHERE NOT EXISTS (SELECT 1 FROM cities i WHERE i.ct_id < o.k)
 ----
 BIGINT
 0
+
+# Check two existence predicates against the bookings of a model using one candidate key.
+query I nosort
+SELECT COUNT(*) FROM models a
+WHERE EXISTS (SELECT * FROM bookings b
+              WHERE b.bk_model = a.md_id AND b.bk_vehicles <> a.md_id)
+  AND NOT EXISTS (SELECT * FROM bookings b
+                  WHERE b.bk_model = a.md_id AND b.bk_vehicles <> a.md_id
+                    AND b.bk_day > b.bk_pickup)
+----
+BIGINT
+24
