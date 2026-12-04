@@ -109,7 +109,8 @@ struct Specification {
   std::vector<Results> results;
   std::vector<arrow::ArrayVector> direct;
   PoolVector<std::size_t> direct_first;
-  std::shared_ptr<arrow::Array> ranks;  // shared by identical RANK calls, in input row order
+  std::shared_ptr<arrow::Array> ranks;         // shared by identical RANK calls, in input row order
+  std::unique_ptr<arrow::Buffer> row_numbers;  // sorted ordinals in input row order
   std::shared_ptr<arrow::Array> ordered_average;  // one value per consecutive sorted partition
 };
 
@@ -272,6 +273,14 @@ std::size_t SplitRankBuckets(std::span<RowRef> rows, std::span<std::size_t> ends
   return tasks;
 }
 
+arrow::Result<std::unique_ptr<arrow::Buffer>> AllocateOrdinalValues(std::size_t rows,
+                                                                    arrow::MemoryPool* pool) {
+  if (rows > static_cast<std::size_t>(std::numeric_limits<int64_t>::max()) / sizeof(int64_t)) {
+    return arrow::Status::CapacityError("window ordinal result size overflow");
+  }
+  return arrow::AllocateBuffer(Narrow<int64_t>(rows * sizeof(int64_t)), pool);
+}
+
 arrow::Result<OrderedLayout> OrderRows(const plan::WindowCall& call,
                                        const arrow::RecordBatchVector& input, std::size_t rows,
                                        bool rank, const ExecContext& ctx,
@@ -280,11 +289,7 @@ arrow::Result<OrderedLayout> OrderRows(const plan::WindowCall& call,
   OrderedLayout layout(ctx.pool);
   int64_t* ranks = nullptr;
   if (rank) {
-    if (rows > static_cast<std::size_t>(std::numeric_limits<int64_t>::max()) / sizeof(int64_t)) {
-      return arrow::Status::CapacityError("window rank result size overflow");
-    }
-    ARROW_ASSIGN_OR_RAISE(auto buffer,
-                          arrow::AllocateBuffer(Narrow<int64_t>(rows * sizeof(int64_t)), ctx.pool));
+    ARROW_ASSIGN_OR_RAISE(auto buffer, AllocateOrdinalValues(rows, ctx.pool));
     ranks = buffer->mutable_data_as<int64_t>();
     layout.ranks = std::make_shared<arrow::Int64Array>(Narrow<int64_t>(rows), std::move(buffer));
   }
@@ -528,15 +533,16 @@ arrow::Status PrepareOrdered(Specification& spec, const std::vector<plan::Window
                              const WindowBuckets& buckets, Specification* average = nullptr) {
   const bool rank = std::ranges::any_of(
       spec.calls, [&](std::size_t i) { return calls[i].kind == plan::WindowCall::Kind::kRank; });
-  const bool prefix =
-      std::ranges::any_of(spec.calls, [&](std::size_t i) { return UsesRowsPrefix(calls[i]); });
+  const bool row_number = std::ranges::any_of(spec.calls, [&](std::size_t i) {
+    return calls[i].kind == plan::WindowCall::Kind::kRowNumber;
+  });
+  const bool prefix = std::ranges::any_of(spec.calls, [&](std::size_t i) {
+    return calls[i].frame == plan::WindowCall::Frame::kRowsPrefix;
+  });
   const auto& first = calls[spec.calls.front()];
   if (first.order_by.empty()) {
-    spec.input_row_numbers = prefix && first.partition_by.empty() &&
-                             std::ranges::none_of(spec.calls, [&](std::size_t i) {
-                               return calls[i].kind == plan::WindowCall::Kind::kAggregate;
-                             });
-    if (!prefix || spec.input_row_numbers) {
+    spec.input_row_numbers = row_number && first.partition_by.empty() && !prefix;
+    if ((!prefix && !row_number) || spec.input_row_numbers) {
       // These calls can use input positions directly, with no permutation.
       if (!std::in_range<int64_t>(rows)) {
         return arrow::Status::CapacityError("window row count overflow");
@@ -561,7 +567,7 @@ arrow::Status PrepareOrdered(Specification& spec, const std::vector<plan::Window
   MemoryReservation direct_memory;
   direct_memory.Reset(ctx.budget);
   std::vector<DirectColumn> direct;
-  if (local && !rank) {
+  if (local && !rank && prefix) {
     auto made = MakeDirectColumns(spec, calls, input, ctx, direct_memory);
     if (made.ok()) {
       direct = *std::move(made);
@@ -599,6 +605,19 @@ arrow::Status PrepareOrdered(Specification& spec, const std::vector<plan::Window
     return arrow::Status::OK();
   }
   spec.ranks = std::move(layout.ranks);
+  if (row_number) {
+    // Allocate after releasing the sort scratch. Write directly in input order so the
+    // output needs no inverse permutation or per-row gather.
+    ARROW_ASSIGN_OR_RAISE(auto buffer, AllocateOrdinalValues(rows, ctx.pool));
+    auto* numbers = buffer->mutable_data_as<int64_t>();
+    int64_t number = 0;
+    for (std::size_t i = 0; i < rows; ++i) {
+      number = layout.starts[i] != 0 ? 1 : number + 1;
+      const auto ref = layout.permutation[i];
+      numbers[layout.offsets[ref.chunk] + ref.row] = number;
+    }
+    spec.row_numbers = std::move(buffer);
+  }
   if (ctx.rank_neighbors != nullptr && spec.ranks != nullptr &&
       std::ranges::any_of(
           spec.calls, [&](std::size_t i) { return calls[i].id == ctx.rank_neighbors->rank_id; })) {
@@ -676,7 +695,7 @@ arrow::Status PrepareOrdered(Specification& spec, const std::vector<plan::Window
       arrow::Status status;
       for (std::size_t i = 0; i < spec.calls.size(); ++i) {
         const auto& call = calls[spec.calls[i]];
-        if (call.kind == plan::WindowCall::Kind::kRank) {
+        if (call.kind != plan::WindowCall::Kind::kAggregate) {
           columns.push_back(nullptr);
           continue;
         }
@@ -1070,7 +1089,6 @@ arrow::Result<Batch> WindowOperator::NextBatch() {
     const auto piece_rows =
         std::min(Narrow<std::size_t>(s.ctx.batch_size), static_cast<std::size_t>(kChunkRows));
     count = std::min(count, piece_rows - (s.row % piece_rows));
-    ARROW_RETURN_NOT_OK(s.refs.Resize(count));
     MemoryReservation scratch;
     scratch.Reset(s.ctx.budget);
     arrow::ArrayVector columns;
@@ -1108,6 +1126,35 @@ arrow::Result<Batch> WindowOperator::NextBatch() {
         }
         continue;
       }
+      if (spec.ranks) {
+        // A buffer slice lets a shared table charge just the rows owned by this output.
+        constexpr int64_t kRankBytes = sizeof(int64_t);
+        auto values = arrow::SliceBuffer(spec.ranks->data()->buffers[1],
+                                         Narrow<int64_t>(s.offset) * kRankBytes,
+                                         Narrow<int64_t>(count) * kRankBytes);
+        const auto ranks =
+            std::make_shared<arrow::Int64Array>(Narrow<int64_t>(count), std::move(values));
+        for (const auto call : spec.calls) {
+          if (calls_[call].kind == plan::WindowCall::Kind::kRank) {
+            columns[width + call] = ranks;
+          }
+        }
+      }
+      if (spec.row_numbers) {
+        // A batch retained by LIMIT or UNION must not pin the whole ordinal buffer.
+        const auto bytes = count * sizeof(int64_t);
+        ARROW_ASSIGN_OR_RAISE(auto values,
+                              arrow::AllocateBuffer(Narrow<int64_t>(bytes), s.ctx.pool));
+        const auto* numbers = spec.row_numbers->data_as<int64_t>();
+        std::memcpy(values->mutable_data(), numbers + s.offset, bytes);
+        const auto array =
+            std::make_shared<arrow::Int64Array>(Narrow<int64_t>(count), std::move(values));
+        for (const auto call : spec.calls) {
+          if (calls_[call].kind == plan::WindowCall::Kind::kRowNumber) {
+            columns[width + call] = array;
+          }
+        }
+      }
       if (spec.input_row_numbers) {
         arrow::Int64Builder builder(s.ctx.pool);
         ARROW_RETURN_NOT_OK(builder.Reserve(Narrow<int64_t>(count)));
@@ -1120,34 +1167,18 @@ arrow::Result<Batch> WindowOperator::NextBatch() {
             columns[width + call] = numbers;
           }
         }
-        if (!spec.ranks) {
-          continue;
-        }
+        continue;
       }
-      if (spec.ranks) {
-        // Each output owns a disjoint view of the values buffer. Keeping the slice in the
-        // buffer rather than the array offset lets a shared table charge just these rows.
-        constexpr int64_t kRankBytes = sizeof(int64_t);
-        auto values = arrow::SliceBuffer(spec.ranks->data()->buffers[1],
-                                         Narrow<int64_t>(s.offset) * kRankBytes,
-                                         Narrow<int64_t>(count) * kRankBytes);
-        const auto ranks =
-            std::make_shared<arrow::Int64Array>(Narrow<int64_t>(count), std::move(values));
-        for (const auto call : spec.calls) {
-          if (calls_[call].kind == plan::WindowCall::Kind::kRank) {
-            columns[width + call] = ranks;
-          }
-        }
-        if (spec.positions.empty()) {
-          continue;
-        }
+      if ((spec.ranks || spec.row_numbers) && spec.positions.empty()) {
+        continue;
       }
+      ARROW_RETURN_NOT_OK(s.refs.Resize(count));
       for (std::size_t i = 0; i < count; ++i) {
         s.refs[i] = spec.positions.empty() ? spec.groups[spec.ids[s.offset + i]]
                                            : spec.positions[s.offset + i];
       }
       for (std::size_t i = 0; i < spec.calls.size(); ++i) {
-        if (calls_[spec.calls[i]].kind == plan::WindowCall::Kind::kRank) {
+        if (calls_[spec.calls[i]].kind != plan::WindowCall::Kind::kAggregate) {
           continue;
         }
         ARROW_ASSIGN_OR_RAISE(

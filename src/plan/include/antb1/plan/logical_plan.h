@@ -478,6 +478,7 @@ struct SortKey {
 };
 
 // Windows preserve the written frame separately from the function's evaluation rules.
+// W2 covers whole-partition aggregates, W3 RANK, W4 ROWS prefixes, and W5 ROW_NUMBER.
 struct WindowCall {
   enum class Kind : std::uint8_t { kAggregate, kRank, kRowNumber };
   enum class Frame : std::uint8_t { kWholePartition, kRowsPrefix };

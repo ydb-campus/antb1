@@ -728,8 +728,9 @@ std::optional<GeneratedQuery> WindowQuery(const std::vector<GenTable>& tables, F
   return q;
 }
 
-// In the row-number stream only project keys that are equal for peers. The row-sorted
-// comparison then checks numbering against the keys without depending on peer identity.
+// RANK gives peers the same value, so the comparison can project other columns.
+// For ROW_NUMBER project only partition and order keys, which are equal for peers.
+// The row-sorted comparison then checks numbering without depending on peer identity.
 std::optional<GeneratedQuery> RankingQuery(const std::vector<GenTable>& tables, FeatureSet allowed,
                                            Rng& rng, Feature feature) {
   const FeatureSet required = {feature, Feature::kTableName, Feature::kQuotedIdentifier,

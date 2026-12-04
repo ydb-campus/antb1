@@ -150,9 +150,10 @@ TEST_F(PhysicalPlannerTest, RowCountIsAnsweredFromMetadata) {
 TEST_F(PhysicalPlannerTest, DeferredWindowHasNoPhysicalExecutionPath) {
   const auto table = Table();
   const auto scan = Node(plan::ScanNode{.table = table, .table_name = "t", .fields = {0}});
-  for (const bool rank : {false, true}) {
+  for (const auto kind : {plan::WindowCall::Kind::kAggregate, plan::WindowCall::Kind::kRank,
+                          plan::WindowCall::Kind::kRowNumber}) {
     plan::WindowCall call;
-    call.kind = rank ? plan::WindowCall::Kind::kRank : plan::WindowCall::Kind::kAggregate;
+    call.kind = kind;
     call.frame = plan::WindowCall::Frame::kWholePartition;
     call.frame_omitted = false;
     const auto window =
@@ -164,7 +165,8 @@ TEST_F(PhysicalPlannerTest, DeferredWindowHasNoPhysicalExecutionPath) {
       const auto detail = plan::GetSqlError(result.status());
       ASSERT_NE(detail, nullptr);
       EXPECT_EQ(detail->kind(), plan::SqlErrorDetail::Kind::kUnsupported);
-      EXPECT_NE(result.status().message().find(rank ? "W8" : "W6–W8"), std::string::npos);
+      const auto phase = kind == plan::WindowCall::Kind::kAggregate ? "W6–W8" : "W8";
+      EXPECT_NE(result.status().message().find(phase), std::string::npos);
       EXPECT_EQ(table->scans(), 0);
     }
   }
