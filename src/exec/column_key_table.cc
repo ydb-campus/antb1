@@ -350,6 +350,10 @@ class ColumnKeyTable final : public StoredKeyTable {
     }
   }
 
+  [[nodiscard]] std::uint32_t StoredNullCount(std::size_t column) const override {
+    return columns_.at(column).nulls;
+  }
+
   arrow::Result<KeySnapshot> StoredUniques(std::uint32_t first,
                                            std::uint32_t count) const override {
     return KeyTableNoBadAlloc([&] -> arrow::Result<KeySnapshot> {

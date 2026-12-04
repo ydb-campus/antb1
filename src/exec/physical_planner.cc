@@ -47,6 +47,7 @@
 #include "antb1/plan/sql_status.h"
 #include "antb1/plan/types.h"
 
+#include "aggregate_set.h"
 #include "deferred_dimension_join.h"
 #include "group_key_dictionary.h"
 #include "grouping_sets_shape.h"
@@ -2299,6 +2300,156 @@ std::optional<int> GroupedLookupField(const plan::GroupAggregateNode& group) {
   return Narrow<int>(field);
 }
 
+std::optional<unsigned> JoinKeyPresenceMask(const plan::Expr& expr, const plan::JoinNode& join,
+                                            HashJoinOperator::FullJoinCounts& counts) {
+  if (const auto* boolean = std::get_if<plan::BoolExpr>(&expr.node)) {
+    if (boolean->op == plan::BoolOp::kNot) {
+      if (boolean->args.size() != 1 || !boolean->args.front()) {
+        return std::nullopt;
+      }
+      const auto child = JoinKeyPresenceMask(*boolean->args.front(), join, counts);
+      if (!child) {
+        return std::nullopt;
+      }
+      return 0b1111U ^ *child;
+    }
+    if (boolean->args.empty()) {
+      return std::nullopt;
+    }
+    const bool conjunction = boolean->op == plan::BoolOp::kAnd;
+    unsigned mask = conjunction ? 0b1111U : 0U;
+    for (const auto& arg : boolean->args) {
+      if (!arg) {
+        return std::nullopt;
+      }
+      const auto child = JoinKeyPresenceMask(*arg, join, counts);
+      if (!child) {
+        return std::nullopt;
+      }
+      mask = conjunction ? mask & *child : mask | *child;
+    }
+    return mask;
+  }
+  using Kind = plan::Predicate::Kind;
+  const auto* predicate = std::get_if<plan::PredicateExpr>(&expr.node);
+  if (predicate == nullptr || predicate->operands.size() != 1 || !predicate->operands.front() ||
+      predicate->predicate.kind != Kind::kIsNull) {
+    return std::nullopt;
+  }
+  const auto* column = std::get_if<plan::ColumnExpr>(&predicate->operands.front()->node);
+  if (column == nullptr || column->id == plan::kNoColumnId) {
+    return std::nullopt;
+  }
+  for (const auto& key : join.keys) {
+    const auto& probe = key.left;
+    const auto& build = key.right;
+    const bool on_probe = column->id == probe.id;
+    if (!on_probe && column->id != build.id) {
+      continue;
+    }
+    int& field = on_probe ? counts.probe_key : counts.build_key;
+    const int index = on_probe ? probe.index : build.index;
+    if (field >= 0 && field != index) {
+      return std::nullopt;
+    }
+    field = index;
+    return on_probe ? 0b0101U : 0b0011U;
+  }
+  return std::nullopt;
+}
+
+bool JoinCountLiteral(const plan::ExprPtr& expr, Int128 expected) {
+  if (!expr || !plan::IsInteger(expr->type)) {
+    return false;
+  }
+  const auto* literal = std::get_if<plan::ConstantExpr>(&expr->node);
+  const auto* value = literal != nullptr ? std::get_if<Int128>(&literal->value.value) : nullptr;
+  return value != nullptr && *value == expected;
+}
+
+std::optional<HashJoinOperator::FullJoinCounts> FindFullJoinCounts(
+    const plan::AggregateNode& aggregate, const plan::ComputeNode& compute,
+    const plan::JoinNode& join) {
+  if (aggregate.aggregates.empty() || join.kind != plan::JoinKind::kFull ||
+      join.build != plan::BuildSide::kRight || !join.residual.empty() || join.keys.empty() ||
+      std::ranges::any_of(join.keys, &plan::JoinKey::null_equal) ||
+      PipelineScan(compute.input, /*through_right_join=*/true) != nullptr) {
+    return std::nullopt;
+  }
+  HashJoinOperator::FullJoinCounts counts;
+  const auto width = plan::OutputIds(*compute.input).size();
+  std::vector<bool> used(compute.exprs.size());
+  for (const auto& call : aggregate.aggregates) {
+    if (call.kind != plan::AggKind::kSum || call.type != plan::LogicalType::kHugeInt || !call.arg ||
+        std::cmp_less(call.arg->index, width)) {
+      return std::nullopt;
+    }
+    const auto index = Narrow<std::size_t>(call.arg->index) - width;
+    if (index >= compute.exprs.size() || !compute.exprs[index] ||
+        !plan::IsInteger(compute.exprs[index]->type)) {
+      return std::nullopt;
+    }
+    const auto* select = std::get_if<plan::CaseExpr>(&compute.exprs[index]->node);
+    if (select == nullptr || select->whens.size() != 1 || select->thens.size() != 1 ||
+        !select->whens.front() || !JoinCountLiteral(select->thens.front(), 1) ||
+        !JoinCountLiteral(select->otherwise, 0)) {
+      return std::nullopt;
+    }
+    const auto mask = JoinKeyPresenceMask(*select->whens.front(), join, counts);
+    if (!mask) {
+      return std::nullopt;
+    }
+    counts.masks.push_back(*mask);
+    used[index] = true;
+  }
+  if (!std::ranges::all_of(used, [](bool value) { return value; })) {
+    return std::nullopt;
+  }
+  if (counts.probe_key < 0) {
+    counts.probe_key = join.keys.front().left.index;
+  }
+  if (counts.build_key < 0) {
+    counts.build_key = join.keys.front().right.index;
+  }
+  return counts;
+}
+
+struct FullCountGroups {
+  plan::LogicalNodePtr node;
+  const plan::ProjectNode* project = nullptr;
+
+  [[nodiscard]] std::optional<int> GroupKey(int field) const {
+    if (field < 0) {
+      return std::nullopt;
+    }
+    if (project == nullptr) {
+      return field;
+    }
+    if (std::cmp_greater_equal(field, project->columns.size())) {
+      return std::nullopt;
+    }
+    return project->columns[Narrow<std::size_t>(field)].index;
+  }
+};
+
+std::optional<FullCountGroups> FindFullCountGroups(const plan::LogicalNodePtr& input) {
+  const auto* project = std::get_if<plan::ProjectNode>(input.get());
+  if (project != nullptr && std::ranges::any_of(project->constants, [](const auto& value) {
+        return value.has_value();
+      })) {
+    return std::nullopt;
+  }
+  const auto& node = project != nullptr ? project->input : input;
+  const auto* group = std::get_if<plan::GroupAggregateNode>(node.get());
+  if (group == nullptr || !group->aggregates.empty() || group->keys.empty() ||
+      PipelineScan(group->input) == nullptr ||
+      !std::ranges::all_of(group->keys,
+                           [](const auto& key) { return plan::IsInteger(key.type); })) {
+    return std::nullopt;
+  }
+  return FullCountGroups{.node = node, .project = project};
+}
+
 struct Builder {
   std::optional<int64_t> part;     // inside the pipeline of this part
   ProfileNode* slot = nullptr;     // the profile node of the operator built (nullptr: no profile)
@@ -2598,6 +2749,22 @@ struct Builder {
                                              std::move(constants));
   }
   OperatorResult operator()(const plan::AggregateNode& node) const {
+    if (!part) {
+      const auto* compute = std::get_if<plan::ComputeNode>(node.input.get());
+      const auto* join =
+          compute != nullptr ? std::get_if<plan::JoinNode>(compute->input.get()) : nullptr;
+      if (join != nullptr) {
+        if (auto counts = FindFullJoinCounts(node, *compute, *join)) {
+          auto schema = AggregateSet::ResultSchema(node.aggregates);
+          ARROW_ASSIGN_OR_RAISE(auto grouped,
+                                BuildGroupedFullCount(compute->input, *join, *counts, schema));
+          if (grouped != nullptr) {
+            return grouped;
+          }
+          return BuildHashJoin(*join, std::move(counts), std::move(schema));
+        }
+      }
+    }
     if (const auto x = OnlyDistinctColumn(node.aggregates);
         x.has_value() && PipelineScan(node.input) != nullptr) {
       // COUNT(DISTINCT x) only: the rows grouped by x in parallel (partitioned GROUP BY), then
@@ -2659,9 +2826,69 @@ struct Builder {
     ARROW_ASSIGN_OR_RAISE(auto input, Build(node.input, std::nullopt, Input()));
     return std::make_unique<ScalarAggregateOperator>(std::move(input), node.aggregates);
   }
+  OperatorResult BuildGroupedFullCount(const plan::LogicalNodePtr& logical,
+                                       const plan::JoinNode& join,
+                                       HashJoinOperator::FullJoinCounts counts,
+                                       const std::shared_ptr<arrow::Schema>& schema) const {
+    const auto left = FindFullCountGroups(join.left);
+    const auto right = FindFullCountGroups(join.right);
+    if (!left || !right) {
+      return std::unique_ptr<Operator>{};
+    }
+    const auto& left_group = std::get<plan::GroupAggregateNode>(*left->node);
+    const auto& right_group = std::get<plan::GroupAggregateNode>(*right->node);
+    if (join.keys.size() != left_group.keys.size() || join.keys.size() != right_group.keys.size()) {
+      return std::unique_ptr<Operator>{};
+    }
+    std::vector<bool> used(join.keys.size());
+    for (const auto& key : join.keys) {
+      const auto a = left->GroupKey(key.left.index);
+      const auto b = right->GroupKey(key.right.index);
+      if (!a || a != b || *a < 0 || std::cmp_greater_equal(*a, used.size())) {
+        return std::unique_ptr<Operator>{};
+      }
+      const auto index = Narrow<std::size_t>(*a);
+      if (used[index] || left_group.keys[index].type != key.left.type ||
+          right_group.keys[index].type != key.right.type || key.right.type != key.left.type) {
+        return std::unique_ptr<Operator>{};
+      }
+      used[index] = true;
+    }
+    const auto probe_key = left->GroupKey(counts.probe_key);
+    const auto build_key = right->GroupKey(counts.build_key);
+    if (!probe_key || !build_key || *probe_key < 0 || *build_key < 0 ||
+        std::cmp_greater_equal(*probe_key, used.size()) ||
+        std::cmp_greater_equal(*build_key, used.size())) {
+      return std::unique_ptr<Operator>{};
+    }
+    auto fallback = [logical, original = counts, schema](ProfileNode* fallback_slot) {
+      return Profiled(Builder{.slot = fallback_slot}.BuildHashJoin(
+                          std::get<plan::JoinNode>(*logical), original, schema),
+                      logical, fallback_slot);
+    };
+    counts.probe_key = *probe_key;
+    counts.build_key = *build_key;
+    auto probe_tables = std::make_unique<GroupedFullJoinCountsOperator::Handoff>();
+    auto build_tables = std::make_unique<GroupedFullJoinCountsOperator::Handoff>();
+    const auto group_input = [this](const FullCountGroups& input,
+                                    GroupedFullJoinCountsOperator::Handoff& output,
+                                    std::size_t child) -> OperatorResult {
+      auto* group_slot = Input(child);
+      auto op = Builder{.slot = group_slot}.Grouped(std::get<plan::GroupAggregateNode>(*input.node),
+                                                    false, nullptr, nullptr, false, &output);
+      return Profiled(std::move(op), input.node, group_slot);
+    };
+    ARROW_ASSIGN_OR_RAISE(auto probe_input, group_input(*left, *probe_tables, 0));
+    ARROW_ASSIGN_OR_RAISE(auto build_input, group_input(*right, *build_tables, 1));
+    Name("GroupedFullJoinCounts");
+    return std::make_unique<GroupedFullJoinCountsOperator>(
+        std::move(probe_input), std::move(build_input), std::move(probe_tables),
+        std::move(build_tables), std::move(counts), schema, std::move(fallback));
+  }
   OperatorResult Grouped(const plan::GroupAggregateNode& node, bool check_widened_build,
                          const std::vector<plan::Predicate>* split = nullptr,
-                         ProfileNode* guard_profile = nullptr, bool allow_tuples = true) const {
+                         ProfileNode* guard_profile = nullptr, bool allow_tuples = true,
+                         PartGroupAggregateOperator::TableHandoff* handoff = nullptr) const {
     if (const plan::ScanNode* scan = PipelineScan(node.input)) {
       const auto* compute = std::get_if<plan::ComputeNode>(node.input.get());
       auto routed_sums = compute != nullptr && split == nullptr && !check_widened_build
@@ -2686,7 +2913,7 @@ struct Builder {
         }
       }
       const auto dictionary_keys =
-          split == nullptr && above == nullptr && !check_widened_build
+          split == nullptr && above == nullptr && !check_widened_build && handoff == nullptr
               ? FindDictionaryGroupKeys(node, *scan,
                                         allow_tuples && top_n == nullptr && !part &&
                                             late == nullptr && builds == nullptr)
@@ -2784,12 +3011,21 @@ struct Builder {
                ? std::string()
                : std::format("{} top-N per partition keep={}",
                              plan::ExplainNode(plan::LogicalNode(node)), partition_top_n->keep));
+      auto layout = LocalGroupLayout::kAdaptive;
+      if (handoff != nullptr) {
+        layout = LocalGroupLayout::kPartitioned;
+      } else if (grouped_lookup) {
+        layout = LocalGroupLayout::kSingle;
+      }
       auto op = std::make_unique<PartGroupAggregateOperator>(
           std::move(parts.pipeline), parts.count, width, std::move(keys), node.aggregates,
           serial.output_schema(),
           partition_top_n == nullptr ? std::nullopt
                                      : std::optional<PartitionTopN>(*partition_top_n),
-          grouped_lookup ? LocalGroupLayout::kSingle : LocalGroupLayout::kAdaptive);
+          layout);
+      if (handoff != nullptr) {
+        op->HandOffTables(*handoff);
+      }
       if (tuples.size() > 1) {
         op->SetEncodedStringKeys();
       }
@@ -2975,9 +3211,18 @@ struct Builder {
     return std::make_unique<RowCountOperator>("count_star()", *rows);
   }
   OperatorResult operator()(const plan::JoinNode& node) const {
+    return BuildHashJoin(node, std::nullopt, nullptr);
+  }
+  OperatorResult BuildHashJoin(const plan::JoinNode& node,
+                               std::optional<HashJoinOperator::FullJoinCounts> counts,
+                               std::shared_ptr<arrow::Schema> count_schema) const {
     // A join is a hash join (ADR 0022): a build of one input, probed by the other.
     ARROW_ASSIGN_OR_RAISE(JoinShape shape, ShapeOf(node));
-    Name(node.routes_periods ? "PeriodLookup" : "HashJoin");
+    if (counts) {
+      Name("FullJoinCounts");
+    } else {
+      Name(node.routes_periods ? "PeriodLookup" : "HashJoin");
+    }
     std::shared_ptr<JoinBuild> build;
     std::unique_ptr<Operator> probe;
     // Keep selections inside the probe chain rooted at a grouped compute that compacts only
@@ -3041,6 +3286,9 @@ struct Builder {
     if (builds != nullptr && builds->grouped_lookup && !builds->joins.empty() &&
         builds->joins.front() == &node) {
       join->UseGroupedLookup(*builds->grouped_lookup);
+    }
+    if (counts) {
+      join->UseFullJoinCounts(*std::move(counts), std::move(count_schema));
     }
     return join;
   }

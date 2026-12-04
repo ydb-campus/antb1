@@ -42,6 +42,7 @@
 #include "key_table.h"
 #include "part_operators.h"
 #include "part_scheduler.h"
+#include "partition_lanes.h"
 #include "scalar_subquery.h"
 
 namespace antb1::exec {
@@ -1149,6 +1150,15 @@ HashJoinOperator::HashJoinOperator(std::unique_ptr<Operator> probe,
 
 HashJoinOperator::~HashJoinOperator() = default;
 
+void HashJoinOperator::UseFullJoinCounts(FullJoinCounts counts,
+                                         std::shared_ptr<arrow::Schema> schema) {
+  ANTB1_CHECK(own_tail_);
+  ANTB1_CHECK(kind_ == plan::JoinKind::kFull);
+  ANTB1_CHECK(residual_.empty());
+  full_counts_.emplace(std::move(counts));
+  schema_ = std::move(schema);
+}
+
 arrow::Status HashJoinOperator::Open(ExecContext& ctx) {
   ARROW_RETURN_NOT_OK(Close());
   ctx_ = ctx;
@@ -1290,6 +1300,9 @@ arrow::Result<Batch> HashJoinOperator::Next() {
   if (!started_) {
     ARROW_RETURN_NOT_OK(Start());
     started_ = true;
+  }
+  if (full_counts_) {
+    return NextFullJoinCounts(*full_counts_);
   }
   while (!done_) {
     if (batch_.data == nullptr) {
@@ -1454,6 +1467,18 @@ arrow::Result<Batch> HashJoinOperator::ProbeReady(const Batch& input) const {
   std::vector<JoinMatches> matches;
   std::vector<JoinRowRef> refs;
   ARROW_RETURN_NOT_OK(FindMatches(input, keys, matches, memory));
+  if (full_counts_) {
+    static const auto schema = arrow::schema({arrow::field("neither", arrow::uint64()),
+                                              arrow::field("probe", arrow::uint64()),
+                                              arrow::field("both", arrow::uint64())});
+    arrow::ArrayVector counts;
+    for (const auto count : CountFullProbe(full_counts_->probe_key, input, matches)) {
+      ARROW_ASSIGN_OR_RAISE(auto array,
+                            arrow::MakeArrayFromScalar(arrow::UInt64Scalar(count), 1, ctx_.pool));
+      counts.push_back(std::move(array));
+    }
+    return Batch{.data = arrow::RecordBatch::Make(schema, 1, std::move(counts)), .selection = {}};
+  }
   if (quantity_filter_) {
     const auto& other = quantity_filter_->other->columns();
     if (other != nullptr && other->table->unique() &&
@@ -1463,6 +1488,247 @@ arrow::Result<Batch> HashJoinOperator::ProbeReady(const Batch& input) const {
     }
   }
   return LeftWindow(input, 0, matches, refs, memory, nullptr);
+}
+
+std::array<std::uint64_t, 3> HashJoinOperator::CountFullProbe(
+    int probe_key, const Batch& input, std::span<const JoinMatches> matches) const {
+  const auto& key = *input.data->column(probe_key);
+  std::array<std::uint64_t, 3> counts{};
+  const bool all_valid = key.null_count() == 0;
+  for (int64_t row = 0; row < key.length(); ++row) {
+    const auto match = matches[static_cast<std::size_t>(row)];
+    if (match.end > match.begin) {
+      counts[2] += match.end - match.begin;
+      for (auto position = match.begin; position < match.end; ++position) {
+        marks_->Mark(position);
+      }
+    } else if (input.selection == nullptr ||
+               (input.selection->IsValid(row) && input.selection->Value(row))) {
+      ++counts[all_valid || key.IsValid(row) ? 1 : 0];
+    }
+  }
+  return counts;
+}
+
+namespace {
+
+arrow::Result<Batch> FullJoinCountBatch(const std::array<Int128, 4>& totals,
+                                        std::span<const unsigned> masks,
+                                        const std::shared_ptr<arrow::Schema>& schema,
+                                        arrow::MemoryPool* pool) {
+  const bool empty = std::ranges::all_of(totals, [](Int128 count) { return count == 0; });
+  arrow::ArrayVector result;
+  result.reserve(masks.size());
+  for (const unsigned mask : masks) {
+    Int128 sum = 0;
+    for (std::size_t i = 0; i < totals.size(); ++i) {
+      if ((mask & (1U << i)) != 0) {
+        sum += totals[i];
+      }
+    }
+    plan::Constant value{.type = plan::LogicalType::kHugeInt, .value = sum};
+    if (empty) {
+      value.value = std::monostate{};
+    }
+    ARROW_ASSIGN_OR_RAISE(const auto scalar, plan::ToArrowScalar(value));
+    ARROW_ASSIGN_OR_RAISE(auto array, arrow::MakeArrayFromScalar(*scalar, 1, pool));
+    result.push_back(std::move(array));
+  }
+  return Batch{.data = arrow::RecordBatch::Make(schema, 1, std::move(result)), .selection = {}};
+}
+
+}  // namespace
+
+arrow::Result<Batch> HashJoinOperator::NextFullJoinCounts(const FullJoinCounts& count_plan) {
+  if (full_counts_emitted_) {
+    return Batch{};
+  }
+  // Counts of rows with neither key, the probe key, the build key, or both keys present.
+  std::array<Int128, 4> totals{};
+  while (!done_) {
+    ARROW_RETURN_NOT_OK(Pull());
+    if (ready_probes_) {
+      for (Batch& slot : ready_batches_) {
+        ARROW_ASSIGN_OR_RAISE(const Batch counts, ready_probes_->Next());
+        totals[0] += static_cast<const arrow::UInt64Array&>(*counts.data->column(0)).Value(0);
+        totals[1] += static_cast<const arrow::UInt64Array&>(*counts.data->column(1)).Value(0);
+        totals[3] += static_cast<const arrow::UInt64Array&>(*counts.data->column(2)).Value(0);
+        slot = {};
+      }
+      if (profile() != nullptr) {
+        profile()->Add("parallel_probe_batches", MetricUnit::kCount,
+                       Narrow<int64_t>(ready_batches_.size()));
+      }
+      ready_probes_.reset();
+      Free(ready_batches_);
+      ready_memory_.Release();
+    } else if (batch_.data != nullptr) {
+      const auto counts = CountFullProbe(count_plan.probe_key, batch_, matches_);
+      totals[0] += counts[0];
+      totals[1] += counts[1];
+      totals[3] += counts[2];
+      batch_ = {};
+    }
+  }
+  if (tailing_) {
+    totals[2] = table_->num_rows() - marks_->KeepMatches(nullptr, true);
+    for (const auto& chunk : table_->null_chunks()) {
+      // Another equality key may be NULL while the key tested by the aggregate is present.
+      const auto nulls = chunk->column(count_plan.build_key)->null_count();
+      totals[0] += nulls;
+      totals[2] += chunk->num_rows() - nulls;
+    }
+    tailing_ = false;
+    End();
+  }
+  full_counts_emitted_ = true;
+  return FullJoinCountBatch(totals, count_plan.masks, schema_, ctx_.pool);
+}
+
+GroupedFullJoinCountsOperator::GroupedFullJoinCountsOperator(
+    std::unique_ptr<Operator> probe, std::unique_ptr<Operator> build,
+    std::unique_ptr<Handoff> probe_tables, std::unique_ptr<Handoff> build_tables,
+    HashJoinOperator::FullJoinCounts counts, std::shared_ptr<arrow::Schema> schema,
+    MakeFallback make_fallback)
+    : probe_tables_(std::move(probe_tables)),
+      build_tables_(std::move(build_tables)),
+      probe_(std::move(probe)),
+      build_(std::move(build)),
+      counts_(std::move(counts)),
+      schema_(std::move(schema)),
+      make_fallback_(std::move(make_fallback)) {}
+
+arrow::Status GroupedFullJoinCountsOperator::Open(ExecContext& ctx) {
+  ARROW_RETURN_NOT_OK(Close());
+  ctx_ = &ctx;
+  emitted_ = false;
+  if (profile() != nullptr) {
+    profile()->set_fallback_plan(nullptr);
+  }
+  return arrow::Status::OK();
+}
+
+arrow::Result<Batch> GroupedFullJoinCountsOperator::Next() {
+  if (ctx_ == nullptr) {
+    return arrow::Status::Invalid(
+        "grouped full join counts: Next() before Open() or after Close()");
+  }
+  if (emitted_) {
+    return Batch{};
+  }
+  if (fallback_ != nullptr) {
+    return fallback_->Next();
+  }
+  auto result = CountGroups();
+  if (!result.status().IsOutOfMemory()) {
+    return result;
+  }
+  // The handoff keeps the build partitions alive during probe grouping. Release all of them
+  // before retrying with an ordinary join build and the count-only probe.
+  auto* ctx = ctx_;
+  ARROW_RETURN_NOT_OK(Close());
+  ctx_ = ctx;
+  ProfileNode* fallback_profile = profile() == nullptr ? nullptr : profile()->Park();
+  ARROW_ASSIGN_OR_RAISE(fallback_, make_fallback_(fallback_profile));
+  if (profile() != nullptr) {
+    profile()->set_fallback_plan(fallback_profile);
+  }
+  ARROW_RETURN_NOT_OK(fallback_->Open(*ctx_));
+  return fallback_->Next();
+}
+
+arrow::Result<Batch> GroupedFullJoinCountsOperator::CountGroups() {
+  build_opened_ = true;
+  ARROW_RETURN_NOT_OK(build_->Open(*ctx_));
+  ARROW_ASSIGN_OR_RAISE(const Batch built, build_->Next());
+  ANTB1_CHECK(built.end());
+  ARROW_RETURN_NOT_OK(build_->Close());
+  build_opened_ = false;
+  probe_opened_ = true;
+  ARROW_RETURN_NOT_OK(probe_->Open(*ctx_));
+  ARROW_ASSIGN_OR_RAISE(const Batch probed, probe_->Next());
+  ANTB1_CHECK(probed.end());
+  ARROW_RETURN_NOT_OK(probe_->Close());
+  probe_opened_ = false;
+
+  if (!build_tables_->empty() && !probe_tables_->empty()) {
+    ANTB1_CHECK(build_tables_->size() == probe_tables_->size());
+  }
+  const auto lanes = std::max(build_tables_->size(), probe_tables_->size());
+  std::array<std::array<Int128, 4>, GroupTable::kPartitions> counts{};
+  ANTB1_CHECK(lanes <= counts.size());
+  const auto probe_column = Narrow<std::size_t>(counts_.probe_key);
+  const auto build_column = Narrow<std::size_t>(counts_.build_key);
+  ARROW_RETURN_NOT_OK(ForEach(ctx_->executor, lanes, [&](std::size_t lane) -> arrow::Status {
+    const ProfileTimer timer(profile(), "group_lookup");
+    auto build = build_tables_->empty() ? nullptr : std::move((*build_tables_)[lane]);
+    auto probe = probe_tables_->empty() ? nullptr : std::move((*probe_tables_)[lane]);
+    const int64_t build_rows = build ? build->num_groups() : 0;
+    const int64_t probe_rows = probe ? probe->num_groups() : 0;
+    const int64_t build_nulls = build ? build->KeyNulls(build_column) : 0;
+    int64_t probe_nulls = 0;
+    int64_t matched = 0;
+    if (build_rows == 0) {
+      probe_nulls = probe ? probe->KeyNulls(probe_column) : 0;
+    } else if (probe_rows != 0) {
+      while (true) {
+        ARROW_ASSIGN_OR_RAISE(auto rows, probe->NextChunk(probe_->output_schema()));
+        if (rows == nullptr) {
+          break;
+        }
+        // The partitioned layout keeps probe keys in the table until it emits a chunk.
+        probe_nulls += rows->column(Narrow<int>(probe_column))->null_count();
+        ARROW_ASSIGN_OR_RAISE(auto ids, build->LookupOutputKeys(*rows));
+        if (std::ranges::none_of(rows->columns(),
+                                 [](const auto& column) { return column->null_count() != 0; })) {
+          matched += ids->length() - ids->null_count();
+          continue;
+        }
+        for (int64_t row = 0; row < ids->length(); ++row) {
+          // GROUP BY equates NULL keys. The ordinary equality join must reject them.
+          if (ids->IsValid(row) && std::ranges::all_of(rows->columns(), [row](const auto& column) {
+                return column->IsValid(row);
+              })) {
+            ++matched;
+          }
+        }
+      }
+    }
+    // Both sides are unique on the whole key: no two matching rows share a build group.
+    counts[lane] = {Int128{build_nulls} + probe_nulls, probe_rows - probe_nulls - matched,
+                    build_rows - build_nulls - matched, matched};
+    return arrow::Status::OK();
+  }));
+  std::array<Int128, 4> totals{};
+  for (const auto& lane : counts) {
+    for (std::size_t i = 0; i < totals.size(); ++i) {
+      totals[i] += lane[i];
+    }
+  }
+  ARROW_ASSIGN_OR_RAISE(auto result,
+                        FullJoinCountBatch(totals, counts_.masks, schema_, ctx_->pool));
+  emitted_ = true;
+  return result;
+}
+
+arrow::Status GroupedFullJoinCountsOperator::Close() {
+  arrow::Status status;
+  if (probe_opened_) {
+    status = probe_->Close();
+  }
+  if (build_opened_) {
+    status &= build_->Close();
+  }
+  if (fallback_ != nullptr) {
+    status &= fallback_->Close();
+    fallback_.reset();
+  }
+  probe_opened_ = false;
+  build_opened_ = false;
+  probe_tables_->clear();
+  build_tables_->clear();
+  ctx_ = nullptr;
+  return status;
 }
 
 namespace {
@@ -2680,6 +2946,7 @@ arrow::Status HashJoinOperator::Close() {
   }
   End();
   tailing_ = false;
+  full_counts_emitted_ = false;
   tail_rows_.Reset();
   opened_ = false;
   started_ = false;

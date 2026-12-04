@@ -1094,7 +1094,6 @@ arrow::Result<Batch> PartGroupAggregateOperator::Next() {
     for (const auto& table : tables_) {
       ARROW_RETURN_NOT_OK(table->CheckFinalize());
     }
-    rows_.assign(tables_.size(), {});
     if (profile() != nullptr) {
       int64_t groups = 0;
       for (const auto& table : tables_) {
@@ -1102,6 +1101,11 @@ arrow::Result<Batch> PartGroupAggregateOperator::Next() {
       }
       profile()->Add("groups", MetricUnit::kCount, groups);
     }
+    if (handoff_ != nullptr) {
+      *handoff_ = std::move(tables_);
+      return Batch{};
+    }
+    rows_.assign(tables_.size(), {});
   }
   for (; next_table_ < rows_.size(); ++next_table_, next_chunk_ = 0) {
     if (next_table_ == built_) {

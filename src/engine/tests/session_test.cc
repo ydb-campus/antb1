@@ -1,6 +1,7 @@
 #include "antb1/engine/session.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -138,6 +139,71 @@ class SessionTest : public ::testing::Test {
   fs::path dir_;
   std::string path_;
 };
+
+TEST_F(SessionTest, CountsFullJoinKeyPresenceWithoutMaterializingRows) {
+  using Key = std::pair<std::optional<int32_t>, std::optional<int32_t>>;
+  const auto write = [](const std::string& path, const std::vector<Key>& input) -> arrow::Status {
+    arrow::Int32Builder keys;
+    arrow::Int32Builder subkeys;
+    arrow::Int32Builder ids;
+    int32_t id = 0;
+    for (const auto& [key, subkey] : input) {
+      ARROW_RETURN_NOT_OK(key ? keys.Append(*key) : keys.AppendNull());
+      ARROW_RETURN_NOT_OK(subkey ? subkeys.Append(*subkey) : subkeys.AppendNull());
+      ARROW_RETURN_NOT_OK(ids.Append(id++));
+    }
+    ARROW_ASSIGN_OR_RAISE(auto key, keys.Finish());
+    ARROW_ASSIGN_OR_RAISE(auto subkey, subkeys.Finish());
+    ARROW_ASSIGN_OR_RAISE(auto id_array, ids.Finish());
+    const auto table = arrow::Table::Make(
+        arrow::schema({arrow::field("k", arrow::int32()), arrow::field("subkey", arrow::int32()),
+                       arrow::field("id", arrow::int32())}),
+        {key, subkey, id_array});
+    ARROW_ASSIGN_OR_RAISE(auto sink, arrow::io::FileOutputStream::Open(path));
+    ARROW_RETURN_NOT_OK(parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), sink, 2));
+    return sink->Close();
+  };
+  const auto left = (dir_ / "left.parquet").string();
+  const auto right = (dir_ / "right.parquet").string();
+  const auto null = std::nullopt;
+  ASSERT_TRUE(write(left, {{1, 5}, {1, 5}, {2, 6}, {4, null}, {null, 8}}).ok());
+  ASSERT_TRUE(write(right, {{1, 5}, {1, 5}, {1, 5}, {3, 7}, {4, null}, {null, 8}}).ok());
+  auto session = Session::Make({.batch_size = 1}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("a", {left}).ok());
+  ASSERT_TRUE(session->RegisterParquet("b", {right}).ok());
+  constexpr std::string_view kCounts =
+      "SELECT SUM(CASE WHEN l.k IS NULL AND r.k IS NULL THEN 1 ELSE 0 END), "
+      "SUM(CASE WHEN l.k IS NOT NULL AND r.k IS NULL THEN 1 ELSE 0 END), "
+      "SUM(CASE WHEN r.k IS NOT NULL AND l.k IS NULL THEN 1 ELSE 0 END), "
+      "SUM(CASE WHEN l.k IS NOT NULL AND r.k IS NOT NULL THEN 1 ELSE 0 END) ";
+  for (const bool retain_duplicates : {false, true}) {
+    for (const bool empty : {false, true}) {
+      const auto input = [&](std::string_view name, std::string_view alias) {
+        return std::format("(SELECT k, subkey FROM {} {} GROUP BY k, subkey{}) {}", name,
+                           empty ? "WHERE id < 0" : "", retain_duplicates ? ", id" : "", alias);
+      };
+      const std::string sql =
+          std::format("{}FROM {} FULL JOIN {} ON l.k = r.k AND l.subkey = r.subkey", kCounts,
+                      input("a", "l"), input("b", "r"));
+      const auto physical = session->ExplainPhysical(sql);
+      ASSERT_TRUE(physical.ok()) << physical.status();
+      EXPECT_TRUE(physical->contains("FullJoinCounts")) << *physical;
+      EXPECT_EQ(physical->contains("GroupedFullJoinCounts"), !retain_duplicates) << *physical;
+      const auto result = session->Execute(sql);
+      ASSERT_TRUE(result.ok()) << result.status();
+      ASSERT_EQ(result->table->num_rows(), 1);
+      const std::array<std::string_view, 4> expected = {"2", "2", "2",
+                                                        retain_duplicates ? "6" : "1"};
+      for (int i = 0; i < result->table->num_columns(); ++i) {
+        const auto value = result->table->column(i)->GetScalar(0).ValueOrDie();
+        ASSERT_EQ(value->is_valid, !empty);
+        if (!empty) {
+          EXPECT_EQ(value->ToString(), expected[static_cast<std::size_t>(i)]);
+        }
+      }
+    }
+  }
+}
 
 TEST_F(SessionTest, CompositeFilterIsReleasedBeforeTheMemoryRetry) {
   constexpr int32_t kBuildRows = 30'000;

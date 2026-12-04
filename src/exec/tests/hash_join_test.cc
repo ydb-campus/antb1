@@ -4069,6 +4069,200 @@ arrow::Result<std::shared_ptr<arrow::Table>> RunPlan(const plan::LogicalPlan& pl
   return Drain(*op, ctx);
 }
 
+TEST_F(HashJoinPlanTest, FullJoinCountsMatchesMaterializedCompositeJoin) {
+  const auto left = KeyTable("l", 2, 6, [](int64_t row) -> std::optional<int64_t> {
+    return row == 0 ? std::nullopt : std::optional(row % 3);
+  });
+  const auto right = KeyTable("r", 3, 5, [](int64_t row) -> std::optional<int64_t> {
+    return row == 1 ? std::nullopt : std::optional(row % 4);
+  });
+  plan::Catalog catalog;
+  ASSERT_TRUE(catalog.Register("a", left).ok());
+  ASSERT_TRUE(catalog.Register("b", right).ok());
+  const auto prepare = [&](const std::string& sql) -> arrow::Result<plan::LogicalPlan> {
+    const auto parsed = sql::Parse(sql);
+    if (!parsed) {
+      return arrow::Status::Invalid("failed to parse test query: ", sql);
+    }
+    ARROW_ASSIGN_OR_RAISE(const auto bound, plan::Bind(*parsed, catalog));
+    return plan::Optimize(bound);
+  };
+  const auto run = [&](const std::string& sql,
+                       ProfileNode* profile) -> arrow::Result<std::shared_ptr<arrow::Table>> {
+    ARROW_ASSIGN_OR_RAISE(const auto optimized, prepare(sql));
+    return RunPlan(optimized, ContextOf(nullptr), profile);
+  };
+  constexpr std::string_view kFrom =
+      " FROM (SELECT lk, lid FROM a GROUP BY lid, lk) l "
+      "FULL JOIN (SELECT rk, rid FROM b GROUP BY {}) r ON l.lid = r.rid AND l.lk = r.rk";
+  struct Case {
+    std::string_view expression;
+    std::string_view right_keys;
+    std::string_view physical;
+  };
+  const std::array cases{
+      Case{.expression = "CASE WHEN NOT (l.lk IS NULL OR r.rk IS NULL) THEN 1 ELSE 0 END",
+           .right_keys = "rid, rk",
+           .physical = "GroupedFullJoinCounts"},
+      Case{.expression = "CASE WHEN l.lk IS NULL AND r.rk IS NOT NULL THEN 1 ELSE 0 END",
+           .right_keys = "rk, rid",
+           .physical = "FullJoinCounts"},
+      Case{.expression = "CASE WHEN l.lk IS NULL OR l.lid IS NULL THEN 1 ELSE 0 END",
+           .right_keys = "rid, rk",
+           .physical = "ScalarAggregate"},
+      Case{.expression = "CASE WHEN l.lk IS NULL THEN 1 END",
+           .right_keys = "rid, rk",
+           .physical = "ScalarAggregate"},
+      Case{.expression = "CASE WHEN l.lk IS NULL THEN 2 ELSE 0 END",
+           .right_keys = "rid, rk",
+           .physical = "ScalarAggregate"},
+  };
+  for (const auto& test : cases) {
+    SCOPED_TRACE(test.expression);
+    const auto from = std::format(kFrom, test.right_keys);
+    ProfileNode profile;
+    const auto actual = run(std::format("SELECT SUM({}){}", test.expression, from), &profile);
+    ASSERT_TRUE(actual.ok()) << actual.status();
+    EXPECT_EQ(profile.name(), test.physical);
+    ProfileNode reference_profile;
+    const auto reference =
+        run(std::format("SELECT SUM({}), COUNT(*){}", test.expression, from), &reference_profile);
+    ASSERT_TRUE(reference.ok()) << reference.status();
+    EXPECT_EQ(reference_profile.name(), "ScalarAggregate");
+    EXPECT_TRUE((*actual)->column(0)->Equals((*reference)->column(0)));
+  }
+  const auto& grouped = cases.front();
+  auto unsupported = prepare(
+      std::format("SELECT SUM({}){}", grouped.expression, std::format(kFrom, grouped.right_keys)));
+  ASSERT_TRUE(unsupported.ok()) << unsupported.status();
+  auto aggregate = std::get<plan::AggregateNode>(*unsupported->root);
+  auto compute = std::get<plan::ComputeNode>(*aggregate.input);
+  auto join = std::get<plan::JoinNode>(*compute.input);
+  join.build = BuildSide::kLeft;
+  compute.input = Node(std::move(join));
+  aggregate.input = Node(std::move(compute));
+  unsupported->root = Node(std::move(aggregate));
+  const auto rejected = BuildPhysicalPlan(*unsupported);
+  ASSERT_FALSE(rejected.ok());
+  EXPECT_TRUE(rejected.status().message().contains("FULL hash join that builds on its left input"));
+}
+
+TEST_F(HashJoinPlanTest, GroupedFullJoinCountsRetriesAfterBuildingItsGroups) {
+  const auto left = KeyTable("l", 2, 6, [](int64_t row) -> std::optional<int64_t> {
+    return row == 0 ? std::nullopt : std::optional(row);
+  });
+  const auto right = KeyTable("r", 3, 5, [](int64_t row) -> std::optional<int64_t> {
+    return row == 0 ? std::nullopt : std::optional(row % 9);
+  });
+  plan::Catalog catalog;
+  ASSERT_TRUE(catalog.Register("a", left).ok());
+  ASSERT_TRUE(catalog.Register("b", right).ok());
+  class FailingAfterBuild final : public arrow::ProxyMemoryPool {
+   public:
+    explicit FailingAfterBuild(const ProfileNode& profile)
+        : arrow::ProxyMemoryPool(arrow::default_memory_pool()), profile_(profile) {}
+
+    arrow::Status Allocate(int64_t bytes, int64_t alignment, std::uint8_t** out) override {
+      const auto children = profile_.children();
+      if (!failed_ && children.size() == 2 &&
+          std::ranges::contains(children[1]->metrics(), "groups", &ProfileMetric::name)) {
+        failed_ = true;
+        return arrow::Status::OutOfMemory("could not allocate probe grouping tables");
+      }
+      return ProxyMemoryPool::Allocate(bytes, alignment, out);
+    }
+
+    [[nodiscard]] bool failed() const { return failed_; }
+
+   private:
+    const ProfileNode& profile_;
+    bool failed_ = false;
+  };
+  for (const std::string_view predicate :
+       {"l.lk IS NOT NULL", "r.rk IS NOT NULL", "l.lk IS NULL OR r.rk IS NULL"}) {
+    const auto parsed = sql::Parse(std::format(
+        "SELECT SUM(CASE WHEN {} THEN 1 ELSE 0 END) "
+        "FROM (SELECT lk FROM a GROUP BY lk) l FULL JOIN (SELECT rk FROM b GROUP BY rk) r "
+        "ON l.lk = r.rk",
+        predicate));
+    ASSERT_TRUE(parsed) << predicate;
+    const auto bound = plan::Bind(*parsed, catalog);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto plan = plan::Optimize(*bound);
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    const auto reference = RunPlan(*plan, ContextOf(nullptr));
+    ASSERT_TRUE(reference.ok()) << reference.status();
+
+    ProfileNode profile;
+    FailingAfterBuild pool(profile);
+    auto ctx = ContextOf(nullptr);
+    ctx.pool = &pool;
+    {
+      const auto result = RunPlan(*plan, ctx, &profile);
+      ASSERT_TRUE(result.ok()) << result.status();
+      ASSERT_TRUE(pool.failed()) << predicate;
+      ASSERT_NE(profile.fallback_plan(), nullptr);
+      EXPECT_EQ(profile.fallback_plan()->name(), "FullJoinCounts");
+      EXPECT_TRUE((*result)->Equals(**reference));
+    }
+    EXPECT_EQ(pool.bytes_allocated(), 0);
+  }
+
+  constexpr std::string_view kJoin =
+      " FROM (SELECT lk FROM a GROUP BY lk) l FULL JOIN (SELECT rk FROM b GROUP BY rk) r";
+  const auto null_equal = sql::Parse(
+      std::format("SELECT SUM(CASE WHEN l.lk IS NULL AND r.rk IS NULL THEN 1 ELSE 0 END){} "
+                  "ON l.lk IS NOT DISTINCT FROM r.rk",
+                  kJoin));
+  ASSERT_TRUE(null_equal);
+  const auto bound = plan::Bind(*null_equal, catalog);
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto optimized = plan::Optimize(*bound);
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+  ProfileNode null_profile;
+  const auto matched = RunPlan(*optimized, ContextOf(nullptr), &null_profile);
+  ASSERT_TRUE(matched.ok()) << matched.status();
+  EXPECT_EQ(null_profile.name(), "ScalarAggregate");
+  EXPECT_EQ((*matched)->column(0)->GetScalar(0).ValueOrDie()->ToString(), "1");
+
+  const auto all_nulls = sql::Parse(
+      std::format("SELECT SUM(CASE WHEN l.lk IS NULL THEN NULL END){} ON l.lk = r.rk", kJoin));
+  ASSERT_TRUE(all_nulls);
+  EXPECT_FALSE(plan::Bind(*all_nulls, catalog).ok());
+
+  for (const std::string_view value :
+       {"CAST(1 AS DECIMAL(2, 2))", "CAST(-1 AS DECIMAL(2, 2))",
+        "CAST(99999999999999999999999999999999999999 AS DECIMAL(38, 1))", "CAST('x' AS BIGINT)",
+        "CAST(1.25 AS DOUBLE)", "CAST(9007199254740993 AS DOUBLE)",
+        "CAST(-9007199254740993 AS DOUBLE)"}) {
+    const auto parsed =
+        sql::Parse(std::format("SELECT SUM(CASE WHEN l.lk IS NOT NULL THEN {} ELSE 0 END){} "
+                               "ON l.lk = r.rk",
+                               value, kJoin));
+    ASSERT_TRUE(parsed);
+    const auto out_of_range = plan::Bind(*parsed, catalog);
+    ASSERT_FALSE(out_of_range.ok());
+    const auto detail = plan::GetSqlError(out_of_range.status());
+    ASSERT_NE(detail, nullptr);
+    EXPECT_EQ(detail->kind(), plan::SqlErrorDetail::Kind::kUnsupported);
+  }
+
+  const auto overflow = sql::Parse(std::format(
+      "SELECT SUM(CASE WHEN l.lk IS NOT NULL THEN CAST(2147483647 + 1 AS BIGINT) ELSE 0 END){} "
+      "ON l.lk = r.rk",
+      kJoin));
+  ASSERT_TRUE(overflow);
+  const auto overflow_bound = plan::Bind(*overflow, catalog);
+  ASSERT_TRUE(overflow_bound.ok()) << overflow_bound.status();
+  const auto overflow_plan = plan::Optimize(*overflow_bound);
+  ASSERT_TRUE(overflow_plan.ok()) << overflow_plan.status();
+  ProfileNode overflow_profile;
+  const auto rejected = RunPlan(*overflow_plan, ContextOf(nullptr), &overflow_profile);
+  EXPECT_FALSE(rejected.ok());
+  EXPECT_TRUE(rejected.status().message().contains("Overflow in addition"));
+  EXPECT_EQ(overflow_profile.name(), "ScalarAggregate");
+}
+
 // How many scans of the profile applied a key filter (ADR 0029's D1), summed: a scan reports it
 // whether or not it also pushed predicates of its own, so this tells the two arms of a filter test
 // apart.
@@ -7462,6 +7656,48 @@ void CheckLimitedGroupedProbe(const plan::LogicalPlan& plan, ExecContext ctx,
   EXPECT_GT(MetricOf(*counted_join, "parallel_probe_batches").value_or(0), 1);
 }
 
+void CheckFullJoinCountsOverGroupedBatches(arrow::internal::ThreadPool* pool,
+                                           const std::shared_ptr<MemoryTable>& probe,
+                                           const std::shared_ptr<MemoryTable>& build) {
+  plan::Catalog catalog;
+  ASSERT_TRUE(catalog.Register("probe", probe).ok());
+  ASSERT_TRUE(catalog.Register("build", build).ok());
+  constexpr std::string_view kSums =
+      "SELECT SUM(CASE WHEN pk IS NULL AND bk IS NULL THEN 1 ELSE 0 END), "
+      "SUM(CASE WHEN pk IS NOT NULL AND bk IS NULL THEN 1 ELSE 0 END), "
+      "SUM(CASE WHEN pk IS NULL AND bk IS NOT NULL THEN 1 ELSE 0 END), "
+      "SUM(CASE WHEN pk IS NOT NULL AND bk IS NOT NULL THEN 1 ELSE 0 END)";
+  // The probe keys are at most 40, so the build-only bucket is nonzero.
+  constexpr std::string_view kFrom =
+      " FROM (SELECT pk, pid FROM probe GROUP BY pid, pk) p FULL JOIN build b ON p.pk = b.bk";
+  const auto run = [&](std::string_view extra, const ExecContext& ctx,
+                       ProfileNode& profile) -> arrow::Result<std::shared_ptr<arrow::Table>> {
+    const auto parsed = sql::Parse(std::format("{}{}{}", kSums, extra, kFrom));
+    if (!parsed) {
+      return arrow::Status::Invalid("failed to parse full join count fixture");
+    }
+    ARROW_ASSIGN_OR_RAISE(const auto bound, plan::Bind(*parsed, catalog));
+    ARROW_ASSIGN_OR_RAISE(const auto optimized, plan::Optimize(bound));
+    return RunPlan(optimized, ctx, &profile);
+  };
+  ProfileNode reference_profile;
+  const auto reference = run(", COUNT(*)", ContextOf(nullptr, 2048), reference_profile);
+  ASSERT_TRUE(reference.ok()) << reference.status();
+  EXPECT_EQ(reference_profile.name(), "ScalarAggregate");
+  std::atomic<bool> used = false;
+  auto ctx = ContextOf(pool, 2048);
+  ctx.ready_probe_used = &used;
+  ProfileNode profile;
+  const auto actual = run("", ctx, profile);
+  ASSERT_TRUE(actual.ok()) << actual.status();
+  EXPECT_EQ(profile.name(), "FullJoinCounts");
+  EXPECT_TRUE(used.load());
+  EXPECT_GT(MetricOf(profile, "parallel_probe_batches").value_or(0), 1);
+  for (int i = 0; i < (*actual)->num_columns(); ++i) {
+    EXPECT_TRUE((*actual)->column(i)->Equals((*reference)->column(i)));
+  }
+}
+
 // A grouped probe supplies finished batches in group order. Exercise lookup, output gathering,
 // repeated marks on the same build row and the unmatched tail, then close a partially consumed
 // join and reuse it. The same executor used for the scan-backed FULL join drives this case.
@@ -7538,6 +7774,7 @@ void CheckFullJoinOverGroupedBatches(arrow::internal::ThreadPool* pool) {
   ASSERT_TRUE(parallel.ok()) << parallel.status().ToString();
   EXPECT_TRUE((*parallel)->Equals(**serial));
   EXPECT_GT(MetricOf(profile, "parallel_probe_batches").value_or(0), 1);
+  ASSERT_NO_FATAL_FAILURE(CheckFullJoinCountsOverGroupedBatches(pool, probe, build));
 }
 
 // A left join returns an entire ready wave to the next left join in probe order.
