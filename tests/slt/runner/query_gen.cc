@@ -9272,22 +9272,21 @@ GeneratedQuery QueryGenerator::Generate(uint64_t index) const {
     return std::move(*window);
   }
   Rng rank_rng(Mix(state ^ 0x77696E646F772D33ULL));
-  if (auto rank = RankingQuery(tables_, allowed, rank_rng, Feature::kWindowRank)) {
-    rank->index = index;
-    rank->target_sample = target;
-    return std::move(*rank);
+  // Keep the existing ranking slots so the additional function does not displace other families.
+  Rng row_number_rng(Mix(state ^ 0x77696E646F772D35ULL));
+  const Feature ranking = allowed.Has(Feature::kWindowRowNumber) && row_number_rng.Percent(25)
+                              ? Feature::kWindowRowNumber
+                              : Feature::kWindowRank;
+  if (auto ranked = RankingQuery(tables_, allowed, rank_rng, ranking)) {
+    ranked->index = index;
+    ranked->target_sample = target;
+    return std::move(*ranked);
   }
   Rng prefix_rng(Mix(state ^ 0x77696E646F772D34ULL));
   if (auto prefix = RowsPrefixQuery(tables_, allowed, prefix_rng)) {
     prefix->index = index;
     prefix->target_sample = target;
     return std::move(*prefix);
-  }
-  Rng row_number_rng(Mix(state ^ 0x77696E646F772D35ULL));
-  if (auto numbered = RankingQuery(tables_, allowed, row_number_rng, Feature::kWindowRowNumber)) {
-    numbered->index = index;
-    numbered->target_sample = target;
-    return std::move(*numbered);
   }
   // Make() proved that the supported set admits a query over these tables; All() is a superset.
   GeneratedQuery q =
