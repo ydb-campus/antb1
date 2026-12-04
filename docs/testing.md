@@ -254,7 +254,10 @@ A self-check that needs no DuckDB covers the correlated shapes above in antb1 fr
 binding written as literals, which holds where DuckDB's decorrelation is wrong. The metamorphic relations
 `correlated_exists_is_its_bindings_as_literals`, `correlated_not_exists_is_its_bindings_as_literals` and
 `correlated_aggregate_is_its_bindings_as_literals` (`tests/metamorphic/relations.cc`) hold it over the six cities of
-the star schema; each item that answers a correlated shape adds its own. ADR 0041's SQ6 adds
+the star schema; each item that answers a correlated shape adds its own. The SQ15 relations check correlated
+unions, both forms of `EXCEPT` and `INTERSECT`, and static aggregates with no matching rows under
+scalar, existence, and membership consumers.
+ADR 0041's SQ6 adds
 `correlated_empty_value_*_is_its_bindings_as_literals` for a count, a `CASE`, a `COALESCE`, a `HAVING`, a moved
 uncorrelated value and the three constant shapes above, which only these cover, with their batch-size invariance; it
 also holds a correlated `COUNT` to its `LEFT JOIN`, `GROUP BY` and `COALESCE` rewrite

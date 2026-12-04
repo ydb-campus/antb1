@@ -1,5 +1,6 @@
 #include "antb1/engine/session.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -23,6 +24,7 @@
 #include "antb1/engine/format.h"
 #include "antb1/exec/memory_budget.h"
 #include "antb1/exec/physical_planner.h"
+#include "antb1/exec/profile.h"
 #include "antb1/plan/binder.h"
 #include "antb1/plan/explain.h"
 #include "antb1/plan/logical_plan.h"
@@ -136,6 +138,141 @@ class SessionTest : public ::testing::Test {
   fs::path dir_;
   std::string path_;
 };
+
+TEST_F(SessionTest, CompositeFilterIsReleasedBeforeTheMemoryRetry) {
+  constexpr int32_t kBuildRows = 30'000;
+  constexpr int32_t kProbeRows = 350'000;
+  const auto write = [](const std::string& path, int32_t rows) -> arrow::Status {
+    arrow::Int32Builder key;
+    arrow::Int32Builder tag;
+    arrow::Int64Builder value;
+    for (int32_t row = 0; row < rows; ++row) {
+      ARROW_RETURN_NOT_OK(key.Append(row % kBuildRows));
+      ARROW_RETURN_NOT_OK(tag.Append((row % kBuildRows) / 3));
+      ARROW_RETURN_NOT_OK(value.Append(row));
+    }
+    ARROW_ASSIGN_OR_RAISE(auto keys, key.Finish());
+    ARROW_ASSIGN_OR_RAISE(auto tags, tag.Finish());
+    ARROW_ASSIGN_OR_RAISE(auto values, value.Finish());
+    const auto table = arrow::Table::Make(
+        arrow::schema({arrow::field("k", arrow::int32()), arrow::field("tag", arrow::int32()),
+                       arrow::field("v", arrow::int64())}),
+        {keys, tags, values});
+    ARROW_ASSIGN_OR_RAISE(auto sink, arrow::io::FileOutputStream::Open(path));
+    ARROW_RETURN_NOT_OK(
+        parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), sink, 122'880));
+    return sink->Close();
+  };
+  const auto probe = (dir_ / "probe.parquet").string();
+  const auto build = (dir_ / "build.parquet").string();
+  ASSERT_TRUE(write(probe, kProbeRows).ok());
+  ASSERT_TRUE(write(build, kBuildRows).ok());
+  constexpr std::string_view kSql =
+      "SELECT p.v, COUNT(*) FROM probe p JOIN build b ON p.k=b.k AND p.tag=b.tag GROUP BY p.v";
+  const auto profile = [&](std::optional<int64_t> limit) -> arrow::Result<QueryProfile> {
+    ARROW_ASSIGN_OR_RAISE(auto session, Session::Make({.threads = 1, .memory_limit = limit}));
+    ARROW_RETURN_NOT_OK(session->RegisterParquet("probe", {probe}));
+    ARROW_RETURN_NOT_OK(session->RegisterParquet("build", {build}));
+    return session->ExplainAnalyze(kSql);
+  };
+  const auto filter_used = [](const auto& self, const exec::ProfileNode& node) -> bool {
+    return std::ranges::any_of(node.metrics(),
+                               [](const auto& metric) {
+                                 return metric.name == "composite_filter_bypassed_batches";
+                               }) ||
+           std::ranges::any_of(node.children(),
+                               [&](const auto* child) { return self(self, *child); });
+  };
+  const auto normal = profile(std::nullopt);
+  ASSERT_TRUE(normal.ok()) << normal.status();
+  EXPECT_TRUE(filter_used(filter_used, *normal->root));
+  // The all-hit build reserves 64 KiB for the filter. Place the budget inside that margin.
+  constexpr int64_t kHalfFilter = 32'768;
+  ASSERT_GT(normal->peak_memory, kHalfFilter);
+  const auto retried = profile(normal->peak_memory - kHalfFilter);
+  ASSERT_TRUE(retried.ok()) << retried.status();
+  EXPECT_EQ(retried->rows, kProbeRows);
+  EXPECT_FALSE(filter_used(filter_used, *retried->root));
+}
+
+TEST_F(SessionTest, MultiPartGroupingRetriesPerPartUnderMemoryPressure) {
+  constexpr int64_t kRowsPerPart = 1024;
+  constexpr int64_t kParts = 133;
+  arrow::Int64Builder keys;
+  arrow::Int64Builder values;
+  for (int64_t row = 0; row < kRowsPerPart * kParts; ++row) {
+    ASSERT_TRUE(row % 7 == 0 ? keys.AppendNull().ok() : keys.Append(row % 5).ok());
+    ASSERT_TRUE(values.Append(row - 2000).ok());
+  }
+  const auto table = arrow::Table::Make(
+      arrow::schema({arrow::field("k", arrow::int64()), arrow::field("v", arrow::int64())}),
+      {keys.Finish().ValueOrDie(), values.Finish().ValueOrDie()});
+  const auto path = (dir_ / "groups.parquet").string();
+  const auto sink = arrow::io::FileOutputStream::Open(path).ValueOrDie();
+  ASSERT_TRUE(
+      parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), sink, kRowsPerPart).ok());
+  ASSERT_TRUE(sink->Close().ok());
+  auto session = Session::Make({.threads = 1}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("events", {path}).ok());
+
+  constexpr std::string_view kSql = "SELECT k, SUM(v) FROM events GROUP BY k";
+  const auto profile = session->ExplainAnalyze(kSql);
+  ASSERT_TRUE(profile.ok()) << profile.status();
+  const auto has_metric = [](const auto& self, const exec::ProfileNode& node, std::string_view name,
+                             int64_t value) -> bool {
+    return std::ranges::any_of(
+               node.metrics(),
+               [&](const auto& metric) { return metric.name == name && metric.value == value; }) ||
+           std::ranges::any_of(node.children(),
+                               [&](const auto* child) { return self(self, *child, name, value); });
+  };
+  ASSERT_NE(profile->root, nullptr);
+  EXPECT_TRUE(has_metric(has_metric, *profile->root, "group_parts_per_task", 32));
+  const auto mixed = session->ExplainAnalyze("SELECT k, SUM(v), COUNT(*) FROM events GROUP BY k");
+  ASSERT_TRUE(mixed.ok()) << mixed.status();
+  ASSERT_NE(mixed->root, nullptr);
+  EXPECT_FALSE(has_metric(has_metric, *mixed->root, "group_parts_per_task", 32));
+  const auto distinct = session->ExplainAnalyze("SELECT v, SUM(k) FROM events GROUP BY v");
+  ASSERT_TRUE(distinct.ok()) << distinct.status();
+  ASSERT_NE(distinct->root, nullptr);
+  EXPECT_TRUE(has_metric(has_metric, *distinct->root, "group_sample_groups", 4096));
+  EXPECT_FALSE(has_metric(has_metric, *distinct->root, "group_parts_per_task", 32));
+  const auto expected = session->Execute(kSql);
+  ASSERT_TRUE(expected.ok()) << expected.status();
+  EXPECT_EQ(expected->table->num_rows(), 6);
+
+  const auto stmt = sql::Parse(kSql);
+  ASSERT_TRUE(stmt.has_value());
+  const auto bound = plan::Bind(*stmt, session->catalog(), {});
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  constexpr int64_t kLimit = int64_t{8} * 1024 * 1024;
+  exec::MemoryBudget budget(kLimit);
+  std::vector<bool> attempts;
+  const auto run = [&](const plan::LogicalPlan& chosen,
+                       std::atomic<bool>* used) -> arrow::Result<std::shared_ptr<arrow::Table>> {
+    EXPECT_EQ(budget.bytes_allocated(), 0);
+    attempts.push_back(used != nullptr);
+    ARROW_ASSIGN_OR_RAISE(auto op, exec::BuildPhysicalPlan(chosen));
+    exec::ExecContext ctx{.pool = &budget, .budget = &budget, .multi_part_grouping_used = used};
+    ARROW_ASSIGN_OR_RAISE(auto result, exec::Drain(*op, ctx));
+    if (used == nullptr) {
+      return result;
+    }
+    EXPECT_TRUE(used->load());
+    // Simulate a later allocation that cannot fit while the result is still held.
+    auto allocation = arrow::AllocateBuffer(kLimit, &budget);
+    EXPECT_TRUE(allocation.status().IsOutOfMemory()) << allocation.status();
+    if (allocation.ok()) {
+      return arrow::Status::Invalid("expected a budget refusal");
+    }
+    return allocation.status();
+  };
+  const auto actual = RunWithMemoryFallback(*bound, {}, run);
+  ASSERT_TRUE(actual.ok()) << actual.status();
+  EXPECT_EQ(attempts, (std::vector<bool>{true, false}));
+  EXPECT_TRUE((*actual)->column(0)->Equals(*expected->table->column(0)));
+  EXPECT_TRUE((*actual)->column(1)->Equals(*expected->table->column(1)));
+}
 
 TEST_F(SessionTest, RankingAndRegroupingReuseTheSameGroupingBuckets) {
   auto session = Session::Make().ValueOrDie();

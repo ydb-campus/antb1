@@ -1,6 +1,7 @@
 #include "antb1/plan/optimizer.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <format>
@@ -462,9 +463,12 @@ TEST(OptimizerTest, ReassociationKeepsRootOutputOrder) {
 
 TEST(OptimizerTest, LeavesIneligibleInnerJoinsAboveLeftJoin) {
   for (const std::string_view sql : {
-           // The inner join must see the NULL-supplying side's columns.
+           // Reassociation on the preserved input cannot supply a key from the padded input.
            "SELECT a.i32, b.i32 FROM t AS a LEFT JOIN t AS b ON a.i16 = b.i16, ok AS d "
            "WHERE b.i16 = d.i16",
+           // The inner join needs columns from both sides of the left join.
+           "SELECT a.i32, b.i32 FROM t AS a LEFT JOIN t AS b ON a.i16 = b.i16, ok AS d "
+           "WHERE a.i16 = d.i16 AND b.i16 = d.i16",
            // The outer join also evaluates a residual.
            "SELECT a.i32, b.i32 FROM t AS a LEFT JOIN t AS b ON a.i16 = b.i16 AND a.i32 > b.i32, "
            "ok AS d WHERE a.i16 = d.i16",
@@ -2383,6 +2387,100 @@ TEST(OptimizerTest, KeepsSharedDomainsAboveUncheckedProducerFiltersAndTheirJoins
   }
 }
 
+TEST(OptimizerTest, ReordersLeftJoinWhenInnerJoinRejectsPaddedRows) {
+  const auto with_fallback = [](const LogicalPlan& plan) {
+    LogicalPlan fallback;
+    const auto optimized = Optimize(plan, {}, &fallback);
+    EXPECT_TRUE(optimized.ok()) << optimized.status();
+    return optimized.ok() ? *optimized : LogicalPlan{};
+  };
+  const auto table = [](int64_t rows, int64_t max_key) {
+    auto result = std::make_shared<testing::FakeTable>(
+        arrow::schema({arrow::field("k", arrow::int32()), arrow::field("tag", arrow::int32())}),
+        rows);
+    result->WithStats(0, 1, {.min = 1, .max = max_key, .rows = rows});
+    return result;
+  };
+  Catalog catalog;
+  ASSERT_TRUE(catalog.Register("records", table(100'000, 100)).ok());
+  ASSERT_TRUE(catalog.Register("details", table(10'000, 100)).ok());
+  ASSERT_TRUE(catalog.Register("tags", table(2, 2)).ok());
+  ASSERT_TRUE(catalog.Register("dense_tags", table(100, 100)).ok());
+  ASSERT_TRUE(catalog
+                  .Register("unstatted", std::make_shared<testing::FakeTable>(
+                                             table(10'000, 100)->schema(), 10'000))
+                  .ok());
+  for (const bool null_equal : {false, true}) {
+    const auto bound =
+        BindSql(std::format("SELECT a.k,b.tag,c.k FROM records a LEFT JOIN details b ON a.k=b.k "
+                            "JOIN tags c ON b.tag {} c.tag",
+                            null_equal ? "IS NOT DISTINCT FROM" : "="),
+                catalog);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    LogicalPlan fallback;
+    const auto optimized = Optimize(*bound, {}, &fallback);
+    ASSERT_TRUE(optimized.ok()) << optimized.status();
+    const auto* join = Find<JoinNode>(optimized->root);
+    ASSERT_NE(join, nullptr);
+    const auto* build_join = std::get_if<JoinNode>(join->right.get());
+    if (null_equal) {
+      EXPECT_TRUE(Explain(*optimized).contains("Join LEFT"));
+    } else {
+      ASSERT_NE(build_join, nullptr) << Explain(*optimized);
+      EXPECT_EQ(build_join->kind, JoinKind::kInner);
+      EXPECT_EQ(build_join->build, BuildSide::kRight);
+      EXPECT_EQ(build_join->estimate, 200);
+      EXPECT_EQ(join->build, BuildSide::kRight);
+      EXPECT_EQ(join->build_row_limit, 5'000);
+      EXPECT_FALSE(Explain(*optimized).contains("Join LEFT"));
+      ASSERT_NE(fallback.root, nullptr);
+      EXPECT_TRUE(Explain(fallback).contains("Join LEFT"));
+    }
+    EXPECT_EQ(PositionMismatch(*optimized), std::nullopt);
+  }
+  for (const auto& [suffix, rewritten] : std::to_array<std::pair<std::string_view, bool>>({
+           {"details b ON a.k=b.k JOIN dense_tags c ON b.tag=c.tag WHERE c.tag=1", true},
+           {"details b ON a.k=b.k JOIN dense_tags c ON b.tag=c.tag WHERE c.tag>=1", false},
+           {"details b ON a.k=b.k JOIN tags c ON b.tag=c.tag AND b.k=c.k", false},
+           {"unstatted b ON a.k=b.k JOIN tags c ON b.tag=c.tag", false},
+       })) {
+    SCOPED_TRACE(suffix);
+    const auto bound =
+        BindSql(std::format("SELECT a.k,b.tag,c.k FROM records a LEFT JOIN {}", suffix), catalog);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto plan = with_fallback(*bound);
+    EXPECT_EQ(Explain(plan).contains("Join LEFT"), !rewritten);
+    EXPECT_EQ(PositionMismatch(plan), std::nullopt);
+  }
+
+  const auto bound = BindSql(
+      "SELECT a.k,b.tag,c.k FROM records a LEFT JOIN details b ON a.k=b.k "
+      "JOIN tags c ON b.tag=c.tag",
+      catalog);
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto* original = testing::FirstJoin(*bound);
+  ASSERT_NE(original, nullptr);
+  JoinNode reversed = *original;
+  std::swap(reversed.left, reversed.right);
+  std::swap(reversed.keys.front().left, reversed.keys.front().right);
+  const auto reversed_join = Node(std::move(reversed));
+  const auto bare = with_fallback(PlanOver(reversed_join));
+  EXPECT_EQ(OutputIds(*bare.root), OutputIds(*reversed_join));
+  EXPECT_TRUE(Explain(bare).contains("Join LEFT"));
+
+  ASSERT_TRUE(std::holds_alternative<ProjectNode>(*bound->root));
+  const auto wrapped =
+      with_fallback({.root = WithInputs(*bound->root, {reversed_join}), .output = bound->output});
+  const auto* top = testing::FirstJoin(wrapped);
+  ASSERT_NE(top, nullptr);
+  const auto* nested = std::get_if<JoinNode>(top->right.get());
+  ASSERT_NE(nested, nullptr) << Explain(wrapped);
+  EXPECT_EQ(nested->build, BuildSide::kLeft);
+  EXPECT_EQ(nested->estimate, 200);
+  EXPECT_EQ(OutputIds(*wrapped.root), OutputIds(*bound->root));
+  EXPECT_EQ(PositionMismatch(wrapped), std::nullopt);
+}
+
 TEST(OptimizerTest, ReconsidersFilteredGroupsForAParallelJoinProbe) {
   constexpr int64_t kLabels = 4096;
   constexpr int64_t kPart = kLabels / 2;
@@ -3706,6 +3804,149 @@ TEST(OptimizerTest, ComputedScalarProjectionUsesExactNarrowingBounds) {
         "SELECT (SELECT MAX(i.v) FROM (SELECT i32 AS k, CAST(i64 AS SMALLINT) AS v FROM bounds) i "
         "WHERE i.k = t.i32 % 13) FROM t LIMIT 1",
         fits);
+  }
+}
+
+TEST(OptimizerTest, RemainderBoundsProveCheckedArithmeticOnlyWhenItFits) {
+  struct Example {
+    int64_t min;
+    int64_t max;
+    std::optional<int64_t> divisor;
+    ArithOp op;
+    int64_t constant;
+    bool safe;
+  };
+  const auto small = LogicalType::kSmallInt;
+  const auto literal = [](int64_t value, LogicalType type) {
+    return std::make_shared<const Expr>(
+        Expr{.node = ConstantExpr{.value = {.type = type, .value = Int128{value}}}, .type = type});
+  };
+  const auto col = FieldOf(1, 0);
+  for (const auto& [min, max, divisor, op, constant, safe] : {
+           Example{.min = -100,
+                   .max = -80,
+                   .divisor = 32767,
+                   .op = ArithOp::kAdd,
+                   .constant = 32767,
+                   .safe = true},
+           Example{.min = -100,
+                   .max = 100,
+                   .divisor = 32767,
+                   .op = ArithOp::kAdd,
+                   .constant = 32700,
+                   .safe = false},
+           Example{.min = -100,
+                   .max = -80,
+                   .divisor = 32767,
+                   .op = ArithOp::kSubtract,
+                   .constant = 32700,
+                   .safe = false},
+           Example{.min = 1,
+                   .max = 100,
+                   .divisor = 32767,
+                   .op = ArithOp::kSubtract,
+                   .constant = -32600,
+                   .safe = true},
+           Example{.min = -32768,
+                   .max = 32767,
+                   .divisor = 1,
+                   .op = ArithOp::kAdd,
+                   .constant = 32767,
+                   .safe = true},
+           Example{.min = -3,
+                   .max = 3,
+                   .divisor = 5,
+                   .op = ArithOp::kMultiply,
+                   .constant = 100,
+                   .safe = true},
+           Example{.min = -32768,
+                   .max = 32767,
+                   .divisor = 32767,
+                   .op = ArithOp::kMultiply,
+                   .constant = 32767,
+                   .safe = false},
+           Example{.min = -3,
+                   .max = 3,
+                   .divisor = 0,
+                   .op = ArithOp::kAdd,
+                   .constant = 1,
+                   .safe = false},
+           Example{.min = -3,
+                   .max = 3,
+                   .divisor = -5,
+                   .op = ArithOp::kAdd,
+                   .constant = 1,
+                   .safe = false},
+           Example{.min = -3,
+                   .max = 3,
+                   .divisor = 32768,
+                   .op = ArithOp::kAdd,
+                   .constant = 1,
+                   .safe = false},
+           Example{.min = -3,
+                   .max = 3,
+                   .divisor = std::nullopt,
+                   .op = ArithOp::kAdd,
+                   .constant = 1,
+                   .safe = false},
+       }) {
+    auto table = std::make_shared<testing::FakeTable>(testing::AllTypesSchema(), 2);
+    table->WithStats(0, /*field=*/0, {.min = min, .max = max, .rows = 2});
+    const auto input = Node(ScanNode{.table = std::move(table), .fields = {0}, .ids = {col.id}});
+    const auto right =
+        divisor ? literal(*divisor, *divisor > 32767 ? LogicalType::kInteger : small) : Ref(col);
+    const auto remainder = std::make_shared<const Expr>(
+        Expr{.node = ArithExpr{.op = ArithOp::kModulo, .left = Ref(col), .right = right},
+             .type = small});
+    const Expr key{
+        .node = ArithExpr{.op = op, .left = remainder, .right = literal(constant, small)},
+        .type = small};
+    EXPECT_EQ(CanPrecomputeScalarKey(key, input), safe)
+        << min << ", " << max << ", divisor " << divisor.value_or(-999) << ", " << ToString(op)
+        << " " << constant;
+  }
+  CheckScalarRewrite(MakeCatalog(),
+                     "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 = t.i32 % 5 + 1) FROM t", true);
+}
+
+TEST(OptimizerTest, BoundedRemainderCastRequiresASafeIntegerRemainder) {
+  const auto col = FieldOf(1, 2);
+  const auto input =
+      Node(ScanNode{.table = std::make_shared<testing::FakeTable>(testing::AllTypesSchema(), 2),
+                    .fields = {2},
+                    .ids = {col.id}});
+  const auto literal = [](int64_t value) {
+    return std::make_shared<const Expr>(
+        Expr{.node = ConstantExpr{.value = {.type = LogicalType::kBigInt, .value = Int128{value}}},
+             .type = LogicalType::kBigInt});
+  };
+  const auto arith = [](ArithOp op, ExprPtr left, ExprPtr right) {
+    return std::make_shared<const Expr>(
+        Expr{.node = ArithExpr{.op = op, .left = std::move(left), .right = std::move(right)},
+             .type = LogicalType::kBigInt});
+  };
+  const auto cast = [](ExprPtr operand, LogicalType type = LogicalType::kSmallInt) {
+    return Expr{.node = CastExpr{.operand = std::move(operand)}, .type = type};
+  };
+  const auto bounded = arith(ArithOp::kModulo, Ref(col), literal(32768));
+  EXPECT_TRUE(CanEvaluateBoundedRemainderCast(cast(bounded), input));
+  EXPECT_FALSE(CanEvaluateBoundedRemainderCast(*bounded, input));
+  EXPECT_FALSE(CanEvaluateBoundedRemainderCast(cast(bounded, LogicalType::kDouble), input));
+  const auto floating = std::make_shared<const Expr>(cast(Ref(col), LogicalType::kDouble));
+  EXPECT_FALSE(CanEvaluateBoundedRemainderCast(cast(floating), input));
+  EXPECT_FALSE(CanEvaluateBoundedRemainderCast(cast(Ref(col)), input));
+  const auto checked_add = arith(ArithOp::kAdd, Ref(col), literal(1));
+  EXPECT_FALSE(CanEvaluateBoundedRemainderCast(cast(checked_add), input));
+  EXPECT_FALSE(CanEvaluateBoundedRemainderCast(
+      cast(arith(ArithOp::kModulo, checked_add, literal(5))), input));
+  EXPECT_FALSE(
+      CanEvaluateBoundedRemainderCast(cast(arith(ArithOp::kModulo, Ref(col), Ref(col))), input));
+  for (const auto& [dividend, fits] :
+       {std::pair{-32769, false}, {-32768, true}, {32767, true}, {32768, false}}) {
+    EXPECT_EQ(CanEvaluateBoundedRemainderCast(
+                  cast(arith(ArithOp::kModulo, literal(dividend), literal(32770))), input),
+              fits)
+        << dividend;
   }
 }
 

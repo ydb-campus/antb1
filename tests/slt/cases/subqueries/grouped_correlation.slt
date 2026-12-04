@@ -1,0 +1,814 @@
+# SQ13: scalar subqueries above an enclosing GROUP BY read its output keys, including rollup NULLs.
+
+query III rowsort
+SELECT r.rd_city, GROUPING(r.rd_city),
+       (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = r.rd_city) AS n
+FROM riders r GROUP BY ROLLUP(r.rd_city)
+----
+SMALLINT	BIGINT	BIGINT
+1	0	23
+2	0	22
+3	0	22
+NULL	0	0
+NULL	1	0
+
+query III rowsort
+SELECT r.rd_city, GROUPING(r.rd_city),
+       (SELECT COUNT(*) FROM drivers d WHERE d.dv_city IS NOT DISTINCT FROM r.rd_city) AS n
+FROM riders r GROUP BY GROUPING SETS ((r.rd_city), ())
+----
+SMALLINT	BIGINT	BIGINT
+1	0	23
+2	0	22
+3	0	22
+NULL	0	8
+NULL	1	8
+
+query II nosort
+SELECT r.rd_city, (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = r.rd_city) + COUNT(*) AS n
+FROM riders r GROUP BY r.rd_city HAVING n > 10 ORDER BY 1
+----
+SMALLINT	BIGINT
+1	100
+2	99
+3	100
+
+query II nosort
+SELECT r.rd_city, (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = r.rd_city) AS n
+FROM riders r GROUP BY r.rd_city
+HAVING COUNT(*) > (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = r.rd_city)
+ORDER BY n, 1
+----
+SMALLINT	BIGINT
+NULL	0
+2	22
+3	22
+1	23
+
+statement error must appear in the GROUP BY clause
+SELECT (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = r.rd_city)
+FROM riders r GROUP BY r.rd_row
+
+# Exact input bounds still prove computed keys safe above grouping, including rollup NULLs.
+query II nosort
+SELECT r.rd_city, (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = r.rd_city + 1) AS n
+FROM riders r GROUP BY r.rd_city ORDER BY 1
+----
+SMALLINT	BIGINT
+1	22
+2	22
+3	22
+NULL	0
+
+query III rowsort
+SELECT r.rd_city, GROUPING(r.rd_city),
+       (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = r.rd_city + 1) AS n
+FROM riders r GROUP BY ROLLUP(r.rd_city)
+----
+SMALLINT	BIGINT	BIGINT
+1	0	22
+2	0	22
+3	0	22
+NULL	0	0
+NULL	1	0
+
+# Multiple groups can share a binding. Only the second key rolls up in each subtotal.
+query III rowsort
+SELECT r.rd_row, r.rd_city, (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = r.rd_city) AS n
+FROM riders r WHERE r.rd_row < 8 GROUP BY ROLLUP(r.rd_row, r.rd_city)
+----
+INTEGER	SMALLINT	BIGINT
+0	1	23
+0	NULL	0
+1	2	22
+1	NULL	0
+2	3	22
+2	NULL	0
+3	1	23
+3	NULL	0
+4	2	22
+4	NULL	0
+5	3	22
+5	NULL	0
+6	1	23
+6	NULL	0
+7	2	22
+7	NULL	0
+NULL	NULL	0
+
+query II nosort
+SELECT DISTINCT r.rd_city, (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = r.rd_city) AS n
+FROM riders r WHERE r.rd_row < 8 GROUP BY r.rd_city, r.rd_row ORDER BY 1, 2
+----
+SMALLINT	BIGINT
+1	23
+2	22
+3	22
+
+query III nosort
+SELECT r.rd_city, COUNT(*), RANK() OVER (ORDER BY r.rd_city) AS p
+FROM riders r GROUP BY r.rd_city
+HAVING (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = r.rd_city) > 0 ORDER BY 1
+----
+SMALLINT	BIGINT	BIGINT
+1	77	1
+2	77	2
+3	78	3
+
+query II nosort
+SELECT r.rd_city, COUNT(*) FROM riders r GROUP BY r.rd_city
+HAVING (SELECT COUNT(*) FROM drivers d WHERE d.dv_city IS NOT DISTINCT FROM r.rd_city) = 8
+ORDER BY 1
+----
+SMALLINT	BIGINT
+NULL	8
+
+# The scalar result's cast runs only for the groups left by the enclosing HAVING.
+query II nosort
+SELECT c.ct_id, (SELECT CAST(MAX(r.rd_row) + 32765 AS SMALLINT) FROM riders r
+                 WHERE r.rd_city = c.ct_id) AS n
+FROM cities c GROUP BY c.ct_id HAVING c.ct_id > 3 ORDER BY 1
+----
+SMALLINT	SMALLINT
+4	NULL
+5	NULL
+6	NULL
+
+statement error (out of range|out of bounds)
+SELECT c.ct_id, (SELECT CAST(MAX(r.rd_row) + 32765 AS SMALLINT) FROM riders r
+                 WHERE r.rd_city = c.ct_id) AS n
+FROM cities c GROUP BY c.ct_id ORDER BY 1
+
+# A nested EXISTS can substitute its middle equality inside a grouped scalar.
+query II nosort
+SELECT c.ct_id, (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = c.ct_id
+  AND EXISTS (SELECT * FROM riders r WHERE r.rd_city = d.dv_city
+    AND EXISTS (SELECT * FROM zones z WHERE z.zn_city = d.dv_city))) AS n
+FROM cities c GROUP BY c.ct_id ORDER BY 1
+----
+SMALLINT	BIGINT
+1	23
+2	22
+3	22
+4	0
+5	0
+6	0
+
+# Rewrite each grouped stage before binding the scalar over its completed groups.
+query II nosort
+SELECT c.ct_id, (SELECT COUNT(*) FROM riders r WHERE r.rd_city = c.ct_id
+  GROUP BY r.rd_city HAVING (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = r.rd_city) > 0) AS n
+FROM cities c GROUP BY c.ct_id ORDER BY 1
+----
+SMALLINT	BIGINT
+1	77
+2	77
+3	78
+4	NULL
+5	NULL
+6	NULL
+
+query II nosort
+SELECT c.ct_id, (SELECT COUNT(*) FROM riders r WHERE r.rd_city = c.ct_id GROUP BY r.rd_city
+  HAVING (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = r.rd_city GROUP BY d.dv_city
+    HAVING (SELECT COUNT(*) FROM zones z WHERE z.zn_city = d.dv_city) > 0) > 0) AS n
+FROM cities c GROUP BY c.ct_id ORDER BY 1
+----
+SMALLINT	BIGINT
+1	77
+2	77
+3	78
+4	NULL
+5	NULL
+6	NULL
+
+# Rollup supplies a NULL binding. NULL-equal joins preserve it at both nested levels.
+query II nosort
+SELECT z.zn_city, (SELECT COUNT(*) FROM riders r WHERE r.rd_city IS NOT DISTINCT FROM z.zn_city
+  GROUP BY r.rd_city HAVING (SELECT COUNT(*) FROM drivers d WHERE d.dv_city IS NOT DISTINCT FROM r.rd_city) > 0)
+FROM zones z GROUP BY ROLLUP(z.zn_city) ORDER BY GROUPING(z.zn_city), z.zn_city
+----
+SMALLINT	BIGINT
+1	77
+2	77
+3	78
+4	NULL
+5	NULL
+9	NULL
+NULL	8
+NULL	8
+
+# A missing nested group still has the static COUNT's zero, while a missing middle group
+# gives NULL for the grouped scalar.
+query II nosort
+SELECT c.ct_id, (SELECT COUNT(*) FROM riders r WHERE r.rd_city = c.ct_id
+  GROUP BY r.rd_city HAVING (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = r.rd_city AND d.dv_row < 0) = 0)
+FROM cities c GROUP BY c.ct_id ORDER BY 1
+----
+SMALLINT	BIGINT
+1	77
+2	77
+3	78
+4	NULL
+5	NULL
+6	NULL
+
+# More than one surviving middle group still violates the outer scalar's cardinality.
+statement error More than one row returned by a subquery used as an expression
+SELECT (SELECT COUNT(*) FROM riders r WHERE r.rd_city = c.ct_id GROUP BY r.rd_city, r.rd_row
+  HAVING (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = r.rd_city) > 0)
+FROM cities c WHERE c.ct_id = 1 GROUP BY c.ct_id
+
+# The middle grouping gets an extra binding key while the selected scalar reads its written key.
+query II nosort
+SELECT z.zn_row, (SELECT (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = r.rd_city)
+  FROM riders r WHERE r.rd_row = z.zn_row GROUP BY r.rd_city)
+FROM zones z WHERE z.zn_row < 4 GROUP BY z.zn_row ORDER BY 1
+----
+INTEGER	BIGINT
+0	23
+1	22
+2	22
+3	23
+
+# A nested scalar can also bind to the result of a middle aggregate.
+query II nosort
+SELECT c.ct_id, (SELECT (SELECT COUNT(*) FROM drivers d WHERE d.dv_row = MAX(r.rd_row))
+  FROM riders r WHERE r.rd_city = c.ct_id GROUP BY r.rd_city)
+FROM cities c GROUP BY c.ct_id ORDER BY 1
+----
+SMALLINT	BIGINT
+1	0
+2	0
+3	0
+4	NULL
+5	NULL
+6	NULL
+
+# Grouping sets carry the binding key without changing the columns read by the child.
+query II nosort
+SELECT z.zn_row, (SELECT (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = r.rd_city)
+  FROM riders r WHERE r.rd_row = z.zn_row GROUP BY GROUPING SETS ((r.rd_city)))
+FROM zones z WHERE z.zn_row < 4 GROUP BY z.zn_row ORDER BY 1
+----
+INTEGER	BIGINT
+0	23
+1	22
+2	22
+3	23
+
+# Unlike IS NOT DISTINCT FROM, equality does not match the two kinds of rollup NULL.
+query III rowsort
+SELECT z.zn_city, GROUPING(z.zn_city),
+  (SELECT COUNT(*) FROM riders r WHERE r.rd_city = z.zn_city GROUP BY r.rd_city
+   HAVING (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = r.rd_city) > 0)
+FROM zones z GROUP BY ROLLUP(z.zn_city)
+----
+SMALLINT	BIGINT	BIGINT
+1	0	77
+2	0	77
+3	0	78
+4	0	NULL
+5	0	NULL
+9	0	NULL
+NULL	0	NULL
+NULL	1	NULL
+
+# A keyed nested build is skipped over empty groups. ROLLUP keeps its grand total.
+query I rowsort
+SELECT (SELECT COUNT(*) FROM fleet r WHERE r.fl_row = e.RegionID GROUP BY r.fl_row
+  HAVING (SELECT COUNT(*) FROM fleet z WHERE z.fl_row = r.fl_row) > 0)
+FROM empty e GROUP BY e.RegionID
+----
+BIGINT
+
+query I nosort
+SELECT (SELECT COUNT(*) FROM fleet r WHERE r.fl_row = e.RegionID GROUP BY r.fl_row
+  HAVING (SELECT COUNT(*) FROM fleet z WHERE z.fl_row = r.fl_row) > 0)
+FROM empty e GROUP BY ROLLUP(e.RegionID)
+----
+BIGINT
+NULL
+
+# COUNT on the empty probe supplies a real binding of zero.
+query I nosort
+SELECT (SELECT COUNT(*) FROM edge r WHERE r.i64 = COUNT(e.RegionID) GROUP BY r.i64
+  HAVING (SELECT COUNT(*) FROM edge z WHERE z.i64 = r.i64) > 0)
+FROM empty e
+----
+BIGINT
+1
+
+# An ordinary equality through the middle grouping key can supply the distant key.
+query II nosort
+SELECT c.ct_id, (SELECT COUNT(*) FROM riders r WHERE r.rd_city = c.ct_id GROUP BY r.rd_city
+  HAVING (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = r.rd_city AND d.dv_city = c.ct_id) > 0)
+FROM cities c GROUP BY c.ct_id ORDER BY 1
+----
+SMALLINT	BIGINT
+1	77
+2	77
+3	78
+4	NULL
+5	NULL
+6	NULL
+
+# Equivalent columns are considered together when choosing a grouped representative.
+query II nosort
+SELECT c.ct_row,
+  (SELECT COUNT(*) FROM zones z WHERE z.zn_id = c.ct_row AND z.zn_row = c.ct_row
+   GROUP BY z.zn_row
+   HAVING (SELECT COUNT(*) FROM drivers d WHERE d.dv_row = z.zn_row AND d.dv_row = c.ct_row) > 0)
+FROM cities c ORDER BY 1
+----
+INTEGER	BIGINT
+0	NULL
+1	NULL
+2	NULL
+3	NULL
+4	NULL
+5	NULL
+
+# An empty outer domain keeps the keyless nested aggregate out of the result.
+query I rowsort
+SELECT (SELECT COUNT(*) FROM fleet r WHERE r.fl_row = e.RegionID GROUP BY r.fl_row
+  HAVING (SELECT COUNT(*) FROM fleet z WHERE z.fl_row < r.fl_row) > 0)
+FROM empty e GROUP BY e.RegionID
+----
+BIGINT
+
+# Cardinality is checked only for groups belonging to the city binding.
+query II nosort
+SELECT c.ct_id, (SELECT COUNT(*) FROM riders r WHERE r.rd_city = c.ct_id
+  GROUP BY r.rd_city HAVING (SELECT d.dv_row FROM drivers d WHERE d.dv_city = r.rd_city) > 0)
+FROM cities c WHERE c.ct_id = 6 GROUP BY c.ct_id ORDER BY 1
+----
+SMALLINT	BIGINT
+6	NULL
+
+statement error More than one row returned by a subquery used as an expression
+SELECT c.ct_id, (SELECT COUNT(*) FROM riders r WHERE r.rd_city = c.ct_id
+  GROUP BY r.rd_city HAVING (SELECT d.dv_row FROM drivers d WHERE d.dv_city = r.rd_city) > 0)
+FROM cities c WHERE c.ct_id = 1 GROUP BY c.ct_id
+
+# Restrict the rider groups to the city binding before the keyless comparison.
+query II nosort
+SELECT c.ct_id, (SELECT COUNT(*) FROM riders r WHERE r.rd_city = c.ct_id
+  GROUP BY r.rd_city HAVING (SELECT COUNT(*) FROM drivers d WHERE d.dv_city < r.rd_city) = 0)
+FROM cities c WHERE c.ct_id = 1 GROUP BY c.ct_id ORDER BY 1
+----
+SMALLINT	BIGINT
+1	77
+
+# A previous select alias can name the grouped value in DuckDB.
+query II nosort
+SELECT r.rd_city AS city, (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = city) AS n
+FROM riders r GROUP BY r.rd_city ORDER BY 1
+----
+SMALLINT	BIGINT
+1	23
+2	22
+3	22
+NULL	0
+
+query I nosort
+SELECT r.rd_city AS city FROM riders r GROUP BY r.rd_city
+ORDER BY (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = city), 1
+----
+SMALLINT
+NULL
+2
+3
+1
+
+query I nosort
+SELECT r.rd_city AS city FROM riders r GROUP BY city
+HAVING (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = city) > 0 ORDER BY 1
+----
+SMALLINT
+1
+2
+3
+
+# A previous alias can collide with a FROM column. Do not select one by accident.
+statement error must appear in the GROUP BY clause
+SELECT r.rd_city AS rd_row,
+       (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = rd_row) AS n
+FROM riders r GROUP BY r.rd_city, r.rd_row
+
+statement error must appear in the GROUP BY clause
+SELECT (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = rd_row) AS n,
+       r.rd_city AS rd_row
+FROM riders r GROUP BY r.rd_city, r.rd_row
+
+statement error [Hh][Aa][Vv][Ii][Nn][Gg] clause cannot reference alias
+SELECT r.rd_city AS rd_row, COUNT(*)
+FROM riders r GROUP BY r.rd_city, r.rd_row
+HAVING (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = rd_row) > 0
+
+# A grouped expression can be named directly and rolled-up keys supply NULL.
+query II nosort
+SELECT r.rd_city + 1 AS city, (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = city)
+FROM riders r GROUP BY r.rd_city + 1 ORDER BY 1
+----
+SMALLINT	BIGINT
+2	22
+3	22
+4	22
+NULL	0
+
+query II nosort
+SELECT r.rd_city AS city, (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = city)
+FROM riders r GROUP BY ROLLUP(r.rd_city) ORDER BY GROUPING(r.rd_city), city
+----
+SMALLINT	BIGINT
+1	23
+2	22
+3	22
+NULL	0
+NULL	0
+
+# A correlated mark uses the same grouping output as a scalar subquery.
+query II nosort
+SELECT r.rd_city AS city, CASE WHEN EXISTS (SELECT 1 FROM drivers d WHERE d.dv_city = city) THEN 1 ELSE 0 END
+FROM riders r GROUP BY r.rd_city ORDER BY 1
+----
+SMALLINT	INTEGER
+1	1
+2	1
+3	1
+NULL	0
+
+# A local FROM column wins over the enclosing alias.
+query II nosort
+SELECT r.rd_city AS dv_city, (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = dv_city)
+FROM riders r GROUP BY r.rd_city ORDER BY 1
+----
+SMALLINT	BIGINT
+1	89
+2	89
+3	89
+NULL	89
+
+# An explicitly qualified FROM column still binds even when an alias has the same spelling.
+query II nosort
+SELECT r.rd_city AS rd_row, (SELECT COUNT(*) FROM drivers d WHERE d.dv_row = r.rd_row)
+FROM riders r GROUP BY r.rd_city, r.rd_row ORDER BY r.rd_row LIMIT 3
+----
+SMALLINT	BIGINT
+1	1
+2	1
+3	1
+
+statement error cannot be referenced before it is defined
+SELECT (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = city), r.rd_city AS city
+FROM riders r GROUP BY r.rd_city
+
+statement error [Hh][Aa][Vv][Ii][Nn][Gg] clause cannot reference alias
+SELECT r.rd_city AS city FROM riders r GROUP BY r.rd_city
+HAVING (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = city) > 0
+
+# An inner JOIN ON cannot see the subquery's own SELECT aliases.
+query II nosort
+SELECT o.id AS k, CASE WHEN EXISTS (SELECT i.ct_row AS k FROM cities i JOIN zones j ON j.zn_city = k) THEN 1 ELSE 0 END
+FROM edge o GROUP BY o.id ORDER BY 1
+----
+INTEGER	INTEGER
+0	0
+1	1
+2	1
+3	1
+4	1
+5	1
+6	0
+7	0
+8	0
+9	1
+10	0
+11	0
+
+# Dropped EXISTS items and factored OR branches still have to bind in each clause.
+statement error [Hh][Aa][Vv][Ii][Nn][Gg] clause cannot reference alias
+SELECT o.id AS k, CASE WHEN EXISTS (SELECT k FROM cities i) THEN 1 ELSE 0 END
+FROM edge o GROUP BY o.id HAVING EXISTS (SELECT k FROM cities i) ORDER BY 1
+
+statement error [Hh][Aa][Vv][Ii][Nn][Gg] clause cannot reference alias
+SELECT o.id AS k, (SELECT COUNT(*) FROM cities i WHERE i.ct_id = 1 OR (i.ct_id = 1 AND k = 3))
+FROM edge o GROUP BY o.id
+HAVING (SELECT COUNT(*) FROM cities i WHERE i.ct_id = 1 OR (i.ct_id = 1 AND k = 3)) > 0
+
+statement error [Hh][Aa][Vv][Ii][Nn][Gg] clause cannot reference alias
+SELECT o.id AS k, CASE WHEN o.id IN (SELECT i.ct_row FROM cities i WHERE i.ct_id = 1 OR (i.ct_id = 1 AND k = 3)) THEN 1 ELSE 0 END
+FROM edge o GROUP BY o.id
+HAVING COUNT(*) = 0 OR o.id IN (SELECT i.ct_row FROM cities i WHERE i.ct_id = 1 OR (i.ct_id = 1 AND k = 3))
+
+# A HUGEINT binding can exceed the range of the BIGINT inner column.
+query II nosort
+SELECT SUM(o.i64), (SELECT COUNT(*) FROM edge i WHERE i.i64 < SUM(o.i64))
+FROM (SELECT i64 FROM edge WHERE i64 = 9223372036854775807
+      UNION ALL SELECT i64 FROM edge WHERE i64 = 9223372036854775807) o
+----
+HUGEINT	BIGINT
+18446744073709551614	10
+
+# Adjacent HUGEINT bindings round to the same DOUBLE quotient. Keep the
+# integer binding through the join back and compare at the original precision.
+query III nosort
+SELECT o.k, SUM(o.i64), (SELECT COUNT(*) FROM edge i WHERE i.i64 < SUM(o.i64) / 2)
+FROM (SELECT 1 AS k, i64 FROM edge WHERE i64 = 9223372036854775807
+      UNION ALL SELECT 1, i64 FROM edge WHERE i64 = 9223372036854775807
+      UNION ALL SELECT 2, i64 FROM edge WHERE i64 = 9223372036854775807
+      UNION ALL SELECT 2, CAST(9223372036854775806 AS BIGINT) FROM edge WHERE i64 = 9223372036854775807) o
+GROUP BY o.k ORDER BY o.k
+----
+INTEGER	HUGEINT	BIGINT
+1	18446744073709551614	9
+2	18446744073709551613	9
+
+# A positive divisor also accepts a negative outer binding.
+query II nosort
+SELECT SUM(o.i64), (SELECT COUNT(*) FROM edge i WHERE i.i64 < SUM(o.i64) / 2)
+FROM edge o WHERE o.i64 = -9223372036854775808
+----
+HUGEINT	BIGINT
+-9223372036854775808	1
+
+# Both outer aggregate values are part of the domain. Do not drop a match
+# from one side of the OR when the other comparison evaluates to NULL.
+query III rowsort
+SELECT r.rd_city, GROUPING(r.rd_city), (SELECT COUNT(*) FROM drivers d
+  WHERE d.dv_row < COUNT(r.rd_row) OR d.dv_row IS NOT DISTINCT FROM SUM(r.rd_city))
+FROM riders r GROUP BY ROLLUP(r.rd_city)
+----
+SMALLINT	BIGINT	BIGINT
+1	0	78
+2	0	77
+3	0	78
+NULL	0	8
+NULL	1	97
+
+query II rowsort
+SELECT r.rd_city, (SELECT COUNT(*) FROM drivers d WHERE d.dv_city IS DISTINCT FROM SUM(r.rd_city))
+FROM riders r WHERE r.rd_city IS NULL GROUP BY ROLLUP(r.rd_city)
+----
+SMALLINT	BIGINT
+NULL	89
+NULL	89
+
+# Computed operands may compare in DOUBLE. NULL aggregate bindings still reach
+# the scalar consumer, which sees COUNT's empty-input value.
+query III rowsort
+SELECT r.rd_city, GROUPING(r.rd_city), (SELECT COUNT(*) FROM drivers d
+  WHERE d.dv_row * 2 < SUM(r.rd_city) / 2)
+FROM riders r GROUP BY ROLLUP(r.rd_city)
+----
+SMALLINT	BIGINT	BIGINT
+1	0	20
+2	0	39
+3	0	59
+NULL	0	0
+NULL	1	97
+
+# DuckDB's correlated binding changes if an ordinal comes before the same item's alias.
+query I nosort
+SELECT o.id AS k FROM edge o GROUP BY k, 1
+HAVING EXISTS (SELECT 1 FROM cities i WHERE i.ct_id = k) ORDER BY 1
+----
+INTEGER
+1
+2
+3
+4
+5
+6
+
+query I nosort
+SELECT o.id AS k FROM edge o GROUP BY 1, k
+HAVING EXISTS (SELECT 1 FROM cities i WHERE i.ct_id = k) ORDER BY 1
+----
+INTEGER
+
+query I nosort
+SELECT o.id AS k FROM edge o GROUP BY ROLLUP(1, k)
+HAVING EXISTS (SELECT 1 FROM cities i WHERE i.ct_id = k) ORDER BY 1
+----
+INTEGER
+
+# The written alias and the selected value are padded independently. trips has pickup 42.
+query III rowsort
+SELECT o.ct_id AS k, GROUPING(k), (SELECT COUNT(*) FROM trips i WHERE i.tr_pickup = k)
+FROM cities o GROUP BY GROUPING SETS ((1), (k), ())
+----
+SMALLINT	BIGINT	BIGINT
+1	1	0
+2	1	0
+3	1	0
+4	1	0
+5	1	0
+6	1	0
+NULL	0	69
+NULL	1	0
+
+# When the alias comes first it exposes the selected key, including a NULL subtotal.
+query III rowsort
+SELECT o.id AS k, GROUPING(o.id), (SELECT COUNT(*) FROM edge i WHERE i.id = k)
+FROM edge o WHERE o.id < 2 GROUP BY ROLLUP(k, 1)
+----
+INTEGER	BIGINT	BIGINT
+0	0	1
+0	0	1
+1	0	1
+1	0	1
+NULL	1	0
+
+# The directly written key, positional key and alias have distinct grouping-set slots.
+query II rowsort
+SELECT ct_id AS k, (SELECT COUNT(*) FROM edge e WHERE e.id = k)
+FROM cities WHERE ct_id <= 3 GROUP BY GROUPING SETS ((ct_id), (1), (k), ())
+----
+SMALLINT	BIGINT
+1	0
+2	0
+3	0
+NULL	0
+NULL	0
+NULL	0
+NULL	0
+NULL	0
+
+statement error GROUPING child .* must be a grouping column
+SELECT ct_id AS k, GROUPING(CAST(42 AS INTEGER))
+FROM cities GROUP BY ROLLUP(1, k)
+
+# A reference to the expression itself reads the last matching key. The
+# positional item still uses its own key.
+query III rowsort
+SELECT o.ct_id AS k, GROUPING(o.ct_id), (SELECT COUNT(*) FROM cities i WHERE i.ct_id = o.ct_id)
+FROM cities o WHERE o.ct_id <= 2 GROUP BY GROUPING SETS ((1), (o.ct_id), ())
+----
+SMALLINT	BIGINT	BIGINT
+1	1	0
+2	1	0
+NULL	0	1
+NULL	0	1
+NULL	1	0
+
+# Direct HAVING expressions see the same duplicate alias as a subquery.
+query II nosort
+SELECT o.id AS k, GROUPING(k)
+FROM edge o WHERE o.id < 3 GROUP BY 1, k HAVING k + 0 = 42 ORDER BY 1
+----
+INTEGER	BIGINT
+0	0
+1	0
+2	0
+
+query II nosort
+SELECT o.id AS k, GROUPING(k)
+FROM edge o WHERE o.id < 3 GROUP BY ROLLUP(1, k) HAVING k + 0 = 42 ORDER BY 1
+----
+INTEGER	BIGINT
+0	0
+1	0
+2	0
+
+# A computed select item still projects its original positional slot.
+query II rowsort
+SELECT o.ct_id + 0 AS k, (SELECT COUNT(*) FROM trips i WHERE i.tr_pickup = k)
+FROM cities o WHERE o.ct_id <= 2 GROUP BY GROUPING SETS ((1), (k), ())
+----
+SMALLINT	BIGINT
+1	0
+2	0
+NULL	0
+NULL	69
+
+# A literal naming the duplicate key follows the key's NULL padding.
+query III rowsort
+SELECT o.id AS k, 42 AS duplicate_key, (SELECT COUNT(*) FROM edge i WHERE i.id = k)
+FROM edge o WHERE o.id = 1 GROUP BY ROLLUP(1, k)
+----
+INTEGER	INTEGER	BIGINT
+1	42	0
+1	NULL	0
+NULL	NULL	0
+
+query II rowsort
+SELECT o.id AS k, (SELECT COUNT(*) FROM edge i WHERE i.id = k)
+FROM edge o WHERE o.id = 1 GROUP BY ROLLUP(1, k) HAVING 42 IS NULL
+----
+INTEGER	BIGINT
+1	0
+NULL	0
+
+query III rowsort
+SELECT o.id AS k, GROUPING(42), CAST(42 AS BIGINT)
+FROM edge o WHERE o.id = 1 GROUP BY ROLLUP(k, 1)
+----
+INTEGER	BIGINT	BIGINT
+1	0	42
+1	1	NULL
+NULL	1	NULL
+
+query II rowsort
+SELECT o.id AS k, 42 AS duplicate_key
+FROM edge o WHERE o.id = 1 GROUP BY ROLLUP(1, k)
+HAVING k IS DISTINCT FROM 42
+----
+INTEGER	INTEGER
+
+query II rowsort
+SELECT o.id AS k, 42 AS duplicate_key
+FROM edge o WHERE o.id = 1 GROUP BY ROLLUP(1, k)
+HAVING k NOT IN (0, 42)
+----
+INTEGER	INTEGER
+
+# A different literal spelling is independent of the synthesized key.
+query II rowsort
+SELECT o.id AS k, 042 AS v FROM edge o WHERE o.id = 1 GROUP BY ROLLUP(1, k)
+----
+INTEGER	INTEGER
+1	42
+1	42
+NULL	42
+
+statement error GROUPING child .* must be a grouping column
+SELECT o.id AS k, GROUPING(042) FROM edge o GROUP BY ROLLUP(1, k)
+
+query II nosort
+SELECT o.id AS k, 42 AS v FROM edge o WHERE o.id = 1 GROUP BY ROLLUP(1, k)
+HAVING v IS NULL ORDER BY v + 1, 1
+----
+INTEGER	INTEGER
+1	NULL
+NULL	NULL
+
+# A folded expression yielding 42 is distinct from the written literal.
+query I rowsort
+SELECT o.id AS k FROM edge o WHERE o.id = 1 GROUP BY ROLLUP(1, k)
+HAVING k IS DISTINCT FROM (40 + 2)
+----
+INTEGER
+1
+NULL
+
+query II rowsort
+SELECT o.id AS k, 42 AS v FROM edge o WHERE o.id = 1 GROUP BY ROLLUP(1, k)
+HAVING (SELECT COUNT(*) FROM edge i WHERE i.id = k) IN (0, 42)
+----
+INTEGER	INTEGER
+1	42
+1	NULL
+NULL	NULL
+
+query ID rowsort
+SELECT o.id AS k, COALESCE(42, CAST(1.25 AS DECIMAL(4, 2))) AS v
+FROM edge o WHERE o.id = 1 GROUP BY ROLLUP(1, k)
+----
+INTEGER	DECIMAL(12,2)
+1	1.25
+1	42.00
+NULL	1.25
+
+# Arithmetic around the written key still reads the padded slot during HAVING.
+query II rowsort
+SELECT o.id AS k, 42 AS duplicate_key
+FROM edge o WHERE o.id = 1 GROUP BY ROLLUP(1, k)
+HAVING COUNT(*) < (42 + 1)
+----
+INTEGER	INTEGER
+1	42
+
+# Folded constants, an ordinary IN list and a cast of a local aggregate do not
+# read the padded slot even though it is part of the grouping sets.
+query III rowsort
+SELECT o.id AS k, 42 AS duplicate_key, CAST(COUNT(*) AS SMALLINT) AS n
+FROM edge o WHERE o.id = 1 GROUP BY ROLLUP(1, k)
+HAVING COUNT(*) < (40 + 3) AND COUNT(*) IN (1, 2)
+----
+INTEGER	INTEGER	SMALLINT
+1	42	1
+1	NULL	1
+NULL	NULL	1
+
+query II rowsort
+SELECT o.id AS k, 42 AS duplicate_key
+FROM edge o WHERE o.id = 1 GROUP BY ROLLUP(1, k)
+HAVING COUNT(*) < (40 + 2)
+----
+INTEGER	INTEGER
+1	42
+1	NULL
+NULL	NULL
+
+# Multiple repeated items can name the synthesized value, even when both
+# original keys have been padded.
+query III rowsort
+SELECT o.id AS k, o.id + 1 AS next_id, GROUPING(k, next_id, 42)
+FROM edge o WHERE o.id = 1 GROUP BY GROUPING SETS ((1, 2), (k, next_id), ())
+----
+INTEGER	INTEGER	BIGINT
+1	2	7
+NULL	NULL	0
+NULL	NULL	7

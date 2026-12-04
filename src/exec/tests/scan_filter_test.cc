@@ -327,6 +327,47 @@ TEST_F(ScanFilterTest, DenseKeyRangeIntersectsAnUnalignedSelection) {
   EXPECT_FALSE((*sparse)->dense_range());
 }
 
+TEST_F(ScanFilterTest, ExactBitmapIntersectsUnalignedSelectionsOnSignedIntegers) {
+  auto built = KeyFilter::Make(3, nullptr);
+  ASSERT_TRUE(built.ok()) << built.status();
+  ASSERT_NE(*built, nullptr);
+  (*built)->PublishKeys({-32, 0, 33}, -32, 33);
+  (*built)->TryBuildExactBitmap();
+  ASSERT_TRUE((*built)->has_exact_bitmap());
+
+  const std::vector<std::optional<int32_t>> cells = {
+      77, -33, -32, std::nullopt, 0, 33, 34, -1, -32, 0, 33, 0, 0, -32, 99, -32, 0, 33};
+  const std::vector<std::optional<int64_t>> wide(cells.begin(), cells.end());
+  const arrow::ArrayVector arrays{testing::Int32s(cells), testing::Int64s(wide)};
+  for (const auto& array : arrays) {
+    auto dropped = std::make_shared<std::atomic<int64_t>>(0);
+    auto filter = MakeKeyScanFilter(*built, 0, dropped);
+    ASSERT_TRUE(filter.ok()) << filter.status();
+    const auto slice = array->Slice(1, 17);
+    constexpr int64_t kOffset = 3;
+    constexpr int64_t kAlreadyExcluded = 3;
+    std::array<std::uint8_t, 3> mask{0xff, 0xff, 0xff};
+    arrow::bit_util::ClearBit(mask.data(), kOffset + kAlreadyExcluded);
+    arrow::bit_util::ClearBit(mask.data(), kOffset);  // A miss excluded by another predicate.
+    const plan::ScanValues values{.array = slice, .rows = slice->length()};
+    ASSERT_TRUE((*filter)->Apply(0, values, kOffset, mask.data()).ok());
+    int64_t expected_drops = 0;
+    for (int64_t bit = 0; bit < 24; ++bit) {
+      const auto row = bit - kOffset;
+      bool keep = true;
+      if (row >= 0 && row < slice->length()) {
+        const auto key = cells[Narrow<std::size_t>(row + 1)];
+        const bool present = key == -32 || key == 0 || key == 33;
+        const bool was_set = row != 0 && row != kAlreadyExcluded;
+        keep = present && was_set;
+        expected_drops += was_set && !present ? 1 : 0;
+      }
+      EXPECT_EQ(arrow::bit_util::GetBit(mask.data(), Narrow<std::uint64_t>(bit)), keep) << bit;
+    }
+    EXPECT_EQ(dropped->load(), expected_drops);
+  }
+}
+
 // Every pushed predicate kind, on every column type and NULL pattern, keeps exactly the rows the
 // Filter operator keeps.
 TEST_F(ScanFilterTest, KeepsTheRowsTheFilterOperatorKeeps) {

@@ -949,7 +949,7 @@ antb1_add_cli_golden(
     --table
     "riders=${_f}/star/riders.parquet"
 )
-# Of two stacked scalar subqueries that are refused, the one written last is met first.
+# A binding domain that would recursively replay another exact probe remains unsupported.
 antb1_add_cli_golden(
   unsupported_unnest_stacked_refusal
   EXIT_CODE 4
@@ -959,7 +959,7 @@ antb1_add_cli_golden(
     --threads
     1
     -c
-    "SELECT zn_id FROM zones z WHERE z.zn_parent > (SELECT MIN(c.ct_pop) FROM cities c WHERE c.ct_id < z.zn_city) AND z.zn_row > (SELECT MAX(c.ct_pop) FROM cities c WHERE c.ct_pop < z.zn_parent) ORDER BY zn_id"
+    "SELECT zn_id FROM zones z WHERE EXISTS (SELECT 1 FROM cities c WHERE c.ct_id = z.zn_city) AND z.zn_parent > (SELECT MIN(c.ct_pop) FROM cities c WHERE c.ct_id < z.zn_city) AND z.zn_row > (SELECT MAX(c.ct_pop) FROM cities c WHERE c.ct_pop < z.zn_parent) ORDER BY zn_id"
     --table
     "zones=${_f}/star/zones.parquet"
     --table

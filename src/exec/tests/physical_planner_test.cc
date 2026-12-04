@@ -2421,6 +2421,41 @@ TEST_F(PhysicalPlannerTest, ASetOperationOverTwoScans) {
   EXPECT_EQ(plan::GetSqlError(broken.status()), nullptr);
 }
 
+TEST_F(PhysicalPlannerTest, IntersectDropsAnInputDistinctOnlyForPresence) {
+  const auto x = Column(0, "x", LogicalType::kBigInt);
+  const auto distinct = [&] {
+    return Node(plan::GroupAggregateNode{
+        .input = Node(plan::ScanNode{.table = Repeated(), .table_name = "r", .fields = {0}}),
+        .keys = {x},
+        .key_ids = {},
+        .aggregates = {},
+        .span = {}});
+  };
+  for (const auto kind : {plan::SetTermKind::kIntersect, plan::SetTermKind::kIntersectAll}) {
+    const auto input = Node(plan::SetOperationNode{
+        .inputs = {distinct(), distinct()},
+        .columns = {{x}, {x}},
+        .ids = {},
+        .formula = {plan::SetTerm{.kind = plan::SetTermKind::kInput, .input = 0},
+                    plan::SetTerm{.kind = plan::SetTermKind::kInput, .input = 1},
+                    plan::SetTerm{.kind = kind, .operands = 2}},
+        .span = {}});
+    ProfileNode profile;
+    auto op = BuildPhysicalPlan(PlanOf(input), &profile);
+    ASSERT_TRUE(op.ok()) << op.status().ToString();
+    const char* const name =
+        kind == plan::SetTermKind::kIntersect ? "PartUnion" : "PartGroupAggregate";
+    EXPECT_EQ(profile.Child(0)->name(), name);
+    EXPECT_EQ(profile.Child(1)->name(), name);
+    ExecContext ctx;
+    const auto table = Drain(**op, ctx);
+    ASSERT_TRUE(table.ok()) << table.status().ToString();
+    auto values = Int64Column(**table, 0);
+    std::ranges::sort(values);
+    EXPECT_EQ(values, (std::vector<std::optional<int64_t>>{1, 2, 4}));
+  }
+}
+
 // A hand-built FULL join (ADR 0037's OJ2; no SQL reaches it before OJ3): Table()'s x >= 3 against
 // Repeated(), on x. One match (4), six left rows without one (3, 5 .. 9) padded on the right, and
 // five right rows without one (1, 1, 2, 2, 2) padded on the left -- twelve rows, every batch size,

@@ -107,6 +107,14 @@ class ScanFilter {
 
   // The columns it reads: positions in the scan's field list, each once.
   [[nodiscard]] virtual const std::vector<int>& columns() const = 0;
+  // A one-column fixed-width filter can also emit a value for every selected row, in order.
+  // Only a table supporting mapped scan filters calls Map instead of Apply.
+  [[nodiscard]] virtual std::shared_ptr<arrow::Field> mapped_field() const { return nullptr; }
+  virtual arrow::Result<std::shared_ptr<arrow::Array>> Map(const ScanValues& /*values*/,
+                                                           std::uint8_t* /*selected*/,
+                                                           arrow::MemoryPool* /*pool*/) const {
+    return arrow::Status::NotImplemented("this scan filter does not map values");
+  }
 
   // Clears the bits of `selected` (one bit per row of the batch, bit `offset` for values' first
   // row) of the rows that fail the predicates of column `column` (a position of columns()). A
@@ -177,6 +185,7 @@ class Table {
     static_cast<void>(fields);
     return false;
   }
+  [[nodiscard]] virtual bool supports_mapped_scan_filter() const { return false; }
 
   // Scans the rows of part `part` that pass `filter` (whose columns are positions in `fields`), as
   // ScanPart does, but only those rows, in the same order: the same batches but for the rows left
@@ -209,6 +218,10 @@ class Table {
         return arrow::Status::Invalid("a scan reads a field it does not return only to filter on");
       }
       return DoScanPart(part, fields, batch_size, pool, context);
+    }
+    if (filter->mapped_field() != nullptr &&
+        (!supports_mapped_scan_filter() || filter->columns().size() != 1 || positions)) {
+      return arrow::Status::Invalid("mapped scans need one filter column and no row positions");
     }
     return DoScanPartFiltered(part, fields, batch_size, pool, filter, positions,
                               returned.value_or(static_cast<int>(fields.size())), context);

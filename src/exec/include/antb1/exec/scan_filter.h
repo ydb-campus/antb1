@@ -18,6 +18,20 @@
 
 namespace antb1::exec {
 
+class JoinTable;
+
+struct PeriodRoutes {
+  int64_t first;
+  std::shared_ptr<arrow::Buffer> values;
+  std::shared_ptr<arrow::Field> field;
+};
+
+// A bounded, exact lookup over a verified unique build with one integer payload.
+arrow::Result<std::shared_ptr<const PeriodRoutes>> MakePeriodRoutes(const JoinTable& table,
+                                                                    arrow::MemoryPool* pool);
+std::shared_ptr<const plan::ScanFilter> MakePeriodScanFilter(
+    std::shared_ptr<const PeriodRoutes> routes, int column);
+
 // Whether a scan can apply `predicate`, one of the WHERE conjunction directly over it: a predicate
 // that reads one column, compared with constants (`<op>`, [NOT] IN, [NOT] LIKE, IS NOT NULL).
 // Comparisons of two columns and IS TRUE (of a computed column) are not, nor FALSE, with which the

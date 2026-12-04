@@ -3616,12 +3616,8 @@ onlyif duckdb
 statement error Alias "n" referenced in a SELECT clause - but the expression has a subquery
 SELECT c.ct_id, (SELECT COUNT(*) FROM riders r WHERE r.rd_city = c.ct_id) AS n FROM cities c ORDER BY n + 1, 1
 
-# ---- pending: a correlated value above an aggregation (ADR 0041; roadmap PR SQ13 removes these guards) ----
+# ---- a correlated scalar value above grouping (SQ13) ----
 
-# SQ5a and SQ5b keep these at exit 4: a correlated value in HAVING, in a grouped block's select list and ORDER BY, in a
-# global block's select item (a bind error in DuckDB: ct_id is not grouped), and an aggregate of the enclosing block
-# inside the subquery.
-pending SQ13
 query II nosort
 SELECT r.rd_city, COUNT(*) FROM riders r GROUP BY r.rd_city
 HAVING COUNT(*) > (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = r.rd_city) ORDER BY 1
@@ -3632,7 +3628,6 @@ SMALLINT	BIGINT
 3	78
 NULL	8
 
-pending SQ13
 query II nosort
 SELECT r.rd_city, (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = r.rd_city) AS n FROM riders r GROUP BY r.rd_city
 ORDER BY 1
@@ -3643,7 +3638,6 @@ SMALLINT	BIGINT
 3	22
 NULL	0
 
-pending SQ13
 query II nosort
 SELECT r.rd_city, COUNT(*) FROM riders r WHERE r.rd_city IS NOT NULL GROUP BY r.rd_city
 ORDER BY (SELECT COUNT(*) FROM drivers d WHERE d.dv_city = r.rd_city), 1
@@ -3653,7 +3647,6 @@ SMALLINT	BIGINT
 3	78
 1	77
 
-pending SQ13
 query I nosort
 SELECT c.ct_id FROM cities c GROUP BY c.ct_id ORDER BY (SELECT COUNT(*) FROM riders r WHERE r.rd_city = c.ct_id), 1
 ----
@@ -3665,21 +3658,23 @@ SMALLINT
 2
 3
 
-pending SQ13
+# A global aggregate cannot expose an ungrouped input column to its select subquery.
 statement error
 SELECT COUNT(*) + (SELECT COUNT(*) FROM riders r WHERE r.rd_city = c.ct_id) AS n FROM cities c
 
-pending SQ13
 query II nosort
 SELECT COUNT(*), (SELECT SUM(d.dv_row) FROM drivers d WHERE d.dv_city = MIN(r.rd_city)) FROM riders r
 ----
 BIGINT	HUGEINT
 240	1092
 
-# A GROUP BY key written again with another spelling of the subquery's alias: the item is another expression, which
-# reads the ungrouped ct_id, DuckDB's bind error too. antb1 refuses the item with this section's message, and SQ13
-# makes it antb1's bind error.
-pending SQ13
+# D38: a differently spelled subquery does not match the grouped expression in antb1.
+onlyif antb1
+statement error must appear in the GROUP BY clause
+SELECT (SELECT COUNT(*) FROM riders r WHERE r.rd_city = c.ct_id) AS k, COUNT(*) AS n FROM cities c
+GROUP BY (SELECT COUNT(*) FROM riders R WHERE R.rd_city = c.ct_id) ORDER BY 1
+
+onlyif duckdb
 query II rowsort
 SELECT (SELECT COUNT(*) FROM riders r WHERE r.rd_city = c.ct_id) AS k, COUNT(*) AS n FROM cities c
 GROUP BY (SELECT COUNT(*) FROM riders R WHERE R.rd_city = c.ct_id) ORDER BY 1
@@ -3689,9 +3684,12 @@ BIGINT	BIGINT
 77	2
 78	1
 
-# Divergence D38: the key spells a column name in another case, which DuckDB ignores, and answers. antb1 refuses the
-# item with this section's message; SQ13 makes it antb1's bind error, the other expression reading the ungrouped ct_id.
-pending SQ13
+onlyif antb1
+statement error must appear in the GROUP BY clause
+SELECT (SELECT COUNT(*) FROM riders r WHERE r.rd_city = c.ct_id) AS k, COUNT(*) AS n FROM cities c
+GROUP BY (SELECT COUNT(*) FROM riders r WHERE r.rd_city = c.CT_ID) ORDER BY 1
+
+onlyif duckdb
 query II nosort
 SELECT (SELECT COUNT(*) FROM riders r WHERE r.rd_city = c.ct_id) AS k, COUNT(*) AS n FROM cities c
 GROUP BY (SELECT COUNT(*) FROM riders r WHERE r.rd_city = c.CT_ID) ORDER BY 1
@@ -3701,10 +3699,7 @@ BIGINT	BIGINT
 77	2
 78	1
 
-# A select item that is no key, written like an aggregate argument's value that waits in the tail: DuckDB's bind error
-# (ct_id is not grouped). antb1 refuses it (exit 4): before SQ5b at the aggregate's argument, since SQ5b with SQ13's
-# message at the item.
-pending SQ13
+# The per-row value in the SUM argument does not make its correlation a grouped key.
 statement error must appear in the GROUP BY clause
 SELECT (SELECT COUNT(*) FROM riders r WHERE r.rd_city = c.ct_id) AS n,
 SUM(c.ct_id * (SELECT COUNT(*) FROM riders r WHERE r.rd_city = c.ct_id)) AS s FROM cities c GROUP BY c.ct_id % 2

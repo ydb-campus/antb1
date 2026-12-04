@@ -680,7 +680,7 @@ TEST_F(HashJoinTest, AWindowOfMostlyMissesGathersOnlyTheRowsThatMatched) {
       .selection = nullptr}};
   const auto probe_schema = arrow::schema(
       {arrow::field("a", arrow::int64()), arrow::field("b", arrow::int64(), /*nullable=*/false)});
-  // Sixteen rows, two of which match: well under the one in four the compacting path needs.
+  // Sixteen rows, two of which match: a sparse window.
   std::vector<std::optional<int64_t>> probe_keys(16, 50);
   probe_keys[3] = 1;
   probe_keys[11] = 4;
@@ -722,6 +722,55 @@ TEST_F(HashJoinTest, AWindowOfMostlyMissesGathersOnlyTheRowsThatMatched) {
       EXPECT_EQ(rows, both);  // the two paths answer the same, in the same order
     }
   }
+}
+
+TEST_F(HashJoinTest, AnInnerJoinChainCarriesDenseProbeSelections) {
+  const auto schema =
+      arrow::schema({arrow::field("k", arrow::int64()), arrow::field("v", arrow::int64())});
+  constexpr int64_t kRows = 32;
+  std::vector<std::optional<int64_t>> keys;
+  std::vector<std::optional<int64_t>> values;
+  std::vector<std::optional<bool>> selected;
+  for (int64_t i = 0; i < kRows; ++i) {
+    keys.push_back(i == 7 ? std::nullopt : std::optional<int64_t>(i));
+    values.emplace_back(i + 100);
+    selected.emplace_back(i != 4);
+  }
+  auto probe = std::make_unique<ScriptedSource>(
+      schema, std::vector<Batch>{Batch{.data = BatchOf(schema, {Int64s(keys), Int64s(values)}),
+                                       .selection = Bools(selected)}});
+  const auto build = [&](int64_t missing, int64_t base) {
+    std::vector<std::optional<int64_t>> build_keys;
+    std::vector<std::optional<int64_t>> build_values;
+    for (int64_t i = 0; i < kRows; ++i) {
+      if (i != missing) {
+        build_keys.emplace_back(i);
+        build_values.emplace_back(i + base);
+      }
+    }
+    return DrainedBuild(SourceOf(schema, {Int64s(build_keys), Int64s(build_values)}), {0});
+  };
+  ProfileNode first_profile;
+  auto first = MakeJoin(std::move(probe), build(9, 200), {0}, /*prepares=*/true);
+  ASSERT_NE(first, nullptr);
+  first->KeepDenseProbe();
+  first->set_profile(&first_profile);
+  auto second = MakeJoin(std::move(first), build(20, 300), {0}, /*prepares=*/true);
+  ASSERT_NE(second, nullptr);
+  auto batches = Batches(*second, ContextOf(nullptr, kRows));
+  ASSERT_TRUE(batches.ok()) << batches.status().ToString();
+  EXPECT_EQ(MetricOf(first_profile, "masked_window_rows"), kRows);
+
+  Rows expected;
+  for (int64_t i = 0; i < kRows; ++i) {
+    if (i == 4 || i == 7 || i == 9 || i == 20) {
+      continue;
+    }
+    const std::string key = std::to_string(i);
+    expected.push_back(
+        {key, std::to_string(i + 100), key, std::to_string(i + 200), key, std::to_string(i + 300)});
+  }
+  EXPECT_EQ(RowsOf(second->output_schema(), *batches), expected);
 }
 
 // A build of unique keys: each window of at most batch_size rows of a probe batch comes out as long
@@ -4720,6 +4769,156 @@ TEST_F(HashJoinPlanTest, AKeyFilterDropsProbeRowsAndKeepsTheAnswer) {
   }
 }
 
+TEST_F(HashJoinPlanTest, FusedSemiAntiKeepsAnExistsMatchUntilARestrictedMatchRejectsIt) {
+  const auto candidates_schema = arrow::schema(
+      {arrow::field("ticket", arrow::int64()), arrow::field("owner", arrow::int64())});
+  const auto activity_schema =
+      arrow::schema({arrow::field("ticket", arrow::int64()), arrow::field("owner", arrow::int64()),
+                     arrow::field("done", arrow::date32()), arrow::field("due", arrow::date32()),
+                     arrow::field("category", arrow::int32())});
+  const auto candidates = std::make_shared<MemoryTable>(
+      candidates_schema,
+      arrow::RecordBatchVector{BatchOf(
+          candidates_schema,
+          {Int64s({1, 2, 2, 3, 4, std::nullopt}), Int64s({10, 10, 10, 10, std::nullopt, 10})})},
+      /*split=*/true);
+  const auto activity = std::make_shared<MemoryTable>(
+      activity_schema,
+      arrow::RecordBatchVector{
+          BatchOf(activity_schema,
+                  {Int64s({1, 2, 3}), Int64s({20, 20, 10}), Dates({1, std::nullopt, 2}),
+                   Dates({1, 1, 1}), Int32s({20, 20, 10})}),
+          BatchOf(activity_schema,
+                  {Int64s({1, 2, 4, std::nullopt}), Int64s({20, 10, 20, 20}), Dates({2, 2, 1, 2}),
+                   Dates({1, 1, 1, 1}), Int32s({20, 10, 20, 20})})},
+      /*split=*/true);
+  const auto column = [](int pos, std::uint32_t id, const char* name, LogicalType type) {
+    auto result = Column(pos, name, type);
+    result.id = plan::ColumnId{id};
+    return result;
+  };
+  const auto owner = [](int pos, std::uint32_t id) {
+    return std::make_shared<const plan::Expr>(
+        plan::Expr{.node = plan::ColumnExpr{.index = pos, .id = plan::ColumnId{id}},
+                   .type = LogicalType::kBigInt});
+  };
+  const auto ticket = column(0, 1, "ticket", LogicalType::kBigInt);
+  const auto all = ScanOf(activity, "all_activity", 3);
+  const auto restricted =
+      Node(plan::FilterNode{.input = ScanOf(activity, "restricted_activity", 17),
+                            .predicates = {{.kind = plan::Predicate::Kind::kCompareColumns,
+                                            .column = column(2, 19, "done", LogicalType::kDate),
+                                            .other = column(3, 20, "due", LogicalType::kDate),
+                                            .op = plan::CompareOp::kGt}}});
+  const auto semi = Node(plan::JoinNode{
+      .kind = plan::JoinKind::kSemi,
+      .left = ScanOf(candidates, "candidates", 1),
+      .right = all,
+      .keys = {{.left = ticket, .right = column(0, 3, "ticket", LogicalType::kBigInt)}},
+      .residual = {Comparison(plan::CompareOp::kNe, owner(1, 2), owner(3, 4))},
+      .build = BuildSide::kLeft});
+  plan::JoinNode anti{
+      .kind = plan::JoinKind::kAnti,
+      .left = semi,
+      .right = restricted,
+      .keys = {{.left = ticket, .right = column(0, 17, "ticket", LogicalType::kBigInt)}},
+      .residual = {Comparison(plan::CompareOp::kNe, owner(1, 2), owner(3, 18))},
+      .build = BuildSide::kLeft};
+  const auto pool = MakeThreadPool();
+  for (auto* executor : Executors(pool.get())) {
+    ProfileNode fused;
+    auto result = RunPlan(PlanOf(Node(anti), 2), ContextOf(executor, 1), &fused);
+    ASSERT_TRUE(result.ok()) << result.status();
+    EXPECT_EQ(fused.name(), "FusedSemiAntiJoin");
+    EXPECT_NE(fused.detail().find("done > due"), std::string::npos);
+    EXPECT_EQ(RowsOf(**result), (Rows{{"2", "10"}, {"2", "10"}}));
+  }
+  const auto check_declined = [](const plan::JoinNode& join) {
+    ProfileNode profile;
+    auto rows = RunPlan(PlanOf(Node(join), 2), ContextOf(nullptr, 1), &profile);
+    ASSERT_TRUE(rows.ok()) << rows.status();
+    EXPECT_EQ(profile.name(), "RightJoin");
+  };
+  auto guarded = anti;
+  auto probe_filter = std::get<plan::FilterNode>(*restricted);
+  for (auto op : {plan::CompareOp::kLt, plan::CompareOp::kGe}) {
+    probe_filter.predicates.front().op = op;
+    guarded.right = Node(probe_filter);
+    check_declined(guarded);
+  }
+  probe_filter = std::get<plan::FilterNode>(*restricted);
+  probe_filter.input =
+      ScanOf(std::make_shared<LoggedTable>(activity, "different", std::make_shared<ScanLog>()),
+             "different_activity", 17);
+  guarded.right = Node(probe_filter);
+  check_declined(guarded);
+  probe_filter = std::get<plan::FilterNode>(*restricted);
+  const auto date_filter = probe_filter.predicates.front();
+  probe_filter.predicates.push_back(date_filter);
+  guarded.right = Node(probe_filter);
+  check_declined(guarded);
+  probe_filter.predicates = {{.kind = plan::Predicate::Kind::kCompareColumns,
+                              .column = column(0, 17, "ticket", LogicalType::kBigInt),
+                              .other = column(1, 18, "owner", LogicalType::kBigInt),
+                              .op = plan::CompareOp::kGt}};
+  guarded.right = Node(probe_filter);
+  check_declined(guarded);
+  guarded = anti;
+  guarded.keys.front().null_equal = true;
+  check_declined(guarded);
+  guarded = anti;
+  guarded.residual = {std::make_shared<const plan::Expr>(plan::Expr{
+      .node =
+          plan::PredicateExpr{.predicate = {.kind = plan::Predicate::Kind::kCompareColumns,
+                                            .column = Column(0, "owner", LogicalType::kBigInt),
+                                            .other = Column(1, "category", LogicalType::kInteger),
+                                            .op = plan::CompareOp::kNe},
+                              .operands = {owner(1, 2),
+                                           std::make_shared<const plan::Expr>(plan::Expr{
+                                               .node = plan::ColumnExpr{.index = 6,
+                                                                        .id = plan::ColumnId{21}},
+                                               .type = LogicalType::kInteger})}},
+      .type = LogicalType::kBoolean})};
+  check_declined(guarded);
+
+  anti.residual = {Comparison(plan::CompareOp::kEq, owner(1, 2), owner(3, 18))};
+  ProfileNode separate;
+  auto distinct_predicates = RunPlan(PlanOf(Node(anti), 2), ContextOf(nullptr, 1), &separate);
+  ASSERT_TRUE(distinct_predicates.ok()) << distinct_predicates.status();
+  EXPECT_EQ(separate.name(), "RightJoin");
+  EXPECT_EQ(RowsOf(**distinct_predicates), (Rows{{"1", "10"}}));
+}
+
+TEST_F(HashJoinPlanTest, SparseDirectBuildFiltersPayloadAtTheScan) {
+  const auto probe = MixedTable("p", 2, 120, [](int64_t i) { return i % 80; });
+  const auto build = MixedTable("b", 1, 5, [](int64_t i) { return i * 16; });
+  ProfileNode profile;
+  const auto plan = PlanOf(
+      JoinOf(ScanOf(probe, "p"), ScanOf(build, "b"), {MixedColumn("p", 0)}, {MixedColumn("b", 0)}),
+      6);
+  auto result = RunPlan(plan, ContextOf(nullptr), &profile);
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_EQ(DirectBuildsIn(profile), 1);
+  EXPECT_EQ(KeyFiltersIn(profile), 1);
+  EXPECT_EQ(RowsOf(**result),
+            ReferenceJoin(RowsOf(*probe), RowsOf(*build), {0}, {0}, BuildSide::kRight));
+}
+
+TEST_F(HashJoinPlanTest, SparseDirectBuildKeepsOrdinaryScanWhenTheProbeMatches) {
+  const auto probe = MixedTable("p", 2, 120, [](int64_t i) { return (i % 5) * 16; });
+  const auto build = MixedTable("b", 1, 5, [](int64_t i) { return i * 16; });
+  ProfileNode profile;
+  const auto plan = PlanOf(
+      JoinOf(ScanOf(probe, "p"), ScanOf(build, "b"), {MixedColumn("p", 0)}, {MixedColumn("b", 0)}),
+      6);
+  auto result = RunPlan(plan, ContextOf(nullptr), &profile);
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_EQ(DirectBuildsIn(profile), 1);
+  EXPECT_EQ(KeyFiltersIn(profile), 0);
+  EXPECT_EQ(probe->filtered_scans(), 0);
+  EXPECT_EQ((*result)->num_rows(), 240);
+}
+
 // The direct layout's prefix sum is handed to the executor above a span threshold, and every other
 // fixture in this file is orders of magnitude below it -- so without this case **the parallel path
 // is reached by no hermetic test at all**, only by a benchmark. Measured, not assumed: asserting
@@ -4970,11 +5169,12 @@ TEST_F(HashJoinPlanTest, TwoJoinsPruneDifferentPartsWithAtMostOneRowFilter) {
     auto got = RunPlan(plan(probe), ContextOf(nullptr), &profile);
     ASSERT_TRUE(got.ok()) << got.status().ToString();
     EXPECT_EQ(probe->scanned_parts(), (std::vector<int64_t>{0}));
-    // A dense first build declines per-row filtering. A sparse first build uses it on part 0.
+    // A dense first build leaves the row-filter slot to the higher join. With either layout
+    // only one filter is attached to the part that survives both builds' pruning.
     const bool direct = stride == 1;
     EXPECT_EQ(DirectBuildsIn(profile), direct ? 1 : 0);
-    EXPECT_EQ(KeyFiltersIn(profile), direct ? 0 : 1);
-    EXPECT_EQ(probe->filtered_scans(), direct ? 0 : 1);
+    EXPECT_EQ(KeyFiltersIn(profile), 1);
+    EXPECT_EQ(probe->filtered_scans(), 1);
 
     const auto control = fact();
     control->set_stats(false);
@@ -4987,33 +5187,72 @@ TEST_F(HashJoinPlanTest, TwoJoinsPruneDifferentPartsWithAtMostOneRowFilter) {
 }
 
 TEST_F(HashJoinPlanTest, NarrowDirectBuildFiltersWidePartsThroughAnEarlierJoin) {
-  constexpr int64_t kRowsPerPart = 80;
+  // The four-key lookup can use an interval at 4x its span. At 8x the existing
+  // general-purpose filter can also run. A 24-key part exercises only the interval.
+  for (const int64_t rows_per_part : {24, 80}) {
+    SCOPED_TRACE(rows_per_part);
+    const auto first = MixedTable("b", 1, rows_per_part, [](int64_t i) { return i; });
+    const auto upper = MixedTable("c", 1, 4, [](int64_t i) { return i + 10; });
+    const auto fact = [rows_per_part] {
+      const auto part_size = rows_per_part + 1;
+      return MixedTable("p", 6, part_size,
+                        [rows_per_part, part_size](int64_t i) -> std::optional<int64_t> {
+                          const auto key = i % part_size;
+                          return key == rows_per_part ? std::nullopt : std::optional(key);
+                        });
+    };
+    const auto plan = [&](const std::shared_ptr<MemoryTable>& probe) {
+      const auto key = MixedColumn("p", 0);
+      const auto inner =
+          JoinOf(ScanOf(probe, "p"), ScanOf(first, "b"), {key}, {MixedColumn("b", 0)});
+      return PlanOf(JoinOf(inner, ScanOf(upper, "c"), {key}, {MixedColumn("c", 0)}), 9);
+    };
+
+    const auto probe = fact();
+    ProfileNode profile;
+    const auto got = RunPlan(plan(probe), ContextOf(nullptr), &profile);
+    ASSERT_TRUE(got.ok()) << got.status();
+    EXPECT_EQ(DirectBuildsIn(profile), 2);
+    EXPECT_EQ(KeyFiltersIn(profile), 1);
+    EXPECT_EQ(probe->filtered_scans(), 6);
+
+    const auto control = fact();
+    control->set_stats(false);
+    const auto expected = RunPlan(plan(control), ContextOf(nullptr));
+    ASSERT_TRUE(expected.ok()) << expected.status();
+    EXPECT_EQ(control->filtered_scans(), 0);
+    EXPECT_EQ((*got)->num_rows(), 24);
+    EXPECT_EQ(RowsOf(**got), RowsOf(**expected));
+  }
+}
+
+TEST_F(HashJoinPlanTest, DenseRangeFromAHigherJoinKeepsEarlierJoinErrorsInTheSamePart) {
+  constexpr int64_t kRowsPerPart = 24;
   const auto first = MixedTable("b", 1, kRowsPerPart, [](int64_t i) { return i; });
-  const auto upper = MixedTable("c", 1, 4, [](int64_t i) { return i + 10; });
-  const auto fact = [] {
-    return MixedTable("p", 6, kRowsPerPart, [](int64_t i) { return i % kRowsPerPart; });
-  };
-  const auto plan = [&](const std::shared_ptr<MemoryTable>& probe) {
-    const auto key = MixedColumn("p", 0);
+  const auto upper = MixedTable("d", 1, 4, [](int64_t i) { return i; });
+  const auto key = MixedColumn("p", 0);
+  for (const bool single : {false, true}) {
+    SCOPED_TRACE(single);
+    const auto probe = MixedTable("p", 6, kRowsPerPart, [](int64_t i) { return i % kRowsPerPart; });
+    const auto guarded = MixedTable("c", 1, kRowsPerPart + (single ? 1 : 0),
+                                    [](int64_t i) { return std::min(i, kRowsPerPart - 1); });
     const auto inner = JoinOf(ScanOf(probe, "p"), ScanOf(first, "b"), {key}, {MixedColumn("b", 0)});
-    return PlanOf(JoinOf(inner, ScanOf(upper, "c"), {key}, {MixedColumn("c", 0)}), 9);
-  };
-
-  const auto probe = fact();
-  ProfileNode profile;
-  const auto got = RunPlan(plan(probe), ContextOf(nullptr), &profile);
-  ASSERT_TRUE(got.ok()) << got.status();
-  EXPECT_EQ(DirectBuildsIn(profile), 2);
-  EXPECT_EQ(KeyFiltersIn(profile), 1);
-  EXPECT_EQ(probe->filtered_scans(), 6);
-
-  const auto control = fact();
-  control->set_stats(false);
-  const auto expected = RunPlan(plan(control), ContextOf(nullptr));
-  ASSERT_TRUE(expected.ok()) << expected.status();
-  EXPECT_EQ(control->filtered_scans(), 0);
-  EXPECT_EQ((*got)->num_rows(), 24);
-  EXPECT_EQ(RowsOf(**got), RowsOf(**expected));
+    // The later interval would retain keys 0 through 3. On the other keys in the same part,
+    // the residual overflows, or the scalar join finds a duplicate for key 23.
+    const auto residual = Condition(plan::CompareOp::kGe, 0,
+                                    Times(ColumnAt(0, LogicalType::kBigInt),
+                                          ConstantOf(std::numeric_limits<int64_t>::max() / 3)));
+    const auto middle = JoinOf(single ? plan::JoinKind::kSingle : plan::JoinKind::kInner, inner,
+                               ScanOf(guarded, "c"), {key}, {MixedColumn("c", 0)},
+                               single ? std::vector<plan::ExprPtr>{} : std::vector{residual});
+    const auto outer = JoinOf(middle, ScanOf(upper, "d"), {key}, {MixedColumn("d", 0)});
+    const auto result = RunPlan(PlanOf(outer, 12), ContextOf(nullptr));
+    EXPECT_TRUE(result.status().IsExecutionError()) << result.status();
+    if (single) {
+      EXPECT_TRUE(result.status().message().contains("More than one row returned by a subquery"));
+    }
+    EXPECT_EQ(probe->filtered_scans(), 0);
+  }
 }
 
 TEST_F(HashJoinPlanTest, AdditionalPruningKeepsAnEarlierJoinResidualError) {
@@ -5034,6 +5273,22 @@ TEST_F(HashJoinPlanTest, AdditionalPruningKeepsAnEarlierJoinResidualError) {
   const auto result = RunPlan(PlanOf(outer, 9), ContextOf(nullptr));
   EXPECT_TRUE(result.status().IsExecutionError()) << result.status();
   EXPECT_EQ(probe->scanned_parts(), (std::vector<int64_t>{0, 1}));
+}
+
+TEST_F(HashJoinPlanTest, HigherRowFilterKeepsAnEarlierJoinResidualError) {
+  const auto probe = MixedTable("p", 3, 80, [](int64_t i) { return i == 1 ? 2 : 0; });
+  const auto first = MixedTable("b", 1, 3, [](int64_t i) { return i; });
+  const auto upper = MixedTable("c", 1, 2, [](int64_t i) { return i * 80; });
+  const auto residual = Condition(
+      plan::CompareOp::kGe, 0,
+      Times(ColumnAt(0, LogicalType::kBigInt), ConstantOf(std::numeric_limits<int64_t>::max())));
+  const auto inner = JoinOf(plan::JoinKind::kInner, ScanOf(probe, "p"), ScanOf(first, "b"),
+                            {MixedColumn("p", 0)}, {MixedColumn("b", 0)}, {residual});
+  const auto outer =
+      JoinOf(inner, ScanOf(upper, "c"), {MixedColumn("p", 2)}, {MixedColumn("c", 0)});
+  const auto result = RunPlan(PlanOf(outer, 9), ContextOf(nullptr));
+  EXPECT_TRUE(result.status().IsExecutionError()) << result.status();
+  EXPECT_EQ(probe->filtered_scans(), 0);
 }
 
 TEST_F(HashJoinPlanTest, AdditionalPruningKeepsScalarCardinalityErrors) {

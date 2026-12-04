@@ -10,6 +10,7 @@
 #include <new>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <tuple>
 #include <utility>
@@ -30,6 +31,7 @@
 #include "antb1/exec/memory_budget.h"
 #include "antb1/exec/operator.h"
 #include "antb1/exec/profile.h"
+#include "antb1/exec/scan_filter.h"
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/optimizer.h"
 #include "antb1/plan/shared_sub_plans.h"
@@ -203,6 +205,30 @@ bool KeyEqualityIsBytewise(plan::LogicalType type) {
 
 }  // namespace
 
+namespace {
+
+class JoinReassociationRejection final : public arrow::StatusDetail {
+ public:
+  static constexpr const char* kTypeId = "antb1::exec::JoinReassociationRejection";
+  const char* type_id() const override { return kTypeId; }
+  std::string ToString() const override { return "reassociated join build exceeded its row limit"; }
+};
+
+arrow::Status CheckBuildRows(std::atomic<int64_t>* remaining, int64_t rows) {
+  if (remaining != nullptr && remaining->fetch_sub(rows, std::memory_order_relaxed) < rows) {
+    return arrow::Status::CapacityError("reassociated join build exceeded its row limit")
+        .WithDetail(std::make_shared<JoinReassociationRejection>());
+  }
+  return arrow::Status::OK();
+}
+
+}  // namespace
+
+bool JoinReassociationRejected(const arrow::Status& status) {
+  return status.detail() != nullptr &&
+         std::string_view(status.detail()->type_id()) == JoinReassociationRejection::kTypeId;
+}
+
 // ---- JoinBuild ----
 
 JoinBuild::JoinBuild(std::shared_ptr<const JoinBuildSpec> spec, PartPipeline pipeline,
@@ -257,6 +283,9 @@ arrow::Status JoinBuild::PrepareMarks(ExecContext& ctx) {
     return arrow::Status::Invalid("marks for a join build that is not prepared");
   }
   ARROW_ASSIGN_OR_RAISE(marks_, JoinMarks::Make(table_->num_rows(), ctx.budget));
+  if (reject_fields_) {
+    ARROW_ASSIGN_OR_RAISE(rejected_, JoinMarks::Make(table_->num_rows(), ctx.budget));
+  }
   return arrow::Status::OK();
 }
 
@@ -265,13 +294,15 @@ void JoinBuild::Release() {
   columns_.reset();
   values_.reset();
   marks_.reset();
+  rejected_.reset();
   key_filter_.reset();
+  period_routes_.reset();
   needs_pruning_retry_ = false;
   ReleaseBuilds(builds_);
 }
 
-arrow::Result<std::vector<Batch>> JoinBuild::DrainInput(ExecContext& ctx,
-                                                        MemoryReservation& memory) {
+arrow::Result<std::vector<Batch>> JoinBuild::DrainInput(ExecContext& ctx, MemoryReservation& memory,
+                                                        std::atomic<int64_t>* remaining) {
   std::vector<Batch> batches;
   arrow::Status status;
   bool out_of_memory = false;
@@ -286,8 +317,13 @@ arrow::Result<std::vector<Batch>> JoinBuild::DrainInput(ExecContext& ctx,
       if (batch->end()) {
         break;
       }
-      if (batch->selected_rows() == 0) {
+      const int64_t rows = batch->selected_rows();
+      if (rows == 0) {
         continue;
+      }
+      status = CheckBuildRows(remaining, rows);
+      if (!status.ok()) {
+        break;
       }
       if (batches.size() == batches.capacity()) {
         const std::size_t capacity = std::max<std::size_t>(16, 2 * batches.capacity());
@@ -322,20 +358,25 @@ arrow::Status JoinBuild::BuildTable(ExecContext& ctx) {
   std::vector<Batch> batches;
   PartScheduler<BuildPart>::Task task;
   int64_t num_parts = num_parts_;
+  std::atomic<int64_t> remaining{build_row_limit_.value_or(0)};
+  auto* row_cap = build_row_limit_ ? &remaining : nullptr;
   if (pipeline_ != nullptr) {
-    task = [pipeline = pipeline_, part_ctx = PartContext(ctx), spec = spec_, profile = profile_](
-               int64_t part, const std::atomic<bool>& stop) -> arrow::Result<BuildPart> {
+    task = [pipeline = pipeline_, part_ctx = PartContext(ctx), spec = spec_, profile = profile_,
+            row_cap](int64_t part, const std::atomic<bool>& stop) -> arrow::Result<BuildPart> {
       const ProfileTimer part_time(profile, "part_time");
       auto rows = std::make_shared<JoinBuildPart>(spec, part_ctx.budget);
       ARROW_RETURN_NOT_OK(
           RunPart(*pipeline, part, part_ctx, stop, [&](const Batch& batch) -> arrow::Result<bool> {
+            if (row_cap != nullptr) {
+              ARROW_RETURN_NOT_OK(CheckBuildRows(row_cap, batch.selected_rows()));
+            }
             ARROW_RETURN_NOT_OK(rows->Append(batch, part_ctx.pool));
             return true;
           }));
       return rows;
     };
   } else {
-    ARROW_ASSIGN_OR_RAISE(batches, DrainInput(ctx, batch_memory));
+    ARROW_ASSIGN_OR_RAISE(batches, DrainInput(ctx, batch_memory, row_cap));
     num_parts = static_cast<int64_t>(batches.size());
     task = [drained = &batches, spec = spec_, pool = ctx.pool, budget = ctx.budget,
             profile = profile_](int64_t part,
@@ -383,19 +424,28 @@ arrow::Status JoinBuild::BuildTable(ExecContext& ctx) {
     ARROW_RETURN_NOT_OK(builder->Merged());
   }
   ARROW_RETURN_NOT_OK(status);
+  std::shared_ptr<KeyFilter> key_filter;
   {
     const ProfileTimer finish(profile_, "finish");
     // Before Finish: it frees the parts the per-row hashes live in (ADR 0029's D1).
-    ARROW_ASSIGN_OR_RAISE(key_filter_, builder->MakeKeyFilter());
-    ARROW_ASSIGN_OR_RAISE(table_, builder->Finish());
+    ARROW_ASSIGN_OR_RAISE(key_filter, builder->MakeKeyFilter());
+    ARROW_ASSIGN_OR_RAISE(table_, builder->Finish(ctx.composite_filter_used));
+    if (route_periods_) {
+      auto routes = MakePeriodRoutes(*table_, ctx.pool);
+      if (routes.ok()) {
+        period_routes_ = *std::move(routes);
+      } else if (!routes.status().IsOutOfMemory()) {
+        return routes.status();
+      }
+    }
     if (ctx.join_filter != CombinedJoinFilter::kOrdinary && !table_->empty()) {
       // Above the publication limit independent copies of the same build also have at most its
       // range. Below it, a reservation refusal here could lose exact keys a reader would retain.
       const bool same_range = ctx.join_filter == CombinedJoinFilter::kUnchangedBuild &&
-                              key_filter_ != nullptr &&
-                              key_filter_->keys() > KeyFilter::kMaxPublishedKeys;
+                              key_filter != nullptr &&
+                              key_filter->keys() > KeyFilter::kMaxPublishedKeys;
       needs_pruning_retry_ =
-          !same_range && (key_filter_ == nullptr || !key_filter_->has_exact_keys());
+          !same_range && (key_filter == nullptr || !key_filter->has_exact_keys());
     }
     if (verify_dimension_business_field_) {
       const ProfileTimer check(profile_, "dimension_check");
@@ -418,6 +468,10 @@ arrow::Status JoinBuild::BuildTable(ExecContext& ctx) {
     }
   }
   ReleaseBuilds(builds_);  // the input's parts are done: the tables they probed are not needed
+  if (key_filter != nullptr && table_->layout() == JoinTable::Layout::kDirect) {
+    key_filter->TryBuildExactBitmap();
+  }
+  key_filter_ = std::move(key_filter);
   if (profile_ != nullptr) {
     for (const std::shared_ptr<arrow::RecordBatch>& chunk : table_->chunks()) {
       profile_->AddRows(chunk->num_rows());
@@ -552,6 +606,7 @@ arrow::Result<std::optional<Batch>> BuildRowEmitter::Next(JoinBuild& build, int6
   const std::shared_ptr<const JoinTable>& table = build.table();
   const std::shared_ptr<const JoinColumns>& build_columns = build.columns();
   const JoinMarks* marks = build.marks();
+  const JoinMarks* rejected = build.rejected();
   if (table == nullptr || build_columns == nullptr || marks == nullptr) {
     return arrow::Status::Invalid("a join that emits its build rows lost its build");
   }
@@ -560,7 +615,7 @@ arrow::Result<std::optional<Batch>> BuildRowEmitter::Next(JoinBuild& build, int6
   while (position_ < num_rows && std::cmp_less(rows_.size(), batch_size)) {
     const auto at = static_cast<std::uint32_t>(position_);
     ++position_;
-    if (marks->marked(at) != unmatched_) {
+    if (marks->marked(at) != unmatched_ && (rejected == nullptr || !rejected->marked(at))) {
       rows_.push_back(table->rows()[at]);
     }
   }
@@ -718,7 +773,8 @@ arrow::Status PartRightJoinOperator::StartGather() {
       (context_.budget != nullptr && context_.budget->under_pressure())) {
     return arrow::Status::OK();
   }
-  auto index = build_->marks()->MarkedBatchStarts(context_.batch_size, context_.pool);
+  auto index =
+      build_->marks()->MarkedBatchStarts(context_.batch_size, context_.pool, build_->rejected());
   if (!index.ok() && index.status().IsOutOfMemory()) {
     return arrow::Status::OK();
   }
@@ -1319,7 +1375,7 @@ arrow::Status HashJoinOperator::FindMatches(const Batch& in, arrow::ArrayVector&
     // A nested loop (ADR 0040): every build row is a candidate of every selected row.
     return table_->FindEvery(in.data->num_rows(), in.selection.get(), ctx_.pool, matches);
   }
-  return table_->Find(keys, in.selection.get(), ctx_.pool, matches);
+  return table_->Find(keys, in.selection.get(), ctx_.pool, matches, profile());
 }
 
 arrow::Status HashJoinOperator::Pull() {
@@ -1897,6 +1953,17 @@ arrow::Result<std::optional<Batch>> HashJoinOperator::MarkMatches() {
       }
     }
   } else {
+    JoinMarks* rejected = build_->rejected();
+    const arrow::Date32Array* later = nullptr;
+    const arrow::Date32Array* earlier = nullptr;
+    if (const auto& reject_fields = build_->reject_fields(); reject_fields.has_value()) {
+      const auto [later_field, earlier_field] = *reject_fields;
+      later = dynamic_cast<const arrow::Date32Array*>(batch_.data->column(later_field).get());
+      earlier = dynamic_cast<const arrow::Date32Array*>(batch_.data->column(earlier_field).get());
+      if (later == nullptr || earlier == nullptr) {
+        return arrow::Status::Invalid("fused join requires DATE probe columns");
+      }
+    }
     // The pairs that pass every residual are the matches, the same ones a left-sided semi join
     // would have counted: walk them as EvaluatePairs does, and mark each passing pair's build row.
     while (true) {
@@ -1907,13 +1974,20 @@ arrow::Result<std::optional<Batch>> HashJoinOperator::MarkMatches() {
       ARROW_ASSIGN_OR_RAISE(const int64_t passing, PassingSlots(count));
       for (int64_t i = 0; i < passing; ++i) {
         const std::uint32_t slot = pair_slots_[static_cast<std::size_t>(i)];
+        const std::uint32_t probe_row = probe_rows_[slot];
+        const bool reject = rejected != nullptr && later->IsValid(probe_row) &&
+                            earlier->IsValid(probe_row) &&
+                            later->Value(probe_row) > earlier->Value(probe_row);
+        // A rejecting match already proves existence. The rejection bit alone is sufficient,
+        // and both bitmaps use idempotent ORs if a probe part has to be retried.
+        JoinMarks* marks = reject ? rejected : marks_;
         if (candidates_alike_) {  // the row's one pair passed, so every candidate of it does
-          const JoinMatches& m = matches_[static_cast<std::size_t>(probe_rows_[slot])];
+          const JoinMatches& m = matches_[static_cast<std::size_t>(probe_row)];
           for (std::uint32_t at = m.begin; at < m.end; ++at) {
-            marks_->Mark(at);
+            marks->Mark(at);
           }
         } else {
-          marks_->Mark(build_positions_[slot]);
+          marks->Mark(build_positions_[slot]);
         }
       }
     }
@@ -1936,7 +2010,7 @@ arrow::Result<arrow::ArrayVector> HashJoinOperator::TakeProbe(std::span<const st
   return taken.record_batch()->columns();
 }
 
-// A window most of whose rows found nothing: its matched rows alone, gathered and output densely.
+// A window with enough misses to justify copying the probe: emit the matched rows densely.
 // The window path leaves the probe where it is and gathers the build for every row of the window,
 // which is the cheaper pair when most rows match -- it copies no probe column at all. When most
 // rows do not, it is the build of rows nobody keeps: across the 22 TPC-H-derived queries at SF 100,
@@ -2104,17 +2178,37 @@ arrow::Result<std::optional<Batch>> HashJoinOperator::NextWindow() {
     return GroupedWindow(*grouped_lookup_, begin, matches, matched);
   }
   const std::span<const JoinRowRef> table_rows = table_->rows();
-  if (matched < rows) {
+  // Keep the probe's buffers when almost every row matches. In a chain of lookup joins, a few
+  // misses would otherwise cause each join to copy every probe column into a new dense batch.
+  constexpr int64_t kDenseWindowDivisor = 8;
+  if (matched < rows &&
+      (!keep_dense_probe_ || !residual_.empty() || rows - matched > rows / kDenseWindowDivisor)) {
     return CompactWindow(begin, matches, matched, table_rows);
   }
-  // Every row of the window matched, so the probe stays where it is -- its buffers, at an offset --
-  // nothing is masked off, and no row needs a NULL build side.
   ARROW_RETURN_NOT_OK(Fit(build_rows_, static_cast<std::size_t>(rows), memory_));
+  const std::shared_ptr<arrow::RecordBatch> probe = batch_.data->Slice(begin, rows);
+  if (matched < rows) {
+    ARROW_ASSIGN_OR_RAISE(auto mask, arrow::AllocateEmptyBitmap(rows, ctx_.pool));
+    for (std::size_t i = 0; i < matches.size(); ++i) {
+      const auto& match = matches[i];
+      build_rows_[i] = JoinRowRef{.chunk = kNoChunk, .row = 0};
+      if (match.end > match.begin) {
+        build_rows_[i] = table_rows[match.begin];
+        arrow::bit_util::SetBit(mask->mutable_data(), Narrow<int64_t>(i));
+      }
+    }
+    ARROW_ASSIGN_OR_RAISE(const arrow::ArrayVector build, GatherBuild<true>(rows));
+    if (profile() != nullptr) {
+      profile()->Add("masked_window_rows", MetricUnit::kCount, rows);
+    }
+    return Batch{.data = Assemble(probe->columns(), build, rows),
+                 .selection = std::make_shared<arrow::BooleanArray>(rows, std::move(mask))};
+  }
+  // Every row matched. No selection or NULL build slots are needed.
   for (std::size_t i = 0; i < matches.size(); ++i) {
     build_rows_[i] = table_rows[matches[i].begin];
   }
   ARROW_ASSIGN_OR_RAISE(const arrow::ArrayVector build, GatherBuild<false>(rows));
-  const std::shared_ptr<arrow::RecordBatch> probe = batch_.data->Slice(begin, rows);
   return ApplyResiduals(Batch{.data = Assemble(probe->columns(), build, rows), .selection = {}});
 }
 

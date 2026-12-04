@@ -23,6 +23,7 @@
 
 #include "antb1/common/narrow.h"
 #include "antb1/exec/filter.h"
+#include "antb1/exec/join_table.h"
 #include "antb1/exec/like.h"
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/table.h"
@@ -396,14 +397,30 @@ class KeyScanFilter final : public plan::ScanFilter {
     if (offset < 0 || offset > std::numeric_limits<int64_t>::max() - values.rows) {
       return arrow::Status::Invalid("a scan filter's offset is outside the selection: ", offset);
     }
-    if (const auto range = filter_->dense_range(); use_dense_range_ && range) {
+    if (filter_->has_exact_bitmap()) {
+      const auto contains = [&](int64_t key) { return filter_->ContainsExact(key); };
       switch (values.array->type_id()) {
         case arrow::Type::INT32:
-          return ApplyRange(static_cast<const arrow::Int32Array&>(*values.array), *range, offset,
-                            selected);
+          return ApplyInteger(static_cast<const arrow::Int32Array&>(*values.array), contains,
+                              offset, selected);
         case arrow::Type::INT64:
-          return ApplyRange(static_cast<const arrow::Int64Array&>(*values.array), *range, offset,
-                            selected);
+          return ApplyInteger(static_cast<const arrow::Int64Array&>(*values.array), contains,
+                              offset, selected);
+        default:
+          break;
+      }
+    }
+    if (const auto range = filter_->dense_range(); use_dense_range_ && range) {
+      const auto contains = [&](int64_t key) {
+        return key >= range->first && key <= range->second;
+      };
+      switch (values.array->type_id()) {
+        case arrow::Type::INT32:
+          return ApplyInteger(static_cast<const arrow::Int32Array&>(*values.array), contains,
+                              offset, selected);
+        case arrow::Type::INT64:
+          return ApplyInteger(static_cast<const arrow::Int64Array&>(*values.array), contains,
+                              offset, selected);
         default:
           break;
       }
@@ -458,17 +475,16 @@ class KeyScanFilter final : public plan::ScanFilter {
   }
 
  private:
-  template <typename Array>
-  arrow::Status ApplyRange(const Array& array, std::pair<int64_t, int64_t> range, int64_t offset,
-                           std::uint8_t* selected) const {
+  template <typename Array, typename Contains>
+  arrow::Status ApplyInteger(const Array& array, const Contains& contains, int64_t offset,
+                             std::uint8_t* selected) const {
     const auto* values = array.raw_values();
     const auto* validity = array.null_bitmap_data();
     int64_t dropped = 0;
     constexpr int64_t kRowsPerByte = 8;
     int64_t row = 0;
     const auto keep_row = [&](int64_t i) {
-      return (validity == nullptr || BitAt(validity, array.offset() + i)) &&
-             values[i] >= range.first && values[i] <= range.second;
+      return (validity == nullptr || BitAt(validity, array.offset() + i)) && contains(values[i]);
     };
     const auto apply_one = [&](int64_t i) {
       const int64_t bit = offset + i;
@@ -504,6 +520,84 @@ class KeyScanFilter final : public plan::ScanFilter {
   std::vector<int> columns_;
   std::shared_ptr<std::atomic<int64_t>> dropped_;  // nullptr: the scan is not counting
   bool use_dense_range_;
+};
+
+constexpr int64_t kMissingPeriod = std::numeric_limits<int64_t>::min();
+
+bool RouteInteger(const arrow::DataType& type) {
+  return type.id() == arrow::Type::INT32 || type.id() == arrow::Type::INT64;
+}
+
+int64_t RouteIntegerAt(const arrow::Array& array, int64_t row) {
+  return array.type_id() == arrow::Type::INT32
+             ? static_cast<const arrow::Int32Array&>(array).Value(row)
+             : static_cast<const arrow::Int64Array&>(array).Value(row);
+}
+
+class PeriodScanFilter final : public plan::ScanFilter {
+ public:
+  PeriodScanFilter(std::shared_ptr<const PeriodRoutes> routes, int column)
+      : routes_(std::move(routes)), columns_{column} {}
+
+  [[nodiscard]] const std::vector<int>& columns() const override { return columns_; }
+  [[nodiscard]] std::shared_ptr<arrow::Field> mapped_field() const override {
+    return routes_->field;
+  }
+  arrow::Status Apply(int /*column*/, const plan::ScanValues& /*values*/, int64_t /*offset*/,
+                      std::uint8_t* /*selected*/) const override {
+    return arrow::Status::Invalid("a period scan filter must return its mapped values");
+  }
+  arrow::Result<std::shared_ptr<arrow::Array>> Map(const plan::ScanValues& values,
+                                                   std::uint8_t* selected,
+                                                   arrow::MemoryPool* pool) const override {
+    if (!values.array || !RouteInteger(*values.array->type()) ||
+        values.rows != values.array->length()) {
+      return arrow::Status::Invalid("a period scan filter needs a fixed-width integer key");
+    }
+    if (values.array->type_id() == arrow::Type::INT32) {
+      return MapValues(static_cast<const arrow::Int32Array&>(*values.array), selected, pool);
+    }
+    return MapValues(static_cast<const arrow::Int64Array&>(*values.array), selected, pool);
+  }
+
+ private:
+  template <typename Array>
+  arrow::Result<std::shared_ptr<arrow::Array>> MapValues(const Array& keys, std::uint8_t* selected,
+                                                         arrow::MemoryPool* pool) const {
+    if (routes_->field->type()->id() == arrow::Type::INT32) {
+      arrow::Int32Builder out(pool);
+      return MapInto(keys, selected, out);
+    }
+    arrow::Int64Builder out(pool);
+    return MapInto(keys, selected, out);
+  }
+
+  template <typename Array, typename Builder>
+  arrow::Result<std::shared_ptr<arrow::Array>> MapInto(const Array& keys, std::uint8_t* selected,
+                                                       Builder& out) const {
+    ARROW_RETURN_NOT_OK(out.Reserve(keys.length()));
+    const auto* values = routes_->values->data_as<int64_t>();
+    const auto span =
+        static_cast<std::uint64_t>(routes_->values->size() / int64_t{sizeof(int64_t)});
+    const auto first = static_cast<std::uint64_t>(routes_->first);
+    const bool nullable = keys.null_count() != 0;
+    for (int64_t row = 0; row < keys.length(); ++row) {
+      if (!BitAt(selected, row)) {
+        continue;
+      }
+      const auto slot =
+          nullable && keys.IsNull(row) ? span : static_cast<std::uint64_t>(keys.Value(row)) - first;
+      if (slot >= span || values[slot] == kMissingPeriod) {
+        arrow::bit_util::ClearBit(selected, row);
+      } else {
+        out.UnsafeAppend(static_cast<Builder::value_type>(values[slot]));
+      }
+    }
+    return out.Finish();
+  }
+
+  std::shared_ptr<const PeriodRoutes> routes_;
+  std::vector<int> columns_;
 };
 
 // What `p` adds to its column's cost. A predicate on a fixed-width column adds nothing a late
@@ -676,6 +770,48 @@ class BothScanFilters : public plan::ScanFilter {
 };
 
 }  // namespace
+
+arrow::Result<std::shared_ptr<const PeriodRoutes>> MakePeriodRoutes(const JoinTable& table,
+                                                                    arrow::MemoryPool* pool) {
+  constexpr int64_t kMaxRouteSpan = 65'536;
+  const auto& spec = table.spec();
+  const auto& schema = *spec.schema();
+  const int64_t span = table.key_span();
+  if (!table.unique() || span <= 0 || span > kMaxRouteSpan || spec.keys().size() != 1 ||
+      spec.keys().front().index != 0 || schema.num_fields() != 2 ||
+      !RouteInteger(*schema.field(0)->type()) || !RouteInteger(*schema.field(1)->type()) ||
+      !spec.retains(1)) {
+    return nullptr;
+  }
+  const auto& chunks = table.chunks();
+  int64_t first = std::numeric_limits<int64_t>::max();
+  for (const auto& ref : table.rows()) {
+    first = std::min(first, RouteIntegerAt(*chunks[ref.chunk]->column(0), ref.row));
+  }
+  ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Buffer> values,
+                        arrow::AllocateBuffer(span * int64_t{sizeof(int64_t)}, pool));
+  auto* slots = values->mutable_data_as<int64_t>();
+  std::fill_n(slots, span, kMissingPeriod);
+  for (const auto& ref : table.rows()) {
+    const auto& batch = *chunks[ref.chunk];
+    const auto& period = *batch.column(1);
+    if (period.IsNull(ref.row)) {
+      return nullptr;
+    }
+    const int64_t value = RouteIntegerAt(period, ref.row);
+    if (value == kMissingPeriod) {
+      return nullptr;
+    }
+    slots[RouteIntegerAt(*batch.column(0), ref.row) - first] = value;
+  }
+  return std::make_shared<const PeriodRoutes>(
+      PeriodRoutes{.first = first, .values = std::move(values), .field = schema.field(1)});
+}
+
+std::shared_ptr<const plan::ScanFilter> MakePeriodScanFilter(
+    std::shared_ptr<const PeriodRoutes> routes, int column) {
+  return std::make_shared<PeriodScanFilter>(std::move(routes), column);
+}
 
 bool PushableToScan(const plan::Predicate& predicate) {
   switch (predicate.kind) {

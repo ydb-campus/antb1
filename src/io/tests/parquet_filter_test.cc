@@ -452,6 +452,60 @@ TEST_P(ParquetFilterTest, ReturnsTheRowsThatPassAsAScanWithoutAFilter) {
   }
 }
 
+TEST_P(ParquetFilterTest, AppendsMappedValuesInSelectedRowOrder) {
+  class Mapper final : public plan::ScanFilter {
+   public:
+    const std::vector<int>& columns() const override { return columns_; }
+    std::shared_ptr<arrow::Field> mapped_field() const override {
+      return arrow::field("mapped", arrow::int64(), false);
+    }
+    arrow::Status Apply(int /*column*/, const plan::ScanValues& /*values*/, int64_t /*offset*/,
+                        std::uint8_t* /*selected*/) const override {
+      return arrow::Status::Invalid("expected the mapped path");
+    }
+    arrow::Result<std::shared_ptr<arrow::Array>> Map(const plan::ScanValues& values,
+                                                     std::uint8_t* selected,
+                                                     arrow::MemoryPool* pool) const override {
+      const auto& keys = static_cast<const arrow::Int64Array&>(*values.array);
+      arrow::Int64Builder mapped(pool);
+      for (int64_t row = 0; row < keys.length(); ++row) {
+        if (keys.IsNull(row) || keys.Value(row) % 3 != 0) {
+          arrow::bit_util::ClearBit(selected, row);
+        } else {
+          ARROW_RETURN_NOT_OK(mapped.Append(keys.Value(row) / 3));
+        }
+      }
+      return mapped.Finish();
+    }
+
+   private:
+    std::vector<int> columns_{1};
+  };
+  const auto table = Open(Write(GetParam()));
+  const std::vector<int> fields{7, 3};
+  constexpr int64_t kBatchSize = 7;
+  auto plain = table->ScanPart(0, fields, kBatchSize);
+  ASSERT_TRUE(plain.ok()) << plain.status();
+  const auto expected =
+      Expected(*Drain(**plain, kBatchSize), {1},
+               {[](const Value& value) { return !value.null && value.integer % 3 == 0; }});
+  ASSERT_GT(expected->num_rows(), 0);
+  auto routed = table->ScanPart(0, fields, kBatchSize, arrow::default_memory_pool(),
+                                std::make_shared<Mapper>(), false, 1);
+  ASSERT_TRUE(routed.ok()) << routed.status();
+  const auto got = Drain(**routed, kBatchSize);
+  ASSERT_EQ(got->num_columns(), 2);
+  EXPECT_TRUE(got->column(0)->Equals(*expected->column(0)));
+  arrow::Int64Builder values;
+  for (const auto& chunk : expected->column(1)->chunks()) {
+    const auto& keys = static_cast<const arrow::Int64Array&>(*chunk);
+    for (int64_t i = 0; i < keys.length(); ++i) {
+      ASSERT_TRUE(values.Append(keys.Value(i) / 3).ok());
+    }
+  }
+  EXPECT_TRUE(got->column(1)->Equals(arrow::ChunkedArray(values.Finish().ValueOrDie())));
+}
+
 // A projection in another order, a filter on a column not output first, and no column at all
 // but the filter's (rows counted only through a filter column).
 // Which read a string column takes, per encoding (ADR 0020). The three cases above compare the

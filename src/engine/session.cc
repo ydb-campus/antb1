@@ -155,15 +155,18 @@ arrow::Result<QueryResult> Session::Execute(std::string_view sql) {
                                                    &result.timings, &fallback));
   const auto t0 = Clock::now();
   result.memory = memory_;
-  auto run =
-      [&](const plan::LogicalPlan& chosen,
-          std::atomic<bool>* ready_probe_used) -> arrow::Result<std::shared_ptr<arrow::Table>> {
+  auto run = [&](const plan::LogicalPlan& chosen, std::atomic<bool>* speculative_memory_used)
+      -> arrow::Result<std::shared_ptr<arrow::Table>> {
     exec::ExecContext ctx{.pool = memory_.get(),
                           .batch_size = options_.batch_size,
                           .executor = pool_.get(),
                           .threads = options_.threads,
                           .budget = memory_.get(),
-                          .ready_probe_used = ready_probe_used};
+                          .ready_probe_used = speculative_memory_used,
+                          .composite_filter_used = speculative_memory_used,
+                          .shared_window_used = speculative_memory_used,
+                          .partitioned_set_used = speculative_memory_used,
+                          .multi_part_grouping_used = speculative_memory_used};
     ARROW_ASSIGN_OR_RAISE(auto op, exec::BuildPhysicalPlan(chosen));
     return exec::Drain(*op, ctx);
   };
@@ -179,14 +182,16 @@ arrow::Result<QueryResult> Session::Execute(std::string_view sql) {
 }
 
 arrow::Result<std::string> Session::Explain(std::string_view sql) {
+  plan::LogicalPlan fallback;
   ARROW_ASSIGN_OR_RAISE(auto logical,
-                        ParseAndBind(sql, catalog_, BindOptionsOf(options_), nullptr));
+                        ParseAndBind(sql, catalog_, BindOptionsOf(options_), nullptr, &fallback));
   return plan::Explain(logical);
 }
 
 arrow::Result<std::string> Session::ExplainPhysical(std::string_view sql) {
+  plan::LogicalPlan fallback;
   ARROW_ASSIGN_OR_RAISE(auto logical,
-                        ParseAndBind(sql, catalog_, BindOptionsOf(options_), nullptr));
+                        ParseAndBind(sql, catalog_, BindOptionsOf(options_), nullptr, &fallback));
   exec::ProfileNode root;
   // The operator tree is built and dropped: it is the plan-time build of the plan that names every
   // node and records what the planner decided (physical_planner.cc's Builder), and nothing here
@@ -206,7 +211,7 @@ arrow::Result<QueryProfile> Session::ExplainAnalyze(std::string_view sql) {
   memory_->ResetPeak();
   const auto t0 = Clock::now();
   auto run = [&](const plan::LogicalPlan& chosen,
-                 std::atomic<bool>* ready_probe_used) -> arrow::Result<int64_t> {
+                 std::atomic<bool>* speculative_memory_used) -> arrow::Result<int64_t> {
     profile.root = std::make_shared<exec::ProfileNode>();
     ARROW_ASSIGN_OR_RAISE(auto op, exec::BuildPhysicalPlan(chosen, profile.root.get()));
     exec::ExecContext ctx{.pool = memory_.get(),
@@ -214,7 +219,11 @@ arrow::Result<QueryProfile> Session::ExplainAnalyze(std::string_view sql) {
                           .executor = pool_.get(),
                           .threads = options_.threads,
                           .budget = memory_.get(),
-                          .ready_probe_used = ready_probe_used};
+                          .ready_probe_used = speculative_memory_used,
+                          .composite_filter_used = speculative_memory_used,
+                          .shared_window_used = speculative_memory_used,
+                          .partitioned_set_used = speculative_memory_used,
+                          .multi_part_grouping_used = speculative_memory_used};
     ARROW_ASSIGN_OR_RAISE(auto table, exec::Drain(*op, ctx));
     return table->num_rows();
   };

@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 
 #include <arrow/array/array_primitive.h>
 #include <arrow/memory_pool.h>
@@ -31,6 +32,7 @@ namespace antb1::exec {
 
 class MemoryBudget;
 class ProfileNode;
+struct RankNeighborLayout;
 
 // A shared producer can change the lookup's build or select more rows on its probe.
 enum class CombinedJoinFilter : std::uint8_t { kOrdinary, kUnchangedBuild, kWidenedBuild };
@@ -57,7 +59,25 @@ struct ExecContext {
   // before fetching speculative probe input, including when only the backend limits allocations.
   // A null pointer requests serial probes (the retry, or a caller without a retry boundary).
   std::atomic<bool>* ready_probe_used = nullptr;
+  // Set when a join build retains an optional composite filter. A null pointer skips the filter.
+  // A caller can use the same retry flag for the filter and probe lookahead.
+  std::atomic<bool>* composite_filter_used = nullptr;
+  // Set once a shared window result is retained. A null pointer requests the
+  // existing aggregate-only sharing path.
+  std::atomic<bool>* shared_window_used = nullptr;
+  // Test seam: lower the cap for one adaptive window and its already-retained input.
+  std::optional<int64_t> shared_window_retention_limit = std::nullopt;
+  // Only a shared window producer can publish a sorted layout for its readers.
+  RankNeighborLayout* rank_neighbors = nullptr;
+  // Set when a set operation uses partition windows. Without a retry boundary, use its
+  // streaming implementation for a bounded query.
+  std::atomic<bool>* partitioned_set_used = nullptr;
+  // Set when a group task retains partial sums across parts. A null flag uses per-part grouping.
+  std::atomic<bool>* multi_part_grouping_used = nullptr;
 };
+
+// A guarded join order exceeded its intermediate build size. Retry the original logical plan.
+[[nodiscard]] bool JoinReassociationRejected(const arrow::Status& status);
 
 // Rows flowing from one operator to the next: the columns and, optionally, a selection. A selection
 // is a boolean array of the batch's length without NULLs; a row takes part only where it is true.

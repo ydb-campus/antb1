@@ -38,6 +38,7 @@
 namespace antb1::exec {
 
 class ProfileNode;
+struct PeriodRoutes;
 
 // The build row of a one-row join as constant columns, one per column of the build input, each of
 // `rows` rows (at most ExecContext::batch_size, fewer when the row's VARCHAR values are long: the
@@ -135,18 +136,27 @@ class JoinBuild {
   // The marks of the table's rows while it holds them, for the probes to mark into and for the
   // join to read once they are done; nullptr unless PrepareMarks made them.
   [[nodiscard]] JoinMarks* marks() const { return marks_.get(); }
+  void SetRejectFields(std::pair<int, int> fields) { reject_fields_ = fields; }
+  [[nodiscard]] const auto& reject_fields() const { return reject_fields_; }
+  [[nodiscard]] JoinMarks* rejected() const { return rejected_.get(); }
   // A one-row join's values, while it holds its table; nullptr for any other kind.
   [[nodiscard]] const std::shared_ptr<const OneRowValues>& values() const { return values_; }
   [[nodiscard]] const std::shared_ptr<const JoinBuildSpec>& spec() const { return spec_; }
   [[nodiscard]] plan::JoinKind kind() const { return kind_; }
   void SetProbeBuild(std::shared_ptr<JoinBuild> build) { probe_build_ = std::move(build); }
+  void EnablePeriodRouting() { route_periods_ = true; }
+  void SetBuildRowLimit(std::optional<int64_t> limit) { build_row_limit_ = limit; }
+  [[nodiscard]] const std::shared_ptr<const PeriodRoutes>& period_routes() const {
+    return period_routes_;
+  }
   [[nodiscard]] const JoinBuild* probe_build() const { return probe_build_.get(); }
   [[nodiscard]] bool ProbeBuildIsEmpty() const;
 
  private:
   arrow::Status BuildTable(ExecContext& ctx);
   // The batches of the drained input that have selected rows, their vector charged to `memory`.
-  arrow::Result<std::vector<Batch>> DrainInput(ExecContext& ctx, MemoryReservation& memory);
+  arrow::Result<std::vector<Batch>> DrainInput(ExecContext& ctx, MemoryReservation& memory,
+                                               std::atomic<int64_t>* remaining);
 
   std::shared_ptr<const JoinBuildSpec> spec_;
   std::shared_ptr<const PartPipeline> pipeline_;  // a pipeline input, of num_parts_ parts
@@ -157,11 +167,16 @@ class JoinBuild {
   ProfileNode* profile_;
   plan::JoinKind kind_;
   std::optional<int> verify_dimension_business_field_;
+  std::optional<int64_t> build_row_limit_;
   std::shared_ptr<const JoinTable> table_;
   std::shared_ptr<const JoinColumns> columns_;
   std::shared_ptr<const OneRowValues> values_;
   std::unique_ptr<JoinMarks> marks_;
+  std::optional<std::pair<int, int>> reject_fields_;
+  std::unique_ptr<JoinMarks> rejected_;
   std::shared_ptr<const KeyFilter> key_filter_;
+  std::shared_ptr<const PeriodRoutes> period_routes_;
+  bool route_periods_ = false;
   bool needs_pruning_retry_ = false;
 };
 
@@ -265,10 +280,10 @@ class BuildRowEmitter {
 //
 // - Inner. Output: the left input's columns, then the right input's (whichever side builds); the
 //   build's columns are nullable.
-//   - A build of unique keys (the 1:1 path): each window of at most batch_size rows of a probe
-//     batch is a slice of it, not a copy, selected where its rows matched (a row the probe batch
-//     does not select matches nothing), with the build's columns gathered by match and NULL
-//     elsewhere; a window without a match is skipped.
+//   - A build of unique keys (the 1:1 path): fully matched windows keep the probe slice.
+//     A chain feeding live-column compaction can also keep densely matched windows as probe
+//     slices with selections, gathering NULL build slots for misses. Otherwise, gather the
+//     matching rows into a compact batch. A window without a match is skipped.
 //   - Otherwise (1:N): the probe columns are taken (Take) and the build columns gathered for each
 //     (probe row, match) pair; no selection.
 //   - Residuals (BOOLEAN expressions over the output columns, in order): each is evaluated on the
@@ -379,6 +394,8 @@ class HashJoinOperator final : public Operator {
   // The only build column an immediate grouped aggregate reads. Such a consumer can use a
   // selection over the original probe columns instead of taking the matched rows into a batch.
   void UseGroupedLookup(int field) { grouped_lookup_ = field; }
+  // The probe chain ends at a grouped compute that compacts only live input columns.
+  void KeepDenseProbe() { keep_dense_probe_ = true; }
 
   [[nodiscard]] const std::shared_ptr<arrow::Schema>& output_schema() const override {
     return schema_;
@@ -434,7 +451,7 @@ class HashJoinOperator final : public Operator {
   // residuals; batch_ is cleared at its end).
   arrow::Result<std::optional<Batch>> NextOutput();
   arrow::Result<std::optional<Batch>> NextWindow();
-  // The matched rows of a window most of whose rows found nothing, gathered alone: NextWindow's
+  // The matched rows of a window with enough misses to justify copying the probe: NextWindow's
   // other half, which gathers the build for the whole window and masks the rest off (ADR 0026's
   // C8).
   arrow::Result<std::optional<Batch>> CompactWindow(int64_t begin,
@@ -545,6 +562,7 @@ class HashJoinOperator final : public Operator {
   // marks and, once its input ends, emits the build rows no probe row matched through tail_rows_
   // before it releases the build (ADR 0037's OJ2).
   bool own_tail_ = false;
+  bool keep_dense_probe_ = false;
   bool bounded_consumer_ = false;
   bool tailing_ = false;  // its input ended and tail_rows_ is emitting
   BuildRowEmitter tail_rows_;

@@ -11,6 +11,7 @@
 #include <optional>
 #include <ranges>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -414,6 +415,105 @@ std::optional<int64_t> AntiSurvivorEstimate(const JoinNode& anti, int64_t probe_
   return Int128ToInt64(Int128{probe_rows} * (*domain - *build_rows) / *domain);
 }
 
+int64_t FilteredDimensionRows(const LogicalNode& node, int64_t rows, RowEstimates& estimates) {
+  const auto* filter = std::get_if<FilterNode>(&node);
+  const auto* scan = filter == nullptr ? nullptr : std::get_if<ScanNode>(filter->input.get());
+  if (scan == nullptr || scan->table == nullptr || scan->ids.size() != scan->fields.size()) {
+    return rows;
+  }
+  int64_t kept = rows;
+  for (const Predicate& predicate : filter->predicates) {
+    if (!predicate.column) {
+      continue;
+    }
+    const auto at = std::ranges::find(scan->ids, predicate.column->id);
+    if (at == scan->ids.end()) {
+      continue;
+    }
+    const int field = scan->fields[Narrow<std::size_t>(at - scan->ids.begin())];
+    const auto range = estimates.Range(scan->table, field);
+    kept = std::min(
+        kept, PredicateRows(rows, predicate, range, ColumnDomain(*scan->table, field, range)));
+  }
+  return kept;
+}
+
+bool CanReassociate(const JoinNode& join) {
+  return IsOrdinaryEquijoin(join) && !join.prepare_probe_build_first &&
+         !join.shared_group_prefilter && !join.routes_periods && !join.build_row_limit;
+}
+
+// (A LEFT JOIN B) INNER JOIN C on B's columns rejects the NULL-extended rows
+// of B. Build the A/B join from the smaller B/C result when the estimates
+// predict a reduction. Bind by column ID until the final position resolution.
+LogicalNodePtr ReassociateNullRejectedLeftJoin(const LogicalNodePtr& node, RowEstimates& estimates,
+                                               int64_t build_ratio) {
+  LogicalNodePtr current = MapInputs(node, [&](const LogicalNodePtr& input) {
+    return ReassociateNullRejectedLeftJoin(input, estimates, build_ratio);
+  });
+  const auto* inner = std::get_if<JoinNode>(current.get());
+  if (inner == nullptr || inner->kind != JoinKind::kInner || inner->keys.size() != 1 ||
+      !CanReassociate(*inner)) {
+    return current;
+  }
+  const auto* outer = std::get_if<JoinNode>(inner->left.get());
+  const bool outer_on_left = outer != nullptr && outer->kind == JoinKind::kLeft;
+  if (!outer_on_left) {
+    outer = std::get_if<JoinNode>(inner->right.get());
+  }
+  if (outer == nullptr || outer->kind != JoinKind::kLeft || !CanReassociate(*outer) ||
+      !IsTotalJoinInput(*outer->left) || !IsTotalJoinInput(*outer->right)) {
+    return current;
+  }
+  const auto& dimension = outer_on_left ? inner->right : inner->left;
+  if (!IsTotalJoinInput(*dimension)) {
+    return current;
+  }
+  const auto padded_ids = OutputIds(*outer->right);
+  const JoinKey& key = inner->keys.front();
+  const ColumnId id = (outer_on_left ? key.left : key.right).id;
+  if (!std::ranges::contains(padded_ids, id)) {
+    return current;
+  }
+  const auto domain = DistinctValues(*outer->right, std::span(&id, 1));
+  const auto build_rows = estimates.Rows(*outer->right);
+  const auto preserved_rows = estimates.Rows(*outer->left);
+  const auto unfiltered_dimension_rows = estimates.Rows(*dimension);
+  if (!domain || !build_rows || !preserved_rows || !unfiltered_dimension_rows) {
+    return current;
+  }
+  const int64_t dimension_rows =
+      FilteredDimensionRows(*dimension, *unfiltered_dimension_rows, estimates);
+  if (dimension_rows >= *domain || dimension_rows >= *build_rows) {
+    return current;
+  }
+  const auto reduced = Int128ToInt64(Int128{*build_rows} * dimension_rows / *domain);
+  // An extra pass over B must buy a smaller hash build. Bound that build during execution,
+  // since skew and duplicates can invalidate the estimate from the column's range.
+  const int64_t build_limit = std::min(*build_rows, *preserved_rows) / 2;
+  if (!reduced || *reduced > build_limit ||
+      ChooseBuildSide(preserved_rows, reduced, build_ratio) != BuildSide::kRight) {
+    return current;
+  }
+  JoinNode below = *inner;
+  (outer_on_left ? below.left : below.right) = outer->right;
+  below.left_input_estimate = outer_on_left ? build_rows : dimension_rows;
+  below.right_input_estimate = outer_on_left ? dimension_rows : build_rows;
+  below.build = ChooseBuildSide(below.left_input_estimate, below.right_input_estimate, build_ratio);
+  below.estimate = reduced;
+  below.needed_above.clear();
+  JoinNode above = *outer;
+  above.kind = JoinKind::kInner;
+  above.right = Make(std::move(below));
+  above.left_input_estimate = preserved_rows;
+  above.right_input_estimate = reduced;
+  above.build = BuildSide::kRight;
+  above.build_row_limit = build_limit;
+  above.estimate = inner->estimate;
+  above.needed_above.clear();
+  return Make(std::move(above));
+}
+
 LogicalNodePtr ReassociatePreservedJoins(const LogicalNodePtr& node, JoinKind kind,
                                          RowEstimates& estimates) {
   LogicalNodePtr current = MapInputs(node, [&](const LogicalNodePtr& input) {
@@ -522,6 +622,7 @@ class ComputeSafety {
  public:
   enum class Use : std::uint8_t { kFilter, kSharedProducer, kScalarKey };
   Use use = Use::kFilter;
+  bool use_aggregate_extrema = false;
 
   bool Total(const Expr& expr, const LogicalNodePtr& input) {
     if (std::holds_alternative<ColumnExpr>(expr.node) ||
@@ -641,6 +742,38 @@ class ComputeSafety {
         const auto index = Narrow<std::size_t>(at - project->ids.begin());
         return RangeFor(project->input, project->columns.at(index).id);
       }
+      // Group outputs keep the input key's non-NULL bounds. Grouping sets can
+      // also produce NULL, which does not widen the range of non-NULL operands.
+      const auto aggregate_range = [&](const auto& group) -> const ColumnRange* {
+        if constexpr (requires { group.key_ids; }) {
+          const auto at = std::ranges::find(group.key_ids, id);
+          if (at != group.key_ids.end()) {
+            const auto index = Narrow<std::size_t>(at - group.key_ids.begin());
+            return RangeFor(group.input, group.keys.at(index).id);
+          }
+        }
+        if (!use_aggregate_extrema) {
+          return nullptr;
+        }
+        const auto call = std::ranges::find(group.aggregates, id, &AggregateCall::id);
+        if (call == group.aggregates.end() ||
+            (call->kind != AggKind::kMin && call->kind != AggKind::kMax) || !call->arg) {
+          return nullptr;
+        }
+        // Every non-NULL extremum was an input value, including in a rollup.
+        return RangeFor(group.input, call->arg->id);
+      };
+      if (const auto* group = std::get_if<GroupAggregateNode>(node.get())) {
+        return aggregate_range(*group);
+      }
+      if (const auto* group = std::get_if<GroupingSetsNode>(node.get())) {
+        return aggregate_range(*group);
+      }
+      if (use_aggregate_extrema) {
+        if (const auto* aggregate = std::get_if<AggregateNode>(node.get())) {
+          return aggregate_range(*aggregate);
+        }
+      }
     }
     if (const auto* join = std::get_if<JoinNode>(node.get());
         join != nullptr && (join->kind == JoinKind::kInner ||
@@ -662,6 +795,12 @@ class ComputeSafety {
       it->second = ColumnRangeOf(*scan->table, field);
     }
     return &it->second;
+  }
+
+  bool IntegerCastFits(const Expr& operand, LogicalType type, const LogicalNodePtr& input) {
+    const auto bounds = OperandBounds(operand, input, operand.type);
+    const auto target = RangeOf(type);
+    return bounds && bounds->min >= target.min && bounds->max <= target.max;
   }
 
  private:
@@ -701,6 +840,19 @@ class ComputeSafety {
                use == Use::kScalarKey && cast != nullptr &&
                IsExactWidening(cast->operand->type, expr.type)) {
       return OperandBounds(*cast->operand, input, target);
+    } else if (const auto* op = std::get_if<ArithExpr>(&expr.node);
+               use == Use::kScalarKey && op != nullptr && op->op == ArithOp::kModulo &&
+               IsInteger(expr.type)) {
+      const auto* divisor = std::get_if<ConstantExpr>(&op->right->node);
+      const auto* value = divisor == nullptr ? nullptr : std::get_if<Int128>(&divisor->value.value);
+      const auto operand = OperandBounds(*op->left, input, expr.type);
+      if (value == nullptr || *value <= 0 || *value > RangeOf(expr.type).max || !operand) {
+        return std::nullopt;
+      }
+      // A positive divisor bounds the magnitude and the remainder has the dividend's sign.
+      const Int128 magnitude = *value - 1;
+      bounds = {.min = std::min(Int128{0}, std::max(operand->min, -magnitude)),
+                .max = std::max(Int128{0}, std::min(operand->max, magnitude))};
     } else if (const auto* arms = std::get_if<CaseExpr>(&expr.node);
                arms != nullptr && arms->thens.size() == arms->whens.size() &&
                std::ranges::all_of(arms->whens, [](const ExprPtr& when) { return !when; })) {
@@ -1999,6 +2151,11 @@ LogicalNodePtr RewriteAggregateWindow(const LogicalNodePtr& root) {
 
 }  // namespace
 
+LogicalNodePtr PruneForMaterialization(const LogicalNodePtr& producer) {
+  const auto outputs = OutputIds(*producer);
+  return ResolveSubtreePositions(Prune(producer, Needed(outputs.begin(), outputs.end())));
+}
+
 // These tests read already computed columns and can evaluate every value of their bound types.
 bool CanSkipPredicate(const Predicate& p) {
   using enum Predicate::Kind;
@@ -2093,6 +2250,16 @@ bool CanPrecomputeScalarKey(const Expr& expr, const LogicalNodePtr& input) {
   return SafeScalarOperand(expr, input, false);
 }
 
+bool CanEvaluateScalarDomainArithmetic(const std::set<const Expr*>& operands,
+                                       const LogicalNodePtr& source) {
+  ComputeSafety safety;
+  safety.use = ComputeSafety::Use::kScalarKey;
+  safety.use_aggregate_extrema = true;
+  return std::ranges::all_of(operands, [&](const Expr* expr) {
+    return IsInteger(expr->type) && safety.Arithmetic(*expr, source);
+  });
+}
+
 namespace {
 
 bool IsDeterministic(Function function) {
@@ -2172,6 +2339,20 @@ bool CanEvaluateUnboundProjection(const Expr& expr, const LogicalNodePtr& input)
   return range != nullptr && range->exact &&
          (range->non_null == 0 ||
           (range->min && *range->min >= target.min && range->max && *range->max <= target.max));
+}
+
+bool CanEvaluateBoundedRemainderCast(const Expr& expr, const LogicalNodePtr& input) {
+  const auto* cast = std::get_if<CastExpr>(&expr.node);
+  if (cast == nullptr || !IsInteger(cast->operand->type) || !IsInteger(expr.type)) {
+    return false;
+  }
+  const auto* op = std::get_if<ArithExpr>(&cast->operand->node);
+  if (op == nullptr || op->op != ArithOp::kModulo) {
+    return false;
+  }
+  ComputeSafety safety;
+  safety.use = ComputeSafety::Use::kScalarKey;
+  return safety.IntegerCastFits(*cast->operand, expr.type, input);
 }
 
 GroupFilterContext GroupFilterContext::ForInput(const LogicalNode& parent) const {
@@ -2254,6 +2435,531 @@ LogicalNodePtr SharedConsumerFilters::PushGroupKey(const LogicalNodePtr& produce
   return state.pushed_group_keys.empty() ? producer : ResolveSubtreePositions(filtered);
 }
 
+namespace {
+
+constexpr int64_t kMinFactToLookupRows = 32;
+
+// A reader may restrict a group key with an ordinary inner join to a filtered lookup.
+// Check the whole lookup path before evaluating a copy ahead of the shared build.
+std::optional<int64_t> FilteredLookupRows(const LogicalNodePtr& input) {
+  bool filtered = false;
+  const LogicalNode* node = input.get();
+  while (const auto* filter = std::get_if<FilterNode>(node)) {
+    if (!std::ranges::all_of(filter->predicates, CanSkipPredicate)) {
+      return std::nullopt;
+    }
+    filtered |= !filter->predicates.empty();
+    node = filter->input.get();
+  }
+  const auto* scan = std::get_if<ScanNode>(node);
+  return filtered && scan != nullptr && scan->table != nullptr ? scan->table->exact_row_count()
+                                                               : std::nullopt;
+}
+
+// Follow the chosen key through a shared aggregate into its fact scan. A membership test
+// may remove whole groups, so stop at checked expressions, aggregates or joins.
+LogicalNodePtr FilterSharedFact(const LogicalNodePtr& node, BoundColumn key,
+                                const LogicalNodePtr& lookup, const BoundColumn& lookup_key,
+                                int64_t lookup_rows, ComputeSafety& safety, bool grouped = false) {
+  if (node == nullptr) {
+    return node;
+  }
+  LogicalNodePtr input;
+  if (const auto* project = std::get_if<ProjectNode>(node.get())) {
+    const auto below = ThroughProject(*project, Predicate{.column = key}, true);
+    if (below && below->column) {
+      key = *below->column;
+      input = project->input;
+    }
+  } else if (const auto* group = std::get_if<GroupAggregateNode>(node.get());
+             group != nullptr && !grouped) {
+    const auto at = std::ranges::find(group->key_ids, key.id);
+    if (at != group->key_ids.end() && std::ranges::none_of(group->aggregates, CanFailOnGroup)) {
+      key = group->keys[Narrow<std::size_t>(at - group->key_ids.begin())];
+      input = group->input;
+      grouped = true;
+    }
+  } else if (const auto* filter = std::get_if<FilterNode>(node.get());
+             filter != nullptr && std::ranges::all_of(filter->predicates, CanSkipPredicate)) {
+    input = filter->input;
+  } else if (const auto* compute = std::get_if<ComputeNode>(node.get());
+             compute != nullptr && CanSkipCompute(*compute, &safety)) {
+    input = compute->input;
+  } else if (const auto* join = std::get_if<JoinNode>(node.get()); join != nullptr && grouped &&
+                                                                   join->kind == JoinKind::kInner &&
+                                                                   IsOrdinaryEquijoin(*join)) {
+    // Keep the fact scan on the probe pipeline and leave the existing lookup build intact.
+    const bool left = join->build == BuildSide::kRight;
+    const auto& probe = left ? join->left : join->right;
+    const auto& build = left ? join->right : join->left;
+    if (probe != nullptr && build != nullptr && KnownGroupEqualities(build, &safety).safe) {
+      const auto rewritten =
+          FilterSharedFact(probe, key, lookup, lookup_key, lookup_rows, safety, grouped);
+      if (rewritten != probe) {
+        return WithInputs(*node,
+                          left ? std::vector{rewritten, build} : std::vector{build, rewritten});
+      }
+    }
+  } else if (const auto* scan = std::get_if<ScanNode>(node.get());
+             scan != nullptr && grouped && scan->table != nullptr &&
+             std::ranges::contains(scan->ids, key.id)) {
+    // Price the additional lookup work against the raw fact scan. The lookup bound includes
+    // rows its own filters discard, and the fact scan must be large enough to repay a probe.
+    const int64_t fact_rows = scan->table->exact_row_count().value_or(0);
+    if (fact_rows > 0 && lookup_rows <= fact_rows / kMinFactToLookupRows) {
+      return Make(JoinNode{.kind = JoinKind::kSemi,
+                           .left = node,
+                           .right = lookup,
+                           .keys = {{.left = key, .right = lookup_key}},
+                           .shared_group_prefilter = true});
+    }
+  }
+  if (input == nullptr) {
+    return node;
+  }
+  auto rewritten = FilterSharedFact(input, key, lookup, lookup_key, lookup_rows, safety, grouped);
+  return rewritten == input ? node : WithInputs(*node, {std::move(rewritten)});
+}
+
+struct PeriodReader {
+  const LogicalNode* aggregate = nullptr;
+  const GroupAggregateNode* partial = nullptr;
+  LogicalNodePtr lookup;
+  std::vector<BoundColumn> lookup_columns;
+  // Each final grouping key is either a partial grouping key or a lookup column.
+  std::vector<int> partial_slots;
+  std::vector<std::optional<Constant>> equalities;
+  int date_slot = -1;
+  int64_t lookup_rows = 0;
+};
+
+struct PeriodOrigin {
+  const LogicalNode* node;
+  BoundColumn column;
+};
+
+std::optional<PeriodOrigin> PeriodColumn(const LogicalNode* node, const std::vector<ColumnId>& ids,
+                                         BoundColumn key) {
+  const auto slot = std::ranges::find(ids, key.id);
+  if (key.id == kNoColumnId || slot == ids.end()) {
+    return std::nullopt;
+  }
+  key.index = Narrow<int>(slot - ids.begin());
+  // A projection may rename or reorder a grouping key, but it must still read that key.
+  while (const auto* project = std::get_if<ProjectNode>(node)) {
+    const auto below = ThroughProject(*project, Predicate{.column = key}, true);
+    if (!below || !below->column) {
+      return std::nullopt;
+    }
+    key = *below->column;
+    node = project->input.get();
+  }
+  return PeriodOrigin{.node = node, .column = std::move(key)};
+}
+
+std::optional<PeriodReader> ReadPeriod(const LogicalNode* reader, const LogicalNode* parent,
+                                       const LogicalNode* outer) {
+  const auto* joined = std::get_if<JoinNode>(parent);
+  const auto* final = std::get_if<GroupAggregateNode>(outer);
+  if (joined == nullptr || joined->kind != JoinKind::kInner || joined->keys.size() != 1 ||
+      !IsOrdinaryEquijoin(*joined) || final == nullptr || final->aggregates.size() != 1 ||
+      final->keys.size() != final->key_ids.size()) {
+    return std::nullopt;
+  }
+  const bool left = joined->left.get() == reader;
+  if (!left && joined->right.get() != reader) {
+    return std::nullopt;
+  }
+  const auto& other = left ? joined->right : joined->left;
+  const auto rows = FilteredLookupRows(other);
+  const auto& equality = joined->keys.front();
+  const auto& date = left ? equality.left : equality.right;
+  const auto& lookup_key = left ? equality.right : equality.left;
+  const auto ids = OutputIds(*reader);
+  if (!rows || *rows < 0 || !ReadsSlot(date, ids) || date.type != lookup_key.type ||
+      ((!IsInteger(date.type) || date.type == LogicalType::kHugeInt) &&
+       date.type != LogicalType::kDate)) {
+    return std::nullopt;
+  }
+  const auto partial_date = PeriodColumn(reader, ids, date);
+  if (!partial_date) {
+    return std::nullopt;
+  }
+  const auto* partial = std::get_if<GroupAggregateNode>(partial_date->node);
+  if (partial == nullptr || partial->aggregates.size() != 1 ||
+      !std::cmp_less(partial_date->column.index, partial->keys.size())) {
+    return std::nullopt;
+  }
+  const auto& subtotal = partial->aggregates.front();
+  const auto& sum = final->aggregates.front();
+  const auto sum_argument = sum.arg ? PeriodColumn(reader, ids, *sum.arg) : std::nullopt;
+  // A build-side uniqueness guard bounds both plans by the fact row count. With narrow
+  // inputs this makes every subtotal and every merge order safe within the exact SUM range.
+  if (subtotal.kind != AggKind::kSum || !subtotal.arg || CanFailOnGroup(subtotal) ||
+      (!IsInteger(subtotal.arg->type) && subtotal.arg->type != LogicalType::kDecimal) ||
+      sum.kind != AggKind::kSum || !sum_argument || sum_argument->column.id != subtotal.id ||
+      sum_argument->column.type != subtotal.type || sum.type != subtotal.type) {
+    return std::nullopt;
+  }
+  const auto lookup_ids = OutputIds(*other);
+  if (!ReadsSlot(lookup_key, lookup_ids)) {
+    return std::nullopt;
+  }
+  const auto constraints = KnownGroupEqualities(other).values;
+  PeriodReader out{.aggregate = outer,
+                   .partial = partial,
+                   .lookup = other,
+                   .lookup_columns = {lookup_key},
+                   .date_slot = partial_date->column.index,
+                   .lookup_rows = *rows};
+  for (const BoundColumn& key : final->keys) {
+    if (key.type == LogicalType::kDouble || key.id == date.id || key.id == lookup_key.id) {
+      return std::nullopt;
+    }
+    const auto partial_key = PeriodColumn(reader, ids, key);
+    if (partial_key && std::ranges::contains(partial->key_ids, partial_key->column.id)) {
+      out.partial_slots.push_back(partial_key->column.index);
+      out.equalities.emplace_back();
+      continue;
+    }
+    const auto slot = std::ranges::find(lookup_ids, key.id);
+    if (slot == lookup_ids.end()) {
+      return std::nullopt;
+    }
+    auto column = key;
+    column.index = Narrow<int>(slot - lookup_ids.begin());
+    out.lookup_columns.push_back(std::move(column));
+    out.partial_slots.push_back(-1);
+    const auto match = std::ranges::find_if(constraints, [&](const Predicate& predicate) {
+      return predicate.column && predicate.column->id == key.id &&
+             predicate.constant.type == key.type;
+    });
+    out.equalities.push_back(match == constraints.end() ? std::nullopt
+                                                        : std::optional(match->constant));
+  }
+  return out;
+}
+
+// Only share disjoint slices. Each lookup row is retained with its original multiplicity.
+std::optional<std::size_t> PeriodPartition(const std::vector<PeriodReader>& readers) {
+  for (std::size_t k = 0; k < readers.front().equalities.size(); ++k) {
+    std::set<Int128> values;
+    if (std::ranges::all_of(readers, [&](const PeriodReader& reader) {
+          const auto& value = reader.equalities[k];
+          return value && values.insert(std::get<Int128>(value->value)).second;
+        })) {
+      return k;
+    }
+  }
+  return std::nullopt;
+}
+
+bool RoutedPeriodType(LogicalType type) {
+  return type == LogicalType::kInteger || type == LogicalType::kBigInt;
+}
+
+// A single period identifies the other lookup keys when all slices constrain those keys to the
+// same literals. Restore the literals once at group output instead of carrying them per fact row.
+std::optional<std::vector<std::optional<Constant>>> CommonPeriodKeys(
+    const std::vector<PeriodReader>& readers, std::size_t partition) {
+  const auto& first = readers.front();
+  std::vector<std::optional<Constant>> constants(first.partial_slots.size());
+  for (std::size_t k = 0; k < constants.size(); ++k) {
+    if (first.partial_slots[k] >= 0 || k == partition) {
+      continue;
+    }
+    const auto& common = first.equalities[k];
+    if (!common || !std::ranges::all_of(readers, [&](const PeriodReader& reader) {
+          const auto& value = reader.equalities[k];
+          return value && value->type == common->type && value->value == common->value;
+        })) {
+      return std::nullopt;
+    }
+    constants[k] = common;
+  }
+  return constants;
+}
+
+// Keep the fact scan on the probe side so both lookup builds are checked for uniqueness before
+// grouping. Keep the original address join above the date lookup.
+LogicalNodePtr JoinPeriodLookup(const GroupAggregateNode& partial, const BoundColumn& date,
+                                const LogicalNodePtr& lookup, const BoundColumn& lookup_key,
+                                int64_t lookup_rows, bool route) {
+  const auto* address = std::get_if<JoinNode>(partial.input.get());
+  const auto& input = address == nullptr ? partial.input : address->left;
+  const auto* fact = std::get_if<ScanNode>(input.get());
+  if (fact == nullptr || fact->table == nullptr || !std::ranges::contains(fact->ids, date.id) ||
+      (address != nullptr &&
+       (address->kind != JoinKind::kInner || address->build != BuildSide::kRight ||
+        !IsOrdinaryEquijoin(*address) || address->right == nullptr ||
+        !std::holds_alternative<ScanNode>(*address->right)))) {
+    return nullptr;
+  }
+  const int64_t fact_rows = fact->table->exact_row_count().value_or(0);
+  if (fact_rows <= 0 || lookup_rows > fact_rows / kMinFactToLookupRows) {
+    return nullptr;
+  }
+  auto joined = Make(JoinNode{.kind = JoinKind::kInner,
+                              .left = input,
+                              .right = lookup,
+                              .keys = {{.left = date, .right = lookup_key}},
+                              .shared_group_prefilter = true,
+                              .routes_periods = route});
+  if (address == nullptr) {
+    return joined;
+  }
+  auto above = *address;
+  above.left = std::move(joined);
+  above.needed_above.clear();  // The new grouping reads columns from the period lookup.
+  return Make(std::move(above));
+}
+
+}  // namespace
+
+std::optional<SharedSubPlan> SharedConsumerFilters::CompactPeriods(
+    const SharedSubPlan& group) const {
+  if (group.combined_producer || group.members.size() < 2 ||
+      group.members.size() != group.columns.size() || group.widest >= group.members.size()) {
+    return std::nullopt;
+  }
+  const auto parent_of = [&](const LogicalNode* node) -> const LogicalNode* {
+    const auto at = parents_.find(node);
+    return at == parents_.end() ? nullptr : at->second;
+  };
+  std::vector<PeriodReader> readers;
+  int64_t lookup_rows = 0;
+  for (const auto& member : group.members) {
+    const LogicalNode* input = member.get();
+    const auto* join = parent_of(input);
+    while (std::get_if<ProjectNode>(join) != nullptr) {
+      input = join;
+      join = parent_of(input);
+    }
+    auto reader = ReadPeriod(input, join, parent_of(join));
+    if (!reader || reader->lookup_rows > std::numeric_limits<int64_t>::max() - lookup_rows) {
+      return std::nullopt;
+    }
+    lookup_rows += reader->lookup_rows;
+    readers.push_back(std::move(*reader));
+  }
+  const auto& widest = readers[group.widest];
+  const auto& partial = *widest.partial;
+  const auto& final = std::get<GroupAggregateNode>(*widest.aggregate);
+  const auto date_slot = TryNarrow<std::size_t>(widest.date_slot);
+  if (!date_slot || *date_slot >= partial.keys.size() ||
+      !std::ranges::all_of(readers, [&](const PeriodReader& reader) {
+        const auto& outer = std::get<GroupAggregateNode>(*reader.aggregate);
+        return reader.date_slot == widest.date_slot &&
+               reader.partial_slots == widest.partial_slots &&
+               outer.aggregates.front().type == final.aggregates.front().type &&
+               std::ranges::equal(outer.keys, final.keys, {}, &BoundColumn::type,
+                                  &BoundColumn::type) &&
+               std::ranges::equal(reader.lookup_columns, widest.lookup_columns, {},
+                                  &BoundColumn::type, &BoundColumn::type);
+      })) {
+    return std::nullopt;
+  }
+  const auto partition = PeriodPartition(readers);
+  if (!partition) {
+    return std::nullopt;
+  }
+  const auto constants = RoutedPeriodType(partial.keys[*date_slot].type) &&
+                                 RoutedPeriodType(final.keys[*partition].type)
+                             ? CommonPeriodKeys(readers, *partition)
+                             : std::nullopt;
+  const bool route = constants.has_value();
+  const auto period_column = Narrow<std::size_t>(std::ranges::count(
+                                 std::span(widest.partial_slots).first(*partition), -1)) +
+                             1;
+  UnionAllNode lookup;
+  // The lookup scans are distinct occurrences taken from the original tree. The producer
+  // uses all of them and replaces their enclosing aggregates as a unit.
+  const auto last = std::to_underlying(MaxColumnId(*root_));
+  const std::size_t lookup_width = route ? 2 : widest.lookup_columns.size();
+  if (lookup_width > std::numeric_limits<std::uint32_t>::max() - last) {
+    return std::nullopt;
+  }
+  for (std::size_t k = 0; k < lookup_width; ++k) {
+    lookup.ids.push_back(ColumnId{last + Narrow<std::uint32_t>(k + 1)});
+  }
+  for (const auto& reader : readers) {
+    lookup.inputs.push_back(reader.lookup);
+    if (route) {
+      lookup.columns.push_back(
+          {reader.lookup_columns.front(), reader.lookup_columns[period_column]});
+    } else {
+      lookup.columns.push_back(reader.lookup_columns);
+    }
+  }
+  auto lookup_key = widest.lookup_columns.front();
+  lookup_key.id = lookup.ids.front();
+  lookup_key.index = 0;
+  auto combined = final;
+  const auto lookup_ids = lookup.ids;
+  combined.input = JoinPeriodLookup(partial, partial.keys[*date_slot], Make(std::move(lookup)),
+                                    lookup_key, lookup_rows, route);
+  if (combined.input == nullptr) {
+    return std::nullopt;
+  }
+  combined.aggregates.front().arg = partial.aggregates.front().arg;
+  combined.keys.clear();
+  combined.key_ids.clear();
+  ProjectNode restore;
+  std::size_t lookup_slot = 1;
+  for (std::size_t k = 0; k < final.keys.size(); ++k) {
+    const auto slot = widest.partial_slots[k];
+    auto key = final.keys[k];
+    auto output = key;
+    output.id = final.key_ids[k];
+    restore.ids.push_back(output.id);
+    const auto constant = constants ? (*constants)[k] : std::nullopt;
+    restore.constants.push_back(constant);
+    if (constant) {
+      restore.columns.push_back(BoundColumn{.index = -1});
+      continue;
+    }
+    restore.columns.push_back(std::move(output));
+    if (slot < 0) {
+      key.id = lookup_ids[lookup_slot++];
+    } else if (std::cmp_less(slot, partial.keys.size()) && slot != widest.date_slot) {
+      key = partial.keys[Narrow<std::size_t>(slot)];
+    } else {
+      return std::nullopt;
+    }
+    combined.keys.push_back(std::move(key));
+    combined.key_ids.push_back(final.key_ids[k]);
+  }
+  auto producer = Make(std::move(combined));
+  if (std::ranges::any_of(restore.constants,
+                          [](const auto& constant) { return constant.has_value(); })) {
+    const auto& sum = final.aggregates.front();
+    restore.ids.push_back(sum.id);
+    restore.columns.push_back(BoundColumn{.id = sum.id, .type = sum.type});
+    restore.constants.emplace_back();
+    restore.input = std::move(producer);
+    producer = Make(std::move(restore));
+  }
+  SharedSubPlan result{.widest = group.widest,
+                       .combined_producer = ResolveSubtreePositions(producer),
+                       .require_unique_join_build = true};
+  std::vector<int> columns;
+  for (std::size_t k = 0; k <= final.keys.size(); ++k) {
+    columns.push_back(Narrow<int>(k));
+  }
+  for (const auto& reader : readers) {
+    const auto& outer = std::get<GroupAggregateNode>(*reader.aggregate);
+    const auto& literal = reader.equalities[*partition];
+    if (!literal) {
+      return std::nullopt;
+    }
+    BoundColumn key = outer.keys[*partition];
+    key.id = outer.key_ids[*partition];
+    key.index = Narrow<int>(*partition);
+    result.members.emplace_back(root_, reader.aggregate);
+    result.columns.push_back(columns);
+    result.reader_predicates.push_back({.kind = Predicate::Kind::kCompare,
+                                        .column = std::move(key),
+                                        .op = CompareOp::kEq,
+                                        .constant = *literal});
+  }
+  return result;
+}
+
+LogicalNodePtr SharedConsumerFilters::JoinKeyProducer(const SharedSubPlan& group,
+                                                      const LogicalNodePtr& producer) const {
+  SetOperationNode lookup;
+  ColumnId last_id = kNoColumnId;
+  const auto ids = OutputIds(*producer);
+  std::optional<BoundColumn> producer_key;
+  int64_t lookup_rows = 0;
+  for (std::size_t i = 0; i < group.members.size(); ++i) {
+    const LogicalNode* reader = group.members[i].get();
+    std::vector<const ProjectNode*> projects;
+    auto at = parents_.find(reader);
+    while (at != parents_.end()) {
+      const auto* project = std::get_if<ProjectNode>(at->second);
+      if (project == nullptr) {
+        break;
+      }
+      projects.push_back(project);
+      reader = at->second;
+      at = parents_.find(reader);
+    }
+    const auto* join = at == parents_.end() ? nullptr : std::get_if<JoinNode>(at->second);
+    if (join == nullptr || join->kind != JoinKind::kInner || join->keys.size() != 1 ||
+        !IsOrdinaryEquijoin(*join)) {
+      return producer;
+    }
+    const bool left = join->left.get() == reader;
+    if (!left && join->right.get() != reader) {
+      return producer;
+    }
+    const auto& source = left ? join->right : join->left;
+    const auto& join_key = join->keys.front();
+    const auto& source_key = left ? join_key.right : join_key.left;
+    std::optional<Predicate> mapped = Predicate{.column = left ? join_key.left : join_key.right};
+    for (const auto* project : projects | std::views::reverse) {
+      mapped = ThroughProject(*project, *mapped, true);
+      if (!mapped) {
+        return producer;
+      }
+    }
+    if (!mapped || !mapped->column) {
+      return producer;
+    }
+    const auto& key = *mapped->column;
+    const auto rows = FilteredLookupRows(source);
+    if (!rows || *rows < 0 || *rows > std::numeric_limits<int64_t>::max() - lookup_rows ||
+        key.type != source_key.type ||
+        ((!IsInteger(key.type) || key.type == LogicalType::kHugeInt) &&
+         key.type != LogicalType::kDate) ||
+        !ReadsSlot(key, OutputIds(*group.members[i]))) {
+      return producer;
+    }
+    const auto source_ids = OutputIds(*source);
+    if (!ReadsSlot(source_key, source_ids)) {
+      return producer;
+    }
+    const int pos = group.columns[i][Narrow<std::size_t>(key.index)];
+    if (producer_key && (producer_key->index != pos || producer_key->type != key.type)) {
+      return producer;
+    }
+    producer_key = key;
+    producer_key->index = pos;
+    producer_key->id = ids[Narrow<std::size_t>(pos)];
+    lookup_rows += *rows;
+    if (i == 0) {
+      last_id = MaxColumnId(*producer);
+    }
+    // A filtered scan defines only its output ids. Save one for the union.
+    if (source_ids.size() >=
+        std::numeric_limits<std::uint32_t>::max() - std::to_underlying(last_id)) {
+      return producer;
+    }
+    auto copy = CloneWithFreshIds(source, last_id);
+    auto column = source_key;
+    column.id = OutputIds(*copy)[Narrow<std::size_t>(column.index)];
+    lookup.formula.push_back({.kind = SetTermKind::kInput, .input = i});
+    lookup.inputs.push_back(std::move(copy));
+    lookup.columns.push_back({std::move(column)});
+  }
+  if (!producer_key || lookup.inputs.size() < 2) {
+    return producer;
+  }
+  // UNION DISTINCT bounds the lookup to one row per key even with overlap or duplicates.
+  // The readers keep their original joins, which still decide per-period multiplicities.
+  lookup.formula.push_back({.kind = SetTermKind::kUnion, .operands = lookup.inputs.size()});
+  BoundColumn lookup_key = *producer_key;
+  lookup_key.index = 0;
+  lookup_key.id = ColumnId{std::to_underlying(last_id) + 1};
+  lookup.ids = {lookup_key.id};
+  ComputeSafety safety;
+  safety.use = ComputeSafety::Use::kSharedProducer;
+  const auto filtered = FilterSharedFact(producer, *producer_key, Make(std::move(lookup)),
+                                         lookup_key, lookup_rows, safety);
+  return filtered == producer ? producer : ResolveSubtreePositions(filtered);
+}
+
 arrow::Result<LogicalPlan> Optimize(const LogicalPlan& plan, const BindOptions& options,
                                     LogicalPlan* memory_fallback) {
   if (memory_fallback != nullptr) {
@@ -2334,6 +3040,15 @@ arrow::Result<LogicalPlan> Optimize(const LogicalPlan& plan, const BindOptions& 
   }
   candidate = RewriteAggregateWindow(candidate);
   candidate = RemoveRepeatedSelfJoinMembership(candidate);
+  bool guarded_reassociation = false;
+  if (memory_fallback != nullptr) {
+    if (LogicalNodePtr reordered =
+            ReassociateNullRejectedLeftJoin(candidate, join_estimates, options.build_side_ratio);
+        reordered != candidate && OutputIds(*reordered) == output) {
+      candidate = std::move(reordered);
+      guarded_reassociation = true;
+    }
+  }
   // Price the anti alternative after restrictions on the dimension reach its scan. Keep the
   // original build order available for the memory retry.
   candidate = ReassociatePreservedJoins(candidate, JoinKind::kAnti, join_estimates);
@@ -2344,7 +3059,7 @@ arrow::Result<LogicalPlan> Optimize(const LogicalPlan& plan, const BindOptions& 
     candidate = std::move(placed);
   }
   if (candidate != root) {
-    if (memory_fallback != nullptr && options.memory_limit.has_value()) {
+    if (memory_fallback != nullptr && (options.memory_limit.has_value() || guarded_reassociation)) {
       *memory_fallback = ResolvePositions({.root = root, .output = plan.output});
     }
     root = Prune(candidate, Needed(output.begin(), output.end()));

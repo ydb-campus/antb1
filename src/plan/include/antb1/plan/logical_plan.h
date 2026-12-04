@@ -595,6 +595,12 @@ struct JoinNode {
   // A reassociated anti join still checks the INNER join's build first. An empty build
   // eliminates the whole probe and must skip reading the anti join's right input.
   bool prepare_probe_build_first = false;
+  // A selective lookup that supplies a key filter before the shared producer groups.
+  bool shared_group_prefilter = false;
+  // The build has exactly two outputs, the lookup key and the period to carry.
+  bool routes_periods = false;
+  // A speculative reassociation must build fewer rows than the inputs it replaces.
+  std::optional<int64_t> build_row_limit;
 };
 
 // A correlated subquery before unnesting (ADR 0023), the formalization's dependent join: for each
@@ -772,7 +778,8 @@ LogicalPlan ResolvePositions(const LogicalPlan& plan,
 
 // A sorted join whose outer projection is completely ordered, optionally limited after sorting.
 // Rewrites that can change the order of tied rows can still use it when their values are equal.
-const SortNode* FullyOrderedJoin(const LogicalPlan& plan);
+// Callers that can keep intervening filters may also look through them.
+const SortNode* FullyOrderedJoin(const LogicalPlan& plan, bool allow_filters = false);
 
 // Why the plan is not resolved, or std::nullopt: the first broken invariant (a reference without an
 // id, or whose id is not exactly once among the ids it reads; a column defined twice in the plan,

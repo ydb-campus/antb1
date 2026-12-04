@@ -225,6 +225,10 @@ steps (only step 7 uses more than one thread):
    a selective inner equijoin below a left join, on its preserved input, when the inner join uses only that
    input and the dimension. Both joins require ordinary equality keys and inputs that the optimizer can safely
    skip. The inner join's estimated output must be smaller than the original left join's filtered probe input;
+   a single ordinary equality on the NULL-supplying input of a left join can instead turn both joins into inner
+   joins and build from the restricted input. The estimate must predict a build no larger than half the smaller
+   of the original inputs. If the build exceeds that bound at runtime, the session discards the attempt and
+   retries the original order, including for queries with no memory limit;
    `Limit` below `Project`; a grouped aggregate computed as partials on one input of its join, where the gate admits
    it (ADR 0032's G2b); integer arithmetic in every `Compute` and join residual as DuckDB's expression rewriter
    computes it (the constants of a `+` or `*` chain first and folded, `x + 0` as `x`: docs/sql-subset.md; the binder
@@ -363,6 +367,14 @@ The scheduler drains already-submitted parts when the cap shrinks. Memory pressu
 further. The merge lanes can accept up to four parts per worker ahead of completion. Both stages share the
 query's worker pool.
 
+**Shared results.** Aggregate reuse is priced by the input work it avoids across consumers.
+A fully ordered top-N can share a selective join as the build for an inner join and a semi join
+when both read an already shared aggregate. The materialized join retains its full logical output
+for both consumers. The aggregate can expose 16 ordered ranges of retained batches when all
+three uses are accounted for and the consuming aggregate can merge its parts exactly.
+For wide decimal sums and averages, the producer checks that each summand fits in 64 bits.
+If the check fails, the guarded plan retries with its original readers.
+
 **Skipping parts.** The physical planner reads only the parts a pipeline's WHERE can match: for each part it asks
 `plan::Table::part_stats` (for Parquet, the row group's column chunk statistics from the footer: exact min, max and
 NULL count of integer-valued columns, including a DATE read from day numbers, but not HUGEINT, whose decimal
@@ -376,7 +388,8 @@ skip, so a skipped part never holds a matching row and results do not change.
 Runtime join key filters can also skip parts (ADR 0029's D2). Multiple builds in the same probe pipeline can
 rule out a part independently. Additional pruning requires that all intervening filters can safely be skipped
 and that the intervening joins have neither residual predicates nor scalar cardinality checks. A surviving scan
-still has at most one per-row key filter (D1) and uses the existing candidate order and cost gate.
+still has at most one per-row key filter (D1). An eligible higher join can fill the slot when a nearer join only
+prunes parts and the intervening checks remain intact.
 
 **Filtering while scanning.** Within the parts it reads, the scan applies the predicates of that `Filter` that read
 one column against literals (`<op>`, `[NOT] IN`, `[NOT] LIKE`, `IS NOT NULL`; `exec::PushableToScan`), when the
@@ -468,6 +481,13 @@ emits the passing ones and, after a row's last candidate, the row padded when no
 or anti join whose residuals read no build column but its keys: a row's candidates would all give them the same values,
 so the row meets its first candidate only (ADR 0022's E2c).
 
+When adjacent semi and anti joins build on the same candidates and test the same key and integer
+inequality, the physical planner can share the build and probe scan. This applies when the anti
+probe adds only a DATE column comparison to the same table scan. The shared probe marks candidates
+that match and candidates that are rejected in separate bitmaps, then emits the marked rows with
+no rejection. A published sparse set of integer build keys can also use an exact bitmap to filter
+a scan before copying its payload columns.
+
 The physical planner plans every join so. It walks a part pipeline with one helper (`PipelineInput`: through `Filter`,
 `Compute`, `Project` and a join's probe input) to find its scan, the predicates its statistics and its scan use (only a
 `Filter` right on the scan: one above a join reads the join's columns) and its joins; each join's build is made then,
@@ -518,6 +538,31 @@ the probe-side grouping domain, including NULL where possible. The producer chec
 uniqueness before opening its probe, then uses that same build. The shared-result cap still
 applies, and a declined build retries the independent readers.
 
+**Sharing deterministic window results.** Identical RANK and unordered whole-partition aggregates over exact
+inputs can share the windowed result above a reusable aggregate. The matcher compares the window arguments,
+partition keys, ordering directions, NULL placement and frame. Reader predicates stay above the window.
+The shared result uses the existing 256 MiB cap. If retention fails or the shared result prevents a later
+allocation, replan exact aggregate sharing below the independent windows. This retry can recover
+aggregate candidates covered by the original shared window.
+When the estimate rules out a window but all its readers already share an exact aggregate,
+the executor can try the window again using the aggregate's actual row count and retained bytes.
+The cap applies to each window and its retained input, including any rank layout. If any deferred
+window cannot be retained, the fallback runs all deferred windows independently over the completed
+aggregate tables.
+
+**Reusing rank order inside a window.** An exact whole-partition AVG can identify its groups from
+the rank sort when its partition keys form a prefix of that layout. The aggregate still reads
+values in input order, including for checked wide sums. Large compatible windows can sort
+independent rank partitions in parallel and keep the original output row positions.
+
+**Reading adjacent ranks.** Three readers of one shared window linked by inner equijoins can read
+consecutive ranks directly from the window's sorted row positions through a scan profiled as
+`RankNeighbors`. The planner requires ordinary
+equality on every partition key, and the rank keys must cover the complete grouping key so each
+rank identifies one row. The reader keeps the original probe order, excludes NULL partition keys,
+and omits rows without both neighbors. If the layout cannot be retained, execution retries the
+original joins.
+
 **Sharing a joined input across UNION ALL branches.** A top-N can share a repeated inner
 equijoin without residual predicates feeding independent aggregates. It drains every branch,
 and its sort keys must distinguish the groups within each sharing branch. Grouping keys cannot
@@ -559,12 +604,29 @@ result and validates the scans before publication. An empty result can mean that
 a reader. In that case, or if the attempt fails, the original execution determines the result
 and the files to validate.
 
+**Reusing a local group table across scan parts.** For composite grouping keys with a string
+and exact COUNT or SUM calls, the adaptive scheduler uses tasks of up to 16 adjacent parts.
+It measures reduction across single-part group tables before switching and checks it again
+for each multi-part task. If a task cannot fit or does not reduce its input enough, execution
+continues with single-part tasks from the first unmerged part. EXPLAIN reports the task size,
+the backlog, and any replay or downgrade.
+
+**Encoding lookup tuples for grouping.** A chain of inner equijoins can replace multiple
+string grouping fields from each eligible lookup with one integer ID per lookup. Each
+join still matches on its original key. Equal tuples receive the same ID, including
+tuples with NULL fields, and the aggregate restores the original column order after grouping.
+Part grouping can still reuse a local table when two or more tuple dictionaries remove all
+string keys. Tuple encoding applies to exact sums when the labels are read only as grouping keys
+and an existing scalar dictionary is unavailable. The decoder bounds the size of reconstructed
+string batches. Before any output, a failed dictionary allocation, an input over 64 MiB, or a
+decode allocation failure can replay the ordinary grouped pipeline.
+
 | Operator | Logical node | Does |
 | --- | --- | --- |
 | `TableScanOperator` | `Scan` | `plan::Table::ScanPart` (in a part pipeline) or `Scan` of the referenced fields only, in batches of `ExecContext::batch_size` rows (64Ki) |
 | `PartUnionOperator` | the top of a part pipeline | the batches of every part in part order, parts computed ahead on the pool; under a `Limit`, each part stops after `limit + offset` selected rows |
 | `PartAggregateOperator` | `Aggregate` over a part pipeline | aggregates every part into its own `AggregateState`s on the pool, then merges them in part order and emits one row |
-| `PartGroupAggregateOperator` | `GroupAggregate` over a part pipeline | groups every part into its own `exec::GroupTable` on the pool and splits its groups into 32 partitions by a hash of their normalized keys (`GroupTable::Partition`, on the worker); merges the parts in part order into one table per partition (a part whose first 65536 rows (a batch, or more under a filter) make more groups than 1/4 of them stops aggregating on its own: its other rows are split by the same key hash, `GroupTable::RouteRows`, and the partitions aggregate them after the part's groups), each partition in its own lane on the pool (`exec::PartitionLanes`: a lane merges the parts in the order they come and never waits for another lane; the partition's unique keys through the partition table's grouper give the groups they become; `GroupedAggregateState::MergeGroups(part_state, from, to)` folds just the partition's groups, in time proportional to them; a new group keeps the part's first-seen keys); then builds the partitions' rows in parallel, as many partitions at a time as threads (one under memory pressure), and emits them partition after partition as `GroupAggregate` does; under a top-N (`Limit` over `Sort` right above it) each partition keeps only its first `limit + offset` rows in the top-N's order as it builds them (`PartitionTopN`, ADR 0011) |
+| `PartGroupAggregateOperator` | `GroupAggregate` over a part pipeline | groups each task into its own `exec::GroupTable` on the pool. Ordinary tasks read one part. For eligible narrow-input exact SUM, the first four parts (or one per worker, if larger) use ordinary per-part grouping. When enough rows survive, the sample uses no raw routing, and the merge reduces the sample's local group count by at least 25%, subsequent tasks read up to 32 adjacent parts in order and aggregate all their rows locally. Multi-part scans and partition merges each keep up to one task per worker outstanding. Ordinary scans and merges keep their existing windows. Under memory pressure the executor drains outstanding tasks and resumes per-part grouping. If a large task reduces too few groups or reaches a memory or capacity limit, the scheduler releases pending work and resumes per-part grouping from the first unmerged part. Errors in partial merges can require a session-level retry. Each task splits its groups into 32 partitions by a hash of their normalized keys (`GroupTable::Partition`, on the worker); merges the parts in part order into one table per partition (a part whose first 65536 rows (a batch, or more under a filter) make more groups than 1/4 of them stops aggregating on its own: its other rows are split by the same key hash, `GroupTable::RouteRows`, and the partitions aggregate them after the part's groups), each partition in its own lane on the pool (`exec::PartitionLanes`: a lane merges the parts in the order they come and never waits for another lane; the partition's unique keys through the partition table's grouper give the groups they become; `GroupedAggregateState::MergeGroups(part_state, from, to)` folds just the partition's groups, in time proportional to them; a new group keeps the part's first-seen keys); then builds the partitions' rows in parallel, as many partitions at a time as threads (one under memory pressure), and emits them partition after partition as `GroupAggregate` does; under a top-N (`Limit` over `Sort` right above it) each partition keeps only its first `limit + offset` rows in the top-N's order as it builds them (`PartitionTopN`, ADR 0011) |
 | `PartTwoLevelAggregateOperator` | `GroupAggregate` or `Aggregate` with `COUNT(DISTINCT)` over a part pipeline, when `TwoLevelAggregation` allows it | groups every part into one inner `GroupTable` per distinct column (keys K and the column) and a plain one by K for the other calls; the first parts (4M rows by metadata) decide the heavy K (`HeavyHitters`); partitions a light K by the hash of K and a heavy K's groups by the hash of K and the column (`GroupTable::Partition(prefix, heavy)`); merges as `PartGroupAggregateOperator`; then, per partition in parallel, groups the inner groups by K (`OuterGroups`: a distinct column's count is its inner groups with a non-NULL value) and builds the light groups' rows; merges the heavy K's groups across partitions in partition order and emits them last ([ADR 0014](adr/0014-two-level-aggregation.md)) |
 | `PartGroupingSetsOperator` | `GroupingSets` over a part pipeline | groups every part into one `GroupTable` per root set (a set no other set contains, when every call merges exactly; otherwise every distinct set), each with `PartGroupAggregateOperator`'s routing rule (`PartGrouper`), and merges the parts as it does, every root's partition p in lane p; then, in one pass and one barrier, merges each partition's root groups into a table per other set (`GroupTable::MergeProjected`, in parallel over the partitions) and gathers each such set's own partitions from them (in parallel over the sets and partitions); under a memory limit merges the other sets in batches that fit half of the budget's free bytes by the probe's estimate, each batch emitted before the next is built (a root kept until the last set merged from it); checks the roots' and the first batch's finalize before the first row, then emits the sets in list order, each partition by partition, keys a set lacks as NULL and one BIGINT per GROUPING call ([ADR 0038](adr/0038-grouping-sets.md)) |
 | `PartTopNOperator` | `Limit` over `Sort` (a top-N) over a part pipeline | keeps every part's first `limit + offset` rows of the order in its own `SortBuffer` on the pool, merges the buffers in part order (ties keep their input order, parts in part order) and keeps the first `limit + offset` again: exactly the serial top-N's rows and order; emits the window; with late materialization ([ADR 0016](adr/0016-late-materialization.md): limit + offset at most half of the kept parts) the parts scan only the columns their filters, computations and keys read (`exec::LateScan`: the others are NULL placeholders, one of them carries the rows' ids), and the window's other columns are read from their parts afterwards, one task per part and column |
@@ -575,7 +637,7 @@ and the files to validate.
 | `ScalarAggregateOperator` | `Aggregate` over other input | feeds every batch and its selection to one `AggregateState` per call, then emits one row |
 | `GroupAggregateOperator` | `GroupAggregate` over other input | through an `exec::GroupTable`, materializes the selected rows, maps their keys to group ids with Arrow's `Grouper` (DOUBLE keys normalized first), feeds one `GroupedAggregateState` per call; after the input, emits one row per group: the keys as first seen, then the aggregates; without keys (`GROUP BY` of constants only) every row is in one group |
 | `GroupingSetsOperator` | `GroupingSets` over other input | as `PartGroupingSetsOperator` on one thread: a `GroupTable` per root set fed from the input, every other set merged from its root's groups (`GroupTable::MergeProjected`), the sets emitted in list order |
-| `WindowOperator` | `Window` with whole-partition aggregate calls (W2) | retains the pruned selected input once; shares a `GroupTable` and row-to-group IDs for compatible partition keys; finalizes each group once in bounded chunks, releases aggregate state, then gathers results back to the original rows; serial after upstream part pipelines, with every retained buffer and container charged to the query budget; empty input emits no row; a barrier to filter, top-N, sharing and decorrelation rewrites ([ADR 0043](adr/0043-window-functions.md)) |
+| `WindowOperator` | `Window` with whole-partition aggregate calls (W2) | retains the pruned selected input once; shares a `GroupTable` and row-to-group IDs for compatible partition keys; finalizes each group once in bounded chunks, releases aggregate state, then gathers results back to the original rows; serial after upstream part pipelines, with every retained buffer and container charged to the query budget; empty input emits no row; a barrier to filter, top-N and decorrelation rewrites ([ADR 0043](adr/0043-window-functions.md)) |
 | `SortOperator` | `Sort`, or `Limit` over `Sort` over other input | reads its whole input into a `SortBuffer`, sorts row references stably with `RowComparator` (DuckDB's order: NULLs last by default, NaN above every number, VARCHAR by bytes; large multi-key sorts with a fixed-width leading field can pack several keys into an integer comparison) and emits the rows in batches, gathered column by column with typed builders from the arrays it took of each chunk as it arrived (asking a batch for a column locks the batch); with a limit it keeps only `limit + offset` rows while it reads (top-N) and emits the window ([ADR 0011](adr/0011-sorting-and-top-n.md)) |
 | `LimitOperator` | `Limit` | skips `offset` rows, passes on at most `limit` rows (narrowing selections, not copying) and then never pulls its input again |
 | `HashJoinOperator` | a `Join`: its probe, in the part pipeline of the input it does not build on, or over that input | for every probe batch, `JoinTable::Find` of its selected rows' keys (`FindEvery` for a nested loop, an inner, left or full join without keys, ADR 0040: every build row is a candidate of every selected row, and its residuals decide, on the paths below); an inner join with a build of unique keys, windows of `batch_size` rows of the probe batch (slices, not copies) selected where they matched, the build's columns gathered by match and NULL elsewhere (`exec::GatherRows`); otherwise a batch of up to `batch_size` (probe row, match) pairs, the probe's columns taken and the build's gathered; then the residuals in order, each on the rows the ones before kept (NULL is false); rows in probe order, each one's matches in the build's (part, row) order; a left join the same, with a row without a match padded with NULLs of the build's types, and the probe's selection kept on the 1:1 path; a semi, anti or null-aware anti join, windows of `batch_size` rows of the probe batch selected where it keeps a row, without a lookup when it keeps every row or none; the residuals of a semi, anti or left join on the candidate pairs, every pair evaluated (a row's first candidate only, for a semi or anti join whose residuals read no build column but its keys: ADR 0022's E2c), a left join padding a row none of whose candidates passed after its last candidate; a one-row join, windows of the probe batch with its build's values sliced; a null-aware mark join (ADR 0041's SQ7a), windows of the probe batch with a BOOLEAN appended: FALSE throughout over an empty build, NULL throughout over a build of NULL keys alone, else TRUE where the row matched and NULL or FALSE where it did not (NULL for a NULL key or a build that holds one); a mark join (SQ8a) the same, two-valued: FALSE throughout over a build that holds no row, else TRUE where a candidate passed every residual (evaluated as a semi join's) and FALSE elsewhere, never NULL; over a serial input it prepares its own `JoinBuild` at its first `Next`; when its build empties the join it never opens its input; a FULL join (ADR 0037's OJ2) probes as a left join does and marks the build rows its pairs match, and the build rows no mark selects come out after the whole probe, their probe columns NULL: from the `RightJoin` sink over a part pipeline, or from the operator itself over a serial probe, which then prepares its own marks |
@@ -584,6 +646,16 @@ and the files to validate.
 | `RowCountOperator` | `RowCount` | one BIGINT row from the table's exact row count |
 | `UnionAllOperator` | `UnionAll` | the batches of each input in input order, on the consumer's thread (an input that is a part pipeline runs its own parts); an input is opened when the previous one is exhausted and closed before the next one opens, so one input's resources at a time and none of an input a `Limit` never reaches; each batch rebuilt in the union's schema (input 0's names, nullable fields) with its selection kept, no row copied; the first failing input in order decides the error ([ADR 0036](adr/0036-union-all.md)) |
 | `SetOperationOperator` | `SetOperation` | pure `UNION DISTINCT` hashes all columns and assigns each hash to a worker-owned index. Equal hashes compare full rows. Bounded windows compact the first occurrences in input order, and the indexes are released before the first output batch. Small inputs use one index. Mixed set operations use one `GroupTable` keyed on every column, the inputs read in full in written order, one open at a time as in `UnionAllOperator`; the rows of a starter (an input that can bring a row into the result: `plan::SetStarters`) insert their groups, every other input's only look theirs up (`KeyTable::Lookup`) and add none; per group and input a presence bit, or a count where the formula reads one (`plan::SetCounted`), charged to the budget; after the last input the formula gives each group its copies, in chunks: under a DISTINCT root each kept group once with its keys as first seen among the starters, selected over the table's chunks; under an ALL root each group repeated by its copies with its normalized keys, in batches of at most 64Ki rows; the first failing input in order decides the error ([ADR 0039](adr/0039-set-operations.md)) |
+
+A pure `INTERSECT DISTINCT` can use the same hash partitions as `UNION DISTINCT`. The first
+operand inserts keys and later operands mark them. Each partition has one writer, and retained
+starter rows are emitted in first-seen order. Lookup windows hold row references and temporary
+routing buffers. Row and binary-byte limits bound coalescing, and small windows run on the caller.
+When no keys survive, remaining operands are still read in written order so their errors surface.
+A query with a retry boundary can retry the serial intersection after an allocation failure.
+The physical planner can bypass a directly preceding keys-only grouping and retain adaptive
+part-local deduplication. This implements the pure-intersection case of X4p and PF12
+([ADR 0039](adr/0039-set-operations.md)).
 
 A grouped part pipeline can route a family of conditional SUMs over the same value column.
 The physical planner recognizes distinct VARCHAR equality literals and single-arm CASE
@@ -598,6 +670,20 @@ probing the lookup. The lookup and conditional sums then run on exact subtotals.
 lookup is prepared and checked for uniqueness before the pre-aggregate opens its input.
 DOUBLE lookup grouping keys retain the original plan so the first representation of each
 floating-point key is preserved.
+
+**Sharing exact sums across disjoint lookup slices.** Readers that join a shared aggregate
+to small filtered lookups can restrict its fact scan with a distinct union of their lookup
+keys. Each reader's own join still determines multiplicity. For compatible disjoint slices
+of an exact SUM, the planner can instead join the lookup before grouping and share the final
+groups. The executor checks that the lookup builds are unique before probing. If the attempt
+fails, it retries the original plan. For eligible integer lookups, the Parquet scan maps each
+matched key to its period before decoding the remaining fact columns.
+
+A shared period aggregate can encode a VARCHAR grouping key from a small dimension build.
+The build assigns one INTEGER ID per distinct byte string across all dimension batches and
+keeps NULLs as NULLs. The join carries those IDs into the fact-side aggregation. The
+producer decodes the grouped keys before its consumers read them, so those consumers still
+see the original VARCHAR values for comparisons and ordering.
 
 For a rollup over a part pipeline, wide decimal SUM and AVG can reuse the finest groups when
 all intermediate sums fit in 38 digits. The exact scan row count bounds the number of inputs

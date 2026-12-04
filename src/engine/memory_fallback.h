@@ -2,19 +2,20 @@
 
 #include <atomic>
 
+#include "antb1/exec/operator.h"
 #include "antb1/plan/logical_plan.h"
 
 namespace antb1::engine {
 
 // Drain finishes or discards the whole result before it is exposed. If the new plan runs out of
 // budget (including buffers held by earlier queries), release it and run the original plan once.
-// Other errors, including validation failures and arithmetic overflow, propagate directly.
+// A guarded join order can also reject its intermediate build size.
 template <class Run>
 auto RunWithMemoryFallback(const plan::LogicalPlan& logical, const plan::LogicalPlan& fallback,
                            Run run) {
   auto attempt = [&run](const plan::LogicalPlan& chosen) {
-    // Even with an unlimited query budget, the backend can refuse an allocation while a probe
-    // holds speculative batches. Drop the attempted tree and rerun with serial probes.
+    // The backend can refuse an allocation while an operator holds optional state, even with
+    // an unlimited query budget. Drop the tree and retry without those allocations.
     std::atomic<bool> used = false;
     auto result = run(chosen, &used);
     if (!result.ok() && result.status().IsOutOfMemory() && used.load(std::memory_order_relaxed)) {
@@ -23,7 +24,8 @@ auto RunWithMemoryFallback(const plan::LogicalPlan& logical, const plan::Logical
     return result;
   };
   auto result = attempt(logical);
-  if (!result.ok() && result.status().IsOutOfMemory() && fallback.root) {
+  if (!result.ok() && fallback.root &&
+      (result.status().IsOutOfMemory() || exec::JoinReassociationRejected(result.status()))) {
     return attempt(fallback);
   }
   return result;

@@ -1723,9 +1723,8 @@ SMALLINT	HUGEINT
 
 # An aggregate in a subquery's WHERE or inner ON parses where some subquery around it stands in HAVING, and the
 # clause of the block that owns it (the nearest block whose columns its argument reads) decides.
-# Owned through HAVING, DuckDB answers and antb1 refuses it until SQ13: SUM, MAX, AVG and COUNT of the enclosing
-# group's columns, qualified or not, in a grouped and in a global aggregate.
-pending SQ13
+# Owned through HAVING, it is computed over the enclosing group's columns. Scalar cases that still need
+# broader binding domains keep their SQ13 guards.
 query I nosort
 SELECT ct_id FROM cities GROUP BY ct_id HAVING (SELECT COUNT(*) FROM zones WHERE zn_id < SUM(cities.ct_id)) > 3 ORDER BY ct_id
 ----
@@ -1733,7 +1732,6 @@ SMALLINT
 5
 6
 
-pending SQ13
 query I nosort
 SELECT zn_city FROM zones GROUP BY zn_city HAVING (SELECT COUNT(*) FROM drivers WHERE dv_city < SUM(zones.zn_id) / 40) > 30 ORDER BY zn_city
 ----
@@ -1744,7 +1742,6 @@ SMALLINT
 4
 5
 
-pending SQ13
 query II nosort
 SELECT zn_city, COUNT(*) FROM zones GROUP BY zn_city HAVING (SELECT COUNT(*) FROM cities WHERE ct_pop > MAX(zn_id) * 800) >= 3 ORDER BY zn_city
 ----
@@ -1754,7 +1751,50 @@ SMALLINT	BIGINT
 3	7
 4	7
 
-pending SQ13
+# Use both enclosing extrema as bindings in detail groups and in the rollup total.
+query I rowsort
+SELECT z.zn_city FROM zones z GROUP BY ROLLUP(z.zn_city)
+HAVING (SELECT COUNT(*) FROM cities i WHERE i.ct_id < MAX(z.zn_id) - MIN(z.zn_parent)) > 2
+----
+SMALLINT
+1
+2
+3
+4
+5
+9
+NULL
+NULL
+
+# A literal on either side keeps the original integer binding, including a global aggregate.
+query II nosort
+SELECT MAX(z.zn_id), (SELECT COUNT(*) FROM cities i WHERE i.ct_pop > 800 * MAX(z.zn_id))
+FROM zones z
+----
+INTEGER	BIGINT
+40	2
+
+# Empty global groups pass NULL through the binding. COALESCE can still supply an operand.
+query III nosort
+SELECT MAX(z.zn_id),
+  (SELECT COUNT(*) FROM cities i WHERE i.ct_pop > MAX(z.zn_id) * 800),
+  (SELECT COUNT(*) FROM cities i WHERE i.ct_pop > COALESCE(MAX(z.zn_id), 0) * 800)
+FROM zones z WHERE z.zn_id < 0
+----
+INTEGER	BIGINT	BIGINT
+NULL	0	5
+
+# Retain a raw binding when another comparison also reads it.
+query II nosort
+SELECT o.fl_row, (SELECT COUNT(*) FROM fleet i
+  WHERE i.fl_row <= o.fl_row - o.fl_row OR i.fl_row < o.fl_row)
+FROM fleet o WHERE o.fl_row < 3 ORDER BY o.fl_row
+----
+INTEGER	BIGINT
+0	1
+1	1
+2	2
+
 query I nosort
 SELECT zn_city FROM zones GROUP BY zn_city HAVING (SELECT COUNT(*) FROM cities WHERE ct_id < AVG(zn_parent)) >= 2 ORDER BY zn_city
 ----
@@ -1765,7 +1805,6 @@ SMALLINT
 9
 NULL
 
-pending SQ13
 query I nosort
 SELECT zn_city FROM zones GROUP BY zn_city HAVING (SELECT COUNT(*) FROM cities WHERE ct_id < COUNT(zones.zn_parent)) > 5 ORDER BY zn_city
 ----
@@ -1774,7 +1813,6 @@ SMALLINT
 2
 5
 
-pending SQ13
 query I nosort
 SELECT zn_city FROM zones GROUP BY zn_city HAVING (SELECT COUNT(*) FROM cities WHERE ct_id < COUNT(zones.label)) > 5 ORDER BY zn_city
 ----
@@ -1783,7 +1821,6 @@ SMALLINT
 2
 5
 
-pending SQ13
 query I rowsort
 SELECT COUNT(*) FROM zones HAVING (SELECT COUNT(*) FROM cities WHERE ct_id * 100 < SUM(zones.zn_id)) > 3
 ----
@@ -1791,7 +1828,6 @@ BIGINT
 40
 
 # The same through EXISTS, NOT EXISTS, IN and NOT IN in HAVING.
-pending SQ13
 query I nosort
 SELECT ct_id FROM cities GROUP BY ct_id HAVING EXISTS (SELECT 1 FROM zones WHERE zn_id < SUM(cities.ct_id)) ORDER BY ct_id
 ----
@@ -1802,7 +1838,6 @@ SMALLINT
 5
 6
 
-pending SQ13
 query I nosort
 SELECT zn_city FROM zones GROUP BY zn_city HAVING EXISTS (SELECT 1 FROM cities WHERE ct_pop < MAX(zones.zn_id) * 70) ORDER BY zn_city
 ----
@@ -1813,7 +1848,6 @@ SMALLINT
 9
 NULL
 
-pending SQ13
 query I nosort
 SELECT zn_city FROM zones GROUP BY zn_city HAVING NOT EXISTS (SELECT 1 FROM cities WHERE ct_pop < MAX(zones.zn_id) * 70) ORDER BY zn_city
 ----
@@ -1821,7 +1855,6 @@ SMALLINT
 3
 4
 
-pending SQ13
 query I nosort
 SELECT ct_id FROM cities GROUP BY ct_id HAVING ct_id - 1 IN (SELECT zn_city FROM zones WHERE zn_id <= SUM(cities.ct_id)) ORDER BY ct_id
 ----
@@ -1832,7 +1865,6 @@ SMALLINT
 5
 6
 
-pending SQ13
 query I nosort
 SELECT ct_id FROM cities GROUP BY ct_id HAVING ct_id NOT IN (SELECT zn_city FROM zones WHERE zn_id <= SUM(cities.ct_id) AND zn_city IS NOT NULL) ORDER BY ct_id
 ----
@@ -1842,7 +1874,6 @@ SMALLINT
 # The HAVING-owned aggregate in the subquery's WHERE, with the subquery under OR, in a CASE WHEN,
 # as an IN list element, in arithmetic beside an aggregate, with a LIMIT; one that returns two rows (DuckDB's row
 # error).
-pending SQ13
 query I nosort
 SELECT ct_id FROM cities GROUP BY ct_id HAVING ct_id = 1 OR (SELECT COUNT(*) FROM zones WHERE zn_id < SUM(cities.ct_id)) > 3 ORDER BY ct_id
 ----
@@ -1851,6 +1882,14 @@ SMALLINT
 5
 6
 
+query I nosort
+SELECT ct_id FROM cities GROUP BY ct_id HAVING CASE WHEN (SELECT COUNT(*) FROM zones WHERE zn_id < SUM(cities.ct_id)) > 3 THEN 1 ELSE 0 END = 1 ORDER BY ct_id
+----
+SMALLINT
+5
+6
+
+# This spelling also needs BOOLEAN literals in CASE results.
 pending SQ13
 query I nosort
 SELECT ct_id FROM cities GROUP BY ct_id HAVING CASE WHEN (SELECT COUNT(*) FROM zones WHERE zn_id < SUM(cities.ct_id)) > 3 THEN true ELSE false END ORDER BY ct_id
@@ -1859,14 +1898,12 @@ SMALLINT
 5
 6
 
-pending SQ13
 query I nosort
 SELECT ct_id FROM cities GROUP BY ct_id HAVING ct_id IN (1, (SELECT COUNT(*) FROM zones WHERE zn_id < SUM(cities.ct_id))) ORDER BY ct_id
 ----
 SMALLINT
 1
 
-pending SQ13
 query I nosort
 SELECT ct_id FROM cities GROUP BY ct_id HAVING SUM(ct_pop) > (SELECT MAX(zn_id) FROM zones WHERE zn_id < SUM(cities.ct_id)) * 1000 ORDER BY ct_id
 ----
@@ -1875,7 +1912,6 @@ SMALLINT
 3
 5
 
-pending SQ13
 query I nosort
 SELECT ct_id FROM cities GROUP BY ct_id HAVING (SELECT COUNT(*) FROM zones WHERE zn_id < SUM(cities.ct_id) LIMIT 1) > 3 ORDER BY ct_id
 ----
@@ -1883,12 +1919,10 @@ SMALLINT
 5
 6
 
-pending SQ13
 statement error More than one row returned by a subquery used as an expression
 SELECT ct_id FROM cities GROUP BY ct_id HAVING (SELECT zn_id FROM zones WHERE zn_id < SUM(cities.ct_id)) > 3 ORDER BY ct_id
 
 # The HAVING-owned aggregate in an inner ON of the subquery, and in a WHERE over a subquery's join.
-pending SQ13
 query I nosort
 SELECT ct_id FROM cities GROUP BY ct_id HAVING (SELECT COUNT(*) FROM zones JOIN drivers ON dv_city = zn_city AND zn_id < SUM(cities.ct_id)) > 0 ORDER BY ct_id
 ----
@@ -1899,7 +1933,6 @@ SMALLINT
 5
 6
 
-pending SQ13
 query I nosort
 SELECT ct_id FROM cities GROUP BY ct_id HAVING (SELECT COUNT(*) FROM drivers JOIN shifts ON sh_driver = dv_id AND dv_city < SUM(cities.ct_id)) > 0 ORDER BY ct_id
 ----
@@ -1910,7 +1943,6 @@ SMALLINT
 5
 6
 
-pending SQ13
 query I nosort
 SELECT zn_city FROM zones GROUP BY zn_city HAVING (SELECT COUNT(*) FROM cities JOIN drivers ON dv_city = ct_id AND dv_city * 40 < SUM(zones.zn_id)) > 60 ORDER BY zn_city
 ----
@@ -1921,7 +1953,6 @@ SMALLINT
 4
 5
 
-pending SQ13
 query I nosort
 SELECT ct_id FROM cities GROUP BY ct_id HAVING (SELECT COUNT(*) FROM zones JOIN drivers ON dv_city = zn_city WHERE zn_id < SUM(cities.ct_id)) > 0 ORDER BY ct_id
 ----
@@ -1933,6 +1964,15 @@ SMALLINT
 6
 
 # The HAVING sits in a UNION ALL arm, a derived table or a CTE; the subquery's body is a UNION ALL.
+query I rowsort
+SELECT ct_id FROM cities GROUP BY ct_id HAVING (SELECT COUNT(*) FROM zones WHERE zn_id < SUM(cities.ct_id)) > 3 UNION ALL SELECT CAST(COUNT(*) AS INTEGER) FROM empty
+----
+INTEGER
+0
+5
+6
+
+# This spelling also needs SELECT without FROM in a UNION ALL arm.
 pending SQ13
 query I rowsort
 SELECT ct_id FROM cities GROUP BY ct_id HAVING (SELECT COUNT(*) FROM zones WHERE zn_id < SUM(cities.ct_id)) > 3 UNION ALL SELECT 0
@@ -1942,7 +1982,6 @@ INTEGER
 5
 6
 
-pending SQ13
 query I nosort
 SELECT ct_id FROM cities GROUP BY ct_id HAVING (SELECT COUNT(*) FROM zones WHERE zn_id < SUM(cities.ct_id) UNION ALL SELECT 0 FROM promos) > 3 ORDER BY ct_id
 ----
@@ -1950,7 +1989,6 @@ SMALLINT
 5
 6
 
-pending SQ13
 query I nosort
 SELECT ct_id FROM (SELECT ct_id FROM cities GROUP BY ct_id HAVING (SELECT COUNT(*) FROM zones WHERE zn_id < SUM(cities.ct_id)) > 3) d ORDER BY ct_id
 ----
@@ -1958,7 +1996,6 @@ SMALLINT
 5
 6
 
-pending SQ13
 query I nosort
 WITH d AS (SELECT ct_id FROM cities GROUP BY ct_id HAVING (SELECT COUNT(*) FROM zones WHERE zn_id < SUM(cities.ct_id)) > 3) SELECT ct_id FROM d ORDER BY ct_id
 ----
@@ -1968,7 +2005,6 @@ SMALLINT
 
 # Two levels of subqueries below HAVING. The outer group's aggregate in the innermost WHERE, through
 # a WHERE, an EXISTS and a HAVING of the middle block; and the middle block's own aggregate under its HAVING.
-pending SQ13
 query I nosort
 SELECT ct_id FROM cities GROUP BY ct_id HAVING (SELECT COUNT(*) FROM zones WHERE zones.zn_id < (SELECT MAX(dv_id) FROM drivers WHERE drivers.dv_city > SUM(cities.ct_id))) > 3 ORDER BY ct_id
 ----
@@ -1977,7 +2013,6 @@ SMALLINT
 2
 3
 
-pending SQ13
 query I nosort
 SELECT zn_city FROM zones GROUP BY zn_city HAVING (SELECT COUNT(*) FROM cities WHERE ct_id < (SELECT COUNT(*) FROM drivers WHERE dv_city * 40 < SUM(zones.zn_id))) > 0 ORDER BY zn_city
 ----
@@ -1988,7 +2023,6 @@ SMALLINT
 4
 5
 
-pending SQ13
 query I nosort
 SELECT zn_city FROM zones GROUP BY zn_city HAVING (SELECT COUNT(*) FROM cities WHERE EXISTS (SELECT 1 FROM drivers WHERE dv_city * 40 < SUM(zones.zn_id))) > 0 ORDER BY zn_city
 ----
@@ -1999,7 +2033,17 @@ SMALLINT
 4
 5
 
-pending SQ13
+# NOT EXISTS either enables the whole independent input or yields a zero count.
+query II nosort
+SELECT c.ct_id, (SELECT COUNT(*) FROM riders
+  WHERE NOT EXISTS (SELECT 1 FROM drivers d WHERE d.dv_city < SUM(c.ct_id)))
+FROM cities c WHERE c.ct_id <= 3 GROUP BY c.ct_id ORDER BY 1
+----
+SMALLINT	BIGINT
+1	240
+2	0
+3	0
+
 query I nosort
 SELECT zn_city FROM zones GROUP BY zn_city HAVING (SELECT COUNT(*) FROM cities HAVING (SELECT COUNT(*) FROM drivers WHERE dv_city * 40 < SUM(zones.zn_id)) > 60) > 0 ORDER BY zn_city
 ----
@@ -2010,7 +2054,60 @@ SMALLINT
 4
 5
 
-pending SQ13
+# The middle aggregate still has a row over empty input. Its HAVING decides
+# whether the scalar returns that row's zero count or NULL.
+query II nosort
+SELECT c.ct_id, (SELECT COUNT(*) FROM empty
+  HAVING (SELECT COUNT(*) FROM drivers d WHERE d.dv_city < SUM(c.ct_id)) > 0)
+FROM cities c WHERE ct_id <= 3 GROUP BY c.ct_id ORDER BY 1
+----
+SMALLINT	BIGINT
+1	NULL
+2	0
+3	0
+
+# A NULL threshold from an empty global aggregation compares as unknown.
+query I rowsort
+SELECT (SELECT COUNT(*) FROM cities c WHERE c.ct_id < AVG(e.RegionID)) FROM empty e
+----
+BIGINT
+0
+
+# The scalar value joins back to its own threshold even with a second,
+# independent scalar in its select list.
+query II nosort
+SELECT o.ct_id,
+       (SELECT COUNT(*) + (SELECT COUNT(*) FROM cities j) FROM zones z
+        WHERE z.zn_city < AVG(o.ct_id))
+FROM cities o GROUP BY o.ct_id ORDER BY 1
+----
+SMALLINT	BIGINT
+1	6
+2	14
+3	22
+4	29
+5	36
+6	44
+
+# The regular NULL group and the padded subtotal can carry different thresholds.
+query III rowsort
+SELECT e.i16, GROUPING(e.i16), (SELECT COUNT(*) FROM cities c WHERE c.ct_id < AVG(e.id))
+FROM edge e GROUP BY ROLLUP(e.i16)
+----
+SMALLINT	BIGINT	BIGINT
+-1	0	2
+-100	0	6
+-12345	0	6
+-32768	0	0
+0	0	1
+1	0	3
+100	0	5
+12345	0	6
+32767	0	0
+7	0	6
+NULL	0	6
+NULL	1	5
+
 query I nosort
 SELECT zn_city FROM zones GROUP BY zn_city HAVING (SELECT COUNT(*) FROM cities HAVING (SELECT COUNT(*) FROM drivers WHERE dv_city < SUM(cities.ct_id)) > 0) > 0 ORDER BY zn_city
 ----
@@ -2320,18 +2417,167 @@ INTEGER
 NULL
 
 # Under a subquery in the select list or ORDER BY such an aggregate is an outer one too (SQ2b), which makes the
-# outer block aggregate: DuckDB then fails on its ungrouped column, which antb1 reaches once SQ13 answers the outer
-# aggregate. A bind error of the block comes first in both.
-pending SQ13
+# outer block aggregate. Both engines reject an ungrouped column and report an unresolved name first.
 statement error
 SELECT ct_id, (SELECT COUNT(*) FROM zones WHERE zn_id < SUM(cities.ct_id)) AS c FROM cities
 
 statement error
 SELECT nope, (SELECT COUNT(*) FROM zones WHERE zn_id < SUM(cities.ct_id)) AS c FROM cities
 
-pending SQ13
 statement error
 SELECT ct_id FROM cities ORDER BY (SELECT COUNT(*) FROM zones WHERE zn_id < SUM(cities.ct_id))
+
+# A HAVING expression can call an aggregate owned by the enclosing block. Its clause governs legality.
+statement error WHERE clause cannot contain aggregates
+SELECT c.ct_id FROM cities c WHERE EXISTS (SELECT COUNT(*) FROM zones z HAVING MAX(c.ct_id) > 0)
+
+statement error
+SELECT c.ct_id FROM cities c INNER JOIN zones z ON z.zn_city = c.ct_id AND EXISTS (SELECT COUNT(*) FROM drivers d HAVING MAX(c.ct_id) > 0)
+
+statement error GROUP BY clause cannot contain aggregates
+SELECT COUNT(*) FROM cities c GROUP BY (SELECT COUNT(*) FROM zones z HAVING MAX(c.ct_id) > 0)
+
+# An aggregate written only inside the child can make its owner aggregate. The child's own aggregate
+# still counts only the rows that pass its predicate. An empty owner emits one row and a NULL MAX.
+query I rowsort
+SELECT (SELECT COUNT(*) FROM cities c WHERE c.ct_id < MAX(z.zn_city)) FROM zones z WHERE z.zn_id < 0
+----
+BIGINT
+0
+
+query II nosort
+SELECT z.zn_city, (SELECT COUNT(*) FROM cities c WHERE c.ct_id < MAX(z.zn_city)) FROM zones z GROUP BY ROLLUP(z.zn_city) ORDER BY GROUPING(z.zn_city), z.zn_city
+----
+SMALLINT	BIGINT
+1	0
+2	1
+3	2
+4	3
+5	4
+9	6
+NULL	0
+NULL	6
+
+# Binding an enclosing aggregate's own uncorrelated scalar argument must restore the child's scope.
+query I rowsort
+SELECT CASE WHEN 7 IN (SELECT SUM(o.id + (SELECT COUNT(*) FROM cities j)) FROM cities i WHERE i.ct_id = 1) THEN 1 ELSE 0 END AS x FROM edge o WHERE o.id = 1
+----
+INTEGER
+1
+
+# A child's HAVING reads the same enclosing aggregate as its WHERE equality. The inner
+# COUNT is local, and a rejected HAVING row produces a NULL scalar.
+query I rowsort
+SELECT (SELECT COUNT(*) FROM cities i WHERE i.ct_id = MAX(o.ct_id) HAVING MAX(o.ct_id) > 0) FROM cities o
+----
+BIGINT
+1
+
+query I rowsort
+SELECT (SELECT COUNT(*) FROM cities i WHERE i.ct_id = MAX(o.ct_id) HAVING MAX(o.ct_id) > 100) FROM cities o
+----
+BIGINT
+NULL
+
+# Forwarded SUM with a constant addition computes its rewritten value even without an owner HAVING.
+query I rowsort
+SELECT CASE WHEN EXISTS (SELECT 1 FROM cities i WHERE i.ct_id < SUM(o.ct_id + 1)) THEN 1 ELSE 0 END FROM cities o
+----
+INTEGER
+1
+
+# EXISTS discards the item but binding that item still determines the block's aggregate shape.
+# Its input is empty, so a projection would make EXISTS false and a global aggregate makes it true.
+query I rowsort
+SELECT CASE WHEN EXISTS (SELECT (SELECT COUNT(*) FROM cities i WHERE i.ct_id < MAX(m.zn_city)) FROM zones m WHERE m.zn_id < 0) THEN 1 ELSE 0 END FROM cities o WHERE o.ct_id = 1
+----
+INTEGER
+1
+
+# An empty owner produces a NULL probe and the correlation leaves an empty set.
+query I rowsort
+SELECT CASE WHEN MAX(o.ct_id) IN (SELECT i.ct_id FROM cities i WHERE i.ct_id = MAX(o.ct_id)) THEN 1 WHEN MAX(o.ct_id) NOT IN (SELECT i.ct_id FROM cities i WHERE i.ct_id = MAX(o.ct_id)) THEN 2 ELSE 3 END FROM cities o WHERE o.ct_id < 0
+----
+INTEGER
+2
+
+query I rowsort
+SELECT CASE WHEN EXISTS (SELECT 1 FROM cities i WHERE i.ct_id = COUNT(DISTINCT o.ct_id)) THEN 1 ELSE 0 END FROM cities o
+----
+INTEGER
+1
+
+# A grouped block can own an aggregate that reads its bare enclosing GROUP BY key.
+query I rowsort
+SELECT (SELECT COUNT(*) FROM cities i GROUP BY o.ct_id HAVING SUM(o.ct_id) > 0) FROM cities o
+----
+BIGINT
+6
+6
+6
+6
+6
+6
+
+query I rowsort
+SELECT (SELECT COUNT(*) FROM cities i GROUP BY o.ct_id ORDER BY MAX(o.ct_id) LIMIT 1) FROM cities o
+----
+BIGINT
+6
+6
+6
+6
+6
+6
+
+# Duplicate and NULL outer bindings are joined back, and a missing inner group yields NULL.
+query III rowsort
+SELECT o.rd_row, o.rd_city,
+  (SELECT COUNT(*) FROM cities i GROUP BY o.rd_city HAVING COUNT(o.rd_city) = 6)
+FROM riders o WHERE o.rd_row < 5 OR (o.rd_row < 30 AND o.rd_city IS NULL)
+----
+INTEGER	SMALLINT	BIGINT
+0	1	6
+1	2	6
+13	NULL	NULL
+2	3	6
+3	1	6
+4	2	6
+
+query II nosort
+SELECT o.ct_id, (SELECT COUNT(*) FROM empty i GROUP BY o.ct_id LIMIT 1)
+FROM cities o ORDER BY o.ct_id
+----
+SMALLINT	BIGINT
+1	NULL
+2	NULL
+3	NULL
+4	NULL
+5	NULL
+6	NULL
+
+# A scalar inside the enclosing aggregate's argument sees the owner's input rows, before grouping.
+query I rowsort
+SELECT COUNT(*) FROM edge o GROUP BY o.id HAVING EXISTS (SELECT 1 FROM cities i WHERE i.ct_row = MAX(o.id + (SELECT COUNT(*) FROM cities j WHERE j.ct_row = o.i16)))
+----
+BIGINT
+1
+1
+1
+1
+1
+1
+
+query I rowsort
+SELECT COUNT(*) FROM edge o GROUP BY o.id, o.i16 HAVING EXISTS (SELECT 1 FROM cities i WHERE i.ct_row = MAX(o.id + (SELECT COUNT(*) FROM cities j WHERE j.ct_row = o.i16)))
+----
+BIGINT
+1
+1
+1
+1
+1
+1
 
 # Errors that stay, each a parse error but one: a subquery in GROUP BY, in a LEFT JOIN's ON or in an aggregate's
 # argument; a derived table's own WHERE; the top-level WHERE, inner ON and LEFT ON. The one is a subquery in the
@@ -2363,3 +2609,54 @@ SELECT ct_id FROM cities JOIN zones ON zn_city = ct_id AND SUM(zn_id) > 0
 
 statement error
 SELECT ct_id FROM cities LEFT JOIN zones ON zn_city = ct_id AND SUM(zn_id) > 0
+
+# The shared inner count also joins back to a NULL binding.
+query II nosort
+SELECT o.rd_city, (SELECT COUNT(*) FROM cities i GROUP BY o.rd_city)
+FROM riders o WHERE o.rd_row < 5 OR (o.rd_row < 30 AND o.rd_city IS NULL)
+ORDER BY o.rd_row
+----
+SMALLINT	BIGINT
+1	6
+2	6
+3	6
+1	6
+2	6
+NULL	6
+
+# A checked sort key still runs for a surviving group, including a secondary key.
+statement error (out of range|outside|Overflow|overflow)
+SELECT (SELECT COUNT(*) FROM cities i GROUP BY o.ct_id HAVING COUNT(*) > 0
+  ORDER BY COUNT(*), CAST(COUNT(*) + 32767 AS SMALLINT) LIMIT 3)
+FROM cities o
+
+# HAVING rejects the group before the sort key can fail.
+query II nosort
+SELECT o.ct_id, (SELECT COUNT(*) FROM cities i GROUP BY o.ct_id HAVING COUNT(*) = 0
+  ORDER BY CAST(COUNT(*) + 32767 AS SMALLINT) LIMIT 1)
+FROM cities o ORDER BY o.ct_id
+----
+SMALLINT	BIGINT
+1	NULL
+2	NULL
+3	NULL
+4	NULL
+5	NULL
+6	NULL
+
+# A global aggregate also forbids ungrouped references inside a grouping key.
+statement error must appear in the GROUP BY clause
+SELECT COUNT(*) + (SELECT COUNT(*) FROM cities i GROUP BY o.ct_id) FROM cities o
+
+query II nosort
+SELECT o.ct_id, (SELECT COUNT(*) FROM cities i GROUP BY o.ct_id HAVING COUNT(*) > 0
+  ORDER BY CAST(COUNT(*) AS HUGEINT) LIMIT 2)
+FROM cities o ORDER BY o.ct_id
+----
+SMALLINT	BIGINT
+1	6
+2	6
+3	6
+4	6
+5	6
+6	6

@@ -502,10 +502,10 @@ INTEGER
 35
 40
 
-# ---- DuckDB only until references further out than the enclosing block get a PR (ADR 0023) ----
+# ---- Bindings two blocks out (ADR 0041's SQ9) ----
 
-# The innermost x is the outermost block's: the middle block's x is a FROM item after the ON the subquery is in.
-onlyif duckdb
+# The innermost x is the outermost block's. The middle block's x is a FROM
+# item after the ON containing the subquery.
 query I nosort
 SELECT COUNT(*) FROM cities AS x WHERE EXISTS (SELECT * FROM zones JOIN drivers ON zn_city = dv_city AND EXISTS (SELECT * FROM riders WHERE rd_city = x.ct_id) JOIN cities AS x ON x.ct_id = zn_city WHERE zn_id < 10)
 ----
@@ -1172,3 +1172,15 @@ WHERE NOT EXISTS (SELECT 1 FROM cities i WHERE i.ct_id < o.k)
 ----
 BIGINT
 0
+
+# Check two existence predicates against the bookings of a model using one candidate key.
+query I nosort
+SELECT COUNT(*) FROM models a
+WHERE EXISTS (SELECT * FROM bookings b
+              WHERE b.bk_model = a.md_id AND b.bk_vehicles <> a.md_id)
+  AND NOT EXISTS (SELECT * FROM bookings b
+                  WHERE b.bk_model = a.md_id AND b.bk_vehicles <> a.md_id
+                    AND b.bk_day > b.bk_pickup)
+----
+BIGINT
+24

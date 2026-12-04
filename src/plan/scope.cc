@@ -490,10 +490,34 @@ const BindingColumn& Scope::column(ColumnLocation where) const {
   return columns[where.column];
 }
 
+std::optional<ColumnId> Scope::GroupOutput::OutputOf(ColumnId id) const {
+  // Distinct spellings can group on the same input. A reference to the
+  // expression reads the last matching slot, as in DuckDB.
+  for (std::size_t i = input.size(); i > 0; --i) {
+    if (input[i - 1].id == id) {
+      return output[i - 1];
+    }
+  }
+  return std::nullopt;
+}
+
+ColumnId Scope::GroupOutput::InputOf(ColumnId id) const {
+  const auto key = std::ranges::find(output, id);
+  return key == output.end() ? id : input[Narrow<std::size_t>(key - output.begin())].id;
+}
+
 bool Scope::StoredAsFloat(ColumnId id) const {
   for (const Scope* scope = this; scope != nullptr; scope = scope->outer_) {
-    if (const auto where = scope->Find(id)) {
+    const auto& group = scope->group_output_;
+    const ColumnId input = group.has_value() ? group->InputOf(id) : id;
+    if (const auto where = scope->Find(input)) {
       return scope->column(*where).stored_as_float;
+    }
+    if (group.has_value() &&
+        std::ranges::any_of(group->aliases, [id](const GroupOutput::Alias& alias) {
+          return alias.stored_as_float && alias.key.has_value() && alias.key->id == id;
+        })) {
+      return true;
     }
   }
   return false;

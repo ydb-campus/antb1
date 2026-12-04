@@ -390,7 +390,9 @@ class MemoryTable final : public plan::Table {
   bool supports_scan_filter(const std::vector<int>& /*fields*/) const override {
     return split_ && scan_filter_;
   }
+  bool supports_mapped_scan_filter() const override { return split_ && scan_filter_; }
   [[nodiscard]] int filtered_scans() const { return filtered_scans_; }
+  [[nodiscard]] int mapped_scans() const { return mapped_scans_; }
   std::optional<plan::PartStats> part_stats(int64_t part, int field) const override {
     if (!split_ || !stats_ || part < 0 || part >= num_parts() || field < 0 ||
         field >= schema_->num_fields()) {
@@ -501,6 +503,10 @@ class MemoryTable final : public plan::Table {
     // Parquet table never materialises it at all. The fake pays for it and then throws it away,
     // which costs nothing a test cares about and keeps the contract the same one.
     const int dropped = static_cast<int>(fields.size()) - returned;
+    const auto mapped_field = filter->mapped_field();
+    if (mapped_field) {
+      ++mapped_scans_;
+    }
     if (positions) {
       ARROW_ASSIGN_OR_RAISE(
           schema, schema->AddField(schema->num_fields(),
@@ -527,9 +533,15 @@ class MemoryTable final : public plan::Table {
       first += rows;
       ARROW_ASSIGN_OR_RAISE(auto selected, arrow::AllocateEmptyBitmap(rows, pool));
       arrow::bit_util::SetBitsTo(selected->mutable_data(), 0, rows, true);
+      std::shared_ptr<arrow::Array> mapped;
       for (std::size_t k = 0; k < filter->columns().size(); ++k) {
         const int column = static_cast<int>(k);
         const auto& values = batch->column(filter->columns()[k]);
+        if (mapped_field) {
+          ARROW_ASSIGN_OR_RAISE(mapped, filter->Map(plan::ScanValues{.array = values, .rows = rows},
+                                                    selected->mutable_data(), pool));
+          continue;
+        }
         if (values->type_id() != arrow::Type::BINARY) {
           ARROW_RETURN_NOT_OK(filter->Apply(
               column,
@@ -572,11 +584,18 @@ class MemoryTable final : public plan::Table {
           // `positions` the position column follows them and has to stay.
           ARROW_ASSIGN_OR_RAISE(narrowed, narrowed->RemoveColumn(returned));
         }
+        if (mapped_field) {
+          ARROW_ASSIGN_OR_RAISE(narrowed,
+                                narrowed->AddColumn(narrowed->num_columns(), mapped_field, mapped));
+        }
         out.push_back(std::move(narrowed));
       }
     }
     for (int i = 0; i < dropped; ++i) {
       ARROW_ASSIGN_OR_RAISE(schema, schema->RemoveField(returned));
+    }
+    if (mapped_field) {
+      ARROW_ASSIGN_OR_RAISE(schema, schema->AddField(schema->num_fields(), mapped_field));
     }
     return std::make_unique<VectorReader>(std::move(schema), std::move(out));
   }
@@ -632,6 +651,7 @@ class MemoryTable final : public plan::Table {
   std::optional<int64_t> claimed_rows_;
   std::optional<std::pair<int, int64_t>> distinct_count_;
   mutable std::atomic<int> filtered_scans_ = 0;
+  mutable std::atomic<int> mapped_scans_ = 0;
   mutable std::atomic<int> scans_ = 0;
   mutable std::mutex mutex_;
   mutable bool fail_next_part_ = false;

@@ -1,8 +1,10 @@
 #include "set_operation.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -13,6 +15,7 @@
 #include <arrow/api.h>
 #include <arrow/compute/api_vector.h>
 #include <arrow/util/bit_util.h>
+#include <arrow/util/thread_pool.h>
 
 #include "antb1/common/narrow.h"
 #include "antb1/exec/profile.h"
@@ -154,11 +157,24 @@ arrow::Status SetOperationOperator::Open(ExecContext& ctx) {
   ARROW_RETURN_NOT_OK(Close());
   ctx_ = ctx;
   memory_.Reset(ctx.budget);
-  if (std::ranges::all_of(formula_, [](const auto& term) {
-        return term.kind == SetTermKind::kInput || term.kind == SetTermKind::kUnion;
-      })) {
+  const bool pure_union = std::ranges::all_of(formula_, [](const auto& term) {
+    return term.kind == SetTermKind::kInput || term.kind == SetTermKind::kUnion;
+  });
+  const bool parallel_intersection =
+      ctx.executor != nullptr && ctx.threads > 1 && !ctx.executor->IsCurrentExecutor() &&
+      inputs_.size() <= std::numeric_limits<std::uint32_t>::max() &&
+      (ctx.budget == nullptr ||
+       (ctx.partitioned_set_used != nullptr && !ctx.budget->under_pressure())) &&
+      std::ranges::all_of(formula_, [](const auto& term) {
+        return term.kind == SetTermKind::kInput || term.kind == SetTermKind::kIntersect;
+      });
+  if (pure_union || parallel_intersection) {
     return KeyTableNoBadAlloc([&] {
-      distinct_ = std::make_unique<UnionDistinct>(ctx);
+      if (parallel_intersection && ctx.partitioned_set_used != nullptr) {
+        ctx.partitioned_set_used->store(true, std::memory_order_relaxed);
+      }
+      distinct_ = std::make_unique<DistinctSet>(
+          ctx, pure_union ? DistinctSet::Kind::kUnion : DistinctSet::Kind::kIntersect, profile());
       opened_ = true;
       return arrow::Status::OK();
     });
@@ -250,7 +266,7 @@ arrow::Status SetOperationOperator::Build() {
         continue;
       }
       if (distinct_ != nullptr) {
-        starter_rows += rows->num_rows();
+        (starters_[k] ? starter_rows : lookup_rows) += rows->num_rows();
         ARROW_RETURN_NOT_OK(distinct_->Append(rows));
         continue;
       }
@@ -306,7 +322,7 @@ arrow::Status SetOperationOperator::Build() {
       }
     }
     if (distinct_ != nullptr) {
-      ARROW_RETURN_NOT_OK(distinct_->Flush());
+      ARROW_RETURN_NOT_OK(distinct_->EndInput());
     }
     // Closed before the next input opens: its builds and its parts' windows are gone by then.
     input_open_ = false;
@@ -316,7 +332,7 @@ arrow::Status SetOperationOperator::Build() {
     ARROW_RETURN_NOT_OK(Grow());
     ARROW_RETURN_NOT_OK(Evaluate());
   } else {
-    distinct_->Finish(profile());
+    ARROW_RETURN_NOT_OK(distinct_->Finish());
   }
   if (ProfileNode* node = profile(); node != nullptr) {
     node->Add("starter_rows", MetricUnit::kCount, starter_rows);

@@ -17,10 +17,9 @@
 #include "group_table.h"
 
 namespace antb1::exec {
-namespace {
 
-std::shared_ptr<arrow::Schema> OutputOf(const std::vector<plan::BoundColumn>& keys,
-                                        const std::vector<plan::AggregateCall>& aggregates) {
+std::shared_ptr<arrow::Schema> GroupAggregateSchema(
+    std::span<const plan::BoundColumn> keys, std::span<const plan::AggregateCall> aggregates) {
   arrow::FieldVector fields;
   fields.reserve(keys.size() + aggregates.size());
   for (std::size_t i = 0; i < keys.size(); ++i) {
@@ -32,15 +31,13 @@ std::shared_ptr<arrow::Schema> OutputOf(const std::vector<plan::BoundColumn>& ke
   return arrow::schema(std::move(fields));
 }
 
-}  // namespace
-
 GroupAggregateOperator::GroupAggregateOperator(std::unique_ptr<Operator> input,
                                                std::vector<plan::BoundColumn> keys,
                                                std::vector<plan::AggregateCall> aggregates)
     : input_(std::move(input)),
       keys_(std::move(keys)),
       aggregates_(std::move(aggregates)),
-      schema_(OutputOf(keys_, aggregates_)) {}
+      schema_(GroupAggregateSchema(keys_, aggregates_)) {}
 
 GroupAggregateOperator::~GroupAggregateOperator() = default;
 

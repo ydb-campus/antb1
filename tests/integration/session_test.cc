@@ -10,13 +10,16 @@
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
 #include <arrow/api.h>
+#include <arrow/io/file.h>
 #include <gtest/gtest.h>
+#include <parquet/arrow/writer.h>
 #include <parquet/column_reader.h>
 #include <parquet/file_reader.h>
 #include <parquet/metadata.h>
@@ -27,8 +30,12 @@
 #include <duckdb.h>
 #endif
 
+#include "antb1/plan/binder.h"
+#include "antb1/plan/optimizer.h"
+#include "antb1/plan/shared_sub_plans.h"
 #include "antb1/plan/sql_status.h"
 #include "antb1/plan/types.h"
+#include "antb1/sql/parser.h"
 
 #include "integration_util.h"
 
@@ -76,6 +83,190 @@ TEST(Session, CountStarOverEveryFixtureTable) {
   }
 }
 
+TEST(Session, PlansFusedBookingExistenceChecksFromSql) {
+  auto session = NewSession();
+  ASSERT_NE(session, nullptr);
+  ASSERT_TRUE(session->RegisterParquet("bookings", {Fixture("star/bookings.parquet")}).ok());
+  ASSERT_TRUE(session->RegisterParquet("models", {Fixture("star/models.parquet")}).ok());
+  const auto profile = session->ExplainAnalyze(
+      "SELECT COUNT(*) FROM models a "
+      "WHERE EXISTS (SELECT * FROM bookings b "
+      "WHERE b.bk_model = a.md_id AND b.bk_vehicles <> a.md_id) "
+      "AND NOT EXISTS (SELECT * FROM bookings b "
+      "WHERE b.bk_model = a.md_id AND b.bk_vehicles <> a.md_id "
+      "AND b.bk_day > b.bk_pickup)");
+  ASSERT_TRUE(profile.ok()) << profile.status();
+  const auto* fused = FindNode(*profile->root, "FusedSemiAntiJoin");
+  ASSERT_NE(fused, nullptr);
+  EXPECT_NE(fused->detail().find("reject on match"), std::string::npos);
+  EXPECT_NE(fused->detail().find("bk_pickup"), std::string::npos);
+  EXPECT_NE(fused->detail().find("bk_day"), std::string::npos);
+}
+
+TEST(Session, LeavesSmallUnorderedWindowsIndependent) {
+  auto session = NewSession();
+  ASSERT_NE(session, nullptr);
+  ASSERT_TRUE(session->RegisterParquet("edge", {Fixture("edge.parquet")}).ok());
+  const std::string query =
+      "WITH g AS (SELECT id, COUNT(*) AS n FROM edge GROUP BY id), "
+      "w AS (SELECT id, SUM(n) OVER () AS total, RANK() OVER () AS r FROM g) "
+      "SELECT COUNT(*) FROM w a JOIN w b ON a.id=b.id "
+      "WHERE a.total=12 AND b.total=12 AND a.r=1 AND b.r=1";
+  const auto statement = sql::Parse(query);
+  ASSERT_TRUE(statement.has_value());
+  const auto bound = plan::Bind(*statement, session->catalog());
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto optimized = plan::Optimize(*bound);
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+  std::vector<plan::SharedSubPlan> deferred;
+  EXPECT_TRUE(plan::MaterializableSubPlans(*optimized, false, &deferred).empty());
+  EXPECT_TRUE(deferred.empty());
+  EXPECT_TRUE(plan::MaterializableIndependentSubPlans(*optimized).empty());
+
+  const auto count = Count(*session, query);
+  ASSERT_TRUE(count.ok()) << count.status();
+  EXPECT_EQ(*count, 12);
+}
+
+TEST(Session, ReusesWindowResultsAcrossFilteredCteReaders) {
+  auto session = NewSession();
+  ASSERT_NE(session, nullptr);
+  arrow::Int64Builder keys;
+  ASSERT_TRUE(keys.AppendValues({1, 1, 2, 2, 2, 3}).ok());
+  const auto small_part = keys.Finish();
+  ASSERT_TRUE(small_part.ok()) << small_part.status();
+  const auto large_part = arrow::MakeArrayFromScalar(arrow::Int64Scalar(100), 1'000'000);
+  ASSERT_TRUE(large_part.ok()) << large_part.status();
+  // Only the small row group passes the scan filter. The remaining rows make sharing worthwhile.
+  arrow::ArrayVector parts(10, *large_part);
+  parts.insert(parts.begin(), *small_part);
+  const auto table = arrow::Table::Make(arrow::schema({arrow::field("k", arrow::int64())}),
+                                        {std::make_shared<arrow::ChunkedArray>(parts)});
+  const auto path =
+      (std::filesystem::path(::testing::TempDir()) / "antb1_shared_windows.parquet").string();
+  const auto file = arrow::io::FileOutputStream::Open(path);
+  ASSERT_TRUE(file.ok()) << file.status();
+  auto writer =
+      parquet::arrow::FileWriter::Open(*table->schema(), arrow::default_memory_pool(), *file);
+  ASSERT_TRUE(writer.ok()) << writer.status();
+  ASSERT_TRUE((*writer)->WriteTable(*table->Slice(0, 6), 6).ok());
+  ASSERT_TRUE((*writer)->WriteTable(*table->Slice(6), 1'000'000).ok());
+  ASSERT_TRUE((*writer)->Close().ok());
+  ASSERT_TRUE((*file)->Close().ok());
+  ASSERT_TRUE(session->RegisterParquet("t", {path}).ok());
+
+  const std::string sql =
+      "WITH g AS (SELECT k, SUM(k) AS total FROM t WHERE k<=3 GROUP BY k), "
+      "w AS (SELECT k, AVG(total) OVER () AS mean, MIN(k) OVER () AS first_key, "
+      "COUNT(*) OVER () AS groups, RANK() OVER (ORDER BY total) AS r FROM g) "
+      "SELECT COUNT(*) FROM w a JOIN w b ON a.k=b.k "
+      "WHERE a.k>=2 AND b.k<=2 AND a.r=3 AND b.r=3 AND a.mean=b.mean "
+      "AND a.first_key=1 AND b.first_key=1 AND a.groups=3 AND b.groups=3";
+  const auto count = Count(*session, sql);
+  ASSERT_TRUE(count.ok()) << count.status();
+  EXPECT_EQ(*count, 1);
+  const auto profile = session->ExplainAnalyze(sql);
+  ASSERT_TRUE(profile.ok()) << profile.status();
+  ASSERT_NE(profile->root, nullptr);
+  const auto* reader = FindNode(*profile->root, "Scan");
+  ASSERT_NE(reader, nullptr);
+  const auto* producer = reader->shared_producer();
+  ASSERT_NE(producer, nullptr);
+  EXPECT_NE(FindNode(*producer, "Window"), nullptr);
+
+  // An arbitrary HUGEINT group result cannot prove that the window's exact sum is
+  // independent of input order. The grouped result can still be shared.
+  for (const std::string_view expression :
+       {"MAX(CAST(k AS HUGEINT))", "SUM(CAST(k AS HUGEINT))", "SUM(k) + CAST(k AS HUGEINT)"}) {
+    SCOPED_TRACE(expression);
+    const std::string wide_sql = std::format(
+        "WITH g AS (SELECT k, {} AS n FROM t WHERE k<=3 GROUP BY k), "
+        "w AS (SELECT k, AVG(n) OVER () AS mean FROM g) "
+        "SELECT COUNT(*) FROM w a JOIN w b ON a.k=b.k WHERE a.mean=b.mean",
+        expression);
+    const auto wide_count = Count(*session, wide_sql);
+    ASSERT_TRUE(wide_count.ok()) << wide_count.status();
+    EXPECT_EQ(*wide_count, 3);
+    const auto wide_profile = session->ExplainAnalyze(wide_sql);
+    ASSERT_TRUE(wide_profile.ok()) << wide_profile.status();
+    ASSERT_NE(wide_profile->root, nullptr);
+    const auto* wide_reader = FindNode(*wide_profile->root, "Scan");
+    ASSERT_NE(wide_reader, nullptr);
+    const auto* wide_producer = wide_reader->shared_producer();
+    ASSERT_NE(wide_producer, nullptr);
+    EXPECT_EQ(FindNode(*wide_producer, "Window"), nullptr);
+  }
+
+  const std::string ordered_average =
+      "SELECT COUNT(*) FROM (SELECT k, AVG(total) OVER (PARTITION BY k) AS mean, "
+      "RANK() OVER (ORDER BY k,total) AS r "
+      "FROM (SELECT k,SUM(k) AS total FROM t WHERE k<=3 GROUP BY k) g) w "
+      "WHERE mean>0 AND r>0";
+  const auto ordered_count = Count(*session, ordered_average);
+  ASSERT_TRUE(ordered_count.ok()) << ordered_count.status();
+  EXPECT_EQ(*ordered_count, 3);
+  const auto ordered_profile = session->ExplainAnalyze(ordered_average);
+  ASSERT_TRUE(ordered_profile.ok()) << ordered_profile.status();
+  ASSERT_NE(ordered_profile->root, nullptr);
+  const auto* window = FindNode(*ordered_profile->root, "Window");
+  ASSERT_NE(window, nullptr);
+  EXPECT_TRUE(std::ranges::any_of(window->metrics(), [](const exec::ProfileMetric& metric) {
+    return metric.name == "rank_layout_average_rows" && metric.value == 3;
+  }));
+
+  for (const int step : {1, 2}) {
+    const std::string neighbors = std::format(
+        "WITH g AS (SELECT k, SUM(k) AS total FROM t WHERE k<=3 GROUP BY k), "
+        "w AS (SELECT k,total,RANK() OVER (ORDER BY k) AS n FROM g) "
+        "SELECT COUNT(*) FROM w m JOIN w a ON m.n=a.n+1 JOIN w b ON m.n=b.n-{}",
+        step);
+    const auto neighbor_count = Count(*session, neighbors);
+    ASSERT_TRUE(neighbor_count.ok()) << neighbor_count.status();
+    EXPECT_EQ(*neighbor_count, step == 1 ? 1 : 0);
+#ifdef ANTB1_INTEGRATION_HAVE_DUCKDB
+    if (step == 1) {
+      duckdb_database database = nullptr;
+      duckdb_connection connection = nullptr;
+      ASSERT_EQ(duckdb_open(nullptr, &database), DuckDBSuccess);
+      if (duckdb_connect(database, &connection) != DuckDBSuccess) {
+        duckdb_close(&database);
+        FAIL() << "could not connect to the DuckDB oracle";
+      }
+      const auto oracle_sql =
+          std::format("SET threads TO 1; CREATE VIEW t AS SELECT * FROM read_parquet('{}'); {}",
+                      path, neighbors);
+      duckdb_result oracle;
+      const auto status = duckdb_query(connection, oracle_sql.c_str(), &oracle);
+      if (status == DuckDBSuccess) {
+        auto* chunk = duckdb_fetch_chunk(oracle);
+        if (chunk != nullptr && duckdb_data_chunk_get_size(chunk) == 1) {
+          auto* const column = duckdb_data_chunk_get_vector(chunk, 0);
+          EXPECT_EQ(*static_cast<const int64_t*>(duckdb_vector_get_data(column)), *neighbor_count);
+        } else {
+          ADD_FAILURE() << "the DuckDB oracle did not return one count";
+        }
+        duckdb_destroy_data_chunk(&chunk);
+      }
+      duckdb_destroy_result(&oracle);
+      duckdb_disconnect(&connection);
+      duckdb_close(&database);
+      ASSERT_EQ(status, DuckDBSuccess);
+    }
+#endif
+    const auto neighbor_profile = session->ExplainAnalyze(neighbors);
+    ASSERT_TRUE(neighbor_profile.ok()) << neighbor_profile.status();
+    ASSERT_NE(neighbor_profile->root, nullptr);
+    const auto* neighbor_scan = FindNode(*neighbor_profile->root, "RankNeighbors");
+    if (step == 1) {
+      ASSERT_NE(neighbor_scan, nullptr);
+      EXPECT_EQ(neighbor_scan->rows(), 1);
+    } else {
+      EXPECT_EQ(neighbor_scan, nullptr);
+      EXPECT_NE(FindNode(*neighbor_profile->root, "HashJoin"), nullptr);
+    }
+  }
+}
+
 TEST(Session, AntiJoinFromLeftJoinKeepsOnlyUnmatchedRows) {
   auto session = NewSession();
   ASSERT_NE(session, nullptr);
@@ -91,6 +282,68 @@ TEST(Session, AntiJoinFromLeftJoinKeepsOnlyUnmatchedRows) {
   const auto count = Count(*session, sql);
   ASSERT_TRUE(count.ok()) << count.status();
   EXPECT_EQ(*count, 9);
+}
+
+TEST(Session, NullRejectedLeftJoinPreservesDuplicateMatches) {
+  auto session = NewSession();
+  ASSERT_NE(session, nullptr);
+  const auto write = [&](const std::string& name, const std::vector<std::optional<int32_t>>& keys,
+                         const std::vector<std::optional<int32_t>>& tags) {
+    const auto path =
+        (std::filesystem::path(::testing::TempDir()) / ("antb1_null_rejected_" + name + ".parquet"))
+            .string();
+    arrow::ArrayVector arrays;
+    for (const auto* values : {&keys, &tags}) {
+      arrow::Int32Builder builder;
+      for (const auto value : *values) {
+        ASSERT_TRUE((value ? builder.Append(*value) : builder.AppendNull()).ok());
+      }
+      const auto array = builder.Finish();
+      ASSERT_TRUE(array.ok()) << array.status();
+      arrays.push_back(*array);
+    }
+    const auto table = arrow::Table::Make(
+        arrow::schema({arrow::field("k", arrow::int32()), arrow::field("tag", arrow::int32())}),
+        arrays);
+    const auto file = arrow::io::FileOutputStream::Open(path);
+    ASSERT_TRUE(file.ok()) << file.status();
+    ASSERT_TRUE(parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), *file, 8).ok());
+    ASSERT_TRUE((*file)->Close().ok());
+    ASSERT_TRUE(session->RegisterParquet(name, {path}).ok());
+  };
+  write("items", {1, 2, 9, std::nullopt, 3, 3, 3, 3, 3, 3}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
+  write("details", {1, 1, 2, 3, 4, 10, 11, 12, 13, 14}, {2, 2, std::nullopt, 8, 7, 9, 9, 9, 9, 15});
+  write("labels", {0, 0, 0}, {2, 2, std::nullopt});
+  write("skewed", {0, 0, 0, 0}, {2, 2, 2, 2});
+  const std::string query =
+      "SELECT COUNT(*) FROM items a LEFT JOIN details b ON a.k=b.k JOIN labels c ON b.tag ";
+  const auto plan = session->Explain(query + "= c.tag");
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  EXPECT_FALSE(plan->contains("Join LEFT")) << *plan;
+  const auto ordinary = Count(*session, query + "= c.tag");
+  ASSERT_TRUE(ordinary.ok()) << ordinary.status();
+  EXPECT_EQ(*ordinary, 4);
+  const auto null_equal = Count(*session, query + "IS NOT DISTINCT FROM c.tag");
+  ASSERT_TRUE(null_equal.ok()) << null_equal.status();
+  EXPECT_EQ(*null_equal, 7);
+
+  // Four dimension rows were estimated to build at most five rows, but duplicates make eight.
+  const std::string skewed =
+      "SELECT COUNT(*) FROM items a LEFT JOIN details b ON a.k=b.k JOIN skewed c ON b.tag=c.tag";
+  const auto estimated = session->Explain(skewed);
+  ASSERT_TRUE(estimated.ok()) << estimated.status();
+  EXPECT_FALSE(estimated->contains("Join LEFT")) << *estimated;
+  const auto retried = Count(*session, skewed);
+  ASSERT_TRUE(retried.ok()) << retried.status();
+  EXPECT_EQ(*retried, 8);
+  const auto profile = session->ExplainAnalyze(skewed);
+  ASSERT_TRUE(profile.ok()) << profile.status();
+  const auto contains_left = [](const auto& self, const exec::ProfileNode& node) -> bool {
+    return (node.name() == "HashJoin" && node.detail().contains("LEFT")) ||
+           std::ranges::any_of(node.children(),
+                               [&](const auto* child) { return self(self, *child); });
+  };
+  EXPECT_TRUE(contains_left(contains_left, *profile->root));
 }
 
 TEST(Session, KeylessCountOverEmptyTableFitsTheMemoryBudget) {
@@ -213,11 +466,9 @@ TEST(Session, KeyedMembershipMarkRejectsUnsupportedPlacement) {
                   "FULL JOIN's left input"},
         std::pair{"SELECT COUNT(*) FROM fleet o WHERE EXISTS (SELECT 1 FROM fleet m "
                   "WHERE m.fl_row = o.fl_row AND (m.fl_row IN (SELECT i.fl_row FROM fleet i "
-                  "WHERE i.fl_zone = m.fl_zone AND i.fl_model = o.fl_model) OR m.fl_row = 0))",
+                  "WHERE i.fl_zone = m.fl_zone AND EXISTS "
+                  "(SELECT 1 FROM edge e WHERE e.id = o.fl_row)) OR m.fl_row = 0))",
                   "further out than the enclosing one"},
-        std::pair{"SELECT COUNT(*) FROM fleet o GROUP BY o.fl_zone HAVING o.fl_zone = 0 OR "
-                  "o.fl_zone IN (SELECT i.fl_zone FROM fleet i WHERE i.fl_model = o.fl_zone)",
-                  "a correlated subquery in HAVING"},
         std::pair{"SELECT COUNT(*) FROM edge o WHERE o.i32 IN (SELECT i.i32 FROM edge i "
                   "WHERE i.i16 = o.i16 AND 1.0/o.d < i.i32) OR o.id = 0",
                   "sign of a binding's zero"},
@@ -233,6 +484,61 @@ TEST(Session, KeyedMembershipMarkRejectsUnsupportedPlacement) {
     EXPECT_EQ(detail->kind(), plan::SqlErrorDetail::Kind::kUnsupported);
     EXPECT_TRUE(result.status().message().contains(reason)) << result.status();
   }
+}
+
+TEST(Session, DistantMembershipMarkReadsOnlyTheMatchingMiddleRows) {
+  auto session = NewSession();
+  ASSERT_NE(session, nullptr);
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  const auto profile = session->ExplainAnalyze(
+      "SELECT COUNT(*) FROM fleet o WHERE EXISTS (SELECT 1 FROM fleet m "
+      "WHERE m.fl_row = o.fl_row AND (m.fl_row IN (SELECT i.fl_row FROM fleet i "
+      "WHERE i.fl_zone = m.fl_zone AND i.fl_model = o.fl_model) OR m.fl_row = 0))");
+  ASSERT_TRUE(profile.ok()) << profile.status();
+  ASSERT_NE(profile->root, nullptr);
+  std::vector<int64_t> rows;
+  const auto walk = [&](const auto& self, const exec::ProfileNode& node) -> void {
+    if (node.name() == "HashJoin" && node.detail().contains("Join MARK")) {
+      rows.push_back(node.rows());
+    }
+    for (const auto* child : node.children()) {
+      self(self, *child);
+    }
+  };
+  walk(walk, *profile->root);
+  ASSERT_FALSE(rows.empty());
+  for (const int64_t count : rows) {
+    EXPECT_LE(count, 7488);
+  }
+}
+
+TEST(Session, PaddedExistenceUsesOneIndependentWitnessWithinTheMemoryBudget) {
+  auto session =
+      engine::Session::Make({.threads = 1, .memory_limit = int64_t{4} * 1024 * 1024}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  ASSERT_TRUE(session->RegisterParquet("edge", {Fixture("edge.parquet")}).ok());
+  const std::string sql =
+      "SELECT COUNT(*) FROM fleet o WHERE EXISTS (SELECT r.id FROM fleet l LEFT JOIN "
+      "(SELECT i.id FROM edge i WHERE i.id = o.fl_row) r ON l.fl_row = r.id)";
+  const auto count = Count(*session, sql);
+  ASSERT_TRUE(count.ok()) << count.status();
+  EXPECT_EQ(*count, 7488);
+}
+
+TEST(Session, GlobalAggregateMembershipRejectsAnUngroupedOuterReference) {
+  auto session = NewSession();
+  ASSERT_NE(session, nullptr);
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  constexpr std::string_view kSql =
+      "SELECT COUNT(*) FROM fleet o HAVING COUNT(*) = 0 OR "
+      "MIN(o.fl_zone) IN (SELECT i.fl_zone FROM fleet i WHERE i.fl_model = o.fl_zone)";
+  const auto result = session->Execute(kSql);
+  ASSERT_FALSE(result.ok());
+  const auto detail = plan::GetSqlError(result.status());
+  ASSERT_NE(detail, nullptr);
+  EXPECT_EQ(detail->kind(), plan::SqlErrorDetail::Kind::kBind);
+  EXPECT_EQ(kSql.substr(detail->span().offset, detail->span().length), "o.fl_zone");
+  EXPECT_TRUE(result.status().message().contains("must appear in the GROUP BY clause"));
 }
 
 TEST(Session, KeylessMembershipRefusesAnUnsafeSetAfterNestedUnnesting) {
@@ -492,6 +798,119 @@ TEST(Session, DeferredMembershipMarkAvoidsGroupingNonNullItemsOnUniqueKeys) {
   EXPECT_EQ(*count, 0);
 }
 
+TEST(Session, AComputedKeylessScalarOperandFitsTheMemoryBudget) {
+  auto session =
+      engine::Session::Make({.threads = 1, .memory_limit = 4 * 1024 * 1024}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  ASSERT_TRUE(
+      session->RegisterParquet("hits_like_required", {Fixture("hits_like_required.parquet")}).ok());
+  const auto actual = session->Execute(
+      "SELECT o.fl_row, (SELECT COUNT(*) FROM "
+      "(SELECT URL FROM hits_like_required ORDER BY URL LIMIT 512) i "
+      "WHERE strlen(lower(i.URL)) < o.fl_row) AS n "
+      "FROM fleet o WHERE o.fl_row < 512 ORDER BY 1");
+  ASSERT_TRUE(actual.ok()) << actual.status();
+  const auto expected = session->Execute(
+      "SELECT o.fl_row, (SELECT COUNT(*) FROM "
+      "(SELECT strlen(lower(URL)) AS len FROM "
+      "(SELECT URL FROM hits_like_required ORDER BY URL LIMIT 512) src) i "
+      "WHERE i.len < o.fl_row) AS n "
+      "FROM fleet o WHERE o.fl_row < 512 ORDER BY 1");
+  ASSERT_TRUE(expected.ok()) << expected.status();
+  ASSERT_EQ(actual->table->num_rows(), 512);
+  EXPECT_TRUE(actual->table->Equals(*expected->table));
+}
+
+TEST(Session, KeylessScalarDomainProjectsDirectStringLengthWithinTheMemoryBudget) {
+  auto session =
+      engine::Session::Make({.threads = 1, .memory_limit = 4 * 1024 * 1024}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  ASSERT_TRUE(
+      session->RegisterParquet("hits_like_required", {Fixture("hits_like_required.parquet")}).ok());
+  const auto actual = session->Execute(
+      "SELECT o.fl_row, (SELECT COUNT(*) FROM "
+      "(SELECT URL FROM hits_like_required ORDER BY URL LIMIT 512) i "
+      "WHERE strlen(i.URL) < MAX(o.fl_row) * 2) AS n "
+      "FROM fleet o WHERE o.fl_row < 512 GROUP BY o.fl_row ORDER BY o.fl_row");
+  ASSERT_TRUE(actual.ok()) << actual.status();
+  const auto control = session->Execute(
+      "SELECT o.fl_row, (SELECT COUNT(*) FROM "
+      "(SELECT strlen(URL) AS len FROM "
+      "(SELECT URL FROM hits_like_required ORDER BY URL LIMIT 512) src) i "
+      "WHERE i.len < MAX(o.fl_row) * 2) AS n "
+      "FROM fleet o WHERE o.fl_row < 512 GROUP BY o.fl_row ORDER BY o.fl_row");
+  ASSERT_TRUE(control.ok()) << control.status();
+  ASSERT_EQ(actual->table->num_rows(), 512);
+  EXPECT_TRUE(actual->table->Equals(*control->table));
+}
+
+TEST(Session, KeylessScalarDomainSharesAnEnclosingArithmeticThreshold) {
+  constexpr std::string_view kSql =
+      "SELECT (SELECT COUNT(*) FROM (SELECT fl_row FROM fleet WHERE fl_row < 512) i "
+      "WHERE i.fl_row <= MAX(o.fl_row) - MIN(o.fl_row)) AS n "
+      "FROM fleet o WHERE o.fl_row < 512 GROUP BY o.fl_row";
+  auto session = engine::Session::Make({.threads = 1}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  const auto actual = session->Execute(kSql);
+  ASSERT_TRUE(actual.ok()) << actual.status();
+  const auto control = session->Execute(
+      "SELECT (SELECT COUNT(*) FROM (SELECT fl_row FROM fleet WHERE fl_row < 512) i "
+      "WHERE i.fl_row <= o.threshold) AS n FROM "
+      "(SELECT MAX(fl_row) - MIN(fl_row) AS threshold FROM fleet WHERE fl_row < 512 "
+      "GROUP BY fl_row) o");
+  ASSERT_TRUE(control.ok()) << control.status();
+  ASSERT_EQ(actual->table->num_rows(), 512);
+  EXPECT_TRUE(actual->table->Equals(*control->table));
+
+  const auto profile = session->ExplainAnalyze(kSql);
+  ASSERT_TRUE(profile.ok()) << profile.status();
+  ASSERT_NE(profile->root, nullptr);
+  const auto pairs = [](this const auto& self, const exec::ProfileNode& node) -> int64_t {
+    int64_t visited = node.name() == "HashJoin" ? MetricOf(node, "pairs").value_or(0) : 0;
+    for (const auto* child : node.children()) {
+      visited += self(*child);
+    }
+    return visited;
+  };
+  EXPECT_EQ(pairs(*profile->root), 512);
+
+  // The select item can use the original probe value after the join back.
+  constexpr std::string_view kSelectMap =
+      "SELECT (SELECT COUNT(*) + o.fl_row FROM (SELECT fl_row FROM fleet WHERE fl_row < 512) i "
+      "WHERE i.fl_row <= o.fl_row * 0) AS n FROM fleet o WHERE o.fl_row < 512 ORDER BY o.fl_row";
+  const auto mapped = session->Execute(kSelectMap);
+  ASSERT_TRUE(mapped.ok()) << mapped.status();
+  const auto mapped_control = session->Execute(
+      "SELECT (SELECT COUNT(*) FROM (SELECT fl_row FROM fleet WHERE fl_row < 512) i "
+      "WHERE i.fl_row <= 0) + o.fl_row AS n FROM fleet o WHERE o.fl_row < 512 ORDER BY o.fl_row");
+  ASSERT_TRUE(mapped_control.ok()) << mapped_control.status();
+  EXPECT_TRUE(mapped->table->Equals(*mapped_control->table));
+  const auto mapped_profile = session->ExplainAnalyze(kSelectMap);
+  ASSERT_TRUE(mapped_profile.ok()) << mapped_profile.status();
+  ASSERT_NE(mapped_profile->root, nullptr);
+  EXPECT_EQ(pairs(*mapped_profile->root), 512);
+
+  // The groups reuse three thresholds, with different scalar results at each one.
+  constexpr std::string_view kVarying =
+      "SELECT o.fl_row, (SELECT COUNT(*) FROM (SELECT fl_row FROM fleet WHERE fl_row < 512) i "
+      "WHERE i.fl_row <= MAX(o.fl_row) % 3 + 0) AS n "
+      "FROM fleet o WHERE o.fl_row < 512 GROUP BY o.fl_row ORDER BY o.fl_row";
+  const auto varied = session->Execute(kVarying);
+  ASSERT_TRUE(varied.ok()) << varied.status();
+  const auto varied_control = session->Execute(
+      "SELECT o.fl_row, (SELECT COUNT(*) FROM (SELECT fl_row FROM fleet WHERE fl_row < 512) i "
+      "WHERE i.fl_row <= o.threshold) AS n FROM "
+      "(SELECT fl_row, MAX(fl_row) % 3 + 0 AS threshold FROM fleet WHERE fl_row < 512 "
+      "GROUP BY fl_row) o ORDER BY o.fl_row");
+  ASSERT_TRUE(varied_control.ok()) << varied_control.status();
+  ASSERT_EQ(varied->table->num_rows(), 512);
+  EXPECT_TRUE(varied->table->Equals(*varied_control->table));
+  const auto varied_profile = session->ExplainAnalyze(kVarying);
+  ASSERT_TRUE(varied_profile.ok()) << varied_profile.status();
+  ASSERT_NE(varied_profile->root, nullptr);
+  EXPECT_EQ(pairs(*varied_profile->root), 3 * 512);
+}
+
 TEST(Session, GroupedAndStaticMembershipMarksFitOneBuild) {
   auto session =
       engine::Session::Make({.threads = 1, .memory_limit = int64_t{2600} * 1024}).ValueOrDie();
@@ -554,6 +973,57 @@ TEST(Session, EmptyExistenceWithAnEnclosingProbeNeedsNoBuildMemory) {
     ASSERT_TRUE(count.ok()) << count.status();
     EXPECT_EQ(*count, 7488);
   }
+}
+
+TEST(Session, EmptyComputedMembershipSetDoesNotHashTheBindingSource) {
+  auto session =
+      engine::Session::Make({.threads = 1, .memory_limit = int64_t{256} * 1024}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  ASSERT_TRUE(session->RegisterParquet("promos", {Fixture("star/promos.parquet")}).ok());
+  const auto count = Count(*session,
+                           "SELECT COUNT(*) FROM fleet f WHERE f.fl_row IN "
+                           "(SELECT CAST(i.pm_row * i.pm_row AS SMALLINT) FROM promos i "
+                           "WHERE i.pm_id = f.fl_row % 3 + 2) OR f.fl_row < 0");
+  ASSERT_TRUE(count.ok()) << count.status();
+  EXPECT_EQ(*count, 0);
+}
+
+TEST(Session, BoundedRemainderCastInMembershipNeedsNoBindingGuard) {
+  auto session =
+      engine::Session::Make({.threads = 1, .memory_limit = int64_t{2450} * 1024}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  const auto count = Count(*session,
+                           "SELECT COUNT(*) FROM fleet f WHERE f.fl_row IN "
+                           "(SELECT CAST(i.fl_row % 3 AS SMALLINT) FROM fleet i "
+                           "WHERE i.fl_row % 5 = f.fl_row % 5) OR f.fl_row < 0");
+  ASSERT_TRUE(count.ok()) << count.status();
+  EXPECT_EQ(*count, 3);
+}
+
+TEST(Session, CheckedMembershipGuardBuildsDistinctBindingsForANonemptySet) {
+  auto session =
+      engine::Session::Make({.threads = 1, .memory_limit = int64_t{2450} * 1024}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  const auto count =
+      Count(*session,
+            "SELECT COUNT(*) FROM fleet f WHERE f.fl_row IN "
+            "(SELECT CAST(CASE WHEN i.fl_row % 5 BETWEEN 1 AND 3 THEN i.fl_row ELSE 40000 END "
+            "AS SMALLINT) FROM fleet i WHERE i.fl_row % 5 = f.fl_row % 3 + 1) OR f.fl_row < 0");
+  ASSERT_TRUE(count.ok()) << count.status();
+  EXPECT_EQ(*count, 1497);
+}
+
+TEST(Session, CheckedMembershipGuardDoesNotGroupDistinctOuterKeys) {
+  auto session =
+      engine::Session::Make({.threads = 1, .memory_limit = int64_t{2425} * 1024}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  const auto count = Count(*session,
+                           "SELECT COUNT(*) FROM fleet f WHERE f.fl_row IN "
+                           "(SELECT CAST(CASE WHEN i.fl_row < 0 THEN 40000 ELSE i.fl_row END "
+                           "AS SMALLINT) FROM fleet i WHERE i.fl_row = f.fl_row + 10000) "
+                           "OR f.fl_row < 0");
+  ASSERT_TRUE(count.ok()) << count.status();
+  EXPECT_EQ(*count, 0);
 }
 
 TEST(Session, EmptySemiJoinWithAnEnclosingProbeCanStillSkipACheckedOuterInput) {
