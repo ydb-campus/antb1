@@ -1102,6 +1102,11 @@ arrow::Result<Batch> PartGroupAggregateOperator::Next() {
       }
       profile()->Add("groups", MetricUnit::kCount, groups);
     }
+    if (handoff_ != nullptr) {
+      *handoff_ = std::move(tables_);
+      rows_.clear();
+      return Batch{};
+    }
   }
   for (; next_table_ < rows_.size(); ++next_table_, next_chunk_ = 0) {
     if (next_table_ == built_) {

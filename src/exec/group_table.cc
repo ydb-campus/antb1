@@ -357,6 +357,32 @@ arrow::Result<std::shared_ptr<arrow::UInt32Array>> GroupTable::Lookup(
   return key_table_->Lookup(keys);
 }
 
+arrow::Result<std::shared_ptr<arrow::UInt32Array>> GroupTable::LookupOutputKeys(
+    const arrow::RecordBatch& rows) {
+  ANTB1_CHECK(!frozen_);
+  ANTB1_CHECK(!keys_.empty());
+  ANTB1_CHECK(std::cmp_equal(rows.num_columns(), keys_.size()));
+  std::vector<arrow::Datum> keys;
+  keys.reserve(keys_.size());
+  for (const auto& column : rows.columns()) {
+    keys.emplace_back(column);
+  }
+  return key_table_->Lookup(arrow::compute::ExecBatch(std::move(keys), rows.num_rows()));
+}
+
+int64_t GroupTable::KeyNulls(std::size_t column) const {
+  ANTB1_CHECK(keep_first_keys_);
+  ANTB1_CHECK(next_group_ == 0);
+  if (stored_output_) {
+    return StoredKeys()->StoredNullCount(column);
+  }
+  int64_t nulls = 0;
+  for (const auto& chunk : first_keys_.at(column)) {
+    nulls += chunk->null_count();
+  }
+  return nulls;
+}
+
 arrow::Result<arrow::compute::ExecBatch> GroupTable::InputKeys(const arrow::RecordBatch& rows,
                                                                bool normalize_doubles) const {
   std::vector<arrow::Datum> keys;

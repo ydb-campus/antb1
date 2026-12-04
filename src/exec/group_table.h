@@ -117,6 +117,11 @@ class GroupTable {
   // no group and touches no state (the inputs of a set operation that only look up). DOUBLE keys
   // are normalized first, as Consume normalizes them. For a table with keys.
   arrow::Result<std::shared_ptr<arrow::UInt32Array>> Lookup(const arrow::RecordBatch& rows);
+  // An equality probe with its columns already in group-key order.
+  arrow::Result<std::shared_ptr<arrow::UInt32Array>> LookupOutputKeys(
+      const arrow::RecordBatch& rows);
+  // NULL keys among the distinct keys of a final partition before any output.
+  [[nodiscard]] int64_t KeyNulls(std::size_t column) const;
   // Adds the groups of `part` (a table over the same keys and calls, of the rows after this
   // table's): a group new to this table keeps part's first-seen key values; states merge. Only
   // for a table that keeps first-seen keys.

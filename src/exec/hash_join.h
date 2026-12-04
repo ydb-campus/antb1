@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -389,6 +390,14 @@ using JoinQuantityProbes = std::array<JoinQuantityProbe, 2>;
 // windows its build columns were gathered for, against the rows it emits).
 class HashJoinOperator final : public Operator {
  public:
+  struct FullJoinCounts {
+    int probe_key = -1;
+    int build_key = -1;
+    // Bits select the four combinations of non-NULL keys: neither, probe, build, both.
+    std::vector<unsigned> masks;
+  };
+
+  void UseFullJoinCounts(FullJoinCounts counts, std::shared_ptr<arrow::Schema> schema);
   // Output of a marking join that only emits build rows. Anti joins include NULL-key rows.
   static std::shared_ptr<arrow::Schema> PreservedBuildSchema(const JoinBuildSpec& spec,
                                                              bool emits_unmatched);
@@ -433,6 +442,9 @@ class HashJoinOperator final : public Operator {
     return schema_;
   }
   void SetMayStopEarly() override {
+    if (full_counts_) {
+      return;
+    }
     bounded_consumer_ = true;
     input_->SetMayStopEarly();  // The build is drained before probing.
   }
@@ -489,6 +501,9 @@ class HashJoinOperator final : public Operator {
   // of a one-row join: a batch, or nothing (no row came out of a window, a batch of slots or the
   // residuals; batch_ is cleared at its end).
   arrow::Result<std::optional<Batch>> NextOutput();
+  std::array<std::uint64_t, 3> CountFullProbe(int probe_key, const Batch& input,
+                                              std::span<const JoinMatches> matches) const;
+  arrow::Result<Batch> NextFullJoinCounts(const FullJoinCounts& count_plan);
   arrow::Result<std::optional<Batch>> NextWindow();
   // The matched rows of a window with enough misses to justify copying the probe: NextWindow's
   // other half, which gathers the build for the whole window and masks the rest off (ADR 0026's
@@ -615,6 +630,8 @@ class HashJoinOperator final : public Operator {
   bool keep_dense_probe_ = false;
   bool bounded_consumer_ = false;
   bool tailing_ = false;  // its input ended and tail_rows_ is emitting
+  std::optional<FullJoinCounts> full_counts_;
+  bool full_counts_emitted_ = false;
   BuildRowEmitter tail_rows_;
   std::vector<int> pair_probe_;  // columns of the probe's output
   std::vector<int> pair_build_;  // columns of the build's schema
@@ -674,6 +691,38 @@ class HashJoinOperator final : public Operator {
   std::vector<Batch> ready_batches_;
   std::size_t next_ready_ = 0;
   std::unique_ptr<PartScheduler<Batch>> ready_probes_;  // joined before the inputs or build go
+};
+
+class GroupedFullJoinCountsOperator final : public Operator {
+ public:
+  using Handoff = PartGroupAggregateOperator::TableHandoff;
+  using MakeFallback = std::function<arrow::Result<std::unique_ptr<Operator>>(ProfileNode*)>;
+  GroupedFullJoinCountsOperator(std::unique_ptr<Operator> probe, std::unique_ptr<Operator> build,
+                                std::unique_ptr<Handoff> probe_tables,
+                                std::unique_ptr<Handoff> build_tables,
+                                HashJoinOperator::FullJoinCounts counts,
+                                std::shared_ptr<arrow::Schema> schema, MakeFallback make_fallback);
+  [[nodiscard]] const std::shared_ptr<arrow::Schema>& output_schema() const override {
+    return schema_;
+  }
+  arrow::Status Open(ExecContext& ctx) override;
+  arrow::Result<Batch> Next() override;
+  arrow::Status Close() override;
+
+ private:
+  arrow::Result<Batch> CountGroups();
+  std::unique_ptr<Handoff> probe_tables_;
+  std::unique_ptr<Handoff> build_tables_;
+  std::unique_ptr<Operator> probe_;
+  std::unique_ptr<Operator> build_;
+  HashJoinOperator::FullJoinCounts counts_;
+  std::shared_ptr<arrow::Schema> schema_;
+  MakeFallback make_fallback_;
+  std::unique_ptr<Operator> fallback_;
+  ExecContext* ctx_ = nullptr;
+  bool probe_opened_ = false;
+  bool build_opened_ = false;
+  bool emitted_ = false;
 };
 
 // A join that emits its build rows (EmitsBuildRows; ADR 0026's C2b) as the sink of its own probe

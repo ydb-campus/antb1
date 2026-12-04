@@ -262,6 +262,19 @@ class FixedKeyTable final : public PackedStoredKeyTable<kKeyBytes> {
     }
   }
 
+  [[nodiscard]] std::uint32_t StoredNullCount(std::size_t column) const override {
+    ANTB1_CHECK(column < layout_.columns.size());
+    if (layout_.columns.size() == 1) {
+      return null_group_ == kNoGroup ? 0U : 1U;
+    }
+    const unsigned bit = 1U << column;
+    const std::size_t offset = layout_.mask_offset;
+    return Narrow<std::uint32_t>(
+        std::ranges::count_if(std::span(keys_.data(), keys_.size()), [bit, offset](const Key& key) {
+          return (std::to_integer<unsigned>(BytesOf(key)[offset]) & bit) != 0;
+        }));
+  }
+
   [[nodiscard]] arrow::Result<KeySnapshot> StoredUniques(std::uint32_t first,
                                                          std::uint32_t count) const override {
     return KeyTableNoBadAlloc([&] -> arrow::Result<KeySnapshot> {

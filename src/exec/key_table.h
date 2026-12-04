@@ -98,6 +98,8 @@ class StoredKeyTable : public KeyTable {
   // The same full-key hash as GroupTable::RouteRows. The caller provides a valid consecutive
   // range [first, first + out.size()) within num_groups().
   virtual void RoutingHashes(std::uint32_t first, std::span<std::uint64_t> out) const = 0;
+  // Number of distinct groups with a NULL in this key column.
+  [[nodiscard]] virtual std::uint32_t StoredNullCount(std::size_t column) const = 0;
   // Materialize a group-ID range at an output boundary. The caller owns the returned keys.
   [[nodiscard]] virtual arrow::Result<KeySnapshot> StoredUniques(std::uint32_t first,
                                                                  std::uint32_t count) const = 0;

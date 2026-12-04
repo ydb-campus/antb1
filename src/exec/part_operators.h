@@ -237,6 +237,8 @@ class PartGroupAggregateOperator final : public PartSink {
                              std::optional<PartitionTopN> top_n = std::nullopt,
                              LocalGroupLayout layout = LocalGroupLayout::kAdaptive);
   ~PartGroupAggregateOperator() override;
+  using TableHandoff = std::vector<std::unique_ptr<GroupTable>>;
+  void HandOffTables(TableHandoff& output) { handoff_ = &output; }
   void SetEncodedStringKeys() { encoded_string_keys_ = true; }
   void SplitDomains(std::vector<PredicateEvaluator> predicates, ProfileNode* counters) {
     domain_predicates_ = std::move(predicates);
@@ -292,6 +294,7 @@ class PartGroupAggregateOperator final : public PartSink {
   arrow::internal::Executor* executor_ = nullptr;
   // The merged groups of each partition (created with the first part), until emitted.
   std::vector<std::unique_ptr<GroupTable>> tables_;
+  TableHandoff* handoff_ = nullptr;
   // After the merge: every partition's rows, built in parallel, until emitted.
   std::vector<std::vector<std::shared_ptr<arrow::RecordBatch>>> rows_;
   std::size_t next_table_ = 0;  // the partition being emitted
