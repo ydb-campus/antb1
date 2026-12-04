@@ -567,6 +567,76 @@ TEST(Session, LimitedRowNumberWindowsReleaseUnreturnedOrdinals) {
   EXPECT_EQ(result->table->num_rows(), 16);
 }
 
+TEST(Session, OrderedScalarSliceDoesNotSortUnrequestedBindings) {
+  auto session =
+      engine::Session::Make({.threads = 1, .memory_limit = int64_t{256} * 1024}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("edge", {Fixture("edge.parquet")}).ok());
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  const auto value = Count(*session,
+                           "SELECT CAST((SELECT i.fl_model FROM fleet i WHERE i.fl_row = o.id "
+                           "ORDER BY i.fl_zone LIMIT 1) AS BIGINT) FROM edge o WHERE o.id = 1");
+  ASSERT_TRUE(value.ok()) << value.status();
+  EXPECT_EQ(*value, 2);
+}
+
+TEST(Session, OrderedScalarSliceRestrictsRepeatedBindings) {
+  auto session =
+      engine::Session::Make({.threads = 1, .memory_limit = int64_t{256} * 1024}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  const std::string sql =
+      "SELECT CAST(SUM(d.v) AS BIGINT) FROM (SELECT (SELECT i.fl_model FROM fleet i "
+      "WHERE i.fl_row = o.fl_model ORDER BY i.fl_zone LIMIT 1) AS v FROM fleet o) d";
+  const auto plan = session->Explain(sql);
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  EXPECT_NE(plan->find("fl_row\" >= 1"), std::string::npos) << *plan;
+  EXPECT_NE(plan->find("fl_row\" <= 24"), std::string::npos) << *plan;
+  const auto value = Count(*session, sql);
+  ASSERT_TRUE(value.ok()) << value.status();
+  EXPECT_EQ(*value, 93600);
+}
+
+TEST(Session, OrderedScalarSlicePrefilterKeepsNullsAndSkipsAnOuterLimit) {
+  auto session = NewSession();
+  ASSERT_NE(session, nullptr);
+  ASSERT_TRUE(session->RegisterParquet("edge", {Fixture("edge.parquet")}).ok());
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  ASSERT_TRUE(session->RegisterParquet("zones", {Fixture("star/zones.parquet")}).ok());
+  constexpr std::string_view kInner =
+      "SELECT i.fl_model FROM (SELECT f.fl_model, f.fl_row, z.zn_id AS k "
+      "FROM fleet f LEFT JOIN zones z ON z.zn_id = f.fl_row) i "
+      "WHERE i.k IS NOT DISTINCT FROM o.i32 ORDER BY i.fl_row DESC LIMIT 1";
+  for (const bool limit : {false, true}) {
+    const std::string_view outer =
+        limit ? "(SELECT id, i32 FROM edge ORDER BY id LIMIT 12)" : "edge";
+    const auto plan = session->Explain(std::format(
+        "SELECT o.id, ({}) FROM {} o WHERE o.i32 IS NULL ORDER BY o.id", kInner, outer));
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    EXPECT_EQ(plan->contains("Join SEMI"), !limit) << *plan;
+    EXPECT_TRUE(plan->contains("Window [binding_row_number]")) << *plan;
+  }
+}
+
+TEST(Session, OrderedScalarSliceSkipsAnUnreachableOffsetAndAVacuousLimit) {
+  auto session =
+      engine::Session::Make({.threads = 1, .memory_limit = int64_t{128} * 1024}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  ASSERT_TRUE(session->RegisterParquet("zones", {Fixture("star/zones.parquet")}).ok());
+  const std::string empty =
+      "SELECT COUNT(*) FROM zones o WHERE (SELECT i.fl_model FROM fleet i WHERE i.fl_zone = "
+      "o.zn_id "
+      "ORDER BY i.fl_row LIMIT 1 OFFSET 9223372036854775807) IS NULL";
+  const auto count = Count(*session, empty);
+  ASSERT_TRUE(count.ok()) << count.status();
+  EXPECT_EQ(*count, 40);
+  for (const auto& sql :
+       {empty, std::string("SELECT (SELECT i.fl_model FROM fleet i WHERE i.fl_zone = o.zn_id "
+                           "ORDER BY i.fl_row LIMIT 9223372036854775807) FROM zones o")}) {
+    const auto plan = session->Explain(sql);
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    EXPECT_FALSE(plan->contains("Window [binding_row_number]")) << *plan;
+  }
+}
+
 TEST(Session, MixedGroupingExistenceAvoidsUnneededBindingProducts) {
   auto session =
       engine::Session::Make({.threads = 1, .memory_limit = int64_t{4} * 1024 * 1024}).ValueOrDie();

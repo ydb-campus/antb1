@@ -268,6 +268,7 @@ enum class Feature : std::uint8_t {
   kExtendedBindingDomain,    // SQ9: arguments, distant bindings, and padded joins
   kMixedGroupingExists,      // SQ16: existence over grouping sets that include ()
   kMixedGroupingValues,      // SQ16: scalar and membership over grouping sets that include ()
+  kOrderedScalarSlice,       // SQ14: ordered LIMIT or OFFSET in a correlated scalar projection
   // Out-of-scope marker, the last Feature (new ones go above it): never in kSupportedFeatures and
   // never generated. The harness self-tests tag their "pending" canary query with it, so that path
   // stays tested.
@@ -509,6 +510,8 @@ constexpr std::string_view FeatureName(Feature feature) {
       return "mixed_grouping_exists";
     case Feature::kMixedGroupingValues:
       return "mixed_grouping_values";
+    case Feature::kOrderedScalarSlice:
+      return "ordered_scalar_slice";
     case Feature::kDerivedCorrelation:
       return "derived_correlation";
     case Feature::kMixedMembershipItem:
@@ -688,6 +691,7 @@ inline constexpr FeatureSet kSupportedFeatures = {
     Feature::kWindowRank,
     Feature::kWindowRowNumber,
     Feature::kWindowRowsPrefix,
+    Feature::kOrderedScalarSlice,
     Feature::kCountStar,
     Feature::kCountColumn,
     Feature::kSum,

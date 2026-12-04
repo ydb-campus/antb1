@@ -20,6 +20,7 @@
 #include "antb1/common/check.h"
 #include "antb1/common/narrow.h"
 #include "antb1/plan/branch_truth.h"
+#include "antb1/plan/literal.h"
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/optimizer.h"
 #include "antb1/plan/sql_status.h"
@@ -5001,10 +5002,101 @@ bool BindingSortNeedsEvaluation(const SortNode& sort, std::span<const BoundColum
   return false;
 }
 
+struct OrderedScalarSlice {
+  const LimitNode& limit;
+  const SortNode& sort;
+
+  bool IsUnbounded() const {
+    return limit.offset == 0 && limit.limit == std::numeric_limits<int64_t>::max();
+  }
+};
+
+LogicalNodePtr NumberAndSliceBindings(LogicalNodePtr input, const OrderedScalarSlice& slice,
+                                      const std::map<ColumnId, BoundColumn>& bindings,
+                                      ColumnId id) {
+  if (slice.IsUnbounded()) {
+    return input;
+  }
+  const BoundColumn ordinal{.id = id, .name = "binding_row_number", .type = LogicalType::kBigInt};
+  WindowCall call{.kind = WindowCall::Kind::kRowNumber,
+                  .order_by = slice.sort.keys,
+                  .name = ordinal.name,
+                  .id = id,
+                  .span = slice.limit.span,
+                  .over_span = slice.sort.span};
+  for (const auto& [outer, column] : bindings) {
+    if (!std::ranges::contains(call.partition_by, column.id, &BoundColumn::id)) {
+      call.partition_by.push_back(column);
+    }
+  }
+  for (auto& key : call.order_by) {
+    if (const auto representative = bindings.find(key.column.id);
+        representative != bindings.end()) {
+      key.column = representative->second;
+    }
+  }
+  FilterNode filter{
+      .input = Make(WindowNode{
+          .input = std::move(input), .calls = {std::move(call)}, .span = slice.sort.span}),
+      .span = slice.limit.span};
+  const auto add_bound = [&](CompareOp op, Int128 value) {
+    filter.predicates.push_back({.kind = Predicate::Kind::kCompare,
+                                 .column = ordinal,
+                                 .op = op,
+                                 .constant = {.type = ordinal.type, .value = value}});
+  };
+  if (slice.limit.offset > 0) {
+    add_bound(CompareOp::kGt, Int128{slice.limit.offset});
+  }
+  if (slice.limit.limit) {
+    const Int128 upper = Int128{slice.limit.offset} + *slice.limit.limit;
+    if (upper < std::numeric_limits<int64_t>::max()) {
+      add_bound(CompareOp::kLe, upper);
+    }
+  }
+  return Make(std::move(filter));
+}
+
+LogicalNodePtr RestrictSliceToBindingRange(const LogicalNodePtr& input,
+                                           const Correlation& correlation,
+                                           const std::map<ColumnId, BoundColumn>& bindings,
+                                           const Representatives& representatives,
+                                           int64_t inner_rows) {
+  if (bindings.size() != 1) {
+    return input;
+  }
+  const auto& [outer, column] = *bindings.begin();
+  if (representatives.null_equal.contains(outer) || !IsInteger(column.type)) {
+    return input;
+  }
+  const auto& probe = correlation.join.left;
+  const auto domain = MembershipKeyDomain(probe, outer, EstimateRows(*probe).value_or(0));
+  const auto inner = MembershipKeyDomain(input, column.id, inner_rows);
+  if (!domain.min || !domain.max || !RestrictionIsWorth(domain.values, inner.values)) {
+    return input;
+  }
+  const auto type_range = RangeOf(column.type);
+  const Int128 lower = std::clamp(*domain.min, type_range.min, type_range.max);
+  const Int128 upper = std::clamp(*domain.max, type_range.min, type_range.max);
+  // Exact key bounds remove whole partitions without replaying a probe whose rows
+  // may repeat the same few bindings.
+  return Make(FilterNode{.input = input,
+                         .predicates = {{.kind = Predicate::Kind::kCompare,
+                                         .column = column,
+                                         .op = CompareOp::kGe,
+                                         .constant = {.type = column.type, .value = lower}},
+                                        {.kind = Predicate::Kind::kCompare,
+                                         .column = column,
+                                         .op = CompareOp::kLe,
+                                         .constant = {.type = column.type, .value = upper}}},
+                         .span = correlation.join.span});
+}
+
 // A grouped EXISTS (or an OFFSET) keeps its rows partitioned by the representatives, through
 // every Project and aggregation. The correlation filter is substituted below them, so HAVING
 // and DISTINCT operate on the same rows as a separately evaluated block for each outer binding.
-arrow::Result<Rewritten> PartitionedBlock(const Correlation& correlation, const Spine& spine) {
+arrow::Result<Rewritten> PartitionedBlock(const Correlation& correlation, const Spine& spine,
+                                          const OrderedScalarSlice* slice = nullptr) {
   ColumnId& last_id = correlation.last_id;
   const auto fresh = [&last_id] {
     last_id = ColumnId{std::to_underlying(last_id) + 1};
@@ -5046,12 +5138,39 @@ arrow::Result<Rewritten> PartitionedBlock(const Correlation& correlation, const 
     }
     carried.emplace(outer, found->second);
   }
+  if (slice != nullptr) {
+    if (std::ranges::any_of(
+            carried,
+            [](const auto& entry) { return entry.second.type == LogicalType::kBoolean; }) ||
+        std::ranges::any_of(slice->sort.keys, [](const SortKey& key) {
+          return key.column.type == LogicalType::kBoolean;
+        })) {
+      return correlation.Refuse("with a BOOLEAN per-binding ordering or partition key");
+    }
+    if (slice->limit.offset == std::numeric_limits<int64_t>::max()) {
+      // The row number is BIGINT, so no binding can reach this offset.
+      const auto& project = std::get<ProjectNode>(*slice->limit.input);
+      ComputeNode empty{.input = correlation.join.left, .ids = project.ids, .span = project.span};
+      for (const auto& column : project.columns) {
+        empty.exprs.push_back(std::make_shared<const Expr>(
+            Expr{.node = ConstantExpr{.value = {.type = column.type, .value = std::monostate{}}},
+                 .type = column.type,
+                 .name = column.name}));
+      }
+      return Rewritten{.node = Make(std::move(empty)), .right = nullptr};
+    }
+  }
   ARROW_ASSIGN_OR_RAISE(right, FilterBindingRows(correlation, spine, representatives, equivalences,
                                                  carried, right, restricted));
   const bool has_nested_scalar = std::ranges::any_of(
       spine.steps, [](const Step& step) { return step.role == Role::kNestedScalar; });
   const auto& outer_input = correlation.join.left;
-  const auto inner_rows = has_nested_scalar ? EstimateRows(*right) : std::nullopt;
+  const bool rank_bindings = slice != nullptr && !slice->IsUnbounded();
+  const bool needs_partition_work = has_nested_scalar || rank_bindings;
+  const auto inner_rows = needs_partition_work ? EstimateRows(*right) : std::nullopt;
+  const bool enough_inner_rows = inner_rows.value_or(0) >= kMinRestrictionRows;
+  const auto outer_rows = enough_inner_rows ? EstimateRows(*outer_input) : std::nullopt;
+  const bool few_rows = RestrictionIsWorth(outer_rows, inner_rows);
   const bool exact_nested = has_nested_scalar && correlation.exact_nested_bindings;
   if (exact_nested) {
     if (!ConsumesAllBindings(correlation.above, OutputIds(*correlation.join.right)) ||
@@ -5066,17 +5185,21 @@ arrow::Result<Rewritten> PartitionedBlock(const Correlation& correlation, const 
     }
   } else if (has_nested_scalar && !restricted && correlation.in_nested_scalar_build) {
     right = RestrictNestedGroupInput(correlation, std::move(right), representatives, equivalences);
-  } else if (has_nested_scalar && !restricted && !carried.empty() &&
-             inner_rows.value_or(0) >= kMinRestrictionRows &&
-             RestrictionIsWorth(EstimateRows(*outer_input), inner_rows) &&
+  } else if (!restricted && !carried.empty() && enough_inner_rows && few_rows &&
              FreeVariables(*outer_input).empty() && !UnsafeToClone(outer_input) &&
              FirstUnsafeInnerNode(outer_input, /*guarded=*/true) == nullptr &&
              !HasOrderSensitiveAggregate(outer_input) && !HasKeylessPairJoin(outer_input)) {
-    // Restrict the input before building groups for the nested scalar. A LEFT join back
-    // cannot publish a probe key filter to this build.
-    ARROW_ASSIGN_OR_RAISE(
-        right, RestrictBindingInput(correlation, right, carried, representatives, equivalences));
-    restricted = true;
+    // Restrict the input before building groups or sorting for the scalar. A LEFT
+    // join back cannot publish a probe key filter to this build.
+    auto selected =
+        RestrictBindingInput(correlation, right, carried, representatives, equivalences);
+    const auto detail = GetSqlError(selected.status());
+    if (slice == nullptr || !detail || detail->kind() != SqlErrorDetail::Kind::kUnsupported) {
+      ARROW_ASSIGN_OR_RAISE(right, std::move(selected));
+      restricted = true;
+    }
+  } else if (!restricted && rank_bindings && enough_inner_rows) {
+    right = RestrictSliceToBindingRange(right, correlation, carried, representatives, *inner_rows);
   }
   const auto group_keys = [&](auto& node) {
     for (auto& [outer, column] : carried) {
@@ -5107,7 +5230,9 @@ arrow::Result<Rewritten> PartitionedBlock(const Correlation& correlation, const 
   for (const Step& step : std::ranges::reverse_view(spine.steps)) {
     switch (step.role) {
       case Role::kDropped:
-        if (single && grouped_on_bindings) {
+        if (slice != nullptr && std::get_if<SortNode>(step.node.get()) == &slice->sort) {
+          right = NumberAndSliceBindings(std::move(right), *slice, carried, fresh());
+        } else if (single && grouped_on_bindings) {
           const auto* project = std::get_if<ProjectNode>(correlation.join.right.get());
           const auto projected =
               project == nullptr ? std::span<const BoundColumn>{} : std::span{project->columns};
@@ -5292,6 +5417,11 @@ arrow::Result<Rewritten> PartitionedBlock(const Correlation& correlation, const 
       }
       case Role::kLimit: {
         const auto& limit = std::get<LimitNode>(*step.node);
+        if (slice != nullptr && &limit == &slice->limit) {
+          // The window and its filter run before the Project, where hidden order keys survive.
+          at_most_one = limit.limit == 1;
+          break;
+        }
         if (limit.offset == 0) {
           break;
         }
@@ -5867,8 +5997,30 @@ arrow::Result<Rewritten> SingleJoin(const Correlation& correlation) {
   if (!spine.has_value()) {
     return correlation.RefuseShape();
   }
-  if (std::ranges::any_of(spine->steps,
-                          [](const Step& step) { return step.role == Role::kLimit; })) {
+  const auto limits = std::ranges::count(spine->steps, Role::kLimit, &Step::role);
+  if (limits != 0) {
+    const auto* limit = std::get_if<LimitNode>(input.get());
+    const auto* project = limit == nullptr ? nullptr : std::get_if<ProjectNode>(limit->input.get());
+    const auto* sort = project == nullptr ? nullptr : std::get_if<SortNode>(project->input.get());
+    if (limits == 1 && sort != nullptr && limit->limit != 0 &&
+        std::ranges::any_of(spine->steps,
+                            [sort](const Step& step) {
+                              return step.role == Role::kDropped &&
+                                     std::get_if<SortNode>(step.node.get()) == sort;
+                            }) &&
+        std::ranges::none_of(spine->steps, [](const Step& step) {
+          return step.role == Role::kStatic || step.role == Role::kGroup ||
+                 step.role == Role::kSets;
+        })) {
+      // Ranking can move expression evaluation across the binding restriction.
+      // Admit only an inner block whose expressions are safe on every input row.
+      if (FirstUnsafeInnerNode(input, /*guarded=*/true, {}, nullptr, &correlation.outer) !=
+          nullptr) {
+        return correlation.Refuse("with a potentially failing per-binding LIMIT or OFFSET input");
+      }
+      const OrderedScalarSlice slice{.limit = *limit, .sort = *sort};
+      return PartitionedBlock(correlation, *spine, &slice);
+    }
     return correlation.Refuse("with LIMIT or OFFSET");
   }
   if (std::ranges::any_of(spine->steps,

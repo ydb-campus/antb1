@@ -1073,7 +1073,24 @@ INSTANTIATE_TEST_SUITE_P(
         ErrorCase{"SELECT SUM((SELECT COUNT(*) FROM u)) FROM t", kUnsupported,
                   "(SELECT COUNT(*) FROM u)",
                   "an aggregate of subquery values alone is not supported"},
-        // A per-binding LIMIT or OFFSET needs SQ14.
+        // The first SQ14 slice covers ordered scalar projections with a positive row bound
+        // or offset. Aggregate slices and unordered limits still need their own rules.
+        ErrorCase{"SELECT (SELECT u.i16 FROM u WHERE u.i64 = t.i64 LIMIT 1) FROM t", kUnsupported,
+                  "(", "with LIMIT or OFFSET"},
+        ErrorCase{"SELECT (SELECT u.i16 FROM u WHERE u.i64 = t.i64 ORDER BY u.i32 LIMIT 0) FROM t",
+                  kUnsupported, "(", "selects zero rows with LIMIT 0"},
+        ErrorCase{"SELECT (SELECT u.i16 FROM u WHERE u.i64 = t.i64 OFFSET 1) FROM t", kUnsupported,
+                  "(", "without an ordered row slice"},
+        ErrorCase{
+            "SELECT (SELECT DISTINCT u.i16 FROM u WHERE u.i64 = t.i64 ORDER BY u.i16 LIMIT 1) "
+            "FROM t",
+            kUnsupported, "(", "over an aggregate, grouping, DISTINCT or set operation"},
+        ErrorCase{"SELECT (SELECT u.i16 FROM u WHERE u.i64 = t.i64 GROUP BY u.i16 "
+                  "ORDER BY u.i16 LIMIT 1) FROM t",
+                  kUnsupported, "(", "over an aggregate, grouping, DISTINCT or set operation"},
+        ErrorCase{"SELECT (SELECT u.i16 FROM u WHERE u.i64 = t.i64 UNION ALL SELECT i16 FROM u "
+                  "ORDER BY 1 LIMIT 1) FROM t",
+                  kUnsupported, "ORDER BY 1", "ORDER BY on a UNION ALL is not supported"},
         ErrorCase{"SELECT i16 FROM t WHERE i32 = (SELECT COUNT(*) FROM u WHERE u.i64 = t.i64 "
                   "LIMIT 1)",
                   kUnsupported, "(", "with LIMIT or OFFSET"},
@@ -11762,6 +11779,64 @@ std::vector<const WindowNode*> FindWindows(const LogicalNodePtr& root) {
     out.insert(out.end(), children.begin(), children.end());
   }
   return out;
+}
+
+TEST(BinderTest, OrderedScalarSliceUsesTheCompleteBindingAndHiddenOrderKeys) {
+  const auto bound = BindSql(
+      "SELECT (SELECT u.i16 FROM u WHERE u.i64 = t.i64 AND u.i16 = t.i16 "
+      "ORDER BY u.i32 DESC NULLS FIRST, u.i64 LIMIT 1 OFFSET 2) FROM t",
+      MakeCatalog());
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto optimized = Optimize(*bound);
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+  EXPECT_TRUE(FreeVariables(*optimized->root).empty());
+  EXPECT_EQ(PositionMismatch(*optimized), std::nullopt) << Explain(*optimized);
+  const auto windows = FindWindows(optimized->root);
+  ASSERT_EQ(windows.size(), 1U);
+  ASSERT_EQ(windows.front()->calls.size(), 1U);
+  const auto& call = windows.front()->calls.front();
+  EXPECT_EQ(call.kind, WindowCall::Kind::kRowNumber);
+  EXPECT_EQ(call.partition_by.size(), 2U);
+  ASSERT_EQ(call.order_by.size(), 2U);
+  EXPECT_EQ(call.order_by.front().column.name, "i32");
+  EXPECT_TRUE(call.order_by.front().descending);
+  EXPECT_TRUE(call.order_by.front().nulls_first);
+  EXPECT_TRUE(Explain(*optimized).contains("Join LEFT"));
+}
+
+TEST(BinderTest, OrderedScalarSliceRefusesPotentiallyFailingValuesAndOrderKeys) {
+  for (const char* sql : {"SELECT (SELECT CAST(u.i32 AS SMALLINT) FROM u WHERE u.i64 = t.i64 "
+                          "ORDER BY u.i64 LIMIT 1) FROM t",
+                          "SELECT (SELECT u.i16 FROM u WHERE u.i64 = t.i64 "
+                          "ORDER BY CAST(u.i32 AS SMALLINT) LIMIT 1) FROM t"}) {
+    SCOPED_TRACE(sql);
+    const auto bound = BindSql(sql, MakeCatalog());
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto optimized = Optimize(*bound);
+    ASSERT_FALSE(optimized.ok());
+    const auto detail = GetSqlError(optimized.status());
+    ASSERT_NE(detail, nullptr);
+    EXPECT_EQ(detail->kind(), kUnsupported);
+    EXPECT_TRUE(optimized.status().message().contains("potentially failing"));
+  }
+}
+
+TEST(BinderTest, OrderedScalarSliceRefusesBooleanOrderKeys) {
+  auto catalog = MakeCatalog();
+  ASSERT_TRUE(catalog
+                  .Register("flags", std::make_shared<FakeTable>(
+                                         arrow::schema({arrow::field("id", arrow::int64()),
+                                                        arrow::field("flag", arrow::boolean())}),
+                                         20))
+                  .ok());
+  const auto bound =
+      BindSql("SELECT (SELECT f.id FROM flags f WHERE f.id = t.i64 ORDER BY f.flag LIMIT 1) FROM t",
+              catalog);
+  ASSERT_FALSE(bound.ok());
+  const auto detail = GetSqlError(bound.status());
+  ASSERT_NE(detail, nullptr);
+  EXPECT_EQ(detail->kind(), kUnsupported);
+  EXPECT_TRUE(bound.status().message().contains("column 'flag' has the unsupported type bool"));
 }
 
 TEST(WindowBinding, RawRowsKeepCardinalityAndAggregateTypes) {
