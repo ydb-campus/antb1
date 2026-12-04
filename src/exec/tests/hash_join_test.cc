@@ -4857,6 +4857,194 @@ TEST_F(HashJoinPlanTest, SharedCandidateCostSelectsFusionAndKeepsOrderedSurvivor
   EXPECT_FALSE(std::ranges::contains(metrics, "survivors_phase_2", &ProfileMetric::name));
 }
 
+TEST_F(HashJoinPlanTest, SharedCandidateEmptySeedSkipsOnlySemiAuxiliaryBuilds) {
+  const auto schema = arrow::schema({arrow::field("k", arrow::int64())});
+  const auto log = std::make_shared<ScanLog>();
+  const auto scan = [&](const char* name, std::uint32_t id,
+                        const std::vector<std::optional<int64_t>>& keys) {
+    auto table = std::make_shared<MemoryTable>(
+        schema, arrow::RecordBatchVector{BatchOf(schema, {Int64s(keys)})}, /*split=*/true);
+    return ScanOf(std::make_shared<LoggedTable>(std::move(table), name, log), name, id);
+  };
+  const auto key = [](std::uint32_t id) {
+    auto bound = Column(0, "k", LogicalType::kBigInt);
+    bound.id = plan::ColumnId{id};
+    return bound;
+  };
+  const auto probe = [&](const char* auxiliary, std::uint32_t id) {
+    auto joined = std::get<plan::JoinNode>(
+        *JoinOf(scan("probe", id, {1}), scan(auxiliary, id + 1, {1}), {key(id)}, {key(id + 1)}));
+    joined.estimate = 1;
+    return Node(std::move(joined));
+  };
+  const auto first = Node(plan::JoinNode{.kind = plan::JoinKind::kSemi,
+                                         .left = scan("seed", 1, {}),
+                                         .right = probe("first_auxiliary", 2),
+                                         .keys = {{.left = key(1), .right = key(2)}},
+                                         .build = BuildSide::kLeft,
+                                         .estimate = 16});
+  const auto root = PlanOf(Node(plan::JoinNode{.kind = plan::JoinKind::kAnti,
+                                               .left = first,
+                                               .right = probe("second_auxiliary", 4),
+                                               .keys = {{.left = key(1), .right = key(4)}},
+                                               .build = BuildSide::kLeft,
+                                               .estimate = 16}),
+                           1);
+  auto ctx = ContextOf(nullptr);
+  std::atomic<bool> used{false};
+  ctx.shared_candidates_used = &used;
+  auto result = RunPlan(root, ctx);
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_TRUE(used.load());
+  EXPECT_EQ((*result)->num_rows(), 0);
+  const auto scans = log->names();
+  EXPECT_FALSE(std::ranges::contains(scans, "first_auxiliary"));
+  EXPECT_TRUE(std::ranges::contains(scans, "second_auxiliary"));
+}
+
+TEST_F(HashJoinPlanTest, SharedCandidateProbeSkipsInactiveDuplicatePairs) {
+  const auto schema = arrow::schema({arrow::field("k", arrow::int64(), false),
+                                     arrow::field("score", arrow::int64(), false),
+                                     arrow::field("spare", arrow::int64(), false)});
+  const auto scan = [&](const char* name, std::uint32_t id,
+                        const std::vector<std::optional<int64_t>>& scores) {
+    auto table = std::make_shared<MemoryTable>(
+        schema,
+        arrow::RecordBatchVector{BatchOf(
+            schema, {Int64s(std::vector<std::optional<int64_t>>(scores.size(), 1)), Int64s(scores),
+                     Int64s(std::vector<std::optional<int64_t>>(scores.size(), 9))})},
+        /*split=*/true);
+    return ScanOf(table, name, id);
+  };
+  const auto key = [](std::uint32_t id) {
+    auto bound = Column(0, "k", LogicalType::kBigInt);
+    bound.id = plan::ColumnId{id};
+    return bound;
+  };
+  const auto score = [](int pos, std::uint32_t id) {
+    return std::make_shared<const plan::Expr>(
+        plan::Expr{.node = plan::ColumnExpr{.index = pos, .id = plan::ColumnId{id}},
+                   .type = LogicalType::kBigInt});
+  };
+  std::vector<std::optional<int64_t>> scores(130, 2);
+  scores[129] = 0;
+  const auto stage = [&](plan::JoinKind kind, const plan::LogicalNodePtr& left,
+                         const plan::LogicalNodePtr& right, std::uint32_t id) {
+    return Node(plan::JoinNode{
+        .kind = kind,
+        .left = left,
+        .right = right,
+        .keys = {{.left = key(1), .right = key(id)}},
+        .residual = {Comparison(plan::CompareOp::kLt, score(1, 2), score(4, id + 1))},
+        .build = BuildSide::kLeft,
+        .estimate = 130});
+  };
+  const auto first =
+      stage(plan::JoinKind::kSemi, scan("seed", 1, scores), scan("approve", 3, {1}), 3);
+  const auto last = stage(plan::JoinKind::kAnti, first, scan("reject", 7, {-1, -1, -1, -1, -1}), 7);
+  auto ctx = ContextOf(nullptr, 2);
+  std::atomic<bool> used{false};
+  ctx.shared_candidates_used = &used;
+  ProfileNode fused;
+  auto result = RunPlan(PlanOf(last, 3), ctx, &fused);
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_TRUE(used.load());
+  EXPECT_EQ(RowsOf(**result), (Rows{{"1", "0", "9"}}));
+  ASSERT_EQ(fused.name(), "SharedCandidateJoin");
+  EXPECT_TRUE((*result)->schema()->field(0)->nullable());
+  const auto children = fused.children();
+  ASSERT_EQ(children.size(), 3U);
+  const auto metrics = children[2]->children().front()->metrics();
+  EXPECT_TRUE(std::ranges::any_of(metrics, [](const ProfileMetric& metric) {
+    return metric.name == "pairs" && metric.value == 5;
+  }));
+  const auto parent =
+      PlanOf(JoinOf(plan::JoinKind::kSemi, scan("parent", 10, {1}), last, {key(10)}, {key(1)}), 3);
+  used.store(false);
+  auto parent_fused = RunPlan(parent, ctx);
+  ASSERT_TRUE(parent_fused.ok()) << parent_fused.status();
+  EXPECT_TRUE(used.load());
+  EXPECT_EQ(RowsOf(**parent_fused), (Rows{{"1", "1", "9"}}));
+  ctx.shared_candidates_used = nullptr;
+  auto parent_separate = RunPlan(parent, ctx);
+  ASSERT_TRUE(parent_separate.ok()) << parent_separate.status();
+  EXPECT_EQ(RowsOf(**parent_separate), RowsOf(**parent_fused));
+
+  used.store(false);
+  ctx.shared_candidates_used = &used;
+  const auto wide = scan("reject", 7, std::vector<std::optional<int64_t>>(130, -1));
+  auto declined = RunPlan(PlanOf(stage(plan::JoinKind::kAnti, first, wide, 7), 3), ctx);
+  ASSERT_TRUE(declined.ok()) << declined.status();
+  EXPECT_FALSE(used.load());
+  EXPECT_EQ(RowsOf(**declined), RowsOf(**result));
+
+  const auto metric_is = [](const ProfileNode& node, std::string_view name, int64_t value) {
+    return std::ranges::any_of(node.metrics(), [&](const ProfileMetric& metric) {
+      return metric.name == name && metric.value == value;
+    });
+  };
+  EXPECT_TRUE(metric_is(fused, "candidate_rows_estimate", 130));
+  EXPECT_TRUE(metric_is(fused, "candidate_later_probe_rows_estimate", 5));
+  EXPECT_TRUE(metric_is(fused, "candidate_saved_inserts_estimate", 65));
+  EXPECT_TRUE(metric_is(fused, "candidate_extra_work_estimate", 14));
+  // The first comparison uses only the key. Retain the non-key score solely because the second
+  // comparison reads it. The spare column proves that retaining score does not disable pruning.
+  auto only_key = std::get<plan::JoinNode>(*first);
+  only_key.right = scan("approve_all", 4, {2});
+  only_key.keys.front().right = key(4);
+  only_key.residual = {Comparison(plan::CompareOp::kLt, score(0, 1), score(4, 5))};
+  for (const bool unbound_residual : {false, true}) {
+    auto prune = std::get<plan::JoinNode>(*last);
+    prune.left = Node(only_key);
+    prune.right = scan("reject_one", 7, {1});
+    prune.needed_above = {plan::ColumnId{1}};
+    if (unbound_residual) {
+      // The separate hash build also needs a conservative schema for a positional residual.
+      only_key.needed_above.clear();
+      prune.left = Node(only_key);
+      prune.residual = {Comparison(plan::CompareOp::kLt, score(1, 0), score(4, 8))};
+    }
+    const auto plan = PlanOf(Node(std::move(prune)), 3);
+    ProfileNode retention;
+    auto rows = RunPlan(plan, ctx, &retention);
+    ASSERT_TRUE(rows.ok()) << rows.status();
+    ASSERT_EQ(retention.name(), "SharedCandidateJoin");
+    EXPECT_EQ((*rows)->num_rows(), 129);
+    EXPECT_TRUE(metric_is(*retention.children().front(), "cols_dropped", unbound_residual ? 0 : 1));
+    if (!unbound_residual) {
+      auto separate = RunPlan(plan, ContextOf(nullptr, 2));
+      ASSERT_TRUE(separate.ok()) << separate.status();
+      EXPECT_TRUE((*rows)->column(0)->Equals(*(*separate)->column(0)));
+    }
+  }
+
+  // Keep enough duplicates to resume within a key range at every tested batch size.
+  std::fill_n(scores.begin(), 69, 0);
+  const auto many =
+      stage(plan::JoinKind::kSemi, scan("seed", 1, scores), scan("approve", 4, {1}), 4);
+  for (const bool alike : {false, true}) {
+    auto reject = std::get<plan::JoinNode>(*last);
+    reject.left = many;
+    if (alike) {
+      reject.residual = {Comparison(plan::CompareOp::kLt, score(0, 1), score(4, 8))};
+    }
+    const auto plan = PlanOf(Node(std::move(reject)), 3);
+    for (const int64_t batch_size : {1, 2, 3, 64, 65}) {
+      ctx.batch_size = batch_size;
+      ProfileNode profile;
+      auto rows = RunPlan(plan, ctx, &profile);
+      ASSERT_TRUE(rows.ok()) << rows.status();
+      ASSERT_EQ(profile.name(), "SharedCandidateJoin");
+      EXPECT_TRUE(metric_is(profile, "survivors_phase_2", 70));
+      const auto* probe = profile.children()[2]->children().front();
+      EXPECT_TRUE(metric_is(*probe, "pairs", alike ? 5 : 350));
+      auto separate = RunPlan(plan, ContextOf(nullptr, batch_size));
+      ASSERT_TRUE(separate.ok()) << separate.status();
+      EXPECT_EQ(RowsOf(**rows), RowsOf(**separate));
+    }
+  }
+}
+
 TEST_F(HashJoinPlanTest, FusedSemiAntiKeepsAnExistsMatchUntilARestrictedMatchRejectsIt) {
   const auto candidates_schema = arrow::schema(
       {arrow::field("ticket", arrow::int64()), arrow::field("owner", arrow::int64())});

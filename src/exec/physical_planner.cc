@@ -1034,23 +1034,35 @@ bool SharedCandidatesSaveWork(const std::vector<const plan::JoinNode*>& chain, P
     return false;
   }
   Int128 later_probe_rows = 0;
+  Int128 saved_inserts = 0;
+  Int128 extra_lookups = 0;
+  constexpr int64_t kRowsPerWord = 64;
+  constexpr int64_t kProbeRowsPerExtraLookup = 64;
+  auto remaining = *candidates;
+  bool may_split_duplicates = !chain.front()->residual.empty();
   for (const auto* join : chain | std::views::drop(1)) {
     const auto rows = CandidateProbeRows(join->right);
     if (!rows || *rows < 0) {
       return false;
     }
     later_probe_rows += *rows;
+    remaining = std::min(remaining, join->estimate.value_or(remaining));
+    saved_inserts += std::max<int64_t>(0, remaining) / 2;
+    // Charge for checking survivors for probes whose key range could have been split.
+    extra_lookups += may_split_duplicates
+                         ? *rows
+                         : (*rows + kProbeRowsPerExtraLookup - 1) / kProbeRowsPerExtraLookup;
+    may_split_duplicates |= !join->residual.empty();
   }
 
   // Existence joins currently carry the preserved input estimate, with no survival estimate.
-  // Credit each skipped build with half of those rows and charge one unit per bitmap word per
-  // phase. A retained table also publishes its original key filter. Charge one extra lookup per
-  // 64 estimated input rows in later phases as a proxy for probes a tighter filter might skip.
-  constexpr int64_t kRowsPerWord = 64;
+  // Cap the surviving row estimate by each phase's estimate and credit half of it for each
+  // skipped build. Charge for scanning the bitmap after each phase and indexing it before the
+  // next one. A retained table also publishes its original key filter, for which the lookup
+  // charge is a proxy.
   const Int128 bitmap_words = (Int128{*candidates} + kRowsPerWord - 1) / kRowsPerWord;
-  const Int128 extra_lookups = (later_probe_rows + kRowsPerWord - 1) / kRowsPerWord;
-  const Int128 saved_inserts = Int128{*candidates} * (chain.size() - 1) / 2;
-  const Int128 extra_work = (bitmap_words * chain.size()) + extra_lookups;
+  const Int128 index_passes = bitmap_words > 1 ? chain.size() - 1 : 0;
+  const Int128 extra_work = (bitmap_words * (chain.size() + index_passes)) + extra_lookups;
   if (slot != nullptr) {
     const auto metric = [&](std::string_view name, Int128 count) {
       slot->Max(name, MetricUnit::kCount,
@@ -1124,10 +1136,24 @@ OperatorResult BuildSharedCandidateChain(const std::vector<const plan::JoinNode*
                                          ProfileNode* slot) {
   auto seed = *chain.front();
   seed.needed_above = chain.back()->needed_above;
-  if (std::ranges::any_of(chain, [](const auto* join) { return !join->residual.empty(); })) {
-    // Every residual can need different build columns. Preserve the already logically pruned
-    // build schema until the shared build can take a union of those requirements.
-    seed.needed_above.clear();
+  if (!seed.needed_above.empty()) {
+    std::vector<plan::ColumnId> reads;
+    for (const auto* join : chain) {
+      for (const auto& residual : join->residual) {
+        plan::CollectColumnIds(*residual, reads);
+      }
+    }
+    if (std::ranges::contains(reads, plan::kNoColumnId)) {
+      seed.needed_above.clear();
+    } else {
+      // Other probes also read the seed's columns. Retain them without changing its residual.
+      for (const auto id : plan::OutputIds(*seed.left)) {
+        if (std::ranges::contains(reads, id) && !std::ranges::contains(seed.needed_above, id)) {
+          seed.needed_above.push_back(id);
+        }
+      }
+      std::ranges::sort(seed.needed_above);
+    }
   }
   ARROW_ASSIGN_OR_RAISE(const auto shape, ShapeOf(seed));
   if (slot != nullptr) {
@@ -1137,7 +1163,11 @@ OperatorResult BuildSharedCandidateChain(const std::vector<const plan::JoinNode*
   ARROW_ASSIGN_OR_RAISE(auto shared, MakeJoinBuild(seed, shape, slot ? slot->Child(0) : nullptr));
 
   std::vector<PartRightJoinOperator::ProbePhase> probes;
-  std::shared_ptr<arrow::Schema> schema;
+  // The separate plan's first anti join widens the key fields. Every later phase inherits them.
+  const auto schema = HashJoinOperator::PreservedBuildSchema(
+      *shared->spec(), std::ranges::any_of(chain, [](const auto* join) {
+        return join->kind == plan::JoinKind::kAnti;
+      }));
   for (std::size_t i = 0; i < chain.size(); ++i) {
     auto probe = *chain[i];
     probe.left = seed.left;
@@ -1155,10 +1185,7 @@ OperatorResult BuildSharedCandidateChain(const std::vector<const plan::JoinNode*
     ARROW_ASSIGN_OR_RAISE(auto parts, PartsOf(node, *scan, phase, nullptr, nullptr, std::nullopt,
                                               {}, nullptr, {}, shared));
     // Initialize every phase's per-part profile before workers start building its operators.
-    ARROW_ASSIGN_OR_RAISE(auto sample, parts.pipeline(0));
-    if (i == 0) {
-      schema = sample->output_schema();
-    }
+    ARROW_RETURN_NOT_OK(parts.pipeline(0).status());
     const auto& builds = parts.builds->builds;
     probes.push_back(PartRightJoinOperator::ProbePhase{
         .pipeline = std::make_shared<const PartPipeline>(std::move(parts.pipeline)),
@@ -1168,8 +1195,8 @@ OperatorResult BuildSharedCandidateChain(const std::vector<const plan::JoinNode*
   }
   auto first = std::move(probes.front());
   probes.erase(probes.begin());
-  auto sink = std::make_unique<PartRightJoinOperator>(
-      *first.pipeline, first.parts, std::move(schema), shared, plan::BuildSide::kLeft);
+  auto sink = std::make_unique<PartRightJoinOperator>(*first.pipeline, first.parts, schema, shared,
+                                                      plan::BuildSide::kLeft);
   sink->SetProbeChain(std::move(first.auxiliary_builds), std::move(probes));
   sink->set_profile(slot);
   return std::make_unique<BuildsFirstOperator>(

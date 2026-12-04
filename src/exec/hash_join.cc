@@ -303,6 +303,10 @@ int64_t JoinBuild::FinishProbePhase(bool keep_matched) {
 
 void JoinBuild::PublishSurvivors() { marks_ = std::move(active_marks_); }
 
+arrow::Status JoinBuild::IndexActiveMarks(arrow::MemoryPool* pool) {
+  return active_marks_->IndexMarked(pool);
+}
+
 void JoinBuild::Release() {
   table_.reset();
   columns_.reset();
@@ -756,9 +760,13 @@ arrow::Status PartRightJoinOperator::Open(ExecContext& ctx) {
   // The operator above prepared the build (BuildsFirstOperator) before opening this one, and no
   // part runs before the scheduler below exists, so this is the one moment at which the marks can
   // be made: every part's probe then finds them through the build they share.
-  ARROW_RETURN_NOT_OK(PrepareBuilds(first_builds_, ctx));
+  const auto& table = build_->table();
+  const bool empty = !probes_.empty() && table != nullptr && EmptiesJoin(build_->kind(), *table);
+  if (!empty) {
+    ARROW_RETURN_NOT_OK(PrepareBuilds(first_builds_, ctx));
+  }
   ARROW_RETURN_NOT_OK(build_->PrepareMarks(ctx));
-  StartProbe(pipeline_, num_parts_);
+  StartProbe(pipeline_, empty ? 0 : num_parts_);
   return arrow::Status::OK();
 }
 
@@ -831,6 +839,7 @@ arrow::Status PartRightJoinOperator::FinishProbePhase() {
   }
   if (survivors > 0 && phases_started_ < probes_.size()) {
     const auto& next = probes_[phases_started_++];
+    ARROW_RETURN_NOT_OK(build_->IndexActiveMarks(context_.pool));
     ARROW_RETURN_NOT_OK(PrepareBuilds(next.auxiliary_builds, context_));
     ARROW_RETURN_NOT_OK(build_->PrepareMarks(context_));
     StartProbe(next.pipeline, next.parts);
@@ -1013,17 +1022,8 @@ arrow::Result<std::unique_ptr<HashJoinOperator>> HashJoinOperator::Make(
   if (both) {
     schema = JoinSchema(probe_schema, spec, build_side, /*nullable_probe=*/true,
                         /*nullable_build=*/traits.pads_left);
-  } else if (emits_unmatched) {
-    // Its tail emits the rows whose keys are NULL, so those columns really can carry one even where
-    // the build input's field says they cannot. Every other column keeps the input's nullability.
-    arrow::FieldVector fields = spec.schema()->fields();
-    for (const plan::BoundColumn& key : spec.keys()) {
-      fields[static_cast<std::size_t>(key.index)] =
-          fields[static_cast<std::size_t>(key.index)]->WithNullable(true);
-    }
-    schema = arrow::schema(std::move(fields));
   } else if (emits_build) {
-    schema = spec.schema();
+    schema = PreservedBuildSchema(spec, emits_unmatched);
   } else if (pass_through) {
     schema = probe->output_schema();
   } else if (traits.appends_mark) {
@@ -1996,8 +1996,21 @@ arrow::Result<int64_t> HashJoinOperator::KeepPassingOrPadded(int64_t count, int6
   return kept;
 }
 
+std::shared_ptr<arrow::Schema> HashJoinOperator::PreservedBuildSchema(const JoinBuildSpec& spec,
+                                                                      bool emits_unmatched) {
+  if (!emits_unmatched) {
+    return spec.schema();
+  }
+  arrow::FieldVector fields = spec.schema()->fields();
+  for (const plan::BoundColumn& key : spec.keys()) {
+    auto& field = fields[static_cast<std::size_t>(key.index)];
+    field = field->WithNullable(true);
+  }
+  return arrow::schema(std::move(fields));
+}
+
 arrow::Result<int64_t> HashJoinOperator::NextSlots(std::span<const std::uint8_t> already_matched,
-                                                   bool first_only) {
+                                                   bool first_only, const JoinMarks* active) {
   const int64_t length = batch_.data->num_rows();
   // A keyless scalar needs at most two passing pairs to report a cardinality error.
   // Test short vectorized windows before allocating space for further candidates.
@@ -2033,6 +2046,20 @@ arrow::Result<int64_t> HashJoinOperator::NextSlots(std::span<const std::uint8_t>
         continue;
       }
       const JoinMatches& m = matches_[static_cast<std::size_t>(row)];
+      if (active != nullptr) {
+        std::uint32_t at = active->NextMarked(m.begin + taken, m.end);
+        while (at < m.end && count < limit) {
+          emit(row, at, count++, false);  // only marking probes use an active bitmap
+          at = candidates_alike_ ? m.end : active->NextMarked(at + 1, m.end);
+        }
+        if (at < m.end) {
+          taken = at - m.begin;
+          break;
+        }
+        ++row;
+        taken = 0;
+        continue;
+      }
       // An alike row takes one slot, its first candidate, which stands for the others.
       const std::uint32_t candidates = (first_only || candidates_alike_)
                                            ? std::min(m.end - m.begin, std::uint32_t{1})
@@ -2215,16 +2242,24 @@ arrow::Status HashJoinOperator::EvaluatePairs() {
 
 arrow::Result<std::optional<Batch>> HashJoinOperator::MarkMatches() {
   const JoinMarks* active = build_->active_marks();
+  const auto mark_range = [active](JoinMarks& marks, JoinMatches range) {
+    if (active == nullptr) {
+      for (std::uint32_t at = range.begin; at < range.end; ++at) {
+        marks.Mark(at);
+      }
+      return;
+    }
+    for (auto at = active->NextMarked(range.begin, range.end); at < range.end;
+         at = active->NextMarked(at + 1, range.end)) {
+      marks.Mark(at);
+    }
+  };
   if (residual_.empty()) {
     const int64_t length = batch_.data->num_rows();
     for (int64_t row = 0; row < length; ++row) {
       // Find left an empty range for a row that the batch does not select, so no guard is needed.
       const JoinMatches& m = matches_[static_cast<std::size_t>(row)];
-      for (std::uint32_t at = m.begin; at < m.end; ++at) {
-        if (active == nullptr || active->marked(at)) {
-          marks_->Mark(at);
-        }
-      }
+      mark_range(*marks_, m);
     }
   } else {
     JoinMarks* rejected = build_->rejected();
@@ -2241,7 +2276,7 @@ arrow::Result<std::optional<Batch>> HashJoinOperator::MarkMatches() {
     // The pairs that pass every residual are the matches, the same ones a left-sided semi join
     // would have counted: walk them as EvaluatePairs does, and mark each passing pair's build row.
     while (true) {
-      ARROW_ASSIGN_OR_RAISE(const int64_t count, NextSlots());
+      ARROW_ASSIGN_OR_RAISE(const int64_t count, NextSlots({}, false, active));
       if (count == 0) {
         break;
       }
@@ -2256,13 +2291,8 @@ arrow::Result<std::optional<Batch>> HashJoinOperator::MarkMatches() {
         // and both bitmaps use idempotent ORs if a probe part has to be retried.
         JoinMarks* marks = reject ? rejected : marks_;
         if (candidates_alike_) {  // the row's one pair passed, so every candidate of it does
-          const JoinMatches& m = matches_[static_cast<std::size_t>(probe_row)];
-          for (std::uint32_t at = m.begin; at < m.end; ++at) {
-            if (active == nullptr || active->marked(at)) {
-              marks->Mark(at);
-            }
-          }
-        } else if (active == nullptr || active->marked(build_positions_[slot])) {
+          mark_range(*marks, matches_[static_cast<std::size_t>(probe_row)]);
+        } else {
           marks->Mark(build_positions_[slot]);
         }
       }

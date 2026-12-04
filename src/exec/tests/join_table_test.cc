@@ -1570,6 +1570,29 @@ TEST_F(JoinTableTest, MarksStartClearAndRememberEveryMarkedRow) {
   }
 }
 
+TEST_F(JoinTableTest, RefinesSurvivorsAcrossBitmapWords) {
+  const auto active = JoinMarks::Make(131, nullptr).ValueOrDie();
+  const auto matches = JoinMarks::Make(131, nullptr).ValueOrDie();
+  for (const std::uint32_t position : {0U, 63U, 65U, 130U}) {
+    active->Mark(position);
+  }
+  for (const std::uint32_t position : {63U, 64U, 65U, 130U}) {
+    matches->Mark(position);
+  }
+  EXPECT_EQ(active->KeepMatches(matches.get(), true), 3);
+  ASSERT_TRUE(active->IndexMarked(arrow::default_memory_pool()).ok());
+  EXPECT_EQ(active->NextMarked(0, 131), 63U);
+  EXPECT_EQ(active->NextMarked(64, 65), 65U);
+  EXPECT_EQ(active->NextMarked(66, 131), 130U);
+  EXPECT_EQ(active->NextMarked(131, 131), 131U);
+  const auto rejected = JoinMarks::Make(131, nullptr).ValueOrDie();
+  rejected->Mark(65);
+  rejected->Mark(130);
+  EXPECT_EQ(active->KeepMatches(rejected.get(), false), 1);
+  ASSERT_TRUE(active->IndexMarked(arrow::default_memory_pool()).ok());
+  EXPECT_EQ(active->NextMarked(64, 131), 131U);
+}
+
 TEST_F(JoinTableTest, MarkedBatchStartsPreserveSerialBatchBoundaries) {
   const auto made = JoinMarks::Make(513, nullptr);
   ASSERT_TRUE(made.ok()) << made.status().ToString();
