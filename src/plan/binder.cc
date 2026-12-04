@@ -11318,13 +11318,16 @@ class SetOperationBinder {
       if (const auto output = names.output_names.find(wanted); output != names.output_names.end()) {
         return output->second;
       }
-      const auto source = names.sources.find(wanted);
-      if (source != names.sources.end() && !source->second) {
-        return BindError(std::format("ambiguous ORDER BY column '{}'", name->name), name->span);
-      }
       // DuckDB resolves a bare name against the first arm that exposes
       // it, then looks for that qualified reference in the selected items.
-      const std::string qualifier = source == names.sources.end() ? "" : *source->second;
+      std::string qualifier;
+      if (const auto source = names.sources.find(wanted); source != names.sources.end()) {
+        const auto& source_qualifier = source->second;
+        if (!source_qualifier) {
+          return BindError(std::format("ambiguous ORDER BY column '{}'", name->name), name->span);
+        }
+        qualifier = *source_qualifier;
+      }
       if (!names.selected_sources.contains({wanted, qualifier})) {
         return BindError(std::format("could not ORDER BY column '{}'", name->name), name->span);
       }
