@@ -6318,7 +6318,7 @@ class DomainBindings {
     return domain;
   }
 
-  JoinNode PadBindings(const Rows& domain, Rows input, SourceSpan span) const {
+  static JoinNode PadBindings(const Rows& domain, Rows input, SourceSpan span) {
     JoinNode padded{.kind = JoinKind::kLeft,
                     .left = domain.node,
                     .right = std::move(input.node),
