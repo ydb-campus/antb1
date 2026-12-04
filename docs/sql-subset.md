@@ -726,6 +726,14 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
   distinct binding when every outer row will be consumed. When a LIMIT or filter can skip a binding,
   the join checks it on demand. See divergence D39 for which bindings reach the cardinality check
   and selected expression.
+  Correlated scalar, existence and membership subqueries over grouping sets that mix `()` with
+  other sets keep each written empty set for every binding, including bindings whose input is empty
+  (SQ16). The empty set rolls up all written keys, so `GROUPING()` sets every argument bit.
+  Aggregates in that set see the rows of the binding. Each nonempty set needs a real input row.
+  HAVING, DISTINCT and set operations see the resulting rows before the scalar cardinality check or
+  membership test.
+  The binding domain requires a safely replayable input. Correlated scalar and membership LIMIT
+  or OFFSET that would change the rows of a binding require SQ14.
   Correlated `IN` and `NOT IN` as conjuncts of `WHERE` or an inner `ON` use semi and anti joins
   (SQ8c and SQ11). `IN` keeps an outer row when a correlated set item compares equal. `NOT IN` rejects an outer row when
   a surviving inner row matches its probe or either membership value is NULL. For equality-only correlations,
@@ -2295,7 +2303,7 @@ compare against DuckDB, so an unregistered difference is a bug.
 | D38 | A `GROUP BY` key that holds a subquery, written again in the select list, `HAVING` or `ORDER BY` | matches the key only where the subquery is written alike as parsed (ADR 0041's SQ2b): another select alias inside it, or another case or quoting of a name, is another expression, whose columns are not grouped, a bind error (exit code 1): `SELECT zn_city + (SELECT MIN(CT_ID) FROM cities), COUNT(*) FROM zones GROUP BY zn_city + (SELECT MIN(ct_id) FROM cities)`; the same rule applies to a correlated value whose outer references are ungrouped | ignores both and answers | `tests/slt/cases/subqueries/group_values.slt` pins both engines' outcomes under `onlyif`, and `correlated_values.slt` pins the correlated cases; the alias or the position of the key's item answers in both, and the generator repeats no key |
 | D39 | Errors in correlated scalar subqueries | checks cardinality for bindings that reach the single join and can restrict a checked select item or inner derived projection to actual bindings | can check other bindings or evaluate projections for unprobed keys | DuckDB can raise a cardinality, arithmetic or cast error where antb1 returns the value for the probed key or returns no rows |
 | D40 | Empty aggregate arms of correlated scalar set expressions | preserves the row of a static aggregate on empty input, including a NULL result, unless HAVING rejects it | can omit the empty aggregate row when the projection propagates NULL and every aggregate returns NULL on empty input | cardinality or the scalar result can differ; `correlated_union.slt` and `correlated_set_operations.slt` pin both outcomes |
-| D41 | Empty grouping sets in correlated existence subqueries | keeps each written `()` on an empty binding and computes its `GROUPING()` bits before HAVING and OFFSET | can yield different `GROUPING()` results or retain fewer empty rows in a correlated query than for the same binding written as a literal | `mixed_grouping_exists.slt` pins both engines and includes literal-binding controls |
+| D41 | Empty grouping sets in correlated subqueries | keeps each written `()` on an empty binding with its `GROUPING()` bits and empty aggregate values | can yield different `GROUPING()` results or retain fewer empty rows in a correlated query than for the same binding written as a literal | `mixed_grouping_exists.slt` and `mixed_grouping_values.slt` pin both engines and include literal-binding controls |
 
 ## ClickBench status
 

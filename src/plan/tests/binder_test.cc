@@ -3306,8 +3306,8 @@ TEST(BinderTest, BindingGroupsRefuseUnsupportedDomainKeyTypes) {
 
 TEST(BinderTest, GroupingSetsMakeAGroupedBlock) {
   const Catalog catalog = MakeCatalog();
-  // SQ8b answers plain grouping and SQ16 supplies the ROLLUP total for existence.
-  // Scalar consumers still use the earlier grouped cardinality rule.
+  // SQ8b answers plain grouping. SQ16 supplies the ROLLUP total for existence
+  // and lets the scalar join check all surviving grouping rows.
   const auto grouped_exists =
       BindSql("SELECT i16 FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.i16 = t.i16 GROUP BY u.i32)",
               catalog);
@@ -3327,13 +3327,9 @@ TEST(BinderTest, GroupingSetsMakeAGroupedBlock) {
                                 catalog);
     ASSERT_TRUE(scalar.ok()) << scalar.status();
     const auto optimized = Optimize(*scalar);
-    if (std::string_view(keys) == "u.i32") {
-      ASSERT_TRUE(optimized.ok()) << optimized.status();
-      EXPECT_NE(Explain(*optimized).find("Join SINGLE"), std::string::npos);
-    } else {
-      ASSERT_FALSE(optimized.ok());
-      EXPECT_EQ(GetSqlError(optimized.status())->kind(), SqlErrorDetail::Kind::kUnsupported);
-    }
+    ASSERT_TRUE(optimized.ok()) << optimized.status();
+    EXPECT_EQ(PositionMismatch(*optimized), std::nullopt);
+    EXPECT_TRUE(Explain(*optimized).contains("Join SINGLE"));
   }
   // SQ13 answers plain grouping over enclosing bindings. Grouping-set keys
   // themselves still bind in the inner block.
@@ -10676,8 +10672,8 @@ TEST(BinderTest, CorrelatedMembershipMarkRefusesUnprovedSetsAtTheirOperator) {
            {"SELECT MIN(q.i16) FROM (SELECT i16, i64 FROM u ORDER BY i16 LIMIT 1) q "
             "WHERE q.i64 = t.i64 GROUP BY q.i16",
             "order-sensitive"},
-           {"SELECT MIN(u.i16) FROM u WHERE u.i64 = t.i64 GROUP BY ROLLUP(u.i16)",
-            "not a plain FROM and WHERE"},
+           {"SELECT MIN(CAST(u.i64 AS SMALLINT)) FROM u WHERE u.i64 = t.i64 GROUP BY ROLLUP(u.i16)",
+            "potentially failing"},
        })) {
     const auto sql = std::format("SELECT i16 FROM t WHERE i16 < 10 OR i32 NOT IN ({})", subquery);
     const auto bound = BindSql(sql, catalog);

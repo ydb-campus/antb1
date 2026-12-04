@@ -550,11 +550,70 @@ TEST(Session, MixedGroupingExistenceAvoidsUnneededBindingProducts) {
                      "(SELECT 1 FROM fleet i WHERE i.fl_row + 1 = o.fl_row "
                      "GROUP BY ROLLUP(i.fl_zone) HAVING GROUPING(i.fl_zone) = 0)",
                      7487},
+           std::pair{"SELECT COUNT(*) FROM fleet o WHERE EXISTS "
+                     "(SELECT i.fl_zone FROM fleet i WHERE i.fl_row = o.fl_row "
+                     "GROUP BY ROLLUP(i.fl_zone) HAVING COUNT(*) > 0 "
+                     "UNION ALL SELECT r.fl_zone FROM fleet r)",
+                     7488},
+           std::pair{"SELECT COUNT(*) FROM fleet o WHERE o.fl_zone IN "
+                     "(SELECT i.fl_zone FROM fleet i WHERE i.fl_row < o.fl_row "
+                     "GROUP BY ROLLUP(i.fl_zone) HAVING GROUPING(i.fl_zone) = 0)",
+                     7485},
+           std::pair{"SELECT COUNT(*) FROM fleet o WHERE o.fl_zone NOT IN "
+                     "(SELECT i.fl_zone FROM fleet i WHERE i.fl_row < o.fl_row "
+                     "GROUP BY ROLLUP(i.fl_zone) HAVING GROUPING(i.fl_zone) = 0)",
+                     3},
+           std::pair{"SELECT COUNT(*) FROM fleet o WHERE o.fl_row < 0 OR o.fl_zone IN "
+                     "(SELECT i.fl_zone FROM fleet i WHERE i.fl_row < o.fl_row "
+                     "GROUP BY ROLLUP(i.fl_zone) HAVING GROUPING(i.fl_zone) = 0)",
+                     7485},
+           std::pair{"SELECT COUNT(*) FROM fleet o WHERE EXISTS "
+                     "(SELECT i.fl_zone FROM fleet i WHERE i.fl_row < o.fl_row "
+                     "GROUP BY ROLLUP(i.fl_zone) "
+                     "UNION ALL SELECT r.fl_zone FROM fleet r WHERE r.fl_row < 0)",
+                     7488},
+           std::pair{"SELECT COUNT(*) FROM fleet o WHERE EXISTS "
+                     "(SELECT o.fl_row FROM fleet r "
+                     "UNION ALL SELECT i.fl_row FROM fleet i WHERE i.fl_row = o.fl_row "
+                     "AND i.fl_row < 0 GROUP BY ROLLUP(i.fl_row) HAVING COUNT(*) > 0)",
+                     7488},
+           std::pair{"SELECT COUNT(*) FROM fleet o WHERE EXISTS "
+                     "(SELECT r.fl_row FROM fleet r WHERE o.fl_row >= 0 "
+                     "UNION ALL SELECT i.fl_row FROM fleet i WHERE i.fl_row = o.fl_row "
+                     "AND i.fl_row < 0 GROUP BY ROLLUP(i.fl_row) HAVING COUNT(*) > 0)",
+                     7488},
        }) {
     const auto count = Count(*session, sql);
     ASSERT_TRUE(count.ok()) << sql << ": " << count.status();
     EXPECT_EQ(*count, expected) << sql;
   }
+}
+
+TEST(Session, MixedGroupingMembershipReusesRepeatedKeylessBindings) {
+  auto session = NewSession();
+  ASSERT_NE(session, nullptr);
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  for (const std::string_view membership : {"o.fl_row NOT IN", "o.fl_row < 0 OR o.fl_zone IN"}) {
+    const auto plan = session->Explain(std::format(
+        "SELECT COUNT(*) FROM fleet o WHERE o.fl_row < 1600 AND ({} "
+        "(SELECT i.fl_zone FROM fleet i WHERE i.fl_zone < o.fl_zone AND i.fl_row < 1600 "
+        "GROUP BY ROLLUP(i.fl_zone) HAVING GROUPING(i.fl_zone) = 0))",
+        membership));
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    EXPECT_TRUE(plan->contains("GroupingSets")) << *plan;
+  }
+}
+
+TEST(Session, MixedGroupingScalarBoundsAnOuterOnlyUnionArm) {
+  auto session =
+      engine::Session::Make({.threads = 1, .memory_limit = int64_t{4} * 1024 * 1024}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  const auto result = session->Execute(
+      "SELECT (SELECT r.fl_zone FROM fleet r WHERE o.fl_row >= 0 "
+      "UNION ALL SELECT i.fl_zone FROM fleet i WHERE i.fl_row = o.fl_row AND i.fl_row < 0 "
+      "GROUP BY ROLLUP(i.fl_zone) HAVING COUNT(*) > 0) FROM fleet o LIMIT 1");
+  ASSERT_FALSE(result.ok());
+  EXPECT_TRUE(result.status().message().contains("More than one row returned")) << result.status();
 }
 
 TEST(Session, GlobalAggregateMembershipRejectsAnUngroupedOuterReference) {

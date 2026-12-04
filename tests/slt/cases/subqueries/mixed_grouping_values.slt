@@ -1,0 +1,343 @@
+# SQ16. HAVING decides how many rows the scalar consumer sees.
+query II nosort
+SELECT o.id, (SELECT i.i16 FROM edge i WHERE i.id = o.id AND i.id < 6
+              GROUP BY ROLLUP(i.i16) HAVING GROUPING(i.i16) = 0)
+FROM edge o ORDER BY 1
+----
+INTEGER	SMALLINT
+0	-32768
+1	32767
+2	0
+3	-1
+4	1
+5	NULL
+6	NULL
+7	NULL
+8	NULL
+9	NULL
+10	NULL
+11	NULL
+
+# Two surviving rows are a cardinality error even with the same payload.
+statement error More than one row returned by a subquery used as an expression
+SELECT (SELECT 7 FROM edge i WHERE i.id = o.id GROUP BY ROLLUP(i.i16))
+FROM edge o WHERE o.id = 1
+
+statement error More than one row returned by a subquery used as an expression
+SELECT (SELECT 7 FROM edge i WHERE i.id = o.id GROUP BY GROUPING SETS ((i.i16), (), ())
+        HAVING GROUPING(i.i16) = 1)
+FROM edge o WHERE o.id = 1
+
+# A UNION ALL arm can supply both rows for the scalar cardinality check.
+statement error More than one row returned by a subquery used as an expression
+SELECT (SELECT COUNT(*) FROM edge i WHERE i.id = o.id
+        GROUP BY ROLLUP(i.i16) HAVING GROUPING(i.i16) = 0 AND COUNT(*) = 0
+        UNION ALL SELECT CAST(e.id AS BIGINT) FROM edge e WHERE e.id < 2)
+FROM edge o WHERE o.id = 1
+
+query II nosort
+SELECT o.id, (SELECT DISTINCT 7 FROM edge i WHERE i.id = o.id
+              GROUP BY GROUPING SETS ((i.i16), (), ()))
+FROM edge o ORDER BY 1
+----
+INTEGER	INTEGER
+0	7
+1	7
+2	7
+3	7
+4	7
+5	7
+6	7
+7	7
+8	7
+9	7
+10	7
+11	7
+
+# A NULL from the rolled-up key makes a nonmatch UNKNOWN. HAVING can empty the set.
+query II nosort
+SELECT o.id, CASE
+  WHEN 0 = ANY (SELECT i.i16 FROM edge i WHERE i.id = o.id AND i.id < 6
+                GROUP BY ROLLUP(i.i16) HAVING COUNT(*) > 0) THEN 1
+  WHEN 0 <> ALL (SELECT i.i16 FROM edge i WHERE i.id = o.id AND i.id < 6
+                 GROUP BY ROLLUP(i.i16) HAVING COUNT(*) > 0) THEN 0
+  ELSE 2 END
+FROM edge o ORDER BY 1
+----
+INTEGER	INTEGER
+0	2
+1	2
+2	1
+3	2
+4	2
+5	2
+6	0
+7	0
+8	0
+9	0
+10	0
+11	0
+
+query I nosort
+SELECT o.id FROM edge o WHERE 0 IN (
+  SELECT i.i16 FROM edge i WHERE i.id = o.id
+  GROUP BY ROLLUP(i.i16)
+) ORDER BY 1
+----
+INTEGER
+2
+
+query I nosort
+SELECT o.id FROM edge o WHERE 0 NOT IN (
+  SELECT i.i16 FROM edge i WHERE i.id = o.id AND i.id < 6
+  GROUP BY ROLLUP(i.i16) HAVING COUNT(*) > 0
+) ORDER BY 1
+----
+INTEGER
+6
+7
+8
+9
+10
+11
+
+# The nested set operator still consumes the payload of each arm.
+query II nosort
+SELECT o.id, (SELECT i.i16 FROM edge i WHERE i.id = o.id AND i.id < 6
+              GROUP BY ROLLUP(i.i16) HAVING GROUPING(i.i16) = 0
+              INTERSECT SELECT e.i16 FROM edge e WHERE e.id < 3)
+FROM edge o ORDER BY 1
+----
+INTEGER	SMALLINT
+0	-32768
+1	32767
+2	0
+3	NULL
+4	NULL
+5	NULL
+6	NULL
+7	NULL
+8	NULL
+9	NULL
+10	NULL
+11	NULL
+
+query I nosort
+SELECT o.id FROM edge o WHERE EXISTS (
+  SELECT i.i16 FROM edge i WHERE i.id = o.id
+  GROUP BY ROLLUP(i.i16) HAVING GROUPING(i.i16) = 0
+  INTERSECT SELECT e.i16 FROM edge e WHERE e.id < 3
+) ORDER BY 1
+----
+INTEGER
+0
+1
+2
+
+query I nosort
+SELECT o.id FROM edge o WHERE o.i16 IN (
+  SELECT i.i16 FROM edge i WHERE i.id = o.id AND i.id < 6
+  GROUP BY ROLLUP(i.i16) HAVING GROUPING(i.i16) = 0
+  UNION ALL SELECT e.i16 FROM edge e WHERE e.id = 0
+) ORDER BY 1
+----
+INTEGER
+0
+1
+2
+3
+4
+
+# The direct detail rewrite keeps real NULL keys and excludes the grand total.
+query I nosort
+SELECT o.id FROM edge o WHERE o.i16 IN (
+  SELECT i.i16 FROM edge i WHERE i.i16 IS NOT DISTINCT FROM o.i16
+  GROUP BY ROLLUP(i.i16) HAVING GROUPING(i.i16) = 0
+) ORDER BY 1
+----
+INTEGER
+0
+1
+2
+3
+4
+6
+7
+9
+10
+11
+
+query II nosort
+SELECT o.id, CASE
+  WHEN o.i16 IN (SELECT i.i16 FROM edge i WHERE i.id = o.id
+                 GROUP BY ROLLUP(i.i16) HAVING GROUPING(i.i16) = 0) THEN 1
+  WHEN o.i16 NOT IN (SELECT i.i16 FROM edge i WHERE i.id = o.id
+                     GROUP BY ROLLUP(i.i16) HAVING GROUPING(i.i16) = 0) THEN 0
+  ELSE 2 END
+FROM edge o ORDER BY 1
+----
+INTEGER	INTEGER
+0	1
+1	1
+2	1
+3	1
+4	1
+5	2
+6	1
+7	1
+8	2
+9	1
+10	1
+11	1
+
+query I nosort
+SELECT o.id FROM edge o WHERE o.i16 NOT IN (
+  SELECT i.i16 FROM edge i WHERE i.id < o.id
+  GROUP BY ROLLUP(i.i16) HAVING GROUPING(i.i16) = 0
+) ORDER BY 1
+----
+INTEGER
+0
+1
+2
+3
+4
+
+# Select the second mask argument and keep its identity through an alias.
+query I nosort
+SELECT o.id FROM edge o WHERE o.i32 IN (
+  SELECT i.i32 FROM edge i WHERE i.id <= o.id
+  GROUP BY CUBE(i.i16, i.i32) HAVING GROUPING(i.i16, i.i32) = 0
+) ORDER BY 1
+----
+INTEGER
+0
+1
+2
+3
+4
+6
+7
+8
+10
+11
+
+query I nosort
+SELECT o.id FROM edge o WHERE o.i32 IN (
+  SELECT d.k AS item FROM (SELECT i.id, i.i32 AS k FROM edge i) d WHERE d.id <= o.id
+  GROUP BY ROLLUP(d.k) HAVING GROUPING(d.k) = 0
+) ORDER BY 1
+----
+INTEGER
+0
+1
+2
+3
+4
+6
+7
+8
+10
+11
+
+# NULL-equal and inequality correlations keep the grouping payload per binding.
+query II nosort
+SELECT o.id, (SELECT SUM(i.id) FROM edge i WHERE i.i16 IS NOT DISTINCT FROM o.i16
+              GROUP BY ROLLUP(i.i32) HAVING GROUPING(i.i32) = 1)
+FROM edge o ORDER BY 1
+----
+INTEGER	HUGEINT
+0	0
+1	1
+2	2
+3	3
+4	4
+5	13
+6	6
+7	7
+8	13
+9	9
+10	10
+11	11
+
+query I nosort
+SELECT o.id FROM edge o WHERE o.id IN (
+  SELECT COUNT(*) FROM edge i WHERE i.id < o.id
+  GROUP BY ROLLUP(i.i16) HAVING COUNT(*) > 0
+) ORDER BY 1
+----
+INTEGER
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+
+# D41: DuckDB decorrelation can discard the grand total for an empty binding.
+onlyif duckdb
+query IIII nosort
+SELECT o.id,
+       (SELECT COUNT(*) FROM edge i WHERE i.id < o.id
+        GROUP BY ROLLUP(i.i16) HAVING GROUPING(i.i16) = 1),
+       (SELECT SUM(i.id) FROM edge i WHERE i.id < o.id
+        GROUP BY ROLLUP(i.i16) HAVING GROUPING(i.i16) = 1),
+       CASE WHEN 0 IN (
+         SELECT COUNT(*) FROM edge i WHERE i.id < o.id
+         GROUP BY ROLLUP(i.i16) HAVING GROUPING(i.i16) = 1
+       ) THEN 1 ELSE 0 END
+FROM edge o WHERE o.id <= 1 ORDER BY 1
+----
+INTEGER	BIGINT	HUGEINT	INTEGER
+0	NULL	NULL	0
+1	1	0	0
+
+onlyif antb1
+query IIII nosort
+SELECT o.id,
+       (SELECT COUNT(*) FROM edge i WHERE i.id < o.id
+        GROUP BY ROLLUP(i.i16) HAVING GROUPING(i.i16) = 1),
+       (SELECT SUM(i.id) FROM edge i WHERE i.id < o.id
+        GROUP BY ROLLUP(i.i16) HAVING GROUPING(i.i16) = 1),
+       CASE WHEN 0 IN (
+         SELECT COUNT(*) FROM edge i WHERE i.id < o.id
+         GROUP BY ROLLUP(i.i16) HAVING GROUPING(i.i16) = 1
+       ) THEN 1 ELSE 0 END
+FROM edge o WHERE o.id <= 1 ORDER BY 1
+----
+INTEGER	BIGINT	HUGEINT	INTEGER
+0	0	NULL	1
+1	1	0	0
+
+# D41 control. The same empty input written as a literal has a grand total.
+query III nosort
+SELECT (SELECT COUNT(*) FROM edge i WHERE i.id < 0
+        GROUP BY ROLLUP(i.i16) HAVING GROUPING(i.i16) = 1),
+       (SELECT SUM(i.id) FROM edge i WHERE i.id < 0
+        GROUP BY ROLLUP(i.i16) HAVING GROUPING(i.i16) = 1),
+       CASE WHEN 0 IN (
+         SELECT COUNT(*) FROM edge i WHERE i.id < 0
+         GROUP BY ROLLUP(i.i16) HAVING GROUPING(i.i16) = 1
+       ) THEN 1 ELSE 0 END
+FROM edge o WHERE o.id = 0
+----
+BIGINT	HUGEINT	INTEGER
+0	NULL	1
+
+# A UNION ALL arm must still supply its selected column to the set operation.
+query I nosort
+SELECT o.id FROM edge o WHERE EXISTS (
+  SELECT i.i16 FROM edge i WHERE i.id = o.id AND i.id < 3
+  GROUP BY ROLLUP(i.i16) HAVING GROUPING(i.i16) = 0
+  UNION ALL SELECT e.i16 FROM edge e WHERE e.id < 0
+) ORDER BY 1
+----
+INTEGER
+0
+1
+2
