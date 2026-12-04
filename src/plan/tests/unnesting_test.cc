@@ -1267,6 +1267,25 @@ TEST(UnnestingTest, UnionExistenceBoundsTheIndependentArmAfterHaving) {
   EXPECT_TRUE(plan.text.contains("UnionAll")) << plan.text;
 }
 
+TEST(UnnestingTest, DomainSliceRefusesBooleanSortKeys) {
+  const auto replace_order = [](const LogicalNodePtr& root) {
+    return WithRight(root, [](const LogicalNodePtr& right) {
+      auto limit = std::get<LimitNode>(*right);
+      auto project = std::get<ProjectNode>(*limit.input);
+      auto sort = std::get<SortNode>(*project.input);
+      sort.keys.front().column.type = LogicalType::kBoolean;
+      project.input = std::make_shared<const LogicalNode>(std::move(sort));
+      limit.input = std::make_shared<const LogicalNode>(std::move(project));
+      return std::make_shared<const LogicalNode>(std::move(limit));
+    });
+  };
+  const auto refusal = RefusalOf(
+      "SELECT (SELECT COUNT(*) FROM u WHERE u.i64 <= t.i64 GROUP BY u.i16 "
+      "ORDER BY u.i16 LIMIT 1) FROM t",
+      replace_order);
+  EXPECT_TRUE(refusal.contains("with a BOOLEAN per-binding ordering key")) << refusal;
+}
+
 TEST(UnnestingTest, CorrelatedUnionRefusesUnsupportedBindingInputs) {
   const auto unchanged = [](const LogicalNodePtr& root) { return root; };
   constexpr std::string_view kPrefix = "SELECT t.i16 FROM t WHERE EXISTS ";

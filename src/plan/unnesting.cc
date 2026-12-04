@@ -6331,9 +6331,7 @@ class DomainBindings {
 
   arrow::Result<Rewritten> SliceMembershipMark(JoinNode join, const JoinKey& membership) const {
     const auto original_probe = join.left;
-    if (!KeyType(membership.left.type, membership.left.type)) {
-      return correlation_.Refuse("with an unsupported probe type for per-binding membership");
-    }
+    // Binder::InKeyType has already checked that both operands share a supported hash type.
     auto probes = bindings_;
     if (!std::ranges::contains(probes, membership.left.id, &BoundColumn::id)) {
       probes.push_back(membership.left);
@@ -7311,6 +7309,23 @@ arrow::Result<Rewritten> CorrelatedDomainJoin(const Correlation& correlation,
                                               bool carry_through_joins, bool mixed_grouping = false,
                                               bool slices = false) {
   const auto& dependent = correlation.join;
+  if (slices && dependent.membership) {
+    auto input = dependent.right;
+    while (const auto* compute = std::get_if<ComputeNode>(input.get())) {
+      input = compute->input;
+    }
+    const auto* limit = std::get_if<LimitNode>(input.get());
+    if (limit != nullptr && limit->offset == std::numeric_limits<int64_t>::max() &&
+        FirstUnsafeInnerNode(dependent.right, /*guarded=*/true, {}, nullptr, &correlation.outer, {},
+                             carry_through_joins) == nullptr &&
+        FirstUnsafeInnerNode(dependent.left, /*guarded=*/true, {}, nullptr, nullptr, {},
+                             /*allow_safe_dependent=*/true) == nullptr &&
+        !HasOrderSensitiveAggregate(dependent.right)) {
+      // No binding can produce a row past this offset. The inner safety
+      // proof lets an empty membership mark avoid replaying the probe.
+      return Rewritten{.node = EmptyExistence(correlation), .right = nullptr};
+    }
+  }
   auto columns = DescribeFreeVariables(*dependent.right);
   if (columns.empty()) {
     return correlation.Refuse("with no binding tuple");

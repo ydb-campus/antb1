@@ -91,8 +91,8 @@ SELECT date_trunc('month', tr_day) AS m, MIN(tr_fare) FROM trips GROUP BY 1 ORDE
   read a column, in any block (SQ5b). Supported inner plans include ungrouped aggregates and grouped or plain
   subqueries with supported correlation. A scalar returns NULL for no row and rejects more than one row.
   SQ14 applies literal `LIMIT` and `OFFSET` within each binding, after grouping, DISTINCT, or set operations.
-  Above grouping it can read the enclosing
-  block's grouped FROM columns in `HAVING`, a select item or `ORDER BY` (SQ13). A rolled-up key supplies NULL.
+  Above grouping, a correlated scalar can read the enclosing block's grouped FROM columns in `HAVING`, a select item
+  or `ORDER BY` (SQ13). A rolled-up key supplies NULL.
   A correlated reference to an ungrouped column is a bind error. A subquery can also read a supported
   aggregate of its immediate enclosing block (SQ13). Above a global aggregation the subquery can only
   correlate through those aggregate results. A scalar aggregate with no equality key can compare an
@@ -836,14 +836,10 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
   two-valued mark join (SQ11). Each build row is a candidate and only a TRUE correlation predicate makes it a
   match. An empty build makes `EXISTS` false and `NOT EXISTS` true. Candidate pairs are processed in bounded
   batches under the existing memory budget. Keyed plans are preferred when an equality supplies a key.
-  Unsupported correlated shapes exit 4. In a scalar, a row-changing slice requires a usable `ORDER BY`, a
-  positive limit if one is written, safe inner expressions, and window keys of supported types. `LIMIT 0`,
-  slices over an aggregate, `GROUP BY`, grouping sets, `DISTINCT` or set operations, and BOOLEAN partition or
-  order keys are outside this slice. An `EXISTS` whose grouping or offset needs an outer column without an inner
-  equivalent also exits 4, as does a scalar whose outer column has neither an inner equivalent nor a supported
-  scalar binding domain.
-  An `IN` or `NOT IN` conjunct in a correlated scalar subquery's `HAVING` and a compound with an arm that reads
-  an enclosing block also exit 4.
+  Unsupported correlated shapes exit 4. Per-binding slices require supported window and binding key types,
+  including a non-BOOLEAN sort key where the planner must rank rows. A rewrite that builds the binding
+  domain also requires safe inner expressions and an exact, replayable outer binding source.
+  An `IN` or `NOT IN` conjunct in a correlated scalar subquery's `HAVING` also exits 4.
   In a grouped block's `HAVING`, scalar, `EXISTS` and membership subqueries can correlate through grouped FROM
   columns or through aggregates of the enclosing block. Above a global aggregate only the latter is supported.
   A correlated grouped scalar can itself contain a scalar subquery over its completed groups, including

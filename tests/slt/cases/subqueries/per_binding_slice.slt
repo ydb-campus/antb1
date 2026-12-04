@@ -397,3 +397,202 @@ INTEGER
 9
 10
 11
+
+# These scalar slices go through the binding domain after grouping.
+query III nosort
+SELECT o.id,
+       (SELECT MIN(i.id) FROM edge i WHERE i.id <= o.id AND i.id < 2
+        GROUP BY i.id ORDER BY i.id OFFSET 9223372036854775807),
+       (SELECT MIN(i.id) FROM edge i WHERE i.id <= o.id AND i.id < 2
+        GROUP BY i.id ORDER BY i.id LIMIT 9223372036854775807 OFFSET 1)
+FROM edge o ORDER BY o.id
+----
+INTEGER	INTEGER	INTEGER
+0	NULL	NULL
+1	NULL	1
+2	NULL	1
+3	NULL	1
+4	NULL	1
+5	NULL	1
+6	NULL	1
+7	NULL	1
+8	NULL	1
+9	NULL	1
+10	NULL	1
+11	NULL	1
+
+query II nosort
+SELECT o.id, (SELECT MIN(i.id) FROM edge i WHERE i.id = o.id
+              GROUP BY i.id LIMIT 9223372036854775807 OFFSET 0)
+FROM edge o ORDER BY o.id
+----
+INTEGER	INTEGER
+0	0
+1	1
+2	2
+3	3
+4	4
+5	5
+6	6
+7	7
+8	8
+9	9
+10	10
+11	11
+
+# Mark and anti join agree on the empty set, including when the probe is NULL.
+query II nosort
+SELECT o.id, CASE WHEN o.i16 IN (SELECT i.i16 FROM edge i WHERE i.id <= o.id
+                               OFFSET 9223372036854775807) THEN 1
+                  WHEN o.i16 NOT IN (SELECT i.i16 FROM edge i WHERE i.id <= o.id
+                                    OFFSET 9223372036854775807) THEN 0
+                  ELSE 2 END
+FROM edge o WHERE o.i16 NOT IN (SELECT i.i16 FROM edge i WHERE i.id <= o.id
+                              OFFSET 9223372036854775807)
+ORDER BY o.id
+----
+INTEGER	INTEGER
+0	0
+1	0
+2	0
+3	0
+4	0
+5	0
+6	0
+7	0
+8	0
+9	0
+10	0
+11	0
+
+# An overflowing sum of bounds does not discard any row after the offset.
+query II nosort
+SELECT o.id, CASE WHEN o.i16 IN (SELECT i.i16 FROM edge i WHERE i.id <= o.id ORDER BY i.id
+                               LIMIT 9223372036854775807 OFFSET 1) THEN 1
+                  WHEN o.i16 NOT IN (SELECT i.i16 FROM edge i WHERE i.id <= o.id ORDER BY i.id
+                                    LIMIT 9223372036854775807 OFFSET 1) THEN 0
+                  ELSE 2 END
+FROM edge o ORDER BY o.id
+----
+INTEGER	INTEGER
+0	0
+1	1
+2	1
+3	1
+4	1
+5	2
+6	1
+7	1
+8	2
+9	1
+10	1
+11	1
+
+query I nosort
+SELECT o.id FROM edge o WHERE o.i16 NOT IN
+  (SELECT i.i16 FROM edge i WHERE i.id < o.id ORDER BY i.id LIMIT 9223372036854775807 OFFSET 1)
+ORDER BY o.id
+----
+INTEGER
+0
+1
+2
+3
+4
+
+query II nosort
+SELECT o.id, CASE WHEN o.i16 IN (SELECT i.i16 FROM edge i WHERE i.id <= o.id
+                               LIMIT 9223372036854775807 OFFSET 0) THEN 1 ELSE 0 END
+FROM edge o ORDER BY o.id
+----
+INTEGER	INTEGER
+0	1
+1	1
+2	1
+3	1
+4	1
+5	0
+6	1
+7	1
+8	0
+9	1
+10	1
+11	1
+
+query I nosort
+SELECT o.id FROM edge o WHERE o.i16 NOT IN (SELECT i.i16 FROM edge i WHERE i.id < o.id
+                                           LIMIT 9223372036854775807 OFFSET 0)
+ORDER BY o.id
+----
+INTEGER
+0
+1
+2
+3
+4
+
+# The known-empty slice can produce a mark without replaying a bounded outer input.
+query II nosort
+SELECT o.id, CASE WHEN o.i16 IN (SELECT i.i16 FROM edge i WHERE i.id <= o.id
+                               OFFSET 9223372036854775807) THEN 1 ELSE 0 END
+FROM (SELECT id, i16 FROM edge ORDER BY id LIMIT 2) o ORDER BY o.id
+----
+INTEGER	INTEGER
+0	0
+1	0
+
+# Both tied candidates have a NULL item. Every permissible selection gives UNKNOWN.
+query II nosort
+SELECT o.id, CASE WHEN o.id IN (
+  SELECT CASE WHEN i.id > o.id THEN i.id END FROM edge i
+  WHERE i.id <= o.id ORDER BY 1 LIMIT 1
+) THEN 1 WHEN o.id NOT IN (
+  SELECT CASE WHEN i.id > o.id THEN i.id END FROM edge i
+  WHERE i.id <= o.id ORDER BY 1 LIMIT 1
+) THEN 0 ELSE 2 END
+FROM edge o ORDER BY o.id
+----
+INTEGER	INTEGER
+0	2
+1	2
+2	2
+3	2
+4	2
+5	2
+6	2
+7	2
+8	2
+9	2
+10	2
+11	2
+
+# An earlier nested arm supplies z at position one. The later arm's z is at position two.
+query I nosort
+SELECT o.id FROM edge o WHERE EXISTS (
+  SELECT 1, 10 FROM edge t WHERE t.id = o.id
+  INTERSECT (
+    SELECT 2 AS c, 20 AS d FROM edge e WHERE e.id = o.id AND e.id < 0
+    UNION ALL (
+      SELECT 1 AS a, 10 AS b FROM edge i WHERE i.id = o.id
+      UNION ALL SELECT 1 AS z, 10 AS b FROM edge j WHERE j.id = o.id
+      ORDER BY 1 LIMIT 1
+    )
+    UNION ALL SELECT 3 AS x, 0 AS z FROM edge k WHERE k.id = o.id
+    ORDER BY z LIMIT 1
+  )
+)
+ORDER BY o.id
+----
+INTEGER
+0
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11

@@ -3078,6 +3078,15 @@ bool IsAggregateQuery(const sql::SelectStatement& stmt) {
   });
 }
 
+// Facts needed to classify unsupported ORDER BY names in a bounded compound.
+struct CompoundOrderNames {
+  // The first arm that exposes a name supplies its qualifier. An empty
+  // optional denotes an ambiguous name in that arm.
+  std::map<std::string, std::optional<std::string>> sources;
+  std::set<std::pair<std::string, std::string>> selected_sources;
+  std::map<std::string, std::size_t> output_names;
+};
+
 // A block bound as a sub-plan: its plan, and the columns a binding of it reads. The columns carry
 // the ids its root outputs, so Binding::OfPlan accepts them, and each one's FLOAT flag, so
 // divergence D11 survives the block boundary (ADR 0022's J4 note).
@@ -3088,6 +3097,7 @@ struct BoundBlock {
   // a UNION ALL's refusal points at; a compound's are its first leaf's.
   std::vector<SourceSpan> spans;
   bool global_aggregate = false;
+  CompoundOrderNames compound_order_names;
 };
 
 // The clause whose expressions are binding. ADR 0023 answers an outer reference only in a WHERE
@@ -11011,8 +11021,8 @@ arrow::Result<BoundBlock> BindBlock(const sql::SelectStatement& stmt, const Cata
                                     RowEstimates& estimates, const CteFrame* ctes,
                                     const Scope* outer, bool outer_encloses = false,
                                     const SubqueryContext* exists = nullptr,
-                                    Visibility outer_visible = {},
-                                    bool has_preceding_scope = false);
+                                    Visibility outer_visible = {}, bool has_preceding_scope = false,
+                                    bool capture_compound_order = false);
 BoundBlock BoundBlockOf(LogicalPlan plan);
 
 // Rule 7: the binding's column names. The alias list renames the leading columns, each losing its
@@ -11213,7 +11223,7 @@ class SetOperationBinder {
   // binds them as its own blocks, where such a name is a lateral reference.
   SetOperationBinder(const Catalog& catalog, const BindOptions& options, ColumnIdSource& ids,
                      RowEstimates& estimates, const CteFrame& own, const Scope* outer,
-                     bool outer_encloses, Visibility outer_visible)
+                     bool outer_encloses, Visibility outer_visible, bool capture_order)
       : catalog_(catalog),
         options_(options),
         ids_(ids),
@@ -11221,7 +11231,8 @@ class SetOperationBinder {
         own_(own),
         outer_(outer),
         outer_encloses_(outer_encloses),
-        outer_visible_(outer_visible) {}
+        outer_visible_(outer_visible),
+        capture_order_(capture_order) {}
 
   arrow::Result<BoundBlock> Bind(const sql::SetTree& tree) {
     ANTB1_CHECK(tree.leaf == nullptr);
@@ -11257,13 +11268,22 @@ class SetOperationBinder {
     BoundBlock bound =
         BoundBlockOf(LogicalPlan{.root = std::move(root.node), .output = std::move(output)});
     bound.spans = std::move(leaves_.front().spans);
+    if (capture_order_) {
+      auto& names = bound.compound_order_names;
+      for (auto& leaf : leaves_) {
+        auto& arm = leaf.order_names;
+        names.sources.merge(arm.sources);
+        names.selected_sources.merge(arm.selected_sources);
+        names.output_names.merge(arm.output_names);
+      }
+    }
     return bound;
   }
 
-  arrow::Status BindSlice(const sql::SelectStatement& stmt, BoundBlock& bound) const {
+  static arrow::Status BindSlice(const sql::SelectStatement& stmt, BoundBlock& bound) {
     SortNode sort{.input = bound.plan.root, .span = stmt.order_by_span};
     for (const auto& item : stmt.order_by) {
-      ARROW_ASSIGN_OR_RAISE(const auto position, OrderColumn(item, bound.columns.size()));
+      ARROW_ASSIGN_OR_RAISE(const auto position, OrderColumn(item, bound));
       const auto& column = bound.plan.output.at(position);
       if (!std::ranges::contains(sort.keys, column.id,
                                  [](const SortKey& key) { return key.column.id; })) {
@@ -11280,7 +11300,9 @@ class SetOperationBinder {
   }
 
  private:
-  arrow::Result<std::size_t> OrderColumn(const sql::OrderItem& item, std::size_t width) const {
+  static arrow::Result<std::size_t> OrderColumn(const sql::OrderItem& item,
+                                                const BoundBlock& bound) {
+    const std::size_t width = bound.columns.size();
     if (const auto* literal = std::get_if<sql::Literal>(&item.expr)) {
       ARROW_ASSIGN_OR_RAISE(const auto position, PositionOf(*literal, width, "ORDER BY"));
       if (position) {
@@ -11290,16 +11312,22 @@ class SetOperationBinder {
     if (const auto* name = std::get_if<sql::ColumnRef>(&item.expr);
         name != nullptr && name->qualifier.empty()) {
       const auto wanted = AsciiLower(name->name);
-      // DuckDB uses the first position with this name in the first arm
-      // that supplies it, including when another arm uses it elsewhere.
-      for (const auto& leaf : leaves_) {
-        for (std::size_t i = 0; i < width; ++i) {
-          if (AsciiLower(leaf.plan.output[i].name) == wanted) {
-            return i;
-          }
-        }
+      const auto& names = bound.compound_order_names;
+      // Preserve the first arm's position even when the name comes
+      // from an operand of a nested compound.
+      if (const auto output = names.output_names.find(wanted); output != names.output_names.end()) {
+        return output->second;
       }
-      return BindError(std::format("could not ORDER BY column '{}'", name->name), name->span);
+      const auto source = names.sources.find(wanted);
+      if (source != names.sources.end() && !source->second) {
+        return BindError(std::format("ambiguous ORDER BY column '{}'", name->name), name->span);
+      }
+      // DuckDB resolves a bare name against the first arm that exposes
+      // it, then looks for that qualified reference in the selected items.
+      const std::string qualifier = source == names.sources.end() ? "" : *source->second;
+      if (!names.selected_sources.contains({wanted, qualifier})) {
+        return BindError(std::format("could not ORDER BY column '{}'", name->name), name->span);
+      }
     }
     return UnsupportedError(
         "ORDER BY in a correlated set slice requires an output name or position", item.expr.span());
@@ -11307,6 +11335,7 @@ class SetOperationBinder {
 
   struct Leaf {
     LogicalPlan plan;
+    CompoundOrderNames order_names;
     std::vector<SourceSpan> spans;  // per column, what a refusal points at
     SourceSpan span;                // the leaf's query
     LogicalNodePtr input;           // the plan, cast to the root's types (Cast)
@@ -11334,12 +11363,15 @@ class SetOperationBinder {
       // types every column.
       ARROW_ASSIGN_OR_RAISE(BoundBlock bound,
                             BindBlock(*tree.leaf, catalog_, options_, ids_, estimates_, &own_,
-                                      outer_, outer_encloses_, /*exists=*/nullptr, outer_visible_));
+                                      outer_, outer_encloses_, /*exists=*/nullptr, outer_visible_,
+                                      /*has_preceding_scope=*/false, capture_order_));
       ANTB1_CHECK(bound.spans.size() == bound.plan.output.size());
       const std::size_t width = bound.plan.output.size();
       index_.emplace(&tree, leaves_.size());
-      leaves_.push_back(Leaf{
-          .plan = std::move(bound.plan), .spans = std::move(bound.spans), .span = tree.leaf->span});
+      leaves_.push_back(Leaf{.plan = std::move(bound.plan),
+                             .order_names = std::move(bound.compound_order_names),
+                             .spans = std::move(bound.spans),
+                             .span = tree.leaf->span});
       return width;
     }
     const bool spliced = tree.op == sql::SetOp::kUnion;
@@ -11556,6 +11588,7 @@ class SetOperationBinder {
   const Scope* outer_;
   bool outer_encloses_;
   Visibility outer_visible_;
+  bool capture_order_;
   std::vector<Leaf> leaves_;  // in written order
   std::unordered_map<const sql::SetTree*, std::size_t> index_;
   std::optional<Refusal> first_;  // the first item in the query whose type fails
@@ -11565,7 +11598,7 @@ arrow::Result<BoundBlock> BindSetOperation(const sql::SelectStatement& stmt, con
                                            const BindOptions& options, ColumnIdSource& ids,
                                            RowEstimates& estimates, const CteFrame& own,
                                            const Scope* outer, bool outer_encloses,
-                                           Visibility outer_visible) {
+                                           Visibility outer_visible, bool capture_compound_order) {
   static_assert(sql::kSelectStatementFields == 21, "revisit this walk");
   ANTB1_CHECK(stmt.set_operation.size() >= 2);
   const auto tail = RejectCompoundTail(stmt);
@@ -11573,15 +11606,21 @@ arrow::Result<BoundBlock> BindSetOperation(const sql::SelectStatement& stmt, con
     return Reject(*tail);
   }
   const sql::SetTree tree = sql::SetOperationTree(stmt);
+  const bool capture_order =
+      capture_compound_order ||
+      (tail && std::ranges::any_of(stmt.order_by, [](const sql::OrderItem& item) {
+         const auto* name = std::get_if<sql::ColumnRef>(&item.expr);
+         return name != nullptr && name->qualifier.empty();
+       }));
   SetOperationBinder binder(catalog, options, ids, estimates, own, outer, outer_encloses,
-                            outer_visible);
+                            outer_visible, capture_order);
   ARROW_ASSIGN_OR_RAISE(auto bound, binder.Bind(tree));
   if (tail) {
     if (FreeVariables(*bound.plan.root).empty()) {
       return Reject(*tail);
     }
     ARROW_RETURN_NOT_OK(CheckSliceBounds(stmt));
-    ARROW_RETURN_NOT_OK(binder.BindSlice(stmt, bound));
+    ARROW_RETURN_NOT_OK(SetOperationBinder::BindSlice(stmt, bound));
   }
   return bound;
 }
@@ -11605,7 +11644,7 @@ arrow::Result<BoundBlock> BindBlock(const sql::SelectStatement& stmt, const Cata
                                     RowEstimates& estimates, const CteFrame* ctes,
                                     const Scope* outer, bool outer_encloses,
                                     const SubqueryContext* exists, Visibility outer_visible,
-                                    bool has_preceding_scope) {
+                                    bool has_preceding_scope, bool capture_compound_order) {
   static_assert(sql::kSelectStatementFields == 21, "revisit this walk");
   // The frames of this block: one per CTE holding the CTEs before it, then the block's own.
   std::deque<CteFrame> frames;
@@ -11636,7 +11675,7 @@ arrow::Result<BoundBlock> BindBlock(const sql::SelectStatement& stmt, const Cata
     // arm that reads an enclosing column makes the set operation correlated, which the subquery's
     // binder refuses.
     return BindSetOperation(stmt, catalog, options, ids, estimates, own, outer, outer_encloses,
-                            outer_visible);
+                            outer_visible, capture_compound_order);
   }
 
   // One binding per FROM item, in FROM order and from one id source, so that a relation's index is
@@ -11674,6 +11713,34 @@ arrow::Result<BoundBlock> BindBlock(const sql::SelectStatement& stmt, const Cata
     BoundBlock bound = BoundBlockOf(std::move(plan));
     bound.spans = binder.OutputSpans();
     bound.global_aggregate = binder.GlobalAggregate();
+    if (capture_compound_order) {
+      auto& names = bound.compound_order_names;
+      for (const auto& binding : binder.Bindings()) {
+        const auto qualifier = AsciiLower(binding.name());
+        for (const auto& column : binding.columns()) {
+          const auto name = AsciiLower(column.name);
+          const auto [source, inserted] = names.sources.try_emplace(name, qualifier);
+          if (!inserted) {
+            source->second.reset();
+          }
+        }
+      }
+      for (const auto& item : stmt.items) {
+        const auto* expr = item.expr();
+        const auto* column = expr == nullptr ? nullptr : std::get_if<sql::ColumnRef>(expr);
+        if (column != nullptr) {
+          const auto name = AsciiLower(column->name);
+          const auto source = names.sources.find(name);
+          const auto qualifier = column->qualifier.empty() && source != names.sources.end()
+                                     ? source->second.value_or("")
+                                     : AsciiLower(column->qualifier);
+          names.selected_sources.emplace(name, qualifier);
+        }
+      }
+      for (std::size_t i = 0; i < bound.columns.size(); ++i) {
+        names.output_names.try_emplace(AsciiLower(bound.columns[i].name), i);
+      }
+    }
     return bound;
   };
   Binder binder(stmt, std::move(bindings), ids, options, estimates, outer, &bind_sub,

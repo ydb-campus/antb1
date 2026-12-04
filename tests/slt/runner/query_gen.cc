@@ -807,11 +807,14 @@ std::optional<GeneratedQuery> PerBindingSliceQuery(const GenTable& outer, const 
     return std::nullopt;
   }
   required.Add({Feature::kLimit, Feature::kIntegerLiteral});
-  const auto condition =
-      std::format(" FROM {} AS i WHERE i.{} = o.{}", QuoteIdentifier(inner.name),
-                  QuoteIdentifier(inner_key.name), QuoteIdentifier(outer_key.name));
+  const auto probe = "o." + QuoteIdentifier(outer_key.name);
+  const auto key = "i." + QuoteIdentifier(inner_key.name);
+  const auto inner_from = " FROM " + QuoteIdentifier(inner.name) + " AS i WHERE ";
   const auto from = std::format(" FROM {} AS o ORDER BY 1", QuoteIdentifier(outer.name));
-  std::string bounds = std::format(" LIMIT {}", rng.Below(2));
+  const bool membership =
+      allowed.Contains({Feature::kInMark, Feature::kCase, Feature::kBooleanExpressions}) &&
+      rng.Percent(35);
+  std::string bounds = std::format(" LIMIT {}", rng.Below(membership ? 4 : 2));
   if (allowed.Has(Feature::kOffset) && rng.Percent(50)) {
     bounds += std::format(" OFFSET {}", 1 + rng.Below(3));
     required.Add(Feature::kOffset);
@@ -820,11 +823,12 @@ std::optional<GeneratedQuery> PerBindingSliceQuery(const GenTable& outer, const 
                    .row_bound = outer.rows,
                    .features = required,
                    .sort = SortMode::kNoSort};
-  if (allowed.Contains({Feature::kInMark, Feature::kCase, Feature::kBooleanExpressions}) &&
-      rng.Percent(35)) {
+  if (membership) {
     q.features.Add({Feature::kInMark, Feature::kCase, Feature::kBooleanExpressions});
-    const auto probe = "o." + QuoteIdentifier(outer_key.name);
-    const auto slice = "SELECT i." + QuoteIdentifier(inner_key.name) + condition + bounds;
+    // Lower keys produce NULL items. Sorting by the selected value means
+    // ties have identical payloads, including when a slice cuts through them.
+    const auto slice = std::format("SELECT CASE WHEN {} = {} THEN {} END{}{} <= {} ORDER BY 1{}",
+                                   key, probe, key, inner_from, key, probe, bounds);
     q.sql = std::format(
         "SELECT CASE WHEN {} IN ({}) THEN 1 WHEN {} NOT IN ({}) "
         "THEN 0 ELSE 2 END{}",
@@ -834,8 +838,8 @@ std::optional<GeneratedQuery> PerBindingSliceQuery(const GenTable& outer, const 
     if (aggregate) {
       q.features.Add(Feature::kCountStar);
     }
-    q.sql = std::format("SELECT (SELECT {}{}{}){}", aggregate ? "COUNT(*)" : "7", condition, bounds,
-                        from);
+    q.sql = std::format("SELECT (SELECT {}{}{} = {}{}){}", aggregate ? "COUNT(*)" : "7", inner_from,
+                        key, probe, bounds, from);
   }
   return q;
 }

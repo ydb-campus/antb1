@@ -381,7 +381,7 @@ TEST(QueryGenerator, BoundsPerBindingSliceWork) {
       MakeOver(large, 141, {.supported = kSupportedFeatures, .target_percent = 0});
   int scalar = 0;
   int aggregate = 0;
-  int membership = 0;
+  int nullable_multirow_membership = 0;
   for (uint64_t i = 0; i < 5000; ++i) {
     const auto query = gen.Generate(i);
     EXPECT_FALSE(large_gen.Generate(i).features.Has(Feature::kPerBindingSlice));
@@ -390,12 +390,18 @@ TEST(QueryGenerator, BoundsPerBindingSliceWork) {
       EXPECT_TRUE(sql::Parse(query.sql).has_value()) << query.sql;
       scalar += query.sql.contains("SELECT 7") ? 1 : 0;
       aggregate += query.sql.contains("SELECT COUNT(*)") ? 1 : 0;
-      membership += query.features.Has(Feature::kInMark) ? 1 : 0;
+      if (query.features.Has(Feature::kInMark)) {
+        EXPECT_TRUE(query.sql.contains("IN (SELECT CASE WHEN")) << query.sql;
+        EXPECT_TRUE(query.sql.contains("END FROM")) << query.sql;
+        EXPECT_TRUE(query.sql.contains(" <= ")) << query.sql;
+        nullable_multirow_membership +=
+            (query.sql.contains("LIMIT 2") || query.sql.contains("LIMIT 3")) ? 1 : 0;
+      }
     }
   }
   EXPECT_GT(scalar, 0);
   EXPECT_GT(aggregate, 0);
-  EXPECT_GT(membership, 0);
+  EXPECT_GT(nullable_multirow_membership, 0);
 }
 
 TEST(QueryGenerator, RowsPrefixWindowsHaveAnIndependentStream) {

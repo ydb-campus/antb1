@@ -11767,6 +11767,79 @@ TEST(BinderTest, OrderedScalarSliceUsesTheCompleteBindingAndHiddenOrderKeys) {
   EXPECT_TRUE(Explain(*optimized).contains("Join LEFT"));
 }
 
+TEST(BinderTest, CompoundSliceRefusesNonOutputOrderKeys) {
+  const auto catalog = MakeCatalog();
+  for (const std::string_view order : {"i16", "u.i16", "u.i16 + 1"}) {
+    const auto sql = std::format(
+        "SELECT (SELECT u.i16 AS a FROM u WHERE u.i64 = t.i64 "
+        "UNION ALL SELECT i16 AS b FROM ok ORDER BY {} LIMIT 1) FROM t",
+        order);
+    const auto bound = BindSql(sql, catalog);
+    ASSERT_FALSE(bound.ok()) << sql;
+    const auto detail = GetSqlError(bound.status());
+    ASSERT_NE(detail, nullptr);
+    EXPECT_EQ(detail->kind(), kUnsupported);
+    EXPECT_TRUE(bound.status().message().contains("requires an output name or position"));
+    EXPECT_EQ(SpanText(sql, bound.status()), order);
+  }
+}
+
+TEST(BinderTest, CompoundSliceDistinguishesMissingAndHiddenOrderNames) {
+  const auto catalog = MakeCatalog();
+  for (const auto& [order, kind] : {std::pair{"i16", kBind}, std::pair{"i64", kUnsupported}}) {
+    const auto sql = std::format(
+        "SELECT (SELECT u.i64 AS a FROM u WHERE u.i64 <= t.i64 "
+        "UNION ALL SELECT v.i16 AS b FROM u v ORDER BY {} LIMIT 1) FROM t",
+        order);
+    const auto bound = BindSql(sql, catalog);
+    ASSERT_FALSE(bound.ok()) << sql;
+    const auto detail = GetSqlError(bound.status());
+    ASSERT_NE(detail, nullptr);
+    EXPECT_EQ(detail->kind(), kind) << bound.status();
+  }
+}
+
+TEST(BinderTest, SlicedMembershipChecksTheProbeTypeBeforeUnnesting) {
+  const auto bound = BindSql(
+      "SELECT CASE WHEN t.d IN (SELECT u.d FROM u WHERE u.i64 = t.i64 LIMIT 1) "
+      "THEN 1 ELSE 0 END FROM t",
+      MakeCatalog());
+  ASSERT_FALSE(bound.ok());
+  const auto detail = GetSqlError(bound.status());
+  ASSERT_NE(detail, nullptr);
+  EXPECT_EQ(detail->kind(), kUnsupported);
+  EXPECT_TRUE(bound.status().message().contains("IN (subquery) over a DOUBLE"));
+}
+
+TEST(BinderTest, SlicedMembershipRequiresAReplayableProbe) {
+  const auto bound = BindSql(
+      "SELECT CASE WHEN (SELECT MAX(s.i32) FROM u s WHERE s.i16 = t.i16) "
+      "IN (SELECT u.i32 FROM u WHERE u.i64 = t.i64 LIMIT 1) THEN 1 ELSE 0 END FROM t",
+      MakeCatalog());
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto optimized = Optimize(*bound);
+  ASSERT_FALSE(optimized.ok());
+  const auto detail = GetSqlError(optimized.status());
+  ASSERT_NE(detail, nullptr);
+  EXPECT_EQ(detail->kind(), kUnsupported);
+  EXPECT_TRUE(optimized.status().message().contains("without an exact, replayable probe"));
+}
+
+TEST(BinderTest, SlicedMembershipNumbersItsCandidatesOnce) {
+  const auto bound = BindSql(
+      "SELECT CASE WHEN t.i32 IN (SELECT u.i32 FROM u WHERE u.i16 <= t.i16 "
+      "ORDER BY u.i16 LIMIT 1) THEN 1 ELSE 0 END FROM t",
+      MakeCatalog());
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto optimized = Optimize(*bound);
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+  const auto windows = FindWindows(optimized->root);
+  ASSERT_EQ(windows.size(), 1U) << Explain(*optimized);
+  ASSERT_EQ(windows.front()->calls.size(), 1U);
+  EXPECT_EQ(windows.front()->calls.front().kind, WindowCall::Kind::kRowNumber);
+  EXPECT_EQ(PositionMismatch(*optimized), std::nullopt);
+}
+
 TEST(BinderTest, ExistsSliceRefusesPotentiallyFailingCorrelatedOrderKeys) {
   const auto catalog = MakeCatalog();
   for (const auto* sql :
