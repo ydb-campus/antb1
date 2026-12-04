@@ -153,6 +153,28 @@ SetOperationOperator::SetOperationOperator(std::vector<std::unique_ptr<Operator>
                 formula_.back().kind == SetTermKind::kExceptAll),
       schema_(std::move(schema)) {}
 
+bool IsLeftDistinctDifference(const std::vector<plan::SetTerm>& formula) {
+  if (formula.empty() || formula.back().kind != SetTermKind::kExcept) {
+    return false;
+  }
+  std::size_t depth = 0;
+  std::size_t next = 0;
+  for (const auto& term : formula) {
+    if (term.kind == SetTermKind::kInput) {
+      if (term.input != next++) {
+        return false;
+      }
+      ++depth;
+    } else {
+      if (term.kind != SetTermKind::kExcept || depth == 0 || term.operands != depth) {
+        return false;
+      }
+      depth = 1;
+    }
+  }
+  return true;
+}
+
 arrow::Status SetOperationOperator::Open(ExecContext& ctx) {
   ARROW_RETURN_NOT_OK(Close());
   ctx_ = ctx;
@@ -160,21 +182,27 @@ arrow::Status SetOperationOperator::Open(ExecContext& ctx) {
   const bool pure_union = std::ranges::all_of(formula_, [](const auto& term) {
     return term.kind == SetTermKind::kInput || term.kind == SetTermKind::kUnion;
   });
-  const bool parallel_intersection =
+  const bool difference = IsLeftDistinctDifference(formula_);
+  const bool parallel_membership =
       ctx.executor != nullptr && ctx.threads > 1 && !ctx.executor->IsCurrentExecutor() &&
       inputs_.size() <= std::numeric_limits<std::uint32_t>::max() &&
       (ctx.budget == nullptr ||
        (ctx.partitioned_set_used != nullptr && !ctx.budget->under_pressure())) &&
-      std::ranges::all_of(formula_, [](const auto& term) {
-        return term.kind == SetTermKind::kInput || term.kind == SetTermKind::kIntersect;
-      });
-  if (pure_union || parallel_intersection) {
+      (difference || std::ranges::all_of(formula_, [](const auto& term) {
+         return term.kind == SetTermKind::kInput || term.kind == SetTermKind::kIntersect;
+       }));
+  if (pure_union || parallel_membership) {
     return KeyTableNoBadAlloc([&] {
-      if (parallel_intersection && ctx.partitioned_set_used != nullptr) {
+      if (parallel_membership && ctx.partitioned_set_used != nullptr) {
         ctx.partitioned_set_used->store(true, std::memory_order_relaxed);
       }
-      distinct_ = std::make_unique<DistinctSet>(
-          ctx, pure_union ? DistinctSet::Kind::kUnion : DistinctSet::Kind::kIntersect, profile());
+      auto kind = DistinctSet::Kind::kIntersect;
+      if (pure_union) {
+        kind = DistinctSet::Kind::kUnion;
+      } else if (difference) {
+        kind = DistinctSet::Kind::kExcept;
+      }
+      distinct_ = std::make_unique<DistinctSet>(ctx, kind, profile());
       opened_ = true;
       return arrow::Status::OK();
     });

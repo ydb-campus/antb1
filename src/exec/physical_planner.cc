@@ -374,6 +374,8 @@ struct DictionaryGroupKey {
   std::shared_ptr<GroupKeyDictionary> dictionary;
   std::vector<int> tuple_build_columns;
   std::vector<int> tuple_group_columns;
+  std::shared_ptr<EncodedLookupCache> cache;
+  std::optional<int64_t> lookup_rows;
 };
 
 // Encode a lookup payload used only as a group key. Interning on the build preserves equality
@@ -451,6 +453,95 @@ std::optional<DictionaryGroupKey> FindDictionaryGroupKey(const plan::GroupAggreg
   }
   if (result) {
     result->dictionary = std::make_shared<GroupKeyDictionary>();
+  }
+  return result;
+}
+
+struct SetInputPipeline {
+  plan::LogicalNodePtr node;
+  const plan::ScanNode* scan;
+  std::vector<int> columns;
+};
+
+std::vector<DictionaryGroupKey> SharedSetLookupKeys(
+    std::span<const SetInputPipeline> inputs, const std::shared_ptr<EncodedLookupCache>& cache) {
+  constexpr int64_t kMaxLookupRows = 4'000'000;
+  const plan::ScanNode* shared_scan = nullptr;
+  int64_t lookup_rows = 0;
+  std::vector<DictionaryGroupKey> result;
+  for (const auto& input : inputs) {
+    if (input.scan == nullptr) {
+      return {};
+    }
+    const auto* project = std::get_if<plan::ProjectNode>(input.node.get());
+    const auto* join =
+        std::get_if<plan::JoinNode>(project == nullptr ? input.node.get() : project->input.get());
+    if (join == nullptr || join->kind != plan::JoinKind::kInner ||
+        join->build != plan::BuildSide::kRight || join->keys.size() != 1 ||
+        !join->residual.empty() || join->verify_dimension_business_field || join->build_row_limit ||
+        join->routes_periods || join->prepare_probe_build_first) {
+      return {};
+    }
+    const auto* scan = std::get_if<plan::ScanNode>(join->right.get());
+    if (scan == nullptr || scan->table == nullptr ||
+        (shared_scan != nullptr &&
+         (scan->table != shared_scan->table || scan->fields != shared_scan->fields))) {
+      return {};
+    }
+    if (shared_scan == nullptr) {
+      shared_scan = scan;
+      const auto rows = scan->table->exact_row_count();
+      if (!rows || *rows <= 0 || *rows > kMaxLookupRows) {
+        return {};
+      }
+      lookup_rows = *rows;
+    }
+    if (lookup_rows > input.scan->table->exact_row_count().value_or(0) / 8) {
+      return {};
+    }
+    const auto probe_width = Narrow<int>(plan::OutputIds(*join->left).size());
+    const auto schema = scan->table->schema();
+    if (!schema || std::ranges::any_of(scan->fields, [&](int field) {
+          return field < 0 || field >= schema->num_fields();
+        })) {
+      return {};
+    }
+    DictionaryGroupKey key{.join = join,
+                           .build_column = 0,
+                           .group_column = 0,
+                           .cache = cache,
+                           .lookup_rows = lookup_rows};
+    for (std::size_t k = 0; k < input.columns.size(); ++k) {
+      const int output = input.columns[k];
+      if (output < 0 ||
+          (project != nullptr && std::cmp_greater_equal(output, project->columns.size()))) {
+        return {};
+      }
+      const int column =
+          project == nullptr ? output : project->columns[static_cast<std::size_t>(output)].index;
+      if (column < probe_width) {
+        continue;
+      }
+      const int build_column = column - probe_width;
+      if (std::cmp_greater_equal(build_column, scan->fields.size()) ||
+          !schema->field(scan->fields[static_cast<std::size_t>(build_column)])
+               ->type()
+               ->Equals(arrow::binary())) {
+        continue;
+      }
+      if (build_column == join->keys.front().right.index ||
+          std::ranges::contains(key.tuple_build_columns, build_column)) {
+        return {};
+      }
+      key.tuple_build_columns.push_back(build_column);
+      key.tuple_group_columns.push_back(Narrow<int>(k));
+    }
+    if (key.tuple_build_columns.size() < 2 ||
+        (!result.empty() && (key.tuple_build_columns != result.front().tuple_build_columns ||
+                             key.tuple_group_columns != result.front().tuple_group_columns))) {
+      return {};
+    }
+    result.push_back(std::move(key));
   }
   return result;
 }
@@ -664,8 +755,12 @@ arrow::Result<std::shared_ptr<JoinBuild>> MakeJoinBuild(
     ARROW_ASSIGN_OR_RAISE(
         auto input, Build(shape.build, std::nullopt, slot == nullptr ? nullptr : slot->Child(0)));
     if (!dictionary_key->tuple_build_columns.empty()) {
-      auto encoded = std::make_unique<EncodeLookupTuple>(
-          std::move(input), dictionary_key->tuple_build_columns, dictionary_key->dictionary);
+      std::unique_ptr<Operator> encoded = std::make_unique<EncodeLookupTuple>(
+          std::move(input), dictionary_key->tuple_build_columns, dictionary_key->dictionary,
+          dictionary_key->lookup_rows);
+      if (dictionary_key->cache != nullptr) {
+        encoded = std::make_unique<ReplayEncodedLookup>(std::move(encoded), dictionary_key->cache);
+      }
       ARROW_ASSIGN_OR_RAISE(auto spec, spec_of(encoded->output_schema()));
       return with_row_limit(
           std::make_shared<JoinBuild>(std::move(spec), std::move(encoded), slot, join.kind));
@@ -805,20 +900,22 @@ std::unique_ptr<Operator> WithBuilds(std::unique_ptr<PartSink> sink,
 }
 
 // A part pipeline's batches in part order. Its sink may cap selected rows for a LIMIT or remove
-// repeated keys for an INTERSECT DISTINCT.
+// repeated keys for a membership-only set operation.
 OperatorResult BuildPartUnion(const plan::LogicalNodePtr& node, const plan::ScanNode& scan,
                               std::optional<int64_t> row_cap, ProfileNode* slot,
-                              std::vector<int> distinct_keys = {}) {
+                              std::vector<int> distinct_keys = {},
+                              std::span<const DictionaryGroupKey> dictionary_keys = {}) {
   if (slot != nullptr) {
     slot->set_name("PartUnion");
     if (!distinct_keys.empty()) {
-      slot->set_detail("in part order, adaptive INTERSECT deduplication");
+      slot->set_detail("in part order, adaptive set-key deduplication");
     } else {
       slot->set_detail(row_cap.has_value() ? std::format("at most {} rows per part", *row_cap)
                                            : std::string("in part order"));
     }
   }
-  ARROW_ASSIGN_OR_RAISE(Parts parts, PartsOf(node, scan, slot));
+  ARROW_ASSIGN_OR_RAISE(Parts parts,
+                        PartsOf(node, scan, slot, nullptr, nullptr, std::nullopt, dictionary_keys));
   ARROW_ASSIGN_OR_RAISE(auto sample, parts.pipeline(0));  // for the output schema; never opened
   return WithBuilds(std::make_unique<PartUnionOperator>(std::move(parts.pipeline), parts.count,
                                                         sample->output_schema(), row_cap,
@@ -2531,6 +2628,33 @@ struct Builder {
                             std::move(parts.pipeline), parts.count, width, node.aggregates),
                         parts.builds, slot);
     }
+    if (!part && !node.aggregates.empty() &&
+        std::ranges::all_of(node.aggregates, [](const auto& call) {
+          return call.kind == plan::AggKind::kCountStar && !call.arg;
+        })) {
+      if (const auto* set = std::get_if<plan::SetOperationNode>(node.input.get())) {
+        auto cache = std::make_shared<EncodedLookupCache>();
+        ProfileNode* set_profile = Input();
+        ARROW_ASSIGN_OR_RAISE(auto encoded, Builder{.slot = set_profile}.Set(*set, cache));
+        if (encoded != nullptr) {
+          Name("ScalarAggregate");
+          ARROW_ASSIGN_OR_RAISE(encoded, Profiled(std::move(encoded), node.input, set_profile));
+          auto count =
+              std::make_unique<ScalarAggregateOperator>(std::move(encoded), node.aggregates);
+          auto fallback = [node](ProfileNode* fallback_slot) -> OperatorResult {
+            ARROW_ASSIGN_OR_RAISE(
+                auto input, Build(node.input, std::nullopt,
+                                  fallback_slot == nullptr ? nullptr : fallback_slot->Child(0)));
+            if (fallback_slot != nullptr) {
+              fallback_slot->set_name("ScalarAggregate");
+            }
+            return std::make_unique<ScalarAggregateOperator>(std::move(input), node.aggregates);
+          };
+          return std::make_unique<CountWithEncodedLookup>(std::move(count), std::move(cache),
+                                                          std::move(fallback));
+        }
+      }
+    }
     Name("ScalarAggregate");
     ARROW_ASSIGN_OR_RAISE(auto input, Build(node.input, std::nullopt, Input()));
     return std::make_unique<ScalarAggregateOperator>(std::move(input), node.aggregates);
@@ -2971,36 +3095,42 @@ struct Builder {
                           UnionAllOperator::Make(std::move(inputs), std::move(columns), types));
     return union_all;
   }
-  OperatorResult operator()(const plan::SetOperationNode& node) const {
-    // Read the operands in written order. A pure distinct intersection needs only the presence
-    // of each key, so its part workers can discard repeated keys before the consumer sees them.
+  OperatorResult operator()(const plan::SetOperationNode& node) const { return Set(node, nullptr); }
+
+  OperatorResult Set(const plan::SetOperationNode& node,
+                     const std::shared_ptr<EncodedLookupCache>& cache) const {
+    // Read operands in written order. Distinct intersections and left-associated differences
+    // need only the presence of each key, so part workers can discard repeated keys.
     if (part.has_value()) {
       return arrow::Status::Invalid("a set operation inside a part pipeline");
     }
-    Name("SetOperation");
-    std::vector<std::unique_ptr<Operator>> inputs;
-    std::vector<std::vector<int>> columns;
-    inputs.reserve(node.inputs.size());
-    columns.reserve(node.columns.size());
-    for (const std::vector<plan::BoundColumn>& input : node.columns) {
-      std::vector<int>& picked = columns.emplace_back();
-      for (const plan::BoundColumn& column : input) {
+    if (cache != nullptr && !IsLeftDistinctDifference(node.formula)) {
+      return std::unique_ptr<Operator>{};
+    }
+    if (node.columns.size() != node.inputs.size()) {
+      return arrow::Status::Invalid("set operation: ", node.columns.size(), " column lists for ",
+                                    node.inputs.size(), " inputs");
+    }
+    std::vector<SetInputPipeline> pipelines;
+    pipelines.reserve(node.inputs.size());
+    const bool distinct_membership =
+        node.inputs.size() > 1 && (IsLeftDistinctDifference(node.formula) ||
+                                   std::ranges::all_of(node.formula, [](const plan::SetTerm& term) {
+                                     return term.kind == plan::SetTermKind::kInput ||
+                                            term.kind == plan::SetTermKind::kIntersect;
+                                   }));
+    for (std::size_t k = 0; k < node.inputs.size(); ++k) {
+      std::vector<int> picked;
+      picked.reserve(node.columns[k].size());
+      for (const auto& column : node.columns[k]) {
         picked.push_back(column.index);
       }
-    }
-    const bool distinct_intersect =
-        node.inputs.size() > 1 && node.columns.size() == node.inputs.size() &&
-        std::ranges::all_of(node.formula, [](const plan::SetTerm& term) {
-          return term.kind == plan::SetTermKind::kInput ||
-                 term.kind == plan::SetTermKind::kIntersect;
-        });
-    for (std::size_t k = 0; k < node.inputs.size(); ++k) {
       auto input = node.inputs[k];
-      const auto* scan = distinct_intersect ? PipelineScan(input) : nullptr;
+      const auto* scan = distinct_membership ? PipelineScan(input) : nullptr;
       // Only membership matters. Bypass a keys-only aggregate directly below the set
       // operation; a limit or offset above it would make the deduplication observable.
       // Keep worker-local adaptive deduplication to bound work on duplicate-heavy parts.
-      if (distinct_intersect) {
+      if (distinct_membership) {
         const auto* group = std::get_if<plan::GroupAggregateNode>(input.get());
         if (group != nullptr && !group->keys.empty() && group->aggregates.empty() &&
             std::ranges::all_of(node.columns[k], [&](const auto& column) {
@@ -3009,7 +3139,7 @@ struct Builder {
                      (k != 0 || column.type != plan::LogicalType::kDouble);
             })) {
           if (const auto* group_scan = PipelineScan(group->input)) {
-            for (int& column : columns[k]) {
+            for (int& column : picked) {
               column = group->keys[static_cast<std::size_t>(column)].index;
             }
             input = group->input;
@@ -3017,13 +3147,41 @@ struct Builder {
           }
         }
       }
+      pipelines.push_back({.node = std::move(input), .scan = scan, .columns = std::move(picked)});
+    }
+    const auto lookup_keys = cache == nullptr || !distinct_membership
+                                 ? std::vector<DictionaryGroupKey>{}
+                                 : SharedSetLookupKeys(pipelines, cache);
+    if (cache != nullptr && lookup_keys.empty()) {
+      return std::unique_ptr<Operator>{};
+    }
+    Name("SetOperation");
+    if (slot != nullptr && !lookup_keys.empty()) {
+      slot->Max("shared_lookup_tuple_columns", MetricUnit::kCount,
+                Narrow<int64_t>(lookup_keys.front().tuple_group_columns.size()));
+    }
+    std::vector<std::unique_ptr<Operator>> inputs;
+    std::vector<std::vector<int>> columns;
+    inputs.reserve(pipelines.size());
+    columns.reserve(pipelines.size());
+    for (std::size_t k = 0; k < pipelines.size(); ++k) {
+      auto& [input, scan, picked] = pipelines[k];
+      std::span<const DictionaryGroupKey> dictionaries;
+      if (!lookup_keys.empty()) {
+        dictionaries = std::span(lookup_keys).subspan(k, 1);
+        for (const int column :
+             std::span(dictionaries.front().tuple_group_columns).subspan(1) | std::views::reverse) {
+          picked.erase(picked.begin() + column);
+        }
+      }
       ProfileNode* input_profile = Input(k);
-      ARROW_ASSIGN_OR_RAISE(auto op, scan == nullptr
-                                         ? Build(input, std::nullopt, input_profile)
-                                         : Profiled(BuildPartUnion(input, *scan, std::nullopt,
-                                                                   input_profile, columns[k]),
-                                                    input, input_profile));
+      ARROW_ASSIGN_OR_RAISE(
+          auto op, scan == nullptr ? Build(input, std::nullopt, input_profile)
+                                   : Profiled(BuildPartUnion(input, *scan, std::nullopt,
+                                                             input_profile, picked, dictionaries),
+                                              input, input_profile));
       inputs.push_back(std::move(op));
+      columns.push_back(std::move(picked));
     }
     std::vector<plan::LogicalType> types;
     if (!node.columns.empty()) {
@@ -3038,6 +3196,13 @@ struct Builder {
                                         plan::ToString(types[i]), " in input 0 and ",
                                         plan::ToString(node.columns[k][i].type), " in input ", k);
         }
+      }
+    }
+    if (!lookup_keys.empty()) {
+      const auto& tuple = lookup_keys.front().tuple_group_columns;
+      types[static_cast<std::size_t>(tuple.front())] = plan::LogicalType::kInteger;
+      for (const int column : std::span(tuple).subspan(1) | std::views::reverse) {
+        types.erase(types.begin() + column);
       }
     }
     ARROW_ASSIGN_OR_RAISE(

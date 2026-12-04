@@ -16,6 +16,7 @@
 #include <format>
 #include <limits>
 #include <memory>
+#include <new>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -1519,6 +1520,159 @@ TEST_F(SharedBuildsTest, EncodesLookupTuplesOnEitherBuildSide) {
     ASSERT_TRUE(reads_label.ok()) << reads_label.status();
     EXPECT_EQ(MetricSum(read_profile, "tuple_group_key_columns"), 0);
   }
+}
+
+TEST_F(SharedBuildsTest, CountOverExceptSharesEncodedLookupTuples) {
+  const auto labels_schema =
+      arrow::schema({arrow::field("k", arrow::int64()), arrow::field("topic", arrow::binary()),
+                     arrow::field("shade", arrow::binary())});
+  const auto labels = std::make_shared<MemoryTable>(
+      labels_schema, arrow::RecordBatchVector{arrow::RecordBatch::Make(
+                         labels_schema, 5,
+                         {testing::Int64s({1, 2, 3, 4, 5}),
+                          testing::Strings({"red", "red", std::nullopt, std::nullopt, "red"}),
+                          testing::Strings({"warm", "warm", "cool", "cool", std::nullopt})})});
+  const auto facts_schema =
+      arrow::schema({arrow::field("k", arrow::int64()), arrow::field("bucket", arrow::int64())});
+  const auto facts = [&](const std::vector<std::optional<int64_t>>& keys,
+                         const std::vector<std::optional<int64_t>>& buckets) {
+    auto table =
+        std::make_shared<MemoryTable>(facts_schema,
+                                      arrow::RecordBatchVector{arrow::RecordBatch::Make(
+                                          facts_schema, static_cast<int64_t>(keys.size()),
+                                          {testing::Int64s(keys), testing::Int64s(buckets)})},
+                                      true);
+    table->set_claimed_rows(256);
+    return table;
+  };
+  plan::Catalog catalog;
+  ASSERT_TRUE(catalog.Register("labels", labels).ok());
+  ASSERT_TRUE(catalog.Register("first_events", facts({1, 3, 5, 1, 5}, {0, 0, 0, 1, 0})).ok());
+  ASSERT_TRUE(catalog.Register("later_events", facts({2, 4}, {0, 0})).ok());
+  ASSERT_TRUE(catalog.Register("last_events", facts({2}, {1})).ok());
+  const auto parsed = sql::Parse(
+      "SELECT COUNT(*) FROM ("
+      "SELECT d.topic,f.bucket,d.shade FROM first_events f JOIN labels d ON f.k=d.k "
+      "EXCEPT SELECT d.topic,f.bucket,d.shade FROM later_events f JOIN labels d ON f.k=d.k "
+      "EXCEPT SELECT d.topic,f.bucket,d.shade FROM last_events f JOIN labels d ON f.k=d.k"
+      ") remaining");
+  ASSERT_TRUE(parsed.has_value());
+  const auto bound = plan::Bind(*parsed, catalog, plan::BindOptions{});
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  ProfileNode profile;
+  const auto op = BuildPhysicalPlan(*bound, &profile);
+  ASSERT_TRUE(op.ok()) << op.status();
+  EXPECT_EQ(MetricSum(profile, "shared_lookup_tuple_columns"), 2);
+  for (int scans = 1; scans <= 2; ++scans) {
+    const auto result = Drain(**op, ExecContext{});
+    ASSERT_TRUE(result.ok()) << result.status();
+    EXPECT_EQ(testing::SingleInt64(**result), 1);
+    EXPECT_EQ(labels->scans(), scans);
+  }
+  for (const bool missing_table : {false, true}) {
+    const auto invalidate = [&](const auto& self,
+                                const plan::LogicalNodePtr& node) -> plan::LogicalNodePtr {
+      if (const auto* scan = std::get_if<plan::ScanNode>(node.get());
+          scan && scan->table == labels) {
+        auto malformed = *scan;
+        if (missing_table) {
+          malformed.table.reset();
+        } else {
+          malformed.fields.back() = labels_schema->num_fields();
+        }
+        return std::make_shared<const plan::LogicalNode>(std::move(malformed));
+      }
+      auto inputs = plan::InputsOf(*node);
+      for (auto& input : inputs) {
+        input = self(self, input);
+      }
+      return plan::WithInputs(*node, std::move(inputs));
+    };
+    auto malformed = *bound;
+    malformed.root = invalidate(invalidate, malformed.root);
+    EXPECT_TRUE(BuildPhysicalPlan(malformed).status().IsInvalid());
+  }
+}
+
+TEST_F(SharedBuildsTest, EncodedLookupRetriesIfTheBudgetCannotRetainABatch) {
+  const auto schema = arrow::schema({arrow::field("c", arrow::int64())});
+  const auto row = arrow::RecordBatch::Make(schema, 1, {testing::Int64s({42})});
+  const auto source = [&] {
+    return std::make_unique<testing::ScriptedSource>(schema, std::vector<Batch>{{.data = row}});
+  };
+  auto cache = std::make_shared<EncodedLookupCache>();
+  ProfileNode profile;
+  int fallbacks = 0;
+  CountWithEncodedLookup count(std::make_unique<ReplayEncodedLookup>(source(), cache), cache,
+                               [&](ProfileNode*) -> arrow::Result<std::unique_ptr<Operator>> {
+                                 ++fallbacks;
+                                 EXPECT_FALSE(cache->batches.has_value());
+                                 return source();
+                               });
+  count.set_profile(&profile);
+  std::atomic<bool> used{false};
+  MemoryBudget tiny(1);
+  const auto fallback =
+      Drain(count, {.pool = &tiny, .budget = &tiny, .encoded_lookup_used = &used});
+  ASSERT_TRUE(fallback.ok()) << fallback.status();
+  EXPECT_EQ(testing::SingleInt64(**fallback), 42);
+  EXPECT_NE(profile.fallback_plan(), nullptr);
+  EXPECT_EQ(tiny.bytes_allocated(), 0);
+  EXPECT_EQ(fallbacks, 1);
+  EXPECT_FALSE(used.load());
+
+  MemoryBudget enough(1024);
+  const auto reopened =
+      Drain(count, {.pool = &enough, .budget = &enough, .encoded_lookup_used = &used});
+  ASSERT_TRUE(reopened.ok()) << reopened.status();
+  EXPECT_TRUE((*reopened)->Equals(**fallback));
+  EXPECT_EQ(profile.fallback_plan(), nullptr);
+  EXPECT_EQ(enough.bytes_allocated(), 0);
+  EXPECT_EQ(fallbacks, 1);
+  EXPECT_TRUE(used.load());
+}
+
+TEST_F(SharedBuildsTest, EncodedLookupLeavesUnrelatedOutOfMemoryToItsCaller) {
+  const auto schema = arrow::schema({arrow::field("c", arrow::int64())});
+  auto source = std::make_unique<testing::ScriptedSource>(schema, std::vector<Batch>{});
+  const auto failure = arrow::Status::OutOfMemory("fact scan");
+  source->FailAt(0, failure);
+  CountWithEncodedLookup count(std::move(source), std::make_shared<EncodedLookupCache>(),
+                               [](ProfileNode*) -> arrow::Result<std::unique_ptr<Operator>> {
+                                 ADD_FAILURE()
+                                     << "an unrelated allocation must not retry the lookup";
+                                 return arrow::Status::Invalid("unexpected fallback");
+                               });
+  EXPECT_EQ(Drain(count, ExecContext{}).status(), failure);
+}
+
+TEST_F(SharedBuildsTest, EncodedLookupFallbackConvertsAllocationExceptionDuringOpen) {
+  const auto schema = arrow::schema({arrow::field("c", arrow::int64())});
+  CountWithEncodedLookup count(
+      std::make_unique<testing::ScriptedSource>(schema, std::vector<Batch>{}),
+      std::make_shared<EncodedLookupCache>(),
+      [](ProfileNode*) -> arrow::Result<std::unique_ptr<Operator>> { throw std::bad_alloc(); });
+  MemoryBudget budget(1024);
+  EXPECT_TRUE(Drain(count, {.pool = &budget, .budget = &budget}).status().IsOutOfMemory());
+}
+
+TEST_F(SharedBuildsTest, EncodedLookupRejectsEstimatedWideInputOnItsFirstBatch) {
+  const auto schema =
+      arrow::schema({arrow::field("a", arrow::binary()), arrow::field("b", arrow::binary())});
+  const auto row = arrow::RecordBatch::Make(
+      schema, 1,
+      {testing::Strings({std::string(80, 'a')}), testing::Strings({std::string(80, 'b')})});
+  auto source =
+      std::make_unique<testing::ScriptedSource>(schema, std::vector<Batch>{{.data = row}});
+  const auto* observed = source.get();
+  EncodeLookupTuple encoder(std::move(source), {0, 1}, nullptr, 750'000);
+  ExecContext context;
+  ASSERT_TRUE(encoder.Open(context).ok());
+  const auto result = encoder.Next();
+  EXPECT_TRUE(result.status().IsOutOfMemory());
+  EXPECT_TRUE(result.status().message().contains("sampled lookup tuple"));
+  EXPECT_EQ(observed->pulls(), 1);
+  EXPECT_TRUE(encoder.Close().ok());
 }
 
 TEST_F(SharedBuildsTest, EncodesTwoLookupTuplesBelowALeftBuild) {
