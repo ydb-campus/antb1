@@ -810,6 +810,7 @@ OperatorResult BuildPartUnion(const plan::LogicalNodePtr& node, const plan::Scan
 struct FusedSemiAnti {
   plan::JoinNode join;
   std::pair<int, int> probe_dates;
+  std::string rejection;
 };
 
 // The two existential tests must disagree only in which probe rows they consider. A single
@@ -909,7 +910,9 @@ std::optional<FusedSemiAnti> FuseSemiAnti(const plan::JoinNode& anti) {
   fused.kind = JoinKind::kSemi;
   fused.left = semi->left;
   fused.right = restricted_probe->input;
-  return FusedSemiAnti{.join = std::move(fused), .probe_dates = {later->index, earlier->index}};
+  return FusedSemiAnti{.join = std::move(fused),
+                       .probe_dates = {later->index, earlier->index},
+                       .rejection = plan::ExplainNode(*anti.right)};
 }
 
 // A join that emits its build rows (EmitsBuildRows; ADR 0026's C2b) as the sink of its own probe
@@ -918,10 +921,15 @@ std::optional<FusedSemiAnti> FuseSemiAnti(const plan::JoinNode& anti) {
 // operator that prepares them must prepare it before this one opens, which WithBuilds arranges.
 OperatorResult BuildRightJoin(const plan::JoinNode& join, const plan::LogicalNodePtr& node,
                               const plan::ScanNode& scan, ProfileNode* slot,
-                              std::optional<std::pair<int, int>> reject_fields = {}) {
+                              std::optional<std::pair<int, int>> reject_fields = {},
+                              std::string_view rejection = {}) {
   if (slot != nullptr) {
     slot->set_name(reject_fields ? "FusedSemiAntiJoin" : "RightJoin");
-    slot->set_detail(plan::ExplainNode(plan::LogicalNode(join)));
+    auto detail = plan::ExplainNode(plan::LogicalNode(join));
+    if (reject_fields) {
+      detail.append("; reject on match with ").append(rejection);
+    }
+    slot->set_detail(std::move(detail));
   }
   ARROW_ASSIGN_OR_RAISE(Parts parts, PartsOf(node, scan, slot));
   const std::shared_ptr<JoinBuild> build =
@@ -1361,7 +1369,8 @@ std::string ScanFieldName(const plan::ScanNode& scan, int column) {
 // 0029's D1). When an earlier build has claimed part pruning only, a dense direct build above
 // it can supply a row filter if its key span is narrow relative to the part being scanned.
 bool CanFilterRows(const plan::ScanNode& scan, const ProbeKey& key,
-                   std::optional<int64_t> narrow_part = std::nullopt) {
+                   std::optional<int64_t> narrow_part = std::nullopt,
+                   bool sample_sparse_direct = false) {
   if (!scan.table->supports_scan_filter(ReadFields(scan, nullptr))) {
     return false;
   }
@@ -1431,8 +1440,8 @@ bool CanFilterRows(const plan::ScanNode& scan, const ProbeKey& key,
       // The exact bitmap uses a bounded offset lookup. Require payload columns to save copying
       // and use only cases where early rejection cannot hide checks in the probe pipeline.
       const auto& filter = key.build->key_filter();
-      if (filter == nullptr || !filter->has_exact_bitmap() || scan.fields.size() <= 1 ||
-          key.crosses_probe_error_check) {
+      if (!sample_sparse_direct || filter == nullptr || !filter->has_exact_bitmap() ||
+          scan.fields.size() <= 1 || key.crosses_probe_error_check) {
         return false;
       }
       const int field = scan.fields[Narrow<std::size_t>(key.column)];
@@ -1552,7 +1561,11 @@ arrow::Result<std::optional<TableScanOperator::KeyScan>> KeyScanOf(
     const bool additional_choice =
         !row_filter && !narrow_filter &&
         (key->remapped_key || (!range_filter && !key->crosses_probe_error_check));
-    const bool filter_rows = (choose_rows || additional_choice) && CanFilterRows(scan, *key);
+    // A sampled filter can decline when the reader opens. Offer this path only when there
+    // are no other row filters it could displace during planning.
+    const bool sample_sparse_direct = joins == 1;
+    const bool filter_rows = (choose_rows || additional_choice) &&
+                             CanFilterRows(scan, *key, std::nullopt, sample_sparse_direct);
     // Keep the original key choice, including its row filter. Additional pruning must preserve
     // intervening predicate, residual and scalar cardinality checks.
     const bool original_pruning_key = choose_rows && (i == 0 || filter_rows);
@@ -1563,7 +1576,12 @@ arrow::Result<std::optional<TableScanOperator::KeyScan>> KeyScanOf(
           .filter = nullptr, .column = key->column, .part_has_no_key = true};
     }
     if (filter_rows) {
-      row_filter = TableScanOperator::KeyScan{.filter = filter, .column = key->column};
+      row_filter = TableScanOperator::KeyScan{
+          .filter = filter,
+          .column = key->column,
+          .sample_exact = sample_sparse_direct && !key->shared_group_prefilter &&
+                          filter->has_exact_bitmap() &&
+                          key->build->table()->layout() == JoinTable::Layout::kDirect};
     } else if (!choose_rows && !row_filter && !narrow_filter && CanFilterRows(scan, *key, part)) {
       narrow_filter = TableScanOperator::KeyScan{.filter = filter, .column = key->column};
     }
@@ -2061,7 +2079,7 @@ struct Builder {
     // because the plan-time build of this pipeline runs before the join's build exists and so
     // carries no filter -- and only that first build may write a name or a detail.
     if (key_scan.has_value() && slot != nullptr) {
-      if (key_scan->filter != nullptr) {
+      if (key_scan->filter != nullptr && !key_scan->sample_exact) {
         slot->Max("key_filter", MetricUnit::kCount, 1);
       }
       if (key_scan->part_has_no_key) {
@@ -2118,7 +2136,7 @@ struct Builder {
         if (key_scan.has_value() && input_slot != nullptr) {
           // The same two metrics as the branch above, now that the same two things can happen here:
           // a filter that runs unreported is one no test can assert and no profile can explain.
-          if (key_scan->filter != nullptr) {
+          if (key_scan->filter != nullptr && !key_scan->sample_exact) {
             input_slot->Max("key_filter", MetricUnit::kCount, 1);
           }
           if (key_scan->part_has_no_key) {
@@ -2781,7 +2799,9 @@ OperatorResult Build(const plan::LogicalNodePtr& node, std::optional<int64_t> pa
       const auto merged = std::make_shared<const plan::LogicalNode>(std::move(fused->join));
       const auto& join = std::get<plan::JoinNode>(*merged);
       const auto& scan = std::get<plan::ScanNode>(*join.right);
-      return Profiled(BuildRightJoin(join, merged, scan, slot, fused->probe_dates), merged, slot);
+      return Profiled(
+          BuildRightJoin(join, merged, scan, slot, fused->probe_dates, fused->rejection), merged,
+          slot);
     }
     // It emits the build's rows, so it has to see every part's marks before it emits one: it is
     // the sink of its own probe pipeline.

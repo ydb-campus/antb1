@@ -232,12 +232,23 @@ lesson of [ADR 0027](0027-string-views.md)'s S1, which was planned as a win whos
     - **The probe hashes with `exec::KeyHashes`, the function the build hashed with.** That is the whole of the
       correctness argument for the hash, and a hash of its own would have been the one mistake that loses answers
       silently rather than loudly.
-  - **Three gates decide when a filter is used, and each came out of a regression rather than from taste.**
+  - **These gates decide when a row filter is used.**
     - The join must not emit an unmatched probe row: INNER and SEMI always, ANTI and LEFT only when they build on
       their left (`EmitsBuildRows`). An ANTI building on its right emits precisely the rows a filter would drop.
     - The build must hold at most a sixteenth of the probe's rows. Without this, a query whose build held every key
       of its probe's domain ran **1.138x**: the filter rejected nothing and the probe paid the hash for it.
-    - **The build must not use the direct layout** (added 2026-10-24). A direct probe is two loads of `offsets_`
+    - **An innermost direct build may offer an exact bitmap to a single-join scan** (added 2026-12-04).
+      Build the bitmap only after the direct join table and its columns are ready, and decline under
+      memory pressure. The scan must read payload columns, use an INT32 or INT64 key, and cross no
+      fallible probe predicate. A key-only sample of up to 128 rows from each part must reject more
+      than half its rows before the part uses the filtered decoder. The single-join rule prevents a
+      sampled filter that declines at runtime from displacing another join's row filter.
+      In a local TPC-derived Q21 prototype at SF100 and 16 threads, the exact bitmap reduced execution
+      from 5.92 s to 5.55 s. On a synthetic probe where every key matched, enabling the filtered
+      decoder without sampling raised wall time from 0.820 s to 0.865 s. These are local experiments,
+      not published TPC Benchmark results.
+    - **The Bloom filter is declined for an innermost direct build** (added 2026-10-24). A direct probe is two
+      loads of `offsets_`
       and no hash at all, about half a nanosecond a row, where the filter costs about five -- so it cannot pay
       there **whatever it would reject**, and it is the one shape where it loses badly. The share bullet above
       does not cover it: that bounds the build's *rows* against the probe table's and says nothing about key

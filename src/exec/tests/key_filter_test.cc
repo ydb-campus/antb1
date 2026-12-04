@@ -213,6 +213,8 @@ TEST(KeyFilterTest, ExactBitmapKeepsSignedKeysAndRejectsGaps) {
   ASSERT_TRUE(filter.ok()) << filter.status();
   ASSERT_NE(*filter, nullptr);
   (*filter)->PublishKeys({-64, -64, 0, 65}, -64, 65);
+  EXPECT_FALSE((*filter)->has_exact_bitmap());
+  (*filter)->TryBuildExactBitmap();
   ASSERT_TRUE((*filter)->has_exact_bitmap());
   for (int64_t key = -65; key <= 130; ++key) {
     EXPECT_EQ((*filter)->ContainsExact(key), (key == -64 || key == 0 || key == 65)) << key;
@@ -225,6 +227,7 @@ TEST(KeyFilterTest, BitmapBudgetRefusalKeepsExactPartPruning) {
   ASSERT_TRUE(filter.ok()) << filter.status();
   ASSERT_NE(*filter, nullptr);
   (*filter)->PublishKeys({-4096, -1, 0, 4096}, -4096, 4096);
+  (*filter)->TryBuildExactBitmap();
   EXPECT_FALSE((*filter)->has_exact_bitmap());
   EXPECT_TRUE((*filter)->has_exact_keys());
   EXPECT_FALSE((*filter)->MayHoldAKeyIn(1, 4095));

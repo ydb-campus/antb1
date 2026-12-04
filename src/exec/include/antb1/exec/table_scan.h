@@ -66,6 +66,7 @@ class TableScanOperator final : public Operator {
     int column = 0;  // a position in `fields`, of the probe's one key column
     bool part_has_no_key = false;
     bool use_dense_range = false;
+    bool sample_exact = false;  // only use the row filter if enough sampled keys miss
   };
 
   // `filter_only` (empty: none) marks, per field, a field read only so that a pushed predicate can

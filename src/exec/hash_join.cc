@@ -424,10 +424,11 @@ arrow::Status JoinBuild::BuildTable(ExecContext& ctx) {
     ARROW_RETURN_NOT_OK(builder->Merged());
   }
   ARROW_RETURN_NOT_OK(status);
+  std::shared_ptr<KeyFilter> key_filter;
   {
     const ProfileTimer finish(profile_, "finish");
     // Before Finish: it frees the parts the per-row hashes live in (ADR 0029's D1).
-    ARROW_ASSIGN_OR_RAISE(key_filter_, builder->MakeKeyFilter());
+    ARROW_ASSIGN_OR_RAISE(key_filter, builder->MakeKeyFilter());
     ARROW_ASSIGN_OR_RAISE(table_, builder->Finish(ctx.composite_filter_used));
     if (route_periods_) {
       auto routes = MakePeriodRoutes(*table_, ctx.pool);
@@ -441,10 +442,10 @@ arrow::Status JoinBuild::BuildTable(ExecContext& ctx) {
       // Above the publication limit independent copies of the same build also have at most its
       // range. Below it, a reservation refusal here could lose exact keys a reader would retain.
       const bool same_range = ctx.join_filter == CombinedJoinFilter::kUnchangedBuild &&
-                              key_filter_ != nullptr &&
-                              key_filter_->keys() > KeyFilter::kMaxPublishedKeys;
+                              key_filter != nullptr &&
+                              key_filter->keys() > KeyFilter::kMaxPublishedKeys;
       needs_pruning_retry_ =
-          !same_range && (key_filter_ == nullptr || !key_filter_->has_exact_keys());
+          !same_range && (key_filter == nullptr || !key_filter->has_exact_keys());
     }
     if (verify_dimension_business_field_) {
       const ProfileTimer check(profile_, "dimension_check");
@@ -467,6 +468,10 @@ arrow::Status JoinBuild::BuildTable(ExecContext& ctx) {
     }
   }
   ReleaseBuilds(builds_);  // the input's parts are done: the tables they probed are not needed
+  if (key_filter != nullptr && table_->layout() == JoinTable::Layout::kDirect) {
+    key_filter->TryBuildExactBitmap();
+  }
+  key_filter_ = std::move(key_filter);
   if (profile_ != nullptr) {
     for (const std::shared_ptr<arrow::RecordBatch>& chunk : table_->chunks()) {
       profile_->AddRows(chunk->num_rows());
@@ -763,12 +768,13 @@ arrow::Status PartRightJoinOperator::Open(ExecContext& ctx) {
 
 arrow::Status PartRightJoinOperator::StartGather() {
   // Keep tiny inputs, tight budgets, and joins with an unmatched tail on the original path.
-  if (build_->kind() != plan::JoinKind::kSemi || build_->rejected() != nullptr ||
-      context_.executor == nullptr || build_->table()->num_rows() <= context_.batch_size ||
+  if (build_->kind() != plan::JoinKind::kSemi || context_.executor == nullptr ||
+      build_->table()->num_rows() <= context_.batch_size ||
       (context_.budget != nullptr && context_.budget->under_pressure())) {
     return arrow::Status::OK();
   }
-  auto index = build_->marks()->MarkedBatchStarts(context_.batch_size, context_.pool);
+  auto index =
+      build_->marks()->MarkedBatchStarts(context_.batch_size, context_.pool, build_->rejected());
   if (!index.ok() && index.status().IsOutOfMemory()) {
     return arrow::Status::OK();
   }

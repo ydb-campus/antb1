@@ -151,6 +151,9 @@ class KeyFilter {
   // Whether any part can be ruled out at all: whether PublishKeys was called with anything.
   [[nodiscard]] bool prunes_parts() const { return key_range_.has_value(); }
   [[nodiscard]] bool has_exact_keys() const { return !key_values_.empty(); }
+  // Called before publishing a completed direct join build to its probes.
+  void TryBuildExactBitmap();
+
   // A bounded integer span with every key published and enough room for an exact row filter.
   [[nodiscard]] bool has_exact_bitmap() const { return !exact_bits_.empty(); }
   [[nodiscard]] bool ContainsExact(int64_t key) const {

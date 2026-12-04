@@ -749,13 +749,19 @@ bool JoinMarks::marked(std::uint32_t row) const {
 }
 
 arrow::Result<std::shared_ptr<arrow::Int64Array>> JoinMarks::MarkedBatchStarts(
-    int64_t batch_size, arrow::MemoryPool* pool) const {
+    int64_t batch_size, arrow::MemoryPool* pool, const JoinMarks* rejected) const {
   ANTB1_CHECK(batch_size > 0);
+  if (rejected != nullptr) {
+    ANTB1_CHECK(rejected->rows_ == rows_);
+  }
   arrow::Int64Builder starts(pool);
   int64_t skip = 0;  // marked rows before the next batch starts
   int64_t base = 0;
-  for (const auto& word : words_) {
-    std::uint64_t bits = word.load(kOrder);
+  for (std::size_t word = 0; word < words_.size(); ++word) {
+    std::uint64_t bits = words_[word].load(kOrder);
+    if (rejected != nullptr) {
+      bits &= ~rejected->words_[word].load(kOrder);
+    }
     int remaining = std::popcount(bits);
     while (remaining > skip) {
       for (int64_t i = 0; i < skip; ++i) {
@@ -1597,7 +1603,7 @@ bool CanPublishKeyFilter(const std::shared_ptr<const JoinBuildSpec>& spec) {
           spec->keys().front().type == plan::LogicalType::kDate);
 }
 
-arrow::Result<std::shared_ptr<const KeyFilter>> JoinTableBuilder::MakeKeyFilter() const {
+arrow::Result<std::shared_ptr<KeyFilter>> JoinTableBuilder::MakeKeyFilter() const {
   if (!CanPublishKeyFilter(spec_)) {
     return nullptr;
   }
