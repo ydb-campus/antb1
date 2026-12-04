@@ -3909,6 +3909,65 @@ TEST(OptimizerTest, RemainderBoundsProveCheckedArithmeticOnlyWhenItFits) {
                      "SELECT (SELECT COUNT(*) FROM u WHERE u.i32 = t.i32 % 5 + 1) FROM t", true);
 }
 
+TEST(OptimizerTest, UnmatchedOperandProofChecksBothSidesOfFloatingArithmetic) {
+  const auto floating =
+      Ref(BoundColumn{.id = ColumnId{7}, .name = "d", .type = LogicalType::kDouble});
+  const auto operation = [](ArithOp op, ExprPtr left, ExprPtr right) {
+    return Expr{.node = ArithExpr{.op = op, .left = std::move(left), .right = std::move(right)},
+                .type = LogicalType::kDouble};
+  };
+  const auto unsigned_small = operation(ArithOp::kDivide, floating, Ref(FieldOf(1, 3)));
+  const auto integer = operation(ArithOp::kMultiply, Ref(FieldOf(1, 1)), floating);
+  const auto wide_left = operation(ArithOp::kAdd, Ref(FieldOf(1, 2)), floating);
+  const auto wide_right = operation(ArithOp::kSubtract, floating, Ref(FieldOf(1, 2)));
+  const std::array<const Expr*, 3> left_failure{&unsigned_small, &integer, &wide_left};
+  const std::array<const Expr*, 3> right_failure{&integer, &unsigned_small, &wide_right};
+  const std::array<const Expr*, 2> all_safe{&unsigned_small, &integer};
+  EXPECT_EQ(FirstUnsafeUnmatchedOperand(all_safe, nullptr), std::nullopt);
+  EXPECT_EQ(FirstUnsafeUnmatchedOperand(left_failure, nullptr), 2U);
+  EXPECT_EQ(FirstUnsafeUnmatchedOperand(right_failure, nullptr), 2U);
+}
+
+TEST(OptimizerTest, UnmatchedDecimalOperandsRequireExactRangesOnBothSides) {
+  const auto decimal = LogicalType::Decimal(18, 2);
+  const auto total = LogicalType::Decimal(19, 2);
+  const BoundColumn left{.id = ColumnId{1}, .type = decimal};
+  const BoundColumn right{.id = ColumnId{2}, .type = decimal};
+  const auto sum = [&](const ExprPtr& lhs, const ExprPtr& rhs) {
+    return Expr{.node = ArithExpr{.op = ArithOp::kAdd, .left = lhs, .right = rhs}, .type = total};
+  };
+  const auto sum_columns = sum(Ref(left), Ref(right));
+  const BoundColumn finer_scale{.id = right.id, .type = LogicalType::Decimal(18, 3)};
+  const auto lossy_rescale = sum(Ref(left), Ref(finer_scale));
+  const std::array<const Expr*, 1> operands{&sum_columns};
+  const std::array<const Expr*, 2> checked_scale{&sum_columns, &lossy_rescale};
+  const auto schema = arrow::schema({arrow::field("lhs", arrow::decimal128(18, 2)),
+                                     arrow::field("rhs", arrow::decimal128(18, 2))});
+  auto table = std::make_shared<testing::FakeTable>(schema, 2);
+  table->WithStats(0, 0, {.min = -1, .max = 1, .rows = 2});
+  const auto left_only = Node(ScanNode{.table = table, .fields = {0}, .ids = {left.id}});
+  EXPECT_EQ(FirstUnsafeUnmatchedOperand(operands, left_only), 0U);
+  const auto input = Node(ScanNode{.table = table, .fields = {0, 1}, .ids = {left.id, right.id}});
+  EXPECT_EQ(FirstUnsafeUnmatchedOperand(operands, input), 0U);
+  table->WithStats(0, 1, {.null_count = 2, .rows = 2});
+  EXPECT_EQ(FirstUnsafeUnmatchedOperand(operands, input), std::nullopt);
+  EXPECT_EQ(FirstUnsafeUnmatchedOperand(checked_scale, input), 1U);
+}
+
+TEST(OptimizerTest, UnboundProjectionProofChecksTheCastAndItsSourceType) {
+  const auto integer = Ref(FieldOf(1, 2));
+  const auto floating =
+      Ref(BoundColumn{.id = ColumnId{7}, .name = "d", .type = LogicalType::kDouble});
+  const auto small = LogicalType::kSmallInt;
+  const Expr remainder{.node = ArithExpr{.op = ArithOp::kModulo, .left = integer, .right = integer},
+                       .type = LogicalType::kBigInt};
+  const Expr float_to_small{.node = CastExpr{.operand = floating}, .type = small};
+  const Expr int_to_text{.node = CastExpr{.operand = integer}, .type = LogicalType::kVarchar};
+  EXPECT_FALSE(CanEvaluateUnboundProjection(remainder, nullptr));
+  EXPECT_FALSE(CanEvaluateUnboundProjection(float_to_small, nullptr));
+  EXPECT_FALSE(CanEvaluateUnboundProjection(int_to_text, nullptr));
+}
+
 TEST(OptimizerTest, BoundedRemainderCastRequiresASafeIntegerRemainder) {
   const auto col = FieldOf(1, 2);
   const auto input =

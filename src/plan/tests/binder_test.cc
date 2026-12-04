@@ -1597,6 +1597,20 @@ TEST(BinderTest, GroupedHavingMembershipProbeDoesNotUseTheSourceRangeForACompute
   EXPECT_TRUE(bound.status().message().contains("potentially failing probe"));
 }
 
+TEST(BinderTest, GroupedSelectMembershipProbeStillRejectsOverflow) {
+  constexpr std::string_view kSql =
+      "SELECT b.i16, CASE WHEN b.i16 + 1 IN (SELECT u.i16 FROM u WHERE u.i16 <= b.i16) "
+      "THEN 1 ELSE 0 END FROM bounded b GROUP BY b.i16";
+  Catalog catalog = MakeCatalog();
+  auto table = std::make_shared<FakeTable>(testing::AllTypesSchema(), 2);
+  table->WithStats(0, 0, {.min = 0, .max = std::numeric_limits<int16_t>::max(), .rows = 2});
+  ASSERT_TRUE(catalog.Register("bounded", std::move(table)).ok());
+  const auto bound = BindSql(kSql, catalog);
+  ASSERT_FALSE(bound.ok());
+  EXPECT_EQ(SpanText(kSql, bound.status()), "IN");
+  EXPECT_TRUE(bound.status().message().contains("potentially failing probe"));
+}
+
 TEST(BinderTest, GroupedHavingMembershipProbesShareBoundsAndKeepTheFirstFailureSpan) {
   constexpr std::string_view kSql =
       "SELECT b.i16 FROM bounded b GROUP BY b.i16 "
