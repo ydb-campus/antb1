@@ -47,6 +47,11 @@ std::optional<RelationOverflow> RelationsExceedLimit(const sql::SelectStatement&
 // kMaxRelations + 1, so a result of kMaxRelations + 1 means "at least that many".
 std::size_t CountRelations(const sql::SelectStatement& block);
 
+struct ReachableBlock {
+  const sql::SelectStatement* query;
+  bool subquery_expression = false;
+};
+
 // Every block `block` reaches, outermost first (but for a compound, which follows its blocks):
 // itself, each derived table's query, the query of
 // each subquery expression, and the body of each CTE that a reached block references -- once per
@@ -55,7 +60,7 @@ std::size_t CountRelations(const sql::SelectStatement& block);
 // and a compound's branches come before the compound (ADR 0036), whose own clauses follow them, so
 // a check over the result reports at the first unsupported construct in query order. Pure name
 // matching, like the count, so a check over the result runs before anything resolves.
-std::vector<const sql::SelectStatement*> ReachableBlocks(const sql::SelectStatement& block);
+std::vector<ReachableBlock> ReachableBlocks(const sql::SelectStatement& block);
 
 // Whether `expr` holds a subquery expression, its IN operand included; not inside a nested query's
 // block, which is a block of its own.

@@ -333,7 +333,7 @@ TEST(UnnestingTest, EachModeRefusesTheNodesItHasNoRuleFor) {
   for (const auto& [name, make] : nodes) {
     SCOPED_TRACE(name);
     // SQ8b answers LIMIT and grouped EXISTS. SQ10 answers this join because the clone
-    // carries the same binding keys. Scalar values keep their narrower rules.
+    // carries the same binding keys. SQ14 also answers a scalar LIMIT.
     const std::string exists = RefusalOf(kExists, over(make));
     const std::string not_exists = RefusalOf(kNotExists, over(make));
     if (name == "a Sort" || name == "a Limit" || name == "a GroupAggregate" || name == "a Join" ||
@@ -345,7 +345,7 @@ TEST(UnnestingTest, EachModeRefusesTheNodesItHasNoRuleFor) {
       EXPECT_EQ(not_exists, std::format("a correlated NOT EXISTS {} is not supported", kLift));
     }
     const auto scalar = RefusalOf(kScalar, over(make));
-    if (name == "a second DependentJoin") {
+    if (name == "a second DependentJoin" || name == "a Limit") {
       EXPECT_EQ(scalar, "");
     } else {
       EXPECT_EQ(scalar, std::format("a correlated scalar subquery {} is not supported", kValue));
@@ -1267,6 +1267,25 @@ TEST(UnnestingTest, UnionExistenceBoundsTheIndependentArmAfterHaving) {
   EXPECT_TRUE(plan.text.contains("UnionAll")) << plan.text;
 }
 
+TEST(UnnestingTest, DomainSliceRefusesBooleanSortKeys) {
+  const auto replace_order = [](const LogicalNodePtr& root) {
+    return WithRight(root, [](const LogicalNodePtr& right) {
+      auto limit = std::get<LimitNode>(*right);
+      auto project = std::get<ProjectNode>(*limit.input);
+      auto sort = std::get<SortNode>(*project.input);
+      sort.keys.front().column.type = LogicalType::kBoolean;
+      project.input = std::make_shared<const LogicalNode>(std::move(sort));
+      limit.input = std::make_shared<const LogicalNode>(std::move(project));
+      return std::make_shared<const LogicalNode>(std::move(limit));
+    });
+  };
+  const auto refusal = RefusalOf(
+      "SELECT (SELECT COUNT(*) FROM u WHERE u.i64 <= t.i64 GROUP BY u.i16 "
+      "ORDER BY u.i16 LIMIT 1) FROM t",
+      replace_order);
+  EXPECT_TRUE(refusal.contains("with a BOOLEAN per-binding ordering key")) << refusal;
+}
+
 TEST(UnnestingTest, CorrelatedUnionRefusesUnsupportedBindingInputs) {
   const auto unchanged = [](const LogicalNodePtr& root) { return root; };
   constexpr std::string_view kPrefix = "SELECT t.i16 FROM t WHERE EXISTS ";
@@ -1275,10 +1294,7 @@ TEST(UnnestingTest, CorrelatedUnionRefusesUnsupportedBindingInputs) {
                   "unsupported binding type"},
         std::pair{"(SELECT u.i16 FROM u WHERE u.i16 = t.i16 "
                   "UNION SELECT CAST(u.i64 AS SMALLINT) FROM u)",
-                  "potentially failing or order-sensitive set-operation input"},
-        std::pair{"(SELECT i16 FROM ok "
-                  "UNION (SELECT u.i16 FROM u WHERE u.i16 = t.i16 LIMIT 1))",
-                  "unsupported correlated set-operation arm"}}) {
+                  "potentially failing or order-sensitive set-operation input"}}) {
     const auto refusal = RefusalOf(std::format("{}{}", kPrefix, subquery), unchanged);
     EXPECT_TRUE(refusal.contains(message)) << subquery << ": " << refusal;
   }

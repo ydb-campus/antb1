@@ -43,7 +43,8 @@ std::vector<std::string> ReachedTables(const std::string& sql) {
     return {};
   }
   std::vector<std::string> names;
-  for (const sql::SelectStatement* block : ReachableBlocks(*stmt)) {
+  for (const auto& reached : ReachableBlocks(*stmt)) {
+    const auto* block = reached.query;
     if (!block->set_operation.empty()) {
       names.emplace_back("<compound>");  // its blocks hold its FROM items (ADR 0036)
       continue;

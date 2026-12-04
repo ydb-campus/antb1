@@ -90,11 +90,9 @@ SELECT date_trunc('month', tr_day) AS m, MIN(tr_fare) FROM trips GROUP BY 1 ORDE
   an inner `ON` (ADR 0041's SQ5a), and in the select items, `ORDER BY`, `GROUP BY` keys and aggregate arguments that
   read a column, in any block (SQ5b). Supported inner plans include ungrouped aggregates and grouped or plain
   subqueries with supported correlation. A scalar returns NULL for no row and rejects more than one row.
-  A correlated scalar can use a positive limit with zero offset when every grouping key is a bare
-  enclosing column. In a grouped value slot, a static aggregate without a sort also qualifies.
-  SQ14 also supports ordered row selection within a binding in a correlated scalar projection.
-  Above grouping it can read the enclosing
-  block's grouped FROM columns in `HAVING`, a select item or `ORDER BY` (SQ13). A rolled-up key supplies NULL.
+  SQ14 applies literal `LIMIT` and `OFFSET` within each binding, after grouping, DISTINCT, or set operations.
+  Above grouping, a correlated scalar can read the enclosing block's grouped FROM columns in `HAVING`, a select item
+  or `ORDER BY` (SQ13). A rolled-up key supplies NULL.
   A correlated reference to an ungrouped column is a bind error. A subquery can also read a supported
   aggregate of its immediate enclosing block (SQ13). Above a global aggregation the subquery can only
   correlate through those aggregate results. A scalar aggregate with no equality key can compare an
@@ -383,9 +381,11 @@ parentheses); `BY NAME` after `INTERSECT` or `EXCEPT`; a parenthesized query wit
 list; and an `ORDER BY`, `LIMIT` or `OFFSET` after a parenthesized query that has the same clause. The binder answers a
 compound of `UNION`, `INTERSECT` and `EXCEPT`, `ALL` or not, in any nesting and with parenthesized branches, as the
 whole statement, a derived table's query and a CTE's query ([Binding](#binding)). A compound's own `ORDER BY`, `LIMIT`
-and `OFFSET` -- the outermost compound's, or a parenthesized one's -- are unsupported (exit code 4) at the first of
-them, after any construct in its branches that is unsupported anyway, until ADR 0036's X5; a parenthesized block's own
-are answered. A compound as the query of a scalar or `EXISTS` subquery is answered where no arm reads an enclosing
+and `OFFSET` are normally unsupported (exit code 4) at the first of them, after any unsupported construct in its
+branches. SQ14 allows a correlated compound subquery to have a literal `LIMIT` or `OFFSET` and an accompanying
+`ORDER BY` that names an output column by name or position. The slice applies to the result of the entire compound
+for that binding. A parenthesized SELECT branch can also have its own slice.
+A compound as the query of a scalar or `EXISTS` subquery is answered where no arm reads an enclosing
 block (X6, [ADR 0041](adr/0041-subqueries-and-decorrelation.md)'s SQ4a). An uncorrelated membership subquery can
 also read a compound (SQ7b). Correlated `UNION`, `EXCEPT`, and `INTERSECT` work in scalar, existence, and
 membership subqueries (SQ15), in both ALL and DISTINCT forms and in mixed expressions. Every arm evaluates for the
@@ -732,20 +732,24 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
   distinct binding when every outer row will be consumed. When a LIMIT or filter can skip a binding,
   the join checks it on demand. See divergence D39 for which bindings reach the cardinality check
   and selected expression.
-  An ordered correlated scalar projection supports a positive `LIMIT`, a positive `OFFSET`, or both (SQ14).
-  The planner numbers the inner rows for each binding in the requested order, including its NULL placement,
-  before selecting the requested range and checking scalar cardinality. The inner block's expressions must
-  be safe to evaluate before restricting rows to the binding, and each correlated column needs a supported
-  binding representative. Equal sort keys can be visited in any order. Add a tie-breaker to choose a particular
-  row.
+  Correlated scalar, existence, and membership subqueries support literal `LIMIT` and `OFFSET` per binding
+  (SQ14). The slice sees the rows after the subquery's grouping, HAVING, DISTINCT, or set operation. The
+  planner numbers the rows in each binding, respects the requested NULL placement, and checks scalar
+  cardinality on the selected rows. A scalar with no selected row returns NULL. Without `ORDER BY`, or
+  where the order has ties, any eligible row may occupy a given position. Add a tie-breaker to choose a
+  particular row.
+  A bounded subquery's `ORDER BY` can read an enclosing binding even when no inner column supplies the
+  same value. If the rewrite needs to build the binding domain, it requires an exact, replayable outer
+  input and deterministic inner expressions that are safe to evaluate before restricting rows. The
+  existing unsupported key types and order-sensitive aggregate restrictions still apply. The planner
+  can use a count for `EXISTS` with an offset, since only the number of rows matters.
   Correlated scalar, existence and membership subqueries over grouping sets that mix `()` with
   other sets keep each written empty set for every binding, including bindings whose input is empty
   (SQ16). The empty set rolls up all written keys, so `GROUPING()` sets every argument bit.
   Aggregates in that set see the rows of the binding. Each nonempty set needs a real input row.
   HAVING, DISTINCT and set operations see the resulting rows before the scalar cardinality check or
   membership test.
-  The binding domain requires a safely replayable input. Per-binding limits over grouping sets or
-  membership sets require further SQ14 rules.
+  The binding domain requires a safely replayable input.
   Correlated `IN` and `NOT IN` as conjuncts of `WHERE` or an inner `ON` use semi and anti joins
   (SQ8c and SQ11). `IN` keeps an outer row when a correlated set item compares equal. `NOT IN` rejects an outer row when
   a surviving inner row matches its probe or either membership value is NULL. For equality-only correlations,
@@ -822,22 +826,20 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
   The safety check is conservative even for a single build, since regrouping can also change aggregate
   evaluation order. A static aggregate compares its single item after applying the empty input defaults.
   If `HAVING` rejects that row, the mark sees an empty set.
-  A per-binding `LIMIT` or `OFFSET` that selects set values remains SQ14.
-  `LIMIT 0` gives an empty set for both a membership conjunct and a membership mark.
+  Per-binding `LIMIT` and `OFFSET` select the rows before applying membership semantics. A nullable
+  membership mark uses a single evaluation of the slice so a true match, an unknown comparison, and
+  an empty set all refer to the same selected rows. `LIMIT 0` gives an empty set for both a membership
+  conjunct and a membership mark.
   A proven empty probe skips a safe grouped build. An explicit probe `LIMIT 0` can also skip a grouped
   set with potentially failing expressions after its clauses have bound.
   A plain correlated `EXISTS` or `NOT EXISTS` with no usable equality uses a nested-loop semi, anti, or
   two-valued mark join (SQ11). Each build row is a candidate and only a TRUE correlation predicate makes it a
   match. An empty build makes `EXISTS` false and `NOT EXISTS` true. Candidate pairs are processed in bounded
   batches under the existing memory budget. Keyed plans are preferred when an equality supplies a key.
-  Unsupported correlated shapes exit 4. In a scalar, a row-changing slice requires a usable `ORDER BY`, a
-  positive limit if one is written, safe inner expressions, and window keys of supported types. `LIMIT 0`,
-  slices over an aggregate, `GROUP BY`, grouping sets, `DISTINCT` or set operations, and BOOLEAN partition or
-  order keys are outside this slice. An `EXISTS` whose grouping or offset needs an outer column without an inner
-  equivalent also exits 4, as does a scalar whose outer column has neither an inner equivalent nor a supported
-  scalar binding domain.
-  An `IN` or `NOT IN` conjunct in a correlated scalar subquery's `HAVING` and a compound with an arm that reads
-  an enclosing block also exit 4.
+  Unsupported correlated shapes exit 4. Per-binding slices require supported window and binding key types,
+  including a non-BOOLEAN sort key where the planner must rank rows. A rewrite that builds the binding
+  domain also requires safe inner expressions and an exact, replayable outer binding source.
+  An `IN` or `NOT IN` conjunct in a correlated scalar subquery's `HAVING` also exits 4.
   In a grouped block's `HAVING`, scalar, `EXISTS` and membership subqueries can correlate through grouped FROM
   columns or through aggregates of the enclosing block. Above a global aggregate only the latter is supported.
   A correlated grouped scalar can itself contain a scalar subquery over its completed groups, including

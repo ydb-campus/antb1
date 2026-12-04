@@ -360,20 +360,23 @@ namespace {
 // The same frames as the count, walked for the blocks rather than for their size.
 class Reach {
  public:
-  void Walk(const sql::SelectStatement& block, const CteFrame* outer) {
+  void Walk(const sql::SelectStatement& block, const CteFrame* outer,
+            bool subquery_expression = false) {
     static_assert(sql::kSelectStatementFields == 21, "revisit this walk");
     const CteFrame& frame = MakeFrame(block, outer);
     if (!block.set_operation.empty()) {
       // A compound's branches are blocks of their own, in its frame, and they come before it: its
       // own clauses (ORDER BY, LIMIT, OFFSET) follow them in the query (ADR 0036).
       for (const sql::SetBranch& branch : block.set_operation) {
-        Walk(*branch.query, &frame);
+        Walk(*branch.query, &frame, subquery_expression);
       }
-      blocks_.push_back(&block);
-      EachSubqueryIn(block, [&](const sql::SubqueryExpr& s) { Walk(*s.query, &frame); });
+      blocks_.push_back({.query = &block, .subquery_expression = subquery_expression});
+      EachSubqueryIn(block, [&](const sql::SubqueryExpr& s) {
+        Walk(*s.query, &frame, /*subquery_expression=*/true);
+      });
       return;
     }
-    blocks_.push_back(&block);
+    blocks_.push_back({.query = &block, .subquery_expression = subquery_expression});
     for (const sql::FromItem& item : block.from) {
       if (const auto* derived = std::get_if<sql::DerivedTable>(&item.source)) {
         Walk(*derived->query, &frame);
@@ -391,10 +394,12 @@ class Reach {
     }
     // A subquery's query is a block of its own, after the blocks of this one's FROM list: a check
     // over the result reports at the first unsupported construct in query order.
-    EachSubqueryIn(block, [&](const sql::SubqueryExpr& s) { Walk(*s.query, &frame); });
+    EachSubqueryIn(block, [&](const sql::SubqueryExpr& s) {
+      Walk(*s.query, &frame, /*subquery_expression=*/true);
+    });
   }
 
-  std::vector<const sql::SelectStatement*> take() { return std::move(blocks_); }
+  std::vector<ReachableBlock> take() { return std::move(blocks_); }
 
  private:
   const CteFrame& MakeFrame(const sql::SelectStatement& block, const CteFrame* outer) {
@@ -409,7 +414,7 @@ class Reach {
     return frames_.back();
   }
 
-  std::vector<const sql::SelectStatement*> blocks_;
+  std::vector<ReachableBlock> blocks_;
   std::unordered_set<const sql::CommonTableExpr*> seen_;
   std::unordered_map<const sql::CommonTableExpr*, const CteFrame*> declared_in_;
   std::deque<CteFrame> frames_;
@@ -417,7 +422,7 @@ class Reach {
 
 }  // namespace
 
-std::vector<const sql::SelectStatement*> ReachableBlocks(const sql::SelectStatement& block) {
+std::vector<ReachableBlock> ReachableBlocks(const sql::SelectStatement& block) {
   Reach reach;
   reach.Walk(block, nullptr);
   return reach.take();

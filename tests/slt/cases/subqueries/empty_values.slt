@@ -1481,9 +1481,7 @@ WHERE (SELECT COUNT(*) FROM riders r WHERE r.rd_city = c.ct_id
        HAVING CAST(COUNT(*) - 1 AS USMALLINT) >= 0 AND COUNT(*) > 0) > 1
 ORDER BY 1
 
-# ---- DuckDB only until SQ14 gets a PR (ADR 0041: LIMIT inside a correlated scalar subquery exits 4) ----
-
-onlyif duckdb
+# SQ14: a positive limit keeps the static aggregate's empty-input row.
 query I nosort
 SELECT c.ct_id FROM cities c WHERE (SELECT COUNT(*) FROM riders r WHERE r.rd_city = c.ct_id LIMIT 1) = 0 ORDER BY 1
 ----

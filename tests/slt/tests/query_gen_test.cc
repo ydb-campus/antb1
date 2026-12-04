@@ -141,6 +141,7 @@ bool HasSubquery(const GeneratedQuery& q) {
          q.features.Has(Feature::kCorrelatedConditionValue) ||
          q.features.Has(Feature::kCorrelatedItemValue) ||
          q.features.Has(Feature::kOrderedScalarSlice) ||
+         q.features.Has(Feature::kPerBindingSlice) ||
          q.features.Has(Feature::kCorrelatedExistsMark);
 }
 
@@ -367,6 +368,40 @@ TEST(QueryGenerator, OrderedScalarSlicesHaveAnIndependentStream) {
   EXPECT_GT(multiple_limit, 0);
   EXPECT_GT(null_equal, 0);
   EXPECT_GT(slices_without_limit, 20);
+}
+
+TEST(QueryGenerator, BoundsPerBindingSliceWork) {
+  const auto tables = BoundedMembershipTables();
+  const auto gen = MakeOver(tables, 141, {.supported = kSupportedFeatures, .target_percent = 0});
+  auto large = tables;
+  for (auto& table : large) {
+    table.rows = 4096;
+  }
+  const auto large_gen =
+      MakeOver(large, 141, {.supported = kSupportedFeatures, .target_percent = 0});
+  int scalar = 0;
+  int aggregate = 0;
+  int nullable_multirow_membership = 0;
+  for (uint64_t i = 0; i < 5000; ++i) {
+    const auto query = gen.Generate(i);
+    EXPECT_FALSE(large_gen.Generate(i).features.Has(Feature::kPerBindingSlice));
+    if (query.features.Has(Feature::kPerBindingSlice)) {
+      EXPECT_TRUE(query.features.Has(Feature::kLimit)) << query.sql;
+      EXPECT_TRUE(sql::Parse(query.sql).has_value()) << query.sql;
+      scalar += query.sql.contains("SELECT 7") ? 1 : 0;
+      aggregate += query.sql.contains("SELECT COUNT(*)") ? 1 : 0;
+      if (query.features.Has(Feature::kInMark)) {
+        EXPECT_TRUE(query.sql.contains("IN (SELECT CASE WHEN")) << query.sql;
+        EXPECT_TRUE(query.sql.contains("END FROM")) << query.sql;
+        EXPECT_TRUE(query.sql.contains(" <= ")) << query.sql;
+        nullable_multirow_membership +=
+            (query.sql.contains("LIMIT 2") || query.sql.contains("LIMIT 3")) ? 1 : 0;
+      }
+    }
+  }
+  EXPECT_GT(scalar, 0);
+  EXPECT_GT(aggregate, 0);
+  EXPECT_GT(nullable_multirow_membership, 0);
 }
 
 TEST(QueryGenerator, RowsPrefixWindowsHaveAnIndependentStream) {
@@ -5452,7 +5487,7 @@ TEST(QueryGenerator, CorrelatedItemValuesAreBlocksInTheirPlaces) {
                      Feature::kUncorrelatedValue, Feature::kConditionValue, Feature::kHavingValue,
                      Feature::kItemValue, Feature::kGroupValue, Feature::kInMark, Feature::kInForm,
                      Feature::kCorrelatedEmptyValue, Feature::kCorrelatedConditionValue,
-                     Feature::kOrderedScalarSlice}),
+                     Feature::kOrderedScalarSlice, Feature::kPerBindingSlice}),
                 .target_percent = 0});
   std::map<std::string, int> places;
   std::map<std::string, int> forms;  // by place: of an expression outside an aggregate

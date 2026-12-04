@@ -1073,40 +1073,6 @@ INSTANTIATE_TEST_SUITE_P(
         ErrorCase{"SELECT SUM((SELECT COUNT(*) FROM u)) FROM t", kUnsupported,
                   "(SELECT COUNT(*) FROM u)",
                   "an aggregate of subquery values alone is not supported"},
-        // The first SQ14 slice covers ordered scalar projections with a positive row bound
-        // or offset. Aggregate slices and unordered limits still need their own rules.
-        ErrorCase{"SELECT (SELECT u.i16 FROM u WHERE u.i64 = t.i64 LIMIT 1) FROM t", kUnsupported,
-                  "(", "with LIMIT or OFFSET"},
-        ErrorCase{"SELECT (SELECT u.i16 FROM u WHERE u.i64 = t.i64 ORDER BY u.i32 LIMIT 0) FROM t",
-                  kUnsupported, "(", "selects zero rows with LIMIT 0"},
-        ErrorCase{"SELECT (SELECT u.i16 FROM u WHERE u.i64 = t.i64 OFFSET 1) FROM t", kUnsupported,
-                  "(", "without an ordered row slice"},
-        ErrorCase{
-            "SELECT (SELECT DISTINCT u.i16 FROM u WHERE u.i64 = t.i64 ORDER BY u.i16 LIMIT 1) "
-            "FROM t",
-            kUnsupported, "(", "over an aggregate, grouping, DISTINCT or set operation"},
-        ErrorCase{"SELECT (SELECT u.i16 FROM u WHERE u.i64 = t.i64 GROUP BY u.i16 "
-                  "ORDER BY u.i16 LIMIT 1) FROM t",
-                  kUnsupported, "(", "over an aggregate, grouping, DISTINCT or set operation"},
-        ErrorCase{"SELECT (SELECT u.i16 FROM u WHERE u.i64 = t.i64 UNION ALL SELECT i16 FROM u "
-                  "ORDER BY 1 LIMIT 1) FROM t",
-                  kUnsupported, "ORDER BY 1", "ORDER BY on a UNION ALL is not supported"},
-        ErrorCase{"SELECT i16 FROM t WHERE i32 = (SELECT COUNT(*) FROM u WHERE u.i64 = t.i64 "
-                  "LIMIT 1)",
-                  kUnsupported, "(", "with LIMIT or OFFSET"},
-        ErrorCase{"SELECT i16 FROM t WHERE i32 = (SELECT COUNT(*) FROM u WHERE u.i64 = t.i64 "
-                  "OFFSET 1)",
-                  kUnsupported, "(", "with LIMIT or OFFSET"},
-        ErrorCase{"SELECT (SELECT COUNT(*) FROM u GROUP BY t.i32 LIMIT 0) FROM t", kUnsupported,
-                  "(", "with LIMIT or OFFSET"},
-        ErrorCase{"SELECT (SELECT COUNT(*) FROM u GROUP BY t.i32 OFFSET 1) FROM t", kUnsupported,
-                  "(", "with LIMIT or OFFSET"},
-        ErrorCase{"SELECT t.i16 FROM t GROUP BY t.i16 HAVING "
-                  "(SELECT COUNT(*) FROM u WHERE u.i16 < t.i16 LIMIT 1 OFFSET 1) > 0",
-                  kUnsupported, "(", "with LIMIT or OFFSET"},
-        ErrorCase{"SELECT t.i16 FROM t GROUP BY t.i16 HAVING "
-                  "(SELECT COUNT(*) FROM u WHERE u.i16 < t.i16 LIMIT 0) > 0",
-                  kUnsupported, "(", "with LIMIT or OFFSET"},
         ErrorCase{"SELECT (SELECT COUNT(*) FROM u GROUP BY u.i32, t.i32 LIMIT 1) FROM t",
                   kUnsupported, "t.i32", "supported only in WHERE"},
         ErrorCase{"SELECT i32 AS k, ROUND(AVG(i32), 42) FROM t GROUP BY ROLLUP(1, k)", kUnsupported,
@@ -1485,9 +1451,6 @@ INSTANTIATE_TEST_SUITE_P(
         // correlated value's shape that ADR 0023's Path 2 does not take among them.
         ErrorCase{"SELECT i16 FROM t WHERE EXISTS (SELECT (SELECT nope FROM u) FROM u)", kBind,
                   "nope", "column 'nope' does not exist"},
-        ErrorCase{"SELECT i16 FROM t WHERE EXISTS (SELECT (SELECT ok.i16 FROM ok WHERE ok.i16 = "
-                  "u.i32 LIMIT 1) FROM u)",
-                  kUnsupported, "(", "with LIMIT or OFFSET"},
         // A correlated EXISTS's mark stands in a select item as a correlated value does (ADR
         // 0041's SQ8a, SQ5b), but not over a global aggregate (SQ13), nor alone in an
         // aggregate's argument (as `SUM((q))`).
@@ -7497,6 +7460,7 @@ TEST(BinderTest, AnExistsBlocksAliasIsNoEnclosingColumn) {
   // The alias, where the block's binder takes it too: an uncorrelated EXISTS, answered.
   for (const char* sql : {
            "SELECT i16 FROM t WHERE EXISTS (SELECT s AS i32 FROM ok ORDER BY i32 LIMIT 1)",
+           "SELECT i16 FROM t WHERE EXISTS (SELECT s FROM ok ORDER BY i32 LIMIT 1)",
            "SELECT i16 FROM t WHERE EXISTS (SELECT s AS i32 FROM ok GROUP BY i32)",
            "SELECT i16 FROM t WHERE EXISTS (SELECT s AS i32 FROM ok GROUP BY ROLLUP (i32))",
            "SELECT i16 FROM t WHERE NOT EXISTS (SELECT s AS i32 FROM ok GROUP BY s HAVING i32 > "
@@ -7523,7 +7487,7 @@ TEST(BinderTest, AnExistsBlocksAliasIsNoEnclosingColumn) {
   // With SQ8b the block binds and reports each clause's own error; aliases still do
   // not become outer correlations in the places that forbid alias resolution.
   const std::vector<std::pair<std::string_view, std::string_view>> errors = {
-      {"SELECT i16 FROM t WHERE EXISTS (SELECT s FROM ok ORDER BY i32 LIMIT 1)",
+      {"SELECT i16 FROM t WHERE EXISTS (SELECT s FROM ok ORDER BY i32)",
        "a column of an enclosing query block is supported only in WHERE"},
       {"SELECT i16 FROM t WHERE EXISTS (SELECT ok.s AS i64 FROM ok JOIN dec ON dec.b = i64 LIMIT "
        "1)",
@@ -10679,7 +10643,6 @@ TEST(BinderTest, CorrelatedMembershipMarkRefusesUnprovedSetsAtTheirOperator) {
             "order-sensitive aggregate in the set input"},
            {"SELECT u.i16 FROM u WHERE u.i64 = t.i64 ORDER BY CAST(u.i32 AS SMALLINT)",
             "ORDER BY item"},
-           {"SELECT MAX(u.i16) FROM u WHERE u.i64 = t.i64 LIMIT 1", "LIMIT or OFFSET"},
            {"SELECT MAX(CAST(u.i64 AS SMALLINT)) FROM u WHERE u.i64 = t.i64 GROUP BY u.i16",
             "potentially failing"},
            {"SELECT MIN(u.i32) FROM u WHERE u.i64 = t.i64 GROUP BY u.i16 HAVING SUM(u.d) > 0",
@@ -11804,11 +11767,118 @@ TEST(BinderTest, OrderedScalarSliceUsesTheCompleteBindingAndHiddenOrderKeys) {
   EXPECT_TRUE(Explain(*optimized).contains("Join LEFT"));
 }
 
+TEST(BinderTest, CompoundSliceRefusesNonOutputOrderKeys) {
+  const auto catalog = MakeCatalog();
+  for (const std::string_view order : {"i16", "u.i16", "u.i16 + 1"}) {
+    const auto sql = std::format(
+        "SELECT (SELECT u.i16 AS a FROM u WHERE u.i64 = t.i64 "
+        "UNION ALL SELECT i16 AS b FROM ok ORDER BY {} LIMIT 1) FROM t",
+        order);
+    const auto bound = BindSql(sql, catalog);
+    ASSERT_FALSE(bound.ok()) << sql;
+    const auto detail = GetSqlError(bound.status());
+    ASSERT_NE(detail, nullptr);
+    EXPECT_EQ(detail->kind(), kUnsupported);
+    EXPECT_TRUE(bound.status().message().contains("requires an output name or position"));
+    EXPECT_EQ(SpanText(sql, bound.status()), order);
+  }
+}
+
+TEST(BinderTest, CompoundSliceDistinguishesMissingAndHiddenOrderNames) {
+  const auto catalog = MakeCatalog();
+  for (const auto& [order, kind] : {std::pair{"i16", kBind}, std::pair{"i64", kUnsupported}}) {
+    const auto sql = std::format(
+        "SELECT (SELECT u.i64 AS a FROM u WHERE u.i64 <= t.i64 "
+        "UNION ALL SELECT v.i16 AS b FROM u v ORDER BY {} LIMIT 1) FROM t",
+        order);
+    const auto bound = BindSql(sql, catalog);
+    ASSERT_FALSE(bound.ok()) << sql;
+    const auto detail = GetSqlError(bound.status());
+    ASSERT_NE(detail, nullptr);
+    EXPECT_EQ(detail->kind(), kind) << bound.status();
+  }
+}
+
+TEST(BinderTest, SlicedMembershipChecksTheProbeTypeBeforeUnnesting) {
+  const auto bound = BindSql(
+      "SELECT CASE WHEN t.d IN (SELECT u.d FROM u WHERE u.i64 = t.i64 LIMIT 1) "
+      "THEN 1 ELSE 0 END FROM t",
+      MakeCatalog());
+  ASSERT_FALSE(bound.ok());
+  const auto detail = GetSqlError(bound.status());
+  ASSERT_NE(detail, nullptr);
+  EXPECT_EQ(detail->kind(), kUnsupported);
+  EXPECT_TRUE(bound.status().message().contains("IN (subquery) over a DOUBLE"));
+}
+
+TEST(BinderTest, SlicedMembershipRequiresAReplayableProbe) {
+  const auto bound = BindSql(
+      "SELECT CASE WHEN (SELECT MAX(s.i32) FROM u s WHERE s.i16 = t.i16) "
+      "IN (SELECT u.i32 FROM u WHERE u.i64 = t.i64 LIMIT 1) THEN 1 ELSE 0 END FROM t",
+      MakeCatalog());
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto optimized = Optimize(*bound);
+  ASSERT_FALSE(optimized.ok());
+  const auto detail = GetSqlError(optimized.status());
+  ASSERT_NE(detail, nullptr);
+  EXPECT_EQ(detail->kind(), kUnsupported);
+  EXPECT_TRUE(optimized.status().message().contains("without an exact, replayable probe"));
+}
+
+TEST(BinderTest, SlicedMembershipNumbersItsCandidatesOnce) {
+  const auto bound = BindSql(
+      "SELECT CASE WHEN t.i32 IN (SELECT u.i32 FROM u WHERE u.i16 <= t.i16 "
+      "ORDER BY u.i16 LIMIT 1) THEN 1 ELSE 0 END FROM t",
+      MakeCatalog());
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto optimized = Optimize(*bound);
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+  const auto windows = FindWindows(optimized->root);
+  ASSERT_EQ(windows.size(), 1U) << Explain(*optimized);
+  ASSERT_EQ(windows.front()->calls.size(), 1U);
+  EXPECT_EQ(windows.front()->calls.front().kind, WindowCall::Kind::kRowNumber);
+  EXPECT_EQ(PositionMismatch(*optimized), std::nullopt);
+}
+
+TEST(BinderTest, ExistsSliceRefusesPotentiallyFailingCorrelatedOrderKeys) {
+  const auto catalog = MakeCatalog();
+  for (const auto* sql :
+       {"SELECT t.i16 FROM t WHERE EXISTS (SELECT u.i16 FROM u WHERE u.i64 = t.i64 "
+        "ORDER BY CASE WHEN t.i64 = 0 THEN CAST(u.i32 AS SMALLINT) ELSE 1 END LIMIT 1 OFFSET 2)",
+        "SELECT t.i16 FROM t WHERE EXISTS (SELECT u.i16 FROM u WHERE u.i64 <= t.i64 "
+        "ORDER BY CASE WHEN t.i64 = 0 THEN CAST(u.i32 AS SMALLINT) ELSE 1 END LIMIT 1)",
+        "SELECT t.i16 FROM t WHERE EXISTS (SELECT u.i16 FROM u WHERE u.i64 <= t.i64 "
+        "ORDER BY CASE WHEN t.i64 = 0 THEN CAST(u.i32 AS SMALLINT) ELSE 1 END LIMIT 0)"}) {
+    SCOPED_TRACE(sql);
+    const auto bound = BindSql(sql, catalog);
+    ASSERT_FALSE(bound.ok());
+    const auto detail = GetSqlError(bound.status());
+    ASSERT_NE(detail, nullptr);
+    EXPECT_EQ(detail->kind(), kUnsupported);
+    EXPECT_TRUE(bound.status().message().contains("potentially failing ORDER BY item"));
+  }
+}
+
+TEST(BinderTest, SliceOrderDropsDirectBindingKeys) {
+  const auto catalog = MakeCatalog();
+  const auto bound =
+      BindSql("SELECT (SELECT u.i16 FROM u ORDER BY t.i64, u.i64 LIMIT 1) FROM t", catalog);
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  EXPECT_FALSE(Explain(*bound).contains("DependentJoin"));
+  const auto optimized = Optimize(*bound);
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+  EXPECT_FALSE(Explain(*optimized).contains("ROW_NUMBER"));
+}
+
 TEST(BinderTest, OrderedScalarSliceRefusesPotentiallyFailingValuesAndOrderKeys) {
   for (const char* sql : {"SELECT (SELECT CAST(u.i32 AS SMALLINT) FROM u WHERE u.i64 = t.i64 "
                           "ORDER BY u.i64 LIMIT 1) FROM t",
                           "SELECT (SELECT u.i16 FROM u WHERE u.i64 = t.i64 "
-                          "ORDER BY CAST(u.i32 AS SMALLINT) LIMIT 1) FROM t"}) {
+                          "ORDER BY CAST(u.i32 AS SMALLINT) LIMIT 1) FROM t",
+                          "SELECT (SELECT u.i16 FROM u WHERE u.i64 <= t.i64 "
+                          "ORDER BY CAST(u.i32 AS SMALLINT) LIMIT 1) FROM t",
+                          "SELECT (SELECT CAST(u.i32 AS SMALLINT) FROM u WHERE u.i64 = t.i64 "
+                          "LIMIT 0) FROM t"}) {
     SCOPED_TRACE(sql);
     const auto bound = BindSql(sql, MakeCatalog());
     ASSERT_TRUE(bound.ok()) << bound.status();

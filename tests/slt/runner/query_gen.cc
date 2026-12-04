@@ -797,9 +797,56 @@ std::optional<GeneratedQuery> RankingQuery(const std::vector<GenTable>& tables, 
   return q;
 }
 
-std::optional<GeneratedQuery> OrderedScalarSliceQuery(const std::vector<GenTable>& tables,
-                                                      FeatureSet allowed, Rng& rng) {
-  const FeatureSet required = {Feature::kOrderedScalarSlice,
+std::optional<GeneratedQuery> PerBindingSliceQuery(const GenTable& outer, const GenTable& inner,
+                                                   const GenColumn& outer_key,
+                                                   const GenColumn& inner_key, FeatureSet required,
+                                                   FeatureSet allowed, Rng& rng) {
+  constexpr int64_t kMaxSlicePairs = 10'000;
+  if (!allowed.Contains({Feature::kLimit, Feature::kIntegerLiteral}) ||
+      SaturatingProduct(outer.rows, inner.rows) > kMaxSlicePairs) {
+    return std::nullopt;
+  }
+  required.Add({Feature::kLimit, Feature::kIntegerLiteral});
+  const auto probe = "o." + QuoteIdentifier(outer_key.name);
+  const auto key = "i." + QuoteIdentifier(inner_key.name);
+  const auto inner_from = " FROM " + QuoteIdentifier(inner.name) + " AS i WHERE ";
+  const auto from = std::format(" FROM {} AS o ORDER BY 1", QuoteIdentifier(outer.name));
+  const bool membership =
+      allowed.Contains({Feature::kInMark, Feature::kCase, Feature::kBooleanExpressions}) &&
+      rng.Percent(35);
+  std::string bounds = std::format(" LIMIT {}", rng.Below(membership ? 4 : 2));
+  if (allowed.Has(Feature::kOffset) && rng.Percent(50)) {
+    bounds += std::format(" OFFSET {}", 1 + rng.Below(3));
+    required.Add(Feature::kOffset);
+  }
+  GeneratedQuery q{.table = outer.name,
+                   .row_bound = outer.rows,
+                   .features = required,
+                   .sort = SortMode::kNoSort};
+  if (membership) {
+    q.features.Add({Feature::kInMark, Feature::kCase, Feature::kBooleanExpressions});
+    // Lower keys produce NULL items. Sorting by the selected value means
+    // ties have identical payloads, including when a slice cuts through them.
+    const auto slice = std::format("SELECT CASE WHEN {} = {} THEN {} END{}{} <= {} ORDER BY 1{}",
+                                   key, probe, key, inner_from, key, probe, bounds);
+    q.sql = std::format(
+        "SELECT CASE WHEN {} IN ({}) THEN 1 WHEN {} NOT IN ({}) "
+        "THEN 0 ELSE 2 END{}",
+        probe, slice, probe, slice, from);
+  } else {
+    const bool aggregate = allowed.Has(Feature::kCountStar) && rng.Percent(50);
+    if (aggregate) {
+      q.features.Add(Feature::kCountStar);
+    }
+    q.sql = std::format("SELECT (SELECT {}{}{} = {}{}){}", aggregate ? "COUNT(*)" : "7", inner_from,
+                        key, probe, bounds, from);
+  }
+  return q;
+}
+
+std::optional<GeneratedQuery> CorrelatedSliceQuery(const std::vector<GenTable>& tables,
+                                                   FeatureSet allowed, Feature feature, Rng& rng) {
+  const FeatureSet required = {feature,
                                Feature::kTableName,
                                Feature::kQuotedIdentifier,
                                Feature::kTableAlias,
@@ -835,6 +882,9 @@ std::optional<GeneratedQuery> OrderedScalarSliceQuery(const std::vector<GenTable
       !integer(*outer_key) || !integer(*inner_key) || outer_key->min != inner_key->min ||
       outer_key->max != inner_key->max) {
     return std::nullopt;
+  }
+  if (feature == Feature::kPerBindingSlice) {
+    return PerBindingSliceQuery(outer, *inner, *outer_key, *inner_key, required, allowed, rng);
   }
   std::vector<const GenColumn*> integers;
   for (const auto& column : inner->columns) {
@@ -9371,7 +9421,15 @@ GeneratedQuery QueryGenerator::Generate(uint64_t index) const {
     return std::move(*prefix);
   }
   Rng slice_rng(Mix(state ^ 0x73712D6C696D6974ULL));
-  if (auto slice = OrderedScalarSliceQuery(tables_, allowed, slice_rng)) {
+  if (auto slice =
+          CorrelatedSliceQuery(tables_, allowed, Feature::kOrderedScalarSlice, slice_rng)) {
+    slice->index = index;
+    slice->target_sample = target;
+    return std::move(*slice);
+  }
+  Rng binding_slice_rng(Mix(state ^ 0x73712D726F77734EULL));
+  if (auto slice =
+          CorrelatedSliceQuery(tables_, allowed, Feature::kPerBindingSlice, binding_slice_rng)) {
     slice->index = index;
     slice->target_sample = target;
     return std::move(*slice);
