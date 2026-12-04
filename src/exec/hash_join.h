@@ -388,6 +388,9 @@ using JoinQuantityProbes = std::array<JoinQuantityProbe, 2>;
 // windows its build columns were gathered for, against the rows it emits).
 class HashJoinOperator final : public Operator {
  public:
+  // Output of a marking join that only emits build rows. Anti joins include NULL-key rows.
+  static std::shared_ptr<arrow::Schema> PreservedBuildSchema(const JoinBuildSpec& spec,
+                                                             bool emits_unmatched);
   // The kind is the build's. Invalid without a probe or a build; for a kind other than inner, semi
   // or anti building on the left (not implemented); for an anti one over a keyed build that did not
   // keep its NULL keys; for a one-row join over a build with keys, or a kind other than one-row,
@@ -531,7 +534,7 @@ class HashJoinOperator final : public Operator {
   // padded row: its build row's chunk is kNoChunk); for a left join with residuals, last_ marks
   // the slot of each row's last candidate. Their number: 0 at the batch's end.
   arrow::Result<int64_t> NextSlots(std::span<const std::uint8_t> already_matched = {},
-                                   bool first_only = false);
+                                   bool first_only = false, const JoinMarks* active = nullptr);
   // The pairs among slots [0, count) that pass every residual: their number, and their slots, in
   // order, at the front of pair_slots_. The residuals read batches of pairs (PairBatch), each
   // narrowed to the pairs that passed the ones before. A left join's padded slots are no pairs, so

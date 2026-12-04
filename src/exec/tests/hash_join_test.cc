@@ -4857,6 +4857,124 @@ TEST_F(HashJoinPlanTest, SharedCandidateCostSelectsFusionAndKeepsOrderedSurvivor
   EXPECT_FALSE(std::ranges::contains(metrics, "survivors_phase_2", &ProfileMetric::name));
 }
 
+TEST_F(HashJoinPlanTest, SharedCandidateEmptySeedSkipsOnlySemiAuxiliaryBuilds) {
+  const auto schema = arrow::schema({arrow::field("k", arrow::int64())});
+  const auto log = std::make_shared<ScanLog>();
+  const auto scan = [&](const char* name, std::uint32_t id,
+                        std::vector<std::optional<int64_t>> keys) {
+    auto table = std::make_shared<MemoryTable>(
+        schema, arrow::RecordBatchVector{BatchOf(schema, {Int64s(keys)})}, /*split=*/true);
+    return ScanOf(std::make_shared<LoggedTable>(std::move(table), name, log), name, id);
+  };
+  const auto key = [](std::uint32_t id) {
+    auto bound = Column(0, "k", LogicalType::kBigInt);
+    bound.id = plan::ColumnId{id};
+    return bound;
+  };
+  const auto probe = [&](const char* auxiliary, std::uint32_t id) {
+    auto joined = std::get<plan::JoinNode>(
+        *JoinOf(scan("probe", id, {1}), scan(auxiliary, id + 1, {1}), {key(id)}, {key(id + 1)}));
+    joined.estimate = 1;
+    return Node(std::move(joined));
+  };
+  const auto first = Node(plan::JoinNode{.kind = plan::JoinKind::kSemi,
+                                         .left = scan("seed", 1, {}),
+                                         .right = probe("first_auxiliary", 2),
+                                         .keys = {{.left = key(1), .right = key(2)}},
+                                         .build = BuildSide::kLeft,
+                                         .estimate = 16});
+  const auto root = PlanOf(Node(plan::JoinNode{.kind = plan::JoinKind::kAnti,
+                                               .left = first,
+                                               .right = probe("second_auxiliary", 4),
+                                               .keys = {{.left = key(1), .right = key(4)}},
+                                               .build = BuildSide::kLeft,
+                                               .estimate = 16}),
+                           1);
+  auto ctx = ContextOf(nullptr);
+  std::atomic<bool> used{false};
+  ctx.shared_candidates_used = &used;
+  auto result = RunPlan(root, ctx);
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_TRUE(used.load());
+  EXPECT_EQ((*result)->num_rows(), 0);
+  const auto scans = log->names();
+  EXPECT_FALSE(std::ranges::contains(scans, "first_auxiliary"));
+  EXPECT_TRUE(std::ranges::contains(scans, "second_auxiliary"));
+}
+
+TEST_F(HashJoinPlanTest, SharedCandidateProbeSkipsInactiveDuplicatePairs) {
+  const auto schema = arrow::schema(
+      {arrow::field("k", arrow::int64(), false), arrow::field("score", arrow::int64(), false)});
+  const auto scan = [&](const char* name, std::uint32_t id,
+                        const std::vector<std::optional<int64_t>>& scores) {
+    auto table = std::make_shared<MemoryTable>(
+        schema,
+        arrow::RecordBatchVector{BatchOf(
+            schema,
+            {Int64s(std::vector<std::optional<int64_t>>(scores.size(), 1)), Int64s(scores)})},
+        /*split=*/true);
+    return ScanOf(table, name, id);
+  };
+  const auto key = [](std::uint32_t id) {
+    auto bound = Column(0, "k", LogicalType::kBigInt);
+    bound.id = plan::ColumnId{id};
+    return bound;
+  };
+  const auto score = [](int pos, std::uint32_t id) {
+    return std::make_shared<const plan::Expr>(
+        plan::Expr{.node = plan::ColumnExpr{.index = pos, .id = plan::ColumnId{id}},
+                   .type = LogicalType::kBigInt});
+  };
+  std::vector<std::optional<int64_t>> scores(130, 2);
+  scores[129] = 0;
+  const auto stage = [&](plan::JoinKind kind, plan::LogicalNodePtr left, auto right,
+                         std::uint32_t id) {
+    return Node(plan::JoinNode{
+        .kind = kind,
+        .left = std::move(left),
+        .right = std::move(right),
+        .keys = {{.left = key(1), .right = key(id)}},
+        .residual = {Comparison(plan::CompareOp::kLt, score(1, 2), score(3, id + 1))},
+        .build = BuildSide::kLeft,
+        .estimate = 130});
+  };
+  const auto first =
+      stage(plan::JoinKind::kSemi, scan("seed", 1, scores), scan("approve", 3, {1}), 3);
+  const auto last = stage(plan::JoinKind::kAnti, first, scan("reject", 5, {-1, -1, -1, -1, -1}), 5);
+  auto ctx = ContextOf(nullptr, 2);
+  std::atomic<bool> used{false};
+  ctx.shared_candidates_used = &used;
+  ProfileNode fused;
+  auto result = RunPlan(PlanOf(last, 2), ctx, &fused);
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_TRUE(used.load());
+  EXPECT_EQ(RowsOf(**result), (Rows{{"1", "0"}}));
+  ASSERT_EQ(fused.name(), "SharedCandidateJoin");
+  EXPECT_TRUE((*result)->schema()->field(0)->nullable());
+  const auto children = fused.children();
+  ASSERT_EQ(children.size(), 3U);
+  const auto metrics = children[2]->children().front()->metrics();
+  EXPECT_TRUE(std::ranges::any_of(metrics, [](const ProfileMetric& metric) {
+    return metric.name == "pairs" && metric.value == 5;
+  }));
+  const auto parent =
+      PlanOf(JoinOf(plan::JoinKind::kSemi, scan("parent", 7, {1}), last, {key(7)}, {key(1)}), 2);
+  auto parent_fused = RunPlan(parent, ctx);
+  ASSERT_TRUE(parent_fused.ok()) << parent_fused.status();
+  ctx.shared_candidates_used = nullptr;
+  auto parent_separate = RunPlan(parent, ctx);
+  ASSERT_TRUE(parent_separate.ok()) << parent_separate.status();
+  EXPECT_EQ(RowsOf(**parent_separate), RowsOf(**parent_fused));
+
+  used.store(false);
+  ctx.shared_candidates_used = &used;
+  const auto wide = scan("reject", 5, std::vector<std::optional<int64_t>>(130, -1));
+  auto declined = RunPlan(PlanOf(stage(plan::JoinKind::kAnti, first, wide, 5), 2), ctx);
+  ASSERT_TRUE(declined.ok()) << declined.status();
+  EXPECT_FALSE(used.load());
+  EXPECT_EQ(RowsOf(**declined), RowsOf(**result));
+}
+
 TEST_F(HashJoinPlanTest, FusedSemiAntiKeepsAnExistsMatchUntilARestrictedMatchRejectsIt) {
   const auto candidates_schema = arrow::schema(
       {arrow::field("ticket", arrow::int64()), arrow::field("owner", arrow::int64())});

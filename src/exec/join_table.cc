@@ -64,6 +64,9 @@ constexpr std::uint64_t kDirectSlotsPerRow = 8;
 constexpr std::uint64_t kSparseDirectSlotsPerRow = 32;
 constexpr int64_t kSparseDirectLimitShare = 8;
 
+// Subtracting one sets exactly the zero bits below the first selected row.
+int FirstMarkedBit(std::uint64_t bits) { return std::popcount((bits - 1) & ~bits); }
+
 arrow::Status TooManyRows() {
   return arrow::Status::OutOfMemory("a join build of more than ", kMaxRows, " rows");
 }
@@ -748,6 +751,23 @@ bool JoinMarks::marked(std::uint32_t row) const {
   return (words_[row / 64].load(kOrder) & (std::uint64_t{1} << (row % 64))) != 0;
 }
 
+std::uint32_t JoinMarks::NextMarked(std::uint32_t begin, std::uint32_t end) const {
+  ANTB1_CHECK(begin <= end && std::cmp_less_equal(end, rows_));
+  constexpr std::uint32_t kBits = 64;
+  while (begin < end) {
+    const std::uint32_t word = begin / kBits;
+    const auto bits = words_[word].load(kOrder) & (~std::uint64_t{0} << (begin % kBits));
+    if (bits != 0) {
+      return std::min(end, (word * kBits) + Narrow<std::uint32_t>(FirstMarkedBit(bits)));
+    }
+    if ((end - (word * kBits)) <= kBits) {
+      break;
+    }
+    begin = (word + 1) * kBits;
+  }
+  return end;
+}
+
 arrow::Result<std::shared_ptr<arrow::Int64Array>> JoinMarks::MarkedBatchStarts(
     int64_t batch_size, arrow::MemoryPool* pool, const JoinMarks* rejected) const {
   ANTB1_CHECK(batch_size > 0);
@@ -768,9 +788,7 @@ arrow::Result<std::shared_ptr<arrow::Int64Array>> JoinMarks::MarkedBatchStarts(
         bits &= bits - 1;
       }
       remaining -= Narrow<int>(skip);
-      // Subtracting one sets exactly the zero bits below the first selected row.
-      const int bit = std::popcount((bits - 1) & ~bits);
-      ARROW_RETURN_NOT_OK(starts.Append(base + bit));
+      ARROW_RETURN_NOT_OK(starts.Append(base + FirstMarkedBit(bits)));
       skip = batch_size;
     }
     skip -= remaining;

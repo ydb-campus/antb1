@@ -488,12 +488,18 @@ that match and candidates that are rejected in separate bitmaps, then emits the 
 no rejection. A published sparse set of integer build keys can also use an exact bitmap to filter
 a scan before copying its payload columns.
 
-For other adjacent left-built semi and anti joins on identical candidate keys, the physical
-planner can retain the first semi join's hash table across ordered probes. Each phase intersects
-the survivor bitmap with its matches for a semi join or clears its matches for an anti join.
+An adjacent chain of left-built semi and anti joins can retain one hash table when it starts with
+a semi join and uses identical left key columns with ordinary equality. Each right branch needs
+a part pipeline. Residuals are limited to total comparisons of already computed columns. Special
+build handling, including build limits, reordered preparation, and period routing, disqualifies a
+join. Each probe checks the current survivor bitmap before gathering residual inputs, then keeps
+its matches for a semi join or clears them for an anti join.
+
 The cost rule compares estimated avoided hash inserts with bitmap walks and extra lookups through
-the original key filter. It uses probe join output estimates when available and otherwise counts
-rows in the kept scan parts. Separate joins handle unknown estimates and the session's memory retry.
+the original key filter. It uses the top join's estimate for a probe with upstream joins and
+counts rows in kept scan parts for a scan probe. A nonfinal residual can leave holes in a
+duplicate-key range, so later probes carry a higher bitmap traversal charge. Separate joins handle
+unknown estimates, uniqueness-guarded builds, and the session's memory retry.
 
 The physical planner plans every join so. It walks a part pipeline with one helper (`PipelineInput`: through `Filter`,
 `Compute`, `Project` and a join's probe input) to find its scan, the predicates its statistics and its scan use (only a

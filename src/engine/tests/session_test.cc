@@ -195,6 +195,68 @@ TEST_F(SessionTest, CompositeFilterIsReleasedBeforeTheMemoryRetry) {
   EXPECT_FALSE(filter_used(filter_used, *retried->root));
 }
 
+TEST_F(SessionTest, SharedCandidateJoinReleasesItsBuildBeforeMemoryRetry) {
+  const auto write = [](const std::string& path, int64_t rows) -> arrow::Status {
+    arrow::Int64Builder keys;
+    for (int64_t row = 0; row < rows; ++row) {
+      ARROW_RETURN_NOT_OK(keys.Append(row));
+    }
+    ARROW_ASSIGN_OR_RAISE(auto values, keys.Finish());
+    const auto table =
+        arrow::Table::Make(arrow::schema({arrow::field("k", arrow::int64(), false)}), {values});
+    ARROW_ASSIGN_OR_RAISE(auto sink, arrow::io::FileOutputStream::Open(path));
+    ARROW_RETURN_NOT_OK(
+        parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), sink, 128));
+    return sink->Close();
+  };
+  constexpr int64_t kCandidates = 64;
+  const auto candidate_path = (dir_ / "candidates.parquet").string();
+  const auto probe_path = (dir_ / "probe.parquet").string();
+  ASSERT_TRUE(write(candidate_path, kCandidates).ok());
+  ASSERT_TRUE(write(probe_path, 256).ok());
+  auto session = Session::Make({.threads = 1}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("c", {candidate_path}).ok());
+  ASSERT_TRUE(session->RegisterParquet("p", {probe_path}).ok());
+  constexpr std::string_view kSql =
+      "SELECT c.k FROM c WHERE EXISTS (SELECT 1 FROM p WHERE p.k = c.k) "
+      "AND EXISTS (SELECT 1 FROM p q WHERE q.k = c.k)";
+  const auto stmt = sql::Parse(kSql);
+  ASSERT_TRUE(stmt.has_value());
+  const auto bound = plan::Bind(*stmt, session->catalog(), {});
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto optimized = plan::Optimize(*bound);
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+  constexpr int64_t kLimit = int64_t{8} * 1024 * 1024;
+  exec::MemoryBudget budget(kLimit);
+  std::vector<bool> attempts;
+  const auto run = [&](const plan::LogicalPlan& chosen,
+                       std::atomic<bool>* used) -> arrow::Result<std::shared_ptr<arrow::Table>> {
+    EXPECT_EQ(budget.bytes_allocated(), 0);
+    attempts.push_back(used != nullptr);
+    ARROW_ASSIGN_OR_RAISE(auto op, exec::BuildPhysicalPlan(chosen));
+    exec::ExecContext ctx{.pool = &budget, .budget = &budget, .shared_candidates_used = used};
+    if (used == nullptr) {
+      return exec::Drain(*op, ctx);
+    }
+    ARROW_RETURN_NOT_OK(op->Open(ctx));
+    const auto pending = op->Next();
+    const auto refused = arrow::AllocateBuffer(kLimit, &budget);
+    ARROW_RETURN_NOT_OK(op->Close());
+    ARROW_RETURN_NOT_OK(pending.status());
+    EXPECT_FALSE(pending->end());
+    EXPECT_TRUE(used->load());
+    EXPECT_TRUE(refused.status().IsOutOfMemory()) << refused.status();
+    if (refused.ok()) {
+      return arrow::Status::Invalid("expected a budget refusal");
+    }
+    return refused.status();
+  };
+  const auto actual = RunWithMemoryFallback(*optimized, {}, run);
+  ASSERT_TRUE(actual.ok()) << actual.status();
+  EXPECT_EQ(attempts, (std::vector<bool>{true, false}));
+  EXPECT_EQ((*actual)->num_rows(), kCandidates);
+}
+
 TEST_F(SessionTest, MultiPartGroupingRetriesPerPartUnderMemoryPressure) {
   constexpr int64_t kRowsPerPart = 1024;
   constexpr int64_t kParts = 133;

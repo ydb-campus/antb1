@@ -278,6 +278,8 @@ class JoinMarks {
   // Whether build row `row` is marked. Only for a reader that the parts-done signal orders after
   // every Mark: a concurrent Mark races it. `row` must be below num_rows().
   [[nodiscard]] bool marked(std::uint32_t row) const;
+  // First marked position in [begin, end), or end. The bitmap must be final.
+  [[nodiscard]] std::uint32_t NextMarked(std::uint32_t begin, std::uint32_t end) const;
   // First selected build position in each serial output batch, after both bitmaps are final.
   arrow::Result<std::shared_ptr<arrow::Int64Array>> MarkedBatchStarts(
       int64_t batch_size, arrow::MemoryPool* pool, const JoinMarks* rejected = nullptr) const;
