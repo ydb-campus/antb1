@@ -52,13 +52,17 @@ class EncodeLookupTuple final : public Operator {
   const std::shared_ptr<arrow::Schema>& output_schema() const override { return schema_; }
 
   arrow::Status Open(ExecContext& ctx) override {
-    dictionary_->tuple_values.clear();
-    dictionary_->encoding_failed = false;
+    if (dictionary_ != nullptr) {
+      dictionary_->tuple_values.clear();
+      dictionary_->encoding_failed = false;
+    }
     input_bytes_ = 0;
     kernels_ = std::make_unique<arrow::compute::ExecContext>(ctx.pool);
     auto grouper = arrow::compute::Grouper::Make(types_, kernels_.get());
     if (!grouper.ok()) {
-      dictionary_->encoding_failed = grouper.status().IsOutOfMemory();
+      if (dictionary_ != nullptr) {
+        dictionary_->encoding_failed = grouper.status().IsOutOfMemory();
+      }
       return grouper.status();
     }
     grouper_ = std::move(*grouper);
@@ -68,7 +72,9 @@ class EncodeLookupTuple final : public Operator {
   arrow::Result<Batch> Next() override {
     ARROW_ASSIGN_OR_RAISE(auto batch, input_->Next());
     auto encoded = Encode(std::move(batch));
-    dictionary_->encoding_failed = encoded.status().IsOutOfMemory();
+    if (dictionary_ != nullptr) {
+      dictionary_->encoding_failed = encoded.status().IsOutOfMemory();
+    }
     return encoded;
   }
 
@@ -81,8 +87,10 @@ class EncodeLookupTuple final : public Operator {
  private:
   arrow::Result<Batch> Encode(Batch batch) {
     if (batch.end()) {
-      ARROW_ASSIGN_OR_RAISE(auto unique, grouper_->GetUniques());
-      dictionary_->tuple_values = std::move(unique.values);
+      if (dictionary_ != nullptr) {
+        ARROW_ASSIGN_OR_RAISE(auto unique, grouper_->GetUniques());
+        dictionary_->tuple_values = std::move(unique.values);
+      }
       return batch;
     }
     ARROW_ASSIGN_OR_RAISE(batch.data, Materialize(batch, kernels_->memory_pool()));
@@ -123,6 +131,145 @@ class EncodeLookupTuple final : public Operator {
   std::shared_ptr<arrow::Schema> schema_;
   std::unique_ptr<arrow::compute::ExecContext> kernels_;
   std::unique_ptr<arrow::compute::Grouper> grouper_;
+};
+
+// The operands of a set operation open one at a time. Identical lookup scans can replay the
+// encoded batches in the same order, sharing tuple IDs even when join keys differ.
+struct EncodedLookupCache {
+  std::vector<Batch> batches;
+  bool complete = false;
+
+  void Reset() {
+    batches.clear();
+    complete = false;
+  }
+};
+
+class ReplayEncodedLookup final : public Operator {
+ public:
+  ReplayEncodedLookup(std::unique_ptr<Operator> input, std::shared_ptr<EncodedLookupCache> cache)
+      : input_(std::move(input)), cache_(std::move(cache)) {}
+
+  const std::shared_ptr<arrow::Schema>& output_schema() const override {
+    return input_->output_schema();
+  }
+
+  arrow::Status Open(ExecContext& ctx) override {
+    next_ = 0;
+    reading_cache_ = cache_->complete;
+    if (reading_cache_) {
+      return arrow::Status::OK();
+    }
+    cache_->Reset();
+    return input_->Open(ctx);
+  }
+
+  arrow::Result<Batch> Next() override {
+    if (reading_cache_) {
+      if (next_ == cache_->batches.size()) {
+        return Batch{};
+      }
+      return cache_->batches[next_++];
+    }
+    ARROW_ASSIGN_OR_RAISE(auto batch, input_->Next());
+    if (batch.end()) {
+      cache_->complete = true;
+    } else {
+      cache_->batches.push_back(batch);
+    }
+    return batch;
+  }
+
+  arrow::Status Close() override {
+    if (reading_cache_) {
+      return arrow::Status::OK();
+    }
+    if (!cache_->complete) {
+      cache_->Reset();
+    }
+    return input_->Close();
+  }
+
+ private:
+  std::unique_ptr<Operator> input_;
+  std::shared_ptr<EncodedLookupCache> cache_;
+  std::size_t next_ = 0;
+  bool reading_cache_ = false;
+};
+
+// Only the final scalar count leaves this operator. The original plan can therefore be retried
+// if the encoded lookup or its retained batches exhaust the query budget.
+class CountWithEncodedLookup final : public Operator {
+ public:
+  using Fallback = std::function<arrow::Result<std::unique_ptr<Operator>>(ProfileNode*)>;
+
+  CountWithEncodedLookup(std::unique_ptr<Operator> encoded,
+                         std::shared_ptr<EncodedLookupCache> cache, Fallback fallback)
+      : encoded_(std::move(encoded)), cache_(std::move(cache)), fallback_(std::move(fallback)) {}
+
+  const std::shared_ptr<arrow::Schema>& output_schema() const override {
+    return encoded_->output_schema();
+  }
+
+  arrow::Status Open(ExecContext& ctx) override {
+    ARROW_RETURN_NOT_OK(Close());
+    if (profile() != nullptr) {
+      profile()->set_fallback_plan(nullptr);
+    }
+    retry_ = ctx;
+    active_ = encoded_.get();
+    const auto status = active_->Open(ctx);
+    return status.IsOutOfMemory() ? OpenFallback(ctx) : status;
+  }
+
+  arrow::Result<Batch> Next() override {
+    if (active_ == nullptr) {
+      return arrow::Status::Invalid("encoded lookup count is not open");
+    }
+    auto result = active_->Next();
+    if (result.status().IsOutOfMemory() && retry_) {
+      auto ctx = *retry_;
+      ARROW_RETURN_NOT_OK(OpenFallback(ctx));
+      return active_->Next();
+    }
+    retry_.reset();
+    return result;
+  }
+
+  arrow::Status Close() override {
+    arrow::Status status;
+    if (active_ != nullptr) {
+      status = active_->Close();
+      active_ = nullptr;
+    }
+    cache_->Reset();
+    retry_.reset();
+    return status;
+  }
+
+ private:
+  arrow::Status OpenFallback(ExecContext& ctx) {
+    ARROW_RETURN_NOT_OK(Close());
+    if (independent_ == nullptr) {
+      if (profile() != nullptr && fallback_profile_ == nullptr) {
+        fallback_profile_ = profile()->Child(profile()->children().size());
+      }
+      ARROW_ASSIGN_OR_RAISE(independent_, fallback_(fallback_profile_));
+    }
+    if (profile() != nullptr) {
+      profile()->set_fallback_plan(fallback_profile_);
+    }
+    active_ = independent_.get();
+    return active_->Open(ctx);
+  }
+
+  std::unique_ptr<Operator> encoded_;
+  std::shared_ptr<EncodedLookupCache> cache_;
+  Fallback fallback_;
+  std::unique_ptr<Operator> independent_;
+  Operator* active_ = nullptr;
+  ProfileNode* fallback_profile_ = nullptr;
+  std::optional<ExecContext> retry_;
 };
 
 class DecodeGroupTuple final : public Operator {

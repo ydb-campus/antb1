@@ -654,15 +654,20 @@ decode allocation failure can replay the ordinary grouped pipeline.
 | `UnionAllOperator` | `UnionAll` | the batches of each input in input order, on the consumer's thread (an input that is a part pipeline runs its own parts); an input is opened when the previous one is exhausted and closed before the next one opens, so one input's resources at a time and none of an input a `Limit` never reaches; each batch rebuilt in the union's schema (input 0's names, nullable fields) with its selection kept, no row copied; the first failing input in order decides the error ([ADR 0036](adr/0036-union-all.md)) |
 | `SetOperationOperator` | `SetOperation` | pure `UNION DISTINCT` hashes all columns and assigns each hash to a worker-owned index. Equal hashes compare full rows. Bounded windows compact the first occurrences in input order, and the indexes are released before the first output batch. Small inputs use one index. Mixed set operations use one `GroupTable` keyed on every column, the inputs read in full in written order, one open at a time as in `UnionAllOperator`; the rows of a starter (an input that can bring a row into the result: `plan::SetStarters`) insert their groups, every other input's only look theirs up (`KeyTable::Lookup`) and add none; per group and input a presence bit, or a count where the formula reads one (`plan::SetCounted`), charged to the budget; after the last input the formula gives each group its copies, in chunks: under a DISTINCT root each kept group once with its keys as first seen among the starters, selected over the table's chunks; under an ALL root each group repeated by its copies with its normalized keys, in batches of at most 64Ki rows; the first failing input in order decides the error ([ADR 0039](adr/0039-set-operations.md)) |
 
-A pure `INTERSECT DISTINCT` can use the same hash partitions as `UNION DISTINCT`. The first
-operand inserts keys and later operands mark them. Each partition has one writer, and retained
+Pure `INTERSECT DISTINCT` and left-associated `EXCEPT DISTINCT` can use the same hash partitions
+as `UNION DISTINCT`. The first operand inserts keys and later operands mark them. A difference
+keeps only keys never marked by a later operand. Each partition has one writer, and retained
 starter rows are emitted in first-seen order. Lookup windows hold row references and temporary
 routing buffers. Row and binary-byte limits bound coalescing, and small windows run on the caller.
 When no keys survive, remaining operands are still read in written order so their errors surface.
-A query with a retry boundary can retry the serial intersection after an allocation failure.
+A query with a retry boundary can retry the serial set operation after an allocation failure.
 The physical planner can bypass a directly preceding keys-only grouping and retain adaptive
-part-local deduplication. This implements the pure-intersection case of X4p and PF12
+part-local deduplication. This implements the membership paths of X4p and PF12
 ([ADR 0039](adr/0039-set-operations.md)).
+For a count over a left-associated distinct difference, identical lookup scans can share one
+encoded build input. The first scan interns the projected label tuple, and later operands replay
+its encoded batches. Each join still builds on its original join key. The set operation compares
+tuple IDs and any other set keys, and the count does not need to decode the labels.
 
 A grouped part pipeline can route a family of conditional SUMs over the same value column.
 The physical planner recognizes distinct VARCHAR equality literals and single-arm CASE

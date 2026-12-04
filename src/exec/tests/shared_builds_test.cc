@@ -1521,6 +1521,55 @@ TEST_F(SharedBuildsTest, EncodesLookupTuplesOnEitherBuildSide) {
   }
 }
 
+TEST_F(SharedBuildsTest, CountOverExceptSharesEncodedLookupTuples) {
+  const auto labels_schema =
+      arrow::schema({arrow::field("k", arrow::int64()), arrow::field("topic", arrow::binary()),
+                     arrow::field("shade", arrow::binary())});
+  const auto labels = std::make_shared<MemoryTable>(
+      labels_schema, arrow::RecordBatchVector{arrow::RecordBatch::Make(
+                         labels_schema, 5,
+                         {testing::Int64s({1, 2, 3, 4, 5}),
+                          testing::Strings({"red", "red", std::nullopt, std::nullopt, "red"}),
+                          testing::Strings({"warm", "warm", "cool", "cool", std::nullopt})})});
+  const auto facts_schema =
+      arrow::schema({arrow::field("k", arrow::int64()), arrow::field("bucket", arrow::int64())});
+  const auto facts = [&](const std::vector<std::optional<int64_t>>& keys,
+                         const std::vector<std::optional<int64_t>>& buckets) {
+    auto table =
+        std::make_shared<MemoryTable>(facts_schema,
+                                      arrow::RecordBatchVector{arrow::RecordBatch::Make(
+                                          facts_schema, static_cast<int64_t>(keys.size()),
+                                          {testing::Int64s(keys), testing::Int64s(buckets)})},
+                                      true);
+    table->set_claimed_rows(256);
+    return table;
+  };
+  plan::Catalog catalog;
+  ASSERT_TRUE(catalog.Register("labels", labels).ok());
+  ASSERT_TRUE(catalog.Register("first_events", facts({1, 3, 5, 1, 5}, {0, 0, 0, 1, 0})).ok());
+  ASSERT_TRUE(catalog.Register("later_events", facts({2, 4}, {0, 0})).ok());
+  ASSERT_TRUE(catalog.Register("last_events", facts({2}, {1})).ok());
+  const auto parsed = sql::Parse(
+      "SELECT COUNT(*) FROM ("
+      "SELECT d.topic,f.bucket,d.shade FROM first_events f JOIN labels d ON f.k=d.k "
+      "EXCEPT SELECT d.topic,f.bucket,d.shade FROM later_events f JOIN labels d ON f.k=d.k "
+      "EXCEPT SELECT d.topic,f.bucket,d.shade FROM last_events f JOIN labels d ON f.k=d.k"
+      ") remaining");
+  ASSERT_TRUE(parsed.has_value());
+  const auto bound = plan::Bind(*parsed, catalog, plan::BindOptions{});
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  ProfileNode profile;
+  const auto op = BuildPhysicalPlan(*bound, &profile);
+  ASSERT_TRUE(op.ok()) << op.status();
+  EXPECT_EQ(MetricSum(profile, "shared_lookup_tuple_columns"), 2);
+  for (int scans = 1; scans <= 2; ++scans) {
+    const auto result = Drain(**op, ExecContext{});
+    ASSERT_TRUE(result.ok()) << result.status();
+    EXPECT_EQ(testing::SingleInt64(**result), 1);
+    EXPECT_EQ(labels->scans(), scans);
+  }
+}
+
 TEST_F(SharedBuildsTest, EncodesTwoLookupTuplesBelowALeftBuild) {
   const auto fact_schema = arrow::schema({arrow::field("topic_key", arrow::int64()),
                                           arrow::field("shop_key", arrow::int64()),

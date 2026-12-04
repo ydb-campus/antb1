@@ -23,11 +23,11 @@ arrow::Result<KeyIds> ConsumeDistinctKeys(const arrow::RecordBatch& rows,
 arrow::Result<std::shared_ptr<arrow::UInt32Array>> FirstDistinctRows(const KeyIds& ids,
                                                                      arrow::MemoryPool* pool);
 
-// A blocking pure UNION or INTERSECT DISTINCT. Hash partitions have a single writer. The output
-// batches retain first occurrences and also hold the rows used for exact comparisons.
+// A blocking pure UNION, INTERSECT or EXCEPT DISTINCT. Hash partitions have a single writer. The
+// output batches retain first occurrences and also hold the rows used for exact comparisons.
 class DistinctSet {
  public:
-  enum class Kind : std::uint8_t { kUnion, kIntersect };
+  enum class Kind : std::uint8_t { kUnion, kIntersect, kExcept };
   explicit DistinctSet(const ExecContext& ctx, Kind kind, ProfileNode* profile);
   ~DistinctSet();
   DistinctSet(const DistinctSet&) = delete;
@@ -50,7 +50,7 @@ class DistinctSet {
   arrow::Status Route(Piece& piece);
   arrow::Status ProcessLane(std::size_t lane);
   arrow::Status Compact(Piece& piece) const;
-  arrow::Status FinishIntersection();
+  arrow::Status FinishMembership();
 
   ExecContext ctx_;
   Kind kind_;

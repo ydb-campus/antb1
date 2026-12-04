@@ -20,9 +20,13 @@ namespace antb1::exec {
 
 class DistinctSet;
 
+// A left-associated EXCEPT chain can exclude every key found in any later input.
+bool IsLeftDistinctDifference(const std::vector<plan::SetTerm>& formula);
+
 // UNION [DISTINCT], INTERSECT [ALL] and EXCEPT [ALL] of one or more inputs, one tree of them
 // (plan::SetOperationNode, docs/adr/0039-set-operations.md). Pure unions and eligible distinct
-// intersections route windows by normalized key and keep original rows at their first position.
+// intersections and left-associated differences route windows by normalized key and keep original
+// rows at their first position.
 //
 // Mixed formulas use one GroupTable keyed on every column. The inputs are read in written
 // order, one at a time as UnionAllOperator reads them -- input k opens after input k - 1 has

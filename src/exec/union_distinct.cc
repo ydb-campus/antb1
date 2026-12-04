@@ -224,7 +224,7 @@ arrow::Status DistinctSet::Append(const std::shared_ptr<arrow::RecordBatch>& row
     int64_t window = kWindowRows;
     if (limit.has_value()) {
       const int64_t route_bytes = static_cast<int64_t>(sizeof(std::uint64_t)) +
-                                  ((kind_ == Kind::kIntersect && input_ != 0 ? 1 : 2) *
+                                  ((kind_ != Kind::kUnion && input_ != 0 ? 1 : 2) *
                                    static_cast<int64_t>(sizeof(std::uint32_t)));
       const auto available = *limit - ctx_.budget->bytes_allocated();
       window = std::clamp<int64_t>(available / (2 * route_bytes), 1, kWindowRows);
@@ -263,7 +263,7 @@ arrow::Status DistinctSet::Append(const std::shared_ptr<arrow::RecordBatch>& row
 arrow::internal::Executor* DistinctSet::ExecutorFor(int64_t rows) const {
   auto* executor = ctx_.executor;
   if (executor == nullptr || executor->IsCurrentExecutor() ||
-      (kind_ == Kind::kIntersect && rows < kTileRows / 2)) {
+      (kind_ != Kind::kUnion && rows < kTileRows / 2)) {
     return nullptr;
   }
   return executor;
@@ -277,7 +277,7 @@ arrow::Status DistinctSet::Flush() {
     return arrow::Status::OutOfMemory("too many batches of distinct set operation rows");
   }
   auto* executor = ExecutorFor(pending_rows_);
-  if (kind_ == Kind::kIntersect && executor != nullptr) {
+  if (kind_ != Kind::kUnion && executor != nullptr) {
     ++parallel_windows_;
   }
   ARROW_RETURN_NOT_OK(ForEach(executor, pending_.size(), [&](std::size_t i) {
@@ -306,7 +306,7 @@ arrow::Status DistinctSet::Flush() {
     lanes_[lane].elapsed += std::chrono::steady_clock::now() - start;
     return status;
   }));
-  if (kind_ == Kind::kIntersect && input_ != 0) {
+  if (kind_ != Kind::kUnion && input_ != 0) {
     pending_.clear();
     pending_rows_ = 0;
     return arrow::Status::OK();
@@ -339,12 +339,12 @@ arrow::Status DistinctSet::Flush() {
 
 arrow::Status DistinctSet::EndInput() {
   ARROW_RETURN_NOT_OK(Flush());
-  if (kind_ == Kind::kIntersect && !no_matches_) {
+  if (kind_ != Kind::kUnion && !no_matches_) {
     if (input_ == 0) {
       no_matches_ = groups_ == 0;
       ARROW_RETURN_NOT_OK(ForEach(ExecutorFor(groups_), lanes_.size(),
                                   [&](std::size_t lane) { return lanes_[lane].TrackMatches(); }));
-    } else {
+    } else if (kind_ == Kind::kIntersect) {
       no_matches_ =
           std::ranges::none_of(lanes_, [](const auto& lane) { return lane.advanced > 0; });
       for (auto& lane : lanes_) {
@@ -356,12 +356,13 @@ arrow::Status DistinctSet::EndInput() {
   return arrow::Status::OK();
 }
 
-arrow::Status DistinctSet::FinishIntersection() {
+arrow::Status DistinctSet::FinishMembership() {
   if (no_matches_) {
     output_.clear();
     return arrow::Status::OK();
   }
   auto* executor = ExecutorFor(groups_);
+  const auto keep_mark = kind_ == Kind::kExcept ? 0U : input_ - 1;
   PoolVector<std::size_t> offsets(ctx_.pool);
   ARROW_RETURN_NOT_OK(offsets.Resize(output_.size()));
   std::size_t offset = 0;
@@ -374,7 +375,7 @@ arrow::Status DistinctSet::FinishIntersection() {
   ARROW_RETURN_NOT_OK(ForEach(executor, lanes_.size(), [&](std::size_t lane) {
     auto& index = lanes_[lane];
     for (std::size_t id = 0; id < index.size(); ++id) {
-      if (index.Matched(id, input_ - 1)) {
+      if (index.Matched(id, keep_mark)) {
         const auto& ref = index.entry(id);
         // Each first-seen location has exactly one owner even when batches span lanes.
         kept[offsets[ref.batch] + ref.row] = 1;
@@ -410,17 +411,18 @@ arrow::Status DistinctSet::Finish() {
     profile_->Add("groups", MetricUnit::kCount, groups_);
     profile_->Add("distinct_lanes", MetricUnit::kCount,
                   Narrow<int64_t>(serial_ != nullptr ? 1U : lanes_.size()));
-    if (kind_ == Kind::kIntersect) {
-      profile_->Add("intersect_parallel_windows", MetricUnit::kCount, parallel_windows_);
+    if (kind_ != Kind::kUnion) {
+      const std::string prefix = kind_ == Kind::kExcept ? "except" : "intersect";
+      profile_->Add(prefix + "_parallel_windows", MetricUnit::kCount, parallel_windows_);
       for (std::size_t lane = 0; lane < lanes_.size(); ++lane) {
         profile_->Add("lookup_hits", MetricUnit::kCount, lanes_[lane].hits);
-        profile_->Add("intersect_lane_" + std::to_string(lane) + "_ns", MetricUnit::kNanos,
+        profile_->Add(prefix + "_lane_" + std::to_string(lane) + "_ns", MetricUnit::kNanos,
                       lanes_[lane].elapsed.count());
       }
     }
   }
-  if (kind_ == Kind::kIntersect) {
-    ARROW_RETURN_NOT_OK(FinishIntersection());
+  if (kind_ != Kind::kUnion) {
+    ARROW_RETURN_NOT_OK(FinishMembership());
   }
   lanes_.clear();
   serial_.reset();
@@ -489,7 +491,7 @@ arrow::Status DistinctSet::SeedLanes() {
   // Reuse the first occurrences already retained for output. Release the serial hash table
   // before allocating its replacements under the same query memory limit.
   serial_.reset();
-  const auto max_lanes = kind_ == Kind::kIntersect ? kMaxLanes : kMaxUnionLanes;
+  const auto max_lanes = kind_ != Kind::kUnion ? kMaxLanes : kMaxUnionLanes;
   const auto count = std::bit_ceil(std::min(max_lanes, Narrow<std::size_t>(ctx_.threads)));
   for (std::size_t i = 0; i < count; ++i) {
     lanes_.emplace_back(ctx_.pool);
@@ -561,8 +563,10 @@ arrow::Status DistinctSet::ProcessLane(std::size_t lane) {
         }
         return true;
       };
-      if (kind_ == Kind::kIntersect && input_ != 0) {
-        const auto match = index.Mark(hashes[row], input_, equal);
+      if (kind_ != Kind::kUnion && input_ != 0) {
+        // Every later EXCEPT operand excludes keys independently.
+        const auto mark = kind_ == Kind::kExcept ? 1U : input_;
+        const auto match = index.Mark(hashes[row], mark, equal);
         hits += match != Index::Match::kMiss ? 1 : 0;
         advanced += match == Index::Match::kAdvanced ? 1 : 0;
       } else {

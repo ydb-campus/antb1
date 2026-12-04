@@ -977,23 +977,40 @@ void CheckDistinctSetWindow(arrow::internal::Executor* executor) {
   const auto prefix = arrow::RecordBatch::Make(schema, kDistinct, {Int64s(keys)});
   const auto repeated = arrow::RecordBatch::Make(
       schema, kDistinct, {Int64s(std::vector<std::optional<int64_t>>(kDistinct, 1))});
+  auto excluded = keys;
+  excluded.erase(excluded.begin() + 1);
+  excluded.pop_back();
+  const auto last = arrow::RecordBatch::Make(schema, 1, {Int64s({kDistinct - 1})});
   for (const int64_t mib : {5, 8}) {
     SCOPED_TRACE(mib);
-    for (const auto kind : {plan::SetTermKind::kUnion, plan::SetTermKind::kIntersect}) {
+    for (const auto kind :
+         {plan::SetTermKind::kUnion, plan::SetTermKind::kIntersect, plan::SetTermKind::kExcept}) {
       MemoryBudget budget(mib * 1024 * 1024);
       std::vector<std::unique_ptr<Operator>> sources;
       sources.push_back(
           std::make_unique<testing::ScriptedSource>(schema, std::vector<Batch>{{.data = prefix}}));
       sources.push_back(std::make_unique<testing::ScriptedSource>(
           schema, std::vector<Batch>(8, Batch{.data = repeated})));
-      auto op = SetOperationOperator::Make(std::move(sources), {{0}, {0}}, {LogicalType::kBigInt},
-                                           {{.kind = plan::SetTermKind::kInput, .input = 0},
-                                            {.kind = plan::SetTermKind::kInput, .input = 1},
-                                            {.kind = kind, .operands = 2}});
+      using Kind = plan::SetTermKind;
+      const bool difference = kind == Kind::kExcept;
+      std::vector<std::vector<int>> columns{{0}, {0}};
+      std::vector<plan::SetTerm> formula{{.kind = Kind::kInput, .input = 0},
+                                         {.kind = Kind::kInput, .input = 1},
+                                         {.kind = kind, .operands = 2}};
+      if (difference) {
+        sources.push_back(
+            std::make_unique<testing::ScriptedSource>(schema, std::vector<Batch>{{.data = last}}));
+        columns.push_back({0});
+        formula.push_back({.kind = Kind::kInput, .input = 2});
+        formula.push_back({.kind = Kind::kExcept, .operands = 2});
+      }
+      auto op = SetOperationOperator::Make(std::move(sources), std::move(columns),
+                                           {LogicalType::kBigInt}, std::move(formula));
       ASSERT_TRUE(op.ok()) << op.status();
       ProfileNode profile;
       (*op)->set_profile(&profile);
       std::atomic<bool> used{false};
+      const auto expected = difference ? excluded : std::vector<std::optional<int64_t>>{1};
       {
         auto result = Drain(**op, {.pool = &budget,
                                    .executor = executor,
@@ -1004,15 +1021,17 @@ void CheckDistinctSetWindow(arrow::internal::Executor* executor) {
         if (kind == plan::SetTermKind::kUnion) {
           ASSERT_TRUE((*result)->column(0)->Equals(arrow::ChunkedArray(prefix->column(0))));
         } else {
-          EXPECT_EQ(Int64Column(**result, 0), (std::vector<std::optional<int64_t>>{1}));
+          EXPECT_EQ(Int64Column(**result, 0), expected);
           EXPECT_EQ(used.load(), executor != nullptr);
           if (executor != nullptr) {
-            EXPECT_GE(MetricValue(profile, "intersect_parallel_windows"), 2);
+            EXPECT_GE(MetricValue(profile, difference ? "except_parallel_windows"
+                                                      : "intersect_parallel_windows"),
+                      2);
           }
         }
       }
       EXPECT_EQ(budget.bytes_allocated(), 0);
-      if (kind == plan::SetTermKind::kIntersect && executor != nullptr && mib == 5) {
+      if (kind != Kind::kUnion && executor != nullptr && mib == 5) {
         MemoryBudget tiny(1024);
         used.store(false);
         const auto failed = Drain(**op, {.pool = &tiny,
@@ -1026,7 +1045,7 @@ void CheckDistinctSetWindow(arrow::internal::Executor* executor) {
         const auto retried = Drain(
             **op, {.pool = &budget, .executor = executor, .threads = kThreads, .budget = &budget});
         ASSERT_TRUE(retried.ok()) << retried.status();
-        EXPECT_EQ(Int64Column(**retried, 0), (std::vector<std::optional<int64_t>>{1}));
+        EXPECT_EQ(Int64Column(**retried, 0), expected);
       }
     }
   }

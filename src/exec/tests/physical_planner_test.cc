@@ -2421,7 +2421,7 @@ TEST_F(PhysicalPlannerTest, ASetOperationOverTwoScans) {
   EXPECT_EQ(plan::GetSqlError(broken.status()), nullptr);
 }
 
-TEST_F(PhysicalPlannerTest, IntersectDropsAnInputDistinctOnlyForPresence) {
+TEST_F(PhysicalPlannerTest, MembershipDropsAnInputDistinctOnlyForPresence) {
   const auto x = Column(0, "x", LogicalType::kBigInt);
   const auto distinct = [&] {
     return Node(plan::GroupAggregateNode{
@@ -2431,7 +2431,8 @@ TEST_F(PhysicalPlannerTest, IntersectDropsAnInputDistinctOnlyForPresence) {
         .aggregates = {},
         .span = {}});
   };
-  for (const auto kind : {plan::SetTermKind::kIntersect, plan::SetTermKind::kIntersectAll}) {
+  for (const auto kind : {plan::SetTermKind::kIntersect, plan::SetTermKind::kIntersectAll,
+                          plan::SetTermKind::kExcept}) {
     const auto input = Node(plan::SetOperationNode{
         .inputs = {distinct(), distinct()},
         .columns = {{x}, {x}},
@@ -2444,7 +2445,7 @@ TEST_F(PhysicalPlannerTest, IntersectDropsAnInputDistinctOnlyForPresence) {
     auto op = BuildPhysicalPlan(PlanOf(input), &profile);
     ASSERT_TRUE(op.ok()) << op.status().ToString();
     const char* const name =
-        kind == plan::SetTermKind::kIntersect ? "PartUnion" : "PartGroupAggregate";
+        kind == plan::SetTermKind::kIntersectAll ? "PartGroupAggregate" : "PartUnion";
     EXPECT_EQ(profile.Child(0)->name(), name);
     EXPECT_EQ(profile.Child(1)->name(), name);
     ExecContext ctx;
@@ -2452,7 +2453,11 @@ TEST_F(PhysicalPlannerTest, IntersectDropsAnInputDistinctOnlyForPresence) {
     ASSERT_TRUE(table.ok()) << table.status().ToString();
     auto values = Int64Column(**table, 0);
     std::ranges::sort(values);
-    EXPECT_EQ(values, (std::vector<std::optional<int64_t>>{1, 2, 4}));
+    if (kind == plan::SetTermKind::kExcept) {
+      EXPECT_TRUE(values.empty());
+    } else {
+      EXPECT_EQ(values, (std::vector<std::optional<int64_t>>{1, 2, 4}));
+    }
   }
 }
 
