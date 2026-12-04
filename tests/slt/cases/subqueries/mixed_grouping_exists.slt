@@ -1,0 +1,227 @@
+# SQ16. A mixed grouping set keeps its grand total on an empty binding.
+
+query I nosort
+SELECT c.ct_id FROM cities c WHERE EXISTS (
+  SELECT 1 FROM riders r WHERE r.rd_city = c.ct_id GROUP BY ROLLUP(r.rd_tier)
+) ORDER BY 1
+----
+SMALLINT
+1
+2
+3
+4
+5
+6
+
+# D41: DuckDB decorrelation can lose empty grouping rows or their GROUPING() bits.
+onlyif duckdb
+query I nosort
+SELECT c.ct_id FROM cities c WHERE NOT EXISTS (
+  SELECT 1 FROM riders r WHERE r.rd_city = c.ct_id GROUP BY ROLLUP(r.rd_tier)
+  HAVING GROUPING(r.rd_tier) = 1 AND COUNT(*) = 0 AND SUM(r.rd_row) IS NULL
+) ORDER BY 1
+----
+SMALLINT
+1
+2
+3
+4
+5
+6
+
+onlyif antb1
+query I nosort
+SELECT c.ct_id FROM cities c WHERE NOT EXISTS (
+  SELECT 1 FROM riders r WHERE r.rd_city = c.ct_id GROUP BY ROLLUP(r.rd_tier)
+  HAVING GROUPING(r.rd_tier) = 1 AND COUNT(*) = 0 AND SUM(r.rd_row) IS NULL
+) ORDER BY 1
+----
+SMALLINT
+1
+2
+3
+
+# A synthetic padded row cannot create a detail group. Real NULL keys can.
+query II nosort
+SELECT o.id, CASE WHEN EXISTS (
+  SELECT 1 FROM edge i WHERE i.i32 = o.i32
+  GROUP BY GROUPING SETS ((i.i16), ())
+  HAVING GROUPING(i.i16) = 0 AND i.i16 IS NULL
+) THEN 1 ELSE 0 END
+FROM edge o ORDER BY 1
+----
+INTEGER	INTEGER
+0	0
+1	0
+2	0
+3	0
+4	0
+5	0
+6	0
+7	0
+8	1
+9	0
+10	0
+11	0
+
+# Only the genuine empty set gets both rollup bits and empty aggregate values.
+# D41: DuckDB decorrelation can lose empty grouping rows or their GROUPING() bits.
+onlyif duckdb
+query I nosort
+SELECT o.id FROM edge o WHERE EXISTS (
+  SELECT 1 FROM edge i WHERE i.id < o.id
+  GROUP BY CUBE(i.i16, i.i32)
+  HAVING GROUPING(i.i16, i.i32) = 3 AND COUNT(DISTINCT i.id) = 0 AND SUM(i.id) IS NULL
+) ORDER BY 1
+----
+INTEGER
+
+onlyif antb1
+query I nosort
+SELECT o.id FROM edge o WHERE EXISTS (
+  SELECT 1 FROM edge i WHERE i.id < o.id
+  GROUP BY CUBE(i.i16, i.i32)
+  HAVING GROUPING(i.i16, i.i32) = 3 AND COUNT(DISTINCT i.id) = 0 AND SUM(i.id) IS NULL
+) ORDER BY 1
+----
+INTEGER
+0
+
+query II nosort
+SELECT o.id, CASE WHEN NOT EXISTS (
+  SELECT 1 FROM edge i WHERE i.i16 IS NOT DISTINCT FROM o.i16
+  GROUP BY GROUPING SETS ((i.id), ())
+  HAVING GROUPING(i.id) = 0 AND COUNT(*) > 1
+) THEN 1 ELSE 0 END
+FROM edge o ORDER BY 1
+----
+INTEGER	INTEGER
+0	1
+1	1
+2	1
+3	1
+4	1
+5	1
+6	1
+7	1
+8	1
+9	1
+10	1
+11	1
+
+# OFFSET counts the surviving groups, including repeated empty sets.
+# D41: DuckDB decorrelation can lose empty grouping rows or their GROUPING() bits.
+onlyif duckdb
+query I nosort
+SELECT c.ct_id FROM cities c WHERE EXISTS (
+  SELECT 1 FROM riders r WHERE r.rd_city = c.ct_id
+  GROUP BY GROUPING SETS ((r.rd_tier), (), ())
+  HAVING GROUPING(r.rd_tier) = 1 OFFSET 1
+) ORDER BY 1
+----
+SMALLINT
+1
+2
+3
+
+onlyif antb1
+query I nosort
+SELECT c.ct_id FROM cities c WHERE EXISTS (
+  SELECT 1 FROM riders r WHERE r.rd_city = c.ct_id
+  GROUP BY GROUPING SETS ((r.rd_tier), (), ())
+  HAVING GROUPING(r.rd_tier) = 1 OFFSET 1
+) ORDER BY 1
+----
+SMALLINT
+1
+2
+3
+4
+5
+6
+
+query I nosort
+SELECT c.ct_id FROM cities c WHERE EXISTS (
+  SELECT 1 FROM riders r WHERE r.rd_city = c.ct_id GROUP BY ROLLUP(r.rd_tier)
+  HAVING COUNT(*) > 0 LIMIT 1 OFFSET 1
+) ORDER BY 1
+----
+SMALLINT
+1
+2
+3
+
+query I nosort
+SELECT c.ct_id FROM cities c WHERE NOT EXISTS (
+  SELECT 1 FROM riders r WHERE r.rd_city = c.ct_id GROUP BY ROLLUP(r.rd_tier) LIMIT 0
+) ORDER BY 1
+----
+SMALLINT
+1
+2
+3
+4
+5
+6
+
+# DISTINCT can collapse several surviving grouping sets before OFFSET.
+query I nosort
+SELECT c.ct_id FROM cities c WHERE NOT EXISTS (
+  SELECT DISTINCT 1 FROM riders r WHERE r.rd_city = c.ct_id
+  GROUP BY GROUPING SETS ((r.rd_tier), (), ()) OFFSET 1
+) ORDER BY 1
+----
+SMALLINT
+1
+2
+3
+4
+5
+6
+
+# A HAVING membership subquery can accept just the empty aggregate rows.
+query I nosort
+SELECT c.ct_id FROM cities c WHERE EXISTS (
+  SELECT 1 FROM riders r WHERE r.rd_city = c.ct_id GROUP BY ROLLUP(r.rd_tier)
+  HAVING COUNT(*) IN (SELECT e.id FROM edge e WHERE e.id = 0)
+) ORDER BY 1
+----
+SMALLINT
+4
+5
+6
+
+
+# D41 control. DuckDB's literal binding preserves both empty sets and their bits.
+query I nosort
+SELECT CASE WHEN EXISTS (
+  SELECT 1 FROM riders r WHERE r.rd_city = 4
+  GROUP BY GROUPING SETS ((r.rd_tier), (), ())
+  HAVING GROUPING(r.rd_tier) = 1 OFFSET 1
+) THEN 1 ELSE 0 END
+FROM cities c WHERE c.ct_id = 4
+----
+INTEGER
+1
+
+# A binding-only filter distinguishes true from both false and NULL.
+query II nosort
+SELECT o.id, CASE WHEN EXISTS (
+  SELECT 1 FROM edge i WHERE o.i16 > 0 AND o.i32 > 0
+  GROUP BY ROLLUP(i.i32) HAVING COUNT(*) > 0
+) THEN 1 ELSE 0 END
+FROM edge o ORDER BY 1
+----
+INTEGER	INTEGER
+0	0
+1	1
+2	0
+3	0
+4	1
+5	0
+6	1
+7	0
+8	0
+9	0
+10	0
+11	0
