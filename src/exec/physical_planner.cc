@@ -108,6 +108,8 @@ struct AggregateFilter {
   // the same late moment and for the same reason.
   std::shared_ptr<JoinBuild> build;
   plan::ColumnId key = plan::kNoColumnId;
+  // Positional keys of an already checked anti-join input below a grouped probe.
+  std::shared_ptr<const JoinQuantityProbes> quantity_probes;
 };
 
 // Builds a node's operators. Without a part, a part pipeline (PipelineScan) becomes the part
@@ -123,6 +125,9 @@ OperatorResult Build(const plan::LogicalNodePtr& node, std::optional<int64_t> pa
 // The operator profiled into `slot` (with the node's EXPLAIN line when it has no detail yet); the
 // operator itself without a slot.
 OperatorResult Profiled(OperatorResult op, const plan::LogicalNodePtr& node, ProfileNode* slot);
+
+// A batching-only physical optimization. A null result leaves the ordinary plan in place.
+OperatorResult BuildQuantityFilteredInput(const plan::FilterNode& filter, ProfileNode* slot);
 
 // The node below `node` that a part pipeline goes on through: the input of a Filter, a Compute or
 // a Project, and a join's probe input (the input it does not build on: the left one, but for an
@@ -2315,6 +2320,12 @@ struct Builder {
   }
   OperatorResult operator()(const plan::FilterNode& node) const {
     Name("Filter");
+    if (!part.has_value() && late == nullptr && above == nullptr) {
+      ARROW_ASSIGN_OR_RAISE(auto input, BuildQuantityFilteredInput(node, Input()));
+      if (input != nullptr) {
+        return std::make_unique<FilterOperator>(std::move(input), node.predicates);
+      }
+    }
     if (const auto* scan = std::get_if<plan::ScanNode>(node.input.get());
         scan != nullptr && scan->table != nullptr && part.has_value() &&
         scan->table->supports_scan_filter(ReadFields(*scan, late))) {
@@ -2433,7 +2444,9 @@ struct Builder {
     // fails silently, since a Project mints a new id even for a column it only passes through.
     AggregateFilter remapped;
     const AggregateFilter* carried = nullptr;
-    if (above != nullptr) {
+    if (above != nullptr && above->quantity_probes != nullptr) {
+      carried = above;
+    } else if (above != nullptr) {
       for (std::size_t i = 0; i < node.ids.size() && i < node.columns.size(); ++i) {
         if (node.ids[i] == above->key && node.columns[i].id != plan::kNoColumnId) {
           remapped = AggregateFilter{.build = above->build, .key = node.columns[i].id};
@@ -2510,7 +2523,9 @@ struct Builder {
       // to be found among key_ids and nowhere else. `keys[i]` is what the input calls that column.
       AggregateFilter inner;
       const AggregateFilter* below = nullptr;
-      if (above != nullptr) {
+      if (above != nullptr && above->quantity_probes != nullptr) {
+        below = above;
+      } else if (above != nullptr) {
         for (std::size_t i = 0; i < node.key_ids.size() && i < node.keys.size(); ++i) {
           if (node.key_ids[i] == above->key && node.keys[i].id != plan::kNoColumnId) {
             inner = AggregateFilter{.build = above->build, .key = node.keys[i].id};
@@ -2864,6 +2879,11 @@ struct Builder {
         std::unique_ptr<HashJoinOperator> join,
         HashJoinOperator::Make(std::move(probe), std::move(build), std::move(shape.probe_keys),
                                node.build, node.residual, /*prepares=*/!part.has_value()));
+    if (part.has_value() && above != nullptr && above->quantity_probes != nullptr &&
+        node.kind == plan::JoinKind::kAnti && node.build == plan::BuildSide::kRight &&
+        node.residual.empty()) {
+      join->UseEarlyQuantityFilter(above->quantity_probes);
+    }
     if (keep_dense_probe && node.kind == plan::JoinKind::kInner) {
       join->KeepDenseProbe();
     }
@@ -2999,6 +3019,210 @@ struct Builder {
     return set_operation;
   }
 };
+
+bool IsIntegerZero(const plan::Constant& constant) {
+  const auto* value = std::get_if<Int128>(&constant.value);
+  return value != nullptr && *value == 0 && plan::IsInteger(constant.type);
+}
+
+std::optional<int> PositiveCoalesceColumn(const plan::Expr& expr) {
+  const auto* comparison = std::get_if<plan::PredicateExpr>(&expr.node);
+  if (comparison == nullptr || comparison->predicate.kind != plan::Predicate::Kind::kCompare ||
+      comparison->predicate.op != plan::CompareOp::kGt ||
+      !IsIntegerZero(comparison->predicate.constant) || comparison->operands.size() != 1 ||
+      comparison->operands.front() == nullptr || !comparison->predicate.column ||
+      comparison->predicate.column->index != 0) {
+    return std::nullopt;
+  }
+  const plan::Expr& operand = *comparison->operands.front();
+  const auto* coalesce = std::get_if<plan::CaseExpr>(&operand.node);
+  if (coalesce == nullptr || coalesce->whens.size() != 1 || coalesce->whens.front() != nullptr ||
+      coalesce->thens.size() != 1 || coalesce->thens.front() == nullptr ||
+      coalesce->otherwise == nullptr || comparison->predicate.constant.type != operand.type ||
+      comparison->predicate.column->type != operand.type) {
+    return std::nullopt;
+  }
+  const auto* fallback = std::get_if<plan::ConstantExpr>(&coalesce->otherwise->node);
+  const plan::Expr& value = *coalesce->thens.front();
+  const auto* column = std::get_if<plan::ColumnExpr>(&value.node);
+  if (fallback == nullptr || !IsIntegerZero(fallback->value) || column == nullptr ||
+      (value.type != plan::LogicalType::kBigInt && value.type != plan::LogicalType::kHugeInt) ||
+      !plan::IsExactWidening(value.type, operand.type)) {
+    return std::nullopt;
+  }
+  return column->index;
+}
+
+const plan::JoinNode* RightBuiltLeftJoin(const plan::LogicalNodePtr& node) {
+  const auto* join = std::get_if<plan::JoinNode>(node.get());
+  if (join == nullptr || join->kind != plan::JoinKind::kLeft ||
+      join->build != plan::BuildSide::kRight || join->left == nullptr || join->right == nullptr ||
+      join->keys.empty() || !join->residual.empty()) {
+    return nullptr;
+  }
+  return join;
+}
+
+// Skipping a group must not hide an error finalizing its aggregate. These sums fit in
+// 38 digits even at the maximum int64 row count, with neither per-add overflow nor rescaling.
+bool CanDropQuantityGroup(const plan::AggregateCall& call) {
+  if (call.kind != plan::AggKind::kSum || !call.arg) {
+    return false;
+  }
+  const plan::LogicalType input = call.arg->type;
+  if (plan::IsInteger(input)) {
+    return input != plan::LogicalType::kHugeInt && call.type == plan::LogicalType::kHugeInt;
+  }
+  return input == plan::LogicalType::kDecimal && input.width() <= 18 &&
+         call.type == plan::LogicalType::Decimal(38, input.scale());
+}
+
+std::shared_ptr<const JoinQuantityProbes> GroupInputQuantityProbes(
+    const plan::LogicalNodePtr& input, JoinQuantityProbes probes) {
+  const auto* project = std::get_if<plan::ProjectNode>(input.get());
+  const auto* group = std::get_if<plan::GroupAggregateNode>(
+      project == nullptr ? input.get() : project->input.get());
+  if (group == nullptr || !std::ranges::all_of(group->aggregates, CanDropQuantityGroup)) {
+    return nullptr;
+  }
+  const auto* anti = std::get_if<plan::JoinNode>(group->input.get());
+  if (anti == nullptr || anti->kind != plan::JoinKind::kAnti ||
+      anti->build != plan::BuildSide::kRight || !anti->residual.empty()) {
+    return nullptr;
+  }
+
+  for (auto& probe : probes) {
+    for (int& field : probe.keys) {
+      if (field < 0) {
+        return nullptr;
+      }
+      if (project != nullptr) {
+        const auto i = Narrow<std::size_t>(field);
+        if (i >= project->columns.size() ||
+            (!project->constants.empty() && project->constants[i])) {
+          return nullptr;
+        }
+        field = project->columns[i].index;
+      }
+      if (field < 0 || !std::cmp_less(field, group->keys.size())) {
+        return nullptr;
+      }
+      const auto& group_key = group->keys[Narrow<std::size_t>(field)];
+      if (!plan::IsInteger(group_key.type)) {
+        return nullptr;
+      }
+      field = group_key.index;
+    }
+  }
+  return std::make_shared<const JoinQuantityProbes>(std::move(probes));
+}
+
+OperatorResult BuildQuantityFilteredInput(const plan::FilterNode& filter, ProfileNode* slot) {
+  const auto* compute = std::get_if<plan::ComputeNode>(filter.input.get());
+  if (compute == nullptr || compute->exprs.size() != 1 || compute->exprs.front() == nullptr ||
+      filter.predicates.size() != 1) {
+    return nullptr;
+  }
+  const auto* disjunction = std::get_if<plan::BoolExpr>(&compute->exprs.front()->node);
+  const auto& predicate = filter.predicates.front();
+  if (disjunction == nullptr || disjunction->op != plan::BoolOp::kOr ||
+      disjunction->args.size() != 2 || disjunction->args[0] == nullptr ||
+      disjunction->args[1] == nullptr || predicate.kind != plan::Predicate::Kind::kIsTrue ||
+      !predicate.column || predicate.column->type != plan::LogicalType::kBoolean) {
+    return nullptr;
+  }
+  auto lower_quantity = PositiveCoalesceColumn(*disjunction->args[0]);
+  auto upper_quantity = PositiveCoalesceColumn(*disjunction->args[1]);
+  if (!lower_quantity || !upper_quantity) {
+    return nullptr;
+  }
+  if (*lower_quantity > *upper_quantity) {
+    std::swap(lower_quantity, upper_quantity);
+  }
+
+  const auto* upper = RightBuiltLeftJoin(compute->input);
+  if (upper == nullptr) {
+    return nullptr;
+  }
+  const auto* lower = RightBuiltLeftJoin(upper->left);
+  if (lower == nullptr) {
+    return nullptr;
+  }
+  const auto base_width = Narrow<int>(plan::OutputIds(*lower->left).size());
+  const auto lower_width = Narrow<int>(plan::OutputIds(*upper->left).size());
+  const auto upper_width = Narrow<int>(plan::OutputIds(*compute->input).size());
+  if (predicate.column->index != upper_width || *lower_quantity < base_width ||
+      *lower_quantity >= lower_width || *upper_quantity < lower_width ||
+      *upper_quantity >= upper_width) {
+    return nullptr;
+  }
+  if (std::ranges::any_of(upper->keys, [&](const plan::JoinKey& key) {
+        return key.left.index < 0 || key.left.index >= base_width;
+      })) {
+    return nullptr;  // the upper probe must read its keys from the original input
+  }
+
+  ProfileNode* upper_slot = slot == nullptr ? nullptr : slot->Child(0);
+  ProfileNode* lower_slot = upper_slot == nullptr ? nullptr : upper_slot->Child(0);
+  ARROW_ASSIGN_OR_RAISE(auto upper_shape, ShapeOf(*upper));
+  ARROW_ASSIGN_OR_RAISE(auto lower_shape, ShapeOf(*lower));
+  ARROW_ASSIGN_OR_RAISE(
+      auto upper_build,
+      MakeJoinBuild(*upper, upper_shape, upper_slot == nullptr ? nullptr : upper_slot->Child(1)));
+  ARROW_ASSIGN_OR_RAISE(
+      auto lower_build,
+      MakeJoinBuild(*lower, lower_shape, lower_slot == nullptr ? nullptr : lower_slot->Child(1)));
+  const auto eligible_payload = [](const JoinBuild& build, int index) {
+    const auto& schema = *build.spec()->schema();
+    if (index >= schema.num_fields()) {
+      return false;
+    }
+    const auto type = schema.field(index)->type()->id();
+    return type == arrow::Type::INT64 || type == arrow::Type::DECIMAL128;
+  };
+  const int inner_index = *lower_quantity - base_width;
+  const int outer_index = *upper_quantity - lower_width;
+  const bool payloads =
+      eligible_payload(*lower_build, inner_index) && eligible_payload(*upper_build, outer_index);
+  AggregateFilter early;
+  if (payloads) {
+    early.quantity_probes = GroupInputQuantityProbes(
+        lower->left,
+        {JoinQuantityProbe{
+             .build = lower_build, .keys = lower_shape.probe_keys, .quantity = inner_index},
+         JoinQuantityProbe{
+             .build = upper_build, .keys = upper_shape.probe_keys, .quantity = outer_index}});
+  }
+  ARROW_ASSIGN_OR_RAISE(
+      auto base,
+      Build(lower->left, std::nullopt, lower_slot == nullptr ? nullptr : lower_slot->Child(0),
+            nullptr, nullptr, nullptr, early.quantity_probes != nullptr ? &early : nullptr));
+  ARROW_ASSIGN_OR_RAISE(
+      auto lower_probe,
+      HashJoinOperator::Make(std::move(base), lower_build, std::move(lower_shape.probe_keys),
+                             lower->build, {}, /*prepares=*/true));
+  if (payloads && lower_probe->output_schema()->num_fields() == lower_width) {
+    lower_probe->UseJoinedQuantityFilter(upper_build, upper_shape.probe_keys, inner_index,
+                                         outer_index);
+  }
+  if (lower_slot != nullptr) {
+    lower_slot->set_name("HashJoin");
+  }
+  ARROW_ASSIGN_OR_RAISE(auto inner, Profiled(std::move(lower_probe), upper->left, lower_slot));
+  ARROW_ASSIGN_OR_RAISE(auto upper_probe,
+                        HashJoinOperator::Make(std::move(inner), std::move(upper_build),
+                                               std::move(upper_shape.probe_keys), upper->build, {},
+                                               /*prepares=*/true));
+  if (upper_slot != nullptr) {
+    upper_slot->set_name("HashJoin");
+  }
+  ARROW_ASSIGN_OR_RAISE(auto joined, Profiled(std::move(upper_probe), compute->input, upper_slot));
+  if (slot != nullptr) {
+    slot->set_name("Compute");
+  }
+  return Profiled(std::make_unique<ParallelComputeOperator>(std::move(joined), compute->exprs),
+                  filter.input, slot);
+}
 
 OperatorResult Profiled(OperatorResult op, const plan::LogicalNodePtr& node, ProfileNode* slot) {
   if (!op.ok() || slot == nullptr) {

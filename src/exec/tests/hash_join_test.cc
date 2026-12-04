@@ -46,10 +46,14 @@
 #include "antb1/exec/profile.h"
 #include "antb1/exec/scalar_aggregate.h"
 #include "antb1/exec/table_scan.h"
+#include "antb1/plan/binder.h"
+#include "antb1/plan/catalog.h"
 #include "antb1/plan/explain.h"
 #include "antb1/plan/logical_plan.h"
+#include "antb1/plan/optimizer.h"
 #include "antb1/plan/sql_status.h"
 #include "antb1/plan/table.h"
+#include "antb1/sql/parser.h"
 
 #include "../gather.h"
 #include "../part_operators.h"
@@ -545,12 +549,12 @@ class ReadyProbeSource final : public Operator {
   std::size_t next_ = 0;
 };
 
-void CheckReadyProbeAllocationFailures(arrow::internal::ThreadPool* pool) {
+void CheckReadyProbeAllocationFailures(arrow::internal::ThreadPool* pool, plan::JoinKind kind) {
   const auto schema = Int64Schema({"k"});
   constexpr int64_t kRows = 512;
   const auto batch = BatchOf(schema, {Int64s(std::vector<std::optional<int64_t>>(kRows, 1))});
   const auto make_join = [&](bool fail_successor) {
-    auto build = DrainedBuild(plan::JoinKind::kFull, SourceOf(schema, {Int64s({1})}), {0});
+    auto build = DrainedBuild(kind, SourceOf(schema, {Int64s({1})}), {0});
     return MakeJoin(std::make_unique<ReadyProbeSource>(batch, fail_successor), std::move(build),
                     {0}, /*prepares=*/true);
   };
@@ -7348,6 +7352,359 @@ void CheckFullJoinOverGroupedBatches(arrow::internal::ThreadPool* pool) {
   EXPECT_GT(MetricOf(profile, "parallel_probe_batches").value_or(0), 1);
 }
 
+// A left join returns an entire ready wave to the next left join in probe order.
+void CheckGroupedLeftJoinChain(arrow::internal::ThreadPool* pool) {
+  const auto probe = KeyTable("p", 4, 6144, [](int64_t row) -> std::optional<int64_t> {
+    return row % 11 == 0 ? std::nullopt : std::optional(row % 41);
+  });
+  const auto web = KeyTable("w", 2, 12, [](int64_t row) -> std::optional<int64_t> {
+    return row == 0 ? std::nullopt : std::optional(row * 2);
+  });
+  const auto catalog = KeyTable("c", 2, 12, [](int64_t row) { return (row * 2) + 1; });
+  const auto key = Column(0, "k", LogicalType::kBigInt);
+  const auto row = Column(1, "id", LogicalType::kBigInt);
+  const auto grouped =
+      Node(plan::GroupAggregateNode{.input = ScanOf(probe, "p"), .keys = {key, row}});
+  const auto inner = JoinOf(plan::JoinKind::kLeft, grouped, ScanOf(web, "w"), {key}, {key});
+  const auto plan =
+      PlanOf(JoinOf(plan::JoinKind::kLeft, inner, ScanOf(catalog, "c"), {key}, {key}), 6);
+  const auto reference = RunPlan(plan, ContextOf(nullptr, 2048));
+  ASSERT_TRUE(reference.ok()) << reference.status();
+  EXPECT_EQ((*reference)->num_rows(), 4 * 6144);
+
+  MemoryBudget budget(64 * 1024 * 1024);
+  std::atomic<bool> used = false;
+  auto ctx = ContextOf(pool, 2048, &budget);
+  ctx.ready_probe_used = &used;
+  ProfileNode bounded;
+  const auto limited = PlanOf(Node(plan::LimitNode{.input = plan.root, .limit = 1}), 6);
+  {
+    const auto result = RunPlan(limited, ctx, &bounded);
+    ASSERT_TRUE(result.ok()) << result.status();
+    EXPECT_TRUE((*result)->Equals(*(*reference)->Slice(0, 1)));
+    EXPECT_FALSE(used.load());
+  }
+
+  ProfileNode profile;
+  const auto op = BuildPhysicalPlan(plan, &profile);
+  ASSERT_TRUE(op.ok()) << op.status();
+  {
+    ASSERT_TRUE((*op)->Open(ctx).ok());
+    const auto first = (*op)->Next();
+    ASSERT_TRUE(first.ok()) << first.status();
+    ASSERT_FALSE(first->end());
+    ASSERT_TRUE((*op)->Close().ok());
+  }
+  EXPECT_EQ(budget.bytes_allocated(), 0);
+  {
+    const auto parallel = Drain(**op, ctx);
+    ASSERT_TRUE(parallel.ok()) << parallel.status();
+    EXPECT_TRUE((*parallel)->Equals(**reference));
+    EXPECT_TRUE(used.load());
+    EXPECT_GT(MetricOf(profile, "parallel_probe_batches").value_or(0), 1);
+    EXPECT_GT(MetricOf(*profile.Child(0), "parallel_probe_batches").value_or(0), 1);
+  }
+  EXPECT_EQ(budget.bytes_allocated(), 0);
+
+  const auto left_build = PlanOf(Node(plan::JoinNode{.kind = plan::JoinKind::kLeft,
+                                                     .left = ScanOf(web, "w"),
+                                                     .right = grouped,
+                                                     .keys = {{.left = key, .right = key}},
+                                                     .build = BuildSide::kLeft}),
+                                 4);
+  const auto expected = RunPlan(left_build, ContextOf(nullptr, 2048));
+  ASSERT_TRUE(expected.ok()) << expected.status();
+  ProfileNode left_build_profile;
+  const auto result = RunPlan(left_build, ctx, &left_build_profile);
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_TRUE((*result)->Equals(**expected));
+  EXPECT_EQ(MetricOf(left_build_profile, "parallel_probe_batches").value_or(0), 0);
+}
+
+int64_t SumMetric(const ProfileNode& node, const std::string& name) {
+  int64_t found = MetricOf(node, name).value_or(0);
+  for (const auto* child : node.children()) {
+    found += SumMetric(*child, name);
+  }
+  return found;
+}
+
+// Pre-gather qualification keeps the payload of the other join, including a matching negative
+// quantity, and preserves NULL padding when only one build matches.
+void CheckGroupedLeftJoinQuantityFilter(arrow::internal::ThreadPool* pool) {
+  const auto probe = KeyTable("p", 4, 6144, [](int64_t row) -> std::optional<int64_t> {
+    return row % 11 == 0 ? std::nullopt : std::optional(row % 41);
+  });
+  const auto build_table = [](const std::string& prefix,
+                              const std::vector<std::optional<int64_t>>& keys,
+                              const std::vector<std::optional<int64_t>>& qty) {
+    const auto schema = Int64Schema({prefix + "k", prefix + "qty"});
+    const auto batch = BatchOf(schema, {Int64s(keys), Int64s(qty)});
+    return std::make_shared<MemoryTable>(schema, arrow::RecordBatchVector{batch}, /*split=*/true);
+  };
+  const auto a = build_table("a", {0, 1, 2, 3, 4}, {-4, 3, std::nullopt, 0, -5});
+  const auto b = build_table("b", {0, 2, 3, 4, 5}, {7, 4, std::nullopt, -1, 6});
+  const auto scan = [](const auto& table, const std::string& name, std::uint32_t first) {
+    auto node = std::get<plan::ScanNode>(*ScanOf(table, name));
+    node.ids = {plan::ColumnId(first), plan::ColumnId(first + 1)};
+    return Node(std::move(node));
+  };
+  const auto key = Column(0, "k", LogicalType::kBigInt);
+  const auto id = Column(1, "id", LogicalType::kBigInt);
+  const auto positive = [](int column) {
+    const auto coalesce = std::make_shared<const plan::Expr>(
+        plan::Expr{.node = plan::CaseExpr{.whens = {nullptr},
+                                          .thens = {ColumnAt(column, LogicalType::kBigInt)},
+                                          .otherwise = ConstantOf(0)},
+                   .type = LogicalType::kBigInt});
+    return Condition(plan::CompareOp::kGt, 0, coalesce);
+  };
+  struct QuantityPlan {
+    plan::LogicalNodePtr input;
+    std::vector<plan::AggregateCall> aggregates;
+    std::shared_ptr<MemoryTable> upper;
+    bool reorder = false;
+    bool constant_key = false;
+    bool upper_uses_lower_key = false;
+    bool drop_quantity = false;
+  };
+  const auto make_plan = [&](QuantityPlan test) {
+    const int group_width = 2 + Narrow<int>(test.aggregates.size());
+    const auto key_id = plan::ColumnId(3);
+    const auto row_id = plan::ColumnId(4);
+    auto grouped = Node(plan::GroupAggregateNode{.input = std::move(test.input),
+                                                 .keys = {key, id},
+                                                 .key_ids = {key_id, row_id},
+                                                 .aggregates = test.aggregates});
+    auto probe_key = key;
+    if (test.reorder || test.constant_key) {
+      auto columns =
+          std::vector{Column(1, "id", LogicalType::kBigInt), Column(0, "k", LogicalType::kBigInt)};
+      std::vector<std::optional<plan::Constant>> constants;
+      if (test.constant_key) {
+        constants.resize(Narrow<std::size_t>(group_width));
+        constants[1] = testing::BigInt(1);
+      }
+      std::vector ids = {row_id, key_id};
+      for (std::size_t i = 0; i < test.aggregates.size(); ++i) {
+        columns.push_back(Column(2 + Narrow<int>(i), "value", test.aggregates[i].type));
+        ids.push_back(test.aggregates[i].id);
+      }
+      grouped = Node(plan::ProjectNode{.input = std::move(grouped),
+                                       .columns = std::move(columns),
+                                       .constants = std::move(constants),
+                                       .ids = std::move(ids)});
+      probe_key.index = 1;
+    }
+    const auto lower = JoinOf(plan::JoinKind::kLeft, grouped, scan(a, "a", 5), {probe_key}, {key});
+    if (test.upper_uses_lower_key) {
+      probe_key.index = group_width;
+    }
+    auto upper = JoinOf(plan::JoinKind::kLeft, lower, scan(test.upper, "b", 7), {probe_key}, {key});
+    if (test.drop_quantity) {
+      auto pruned = std::get<plan::JoinNode>(*upper);
+      pruned.needed_above = {plan::ColumnId(7)};
+      upper = Node(std::move(pruned));
+    }
+    const auto disjunction = std::make_shared<const plan::Expr>(plan::Expr{
+        .node = plan::BoolExpr{.op = plan::BoolOp::kOr,
+                               .args = {positive(group_width + 1), positive(group_width + 3)}},
+        .type = LogicalType::kBoolean});
+    const auto computed =
+        Node(plan::ComputeNode{.input = upper, .exprs = {disjunction}, .ids = {plan::ColumnId(9)}});
+    const auto predicate =
+        plan::Predicate{.kind = plan::Predicate::Kind::kIsTrue,
+                        .column = Column(group_width + 4, "qualifies", LogicalType::kBoolean)};
+    return PlanOf(Node(plan::FilterNode{.input = computed, .predicates = {predicate}}),
+                  Narrow<std::size_t>(group_width + 5));
+  };
+  const auto plan = make_plan({.input = scan(probe, "p", 1), .upper = b});
+  const auto serial = RunPlan(plan, ContextOf(nullptr, 2048));
+  ASSERT_TRUE(serial.ok()) << serial.status();
+  ASSERT_GT((*serial)->num_rows(), 0);
+
+  MemoryBudget budget(64 * 1024 * 1024);
+  std::atomic<bool> used = false;
+  auto ctx = ContextOf(pool, 2048, &budget);
+  ctx.ready_probe_used = &used;
+  ProfileNode profile;
+  const auto result = RunPlan(plan, ctx, &profile);
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_TRUE((*result)->Equals(**serial));
+  const auto& lower_profile = *profile.Child(0)->Child(0)->Child(0);
+  EXPECT_EQ(MetricOf(lower_profile, "quantity_filter_rows").value_or(0), 4 * 6144);
+  EXPECT_EQ(MetricOf(lower_profile, "quantity_filter_kept").value_or(0), (*serial)->num_rows());
+
+  const auto returned = build_table("r", {1, 41, 84}, {0, 0, 0});
+  const auto anti =
+      JoinOf(plan::JoinKind::kAnti, scan(probe, "p", 1), scan(returned, "r", 10), {id}, {key});
+  const plan::AggregateCall sum{.kind = plan::AggKind::kSum,
+                                .arg = id,
+                                .type = LogicalType::kHugeInt,
+                                .id = plan::ColumnId(12)};
+  std::atomic<bool> early_used = false;
+  ctx.composite_filter_used = &early_used;
+  const auto check = [&](const QuantityPlan& plan_options, bool filters, bool bypasses = false) {
+    const auto query = make_plan(plan_options);
+    const auto expected = RunPlan(query, ContextOf(nullptr, 2048));
+    ASSERT_TRUE(expected.ok()) << expected.status();
+    ASSERT_GT((*expected)->num_rows(), 0);
+    ProfileNode early_profile;
+    const auto actual = RunPlan(query, ctx, &early_profile);
+    ASSERT_TRUE(actual.ok()) << actual.status();
+    // Rejecting whole groups can change the aggregate's unordered output order.
+    auto actual_rows = RowsOf(**actual);
+    auto expected_rows = RowsOf(**expected);
+    std::ranges::sort(actual_rows);
+    std::ranges::sort(expected_rows);
+    EXPECT_EQ(actual_rows, expected_rows);
+    EXPECT_EQ(SumMetric(early_profile, "early_quantity_tested"), filters ? 4 * 6144 : 0);
+    EXPECT_EQ(SumMetric(early_profile, "early_quantity_bypassed_parts"), bypasses ? 4 : 0);
+    if (filters) {
+      EXPECT_EQ(SumMetric(early_profile, "early_quantity_kept"), (*serial)->num_rows());
+    }
+  };
+
+  const auto count =
+      plan::AggregateCall{.kind = plan::AggKind::kCountStar, .id = plan::ColumnId(12)};
+  {
+    SCOPED_TRACE("reordered group keys");
+    ASSERT_NO_FATAL_FAILURE(
+        check({.input = anti, .aggregates = {sum}, .upper = b, .reorder = true}, true));
+    EXPECT_TRUE(early_used.load());
+  }
+  {
+    SCOPED_TRACE("aggregate outside the allow-list");
+    ASSERT_NO_FATAL_FAILURE(check({.input = anti, .aggregates = {count}, .upper = b}, false));
+  }
+  {
+    SCOPED_TRACE("constant projected join key");
+    ASSERT_NO_FATAL_FAILURE(
+        check({.input = anti, .aggregates = {sum}, .upper = b, .constant_key = true}, false));
+  }
+  {
+    SCOPED_TRACE("upper key from the lower build");
+    ASSERT_NO_FATAL_FAILURE(check(
+        {.input = anti, .aggregates = {sum}, .upper = b, .upper_uses_lower_key = true}, false));
+  }
+  {
+    SCOPED_TRACE("nonunique upper build");
+    const auto duplicates = build_table("b", {0, 0, 5}, {0, 7, 6});
+    ASSERT_NO_FATAL_FAILURE(
+        check({.input = anti, .aggregates = {sum}, .upper = duplicates}, false));
+  }
+  {
+    SCOPED_TRACE("upper build without a retained quantity");
+    ASSERT_NO_FATAL_FAILURE(
+        check({.input = anti, .aggregates = {sum}, .upper = b, .drop_quantity = true}, false));
+  }
+  {
+    SCOPED_TRACE("dense positive matches");
+    const auto dense = KeyTable("b", 1, 41, [](int64_t row) { return row; });
+    ASSERT_NO_FATAL_FAILURE(
+        check({.input = anti, .aggregates = {sum}, .upper = dense}, false, true));
+  }
+}
+
+// Use the binder's COALESCE lowering and its actual physical plan. SUM of BIGINT produces
+// HUGEINT quantities and the base also exercises the checked DECIMAL(18,2) SUM path.
+void CheckBoundQuantityFilter(arrow::internal::ThreadPool* pool) {
+  constexpr int64_t kParts = 4;
+  constexpr int64_t kPartRows = 6144;
+  const auto fact_schema = arrow::schema(
+      {arrow::field("k", arrow::int64()), arrow::field("id", arrow::int64()),
+       arrow::field("day", arrow::date32()), arrow::field("amount", arrow::decimal64(18, 2)),
+       arrow::field("wide", arrow::decimal128(19, 2))});
+  const auto lookup_schema =
+      arrow::schema({arrow::field("k", arrow::int64()), arrow::field("day", arrow::date32()),
+                     arrow::field("qty", arrow::int64())});
+  arrow::RecordBatchVector parts;
+  for (int64_t p = 0; p < kParts; ++p) {
+    std::vector<std::optional<int64_t>> keys;
+    std::vector<std::optional<int64_t>> ids;
+    std::vector<std::optional<int32_t>> dates;
+    for (int64_t r = 0; r < kPartRows; ++r) {
+      const auto key = r % 41;
+      keys.emplace_back(key);
+      ids.emplace_back((p * kPartRows) + r);
+      dates.emplace_back(Narrow<int32_t>(key));
+    }
+    const std::vector<std::optional<std::string>> amounts(keys.size(), "123");
+    parts.push_back(BatchOf(
+        fact_schema, {Int64s(keys), Int64s(ids), Dates(dates), testing::Decimals(18, 2, amounts),
+                      testing::Decimals(19, 2, amounts)}));
+  }
+  const auto fact = std::make_shared<MemoryTable>(fact_schema, std::move(parts), /*split=*/true);
+  const auto lookup = [&](const std::vector<std::optional<int64_t>>& quantities) {
+    const auto batch = BatchOf(
+        lookup_schema, {Int64s({0, 1, 2, 3, 5}), Dates({0, 1, 2, 3, 5}), Int64s(quantities)});
+    return std::make_shared<MemoryTable>(lookup_schema, arrow::RecordBatchVector{batch},
+                                         /*split=*/true);
+  };
+  plan::Catalog catalog;
+  ASSERT_TRUE(catalog.Register("facts", fact).ok());
+  ASSERT_TRUE(
+      catalog.Register("discarded", KeyTable("r", 1, 4, [](int64_t row) { return row + 1; })).ok());
+  ASSERT_TRUE(catalog.Register("first_channel", lookup({7, -4, std::nullopt, 0, -1})).ok());
+  ASSERT_TRUE(catalog.Register("second_channel", lookup({-6, 4, std::nullopt, 0, 3})).ok());
+
+  const auto check = [&](std::string_view key, std::string_view aggregate, bool anti,
+                         bool expect_early, bool expect_pregather) {
+    const std::string_view restriction =
+        anti ? "WHERE NOT EXISTS (SELECT 1 FROM discarded r WHERE r.rk = f.id)" : "";
+    const auto sql = std::format(
+        "WITH grouped AS (SELECT f.id, f.{0} AS gkey, {1} AS total "
+        "FROM facts f {2} GROUP BY f.id, f.{0}), "
+        "a AS (SELECT {0} AS akey, SUM(qty) AS volume FROM first_channel GROUP BY {0}), "
+        "b AS (SELECT {0} AS bkey, SUM(qty) AS volume FROM second_channel GROUP BY {0}) "
+        "SELECT g.id, g.gkey, g.total, a.volume, b.volume FROM grouped g "
+        "LEFT JOIN a ON g.gkey = a.akey LEFT JOIN b ON g.gkey = b.bkey "
+        "WHERE COALESCE(a.volume, 0) > 0 OR COALESCE(b.volume, 0) > 0 ORDER BY g.id",
+        key, aggregate, restriction);
+    SCOPED_TRACE(sql);
+    const auto parsed = sql::Parse(sql);
+    ASSERT_TRUE(parsed.has_value());
+    const auto bound = plan::Bind(*parsed, catalog);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto optimized = plan::Optimize(*bound);
+    ASSERT_TRUE(optimized.ok()) << optimized.status();
+
+    const auto expected = RunPlan(*optimized, ContextOf(nullptr, 2048));
+    ASSERT_TRUE(expected.ok()) << expected.status();
+    ASSERT_GT((*expected)->num_rows(), 0);
+    std::atomic<bool> used = false;
+    auto ctx = ContextOf(pool, 2048);
+    ctx.ready_probe_used = &used;
+    ctx.composite_filter_used = &used;
+    ProfileNode profile;
+    const auto actual = RunPlan(*optimized, ctx, &profile);
+    ASSERT_TRUE(actual.ok()) << actual.status();
+    EXPECT_TRUE((*actual)->Equals(**expected));
+    EXPECT_EQ(SumMetric(profile, "early_quantity_tested") > 0, expect_early);
+    if (expect_pregather) {
+      EXPECT_GT(SumMetric(profile, "quantity_filter_rows"), 0);
+    }
+  };
+
+  ASSERT_NO_FATAL_FAILURE(check("k", "SUM(f.amount)", true, true, false));
+  ASSERT_NO_FATAL_FAILURE(check("k", "SUM(f.amount)", false, false, true));
+  ASSERT_NO_FATAL_FAILURE(check("day", "SUM(f.amount)", true, false, false));
+  ASSERT_NO_FATAL_FAILURE(check("k", "SUM(f.wide)", true, false, false));
+
+  // Defaults of unsupported types must be rejected even when an earlier literal is non-NULL.
+  const auto invalid_defaults = sql::Parse(
+      "SELECT COALESCE(0, 'first', 'second', SUM(CAST(qty AS DECIMAL(18,2)))) "
+      "FROM first_channel");
+  ASSERT_TRUE(invalid_defaults.has_value());
+  const auto rejected = plan::Bind(*invalid_defaults, catalog);
+  ASSERT_FALSE(rejected.ok());
+  const auto detail = plan::GetSqlError(rejected.status());
+  ASSERT_NE(detail, nullptr);
+  EXPECT_EQ(detail->kind(), plan::SqlErrorDetail::Kind::kUnsupported);
+  EXPECT_TRUE(rejected.status().message().contains("a string literal as a COALESCE argument"))
+      << rejected.status();
+}
+
 // A FULL join whose probe is a part pipeline ends it (it emits its build rows): the sink hands on
 // every part's pairs and padded rows in part order, then the build rows no part's probe marked.
 // One thread and the pool give the same rows in the same order, the reference's; a second run of
@@ -7355,7 +7712,11 @@ void CheckFullJoinOverGroupedBatches(arrow::internal::ThreadPool* pool) {
 TEST_F(HashJoinTest, AFullJoinOverPartsGivesTheSameRowsOnAnyNumberOfThreads) {
   const auto pool = MakeThreadPool();
   ASSERT_NO_FATAL_FAILURE(CheckFullJoinOverGroupedBatches(pool.get()));
-  ASSERT_NO_FATAL_FAILURE(CheckReadyProbeAllocationFailures(pool.get()));
+  ASSERT_NO_FATAL_FAILURE(CheckReadyProbeAllocationFailures(pool.get(), plan::JoinKind::kFull));
+  ASSERT_NO_FATAL_FAILURE(CheckReadyProbeAllocationFailures(pool.get(), plan::JoinKind::kLeft));
+  ASSERT_NO_FATAL_FAILURE(CheckGroupedLeftJoinChain(pool.get()));
+  ASSERT_NO_FATAL_FAILURE(CheckGroupedLeftJoinQuantityFilter(pool.get()));
+  ASSERT_NO_FATAL_FAILURE(CheckBoundQuantityFilter(pool.get()));
   // Build keys 0..9 then 0..4 again, NULL every 7th row; probe keys i % 13, NULL every 11th row:
   // some rows of each side match nothing.
   const auto build_table = KeyTable("b", 3, 5, [](int64_t i) -> std::optional<int64_t> {

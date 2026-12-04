@@ -59,7 +59,8 @@ struct ExecContext {
   // before fetching speculative probe input, including when only the backend limits allocations.
   // A null pointer requests serial probes (the retry, or a caller without a retry boundary).
   std::atomic<bool>* ready_probe_used = nullptr;
-  // Set when a join build retains an optional composite filter. A null pointer skips the filter.
+  // Set when a join retains an optional composite filter or probes early for qualifying quantities.
+  // A null pointer disables both optimizations.
   // A caller can use the same retry flag for the filter and probe lookahead.
   std::atomic<bool>* composite_filter_used = nullptr;
   // Set once a shared window result is retained. A null pointer requests the
