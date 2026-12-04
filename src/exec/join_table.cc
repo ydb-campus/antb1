@@ -781,6 +781,23 @@ arrow::Result<std::shared_ptr<arrow::Int64Array>> JoinMarks::MarkedBatchStarts(
   return result;
 }
 
+int64_t JoinMarks::KeepMatches(const JoinMarks* probe, bool keep_matched) {
+  if (probe != nullptr) {
+    ANTB1_CHECK(probe->num_rows() == num_rows());
+  }
+  int64_t survivors = 0;
+  for (std::size_t i = 0; i < words_.size(); ++i) {
+    auto bits = words_[i].load(kOrder);
+    if (probe != nullptr) {
+      const auto matched = probe->words_[i].load(kOrder);
+      bits &= keep_matched ? matched : ~matched;
+      words_[i].store(bits, kOrder);
+    }
+    survivors += std::popcount(bits);
+  }
+  return survivors;
+}
+
 JoinTable::JoinTable(std::shared_ptr<const JoinBuildSpec> spec, MemoryBudget* budget)
     : spec_(std::move(spec)), budget_(budget) {
   memory_.Reset(budget);
