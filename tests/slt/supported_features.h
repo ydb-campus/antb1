@@ -266,6 +266,7 @@ enum class Feature : std::uint8_t {
   kCorrelatedSetOperations,  // SQ15: correlated EXCEPT, INTERSECT, and mixed set operations
   kExtendedBindingDomain,    // SQ9: arguments, distant bindings, and padded joins
   kMixedGroupingExists,      // SQ16: existence over grouping sets that include ()
+  kMixedGroupingValues,      // SQ16: scalar and membership over grouping sets that include ()
   // Out-of-scope marker, the last Feature (new ones go above it): never in kSupportedFeatures and
   // never generated. The harness self-tests tag their "pending" canary query with it, so that path
   // stays tested.
@@ -505,6 +506,8 @@ constexpr std::string_view FeatureName(Feature feature) {
       return "extended_binding_domain";
     case Feature::kMixedGroupingExists:
       return "mixed_grouping_exists";
+    case Feature::kMixedGroupingValues:
+      return "mixed_grouping_values";
     case Feature::kDerivedCorrelation:
       return "derived_correlation";
     case Feature::kMixedMembershipItem:
@@ -669,6 +672,7 @@ inline constexpr FeatureSet kGeneratorPending = {
     Feature::kCorrelatedSetOperations,  // Covered by setops/correlated_set_operations.slt.
     Feature::kExtendedBindingDomain,    // Covered by subqueries/binding_domains.slt.
     Feature::kMixedGroupingExists,      // Covered by subqueries/mixed_grouping_exists.slt.
+    Feature::kMixedGroupingValues,      // Covered by subqueries/mixed_grouping_values.slt.
 };
 
 // What antb1 answers today: the whole slice grammar of docs/sql-subset.md (global and grouped

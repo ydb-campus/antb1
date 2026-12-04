@@ -1210,15 +1210,22 @@ TEST(UnnestingTest, IndependentRollupKeepsTheOrdinaryExistenceJoin) {
   EXPECT_TRUE(plan.text.contains("GroupingSets")) << plan.text;
 }
 
-TEST(UnnestingTest, MixedGroupingScalarAndMembershipRemainUnsupported) {
-  for (const std::string_view sql : {
-           "SELECT (SELECT COUNT(*) FROM u WHERE u.i16 = t.i16 GROUP BY ROLLUP(u.i32)) FROM t",
-           "SELECT t.i16 FROM t WHERE t.i32 IN "
-           "(SELECT u.i32 FROM u WHERE u.i16 = t.i16 GROUP BY ROLLUP(u.i32))",
-       }) {
-    SCOPED_TRACE(sql);
-    EXPECT_FALSE(RefusalOf(sql, [](const LogicalNodePtr& root) { return root; }).empty());
-  }
+TEST(UnnestingTest, MixedGroupingScalarChecksCardinalityAfterHaving) {
+  const auto plan = UnnestedOf(
+      "SELECT (SELECT COUNT(*) FROM u WHERE u.i16 = t.i16 "
+      "GROUP BY ROLLUP(u.i32) HAVING COUNT(*) > 0 ORDER BY COUNT(*)) FROM t");
+  EXPECT_TRUE(plan.text.contains("Join SINGLE")) << plan.text;
+  EXPECT_TRUE(plan.text.contains("GroupingSets")) << plan.text;
+  EXPECT_FALSE(plan.text.contains("Sort")) << plan.text;
+}
+
+TEST(UnnestingTest, MixedGroupingMembershipKeepsItsItem) {
+  const auto plan = UnnestedOf(
+      "SELECT t.i16 FROM t WHERE t.i32 IN "
+      "(SELECT u.i32 FROM u WHERE u.i16 = t.i16 GROUP BY ROLLUP(u.i32) ORDER BY u.i32)");
+  EXPECT_TRUE(plan.text.contains("Join SEMI")) << plan.text;
+  EXPECT_TRUE(plan.text.contains("GroupingSets")) << plan.text;
+  EXPECT_FALSE(plan.text.contains("Sort")) << plan.text;
 }
 
 TEST(UnnestingTest, UnionExistenceBoundsTheIndependentArmAfterHaving) {

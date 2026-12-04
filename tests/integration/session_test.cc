@@ -550,6 +550,15 @@ TEST(Session, MixedGroupingExistenceAvoidsUnneededBindingProducts) {
                      "(SELECT 1 FROM fleet i WHERE i.fl_row + 1 = o.fl_row "
                      "GROUP BY ROLLUP(i.fl_zone) HAVING GROUPING(i.fl_zone) = 0)",
                      7487},
+           std::pair{"SELECT COUNT(*) FROM fleet o WHERE EXISTS "
+                     "(SELECT i.fl_zone FROM fleet i WHERE i.fl_row = o.fl_row "
+                     "GROUP BY ROLLUP(i.fl_zone) HAVING COUNT(*) > 0 "
+                     "UNION ALL SELECT r.fl_zone FROM fleet r)",
+                     7488},
+           std::pair{"SELECT COUNT(*) FROM fleet o WHERE o.fl_zone IN "
+                     "(SELECT i.fl_zone FROM fleet i WHERE i.fl_row < o.fl_row "
+                     "GROUP BY ROLLUP(i.fl_zone) HAVING GROUPING(i.fl_zone) = 0)",
+                     7485},
        }) {
     const auto count = Count(*session, sql);
     ASSERT_TRUE(count.ok()) << sql << ": " << count.status();

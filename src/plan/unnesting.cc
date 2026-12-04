@@ -5381,8 +5381,8 @@ arrow::Result<Rewritten> PartitionedBlock(const Correlation& correlation, const 
   return out;
 }
 
-// GROUP BY () is the single empty grouping set, hence a static aggregate. Mixed
-// grouping sets that include () use SQ16's binding domain for existence.
+// GROUP BY () is a static aggregate. Grouping sets that mix () with other sets
+// use SQ16's binding domain.
 LogicalNodePtr StaticGrouping(const LogicalNodePtr& node) {
   if (const auto* sets = std::get_if<GroupingSetsNode>(node.get());
       sets != nullptr && sets->sets.size() == 1 && sets->sets.front().empty() &&
@@ -5958,6 +5958,13 @@ const LogicalNode* MixedGroupingBlock(const LogicalNode& node) {
   return nullptr;
 }
 
+bool HasCorrelatedMixedGrouping(const LogicalNodePtr& node) {
+  if (std::holds_alternative<GroupingSetsNode>(*node)) {
+    return MixedGroupingBlock(*node) != nullptr && !FreeVariables(*node).empty();
+  }
+  return std::ranges::any_of(InputsOf(*node), HasCorrelatedMixedGrouping);
+}
+
 // Every written empty set emits a row. A DISTINCT above the grouping can
 // collapse these witnesses, and HAVING may reject them all.
 int64_t GuaranteedGroupingRows(const LogicalNode& node) {
@@ -6029,7 +6036,8 @@ class DomainBindings {
     }
     if (const auto* sort = std::get_if<SortNode>(node.get());
         mixed_grouping_ && sort != nullptr && MixedGroupingBlock(*sort->input) != nullptr) {
-      // OFFSET under EXISTS only counts surviving rows.
+      // These consumers do not observe row order. EXISTS counts past OFFSET.
+      // Row-changing LIMIT or OFFSET in a scalar or membership block needs SQ14.
       return Apply(sort->input, witness_limit);
     }
     if (carry_through_joins_) {
@@ -6641,7 +6649,12 @@ class DomainBindings {
       return correlation_.RefuseShape();
     }
     for (std::size_t i = 0; i < node.inputs.size(); ++i) {
-      ARROW_ASSIGN_OR_RAISE(auto input, Apply(node.inputs[i], witness_limit));
+      auto arm = node.inputs[i];
+      if (mixed_grouping_ && witness_limit != 0 && FreeVariables(*arm).empty()) {
+        // Limit independent witnesses after their projection so the set still has its payload.
+        arm = Make(LimitNode{.input = std::move(arm), .limit = witness_limit, .span = node.span});
+      }
+      ARROW_ASSIGN_OR_RAISE(auto input, Apply(arm, mixed_grouping_ ? 0 : witness_limit));
       node.inputs[i] = std::move(input.node);
       node.columns[i].insert(node.columns[i].end(), input.bindings.begin(), input.bindings.end());
     }
@@ -6832,9 +6845,27 @@ LogicalNodePtr IndependentLeftExistence(const LogicalNodePtr& input) {
 
 // A zero GROUPING mask can only admit nonempty sets. If a written set
 // contains all its arguments, it supplies a witness whenever the input has a row.
-LogicalNodePtr DetailGroupingInput(LogicalNodePtr node) {
+// For IN, a selected mask key supplies the same values before and after grouping.
+LogicalNodePtr DetailGroupingInput(LogicalNodePtr node, const BoundColumn* item) {
+  ColumnId selected = item == nullptr ? kNoColumnId : item->id;
   while (std::holds_alternative<ProjectNode>(*node) || std::holds_alternative<ComputeNode>(*node) ||
          std::holds_alternative<SortNode>(*node)) {
+    if (item != nullptr) {
+      if (const auto* project = std::get_if<ProjectNode>(node.get())) {
+        const auto output = std::ranges::find(project->ids, selected);
+        if (output == project->ids.end()) {
+          return nullptr;
+        }
+        const auto index = Narrow<std::size_t>(output - project->ids.begin());
+        if (!project->constants.empty() && project->constants.at(index)) {
+          return nullptr;
+        }
+        selected = project->columns.at(index).id;
+      } else if (const auto* compute = std::get_if<ComputeNode>(node.get());
+                 compute != nullptr && DefinedBy(*compute, selected) != nullptr) {
+        return nullptr;
+      }
+    }
     node = InputsOf(*node).front();
   }
   const auto* filter = std::get_if<FilterNode>(node.get());
@@ -6855,7 +6886,19 @@ LogicalNodePtr DetailGroupingInput(LogicalNodePtr node) {
       })) {
     return nullptr;
   }
-  return sets->input;
+  if (item == nullptr) {
+    return sets->input;
+  }
+  const auto key = std::ranges::find_if(grouping->args, [&](std::size_t index) {
+    return sets->key_ids.at(index) == selected && sets->keys.at(index).type == item->type;
+  });
+  if (key == grouping->args.end()) {
+    return nullptr;
+  }
+  return Make(ProjectNode{.input = sets->input,
+                          .columns = {sets->keys.at(*key)},
+                          .ids = {item->id},
+                          .span = sets->span});
 }
 
 // A WHERE that only reads the binding lets the whole grouped block depend on
@@ -6948,16 +6991,20 @@ arrow::Result<Rewritten> CorrelatedDomainJoin(const Correlation& correlation,
                : correlation.Refuse(
                      "with a potentially failing or order-sensitive set-operation input");
   }
-  if (mixed_grouping && GuaranteedGroupingRows(*dependent.right) > 0) {
+  const bool existence = correlation.mode == Mode::kLift && !dependent.membership;
+  if (mixed_grouping && existence && GuaranteedGroupingRows(*dependent.right) > 0) {
     return Rewritten{.node = FixedExistence(correlation, true), .right = nullptr};
   }
-  if (mixed_grouping) {
-    if (auto detail = DetailGroupingInput(dependent.right)) {
+  const BoundColumn* detail_item = dependent.kind == JoinKind::kSemi && dependent.membership
+                                       ? &dependent.membership->right
+                                       : nullptr;
+  if (mixed_grouping && (existence || detail_item != nullptr)) {
+    if (const auto detail = DetailGroupingInput(dependent.right, detail_item)) {
       LogicalNodePtr declined;
       if (const auto spine = Descend(Mode::kLift, detail, &declined, correlation.outer)) {
         ARROW_ASSIGN_OR_RAISE(const auto conjuncts, ConjunctsOf(correlation, *spine));
-        // Keep the domain's computed-key normalization for equalities a plain
-        // existence join would evaluate as a residual.
+        // Keep the domain's computed-key normalization when the lifted join
+        // would leave an equality as a residual.
         if (std::ranges::none_of(conjuncts, [&](const ExprPtr* expr) {
               return IsEquality(**expr) && !AsKey(**expr, correlation.outer);
             })) {
@@ -7008,7 +7055,7 @@ arrow::Result<Rewritten> CorrelatedDomainJoin(const Correlation& correlation,
   DomainBindings domain(domain_correlation, std::move(source), columns, carry_through_joins,
                         mixed_grouping);
   int64_t witness_limit = Traits(dependent.kind).single_match ? 2 : 0;
-  if (correlation.mode == Mode::kLift && !dependent.membership) {
+  if (existence) {
     if (carry_through_joins) {
       if (auto left = IndependentLeftExistence(dependent.right)) {
         // The safety proof above covers both inputs and the ON predicate.
@@ -7104,11 +7151,8 @@ bool HasCorrelatedJoinInput(const LogicalNode& node) {
       InputsOf(node), [](const LogicalNodePtr& input) { return HasCorrelatedJoinInput(*input); });
 }
 
-arrow::Result<Rewritten> UnnestOrdinary(const Correlation& correlation) {
+arrow::Result<Rewritten> UnnestWithoutMixedGrouping(const Correlation& correlation) {
   const auto& join = correlation.join;
-  if (IsSetOperationRooted(*join.right)) {
-    return CorrelatedDomainJoin(correlation, /*carry_through_joins=*/false);
-  }
   if (join.membership.has_value()) {
     return MembershipJoin(correlation);
   }
@@ -7116,28 +7160,6 @@ arrow::Result<Rewritten> UnnestOrdinary(const Correlation& correlation) {
     return SingleJoin(correlation);
   }
   if (correlation.mode == Mode::kLift) {
-    if (const auto* sets = MixedGroupingBlock(*join.right)) {
-      if (FreeVariables(*sets).empty()) {
-        // Keep the existing plan when correlation only wraps an independent
-        // aggregate. A wrapper such as OFFSET may still need the domain.
-        const auto last_id = correlation.last_id;
-        const auto reported =
-            correlation.report == nullptr ? 0 : correlation.report->join_backs.size();
-        auto ordinary = ExistsJoin(correlation);
-        const auto detail = GetSqlError(ordinary.status());
-        const bool unresolved =
-            ordinary.ok() && ordinary->right != nullptr && !FreeVariables(*ordinary->right).empty();
-        if (!unresolved && (!detail || detail->kind() != SqlErrorDetail::Kind::kUnsupported)) {
-          return ordinary;
-        }
-        correlation.last_id = last_id;
-        if (correlation.report != nullptr) {
-          correlation.report->join_backs.resize(reported);
-        }
-      }
-      return CorrelatedDomainJoin(correlation, /*carry_through_joins=*/true,
-                                  /*mixed_grouping=*/true);
-    }
     return ExistsJoin(correlation);
   }
   LogicalNodePtr declined;
@@ -7150,6 +7172,36 @@ arrow::Result<Rewritten> UnnestOrdinary(const Correlation& correlation) {
     return correlation.Refuse("whose HAVING holds an IN subquery");
   }
   return correlation.RefuseShape();
+}
+
+arrow::Result<Rewritten> UnnestOrdinary(const Correlation& correlation) {
+  const auto& input = correlation.join.right;
+  if (IsSetOperationRooted(*input)) {
+    const bool mixed_grouping = HasCorrelatedMixedGrouping(input);
+    return CorrelatedDomainJoin(correlation, /*carry_through_joins=*/mixed_grouping,
+                                mixed_grouping);
+  }
+  const auto* sets = MixedGroupingBlock(*input);
+  if (sets == nullptr) {
+    return UnnestWithoutMixedGrouping(correlation);
+  }
+  if (FreeVariables(*sets).empty()) {
+    // Keep an ordinary join when correlation only wraps an independent aggregate.
+    const auto last_id = correlation.last_id;
+    const auto reported = correlation.report == nullptr ? 0 : correlation.report->join_backs.size();
+    auto ordinary = UnnestWithoutMixedGrouping(correlation);
+    const auto detail = GetSqlError(ordinary.status());
+    const bool unresolved =
+        ordinary.ok() && ordinary->right != nullptr && !FreeVariables(*ordinary->right).empty();
+    if (!unresolved && (!detail || detail->kind() != SqlErrorDetail::Kind::kUnsupported)) {
+      return ordinary;
+    }
+    correlation.last_id = last_id;
+    if (correlation.report != nullptr) {
+      correlation.report->join_backs.resize(reported);
+    }
+  }
+  return CorrelatedDomainJoin(correlation, /*carry_through_joins=*/true, /*mixed_grouping=*/true);
 }
 
 // The dependent join's rule: its mode, the descent, the mode's rewrite, then Lemma 3.1's check.
