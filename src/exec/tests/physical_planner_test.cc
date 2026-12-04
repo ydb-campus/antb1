@@ -165,7 +165,7 @@ TEST_F(PhysicalPlannerTest, DeferredWindowHasNoPhysicalExecutionPath) {
       const auto detail = plan::GetSqlError(result.status());
       ASSERT_NE(detail, nullptr);
       EXPECT_EQ(detail->kind(), plan::SqlErrorDetail::Kind::kUnsupported);
-      const auto phase = kind == plan::WindowCall::Kind::kAggregate ? "W6–W8" : "W8";
+      const std::string_view phase = kind == plan::WindowCall::Kind::kAggregate ? "W6–W8" : "W8";
       EXPECT_NE(result.status().message().find(phase), std::string::npos);
       EXPECT_EQ(table->scans(), 0);
     }
