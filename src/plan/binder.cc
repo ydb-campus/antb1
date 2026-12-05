@@ -1129,28 +1129,6 @@ std::optional<Rejection> DeferredWindow(const sql::WindowCall& call) {
   if (!ranking && !WindowAggregate(call)) {
     return refuse(call.name_span, "W11h: this window function is not supported");
   }
-  // An ordinary aggregate retains its existing input stage and argument capabilities. Only a
-  // subquery evaluated as a window operand itself needs the new W11f position.
-  const auto direct_subquery = [](this const auto& self,
-                                  const sql::Expr& expr) -> std::optional<SourceSpan> {
-    if (std::holds_alternative<sql::AggregateCall>(expr)) {
-      return std::nullopt;
-    }
-    if (std::holds_alternative<sql::SubqueryExpr>(expr)) {
-      return expr.span();
-    }
-    for (const sql::Expr* child : sql::ChildExpressions(expr)) {
-      if (auto found = self(*child)) {
-        return found;
-      }
-    }
-    return std::nullopt;
-  };
-  for (const sql::Expr* child : sql::WindowOperands(call)) {
-    if (auto span = direct_subquery(*child)) {
-      return refuse(*span, "W11f: subqueries in window operands are not supported");
-    }
-  }
   if (spec.frame) {
     const sql::WindowFrame& frame = *spec.frame;
     if (frame.exclusion != sql::WindowExclusion::kOmitted) {
@@ -1236,7 +1214,7 @@ struct FirstUnsupportedOf {
       if (filter && FilterConstant(*child)) {
         continue;
       }
-      auto refusal = filter ? RejectCondition(*child, /*having=*/true)
+      auto refusal = filter ? RejectCondition(*child, /*having=*/true, /*values=*/true)
                             : FirstUnsupported(*child, values, where);
       if (refusal) {
         if (!refusal->message.starts_with('W')) {
@@ -3735,6 +3713,9 @@ class Binder {
       if (stored_as_float != nullptr) {
         *stored_as_float = typed.stored_as_float;
       }
+      if (dry_run_) {
+        return BoundColumn{.name = typed.expr->name, .type = typed.expr->type};
+      }
       return ComputedColumn(typed, window_exprs_, window_ids_);
     };
     bool argument_float = false;
@@ -3776,12 +3757,14 @@ class Binder {
       aggregate_filter_ = previous_filter;
       window_input_ = previous;
       ARROW_ASSIGN_OR_RAISE(auto typed, std::move(filter));
-      const auto argument =
-          bound.arguments.empty() ? std::nullopt : std::optional{bound.arguments.front()};
-      bound.arguments = {FilteredArgument(argument, std::move(typed.expr), window_exprs_,
-                                          window_ids_, window_masks_)};
-      if (bound.aggregate == AggKind::kCountStar) {
-        bound.aggregate = AggKind::kCount;
+      if (!dry_run_) {
+        const auto argument =
+            bound.arguments.empty() ? std::nullopt : std::optional{bound.arguments.front()};
+        bound.arguments = {FilteredArgument(argument, std::move(typed.expr), window_exprs_,
+                                            window_ids_, window_masks_)};
+        if (bound.aggregate == AggKind::kCountStar) {
+          bound.aggregate = AggKind::kCount;
+        }
       }
     }
     for (const sql::Expr& expr : call.specification.partition_by) {
@@ -3807,11 +3790,15 @@ class Binder {
                        .name = std::move(bound.name)});
     }
     bound.id = ids_.Next();
-    windows_.push_back(bound);
-    window_written_.push_back(call);
     const bool float_result =
         argument_float && (bound.aggregate == AggKind::kMin || bound.aggregate == AggKind::kMax);
-    window_float_.push_back(float_result);
+    // EXISTS can discard the selected window after checking its operand types.
+    // Its dry-run subqueries have no input columns to put in the plan.
+    if (!dry_run_) {
+      windows_.push_back(bound);
+      window_written_.push_back(call);
+      window_float_.push_back(float_result);
+    }
     return ColumnLeaf(bound.id, bound.type, bound.name, float_result);
   }
 
@@ -4377,6 +4364,7 @@ class Binder {
   Typed PlantValue(const sql::SubqueryExpr& s, SubqueryBlock block, bool group);
   // The value of a subquery written alike in the same slot before, or nullptr.
   struct BoundValue;
+  enum class ValueStage : std::uint8_t { kQueryBlock, kBeforeWindow, kAfterWindow };
   enum class AliasLookup : std::uint8_t { kSameClause, kValidated };
   [[nodiscard]] BoundValue* FindValue(const sql::SubqueryExpr& s, bool group,
                                       const std::function<bool(const BoundValue&)>& also = nullptr,
@@ -5074,16 +5062,29 @@ class Binder {
   ComputeNode window_masks_;
   std::vector<ExprPtr> window_exprs_;
   std::vector<ColumnId> window_ids_;
+  std::vector<SlotEntry> window_input_slot_;
   std::vector<SlotEntry> window_slot_;
+  bool PreWindow() const { return window_input_ && !aggregate_argument_ && !lookup_only_; }
   bool PostWindow() const {
     return has_windows_ && !aggregate_argument_ && !window_input_ && !lookup_only_ &&
            (clause_ == Clause::kSelect || clause_ == Clause::kOrderBy);
   }
-  std::vector<SlotEntry>& ValueSlot(bool group) {
-    if (PostWindow()) {
-      return window_slot_;
+  ValueStage SubqueryStage() const {
+    if (PreWindow()) {
+      return ValueStage::kBeforeWindow;
     }
-    return group ? group_slot_ : RowSlot();
+    return PostWindow() ? ValueStage::kAfterWindow : ValueStage::kQueryBlock;
+  }
+  std::vector<SlotEntry>& ValueSlot(bool group) {
+    switch (SubqueryStage()) {
+      case ValueStage::kBeforeWindow:
+        return window_input_slot_;
+      case ValueStage::kAfterWindow:
+        return window_slot_;
+      case ValueStage::kQueryBlock:
+        return group ? group_slot_ : RowSlot();
+    }
+    std::unreachable();
   }
 
   ComputeNode aggregate_masks_;
@@ -5133,7 +5134,7 @@ class Binder {
   // and NOT IN share it.
   struct BoundValue {
     std::optional<std::size_t> block;  // the block whose per-row slot holds it; none: HAVING's
-    bool post_window = false;
+    ValueStage stage = ValueStage::kQueryBlock;
     sql::SubqueryExpr written;  // a copy: the first binding is often of a temporary
     Typed value;
     ExprPtr probe;  // a mark's bound probe; null for a value
@@ -5156,9 +5157,9 @@ class Binder {
     }
 
     [[nodiscard]] bool MatchesMembership(const sql::SubqueryExpr& query, const Expr& operand,
-                                         std::optional<std::size_t> slot, bool window) const {
-      return block == slot && post_window == window && probe != nullptr &&
-             SameExpr(*probe, operand) && sql::EqualIgnoringSpans(*written.query, *query.query);
+                                         std::optional<std::size_t> slot, ValueStage at) const {
+      return block == slot && stage == at && probe != nullptr && SameExpr(*probe, operand) &&
+             sql::EqualIgnoringSpans(*written.query, *query.query);
     }
   };
   std::vector<BoundValue> values_;
@@ -7680,7 +7681,7 @@ arrow::Result<Binder::SubqueryBlock> Binder::BindSubqueryBlock(const SubqueryCon
         return forwarded_aggregate_ids_.contains(id) ||
                std::ranges::contains(forwarded_aggregates, id);
       });
-  if (correlated && (PostWindow() || window_input_ || sql::WindowSpan(*form.subquery->query))) {
+  if (correlated && (PostWindow() || PreWindow() || sql::WindowSpan(*form.subquery->query))) {
     return UnsupportedError("W11g/SQ17: correlated window compositions are not supported",
                             form.subquery->op_span);
   }
@@ -7933,7 +7934,7 @@ arrow::Status Binder::JoinSubquery(const sql::Expr& conjunct, const SubqueryConj
     // mark has no other consumer.
     const auto known = std::ranges::find_if(values_, [&](const BoundValue& value) {
       return value.MatchesMembership(*form.subquery, *bound.expr, std::nullopt,
-                                     /*window=*/false) &&
+                                     ValueStage::kQueryBlock) &&
              value.free == block.free;
     });
     SlotFilter filter{.exprs = {}, .ids = {}, .filter = {}, .span = conjunct.span()};
@@ -8290,7 +8291,7 @@ Binder::BoundValue* Binder::FindValue(const sql::SubqueryExpr& s, bool group,
                                       AliasLookup alias_lookup) {
   const std::optional<std::size_t> block = group ? std::nullopt : std::optional(RowBlock());
   const auto found = std::ranges::find_if(values_, [&](const BoundValue& bound) {
-    return bound.post_window == PostWindow() && bound.block == block &&
+    return bound.stage == SubqueryStage() && bound.block == block &&
            (alias_lookup == AliasLookup::kValidated || bound.AliasScopeMatches(clause_)) &&
            SameSubquery(bound.written, s) && (!also || also(bound));
   });
@@ -8458,7 +8459,7 @@ Typed Binder::PlantValue(const sql::SubqueryExpr& s, SubqueryBlock block, bool g
   }
   values_.push_back(
       BoundValue{.block = group ? std::nullopt : std::optional(RowBlock()),
-                 .post_window = PostWindow(),
+                 .stage = SubqueryStage(),
                  .written = s,
                  .value = value,
                  .probe = nullptr,
@@ -8572,7 +8573,7 @@ arrow::Result<Typed> Binder::MarkValue(const sql::SubqueryExpr& s, const BindFn&
   written.negated = false;
   const std::optional<std::size_t> block = group ? std::nullopt : std::optional(RowBlock());
   const auto same_mark = [&](const BoundValue& bound) {
-    return bound.MatchesMembership(written, *probe.expr, block, PostWindow());
+    return bound.MatchesMembership(written, *probe.expr, block, SubqueryStage());
   };
   const bool grouped_value = group && shape_ == Shape::kGrouped;
   const bool in_having = clause_ == Clause::kHaving;
@@ -8675,7 +8676,7 @@ arrow::Result<Typed> Binder::MarkValue(const sql::SubqueryExpr& s, const BindFn&
   InKeys(join, typed, bound, type, s.span);
   Typed value = ColumnLeaf(join.mark, LogicalType::kBoolean, name, /*stored_as_float=*/false);
   const LogicalNode* const right = join.right.get();  // after InKeys, before the join moves
-  const bool deferred = deferring_ && !PostWindow();
+  const bool deferred = deferring_ && SubqueryStage() == ValueStage::kQueryBlock;
   if (deferred) {
     ANTB1_CHECK(!padded_unit_.has_value());  // the select list binds outside every ON
     (group ? group_tail_ : row_tail_).emplace_back(std::move(join));
@@ -8684,7 +8685,7 @@ arrow::Result<Typed> Binder::MarkValue(const sql::SubqueryExpr& s, const BindFn&
   }
   values_.push_back(
       BoundValue{.block = block,
-                 .post_window = PostWindow(),
+                 .stage = SubqueryStage(),
                  .written = std::move(written),
                  .value = value,
                  .probe = probe.expr,
@@ -10732,6 +10733,7 @@ arrow::Result<LogicalPlan> Binder::Assemble() {
     // in a layer of its own, from the aggregation's columns.
     node = SlotNodes(std::move(node), group_slot_, options_.build_side_ratio);
     node = SlotNodes(std::move(node), group_tail_, options_.build_side_ratio);
+    node = SlotNodes(std::move(node), window_input_slot_, options_.build_side_ratio);
     if (!window_exprs_.empty()) {
       node = Make(ComputeNode{.input = std::move(node),
                               .exprs = window_exprs_,
@@ -12126,9 +12128,8 @@ arrow::Status RefuseWindowExecution(const sql::SelectStatement& statement) {
   }
   const auto refuse = [](this const auto& self, const sql::Expr& expr) -> arrow::Status {
     if (std::holds_alternative<sql::WindowCall>(expr)) {
-      // Unused CTE bodies have not been bound. Apply the same operand capability checks as
-      // reachable blocks without resolving their names; ordinary aggregate subquery values
-      // keep their existing support, while direct window subqueries remain W11f.
+      // Unused CTE bodies have not been bound. Apply the syntax-based capability
+      // checks without resolving their names.
       if (auto deferred = FirstUnsupported(expr, /*values=*/true)) {
         return Reject(*deferred);
       }

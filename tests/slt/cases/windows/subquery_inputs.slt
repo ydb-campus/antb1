@@ -1,0 +1,139 @@
+# Scalar arguments include an independent value and a scalar over no rows.
+# The two SUMs and COUNT still read all input rows in the selected window.
+query IIII nosort
+SELECT o.id,
+       SUM(o.id + (SELECT MAX(i.id) FROM edge i WHERE i.id < 3)) OVER (),
+       MIN(o.id - (SELECT MAX(i.id) FROM edge i WHERE i.id < 3)) OVER (),
+       COUNT(o.id + (SELECT i.id FROM edge i WHERE i.id < 0)) OVER ()
+FROM edge o WHERE o.id < 4 ORDER BY o.id
+----
+INTEGER	HUGEINT	INTEGER	BIGINT
+0	14	-2	0
+1	14	-2	0
+2	14	-2	0
+3	14	-2	0
+
+# The membership mark is needed to form the partitions. The scalar in the
+# window order expression shares the pre-window stage.
+query II nosort
+SELECT o.id, ROW_NUMBER() OVER (
+  PARTITION BY CASE WHEN o.i16 IN (SELECT i.i16 FROM edge i WHERE i.id IN (1, 4, 5))
+                    THEN 1 ELSE 0 END
+  ORDER BY (SELECT MAX(i.id) FROM edge i) - o.id)
+FROM edge o WHERE o.id < 7 ORDER BY o.id
+----
+INTEGER	BIGINT
+0	5
+1	2
+2	4
+3	3
+4	1
+5	2
+6	1
+
+# A filter consumes its mark and scalar before each running frame aggregates.
+query III nosort
+SELECT o.id,
+       SUM(o.id) FILTER (WHERE o.i16 NOT IN (SELECT i.i16 FROM edge i WHERE i.id IN (4, 5))
+                         OR o.id < (SELECT MAX(i.id) FROM edge i WHERE i.id < 2))
+                 OVER (ORDER BY o.id ROWS UNBOUNDED PRECEDING),
+       COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM edge i WHERE i.id < 0)) OVER ()
+FROM edge o WHERE o.id < 7 ORDER BY o.id
+----
+INTEGER	HUGEINT	BIGINT
+0	0	0
+1	0	0
+2	0	0
+3	0	0
+4	0	0
+5	0	0
+6	0	0
+
+# HAVING narrows the window input. The identical scalar also appears in an
+# ordinary aggregate argument and again in a window result's expression.
+query III nosort
+SELECT o.i16,
+       SUM(o.id + (SELECT MAX(i.id) FROM edge i WHERE i.id < 2)),
+       SUM(COUNT(*) + (SELECT MAX(i.id) FROM edge i WHERE i.id < 2)) OVER ()
+         + (SELECT MAX(i.id) FROM edge i WHERE i.id < 2)
+FROM edge o GROUP BY o.i16 HAVING COUNT(*) > 1 ORDER BY o.i16 NULLS LAST
+----
+SMALLINT	HUGEINT	HUGEINT
+NULL	15	4
+
+# A mark over grouped rows must read the aggregate output. As a filter on the
+# window aggregate it leaves all the groups and their partition positions intact.
+query II nosort
+SELECT o.i16,
+       COUNT(*) FILTER (WHERE COUNT(*) IN (SELECT i.id FROM edge i WHERE i.id = 2))
+         OVER ()
+FROM edge o GROUP BY o.i16 ORDER BY o.i16 NULLS LAST
+----
+SMALLINT	BIGINT
+-32768	1
+-12345	1
+-100	1
+-1	1
+0	1
+1	1
+7	1
+100	1
+12345	1
+32767	1
+NULL	1
+
+# Final ORDER BY can introduce a window and its own operand stage.
+query I nosort
+SELECT o.id FROM edge o WHERE o.id < 4
+ORDER BY ROW_NUMBER() OVER (ORDER BY (SELECT MAX(i.id) FROM edge i) - o.id), o.id
+----
+INTEGER
+3
+2
+1
+0
+
+# The scalar in the ordinary aggregate reads base rows. It retains that
+# binding when the ordinary aggregate's result is used only by the window.
+query I nosort
+SELECT COUNT(*) FILTER (
+    WHERE SUM(o.id + (SELECT MAX(j.id) FROM edge j WHERE j.id = o.id))
+        > (SELECT MAX(k.id) FROM edge k)
+  ) OVER ()
+FROM edge o WHERE o.id < 5
+----
+BIGINT
+1
+
+statement error More than one row returned by a subquery used as an expression
+SELECT SUM(o.id + (SELECT i.id FROM edge i WHERE i.id < 2)) OVER () FROM edge o
+
+statement error More than one row returned by a subquery used as an expression
+SELECT COUNT(*) FILTER (WHERE o.id < 0 AND
+  o.id < (SELECT i.id FROM edge i WHERE i.id < 2)) OVER () FROM edge o
+
+statement error More than one row returned by a subquery used as an expression
+SELECT RANK() OVER (PARTITION BY (SELECT i.id FROM edge i WHERE i.id < 2)) FROM edge o
+
+# Excluding every row from a window aggregate still evaluates its argument.
+statement error More than one row returned by a subquery used as an expression
+SELECT SUM(o.id + (SELECT i.id FROM edge i WHERE i.id < 2)) FILTER (WHERE FALSE) OVER ()
+FROM edge o WHERE o.id = 1
+
+# EXISTS can discard the whole window and its checked scalar operand.
+query I nosort
+SELECT COUNT(*) FROM edge o WHERE EXISTS (
+  SELECT SUM(i.id + (SELECT j.id FROM edge j)) OVER () FROM edge i
+)
+----
+BIGINT
+12
+
+query I nosort
+SELECT COUNT(*) FROM edge o WHERE EXISTS (
+  SELECT COUNT(*) FILTER (WHERE i.id > (SELECT j.id FROM edge j)) OVER ()
+  FROM edge i
+)
+----
+BIGINT
+12

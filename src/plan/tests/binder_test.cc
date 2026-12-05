@@ -11918,9 +11918,7 @@ TEST(WindowBinding, AggregateFiltersKeepTheirScopeBoundaries) {
                   "SQ17"},
         std::pair{"SELECT COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM u WHERE u.i16 = t.i16)) "
                   "OVER () FROM t",
-                  "W11f"},
-        std::pair{"SELECT COUNT(*) FILTER (WHERE i16 < (SELECT MAX(i16) FROM u)) OVER () FROM t",
-                  "W11f"},
+                  "W11g"},
         std::pair{"SELECT COUNT(*) FILTER (WHERE i16) OVER () FROM t", "W11b"},
         std::pair{"SELECT i16 AS z, COUNT(*) FILTER (WHERE z > 0) FROM t GROUP BY z",
                   "SELECT aliases"},
@@ -12242,6 +12240,25 @@ TEST(WindowBinding, SubqueryStagesAreIsolated) {
   }
 }
 
+TEST(WindowBinding, WindowInputsBindBetweenAggregationAndWindow) {
+  const auto plan = BindSql(
+      "SELECT SUM(t.i16 + (SELECT MAX(i16) FROM u)), "
+      "SUM(SUM(t.i16) + (SELECT MAX(i16) FROM u)) OVER () + (SELECT MAX(i16) FROM u) FROM t",
+      MakeCatalog());
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  EXPECT_TRUE(FreeVariables(*plan->root).empty());
+  EXPECT_EQ(PositionMismatch(*plan), std::nullopt);
+  const auto explained = Explain(*plan);
+  const auto window = explained.find("Window");
+  ASSERT_NE(window, std::string::npos) << explained;
+  const auto aggregate = explained.find("Aggregate", window);
+  EXPECT_LT(explained.find("Join"), window) << explained;
+  EXPECT_LT(explained.find("Join", window), aggregate) << explained;
+  EXPECT_LT(aggregate, explained.rfind("Join")) << explained;
+  const auto optimized = Optimize(*plan);
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+}
+
 TEST(WindowBinding, GroupKeysMatchTheirPreWindowSubqueryStage) {
   auto plan = BindSql(
       "SELECT i16 + (SELECT MAX(i16) FROM u), RANK() OVER () FROM t "
@@ -12256,6 +12273,7 @@ TEST(WindowBinding, GroupKeysMatchTheirPreWindowSubqueryStage) {
 TEST(WindowBinding, OrdinaryAggregateArgumentsKeepTheirInputSubqueryStage) {
   for (const char* text :
        {"SELECT SUM(SUM(i16 + (SELECT MAX(i16) FROM u))) OVER () FROM t",
+        "SELECT SUM(SUM(i16 + (SELECT MAX(u.i16) FROM u WHERE u.i16 = t.i16))) OVER () FROM t",
         "SELECT RANK() OVER (ORDER BY SUM(i16 + (SELECT MAX(i16) FROM u))) FROM t"}) {
     auto plan = BindSql(text, MakeCatalog());
     ASSERT_TRUE(plan.ok()) << text << ": " << plan.status();
@@ -12301,11 +12319,13 @@ TEST(WindowBinding, InvalidCoreAndDeferredOwners) {
            {"SELECT NTH_VALUE(i16, 2) FROM LAST OVER () FROM t", "W9d"},
            {"SELECT SUM(ALL i16) OVER () FROM t", "W10a"},
            {"SELECT SUM(1) OVER () FROM t", "W11a"},
+           {"SELECT SUM((SELECT MAX(i16) FROM u)) OVER () FROM t", "W11a"},
            {"SELECT RANK() OVER (ORDER BY i16 > 0) FROM t", "W11b"},
            {"SELECT RANK() OVER (PARTITION BY i16 IS NULL) FROM t", "W11b"},
            {"SELECT RANK() OVER (ORDER BY md5(s)) FROM t", "W11e"},
-           {"SELECT SUM(i16 + (SELECT MAX(i16) FROM u)) OVER () FROM t", "W11f"},
-           {"SELECT SUM(SUM(i16 + (SELECT MAX(u.i16) FROM u WHERE u.i16 = t.i16))) OVER () FROM t",
+           {"SELECT SUM(i16 + (SELECT MAX(u.i16) FROM u WHERE u.i16 = t.i16)) OVER () FROM t",
+            "W11g"},
+           {"SELECT RANK() OVER (ORDER BY (SELECT MAX(u.i16) FROM u WHERE u.i16 = t.i16)) FROM t",
             "W11g"},
            {"SELECT RANK() OVER () + (SELECT MAX(u.i16) FROM u WHERE u.i16 = t.i16) FROM t",
             "W11g"},

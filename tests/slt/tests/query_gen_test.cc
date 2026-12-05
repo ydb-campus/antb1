@@ -259,6 +259,28 @@ TEST(QueryGenerator, AggregateFiltersHaveAnIndependentStream) {
   }
 }
 
+TEST(QueryGenerator, WindowSubqueriesHaveAnIndependentStream) {
+  const auto with = MakeOver(Tables(), 519, {.supported = kSupportedFeatures, .target_percent = 0});
+  const auto without = MakeOver(
+      Tables(), 519,
+      {.supported = kSupportedFeatures.Minus({Feature::kWindowSubqueries}), .target_percent = 0});
+  FeatureSet seen;
+  for (uint64_t i = 0; i < 2500; ++i) {
+    const auto query = with.Generate(i);
+    const auto plain = without.Generate(i);
+    if (!query.features.Has(Feature::kWindowSubqueries)) {
+      EXPECT_EQ(query.sql, plain.sql) << i;
+      continue;
+    }
+    EXPECT_LE(query.row_bound, 1024);
+    EXPECT_TRUE(sql::Parse(query.sql).has_value()) << query.sql;
+    EXPECT_TRUE(query.sql.contains("(SELECT MAX(")) << query.sql;
+    seen.Add(query.features);
+  }
+  EXPECT_TRUE(seen.Has(Feature::kCase));
+  EXPECT_TRUE(seen.Has(Feature::kWindowFilter));
+}
+
 TEST(QueryGenerator, CorrelatedAggregateFiltersHaveAnIndependentStream) {
   auto tables = BoundedMembershipTables();
   for (auto& table : tables) {

@@ -232,6 +232,7 @@ enum class Feature : std::uint8_t {
   kWindowDirection,       // W9d: parsed, execution and independent generator pending
   kWindowQuantifier,      // W10a: parsed, execution and independent generator pending
   kWindowFilter,          // W10b: aggregate FILTER and supported window frames
+  kWindowSubqueries,      // W11f: uncorrelated subqueries in window inputs
   kKeyedDomainAggregate,  // SQ9: a second outer column in a correlated aggregate inequality
   // SQ9: a scalar aggregate whose correlation has no equality key.
   kKeylessDomainAggregate,
@@ -574,6 +575,8 @@ constexpr std::string_view FeatureName(Feature feature) {
       return "window_quantifier";
     case Feature::kWindowFilter:
       return "window_filter";
+    case Feature::kWindowSubqueries:
+      return "window_subqueries";
     case Feature::kRecursiveCte:
       return "recursive_cte";
   }
@@ -697,6 +700,7 @@ inline constexpr FeatureSet kSupportedFeatures = {
     Feature::kWindowRowNumber,
     Feature::kWindowRowsPrefix,
     Feature::kWindowFilter,
+    Feature::kWindowSubqueries,
     Feature::kOrderedScalarSlice,
     Feature::kPerBindingSlice,
     Feature::kCorrelatedAggregateFilter,
