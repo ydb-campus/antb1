@@ -844,6 +844,34 @@ std::optional<GeneratedQuery> PerBindingSliceQuery(const GenTable& outer, const 
   return q;
 }
 
+bool IsDirectInteger(const GenColumn& column) {
+  return column.kind == ValueKind::kInteger && !column.via_override;
+}
+
+struct IntegerRef {
+  const GenTable* inner;
+  const GenColumn* outer_key;
+  const GenColumn* inner_key;
+};
+
+std::optional<IntegerRef> BoundedIntegerRef(const std::vector<GenTable>& tables,
+                                            const GenTable& outer, const GenRef& ref) {
+  const auto inner = std::ranges::find(tables, ref.table, &GenTable::name);
+  if (inner == tables.end() || inner->rows > 4096 || ref.columns.size() != 1 ||
+      ref.ref_columns.size() != 1) {
+    return std::nullopt;
+  }
+  const auto outer_key = std::ranges::find(outer.columns, ref.columns.front(), &GenColumn::name);
+  const auto inner_key =
+      std::ranges::find(inner->columns, ref.ref_columns.front(), &GenColumn::name);
+  if (outer_key == outer.columns.end() || inner_key == inner->columns.end() ||
+      !IsDirectInteger(*outer_key) || !IsDirectInteger(*inner_key) ||
+      outer_key->min != inner_key->min || outer_key->max != inner_key->max) {
+    return std::nullopt;
+  }
+  return IntegerRef{.inner = &*inner, .outer_key = &*outer_key, .inner_key = &*inner_key};
+}
+
 std::optional<GeneratedQuery> CorrelatedSliceQuery(const std::vector<GenTable>& tables,
                                                    FeatureSet allowed, Feature feature, Rng& rng) {
   const FeatureSet required = {feature,
@@ -867,28 +895,17 @@ std::optional<GeneratedQuery> CorrelatedSliceQuery(const std::vector<GenTable>& 
     return std::nullopt;
   }
   const auto& ref = rng.Pick(outer.refs);
-  const auto inner = std::ranges::find(tables, ref.table, &GenTable::name);
-  if (inner == tables.end() || inner->rows > 4096 || ref.columns.size() != 1 ||
-      ref.ref_columns.size() != 1) {
+  const auto key = BoundedIntegerRef(tables, outer, ref);
+  if (!key) {
     return std::nullopt;
   }
-  const auto integer = [](const GenColumn& column) {
-    return column.kind == ValueKind::kInteger && !column.via_override;
-  };
-  const auto outer_key = std::ranges::find(outer.columns, ref.columns.front(), &GenColumn::name);
-  const auto inner_key =
-      std::ranges::find(inner->columns, ref.ref_columns.front(), &GenColumn::name);
-  if (outer_key == outer.columns.end() || inner_key == inner->columns.end() ||
-      !integer(*outer_key) || !integer(*inner_key) || outer_key->min != inner_key->min ||
-      outer_key->max != inner_key->max) {
-    return std::nullopt;
-  }
+  const auto [inner, outer_key, inner_key] = *key;
   if (feature == Feature::kPerBindingSlice) {
     return PerBindingSliceQuery(outer, *inner, *outer_key, *inner_key, required, allowed, rng);
   }
   std::vector<const GenColumn*> integers;
   for (const auto& column : inner->columns) {
-    if (integer(column)) {
+    if (IsDirectInteger(column)) {
       integers.push_back(&column);
     }
   }
@@ -926,6 +943,72 @@ std::optional<GeneratedQuery> CorrelatedSliceQuery(const std::vector<GenTable>& 
   }
   q.sql += ") FROM " + QuoteIdentifier(outer.name) + " AS o ORDER BY 1";
   return q;
+}
+
+std::optional<GeneratedQuery> CorrelatedAggregateFilterQuery(const std::vector<GenTable>& tables,
+                                                             FeatureSet allowed, Rng& rng) {
+  const FeatureSet required = {Feature::kCorrelatedAggregateFilter,
+                               Feature::kWindowFilter,
+                               Feature::kTableName,
+                               Feature::kQuotedIdentifier,
+                               Feature::kTableAlias,
+                               Feature::kQualifiedName,
+                               Feature::kColumns,
+                               Feature::kIntegerColumns,
+                               Feature::kCountStar,
+                               Feature::kIntegerLiteral,
+                               Feature::kWhere,
+                               Feature::kCompareColumns};
+  if (!allowed.Contains(required) || !rng.Percent(1)) {
+    return std::nullopt;
+  }
+  const auto& table = rng.Pick(tables);
+  if (table.rows > 1024 || table.refs.empty()) {
+    return std::nullopt;
+  }
+  const auto key = BoundedIntegerRef(tables, table, rng.Pick(table.refs));
+  if (!key) {
+    return std::nullopt;
+  }
+  const std::string name = QuoteIdentifier(table.name);
+  const std::string column = QuoteIdentifier(key->inner_key->name);
+  const std::string outer_column = QuoteIdentifier(key->outer_key->name);
+  const bool null_equal = allowed.Has(Feature::kNullEqualKeys) && rng.Percent(50);
+  const std::string from =
+      std::format(" FROM {} AS i WHERE i.{} {} o.{}", QuoteIdentifier(key->inner->name), column,
+                  null_equal ? "IS NOT DISTINCT FROM" : "=", outer_column);
+  std::vector<std::pair<std::string, FeatureSet>> predicates{
+      {"(SELECT COUNT(*)" + from + ") > 1", {}}};
+  if (allowed.Has(Feature::kMax)) {
+    predicates.emplace_back("(SELECT MAX(i." + column + ")" + from + ") > 1",
+                            FeatureSet{Feature::kMax});
+  }
+  if (allowed.Has(Feature::kWhereAnd)) {
+    predicates.emplace_back("EXISTS (SELECT 1" + from + " AND i." + column + " > 1)",
+                            FeatureSet{Feature::kWhereAnd});
+  }
+  // The key decides which rows are in the set. A different column supplies
+  // their values, including NULLs and non-matches.
+  const auto member = std::ranges::find_if(key->inner->columns, [&](const GenColumn& item) {
+    return &item != key->inner_key && IsDirectInteger(item);
+  });
+  if (member != key->inner->columns.end()) {
+    predicates.emplace_back(
+        "o." + outer_column + " NOT IN (SELECT i." + QuoteIdentifier(member->name) + from + ")",
+        FeatureSet{});
+  }
+  const auto& [predicate, used] = rng.Pick(predicates);
+  auto features = required;
+  features.Add(used);
+  if (null_equal) {
+    features.Add(Feature::kNullEqualKeys);
+  }
+  return GeneratedQuery{
+      .sql = std::format("SELECT COUNT(*) FILTER (WHERE {}) FROM {} AS o", predicate, name),
+      .table = table.name,
+      .row_bound = table.rows,
+      .features = features,
+      .sort = SortMode::kRowSort};
 }
 
 std::optional<GeneratedQuery> AggregateFilterQuery(const GenTable& table, FeatureSet allowed,
@@ -9504,6 +9587,12 @@ GeneratedQuery QueryGenerator::Generate(uint64_t index) const {
     slice->index = index;
     slice->target_sample = target;
     return std::move(*slice);
+  }
+  Rng correlated_filter_rng(Mix(state ^ 0x737131372D466C74ULL));
+  if (auto filter = CorrelatedAggregateFilterQuery(tables_, allowed, correlated_filter_rng)) {
+    filter->index = index;
+    filter->target_sample = target;
+    return std::move(*filter);
   }
   // Make() proved that the supported set admits a query over these tables; All() is a superset.
   GeneratedQuery q =

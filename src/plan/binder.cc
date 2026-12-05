@@ -3667,12 +3667,24 @@ class Binder {
         bound.arg = std::move(column);
       }
       if (call.filter && !IsTrueFilterLiteral(**call.filter)) {
+        // An ordinary aggregate can feed a window, but its filter still reads
+        // the rows before grouping and uses their subquery slot.
+        const bool previous_window_input = std::exchange(window_input_, false);
         const bool previous_filter = std::exchange(aggregate_filter_, true);
+        const bool previous_correlation = std::exchange(filter_reads_correlated_value_, false);
+        const bool previous_probe = std::exchange(unsafe_filter_probe_, false);
         auto condition = BindAggregateFilter(
             **call.filter, [this](const sql::Expr& expr) { return BindInput(expr); },
             /*input=*/true);
         aggregate_filter_ = previous_filter;
+        window_input_ = previous_window_input;
+        const bool reads_correlated =
+            std::exchange(filter_reads_correlated_value_, previous_correlation);
+        const bool unsafe_probe = std::exchange(unsafe_filter_probe_, previous_probe);
         ARROW_ASSIGN_OR_RAISE(auto filter, std::move(condition));
+        if (reads_correlated && (unsafe_probe || !SafeFilterInput(*filter.expr))) {
+          failing_filter_subquery_ = call.filter_span;
+        }
         const bool float_arg = bound.arg && scope_.StoredAsFloat(bound.arg->id);
         auto masked = FilteredArgument(bound.arg, std::move(filter.expr), input_exprs_, input_ids_,
                                        aggregate_masks_);
@@ -4377,6 +4389,26 @@ class Binder {
   // Where a correlated value or EXISTS mark may stand (ADR 0041's SQ5 and SQ8): OK, or the
   // refusal of a place inside a padded unit's left input.
   [[nodiscard]] arrow::Status AdmitCorrelatedValue(const sql::SubqueryExpr& s) const;
+  [[nodiscard]] bool NeedsFilterSafetyProof() const { return aggregate_filter_ && outer_encloses_; }
+  [[nodiscard]] bool CheckFilterAliases() const {
+    return aggregate_filter_ && !window_input_ &&
+           (clause_ == Clause::kSelect || clause_ == Clause::kOrderBy) &&
+           std::ranges::any_of(stmt_.items,
+                               [](const auto& item) { return item.alias.has_value(); });
+  }
+  static bool SafeColumnSources(const Scope& scope, std::span<const ColumnId> columns) {
+    return std::ranges::all_of(columns, [&](ColumnId id) {
+      const auto at = scope.Find(id);
+      const auto* plan =
+          at ? std::get_if<PlanSource>(&scope.bindings()[at->binding].source()) : nullptr;
+      return plan == nullptr || SafeForEnclosingMembershipMark(plan->root);
+    });
+  }
+  [[nodiscard]] bool SafeFilterInput(const Expr& expr) const {
+    std::vector<ColumnId> columns;
+    CollectColumnIds(expr, columns);
+    return CanEvaluateOnUnmatchedRow(expr, nullptr) && SafeColumnSources(scope_, columns);
+  }
   // An IN subquery inside a condition (ADR 0041's SQ7): the BOOLEAN column of a null-aware mark
   // join of its probe and its set, in HAVING's slot (`group`) or else the per-row slot, bound once
   // per slot as a value is; NOT IN reads it under a NOT.
@@ -4673,6 +4705,39 @@ class Binder {
   [[nodiscard]] bool HasOnlyEnclosingGroupKeys() const;
   [[nodiscard]] bool SafeGroupedMembershipProbe(const Expr& expr) const;
 
+  [[nodiscard]] arrow::Status CheckEnclosingFilterAlias(const sql::ColumnRef& ref,
+                                                        const Scope* column_scope) const {
+    if (!ref.qualifier.empty()) {
+      return arrow::Status::OK();
+    }
+    for (const Scope* outer = scope_.outer(); outer != nullptr && outer != column_scope;
+         outer = outer->outer()) {
+      const auto aliases = outer->filter_aliases();
+      const auto items = std::views::reverse(aliases.items);
+      const auto alias = std::ranges::find_if(items, [&](const sql::SelectItem& item) {
+        return item.alias && AsciiLower(*item.alias) == AsciiLower(ref.name);
+      });
+      if (alias == items.end()) {
+        continue;
+      }
+      if (alias->span.offset + alias->span.length > aliases.before) {
+        return BindError(
+            std::format("SELECT alias '{}' cannot be referenced before it is defined", ref.name),
+            ref.span);
+      }
+      if (const auto* expr = alias->expr();
+          expr != nullptr && (ContainsAggregate(*expr) || sql::ContainsWindow(*expr))) {
+        return BindError(
+            std::format("SELECT alias '{}' refers to an aggregate or window function inside FILTER",
+                        ref.name),
+            ref.span);
+      }
+      return UnsupportedError("SELECT aliases in aggregate FILTER subqueries are not supported",
+                              ref.span);
+    }
+    return arrow::Status::OK();
+  }
+
   // Every name resolves through here, so that no clause can forget the visibility it binds in: an
   // ON sees only its own join group and the comma siblings before it (rule 10 of ADR 0022), every
   // other clause every binding. `visible_` holds the ON's while its conjuncts bind.
@@ -4704,6 +4769,7 @@ class Binder {
       }
     }
     const std::optional<Scope::OuterLookup> outer = scope_.LookUpOuter(ref);
+    ARROW_RETURN_NOT_OK(CheckEnclosingFilterAlias(ref, outer ? outer->scope : nullptr));
     if (enclosing_alias != nullptr) {
       return ResolveEnclosingSelectAlias(ref, *enclosing_alias, outer);
     }
@@ -4854,6 +4920,7 @@ class Binder {
   arrow::Status BindCorrelatedConjunct(const sql::Expr& conjunct);
 
   arrow::Result<LogicalPlan> Assemble();
+  bool UseExistenceJoinForBindingConstantCount(LogicalNodePtr& input);
   // A grouped HAVING may defer its probe proof until the grouping input is available.
   arrow::Status CheckMembershipProbe(const ExprPtr& expr, SourceSpan span, std::string_view message,
                                      bool use_group_bounds);
@@ -5113,6 +5180,9 @@ class Binder {
   // 23).
   bool aggregate_argument_ = false;
   bool aggregate_filter_ = false;
+  bool filter_reads_correlated_value_ = false;
+  bool unsafe_filter_probe_ = false;
+  std::optional<SourceSpan> failing_filter_subquery_;
   // The filter of the conjunct being bound that holds a value: where its operands are computed.
   SlotFilter* in_slot_ = nullptr;
 };
@@ -7541,8 +7611,12 @@ arrow::Result<Binder::SubqueryBlock> Binder::BindSubqueryBlock(const SubqueryCon
   // An enclosing aggregate can reenter this binder and bind another subquery.
   const auto previous_place = parent->subquery_place();
   const auto previous_group = parent->group_output();
+  const auto previous_aliases = parent->filter_aliases();
   parent->set_subquery_place(place);
   parent->set_group_output(std::nullopt);
+  if (parent == &scope_ && CheckFilterAliases()) {
+    parent->set_filter_aliases({.items = stmt_.items, .before = form.subquery->op_span.offset});
+  }
   bool used_group_alias = false;
   std::vector<ColumnId> forwarded_aggregates;
   const auto aliases = grouped_value
@@ -7569,6 +7643,7 @@ arrow::Result<Binder::SubqueryBlock> Binder::BindSubqueryBlock(const SubqueryCon
   auto inner =
       (*bind_block_)(*form.subquery->query, parent, visible, !form.scalar() ? &exists : nullptr);
   parent->set_group_output(previous_group);
+  parent->set_filter_aliases(previous_aliases);
   parent->set_subquery_place(previous_place);
   ARROW_ASSIGN_OR_RAISE(BoundBlock bound, std::move(inner));
   // A subquery whose plan reads ids its own nodes do not define is correlated, and becomes a
@@ -7588,9 +7663,17 @@ arrow::Result<Binder::SubqueryBlock> Binder::BindSubqueryBlock(const SubqueryCon
     }
   }
   const bool correlated = !free.empty();
-  if (correlated && aggregate_filter_) {
-    return UnsupportedError("SQ17: correlated subqueries in aggregate FILTER are not supported",
-                            form.subquery->op_span);
+  if (correlated && NeedsFilterSafetyProof()) {
+    filter_reads_correlated_value_ = true;
+    const auto* limit = std::get_if<LimitNode>(bound.plan.root.get());
+    const bool cardinality_check =
+        form.scalar() && !bound.global_aggregate &&
+        (limit == nullptr || limit->limit.value_or(2) > 1) &&
+        !AtMostOneGroupPerBinding(*bound.plan.root, free, /*allow_static=*/true);
+    if (cardinality_check || !SafeForEnclosingMembershipMark(bound.plan.root) ||
+        !SafeColumnSources(scope_, free)) {
+      failing_filter_subquery_ = form.subquery->op_span;
+    }
   }
   const bool reads_only_aggregates =
       shape_ == Shape::kGlobal && std::ranges::all_of(free, [&](ColumnId id) {
@@ -8224,10 +8307,6 @@ bool Binder::KeyReads(const Typed& value) const {
 }
 
 arrow::Status Binder::AdmitCorrelatedValue(const sql::SubqueryExpr& s) const {
-  if (aggregate_filter_) {
-    return UnsupportedError("SQ17: correlated subqueries in aggregate FILTER are not supported",
-                            s.op_span);
-  }
   // A correlated value stands where ADR 0041's consumer proof answers it, and a correlated EXISTS's
   // mark wherever its consumer is supported, below aggregation (SQ5 and SQ8a) or over grouped
   // columns (SQ13), but never inside a padded unit's left input.
@@ -8248,8 +8327,9 @@ arrow::Result<Typed> Binder::SubqueryValue(const sql::SubqueryExpr& s, bool grou
   // An uncorrelated value's text is its binding -- all its names resolve inside it -- so a text
   // written alike before is that value (decision 10). A text is uncorrelated in every place of a
   // block or in none, since the block's own names resolve first.
+  const bool check_aliases = CheckFilterAliases();
   if (const BoundValue* const known = FindValue(s, group);
-      known != nullptr && known->free.empty()) {
+      known != nullptr && known->free.empty() && !check_aliases) {
     return known->value;
   }
   if (lookup_only_) {
@@ -8283,7 +8363,8 @@ arrow::Result<Typed> Binder::SubqueryValue(const sql::SubqueryExpr& s, bool grou
   if (BoundValue* const same =
           FindValue(s, group,
                     [&](const BoundValue& bound) {
-                      return !bound.free.empty() && bound.on_position == on_position_ &&
+                      return !check_aliases && !NeedsFilterSafetyProof() && !bound.free.empty() &&
+                             bound.on_position == on_position_ &&
                              (!grouped_value || (in_having && bound.bound_in_having));
                     });
       same != nullptr) {
@@ -8297,8 +8378,7 @@ arrow::Result<Typed> Binder::SubqueryValue(const sql::SubqueryExpr& s, bool grou
     TakeFromTail(*same, group);
     return same->value;
   }
-  // Grouped subquery occurrences can see different select aliases in each clause. Resolve their
-  // names here before sharing a value with the same free variables.
+  // Resolve grouped names and check nested FILTER safety before reusing a matching binding.
   const SubqueryConjunct form{.subquery = &s, .other = nullptr, .negated = s.negated};
   ARROW_ASSIGN_OR_RAISE(SubqueryBlock bound, BindSubqueryBlock(form, group));
   if (dry_run_) {
@@ -8321,6 +8401,11 @@ arrow::Result<Typed> Binder::SubqueryValue(const sql::SubqueryExpr& s, bool grou
       bound_alike->bound_in_having |= in_having;
       TakeFromTail(*bound_alike, group);
       return bound_alike->value;
+    }
+  } else if (check_aliases) {
+    if (const auto* known =
+            FindValue(s, group, [](const BoundValue& value) { return value.free.empty(); })) {
+      return known->value;
     }
   }
   return PlantValue(s, std::move(bound), group);
@@ -8462,6 +8547,9 @@ arrow::Result<Typed> Binder::MarkValue(const sql::SubqueryExpr& s, const BindFn&
     ARROW_RETURN_NOT_OK(outer_probe());
   }
   ARROW_ASSIGN_OR_RAISE(const Typed probe, bind(operand));
+  if (NeedsFilterSafetyProof() && !SafeFilterInput(*probe.expr)) {
+    unsafe_filter_probe_ = true;
+  }
   if (aggregate) {
     ARROW_RETURN_NOT_OK(outer_probe());
   }
@@ -8493,7 +8581,10 @@ arrow::Result<Typed> Binder::MarkValue(const sql::SubqueryExpr& s, const BindFn&
            (bound.free.empty() || (bound.on_position == on_position_ &&
                                    (!grouped_value || (in_having && bound.bound_in_having))));
   });
-  if (known != values_.end() && (!enclosing_mark || known->enclosing_probe_checked)) {
+  const bool check_aliases = CheckFilterAliases();
+  if (known != values_.end() && !check_aliases &&
+      (!enclosing_mark || known->enclosing_probe_checked) &&
+      (known->free.empty() || !NeedsFilterSafetyProof())) {
     if (!known->free.empty() && !dry_run_) {
       ARROW_RETURN_NOT_OK(AdmitCorrelatedValue(s));
     }
@@ -8529,15 +8620,8 @@ arrow::Result<Typed> Binder::MarkValue(const sql::SubqueryExpr& s, const BindFn&
     // A reference to a derived column can hide a checked expression. Check its
     // source before the mark makes that column live on the enclosing input.
     const Scope& outer = *scope_.outer();
-    const auto safe_source = [&outer](ColumnId id) {
-      const auto at = outer.Find(id);
-      const auto* plan =
-          at ? std::get_if<PlanSource>(&outer.bindings()[at->binding].source()) : nullptr;
-      return plan == nullptr || SafeForEnclosingMembershipMark(plan->root);
-    };
     if (!CanEvaluateOnUnmatchedRow(*typed.expr, nullptr) ||
-        !SafeForEnclosingMembershipMark(bound.right) ||
-        !std::ranges::all_of(probe_columns, safe_source)) {
+        !SafeForEnclosingMembershipMark(bound.right) || !SafeColumnSources(outer, probe_columns)) {
       return UnsupportedError(
           "an enclosing-block membership mark with potentially failing or order-sensitive "
           "evaluation is not supported",
@@ -8563,7 +8647,7 @@ arrow::Result<Typed> Binder::MarkValue(const sql::SubqueryExpr& s, const BindFn&
           grouped_value && in_having));
     }
   }
-  if (bound.correlated || bound.used_group_alias) {
+  if (bound.correlated || bound.used_group_alias || check_aliases) {
     // Different clauses can see different FROM items. Rebind first for their own errors,
     // then reuse the mark when the subquery resolves to the same enclosing columns.
     if (const auto same_binding = std::ranges::find_if(
@@ -8662,6 +8746,7 @@ arrow::Result<std::optional<Scope::OuterLookup>> Binder::OuterAggregateOwner(
         return scope_.Resolve(*ref, visible_).status();
       }
     }
+    ARROW_RETURN_NOT_OK(CheckEnclosingFilterAlias(*ref, outer ? outer->scope : nullptr));
     if (FindEnclosingSelectAlias(*ref) != nullptr) {
       return UnsupportedError("correlation through an enclosing select alias is not supported",
                               ref->span);
@@ -10263,6 +10348,14 @@ arrow::Result<LogicalPlan> Binder::Bind() {
   ARROW_RETURN_NOT_OK(BindOrderBy());
   ARROW_RETURN_NOT_OK(OrderRelations());
   ARROW_ASSIGN_OR_RAISE(auto plan, Assemble());
+  // The aggregate's input slot can run before the containing block's
+  // correlation has removed unrelated rows. Only admit nested FILTER values
+  // that cannot raise an error on those rows.
+  if (failing_filter_subquery_ && !FreeVariables(*plan.root).empty()) {
+    return UnsupportedError(
+        "SQ17: potentially failing FILTER evaluation in a correlated aggregate is not supported",
+        *failing_filter_subquery_);
+  }
   // Unnesting can read middle rows without a matching outer row. A sibling computation
   // may otherwise fail before the correlation or the extracted mark has a chance to filter it.
   if (enclosing_membership_mark_ && !SafeForEnclosingMembershipMark(plan.root)) {
@@ -10516,6 +10609,68 @@ void Binder::PushSemiJoinsDown() {
   blocks_.front().slot = std::move(kept);
 }
 
+// A single COUNT(*) FILTER (WHERE [NOT] EXISTS (...)) can filter its input.
+// When EXISTS reads only farther-out bindings, decorrelation can count the
+// independent input once instead of pairing its rows with every binding.
+bool Binder::UseExistenceJoinForBindingConstantCount(LogicalNodePtr& input) {
+  if (!outer_encloses_ || shape_ != Shape::kGlobal || select_.aggregates.size() != 1 ||
+      aggregate_masks_.exprs.size() != 1) {
+    return false;
+  }
+  auto& count = select_.aggregates.front();
+  if (count.kind != AggKind::kCount || !count.arg ||
+      count.arg->id != aggregate_masks_.ids.front()) {
+    return false;
+  }
+  const auto* mask = std::get_if<CaseExpr>(&aggregate_masks_.exprs.front()->node);
+  if (mask == nullptr || mask->otherwise || mask->whens.size() != 1 || mask->thens.size() != 1 ||
+      mask->whens.front() == nullptr || mask->thens.front() == nullptr ||
+      IntegerConstant(*mask->thens.front()) != 1) {
+    return false;
+  }
+  const Expr* test = mask->whens.front().get();
+  const LogicalNode* mark_input = input.get();
+  JoinKind kind = JoinKind::kSemi;
+  if (const auto* negation = std::get_if<BoolExpr>(&test->node);
+      negation != nullptr && negation->op == BoolOp::kNot && negation->args.size() == 1) {
+    const auto* computed = std::get_if<ComputeNode>(mark_input);
+    const auto* column = std::get_if<ColumnExpr>(&negation->args.front()->node);
+    if (computed == nullptr || computed->exprs.size() != 1 || column == nullptr ||
+        column->id != computed->ids.front()) {
+      return false;
+    }
+    test = computed->exprs.front().get();
+    mark_input = computed->input.get();
+    kind = JoinKind::kAnti;
+  }
+  const auto* join = std::get_if<DependentJoinNode>(mark_input);
+  if (join == nullptr || join->kind != JoinKind::kMark || join->membership) {
+    return false;
+  }
+  const auto* condition = std::get_if<PredicateExpr>(&test->node);
+  if (condition == nullptr || condition->predicate.kind != Predicate::Kind::kIsTrue ||
+      condition->operands.size() != 1) {
+    return false;
+  }
+  const auto* mark = std::get_if<ColumnExpr>(&condition->operands.front()->node);
+  const auto reads = FreeVariables(*join->right);
+  const auto left_ids = OutputIds(*join->left);
+  if (mark == nullptr || mark->id != join->mark || reads.empty() ||
+      std::ranges::any_of(reads,
+                          [&](ColumnId id) { return std::ranges::contains(left_ids, id); }) ||
+      !FreeVariables(*join->left).empty() || !SafeForEnclosingMembershipMark(join->left) ||
+      !SafeForEnclosingMembershipMark(join->right)) {
+    return false;
+  }
+  DependentJoinNode existence = *join;
+  existence.kind = kind;
+  existence.mark = kNoColumnId;
+  input = Make(std::move(existence));
+  count.kind = AggKind::kCountStar;
+  count.arg.reset();
+  return true;
+}
+
 arrow::Result<LogicalPlan> Binder::Assemble() {
   // SELECT DISTINCT over more than one row (ADR 0037's AG3): a GROUP BY of the select list's
   // columns, without calls, between the Project that makes them and the Sort.
@@ -10541,7 +10696,7 @@ arrow::Result<LogicalPlan> Binder::Assemble() {
     node = Make(ComputeNode{
         .input = std::move(node), .exprs = input_exprs_, .ids = input_ids_, .span = select_.span});
   }
-  if (!aggregate_masks_.exprs.empty()) {
+  if (!aggregate_masks_.exprs.empty() && !UseExistenceJoinForBindingConstantCount(node)) {
     aggregate_masks_.input = std::move(node);
     aggregate_masks_.span = select_.span;
     node = Make(std::move(aggregate_masks_));
