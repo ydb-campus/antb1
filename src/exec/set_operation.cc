@@ -383,10 +383,13 @@ arrow::Status SetOperationOperator::Build() {
 }
 
 arrow::Status SetOperationOperator::BuildTupleIdIntersection() {
+  // These buffers are allocated through the session's budgeted pool. memory_ tracks the
+  // ordinary path's containers, which use the standard allocator.
   TupleIdBitmap intersection(ctx_.pool);
   TupleIdBitmap seen(ctx_.pool);
   arrow::Int32Builder order(ctx_.pool);
   int64_t domain = 0;
+  int64_t remaining = 0;
   for (std::size_t k = 0; k < inputs_.size(); ++k) {
     Operator& input = *inputs_[k];
     open_input_ = k;
@@ -400,36 +403,42 @@ arrow::Status SetOperationOperator::BuildTupleIdIntersection() {
       }
       domain = tuple_dictionary_->tuple_values.front().length();
       ARROW_RETURN_NOT_OK(intersection.Reset(domain));
-    } else {
+    } else if (remaining != 0) {
       ARROW_RETURN_NOT_OK(seen.Reset(domain));
     }
+    // Drain every input to preserve its errors after the intersection becomes empty.
+    const bool collect = k == 0 || remaining != 0;
     auto& bitmap = k == 0 ? intersection : seen;
     while (!batch.end()) {
-      ARROW_RETURN_NOT_OK(bitmap.Add(batch, columns_[k].front(), k == 0 ? &order : nullptr));
+      if (collect) {
+        ARROW_RETURN_NOT_OK(bitmap.Add(batch, columns_[k].front(), k == 0 ? &order : nullptr));
+      }
       ARROW_ASSIGN_OR_RAISE(batch, input.Next());
     }
     input_open_ = false;
     ARROW_RETURN_NOT_OK(input.Close());
-    if (k != 0) {
-      intersection.Intersect(seen);
+    if (k == 0) {
+      remaining = order.length();
+    } else if (collect) {
+      remaining = intersection.Intersect(seen);
     }
   }
+  if (profile() != nullptr) {
+    profile()->Max("tuple_id_bitmap", MetricUnit::kCount, 1);
+  }
+  if (remaining == 0) {
+    return arrow::Status::OK();
+  }
   arrow::Int32Builder survivors(ctx_.pool);
-  ARROW_RETURN_NOT_OK(survivors.Reserve(order.length()));
+  ARROW_RETURN_NOT_OK(survivors.Reserve(remaining));
   for (int64_t row = 0; row < order.length(); ++row) {
     const int32_t id = order.GetValue(row);
     if (intersection.Contains(id)) {
       survivors.UnsafeAppend(id);
     }
   }
-  if (profile() != nullptr) {
-    profile()->Max("tuple_id_bitmap", MetricUnit::kCount, 1);
-  }
-  if (survivors.length() != 0) {
-    ARROW_ASSIGN_OR_RAISE(auto ids, survivors.Finish());
-    const auto length = ids->length();
-    tuple_result_ = arrow::RecordBatch::Make(schema_, length, {std::move(ids)});
-  }
+  ARROW_ASSIGN_OR_RAISE(auto ids, survivors.Finish());
+  tuple_result_ = arrow::RecordBatch::Make(schema_, remaining, {std::move(ids)});
   return arrow::Status::OK();
 }
 

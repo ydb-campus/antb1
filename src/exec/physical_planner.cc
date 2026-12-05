@@ -462,6 +462,7 @@ struct SetInputPipeline {
   plan::LogicalNodePtr node;
   const plan::ScanNode* scan;
   std::vector<int> columns;
+  std::span<const plan::BoundColumn> output;
 };
 
 bool IsDistinctIntersection(std::span<const plan::SetTerm> formula) {
@@ -535,13 +536,19 @@ std::vector<DictionaryGroupKey> SharedSetLookupKeys(
       if (std::cmp_greater_equal(build_column, scan->fields.size())) {
         continue;
       }
-      const auto type =
-          schema->field(scan->fields[static_cast<std::size_t>(build_column)])->type()->id();
+      const auto& field_type =
+          schema->field(scan->fields[static_cast<std::size_t>(build_column)])->type();
+      const auto type = field_type->id();
       if (type != arrow::Type::BINARY && (dictionary == nullptr || !arrow::is_integer(type))) {
         continue;
       }
       if (build_column == join->keys.front().right.index ||
           std::ranges::contains(key.tuple_build_columns, build_column)) {
+        return {};
+      }
+      // The encoded set schema drops these fields. Check their original types before encoding.
+      const auto output_type = plan::ToArrow(input.output[k].type);
+      if (output_type == nullptr || !field_type->Equals(*output_type)) {
         return {};
       }
       key.tuple_build_columns.push_back(build_column);
@@ -935,8 +942,9 @@ OperatorResult BuildPartUnion(const plan::LogicalNodePtr& node, const plan::Scan
   if (collect_tuple_ids) {
     const int column = distinct_keys.front();
     const auto& schema = sample->output_schema();
-    if (column < 0 || column >= schema->num_fields()) {
-      return arrow::Status::Invalid("encoded tuple ID column outside its part pipeline");
+    if (column < 0 || column >= schema->num_fields() ||
+        schema->field(column)->type()->id() != arrow::Type::INT32) {
+      return arrow::Status::Invalid("part pipeline tuple ID column must be INT32");
     }
     if (source_schema != nullptr) {
       *source_schema = schema;
@@ -3373,27 +3381,11 @@ struct Builder {
     return union_all;
   }
   OperatorResult operator()(const plan::SetOperationNode& node) const {
-    if (!part && node.inputs.size() > 1 && IsDistinctIntersection(node.formula)) {
-      auto cache = std::make_shared<EncodedLookupCache>();
-      auto dictionary = std::make_shared<GroupKeyDictionary>();
-      ARROW_ASSIGN_OR_RAISE(auto encoded, Set(node, cache, dictionary));
-      if (encoded != nullptr) {
-        auto fallback = [logical = std::make_shared<const plan::LogicalNode>(node)](
-                            ProfileNode* fallback_slot) {
-          return Profiled(Builder{.slot = fallback_slot}.Set(
-                              std::get<plan::SetOperationNode>(*logical), nullptr),
-                          logical, fallback_slot);
-        };
-        return std::make_unique<WithEncodedLookup>(std::move(encoded), std::move(cache),
-                                                   std::move(fallback));
-      }
-    }
-    return Set(node, nullptr);
+    return Set(node, nullptr, /*encode_intersection=*/true);
   }
 
-  OperatorResult Set(const plan::SetOperationNode& node,
-                     const std::shared_ptr<EncodedLookupCache>& cache,
-                     const std::shared_ptr<GroupKeyDictionary>& dictionary = nullptr) const {
+  OperatorResult Set(const plan::SetOperationNode& node, std::shared_ptr<EncodedLookupCache> cache,
+                     bool encode_intersection = false) const {
     // Read operands in written order. Distinct intersections and left-associated differences
     // need only the presence of each key, so part workers can discard repeated keys.
     if (part.has_value()) {
@@ -3405,9 +3397,9 @@ struct Builder {
     }
     std::vector<SetInputPipeline> pipelines;
     pipelines.reserve(node.inputs.size());
+    const bool intersection = node.inputs.size() > 1 && IsDistinctIntersection(node.formula);
     const bool distinct_membership =
-        node.inputs.size() > 1 &&
-        (IsLeftDistinctDifference(node.formula) || IsDistinctIntersection(node.formula));
+        intersection || (node.inputs.size() > 1 && IsLeftDistinctDifference(node.formula));
     for (std::size_t k = 0; k < node.inputs.size(); ++k) {
       std::vector<int> picked;
       picked.reserve(node.columns[k].size());
@@ -3436,13 +3428,24 @@ struct Builder {
           }
         }
       }
-      pipelines.push_back({.node = std::move(input), .scan = scan, .columns = std::move(picked)});
+      pipelines.push_back({.node = std::move(input),
+                           .scan = scan,
+                           .columns = std::move(picked),
+                           .output = node.columns[k]});
+    }
+    std::shared_ptr<GroupKeyDictionary> dictionary;
+    if (encode_intersection && intersection) {
+      cache = std::make_shared<EncodedLookupCache>();
+      dictionary = std::make_shared<GroupKeyDictionary>();
     }
     const auto lookup_keys = cache == nullptr || !distinct_membership
                                  ? std::vector<DictionaryGroupKey>{}
                                  : SharedSetLookupKeys(pipelines, cache, dictionary);
     if (cache != nullptr && lookup_keys.empty()) {
-      return std::unique_ptr<Operator>{};
+      if (dictionary == nullptr) {
+        return std::unique_ptr<Operator>{};  // the COUNT wrapper will choose the ordinary plan
+      }
+      dictionary.reset();
     }
     const bool bitmap = dictionary != nullptr && lookup_keys.front().tuple_group_columns.size() ==
                                                      node.columns.front().size();
@@ -3457,7 +3460,7 @@ struct Builder {
     inputs.reserve(pipelines.size());
     columns.reserve(pipelines.size());
     for (std::size_t k = 0; k < pipelines.size(); ++k) {
-      auto& [input, scan, picked] = pipelines[k];
+      auto& [input, scan, picked, output] = pipelines[k];
       const auto original = k == 0 && dictionary != nullptr ? picked : std::vector<int>{};
       std::span<const DictionaryGroupKey> dictionaries;
       if (!lookup_keys.empty()) {
@@ -3481,8 +3484,8 @@ struct Builder {
         if (column < 0 || column >= input_schema->num_fields()) {
           return arrow::Status::Invalid("encoded set operation column outside its input");
         }
-        decoded_fields.push_back(arrow::field(input_schema->field(column)->name(),
-                                              plan::ToArrow(node.columns.front()[i].type)));
+        decoded_fields.push_back(
+            arrow::field(input_schema->field(column)->name(), plan::ToArrow(output[i].type)));
       }
       inputs.push_back(std::move(op));
       if (bitmap) {
@@ -3522,9 +3525,17 @@ struct Builder {
       }
       std::vector<DecodeGroupTuple::Tuple> tuples{
           {.columns = lookup_keys.front().tuple_group_columns, .dictionary = dictionary}};
-      return std::make_unique<DecodeGroupTuple>(std::move(set_operation), std::move(tuples),
-                                                arrow::schema(std::move(decoded_fields)), slot,
-                                                DecodeGroupTuple::Fallback{});
+      auto encoded = std::make_unique<DecodeGroupTuple>(std::move(set_operation), std::move(tuples),
+                                                        arrow::schema(std::move(decoded_fields)),
+                                                        slot, DecodeGroupTuple::Fallback{});
+      auto fallback = [logical = std::make_shared<const plan::LogicalNode>(node)](
+                          ProfileNode* fallback_slot) {
+        return Profiled(
+            Builder{.slot = fallback_slot}.Set(std::get<plan::SetOperationNode>(*logical), nullptr),
+            logical, fallback_slot);
+      };
+      return std::make_unique<WithEncodedLookup>(std::move(encoded), std::move(cache),
+                                                 std::move(fallback));
     }
     return set_operation;
   }

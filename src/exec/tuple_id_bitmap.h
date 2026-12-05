@@ -1,11 +1,14 @@
 #pragma once
 
 #include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 #include <arrow/api.h>
 
+#include "antb1/common/check.h"
 #include "antb1/common/narrow.h"
 #include "antb1/exec/operator.h"
 
@@ -20,12 +23,19 @@ class TupleIdBitmap {
   explicit TupleIdBitmap(arrow::MemoryPool* pool) : words_(pool) {}
 
   arrow::Status Reset(int64_t domain) {
+    if (domain < 0 || domain > int64_t{std::numeric_limits<int32_t>::max()} + 1) {
+      return arrow::Status::Invalid("invalid tuple ID dictionary size");
+    }
     domain_ = domain;
     constexpr int64_t kBitsPerWord = 64;
     return words_.Assign(Narrow<std::size_t>((domain + kBitsPerWord - 1) / kBitsPerWord), 0);
   }
 
   arrow::Status Add(const Batch& batch, int column, arrow::Int32Builder* order = nullptr) {
+    if (column < 0 || column >= batch.data->num_columns() ||
+        batch.data->column(column)->type_id() != arrow::Type::INT32) {
+      return arrow::Status::Invalid("tuple ID column must be INT32");
+    }
     const auto& ids = static_cast<const arrow::Int32Array&>(*batch.data->column(column));
     const bool nullable = ids.null_count() != 0;
     if (order != nullptr) {
@@ -44,7 +54,7 @@ class TupleIdBitmap {
       if (id < 0 || id >= domain_) {
         return arrow::Status::Invalid("encoded tuple ID outside its dictionary");
       }
-      const auto index = static_cast<std::uint32_t>(id);
+      const auto index = Narrow<std::uint32_t>(id);
       auto& word = words_[index >> 6U];
       const auto bit = std::uint64_t{1} << (index & 63U);
       if (order != nullptr && (word & bit) == 0) {
@@ -55,10 +65,14 @@ class TupleIdBitmap {
     return arrow::Status::OK();
   }
 
-  void Intersect(const TupleIdBitmap& other) {
+  int64_t Intersect(const TupleIdBitmap& other) {
+    ANTB1_CHECK(domain_ == other.domain_);
+    int64_t count = 0;
     for (std::size_t i = 0; i < words_.size(); ++i) {
       words_[i] &= other.words_[i];
+      count += std::popcount(words_[i]);
     }
+    return count;
   }
 
   [[nodiscard]] bool Contains(int32_t id) const {

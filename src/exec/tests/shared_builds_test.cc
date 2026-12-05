@@ -1643,6 +1643,78 @@ TEST_F(SharedBuildsTest, IntersectDecodesIntegerTuplesWithADifferentKeyBetweenTh
     EXPECT_EQ(testing::Int64Column(**result, 2), (std::vector<std::optional<int64_t>>{7, 8}));
     EXPECT_EQ(labels->scans(), scans);
   }
+  const auto* set = std::get_if<plan::SetOperationNode>(bound->root.get());
+  ASSERT_NE(set, nullptr);
+  auto wrong_type = *set;
+  for (auto& columns : wrong_type.columns) {
+    columns.back().type = plan::LogicalType::kVarchar;
+  }
+  auto invalid = *bound;
+  invalid.root = std::make_shared<const plan::LogicalNode>(std::move(wrong_type));
+  EXPECT_TRUE(BuildPhysicalPlan(invalid).status().IsInvalid());
+}
+
+TEST_F(SharedBuildsTest, EncodedIntersectionHandlesEmptyInputsAndRetriesAWideLookup) {
+  const auto labels_schema =
+      arrow::schema({arrow::field("k", arrow::int64()), arrow::field("a", arrow::binary()),
+                     arrow::field("b", arrow::binary())});
+  const std::string first(80, 'a');
+  const std::string second(80, 'b');
+  const auto fact_schema = arrow::schema({arrow::field("k", arrow::int64())});
+  struct Case {
+    std::vector<std::optional<int64_t>> left;
+    std::vector<std::optional<int64_t>> right;
+    bool retry = false;
+  };
+  const std::array cases{
+      Case{.left = {}, .right = {1}},
+      Case{.left = {1}, .right = {}},
+      Case{.left = {1}, .right = {2}},
+      Case{.left = {1}, .right = {1}, .retry = true},
+  };
+  for (const auto& test : cases) {
+    const auto labels = std::make_shared<MemoryTable>(
+        labels_schema, arrow::RecordBatchVector{arrow::RecordBatch::Make(
+                           labels_schema, 2,
+                           {testing::Int64s({1, 2}), testing::Strings({first, second}),
+                            testing::Strings({second, first})})});
+    if (test.retry) {
+      // The sampled encoded lookup crosses its byte cap, while the actual raw build is tiny.
+      labels->set_claimed_rows(1'000'000);
+    }
+    const auto facts = [&](const std::vector<std::optional<int64_t>>& values) {
+      auto table = std::make_shared<MemoryTable>(
+          fact_schema,
+          arrow::RecordBatchVector{arrow::RecordBatch::Make(
+              fact_schema, Narrow<int64_t>(values.size()), {testing::Int64s(values)})},
+          true);
+      table->set_claimed_rows(8'000'000);
+      return table;
+    };
+    plan::Catalog catalog;
+    ASSERT_TRUE(catalog.Register("labels", labels).ok());
+    ASSERT_TRUE(catalog.Register("left_input", facts(test.left)).ok());
+    ASSERT_TRUE(catalog.Register("right_input", facts(test.right)).ok());
+    const auto parsed = sql::Parse(
+        "SELECT d.a, d.b FROM left_input f JOIN labels d ON f.k=d.k "
+        "INTERSECT SELECT d.a, d.b FROM right_input f JOIN labels d ON f.k=d.k");
+    ASSERT_TRUE(parsed.has_value());
+    const auto bound = plan::Bind(*parsed, catalog);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    ProfileNode profile;
+    const auto op = BuildPhysicalPlan(*bound, &profile);
+    ASSERT_TRUE(op.ok()) << op.status();
+    EXPECT_EQ(MetricSum(profile, "shared_lookup_tuple_columns"), 2);
+    const auto result = Drain(**op, ExecContext{});
+    ASSERT_TRUE(result.ok()) << result.status();
+    EXPECT_EQ(profile.fallback_plan() != nullptr, test.retry);
+    EXPECT_EQ(MetricSum(profile, "tuple_id_bitmap"), test.retry ? 0 : 1);
+    ASSERT_EQ((*result)->num_rows(), test.retry ? 1 : 0);
+    if (test.retry) {
+      EXPECT_TRUE((*result)->column(0)->Equals(arrow::ChunkedArray(testing::Strings({first}))));
+      EXPECT_TRUE((*result)->column(1)->Equals(arrow::ChunkedArray(testing::Strings({second}))));
+    }
+  }
 }
 
 TEST_F(SharedBuildsTest, EncodedLookupRetriesIfTheBudgetCannotRetainABatch) {

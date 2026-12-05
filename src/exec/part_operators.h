@@ -102,6 +102,7 @@ class PartUnionOperator final : public PartSink {
                     std::optional<int64_t> row_cap, std::vector<int> distinct_columns = {});
   ~PartUnionOperator() override;
   void CollectTupleIds(int column, std::shared_ptr<const GroupKeyDictionary> dictionary) {
+    ANTB1_CHECK(!row_cap_.has_value());
     tuple_column_ = column;
     tuple_dictionary_ = std::move(dictionary);
   }
