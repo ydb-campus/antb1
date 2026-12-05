@@ -1059,7 +1059,7 @@ TEST(AggregatePlacementTest, ConditionalPreSumNeedsAnEightfoldReductionAcrossThe
 // Branch-local GROUP BY needs a complete, non-overflowing count for each scan arm. Exercise the
 // planner on metadata alone so the estimates can be large without allocating any fact rows.
 TEST(AggregatePlacementTest, UnionPlacementRequiresUsableScanEstimates) {
-  constexpr int64_t kRows = 1'000'000;
+  static constexpr int64_t kRows = 1'000'000;
   constexpr int64_t kLargest = std::numeric_limits<int64_t>::max();
   struct Case {
     std::optional<int64_t> rows = kRows;
