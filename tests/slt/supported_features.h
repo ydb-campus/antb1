@@ -271,7 +271,7 @@ enum class Feature : std::uint8_t {
   kMixedGroupingValues,        // SQ16: scalar and membership over grouping sets that include ()
   kOrderedScalarSlice,         // SQ14: ordered LIMIT or OFFSET in a correlated scalar projection
   kPerBindingSlice,            // SQ14: unordered, aggregate or membership per-binding slice
-  kCorrelatedAggregateFilter,  // SQ17: scalar values and marks in an ordinary aggregate FILTER
+  kCorrelatedAggregateFilter,  // SQ17: correlated ordinary aggregate FILTER inputs
   // Out-of-scope marker, the last Feature (new ones go above it): never in kSupportedFeatures and
   // never generated. The harness self-tests tag their "pending" canary query with it, so that path
   // stays tested.

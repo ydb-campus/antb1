@@ -1852,6 +1852,18 @@ bool SafeDomainCorrelation(const Expr& expr, const LogicalNodePtr& input,
       return SafeDomainCorrelation(*arg, input, bindings);
     });
   }
+  if (const auto* branches = std::get_if<CaseExpr>(&expr.node)) {
+    // A FILTER mask can contain an exact mixed-width comparison that needs
+    // the domain's safety proof. CASE still checks each result conversion.
+    const auto safe = [&](const ExprPtr& branch) {
+      return branch == nullptr || SafeDomainCorrelation(*branch, input, bindings);
+    };
+    const auto safe_value = [&](const ExprPtr& value) {
+      return value == nullptr || (IsExactWidening(value->type, expr.type) && safe(value));
+    };
+    return std::ranges::all_of(branches->whens, safe) &&
+           std::ranges::all_of(branches->thens, safe_value) && safe_value(branches->otherwise);
+  }
   const auto* comparison = std::get_if<PredicateExpr>(&expr.node);
   return comparison != nullptr && comparison->predicate.kind == Predicate::Kind::kCompareColumns &&
          std::ranges::all_of(comparison->operands, [&](const ExprPtr& operand) {
@@ -5292,8 +5304,19 @@ arrow::Result<Rewritten> PartitionedBlock(const Correlation& correlation, const 
         } else {
           ComputeNode out = std::get<ComputeNode>(*step.node);
           const bool grouped_membership = grouped && correlation.join.membership.has_value();
+          const auto safe_binding_argument = [&](const ExprPtr& expr) {
+            return binding_group != nullptr &&
+                   std::ranges::any_of(binding_group->aggregates,
+                                       [&](const AggregateCall& call) {
+                                         const auto* arg =
+                                             call.arg ? DefinedBy(out, call.arg->id) : nullptr;
+                                         return arg != nullptr && *arg == expr;
+                                       }) &&
+                   CanEvaluateOnUnmatchedRow(*expr, nullptr);
+          };
           if (single && !grouped && std::ranges::any_of(out.exprs, [&](const ExprPtr& expr) {
-                return SidesOf(*expr, correlation.outer).outer && !SafeBeforeMembership(*expr);
+                return SidesOf(*expr, correlation.outer).outer && !SafeBeforeMembership(*expr) &&
+                       !safe_binding_argument(expr);
               })) {
             return correlation.Refuse("with a potentially failing outer-dependent projection");
           }
@@ -7515,6 +7538,69 @@ bool HasCorrelatedJoinInput(const LogicalNode& node) {
       InputsOf(node), [](const LogicalNodePtr& input) { return HasCorrelatedJoinInput(*input); });
 }
 
+// A binding-only mask enables every independent inner row or disables all of
+// them. Aggregate the input once and select that result or the empty value.
+std::optional<Rewritten> IndependentFilteredAggregate(const Correlation& correlation) {
+  const auto& join = correlation.join;
+  const auto* aggregate = std::get_if<AggregateNode>(join.right.get());
+  if (join.kind != JoinKind::kOneRow || aggregate == nullptr || aggregate->aggregates.size() != 1) {
+    return std::nullopt;
+  }
+  AggregateCall call = aggregate->aggregates.front();
+  const auto* compute = std::get_if<ComputeNode>(aggregate->input.get());
+  if (compute == nullptr || compute->exprs.size() != 1 || !call.arg || !AnsweredCall(call.kind)) {
+    return std::nullopt;
+  }
+  const auto* argument = DefinedBy(*compute, call.arg->id);
+  const auto* mask = argument != nullptr ? std::get_if<CaseExpr>(&(*argument)->node) : nullptr;
+  if (mask == nullptr || mask->otherwise || mask->whens.size() != 1 || mask->thens.size() != 1 ||
+      !mask->whens.front() || !mask->thens.front()) {
+    return std::nullopt;
+  }
+  const auto& enabled = mask->whens.front();
+  const auto& value = *mask->thens.front();
+  if (!SidesOf(*enabled, correlation.outer).outer_only() ||
+      !CanEvaluateOnUnmatchedRow(*enabled, join.left) || value.type != (*argument)->type ||
+      !FreeVariables(*compute->input).empty()) {
+    return std::nullopt;
+  }
+  const auto* column = std::get_if<ColumnExpr>(&value.node);
+  if (column == nullptr || !std::ranges::contains(OutputIds(*compute->input), column->id)) {
+    return std::nullopt;
+  }
+
+  call.arg = BoundColumn{.id = column->id, .name = value.name, .type = value.type};
+  const ColumnId result_id = call.id;
+  const Constant empty =
+      EmptyValueOf(call).value_or(Constant{.type = call.type, .value = std::monostate{}});
+  call.id = ColumnId{std::to_underlying(correlation.last_id) + 1};
+  const auto right =
+      Make(AggregateNode{.input = compute->input, .aggregates = {call}, .span = aggregate->span});
+  if (FirstUnsafeInnerNode(right, /*guarded=*/true) != nullptr ||
+      HasOrderSensitiveAggregate(right)) {
+    return std::nullopt;
+  }
+  correlation.last_id = call.id;
+  const auto selected =
+      ColumnValue(BoundColumn{.id = call.id, .name = value.name, .type = call.type});
+  const auto fallback = std::make_shared<const Expr>(
+      Expr{.node = ConstantExpr{.value = empty}, .type = call.type, .name = ToString(empty)});
+  const auto result = std::make_shared<const Expr>(
+      Expr{.node = CaseExpr{.whens = {enabled}, .thens = {selected}, .otherwise = fallback},
+           .type = call.type,
+           .name = (*argument)->name});
+  auto combined = Make(JoinNode{.kind = JoinKind::kOneRow,
+                                .left = join.left,
+                                .right = right,
+                                .build = BuildSide::kRight,
+                                .estimate = EstimateRows(*join.left),
+                                .span = join.span});
+  return Rewritten{
+      .node = Make(ComputeNode{
+          .input = std::move(combined), .exprs = {result}, .ids = {result_id}, .span = join.span}),
+      .right = right};
+}
+
 arrow::Result<Rewritten> UnnestWithoutMixedGrouping(const Correlation& correlation) {
   const auto& join = correlation.join;
   if (join.membership.has_value()) {
@@ -7525,6 +7611,9 @@ arrow::Result<Rewritten> UnnestWithoutMixedGrouping(const Correlation& correlati
   }
   if (correlation.mode == Mode::kLift) {
     return ExistsJoin(correlation);
+  }
+  if (const auto independent = IndependentFilteredAggregate(correlation)) {
+    return *independent;
   }
   LogicalNodePtr declined;
   const auto spine = Descend(correlation.mode, join.right, &declined, correlation.outer);

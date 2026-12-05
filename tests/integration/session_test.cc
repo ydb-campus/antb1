@@ -454,6 +454,46 @@ TEST(Session, KeyedMembershipMarkRejectsUnprovedProbeKeysAndInputs) {
   }
 }
 
+TEST(Session, CorrelatedAggregateFilterRefusesUnsafeDirectEvaluation) {
+  auto session = NewSession();
+  ASSERT_NE(session, nullptr);
+  ASSERT_TRUE(session->RegisterParquet("edge", {Fixture("edge.parquet")}).ok());
+  for (const char* query : {
+           "SELECT (SELECT COUNT(*) FILTER (WHERE CAST(i.i32 AS SMALLINT) > o.i16) "
+           "FROM edge i WHERE i.id = o.id) FROM edge o WHERE o.id = 4",
+           "SELECT (SELECT SUM(CAST(i.i32 AS SMALLINT)) FILTER (WHERE i.id >= o.id) "
+           "FROM edge i WHERE i.id = o.id) FROM edge o WHERE o.id = 4",
+           "SELECT (SELECT COUNT(i.v) FILTER (WHERE i.id >= o.id) "
+           "FROM (SELECT id, CAST(i32 AS SMALLINT) AS v FROM edge) i "
+           "WHERE i.id = o.id) FROM edge o WHERE o.id = 4",
+           "SELECT (SELECT COUNT(CASE WHEN "
+           "(SELECT j.id FROM edge j WHERE j.i16 IS NOT DISTINCT FROM i.i16) > 0 "
+           "THEN i.id END) FILTER (WHERE i.id >= o.id) FROM edge i WHERE i.id = o.id) "
+           "FROM edge o WHERE o.id = 1",
+           "SELECT (SELECT COUNT(*) FILTER (WHERE i.id >= o.id AND "
+           "(SELECT j.i16 FROM edge j) > 0) FROM edge i WHERE i.id = o.id) FROM edge o",
+           "SELECT (SELECT COUNT(*) FILTER (WHERE i.id >= o.id AND "
+           "CAST(i.i32 AS SMALLINT) IN (SELECT j.i16 FROM edge j)) "
+           "FROM edge i WHERE i.id = o.id) FROM edge o WHERE o.id = 4",
+           "SELECT (SELECT COUNT(CASE WHEN CAST(i.i32 AS SMALLINT) IN "
+           "(SELECT j.i16 FROM edge j) THEN i.id END) FILTER (WHERE i.id >= o.id) "
+           "FROM edge i WHERE i.id = o.id) FROM edge o WHERE o.id = 4",
+           "SELECT (SELECT SUM(CAST(i.id AS HUGEINT)) FILTER (WHERE i.id >= o.id) "
+           "FROM edge i WHERE i.id = o.id) FROM edge o WHERE o.id = 4",
+           "SELECT (SELECT COUNT(*) FILTER (WHERE i.id >= o.id AND "
+           "(SELECT j.id FROM edge j WHERE j.i16 IS NOT DISTINCT FROM i.i16 LIMIT 2) > 0) "
+           "FROM edge i WHERE i.id = o.id) FROM edge o WHERE o.id = 4",
+       }) {
+    const auto result = session->Execute(query);
+    ASSERT_FALSE(result.ok()) << query;
+    const auto detail = plan::GetSqlError(result.status());
+    ASSERT_NE(detail, nullptr) << result.status();
+    EXPECT_EQ(detail->kind(), plan::SqlErrorDetail::Kind::kUnsupported) << result.status();
+    EXPECT_TRUE(result.status().message().contains("potentially failing FILTER evaluation"))
+        << result.status();
+  }
+}
+
 TEST(Session, KeyedMembershipMarkRejectsUnsupportedPlacement) {
   auto session = NewSession();
   ASSERT_NE(session, nullptr);

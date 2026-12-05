@@ -993,6 +993,21 @@ std::optional<GeneratedQuery> CorrelatedAggregateFilterQuery(const std::vector<G
     return &item != key->inner_key && IsDirectInteger(item);
   });
   if (member != key->inner->columns.end()) {
+    const FeatureSet local_filter = {Feature::kScalarSubquery, Feature::kCorrelatedItemValue};
+    if (allowed.Contains(local_filter) && rng.Percent(25)) {
+      auto features = required;
+      features.Add(local_filter);
+      if (null_equal) {
+        features.Add(Feature::kNullEqualKeys);
+      }
+      return GeneratedQuery{
+          .sql = std::format("SELECT (SELECT COUNT(*) FILTER (WHERE i.{} > o.{}){}) FROM {} AS o",
+                             QuoteIdentifier(member->name), outer_column, from, name),
+          .table = table.name,
+          .row_bound = table.rows,
+          .features = features,
+          .sort = SortMode::kRowSort};
+    }
     predicates.emplace_back(
         "o." + outer_column + " NOT IN (SELECT i." + QuoteIdentifier(member->name) + from + ")",
         FeatureSet{});

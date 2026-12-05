@@ -1155,6 +1155,14 @@ TEST(UnnestingTest, BindingOnlyExistenceCountsIndependentRowsOnce) {
   EXPECT_TRUE(count_non_null.text.contains("COUNT(i16)\n")) << count_non_null.text;
 }
 
+TEST(UnnestingTest, BindingOnlyFilterAggregatesIndependentRowsOnce) {
+  const auto plan =
+      UnnestedOf("SELECT (SELECT SUM(i.i16) FILTER (WHERE o.i32 > 0) FROM u i) FROM t o");
+  EXPECT_TRUE(plan.text.contains("Aggregate SUM(")) << plan.text;
+  EXPECT_TRUE(plan.text.contains("Join ONE-ROW")) << plan.text;
+  EXPECT_FALSE(plan.text.contains("GroupAggregate")) << plan.text;
+}
+
 TEST(UnnestingTest, DistantBindingKeepsAMiddleEqualityBelowTheChildMark) {
   const auto plan = UnnestedOf(
       "SELECT o.i16 FROM t o WHERE EXISTS (SELECT 1 FROM u m WHERE m.i32 = o.i32 "

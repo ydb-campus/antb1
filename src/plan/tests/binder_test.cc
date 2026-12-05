@@ -12272,11 +12272,7 @@ TEST(BinderTest, OrderedScalarSliceRefusesBooleanOrderKeys) {
 TEST(WindowBinding, AggregateFiltersKeepTheirScopeBoundaries) {
   const auto catalog = MakeCatalog();
   for (const auto& [sql, message] :
-       {std::pair{"SELECT (SELECT COUNT(*) FILTER (WHERE u.i16 < t.i16) FROM u) FROM t", "SQ17"},
-        std::pair{"SELECT (SELECT COUNT(*) FROM u HAVING COUNT(*) FILTER (WHERE t.i16 > 0) > 0) "
-                  "FROM t",
-                  "SQ17"},
-        std::pair{"SELECT COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM u WHERE u.i16 = t.i16)) "
+       {std::pair{"SELECT COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM u WHERE u.i16 = t.i16)) "
                   "OVER () FROM t",
                   "W11g"},
         std::pair{"SELECT COUNT(*) FILTER (WHERE i16) OVER () FROM t", "W11b"},

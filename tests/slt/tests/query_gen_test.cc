@@ -307,6 +307,7 @@ TEST(QueryGenerator, CorrelatedAggregateFiltersHaveAnIndependentStream) {
   int nullable_scalars = 0;
   int exists = 0;
   int membership = 0;
+  int enclosing_columns = 0;
   for (uint64_t i = 0; i < 5000; ++i) {
     const auto query = with.Generate(i);
     const auto plain = without.Generate(i);
@@ -323,11 +324,16 @@ TEST(QueryGenerator, CorrelatedAggregateFiltersHaveAnIndependentStream) {
       EXPECT_TRUE(query.sql.contains("NOT IN (SELECT i.\"member\"")) << query.sql;
       ++membership;
     }
+    if (query.sql.starts_with("SELECT (SELECT COUNT(*) FILTER (WHERE i.\"member\" > o.")) {
+      EXPECT_TRUE(query.features.Has(Feature::kCorrelatedItemValue)) << query.sql;
+      ++enclosing_columns;
+    }
   }
   EXPECT_GT(scalars, 0);
   EXPECT_GT(nullable_scalars, 0);
   EXPECT_GT(exists, 0);
   EXPECT_GT(membership, 0);
+  EXPECT_GT(enclosing_columns, 0);
 }
 
 TEST(QueryGenerator, RankWindowsHaveAnIndependentStream) {
