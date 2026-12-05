@@ -1,0 +1,158 @@
+# Scalar values and marks read input rows. A missing scalar MAX is NULL, but COUNT
+# over a missing binding is zero. Membership preserves the set's NULL and empty flags.
+query IIIII nosort
+SELECT COUNT(*) FILTER (WHERE o.id < (SELECT MAX(i.i32) FROM edge i WHERE i.id = o.i16)),
+       COUNT(*) FILTER (WHERE (SELECT COUNT(*) FROM edge i WHERE i.id = o.i16) = 0),
+       COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM edge i WHERE i.id = o.i16)),
+       COUNT(*) FILTER (WHERE o.i32 IN (SELECT i.i32 FROM edge i WHERE i.i16 = o.i16)),
+       COUNT(*) FILTER (WHERE o.i32 NOT IN (SELECT i.i32 FROM edge i WHERE i.i16 = o.i16))
+FROM edge o
+----
+BIGINT	BIGINT	BIGINT	BIGINT	BIGINT
+1	9	3	9	2
+
+# The subquery correlates to each pre-group input row. Rollup adds a result
+# group and does not replace the correlation key by the rollup's NULL output.
+query III nosort
+SELECT o.i16, GROUPING(o.i16),
+       COUNT(*) FILTER (WHERE EXISTS
+         (SELECT 1 FROM edge i WHERE i.i16 IS NOT DISTINCT FROM o.i16 AND i.id <> o.id))
+FROM edge o GROUP BY ROLLUP(o.i16)
+ORDER BY GROUPING(o.i16), o.i16 NULLS LAST
+----
+SMALLINT	BIGINT	BIGINT
+-32768	0	0
+-12345	0	0
+-100	0	0
+-1	0	0
+0	0	0
+1	0	0
+7	0	0
+100	0	0
+12345	0	0
+32767	0	0
+NULL	0	2
+NULL	1	2
+
+# A filtered aggregate used only by HAVING still evaluates its subquery below grouping.
+query II nosort
+SELECT o.i16, COUNT(*) FROM edge o
+GROUP BY o.i16
+HAVING COUNT(*) FILTER
+  (WHERE (SELECT COUNT(*) FROM edge i WHERE i.i16 IS NOT DISTINCT FROM o.i16) > 1) > 0
+ORDER BY o.i16 NULLS LAST
+----
+SMALLINT	BIGINT
+NULL	2
+
+# Reusing a correlated value across WHERE and FILTER must put it before its first consumer.
+query I nosort
+SELECT COUNT(*) FILTER (WHERE (SELECT COUNT(*) FROM edge i WHERE i.i16 IS NOT DISTINCT FROM o.i16) > 1)
+FROM edge o
+WHERE (SELECT COUNT(*) FROM edge i WHERE i.i16 IS NOT DISTINCT FROM o.i16) > 0
+----
+BIGINT
+2
+
+# The ordinary WHERE drops the duplicate binding before FILTER's scalar join
+# checks cardinality.
+query I nosort
+SELECT COUNT(*) FILTER (WHERE (SELECT i.id FROM edge i WHERE i.i16 IS NOT DISTINCT FROM o.i16) >= 0)
+FROM edge o WHERE o.i16 IS NOT NULL
+----
+BIGINT
+10
+
+# Within FILTER, a CASE branch cannot hide the scalar join's cardinality error.
+statement error More than one row returned by a subquery used as an expression
+SELECT COUNT(*) FILTER
+  (WHERE CASE WHEN o.i16 IS NOT NULL THEN
+                (SELECT i.id FROM edge i WHERE i.i16 IS NOT DISTINCT FROM o.i16)
+              ELSE o.id END >= 0)
+FROM edge o
+
+# An ordinary aggregate feeding a window still binds its filter below grouping.
+query II nosort
+SELECT o.i16,
+       SUM(COUNT(*) FILTER (WHERE EXISTS
+         (SELECT 1 FROM edge i WHERE i.i16 IS NOT DISTINCT FROM o.i16 AND i.id <> o.id))) OVER ()
+FROM edge o GROUP BY o.i16 ORDER BY o.i16 NULLS LAST
+----
+SMALLINT	HUGEINT
+-32768	2
+-12345	2
+-100	2
+-1	2
+0	2
+1	2
+7	2
+100	2
+12345	2
+32767	2
+NULL	2
+
+# The ORDER BY aggregate reads the join's NULL-padded input before grouping.
+query II nosort
+SELECT o.id, COUNT(*) FROM edge o LEFT JOIN edge j ON j.id = o.i16
+GROUP BY o.id
+ORDER BY COUNT(*) FILTER
+  (WHERE NOT EXISTS (SELECT 1 FROM edge i WHERE i.id = j.id)), o.id
+----
+INTEGER	BIGINT
+2	1
+4	1
+11	1
+0	1
+1	1
+3	1
+5	1
+6	1
+7	1
+8	1
+9	1
+10	1
+
+# The filter's correlation binds to the immediate aggregate input even when
+# that aggregate is itself inside a correlated scalar subquery.
+query II nosort
+SELECT o.id,
+       (SELECT COUNT(*) FILTER (WHERE EXISTS
+         (SELECT 1 FROM edge j WHERE j.i16 IS NOT DISTINCT FROM i.i16 AND j.id <> i.id))
+        FROM edge i WHERE i.id = o.id)
+FROM edge o ORDER BY o.id
+----
+INTEGER	BIGINT
+0	0
+1	0
+2	0
+3	0
+4	0
+5	1
+6	0
+7	0
+8	1
+9	0
+10	0
+11	0
+
+# An ordered LIMIT 1 proves that the inner scalar cannot fail on cardinality.
+query II nosort
+SELECT o.id,
+       (SELECT COUNT(*) FILTER (WHERE
+         (SELECT j.id FROM edge j WHERE j.i16 IS NOT DISTINCT FROM i.i16 ORDER BY j.id LIMIT 1) >= 0)
+        FROM edge i WHERE i.id = o.id)
+FROM edge o ORDER BY o.id
+----
+INTEGER	BIGINT
+0	1
+1	1
+2	1
+3	1
+4	1
+5	1
+6	1
+7	1
+8	1
+9	1
+10	1
+11	1

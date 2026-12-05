@@ -142,6 +142,7 @@ bool HasSubquery(const GeneratedQuery& q) {
          q.features.Has(Feature::kCorrelatedItemValue) ||
          q.features.Has(Feature::kOrderedScalarSlice) ||
          q.features.Has(Feature::kPerBindingSlice) ||
+         q.features.Has(Feature::kCorrelatedAggregateFilter) ||
          q.features.Has(Feature::kCorrelatedExistsMark);
 }
 
@@ -256,6 +257,34 @@ TEST(QueryGenerator, AggregateFiltersHaveAnIndependentStream) {
         Feature::kCountDistinct}) {
     EXPECT_TRUE(seen.Has(feature)) << FeatureName(feature);
   }
+}
+
+TEST(QueryGenerator, CorrelatedAggregateFiltersHaveAnIndependentStream) {
+  const auto tables = BoundedMembershipTables();
+  const auto with = MakeOver(tables, 417, {.supported = kSupportedFeatures, .target_percent = 0});
+  const auto without =
+      MakeOver(tables, 417,
+               {.supported = kSupportedFeatures.Minus({Feature::kCorrelatedAggregateFilter}),
+                .target_percent = 0});
+  int scalars = 0;
+  int exists = 0;
+  int membership = 0;
+  for (uint64_t i = 0; i < 5000; ++i) {
+    const auto query = with.Generate(i);
+    const auto plain = without.Generate(i);
+    if (!query.features.Has(Feature::kCorrelatedAggregateFilter)) {
+      EXPECT_EQ(query.sql, plain.sql) << i;
+      continue;
+    }
+    EXPECT_LE(query.row_bound, 1024);
+    EXPECT_TRUE(sql::Parse(query.sql).has_value()) << query.sql;
+    scalars += query.sql.contains("FILTER (WHERE (SELECT") ? 1 : 0;
+    exists += query.sql.contains("FILTER (WHERE EXISTS") ? 1 : 0;
+    membership += query.sql.contains(" NOT IN (SELECT") ? 1 : 0;
+  }
+  EXPECT_GT(scalars, 0);
+  EXPECT_GT(exists, 0);
+  EXPECT_GT(membership, 0);
 }
 
 TEST(QueryGenerator, RankWindowsHaveAnIndependentStream) {

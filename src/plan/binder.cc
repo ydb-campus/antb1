@@ -3667,12 +3667,22 @@ class Binder {
         bound.arg = std::move(column);
       }
       if (call.filter && !IsTrueFilterLiteral(**call.filter)) {
+        // An ordinary aggregate can feed a window, but its filter still reads
+        // the rows before grouping and uses their subquery slot.
+        const bool previous_window_input = std::exchange(window_input_, false);
         const bool previous_filter = std::exchange(aggregate_filter_, true);
+        const bool previous_correlation = std::exchange(filter_reads_correlated_value_, false);
         auto condition = BindAggregateFilter(
             **call.filter, [this](const sql::Expr& expr) { return BindInput(expr); },
             /*input=*/true);
         aggregate_filter_ = previous_filter;
+        window_input_ = previous_window_input;
+        const bool reads_correlated =
+            std::exchange(filter_reads_correlated_value_, previous_correlation);
         ARROW_ASSIGN_OR_RAISE(auto filter, std::move(condition));
+        if (reads_correlated && !CanEvaluateOnUnmatchedRow(*filter.expr, nullptr)) {
+          failing_filter_subquery_ = call.filter_span;
+        }
         const bool float_arg = bound.arg && scope_.StoredAsFloat(bound.arg->id);
         auto masked = FilteredArgument(bound.arg, std::move(filter.expr), input_exprs_, input_ids_,
                                        aggregate_masks_);
@@ -4377,6 +4387,7 @@ class Binder {
   // Where a correlated value or EXISTS mark may stand (ADR 0041's SQ5 and SQ8): OK, or the
   // refusal of a place inside a padded unit's left input.
   [[nodiscard]] arrow::Status AdmitCorrelatedValue(const sql::SubqueryExpr& s) const;
+  [[nodiscard]] bool NeedsFilterSafetyProof() const { return aggregate_filter_ && outer_encloses_; }
   // An IN subquery inside a condition (ADR 0041's SQ7): the BOOLEAN column of a null-aware mark
   // join of its probe and its set, in HAVING's slot (`group`) or else the per-row slot, bound once
   // per slot as a value is; NOT IN reads it under a NOT.
@@ -5113,6 +5124,8 @@ class Binder {
   // 23).
   bool aggregate_argument_ = false;
   bool aggregate_filter_ = false;
+  bool filter_reads_correlated_value_ = false;
+  std::optional<SourceSpan> failing_filter_subquery_;
   // The filter of the conjunct being bound that holds a value: where its operands are computed.
   SlotFilter* in_slot_ = nullptr;
 };
@@ -7588,9 +7601,16 @@ arrow::Result<Binder::SubqueryBlock> Binder::BindSubqueryBlock(const SubqueryCon
     }
   }
   const bool correlated = !free.empty();
-  if (correlated && aggregate_filter_) {
-    return UnsupportedError("SQ17: correlated subqueries in aggregate FILTER are not supported",
-                            form.subquery->op_span);
+  if (correlated && NeedsFilterSafetyProof()) {
+    filter_reads_correlated_value_ = true;
+    const auto* limit = std::get_if<LimitNode>(bound.plan.root.get());
+    const bool cardinality_check =
+        form.scalar() && !bound.global_aggregate &&
+        (limit == nullptr || limit->limit.value_or(2) > 1) &&
+        !AtMostOneGroupPerBinding(*bound.plan.root, free, /*allow_static=*/true);
+    if (cardinality_check || !SafeForEnclosingMembershipMark(bound.plan.root)) {
+      failing_filter_subquery_ = form.subquery->op_span;
+    }
   }
   const bool reads_only_aggregates =
       shape_ == Shape::kGlobal && std::ranges::all_of(free, [&](ColumnId id) {
@@ -8224,8 +8244,8 @@ bool Binder::KeyReads(const Typed& value) const {
 }
 
 arrow::Status Binder::AdmitCorrelatedValue(const sql::SubqueryExpr& s) const {
-  if (aggregate_filter_) {
-    return UnsupportedError("SQ17: correlated subqueries in aggregate FILTER are not supported",
+  if (aggregate_filter_ && window_input_) {
+    return UnsupportedError("SQ17: correlated subqueries in window operands are not supported",
                             s.op_span);
   }
   // A correlated value stands where ADR 0041's consumer proof answers it, and a correlated EXISTS's
@@ -8283,7 +8303,8 @@ arrow::Result<Typed> Binder::SubqueryValue(const sql::SubqueryExpr& s, bool grou
   if (BoundValue* const same =
           FindValue(s, group,
                     [&](const BoundValue& bound) {
-                      return !bound.free.empty() && bound.on_position == on_position_ &&
+                      return !NeedsFilterSafetyProof() && !bound.free.empty() &&
+                             bound.on_position == on_position_ &&
                              (!grouped_value || (in_having && bound.bound_in_having));
                     });
       same != nullptr) {
@@ -8297,8 +8318,7 @@ arrow::Result<Typed> Binder::SubqueryValue(const sql::SubqueryExpr& s, bool grou
     TakeFromTail(*same, group);
     return same->value;
   }
-  // Grouped subquery occurrences can see different select aliases in each clause. Resolve their
-  // names here before sharing a value with the same free variables.
+  // Resolve grouped names and check nested FILTER safety before reusing a matching binding.
   const SubqueryConjunct form{.subquery = &s, .other = nullptr, .negated = s.negated};
   ARROW_ASSIGN_OR_RAISE(SubqueryBlock bound, BindSubqueryBlock(form, group));
   if (dry_run_) {
@@ -8493,7 +8513,8 @@ arrow::Result<Typed> Binder::MarkValue(const sql::SubqueryExpr& s, const BindFn&
            (bound.free.empty() || (bound.on_position == on_position_ &&
                                    (!grouped_value || (in_having && bound.bound_in_having))));
   });
-  if (known != values_.end() && (!enclosing_mark || known->enclosing_probe_checked)) {
+  if (known != values_.end() && (!enclosing_mark || known->enclosing_probe_checked) &&
+      (known->free.empty() || !NeedsFilterSafetyProof())) {
     if (!known->free.empty() && !dry_run_) {
       ARROW_RETURN_NOT_OK(AdmitCorrelatedValue(s));
     }
@@ -10263,6 +10284,14 @@ arrow::Result<LogicalPlan> Binder::Bind() {
   ARROW_RETURN_NOT_OK(BindOrderBy());
   ARROW_RETURN_NOT_OK(OrderRelations());
   ARROW_ASSIGN_OR_RAISE(auto plan, Assemble());
+  // The aggregate's input slot can run before the containing block's
+  // correlation has removed unrelated rows. Only admit nested FILTER values
+  // that cannot raise an error on those rows.
+  if (failing_filter_subquery_ && !FreeVariables(*plan.root).empty()) {
+    return UnsupportedError(
+        "SQ17: potentially failing FILTER evaluation in a correlated aggregate is not supported",
+        *failing_filter_subquery_);
+  }
   // Unnesting can read middle rows without a matching outer row. A sibling computation
   // may otherwise fail before the correlation or the extracted mark has a chance to filter it.
   if (enclosing_membership_mark_ && !SafeForEnclosingMembershipMark(plan.root)) {

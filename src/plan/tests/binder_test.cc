@@ -11917,8 +11917,8 @@ TEST(WindowBinding, AggregateFiltersKeepTheirScopeBoundaries) {
                   "FROM t",
                   "SQ17"},
         std::pair{"SELECT COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM u WHERE u.i16 = t.i16)) "
-                  "FROM t",
-                  "SQ17"},
+                  "OVER () FROM t",
+                  "W11f"},
         std::pair{"SELECT COUNT(*) FILTER (WHERE i16 < (SELECT MAX(i16) FROM u)) OVER () FROM t",
                   "W11f"},
         std::pair{"SELECT COUNT(*) FILTER (WHERE i16) OVER () FROM t", "W11b"},
@@ -11940,6 +11940,30 @@ TEST(WindowBinding, AggregateFiltersKeepTheirScopeBoundaries) {
   const auto detail = GetSqlError(ranking.status());
   ASSERT_NE(detail, nullptr);
   EXPECT_EQ(detail->kind(), kBind);
+}
+
+TEST(BinderTest, CorrelatedAggregateFilterRefusesUnsafeNestedEvaluation) {
+  const auto catalog = MakeCatalog();
+  for (const char* text :
+       {"SELECT (SELECT COUNT(*) FILTER (WHERE (SELECT j.i16 FROM t j WHERE j.i16 = i.i16) > 0) "
+        "FROM u i WHERE i.i32 = o.i32) FROM t o",
+        "SELECT (SELECT COUNT(*) FILTER (WHERE EXISTS "
+        "(SELECT 1 FROM t j WHERE j.i32 = i.i32 AND CAST(j.i32 AS SMALLINT) > 0)) "
+        "FROM u i WHERE i.i32 = o.i32) FROM t o",
+        "SELECT (SELECT COUNT(*) FILTER (WHERE CAST((SELECT MAX(j.i32) FROM t j "
+        "WHERE j.i32 = i.i32) AS SMALLINT) > 0) FROM u i WHERE i.i32 = o.i32) FROM t o",
+        "SELECT (SELECT COUNT(*) FROM u i WHERE i.i32 = o.i32 AND "
+        "(SELECT j.i16 FROM t j WHERE j.i16 = i.i16) > 0 "
+        "HAVING COUNT(*) FILTER (WHERE (SELECT j.i16 FROM t j WHERE j.i16 = i.i16) > 0) > 0) "
+        "FROM t o"}) {
+    const auto plan = BindSql(text, catalog);
+    ASSERT_FALSE(plan.ok()) << text;
+    const auto detail = GetSqlError(plan.status());
+    ASSERT_NE(detail, nullptr);
+    EXPECT_EQ(detail->kind(), kUnsupported);
+    EXPECT_TRUE(plan.status().message().contains("potentially failing FILTER evaluation"))
+        << plan.status();
+  }
 }
 
 TEST(WindowBinding, AlwaysTrueFilterKeepsCountStar) {

@@ -295,9 +295,14 @@ evaluated before masking. CASE inside an argument or condition still evaluates i
 With no included rows, COUNT returns zero and other supported aggregates return NULL.
 A filter changes neither output rows nor frame positions. Ordinary aggregates and whole-partition or
 ROWS-prefix window aggregates support FILTER, including a window filter over already grouped values.
-Ordinary filters can read uncorrelated subqueries. A correlated scalar aggregate may use a filter
-on its local input. Correlated FILTER predicates and direct subqueries in window filters are subject
-to SQ17 and W11f respectively. A select-list alias cannot stand in for an input column in FILTER.
+Ordinary aggregate filters can read scalar subqueries, EXISTS and membership marks, including
+correlated forms that the decorrelator supports. These subqueries bind to the aggregate's input
+rows and evaluate before the mask. A correlated scalar aggregate may use a filter on its local
+input. When that aggregate reads from an enclosing binding, its correlated filter subqueries and
+the predicates that consume them must be safe before the binding restricts the input. Enclosing column
+references directly in the predicate of a filtered aggregate and correlated window filters
+remain SQ17 work. Direct uncorrelated subqueries in window filters are W11f. A select-list alias
+cannot stand in for an input column in FILTER.
 Window DISTINCT combinations, additional frame forms and exclusions depend on their corresponding
 window items.
 

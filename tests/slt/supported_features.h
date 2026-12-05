@@ -264,12 +264,13 @@ enum class Feature : std::uint8_t {
   kNestedGroupedCondition,  // SQ13: correlated EXISTS or membership in a correlated scalar's HAVING
   kEnclosingAverageThreshold,  // SQ13: an enclosing integer AVG as a scalar correlation threshold
   kCorrelatedUnion,  // SQ15: covered by setops/correlated_union.slt; generator support is pending
-  kCorrelatedSetOperations,  // SQ15: correlated EXCEPT, INTERSECT, and mixed set operations
-  kExtendedBindingDomain,    // SQ9: arguments, distant bindings, and padded joins
-  kMixedGroupingExists,      // SQ16: existence over grouping sets that include ()
-  kMixedGroupingValues,      // SQ16: scalar and membership over grouping sets that include ()
-  kOrderedScalarSlice,       // SQ14: ordered LIMIT or OFFSET in a correlated scalar projection
-  kPerBindingSlice,          // SQ14: unordered, aggregate or membership per-binding slice
+  kCorrelatedSetOperations,    // SQ15: correlated EXCEPT, INTERSECT, and mixed set operations
+  kExtendedBindingDomain,      // SQ9: arguments, distant bindings, and padded joins
+  kMixedGroupingExists,        // SQ16: existence over grouping sets that include ()
+  kMixedGroupingValues,        // SQ16: scalar and membership over grouping sets that include ()
+  kOrderedScalarSlice,         // SQ14: ordered LIMIT or OFFSET in a correlated scalar projection
+  kPerBindingSlice,            // SQ14: unordered, aggregate or membership per-binding slice
+  kCorrelatedAggregateFilter,  // SQ17: scalar values and marks in an ordinary aggregate FILTER
   // Out-of-scope marker, the last Feature (new ones go above it): never in kSupportedFeatures and
   // never generated. The harness self-tests tag their "pending" canary query with it, so that path
   // stays tested.
@@ -515,6 +516,8 @@ constexpr std::string_view FeatureName(Feature feature) {
       return "ordered_scalar_slice";
     case Feature::kPerBindingSlice:
       return "per_binding_slice";
+    case Feature::kCorrelatedAggregateFilter:
+      return "correlated_aggregate_filter";
     case Feature::kDerivedCorrelation:
       return "derived_correlation";
     case Feature::kMixedMembershipItem:
@@ -696,6 +699,7 @@ inline constexpr FeatureSet kSupportedFeatures = {
     Feature::kWindowFilter,
     Feature::kOrderedScalarSlice,
     Feature::kPerBindingSlice,
+    Feature::kCorrelatedAggregateFilter,
     Feature::kCountStar,
     Feature::kCountColumn,
     Feature::kSum,
