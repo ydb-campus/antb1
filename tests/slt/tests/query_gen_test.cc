@@ -260,13 +260,19 @@ TEST(QueryGenerator, AggregateFiltersHaveAnIndependentStream) {
 }
 
 TEST(QueryGenerator, CorrelatedAggregateFiltersHaveAnIndependentStream) {
-  const auto tables = BoundedMembershipTables();
+  auto tables = BoundedMembershipTables();
+  for (auto& table : tables) {
+    GenColumn value = table.columns.front();
+    value.name = "member";
+    table.columns.push_back(std::move(value));
+  }
   const auto with = MakeOver(tables, 417, {.supported = kSupportedFeatures, .target_percent = 0});
   const auto without =
       MakeOver(tables, 417,
                {.supported = kSupportedFeatures.Minus({Feature::kCorrelatedAggregateFilter}),
                 .target_percent = 0});
   int scalars = 0;
+  int nullable_scalars = 0;
   int exists = 0;
   int membership = 0;
   for (uint64_t i = 0; i < 5000; ++i) {
@@ -279,10 +285,15 @@ TEST(QueryGenerator, CorrelatedAggregateFiltersHaveAnIndependentStream) {
     EXPECT_LE(query.row_bound, 1024);
     EXPECT_TRUE(sql::Parse(query.sql).has_value()) << query.sql;
     scalars += query.sql.contains("FILTER (WHERE (SELECT") ? 1 : 0;
+    nullable_scalars += query.sql.contains("SELECT MAX(") ? 1 : 0;
     exists += query.sql.contains("FILTER (WHERE EXISTS") ? 1 : 0;
-    membership += query.sql.contains(" NOT IN (SELECT") ? 1 : 0;
+    if (query.sql.contains(" NOT IN (SELECT")) {
+      EXPECT_TRUE(query.sql.contains("NOT IN (SELECT i.\"member\"")) << query.sql;
+      ++membership;
+    }
   }
   EXPECT_GT(scalars, 0);
+  EXPECT_GT(nullable_scalars, 0);
   EXPECT_GT(exists, 0);
   EXPECT_GT(membership, 0);
 }

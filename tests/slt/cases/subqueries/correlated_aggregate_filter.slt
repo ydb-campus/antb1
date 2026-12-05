@@ -156,3 +156,137 @@ INTEGER	BIGINT
 9	1
 10	1
 11	1
+
+# A subquery inside FILTER can read a binding two scopes out. Some bindings
+# enable every row of the immediate aggregate input, and others enable none.
+query II nosort
+SELECT o.id,
+       (SELECT COUNT(*) FILTER (WHERE EXISTS
+         (SELECT 1 FROM edge j WHERE j.id = o.id AND j.id < 3)) FROM edge i)
+FROM edge o ORDER BY o.id
+----
+INTEGER	BIGINT
+0	12
+1	12
+2	12
+3	0
+4	0
+5	0
+6	0
+7	0
+8	0
+9	0
+10	0
+11	0
+
+# The negated mark enables the complementary bindings.
+query II nosort
+SELECT o.id,
+       (SELECT COUNT(*) FILTER (WHERE NOT EXISTS
+         (SELECT 1 FROM edge j WHERE j.id = o.id AND j.id < 3)) FROM edge i)
+FROM edge o ORDER BY o.id
+----
+INTEGER	BIGINT
+0	0
+1	0
+2	0
+3	12
+4	12
+5	12
+6	12
+7	12
+8	12
+9	12
+10	12
+11	12
+
+# Reuse one correlated mark across masks with different arguments and NULL rules.
+query IIIIR nosort
+SELECT SUM(o.i32) FILTER (WHERE EXISTS (SELECT 1 FROM edge j WHERE j.id = o.id AND j.id >= 4)),
+       MIN(o.i32) FILTER (WHERE EXISTS (SELECT 1 FROM edge j WHERE j.id = o.id AND j.id >= 4)),
+       MAX(o.i32) FILTER (WHERE EXISTS (SELECT 1 FROM edge j WHERE j.id = o.id AND j.id >= 4)),
+       COUNT(DISTINCT o.i32) FILTER (WHERE EXISTS (SELECT 1 FROM edge j WHERE j.id = o.id AND j.id >= 4)),
+       AVG(o.i32) FILTER (WHERE EXISTS (SELECT 1 FROM edge j WHERE j.id = o.id AND j.id >= 4))
+FROM edge o
+----
+HUGEINT	INTEGER	INTEGER	BIGINT	DOUBLE
+54322	-100000	100000	6	9053.666666666666
+
+# No input rows reach either subquery or mask. The aggregate still produces one row.
+query II nosort
+SELECT COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM edge j WHERE j.id = o.id)),
+       SUM(o.i32) FILTER (WHERE EXISTS (SELECT 1 FROM edge j WHERE j.id = o.id))
+FROM edge o WHERE o.id < 0
+----
+BIGINT	HUGEINT
+0	NULL
+
+# The NULL-equal i16 binding can select a set with both NULL and 7. A
+# non-matching probe then gives UNKNOWN, and OR can turn that into TRUE.
+query IIIII nosort
+SELECT o.id,
+       COUNT(*) FILTER (WHERE o.i32 IN
+         (SELECT i.i32 FROM edge i WHERE i.i16 IS NOT DISTINCT FROM o.i16)),
+       COUNT(*) FILTER (WHERE o.id NOT IN
+         (SELECT i.i32 FROM edge i WHERE i.i16 IS NOT DISTINCT FROM o.i16)),
+       COUNT(*) FILTER (WHERE NOT (o.id IN
+         (SELECT i.i32 FROM edge i WHERE i.i16 IS NOT DISTINCT FROM o.i16))),
+       COUNT(*) FILTER (WHERE o.id = 5 OR o.id IN
+         (SELECT i.i32 FROM edge i WHERE i.i16 IS NOT DISTINCT FROM o.i16))
+FROM edge o WHERE o.id IN (2, 5, 8, 9)
+GROUP BY o.id ORDER BY o.id
+----
+INTEGER	BIGINT	BIGINT	BIGINT	BIGINT
+2	1	1	1	0
+5	0	0	0	1
+8	1	0	0	0
+9	0	0	0	0
+
+# An AND branch excludes the duplicate binding from the count. Its scalar
+# subquery still raises the cardinality error before the mask.
+statement error More than one row returned by a subquery used as an expression
+SELECT COUNT(*) FILTER (WHERE o.i16 IS NOT NULL AND
+  (SELECT i.id FROM edge i WHERE i.i16 IS NOT DISTINCT FROM o.i16) >= 0)
+FROM edge o
+
+# A nested NOT IN mark must also preserve UNKNOWN for the enclosing binding.
+query II nosort
+SELECT o.id,
+       (SELECT COUNT(*) FILTER (WHERE i.id NOT IN
+         (SELECT j.i32 FROM edge j WHERE j.i16 IS NOT DISTINCT FROM i.i16))
+        FROM edge i WHERE i.id = o.id)
+FROM edge o ORDER BY o.id
+----
+INTEGER	BIGINT
+0	1
+1	1
+2	1
+3	1
+4	1
+5	0
+6	1
+7	1
+8	0
+9	0
+10	1
+11	1
+
+# An input column takes precedence over a same-name alias when a filter
+# subquery resolves the name in the aggregate's scope.
+query II nosort
+SELECT o.i16 AS id,
+       COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM (SELECT i16 AS v FROM edge) j WHERE j.v = id))
+FROM edge o GROUP BY o.i16 ORDER BY o.i16 NULLS LAST
+----
+SMALLINT	BIGINT
+-32768	1
+-12345	0
+-100	1
+-1	0
+0	0
+1	0
+7	0
+100	0
+12345	0
+32767	1
+NULL	0

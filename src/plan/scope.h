@@ -325,11 +325,20 @@ class Scope {
   void set_group_output(std::optional<GroupOutput> group) { group_output_ = std::move(group); }
   [[nodiscard]] const std::optional<GroupOutput>& group_output() const { return group_output_; }
 
+  // SELECT aliases visible to a subquery in an ordinary aggregate FILTER.
+  struct FilterAliases {
+    std::span<const sql::SelectItem> items;
+    std::size_t before = 0;
+  };
+  void set_filter_aliases(FilterAliases aliases) { filter_aliases_ = aliases; }
+  [[nodiscard]] FilterAliases filter_aliases() const { return filter_aliases_; }
+
  private:
   std::vector<Binding> bindings_;
   SubqueryPlace subquery_place_ = SubqueryPlace::kOther;
   const AggregateBinder* aggregate_binder_ = nullptr;
   std::optional<GroupOutput> group_output_;
+  FilterAliases filter_aliases_;
   bool checks_aggregate_argument_ = false;
   const Scope* outer_ = nullptr;
   const CteFrame* cte_frame_ = nullptr;

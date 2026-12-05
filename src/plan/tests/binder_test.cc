@@ -11955,7 +11955,23 @@ TEST(BinderTest, CorrelatedAggregateFilterRefusesUnsafeNestedEvaluation) {
         "SELECT (SELECT COUNT(*) FROM u i WHERE i.i32 = o.i32 AND "
         "(SELECT j.i16 FROM t j WHERE j.i16 = i.i16) > 0 "
         "HAVING COUNT(*) FILTER (WHERE (SELECT j.i16 FROM t j WHERE j.i16 = i.i16) > 0) > 0) "
-        "FROM t o"}) {
+        "FROM t o",
+        "SELECT (SELECT COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM t j WHERE j.i16 = i.k)) "
+        "FROM (SELECT i16, CAST(i32 AS SMALLINT) AS k FROM u) i WHERE i.i16 = o.i16) FROM t o",
+        "SELECT (SELECT COUNT(*) FILTER (WHERE i.k IN (SELECT j.i16 FROM t j WHERE j.i16 = i.i16)) "
+        "FROM (SELECT i16, CAST(i32 AS SMALLINT) AS k FROM u) i WHERE i.i16 = o.i16) FROM t o",
+        "SELECT (SELECT COUNT(*) FILTER (WHERE i.k > "
+        "(SELECT MAX(j.i16) FROM t j WHERE j.i16 = i.i16)) "
+        "FROM (SELECT i16, CAST(i32 AS SMALLINT) AS k FROM u) i WHERE i.i16 = o.i16) FROM t o",
+        "SELECT (SELECT COUNT(*) FILTER (WHERE CAST((SELECT MAX(j.i32) FROM t j "
+        "WHERE j.i16 = i.i16) AS SMALLINT) IN (SELECT k.i16 FROM t k)) "
+        "FROM u i WHERE i.i16 = o.i16) FROM t o",
+        "SELECT (SELECT COUNT(*) FILTER (WHERE CAST(i.i32 AS SMALLINT) IN (SELECT k.i16 FROM t k) "
+        "AND EXISTS (SELECT 1 FROM t j WHERE j.i16 = i.i16)) "
+        "FROM u i WHERE i.i16 = o.i16) FROM t o",
+        "SELECT (SELECT COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM t j WHERE j.i16 = i.i16) "
+        "AND CAST(i.i32 AS SMALLINT) IN (SELECT k.i16 FROM t k)) "
+        "FROM u i WHERE i.i16 = o.i16) FROM t o"}) {
     const auto plan = BindSql(text, catalog);
     ASSERT_FALSE(plan.ok()) << text;
     const auto detail = GetSqlError(plan.status());
@@ -11963,6 +11979,67 @@ TEST(BinderTest, CorrelatedAggregateFilterRefusesUnsafeNestedEvaluation) {
     EXPECT_EQ(detail->kind(), kUnsupported);
     EXPECT_TRUE(plan.status().message().contains("potentially failing FILTER evaluation"))
         << plan.status();
+  }
+}
+
+TEST(BinderTest, CorrelatedAggregateFilterDoesNotSkipANearerSelectAlias) {
+  const auto catalog = MakeCatalog();
+  for (const auto& [text, kind] :
+       {std::pair{"SELECT o.i16 AS z, COUNT(*) FILTER "
+                  "(WHERE EXISTS (SELECT 1 FROM u j WHERE j.i16 = z)) FROM t o GROUP BY o.i16",
+                  kUnsupported},
+        std::pair{"SELECT g.z, (SELECT o.i16 AS z FROM t o GROUP BY o.i16 "
+                  "ORDER BY COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM u j WHERE j.i16 = z)), "
+                  "o.i16 LIMIT 1) FROM (SELECT i16 AS z FROM t) g",
+                  kUnsupported},
+        std::pair{"SELECT g.z, (SELECT COUNT(*) FILTER "
+                  "(WHERE EXISTS (SELECT 1 FROM u j WHERE j.i16 = z)) AS z FROM t o) "
+                  "FROM (SELECT i16 AS z FROM t) g",
+                  kBind},
+        std::pair{"SELECT SUM(o.i16) AS z, COUNT(*) FILTER "
+                  "(WHERE EXISTS (SELECT 1 FROM u j WHERE j.i16 = z)) FROM t o",
+                  kBind},
+        std::pair{"SELECT ROW_NUMBER() OVER () AS z, COUNT(*) FILTER "
+                  "(WHERE EXISTS (SELECT 1 FROM u j WHERE j.i16 = z)) FROM t o",
+                  kBind}}) {
+    const auto plan = BindSql(text, catalog);
+    ASSERT_FALSE(plan.ok()) << text;
+    const auto detail = GetSqlError(plan.status());
+    ASSERT_NE(detail, nullptr);
+    EXPECT_EQ(detail->kind(), kind) << plan.status();
+    EXPECT_TRUE(plan.status().message().contains("SELECT alias")) << plan.status();
+  }
+}
+
+TEST(BinderTest, CorrelatedAggregateFiltersShareOneMarkBelowTheMasks) {
+  const auto plan = BindSql(
+      "SELECT COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM u WHERE u.i16 = t.i16)), "
+      "SUM(i32) FILTER (WHERE EXISTS (SELECT 1 FROM u WHERE u.i16 = t.i16)) FROM t",
+      MakeCatalog());
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  const auto* aggregate = std::get_if<AggregateNode>(plan->root.get());
+  ASSERT_NE(aggregate, nullptr) << Explain(*plan);
+  const auto* masks = std::get_if<ComputeNode>(aggregate->input.get());
+  ASSERT_NE(masks, nullptr) << Explain(*plan);
+  EXPECT_EQ(masks->ids.size(), 2U);
+  const auto* mark = std::get_if<DependentJoinNode>(masks->input.get());
+  ASSERT_NE(mark, nullptr) << Explain(*plan);
+  EXPECT_EQ(mark->kind, JoinKind::kMark);
+  EXPECT_TRUE(std::holds_alternative<ScanNode>(*mark->left));
+}
+
+TEST(BinderTest, BindingConstantExistsFiltersAnIndependentCount) {
+  for (const auto& [negation, join] :
+       {std::pair{"", "DependentJoin SEMI"}, std::pair{"NOT ", "DependentJoin ANTI"}}) {
+    const auto plan =
+        BindSql(std::format("SELECT (SELECT COUNT(*) FILTER (WHERE {}EXISTS "
+                            "(SELECT 1 FROM u j WHERE j.i16 = o.i16)) FROM u i) FROM t o",
+                            negation),
+                MakeCatalog());
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    const auto explained = Explain(*plan);
+    EXPECT_TRUE(explained.contains(join)) << explained;
+    EXPECT_TRUE(explained.contains("Aggregate COUNT(*)")) << explained;
   }
 }
 

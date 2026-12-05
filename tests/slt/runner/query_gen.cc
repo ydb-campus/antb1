@@ -973,22 +973,42 @@ std::optional<GeneratedQuery> CorrelatedAggregateFilterQuery(const std::vector<G
   const std::string name = QuoteIdentifier(table.name);
   const std::string column = QuoteIdentifier(key->inner_key->name);
   const std::string outer_column = QuoteIdentifier(key->outer_key->name);
-  const std::string from = std::format(" FROM {} AS i WHERE i.{} = o.{}",
-                                       QuoteIdentifier(key->inner->name), column, outer_column);
-  const std::array predicates{
-      "(SELECT COUNT(*)" + from + ") > 1", "EXISTS (SELECT 1" + from + " AND i." + column + " > 1)",
-      "o." + outer_column + " NOT IN (SELECT i." + column + from + " AND i." + column + " > 1)"};
-  const auto pattern = allowed.Has(Feature::kWhereAnd) ? rng.Below(predicates.size()) : 0U;
-  auto features = required;
-  if (pattern != 0) {
-    features.Add(Feature::kWhereAnd);
+  const bool null_equal = allowed.Has(Feature::kNullEqualKeys) && rng.Percent(50);
+  const std::string from =
+      std::format(" FROM {} AS i WHERE i.{} {} o.{}", QuoteIdentifier(key->inner->name), column,
+                  null_equal ? "IS NOT DISTINCT FROM" : "=", outer_column);
+  std::vector<std::pair<std::string, FeatureSet>> predicates{
+      {"(SELECT COUNT(*)" + from + ") > 1", {}}};
+  if (allowed.Has(Feature::kMax)) {
+    predicates.emplace_back("(SELECT MAX(i." + column + ")" + from + ") > 1",
+                            FeatureSet{Feature::kMax});
   }
-  return GeneratedQuery{.sql = std::format("SELECT COUNT(*) FILTER (WHERE {}) FROM {} AS o",
-                                           predicates[pattern], name),
-                        .table = table.name,
-                        .row_bound = table.rows,
-                        .features = features,
-                        .sort = SortMode::kRowSort};
+  if (allowed.Has(Feature::kWhereAnd)) {
+    predicates.emplace_back("EXISTS (SELECT 1" + from + " AND i." + column + " > 1)",
+                            FeatureSet{Feature::kWhereAnd});
+  }
+  // The key decides which rows are in the set. A different column supplies
+  // their values, including NULLs and non-matches.
+  const auto member = std::ranges::find_if(key->inner->columns, [&](const GenColumn& item) {
+    return &item != key->inner_key && IsDirectInteger(item);
+  });
+  if (member != key->inner->columns.end()) {
+    predicates.emplace_back(
+        "o." + outer_column + " NOT IN (SELECT i." + QuoteIdentifier(member->name) + from + ")",
+        FeatureSet{});
+  }
+  const auto& [predicate, used] = rng.Pick(predicates);
+  auto features = required;
+  features.Add(used);
+  if (null_equal) {
+    features.Add(Feature::kNullEqualKeys);
+  }
+  return GeneratedQuery{
+      .sql = std::format("SELECT COUNT(*) FILTER (WHERE {}) FROM {} AS o", predicate, name),
+      .table = table.name,
+      .row_bound = table.rows,
+      .features = features,
+      .sort = SortMode::kRowSort};
 }
 
 std::optional<GeneratedQuery> AggregateFilterQuery(const GenTable& table, FeatureSet allowed,
