@@ -1011,6 +1011,82 @@ std::optional<GeneratedQuery> CorrelatedAggregateFilterQuery(const std::vector<G
       .sort = SortMode::kRowSort};
 }
 
+std::optional<GeneratedQuery> WindowSubqueryQuery(const std::vector<GenTable>& tables,
+                                                  FeatureSet allowed, Rng& rng) {
+  const FeatureSet required = {Feature::kWindowSubqueries, Feature::kTableName,
+                               Feature::kQuotedIdentifier, Feature::kColumns,
+                               Feature::kIntegerColumns};
+  if (!allowed.Contains(required) || tables.empty()) {
+    return std::nullopt;
+  }
+  const auto& table = rng.Pick(tables);
+  if (table.rows > 1024 || !rng.Percent(1)) {
+    return std::nullopt;
+  }
+  const auto column = std::ranges::find_if(table.columns, IsDirectInteger);
+  if (column == table.columns.end()) {
+    return std::nullopt;
+  }
+  const std::string name = QuoteIdentifier(table.name);
+  const std::string field = QuoteIdentifier(column->name);
+  GeneratedQuery query{.table = table.name,
+                       .row_bound = table.rows,
+                       .features = required,
+                       .sort = SortMode::kRowSort};
+  const std::string scalar = std::format("(SELECT MAX({}) FROM {})", field, name);
+  const std::string predicate = std::format("{} = {}", field, scalar);
+  const auto shape = rng.Below(5);
+  const FeatureSet ordered = {Feature::kWindowRank, Feature::kCase, Feature::kMax,
+                              Feature::kCompareColumns};
+  if (shape == 0 && allowed.Contains(ordered)) {
+    query.sql = std::format(
+        "SELECT RANK() OVER (PARTITION BY {} "
+        "ORDER BY CASE WHEN {} THEN {} END) FROM {}",
+        scalar, predicate, field, name);
+    query.features.Add(ordered);
+    return query;
+  }
+  if (!allowed.Has(Feature::kWindowWholePartition)) {
+    return std::nullopt;
+  }
+  query.features.Add(Feature::kWindowWholePartition);
+  const FeatureSet filtered_count = {Feature::kWindowFilter, Feature::kWhere, Feature::kCountStar};
+  if (shape == 1 && allowed.Contains(filtered_count)) {
+    query.sql = std::format(
+        "SELECT COUNT(*) FILTER (WHERE EXISTS (SELECT {} FROM {})) "
+        "OVER (PARTITION BY {}) FROM {}",
+        field, name, field, name);
+    query.features.Add(filtered_count);
+    return query;
+  }
+  if (shape == 2 && allowed.Contains(filtered_count) && allowed.Has(Feature::kGroupBy)) {
+    query.sql = std::format(
+        "SELECT COUNT(*) FILTER (WHERE COUNT(*) IN (SELECT {} FROM {})) "
+        "OVER () FROM {} GROUP BY {}",
+        field, name, name, field);
+    query.features.Add(filtered_count);
+    query.features.Add(Feature::kGroupBy);
+    return query;
+  }
+  const FeatureSet scalar_input = {Feature::kCountColumn, Feature::kMax, Feature::kCompareColumns};
+  if (!allowed.Contains(scalar_input)) {
+    return std::nullopt;
+  }
+  query.features.Add(scalar_input);
+  if (shape == 3 && allowed.Contains({Feature::kWindowFilter, Feature::kWhere})) {
+    query.sql =
+        std::format("SELECT COUNT({}) FILTER (WHERE {}) OVER () FROM {}", field, predicate, name);
+    query.features.Add({Feature::kWindowFilter, Feature::kWhere});
+  } else if (allowed.Has(Feature::kCase)) {
+    query.sql = std::format("SELECT COUNT(CASE WHEN {} THEN {} END) OVER () FROM {}", predicate,
+                            field, name);
+    query.features.Add(Feature::kCase);
+  } else {
+    return std::nullopt;
+  }
+  return query;
+}
+
 std::optional<GeneratedQuery> AggregateFilterQuery(const GenTable& table, FeatureSet allowed,
                                                    Rng& rng) {
   const FeatureSet required = {
@@ -9588,6 +9664,12 @@ GeneratedQuery QueryGenerator::Generate(uint64_t index) const {
     slice->target_sample = target;
     return std::move(*slice);
   }
+  Rng window_subquery_rng(Mix(state ^ 0x77696E646F772D53ULL));
+  if (auto window = WindowSubqueryQuery(tables_, allowed, window_subquery_rng)) {
+    window->index = index;
+    window->target_sample = target;
+    return std::move(*window);
+  }
   Rng correlated_filter_rng(Mix(state ^ 0x737131372D466C74ULL));
   if (auto filter = CorrelatedAggregateFilterQuery(tables_, allowed, correlated_filter_rng)) {
     filter->index = index;
@@ -9613,9 +9695,9 @@ GeneratedQuery QueryGenerator::Generate(uint64_t index) const {
       Feature::kAlias,       Feature::kKeywordCase,    Feature::kIdentifierCase,
       Feature::kLayout};
   if (kPlain.Contains(q.features) && q.sort == SortMode::kRowSort) {
-    Rng filter_rng(Mix(state ^ 0x77696E646F772D46ULL));
     const auto table = std::ranges::find(tables_, q.table, &GenTable::name);
     if (table != tables_.end()) {
+      Rng filter_rng(Mix(state ^ 0x77696E646F772D46ULL));
       if (auto filtered = AggregateFilterQuery(*table, allowed, filter_rng)) {
         q = std::move(*filtered);
       }

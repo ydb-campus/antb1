@@ -300,23 +300,28 @@ correlated forms that the decorrelator supports. These subqueries bind to the ag
 rows and evaluate before the mask. The decorrelator can also resolve enclosing bindings read by the
 subquery. When the aggregate reads from an enclosing binding, its correlated filter subqueries and
 the predicates that consume them must be safe before the binding restricts the input. Direct enclosing
-column references in the filter predicate itself remain SQ17 work. Direct subqueries in window filters
-currently report W11f before correlation binding. Supporting correlated window filters belongs to
-SQ17/W11g. A select-list alias cannot stand in for an input column in FILTER.
+column references in the filter predicate itself remain SQ17 work. Window filters can read
+uncorrelated scalar subqueries, EXISTS and membership marks. Supporting correlated window filters
+belongs to SQ17/W11g. A select-list alias cannot stand in for an input column in FILTER.
 Window DISTINCT combinations, additional frame forms and exclusions depend on their corresponding
 window items.
 
-The internal stages are input/grouping/HAVING, window inputs, WindowNode, post-window subqueries and consuming
-expressions, then projection/DISTINCT/final ordering/limit. Existing aggregate types and argument rules apply;
-new operand capabilities remain W11. Direct subqueries in window operands/specifications remain W11f and
-correlated compositions remain W11g/SQ17. Windows are barriers to decorrelation and optimizer movement.
+Uncorrelated subqueries in supported window arguments, PARTITION BY, ORDER BY and FILTER evaluate
+after grouping and HAVING and before their window. A scalar subquery produces NULL over no rows and
+raises a cardinality error over multiple rows. Subqueries consumed alongside a window result in
+SELECT or final ORDER BY stay in the post-window stage. An ordinary aggregate that feeds a window
+still reads its argument and filter before grouping. Existing aggregate types and argument rules
+apply. A scalar subquery as the entire argument to a window aggregate remains W11a. Bare EXISTS
+and IN subqueries in a window argument or key are BOOLEAN operands deferred to W11b. Correlated
+window compositions remain W11g/SQ17. Windows are barriers to decorrelation and optimizer movement.
 
 Malformed grammar, illegal placement (WHERE, ON, GROUP BY or HAVING), ordinary nested windows, windows inside
 ordinary aggregates, and invalid core arguments are syntax/bind errors (exit 1). Valid deferred constructs are
 Unsupported (exit 4), with their W/WX owner and source span. W12 row-marker/VALUE_OF and W13 pattern constructs
 receive targeted refusals; their detailed grammar is deferred. Optional dialect forms retain WX ownership.
-Every Session query and EXPLAIN mode refuses deferred window constructs after binding and before optimization,
-including unused CTE bodies. There is no switch that enables deferred execution.
+Every Session query and EXPLAIN mode checks for deferred window constructs before optimization.
+Unused CTE bodies receive the syntax-based capability checks. There is no switch that enables
+deferred execution.
 
 W2 answers the existing non-DISTINCT aggregate family over a whole partition: `COUNT(*)`, `COUNT(expr)`, `SUM`,
 `AVG`, `MIN`, `MAX`, `STDDEV_SAMP`/`STDDEV`, `STDDEV_POP`, `VAR_SAMP`/`VARIANCE`, and `VAR_POP`, with their ordinary

@@ -2818,8 +2818,8 @@ INTEGER
 4
 5
 
-# Correlation inside a window operand remains W11f work.
-pending W11f
+# Correlation inside a window operand remains W11g work.
+pending W11g
 query II nosort
 SELECT r.rd_city, SUM(CASE WHEN EXISTS (SELECT 1 FROM drivers d WHERE d.dv_city = r.rd_city)
   THEN COUNT(*) ELSE 0 END) OVER () FROM riders r GROUP BY r.rd_city ORDER BY 1

@@ -536,6 +536,41 @@ TEST(Session, UnorderedRowNumberFitsWithoutASortLayout) {
   EXPECT_EQ(static_cast<const arrow::Int64Array&>(*values).Value(0), 1);
 }
 
+TEST(Session, IndependentScalarOrderingMakesAllRowsPeers) {
+  auto session = NewSession();
+  ASSERT_NE(session, nullptr);
+  ASSERT_TRUE(session->RegisterParquet("edge", {Fixture("edge.parquet")}).ok());
+  for (const auto& [function, expected] : {std::pair{"ROW_NUMBER", 12}, std::pair{"RANK", 1}}) {
+    const auto value =
+        Count(*session, std::format("SELECT MAX(r) FROM (SELECT {}() OVER "
+                                    "(ORDER BY (SELECT MAX(i.id) FROM edge i)) AS r FROM edge) t",
+                                    function));
+    ASSERT_TRUE(value.ok()) << value.status();
+    EXPECT_EQ(*value, expected);
+  }
+}
+
+TEST(Session, WindowSubqueryDiagnosticsUseTheOperandOwner) {
+  auto session = NewSession();
+  ASSERT_NE(session, nullptr);
+  ASSERT_TRUE(session->RegisterParquet("edge", {Fixture("edge.parquet")}).ok());
+  for (const auto& [query, owner] :
+       {std::pair{"SELECT COUNT(EXISTS (SELECT 1 FROM edge)) OVER () FROM edge", "W11b"},
+        std::pair{"SELECT RANK() OVER (ORDER BY o.id IN (SELECT id FROM edge)) FROM edge o",
+                  "W11b"},
+        std::pair{"SELECT o.i16, COUNT(*) FILTER "
+                  "(WHERE EXISTS (SELECT 1 FROM edge i WHERE i.i16 = o.i16)) OVER () "
+                  "FROM edge o GROUP BY o.i16",
+                  "W11g"}}) {
+    const auto result = session->Execute(query);
+    ASSERT_FALSE(result.ok()) << query;
+    const auto detail = plan::GetSqlError(result.status());
+    ASSERT_NE(detail, nullptr) << result.status();
+    EXPECT_EQ(detail->kind(), plan::SqlErrorDetail::Kind::kUnsupported) << result.status();
+    EXPECT_TRUE(result.status().message().contains(owner)) << result.status();
+  }
+}
+
 TEST(Session, OrderedRowNumberFitsWithinTheWindowMemoryBudget) {
   auto session =
       engine::Session::Make({.threads = 1, .memory_limit = int64_t{256} * 1024}).ValueOrDie();
