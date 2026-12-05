@@ -1156,11 +1156,14 @@ TEST(UnnestingTest, BindingOnlyExistenceCountsIndependentRowsOnce) {
 }
 
 TEST(UnnestingTest, BindingOnlyFilterAggregatesIndependentRowsOnce) {
-  const auto plan =
-      UnnestedOf("SELECT (SELECT SUM(i.i16) FILTER (WHERE o.i32 > 0) FROM u i) FROM t o");
-  EXPECT_TRUE(plan.text.contains("Aggregate SUM(")) << plan.text;
-  EXPECT_TRUE(plan.text.contains("Join ONE-ROW")) << plan.text;
-  EXPECT_FALSE(plan.text.contains("GroupAggregate")) << plan.text;
+  for (const std::string_view predicate :
+       {"o.i32 > 0", "NOT (o.i32 < 1)", "o.i32 BETWEEN 1 AND 10", "o.i32 > 0 OR o.i16 IS NULL"}) {
+    const auto plan = UnnestedOf(
+        std::format("SELECT (SELECT SUM(i.i16) FILTER (WHERE {}) FROM u i) FROM t o", predicate));
+    EXPECT_TRUE(plan.text.contains("Aggregate SUM(")) << plan.text;
+    EXPECT_TRUE(plan.text.contains("Join ONE-ROW")) << plan.text;
+    EXPECT_FALSE(plan.text.contains("GroupAggregate")) << plan.text;
+  }
 }
 
 TEST(UnnestingTest, DistantBindingKeepsAMiddleEqualityBelowTheChildMark) {

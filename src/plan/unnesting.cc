@@ -7559,13 +7559,45 @@ std::optional<Rewritten> IndependentFilteredAggregate(const Correlation& correla
   }
   const auto& enabled = mask->whens.front();
   const auto& value = *mask->thens.front();
-  if (!SidesOf(*enabled, correlation.outer).outer_only() ||
-      !CanEvaluateOnUnmatchedRow(*enabled, join.left) || value.type != (*argument)->type ||
-      !FreeVariables(*compute->input).empty()) {
+  auto left = join.left;
+  auto input = compute->input;
+  auto outer = correlation.outer;
+  if (std::holds_alternative<BoolExpr>(enabled->node) && SidesOf(*enabled, outer).inner) {
+    // The binder can materialize Boolean leaves and the unmasked argument
+    // together. Keep independent argument expressions on the inner input.
+    const auto* eager = std::get_if<ComputeNode>(input.get());
+    if (eager == nullptr) {
+      return std::nullopt;
+    }
+    ComputeNode outer_leaves{.input = left, .span = eager->span};
+    ComputeNode inner_values{.input = eager->input, .span = eager->span};
+    for (std::size_t i = 0; i < eager->exprs.size(); ++i) {
+      const auto& expr = eager->exprs[i];
+      const auto sides = SidesOf(*expr, correlation.outer);
+      if (!sides.outer && (sides.inner || expr->type != LogicalType::kBoolean)) {
+        inner_values.exprs.push_back(expr);
+        inner_values.ids.push_back(eager->ids[i]);
+        continue;
+      }
+      if (sides.inner || expr->type != LogicalType::kBoolean ||
+          !CanEvaluateOnUnmatchedRow(*expr, left)) {
+        return std::nullopt;
+      }
+      outer_leaves.exprs.push_back(expr);
+      outer_leaves.ids.push_back(eager->ids[i]);
+    }
+    if (!outer_leaves.ids.empty()) {
+      outer.insert(outer_leaves.ids.begin(), outer_leaves.ids.end());
+      left = Make(std::move(outer_leaves));
+    }
+    input = inner_values.ids.empty() ? eager->input : Make(std::move(inner_values));
+  }
+  if (!SidesOf(*enabled, outer).outer_only() || !CanEvaluateOnUnmatchedRow(*enabled, left) ||
+      value.type != (*argument)->type || !FreeVariables(*input).empty()) {
     return std::nullopt;
   }
   const auto* column = std::get_if<ColumnExpr>(&value.node);
-  if (column == nullptr || !std::ranges::contains(OutputIds(*compute->input), column->id)) {
+  if (column == nullptr || !std::ranges::contains(OutputIds(*input), column->id)) {
     return std::nullopt;
   }
 
@@ -7575,7 +7607,7 @@ std::optional<Rewritten> IndependentFilteredAggregate(const Correlation& correla
       EmptyValueOf(call).value_or(Constant{.type = call.type, .value = std::monostate{}});
   call.id = ColumnId{std::to_underlying(correlation.last_id) + 1};
   const auto right =
-      Make(AggregateNode{.input = compute->input, .aggregates = {call}, .span = aggregate->span});
+      Make(AggregateNode{.input = std::move(input), .aggregates = {call}, .span = aggregate->span});
   if (FirstUnsafeInnerNode(right, /*guarded=*/true) != nullptr ||
       HasOrderSensitiveAggregate(right)) {
     return std::nullopt;
@@ -7590,7 +7622,7 @@ std::optional<Rewritten> IndependentFilteredAggregate(const Correlation& correla
            .type = call.type,
            .name = (*argument)->name});
   auto combined = Make(JoinNode{.kind = JoinKind::kOneRow,
-                                .left = join.left,
+                                .left = std::move(left),
                                 .right = right,
                                 .build = BuildSide::kRight,
                                 .estimate = EstimateRows(*join.left),

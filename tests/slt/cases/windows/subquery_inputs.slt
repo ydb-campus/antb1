@@ -267,3 +267,18 @@ SELECT COUNT(*) FILTER (WHERE FALSE)
        OVER (PARTITION BY (SELECT i.id FROM edge i WHERE i.id < 2)
              ORDER BY o.id ROWS UNBOUNDED PRECEDING)
 FROM edge o
+
+# The CTE binds correlated aggregate FILTER inputs before its consumer
+# binds an independent scalar for the window.
+query II nosort
+WITH tallies AS (
+  SELECT o.id, (SELECT COUNT(*) FILTER (WHERE i.id <= o.id) FROM edge i) AS n
+  FROM edge o WHERE o.id < 3
+)
+SELECT id, SUM(n + (SELECT MAX(i.id) FROM edge i WHERE i.id < 3)) OVER ()
+FROM tallies ORDER BY id
+----
+INTEGER	HUGEINT
+0	12
+1	12
+2	12

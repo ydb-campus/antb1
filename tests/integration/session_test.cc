@@ -480,6 +480,8 @@ TEST(Session, CorrelatedAggregateFilterRefusesUnsafeDirectEvaluation) {
            "FROM edge i WHERE i.id = o.id) FROM edge o WHERE o.id = 4",
            "SELECT (SELECT SUM(CAST(i.id AS HUGEINT)) FILTER (WHERE i.id >= o.id) "
            "FROM edge i WHERE i.id = o.id) FROM edge o WHERE o.id = 4",
+           "SELECT (SELECT COUNT(i.id) FILTER (WHERE o.id >= 0 OR "
+           "CAST(o.i32 AS SMALLINT) > 0) FROM edge i) FROM edge o WHERE o.id = 4",
            "SELECT (SELECT COUNT(*) FILTER (WHERE i.id >= o.id AND "
            "(SELECT j.id FROM edge j WHERE j.i16 IS NOT DISTINCT FROM i.i16 LIMIT 2) > 0) "
            "FROM edge i WHERE i.id = o.id) FROM edge o WHERE o.id = 4",
@@ -491,6 +493,21 @@ TEST(Session, CorrelatedAggregateFilterRefusesUnsafeDirectEvaluation) {
     EXPECT_EQ(detail->kind(), plan::SqlErrorDetail::Kind::kUnsupported) << result.status();
     EXPECT_TRUE(result.status().message().contains("potentially failing FILTER evaluation"))
         << result.status();
+  }
+}
+
+TEST(Session, BindingOnlyAggregateFilterFitsWithoutAProduct) {
+  auto session = engine::Session::Make({.threads = 1, .memory_limit = int64_t{4} * 1024 * 1024});
+  ASSERT_TRUE(session.ok()) << session.status();
+  ASSERT_TRUE((*session)->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  for (const std::string_view argument : {"i.fl_row", "CAST(i.fl_row AS BIGINT)"}) {
+    const auto count =
+        Count(**session, std::format("SELECT COUNT(*) FROM fleet o WHERE "
+                                     "(SELECT SUM({}) FILTER (WHERE NOT (o.fl_row < 1)) "
+                                     "FROM fleet i) IS NOT NULL",
+                                     argument));
+    ASSERT_TRUE(count.ok()) << argument << ": " << count.status();
+    EXPECT_EQ(*count, 7487);
   }
 }
 
