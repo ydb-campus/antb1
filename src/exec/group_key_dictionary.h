@@ -230,14 +230,13 @@ class ReplayEncodedLookup final : public Operator {
   std::atomic<bool>* used_ = nullptr;
 };
 
-// Only the final scalar count leaves this operator. The original plan can therefore be retried
-// if the encoded lookup or its retained batches exhaust the query budget.
-class CountWithEncodedLookup final : public Operator {
+// The original plan can be retried until the encoded plan has returned its first batch.
+class WithEncodedLookup final : public Operator {
  public:
   using Fallback = std::function<arrow::Result<std::unique_ptr<Operator>>(ProfileNode*)>;
 
-  CountWithEncodedLookup(std::unique_ptr<Operator> encoded,
-                         std::shared_ptr<EncodedLookupCache> cache, Fallback fallback)
+  WithEncodedLookup(std::unique_ptr<Operator> encoded, std::shared_ptr<EncodedLookupCache> cache,
+                    Fallback fallback)
       : encoded_(std::move(encoded)), cache_(std::move(cache)), fallback_(std::move(fallback)) {}
 
   const std::shared_ptr<arrow::Schema>& output_schema() const override {
@@ -260,7 +259,7 @@ class CountWithEncodedLookup final : public Operator {
 
   arrow::Result<Batch> Next() override {
     if (active_ == nullptr) {
-      return arrow::Status::Invalid("encoded lookup count is not open");
+      return arrow::Status::Invalid("encoded lookup plan is not open");
     }
     auto result = active_->Next();
     if (result.status().IsOutOfMemory() && cache_->out_of_memory && retry_) {
@@ -352,7 +351,9 @@ class DecodeGroupTuple final : public Operator {
 
   arrow::Status Open(ExecContext& ctx) override {
     pool_ = ctx.pool;
-    retry_ = ctx;
+    if (fallback_) {
+      retry_ = ctx;
+    }
     using_independent_ = false;
     rows_per_chunk_ = 0;
     if (profile_node_ != nullptr) {
@@ -378,6 +379,10 @@ class DecodeGroupTuple final : public Operator {
       pending_ = std::move(*input);
       if (pending_.end()) {
         return pending_;
+      }
+      if (pending_.selection != nullptr) {
+        ARROW_ASSIGN_OR_RAISE(pending_.data, Materialize(pending_, pool_));
+        pending_.selection.reset();
       }
     }
     auto decoded = DecodeChunk();
@@ -444,6 +449,11 @@ class DecodeGroupTuple final : public Operator {
         return arrow::Status::Invalid("group key tuple dictionary was not prepared");
       }
       for (const auto& value : values) {
+        const auto width = value.type()->byte_width();
+        if (width > 0) {
+          bytes_per_row += width;
+          continue;
+        }
         const auto array = value.array_as<arrow::BinaryArray>();
         int64_t widest = 0;
         for (int64_t row = 0; row < array->length(); ++row) {

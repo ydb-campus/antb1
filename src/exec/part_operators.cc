@@ -31,6 +31,7 @@
 #include "antb1/plan/logical_plan.h"
 
 #include "aggregate_set.h"
+#include "group_key_dictionary.h"
 #include "heavy_hitters.h"
 #include "key_routing_hash.h"
 #include "outer_groups.h"
@@ -38,6 +39,7 @@
 #include "part_scheduler.h"
 #include "partition_lanes.h"
 #include "slice.h"
+#include "tuple_id_bitmap.h"
 #include "union_distinct.h"
 #include "variance.h"
 
@@ -294,12 +296,36 @@ PartUnionOperator::~PartUnionOperator() = default;
 
 arrow::Status PartUnionOperator::Open(ExecContext& ctx) {
   ARROW_RETURN_NOT_OK(Close());
+  int64_t tuple_domain = 0;
+  if (tuple_dictionary_ != nullptr) {
+    if (tuple_dictionary_->tuple_values.empty()) {
+      return arrow::Status::Invalid("part tuple ID dictionary was not prepared");
+    }
+    tuple_domain = tuple_dictionary_->tuple_values.front().length();
+  }
   auto task = [pipeline = pipeline_, part_ctx = PartContext(ctx), cap = row_cap_,
                columns = distinct_columns_, schema = schema_, window = PartWindow(ctx),
-               profile = profile()](int64_t part,
-                                    const std::atomic<bool>& stop) -> arrow::Result<PartBatches> {
+               profile = profile(), tuple_column = tuple_column_, tuple_domain](
+                  int64_t part, const std::atomic<bool>& stop) -> arrow::Result<PartBatches> {
     const ProfileTimer part_time(profile, "part_time");
     PartBatches result;
+    if (tuple_column >= 0) {
+      TupleIdBitmap seen(part_ctx.pool);
+      ARROW_RETURN_NOT_OK(seen.Reset(tuple_domain));
+      arrow::Int32Builder order(part_ctx.pool);
+      ARROW_RETURN_NOT_OK(
+          RunPart(*pipeline, part, part_ctx, stop, [&](const Batch& batch) -> arrow::Result<bool> {
+            ARROW_RETURN_NOT_OK(seen.Add(batch, tuple_column, &order));
+            return true;
+          }));
+      if (order.length() != 0) {
+        ARROW_ASSIGN_OR_RAISE(auto ids, order.Finish());
+        const auto length = ids->length();
+        result.batches.push_back(
+            {.data = arrow::RecordBatch::Make(schema, length, {std::move(ids)})});
+      }
+      return result;
+    }
     int64_t rows = 0;
     if (cap.has_value() && *cap <= 0) {
       return result;

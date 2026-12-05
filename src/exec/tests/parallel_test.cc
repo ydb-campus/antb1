@@ -708,7 +708,7 @@ class PartOperatorsTest : public testing::ExecTest {
   }
 
   static void CheckPartIntersections(arrow::internal::Executor* executor);
-  static void CheckEncodedDifference(arrow::internal::Executor* executor);
+  static void CheckEncodedSets(arrow::internal::Executor* executor);
 
   static constexpr int64_t kParts = 20;
   static constexpr int64_t kRows = 7;
@@ -1388,7 +1388,7 @@ TEST_F(PartOperatorsTest, IntersectDedupAcceptsLookupKeysAndPayloadWithNoValuesB
   }
 }
 
-void PartOperatorsTest::CheckEncodedDifference(arrow::internal::Executor* executor) {
+void PartOperatorsTest::CheckEncodedSets(arrow::internal::Executor* executor) {
   using Kind = plan::SetTermKind;
   const auto lookup_schema =
       arrow::schema({arrow::field("k", arrow::int64()), arrow::field("other_k", arrow::int64()),
@@ -1409,8 +1409,9 @@ void PartOperatorsTest::CheckEncodedDifference(arrow::internal::Executor* execut
         arrow::RecordBatch::Make(fact_schema, Narrow<int64_t>(many.size()), {Int64s(many)});
     return std::make_shared<MemoryTable>(fact_schema, arrow::RecordBatchVector{batch, batch}, true);
   };
-  const auto first = facts({1, 3, 5});
+  const auto first = facts({3, 1, 5});
   const auto second = facts({12, 14});
+  const auto third = facts({2, 4});
   const auto a = Column(0, "a", LogicalType::kVarchar);
   const auto b = Column(1, "b", LogicalType::kVarchar);
   for (const bool different_fields : {false, true}) {
@@ -1450,16 +1451,46 @@ void PartOperatorsTest::CheckEncodedDifference(arrow::internal::Executor* execut
     const auto op = BuildPhysicalPlan(plan, &profile);
     ASSERT_TRUE(op.ok()) << op.status();
     std::atomic<bool> used{false};
+    const auto before_difference = lookup->scans();
     const auto result =
         Drain(**op, {.executor = executor, .threads = kThreads, .partitioned_set_used = &used});
     ASSERT_TRUE(result.ok()) << result.status();
     EXPECT_EQ(testing::SingleInt64(**result), 1);
-    EXPECT_EQ(lookup->scans(), different_fields ? 3 : 1);
+    EXPECT_EQ(lookup->scans() - before_difference, different_fields ? 2 : 1);
     EXPECT_TRUE(used.load());
     const auto* set_profile = profile.children().front();
     EXPECT_EQ(MetricValue(*set_profile, "shared_lookup_tuple_columns"), different_fields ? 0 : 2);
     EXPECT_EQ(MetricValue(*set_profile, "distinct_lanes"), kThreads);
     EXPECT_GT(MetricValue(*set_profile->children().back(), "local_distinct_rows_removed"), 0);
+
+    const auto intersection = PlanOf(
+        Node(plan::SetOperationNode{.inputs = {operand(first, false, 1), operand(second, true, 10),
+                                               operand(third, false, 20)},
+                                    .columns = {{a, b}, {a, b}, {a, b}},
+                                    .formula = {{.kind = Kind::kInput, .input = 0},
+                                                {.kind = Kind::kInput, .input = 1},
+                                                {.kind = Kind::kInput, .input = 2},
+                                                {.kind = Kind::kIntersect, .operands = 3}}}),
+        2);
+    for (auto* pool : {static_cast<arrow::internal::Executor*>(nullptr), executor}) {
+      ProfileNode intersection_profile;
+      const auto intersection_op = BuildPhysicalPlan(intersection, &intersection_profile);
+      ASSERT_TRUE(intersection_op.ok()) << intersection_op.status();
+      const auto before_intersection = lookup->scans();
+      const auto rows = Drain(**intersection_op, {.executor = pool,
+                                                  .threads = pool == nullptr ? 1 : kThreads,
+                                                  .partitioned_set_used = &used});
+      ASSERT_TRUE(rows.ok()) << rows.status();
+      ASSERT_EQ((*rows)->num_rows(), 2);
+      EXPECT_TRUE(
+          (*rows)->column(0)->Equals(arrow::ChunkedArray(testing::Strings({std::nullopt, "red"}))));
+      EXPECT_TRUE(
+          (*rows)->column(1)->Equals(arrow::ChunkedArray(testing::Strings({"cool", "warm"}))));
+      EXPECT_EQ(lookup->scans() - before_intersection, different_fields ? 3 : 1);
+      EXPECT_EQ(MetricValue(intersection_profile, "shared_lookup_tuple_columns"),
+                different_fields ? 0 : 2);
+      EXPECT_EQ(MetricValue(intersection_profile, "tuple_id_bitmap"), different_fields ? 0 : 1);
+    }
   }
 }
 
@@ -1471,7 +1502,7 @@ void CheckDedupProfileAfterRetry(arrow::internal::Executor* pool);
 TEST_F(PartOperatorsTest, UnionsKeepInputThenPartOrder) {
   const auto pool = Pool();
   CheckDistinctSetWindow(pool.get());
-  CheckEncodedDifference(pool.get());
+  CheckEncodedSets(pool.get());
   CheckDedupProfileAfterRetry(pool.get());
   const auto x = Column(0, "x", LogicalType::kBigInt);
   const auto branch = [&x](const std::shared_ptr<MemoryTable>& table) {
