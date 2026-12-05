@@ -47,9 +47,11 @@ std::shared_ptr<const plan::ScanFilter> MakePeriodScanFilter(
 // was asked once per distinct value of the chunk's dictionary rather than once per row (ADR 0020).
 // It is counted here because nothing above the scan can see which question was asked, and a scan
 // that silently stops asking the cheap one looks exactly like one that still does.
+// `fixed_dropped` counts rows cleared by fixed-width predicates among rows still selected.
 arrow::Result<std::shared_ptr<const plan::ScanFilter>> MakeScanFilter(
     const std::vector<plan::Predicate>& predicates, const arrow::Schema& schema,
-    arrow::MemoryPool* pool, std::shared_ptr<std::atomic<int64_t>> dictionary_pieces = nullptr);
+    arrow::MemoryPool* pool, std::shared_ptr<std::atomic<int64_t>> dictionary_pieces = nullptr,
+    std::shared_ptr<std::atomic<int64_t>> fixed_dropped = nullptr);
 
 // The plan::ScanFilter of a hash join's key filter over field `column` of the scan
 // (docs/adr/0029-dynamic-join-filters.md, D1): it clears the rows whose key the build certainly

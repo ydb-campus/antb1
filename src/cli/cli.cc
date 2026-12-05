@@ -202,7 +202,7 @@ void AddThreadsOption(CLI::App* cmd, Inputs& in) {
 void AddBatchSizeOption(CLI::App* cmd, Inputs& in) {
   cmd->add_option("--batch-size", in.batch_size, "Maximum rows per execution batch")
       ->default_val(in.batch_size)
-      ->check(CLI::PositiveNumber);
+      ->check(CLI::Range(int64_t{1}, engine::Session::kMaxBatchSize));
 }
 
 // The real implementations of the hooks that `hooks` leaves empty.

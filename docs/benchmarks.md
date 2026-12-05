@@ -267,7 +267,8 @@ antb1 bench --queries queries.sql --table hits=/data/hits_0.parquet --clickbench
 - `--tries N` (default 3) runs of every query; `--out FILE` (`-` for stdout) the JSON.
 - `--threads N` (default: the hardware threads) threads that run the row groups of every query, as for
   `antb1 query`; the JSON records it.
-- `--batch-size N` sets the maximum rows per execution batch (default: 65,536). The JSON records it.
+- `--batch-size N` sets the maximum rows per execution batch, from 1 through 1,048,576 (default: 65,536).
+  The JSON records it.
 - `--memory-limit SIZE` (default: 80% of physical memory) as for `antb1 query`; the JSON records it in bytes.
 - `--machine TEXT` describes the machine (default: operating system, architecture and CPU count of the host);
   `--git-sha SHA` records another commit than the one built into the binary.

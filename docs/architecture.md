@@ -43,7 +43,8 @@ Responsibilities:
   footer row counts, ranges and distinct-count hints). For a close hash-build decision in a fact-led join chain,
   the binder can scan a small filtered dimension's key and predicate columns and compare the selected keys with
   the fact row groups' footer ranges. Each bind allows up to 100,000 dimension rows and four dimension row groups
-  for this refinement. The logical plan (`logical_plan.h`; a `Join` and a
+  for this refinement ([ADR 0026](adr/0026-join-performance.md#bounded-build-side-refinement)).
+  The logical plan (`logical_plan.h`; a `Join` and a
   `DependentJoin` have two inputs, a `UnionAll` ([ADR 0036](adr/0036-union-all.md)) and a `SetOperation` ([ADR
   0039](adr/0039-set-operations.md)) one or more, every other node at most one), the join kinds and their table of
   properties (`join_kind.h`: which columns a kind outputs, which rows it pads, filters or drops, its keys and residuals,
@@ -392,7 +393,7 @@ Runtime join key filters can also skip parts (ADR 0029's D2). Multiple builds in
 rule out a part independently. Additional pruning requires that all intervening filters can safely be skipped
 and that the intervening joins have neither residual predicates nor scalar cardinality checks. A surviving scan
 can apply its usual per-row key filter (D1) alongside an exact membership filter from a higher join on a
-different column. The higher join must publish at most four integer keys, and the part's key range must span
+different column. The higher join must publish at most four distinct integer keys, and the part's key range must span
 at least eight times that many values. The same safety checks apply to early row filtering.
 
 **Filtering while scanning.** Within the parts it reads, the scan applies the predicates of that `Filter` that read

@@ -437,8 +437,10 @@ TEST_F(CliTest, BatchSizeOption) {
       ASSERT_EQ(expected.code, kExitOk) << expected.err;
       EXPECT_EQ(run.out, expected.out);
     }
-    args[6] = "0";
-    EXPECT_EQ(Invoke(args).code, kExitUsage);
+    for (const char* invalid : {"0", "-1", "abc", "1048577", "9223372036854775808"}) {
+      args[6] = invalid;
+      EXPECT_EQ(Invoke(args).code, kExitUsage) << invalid;
+    }
   }
 
   const auto queries = WriteFile("batch.sql", "SELECT COUNT(*) FROM t;\n");

@@ -1927,7 +1927,7 @@ arrow::Result<std::optional<TableScanOperator::KeyScan>> KeyScanOf(
   std::optional<TableScanOperator::KeyScan> row_filter;
   std::optional<TableScanOperator::KeyScan> narrow_filter;
   std::optional<TableScanOperator::KeyScan> range_filter;
-  std::optional<TableScanOperator::ExactKeyScan> exact;
+  std::vector<TableScanOperator::ExactKeyScan> exact;
   bool choose_rows = true;
   const std::size_t joins = builds == nullptr ? 0 : builds->joins.size();
   for (std::size_t i = 0; i < joins; ++i) {
@@ -1963,8 +1963,10 @@ arrow::Result<std::optional<TableScanOperator::KeyScan>> KeyScanOf(
       return TableScanOperator::KeyScan{
           .filter = nullptr, .column = key->column, .part_has_no_key = true};
     }
-    if (!exact.has_value() && CanFilterExactKeys(scan, *key, *filter, part)) {
-      exact = TableScanOperator::ExactKeyScan{.keys = filter, .column = key->column};
+    // Two distinct columns suffice: only the eventual ordinary row filter can collide.
+    if (exact.size() < 2 && (exact.empty() || exact.front().column != key->column) &&
+        CanFilterExactKeys(scan, *key, *filter, part)) {
+      exact.push_back({.keys = filter, .column = key->column});
     }
     if (filter_rows) {
       row_filter = TableScanOperator::KeyScan{
@@ -1989,11 +1991,14 @@ arrow::Result<std::optional<TableScanOperator::KeyScan>> KeyScanOf(
   if (!row_filter.has_value()) {
     row_filter = narrow_filter ? std::move(narrow_filter) : std::move(range_filter);
   }
-  if (exact.has_value() && (!row_filter.has_value() || row_filter->column != exact->column)) {
+  const auto extra = std::ranges::find_if(exact, [&](const auto& candidate) {
+    return !row_filter.has_value() || row_filter->column != candidate.column;
+  });
+  if (extra != exact.end()) {
     if (!row_filter.has_value()) {
       row_filter = TableScanOperator::KeyScan{.filter = nullptr};
     }
-    row_filter->exact = std::move(exact);
+    row_filter->exact = std::move(*extra);
   }
   return row_filter;
 }

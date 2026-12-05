@@ -63,8 +63,9 @@ arrow::Result<std::shared_ptr<plan::Table>> OpenParquet(const SessionOptions& op
 
 // What the session tells the binder about the plan to choose (ADR 0026). Session::Make validated
 // it; an option the caller left unset keeps the planner's own default.
-plan::BindOptions BindOptionsOf(const SessionOptions& options) {
+plan::BindOptions BindOptionsOf(const SessionOptions& options, arrow::MemoryPool* pool) {
   plan::BindOptions out;
+  out.bind_pool = pool;
   out.threads = options.threads;
   out.batch_size = options.batch_size;
   out.memory_limit = options.memory_limit;
@@ -120,6 +121,10 @@ arrow::Result<std::unique_ptr<Session>> Session::Make(SessionOptions options) {
     return arrow::Status::Invalid("the number of threads must be between 1 and ", kMaxThreads,
                                   ", not ", options.threads);
   }
+  if (options.batch_size < 1 || options.batch_size > kMaxBatchSize) {
+    return arrow::Status::Invalid("the batch size must be between 1 and ", kMaxBatchSize, ", not ",
+                                  options.batch_size);
+  }
   if (options.memory_limit.has_value() && *options.memory_limit < 1) {
     return arrow::Status::Invalid("the memory limit must be positive, not ", *options.memory_limit);
   }
@@ -151,8 +156,9 @@ arrow::Result<QueryResult> Session::Execute(std::string_view sql) {
   QueryResult result;
   memory_->ResetPeak();
   plan::LogicalPlan fallback;
-  ARROW_ASSIGN_OR_RAISE(auto logical, ParseAndBind(sql, catalog_, BindOptionsOf(options_),
-                                                   &result.timings, &fallback));
+  ARROW_ASSIGN_OR_RAISE(auto logical,
+                        ParseAndBind(sql, catalog_, BindOptionsOf(options_, memory_.get()),
+                                     &result.timings, &fallback));
   const auto t0 = Clock::now();
   result.memory = memory_;
   auto run = [&](const plan::LogicalPlan& chosen, std::atomic<bool>* speculative_memory_used)
@@ -185,15 +191,17 @@ arrow::Result<QueryResult> Session::Execute(std::string_view sql) {
 
 arrow::Result<std::string> Session::Explain(std::string_view sql) {
   plan::LogicalPlan fallback;
-  ARROW_ASSIGN_OR_RAISE(auto logical,
-                        ParseAndBind(sql, catalog_, BindOptionsOf(options_), nullptr, &fallback));
+  ARROW_ASSIGN_OR_RAISE(
+      auto logical,
+      ParseAndBind(sql, catalog_, BindOptionsOf(options_, memory_.get()), nullptr, &fallback));
   return plan::Explain(logical);
 }
 
 arrow::Result<std::string> Session::ExplainPhysical(std::string_view sql) {
   plan::LogicalPlan fallback;
-  ARROW_ASSIGN_OR_RAISE(auto logical,
-                        ParseAndBind(sql, catalog_, BindOptionsOf(options_), nullptr, &fallback));
+  ARROW_ASSIGN_OR_RAISE(
+      auto logical,
+      ParseAndBind(sql, catalog_, BindOptionsOf(options_, memory_.get()), nullptr, &fallback));
   exec::ProfileNode root;
   // The operator tree is built and dropped: it is the plan-time build of the plan that names every
   // node and records what the planner decided (physical_planner.cc's Builder), and nothing here
@@ -204,13 +212,14 @@ arrow::Result<std::string> Session::ExplainPhysical(std::string_view sql) {
 }
 
 arrow::Result<QueryProfile> Session::ExplainAnalyze(std::string_view sql) {
+  memory_->ResetPeak();
   plan::LogicalPlan fallback;
-  ARROW_ASSIGN_OR_RAISE(auto logical,
-                        ParseAndBind(sql, catalog_, BindOptionsOf(options_), nullptr, &fallback));
+  ARROW_ASSIGN_OR_RAISE(
+      auto logical,
+      ParseAndBind(sql, catalog_, BindOptionsOf(options_, memory_.get()), nullptr, &fallback));
   QueryProfile profile;
   profile.output = plan::ExplainOutput(logical);
   profile.threads = options_.threads;
-  memory_->ResetPeak();
   const auto t0 = Clock::now();
   auto run = [&](const plan::LogicalPlan& chosen,
                  std::atomic<bool>* speculative_memory_used) -> arrow::Result<int64_t> {

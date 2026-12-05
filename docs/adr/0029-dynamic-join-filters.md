@@ -247,6 +247,11 @@ lesson of [ADR 0027](0027-string-views.md)'s S1, which was planned as a win whos
       from 5.92 s to 5.55 s. On a synthetic probe where every key matched, enabling the filtered
       decoder without sampling raised wall time from 0.820 s to 0.865 s. These are local experiments,
       not published TPC Benchmark results.
+    - **A later build can offer an exact membership filter** (added 2026-12-05). A Parquet scan may apply up to
+      four distinct published INT32 or INT64 keys when the part's range spans at least eight times the key count.
+      Moving the filter through intervening joins must preserve residuals, fallible predicates and scalar
+      cardinality checks. The scan can combine it with its pushed predicates and its usual row filter.
+      Profiles report `key_exact_filter` and the selected rows cleared by that filter as `key_exact_dropped`.
     - **The Bloom filter is declined for an innermost direct build** (added 2026-10-24). A direct probe is two
       loads of `offsets_`
       and no hash at all, about half a nanosecond a row, where the filter costs about five -- so it cannot pay
@@ -750,8 +755,9 @@ rather than do not gather the rows.
   where it prunes whole row groups for two integers and where the Bloom filter is the redundant one. A key-sorted or
   date-partitioned table would create one; TPC-H and ClickBench do not.
 - **Sampling the build side to estimate selectivity, then reordering.** Replaces an exact runtime fact with an
-  estimate of it, keeps the planner in charge, and costs a pass over data. Rejected: the exact keys are already in
-  the build's hash table, so there is nothing to estimate.
+  estimate of it, keeps the planner in charge, and costs a pass over data. Runtime scan filters use the keys
+  the build has already published. [ADR 0026](0026-join-performance.md#bounded-build-side-refinement) describes
+  a bounded bind-time read for the different problem of choosing a build side before execution.
 - **Materialising the join output lazily (late materialization).** ADR 0016. It reduces the *columns* gathered per
   row rather than the rows, so on the query above it would still carry 600,037,902 row references. Complementary at
   best, and the measurement points at the row count.

@@ -1666,7 +1666,7 @@ Project x, tag
 ### `explain --physical`
 
 `antb1 explain --physical` prints the physical plan the query would run, without running it: the operator tree
-`--analyze` profiles, with none of what a run measures. It takes `--threads`, `--memory-limit`,
+`--analyze` profiles, with none of what a run measures. It takes `--threads`, `--batch-size`, `--memory-limit`,
 `--build-side-ratio` and `--join-order`, and cannot be given together with `--analyze`; its errors and exit codes
 are those of `antb1 query`.
 
@@ -1768,7 +1768,9 @@ with none of them beside it is a filter the run declined.
     parts ruled out whole, because the build published no key their key column spans — those parts are not read at
     all, so they contribute no time and no rows). These appear beside `N pushed predicates` where a scan has both:
     it applies their conjunction, so `key_dropped` counts the rows the keys cleared and no others — the bit is tested
-    before it is touched, whichever of the two reaches a row first;
+    before it is touched, whichever of the two reaches a row first. `key_exact_filter` is 1 when the scan
+    applies a later join's exact membership filter. `key_exact_dropped` counts rows it clears from the current
+    selection;
   - of a scan with pushed predicates ([ADR 0020](adr/0020-filter-pushdown.md)): `cols_filter_only`, the columns
     read so that a predicate can be applied to them and that no batch carries, because nothing above the scan
     reads them; and `dict_pieces`, how many (column, piece) pairs had a VARCHAR predicate asked once per distinct
@@ -2185,10 +2187,10 @@ are not prerequisites for using the 2.0 oracle. Intentional differences are regi
   the same two relations, the largest divisor represents their composite key. A join builds its hash table on its
   right input and probes with its left; it
   builds on the left instead when the right is estimated at more than `--build-side-ratio` times it (default 1; `1`
-  always builds on the smaller side). The ratio changes which plan a query gets, never its answer, and an estimate
-  nothing knows never moves a build -- a relation of unknown size is probed, never built. Estimates are integer
-  arithmetic over footer metadata alone, so a plan is the same on every host and for any number of threads; `explain`
-  prints `build=left|right` on every join.
+  initially builds on the smaller estimated side). The ratio changes the plan, and a relation of unknown size
+  is probed. Initial estimates use footer statistics. For a close decision in a fact-led join chain, the binder
+  may read a small filtered dimension's keys to estimate overlap with the fact ranges and refine the build side.
+  Plain `explain` can perform this read and prints `build=left|right` on every join.
 - What the order does **not** account for: a build whose one integer key is dense enough is probed by an array
   indexed by the key rather than by a hash table, which is about twenty times faster per probe, and reducing that
   side's rows without reducing its key's range makes the key sparser. The order does not read the layout, so a plan
@@ -2219,12 +2221,13 @@ are not prerequisites for using the 2.0 oracle. Intentional differences are regi
   the join early. An uncorrelated `EXISTS` or `NOT EXISTS`, a `NOT IN`, a keyless `LEFT JOIN`
   and a `FULL JOIN` build on their right input.
 - Execution: the row groups of a query run on `--threads` threads (default: the hardware threads).
-  `--batch-size N` sets the maximum rows per execution batch (default: 65,536). Larger batches can reduce
-  per-batch work and increase peak memory. Row group results are combined in file and row group order, so a
-  result is deterministic for any number of threads. A DOUBLE `SUM` or `AVG` adds up every row group
+  `--batch-size N` sets the maximum rows per execution batch, from 1 through 1,048,576 (default: 65,536).
+  Larger batches can reduce per-batch work and increase peak memory. Row group results are combined in file and
+  row group order, so a result is deterministic for any number of threads. A DOUBLE `SUM` or `AVG` adds up every row group
   (per group with `GROUP BY`), then adds the row group sums in order. Rounding can make this differ from one
-  running sum or from DuckDB. The order of the groups of a `GROUP BY` follows a hash of their keys and the
-  row groups, the same for any number of threads.
+  running sum or from DuckDB. The batch size can affect plan choice, which can change floating-point addition
+  order. The order of the groups of a `GROUP BY` follows a hash of their keys and the row groups, the same for
+  any number of threads.
 - Memory: a query may hold at most `--memory-limit` bytes (default: 80% of physical memory, as DuckDB's
   `memory_limit`; sizes such as `4GB`, `512MiB` or `50%`): the data it reads and computes and its results. A query
   that needs more fails with a `memory` error (exit code 1), never with a crash; under pressure it reads fewer row

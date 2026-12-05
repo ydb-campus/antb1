@@ -24,6 +24,7 @@
 #include <vector>
 
 #include <arrow/array/array_primitive.h>
+#include <arrow/buffer.h>
 #include <arrow/record_batch.h>
 #include <arrow/result.h>
 #include <arrow/type.h>
@@ -9140,10 +9141,16 @@ std::optional<int64_t> Binder::EstimateKeyOverlap(const JoinBlock& block, const 
   const std::vector<int> fields = build_field == filter_field
                                       ? std::vector{build_field}
                                       : std::vector{build_field, filter_field};
-  std::vector<int64_t> keys;
+  auto storage = arrow::AllocateBuffer(rows * Narrow<int64_t>(sizeof(int64_t)), options_.bind_pool);
+  if (!storage.ok()) {
+    return std::nullopt;
+  }
+  auto* keys = (*storage)->mutable_data_as<int64_t>();
+  auto* end = keys;
+  auto scans = std::make_shared<ScanContext>();
   int64_t remaining = rows;
   for (int64_t part = 0; part < build_parts; ++part) {
-    auto reader = build->table->ScanPart(part, fields, 4096);
+    auto reader = build->table->ScanPart(part, fields, 4096, options_.bind_pool, scans);
     if (!reader.ok()) {
       return std::nullopt;
     }
@@ -9155,22 +9162,36 @@ std::optional<int64_t> Binder::EstimateKeyOverlap(const JoinBlock& block, const 
       if (*batch == nullptr) {
         break;
       }
+      if ((*batch)->num_columns() != std::ssize(fields) ||
+          !(*batch)->column(0)->type()->Equals(
+              *build->table->schema()->field(build_field)->type()) ||
+          !(*batch)
+               ->column((*batch)->num_columns() - 1)
+               ->type()
+               ->Equals(*build->table->schema()->field(filter_field)->type())) {
+        return std::nullopt;
+      }
       remaining -= (*batch)->num_rows();
       const arrow::Array& join_keys = *(*batch)->column(0);
       const arrow::Array& filter_keys = *(*batch)->column((*batch)->num_columns() - 1);
       for (int64_t i = 0; i < (*batch)->num_rows(); ++i) {
         if (filter_keys.IsValid(i) && OverlapValue(filter_keys, i) == *value &&
             join_keys.IsValid(i)) {
-          keys.push_back(OverlapValue(join_keys, i));
+          *end++ = OverlapValue(join_keys, i);
         }
       }
     }
   }
-  std::ranges::sort(keys);
-  if (remaining != 0 || std::ranges::adjacent_find(keys) != keys.end()) {
+  if (remaining != 0 || !scans->Finish(options_.bind_pool).ok()) {
+    return std::nullopt;
+  }
+  std::ranges::sort(keys, end);
+  if (std::ranges::adjacent_find(keys, end) != end) {
     return std::nullopt;
   }
 
+  const int64_t* const sorted_begin = keys;
+  const int64_t* const sorted_end = end;
   Int128 estimated = 0;
   for (int64_t part = 0; part < probe_parts; ++part) {
     const auto stats = probe->table->part_stats(part, probe_field);
@@ -9185,8 +9206,8 @@ std::optional<int64_t> Binder::EstimateKeyOverlap(const JoinBlock& block, const 
     if (!min.has_value() || !max.has_value() || *max < *min) {
       return std::nullopt;
     }
-    const auto first = std::ranges::lower_bound(keys, *min);
-    const auto last = std::ranges::upper_bound(first, keys.end(), *max);
+    const int64_t* const first = std::ranges::lower_bound(sorted_begin, sorted_end, *min);
+    const int64_t* const last = std::ranges::upper_bound(first, sorted_end, *max);
     estimated +=
         Int128{stats->rows - stats->null_count} * (last - first) / (Int128{*max} - *min + 1);
   }
@@ -9201,14 +9222,16 @@ void Binder::RefineBuildSides(JoinBlock& block) {
   if (first.estimate <= 0) {
     return;
   }
+  if (first.left.step) {
+    return;
+  }
   const std::size_t fact = first.left.index;
   const auto* probe = std::get_if<TableSource>(&scope_.bindings()[block.relations[fact]].source());
   if (probe == nullptr) {
     return;
   }
-  std::optional<int64_t> overlap;
   for (std::size_t i = 0; i < block.steps.size(); ++i) {
-    JoinStep& step = block.steps[i];
+    const JoinStep& step = block.steps[i];
     if (step.right.step || step.edges.size() != 1 || step.left.step != (i != 0) ||
         (i != 0 && step.left.index != i - 1)) {
       return;
@@ -9217,7 +9240,12 @@ void Binder::RefineBuildSides(JoinBlock& block) {
     if (edge.null_equal || (edge.a != fact && edge.b != fact)) {
       return;
     }
-    if (i == 0 || step.build != BuildSide::kLeft) {
+  }
+
+  std::optional<int64_t> overlap;
+  for (std::size_t i = 1; i < block.steps.size(); ++i) {
+    JoinStep& step = block.steps[i];
+    if (step.build != BuildSide::kLeft) {
       continue;
     }
     const int64_t left = block.steps[i - 1].estimate;

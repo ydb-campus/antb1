@@ -7,6 +7,7 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <ostream>
 #include <string>
@@ -113,6 +114,22 @@ class FakeTable final : public Table {
       return std::make_unique<arrow::TableBatchReader>(std::move(table));
     }
     return arrow::Status::NotImplemented("fake tables cannot be scanned");
+  }
+
+  arrow::Result<std::unique_ptr<arrow::RecordBatchReader>> DoScanPart(
+      int64_t part, const std::vector<int>& fields, int64_t batch_size, arrow::MemoryPool* pool,
+      const std::shared_ptr<ScanContext>& context) const override {
+    if (!parts_.has_value() || parts_->size() <= 1) {
+      return Table::DoScanPart(part, fields, batch_size, pool, context);
+    }
+    if (batch_ == nullptr || part < 0 || part >= num_parts()) {
+      return arrow::Status::Invalid("fake table has no readable part ", part);
+    }
+    const auto at = parts_->begin() + part;
+    const int64_t offset = std::accumulate(parts_->begin(), at, int64_t{0});
+    ARROW_ASSIGN_OR_RAISE(auto projected, batch_->Slice(offset, *at)->SelectColumns(fields));
+    ARROW_ASSIGN_OR_RAISE(auto table, arrow::Table::FromRecordBatches({std::move(projected)}));
+    return std::make_unique<arrow::TableBatchReader>(std::move(table));
   }
 
  private:

@@ -63,6 +63,8 @@ class TableScanOperator final : public Operator {
   //     sees a row whose key the build cannot hold (D1). Null when the scan applies none. Where the
   //     scan also has predicates pushed into it the two are applied together, as the conjunction a
   //     scan's one ScanFilter can be (exec::MakeBothScanFilters), so neither displaces the other.
+  //   - `exact`, a membership filter from a later join, combined by conjunction. It can apply
+  //     on another column alongside `filter`, or alone when `filter` is null.
   //   - `part_has_no_key`, that this part holds no key the build published, so the scan reads
   //     nothing at all -- no open, no decode, no filtering (D2). It needs no filter of any kind,
   //     which is why it survived even before the two could be applied together.
@@ -129,6 +131,7 @@ class TableScanOperator final : public Operator {
   // The rows the key filter cleared, which only the filter can count (the operators above see the
   // survivors alone): shared with the filter, and reported on Close (ADR 0029's D3).
   std::shared_ptr<std::atomic<int64_t>> key_dropped_;
+  std::shared_ptr<std::atomic<int64_t>> exact_key_dropped_;
   // How many (column, piece) pairs had their predicate asked once per distinct value of a chunk's
   // dictionary rather than once per row: shared with the filter, reported on Close (ADR 0020).
   std::shared_ptr<std::atomic<int64_t>> dictionary_pieces_;

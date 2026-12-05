@@ -4257,11 +4257,6 @@ TEST(BinderTest, WhereSplitsAroundTheComputation) {
   EXPECT_EQ(scan.predicates[0].other.value_or(BoundColumn{}).name, "i32");
 }
 
-// The shape of an inner join (ADR 0022): the probe is the relation with the most rows it is
-// estimated at (an unknown count is the most), the join builds on the relation it adds unless that
-// relation is decisively larger (ADR 0026, covered below and in join_order_test), its key pair is
-// oriented left input then right, and its span is the connector that added that relation. `t` has
-// 100 rows, `ok` 7 and `u` an unknown count; none of them has footer statistics.
 TEST(BinderTest, RefinesCloseBuildSideFromSelectedKeyOverlap) {
   const auto sales_schema = arrow::schema(
       {arrow::field("region_key", arrow::int32()), arrow::field("product_key", arrow::int32())});
@@ -4300,13 +4295,14 @@ TEST(BinderTest, RefinesCloseBuildSideFromSelectedKeyOverlap) {
 
   const auto check = [&](std::string_view predicate, BuildSide side,
                          std::string_view probe_key = "sales.region_key",
-                         std::string_view lookup = "products") {
+                         std::string_view lookup = "products", bool null_equal = false) {
     SCOPED_TRACE(predicate);
-    auto plan = BindSql(std::format("SELECT sales.product_key FROM sales JOIN regions "
-                                    "ON {} = regions.id JOIN {} AS lookup "
-                                    "ON sales.product_key = lookup.id WHERE {}",
-                                    probe_key, lookup, predicate),
-                        catalog);
+    auto plan = BindSql(
+        std::format("SELECT sales.product_key FROM sales JOIN regions "
+                    "ON {} {} regions.id JOIN {} AS lookup "
+                    "ON sales.product_key = lookup.id WHERE {}",
+                    probe_key, null_equal ? "IS NOT DISTINCT FROM" : "=", lookup, predicate),
+        catalog);
     ASSERT_TRUE(plan.ok()) << plan.status();
     const auto* join = testing::FirstJoin(*plan);
     ASSERT_NE(join, nullptr);
@@ -4318,6 +4314,23 @@ TEST(BinderTest, RefinesCloseBuildSideFromSelectedKeyOverlap) {
   // The zones hit the sparse part, the dense part, and neither part, respectively.
   check("regions.zone = 1", BuildSide::kLeft);
   check("regions.zone = 2", BuildSide::kRight);
+  check("regions.zone = 2", BuildSide::kLeft, "sales.region_key", "products", true);
+  ASSERT_TRUE(catalog.Register("labels", std::make_shared<FakeTable>(products_schema, 5'000)).ok());
+  const auto chain = sql::Parse(
+      "SELECT sales.product_key FROM sales JOIN regions ON sales.region_key = regions.id "
+      "JOIN products ON sales.product_key = products.id JOIN labels ON products.id = labels.id "
+      "WHERE regions.zone = 2");
+  ASSERT_TRUE(chain.has_value());
+  const auto unrefined = Bind(*chain, catalog, {.join_order = JoinOrderSearch::kGreedy});
+  ASSERT_TRUE(unrefined.ok()) << unrefined.status();
+  const auto* label_join = testing::FirstJoin(*unrefined);
+  ASSERT_NE(label_join, nullptr);
+  ASSERT_EQ(testing::ScannedTable(*label_join->right), "labels");
+  const auto* product_join = std::get_if<JoinNode>(label_join->left.get());
+  ASSERT_NE(product_join, nullptr);
+  ASSERT_EQ(testing::ScannedTable(*product_join->right), "products");
+  EXPECT_EQ(product_join->build, BuildSide::kLeft);
+
   check("regions.zone = 3", BuildSide::kLeft);
   check("regions.zone < 2", BuildSide::kLeft);
   check("regions.zone = 2 AND sales.region_key >= 1", BuildSide::kLeft);
@@ -4327,6 +4340,8 @@ TEST(BinderTest, RefinesCloseBuildSideFromSelectedKeyOverlap) {
       .WithStats(1, 0, {.min = 501, .max = 1'000, .rows = 500})
       .WithStats(1, 1, {.min = 5, .max = 10, .rows = 500});
   check("regions.zone = 2", BuildSide::kLeft);  // the probe has no part-count advantage
+  sales->WithParts({1'000, 9'000, 0}).WithStats(2, 0, {.rows = 0});
+  check("regions.zone = 2", BuildSide::kRight);  // both dimension parts were read
   regions->WithParts({1'000});
   sales->WithParts(std::vector<int64_t>(4'097));
   check("regions.zone = 2", BuildSide::kLeft);  // range inspection exceeds its part budget
@@ -4334,8 +4349,8 @@ TEST(BinderTest, RefinesCloseBuildSideFromSelectedKeyOverlap) {
   set_regions(true);
   check("regions.zone = 2", BuildSide::kLeft);  // selected keys are not unique
   set_regions(false);
-  sales->WithParts({1'000, 9'000, 0});
-  check("regions.zone = 2", BuildSide::kLeft);  // missing third footer
+  sales->WithParts({1'000, 9'000, 0, 0});
+  check("regions.zone = 2", BuildSide::kLeft);  // missing fourth footer
   sales->WithParts({1'000, 9'000});
   sales->WithStats(0, 0, {.null_count = 1'000, .rows = 1'000});
   check("regions.zone = 2", BuildSide::kRight);  // an all-NULL part contributes zero
@@ -4358,6 +4373,11 @@ TEST(BinderTest, RefinesCloseBuildSideFromSelectedKeyOverlap) {
   }
 }
 
+// The shape of an inner join (ADR 0022): the probe is the relation with the most rows it is
+// estimated at (an unknown count is the most), the join builds on the relation it adds unless that
+// relation is decisively larger (ADR 0026, covered below and in join_order_test), its key pair is
+// oriented left input then right, and its span is the connector that added that relation. `t` has
+// 100 rows, `ok` 7 and `u` an unknown count; none of them has footer statistics.
 TEST(BinderTest, JoinOrderBuildSideAndKeys) {
   const Catalog catalog = MakeCatalog();
   struct Case {
