@@ -50,7 +50,7 @@ namespace antb1::plan::testing {
 // A table with a schema, an optional exact row count and the fields stored as FLOAT. WithBatch
 // supplies rows for an optional scan. By default it is one part without statistics; WithParts,
 // WithStats and WithDistinctCount give it parts and their footer statistics.
-class FakeTable final : public Table {
+class FakeTable : public Table {
  public:
   FakeTable(std::shared_ptr<arrow::Schema> schema, std::optional<int64_t> rows,
             std::vector<int> float_fields = {})
