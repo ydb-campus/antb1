@@ -270,6 +270,54 @@ TEST(OptimizerTest, KeepsLeftJoinWhenNullTestDoesNotProveAnUnusedUnmatchedRow) {
   }
 }
 
+TEST(OptimizerTest, SimplifiesLeftJoinWhenWhereRejectsPadding) {
+  for (const std::string_view predicate :
+       {"b.i32 > 2", "b.i32 IS NOT NULL", "a.i32 < b.i32", "b.i32 NOT IN (2, 3)",
+        "b.s NOT LIKE 'x%'", "b.i32 > 2 AND b.i64 IS NULL"}) {
+    SCOPED_TRACE(predicate);
+    const auto plan = Optimized(std::format(
+        "SELECT a.i32, b.i32 FROM t a LEFT JOIN t b ON a.i16 = b.i16 WHERE {}", predicate));
+    const auto* join = testing::FirstJoin(plan);
+    ASSERT_NE(join, nullptr);
+    EXPECT_EQ(join->kind, JoinKind::kInner) << Explain(plan);
+    EXPECT_EQ(std::holds_alternative<FilterNode>(*join->right), predicate != "a.i32 < b.i32");
+    EXPECT_EQ(PositionMismatch(plan), std::nullopt);
+    EXPECT_EQ(Explain(Optimized(plan)), Explain(plan));
+  }
+}
+
+TEST(OptimizerTest, KeepsLeftJoinWhenWhereMayAcceptPaddingOrEvaluationCanFail) {
+  for (const std::string_view suffix :
+       {"AND b.i32 > 2", "WHERE a.i32 > 2", "WHERE b.i32 IS NULL", "WHERE b.i32 > 2 OR a.i32 > 2",
+        "WHERE b.i32 IS DISTINCT FROM a.i32", "WHERE b.i32 IS NOT DISTINCT FROM a.i32",
+        "AND a.i32 < b.i32 WHERE b.i32 > 2", "WHERE CAST(b.i32 AS SMALLINT) = 2 AND b.i64 > 2"}) {
+    SCOPED_TRACE(suffix);
+    const auto plan = Optimized(
+        std::format("SELECT a.i32, b.i32 FROM t a LEFT JOIN t b ON a.i16 = b.i16 {}", suffix));
+    const auto* join = testing::FirstJoin(plan);
+    ASSERT_NE(join, nullptr);
+    EXPECT_EQ(join->kind, JoinKind::kLeft) << Explain(plan);
+  }
+}
+
+TEST(OptimizerTest, ReordersAndRebuildsLeftJoinRejectedByWhere) {
+  const auto plan = Optimized(
+      "SELECT a.i32, b.i32, d.i16 FROM t a LEFT JOIN t b ON a.i16 = b.i16 "
+      "JOIN ok d ON a.i16 = d.i16 WHERE b.i32 > 2");
+  const auto* join = testing::FirstJoin(plan);
+  ASSERT_NE(join, nullptr);
+  ASSERT_EQ(join->kind, JoinKind::kInner);
+  EXPECT_EQ(join->build, BuildSide::kLeft) << Explain(plan);
+  const auto* below = std::get_if<JoinNode>(join->left.get());
+  ASSERT_NE(below, nullptr) << Explain(plan);
+  EXPECT_EQ(below->kind, JoinKind::kInner);
+  EXPECT_TRUE(testing::ScannedTable(*below->left) == "ok" ||
+              testing::ScannedTable(*below->right) == "ok");
+  EXPECT_TRUE(std::holds_alternative<FilterNode>(*join->right));
+  EXPECT_EQ(PositionMismatch(plan), std::nullopt);
+  EXPECT_EQ(Explain(Optimized(plan)), Explain(plan));
+}
+
 TEST(OptimizerTest, PushesDateSideFilterPastInnerJoinWithSafeAntiProbe) {
   for (const auto& [on, where, should_push] :
        {std::tuple{"", "", true}, std::tuple{" AND CAST(b.i32 AS SMALLINT) = 1", "", false},

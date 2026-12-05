@@ -648,6 +648,17 @@ TEST_F(SessionTest, GroupKeyPushdownKeepsJoinResidualErrors) {
   }
 }
 
+TEST_F(SessionTest, NullRejectedLeftJoinKeepsPreservedInputErrors) {
+  auto session = Session::Make().ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("events", {path_}).ok());
+  // Pushing the WHERE filter to the build would make it empty and let an inner join skip a.
+  const auto result = session->Execute(
+      "SELECT a.value FROM "
+      "(SELECT AdvEngineID AS k, AdvEngineID * 4611686018427387904 AS value FROM events) a "
+      "LEFT JOIN events b ON a.k = b.AdvEngineID WHERE b.AdvEngineID > 10");
+  EXPECT_TRUE(result.status().IsExecutionError()) << result.status();
+}
+
 TEST_F(SessionTest, RegroupingHasTheSameMatchesWithEitherJoinBuild) {
   const auto write = [&](std::string_view name, const std::shared_ptr<arrow::Table>& table,
                          int64_t part_rows) {
