@@ -311,7 +311,8 @@ after grouping and HAVING and before their window. A scalar subquery produces NU
 raises a cardinality error over multiple rows. Subqueries consumed alongside a window result in
 SELECT or final ORDER BY stay in the post-window stage. An ordinary aggregate that feeds a window
 still reads its argument and filter before grouping. Existing aggregate types and argument rules
-apply. A scalar subquery as the entire argument to a window aggregate remains W11a. Correlated
+apply. A scalar subquery as the entire argument to a window aggregate remains W11a. Bare EXISTS
+and IN subqueries in a window argument or key are BOOLEAN operands deferred to W11b. Correlated
 window compositions remain W11g/SQ17. Windows are barriers to decorrelation and optimizer movement.
 
 Malformed grammar, illegal placement (WHERE, ON, GROUP BY or HAVING), ordinary nested windows, windows inside

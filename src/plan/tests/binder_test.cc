@@ -12246,17 +12246,47 @@ TEST(WindowBinding, WindowInputsBindBetweenAggregationAndWindow) {
       "SUM(SUM(t.i16) + (SELECT MAX(i16) FROM u)) OVER () + (SELECT MAX(i16) FROM u) FROM t",
       MakeCatalog());
   ASSERT_TRUE(plan.ok()) << plan.status();
-  EXPECT_TRUE(FreeVariables(*plan->root).empty());
-  EXPECT_EQ(PositionMismatch(*plan), std::nullopt);
-  const auto explained = Explain(*plan);
-  const auto window = explained.find("Window");
-  ASSERT_NE(window, std::string::npos) << explained;
-  const auto aggregate = explained.find("Aggregate", window);
-  EXPECT_LT(explained.find("Join"), window) << explained;
-  EXPECT_LT(explained.find("Join", window), aggregate) << explained;
-  EXPECT_LT(aggregate, explained.rfind("Join")) << explained;
+  const auto check_stages = [](const LogicalPlan& bound) {
+    enum class Stage : std::uint8_t { kScalar, kWindow, kAggregate };
+    std::vector<Stage> stages;
+    for (auto node = bound.root; node != nullptr;) {
+      if (const auto* join = std::get_if<JoinNode>(node.get()); join != nullptr) {
+        EXPECT_EQ(join->kind, JoinKind::kOneRow);
+        stages.push_back(Stage::kScalar);
+      } else if (std::holds_alternative<WindowNode>(*node)) {
+        stages.push_back(Stage::kWindow);
+      } else if (std::holds_alternative<AggregateNode>(*node)) {
+        stages.push_back(Stage::kAggregate);
+      }
+      const auto inputs = InputsOf(*node);
+      node = inputs.empty() ? nullptr : inputs.front();
+    }
+    EXPECT_EQ(stages, (std::vector{Stage::kScalar, Stage::kWindow, Stage::kScalar,
+                                   Stage::kAggregate, Stage::kScalar}))
+        << Explain(bound);
+    EXPECT_TRUE(FreeVariables(*bound.root).empty());
+    EXPECT_EQ(PositionMismatch(bound), std::nullopt);
+  };
+  check_stages(*plan);
   const auto optimized = Optimize(*plan);
   ASSERT_TRUE(optimized.ok()) << optimized.status();
+  check_stages(*optimized);
+}
+
+TEST(WindowBinding, RankingSkipsIndependentScalarOrderKeys) {
+  for (const auto* function : {"ROW_NUMBER", "RANK"}) {
+    const auto plan = BindSql(
+        std::format("SELECT {}() OVER (ORDER BY (SELECT MAX(i16) FROM u)) FROM t", function),
+        MakeCatalog());
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    const auto optimized = Optimize(*plan);
+    ASSERT_TRUE(optimized.ok()) << optimized.status();
+    const auto windows = FindWindows(optimized->root);
+    ASSERT_EQ(windows.size(), 1U) << Explain(*optimized);
+    ASSERT_EQ(windows.front()->calls.size(), 1U);
+    EXPECT_TRUE(windows.front()->calls.front().order_by.empty()) << Explain(*optimized);
+    EXPECT_TRUE(Explain(*optimized).contains("Join ONE-ROW"));
+  }
 }
 
 TEST(WindowBinding, GroupKeysMatchTheirPreWindowSubqueryStage) {
@@ -12322,10 +12352,26 @@ TEST(WindowBinding, InvalidCoreAndDeferredOwners) {
            {"SELECT SUM((SELECT MAX(i16) FROM u)) OVER () FROM t", "W11a"},
            {"SELECT RANK() OVER (ORDER BY i16 > 0) FROM t", "W11b"},
            {"SELECT RANK() OVER (PARTITION BY i16 IS NULL) FROM t", "W11b"},
+           {"SELECT RANK() OVER (PARTITION BY EXISTS (SELECT 1 FROM u)) FROM t", "W11b"},
+           {"SELECT RANK() OVER (PARTITION BY i16 IN (SELECT i16 FROM u)) FROM t", "W11b"},
+           {"SELECT RANK() OVER (ORDER BY EXISTS (SELECT 1 FROM u)) FROM t", "W11b"},
+           {"SELECT RANK() OVER (ORDER BY i16 IN (SELECT i16 FROM u)) FROM t", "W11b"},
+           {"SELECT COUNT(EXISTS (SELECT 1 FROM u)) OVER () FROM t", "W11b"},
+           {"SELECT COUNT(i16 IN (SELECT i16 FROM u)) OVER () FROM t", "W11b"},
            {"SELECT RANK() OVER (ORDER BY md5(s)) FROM t", "W11e"},
            {"SELECT SUM(i16 + (SELECT MAX(u.i16) FROM u WHERE u.i16 = t.i16)) OVER () FROM t",
             "W11g"},
            {"SELECT RANK() OVER (ORDER BY (SELECT MAX(u.i16) FROM u WHERE u.i16 = t.i16)) FROM t",
+            "W11g"},
+           {"SELECT t.i16, COUNT(*) FILTER "
+            "(WHERE EXISTS (SELECT 1 FROM u WHERE u.i16 = t.i16)) OVER () FROM t GROUP BY t.i16",
+            "W11g"},
+           {"SELECT t.i16, COUNT(*) FILTER "
+            "(WHERE t.i16 IN (SELECT u.i16 FROM u WHERE u.i16 = t.i16)) OVER () "
+            "FROM t GROUP BY t.i16",
+            "W11g"},
+           {"SELECT COUNT(*) FILTER "
+            "(WHERE EXISTS (SELECT 1 FROM u WHERE u.i16 = MAX(t.i16))) OVER () FROM t",
             "W11g"},
            {"SELECT RANK() OVER () + (SELECT MAX(u.i16) FROM u WHERE u.i16 = t.i16) FROM t",
             "W11g"},

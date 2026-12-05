@@ -260,12 +260,16 @@ TEST(QueryGenerator, AggregateFiltersHaveAnIndependentStream) {
 }
 
 TEST(QueryGenerator, WindowSubqueriesHaveAnIndependentStream) {
-  const auto with = MakeOver(Tables(), 519, {.supported = kSupportedFeatures, .target_percent = 0});
+  auto tables = Tables();
+  tables.resize(1);
+  const auto with = MakeOver(tables, 519, {.supported = kSupportedFeatures, .target_percent = 0});
   const auto without = MakeOver(
-      Tables(), 519,
+      tables, 519,
       {.supported = kSupportedFeatures.Minus({Feature::kWindowSubqueries}), .target_percent = 0});
   FeatureSet seen;
-  for (uint64_t i = 0; i < 2500; ++i) {
+  bool mark = false;
+  bool exists = false;
+  for (uint64_t i = 0; i < 6000; ++i) {
     const auto query = with.Generate(i);
     const auto plain = without.Generate(i);
     if (!query.features.Has(Feature::kWindowSubqueries)) {
@@ -274,11 +278,17 @@ TEST(QueryGenerator, WindowSubqueriesHaveAnIndependentStream) {
     }
     EXPECT_LE(query.row_bound, 1024);
     EXPECT_TRUE(sql::Parse(query.sql).has_value()) << query.sql;
-    EXPECT_TRUE(query.sql.contains("(SELECT MAX(")) << query.sql;
+    EXPECT_TRUE(query.sql.contains("(SELECT ")) << query.sql;
+    mark |= query.sql.contains(" IN (SELECT ");
+    exists |= query.sql.contains(" EXISTS (SELECT ");
     seen.Add(query.features);
   }
   EXPECT_TRUE(seen.Has(Feature::kCase));
   EXPECT_TRUE(seen.Has(Feature::kWindowFilter));
+  EXPECT_TRUE(seen.Has(Feature::kGroupBy));
+  EXPECT_TRUE(seen.Has(Feature::kWindowRank));
+  EXPECT_TRUE(mark);
+  EXPECT_TRUE(exists);
 }
 
 TEST(QueryGenerator, CorrelatedAggregateFiltersHaveAnIndependentStream) {

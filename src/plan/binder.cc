@@ -1150,6 +1150,15 @@ std::optional<Rejection> DeferredWindow(const sql::WindowCall& call) {
     return refuse(spec.order_by.front().span,
                   "W6: ordered aggregates with omitted frames require RANGE peers");
   }
+  for (const sql::Expr* operand : sql::WindowOperands(call)) {
+    if (call.filter && operand == &**call.filter) {
+      continue;
+    }
+    if (const auto* subquery = std::get_if<sql::SubqueryExpr>(operand);
+        subquery != nullptr && subquery->kind != sql::SubqueryExpr::Kind::kScalar) {
+      return refuse(subquery->op_span, "W11b: BOOLEAN window operands are not supported");
+    }
+  }
   if (WindowAggregate(call) && !call.star && call.args.size() == 1 &&
       !ReadsColumn(call.args.front(), /*aggregates=*/true)) {
     return refuse(call.args.front().span(),
@@ -3779,6 +3788,14 @@ class Binder {
       if (column.type == LogicalType::kBoolean) {
         return UnsupportedError("W11b: BOOLEAN window ordering is not supported", key.span);
       }
+      // An independent scalar is a peer on every row. Keep its join for eager
+      // checks, but skip sorting on it. A grouping key may have identical
+      // SQL text and still vary when a grouping set pads it with NULL.
+      if (bound.kind != WindowCall::Kind::kAggregate &&
+          std::holds_alternative<sql::SubqueryExpr>(*key.expr) &&
+          IndependentWindowScalar(column.id)) {
+        continue;
+      }
       bound.order_by.push_back(
           SortKey{.column = std::move(column),
                   .descending = key.direction == sql::WindowOrder::Direction::kDesc,
@@ -5163,6 +5180,14 @@ class Binder {
     }
   };
   std::vector<BoundValue> values_;
+  [[nodiscard]] bool IndependentWindowScalar(ColumnId id) const {
+    return std::ranges::any_of(values_, [id](const BoundValue& value) {
+      const auto* column = std::get_if<ColumnExpr>(&value.value.expr->node);
+      return value.stage == ValueStage::kBeforeWindow && value.free.empty() &&
+             value.written.kind == sql::SubqueryExpr::Kind::kScalar && column != nullptr &&
+             column->id == id;
+    });
+  }
   // The marks and the correlated values (ADR 0041's SQ7a, SQ5b) the select list plants -- its bare
   // aggregate items bind before WHERE, its other items after WHERE and GROUP BY, all before HAVING:
   // each slot's tail, assembled above the slot's own entries, so a mark computes its probe, and a
@@ -7578,8 +7603,9 @@ arrow::Result<Binder::SubqueryBlock> Binder::BindSubqueryBlock(const SubqueryCon
   // block's binder gates a correlated block itself (GateCorrelatedExists).
   const bool middle_where =
       where_exists && clause_ == Clause::kWhere && (exists_ != nullptr || membership_ != nullptr);
+  const bool window_operand = PreWindow();
   const bool grouped_value = having && shape_ == Shape::kGrouped && !PostWindow() &&
-                             !window_input_ && aggregate_owner_ == nullptr;
+                             (!window_input_ || window_operand) && aggregate_owner_ == nullptr;
   const SubqueryContext exists{
       .op_span = form.subquery->op_span,
       .membership = !form.exists() && !form.scalar(),
@@ -7620,7 +7646,7 @@ arrow::Result<Binder::SubqueryBlock> Binder::BindSubqueryBlock(const SubqueryCon
   }
   bool used_group_alias = false;
   std::vector<ColumnId> forwarded_aggregates;
-  const auto aliases = grouped_value
+  const auto aliases = grouped_value && !window_operand
                            ? GroupedSubqueryAliases(form.subquery->op_span, used_group_alias)
                            : std::vector<Scope::GroupOutput::Alias>{};
   if (grouped_value) {
@@ -7681,7 +7707,7 @@ arrow::Result<Binder::SubqueryBlock> Binder::BindSubqueryBlock(const SubqueryCon
         return forwarded_aggregate_ids_.contains(id) ||
                std::ranges::contains(forwarded_aggregates, id);
       });
-  if (correlated && (PostWindow() || PreWindow() || sql::WindowSpan(*form.subquery->query))) {
+  if (correlated && (PostWindow() || window_operand || sql::WindowSpan(*form.subquery->query))) {
     return UnsupportedError("W11g/SQ17: correlated window compositions are not supported",
                             form.subquery->op_span);
   }
