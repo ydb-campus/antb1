@@ -241,3 +241,29 @@ INTEGER	BIGINT
 3	3
 4	2
 5	1
+
+# A pre-window mark and scalar can coexist. Only the constant order key
+# is redundant. The descending column determines the row numbers.
+query III nosort
+SELECT o.id,
+       COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM edge i WHERE i.id = 1)) OVER (),
+       ROW_NUMBER() OVER (ORDER BY (SELECT MAX(i.id) FROM edge i), o.id DESC)
+FROM edge o WHERE o.id < 3 ORDER BY o.id
+----
+INTEGER	BIGINT	BIGINT
+0	3	3
+1	3	2
+2	3	1
+
+# An empty aggregate mask still requires a checked partition key, both
+# after grouping and in a running frame over the base rows.
+statement error More than one row returned by a subquery used as an expression
+SELECT COUNT(*) FILTER (WHERE FALSE)
+       OVER (PARTITION BY (SELECT i.id FROM edge i WHERE i.id < 2))
+FROM edge o GROUP BY o.i16
+
+statement error More than one row returned by a subquery used as an expression
+SELECT COUNT(*) FILTER (WHERE FALSE)
+       OVER (PARTITION BY (SELECT i.id FROM edge i WHERE i.id < 2)
+             ORDER BY o.id ROWS UNBOUNDED PRECEDING)
+FROM edge o
