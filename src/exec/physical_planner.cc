@@ -1921,6 +1921,39 @@ bool PartHasNoKey(const plan::ScanNode& scan, const ProbeKey& key, int64_t part)
   return !key.build->key_filter()->MayHoldAKeyIn(*stats->min, *stats->max);
 }
 
+// A tiny key set from a later join can pay for an extra scan predicate by avoiding the
+// materialization and gathers of the joins below it. Use the probe part's range as the
+// selectivity hint, including keys outside the build's own range.
+bool CanFilterExactKeys(const plan::ScanNode& scan, const ProbeKey& key, const KeyFilter& filter,
+                        int64_t part) {
+  constexpr std::size_t kMaxKeys = 4;
+  const auto keys = filter.published_keys();
+  if (!key.joins_below || key.crosses_probe_error_check || keys.empty() || keys.size() > kMaxKeys ||
+      !scan.table->supports_scan_filter(ReadFields(scan, nullptr))) {
+    return false;
+  }
+  const int field = scan.fields[Narrow<std::size_t>(key.column)];
+  const auto& schema = scan.table->schema();
+  if (field < 0 || field >= schema->num_fields()) {
+    return false;
+  }
+  const auto type = schema->field(field)->type()->id();
+  if (type != arrow::Type::INT32 && type != arrow::Type::INT64) {
+    return false;
+  }
+  const int64_t min_key = type == arrow::Type::INT32 ? std::numeric_limits<int32_t>::min()
+                                                     : std::numeric_limits<int64_t>::min();
+  const int64_t max_key = type == arrow::Type::INT32 ? std::numeric_limits<int32_t>::max()
+                                                     : std::numeric_limits<int64_t>::max();
+  if (keys.front() < min_key || keys.back() > max_key) {
+    return false;
+  }
+  const auto stats = scan.table->part_stats(part, field);
+  return stats && stats->min && stats->max && *stats->min >= min_key && *stats->max <= max_key &&
+         *stats->max >= *stats->min &&
+         *stats->max - *stats->min + 1 >= Int128{keys.size()} * kFilterKeySpanShare;
+}
+
 // Any eligible build can rule out a part (D2). Prefer the innermost join for row filtering (D1).
 // When it only prunes parts, a higher join may fill the unused slot if filtering can safely skip
 // the intervening probe work.
@@ -1930,6 +1963,7 @@ arrow::Result<std::optional<TableScanOperator::KeyScan>> KeyScanOf(
   std::optional<TableScanOperator::KeyScan> row_filter;
   std::optional<TableScanOperator::KeyScan> narrow_filter;
   std::optional<TableScanOperator::KeyScan> range_filter;
+  std::vector<TableScanOperator::ExactKeyScan> exact;
   bool choose_rows = true;
   const std::size_t joins = builds == nullptr ? 0 : builds->joins.size();
   for (std::size_t i = 0; i < joins; ++i) {
@@ -1965,6 +1999,11 @@ arrow::Result<std::optional<TableScanOperator::KeyScan>> KeyScanOf(
       return TableScanOperator::KeyScan{
           .filter = nullptr, .column = key->column, .part_has_no_key = true};
     }
+    // Two distinct columns suffice: only the eventual ordinary row filter can collide.
+    if (exact.size() < 2 && (exact.empty() || exact.front().column != key->column) &&
+        CanFilterExactKeys(scan, *key, *filter, part)) {
+      exact.push_back({.keys = filter, .column = key->column});
+    }
     if (filter_rows) {
       row_filter = TableScanOperator::KeyScan{
           .filter = filter,
@@ -1985,10 +2024,19 @@ arrow::Result<std::optional<TableScanOperator::KeyScan>> KeyScanOf(
     }
     choose_rows = choose_rows && !original_pruning_key;
   }
-  if (row_filter) {
-    return row_filter;
+  if (!row_filter.has_value()) {
+    row_filter = narrow_filter ? std::move(narrow_filter) : std::move(range_filter);
   }
-  return narrow_filter ? narrow_filter : range_filter;
+  const auto extra = std::ranges::find_if(exact, [&](const auto& candidate) {
+    return !row_filter.has_value() || row_filter->column != candidate.column;
+  });
+  if (extra != exact.end()) {
+    if (!row_filter.has_value()) {
+      row_filter = TableScanOperator::KeyScan{.filter = nullptr};
+    }
+    row_filter->exact = std::move(*extra);
+  }
+  return row_filter;
 }
 
 // One overload per logical node type: a node type without one fails to compile.
@@ -2622,6 +2670,9 @@ struct Builder {
       if (key_scan->filter != nullptr && !key_scan->sample_exact) {
         slot->Max("key_filter", MetricUnit::kCount, 1);
       }
+      if (key_scan->exact.has_value()) {
+        slot->Max("key_exact_filter", MetricUnit::kCount, 1);
+      }
       if (key_scan->part_has_no_key) {
         slot->Add("key_pruned", MetricUnit::kCount, 1);
       }
@@ -2684,6 +2735,9 @@ struct Builder {
           // a filter that runs unreported is one no test can assert and no profile can explain.
           if (key_scan->filter != nullptr && !key_scan->sample_exact) {
             input_slot->Max("key_filter", MetricUnit::kCount, 1);
+          }
+          if (key_scan->exact.has_value()) {
+            input_slot->Max("key_exact_filter", MetricUnit::kCount, 1);
           }
           if (key_scan->part_has_no_key) {
             input_slot->Add("key_pruned", MetricUnit::kCount, 1);

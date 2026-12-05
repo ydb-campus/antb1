@@ -14,6 +14,7 @@
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/shared_sub_plans.h"
 
+#include "../union_aggregate.h"
 #include "plan_test_util.h"
 
 namespace antb1::plan {
@@ -1052,6 +1053,94 @@ TEST(AggregatePlacementTest, ConditionalPreSumNeedsAnEightfoldReductionAcrossThe
     const auto result = Optimize(*bound, {.memory_limit = 1024 * 1024}, &fallback);
     ASSERT_TRUE(result.ok()) << result.status();
     EXPECT_EQ(fallback.root != nullptr, domain == 100);
+  }
+}
+
+// Branch-local GROUP BY needs a complete, non-overflowing count for each scan arm. Exercise the
+// planner on metadata alone so the estimates can be large without allocating any fact rows.
+TEST(AggregatePlacementTest, UnionPlacementRequiresUsableScanEstimates) {
+  static constexpr int64_t kRows = 1'000'000;
+  constexpr int64_t kLargest = std::numeric_limits<int64_t>::max();
+  struct Case {
+    std::optional<int64_t> rows = kRows;
+    std::optional<int64_t> dimension_rows = 4;
+    std::vector<int64_t> parts = {250'000, 250'000, 250'000, 250'000};
+    LogicalType group_type = LogicalType::kBigInt;
+    bool empty_union = false;
+    bool single_arm = false;
+    bool filter_arm = false;
+    bool group_on_probe = false;
+    bool sum = false;
+    bool splits = false;
+  };
+  const auto node = [](LogicalNode value) {
+    return std::make_shared<const LogicalNode>(std::move(value));
+  };
+  for (const Case& test : {
+           Case{.splits = true},
+           Case{.rows = std::nullopt},
+           Case{.rows = -1},
+           Case{.rows = 0, .parts = {0}, .splits = true},
+           Case{.rows = 0, .parts = {0}, .empty_union = true},
+           Case{.parts = {kRows, -1}},
+           Case{.rows = kLargest, .parts = {kLargest}},
+           Case{.dimension_rows = std::nullopt},
+           Case{.dimension_rows = 0},
+           Case{.dimension_rows = kLargest},
+           Case{.dimension_rows = kLargest, .sum = true},
+           Case{.single_arm = true},
+           Case{.filter_arm = true},
+           Case{.group_on_probe = true},
+           Case{.group_type = LogicalType::kDouble},
+           Case{.group_type = LogicalType::kVarchar},
+       }) {
+    const auto arm = [&](ColumnId id, std::optional<int64_t> rows,
+                         const std::vector<int64_t>& parts) {
+      auto table = std::make_shared<testing::FakeTable>(
+          arrow::schema({arrow::field("k", arrow::int64())}), rows);
+      table->WithParts(parts);
+      return node(ScanNode{.table = table, .fields = {0}, .ids = {id}});
+    };
+    const BoundColumn a{.index = 0, .id = ColumnId{1}};
+    const BoundColumn b{.index = 0, .id = ColumnId{2}};
+    const BoundColumn union_key{.index = 0, .id = ColumnId{3}};
+    const BoundColumn dim_key{.index = 0, .id = ColumnId{4}};
+    auto first = arm(a.id, test.rows, test.parts);
+    if (test.filter_arm) {
+      first = node(FilterNode{.input = first,
+                              .predicates = {{.kind = Predicate::Kind::kIsNotNull, .column = a}}});
+    }
+    UnionAllNode union_node{.inputs = {first}, .columns = {{a}}, .ids = {union_key.id}};
+    if (!test.single_arm) {
+      const auto second_parts = test.empty_union ? std::vector<int64_t>{0} : Case{}.parts;
+      union_node.inputs.push_back(arm(b.id, test.empty_union ? 0 : kRows, second_parts));
+      union_node.columns.push_back({b});
+    }
+    const auto branches = node(std::move(union_node));
+    auto dimension = std::make_shared<testing::FakeTable>(
+        arrow::schema(
+            {arrow::field("k", arrow::int64()), arrow::field("g", ToArrow(test.group_type))}),
+        test.dimension_rows);
+    const auto join =
+        node(JoinNode{.kind = JoinKind::kInner,
+                      .left = branches,
+                      .right = node(ScanNode{
+                          .table = dimension, .fields = {0, 1}, .ids = {dim_key.id, ColumnId{5}}}),
+                      .keys = {{.left = union_key, .right = dim_key}},
+                      .build = BuildSide::kRight});
+    const BoundColumn dim_group{.index = 2, .id = ColumnId{5}, .type = test.group_type};
+    const AggregateCall call =
+        test.sum
+            ? AggregateCall{.kind = AggKind::kSum, .arg = union_key, .type = LogicalType::kHugeInt}
+            : AggregateCall{.kind = AggKind::kCountStar, .type = LogicalType::kBigInt};
+    const auto group =
+        node(GroupAggregateNode{.input = join,
+                                .keys = {test.group_on_probe ? union_key : dim_group},
+                                .key_ids = {ColumnId{6}},
+                                .aggregates = {call}});
+    ColumnId last{6};
+    const auto rewritten = RewriteUnionAggregates(group, {.threads = 4}, last, {});
+    EXPECT_EQ(rewritten != group, test.splits);
   }
 }
 

@@ -16,6 +16,7 @@
 #include <arrow/util/thread_pool.h>
 #include <gtest/gtest.h>
 
+#include "antb1/common/narrow.h"
 #include "antb1/exec/limit.h"
 #include "antb1/exec/profile.h"
 #include "antb1/exec/scalar_aggregate.h"
@@ -831,6 +832,233 @@ TEST_F(PhysicalPlannerTest, RemappedSemiJoinOffersRowFilterWhenInnerJoinOnlyOffe
       std::ranges::sort(result);
       EXPECT_EQ(result, (std::vector<std::optional<int64_t>>{5, 1005}));
       EXPECT_EQ(probe->filtered_scans(), c.stale_probe_id ? 0 : 1);
+    }
+  }
+}
+
+TEST_F(PhysicalPlannerTest, LaterJoinAddsExactKeysAlongsideAnEarlierScanFilter) {
+  const auto find_sales = [](const ProfileNode& node, const auto& self) -> const ProfileNode* {
+    if (node.detail().starts_with("Scan table=sales ")) {
+      return &node;
+    }
+    for (const auto* child : node.children()) {
+      if (const auto* found = self(*child, self); found != nullptr) {
+        return found;
+      }
+    }
+    return nullptr;
+  };
+  enum class Case : std::uint8_t {
+    kBoth,
+    kDuplicateKeys,
+    kManyKeys,
+    kShortSpan,
+    kPushed,
+    kResidual,
+    kSingle,
+    kCollision,
+    kFallibleFilter,
+    kFull,
+    kDate,
+    kLeftPublisher,
+    kAntiPublisher
+  };
+  using enum Case;
+  for (const Case which :
+       {kBoth, kDuplicateKeys, kManyKeys, kShortSpan, kPushed, kResidual, kSingle, kCollision,
+        kFallibleFilter, kFull, kDate, kLeftPublisher, kAntiPublisher}) {
+    SCOPED_TRACE(static_cast<int>(which));
+    const auto mode_type = which == kDate ? arrow::date32() : arrow::int64();
+    const auto fact_schema =
+        arrow::schema({arrow::field("day", arrow::int64()), arrow::field("mode", mode_type)});
+    const auto mode_array = [&](const std::vector<std::optional<int64_t>>& values) {
+      if (which != kDate) {
+        return Int64s(values);
+      }
+      std::vector<std::optional<int32_t>> days;
+      days.reserve(values.size());
+      for (const auto& value : values) {
+        days.push_back(value.transform([](int64_t day) { return Narrow<int32_t>(day); }));
+      }
+      return testing::Int32s(days)->View(mode_type).ValueOrDie();
+    };
+    arrow::RecordBatchVector parts;
+    for (const int64_t first : {0, 32}) {
+      std::vector<std::optional<int64_t>> days;
+      std::vector<std::optional<int64_t>> modes;
+      for (int64_t row = 0; row < 32; ++row) {
+        days.emplace_back(first + row);
+        if (row == 3) {
+          modes.emplace_back(std::nullopt);
+        } else {
+          modes.emplace_back(which == kShortSpan ? 10 + (row % 2) : (row % 8) * 10);
+        }
+      }
+      parts.push_back(arrow::RecordBatch::Make(fact_schema, 32, {Int64s(days), mode_array(modes)}));
+    }
+    auto facts = std::make_shared<MemoryTable>(fact_schema, std::move(parts), true);
+    auto scan = Node(plan::ScanNode{.table = facts,
+                                    .table_name = "sales",
+                                    .fields = {0, 1},
+                                    .ids = {ColumnId{1}, ColumnId{2}}});
+    if (which == kPushed) {
+      scan = Node(plan::FilterNode{
+          .input = scan,
+          .predicates = {
+              {.kind = plan::Predicate::Kind::kCompare,
+               .column =
+                   plan::BoundColumn{.index = 1, .id = ColumnId{2}, .type = LogicalType::kBigInt},
+               .op = plan::CompareOp::kGe,
+               .constant = {.type = LogicalType::kBigInt, .value = Int128{20}}}}});
+    }
+    const auto dimension = [&](std::string name, ColumnId id,
+                               const std::vector<std::optional<int64_t>>& values,
+                               bool mode = false) {
+      const auto schema = arrow::schema({arrow::field("key", mode ? mode_type : arrow::int64())});
+      auto batch = arrow::RecordBatch::Make(schema, Narrow<int64_t>(values.size()),
+                                            {mode ? mode_array(values) : Int64s(values)});
+      return Node(plan::ScanNode{
+          .table = std::make_shared<MemoryTable>(schema, arrow::RecordBatchVector{batch}, true),
+          .table_name = std::move(name),
+          .fields = {0},
+          .ids = {id}});
+    };
+    std::vector<std::optional<int64_t>> date_values{0, 1, 2, 3};
+    auto date_kind = plan::JoinKind::kInner;
+    if (which == kSingle) {
+      date_values.emplace_back(0);
+      date_kind = plan::JoinKind::kSingle;
+    } else if (which == kFull) {
+      date_kind = plan::JoinKind::kFull;
+    }
+    plan::JoinNode dates{.kind = date_kind,
+                         .left = scan,
+                         .right = dimension("days", ColumnId{3}, date_values),
+                         .keys = {{.left = {.index = 0, .id = ColumnId{1}, .name = "day"},
+                                   .right = {.index = 0, .id = ColumnId{3}, .name = "key"}}},
+                         .build = plan::BuildSide::kRight};
+    if (which == kResidual) {
+      dates.residual.push_back(std::make_shared<const plan::Expr>(plan::Expr{
+          .node =
+              plan::PredicateExpr{.predicate = {.kind = plan::Predicate::Kind::kIsNotNull,
+                                                .column = Column(0, "day", LogicalType::kBigInt)},
+                                  .operands = {std::make_shared<const plan::Expr>(plan::Expr{
+                                      .node = plan::ColumnExpr{.index = 0, .id = ColumnId{1}},
+                                      .type = LogicalType::kBigInt})}},
+          .type = LogicalType::kBoolean}));
+    }
+    std::vector<std::optional<int64_t>> mode_values{10, 20};
+    if (which == kDuplicateKeys) {
+      mode_values = {10, 10, 10, 20, 20};
+    } else if (which == kManyKeys) {
+      mode_values = {10, 20, 40, 50, 60};
+    } else if (which == kShortSpan) {
+      mode_values = {10, 12};
+    }
+    auto input = Node(std::move(dates));
+    if (which == kFallibleFilter) {
+      input = Node(plan::FilterNode{
+          .input = input,
+          .predicates = {
+              {.kind = plan::Predicate::Kind::kCompare,
+               .column =
+                   plan::BoundColumn{.index = 1, .id = ColumnId{2}, .type = LogicalType::kBigInt},
+               .op = plan::CompareOp::kGe,
+               .constant = {.type = LogicalType::kInteger, .value = Int128{0}}}}});
+    }
+    if (which == kCollision) {
+      input =
+          Node(plan::JoinNode{.kind = plan::JoinKind::kInner,
+                              .left = input,
+                              .right = dimension("selected_days", ColumnId{5}, {1, 2}),
+                              .keys = {{.left = {.index = 0, .id = ColumnId{1}, .name = "day"},
+                                        .right = {.index = 0, .id = ColumnId{5}, .name = "key"}}},
+                              .build = plan::BuildSide::kRight});
+    }
+    const bool build_left = which == kLeftPublisher || which == kAntiPublisher;
+    if (build_left) {
+      mode_values.emplace_back(90);  // the publishing join must still emit its unmatched build key
+    }
+    const auto mode_dimension = dimension("modes", ColumnId{4}, mode_values, true);
+    const LogicalType key_type = which == kDate ? LogicalType::kDate : LogicalType::kBigInt;
+    const plan::BoundColumn fact_mode{
+        .index = 1, .id = ColumnId{2}, .name = "mode", .type = key_type};
+    const plan::BoundColumn build_mode{
+        .index = 0, .id = ColumnId{4}, .name = "key", .type = key_type};
+    auto publish_kind = plan::JoinKind::kInner;
+    if (which == kLeftPublisher) {
+      publish_kind = plan::JoinKind::kLeft;
+    } else if (which == kAntiPublisher) {
+      publish_kind = plan::JoinKind::kAnti;
+    }
+    const auto join = Node(
+        plan::JoinNode{.kind = publish_kind,
+                       .left = build_left ? mode_dimension : input,
+                       .right = build_left ? input : mode_dimension,
+                       .keys = {{.left = build_left ? build_mode : fact_mode,
+                                 .right = build_left ? fact_mode : build_mode}},
+                       .build = build_left ? plan::BuildSide::kLeft : plan::BuildSide::kRight});
+    std::size_t width = 4;
+    if (which == kCollision) {
+      width = 5;
+    } else if (which == kAntiPublisher) {
+      width = 1;
+    }
+    ProfileNode profile;
+    auto op = BuildPhysicalPlan(PlanOf(join, width), &profile);
+    ASSERT_TRUE(op.ok()) << op.status();
+    ExecContext ctx{.pool = arrow::default_memory_pool()};
+    const auto result = Drain(**op, ctx);
+    const auto* sales = find_sales(profile, find_sales);
+    ASSERT_NE(sales, nullptr);
+    const auto metric = [sales](std::string_view name) -> std::optional<int64_t> {
+      const auto metrics = sales->metrics();
+      const auto found = std::ranges::find(metrics, name, &ProfileMetric::name);
+      return found == metrics.end() ? std::nullopt : std::optional(found->value);
+    };
+    if (which == kFallibleFilter) {
+      ASSERT_FALSE(result.ok());
+      EXPECT_TRUE(result.status().IsInvalid()) << result.status();
+      EXPECT_EQ(metric("key_exact_filter"), std::nullopt);
+      continue;
+    }
+    if (which == kSingle) {
+      ASSERT_FALSE(result.ok()) << "the rejected fact row still has a scalar cardinality error";
+      EXPECT_EQ(metric("key_exact_filter"), std::nullopt);
+      continue;
+    }
+
+    ASSERT_TRUE(result.ok()) << result.status();
+    auto days = Int64Column(**result, 0);
+    std::ranges::sort(days);
+    std::vector<std::optional<int64_t>> expected{1, 2};
+    if (which == kDuplicateKeys) {
+      expected = {1, 1, 1, 2, 2};
+    } else if (which == kShortSpan) {
+      expected = {0, 2};
+    } else if (which == kPushed) {
+      expected = {2};
+    } else if (which == kLeftPublisher) {
+      expected = {10, 20, 90};
+    } else if (which == kAntiPublisher) {
+      expected = {90};
+    } else if (which == kFull) {
+      expected = {1, 2, 9, 10, 17, 18, 25, 26, 33, 34, 41, 42, 49, 50, 57, 58};
+    }
+    EXPECT_EQ(days, expected);
+    const bool uses_exact = which == kBoth || which == kDuplicateKeys || which == kPushed ||
+                            which == kCollision || build_left;
+    EXPECT_EQ(metric("key_exact_filter"), uses_exact ? std::optional<int64_t>{1} : std::nullopt);
+    if (uses_exact) {
+      EXPECT_GT(metric("key_exact_dropped").value_or(0), 0);
+    }
+    if (which == kBoth) {
+      EXPECT_EQ(facts->scanned_parts(), (std::vector<int64_t>{0}));
+      EXPECT_EQ(sales->rows(), 2);
+      EXPECT_EQ(metric("key_filter"), 1);
+      EXPECT_EQ(metric("key_exact_dropped").value_or(0) + metric("key_dropped").value_or(0) +
+                    sales->rows(),
+                32);
     }
   }
 }

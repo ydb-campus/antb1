@@ -339,7 +339,8 @@ Accepted (with the maintainer-approved roadmap for joins, query blocks and uncor
 
   The domains keep a many-to-many edge (a key with few values on both sides) out of the order while a key edge is
   available; ordering by row counts alone can take such an edge first and multiply the intermediate result. The
-  plan depends on metadata only, so EXPLAIN and every answer are the same for any thread count.
+  plan normally depends on footer metadata. [ADR 0026](0026-join-performance.md#bounded-build-side-refinement)
+  permits a bounded dimension read for a close build-side decision. Join answers are the same for any thread count.
   - Update (2026-10-09, J2b-1): `src/plan/join_order.h` computes rules 1, 2, 3 and 5 for the tables and sub-plans
     of an inner block, and rule 4's estimate of a sub-plan, but no filter selectivity; fixed units, a LEFT JOIN unit
     among them, come with J5 and J6. It adds three refinements. The domain of an exact range is capped at the
@@ -512,8 +513,9 @@ Accepted (with the maintainer-approved roadmap for joins, query blocks and uncor
     [ADR 0029](0029-dynamic-join-filters.md)'s D0.
 - **Statistics come from the footers only (decision C10).** Planning reads row counts, part rows, integer min/max
   and NULL counts and, new with J2b, the distinct-count hints that a writer stored, through Arrow's Parquet
-  statistics. It reads no data and keeps nothing between queries. Persistent sketches (HyperLogLog, Count-Min) come
-  with cost-based join ordering if the footers prove insufficient, with their own storage decision.
+  statistics. The planner keeps nothing between queries. A bounded dimension read can refine a close build-side
+  decision under [ADR 0026](0026-join-performance.md#bounded-build-side-refinement). Persistent sketches
+  (HyperLogLog, Count-Min) need a separate storage decision.
   - Update (2026-10-09, J2b-1): the hints reach the planner through `plan::Table::part_distinct_count`, Parquet's
     `distinct_count` of a part's column chunk, read by leaf index. DuckDB stores one for each dictionary-encoded
     chunk and parquet-cpp none; `harness.ParquetDistinctCountOracle` compares antb1's reading with DuckDB's
@@ -666,8 +668,9 @@ Accepted (with the maintainer-approved roadmap for joins, query blocks and uncor
 - **What passes when,** with ADR 0021's DECIMAL work: J2b answers Q3, Q5, Q10, Q12 and Q14 (7 of 22, with Q1 and
   Q6), J3 Q19 and J4 Q7, Q8 and Q9 (11 of 22), J5 Q11, Q15, Q16 and Q18, and J6 Q13 (16 of 22). The six queries
   with correlated subqueries need ADR 0023.
-- **Plans and answers are deterministic.** Plans come from footer metadata only, builds are partitioned in part
-  order and probes keep part order, so EXPLAIN and every answer are the same on 1 thread and on 64.
+- **Join builds and probes keep part order.** This preserves answers across thread counts. The planner uses footer
+  metadata and, where [ADR 0026](0026-join-performance.md#bounded-build-side-refinement) applies,
+  the selected keys of a small dimension.
 - **Exit codes.** A join or subquery outside this design exits 4 until a query needs it: USING, NATURAL, RIGHT and
   FULL joins, DuckDB's SEMI, ANTI, ASOF and POSITIONAL joins, LATERAL, nested joins (parenthesized ones, and a JOIN
   followed by another JOIN before its ON), `schema.table` in FROM, `t.*`, `a.b.c`, a column alias list after a table,

@@ -278,11 +278,13 @@ class PredicateScanFilter final : public plan::ScanFilter {
  public:
   PredicateScanFilter(std::vector<int> columns, std::vector<ColumnPredicates> predicates,
                       arrow::MemoryPool* pool,
-                      std::shared_ptr<std::atomic<int64_t>> dictionary_pieces)
+                      std::shared_ptr<std::atomic<int64_t>> dictionary_pieces,
+                      std::shared_ptr<std::atomic<int64_t>> fixed_dropped)
       : columns_(std::move(columns)),
         predicates_(std::move(predicates)),
         pool_(pool),
-        dictionary_pieces_(std::move(dictionary_pieces)) {}
+        dictionary_pieces_(std::move(dictionary_pieces)),
+        fixed_dropped_(std::move(fixed_dropped)) {}
 
   [[nodiscard]] const std::vector<int>& columns() const override { return columns_; }
 
@@ -328,6 +330,9 @@ class PredicateScanFilter final : public plan::ScanFilter {
         !values.array->type()->Equals(*c.schema->field(0)->type())) {
       return arrow::Status::Invalid("scan filter: values of another type than the column's");
     }
+    const int64_t before = fixed_dropped_ == nullptr
+                               ? 0
+                               : arrow::internal::CountSetBits(selected, offset, values.rows);
     const auto batch = arrow::RecordBatch::Make(c.schema, values.rows, {values.array});
     for (const PredicateEvaluator& evaluator : c.fixed) {
       ARROW_ASSIGN_OR_RAISE(const arrow::Datum result,
@@ -349,6 +354,11 @@ class PredicateScanFilter final : public plan::ScanFilter {
       }
       arrow::internal::CopyBitmap(kept->data(), 0, values.rows, selected, offset);
     }
+    if (fixed_dropped_ != nullptr) {
+      fixed_dropped_->fetch_add(
+          before - arrow::internal::CountSetBits(selected, offset, values.rows),
+          std::memory_order_relaxed);
+    }
     return arrow::Status::OK();
   }
 
@@ -359,6 +369,7 @@ class PredicateScanFilter final : public plan::ScanFilter {
   // How many (column, piece) pairs took the dictionary rather than one compare a row; nullptr:
   // not counted.
   std::shared_ptr<std::atomic<int64_t>> dictionary_pieces_;
+  std::shared_ptr<std::atomic<int64_t>> fixed_dropped_;
 };
 
 // A hash join's key filter as a scan filter: one column, and a hash per row computed with the very
@@ -849,7 +860,8 @@ arrow::Result<std::shared_ptr<const plan::ScanFilter>> MakeKeyScanFilter(
 
 arrow::Result<std::shared_ptr<const plan::ScanFilter>> MakeScanFilter(
     const std::vector<plan::Predicate>& predicates, const arrow::Schema& schema,
-    arrow::MemoryPool* pool, std::shared_ptr<std::atomic<int64_t>> dictionary_pieces) {
+    arrow::MemoryPool* pool, std::shared_ptr<std::atomic<int64_t>> dictionary_pieces,
+    std::shared_ptr<std::atomic<int64_t>> fixed_dropped) {
   std::vector<int> columns;
   std::vector<ColumnPredicates> per_column;
   for (const plan::Predicate& p : predicates) {
@@ -888,7 +900,8 @@ arrow::Result<std::shared_ptr<const plan::ScanFilter>> MakeScanFilter(
   }
   Order(columns, per_column);
   return std::make_shared<const PredicateScanFilter>(std::move(columns), std::move(per_column),
-                                                     pool, std::move(dictionary_pieces));
+                                                     pool, std::move(dictionary_pieces),
+                                                     std::move(fixed_dropped));
 }
 
 arrow::Result<std::shared_ptr<const plan::ScanFilter>> MakeBothScanFilters(
