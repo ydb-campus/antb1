@@ -136,7 +136,8 @@ struct Inputs {
   bool analyze = false;                 // explain --analyze
   bool physical = false;                // explain --physical
   std::string profile_format = "text";  // explain --analyze --format
-  int threads = 1;                      // --threads (query and bench)
+  int64_t batch_size = engine::SessionOptions{}.batch_size;
+  int threads = 1;  // --threads (query and bench)
   // --memory-limit (query and bench); std::nullopt for commands that run no query.
   std::optional<std::string> memory_limit;
   double build_side_ratio = static_cast<double>(plan::kBuildSideRatio) /
@@ -196,6 +197,12 @@ void AddThreadsOption(CLI::App* cmd, Inputs& in) {
                   "Threads that run the row groups of a query (default: the hardware threads)")
       ->default_val(DefaultThreads())
       ->check(CLI::Range(1, engine::Session::kMaxThreads));
+}
+
+void AddBatchSizeOption(CLI::App* cmd, Inputs& in) {
+  cmd->add_option("--batch-size", in.batch_size, "Maximum rows per execution batch")
+      ->default_val(in.batch_size)
+      ->check(CLI::PositiveNumber);
 }
 
 // The real implementations of the hooks that `hooks` leaves empty.
@@ -275,6 +282,7 @@ arrow::Result<std::string> ReadSql(const Inputs& in, std::istream& stdin_stream)
 arrow::Result<std::unique_ptr<engine::Session>> MakeSession(const Inputs& in) {
   engine::SessionOptions options;
   options.threads = in.threads;
+  options.batch_size = in.batch_size;
   if (in.memory_limit.has_value()) {
     options.memory_limit = ParseMemorySize(*in.memory_limit, PhysicalMemory());
   }
@@ -341,7 +349,7 @@ int Bench(engine::Session& session, const Inputs& in, double load_time, const Cl
   BenchReport report{.date = hooks.today(),
                      .machine = in.bench.machine.empty() ? DefaultMachine() : in.bench.machine,
                      .git_sha = in.bench.git_sha.empty() ? std::string(GitSha()) : in.bench.git_sha,
-                     .batch_size = engine::SessionOptions{}.batch_size,
+                     .batch_size = session.options().batch_size,
                      .threads = in.threads,
                      .memory_limit = session.options().memory_limit,
                      .load_time = load_time};
@@ -385,6 +393,7 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
       ->check(CLI::IsMember({"table", "csv", "json"}));
   query->add_flag("--timing", in.timing, "Print elapsed seconds as the last stderr line");
   AddThreadsOption(query, in);
+  AddBatchSizeOption(query, in);
   AddMemoryLimitOption(query, in);
   AddBuildSideRatioOption(query, in);
   AddJoinOrderOption(query, in);
@@ -408,6 +417,7 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
       ->check(CLI::IsMember({"text", "json"}))
       ->needs(analyze);
   AddThreadsOption(explain, in);
+  AddBatchSizeOption(explain, in);
   AddMemoryLimitOption(explain, in);
   AddBuildSideRatioOption(explain, in);
   AddJoinOrderOption(explain, in);
@@ -434,6 +444,7 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
   bench->add_flag("--drop-caches", in.bench.drop_caches,
                   "Drop the page cache (sudo -n) before the first try of every query (Linux)");
   AddThreadsOption(bench, in);
+  AddBatchSizeOption(bench, in);
   AddMemoryLimitOption(bench, in);
   AddBuildSideRatioOption(bench, in);
   AddJoinOrderOption(bench, in);

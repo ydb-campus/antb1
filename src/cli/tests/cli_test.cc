@@ -422,6 +422,33 @@ TEST_F(CliTest, BenchWritesClickBenchJson) {
   EXPECT_EQ(ReadFile(out), expected);
 }
 
+TEST_F(CliTest, BatchSizeOption) {
+  for (const std::string command : {"query", "explain"}) {
+    std::vector<std::string> args{
+        command, "-c", "SELECT COUNT(*) FROM t", "--table", "t=" + path_, "--batch-size", "1"};
+    if (command == "explain") {
+      args.emplace_back("--analyze");
+    }
+    const auto run = Invoke(args);
+    ASSERT_EQ(run.code, kExitOk) << run.err;
+    if (command == "query") {
+      const auto expected =
+          Invoke({command, "-c", "SELECT COUNT(*) FROM t", "--table", "t=" + path_});
+      ASSERT_EQ(expected.code, kExitOk) << expected.err;
+      EXPECT_EQ(run.out, expected.out);
+    }
+    args[6] = "0";
+    EXPECT_EQ(Invoke(args).code, kExitUsage);
+  }
+
+  const auto queries = WriteFile("batch.sql", "SELECT COUNT(*) FROM t;\n");
+  const auto run = Invoke({"bench", "--queries", queries, "--table", "t=" + path_, "--batch-size",
+                           "131072", "--tries", "1", "--out", "-"},
+                          "", FakeHooks(std::make_shared<int>(0)));
+  ASSERT_EQ(run.code, kExitOk) << run.err;
+  EXPECT_NE(run.out.find(R"("batch_size": 131072)"), std::string::npos);
+}
+
 TEST_F(CliTest, BenchFailuresAndExitCodes) {
   const auto drops = std::make_shared<int>(0);
   // No queries: an empty result list.

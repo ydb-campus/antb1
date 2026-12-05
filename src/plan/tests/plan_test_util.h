@@ -46,8 +46,8 @@ inline void PrintTo(ColumnId id, std::ostream* os) { *os << '#' << std::to_under
 
 namespace antb1::plan::testing {
 
-// A table with a schema, an optional exact row count and the fields stored as FLOAT; it cannot be
-// scanned. By default it is one part without statistics or distinct-count hints; WithParts,
+// A table with a schema, an optional exact row count and the fields stored as FLOAT. WithBatch
+// supplies rows for an optional scan. By default it is one part without statistics; WithParts,
 // WithStats and WithDistinctCount give it parts and their footer statistics.
 class FakeTable final : public Table {
  public:
@@ -68,6 +68,10 @@ class FakeTable final : public Table {
   // part_distinct_count(part, field).
   FakeTable& WithDistinctCount(int64_t part, int field, int64_t count) {
     distinct_counts_.insert_or_assign({part, field}, count);
+    return *this;
+  }
+  FakeTable& WithBatch(std::shared_ptr<arrow::RecordBatch> batch) {
+    batch_ = std::move(batch);
     return *this;
   }
 
@@ -101,13 +105,19 @@ class FakeTable final : public Table {
 
  protected:
   arrow::Result<std::unique_ptr<arrow::RecordBatchReader>> DoScan(
-      const std::vector<int>& /*fields*/, int64_t /*batch_size*/, arrow::MemoryPool* /*pool*/,
+      const std::vector<int>& fields, int64_t /*batch_size*/, arrow::MemoryPool* /*pool*/,
       const std::shared_ptr<ScanContext>& /*context*/) const override {
+    if (batch_ != nullptr) {
+      ARROW_ASSIGN_OR_RAISE(auto projected, batch_->SelectColumns(fields));
+      ARROW_ASSIGN_OR_RAISE(auto table, arrow::Table::FromRecordBatches({std::move(projected)}));
+      return std::make_unique<arrow::TableBatchReader>(std::move(table));
+    }
     return arrow::Status::NotImplemented("fake tables cannot be scanned");
   }
 
  private:
   std::shared_ptr<arrow::Schema> schema_;
+  std::shared_ptr<arrow::RecordBatch> batch_;
   std::optional<int64_t> rows_;
   std::vector<int> float_fields_;
   std::optional<std::vector<int64_t>> parts_;

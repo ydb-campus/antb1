@@ -224,10 +224,13 @@ class RowEstimates {
   [[nodiscard]] ColumnRange Range(const std::shared_ptr<Table>& table, int field);
   [[nodiscard]] std::optional<int64_t> Rows(const Binding& binding);
   [[nodiscard]] std::optional<int64_t> Rows(const LogicalNode& node);
+  [[nodiscard]] bool ReserveOverlapScan(int64_t rows, int64_t parts);
 
  private:
   // Own the table handles so a released table's address cannot be reused as a cache key.
   std::unordered_map<std::shared_ptr<Table>, std::unordered_map<int, ColumnRange>> ranges_;
+  int64_t overlap_rows_left_ = 100'000;
+  int64_t overlap_parts_left_ = 4;
 };
 
 // The distinct values a grouping of `columns` over `node` would produce -- the groups a

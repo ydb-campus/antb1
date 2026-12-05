@@ -51,8 +51,13 @@ constexpr int64_t RowIdOffset(int64_t id) { return id % (kRowIdParts * 2); }
 // table reports.
 class TableScanOperator final : public Operator {
  public:
-  // What a hash join's build says about this part of the scan
-  // (docs/adr/0029-dynamic-join-filters.md), over one field of it:
+  struct ExactKeyScan {
+    std::shared_ptr<const KeyFilter> keys;
+    int column = 0;
+  };
+
+  // What the hash joins' builds say about this part of the scan
+  // (docs/adr/0029-dynamic-join-filters.md):
   //
   //   - `filter`, the key filter the scan drops rows with as it decodes them, so the join never
   //     sees a row whose key the build cannot hold (D1). Null when the scan applies none. Where the
@@ -67,6 +72,7 @@ class TableScanOperator final : public Operator {
     bool part_has_no_key = false;
     bool use_dense_range = false;
     bool sample_exact = false;  // only use the row filter if enough sampled keys miss
+    std::optional<ExactKeyScan> exact = std::nullopt;
   };
 
   // `filter_only` (empty: none) marks, per field, a field read only so that a pushed predicate can

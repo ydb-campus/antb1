@@ -16,6 +16,7 @@
 #include <arrow/util/thread_pool.h>
 #include <gtest/gtest.h>
 
+#include "antb1/common/narrow.h"
 #include "antb1/exec/limit.h"
 #include "antb1/exec/profile.h"
 #include "antb1/exec/scalar_aggregate.h"
@@ -833,6 +834,79 @@ TEST_F(PhysicalPlannerTest, RemappedSemiJoinOffersRowFilterWhenInnerJoinOnlyOffe
       EXPECT_EQ(probe->filtered_scans(), c.stale_probe_id ? 0 : 1);
     }
   }
+}
+
+TEST_F(PhysicalPlannerTest, LaterJoinAddsExactKeysAlongsideAnEarlierScanFilter) {
+  const auto fact_schema =
+      arrow::schema({arrow::field("day", arrow::int64()), arrow::field("mode", arrow::int64())});
+  arrow::RecordBatchVector parts;
+  for (const int64_t first : {0, 32}) {
+    std::vector<std::optional<int64_t>> days;
+    std::vector<std::optional<int64_t>> modes;
+    for (int64_t row = 0; row < 32; ++row) {
+      days.emplace_back(first + row);
+      modes.emplace_back((row % 8) * 10);
+    }
+    parts.push_back(arrow::RecordBatch::Make(fact_schema, 32, {Int64s(days), Int64s(modes)}));
+  }
+  auto facts = std::make_shared<MemoryTable>(fact_schema, std::move(parts), true);
+  const auto scan = Node(plan::ScanNode{
+      .table = facts, .table_name = "sales", .fields = {0, 1}, .ids = {ColumnId{1}, ColumnId{2}}});
+  const auto dimension = [&](std::string name, ColumnId id,
+                             const std::vector<std::optional<int64_t>>& values) {
+    const auto schema = arrow::schema({arrow::field("key", arrow::int64())});
+    auto batch = arrow::RecordBatch::Make(schema, Narrow<int64_t>(values.size()), {Int64s(values)});
+    return Node(plan::ScanNode{
+        .table = std::make_shared<MemoryTable>(schema, arrow::RecordBatchVector{batch}, true),
+        .table_name = std::move(name),
+        .fields = {0},
+        .ids = {id}});
+  };
+  const auto dates =
+      Node(plan::JoinNode{.kind = plan::JoinKind::kInner,
+                          .left = scan,
+                          .right = dimension("days", ColumnId{3}, {0, 1, 2, 3}),
+                          .keys = {{.left = {.index = 0, .id = ColumnId{1}, .name = "day"},
+                                    .right = {.index = 0, .id = ColumnId{3}, .name = "key"}}},
+                          .build = plan::BuildSide::kRight});
+  const auto join =
+      Node(plan::JoinNode{.kind = plan::JoinKind::kInner,
+                          .left = dates,
+                          .right = dimension("modes", ColumnId{4}, {10, 20}),
+                          .keys = {{.left = {.index = 1, .id = ColumnId{2}, .name = "mode"},
+                                    .right = {.index = 0, .id = ColumnId{4}, .name = "key"}}},
+                          .build = plan::BuildSide::kRight});
+  ProfileNode profile;
+  auto op = BuildPhysicalPlan(PlanOf(join, 4), &profile);
+  ASSERT_TRUE(op.ok()) << op.status();
+  ExecContext ctx{.pool = arrow::default_memory_pool()};
+  const auto result = Drain(**op, ctx);
+  ASSERT_TRUE(result.ok()) << result.status();
+  auto days = Int64Column(**result, 0);
+  std::ranges::sort(days);
+  EXPECT_EQ(days, (std::vector<std::optional<int64_t>>{1, 2}));
+  EXPECT_EQ(facts->scanned_parts(), (std::vector<int64_t>{0}));
+  const auto find_sales = [](const ProfileNode& node, const auto& self) -> const ProfileNode* {
+    if (node.detail().starts_with("Scan table=sales ")) {
+      return &node;
+    }
+    for (const auto* child : node.children()) {
+      if (const auto* found = self(*child, self); found != nullptr) {
+        return found;
+      }
+    }
+    return nullptr;
+  };
+  const auto* sales = find_sales(profile, find_sales);
+  ASSERT_NE(sales, nullptr);
+  EXPECT_EQ(sales->rows(), 2);
+  const auto metrics = sales->metrics();
+  EXPECT_TRUE(std::ranges::any_of(metrics, [](const ProfileMetric& metric) {
+    return metric.name == "key_exact_filter" && metric.value == 1;
+  }));
+  EXPECT_TRUE(std::ranges::any_of(metrics, [](const ProfileMetric& metric) {
+    return metric.name == "key_filter" && metric.value == 1;
+  }));
 }
 
 TEST_F(PhysicalPlannerTest, JoinsBuildingOnTheirLeftInputKeepTheSameRows) {
