@@ -1166,6 +1166,16 @@ TEST(UnnestingTest, BindingOnlyFilterAggregatesIndependentRowsOnce) {
   }
 }
 
+TEST(UnnestingTest, BindingOnlyFilterKeepsCheckedAndOrderSensitiveAggregatesMasked) {
+  for (const char* sql : {"SELECT (SELECT SUM(CASE WHEN o.i32 > 0 THEN d.v END) "
+                          "FROM (SELECT CAST(i.i16 AS HUGEINT) AS v FROM u i) d) FROM t o",
+                          "SELECT (SELECT SUM(i.d) FILTER (WHERE o.i32 > 0) FROM u i) FROM t o"}) {
+    const auto plan = UnnestedOf(sql);
+    EXPECT_TRUE(plan.text.contains("GroupAggregate")) << plan.text;
+    EXPECT_FALSE(plan.text.contains("Join ONE-ROW")) << plan.text;
+  }
+}
+
 TEST(UnnestingTest, DistantBindingKeepsAMiddleEqualityBelowTheChildMark) {
   const auto plan = UnnestedOf(
       "SELECT o.i16 FROM t o WHERE EXISTS (SELECT 1 FROM u m WHERE m.i32 = o.i32 "

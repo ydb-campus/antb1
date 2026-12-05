@@ -10438,10 +10438,10 @@ arrow::Status Binder::BindOrderBy() {
                               name->span);
     } else {
       // A global aggregate's only row needs no sort: its ORDER BY items are checked, and computed
-      // or hidden aggregates for them dropped again -- unless the item planted a mark (ADR 0041's
-      // SQ7a), or a window, whose inputs read those aggregates. They stay, computed with the one
-      // row, even though nothing reads the mark or window result.
+      // or hidden aggregates for them dropped again. Retain the inputs to any mark, window, or
+      // scalar subquery that is still evaluated with the one row.
       const std::size_t aggregates = select_.aggregates.size();
+      const std::size_t having = having_exprs_.size();
       const std::size_t windows = windows_.size();
       const std::size_t posts = post_exprs_.size();
       const std::size_t bound = values_.size();
@@ -10451,7 +10451,17 @@ arrow::Status Binder::BindOrderBy() {
             std::ranges::any_of(std::span(values_).subspan(bound),
                                 [](const BoundValue& value) { return value.probe != nullptr; });
         if (!marked && windows_.size() == windows) {
-          select_.aggregates.resize(aggregates);
+          std::vector<ColumnId> forwarded_inputs;
+          for (const ExprPtr& expr : std::span(having_exprs_).subspan(having)) {
+            CollectColumnIds(*expr, forwarded_inputs);
+          }
+          const auto discard = [&](const AggregateCall& call) {
+            return !forwarded_aggregate_ids_.contains(call.id) &&
+                   !std::ranges::contains(forwarded_inputs, call.id);
+          };
+          const auto first = select_.aggregates.begin() + Narrow<std::ptrdiff_t>(aggregates);
+          select_.aggregates.erase(std::remove_if(first, select_.aggregates.end(), discard),
+                                   select_.aggregates.end());
         }
         post_exprs_.resize(posts);
         post_ids_.resize(posts);

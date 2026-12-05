@@ -509,6 +509,35 @@ TEST(Session, BindingOnlyAggregateFilterFitsWithoutAProduct) {
     ASSERT_TRUE(count.ok()) << argument << ": " << count.status();
     EXPECT_EQ(*count, 7487);
   }
+  const auto extremes = Count(**session,
+                              "SELECT COUNT(*) FROM fleet o WHERE o.fl_row = "
+                              "(SELECT MIN(o.fl_row) FILTER (WHERE i.fl_row > 0) FROM fleet i)");
+  ASSERT_TRUE(extremes.ok()) << extremes.status();
+  EXPECT_EQ(*extremes, 7488);
+}
+
+TEST(Session, CorrelatedAggregateFilterRefusesObservingTheSignOfBindingZero) {
+  auto session = NewSession();
+  ASSERT_NE(session, nullptr);
+  ASSERT_TRUE(session->RegisterParquet("edge", {Fixture("edge.parquet")}).ok());
+  ASSERT_TRUE(session->RegisterParquet("floats", {Fixture("floats.parquet")}).ok());
+  for (const std::string_view predicate : {"1 / o.v > 0", "NOT (1 / o.v > 0)"}) {
+    const auto result = session->Execute(std::format(
+        "SELECT o.id, (SELECT COUNT(i.id) FILTER (WHERE {}) FROM edge i) "
+        "FROM (SELECT id, CAST(f AS DOUBLE) AS v FROM floats) o WHERE o.v = 0 ORDER BY o.id",
+        predicate));
+    ASSERT_FALSE(result.ok()) << predicate;
+    const auto detail = plan::GetSqlError(result.status());
+    ASSERT_NE(detail, nullptr) << result.status();
+    EXPECT_EQ(detail->kind(), plan::SqlErrorDetail::Kind::kUnsupported);
+  }
+  const auto projection = session->Execute(
+      "SELECT o.id, (SELECT o.v FROM edge i HAVING COUNT(*) > 0) "
+      "FROM (SELECT id, CAST(f AS DOUBLE) AS v FROM floats) o WHERE o.v = 0 ORDER BY o.id");
+  ASSERT_FALSE(projection.ok());
+  const auto detail = plan::GetSqlError(projection.status());
+  ASSERT_NE(detail, nullptr);
+  EXPECT_EQ(detail->kind(), plan::SqlErrorDetail::Kind::kUnsupported);
 }
 
 TEST(Session, KeyedMembershipMarkRejectsUnsupportedPlacement) {

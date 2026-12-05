@@ -304,7 +304,8 @@ reference keeps it in its own block, and references only to enclosing blocks can
 of the closest block it reads. An enclosing reference used as a local grouping key follows the same
 rule as in an unfiltered aggregate. If the plan can evaluate a filter, its aggregate argument,
 or a nested subquery before the enclosing binding restricts the input, the binder requires a
-safety proof for that early evaluation.
+safety proof for that early evaluation. The planner can refuse predicates that distinguish the
+sign of zero in an enclosing floating-point binding.
 Window filters can read uncorrelated scalar subqueries, EXISTS and membership marks. Supporting
 correlated window filters belongs to SQ17/W11g. A select-list alias cannot stand in for an input
 column in FILTER.
