@@ -928,6 +928,77 @@ std::optional<GeneratedQuery> CorrelatedSliceQuery(const std::vector<GenTable>& 
   return q;
 }
 
+std::optional<GeneratedQuery> AggregateFilterQuery(const GenTable& table, FeatureSet allowed,
+                                                   Rng& rng) {
+  const FeatureSet required = {
+      Feature::kWindowFilter, Feature::kTableName,      Feature::kQuotedIdentifier,
+      Feature::kColumns,      Feature::kIntegerColumns, Feature::kIntegerLiteral,
+      Feature::kWhere};
+  if (!allowed.Contains(required) || !rng.Percent(15)) {
+    return std::nullopt;
+  }
+  if (table.rows > 10000) {
+    return std::nullopt;
+  }
+  std::vector<std::string> integers;
+  for (const GenColumn& column : table.columns) {
+    if (column.kind == ValueKind::kInteger && !column.via_override) {
+      integers.push_back(QuoteIdentifier(column.name));
+    }
+  }
+  if (integers.empty()) {
+    return std::nullopt;
+  }
+  const auto shape = rng.Pick(std::array<std::optional<Feature>, 4>{
+      std::nullopt, Feature::kGroupBy, Feature::kWindowWholePartition, Feature::kWindowRowsPrefix});
+  if (shape && !allowed.Has(*shape)) {
+    return std::nullopt;
+  }
+  const bool window =
+      shape == Feature::kWindowWholePartition || shape == Feature::kWindowRowsPrefix;
+  GeneratedQuery query{.table = table.name,
+                       .row_bound = table.rows,
+                       .features = required,
+                       .sort = SortMode::kRowSort};
+  if (shape) {
+    query.features.Add(*shape);
+  }
+  const auto& key = rng.Pick(integers);
+  const auto& arg = rng.Pick(integers);
+  std::vector<std::pair<Feature, std::string>> calls{{Feature::kCountStar, "COUNT(*)"},
+                                                     {Feature::kSum, "SUM(" + arg + ")"},
+                                                     {Feature::kMin, "MIN(" + arg + ")"},
+                                                     {Feature::kMax, "MAX(" + arg + ")"}};
+  if (!window) {
+    calls.emplace_back(Feature::kCountDistinct, "COUNT(DISTINCT " + arg + ")");
+  }
+  const auto& [function, call] = rng.Pick(calls);
+  if (!allowed.Has(function)) {
+    return std::nullopt;
+  }
+  query.features.Add(function);
+  const bool below = rng.Percent(50);
+  std::string predicate = std::format("{} {} 1", key, below ? "<" : ">=");
+  if (allowed.Has(Feature::kBooleanExpressions) && rng.Percent(50)) {
+    predicate +=
+        std::format(" {} {} {} 1", rng.Percent(50) ? "AND" : "OR", arg, below ? ">=" : "<");
+    query.features.Add(Feature::kBooleanExpressions);
+  }
+  query.sql = "SELECT " + call + " FILTER (WHERE " + predicate + ")";
+  if (shape == Feature::kWindowWholePartition) {
+    query.sql += " OVER (PARTITION BY " + key + ")";
+  } else if (shape == Feature::kWindowRowsPrefix) {
+    // Ties have the same aggregate argument and filter result.
+    const std::string order = key == arg ? key : key + ", " + arg;
+    query.sql += " OVER (ORDER BY " + order + " ROWS UNBOUNDED PRECEDING)";
+  }
+  query.sql += " FROM " + QuoteIdentifier(table.name);
+  if (shape == Feature::kGroupBy) {
+    query.sql += " GROUP BY " + key;
+  }
+  return query;
+}
+
 // W4 has its own stream. Ordering by every column makes tied rows' arguments identical, so
 // the prefix-result multiset is independent of either engine's traversal within a tie.
 std::optional<GeneratedQuery> RowsPrefixQuery(const std::vector<GenTable>& tables,
@@ -9444,6 +9515,23 @@ GeneratedQuery QueryGenerator::Generate(uint64_t index) const {
               domain_rng, keyless_domain_rng, computed_key_rng, allowed)
           .Build()
           .value_or(GeneratedQuery{});
+  // Use only simple single-table draws so FILTER preserves the seeded coverage of other families.
+  constexpr FeatureSet kPlain = {
+      Feature::kTableName,   Feature::kTablePath,      Feature::kQuotedIdentifier,
+      Feature::kColumns,     Feature::kIntegerColumns, Feature::kDoubleColumns,
+      Feature::kDateColumns, Feature::kVarcharColumns, Feature::kDecimalColumns,
+      Feature::kCountStar,   Feature::kStar,           Feature::kMultipleItems,
+      Feature::kAlias,       Feature::kKeywordCase,    Feature::kIdentifierCase,
+      Feature::kLayout};
+  if (kPlain.Contains(q.features) && q.sort == SortMode::kRowSort) {
+    Rng filter_rng(Mix(state ^ 0x77696E646F772D46ULL));
+    const auto table = std::ranges::find(tables_, q.table, &GenTable::name);
+    if (table != tables_.end()) {
+      if (auto filtered = AggregateFilterQuery(*table, allowed, filter_rng)) {
+        q = std::move(*filtered);
+      }
+    }
+  }
   q.index = index;
   q.target_sample = target;
   return q;

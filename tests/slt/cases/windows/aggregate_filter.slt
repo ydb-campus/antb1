@@ -1,0 +1,275 @@
+# A regular aggregate's filter affects only that aggregate.
+query IIIIII nosort
+SELECT COUNT(*), COUNT(*) FILTER (WHERE i16 > 0),
+       COUNT(i32) FILTER (WHERE i16 > 0),
+       COUNT(DISTINCT i16) FILTER (WHERE i32 IS NOT NULL),
+       SUM(i16) FILTER (WHERE i16 < 0),
+       MIN(i16) FILTER (WHERE i32 IS NULL)
+FROM edge
+----
+BIGINT	BIGINT	BIGINT	BIGINT	HUGEINT	SMALLINT
+12	5	4	9	-45214	12345
+
+# Repeating a filtered aggregate in HAVING and ORDER BY must bind the same value.
+query II nosort
+SELECT i16, COUNT(*) FILTER (WHERE i32 IS NULL OR id < 5) AS n
+FROM edge GROUP BY i16
+HAVING COUNT(*) FILTER (WHERE i32 IS NULL OR id < 5) > 0
+ORDER BY COUNT(*) FILTER (WHERE i32 IS NULL OR id < 5) DESC, i16 NULLS LAST
+----
+SMALLINT	BIGINT
+-32768	1
+-1	1
+0	1
+1	1
+12345	1
+32767	1
+NULL	1
+
+# FALSE and NULL accept no rows. Empty aggregate input still yields a result row.
+query IIII nosort
+SELECT COUNT(*) FILTER (WHERE TRUE), COUNT(*) FILTER (WHERE FALSE),
+       COUNT(*) FILTER (WHERE (NULL)), SUM(i16) FILTER (WHERE ((FALSE)))
+FROM edge
+----
+BIGINT	BIGINT	BIGINT	HUGEINT
+12	0	0	NULL
+
+query III nosort
+SELECT COUNT(*) FILTER (WHERE TRUE), SUM(i16) FILTER (WHERE i16 > 0),
+       COUNT(DISTINCT i16) FILTER (WHERE i32 IS NULL)
+FROM edge WHERE id < 0
+----
+BIGINT	HUGEINT	BIGINT
+0	NULL	0
+
+# FILTER is applied to an argument, leaving the partition and output rows intact.
+query IIIII nosort
+SELECT id, COUNT(*) OVER (PARTITION BY i16),
+       COUNT(*) FILTER (WHERE i32 IS NULL) OVER (PARTITION BY i16),
+       COUNT(i32) FILTER (WHERE id >= 5) OVER (PARTITION BY i16),
+       SUM(i32) FILTER (WHERE id >= 5) OVER (PARTITION BY i16)
+FROM edge ORDER BY id
+----
+INTEGER	BIGINT	BIGINT	BIGINT	HUGEINT
+0	1	0	0	NULL
+1	1	0	0	NULL
+2	1	0	0	NULL
+3	1	0	0	NULL
+4	1	0	0	NULL
+5	2	1	1	7
+6	1	0	1	100000
+7	1	0	1	-100000
+8	2	1	1	7
+9	1	1	0	NULL
+10	1	0	1	54321
+11	1	0	1	-7
+
+# Filtered arguments do not change positions in a ROWS frame.
+query IIIII nosort
+SELECT id, ROW_NUMBER() OVER (ORDER BY id),
+       COUNT(*) FILTER (WHERE i16 > 0) OVER (ORDER BY id ROWS UNBOUNDED PRECEDING),
+       SUM(i16) FILTER (WHERE i16 > 0) OVER (ORDER BY id ROWS UNBOUNDED PRECEDING),
+       MIN(i16) FILTER (WHERE i32 IS NULL) OVER (ORDER BY id ROWS UNBOUNDED PRECEDING)
+FROM edge ORDER BY id
+----
+INTEGER	BIGINT	BIGINT	HUGEINT	SMALLINT
+0	1	0	NULL	NULL
+1	2	1	32767	NULL
+2	3	1	32767	NULL
+3	4	1	32767	NULL
+4	5	2	32768	NULL
+5	6	2	32768	NULL
+6	7	3	32868	NULL
+7	8	3	32868	NULL
+8	9	3	32868	NULL
+9	10	4	45213	12345
+10	11	4	45213	12345
+11	12	5	45220	12345
+
+# A filter over grouped rows reads the already computed ordinary aggregate.
+query III nosort
+SELECT i16, COUNT(*),
+       SUM(COUNT(*)) FILTER (WHERE COUNT(*) > 1) OVER ()
+FROM edge GROUP BY i16 ORDER BY i16 NULLS LAST
+----
+SMALLINT	BIGINT	HUGEINT
+-32768	1	2
+-12345	1	2
+-100	1	2
+-1	1	2
+0	1	2
+1	1	2
+7	1	2
+100	1	2
+12345	1	2
+32767	1	2
+NULL	2	2
+
+query III nosort
+SELECT id, COUNT(*) FILTER (WHERE FALSE) OVER (),
+       SUM(i16) FILTER (WHERE NULL) OVER (ORDER BY id ROWS UNBOUNDED PRECEDING)
+FROM edge ORDER BY id
+----
+INTEGER	BIGINT	HUGEINT
+0	0	NULL
+1	0	NULL
+2	0	NULL
+3	0	NULL
+4	0	NULL
+5	0	NULL
+6	0	NULL
+7	0	NULL
+8	0	NULL
+9	0	NULL
+10	0	NULL
+11	0	NULL
+
+# Checked aggregate arguments are evaluated before FILTER masks their values.
+statement error out of range
+SELECT SUM(CAST(i32 AS SMALLINT)) FILTER (WHERE id = 4) FROM edge
+
+statement error out of range
+SELECT SUM(CAST(i32 AS SMALLINT)) FILTER (WHERE id = 4) OVER () FROM edge
+
+query II nosort
+SELECT id, COUNT(*) FILTER (WHERE NULL) OVER (PARTITION BY i32)
+FROM edge ORDER BY id LIMIT 2
+----
+INTEGER	BIGINT
+0	0
+1	0
+
+statement error out of range
+SELECT COUNT(*) FILTER (WHERE FALSE) OVER (PARTITION BY CAST(i32 AS SMALLINT)) FROM edge
+
+# Both sides of a filter's Boolean operators are evaluated.
+statement error out of range
+SELECT COUNT(*) FILTER (WHERE id = 4 AND CAST(i32 AS SMALLINT) > 0) FROM edge
+
+statement error out of range
+SELECT COUNT(*) FILTER (WHERE NOT (id <> 4 OR CAST(i32 AS SMALLINT) > 0)) OVER () FROM edge
+
+# CASE within a filter still evaluates only the selected branch.
+query I nosort
+SELECT COUNT(*) FILTER (WHERE CASE WHEN id = 4 THEN CAST(i32 AS SMALLINT) ELSE 1 END > 0)
+FROM edge
+----
+BIGINT
+12
+
+# Uncorrelated values and marks bind before the ordinary aggregate.
+query III nosort
+SELECT COUNT(*) FILTER (WHERE id < (SELECT MAX(id) FROM edge)),
+       COUNT(*) FILTER (WHERE EXISTS (SELECT id FROM edge WHERE id < 0)),
+       COUNT(*) FILTER (WHERE i16 IN (SELECT i16 FROM edge WHERE id < 2))
+FROM edge
+----
+BIGINT	BIGINT	BIGINT
+11	0	2
+
+# Local filters under a correlated scalar aggregate. Keep the absent-key COUNT at zero
+# and preserve NULL for SUM both on absent keys and where every row was excluded.
+query IIII nosort
+SELECT o.id,
+       (SELECT COUNT(*) FILTER (WHERE i.i32 > 0) FROM edge i WHERE i.id = o.i16),
+       (SELECT COUNT(*) FILTER (WHERE i.i16 > 0 AND i.i32 > 0) FROM edge i WHERE i.id = o.i16),
+       (SELECT SUM(i.id + 1) FILTER (WHERE i.i16 > 0) FROM edge i WHERE i.id = o.i16)
+FROM edge o ORDER BY o.id
+----
+INTEGER	BIGINT	BIGINT	HUGEINT
+0	0	0	NULL
+1	0	0	NULL
+2	0	0	NULL
+3	0	0	NULL
+4	1	1	2
+5	0	0	NULL
+6	0	0	NULL
+7	0	0	NULL
+8	0	0	NULL
+9	0	0	NULL
+10	0	0	NULL
+11	0	0	NULL
+
+# An excluded value still raises when its checked argument is evaluated.
+statement error out of range
+SELECT (SELECT SUM(CAST(i.i32 AS SMALLINT)) FILTER (WHERE i.id = 4)
+        FROM edge i WHERE i.id = o.id)
+FROM edge o
+
+# AVG and the variance family use only rows accepted by the predicate.
+query RRRRRRR nosort
+SELECT MAX(d) FILTER (WHERE id < 8), AVG(i16) FILTER (WHERE id < 8),
+       STDDEV(i16) FILTER (WHERE id < 8), STDDEV_SAMP(i16) FILTER (WHERE id < 8),
+       STDDEV_POP(i16) FILTER (WHERE id < 8), VAR_SAMP(i16) FILTER (WHERE id < 8),
+       VAR_POP(i16) FILTER (WHERE id < 8)
+FROM edge
+----
+DOUBLE	DOUBLE	DOUBLE	DOUBLE	DOUBLE	DOUBLE	DOUBLE
+123456789.125	-0.14285714285714285	18918.413053852866	18918.413053852866	17515.0470610564	357906352.4761905	306776873.55102044
+
+query RD nosort
+SELECT AVG(d9_2) FILTER (WHERE id < 3), MAX(d9_2) FILTER (WHERE id < 3)
+FROM decimals
+----
+DOUBLE	DECIMAL(9,2)
+-2.0833333333333335	9999999.99
+
+query I nosort
+SELECT CASE WHEN MIN(f) FILTER (WHERE id = 0) = 0.1 THEN 1 ELSE 0 END
+FROM floats
+----
+INTEGER
+1
+
+query TT nosort
+SELECT MIN(tr_day) FILTER (WHERE tr_row < 10), MAX(tr_day) FILTER (WHERE tr_row < 10)
+FROM trips
+----
+DATE	DATE
+2026-03-01	2026-03-10
+
+query T nosort
+SELECT MIN(u) FILTER (WHERE id < 3) FROM edge
+----
+VARCHAR
+(empty)
+
+# Masks are computed over the joined rows and NULL-padded columns.
+query III nosort
+SELECT o.id, COUNT(*) FILTER (WHERE i.id IS NULL),
+       COUNT(DISTINCT i.i32) FILTER (WHERE i.i16 < 100)
+FROM edge o LEFT JOIN edge i ON o.i16 = i.i16
+GROUP BY o.id ORDER BY o.id
+----
+INTEGER	BIGINT	BIGINT
+0	0	1
+1	0	0
+2	0	1
+3	0	1
+4	0	1
+5	1	0
+6	0	0
+7	0	1
+8	1	0
+9	0	0
+10	0	1
+11	0	1
+
+query III nosort
+SELECT i16, GROUPING(i16), COUNT(DISTINCT i32) FILTER (WHERE id < 8)
+FROM edge GROUP BY ROLLUP(i16) ORDER BY GROUPING(i16), i16 NULLS LAST
+----
+SMALLINT	BIGINT	BIGINT
+-32768	0	1
+-12345	0	0
+-100	0	1
+-1	0	1
+0	0	1
+1	0	1
+7	0	0
+100	0	1
+12345	0	0
+32767	0	1
+NULL	0	0
+NULL	1	7

@@ -11909,6 +11909,73 @@ TEST(BinderTest, OrderedScalarSliceRefusesBooleanOrderKeys) {
   EXPECT_TRUE(bound.status().message().contains("column 'flag' has the unsupported type bool"));
 }
 
+TEST(WindowBinding, AggregateFiltersKeepTheirScopeBoundaries) {
+  const auto catalog = MakeCatalog();
+  for (const auto& [sql, message] :
+       {std::pair{"SELECT (SELECT COUNT(*) FILTER (WHERE u.i16 < t.i16) FROM u) FROM t", "SQ17"},
+        std::pair{"SELECT (SELECT COUNT(*) FROM u HAVING COUNT(*) FILTER (WHERE t.i16 > 0) > 0) "
+                  "FROM t",
+                  "SQ17"},
+        std::pair{"SELECT COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM u WHERE u.i16 = t.i16)) "
+                  "FROM t",
+                  "SQ17"},
+        std::pair{"SELECT COUNT(*) FILTER (WHERE i16 < (SELECT MAX(i16) FROM u)) OVER () FROM t",
+                  "W11f"},
+        std::pair{"SELECT COUNT(*) FILTER (WHERE i16) OVER () FROM t", "W11b"},
+        std::pair{"SELECT i16 AS z, COUNT(*) FILTER (WHERE z > 0) FROM t GROUP BY z",
+                  "SELECT aliases"},
+        std::pair{"SELECT i16 AS z, COUNT(*) FILTER (WHERE z > 0) OVER () FROM t GROUP BY z",
+                  "SELECT aliases"},
+        std::pair{"SELECT COUNT(DISTINCT i16) FILTER (WHERE i16 > 0) OVER () FROM t", "W10a"}}) {
+    SCOPED_TRACE(sql);
+    const auto bound = BindSql(sql, catalog);
+    ASSERT_FALSE(bound.ok());
+    const auto detail = GetSqlError(bound.status());
+    ASSERT_NE(detail, nullptr);
+    EXPECT_EQ(detail->kind(), kUnsupported);
+    EXPECT_TRUE(bound.status().message().contains(message));
+  }
+  const auto ranking = BindSql("SELECT RANK() FILTER (WHERE i16 > 0) OVER () FROM t", catalog);
+  ASSERT_FALSE(ranking.ok());
+  const auto detail = GetSqlError(ranking.status());
+  ASSERT_NE(detail, nullptr);
+  EXPECT_EQ(detail->kind(), kBind);
+}
+
+TEST(WindowBinding, AlwaysTrueFilterKeepsCountStar) {
+  const auto catalog = MakeCatalog();
+  const auto aggregate = BindSql("SELECT COUNT(*) FILTER (WHERE TRUE) FROM t", catalog);
+  ASSERT_TRUE(aggregate.ok()) << aggregate.status();
+  const auto& global = std::get<AggregateNode>(Nth(*aggregate, 0));
+  ASSERT_EQ(global.aggregates.size(), 1U);
+  EXPECT_EQ(global.aggregates.front().kind, AggKind::kCountStar);
+  EXPECT_TRUE(std::holds_alternative<ScanNode>(Nth(*aggregate, 1)));
+
+  const auto window = BindSql("SELECT COUNT(*) FILTER (WHERE TRUE) OVER () FROM t", catalog);
+  ASSERT_TRUE(window.ok()) << window.status();
+  const auto windows = FindWindows(window->root);
+  ASSERT_EQ(windows.size(), 1U);
+  ASSERT_EQ(windows.front()->calls.size(), 1U);
+  EXPECT_EQ(windows.front()->calls.front().aggregate, AggKind::kCountStar);
+  EXPECT_TRUE(windows.front()->calls.front().arguments.empty());
+}
+
+TEST(WindowBinding, ConstantEmptyCountSkipsOnlyHarmlessPartitioning) {
+  const auto catalog = MakeCatalog();
+  for (const auto& [text, window] :
+       {std::pair{"SELECT COUNT(*) FILTER (WHERE FALSE) OVER (PARTITION BY i16) FROM t", false},
+        std::pair{"SELECT COUNT(*) FILTER (WHERE NULL) OVER (PARTITION BY CAST(i32 AS SMALLINT)) "
+                  "FROM t",
+                  true},
+        std::pair{"SELECT COUNT(*) FILTER (WHERE FALSE) OVER (PARTITION BY k) "
+                  "FROM (SELECT CAST(i32 AS SMALLINT) AS k FROM t) d",
+                  true}}) {
+    const auto plan = BindSql(text, catalog);
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    EXPECT_EQ(!FindWindows(plan->root).empty(), window) << text;
+  }
+}
+
 TEST(WindowBinding, RawRowsKeepCardinalityAndAggregateTypes) {
   for (const auto& [call, type] :
        std::vector<std::pair<std::string, LogicalType>>{{"COUNT(*)", LogicalType::kBigInt},
@@ -11946,9 +12013,12 @@ TEST(WindowBinding, MinMaxPreserveFloatProvenanceAcrossMemoizationAndQueryBlocks
                                       arrow::schema({arrow::field("f", arrow::float32())}), 10,
                                       std::vector<int>{0}))
                   .ok());
-  for (const char* text : {"SELECT MIN(f) OVER (), MIN(f) OVER (), MAX(f) OVER () FROM tf",
-                           "SELECT m FROM (SELECT MIN(f) OVER () AS m FROM tf) AS w",
-                           "SELECT MIN(MIN(f)) OVER () FROM tf"}) {
+  for (const char* text :
+       {"SELECT MIN(f) OVER (), MIN(f) OVER (), MAX(f) OVER () FROM tf",
+        "SELECT m FROM (SELECT MIN(f) OVER () AS m FROM tf) AS w",
+        "SELECT MIN(MIN(f)) OVER () FROM tf", "SELECT MIN(f) FILTER (WHERE f > 0) FROM tf",
+        "SELECT MIN(f) FILTER (WHERE f > 0) OVER () FROM tf",
+        "SELECT MIN(MIN(f) FILTER (WHERE f > 0)) OVER () FROM tf"}) {
     const auto bound = BindSql(text, catalog);
     ASSERT_TRUE(bound.ok()) << text << ": " << bound.status();
     for (const auto& column : bound->output) {
@@ -12129,7 +12199,6 @@ TEST(WindowBinding, InvalidCoreAndDeferredOwners) {
            {"SELECT FIRST_VALUE(i16) IGNORE NULLS OVER () FROM t", "W9c"},
            {"SELECT NTH_VALUE(i16, 2) FROM LAST OVER () FROM t", "W9d"},
            {"SELECT SUM(ALL i16) OVER () FROM t", "W10a"},
-           {"SELECT SUM(i16) FILTER (WHERE i16 > 0) OVER () FROM t", "W10b"},
            {"SELECT SUM(1) OVER () FROM t", "W11a"},
            {"SELECT RANK() OVER (ORDER BY i16 > 0) FROM t", "W11b"},
            {"SELECT RANK() OVER (PARTITION BY i16 IS NULL) FROM t", "W11b"},

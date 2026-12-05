@@ -187,6 +187,8 @@ std::string LiteralName(const sql::Literal& lit) {
       return "'" + lit.text + "'";
     case sql::Literal::Kind::kNull:
       return "NULL";
+    case sql::Literal::Kind::kBoolean:
+      return lit.text;
   }
   return (lit.negative ? "-" : "") + lit.text;
 }
@@ -624,11 +626,14 @@ std::string ExprName(const sql::Expr& expr) {
 // count_star(), count(x), count(DISTINCT x), sum(x), avg(x), min(x), max(x), sum((x + 1)); an
 // alias as written (stddev(x), variance(x)), as DuckDB names it.
 std::string ResultName(const sql::AggregateCall& call) {
-  if (call.kind == sql::AggKind::kCountStar || !call.arg.has_value()) {
-    return "count_star()";
+  std::string name = call.kind == sql::AggKind::kCountStar || !call.arg.has_value()
+                         ? "count_star()"
+                         : AsciiLower(sql::ToString(call.kind)) + "(" +
+                               (call.distinct ? "DISTINCT " : "") + ExprName(**call.arg) + ")";
+  if (call.filter) {
+    name += " FILTER (WHERE " + ExprName(**call.filter) + ")";
   }
-  return AsciiLower(sql::ToString(call.kind)) + "(" + (call.distinct ? "DISTINCT " : "") +
-         ExprName(**call.arg) + ")";
+  return name;
 }
 
 // ---- expressions the binder does not answer (yet): kUnsupported at their first token ----
@@ -985,6 +990,9 @@ struct CollectRefsOf {
     if (call.arg.has_value()) {
       CollectRefs(**call.arg, out);  // every reference of the argument
     }
+    if (call.filter) {
+      CollectRefs(**call.filter, out);
+    }
   }
   void operator()(const sql::UnaryExpr& unary) const { Recurse(*unary.operand); }
   void operator()(const sql::BinaryExpr& binary) const {
@@ -1093,9 +1101,6 @@ std::optional<Rejection> DeferredWindow(const sql::WindowCall& call) {
   };
   if (call.quantifier != sql::WindowQuantifier::kOmitted) {
     return refuse(call.quantifier_span, "W10a: window ALL/DISTINCT is not supported");
-  }
-  if (call.filter) {
-    return refuse(call.filter_span, "W10b: window FILTER is not supported");
   }
   if (call.direction != sql::WindowDirection::kOmitted) {
     return refuse(call.direction_span, "W9d: NTH_VALUE direction is not supported");
@@ -1209,13 +1214,31 @@ arrow::Status ValidateWindows(const sql::Expr& expr, bool allowed, bool aggregat
   return arrow::Status::OK();
 }
 
+bool FilterConstant(const sql::Expr& expr) {
+  const auto* literal = std::get_if<sql::Literal>(&expr);
+  return literal != nullptr && (literal->kind == sql::Literal::Kind::kBoolean ||
+                                literal->kind == sql::Literal::Kind::kNull);
+}
+
+bool IsTrueFilterLiteral(const sql::Expr& filter) {
+  const auto* literal = std::get_if<sql::Literal>(&filter);
+  return literal != nullptr && literal->kind == sql::Literal::Kind::kBoolean &&
+         literal->text == "true";
+}
+
 struct FirstUnsupportedOf {
   std::optional<Rejection> operator()(const sql::WindowCall& call) const {
     if (auto refusal = DeferredWindow(call)) {
       return refusal;
     }
     for (const sql::Expr* child : sql::WindowOperands(call)) {
-      if (auto refusal = FirstUnsupported(*child, values, where)) {
+      const bool filter = call.filter && child == &**call.filter;
+      if (filter && FilterConstant(*child)) {
+        continue;
+      }
+      auto refusal = filter ? RejectCondition(*child, /*having=*/true)
+                            : FirstUnsupported(*child, values, where);
+      if (refusal) {
         if (!refusal->message.starts_with('W')) {
           const std::string owner = refusal->message.contains("conditions") ? "W11b" : "W11e";
           refusal->message = owner + ": " + refusal->message;
@@ -1235,6 +1258,13 @@ struct FirstUnsupportedOf {
   }
   std::optional<Rejection> operator()(const sql::Literal& /*lit*/) const { return std::nullopt; }
   std::optional<Rejection> operator()(const sql::AggregateCall& call) const {
+    if (call.filter) {
+      if (!FilterConstant(**call.filter)) {
+        if (auto refusal = RejectCondition(**call.filter, /*having=*/false, /*values=*/true)) {
+          return refusal;
+        }
+      }
+    }
     if (!call.arg.has_value()) {
       return std::nullopt;
     }
@@ -1999,6 +2029,8 @@ std::string_view LiteralKind(const sql::Literal& lit) {
       return "a TIMESTAMP literal";
     case sql::Literal::Kind::kNull:
       return "NULL";
+    case sql::Literal::Kind::kBoolean:
+      return "a BOOLEAN literal";
   }
   return "a literal";
 }
@@ -2385,6 +2417,8 @@ arrow::Result<std::pair<Constant, std::string>> BindConstant(const sql::Literal&
     }
     case sql::Literal::Kind::kNull:
       return UnsupportedError("NULL literals are not supported", lit.span);
+    case sql::Literal::Kind::kBoolean:
+      return UnsupportedError("BOOLEAN literals are not supported as values", lit.span);
   }
   return UnsupportedError("this constant is not supported", lit.span);
 }
@@ -3561,28 +3595,100 @@ class Binder {
     return BoundColumn{.id = ids[k], .name = t.expr->name, .type = t.expr->type};  // computed
   }
 
-  // An aggregate call with its argument bound in the input scope (computed when not a column).
+  template <class BindFn>
+  arrow::Result<Typed> BindAggregateFilter(const sql::Expr& expr, const BindFn& bind, bool input) {
+    if (!FilterConstant(expr)) {
+      return BindBool(expr, bind, input);
+    }
+    const auto& literal = std::get<sql::Literal>(expr);
+    constexpr auto kInteger = LogicalType::kInteger;
+    const auto one = std::make_shared<const Expr>(
+        Expr{.node = ConstantExpr{.value = {.type = kInteger, .value = Int128{1}}},
+             .type = kInteger,
+             .name = "1"});
+    // A NULL condition selects the same rows as FALSE.
+    return Leaf(Expr{.node = PredicateExpr{.predicate = {.kind = Predicate::Kind::kIsNull,
+                                                         .column = BoundColumn{.type = kInteger}},
+                                           .operands = {one}},
+                     .type = LogicalType::kBoolean,
+                     .name = LiteralName(literal)});
+  }
+
+  // FILTER evaluates both sides of AND and OR. Compute the leaves on all rows before
+  // combining their BOOLEAN columns. CASE expressions within a leaf keep their own evaluation.
+  ExprPtr EagerFilterOperands(ExprPtr expr, std::vector<ExprPtr>& exprs,
+                              std::vector<ColumnId>& ids) {
+    if (const auto* boolean = std::get_if<BoolExpr>(&expr->node)) {
+      BoolExpr combined = *boolean;
+      for (ExprPtr& operand : combined.args) {
+        operand = EagerFilterOperands(std::move(operand), exprs, ids);
+      }
+      return Leaf(Expr{.node = std::move(combined), .type = expr->type, .name = expr->name}).expr;
+    }
+    const auto column = ComputedColumn(Typed{.expr = std::move(expr)}, exprs, ids);
+    return ColumnLeaf(column.id, column.type, column.name, false).expr;
+  }
+
+  BoundColumn FilteredArgument(const std::optional<BoundColumn>& argument, ExprPtr filter,
+                               std::vector<ExprPtr>& exprs, std::vector<ColumnId>& ids,
+                               ComputeNode& masks) {
+    constexpr auto kCountInput = LogicalType::kInteger;
+    const auto value =
+        argument ? ColumnLeaf(argument->id, argument->type, argument->name, false).expr
+                 : std::make_shared<const Expr>(Expr{
+                       .node = ConstantExpr{.value = {.type = kCountInput, .value = Int128{1}}},
+                       .type = kCountInput,
+                       .name = "1"});
+    if (std::holds_alternative<BoolExpr>(filter->node)) {
+      filter = EagerFilterOperands(std::move(filter), exprs, ids);
+    }
+    return ComputedColumn(
+        Leaf(Expr{.node = CaseExpr{.whens = {std::move(filter)}, .thens = {value}},
+                  .type = value->type,
+                  .name = "filtered " + value->name}),
+        masks.exprs, masks.ids);
+  }
+
+  // Materialize the original argument before masking it. DuckDB checks
+  // argument expressions even on rows excluded by FILTER.
   arrow::Result<AggregateCall> BindAggregate(const sql::AggregateCall& call) {
-    AggregateCall bound{.kind = AggKind::kCountStar, .span = call.span};
-    if (call.kind == sql::AggKind::kCountStar || !call.arg.has_value()) {
+    const bool previous_argument = std::exchange(aggregate_argument_, true);
+    const bool previous_dry_run = std::exchange(dry_run_, false);
+    auto result = [&] -> arrow::Result<AggregateCall> {
+      AggregateCall bound{.kind = AggKind::kCountStar, .span = call.span};
+      if (call.arg) {
+        ARROW_ASSIGN_OR_RAISE(const Typed value, BindInput(**call.arg));
+        BoundColumn column = InputColumn(value);
+        if (call.arg_column() == nullptr) {
+          column.name = value.expr->name;
+        }
+        ARROW_ASSIGN_OR_RAISE(bound.type, AggregateType(call, column));
+        bound.kind = call.distinct ? AggKind::kCountDistinct : ToPlan(call.kind);
+        bound.arg = std::move(column);
+      }
+      if (call.filter && !IsTrueFilterLiteral(**call.filter)) {
+        const bool previous_filter = std::exchange(aggregate_filter_, true);
+        auto condition = BindAggregateFilter(
+            **call.filter, [this](const sql::Expr& expr) { return BindInput(expr); },
+            /*input=*/true);
+        aggregate_filter_ = previous_filter;
+        ARROW_ASSIGN_OR_RAISE(auto filter, std::move(condition));
+        const bool float_arg = bound.arg && scope_.StoredAsFloat(bound.arg->id);
+        auto masked = FilteredArgument(bound.arg, std::move(filter.expr), input_exprs_, input_ids_,
+                                       aggregate_masks_);
+        if (float_arg) {
+          filtered_float_arguments_.insert(masked.id);
+        }
+        bound.arg = std::move(masked);
+        if (bound.kind == AggKind::kCountStar) {
+          bound.kind = AggKind::kCount;
+        }
+      }
       return bound;
-    }
-    // An aggregate is computed even where its item is dropped (an EXISTS block's list, D32), so its
-    // argument's values are planted, dry run or not.
-    const bool argument = std::exchange(aggregate_argument_, true);
-    const bool dry_run = std::exchange(dry_run_, false);
-    const arrow::Result<Typed> bound_arg = BindInput(**call.arg);
-    aggregate_argument_ = argument;
-    dry_run_ = dry_run;
-    ARROW_ASSIGN_OR_RAISE(const Typed arg, bound_arg);
-    BoundColumn column = InputColumn(arg);
-    if (call.arg_column() == nullptr) {
-      column.name = arg.expr->name;
-    }
-    ARROW_ASSIGN_OR_RAISE(bound.type, AggregateType(call, column));
-    bound.kind = call.distinct ? AggKind::kCountDistinct : ToPlan(call.kind);
-    bound.arg = std::move(column);
-    return bound;
+    }();
+    aggregate_argument_ = previous_argument;
+    dry_run_ = previous_dry_run;
+    return result;
   }
 
   arrow::Result<Typed> BindWindow(const sql::WindowCall& call) {
@@ -3634,6 +3740,38 @@ class Binder {
       bound.frame = call.specification.frame ? WindowCall::Frame::kRowsPrefix
                                              : WindowCall::Frame::kWholePartition;
     }
+    // A count of no rows has the same value in every partition. Keep evaluating
+    // keys that may fail, including columns produced by a derived input.
+    const bool constant_zero =
+        call.filter && FilterConstant(**call.filter) && !IsTrueFilterLiteral(**call.filter) &&
+        bound.kind == WindowCall::Kind::kAggregate && bound.aggregate == AggKind::kCountStar &&
+        bound.frame == WindowCall::Frame::kWholePartition && call.specification.order_by.empty() &&
+        shape_ == Shape::kProjection && !outer_encloses_ && scope_.bindings().size() == 1 &&
+        std::holds_alternative<TableSource>(scope_.bindings().front().source()) &&
+        std::ranges::all_of(call.specification.partition_by, [](const sql::Expr& key) {
+          return std::holds_alternative<sql::ColumnRef>(key);
+        });
+    if (call.filter && !IsTrueFilterLiteral(**call.filter) && !constant_zero) {
+      if (ReadsOuterColumn(**call.filter, visible_, clause_)) {
+        return UnsupportedError("SQ17: enclosing references in window FILTER are not supported",
+                                call.filter_span);
+      }
+      const bool previous = std::exchange(window_input_, true);
+      const bool previous_filter = std::exchange(aggregate_filter_, true);
+      auto filter = BindAggregateFilter(
+          **call.filter, [this](const sql::Expr& expr) { return BindScoped(expr); },
+          /*input=*/shape_ == Shape::kProjection);
+      aggregate_filter_ = previous_filter;
+      window_input_ = previous;
+      ARROW_ASSIGN_OR_RAISE(auto typed, std::move(filter));
+      const auto argument =
+          bound.arguments.empty() ? std::nullopt : std::optional{bound.arguments.front()};
+      bound.arguments = {FilteredArgument(argument, std::move(typed.expr), window_exprs_,
+                                          window_ids_, window_masks_)};
+      if (bound.aggregate == AggKind::kCountStar) {
+        bound.aggregate = AggKind::kCount;
+      }
+    }
     for (const sql::Expr& expr : call.specification.partition_by) {
       ARROW_ASSIGN_OR_RAISE(BoundColumn column, operand(expr));
       if (column.type == LogicalType::kBoolean) {
@@ -3650,6 +3788,11 @@ class Binder {
           SortKey{.column = std::move(column),
                   .descending = key.direction == sql::WindowOrder::Direction::kDesc,
                   .nulls_first = key.nulls == sql::WindowOrder::Nulls::kFirst});
+    }
+    if (constant_zero) {
+      return Leaf(Expr{.node = ConstantExpr{.value = {.type = bound.type, .value = Int128{0}}},
+                       .type = bound.type,
+                       .name = std::move(bound.name)});
     }
     bound.id = ids_.Next();
     windows_.push_back(bound);
@@ -3679,7 +3822,7 @@ class Binder {
   // DuckDB has given groups by the time its rewriter runs: there the addition is computed, as in
   // DuckDB, and the SUM stays one that ADR 0023's Path 2 answers.
   arrow::Result<std::optional<SumRewrite>> RewritableSum(const sql::AggregateCall& call) {
-    if (HasGroupingKeys(stmt_) || call.kind != sql::AggKind::kSum || call.distinct ||
+    if (HasGroupingKeys(stmt_) || call.kind != sql::AggKind::kSum || call.distinct || call.filter ||
         !call.arg.has_value() || Correlated()) {
       return std::nullopt;
     }
@@ -3856,7 +3999,7 @@ class Binder {
   // DuckDB's MIN and MAX of a FLOAT column are FLOAT; the other aggregates are not.
   [[nodiscard]] bool FloatResult(const AggregateCall& agg) const {
     return (agg.kind == AggKind::kMin || agg.kind == AggKind::kMax) && agg.arg.has_value() &&
-           scope_.StoredAsFloat(agg.arg->id);
+           (scope_.StoredAsFloat(agg.arg->id) || filtered_float_arguments_.contains(agg.arg->id));
   }
 
   // A reference to an expression reads its last matching grouping slot, as in
@@ -4549,9 +4692,16 @@ class Binder {
       return resolved;
     }
     const auto* enclosing_alias = FindEnclosingSelectAlias(ref);
-    if (ref.qualifier.empty() && FindAlias(select_, ref.name).has_value() &&
-        (clause_ != Clause::kInnerOn || enclosing_alias == nullptr)) {
-      return resolved;
+    if (ref.qualifier.empty() && (clause_ != Clause::kInnerOn || enclosing_alias == nullptr)) {
+      if (const auto alias = FindAlias(select_, ref.name)) {
+        if (aggregate_filter_ && (clause_ == Clause::kSelect || clause_ == Clause::kOrderBy) &&
+            select_.items[*alias].first == ItemKind::kColumn &&
+            select_.spans[*alias].offset < ref.span.offset) {
+          return UnsupportedError("SELECT aliases in aggregate FILTER predicates are not supported",
+                                  ref.span);
+        }
+        return resolved;
+      }
     }
     const std::optional<Scope::OuterLookup> outer = scope_.LookUpOuter(ref);
     if (enclosing_alias != nullptr) {
@@ -4854,6 +5004,7 @@ class Binder {
   std::vector<WindowCall> windows_;
   std::vector<sql::WindowCall> window_written_;
   std::vector<bool> window_float_;  // MIN/MAX preserve their argument's FLOAT provenance (D11)
+  ComputeNode window_masks_;
   std::vector<ExprPtr> window_exprs_;
   std::vector<ColumnId> window_ids_;
   std::vector<SlotEntry> window_slot_;
@@ -4868,6 +5019,8 @@ class Binder {
     return group ? group_slot_ : RowSlot();
   }
 
+  ComputeNode aggregate_masks_;
+  std::set<ColumnId> filtered_float_arguments_;
   std::vector<ExprPtr> input_exprs_;  // computed above the joins, on computed columns
   std::vector<ColumnId> input_ids_;   // per input expression: its column
   std::vector<BoundColumn> keys_;     // GROUP BY keys, as columns of the input
@@ -4959,6 +5112,7 @@ class Binder {
   // An aggregate's argument is binding: where a subquery's block in it binds (ADR 0041's decision
   // 23).
   bool aggregate_argument_ = false;
+  bool aggregate_filter_ = false;
   // The filter of the conjunct being bound that holds a value: where its operands are computed.
   SlotFilter* in_slot_ = nullptr;
 };
@@ -7434,6 +7588,10 @@ arrow::Result<Binder::SubqueryBlock> Binder::BindSubqueryBlock(const SubqueryCon
     }
   }
   const bool correlated = !free.empty();
+  if (correlated && aggregate_filter_) {
+    return UnsupportedError("SQ17: correlated subqueries in aggregate FILTER are not supported",
+                            form.subquery->op_span);
+  }
   const bool reads_only_aggregates =
       shape_ == Shape::kGlobal && std::ranges::all_of(free, [&](ColumnId id) {
         return forwarded_aggregate_ids_.contains(id) ||
@@ -8066,6 +8224,10 @@ bool Binder::KeyReads(const Typed& value) const {
 }
 
 arrow::Status Binder::AdmitCorrelatedValue(const sql::SubqueryExpr& s) const {
+  if (aggregate_filter_) {
+    return UnsupportedError("SQ17: correlated subqueries in aggregate FILTER are not supported",
+                            s.op_span);
+  }
   // A correlated value stands where ADR 0041's consumer proof answers it, and a correlated EXISTS's
   // mark wherever its consumer is supported, below aggregation (SQ5 and SQ8a) or over grouped
   // columns (SQ13), but never inside a padded unit's left input.
@@ -8468,6 +8630,11 @@ arrow::Status Binder::CheckInsidePaddedLeft(const sql::Expr& conjunct, SourceSpa
 // An aggregate with only enclosing references belongs to the nearest block it reads.
 arrow::Result<std::optional<Scope::OuterLookup>> Binder::OuterAggregateOwner(
     const sql::AggregateCall& call, Clause clause) const {
+  if (call.filter && (ReadsOuterColumn(**call.filter, visible_, clause) ||
+                      (call.arg && ReadsOuterColumn(**call.arg, visible_, clause)))) {
+    return UnsupportedError("SQ17: enclosing references in filtered aggregates are not supported",
+                            call.filter_span);
+  }
   std::vector<const sql::ColumnRef*> refs;
   if (call.arg.has_value()) {
     CollectRefs(**call.arg, refs);
@@ -8542,7 +8709,7 @@ bool Binder::IsLocalAggregateQuery() const {
 
 arrow::Result<std::optional<Scope::OuterLookup>> Binder::OutputAggregateOwner(
     const sql::AggregateCall& call, Clause clause) const {
-  if (!outer_encloses_ || !call.arg.has_value()) {
+  if (!outer_encloses_ || (!call.arg && !call.filter)) {
     return std::nullopt;
   }
   ARROW_ASSIGN_OR_RAISE(const auto owner, OuterAggregateOwner(call, clause));
@@ -8553,6 +8720,7 @@ arrow::Result<std::optional<Scope::OuterLookup>> Binder::OutputAggregateOwner(
     return owner;
   }
   // A correlated GROUP BY can bind the enclosing reference as this block's group key.
+  ANTB1_CHECK(call.arg.has_value());
   std::vector<const sql::ColumnRef*> refs;
   CollectRefs(**call.arg, refs);
   const bool reads_group_key = std::ranges::any_of(refs, [&](const sql::ColumnRef* ref) {
@@ -10373,6 +10541,11 @@ arrow::Result<LogicalPlan> Binder::Assemble() {
     node = Make(ComputeNode{
         .input = std::move(node), .exprs = input_exprs_, .ids = input_ids_, .span = select_.span});
   }
+  if (!aggregate_masks_.exprs.empty()) {
+    aggregate_masks_.input = std::move(node);
+    aggregate_masks_.span = select_.span;
+    node = Make(std::move(aggregate_masks_));
+  }
   // A HAVING subquery's join can leave a column above the aggregation that is no part of the
   // select list -- a probe's cast to the key type, or the row a one-row join appends -- and a
   // global aggregate's Project below is what restores the list. Noted before `above` runs, since
@@ -10409,6 +10582,11 @@ arrow::Result<LogicalPlan> Binder::Assemble() {
                               .exprs = window_exprs_,
                               .ids = window_ids_,
                               .span = select_.span});
+    }
+    if (!window_masks_.exprs.empty()) {
+      window_masks_.input = std::move(node);
+      window_masks_.span = select_.span;
+      node = Make(std::move(window_masks_));
     }
     if (!windows_.empty()) {
       node = Make(WindowNode{
@@ -10621,6 +10799,9 @@ struct FoldDateCastsOf {
   void operator()(sql::AggregateCall& call) const {
     if (call.arg.has_value()) {
       FoldDateCasts(**call.arg);
+    }
+    if (call.filter) {
+      FoldDateCasts(**call.filter);
     }
   }
   void operator()(sql::UnaryExpr& unary) const { FoldDateCasts(*unary.operand); }

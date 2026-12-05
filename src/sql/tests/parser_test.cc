@@ -3071,18 +3071,12 @@ INSTANTIATE_TEST_SUITE_P(
                    kUnsupported, 6, "a string or quoted field name in EXTRACT is not supported"},
         RejectCase{"GroupByTrailingComma", "SELECT a FROM events GROUP BY a^, ORDER BY a",
                    kUnsupported, 1, "a trailing comma in GROUP BY is not supported"},
-        RejectCase{"HavingAggregateFilter",
-                   "SELECT a FROM events GROUP BY a HAVING COUNT(b) ^FILTER (WHERE b = 1) > 1",
-                   kUnsupported, 6, "aggregate FILTER clauses are not supported"},
         RejectCase{"OrderByAll", "SELECT a FROM events ORDER BY ^ALL", kUnsupported, 3,
                    "ORDER BY ALL is not supported"},
         RejectCase{"OrderByTrailingComma", "SELECT a FROM events ORDER BY a DESC^, LIMIT 5",
                    kUnsupported, 1, "a trailing comma in ORDER BY is not supported"},
         RejectCase{"OrderByCollate", "SELECT a FROM events ORDER BY a ^COLLATE nocase",
                    kUnsupported, 7, "COLLATE is not supported"},
-        RejectCase{"OrderByAggregateFilter",
-                   "SELECT a FROM events ORDER BY COUNT(a) ^FILTER (WHERE a = 1)", kUnsupported, 6,
-                   "aggregate FILTER clauses are not supported"},
         RejectCase{"OrderByUsing", "SELECT a FROM events ORDER BY a ^USING <", kUnsupported, 5,
                    "ORDER BY ... USING is not supported"},
         RejectCase{"OrderByInAggregate", "SELECT SUM(a ^ORDER BY b) FROM events", kUnsupported, 5,
@@ -3836,8 +3830,6 @@ INSTANTIATE_TEST_SUITE_P(
         RejectCase{"WindowOverAggregateWithUnsupportedArgument",
                    "SELECT SUM(AVG(^DISTINCT a)) OVER () FROM events GROUP BY b", kUnsupported, 8,
                    "W11e: AVG(DISTINCT ...) is not supported (only COUNT(DISTINCT column))"},
-        RejectCase{"Filter", "SELECT COUNT(*) ^FILTER (WHERE a = 1) FROM events", kUnsupported, 6,
-                   "aggregate FILTER clauses are not supported"},
         // A star stands anywhere among the items, but its modifiers and an alias after it, which
         // DuckDB gives every column it expands to, are unsupported.
         RejectCase{"ExcludeAfterALaterStar", "SELECT a, * ^EXCLUDE (b) FROM events", kUnsupported,
@@ -5595,6 +5587,7 @@ TEST(WindowSyntax, AdvancedOwnersAndDepth) {
            {"SELECT RANK() OVER (ORDER BY TRUE) FROM t", "W11b"},
            {"SELECT RANK() OVER (ORDER BY a COLLATE x) FROM t", "W11d"},
            {"SELECT SUM(a) OVER (RANGE INTERVAL '1' DAY PRECEDING) FROM t", "W11c"},
+           {"SELECT SUM(a) FILTER (WHERE a > INTERVAL '1 day') OVER () FROM t", "W11c"},
            {"SELECT SUM(a) OVER (PATTERN (A)) FROM t", "W13"},
            {"SELECT SUM(a) OVER (PARTITION BY a ORDER BY b ROWS CURRENT ROW PATTERN (A)) FROM t",
             "W13"},
@@ -5646,6 +5639,22 @@ TEST(WindowSyntax, WindowDiscoveryIncludesEveryQueryBlock) {
   const auto plain = Parse("WITH q AS (SELECT a FROM t) SELECT a + 1 FROM q");
   ASSERT_TRUE(plain);
   EXPECT_FALSE(WindowSpan(*plain));
+}
+
+TEST(ParserTest, AggregateFiltersRoundTrip) {
+  for (const std::string_view sql :
+       {"SELECT COUNT(*) filter FROM events", "SELECT COUNT(*) FILTER (WHERE a = 1) FROM events",
+        "SELECT a FROM events GROUP BY a HAVING COUNT(b) FILTER (WHERE b = 1) > 1",
+        "SELECT COUNT(*) FROM events ORDER BY COUNT(a) FILTER (WHERE a = 1)",
+        "SELECT COUNT(*) FILTER (WHERE ((FALSE))) OVER () FROM events",
+        "SELECT COUNT(*) FILTER (WHERE NULL) FROM events"}) {
+    SCOPED_TRACE(sql);
+    const auto parsed = Parse(sql);
+    ASSERT_TRUE(parsed) << parsed.error().message;
+    const auto reparsed = Parse(ToSql(*parsed));
+    ASSERT_TRUE(reparsed) << reparsed.error().message;
+    EXPECT_TRUE(EqualIgnoringSpans(*parsed, *reparsed));
+  }
 }
 
 }  // namespace

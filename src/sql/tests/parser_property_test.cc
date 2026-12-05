@@ -155,6 +155,10 @@ struct CountOf {
     if (agg.arg.has_value()) {
       Count(**agg.arg, sql, c);
     }
+    if (agg.filter) {
+      ++c.parens;
+      Count(**agg.filter, sql, c);
+    }
   }
   void operator()(const UnaryExpr& unary) const {
     c.minuses += unary.op == UnaryOp::kNegate ? 1U : 0U;

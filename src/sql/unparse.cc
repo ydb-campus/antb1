@@ -57,6 +57,8 @@ std::string LiteralSql(const Literal& lit) {
       return "TIMESTAMP " + Quote(lit.text, '\'');
     case Literal::Kind::kNull:
       return "NULL";
+    case Literal::Kind::kBoolean:
+      return lit.text == "true" ? "TRUE" : "FALSE";
   }
   return "?";
 }
@@ -228,12 +230,17 @@ struct SqlOf {
   std::string operator()(const ColumnRef& column) const { return Column(column); }
   std::string operator()(const Literal& lit) const { return LiteralSql(lit); }
   std::string operator()(const AggregateCall& agg) const {
-    if (agg.kind == AggKind::kCountStar) {
-      return "COUNT(*)";
+    std::string out = agg.kind == AggKind::kCountStar
+                          ? "COUNT(*)"
+                          : std::string(ToString(agg.kind)) + "(" +
+                                (agg.distinct ? "DISTINCT " : "") +
+                                (agg.arg.has_value() ? Sql(**agg.arg, kOr) : "") + ")";
+    if (agg.filter) {
+      out += " FILTER (WHERE " + Sql(**agg.filter, kOr) + ")";
     }
-    return std::string(ToString(agg.kind)) + "(" + (agg.distinct ? "DISTINCT " : "") +
-           (agg.arg.has_value() ? Sql(**agg.arg, kOr) : "") + ")";
+    return out;
   }
+
   std::string operator()(const WindowCall& call) const {
     std::string out = Name(call.name, call.quoted) + "(";
     if (call.quantifier != WindowQuantifier::kOmitted) {

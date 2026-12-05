@@ -2095,9 +2095,6 @@ class Parser {
         if (!agg) {
           return std::unexpected(std::move(agg.error()));
         }
-        if (Peek().IsKeyword("FILTER") && PeekAt(1).kind == TokenKind::kLeftParen) {
-          return Unsupported(Peek().span, "aggregate FILTER clauses are not supported");
-        }
         return Expr(*std::move(agg));
       }
       if (keyword == "EXTRACT") {
@@ -2402,6 +2399,59 @@ class Parser {
     return spec;
   }
 
+  template <class Call>
+  Status ParseAggregateFilter(Call& call, Context context) {
+    if (!Peek().IsKeyword("FILTER") || PeekAt(1).kind != TokenKind::kLeftParen) {
+      return {};
+    }
+    const SourceSpan start = Take().span;
+    Take();
+    if (!Peek().IsKeyword("WHERE")) {
+      return Syntax(Peek().span, "expected WHERE in FILTER");
+    }
+    Take();
+    auto filter = [&] -> Expected<Expr> {
+      // W11b owns BOOLEAN values outside this complete FILTER condition.
+      std::size_t parens = 0;
+      while (depth_ + parens < kMaxDepth && PeekAt(parens).kind == TokenKind::kLeftParen) {
+        ++parens;
+      }
+      const Token& head = PeekAt(parens);
+      if (depth_ + parens == kMaxDepth ||
+          !(head.IsKeyword("TRUE") || head.IsKeyword("FALSE") || head.IsKeyword("NULL"))) {
+        return context == Context::kSelect ? ParseWindowOperand() : ParseExpr(context);
+      }
+      for (std::size_t i = parens + 1; i <= (2 * parens) + 1; ++i) {
+        if (PeekAt(i).kind != TokenKind::kRightParen) {
+          return context == Context::kSelect ? ParseWindowOperand() : ParseExpr(context);
+        }
+      }
+      peak_ = std::max(peak_, depth_ + parens + 1);
+      for (std::size_t i = 0; i < parens; ++i) {
+        Take();
+      }
+      const Token literal = Take();
+      for (std::size_t i = 0; i < parens; ++i) {
+        Take();
+      }
+      Literal value{.kind = Literal::Kind::kNull, .span = literal.span};
+      if (!literal.IsKeyword("NULL")) {
+        value.kind = Literal::Kind::kBoolean;
+        value.text = literal.IsKeyword("TRUE") ? "true" : "false";
+      }
+      return Expr(std::move(value));
+    }();
+    if (!filter) {
+      return std::unexpected(std::move(filter.error()));
+    }
+    if (Peek().kind != TokenKind::kRightParen) {
+      return Syntax(Peek().span, "expected ')' after FILTER");
+    }
+    call.filter.emplace(std::move(*filter));
+    call.filter_span = Cover(start, Take().span);
+    return {};
+  }
+
   Expected<Expr> ParseWindowCall(Context context) {
     if (context != Context::kSelect && context != Context::kOrderBy) {
       return Syntax(Peek().span, "window functions are only allowed in SELECT and ORDER BY");
@@ -2445,24 +2495,8 @@ class Parser {
       return Syntax(Peek().span, "expected ')' to close window call");
     }
     Take();
-    if (Peek().IsKeyword("FILTER")) {
-      const SourceSpan start = Take().span;
-      if (Peek().kind != TokenKind::kLeftParen) {
-        return Syntax(Peek().span, "expected '(' after FILTER");
-      }
-      Take();
-      if (auto status = WindowKeyword("WHERE"); !status) {
-        return std::unexpected(status.error());
-      }
-      auto filter = ParseWindowOperand();
-      if (!filter) {
-        return filter;
-      }
-      call.filter.emplace(std::move(*filter));
-      if (Peek().kind != TokenKind::kRightParen) {
-        return Syntax(Peek().span, "expected ')' after FILTER");
-      }
-      call.filter_span = Cover(start, Take().span);
+    if (auto status = ParseAggregateFilter(call, Context::kSelect); !status) {
+      return std::unexpected(std::move(status.error()));
     }
     if (Peek().IsKeyword("FROM")) {
       const SourceSpan start = Take().span;
@@ -2546,9 +2580,17 @@ class Parser {
       return Syntax(close.span, "expected ')' to close " + std::string(ToString(kind)) +
                                     "(, found " + Describe(close));
     }
-    const SourceSpan span = Cover(name.span, Take().span);
-    return AggregateCall{
-        .kind = kind, .arg = std::move(argument), .distinct = distinct, .span = span};
+    AggregateCall call{.kind = kind,
+                       .arg = std::move(argument),
+                       .distinct = distinct,
+                       .span = Cover(name.span, Take().span)};
+    if (auto status = ParseAggregateFilter(call, Context::kAggregateArg); !status) {
+      return std::unexpected(std::move(status.error()));
+    }
+    if (call.filter) {
+      call.span = Cover(call.span, call.filter_span);
+    }
+    return call;
   }
 
   // name(arg, ...), positioned at the name (the next token is '('). Special argument syntax that
