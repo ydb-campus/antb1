@@ -188,6 +188,8 @@ TEST(SetOperationNodeTest, PositionMismatchNamesABrokenNode) {
             "SetOperation: column 1 is INTEGER in input 0 and BIGINT in input 1");
   EXPECT_EQ(broken([](SetOperationNode& n) { n.columns.pop_back(); }),
             "SetOperation: 1 column lists for 2 inputs");
+  EXPECT_EQ(broken([](SetOperationNode& n) { n.columns.front().clear(); }),
+            "SetOperation: 2 ids for 0 columns");
   EXPECT_EQ(broken([](SetOperationNode& n) { n.ids[1] = ColumnId{1}; }),
             "SetOperation: column #1 is defined twice");
 }
@@ -206,6 +208,13 @@ TEST(SetOperationNodeTest, ExplainShowsTheFormulaByInput) {
   EXPECT_EQ(ExplainNode(LogicalNode(
                 Over({In(0), In(1), In(2), Op(SetTermKind::kIntersect), Op(SetTermKind::kUnion)}))),
             "SetOperation inputs=3 formula=(0 UNION (1 INTERSECT 2)) columns=[i16, i32]");
+}
+
+TEST(SetOperationNodeTest, EmptyNodeHasDiagnosticsAndNoEstimate) {
+  const LogicalNodePtr node = Node(SetOperationNode{});
+  EXPECT_EQ(PositionMismatch(Plan(node)), "SetOperation: 0 inputs");
+  EXPECT_EQ(ExplainNode(*node), "SetOperation inputs=0 formula=(?) columns=[]");
+  EXPECT_EQ(EstimateRows(*node), std::nullopt);
 }
 
 // Every column is a key of the deduplication, so each input's scan keeps the fields the node reads,

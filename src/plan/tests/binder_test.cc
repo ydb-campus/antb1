@@ -2625,6 +2625,17 @@ TEST(BinderTest, UnionErrors) {
                 .kind = kUnsupported,
                 .at = "s FROM t",
                 .message = "UNION of SMALLINT and VARCHAR values is not supported"},
+           Case{.sql = "SELECT i16 FROM t INTERSECT (SELECT i16 FROM u EXCEPT SELECT s FROM t)",
+                .kind = kUnsupported,
+                .at = "s FROM t",
+                .message = "EXCEPT of SMALLINT and VARCHAR values is not supported"},
+           // An earlier item in written order wins even when a later column's type was
+           // checked after the first column's.
+           Case{.sql = "SELECT i16, i16 FROM t INTERSECT (SELECT i16, s FROM u EXCEPT "
+                       "SELECT s, s FROM t)",
+                .kind = kUnsupported,
+                .at = "s FROM u",
+                .message = "INTERSECT of SMALLINT and VARCHAR values is not supported"},
            // An edge into a nested node must widen exactly too: the inner run's DECIMAL with a
            // scale does not widen to the root's DECIMAL(38,0), refused at its first leaf.
            Case{.sql = "SELECT h FROM t UNION ALL (SELECT p FROM dec UNION SELECT p FROM dec)",
@@ -7195,6 +7206,23 @@ TEST(BinderTest, UnionAllFloatFlagIsTheAndOverItsBlocks) {
       "divergence D11)"))
       << refused.status().message();
   EXPECT_EQ(SpanText(sql, refused.status()), "k");
+}
+
+TEST(BinderTest, IntersectFloatAndDecimalRefusesBothOperandOrders) {
+  Catalog catalog;
+  const auto schema = arrow::schema(
+      {arrow::field("f", arrow::float32()), arrow::field("d", arrow::decimal128(9, 2))});
+  ASSERT_TRUE(
+      catalog.Register("t", std::make_shared<FakeTable>(schema, 10, std::vector<int>{0})).ok());
+  for (const auto& [left, right] : {std::pair{"f", "d"}, std::pair{"d", "f"}}) {
+    const std::string sql = std::format("SELECT {} FROM t INTERSECT SELECT {} FROM t", left, right);
+    auto plan = BindSql(sql, catalog);
+    ASSERT_FALSE(plan.ok()) << sql;
+    EXPECT_TRUE(plan.status().IsNotImplemented()) << plan.status();
+    EXPECT_TRUE(plan.status().message().contains("antb1 reads FLOAT as DOUBLE, divergence D11"))
+        << plan.status();
+    EXPECT_EQ(SpanText(sql, plan.status()), right);
+  }
 }
 
 // ORDER BY a select item by name, alias or position: a column already ordered by is no key again,

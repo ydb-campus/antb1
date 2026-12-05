@@ -28,6 +28,9 @@
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/types.h"
 
+#include "../group_key_dictionary.h"
+#include "../part_operators.h"
+#include "../tuple_id_bitmap.h"
 #include "../union_distinct.h"
 #include "exec_test_util.h"
 
@@ -441,6 +444,103 @@ TEST_F(SetOperationTest, InputsOpenInTurnAndTheFirstFailureDecides) {
   EXPECT_TRUE(table.status().IsIOError()) << table.status().ToString();
   EXPECT_EQ(second_ptr->closes(), 1) << "Close closes the input that failed";
   EXPECT_EQ(third_ptr->opens(), 0) << "an input after the failure never opens";
+}
+
+Batch IdBatch(std::shared_ptr<arrow::Array> ids,
+              std::shared_ptr<arrow::BooleanArray> selection = nullptr) {
+  const auto length = ids->length();
+  auto schema = arrow::schema({arrow::field("id", ids->type())});
+  return {.data = arrow::RecordBatch::Make(std::move(schema), length, {std::move(ids)}),
+          .selection = std::move(selection)};
+}
+
+TEST(TupleIdBitmapTest, RespectsSlicedIdsAndSelectionInFirstSeenOrder) {
+  auto* pool = arrow::default_memory_pool();
+  TupleIdBitmap bitmap(pool);
+  TupleIdBitmap other(pool);
+  ASSERT_TRUE(bitmap.Reset(130).ok());
+  ASSERT_TRUE(other.Reset(130).ok());
+  const auto ids = testing::Int32s({-1, 129, std::nullopt, 64, 5, 129, 1, 400})->Slice(1, 7);
+  const auto selection = testing::Bools({true, true, false, true, true, true, std::nullopt, false});
+  arrow::Int32Builder order(pool);
+  ASSERT_TRUE(
+      bitmap
+          .Add(IdBatch(ids, std::static_pointer_cast<arrow::BooleanArray>(selection->Slice(1, 7))),
+               0, &order)
+          .ok());
+  const auto first = order.Finish();
+  ASSERT_TRUE(first.ok()) << first.status();
+  EXPECT_TRUE((*first)->Equals(testing::Int32s({129, 64, 5})));
+  ASSERT_TRUE(other.Add(IdBatch(testing::Int32s({64, 129, 100})), 0).ok());
+  EXPECT_EQ(bitmap.Intersect(other), 2);
+  EXPECT_TRUE(bitmap.Contains(64));
+  EXPECT_TRUE(bitmap.Contains(129));
+  EXPECT_FALSE(bitmap.Contains(5));
+  EXPECT_FALSE(bitmap.Contains(100));
+  ASSERT_TRUE(other.Reset(130).ok());
+  EXPECT_EQ(bitmap.Intersect(other), 0);
+}
+
+TEST(TupleIdBitmapTest, RejectsInvalidTypesAndIdsAndAcceptsAnEmptyDomain) {
+  TupleIdBitmap bitmap(arrow::default_memory_pool());
+  EXPECT_TRUE(bitmap.Reset(-1).IsInvalid());
+  ASSERT_TRUE(bitmap.Reset(0).ok());
+  EXPECT_TRUE(bitmap.Add(IdBatch(testing::Int32s({})), 0).ok());
+  EXPECT_TRUE(bitmap.Add(IdBatch(testing::Int32s({0})), 0).IsInvalid());
+  ASSERT_TRUE(bitmap.Reset(64).ok());
+  EXPECT_TRUE(bitmap.Add(IdBatch(testing::Int64s({0})), 0).IsInvalid());
+  EXPECT_TRUE(bitmap.Add(IdBatch(testing::Int32s({std::nullopt})), 0)
+                  .message()
+                  .contains("NULL encoded tuple ID"));
+  for (const int32_t id : {-1, 64}) {
+    EXPECT_TRUE(
+        bitmap.Add(IdBatch(testing::Int32s({id})), 0).message().contains("outside its dictionary"));
+  }
+}
+
+TEST(TupleIdBitmapTest, PartCollectorKeepsOnlySelectedIdsAndReleasesItsBudget) {
+  const auto batch = IdBatch(testing::Int32s({2, -1, 0, 2, std::nullopt}),
+                             testing::Bools({true, false, true, true, std::nullopt}));
+  const auto schema = batch.data->schema();
+  const PartPipeline pipeline = [batch,
+                                 schema](int64_t) -> arrow::Result<std::unique_ptr<Operator>> {
+    return std::make_unique<testing::ScriptedSource>(schema, std::vector<Batch>{batch});
+  };
+  PartUnionOperator parts(pipeline, 1, schema, std::nullopt);
+  auto dictionary = std::make_shared<GroupKeyDictionary>();
+  dictionary->tuple_values = {testing::Int32s({0, 1, 2})};
+  parts.CollectTupleIds(0, std::move(dictionary));
+  MemoryBudget budget(4096);
+  {
+    const auto out = Drain(parts, {.pool = &budget, .budget = &budget});
+    ASSERT_TRUE(out.ok()) << out.status();
+    EXPECT_TRUE((*out)->column(0)->Equals(arrow::ChunkedArray(testing::Int32s({2, 0}))));
+    EXPECT_GT(budget.bytes_allocated(), 0);
+  }
+  EXPECT_EQ(budget.bytes_allocated(), 0);
+}
+
+TEST_F(SetOperationTest, EmptyBitmapIntersectionStillReportsALaterInputFailure) {
+  const auto schema = arrow::schema({arrow::field("id", arrow::int32())});
+  auto first = std::make_unique<ScriptedSource>(schema, std::vector<Batch>{});
+  auto second = std::make_unique<ScriptedSource>(schema, std::vector<Batch>{});
+  const auto failure = arrow::Status::OutOfMemory("fact scan");
+  second->FailAt(0, failure);
+  std::vector<std::unique_ptr<Operator>> inputs;
+  inputs.push_back(std::move(first));
+  inputs.push_back(std::move(second));
+  auto set = SetOperationOperator::Make(std::move(inputs), {{0}, {0}}, {LogicalType::kInteger},
+                                        {In(0), In(1), Op(SetTermKind::kIntersect)});
+  ASSERT_TRUE(set.ok()) << set.status();
+  auto dictionary = std::make_shared<GroupKeyDictionary>();
+  dictionary->tuple_values = {testing::Int32s({0})};
+  (*set)->IntersectTupleIds(std::move(dictionary));
+  WithEncodedLookup encoded(*std::move(set), std::make_shared<EncodedLookupCache>(),
+                            [](ProfileNode*) -> arrow::Result<std::unique_ptr<Operator>> {
+                              ADD_FAILURE() << "an unrelated allocation must not retry the lookup";
+                              return arrow::Status::Invalid("unexpected fallback");
+                            });
+  EXPECT_EQ(Drain(encoded, ExecContext{}).status(), failure);
 }
 
 // The table and the memberships count against the budget: a small one fails the query.
