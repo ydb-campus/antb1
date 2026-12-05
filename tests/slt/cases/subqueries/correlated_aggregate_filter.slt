@@ -290,3 +290,279 @@ SMALLINT	BIGINT
 12345	0
 32767	1
 NULL	0
+
+# These predicates read an enclosing threshold. One uses its equality
+# representative and the other needs the binding even without a WHERE.
+query III nosort
+SELECT o.id,
+       (SELECT COUNT(*) FILTER (WHERE i.id > o.i16)
+        FROM edge i WHERE i.i16 IS NOT DISTINCT FROM o.i16),
+       (SELECT COUNT(*) FILTER (WHERE i.i32 > o.i32) FROM edge i)
+FROM edge o WHERE o.id IN (1, 4, 5, 11) ORDER BY o.id
+----
+INTEGER	BIGINT	BIGINT
+1	0	0
+4	1	4
+5	0	0
+11	1	7
+
+# Repeat a binding across multiple probes. Preserve both the independent
+# aggregate and the two masks, even when the threshold is NULL.
+query IIIII nosort
+SELECT o.id, c.ct_id,
+       (SELECT SUM(i.i16) FILTER (WHERE i.id > o.i16 AND i.i32 >= o.i32)
+        FROM edge i WHERE i.i32 IS NOT DISTINCT FROM o.i32),
+       (SELECT SUM(i.id) FILTER (WHERE o.i32 > 0) FROM edge i),
+       (SELECT SUM(o.i32) FILTER (WHERE i.id < 2) FROM edge i)
+FROM edge o CROSS JOIN cities c WHERE o.id IN (1, 4, 5) AND c.ct_id <= 2
+ORDER BY o.id, c.ct_id
+----
+INTEGER	SMALLINT	HUGEINT	HUGEINT	HUGEINT
+1	1	NULL	66	4294967294
+1	2	NULL	66	4294967294
+4	1	1	66	2
+4	2	1	66	2
+5	1	NULL	NULL	NULL
+5	2	NULL	NULL	NULL
+
+# The enclosing threshold is the grouped column. A rolled-up NULL excludes
+# every input row from the filtered count.
+query III nosort
+SELECT GROUPING(o.i16), o.i16,
+       (SELECT COUNT(*) FILTER (WHERE i.id > o.i16) FROM edge i)
+FROM edge o WHERE o.id IN (1, 4, 5)
+GROUP BY ROLLUP(o.i16)
+ORDER BY GROUPING(o.i16), o.i16 NULLS LAST
+----
+BIGINT	SMALLINT	BIGINT
+0	1	10
+0	32767	0
+0	NULL	0
+1	NULL	0
+
+# An enclosing column can be a key of the inner GROUP BY. It then
+# belongs to each binding's local aggregation when read by FILTER.
+query II nosort
+SELECT o.id,
+       (SELECT COUNT(*) FILTER (WHERE o.i16 > 0) FROM edge i GROUP BY o.i16)
+FROM edge o WHERE o.id IN (1, 4, 5) ORDER BY o.id
+----
+INTEGER	BIGINT
+1	12
+4	12
+5	0
+
+# GROUP BY and LIMIT can also keep one local group per binding, with the
+# mixed-width FILTER compared before grouping.
+query II nosort
+SELECT o.id,
+       (SELECT COUNT(*) FILTER (WHERE i.id > o.i16)
+        FROM edge i GROUP BY i.i16 ORDER BY i.i16 NULLS LAST LIMIT 1)
+FROM edge o WHERE o.id IN (1, 4, 5) ORDER BY o.id
+----
+INTEGER	BIGINT
+1	0
+4	0
+5	0
+
+# Empty input yields the aggregate's empty value for every binding.
+query III nosort
+SELECT o.id,
+       (SELECT COUNT(*) FILTER (WHERE i.i32 > o.i32) FROM edge i WHERE i.id < 0),
+       (SELECT SUM(i.i16) FILTER (WHERE i.i32 > o.i32) FROM edge i WHERE i.id < 0)
+FROM edge o WHERE o.id IN (1, 4, 5) ORDER BY o.id
+----
+INTEGER	BIGINT	HUGEINT
+1	0	NULL
+4	0	NULL
+5	0	NULL
+
+# FILTER also participates in ownership of the aggregate. A local reference
+# keeps the HAVING aggregate local, while the two all-outer calls are forwarded.
+query II nosort
+SELECT o.id,
+       (SELECT COUNT(*) FROM edge i HAVING COUNT(*) FILTER (WHERE i.id > o.id) > 2)
+FROM edge o WHERE o.id IN (1, 9, 10) ORDER BY o.id
+----
+INTEGER	BIGINT
+1	12
+9	NULL
+10	NULL
+
+query II nosort
+SELECT (SELECT COUNT(*) FILTER (WHERE o.i32 > 0) FROM edge i LIMIT 1),
+       (SELECT SUM(o.i32) FILTER (WHERE o.i16 > 0) FROM edge i LIMIT 1)
+FROM edge o
+----
+BIGINT	HUGEINT
+5	2147583641
+
+# The HAVING predicate reads the outer filtered count. A disabled outer
+# binding makes the scalar NULL even though the independent input has rows.
+query II nosort
+SELECT (SELECT COUNT(*) FROM edge i HAVING COUNT(*) FILTER (WHERE o.i16 > 0) > 0),
+       (SELECT COUNT(*) FROM edge i HAVING COUNT(*) FILTER (WHERE o.i16 > 0) < 0)
+FROM edge o
+----
+BIGINT	BIGINT
+12	NULL
+
+# The first order key comes from the outer aggregate, so the inner column
+# breaks ties. The second query retains a forwarded aggregate for its
+# scalar ORDER BY on a global aggregate.
+query I nosort
+SELECT (SELECT i.id FROM edge i
+        ORDER BY COUNT(*) FILTER (WHERE o.i16 > 0), i.id DESC LIMIT 1)
+FROM edge o
+----
+INTEGER
+11
+
+query I nosort
+SELECT COUNT(*) FROM edge o
+ORDER BY (SELECT COUNT(*) FILTER (WHERE o.i16 > 0) FROM edge i LIMIT 1)
+----
+BIGINT
+12
+
+statement error WHERE clause cannot contain aggregates
+SELECT o.id FROM edge o
+WHERE (SELECT COUNT(*) FILTER (WHERE o.i32 > 0) FROM edge i LIMIT 1) > 0
+
+statement error aggregate function calls cannot be nested
+SELECT SUM(o.id + (SELECT COUNT(*) FILTER (WHERE o.i16 > 0) FROM edge i LIMIT 1))
+FROM edge o
+
+# A missing outer grouping key remains a bind error.
+statement error must appear in the GROUP BY clause
+SELECT o.i16, (SELECT COUNT(*) FILTER (WHERE i.id > o.id) FROM edge i)
+FROM edge o GROUP BY o.i16
+
+# Outer-only masks preserve distinct counts, floating SUM, and the empty
+# value. A correlated WHERE still controls which inner rows reach the mask.
+query IIIRI nosort
+SELECT o.id,
+       (SELECT COUNT(DISTINCT i.i32) FILTER (WHERE o.i32 > 0)
+        FROM edge i WHERE i.id IN (0, 4, 5)),
+       (SELECT COUNT(i.i32) FILTER (WHERE o.i32 > 0) FROM edge i WHERE i.id < 0),
+       (SELECT SUM(i.d) FILTER (WHERE o.i32 > 0) FROM edge i WHERE i.id = 4),
+       (SELECT COUNT(i.i32) FILTER (WHERE o.i16 > 0) FROM edge i WHERE i.id = o.id)
+FROM edge o WHERE o.id IN (0, 1, 5) ORDER BY o.id
+----
+INTEGER	BIGINT	BIGINT	DOUBLE	BIGINT
+0	0	0	NULL	0
+1	2	0	0.1	1
+5	0	0	NULL	0
+
+# A guarded argument and repeated subquery values in the predicate keep their
+# own safety checks and can still use the same local scalar and mark slots.
+query IIII nosort
+SELECT o.id,
+       (SELECT SUM(CASE WHEN (SELECT MAX(j.id) FROM edge j WHERE j.i16 = i.i16) > 0 THEN i.id END)
+               FILTER (WHERE i.id >= o.id) FROM edge i WHERE i.id = o.id),
+       (SELECT COUNT(*) FILTER (WHERE i.id >= o.id
+           AND i.i16 <= (SELECT MAX(j.i16) FROM edge j)
+           AND i.i16 >= (SELECT MAX(j.i16) FROM edge j)) FROM edge i WHERE i.id = o.id),
+       (SELECT COUNT(*) FILTER (WHERE i.id >= o.id
+           AND i.i16 IN (SELECT j.i16 FROM edge j)
+           AND i.i16 IN (SELECT j.i16 FROM edge j)) FROM edge i WHERE i.id = o.id)
+FROM edge o WHERE o.id IN (1, 4, 5) ORDER BY o.id
+----
+INTEGER	HUGEINT	BIGINT	BIGINT
+1	1	1	1
+4	4	0	1
+5	NULL	0	0
+
+# Null-safe comparisons between different integer widths are valid filters.
+query III nosort
+SELECT o.id,
+       (SELECT COUNT(*) FILTER (WHERE i.i16 IS DISTINCT FROM o.i32 AND i.id >= 0)
+        FROM edge i WHERE i.id < 3),
+       (SELECT COUNT(*) FILTER (WHERE i.i16 IS NOT DISTINCT FROM o.i32)
+        FROM edge i WHERE i.id < 3)
+FROM edge o WHERE o.id IN (0, 1, 5) ORDER BY o.id
+----
+INTEGER	BIGINT	BIGINT
+0	3	0
+1	3	0
+5	3	0
+
+# Filtering one argument does not restrict another aggregate in its group.
+query II nosort
+SELECT o.id,
+       (SELECT COUNT(*) + COUNT(*) FILTER (WHERE o.i16 > 0) FROM edge i GROUP BY o.i16)
+FROM edge o WHERE o.id IN (1, 4, 5) ORDER BY o.id
+----
+INTEGER	BIGINT
+1	24
+4	24
+5	12
+
+# Binding domains also preserve string comparison and CASE evaluation below
+# a grouped, ordered slice.
+query III nosort
+SELECT o.id,
+       (SELECT COUNT(*) FILTER (WHERE i.u IS NOT DISTINCT FROM o.u) FROM edge i WHERE i.id < 3),
+       (SELECT SUM(CASE WHEN i.id % 2 < o.i16 AND i.i16 > 0 THEN i.id ELSE 2 END)
+        FROM edge i GROUP BY i.i16 ORDER BY i.i16 DESC NULLS LAST LIMIT 1)
+FROM edge o WHERE o.id IN (1, 4, 5) ORDER BY o.id
+----
+INTEGER	BIGINT	HUGEINT
+1	1	1
+4	0	2
+5	0	2
+
+# A wide SUM may fail on an overflow. Leave the mask on its argument so a
+# disabled binding never sums values.
+query II nosort
+SELECT o.id,
+       (SELECT SUM(CASE WHEN o.id > 0 THEN d.v END)
+        FROM (SELECT CAST(i.id AS HUGEINT) AS v FROM edge i) d)
+FROM edge o WHERE o.id IN (0, 1) ORDER BY o.id
+----
+INTEGER	HUGEINT
+0	NULL
+1	66
+
+# Removing this mask would sum two values whose total exceeds HUGEINT.
+query II nosort
+SELECT o.id,
+       (SELECT SUM(CASE WHEN o.id > 0 THEN d.v END)
+        FROM (SELECT CAST(99999999999999999999999999999999999999 AS HUGEINT) AS v
+              FROM edge i WHERE i.id < 2) d)
+FROM edge o WHERE o.id = 0 ORDER BY o.id
+----
+INTEGER	HUGEINT
+0	NULL
+
+# For an outer MIN or MAX argument, an independent filter needs only one
+# matching row. An empty set and a NULL outer argument both yield NULL.
+query III nosort
+SELECT o.id,
+       (SELECT MIN(o.i16) FILTER (WHERE i.id > 0) FROM edge i),
+       (SELECT MAX(o.i16) FILTER (WHERE i.id < 0) FROM edge i)
+FROM edge o WHERE o.id IN (0, 1, 5) ORDER BY o.id
+----
+INTEGER	SMALLINT	SMALLINT
+0	-32768	NULL
+1	32767	NULL
+5	NULL	NULL
+
+# Ordinary CASE arguments may have more than one branch, an ELSE, or a
+# checked value. Keep their evaluation when a single binding-only mask is unavailable.
+query IIIIII nosort
+SELECT o.id,
+       (SELECT SUM(CASE WHEN o.id > 0 THEN CAST(i.id AS BIGINT) END)
+        FROM edge i WHERE i.id < 3),
+       (SELECT SUM(CASE WHEN o.id > 1 THEN i.id WHEN o.id = 1 THEN i.id END)
+        FROM edge i WHERE i.id < 3),
+       (SELECT SUM(CASE WHEN o.id > 0 THEN i.id ELSE i.i16 END)
+        FROM edge i WHERE i.id < 3),
+       (SELECT SUM(CASE WHEN o.id > 0 THEN CAST(i.id AS HUGEINT) END)
+        FROM edge i WHERE i.id < 3),
+       (SELECT SUM(CASE WHEN CAST(o.i32 AS SMALLINT) > 0 THEN i.id END)
+        FROM edge i WHERE i.id < 3)
+FROM edge o WHERE o.id = 4 ORDER BY o.id
+----
+INTEGER	HUGEINT	HUGEINT	HUGEINT	HUGEINT	HUGEINT
+4	3	3	3	3	3

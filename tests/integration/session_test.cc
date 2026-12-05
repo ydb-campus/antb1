@@ -454,6 +454,92 @@ TEST(Session, KeyedMembershipMarkRejectsUnprovedProbeKeysAndInputs) {
   }
 }
 
+TEST(Session, CorrelatedAggregateFilterRefusesUnsafeDirectEvaluation) {
+  auto session = NewSession();
+  ASSERT_NE(session, nullptr);
+  ASSERT_TRUE(session->RegisterParquet("edge", {Fixture("edge.parquet")}).ok());
+  for (const char* query : {
+           "SELECT (SELECT COUNT(*) FILTER (WHERE CAST(i.i32 AS SMALLINT) > o.i16) "
+           "FROM edge i WHERE i.id = o.id) FROM edge o WHERE o.id = 4",
+           "SELECT (SELECT SUM(CAST(i.i32 AS SMALLINT)) FILTER (WHERE i.id >= o.id) "
+           "FROM edge i WHERE i.id = o.id) FROM edge o WHERE o.id = 4",
+           "SELECT (SELECT COUNT(i.v) FILTER (WHERE i.id >= o.id) "
+           "FROM (SELECT id, CAST(i32 AS SMALLINT) AS v FROM edge) i "
+           "WHERE i.id = o.id) FROM edge o WHERE o.id = 4",
+           "SELECT (SELECT COUNT(CASE WHEN "
+           "(SELECT j.id FROM edge j WHERE j.i16 IS NOT DISTINCT FROM i.i16) > 0 "
+           "THEN i.id END) FILTER (WHERE i.id >= o.id) FROM edge i WHERE i.id = o.id) "
+           "FROM edge o WHERE o.id = 1",
+           "SELECT (SELECT COUNT(*) FILTER (WHERE i.id >= o.id AND "
+           "(SELECT j.i16 FROM edge j) > 0) FROM edge i WHERE i.id = o.id) FROM edge o",
+           "SELECT (SELECT COUNT(*) FILTER (WHERE i.id >= o.id AND "
+           "CAST(i.i32 AS SMALLINT) IN (SELECT j.i16 FROM edge j)) "
+           "FROM edge i WHERE i.id = o.id) FROM edge o WHERE o.id = 4",
+           "SELECT (SELECT COUNT(CASE WHEN CAST(i.i32 AS SMALLINT) IN "
+           "(SELECT j.i16 FROM edge j) THEN i.id END) FILTER (WHERE i.id >= o.id) "
+           "FROM edge i WHERE i.id = o.id) FROM edge o WHERE o.id = 4",
+           "SELECT (SELECT SUM(CAST(i.id AS HUGEINT)) FILTER (WHERE i.id >= o.id) "
+           "FROM edge i WHERE i.id = o.id) FROM edge o WHERE o.id = 4",
+           "SELECT (SELECT COUNT(i.id) FILTER (WHERE o.id >= 0 OR "
+           "CAST(o.i32 AS SMALLINT) > 0) FROM edge i) FROM edge o WHERE o.id = 4",
+           "SELECT (SELECT COUNT(*) FILTER (WHERE i.id >= o.id AND "
+           "(SELECT j.id FROM edge j WHERE j.i16 IS NOT DISTINCT FROM i.i16 LIMIT 2) > 0) "
+           "FROM edge i WHERE i.id = o.id) FROM edge o WHERE o.id = 4",
+       }) {
+    const auto result = session->Execute(query);
+    ASSERT_FALSE(result.ok()) << query;
+    const auto detail = plan::GetSqlError(result.status());
+    ASSERT_NE(detail, nullptr) << result.status();
+    EXPECT_EQ(detail->kind(), plan::SqlErrorDetail::Kind::kUnsupported) << result.status();
+    EXPECT_TRUE(result.status().message().contains("potentially failing FILTER evaluation"))
+        << result.status();
+  }
+}
+
+TEST(Session, BindingOnlyAggregateFilterFitsWithoutAProduct) {
+  auto session = engine::Session::Make({.threads = 1, .memory_limit = int64_t{4} * 1024 * 1024});
+  ASSERT_TRUE(session.ok()) << session.status();
+  ASSERT_TRUE((*session)->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  for (const std::string_view argument : {"i.fl_row", "CAST(i.fl_row AS BIGINT)"}) {
+    const auto count =
+        Count(**session, std::format("SELECT COUNT(*) FROM fleet o WHERE "
+                                     "(SELECT SUM({}) FILTER (WHERE NOT (o.fl_row < 1)) "
+                                     "FROM fleet i) IS NOT NULL",
+                                     argument));
+    ASSERT_TRUE(count.ok()) << argument << ": " << count.status();
+    EXPECT_EQ(*count, 7487);
+  }
+  const auto extremes = Count(**session,
+                              "SELECT COUNT(*) FROM fleet o WHERE o.fl_row = "
+                              "(SELECT MIN(o.fl_row) FILTER (WHERE i.fl_row > 0) FROM fleet i)");
+  ASSERT_TRUE(extremes.ok()) << extremes.status();
+  EXPECT_EQ(*extremes, 7488);
+}
+
+TEST(Session, CorrelatedAggregateFilterRefusesObservingTheSignOfBindingZero) {
+  auto session = NewSession();
+  ASSERT_NE(session, nullptr);
+  ASSERT_TRUE(session->RegisterParquet("edge", {Fixture("edge.parquet")}).ok());
+  ASSERT_TRUE(session->RegisterParquet("floats", {Fixture("floats.parquet")}).ok());
+  for (const std::string_view predicate : {"1 / o.v > 0", "NOT (1 / o.v > 0)"}) {
+    const auto result = session->Execute(std::format(
+        "SELECT o.id, (SELECT COUNT(i.id) FILTER (WHERE {}) FROM edge i) "
+        "FROM (SELECT id, CAST(f AS DOUBLE) AS v FROM floats) o WHERE o.v = 0 ORDER BY o.id",
+        predicate));
+    ASSERT_FALSE(result.ok()) << predicate;
+    const auto detail = plan::GetSqlError(result.status());
+    ASSERT_NE(detail, nullptr) << result.status();
+    EXPECT_EQ(detail->kind(), plan::SqlErrorDetail::Kind::kUnsupported);
+  }
+  const auto projection = session->Execute(
+      "SELECT o.id, (SELECT o.v FROM edge i HAVING COUNT(*) > 0) "
+      "FROM (SELECT id, CAST(f AS DOUBLE) AS v FROM floats) o WHERE o.v = 0 ORDER BY o.id");
+  ASSERT_FALSE(projection.ok());
+  const auto detail = plan::GetSqlError(projection.status());
+  ASSERT_NE(detail, nullptr);
+  EXPECT_EQ(detail->kind(), plan::SqlErrorDetail::Kind::kUnsupported);
+}
+
 TEST(Session, KeyedMembershipMarkRejectsUnsupportedPlacement) {
   auto session = NewSession();
   ASSERT_NE(session, nullptr);

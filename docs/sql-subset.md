@@ -298,11 +298,17 @@ ROWS-prefix window aggregates support FILTER, including a window filter over alr
 Ordinary aggregate filters can read scalar subqueries, EXISTS and membership marks, including
 correlated forms that the decorrelator supports. These subqueries bind to the aggregate's input
 rows and evaluate before the mask. The decorrelator can also resolve enclosing bindings read by the
-subquery. When the aggregate reads from an enclosing binding, its correlated filter subqueries and
-the predicates that consume them must be safe before the binding restricts the input. Direct enclosing
-column references in the filter predicate itself remain SQ17 work. Window filters can read
-uncorrelated scalar subqueries, EXISTS and membership marks. Supporting correlated window filters
-belongs to SQ17/W11g. A select-list alias cannot stand in for an input column in FILTER.
+subquery. Ordinary aggregate filters can also read columns directly from the immediately enclosing
+block. References in the argument and filter determine which block owns the aggregate. A local
+reference keeps it in its own block, and references only to enclosing blocks can make it an aggregate
+of the closest block it reads. An enclosing reference used as a local grouping key follows the same
+rule as in an unfiltered aggregate. If the plan can evaluate a filter, its aggregate argument,
+or a nested subquery before the enclosing binding restricts the input, the binder requires a
+safety proof for that early evaluation. The planner can refuse predicates that distinguish the
+sign of zero in an enclosing floating-point binding.
+Window filters can read uncorrelated scalar subqueries, EXISTS and membership marks. Supporting
+correlated window filters belongs to SQ17/W11g. A select-list alias cannot stand in for an input
+column in FILTER.
 Window DISTINCT combinations, additional frame forms and exclusions depend on their corresponding
 window items.
 
