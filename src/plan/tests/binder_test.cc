@@ -12284,9 +12284,10 @@ TEST(BinderTest, OrderedScalarSliceRefusesBooleanOrderKeys) {
 TEST(WindowBinding, AggregateFiltersKeepTheirScopeBoundaries) {
   const auto catalog = MakeCatalog();
   for (const auto& [sql, message] :
-       {std::pair{"SELECT COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM u WHERE u.i16 = t.i16)) "
-                  "OVER () FROM t",
-                  "W11g"},
+       {std::pair{
+            "SELECT COUNT(*) FILTER "
+            "(WHERE EXISTS (SELECT RANK() OVER () FROM u WHERE u.i16 = t.i16)) OVER () FROM t",
+            "W11g"},
         std::pair{"SELECT COUNT(*) FILTER (WHERE i16) OVER () FROM t", "W11b"},
         std::pair{"SELECT i16 AS z, COUNT(*) FILTER (WHERE z > 0) FROM t GROUP BY z",
                   "SELECT aliases"},
@@ -12641,6 +12642,31 @@ TEST(WindowBinding, WindowInputsBindBetweenAggregationAndWindow) {
   check_stages(*optimized);
 }
 
+TEST(WindowBinding, CorrelatedInputsKeepTheWindowAboveTheJoinBack) {
+  const auto plan = BindSql(
+      "SELECT SUM(t.i32 + (SELECT MAX(u.i16) FROM u WHERE u.i16 = t.i16)) "
+      "FILTER (WHERE EXISTS (SELECT 1 FROM ok WHERE ok.i16 = t.i16)) OVER () FROM t",
+      MakeCatalog());
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  EXPECT_EQ(DependentJoins(*plan), 2U) << Explain(*plan);
+  const auto optimized = Optimize(*plan);
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+  const auto windows = FindWindows(optimized->root);
+  ASSERT_EQ(windows.size(), 1U) << Explain(*optimized);
+  std::vector<JoinKind> joins;
+  for (auto node = windows.front()->input; node != nullptr;) {
+    if (const auto* join = std::get_if<JoinNode>(node.get()); join != nullptr) {
+      joins.push_back(join->kind);
+    }
+    const auto inputs = InputsOf(*node);
+    node = inputs.empty() ? nullptr : inputs.front();
+  }
+  EXPECT_TRUE(std::ranges::contains(joins, JoinKind::kLeft)) << Explain(*optimized);
+  EXPECT_TRUE(std::ranges::contains(joins, JoinKind::kMark)) << Explain(*optimized);
+  EXPECT_EQ(DependentJoins(*optimized), 0U) << Explain(*optimized);
+  EXPECT_EQ(PositionMismatch(*optimized), std::nullopt) << Explain(*optimized);
+}
+
 TEST(WindowBinding, RankingSkipsIndependentScalarOrderKeys) {
   for (const auto* function : {"ROW_NUMBER", "RANK"}) {
     const auto plan = BindSql(
@@ -12727,20 +12753,6 @@ TEST(WindowBinding, InvalidCoreAndDeferredOwners) {
            {"SELECT COUNT(EXISTS (SELECT 1 FROM u)) OVER () FROM t", "W11b"},
            {"SELECT COUNT(i16 IN (SELECT i16 FROM u)) OVER () FROM t", "W11b"},
            {"SELECT RANK() OVER (ORDER BY md5(s)) FROM t", "W11e"},
-           {"SELECT SUM(i16 + (SELECT MAX(u.i16) FROM u WHERE u.i16 = t.i16)) OVER () FROM t",
-            "W11g"},
-           {"SELECT RANK() OVER (ORDER BY (SELECT MAX(u.i16) FROM u WHERE u.i16 = t.i16)) FROM t",
-            "W11g"},
-           {"SELECT t.i16, COUNT(*) FILTER "
-            "(WHERE EXISTS (SELECT 1 FROM u WHERE u.i16 = t.i16)) OVER () FROM t GROUP BY t.i16",
-            "W11g"},
-           {"SELECT t.i16, COUNT(*) FILTER "
-            "(WHERE t.i16 IN (SELECT u.i16 FROM u WHERE u.i16 = t.i16)) OVER () "
-            "FROM t GROUP BY t.i16",
-            "W11g"},
-           {"SELECT COUNT(*) FILTER "
-            "(WHERE EXISTS (SELECT 1 FROM u WHERE u.i16 = MAX(t.i16))) OVER () FROM t",
-            "W11g"},
            {"SELECT RANK() OVER () + (SELECT MAX(u.i16) FROM u WHERE u.i16 = t.i16) FROM t",
             "W11g"},
            {"SELECT i16 FROM t WHERE EXISTS (SELECT SUM(u.i16) OVER () FROM u WHERE u.i16 = t.i16)",

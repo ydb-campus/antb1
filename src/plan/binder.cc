@@ -50,6 +50,7 @@
 #include "compute_safety.h"
 #include "join_order.h"
 #include "key_type.h"
+#include "logical_plan_internal.h"
 #include "or_factoring.h"
 #include "relation_count.h"
 #include "scope.h"
@@ -5138,6 +5139,33 @@ class Binder {
   std::vector<ColumnId> window_ids_;
   std::vector<SlotEntry> window_input_slot_;
   std::vector<SlotEntry> window_slot_;
+  [[nodiscard]] static bool HasFloatingCorrelation(const LogicalNode& node) {
+    if (const auto* join = std::get_if<DependentJoinNode>(&node);
+        join != nullptr &&
+        std::ranges::any_of(DescribeFreeVariables(*join->right), [](const BoundColumn& column) {
+          return column.type == LogicalType::kDouble;
+        })) {
+      return true;
+    }
+    return std::ranges::any_of(
+        InputsOf(node), [](const LogicalNodePtr& input) { return HasFloatingCorrelation(*input); });
+  }
+  [[nodiscard]] std::optional<LogicalType> WindowBindingType(ColumnId id) const {
+    if (const auto input = scope_.Find(id)) {
+      return scope_.bindings()[input->binding].columns()[input->column].type;
+    }
+    if (const auto key = std::ranges::find(key_ids_, id); key != key_ids_.end()) {
+      return keys_[Narrow<std::size_t>(key - key_ids_.begin())].type;
+    }
+    if (const auto call = std::ranges::find(select_.aggregates, id, &AggregateCall::id);
+        call != select_.aggregates.end()) {
+      return call->type;
+    }
+    if (const auto computed = std::ranges::find(having_ids_, id); computed != having_ids_.end()) {
+      return having_exprs_[Narrow<std::size_t>(computed - having_ids_.begin())]->type;
+    }
+    return std::nullopt;
+  }
   bool PreWindow() const { return window_input_ && !aggregate_argument_ && !lookup_only_; }
   bool PostWindow() const {
     return has_windows_ && !aggregate_argument_ && !window_input_ && !lookup_only_ &&
@@ -7765,9 +7793,22 @@ arrow::Result<Binder::SubqueryBlock> Binder::BindSubqueryBlock(const SubqueryCon
         return forwarded_aggregate_ids_.contains(id) ||
                std::ranges::contains(forwarded_aggregates, id);
       });
-  if (correlated && (PostWindow() || window_operand || sql::WindowSpan(*form.subquery->query))) {
+  if (correlated && (PostWindow() || sql::WindowSpan(*form.subquery->query))) {
     return UnsupportedError("W11g/SQ17: correlated window compositions are not supported",
                             form.subquery->op_span);
+  }
+  // DuckDB can group signed zeros into one binding, including in a nested
+  // subquery. A raw probe row can distinguish their signs.
+  const auto invalid_window_binding = [&](ColumnId id) {
+    const auto type = WindowBindingType(id);
+    return !type || *type == LogicalType::kDouble;
+  };
+  if (correlated && window_operand &&
+      (std::ranges::any_of(free, invalid_window_binding) ||
+       HasFloatingCorrelation(*bound.plan.root))) {
+    return UnsupportedError(
+        "W11g/SQ17: a window subquery requires non-floating bindings within the supported scopes",
+        form.subquery->op_span);
   }
   const sql::SelectStatement& query = *form.subquery->query;
   if (form.exists()) {
@@ -8513,9 +8554,9 @@ Typed Binder::PlantValue(const sql::SubqueryExpr& s, SubqueryBlock block, bool g
   // A correlated block is a dependent join (ADR 0041's SQ5), which the unnesting replaces by its
   // join back, still defining this column; an uncorrelated one a one-row join (SQ1). A correlated
   // EXISTS is a dependent mark join instead (SQ8a): its value is the two-valued mark, a BOOLEAN of
-  // its own, TRUE where the block has a row for the outer row. A correlated one the select list
-  // binds waits in the slot's tail, as an IN's mark does (SQ5b): its join back computes per outer
-  // row, so only over the rows WHERE keeps, until a later clause reads it.
+  // its own, TRUE where the block has a row for the outer row. At the query-block stage, a
+  // correlated value bound by the select list waits in the slot's tail (SQ5b), so its join back
+  // sees only the rows WHERE keeps. The pre-window slot already follows WHERE and HAVING.
   const bool dependent = block.correlated;
   const bool mark = dependent && s.kind == sql::SubqueryExpr::Kind::kExists;
   const ColumnId mark_id = mark ? ids_.Next() : kNoColumnId;
@@ -8523,7 +8564,7 @@ Typed Binder::PlantValue(const sql::SubqueryExpr& s, SubqueryBlock block, bool g
                                   /*stored_as_float=*/false)
                      : ColumnLeaf(block.column.id, block.type, block.column.name,
                                   block.column.stored_as_float);
-  const bool deferred = dependent && deferring_;
+  const bool deferred = dependent && deferring_ && SubqueryStage() == ValueStage::kQueryBlock;
   const LogicalNode* const right = block.right.get();  // before it moves into the join
   SubqueryJoin join{.kind = mark ? JoinKind::kMark : block.scalar_kind,
                     .dependent = dependent,

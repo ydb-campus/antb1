@@ -645,7 +645,7 @@ TEST(Session, WindowSubqueryDiagnosticsUseTheOperandOwner) {
         std::pair{"SELECT RANK() OVER (ORDER BY o.id IN (SELECT id FROM edge)) FROM edge o",
                   "W11b"},
         std::pair{"SELECT o.i16, COUNT(*) FILTER "
-                  "(WHERE EXISTS (SELECT 1 FROM edge i WHERE i.i16 = o.i16)) OVER () "
+                  "(WHERE EXISTS (SELECT RANK() OVER () FROM edge i WHERE i.i16 = o.i16)) OVER () "
                   "FROM edge o GROUP BY o.i16",
                   "W11g"}}) {
     const auto result = session->Execute(query);
@@ -654,6 +654,29 @@ TEST(Session, WindowSubqueryDiagnosticsUseTheOperandOwner) {
     ASSERT_NE(detail, nullptr) << result.status();
     EXPECT_EQ(detail->kind(), plan::SqlErrorDetail::Kind::kUnsupported) << result.status();
     EXPECT_TRUE(result.status().message().contains(owner)) << result.status();
+  }
+}
+
+TEST(Session, CorrelatedWindowInputsRefuseFloatingBindings) {
+  auto session = NewSession();
+  ASSERT_NE(session, nullptr);
+  ASSERT_TRUE(session->RegisterParquet("edge", {Fixture("edge.parquet")}).ok());
+  ASSERT_TRUE(session->RegisterParquet("floats", {Fixture("floats.parquet")}).ok());
+  for (const char* query : {
+           "SELECT o.id, COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM edge WHERE 1 / o.v > 0)) "
+           "OVER () FROM (SELECT id, CAST(f AS DOUBLE) AS v FROM floats) o "
+           "WHERE o.v = 0 ORDER BY o.id",
+           "SELECT o.id, SUM(o.id + (SELECT COUNT(*) FILTER "
+           "(WHERE EXISTS (SELECT 1 FROM edge WHERE 1 / i.v > 0)) "
+           "FROM (SELECT id, CAST(f AS DOUBLE) AS v FROM floats WHERE f = 0) i WHERE i.id > o.id)) "
+           "OVER () FROM edge o WHERE o.id < 2 ORDER BY o.id",
+       }) {
+    const auto result = session->Execute(query);
+    ASSERT_FALSE(result.ok()) << query;
+    const auto detail = plan::GetSqlError(result.status());
+    ASSERT_NE(detail, nullptr) << result.status();
+    EXPECT_EQ(detail->kind(), plan::SqlErrorDetail::Kind::kUnsupported) << result.status();
+    EXPECT_TRUE(result.status().message().contains("non-floating bindings")) << result.status();
   }
 }
 
