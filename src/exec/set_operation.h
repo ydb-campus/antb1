@@ -19,6 +19,7 @@
 namespace antb1::exec {
 
 class DistinctSet;
+struct GroupKeyDictionary;
 
 // A left-associated EXCEPT chain can exclude every key found in any later input.
 bool IsLeftDistinctDifference(const std::vector<plan::SetTerm>& formula);
@@ -51,6 +52,9 @@ class SetOperationOperator final : public Operator {
   static arrow::Result<std::unique_ptr<SetOperationOperator>> Make(
       std::vector<std::unique_ptr<Operator>> inputs, std::vector<std::vector<int>> columns,
       const std::vector<plan::LogicalType>& types, std::vector<plan::SetTerm> formula);
+  void IntersectTupleIds(std::shared_ptr<const GroupKeyDictionary> dictionary) {
+    tuple_dictionary_ = std::move(dictionary);
+  }
 
   [[nodiscard]] const std::shared_ptr<arrow::Schema>& output_schema() const override {
     return schema_;
@@ -71,6 +75,7 @@ class SetOperationOperator final : public Operator {
 
   // Reads every input into the table and the memberships, then computes each group's copies.
   arrow::Status Build();
+  arrow::Status BuildTupleIdIntersection();
   // The rows of input k's batch: its columns at the operator's positions, its selection applied.
   arrow::Result<std::shared_ptr<arrow::RecordBatch>> Rows(std::size_t k, const Batch& batch) const;
   // Grows every membership to the table's groups and charges the budget for them.
@@ -90,6 +95,8 @@ class SetOperationOperator final : public Operator {
   std::shared_ptr<arrow::Schema> schema_;
 
   std::unique_ptr<DistinctSet> distinct_;
+  std::shared_ptr<const GroupKeyDictionary> tuple_dictionary_;
+  std::shared_ptr<arrow::RecordBatch> tuple_result_;
   ExecContext ctx_;  // a copy: the inputs are opened after Open has returned
   bool opened_ = false;
   bool built_ = false;

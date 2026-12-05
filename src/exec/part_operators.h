@@ -34,6 +34,8 @@
 
 namespace antb1::exec {
 
+struct GroupKeyDictionary;
+
 // Builds the pipeline of one part. Called concurrently from several threads.
 using PartPipeline = std::function<arrow::Result<std::unique_ptr<Operator>>(int64_t part)>;
 
@@ -99,6 +101,10 @@ class PartUnionOperator final : public PartSink {
   PartUnionOperator(PartPipeline pipeline, int64_t num_parts, std::shared_ptr<arrow::Schema> schema,
                     std::optional<int64_t> row_cap, std::vector<int> distinct_columns = {});
   ~PartUnionOperator() override;
+  void CollectTupleIds(int column, std::shared_ptr<const GroupKeyDictionary> dictionary) {
+    tuple_column_ = column;
+    tuple_dictionary_ = std::move(dictionary);
+  }
 
   [[nodiscard]] const std::shared_ptr<arrow::Schema>& output_schema() const override {
     return schema_;
@@ -118,6 +124,8 @@ class PartUnionOperator final : public PartSink {
   std::shared_ptr<arrow::Schema> schema_;
   std::optional<int64_t> row_cap_;
   std::vector<int> distinct_columns_;
+  int tuple_column_ = -1;
+  std::shared_ptr<const GroupKeyDictionary> tuple_dictionary_;
   std::optional<PartBatches> current_;
   std::size_t next_ = 0;  // the next batch of current_
   bool ended_ = false;    // every part's batches were handed on

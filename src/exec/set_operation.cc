@@ -21,6 +21,8 @@
 #include "antb1/exec/profile.h"
 #include "antb1/plan/types.h"
 
+#include "group_key_dictionary.h"
+#include "tuple_id_bitmap.h"
 #include "union_distinct.h"
 
 namespace antb1::exec {
@@ -179,6 +181,10 @@ arrow::Status SetOperationOperator::Open(ExecContext& ctx) {
   ARROW_RETURN_NOT_OK(Close());
   ctx_ = ctx;
   memory_.Reset(ctx.budget);
+  if (tuple_dictionary_ != nullptr) {
+    opened_ = true;
+    return arrow::Status::OK();
+  }
   const bool pure_union = std::ranges::all_of(formula_, [](const auto& term) {
     return term.kind == SetTermKind::kInput || term.kind == SetTermKind::kUnion;
   });
@@ -275,6 +281,9 @@ arrow::Status SetOperationOperator::Grow() {
 }
 
 arrow::Status SetOperationOperator::Build() {
+  if (tuple_dictionary_ != nullptr) {
+    return BuildTupleIdIntersection();
+  }
   int64_t starter_rows = 0;
   int64_t lookup_rows = 0;
   int64_t lookup_hits = 0;
@@ -373,6 +382,57 @@ arrow::Status SetOperationOperator::Build() {
   return arrow::Status::OK();
 }
 
+arrow::Status SetOperationOperator::BuildTupleIdIntersection() {
+  TupleIdBitmap intersection(ctx_.pool);
+  TupleIdBitmap seen(ctx_.pool);
+  arrow::Int32Builder order(ctx_.pool);
+  int64_t domain = 0;
+  for (std::size_t k = 0; k < inputs_.size(); ++k) {
+    Operator& input = *inputs_[k];
+    open_input_ = k;
+    input_open_ = true;  // Close closes it even if its Open fails
+    ARROW_RETURN_NOT_OK(input.Open(ctx_));
+    ARROW_ASSIGN_OR_RAISE(auto batch, input.Next());
+    // The part pipeline prepares its lookup before returning its first batch, even when empty.
+    if (k == 0) {
+      if (tuple_dictionary_->tuple_values.empty()) {
+        return arrow::Status::Invalid("intersection tuple ID dictionary was not prepared");
+      }
+      domain = tuple_dictionary_->tuple_values.front().length();
+      ARROW_RETURN_NOT_OK(intersection.Reset(domain));
+    } else {
+      ARROW_RETURN_NOT_OK(seen.Reset(domain));
+    }
+    auto& bitmap = k == 0 ? intersection : seen;
+    while (!batch.end()) {
+      ARROW_RETURN_NOT_OK(bitmap.Add(batch, columns_[k].front(), k == 0 ? &order : nullptr));
+      ARROW_ASSIGN_OR_RAISE(batch, input.Next());
+    }
+    input_open_ = false;
+    ARROW_RETURN_NOT_OK(input.Close());
+    if (k != 0) {
+      intersection.Intersect(seen);
+    }
+  }
+  arrow::Int32Builder survivors(ctx_.pool);
+  ARROW_RETURN_NOT_OK(survivors.Reserve(order.length()));
+  for (int64_t row = 0; row < order.length(); ++row) {
+    const int32_t id = order.GetValue(row);
+    if (intersection.Contains(id)) {
+      survivors.UnsafeAppend(id);
+    }
+  }
+  if (profile() != nullptr) {
+    profile()->Max("tuple_id_bitmap", MetricUnit::kCount, 1);
+  }
+  if (survivors.length() != 0) {
+    ARROW_ASSIGN_OR_RAISE(auto ids, survivors.Finish());
+    const auto length = ids->length();
+    tuple_result_ = arrow::RecordBatch::Make(schema_, length, {std::move(ids)});
+  }
+  return arrow::Status::OK();
+}
+
 arrow::Status SetOperationOperator::Evaluate() {
   const std::size_t groups = table_->num_groups();
   copies_.assign(groups, 0);
@@ -418,6 +478,9 @@ arrow::Result<Batch> SetOperationOperator::Next() {
     built_ = true;
   }
   ARROW_RETURN_NOT_OK(build_status_);
+  if (tuple_dictionary_ != nullptr) {
+    return Batch{.data = std::exchange(tuple_result_, nullptr)};
+  }
   if (distinct_ != nullptr) {
     return distinct_->Next();
   }
@@ -514,6 +577,7 @@ arrow::Status SetOperationOperator::Close() {
     status = inputs_[open_input_]->Close();  // stops its parts and waits for them
   }
   distinct_.reset();
+  tuple_result_.reset();
   table_.reset();
   uniques_.reset();
   bits_.clear();

@@ -1,0 +1,74 @@
+#pragma once
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+
+#include <arrow/api.h>
+
+#include "antb1/common/narrow.h"
+#include "antb1/exec/operator.h"
+
+#include "pool_vector.h"
+
+namespace antb1::exec {
+
+// The dictionary is complete before a fact part opens. Every selected ID is non-null and lies
+// in this domain, including the IDs assigned to tuples with one or more NULL fields.
+class TupleIdBitmap {
+ public:
+  explicit TupleIdBitmap(arrow::MemoryPool* pool) : words_(pool) {}
+
+  arrow::Status Reset(int64_t domain) {
+    domain_ = domain;
+    constexpr int64_t kBitsPerWord = 64;
+    return words_.Assign(Narrow<std::size_t>((domain + kBitsPerWord - 1) / kBitsPerWord), 0);
+  }
+
+  arrow::Status Add(const Batch& batch, int column, arrow::Int32Builder* order = nullptr) {
+    const auto& ids = static_cast<const arrow::Int32Array&>(*batch.data->column(column));
+    const bool nullable = ids.null_count() != 0;
+    if (order != nullptr) {
+      ARROW_RETURN_NOT_OK(order->Reserve(std::min(ids.length(), domain_ - order->length())));
+    }
+    const auto* values = ids.raw_values();
+    const auto* selection = batch.selection.get();
+    for (int64_t row = 0; row < ids.length(); ++row) {
+      if (selection != nullptr && (!selection->IsValid(row) || !selection->Value(row))) {
+        continue;
+      }
+      if (nullable && ids.IsNull(row)) {
+        return arrow::Status::Invalid("NULL encoded tuple ID");
+      }
+      const auto id = values[row];
+      if (id < 0 || id >= domain_) {
+        return arrow::Status::Invalid("encoded tuple ID outside its dictionary");
+      }
+      const auto index = static_cast<std::uint32_t>(id);
+      auto& word = words_[index >> 6U];
+      const auto bit = std::uint64_t{1} << (index & 63U);
+      if (order != nullptr && (word & bit) == 0) {
+        order->UnsafeAppend(id);
+      }
+      word |= bit;
+    }
+    return arrow::Status::OK();
+  }
+
+  void Intersect(const TupleIdBitmap& other) {
+    for (std::size_t i = 0; i < words_.size(); ++i) {
+      words_[i] &= other.words_[i];
+    }
+  }
+
+  [[nodiscard]] bool Contains(int32_t id) const {
+    const auto index = Narrow<std::uint32_t>(id);
+    return (words_[index >> 6U] & (std::uint64_t{1} << (index & 63U))) != 0;
+  }
+
+ private:
+  PoolVector<std::uint64_t> words_;
+  int64_t domain_ = 0;
+};
+
+}  // namespace antb1::exec
