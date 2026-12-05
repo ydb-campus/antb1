@@ -1176,6 +1176,29 @@ TEST_F(ComputeTest, CaseEvaluatesEachBranchOnItsRows) {
   EXPECT_EQ((*none)->ToString(), (*x).ToString());
 }
 
+TEST_F(ComputeTest, SelectedBranchesAllocateOnlyForReferencedColumns) {
+  const auto values = Int16s({1, 30'000, std::nullopt, -3});
+  const auto run = [&](int input_width) {
+    const auto column = ColumnAt(input_width - 1, LogicalType::kSmallInt);
+    const auto condition =
+        Condition(plan::Predicate::Kind::kCompare, plan::CompareOp::kLt, 100, column);
+    const auto doubled = Arith(ArithOp::kAdd, column, column, LogicalType::kSmallInt);
+    const plan::Expr expr{
+        .node = plan::CaseExpr{.whens = {condition}, .thens = {doubled}, .otherwise = column},
+        .type = LogicalType::kSmallInt,
+        .name = "case"};
+    arrow::ProxyMemoryPool pool(arrow::default_memory_pool());
+    const auto batch = BatchOf(arrow::ArrayVector(Narrow<std::size_t>(input_width), values));
+    const auto result = EvaluateExpr(expr, *batch, &pool);
+    EXPECT_TRUE(result.ok()) << result.status();
+    if (result.ok()) {
+      EXPECT_TRUE((*result)->Equals(Int16s({2, 30'000, std::nullopt, -6})));
+    }
+    return pool.num_allocations();
+  };
+  EXPECT_EQ(run(1), run(64));
+}
+
 // A DECIMAL CASE casts each value to its type on the rows the value's branch takes, as DuckDB casts
 // (ADR 0021 rule 10): up exactly, down rounded half away from zero (beyond 38 digits a value can
 // gain a digit), an integer times 10^s. A value that does not fit fails with DuckDB's conversion

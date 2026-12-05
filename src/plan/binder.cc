@@ -23,6 +23,9 @@
 #include <variant>
 #include <vector>
 
+#include <arrow/array/array_primitive.h>
+#include <arrow/buffer.h>
+#include <arrow/record_batch.h>
 #include <arrow/result.h>
 #include <arrow/type.h>
 
@@ -4475,6 +4478,9 @@ class Binder {
   arrow::Status OrderBlock(std::size_t b);
   struct JoinBlock;
   [[nodiscard]] std::vector<JoinStep> OrderConnectedBlock(const JoinBlock& block) const;
+  void RefineBuildSides(JoinBlock& block);
+  [[nodiscard]] std::optional<int64_t> EstimateKeyOverlap(const JoinBlock& block,
+                                                          const JoinStep& step);
   // Whether the relation at index `i` of block `b` can stand in a cross product: one no key, no
   // residual and no condition reads, of exactly one row, which a one-row join then appends.
   [[nodiscard]] bool JoinsAsOneRow(std::size_t b, std::size_t i) const;
@@ -9326,6 +9332,205 @@ std::vector<JoinStep> Binder::OrderConnectedBlock(const JoinBlock& block) const 
   return order({.comparisons = comparisons, .columns = columns});
 }
 
+bool OverlapInteger(const arrow::DataType& type) {
+  return type.id() == arrow::Type::INT32 || type.id() == arrow::Type::INT64;
+}
+
+int64_t OverlapValue(const arrow::Array& array, int64_t row) {
+  return array.type_id() == arrow::Type::INT32
+             ? static_cast<const arrow::Int32Array&>(array).Value(row)
+             : static_cast<const arrow::Int64Array&>(array).Value(row);
+}
+
+// Refine the first join in a fact-led chain. Only the small dimension is read. The estimate
+// assumes integer keys are evenly distributed within each fact part's range.
+std::optional<int64_t> Binder::EstimateKeyOverlap(const JoinBlock& block, const JoinStep& step) {
+  const std::size_t fact = block.relations[step.left.index];
+  const std::size_t dimension = block.relations[step.right.index];
+  const auto* probe = std::get_if<TableSource>(&scope_.bindings()[fact].source());
+  const auto* build = std::get_if<TableSource>(&scope_.bindings()[dimension].source());
+  const Relation& fact_relation = relations_[fact];
+  const Relation& dim = relations_[dimension];
+  if (probe == nullptr || build == nullptr || !fact_relation.scan_filter.empty() ||
+      !fact_relation.where_exprs.empty() || !fact_relation.input_filter.empty() ||
+      dim.scan_filter.size() != 1 || !dim.where_exprs.empty() || !dim.input_filter.empty()) {
+    return std::nullopt;
+  }
+  const Predicate& filter = dim.scan_filter.front();
+  const auto* value = std::get_if<Int128>(&filter.constant.value);
+  if (filter.kind != Predicate::Kind::kCompare || filter.op != CompareOp::kEq ||
+      !filter.column.has_value() || value == nullptr) {
+    return std::nullopt;
+  }
+  const JoinEdge& edge = block.edges[step.edges.front()];
+  const bool a_is_fact = edge.a == step.left.index;
+  const auto probe_key = scope_.Find(a_is_fact ? edge.a_key : edge.b_key);
+  const auto build_key = scope_.Find(a_is_fact ? edge.b_key : edge.a_key);
+  const auto filter_key = scope_.Find(filter.column->id);
+  if (!probe_key.has_value() || !build_key.has_value() || !filter_key.has_value() ||
+      probe_key->binding != fact || build_key->binding != dimension ||
+      filter_key->binding != dimension) {
+    return std::nullopt;
+  }
+  const int probe_field = Narrow<int>(probe_key->column);
+  const int build_field = Narrow<int>(build_key->column);
+  const int filter_field = Narrow<int>(filter_key->column);
+  const auto integer_field = [](const Table& table, int field) {
+    return OverlapInteger(*table.schema()->field(field)->type());
+  };
+  if (!integer_field(*probe->table, probe_field) || !integer_field(*build->table, build_field) ||
+      !integer_field(*build->table, filter_field)) {
+    return std::nullopt;
+  }
+  constexpr int64_t kMaxProbeParts = 4096;
+  const int64_t probe_parts = probe->table->num_parts();
+  const int64_t build_parts = build->table->num_parts();
+  const int64_t rows = build->table->exact_row_count().value_or(0);
+  if (probe_parts <= build_parts || probe_parts > kMaxProbeParts ||
+      !estimates_.ReserveOverlapScan(rows, build_parts)) {
+    return std::nullopt;
+  }
+
+  const std::vector<int> fields = build_field == filter_field
+                                      ? std::vector{build_field}
+                                      : std::vector{build_field, filter_field};
+  auto storage = arrow::AllocateBuffer(rows * Narrow<int64_t>(sizeof(int64_t)), options_.bind_pool);
+  if (!storage.ok()) {
+    return std::nullopt;
+  }
+  auto* keys = (*storage)->mutable_data_as<int64_t>();
+  auto* end = keys;
+  auto scans = std::make_shared<ScanContext>();
+  int64_t remaining = rows;
+  for (int64_t part = 0; part < build_parts; ++part) {
+    auto reader = build->table->ScanPart(part, fields, 4096, options_.bind_pool, scans);
+    if (!reader.ok()) {
+      return std::nullopt;
+    }
+    for (;;) {
+      auto batch = (*reader)->Next();
+      if (!batch.ok() || (*batch != nullptr && (*batch)->num_rows() > remaining)) {
+        return std::nullopt;
+      }
+      if (*batch == nullptr) {
+        break;
+      }
+      if ((*batch)->num_columns() != std::ssize(fields) ||
+          !(*batch)->column(0)->type()->Equals(
+              *build->table->schema()->field(build_field)->type()) ||
+          !(*batch)
+               ->column((*batch)->num_columns() - 1)
+               ->type()
+               ->Equals(*build->table->schema()->field(filter_field)->type())) {
+        return std::nullopt;
+      }
+      remaining -= (*batch)->num_rows();
+      const arrow::Array& join_keys = *(*batch)->column(0);
+      const arrow::Array& filter_keys = *(*batch)->column((*batch)->num_columns() - 1);
+      for (int64_t i = 0; i < (*batch)->num_rows(); ++i) {
+        if (filter_keys.IsValid(i) && OverlapValue(filter_keys, i) == *value &&
+            join_keys.IsValid(i)) {
+          *end++ = OverlapValue(join_keys, i);
+        }
+      }
+    }
+  }
+  if (remaining != 0 || !scans->Finish(options_.bind_pool).ok()) {
+    return std::nullopt;
+  }
+  std::ranges::sort(keys, end);
+  if (std::ranges::adjacent_find(keys, end) != end) {
+    return std::nullopt;
+  }
+
+  const int64_t* const sorted_begin = keys;
+  const int64_t* const sorted_end = end;
+  Int128 estimated = 0;
+  for (int64_t part = 0; part < probe_parts; ++part) {
+    const auto stats = probe->table->part_stats(part, probe_field);
+    if (!stats.has_value() || stats->null_count < 0 || stats->rows < stats->null_count) {
+      return std::nullopt;
+    }
+    if (stats->rows == stats->null_count) {
+      continue;
+    }
+    const auto min = stats->min.and_then(Int128ToInt64);
+    const auto max = stats->max.and_then(Int128ToInt64);
+    if (!min.has_value() || !max.has_value() || *max < *min) {
+      return std::nullopt;
+    }
+    const int64_t* const first = std::ranges::lower_bound(sorted_begin, sorted_end, *min);
+    const int64_t* const last = std::ranges::upper_bound(first, sorted_end, *max);
+    estimated +=
+        Int128{stats->rows - stats->null_count} * (last - first) / (Int128{*max} - *min + 1);
+  }
+  return Int128ToInt64(estimated);
+}
+
+void Binder::RefineBuildSides(JoinBlock& block) {
+  if (!units_.empty() || !block.residuals.empty() || block.steps.size() < 2) {
+    return;
+  }
+  const JoinStep& first = block.steps.front();
+  if (first.estimate <= 0) {
+    return;
+  }
+  if (first.left.step) {
+    return;
+  }
+  const std::size_t fact = first.left.index;
+  const auto* probe = std::get_if<TableSource>(&scope_.bindings()[block.relations[fact]].source());
+  if (probe == nullptr) {
+    return;
+  }
+  for (std::size_t i = 0; i < block.steps.size(); ++i) {
+    const JoinStep& step = block.steps[i];
+    if (step.right.step || step.edges.size() != 1 || step.left.step != (i != 0) ||
+        (i != 0 && step.left.index != i - 1)) {
+      return;
+    }
+    const JoinEdge& edge = block.edges[step.edges.front()];
+    if (edge.null_equal || (edge.a != fact && edge.b != fact)) {
+      return;
+    }
+  }
+
+  std::optional<int64_t> overlap;
+  for (std::size_t i = 1; i < block.steps.size(); ++i) {
+    JoinStep& step = block.steps[i];
+    if (step.build != BuildSide::kLeft) {
+      continue;
+    }
+    const int64_t left = block.steps[i - 1].estimate;
+    const int64_t right = block.stats[step.right.index].rows.value_or(0);
+    const int64_t ratio = options_.build_side_ratio;
+    // Refine only close decisions that would materialize the fact stream. Preserve the hash
+    // build on the filtered dimension only when the new estimate has at least a twofold margin.
+    if (left <= 0 || right <= 0 || Int128{right} * 100 > Int128{left} * ratio * 2) {
+      continue;
+    }
+    const auto* dimension =
+        std::get_if<TableSource>(&scope_.bindings()[block.relations[step.right.index]].source());
+    if (dimension == nullptr || dimension->table->num_parts() >= probe->table->num_parts()) {
+      continue;
+    }
+    const auto dimension_rows = dimension->table->exact_row_count();
+    if (!dimension_rows.has_value() || *dimension_rows < right) {
+      continue;
+    }
+    if (!overlap.has_value()) {
+      overlap = EstimateKeyOverlap(block, first);
+      if (!overlap.has_value()) {
+        return;
+      }
+    }
+    const Int128 refined = Int128{left} * *overlap / first.estimate;
+    if (refined >= Int128{*dimension_rows} * 2) {
+      step.build = BuildSide::kRight;
+    }
+  }
+}
+
 arrow::Status Binder::OrderBlock(std::size_t b) {
   // Every unit's own inputs first: its estimate stands in for the unit's rows in this block.
   for (const std::size_t r : blocks_[b].relations) {
@@ -9344,6 +9549,7 @@ arrow::Status Binder::OrderBlock(std::size_t b) {
   block.one_row.clear();
   if (!FirstUnconnected(block.stats.size(), block.edges).has_value()) {
     block.steps = OrderConnectedBlock(block);
+    RefineBuildSides(block);
     return arrow::Status::OK();
   }
   // A cross product (ADR 0040). A relation no key connects that joins as one row (JoinsAsOneRow)

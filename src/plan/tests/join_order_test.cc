@@ -27,6 +27,19 @@ using testing::FakeTable;
 
 constexpr int64_t kLargest = std::numeric_limits<int64_t>::max();
 
+TEST(RowEstimatesTest, BoundsOverlapScansAcrossJoinBlocks) {
+  RowEstimates estimates;
+  EXPECT_FALSE(estimates.ReserveOverlapScan(0, 1));
+  EXPECT_FALSE(estimates.ReserveOverlapScan(1, 0));
+  EXPECT_FALSE(estimates.ReserveOverlapScan(100'001, 1));
+  EXPECT_FALSE(estimates.ReserveOverlapScan(1, 5));
+  EXPECT_TRUE(estimates.ReserveOverlapScan(90'000, 2));
+  EXPECT_FALSE(estimates.ReserveOverlapScan(10'001, 1));
+  EXPECT_FALSE(estimates.ReserveOverlapScan(1, 3));
+  EXPECT_TRUE(estimates.ReserveOverlapScan(10'000, 2));
+  EXPECT_FALSE(estimates.ReserveOverlapScan(1, 1));
+}
+
 std::vector<JoinRelation> Relations(const std::vector<std::optional<int64_t>>& rows) {
   std::vector<JoinRelation> out;
   out.reserve(rows.size());

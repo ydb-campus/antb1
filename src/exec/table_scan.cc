@@ -273,6 +273,28 @@ arrow::Status TableScanOperator::Open(ExecContext& ctx) {
       ARROW_ASSIGN_OR_RAISE(
           filter, MakeScanFilter(scan_pushed_, *scan_schema_, ctx.pool, dictionary_pieces_));
     }
+    if (key_scan_.has_value() && key_scan_->exact.has_value()) {
+      const auto& exact = *key_scan_->exact;
+      const int column = ScanPositionOf(exact.column);
+      ARROW_ASSIGN_OR_RAISE(const auto type, plan::FromArrow(*scan_schema_->field(column)->type()));
+      plan::Predicate membership{.kind = plan::Predicate::Kind::kIn,
+                                 .column = plan::BoundColumn{.index = column, .type = type}};
+      for (const Int128 key : exact.keys->published_keys()) {
+        membership.values.push_back(plan::Constant{.type = type, .value = key});
+      }
+      if (profile() != nullptr) {
+        exact_key_dropped_ = std::make_shared<std::atomic<int64_t>>(0);
+      }
+      ARROW_ASSIGN_OR_RAISE(auto exact_filter,
+                            MakeScanFilter({std::move(membership)}, *scan_schema_, ctx.pool,
+                                           nullptr, exact_key_dropped_));
+      if (filter != nullptr) {
+        ARROW_ASSIGN_OR_RAISE(filter,
+                              MakeBothScanFilters(std::move(filter), std::move(exact_filter)));
+      } else {
+        filter = std::move(exact_filter);
+      }
+    }
     if (key_scan_.has_value() && key_scan_->filter != nullptr &&
         (!key_scan_->sample_exact ||
          SampleRejectsKeys(*table_, *part_, fields_[antb1::Narrow<std::size_t>(key_scan_->column)],
@@ -433,6 +455,10 @@ arrow::Status TableScanOperator::Close() {
   if (profile() != nullptr && key_dropped_ != nullptr) {
     profile()->Add("key_dropped", MetricUnit::kCount,
                    key_dropped_->load(std::memory_order_relaxed));
+  }
+  if (profile() != nullptr && exact_key_dropped_ != nullptr) {
+    profile()->Add("key_exact_dropped", MetricUnit::kCount,
+                   exact_key_dropped_->load(std::memory_order_relaxed));
   }
   // Which question each pushed predicate was asked, and how many columns were read for a predicate
   // and nothing else: neither is visible in a result, and both are the whole of what this part of

@@ -3,6 +3,8 @@
 #include <cstdint>
 #include <optional>
 
+#include <arrow/memory_pool.h>
+
 #include "antb1/plan/logical_plan.h"
 
 namespace antb1::plan {
@@ -40,6 +42,8 @@ struct BindOptions {
   int threads = 1;
   int64_t batch_size = int64_t{64} * 1024;
   std::optional<int64_t> memory_limit;
+  // Pool for bounded table reads during binding. It must outlive the bind.
+  arrow::MemoryPool* bind_pool = arrow::default_memory_pool();
 };
 
 }  // namespace antb1::plan

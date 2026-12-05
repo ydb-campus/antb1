@@ -51,13 +51,20 @@ constexpr int64_t RowIdOffset(int64_t id) { return id % (kRowIdParts * 2); }
 // table reports.
 class TableScanOperator final : public Operator {
  public:
-  // What a hash join's build says about this part of the scan
-  // (docs/adr/0029-dynamic-join-filters.md), over one field of it:
+  struct ExactKeyScan {
+    std::shared_ptr<const KeyFilter> keys;
+    int column = 0;
+  };
+
+  // What the hash joins' builds say about this part of the scan
+  // (docs/adr/0029-dynamic-join-filters.md):
   //
   //   - `filter`, the key filter the scan drops rows with as it decodes them, so the join never
   //     sees a row whose key the build cannot hold (D1). Null when the scan applies none. Where the
   //     scan also has predicates pushed into it the two are applied together, as the conjunction a
   //     scan's one ScanFilter can be (exec::MakeBothScanFilters), so neither displaces the other.
+  //   - `exact`, a membership filter from a later join, combined by conjunction. It can apply
+  //     on another column alongside `filter`, or alone when `filter` is null.
   //   - `part_has_no_key`, that this part holds no key the build published, so the scan reads
   //     nothing at all -- no open, no decode, no filtering (D2). It needs no filter of any kind,
   //     which is why it survived even before the two could be applied together.
@@ -67,6 +74,7 @@ class TableScanOperator final : public Operator {
     bool part_has_no_key = false;
     bool use_dense_range = false;
     bool sample_exact = false;  // only use the row filter if enough sampled keys miss
+    std::optional<ExactKeyScan> exact = std::nullopt;
   };
 
   // `filter_only` (empty: none) marks, per field, a field read only so that a pushed predicate can
@@ -123,6 +131,7 @@ class TableScanOperator final : public Operator {
   // The rows the key filter cleared, which only the filter can count (the operators above see the
   // survivors alone): shared with the filter, and reported on Close (ADR 0029's D3).
   std::shared_ptr<std::atomic<int64_t>> key_dropped_;
+  std::shared_ptr<std::atomic<int64_t>> exact_key_dropped_;
   // How many (column, piece) pairs had their predicate asked once per distinct value of a chunk's
   // dictionary rather than once per row: shared with the filter, reported on Close (ADR 0020).
   std::shared_ptr<std::atomic<int64_t>> dictionary_pieces_;

@@ -161,6 +161,7 @@ class KeyFilter {
     return index / 64 < exact_bits_.size() &&
            (exact_bits_[index / 64] & (std::uint64_t{1} << (index % 64))) != 0;
   }
+  [[nodiscard]] std::span<const Int128> published_keys() const { return key_values_; }
 
   // The keys it was sized for, and its bytes.
   [[nodiscard]] int64_t keys() const { return keys_; }

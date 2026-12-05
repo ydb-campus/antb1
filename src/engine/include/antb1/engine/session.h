@@ -28,6 +28,7 @@ class ProfileNode;
 namespace antb1::engine {
 
 struct SessionOptions {
+  // Maximum rows per execution batch, from 1 through Session::kMaxBatchSize.
   int64_t batch_size = int64_t{64} * 1024;
   // Threads that run the parts of a query (row groups; docs/adr/0013-parallel-execution.md),
   // 1 .. kMaxThreads. The result is the same for any number. The CLI defaults to the machine's
@@ -87,6 +88,7 @@ struct QueryProfile {
 class Session {
  public:
   static constexpr int kMaxThreads = 1024;
+  static constexpr int64_t kMaxBatchSize = 1'048'576;
 
   ~Session();
   Session(const Session&) = delete;
@@ -95,7 +97,7 @@ class Session {
   Session& operator=(Session&&) = delete;
 
   // Calls arrow::compute::Initialize() (required since Arrow 21 for kernels such as "sum").
-  // Invalid for threads outside 1 .. kMaxThreads or a memory limit below 1 byte.
+  // Invalid for threads or batch size outside their limits, or a memory limit below 1 byte.
   static arrow::Result<std::unique_ptr<Session>> Make(SessionOptions options = {});
 
   // Registers a Parquet table over files/globs (see io::ParquetTable).
@@ -105,8 +107,8 @@ class Session {
   arrow::Result<std::string> Explain(std::string_view sql);
   // The physical plan of a query without running it: what the physical planner decided, which the
   // logical plan of Explain does not hold (part pipelines, hoisted builds, pushed predicates, key
-  // filter candidates). It builds the operator tree and drops it, so it opens no part and reads
-  // nothing but the footers the catalog already has.
+  // filter candidates). It builds and drops the operator tree without executing it. Binding can
+  // read a bounded set of dimension keys to estimate overlap.
   arrow::Result<std::string> ExplainPhysical(std::string_view sql);
   // Runs the query with every physical operator profiled; the result rows are dropped.
   arrow::Result<QueryProfile> ExplainAnalyze(std::string_view sql);

@@ -972,6 +972,15 @@ std::vector<JoinStep> OrderJoins(std::span<const JoinRelation> relations,
   return steps;
 }
 
+bool RowEstimates::ReserveOverlapScan(int64_t rows, int64_t parts) {
+  if (rows <= 0 || parts <= 0 || rows > overlap_rows_left_ || parts > overlap_parts_left_) {
+    return false;
+  }
+  overlap_rows_left_ -= rows;
+  overlap_parts_left_ -= parts;
+  return true;
+}
+
 BuildSide ChooseBuildSide(const std::optional<int64_t>& left, const std::optional<int64_t>& right,
                           int64_t build_side_ratio) {
   ANTB1_CHECK(build_side_ratio >= 100);

@@ -1231,7 +1231,8 @@ struct ComputedExpr {
 };
 
 struct Evaluator {
-  const arrow::RecordBatch& batch;
+  std::span<const ArrayPtr> columns;
+  int64_t row_count;
   arrow::MemoryPool* pool;
   arrow::compute::ExecContext* ctx;
   // The node's earlier expressions, in evaluation order. Empty for an expression evaluated alone.
@@ -1260,17 +1261,17 @@ struct Evaluator {
   }
 
   arrow::Result<ArrayPtr> Evaluate(const plan::ColumnExpr& column, const plan::Expr& /*e*/) const {
-    if (column.index < 0 || column.index >= batch.num_columns()) {
+    if (column.index < 0 || column.index >= std::ssize(columns)) {
       return arrow::Status::Invalid("expression reads column ", column.index, " of an input with ",
-                                    batch.num_columns(), " columns");
+                                    std::ssize(columns), " columns");
     }
-    return batch.column(column.index);
+    return columns[Narrow<std::size_t>(column.index)];
   }
 
   arrow::Result<ArrayPtr> Evaluate(const plan::ConstantExpr& constant,
                                    const plan::Expr& /*e*/) const {
     ARROW_ASSIGN_OR_RAISE(auto scalar, plan::ToArrowScalar(constant.value));
-    return arrow::MakeArrayFromScalar(*scalar, batch.num_rows(), pool);
+    return arrow::MakeArrayFromScalar(*scalar, row_count, pool);
   }
 
   arrow::Result<ArrayPtr> Evaluate(const plan::NegateExpr& negate, const plan::Expr& e) const {
@@ -1828,7 +1829,7 @@ struct Evaluator {
     if (nullable == 1 && only->offset() == 0) {
       return only->null_bitmap();
     }
-    const int64_t rows = batch.num_rows();
+    const int64_t rows = row_count;
     ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Buffer> valid, arrow::AllocateBitmap(rows, pool));
     std::uint8_t* const bits = valid->mutable_data();
     for (int64_t row = 0; row < rows; ++row) {
@@ -1874,10 +1875,10 @@ struct Evaluator {
     }
     if (const auto* column = std::get_if<plan::ColumnExpr>(&expr.node)) {
       if (expr.type != plan::LogicalType::kDecimal || column->index < 0 ||
-          column->index >= batch.num_columns()) {
+          column->index >= std::ssize(columns)) {
         return std::nullopt;  // an integer column would have to be widened, which copies anyway
       }
-      const ArrayPtr& values = batch.column(column->index);
+      const ArrayPtr& values = columns[Narrow<std::size_t>(column->index)];
       // A decimal column of either width is read in place, 16 bytes a row or 8. An integer column
       // would have to be widened and keeps the recursive path, as before.
       if (!ReadableInPlace(*values)) {
@@ -1961,8 +1962,8 @@ struct Evaluator {
           root.has_value() && root->kind == DecimalProgram::Source::Kind::kStep &&
           !program.columns.empty()) {
         ARROW_ASSIGN_OR_RAISE(const std::shared_ptr<arrow::Buffer> valid, ProgramValidity(program));
-        return RunDecimalProgram(program, batch.num_rows(),
-                                 valid == nullptr ? nullptr : valid->data(), e.type, pool);
+        return RunDecimalProgram(program, row_count, valid == nullptr ? nullptr : valid->data(),
+                                 e.type, pool);
       }
       // Each operand in its own type (DECIMAL(38,0) and HUGEINT share an Arrow type); for +, - and
       // % the left one is computed and rescaled before the right one is computed, as in DuckDB.
@@ -2132,20 +2133,20 @@ struct Evaluator {
   arrow::Result<ArrayPtr> Evaluate(const plan::PredicateExpr& predicate,
                                    const plan::Expr& /*e*/) const {
     arrow::FieldVector fields;
-    arrow::ArrayVector columns;
+    arrow::ArrayVector operands_columns;
     for (const plan::ExprPtr& operand : predicate.operands) {
       ARROW_ASSIGN_OR_RAISE(ArrayPtr values, (*this)(*operand));
       fields.push_back(arrow::field("o" + std::to_string(fields.size()), values->type()));
-      columns.push_back(std::move(values));
+      operands_columns.push_back(std::move(values));
     }
     const auto schema = arrow::schema(std::move(fields));
-    const auto operands = arrow::RecordBatch::Make(schema, batch.num_rows(), std::move(columns));
+    const auto operands = arrow::RecordBatch::Make(schema, row_count, std::move(operands_columns));
     ARROW_ASSIGN_OR_RAISE(const auto evaluator,
                           PredicateEvaluator::Make(predicate.predicate, *schema));
     ARROW_ASSIGN_OR_RAISE(const arrow::Datum result,
                           evaluator.Evaluate(*operands, pool, /*kleene=*/true));
     if (result.is_scalar()) {
-      return arrow::MakeArrayFromScalar(*result.scalar(), batch.num_rows(), pool);
+      return arrow::MakeArrayFromScalar(*result.scalar(), row_count, pool);
     }
     return result.make_array();
   }
@@ -2166,7 +2167,7 @@ struct Evaluator {
     const bool is_and = boolean.op == plan::BoolOp::kAnd;
     const std::string function = is_and ? "and_kleene" : "or_kleene";
     ARROW_ASSIGN_OR_RAISE(const ArrayPtr unknown,
-                          arrow::MakeArrayOfNull(arrow::boolean(), batch.num_rows(), pool));
+                          arrow::MakeArrayOfNull(arrow::boolean(), row_count, pool));
     for (std::size_t i = 1; i < boolean.args.size(); ++i) {
       // Undecided: AND true or NULL so far, OR false or NULL.
       ARROW_ASSIGN_OR_RAISE(
@@ -2195,32 +2196,37 @@ struct Evaluator {
   arrow::Result<ArrayPtr> EvaluateSelected(const plan::Expr& expr, const arrow::BooleanArray& mask,
                                            plan::LogicalType target) const {
     const int64_t selected = mask.true_count();
-    if (selected == batch.num_rows()) {
+    if (selected == row_count) {
       ARROW_ASSIGN_OR_RAISE(ArrayPtr values, (*this)(expr));
       return Convert(values, expr, target);
     }
     if (selected == 0) {
       return arrow::MakeArrayOfNull(plan::ToArrow(target), 0, pool);
     }
-    // Only the columns the expression reads are filtered; the others are NULL placeholders.
+    // Keep the original column positions. A slot outside the expression's dependencies is
+    // empty, so even nested branches allocate arrays only for columns they read.
     std::vector<int> reads;
     plan::CollectColumns(expr, reads);
-    arrow::ArrayVector columns;
-    for (int i = 0; i < batch.num_columns(); ++i) {
-      if (std::ranges::find(reads, i) == reads.end()) {
-        ARROW_ASSIGN_OR_RAISE(auto placeholder,
-                              arrow::MakeArrayOfNull(batch.column(i)->type(), selected, pool));
-        columns.push_back(std::move(placeholder));
+    arrow::ArrayVector selected_columns(columns.size());
+    const arrow::Datum selection(mask.Slice(0));
+    for (const int index : reads) {
+      if (index < 0 || index >= std::ssize(columns)) {
+        return arrow::Status::Invalid("expression reads column ", index, " of an input with ",
+                                      columns.size(), " columns");
+      }
+      const auto slot = Narrow<std::size_t>(index);
+      if (selected_columns[slot] != nullptr) {
         continue;
       }
       ARROW_ASSIGN_OR_RAISE(const arrow::Datum rows,
-                            arrow::compute::Filter(batch.column(i), arrow::Datum(mask.Slice(0)),
+                            arrow::compute::Filter(columns[slot], selection,
                                                    arrow::compute::FilterOptions::Defaults(), ctx));
-      columns.push_back(rows.make_array());
+      selected_columns[slot] = rows.make_array();
     }
-    const auto rows = arrow::RecordBatch::Make(batch.schema(), selected, std::move(columns));
-    ARROW_ASSIGN_OR_RAISE(ArrayPtr values,
-                          (Evaluator{.batch = *rows, .pool = pool, .ctx = ctx})(expr));
+    ARROW_ASSIGN_OR_RAISE(
+        ArrayPtr values,
+        (Evaluator{.columns = selected_columns, .row_count = selected, .pool = pool, .ctx = ctx})(
+            expr));
     return Convert(values, expr, target);
   }
 
@@ -2292,7 +2298,7 @@ struct Evaluator {
       return arrow::Status::Invalid("CASE with ", c.whens.size(), " conditions and ",
                                     c.thens.size(), " values");
     }
-    const int64_t n = batch.num_rows();
+    const int64_t n = row_count;
     ARROW_ASSIGN_OR_RAISE(ArrayPtr result, arrow::MakeArrayOfNull(plan::ToArrow(e.type), n, pool));
     ARROW_ASSIGN_OR_RAISE(ArrayPtr remaining,
                           arrow::MakeArrayFromScalar(arrow::BooleanScalar(true), n, pool));
@@ -2355,9 +2361,11 @@ arrow::Result<ArrayPtr> EvaluateReusing(const plan::Expr& expr, const arrow::Rec
                                         std::span<const ComputedExpr> computed,
                                         arrow::MemoryPool* pool) {
   arrow::compute::ExecContext ctx(pool);
-  ARROW_ASSIGN_OR_RAISE(
-      ArrayPtr values,
-      (Evaluator{.batch = batch, .pool = pool, .ctx = &ctx, .computed = computed})(expr));
+  ARROW_ASSIGN_OR_RAISE(ArrayPtr values, (Evaluator{.columns = batch.columns(),
+                                                    .row_count = batch.num_rows(),
+                                                    .pool = pool,
+                                                    .ctx = &ctx,
+                                                    .computed = computed})(expr));
   if (!values->type()->Equals(*plan::ToArrow(expr.type))) {
     return arrow::Status::Invalid("expression of type ", plan::ToString(expr.type),
                                   " evaluated to ", values->type()->ToString());

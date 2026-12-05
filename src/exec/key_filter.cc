@@ -90,6 +90,7 @@ void KeyFilter::PublishKeys(std::vector<Int128> keys, const Int128& min, const I
           keys.end()) {
     dense_range_ = std::pair{*low, *high};
   }
+  keys.erase(std::ranges::unique(keys).begin(), keys.end());
   key_values_ = std::move(keys);
 }
 

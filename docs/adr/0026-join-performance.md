@@ -81,8 +81,8 @@ relation, and `OrderJoins` decides `JoinStep::build` from the estimates instead 
 the same estimates, so the probe and the build side move together: a relation that a filter shrinks stops being
 chosen as the probe for having the most rows in its footer.
 
-Selectivity uses only what the footers already give, as ADR 0022 requires of a plan ("from metadata alone, and the
-same for any thread count"): `Table::part_stats` has exact minimum and maximum for integer, DATE and USMALLINT
+The initial selectivity estimate uses what the footers already give. `Table::part_stats` has exact minimum
+and maximum for integer, DATE and USMALLINT
 columns, so a range conjunct estimates from the overlap of its range with the column's, and `KeyDomain` already reads
 those statistics the same way. A column type without statistics — DECIMAL, which `parquet_table.cc` excludes per
 [ADR 0021](0021-decimal-semantics.md) — takes a documented default factor, never a silent one.
@@ -244,11 +244,29 @@ into a probe's scan. Spilling keeps its own trigger of SF 300. Q10's 5.5x to 6.5
 worst build is 1.3x the stream probing it, not the 10x and above of the queries above — so it needs its own profile
 before it gets a roadmap item.
 
+### Bounded build-side refinement
+
+Added 2026-12-05. After the metadata-based search, the binder may refine a close decision that would otherwise
+build from the fact stream. The entire block must be a chain of inner joins on single, ordinary equality keys
+from the same fact table, with a filtered dimension first. The first dimension must use one integer equality
+filter and have unique selected integer join keys. The fact table must have more parts than the dimensions in
+the decision.
+
+The binder reads only the first dimension's join key and filter column. Each bind can read at most 100,000
+dimension rows and four dimension parts, including reads that fail or prove unsuitable. At most 4,096 fact
+parts contribute footer ranges. Each part's estimate assumes its keys are uniformly distributed within its
+non-NULL range. The binder changes a later build side only when the refined estimate is at least twice the
+other input's unfiltered size.
+
+A session charges the temporary key buffer and scan allocations to its memory budget. The read uses a scan
+context and validates it before accepting the estimate. If the read, validation, or eligibility checks fail,
+the planner keeps the original build side. Plain EXPLAIN can perform this read, and identical footers alone
+do not guarantee identical join plans. The estimate changes build orientation and never supplies query rows.
+
 ## Consequences
 
-- A plan still depends on metadata alone, so it is the same for any thread count and any batch size, and EXPLAIN
-  stays a function of the catalog. Selectivity from exact footer statistics keeps that property; a sampled or
-  historical estimate would not, and is not proposed.
+- Join order and the initial build-side decision use footer statistics. The bounded refinement below can
+  change a build side based on dimension data, so EXPLAIN can differ for files with identical footers.
 - `build=left|right` is printed on every join already; C1 adds the estimate beside it, so a wrong side is visible
   from `explain` without `--analyze`. This is also what makes C5 reviewable.
 - A query's peak memory becomes a function of the smaller side of each join rather than of its text. That is the
@@ -900,10 +918,9 @@ this profiling fires:
   the second relation of the FROM list). Cheap, and it would fix Q12. Rejected: it is not a rule anyone can predict
   from the query, it moves with the text rather than the data, and it would not touch Q21, where the shape and not
   the footer picks the side.
-- **A full cost model with sampling or histograms.** Rejected for now: it breaks the property that a plan depends on
-  metadata alone, which is what makes EXPLAIN reproducible and the tests hermetic, and ten of the fourteen wrong
-  sides are wrong by a factor of 10 or more — far more margin than an estimate from exact footer minimums and
-  maximums needs in order to separate them.
+- **A full cost model with sampling or histograms.** Rejected. Ten of the fourteen wrong sides differ by a factor
+  of 10 or more, which exact footer minimums and maximums can often distinguish. The bounded refinement handles
+  close build-side decisions in one shape without putting data reads into the join-order search.
 - **Runtime join filters first.** They would cut the probe side of Q8 and Q19 without any estimate at all, and need
   no cardinality model. Rejected as the first step: ADR 0022 orders them after DECIMAL reaches the filtered scan,
   nothing in the engine passes a filter sideways today, and they do not address memory, which is what Q21 is about.

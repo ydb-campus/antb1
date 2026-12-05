@@ -4257,6 +4257,122 @@ TEST(BinderTest, WhereSplitsAroundTheComputation) {
   EXPECT_EQ(scan.predicates[0].other.value_or(BoundColumn{}).name, "i32");
 }
 
+TEST(BinderTest, RefinesCloseBuildSideFromSelectedKeyOverlap) {
+  const auto sales_schema = arrow::schema(
+      {arrow::field("region_key", arrow::int32()), arrow::field("product_key", arrow::int32())});
+  const auto regions_schema =
+      arrow::schema({arrow::field("id", arrow::int32()), arrow::field("zone", arrow::int32())});
+  const auto products_schema = arrow::schema({arrow::field("id", arrow::int32())});
+  auto sales = std::make_shared<FakeTable>(sales_schema, 10'000);
+  sales->WithParts({1'000, 9'000})
+      .WithStats(0, 0, {.min = 1, .max = 50, .rows = 1'000})
+      .WithStats(1, 0, {.min = 51, .max = 100, .rows = 9'000});
+  auto regions = std::make_shared<FakeTable>(regions_schema, 1'000);
+  regions->WithStats(0, 0, {.min = 1, .max = 1'000, .rows = 1'000})
+      .WithStats(0, 1, {.min = 1, .max = 10, .rows = 1'000});
+  auto products = std::make_shared<FakeTable>(products_schema, 1'100);
+  const auto set_regions = [&](bool duplicates) {
+    arrow::Int32Builder ids;
+    arrow::Int32Builder zones;
+    for (int32_t id = 1; id <= 1'000; ++id) {
+      if (id == 99) {
+        ASSERT_TRUE(ids.AppendNull().ok());
+      } else {
+        ASSERT_TRUE(ids.Append(duplicates && id == 52 ? 51 : id).ok());
+      }
+      const int32_t zone = id <= 100 ? 1 + ((id - 1) / 50) : 3 + ((id - 101) / 113);
+      ASSERT_TRUE((id == 100 ? zones.AppendNull() : zones.Append(zone)).ok());
+    }
+    regions->WithBatch(arrow::RecordBatch::Make(
+        regions_schema, 1'000, {ids.Finish().ValueOrDie(), zones.Finish().ValueOrDie()}));
+  };
+  Catalog catalog;
+  ASSERT_TRUE(catalog.Register("sales", sales).ok());
+  ASSERT_TRUE(catalog.Register("regions", regions).ok());
+  ASSERT_TRUE(catalog.Register("products", products).ok());
+  ASSERT_TRUE(
+      catalog.Register("small_products", std::make_shared<FakeTable>(products_schema, 11)).ok());
+
+  const auto check = [&](std::string_view predicate, BuildSide side,
+                         std::string_view probe_key = "sales.region_key",
+                         std::string_view lookup = "products", bool null_equal = false) {
+    SCOPED_TRACE(predicate);
+    auto plan = BindSql(
+        std::format("SELECT sales.product_key FROM sales JOIN regions "
+                    "ON {} {} regions.id JOIN {} AS lookup "
+                    "ON sales.product_key = lookup.id WHERE {}",
+                    probe_key, null_equal ? "IS NOT DISTINCT FROM" : "=", lookup, predicate),
+        catalog);
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    const auto* join = testing::FirstJoin(*plan);
+    ASSERT_NE(join, nullptr);
+    EXPECT_EQ(testing::ScannedTable(*join->right), lookup);
+    EXPECT_EQ(join->build, side);
+  };
+  check("regions.zone = 2", BuildSide::kLeft);  // the source cannot scan
+  set_regions(false);
+  // The zones hit the sparse part, the dense part, and neither part, respectively.
+  check("regions.zone = 1", BuildSide::kLeft);
+  check("regions.zone = 2", BuildSide::kRight);
+  check("regions.zone = 2", BuildSide::kLeft, "sales.region_key", "products", true);
+  ASSERT_TRUE(catalog.Register("labels", std::make_shared<FakeTable>(products_schema, 5'000)).ok());
+  const auto chain = sql::Parse(
+      "SELECT sales.product_key FROM sales JOIN regions ON sales.region_key = regions.id "
+      "JOIN products ON sales.product_key = products.id JOIN labels ON products.id = labels.id "
+      "WHERE regions.zone = 2");
+  ASSERT_TRUE(chain.has_value());
+  const auto unrefined = Bind(*chain, catalog, {.join_order = JoinOrderSearch::kGreedy});
+  ASSERT_TRUE(unrefined.ok()) << unrefined.status();
+  const auto* label_join = testing::FirstJoin(*unrefined);
+  ASSERT_NE(label_join, nullptr);
+  ASSERT_EQ(testing::ScannedTable(*label_join->right), "labels");
+  const auto* product_join = std::get_if<JoinNode>(label_join->left.get());
+  ASSERT_NE(product_join, nullptr);
+  ASSERT_EQ(testing::ScannedTable(*product_join->right), "products");
+  EXPECT_EQ(product_join->build, BuildSide::kLeft);
+
+  check("regions.zone = 3", BuildSide::kLeft);
+  check("regions.zone < 2", BuildSide::kLeft);
+  check("regions.zone = 2 AND sales.region_key >= 1", BuildSide::kLeft);
+  check("regions.zone = 2", BuildSide::kLeft, "CAST(sales.region_key AS BIGINT)");
+  check("regions.id = 55", BuildSide::kRight, "sales.region_key", "small_products");
+  regions->WithParts({500, 500})
+      .WithStats(1, 0, {.min = 501, .max = 1'000, .rows = 500})
+      .WithStats(1, 1, {.min = 5, .max = 10, .rows = 500});
+  check("regions.zone = 2", BuildSide::kLeft);  // the probe has no part-count advantage
+  sales->WithParts({1'000, 9'000, 0}).WithStats(2, 0, {.rows = 0});
+  check("regions.zone = 2", BuildSide::kRight);  // both dimension parts were read
+  regions->WithParts({1'000});
+  sales->WithParts(std::vector<int64_t>(4'097));
+  check("regions.zone = 2", BuildSide::kLeft);  // range inspection exceeds its part budget
+  sales->WithParts({1'000, 9'000});
+  set_regions(true);
+  check("regions.zone = 2", BuildSide::kLeft);  // selected keys are not unique
+  set_regions(false);
+  sales->WithParts({1'000, 9'000, 0, 0});
+  check("regions.zone = 2", BuildSide::kLeft);  // missing fourth footer
+  sales->WithParts({1'000, 9'000});
+  sales->WithStats(0, 0, {.null_count = 1'000, .rows = 1'000});
+  check("regions.zone = 2", BuildSide::kRight);  // an all-NULL part contributes zero
+  sales->WithStats(0, 0, {.rows = 1'000});
+  check("regions.zone = 2", BuildSide::kLeft);  // missing lower bound
+  sales->WithStats(0, 0, {.min = 1, .rows = 1'000});
+  check("regions.zone = 2", BuildSide::kLeft);  // missing upper bound
+  sales->WithStats(0, 0, {.min = 50, .max = 1, .rows = 1'000});
+  check("regions.zone = 2", BuildSide::kLeft);  // inverted bounds
+  sales->WithStats(0, 0, {.min = 1, .max = 50, .null_count = -1, .rows = 1'000});
+  check("regions.zone = 2", BuildSide::kLeft);  // negative null count
+  sales->WithStats(0, 0, {.min = 1, .max = 50, .null_count = 1'001, .rows = 1'000});
+  check("regions.zone = 2", BuildSide::kLeft);  // too many nulls
+  sales->WithStats(0, 0, {.min = 1, .max = 50, .rows = 1'000});
+  for (const int64_t rows : {0, 1'001}) {
+    // The scan's row count disagrees with the footer in either direction.
+    const auto values = arrow::MakeArrayOfNull(arrow::int32(), rows).ValueOrDie();
+    regions->WithBatch(arrow::RecordBatch::Make(regions_schema, rows, {values, values}));
+    check("regions.zone = 2", BuildSide::kLeft);
+  }
+}
+
 // The shape of an inner join (ADR 0022): the probe is the relation with the most rows it is
 // estimated at (an unknown count is the most), the join builds on the relation it adds unless that
 // relation is decisively larger (ADR 0026, covered below and in join_order_test), its key pair is
