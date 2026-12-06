@@ -145,6 +145,7 @@ bool HasSubquery(const GeneratedQuery& q) {
          q.features.Has(Feature::kCorrelatedAggregateFilter) ||
          q.features.Has(Feature::kCorrelatedWindowInputs) ||
          q.features.Has(Feature::kCorrelatedWindowConsumers) ||
+         q.features.Has(Feature::kEnclosingWindowFilter) ||
          q.features.Has(Feature::kCorrelatedExistsMark);
 }
 
@@ -7122,7 +7123,8 @@ TEST(QueryGenerator, CorrelatedExistsMarksAreBlocksInTheirPlaces) {
                      Feature::kItemValue, Feature::kGroupValue, Feature::kInMark, Feature::kInForm,
                      Feature::kCorrelatedEmptyValue, Feature::kCorrelatedConditionValue,
                      Feature::kCorrelatedItemValue, Feature::kCorrelatedExistsBlock,
-                     Feature::kCorrelatedWindowInputs, Feature::kCorrelatedWindowConsumers}),
+                     Feature::kCorrelatedWindowInputs, Feature::kCorrelatedWindowConsumers,
+                     Feature::kEnclosingWindowFilter}),
                 .target_percent = 0});
   std::map<std::string, int> places;
   std::map<std::string, int> forms;  // of a filter's conjunct, and of a CASE's condition

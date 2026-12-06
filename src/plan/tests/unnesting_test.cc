@@ -168,7 +168,7 @@ TEST(UnnestingTest, OnlySupportedDependentKindsAreUnnested) {
   }
 }
 
-TEST(UnnestingTest, WindowInCorrelatedInputIsAlwaysABarrier) {
+TEST(UnnestingTest, UnsupportedWindowInCorrelatedInputIsABarrier) {
   for (const std::string_view text : {kExists, kNotExists, kScalar}) {
     const std::string refusal = RefusalOf(text, [](const LogicalNodePtr& root) {
       return WithRight(root, [](const LogicalNodePtr& input) {
