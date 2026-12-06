@@ -721,14 +721,18 @@ TEST(Session, EnclosingWindowFilterRequiresSupportedBindingEvaluation) {
   ASSERT_TRUE(session->RegisterParquet("edge", {Fixture("edge.parquet")}).ok());
   ASSERT_TRUE(session->RegisterParquet("floats", {Fixture("floats.parquet")}).ok());
   for (const auto& [query, message] : {
-           std::pair{"SELECT (SELECT COUNT(*) FILTER (WHERE i.id < o.id) "
-                     "OVER (ORDER BY i.id ROWS UNBOUNDED PRECEDING) FROM edge i) FROM edge o",
+           std::pair{"SELECT (SELECT SUM(CAST(i.i16 AS HUGEINT)) FILTER (WHERE i.id < o.id) "
+                     "OVER () FROM edge i LIMIT 1) FROM edge o",
                      "W11g/SQ17"},
-           std::pair{"SELECT (SELECT RANK() OVER (ORDER BY i.id) "
-                     "FROM edge i WHERE i.id = o.id) FROM edge o",
+           std::pair{"SELECT (SELECT VAR_POP(i.i16) FILTER (WHERE i.id < o.id) "
+                     "OVER (ORDER BY i.id ROWS UNBOUNDED PRECEDING) FROM edge i LIMIT 1) "
+                     "FROM edge o",
                      "W11g/SQ17"},
-           std::pair{"SELECT (SELECT SUM(i.i16) FILTER (WHERE i.id < o.id) "
-                     "OVER () FROM edge i) FROM edge o",
+           std::pair{"SELECT (SELECT MIN(i.d) OVER () FROM edge i WHERE i.id <= o.id LIMIT 1) "
+                     "FROM edge o",
+                     "W11g/SQ17"},
+           std::pair{"SELECT (SELECT AVG(i.d) OVER () FROM edge i WHERE i.id <= o.id LIMIT 1) "
+                     "FROM edge o",
                      "W11g/SQ17"},
            std::pair{"SELECT (SELECT COUNT(*) FILTER (WHERE CAST(i.i32 AS SMALLINT) = o.i16) "
                      "OVER () FROM edge i) FROM edge o WHERE o.i16 IS NULL",
@@ -782,6 +786,24 @@ TEST(Session, EnclosingWindowInequalityCountsWithoutBufferingTheWindow) {
                             "FROM fleet o WHERE o.fl_row < 1024) s");
   ASSERT_TRUE(result.ok()) << result.status();
   EXPECT_EQ(*result, *expected);
+}
+
+TEST(Session, EnclosingWindowAggregateAvoidsBufferingUnmatchedRows) {
+  auto session =
+      engine::Session::Make({.threads = 1, .memory_limit = int64_t{4} * 1024 * 1024}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  const auto expected = Count(*session, "SELECT CAST(SUM(fl_row) AS BIGINT) FROM fleet");
+  ASSERT_TRUE(expected.ok()) << expected.status();
+  for (const std::string_view fn : {"SUM", "MIN", "MAX", "AVG"}) {
+    const auto result =
+        Count(*session, std::format("SELECT CAST(SUM(n) AS BIGINT) FROM "
+                                    "(SELECT (SELECT DISTINCT {}(i.fl_row) "
+                                    "FILTER (WHERE i.fl_row = o.fl_row) OVER () FROM fleet i) "
+                                    "AS n FROM fleet o) s",
+                                    fn));
+    ASSERT_TRUE(result.ok()) << fn << ": " << result.status();
+    EXPECT_EQ(*result, *expected) << fn;
+  }
 }
 
 TEST(Session, OrderedRowNumberFitsWithinTheWindowMemoryBudget) {

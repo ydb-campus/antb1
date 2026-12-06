@@ -194,6 +194,9 @@ TEST(UnnestingTest, WindowCountReductionUsesInputCardinalityProofs) {
            std::pair{"SELECT (SELECT DISTINCT COUNT(*) FILTER (WHERE i.i16 < (o.i16 % 3)) OVER () "
                      "FROM t i) FROM u o",
                      true},
+           std::pair{"SELECT (SELECT DISTINCT SUM(i.i16) FILTER (WHERE i.i16 < o.i16) OVER () "
+                     "FROM u i) FROM t o",
+                     false},
        }) {
     SCOPED_TRACE(sql);
     auto plan = BindSql(sql, catalog);

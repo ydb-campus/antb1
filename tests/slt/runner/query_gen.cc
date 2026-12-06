@@ -1053,6 +1053,7 @@ std::optional<GeneratedQuery> CorrelatedWindowQuery(const std::vector<GenTable>&
   const auto inner_field = QuoteIdentifier(key->inner_key->name);
   const auto inner = std::format("FROM {} AS i WHERE i.{} = o.{}",
                                  QuoteIdentifier(key->inner->name), inner_field, outer_field);
+  constexpr int64_t kMaxWindowPairs = 1'048'576;
   GeneratedQuery query{.table = table.name,
                        .row_bound = table.rows,
                        .features = required,
@@ -1066,6 +1067,51 @@ std::optional<GeneratedQuery> CorrelatedWindowQuery(const std::vector<GenTable>&
     query.sql =
         std::format("SELECT RANK() OVER (ORDER BY o.{}), (SELECT MAX(i.{}) {}) FROM {} AS o",
                     outer_field, inner_field, inner, name);
+    return query;
+  }
+  if (stage == Feature::kCorrelatedScalarWindows) {
+    if (SaturatingProduct(table.rows, key->inner->rows) > kMaxWindowPairs) {
+      return std::nullopt;
+    }
+    const auto shape = rng.Below(4);
+    if (shape == 2) {
+      query.features.Add({Feature::kSum, Feature::kWindowWholePartition, Feature::kWindowFilter,
+                          Feature::kSelectDistinct});
+      if (!allowed.Contains(query.features)) {
+        return std::nullopt;
+      }
+      query.sql = std::format(
+          "SELECT (SELECT DISTINCT SUM(i.{}) FILTER (WHERE i.{} = o.{}) OVER () FROM {} AS i) "
+          "FROM {} AS o",
+          inner_field, inner_field, outer_field, QuoteIdentifier(key->inner->name), name);
+      return query;
+    }
+    const FeatureSet slice = {Feature::kAlias, Feature::kOrderBy, Feature::kLimit,
+                              Feature::kPerBindingSlice};
+    if (!allowed.Contains(slice)) {
+      return std::nullopt;
+    }
+    query.features.Add(slice);
+    std::string window;
+    if (shape < 2) {
+      query.features.Add(shape == 0 ? Feature::kWindowRank : Feature::kWindowRowNumber);
+      window =
+          std::format("{}() OVER (ORDER BY i.{})", shape == 0 ? "RANK" : "ROW_NUMBER", inner_field);
+    } else {
+      query.features.Add({Feature::kCountStar, Feature::kWindowFilter, Feature::kWindowRowsPrefix});
+      window = std::format(
+          "COUNT(*) FILTER (WHERE i.{} < o.{}) "
+          "OVER (ORDER BY i.{} ROWS UNBOUNDED PRECEDING)",
+          inner_field, outer_field, inner_field);
+    }
+    if (!allowed.Contains(query.features)) {
+      return std::nullopt;
+    }
+    // Ordering by the window value itself makes the selected value independent of tie order.
+    query.sql = std::format(
+        "SELECT (SELECT {} AS n FROM {} AS i WHERE i.{} <= o.{} ORDER BY n DESC LIMIT 1) "
+        "FROM {} AS o",
+        window, QuoteIdentifier(key->inner->name), inner_field, outer_field, name);
     return query;
   }
   const FeatureSet filtered = {Feature::kWindowWholePartition, Feature::kCountStar,
@@ -1090,7 +1136,6 @@ std::optional<GeneratedQuery> CorrelatedWindowQuery(const std::vector<GenTable>&
           item, item, name, outer_field, outer_field, name);
       return query;
     }
-    constexpr int64_t kMaxWindowPairs = 1'048'576;
     if (SaturatingProduct(table.rows, key->inner->rows) > kMaxWindowPairs) {
       return std::nullopt;
     }
@@ -9818,6 +9863,13 @@ GeneratedQuery QueryGenerator::Generate(uint64_t index) const {
   Rng enclosing_window_filter_rng(Mix(state ^ 0x737131372D466C57ULL));
   if (auto window = CorrelatedWindowQuery(tables_, allowed, Feature::kEnclosingWindowFilter,
                                           enclosing_window_filter_rng)) {
+    window->index = index;
+    window->target_sample = target;
+    return std::move(*window);
+  }
+  Rng scalar_window_rng(Mix(state ^ 0x737131372D536357ULL));
+  if (auto window = CorrelatedWindowQuery(tables_, allowed, Feature::kCorrelatedScalarWindows,
+                                          scalar_window_rng)) {
     window->index = index;
     window->target_sample = target;
     return std::move(*window);

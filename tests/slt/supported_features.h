@@ -275,6 +275,7 @@ enum class Feature : std::uint8_t {
   kCorrelatedWindowInputs,     // SQ17/W11g: correlated subqueries consumed before a window
   kCorrelatedWindowConsumers,  // SQ17/W11g: correlated subqueries consumed after a window
   kEnclosingWindowFilter,      // SQ17/W11g: enclosing bindings in whole-partition window COUNT
+  kCorrelatedScalarWindows,  // SQ17/W11g: scalar binding domains for ranking and window aggregates
   // Out-of-scope marker, the last Feature (new ones go above it): never in kSupportedFeatures and
   // never generated. The harness self-tests tag their "pending" canary query with it, so that path
   // stays tested.
@@ -528,6 +529,8 @@ constexpr std::string_view FeatureName(Feature feature) {
       return "correlated_window_consumers";
     case Feature::kEnclosingWindowFilter:
       return "enclosing_window_filter";
+    case Feature::kCorrelatedScalarWindows:
+      return "correlated_scalar_windows";
     case Feature::kDerivedCorrelation:
       return "derived_correlation";
     case Feature::kMixedMembershipItem:
@@ -716,6 +719,7 @@ inline constexpr FeatureSet kSupportedFeatures = {
     Feature::kCorrelatedWindowInputs,
     Feature::kCorrelatedWindowConsumers,
     Feature::kEnclosingWindowFilter,
+    Feature::kCorrelatedScalarWindows,
     Feature::kCountStar,
     Feature::kCountColumn,
     Feature::kSum,

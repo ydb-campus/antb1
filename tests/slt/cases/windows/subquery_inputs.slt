@@ -857,3 +857,166 @@ INTEGER	BIGINT
 9	0
 10	0
 11	0
+
+# The aggregate is NULL when its binding's mask lets no row through.
+query II nosort
+SELECT o.id, (SELECT DISTINCT SUM(i.i16) FILTER (WHERE i.id < o.id) OVER () FROM edge i)
+FROM edge o WHERE o.id < 6 ORDER BY o.id
+----
+INTEGER	HUGEINT
+0	NULL
+1	-32768
+2	-1
+3	-1
+4	-2
+5	-1
+
+# An enclosing window argument stays NULL on a NULL binding.
+query II nosort
+SELECT o.id, (SELECT DISTINCT MAX(o.i16) OVER () FROM edge i WHERE i.id >= o.id)
+FROM edge o WHERE o.id < 6 ORDER BY o.id
+----
+INTEGER	SMALLINT
+0	-32768
+1	32767
+2	0
+3	-1
+4	1
+5	NULL
+
+# Rank's gaps count peers within the same binding and written partition.
+query II nosort
+SELECT o.id, (SELECT RANK() OVER (PARTITION BY i.id % 2 ORDER BY i.i16 DESC NULLS FIRST)
+              FROM edge i WHERE i.id <= o.id ORDER BY i.id DESC LIMIT 1)
+FROM edge o ORDER BY o.id
+----
+INTEGER	BIGINT
+0	1
+1	1
+2	1
+3	2
+4	1
+5	1
+6	1
+7	4
+8	1
+9	3
+10	5
+11	4
+
+# A row number starts over on each binding and skips a binding whose input is empty.
+query II nosort
+SELECT o.id, (SELECT ROW_NUMBER() OVER (ORDER BY o.i16 NULLS FIRST, i.id)
+              FROM edge i WHERE i.id > o.id ORDER BY i.id DESC LIMIT 1)
+FROM edge o ORDER BY o.id
+----
+INTEGER	BIGINT
+0	11
+1	10
+2	9
+3	8
+4	7
+5	6
+6	5
+7	4
+8	3
+9	2
+10	1
+11	NULL
+
+# Slice the ranked rows only after computing the filtered prefix on the full binding.
+query II nosort
+SELECT o.id, (SELECT SUM(i.id) FILTER (WHERE i.id < o.id)
+                OVER (ORDER BY i.id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+              FROM edge i WHERE i.id <= o.id ORDER BY i.id DESC LIMIT 1 OFFSET 1)
+FROM edge o WHERE o.id < 7 ORDER BY o.id
+----
+INTEGER	HUGEINT
+0	NULL
+1	0
+2	1
+3	3
+4	6
+5	10
+6	15
+
+# AVG uses the exact integer sum for each prefix.
+query IR nosort
+SELECT o.id, (SELECT AVG(i.id) OVER (ORDER BY i.id DESC ROWS UNBOUNDED PRECEDING)
+              FROM edge i WHERE i.id >= o.id ORDER BY i.id LIMIT 1)
+FROM edge o WHERE o.id >= 8 ORDER BY o.id
+----
+INTEGER	DOUBLE
+8	9.5
+9	10
+10	10.5
+11	11
+
+# Window peers do not waive the scalar cardinality check.
+statement error More than one row returned by a subquery used as an expression
+SELECT (SELECT RANK() OVER (ORDER BY i.id % 2) FROM edge i WHERE i.id <= o.id)
+FROM edge o WHERE o.id = 2
+
+# Keyed reduction preserves NULL arguments and matches NULL binding keys.
+query II nosort
+SELECT o.id, (SELECT DISTINCT SUM(i.i32) FILTER (WHERE i.i16 IS NOT DISTINCT FROM o.i16)
+              OVER () FROM edge i)
+FROM edge o WHERE o.id < 3 OR o.i16 IS NULL OR o.id = 9 ORDER BY o.id
+----
+INTEGER	HUGEINT
+0	-2147483648
+1	2147483647
+2	0
+5	7
+8	7
+9	NULL
+
+# Reducing a nullable-result aggregate over an empty scan preserves scalar NULL.
+query IT nosort
+SELECT o.id, (SELECT DISTINCT MAX(i.URL) FILTER (WHERE i.URL = o.u) OVER () FROM empty i)
+FROM edge o WHERE o.id < 3 ORDER BY o.id
+----
+INTEGER	VARCHAR
+0	NULL
+1	NULL
+2	NULL
+
+# All rows of a binding are peers when the rank orders by the binding itself.
+query II nosort
+SELECT o.id, (SELECT DISTINCT RANK() OVER (ORDER BY o.i16) FROM edge i WHERE i.id <= o.id)
+FROM edge o WHERE o.id < 7 ORDER BY o.id
+----
+INTEGER	BIGINT
+0	1
+1	1
+2	1
+3	1
+4	1
+5	1
+6	1
+
+# DISTINCT collapses equal prefix results after the per-binding window runs.
+query II nosort
+SELECT o.id, (SELECT DISTINCT COUNT(*) FILTER (WHERE i.id > o.id)
+                OVER (ORDER BY i.id ROWS UNBOUNDED PRECEDING) FROM edge i WHERE i.id <= o.id)
+FROM edge o WHERE o.id < 4 ORDER BY o.id
+----
+INTEGER	BIGINT
+0	0
+1	0
+2	0
+3	0
+
+# The argument of a mixed mask can come from the binding rather than the scan.
+query II nosort
+SELECT o.id, (SELECT DISTINCT MAX(o.i16) FILTER (WHERE i.id < o.id) OVER () FROM edge i)
+FROM edge o WHERE o.id < 7 ORDER BY o.id
+----
+INTEGER	SMALLINT
+0	NULL
+1	32767
+2	0
+3	-1
+4	1
+5	NULL
+6	100

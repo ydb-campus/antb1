@@ -325,16 +325,23 @@ Existing aggregate types and argument rules apply. A scalar subquery as the enti
 window aggregate remains W11a. Bare EXISTS and IN subqueries in a window argument or key are
 BOOLEAN operands deferred to W11b.
 
-A scalar subquery can use an enclosing binding in the FILTER of a whole-partition window COUNT.
-Each window partitions by the complete binding tuple in addition to its written partition keys.
-WHERE determines the rows in each binding, while FILTER determines which of those rows COUNT reads.
+A scalar subquery can use enclosing bindings with RANK, ROW_NUMBER, and safe window aggregates
+over whole partitions or supported ROWS prefixes. Each window partitions by the complete binding
+tuple in addition to its written partition keys. WHERE determines the rows in each binding, while
+FILTER determines which of those rows the aggregate reads. Ranking peers are compared within each
+binding using the written ordering. For ROW_NUMBER and ROWS prefixes, add a unique order key when
+the result depends on the order of peers.
 The scalar still returns NULL for zero rows and checks for multiple rows after its window and any
 per-binding DISTINCT or slice. This path requires a replayable binding source, exact join key types
-and non-failing evaluation. A lone outer-only mask can share bindings by whether it is true. When
-DISTINCT selects only an unpartitioned COUNT(*) over a known nonempty scan, the planner can count
-matching rows directly for eligible comparisons. A general window plan without an eligible join key
-may buffer the full product of distinct bindings and inner rows. Correlated ranking, other aggregate
-functions and framed windows remain W11g/SQ17. Windows remain barriers to optimizer movement.
+and non-failing evaluation. Aggregates that can fail on a group or are sensitive to evaluation
+order, such as floating-point sums, variance and floating-point extrema over signed zeros, remain
+unsupported in this binding domain.
+A lone outer-only mask can share bindings by whether it is true. DISTINCT over an unpartitioned
+window aggregate on a scan can aggregate matching rows directly for eligible comparisons.
+COUNT(*) needs proof that the scan is nonempty, while a nullable-result aggregate can use a scanned
+column as its argument. A general window plan without an eligible join key
+may buffer the full product of distinct bindings and inner rows. Correlated EXISTS and membership
+subqueries that contain windows remain W11g/SQ17. Windows remain barriers to optimizer movement.
 
 Malformed grammar, illegal placement (WHERE, ON, GROUP BY or HAVING), ordinary nested windows, windows inside
 ordinary aggregates, and invalid core arguments are syntax/bind errors (exit 1). Valid deferred constructs are

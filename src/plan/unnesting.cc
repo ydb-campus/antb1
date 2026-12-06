@@ -3745,6 +3745,34 @@ bool ReadsEmptyScan(const LogicalNodePtr& input, bool recognize_zero_limit,
                        /*through_membership_marks=*/false, through_nonempty_groups) != nullptr;
 }
 
+bool OrderSensitiveAggregate(const AggregateCall& call) {
+  if (call.type != LogicalType::kDouble || call.kind == AggKind::kMin ||
+      call.kind == AggKind::kMax) {
+    return false;
+  }
+  // Integer and fixed-point AVG round an exact sum only after merging the groups.
+  return call.kind != AggKind::kAvg || !call.arg.has_value() ||
+         call.arg->type == LogicalType::kDouble;
+}
+
+bool SafeBindingWindow(const WindowCall& call) {
+  if (call.kind != WindowCall::Kind::kAggregate) {
+    return !call.frame.has_value();
+  }
+  if (!call.frame.has_value()) {
+    return false;
+  }
+  const AggregateCall aggregate{
+      .kind = call.aggregate,
+      .arg = call.arguments.empty() ? std::nullopt : std::optional{call.arguments.front()},
+      .type = call.type};
+  // The domain join may reorder rows or evaluate partitions an outer consumer skips.
+  // Window extrema can also keep the first of two floating-point zeros.
+  return !CanFailOnGroup(aggregate) &&
+         (call.type != LogicalType::kDouble ||
+          (call.aggregate == AggKind::kAvg && !OrderSensitiveAggregate(aggregate)));
+}
+
 // A derived table may hide a checked expression behind an ordinary column reference.
 const LogicalNode* FirstUnsafeInnerNode(const LogicalNodePtr& input, bool guarded,
                                         const std::set<const LogicalNode*>& existing_inputs,
@@ -3804,12 +3832,7 @@ const LogicalNode* FirstUnsafeInnerNode(const LogicalNodePtr& input, bool guarde
           return (!guarded || allow_safe_dependent) && !Traits(node.kind).single_match;
         } else if constexpr (std::is_same_v<Node, WindowNode>) {
           return binding_windows && !node.calls.empty() &&
-                 std::ranges::all_of(node.calls, [](const WindowCall& call) {
-                   return call.kind == WindowCall::Kind::kAggregate &&
-                          call.frame == WindowCall::Frame::kWholePartition &&
-                          (call.aggregate == AggKind::kCount ||
-                           call.aggregate == AggKind::kCountStar);
-                 });
+                 std::ranges::all_of(node.calls, SafeBindingWindow);
         } else {
           return guarded
                      ? (std::is_same_v<Node, ScanNode> || std::is_same_v<Node, ProjectNode> ||
@@ -5871,19 +5894,10 @@ arrow::Result<Rewritten> ExistsJoin(const Correlation& correlation) {
 }
 
 bool HasOrderSensitiveAggregate(const LogicalNodePtr& input) {
-  const auto sensitive = [](const AggregateCall& call) {
-    if (call.type != LogicalType::kDouble || call.kind == AggKind::kMin ||
-        call.kind == AggKind::kMax) {
-      return false;
-    }
-    // Integer and fixed-point AVG round an exact sum only after merging the groups.
-    return call.kind != AggKind::kAvg || !call.arg.has_value() ||
-           call.arg->type == LogicalType::kDouble;
-  };
-  const auto calls = [&]<typename Node>(const Node& node) {
+  const auto calls = []<typename Node>(const Node& node) {
     if constexpr (std::is_same_v<Node, AggregateNode> || std::is_same_v<Node, GroupAggregateNode> ||
                   std::is_same_v<Node, GroupingSetsNode>) {
-      return std::ranges::any_of(node.aggregates, sensitive);
+      return std::ranges::any_of(node.aggregates, OrderSensitiveAggregate);
     }
     return false;
   };
@@ -7459,10 +7473,9 @@ std::optional<BindingFilter> UseBindingFilterFlag(const LogicalNodePtr& node,
   return rewritten;
 }
 
-// DISTINCT over a single partition's count produces one row on a nonempty
-// scan. A mixed comparison in its mask can count just the matching rows.
-LogicalNodePtr DistinctWindowCount(const LogicalNodePtr& input, const std::set<ColumnId>& outer,
-                                   const LogicalNode& binding_source) {
+// DISTINCT over one partition can aggregate just the rows matching its mask.
+LogicalNodePtr DistinctWindowAggregate(const LogicalNodePtr& input, const std::set<ColumnId>& outer,
+                                       const LogicalNode& binding_source) {
   const auto* distinct = std::get_if<GroupAggregateNode>(input.get());
   if (distinct == nullptr || distinct->keys.size() != 1 || !distinct->aggregates.empty()) {
     return nullptr;
@@ -7478,8 +7491,10 @@ LogicalNodePtr DistinctWindowCount(const LogicalNodePtr& input, const std::set<C
     return nullptr;
   }
   const auto& call = window->calls.front();
-  if (call.aggregate != AggKind::kCount || !call.partition_by.empty() || !call.order_by.empty() ||
-      project->columns.front().id != call.id || call.arguments.size() != 1) {
+  if (call.kind != WindowCall::Kind::kAggregate ||
+      call.frame != WindowCall::Frame::kWholePartition || !call.partition_by.empty() ||
+      !call.order_by.empty() || project->columns.front().id != call.id ||
+      call.arguments.size() != 1) {
     return nullptr;
   }
   const auto* compute = std::get_if<ComputeNode>(window->input.get());
@@ -7488,24 +7503,44 @@ LogicalNodePtr DistinctWindowCount(const LogicalNodePtr& input, const std::set<C
     return nullptr;
   }
   const auto* scan = std::get_if<ScanNode>(compute->input.get());
-  const auto inner_rows = scan == nullptr ? 0 : scan->table->exact_row_count().value_or(0);
   const auto* mask = std::get_if<CaseExpr>(&compute->exprs.front()->node);
-  if (inner_rows <= 0 || mask == nullptr || mask->whens.size() != 1 ||
+  if (scan == nullptr || mask == nullptr || mask->whens.size() != 1 ||
       mask->whens.front() == nullptr || mask->otherwise != nullptr ||
       mask->thens.front() == nullptr) {
     return nullptr;
   }
-  const auto* counted = std::get_if<ConstantExpr>(&mask->thens.front()->node);
   const auto& condition = mask->whens.front();
-  if (counted == nullptr || std::holds_alternative<std::monostate>(counted->value.value) ||
-      !std::holds_alternative<PredicateExpr>(condition->node) ||
+  if (!std::holds_alternative<PredicateExpr>(condition->node) ||
       !SidesOf(*condition, outer).both()) {
     return nullptr;
   }
+  const auto inner_rows = scan->table->exact_row_count();
+  AggregateCall aggregate{.kind = call.aggregate,
+                          .type = call.type,
+                          .id = distinct->key_ids.front(),
+                          .span = call.span};
+  const auto& argument = *mask->thens.front();
+  if (call.aggregate == AggKind::kCount) {
+    // An empty window produces no row, whereas a scalar COUNT would emit zero.
+    const auto* counted = std::get_if<ConstantExpr>(&argument.node);
+    if (inner_rows.value_or(0) <= 0 || counted == nullptr ||
+        std::holds_alternative<std::monostate>(counted->value.value)) {
+      return nullptr;
+    }
+    aggregate.kind = AggKind::kCountStar;
+  } else {
+    // An empty filtered input and an empty window both give the scalar NULL.
+    // A scanned argument needs no computation before applying the filter.
+    const auto* column = std::get_if<ColumnExpr>(&argument.node);
+    if (column == nullptr || !std::ranges::contains(scan->ids, column->id)) {
+      return nullptr;
+    }
+    aggregate.arg = BoundColumn{.id = column->id, .name = argument.name, .type = argument.type};
+  }
   if (!AsKey(*condition, outer)) {
-    // For a small product, the window avoids a grouped count and its join back.
+    // For a small product, the window avoids a grouped aggregate and its join back.
     const auto rows = EstimateRows(binding_source);
-    if (rows && Int128{*rows} * inner_rows < kMinRestrictionRows) {
+    if (rows && inner_rows && Int128{*rows} * *inner_rows < kMinRestrictionRows) {
       return nullptr;
     }
   }
@@ -7517,12 +7552,8 @@ LogicalNodePtr DistinctWindowCount(const LogicalNodePtr& input, const std::set<C
       .predicates = {{.kind = Predicate::Kind::kIsTrue,
                       .column = BoundColumn{.id = pred_id, .type = LogicalType::kBoolean}}},
       .span = call.span});
-  return Make(AggregateNode{.input = matched,
-                            .aggregates = {{.kind = AggKind::kCountStar,
-                                            .type = call.type,
-                                            .id = distinct->key_ids.front(),
-                                            .span = call.span}},
-                            .span = distinct->span});
+  return Make(AggregateNode{
+      .input = matched, .aggregates = {std::move(aggregate)}, .span = distinct->span});
 }
 
 arrow::Result<Rewritten> CorrelatedDomainJoin(const Correlation& correlation,
@@ -7576,12 +7607,12 @@ arrow::Result<Rewritten> CorrelatedDomainJoin(const Correlation& correlation,
                      "with a potentially failing or order-sensitive set-operation input");
   }
   if (binding_windows && Traits(dependent.kind).single_match) {
-    if (auto aggregate = DistinctWindowCount(dependent.right, correlation.outer, *source)) {
-      auto counted = dependent;
-      counted.kind = JoinKind::kOneRow;
-      counted.right = std::move(aggregate);
+    if (auto aggregate = DistinctWindowAggregate(dependent.right, correlation.outer, *source)) {
+      auto scalar = dependent;
+      scalar.kind = JoinKind::kOneRow;
+      scalar.right = std::move(aggregate);
       const Correlation value_correlation{
-          .join = counted,
+          .join = scalar,
           .mode = Mode::kValue,
           .outer = correlation.outer,
           .last_id = correlation.last_id,
@@ -7592,7 +7623,7 @@ arrow::Result<Rewritten> CorrelatedDomainJoin(const Correlation& correlation,
           .exact_nested_bindings = correlation.exact_nested_bindings};
       LogicalNodePtr declined;
       if (const auto spine =
-              Descend(value_correlation.mode, counted.right, &declined, value_correlation.outer)) {
+              Descend(value_correlation.mode, scalar.right, &declined, value_correlation.outer)) {
         const auto last_id = correlation.last_id;
         const auto reports =
             correlation.report == nullptr ? 0 : correlation.report->join_backs.size();
@@ -8049,7 +8080,7 @@ arrow::Result<Rewritten> UnnestJoin(DependentJoinNode join, ColumnId& last_id,
     out = Rewritten{.node = EmptyExistence(correlation), .right = nullptr};
   } else if (binding_windows) {
     // Keep windows intact on the ordinary descent. The domain path either
-    // proves a count replacement or preserves each window's input for every binding.
+    // proves an aggregate replacement or preserves each window's input for every binding.
     const bool slices = HasCorrelatedSlice(join.right);
     ARROW_ASSIGN_OR_RAISE(out, CorrelatedDomainJoin(correlation, /*carry_through_joins=*/true,
                                                     /*mixed_grouping=*/false, slices,
