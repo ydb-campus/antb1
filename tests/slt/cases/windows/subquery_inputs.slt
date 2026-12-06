@@ -1090,3 +1090,514 @@ INTEGER	DOUBLE
 5	19999999999998.6
 6	19999999999998.6
 7	16666666666665
+
+# EXISTS counts distinct rank values after the window, with ties sharing one rank.
+query I nosort
+SELECT o.id FROM edge o
+WHERE EXISTS (SELECT DISTINCT RANK() OVER (ORDER BY i.id % 2)
+              FROM edge i WHERE i.id <= o.id OFFSET 1)
+ORDER BY o.id
+----
+INTEGER
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+
+# A marked NOT EXISTS observes whether each binding has a row beyond the offset.
+query II nosort
+SELECT o.id, CASE WHEN NOT EXISTS (
+                 SELECT DISTINCT ROW_NUMBER() OVER (ORDER BY i.id)
+                 FROM edge i WHERE i.id > o.id OFFSET 1)
+              THEN 1 ELSE 0 END
+FROM edge o ORDER BY o.id
+----
+INTEGER	INTEGER
+0	0
+1	0
+2	0
+3	0
+4	0
+5	0
+6	0
+7	0
+8	0
+9	0
+10	1
+11	1
+
+# LIMIT zero removes every witness, including for a binding with window rows.
+query I nosort
+SELECT o.id FROM edge o
+WHERE NOT EXISTS (SELECT DISTINCT ROW_NUMBER() OVER (ORDER BY i.id)
+                  FROM edge i WHERE i.id < o.id LIMIT 0)
+ORDER BY o.id
+----
+INTEGER
+0
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+
+# Membership uses the ranks in the selected slice of each binding.
+query I nosort
+SELECT o.id FROM edge o
+WHERE o.id IN (SELECT RANK() OVER (ORDER BY i.id)
+               FROM edge i WHERE i.id <= o.id ORDER BY i.id DESC LIMIT 1 OFFSET 1)
+ORDER BY o.id
+----
+INTEGER
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+
+# NOT IN sees a NULL window result for a nonempty binding, and keeps NULL probes on an empty set.
+query I nosort
+SELECT o.id FROM edge o
+WHERE o.i16 NOT IN (SELECT MIN(i.i16) OVER () FROM edge i
+                    WHERE i.id > o.id AND i.id <= 8 AND i.i16 IS NULL)
+ORDER BY o.id
+----
+INTEGER
+8
+9
+10
+11
+
+# Unsliced marks distinguish a NULL item from an empty set after the window.
+query II nosort
+SELECT o.id, CASE
+  WHEN o.i16 IN (SELECT MIN(i.i16) OVER (PARTITION BY i.id)
+                 FROM edge i WHERE i.id >= o.id AND i.id < 9) THEN 1
+  WHEN o.i16 NOT IN (SELECT MIN(i.i16) OVER (PARTITION BY i.id)
+                     FROM edge i WHERE i.id >= o.id AND i.id < 9) THEN 0
+  ELSE -1 END
+FROM edge o ORDER BY o.id
+----
+INTEGER	INTEGER
+0	1
+1	1
+2	1
+3	1
+4	1
+5	-1
+6	1
+7	1
+8	-1
+9	0
+10	0
+11	0
+
+# OFFSET selects a single result after both the prefix and its FILTER have run.
+query II nosort
+SELECT o.id, CASE
+  WHEN o.i16 IN (SELECT MIN(i.i16) FILTER (WHERE i.id < o.id)
+                        OVER (ORDER BY i.id DESC ROWS UNBOUNDED PRECEDING)
+                 FROM edge i WHERE i.id <= o.id ORDER BY i.id DESC LIMIT 1 OFFSET 1) THEN 1
+  WHEN o.i16 NOT IN (SELECT MIN(i.i16) FILTER (WHERE i.id < o.id)
+                            OVER (ORDER BY i.id DESC ROWS UNBOUNDED PRECEDING)
+                     FROM edge i WHERE i.id <= o.id ORDER BY i.id DESC LIMIT 1 OFFSET 1) THEN 0
+  ELSE -1 END
+FROM edge o ORDER BY o.id
+----
+INTEGER	INTEGER
+0	0
+1	0
+2	0
+3	0
+4	0
+5	-1
+6	-1
+7	0
+8	-1
+9	-1
+10	0
+11	0
+
+# Repeated and NULL bindings share window input, while the probe value can vary within a binding.
+query II nosort
+SELECT o.id, CASE WHEN o.id % 4 = ANY (
+    SELECT ROW_NUMBER() OVER (ORDER BY i.id)
+    FROM edge i WHERE i.i16 IS NOT DISTINCT FROM o.i16)
+  THEN 1 ELSE 0 END
+FROM edge o ORDER BY o.id
+----
+INTEGER	INTEGER
+0	0
+1	1
+2	0
+3	0
+4	0
+5	1
+6	0
+7	0
+8	0
+9	1
+10	0
+11	0
+
+# A reduced aggregate still yields a NULL item when its mask matches no row.
+query II nosort
+SELECT o.id, CASE
+  WHEN o.i16 IN (SELECT MIN(i.i16) FILTER (WHERE i.id = o.i16) OVER () FROM edge i) THEN 1
+  WHEN o.i16 NOT IN (SELECT MIN(i.i16) FILTER (WHERE i.id = o.i16) OVER () FROM edge i) THEN 0
+  ELSE -1 END
+FROM edge o ORDER BY o.id
+----
+INTEGER	INTEGER
+0	-1
+1	-1
+2	0
+3	-1
+4	0
+5	-1
+6	-1
+7	-1
+8	-1
+9	-1
+10	-1
+11	0
+
+# A physically empty scan produces an empty membership set, including for a NULL probe.
+query I nosort
+SELECT o.id FROM edge o
+WHERE o.u NOT IN (SELECT MAX(i.URL) FILTER (WHERE i.URL = o.u) OVER () FROM empty i)
+ORDER BY o.id
+----
+INTEGER
+0
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+
+# A window over mixed grouping sets sees the empty group even when the binding has no input.
+query I nosort
+SELECT o.id FROM edge o
+WHERE 2 IN (SELECT ROW_NUMBER() OVER (ORDER BY COUNT(*), i.i16)
+            FROM edge i WHERE i.id < o.id GROUP BY GROUPING SETS ((), (i.i16)))
+ORDER BY o.id
+----
+INTEGER
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+
+# A partitioned MAX can still yield multiple DISTINCT values before EXISTS applies OFFSET.
+query I nosort
+SELECT o.id FROM edge o
+WHERE EXISTS (SELECT DISTINCT MAX(i.i16) OVER (PARTITION BY i.id % 2)
+              FROM edge i WHERE i.id <= o.id OFFSET 1)
+ORDER BY o.id
+----
+INTEGER
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+
+# A grouped window FILTER can consume a correlated EXISTS over another window.
+query II nosort
+SELECT o.i16, COUNT(*) FILTER (
+  WHERE EXISTS (SELECT RANK() OVER () FROM edge i WHERE i.i16 = o.i16)) OVER ()
+FROM edge o GROUP BY o.i16 ORDER BY o.i16
+----
+SMALLINT	BIGINT
+-32768	10
+-12345	10
+-100	10
+-1	10
+0	10
+1	10
+7	10
+100	10
+12345	10
+32767	10
+NULL	10
+
+# An unsliced prefix mark derives match and NULL from the same window evaluation.
+query II nosort
+SELECT o.id, CASE WHEN o.i16 IN (
+    SELECT MIN(i.i16) FILTER (WHERE i.id < o.id)
+      OVER (ORDER BY i.id ROWS UNBOUNDED PRECEDING)
+    FROM edge i WHERE i.id <= o.id)
+  THEN 1 ELSE 0 END
+FROM edge o ORDER BY o.id
+----
+INTEGER	INTEGER
+0	0
+1	0
+2	0
+3	0
+4	0
+5	0
+6	0
+7	0
+8	0
+9	0
+10	0
+11	0
+
+# A nonempty scan contributes the singleton zero when a COUNT mask matches nothing.
+query I nosort
+SELECT o.id FROM edge o
+WHERE 0 IN (SELECT COUNT(*) FILTER (WHERE i.id < o.id) OVER () FROM edge i)
+ORDER BY o.id
+----
+INTEGER
+0
+
+query I nosort
+SELECT o.id FROM edge o
+WHERE 0 NOT IN (SELECT COUNT(*) FILTER (WHERE i.id < o.id) OVER () FROM edge i)
+ORDER BY o.id
+----
+INTEGER
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+
+# A WHERE anti join sees the NULL selected by the slice. It keeps a NULL probe
+# when its sliced binding is empty.
+query I nosort
+SELECT o.id FROM edge o
+WHERE o.i16 NOT IN (
+  SELECT MIN(i.i16) OVER (ORDER BY i.id ROWS UNBOUNDED PRECEDING)
+  FROM edge i WHERE i.id > o.id AND i.id <= 8 ORDER BY i.id LIMIT 1)
+ORDER BY o.id
+----
+INTEGER
+0
+1
+2
+3
+6
+8
+9
+10
+11
+
+# An unsliced prefix can expose both NULL and non-NULL items to the anti join.
+query I nosort
+SELECT o.id FROM edge o
+WHERE o.i16 NOT IN (
+  SELECT MIN(i.i16) OVER (ORDER BY i.id ROWS UNBOUNDED PRECEDING)
+  FROM edge i WHERE i.id > o.id AND i.id <= 8)
+ORDER BY o.id
+----
+INTEGER
+0
+1
+2
+3
+6
+8
+9
+10
+11
+
+# Adding the offset to this limit exceeds BIGINT.
+query I nosort
+SELECT o.id FROM edge o
+WHERE o.id IN (SELECT ROW_NUMBER() OVER (ORDER BY i.id)
+               FROM edge i WHERE i.id <= o.id ORDER BY i.id
+               LIMIT 9223372036854775807 OFFSET 1)
+ORDER BY o.id
+----
+INTEGER
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+
+# No binding can produce a row past this offset.
+query I nosort
+SELECT o.id FROM edge o
+WHERE NOT EXISTS (SELECT DISTINCT RANK() OVER (ORDER BY i.id)
+                  FROM edge i WHERE i.id <= o.id OFFSET 9223372036854775807)
+ORDER BY o.id
+----
+INTEGER
+0
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+
+# DISTINCT applies to the whole tuple, so the extra column can leave a witness after OFFSET.
+query I nosort
+SELECT o.id FROM edge o
+WHERE EXISTS (SELECT DISTINCT MAX(i.id) OVER (), i.id
+              FROM edge i WHERE i.id < o.id OFFSET 1)
+ORDER BY o.id
+----
+INTEGER
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+
+# A positive LIMIT can keep the first witness even when there is no OFFSET.
+query I nosort
+SELECT o.id FROM edge o
+WHERE EXISTS (SELECT RANK() OVER (ORDER BY i.id)
+              FROM edge i WHERE i.id < o.id LIMIT 1)
+ORDER BY o.id
+----
+INTEGER
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+
+# With no slice, an existence join must also handle DISTINCT over several output columns.
+query I nosort
+SELECT o.id FROM edge o
+WHERE EXISTS (SELECT DISTINCT RANK() OVER (ORDER BY i.id), i.i16
+              FROM edge i WHERE i.id < o.id)
+ORDER BY o.id
+----
+INTEGER
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+
+# A filtered COUNT of a nullable column still excludes NULL arguments.
+query I nosort
+SELECT o.id FROM edge o
+WHERE o.id IN (SELECT DISTINCT COUNT(i.i16) FILTER (WHERE i.id <= o.id) OVER ()
+               FROM edge i)
+ORDER BY o.id
+----
+INTEGER
+5
+6
+7
+
+# A composite mask and a computed argument must survive the aggregate fallback.
+query I nosort
+SELECT o.id FROM edge o
+WHERE o.i16 NOT IN (
+  SELECT MIN(i.i16 % 2) FILTER (WHERE i.id <= o.id AND i.i16 <> 0) OVER ()
+  FROM edge i)
+ORDER BY o.id
+----
+INTEGER
+0
+1
+4
+6
+7
+9
+10
+11
+
+# A slice in the input of an unsliced membership window affects the rows it ranks.
+query II nosort
+SELECT o.id, CASE WHEN o.id IN (
+  SELECT RANK() OVER (ORDER BY i.id)
+  FROM (SELECT id FROM edge ORDER BY id DESC LIMIT 6) i
+  WHERE i.id <= o.id)
+  THEN 1 ELSE 0 END
+FROM edge o ORDER BY o.id
+----
+INTEGER	INTEGER
+0	0
+1	0
+2	0
+3	0
+4	0
+5	0
+6	0
+7	0
+8	0
+9	0
+10	0
+11	0

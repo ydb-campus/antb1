@@ -7826,10 +7826,6 @@ arrow::Result<Binder::SubqueryBlock> Binder::BindSubqueryBlock(const SubqueryCon
         return forwarded_aggregate_ids_.contains(id) ||
                std::ranges::contains(forwarded_aggregates, id);
       });
-  if (correlated && !form.scalar() && sql::WindowSpan(*form.subquery->query)) {
-    return UnsupportedError("W11g/SQ17: correlated window compositions are not supported",
-                            form.subquery->op_span);
-  }
   if (correlated && (window_operand || window_consumer)) {
     bool floating_binding = false;
     for (const ColumnId id : free) {
@@ -10687,10 +10683,6 @@ arrow::Status Binder::GateCorrelatedExists() const {
   }
   if (!correlated) {
     return arrow::Status::OK();
-  }
-  if (sql::WindowSpan(stmt_)) {
-    return UnsupportedError("W11g/SQ17: window-containing correlated subplans are not supported",
-                            exists_->op_span);
   }
   if (exists_->refuse_above_aggregation) {
     return Reject(Rejection{.span = exists_->op_span,
