@@ -179,6 +179,36 @@ TEST(UnnestingTest, UnsupportedWindowInCorrelatedInputIsABarrier) {
   }
 }
 
+TEST(UnnestingTest, WindowCountReductionUsesInputCardinalityProofs) {
+  const Catalog catalog = MakeCatalog();
+  for (const auto& [sql, keep_window] : {
+           std::pair{"SELECT (SELECT DISTINCT COUNT(*) FILTER (WHERE i.i16 < o.i16) OVER () "
+                     "FROM t i) FROM u o",
+                     false},
+           std::pair{"SELECT (SELECT DISTINCT COUNT(*) FILTER (WHERE i.i16 < o.i16) OVER () "
+                     "FROM u i) FROM t o",
+                     true},
+           std::pair{"SELECT (SELECT DISTINCT COUNT(*) FILTER (WHERE i.i16 < o.i16) OVER () "
+                     "FROM t i) FROM ok o",
+                     true},
+           std::pair{"SELECT (SELECT DISTINCT COUNT(*) FILTER (WHERE i.i16 < (o.i16 % 3)) OVER () "
+                     "FROM t i) FROM u o",
+                     true},
+       }) {
+    SCOPED_TRACE(sql);
+    auto plan = BindSql(sql, catalog);
+    ASSERT_TRUE(plan.ok()) << plan.status().ToString();
+    UnnestReport report{.join_backs = {{}}};
+    const auto out = Unnest(plan->root, kBuildSideRatio, &report);
+    ASSERT_TRUE(out.ok()) << out.status().ToString();
+    const std::string tree = TreeText(*out);
+    EXPECT_EQ(tree.contains("Window ["), keep_window) << tree;
+    if (keep_window) {
+      EXPECT_EQ(report.join_backs.size(), 1U);
+    }
+  }
+}
+
 // ADR 0041's SQ8: a dependent mark is lifted as a semi join is -- an `=` key, an IS NOT DISTINCT
 // FROM key (NULL-equal), a residual over both sides and an outer-only one (a residual, never a
 // filter on the outer rows, whose marks it would lose), the inner-only conjunct left below -- into
