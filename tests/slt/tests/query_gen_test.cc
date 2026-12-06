@@ -146,6 +146,7 @@ bool HasSubquery(const GeneratedQuery& q) {
          q.features.Has(Feature::kCorrelatedWindowInputs) ||
          q.features.Has(Feature::kCorrelatedWindowConsumers) ||
          q.features.Has(Feature::kEnclosingWindowFilter) ||
+         q.features.Has(Feature::kCorrelatedScalarWindows) ||
          q.features.Has(Feature::kCorrelatedExistsMark);
 }
 
@@ -379,6 +380,30 @@ TEST(QueryGenerator, EnclosingWindowFiltersGeneratePartialAndUnrestrictedMasks) 
   EXPECT_TRUE(partial);
   EXPECT_TRUE(outer_only);
   EXPECT_TRUE(keyed);
+}
+
+TEST(QueryGenerator, CorrelatedScalarWindowsCoverRankingAndAggregates) {
+  const auto tables = BoundedMembershipTables();
+  const auto with = MakeOver(tables, 519, {.supported = kSupportedFeatures, .target_percent = 0});
+  const auto without =
+      MakeOver(tables, 519,
+               {.supported = kSupportedFeatures.Minus({Feature::kCorrelatedScalarWindows}),
+                .target_percent = 0});
+  FeatureSet seen;
+  for (uint64_t i = 0; i < 5000; ++i) {
+    const auto query = with.Generate(i);
+    if (!query.features.Has(Feature::kCorrelatedScalarWindows)) {
+      EXPECT_EQ(query.sql, without.Generate(i).sql) << i;
+      continue;
+    }
+    EXPECT_TRUE(sql::Parse(query.sql).has_value()) << query.sql;
+    EXPECT_TRUE(query.sql.contains("ORDER BY n DESC LIMIT 1") ||
+                query.sql.contains("SELECT DISTINCT SUM("))
+        << query.sql;
+    seen.Add(query.features);
+  }
+  EXPECT_TRUE(seen.Contains({Feature::kWindowRank, Feature::kWindowRowNumber, Feature::kSum,
+                             Feature::kWindowRowsPrefix}));
 }
 
 TEST(QueryGenerator, CorrelatedAggregateFiltersHaveAnIndependentStream) {
@@ -7164,7 +7189,7 @@ TEST(QueryGenerator, CorrelatedExistsMarksAreBlocksInTheirPlaces) {
                      Feature::kCorrelatedEmptyValue, Feature::kCorrelatedConditionValue,
                      Feature::kCorrelatedItemValue, Feature::kCorrelatedExistsBlock,
                      Feature::kCorrelatedWindowInputs, Feature::kCorrelatedWindowConsumers,
-                     Feature::kEnclosingWindowFilter}),
+                     Feature::kEnclosingWindowFilter, Feature::kCorrelatedScalarWindows}),
                 .target_percent = 0});
   std::map<std::string, int> places;
   std::map<std::string, int> forms;  // of a filter's conjunct, and of a CASE's condition
