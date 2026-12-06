@@ -343,10 +343,14 @@ column as its argument, even when the planner has no estimate for the scan.
 A general window plan without an eligible join key may buffer the full product of distinct
 bindings and inner rows. Correlated EXISTS and membership subqueries use the same binding rules
 for supported windows. DISTINCT and per-binding LIMIT and OFFSET apply after the window.
-Repeatable window results can use keyed membership lookups. Membership marks over slices or
-tie-sensitive windows derive their match and NULL results from a single evaluation. Membership
-can also reduce an eligible filtered whole-partition window to an aggregate when the scan is
-known nonempty. EXISTS can fold an offset past the only possible distinct value of a
+Keyed membership lookups can replay a window when its output set is stable. Examples include
+RANK, safe whole-partition aggregates, and a projection of ROW_NUMBER alone, which contributes
+the same ordinals in each partition even when peers can exchange positions. Membership marks
+over slices or tie-sensitive windows derive their match and NULL results from one evaluation.
+This path can compare each distinct probe value in a binding with every selected row in that
+binding. The planner can reduce an eligible filtered whole-partition window to an aggregate
+when the scan is known nonempty. EXISTS can skip a safe window whose values do not affect the
+presence of a witness, or fold an offset past the only possible distinct value of a
 whole-partition window. Windows remain barriers to optimizer movement.
 
 Malformed grammar, illegal placement (WHERE, ON, GROUP BY or HAVING), ordinary nested windows, windows inside

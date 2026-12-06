@@ -1382,3 +1382,110 @@ INTEGER	INTEGER
 9	0
 10	0
 11	0
+
+# A nonempty scan contributes the singleton zero when a COUNT mask matches nothing.
+query I nosort
+SELECT o.id FROM edge o
+WHERE 0 IN (SELECT COUNT(*) FILTER (WHERE i.id < o.id) OVER () FROM edge i)
+ORDER BY o.id
+----
+INTEGER
+0
+
+query I nosort
+SELECT o.id FROM edge o
+WHERE 0 NOT IN (SELECT COUNT(*) FILTER (WHERE i.id < o.id) OVER () FROM edge i)
+ORDER BY o.id
+----
+INTEGER
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+
+# A WHERE anti join sees the NULL selected by the slice. It keeps a NULL probe
+# when its sliced binding is empty.
+query I nosort
+SELECT o.id FROM edge o
+WHERE o.i16 NOT IN (
+  SELECT MIN(i.i16) OVER (ORDER BY i.id ROWS UNBOUNDED PRECEDING)
+  FROM edge i WHERE i.id > o.id AND i.id <= 8 ORDER BY i.id LIMIT 1)
+ORDER BY o.id
+----
+INTEGER
+0
+1
+2
+3
+6
+8
+9
+10
+11
+
+# An unsliced prefix can expose both NULL and non-NULL items to the anti join.
+query I nosort
+SELECT o.id FROM edge o
+WHERE o.i16 NOT IN (
+  SELECT MIN(i.i16) OVER (ORDER BY i.id ROWS UNBOUNDED PRECEDING)
+  FROM edge i WHERE i.id > o.id AND i.id <= 8)
+ORDER BY o.id
+----
+INTEGER
+0
+1
+2
+3
+6
+8
+9
+10
+11
+
+# Adding the offset to this limit exceeds BIGINT.
+query I nosort
+SELECT o.id FROM edge o
+WHERE o.id IN (SELECT ROW_NUMBER() OVER (ORDER BY i.id)
+               FROM edge i WHERE i.id <= o.id ORDER BY i.id
+               LIMIT 9223372036854775807 OFFSET 1)
+ORDER BY o.id
+----
+INTEGER
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+
+# No binding can produce a row past this offset.
+query I nosort
+SELECT o.id FROM edge o
+WHERE NOT EXISTS (SELECT DISTINCT RANK() OVER (ORDER BY i.id)
+                  FROM edge i WHERE i.id <= o.id OFFSET 9223372036854775807)
+ORDER BY o.id
+----
+INTEGER
+0
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11

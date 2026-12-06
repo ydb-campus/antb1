@@ -216,8 +216,8 @@ std::optional<ColumnId> WidenedColumn(const Expr& expr) {
   return std::nullopt;
 }
 
-// LIMIT and windows can choose different tied rows on a second evaluation; neither may be cloned
-// into an independently evaluated decorrelation domain (ADRs 0030 and 0043).
+// A generic clone must preserve row identity and values. LIMIT and windows can choose different
+// tied rows on replay. A membership set can use the narrower CanReplayWindowMembership proof.
 bool UnsafeToClone(const LogicalNodePtr& node) {
   if (node == nullptr) {
     return false;
@@ -6287,6 +6287,12 @@ int64_t GuaranteedGroupingRows(const LogicalNode& node) {
   return 0;
 }
 
+bool SkippableExistenceValues(const LogicalNode& node, bool binding_windows) {
+  return std::holds_alternative<ProjectNode>(node) || std::holds_alternative<ComputeNode>(node) ||
+         (binding_windows &&
+          (std::holds_alternative<SortNode>(node) || std::holds_alternative<WindowNode>(node)));
+}
+
 // Evaluate each correlated operation for the complete binding tuple.
 class DomainBindings {
  public:
@@ -6309,10 +6315,10 @@ class DomainBindings {
   arrow::Result<Rows> Apply(const LogicalNodePtr& node, int64_t witness_limit = 0,
                             bool preserve_payload = false) {
     const bool existence = witness_limit == 1;
-    if ((mixed_grouping_ || slices_) && existence && !preserve_payload &&
-        (std::holds_alternative<ProjectNode>(*node) ||
-         std::holds_alternative<ComputeNode>(*node))) {
-      // The witness may contain just the binding IDs after counting an OFFSET.
+    if ((mixed_grouping_ || slices_ || binding_windows_) && existence && !preserve_payload &&
+        SkippableExistenceValues(*node, binding_windows_)) {
+      // These stages preserve the existence of a witness. DISTINCT and
+      // set operations still request their payload, and OFFSET counts rows.
       return Apply(InputsOf(*node).front(), witness_limit);
     }
     if (FreeVariables(*node).empty()) {
@@ -6564,9 +6570,8 @@ class DomainBindings {
     if (existence && !empty) {
       auto input = limit.input;
       // The order and selected values cannot affect the number of witnesses.
-      while (std::holds_alternative<ProjectNode>(*input) ||
-             std::holds_alternative<SortNode>(*input) ||
-             std::holds_alternative<ComputeNode>(*input)) {
+      while (SkippableExistenceValues(*input, binding_windows_) ||
+             std::holds_alternative<SortNode>(*input)) {
         input = InputsOf(*input).front();
       }
       ARROW_ASSIGN_OR_RAISE(auto rows, Apply(input, limit.offset == 0 ? 1 : 0));
@@ -7504,6 +7509,7 @@ std::optional<BindingFilter> UseBindingFilterFlag(const LogicalNodePtr& node,
   return rewritten;
 }
 
+// Match the single window result before testing the argument or its FILTER.
 const WindowNode* ProjectedWholeWindow(const ProjectNode* project) {
   if (project == nullptr || project->columns.size() != 1 ||
       std::ranges::any_of(project->constants, &std::optional<Constant>::has_value)) {
@@ -7711,6 +7717,28 @@ arrow::Result<Rewritten> CorrelatedDomainJoin(const Correlation& correlation,
   const bool existence = correlation.mode == Mode::kLift && !dependent.membership;
   if (binding_windows && existence && WindowDistinctOffsetIsEmpty(dependent.right)) {
     return Rewritten{.node = EmptyExistence(correlation), .right = nullptr};
+  }
+  if (binding_windows && existence && !slices) {
+    auto input = dependent.right;
+    while (SkippableExistenceValues(*input, /*binding_windows=*/true)) {
+      input = InputsOf(*input).front();
+    }
+    // The full safety proof above covers the discarded expressions. Prefer a
+    // direct existence join when the remaining input has a liftable shape.
+    LogicalNodePtr declined;
+    if (input != dependent.right) {
+      if (const auto spine = Descend(Mode::kLift, input, &declined, correlation.outer)) {
+        const auto last_id = correlation.last_id;
+        auto lifted = LiftJoin(correlation, *spine);
+        const auto error = GetSqlError(lifted.status());
+        const bool unresolved =
+            lifted.ok() && lifted->right != nullptr && !FreeVariables(*lifted->right).empty();
+        if (!unresolved && (!error || error->kind() != SqlErrorDetail::Kind::kUnsupported)) {
+          return lifted;
+        }
+        correlation.last_id = last_id;
+      }
+    }
   }
   if (mixed_grouping && existence && GuaranteedGroupingRows(*dependent.right) > 0) {
     return Rewritten{.node = FixedExistence(correlation, true), .right = nullptr};

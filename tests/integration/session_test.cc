@@ -757,18 +757,33 @@ TEST(Session, WindowMembershipRequiresSafeBindingEvaluation) {
   auto session = NewSession();
   ASSERT_NE(session, nullptr);
   ASSERT_TRUE(session->RegisterParquet("edge", {Fixture("edge.parquet")}).ok());
-  for (const char* query : {
-           "SELECT o.id FROM edge o WHERE EXISTS "
-           "(SELECT DISTINCT SUM(i.d) OVER () FROM edge i WHERE i.id <= o.id OFFSET 1)",
-           "SELECT o.id FROM edge o WHERE o.i16 IN "
-           "(SELECT MIN(CAST(i.i32 AS SMALLINT)) OVER () FROM edge i WHERE i.id <= o.id)",
+  for (const auto& [query, reason] : {
+           std::pair{"SELECT o.id FROM edge o WHERE EXISTS "
+                     "(SELECT DISTINCT SUM(i.d) OVER () FROM edge i WHERE i.id <= o.id OFFSET 1)",
+                     "W11g/SQ17"},
+           std::pair{"SELECT o.id FROM edge o WHERE o.i16 IN "
+                     "(SELECT MIN(CAST(i.i32 AS SMALLINT)) OVER () FROM edge i WHERE i.id <= o.id)",
+                     "W11g/SQ17"},
+           std::pair{"SELECT o.id FROM edge o WHERE EXISTS "
+                     "(SELECT RANK() OVER (ORDER BY i.id) FROM edge i WHERE i.d = o.d)",
+                     "unsupported binding type or scope"},
+           std::pair{"SELECT o.id FROM edge o WHERE o.i16 IN "
+                     "(SELECT MIN(i.i16) OVER () FROM edge i WHERE i.d = o.d)",
+                     "unsupported binding type or scope"},
+           std::pair{"SELECT o.id FROM edge o WHERE o.d IN "
+                     "(SELECT MIN(i.i16) OVER () FROM edge i WHERE i.id <= o.id)",
+                     "no DOUBLE join keys"},
+           std::pair{"SELECT o.id FROM edge o WHERE EXISTS "
+                     "(SELECT RANK() OVER (ORDER BY CAST(i.i32 AS SMALLINT)) "
+                     "FROM edge i WHERE i.id <= o.id)",
+                     "W11g/SQ17"},
        }) {
     const auto result = session->Execute(query);
     ASSERT_FALSE(result.ok()) << query;
     const auto detail = plan::GetSqlError(result.status());
     ASSERT_NE(detail, nullptr) << result.status();
     EXPECT_EQ(detail->kind(), plan::SqlErrorDetail::Kind::kUnsupported) << result.status();
-    EXPECT_TRUE(result.status().message().contains("W11g/SQ17")) << result.status();
+    EXPECT_TRUE(result.status().message().contains(reason)) << result.status();
   }
 }
 
@@ -803,24 +818,79 @@ TEST(Session, WindowMembershipUsesKeyedLookupsAndReducesRepeatedValues) {
   const auto ordinal_count = Count(*session, ordinals);
   ASSERT_TRUE(ordinal_count.ok()) << ordinal_count.status();
   EXPECT_EQ(*ordinal_count, *range_count);
-  const auto reduced =
-      Count(*session,
-            "SELECT COUNT(*) FROM fleet o WHERE o.fl_row IN "
-            "(SELECT MIN(i.fl_row) FILTER (WHERE i.fl_row = o.fl_row) OVER () FROM fleet i)");
-  ASSERT_TRUE(reduced.ok()) << reduced.status();
-  EXPECT_EQ(*reduced, *expected);
+  const auto tied_plan = session->Explain(
+      "SELECT CASE WHEN o.fl_row IN "
+      "(SELECT CASE WHEN i.fl_row = 0 THEN ROW_NUMBER() OVER (ORDER BY i.fl_zone) "
+      "ELSE i.fl_row END FROM fleet i WHERE i.fl_zone = o.fl_zone) THEN 1 ELSE 0 END FROM fleet o");
+  ASSERT_TRUE(tied_plan.ok()) << tied_plan.status();
+  EXPECT_FALSE(tied_plan->contains("Join MARK")) << *tied_plan;
+  EXPECT_TRUE(tied_plan->contains("membership_candidate")) << *tied_plan;
+
+  for (const char* fn : {"MIN", "SUM"}) {
+    const auto sql = std::format(
+        "SELECT COUNT(*) FROM fleet o WHERE o.fl_row IN "
+        "(SELECT {}(i.fl_row) FILTER (WHERE i.fl_row = o.fl_row) OVER () FROM fleet i)",
+        fn);
+    const auto reduced_plan = session->Explain(sql);
+    ASSERT_TRUE(reduced_plan.ok()) << reduced_plan.status();
+    EXPECT_FALSE(reduced_plan->contains("Window [")) << *reduced_plan;
+    const auto reduced = Count(*session, sql);
+    ASSERT_TRUE(reduced.ok()) << reduced.status();
+    EXPECT_EQ(*reduced, *expected);
+  }
+  const std::string inequality =
+      "SELECT COUNT(*) FROM fleet o WHERE o.fl_row < 64 AND o.fl_row IN "
+      "(SELECT COUNT(*) FILTER (WHERE i.fl_row < o.fl_row) OVER () FROM fleet i)";
+  const auto inequality_plan = session->Explain(inequality);
+  ASSERT_TRUE(inequality_plan.ok()) << inequality_plan.status();
+  EXPECT_FALSE(inequality_plan->contains("Window [")) << *inequality_plan;
+  const auto counted = Count(*session, inequality);
+  ASSERT_TRUE(counted.ok()) << counted.status();
+  EXPECT_EQ(*counted, 64);
 }
 
 TEST(Session, WindowMembershipExistsSkipsOffsetPastOneDistinctValue) {
   auto session =
       engine::Session::Make({.threads = 1, .memory_limit = int64_t{4} * 1024 * 1024}).ValueOrDie();
   ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
-  const auto count = Count(*session,
-                           "SELECT COUNT(*) FROM fleet o WHERE EXISTS "
-                           "(SELECT DISTINCT MAX(i.fl_row) OVER () FROM fleet i "
-                           "WHERE i.fl_row >= o.fl_row OFFSET 1)");
-  ASSERT_TRUE(count.ok()) << count.status();
-  EXPECT_EQ(*count, 0);
+  const auto rows = Count(*session, "SELECT COUNT(*) FROM fleet");
+  ASSERT_TRUE(rows.ok()) << rows.status();
+  constexpr std::string_view set =
+      "(SELECT DISTINCT MAX(i.fl_row) OVER () FROM fleet i WHERE i.fl_row > o.fl_row OFFSET 1)";
+  for (const auto& [query, expected] : {
+           std::pair{std::format("SELECT COUNT(*) FROM fleet o WHERE EXISTS {}", set), int64_t{0}},
+           std::pair{std::format("SELECT COUNT(*) FROM fleet o WHERE NOT EXISTS {}", set), *rows},
+           std::pair{std::format("SELECT CAST(SUM(m) AS BIGINT) FROM "
+                                 "(SELECT CASE WHEN EXISTS {} THEN 1 ELSE 0 END m FROM fleet o) s",
+                                 set),
+                     int64_t{0}},
+       }) {
+    const auto plan = session->Explain(query);
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    EXPECT_FALSE(plan->contains("Window [")) << *plan;
+    EXPECT_FALSE(plan->contains("Join ")) << *plan;
+    const auto count = Count(*session, query);
+    ASSERT_TRUE(count.ok()) << count.status();
+    EXPECT_EQ(*count, expected);
+  }
+}
+
+TEST(Session, WindowMembershipExistsSkipsAWindowWithUnusedValues) {
+  auto session =
+      engine::Session::Make({.threads = 1, .memory_limit = int64_t{8} * 1024 * 1024}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  for (const char* offset : {"", " OFFSET 1"}) {
+    const auto query = std::format(
+        "SELECT COUNT(*) FROM fleet o WHERE o.fl_row < 64 AND EXISTS "
+        "(SELECT RANK() OVER (ORDER BY i.fl_row) FROM fleet i WHERE i.fl_row >= o.fl_row{})",
+        offset);
+    const auto plan = session->Explain(query);
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    EXPECT_FALSE(plan->contains("Window [")) << *plan;
+    const auto count = Count(*session, query);
+    ASSERT_TRUE(count.ok()) << count.status();
+    EXPECT_EQ(*count, 64);
+  }
 }
 
 TEST(Session, EnclosingWindowFilterAvoidsUnneededBindingProducts) {
