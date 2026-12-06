@@ -805,3 +805,55 @@ INTEGER	BIGINT
 3	12
 4	12
 5	10
+
+# A null-safe mask matches NULL inner rows to a NULL binding.
+query II nosort
+SELECT o.id, (SELECT DISTINCT COUNT(*) FILTER (WHERE i.i16 IS NOT DISTINCT FROM o.i16)
+              OVER () FROM edge i)
+FROM edge o WHERE o.id < 2 OR o.i16 IS NULL ORDER BY o.id
+----
+INTEGER	BIGINT
+0	1
+1	1
+5	2
+8	2
+
+# An enclosing window mask can use the nullable side of a left join.
+query II nosort
+SELECT o.id, (SELECT DISTINCT COUNT(*) FILTER (WHERE i.id <= p.id) OVER () FROM edge i)
+FROM edge o LEFT JOIN edge p ON o.id = p.id AND p.id < 2 WHERE o.id < 4 ORDER BY o.id
+----
+INTEGER	BIGINT
+0	1
+1	2
+2	0
+3	0
+
+# A compound mask cannot inline the separate computation used by its COUNT argument.
+query II nosort
+SELECT o.id, (SELECT DISTINCT COUNT(i.i16 % 2) FILTER (WHERE o.i16 > 0 AND o.id < 4)
+              OVER () FROM edge i)
+FROM edge o WHERE o.id < 6 ORDER BY o.id
+----
+INTEGER	BIGINT
+0	0
+1	10
+2	0
+3	0
+4	0
+5	0
+
+# Shared mask truth does not erase the nullable binding used as the COUNT argument.
+query II nosort
+SELECT o.id, (SELECT DISTINCT COUNT(o.i16) FILTER (WHERE o.id < 7) OVER () FROM edge i)
+FROM edge o WHERE o.id >= 4 ORDER BY o.id
+----
+INTEGER	BIGINT
+4	12
+5	0
+6	12
+7	0
+8	0
+9	0
+10	0
+11	0
