@@ -855,14 +855,14 @@ TEST(Session, WindowMembershipExistsSkipsOffsetPastOneDistinctValue) {
   ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
   const auto rows = Count(*session, "SELECT COUNT(*) FROM fleet");
   ASSERT_TRUE(rows.ok()) << rows.status();
-  constexpr std::string_view set =
+  constexpr std::string_view kSet =
       "(SELECT DISTINCT MAX(i.fl_row) OVER () FROM fleet i WHERE i.fl_row > o.fl_row OFFSET 1)";
   for (const auto& [query, expected] : {
-           std::pair{std::format("SELECT COUNT(*) FROM fleet o WHERE EXISTS {}", set), int64_t{0}},
-           std::pair{std::format("SELECT COUNT(*) FROM fleet o WHERE NOT EXISTS {}", set), *rows},
+           std::pair{std::format("SELECT COUNT(*) FROM fleet o WHERE EXISTS {}", kSet), int64_t{0}},
+           std::pair{std::format("SELECT COUNT(*) FROM fleet o WHERE NOT EXISTS {}", kSet), *rows},
            std::pair{std::format("SELECT CAST(SUM(m) AS BIGINT) FROM "
                                  "(SELECT CASE WHEN EXISTS {} THEN 1 ELSE 0 END m FROM fleet o) s",
-                                 set),
+                                 kSet),
                      int64_t{0}},
        }) {
     const auto plan = session->Explain(query);
