@@ -144,6 +144,7 @@ bool HasSubquery(const GeneratedQuery& q) {
          q.features.Has(Feature::kPerBindingSlice) ||
          q.features.Has(Feature::kCorrelatedAggregateFilter) ||
          q.features.Has(Feature::kCorrelatedWindowInputs) ||
+         q.features.Has(Feature::kCorrelatedWindowConsumers) ||
          q.features.Has(Feature::kCorrelatedExistsMark);
 }
 
@@ -315,6 +316,28 @@ TEST(QueryGenerator, CorrelatedWindowInputsHaveAnIndependentStream) {
   EXPECT_TRUE(seen.Has(Feature::kWindowRank));
   EXPECT_TRUE(seen.Has(Feature::kGroupBy));
   EXPECT_TRUE(exists);
+}
+
+TEST(QueryGenerator, CorrelatedWindowConsumersHaveAnIndependentStream) {
+  const auto tables = BoundedMembershipTables();
+  const auto with = MakeOver(tables, 519, {.supported = kSupportedFeatures, .target_percent = 0});
+  const auto without =
+      MakeOver(tables, 519,
+               {.supported = kSupportedFeatures.Minus({Feature::kCorrelatedWindowConsumers}),
+                .target_percent = 0});
+  bool seen = false;
+  for (uint64_t i = 0; i < 5000; ++i) {
+    const auto query = with.Generate(i);
+    if (!query.features.Has(Feature::kCorrelatedWindowConsumers)) {
+      EXPECT_EQ(query.sql, without.Generate(i).sql) << i;
+      continue;
+    }
+    seen = true;
+    EXPECT_LE(query.row_bound, 1024);
+    EXPECT_TRUE(sql::Parse(query.sql).has_value()) << query.sql;
+    EXPECT_TRUE(query.sql.contains("), (SELECT MAX(")) << query.sql;
+  }
+  EXPECT_TRUE(seen);
 }
 
 TEST(QueryGenerator, CorrelatedAggregateFiltersHaveAnIndependentStream) {
@@ -7099,7 +7122,7 @@ TEST(QueryGenerator, CorrelatedExistsMarksAreBlocksInTheirPlaces) {
                      Feature::kItemValue, Feature::kGroupValue, Feature::kInMark, Feature::kInForm,
                      Feature::kCorrelatedEmptyValue, Feature::kCorrelatedConditionValue,
                      Feature::kCorrelatedItemValue, Feature::kCorrelatedExistsBlock,
-                     Feature::kCorrelatedWindowInputs}),
+                     Feature::kCorrelatedWindowInputs, Feature::kCorrelatedWindowConsumers}),
                 .target_percent = 0});
   std::map<std::string, int> places;
   std::map<std::string, int> forms;  // of a filter's conjunct, and of a CASE's condition

@@ -7726,7 +7726,8 @@ arrow::Result<Binder::SubqueryBlock> Binder::BindSubqueryBlock(const SubqueryCon
   const bool middle_where =
       where_exists && clause_ == Clause::kWhere && (exists_ != nullptr || membership_ != nullptr);
   const bool window_operand = PreWindow();
-  const bool grouped_value = having && shape_ == Shape::kGrouped && !PostWindow() &&
+  const bool window_consumer = PostWindow();
+  const bool grouped_value = having && shape_ == Shape::kGrouped &&
                              (!window_input_ || window_operand) && aggregate_owner_ == nullptr;
   const SubqueryContext exists{
       .op_span = form.subquery->op_span,
@@ -7829,11 +7830,11 @@ arrow::Result<Binder::SubqueryBlock> Binder::BindSubqueryBlock(const SubqueryCon
         return forwarded_aggregate_ids_.contains(id) ||
                std::ranges::contains(forwarded_aggregates, id);
       });
-  if (correlated && (PostWindow() || sql::WindowSpan(*form.subquery->query))) {
+  if (correlated && sql::WindowSpan(*form.subquery->query)) {
     return UnsupportedError("W11g/SQ17: correlated window compositions are not supported",
                             form.subquery->op_span);
   }
-  if (correlated && window_operand) {
+  if (correlated && (window_operand || window_consumer)) {
     bool floating_binding = false;
     for (const ColumnId id : free) {
       const auto type = WindowBindingType(id);
