@@ -12278,11 +12278,7 @@ TEST(BinderTest, OrderedScalarSliceRefusesBooleanOrderKeys) {
 TEST(WindowBinding, AggregateFiltersKeepTheirScopeBoundaries) {
   const auto catalog = MakeCatalog();
   for (const auto& [sql, message] :
-       {std::pair{
-            "SELECT COUNT(*) FILTER "
-            "(WHERE EXISTS (SELECT RANK() OVER () FROM u WHERE u.i16 = t.i16)) OVER () FROM t",
-            "W11g"},
-        std::pair{"SELECT COUNT(*) FILTER (WHERE i16) OVER () FROM t", "W11b"},
+       {std::pair{"SELECT COUNT(*) FILTER (WHERE i16) OVER () FROM t", "W11b"},
         std::pair{"SELECT i16 AS z, COUNT(*) FILTER (WHERE z > 0) FROM t GROUP BY z",
                   "SELECT aliases"},
         std::pair{"SELECT i16 AS z, COUNT(*) FILTER (WHERE z > 0) OVER () FROM t GROUP BY z",
@@ -12760,6 +12756,26 @@ TEST(WindowBinding, GroupedConsumersBindInSelectAndOrderBy) {
   }
 }
 
+TEST(WindowBinding, ExistenceAndMembershipCanReadCorrelatedWindowBlocks) {
+  const auto catalog = MakeCatalog();
+  for (const std::string_view sql : {
+           "SELECT COUNT(*) FILTER "
+           "(WHERE EXISTS (SELECT RANK() OVER () FROM u WHERE u.i16 = t.i16)) OVER () FROM t",
+           "SELECT i16 FROM t WHERE EXISTS (SELECT SUM(u.i16) OVER () FROM u WHERE u.i16 = t.i16)",
+           "SELECT i16 FROM t WHERE t.i64 IN "
+           "(SELECT RANK() OVER (ORDER BY u.i32) FROM u WHERE u.i16 = t.i16)",
+       }) {
+    SCOPED_TRACE(sql);
+    const auto plan = BindSql(sql, catalog);
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    EXPECT_EQ(DependentJoins(*plan), 1U) << Explain(*plan);
+    const auto optimized = Optimize(*plan);
+    ASSERT_TRUE(optimized.ok()) << optimized.status();
+    EXPECT_EQ(DependentJoins(*optimized), 0U) << Explain(*optimized);
+    EXPECT_EQ(PositionMismatch(*optimized), std::nullopt) << Explain(*optimized);
+  }
+}
+
 TEST(WindowBinding, HavingAliasRebindsSubqueriesBeforeWindows) {
   for (const char* text :
        {"SELECT (SELECT COUNT(*) FROM u) AS n, RANK() OVER () FROM t HAVING n > 0",
@@ -12805,9 +12821,7 @@ TEST(WindowBinding, InvalidCoreAndDeferredOwners) {
            {"SELECT RANK() OVER (ORDER BY md5(s)) FROM t", "W11e"},
            {"SELECT (SELECT COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM u WHERE u.i16 = o.i16)) "
             "OVER () FROM t) FROM ok o",
-            "outside its window block"},
-           {"SELECT i16 FROM t WHERE EXISTS (SELECT SUM(u.i16) OVER () FROM u WHERE u.i16 = t.i16)",
-            "W11g"}}) {
+            "outside its window block"}}) {
     auto result = BindSql(text, MakeCatalog());
     ASSERT_FALSE(result.ok()) << text;
     const auto detail = GetSqlError(result.status());
