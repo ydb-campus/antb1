@@ -313,9 +313,11 @@ TEST(OptimizerTest, KeepsLeftJoinUnderAFilterWithANonSkippableAtom) {
   ASSERT_EQ(where->predicates.size(), 2U);
   FilterNode filter = *where;
   auto& comparison = filter.predicates.front();
+  ASSERT_EQ(comparison.kind, Predicate::Kind::kCompare);
   ASSERT_TRUE(CanSkipPredicate(comparison));
-  comparison.constant.type = comparison.column->type == LogicalType::kBigInt ? LogicalType::kInteger
-                                                                             : LogicalType::kBigInt;
+  comparison.constant.type = comparison.constant.type == LogicalType::kBigInt
+                                 ? LogicalType::kInteger
+                                 : LogicalType::kBigInt;
   ASSERT_FALSE(CanSkipPredicate(comparison));
   const auto plan = Optimized(PlanOver(Node(std::move(filter))));
   const auto* join = testing::FirstJoin(plan);

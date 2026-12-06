@@ -427,9 +427,9 @@ int64_t FilteredScanRows(const LogicalNode& node, int64_t rows, RowEstimates& es
   int64_t kept = rows;
   // Use the strongest single restriction across the stack. Adjacent filters can constrain
   // the same rows, so applying their selectivities independently can overstate the reduction.
-  for (input = &node; const auto* filter = std::get_if<FilterNode>(input);
-       input = filter->input.get()) {
-    for (const Predicate& predicate : filter->predicates) {
+  for (const LogicalNode* current = &node; current != input;) {
+    const auto& filter = std::get<FilterNode>(*current);
+    for (const Predicate& predicate : filter.predicates) {
       if (predicate.kind == Predicate::Kind::kFalse) {
         return 0;
       }
@@ -445,6 +445,7 @@ int64_t FilteredScanRows(const LogicalNode& node, int64_t rows, RowEstimates& es
       kept = std::min(
           kept, PredicateRows(rows, predicate, range, ColumnDomain(*scan->table, field, range)));
     }
+    current = filter.input.get();
   }
   return kept;
 }
@@ -542,19 +543,17 @@ bool RejectsPadding(const Predicate& predicate, const std::vector<ColumnId>& pad
     case kNotLike:
     case kIn:
     case kNotIn:
-      // These comparisons and membership tests are UNKNOWN for a NULL input.
-      return ReadsFrom(predicate.column, padded);
     case kIsNotNull:
     case kIsTrue:
-      // Neither test passes a NULL column.
+      // Comparison and membership yield UNKNOWN for NULL. The WHERE null and Boolean tests
+      // also fail to pass it.
       return ReadsFrom(predicate.column, padded);
     case kIsNull:
     case kIsDistinct:
     case kIsNotDistinct:
-      // These tests can accept padding.
-      return false;
     case kFalse:
-      // An empty result alone does not motivate this rewrite.
+      // The null-aware tests can accept padding. A constant false result alone does not
+      // motivate this rewrite.
       return false;
   }
   return false;
