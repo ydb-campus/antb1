@@ -444,18 +444,67 @@ INTEGER
 2
 3
 
+# Correlation on id leaves NULL probes and NULL set items visible to the mark.
+query III nosort
+SELECT o.id, RANK() OVER (ORDER BY o.id),
+       CASE WHEN o.i32 IN (SELECT i.i16 FROM edge i WHERE i.id = o.id) THEN 1
+            WHEN o.i32 NOT IN (SELECT i.i16 FROM edge i WHERE i.id = o.id) THEN 0
+            ELSE -1 END
+FROM edge o ORDER BY o.id
+----
+INTEGER	BIGINT	INTEGER
+0	1	0
+1	2	0
+2	3	1
+3	4	1
+4	5	1
+5	6	-1
+6	7	0
+7	8	0
+8	9	-1
+9	10	-1
+10	11	0
+11	12	0
+
 # The post-window reader uses group outputs, including ROLLUP's padded NULL.
 query III nosort
 SELECT o.i16, GROUPING(o.i16),
        SUM(COUNT(*)) OVER () + CASE WHEN EXISTS (
-         SELECT 1 FROM edge i WHERE i.i16 IS NOT DISTINCT FROM o.i16 AND i.id < 7)
+         SELECT 1 FROM edge i WHERE i.i16 = o.i16)
          THEN 1 ELSE 0 END
-FROM edge o GROUP BY ROLLUP(o.i16) HAVING COUNT(*) >= 2
+FROM edge o GROUP BY ROLLUP(o.i16) HAVING COUNT(*) >= 2 OR o.i16 = 7
 ORDER BY GROUPING(o.i16), o.i16 NULLS LAST
 ----
 SMALLINT	BIGINT	HUGEINT
+7	0	16
 NULL	0	15
 NULL	1	15
+
+# The consumer can use an enclosing aggregate over a surviving group.
+query III nosort
+SELECT o.i16, RANK() OVER (ORDER BY o.i16),
+       (SELECT COUNT(*) FROM edge i WHERE i.id = MAX(o.id) AND i.i16 IS NOT NULL)
+FROM edge o WHERE o.id < 8 GROUP BY o.i16 ORDER BY o.i16 NULLS LAST
+----
+SMALLINT	BIGINT	BIGINT
+-32768	1	1
+-100	2	1
+-1	3	1
+0	4	1
+1	5	1
+100	6	1
+32767	7	1
+NULL	8	0
+
+# The rewritten SUM is computed before the window and read after it.
+query IIII nosort
+SELECT COUNT(*), RANK() OVER (),
+       (SELECT COUNT(*) FROM edge i WHERE i.id = MAX(o.id)),
+       (SELECT COUNT(*) FROM edge i WHERE i.id = SUM(o.id + 4))
+FROM edge o WHERE o.id < 3
+----
+BIGINT	BIGINT	BIGINT	BIGINT
+3	1	1	0
 
 # The post-window scalar still checks multiple matches on surviving input rows.
 statement error More than one row returned by a subquery used as an expression

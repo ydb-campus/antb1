@@ -703,6 +703,8 @@ TEST(Session, CorrelatedWindowInputsRefuseFloatingBindings) {
            "OVER () FROM edge o WHERE o.id < 2 ORDER BY o.id",
            "SELECT RANK() OVER () + (SELECT COUNT(*) FROM edge i WHERE i.id > o.v) "
            "FROM (SELECT CAST(f AS DOUBLE) AS v FROM floats) o WHERE o.v = 0",
+           "SELECT RANK() OVER () + (SELECT COUNT(*) FROM edge i WHERE i.id > o.v) "
+           "FROM (SELECT CAST(f AS DOUBLE) AS v FROM floats) o WHERE o.v = 0 GROUP BY o.v",
        }) {
     const auto result = session->Execute(query);
     ASSERT_FALSE(result.ok()) << query;

@@ -314,11 +314,11 @@ window items.
 Subqueries in supported window arguments, PARTITION BY, ORDER BY and FILTER evaluate after grouping
 and HAVING and before their window. Scalar subqueries, EXISTS and membership in SELECT or final
 ORDER BY of a windowed query evaluate after its windows. At either stage, correlated subqueries
-can read non-floating bindings from surviving rows or groups of the window's block. The planner
-requires a safety proof for computations in these subqueries, including nested ones. Floating-point
-bindings, including those of nested correlations, can group signed zeros together while a subquery
-distinguishes their signs. A scalar subquery produces NULL over no rows and raises a cardinality
-error over multiple rows.
+can read non-floating bindings from surviving rows or groups of the window's block. Bindings of
+nested correlations must also be non-floating because a binding can group signed zeros together
+while a subquery distinguishes their signs. The planner requires a safety proof for computations
+in these subqueries, including nested ones. A scalar subquery produces NULL over no rows and raises
+a cardinality error over multiple rows.
 
 An ordinary aggregate that feeds a window still reads its argument and filter before grouping.
 Existing aggregate types and argument rules apply. A scalar subquery as the entire argument to a
