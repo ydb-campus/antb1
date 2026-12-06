@@ -272,6 +272,7 @@ enum class Feature : std::uint8_t {
   kOrderedScalarSlice,         // SQ14: ordered LIMIT or OFFSET in a correlated scalar projection
   kPerBindingSlice,            // SQ14: unordered, aggregate or membership per-binding slice
   kCorrelatedAggregateFilter,  // SQ17: correlated ordinary aggregate FILTER inputs
+  kCorrelatedWindowInputs,     // SQ17/W11g: correlated subqueries consumed before a window
   // Out-of-scope marker, the last Feature (new ones go above it): never in kSupportedFeatures and
   // never generated. The harness self-tests tag their "pending" canary query with it, so that path
   // stays tested.
@@ -519,6 +520,8 @@ constexpr std::string_view FeatureName(Feature feature) {
       return "per_binding_slice";
     case Feature::kCorrelatedAggregateFilter:
       return "correlated_aggregate_filter";
+    case Feature::kCorrelatedWindowInputs:
+      return "correlated_window_inputs";
     case Feature::kDerivedCorrelation:
       return "derived_correlation";
     case Feature::kMixedMembershipItem:
@@ -704,6 +707,7 @@ inline constexpr FeatureSet kSupportedFeatures = {
     Feature::kOrderedScalarSlice,
     Feature::kPerBindingSlice,
     Feature::kCorrelatedAggregateFilter,
+    Feature::kCorrelatedWindowInputs,
     Feature::kCountStar,
     Feature::kCountColumn,
     Feature::kSum,

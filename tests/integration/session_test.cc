@@ -645,15 +645,65 @@ TEST(Session, WindowSubqueryDiagnosticsUseTheOperandOwner) {
         std::pair{"SELECT RANK() OVER (ORDER BY o.id IN (SELECT id FROM edge)) FROM edge o",
                   "W11b"},
         std::pair{"SELECT o.i16, COUNT(*) FILTER "
-                  "(WHERE EXISTS (SELECT 1 FROM edge i WHERE i.i16 = o.i16)) OVER () "
+                  "(WHERE EXISTS (SELECT RANK() OVER () FROM edge i WHERE i.i16 = o.i16)) OVER () "
                   "FROM edge o GROUP BY o.i16",
-                  "W11g"}}) {
+                  "W11g"},
+        std::pair{"SELECT (SELECT COUNT(*) FILTER "
+                  "(WHERE EXISTS (SELECT 1 FROM edge i WHERE i.i16 = o.i16)) OVER () "
+                  "FROM edge m) FROM edge o",
+                  "outside its window block"},
+        std::pair{"SELECT o.id, RANK() OVER (ORDER BY "
+                  "(SELECT i.id FROM edge i WHERE CAST(i.i32 AS SMALLINT) = o.i16)) "
+                  "FROM edge o WHERE o.i16 IS NULL ORDER BY o.id",
+                  "potentially failing computation"},
+        std::pair{"SELECT COUNT(*) FILTER (WHERE EXISTS "
+                  "(SELECT 1 FROM edge i WHERE CAST(i.i32 AS SMALLINT) = o.i16)) "
+                  "OVER () FROM edge o WHERE o.i16 IS NULL",
+                  "potentially failing computation"},
+        std::pair{"SELECT o.id, RANK() OVER (ORDER BY "
+                  "(SELECT a.id FROM edge a LEFT JOIN edge b ON a.id = b.id AND a.i16 + b.i16 > 0 "
+                  "WHERE a.i16 = o.i16)) FROM edge o WHERE o.i16 IS NULL ORDER BY o.id",
+                  "potentially failing computation"},
+        std::pair{"SELECT o.id, RANK() OVER (ORDER BY "
+                  "(SELECT x.n FROM (SELECT d.i16 AS k, SUM(d.n) AS n FROM "
+                  "(SELECT i16, 90000000000000000000000000000000000000 AS n FROM edge) d "
+                  "GROUP BY d.i16) x WHERE x.k = o.i16)) "
+                  "FROM edge o WHERE o.i16 IS NULL ORDER BY o.id",
+                  "potentially failing computation"},
+        std::pair{"SELECT o.id, RANK() OVER (ORDER BY "
+                  "(SELECT x.s FROM (SELECT i.i16 AS k, (SELECT j.id FROM edge j "
+                  "WHERE j.i16 IS NOT DISTINCT FROM i.i16) AS s FROM edge i) x "
+                  "WHERE x.k = o.i16)) FROM edge o WHERE o.i16 IS NULL ORDER BY o.id",
+                  "potentially failing computation"}}) {
     const auto result = session->Execute(query);
     ASSERT_FALSE(result.ok()) << query;
     const auto detail = plan::GetSqlError(result.status());
     ASSERT_NE(detail, nullptr) << result.status();
     EXPECT_EQ(detail->kind(), plan::SqlErrorDetail::Kind::kUnsupported) << result.status();
     EXPECT_TRUE(result.status().message().contains(owner)) << result.status();
+  }
+}
+
+TEST(Session, CorrelatedWindowInputsRefuseFloatingBindings) {
+  auto session = NewSession();
+  ASSERT_NE(session, nullptr);
+  ASSERT_TRUE(session->RegisterParquet("edge", {Fixture("edge.parquet")}).ok());
+  ASSERT_TRUE(session->RegisterParquet("floats", {Fixture("floats.parquet")}).ok());
+  for (const char* query : {
+           "SELECT o.id, COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM edge WHERE 1 / o.v > 0)) "
+           "OVER () FROM (SELECT id, CAST(f AS DOUBLE) AS v FROM floats) o "
+           "WHERE o.v = 0 ORDER BY o.id",
+           "SELECT o.id, SUM(o.id + (SELECT COUNT(*) FILTER "
+           "(WHERE EXISTS (SELECT 1 FROM edge WHERE 1 / i.v > 0)) "
+           "FROM (SELECT id, CAST(f AS DOUBLE) AS v FROM floats WHERE f = 0) i WHERE i.id > o.id)) "
+           "OVER () FROM edge o WHERE o.id < 2 ORDER BY o.id",
+       }) {
+    const auto result = session->Execute(query);
+    ASSERT_FALSE(result.ok()) << query;
+    const auto detail = plan::GetSqlError(result.status());
+    ASSERT_NE(detail, nullptr) << result.status();
+    EXPECT_EQ(detail->kind(), plan::SqlErrorDetail::Kind::kUnsupported) << result.status();
+    EXPECT_TRUE(result.status().message().contains("non-floating bindings")) << result.status();
   }
 }
 

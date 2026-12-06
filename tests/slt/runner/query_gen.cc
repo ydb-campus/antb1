@@ -1026,6 +1026,66 @@ std::optional<GeneratedQuery> CorrelatedAggregateFilterQuery(const std::vector<G
       .sort = SortMode::kRowSort};
 }
 
+std::optional<GeneratedQuery> CorrelatedWindowQuery(const std::vector<GenTable>& tables,
+                                                    FeatureSet allowed, Rng& rng) {
+  const FeatureSet required = {Feature::kCorrelatedWindowInputs,
+                               Feature::kTableName,
+                               Feature::kTableAlias,
+                               Feature::kQualifiedName,
+                               Feature::kQuotedIdentifier,
+                               Feature::kColumns,
+                               Feature::kIntegerColumns,
+                               Feature::kWhere,
+                               Feature::kCompareColumns};
+  if (!allowed.Contains(required) || tables.empty() || !rng.Percent(1)) {
+    return std::nullopt;
+  }
+  const auto& table = rng.Pick(tables);
+  if (table.rows > 1024 || table.refs.empty()) {
+    return std::nullopt;
+  }
+  const auto key = BoundedIntegerRef(tables, table, rng.Pick(table.refs));
+  if (!key) {
+    return std::nullopt;
+  }
+  const auto name = QuoteIdentifier(table.name);
+  const auto outer_field = QuoteIdentifier(key->outer_key->name);
+  const auto inner_field = QuoteIdentifier(key->inner_key->name);
+  const auto inner = std::format("FROM {} AS i WHERE i.{} = o.{}",
+                                 QuoteIdentifier(key->inner->name), inner_field, outer_field);
+  GeneratedQuery query{.table = table.name,
+                       .row_bound = table.rows,
+                       .features = required,
+                       .sort = SortMode::kRowSort};
+  const auto shape = rng.Below(3);
+  const FeatureSet ranking = {Feature::kWindowRank, Feature::kMax};
+  if (shape == 0 && allowed.Contains(ranking)) {
+    query.features.Add(ranking);
+    query.sql = std::format("SELECT RANK() OVER (ORDER BY (SELECT MAX(i.{}) {})) FROM {} AS o",
+                            inner_field, inner, name);
+    return query;
+  }
+  const FeatureSet filtered = {Feature::kWindowWholePartition, Feature::kCountStar,
+                               Feature::kWindowFilter};
+  if (!allowed.Contains(filtered)) {
+    return std::nullopt;
+  }
+  query.features.Add(filtered);
+  if (shape == 1 && allowed.Has(Feature::kGroupBy)) {
+    query.features.Add(Feature::kGroupBy);
+    query.sql = std::format(
+        "SELECT COUNT(*) FILTER (WHERE o.{} IN (SELECT i.{} {})) "
+        "OVER () FROM {} AS o GROUP BY o.{}",
+        outer_field, inner_field, inner, name, outer_field);
+  } else {
+    query.sql = std::format(
+        "SELECT COUNT(*) FILTER (WHERE EXISTS (SELECT i.{} {})) "
+        "OVER () FROM {} AS o",
+        inner_field, inner, name);
+  }
+  return query;
+}
+
 std::optional<GeneratedQuery> WindowSubqueryQuery(const std::vector<GenTable>& tables,
                                                   FeatureSet allowed, Rng& rng) {
   const FeatureSet required = {Feature::kWindowSubqueries, Feature::kTableName,
@@ -9690,6 +9750,12 @@ GeneratedQuery QueryGenerator::Generate(uint64_t index) const {
     filter->index = index;
     filter->target_sample = target;
     return std::move(*filter);
+  }
+  Rng correlated_window_rng(Mix(state ^ 0x737131372D57696EULL));
+  if (auto window = CorrelatedWindowQuery(tables_, allowed, correlated_window_rng)) {
+    window->index = index;
+    window->target_sample = target;
+    return std::move(*window);
   }
   // Make() proved that the supported set admits a query over these tables; All() is a superset.
   GeneratedQuery q =
