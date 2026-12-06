@@ -415,25 +415,37 @@ std::optional<int64_t> AntiSurvivorEstimate(const JoinNode& anti, int64_t probe_
   return Int128ToInt64(Int128{probe_rows} * (*domain - *build_rows) / *domain);
 }
 
-int64_t FilteredDimensionRows(const LogicalNode& node, int64_t rows, RowEstimates& estimates) {
-  const auto* filter = std::get_if<FilterNode>(&node);
-  const auto* scan = filter == nullptr ? nullptr : std::get_if<ScanNode>(filter->input.get());
+int64_t FilteredScanRows(const LogicalNode& node, int64_t rows, RowEstimates& estimates) {
+  const LogicalNode* input = &node;
+  while (const auto* filter = std::get_if<FilterNode>(input)) {
+    input = filter->input.get();
+  }
+  const auto* scan = std::get_if<ScanNode>(input);
   if (scan == nullptr || scan->table == nullptr || scan->ids.size() != scan->fields.size()) {
     return rows;
   }
   int64_t kept = rows;
-  for (const Predicate& predicate : filter->predicates) {
-    if (!predicate.column) {
-      continue;
+  // Use the strongest single restriction across the stack. Adjacent filters can constrain
+  // the same rows, so applying their selectivities independently can overstate the reduction.
+  for (const LogicalNode* current = &node; current != input;) {
+    const auto& filter = std::get<FilterNode>(*current);
+    for (const Predicate& predicate : filter.predicates) {
+      if (predicate.kind == Predicate::Kind::kFalse) {
+        return 0;
+      }
+      if (!predicate.column) {
+        continue;
+      }
+      const auto at = std::ranges::find(scan->ids, predicate.column->id);
+      if (at == scan->ids.end()) {
+        continue;
+      }
+      const int field = scan->fields[Narrow<std::size_t>(at - scan->ids.begin())];
+      const auto range = estimates.Range(scan->table, field);
+      kept = std::min(
+          kept, PredicateRows(rows, predicate, range, ColumnDomain(*scan->table, field, range)));
     }
-    const auto at = std::ranges::find(scan->ids, predicate.column->id);
-    if (at == scan->ids.end()) {
-      continue;
-    }
-    const int field = scan->fields[Narrow<std::size_t>(at - scan->ids.begin())];
-    const auto range = estimates.Range(scan->table, field);
-    kept = std::min(
-        kept, PredicateRows(rows, predicate, range, ColumnDomain(*scan->table, field, range)));
+    current = filter.input.get();
   }
   return kept;
 }
@@ -483,7 +495,7 @@ LogicalNodePtr ReassociateNullRejectedLeftJoin(const LogicalNodePtr& node, RowEs
     return current;
   }
   const int64_t dimension_rows =
-      FilteredDimensionRows(*dimension, *unfiltered_dimension_rows, estimates);
+      FilteredScanRows(*dimension, *unfiltered_dimension_rows, estimates);
   if (dimension_rows >= *domain || dimension_rows >= *build_rows) {
     return current;
   }
@@ -514,22 +526,116 @@ LogicalNodePtr ReassociateNullRejectedLeftJoin(const LogicalNodePtr& node, RowEs
   return Make(std::move(above));
 }
 
+bool ReadsFrom(const std::optional<BoundColumn>& column, const std::vector<ColumnId>& ids) {
+  return column && std::ranges::contains(ids, column->id);
+}
+
+bool RejectsPadding(const Predicate& predicate, const std::vector<ColumnId>& padded) {
+  // Predicate holds bound atoms. Boolean combinations and computed operands that cannot be
+  // bound as atoms require a Compute between the filter and the join or an unproven column.
+  using enum Predicate::Kind;
+  switch (predicate.kind) {
+    case kCompareColumns:
+      // An ordinary comparison is UNKNOWN when either operand is NULL.
+      return ReadsFrom(predicate.column, padded) || ReadsFrom(predicate.other, padded);
+    case kCompare:
+    case kLike:
+    case kNotLike:
+    case kIn:
+    case kNotIn:
+    case kIsNotNull:
+    case kIsTrue:
+      // Comparison and membership yield UNKNOWN for NULL. The WHERE null and Boolean tests
+      // also fail to pass it.
+      return ReadsFrom(predicate.column, padded);
+    case kIsNull:
+    case kIsDistinct:
+    case kIsNotDistinct:
+    case kFalse:
+      // The null-aware tests can accept padding. A constant false result alone does not
+      // motivate this rewrite.
+      return false;
+  }
+  return false;
+}
+
+const JoinNode* LeftJoinRejectedBy(const FilterNode& filter) {
+  const auto* join = std::get_if<JoinNode>(filter.input.get());
+  if (join == nullptr || join->kind != JoinKind::kLeft || !CanReassociate(*join) ||
+      !std::ranges::all_of(filter.predicates, CanSkipPredicate)) {
+    return nullptr;
+  }
+  const auto padded = OutputIds(*join->right);
+  return std::ranges::any_of(filter.predicates,
+                             [&](const Predicate& p) { return RejectsPadding(p, padded); })
+             ? join
+             : nullptr;
+}
+
+LogicalNodePtr SimplifyFilteredLeftJoins(const LogicalNodePtr& node, RowEstimates& estimates,
+                                         int64_t build_ratio) {
+  auto current = MapInputs(node, [&](const LogicalNodePtr& input) {
+    return SimplifyFilteredLeftJoins(input, estimates, build_ratio);
+  });
+  const auto* filter = std::get_if<FilterNode>(current.get());
+  const auto* join = filter == nullptr ? nullptr : LeftJoinRejectedBy(*filter);
+  // An empty inner build can skip its probe. Changing the build or pushing a filter can
+  // also skip evaluation on either input, so checked computations must keep their order.
+  if (join == nullptr || !IsTotalJoinInput(*join->left) || !IsTotalJoinInput(*join->right)) {
+    return current;
+  }
+  JoinNode inner = *join;
+  inner.kind = JoinKind::kInner;
+  const auto padded = OutputIds(*inner.right);
+  FilterNode above = *filter;
+  above.predicates.clear();
+  FilterNode right{.input = inner.right, .span = filter->span};
+  for (const Predicate& predicate : filter->predicates) {
+    if (ReadsFrom(predicate.column, padded) &&
+        (!predicate.other || ReadsFrom(predicate.other, padded))) {
+      right.predicates.push_back(predicate);
+    } else {
+      above.predicates.push_back(predicate);
+    }
+  }
+  if (!right.predicates.empty()) {
+    inner.right = Make(std::move(right));
+    if (inner.right_input_estimate) {
+      const auto unfiltered = estimates.Rows(*inner.right);
+      if (unfiltered) {
+        inner.right_input_estimate = std::min(
+            *inner.right_input_estimate, FilteredScanRows(*inner.right, *unfiltered, estimates));
+      }
+    }
+  }
+  inner.build = ChooseBuildSide(inner.left_input_estimate, inner.right_input_estimate, build_ratio);
+  above.input = Make(std::move(inner));
+  return above.predicates.empty() ? above.input : Make(std::move(above));
+}
+
 LogicalNodePtr ReassociatePreservedJoins(const LogicalNodePtr& node, JoinKind kind,
-                                         RowEstimates& estimates) {
+                                         RowEstimates& estimates, int64_t build_ratio) {
   LogicalNodePtr current = MapInputs(node, [&](const LogicalNodePtr& input) {
-    return ReassociatePreservedJoins(input, kind, estimates);
+    return ReassociatePreservedJoins(input, kind, estimates, build_ratio);
   });
   const auto* inner = std::get_if<JoinNode>(current.get());
   if (inner == nullptr || inner->kind != JoinKind::kInner || !IsOrdinaryEquijoin(*inner)) {
     return current;
   }
-  const auto* outer = std::get_if<JoinNode>(inner->left.get());
-  const bool outer_on_left = outer != nullptr && outer->kind == kind;
+  const FilterNode* filter = nullptr;
+  const auto find_outer = [&](const LogicalNodePtr& input) -> const JoinNode* {
+    filter = kind == JoinKind::kLeft ? std::get_if<FilterNode>(input.get()) : nullptr;
+    const auto* join =
+        filter == nullptr ? std::get_if<JoinNode>(input.get()) : LeftJoinRejectedBy(*filter);
+    return join != nullptr && join->kind == kind ? join : nullptr;
+  };
+  const auto* outer = find_outer(inner->left);
+  const bool outer_on_left = outer != nullptr;
   if (!outer_on_left) {
-    outer = std::get_if<JoinNode>(inner->right.get());
+    outer = find_outer(inner->right);
   }
-  if (outer == nullptr || outer->kind != kind || outer->build != BuildSide::kRight ||
-      !IsOrdinaryEquijoin(*outer)) {
+  if (outer == nullptr || (filter == nullptr && outer->build != BuildSide::kRight) ||
+      !IsOrdinaryEquijoin(*outer) || (filter != nullptr && !CanReassociate(*inner))) {
     return current;
   }
   const std::optional<int64_t> preserved_rows = outer->left_input_estimate;
@@ -562,14 +668,38 @@ LogicalNodePtr ReassociatePreservedJoins(const LogicalNodePtr& node, JoinKind ki
     if (!joined || !survivors || *joined >= *survivors) {
       return current;
     }
-  } else if (!joined || *joined >= *preserved_rows) {
-    // Every preserved row survives a left join, so its parent's original estimate is usable.
-    return current;
+  } else {
+    // The binder prices the outer unit before its WHERE filter (RelationEstimate). The
+    // parent's estimate therefore measures the effect of the dimension join. For the filtered
+    // case, scale it down to the original preserved input before comparing build sizes.
+    if (filter != nullptr) {
+      if (!joined || !outer->estimate || *outer->estimate <= 0 ||
+          *joined == std::numeric_limits<int64_t>::max() ||
+          *outer->estimate == std::numeric_limits<int64_t>::max()) {
+        return current;
+      }
+      const Int128 product = Int128{*joined} * *preserved_rows;
+      joined = Int128ToInt64((product + *outer->estimate - 1) / *outer->estimate);
+    }
+    if (!joined || *joined >= *preserved_rows) {
+      return current;
+    }
   }
 
-  // Keep the inputs' original orientation and build sides.
+  // Keep the orientation. Reprice the moved join when the following simplification can
+  // choose a build side for the original left join as well.
   JoinNode below = *inner;
   (outer_on_left ? below.left : below.right) = outer->left;
+  if (filter != nullptr) {
+    const auto dimension_rows = estimates.Rows(*dimension);
+    (outer_on_left ? below.left_input_estimate : below.right_input_estimate) = preserved_rows;
+    if (dimension_rows) {
+      (outer_on_left ? below.right_input_estimate : below.left_input_estimate) =
+          FilteredScanRows(*dimension, *dimension_rows, estimates);
+      below.build =
+          ChooseBuildSide(below.left_input_estimate, below.right_input_estimate, build_ratio);
+    }
+  }
   below.estimate = joined;
   below.needed_above.clear();
   JoinNode above = *outer;
@@ -578,6 +708,12 @@ LogicalNodePtr ReassociatePreservedJoins(const LogicalNodePtr& node, JoinKind ki
   above.estimate = kind == JoinKind::kAnti ? std::nullopt : joined;
   above.left_input_estimate = joined;
   above.needed_above.clear();
+  if (filter != nullptr) {
+    above.estimate = inner->estimate;
+    FilterNode reordered = *filter;
+    reordered.input = Make(std::move(above));
+    return Make(std::move(reordered));
+  }
   return Make(std::move(above));
 }
 
@@ -2988,10 +3124,12 @@ arrow::Result<LogicalPlan> Optimize(const LogicalPlan& plan, const BindOptions& 
   // Move a selective inner join into the preserved input of a left join before pruning its
   // columns. Consumers resolve by id. If the root's positional output changes, discard the
   // entire trial.
-  if (LogicalNodePtr reordered = ReassociatePreservedJoins(root, JoinKind::kLeft, join_estimates);
+  if (LogicalNodePtr reordered = ReassociatePreservedJoins(root, JoinKind::kLeft, join_estimates,
+                                                           options.build_side_ratio);
       reordered != root && OutputIds(*reordered) == OutputIds(*root)) {
     root = std::move(reordered);
   }
+  root = SimplifyFilteredLeftJoins(root, join_estimates, options.build_side_ratio);
   // WHERE conditions into the branches of the unions they sit on, and the branches they rule out
   // pruned (ADR 0036's X7a); before ExchangeAggregates, whose gate reads the unions' estimates.
   root = FilterIntoUnionBranches(root);
@@ -3066,7 +3204,8 @@ arrow::Result<LogicalPlan> Optimize(const LogicalPlan& plan, const BindOptions& 
   }
   // Price the anti alternative after restrictions on the dimension reach its scan. Keep the
   // original build order available for the memory retry.
-  candidate = ReassociatePreservedJoins(candidate, JoinKind::kAnti, join_estimates);
+  candidate = ReassociatePreservedJoins(candidate, JoinKind::kAnti, join_estimates,
+                                        options.build_side_ratio);
   // The reordered build might exhaust the budget before a sibling build proves the join empty.
   // Keep this with the other memory-sensitive alternatives so the retry uses the original order.
   if (LogicalNodePtr placed = PlaceScalarEqualityOnBuild(candidate);
