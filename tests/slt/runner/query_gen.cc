@@ -1076,12 +1076,38 @@ std::optional<GeneratedQuery> CorrelatedWindowQuery(const std::vector<GenTable>&
     }
     query.features.Add(filtered);
     query.features.Add(Feature::kSelectDistinct);
-    // The equality below the window bounds the work by matching inner rows. The
-    // filter can mask every one of them without removing the scalar's window rows.
+    const auto shape = rng.Below(3);
+    const auto value = std::ranges::find_if(table.columns, [&](const GenColumn& column) {
+      return &column != key->outer_key && IsDirectInteger(column);
+    });
+    if (shape == 0 && value != table.columns.end()) {
+      // Reusing the referencing table lets one key match multiple rows. Compare a
+      // second column so the mask can keep only part of that binding's input.
+      const auto item = QuoteIdentifier(value->name);
+      query.sql = std::format(
+          "SELECT (SELECT DISTINCT COUNT(*) FILTER (WHERE i.{} <= o.{}) OVER () "
+          "FROM {} AS i WHERE i.{} = o.{}) FROM {} AS o",
+          item, item, name, outer_field, outer_field, name);
+      return query;
+    }
+    constexpr int64_t kMaxWindowPairs = 1'048'576;
+    if (SaturatingProduct(table.rows, key->inner->rows) > kMaxWindowPairs) {
+      return std::nullopt;
+    }
+    // With no row filter, the outer-only and equality masks exercise different
+    // reductions of the binding product. Keep the generated input bounded.
+    const bool outer_only = shape == 1 && allowed.Has(Feature::kIntegerLiteral);
+    const auto predicate = outer_only ? std::format("o.{} > 0", outer_field)
+                                      : std::format("i.{} = o.{}", inner_field, outer_field);
+    query.features =
+        query.features.Minus({outer_only ? Feature::kCompareColumns : Feature::kWhere});
+    if (outer_only) {
+      query.features.Add(Feature::kIntegerLiteral);
+    }
     query.sql = std::format(
-        "SELECT (SELECT DISTINCT COUNT(*) FILTER (WHERE i.{} {} o.{}) "
-        "OVER () {}) FROM {} AS o",
-        inner_field, rng.Percent(50) ? "=" : "<", outer_field, inner, name);
+        "SELECT (SELECT DISTINCT COUNT(*) FILTER (WHERE {}) "
+        "OVER () FROM {} AS i) FROM {} AS o",
+        predicate, QuoteIdentifier(key->inner->name), name);
     return query;
   }
   const auto shape = rng.Below(3);

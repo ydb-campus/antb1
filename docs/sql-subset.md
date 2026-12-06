@@ -331,9 +331,10 @@ WHERE determines the rows in each binding, while FILTER determines which of thos
 The scalar still returns NULL for zero rows and checks for multiple rows after its window and any
 per-binding DISTINCT or slice. This path requires a replayable binding source, exact join key types
 and non-failing evaluation. A lone outer-only mask can share bindings by whether it is true. When
-DISTINCT selects only an unpartitioned COUNT(*) over a known nonempty scan, an equality mask can
-use keyed counts. Other correlated window shapes remain W11g/SQ17. Windows remain barriers to
-optimizer movement.
+DISTINCT selects only an unpartitioned COUNT(*) over a known nonempty scan, the planner can count
+matching rows directly for eligible comparisons. A general window plan without an eligible join key
+may buffer the full product of distinct bindings and inner rows. Correlated ranking, other aggregate
+functions and framed windows remain W11g/SQ17. Windows remain barriers to optimizer movement.
 
 Malformed grammar, illegal placement (WHERE, ON, GROUP BY or HAVING), ordinary nested windows, windows inside
 ordinary aggregates, and invalid core arguments are syntax/bind errors (exit 1). Valid deferred constructs are

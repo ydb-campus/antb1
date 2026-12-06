@@ -768,6 +768,22 @@ TEST(Session, EnclosingWindowFilterAvoidsUnneededBindingProducts) {
   }
 }
 
+TEST(Session, EnclosingWindowInequalityCountsWithoutBufferingTheWindow) {
+  auto session =
+      engine::Session::Make({.threads = 1, .memory_limit = int64_t{4} * 1024 * 1024}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  const auto expected =
+      Count(*session, "SELECT (COUNT(*) * (COUNT(*) - 1)) // 2 FROM fleet WHERE fl_row < 1024");
+  ASSERT_TRUE(expected.ok()) << expected.status();
+  const auto result = Count(*session,
+                            "SELECT CAST(SUM(n) AS BIGINT) FROM "
+                            "(SELECT (SELECT DISTINCT COUNT(*) "
+                            "FILTER (WHERE i.fl_row < o.fl_row) OVER () FROM fleet i) n "
+                            "FROM fleet o WHERE o.fl_row < 1024) s");
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_EQ(*result, *expected);
+}
+
 TEST(Session, OrderedRowNumberFitsWithinTheWindowMemoryBudget) {
   auto session =
       engine::Session::Make({.threads = 1, .memory_limit = int64_t{256} * 1024}).ValueOrDie();

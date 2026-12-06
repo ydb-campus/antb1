@@ -341,6 +341,46 @@ TEST(QueryGenerator, CorrelatedWindowConsumersHaveAnIndependentStream) {
   EXPECT_TRUE(seen);
 }
 
+TEST(QueryGenerator, EnclosingWindowFiltersGeneratePartialAndUnrestrictedMasks) {
+  auto tables = BoundedMembershipTables();
+  for (auto& table : tables) {
+    GenColumn value = table.columns.front();
+    value.name = "mask_value";
+    table.columns.push_back(std::move(value));
+  }
+  const auto gen = MakeOver(tables, 519, {.supported = kSupportedFeatures, .target_percent = 0});
+  const auto no_integer_literals = MakeOver(
+      tables, 519,
+      {.supported = kSupportedFeatures.Minus({Feature::kIntegerLiteral}), .target_percent = 0});
+  bool partial = false;
+  bool outer_only = false;
+  bool keyed = false;
+  for (uint64_t i = 0; i < 5000; ++i) {
+    const auto query = gen.Generate(i);
+    if (!query.features.Has(Feature::kEnclosingWindowFilter)) {
+      continue;
+    }
+    EXPECT_TRUE(sql::Parse(query.sql).has_value()) << query.sql;
+    if (query.sql.contains(" AS i WHERE ")) {
+      EXPECT_TRUE(query.sql.contains("i.\"mask_value\" <= o.\"mask_value\"")) << query.sql;
+      EXPECT_TRUE(query.sql.contains(" AS i WHERE i.\"i\" = o.\"i\"")) << query.sql;
+      partial = true;
+    } else if (query.sql.contains("FILTER (WHERE o.")) {
+      EXPECT_TRUE(query.features.Has(Feature::kIntegerLiteral));
+      const auto restricted = no_integer_literals.Generate(i);
+      EXPECT_FALSE(restricted.features.Has(Feature::kIntegerLiteral));
+      EXPECT_FALSE(restricted.sql.contains("FILTER (WHERE o.")) << restricted.sql;
+      outer_only = true;
+    } else {
+      EXPECT_TRUE(query.sql.contains(" = ")) << query.sql;
+      keyed = true;
+    }
+  }
+  EXPECT_TRUE(partial);
+  EXPECT_TRUE(outer_only);
+  EXPECT_TRUE(keyed);
+}
+
 TEST(QueryGenerator, CorrelatedAggregateFiltersHaveAnIndependentStream) {
   auto tables = BoundedMembershipTables();
   for (auto& table : tables) {

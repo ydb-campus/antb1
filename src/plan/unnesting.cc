@@ -7460,9 +7460,9 @@ std::optional<BindingFilter> UseBindingFilterFlag(const LogicalNodePtr& node,
 }
 
 // DISTINCT over a single partition's count produces one row on a nonempty
-// scan. A mixed equality in its mask can count just the matching rows.
-LogicalNodePtr KeyedDistinctWindowCount(const LogicalNodePtr& input,
-                                        const std::set<ColumnId>& outer) {
+// scan. A mixed comparison in its mask can count just the matching rows.
+LogicalNodePtr DistinctWindowCount(const LogicalNodePtr& input, const std::set<ColumnId>& outer,
+                                   const LogicalNode& binding_source) {
   const auto* distinct = std::get_if<GroupAggregateNode>(input.get());
   if (distinct == nullptr || distinct->keys.size() != 1 || !distinct->aggregates.empty()) {
     return nullptr;
@@ -7488,17 +7488,26 @@ LogicalNodePtr KeyedDistinctWindowCount(const LogicalNodePtr& input,
     return nullptr;
   }
   const auto* scan = std::get_if<ScanNode>(compute->input.get());
+  const auto inner_rows = scan == nullptr ? 0 : scan->table->exact_row_count().value_or(0);
   const auto* mask = std::get_if<CaseExpr>(&compute->exprs.front()->node);
-  if (scan == nullptr || scan->table->exact_row_count().value_or(0) == 0 || mask == nullptr ||
-      mask->whens.size() != 1 || mask->whens.front() == nullptr || mask->otherwise != nullptr ||
+  if (inner_rows <= 0 || mask == nullptr || mask->whens.size() != 1 ||
+      mask->whens.front() == nullptr || mask->otherwise != nullptr ||
       mask->thens.front() == nullptr) {
     return nullptr;
   }
   const auto* counted = std::get_if<ConstantExpr>(&mask->thens.front()->node);
   const auto& condition = mask->whens.front();
   if (counted == nullptr || std::holds_alternative<std::monostate>(counted->value.value) ||
-      !AsKey(*condition, outer)) {
+      !std::holds_alternative<PredicateExpr>(condition->node) ||
+      !SidesOf(*condition, outer).both()) {
     return nullptr;
+  }
+  if (!AsKey(*condition, outer)) {
+    // For a small product, the window avoids a grouped count and its join back.
+    const auto rows = EstimateRows(binding_source);
+    if (rows && Int128{*rows} * inner_rows < kMinRestrictionRows) {
+      return nullptr;
+    }
   }
   const auto pred_id = compute->ids.front();
   const auto compared = Make(ComputeNode{
@@ -7567,22 +7576,37 @@ arrow::Result<Rewritten> CorrelatedDomainJoin(const Correlation& correlation,
                      "with a potentially failing or order-sensitive set-operation input");
   }
   if (binding_windows && Traits(dependent.kind).single_match) {
-    if (auto aggregate = KeyedDistinctWindowCount(dependent.right, correlation.outer)) {
+    if (auto aggregate = DistinctWindowCount(dependent.right, correlation.outer, *source)) {
       auto counted = dependent;
       counted.kind = JoinKind::kOneRow;
       counted.right = std::move(aggregate);
-      const Correlation keyed{.join = counted,
-                              .mode = Mode::kValue,
-                              .outer = correlation.outer,
-                              .last_id = correlation.last_id,
-                              .build_side_ratio = correlation.build_side_ratio,
-                              .above = correlation.above,
-                              .report = correlation.report,
-                              .in_nested_scalar_build = correlation.in_nested_scalar_build,
-                              .exact_nested_bindings = correlation.exact_nested_bindings};
+      const Correlation value_correlation{
+          .join = counted,
+          .mode = Mode::kValue,
+          .outer = correlation.outer,
+          .last_id = correlation.last_id,
+          .build_side_ratio = correlation.build_side_ratio,
+          .above = correlation.above,
+          .report = correlation.report,
+          .in_nested_scalar_build = correlation.in_nested_scalar_build,
+          .exact_nested_bindings = correlation.exact_nested_bindings};
       LogicalNodePtr declined;
-      if (const auto spine = Descend(keyed.mode, counted.right, &declined, keyed.outer)) {
-        return ValueJoin(keyed, *spine);
+      if (const auto spine =
+              Descend(value_correlation.mode, counted.right, &declined, value_correlation.outer)) {
+        const auto last_id = correlation.last_id;
+        const auto reports =
+            correlation.report == nullptr ? 0 : correlation.report->join_backs.size();
+        auto value = ValueJoin(value_correlation, *spine);
+        const bool unresolved =
+            value.ok() && value->right != nullptr && !FreeVariables(*value->right).empty();
+        const auto detail = GetSqlError(value.status());
+        if (!unresolved && (!detail || detail->kind() != SqlErrorDetail::Kind::kUnsupported)) {
+          return value;
+        }
+        correlation.last_id = last_id;
+        if (correlation.report != nullptr) {
+          correlation.report->join_backs.resize(reports);
+        }
       }
     }
   }
@@ -8024,6 +8048,8 @@ arrow::Result<Rewritten> UnnestJoin(DependentJoinNode join, ColumnId& last_id,
   } else if (empty_marked_exists) {
     out = Rewritten{.node = EmptyExistence(correlation), .right = nullptr};
   } else if (binding_windows) {
+    // Keep windows intact on the ordinary descent. The domain path either
+    // proves a count replacement or preserves each window's input for every binding.
     const bool slices = HasCorrelatedSlice(join.right);
     ARROW_ASSIGN_OR_RAISE(out, CorrelatedDomainJoin(correlation, /*carry_through_joins=*/true,
                                                     /*mixed_grouping=*/false, slices,

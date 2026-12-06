@@ -767,6 +767,18 @@ INTEGER	BIGINT
 4	6
 5	0
 
+# A computed threshold can still use the window domain when the scalar aggregate declines.
+query II nosort
+SELECT o.id, (SELECT DISTINCT COUNT(*) FILTER (WHERE i.fl_row < (o.id % 3)) OVER () FROM fleet i)
+FROM edge o WHERE o.id < 5 ORDER BY o.id
+----
+INTEGER	BIGINT
+0	0
+1	1
+2	2
+3	0
+4	1
+
 # An outer-only mask cannot collapse a separate binding that still supplies WHERE.
 query II nosort
 SELECT o.id, (SELECT DISTINCT COUNT(*) FILTER (WHERE o.i16 > 0) OVER ()
