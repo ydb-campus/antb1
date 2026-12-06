@@ -1069,6 +1069,41 @@ std::optional<GeneratedQuery> CorrelatedWindowQuery(const std::vector<GenTable>&
                     outer_field, inner_field, inner, name);
     return query;
   }
+  if (stage == Feature::kCorrelatedWindowMembership) {
+    if (SaturatingProduct(table.rows, key->inner->rows) > kMaxWindowPairs) {
+      return std::nullopt;
+    }
+    const auto shape = rng.Below(4);
+    const auto candidates =
+        std::format("FROM {} AS i WHERE i.{} <= o.{}", QuoteIdentifier(key->inner->name),
+                    inner_field, outer_field);
+    if (shape == 0) {
+      query.features.Add({Feature::kCorrelatedExists, Feature::kWindowRowNumber,
+                          Feature::kSelectDistinct, Feature::kLimit, Feature::kOffset,
+                          Feature::kPerBindingSlice});
+      query.sql = std::format(
+          "SELECT o.{} FROM {} AS o WHERE EXISTS "
+          "(SELECT DISTINCT ROW_NUMBER() OVER (ORDER BY i.{}) {} LIMIT 1 OFFSET 1)",
+          outer_field, name, inner_field, candidates);
+    } else {
+      query.features.Add({Feature::kCorrelatedIn, Feature::kMin, Feature::kWindowWholePartition});
+      const auto window = std::format("SELECT MIN(i.{}) OVER (PARTITION BY i.{}) {}", inner_field,
+                                      inner_field, candidates);
+      if (shape == 3) {
+        query.features.Add(
+            {Feature::kInMark, Feature::kCase, Feature::kIntegerLiteral, Feature::kConstant});
+        query.sql = std::format("SELECT CASE WHEN o.{} IN ({}) THEN 1 ELSE 0 END FROM {} AS o",
+                                outer_field, window, name);
+      } else {
+        query.features.Add({Feature::kOrderBy, Feature::kPosition, Feature::kLimit,
+                            Feature::kOffset, Feature::kPerBindingSlice});
+        query.sql =
+            std::format("SELECT o.{} FROM {} AS o WHERE o.{} {} ({} ORDER BY 1 LIMIT 1 OFFSET 1)",
+                        outer_field, name, outer_field, shape == 1 ? "IN" : "NOT IN", window);
+      }
+    }
+    return allowed.Contains(query.features) ? std::optional{std::move(query)} : std::nullopt;
+  }
   if (stage == Feature::kCorrelatedScalarWindows) {
     if (SaturatingProduct(table.rows, key->inner->rows) > kMaxWindowPairs) {
       return std::nullopt;
@@ -9870,6 +9905,13 @@ GeneratedQuery QueryGenerator::Generate(uint64_t index) const {
   Rng scalar_window_rng(Mix(state ^ 0x737131372D536357ULL));
   if (auto window = CorrelatedWindowQuery(tables_, allowed, Feature::kCorrelatedScalarWindows,
                                           scalar_window_rng)) {
+    window->index = index;
+    window->target_sample = target;
+    return std::move(*window);
+  }
+  Rng window_membership_rng(Mix(state ^ 0x737131372D576D62ULL));
+  if (auto window = CorrelatedWindowQuery(tables_, allowed, Feature::kCorrelatedWindowMembership,
+                                          window_membership_rng)) {
     window->index = index;
     window->target_sample = target;
     return std::move(*window);

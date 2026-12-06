@@ -5288,8 +5288,7 @@ SMALLINT
 3
 4
 
-# A correlated window-containing membership set still requires SQ17.
-pending SQ17
+# A correlated membership mark in HAVING can read ranks from its binding's window.
 query I nosort
 SELECT o.id FROM edge o GROUP BY o.id, o.i16
 HAVING o.id IN (SELECT RANK() OVER (ORDER BY i.id) FROM edge i WHERE i.i16 = o.i16)

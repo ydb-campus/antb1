@@ -340,9 +340,14 @@ A lone outer-only mask can share bindings by whether it is true. DISTINCT over a
 window aggregate on a scan can aggregate matching rows directly for eligible comparisons.
 COUNT(*) needs proof that the scan is nonempty. A nullable-result aggregate can use a scanned
 column as its argument, even when the planner has no estimate for the scan.
-A general window plan without an eligible join key
-may buffer the full product of distinct bindings and inner rows. Correlated EXISTS and membership
-subqueries that contain windows remain W11g/SQ17. Windows remain barriers to optimizer movement.
+A general window plan without an eligible join key may buffer the full product of distinct
+bindings and inner rows. Correlated EXISTS and membership subqueries use the same binding rules
+for supported windows. DISTINCT and per-binding LIMIT and OFFSET apply after the window.
+Repeatable window results can use keyed membership lookups. Membership marks over slices or
+tie-sensitive windows derive their match and NULL results from a single evaluation. Membership
+can also reduce an eligible filtered whole-partition window to an aggregate when the scan is
+known nonempty. EXISTS can fold an offset past the only possible distinct value of a
+whole-partition window. Windows remain barriers to optimizer movement.
 
 Malformed grammar, illegal placement (WHERE, ON, GROUP BY or HAVING), ordinary nested windows, windows inside
 ordinary aggregates, and invalid core arguments are syntax/bind errors (exit 1). Valid deferred constructs are

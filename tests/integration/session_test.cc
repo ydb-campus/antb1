@@ -644,10 +644,6 @@ TEST(Session, WindowSubqueryDiagnosticsUseTheOperandOwner) {
        {std::pair{"SELECT COUNT(EXISTS (SELECT 1 FROM edge)) OVER () FROM edge", "W11b"},
         std::pair{"SELECT RANK() OVER (ORDER BY o.id IN (SELECT id FROM edge)) FROM edge o",
                   "W11b"},
-        std::pair{"SELECT o.i16, COUNT(*) FILTER "
-                  "(WHERE EXISTS (SELECT RANK() OVER () FROM edge i WHERE i.i16 = o.i16)) OVER () "
-                  "FROM edge o GROUP BY o.i16",
-                  "W11g"},
         std::pair{"SELECT (SELECT COUNT(*) FILTER "
                   "(WHERE EXISTS (SELECT 1 FROM edge i WHERE i.i16 = o.i16)) OVER () "
                   "FROM edge m) FROM edge o",
@@ -755,6 +751,76 @@ TEST(Session, EnclosingWindowFilterRequiresSupportedBindingEvaluation) {
     EXPECT_EQ(detail->kind(), plan::SqlErrorDetail::Kind::kUnsupported) << result.status();
     EXPECT_TRUE(result.status().message().contains(message)) << result.status();
   }
+}
+
+TEST(Session, WindowMembershipRequiresSafeBindingEvaluation) {
+  auto session = NewSession();
+  ASSERT_NE(session, nullptr);
+  ASSERT_TRUE(session->RegisterParquet("edge", {Fixture("edge.parquet")}).ok());
+  for (const char* query : {
+           "SELECT o.id FROM edge o WHERE EXISTS "
+           "(SELECT DISTINCT SUM(i.d) OVER () FROM edge i WHERE i.id <= o.id OFFSET 1)",
+           "SELECT o.id FROM edge o WHERE o.i16 IN "
+           "(SELECT MIN(CAST(i.i32 AS SMALLINT)) OVER () FROM edge i WHERE i.id <= o.id)",
+       }) {
+    const auto result = session->Execute(query);
+    ASSERT_FALSE(result.ok()) << query;
+    const auto detail = plan::GetSqlError(result.status());
+    ASSERT_NE(detail, nullptr) << result.status();
+    EXPECT_EQ(detail->kind(), plan::SqlErrorDetail::Kind::kUnsupported) << result.status();
+    EXPECT_TRUE(result.status().message().contains("W11g/SQ17")) << result.status();
+  }
+}
+
+TEST(Session, WindowMembershipUsesKeyedLookupsAndReducesRepeatedValues) {
+  auto session =
+      engine::Session::Make({.threads = 1, .memory_limit = int64_t{4} * 1024 * 1024}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  const auto expected = Count(*session, "SELECT COUNT(*) FROM fleet");
+  ASSERT_TRUE(expected.ok()) << expected.status();
+  const std::string mark =
+      "SELECT CAST(SUM(m) AS BIGINT) FROM "
+      "(SELECT CASE WHEN o.fl_row IN (SELECT MIN(i.fl_row) OVER (PARTITION BY i.fl_row) "
+      "FROM fleet i WHERE i.fl_zone = o.fl_zone) THEN 1 ELSE 0 END m FROM fleet o) s";
+  const auto plan = session->Explain(mark);
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  EXPECT_TRUE(plan->contains("Join MARK")) << *plan;
+  const auto marked = Count(*session, mark);
+  ASSERT_TRUE(marked.ok()) << marked.status();
+  EXPECT_EQ(*marked, *expected);
+  const std::string ordinals =
+      "SELECT CAST(SUM(m) AS BIGINT) FROM "
+      "(SELECT CASE WHEN o.fl_row IN (SELECT ROW_NUMBER() OVER (ORDER BY i.fl_zone) "
+      "FROM fleet i WHERE i.fl_zone = o.fl_zone) THEN 1 ELSE 0 END m FROM fleet o) s";
+  const auto ordinal_plan = session->Explain(ordinals);
+  ASSERT_TRUE(ordinal_plan.ok()) << ordinal_plan.status();
+  EXPECT_TRUE(ordinal_plan->contains("Join MARK")) << *ordinal_plan;
+  const auto range_count = Count(*session,
+                                 "SELECT COUNT(*) FROM fleet o WHERE o.fl_row BETWEEN 1 "
+                                 "AND (SELECT COUNT(*) FROM fleet i "
+                                 "WHERE i.fl_zone = o.fl_zone)");
+  ASSERT_TRUE(range_count.ok()) << range_count.status();
+  const auto ordinal_count = Count(*session, ordinals);
+  ASSERT_TRUE(ordinal_count.ok()) << ordinal_count.status();
+  EXPECT_EQ(*ordinal_count, *range_count);
+  const auto reduced =
+      Count(*session,
+            "SELECT COUNT(*) FROM fleet o WHERE o.fl_row IN "
+            "(SELECT MIN(i.fl_row) FILTER (WHERE i.fl_row = o.fl_row) OVER () FROM fleet i)");
+  ASSERT_TRUE(reduced.ok()) << reduced.status();
+  EXPECT_EQ(*reduced, *expected);
+}
+
+TEST(Session, WindowMembershipExistsSkipsOffsetPastOneDistinctValue) {
+  auto session =
+      engine::Session::Make({.threads = 1, .memory_limit = int64_t{4} * 1024 * 1024}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  const auto count = Count(*session,
+                           "SELECT COUNT(*) FROM fleet o WHERE EXISTS "
+                           "(SELECT DISTINCT MAX(i.fl_row) OVER () FROM fleet i "
+                           "WHERE i.fl_row >= o.fl_row OFFSET 1)");
+  ASSERT_TRUE(count.ok()) << count.status();
+  EXPECT_EQ(*count, 0);
 }
 
 TEST(Session, EnclosingWindowFilterAvoidsUnneededBindingProducts) {
