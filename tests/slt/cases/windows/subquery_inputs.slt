@@ -1489,3 +1489,115 @@ INTEGER
 9
 10
 11
+
+# DISTINCT applies to the whole tuple, so the extra column can leave a witness after OFFSET.
+query I nosort
+SELECT o.id FROM edge o
+WHERE EXISTS (SELECT DISTINCT MAX(i.id) OVER (), i.id
+              FROM edge i WHERE i.id < o.id OFFSET 1)
+ORDER BY o.id
+----
+INTEGER
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+
+# A positive LIMIT can keep the first witness even when there is no OFFSET.
+query I nosort
+SELECT o.id FROM edge o
+WHERE EXISTS (SELECT RANK() OVER (ORDER BY i.id)
+              FROM edge i WHERE i.id < o.id LIMIT 1)
+ORDER BY o.id
+----
+INTEGER
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+
+# With no slice, an existence join must also handle DISTINCT over several output columns.
+query I nosort
+SELECT o.id FROM edge o
+WHERE EXISTS (SELECT DISTINCT RANK() OVER (ORDER BY i.id), i.i16
+              FROM edge i WHERE i.id < o.id)
+ORDER BY o.id
+----
+INTEGER
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+
+# A filtered COUNT of a nullable column still excludes NULL arguments.
+query I nosort
+SELECT o.id FROM edge o
+WHERE o.id IN (SELECT DISTINCT COUNT(i.i16) FILTER (WHERE i.id <= o.id) OVER ()
+               FROM edge i)
+ORDER BY o.id
+----
+INTEGER
+5
+6
+7
+
+# A composite mask and a computed argument must survive the aggregate fallback.
+query I nosort
+SELECT o.id FROM edge o
+WHERE o.i16 NOT IN (
+  SELECT MIN(i.i16 % 2) FILTER (WHERE i.id <= o.id AND i.i16 <> 0) OVER ()
+  FROM edge i)
+ORDER BY o.id
+----
+INTEGER
+0
+1
+4
+6
+7
+9
+10
+11
+
+# A slice in the input of an unsliced membership window affects the rows it ranks.
+query II nosort
+SELECT o.id, CASE WHEN o.id IN (
+  SELECT RANK() OVER (ORDER BY i.id)
+  FROM (SELECT id FROM edge ORDER BY id DESC LIMIT 6) i
+  WHERE i.id <= o.id)
+  THEN 1 ELSE 0 END
+FROM edge o ORDER BY o.id
+----
+INTEGER	INTEGER
+0	0
+1	0
+2	0
+3	0
+4	0
+5	0
+6	0
+7	0
+8	0
+9	0
+10	0
+11	0
