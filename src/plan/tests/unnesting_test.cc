@@ -179,7 +179,7 @@ TEST(UnnestingTest, UnsupportedWindowInCorrelatedInputIsABarrier) {
   }
 }
 
-TEST(UnnestingTest, WindowCountReductionUsesInputCardinalityProofs) {
+TEST(UnnestingTest, WindowAggregateReductionChecksCardinalityAndArguments) {
   const Catalog catalog = MakeCatalog();
   for (const auto& [sql, keep_window] : {
            std::pair{"SELECT (SELECT DISTINCT COUNT(*) FILTER (WHERE i.i16 < o.i16) OVER () "
@@ -197,6 +197,12 @@ TEST(UnnestingTest, WindowCountReductionUsesInputCardinalityProofs) {
            std::pair{"SELECT (SELECT DISTINCT SUM(i.i16) FILTER (WHERE i.i16 < o.i16) OVER () "
                      "FROM u i) FROM t o",
                      false},
+           std::pair{"SELECT (SELECT DISTINCT MAX(o.i16) FILTER (WHERE i.i16 = o.i16) OVER () "
+                     "FROM t i) FROM u o",
+                     true},
+           std::pair{"SELECT (SELECT DISTINCT COUNT(i.i32) FILTER (WHERE i.i16 = o.i16) OVER () "
+                     "FROM t i) FROM u o",
+                     true},
        }) {
     SCOPED_TRACE(sql);
     auto plan = BindSql(sql, catalog);

@@ -1020,3 +1020,73 @@ INTEGER	SMALLINT
 4	1
 5	NULL
 6	100
+
+# The prefix minimum uses inner values from the binding, including NULL inputs.
+query II nosort
+SELECT o.id, (SELECT MIN(i.i16) OVER (ORDER BY i.id ROWS UNBOUNDED PRECEDING)
+              FROM edge i WHERE i.id > o.id ORDER BY i.id DESC LIMIT 1)
+FROM edge o ORDER BY o.id
+----
+INTEGER	SMALLINT
+0	-12345
+1	-12345
+2	-12345
+3	-12345
+4	-12345
+5	-12345
+6	-12345
+7	-12345
+8	-12345
+9	-12345
+10	7
+11	NULL
+
+# Whole-partition MAX sees the complete input selected by the correlated WHERE.
+query II nosort
+SELECT o.id, (SELECT DISTINCT MAX(i.i16) OVER () FROM edge i WHERE i.id >= o.id)
+FROM edge o ORDER BY o.id
+----
+INTEGER	SMALLINT
+0	32767
+1	32767
+2	12345
+3	12345
+4	12345
+5	12345
+6	12345
+7	12345
+8	12345
+9	12345
+10	7
+11	7
+
+# SUM of a narrow DECIMAL preserves its scale within each binding.
+query ID nosort
+SELECT o.id, (SELECT DISTINCT SUM(i.d9_2) OVER () FROM decimals i WHERE i.id < o.id)
+FROM edge o WHERE o.id < 8 ORDER BY o.id
+----
+INTEGER	DECIMAL(38,2)
+0	NULL
+1	-6.25
+2	9999993.74
+3	-6.25
+4	-6.25
+5	-6.25
+6	-1.25
+7	-5.00
+
+# AVG of a narrow DECIMAL uses the exact sum of each binding's ordered prefix.
+query IR nosort
+SELECT o.id, (SELECT AVG(i.d18_4) OVER (ORDER BY i.id ROWS UNBOUNDED PRECEDING)
+              FROM decimals i WHERE i.id <= o.id ORDER BY i.id DESC LIMIT 1 OFFSET 1)
+FROM edge o WHERE o.id < 8 ORDER BY o.id
+----
+INTEGER	DOUBLE
+0	NULL
+1	-5.0005
+2	-3.0003
+3	-1.0001
+4	-1.750175
+5	19999999999998.6
+6	19999999999998.6
+7	16666666666665

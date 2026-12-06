@@ -720,6 +720,7 @@ TEST(Session, EnclosingWindowFilterRequiresSupportedBindingEvaluation) {
   ASSERT_NE(session, nullptr);
   ASSERT_TRUE(session->RegisterParquet("edge", {Fixture("edge.parquet")}).ok());
   ASSERT_TRUE(session->RegisterParquet("floats", {Fixture("floats.parquet")}).ok());
+  ASSERT_TRUE(session->RegisterParquet("decimals", {Fixture("decimals.parquet")}).ok());
   for (const auto& [query, message] : {
            std::pair{"SELECT (SELECT SUM(CAST(i.i16 AS HUGEINT)) FILTER (WHERE i.id < o.id) "
                      "OVER () FROM edge i LIMIT 1) FROM edge o",
@@ -733,6 +734,12 @@ TEST(Session, EnclosingWindowFilterRequiresSupportedBindingEvaluation) {
                      "W11g/SQ17"},
            std::pair{"SELECT (SELECT AVG(i.d) OVER () FROM edge i WHERE i.id <= o.id LIMIT 1) "
                      "FROM edge o",
+                     "W11g/SQ17"},
+           std::pair{"SELECT (SELECT DISTINCT SUM(i.d38_10) OVER () "
+                     "FROM decimals i WHERE i.id <= o.id) FROM edge o",
+                     "W11g/SQ17"},
+           std::pair{"SELECT (SELECT AVG(i.d38_10) OVER (ORDER BY i.id ROWS UNBOUNDED PRECEDING) "
+                     "FROM decimals i WHERE i.id <= o.id ORDER BY i.id DESC LIMIT 1) FROM edge o",
                      "W11g/SQ17"},
            std::pair{"SELECT (SELECT COUNT(*) FILTER (WHERE CAST(i.i32 AS SMALLINT) = o.i16) "
                      "OVER () FROM edge i) FROM edge o WHERE o.i16 IS NULL",

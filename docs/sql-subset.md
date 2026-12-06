@@ -338,8 +338,9 @@ order, such as floating-point sums, variance and floating-point extrema over sig
 unsupported in this binding domain.
 A lone outer-only mask can share bindings by whether it is true. DISTINCT over an unpartitioned
 window aggregate on a scan can aggregate matching rows directly for eligible comparisons.
-COUNT(*) needs proof that the scan is nonempty, while a nullable-result aggregate can use a scanned
-column as its argument. A general window plan without an eligible join key
+COUNT(*) needs proof that the scan is nonempty. A nullable-result aggregate can use a scanned
+column as its argument, even when the planner has no estimate for the scan.
+A general window plan without an eligible join key
 may buffer the full product of distinct bindings and inner rows. Correlated EXISTS and membership
 subqueries that contain windows remain W11g/SQ17. Windows remain barriers to optimizer movement.
 
