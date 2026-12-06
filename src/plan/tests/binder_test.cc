@@ -1252,12 +1252,6 @@ INSTANTIATE_TEST_SUITE_P(
         ErrorCase{"SELECT t.i16 FROM t CROSS JOIN ok GROUP BY t.i16 HAVING t.i16 - 1 IN "
                   "(SELECT u.i16 FROM u WHERE u.i16 = t.i16)",
                   kUnsupported, "IN", "potentially failing probe"},
-        ErrorCase{"SELECT RANK() OVER (), (SELECT COUNT(*) FROM u WHERE u.i32 = t.i32) "
-                  "FROM t GROUP BY t.i32",
-                  kUnsupported, "(", "W11g/SQ17"},
-        ErrorCase{"SELECT RANK() OVER () FROM t GROUP BY t.i32 ORDER BY "
-                  "(SELECT COUNT(*) FROM u WHERE u.i32 = t.i32)",
-                  kUnsupported, "(", "W11g/SQ17"},
         // ADR 0041's decision 23: an aggregate in a WHERE or ON inside a subquery that a HAVING
         // encloses belongs to the nearest block whose columns it reads. The supported distant
         // reference crosses one middle block. Local aggregates in WHERE produce DuckDB's error.
@@ -12710,6 +12704,45 @@ TEST(WindowBinding, OrdinaryAggregateArgumentsKeepTheirInputSubqueryStage) {
   }
 }
 
+TEST(WindowBinding, CorrelatedConsumersKeepTheirJoinAboveTheWindow) {
+  const auto plan = BindSql(
+      "SELECT RANK() OVER (ORDER BY (SELECT MAX(u.i16) FROM u WHERE u.i16 = t.i16)) "
+      "+ (SELECT MAX(u.i16) FROM u WHERE u.i16 = t.i16) FROM t",
+      MakeCatalog());
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  EXPECT_EQ(DependentJoins(*plan), 2U) << Explain(*plan);
+  const auto optimized = Optimize(*plan);
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+  const auto windows = FindWindows(optimized->root);
+  ASSERT_EQ(windows.size(), 1U) << Explain(*optimized);
+  const std::string explained = Explain(*optimized);
+  const auto window = explained.find("Window");
+  EXPECT_LT(explained.find("Join LEFT"), window) << explained;
+  EXPECT_LT(window, explained.rfind("Join LEFT")) << explained;
+  EXPECT_EQ(DependentJoins(*optimized), 0U) << explained;
+  EXPECT_EQ(PositionMismatch(*optimized), std::nullopt) << explained;
+}
+
+TEST(WindowBinding, GroupedConsumersBindInSelectAndOrderBy) {
+  for (const char* sql : {
+           "SELECT RANK() OVER (), (SELECT COUNT(*) FROM u WHERE u.i32 = t.i32) "
+           "FROM t GROUP BY t.i32",
+           "SELECT RANK() OVER () FROM t GROUP BY t.i32 ORDER BY "
+           "(SELECT COUNT(*) FROM u WHERE u.i32 = t.i32)",
+       }) {
+    const auto plan = BindSql(sql, MakeCatalog());
+    ASSERT_TRUE(plan.ok()) << sql << "\n" << plan.status();
+    EXPECT_EQ(DependentJoins(*plan), 1U) << Explain(*plan);
+    const auto optimized = Optimize(*plan);
+    ASSERT_TRUE(optimized.ok()) << sql << "\n" << optimized.status();
+    const std::string explained = Explain(*optimized);
+    ASSERT_EQ(FindWindows(optimized->root).size(), 1U) << explained;
+    EXPECT_LT(explained.find("Join LEFT"), explained.find("Window")) << explained;
+    EXPECT_EQ(DependentJoins(*optimized), 0U) << explained;
+    EXPECT_EQ(PositionMismatch(*optimized), std::nullopt) << explained;
+  }
+}
+
 TEST(WindowBinding, HavingAliasRebindsSubqueriesBeforeWindows) {
   for (const char* text :
        {"SELECT (SELECT COUNT(*) FROM u) AS n, RANK() OVER () FROM t HAVING n > 0",
@@ -12753,8 +12786,6 @@ TEST(WindowBinding, InvalidCoreAndDeferredOwners) {
            {"SELECT COUNT(EXISTS (SELECT 1 FROM u)) OVER () FROM t", "W11b"},
            {"SELECT COUNT(i16 IN (SELECT i16 FROM u)) OVER () FROM t", "W11b"},
            {"SELECT RANK() OVER (ORDER BY md5(s)) FROM t", "W11e"},
-           {"SELECT RANK() OVER () + (SELECT MAX(u.i16) FROM u WHERE u.i16 = t.i16) FROM t",
-            "W11g"},
            {"SELECT (SELECT COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM u WHERE u.i16 = o.i16)) "
             "OVER () FROM t) FROM ok o",
             "outside its window block"},

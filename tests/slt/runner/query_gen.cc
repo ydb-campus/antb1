@@ -1027,8 +1027,8 @@ std::optional<GeneratedQuery> CorrelatedAggregateFilterQuery(const std::vector<G
 }
 
 std::optional<GeneratedQuery> CorrelatedWindowQuery(const std::vector<GenTable>& tables,
-                                                    FeatureSet allowed, Rng& rng) {
-  const FeatureSet required = {Feature::kCorrelatedWindowInputs,
+                                                    FeatureSet allowed, Feature stage, Rng& rng) {
+  const FeatureSet required = {stage,
                                Feature::kTableName,
                                Feature::kTableAlias,
                                Feature::kQualifiedName,
@@ -1057,8 +1057,18 @@ std::optional<GeneratedQuery> CorrelatedWindowQuery(const std::vector<GenTable>&
                        .row_bound = table.rows,
                        .features = required,
                        .sort = SortMode::kRowSort};
-  const auto shape = rng.Below(3);
   const FeatureSet ranking = {Feature::kWindowRank, Feature::kMax};
+  if (stage == Feature::kCorrelatedWindowConsumers) {
+    if (!allowed.Contains(ranking)) {
+      return std::nullopt;
+    }
+    query.features.Add(ranking);
+    query.sql =
+        std::format("SELECT RANK() OVER (ORDER BY o.{}), (SELECT MAX(i.{}) {}) FROM {} AS o",
+                    outer_field, inner_field, inner, name);
+    return query;
+  }
+  const auto shape = rng.Below(3);
   if (shape == 0 && allowed.Contains(ranking)) {
     query.features.Add(ranking);
     query.sql = std::format("SELECT RANK() OVER (ORDER BY (SELECT MAX(i.{}) {})) FROM {} AS o",
@@ -9752,7 +9762,15 @@ GeneratedQuery QueryGenerator::Generate(uint64_t index) const {
     return std::move(*filter);
   }
   Rng correlated_window_rng(Mix(state ^ 0x737131372D57696EULL));
-  if (auto window = CorrelatedWindowQuery(tables_, allowed, correlated_window_rng)) {
+  if (auto window = CorrelatedWindowQuery(tables_, allowed, Feature::kCorrelatedWindowInputs,
+                                          correlated_window_rng)) {
+    window->index = index;
+    window->target_sample = target;
+    return std::move(*window);
+  }
+  Rng window_consumer_rng(Mix(state ^ 0x737131372D506F73ULL));
+  if (auto window = CorrelatedWindowQuery(tables_, allowed, Feature::kCorrelatedWindowConsumers,
+                                          window_consumer_rng)) {
     window->index = index;
     window->target_sample = target;
     return std::move(*window);

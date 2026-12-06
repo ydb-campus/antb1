@@ -312,20 +312,20 @@ Window DISTINCT combinations, additional frame forms and exclusions depend on th
 window items.
 
 Subqueries in supported window arguments, PARTITION BY, ORDER BY and FILTER evaluate after grouping
-and HAVING and before their window. Correlated subqueries in these inputs can read non-floating
-bindings from the surviving rows or groups of the window's block. The planner requires a safety
-proof for computations in these subqueries, including nested ones. Correlations nested in those
-subqueries also require non-floating bindings. Floating-point bindings can group signed zeros
-together while a subquery distinguishes their signs. A scalar subquery produces
-NULL over no rows and raises a cardinality error over multiple rows. Uncorrelated subqueries
-consumed alongside a window result in SELECT or final ORDER BY stay in the post-window stage.
-An ordinary aggregate that feeds a window
-still reads its argument and filter before grouping. Existing aggregate types and argument rules
-apply. A scalar subquery as the entire argument to a window aggregate remains W11a. Bare EXISTS
-and IN subqueries in a window argument or key are BOOLEAN operands deferred to W11b. Direct
-enclosing references in window FILTER, correlated subqueries in expressions consuming window
-results, and correlated blocks that contain windows remain W11g/SQ17. Windows are barriers to
-decorrelation and optimizer movement.
+and HAVING and before their window. Scalar subqueries, EXISTS and membership in SELECT or final
+ORDER BY of a windowed query evaluate after its windows. At either stage, correlated subqueries
+can read non-floating bindings from surviving rows or groups of the window's block. Bindings of
+nested correlations must also be non-floating because a binding can group signed zeros together
+while a subquery distinguishes their signs. The planner requires a safety proof for computations
+in these subqueries, including nested ones. A scalar subquery produces NULL over no rows and raises
+a cardinality error over multiple rows.
+
+An ordinary aggregate that feeds a window still reads its argument and filter before grouping.
+Existing aggregate types and argument rules apply. A scalar subquery as the entire argument to a
+window aggregate remains W11a. Bare EXISTS and IN subqueries in a window argument or key are
+BOOLEAN operands deferred to W11b. Direct enclosing references in window FILTER and correlated
+blocks that contain windows remain W11g/SQ17. Windows are barriers to decorrelation and optimizer
+movement.
 
 Malformed grammar, illegal placement (WHERE, ON, GROUP BY or HAVING), ordinary nested windows, windows inside
 ordinary aggregates, and invalid core arguments are syntax/bind errors (exit 1). Valid deferred constructs are

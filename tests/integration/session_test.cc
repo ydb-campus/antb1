@@ -656,6 +656,10 @@ TEST(Session, WindowSubqueryDiagnosticsUseTheOperandOwner) {
                   "(SELECT i.id FROM edge i WHERE CAST(i.i32 AS SMALLINT) = o.i16)) "
                   "FROM edge o WHERE o.i16 IS NULL ORDER BY o.id",
                   "potentially failing computation"},
+        std::pair{"SELECT RANK() OVER () + "
+                  "(SELECT i.id FROM edge i WHERE CAST(i.i32 AS SMALLINT) = o.i16) "
+                  "FROM edge o WHERE o.i16 IS NULL",
+                  "potentially failing computation"},
         std::pair{"SELECT COUNT(*) FILTER (WHERE EXISTS "
                   "(SELECT 1 FROM edge i WHERE CAST(i.i32 AS SMALLINT) = o.i16)) "
                   "OVER () FROM edge o WHERE o.i16 IS NULL",
@@ -697,6 +701,10 @@ TEST(Session, CorrelatedWindowInputsRefuseFloatingBindings) {
            "(WHERE EXISTS (SELECT 1 FROM edge WHERE 1 / i.v > 0)) "
            "FROM (SELECT id, CAST(f AS DOUBLE) AS v FROM floats WHERE f = 0) i WHERE i.id > o.id)) "
            "OVER () FROM edge o WHERE o.id < 2 ORDER BY o.id",
+           "SELECT RANK() OVER () + (SELECT COUNT(*) FROM edge i WHERE i.id > o.v) "
+           "FROM (SELECT CAST(f AS DOUBLE) AS v FROM floats) o WHERE o.v = 0",
+           "SELECT RANK() OVER () + (SELECT COUNT(*) FROM edge i WHERE i.id > o.v) "
+           "FROM (SELECT CAST(f AS DOUBLE) AS v FROM floats) o WHERE o.v = 0 GROUP BY o.v",
        }) {
     const auto result = session->Execute(query);
     ASSERT_FALSE(result.ok()) << query;
