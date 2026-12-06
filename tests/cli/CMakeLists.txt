@@ -511,9 +511,8 @@ antb1_add_cli_golden(
     --table
     "zones=${_f}/star/zones.parquet"
 )
-# A WHERE conjunct that reads the null-supplying side stays above the unit, where it drops the
-# padded rows: it never reaches the right input, and the join stays a LEFT JOIN, since there is no
-# LEFT-to-INNER conversion under a NULL-rejecting WHERE (ADR 0022).
+# This WHERE conjunct rejects padded rows. The optimizer converts the ordinary left equijoin to
+# an inner join and applies the conjunct on the right input before the join.
 antb1_add_cli_golden(
   explain_left_join_where_split
   ARGS

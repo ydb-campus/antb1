@@ -497,11 +497,13 @@ of `EXTRACT` are unquoted and case-insensitive (`date` is `DATE`); a type's para
 
 - FROM: tables and paths, with an alias or without, joined by commas, `CROSS JOIN`, `[INNER] JOIN ... ON` or `LEFT
   [OUTER] JOIN ... ON`, with qualified column names (`t.x`) anywhere in the query, and derived tables and `WITH` lists,
-  each a sub-plan of its own. A `LEFT JOIN` is one fixed unit: it is never reordered, its `ON` reads its own two inputs
+  each a sub-plan of its own. The binder treats a `LEFT JOIN` as one unit. Its `ON` reads its own two inputs
   only, an `ON` conjunct over the right input alone filters that input, and every other one is a residual of the join —
   including one that reads only the preserved side, since a left row that fails it is padded and not dropped. A `WHERE`
-  conjunct over the null-supplying side stays above the join, and so does an expression over it that keys a later join
-  or a `WHERE` equality: `COALESCE(z.x, 1)` keys a padded row on 1, as in DuckDB. An equality is a key only when each
+  conjunct over the null-supplying side binds above the join, as does an expression over it that keys a later join
+  or a `WHERE` equality. For example, `COALESCE(z.x, 1)` keys a padded row on 1, as in DuckDB. The optimizer can
+  replace a left equijoin with an inner join when a filter directly above it rejects padding and the rewrite
+  preserves value errors. It then pushes right-only conjuncts into the right input. An equality is a key only when each
   of its sides reads one relation of one input, since a side that is an expression is computed on that relation's own
   branch; a side over two of them is a residual, as in an inner `ON`; `IS NOT DISTINCT FROM` is a key on the same
   terms, a NULL-equal one, on which a NULL matches a NULL ([ADR 0037](adr/0037-tpcds-roadmap.md)'s OJ5b). A

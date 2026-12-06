@@ -79,6 +79,62 @@ SELECT COUNT(*), COUNT(sh_row), COUNT(sh_hours) FROM trips LEFT JOIN shifts ON t
 BIGINT	BIGINT	BIGINT
 3002	447	426
 
+# A rejecting WHERE keeps qualifying duplicate matches and drops NULL keys and NULL hours.
+query II nosort
+SELECT COUNT(*), COUNT(DISTINCT b.sh_row)
+FROM trips a LEFT JOIN shifts b ON a.tr_driver = b.sh_driver AND a.tr_day = b.sh_day
+WHERE b.sh_hours > 4.0
+----
+BIGINT	BIGINT
+420	420
+
+# Two right-side columns stay together when the predicate moves into the right input.
+query II nosort
+SELECT COUNT(*), COUNT(DISTINCT b.sh_row)
+FROM trips a LEFT JOIN shifts b ON a.tr_driver = b.sh_driver
+WHERE b.sh_driver > b.sh_row
+----
+BIGINT	BIGINT
+14304	494
+
+# The comparison that reads both inputs still needs the matching trip.
+query II nosort
+SELECT COUNT(*), COUNT(DISTINCT b.sh_row)
+FROM trips a LEFT JOIN shifts b ON a.tr_driver = b.sh_driver
+WHERE b.sh_hours > 4.0 AND a.tr_row > b.sh_row
+----
+BIGINT	BIGINT
+12319	465
+
+# A matched shift with a missing day can pass even though a padded shift cannot.
+query II nosort
+SELECT COUNT(*), COUNT(DISTINCT b.sh_row)
+FROM trips a LEFT JOIN shifts b ON a.tr_driver = b.sh_driver
+WHERE b.sh_hours > 4.0 AND b.sh_day IS NULL
+----
+BIGINT	BIGINT
+145	5
+
+# The selective zone join uses only the preserved trip. Exercise both surviving matches and
+# a right-side restriction that empties the shift input.
+query II nosort
+SELECT COUNT(*), COUNT(DISTINCT b.sh_row)
+FROM trips a LEFT JOIN shifts b ON a.tr_driver = b.sh_driver
+JOIN zones d ON a.tr_pickup = d.zn_id
+WHERE d.zn_radius = 2 AND b.sh_hours > 4.0
+----
+BIGINT	BIGINT
+940	461
+
+query II nosort
+SELECT COUNT(*), COUNT(DISTINCT b.sh_row)
+FROM trips a LEFT JOIN shifts b ON a.tr_driver = b.sh_driver
+JOIN zones d ON a.tr_pickup = d.zn_id
+WHERE d.zn_radius = 2 AND b.sh_hours > 90.0
+----
+BIGINT	BIGINT
+0	0
+
 # An ON conjunct across both sides is a residual: each passing shift is a match, and a trip without one is padded once.
 query II nosort
 SELECT COUNT(*), COUNT(sh_row) FROM trips LEFT JOIN shifts ON tr_driver = sh_driver AND sh_day < tr_day

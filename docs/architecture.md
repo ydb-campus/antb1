@@ -246,7 +246,10 @@ steps (only step 7 uses more than one thread):
    The optimizer can turn a left equijoin into an inner join when a filter directly above it rejects the rows
    padded with NULLs and neither the filter nor the inputs can raise a value error. A selective join on the
    preserved input can move below this filter first. The optimizer then moves right-only conjuncts into the
-   right input and chooses a build side from the updated estimates.
+   right input and chooses a build side from the updated estimates. Ordinary comparisons, membership tests,
+   pattern tests, `IS NOT NULL`, and Boolean column tests prove rejection when they read a padded column.
+   Joins with NULL-equal keys or residuals and filters separated from the join by a projection or computation
+   are outside the rule. The pass runs before later filter pushdown.
    Aggregate placement and grouped-key pushdown check whether every consumer of a reusable aggregate still
    shares computation after the rewrite. A shared inner partial qualifies even if the outer groups now differ.
    When a consumer loses reuse, the optimizer retries with the affected producers protected. It keeps the original

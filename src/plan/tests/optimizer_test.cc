@@ -272,8 +272,8 @@ TEST(OptimizerTest, KeepsLeftJoinWhenNullTestDoesNotProveAnUnusedUnmatchedRow) {
 
 TEST(OptimizerTest, SimplifiesLeftJoinWhenWhereRejectsPadding) {
   for (const std::string_view predicate :
-       {"b.i32 > 2", "b.i32 IS NOT NULL", "a.i32 < b.i32", "b.i32 NOT IN (2, 3)",
-        "b.s NOT LIKE 'x%'", "b.i32 > 2 AND b.i64 IS NULL"}) {
+       {"b.i32 > 2", "b.i32 IS NOT NULL", "a.i32 < b.i32", "b.i32 < b.\"Mixed Case\"",
+        "b.i32 NOT IN (2, 3)", "b.s NOT LIKE 'x%'", "b.i32 > 2 AND b.i64 IS NULL"}) {
     SCOPED_TRACE(predicate);
     const auto plan = Optimized(std::format(
         "SELECT a.i32, b.i32 FROM t a LEFT JOIN t b ON a.i16 = b.i16 WHERE {}", predicate));
@@ -286,7 +286,7 @@ TEST(OptimizerTest, SimplifiesLeftJoinWhenWhereRejectsPadding) {
   }
 }
 
-TEST(OptimizerTest, KeepsLeftJoinWhenWhereMayAcceptPaddingOrEvaluationCanFail) {
+TEST(OptimizerTest, KeepsLeftJoinWithoutADirectNullRejectionProof) {
   for (const std::string_view suffix :
        {"AND b.i32 > 2", "WHERE a.i32 > 2", "WHERE b.i32 IS NULL", "WHERE b.i32 > 2 OR a.i32 > 2",
         "WHERE b.i32 IS DISTINCT FROM a.i32", "WHERE b.i32 IS NOT DISTINCT FROM a.i32",
@@ -300,10 +300,100 @@ TEST(OptimizerTest, KeepsLeftJoinWhenWhereMayAcceptPaddingOrEvaluationCanFail) {
   }
 }
 
-TEST(OptimizerTest, ReordersAndRebuildsLeftJoinRejectedByWhere) {
-  const auto plan = Optimized(
+TEST(OptimizerTest, KeepsLeftJoinUnderAFilterWithANonSkippableAtom) {
+  const auto bound =
+      BindSql("SELECT b.i32 FROM t a LEFT JOIN t b ON a.i16 = b.i16 WHERE b.i32 > 2 AND b.i64 > 2",
+              MakeCatalog());
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto* project = std::get_if<ProjectNode>(bound->root.get());
+  ASSERT_NE(project, nullptr);
+  const auto* where = std::get_if<FilterNode>(project->input.get());
+  ASSERT_NE(where, nullptr);
+  ASSERT_TRUE(std::holds_alternative<JoinNode>(*where->input));
+  ASSERT_EQ(where->predicates.size(), 2U);
+  FilterNode filter = *where;
+  auto& comparison = filter.predicates.front();
+  ASSERT_TRUE(CanSkipPredicate(comparison));
+  comparison.constant.type = comparison.column->type == LogicalType::kBigInt ? LogicalType::kInteger
+                                                                             : LogicalType::kBigInt;
+  ASSERT_FALSE(CanSkipPredicate(comparison));
+  const auto plan = Optimized(PlanOver(Node(std::move(filter))));
+  const auto* join = testing::FirstJoin(plan);
+  ASSERT_NE(join, nullptr);
+  EXPECT_EQ(join->kind, JoinKind::kLeft) << Explain(plan);
+}
+
+TEST(OptimizerTest, KeepsNullRejectedLeftJoinOverANonTotalRightInput) {
+  const auto bound = BindSql(
+      "SELECT b.value FROM t a LEFT JOIN "
+      "(SELECT i16 AS k, i32 AS n, CAST(i32 AS SMALLINT) AS value FROM t) b ON a.i16 = b.k "
+      "WHERE b.n > 2",
+      MakeCatalog());
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto* project = std::get_if<ProjectNode>(bound->root.get());
+  ASSERT_NE(project, nullptr);
+  const auto* filter = std::get_if<FilterNode>(project->input.get());
+  ASSERT_NE(filter, nullptr);
+  ASSERT_TRUE(std::holds_alternative<JoinNode>(*filter->input));
+  const auto plan = Optimized(*bound);
+  const auto* join = testing::FirstJoin(plan);
+  ASSERT_NE(join, nullptr);
+  EXPECT_EQ(join->kind, JoinKind::kLeft) << Explain(plan);
+}
+
+TEST(OptimizerTest, PricesWhereWithAnExistingRightInputFilter) {
+  auto catalog = MakeCatalog();
+  ASSERT_TRUE(
+      catalog.Register("many", std::make_shared<testing::FakeTable>(testing::AllTypesSchema(), 800))
+          .ok());
+  const auto bound = BindSql(
+      "SELECT a.i32, b.i32 FROM t a LEFT JOIN many b ON a.i16 = b.i16 AND b.i64 > 0 "
+      "WHERE b.i32 = 2",
+      catalog);
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto* before = testing::FirstJoin(*bound);
+  ASSERT_NE(before, nullptr);
+  ASSERT_GT(before->right_input_estimate, 100);
+  EXPECT_EQ(before->build, BuildSide::kLeft);
+  EXPECT_TRUE(std::holds_alternative<FilterNode>(*before->right));
+  const auto plan = Optimized(*bound);
+  const auto* join = testing::FirstJoin(plan);
+  ASSERT_NE(join, nullptr);
+  EXPECT_EQ(join->kind, JoinKind::kInner);
+  EXPECT_EQ(join->build, BuildSide::kRight);
+}
+
+TEST(OptimizerTest, ASelectiveWhereDoesNotMakeAnUnrestrictedDimensionJoinSelective) {
+  const auto bound = BindSql(
       "SELECT a.i32, b.i32, d.i16 FROM t a LEFT JOIN t b ON a.i16 = b.i16 "
-      "JOIN ok d ON a.i16 = d.i16 WHERE b.i32 > 2");
+      "JOIN t d ON a.i16 = d.i16 WHERE b.i32 = 2",
+      MakeCatalog());
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto* before = testing::FirstJoin(*bound);
+  ASSERT_NE(before, nullptr);
+  EXPECT_EQ(before->estimate, 100);
+  const auto plan = Optimized(*bound);
+  const auto* join = testing::FirstJoin(plan);
+  ASSERT_NE(join, nullptr);
+  ASSERT_EQ(join->kind, JoinKind::kInner);
+  EXPECT_NE(std::get_if<JoinNode>(join->left.get()), nullptr) << Explain(plan);
+  EXPECT_EQ(testing::ScannedTable(*join->right), "t") << Explain(plan);
+}
+
+TEST(OptimizerTest, ReordersAndRebuildsLeftJoinRejectedByWhere) {
+  auto catalog = MakeCatalog();
+  ASSERT_TRUE(
+      catalog.Register("many", std::make_shared<testing::FakeTable>(testing::AllTypesSchema(), 800))
+          .ok());
+  const auto bound = BindSql(
+      "SELECT a.i32, b.i32, d.i16 FROM t a LEFT JOIN many b ON a.i16 = b.i16 "
+      "JOIN ok d ON a.i16 = d.i16 WHERE b.i32 > 2",
+      catalog);
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto* original = testing::FirstJoin(*bound);
+  ASSERT_NE(original, nullptr);
+  EXPECT_EQ(original->estimate, 56);
+  const auto plan = Optimized(*bound);
   const auto* join = testing::FirstJoin(plan);
   ASSERT_NE(join, nullptr);
   ASSERT_EQ(join->kind, JoinKind::kInner);
@@ -311,8 +401,10 @@ TEST(OptimizerTest, ReordersAndRebuildsLeftJoinRejectedByWhere) {
   const auto* below = std::get_if<JoinNode>(join->left.get());
   ASSERT_NE(below, nullptr) << Explain(plan);
   EXPECT_EQ(below->kind, JoinKind::kInner);
-  EXPECT_TRUE(testing::ScannedTable(*below->left) == "ok" ||
-              testing::ScannedTable(*below->right) == "ok");
+  EXPECT_EQ(below->estimate, 7);
+  const bool dimension_on_left = testing::ScannedTable(*below->left) == "ok";
+  EXPECT_EQ(testing::ScannedTable(*(dimension_on_left ? below->left : below->right)), "ok");
+  EXPECT_EQ(below->build, dimension_on_left ? BuildSide::kLeft : BuildSide::kRight);
   EXPECT_TRUE(std::holds_alternative<FilterNode>(*join->right));
   EXPECT_EQ(PositionMismatch(plan), std::nullopt);
   EXPECT_EQ(Explain(Optimized(plan)), Explain(plan));

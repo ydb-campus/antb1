@@ -424,10 +424,24 @@ Accepted (with the maintainer-approved roadmap for joins, query blocks and uncor
     rule 10) exits 4.
   - A LEFT JOIN without a key between its two inputs (an ON with no equality between them, or only ones whose common
     type is DOUBLE) exits 4, as a disconnected inner graph does: E1's table and E2's candidate pairs need a key.
-  - A WHERE conjunct that reads only the preserved side goes below the join as usual; one that reads the
-    null-supplying side stays above it. There is no LEFT-to-INNER conversion under a NULL-rejecting WHERE.
-  - No join is reordered across a LEFT JOIN, and its ON equalities never feed equivalence classes (ADR 0023's U3
-    builds those from the correlated conjuncts alone, which excludes a LEFT JOIN's ON by construction).
+  - The binder routes a WHERE conjunct that reads only the preserved side below the join. A conjunct that reads
+    the null-supplying side binds above it so it can also evaluate the padded rows.
+  - The binder orders the inputs separately and keeps the LEFT JOIN as a unit in the enclosing join order. Its
+    ON equalities never feed equivalence classes (ADR 0023's U3 builds those from the correlated conjuncts
+    alone, which excludes a LEFT JOIN's ON by construction).
+  - Update (2026-12-06). The logical optimizer can turn an ordinary left equijoin into an inner join when a filter
+    directly above it contains a conjunct that cannot pass a padded row. An ordinary comparison (including
+    either operand of a column comparison), `IN`, `NOT IN`, `LIKE`, `NOT LIKE`, `IS NOT NULL`, or a Boolean
+    column test proves rejection when it reads a column padded by that join. Each conjunct of the filter must be
+    safe to skip. Each input must also be safe to skip, consisting of scans, total filters, or ordinary inner
+    equijoins of such inputs. This preserves value errors when the build or probe order changes or the inner
+    join can skip an input. Right-only conjuncts move to the right input, and the optimizer reconsiders which
+    side to build. A selective inner equijoin on the preserved input can move below the filtered left join
+    first. The binder estimates the outer unit before the WHERE filter, so the selectivity gate prices the
+    dimension join independently of the filter's effect on the unit's output.
+  - The conversion skips joins with residuals, NULL-equal keys, or specialized build behavior. A projection or
+    computation between the filter and the join prevents this proof. Nested outer joins fall outside the
+    input safety check. This pass runs before later filter pushdown and union rewrites.
 - **Sub-plans (J4, decision C8).**
   - Each derived table and each CTE reference is bound as its own sub-plan with its own scope, and is one binding of
     its block. A CTE referenced twice is bound twice and scanned twice, as ADR 0013 scans a table that two pipelines
@@ -704,7 +718,8 @@ Accepted (with the maintainer-approved roadmap for joins, query blocks and uncor
   - materialized CTEs, until a profile shows that the recomputation dominates -- **fired 2026-10-18 at SF 100;
     [ADR 0030](0030-shared-sub-plans.md)**;
   - filters implied by ORs and late materialization across joins, until profiles ask for them;
-  - LEFT-to-INNER conversion, with IS NULL support and a profile that needs it;
+  - LEFT-to-INNER conversion under a provably NULL-rejecting filter — **the direct filter case was added
+    2026-12-06**, as described under J6;
   - spilling, until a target of SF 300 or above, or a runner with less memory than the builds need; until then a
     query whose builds do not fit fails with exit code 1.
 - **Tests:**

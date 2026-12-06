@@ -420,8 +420,10 @@ Update (2026-11-04, NL4): built. Queries 76 and 93 pass: 53 of the 99.
   above the scan applies it.
 - **The other passes.** Branch truth decides it for a constant (always for NULL, never for any other value). The
   join order estimates it from the null count.
-- **Outer joins.** Nothing assumes that a `WHERE` on the null-supplying side of a `LEFT JOIN` rejects the padded
-  rows. Above the join, `IS NULL` keeps them, which is the anti-join shape; PF3 may plan it as an anti join.
+- **Outer joins.** A `WHERE` predicate on the null-supplying side can accept padded rows. Above the join,
+  `IS NULL` keeps them, which is the anti-join shape. PF3 may plan it as an anti join. As of 2026-12-06, a filter
+  that proves padding is rejected can instead turn a left equijoin into an inner join under the safety conditions
+  in [ADR 0022](0022-joins-and-query-blocks.md).
 
 Update (2026-11-04, NL5): built, and phase 2 is complete. No query passes from it alone: the eight that need
 `COALESCE` now stop at a later construct.
