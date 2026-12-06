@@ -5150,6 +5150,42 @@ class Binder {
     return std::ranges::any_of(
         InputsOf(node), [](const LogicalNodePtr& input) { return HasFloatingCorrelation(*input); });
   }
+  [[nodiscard]] static bool HasCheckedWindowSubqueryEvaluation(const LogicalNode& node) {
+    const bool checked = std::visit(
+        [](const auto& operation) {
+          using Node = std::decay_t<decltype(operation)>;
+          if constexpr (std::is_same_v<Node, ComputeNode>) {
+            return std::ranges::any_of(operation.exprs, [&](const ExprPtr& expr) {
+              return !CanEvaluateOnUnmatchedRow(*expr, operation.input) &&
+                     !SafeEnclosingFilterPredicate(*expr);
+            });
+          } else if constexpr (std::is_same_v<Node, FilterNode>) {
+            return std::ranges::any_of(operation.predicates, [](const Predicate& p) {
+              return !CanSkipPredicate(p) && !(p.column && p.other && IsInteger(p.column->type) &&
+                                               IsInteger(p.other->type));
+            });
+          } else if constexpr (std::is_same_v<Node, JoinNode>) {
+            return Traits(operation.kind).single_match ||
+                   std::ranges::any_of(operation.residual, [](const ExprPtr& expr) {
+                     return !SafeEnclosingFilterPredicate(*expr);
+                   });
+          } else if constexpr (std::is_same_v<Node, DependentJoinNode>) {
+            return Traits(operation.kind).single_match;
+          } else if constexpr (std::is_same_v<Node, AggregateNode> ||
+                               std::is_same_v<Node, GroupAggregateNode> ||
+                               std::is_same_v<Node, GroupingSetsNode>) {
+            return std::ranges::any_of(operation.aggregates, [](const AggregateCall& call) {
+              return call.kind == AggKind::kSingleValue || CanFailOnGroup(call);
+            });
+          } else {
+            return false;
+          }
+        },
+        node);
+    return checked || std::ranges::any_of(InputsOf(node), [](const LogicalNodePtr& input) {
+             return HasCheckedWindowSubqueryEvaluation(*input);
+           });
+  }
   [[nodiscard]] std::optional<LogicalType> WindowBindingType(ColumnId id) const {
     if (const auto input = scope_.Find(id)) {
       return scope_.bindings()[input->binding].columns()[input->column].type;
@@ -7797,18 +7833,32 @@ arrow::Result<Binder::SubqueryBlock> Binder::BindSubqueryBlock(const SubqueryCon
     return UnsupportedError("W11g/SQ17: correlated window compositions are not supported",
                             form.subquery->op_span);
   }
-  // DuckDB can group signed zeros into one binding, including in a nested
-  // subquery. A raw probe row can distinguish their signs.
-  const auto invalid_window_binding = [&](ColumnId id) {
-    const auto type = WindowBindingType(id);
-    return !type || *type == LogicalType::kDouble;
-  };
-  if (correlated && window_operand &&
-      (std::ranges::any_of(free, invalid_window_binding) ||
-       HasFloatingCorrelation(*bound.plan.root))) {
-    return UnsupportedError(
-        "W11g/SQ17: a window subquery requires non-floating bindings within the supported scopes",
-        form.subquery->op_span);
+  if (correlated && window_operand) {
+    bool floating_binding = false;
+    for (const ColumnId id : free) {
+      const auto type = WindowBindingType(id);
+      if (!type) {
+        return UnsupportedError(
+            "W11g/SQ17: a window subquery cannot read a binding outside its window block",
+            form.subquery->op_span);
+      }
+      floating_binding |= *type == LogicalType::kDouble;
+    }
+    // DuckDB can group signed zeros together while a raw probe distinguishes
+    // their signs. This applies to nested correlations too.
+    if (floating_binding || HasFloatingCorrelation(*bound.plan.root)) {
+      return UnsupportedError("W11g/SQ17: a window subquery requires non-floating bindings",
+                              form.subquery->op_span);
+    }
+    // A residual may evaluate a checked operand on a candidate pair that ordinary equality
+    // would reject on a NULL binding. A projection, aggregate, or nested scalar on the build
+    // may also be checked before the outer binding restricts its input.
+    if (HasCheckedWindowSubqueryEvaluation(*bound.plan.root)) {
+      return UnsupportedError(
+          "W11g/SQ17: a correlated window subquery with a potentially failing computation is not "
+          "supported",
+          form.subquery->op_span);
+    }
   }
   const sql::SelectStatement& query = *form.subquery->query;
   if (form.exists()) {

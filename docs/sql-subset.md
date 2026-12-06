@@ -313,7 +313,8 @@ window items.
 
 Subqueries in supported window arguments, PARTITION BY, ORDER BY and FILTER evaluate after grouping
 and HAVING and before their window. Correlated subqueries in these inputs can read non-floating
-bindings from the surviving rows or groups of the window's block. Correlations nested in those
+bindings from the surviving rows or groups of the window's block. The planner requires a safety
+proof for computations in these subqueries, including nested ones. Correlations nested in those
 subqueries also require non-floating bindings. Floating-point bindings can group signed zeros
 together while a subquery distinguishes their signs. A scalar subquery produces
 NULL over no rows and raises a cardinality error over multiple rows. Uncorrelated subqueries

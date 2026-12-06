@@ -12755,6 +12755,9 @@ TEST(WindowBinding, InvalidCoreAndDeferredOwners) {
            {"SELECT RANK() OVER (ORDER BY md5(s)) FROM t", "W11e"},
            {"SELECT RANK() OVER () + (SELECT MAX(u.i16) FROM u WHERE u.i16 = t.i16) FROM t",
             "W11g"},
+           {"SELECT (SELECT COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM u WHERE u.i16 = o.i16)) "
+            "OVER () FROM t) FROM ok o",
+            "outside its window block"},
            {"SELECT i16 FROM t WHERE EXISTS (SELECT SUM(u.i16) OVER () FROM u WHERE u.i16 = t.i16)",
             "W11g"}}) {
     auto result = BindSql(text, MakeCatalog());
