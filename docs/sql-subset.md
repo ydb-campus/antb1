@@ -323,9 +323,18 @@ a cardinality error over multiple rows.
 An ordinary aggregate that feeds a window still reads its argument and filter before grouping.
 Existing aggregate types and argument rules apply. A scalar subquery as the entire argument to a
 window aggregate remains W11a. Bare EXISTS and IN subqueries in a window argument or key are
-BOOLEAN operands deferred to W11b. Direct enclosing references in window FILTER and correlated
-blocks that contain windows remain W11g/SQ17. Windows are barriers to decorrelation and optimizer
-movement.
+BOOLEAN operands deferred to W11b.
+
+A scalar subquery can use an enclosing binding in the FILTER of a whole-partition window COUNT.
+Each window partitions by the complete binding tuple in addition to its written partition keys.
+WHERE determines the rows in each binding, while FILTER determines which of those rows COUNT reads.
+The scalar still returns NULL for zero rows and checks for multiple rows after its window and any
+per-binding DISTINCT or slice. This path requires a replayable binding source, exact join key types
+and non-failing evaluation. A lone outer-only mask can share bindings by whether it is true. When
+DISTINCT selects only an unpartitioned COUNT(*) over a known nonempty scan, the planner can count
+matching rows directly for eligible comparisons. A general window plan without an eligible join key
+may buffer the full product of distinct bindings and inner rows. Correlated ranking, other aggregate
+functions and framed windows remain W11g/SQ17. Windows remain barriers to optimizer movement.
 
 Malformed grammar, illegal placement (WHERE, ON, GROUP BY or HAVING), ordinary nested windows, windows inside
 ordinary aggregates, and invalid core arguments are syntax/bind errors (exit 1). Valid deferred constructs are

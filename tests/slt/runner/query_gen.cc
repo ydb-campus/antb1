@@ -1068,6 +1068,48 @@ std::optional<GeneratedQuery> CorrelatedWindowQuery(const std::vector<GenTable>&
                     outer_field, inner_field, inner, name);
     return query;
   }
+  const FeatureSet filtered = {Feature::kWindowWholePartition, Feature::kCountStar,
+                               Feature::kWindowFilter};
+  if (stage == Feature::kEnclosingWindowFilter) {
+    if (!allowed.Contains(filtered) || !allowed.Has(Feature::kSelectDistinct)) {
+      return std::nullopt;
+    }
+    query.features.Add(filtered);
+    query.features.Add(Feature::kSelectDistinct);
+    const auto shape = rng.Below(3);
+    const auto value = std::ranges::find_if(table.columns, [&](const GenColumn& column) {
+      return &column != key->outer_key && IsDirectInteger(column);
+    });
+    if (shape == 0 && value != table.columns.end()) {
+      // Reusing the referencing table lets one key match multiple rows. Compare a
+      // second column so the mask can keep only part of that binding's input.
+      const auto item = QuoteIdentifier(value->name);
+      query.sql = std::format(
+          "SELECT (SELECT DISTINCT COUNT(*) FILTER (WHERE i.{} <= o.{}) OVER () "
+          "FROM {} AS i WHERE i.{} = o.{}) FROM {} AS o",
+          item, item, name, outer_field, outer_field, name);
+      return query;
+    }
+    constexpr int64_t kMaxWindowPairs = 1'048'576;
+    if (SaturatingProduct(table.rows, key->inner->rows) > kMaxWindowPairs) {
+      return std::nullopt;
+    }
+    // With no row filter, the outer-only and equality masks exercise different
+    // reductions of the binding product. Keep the generated input bounded.
+    const bool outer_only = shape == 1 && allowed.Has(Feature::kIntegerLiteral);
+    const auto predicate = outer_only ? std::format("o.{} > 0", outer_field)
+                                      : std::format("i.{} = o.{}", inner_field, outer_field);
+    query.features =
+        query.features.Minus({outer_only ? Feature::kCompareColumns : Feature::kWhere});
+    if (outer_only) {
+      query.features.Add(Feature::kIntegerLiteral);
+    }
+    query.sql = std::format(
+        "SELECT (SELECT DISTINCT COUNT(*) FILTER (WHERE {}) "
+        "OVER () FROM {} AS i) FROM {} AS o",
+        predicate, QuoteIdentifier(key->inner->name), name);
+    return query;
+  }
   const auto shape = rng.Below(3);
   if (shape == 0 && allowed.Contains(ranking)) {
     query.features.Add(ranking);
@@ -1075,8 +1117,6 @@ std::optional<GeneratedQuery> CorrelatedWindowQuery(const std::vector<GenTable>&
                             inner_field, inner, name);
     return query;
   }
-  const FeatureSet filtered = {Feature::kWindowWholePartition, Feature::kCountStar,
-                               Feature::kWindowFilter};
   if (!allowed.Contains(filtered)) {
     return std::nullopt;
   }
@@ -9771,6 +9811,13 @@ GeneratedQuery QueryGenerator::Generate(uint64_t index) const {
   Rng window_consumer_rng(Mix(state ^ 0x737131372D506F73ULL));
   if (auto window = CorrelatedWindowQuery(tables_, allowed, Feature::kCorrelatedWindowConsumers,
                                           window_consumer_rng)) {
+    window->index = index;
+    window->target_sample = target;
+    return std::move(*window);
+  }
+  Rng enclosing_window_filter_rng(Mix(state ^ 0x737131372D466C57ULL));
+  if (auto window = CorrelatedWindowQuery(tables_, allowed, Feature::kEnclosingWindowFilter,
+                                          enclosing_window_filter_rng)) {
     window->index = index;
     window->target_sample = target;
     return std::move(*window);

@@ -12723,6 +12723,23 @@ TEST(WindowBinding, CorrelatedConsumersKeepTheirJoinAboveTheWindow) {
   EXPECT_EQ(PositionMismatch(*optimized), std::nullopt) << explained;
 }
 
+TEST(WindowBinding, EnclosingWindowFilterPartitionsByTheCompleteBinding) {
+  const auto plan = BindSql(
+      "SELECT (SELECT DISTINCT COUNT(*) FILTER (WHERE u.i32 < t.i32) OVER (PARTITION BY u.i16) "
+      "FROM u WHERE u.i16 = t.i16) FROM t",
+      MakeCatalog());
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  EXPECT_EQ(DependentJoins(*plan), 1U) << Explain(*plan);
+  const auto optimized = Optimize(*plan);
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+  const auto windows = FindWindows(optimized->root);
+  ASSERT_EQ(windows.size(), 1U) << Explain(*optimized);
+  ASSERT_EQ(windows.front()->calls.size(), 1U);
+  EXPECT_EQ(windows.front()->calls.front().partition_by.size(), 3U) << Explain(*optimized);
+  EXPECT_EQ(DependentJoins(*optimized), 0U) << Explain(*optimized);
+  EXPECT_EQ(PositionMismatch(*optimized), std::nullopt) << Explain(*optimized);
+}
+
 TEST(WindowBinding, GroupedConsumersBindInSelectAndOrderBy) {
   for (const char* sql : {
            "SELECT RANK() OVER (), (SELECT COUNT(*) FROM u WHERE u.i32 = t.i32) "

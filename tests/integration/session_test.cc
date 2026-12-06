@@ -715,6 +715,75 @@ TEST(Session, CorrelatedWindowInputsRefuseFloatingBindings) {
   }
 }
 
+TEST(Session, EnclosingWindowFilterRequiresSupportedBindingEvaluation) {
+  auto session = NewSession();
+  ASSERT_NE(session, nullptr);
+  ASSERT_TRUE(session->RegisterParquet("edge", {Fixture("edge.parquet")}).ok());
+  ASSERT_TRUE(session->RegisterParquet("floats", {Fixture("floats.parquet")}).ok());
+  for (const auto& [query, message] : {
+           std::pair{"SELECT (SELECT COUNT(*) FILTER (WHERE i.id < o.id) "
+                     "OVER (ORDER BY i.id ROWS UNBOUNDED PRECEDING) FROM edge i) FROM edge o",
+                     "W11g/SQ17"},
+           std::pair{"SELECT (SELECT RANK() OVER (ORDER BY i.id) "
+                     "FROM edge i WHERE i.id = o.id) FROM edge o",
+                     "W11g/SQ17"},
+           std::pair{"SELECT (SELECT SUM(i.i16) FILTER (WHERE i.id < o.id) "
+                     "OVER () FROM edge i) FROM edge o",
+                     "W11g/SQ17"},
+           std::pair{"SELECT (SELECT COUNT(*) FILTER (WHERE CAST(i.i32 AS SMALLINT) = o.i16) "
+                     "OVER () FROM edge i) FROM edge o WHERE o.i16 IS NULL",
+                     "W11g/SQ17"},
+           std::pair{"SELECT (SELECT COUNT(*) FILTER (WHERE i.id > o.v) OVER () FROM edge i) "
+                     "FROM (SELECT CAST(f AS DOUBLE) AS v FROM floats) o",
+                     "unsupported binding type or scope"},
+       }) {
+    const auto result = session->Execute(query);
+    ASSERT_FALSE(result.ok()) << query;
+    const auto detail = plan::GetSqlError(result.status());
+    ASSERT_NE(detail, nullptr) << result.status();
+    EXPECT_EQ(detail->kind(), plan::SqlErrorDetail::Kind::kUnsupported) << result.status();
+    EXPECT_TRUE(result.status().message().contains(message)) << result.status();
+  }
+}
+
+TEST(Session, EnclosingWindowFilterAvoidsUnneededBindingProducts) {
+  auto session =
+      engine::Session::Make({.threads = 1, .memory_limit = int64_t{4} * 1024 * 1024}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  for (const auto& [filter, aggregate] : {
+           std::pair{"o.fl_row > 3", "COUNT(*) * COUNT(*) FILTER (WHERE fl_row > 3)"},
+           std::pair{"o.fl_row > 3 AND o.fl_row < 5000",
+                     "COUNT(*) * COUNT(*) FILTER (WHERE fl_row > 3 AND fl_row < 5000)"},
+           std::pair{"i.fl_row = o.fl_row", "COUNT(*)"},
+       }) {
+    const auto expected = Count(*session, std::format("SELECT {} FROM fleet", aggregate));
+    ASSERT_TRUE(expected.ok()) << expected.status();
+    const auto value =
+        Count(*session, std::format("SELECT CAST(SUM(n) AS BIGINT) FROM "
+                                    "(SELECT (SELECT DISTINCT COUNT(*) FILTER (WHERE {}) "
+                                    "OVER () FROM fleet i) AS n FROM fleet o) s",
+                                    filter));
+    ASSERT_TRUE(value.ok()) << filter << ": " << value.status();
+    EXPECT_EQ(*value, *expected) << filter;
+  }
+}
+
+TEST(Session, EnclosingWindowInequalityCountsWithoutBufferingTheWindow) {
+  auto session =
+      engine::Session::Make({.threads = 1, .memory_limit = int64_t{4} * 1024 * 1024}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  const auto expected =
+      Count(*session, "SELECT (COUNT(*) * (COUNT(*) - 1)) // 2 FROM fleet WHERE fl_row < 1024");
+  ASSERT_TRUE(expected.ok()) << expected.status();
+  const auto result = Count(*session,
+                            "SELECT CAST(SUM(n) AS BIGINT) FROM "
+                            "(SELECT (SELECT DISTINCT COUNT(*) "
+                            "FILTER (WHERE i.fl_row < o.fl_row) OVER () FROM fleet i) n "
+                            "FROM fleet o WHERE o.fl_row < 1024) s");
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_EQ(*result, *expected);
+}
+
 TEST(Session, OrderedRowNumberFitsWithinTheWindowMemoryBudget) {
   auto session =
       engine::Session::Make({.threads = 1, .memory_limit = int64_t{256} * 1024}).ValueOrDie();

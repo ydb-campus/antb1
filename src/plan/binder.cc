@@ -3784,10 +3784,6 @@ class Binder {
           return std::holds_alternative<sql::ColumnRef>(key);
         });
     if (call.filter && !IsTrueFilterLiteral(**call.filter) && !constant_zero) {
-      if (ReadsOuterColumn(**call.filter, visible_, clause_)) {
-        return UnsupportedError("SQ17: enclosing references in window FILTER are not supported",
-                                call.filter_span);
-      }
       const bool previous = std::exchange(window_input_, true);
       const bool previous_filter = std::exchange(aggregate_filter_, true);
       auto filter = BindAggregateFilter(
@@ -7830,7 +7826,7 @@ arrow::Result<Binder::SubqueryBlock> Binder::BindSubqueryBlock(const SubqueryCon
         return forwarded_aggregate_ids_.contains(id) ||
                std::ranges::contains(forwarded_aggregates, id);
       });
-  if (correlated && sql::WindowSpan(*form.subquery->query)) {
+  if (correlated && !form.scalar() && sql::WindowSpan(*form.subquery->query)) {
     return UnsupportedError("W11g/SQ17: correlated window compositions are not supported",
                             form.subquery->op_span);
   }

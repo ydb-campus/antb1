@@ -1905,7 +1905,8 @@ const LogicalNode* FirstUnsafeInnerNode(const LogicalNodePtr& input, bool guarde
                                         const Expr* deferred_match = nullptr,
                                         const std::set<ColumnId>* widening_bindings = nullptr,
                                         std::span<const ColumnId> exact_scalar_values = {},
-                                        bool allow_safe_dependent = false);
+                                        bool allow_safe_dependent = false,
+                                        bool binding_windows = false);
 bool ReadsEmptyScan(const LogicalNodePtr& input, bool recognize_zero_limit = false,
                     const LogicalNode** zero_limit = nullptr, bool through_nonempty_groups = false);
 bool HasOrderSensitiveAggregate(const LogicalNodePtr& input);
@@ -3750,20 +3751,20 @@ const LogicalNode* FirstUnsafeInnerNode(const LogicalNodePtr& input, bool guarde
                                         const Expr* deferred_match,
                                         const std::set<ColumnId>* widening_bindings,
                                         std::span<const ColumnId> exact_scalar_values,
-                                        bool allow_safe_dependent) {
+                                        bool allow_safe_dependent, bool binding_windows) {
   if (existing_inputs.contains(input.get())) {
     return nullptr;
   }
   for (const auto& child : InputsOf(*input)) {
     if (const auto* unsafe =
             FirstUnsafeInnerNode(child, guarded, existing_inputs, nullptr, widening_bindings,
-                                 exact_scalar_values, allow_safe_dependent)) {
+                                 exact_scalar_values, allow_safe_dependent, binding_windows)) {
       return unsafe;
     }
   }
   const bool safe = std::visit(
-      [guarded, deferred_match, widening_bindings, exact_scalar_values,
-       allow_safe_dependent](const auto& node) {
+      [guarded, deferred_match, widening_bindings, exact_scalar_values, allow_safe_dependent,
+       binding_windows](const auto& node) {
         using Node = std::decay_t<decltype(node)>;
         if constexpr (std::is_same_v<Node, ComputeNode>) {
           return std::ranges::all_of(node.exprs, [&](const ExprPtr& expr) {
@@ -3801,13 +3802,21 @@ const LogicalNode* FirstUnsafeInnerNode(const LogicalNodePtr& input, bool guarde
           // A single join may expose a cardinality error on a binding that
           // another conjunct would have rejected.
           return (!guarded || allow_safe_dependent) && !Traits(node.kind).single_match;
+        } else if constexpr (std::is_same_v<Node, WindowNode>) {
+          return binding_windows && !node.calls.empty() &&
+                 std::ranges::all_of(node.calls, [](const WindowCall& call) {
+                   return call.kind == WindowCall::Kind::kAggregate &&
+                          call.frame == WindowCall::Frame::kWholePartition &&
+                          (call.aggregate == AggKind::kCount ||
+                           call.aggregate == AggKind::kCountStar);
+                 });
         } else {
           return guarded
                      ? (std::is_same_v<Node, ScanNode> || std::is_same_v<Node, ProjectNode> ||
                         std::is_same_v<Node, LimitNode> || std::is_same_v<Node, SortNode> ||
                         std::is_same_v<Node, RowCountNode> || std::is_same_v<Node, UnionAllNode> ||
                         std::is_same_v<Node, SetOperationNode>)
-                     : !std::is_same_v<Node, WindowNode>;
+                     : true;
         }
       },
       *input);
@@ -6243,13 +6252,14 @@ class DomainBindings {
 
   DomainBindings(const Correlation& correlation, LogicalNodePtr source,
                  std::vector<BoundColumn> bindings, bool carry_through_joins, bool mixed_grouping,
-                 bool slices)
+                 bool slices, bool binding_windows)
       : correlation_(correlation),
         source_(std::move(source)),
         bindings_(std::move(bindings)),
         carry_through_joins_(carry_through_joins),
         mixed_grouping_(mixed_grouping),
-        slices_(slices) {}
+        slices_(slices),
+        binding_windows_(binding_windows) {}
 
   arrow::Result<Rows> Apply(const LogicalNodePtr& node, int64_t witness_limit = 0,
                             bool preserve_payload = false) {
@@ -6268,6 +6278,22 @@ class DomainBindings {
             {});
       }
       return Attach(node, {});
+    }
+    if (const auto* window = std::get_if<WindowNode>(node.get());
+        binding_windows_ && window != nullptr) {
+      // Every call runs on the complete input of one binding. The scalar
+      // witness limit must stay above this cardinality-preserving stage.
+      ARROW_ASSIGN_OR_RAISE(auto rows, Apply(window->input));
+      const auto rebound =
+          RebindFreeColumns(WithInputs(*node, {nullptr}), Replacements(rows.bindings));
+      auto bound = std::get<WindowNode>(*rebound);
+      for (auto& call : bound.calls) {
+        call.partition_by.insert(call.partition_by.end(), rows.bindings.begin(),
+                                 rows.bindings.end());
+      }
+      bound.input = std::move(rows.node);
+      rows.node = Make(std::move(bound));
+      return rows;
     }
     if (const auto* all = std::get_if<UnionAllNode>(node.get())) {
       return Combine(*all, witness_limit);
@@ -7061,6 +7087,7 @@ class DomainBindings {
   bool carry_through_joins_;
   bool mixed_grouping_;
   bool slices_;
+  bool binding_windows_;
 };
 
 struct MembershipArms {
@@ -7303,18 +7330,86 @@ bool KeepRepeatedDetailBindings(const Correlation& correlation, const LogicalNod
   return RestrictionIsWorth(DistinctValues(source, ids), EstimateRows(source));
 }
 
-// A WHERE that only reads the binding lets the whole grouped block depend on
-// one bit: whether that WHERE admits the independent input. Keep FALSE and
-// UNKNOWN together, since both reject every input row.
-struct GroupingBindingFilter {
+// A binding-only condition can share one binding for FALSE and UNKNOWN where
+// both produce the same result.
+struct BindingFilter {
   LogicalNodePtr node;
   ExprPtr condition;
 };
 
-std::optional<GroupingBindingFilter> UseGroupingFilterFlag(const LogicalNodePtr& node,
-                                                           const std::set<ColumnId>& outer,
-                                                           const BoundColumn& flag) {
-  if (const auto* filter = std::get_if<FilterNode>(node.get())) {
+std::optional<BindingFilter> UseWindowFilterFlag(const WindowNode& window,
+                                                 const std::set<ColumnId>& outer,
+                                                 const BoundColumn& flag) {
+  const auto* compute = std::get_if<ComputeNode>(window.input.get());
+  if (compute == nullptr || window.calls.size() != 1 ||
+      window.calls.front().arguments.size() != 1) {
+    return std::nullopt;
+  }
+  const auto argument_id = window.calls.front().arguments.front().id;
+  const auto at = std::ranges::find(compute->ids, argument_id);
+  if (at == compute->ids.end()) {
+    return std::nullopt;
+  }
+  const auto index = Narrow<std::size_t>(at - compute->ids.begin());
+  const auto& argument = compute->exprs[index];
+  const auto* mask = std::get_if<CaseExpr>(&argument->node);
+  if (mask == nullptr || mask->whens.size() != 1 || mask->whens.front() == nullptr ||
+      mask->otherwise != nullptr) {
+    return std::nullopt;
+  }
+  auto condition = mask->whens.front();
+  std::vector<ColumnId> reads;
+  CollectColumnIds(*condition, reads);
+  auto input = compute->input;
+  if (const auto* leaves = std::get_if<ComputeNode>(compute->input.get());
+      leaves != nullptr && compute->exprs.size() == 1 &&
+      std::holds_alternative<BoolExpr>(condition->node) &&
+      std::ranges::all_of(leaves->ids,
+                          [&](ColumnId leaf) { return std::ranges::contains(reads, leaf); })) {
+    // The domain safety check proved these eager predicate leaves total.
+    // Any other use of a removed id prevents the caller from adopting this rewrite.
+    std::map<ColumnId, ExprPtr> values;
+    for (std::size_t i = 0; i < leaves->ids.size(); ++i) {
+      values.emplace(leaves->ids[i], leaves->exprs[i]);
+    }
+    condition = InlineValues(condition, values);
+    input = leaves->input;
+    reads.clear();
+    CollectColumnIds(*condition, reads);
+  }
+  if (reads.empty() || !IsDeterministic(condition) ||
+      !std::ranges::all_of(reads, [&](ColumnId id) { return outer.contains(id); })) {
+    return std::nullopt;
+  }
+  // The CASE selects its argument only when the condition is true, so FALSE
+  // and UNKNOWN can share one binding even though the window retains their rows.
+  auto selected = *mask;
+  selected.whens.front() = std::make_shared<const Expr>(
+      Expr{.node = PredicateExpr{.predicate = {.kind = Predicate::Kind::kCompare,
+                                               .column = flag,
+                                               .op = CompareOp::kEq,
+                                               .constant = {.type = flag.type, .value = Int128{1}}},
+                                 .operands = {ColumnValue(flag)}},
+           .type = LogicalType::kBoolean});
+  auto value = *argument;
+  value.node = std::move(selected);
+  auto mapped = *compute;
+  mapped.input = std::move(input);
+  mapped.exprs[index] = std::make_shared<const Expr>(std::move(value));
+  auto bound = window;
+  bound.input = Make(std::move(mapped));
+  return BindingFilter{.node = Make(std::move(bound)), .condition = std::move(condition)};
+}
+
+std::optional<BindingFilter> UseBindingFilterFlag(const LogicalNodePtr& node,
+                                                  const std::set<ColumnId>& outer,
+                                                  const BoundColumn& flag, bool window_filter) {
+  if (const auto* window = std::get_if<WindowNode>(node.get());
+      window_filter && window != nullptr) {
+    return UseWindowFilterFlag(*window, outer, flag);
+  }
+  if (const auto* filter = std::get_if<FilterNode>(node.get());
+      !window_filter && filter != nullptr) {
     const auto* compute = std::get_if<ComputeNode>(filter->input.get());
     if (compute != nullptr && compute->ids.size() == filter->predicates.size() &&
         !filter->predicates.empty() && FreeVariables(*compute->input).empty()) {
@@ -7341,7 +7436,7 @@ std::optional<GroupingBindingFilter> UseGroupingFilterFlag(const LogicalNodePtr&
                       Expr{.node = BoolExpr{.op = BoolOp::kAnd, .args = std::move(conjuncts)},
                            .type = LogicalType::kBoolean,
                            .name = "grouping_input_filter"});
-        return GroupingBindingFilter{
+        return BindingFilter{
             .node = Make(
                 FilterNode{.input = compute->input,
                            .predicates = {{.kind = Predicate::Kind::kCompare,
@@ -7357,16 +7452,82 @@ std::optional<GroupingBindingFilter> UseGroupingFilterFlag(const LogicalNodePtr&
   if (inputs.size() != 1) {
     return std::nullopt;
   }
-  auto rewritten = UseGroupingFilterFlag(inputs.front(), outer, flag);
+  auto rewritten = UseBindingFilterFlag(inputs.front(), outer, flag, window_filter);
   if (rewritten) {
     rewritten->node = WithInputs(*node, {rewritten->node});
   }
   return rewritten;
 }
 
+// DISTINCT over a single partition's count produces one row on a nonempty
+// scan. A mixed comparison in its mask can count just the matching rows.
+LogicalNodePtr DistinctWindowCount(const LogicalNodePtr& input, const std::set<ColumnId>& outer,
+                                   const LogicalNode& binding_source) {
+  const auto* distinct = std::get_if<GroupAggregateNode>(input.get());
+  if (distinct == nullptr || distinct->keys.size() != 1 || !distinct->aggregates.empty()) {
+    return nullptr;
+  }
+  const auto* project = std::get_if<ProjectNode>(distinct->input.get());
+  if (project == nullptr || project->columns.size() != 1 ||
+      distinct->keys.front().id != project->ids.front() ||
+      std::ranges::any_of(project->constants, &std::optional<Constant>::has_value)) {
+    return nullptr;
+  }
+  const auto* window = std::get_if<WindowNode>(project->input.get());
+  if (window == nullptr || window->calls.size() != 1) {
+    return nullptr;
+  }
+  const auto& call = window->calls.front();
+  if (call.aggregate != AggKind::kCount || !call.partition_by.empty() || !call.order_by.empty() ||
+      project->columns.front().id != call.id || call.arguments.size() != 1) {
+    return nullptr;
+  }
+  const auto* compute = std::get_if<ComputeNode>(window->input.get());
+  if (compute == nullptr || compute->exprs.size() != 1 ||
+      compute->ids.front() != call.arguments.front().id) {
+    return nullptr;
+  }
+  const auto* scan = std::get_if<ScanNode>(compute->input.get());
+  const auto inner_rows = scan == nullptr ? 0 : scan->table->exact_row_count().value_or(0);
+  const auto* mask = std::get_if<CaseExpr>(&compute->exprs.front()->node);
+  if (inner_rows <= 0 || mask == nullptr || mask->whens.size() != 1 ||
+      mask->whens.front() == nullptr || mask->otherwise != nullptr ||
+      mask->thens.front() == nullptr) {
+    return nullptr;
+  }
+  const auto* counted = std::get_if<ConstantExpr>(&mask->thens.front()->node);
+  const auto& condition = mask->whens.front();
+  if (counted == nullptr || std::holds_alternative<std::monostate>(counted->value.value) ||
+      !std::holds_alternative<PredicateExpr>(condition->node) ||
+      !SidesOf(*condition, outer).both()) {
+    return nullptr;
+  }
+  if (!AsKey(*condition, outer)) {
+    // For a small product, the window avoids a grouped count and its join back.
+    const auto rows = EstimateRows(binding_source);
+    if (rows && Int128{*rows} * inner_rows < kMinRestrictionRows) {
+      return nullptr;
+    }
+  }
+  const auto pred_id = compute->ids.front();
+  const auto compared = Make(ComputeNode{
+      .input = compute->input, .exprs = {condition}, .ids = {pred_id}, .span = compute->span});
+  const auto matched = Make(FilterNode{
+      .input = compared,
+      .predicates = {{.kind = Predicate::Kind::kIsTrue,
+                      .column = BoundColumn{.id = pred_id, .type = LogicalType::kBoolean}}},
+      .span = call.span});
+  return Make(AggregateNode{.input = matched,
+                            .aggregates = {{.kind = AggKind::kCountStar,
+                                            .type = call.type,
+                                            .id = distinct->key_ids.front(),
+                                            .span = call.span}},
+                            .span = distinct->span});
+}
+
 arrow::Result<Rewritten> CorrelatedDomainJoin(const Correlation& correlation,
                                               bool carry_through_joins, bool mixed_grouping = false,
-                                              bool slices = false) {
+                                              bool slices = false, bool binding_windows = false) {
   const auto& dependent = correlation.join;
   if (slices && dependent.membership) {
     auto input = dependent.right;
@@ -7403,12 +7564,51 @@ arrow::Result<Rewritten> CorrelatedDomainJoin(const Correlation& correlation,
   if (FirstUnsafeInnerNode(source, /*guarded=*/true) != nullptr ||
       HasOrderSensitiveAggregate(source) ||
       FirstUnsafeInnerNode(dependent.right, /*guarded=*/true, {}, nullptr, &correlation.outer, {},
-                           carry_through_joins) != nullptr ||
+                           carry_through_joins, binding_windows) != nullptr ||
       HasOrderSensitiveAggregate(dependent.right)) {
+    if (binding_windows) {
+      return correlation.Refuse(
+          "with an unsafe or unsupported window in its binding domain (W11g/SQ17)");
+    }
     return carry_through_joins
                ? correlation.Refuse("with a potentially failing or order-sensitive binding input")
                : correlation.Refuse(
                      "with a potentially failing or order-sensitive set-operation input");
+  }
+  if (binding_windows && Traits(dependent.kind).single_match) {
+    if (auto aggregate = DistinctWindowCount(dependent.right, correlation.outer, *source)) {
+      auto counted = dependent;
+      counted.kind = JoinKind::kOneRow;
+      counted.right = std::move(aggregate);
+      const Correlation value_correlation{
+          .join = counted,
+          .mode = Mode::kValue,
+          .outer = correlation.outer,
+          .last_id = correlation.last_id,
+          .build_side_ratio = correlation.build_side_ratio,
+          .above = correlation.above,
+          .report = correlation.report,
+          .in_nested_scalar_build = correlation.in_nested_scalar_build,
+          .exact_nested_bindings = correlation.exact_nested_bindings};
+      LogicalNodePtr declined;
+      if (const auto spine =
+              Descend(value_correlation.mode, counted.right, &declined, value_correlation.outer)) {
+        const auto last_id = correlation.last_id;
+        const auto reports =
+            correlation.report == nullptr ? 0 : correlation.report->join_backs.size();
+        auto value = ValueJoin(value_correlation, *spine);
+        const bool unresolved =
+            value.ok() && value->right != nullptr && !FreeVariables(*value->right).empty();
+        const auto detail = GetSqlError(value.status());
+        if (!unresolved && (!detail || detail->kind() != SqlErrorDetail::Kind::kUnsupported)) {
+          return value;
+        }
+        correlation.last_id = last_id;
+        if (correlation.report != nullptr) {
+          correlation.report->join_backs.resize(reports);
+        }
+      }
+    }
   }
   const bool existence = correlation.mode == Mode::kLift && !dependent.membership;
   if (mixed_grouping && existence && GuaranteedGroupingRows(*dependent.right) > 0) {
@@ -7442,11 +7642,12 @@ arrow::Result<Rewritten> CorrelatedDomainJoin(const Correlation& correlation,
   LogicalNodePtr probe = dependent.left;
   LogicalNodePtr input = dependent.right;
   Correlation domain_correlation = correlation;
-  if (mixed_grouping && !slices) {
-    const BoundColumn flag{.id = ColumnId{std::to_underlying(correlation.last_id) + 1},
-                           .name = "grouping_input_enabled",
-                           .type = LogicalType::kInteger};
-    auto rewritten = UseGroupingFilterFlag(input, correlation.outer, flag);
+  if ((mixed_grouping && !slices) || binding_windows) {
+    const BoundColumn flag{
+        .id = ColumnId{std::to_underlying(correlation.last_id) + 1},
+        .name = binding_windows ? "window_filter_enabled" : "grouping_input_enabled",
+        .type = LogicalType::kInteger};
+    auto rewritten = UseBindingFilterFlag(input, correlation.outer, flag, binding_windows);
     if (rewritten && FreeVariables(*rewritten->node) == std::vector{flag.id}) {
       correlation.last_id = flag.id;
       const auto integer = [&](Int128 value) {
@@ -7471,7 +7672,7 @@ arrow::Result<Rewritten> CorrelatedDomainJoin(const Correlation& correlation,
     }
   }
   DomainBindings domain(domain_correlation, std::move(source), columns, carry_through_joins,
-                        mixed_grouping, slices);
+                        mixed_grouping, slices, binding_windows);
   int64_t witness_limit = Traits(dependent.kind).single_match ? 2 : 0;
   if (existence) {
     if (carry_through_joins && !slices) {
@@ -7785,7 +7986,8 @@ arrow::Result<Rewritten> UnnestJoin(DependentJoinNode join, ColumnId& last_id,
   const auto holds_window = [](this const auto& self, const LogicalNodePtr& node) -> bool {
     return std::holds_alternative<WindowNode>(*node) || std::ranges::any_of(InputsOf(*node), self);
   };
-  if (holds_window(join.right)) {
+  const bool binding_windows = holds_window(join.right);
+  if (binding_windows && !Traits(join.kind).single_match && !Traits(join.kind).one_row) {
     return UnsupportedError("W11g/SQ17: window-containing correlated subplans are not supported",
                             join.span);
   }
@@ -7845,6 +8047,13 @@ arrow::Result<Rewritten> UnnestJoin(DependentJoinNode join, ColumnId& last_id,
                     .right = empty_scan};
   } else if (empty_marked_exists) {
     out = Rewritten{.node = EmptyExistence(correlation), .right = nullptr};
+  } else if (binding_windows) {
+    // Keep windows intact on the ordinary descent. The domain path either
+    // proves a count replacement or preserves each window's input for every binding.
+    const bool slices = HasCorrelatedSlice(join.right);
+    ARROW_ASSIGN_OR_RAISE(out, CorrelatedDomainJoin(correlation, /*carry_through_joins=*/true,
+                                                    /*mixed_grouping=*/false, slices,
+                                                    /*binding_windows=*/true));
   } else {
     const ColumnId before = last_id;
     const auto reported = report == nullptr ? 0 : report->join_backs.size();
