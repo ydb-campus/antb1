@@ -18,7 +18,7 @@
 #include "antb1/plan/shared_sub_plans.h"
 #include "antb1/plan/types.h"
 
-#include "../join_order.h"
+#include "../join_statistics.h"
 #include "plan_test_util.h"
 
 namespace antb1::plan {

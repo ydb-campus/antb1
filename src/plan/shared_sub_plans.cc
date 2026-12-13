@@ -26,7 +26,7 @@
 #include "antb1/plan/types.h"
 
 #include "compute_safety.h"
-#include "join_order.h"
+#include "join_statistics.h"
 #include "predicate_domain.h"
 
 namespace antb1::plan {

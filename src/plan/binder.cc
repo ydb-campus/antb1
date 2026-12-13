@@ -49,6 +49,7 @@
 #include "column_classes.h"
 #include "compute_safety.h"
 #include "join_order.h"
+#include "join_statistics.h"
 #include "key_type.h"
 #include "logical_plan_internal.h"
 #include "or_factoring.h"

@@ -32,7 +32,8 @@
 #include "aggregate_placement.h"
 #include "arithmetic_rewrite.h"
 #include "compute_safety.h"
-#include "join_order.h"
+#include "join_cost.h"
+#include "join_statistics.h"
 #include "predicate_domain.h"
 #include "union_aggregate.h"
 #include "union_branches.h"
@@ -415,41 +416,6 @@ std::optional<int64_t> AntiSurvivorEstimate(const JoinNode& anti, int64_t probe_
   return Int128ToInt64(Int128{probe_rows} * (*domain - *build_rows) / *domain);
 }
 
-int64_t FilteredScanRows(const LogicalNode& node, int64_t rows, RowEstimates& estimates) {
-  const LogicalNode* input = &node;
-  while (const auto* filter = std::get_if<FilterNode>(input)) {
-    input = filter->input.get();
-  }
-  const auto* scan = std::get_if<ScanNode>(input);
-  if (scan == nullptr || scan->table == nullptr || scan->ids.size() != scan->fields.size()) {
-    return rows;
-  }
-  int64_t kept = rows;
-  // Use the strongest single restriction across the stack. Adjacent filters can constrain
-  // the same rows, so applying their selectivities independently can overstate the reduction.
-  for (const LogicalNode* current = &node; current != input;) {
-    const auto& filter = std::get<FilterNode>(*current);
-    for (const Predicate& predicate : filter.predicates) {
-      if (predicate.kind == Predicate::Kind::kFalse) {
-        return 0;
-      }
-      if (!predicate.column) {
-        continue;
-      }
-      const auto at = std::ranges::find(scan->ids, predicate.column->id);
-      if (at == scan->ids.end()) {
-        continue;
-      }
-      const int field = scan->fields[Narrow<std::size_t>(at - scan->ids.begin())];
-      const auto range = estimates.Range(scan->table, field);
-      kept = std::min(
-          kept, PredicateRows(rows, predicate, range, ColumnDomain(*scan->table, field, range)));
-    }
-    current = filter.input.get();
-  }
-  return kept;
-}
-
 bool CanReassociate(const JoinNode& join) {
   return IsOrdinaryEquijoin(join) && !join.prepare_probe_build_first &&
          !join.shared_group_prefilter && !join.routes_periods && !join.build_row_limit;
@@ -494,8 +460,7 @@ LogicalNodePtr ReassociateNullRejectedLeftJoin(const LogicalNodePtr& node, RowEs
   if (!domain || !build_rows || !preserved_rows || !unfiltered_dimension_rows) {
     return current;
   }
-  const int64_t dimension_rows =
-      FilteredScanRows(*dimension, *unfiltered_dimension_rows, estimates);
+  const int64_t dimension_rows = estimates.FilteredScanRows(*dimension, *unfiltered_dimension_rows);
   if (dimension_rows >= *domain || dimension_rows >= *build_rows) {
     return current;
   }
@@ -604,7 +569,7 @@ LogicalNodePtr SimplifyFilteredLeftJoins(const LogicalNodePtr& node, RowEstimate
       const auto unfiltered = estimates.Rows(*inner.right);
       if (unfiltered) {
         inner.right_input_estimate = std::min(
-            *inner.right_input_estimate, FilteredScanRows(*inner.right, *unfiltered, estimates));
+            *inner.right_input_estimate, estimates.FilteredScanRows(*inner.right, *unfiltered));
       }
     }
   }
@@ -695,7 +660,7 @@ LogicalNodePtr ReassociatePreservedJoins(const LogicalNodePtr& node, JoinKind ki
     (outer_on_left ? below.left_input_estimate : below.right_input_estimate) = preserved_rows;
     if (dimension_rows) {
       (outer_on_left ? below.right_input_estimate : below.left_input_estimate) =
-          FilteredScanRows(*dimension, *dimension_rows, estimates);
+          estimates.FilteredScanRows(*dimension, *dimension_rows);
       below.build =
           ChooseBuildSide(below.left_input_estimate, below.right_input_estimate, build_ratio);
     }

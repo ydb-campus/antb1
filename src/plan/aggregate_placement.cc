@@ -21,7 +21,7 @@
 #include "antb1/plan/optimizer.h"
 
 #include "compute_safety.h"
-#include "join_order.h"
+#include "join_statistics.h"
 #include "predicate_domain.h"
 #include "strictness.h"
 
