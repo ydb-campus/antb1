@@ -12,7 +12,7 @@ namespace antb1::plan {
 
 // Private search over a single inner region (ADR 0044, J2). The complete graph determines
 // connectivity. Only the binary equalities in keys contribute divisors to the cost model.
-// The caller supplies both views, with the same local numbering, for the duration of the search.
+// The caller supplies both views and cost inputs with the same local numbering for the search.
 struct DPhypProblem {
   std::span<const JoinRelation> relations;
   std::span<const JoinEdge> keys;
@@ -38,14 +38,14 @@ struct DPhypEntry {
 
 enum class DPhypStatus : std::uint8_t {
   kComplete,
-  kDisconnected,
+  kNoPlan,  // No complete tree without cross joins. Even a connected hypergraph can lack one.
   kVertexLimit,
   kWorkLimit,
   kMemoLimit,
 };
 
 struct DPhypResult {
-  DPhypStatus status = DPhypStatus::kDisconnected;
+  DPhypStatus status = DPhypStatus::kNoPlan;
   std::size_t work = 0;     // Growth visits and attempted oriented combinations.
   std::size_t entries = 0;  // Solved masks, including leaves.
   // Present only on success. Index by mask, starting reconstruction at memo.back().

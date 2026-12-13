@@ -212,6 +212,16 @@ DPhypResult SearchDPhyp(const DPhypProblem& problem, DPhypLimits limits,
     ANTB1_CHECK(key.b < n);
     ANTB1_CHECK(key.a != key.b);
   }
+  const RelationSet outside = ~RelationSet{all};
+  for (const RelationSet& comparison : problem.inputs.comparisons) {
+    ANTB1_CHECK((comparison & outside).none());
+  }
+  for (const JoinCostColumn& column : problem.inputs.columns) {
+    ANTB1_CHECK(column.relation < n);
+    for (const RelationSet& use : column.uses) {
+      ANTB1_CHECK((use & outside).none());
+    }
+  }
   return DPhypEnumerator(problem, limits).Solve(n, splits);
 }
 

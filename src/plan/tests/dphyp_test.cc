@@ -7,10 +7,13 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <random>
 #include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
+
+#include "antb1/common/narrow.h"
 
 #include "../join_graph.h"
 #include "../join_order.h"
@@ -19,8 +22,8 @@ namespace antb1::plan {
 namespace {
 
 // Each binary key has domain two and each pair has at most one key. Extra hyperedges
-// constrain connectivity only. With at most five inputs and multiples of 16 for their row
-// counts, every division is exact even when four keys join the last input. All products fit
+// constrain connectivity only. Input i can close at most i keys, and its row count is
+// divisible by 2^i. Every division is exact and even the product of all seven counts fits
 // in int64_t. This lets the reference compute costs independently of JoinCostModel.
 struct Graph {
   std::vector<JoinRelation> relations;
@@ -28,7 +31,7 @@ struct Graph {
   std::vector<JoinHyperedge> edges;
 
   explicit Graph(std::size_t n) {
-    constexpr std::array<int64_t, 5> kRows = {32, 80, 16, 112, 48};
+    constexpr std::array<int64_t, 7> kRows = {32, 80, 16, 112, 48, 96, 64};
     for (std::size_t i = 0; i < n; ++i) {
       relations.push_back({.rows = kRows[i]});
     }
@@ -111,12 +114,12 @@ void CheckAgainstExhaustiveSearch(const Graph& graph) {
   for (const auto& split : splits) {
     actual.emplace_back(split.left, split.right);
   }
-  // Sorting preserves duplicates, including a split reached through several predicates.
+  // Compare without deduplication so multiple witnesses must still emit just one split.
   std::ranges::sort(expected);
   std::ranges::sort(actual);
   ASSERT_EQ(actual, expected);
   if (best.back() < 0) {
-    EXPECT_EQ(result.status, DPhypStatus::kDisconnected);
+    EXPECT_EQ(result.status, DPhypStatus::kNoPlan);
     EXPECT_TRUE(result.memo.empty());
     return;
   }
@@ -174,6 +177,37 @@ TEST(DPhypTest, AllFourVertexGraphsWithOneCompoundEdge) {
   }
 }
 
+TEST(DPhypTest, SeededGraphsWithSeveralCompoundEdgesMatchExhaustiveSearch) {
+  for (std::uint64_t seed = 0; seed < 1200; ++seed) {
+    SCOPED_TRACE(seed);
+    std::mt19937_64 rng(seed);
+    const std::size_t n = 5 + (seed % 3);
+    Graph graph(n);
+    // Alternate spanning trees with sparse graphs that may need a compound edge to connect.
+    for (std::size_t b = 1; b < n; ++b) {
+      if (seed % 2 == 0) {
+        graph.Key(rng() % b, b);
+      } else {
+        for (std::size_t a = 0; a < b; ++a) {
+          if (rng() % 5 == 0) {
+            graph.Key(a, b);
+          }
+        }
+      }
+    }
+    const JoinMask all = (JoinMask{1} << n) - 1;
+    const std::size_t extra = 2 + (rng() % 6);
+    while (graph.edges.size() < graph.keys.size() + extra) {
+      const auto left = Narrow<JoinMask>(rng() & all);
+      const auto right = Narrow<JoinMask>(rng() & (all ^ left));
+      if (left != 0 && right != 0 && std::popcount(left | right) >= 3) {
+        graph.Add(left, right);
+      }
+    }
+    CheckAgainstExhaustiveSearch(graph);
+  }
+}
+
 TEST(DPhypTest, OverlappingAndRepeatedEdgesUnderEveryRenumbering) {
   std::array<std::size_t, 5> order = {0, 1, 2, 3, 4};
   do {
@@ -222,7 +256,7 @@ TEST(DPhypTest, AForbiddenVertexExcludesTheEntireDestination) {
   const auto result =
       SearchDPhyp({.relations = graph.relations, .keys = graph.keys, .graph = graph.edges},
                   {.max_work = 22}, &splits);
-  EXPECT_EQ(result.status, DPhypStatus::kDisconnected);
+  EXPECT_EQ(result.status, DPhypStatus::kNoPlan);
   EXPECT_EQ(result.work, 22U);
   EXPECT_EQ(splits.size(), 4U);
   EXPECT_TRUE(result.memo.empty());
@@ -333,8 +367,37 @@ TEST(DPhypTest, SaturatedCostsStillHavePlans) {
   EXPECT_NE(result.memo.back().split, DPhypSplit{});
 }
 
+TEST(DPhypDeathTest, CostInputsMustUseLocalRelationNumbers) {
+  const std::vector<JoinRelation> relations(2, JoinRelation{.rows = 1});
+  const std::vector comparisons = {RelationSet{JoinVertex(0) | JoinVertex(2)}};
+  std::vector<JoinCostColumn> columns = {{.relation = 2}};
+  DPhypProblem problem{.relations = relations, .inputs = {.columns = columns}};
+  EXPECT_DEATH((void)SearchDPhyp(problem), "column.relation < n");
+  columns.front().relation = kMaxRelations;
+  EXPECT_DEATH((void)SearchDPhyp(problem), "column.relation < n");
+  columns.front().relation = 0;
+  columns.front().uses = comparisons;
+  EXPECT_DEATH((void)SearchDPhyp(problem), "use & outside");
+  problem.inputs = {.comparisons = comparisons};
+  EXPECT_DEATH((void)SearchDPhyp(problem), "comparison & outside");
+}
+
+TEST(DPhypTest, TwelveVertexCliqueFitsTheDefaultBudgets) {
+  const std::vector<JoinRelation> relations(kSearchRelations, JoinRelation{.rows = 1});
+  std::vector<JoinHyperedge> graph;
+  for (std::size_t a = 0; a < relations.size(); ++a) {
+    for (std::size_t b = a + 1; b < relations.size(); ++b) {
+      graph.emplace_back(JoinVertex(a), JoinVertex(b), JoinPredicateId{graph.size()});
+    }
+  }
+  const auto result = SearchDPhyp({.relations = relations, .graph = graph});
+  ASSERT_EQ(result.status, DPhypStatus::kComplete);
+  EXPECT_EQ(result.memo.back().cost, 22);
+  EXPECT_EQ(result.entries, 4095U);  // Every nonempty subset of the clique is connected.
+}
+
 TEST(DPhypTest, BoundsTheSearchBeforeAllocatingMaskTables) {
-  EXPECT_EQ(SearchDPhyp({}).status, DPhypStatus::kDisconnected);
+  EXPECT_EQ(SearchDPhyp({}).status, DPhypStatus::kNoPlan);
   std::vector<JoinRelation> relations(1, JoinRelation{.rows = 1});
   const auto single = SearchDPhyp({.relations = relations});
   ASSERT_EQ(single.status, DPhypStatus::kComplete);
