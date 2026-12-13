@@ -29,8 +29,6 @@
 #include "join_order.h"
 #include "join_region.h"
 #include "join_statistics.h"
-#include "key_type.h"
-#include "logical_plan_internal.h"
 
 namespace antb1::plan {
 namespace {
@@ -115,29 +113,6 @@ struct InnerGraph {
   std::vector<JoinCostColumn> columns;
   std::size_t written_keys = 0;
 
-  const InnerColumn& Column(ColumnId source) const {
-    const auto it = inputs.columns.find(source);
-    ANTB1_CHECK(it != inputs.columns.end());
-    return it->second;
-  }
-
-  bool AddKey(const JoinKey& key, const JoinHyperedge& edge) {
-    const auto& a = region.SourceOf(key.left.id);
-    const auto& b = region.SourceOf(key.right.id);
-    const auto type = Column(a.source).column.type;
-    if (type != Column(b.source).column.type || type != key.left.type || type != key.right.type ||
-        !KeyType(type, type)) {
-      return false;
-    }
-    keys.push_back({.a = a.input,
-                    .b = b.input,
-                    .a_key = a.source,
-                    .b_key = b.source,
-                    .null_equal = key.null_equal});
-    graph.push_back(edge);
-    return true;
-  }
-
   void CloseEqualities() {
     // Keep a separate proof for each NULL mode, even in a mixed class. A generated
     // key gets its own id after all written predicates, including the residuals.
@@ -157,14 +132,7 @@ struct InnerGraph {
       }
     }
     for (auto& key : keys) {
-      const auto& a = Column(key.a_key);
-      const auto& b = Column(key.b_key);
-      // The domains count non-NULLs only. When NULL can match NULL, even an
-      // all-NULL column gives no evidence that the join is empty.
-      if (!key.null_equal || a.non_null || b.non_null) {
-        key.a_domain = a.domain;
-        key.b_domain = b.domain;
-      }
+      inputs.SetDomains(key);
     }
   }
 
@@ -221,9 +189,12 @@ struct InnerGraph {
     for (const RegionJoin& op : region.joins) {
       const auto& join = op.node();
       for (std::size_t i = 0; i < op.keys.size(); ++i) {
-        if (!AddKey(join.keys[i], op.keys[i])) {
+        auto key = inputs.Key(region, join.keys[i]);
+        if (!key) {
           return false;
         }
+        keys.push_back(*key);
+        graph.push_back(op.keys[i]);
         spans.push_back(join.span);
       }
       for (std::size_t i = 0; i < op.residuals.size(); ++i) {
@@ -260,7 +231,7 @@ struct InnerGraph {
     const auto remember = [&](ColumnId id) -> JoinCostColumn& {
       const auto [it, inserted] = positions.try_emplace(id, columns.size());
       if (inserted) {
-        const int64_t bits = ToArrow(Column(id).column.type)->bit_width();
+        const int64_t bits = ToArrow(inputs.Column(id).column.type)->bit_width();
         columns.push_back(
             {.relation = region.SourceOf(id).input, .bytes = bits > 0 ? (bits + 7) / 8 : 32});
       }
@@ -336,8 +307,8 @@ struct Winner {
       }
       crossing.push_back(i);
       const bool forward = (a & edge.left()) != 0;
-      join.keys.push_back({.left = g.Column(forward ? key.a_key : key.b_key).column,
-                           .right = g.Column(forward ? key.b_key : key.a_key).column,
+      join.keys.push_back({.left = g.inputs.Column(forward ? key.a_key : key.b_key).column,
+                           .right = g.inputs.Column(forward ? key.b_key : key.a_key).column,
                            .null_equal = key.null_equal});
       if (join.keys.size() == 1) {
         join.span = g.spans[edge.predicate().index];
@@ -373,21 +344,7 @@ struct Winner {
     auto root = Build(all).root;
     ANTB1_CHECK(leaves == all);
     ANTB1_CHECK(std::ranges::all_of(accounted, [](bool done) { return done; }));
-    if (OutputIds(*root) != g.region.output) {
-      const auto* top = DirectProject(original);
-      ProjectNode project{
-          .input = std::move(root), .ids = g.region.output, .span = SpanOf(*original)};
-      for (std::size_t i = 0; i < project.ids.size(); ++i) {
-        const auto source = g.region.SourceOf(project.ids[i]).source;
-        auto column = top != nullptr ? top->columns[i] : g.Column(source).column;
-        column.id = source;
-        project.columns.push_back(std::move(column));
-      }
-      root = std::make_shared<const LogicalNode>(std::move(project));
-    }
-    ANTB1_CHECK(OutputIds(*root) == g.region.output);
-    ANTB1_CHECK(HasResolvableColumns(root));
-    return PruneForMaterialization(root);
+    return g.inputs.Restore(g.region, original, std::move(root));
   }
 };
 

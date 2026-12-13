@@ -22,6 +22,14 @@ struct InnerColumn {
 struct InnerInputs {
   std::vector<JoinRelation> relations;      // in region input order
   std::map<ColumnId, InnerColumn> columns;  // indexed by RegionColumn::source
+
+  [[nodiscard]] const InnerColumn& Column(ColumnId source) const;
+  [[nodiscard]] std::optional<JoinEdge> Key(const JoinRegion& region, const JoinKey& key) const;
+  void SetDomains(JoinEdge& key) const;
+  // Restore the output contract at the boundary of a reordered region, then
+  // refresh demand and resolve the positions of all reads.
+  [[nodiscard]] LogicalNodePtr Restore(const JoinRegion& region, const LogicalNodePtr& original,
+                                       LogicalNodePtr root) const;
 };
 
 // Changing the build order can skip an input or evaluate one formerly skipped.

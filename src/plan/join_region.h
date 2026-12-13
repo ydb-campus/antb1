@@ -38,7 +38,7 @@ struct RegionJoin {
   [[nodiscard]] const JoinNode& node() const;
 };
 
-// Private to plan (ADR 0044, J3). Input occurrences are numbered left to right.
+// Input occurrences are numbered left to right.
 // Operators and their predicates are numbered in postorder. Projections are recorded
 // inside out at the exact subset where they changed the visible columns.
 struct JoinRegion {
@@ -51,12 +51,16 @@ struct JoinRegion {
   [[nodiscard]] const RegionColumn& SourceOf(ColumnId id) const;
 };
 
-// Extract one bounded inner region at root, looking through direct projections.
+enum class JoinRegionMode { kInner, kDirected };
+
+// Extract one bounded region at root, looking through direct projections.
+// Directed mode additionally includes LEFT, SEMI and ordinary ANTI.
 // Cross products, guarded joins and other operators remain opaque inputs. In
 // particular, crossing a filter needs a proof that changing its evaluation is safe.
 // Returns no region for a non-join root, an open or dependent plan, or an oversized
 // region. Logical ids must be available, but column positions may still be stale.
-std::optional<JoinRegion> ExtractJoinRegion(const LogicalNodePtr& root);
+std::optional<JoinRegion> ExtractJoinRegion(const LogicalNodePtr& root,
+                                            JoinRegionMode mode = JoinRegionMode::kInner);
 
 // Replay the extracted splits and projections over the inputs, each used once.
 // The input order is unchanged, so the recorded estimates and demand are still valid.

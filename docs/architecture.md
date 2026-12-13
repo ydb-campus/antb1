@@ -51,8 +51,14 @@ Responsibilities:
   such inner region over safe scan, filter and compute inputs. It infers keys separately for ordinary and
   NULL-safe equality. A total comparison can connect two sets of inputs, such as a sum over two tables
   compared with a third. The winning tree applies each residual once and restores the original output IDs
-  and order. The search keeps the original tree unless it finds a strictly cheaper complete plan. This
-  entry point is private to planner tests. SQL planning still uses the binder's existing search.
+  and order.
+  For regions containing LEFT, SEMI or ordinary ANTI, `join_conflicts.h` derives CD-C eligibility sets
+  and conditional conflicts from the original tree. `directed_join_search.h` checks each oriented split
+  before costing it. It keeps all conditions of a join together so a single right row must satisfy both
+  keys of a two-key SEMI. The memo distinguishes applied operators, visible and padded inputs, estimated
+  rows and whether the probe can stream. Both searches keep the original tree unless they find a strictly
+  cheaper complete plan. These entry points are private to planner tests. SQL planning still uses the
+  binder's existing search.
   For a close hash-build decision in a fact-led join chain,
   the binder can scan a small filtered dimension's key and predicate columns and compare the selected keys with
   the fact row groups' footer ranges. Each bind allows up to 100,000 dimension rows and four dimension row groups

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -30,6 +31,19 @@ struct DPhypSplit {
   JoinMask right = 0;
   bool operator==(const DPhypSplit&) const = default;
 };
+
+// Undirected discovery is shared by the inner and directed planners. Buckets
+// are in increasing union size. A pair still needs solved children and a legal
+// operator. Work spent growing these sets counts against the same search budget.
+struct DPhypPairs {
+  std::array<std::vector<DPhypSplit>, kSearchRelations + 1> buckets;
+  std::size_t work = 0;
+  bool complete = false;
+};
+
+[[nodiscard]] DPhypPairs DiscoverDPhypPairs(std::size_t vertices,
+                                            std::span<const JoinHyperedge> graph,
+                                            std::size_t max_work);
 
 struct DPhypEntry {
   int64_t cost = -1;  // A saturated cost is valid. Only -1 means no plan.

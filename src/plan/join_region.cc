@@ -23,25 +23,30 @@ bool Guarded(const JoinNode& join) {
          join.shared_group_prefilter || join.routes_periods || join.build_row_limit.has_value();
 }
 
-const JoinNode* RegionOperator(const LogicalNodePtr& node) {
+const JoinNode* RegionOperator(const LogicalNodePtr& node, JoinRegionMode mode) {
   const auto* join = std::get_if<JoinNode>(node.get());
-  if (join == nullptr || join->kind != JoinKind::kInner || Guarded(*join) ||
-      (join->keys.empty() && join->residual.empty())) {
+  if (join == nullptr || Guarded(*join) || (join->keys.empty() && join->residual.empty())) {
     return nullptr;
   }
-  return join;
+  const bool directed = join->kind == JoinKind::kLeft || join->kind == JoinKind::kSemi ||
+                        join->kind == JoinKind::kAnti;
+  return join->kind == JoinKind::kInner || (mode == JoinRegionMode::kDirected && directed)
+             ? join
+             : nullptr;
 }
 
 // HasResolvableColumns checks visibility at each read before this walk. The map
 // here tracks provenance, including ids no longer visible after a projection.
 class RegionBuilder {
  public:
+  explicit RegionBuilder(JoinRegionMode mode = JoinRegionMode::kInner) : mode_(mode) {}
+
   std::optional<JoinRegion> Extract(const LogicalNodePtr& root) {
     auto top = root;
     while (const auto* project = DirectProject(top)) {
       top = project->input;
     }
-    if (RegionOperator(top) == nullptr || Visit(root) == 0) {
+    if (RegionOperator(top, mode_) == nullptr || Visit(root) == 0) {
       return std::nullopt;
     }
     region_.output = OutputIds(*root);
@@ -54,7 +59,7 @@ class RegionBuilder {
     if (const auto* project = DirectProject(node)) {
       return Project(node, *project);
     }
-    if (const auto* join = RegionOperator(node)) {
+    if (const auto* join = RegionOperator(node, mode_)) {
       return Join(node, *join);
     }
     const std::size_t input = region_.inputs.size();
@@ -115,6 +120,7 @@ class RegionBuilder {
     return left | right;
   }
 
+  JoinRegionMode mode_;
   JoinRegion region_;
   std::size_t next_predicate_ = 0;
 };
@@ -173,11 +179,11 @@ const RegionColumn& JoinRegion::SourceOf(ColumnId id) const {
   return source->second;
 }
 
-std::optional<JoinRegion> ExtractJoinRegion(const LogicalNodePtr& root) {
+std::optional<JoinRegion> ExtractJoinRegion(const LogicalNodePtr& root, JoinRegionMode mode) {
   if (FirstDependentJoin(root) != nullptr || !HasResolvableColumns(root)) {
     return std::nullopt;
   }
-  return RegionBuilder{}.Extract(root);
+  return RegionBuilder{mode}.Extract(root);
 }
 
 LogicalNodePtr RebuildJoinRegion(const JoinRegion& region) {

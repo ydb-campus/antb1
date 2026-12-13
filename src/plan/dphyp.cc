@@ -1,7 +1,6 @@
 #include "dphyp.h"
 
 #include <algorithm>
-#include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -48,14 +47,97 @@ std::vector<JoinMask> Destinations(JoinMask set, std::span<const JoinHyperedge> 
   return out;
 }
 
+class PairDiscovery {
+ public:
+  PairDiscovery(std::size_t vertices, std::span<const JoinHyperedge> graph, std::size_t max_work)
+      : graph_(graph), max_work_(max_work), destinations_(std::size_t{1} << vertices) {}
+
+  DPhypPairs Run(std::size_t vertices) {
+    for (std::size_t i = vertices; i-- > 0;) {
+      const JoinMask seed = JoinVertex(i);
+      // Only the minimum vertex of a union may start its left side.
+      if (!Grow(seed, seed - 1, [this](JoinMask left) { return Complements(left); })) {
+        return std::move(pairs_);
+      }
+    }
+    pairs_.complete = true;
+    return std::move(pairs_);
+  }
+
+ private:
+  std::span<const JoinMask> FarEndpoints(JoinMask set) {
+    auto& destinations = destinations_[set];
+    if (!destinations) {
+      destinations = Destinations(set, graph_);
+    }
+    return *destinations;
+  }
+
+  JoinMask Neighbours(JoinMask set, JoinMask forbidden) {
+    JoinMask seeds = 0;
+    for (const JoinMask to : FarEndpoints(set)) {
+      if ((to & forbidden) == 0) {
+        seeds |= First(to);
+      }
+    }
+    return seeds;
+  }
+
+  template <class Visit>
+  bool Grow(JoinMask set, JoinMask forbidden, const Visit& visit) {
+    if (pairs_.work == max_work_) {
+      return false;
+    }
+    ++pairs_.work;
+    if (!visit(set)) {
+      return false;
+    }
+    const JoinMask seeds = Neighbours(set, forbidden);
+    // Every descendant has already made its choice about all seeds at this level.
+    for (JoinMask add = seeds; add != 0; add = (add - 1) & seeds) {
+      if (!Grow(set | add, forbidden | seeds, visit)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool Complements(JoinMask left) {
+    const JoinMask forbidden = left | (First(left) - 1);
+    // A crossing requires a complete far endpoint. A discarded superset cannot be the
+    // only witness, so the cached list also answers this test without rescanning all edges.
+    const auto endpoints = FarEndpoints(left);
+    const auto record = [&](JoinMask right) {
+      if (std::ranges::any_of(endpoints, [right](JoinMask to) { return (right & to) == to; })) {
+        const auto size = Narrow<std::size_t>(std::popcount(left | right));
+        pairs_.buckets[size].push_back({.left = left, .right = right});
+      }
+      return true;  // An incomplete endpoint can grow into a complete one.
+    };
+    JoinMask pending = Neighbours(left, forbidden);
+    while (pending != 0) {
+      const JoinMask seed = std::bit_floor(pending);
+      pending ^= seed;  // Exclude lower seeds so only one seed can produce each complement.
+      if (!Grow(seed, forbidden | pending, record)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  std::span<const JoinHyperedge> graph_;
+  std::size_t max_work_;
+  std::vector<std::optional<std::vector<JoinMask>>> destinations_;
+  DPhypPairs pairs_;
+};
+
 class DPhypEnumerator {
  public:
   DPhypEnumerator(const DPhypProblem& problem, DPhypLimits limits)
       : graph_(problem.graph),
         limits_(limits),
         model_(problem.relations, problem.keys, problem.inputs),
-        memo_(std::size_t{1} << problem.relations.size()),
-        destinations_(memo_.size()) {}
+        memo_(std::size_t{1} << problem.relations.size()) {}
 
   DPhypResult Solve(std::size_t vertices, std::vector<DPhypSplit>* splits) {
     for (std::size_t i = vertices; i-- > 0;) {
@@ -63,14 +145,16 @@ class DPhypEnumerator {
       if (!Retain(seed, 0, {})) {
         return std::move(result_);
       }
-      // Only the minimum vertex of a union may start its left side.
-      if (!Grow(seed, seed - 1, [this](JoinMask left) { return Complements(left); })) {
-        return std::move(result_);
-      }
+    }
+    const auto pairs = DiscoverDPhypPairs(vertices, graph_, limits_.max_work);
+    result_.work = pairs.work;
+    if (!pairs.complete) {
+      result_.status = DPhypStatus::kWorkLimit;
+      return std::move(result_);
     }
     // Stable discovery order within each size. A representative can grow into a set
     // whose own plan is impossible, so require two solved children before using a split.
-    for (const auto& bucket : pairs_) {
+    for (const auto& bucket : pairs.buckets) {
       for (const auto& [left, right] : bucket) {
         if (memo_[left].cost < 0 || memo_[right].cost < 0) {
           continue;
@@ -103,62 +187,6 @@ class DPhypEnumerator {
     return true;
   }
 
-  std::span<const JoinMask> FarEndpoints(JoinMask set) {
-    auto& destinations = destinations_[set];
-    if (!destinations) {
-      destinations = Destinations(set, graph_);
-    }
-    return *destinations;
-  }
-
-  JoinMask Neighbours(JoinMask set, JoinMask forbidden) {
-    JoinMask seeds = 0;
-    for (const JoinMask to : FarEndpoints(set)) {
-      if ((to & forbidden) == 0) {
-        seeds |= First(to);
-      }
-    }
-    return seeds;
-  }
-
-  template <class Visit>
-  bool Grow(JoinMask set, JoinMask forbidden, const Visit& visit) {
-    if (!Spend() || !visit(set)) {
-      return false;
-    }
-    const JoinMask seeds = Neighbours(set, forbidden);
-    // Every descendant has already made its choice about all seeds at this level.
-    for (JoinMask add = seeds; add != 0; add = (add - 1) & seeds) {
-      if (!Grow(set | add, forbidden | seeds, visit)) {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  bool Complements(JoinMask left) {
-    const JoinMask forbidden = left | (First(left) - 1);
-    // A crossing requires a complete far endpoint. A discarded superset cannot be the
-    // only witness, so the cached list also answers this test without rescanning all edges.
-    const auto endpoints = FarEndpoints(left);
-    const auto record = [&](JoinMask right) {
-      if (std::ranges::any_of(endpoints, [right](JoinMask to) { return (right & to) == to; })) {
-        const auto size = Narrow<std::size_t>(std::popcount(left | right));
-        pairs_[size].push_back({.left = left, .right = right});
-      }
-      return true;  // An incomplete endpoint can grow into a complete one.
-    };
-    JoinMask pending = Neighbours(left, forbidden);
-    while (pending != 0) {
-      const JoinMask seed = std::bit_floor(pending);
-      pending ^= seed;  // Exclude lower seeds so only one seed can produce each complement.
-      if (!Grow(seed, forbidden | pending, record)) {
-        return false;
-      }
-    }
-    return true;
-  }
-
   bool Retain(JoinMask set, int64_t cost, DPhypSplit split) {
     DPhypEntry& entry = memo_[set];
     if (entry.cost < 0) {
@@ -187,12 +215,20 @@ class DPhypEnumerator {
   DPhypLimits limits_;
   JoinCostModel model_;
   std::vector<DPhypEntry> memo_;
-  std::vector<std::optional<std::vector<JoinMask>>> destinations_;
-  std::array<std::vector<DPhypSplit>, kSearchRelations + 1> pairs_;
   DPhypResult result_;
 };
 
 }  // namespace
+
+DPhypPairs DiscoverDPhypPairs(std::size_t vertices, std::span<const JoinHyperedge> graph,
+                              std::size_t max_work) {
+  ANTB1_CHECK(vertices <= kSearchRelations);
+  const JoinMask all = (JoinMask{1} << vertices) - 1;
+  for (const JoinHyperedge& edge : graph) {
+    ANTB1_CHECK(((edge.left() | edge.right()) & ~all) == 0);
+  }
+  return PairDiscovery(vertices, graph, max_work).Run(vertices);
+}
 
 DPhypResult SearchDPhyp(const DPhypProblem& problem, DPhypLimits limits,
                         std::vector<DPhypSplit>* splits) {
@@ -204,9 +240,6 @@ DPhypResult SearchDPhyp(const DPhypProblem& problem, DPhypLimits limits,
     return {.status = DPhypStatus::kVertexLimit};
   }
   const JoinMask all = (JoinMask{1} << n) - 1;
-  for (const JoinHyperedge& edge : problem.graph) {
-    ANTB1_CHECK(((edge.left() | edge.right()) & ~all) == 0);
-  }
   for (const JoinEdge& key : problem.keys) {
     ANTB1_CHECK(key.a < n);
     ANTB1_CHECK(key.b < n);
