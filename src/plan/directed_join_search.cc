@@ -9,6 +9,7 @@
 #include <memory>
 #include <optional>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "antb1/common/check.h"
@@ -46,10 +47,22 @@ struct Operation {
   std::vector<JoinEdge> keys;
   std::vector<std::size_t> crossing;
   bool has_residual = false;
+  bool witness_has_null = false;
+  // Fraction of non-NULL probe keys for NOT IN. Unknown keeps every probe
+  // eligible for the coverage estimate.
+  std::optional<NullableKey> nullable_probe;
 
   int64_t Survivors(int64_t probe, int64_t witness) const {
     if (witness == 0) {
       return kind == JoinKind::kSemi ? 0 : probe;
+    }
+    if (kind == JoinKind::kNullAwareAnti) {
+      if (witness_has_null) {
+        return 0;
+      }
+      if (nullable_probe) {
+        probe = SaturatedEstimate(Int128{probe} * nullable_probe->non_null / nullable_probe->rows);
+      }
     }
     if (has_residual) {
       return probe;  // Unknown coverage. Do not predict a reduction for either kind.
@@ -75,6 +88,9 @@ struct Operation {
   }
 
   Rows Estimate(Rows left, Rows right) const {
+    if (Traits(kind).appends_mark) {
+      return left;
+    }
     if (!left || !right) {
       return std::nullopt;
     }
@@ -111,7 +127,7 @@ struct Operation {
     Int128 work = Int128{output.value_or(kUnknown)} + build.value_or(kUnknown);
     if (keys.empty()) {
       work += Int128{left.value_or(kUnknown)} * right.value_or(kUnknown);
-    } else if (Traits(kind).filters_left) {
+    } else if (Traits(kind).filters_left || Traits(kind).appends_mark) {
       const auto probe = side == BuildSide::kLeft ? right : left;
       work += probe.value_or(kUnknown);
     }
@@ -130,7 +146,7 @@ struct Problem {
   bool Prepare() {
     JoinMask padded = 0;
     for (const auto id : region.output) {
-      outputs |= JoinVertex(region.SourceOf(id).input);
+      outputs |= region.SourceOf(id).Visibility();
     }
     for (const auto& op : region.joins) {
       const auto& join = op.node();
@@ -146,6 +162,16 @@ struct Problem {
         if (!key.null_equal || (padded & sources) == 0) {
           inputs.SetDomains(*edge);
         }
+        if (join.kind == JoinKind::kNullAwareAnti) {
+          // A filter or a join on the matching side may remove the NULL.
+          operation.witness_has_null = op.right == JoinVertex(edge->b) &&
+                                       std::holds_alternative<ScanNode>(*region.inputs[edge->b]) &&
+                                       inputs.Column(edge->b_key).nullable_scan.has_value();
+          if ((padded & JoinVertex(edge->a)) == 0 &&
+              std::holds_alternative<ScanNode>(*region.inputs[edge->a])) {
+            operation.nullable_probe = inputs.Column(edge->a_key).nullable_scan;
+          }
+        }
         operation.crossing.push_back(operation.keys.size());
         operation.keys.push_back(*edge);
       }
@@ -155,9 +181,10 @@ struct Problem {
         if (!IsDeterministic(expr) || !CanEvaluateOnUnmatchedRow(*expr, op.original)) {
           return false;
         }
-        const auto reads = op.residuals[i].inputs;
-        operation.reads |= reads;
-        connected = connected || ((reads & op.left) != 0 && (reads & op.right) != 0);
+        const auto& residual = op.residuals[i];
+        operation.reads |= residual.reads;
+        connected =
+            connected || ((residual.inputs & op.left) != 0 && (residual.inputs & op.right) != 0);
       }
       // Separate single-side terms cannot connect a Cartesian product.
       if (join.kind == JoinKind::kInner && !connected) {
@@ -286,7 +313,7 @@ struct Search {
           const auto traits = Traits(op.kind);
           // A witness is indivisible. Optimize its interior, but never hide
           // a different collection of inputs or a still-live column.
-          if (traits.filters_left &&
+          if (!traits.outputs_right &&
               (b != problem.region.joins[i].right || !CanHide(y.visible, used))) {
             continue;
           }
@@ -296,7 +323,10 @@ struct Search {
           const auto [rows, streaming] = op.Produce(left_input, right_input, side);
           const int64_t cost = SaturatedEstimate(Int128{left.cost} + right.cost +
                                                  op.Cost(x.rows, y.rows, rows, side));
-          const auto out = traits.outputs_right ? visible : x.visible;
+          auto out = traits.outputs_right ? visible : x.visible;
+          if (traits.appends_mark) {
+            out |= MarkBit(i);
+          }
           if ((a | b) == memo.size() - 1) {
             ++result.complete_orders;
           }
@@ -373,6 +403,7 @@ struct Winner {
     JoinNode join{.kind = op.kind,
                   .left = Build(*plan.left),
                   .right = Build(*plan.right),
+                  .mark = original.mark,
                   .build = plan.build,
                   .estimate = plan.rows,
                   .span = original.span};

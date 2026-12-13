@@ -50,6 +50,23 @@ bool Associative(const RegionJoin& first, const RegionJoin& second, JoinMask sha
   return false;
 }
 
+// MARK and NULL-aware lookups only exchange with an independent INNER
+// join on the probe side. The same directional rules as SEMI apply there.
+bool OnlyExchangesWithInner(JoinKind kind) {
+  const auto traits = Traits(kind);
+  return traits.appends_mark || traits.null_aware;
+}
+
+bool BlocksBothRotations(const JoinNode& first, const JoinNode& second) {
+  const auto p = first.kind;
+  const auto q = second.kind;
+  if (p == JoinKind::kFull || q == JoinKind::kFull) {
+    return !IsStrictFullJoin(first) || !IsStrictFullJoin(second);
+  }
+  return (OnlyExchangesWithInner(p) && q != JoinKind::kInner) ||
+         (OnlyExchangesWithInner(q) && p != JoinKind::kInner);
+}
+
 JoinEligibility Eligibility(const RegionJoin& q, const JoinRegion& region) {
   JoinEligibility out{};
   // Inspect every descendant in the original tree. An implication on a
@@ -60,21 +77,21 @@ JoinEligibility Eligibility(const RegionJoin& q, const JoinRegion& region) {
     if (!on_left && !Contains(q.right, subtree)) {
       continue;
     }
-    if (p.node().kind == JoinKind::kFull || q.node().kind == JoinKind::kFull) {
-      // All three rotations require two strict FULL joins. Each predicate
+    if (BlocksBothRotations(p.node(), q.node())) {
+      const auto reads = Reads(p);
+      out.conflicts.push_back({.trigger = p.right, .required = Need(p.left, reads)});
+      out.conflicts.push_back({.trigger = p.left, .required = Need(p.right, reads)});
+    } else if (p.node().kind == JoinKind::kFull) {
+      // Two strict FULL joins admit all three rotations. Each predicate
       // crosses its split, so each rejects padding of the shared input. That
       // input may itself be a subtree, e.g. BC when rotating AB past CD.
       // The original predicates need not read the same base table.
-      if (!IsStrictFullJoin(p.node()) || !IsStrictFullJoin(q.node())) {
-        const auto reads = Reads(p);
-        out.conflicts.push_back({.trigger = p.right, .required = Need(p.left, reads)});
-        out.conflicts.push_back({.trigger = p.left, .required = Need(p.right, reads)});
-      }
+      continue;
     } else if (on_left) {
       if (!Associative(p, q, p.right)) {
         out.conflicts.push_back({.trigger = p.right, .required = Need(p.left, Reads(p))});
       }
-      // All four kinds admit left associativity-commutativity. If q
+      // The remaining pairs admit left associativity-commutativity. If q
       // depends on p's right input, q's own endpoint already requires it.
     } else {
       const auto reads = Reads(p);

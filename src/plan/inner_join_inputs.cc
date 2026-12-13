@@ -64,6 +64,9 @@ struct InputBuilder {
         const auto range = estimates.Range(scan.table, field);
         info.domain = ColumnDomain(*scan.table, field, range);
         info.non_null = range.exact && rows == range.non_null;
+        if (range.exact && rows && range.non_null < *rows) {
+          info.nullable_scan = NullableKey{.non_null = range.non_null, .rows = *rows};
+        }
       }
     }
     auto& relation = out.relations.emplace_back();
@@ -143,8 +146,8 @@ std::optional<JoinEdge> InnerInputs::Key(const JoinRegion& region, const JoinKey
       !KeyType(type, type)) {
     return std::nullopt;
   }
-  return JoinEdge{.a = a.input,
-                  .b = b.input,
+  return JoinEdge{.a = a.producer,
+                  .b = b.producer,
                   .a_key = a.source,
                   .b_key = b.source,
                   .null_equal = key.null_equal};
@@ -182,6 +185,10 @@ std::optional<InnerInputs> DescribeInnerInputs(const JoinRegion& region, RowEsti
   InputBuilder builder{.estimates = estimates, .reads = region.output};
   for (const auto& op : region.joins) {
     const auto& join = op.node();
+    if (Traits(join.kind).appends_mark) {
+      builder.out.columns[join.mark].column = {
+          .id = join.mark, .name = "mark", .type = LogicalType::kBoolean};
+    }
     for (const auto& key : join.keys) {
       builder.keys.insert(region.SourceOf(key.left.id).source);
       builder.keys.insert(region.SourceOf(key.right.id).source);

@@ -54,10 +54,10 @@ void NumberForSearch(JoinRegion& region) {
     }
   }
   for (const auto id : reads) {
-    const auto [i, source] = region.SourceOf(id);
-    auto& first = order[i].first;
-    if (first == kNoColumnId || source < first) {
-      first = source;
+    const auto& column = region.SourceOf(id);
+    auto& first = order[column.producer].first;
+    if (first == kNoColumnId || column.source < first) {
+      first = column.source;
     }
   }
   std::ranges::sort(order);
@@ -78,7 +78,7 @@ void NumberForSearch(JoinRegion& region) {
     return mask;
   };
   for (auto& [id, column] : region.columns) {
-    column.input = index[column.input];
+    column.producer = index[column.producer];
   }
   for (auto& op : region.joins) {
     op.left = renumber(op.left);
@@ -88,6 +88,7 @@ void NumberForSearch(JoinRegion& region) {
     }
     for (auto& residual : op.residuals) {
       residual.inputs = renumber(residual.inputs);
+      residual.reads = residual.inputs;  // A pure inner region has no mark producers.
     }
   }
   auto projections = std::exchange(region.projections, {});
@@ -157,7 +158,7 @@ struct InnerGraph {
     CollectColumnIds(expr, ids);
     JoinMask mask = 0;
     for (const auto id : ids) {
-      mask |= JoinVertex(region.SourceOf(id).input);
+      mask |= JoinVertex(region.SourceOf(id).producer);
     }
     return mask;
   }
@@ -202,7 +203,8 @@ struct InnerGraph {
         if (!IsDeterministic(expr) || !CanEvaluateOnUnmatchedRow(*expr, op.original)) {
           return false;
         }
-        const auto [id, reads] = op.residuals[i];
+        const auto id = op.residuals[i].predicate;
+        const auto reads = op.residuals[i].inputs;
         // A constant or a single-input test has no split of its own. Anchor it to
         // the smallest new subtree containing all inputs of the original operator.
         const JoinMask required = std::popcount(reads) < 2 ? op.left | op.right : reads;
@@ -233,7 +235,7 @@ struct InnerGraph {
       if (inserted) {
         const int64_t bits = ToArrow(inputs.Column(id).column.type)->bit_width();
         columns.push_back(
-            {.relation = region.SourceOf(id).input, .bytes = bits > 0 ? (bits + 7) / 8 : 32});
+            {.relation = region.SourceOf(id).producer, .bytes = bits > 0 ? (bits + 7) / 8 : 32});
       }
       return columns[it->second];
     };

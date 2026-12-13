@@ -62,21 +62,21 @@ TEST(JoinRegionTest, FollowsRepeatedAliasesThroughTwoProjectsOverASelfJoin) {
   const auto& c = columns.at(bound->output[4].id);
   EXPECT_NE(bound->output[0].id, bound->output[2].id);
   for (const std::size_t i : {1U, 2U}) {
-    EXPECT_EQ(columns.at(bound->output[i].id).input, a.input);
+    EXPECT_EQ(columns.at(bound->output[i].id).producer, a.producer);
     EXPECT_EQ(columns.at(bound->output[i].id).source, a.source);
   }
-  EXPECT_NE(a.input, b.input);
+  EXPECT_NE(a.producer, b.producer);
   EXPECT_NE(a.source, b.source);
-  const auto& first = std::get<ScanNode>(*region->inputs.at(a.input));
-  const auto& second = std::get<ScanNode>(*region->inputs.at(b.input));
+  const auto& first = std::get<ScanNode>(*region->inputs.at(a.producer));
+  const auto& second = std::get<ScanNode>(*region->inputs.at(b.producer));
   EXPECT_EQ(first.table, second.table);
   EXPECT_TRUE(std::ranges::contains(first.ids, a.source));
   EXPECT_TRUE(std::ranges::contains(second.ids, b.source));
-  const JoinMask ab = JoinVertex(a.input) | JoinVertex(b.input);
+  const JoinMask ab = JoinVertex(a.producer) | JoinVertex(b.producer);
   const auto& inner = region->joins.front();
   const auto& outer = region->joins.back();
   EXPECT_EQ(inner.left | inner.right, ab);
-  EXPECT_EQ(outer.left | outer.right, ab | JoinVertex(c.input));
+  EXPECT_EQ(outer.left | outer.right, ab | JoinVertex(c.producer));
   ASSERT_EQ(inner.keys.size(), 1U);
   EXPECT_EQ(inner.keys.front().predicate(), JoinPredicateId{0});
   EXPECT_EQ(inner.keys.front().left(), inner.left);
@@ -87,7 +87,7 @@ TEST(JoinRegionTest, FollowsRepeatedAliasesThroughTwoProjectsOverASelfJoin) {
   ASSERT_EQ(outer.keys.size(), 1U);
   const auto& key = outer.keys.front();
   EXPECT_EQ(key.predicate(), JoinPredicateId{2});
-  EXPECT_EQ(key.left() | key.right(), JoinVertex(a.input) | JoinVertex(c.input));
+  EXPECT_EQ(key.left() | key.right(), JoinVertex(a.producer) | JoinVertex(c.producer));
   EXPECT_EQ(region->projections.at(ab).size(), 2U);
 
   const LogicalPlan rebuilt{.root = ResolveSubtreePositions(RebuildJoinRegion(*region)),
@@ -145,10 +145,10 @@ TEST(JoinRegionTest, KeepsComputedKeysAndGroupingOpaqueAndRebuildsBelowTheGroup)
   ASSERT_EQ(region->joins.size(), 1U);
   ASSERT_EQ(region->inputs.size(), 2U);
   const auto& key = region->columns.at(bound->output[0].id);
-  ASSERT_LT(key.input, 2U);
-  const auto& group = std::get<GroupAggregateNode>(*region->inputs[key.input]);
+  ASSERT_LT(key.producer, 2U);
+  const auto& group = std::get<GroupAggregateNode>(*region->inputs[key.producer]);
   EXPECT_EQ(key.source, group.key_ids.at(0));
-  EXPECT_TRUE(std::holds_alternative<ComputeNode>(*region->inputs[1 - key.input]));
+  EXPECT_TRUE(std::holds_alternative<ComputeNode>(*region->inputs[1 - key.producer]));
   ASSERT_TRUE(std::holds_alternative<JoinNode>(*group.input));
   for (const ColumnId id : OutputIds(*group.input)) {
     EXPECT_FALSE(region->columns.contains(id));
@@ -160,7 +160,7 @@ TEST(JoinRegionTest, KeepsComputedKeysAndGroupingOpaqueAndRebuildsBelowTheGroup)
   if (!again) {
     FAIL() << Explain(rebuilt);
   }
-  const auto& restored = std::get<GroupAggregateNode>(*again->inputs.at(key.input));
+  const auto& restored = std::get<GroupAggregateNode>(*again->inputs.at(key.producer));
   EXPECT_NE(restored.input, group.input);
   EXPECT_EQ(OutputIds(*restored.input), OutputIds(*group.input));
 }
@@ -203,7 +203,7 @@ TEST(JoinRegionTest, KeepsAConstantProjectionOpaqueAndRecordsAllResidualInputs) 
   }
   ASSERT_EQ(region->inputs.size(), 3U);
   const auto tag = region->columns.at(bound->output[0].id);
-  const auto& input = std::get<ProjectNode>(*region->inputs[tag.input]);
+  const auto& input = std::get<ProjectNode>(*region->inputs[tag.producer]);
   EXPECT_TRUE(input.constants.at(0).has_value());
   EXPECT_EQ(tag.source, input.ids.at(0));
   const auto& residuals = region->joins.back().residuals;
@@ -264,7 +264,7 @@ TEST(JoinRegionTest, KeepsAFilterBetweenTwoIndependentRegions) {
   ASSERT_EQ(region->joins.size(), 1U);
   const auto& source = region->columns.at(key.id);
   EXPECT_EQ(source.source, key.id);
-  EXPECT_EQ(region->inputs.at(source.input), branch);
+  EXPECT_EQ(region->inputs.at(source.producer), branch);
   EXPECT_FALSE(ExtractJoinRegion(branch));
   ASSERT_TRUE(ExtractJoinRegion(below));
 
@@ -274,7 +274,7 @@ TEST(JoinRegionTest, KeepsAFilterBetweenTwoIndependentRegions) {
   if (!again) {
     FAIL() << Explain(rebuilt);
   }
-  const auto& filter = std::get<FilterNode>(*again->inputs.at(source.input));
+  const auto& filter = std::get<FilterNode>(*again->inputs.at(source.producer));
   EXPECT_NE(filter.input, below);
   EXPECT_EQ(filter.needed_above, std::vector{key.id});
 }
@@ -412,6 +412,40 @@ TEST(JoinRegionTest, PassThroughProjectsPreserveOrderAndCannotHideAnUnboundRead)
   const LogicalPlan open{.root = Node(project), .output = plan.output};
   EXPECT_FALSE(ExtractJoinRegion(open.root));
   EXPECT_EQ(RebuildJoinRegions(open).root, open.root);
+}
+
+TEST(JoinRegionTest, MarkComesFromItsJoinAndCannotSupplyABooleanHashKey) {
+  const auto table = std::make_shared<testing::FakeTable>(testing::AllTypesSchema(), 100);
+  const auto scan = [&](ColumnId id, int field) {
+    return Node(ScanNode{.table = table, .table_name = "t", .fields = {field}, .ids = {id}});
+  };
+  constexpr ColumnId kA{1};
+  constexpr ColumnId kD{2};
+  constexpr ColumnId kMark{3};
+  constexpr ColumnId kFlag{4};
+  const auto marked = Node(JoinNode{.kind = JoinKind::kMark,
+                                    .left = scan(kA, 2),
+                                    .right = scan(kD, 2),
+                                    .keys = {{.left = {.id = kA}, .right = {.id = kD}}},
+                                    .mark = kMark});
+  constexpr auto kMode = JoinRegionMode::kDirected;
+  const auto region = ExtractJoinRegion(marked, kMode);
+  if (!region) {
+    FAIL() << "Expected an ordinary mark region";
+  }
+  const auto& mark = region->SourceOf(kMark);
+  ASSERT_TRUE(mark.is_mark);
+  EXPECT_EQ(region->joins.at(mark.producer).node().mark, kMark);
+  EXPECT_NE(mark.Visibility(), region->SourceOf(kD).Visibility());
+  EXPECT_NE(mark.Visibility(), region->SourceOf(kA).Visibility());
+  // BOOLEAN comparisons have to remain residuals on either side.
+  const auto flags = scan(kFlag, 7);
+  const BoundColumn a{.id = kMark, .type = LogicalType::kBoolean};
+  const BoundColumn b{.id = kFlag, .type = LogicalType::kBoolean};
+  EXPECT_FALSE(ExtractJoinRegion(
+      Node(JoinNode{.left = marked, .right = flags, .keys = {{.left = a, .right = b}}}), kMode));
+  EXPECT_FALSE(ExtractJoinRegion(
+      Node(JoinNode{.left = flags, .right = marked, .keys = {{.left = b, .right = a}}}), kMode));
 }
 
 TEST(JoinRegionTest, OversizedRegionFallsBackAndItsBoundedChildStillRoundTrips) {

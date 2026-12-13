@@ -32,6 +32,9 @@ constexpr ColumnId kZone{4};
 constexpr ColumnId kC{5};
 constexpr ColumnId kD{6};
 constexpr ColumnId kPickup{7};
+constexpr ColumnId kMark{8};
+constexpr ColumnId kAlias{9};
+constexpr ColumnId kAgain{10};
 constexpr SourceSpan kCondition{.offset = 43, .length = 17};
 
 const char* Name(ColumnId id) { return id == kRider || id == kZone || id == kPickup ? "v" : "k"; }
@@ -75,7 +78,9 @@ void ExpectResolved(const LogicalNodePtr& original, const LogicalNodePtr& root) 
   ASSERT_NE(root, nullptr);
   LogicalPlan plan{.root = root};
   for (const auto id : OutputIds(*original)) {
-    plan.output.push_back({.name = Name(id), .id = id});
+    const bool mark = id == kMark || id == kAlias || id == kAgain;
+    plan.output.push_back(
+        {.name = Name(id), .type = mark ? LogicalType::kBoolean : LogicalType::kBigInt, .id = id});
   }
   EXPECT_EQ(OutputIds(*root), OutputIds(*original));
   EXPECT_EQ(PositionMismatch(plan), std::nullopt);
@@ -236,16 +241,18 @@ TEST(DirectedJoinSearchTest, RetainsACostlierSubsetWhenItsSmallerEstimateWinsAbo
 
 TEST(DirectedJoinSearchTest, MovementKeepsTheEntireWitnessInput) {
   // Every A has a matching D, but no D passes its join to empty B.
-  // Checking D alone would reverse both answers.
+  // Checking D alone would change every filter or mark.
   const auto witness = Join({.left = Scan(kD, 100), .right = Scan(kB, 0), .keys = {Key(kD, kB)}});
   const auto copies = Join({.left = Scan(kA, 100),
                             .right = Scan(kC, 10'000),
                             .keys = {Key(kA, kC)},
                             .build = BuildSide::kLeft});
-  for (const auto kind : {JoinKind::kSemi, JoinKind::kAnti}) {
+  for (const auto kind : {JoinKind::kSemi, JoinKind::kAnti, JoinKind::kMark,
+                          JoinKind::kNullAwareMark, JoinKind::kNullAwareAnti}) {
     SCOPED_TRACE(ToString(kind));
-    const auto input = ResolveSubtreePositions(
-        Join({.kind = kind, .left = copies, .right = witness, .keys = {Key(kA, kD)}}));
+    const auto mark = Traits(kind).appends_mark ? kMark : kNoColumnId;
+    const auto input = ResolveSubtreePositions(Join(
+        {.kind = kind, .left = copies, .right = witness, .keys = {Key(kA, kD)}, .mark = mark}));
     RowEstimates estimates;
     const auto result = SearchDirectedJoins(input, estimates);
     ASSERT_NO_FATAL_FAILURE(ExpectWinner(input, result));
@@ -253,6 +260,7 @@ TEST(DirectedJoinSearchTest, MovementKeepsTheEntireWitnessInput) {
     ASSERT_EQ(root.kind, JoinKind::kInner);
     const auto& test = Top(Side(root, kA));
     ASSERT_EQ(test.kind, kind);
+    EXPECT_EQ(test.mark, mark);
     EXPECT_EQ(OutputIds(*test.left), std::vector{kA});
     EXPECT_EQ(test.estimate, kind == JoinKind::kSemi ? 0 : 100);
     const auto& qualifier = Top(test.right);
@@ -619,6 +627,167 @@ TEST(DirectedJoinSearchTest, FullRejectsMixedNullModesAndResidualsEvenBelowAnoth
     const auto result = SearchDirectedJoins(input, estimates);
     EXPECT_FALSE(result.search);
     EXPECT_EQ(result.root, input);
+  }
+}
+
+TEST(DirectedJoinSearchTest, MarksCanWaitForASelectiveInnerAndAlwaysBuildRight) {
+  for (const auto kind : {JoinKind::kMark, JoinKind::kNullAwareMark}) {
+    SCOPED_TRACE(ToString(kind));
+    const auto mark = Join({.kind = kind,
+                            .left = Scan(kA, 100),
+                            .right = Scan(kD, 400),
+                            .keys = {Key(kA, kD)},
+                            .mark = kMark,
+                            .span = kCondition});
+    const auto input =
+        ResolveSubtreePositions(Join({.left = mark, .right = Scan(kB, 1), .keys = {Key(kA, kB)}}));
+    RowEstimates estimates;
+    const auto result = SearchDirectedJoins(input, estimates);
+    ASSERT_NO_FATAL_FAILURE(ExpectWinner(input, result));
+    // Both plans build 400 rows. Only the late lookup probes and emits one.
+    EXPECT_EQ(result.input_cost, 400 + (2 * 100) + 2);
+    EXPECT_EQ(result.best_cost, 400 + (2 * 1) + 2);
+    const auto& lookup = Top(result.root);
+    ASSERT_EQ(lookup.kind, kind);
+    EXPECT_EQ(lookup.build, BuildSide::kRight);
+    EXPECT_EQ(lookup.mark, kMark);
+    EXPECT_EQ(lookup.estimate, 1);
+    EXPECT_EQ(lookup.span, kCondition);
+    EXPECT_EQ(Top(lookup.left).kind, JoinKind::kInner);
+    EXPECT_EQ(OutputIds(*lookup.right), std::vector{kD});
+    const auto& project = std::get<ProjectNode>(*result.root);
+    EXPECT_EQ(project.ids, (std::vector{kA, kMark, kB}));
+    EXPECT_EQ(project.columns[1].type, LogicalType::kBoolean);
+    EXPECT_EQ(SearchDirectedJoins(result.root, estimates).root, result.root);
+  }
+}
+
+TEST(DirectedJoinSearchTest, InnerResidualWaitsForItsMarkThroughRepeatedAliases) {
+  const auto mark = Join({.kind = JoinKind::kNullAwareMark,
+                          .left = Scan(kA, 100),
+                          .right = Scan(kD, 400),
+                          .keys = {Key(kA, kD)},
+                          .mark = kMark});
+  const BoundColumn flag{.id = kMark, .name = "mark", .type = LogicalType::kBoolean};
+  const auto projected = std::make_shared<const LogicalNode>(
+      ProjectNode{.input = mark,
+                  .columns = {{.id = kA, .name = "k"}, flag, flag},
+                  .ids = {kA, kAlias, kAgain}});
+  const auto test = std::make_shared<const Expr>(
+      Expr{.node = ColumnExpr{.id = kAlias}, .type = LogicalType::kBoolean});
+  const auto input = ResolveSubtreePositions(Join({.left = projected,
+                                                   .right = Scan(kB, 1),
+                                                   .keys = {Key(kA, kB)},
+                                                   .residual = {test},
+                                                   .build = BuildSide::kLeft}));
+  RowEstimates estimates;
+  const auto result = SearchDirectedJoins(input, estimates);
+  ASSERT_NO_FATAL_FAILURE(ExpectWinner(input, result));
+  // The cheap build is legal. Delaying the mark as in the previous test
+  // would leave the INNER without a value for its residual.
+  EXPECT_EQ(result.best_cost, 400 + (2 * 100) + 2);
+  const auto& inner = Top(result.root);
+  ASSERT_EQ(inner.kind, JoinKind::kInner);
+  ASSERT_EQ(inner.residual.size(), 1U);
+  EXPECT_EQ(std::get<ColumnExpr>(inner.residual.front()->node).id, kMark);
+  EXPECT_EQ(Top(Side(inner, kA)).mark, kMark);
+  const auto& project = std::get<ProjectNode>(*result.root);
+  EXPECT_EQ(project.columns[1].id, kMark);
+  EXPECT_EQ(project.columns[2].id, kMark);
+  EXPECT_EQ(project.columns[2].type, LogicalType::kBoolean);
+}
+
+TEST(DirectedJoinSearchTest, NullAwareJoinsDeclineInvalidMatchingInputs) {
+  for (const auto kind : {JoinKind::kNullAwareMark, JoinKind::kNullAwareAnti}) {
+    const JoinNode lookup{.kind = kind,
+                          .left = Scan(kA, 100, kRider),
+                          .right = Scan(kD, 10, kPickup),
+                          .keys = {Key(kA, kD)},
+                          .mark = kind == JoinKind::kNullAwareMark ? kMark : kNoColumnId};
+    auto compound = lookup;
+    compound.keys.push_back(Key(kRider, kPickup));
+    auto null_safe = lookup;
+    null_safe.keys.front().null_equal = true;
+    auto residual = lookup;
+    residual.residual = {IsNull(Ref(kRider))};
+    auto left_build = lookup;
+    left_build.build = BuildSide::kLeft;
+    for (const auto& invalid : {compound, null_safe, residual, left_build}) {
+      RowEstimates estimates;
+      const auto input = Join(invalid);
+      const auto result = SearchDirectedJoins(input, estimates);
+      EXPECT_FALSE(result.search);
+      EXPECT_EQ(result.root, input);
+    }
+  }
+}
+
+TEST(DirectedJoinSearchTest, NullAwareAntiPricesEmptyAndNullSetsBeforeKeyCoverage) {
+  const auto mixed = [](ColumnId id) {
+    auto table = std::make_shared<testing::FakeTable>(
+        arrow::schema({arrow::field("k", arrow::int64())}), 10);
+    table->WithStats(0, 0, {.min = 0, .max = 3, .null_count = 6, .rows = 10});
+    return std::make_shared<const LogicalNode>(
+        ScanNode{.table = table, .table_name = "t", .fields = {0}, .ids = {id}});
+  };
+  const auto cost = [](const LogicalNodePtr& probe, const LogicalNodePtr& witness) {
+    const auto input = Join(
+        {.kind = JoinKind::kNullAwareAnti, .left = probe, .right = witness, .keys = {Key(kA, kD)}});
+    RowEstimates estimates;
+    const auto result = SearchDirectedJoins(input, estimates);
+    EXPECT_EQ(result.search, DPhypStatus::kComplete);
+    return result.best_cost;
+  };
+  const auto a = mixed(kA);
+  const auto d = mixed(kD);
+  // Charge the build, all probes and the survivors. Empty D keeps the
+  // six NULL probes. With two non-NULL keys, two of four values survive.
+  EXPECT_EQ(cost(a, Scan(kD, 0)), 10 + 10);
+  EXPECT_EQ(cost(a, Scan(kD, 2)), 2 + 10 + 2);
+  EXPECT_EQ(cost(TwoNullKeys(kA), Scan(kD, 2)), 2 + 2);
+  EXPECT_EQ(cost(a, TwoNullKeys(kD)), 2 + 10);
+  EXPECT_EQ(cost(Scan(kA, 100), d), 10 + 100);
+
+  // A NULL seen in scan statistics need not reach a filtered or joined D.
+  const Predicate non_null{.kind = Predicate::Kind::kIsNotNull, .column = BoundColumn{.id = kD}};
+  const auto filtered =
+      std::make_shared<const LogicalNode>(FilterNode{.input = d, .predicates = {non_null}});
+  EXPECT_EQ(cost(Scan(kA, 100), filtered), 4 + 100 + 96);
+  const auto joined = Join({.left = d, .right = Scan(kB, 4), .keys = {Key(kD, kB)}});
+  EXPECT_EQ(cost(Scan(kA, 100), joined), (4 + 10) + (10 + 100 + 96));
+}
+
+TEST(DirectedJoinSearchTest, OrdinaryMarkMovesItsWholeConditionAheadOfFanout) {
+  const auto copies = Join({.left = Scan(kA, 100),
+                            .right = Scan(kB, 1000),
+                            .keys = {Key(kA, kB)},
+                            .build = BuildSide::kLeft});
+  const auto condition = IsNull(Ref(kA));
+  for (const bool keyed : {false, true}) {
+    JoinNode lookup{.kind = JoinKind::kMark,
+                    .left = copies,
+                    .right = Scan(kD, 20),
+                    .residual = {condition},
+                    .mark = kMark};
+    if (keyed) {
+      lookup.keys.push_back(Key(kA, kD, true));
+    }
+    const auto input = ResolveSubtreePositions(Join(std::move(lookup)));
+    RowEstimates estimates;
+    const auto result = SearchDirectedJoins(input, estimates);
+    ASSERT_NO_FATAL_FAILURE(ExpectWinner(input, result));
+    const auto& inner = Top(result.root);
+    ASSERT_EQ(inner.kind, JoinKind::kInner);
+    const auto& mark = Top(Side(inner, kA));
+    ASSERT_EQ(mark.kind, JoinKind::kMark);
+    EXPECT_EQ(mark.mark, kMark);
+    EXPECT_EQ(mark.build, BuildSide::kRight);
+    ASSERT_EQ(mark.keys.size(), keyed ? 1U : 0U);
+    if (keyed) {
+      EXPECT_TRUE(mark.keys.front().null_equal);
+    }
+    ASSERT_EQ(mark.residual.size(), 1U);
+    EXPECT_TRUE(SameExpr(*mark.residual.front(), *condition));
   }
 }
 

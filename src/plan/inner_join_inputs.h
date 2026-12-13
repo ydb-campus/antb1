@@ -13,10 +13,17 @@
 
 namespace antb1::plan {
 
+// Exact counts on the physical scan for a key with at least one NULL.
+struct NullableKey {
+  int64_t non_null;
+  int64_t rows;
+};
+
 struct InnerColumn {
   BoundColumn column;
   std::optional<int64_t> domain;
   bool non_null = false;
+  std::optional<NullableKey> nullable_scan;
 };
 
 struct InnerInputs {

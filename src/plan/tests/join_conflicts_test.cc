@@ -66,6 +66,22 @@ struct Operation {
   }
 };
 
+// Kind pairs for (X p Y) q Z -> (X q Z) p Y. For MARK and NULL-aware
+// joins this exchange with INNER and its mirrors are the only moves.
+bool CanExchange(JoinKind p, JoinKind q) {
+  if (p == JoinKind::kFull || q == JoinKind::kFull) {
+    return p == q;  // Also check strictness where keys can be NULL-equal.
+  }
+  const auto lookup = [](JoinKind kind) {
+    return kind == JoinKind::kMark || kind == JoinKind::kNullAwareMark ||
+           kind == JoinKind::kNullAwareAnti;
+  };
+  if (lookup(p) || lookup(q)) {
+    return p == JoinKind::kInner || q == JoinKind::kInner;
+  }
+  return true;
+}
+
 // Generate the closure by *rewriting* trees using the identities in ADR 0044.
 // This side of the comparison knows nothing about eligibility or implications.
 std::set<Tree> Closure(const std::array<Operation, 2>& ops, bool on_left) {
@@ -90,12 +106,14 @@ std::set<Tree> Closure(const std::array<Operation, 2>& ops, bool on_left) {
     if (q.CanSwap()) {
       add(child, !left, a, b, c);
     }
-    if (p.kind == JoinKind::kFull || q.kind == JoinKind::kFull) {
+    if (!CanExchange(p.kind, q.kind)) {
+      continue;
+    }
+    if (p.kind == JoinKind::kFull) {
       // For two ordinary FULL equalities the swaps above can put either
       // shared input at a in (a p b) q c. This single exchange then
       // generates all three identities. Neither key may match padding.
-      if (p.kind == JoinKind::kFull && q.kind == JoinKind::kFull && !p.null_equal &&
-          !q.null_equal && left && (q.reads & a) != 0) {
+      if (!p.null_equal && !q.null_equal && left && (q.reads & a) != 0) {
         add(parent, true, a, c, b);
       }
       continue;
@@ -151,17 +169,22 @@ void CompareWithClosure(const Operation& lower, const Operation& upper, bool lef
 }
 
 TEST(JoinConflictsTest, AllThreeInputSingleKeyTreesMatchLocalRewriteClosure) {
-  constexpr std::array kKinds{JoinKind::kInner, JoinKind::kLeft, JoinKind::kSemi, JoinKind::kAnti,
-                              JoinKind::kFull};
+  constexpr std::array kKinds{JoinKind::kInner,         JoinKind::kLeft,         JoinKind::kSemi,
+                              JoinKind::kAnti,          JoinKind::kFull,         JoinKind::kMark,
+                              JoinKind::kNullAwareMark, JoinKind::kNullAwareAnti};
   for (const auto lower : kKinds) {
     for (const auto upper : kKinds) {
       for (const auto shared : {kA, kB}) {
-        if (shared == kB && (lower == JoinKind::kSemi || lower == JoinKind::kAnti)) {
-          continue;  // A predicate above either kind cannot read B.
+        if (shared == kB && !Traits(lower).outputs_right) {
+          continue;  // A predicate above a hidden witness cannot read B.
         }
         for (const bool left : {false, true}) {
           for (const bool lower_nulls : {false, true}) {
             for (const bool upper_nulls : {false, true}) {
+              if ((lower_nulls && Traits(lower).null_aware) ||
+                  (upper_nulls && Traits(upper).null_aware)) {
+                continue;  // NULL-aware joins require an ordinary key.
+              }
               SCOPED_TRACE(::testing::Message()
                            << ToString(lower) << " / " << ToString(upper) << " shared=" << shared
                            << " left=" << left << " NULL modes=" << lower_nulls << upper_nulls);
@@ -205,14 +228,12 @@ std::set<FourInputs> FourInputClosure(const JoinKinds& joins, JoinMask probe, Jo
         swapped[i] = {right, left};
         add(swapped);
       }
-      // With at most one directed join and only strict FULL joins, swaps
-      // plus this exchange generate the other permitted identities too.
-      // (X p Y) q Z -> (X q Z) p Y requires q independent of Y and either
-      // two FULL joins or two non-FULL joins.
+      // In these families swaps and this exchange generate the other
+      // permitted identities too. All FULL keys here are strict.
+      // (X p Y) q Z -> (X q Z) p Y requires q independent of Y.
       for (std::size_t j = 0; j < tree.size(); ++j) {
         const auto [x, y] = tree[j];
-        const bool compatible = (joins[i] == JoinKind::kFull) == (joins[j] == JoinKind::kFull);
-        if (compatible && left == (x | y) && (reads[i] & y) == 0) {
+        if (left == (x | y) && (reads[i] & y) == 0 && CanExchange(joins[j], joins[i])) {
           auto rotated = tree;
           rotated[i] = {x, right};
           rotated[j] = {x | right, y};
@@ -259,12 +280,16 @@ std::set<FourInputs> AdmittedTrees(const JoinKinds& joins,
 }
 
 TEST(JoinConflictsTest, FourInputTreesMatchClosureForSingleAndCompoundProbeDependencies) {
-  for (const auto kind : {JoinKind::kLeft, JoinKind::kSemi, JoinKind::kAnti}) {
+  for (const auto kind : {JoinKind::kLeft, JoinKind::kSemi, JoinKind::kAnti, JoinKind::kMark,
+                          JoinKind::kNullAwareMark, JoinKind::kNullAwareAnti}) {
     const JoinKinds joins{JoinKind::kInner, kind, JoinKind::kInner};
     for (const auto probe : {JoinMask{0}, kA, kB, kA | kB}) {
+      if (Traits(kind).null_aware && probe != kA && probe != kB) {
+        continue;  // No residual or compound condition on IN or NOT IN.
+      }
       for (const auto last : {kA, kB, kA | kB, kC}) {
-        if (kind != JoinKind::kLeft && last == kC) {
-          continue;  // SEMI and ANTI hide C from the last join.
+        if (!Traits(kind).outputs_right && last == kC) {
+          continue;  // C is hidden from the last join.
         }
         SCOPED_TRACE(::testing::Message()
                      << ToString(kind) << " probe=" << probe << " last=" << last);
@@ -292,6 +317,26 @@ TEST(JoinConflictsTest, FourInputTreesMatchClosureForSingleAndCompoundProbeDepen
           EXPECT_EQ(rules.back().Applies(last | kC, kD), probe == last);
         }
       }
+    }
+  }
+}
+
+TEST(JoinConflictsTest, SharedProbeKeepsMarkAndMembershipOrderAcrossAnIndependentInner) {
+  // ((A p B) q C) INNER D. The inner join can run before, between or
+  // after the two lookups. Neither lookup can cross the other.
+  constexpr std::array kLookups{JoinKind::kMark, JoinKind::kNullAwareMark,
+                                JoinKind::kNullAwareAnti};
+  for (const auto p : kLookups) {
+    for (const auto q : kLookups) {
+      SCOPED_TRACE(::testing::Message() << ToString(p) << " / " << ToString(q));
+      const JoinKinds joins{p, q, JoinKind::kInner};
+      JoinRegion region;
+      Add(region, p, kA, kB, kA, kB);
+      Add(region, q, kA | kB, kC, kA, kC);
+      Add(region, JoinKind::kInner, kA | kB | kC, kD, kA, kD);
+      const auto rules = DetectJoinConflicts(region);
+      ASSERT_EQ(rules.size(), 3U);
+      EXPECT_EQ(AdmittedTrees(joins, rules), FourInputClosure(joins, kA, kA));
     }
   }
 }
@@ -370,15 +415,19 @@ TEST(JoinConflictsTest, AnyTriggerVertexRequiresEveryKeyAndResidualProducer) {
 }
 
 TEST(JoinConflictsTest, RightDescendantsKeepTheCompleteWitnessTogether) {
-  JoinRegion region;
-  Add(region, JoinKind::kInner, kB, kC, kB, kC);
-  Add(region, JoinKind::kInner, kB | kC, kD, kC, kD);
-  Add(region, JoinKind::kSemi, kA, kB | kC | kD, kA, kD);
-  const auto rules = DetectJoinConflicts(region);
-  const auto& edge = rules.back();
-  EXPECT_EQ(edge.right, kB | kC | kD);
-  EXPECT_FALSE(edge.Applies(kA, kC | kD));
-  EXPECT_TRUE(edge.Applies(kA, kB | kC | kD));
+  for (const auto kind : {JoinKind::kSemi, JoinKind::kAnti, JoinKind::kMark,
+                          JoinKind::kNullAwareMark, JoinKind::kNullAwareAnti}) {
+    SCOPED_TRACE(ToString(kind));
+    JoinRegion region;
+    Add(region, JoinKind::kInner, kB, kC, kB, kC);
+    Add(region, JoinKind::kInner, kB | kC, kD, kC, kD);
+    Add(region, kind, kA, kB | kC | kD, kA, kD);
+    const auto rules = DetectJoinConflicts(region);
+    const auto& edge = rules.back();
+    EXPECT_EQ(edge.right, kB | kC | kD);
+    EXPECT_FALSE(edge.Applies(kA, kC | kD));
+    EXPECT_TRUE(edge.Applies(kA, kB | kC | kD));
+  }
 }
 
 TEST(JoinConflictsTest, UnreferencedSideAnchorsBothItsOwnEdgeAndLaterImplications) {
