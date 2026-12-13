@@ -60,6 +60,10 @@ struct Operation {
   JoinKind kind;
   JoinMask reads;
   bool null_equal;
+
+  bool CanSwap() const {
+    return kind == JoinKind::kInner || (kind == JoinKind::kFull && !null_equal);
+  }
 };
 
 // Generate the closure by *rewriting* trees using the identities in ADR 0044.
@@ -80,11 +84,21 @@ std::set<Tree> Closure(const std::array<Operation, 2>& ops, bool on_left) {
     const auto parent = 1 - child;
     const auto& p = ops[child];
     const auto& q = ops[parent];
-    if (p.kind == JoinKind::kInner) {
+    if (p.CanSwap()) {
       add(child, left, b, a, c);
     }
-    if (q.kind == JoinKind::kInner) {
+    if (q.CanSwap()) {
       add(child, !left, a, b, c);
+    }
+    if (p.kind == JoinKind::kFull || q.kind == JoinKind::kFull) {
+      // For two ordinary FULL equalities the swaps above can put either
+      // shared input at a in (a p b) q c. This single exchange then
+      // generates all three identities. Neither key may match padding.
+      if (p.kind == JoinKind::kFull && q.kind == JoinKind::kFull && !p.null_equal &&
+          !q.null_equal && left && (q.reads & a) != 0) {
+        add(parent, true, a, c, b);
+      }
+      continue;
     }
     const bool both_left = p.kind == JoinKind::kLeft && q.kind == JoinKind::kLeft;
     if (left) {
@@ -117,7 +131,7 @@ void CompareWithClosure(const Operation& lower, const Operation& upper, bool lef
   const auto rules = DetectJoinConflicts(region);
   ASSERT_EQ(rules.size(), 2U);
   const auto allowed = [&](std::size_t i, JoinMask a, JoinMask b) {
-    return rules[i].Applies(a, b) || (ops[i].kind == JoinKind::kInner && rules[i].Applies(b, a));
+    return rules[i].Applies(a, b) || (ops[i].CanSwap() && rules[i].Applies(b, a));
   };
   const auto expected = Closure(ops, left);
   // All 24 ordered trees, including trees the original can never reach.
@@ -137,7 +151,8 @@ void CompareWithClosure(const Operation& lower, const Operation& upper, bool lef
 }
 
 TEST(JoinConflictsTest, AllThreeInputSingleKeyTreesMatchLocalRewriteClosure) {
-  constexpr std::array kKinds{JoinKind::kInner, JoinKind::kLeft, JoinKind::kSemi, JoinKind::kAnti};
+  constexpr std::array kKinds{JoinKind::kInner, JoinKind::kLeft, JoinKind::kSemi, JoinKind::kAnti,
+                              JoinKind::kFull};
   for (const auto lower : kKinds) {
     for (const auto upper : kKinds) {
       for (const auto shared : {kA, kB}) {
@@ -161,13 +176,15 @@ TEST(JoinConflictsTest, AllThreeInputSingleKeyTreesMatchLocalRewriteClosure) {
   }
 }
 
-// ((A INNER B) op C) INNER D. Record each split at its operator's original
+// ((A p B) q C) r D. Record each split at its operator's original
 // index, so a bushy tree has one identity whichever sibling is visited first.
 using Split = std::pair<JoinMask, JoinMask>;
 using FourInputs = std::array<Split, 3>;
-constexpr std::size_t kDirected = 1;
+using JoinKinds = std::array<JoinKind, 3>;
 
-std::set<FourInputs> FourInputClosure(JoinMask probe, JoinMask last) {
+bool CanSwap(JoinKind kind) { return kind == JoinKind::kInner || kind == JoinKind::kFull; }
+
+std::set<FourInputs> FourInputClosure(const JoinKinds& joins, JoinMask probe, JoinMask last) {
   // A right-only ON stays anchored to the original AB pair.
   const std::array reads{kA | kB, (probe == 0 ? kA | kB : probe) | kC, last | kD};
   std::set<FourInputs> seen;
@@ -183,17 +200,19 @@ std::set<FourInputs> FourInputClosure(JoinMask probe, JoinMask last) {
     pending.pop_back();
     for (std::size_t i = 0; i < tree.size(); ++i) {
       const auto [left, right] = tree[i];
-      if (i != kDirected) {
+      if (CanSwap(joins[i])) {
         auto swapped = tree;
         swapped[i] = {right, left};
         add(swapped);
       }
-      // With only one directed join, INNER commutations plus this exchange
-      // also generate ordinary associativity and the two-INNER right exchange.
-      // (X p Y) q Z -> (X q Z) p Y, provided q does not read Y.
+      // With at most one directed join and only strict FULL joins, swaps
+      // plus this exchange generate the other permitted identities too.
+      // (X p Y) q Z -> (X q Z) p Y requires q independent of Y and either
+      // two FULL joins or two non-FULL joins.
       for (std::size_t j = 0; j < tree.size(); ++j) {
         const auto [x, y] = tree[j];
-        if (left == (x | y) && (reads[i] & y) == 0) {
+        const bool compatible = (joins[i] == JoinKind::kFull) == (joins[j] == JoinKind::kFull);
+        if (compatible && left == (x | y) && (reads[i] & y) == 0) {
           auto rotated = tree;
           rotated[i] = {x, right};
           rotated[j] = {x | right, y};
@@ -205,7 +224,8 @@ std::set<FourInputs> FourInputClosure(JoinMask probe, JoinMask last) {
   return seen;
 }
 
-std::set<FourInputs> AdmittedTrees(const std::vector<JoinEligibility>& rules) {
+std::set<FourInputs> AdmittedTrees(const JoinKinds& joins,
+                                   const std::vector<JoinEligibility>& rules) {
   // Independently enumerate all five binary shapes, 24 leaf orders and six
   // assignments of the three original operators to the internal nodes.
   std::set<FourInputs> result;
@@ -222,7 +242,7 @@ std::set<FourInputs> AdmittedTrees(const std::vector<JoinEligibility>& rules) {
         for (std::size_t i = 0; i < tree.size(); ++i) {
           const auto [left, right] = tree[i];
           if (!rules[i].Applies(left, right) &&
-              (i == kDirected || !rules[i].Applies(right, left))) {
+              (!CanSwap(joins[i]) || !rules[i].Applies(right, left))) {
             return;
           }
         }
@@ -240,6 +260,7 @@ std::set<FourInputs> AdmittedTrees(const std::vector<JoinEligibility>& rules) {
 
 TEST(JoinConflictsTest, FourInputTreesMatchClosureForSingleAndCompoundProbeDependencies) {
   for (const auto kind : {JoinKind::kLeft, JoinKind::kSemi, JoinKind::kAnti}) {
+    const JoinKinds joins{JoinKind::kInner, kind, JoinKind::kInner};
     for (const auto probe : {JoinMask{0}, kA, kB, kA | kB}) {
       for (const auto last : {kA, kB, kA | kB, kC}) {
         if (kind != JoinKind::kLeft && last == kC) {
@@ -262,7 +283,7 @@ TEST(JoinConflictsTest, FourInputTreesMatchClosureForSingleAndCompoundProbeDepen
         attach(JoinKind::kInner, kA | kB | kC, kD, last);
         const auto rules = DetectJoinConflicts(region);
         ASSERT_EQ(rules.size(), 3U);
-        EXPECT_EQ(AdmittedTrees(rules), FourInputClosure(probe, last));
+        EXPECT_EQ(AdmittedTrees(joins, rules), FourInputClosure(joins, probe, last));
         if (last == kC) {
           // A padded read must bring along exactly the original probe's producers.
           EXPECT_EQ(rules.back().left, kC | (probe == 0 ? kA | kB : probe));
@@ -272,6 +293,47 @@ TEST(JoinConflictsTest, FourInputTreesMatchClosureForSingleAndCompoundProbeDepen
         }
       }
     }
+  }
+}
+
+constexpr JoinKinds kAllFull{JoinKind::kFull, JoinKind::kFull, JoinKind::kFull};
+
+void CompareFourInputFullClosure(const JoinKinds& joins) {
+  SCOPED_TRACE(::testing::Message()
+               << ToString(joins[0]) << " / " << ToString(joins[1]) << " / " << ToString(joins[2]));
+  for (const auto probe : {kA, kB}) {
+    for (const auto last : {kA, kB, kC}) {
+      SCOPED_TRACE(::testing::Message() << "probe=" << probe << " last=" << last);
+      JoinRegion region;
+      Add(region, joins[0], kA, kB, kA, kB);
+      Add(region, joins[1], kA | kB, kC, probe, kC);
+      Add(region, joins[2], kA | kB | kC, kD, last, kD);
+      const auto rules = DetectJoinConflicts(region);
+      ASSERT_EQ(rules.size(), 3U);
+      EXPECT_EQ(AdmittedTrees(joins, rules), FourInputClosure(joins, probe, last));
+      if (joins == kAllFull && last == kC) {
+        // After joining C to the probe, A=B and C=D both reject padding
+        // of that combined input even though their original keys are disjoint.
+        EXPECT_TRUE(rules.back().Applies(probe | kC, kD));
+      }
+    }
+  }
+}
+
+TEST(JoinConflictsTest, FourStrictFullInputsMatchRewriteClosureForChainsAndStars) {
+  CompareFourInputFullClosure(kAllFull);
+}
+
+TEST(JoinConflictsTest, FourInputMixedFullTreesMatchRewriteClosure) {
+  // Every placement of FULL among INNER joins and at most one LEFT.
+  for (auto joins : {JoinKinds{JoinKind::kFull, JoinKind::kInner, JoinKind::kInner},
+                     JoinKinds{JoinKind::kFull, JoinKind::kFull, JoinKind::kInner},
+                     JoinKinds{JoinKind::kFull, JoinKind::kFull, JoinKind::kLeft},
+                     JoinKinds{JoinKind::kFull, JoinKind::kInner, JoinKind::kLeft}}) {
+    std::ranges::sort(joins);
+    do {
+      CompareFourInputFullClosure(joins);
+    } while (std::ranges::next_permutation(joins).found);
   }
 }
 

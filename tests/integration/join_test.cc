@@ -12,7 +12,8 @@
 // their counts against DuckDB's for the records of tests/slt/cases/joins/left.slt and the pending
 // U2 records of exists.slt. The counts depend on the fixtures (tools/fixturegen/star.h): after a
 // change of the fixture digest (tests/harness), `pixi run slt-complete` rewrites those records from
-// DuckDB, and the counts here follow them.
+// DuckDB, and the counts here follow them. The FULL join tests run hand-built and reordered
+// plans on in-memory inputs so that the exact multiplicity of each padded row is known.
 
 #include <algorithm>
 #include <cstddef>
@@ -39,6 +40,10 @@
 #include "antb1/plan/sql_status.h"
 #include "antb1/plan/types.h"
 
+// Exercise the planner's private search and in-memory table fixture through
+// the public executor API before the search is available through SQL.
+#include "../../src/plan/directed_join_search.h"
+#include "../../src/plan/tests/plan_test_util.h"
 #include "integration_util.h"
 
 namespace antb1::integration {
@@ -750,6 +755,84 @@ TEST_F(JoinTest, LeftJoinPadsWithTypedNulls) {
   EXPECT_EQ(std::ranges::count_if(
                 *rows, [](const std::vector<std::string>& row) { return row[2] == "null"; }),
             2);
+}
+
+constexpr plan::ColumnId kA{1};
+constexpr plan::ColumnId kB{2};
+constexpr plan::ColumnId kC{3};
+
+plan::LogicalNodePtr FullInput(plan::ColumnId id,
+                               const std::vector<std::optional<int64_t>>& values) {
+  const auto schema = arrow::schema({arrow::field("k", arrow::int64())});
+  arrow::Int64Builder builder;
+  for (const auto& value : values) {
+    EXPECT_TRUE((value ? builder.Append(*value) : builder.AppendNull()).ok());
+  }
+  const auto keys = builder.Finish().ValueOrDie();
+  auto table = std::make_shared<plan::testing::FakeTable>(schema, keys->length());
+  table->WithBatch(arrow::RecordBatch::Make(schema, keys->length(), {keys}));
+  return Node(
+      plan::ScanNode{.table = std::move(table), .table_name = "t", .fields = {0}, .ids = {id}});
+}
+
+plan::LogicalNodePtr FullJoin(plan::LogicalNodePtr left, plan::LogicalNodePtr right,
+                              plan::ColumnId x, plan::ColumnId y, bool null_equal = false) {
+  const plan::JoinKey key{
+      .left = {.id = x, .name = "k"}, .right = {.id = y, .name = "k"}, .null_equal = null_equal};
+  return plan::ResolveSubtreePositions(Node(plan::JoinNode{.kind = plan::JoinKind::kFull,
+                                                           .left = std::move(left),
+                                                           .right = std::move(right),
+                                                           .keys = {key}}));
+}
+
+void ExpectFullBag(const plan::LogicalNodePtr& root, Rows expected) {
+  auto actual = RunPlan(root, 3);
+  ASSERT_TRUE(actual.ok()) << actual.status();
+  std::ranges::sort(*actual);
+  std::ranges::sort(expected);
+  EXPECT_EQ(*actual, expected);
+}
+
+TEST_F(JoinTest, FullJoinRotationPreservesDuplicatesAndPadding) {
+  const auto a = FullInput(kA, {7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 9, std::nullopt});
+  const auto b = FullInput(kB, {7, 8});
+  const auto c = FullInput(kC, {7, 7, 6, std::nullopt});
+  const auto input = FullJoin(FullJoin(a, b, kA, kB), c, kB, kC);
+  plan::RowEstimates estimates;
+  const auto result = plan::SearchDirectedJoins(input, estimates);
+  ASSERT_EQ(result.search, plan::DPhypStatus::kComplete);
+  EXPECT_LT(result.best_cost, result.input_cost);
+  // (C FULL B) FULL A builds on B first. The projection restores A, B, C.
+  const auto* project = std::get_if<plan::ProjectNode>(result.root.get());
+  ASSERT_NE(project, nullptr);
+  const auto* join = std::get_if<plan::JoinNode>(project->input.get());
+  ASSERT_NE(join, nullptr);
+  EXPECT_EQ(plan::OutputIds(*join->left), (std::vector{kC, kB}));
+  EXPECT_EQ(plan::OutputIds(*result.root), (std::vector{kA, kB, kC}));
+
+  Rows expected{{"9", "null", "null"},
+                {"null", "8", "null"},
+                {"null", "null", "6"},
+                {"null", "null", "null"},
+                {"null", "null", "null"}};
+  expected.insert(expected.end(), 20, {"7", "7", "7"});
+  ExpectFullBag(input, expected);
+  ExpectFullBag(result.root, expected);
+}
+
+TEST_F(JoinTest, FullJoinNullEqualKeyMatchesPaddingWhenMiddleInputIsEmpty) {
+  const auto a = FullInput(kA, {std::nullopt});
+  const auto b = FullInput(kB, {});
+  const auto c = FullInput(kC, {std::nullopt});
+  const auto input = FullJoin(FullJoin(a, b, kA, kB), c, kB, kC, /*null_equal=*/true);
+  const auto rotated = FullJoin(a, FullJoin(b, c, kB, kC, /*null_equal=*/true), kA, kB);
+  // Only the original can match C to the NULL that stands in for B.
+  ExpectFullBag(input, {{"null", "null", "null"}});
+  ExpectFullBag(rotated, {{"null", "null", "null"}, {"null", "null", "null"}});
+  plan::RowEstimates estimates;
+  const auto result = plan::SearchDirectedJoins(input, estimates);
+  EXPECT_FALSE(result.search);
+  EXPECT_EQ(result.root, input);
 }
 
 // A hand-built join whose key sides differ in type is malformed: INTEGER drivers against BIGINT

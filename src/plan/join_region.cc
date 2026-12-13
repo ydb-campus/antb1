@@ -1,5 +1,6 @@
 #include "join_region.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <map>
 #include <memory>
@@ -29,7 +30,7 @@ const JoinNode* RegionOperator(const LogicalNodePtr& node, JoinRegionMode mode) 
     return nullptr;
   }
   const bool directed = join->kind == JoinKind::kLeft || join->kind == JoinKind::kSemi ||
-                        join->kind == JoinKind::kAnti;
+                        join->kind == JoinKind::kAnti || IsStrictFullJoin(*join);
   return join->kind == JoinKind::kInner || (mode == JoinRegionMode::kDirected && directed)
              ? join
              : nullptr;
@@ -164,6 +165,11 @@ LogicalNodePtr RebuildBelow(const LogicalNodePtr& node) {
 }
 
 }  // namespace
+
+bool IsStrictFullJoin(const JoinNode& join) {
+  return join.kind == JoinKind::kFull && !join.keys.empty() && join.residual.empty() &&
+         std::ranges::none_of(join.keys, &JoinKey::null_equal);
+}
 
 const JoinNode& RegionJoin::node() const {
   const auto* join = std::get_if<JoinNode>(original.get());

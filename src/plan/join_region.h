@@ -53,8 +53,11 @@ struct JoinRegion {
 
 enum class JoinRegionMode { kInner, kDirected };
 
+// The FULL proof in ADR 0044 covers only conjunctions of ordinary equality keys.
+[[nodiscard]] bool IsStrictFullJoin(const JoinNode& join);
+
 // Extract one bounded region at root, looking through direct projections.
-// Directed mode additionally includes LEFT, SEMI and ordinary ANTI.
+// Directed mode additionally includes LEFT, SEMI, ordinary ANTI and strict FULL.
 // Cross products, guarded joins and other operators remain opaque inputs. In
 // particular, crossing a filter needs a proof that changing its evaluation is safe.
 // Returns no region for a non-join root, an open or dependent plan, or an oversized
