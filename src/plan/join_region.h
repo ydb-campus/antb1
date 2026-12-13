@@ -72,7 +72,7 @@ enum class JoinRegionMode { kInner, kDirected };
 
 // Extract one bounded region at root, looking through direct projections.
 // Directed mode also includes LEFT, SEMI, ANTI, strict FULL, MARK and the
-// NULL-aware variants of MARK and ANTI.
+// NULL-aware variants of MARK and ANTI, plus SINGLE and ONE-ROW candidates.
 // Cross products, guarded joins and other operators remain opaque inputs. In
 // particular, crossing a filter needs a proof that changing its evaluation is safe.
 // Returns no region for a non-join root, an open or dependent plan, or an oversized

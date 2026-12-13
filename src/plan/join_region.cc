@@ -26,7 +26,15 @@ bool Guarded(const JoinNode& join) {
 
 const JoinNode* RegionOperator(const LogicalNodePtr& node, JoinRegionMode mode) {
   const auto* join = std::get_if<JoinNode>(node.get());
-  if (join == nullptr || Guarded(*join) || (join->keys.empty() && join->residual.empty())) {
+  if (join == nullptr || Guarded(*join)) {
+    return nullptr;
+  }
+  // ONE-ROW is the only predicate-free placement. DescribeInnerInputs
+  // must still prove totality and cardinality for either scalar kind.
+  if (Traits(join->kind).one_row || Traits(join->kind).single_match) {
+    return mode == JoinRegionMode::kDirected ? join : nullptr;
+  }
+  if (join->keys.empty() && join->residual.empty()) {
     return nullptr;
   }
   if (join->kind == JoinKind::kInner) {
@@ -65,9 +73,28 @@ class RegionBuilder {
 
  private:
   // Zero declines an oversized region before allocating a bit for its next input.
-  JoinMask Visit(const LogicalNodePtr& node) {
+  JoinMask Visit(const LogicalNodePtr& node, bool scalar_build = false) {
     if (const auto* project = DirectProject(node)) {
-      return Project(node, *project);
+      return Project(node, *project, scalar_build);
+    }
+    if (scalar_build) {
+      // Unnesting can append a direct copy of the selected scalar value
+      // alongside the correlation keys. Treat only such copies as aliases.
+      if (const auto* compute = std::get_if<ComputeNode>(node.get())) {
+        const JoinMask child = Visit(compute->input, true);
+        if (child == 0) {
+          return 0;
+        }
+        for (std::size_t i = 0; i < compute->exprs.size(); ++i) {
+          const auto* read = std::get_if<ColumnExpr>(&compute->exprs[i]->node);
+          if (read == nullptr) {
+            return 0;
+          }
+          region_.columns.emplace(compute->ids[i], region_.SourceOf(read->id));
+        }
+        region_.projections[child].push_back(node);
+        return child;
+      }
     }
     if (const auto* join = RegionOperator(node, mode_)) {
       return Join(node, *join);
@@ -83,8 +110,8 @@ class RegionBuilder {
     return JoinVertex(input);
   }
 
-  JoinMask Project(const LogicalNodePtr& node, const ProjectNode& project) {
-    const JoinMask child = Visit(project.input);
+  JoinMask Project(const LogicalNodePtr& node, const ProjectNode& project, bool scalar_build) {
+    const JoinMask child = Visit(project.input, scalar_build);
     if (child == 0) {
       return 0;
     }
@@ -106,7 +133,8 @@ class RegionBuilder {
     if (left == 0) {
       return 0;
     }
-    const JoinMask right = Visit(join.right);
+    const auto traits = Traits(join.kind);
+    const JoinMask right = Visit(join.right, traits.single_match || traits.one_row);
     if (right == 0) {
       return 0;
     }

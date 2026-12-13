@@ -40,7 +40,7 @@ struct Output {
 
 // Each operation owns its keys and all of its residuals. In particular two
 // equalities in a SEMI join constrain one witness, even if they read different
-// probes. Its single discovery edge uses the total eligibility sets.
+// probes. All discovery edges of an operation share a single identity.
 struct Operation {
   JoinKind kind;
   JoinMask reads = 0;
@@ -88,13 +88,14 @@ struct Operation {
   }
 
   Rows Estimate(Rows left, Rows right) const {
-    if (Traits(kind).appends_mark) {
+    const auto traits = Traits(kind);
+    if (traits.appends_mark || traits.single_match || traits.one_row) {
       return left;
     }
     if (!left || !right) {
       return std::nullopt;
     }
-    if (Traits(kind).filters_left) {
+    if (traits.filters_left) {
       return Survivors(*left, *right);
     }
     const auto matches = JoinRowsOf(keys, *left, *right, crossing);
@@ -125,9 +126,11 @@ struct Operation {
     constexpr int64_t kUnknown = std::numeric_limits<int64_t>::max();
     const auto build = side == BuildSide::kLeft ? left : right;
     Int128 work = Int128{output.value_or(kUnknown)} + build.value_or(kUnknown);
-    if (keys.empty()) {
+    const auto traits = Traits(kind);
+    if (keys.empty() && !traits.one_row) {
       work += Int128{left.value_or(kUnknown)} * right.value_or(kUnknown);
-    } else if (Traits(kind).filters_left || Traits(kind).appends_mark) {
+    } else if (traits.filters_left || traits.appends_mark || traits.single_match ||
+               traits.one_row) {
       const auto probe = side == BuildSide::kLeft ? right : left;
       work += probe.value_or(kUnknown);
     }
@@ -197,9 +200,12 @@ struct Problem {
         padded |= op.right;
       }
       const auto& endpoints = eligibility[operations.size()];
-      const auto id =
-          op.keys.empty() ? op.residuals.front().predicate : op.keys.front().predicate();
-      graph.emplace_back(endpoints.left, endpoints.right, id);
+      // Directed discovery numbers whole condition bundles. A predicate-free
+      // ONE-ROW has several possible probes but still consumes one operator.
+      const JoinPredicateId id{operations.size()};
+      for (const JoinMask anchor : endpoints.LeftEndpoints()) {
+        graph.emplace_back(anchor, endpoints.right, id);
+      }
       operations.push_back(std::move(operation));
     }
     return true;
