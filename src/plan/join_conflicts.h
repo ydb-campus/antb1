@@ -18,12 +18,12 @@ struct JoinEligibility {
   JoinMask right;
   std::vector<JoinConflict> conflicts;
 
-  // Directional even for INNER. The caller considers the reverse orientation
+  // Directional even for INNER and FULL. The caller considers the reverse orientation
   // where commutation is legal and checks operator ownership and visible columns.
   [[nodiscard]] bool Applies(JoinMask a, JoinMask b) const;
 };
 
-// CD-C for INNER, LEFT, SEMI and ordinary ANTI (ADR 0044). The result is in
+// CD-C for INNER, LEFT, SEMI, ordinary ANTI and strict FULL (ADR 0044). The result is in
 // region.joins order. Each operator keeps its complete bundle of predicates.
 [[nodiscard]] std::vector<JoinEligibility> DetectJoinConflicts(const JoinRegion& region);
 

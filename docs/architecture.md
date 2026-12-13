@@ -52,12 +52,15 @@ Responsibilities:
   NULL-safe equality. A total comparison can connect two sets of inputs, such as a sum over two tables
   compared with a third. The winning tree applies each residual once and restores the original output IDs
   and order.
-  For regions containing LEFT, SEMI or ordinary ANTI, `join_conflicts.h` derives CD-C eligibility sets
+  For regions containing LEFT, SEMI, ordinary ANTI or FULL, `join_conflicts.h` derives CD-C eligibility sets
   and conditional conflicts from the original tree. `directed_join_search.h` checks each oriented split
   before costing it. It keeps all conditions of a join together so a single right row must satisfy both
-  keys of a two-key SEMI. The memo distinguishes applied operators, visible inputs, estimated
+  keys of a two-key SEMI. FULL joins require ordinary equality keys and no residuals. Two such joins
+  can rotate because both predicates reject NULL padding of their shared input. FULL cannot rotate
+  through other kinds. Swapping a FULL join reverses its keys and prices the new right input as the build.
+  The memo distinguishes applied operators, visible inputs, estimated
   rows and whether the probe can stream. Both searches keep the original tree unless they find a strictly
-  cheaper complete plan. These entry points are private to planner tests. SQL planning still uses the
+  cheaper complete plan. Only tests call these private entry points. SQL planning still uses the
   binder's existing search.
   For a close hash-build decision in a fact-led join chain,
   the binder can scan a small filtered dimension's key and predicate columns and compare the selected keys with

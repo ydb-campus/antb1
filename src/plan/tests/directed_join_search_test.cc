@@ -452,6 +452,14 @@ TEST(DirectedJoinSearchTest, PaddedKeyCannotJoinCBeforeLeft) {
   ExpectResolved(input, result.root);
 }
 
+LogicalNodePtr TwoNullKeys(ColumnId id) {
+  auto table =
+      std::make_shared<testing::FakeTable>(arrow::schema({arrow::field("k", arrow::int64())}), 2);
+  table->WithStats(0, 0, {.null_count = 2, .rows = 2});
+  return std::make_shared<const LogicalNode>(
+      ScanNode{.table = table, .table_name = "c", .fields = {0}, .ids = {id}});
+}
+
 TEST(DirectedJoinSearchTest, OnlyStrictLeftCanRotateThroughEmptyMiddleInput) {
   // A LEFT B pads every A. Both NULL keys in C match that padding under
   // IS NOT DISTINCT FROM, doubling A. Building B LEFT C first would lose them.
@@ -459,11 +467,7 @@ TEST(DirectedJoinSearchTest, OnlyStrictLeftCanRotateThroughEmptyMiddleInput) {
                            .left = Scan(kA, 1000),
                            .right = Scan(kB, 0),
                            .keys = {Key(kA, kB)}});
-  auto table =
-      std::make_shared<testing::FakeTable>(arrow::schema({arrow::field("k", arrow::int64())}), 2);
-  table->WithStats(0, 0, {.null_count = 2, .rows = 2});
-  const auto c = std::make_shared<const LogicalNode>(
-      ScanNode{.table = table, .table_name = "c", .fields = {0}, .ids = {kC}});
+  const auto c = TwoNullKeys(kC);
   const auto plan = [&](bool null_equal) {
     return ResolveSubtreePositions(Join(
         {.kind = JoinKind::kLeft, .left = outer, .right = c, .keys = {Key(kB, kC, null_equal)}}));
@@ -488,6 +492,111 @@ TEST(DirectedJoinSearchTest, OnlyStrictLeftCanRotateThroughEmptyMiddleInput) {
   EXPECT_EQ(blocked.root, null_safe);
   EXPECT_EQ(blocked.best_cost, blocked.input_cost);
   ExpectResolved(null_safe, blocked.root);
+}
+
+TEST(DirectedJoinSearchTest, FullSwapReversesEveryKeyAndPricesTheNewRightBuild) {
+  const auto input = ResolveSubtreePositions(Join({.kind = JoinKind::kFull,
+                                                   .left = Scan(kA, 2, kRider),
+                                                   .right = Scan(kB, 10, kZone),
+                                                   .keys = {Key(kA, kZone), Key(kRider, kB)},
+                                                   .span = kCondition}));
+  RowEstimates estimates;
+  for (const int64_t ratio : {100, 1000}) {
+    SCOPED_TRACE(ratio);
+    const auto result = SearchDirectedJoins(input, estimates, ratio);
+    ASSERT_NO_FATAL_FAILURE(ExpectWinner(input, result));
+    EXPECT_EQ(result.complete_orders, 2U);
+    // Both orientations estimate two matches plus both potentially unmatched
+    // inputs. The original must pay for its ten-row right build at either ratio.
+    EXPECT_EQ(result.input_cost, 14 + 10);
+    EXPECT_EQ(result.best_cost, 14 + 2);
+    const auto& full = Top(result.root);
+    ASSERT_EQ(full.kind, JoinKind::kFull);
+    EXPECT_EQ(full.build, BuildSide::kRight);
+    EXPECT_EQ(full.span, kCondition);
+    EXPECT_EQ(full.estimate, 14);
+    EXPECT_EQ(full.left_input_estimate, 10);
+    EXPECT_EQ(OutputIds(*full.right), (std::vector{kA, kRider}));
+    ASSERT_EQ(full.keys.size(), 2U);
+    EXPECT_EQ(full.keys[0].left.id, kZone);
+    EXPECT_EQ(full.keys[0].right.id, kA);
+    EXPECT_EQ(full.keys[1].left.id, kB);
+    EXPECT_EQ(full.keys[1].right.id, kRider);
+    const auto again = SearchDirectedJoins(result.root, estimates, ratio);
+    EXPECT_EQ(again.input_cost, result.best_cost);
+    EXPECT_EQ(again.root, result.root);
+  }
+}
+
+TEST(DirectedJoinSearchTest, StrictFullRotatesThroughEmptyMiddleInput) {
+  const auto ab = Join({.kind = JoinKind::kFull,
+                        .left = Scan(kA, 1000),
+                        .right = Scan(kB, 0, kZone),
+                        .keys = {Key(kA, kB)}});
+  const auto input = ResolveSubtreePositions(Join({.kind = JoinKind::kFull,
+                                                   .left = ab,
+                                                   .right = Scan(kC, 4),
+                                                   .keys = {Key(kZone, kC)},
+                                                   .span = kCondition}));
+  RowEstimates estimates;
+  const auto result = SearchDirectedJoins(input, estimates);
+  ASSERT_NO_FATAL_FAILURE(ExpectWinner(input, result));
+  const auto& root = Top(result.root);
+  ASSERT_EQ(root.kind, JoinKind::kFull);
+  EXPECT_EQ(OutputIds(*root.left), std::vector{kA});
+  EXPECT_EQ(root.build, BuildSide::kRight);
+  EXPECT_EQ(root.estimate, 1004);
+  const auto& cb = Top(root.right);
+  ASSERT_EQ(cb.kind, JoinKind::kFull);
+  EXPECT_EQ(cb.span, kCondition);
+  EXPECT_EQ(cb.build, BuildSide::kRight);
+  EXPECT_EQ(cb.estimate, 4);
+  ASSERT_EQ(cb.keys.size(), 1U);
+  EXPECT_EQ(cb.keys.front().left.id, kC);
+  EXPECT_EQ(cb.keys.front().right.id, kZone);
+}
+
+TEST(DirectedJoinSearchTest, FullPaddingInvalidatesBothNonNullProofsAboveTheJoin) {
+  const auto ab = Join(
+      {.kind = JoinKind::kFull, .left = Scan(kA, 2), .right = Scan(kB, 10), .keys = {Key(kA, kB)}});
+  const auto c = TwoNullKeys(kC);
+  for (const auto key : {kA, kB}) {
+    const auto input =
+        ResolveSubtreePositions(Join({.left = ab, .right = c, .keys = {Key(key, kC, true)}}));
+    RowEstimates estimates;
+    const auto result = SearchDirectedJoins(input, estimates);
+    ASSERT_NO_FATAL_FAILURE(ExpectWinner(input, result));
+    // Either side may be padded after FULL. Both NULLs in C can match
+    // that padding even though the original scan has no NULL keys.
+    const auto& inner = Top(result.root);
+    ASSERT_EQ(inner.kind, JoinKind::kInner);
+    EXPECT_EQ(Top(Side(inner, key)).kind, JoinKind::kFull);
+    EXPECT_EQ(inner.estimate, 14 * 2);
+    EXPECT_EQ(result.best_cost, (14 + 2) + (28 + 2));
+  }
+}
+
+TEST(DirectedJoinSearchTest, FullRejectsMixedNullModesAndResidualsEvenBelowAnotherJoin) {
+  const auto a = Scan(kA, 2, kRider);
+  const auto b = Scan(kB, 10, kZone);
+  const auto c = Scan(kC, 5);
+  const auto pair = [&](bool null_equal, std::vector<ExprPtr> residual) {
+    return Join({.kind = JoinKind::kFull,
+                 .left = a,
+                 .right = b,
+                 .keys = {Key(kA, kB), Key(kRider, kZone, null_equal)},
+                 .residual = std::move(residual)});
+  };
+  RowEstimates estimates;
+  for (const auto& ab :
+       {pair(true, {}), pair(false, {IsNull(Ref(kA))}),
+        Join({.kind = JoinKind::kFull, .left = a, .right = b, .residual = {IsNull(Ref(kB))}})}) {
+    const auto input = ResolveSubtreePositions(
+        Join({.kind = JoinKind::kFull, .left = ab, .right = c, .keys = {Key(kB, kC)}}));
+    const auto result = SearchDirectedJoins(input, estimates);
+    EXPECT_FALSE(result.search);
+    EXPECT_EQ(result.root, input);
+  }
 }
 
 TEST(DirectedJoinSearchTest, UnsafeOnCannotMoveAcrossAnEmptyBuild) {

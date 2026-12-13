@@ -142,7 +142,7 @@ struct Problem {
         }
         const auto sources = JoinVertex(edge->a) | JoinVertex(edge->b);
         operation.reads |= sources;
-        // Earlier LEFT padding can invalidate a scan's non-NULL proof.
+        // Earlier outer joins can invalidate a scan's non-NULL proof.
         if (!key.null_equal || (padded & sources) == 0) {
           inputs.SetDomains(*edge);
         }
@@ -162,6 +162,9 @@ struct Problem {
       // Separate single-side terms cannot connect a Cartesian product.
       if (join.kind == JoinKind::kInner && !connected) {
         return false;
+      }
+      if (Traits(join.kind).pads_left) {
+        padded |= op.left;
       }
       if (Traits(join.kind).pads_right) {
         padded |= op.right;
@@ -273,7 +276,10 @@ struct Search {
             continue;
           }
           const bool reversed = !rule.Applies(a, b);
-          if (reversed && (op.kind != JoinKind::kInner || !rule.Applies(b, a))) {
+          // A logical FULL swap reorients the keys. Executable still
+          // requires a right build, now on the opposite input.
+          const bool commutes = op.kind == JoinKind::kInner || op.kind == JoinKind::kFull;
+          if (reversed && (!commutes || !rule.Applies(b, a))) {
             continue;
           }
           const JoinMask used = x.used | y.used | JoinVertex(i);
@@ -370,7 +376,7 @@ struct Winner {
                   .build = plan.build,
                   .estimate = plan.rows,
                   .span = original.span};
-    if (op.kind == JoinKind::kLeft) {
+    if (Traits(op.kind).pads_right) {
       join.left_input_estimate = plan.left->rows;
       join.right_input_estimate = plan.right->rows;
     }
