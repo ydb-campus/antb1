@@ -63,8 +63,9 @@ inline void CheckJoinInputs(JoinMask left, JoinMask right) {
   ANTB1_CHECK((left & right) == 0);
 }
 
-// An index in the region's predicate list, independent of the position or orientation of a
-// discovery edge. Two predicates may need the same endpoints. In a connected block DPccp
+// An index independent of the position or orientation of a discovery edge. Region extraction
+// numbers individual predicates. Directed discovery numbers whole operators, so alternative
+// placements of a predicate-free ONE-ROW share one identity. In a connected block DPccp
 // uses the block's JoinEdge indices directly. Only for disconnected blocks does OrderJoins
 // translate each component's local indices back to the block's indices.
 struct JoinPredicateId {

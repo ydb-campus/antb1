@@ -52,17 +52,29 @@ Responsibilities:
   NULL-safe equality. A total comparison can connect two sets of inputs, such as a sum over two tables
   compared with a third. The winning tree applies each residual once and restores the original output IDs
   and order.
-  For regions containing outer joins or existence and membership tests, `join_conflicts.h` derives CD-C eligibility sets
-  and conditional conflicts from the original tree. `directed_join_search.h` checks each oriented split
-  before costing it. It keeps all conditions of a join together so a single right row must satisfy both
-  keys of a two-key SEMI. FULL joins require ordinary equality keys and no residuals. Two such joins
-  can rotate because both predicates reject NULL padding of their shared input. FULL cannot rotate
-  through other kinds. Swapping a FULL join reverses its keys and prices the new right input as the build.
+  For regions containing outer joins, existence and membership tests or scalar subqueries, `join_conflicts.h`
+  derives CD-C eligibility sets and conditional conflicts from the original tree. `directed_join_search.h`
+  checks each oriented split before costing it. It keeps all conditions of a join together so a single
+  right row must satisfy both keys of a two-key SEMI. FULL joins require ordinary equality keys and no
+  residuals. Two such joins can rotate because both predicates reject NULL padding of their shared
+  input. FULL cannot rotate through other kinds. Swapping a FULL join reverses its keys and prices
+  the new right input as the build.
   MARK, NULL-aware MARK and NULL-aware ANTI can move past an independent INNER join on the probe side.
   Their complete matching input stays on the right. A mark belongs to the join that produces it.
   A consumer must see that mark, including through a direct alias. Each mark preserves the probe
   count. For `NOT IN`, the cost model accounts for an empty matching input and NULL keys before
-  estimating key coverage. The memo distinguishes applied operators, visible inputs and marks, estimated
+  estimating key coverage.
+  SINGLE and ONE-ROW also preserve the probe count and can move only past independent INNER joins.
+  SINGLE needs equalities covering every ordinary grouping key on the right, following direct aliases.
+  Grouping guarantees at most one match even for NULL-safe keys. Distinct-count estimates alone cannot
+  rule out a second match. ONE-ROW needs a global aggregate or an exact metadata count. Its alternative
+  probe inputs give the same operator several discovery edges. A plan attaches it exactly once.
+  Both proofs restrict calls to `COUNT(*)`, `COUNT(column)`, `MIN` and `MAX`. Each global call returns
+  a value even on empty input (zero or NULL) and can process a second row without a cardinality error.
+  Folding a scan's `COUNT(*)` to an exact metadata count preserves this guarantee. Filters and computations
+  below the aggregate must be safe to evaluate or skip. A `SINGLE_VALUE` check can fail on the second
+  row, so it stays in place even when an empty join could skip it.
+  The memo distinguishes applied operators, visible inputs and marks, estimated
   rows and whether the probe can stream. Both searches keep the original tree unless they find a strictly
   cheaper complete plan. Only tests call these private entry points. SQL planning still uses the
   binder's existing search.

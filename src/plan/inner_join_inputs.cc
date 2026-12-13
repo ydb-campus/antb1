@@ -1,9 +1,12 @@
 #include "inner_join_inputs.h"
 
+#include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <memory>
 #include <optional>
 #include <set>
+#include <string>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -11,6 +14,7 @@
 #include <arrow/type.h>
 
 #include "antb1/common/check.h"
+#include "antb1/common/narrow.h"
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/optimizer.h"
 #include "antb1/plan/types.h"
@@ -128,6 +132,77 @@ struct InputBuilder {
     }
     return true;
   }
+
+  // Moving past an empty build can skip or expose the entire scalar input.
+  // Admit only total calls, even for an aggregate known to return one row
+  // on success (in particular, SINGLE_VALUE can throw on the second row).
+  bool AggregateColumns(const std::vector<AggregateCall>& calls) {
+    const auto total = [](const AggregateCall& call) {
+      return call.kind == AggKind::kCountStar || call.kind == AggKind::kCount ||
+             call.kind == AggKind::kMin || call.kind == AggKind::kMax;
+    };
+    if (!std::ranges::all_of(calls, total)) {
+      return false;
+    }
+    for (const auto& call : calls) {
+      out.columns[call.id].column = {
+          .id = call.id, .name = std::string{ToString(call.kind)}, .type = call.type};
+    }
+    return true;
+  }
+
+  bool Scalar(const LogicalNode& root, const JoinNode& join, const JoinRegion& region) {
+    // Keep reads below the aggregate private. Its input IDs are not visible
+    // to the region, even for a key passed straight through the grouping.
+    InputBuilder child{.estimates = estimates};
+    if (Traits(join.kind).one_row) {
+      if (const auto* count = std::get_if<RowCountNode>(&root)) {
+        if (!count->table || !count->table->exact_row_count()) {
+          return false;
+        }
+        out.columns[count->id].column = {.id = count->id, .name = "COUNT"};
+      } else {
+        const auto* global = std::get_if<AggregateNode>(&root);
+        if (global == nullptr || !AggregateColumns(global->aggregates) ||
+            !child.Input(*global->input)) {
+          return false;
+        }
+      }
+    } else {
+      const auto* group = std::get_if<GroupAggregateNode>(&root);
+      if (group == nullptr || group->keys.empty() || !AggregateColumns(group->aggregates)) {
+        return false;
+      }
+      // Ordinary GROUP BY has at most one row per tuple, including NULLs.
+      // Check each output key through direct aliases. Repeated equalities
+      // on one key cannot cover another, regardless of estimated NDV.
+      for (std::size_t i = 0; i < group->keys.size(); ++i) {
+        if (std::ranges::none_of(join.keys, [&](const JoinKey& key) {
+              return region.SourceOf(key.right.id).source == group->key_ids[i];
+            })) {
+          return false;
+        }
+        child.keys.insert(group->keys[i].id);
+      }
+      if (!child.Input(*group->input)) {
+        return false;
+      }
+      for (std::size_t i = 0; i < group->keys.size(); ++i) {
+        const auto& key = group->keys[i];
+        const auto source = child.out.columns.find(key.id);
+        if (source == child.out.columns.end() || source->second.column.type != key.type) {
+          return false;
+        }
+        auto& column = out.columns[group->key_ids[i]];
+        column.column = key;
+        column.column.id = group->key_ids[i];
+        column.domain = source->second.domain;
+        column.non_null = source->second.non_null;
+      }
+    }
+    out.relations.push_back({.rows = estimates.Rows(root)});
+    return true;
+  }
 };
 
 }  // namespace
@@ -183,8 +258,15 @@ LogicalNodePtr InnerInputs::Restore(const JoinRegion& region, const LogicalNodeP
 
 std::optional<InnerInputs> DescribeInnerInputs(const JoinRegion& region, RowEstimates& estimates) {
   InputBuilder builder{.estimates = estimates, .reads = region.output};
+  std::vector<const JoinNode*> scalars(region.inputs.size());
   for (const auto& op : region.joins) {
     const auto& join = op.node();
+    if (Traits(join.kind).one_row || Traits(join.kind).single_match) {
+      if (!std::has_single_bit(op.right)) {
+        return std::nullopt;
+      }
+      scalars[Narrow<std::size_t>(std::bit_width(op.right) - 1)] = &join;
+    }
     if (Traits(join.kind).appends_mark) {
       builder.out.columns[join.mark].column = {
           .id = join.mark, .name = "mark", .type = LogicalType::kBoolean};
@@ -197,8 +279,11 @@ std::optional<InnerInputs> DescribeInnerInputs(const JoinRegion& region, RowEsti
       CollectColumnIds(*expr, builder.reads);
     }
   }
-  for (const auto& input : region.inputs) {
-    if (!builder.Input(*input)) {
+  for (std::size_t i = 0; i < region.inputs.size(); ++i) {
+    const auto& input = *region.inputs[i];
+    const bool admitted =
+        scalars[i] != nullptr ? builder.Scalar(input, *scalars[i], region) : builder.Input(input);
+    if (!admitted) {
       return std::nullopt;
     }
   }

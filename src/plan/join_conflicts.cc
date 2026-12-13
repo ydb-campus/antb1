@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <ranges>
 #include <vector>
 
 #include "antb1/plan/join_kind.h"
@@ -50,11 +51,41 @@ bool Associative(const RegionJoin& first, const RegionJoin& second, JoinMask sha
   return false;
 }
 
-// MARK and NULL-aware lookups only exchange with an independent INNER
+// MARK, NULL-aware and scalar lookups only exchange with an independent INNER
 // join on the probe side. The same directional rules as SEMI apply there.
 bool OnlyExchangesWithInner(JoinKind kind) {
   const auto traits = Traits(kind);
-  return traits.appends_mark || traits.null_aware;
+  return traits.appends_mark || traits.null_aware || traits.single_match || traits.one_row;
+}
+
+// A total, independent ONE-ROW can move above an INNER parent and then
+// down either branch, including the opposite branch after commutation.
+// Stop at the first consumer of its value or a different join kind.
+std::vector<JoinMask> OneRowAnchors(const RegionJoin& q, const JoinRegion& region) {
+  std::vector<JoinMask> anchors{q.left};
+  JoinMask scope = q.left | q.right;
+  for (const auto& parent : region.joins) {
+    if (parent.left != scope && parent.right != scope) {
+      continue;
+    }
+    if (parent.node().kind != JoinKind::kInner || (Reads(parent) & q.right) != 0) {
+      break;
+    }
+    anchors.push_back(parent.left == scope ? parent.right : parent.left);
+    scope = parent.left | parent.right;
+  }
+  // Split independent INNER trees into minimal anchors. A non-INNER
+  // subtree stays intact, even if it contains another INNER join.
+  for (const auto& child : region.joins | std::views::reverse) {
+    if (child.node().kind == JoinKind::kInner) {
+      const auto it = std::ranges::find(anchors, child.left | child.right);
+      if (it != anchors.end()) {
+        *it = child.left;
+        anchors.push_back(child.right);
+      }
+    }
+  }
+  return anchors;
 }
 
 bool BlocksBothRotations(const JoinNode& first, const JoinNode& second) {
@@ -105,6 +136,15 @@ JoinEligibility Eligibility(const RegionJoin& q, const JoinRegion& region) {
     }
   }
 
+  const auto traits = Traits(q.node().kind);
+  out.fixed_right = traits.one_row || traits.single_match;
+  if (traits.one_row) {
+    out.left = q.left;
+    out.right = q.right;
+    out.anchors = OneRowAnchors(q, region);
+    // A requirement met by the original probe may fail on another anchor.
+    return out;
+  }
   JoinMask eligible = Reads(q);
   JoinMask before = 0;
   do {
@@ -116,7 +156,7 @@ JoinEligibility Eligibility(const RegionJoin& q, const JoinRegion& region) {
     }
   } while (eligible != before);
   out.left = Need(q.left, eligible);
-  out.right = Need(q.right, eligible);
+  out.right = out.fixed_right ? q.right : Need(q.right, eligible);
   // Obligations guaranteed by the endpoints no longer need a per-split test.
   std::erase_if(out.conflicts, [&](const JoinConflict& rule) {
     return Contains(out.left | out.right, rule.required);
@@ -127,7 +167,10 @@ JoinEligibility Eligibility(const RegionJoin& q, const JoinRegion& region) {
 }  // namespace
 
 bool JoinEligibility::Applies(JoinMask a, JoinMask b) const {
-  if ((a & b) != 0 || !Contains(a, left) || !Contains(b, right)) {
+  if ((a & b) != 0 || (fixed_right ? b != right : !Contains(b, right))) {
+    return false;
+  }
+  if (std::ranges::none_of(LeftEndpoints(), [a](JoinMask mask) { return Contains(a, mask); })) {
     return false;
   }
   const JoinMask joined = a | b;

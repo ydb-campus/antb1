@@ -791,6 +791,187 @@ TEST(DirectedJoinSearchTest, OrdinaryMarkMovesItsWholeConditionAheadOfFanout) {
   }
 }
 
+TEST(DirectedJoinSearchTest, SearchesScalarSubqueriesAfterUnnesting) {
+  auto catalog = testing::MakeCatalog();
+  const auto table = [](int64_t rows) { return std::get<ScanNode>(*Scan(kA, rows)).table; };
+  ASSERT_TRUE(catalog.Register("people", table(100)).ok());
+  ASSERT_TRUE(catalog.Register("trips", table(400)).ok());
+  ASSERT_TRUE(catalog.Register("visits", table(50)).ok());
+  for (const auto kind : {JoinKind::kSingle, JoinKind::kOneRow}) {
+    SCOPED_TRACE(ToString(kind));
+    const auto bound = testing::BindSql(
+        kind == JoinKind::kSingle
+            ? "SELECT a.k, (SELECT d.n FROM (SELECT k, count(*) AS n FROM visits GROUP BY k) d "
+              "WHERE d.k = a.k) FROM people a JOIN trips b ON a.k = b.k"
+            : "SELECT a.k, (SELECT count(*) FROM visits) FROM people a JOIN trips b ON a.k = b.k",
+        catalog);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto input = Optimized(*bound);
+    ASSERT_EQ(Top(input.root).kind, kind) << Explain(input);
+    RowEstimates estimates;
+    const auto result = SearchDirectedJoins(input.root, estimates);
+    ASSERT_NE(result.root, input.root) << Explain(input);
+    const LogicalPlan winner{.root = result.root, .output = input.output};
+    EXPECT_EQ(PositionMismatch(winner), std::nullopt);
+    EXPECT_EQ(OutputIds(*winner.root), OutputIds(*input.root));
+    EXPECT_EQ(Top(winner.root).kind, JoinKind::kInner);
+    EXPECT_EQ(SearchDirectedJoins(winner.root, estimates).root, winner.root);
+  }
+}
+
+TEST(DirectedJoinSearchTest, SingleRequiresEveryGroupingKeyThroughAliases) {
+  constexpr ColumnId kFirst{11};
+  constexpr ColumnId kSecond{12};
+  constexpr ColumnId kRepeat{13};
+  const auto group = std::make_shared<const LogicalNode>(
+      GroupAggregateNode{.input = Scan(kD, 400, kPickup),
+                         .keys = {{.id = kD, .name = "k"}, {.id = kPickup, .name = "v"}},
+                         .key_ids = {kC, kZone}});
+  const BoundColumn first{.id = kC, .name = "k"};
+  const auto aliases = std::make_shared<const LogicalNode>(
+      ProjectNode{.input = group,
+                  .columns = {first, {.id = kZone, .name = "v"}, first},
+                  .ids = {kFirst, kSecond, kRepeat}});
+  const auto input = [&](ColumnId other) {
+    const auto single = Join({.kind = JoinKind::kSingle,
+                              .left = Scan(kA, 100, kRider),
+                              .right = aliases,
+                              .keys = {Key(kA, kFirst), Key(kRider, other, true)},
+                              .residual = {IsNull(Ref(kRepeat))},
+                              .span = kCondition});
+    return ResolveSubtreePositions(
+        Join({.left = single, .right = Scan(kB, 1), .keys = {Key(kA, kB)}}));
+  };
+  RowEstimates estimates;
+  const auto incomplete = input(kRepeat);
+  const auto rejected = SearchDirectedJoins(incomplete, estimates);
+  EXPECT_FALSE(rejected.search);
+  EXPECT_EQ(rejected.root, incomplete);
+  const auto complete = input(kSecond);
+  const auto result = SearchDirectedJoins(complete, estimates);
+  ASSERT_NO_FATAL_FAILURE(ExpectWinner(complete, result));
+  EXPECT_EQ(result.input_cost, 400 + (2 * 100) + 2);
+  EXPECT_EQ(result.best_cost, 400 + (2 * 1) + 2);
+  const auto& single = Top(result.root);
+  ASSERT_EQ(single.kind, JoinKind::kSingle);
+  EXPECT_EQ(single.span, kCondition);
+  EXPECT_EQ(single.estimate, 1);
+  EXPECT_EQ(single.build, BuildSide::kRight);
+  EXPECT_EQ(single.left_input_estimate, 1);
+  EXPECT_EQ(estimates.Rows(*single.right), 400);
+  ASSERT_EQ(single.keys.size(), 2U);
+  EXPECT_EQ(single.keys[0].right.id, kC);
+  EXPECT_EQ(single.keys[1].right.id, kZone);
+  EXPECT_TRUE(single.keys[1].null_equal);
+  ASSERT_EQ(single.residual.size(), 1U);
+  EXPECT_TRUE(SameExpr(*single.residual.front(), *IsNull(Ref(kC))));
+}
+
+TEST(DirectedJoinSearchTest, OneRowUsesOneOfSeveralAnchorsExactlyOnce) {
+  const auto count = std::make_shared<const LogicalNode>(
+      AggregateNode{.input = Scan(kD, 0), .aggregates = {{.kind = AggKind::kCountStar, .id = kC}}});
+  const auto scalar = [&](const LogicalNodePtr& probe) {
+    return Join({.kind = JoinKind::kOneRow, .left = probe, .right = count, .span = kCondition});
+  };
+  const auto a = Scan(kA, 400);
+  const auto b = Scan(kB, 100);
+  const auto inner = [&](const LogicalNodePtr& left) {
+    return Join({.left = left, .right = b, .keys = {Key(kA, kB)}});
+  };
+  for (const auto& tree : {scalar(inner(a)), inner(scalar(a))}) {
+    const auto input = ResolveSubtreePositions(tree);
+    RowEstimates estimates;
+    const auto result = SearchDirectedJoins(input, estimates);
+    ASSERT_NO_FATAL_FAILURE(ExpectWinner(input, result));
+    // Both INNER orientations for each early placement and just one late
+    // placement over AB, even though both discovery edges cross AB and C.
+    EXPECT_EQ(result.complete_orders, 5U);
+    EXPECT_EQ(result.input_cost, 500 + 1 + (2 * 400));
+    EXPECT_EQ(result.best_cost, 500 + 1 + (2 * 100));
+    const auto& root = Top(result.root);
+    ASSERT_EQ(root.kind, JoinKind::kInner);
+    const auto& lookup = Top(Side(root, kB));
+    ASSERT_EQ(lookup.kind, JoinKind::kOneRow);
+    EXPECT_EQ(lookup.span, kCondition);
+    EXPECT_EQ(lookup.build, BuildSide::kRight);
+    EXPECT_EQ(lookup.estimate, 100);
+    EXPECT_TRUE(lookup.keys.empty());
+    EXPECT_TRUE(lookup.residual.empty());
+    EXPECT_EQ(OutputIds(*lookup.right), std::vector{kC});
+  }
+}
+
+TEST(DirectedJoinSearchTest, OneRowCanWaitForASelectiveInnerUnlessItReadsTheValue) {
+  const BoundColumn arg{.id = kD, .name = "k"};
+  const auto totals = std::make_shared<const LogicalNode>(
+      AggregateNode{.input = Scan(kD, 50),
+                    .aggregates = {{.kind = AggKind::kMin, .arg = arg, .id = kC},
+                                   {.kind = AggKind::kMax, .arg = arg, .id = kZone},
+                                   {.kind = AggKind::kCount, .arg = arg, .id = kPickup}}});
+  const auto lookup = Join({.kind = JoinKind::kOneRow, .left = Scan(kA, 100), .right = totals});
+  JoinNode inner{.left = lookup, .right = TwoNullKeys(kB), .keys = {Key(kA, kB)}};
+  RowEstimates estimates;
+  const auto input = ResolveSubtreePositions(Join(inner));
+  const auto result = SearchDirectedJoins(input, estimates);
+  ASSERT_NO_FATAL_FAILURE(ExpectWinner(input, result));
+  // An ordinary equality against two NULLs eliminates both probes.
+  EXPECT_EQ(Top(result.root).kind, JoinKind::kOneRow);
+  EXPECT_EQ(Top(result.root).estimate, 0);
+  EXPECT_EQ(result.best_cost, 2 + 1);
+  inner.residual = {IsNull(Ref(kC))};
+  const auto dependent = ResolveSubtreePositions(Join(inner));
+  const auto fixed = SearchDirectedJoins(dependent, estimates);
+  EXPECT_EQ(fixed.search, DPhypStatus::kComplete);
+  EXPECT_EQ(fixed.complete_orders, 2U);
+  EXPECT_EQ(fixed.root, dependent);
+}
+
+TEST(DirectedJoinSearchTest, ScalarBuildNeedsBothCardinalityAndTotalEvaluation) {
+  const auto d = Scan(kD, 2);
+  const auto checked = std::make_shared<const LogicalNode>(AggregateNode{
+      .input = d,
+      .aggregates = {{.kind = AggKind::kSingleValue, .arg = BoundColumn{.id = kD}, .id = kC}}});
+  const auto pair = Join({.left = d, .right = Scan(kC, 1), .keys = {Key(kD, kC)}});
+  const auto grouped = std::make_shared<const LogicalNode>(
+      GroupAggregateNode{.input = d, .keys = {{.id = kD}}, .key_ids = {kC}});
+  const auto probe = Join({.left = Scan(kA, 100), .right = Scan(kB, 400), .keys = {Key(kA, kB)}});
+  const auto folded = std::make_shared<const LogicalNode>(
+      RowCountNode{.table = std::make_shared<testing::FakeTable>(
+                       std::get<ScanNode>(*d).table->schema(), std::nullopt),
+                   .id = kC});
+  const auto unsafe = std::make_shared<const LogicalNode>(
+      AggregateNode{.input = checked, .aggregates = {{.kind = AggKind::kCountStar, .id = kZone}}});
+  for (const auto& build : {d, checked, pair, grouped, folded, unsafe}) {
+    const auto input =
+        ResolveSubtreePositions(Join({.kind = JoinKind::kOneRow, .left = probe, .right = build}));
+    RowEstimates estimates;
+    const auto result = SearchDirectedJoins(input, estimates);
+    EXPECT_FALSE(result.search);
+    EXPECT_EQ(result.root, input);
+  }
+}
+
+TEST(DirectedJoinSearchTest, SingleRejectsRepeatedGroupingSetsAndComputedKeys) {
+  const auto d = Scan(kD, 50);
+  const auto sets = std::make_shared<const LogicalNode>(
+      GroupingSetsNode{.input = d, .keys = {{.id = kD}}, .key_ids = {kC}, .sets = {{0}, {0}}});
+  const auto group = std::make_shared<const LogicalNode>(
+      GroupAggregateNode{.input = d, .keys = {{.id = kD}}, .key_ids = {kZone}});
+  const auto constant =
+      std::make_shared<const Expr>(Expr{.node = ConstantExpr{.value = {.value = Int128{1}}}});
+  const auto computed = std::make_shared<const LogicalNode>(
+      ComputeNode{.input = group, .exprs = {constant}, .ids = {kC}});
+  const auto probe = Join({.left = Scan(kA, 100), .right = Scan(kB, 400), .keys = {Key(kA, kB)}});
+  for (const auto& build : {sets, computed}) {
+    const auto input = ResolveSubtreePositions(
+        Join({.kind = JoinKind::kSingle, .left = probe, .right = build, .keys = {Key(kA, kC)}}));
+    RowEstimates estimates;
+    const auto result = SearchDirectedJoins(input, estimates);
+    EXPECT_FALSE(result.search);
+    EXPECT_EQ(result.root, input);
+  }
+}
+
 TEST(DirectedJoinSearchTest, UnsafeOnCannotMoveAcrossAnEmptyBuild) {
   // C is empty, so the input never evaluates the sum, which overflows at A.k = 1.
   constexpr Int128 kMax = std::numeric_limits<int64_t>::max();

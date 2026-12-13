@@ -22,7 +22,8 @@ struct DirectedJoinResult {
 };
 
 // Search one closed, order-insensitive region containing LEFT, SEMI, ANTI, strict FULL,
-// MARK or a NULL-aware lookup (ADR 0044, J5-J7). Each operator keeps its conditions together.
+// MARK, a NULL-aware lookup or a proven scalar join (ADR 0044, J5-J8).
+// Each operator keeps its conditions together.
 // Pure inner regions have a separate search with equality inference (J4).
 [[nodiscard]] DirectedJoinResult SearchDirectedJoins(const LogicalNodePtr& root,
                                                      RowEstimates& estimates,

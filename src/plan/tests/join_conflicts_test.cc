@@ -27,7 +27,7 @@ constexpr JoinMask kD = JoinVertex(3);
 constexpr JoinMask kE = JoinVertex(4);
 
 // Supply just the contract consumed by conflict detection. A missing key
-// endpoint denotes an operator with a one-sided or constant ON expression.
+// endpoint denotes a one-sided or constant ON expression, except for ONE-ROW.
 void Add(JoinRegion& region, JoinKind kind, JoinMask left, JoinMask right, JoinMask key_left,
          JoinMask key_right, bool null_equal = false, JoinMask residual = 0) {
   JoinNode node{.kind = kind};
@@ -37,7 +37,7 @@ void Add(JoinRegion& region, JoinKind kind, JoinMask left, JoinMask right, JoinM
     node.keys.push_back({.null_equal = null_equal});
     op.keys.emplace_back(key_left, key_right, JoinPredicateId{id});
   }
-  if (op.keys.empty() || residual != 0) {
+  if ((op.keys.empty() && kind != JoinKind::kOneRow) || residual != 0) {
     op.residuals.push_back({.predicate = JoinPredicateId{id + 1}, .inputs = residual});
   }
   op.original = std::make_shared<const LogicalNode>(std::move(node));
@@ -66,15 +66,16 @@ struct Operation {
   }
 };
 
-// Kind pairs for (X p Y) q Z -> (X q Z) p Y. For MARK and NULL-aware
-// joins this exchange with INNER and its mirrors are the only moves.
+// Kind pairs for (X p Y) q Z -> (X q Z) p Y. For MARK, NULL-aware and
+// proven scalar joins this exchange with INNER and its mirrors are the only moves.
 bool CanExchange(JoinKind p, JoinKind q) {
   if (p == JoinKind::kFull || q == JoinKind::kFull) {
     return p == q;  // Also check strictness where keys can be NULL-equal.
   }
   const auto lookup = [](JoinKind kind) {
     return kind == JoinKind::kMark || kind == JoinKind::kNullAwareMark ||
-           kind == JoinKind::kNullAwareAnti;
+           kind == JoinKind::kNullAwareAnti || kind == JoinKind::kSingle ||
+           kind == JoinKind::kOneRow;
   };
   if (lookup(p) || lookup(q)) {
     return p == JoinKind::kInner || q == JoinKind::kInner;
@@ -139,12 +140,12 @@ std::set<Tree> Closure(const std::array<Operation, 2>& ops, bool on_left) {
 void CompareWithClosure(const Operation& lower, const Operation& upper, bool left) {
   const std::array ops{lower, upper};
   JoinRegion region;
-  Add(region, lower.kind, kA, kB, kA, kB, lower.null_equal);
+  Add(region, lower.kind, kA, kB, lower.reads & kA, lower.reads & kB, lower.null_equal);
   const JoinMask shared = upper.reads & (kA | kB);
   if (left) {
-    Add(region, upper.kind, kA | kB, kC, shared, kC, upper.null_equal);
+    Add(region, upper.kind, kA | kB, kC, shared, upper.reads & kC, upper.null_equal);
   } else {
-    Add(region, upper.kind, kC, kA | kB, kC, shared, upper.null_equal);
+    Add(region, upper.kind, kC, kA | kB, upper.reads & kC, shared, upper.null_equal);
   }
   const auto rules = DetectJoinConflicts(region);
   ASSERT_EQ(rules.size(), 2U);
@@ -168,12 +169,14 @@ void CompareWithClosure(const Operation& lower, const Operation& upper, bool lef
   } while (std::ranges::next_permutation(vertices).found);
 }
 
+constexpr std::array kKeyedKinds{
+    JoinKind::kInner,         JoinKind::kLeft,          JoinKind::kSemi,
+    JoinKind::kAnti,          JoinKind::kFull,          JoinKind::kMark,
+    JoinKind::kNullAwareMark, JoinKind::kNullAwareAnti, JoinKind::kSingle};
+
 TEST(JoinConflictsTest, AllThreeInputSingleKeyTreesMatchLocalRewriteClosure) {
-  constexpr std::array kKinds{JoinKind::kInner,         JoinKind::kLeft,         JoinKind::kSemi,
-                              JoinKind::kAnti,          JoinKind::kFull,         JoinKind::kMark,
-                              JoinKind::kNullAwareMark, JoinKind::kNullAwareAnti};
-  for (const auto lower : kKinds) {
-    for (const auto upper : kKinds) {
+  for (const auto lower : kKeyedKinds) {
+    for (const auto upper : kKeyedKinds) {
       for (const auto shared : {kA, kB}) {
         if (shared == kB && !Traits(lower).outputs_right) {
           continue;  // A predicate above a hidden witness cannot read B.
@@ -196,6 +199,56 @@ TEST(JoinConflictsTest, AllThreeInputSingleKeyTreesMatchLocalRewriteClosure) {
         }
       }
     }
+  }
+}
+
+TEST(JoinConflictsTest, OneRowPlacementsMatchLocalRewriteClosure) {
+  constexpr Operation kScalar{.kind = JoinKind::kOneRow, .reads = 0, .null_equal = false};
+  for (const auto kind : kKeyedKinds) {
+    SCOPED_TRACE(ToString(kind));
+    // (A p B) ONE-ROW C may attach C to either child only when p is INNER.
+    CompareWithClosure({.kind = kind, .reads = kA | kB, .null_equal = false}, kScalar, true);
+    for (const bool left : {false, true}) {
+      SCOPED_TRACE(left);
+      // Starting on A must also reach the mirror on C across an independent
+      // INNER. A predicate reading B must wait for the scalar producer.
+      CompareWithClosure(kScalar, {.kind = kind, .reads = kA | kC, .null_equal = false}, left);
+      CompareWithClosure(kScalar, {.kind = kind, .reads = kB | kC, .null_equal = false}, left);
+    }
+  }
+  CompareWithClosure(kScalar, kScalar, true);
+}
+
+TEST(JoinConflictsTest, OneRowMirrorKeepsFullTogetherAndStopsAtResidualConsumer) {
+  // ((A ONE-ROW B) INNER (C FULL D)) INNER E. Only the last residual reads B.
+  JoinRegion region;
+  Add(region, JoinKind::kOneRow, kA, kB, 0, 0);
+  Add(region, JoinKind::kFull, kC, kD, kC, kD);
+  Add(region, JoinKind::kInner, kA | kB, kC | kD, kA, kC);
+  Add(region, JoinKind::kInner, kA | kB | kC | kD, kE, kA, kE, false, kB);
+  const auto rules = DetectJoinConflicts(region);
+  const auto& scalar = rules.front();
+  EXPECT_TRUE(scalar.Applies(kA, kB));
+  EXPECT_TRUE(scalar.Applies(kC | kD, kB));
+  EXPECT_FALSE(scalar.Applies(kC, kB));
+  EXPECT_FALSE(scalar.Applies(kD, kB));
+  EXPECT_FALSE(scalar.Applies(kE, kB));
+  EXPECT_FALSE(rules.back().Applies(kA, kE));
+}
+
+TEST(JoinConflictsTest, ScalarPlacementsRequireNonemptyProbeAndExactBuild) {
+  for (const auto kind : {JoinKind::kSingle, JoinKind::kOneRow}) {
+    SCOPED_TRACE(ToString(kind));
+    JoinRegion region;
+    Add(region, JoinKind::kInner, kA, kB, kA, kB);
+    Add(region, kind, kA | kB, kC, kind == JoinKind::kSingle ? kA : 0, kC);
+    const auto rules = DetectJoinConflicts(region);
+    const auto& scalar = rules.back();
+    EXPECT_TRUE(scalar.Applies(kA | kB, kC));
+    EXPECT_TRUE(scalar.Applies(kA, kC));
+    EXPECT_EQ(scalar.Applies(kB, kC), kind == JoinKind::kOneRow);
+    EXPECT_FALSE(scalar.Applies(0, kC));
+    EXPECT_FALSE(scalar.Applies(kA, kB | kC));
   }
 }
 
@@ -281,11 +334,14 @@ std::set<FourInputs> AdmittedTrees(const JoinKinds& joins,
 
 TEST(JoinConflictsTest, FourInputTreesMatchClosureForSingleAndCompoundProbeDependencies) {
   for (const auto kind : {JoinKind::kLeft, JoinKind::kSemi, JoinKind::kAnti, JoinKind::kMark,
-                          JoinKind::kNullAwareMark, JoinKind::kNullAwareAnti}) {
+                          JoinKind::kNullAwareMark, JoinKind::kNullAwareAnti, JoinKind::kSingle}) {
     const JoinKinds joins{JoinKind::kInner, kind, JoinKind::kInner};
     for (const auto probe : {JoinMask{0}, kA, kB, kA | kB}) {
       if (Traits(kind).null_aware && probe != kA && probe != kB) {
         continue;  // No residual or compound condition on IN or NOT IN.
+      }
+      if (kind == JoinKind::kSingle && probe == 0) {
+        continue;  // The grouping-key proof requires an equality key.
       }
       for (const auto last : {kA, kB, kA | kB, kC}) {
         if (!Traits(kind).outputs_right && last == kC) {
@@ -324,8 +380,8 @@ TEST(JoinConflictsTest, FourInputTreesMatchClosureForSingleAndCompoundProbeDepen
 TEST(JoinConflictsTest, SharedProbeKeepsMarkAndMembershipOrderAcrossAnIndependentInner) {
   // ((A p B) q C) INNER D. The inner join can run before, between or
   // after the two lookups. Neither lookup can cross the other.
-  constexpr std::array kLookups{JoinKind::kMark, JoinKind::kNullAwareMark,
-                                JoinKind::kNullAwareAnti};
+  constexpr std::array kLookups{JoinKind::kMark, JoinKind::kNullAwareMark, JoinKind::kNullAwareAnti,
+                                JoinKind::kSingle};
   for (const auto p : kLookups) {
     for (const auto q : kLookups) {
       SCOPED_TRACE(::testing::Message() << ToString(p) << " / " << ToString(q));

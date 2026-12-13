@@ -763,7 +763,8 @@ constexpr plan::ColumnId kA{1};
 constexpr plan::ColumnId kB{2};
 constexpr plan::ColumnId kC{3};
 
-std::shared_ptr<plan::Table> KeyTable(const std::vector<std::optional<int64_t>>& values) {
+std::shared_ptr<plan::testing::FakeTable> KeyTable(
+    const std::vector<std::optional<int64_t>>& values) {
   const auto schema = arrow::schema({arrow::field("k", arrow::int64())});
   arrow::Int64Builder builder;
   for (const auto& value : values) {
@@ -841,6 +842,23 @@ TEST_F(JoinTest, FullJoinNullEqualKeyMatchesPaddingWhenMiddleInputIsEmpty) {
   EXPECT_EQ(result.root, input);
 }
 
+void ExpectLookupBeforeFanout(const plan::LogicalNodePtr& input, const Rows& expected) {
+  plan::RowEstimates estimates;
+  const auto result = plan::SearchDirectedJoins(input, estimates);
+  ASSERT_EQ(result.search, plan::DPhypStatus::kComplete);
+  EXPECT_LT(result.best_cost, result.input_cost);
+  EXPECT_EQ(plan::OutputIds(*result.root), plan::OutputIds(*input));
+  auto root = result.root;
+  if (const auto* project = std::get_if<plan::ProjectNode>(root.get())) {
+    root = project->input;
+  }
+  const auto* join = std::get_if<plan::JoinNode>(root.get());
+  ASSERT_NE(join, nullptr);
+  EXPECT_EQ(join->kind, plan::JoinKind::kInner);
+  ExpectBag(input, expected);
+  ExpectBag(result.root, expected);
+}
+
 // B duplicates the probe 1 and preserves the NULL probe via a NULL-safe inner key.
 // The lookup in C uses ordinary equality on A alone, so it can precede that fanout.
 void ExpectEarlyLookup(plan::JoinKind kind, const std::vector<std::optional<int64_t>>& witnesses,
@@ -859,20 +877,7 @@ void ExpectEarlyLookup(plan::JoinKind kind, const std::vector<std::optional<int6
                      .right = KeyInput(kC, witnesses),
                      .keys = {{.left = {.id = kA, .name = "k"}, .right = {.id = kC, .name = "k"}}},
                      .mark = mark}));
-  plan::RowEstimates estimates;
-  const auto result = plan::SearchDirectedJoins(input, estimates);
-  ASSERT_EQ(result.search, plan::DPhypStatus::kComplete);
-  EXPECT_LT(result.best_cost, result.input_cost);
-  EXPECT_EQ(plan::OutputIds(*result.root), plan::OutputIds(*input));
-  auto root = result.root;
-  if (const auto* project = std::get_if<plan::ProjectNode>(root.get())) {
-    root = project->input;
-  }
-  const auto* join = std::get_if<plan::JoinNode>(root.get());
-  ASSERT_NE(join, nullptr);
-  EXPECT_EQ(join->kind, plan::JoinKind::kInner);
-  ExpectBag(input, expected);
-  ExpectBag(result.root, expected);
+  ExpectLookupBeforeFanout(input, expected);
 }
 
 TEST_F(JoinTest, MarkJoinKeepsTwoValuedExistenceAcrossFanout) {
@@ -934,6 +939,134 @@ TEST_F(JoinTest, NullAwareAntiJoinKeepsTheEmptyAndNullWitnessCasesAcrossFanout) 
   ExpectEarlyLookup(kKind, {1, 1}, {{"2", "2"}});
   ExpectEarlyLookup(kKind, {1, std::nullopt}, {});
   ExpectEarlyLookup(kKind, {}, {{"1", "1"}, {"1", "1"}, {"2", "2"}, {"null", "null"}});
+}
+
+plan::LogicalNodePtr ScalarProbes(const std::vector<std::optional<int64_t>>& b) {
+  return JoinOf(KeyInput(kA, {1, 2}), KeyInput(kB, b), {{.id = kA, .name = "k"}},
+                {{.id = kB, .name = "k"}});
+}
+
+TEST_F(JoinTest, ScalarSinglePreservesCopiedCountAndPaddingAfterUnnesting) {
+  plan::Catalog catalog;
+  ASSERT_TRUE(catalog.Register("a", KeyTable({1, 2})).ok());
+  ASSERT_TRUE(catalog.Register("b", KeyTable({1, 1, 2})).ok());
+  ASSERT_TRUE(catalog.Register("c", KeyTable({1, 1, 3})).ok());
+  const auto bound = plan::testing::BindSql(
+      "SELECT a.k, (SELECT d.n FROM (SELECT k, count(*) AS n FROM c GROUP BY k) d "
+      "WHERE d.k = a.k) FROM a JOIN b ON a.k = b.k",
+      catalog);
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto input = plan::Optimized(*bound);
+  const auto& project = std::get<plan::ProjectNode>(*input.root);
+  ASSERT_EQ(std::get<plan::JoinNode>(*project.input).kind, plan::JoinKind::kSingle);
+  // Probe 1 needs the copied count of 2. A missing group yields NULL.
+  ExpectLookupBeforeFanout(input.root, {{"1", "2"}, {"1", "2"}, {"2", "null"}});
+}
+
+TEST_F(JoinTest, ScalarOneRowRepeatsCountOfEmptyInputAcrossFanout) {
+  constexpr plan::ColumnId kCount{4};
+  const auto count =
+      Node(plan::AggregateNode{.input = KeyInput(kC, {}),
+                               .aggregates = {{.kind = plan::AggKind::kCountStar, .id = kCount}}});
+  const auto input = plan::ResolveSubtreePositions(
+      JoinOf(plan::JoinKind::kOneRow, ScalarProbes({1, 1, 2}), count, {}, {}));
+  ExpectLookupBeforeFanout(input, {{"1", "1", "0"}, {"1", "1", "0"}, {"2", "2", "0"}});
+}
+
+TEST_F(JoinTest, ScalarOneRowMovesToTheOppositeInnerBranch) {
+  const plan::BoundColumn key{.id = kC, .name = "k"};
+  const auto totals = Node(plan::AggregateNode{
+      .input = KeyInput(kC, {7, 9, 7, std::nullopt}),
+      .aggregates = {{.kind = plan::AggKind::kCount, .arg = key, .id = plan::ColumnId{4}},
+                     {.kind = plan::AggKind::kMin, .arg = key, .id = plan::ColumnId{5}},
+                     {.kind = plan::AggKind::kMax, .arg = key, .id = plan::ColumnId{6}}}});
+  const auto a = JoinOf(plan::JoinKind::kOneRow, KeyInput(kA, {1, 1, 2}), totals, {}, {});
+  const auto input = plan::ResolveSubtreePositions(
+      JoinOf(a, KeyInput(kB, {1, 2}), {{.id = kA, .name = "k"}}, {{.id = kB, .name = "k"}}));
+  plan::RowEstimates estimates;
+  const auto result = plan::SearchDirectedJoins(input, estimates);
+  ASSERT_EQ(result.search, plan::DPhypStatus::kComplete);
+  ASSERT_LT(result.best_cost, result.input_cost);
+  // B is the smaller probe. Restore the scalar outputs between A and B
+  // regardless of the orientation chosen for the INNER join.
+  ASSERT_EQ(plan::OutputIds(*result.root), plan::OutputIds(*input));
+  const auto& project = std::get<plan::ProjectNode>(*result.root);
+  const auto& inner = std::get<plan::JoinNode>(*project.input);
+  ASSERT_EQ(inner.kind, plan::JoinKind::kInner);
+  const auto* scalar = std::get_if<plan::JoinNode>(inner.left.get());
+  if (scalar == nullptr) {
+    scalar = std::get_if<plan::JoinNode>(inner.right.get());
+  }
+  ASSERT_NE(scalar, nullptr);
+  EXPECT_EQ(scalar->kind, plan::JoinKind::kOneRow);
+  EXPECT_EQ(plan::OutputIds(*scalar->left), std::vector{kB});
+  const Rows expected{
+      {"1", "3", "7", "9", "1"}, {"1", "3", "7", "9", "1"}, {"2", "3", "7", "9", "2"}};
+  ExpectBag(input, expected);
+  ExpectBag(result.root, expected);
+}
+
+void ExpectScalarCardinalityError(const plan::LogicalNodePtr& input) {
+  const auto rows = RunPlan(input, plan::OutputIds(*input).size());
+  ASSERT_TRUE(rows.status().IsExecutionError()) << rows.status();
+  EXPECT_TRUE(rows.status().message().starts_with(
+      "More than one row returned by a subquery used as an expression"))
+      << rows.status();
+}
+
+TEST_F(JoinTest, ScalarOneRowCannotMoveSingleValuePastAnEmptyInnerBuild) {
+  constexpr plan::ColumnId kValue{4};
+  const auto a = KeyInput(kA, {1});
+  const auto empty = KeyInput(kB, {});
+  const auto scalar =
+      Node(plan::AggregateNode{.input = KeyInput(kC, {7, 7}),
+                               .aggregates = {{.kind = plan::AggKind::kSingleValue,
+                                               .arg = plan::BoundColumn{.id = kC, .name = "k"},
+                                               .id = kValue}}});
+  const auto inner = [&](const plan::LogicalNodePtr& left) {
+    return JoinOf(left, empty, {{.id = kA, .name = "k"}}, {{.id = kB, .name = "k"}});
+  };
+  const auto attach = [&](const plan::LogicalNodePtr& left) {
+    return JoinOf(plan::JoinKind::kOneRow, left, scalar, {}, {});
+  };
+  // The outermost build runs first. An empty INNER build skips its entire probe.
+  const auto checked = plan::ResolveSubtreePositions(attach(inner(a)));
+  const auto skipped = plan::ResolveSubtreePositions(inner(attach(a)));
+  ExpectScalarCardinalityError(checked);
+  ExpectBag(skipped, {});
+  for (const auto& input : {checked, skipped}) {
+    plan::RowEstimates estimates;
+    const auto result = plan::SearchDirectedJoins(input, estimates);
+    EXPECT_FALSE(result.search);
+    EXPECT_EQ(result.root, input);
+  }
+}
+
+TEST_F(JoinTest, ScalarSingleChecksCardinalityOnlyForSurvivingProbes) {
+  // Every part has as many distinct keys as rows, but key 1 occurs in both parts.
+  const auto table = KeyTable({1, 1, 2});
+  table->WithParts({1, 2}).WithDistinctCount(0, 0, 1).WithDistinctCount(1, 0, 2);
+  const auto build =
+      Node(plan::ScanNode{.table = table, .table_name = "d", .fields = {0}, .ids = {kC}});
+  constexpr SourceSpan kSpan{.offset = 7, .length = 18};
+  for (const int64_t key : {1, 2}) {
+    SCOPED_TRACE(key);
+    const auto input = plan::ResolveSubtreePositions(Node(plan::JoinNode{
+        .kind = plan::JoinKind::kSingle,
+        .left = ScalarProbes({key, key, key}),
+        .right = build,
+        .keys = {{.left = {.id = kA, .name = "k"}, .right = {.id = kC, .name = "k"}}},
+        .span = kSpan}));
+    plan::RowEstimates estimates;
+    const auto result = plan::SearchDirectedJoins(input, estimates);
+    ASSERT_EQ(result.root, input);
+    EXPECT_EQ(std::get<plan::JoinNode>(*result.root).span, kSpan);
+    if (key == 1) {
+      ExpectScalarCardinalityError(result.root);
+    } else {
+      ExpectBag(result.root, Rows(3, {"2", "2", "2"}));
+    }
+  }
 }
 
 // A hand-built join whose key sides differ in type is malformed: INTEGER drivers against BIGINT
