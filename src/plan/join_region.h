@@ -1,0 +1,63 @@
+#pragma once
+
+#include <cstddef>
+#include <map>
+#include <optional>
+#include <vector>
+
+#include "antb1/plan/logical_plan.h"
+
+#include "join_graph.h"
+
+namespace antb1::plan {
+
+// A direct alias keeps the producing input and the id that input exposes. Several
+// distinct output ids can refer to the same source, even across nested projections.
+struct RegionColumn {
+  std::size_t input;
+  ColumnId source;
+};
+
+struct RegionResidual {
+  JoinPredicateId predicate;
+  JoinMask inputs;  // All reads. A residual need not supply a crossing edge.
+};
+
+// One original operator. The two masks identify its children, not just the columns
+// used by its predicates. The immutable node owns the keys, expressions and metadata.
+// The two lists correspond positionally to its keys and residuals, respectively.
+struct RegionJoin {
+  JoinMask left;
+  JoinMask right;
+  LogicalNodePtr original;
+  std::vector<JoinHyperedge> keys;
+  std::vector<RegionResidual> residuals;
+};
+
+// Private to plan (ADR 0044, J3). Input occurrences are numbered left to right.
+// Operators and their predicates are numbered in postorder. Projections are recorded
+// inside out at the exact subset where they changed the visible columns.
+struct JoinRegion {
+  std::vector<LogicalNodePtr> inputs;
+  std::map<ColumnId, RegionColumn> columns;
+  std::vector<RegionJoin> joins;
+  std::map<JoinMask, std::vector<LogicalNodePtr>> projections;
+  std::vector<ColumnId> output;
+};
+
+// Extract one bounded inner region at root, looking through direct projections.
+// A true cross product, a guarded join and every other operator remain opaque inputs.
+// Returns no region for a non-join root, an open or dependent plan, or an oversized
+// region. Logical ids must be available, but column positions may still be stale.
+std::optional<JoinRegion> ExtractJoinRegion(const LogicalNodePtr& root);
+
+// Replay the extracted splits and projections over the inputs, each used once.
+// The input order is unchanged, so the recorded estimates and demand are still valid.
+// As with other logical rewrites, resolve positions once the whole plan is assembled.
+LogicalNodePtr RebuildJoinRegion(const JoinRegion& region);
+
+// Exercise the complete round trip, including independent regions below opaque
+// boundaries. Leaves the SQL optimizer and its join order unchanged.
+LogicalPlan RebuildJoinRegions(const LogicalPlan& plan);
+
+}  // namespace antb1::plan

@@ -12,6 +12,7 @@ antb1_add_module(
     join_cost.cc
     join_order.cc
     dphyp.cc
+    join_region.cc
     predicate_domain.cc
     or_factoring.cc
     aggregate_placement.cc
@@ -43,6 +44,7 @@ if(ANTB1_BUILD_TESTS)
       tests/scope_test.cc
       tests/join_order_test.cc
       tests/dphyp_test.cc
+      tests/join_region_test.cc
       tests/or_factoring_test.cc
       tests/aggregate_placement_test.cc
       tests/deferred_dimension_join_test.cc

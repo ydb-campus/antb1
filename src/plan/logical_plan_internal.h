@@ -6,6 +6,14 @@
 
 namespace antb1::plan {
 
+// A projection of column references only, including aliases and repeated reads.
+const ProjectNode* DirectProject(const LogicalNodePtr& node);
+
+// Check the ids of a complete logical subtree without requiring current indices.
+// When supplied, the result schema must also match the root's output ids in order.
+bool HasResolvableColumns(const LogicalNodePtr& root,
+                          const std::vector<OutputColumn>* output = nullptr);
+
 // Rebind free references while preserving defined column IDs. The caller must
 // replace the original subplan when installing the result.
 LogicalNodePtr RebindFreeColumns(const LogicalNodePtr& node, std::map<ColumnId, ColumnId> bindings);
