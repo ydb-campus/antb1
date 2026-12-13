@@ -56,25 +56,44 @@ constexpr JoinMask JoinVertex(std::size_t index) {
   return JoinMask{1} << index;
 }
 
+// Both a discovery edge and a candidate split need two nonempty, disjoint sets of inputs.
+inline void CheckJoinInputs(JoinMask left, JoinMask right) {
+  ANTB1_CHECK(left != 0);
+  ANTB1_CHECK(right != 0);
+  ANTB1_CHECK((left & right) == 0);
+}
+
 // An index in the region's predicate list, independent of the position or orientation of a
-// discovery edge. Two predicates may need the same endpoints. DPccp uses the local JoinEdge
-// list after inference and translates the winning indices back to the block on emission.
+// discovery edge. Two predicates may need the same endpoints. In a connected block DPccp
+// uses the block's JoinEdge indices directly. Only for disconnected blocks does OrderJoins
+// translate each component's local indices back to the block's indices.
 struct JoinPredicateId {
   std::size_t index;
   bool operator==(const JoinPredicateId&) const = default;
 };
 
-// Connectivity only (ADR 0044). Both endpoints must be nonempty and disjoint. Discovering
-// a split in either direction says nothing about which join orientations are legal.
-struct JoinHyperedge {
-  JoinMask left;
-  JoinMask right;
-  JoinPredicateId predicate;
+// Connectivity only (ADR 0044). Check endpoints once at construction since an empty endpoint
+// would fit every subset. A crossing alone does not establish a legal join orientation.
+class JoinHyperedge {
+ public:
+  JoinHyperedge(JoinMask left, JoinMask right, JoinPredicateId predicate)
+      : left_(left), right_(right), predicate_(predicate) {
+    CheckJoinInputs(left, right);
+  }
+
+  [[nodiscard]] JoinMask left() const { return left_; }
+  [[nodiscard]] JoinMask right() const { return right_; }
+  [[nodiscard]] JoinPredicateId predicate() const { return predicate_; }
 
   [[nodiscard]] bool Crosses(JoinMask a, JoinMask b) const {
-    return ((left & a) == left && (right & b) == right) ||
-           ((right & a) == right && (left & b) == left);
+    return ((left_ & a) == left_ && (right_ & b) == right_) ||
+           ((right_ & a) == right_ && (left_ & b) == left_);
   }
+
+ private:
+  JoinMask left_;
+  JoinMask right_;
+  JoinPredicateId predicate_;
 };
 
 // A later edge of a cycle contributes no new equality. Keep NULL-safe paths separate:

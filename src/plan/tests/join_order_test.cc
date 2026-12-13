@@ -1089,14 +1089,23 @@ TEST(JoinOrderTest, AConnectedGraphNeverCrosses) {
   }
 }
 
+TEST(JoinGraphDeathTest, RejectsEmptyOrOverlappingEndpointsAtConstruction) {
+  constexpr JoinMask kA = JoinVertex(0);
+  constexpr JoinMask kB = JoinVertex(1);
+  constexpr JoinMask kC = JoinVertex(2);
+  EXPECT_DEATH((void)JoinHyperedge(0, kB, JoinPredicateId{0}), "left != 0");
+  EXPECT_DEATH((void)JoinHyperedge(kA, 0, JoinPredicateId{0}), "right != 0");
+  EXPECT_DEATH((void)JoinHyperedge(kA | kB, kB | kC, JoinPredicateId{0}), "left & right");
+}
+
 TEST(JoinGraphTest, AHyperedgeNeedsBothEntireEndpointsInEitherOrientation) {
   constexpr JoinMask kA = JoinVertex(0);
   constexpr JoinMask kB = JoinVertex(1);
   constexpr JoinMask kC = JoinVertex(2);
   constexpr JoinMask kD = JoinVertex(3);
-  const JoinHyperedge first{.left = kA | kB, .right = kC, .predicate = JoinPredicateId{7}};
-  const JoinHyperedge second{.left = kA | kB, .right = kC, .predicate = JoinPredicateId{9}};
-  EXPECT_NE(first.predicate, second.predicate);
+  const JoinHyperedge first(kA | kB, kC, JoinPredicateId{7});
+  const JoinHyperedge second(kA | kB, kC, JoinPredicateId{9});
+  EXPECT_NE(first.predicate(), second.predicate());
   EXPECT_TRUE(first.Crosses(kA | kB, kC | kD));
   EXPECT_TRUE(first.Crosses(kC, kA | kB | kD));
   EXPECT_FALSE(first.Crosses(kA, kC));

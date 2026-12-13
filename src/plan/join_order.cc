@@ -61,11 +61,10 @@ class Searcher {
     graph_.reserve(edges.size());
     for (std::size_t i = 0; i < edges.size(); ++i) {
       const JoinEdge& edge = edges[i];
-      const Mask left = JoinVertex(edge.a);
-      const Mask right = JoinVertex(edge.b);
-      graph_.push_back({.left = left, .right = right, .predicate = JoinPredicateId{i}});
-      adjacent_[edge.a] |= right;
-      adjacent_[edge.b] |= left;
+      const auto& added =
+          graph_.emplace_back(JoinVertex(edge.a), JoinVertex(edge.b), JoinPredicateId{i});
+      adjacent_[edge.a] |= added.right();
+      adjacent_[edge.b] |= added.left();
     }
     memo_.assign(std::size_t{1} << n_, Entry{});
   }
@@ -139,7 +138,7 @@ class Searcher {
     std::vector<std::size_t> crossing;
     for (const JoinHyperedge& edge : graph_) {
       if (edge.Crosses(left_mask, right_mask)) {
-        crossing.push_back(edge.predicate.index);
+        crossing.push_back(edge.predicate().index);
       }
     }
     const int64_t rows = JoinRowsOf(edges_, std::max<int64_t>(left.rows.value_or(kLargest), 0),
