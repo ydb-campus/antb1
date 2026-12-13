@@ -69,6 +69,7 @@ enum class JoinRegionMode { kInner, kDirected };
 
 // The FULL proof in ADR 0044 covers only conjunctions of ordinary equality keys.
 [[nodiscard]] bool IsStrictFullJoin(const JoinNode& join);
+[[nodiscard]] bool GuardedJoin(const JoinNode& join);
 
 // Extract one bounded region at root, looking through direct projections.
 // Directed mode also includes LEFT, SEMI, ANTI, strict FULL, MARK and the
@@ -78,7 +79,8 @@ enum class JoinRegionMode { kInner, kDirected };
 // Returns no region for a non-join root, an open or dependent plan, or an oversized
 // region. Logical ids must be available, but column positions may still be stale.
 std::optional<JoinRegion> ExtractJoinRegion(const LogicalNodePtr& root,
-                                            JoinRegionMode mode = JoinRegionMode::kInner);
+                                            JoinRegionMode mode = JoinRegionMode::kInner,
+                                            bool* oversized = nullptr);
 
 // Replay the extracted splits and projections over the inputs, each used once.
 // The input order is unchanged, so the recorded estimates and demand are still valid.

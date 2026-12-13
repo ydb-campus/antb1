@@ -159,6 +159,7 @@ class DPhypEnumerator {
         if (memo_[left].cost < 0 || memo_[right].cost < 0) {
           continue;
         }
+        ++result_.pairs;
         if (!Consider(left, right) || !Consider(right, left)) {
           if (splits != nullptr) {
             splits->clear();

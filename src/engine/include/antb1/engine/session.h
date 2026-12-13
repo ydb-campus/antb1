@@ -71,6 +71,9 @@ struct QueryResult {
   // than one thread, buffers the previous query's workers had not yet released. With one thread and
   // no earlier result alive, it is the query's own peak, the same on every run.
   int64_t peak_memory = 0;
+  // The result came from the logical fallback plan after an out-of-memory
+  // error or a rejected guarded build. Retrying the same plan does not set it.
+  bool retried = false;
 };
 
 // One profiled run of a query (`antb1 explain --analyze`, docs/adr/0015-query-profiles.md).
@@ -103,7 +106,9 @@ class Session {
   // Registers a Parquet table over files/globs (see io::ParquetTable).
   arrow::Status RegisterParquet(const std::string& name, const std::vector<std::string>& paths);
 
-  arrow::Result<QueryResult> Execute(std::string_view sql);
+  // Optional per-call join search counters for benchmarks. Reset before parsing.
+  arrow::Result<QueryResult> Execute(std::string_view sql,
+                                     plan::JoinSearchStats* join_search_stats = nullptr);
   arrow::Result<std::string> Explain(std::string_view sql);
   // The physical plan of a query without running it: what the physical planner decided, which the
   // logical plan of Explain does not hold (part pipelines, hoisted builds, pushed predicates, key

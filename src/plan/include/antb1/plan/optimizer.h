@@ -65,6 +65,9 @@ class GroupFilterContext {
 //     use rule 1. A conjunction of bound comparisons on completed aggregate results can move
 //     from a residual-free INNER join to its grouped probe, above the aggregation. Rule 7 then
 //     refreshes the changed join's and filters' column demand.
+//     In the opt-in DPhyp mode, search maximal safe regions here, keeping the incoming order
+//     for ties and budget stops. Refresh demand before UNION aggregate placement. The unchanged
+//     pre-search plan remains available for the one execution retry (ADR 0044).
 //  9. An inner join from grouped detail to its own one-key average can compute that average in a
 //     whole-partition window. Require structurally equivalent inputs over the same tables,
 //     exact arithmetic with a proven bound, and a total residual. Either side can supply the

@@ -1522,7 +1522,23 @@ decide). A residual between parts joins at the first cross step that has all its
 a part, where the estimates cannot tell it from a keyed join. A subquery conjunct, or a conjunct that holds a
 subquery's value, that reads one stands in the block's slot above that join, as above every join of its block: a
 value is a `Join ONE-ROW` there, and the conjunct that holds it a `Compute` of what it computes and a `Filter` above.
-The relations then join in the order and tree shape a cost search chooses from footer metadata only (row counts, and
+
+`query`, `explain` and `bench` accept the same `--join-order` modes ([ADR 0044](adr/0044-dphyp-join-order.md)).
+
+| Mode | Join search |
+| --- | --- |
+| `cost` (default) | The binder uses DPccp for each eligible inner join block, with the greedy fallback described below. |
+| `dpccp` | Explicitly selects the current `cost` path for comparison. |
+| `dphyp` | Starts with the same plan, then searches eligible regions after unnesting and filter pushdown. |
+| `greedy` | Uses the binder's greedy rule for all blocks. |
+
+With `--join-order dphyp`, a join introduced by a subquery can move across an independent inner join.
+For example, an `EXISTS` check can run before a join that produces many copies of each probe row. The
+search keeps the complete original order for a region when it cannot prove an alternative safe, reaches
+a search limit or finds no cheaper complete plan. Compare `explain --join-order dpccp` and
+`explain --join-order dphyp` on the same query to see whether its plan changed.
+
+The binder's cost search chooses the order and tree shape from footer metadata only (row counts, and
 each key's domain from the parts' integer ranges capped at their non-NULL rows, else their distinct-count hints).
 For ordinary grouped aggregates, the row estimator caps the input estimate by the product of known grouping-key
 ranges, allowing one NULL value per key. It follows direct projections and earlier grouping keys back to scan fields
@@ -2238,13 +2254,15 @@ are not prerequisites for using the 2.0 oracle. Intentional differences are regi
   a bind error, as for any number (divergence D4). A scan that reads a DECIMAL column applies no predicate itself, so
   every `WHERE` condition of that scan is evaluated by the `Filter` (`explain --analyze` shows no pushed predicate),
   and a condition on a DECIMAL column skips no row group ([ADR 0021](adr/0021-decimal-semantics.md)).
-- Join order and build sides: the relations of a `FROM` list join in the order and the tree shape that carry the
-  fewest rows between the joins, chosen by dynamic programming over the subsets the join conditions connect
+- Join order and build sides: by default, the binder chooses the order and tree shape estimated to carry the
+  fewest rows between joins, using dynamic programming over the subsets the join conditions connect
   ([ADR 0026](adr/0026-join-performance.md), C5). The tree need not be a chain: two groups of relations may be
   reduced separately and then joined, which is often much cheaper for a schema whose dimensions hang off one large
   table. The cost counts the rows each join produces and the rows it has to hold to produce them; it does not count
   the scans, which every order pays alike. A block of more than 12 relations keeps ADR 0022's older rule, the
   largest relation probing and the smallest join next, which `--join-order greedy` also selects for any block.
+  `--join-order dpccp` explicitly selects the same search as `cost`. `--join-order dphyp` additionally searches the
+  logical plan after unnesting, where joins from different query blocks can participate in the same search.
 - The estimates behind that order account for the conjuncts routed to each relation, from the row counts, minimums,
   maximums and null counts in the Parquet footers, with a documented default factor for every condition the footers
   cannot measure. An equality narrows by the larger of its two columns' distinct-value estimates. A path that

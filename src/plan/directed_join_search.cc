@@ -372,6 +372,7 @@ struct Search {
         if (memo[a].empty() || memo[b].empty()) {
           continue;
         }
+        ++result.pairs;
         if (!Combine(a, b) || !Combine(b, a)) {
           return nullptr;
         }
@@ -438,33 +439,38 @@ struct Winner {
 
 DirectedJoinResult SearchDirectedJoins(const LogicalNodePtr& root, RowEstimates& estimates,
                                        int64_t build_side_ratio, DPhypLimits limits) {
-  DirectedJoinResult result{.root = root};
   const auto region = ExtractJoinRegion(root, JoinRegionMode::kDirected);
   if (!region || std::ranges::all_of(region->joins, [](const RegionJoin& op) {
         return op.node().kind == JoinKind::kInner;
       })) {
-    return result;
+    return {.root = root};
   }
-  const auto inputs = DescribeInnerInputs(*region, estimates);
+  return SearchDirectedRegion(root, *region, estimates, build_side_ratio, limits);
+}
+
+DirectedJoinResult SearchDirectedRegion(const LogicalNodePtr& root, const JoinRegion& region,
+                                        RowEstimates& estimates, int64_t build_side_ratio,
+                                        DPhypLimits limits) {
+  DirectedJoinResult result{.root = root};
+  const auto inputs = DescribeInnerInputs(region, estimates);
   if (!inputs) {
     return result;
   }
-  Problem problem{
-      .region = *region, .inputs = *inputs, .eligibility = DetectJoinConflicts(*region)};
+  Problem problem{.region = region, .inputs = *inputs, .eligibility = DetectJoinConflicts(region)};
   if (!problem.Prepare()) {
     return result;
   }
   result.input_cost = problem.InputCost();
   Search search{.problem = problem, .ratio = build_side_ratio, .limits = limits, .result = result};
-  search.memo.resize(std::size_t{1} << region->inputs.size());
+  search.memo.resize(std::size_t{1} << region.inputs.size());
   if (const auto* best = search.Solve()) {
     result.best_cost = best->cost;
     if (best->cost < result.input_cost) {
       Winner winner{.problem = problem};
       auto tree = winner.Build(*best);
       ANTB1_CHECK(winner.leaves == search.memo.size() - 1);
-      ANTB1_CHECK(winner.used == JoinVertex(region->joins.size()) - 1);
-      result.root = inputs->Restore(*region, root, std::move(tree));
+      ANTB1_CHECK(winner.used == JoinVertex(region.joins.size()) - 1);
+      result.root = inputs->Restore(region, root, std::move(tree));
     }
   }
   return result;

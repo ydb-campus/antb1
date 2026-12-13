@@ -9409,7 +9409,7 @@ std::vector<JoinStep> Binder::OrderConnectedBlock(const JoinBlock& block) const 
                       inputs);
   };
   // Begin with flat projection blocks, where every output dependency is available here.
-  if (options_.join_order != JoinOrderSearch::kCost || block.relations.size() < 3 ||
+  if (options_.join_order == JoinOrderSearch::kGreedy || block.relations.size() < 3 ||
       block.relations.size() > kSearchRelations || block.residuals.empty() ||
       shape_ != Shape::kProjection || !units_.empty() || !block.slot.empty() ||
       !row_tail_.empty() || !windows_.empty() || !correlated_filter_.empty()) {

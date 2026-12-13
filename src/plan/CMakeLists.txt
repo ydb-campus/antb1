@@ -17,6 +17,7 @@ antb1_add_module(
     inner_join_search.cc
     join_conflicts.cc
     directed_join_search.cc
+    post_unnesting_search.cc
     predicate_domain.cc
     or_factoring.cc
     aggregate_placement.cc
@@ -53,6 +54,7 @@ if(ANTB1_BUILD_TESTS)
       tests/inner_join_search_test.cc
       tests/join_conflicts_test.cc
       tests/directed_join_search_test.cc
+      tests/post_unnesting_search_test.cc
       tests/or_factoring_test.cc
       tests/aggregate_placement_test.cc
       tests/deferred_dimension_join_test.cc

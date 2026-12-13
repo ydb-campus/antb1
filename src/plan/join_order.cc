@@ -267,7 +267,7 @@ class Orderer {
   }
 
   std::vector<JoinStep> Order() {
-    if (search_ == JoinOrderSearch::kCost && relations_.size() >= 2 &&
+    if (search_ != JoinOrderSearch::kGreedy && relations_.size() >= 2 &&
         relations_.size() <= kSearchRelations) {
       Searcher searcher(relations_, edges_, cost_inputs_);
       if (searcher.Solve()) {

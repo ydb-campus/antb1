@@ -39,6 +39,49 @@ std::string_view Trim(std::string_view s) {
 // Plain fixed-point seconds (never an exponent), as ClickBench's tables expect.
 std::string Seconds(double seconds) { return std::format("{:.6f}", seconds); }
 
+// Keep this independent of EXPLAIN. Per-operator profiling changes execution
+// time and can expose expressions, while these counters contain no query data.
+std::string PlanStatsJson(const engine::QueryResult& result, const plan::JoinSearchStats& stats) {
+  return std::format(R"({{"parse_ns": {}, "bind_ns": {}, "search_ns": {}, "execute_ns": {}, )"
+                     R"("peak_memory": {}, "retried": {}, "pairs": {}, "work": {}, "entries": {}, )"
+                     R"("completed": {}, "changed": {}, "declined": {}, "no_plan": {}, )"
+                     R"("vertex_limit": {}, "work_limit": {}, "memo_limit": {}}})",
+                     result.timings.parse.count(), result.timings.bind.count(), stats.search_ns,
+                     result.timings.execute.count(), result.peak_memory, result.retried,
+                     stats.pairs, stats.work, stats.entries, stats.completed, stats.changed,
+                     stats.declined, stats.no_plan, stats.vertex_limit, stats.work_limit,
+                     stats.memo_limit);
+}
+
+// Both arrays use the same query and try indices. A failure on any try
+// invalidates that query's entire row, including any earlier successes.
+void AppendTries(std::string& out, const BenchReport& report, bool stats) {
+  out += '[';
+  for (std::size_t q = 0; q < report.queries.size(); ++q) {
+    const auto& query = report.queries[q];
+    if (q != 0) {
+      out += ',';
+    }
+    out += stats ? "\n      [" : "\n    [";
+    for (std::size_t t = 0; t < query.seconds.size(); ++t) {
+      out += t == 0 ? "" : ", ";
+      const auto& seconds = query.seconds[t];
+      if (!seconds) {
+        out += "null";
+      } else if (stats) {
+        out += query.plan_stats[t];
+      } else {
+        out += Seconds(*seconds);
+      }
+    }
+    out += ']';
+  }
+  if (!report.queries.empty()) {
+    out += stats ? "\n    " : "\n  ";
+  }
+  out += "],\n";
+}
+
 // Queries that fail because they are outside the subset; any other failure is reported by the
 // exit code.
 bool OutOfSubset(const arrow::Status& status) {
@@ -100,23 +143,16 @@ std::string ClickBenchJson(const BenchReport& report) {
   out += std::format("  \"data_size\": {},\n", report.data_size);
   out += "  \"concurrent_qps\": null,\n";
   out += "  \"concurrent_error_ratio\": null,\n";
-  out += "  \"result\": [";
+  out += "  \"result\": ";
+  AppendTries(out, report, false);
   std::string failures;
   for (std::size_t q = 0; q < report.queries.size(); ++q) {
     const BenchQuery& query = report.queries[q];
-    out += q == 0 ? "\n    [" : ",\n    [";
-    for (std::size_t t = 0; t < query.seconds.size(); ++t) {
-      out += t == 0 ? "" : ", ";
-      const std::optional<double>& seconds = query.seconds[t];
-      out += seconds.has_value() ? Seconds(*seconds) : "null";
-    }
-    out += ']';
     if (!query.error.ok()) {
       failures += std::format(R"({}{{"query": {}, "kind": {}}})", failures.empty() ? "" : ", ", q,
                               JsonString(ErrorKind(query.error)));
     }
   }
-  out += report.queries.empty() ? "],\n" : "\n  ],\n";
   out += "  \"antb1\": {\n";
   out += std::format("    \"version\": {},\n", JsonString(Version()));
   out += std::format("    \"git_sha\": {},\n",
@@ -134,6 +170,11 @@ std::string ClickBenchJson(const BenchReport& report) {
   out += std::format("    \"memory_limit\": {},\n", report.memory_limit.has_value()
                                                         ? std::to_string(*report.memory_limit)
                                                         : std::string("null"));
+  if (!report.join_order.empty()) {
+    out += std::format("    \"join_order\": {},\n", JsonString(report.join_order));
+    out += "    \"plan_stats\": ";
+    AppendTries(out, report, true);
+  }
   out += std::format("    \"failed\": [{}]\n", failures);
   out += "  }\n}\n";
   return out;
@@ -159,12 +200,16 @@ int RunBench(engine::Session& session, const BenchSettings& settings, BenchRepor
         return kExitIo;
       }
     }
+    plan::JoinSearchStats stats;
     for (int t = 0; t < settings.tries && result.error.ok(); ++t) {
       const double start = hooks.seconds();
-      auto answer = session.Execute(queries[q]);
+      auto answer = session.Execute(queries[q], report.join_order.empty() ? nullptr : &stats);
       const double elapsed = hooks.seconds() - start;
       if (answer.ok()) {
         result.seconds.emplace_back(elapsed);
+        if (!report.join_order.empty()) {
+          result.plan_stats.push_back(PlanStatsJson(*answer, stats));
+        }
       } else {
         result.error = answer.status();
       }

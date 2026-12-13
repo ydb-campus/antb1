@@ -10,6 +10,7 @@
 #include <regex>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -142,6 +143,60 @@ TEST_F(CliTest, QueryCountStarJson) {
       {"query", "-c", "SELECT COUNT(*) FROM t", "--table", "t=" + path_, "--format", "json"});
   EXPECT_EQ(r.code, kExitOk) << r.err;
   EXPECT_EQ(r.out, "[\n {\"count_star()\": 3}\n]\n");
+}
+
+TEST_F(CliTest, DPhypCanMoveAnUnnestedSemiBeforeFanout) {
+  // Every row has the same date. Probing the existence test three times
+  // costs less than probing it after the inner join makes nine copies.
+  const std::string sql =
+      "SELECT a.EventDate FROM t a JOIN t b ON a.EventDate = b.EventDate "
+      "WHERE EXISTS (SELECT 1 FROM t c WHERE c.EventDate = a.EventDate)";
+  const auto run = [&](const std::string& command, const std::string& mode) {
+    std::vector<std::string> args{command, "--threads", "1", "-c", sql, "--table", "t=" + path_};
+    if (!mode.empty()) {
+      args.insert(args.end(), {"--join-order", mode});
+    }
+    return Invoke(args);
+  };
+  const auto original = run("explain", "");
+  ASSERT_EQ(original.code, kExitOk) << original.err;
+  const auto rows = run("query", "");
+  ASSERT_EQ(rows.code, kExitOk) << rows.err;
+  for (const auto* mode : {"cost", "dpccp", "dphyp"}) {
+    SCOPED_TRACE(mode);
+    const auto plan = run("explain", mode);
+    ASSERT_EQ(plan.code, kExitOk) << plan.err;
+    if (std::string_view(mode) == "dphyp") {
+      ASSERT_TRUE(plan.out.contains("Join SEMI")) << plan.out;
+      EXPECT_LT(plan.out.find("Join INNER"), plan.out.find("Join SEMI")) << plan.out;
+    } else {
+      EXPECT_EQ(plan.out, original.out);
+      ASSERT_TRUE(plan.out.contains("Join INNER")) << plan.out;
+      EXPECT_LT(plan.out.find("Join SEMI"), plan.out.find("Join INNER")) << plan.out;
+    }
+    const auto result = run("query", mode);
+    ASSERT_EQ(result.code, kExitOk) << result.err;
+    EXPECT_EQ(result.out, rows.out);
+  }
+  EXPECT_EQ(run("explain", "0").code, kExitUsage);
+  EXPECT_EQ(run("query", "unknown").code, kExitUsage);
+}
+
+TEST_F(CliTest, DPhypPreservesTheNestedUnnestingRefusalAndItsSpan) {
+  const std::string sql =
+      "SELECT a.EventDate FROM t a WHERE EXISTS (SELECT 1 FROM t b WHERE b.EventDate = a.EventDate "
+      "AND EXISTS (SELECT 1 FROM t c WHERE c.EventDate < b.EventDate GROUP BY c.EventDate))";
+  const auto run = [&](const std::string& mode) {
+    return Invoke(
+        {"query", "--threads", "1", "--join-order", mode, "--table", "t=" + path_, "-c", sql});
+  };
+  const auto control = run("dpccp");
+  ASSERT_EQ(control.code, kExitUnsupported) << control.err;
+  EXPECT_TRUE(control.err.contains("unsupported error: a correlated EXISTS")) << control.err;
+  EXPECT_TRUE(control.err.contains("^^^^^^")) << control.err;
+  const auto searched = run("dphyp");
+  EXPECT_EQ(searched.code, control.code);
+  EXPECT_EQ(searched.err, control.err);
 }
 
 TEST_F(CliTest, DefaultBuildSideRatioMatchesOneAndAllowsThePreviousThreshold) {
@@ -420,6 +475,42 @@ TEST_F(CliTest, BenchWritesClickBenchJson) {
       BuildFlavor(), CpuBaseline().empty() ? "null" : std::format("\"{}\"", CpuBaseline()),
       kCanDropCaches ? "cold" : "lukewarm");
   EXPECT_EQ(ReadFile(out), expected);
+}
+
+TEST_F(CliTest, BenchReportsRedactedPerTryPlanStatsOnlyWhenRequested) {
+  const auto queries =
+      WriteFile("plans.sql",
+                "SELECT a.EventDate FROM t a JOIN t b ON a.EventDate=b.EventDate "
+                "JOIN t c ON b.EventDate=c.EventDate\nSELECT private_name FROM t\n");
+  for (const std::string mode : {"dpccp", "dphyp"}) {
+    SCOPED_TRACE(mode);
+    const auto run = Invoke({"bench", "--queries", queries, "--table", "t=" + path_, "--tries", "2",
+                             "--threads", "1", "--join-order", mode, "--plan-stats", "--out", "-"},
+                            "", FakeHooks(std::make_shared<int>(0)));
+    ASSERT_EQ(run.code, kExitOk) << run.err;
+    EXPECT_FALSE(run.out.contains("EventDate"));
+    EXPECT_FALSE(run.out.contains("private_name"));
+    EXPECT_FALSE(run.err.contains("private_name"));
+    EXPECT_TRUE(run.out.contains("\"join_order\": \"" + mode + "\""));
+    const auto start = run.out.find(R"("plan_stats": [)");
+    ASSERT_NE(start, std::string::npos) << run.out;
+    const auto stats = run.out.substr(start);
+    EXPECT_TRUE(stats.contains("[null, null]"));
+    EXPECT_TRUE(stats.contains(R"({"query": 1, "kind": "bind"})"));
+    EXPECT_TRUE(stats.contains(R"(}, {"parse_ns": )"));
+    EXPECT_TRUE(stats.contains(R"("bind_ns": )"));
+    EXPECT_TRUE(stats.contains(R"("search_ns": )"));
+    EXPECT_TRUE(stats.contains(R"("execute_ns": )"));
+    EXPECT_TRUE(stats.contains(R"("peak_memory": )"));
+    EXPECT_TRUE(stats.contains(R"("retried": false)"));
+    // Both tries start with fresh counters. DPccp does no post-unnesting search.
+    const std::string completed = mode == "dphyp" ? R"("completed": 1,)" : R"("completed": 0,)";
+    const auto first = stats.find(completed);
+    ASSERT_NE(first, std::string::npos) << stats;
+    EXPECT_NE(stats.find(completed, first + 1), std::string::npos) << stats;
+    EXPECT_EQ(stats.contains(R"("pairs": 0, "work": 0, "entries": 0,)"), mode == "dpccp");
+    EXPECT_TRUE(stats.contains(R"("vertex_limit": 0, "work_limit": 0, "memo_limit": 0})"));
+  }
 }
 
 TEST_F(CliTest, BatchSizeOption) {

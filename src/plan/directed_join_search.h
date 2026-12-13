@@ -7,6 +7,7 @@
 #include "antb1/plan/logical_plan.h"
 
 #include "dphyp.h"
+#include "join_region.h"
 #include "join_statistics.h"
 
 namespace antb1::plan {
@@ -16,10 +17,17 @@ struct DirectedJoinResult {
   std::optional<DPhypStatus> search;  // absent for an ineligible region
   int64_t input_cost = -1;
   int64_t best_cost = -1;
+  std::size_t pairs = 0;
   std::size_t work = 0;
   std::size_t entries = 0;
   std::size_t complete_orders = 0;  // legal root combinations, including orientations
 };
+
+// For a maximal region already classified by the optimizer as mixed or directed.
+[[nodiscard]] DirectedJoinResult SearchDirectedRegion(const LogicalNodePtr& root,
+                                                      const JoinRegion& region,
+                                                      RowEstimates& estimates,
+                                                      int64_t build_side_ratio, DPhypLimits limits);
 
 // Search one closed, order-insensitive region containing LEFT, SEMI, ANTI, strict FULL,
 // MARK, a NULL-aware lookup or a proven scalar join (ADR 0044, J5-J8).

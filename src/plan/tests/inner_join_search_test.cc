@@ -21,6 +21,7 @@
 #include "../dphyp.h"
 #include "../join_cost.h"
 #include "../join_statistics.h"
+#include "../post_unnesting_search.h"
 #include "plan_test_util.h"
 
 namespace antb1::plan {
@@ -280,6 +281,11 @@ TEST(InnerJoinSearchTest, OneSidedResidualCannotConnectC) {
   const auto result = SearchInnerJoins(input, estimates);
   EXPECT_EQ(result.search, DPhypStatus::kNoPlan);
   EXPECT_EQ(result.root, input);
+  JoinSearchStats stats;
+  EXPECT_EQ(SearchJoinRegions(input, estimates, {.join_search_stats = &stats}, {}), input);
+  EXPECT_EQ(stats.no_plan, 1U);
+  EXPECT_EQ(stats.completed, 0U);
+  EXPECT_EQ(stats.changed, 0U);
 }
 
 TEST(InnerJoinSearchTest, ExhaustingEitherBudgetPreservesTheEntireInput) {

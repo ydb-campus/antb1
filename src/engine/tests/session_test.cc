@@ -989,6 +989,34 @@ TEST_F(SessionTest, ExplainAnalyzeProfilesTheQuery) {
   }
 }
 
+TEST_F(SessionTest, JoinProfileJsonShowsOneEstimateAcrossAllParts) {
+  auto session = Session::Make({.threads = 1}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("t", {path_}).ok());
+  for (const bool full : {false, true}) {
+    const auto sql = std::format(
+        "SELECT a.AdvEngineID, b.AdvEngineID FROM t a {} JOIN t b ON a.AdvEngineID=b.AdvEngineID",
+        full ? "FULL" : "INNER");
+    const auto profile = session->ExplainAnalyze(sql);
+    ASSERT_TRUE(profile.ok()) << profile.status();
+    EXPECT_EQ(profile->rows, 10);
+    // Both sides have ten unique keys spread across three parts. The FULL
+    // estimate adds both input sizes to the estimated ten matching pairs.
+    const auto json = FormatProfile(*profile, ProfileFormat::kJson);
+    const auto estimate = json.find(R"("estimated_rows":)");
+    ASSERT_NE(estimate, std::string::npos) << json;
+    EXPECT_EQ(json.find(R"("estimated_rows":)", estimate + 1), std::string::npos);
+    const auto owner = json.rfind(R"("name":)", estimate);
+    ASSERT_NE(owner, std::string::npos);
+    EXPECT_TRUE(
+        json.substr(owner).starts_with(full ? R"("name":"RightJoin")" : R"("name":"HashJoin")"))
+        << json;
+    EXPECT_EQ(json.substr(estimate, json.find_first_of(",}", estimate) - estimate),
+              full ? R"("estimated_rows":30)" : R"("estimated_rows":10)")
+        << json;
+    EXPECT_FALSE(FormatProfile(*profile, ProfileFormat::kText).contains("estimated_rows"));
+  }
+}
+
 // `explain --physical` is the plan `explain --analyze` profiles, without what only a run can
 // measure: strip the brackets off the profile's text and the two are the same tree, line for line.
 // It is the comparison that keeps the two renderings from drifting apart, and the query is one
@@ -1162,6 +1190,57 @@ TEST_F(SessionTest, RetriesOriginalJoinOrderWhenTheScalarBuildExceedsTheBudget) 
   const auto executed = FormatProfile(*profile, ProfileFormat::kText);
   ASSERT_TRUE(executed.contains("ONE-ROW")) << executed;
   EXPECT_LT(executed.find("ONE-ROW"), executed.find("INNER")) << executed;
+}
+
+TEST_F(SessionTest, DPhypRetriesTheInitialJoinOrderWhenThePreservedBuildDoesNotFit) {
+  constexpr int64_t kRows = 256;
+  constexpr int64_t kBatch = 8;
+  constexpr int64_t kLimit = int64_t{2} * 1024 * 1024;
+  auto session = Session::Make({.batch_size = kBatch,
+                                .memory_limit = kLimit,
+                                .join_order = plan::JoinOrderSearch::kDPhyp})
+                     .ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("t", {path_}).ok());
+  const auto write = [&](const std::string& name,
+                         const std::shared_ptr<arrow::Table>& table) -> arrow::Status {
+    const auto path = (dir_ / (name + ".parquet")).string();
+    ARROW_ASSIGN_OR_RAISE(const auto file, arrow::io::FileOutputStream::Open(path));
+    ARROW_RETURN_NOT_OK(
+        parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), file, kBatch));
+    ARROW_RETURN_NOT_OK(file->Close());
+    return session->RegisterParquet(name, {path});
+  };
+
+  // Every row joins all ten rows of t, but only key zero survives the SEMI.
+  // Moving the SEMI first builds its smaller preserved side, retaining nearly
+  // 4 MiB of payload. The initial order streams those values in small batches.
+  const std::string padding(16'384, 'x');
+  arrow::Int64Builder keys;
+  arrow::BinaryBuilder payloads;
+  for (int64_t i = 0; i < kRows; ++i) {
+    ASSERT_TRUE(keys.Append(i).ok());
+    ASSERT_TRUE(payloads.Append(i == 0 ? "kept" : std::string_view{padding}).ok());
+  }
+  const auto dates = arrow::MakeArrayFromScalar(arrow::UInt16Scalar(19000), kRows).ValueOrDie();
+  const auto wide = arrow::Table::Make(
+      arrow::schema({arrow::field("dt", arrow::uint16()), arrow::field("k", arrow::int64()),
+                     arrow::field("payload", arrow::binary())}),
+      {dates, keys.Finish().ValueOrDie(), payloads.Finish().ValueOrDie()});
+  ASSERT_TRUE(write("wide", wide).ok());
+  const auto zeros = arrow::MakeArrayFromScalar(arrow::Int64Scalar(0), 2 * kRows).ValueOrDie();
+  const auto visits =
+      arrow::Table::Make(arrow::schema({arrow::field("k", arrow::int64())}), {zeros});
+  ASSERT_TRUE(write("visits", visits).ok());
+
+  plan::JoinSearchStats stats;
+  const auto result = session->Execute(
+      "SELECT a.payload FROM wide a JOIN t b ON a.dt = b.EventDate "
+      "WHERE EXISTS (SELECT 1 FROM visits d WHERE d.k = a.k)",
+      &stats);
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_EQ(stats.changed, 1U);
+  EXPECT_TRUE(result->retried);
+  EXPECT_EQ(Rows(*result), (std::vector<std::vector<std::string>>(10, {"kept"})));
 }
 
 // Every query shape of the grammar runs; results carry the output names (also as the table's
@@ -1716,6 +1795,7 @@ TEST_F(SessionTest, ConditionalPreaggregationRetriesWithLessAvailableMemory) {
   // Negating twice on this small fixture computes the same answer and keeps the original plan.
   const auto control = session->Execute(query("-(-f.amount)"));
   ASSERT_TRUE(control.ok()) << control.status();
+  EXPECT_FALSE(control->retried);
   const auto optimized = session->ExplainAnalyze(query("f.amount"));
   ASSERT_TRUE(optimized.ok()) << optimized.status();
   constexpr int64_t kSlack = 8192;
@@ -1730,6 +1810,7 @@ TEST_F(SessionTest, ConditionalPreaggregationRetriesWithLessAvailableMemory) {
   {
     const auto actual = session->Execute(query("f.amount"));
     ASSERT_TRUE(actual.ok()) << actual.status();
+    EXPECT_TRUE(actual->retried);
     EXPECT_TRUE(actual->table->Equals(*control->table));
   }
   const auto profile = session->ExplainAnalyze(query("f.amount"));
