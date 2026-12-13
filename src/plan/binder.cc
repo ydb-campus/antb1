@@ -48,6 +48,7 @@
 #include "arithmetic_rewrite.h"
 #include "column_classes.h"
 #include "compute_safety.h"
+#include "join_cost.h"
 #include "join_order.h"
 #include "join_statistics.h"
 #include "key_type.h"
@@ -10786,8 +10787,6 @@ LogicalNodePtr Binder::UnitNode(std::size_t u) {
   const std::optional<int64_t> left_rows = BlockEstimate(unit.left);
   const std::optional<int64_t> right_rows = BlockEstimate(unit.right);
   const std::optional<int64_t> rows = UnitEstimate(u, left_rows, right_rows);
-  // A preserved build tracks matches and needs a second output phase, so require a 2x minimum.
-  constexpr int64_t kPreservedBuildRatio = 200;
   const BuildSide build =
       unit.kind == JoinKind::kLeft && !unit.keys.empty()
           ? ChooseBuildSide(left_rows, right_rows,

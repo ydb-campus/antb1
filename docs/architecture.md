@@ -55,7 +55,7 @@ Responsibilities:
   For regions containing LEFT, SEMI or ordinary ANTI, `join_conflicts.h` derives CD-C eligibility sets
   and conditional conflicts from the original tree. `directed_join_search.h` checks each oriented split
   before costing it. It keeps all conditions of a join together so a single right row must satisfy both
-  keys of a two-key SEMI. The memo distinguishes applied operators, visible and padded inputs, estimated
+  keys of a two-key SEMI. The memo distinguishes applied operators, visible inputs, estimated
   rows and whether the probe can stream. Both searches keep the original tree unless they find a strictly
   cheaper complete plan. These entry points are private to planner tests. SQL planning still uses the
   binder's existing search.

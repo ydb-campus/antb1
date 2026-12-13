@@ -50,6 +50,10 @@ int64_t SubsetRows(std::span<const JoinRelation> relations, std::span<const Join
 int64_t JoinRowsOf(std::span<const JoinEdge> edges, int64_t left, int64_t right,
                    std::span<const std::size_t> crossing);
 
+// Building the preserved side of a LEFT join requires match tracking and
+// a second emission phase. Both the binder and the logical search require 2x.
+inline constexpr int64_t kPreservedBuildRatio = 200;
+
 // The side a join builds on, from its two inputs' estimated rows (rule 5 of OrderJoins;
 // docs/adr/0026-join-performance.md): `BuildSide::kRight`, the side every join built on before that
 // ADR, unless the right input's estimate exceeds the left's by more than `build_side_ratio`

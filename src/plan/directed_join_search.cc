@@ -95,8 +95,6 @@ struct Operation {
   }
 
   BuildSide Build(const Output& left, const Output& right, int64_t ratio) const {
-    // A preserved build needs a second emission phase (Binder::UnitNode).
-    constexpr int64_t kPreservedBuildRatio = 200;
     const auto threshold = kind == JoinKind::kLeft ? std::max(ratio, kPreservedBuildRatio) : ratio;
     return Executable(ChooseBuildSide(left.rows, right.rows, threshold), right.streaming);
   }
@@ -197,12 +195,13 @@ struct Problem {
 };
 
 // A subset alone no longer describes the result. Keep separate entries for
-// distinct consumed operators, visibility, padding, pipelines and row estimates.
+// distinct consumed operators, visibility, pipelines and row estimates.
+// CD-C checks padding-sensitive rotations. Prepare already excludes unsafe
+// domain reductions, so no later decision needs a separate padding mask.
 // In particular, a more expensive child can make its parent cheaper.
 struct Properties {
   JoinMask used = 0;
   JoinMask visible = 0;
-  JoinMask padded = 0;
   bool streaming = true;
   Rows rows;
   auto operator<=>(const Properties&) const = default;
@@ -292,16 +291,10 @@ struct Search {
           const int64_t cost = SaturatedEstimate(Int128{left.cost} + right.cost +
                                                  op.Cost(x.rows, y.rows, rows, side));
           const auto out = traits.outputs_right ? visible : x.visible;
-          const auto padding = x.padded | y.padded | (traits.pads_right ? y.visible : 0U);
           if ((a | b) == memo.size() - 1) {
             ++result.complete_orders;
           }
-          if (!Retain(a | b,
-                      {.used = used,
-                       .visible = out,
-                       .padded = padding & out,
-                       .streaming = streaming,
-                       .rows = rows},
+          if (!Retain(a | b, {.used = used, .visible = out, .streaming = streaming, .rows = rows},
                       {.cost = cost,
                        .index = i,
                        .rows = rows,

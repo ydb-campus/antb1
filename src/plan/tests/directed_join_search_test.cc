@@ -302,6 +302,10 @@ TEST(DirectedJoinSearchTest, LeftKeepsRightOnlyOnAndRespectsPreservedBuildThresh
     EXPECT_TRUE(SameExpr(*root.residual.front(), *right_only));
     EXPECT_EQ(root.estimate, 1);
     EXPECT_EQ(root.build, rows == 2 ? BuildSide::kRight : BuildSide::kLeft);
+    // A higher configured threshold overrides the shared twofold minimum.
+    const auto higher = SearchDirectedJoins(input, estimates, 300);
+    ASSERT_NO_FATAL_FAILURE(ExpectWinner(input, higher));
+    EXPECT_EQ(Top(higher.root).build, BuildSide::kRight);
   }
 }
 
