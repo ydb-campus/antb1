@@ -40,8 +40,10 @@
 #include "antb1/plan/sql_status.h"
 #include "antb1/plan/types.h"
 
-#include "../../src/exec/tests/exec_test_util.h"
+// Exercise the planner's private search and in-memory table fixture through
+// the public executor API before the search is available through SQL.
 #include "../../src/plan/directed_join_search.h"
+#include "../../src/plan/tests/plan_test_util.h"
 #include "integration_util.h"
 
 namespace antb1::integration {
@@ -762,10 +764,13 @@ constexpr plan::ColumnId kC{3};
 plan::LogicalNodePtr FullInput(plan::ColumnId id,
                                const std::vector<std::optional<int64_t>>& values) {
   const auto schema = arrow::schema({arrow::field("k", arrow::int64())});
-  const auto keys = exec::testing::Int64s(values);
-  const auto batch = arrow::RecordBatch::Make(schema, keys->length(), {keys});
-  auto table = std::make_shared<exec::testing::MemoryTable>(schema, arrow::RecordBatchVector{batch},
-                                                            /*split=*/true);
+  arrow::Int64Builder builder;
+  for (const auto& value : values) {
+    EXPECT_TRUE((value ? builder.Append(*value) : builder.AppendNull()).ok());
+  }
+  const auto keys = builder.Finish().ValueOrDie();
+  auto table = std::make_shared<plan::testing::FakeTable>(schema, keys->length());
+  table->WithBatch(arrow::RecordBatch::Make(schema, keys->length(), {keys}));
   return Node(
       plan::ScanNode{.table = std::move(table), .table_name = "t", .fields = {0}, .ids = {id}});
 }
@@ -797,12 +802,12 @@ TEST_F(JoinTest, FullJoinRotationPreservesDuplicatesAndPadding) {
   const auto result = plan::SearchDirectedJoins(input, estimates);
   ASSERT_EQ(result.search, plan::DPhypStatus::kComplete);
   EXPECT_LT(result.best_cost, result.input_cost);
-  // A FULL (C FULL B) builds on B first. The projection restores A, B, C.
+  // (C FULL B) FULL A builds on B first. The projection restores A, B, C.
   const auto* project = std::get_if<plan::ProjectNode>(result.root.get());
   ASSERT_NE(project, nullptr);
   const auto* join = std::get_if<plan::JoinNode>(project->input.get());
   ASSERT_NE(join, nullptr);
-  EXPECT_EQ(plan::OutputIds(*join->right), (std::vector{kC, kB}));
+  EXPECT_EQ(plan::OutputIds(*join->left), (std::vector{kC, kB}));
   EXPECT_EQ(plan::OutputIds(*result.root), (std::vector{kA, kB, kC}));
 
   Rows expected{{"9", "null", "null"},

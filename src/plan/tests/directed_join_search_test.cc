@@ -556,6 +556,27 @@ TEST(DirectedJoinSearchTest, StrictFullRotatesThroughEmptyMiddleInput) {
   EXPECT_EQ(cb.keys.front().right.id, kZone);
 }
 
+TEST(DirectedJoinSearchTest, CompoundFullKeyNeedsBothSidesOfTheEarlierFull) {
+  const auto ab = Join(
+      {.kind = JoinKind::kFull, .left = Scan(kA, 2), .right = Scan(kB, 10), .keys = {Key(kA, kB)}});
+  const auto input = ResolveSubtreePositions(Join({.kind = JoinKind::kFull,
+                                                   .left = ab,
+                                                   .right = Scan(kC, 100, kPickup),
+                                                   .keys = {Key(kA, kC), Key(kB, kPickup)}}));
+  RowEstimates estimates;
+  const auto result = SearchDirectedJoins(input, estimates);
+  ASSERT_NO_FATAL_FAILURE(ExpectWinner(input, result));
+  // Both joins can swap, but neither AC nor BC can enforce the whole top key.
+  EXPECT_EQ(result.complete_orders, 2U);
+  const auto& root = Top(result.root);
+  EXPECT_EQ(OutputIds(*root.right), (std::vector{kB, kA}));
+  ASSERT_EQ(root.keys.size(), 2U);
+  EXPECT_EQ(root.keys[0].left.id, kC);
+  EXPECT_EQ(root.keys[0].right.id, kA);
+  EXPECT_EQ(root.keys[1].left.id, kPickup);
+  EXPECT_EQ(root.keys[1].right.id, kB);
+}
+
 TEST(DirectedJoinSearchTest, FullPaddingInvalidatesBothNonNullProofsAboveTheJoin) {
   const auto ab = Join(
       {.kind = JoinKind::kFull, .left = Scan(kA, 2), .right = Scan(kB, 10), .keys = {Key(kA, kB)}});
@@ -591,6 +612,8 @@ TEST(DirectedJoinSearchTest, FullRejectsMixedNullModesAndResidualsEvenBelowAnoth
   for (const auto& ab :
        {pair(true, {}), pair(false, {IsNull(Ref(kA))}),
         Join({.kind = JoinKind::kFull, .left = a, .right = b, .residual = {IsNull(Ref(kB))}})}) {
+    // The lower FULL stays opaque. The upper join is strict, but its
+    // opaque input lacks the evaluation-safety proof DescribeInnerInputs requires.
     const auto input = ResolveSubtreePositions(
         Join({.kind = JoinKind::kFull, .left = ab, .right = c, .keys = {Key(kB, kC)}}));
     const auto result = SearchDirectedJoins(input, estimates);
