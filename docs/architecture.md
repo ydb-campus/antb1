@@ -69,8 +69,11 @@ Responsibilities:
   Grouping guarantees at most one match even for NULL-safe keys. Distinct-count estimates alone cannot
   rule out a second match. ONE-ROW needs a global aggregate or an exact metadata count. Its alternative
   probe inputs give the same operator several discovery edges. A plan attaches it exactly once.
-  Both proofs require safe inputs and restrict calls to `COUNT(*)`, `COUNT(column)`, `MIN` and `MAX`.
-  A scalar row check can fail on the second row, so it stays in place even when an empty join could skip it.
+  Both proofs restrict calls to `COUNT(*)`, `COUNT(column)`, `MIN` and `MAX`. Each global call returns
+  a value even on empty input (zero or NULL) and can process a second row without a cardinality error.
+  Folding a scan's `COUNT(*)` to an exact metadata count preserves this guarantee. Filters and computations
+  below the aggregate must be safe to evaluate or skip. A `SINGLE_VALUE` check can fail on the second
+  row, so it stays in place even when an empty join could skip it.
   The memo distinguishes applied operators, visible inputs and marks, estimated
   rows and whether the probe can stream. Both searches keep the original tree unless they find a strictly
   cheaper complete plan. Only tests call these private entry points. SQL planning still uses the

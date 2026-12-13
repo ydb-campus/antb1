@@ -973,6 +973,39 @@ TEST_F(JoinTest, ScalarOneRowRepeatsCountOfEmptyInputAcrossFanout) {
   ExpectLookupBeforeFanout(input, {{"1", "1", "0"}, {"1", "1", "0"}, {"2", "2", "0"}});
 }
 
+TEST_F(JoinTest, ScalarOneRowMovesToTheOppositeInnerBranch) {
+  const plan::BoundColumn key{.id = kC, .name = "k"};
+  const auto totals = Node(plan::AggregateNode{
+      .input = KeyInput(kC, {7, 9, 7, std::nullopt}),
+      .aggregates = {{.kind = plan::AggKind::kCount, .arg = key, .id = plan::ColumnId{4}},
+                     {.kind = plan::AggKind::kMin, .arg = key, .id = plan::ColumnId{5}},
+                     {.kind = plan::AggKind::kMax, .arg = key, .id = plan::ColumnId{6}}}});
+  const auto a = JoinOf(plan::JoinKind::kOneRow, KeyInput(kA, {1, 1, 2}), totals, {}, {});
+  const auto input = plan::ResolveSubtreePositions(
+      JoinOf(a, KeyInput(kB, {1, 2}), {{.id = kA, .name = "k"}}, {{.id = kB, .name = "k"}}));
+  plan::RowEstimates estimates;
+  const auto result = plan::SearchDirectedJoins(input, estimates);
+  ASSERT_EQ(result.search, plan::DPhypStatus::kComplete);
+  ASSERT_LT(result.best_cost, result.input_cost);
+  // B is the smaller probe. Restore the scalar outputs between A and B
+  // regardless of the orientation chosen for the INNER join.
+  ASSERT_EQ(plan::OutputIds(*result.root), plan::OutputIds(*input));
+  const auto& project = std::get<plan::ProjectNode>(*result.root);
+  const auto& inner = std::get<plan::JoinNode>(*project.input);
+  ASSERT_EQ(inner.kind, plan::JoinKind::kInner);
+  const auto* scalar = std::get_if<plan::JoinNode>(inner.left.get());
+  if (scalar == nullptr) {
+    scalar = std::get_if<plan::JoinNode>(inner.right.get());
+  }
+  ASSERT_NE(scalar, nullptr);
+  EXPECT_EQ(scalar->kind, plan::JoinKind::kOneRow);
+  EXPECT_EQ(plan::OutputIds(*scalar->left), std::vector{kB});
+  const Rows expected{
+      {"1", "3", "7", "9", "1"}, {"1", "3", "7", "9", "1"}, {"2", "3", "7", "9", "2"}};
+  ExpectBag(input, expected);
+  ExpectBag(result.root, expected);
+}
+
 void ExpectScalarCardinalityError(const plan::LogicalNodePtr& input) {
   const auto rows = RunPlan(input, plan::OutputIds(*input).size());
   ASSERT_TRUE(rows.status().IsExecutionError()) << rows.status();
