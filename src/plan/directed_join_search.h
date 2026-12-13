@@ -21,8 +21,8 @@ struct DirectedJoinResult {
   std::size_t complete_orders = 0;  // legal root combinations, including orientations
 };
 
-// Search one closed, order-insensitive region containing LEFT, SEMI, ordinary ANTI
-// or strict FULL (ADR 0044, J5-J6). Each operator keeps its conditions together.
+// Search one closed, order-insensitive region containing LEFT, SEMI, ANTI, strict FULL,
+// MARK or a NULL-aware lookup (ADR 0044, J5-J7). Each operator keeps its conditions together.
 // Pure inner regions have a separate search with equality inference (J4).
 [[nodiscard]] DirectedJoinResult SearchDirectedJoins(const LogicalNodePtr& root,
                                                      RowEstimates& estimates,

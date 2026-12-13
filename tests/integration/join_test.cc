@@ -12,8 +12,8 @@
 // their counts against DuckDB's for the records of tests/slt/cases/joins/left.slt and the pending
 // U2 records of exists.slt. The counts depend on the fixtures (tools/fixturegen/star.h): after a
 // change of the fixture digest (tests/harness), `pixi run slt-complete` rewrites those records from
-// DuckDB, and the counts here follow them. The FULL join tests run hand-built and reordered
-// plans on in-memory inputs so that the exact multiplicity of each padded row is known.
+// DuckDB, and the counts here follow them. The join search tests run hand-built and reordered
+// plans on in-memory inputs to check padding, marks and duplicate counts.
 
 #include <algorithm>
 #include <cstddef>
@@ -36,6 +36,8 @@
 #include "antb1/exec/physical_planner.h"
 #include "antb1/exec/profile.h"
 #include "antb1/io/parquet_table.h"
+#include "antb1/plan/catalog.h"
+#include "antb1/plan/join_kind.h"
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/sql_status.h"
 #include "antb1/plan/types.h"
@@ -761,8 +763,7 @@ constexpr plan::ColumnId kA{1};
 constexpr plan::ColumnId kB{2};
 constexpr plan::ColumnId kC{3};
 
-plan::LogicalNodePtr FullInput(plan::ColumnId id,
-                               const std::vector<std::optional<int64_t>>& values) {
+std::shared_ptr<plan::Table> KeyTable(const std::vector<std::optional<int64_t>>& values) {
   const auto schema = arrow::schema({arrow::field("k", arrow::int64())});
   arrow::Int64Builder builder;
   for (const auto& value : values) {
@@ -771,8 +772,13 @@ plan::LogicalNodePtr FullInput(plan::ColumnId id,
   const auto keys = builder.Finish().ValueOrDie();
   auto table = std::make_shared<plan::testing::FakeTable>(schema, keys->length());
   table->WithBatch(arrow::RecordBatch::Make(schema, keys->length(), {keys}));
+  return table;
+}
+
+plan::LogicalNodePtr KeyInput(plan::ColumnId id,
+                              const std::vector<std::optional<int64_t>>& values) {
   return Node(
-      plan::ScanNode{.table = std::move(table), .table_name = "t", .fields = {0}, .ids = {id}});
+      plan::ScanNode{.table = KeyTable(values), .table_name = "t", .fields = {0}, .ids = {id}});
 }
 
 plan::LogicalNodePtr FullJoin(plan::LogicalNodePtr left, plan::LogicalNodePtr right,
@@ -785,8 +791,8 @@ plan::LogicalNodePtr FullJoin(plan::LogicalNodePtr left, plan::LogicalNodePtr ri
                                                            .keys = {key}}));
 }
 
-void ExpectFullBag(const plan::LogicalNodePtr& root, Rows expected) {
-  auto actual = RunPlan(root, 3);
+void ExpectBag(const plan::LogicalNodePtr& root, Rows expected) {
+  auto actual = RunPlan(root, plan::OutputIds(*root).size());
   ASSERT_TRUE(actual.ok()) << actual.status();
   std::ranges::sort(*actual);
   std::ranges::sort(expected);
@@ -794,9 +800,9 @@ void ExpectFullBag(const plan::LogicalNodePtr& root, Rows expected) {
 }
 
 TEST_F(JoinTest, FullJoinRotationPreservesDuplicatesAndPadding) {
-  const auto a = FullInput(kA, {7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 9, std::nullopt});
-  const auto b = FullInput(kB, {7, 8});
-  const auto c = FullInput(kC, {7, 7, 6, std::nullopt});
+  const auto a = KeyInput(kA, {7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 9, std::nullopt});
+  const auto b = KeyInput(kB, {7, 8});
+  const auto c = KeyInput(kC, {7, 7, 6, std::nullopt});
   const auto input = FullJoin(FullJoin(a, b, kA, kB), c, kB, kC);
   plan::RowEstimates estimates;
   const auto result = plan::SearchDirectedJoins(input, estimates);
@@ -816,23 +822,118 @@ TEST_F(JoinTest, FullJoinRotationPreservesDuplicatesAndPadding) {
                 {"null", "null", "null"},
                 {"null", "null", "null"}};
   expected.insert(expected.end(), 20, {"7", "7", "7"});
-  ExpectFullBag(input, expected);
-  ExpectFullBag(result.root, expected);
+  ExpectBag(input, expected);
+  ExpectBag(result.root, expected);
 }
 
 TEST_F(JoinTest, FullJoinNullEqualKeyMatchesPaddingWhenMiddleInputIsEmpty) {
-  const auto a = FullInput(kA, {std::nullopt});
-  const auto b = FullInput(kB, {});
-  const auto c = FullInput(kC, {std::nullopt});
+  const auto a = KeyInput(kA, {std::nullopt});
+  const auto b = KeyInput(kB, {});
+  const auto c = KeyInput(kC, {std::nullopt});
   const auto input = FullJoin(FullJoin(a, b, kA, kB), c, kB, kC, /*null_equal=*/true);
   const auto rotated = FullJoin(a, FullJoin(b, c, kB, kC, /*null_equal=*/true), kA, kB);
   // Only the original can match C to the NULL that stands in for B.
-  ExpectFullBag(input, {{"null", "null", "null"}});
-  ExpectFullBag(rotated, {{"null", "null", "null"}, {"null", "null", "null"}});
+  ExpectBag(input, {{"null", "null", "null"}});
+  ExpectBag(rotated, {{"null", "null", "null"}, {"null", "null", "null"}});
   plan::RowEstimates estimates;
   const auto result = plan::SearchDirectedJoins(input, estimates);
   EXPECT_FALSE(result.search);
   EXPECT_EQ(result.root, input);
+}
+
+// B duplicates the probe 1 and preserves the NULL probe via a NULL-safe inner key.
+// The lookup in C uses ordinary equality on A alone, so it can precede that fanout.
+void ExpectEarlyLookup(plan::JoinKind kind, const std::vector<std::optional<int64_t>>& witnesses,
+                       const Rows& expected) {
+  SCOPED_TRACE(::testing::PrintToString(witnesses));
+  constexpr plan::ColumnId kMark{4};
+  const auto mark = plan::Traits(kind).appends_mark ? kMark : plan::kNoColumnId;
+  const auto ab = Node(plan::JoinNode{.left = KeyInput(kA, {1, 2, std::nullopt}),
+                                      .right = KeyInput(kB, {1, 1, 2, std::nullopt}),
+                                      .keys = {{.left = {.id = kA, .name = "k"},
+                                                .right = {.id = kB, .name = "k"},
+                                                .null_equal = true}}});
+  const auto input = plan::ResolveSubtreePositions(Node(
+      plan::JoinNode{.kind = kind,
+                     .left = ab,
+                     .right = KeyInput(kC, witnesses),
+                     .keys = {{.left = {.id = kA, .name = "k"}, .right = {.id = kC, .name = "k"}}},
+                     .mark = mark}));
+  plan::RowEstimates estimates;
+  const auto result = plan::SearchDirectedJoins(input, estimates);
+  ASSERT_EQ(result.search, plan::DPhypStatus::kComplete);
+  EXPECT_LT(result.best_cost, result.input_cost);
+  EXPECT_EQ(plan::OutputIds(*result.root), plan::OutputIds(*input));
+  auto root = result.root;
+  if (const auto* project = std::get_if<plan::ProjectNode>(root.get())) {
+    root = project->input;
+  }
+  const auto* join = std::get_if<plan::JoinNode>(root.get());
+  ASSERT_NE(join, nullptr);
+  EXPECT_EQ(join->kind, plan::JoinKind::kInner);
+  ExpectBag(input, expected);
+  ExpectBag(result.root, expected);
+}
+
+TEST_F(JoinTest, MarkJoinKeepsTwoValuedExistenceAcrossFanout) {
+  ExpectEarlyLookup(
+      plan::JoinKind::kMark, {1, 1, std::nullopt},
+      {{"1", "1", "true"}, {"1", "1", "true"}, {"2", "2", "false"}, {"null", "null", "false"}});
+}
+
+TEST_F(JoinTest, MarkJoinPreservesDownstreamOrAfterUnnesting) {
+  plan::Catalog catalog;
+  ASSERT_TRUE(catalog.Register("a", KeyTable({1, 2, 3})).ok());
+  ASSERT_TRUE(catalog.Register("b", KeyTable({1, 1, 2, 3})).ok());
+  ASSERT_TRUE(catalog.Register("c", KeyTable({1})).ok());
+  const auto bound = plan::testing::BindSql(
+      "SELECT a.k FROM a JOIN b ON a.k = b.k "
+      "WHERE b.k = 2 OR EXISTS (SELECT 1 FROM c WHERE c.k = a.k)",
+      catalog);
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto input = plan::Optimized(*bound);
+  const auto* project = std::get_if<plan::ProjectNode>(input.root.get());
+  ASSERT_NE(project, nullptr);
+  const auto* filter = std::get_if<plan::FilterNode>(project->input.get());
+  ASSERT_NE(filter, nullptr);
+  const auto* compute = std::get_if<plan::ComputeNode>(filter->input.get());
+  ASSERT_NE(compute, nullptr);
+  const auto* mark = std::get_if<plan::JoinNode>(compute->input.get());
+  ASSERT_NE(mark, nullptr);
+  ASSERT_EQ(mark->kind, plan::JoinKind::kMark);
+
+  // Keep the bound OR expression and its filter unchanged across the reorder.
+  plan::RowEstimates estimates;
+  const auto result = plan::SearchDirectedJoins(compute->input, estimates);
+  ASSERT_EQ(result.search, plan::DPhypStatus::kComplete);
+  ASSERT_LT(result.best_cost, result.input_cost);
+  const auto computed = plan::WithInputs(*filter->input, {result.root});
+  const auto filtered = plan::WithInputs(*project->input, {computed});
+  const auto winner = plan::WithInputs(*input.root, {filtered});
+  // Both 2 and 3 have a false mark. The other disjunct keeps only 2.
+  const Rows expected{{"1"}, {"1"}, {"2"}};
+  ExpectBag(input.root, expected);
+  ExpectBag(winner, expected);
+}
+
+TEST_F(JoinTest, NullAwareMarkJoinKeepsAllThreeTruthValuesAcrossFanout) {
+  constexpr auto kKind = plan::JoinKind::kNullAwareMark;
+  ExpectEarlyLookup(
+      kKind, {1, 1},
+      {{"1", "1", "true"}, {"1", "1", "true"}, {"2", "2", "false"}, {"null", "null", "null"}});
+  ExpectEarlyLookup(
+      kKind, {1, std::nullopt},
+      {{"1", "1", "true"}, {"1", "1", "true"}, {"2", "2", "null"}, {"null", "null", "null"}});
+  ExpectEarlyLookup(
+      kKind, {},
+      {{"1", "1", "false"}, {"1", "1", "false"}, {"2", "2", "false"}, {"null", "null", "false"}});
+}
+
+TEST_F(JoinTest, NullAwareAntiJoinKeepsTheEmptyAndNullWitnessCasesAcrossFanout) {
+  constexpr auto kKind = plan::JoinKind::kNullAwareAnti;
+  ExpectEarlyLookup(kKind, {1, 1}, {{"2", "2"}});
+  ExpectEarlyLookup(kKind, {1, std::nullopt}, {});
+  ExpectEarlyLookup(kKind, {}, {{"1", "1"}, {"1", "1"}, {"2", "2"}, {"null", "null"}});
 }
 
 // A hand-built join whose key sides differ in type is malformed: INTEGER drivers against BIGINT

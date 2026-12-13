@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <limits>
 #include <map>
 #include <optional>
 #include <vector>
@@ -11,18 +12,31 @@
 
 namespace antb1::plan {
 
-// A direct alias keeps the producing input and the id that input exposes. Several
-// distinct output ids can refer to the same source, even across nested projections.
+// Visibility has separate bits for input occurrences and marks produced by joins.
+// Only input occurrences are vertices in the DPhyp graph.
+constexpr JoinMask MarkBit(std::size_t op) {
+  static_assert(2 * kSearchRelations <= std::numeric_limits<JoinMask>::digits);
+  return JoinVertex(op) << kSearchRelations;
+}
+
+// Direct aliases preserve the original source ID and producer, even across
+// nested projections. A mark belongs to its operator, never to its build scan.
 struct RegionColumn {
-  std::size_t input;
+  std::size_t producer;  // index into inputs, or into joins for a mark
   ColumnId source;
+  bool is_mark = false;
+
+  [[nodiscard]] JoinMask Visibility() const {
+    return is_mark ? MarkBit(producer) : JoinVertex(producer);
+  }
 };
 
 struct RegionResidual {
   JoinPredicateId predicate;
-  // Actual reads only. Zero still denotes a predicate owned by this join. It
-  // supplies no crossing edge and must not be dropped or applied at every split.
+  // Graph dependencies and the values actually read. A constant still belongs
+  // to this join even though it supplies no crossing edge.
   JoinMask inputs;
+  JoinMask reads;
 };
 
 // One original operator. The two masks identify its children, not just the columns
@@ -57,7 +71,8 @@ enum class JoinRegionMode { kInner, kDirected };
 [[nodiscard]] bool IsStrictFullJoin(const JoinNode& join);
 
 // Extract one bounded region at root, looking through direct projections.
-// Directed mode additionally includes LEFT, SEMI, ordinary ANTI and strict FULL.
+// Directed mode also includes LEFT, SEMI, ANTI, strict FULL, MARK and the
+// NULL-aware variants of MARK and ANTI.
 // Cross products, guarded joins and other operators remain opaque inputs. In
 // particular, crossing a filter needs a proof that changing its evaluation is safe.
 // Returns no region for a non-join root, an open or dependent plan, or an oversized

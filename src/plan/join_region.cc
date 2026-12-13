@@ -29,11 +29,20 @@ const JoinNode* RegionOperator(const LogicalNodePtr& node, JoinRegionMode mode) 
   if (join == nullptr || Guarded(*join) || (join->keys.empty() && join->residual.empty())) {
     return nullptr;
   }
+  if (join->kind == JoinKind::kInner) {
+    return join;
+  }
+  if (mode != JoinRegionMode::kDirected) {
+    return nullptr;
+  }
+  if (Traits(join->kind).null_aware) {
+    // HasResolvableColumns already rejects NULL-equal keys and residuals.
+    return join->build == BuildSide::kRight && join->keys.size() == 1 ? join : nullptr;
+  }
   const bool directed = join->kind == JoinKind::kLeft || join->kind == JoinKind::kSemi ||
-                        join->kind == JoinKind::kAnti || IsStrictFullJoin(*join);
-  return join->kind == JoinKind::kInner || (mode == JoinRegionMode::kDirected && directed)
-             ? join
-             : nullptr;
+                        join->kind == JoinKind::kAnti || join->kind == JoinKind::kMark ||
+                        IsStrictFullJoin(*join);
+  return directed ? join : nullptr;
 }
 
 // HasResolvableColumns checks visibility at each read before this walk. The map
@@ -69,7 +78,7 @@ class RegionBuilder {
     }
     region_.inputs.push_back(node);
     for (const ColumnId id : OutputIds(*node)) {
-      region_.columns.emplace(id, RegionColumn{.input = input, .source = id});
+      region_.columns.emplace(id, RegionColumn{.producer = input, .source = id});
     }
     return JoinVertex(input);
   }
@@ -92,8 +101,6 @@ class RegionBuilder {
     return child;
   }
 
-  JoinMask Producer(ColumnId id) const { return JoinVertex(region_.SourceOf(id).input); }
-
   JoinMask Join(const LogicalNodePtr& node, const JoinNode& join) {
     const JoinMask left = Visit(join.left);
     if (left == 0) {
@@ -105,17 +112,32 @@ class RegionBuilder {
     }
     RegionJoin op{.left = left, .right = right, .original = node};
     for (const JoinKey& key : join.keys) {
-      op.keys.emplace_back(Producer(key.left.id), Producer(key.right.id),
+      const auto& a = region_.SourceOf(key.left.id);
+      const auto& b = region_.SourceOf(key.right.id);
+      if (a.is_mark || b.is_mark) {
+        return 0;  // The executor cannot hash a BOOLEAN key.
+      }
+      op.keys.emplace_back(JoinVertex(a.producer), JoinVertex(b.producer),
                            JoinPredicateId{next_predicate_++});
     }
     for (const ExprPtr& expr : join.residual) {
       std::vector<ColumnId> reads;
       CollectColumnIds(*expr, reads);
-      JoinMask inputs = 0;
+      RegionResidual residual{.predicate = JoinPredicateId{next_predicate_++}};
       for (const ColumnId id : reads) {
-        inputs |= Producer(id);
+        const auto& column = region_.SourceOf(id);
+        residual.reads |= column.Visibility();
+        // Anchor a mark consumer to its producer's complete matching input.
+        // The visibility check also requires the operator itself to have fired.
+        residual.inputs |=
+            column.is_mark ? region_.joins[column.producer].right : JoinVertex(column.producer);
       }
-      op.residuals.push_back({.predicate = JoinPredicateId{next_predicate_++}, .inputs = inputs});
+      op.residuals.push_back(residual);
+    }
+    if (Traits(join.kind).appends_mark) {
+      region_.columns.emplace(
+          join.mark,
+          RegionColumn{.producer = region_.joins.size(), .source = join.mark, .is_mark = true});
     }
     region_.joins.push_back(std::move(op));
     return left | right;

@@ -104,9 +104,9 @@ TEST(InnerJoinInputsTest, WidensAKeyWithADistinctCountHintAndIgnoresUnusedUnsupp
   }
   const auto& t = region->SourceOf(bound->output.at(0).id);
   const auto& u = region->SourceOf(bound->output.at(1).id);
-  EXPECT_EQ(inputs->relations.at(t.input).rows, 100);
-  EXPECT_EQ(inputs->relations.at(u.input).rows, std::nullopt);
-  const auto& compute = std::get<ComputeNode>(*region->inputs.at(t.input));
+  EXPECT_EQ(inputs->relations.at(t.producer).rows, 100);
+  EXPECT_EQ(inputs->relations.at(u.producer).rows, std::nullopt);
+  const auto& compute = std::get<ComputeNode>(*region->inputs.at(t.producer));
   const auto& widened = inputs->columns.at(compute.ids.at(0));
   EXPECT_EQ(widened.column.type, LogicalType::kInteger);
   EXPECT_EQ(widened.domain, 100);

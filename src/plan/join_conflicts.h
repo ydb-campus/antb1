@@ -23,8 +23,8 @@ struct JoinEligibility {
   [[nodiscard]] bool Applies(JoinMask a, JoinMask b) const;
 };
 
-// CD-C for INNER, LEFT, SEMI, ordinary ANTI and strict FULL (ADR 0044). The result is in
-// region.joins order. Each operator keeps its complete bundle of predicates.
+// CD-C for the relational core and the MARK and NULL-aware extensions (ADR 0044).
+// The result is in region.joins order. Each operator keeps its complete bundle of predicates.
 [[nodiscard]] std::vector<JoinEligibility> DetectJoinConflicts(const JoinRegion& region);
 
 }  // namespace antb1::plan
