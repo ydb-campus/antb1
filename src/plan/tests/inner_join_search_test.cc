@@ -32,8 +32,9 @@ constexpr ColumnId kC{3};
 constexpr ColumnId kD{4};
 constexpr ColumnId kBx{5};
 constexpr ColumnId kCx{6};
+constexpr ColumnId kAx{7};
 
-const char* FieldName(ColumnId id) { return id == kBx || id == kCx ? "x" : "k"; }
+const char* FieldName(ColumnId id) { return id == kAx || id == kBx || id == kCx ? "x" : "k"; }
 
 // Only k has a known range when supplied. A second column x always has an unknown domain.
 LogicalNodePtr Scan(ColumnId k, std::optional<int64_t> rows,
@@ -170,6 +171,26 @@ TEST(InnerJoinSearchTest, PricesTheSideThatWillActuallyBeBuilt) {
   const auto& ca = Top(Top(result.root).left);
   EXPECT_EQ(ca.build, BuildSide::kRight);
   EXPECT_EQ(OutputIds(*ca.right), std::vector{kA});
+}
+
+TEST(InnerJoinSearchTest, KeepsInputWhenTheEmittedBuildSideErasesTheSaving) {
+  // AB has four rows. Each of A.x = C.k and B.x = C.k contributes a divisor
+  // of four to the subset model. It predicts one ABC row and builds ABC
+  // against two D rows, for a total of (4 + 4) + (1 + 4) + (2 + 1) = 16.
+  const auto ab = Join(Scan(kA, 4, 4, kAx), Scan(kB, 4, 4, kBx), kA, kB);
+  auto abc = Top(Join(ab, Scan(kC, 4, 4, kCx), kBx, kC));
+  abc.keys.push_back({.left = {.id = kAx, .name = "x"}, .right = {.id = kC, .name = "k"}});
+  const auto input = ResolveSubtreePositions(
+      Join(std::make_shared<const LogicalNode>(std::move(abc)), Scan(kD, 2), kCx, kD));
+  ASSERT_EQ(Top(input).build, BuildSide::kRight);
+  RowEstimates estimates;
+  const auto result = SearchInnerJoins(input, estimates);
+  ASSERT_EQ(result.search, DPhypStatus::kComplete);
+  // Emission uses one divisor per step, so ABC has four rows. Building D
+  // costs one more row than the memo predicted and ties the input exactly.
+  EXPECT_EQ(result.input_cost, 17);
+  EXPECT_EQ(result.best_cost, 17);
+  EXPECT_EQ(result.root, input);
 }
 
 TEST(InnerJoinSearchTest, DoesNotInferAcrossMixedNullSemantics) {
