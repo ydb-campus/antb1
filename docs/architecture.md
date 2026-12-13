@@ -76,8 +76,18 @@ Responsibilities:
   row, so it stays in place even when an empty join could skip it.
   The memo distinguishes applied operators, visible inputs and marks, estimated
   rows and whether the probe can stream. Both searches keep the original tree unless they find a strictly
-  cheaper complete plan. Only tests call these private entry points. SQL planning still uses the
-  binder's existing search.
+  cheaper complete plan.
+  With `--join-order dphyp`, `post_unnesting_search.cc` takes the binder's cost plan through unnesting,
+  group-filter pushdown, pruning and the dependency check before starting a second search. It tries
+  the largest eligible join region through direct projections. When a region is ineligible it looks
+  for independent regions below safe consumers. LIMIT, windows, unsafe expressions, order-sensitive
+  aggregates and guarded builds stop the walk. A single INNER keeps its binder build side. Search
+  allows up to 12 inputs, one million work units and 65,536 memo entries per region. Exceeding a limit keeps
+  the incoming tree for that region. Sharing checks protect reusable aggregates. A change refreshes
+  column demand before UNION aggregate placement. The tree from before the search remains available
+  for the existing single logical retry on a memory failure or rejected guarded build.
+  `cost` (the default) and `dpccp` keep the binder search alone. `greedy` retains its existing order.
+  See the [J9 comparison](dphyp-comparison.md) and [benchmark counters](benchmarks.md#comparing-join-orders).
   For a close hash-build decision in a fact-led join chain,
   the binder can scan a small filtered dimension's key and predicate columns and compare the selected keys with
   the fact row groups' footer ranges. Each bind allows up to 100,000 dimension rows and four dimension row groups

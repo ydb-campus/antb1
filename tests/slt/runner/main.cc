@@ -5,7 +5,7 @@
 //   antb1-slt complete --fixtures DIR --tables FILE FILE...
 //   antb1-slt pending --fixtures DIR --tables FILE [--redact] [--mutate KIND] FILE...
 //   antb1-slt diff --fixtures DIR --tables FILE --seed S --count N [--only I] [--shard K/N]
-//                  [--table NAME]...
+//                  [--table NAME]... [--join-order MODE]
 //                  [--redact] [--mutate KIND] [--target-percent P]
 //   antb1-slt queries --fixtures DIR --tables FILE [--redact] [--only LINE] [--mutate KIND] FILE
 //   antb1-slt clickbench --fixtures DIR --tables FILE --status FILE [--redact] [--only N]
@@ -58,6 +58,7 @@
 #include <CLI/CLI.hpp>
 
 #include "antb1/engine/session.h"
+#include "antb1/plan/plan_options.h"
 
 #include "answers.h"
 #include "antb1_engine.h"
@@ -98,6 +99,7 @@ struct Args {
   // and requires identical results.
   int threads = 1;
   int64_t batch_size = engine::SessionOptions{}.batch_size;
+  std::string join_order = "cost";
   std::optional<int> same_as_threads;
   std::vector<std::string> files;
   // diff
@@ -245,6 +247,7 @@ std::expected<std::unique_ptr<Engine>, std::string> MakeEngine(std::string_view 
     engine::SessionOptions options;
     options.threads = args.threads;
     options.batch_size = args.batch_size;
+    options.join_order = plan::ParseJoinOrder(args.join_order);
     if (!args.memory_limit.empty()) {
       options.memory_limit = ParseByteSize(args.memory_limit);
     }
@@ -408,6 +411,9 @@ void AddSetup(CLI::App* cmd, Args& args) {
       ->check(CLI::Range(1, engine::Session::kMaxThreads));
   cmd->add_option("--batch-size", args.batch_size, "antb1: rows per batch (default 65536)")
       ->check(CLI::Range(int64_t{1}, int64_t{1'073'741'824}));
+  cmd->add_option("--join-order", args.join_order, "antb1: join search mode")
+      ->default_val("cost")
+      ->check(CLI::IsMember(plan::kJoinOrderNames));
   cmd->add_option("--same-as-threads", args.same_as_threads,
                   "antb1: also run every query with this many threads; results must be identical")
       ->check(CLI::Range(1, engine::Session::kMaxThreads));
@@ -495,6 +501,9 @@ int Diff(const Args& args, std::vector<TableDef> tables, const std::string& comm
     mutating = MakeMutatingEngine(**antb1, *mutation);
   }
   std::string pixi_args;
+  if (args.join_order != "cost") {
+    pixi_args += " --join-order " + args.join_order;
+  }
   for (const auto& name : args.only_tables) {
     pixi_args += " --table " + name;
   }

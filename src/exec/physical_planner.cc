@@ -3803,6 +3803,21 @@ OperatorResult Profiled(OperatorResult op, const plan::LogicalNodePtr& node, Pro
   if (!op.ok() || slot == nullptr) {
     return op;
   }
+  // Compare a logical estimate only with the operator emitting that join's
+  // complete output. A PartUnion can wrap the same join, and the per-part
+  // probe under a RightJoin can emit just matches or mark build rows.
+  if (const auto* join = std::get_if<plan::JoinNode>(node.get());
+      join != nullptr && join->estimate) {
+    const auto& name = slot->name();
+    const bool sink =
+        name == "RightJoin" || name == "FusedSemiAntiJoin" || name == "SharedCandidateJoin";
+    const bool probe = (name == "HashJoin" || name == "PeriodLookup") &&
+                       (!slot->per_part() || !plan::EmitsBuildRows(join->kind, join->build));
+    if (sink || probe) {
+      // Rebuilding a pipeline for another part sees the same whole-join estimate.
+      slot->Max("estimated_rows", MetricUnit::kCount, *join->estimate);
+    }
+  }
   if (slot->detail().empty()) {
     slot->set_detail(plan::ExplainNode(*node));
   }

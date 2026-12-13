@@ -60,6 +60,7 @@ enum class DPhypStatus : std::uint8_t {
 
 struct DPhypResult {
   DPhypStatus status = DPhypStatus::kNoPlan;
+  std::size_t pairs = 0;    // Splits visited with both children solved, before orientation.
   std::size_t work = 0;     // Growth visits and attempted oriented combinations.
   std::size_t entries = 0;  // Solved masks, including leaves.
   // Present only on success. Index by mask, starting reconstruction at memo.back().

@@ -30,21 +30,24 @@ struct BenchSettings {
   std::string queries_file;
   int tries = 3;
   bool drop_caches = false;  // before the first try of every query (else the run is lukewarm)
-  std::string machine;       // empty: this host (DefaultMachine())
-  std::string git_sha;       // empty: unknown (null in the JSON)
-  std::string out;           // the JSON file, or "-" for stdout
+  bool plan_stats = false;
+  std::string machine;  // empty: this host (DefaultMachine())
+  std::string git_sha;  // empty: unknown (null in the JSON)
+  std::string out;      // the JSON file, or "-" for stdout
 };
 
 struct BenchQuery {
   std::vector<std::optional<double>> seconds;  // one per try; all std::nullopt when it failed
   arrow::Status error;                         // why it failed (OK when it ran)
+  std::vector<std::string> plan_stats;  // with --plan-stats, redacted JSON per successful try
 };
 
 struct BenchReport {
   std::string date;
   std::string machine;
   std::string git_sha;
-  bool cold = false;  // page cache dropped before every query's first try
+  std::string join_order;  // set only with --plan-stats
+  bool cold = false;       // page cache dropped before every query's first try
   int tries = 0;
   int64_t batch_size = 0;
   int threads = 0;

@@ -1,7 +1,11 @@
 #pragma once
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <string_view>
+#include <utility>
 
 #include <arrow/memory_pool.h>
 
@@ -26,6 +30,42 @@ enum class JoinOrderSearch : std::uint8_t {
   // ADR 0022's rule throughout: the largest relation probes, then the neighbour whose own join is
   // smallest. One join at a time, with no account of what the order costs as a whole.
   kGreedy,
+  // ADR 0044, J9. Both start with the current cost order. Only DPhyp
+  // searches the decorrelated plan again after logical rewrites.
+  kDPccp,
+  kDPhyp,
+};
+
+inline constexpr std::array<std::pair<std::string_view, JoinOrderSearch>, 4> kJoinOrderNames{{
+    {"cost", JoinOrderSearch::kCost},
+    {"greedy", JoinOrderSearch::kGreedy},
+    {"dpccp", JoinOrderSearch::kDPccp},
+    {"dphyp", JoinOrderSearch::kDPhyp},
+}};
+
+constexpr std::optional<JoinOrderSearch> ParseJoinOrder(std::string_view name) {
+  for (const auto& [label, mode] : kJoinOrderNames) {
+    if (name == label) {
+      return mode;
+    }
+  }
+  return std::nullopt;
+}
+
+// Statement totals for the optional benchmark diagnostics. Work includes
+// discarded trials. Changed counts only replacements retained after sharing.
+struct JoinSearchStats {
+  int64_t search_ns = 0;
+  std::size_t pairs = 0;
+  std::size_t work = 0;
+  std::size_t entries = 0;
+  std::size_t completed = 0;
+  std::size_t changed = 0;
+  std::size_t declined = 0;
+  std::size_t no_plan = 0;
+  std::size_t vertex_limit = 0;
+  std::size_t work_limit = 0;
+  std::size_t memo_limit = 0;
 };
 
 struct BindOptions {
@@ -44,6 +84,8 @@ struct BindOptions {
   std::optional<int64_t> memory_limit;
   // Pool for bounded table reads during binding. It must outlive the bind.
   arrow::MemoryPool* bind_pool = arrow::default_memory_pool();
+  // Optional caller-owned counters for the duration of planning.
+  JoinSearchStats* join_search_stats = nullptr;
 };
 
 }  // namespace antb1::plan

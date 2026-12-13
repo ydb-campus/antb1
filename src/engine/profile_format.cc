@@ -327,6 +327,9 @@ void Write(const Drawn& drawn, std::string_view prefix, bool last, bool root, bo
       line += std::format(" self={}", Duration(SelfTime(node)));
     }
     for (const exec::ProfileMetric& metric : DisplayMetrics(node, drawn.abandoned)) {
+      if (metric.name == "estimated_rows") {
+        continue;  // Planner estimate for JSON comparisons. Text shows run counters.
+      }
       line += std::format(" {}={}", metric.name, MetricText(metric));
     }
     line += ']';

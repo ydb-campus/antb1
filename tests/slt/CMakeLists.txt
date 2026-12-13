@@ -94,6 +94,15 @@ endforeach()
 # Parallel execution (label parallel, docs/adr/0013-parallel-execution.md): every case file on 4 engine threads,
 # with batches of 1000 rows so that parts span several batches. Every result must equal the 1-thread result
 # byte for byte, before any sorting (antb1-slt --same-as-threads), and the expectations as usual.
+set(
+  _parallel_slt
+  --threads
+  4
+  --same-as-threads
+  1
+  --batch-size
+  1000
+)
 foreach(area_dir IN LISTS _areas)
   if(IS_DIRECTORY "${area_dir}")
     get_filename_component(_area "${area_dir}" NAME)
@@ -101,23 +110,28 @@ foreach(area_dir IN LISTS _areas)
     foreach(file IN LISTS _files)
       get_filename_component(_stem "${file}" NAME_WE)
       set(_name "parallel.${_area}.${_stem}")
-      antb1_slt_args(
-        _args
-        ${_name}
-        --engine
-        antb1
-        --threads
-        4
-        --same-as-threads
-        1
-        --batch-size
-        1000
-      )
+      antb1_slt_args(_args ${_name} --engine antb1 ${_parallel_slt})
       add_test(NAME ${_name} COMMAND antb1-slt run ${_args} "${file}")
       set_tests_properties(
         ${_name}
         PROPERTIES LABELS parallel FIXTURES_REQUIRED antb1_fixtures TIMEOUT 300
       )
+      # ADR 0044: repeat the join and subquery files against the same expectations
+      # and with the same serial and parallel settings after post-unnesting search.
+      if(_area STREQUAL "joins" OR _area STREQUAL "subqueries")
+        foreach(_label slt parallel)
+          set(_name "${_label}.dphyp.${_area}.${_stem}")
+          antb1_slt_args(_args ${_name} --engine antb1 --join-order dphyp)
+          if(_label STREQUAL "parallel")
+            list(APPEND _args ${_parallel_slt})
+          endif()
+          add_test(NAME ${_name} COMMAND antb1-slt run ${_args} "${file}")
+          set_tests_properties(
+            ${_name}
+            PROPERTIES LABELS ${_label} FIXTURES_REQUIRED antb1_fixtures TIMEOUT 300
+          )
+        endforeach()
+      endif()
     endforeach()
   endif()
 endforeach()
@@ -260,15 +274,6 @@ if(ANTB1_HAVE_DUCKDB)
     diff.decimal
     PROPERTIES LABELS diff FIXTURES_REQUIRED antb1_fixtures TIMEOUT 300
   )
-  antb1_slt_args(_args diff.star)
-  add_test(
-    NAME diff.star
-    COMMAND antb1-slt diff ${_args} ${_star_tables} --seed 20261005 --count 300
-  )
-  set_tests_properties(
-    diff.star
-    PROPERTIES LABELS diff FIXTURES_REQUIRED antb1_fixtures TIMEOUT 300
-  )
   # The same queries (seed) on 4 threads with 700-row batches: DuckDB's answers, and the 1-thread results byte for
   # byte. (Seed 20260929 makes DuckDB itself leak under ASan: MIN of VARCHAR with GROUP BY and LIMIT.) In two
   # interleaved halves of the 300 queries (--shard), since the whole took 200 to 300 seconds under ASan against the
@@ -293,11 +298,21 @@ if(ANTB1_HAVE_DUCKDB)
       PROPERTIES LABELS parallel FIXTURES_REQUIRED antb1_fixtures TIMEOUT 300
     )
   endforeach()
-  # diff.star on 4 threads with 97-row batches, fewer than the rows of every part of trips and shifts, so that a part
-  # spans several batches.
-  antb1_slt_args(
-    _args
-    parallel.diff.star
+  # Same star queries on both searches. The parallel run uses 97-row batches,
+  # fewer than the rows of every part of trips and shifts, so a part spans several batches.
+  function(antb1_add_star_diff name label)
+    antb1_slt_args(_args ${name} ${ARGN})
+    add_test(
+      NAME ${name}
+      COMMAND antb1-slt diff ${_args} ${_star_tables} --seed 20261005 --count 300
+    )
+    set_tests_properties(
+      ${name}
+      PROPERTIES LABELS ${label} FIXTURES_REQUIRED antb1_fixtures TIMEOUT 300
+    )
+  endfunction()
+  set(
+    _parallel_star
     --threads
     4
     --same-as-threads
@@ -305,14 +320,10 @@ if(ANTB1_HAVE_DUCKDB)
     --batch-size
     97
   )
-  add_test(
-    NAME parallel.diff.star
-    COMMAND antb1-slt diff ${_args} ${_star_tables} --seed 20261005 --count 300
-  )
-  set_tests_properties(
-    parallel.diff.star
-    PROPERTIES LABELS parallel FIXTURES_REQUIRED antb1_fixtures TIMEOUT 300
-  )
+  antb1_add_star_diff(diff.star diff)
+  antb1_add_star_diff(diff.dphyp.star diff --join-order dphyp)
+  antb1_add_star_diff(parallel.diff.star parallel ${_parallel_star})
+  antb1_add_star_diff(parallel.dphyp.diff.star parallel ${_parallel_star} --join-order dphyp)
 
   # Self-tests: the differential test must catch every corruption of antb1's results. They run over the 16
   # tables tables.txt held before ADR 0037's PF1, in its order: the generator draws over the tables it is
@@ -386,6 +397,29 @@ if(ANTB1_HAVE_DUCKDB)
       COMMAND $<TARGET_FILE:antb1-slt> diff ${_args}
     )
   endforeach()
+
+  # The short replay command must select the same planner as the failed comparison.
+  set(_name harness.diff.dphyp_repro)
+  antb1_slt_args(
+    _args
+    ${_name}
+    --seed
+    1
+    --count
+    12
+    --mutate
+    value
+    --join-order
+    dphyp
+    ${_mutate_tables}
+  )
+  antb1_add_expect_test(
+    ${_name}
+    LABELS harness
+    FIXTURES_REQUIRED antb1_fixtures
+    REQUIRE "ANTB1_DIFF_SEED=1 ANTB1_DIFF_ONLY=[0-9]+ pixi run diff-random --join-order dphyp"
+    COMMAND $<TARGET_FILE:antb1-slt> diff ${_args}
+  )
 
   # Redaction canary: the only table is named after a sentinel (it appears in the SQL only) and antb1's
   # first value becomes a sentinel; a redacted report prints neither, nor any SQL.

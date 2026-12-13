@@ -1,0 +1,361 @@
+#include "../post_unnesting_search.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <format>
+#include <memory>
+#include <optional>
+#include <string>
+#include <variant>
+
+#include <arrow/api.h>
+#include <gtest/gtest.h>
+
+#include "antb1/plan/binder.h"
+#include "antb1/plan/catalog.h"
+#include "antb1/plan/explain.h"
+#include "antb1/plan/logical_plan.h"
+#include "antb1/plan/optimizer.h"
+#include "antb1/plan/plan_options.h"
+#include "antb1/plan/shared_sub_plans.h"
+#include "antb1/sql/parser.h"
+
+#include "../unnesting.h"
+#include "plan_test_util.h"
+
+namespace antb1::plan {
+namespace {
+
+Catalog FanoutCatalog(int64_t trips = 400) {
+  Catalog catalog;
+  const auto add = [&](const char* name, int64_t rows) {
+    auto table = std::make_shared<testing::FakeTable>(
+        arrow::schema({arrow::field("k", arrow::int64()), arrow::field("v", arrow::int64())}),
+        rows);
+    for (const int field : {0, 1}) {
+      table->WithStats(0, field, {.min = 0, .max = std::min<int64_t>(rows, 100) - 1, .rows = rows});
+    }
+    EXPECT_TRUE(catalog.Register(name, table).ok());
+  };
+  add("people", 100);
+  add("trips", trips);
+  add("visits", 200);
+  add("picked", 2);
+  return catalog;
+}
+
+TEST(PostUnnestingSearchTest, BothComparisonModesBindWithTheExistingCostSearch) {
+  // Greedy starts with trips. DPccp reduces people through picked first.
+  const auto stmt = sql::Parse(
+      "SELECT a.k, b.k, c.k FROM people a JOIN trips b ON a.k = b.k "
+      "JOIN picked c ON a.v = c.k");
+  ASSERT_TRUE(stmt.has_value()) << stmt.error().message;
+  const auto catalog = FanoutCatalog();
+  const auto cost = Bind(*stmt, catalog);
+  const auto greedy = Bind(*stmt, catalog, {.join_order = JoinOrderSearch::kGreedy});
+  ASSERT_TRUE(cost.ok()) << cost.status();
+  ASSERT_TRUE(greedy.ok()) << greedy.status();
+  ASSERT_NE(Explain(*cost), Explain(*greedy));
+  for (const auto mode : {JoinOrderSearch::kDPccp, JoinOrderSearch::kDPhyp}) {
+    JoinSearchStats stats;
+    const auto bound = Bind(*stmt, catalog, {.join_order = mode, .join_search_stats = &stats});
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    EXPECT_EQ(Explain(*bound), Explain(*cost));
+    EXPECT_EQ(stats.completed, 0U);
+  }
+}
+
+constexpr auto kFanout =
+    " FROM people a JOIN trips b ON a.k = b.k "
+    "WHERE EXISTS (SELECT 1 FROM visits d WHERE d.k = a.v)";
+
+TEST(PostUnnestingSearchTest, MovesExistenceBeforeFanoutAndKeepsTheOriginalRetry) {
+  const auto query = std::string{"SELECT a.k AS person, b.k AS trip"} + kFanout;
+  const auto stmt = sql::Parse(query);
+  ASSERT_TRUE(stmt.has_value()) << stmt.error().message;
+  const auto catalog = FanoutCatalog();
+  for (const int64_t ratio : {100, 300}) {
+    SCOPED_TRACE(ratio);
+    JoinSearchStats stats;
+    const BindOptions options{.build_side_ratio = ratio,
+                              .join_order = JoinOrderSearch::kDPhyp,
+                              .memory_limit = 1'000'000,
+                              .join_search_stats = &stats};
+    const auto bound = Bind(*stmt, catalog, options);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    ASSERT_NE(FirstDependentJoin(bound->root), nullptr);
+    const auto cost = Optimize(*bound, {.build_side_ratio = ratio});
+    ASSERT_TRUE(cost.ok()) << cost.status();
+    ASSERT_NE(testing::FirstJoin(*cost), nullptr);
+    ASSERT_EQ(testing::FirstJoin(*cost)->kind, JoinKind::kSemi);
+    auto control = options;
+    control.join_order = JoinOrderSearch::kDPccp;
+    const auto dpccp = Optimize(*bound, control);
+    ASSERT_TRUE(dpccp.ok()) << dpccp.status();
+    EXPECT_EQ(Explain(*dpccp), Explain(*cost));
+    EXPECT_EQ(stats.completed, 0U);
+
+    LogicalPlan fallback;
+    const auto winner = Optimize(*bound, options, &fallback);
+    ASSERT_TRUE(winner.ok()) << winner.status();
+    ASSERT_NE(fallback.root, nullptr);
+    EXPECT_EQ(Explain(fallback), Explain(*cost));
+    const auto check_output = [&](const LogicalPlan& plan) {
+      EXPECT_EQ(FirstDependentJoin(plan.root), nullptr);
+      EXPECT_EQ(PositionMismatch(plan), std::nullopt);
+      EXPECT_EQ(OutputIds(*plan.root), OutputIds(*bound->root));
+      EXPECT_EQ(ExplainOutput(plan), ExplainOutput(*bound));
+    };
+    check_output(*winner);
+    check_output(fallback);
+    EXPECT_EQ(stats.completed, 1U);
+    EXPECT_EQ(stats.changed, 1U);
+    EXPECT_GT(stats.pairs, 0U);
+    EXPECT_GT(stats.entries, 0U);
+    const auto* inner = testing::FirstJoin(*winner);
+    ASSERT_NE(inner, nullptr);
+    ASSERT_EQ(inner->kind, JoinKind::kInner) << Explain(*winner);
+    const auto* semi = std::get_if<JoinNode>(inner->left.get());
+    if (semi == nullptr) {
+      semi = std::get_if<JoinNode>(inner->right.get());
+    }
+    ASSERT_NE(semi, nullptr) << Explain(*winner);
+    ASSERT_EQ(semi->kind, JoinKind::kSemi);
+    // The new SEMI compares 100 people against 200 visits. Only the
+    // default ratio makes it build the smaller preserved side.
+    EXPECT_EQ(semi->build, ratio == 100 ? BuildSide::kLeft : BuildSide::kRight);
+    EXPECT_EQ(semi->estimate, 100);
+
+    stats = {};
+    const auto again = Optimize(*winner, options, &fallback);
+    ASSERT_TRUE(again.ok()) << again.status();
+    EXPECT_EQ(Explain(*again), Explain(*winner));
+    EXPECT_EQ(stats.changed, 0U);
+    EXPECT_EQ(fallback.root, nullptr);
+  }
+}
+
+TEST(PostUnnestingSearchTest, KeepsTheInputOrderForLimitsOffsetsAndRowNumbers) {
+  const auto catalog = FanoutCatalog();
+  const auto query = std::string{"SELECT a.k"} + kFanout;
+  const auto window =
+      std::string{"SELECT a.k, ROW_NUMBER() OVER (PARTITION BY a.k ORDER BY b.v)"} + kFanout;
+  const auto sorted = query + " ORDER BY a.k";
+  const auto ordered = testing::BindSql(sorted, catalog);
+  ASSERT_TRUE(ordered.ok()) << ordered.status();
+  JoinSearchStats sort_stats;
+  const auto result_with_sort =
+      Optimize(*ordered, {.join_order = JoinOrderSearch::kDPhyp, .join_search_stats = &sort_stats});
+  ASSERT_TRUE(result_with_sort.ok()) << result_with_sort.status();
+  EXPECT_EQ(sort_stats.changed, 1U);
+  EXPECT_EQ(PositionMismatch(*result_with_sort), std::nullopt);
+  for (const auto& sql : {query + " LIMIT 1", query + " OFFSET 1", sorted + " LIMIT 1", window}) {
+    SCOPED_TRACE(sql);
+    const auto bound = testing::BindSql(sql, catalog);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto cost = Optimized(*bound);
+    JoinSearchStats stats;
+    const auto result =
+        Optimize(*bound, {.join_order = JoinOrderSearch::kDPhyp, .join_search_stats = &stats});
+    ASSERT_TRUE(result.ok()) << result.status();
+    EXPECT_EQ(Explain(*result), Explain(cost));
+    EXPECT_EQ(stats.changed, 0U);
+    EXPECT_EQ(PositionMismatch(*result), std::nullopt);
+  }
+}
+
+TEST(PostUnnestingSearchTest, RetriesWhenOnlyOneReaderCanReorderASharedAggregate) {
+  // The repeated scan is large enough to materialize the group. Only the
+  // first reader can move the SEMI. The second must keep its original order.
+  const auto sql = std::string{"WITH g AS (SELECT a.k AS k, COUNT(*) AS n"} + kFanout +
+                   " GROUP BY a.k) SELECT x.n, y.n FROM g x JOIN "
+                   "(SELECT k, n FROM g ORDER BY k LIMIT 1) y ON x.k = y.k";
+  const auto bound = testing::BindSql(sql, FanoutCatalog(20'000'000));
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto control = Optimized(*bound);
+  const auto groups = MaterializableSubPlans(control);
+  ASSERT_EQ(groups.size(), 1U) << Explain(control);
+  ASSERT_EQ(groups.front().members.size(), 2U);
+  JoinSearchStats stats;
+  const BindOptions options{.join_order = JoinOrderSearch::kDPhyp, .join_search_stats = &stats};
+  RowEstimates estimates;
+  auto trial = control;
+  trial.root = SearchJoinRegions(control.root, estimates, options, {});
+  ASSERT_EQ(stats.changed, 1U);
+  EXPECT_TRUE(MaterializableSubPlans(trial).empty());
+  const auto winner = Optimize(*bound, options);
+  ASSERT_TRUE(winner.ok()) << winner.status();
+  EXPECT_GT(stats.completed, 0U);
+  EXPECT_EQ(stats.changed, 0U);
+  EXPECT_EQ(Explain(*winner), Explain(control));
+  EXPECT_EQ(MaterializableSubPlans(*winner).size(), 1U);
+}
+
+TEST(PostUnnestingSearchTest, SingleInnerKeepsTheBindersBuildSide) {
+  const auto bound =
+      testing::BindSql("SELECT a.k FROM people a JOIN trips b ON a.k = b.k", FanoutCatalog());
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto input = Optimized(*bound);
+  const auto& project = std::get<ProjectNode>(*input.root);
+  auto join = std::get<JoinNode>(*project.input);
+  // Deliberately keep the larger input as the build. Only the binder
+  // decides this binary case, even if the second model would flip it.
+  join.build = BuildSide::kRight;
+  const auto binary = std::make_shared<const LogicalNode>(join);
+  RowEstimates estimates;
+  JoinSearchStats stats;
+  const auto kept = SearchJoinRegions(binary, estimates, {.join_search_stats = &stats}, {});
+  EXPECT_EQ(kept, binary);
+  EXPECT_EQ(stats.completed, 0U);
+  EXPECT_EQ(stats.declined, 1U);
+}
+
+TEST(PostUnnestingSearchTest, SearchesIndependentBranchesWithoutEnteringProtectedProducers) {
+  const auto branch = std::string{"SELECT a.k AS k"} + kFanout;
+  const auto bound = testing::BindSql(branch + " UNION ALL " + branch, FanoutCatalog());
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto input = Optimized(*bound);
+  const auto& branches = std::get<UnionAllNode>(*input.root).inputs;
+  ASSERT_EQ(branches.size(), 2U);
+  const auto& first = std::get<ProjectNode>(*branches[0]);
+  RowEstimates estimates;
+  JoinSearchStats stats;
+  const BindOptions options{.join_order = JoinOrderSearch::kDPhyp, .join_search_stats = &stats};
+  const auto next = SearchJoinRegions(input.root, estimates, options, {first.input.get()});
+  const auto& after = std::get<UnionAllNode>(*next).inputs;
+  EXPECT_EQ(after[0], branches[0]);
+  EXPECT_NE(after[1], branches[1]);
+  EXPECT_EQ(stats.completed, 1U);
+  EXPECT_EQ(stats.changed, 1U);
+  EXPECT_EQ(OutputIds(*next), OutputIds(*input.root));
+  EXPECT_EQ(PositionMismatch({.root = next, .output = input.output}), std::nullopt);
+  const auto both = Optimize(*bound, options);
+  ASSERT_TRUE(both.ok()) << both.status();
+  EXPECT_EQ(stats.completed, 2U);
+  EXPECT_EQ(stats.changed, 2U);
+  EXPECT_EQ(PositionMismatch(*both), std::nullopt);
+}
+
+TEST(PostUnnestingSearchTest, DeclinedOuterRegionStillSearchesASafeChild) {
+  const auto bound = testing::BindSql(std::string{"SELECT a.k"} + kFanout, FanoutCatalog());
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto input = Optimized(*bound);
+  const auto& lookup = std::get<ProjectNode>(*input.root).input;
+  const auto& semi = std::get<JoinNode>(*lookup);
+  // An unconnected input cannot join the region. Keep the cross step
+  // and optimize its independent left input unless the step is guarded.
+  constexpr ColumnId kExtra{999};
+  auto extra = std::get<ScanNode>(*semi.right);
+  extra.fields = {0};
+  extra.ids = {kExtra};
+  JoinNode cross{.left = input.root, .right = std::make_shared<const LogicalNode>(extra)};
+  RowEstimates estimates;
+  JoinSearchStats stats;
+  const BindOptions options{.join_order = JoinOrderSearch::kDPhyp, .join_search_stats = &stats};
+  const auto original = std::make_shared<const LogicalNode>(cross);
+  const auto next = SearchJoinRegions(original, estimates, options, {});
+  EXPECT_NE(next, original);
+  EXPECT_EQ(stats.declined, 1U);
+  EXPECT_EQ(stats.completed, 1U);
+  EXPECT_EQ(stats.changed, 1U);
+  EXPECT_EQ(OutputIds(*next), OutputIds(*original));
+  EXPECT_EQ(std::get<JoinNode>(*next).right, cross.right);
+  cross.build_row_limit = 5;
+  const auto guarded = std::make_shared<const LogicalNode>(cross);
+  stats = {};
+  EXPECT_EQ(SearchJoinRegions(guarded, estimates, options, {}), guarded);
+  EXPECT_EQ(stats.completed, 0U);
+}
+
+TEST(PostUnnestingSearchTest, ExhaustionKeepsTheWholeRegionAndReportsTheReason) {
+  const auto bound = testing::BindSql(std::string{"SELECT a.k"} + kFanout, FanoutCatalog());
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto input = Optimized(*bound);
+  RowEstimates estimates;
+  JoinSearchStats stats;
+  const BindOptions options{.join_order = JoinOrderSearch::kDPhyp, .join_search_stats = &stats};
+  EXPECT_EQ(SearchJoinRegions(input.root, estimates, options, {}, {.max_work = 1}), input.root);
+  EXPECT_EQ(stats.work_limit, 1U);
+  EXPECT_EQ(stats.work, 1U);
+  EXPECT_EQ(stats.completed, 0U);
+  stats = {};
+  EXPECT_EQ(SearchJoinRegions(input.root, estimates, options, {}, {.max_entries = 2}), input.root);
+  EXPECT_EQ(stats.memo_limit, 1U);
+  EXPECT_EQ(stats.entries, 2U);
+  EXPECT_EQ(stats.changed, 0U);
+  // A grouped input hides a smaller eligible region. A vertex stop must
+  // keep it intact too, without attempting searches inside the input.
+  std::string sql = std::string{"SELECT a.k FROM (SELECT a.k AS k"} + kFanout + " GROUP BY a.k) a";
+  for (int i = 0; i < 12; ++i) {
+    sql += std::format(" JOIN trips t{0} ON a.k = t{0}.k", i);
+  }
+  const auto large = testing::BindSql(sql, FanoutCatalog());
+  ASSERT_TRUE(large.ok()) << large.status();
+  stats = {};
+  const auto outer = Optimized(*large);
+  EXPECT_EQ(SearchJoinRegions(outer.root, estimates, options, {}), outer.root);
+  EXPECT_EQ(stats.vertex_limit, 1U);
+  EXPECT_EQ(stats.work, 0U);
+  EXPECT_EQ(stats.entries, 0U);
+}
+
+TEST(PostUnnestingSearchTest, DeclinedPreservedBuildKeepsItsStreamingProbe) {
+  auto catalog = FanoutCatalog();
+  const auto add = [&](const char* name, int64_t rows) {
+    auto table = std::make_shared<testing::FakeTable>(
+        arrow::schema({arrow::field("k", arrow::int64()), arrow::field("v", arrow::int64())}),
+        rows);
+    table->WithStats(0, 0, {.min = 1, .max = 1, .rows = rows});
+    table->WithStats(0, 1, {.min = 100, .max = 199, .rows = rows});
+    EXPECT_TRUE(catalog.Register(name, table).ok());
+  };
+  add("repeated_a", 100);
+  add("repeated_b", 50);
+  const auto bound = testing::BindSql(
+      "SELECT a.k FROM repeated_a a JOIN repeated_b b ON a.k = b.k "
+      "WHERE EXISTS (SELECT 1 FROM visits d WHERE d.k = a.v)",
+      catalog);
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto probe = Optimized(*bound);
+  const auto* original = testing::FirstJoin(probe);
+  ASSERT_NE(original, nullptr);
+  ASSERT_EQ(original->kind, JoinKind::kSemi);
+  ASSERT_EQ(original->build, BuildSide::kRight);
+
+  // Alone the probe wins by checking existence before the 5,000-row fanout.
+  // The new INNER probes a SEMI sink, ending the streaming pipeline.
+  RowEstimates estimates;
+  JoinSearchStats stats;
+  const BindOptions options{.join_order = JoinOrderSearch::kDPhyp, .join_search_stats = &stats};
+  const LogicalPlan winner{.root = SearchJoinRegions(probe.root, estimates, options, {}),
+                           .output = probe.output};
+  ASSERT_EQ(stats.changed, 1U);
+  const auto* inner = testing::FirstJoin(winner);
+  ASSERT_NE(inner, nullptr);
+  ASSERT_EQ(inner->kind, JoinKind::kInner);
+  const auto& input = inner->build == BuildSide::kRight ? inner->left : inner->right;
+  const auto* sink = std::get_if<JoinNode>(input.get());
+  ASSERT_NE(sink, nullptr);
+  ASSERT_TRUE(EmitsBuildRows(sink->kind, sink->build));
+
+  // The parent must still check its left build. A non-streaming right input
+  // would force a right build, whose empty result could skip the checked cast.
+  const auto checked =
+      testing::BindSql("SELECT k FROM picked WHERE CAST(v + 40000 AS SMALLINT) > 0", catalog);
+  ASSERT_TRUE(checked.ok()) << checked.status();
+  auto last = MaxColumnId(*probe.root);
+  const auto left = CloneWithFreshIds(Optimized(*checked).root, last);
+  const auto parent = std::make_shared<const LogicalNode>(
+      JoinNode{.kind = JoinKind::kSemi,
+               .left = left,
+               .right = probe.root,
+               .keys = {{.left = {.id = OutputIds(*left).front()},
+                         .right = {.id = OutputIds(*probe.root).front()}}},
+               .build = BuildSide::kLeft});
+  stats = {};
+  EXPECT_EQ(SearchJoinRegions(parent, estimates, options, {}), parent);
+  EXPECT_EQ(stats.changed, 0U);
+}
+
+}  // namespace
+}  // namespace antb1::plan

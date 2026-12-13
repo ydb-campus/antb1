@@ -270,6 +270,10 @@ antb1 bench --queries queries.sql --table hits=/data/hits_0.parquet --clickbench
 - `--batch-size N` sets the maximum rows per execution batch, from 1 through 1,048,576 (default: 65,536).
   The JSON records it.
 - `--memory-limit SIZE` (default: 80% of physical memory) as for `antb1 query`; the JSON records it in bytes.
+- `--join-order cost|dpccp|dphyp|greedy` selects the same search as for `antb1 query`. The default `cost`
+  and explicit `dpccp` both use the binder's cost search. The opt-in `dphyp` starts with that order
+  and searches again after unnesting ([ADR 0044](adr/0044-dphyp-join-order.md)).
+- `--plan-stats` adds [per-try planner and execution measurements](#comparing-join-orders) to the JSON.
 - `--machine TEXT` describes the machine (default: operating system, architecture and CPU count of the host);
   `--git-sha SHA` records another commit than the one built into the binary.
 - `--drop-caches` (Linux) drops the page cache before the first run of every query, with
@@ -291,7 +295,7 @@ ClickBench queries.
 Static glibc has no vDSO, so in the static binary every clock read is a system call:
 
 - **A profile** costs up to about 4% of a query's time on the worst cases measured: many batches, many operators.
-- **A `bench` run** reads the clock 7 times per run of a query, about 2.4 µs
+- **A `bench` run** without `--plan-stats` reads the clock 7 times per run of a query, about 2.4 µs
   ([ADR 0033](adr/0033-standalone-static-binary.md)).
 
 The JSON (timings shortened):
@@ -338,10 +342,49 @@ on conda's shared Arrow; `cpu_baseline` is the binary's CPU baseline (`null`: th
 copy on a host without the repository still names its commit. `antb1 version --verbose` prints the same facts, plus
 Arrow's own build, the SIMD level in use and the allocator's settings.
 
-Timings are plain fixed-point seconds. The exit code is 0 when every query ran or failed as outside the subset
+The `result` timings are plain fixed-point seconds. The exit code is 0 when every query ran or failed as outside the subset
 (`parse`, `bind` or `unsupported`); any other failure (`io`, `execution`, `internal`) sets the exit code of the first
 such failure, after the JSON is written. An unreadable query file, a table that cannot be registered or a page cache
 that cannot be dropped stop the run (exit code 3).
+
+### Comparing join orders
+
+See the [J9 comparison](dphyp-comparison.md) for measurements and the search limits they informed.
+
+Use the same static binary, data, cache conditions, thread count, batch size and memory limit for both modes.
+Warm up both, then interleave at least five measured runs per mode, alternating which goes first. For example,
+run this command once per arm per round with `mode` set to `dpccp` or `dphyp` and a distinct round number.
+
+```bash
+antb1 bench --queries queries.sql --table a=a.parquet --table b=b.parquet \
+  --threads 16 --batch-size 65536 --memory-limit 16GiB --tries 1 \
+  --join-order "$mode" --plan-stats --out "$mode-$round.json"
+```
+
+With `--plan-stats`, `antb1.join_order` records the selected mode. Each `antb1.plan_stats[q][t]` describes
+the same query and try as `result[q][t]`. A failed query has `null` in every slot of both arrays.
+The extra fields contain no SQL text, plans or results.
+
+| Field | Meaning |
+| --- | --- |
+| `parse_ns`, `bind_ns`, `execute_ns` | Nanoseconds for parsing, binding plus logical optimization, and physical planning plus execution, respectively |
+| `search_ns` | Time inside `bind_ns` spent on the post-unnesting DPhyp pass |
+| `peak_memory` | Peak tracked session bytes during the query, including the result |
+| `retried` | True if execution used the fallback logical plan after a memory or guarded-build failure |
+| `pairs`, `work`, `entries` | Connected pairs, work including search growth and attempted combinations, and retained memo entries across DPhyp trials |
+| `completed`, `changed` | Completed region searches and replacements retained after sharing checks |
+| `declined` | Regions skipped before enumeration, including unsupported shapes, protected inputs and lone INNER joins |
+| `no_plan` | Searches with no complete legal plan |
+| `vertex_limit`, `work_limit`, `memo_limit` | Counts of regions that reached each search limit |
+
+Compare per-query medians. Check `changed` and `retried` before attributing a speedup to a new order.
+The DPhyp counters are zero for the other modes. Collect operator rows with a separate
+`explain --analyze --format json` run so profiling overhead stays out of these measurements.
+Compare a join's `metrics.estimated_rows`, when available, with its `rows`. The estimate covers the
+entire join across all parts. Under `PartUnion`, use the per-part `HashJoin` with its accumulated rows.
+When `RightJoin` emits the final rows, it owns the estimate instead of its partial probe. Fused operators
+that produce aggregate counts directly have no joined-row output to compare. The optional JSON metric
+is available in every mode. Text profiles are unchanged.
 
 ### `pixi run bench-clickbench`
 

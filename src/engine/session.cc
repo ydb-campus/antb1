@@ -152,17 +152,23 @@ arrow::Status Session::RegisterParquet(const std::string& name,
   return catalog_.Register(name, table);
 }
 
-arrow::Result<QueryResult> Session::Execute(std::string_view sql) {
+arrow::Result<QueryResult> Session::Execute(std::string_view sql,
+                                            plan::JoinSearchStats* join_search_stats) {
   QueryResult result;
   memory_->ResetPeak();
   plan::LogicalPlan fallback;
+  auto options = BindOptionsOf(options_, memory_.get());
+  if (join_search_stats != nullptr) {
+    *join_search_stats = {};
+    options.join_search_stats = join_search_stats;
+  }
   ARROW_ASSIGN_OR_RAISE(auto logical,
-                        ParseAndBind(sql, catalog_, BindOptionsOf(options_, memory_.get()),
-                                     &result.timings, &fallback));
+                        ParseAndBind(sql, catalog_, options, &result.timings, &fallback));
   const auto t0 = Clock::now();
   result.memory = memory_;
   auto run = [&](const plan::LogicalPlan& chosen, std::atomic<bool>* speculative_memory_used)
       -> arrow::Result<std::shared_ptr<arrow::Table>> {
+    result.retried = &chosen == &fallback;
     exec::ExecContext ctx{.pool = memory_.get(),
                           .batch_size = options_.batch_size,
                           .executor = pool_.get(),

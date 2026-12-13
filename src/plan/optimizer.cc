@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <format>
@@ -35,6 +36,7 @@
 #include "join_cost.h"
 #include "join_statistics.h"
 #include "logical_plan_internal.h"
+#include "post_unnesting_search.h"
 #include "predicate_domain.h"
 #include "union_aggregate.h"
 #include "union_branches.h"
@@ -3069,6 +3071,9 @@ LogicalNodePtr SharedConsumerFilters::JoinKeyProducer(const SharedSubPlan& group
 
 arrow::Result<LogicalPlan> Optimize(const LogicalPlan& plan, const BindOptions& options,
                                     LogicalPlan* memory_fallback) {
+  if (options.join_search_stats != nullptr) {
+    *options.join_search_stats = {};
+  }
   if (memory_fallback != nullptr) {
     *memory_fallback = {};
   }
@@ -3123,17 +3128,41 @@ arrow::Result<LogicalPlan> Optimize(const LogicalPlan& plan, const BindOptions& 
   if (FirstDependentJoin(root) != nullptr) {
     return arrow::Status::NotImplemented("the unnesting pass left a dependent join in the plan");
   }
+  // Keep the post-pushdown tree intact for the single execution retry.
+  // Each sharing trial starts there, including its original column demand.
+  auto ordered = root;
+  if (options.join_order == JoinOrderSearch::kDPhyp) {
+    auto* stats = options.join_search_stats;
+    using Clock = std::chrono::steady_clock;
+    const auto start = stats != nullptr ? Clock::now() : Clock::time_point{};
+    PushdownState search_state;
+    ordered =
+        PreserveSharedAggregates(root, estimates, search_state, [&](const PushdownState& state) {
+          if (stats != nullptr) {
+            stats->changed = 0;
+          }
+          auto next = SearchJoinRegions(root, join_estimates, options, state.preserve);
+          return next == root ? root : Prune(next, Needed(output.begin(), output.end()));
+        });
+    if (stats != nullptr) {
+      stats->search_ns =
+          std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
+      if (ordered == root) {
+        stats->changed = 0;
+      }
+    }
+  }
   PushdownState union_state;
   const auto rewritten =
-      PreserveSharedAggregates(root, estimates, union_state, [&](const PushdownState& state) {
+      PreserveSharedAggregates(ordered, estimates, union_state, [&](const PushdownState& state) {
         ColumnId last_union = last_exchanged;
-        return RewriteUnionAggregates(root, options, last_union, state.preserve);
+        return RewriteUnionAggregates(ordered, options, last_union, state.preserve);
       });
   // These alternatives may need an OOM retry. Give an admitted UNION placement priority over
   // reconsidering a build on groups that gained a restriction in this pass.
   auto candidate = rewritten;
-  if (candidate == root && reconsider_groups) {
-    candidate = PreferGroupedBuild(root, filters, options.build_side_ratio);
+  if (candidate == ordered && reconsider_groups) {
+    candidate = PreferGroupedBuild(ordered, filters, options.build_side_ratio);
   }
   if (reconsider_groups) {
     // A reader's equality can reach its lookup scan only after group-filter pushdown. Retry just

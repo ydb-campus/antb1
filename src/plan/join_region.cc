@@ -17,16 +17,17 @@
 #include "unnesting.h"
 
 namespace antb1::plan {
-namespace {
 
-bool Guarded(const JoinNode& join) {
+bool GuardedJoin(const JoinNode& join) {
   return join.verify_dimension_business_field.has_value() || join.prepare_probe_build_first ||
          join.shared_group_prefilter || join.routes_periods || join.build_row_limit.has_value();
 }
 
+namespace {
+
 const JoinNode* RegionOperator(const LogicalNodePtr& node, JoinRegionMode mode) {
   const auto* join = std::get_if<JoinNode>(node.get());
-  if (join == nullptr || Guarded(*join)) {
+  if (join == nullptr || GuardedJoin(*join)) {
     return nullptr;
   }
   // ONE-ROW is the only predicate-free placement. DescribeInnerInputs
@@ -57,7 +58,8 @@ const JoinNode* RegionOperator(const LogicalNodePtr& node, JoinRegionMode mode) 
 // here tracks provenance, including ids no longer visible after a projection.
 class RegionBuilder {
  public:
-  explicit RegionBuilder(JoinRegionMode mode = JoinRegionMode::kInner) : mode_(mode) {}
+  explicit RegionBuilder(JoinRegionMode mode = JoinRegionMode::kInner, bool* oversized = nullptr)
+      : mode_(mode), oversized_(oversized) {}
 
   std::optional<JoinRegion> Extract(const LogicalNodePtr& root) {
     auto top = root;
@@ -101,6 +103,9 @@ class RegionBuilder {
     }
     const std::size_t input = region_.inputs.size();
     if (input == kSearchRelations) {
+      if (oversized_ != nullptr) {
+        *oversized_ = true;
+      }
       return 0;
     }
     region_.inputs.push_back(node);
@@ -172,6 +177,7 @@ class RegionBuilder {
   }
 
   JoinRegionMode mode_;
+  bool* oversized_;
   JoinRegion region_;
   std::size_t next_predicate_ = 0;
 };
@@ -193,7 +199,7 @@ LogicalNodePtr RebuildBelow(const LogicalNodePtr& node) {
     return RebuildJoinRegion(*region);
   }
   const auto* join = std::get_if<JoinNode>(node.get());
-  if (join != nullptr && Guarded(*join)) {
+  if (join != nullptr && GuardedJoin(*join)) {
     return node;
   }
   auto children = InputsOf(*node);
@@ -235,11 +241,15 @@ const RegionColumn& JoinRegion::SourceOf(ColumnId id) const {
   return source->second;
 }
 
-std::optional<JoinRegion> ExtractJoinRegion(const LogicalNodePtr& root, JoinRegionMode mode) {
+std::optional<JoinRegion> ExtractJoinRegion(const LogicalNodePtr& root, JoinRegionMode mode,
+                                            bool* oversized) {
+  if (oversized != nullptr) {
+    *oversized = false;
+  }
   if (FirstDependentJoin(root) != nullptr || !HasResolvableColumns(root)) {
     return std::nullopt;
   }
-  return RegionBuilder{mode}.Extract(root);
+  return RegionBuilder{mode, oversized}.Extract(root);
 }
 
 LogicalNodePtr RebuildJoinRegion(const JoinRegion& region) {

@@ -34,6 +34,7 @@
 #include "antb1/common/version.h"
 #include "antb1/engine/format.h"
 #include "antb1/engine/session.h"
+#include "antb1/plan/plan_options.h"
 #include "antb1/plan/sql_status.h"
 #include "antb1/plan/types.h"
 
@@ -181,15 +182,14 @@ void AddBuildSideRatioOption(CLI::App* cmd, Inputs& in) {
       ->check(CLI::Range(1.0, 1'000'000.0));
 }
 
-// --join-order (ADR 0026's C5): which search chooses a block's join order. `greedy` is the rule
-// every plan used before the search, kept so that a plan can be compared against it.
+// The same modes are available in the differential runner (ADR 0044).
 void AddJoinOrderOption(CLI::App* cmd, Inputs& in) {
   cmd->add_option("--join-order", in.join_order,
-                  "How to order the joins of a block: cost (dynamic programming over the rows the "
-                  "joins carry) or greedy (the largest relation probes, then the smallest join "
-                  "next). Changes the plan, never the answer")
+                  "Join search mode. cost and dpccp use dynamic programming during binding, "
+                  "dphyp also searches eligible joins after unnesting, and greedy chooses "
+                  "one join at a time")
       ->default_val("cost")
-      ->check(CLI::IsMember({"cost", "greedy"}));
+      ->check(CLI::IsMember(plan::kJoinOrderNames));
 }
 
 void AddThreadsOption(CLI::App* cmd, Inputs& in) {
@@ -289,8 +289,7 @@ arrow::Result<std::unique_ptr<engine::Session>> MakeSession(const Inputs& in) {
   // In hundredths, rounded: the join order is integer arithmetic, so that a plan depends on the
   // metadata alone and is the same on every host (ADR 0022).
   options.build_side_ratio = static_cast<int64_t>(std::llround(in.build_side_ratio * 100.0));
-  options.join_order =
-      in.join_order == "greedy" ? plan::JoinOrderSearch::kGreedy : plan::JoinOrderSearch::kCost;
+  options.join_order = plan::ParseJoinOrder(in.join_order);
   if (in.clickbench) {
     options.default_overrides.emplace_back("EventDate", plan::LogicalType::kDate);
   }
@@ -349,6 +348,7 @@ int Bench(engine::Session& session, const Inputs& in, double load_time, const Cl
   BenchReport report{.date = hooks.today(),
                      .machine = in.bench.machine.empty() ? DefaultMachine() : in.bench.machine,
                      .git_sha = in.bench.git_sha.empty() ? std::string(GitSha()) : in.bench.git_sha,
+                     .join_order = in.bench.plan_stats ? in.join_order : "",
                      .batch_size = session.options().batch_size,
                      .threads = in.threads,
                      .memory_limit = session.options().memory_limit,
@@ -443,6 +443,9 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
       "Commit of the build, recorded in the JSON (default: the one built in, if any)");
   bench->add_flag("--drop-caches", in.bench.drop_caches,
                   "Drop the page cache (sudo -n) before the first try of every query (Linux)");
+  bench->add_flag(
+      "--plan-stats", in.bench.plan_stats,
+      "Include per-try planning, execution and memory statistics in the benchmark JSON");
   AddThreadsOption(bench, in);
   AddBatchSizeOption(bench, in);
   AddMemoryLimitOption(bench, in);

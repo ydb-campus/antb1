@@ -354,17 +354,23 @@ struct Winner {
 
 InnerJoinResult SearchInnerJoins(const LogicalNodePtr& root, RowEstimates& estimates,
                                  int64_t build_side_ratio, DPhypLimits limits) {
-  InnerJoinResult result{.root = root};
   auto region = ExtractJoinRegion(root);
   if (!region) {
-    return result;
+    return {.root = root};
   }
-  NumberForSearch(*region);
-  const auto inputs = DescribeInnerInputs(*region, estimates);
+  return SearchInnerRegion(root, *region, estimates, build_side_ratio, limits);
+}
+
+InnerJoinResult SearchInnerRegion(const LogicalNodePtr& root, JoinRegion& region,
+                                  RowEstimates& estimates, int64_t build_side_ratio,
+                                  DPhypLimits limits) {
+  InnerJoinResult result{.root = root};
+  NumberForSearch(region);
+  const auto inputs = DescribeInnerInputs(region, estimates);
   if (!inputs) {
     return result;
   }
-  InnerGraph g{.region = *region, .inputs = *inputs};
+  InnerGraph g{.region = region, .inputs = *inputs};
   if (!g.Collect()) {
     return result;
   }
@@ -374,7 +380,7 @@ InnerJoinResult SearchInnerJoins(const LogicalNodePtr& root, RowEstimates& estim
   const auto cost_keys = g.CostKeys();
   JoinCostModel model(inputs->relations, cost_keys, payload);
   Int128 cost = 0;
-  for (const auto& op : region->joins) {
+  for (const auto& op : region.joins) {
     cost += model.StepCost(op.left, op.right, op.node().build);
   }
   result.input_cost = SaturatedEstimate(cost);
@@ -383,6 +389,7 @@ InnerJoinResult SearchInnerJoins(const LogicalNodePtr& root, RowEstimates& estim
       {.relations = inputs->relations, .keys = cost_keys, .graph = g.graph, .inputs = payload},
       limits);
   result.search = search.status;
+  result.pairs = search.pairs;
   result.entries = search.entries;
   result.work = search.work;
   if (search.status == DPhypStatus::kComplete) {
