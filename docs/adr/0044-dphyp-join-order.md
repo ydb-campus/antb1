@@ -1,0 +1,506 @@
+# 44. Cost-based join ordering after unnesting with DPhyp
+
+Date: 2026-12-13
+
+## Status
+
+Proposed. The maintainer requested this design ahead of the code under the
+[ADR 0001](0001-record-architecture-decisions.md) exception. This documentation PR precedes ten planned
+implementation PRs, J1 to J10. The new planner and command-line options described below are proposals.
+Changing the default requires a separate decision based on measurements.
+
+## Context
+
+The binder orders joins before it can see all the joins of a query. In
+[`Binder::Bind`](../../src/plan/binder.cc), nested queries bind recursively. Each inner block gets a join order
+before assembly. A derived table contributes one relation to its parent. An outer join unit's two inputs are
+ordered first and the unit contributes one estimate. Correlated references survive in a `DependentJoin`
+([ADR 0022](0022-joins-and-query-blocks.md), [ADR 0023](0023-unnesting.md)).
+
+Today `--join-order cost` uses DPccp for a connected component of up to 12 relations and greedy ordering
+above that limit. The [search](../../src/plan/join_order.cc) can choose bushy trees. Its edges are pairwise
+equalities. A residual may affect cost and runs at the first join with its inputs, but cannot connect two
+subsets for the search. [ADR 0026](0026-join-performance.md) deferred DPhyp until there were useful hyperedges.
+
+After binding the whole statement, [`Optimize`](../../src/plan/optimizer.cc) unnests outermost dependencies
+first. [Decorrelation](0041-subqueries-and-decorrelation.md) creates ordinary joins with keys and residuals.
+Subsequent passes simplify outer joins, push filters, place partial aggregates, prune columns and reconsider
+particular build sides and join orders. None repeats the general search over the resulting tree.
+
+### A join the binder cannot price
+
+This example uses the repository's synthetic star fixtures. Two occurrences of `trips` play different roles.
+
+```sql
+SELECT COUNT(*)
+FROM riders a
+JOIN zones b ON a.rd_city = b.zn_city
+JOIN trips c ON c.tr_rider = a.rd_id
+WHERE EXISTS (
+    SELECT 1 FROM trips d
+    WHERE d.tr_rider = a.rd_id
+      AND d.tr_pickup = b.zn_id
+      AND d.tr_pickup < 3
+)
+```
+
+With the current default, logical `EXPLAIN` on those fixtures gives the join order on the left. Both trees
+use the same filtered input D. The alternative on the right becomes visible after unnesting.
+
+```text
+       SEMI                         INNER
+      /    \                       /     \
+   INNER    D                   SEMI      C
+   /   \                        /  \
+ INNER  B                    INNER  D
+ /   \                       /   \
+A     C                     A     B
+```
+
+The semi join has one directed hyperedge `{A,B} -> {D}`. A single D row must satisfy both equalities.
+For a probe pair `(7,2)`, D rows `(7,1)` and `(8,2)` give no match. Splitting the edge into two semi joins
+would keep the pair. Two copies of `(7,2)` must still keep the pair only once. C can multiply an A row many
+times. Testing existence before that multiplication can save work, but joining A to B first may itself be
+expensive. The example establishes an alternative. Which tree wins depends on the data.
+
+## Decision
+
+### 1. Search the decorrelated logical plan
+
+Give the binder responsibility for constructing a legal initial tree. Give the logical optimizer responsibility
+for selecting the cheapest legal order it can find after unnesting. Use one search per maximal eligible region,
+including joins from different query blocks. A former subquery boundary alone does not divide a region.
+
+```text
+Target pipeline for cost
+  Parse and bind recursively, building an initial tree
+  Unnest the entire plan
+  Simplify joins and normalize predicates and expressions
+  Push filters and determine required columns
+  Extract hypergraphs and derive eligibility and conflicts
+  Enumerate legal orders bottom-up, cost them and rebuild the winners
+  Place aggregates and apply remaining specialized rewrites
+  Refresh column demand and resolve positions
+  Plan physical execution
+```
+
+Keep the implementation private to `plan`. The search accepts a logical subtree, required output IDs, ancestor
+constraints, statement statistics and planning options. It returns a replacement and search diagnostics for
+testing and measurement, or the unchanged subtree. There is no new SQL syntax, logical operator or executor
+dependency. An unnesting refusal still reports the original SQL error. A search that finds no improvement succeeds.
+
+| Component | Input and responsibility | Output |
+| --- | --- | --- |
+| `HypergraphBuilder` | Walk the logical tree, trace column definitions and record predicate ownership | `JoinHypergraph` and the input tree to beat |
+| `ConflictDetector` | Derive operator constraints from that tree and check each proposed split | Legal oriented operators and their predicates |
+| `DPhypEnumerator` | Generate complementary sets and combine solved inputs | Memo entries with child references |
+| `JoinCostModel` | Price an eligible operation from statistics and input properties | Estimated rows, work and memory |
+| `JoinPlanBuilder` | Follow the winning child references and restore the output contract | A tree of existing logical nodes |
+
+### 2. Build the graph by column identity
+
+Visit the plan with the required columns and evaluation constraints flowing down. Solve independent child
+regions first. Within a region assign deterministic local vertex numbers to scan occurrences and indivisible
+subplans. Keep a mapping from each `ColumnId` to its producer. Never use a table name, a pointer address or
+a pre-rewrite column position as a vertex identity.
+
+- Cross direct projections by recording each alias and its input ID, including duplicate aliases. Restore the
+  projection at the boundary. Keep computed keys with the inputs that define them. Only trace a widening cast
+  for statistics when it preserves equality and the domain.
+- Grouping, set operations, windows, sorts and limits delimit regions. Optimize below them where their consumers
+  permit it. An opaque input may still fail when an empty build would have skipped it. Require a separate proof
+  that changing whether it runs is safe. Protect reusable producers under [ADR 0030](0030-shared-sub-plans.md).
+- Record for each edge two disjoint nonempty endpoint masks, original operator identity, kind, orientation,
+  key pairs with their NULL modes, residuals in evaluation order, source span, produced IDs and conflict rules.
+  Keep the original child sets for conflict detection. A mark is produced by its join, never by the scan on its
+  right. A consumer of the mark must wait for that join.
+- For an inner equality the endpoints can be singleton sets. A total residual comparing an expression of A
+  and B with a column of C can supply `{A,B} -- {C}`. Use its actual operand dependencies. Preserve its expression
+  and evaluation type. When no hash key crosses the split, the executor must support a nested loop there.
+  Record other residuals as obligations even where no such decomposition is available.
+- Infer equivalent keys only within an inner equality class with compatible types and NULL semantics. Account for
+  independent equalities once. Keep a proof for every omitted equality. Never infer through padding, a hidden
+  input or a generated mark. Bundle each non-inner join's conditions, including one-sided `ON` terms, with its
+  operator. An inner predicate above an outer join cannot silently become part of its `ON`.
+
+Maintain [ADR 0040](0040-nested-loop-joins.md)'s policy for Cartesian products. Use a legal crossing predicate
+when one exists. Do not invent a cross product to unlock a hyperedge inside a key-connected component. Retain
+the initial cross steps between disconnected parts when required, optimizing each part independently. A
+predicate requiring A and B together does not by itself make `A JOIN B` executable.
+
+### 3. Prove a split legal before costing it
+
+Use the CD-C conflict detector of Moerkotte, Fender and Eich (2013, Tables 1–3 and Figures 1, 9 and 11,
+linked below) for the relational core. DPhyp supplies candidate partitions. Its undirected connectivity test
+alone cannot authorize an operator. In particular, reversing logical inputs is different from building a
+hash table on the other side.
+
+For operators `p` and `q`, each predicate follows its operator. The letters in parentheses identify its inputs.
+For example, the associativity row requires that `p` can run without C and `q` without A. All three identities
+also require the indicated columns to be visible in the new inputs.
+
+| Property | Original | Alternative |
+| --- | --- | --- |
+| Associativity | `(A p(AB) B) q(BC) C` | `A p(AB) (B q(BC) C)` |
+| Left associativity-commutativity | `(A p(AB) B) q(AC) C` | `(A q(AC) C) p(AB) B` |
+| Right associativity-commutativity | `A p(AC) (B q(BC) C)` | `B q(BC) (A p(AC) C)` |
+
+The initial compatibility matrix below is deliberately conservative. Let K contain INNER, LEFT, SEMI and
+ordinary ANTI. Rejection of NULL padding means that the predicate can never be true when all columns from
+the indicated input are NULL. An unknown proof fails. Use ordinary equality keys without residuals for the
+first FULL transformations.
+
+| Property | Admitted cases | Additional condition |
+| --- | --- | --- |
+| Commutation | INNER, FULL | Swap the keys too and restore output order |
+| Associativity `(p,q)` | INNER with any K | Both predicates have their inputs |
+| Associativity `(p,q)` | LEFT with LEFT | `q` rejects NULL padding of B |
+| Left associativity-commutativity | Any K with any K | The second operation is independent of the first one's right input |
+| Right associativity-commutativity | INNER with INNER | Both predicates have their inputs |
+| All three two-operator properties | FULL with FULL | Both predicates reject NULL padding of the common input (B, A or C respectively) |
+
+Treat every unlisted combination as a conflict. For each operator `q`, start with the vertices its
+predicates read, the syntactic eligibility set. Inspect
+**every** descendant operator `p` on each side in the initial tree. Call the left and right vertex sets of
+`p` X and Y. Let `need(T)` be the vertices in T referenced by `p`, or all of T if none are referenced.
+The following rules belong to `q`.
+
+| Location of p | Failed property | Add implication |
+| --- | --- | --- |
+| Left of q | Associativity (p,q) | `Y -> need(X)` |
+| Left of q | Left associativity-commutativity (p,q) | `X -> need(Y)` |
+| Right of q | Associativity (q,p) | `X -> need(Y)` |
+| Right of q | Right associativity-commutativity (q,p) | `Y -> need(X)` |
+
+For each implication `P -> Q`, an intersection with P requires **all** of Q. Close the eligibility set under
+these implications until it stops growing. Intersect this total eligibility set with the two original child
+sets to get the edge endpoints. Anchor an otherwise empty endpoint to that entire original side unless a
+specific rule below supplies a smaller anchor. Keep the remaining conditional rules for the split test.
+
+```text
+Applicable(op, L, R):
+    require op has not fired and its left and right endpoints fit L and R respectively
+    for P -> Q in op.conflicts:
+        if P intersects (L.vertices union R.vertices):
+            require Q is a subset of (L.vertices union R.vertices)
+    require all input IDs are visible on the required sides, with the required producers
+    require op passes the join-kind, evaluation and execution checks
+    require no consumed input hides a column still needed outside this result
+    return the predicates to enforce here and the resulting output properties
+```
+
+For `(A LEFT B) INNER C` on `B.k = C.k`, failed associativity adds `B -> A`. The inner edge becomes
+`{A,B} -- {C}`. With A nonempty and B empty, `A LEFT (B INNER C)` would emit A while the original emits
+nothing. If instead the inner condition is `A.k = C.k`, the rule leaves `{A} -- {C}` usable and
+`(A INNER C) LEFT B` is possible. A prior rewrite that proves a LEFT join is INNER changes the graph
+before conflict detection.
+
+### 4. Admit each join kind separately
+
+The following cases define the first implementation's proof obligations. Check the
+[join traits](../../src/plan/include/antb1/plan/join_kind.h) and executor input requirements in addition to
+the algebra. For a directed join moving through an independent inner join, keep its whole right input intact
+and optimize inside it separately. The left input must already supply every required key and residual.
+The inner predicate must be independent of any columns the directed join appends or pads.
+
+- **INNER.** Reassociating three total equijoins preserves every matching combination. An edge comparing a
+  computation of A and B with C must wait for both producers. Moving a checked computation before the join
+  that removes an overflowing row can turn success into an error.
+- **LEFT.** The preserved-side move above retains each match and unmatched row. Moving a right-only `ON`
+  condition into a filter above the join would discard padded rows.
+- **SEMI.** The two-key example admits an earlier existence test because C changes only the number of copies
+  of each probe pair. Splitting the test can match different witnesses. An inner join would duplicate probes.
+- **ANTI.** An independent inner join can multiply each surviving probe before or after a nonexistence test.
+  Keep outer-only `ON` conditions with ANTI. If such a condition is false, ANTI keeps the probe, whereas a
+  pushed filter would drop it.
+- **FULL.** In `(A FULL B ON A.x = B.x) FULL C ON B.y = C.y`, each B row produces the product of its A
+  and C match counts, each floored at one. Rows missing B cannot match through its padding in either
+  association. With B empty and A and C each holding one NULL key, replacing only the second equality with
+  `IS NOT DISTINCT FROM` can combine two unmatched rows in the original and keep them separate after rotation.
+  Reject that rotation. A logical swap still builds on the new right side.
+
+The following are antb1 extensions to the core matrix. Start with only the exchange of
+`(A INNER B) op D` with `(A op D) INNER B` in either direction, including its mirror via INNER commutation.
+The same reasoning applies when A is itself a joined set. Preserve each operator's identity and right build.
+Reject all other exchanges involving these operators until separately proved.
+
+- **MARK.** A two-valued existence mark depending on A and D is identical for every copy of A produced by B.
+  Preserve its ID and all consumers. Replacing it by SEMI would lose a row satisfying `other OR mark`
+  through `other` alone.
+- **NULL-aware MARK.** Membership on A can move with the complete D set. A NULL probe gives false for an
+  empty D and unknown for a nonempty D. A nonmatching non-NULL probe gives unknown if D contains NULL.
+  Removing NULLs from D to simplify a lookup changes that mark.
+- **NULL-aware ANTI.** The same independent placement is valid for a `NOT IN` filter only with D intact.
+  An empty D keeps even a NULL probe. A single NULL in D can eliminate every probe. Ordinary ANTI would
+  keep nonmatching probes. Both NULL-aware kinds require exactly one ordinary key and no residual.
+- **SINGLE.** Allow movement when the right side is structurally unique for every probe, for example when
+  equalities cover all ordinary grouping keys through direct aliases. Retain the NULL result for no match.
+  A distinct-count estimate cannot prove uniqueness. If B filters out an A key with two D matches, moving
+  SINGLE earlier would introduce a scalar cardinality error.
+- **ONE-ROW.** An independent total `COUNT(*)` over a scan can attach before or after an inner join.
+  Represent alternative nonempty left anchors as placements of the same operator, consumed once. It has no
+  keys or residuals. An aggregate that checks for a second scalar row can fail despite producing exactly
+  one row on success. Moving it across an empty build could expose or suppress that error.
+
+Across all kinds, preserve observable evaluation. Require total expressions on any newly evaluated or
+skipped rows, including residuals and conversions. Respect batch-sensitive filters, early termination under
+LIMIT, order-sensitive aggregates and window consumers. Keep the original arrangement where a proof is
+missing. Protect nodes carrying build-order, row-limit, dimension-verification, shared-prefilter or period-routing
+guards. Recheck [dynamic filter](0029-dynamic-join-filters.md) eligibility for the actual probe side.
+
+### 5. Enumerate complementary sets with DPhyp
+
+Use compact masks local to each region. Follow Moerkotte and Neumann (2008, sections 2 and 3) for connected
+subgraph and complement enumeration. Keep the existing separation of pair discovery from bottom-up costing.
+Use both directions of an edge for discovery. A representative is a seed for growth. Only the complete
+endpoints establish a connection.
+
+```text
+Neighbours(S, X):
+    destinations = {V for each orientation (U,V) of an edge
+                      where U is contained in S and V is disjoint from S union X}
+    discard strict supersets of other destinations for this traversal step only
+    return {min(V) for V in destinations}
+
+Grow(S, X, visit):
+    visit(S)
+    N = Neighbours(S, X)
+    for each nonempty subset A of N in fixed mask order:
+        Grow(S union A, X union N, visit)
+
+Complements(S):
+    Y = S union below(min(S))
+    M = Neighbours(S, Y)
+    for v in M descending:
+        Grow({v}, Y union (M intersect below(v)), T =>
+            if some complete edge crosses S and T:
+                record the unordered split S | T once)
+
+for v in vertices descending:
+    seed memo[{v}] with the input
+    Grow({v}, below(v), Complements)
+```
+
+`below(v)` contains the vertices numbered below v. Exclude lower-numbered complement seeds to avoid enumerating
+the same complement twice. Grow even an incomplete seed. With edges A–B, C–D and `{A,B} -- {C,D}`, the
+seed C can grow into CD. AB cannot join just C. Without the C–D edge, CD itself has no plan. Retain every
+original edge for conflict checks and predicate placement even where a smaller edge supplied its seed.
+
+```text
+for each recorded split in increasing size of its union, then stable discovery order:
+    for each orientation (L,R) and solved pair of child entries:
+        for each distinct operator placement connecting L and R:
+            if Applicable(op, L, R) succeeds:
+                gather its owned predicates and all newly due inner predicates
+                for each permitted physical choice:
+                    estimate output, work and peak memory
+                    retain the best equivalent entry with child references
+winner = cheapest complete entry satisfying the region's output contract
+```
+
+Skip an unsolved pair. A mask alone suffices only when it determines the logical result and all properties
+used by future decisions. Otherwise distinguish applied operators and predicates, visible IDs, sources of
+padding and marks, and any physical properties used in later costs. Merge alternatives only when equivalent.
+If their row or memory estimates depend on the split, retain non-dominated alternatives for future costs.
+Use stable iteration, never hash iteration or wall time, to break ties. Compare the winner with the input
+tree under the same model and keep the input on equal cost.
+
+Start with these **provisional per-region limits**. Check the vertex cap before allocating subset tables.
+Bound both candidate generation and retained state, including incomplete growth and alternative orientations.
+
+| Limit | Initial value |
+| --- | ---: |
+| Vertices | 12 |
+| Candidate evaluations | 1,000,000 |
+| Retained memo entries | 65,536 |
+
+Count growth visits and attempted plan combinations against the work budget. On exhaustion or no complete
+legal plan, discard the region's partial search and keep a complete legal order as specified in the rollout.
+The statement's existing relation limit is separate. Record the reason for each fallback in the measurement
+harness.
+
+### 6. Price work and memory separately
+
+Use the same statistics cache and integer, saturating arithmetic for the incoming tree and its alternatives.
+The first cost model extends [the current one](../../src/plan/join_order.h). The enumerator knows neither the
+estimation formulas nor the eventual relative cost of gathering, probing and building.
+
+- Refresh input rows from footer counts and filters on physical fields. `RowEstimates::Rows` alone looks through
+  a filter. Map IDs to scan fields and use `PredicateRows`. For stacked restrictions on the same field use
+  the strongest single reduction. Avoid charging inferred duplicates. Trace grouped keys and aliases back to
+  their source where possible. Unknown row counts must never make a build look small.
+- Estimate inner matches from the input product and independent key domains. Use the largest known divisor
+  for a composite key on the same pair of inputs. Across independent pairs the search can multiply divisors.
+  Do not charge a cycle twice. Unknown domains give no reduction. Account for NULL matches separately for
+  NULL-equal keys. Zero non-NULL values alone cannot prove there are no matches on such a key.
+- Estimate SEMI by the fraction of probe keys covered by the matching input, capped at the probe rows.
+  Ordinary ANTI keeps the complement. With unknown coverage, use the probe count as the conservative estimate
+  for either. For NULL-aware ANTI consider the empty set and NULLs before using a coverage estimate. Use
+  preserved rows as a floor for LEFT and both inputs as individual floors for FULL. Charge unmatched rows
+  and their emission. Each mark, SINGLE or ONE-ROW returns one row per probe on success.
+- Begin with the existing output-row plus hash-build-row cost for simple inner graphs. When accounting for
+  payload, use one consistent byte model throughout the region. Charge each step for the live build, candidate
+  columns gathered before residuals, and surviving output columns. Include the probe work for existence and
+  scalar lookups, and candidate pairs for keyless nested loops. Apply the existing inequality discount at
+  most once per subset. Add child costs once. Scans common to every alternative cancel.
+- Estimate peak memory by following build lifetimes. Include a completed build still live while preparing or
+  probing its sibling, match flags and required payloads. Compare the estimated peak with the session budget.
+  Prefer a fitting plan to one predicted to exceed it. Do not reject a query on estimates alone. Within the
+  same budget class rank by work, keeping the incoming tree on ties.
+- Use the more conservative single-divisor estimates for emitted join metadata and `ChooseBuildSide`. Respect
+  `--build-side-ratio`, the preserved-build threshold for LEFT and `may_build_left`. Price the side the executor
+  can build, including the right side for FULL. Keep the existing bounded key-overlap refinement for eligible
+  chains, with one statement-wide read budget, never one scan per candidate. Do not use any estimate to prove
+  uniqueness, totality or a semantic transformation.
+
+### 7. Rebuild and integrate
+
+```text
+Build(entry):
+    if entry is a leaf: return its existing subtree
+    left = Build(entry.left)
+    right = Build(entry.right)
+    orient keys by the input IDs, preserving types and NULL modes
+    attach the recorded residuals, mark ID, span, build side and new estimates
+    return an ordinary JoinNode over left and right
+
+verify complete predicate and operator coverage before accepting Build(winner)
+restore projected names, types, output IDs and order at the region boundary
+refresh pruning, then resolve positions at the end of optimization
+```
+
+Consume each input occurrence once. Restore reordered columns with a pass-through `Project` only when needed.
+Clear stale input estimates and `needed_above` on rebuilt nodes. Validate column provenance before position
+resolution, which treats a missing ID as a programming error. A failed eligibility check keeps the original
+tree. A broken planner invariant is an internal error. Verify both primary and fallback plans with
+`PositionMismatch` in tests.
+
+**J9, opt-in.** Keep DPccp as the binder's order for `dphyp`. Run the new pass after `PushGroupFilters`, the
+second `Prune` and the check that unnesting eliminated every dependency. Keep the pre-search root as the
+existing memory fallback. Run through `PreserveSharedAggregates` and refresh demand on a changed candidate
+before `RewriteUnionAggregates`. Test whether UNION placement changed its own input when deciding whether
+to try `PreferGroupedBuild`. A changed join order alone must not suppress that choice. Keep subsequent
+guarded, anti and scalar rewrites and the single retry before any rows are exposed.
+
+**J10, primary search.** Construct a cheap legal initial order using the existing greedy path, retaining
+binding, correlation slots, predicate placement and output IDs. In this path defer the first
+[`ExchangeAggregates`](0032-aggregate-placement.md) until after join search. Recheck its safety on the
+normalized expressions, assign fresh IDs and refresh pruning before the remaining alternatives. This keeps
+an early partial aggregate from fixing the initial tree. Retain the initial order for ties. For an ineligible
+region, keep its existing structure and search eligible children. If a deferred search runs out of budget
+or cannot reconstruct a complete plan, fall back to the legacy planning path once for the statement.
+Do not recursively invoke DPhyp in that path. Validate that the cheap initial order does not change binding
+or unnesting refusals before promotion. Preserve the separate execution retry for memory or a rejected
+guarded build.
+
+Extend `JoinOrderSearch` through session options, `query`, `explain`, `bench` and the differential harness.
+All entry points must select the same path. No new flag is available from this ADR alone.
+
+| `--join-order` | J9 comparison | After J10 promotion |
+| --- | --- | --- |
+| `cost` (default) | Current binder DPccp with its greedy fallback | Post-unnesting DPhyp |
+| `dphyp` | DPhyp over the existing plan | Explicit selection of the new default |
+| `dpccp` | Explicit selection of the current default | Legacy binder search and pipeline |
+| `greedy` | Existing greedy path | Existing greedy path |
+
+## Implementation order
+
+Each row is a planned PR with its own tests. J1–J8 can exercise private planning entry points without
+changing the default. Keep the existing DPccp implementation available as a control.
+
+| PR | Requires | Change and completion criterion |
+| --- | --- | --- |
+| J1 | This record | Extract shared statistics and cost interfaces. Define graph and predicate identities. Existing DPccp plans and estimates remain unchanged. |
+| J2 | J1 | Add DPhyp traversal and an exhaustive split oracle. Match legal partitions and minimum costs on small graphs, including the simple DPccp case. |
+| J3 | J2 | Extract logical regions and rebuild the input tree. Round-trip aliases, self joins, opaque children and repeated projections with identical outputs and valid positions. |
+| J4 | J3 | Search inner joins, inferred equalities and multi-relation predicates. Demonstrate a cheaper legal bushy tree and account for every residual exactly once. |
+| J5 | J4 | Implement CD-C for LEFT, SEMI and ANTI. Prove the two-key example admits both orders. Exercise selective and unselective inputs and forbidden rotations. |
+| J6 | J5 | Add strict FULL cases. Verify both logical orientations, padding and duplicates, including the empty middle input counterexample. |
+| J7 | J5 | Admit MARK and both NULL-aware kinds. Check all three truth values, empty sets, complete matching inputs and downstream mark consumers. |
+| J8 | J5 | Admit SINGLE and ONE-ROW with structural proofs. Verify duplicate-match errors on surviving probes and their absence on eliminated probes. |
+| J9 | J6–J8 | Integrate the opt-in path and comparison modes. Publish redacted correctness, planning, runtime and memory comparisons. Calibrate provisional settings. |
+| J10 | J9 | Move the primary search, repeat the comparisons with the cheap initial tree and deferred aggregate placement, then switch the default only if justified. |
+
+Update the architecture, SQL and CLI documentation with the PR that changes each behavior. A failed
+promotion comparison leaves the current default in place. The explicit legacy selection remains a way to
+diagnose a regression after promotion.
+
+## Verification and promotion
+
+### Correctness
+
+1. Independently enumerate every subset and split on small graphs. Compare the set and multiplicity of
+   connected pairs and the winning cost. Include chains, stars, cycles, cliques, reversed numbering, overlapping
+   and subsumed endpoints, a forbidden nonrepresentative vertex and a hyperedge whose far side cannot be built.
+   Verify the 12/13 boundary, both work limits, ties, unknown estimates, saturation and disconnected components.
+2. Independently generate the closure of tiny operator trees under the admitted local identities. Compare
+   against conflict detection without sharing its applicability routine. Include a positive move and the
+   corresponding counterexample from section 4 for each join kind. Exercise conditions with NULL-equal keys,
+   non-strict expressions, mixed joins, nested subqueries and multiple matches.
+3. Check logical and physical plans, output names, types, IDs and order, absence of free variables and
+   dependent joins, and stable `EXPLAIN` on repeated optimization. Check sharing, dynamic filters, explicit
+   build ratios, guarded builds and the single memory retry. Verify that small budgets cannot expose partial
+   results or hide evaluation errors.
+4. Compare both search modes with DuckDB on original SQL logic tests and seeded differential cases. Exercise
+   the existing serial and parallel suites at their different batch sizes. Compare bags for unordered
+   results and specified order where applicable. Compare error kinds and spans between antb1 modes. Generate SQL
+   expectations with `pixi run slt-complete` and review any regenerated CLI goldens. Run `pixi run check`
+   for each PR and the Linux `pixi run check-full` for changes requiring it, including CMake registrations.
+
+### Performance
+
+Use the [standalone static build](0033-standalone-static-binary.md) and the [benchmark procedure](../benchmarks.md).
+Interleave modes on the same inputs and binary with fixed memory, batch size, threads and cache conditions.
+Record the median of at least five measured runs per mode. Include synthetic fan-out, selective and
+nonselective existence tests, dense graphs and the available redacted analytical suites. Follow
+[ADR 0006](0006-test-strategy-and-data-policy.md) for all reports.
+
+Measure bind plus optimization separately from execution using session timings. Instrument the search in
+the benchmark harness for planning time, visited pairs, retained states and fallback reasons. Compare
+estimated and actual intermediate rows, build sides, tracked peak memory and end-to-end time. Time ordinary
+execution separately from profiling. Verify how often DPhyp actually ran so fallback cannot mask a regression.
+
+Require unchanged correctness and error behavior, no new out-of-memory failures at matched budgets, and
+repeatable reductions in intermediate work and execution time on representative decorrelated and non-inner
+cases. Demonstrate bounded planning on adversarial graphs. Use these **provisional review thresholds** for
+the default switch, subject to J9 calibration. Keep the geometric mean of per-query execution-time ratios
+at or below 1.03 in each suite. Investigate and resolve individual slowdowns exceeding both 10% and 50 ms.
+Report planning overhead and memory separately even when execution improves. These are criteria for the
+promotion decision, not timing assertions in hermetic tests.
+
+## Consequences
+
+The search can price joins that were invisible during binding and preserve the predicate dependencies that
+made them safe. The graph, conflict rules and richer memo state add planning work and more ways for an
+estimate to select an expensive build. Bounds and an executable fallback limit that exposure. Better
+estimated cardinality alone does not guarantee better performance. A new order can change dynamic filtering,
+hash-table layout, parallel pipelines, shared work and the cost of aggregate placement.
+
+Some legal plans will remain unreachable. The conservative matrix, totality checks and intact right inputs
+limit the first search space. Extending it requires a proof, a counterexample to the weaker rule and a
+measurement. The paper's completeness result for its core operators does not extend automatically to
+antb1's additional operators or its evaluation constraints.
+
+## Alternatives considered
+
+- **Keep binder DPccp.** It handles ordinary inner blocks well but never sees the motivating semi join.
+- **Always run both searches.** This supplies a strong comparison tree for J9, but pays for two searches
+  and can commit early to an aggregate placement.
+- **Reorder only inner joins.** Simpler legality checks leave the motivating directed edge fixed.
+- **Enumerate all subsets and splits.** Valuable as an independent test oracle. It spends work on
+  disconnected pairs even for sparse graphs.
+- **Adopt a Cascades-style optimizer.** Joint search over logical rewrites and physical properties could
+  compare more alternatives. It would also require migrating unrelated passes and their safety checks.
+  This decision confines enumeration to join order and retains the existing physical planner.
+
+## References
+
+- Guido Moerkotte and Thomas Neumann, [Dynamic Programming Strikes Back][dphyp], SIGMOD 2008.
+  Sections 2–3 describe hypergraph neighborhoods and connected pairs.
+- Guido Moerkotte, Pit Fender and Marius Eich, [On the Correct and Complete Enumeration of the Core Search
+  Space][conflicts], SIGMOD 2013. Sections 3–6 cover operator identities, conflict detection and graph construction.
+- [MySQL's DPhyp implementation notes][seeds] discuss the exclusion of earlier complement seeds.
+
+[dphyp]: https://15721.courses.cs.cmu.edu/spring2018/papers/16-optimizer2/p539-moerkotte.pdf
+[conflicts]: https://15721.courses.cs.cmu.edu/spring2019/papers/23-optimizer2/p493-moerkotte.pdf
+[seeds]: https://dev.mysql.com/doc/dev/mysql-server/9.7.4/subgraph__enumeration_8h_source.html
