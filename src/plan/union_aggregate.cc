@@ -13,7 +13,7 @@
 
 #include "antb1/common/int128.h"
 
-#include "join_order.h"
+#include "join_statistics.h"
 
 namespace antb1::plan {
 namespace {

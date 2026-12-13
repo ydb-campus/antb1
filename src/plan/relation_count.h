@@ -7,7 +7,7 @@
 
 #include "antb1/sql/ast.h"
 
-#include "join_order.h"
+#include "join_graph.h"
 
 // The relations a query block expands to (docs/adr/0022-joins-and-query-blocks.md, the relation
 // limit): every FROM item of every block, a CTE's body once per reference. A derived table, a CTE
@@ -25,7 +25,7 @@
 
 namespace antb1::plan {
 
-// The limit itself is kMaxRelations, from join_order.h: a count that reaches it stops the walk
+// The limit itself is kMaxRelations, from join_graph.h: a count that reaches it stops the walk
 // rather than expanding the rest.
 
 // What carries the count past the limit, if any: an index into the outermost block's FROM list, so

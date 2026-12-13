@@ -8,6 +8,8 @@ antb1_add_module(
     scope.cc
     key_type.cc
     type_fold.cc
+    join_statistics.cc
+    join_cost.cc
     join_order.cc
     predicate_domain.cc
     or_factoring.cc

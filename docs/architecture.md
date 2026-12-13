@@ -39,8 +39,11 @@ Responsibilities:
 - `plan`: logical types and their Arrow mapping, the `plan::Table` interface, the case-insensitive `Catalog`, the binder
   with exact literal folding (`binder.h`, `literal.h`) and its private name scopes (`src/plan/scope.h`: the bindings of
   a query block and the name rules of [ADR 0022](adr/0022-joins-and-query-blocks.md)) and join order
-  (`src/plan/join_order.h`: a cost search over the join trees, greedy and left-deep beyond 12 relations, estimated from
-  footer row counts, ranges and distinct-count hints). For a close hash-build decision in a fact-led join chain,
+  (`src/plan/join_order.h`). DPccp searches connected blocks of up to 12 relations. Larger blocks use a greedy
+  left-deep order. Within each search, `join_graph.h` identifies input occurrences and predicates.
+  `join_statistics.h` provides row counts, ranges and distinct-count estimates. `join_cost.h` prices each split
+  and separately estimates the rows used to choose the build side. These private interfaces are shared under
+  [ADR 0044](adr/0044-dphyp-join-order.md). For a close hash-build decision in a fact-led join chain,
   the binder can scan a small filtered dimension's key and predicate columns and compare the selected keys with
   the fact row groups' footer ranges. Each bind allows up to 100,000 dimension rows and four dimension row groups
   for this refinement ([ADR 0026](adr/0026-join-performance.md#bounded-build-side-refinement)).

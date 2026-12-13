@@ -20,7 +20,7 @@
 #include "antb1/plan/plan_options.h"
 #include "antb1/plan/sql_status.h"
 
-#include "../join_order.h"
+#include "../join_statistics.h"
 #include "plan_test_util.h"
 
 namespace antb1::plan {
