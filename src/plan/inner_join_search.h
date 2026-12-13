@@ -1,0 +1,32 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+
+#include "antb1/plan/logical_plan.h"
+#include "antb1/plan/plan_options.h"
+
+#include "dphyp.h"
+#include "join_statistics.h"
+
+namespace antb1::plan {
+
+struct InnerJoinResult {
+  LogicalNodePtr root;
+  std::optional<DPhypStatus> search;  // absent if the region was ineligible
+  int64_t input_cost = -1;
+  int64_t best_cost = -1;
+  std::size_t inferred_keys = 0;
+  std::size_t work = 0;
+  std::size_t entries = 0;
+};
+
+// Search one closed inner region (ADR 0044, J4). The caller must allow reordering
+// at this boundary, including the order of its output rows. Only a strictly cheaper
+// complete plan replaces root. A replacement has the same output ids and fresh positions.
+[[nodiscard]] InnerJoinResult SearchInnerJoins(const LogicalNodePtr& root, RowEstimates& estimates,
+                                               int64_t build_side_ratio = kBuildSideRatio,
+                                               DPhypLimits limits = {});
+
+}  // namespace antb1::plan

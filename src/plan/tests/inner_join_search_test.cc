@@ -1,0 +1,460 @@
+#include "../inner_join_search.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <variant>
+#include <vector>
+
+#include <arrow/api.h>
+#include <gtest/gtest.h>
+
+#include "antb1/common/int128.h"
+#include "antb1/plan/explain.h"
+#include "antb1/plan/logical_plan.h"
+#include "antb1/plan/types.h"
+
+#include "../dphyp.h"
+#include "../join_cost.h"
+#include "../join_statistics.h"
+#include "plan_test_util.h"
+
+namespace antb1::plan {
+namespace {
+
+constexpr ColumnId kA{1};
+constexpr ColumnId kB{2};
+constexpr ColumnId kC{3};
+constexpr ColumnId kD{4};
+constexpr ColumnId kBx{5};
+constexpr ColumnId kCx{6};
+
+const char* FieldName(ColumnId id) { return id == kBx || id == kCx ? "x" : "k"; }
+
+// Only k has a known range when supplied. A second column x always has an unknown domain.
+LogicalNodePtr Scan(ColumnId k, std::optional<int64_t> rows,
+                    std::optional<int64_t> max = std::nullopt, ColumnId x = kNoColumnId) {
+  auto table = std::make_shared<testing::FakeTable>(
+      arrow::schema({arrow::field("k", arrow::int64()), arrow::field("x", arrow::int64())}), rows);
+  if (max && rows) {
+    table->WithStats(0, 0, {.min = 1, .max = *max, .rows = *rows});
+  }
+  ScanNode scan{.table = table, .table_name = "t", .fields = {0}, .ids = {k}};
+  if (x != kNoColumnId) {
+    scan.fields.push_back(1);
+    scan.ids.push_back(x);
+  }
+  return std::make_shared<const LogicalNode>(std::move(scan));
+}
+
+LogicalNodePtr Join(LogicalNodePtr left, LogicalNodePtr right, ColumnId a, ColumnId b,
+                    bool null_equal = false) {
+  const JoinKey key{.left = {.id = a, .name = FieldName(a)},
+                    .right = {.id = b, .name = FieldName(b)},
+                    .null_equal = null_equal};
+  const auto build = ChooseBuildSide(EstimateRows(*left), EstimateRows(*right));
+  return std::make_shared<const LogicalNode>(
+      JoinNode{.left = std::move(left), .right = std::move(right), .keys = {key}, .build = build});
+}
+
+const JoinNode& Top(const LogicalNodePtr& root) {
+  if (const auto* project = std::get_if<ProjectNode>(root.get())) {
+    return Top(project->input);
+  }
+  return std::get<JoinNode>(*root);
+}
+
+void ExpectWinner(const LogicalNodePtr& original, const InnerJoinResult& result) {
+  ASSERT_EQ(result.search, DPhypStatus::kComplete);
+  ASSERT_NE(result.root, nullptr);
+  ASSERT_NE(result.root, original);
+  EXPECT_GE(result.best_cost, 0);
+  EXPECT_LT(result.best_cost, result.input_cost);
+  LogicalPlan plan{.root = result.root};
+  for (const ColumnId id : OutputIds(*original)) {
+    plan.output.push_back({.name = FieldName(id), .id = id});
+  }
+  EXPECT_EQ(OutputIds(*plan.root), OutputIds(*original));
+  EXPECT_EQ(PositionMismatch(plan), std::nullopt);
+  EXPECT_TRUE(FreeVariables(*plan.root).empty());
+}
+
+void ExpectOnlyKey(const JoinNode& join, ColumnId a, ColumnId b, bool null_equal = false) {
+  ASSERT_EQ(join.keys.size(), 1U);
+  EXPECT_TRUE(join.residual.empty());
+  const auto& key = join.keys.front();
+  EXPECT_EQ(key.null_equal, null_equal);
+  EXPECT_TRUE((key.left.id == a && key.right.id == b) || (key.left.id == b && key.right.id == a));
+}
+
+TEST(InnerJoinSearchTest, PrefersTwoSelectiveChildrenToALargeIntermediate) {
+  // AB and CD each produce 1,000 rows. B.x = C.x has no known divisor, so delaying
+  // it until both pairs are complete avoids a million-row intermediate.
+  const auto ab = Join(Scan(kA, 1000, 1000), Scan(kB, 1000, 1000, kBx), kA, kB);
+  const auto abc = Join(ab, Scan(kC, 1000, 1000, kCx), kBx, kCx);
+  const auto input = ResolveSubtreePositions(Join(abc, Scan(kD, 1000, 1000), kC, kD));
+  RowEstimates estimates;
+  const auto result = SearchInnerJoins(input, estimates);
+  ASSERT_NO_FATAL_FAILURE(ExpectWinner(input, result));
+  EXPECT_EQ(result.input_cost, 2'004'000);
+  EXPECT_EQ(result.best_cost, 1'005'000);
+  EXPECT_EQ(result.inferred_keys, 0U);
+  const auto& root = Top(result.root);
+  EXPECT_EQ(OutputIds(*root.left), (std::vector{kA, kB, kBx}));
+  EXPECT_EQ(OutputIds(*root.right), (std::vector{kC, kCx, kD}));
+  ExpectOnlyKey(root, kBx, kCx);
+  ExpectOnlyKey(Top(root.left), kA, kB);
+  ExpectOnlyKey(Top(root.right), kC, kD);
+  EXPECT_EQ(Top(root.left).estimate, 1000);
+  EXPECT_EQ(Top(root.right).estimate, 1000);
+  EXPECT_EQ(root.estimate, 1'000'000);
+}
+
+LogicalNodePtr Chain(bool ab_null_equal, bool bc_null_equal) {
+  auto ab = Join(Scan(kA, 4), Scan(kB, 1000), kA, kB, ab_null_equal);
+  return ResolveSubtreePositions(Join(std::move(ab), Scan(kC, 5), kB, kC, bc_null_equal));
+}
+
+TEST(InnerJoinSearchTest, InfersTheSmallPairAndKeepsOneIndependentKeyAboveIt) {
+  for (const bool null_equal : {false, true}) {
+    SCOPED_TRACE(null_equal);
+    const auto input = Chain(null_equal, null_equal);
+    RowEstimates estimates;
+    const auto result = SearchInnerJoins(input, estimates);
+    ASSERT_NO_FATAL_FAILURE(ExpectWinner(input, result));
+    EXPECT_EQ(result.input_cost, 24'009);
+    EXPECT_EQ(result.best_cost, 20'044);
+    EXPECT_EQ(result.inferred_keys, 1U);
+    const auto& root = Top(result.root);
+    EXPECT_EQ(OutputIds(*root.left), (std::vector{kA, kC}));
+    EXPECT_EQ(OutputIds(*root.right), std::vector{kB});
+    ExpectOnlyKey(Top(root.left), kA, kC, null_equal);
+    ASSERT_EQ(root.keys.size(), 1U);
+    EXPECT_TRUE(root.residual.empty());
+    EXPECT_EQ(root.keys.front().null_equal, null_equal);
+    EXPECT_EQ(root.keys.front().right.id, kB);
+    EXPECT_TRUE(root.keys.front().left.id == kA || root.keys.front().left.id == kC);
+    EXPECT_EQ(Top(root.left).estimate, 20);
+    EXPECT_EQ(root.estimate, 20'000);
+    EXPECT_EQ(root.build, BuildSide::kLeft);
+  }
+}
+
+TEST(InnerJoinSearchTest, HonorsTheBuildRatioOnTheWinningSplit) {
+  const auto input = Chain(false, false);
+  RowEstimates estimates;
+  // B has exactly 50 times as many rows as AC. Building AC at that threshold
+  // requires choosing the other orientation, with AC on the right.
+  const auto result = SearchInnerJoins(input, estimates, 5000);
+  ASSERT_NO_FATAL_FAILURE(ExpectWinner(input, result));
+  const auto& root = Top(result.root);
+  EXPECT_EQ(OutputIds(*root.left), std::vector{kB});
+  EXPECT_EQ(root.build, BuildSide::kRight);
+  EXPECT_EQ(Top(root.right).estimate, 20);
+  EXPECT_EQ(result.best_cost, 20'044);
+}
+
+TEST(InnerJoinSearchTest, PricesTheSideThatWillActuallyBeBuilt) {
+  const auto ab = Join(Scan(kA, 2), Scan(kB, 5), kA, kB);
+  const auto input = ResolveSubtreePositions(Join(ab, Scan(kC, 4), kB, kC));
+  RowEstimates estimates;
+  const auto result = SearchInnerJoins(input, estimates, 200);
+  ASSERT_NO_FATAL_FAILURE(ExpectWinner(input, result));
+  // A on the left of C would build four rows at the threshold and cost 57.
+  EXPECT_EQ(result.input_cost, 56);
+  EXPECT_EQ(result.best_cost, 55);
+  const auto& ca = Top(Top(result.root).left);
+  EXPECT_EQ(ca.build, BuildSide::kRight);
+  EXPECT_EQ(OutputIds(*ca.right), std::vector{kA});
+}
+
+TEST(InnerJoinSearchTest, DoesNotInferAcrossMixedNullSemantics) {
+  for (const bool null_equal : {false, true}) {
+    SCOPED_TRACE(null_equal);
+    const auto input = Chain(null_equal, !null_equal);
+    RowEstimates estimates;
+    const auto result = SearchInnerJoins(input, estimates);
+    EXPECT_EQ(result.search, DPhypStatus::kComplete);
+    EXPECT_EQ(result.inferred_keys, 0U);
+    EXPECT_EQ(result.best_cost, result.input_cost);
+    EXPECT_EQ(result.root, input);
+  }
+}
+
+ExprPtr Ref(ColumnId id) {
+  return std::make_shared<const Expr>(Expr{.node = ColumnExpr{.id = id}});
+}
+
+ExprPtr Less(ExprPtr left, ExprPtr right) {
+  const Predicate less{.kind = Predicate::Kind::kCompareColumns,
+                       .column = BoundColumn{.index = 0},
+                       .other = BoundColumn{.index = 1},
+                       .op = CompareOp::kLt};
+  return std::make_shared<const Expr>(Expr{
+      .node = PredicateExpr{.predicate = less, .operands = {std::move(left), std::move(right)}},
+      .type = LogicalType::kBoolean});
+}
+
+LogicalNodePtr WithComparison(LogicalNodePtr left, ExprPtr comparison) {
+  return ResolveSubtreePositions(std::make_shared<const LogicalNode>(JoinNode{
+      .left = std::move(left), .right = Scan(kC, 5), .residual = {std::move(comparison)}}));
+}
+
+LogicalNodePtr SumComparison(std::optional<int64_t> max) {
+  const auto ab = Join(Scan(kA, 2, max), Scan(kB, 3, max, kBx), kA, kB);
+  const auto with_d = Join(ab, Scan(kD, 1000), kBx, kD);
+  const auto sum = std::make_shared<const Expr>(
+      Expr{.node = ArithExpr{.op = ArithOp::kAdd, .left = Ref(kA), .right = Ref(kB)}});
+  return WithComparison(with_d, Less(sum, Ref(kC)));
+}
+
+LogicalNodePtr ChildContaining(const JoinNode& join, ColumnId id) {
+  return std::ranges::contains(OutputIds(*join.left), id) ? join.left : join.right;
+}
+
+TEST(InnerJoinSearchTest, HyperedgeMakesCReachableImmediatelyAfterAB) {
+  // C has no binary edge. (A.k + B.k) < C.k can join it to AB before the fanout from D.
+  const auto input = SumComparison(1);
+  RowEstimates estimates;
+  const auto result = SearchInnerJoins(input, estimates);
+  ASSERT_NO_FATAL_FAILURE(ExpectWinner(input, result));
+  EXPECT_EQ(result.inferred_keys, 0U);
+  const auto& root = Top(result.root);
+  ExpectOnlyKey(root, kBx, kD);
+  EXPECT_EQ(OutputIds(*ChildContaining(root, kD)), std::vector{kD});
+  const auto& abc = Top(ChildContaining(root, kA));
+  EXPECT_EQ(OutputIds(*ChildContaining(abc, kC)), std::vector{kC});
+  ExpectOnlyKey(Top(ChildContaining(abc, kA)), kA, kB);
+  EXPECT_TRUE(abc.keys.empty());
+  ASSERT_EQ(abc.residual.size(), 1U);
+  EXPECT_TRUE(SameExpr(*abc.residual.front(), *Top(input).residual.front()));
+}
+
+TEST(InnerJoinSearchTest, LeavesPotentiallyOverflowingSumInPlace) {
+  const auto input = SumComparison(std::nullopt);
+  RowEstimates estimates;
+  const auto result = SearchInnerJoins(input, estimates);
+  EXPECT_EQ(result.search, std::nullopt);
+  EXPECT_EQ(result.root, input);
+}
+
+TEST(InnerJoinSearchTest, TiedCostsKeepTheOriginalTree) {
+  const auto ab = Join(Scan(kA, 5), Scan(kB, 5), kA, kB);
+  const auto input = ResolveSubtreePositions(Join(ab, Scan(kC, 5), kB, kC));
+  RowEstimates estimates;
+  const auto result = SearchInnerJoins(input, estimates);
+  EXPECT_EQ(result.search, DPhypStatus::kComplete);
+  EXPECT_EQ(result.best_cost, result.input_cost);
+  EXPECT_EQ(result.root, input);
+}
+
+TEST(InnerJoinSearchTest, OneSidedResidualCannotConnectC) {
+  const auto ab = Join(Scan(kA, 4), Scan(kB, 1000), kA, kB);
+  const auto input = WithComparison(ab, Less(Ref(kA), Ref(kB)));
+  RowEstimates estimates;
+  const auto result = SearchInnerJoins(input, estimates);
+  EXPECT_EQ(result.search, DPhypStatus::kNoPlan);
+  EXPECT_EQ(result.root, input);
+}
+
+TEST(InnerJoinSearchTest, ExhaustingEitherBudgetPreservesTheEntireInput) {
+  const auto input = Chain(false, false);
+  RowEstimates estimates;
+  const auto work = SearchInnerJoins(input, estimates, kBuildSideRatio, {.max_work = 0});
+  EXPECT_EQ(work.search, DPhypStatus::kWorkLimit);
+  EXPECT_EQ(work.root, input);
+  const auto memo = SearchInnerJoins(input, estimates, kBuildSideRatio, {.max_entries = 2});
+  EXPECT_EQ(memo.search, DPhypStatus::kMemoLimit);
+  EXPECT_EQ(memo.root, input);
+  EXPECT_EQ(PositionMismatch({.root = input, .output = {{.id = kA}, {.id = kB}, {.id = kC}}}),
+            std::nullopt);
+}
+
+TEST(InnerJoinSearchTest, RestoresRepeatedAliasesAndRebindsResidualsAcrossQueryBlocks) {
+  const auto bound = testing::BindSql(
+      "SELECT q.y AS z, q.x AS again, q.y AS z, c.s "
+      "FROM (SELECT p.k AS x, p.k AS y, p.v FROM "
+      "      (SELECT a.i16 AS k, a.s AS v FROM t a JOIN t b ON a.i16 = b.i16) p) q "
+      "JOIN ok c ON q.x = c.i16 AND q.v IS DISTINCT FROM c.s",
+      testing::MakeCatalog());
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  RowEstimates estimates;
+  const auto result = SearchInnerJoins(bound->root, estimates);
+  ASSERT_NE(result.root, bound->root) << Explain(*bound);
+  EXPECT_EQ(result.inferred_keys, 1U);
+  const LogicalPlan rebuilt{.root = result.root, .output = bound->output};
+  EXPECT_EQ(OutputIds(*rebuilt.root), OutputIds(*bound->root));
+  EXPECT_EQ(PositionMismatch(rebuilt), std::nullopt);
+  EXPECT_TRUE(FreeVariables(*rebuilt.root).empty());
+  const auto& project = std::get<ProjectNode>(*result.root);
+  ASSERT_EQ(project.columns.size(), 4U);
+  EXPECT_NE(project.ids[0], project.ids[2]);
+  EXPECT_EQ(project.columns[0].id, project.columns[1].id);
+  EXPECT_EQ(project.columns[0].id, project.columns[2].id);
+  EXPECT_EQ(project.columns[0].type, LogicalType::kSmallInt);
+  EXPECT_EQ(project.columns[3].type, LogicalType::kVarchar);
+  const auto& top = Top(result.root);
+  const auto explain = Explain(rebuilt);
+  EXPECT_NE(explain.find("a.i16"), std::string::npos) << explain;
+  EXPECT_NE(explain.find("b.i16"), std::string::npos) << explain;
+  const auto pair = ChildContaining(top, project.columns[3].id);
+  ASSERT_TRUE(std::holds_alternative<JoinNode>(*pair));
+  // Either t occurrence can be first with c. Only the one supplying q.x
+  // also supplies q.v. Check readiness by id independently of that tie.
+  const bool ready = std::ranges::contains(OutputIds(*pair), project.columns[0].id);
+  const auto& owner = ready ? Top(pair) : top;
+  ASSERT_EQ(owner.residual.size(), 1U);
+  EXPECT_TRUE((ready ? top : Top(pair)).residual.empty());
+  std::vector<ColumnId> ids;
+  CollectColumnIds(*owner.residual.front(), ids);
+  ASSERT_EQ(ids.size(), 2U);
+  EXPECT_TRUE(std::ranges::contains(ids, project.columns[3].id));
+  for (const ColumnId id : ids) {
+    EXPECT_EQ(std::ranges::contains(owner.needed_above, id), id == project.columns[3].id);
+  }
+  const auto again = SearchInnerJoins(result.root, estimates);
+  EXPECT_EQ(again.root, result.root);
+  EXPECT_EQ(again.search, DPhypStatus::kComplete);
+  EXPECT_EQ(Explain({.root = again.root, .output = bound->output}), Explain(rebuilt));
+}
+
+TEST(InnerJoinSearchTest, AccountsForConstantsSingleInputAndRepeatedResidualsInOrder) {
+  auto ab = Top(Join(Scan(kA, 4), Scan(kB, 1000), kA, kB));
+  const auto unknown = std::make_shared<const Expr>(Expr{
+      .node = ConstantExpr{.value = {.type = LogicalType::kBoolean, .value = std::monostate{}}},
+      .type = LogicalType::kBoolean});
+  const auto one = Less(Ref(kA), Ref(kA));
+  ab.residual = {unknown, one};
+  ab.keys.push_back(ab.keys.front());
+  auto abc = Top(Join(std::make_shared<const LogicalNode>(std::move(ab)), Scan(kC, 5), kB, kC));
+  const auto repeated = std::make_shared<const Expr>(
+      Expr{.node = BoolExpr{.op = BoolOp::kNot, .args = {Less(Ref(kA), Ref(kC))}},
+           .type = LogicalType::kBoolean});
+  abc.residual = {repeated, repeated, unknown};
+  const auto input = ResolveSubtreePositions(std::make_shared<const LogicalNode>(std::move(abc)));
+  RowEstimates estimates;
+  const auto result = SearchInnerJoins(input, estimates);
+  ASSERT_NO_FATAL_FAILURE(ExpectWinner(input, result));
+  const auto& root = Top(result.root);
+  EXPECT_EQ(root.keys.size(), 1U);
+  ASSERT_EQ(root.residual.size(), 3U);
+  EXPECT_TRUE(SameExpr(*root.residual[0], *unknown));
+  EXPECT_TRUE(SameExpr(*root.residual[1], *one));
+  EXPECT_TRUE(SameExpr(*root.residual[2], *unknown));
+  const auto& ac = Top(ChildContaining(root, kA));
+  ASSERT_EQ(ac.residual.size(), 2U);
+  for (const auto& expr : ac.residual) {
+    EXPECT_TRUE(SameExpr(*expr, *repeated));
+  }
+}
+
+TEST(InnerJoinSearchTest, AllNullDomainsStillMatchOnInferredNullSafeKeys) {
+  const auto nulls = [](ColumnId id, int64_t rows) {
+    auto table = std::make_shared<testing::FakeTable>(
+        arrow::schema({arrow::field("k", arrow::int64())}), rows);
+    table->WithStats(0, 0, {.null_count = rows, .rows = rows});
+    return std::make_shared<const LogicalNode>(
+        ScanNode{.table = table, .fields = {0}, .ids = {id}});
+  };
+  const auto ab = Join(nulls(kA, 4), nulls(kB, 1000), kA, kB, true);
+  const auto input = ResolveSubtreePositions(Join(ab, nulls(kC, 5), kB, kC, true));
+  RowEstimates estimates;
+  const auto result = SearchInnerJoins(input, estimates);
+  ASSERT_NO_FATAL_FAILURE(ExpectWinner(input, result));
+  const auto& root = Top(result.root);
+  EXPECT_EQ(root.estimate, 20'000);
+  const auto& ac = Top(ChildContaining(root, kA));
+  EXPECT_EQ(ac.estimate, 20);
+  ExpectOnlyKey(ac, kA, kC, true);
+}
+
+TEST(InnerJoinSearchTest, DeclinesOpaqueInputsAndMismatchedKeyTypes) {
+  RowEstimates estimates;
+  const auto a = Scan(kA, 4);
+  EXPECT_FALSE(SearchInnerJoins(a, estimates).search);
+  auto limited = std::make_shared<const LogicalNode>(LimitNode{.input = a, .limit = 2});
+  const auto opaque = Join(limited, Scan(kB, 5), kA, kB);
+  EXPECT_FALSE(SearchInnerJoins(opaque, estimates).search);
+  auto invalid = Top(Join(a, Scan(kB, 5), kA, kB));
+  // The key pair agrees internally, but neither side agrees with its scan.
+  invalid.keys.front().left.type = LogicalType::kInteger;
+  invalid.keys.front().right.type = LogicalType::kInteger;
+  const auto input = std::make_shared<const LogicalNode>(std::move(invalid));
+  const auto result = SearchInnerJoins(input, estimates);
+  EXPECT_FALSE(result.search);
+  EXPECT_EQ(result.root, input);
+}
+
+TEST(InnerJoinSearchTest, ComparisonNeedsTwoDisjointNonemptyOperandsToConnectInputs) {
+  const auto ab = Join(Scan(kA, 4), Scan(kB, 1000), kA, kB);
+  const auto literal =
+      std::make_shared<const Expr>(Expr{.node = ConstantExpr{.value = {.value = Int128{0}}}});
+  const auto overlap = std::make_shared<const Expr>(
+      Expr{.node = ArithExpr{.op = ArithOp::kAdd, .left = Ref(kA), .right = Ref(kC)}});
+  const auto small = Join(Scan(kA, 4, 4), Scan(kB, 1000), kA, kB);
+  const auto same_side = std::make_shared<const LogicalNode>(
+      JoinNode{.left = small, .right = Scan(kC, 5, 5), .residual = {Less(overlap, Ref(kC))}});
+  for (const auto& input : {WithComparison(ab, Less(literal, Ref(kC))),
+                            WithComparison(ab, Less(Ref(kC), literal)), same_side}) {
+    RowEstimates estimates;
+    const auto result = SearchInnerJoins(input, estimates);
+    EXPECT_EQ(result.search, DPhypStatus::kNoPlan);
+    EXPECT_EQ(result.root, input);
+  }
+}
+
+TEST(InnerJoinSearchTest, SaturationCannotWinOnOverflow) {
+  const int64_t large = std::numeric_limits<int64_t>::max();
+  const auto ab = Join(Scan(kA, large), Scan(kB, large), kA, kB);
+  const auto input = ResolveSubtreePositions(Join(ab, Scan(kC, 5), kB, kC));
+  RowEstimates estimates;
+  const auto result = SearchInnerJoins(input, estimates);
+  EXPECT_EQ(result.search, DPhypStatus::kComplete);
+  EXPECT_EQ(result.input_cost, large);
+  EXPECT_EQ(result.best_cost, large);
+  EXPECT_EQ(result.root, input);
+}
+
+TEST(InnerJoinSearchTest, UnknownRowsStayOnTheProbeSide) {
+  const auto ab = Join(Scan(kA, 1000, 1000), Scan(kB, std::nullopt), kA, kB);
+  const auto input = ResolveSubtreePositions(Join(ab, Scan(kC, 1), kA, kC));
+  RowEstimates estimates;
+  const auto result = SearchInnerJoins(input, estimates);
+  ASSERT_NO_FATAL_FAILURE(ExpectWinner(input, result));
+  const auto& root = Top(result.root);
+  EXPECT_EQ(OutputIds(*root.left), std::vector{kB});
+  EXPECT_EQ(root.build, BuildSide::kRight);
+  EXPECT_EQ(Top(root.right).estimate, 1);
+  EXPECT_FALSE(root.estimate);
+}
+
+TEST(InnerJoinSearchTest, CountsAMixedCycleOnlyOnceWithoutChangingItsNullChecks) {
+  const auto ab = Join(Scan(kA, 100, 100), Scan(kB, 100, 100), kA, kB);
+  auto abc = Top(Join(ab, Scan(kC, 100, 100), kB, kC, true));
+  abc.keys.push_back({.left = {.id = kA}, .right = {.id = kC}, .null_equal = true});
+  const auto input = ResolveSubtreePositions(std::make_shared<const LogicalNode>(std::move(abc)));
+  RowEstimates estimates;
+  const auto result = SearchInnerJoins(input, estimates);
+  EXPECT_EQ(result.input_cost, 400);
+  EXPECT_EQ(result.best_cost, 400);
+  EXPECT_EQ(result.root, input);
+}
+
+TEST(InnerJoinSearchTest, RepeatedSearchUsesTheSameDomainDivisorsAndRoundingOrder) {
+  const auto ab = Join(Scan(kA, 18, 9), Scan(kB, 3, 2), kA, kB);
+  const auto abc = Join(ab, Scan(kC, 2, 1), kB, kC);
+  const auto input = ResolveSubtreePositions(Join(abc, Scan(kD, 2, 2), kC, kD));
+  RowEstimates estimates;
+  const auto first = SearchInnerJoins(input, estimates);
+  ASSERT_NO_FATAL_FAILURE(ExpectWinner(input, first));
+  const auto second = SearchInnerJoins(first.root, estimates);
+  EXPECT_EQ(second.input_cost, first.best_cost);
+  EXPECT_EQ(second.root, first.root);
+}
+
+}  // namespace
+}  // namespace antb1::plan
