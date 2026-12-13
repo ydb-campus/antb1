@@ -20,7 +20,9 @@ struct RegionColumn {
 
 struct RegionResidual {
   JoinPredicateId predicate;
-  JoinMask inputs;  // All reads. A residual need not supply a crossing edge.
+  // Actual reads only. Zero still denotes a predicate owned by this join. It
+  // supplies no crossing edge and must not be dropped or applied at every split.
+  JoinMask inputs;
 };
 
 // One original operator. The two masks identify its children, not just the columns
@@ -46,7 +48,8 @@ struct JoinRegion {
 };
 
 // Extract one bounded inner region at root, looking through direct projections.
-// A true cross product, a guarded join and every other operator remain opaque inputs.
+// Cross products, guarded joins and other operators remain opaque inputs. In
+// particular, crossing a filter needs a proof that changing its evaluation is safe.
 // Returns no region for a non-join root, an open or dependent plan, or an oversized
 // region. Logical ids must be available, but column positions may still be stale.
 std::optional<JoinRegion> ExtractJoinRegion(const LogicalNodePtr& root);

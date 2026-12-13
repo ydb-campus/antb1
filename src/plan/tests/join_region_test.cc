@@ -239,6 +239,90 @@ LogicalNodePtr Node(LogicalNode node) {
   return std::make_shared<const LogicalNode>(std::move(node));
 }
 
+TEST(JoinRegionTest, KeepsAFilterBetweenTwoIndependentRegions) {
+  const auto bound = testing::BindSql(
+      "SELECT x.k, c.s FROM (SELECT a.i16 AS k FROM t a JOIN t b ON a.i16 = b.i16) x "
+      "JOIN ok c ON x.k = c.i16",
+      testing::MakeCatalog());
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  auto project = std::get<ProjectNode>(*bound->root);
+  auto join = std::get<JoinNode>(*project.input);
+  // Insert the filter after binding so predicate pushdown cannot move it to a scan.
+  const bool left = std::holds_alternative<ProjectNode>(*join.left);
+  auto& branch = left ? join.left : join.right;
+  const auto& key = left ? join.keys.front().left : join.keys.front().right;
+  const auto below = branch;
+  branch = Node(FilterNode{.input = below,
+                           .predicates = {{.kind = Predicate::Kind::kIsNotNull, .column = key}},
+                           .needed_above = std::vector{key.id}});
+  project.input = Node(join);
+  const LogicalPlan plan{.root = Node(project), .output = bound->output};
+  const auto region = ExtractJoinRegion(plan.root);
+  if (!region) {
+    FAIL() << Explain(plan);
+  }
+  ASSERT_EQ(region->joins.size(), 1U);
+  const auto& source = region->columns.at(key.id);
+  EXPECT_EQ(source.source, key.id);
+  EXPECT_EQ(region->inputs.at(source.input), branch);
+  EXPECT_FALSE(ExtractJoinRegion(branch));
+  ASSERT_TRUE(ExtractJoinRegion(below));
+
+  const auto rebuilt = RebuildJoinRegions(plan);
+  ExpectSamePlan(plan, rebuilt);
+  const auto again = ExtractJoinRegion(rebuilt.root);
+  if (!again) {
+    FAIL() << Explain(rebuilt);
+  }
+  const auto& filter = std::get<FilterNode>(*again->inputs.at(source.input));
+  EXPECT_NE(filter.input, below);
+  EXPECT_EQ(filter.needed_above, std::vector{key.id});
+}
+
+TEST(JoinRegionTest, KeepsAColumnFreeResidualOnItsOriginalJoinExactlyOnce) {
+  const auto bound =
+      testing::BindSql("SELECT a.i16 FROM t a JOIN t b ON a.i16 = b.i16 JOIN ok c ON a.i16 = c.i16",
+                       testing::MakeCatalog());
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  auto project = std::get<ProjectNode>(*bound->root);
+  auto join = std::get<JoinNode>(*project.input);
+  // A Boolean NULL prevents every match even though it reads neither input.
+  const auto unknown = std::make_shared<const Expr>(Expr{
+      .node = ConstantExpr{.value = {.type = LogicalType::kBoolean, .value = std::monostate{}}},
+      .type = LogicalType::kBoolean,
+      .name = "NULL"});
+  join.residual = {unknown};
+  project.input = Node(join);
+  const LogicalPlan plan{.root = Node(project), .output = bound->output};
+  const auto region = ExtractJoinRegion(plan.root);
+  if (!region) {
+    FAIL() << Explain(plan);
+  }
+  ASSERT_EQ(region->joins.size(), 2U);
+  EXPECT_TRUE(region->joins.front().residuals.empty());
+  const auto& owner = region->joins.back();
+  ASSERT_EQ(owner.residuals.size(), 1U);
+  EXPECT_EQ(owner.residuals.front().inputs, 0U);
+  EXPECT_EQ(owner.keys.size(), join.keys.size());
+  const auto rebuilt = RebuildJoinRegions(plan);
+  ExpectSamePlan(plan, rebuilt);
+  const auto* restored = testing::FirstJoin(rebuilt);
+  ASSERT_NE(restored, nullptr);
+  EXPECT_EQ(restored->residual, join.residual);
+}
+
+TEST(JoinRegionDeathTest, RebuildRequiresTheRecordedJoinOperator) {
+  const auto bound =
+      testing::BindSql("SELECT a.i16 FROM t a JOIN t b ON a.i16 = b.i16", testing::MakeCatalog());
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  auto region = ExtractJoinRegion(bound->root);
+  if (!region) {
+    FAIL() << Explain(*bound);
+  }
+  region->joins.front().original = region->inputs.front();
+  EXPECT_DEATH((void)RebuildJoinRegion(*region), "join != nullptr");
+}
+
 TEST(JoinRegionTest, ReplaysBothBranchesOfABushyTreeWithTheirOriginalEstimates) {
   const auto bound = testing::BindSql(
       "SELECT r.k, l.k FROM (SELECT a.i16 AS k FROM t a JOIN t b ON a.i16 = b.i16) l "

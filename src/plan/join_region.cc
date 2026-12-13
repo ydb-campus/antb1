@@ -68,6 +68,14 @@ class RegionBuilder {
     return JoinVertex(input);
   }
 
+  const RegionColumn& SourceOf(ColumnId id) const {
+    const auto source = region_.columns.find(id);
+    // Every visible read was checked before extraction. A missing producer here
+    // means the region walk lost a definition.
+    ANTB1_CHECK(source != region_.columns.end());
+    return source->second;
+  }
+
   JoinMask Project(const LogicalNodePtr& node, const ProjectNode& project) {
     const JoinMask child = Visit(project.input);
     if (child == 0) {
@@ -79,14 +87,14 @@ class RegionBuilder {
       // Reordering projects pass ids through. An alias defines a new id even if
       // another slot in this very projection already reads the same column.
       if (id != read) {
-        region_.columns.emplace(id, region_.columns.at(read));
+        region_.columns.emplace(id, SourceOf(read));
       }
     }
     region_.projections[child].push_back(node);
     return child;
   }
 
-  JoinMask Producer(ColumnId id) const { return JoinVertex(region_.columns.at(id).input); }
+  JoinMask Producer(ColumnId id) const { return JoinVertex(SourceOf(id).input); }
 
   JoinMask Join(const LogicalNodePtr& node, const JoinNode& join) {
     const JoinMask left = Visit(join.left);
@@ -186,8 +194,9 @@ LogicalNodePtr RebuildJoinRegion(const JoinRegion& region) {
     put(JoinVertex(i), region.inputs[i]);
   }
   for (const RegionJoin& op : region.joins) {
-    put(op.left | op.right,
-        Replay(std::get<JoinNode>(*op.original), take(op.left), take(op.right)));
+    const auto* join = std::get_if<JoinNode>(op.original.get());
+    ANTB1_CHECK(join != nullptr);
+    put(op.left | op.right, Replay(*join, take(op.left), take(op.right)));
   }
   ANTB1_CHECK(plans.size() == 1);
   auto root = std::move(plans.begin()->second);
