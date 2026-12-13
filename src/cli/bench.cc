@@ -221,6 +221,7 @@ int RunBench(engine::Session& session, const BenchSettings& settings, BenchRepor
       }
     } else {
       result.seconds.assign(static_cast<std::size_t>(settings.tries), std::nullopt);
+      result.plan_stats.clear();
       line += std::format(" {} error", ErrorKind(result.error));
       if (!first_failure.has_value() && !OutOfSubset(result.error)) {
         first_failure = result.error;

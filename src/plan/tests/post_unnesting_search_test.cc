@@ -17,6 +17,7 @@
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/optimizer.h"
 #include "antb1/plan/plan_options.h"
+#include "antb1/plan/shared_sub_plans.h"
 #include "antb1/sql/parser.h"
 
 #include "../unnesting.h"
@@ -25,7 +26,7 @@
 namespace antb1::plan {
 namespace {
 
-Catalog FanoutCatalog() {
+Catalog FanoutCatalog(int64_t trips = 400) {
   Catalog catalog;
   const auto add = [&](const char* name, int64_t rows) {
     auto table = std::make_shared<testing::FakeTable>(
@@ -37,7 +38,7 @@ Catalog FanoutCatalog() {
     EXPECT_TRUE(catalog.Register(name, table).ok());
   };
   add("people", 100);
-  add("trips", 400);
+  add("trips", trips);
   add("visits", 200);
   add("picked", 2);
   return catalog;
@@ -139,7 +140,16 @@ TEST(PostUnnestingSearchTest, KeepsTheInputOrderForLimitsOffsetsAndRowNumbers) {
   const auto query = std::string{"SELECT a.k"} + kFanout;
   const auto window =
       std::string{"SELECT a.k, ROW_NUMBER() OVER (PARTITION BY a.k ORDER BY b.v)"} + kFanout;
-  for (const auto& sql : {query + " LIMIT 1", query + " OFFSET 1", window}) {
+  const auto sorted = query + " ORDER BY a.k";
+  const auto ordered = testing::BindSql(sorted, catalog);
+  ASSERT_TRUE(ordered.ok()) << ordered.status();
+  JoinSearchStats sort_stats;
+  const auto result_with_sort =
+      Optimize(*ordered, {.join_order = JoinOrderSearch::kDPhyp, .join_search_stats = &sort_stats});
+  ASSERT_TRUE(result_with_sort.ok()) << result_with_sort.status();
+  EXPECT_EQ(sort_stats.changed, 1U);
+  EXPECT_EQ(PositionMismatch(*result_with_sort), std::nullopt);
+  for (const auto& sql : {query + " LIMIT 1", query + " OFFSET 1", sorted + " LIMIT 1", window}) {
     SCOPED_TRACE(sql);
     const auto bound = testing::BindSql(sql, catalog);
     ASSERT_TRUE(bound.ok()) << bound.status();
@@ -152,6 +162,33 @@ TEST(PostUnnestingSearchTest, KeepsTheInputOrderForLimitsOffsetsAndRowNumbers) {
     EXPECT_EQ(stats.changed, 0U);
     EXPECT_EQ(PositionMismatch(*result), std::nullopt);
   }
+}
+
+TEST(PostUnnestingSearchTest, RetriesWhenOnlyOneReaderCanReorderASharedAggregate) {
+  // The repeated scan is large enough to materialize the group. Only the
+  // first reader can move the SEMI. The second must keep its original order.
+  const auto sql = std::string{"WITH g AS (SELECT a.k AS k, COUNT(*) AS n"} + kFanout +
+                   " GROUP BY a.k) SELECT x.n, y.n FROM g x JOIN "
+                   "(SELECT k, n FROM g ORDER BY k LIMIT 1) y ON x.k = y.k";
+  const auto bound = testing::BindSql(sql, FanoutCatalog(20'000'000));
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto control = Optimized(*bound);
+  const auto groups = MaterializableSubPlans(control);
+  ASSERT_EQ(groups.size(), 1U) << Explain(control);
+  ASSERT_EQ(groups.front().members.size(), 2U);
+  JoinSearchStats stats;
+  const BindOptions options{.join_order = JoinOrderSearch::kDPhyp, .join_search_stats = &stats};
+  RowEstimates estimates;
+  auto trial = control;
+  trial.root = SearchJoinRegions(control.root, estimates, options, {});
+  ASSERT_EQ(stats.changed, 1U);
+  EXPECT_TRUE(MaterializableSubPlans(trial).empty());
+  const auto winner = Optimize(*bound, options);
+  ASSERT_TRUE(winner.ok()) << winner.status();
+  EXPECT_GT(stats.completed, 0U);
+  EXPECT_EQ(stats.changed, 0U);
+  EXPECT_EQ(Explain(*winner), Explain(control));
+  EXPECT_EQ(MaterializableSubPlans(*winner).size(), 1U);
 }
 
 TEST(PostUnnestingSearchTest, SingleInnerKeepsTheBindersBuildSide) {
@@ -246,14 +283,17 @@ TEST(PostUnnestingSearchTest, ExhaustionKeepsTheWholeRegionAndReportsTheReason) 
   EXPECT_EQ(stats.memo_limit, 1U);
   EXPECT_EQ(stats.entries, 2U);
   EXPECT_EQ(stats.changed, 0U);
-  std::string sql = "SELECT a.k FROM people a";
+  // A grouped input hides a smaller eligible region. A vertex stop must
+  // keep it intact too, without attempting searches inside the input.
+  std::string sql = std::string{"SELECT a.k FROM (SELECT a.k AS k"} + kFanout + " GROUP BY a.k) a";
   for (int i = 0; i < 12; ++i) {
     sql += std::format(" JOIN trips t{0} ON a.k = t{0}.k", i);
   }
   const auto large = testing::BindSql(sql, FanoutCatalog());
   ASSERT_TRUE(large.ok()) << large.status();
   stats = {};
-  EXPECT_EQ(SearchJoinRegions(large->root, estimates, options, {}), large->root);
+  const auto outer = Optimized(*large);
+  EXPECT_EQ(SearchJoinRegions(outer.root, estimates, options, {}), outer.root);
   EXPECT_EQ(stats.vertex_limit, 1U);
   EXPECT_EQ(stats.work, 0U);
   EXPECT_EQ(stats.entries, 0U);

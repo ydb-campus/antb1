@@ -33,6 +33,8 @@ bool OrderIndependent(const AggregateCall& call) {
     case AggKind::kMax:
     case AggKind::kSum:
     case AggKind::kAvg:
+      // Checked accumulators can overflow before cancellation. A cast
+      // feeding the aggregate must also pass the Compute check below.
       return call.arg && call.arg->type != LogicalType::kDouble && !CanFailOnGroup(call);
     default:
       return false;
@@ -41,7 +43,8 @@ bool OrderIndependent(const AggregateCall& call) {
 
 // Changing batch and row order can expose a different error or affect which
 // rows reach a consumer. Keep LIMIT (including OFFSET), windows, set operations
-// and unproved scalar checks intact. Sort without LIMIT drains its input.
+// other than UNION ALL and unproved scalar checks intact. UNION ALL branches
+// are independent. Sort without LIMIT drains its input.
 bool CanReorderBelow(const LogicalNodePtr& node) {
   if (const auto* group = std::get_if<GroupAggregateNode>(node.get())) {
     return std::ranges::none_of(

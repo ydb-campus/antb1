@@ -1010,6 +1010,10 @@ TEST_F(SessionTest, JoinProfileJsonShowsOneEstimateAcrossAllParts) {
     EXPECT_TRUE(
         json.substr(owner).starts_with(full ? R"("name":"RightJoin")" : R"("name":"HashJoin")"))
         << json;
+    if (!full) {
+      EXPECT_LT(json.find(R"("name":"PartUnion")"), owner) << json;
+      EXPECT_TRUE(json.substr(owner, estimate - owner).contains(R"("per_part":true)")) << json;
+    }
     EXPECT_EQ(json.substr(estimate, json.find_first_of(",}", estimate) - estimate),
               full ? R"("estimated_rows":30)" : R"("estimated_rows":10)")
         << json;
@@ -1190,6 +1194,35 @@ TEST_F(SessionTest, RetriesOriginalJoinOrderWhenTheScalarBuildExceedsTheBudget) 
   const auto executed = FormatProfile(*profile, ProfileFormat::kText);
   ASSERT_TRUE(executed.contains("ONE-ROW")) << executed;
   EXPECT_LT(executed.find("ONE-ROW"), executed.find("INNER")) << executed;
+}
+
+TEST_F(SessionTest, DPhypKeepsCheckedAggregateAndCastErrorsAboveAFanout) {
+  auto control = Session::Make({.join_order = plan::JoinOrderSearch::kDPccp}).ValueOrDie();
+  auto search = Session::Make({.join_order = plan::JoinOrderSearch::kDPhyp}).ValueOrDie();
+  ASSERT_TRUE(control->RegisterParquet("t", {path_}).ok());
+  ASSERT_TRUE(search->RegisterParquet("t", {path_}).ok());
+  const std::string fanout =
+      " FROM t a JOIN t b ON a.EventDate = b.EventDate "
+      "WHERE EXISTS (SELECT 1 FROM t c WHERE c.AdvEngineID = a.AdvEngineID)";
+  plan::JoinSearchStats stats;
+  const auto sorted =
+      "SELECT a.AdvEngineID, b.AdvEngineID" + fanout + " ORDER BY a.AdvEngineID, b.AdvEngineID";
+  const auto expected = control->Execute(sorted);
+  const auto actual = search->Execute(sorted, &stats);
+  ASSERT_TRUE(expected.ok()) << expected.status();
+  ASSERT_TRUE(actual.ok()) << actual.status();
+  EXPECT_EQ(stats.changed, 1U);
+  EXPECT_EQ(Rows(*actual), Rows(*expected));
+  for (const auto* select :
+       {"SELECT SUM(CASE WHEN a.AdvEngineID < 2 THEN "
+        "CAST(90000000000000000000000000000000000000 AS DECIMAL(38,0)) ELSE NULL END)",
+        "SELECT SUM(CAST(a.AdvEngineID * 10000 AS SMALLINT))"}) {
+    const auto baseline = control->Execute(select + fanout);
+    ASSERT_TRUE(baseline.status().IsExecutionError()) << baseline.status();
+    const auto guarded = search->Execute(select + fanout, &stats);
+    EXPECT_EQ(guarded.status().ToString(), baseline.status().ToString());
+    EXPECT_EQ(stats.completed, 0U);
+  }
 }
 
 TEST_F(SessionTest, DPhypRetriesTheInitialJoinOrderWhenThePreservedBuildDoesNotFit) {

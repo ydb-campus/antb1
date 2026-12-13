@@ -373,14 +373,18 @@ The extra fields contain no SQL text, plans or results.
 | `retried` | True if execution used the fallback logical plan after a memory or guarded-build failure |
 | `pairs`, `work`, `entries` | Connected pairs, work including search growth and attempted combinations, and retained memo entries across DPhyp trials |
 | `completed`, `changed` | Completed region searches and replacements retained after sharing checks |
-| `declined`, `no_plan` | Ineligible regions and searches with no complete legal plan |
+| `declined` | Regions skipped before enumeration, including unsupported shapes, protected inputs and lone INNER joins |
+| `no_plan` | Searches with no complete legal plan |
 | `vertex_limit`, `work_limit`, `memo_limit` | Counts of regions that reached each search limit |
 
 Compare per-query medians. Check `changed` and `retried` before attributing a speedup to a new order.
 The DPhyp counters are zero for the other modes. Collect operator rows with a separate
 `explain --analyze --format json` run so profiling overhead stays out of these measurements.
 Compare a join's `metrics.estimated_rows`, when available, with its `rows`. The estimate covers the
-entire join across all parts. If a separate sink emits the joined rows, its profile owns the estimate.
+entire join across all parts. Under `PartUnion`, use the per-part `HashJoin` with its accumulated rows.
+When `RightJoin` emits the final rows, it owns the estimate instead of its partial probe. Fused operators
+that produce aggregate counts directly have no joined-row output to compare. The optional JSON metric
+is available in every mode. Text profiles are unchanged.
 
 ### `pixi run bench-clickbench`
 

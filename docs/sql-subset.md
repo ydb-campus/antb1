@@ -1536,7 +1536,9 @@ With `--join-order dphyp`, a join introduced by a subquery can move across an in
 For example, an `EXISTS` check can run before a join that produces many copies of each probe row. The
 search keeps the complete original order for a region when it cannot prove an alternative safe, reaches
 a search limit or finds no cheaper complete plan. Compare `explain --join-order dpccp` and
-`explain --join-order dphyp` on the same query to see whether its plan changed.
+`explain --join-order dphyp` on the same query to see whether its plan changed. The extra search can
+run below a sort. As with any change of plan, rows tied on all `ORDER BY` keys may appear in a different
+order. Include a unique tie-breaker when comparing ordered results. LIMIT and OFFSET stop the extra search.
 
 The binder's cost search chooses the order and tree shape from footer metadata only (row counts, and
 each key's domain from the parts' integer ranges capped at their non-NULL rows, else their distinct-count hints).
