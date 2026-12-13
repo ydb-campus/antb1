@@ -1090,42 +1090,66 @@ TEST(JoinOrderTest, AConnectedGraphNeverCrosses) {
 }
 
 TEST(JoinGraphTest, AHyperedgeNeedsBothEntireEndpointsInEitherOrientation) {
-  constexpr JoinMask a = JoinVertex(0);
-  constexpr JoinMask b = JoinVertex(1);
-  constexpr JoinMask c = JoinVertex(2);
-  constexpr JoinMask d = JoinVertex(3);
-  const JoinHyperedge first{.left = a | b, .right = c, .predicate = JoinPredicateId{7}};
-  const JoinHyperedge second{.left = a | b, .right = c, .predicate = JoinPredicateId{9}};
+  constexpr JoinMask kA = JoinVertex(0);
+  constexpr JoinMask kB = JoinVertex(1);
+  constexpr JoinMask kC = JoinVertex(2);
+  constexpr JoinMask kD = JoinVertex(3);
+  const JoinHyperedge first{.left = kA | kB, .right = kC, .predicate = JoinPredicateId{7}};
+  const JoinHyperedge second{.left = kA | kB, .right = kC, .predicate = JoinPredicateId{9}};
   EXPECT_NE(first.predicate, second.predicate);
-  EXPECT_TRUE(first.Crosses(a | b, c | d));
-  EXPECT_TRUE(first.Crosses(c, a | b | d));
-  EXPECT_FALSE(first.Crosses(a, c));
-  EXPECT_FALSE(first.Crosses(a, b | c));
-  EXPECT_FALSE(first.Crosses(a | b | c, d));
+  EXPECT_TRUE(first.Crosses(kA | kB, kC | kD));
+  EXPECT_TRUE(first.Crosses(kC, kA | kB | kD));
+  EXPECT_FALSE(first.Crosses(kA, kC));
+  EXPECT_FALSE(first.Crosses(kA, kB | kC));
+  EXPECT_FALSE(first.Crosses(kA | kB | kC, kD));
+}
+
+TEST(JoinGraphTest, EdgesWithoutColumnIdsRemainIndependentPredicates) {
+  // Missing column IDs are not an equality class. Inferring a path through them would
+  // connect A to C and change the NULL mode of the second predicate.
+  std::vector edges = {Edge(0, 1, 5, 5), Edge(1, 2, 5, 5)};
+  edges.back().null_equal = true;
+  InferJoinEdges(edges);
+  ASSERT_EQ(edges.size(), 2U);
+  EXPECT_FALSE(edges.front().null_equal);
+  EXPECT_TRUE(edges.back().null_equal);
+  const auto steps = OrderJoins(Relations({100, 5, 2}), edges);
+  EXPECT_EQ(Keys(steps), (std::vector<std::vector<std::size_t>>{{1}, {0}}));
+}
+
+TEST(JoinCostModelDeathTest, SplitsNeedTwoNonemptyDisjointInputs) {
+  const auto relations = Relations({5, 5});
+  const std::vector edges = {Edge(0, 1)};
+  JoinCostModel model(relations, edges);
+  constexpr JoinMask kA = JoinVertex(0);
+  constexpr JoinMask kB = JoinVertex(1);
+  EXPECT_DEATH((void)model.StepCost(0, kB), "left != 0");
+  EXPECT_DEATH((void)model.StepCost(kA, 0), "right != 0");
+  EXPECT_DEATH((void)model.StepCost(kA | kB, kB), "left & right");
 }
 
 TEST(JoinCostModelTest, ChargeLiveBytesAndDiscountEachSubsetOnce) {
   const auto relations = Relations({5, 5, 2});
   const std::vector edges = {Edge(0, 1, 5, 5), Edge(1, 2, 2, 2)};
-  constexpr JoinMask a = JoinVertex(0);
-  constexpr JoinMask b = JoinVertex(1);
-  constexpr JoinMask c = JoinVertex(2);
-  const RelationSet ab{a | b};
-  const RelationSet bc{b | c};
+  constexpr JoinMask kA = JoinVertex(0);
+  constexpr JoinMask kB = JoinVertex(1);
+  constexpr JoinMask kC = JoinVertex(2);
+  const RelationSet ab{kA | kB};
+  const RelationSet bc{kB | kC};
   const std::vector comparisons = {ab, bc};
   const std::vector<JoinCostColumn> columns = {{.relation = 0, .bytes = 4, .uses = {ab}},
                                                {.relation = 1, .bytes = 8, .needed_above = true},
                                                {.relation = 2, .bytes = 4, .uses = {bc}}};
   JoinCostModel model(relations, edges, {.comparisons = comparisons, .columns = columns});
   // Equal row counts charge the right build. Gather all five pairs and keep three rows.
-  EXPECT_EQ(model.StepCost(a, b), 5 * 16 + 5 * (12 + 16) + 3 * 16);
-  EXPECT_EQ(model.StepCost(b, a), 5 * 12 + 5 * (12 + 16) + 3 * 16);
+  EXPECT_EQ(model.StepCost(kA, kB), (5 * 16) + (5 * (12 + 16)) + (3 * 16));
+  EXPECT_EQ(model.StepCost(kB, kA), (5 * 12) + (5 * (12 + 16)) + (3 * 16));
   // A is dead after AB. The first comparison reduces the second gather, but the second
   // comparison does not halve the survivors again. Child costs belong to the enumerator.
-  EXPECT_EQ(model.StepCost(a | b, c), 2 * 12 + 3 * (16 + 12) + 3 * 16);
-  EXPECT_EQ(model.Rows(a | b | c), 5);
+  EXPECT_EQ(model.StepCost(kA | kB, kC), (2 * 12) + (3 * (16 + 12)) + (3 * 16));
+  EXPECT_EQ(model.Rows(kA | kB | kC), 5);
   JoinCostModel rows_only(relations, edges, {.columns = columns});
-  EXPECT_EQ(rows_only.StepCost(a | b, c), 5 + 2);
+  EXPECT_EQ(rows_only.StepCost(kA | kB, kC), 5 + 2);
 }
 
 TEST(RowEstimatesTest, StackedScanFiltersUsePhysicalFieldsAndTheStrongestRestriction) {
@@ -1133,12 +1157,12 @@ TEST(RowEstimatesTest, StackedScanFiltersUsePhysicalFieldsAndTheStrongestRestric
       arrow::schema({arrow::field("unused", arrow::int64()), arrow::field("k", arrow::int64())}),
       100);
   table->WithParts({100}).WithStats(0, 1, PartStats{.min = 1, .max = 100, .rows = 100});
-  constexpr ColumnId key{42};
+  constexpr ColumnId kKey{42};
   const auto scan =
-      std::make_shared<const LogicalNode>(ScanNode{.table = table, .fields = {1}, .ids = {key}});
+      std::make_shared<const LogicalNode>(ScanNode{.table = table, .fields = {1}, .ids = {kKey}});
   const auto filter = [](const LogicalNodePtr& input, int64_t limit) {
     Predicate predicate = Compare(CompareOp::kLe, limit);
-    predicate.column->id = key;
+    predicate.column->id = kKey;
     return std::make_shared<const LogicalNode>(
         FilterNode{.input = input, .predicates = {predicate}});
   };
@@ -1146,6 +1170,30 @@ TEST(RowEstimatesTest, StackedScanFiltersUsePhysicalFieldsAndTheStrongestRestric
   RowEstimates estimates;
   EXPECT_EQ(estimates.Rows(*filtered), 100);
   EXPECT_EQ(estimates.FilteredScanRows(*filtered, 100), 20);
+}
+
+TEST(RowEstimatesTest, ScanFiltersNeedAnIdentifiablePhysicalField) {
+  const auto table = std::make_shared<FakeTable>(testing::AllTypesSchema(), 100);
+  RowEstimates estimates;
+  const auto estimate = [&](ScanNode scan) {
+    Predicate predicate = Compare(CompareOp::kEq, 1);
+    predicate.column->id = ColumnId{7};
+    const FilterNode filter{.input = std::make_shared<const LogicalNode>(std::move(scan)),
+                            .predicates = {predicate}};
+    return estimates.FilteredScanRows(filter, 100);
+  };
+  // An unresolved field must not receive the default equality discount.
+  EXPECT_EQ(estimate(ScanNode{.fields = {0}, .ids = {ColumnId{7}}}), 100);
+  EXPECT_EQ(estimate(ScanNode{.table = table, .ids = {ColumnId{7}}}), 100);
+  EXPECT_EQ(estimate(ScanNode{.table = table, .fields = {0}, .ids = {ColumnId{8}}}), 100);
+  EXPECT_EQ(estimate(ScanNode{.table = table, .fields = {0}, .ids = {ColumnId{7}}}), 10);
+  // A folded false condition needs no statistics, but a projection still ends a scan stack.
+  const auto scan = std::make_shared<const LogicalNode>(ScanNode{.table = table});
+  const auto project = std::make_shared<const LogicalNode>(ProjectNode{.input = scan});
+  const Predicate reject{.kind = Predicate::Kind::kFalse};
+  EXPECT_EQ(estimates.FilteredScanRows(FilterNode{.input = scan, .predicates = {reject}}, 100), 0);
+  EXPECT_EQ(estimates.FilteredScanRows(FilterNode{.input = project, .predicates = {reject}}, 100),
+            100);
 }
 
 TEST(JoinOrderTest, SearchAndBuildUseDifferentEstimatesForACycle) {

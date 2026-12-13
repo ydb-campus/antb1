@@ -207,7 +207,9 @@ JoinCostModel::SubsetCost JoinCostModel::CostOfSubset(const RelationSet& set) co
 }
 
 int64_t JoinCostModel::StepCost(JoinMask left, JoinMask right) {
-  ANTB1_CHECK(left != 0 && right != 0 && (left & right) == 0);
+  ANTB1_CHECK(left != 0);
+  ANTB1_CHECK(right != 0);
+  ANTB1_CHECK((left & right) == 0);
   const JoinMask joined = left | right;
   const int64_t output_rows = Rows(joined);
   const int64_t left_rows = Rows(left);
