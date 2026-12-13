@@ -25,6 +25,9 @@ struct JoinCostInputs {
   // Inequality comparisons eligible for the conservative selectivity estimate.
   std::span<const RelationSet> comparisons;
   std::span<const JoinCostColumn> columns;
+  // The logical search can price both orientations at the configured ratio.
+  // The binder and the graph-only oracle retain the smaller-input model.
+  std::optional<int64_t> build_side_ratio;
 };
 
 // The rows the relations of `set` produce when joined, as the cost the search minimises reads them:
@@ -69,7 +72,9 @@ class JoinCostModel {
 
   [[nodiscard]] int64_t Rows(JoinMask set);
   // Excludes child costs. Use the same input order as the candidate, including on row ties.
-  [[nodiscard]] int64_t StepCost(JoinMask left, JoinMask right);
+  // An existing tree or an emitted step already has a concrete build side.
+  [[nodiscard]] int64_t StepCost(JoinMask left, JoinMask right,
+                                 std::optional<BuildSide> side = std::nullopt);
 
  private:
   struct SubsetCost {

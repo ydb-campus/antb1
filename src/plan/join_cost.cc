@@ -206,14 +206,18 @@ JoinCostModel::SubsetCost JoinCostModel::CostOfSubset(const RelationSet& set) co
   return cost;
 }
 
-int64_t JoinCostModel::StepCost(JoinMask left, JoinMask right) {
+int64_t JoinCostModel::StepCost(JoinMask left, JoinMask right, std::optional<BuildSide> side) {
   CheckJoinInputs(left, right);
   const JoinMask joined = left | right;
   const int64_t output_rows = Rows(joined);
   const int64_t left_rows = Rows(left);
   const int64_t right_rows = Rows(right);
+  if (!side && inputs_.build_side_ratio) {
+    side = ChooseBuildSide(left_rows, right_rows, *inputs_.build_side_ratio);
+  }
+  const bool build_left = side ? *side == BuildSide::kLeft : left_rows < right_rows;
   if (costs_.empty()) {
-    return RowJoinCost(left_rows, right_rows, output_rows);
+    return SaturatedEstimate(Int128{output_rows} + (build_left ? left_rows : right_rows));
   }
   const auto& a = costs_[left];
   const auto& b = costs_[right];
@@ -223,9 +227,8 @@ int64_t JoinCostModel::StepCost(JoinMask left, JoinMask right) {
   const int64_t survivors = Discount(output_rows, s.comparisons_ready > 0);
   const Int128 left_bytes = Int128{Discount(left_rows, a.comparisons_ready > 0)} * a.width;
   const Int128 right_bytes = Int128{Discount(right_rows, b.comparisons_ready > 0)} * b.width;
-  // The hash table holds the smaller input by row count in this cost model. The executor
-  // assembles the candidate inputs before applying a residual, so include that gather.
-  const Int128 build = left_rows < right_rows ? left_bytes : right_bytes;
+  // The executor assembles the candidate inputs before applying a residual.
+  const Int128 build = build_left ? left_bytes : right_bytes;
   const bool comparison_here = s.comparisons_ready > comparisons_below;
   const Int128 gather = comparison_here ? Int128{candidates} * (a.width + b.width) : 0;
   return SaturatedEstimate(build + gather + (Int128{survivors} * s.width));

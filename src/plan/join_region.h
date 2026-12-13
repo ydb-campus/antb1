@@ -34,6 +34,8 @@ struct RegionJoin {
   LogicalNodePtr original;
   std::vector<JoinHyperedge> keys;
   std::vector<RegionResidual> residuals;
+
+  [[nodiscard]] const JoinNode& node() const;
 };
 
 // Private to plan (ADR 0044, J3). Input occurrences are numbered left to right.
@@ -45,6 +47,8 @@ struct JoinRegion {
   std::vector<RegionJoin> joins;
   std::map<JoinMask, std::vector<LogicalNodePtr>> projections;
   std::vector<ColumnId> output;
+
+  [[nodiscard]] const RegionColumn& SourceOf(ColumnId id) const;
 };
 
 // Extract one bounded inner region at root, looking through direct projections.
