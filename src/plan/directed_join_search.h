@@ -1,0 +1,32 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+
+#include "antb1/plan/logical_plan.h"
+
+#include "dphyp.h"
+#include "join_statistics.h"
+
+namespace antb1::plan {
+
+struct DirectedJoinResult {
+  LogicalNodePtr root;
+  std::optional<DPhypStatus> search;  // absent for an ineligible region
+  int64_t input_cost = -1;
+  int64_t best_cost = -1;
+  std::size_t work = 0;
+  std::size_t entries = 0;
+  std::size_t complete_orders = 0;  // legal root combinations, including orientations
+};
+
+// Search one closed, order-insensitive region containing LEFT, SEMI or ordinary
+// ANTI (ADR 0044, J5). A mixed region keeps each operator's conditions together.
+// Pure inner regions have a separate search with equality inference (J4).
+[[nodiscard]] DirectedJoinResult SearchDirectedJoins(const LogicalNodePtr& root,
+                                                     RowEstimates& estimates,
+                                                     int64_t build_side_ratio = kBuildSideRatio,
+                                                     DPhypLimits limits = {});
+
+}  // namespace antb1::plan

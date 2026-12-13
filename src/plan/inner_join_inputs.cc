@@ -1,6 +1,7 @@
 #include "inner_join_inputs.h"
 
 #include <cstddef>
+#include <memory>
 #include <optional>
 #include <set>
 #include <utility>
@@ -9,12 +10,15 @@
 
 #include <arrow/type.h>
 
+#include "antb1/common/check.h"
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/optimizer.h"
 #include "antb1/plan/types.h"
 
 #include "join_region.h"
 #include "join_statistics.h"
+#include "key_type.h"
+#include "logical_plan_internal.h"
 
 namespace antb1::plan {
 namespace {
@@ -124,6 +128,55 @@ struct InputBuilder {
 };
 
 }  // namespace
+
+const InnerColumn& InnerInputs::Column(ColumnId source) const {
+  const auto it = columns.find(source);
+  ANTB1_CHECK(it != columns.end());
+  return it->second;
+}
+
+std::optional<JoinEdge> InnerInputs::Key(const JoinRegion& region, const JoinKey& key) const {
+  const auto& a = region.SourceOf(key.left.id);
+  const auto& b = region.SourceOf(key.right.id);
+  const auto type = Column(a.source).column.type;
+  if (type != Column(b.source).column.type || type != key.left.type || type != key.right.type ||
+      !KeyType(type, type)) {
+    return std::nullopt;
+  }
+  return JoinEdge{.a = a.input,
+                  .b = b.input,
+                  .a_key = a.source,
+                  .b_key = b.source,
+                  .null_equal = key.null_equal};
+}
+
+void InnerInputs::SetDomains(JoinEdge& key) const {
+  const auto& a = Column(key.a_key);
+  const auto& b = Column(key.b_key);
+  // Non-NULL domains alone cannot rule out matches between two NULLs.
+  if (!key.null_equal || a.non_null || b.non_null) {
+    key.a_domain = a.domain;
+    key.b_domain = b.domain;
+  }
+}
+
+LogicalNodePtr InnerInputs::Restore(const JoinRegion& region, const LogicalNodePtr& original,
+                                    LogicalNodePtr root) const {
+  if (OutputIds(*root) != region.output) {
+    const auto* top = DirectProject(original);
+    ProjectNode project{.input = std::move(root), .ids = region.output, .span = SpanOf(*original)};
+    for (std::size_t i = 0; i < project.ids.size(); ++i) {
+      const auto source = region.SourceOf(project.ids[i]).source;
+      auto column = top != nullptr ? top->columns[i] : Column(source).column;
+      column.id = source;
+      project.columns.push_back(std::move(column));
+    }
+    root = std::make_shared<const LogicalNode>(std::move(project));
+  }
+  ANTB1_CHECK(OutputIds(*root) == region.output);
+  ANTB1_CHECK(HasResolvableColumns(root));
+  return PruneForMaterialization(root);
+}
 
 std::optional<InnerInputs> DescribeInnerInputs(const JoinRegion& region, RowEstimates& estimates) {
   InputBuilder builder{.estimates = estimates, .reads = region.output};
