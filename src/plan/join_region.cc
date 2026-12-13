@@ -1,0 +1,214 @@
+#include "join_region.h"
+
+#include <cstddef>
+#include <map>
+#include <memory>
+#include <optional>
+#include <utility>
+#include <variant>
+#include <vector>
+
+#include "antb1/common/check.h"
+#include "antb1/plan/logical_plan.h"
+
+#include "join_graph.h"
+#include "logical_plan_internal.h"
+#include "unnesting.h"
+
+namespace antb1::plan {
+namespace {
+
+bool Guarded(const JoinNode& join) {
+  return join.verify_dimension_business_field.has_value() || join.prepare_probe_build_first ||
+         join.shared_group_prefilter || join.routes_periods || join.build_row_limit.has_value();
+}
+
+const JoinNode* RegionOperator(const LogicalNodePtr& node) {
+  const auto* join = std::get_if<JoinNode>(node.get());
+  if (join == nullptr || join->kind != JoinKind::kInner || Guarded(*join) ||
+      (join->keys.empty() && join->residual.empty())) {
+    return nullptr;
+  }
+  return join;
+}
+
+// HasResolvableColumns checks visibility at each read before this walk. The map
+// here tracks provenance, including ids no longer visible after a projection.
+class RegionBuilder {
+ public:
+  std::optional<JoinRegion> Extract(const LogicalNodePtr& root) {
+    auto top = root;
+    while (const auto* project = DirectProject(top)) {
+      top = project->input;
+    }
+    if (RegionOperator(top) == nullptr || Visit(root) == 0) {
+      return std::nullopt;
+    }
+    region_.output = OutputIds(*root);
+    return std::move(region_);
+  }
+
+ private:
+  // Zero declines an oversized region before allocating a bit for its next input.
+  JoinMask Visit(const LogicalNodePtr& node) {
+    if (const auto* project = DirectProject(node)) {
+      return Project(node, *project);
+    }
+    if (const auto* join = RegionOperator(node)) {
+      return Join(node, *join);
+    }
+    const std::size_t input = region_.inputs.size();
+    if (input == kSearchRelations) {
+      return 0;
+    }
+    region_.inputs.push_back(node);
+    for (const ColumnId id : OutputIds(*node)) {
+      region_.columns.emplace(id, RegionColumn{.input = input, .source = id});
+    }
+    return JoinVertex(input);
+  }
+
+  const RegionColumn& SourceOf(ColumnId id) const {
+    const auto source = region_.columns.find(id);
+    // Every visible read was checked before extraction. A missing producer here
+    // means the region walk lost a definition.
+    ANTB1_CHECK(source != region_.columns.end());
+    return source->second;
+  }
+
+  JoinMask Project(const LogicalNodePtr& node, const ProjectNode& project) {
+    const JoinMask child = Visit(project.input);
+    if (child == 0) {
+      return 0;
+    }
+    for (std::size_t i = 0; i < project.ids.size(); ++i) {
+      const ColumnId read = project.columns[i].id;
+      const ColumnId id = project.ids[i];
+      // Reordering projects pass ids through. An alias defines a new id even if
+      // another slot in this very projection already reads the same column.
+      if (id != read) {
+        region_.columns.emplace(id, SourceOf(read));
+      }
+    }
+    region_.projections[child].push_back(node);
+    return child;
+  }
+
+  JoinMask Producer(ColumnId id) const { return JoinVertex(SourceOf(id).input); }
+
+  JoinMask Join(const LogicalNodePtr& node, const JoinNode& join) {
+    const JoinMask left = Visit(join.left);
+    if (left == 0) {
+      return 0;
+    }
+    const JoinMask right = Visit(join.right);
+    if (right == 0) {
+      return 0;
+    }
+    RegionJoin op{.left = left, .right = right, .original = node};
+    for (const JoinKey& key : join.keys) {
+      op.keys.emplace_back(Producer(key.left.id), Producer(key.right.id),
+                           JoinPredicateId{next_predicate_++});
+    }
+    for (const ExprPtr& expr : join.residual) {
+      std::vector<ColumnId> reads;
+      CollectColumnIds(*expr, reads);
+      JoinMask inputs = 0;
+      for (const ColumnId id : reads) {
+        inputs |= Producer(id);
+      }
+      op.residuals.push_back({.predicate = JoinPredicateId{next_predicate_++}, .inputs = inputs});
+    }
+    region_.joins.push_back(std::move(op));
+    return left | right;
+  }
+
+  JoinRegion region_;
+  std::size_t next_predicate_ = 0;
+};
+
+// Replay keeps both inputs equivalent. WithInputs normally invalidates a join's
+// right input estimate on a pointer change, even for an exact copy of that input.
+LogicalNodePtr Replay(const JoinNode& original, LogicalNodePtr left, LogicalNodePtr right) {
+  JoinNode join = original;
+  join.left = std::move(left);
+  join.right = std::move(right);
+  return std::make_shared<const LogicalNode>(std::move(join));
+}
+
+LogicalNodePtr RebuildBelow(const LogicalNodePtr& node) {
+  if (auto region = RegionBuilder{}.Extract(node)) {
+    for (auto& input : region->inputs) {
+      input = RebuildBelow(input);
+    }
+    return RebuildJoinRegion(*region);
+  }
+  const auto* join = std::get_if<JoinNode>(node.get());
+  if (join != nullptr && Guarded(*join)) {
+    return node;
+  }
+  auto children = InputsOf(*node);
+  bool changed = false;
+  for (auto& child : children) {
+    if (child) {
+      auto rebuilt = RebuildBelow(child);
+      changed = changed || rebuilt != child;
+      child = std::move(rebuilt);
+    }
+  }
+  if (!changed) {
+    return node;
+  }
+  if (join != nullptr) {
+    return Replay(*join, std::move(children[0]), std::move(children[1]));
+  }
+  return WithInputs(*node, std::move(children));
+}
+
+}  // namespace
+
+std::optional<JoinRegion> ExtractJoinRegion(const LogicalNodePtr& root) {
+  if (FirstDependentJoin(root) != nullptr || !HasResolvableColumns(root)) {
+    return std::nullopt;
+  }
+  return RegionBuilder{}.Extract(root);
+}
+
+LogicalNodePtr RebuildJoinRegion(const JoinRegion& region) {
+  std::map<JoinMask, LogicalNodePtr> plans;
+  const auto put = [&](JoinMask mask, LogicalNodePtr tree) {
+    const auto projects = region.projections.find(mask);
+    if (projects != region.projections.end()) {
+      for (const auto& project : projects->second) {
+        tree = WithInputs(*project, {tree});
+      }
+    }
+    ANTB1_CHECK(plans.emplace(mask, std::move(tree)).second);
+  };
+  const auto take = [&](JoinMask mask) {
+    auto plan = plans.extract(mask);
+    ANTB1_CHECK(!plan.empty());
+    return std::move(plan.mapped());
+  };
+  for (std::size_t i = 0; i < region.inputs.size(); ++i) {
+    put(JoinVertex(i), region.inputs[i]);
+  }
+  for (const RegionJoin& op : region.joins) {
+    const auto* join = std::get_if<JoinNode>(op.original.get());
+    ANTB1_CHECK(join != nullptr);
+    put(op.left | op.right, Replay(*join, take(op.left), take(op.right)));
+  }
+  ANTB1_CHECK(plans.size() == 1);
+  auto root = std::move(plans.begin()->second);
+  ANTB1_CHECK(OutputIds(*root) == region.output);
+  return root;
+}
+
+LogicalPlan RebuildJoinRegions(const LogicalPlan& plan) {
+  if (FirstDependentJoin(plan.root) != nullptr || !HasResolvableColumns(plan.root, &plan.output)) {
+    return plan;
+  }
+  return ResolvePositions({.root = RebuildBelow(plan.root), .output = plan.output});
+}
+
+}  // namespace antb1::plan

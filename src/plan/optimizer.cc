@@ -34,6 +34,7 @@
 #include "compute_safety.h"
 #include "join_cost.h"
 #include "join_statistics.h"
+#include "logical_plan_internal.h"
 #include "predicate_domain.h"
 #include "union_aggregate.h"
 #include "union_branches.h"
@@ -2047,16 +2048,6 @@ std::optional<int64_t> WindowSourceRowBound(const LogicalNode& node) {
     return std::nullopt;
   }
   return product;
-}
-
-const ProjectNode* DirectProject(const LogicalNodePtr& node) {
-  const auto* project = std::get_if<ProjectNode>(node.get());
-  if (project == nullptr || project->columns.size() != project->ids.size() ||
-      std::ranges::any_of(project->constants,
-                          [](const auto& constant) { return constant.has_value(); })) {
-    return nullptr;
-  }
-  return project;
 }
 
 bool ExactWindowDetail(const ProjectNode& detail, const BoundColumn& avg_argument) {

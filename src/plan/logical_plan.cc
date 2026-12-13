@@ -1586,6 +1586,16 @@ class Resolver {
 
 std::vector<ColumnId> OutputIds(const LogicalNode& node) { return std::visit(OutputIdsOf{}, node); }
 
+const ProjectNode* DirectProject(const LogicalNodePtr& node) {
+  const auto* project = std::get_if<ProjectNode>(node.get());
+  if (project == nullptr || project->columns.size() != project->ids.size() ||
+      std::ranges::any_of(project->constants,
+                          [](const auto& constant) { return constant.has_value(); })) {
+    return nullptr;
+  }
+  return project;
+}
+
 LogicalNodePtr FilterGroupedProbe(const FilterNode& filter, GroupedProbeFilterMode mode) {
   const auto* join = std::get_if<JoinNode>(filter.input.get());
   if (join == nullptr || join->kind != JoinKind::kInner || !join->residual.empty() || !join->left ||
@@ -1890,6 +1900,15 @@ LogicalNodePtr CloneWithFreshIds(const LogicalNodePtr& node, ColumnId& last_id) 
 LogicalNodePtr RebindFreeColumns(const LogicalNodePtr& node,
                                  std::map<ColumnId, ColumnId> bindings) {
   return Cloned(node, bindings, nullptr);
+}
+
+bool HasResolvableColumns(const LogicalNodePtr& root, const std::vector<OutputColumn>* output) {
+  Resolver resolver;
+  const auto resolved = resolver.Walk(root);
+  if (output != nullptr) {
+    resolver.CheckOutput(*output, resolved.ids);
+  }
+  return !resolver.failure().has_value();
 }
 
 LogicalNodePtr ResolveSubtreePositions(const LogicalNodePtr& node, std::source_location location) {

@@ -45,7 +45,10 @@ Responsibilities:
   and separately estimates the rows used to choose the build side. These private interfaces are shared under
   [ADR 0044](adr/0044-dphyp-join-order.md). The private DPhyp search in `src/plan/dphyp.h` accepts a supplied
   hypergraph, enumerates connected splits and costs both orientations bottom-up. Tests compare it with exhaustive
-  enumeration. SQL planning still uses the binder's existing search.
+  enumeration. The private region builder in `src/plan/join_region.h` traces direct projections by column ID,
+  numbers each input occurrence separately and records the original splits and predicates. It can rebuild
+  the same join tree, including aliases, across nested query blocks. SQL planning still uses the binder's
+  existing search.
   For a close hash-build decision in a fact-led join chain,
   the binder can scan a small filtered dimension's key and predicate columns and compare the selected keys with
   the fact row groups' footer ranges. Each bind allows up to 100,000 dimension rows and four dimension row groups
