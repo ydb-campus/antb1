@@ -43,7 +43,10 @@ Responsibilities:
   left-deep order. Within each search, `join_graph.h` identifies input occurrences and predicates.
   `join_statistics.h` provides row counts, ranges and distinct-count estimates. `join_cost.h` prices each split
   and separately estimates the rows used to choose the build side. These private interfaces are shared under
-  [ADR 0044](adr/0044-dphyp-join-order.md). For a close hash-build decision in a fact-led join chain,
+  [ADR 0044](adr/0044-dphyp-join-order.md). The private DPhyp search in `src/plan/dphyp.h` accepts a supplied
+  hypergraph, enumerates connected splits and costs both orientations bottom-up. Tests compare it with exhaustive
+  enumeration. SQL planning still uses the binder's existing search.
+  For a close hash-build decision in a fact-led join chain,
   the binder can scan a small filtered dimension's key and predicate columns and compare the selected keys with
   the fact row groups' footer ranges. Each bind allows up to 100,000 dimension rows and four dimension row groups
   for this refinement ([ADR 0026](adr/0026-join-performance.md#bounded-build-side-refinement)).
