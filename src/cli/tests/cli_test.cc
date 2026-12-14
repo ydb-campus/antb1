@@ -525,8 +525,9 @@ TEST_F(CliTest, BenchJoinSearchDetailsRequirePlanStatsAndRedactEachTry) {
       "details.sql",
       "SELECT a.EventDate FROM private_table a JOIN private_table b ON a.EventDate=b.EventDate "
       "WHERE EXISTS (SELECT 1 FROM private_table c WHERE c.EventDate=a.EventDate)\n"
-      "SELECT a.EventDate FROM private_table a JOIN private_table b ON a.EventDate=b.EventDate "
-      "JOIN private_table c ON c.EventDate=b.EventDate LIMIT 1\n"
+      "SELECT q.EventDate FROM (SELECT a.EventDate FROM private_table a "
+      "JOIN private_table b ON a.EventDate=b.EventDate "
+      "JOIN private_table c ON c.EventDate=b.EventDate LIMIT 1) q\n"
       "SELECT private_column FROM private_table\n");
   std::vector<std::string> args{
       "bench",   "--queries", queries, "--table", "private_table=" + path_, "--threads", "1",
@@ -542,6 +543,7 @@ TEST_F(CliTest, BenchJoinSearchDetailsRequirePlanStatsAndRedactEachTry) {
   const auto control = Invoke(args);
   ASSERT_EQ(control.code, kExitOk) << control.err;
   EXPECT_TRUE(control.out.contains(R"("join_search_details": {"fallback_stage": "none")"));
+  EXPECT_TRUE(control.out.contains(R"("direct_reason": "none")"));
   EXPECT_TRUE(control.out.contains(R"("trials": 0, "regions": [], "barriers": [])"));
 
   args.back() = "dphyp";
@@ -558,13 +560,48 @@ TEST_F(CliTest, BenchJoinSearchDetailsRequirePlanStatsAndRedactEachTry) {
   EXPECT_TRUE(stats.contains(R"("outcome": "reordered")")) << stats;
   EXPECT_TRUE(stats.contains(R"("retained": true, "caused_fallback": false)")) << stats;
   EXPECT_TRUE(stats.contains(R"("inputs": 3, "joins": 2, "hyperedges": )")) << stats;
-  EXPECT_TRUE(stats.contains(R"("fallback_reason": "limit_barrier")")) << stats;
+  EXPECT_TRUE(stats.contains(R"("fallback_reason": "limit_barrier", "direct_reason": "none")"))
+      << stats;
   EXPECT_TRUE(stats.contains(R"("has_deferred_order": true, "caused_fallback": true)")) << stats;
   // Both attempts of the first query start at the same region and trial.
   constexpr std::string_view kFirst = R"("regions": [{"id": 1, "trial": 1, "path": [)";
   const auto first = stats.find(kFirst);
   ASSERT_NE(first, std::string::npos) << stats;
   EXPECT_LT(stats.find(kFirst, first + 1), stats.find(R"("legacy_fallback": true)")) << stats;
+}
+
+TEST_F(CliTest, BenchReportsDirectLimitPlanningWithoutDPhypSearchOrRetry) {
+  for (const auto* slice : {"LIMIT 0", "LIMIT 1", "OFFSET 1"}) {
+    SCOPED_TRACE(slice);
+    const auto queries = WriteFile(
+        "slice.sql", std::format("SELECT a.EventDate FROM t a JOIN t b ON a.EventDate=b.EventDate "
+                                 "JOIN t c ON c.EventDate=b.EventDate {}\n",
+                                 slice));
+    std::vector<std::string> args{
+        "bench",     "--queries", queries,        "--table", "t=" + path_,   "--tries", "1",
+        "--threads", "1",         "--join-order", "dphyp",   "--plan-stats", "--out",   "-"};
+    for (const bool details : {false, true}) {
+      if (details) {
+        args.emplace_back("--join-search-details");
+      }
+      const auto run = Invoke(args, "", FakeHooks(std::make_shared<int>(0)));
+      ASSERT_EQ(run.code, kExitOk) << run.err;
+      EXPECT_TRUE(run.out.contains(R"("search_ns": 0,)")) << run.out;
+      EXPECT_TRUE(run.out.contains(
+          R"("retried": false, "legacy_fallback": false, "unproved_order": false, )"
+          R"("pairs": 0, "work": 0, "entries": 0, "completed": 0, "changed": 0, "declined": 0,)"))
+          << run.out;
+      EXPECT_EQ(run.out.contains("join_search_details"), details);
+      EXPECT_EQ(run.out.contains("direct_reason"), details);
+      if (details) {
+        EXPECT_TRUE(run.out.contains(
+            R"("fallback_stage": "none", "fallback_reason": "none", )"
+            R"("direct_reason": "limit_barrier", "provisional_ns": 0, "replan_ns": 0, )"
+            R"("trials": 0, "regions": [], "barriers": [])"))
+            << run.out;
+      }
+    }
+  }
 }
 
 TEST_F(CliTest, BenchReportsDPhypPlanningFallbackSeparatelyFromExecutionRetry) {
@@ -575,9 +612,10 @@ TEST_F(CliTest, BenchReportsDPhypPlanningFallbackSeparatelyFromExecutionRetry) {
   for (int i = 1; i < 13; ++i) {
     sql += std::format(" JOIN t a{0} ON a{1}.k = a{0}.k", i, i - 1);
   }
-  const auto queries = WriteFile(
-      "wide.sql",
-      sql + "\n" + "SELECT a.k FROM t a JOIN t b ON a.k = b.k JOIN t c ON b.k = c.k LIMIT 1\n");
+  const auto queries =
+      WriteFile("wide.sql", sql +
+                                "\nSELECT q.k FROM (SELECT a.k FROM t a JOIN t b ON a.k = b.k "
+                                "JOIN t c ON b.k = c.k LIMIT 1) q\n");
   const auto run = Invoke({"bench", "--queries", queries, "--table", "t=" + path, "--tries", "1",
                            "--threads", "1", "--join-order", "dphyp", "--plan-stats", "--out", "-"},
                           "", FakeHooks(std::make_shared<int>(0)));

@@ -78,14 +78,21 @@ Responsibilities:
   rows and whether the probe can stream. Both searches keep the original tree unless they find a strictly
   cheaper complete plan.
   The session calls `BindAndOptimize` for queries, plans and benchmarks. With `--join-order dphyp`,
-  the binder constructs greedy multi-input blocks and keeps DPccp's binary orientation without a memo.
+  an outermost LIMIT or positive OFFSET can select DPccp on the first bind. The slice covers all
+  joins even after it moves through projections or computations. A nested slice alone leaves siblings
+  eligible for search. [ADR 0044](adr/0044-dphyp-join-order.md) keeps the ordinary path when a
+  UNION ALL arm or a nested multiway join could disappear. After unnesting, a surviving DPccp
+  component of 3 to 12 inputs or a reserved key scan selects the original DPccp aggregate placement
+  for a statement bound this way. Otherwise DPhyp still defers partial aggregates.
+  On the ordinary path the DPhyp binder constructs greedy multi-input blocks and keeps DPccp's
+  binary orientation without a memo.
   Unnesting, arithmetic normalization, pruning, group-filter pushdown and the dependency check precede
   join search. In `post_unnesting_search.cc` the planner tries the largest eligible join region through
   direct projections. When a region is ineligible it looks for independent regions below safe consumers.
   LIMIT, windows, unsafe expressions, order-sensitive aggregates and guarded builds stop the walk.
   A single INNER keeps its binder build side. A tie keeps the initial order.
   Search allows up to 12 inputs, one million work units and 65,536 memo entries per region.
-  A limit, a missing complete plan or an unverified initial order discards all choices for the statement.
+  A search budget limit, a missing complete plan or an unverified initial order discards all choices for the statement.
   This includes a provisional estimate that could reverse a declined parent join's build and expose a
   failing sibling. A close build that needs a bounded key scan leaves the read budget to the final bind.
   In each case the statement planner binds once more with DPccp and fresh IDs. It also checks unnesting
@@ -296,9 +303,9 @@ steps (only step 7 uses more than one thread):
    joins and build from the restricted input. The estimate must predict a build no larger than half the smaller
    of the original inputs. If the build exceeds that bound at runtime, the session discards the attempt and
    retries the original order, including for queries with no memory limit.
-   `Limit` moves below `Project`. Except in `dphyp`, eligible grouped aggregates become partials on one input
-   of a join here (ADR 0032's G2b). The optimizer rewrites integer arithmetic in every `Compute` and join
-   residual as DuckDB's expression rewriter
+   `Limit` moves below `Project` and `Compute`. Unless a DPhyp search is pending, eligible grouped
+   aggregates become partials on one input of a join here (ADR 0032's G2b). The optimizer rewrites integer
+   arithmetic in every `Compute` and join residual as DuckDB's expression rewriter
    computes it (the constants of a `+` or `*` chain first and folded, `x + 0` as `x`: docs/sql-subset.md; the binder
    reads the same rewrite before it moves a comparison's constants or rewrites a `SUM`). Projection pruning follows (a
    `Scan` reads only the fields used above it; a `Join` asks both
@@ -307,7 +314,7 @@ steps (only step 7 uses more than one thread):
    grouping and direct projections, and grouped-input restrictions propagate across compatible join keys (only
    from the preserved side of a LEFT join). Limits, windows, grouping sets and potentially failing computations
    remain barriers; new filters over `UNION ALL` use its branch rule. Pruning runs again to refresh column demand.
-   After this second pruning pass and the dependency check, `dphyp` searches for a join order and applies
+   After this second pruning pass and the dependency check, a pending DPhyp search chooses a join order and applies
    deferred partial aggregation to the resulting tree.
    The optimizer can turn a left equijoin into an inner join when a filter directly above it rejects the rows
    padded with NULLs and neither the filter nor the inputs can raise a value error. A selective join on the

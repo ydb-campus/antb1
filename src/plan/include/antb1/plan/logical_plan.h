@@ -544,6 +544,10 @@ struct JoinKey {
   bool null_equal = false;
 };
 
+// A connected component that admits alternative associations records the
+// binder's decision on its root. Only a deferred order needs validation.
+enum class JoinOrderSource : std::uint8_t { kFixed, kDeferred, kDPccp };
+
 // A join of two inputs, its rows and columns as its kind's traits say (join_kind.h): the left
 // input's columns, then the right input's where `outputs_right`, or its `mark` where
 // `appends_mark`; at least one key unless `one_row`,
@@ -564,9 +568,7 @@ struct JoinNode {
   // other kind.
   ColumnId mark = kNoColumnId;
   BuildSide build = BuildSide::kRight;
-  // The cheap initial order of a multi-way block must be proved safe by
-  // post-unnesting search.
-  bool deferred_order = false;
+  JoinOrderSource order_source = JoinOrderSource::kFixed;
   // The rows this join outputs, as the join order estimated them (join_order.h's rule 3, which
   // divides by the largest domain of the keys), or std::nullopt where nothing estimated it. The
   // binder computes it to choose the order and the build side and would otherwise discard it;

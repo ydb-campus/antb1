@@ -277,12 +277,7 @@ class Orderer {
         const auto rows = JoinRowsOf(edges_, Rows(left), Rows(right), Crossing(right));
         return {Add({.index = left}, right, rows, relations_[left].rows)};
       }
-      auto steps = Greedy();
-      if (!steps.empty() && relations_.size() <= kSearchRelations) {
-        // Larger components use this same greedy order even in DPccp.
-        steps.back().deferred_order = true;
-      }
-      return steps;
+      return Greedy();
     }
     if (search_ != JoinOrderSearch::kGreedy && relations_.size() >= 2 &&
         relations_.size() <= kSearchRelations) {
@@ -514,6 +509,13 @@ std::vector<JoinStep> OrderJoins(std::span<const JoinRelation> relations,
   const auto connected_order = [&](std::span<const JoinRelation> part,
                                    std::span<const JoinEdge> keys, JoinCostInputs cost) {
     auto steps = Orderer(part, keys, build_side_ratio, search, cost).Order();
+    // Only this range has a choice of association. A pair has just one
+    // split and above the cap both modes use the same greedy walk. Mark
+    // each component before combining disconnected parts with crosses.
+    if (part.size() >= 3 && part.size() <= kSearchRelations && search != JoinOrderSearch::kGreedy) {
+      steps.back().order_source =
+          search == JoinOrderSearch::kDPhyp ? JoinOrderSource::kDeferred : JoinOrderSource::kDPccp;
+    }
     // Walk the chosen tree in dependency order. Retain a written or inferred predicate exactly
     // when the inputs and the keys already retained do not yet establish it.
     IndependentKeys enforced;

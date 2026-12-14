@@ -45,8 +45,8 @@ struct JoinStep {
   // input's by more than `build_side_ratio` (ADR 0026). An unknown estimate on either side keeps
   // the right: unknown must never read as small.
   BuildSide build = BuildSide::kRight;
-  int64_t estimate = 0;         // the rows this join outputs, estimated and saturated
-  bool deferred_order = false;  // a provisional multi-input order awaiting a legality check
+  int64_t estimate = 0;  // the rows this join outputs, estimated and saturated
+  JoinOrderSource order_source = JoinOrderSource::kFixed;
 };
 
 // The first relation, in FROM order, that the edges do not connect to relation 0, or std::nullopt

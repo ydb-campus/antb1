@@ -976,12 +976,13 @@ TEST(UnnestingTest, DPhypPreservesTheFirstUnsupportedScalarSpanAcrossJoinOrders)
   // Both derived tables bind. Each scalar fails the mixed-width comparison
   // check during unnesting. Greedy starts with t (100 rows), while DPccp
   // visits the first derived table (dec, 10 rows) before t.
-  const auto stmt = sql::Parse(
+  constexpr auto kQuery =
       "SELECT a.x, b.y FROM "
       "(SELECT p.s16 AS k, (SELECT COUNT(*) FROM u WHERE u.i16 = p.s16 AND u.i16 < p.i) "
       "AS x FROM dec p) a JOIN (SELECT q.i16 AS k, (SELECT COUNT(*) FROM u "
       "WHERE u.i16 = q.i16 AND u.i16 < q.i32) AS y FROM t q) b "
-      "ON a.k = b.k JOIN ok c ON a.k = c.i16");
+      "ON a.k = b.k JOIN ok c ON a.k = c.i16";
+  const auto stmt = sql::Parse(kQuery);
   ASSERT_TRUE(stmt.has_value()) << stmt.error().message;
   const auto catalog = MakeCatalog();
   const auto seed = Bind(*stmt, catalog, {.join_order = JoinOrderSearch::kDPhyp});
@@ -1011,6 +1012,26 @@ TEST(UnnestingTest, DPhypPreservesTheFirstUnsupportedScalarSpanAcrossJoinOrders)
   EXPECT_EQ(actual->kind(), expected->kind());
   EXPECT_EQ(actual->span(), expected->span());
   EXPECT_EQ(result.status().message(), legacy.status().message());
+
+  // A sliced statement binds in final order, but the refusal happens
+  // before the optimizer can select the aggregate placement phases.
+  const auto limited = sql::Parse(std::string{kQuery} + " LIMIT 1");
+  ASSERT_TRUE(limited.has_value());
+  const auto direct = BindAndOptimize(*limited, catalog,
+                                      {.join_order = JoinOrderSearch::kDPhyp,
+                                       .join_search_stats = &stats,
+                                       .join_search_details = &details});
+  const auto refusal = GetSqlError(direct.status());
+  ASSERT_NE(refusal, nullptr) << direct.status();
+  EXPECT_EQ(refusal->kind(), expected->kind());
+  EXPECT_EQ(refusal->span(), expected->span());
+  EXPECT_EQ(direct.status().message(), legacy.status().message());
+  EXPECT_EQ(details.direct_reason, JoinSearchReason::kNone);
+  EXPECT_EQ(details.fallback_reason, JoinSearchReason::kNone);
+  EXPECT_FALSE(stats.legacy_fallback);
+  EXPECT_EQ(details.trials, 0U);
+  EXPECT_EQ(details.provisional_ns, 0);
+  EXPECT_EQ(details.replan_ns, 0);
 }
 
 TEST(UnnestingTest, KeylessScalarDomainAcceptsSafeComputedInequalities) {

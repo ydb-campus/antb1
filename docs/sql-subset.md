@@ -1529,7 +1529,7 @@ value is a `Join ONE-ROW` there, and the conjunct that holds it a `Compute` of w
 | --- | --- |
 | `cost` (default) | The binder uses DPccp for each eligible inner join block, with the greedy fallback described below. |
 | `dpccp` | Explicitly selects the current `cost` path for comparison. |
-| `dphyp` | Starts multi-input blocks with a greedy order. Searches after unnesting and filter pushdown, before partial aggregate placement. |
+| `dphyp` | Searches after unnesting and filter pushdown. An outermost LIMIT or positive OFFSET can select the final DPccp order on the first bind. |
 | `greedy` | Uses the binder's greedy rule for all blocks. |
 
 With `--join-order dphyp`, a join introduced by a subquery can move across an independent inner join.
@@ -1543,7 +1543,10 @@ on demand for the retry.
 Compare `explain --join-order dpccp` and `explain --join-order dphyp` on the same query to see whether
 its plan changed. The search can run below a sort. As with any change of plan, rows tied on all
 `ORDER BY` keys may appear in a different order. Include a unique tie-breaker when comparing ordered
-results. LIMIT and OFFSET stop the search.
+results. An outermost LIMIT (including LIMIT 0) or positive OFFSET stops search for the whole
+statement. The planner can then bind multiway joins directly with `dpccp`. It keeps the usual
+checks when pruning a UNION ALL arm or a subquery could change that decision. OFFSET 0 alone has
+no effect. A limit inside a subquery can stop search there while other branches remain eligible.
 Use [`bench --plan-stats --join-search-details`](benchmarks.md#diagnosing-join-search) to identify
 the region or barrier that triggered a planning fallback and see which alternative orders survived.
 
@@ -2270,8 +2273,9 @@ are not prerequisites for using the 2.0 oracle. Intentional differences are regi
   table. The cost counts the rows each join produces and the rows it has to hold to produce them; it does not count
   the scans, which every order pays alike. A block of more than 12 relations keeps ADR 0022's older rule, the
   largest relation probing and the smallest join next, which `--join-order greedy` also selects for any block.
-  `--join-order dpccp` explicitly selects the same search as `cost`. `--join-order dphyp` moves the cost search to the
-  logical plan after unnesting, where joins from different query blocks can participate in the same search.
+  `--join-order dpccp` explicitly selects the same search as `cost`. Unless the statement has an outermost LIMIT
+  or positive OFFSET, `--join-order dphyp` moves the cost search to the logical plan after unnesting,
+  where joins from different query blocks can participate in the same search.
 - The estimates behind that order account for the conjuncts routed to each relation, from the row counts, minimums,
   maximums and null counts in the Parquet footers, with a documented default factor for every condition the footers
   cannot measure. An equality narrows by the larger of its two columns' distinct-value estimates. A path that

@@ -2,8 +2,9 @@
 
 **Keep `cost` on DPccp.** [J10](#j10-primary-search) moves the opt-in cost search after unnesting
 and defers partial aggregate placement. It cuts planning time on dense joins and reduces work on
-selective existence tests. Many analytical statements still need a second bind, and moving a MARK
-or ONE-ROW join earlier can slow execution even when the intermediate result is smaller.
+selective existence tests. [J12](#j12-planning-under-an-outermost-limit-or-offset) reduces replans
+from 88 to 31 on the 99-query set. Moving a MARK or ONE-ROW join earlier can still slow execution
+even when the intermediate result is smaller.
 
 ## J9 second search
 
@@ -405,3 +406,84 @@ and 15 measured pairs per case, alternating which binary ran first. Both used DP
 With details disabled, the physical plans and result bytes matched J10 in both join modes for
 all 133 comparisons on Mac and 139 on Linux. The Mac single-table control checked counters only.
 Detailed runs reproduced the ordinary counters and explained every planning fallback.
+
+## J12 planning under an outermost LIMIT or OFFSET
+
+**Keep `cost` on DPccp.** [J12](adr/0044-dphyp-join-order.md#7-rebuild-and-integrate) saves
+planning work in `dphyp` when a row limit would force the planner to bind twice. It leaves the
+execution plans and the J10 concerns about MARK and ONE-ROW joins unchanged.
+
+### How many replans disappeared
+
+The baseline is J11 at `5e1db8db`. The [method and machines](#method) and
+[workload definitions](#analytical-coverage-and-calibration) apply here. As in J11, each
+ordinary run was checked against three runs with detailed diagnostics. A direct decision has
+`direct_reason = limit_barrier` and zero provisional attempts. A replan still has a
+`fallback_reason` and a second bind. A direct decision never counts as a DPhyp search.
+
+The first set is derived from TPC-H. This workload is derived from the TPC-H Benchmark and is not
+comparable to published TPC-H Benchmark results, as this implementation does not comply with all
+requirements of the TPC-H Benchmark.
+
+The second set is derived from TPC-DS. This workload is derived from the TPC-DS Benchmark and is not
+comparable to published TPC-DS Benchmark results, as this implementation does not comply with all
+requirements of the TPC-DS Benchmark.
+
+| Set | Queries | J11 replans | J12 replans | Direct | Still replanned at LIMIT | Searched | Changed by search |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Original synthetic | 12 | 1 | 1 | 0 | 0 | 11 | 7 |
+| Slice cases | 12 | 9 | 1 | 8 | 1 | 1 | 0 |
+| First, SF0.1 Mac and SF100 Linux | 22 | 10 | 6 | 4 | 1 | 3 | 0 |
+| Second SF1 | 99 | 88 | 31 | 57 | 20 | 3 | 2 |
+| Linux second SF100 sample | 6 | 3 | 3 | 0 | 0 | 3 | 1 |
+
+The counts agree across hosts where both ran the set. In the first set, cases 3, 10, 18 and 21
+now plan directly and case 2 still replans. In the second SF1 set, 56 of the 76 LIMIT replans
+disappeared. Case 90 also plans directly. Its first J11 fallback reason was a deferred key scan.
+The remaining LIMIT replans are cases 4, 5, 11, 14, 23, 27, 30, 33, 54, 56, 58, 60, 66, 70, 74,
+76, 77, 80, 81 and 83. A separate count of the binder's two exclusions on Mac found nine cases
+with only a reachable UNION ALL, five with only the combination of a subquery expression and
+a nested block of at least three inputs, and six with both. Case 2 of the first set met only
+the second exclusion. In both versions only cases 13 and 91 changed order in the second SF1 set.
+
+The slice cases use the 64-key synthetic table `tiny`. Cases 1–5 join three copies on their key with
+LIMIT 8, sorted LIMIT 8, OFFSET 5, sorted LIMIT 8 OFFSET 5 and LIMIT 0. Case 6 groups a six-way
+star by key before sorted LIMIT 8. Cases 7 and 8 put a limit on a global count and on a derived
+three-way join. All eight now plan directly. Case 9 limits the join inside a derived table below
+a count and still replans. Cases 10–12 keep their original paths for a limited pair, a limited
+scan and an unlimited sort.
+
+### Planning and execution time
+
+Both binaries ran `bench --join-order dphyp --plan-stats` without details. Each case had one
+warm-up pair followed by 15 measured pairs for synthetic cases and five for analytical cases,
+alternating which binary ran first. The analytical timings cover **all** J11 LIMIT replans,
+including those that still replan. They exclude case 90. Times are sums of per-query medians in
+milliseconds. Ratios are geometric means of per-query medians for J12 divided by J11. Peak omits
+pairs with a zero measurement.
+
+| Host and set | Cases | J11 bind | J12 bind | J11 total | J12 total | Execution ratio | Peak ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Mac original synthetic | 12 | 11.90 | 12.08 | 120.75 | 120.95 | 1.000 | 1.000 |
+| Linux original synthetic | 12 | 52.84 | 52.77 | 603.82 | 607.79 | 1.011 | 1.001 |
+| Mac slice cases | 12 | 1.86 | 1.67 | 11.51 | 11.31 | 1.011 | 1.000 |
+| Linux slice cases | 12 | 9.50 | 8.23 | 133.16 | 132.31 | 1.007 | 1.000 |
+| Mac first SF0.1 | 5 | 4.49 | 3.90 | 108.85 | 108.37 | 1.003 | 1.009 |
+| Linux first SF100 | 5 | 148.08 | 133.19 | 41503.68 | 40416.26 | 0.990 | 0.999 |
+| Mac second SF1 | 76 | 499.47 | 468.41 | 8869.45 | 8844.00 | 1.003 | 1.000 |
+| Linux second SF1 | 76 | 1260.97 | 1212.17 | 25727.18 | 25889.22 | 1.009 | 1.007 |
+
+A discarded attempt includes work needed even when binding once. For the 56 second-set LIMIT
+cases that now plan directly, J11's Mac diagnostic runs attributed 205.4 ms to provisional
+planning. J11 reused the same table statistics cache in the second bind. J12 must still populate
+it. With details off, the measured bind time fell from 330.3 to 304.6 ms on Mac and from 820.4 to 771.1 ms
+on Linux. The provisional timer alone overstates the saving.
+
+Across all 76 cases, summed median planning time fell by 6.2% on Mac and 3.9% on Linux.
+Summed total time fell by 0.3% on Mac and rose by 0.6% on Linux. No individual execution
+slowdown exceeded both 10% and 50 ms. The timing differences on unchanged execution plans
+give no evidence of a consistent execution speedup.
+
+With detailed diagnostics off, physical plans and result bytes matched J11 for 145 cases on Mac
+and 151 on Linux in each of `dphyp` and `dpccp`. The separate Mac single-table control checked
+counters for all 43 queries. Outside the direct decisions, the search counters were unchanged.

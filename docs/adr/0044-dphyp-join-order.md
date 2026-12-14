@@ -7,7 +7,10 @@ Date: 2026-12-13
 Proposed. The maintainer requested this design ahead of the code under the
 [ADR 0001](0001-record-architecture-decisions.md) exception. The original implementation sequence
 covered J1 to J10. J11 adds diagnostics after the [J10 comparison](../dphyp-comparison.md#j10-primary-search).
-Changing the default requires a separate decision based on measurements.
+J12 uses [J11's findings](../dphyp-comparison.md#j11-eligibility-and-fallback-diagnostics) to avoid a
+second bind under an outermost LIMIT or OFFSET. The
+[J12 comparison](../dphyp-comparison.md#j12-planning-under-an-outermost-limit-or-offset) shows
+the effect on planning and execution. Changing the default requires a separate decision.
 
 ## Context
 
@@ -396,10 +399,10 @@ guarded build.
 Extend `JoinOrderSearch` through session options, `query`, `explain`, `bench` and the differential harness.
 All entry points must select the same path. No new flag is available from this ADR alone.
 
-| `--join-order` | J9 comparison | J10 and J11 | If promoted |
+| `--join-order` | J9 comparison | J10–J12 | If promoted |
 | --- | --- | --- | --- |
 | `cost` (default) | Binder DPccp with its greedy fallback | Binder DPccp | Post-unnesting DPhyp |
-| `dphyp` | DPhyp over the existing plan | Post-unnesting DPhyp over a cheap initial order | Explicit selection of the new default |
+| `dphyp` | DPhyp over the existing plan | Post-unnesting DPhyp over a cheap initial order, subject to J12 below | Explicit selection of the new default |
 | `dpccp` | Explicit selection of the current default | Binder DPccp | Legacy binder search and pipeline |
 | `greedy` | Existing greedy path | Existing greedy path | Existing greedy path |
 
@@ -422,6 +425,44 @@ Do not run a second search, read additional table statistics or change any plann
 Keep detailed records out of ordinary execution and timing comparisons. Publish only redacted
 measurements under [ADR 0006](0006-test-strategy-and-data-policy.md).
 
+**J12, plan once under an outermost LIMIT or OFFSET.** In J11 an outer limit could force a second
+bind after the first plan had already passed through unnesting and filter pushdown. These attempts
+accounted for 85% of discarded planning time in the 99-query comparison on both hosts.
+
+For `dphyp`, use the same test as `ApplyRowSlice` on the folded statement. An outermost LIMIT
+(including zero) or positive OFFSET stays above every join through unnesting, even when pushed
+through projections and computations. Search stops at this boundary, with or without ORDER BY.
+If a provisional join order would require a rebind, the first bind can already use the final
+DPccp order. This preserves the choice among tied rows. Validate the whole statement even for LIMIT 0.
+
+Use the existing support check to exclude two cases based on reachable blocks. Ignore unused CTEs.
+
+- A UNION ALL arm can disappear during group-filter pushdown, after the optimizer has chosen
+  when to place aggregates. The discarded arm may contain the only provisional join.
+- If the statement contains a subquery expression and any nested block with at least three FROM
+  inputs, keep the existing path. Binding or unnesting can discard a subquery even though its
+  provisional order requested a bounded key scan. The final order may make a different request.
+  This conservative test includes nested derived tables and referenced CTEs even if they have
+  their own LIMIT. A nested LIMIT alone does not disqualify the outer statement.
+
+Otherwise bind once with DPccp. Mark the root of each connected component with 3 to 12 inputs
+before combining components with cross products. A pair has just one split. Above 12 inputs both
+modes use the same greedy order. After unnesting, use the DPccp optimization phases if a marked
+component remains or binding reserved a bounded key scan. For all other cases, including ordinary
+scans and binary joins, retain DPhyp's delayed aggregate placement and memory retry. Moving a
+checked aggregate earlier can overflow on a row the join would discard (ADR 0032, D25).
+
+OFFSET 0 alone leaves no slice. Keep the existing path for a slice inside a derived table, CTE,
+set branch or subquery when the outer statement has no slice. Other branches can still be searched,
+and a nested slice may disappear. Keep the late checks for those cases and for callers that supply
+a provisional plan to `Optimize` directly.
+
+Record `direct_reason = limit_barrier` in the optional details only when the optimizer selects the
+DPccp phases. An unnesting refusal precedes this decision and leaves the field at `none`. A direct
+decision has no provisional attempt, replan, search trial or region inventory. Measure the saved
+work against J11's actual fallbacks with detailed diagnostics off. Confirm the number of input
+opens independently of timers.
+
 ## Implementation order
 
 Each row is a planned PR with its own tests. J1–J8 can exercise private planning entry points without
@@ -440,6 +481,7 @@ changing the default. Keep the existing DPccp implementation available as a cont
 | J9 | J6–J8 | Integrate the opt-in path and comparison modes. Publish redacted correctness, planning, runtime and memory comparisons. Calibrate provisional settings. |
 | J10 | J9 | Move the primary search, repeat the comparisons with the cheap initial tree and deferred aggregate placement, then switch the default only if justified. |
 | J11 | J10 | Attribute fallbacks by query and region. Account for discarded work and unvisited branches, repeat the comparisons and verify that detailed diagnostics preserve plans, counters, results and errors. |
+| J12 | J11 | Avoid replanning under an outermost LIMIT or positive OFFSET when the final order is known. Verify a single bind, preserve nested searches and error spans, and measure planning and execution against J11. |
 
 Update the architecture, SQL and CLI documentation with the PR that changes each behavior. A failed
 promotion comparison leaves the current default in place. The explicit legacy selection remains a way to

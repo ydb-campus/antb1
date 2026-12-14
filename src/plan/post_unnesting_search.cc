@@ -30,10 +30,15 @@ namespace antb1::plan {
 // different: if we cannot prove it safe, even keeping it could move a
 // checked expression across a filter, or change which rows reach a LIMIT.
 bool HasDeferredOrder(const LogicalNodePtr& node) {
+  return HasJoinOrder(node, JoinOrderSource::kDeferred);
+}
+
+bool HasJoinOrder(const LogicalNodePtr& node, JoinOrderSource source) {
   const auto* join = std::get_if<JoinNode>(node.get());
-  return (join != nullptr && join->deferred_order) ||
-         std::ranges::any_of(InputsOf(*node),
-                             [](const auto& child) { return child && HasDeferredOrder(child); });
+  return (join != nullptr && join->order_source == source) ||
+         std::ranges::any_of(InputsOf(*node), [source](const auto& child) {
+           return child && HasJoinOrder(child, source);
+         });
 }
 
 namespace {
