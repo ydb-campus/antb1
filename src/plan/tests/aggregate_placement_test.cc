@@ -699,6 +699,36 @@ TEST(AggregatePlacementTest, DeferredPartialChecksTheNormalizedArgumentAndAccumu
   }
 }
 
+TEST(AggregatePlacementTest, LimitOverBinaryJoinKeepsDeferredPlacementAndRetry) {
+  const auto catalog = GateCatalog();
+  for (const auto* call : {"SUM(facts.v)", "MIN(facts.v + 2147483647 + 1)"}) {
+    SCOPED_TRACE(call);
+    const auto stmt = sql::Parse(std::format(
+        "SELECT wide.dk, {} FROM facts JOIN wide ON facts.few = wide.dk GROUP BY wide.dk "
+        "ORDER BY wide.dk LIMIT 1",
+        call));
+    ASSERT_TRUE(stmt.has_value());
+    const BindOptions mode{.join_order = JoinOrderSearch::kDPhyp, .memory_limit = 1'000'000};
+    const auto seed = Bind(*stmt, catalog, mode);
+    ASSERT_TRUE(seed.ok()) << seed.status();
+    ASSERT_FALSE(HasDeferredOrder(seed->root));
+    // J11 can defer the exchange without rebinding. It keeps an unsafe
+    // partial above the join and saves the pre-exchange tree for a safe one.
+    LogicalPlan baseline;
+    const auto expected = Optimize(*seed, mode, &baseline);
+    ASSERT_TRUE(expected.ok()) << expected.status();
+    ASSERT_EQ(baseline.root != nullptr, std::string_view{call}.starts_with("SUM"));
+    LogicalPlan retry;
+    const auto result = BindAndOptimize(*stmt, catalog, mode, &retry);
+    ASSERT_TRUE(result.ok()) << result.status();
+    EXPECT_EQ(Explain(*result), Explain(*expected));
+    ASSERT_EQ(retry.root != nullptr, baseline.root != nullptr);
+    if (baseline.root) {
+      EXPECT_EQ(Explain(retry), Explain(baseline));
+    }
+  }
+}
+
 TEST(AggregatePlacementTest, DeferredPartialCrossesOnlyAnIdPreservingProjection) {
   const auto plan = BindSql(
       "SELECT wide.dk, SUM(facts.v) FROM facts JOIN wide "

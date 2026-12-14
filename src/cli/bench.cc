@@ -80,13 +80,15 @@ std::string BarrierJson(const plan::JoinBarrierStats& barrier) {
 }
 
 std::string JoinSearchDetailsJson(const plan::JoinSearchDetails& details) {
-  return std::format(
-      R"({{"fallback_stage": {}, "fallback_reason": {}, "provisional_ns": {}, "replan_ns": {}, )"
-      R"("trials": {}, "regions": {}, "barriers": {}}})",
-      JsonString(details.fallback_stage),
-      JsonString(plan::JoinSearchReasonName(details.fallback_reason)), details.provisional_ns,
-      details.replan_ns, details.trials, JsonArray(details.regions, RegionJson),
-      JsonArray(details.barriers, BarrierJson));
+  return std::format(R"({{"fallback_stage": {}, "fallback_reason": {}, "direct_reason": {}, )"
+                     R"("provisional_ns": {}, "replan_ns": {}, )"
+                     R"("trials": {}, "regions": {}, "barriers": {}}})",
+                     JsonString(details.fallback_stage),
+                     JsonString(plan::JoinSearchReasonName(details.fallback_reason)),
+                     JsonString(plan::JoinSearchReasonName(details.direct_reason)),
+                     details.provisional_ns, details.replan_ns, details.trials,
+                     JsonArray(details.regions, RegionJson),
+                     JsonArray(details.barriers, BarrierJson));
 }
 
 // Keep this independent of EXPLAIN. Per-operator profiling changes execution

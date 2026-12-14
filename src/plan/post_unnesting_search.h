@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <set>
 
 #include "antb1/plan/logical_plan.h"
@@ -9,6 +10,15 @@
 #include "join_statistics.h"
 
 namespace antb1::plan {
+
+// The statement planner can supply the final DPccp order under an
+// outermost slice. Standalone Optimize never assumes this of its input.
+enum class SliceOrder : std::uint8_t { kNone, kBound, kRefined };
+arrow::Result<LogicalPlan> OptimizeBoundPlan(const LogicalPlan& plan, const BindOptions& options,
+                                             LogicalPlan* memory_fallback, SliceOrder slice);
+
+// Read component markers on the current tree, after any branch pruning.
+bool HasJoinOrder(const LogicalNodePtr& node, JoinOrderSource source);
 
 // Search maximal safe regions after unnesting. Use the existing tree for
 // ties or exhausted budgets. Protected producers are opaque on sharing retries.

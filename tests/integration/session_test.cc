@@ -31,6 +31,7 @@
 #endif
 
 #include "antb1/plan/binder.h"
+#include "antb1/plan/join_search_details.h"
 #include "antb1/plan/optimizer.h"
 #include "antb1/plan/shared_sub_plans.h"
 #include "antb1/plan/sql_status.h"
@@ -80,6 +81,37 @@ TEST(Session, CountStarOverEveryFixtureTable) {
     auto count = Count(*session, sql);
     ASSERT_TRUE(count.ok()) << count.status().ToString();
     EXPECT_EQ(*count, t.rows) << t.name;
+  }
+}
+
+TEST(Session, DPhypLimitKeepsCheckedAggregationAboveABinaryJoin) {
+  auto session = engine::Session::Make({.join_order = plan::JoinOrderSearch::kDPhyp}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("riders", {Fixture("star/riders.parquet")}).ok());
+  ASSERT_TRUE(session->RegisterParquet("cities", {Fixture("star/cities.parquet")}).ok());
+  // D25: the product overflows only for cities without riders. Moving the
+  // computation to the build input would turn a successful query into an error.
+  const std::string group =
+      "SELECT rd_tier, SUM(ct_id * 3000000000000000000) AS s, 1 AS tag "
+      "FROM riders JOIN cities ON rd_city = ct_id GROUP BY rd_tier";
+  const std::string branches =
+      group +
+      " UNION ALL SELECT a.rd_tier, SUM(b.ct_id), 2 FROM riders a JOIN cities b "
+      "ON a.rd_city = b.ct_id JOIN cities c ON b.ct_id = c.ct_id GROUP BY a.rd_tier";
+  const std::string tail = " ORDER BY rd_tier LIMIT 1";
+  // A filter can eliminate the only three-way order, even when it must
+  // first move through grouping to reach the union.
+  for (const auto& query :
+       {group + tail, std::format("SELECT rd_tier, s FROM ({}) q WHERE tag = 1{}", branches, tail),
+        std::format("SELECT rd_tier, s FROM (SELECT rd_tier, tag, MIN(s) AS s FROM ({}) q "
+                    "GROUP BY rd_tier, tag) g WHERE tag = 1{}",
+                    branches, tail)}) {
+    SCOPED_TRACE(query);
+    plan::JoinSearchDetails details;
+    const auto result = session->Execute(query, nullptr, &details);
+    ASSERT_TRUE(result.ok()) << result.status();
+    EXPECT_EQ(result->table->num_rows(), 1);
+    EXPECT_EQ(details.direct_reason, plan::JoinSearchReason::kNone);
+    EXPECT_EQ(details.fallback_reason, plan::JoinSearchReason::kNone);
   }
 }
 

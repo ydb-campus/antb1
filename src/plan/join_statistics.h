@@ -80,12 +80,14 @@ class RowEstimates {
   // Only the final order may spend the statement's bounded read budget.
   [[nodiscard]] bool ReserveOverlapScan(int64_t rows, int64_t parts, bool defer = false);
   [[nodiscard]] bool overlap_deferred() const { return overlap_deferred_; }
+  [[nodiscard]] bool overlap_reserved() const { return overlap_parts_left_ < kOverlapParts; }
 
  private:
   // Own the table handles so a released table's address cannot be reused as a cache key.
   std::unordered_map<std::shared_ptr<Table>, std::unordered_map<int, ColumnRange>> ranges_;
   int64_t overlap_rows_left_ = 100'000;
-  int64_t overlap_parts_left_ = 4;
+  static constexpr int64_t kOverlapParts = 4;
+  int64_t overlap_parts_left_ = kOverlapParts;
   bool overlap_deferred_ = false;
 };
 

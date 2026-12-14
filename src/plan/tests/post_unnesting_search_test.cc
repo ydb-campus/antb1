@@ -95,10 +95,95 @@ TEST(PostUnnestingSearchTest, BinarySeedPreservesOrientationAndRatio) {
   }
 }
 
+TEST(PostUnnestingSearchTest, OutermostSliceOpensEachInputOnceAndUsesTheFinalOrder) {
+  const auto tables = FanoutCatalog();
+  int opens = 0;
+  const Catalog catalog([&](const std::string& path) -> arrow::Result<std::shared_ptr<Table>> {
+    ++opens;
+    return tables.Find(path);
+  });
+  const std::string query =
+      "SELECT a.k FROM 'people' a JOIN 'trips' b ON a.k = b.k "
+      "JOIN 'picked' c ON a.v = c.k";
+  for (const auto* suffix :
+       {" LIMIT 0", " LIMIT 1", " OFFSET 1", " ORDER BY a.k LIMIT 1 OFFSET 2"}) {
+    SCOPED_TRACE(suffix);
+    const auto stmt = sql::Parse(query + suffix);
+    ASSERT_TRUE(stmt.has_value()) << stmt.error().message;
+    const auto control = BindAndOptimize(*stmt, catalog, {.join_order = JoinOrderSearch::kDPccp});
+    ASSERT_TRUE(control.ok()) << control.status();
+
+    // Raw binding still makes a provisional plan. Only the complete
+    // statement planner can select DPccp before opening any tables.
+    const auto seed = Bind(*stmt, catalog, {.join_order = JoinOrderSearch::kDPhyp});
+    ASSERT_TRUE(seed.ok()) << seed.status();
+    ASSERT_TRUE(HasDeferredOrder(seed->root));
+    EXPECT_TRUE(Optimize(*seed, {.join_order = JoinOrderSearch::kDPhyp}).status().IsInvalid());
+
+    for (const bool observe : {false, true}) {
+      opens = 0;
+      JoinSearchStats stats;
+      JoinSearchDetails trace;
+      LogicalPlan retry = *seed;
+      const auto plan = BindAndOptimize(*stmt, catalog,
+                                        {.join_order = JoinOrderSearch::kDPhyp,
+                                         .join_search_stats = observe ? &stats : nullptr,
+                                         .join_search_details = observe ? &trace : nullptr},
+                                        &retry);
+      ASSERT_TRUE(plan.ok()) << plan.status();
+      EXPECT_EQ(opens, 3);
+      EXPECT_EQ(Explain(*plan), Explain(*control));
+      EXPECT_EQ(OutputIds(*plan->root), OutputIds(*control->root));
+      EXPECT_EQ(PositionMismatch(*plan), std::nullopt);
+      EXPECT_FALSE(HasDeferredOrder(plan->root));
+      EXPECT_EQ(retry.root, nullptr);
+      if (observe) {
+        EXPECT_FALSE(stats.NeedsLegacyPlan());
+        EXPECT_FALSE(stats.legacy_fallback);
+        EXPECT_EQ(stats.search_ns, 0);
+        EXPECT_EQ(trace.direct_reason, JoinSearchReason::kLimitBarrier);
+        EXPECT_EQ(trace.fallback_reason, JoinSearchReason::kNone);
+        EXPECT_EQ(trace.trials, 0U);
+        EXPECT_EQ(trace.provisional_ns, 0);
+        EXPECT_EQ(trace.replan_ns, 0);
+      }
+    }
+  }
+}
+
+TEST(PostUnnestingSearchTest, SliceChecksConnectedComponentsAndOnlyReachableUnionBranches) {
+  const auto catalog = FanoutCatalog();
+  const auto check = [&](const std::string& query, bool direct, bool fallback) {
+    SCOPED_TRACE(query);
+    const auto stmt = sql::Parse(query);
+    ASSERT_TRUE(stmt.has_value()) << stmt.error().message;
+    JoinSearchStats stats;
+    JoinSearchDetails trace;
+    const auto plan = BindAndOptimize(*stmt, catalog,
+                                      {.join_order = JoinOrderSearch::kDPhyp,
+                                       .join_search_stats = &stats,
+                                       .join_search_details = &trace});
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    EXPECT_EQ(trace.direct_reason,
+              direct ? JoinSearchReason::kLimitBarrier : JoinSearchReason::kNone);
+    EXPECT_EQ(stats.legacy_fallback, fallback);
+  };
+  const std::string three =
+      "SELECT a.k FROM people a JOIN trips b ON a.k = b.k JOIN picked c ON a.v = c.k";
+  check(three + " CROSS JOIN visits v LIMIT 1", true, false);
+  check("SELECT a.k FROM people a JOIN trips b ON a.k = b.k CROSS JOIN picked c LIMIT 1", false,
+        false);
+  check(
+      "WITH unused AS (SELECT k FROM visits UNION ALL SELECT k FROM people) " + three + " LIMIT 1",
+      true, false);
+  check("SELECT k FROM (" + three + " UNION ALL SELECT k FROM visits) q LIMIT 1", false, true);
+}
+
 TEST(PostUnnestingSearchTest, UnprovedOrderRebindsWithTheOriginalErrorAndLimitBoundaries) {
   const auto catalog = FanoutCatalog();
   for (const auto* query :
-       {"SELECT a.k FROM people a JOIN trips b ON a.k = b.k JOIN picked c ON a.v = c.k LIMIT 1",
+       {"SELECT d.k FROM (SELECT a.k FROM people a JOIN trips b ON a.k = b.k "
+        "JOIN picked c ON a.v = c.k LIMIT 1) d",
         "SELECT a.k FROM people a JOIN trips b ON a.k = b.k "
         "AND CAST(a.v * 40000 + b.v AS SMALLINT) >= 0 JOIN picked c ON a.v = c.k"}) {
     SCOPED_TRACE(query);
@@ -176,6 +261,27 @@ TEST(PostUnnestingSearchTest, DeferredChildEstimateCanReverseAnUnsafeParentBuild
 constexpr auto kFanout =
     " FROM people a JOIN trips b ON a.k = b.k "
     "WHERE EXISTS (SELECT 1 FROM visits d WHERE d.k = a.v)";
+
+TEST(PostUnnestingSearchTest, NestedSliceDoesNotBlockSearchInAnotherBranch) {
+  const auto catalog = FanoutCatalog();
+  const auto branch = std::string{"SELECT a.k"} + kFanout;
+  const auto stmt =
+      sql::Parse("SELECT d.k FROM (SELECT k FROM people LIMIT 1) d UNION ALL " + branch);
+  ASSERT_TRUE(stmt.has_value()) << stmt.error().message;
+  JoinSearchStats stats;
+  JoinSearchDetails trace;
+  const auto result = BindAndOptimize(*stmt, catalog,
+                                      {.join_order = JoinOrderSearch::kDPhyp,
+                                       .join_search_stats = &stats,
+                                       .join_search_details = &trace});
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_FALSE(stats.legacy_fallback);
+  EXPECT_EQ(trace.direct_reason, JoinSearchReason::kNone);
+  EXPECT_EQ(stats.changed, 1U);
+  ASSERT_EQ(trace.regions.size(), 1U);
+  EXPECT_TRUE(trace.regions.front().retained);
+  EXPECT_EQ(trace.regions.front().path, (std::vector<std::size_t>{1}));
+}
 
 TEST(PostUnnestingSearchTest, TraversalReportsTheFirstFailedProofAboveTheJoin) {
   const auto catalog = testing::MakeCatalog();
@@ -407,6 +513,7 @@ TEST(PostUnnestingSearchTest, LimitWithoutAJoinLeavesTheInventoryEmpty) {
       BindAndOptimize(*stmt, FanoutCatalog(),
                       {.join_order = JoinOrderSearch::kDPhyp, .join_search_details = &trace});
   ASSERT_TRUE(plan.ok()) << plan.status();
+  EXPECT_EQ(trace.direct_reason, JoinSearchReason::kNone);
   EXPECT_TRUE(trace.barriers.empty());
   EXPECT_TRUE(trace.regions.empty());
   EXPECT_EQ(trace.fallback_reason, JoinSearchReason::kNone);
@@ -420,7 +527,7 @@ TEST(PostUnnestingSearchTest, BarrierOnlyForcesFallbackAboveAProvisionalOrder) {
     for (const bool window : {false, true}) {
       const auto stmt =
           sql::Parse(window ? "SELECT a.k, ROW_NUMBER() OVER (PARTITION BY a.k ORDER BY b.v)" + from
-                            : "SELECT a.k" + from + " LIMIT 1");
+                            : "SELECT d.k FROM (SELECT a.k" + from + " LIMIT 1) d");
       ASSERT_TRUE(stmt.has_value());
       JoinSearchStats stats;
       JoinSearchDetails trace;
@@ -429,6 +536,7 @@ TEST(PostUnnestingSearchTest, BarrierOnlyForcesFallbackAboveAProvisionalOrder) {
                                          .join_search_stats = &stats,
                                          .join_search_details = &trace});
       ASSERT_TRUE(plan.ok()) << plan.status();
+      EXPECT_EQ(trace.direct_reason, JoinSearchReason::kNone);
       EXPECT_EQ(stats.legacy_fallback, deferred);
       EXPECT_EQ(stats.declined, 0U);
       EXPECT_EQ(stats.completed, 0U);

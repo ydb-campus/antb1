@@ -1257,6 +1257,56 @@ TEST_F(SessionTest, DPhypKeepsCheckedAggregateAndCastErrorsAboveAFanout) {
   }
 }
 
+TEST_F(SessionTest, DPhypPlansRowSlicesOnceAndPreservesCheckedErrors) {
+  auto control = Session::Make({.join_order = plan::JoinOrderSearch::kDPccp}).ValueOrDie();
+  auto search = Session::Make({.join_order = plan::JoinOrderSearch::kDPhyp}).ValueOrDie();
+  ASSERT_TRUE(control->RegisterParquet("t", {path_}).ok());
+  ASSERT_TRUE(search->RegisterParquet("t", {path_}).ok());
+  const std::string joins =
+      " FROM t a JOIN t b ON a.AdvEngineID = b.AdvEngineID "
+      "JOIN t c ON b.AdvEngineID = c.AdvEngineID";
+  plan::JoinSearchStats stats;
+  plan::JoinSearchDetails details;
+  const auto sliced = [&](const std::string& sql) {
+    SCOPED_TRACE(sql);
+    const auto expected = control->Execute(sql);
+    auto actual = search->Execute(sql, &stats, &details);
+    EXPECT_EQ(actual.status().ToString(), expected.status().ToString());
+    if (expected.ok() && actual.ok()) {
+      EXPECT_EQ(Rows(*actual), Rows(*expected));
+      EXPECT_FALSE(actual->retried);
+    }
+    EXPECT_EQ(details.direct_reason, plan::JoinSearchReason::kLimitBarrier);
+    EXPECT_EQ(details.provisional_ns, 0);
+    EXPECT_EQ(details.replan_ns, 0);
+    EXPECT_EQ(details.trials, 0U);
+    EXPECT_FALSE(stats.legacy_fallback);
+    return actual;
+  };
+  const auto ordered = "SELECT a.AdvEngineID" + joins + " ORDER BY a.AdvEngineID";
+  const auto tail = sliced(ordered + " OFFSET 8");
+  ASSERT_TRUE(tail.ok()) << tail.status();
+  EXPECT_EQ(Rows(*tail), (std::vector<std::vector<std::string>>{{"8"}, {"9"}}));
+  // All dates tie, so compare the actual row choices with DPccp.
+  const auto tied = sliced("SELECT a.AdvEngineID" + joins + " ORDER BY b.EventDate LIMIT 2");
+  ASSERT_TRUE(tied.ok()) << tied.status();
+  EXPECT_EQ(tied->table->num_rows(), 2);
+
+  // Every row would fail this cast. LIMIT 0 must skip it entirely.
+  const auto checked = "SELECT CAST((a.AdvEngineID + 1) * 40000 AS SMALLINT)" + joins;
+  const auto empty = sliced(checked + " LIMIT 0");
+  ASSERT_TRUE(empty.ok()) << empty.status();
+  EXPECT_TRUE(Rows(*empty).empty());
+  const auto failed = sliced(checked + " LIMIT 1 OFFSET 4");
+  EXPECT_TRUE(failed.status().IsExecutionError()) << failed.status();
+
+  // OFFSET 0 leaves no barrier. Reusing the diagnostics must clear the direct decision.
+  const auto all = search->Execute(ordered + " OFFSET 0", &stats, &details);
+  ASSERT_TRUE(all.ok()) << all.status();
+  EXPECT_EQ(details.direct_reason, plan::JoinSearchReason::kNone);
+  EXPECT_EQ(stats.completed, 1U);
+}
+
 TEST_F(SessionTest, DPhypRetriesTheInitialJoinOrderWhenThePreservedBuildDoesNotFit) {
   constexpr int64_t kRows = 256;
   constexpr int64_t kBatch = 8;

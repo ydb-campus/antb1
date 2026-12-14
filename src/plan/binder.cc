@@ -56,6 +56,7 @@
 #include "key_type.h"
 #include "logical_plan_internal.h"
 #include "or_factoring.h"
+#include "post_unnesting_search.h"
 #include "relation_count.h"
 #include "scope.h"
 #include "unnesting.h"
@@ -10472,6 +10473,10 @@ arrow::Status Binder::BindGroupConjunct(const sql::Expr& conjunct, const BindFn&
   return arrow::Status::OK();
 }
 
+bool HasRowSlice(const sql::SelectStatement& stmt) {
+  return stmt.limit.has_value() || stmt.offset.value_or(0) > 0;
+}
+
 // ORDER BY items in the query's scope. kGlobal checks the items and returns no key: one row needs
 // no sort. A select alias comes before a table column, as in DuckDB, and a qualified name (t.x)
 // never names an alias, so it resolves among the bindings alone. An unsigned integer is a position
@@ -10557,8 +10562,7 @@ arrow::Status Binder::BindOrderBy() {
         post_ids_.resize(posts);
         continue;
       }
-      if (exists_ != nullptr && !exists_->membership &&
-          (stmt_.limit || stmt_.offset.value_or(0) > 0) &&
+      if (exists_ != nullptr && !exists_->membership && HasRowSlice(stmt_) &&
           ReadsOuterColumn(item.expr, visible_, Clause::kOrderBy) &&
           !CanEvaluateOnUnmatchedRow(*t.expr, nullptr)) {
         // EXISTS can discard the sort when the order only selects witnesses,
@@ -10611,10 +10615,10 @@ arrow::Status Binder::BindOrderBy() {
 }
 
 LogicalNodePtr ApplyRowSlice(const sql::SelectStatement& stmt, LogicalNodePtr input) {
-  const int64_t offset = stmt.offset.value_or(0);
-  if (!stmt.limit && offset == 0) {
+  if (!HasRowSlice(stmt)) {
     return input;
   }
+  const int64_t offset = stmt.offset.value_or(0);
   SourceSpan span = stmt.limit ? stmt.limit_span : stmt.offset_span;
   if (stmt.limit && stmt.offset) {
     span = stmt.limit_span.offset < stmt.offset_span.offset
@@ -10899,7 +10903,7 @@ LogicalNodePtr Binder::CoreTree(std::size_t b) {
         .keys = std::move(keys),
         .residual = std::move(residual),
         .build = step.build,
-        .deferred_order = step.deferred_order,
+        .order_source = step.order_source,
         .estimate = step.estimate,  // kept for the passes above (ADR 0026)
         .span = item.connector == sql::Connector::kFirst ? item.span : item.connector_span});
   }
@@ -11658,10 +11662,27 @@ arrow::Status CheckBlock(const sql::SelectStatement& stmt, bool subquery_express
 // a UNION ALL's blocks before the UNION ALL itself, and the body of each CTE a reached block
 // references. A static walk over names, so every kUnsupported is reported before any name resolves,
 // and an unreferenced CTE is not checked at all, as DuckDB never binds one.
-arrow::Status CheckSupported(const sql::SelectStatement& stmt) {
+arrow::Status CheckSupported(const sql::SelectStatement& stmt, bool* can_bind_final = nullptr) {
   ARROW_RETURN_NOT_OK(CheckRelationLimit(stmt));
+  bool union_all = false;
+  bool expression = false;
+  bool nested_multiway = false;
   for (const auto& block : ReachableBlocks(stmt)) {
     ARROW_RETURN_NOT_OK(CheckBlock(*block.query, block.subquery_expression));
+    if (can_bind_final != nullptr) {
+      expression |= block.subquery_expression;
+      nested_multiway |= block.query != &stmt && block.query->from.size() >= 3;
+      union_all |= std::ranges::any_of(block.query->set_operation, [](const auto& branch) {
+        return branch.op == sql::SetOp::kUnion && branch.all;
+      });
+    }
+  }
+  if (can_bind_final != nullptr) {
+    // Group-filter pushdown can discard a UNION ALL arm after the choice
+    // of aggregate placement. An expression subquery can lose a nested
+    // join during binding or unnesting, but still request a key scan in
+    // one order and not the other. Include derived tables and reached CTEs.
+    *can_bind_final = !union_all && !(expression && nested_multiway);
   }
   return arrow::Status::OK();
 }
@@ -12008,7 +12029,7 @@ class SetOperationBinder {
                              .nulls_first = item.nulls == sql::NullsOrder::kFirst});
       }
     }
-    if (!sort.keys.empty() && (stmt.limit || stmt.offset.value_or(0) > 0)) {
+    if (!sort.keys.empty() && HasRowSlice(stmt)) {
       bound.plan.root = Make(std::move(sort));
     }
     bound.plan.root = ApplyRowSlice(stmt, bound.plan.root);
@@ -12507,7 +12528,9 @@ arrow::Result<LogicalPlan> BindAndOptimize(const sql::SelectStatement& stmt, con
     *details = {};
   }
   const auto folded = FoldDateCasts(stmt);
-  ARROW_RETURN_NOT_OK(CheckSupported(folded));
+  const bool sliced = options.join_order == JoinOrderSearch::kDPhyp && HasRowSlice(folded);
+  bool bind_final = false;
+  ARROW_RETURN_NOT_OK(CheckSupported(folded, sliced ? &bind_final : nullptr));
   RowEstimates estimates;
   auto mode = options;
   using Clock = std::chrono::steady_clock;
@@ -12522,8 +12545,30 @@ arrow::Result<LogicalPlan> BindAndOptimize(const sql::SelectStatement& stmt, con
   if (mode.join_order == JoinOrderSearch::kDPhyp) {
     const auto start = details != nullptr ? Clock::now() : Clock::time_point{};
     mode.join_search_stats = &stats;
+    // The outermost slice stays above every join. Bind with the final order
+    // once, including nested blocks. A slice in a subquery alone cannot
+    // establish this for its siblings.
+    if (bind_final) {
+      mode.join_order = JoinOrderSearch::kDPccp;
+    }
     ARROW_ASSIGN_OR_RAISE(auto bound, BindFolded(folded, catalog, mode, estimates));
     ARROW_RETURN_NOT_OK(RefuseWindowExecution(stmt));
+    if (bind_final) {
+      // A bounded key read would itself have required the legacy path.
+      // Otherwise let the optimizer check which components survive pruning.
+      mode.join_order = JoinOrderSearch::kDPhyp;
+      const auto order = estimates.overlap_reserved() ? SliceOrder::kRefined : SliceOrder::kBound;
+      auto result = OptimizeBoundPlan(bound, mode, memory_fallback, order);
+      if (details != nullptr && details->direct_reason == JoinSearchReason::kNone) {
+        if (result.ok()) {
+          details->provisional_ns = elapsed(start);
+        } else if (order == SliceOrder::kRefined ||
+                   HasJoinOrder(bound.root, JoinOrderSource::kDPccp)) {
+          details->direct_reason = JoinSearchReason::kLimitBarrier;
+        }
+      }
+      return result;
+    }
     // Close build decisions depend on a bounded read of the selected
     // dimension. Leave that budget intact for the order it will refine.
     if (estimates.overlap_deferred()) {

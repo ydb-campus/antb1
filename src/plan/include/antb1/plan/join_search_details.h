@@ -46,6 +46,8 @@ struct JoinBarrierStats {
 struct JoinSearchDetails {
   std::string_view fallback_stage = "none";
   JoinSearchReason fallback_reason = JoinSearchReason::kNone;
+  // DPccp selected before binding. No provisional plan was discarded.
+  JoinSearchReason direct_reason = JoinSearchReason::kNone;
   int64_t provisional_ns = 0;
   int64_t replan_ns = 0;
   std::size_t trials = 0;

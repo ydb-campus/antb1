@@ -3085,6 +3085,11 @@ LogicalNodePtr SharedConsumerFilters::JoinKeyProducer(const SharedSubPlan& group
 
 arrow::Result<LogicalPlan> Optimize(const LogicalPlan& plan, const BindOptions& options,
                                     LogicalPlan* memory_fallback) {
+  return OptimizeBoundPlan(plan, options, memory_fallback, SliceOrder::kNone);
+}
+
+arrow::Result<LogicalPlan> OptimizeBoundPlan(const LogicalPlan& plan, const BindOptions& options,
+                                             LogicalPlan* memory_fallback, SliceOrder slice) {
   if (options.join_search_details != nullptr) {
     *options.join_search_details = {};
   }
@@ -3114,7 +3119,16 @@ arrow::Result<LogicalPlan> Optimize(const LogicalPlan& plan, const BindOptions& 
   root = LimitBelowProject(DependentKeys(CountStarToRowCount(root), /*limited=*/false));
   // DPccp and greedy keep the original G2b placement before normalization.
   // DPhyp must see the whole join region before a partial fixes its order.
-  const bool deferred = options.join_order == JoinOrderSearch::kDPhyp;
+  // A sliced statement can arrive with the final binder order (ADR 0044,
+  // J12). Check the components that survived unnesting. With no multi-way
+  // choice, retain delayed placement and the memory retry. Earlier placement
+  // can expose unmatched-row errors (D25).
+  const bool direct = slice == SliceOrder::kRefined ||
+                      (slice == SliceOrder::kBound && HasJoinOrder(root, JoinOrderSource::kDPccp));
+  if (direct && options.join_search_details != nullptr) {
+    options.join_search_details->direct_reason = JoinSearchReason::kLimitBarrier;
+  }
+  const bool deferred = options.join_order == JoinOrderSearch::kDPhyp && !direct;
   SharingEstimates estimates;
   ColumnId last_exchanged = MaxColumnId(*root);
   const auto exchange = [&](const LogicalNodePtr& input) {

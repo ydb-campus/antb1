@@ -374,8 +374,8 @@ The extra fields contain no SQL text, plans or results.
 | `search_ns` | Time inside `bind_ns` spent on the post-unnesting DPhyp pass |
 | `peak_memory` | Peak tracked session bytes during the query, including the result |
 | `retried` | True if execution used the fallback logical plan after a memory or guarded-build failure |
-| `legacy_fallback` | True if planning switched from DPhyp to a fresh DPccp plan for the statement |
-| `unproved_order` | True if the search could not verify a provisional multi-input order, for example below LIMIT |
+| `legacy_fallback` | True if the planner discarded a DPhyp attempt and rebound the statement with DPccp |
+| `unproved_order` | True if the search could not verify a provisional multi-input order, for example below a nested LIMIT |
 | `pairs`, `work`, `entries` | Connected pairs, work including search growth and attempted combinations, and retained memo entries across DPhyp trials |
 | `completed`, `changed` | Completed region searches and replacements retained after sharing checks |
 | `declined` | Regions skipped before enumeration, including unsupported shapes, protected inputs and lone INNER joins |
@@ -414,20 +414,27 @@ antb1 bench --queries queries.sql --table a=a.parquet --table b=b.parquet \
 Each successful `antb1.plan_stats[q][t]` now contains a `join_search_details` object. A failed
 query still has `null` for every try. The object contains no SQL text, identifiers, literals or results.
 In `cost`, `dpccp` and `greedy` modes the arrays are empty, counts and times are zero and the
-fallback fields are `none`.
+fallback fields and `direct_reason` are `none`.
 
 | Field | Meaning |
 | --- | --- |
-| `fallback_stage`, `fallback_reason` | Where and why statement planning switched to DPccp, or `none` for both if it did not |
+| `direct_reason` | `limit_barrier` when an outermost LIMIT or positive OFFSET lets DPhyp use the final DPccp plan in one pass, otherwise `none` |
+| `fallback_stage`, `fallback_reason` | Where and why a provisional attempt triggered a DPccp rebind, or `none` for both if it did not |
 | `provisional_ns` | Time in the first DPhyp planning attempt, including binding and any optimization and search |
 | `replan_ns` | Time spent planning again with DPccp after a planning fallback |
 | `trials` | Number of join search passes, including retries to protect shared aggregates. Counting stops when a pass requests fallback. |
 | `regions` | Region decisions and a structural inventory of candidates the search did not visit |
 | `barriers` | Joins where the planner stopped descending and other operators where it stopped above at least one join |
 
-Start with `fallback_reason`. A planning decision such as `overlap_scan_deferred` can precede
+Check `direct_reason` first. The selected mode remains `dphyp` on a direct decision. The single DPccp
+pass contributes to `bind_ns`. Both `legacy_fallback` and `unproved_order` are false, `search_ns`,
+`provisional_ns`, `replan_ns` and `trials` are zero and the arrays are empty. A scan or binary join
+alone still uses the usual DPhyp phases. A reachable UNION ALL or a subquery expression with a
+potential nested multiway join can still lead to a rebind under an outermost LIMIT.
+
+For a rebind, check `fallback_reason`. A decision such as `overlap_scan_deferred` can precede
 region discovery. For a fallback during traversal, find the record with `caused_fallback: true`.
-For example, a `limit_barrier` above a provisional greedy order can trigger a rebind. A LIMIT
+For example, a nested `limit_barrier` above a provisional greedy order can trigger a rebind. A LIMIT
 without such an order can stop descent without triggering a rebind.
 With `declined_parent`, the parent cannot safely retain a provisional order below it. The
 corresponding `declined` region explains why the parent could not be searched. Its path may
