@@ -12514,10 +12514,10 @@ arrow::Result<LogicalPlan> BindAndOptimize(const sql::SelectStatement& stmt, con
       stats.unproved_order = true;
     } else {
       auto result = Optimize(bound, mode, memory_fallback);
-      if (result.ok()) {
-        return result;
-      }
       if (!stats.NeedsLegacyPlan()) {
+        if (result.ok()) {
+          return result;
+        }
         // Unnesting may encounter two refusals in a different order.
         // Match the legacy span, without retrying internal errors.
         const auto detail = GetSqlError(result.status());

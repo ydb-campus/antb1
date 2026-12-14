@@ -1631,7 +1631,7 @@ using Needed = std::set<ColumnId>;
 
 void Need(Needed& needed, const BoundColumn& column) { needed.insert(column.id); }
 
-LogicalNodePtr Prune(const LogicalNodePtr& node, Needed needed);
+LogicalNodePtr Prune(const LogicalNodePtr& node, Needed needed, bool before_exchange = false);
 
 LogicalNodePtr AntiJoinForFilter(const FilterNode& filter, const Needed& needed) {
   const auto* join = std::get_if<JoinNode>(filter.input.get());
@@ -1673,10 +1673,15 @@ LogicalNodePtr AntiJoinForFilter(const FilterNode& filter, const Needed& needed)
 struct Pruner {
   const LogicalNodePtr& node;
   Needed& needed;
+  bool before_exchange;
+
+  [[nodiscard]] LogicalNodePtr PruneInput(const LogicalNodePtr& input, Needed columns) const {
+    return Prune(input, std::move(columns), before_exchange);
+  }
 
   // `node` (of one input) over its input pruned to `below`.
   [[nodiscard]] LogicalNodePtr Over(Needed below) const {
-    return WithInputs(*node, {Prune(InputsOf(*node).at(0), std::move(below))});
+    return WithInputs(*node, {PruneInput(InputsOf(*node).at(0), std::move(below))});
   }
 
   LogicalNodePtr operator()(const ScanNode& scan) const {
@@ -1694,7 +1699,7 @@ struct Pruner {
 
   LogicalNodePtr operator()(const FilterNode& filter) const {
     if (auto anti = AntiJoinForFilter(filter, needed)) {
-      return Prune(anti, std::move(needed));
+      return PruneInput(anti, std::move(needed));
     }
     FilterNode out = filter;
     // `needed` as it arrives is the demand this Filter is under, recorded before its own
@@ -1722,7 +1727,7 @@ struct Pruner {
       }
     }
     const LogicalNodePtr with = Make(std::move(out));
-    return WithInputs(*with, {Prune(filter.input, std::move(needed))});
+    return WithInputs(*with, {PruneInput(filter.input, std::move(needed))});
   }
 
   // Keeps the needed expressions; the input keeps the needed columns and what they read.
@@ -1754,7 +1759,7 @@ struct Pruner {
         out.ids.push_back(compute.ids.at(k));
       }
     }
-    out.input = Prune(compute.input, std::move(needed));
+    out.input = PruneInput(compute.input, std::move(needed));
     return out.exprs.empty() ? out.input : Make(std::move(out));
   }
 
@@ -1835,8 +1840,11 @@ struct Pruner {
     // Pruning preserves input cardinality. WithInputs would invalidate
     // the filtered right estimate on a pointer change, so the deferred
     // placement gate would compare unfiltered rows with filtered output.
-    out.left = Prune(join.left, needed);
-    out.right = Prune(join.right, needed);
+    out.left = PruneInput(join.left, needed);
+    out.right = PruneInput(join.right, needed);
+    if (!before_exchange && out.right != join.right) {
+      out.right_input_estimate.reset();  // retain the usual WithInputs behavior
+    }
     return Make(std::move(out));
   }
   LogicalNodePtr operator()(const DependentJoinNode& /*join*/) const {
@@ -1858,7 +1866,7 @@ struct Pruner {
       for (const BoundColumn& column : set.columns.at(k)) {
         Need(below, column);
       }
-      inputs.push_back(Prune(set.inputs[k], std::move(below)));
+      inputs.push_back(PruneInput(set.inputs[k], std::move(below)));
     }
     return WithInputs(*node, std::move(inputs));
   }
@@ -1884,14 +1892,15 @@ struct Pruner {
       for (const BoundColumn& column : union_all.columns.at(k)) {
         Need(below, column);
       }
-      inputs.push_back(Prune(union_all.inputs[k], std::move(below)));
+      inputs.push_back(PruneInput(union_all.inputs[k], std::move(below)));
     }
     return WithInputs(*node, std::move(inputs));
   }
 };
 
-LogicalNodePtr Prune(const LogicalNodePtr& node, Needed needed) {
-  return std::visit(Pruner{.node = node, .needed = needed}, *node);
+LogicalNodePtr Prune(const LogicalNodePtr& node, Needed needed, bool before_exchange) {
+  return std::visit(Pruner{.node = node, .needed = needed, .before_exchange = before_exchange},
+                    *node);
 }
 
 // Rule 6: every expression a Compute or a join's residual computes, rewritten by
@@ -3121,7 +3130,7 @@ arrow::Result<LogicalPlan> Optimize(const LogicalPlan& plan, const BindOptions& 
   // Normalize before pruning so a rewritten expression can drop an input.
   root = RewriteArithmeticIn(root);
   const std::vector<ColumnId> output = OutputIds(*root);
-  root = Prune(root, Needed(output.begin(), output.end()));
+  root = Prune(root, Needed(output.begin(), output.end()), deferred);
   // After limits, projections and unused computations reach their final shape: otherwise a
   // second Optimize could move a predicate farther than the first. Refresh pruning afterwards:
   // new filters and changed join inputs need their own needed_above sets for scan pushdown.
@@ -3131,7 +3140,7 @@ arrow::Result<LogicalPlan> Optimize(const LogicalPlan& plan, const BindOptions& 
     return PushGroupFilters(root, state);
   });
   const bool reconsider_groups = pushed != root && !filters.pushed_group_keys.empty();
-  root = Prune(pushed, Needed(output.begin(), output.end()));
+  root = Prune(pushed, Needed(output.begin(), output.end()), deferred);
   // A dependent join that Unnest left behind is a bug in the pass, never an unsupported query: no
   // SqlErrorDetail, so it exits 70 and cannot pass for a refusal (ADR 0005, ADR 0023).
   if (FirstDependentJoin(root) != nullptr) {
@@ -3152,7 +3161,7 @@ arrow::Result<LogicalPlan> Optimize(const LogicalPlan& plan, const BindOptions& 
         PreserveSharedAggregates(root, estimates, search_state, [&](const PushdownState& state) {
           stats.changed = 0;
           auto next = SearchJoinRegions(root, join_estimates, search_options, state.preserve);
-          return next == root ? root : Prune(next, Needed(output.begin(), output.end()));
+          return next == root ? root : Prune(next, Needed(output.begin(), output.end()), deferred);
         });
     stats.search_ns =
         std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
@@ -3160,6 +3169,9 @@ arrow::Result<LogicalPlan> Optimize(const LogicalPlan& plan, const BindOptions& 
       // Only the statement planner has the SQL needed to repeat binding.
       // Never hand an unchecked initial order to a direct Optimize caller.
       stats.changed = 0;
+      if (!HasDeferredOrder(plan.root)) {
+        return ResolvePositions({.root = root, .output = plan.output});
+      }
       return arrow::Status::Invalid("join search requires a DPccp replan via BindAndOptimize");
     }
     if (ordered == root) {

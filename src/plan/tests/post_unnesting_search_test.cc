@@ -189,9 +189,17 @@ TEST(PostUnnestingSearchTest, ARegionLimitDiscardsWinnersInOtherQueryBlocks) {
   const auto control = BindAndOptimize(*stmt, catalog, options, &retry);
   ASSERT_TRUE(control.ok()) << control.status();
   ASSERT_EQ(retry.root, nullptr);
+  const auto bound = Bind(*stmt, catalog, options);
+  ASSERT_TRUE(bound.ok()) << bound.status();
   options.join_order = JoinOrderSearch::kDPhyp;
   for (const bool report : {true, false}) {
     options.join_search_stats = report ? &stats : nullptr;
+    // A standalone optimizer can safely retain a nonprovisional input.
+    // It must discard the first arm's winner even without diagnostics.
+    const auto raw = Optimize(*bound, options, &retry);
+    ASSERT_TRUE(raw.ok()) << raw.status();
+    EXPECT_EQ(Explain(*raw), Explain(*control));
+    EXPECT_EQ(retry.root, nullptr);
     retry = *control;
     const auto plan = BindAndOptimize(*stmt, catalog, options, &retry);
     ASSERT_TRUE(plan.ok()) << plan.status();
@@ -205,6 +213,28 @@ TEST(PostUnnestingSearchTest, ARegionLimitDiscardsWinnersInOtherQueryBlocks) {
   EXPECT_EQ(stats.vertex_limit, 1U);
   EXPECT_TRUE(stats.legacy_fallback);
   EXPECT_FALSE(stats.unproved_order);
+}
+
+TEST(PostUnnestingSearchTest, MissingConnectingEdgeReplansTheStatement) {
+  // The disjunction is a total join residual but cannot supply an edge
+  // connecting c to the equality graph. No complete DPhyp tree exists.
+  const auto stmt = sql::Parse(
+      "SELECT a.k FROM people a JOIN trips b ON a.k = b.k "
+      "JOIN picked c ON (a.v = c.k OR a.k = c.v)");
+  ASSERT_TRUE(stmt.has_value());
+  const auto catalog = FanoutCatalog();
+  const auto control = BindAndOptimize(*stmt, catalog, {.join_order = JoinOrderSearch::kDPccp});
+  ASSERT_TRUE(control.ok()) << control.status();
+  JoinSearchStats stats;
+  const auto plan = BindAndOptimize(
+      *stmt, catalog, {.join_order = JoinOrderSearch::kDPhyp, .join_search_stats = &stats});
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  EXPECT_EQ(stats.no_plan, 1U);
+  EXPECT_TRUE(stats.legacy_fallback);
+  EXPECT_FALSE(stats.unproved_order);
+  EXPECT_EQ(stats.changed, 0U);
+  EXPECT_EQ(Explain(*plan), Explain(*control));
+  EXPECT_EQ(PositionMismatch(*plan), std::nullopt);
 }
 
 TEST(PostUnnestingSearchTest, MovesExistenceBeforeFanoutAndKeepsTheOriginalRetry) {

@@ -30,10 +30,9 @@ auto RunWithMemoryFallback(const plan::LogicalPlan& logical, const plan::Logical
     if (!result.ok() && result.status().IsOutOfMemory()) {
       // A replacement consumes the same retry as the saved plan.
       auto replacement = replan();
-      if (!replacement.ok()) {
-        return decltype(result)(replacement.status());
-      }
-      if (replacement->root) {
+      // Replanning is optional. On failure keep the saved retry, or
+      // return the original execution error if there was no saved plan.
+      if (replacement.ok() && replacement->root) {
         return attempt(*replacement);
       }
     }

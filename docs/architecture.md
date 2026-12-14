@@ -94,7 +94,9 @@ Responsibilities:
   allocates fresh IDs and refreshes column demand before UNION placement. Sharing checks protect reusable
   aggregates throughout. The pre-search tree is available for a single execution retry if the plan changed.
   If a bounded execution runs out of memory and the retry would still contain a provisional greedy order,
-  the session builds a DPccp plan on demand for that same retry. A guarded build rejection keeps the saved plan.
+  the session builds a DPccp plan on demand for that same retry. It takes the DPccp tree from before the
+  memory-sensitive alternatives, since a different branch might have exhausted the budget. A failed replan
+  or a guarded build rejection keeps the saved plan.
   `cost` (the default) and `dpccp` keep the binder search alone. `greedy` retains its existing order.
   See the [measurements](dphyp-comparison.md) and [benchmark counters](benchmarks.md#comparing-join-orders).
   For a close hash-build decision in a fact-led join chain,

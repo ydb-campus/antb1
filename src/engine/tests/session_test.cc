@@ -113,6 +113,37 @@ TEST(MemoryFallbackTest, RunsThePlanFallbackWhenTheSerialProbeAlsoExceedsTheBudg
   EXPECT_EQ(fallback_attempts, (std::vector<bool>{true, false}));
 }
 
+TEST(MemoryFallbackTest, FailedReplanPreservesTheSavedRetryOrOriginalFailure) {
+  const plan::LogicalPlan logical;
+  const auto oom = arrow::Status::OutOfMemory("the execution exceeded its budget");
+  const auto replan = [] -> arrow::Result<plan::LogicalPlan> {
+    return arrow::Status::IOError("could not reopen the input");
+  };
+  for (const bool saved : {false, true}) {
+    plan::LogicalPlan fallback;
+    if (saved) {
+      fallback.root = std::make_shared<const plan::LogicalNode>(plan::RowCountNode{});
+    }
+    int attempts = 0;
+    const auto run = [&](const plan::LogicalPlan& chosen,
+                         std::atomic<bool>*) -> arrow::Result<int> {
+      ++attempts;
+      if (&chosen == &fallback) {
+        return 1;
+      }
+      return oom;
+    };
+    const auto result = RunWithMemoryFallback(logical, fallback, run, replan);
+    if (saved) {
+      ASSERT_TRUE(result.ok()) << result.status();
+      EXPECT_EQ(*result, 1);
+    } else {
+      EXPECT_EQ(result.status(), oom);
+    }
+    EXPECT_EQ(attempts, saved ? 2 : 1);
+  }
+}
+
 class SessionTest : public ::testing::Test {
  protected:
   void SetUp() override {
@@ -1844,10 +1875,9 @@ TEST_F(SessionTest, ThreadsDoNotChangeResults) {
   EXPECT_EQ(expected[2], (std::vector<std::vector<std::string>>{{"4"}, {"5"}, {"6"}}));
 }
 
-// The memory limit: a query that needs more fails with OutOfMemory; one that fits gives the same
-// result as without a limit; a result keeps its memory valid after the session is gone.
-TEST_F(SessionTest, ConditionalPreaggregationRetriesWithLessAvailableMemory) {
-  const auto facts = (dir_ / "facts.parquet").string();
+void CheckConditionalPreaggregationRetry(const fs::path& directory, const std::string& labels,
+                                         bool tied_order) {
+  const auto facts = (directory / "facts.parquet").string();
   arrow::Int16Builder keys;
   arrow::Int64Builder amounts;
   for (int i = 0; i < 32768; ++i) {
@@ -1862,16 +1892,29 @@ TEST_F(SessionTest, ConditionalPreaggregationRetriesWithLessAvailableMemory) {
   ASSERT_TRUE(parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), file, 4096).ok());
   ASSERT_TRUE(file->Close().ok());
   constexpr int64_t kLimit = int64_t{16} * 1024 * 1024;
-  auto session = Session::Make({.batch_size = 256, .memory_limit = kLimit}).ValueOrDie();
-  ASSERT_TRUE(session->RegisterParquet("labels", {path_}).ok());
+  SessionOptions options{.batch_size = 256, .memory_limit = kLimit};
+  if (tied_order) {
+    options.join_order = plan::JoinOrderSearch::kDPhyp;
+  }
+  auto session = Session::Make(options).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("labels", {labels}).ok());
   ASSERT_TRUE(session->RegisterParquet("facts", {facts}).ok());
 
-  const auto query = [](std::string_view measure) {
-    return std::format(
+  const auto query = [tied_order](std::string_view measure) {
+    auto sql = std::format(
         "SELECT d.EventDate, SUM(CASE WHEN d.AdvEngineID>0 THEN {} END) AS total "
         "FROM (SELECT keycol,amount FROM facts UNION ALL SELECT keycol,amount "
         "FROM facts) f JOIN labels d ON d.AdvEngineID=f.keycol GROUP BY d.EventDate",
         measure);
+    if (tied_order) {
+      // The three aliases have identical key domains. The tie keeps a provisional
+      // order in the saved plan, so OOM in the first arm triggers a DPccp replan.
+      sql +=
+          " UNION ALL SELECT MIN(a.EventDate), SUM(b.AdvEngineID) "
+          "FROM labels a JOIN labels b ON a.AdvEngineID = b.AdvEngineID "
+          "JOIN labels c ON a.AdvEngineID = c.AdvEngineID";
+    }
+    return sql;
   };
   // Negating twice on this small fixture computes the same answer and keeps the original plan.
   const auto control = session->Execute(query("-(-f.amount)"));
@@ -1889,8 +1932,15 @@ TEST_F(SessionTest, ConditionalPreaggregationRetriesWithLessAvailableMemory) {
   const auto held = arrow::AllocateBuffer(hold, control->memory.get());
   ASSERT_TRUE(held.ok()) << held.status();
   {
-    const auto actual = session->Execute(query("f.amount"));
+    plan::JoinSearchStats stats;
+    const auto actual = session->Execute(query("f.amount"), &stats);
     ASSERT_TRUE(actual.ok()) << actual.status();
+    if (tied_order) {
+      EXPECT_EQ(stats.completed, 1U);
+      EXPECT_EQ(stats.changed, 0U);
+      EXPECT_FALSE(stats.legacy_fallback);
+      EXPECT_EQ(actual->table->num_rows(), 2);
+    }
     EXPECT_TRUE(actual->retried);
     EXPECT_TRUE(actual->table->Equals(*control->table));
   }
@@ -1899,6 +1949,16 @@ TEST_F(SessionTest, ConditionalPreaggregationRetriesWithLessAvailableMemory) {
   EXPECT_EQ(profile->rows, control->table->num_rows());
 }
 
+TEST_F(SessionTest, ConditionalPreaggregationRetriesWithLessAvailableMemory) {
+  CheckConditionalPreaggregationRetry(dir_, path_, /*tied_order=*/false);
+}
+
+TEST_F(SessionTest, DPhypMemoryRetryDropsTheConditionalPreaggregationInAnotherArm) {
+  CheckConditionalPreaggregationRetry(dir_, path_, /*tied_order=*/true);
+}
+
+// The memory limit: a query that needs more fails with OutOfMemory; one that fits gives the same
+// result as without a limit; a result keeps its memory valid after the session is gone.
 TEST_F(SessionTest, MemoryLimit) {
   for (const int64_t limit : {int64_t{0}, int64_t{-5}}) {
     SessionOptions options;

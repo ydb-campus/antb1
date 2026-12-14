@@ -380,6 +380,10 @@ The extra fields contain no SQL text, plans or results.
 | `no_plan` | Searches with no complete legal plan |
 | `vertex_limit`, `work_limit`, `memo_limit` | Counts of regions that reached each search limit |
 
+Readers should ignore unknown fields. J10 adds `legacy_fallback` and `unproved_order` to the opt-in
+object in every mode. A sharing retry may search the same region twice. Its work counts toward both
+trials but only the retained tree contributes to `changed`.
+
 Compare per-query medians. Check `changed`, `legacy_fallback` and `retried` before attributing a speedup
 to a new order. On a planning fallback, `changed` is zero and the other DPhyp counters still describe
 the attempted search. A tie with a greedy initial order can have `changed = 0` even when the final

@@ -31,8 +31,9 @@ class GroupFilterContext {
 bool HasDeferredOrder(const LogicalNodePtr& node);
 
 // Rule-based rewrites of a bound plan, applied in this order (docs/architecture.md). The unnesting
-// pass runs first. Direct callers get Invalid if the search requires rebinding.
-// Use BindAndOptimize for a complete statement, including recovery from this condition.
+// pass runs first. On search exhaustion direct callers keep a nonprovisional tree.
+// An unverified provisional order requires the statement for rebinding, otherwise
+// Optimize returns Invalid. Use BindAndOptimize for a complete statement.
 //  0. Unnesting (ADR 0023): every DependentJoin becomes ordinary joins -- a semi or anti join
 //     (Path 1) or a grouped inner join (Path 2) -- or the query is rejected with kUnsupported
 //     (exit code 4) at the subquery's span. A dependent join left in the plan afterwards is a bug

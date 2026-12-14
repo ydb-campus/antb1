@@ -110,7 +110,11 @@ auto RunStatement(const plan::LogicalPlan& logical, const plan::LogicalPlan& fal
     }
     options.join_order = plan::JoinOrderSearch::kDPccp;
     options.join_search_stats = nullptr;
-    return ParseAndBind(sql, catalog, options, nullptr);
+    // The failed allocation may belong to a later rewrite in a different
+    // branch. Keep DPccp's order without repeating those alternatives.
+    plan::LogicalPlan original;
+    ARROW_ASSIGN_OR_RAISE(auto retry, ParseAndBind(sql, catalog, options, nullptr, &original));
+    return original.root ? std::move(original) : std::move(retry);
   });
 }
 

@@ -792,6 +792,24 @@ TEST(AggregatePlacementTest, AFilteredLeftJoinBuildCanBePreAggregated) {
   EXPECT_EQ(PositionMismatch(*deferred), std::nullopt);
 }
 
+TEST(AggregatePlacementTest, LegacyPruningKeepsTheOriginalPlacementNote) {
+  // AVG is costed but not exchanged. The filtered estimate is needed only
+  // before the deferred pass. Legacy EXPLAIN keeps its original verdict.
+  const auto plan = BindSql(
+      "SELECT wide.dk, AVG(facts.v) FROM wide LEFT JOIN facts "
+      "ON wide.dk = facts.few AND facts.v = 42 GROUP BY wide.dk",
+      GateCatalog());
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  for (const auto mode :
+       {JoinOrderSearch::kCost, JoinOrderSearch::kDPccp, JoinOrderSearch::kGreedy}) {
+    const auto optimized = Optimize(*plan, {.join_order = mode});
+    ASSERT_TRUE(optimized.ok()) << optimized.status();
+    const auto notes = AggregatePlacements(*optimized);
+    ASSERT_EQ(notes.size(), 1U);
+    EXPECT_EQ(notes.front().verdict, AggregatePlacement::Verdict::kBelowAFilter);
+  }
+}
+
 // Everything the exchange declines to build, each leaving one aggregate where the query wrote one.
 TEST(AggregatePlacementTest, DeclinesToBuild) {
   struct Case {

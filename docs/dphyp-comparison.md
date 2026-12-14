@@ -240,6 +240,8 @@ would still use that initial order. The repeated Mac sweep covered all 12 cases 
 and 64 KiB and at 1, 2, 4, 8, 12, 16, 20, 24 and 32 MiB. No budget produced a new out-of-memory
 failure. Both modes completed every case from 8 MiB. Session tests cover the tie alone, the tie
 in one branch of a union with a changed order in another branch, and execution under profiling.
+A separate regression forces a partial aggregate in the other branch to exceed the budget.
+The single retry then uses the DPccp tree from before that placement.
 
 ### Default decision
 
