@@ -25,6 +25,7 @@
 #include "antb1/common/check.h"
 #include "antb1/common/int128.h"
 #include "antb1/common/narrow.h"
+#include "antb1/plan/join_search_details.h"
 #include "antb1/plan/literal.h"
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/shared_sub_plans.h"
@@ -3084,6 +3085,9 @@ LogicalNodePtr SharedConsumerFilters::JoinKeyProducer(const SharedSubPlan& group
 
 arrow::Result<LogicalPlan> Optimize(const LogicalPlan& plan, const BindOptions& options,
                                     LogicalPlan* memory_fallback) {
+  if (options.join_search_details != nullptr) {
+    *options.join_search_details = {};
+  }
   if (options.join_search_stats != nullptr) {
     *options.join_search_stats = {};
   }
@@ -3165,6 +3169,13 @@ arrow::Result<LogicalPlan> Optimize(const LogicalPlan& plan, const BindOptions& 
         });
     stats.search_ns =
         std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
+    if (auto* details = options.join_search_details) {
+      // Earlier sharing trials are evidence of work, not retained replacements.
+      for (auto& region : details->regions) {
+        region.retained = region.retained && region.trial == details->trials && ordered != root &&
+                          !stats.NeedsLegacyPlan();
+      }
+    }
     if (stats.NeedsLegacyPlan()) {
       // Only the statement planner has the SQL needed to repeat binding.
       // Never hand an unchecked initial order to a direct Optimize caller.

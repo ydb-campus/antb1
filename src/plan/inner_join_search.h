@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <optional>
 
+#include "antb1/plan/join_search_reason.h"
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/plan_options.h"
 
@@ -15,7 +16,9 @@ namespace antb1::plan {
 
 struct InnerJoinResult {
   LogicalNodePtr root;
-  std::optional<DPhypStatus> search;  // absent if the region was ineligible
+  std::optional<DPhypStatus> search;                  // absent if the region was ineligible
+  JoinSearchReason reason = JoinSearchReason::kNone;  // ineligibility before enumeration
+  std::size_t hyperedges = 0;  // includes inferred keys and connecting residuals
   int64_t input_cost = -1;
   int64_t best_cost = -1;
   std::size_t inferred_keys = 0;

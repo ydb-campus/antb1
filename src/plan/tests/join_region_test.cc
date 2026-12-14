@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <set>
+#include <string_view>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -20,6 +22,17 @@
 
 namespace antb1::plan {
 namespace {
+
+TEST(JoinRegionTest, DiagnosticNamesAreUniqueAndSafeForUnescapedJson) {
+  std::set<std::string_view> names;
+  for (int i = 0; std::cmp_less_equal(i, std::to_underlying(JoinSearchReason::kUnsupportedInput));
+       ++i) {
+    const auto name = JoinSearchReasonName(static_cast<JoinSearchReason>(i));
+    EXPECT_FALSE(name.empty());
+    EXPECT_EQ(name.find_first_not_of("abcdefghijklmnopqrstuvwxyz_"), std::string_view::npos);
+    EXPECT_TRUE(names.insert(name).second) << name;
+  }
+}
 
 void ExpectSamePlan(const LogicalPlan& original, const LogicalPlan& rebuilt) {
   ASSERT_NE(rebuilt.root, nullptr);
@@ -174,9 +187,13 @@ TEST(JoinRegionTest, SeparatesCrossProductsButKeepsResidualJoins) {
   const auto* cross = testing::FirstJoin(*bound);
   ASSERT_NE(cross, nullptr);
   ASSERT_TRUE(cross->keys.empty() && cross->residual.empty()) << Explain(*bound);
-  EXPECT_FALSE(ExtractJoinRegion(bound->root));
+  JoinSearchReason reason{};
+  EXPECT_FALSE(ExtractJoinRegion(bound->root, JoinRegionMode::kInner, nullptr, &reason));
+  EXPECT_EQ(reason, JoinSearchReason::kCrossProduct);
   const bool left = std::holds_alternative<ProjectNode>(*cross->left);
-  const auto child = ExtractJoinRegion(left ? cross->left : cross->right);
+  const auto child = ExtractJoinRegion(left ? cross->left : cross->right, JoinRegionMode::kInner,
+                                       nullptr, &reason);
+  EXPECT_EQ(reason, JoinSearchReason::kNone);
   if (!child) {
     FAIL() << Explain(*bound);
   }
@@ -219,7 +236,9 @@ TEST(JoinRegionTest, LeavesDependenciesAloneAndVisitsBelowTheDecorrelatedSemiJoi
       testing::MakeCatalog());
   ASSERT_TRUE(bound.ok()) << bound.status();
   ASSERT_NE(FirstDependentJoin(bound->root), nullptr);
-  EXPECT_FALSE(ExtractJoinRegion(bound->root));
+  JoinSearchReason reason{};
+  EXPECT_FALSE(ExtractJoinRegion(bound->root, JoinRegionMode::kInner, nullptr, &reason));
+  EXPECT_EQ(reason, JoinSearchReason::kDependentJoin);
   EXPECT_EQ(RebuildJoinRegions(*bound).root, bound->root);
   const auto plan = Optimized(*bound);
   const auto* semi = testing::FirstJoin(plan);
@@ -369,7 +388,9 @@ TEST(JoinRegionTest, GuardsProtectTheEntireSubtree) {
   guarded[4].verify_dimension_business_field = 0;
   for (const auto& op : guarded) {
     const auto root = WithInputs(*bound->root, {Node(op)});
-    EXPECT_FALSE(ExtractJoinRegion(root));
+    JoinSearchReason reason{};
+    EXPECT_FALSE(ExtractJoinRegion(root, JoinRegionMode::kInner, nullptr, &reason));
+    EXPECT_EQ(reason, JoinSearchReason::kGuardedJoin);
     const LogicalPlan plan{.root = root, .output = bound->output};
     EXPECT_EQ(RebuildJoinRegions(plan).root, root);
   }
@@ -410,7 +431,9 @@ TEST(JoinRegionTest, PassThroughProjectsPreserveOrderAndCannotHideAnUnboundRead)
     }
   }
   const LogicalPlan open{.root = Node(project), .output = plan.output};
-  EXPECT_FALSE(ExtractJoinRegion(open.root));
+  JoinSearchReason reason{};
+  EXPECT_FALSE(ExtractJoinRegion(open.root, JoinRegionMode::kInner, nullptr, &reason));
+  EXPECT_EQ(reason, JoinSearchReason::kUnresolvedColumns);
   EXPECT_EQ(RebuildJoinRegions(open).root, open.root);
 }
 
@@ -463,9 +486,15 @@ TEST(JoinRegionTest, OversizedRegionFallsBackAndItsBoundedChildStillRoundTrips) 
     plan.output.push_back({.name = "x", .id = id});
   }
   ASSERT_FALSE(PositionMismatch(plan));
-  EXPECT_FALSE(ExtractJoinRegion(plan.root));
+  bool oversized = false;
+  JoinSearchReason reason{};
+  EXPECT_FALSE(ExtractJoinRegion(plan.root, JoinRegionMode::kInner, &oversized, &reason));
+  EXPECT_TRUE(oversized);
+  EXPECT_EQ(reason, JoinSearchReason::kVertexLimit);
   const auto& top = std::get<JoinNode>(*plan.root);
-  const auto region = ExtractJoinRegion(top.left);
+  const auto region = ExtractJoinRegion(top.left, JoinRegionMode::kInner, &oversized, &reason);
+  EXPECT_FALSE(oversized);
+  EXPECT_EQ(reason, JoinSearchReason::kNone);
   if (!region) {
     FAIL() << Explain(plan);
   }

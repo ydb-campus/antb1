@@ -250,3 +250,158 @@ and the matched memory sweep. The small number of analytical plans changed, freq
 and the MARK slowdown make this insufficient evidence for promotion. Keep the existing limits and
 `cost` default. Before another review, measure how often a cheaper safe initial order can avoid
 rebinding, and price the cost of carrying marks and scalar results through a fan-out.
+
+## J11 eligibility and fallback diagnostics
+
+**Investigate LIMIT and OFFSET first.** On the 99-query set at SF1, 76 of the 88 replans began
+at this boundary. Only one candidate in a later branch went unvisited after an earlier fallback.
+None of these replans discarded a cheaper order. In this sample, preserving winners from
+independent branches would save no completed replacements. The next experiment should test
+whether the binder can recognize an unavoidable barrier early enough to plan only once.
+Allowing search below LIMIT would require a separate proof that the rewrite preserves which
+rows and errors are observable.
+
+### Reading the evidence
+
+J11 adds [per-try diagnostics](benchmarks.md#diagnosing-join-search) to J10 at `d17b9936`.
+The [method and machines](#method) and [workload definitions](#analytical-coverage-and-calibration)
+apply here. Each trace run uses one ordinary attempt followed by three detailed attempts.
+The driver checks the ordinary counters against each trace and requires identical decisions
+across the three tries. It also checks that region totals reproduce the statement's work,
+pairs, entries, completions, declines and retained replacements.
+
+The first set is derived from TPC-H. This workload is derived from the TPC-H Benchmark and is not
+comparable to published TPC-H Benchmark results, as this implementation does not comply with all
+requirements of the TPC-H Benchmark.
+
+The second set is derived from TPC-DS. This workload is derived from the TPC-DS Benchmark and is not
+comparable to published TPC-DS Benchmark results, as this implementation does not comply with all
+requirements of the TPC-DS Benchmark.
+
+### Coverage and missed searches
+
+The first four numeric columns count statements. The last three count events. A blocked candidate
+is the first join root below a barrier in a branch. An unvisited candidate is a root in a later
+branch after planning has already requested fallback. Both are structural observations. Neither
+establishes that a separate search could legally replace the order. Lost counts cheaper orders
+discarded by sharing retries or by statement replanning.
+
+| Host and set | Queries | Searched | Changed | Replanned | Blocked | Unvisited | Lost |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Mac synthetic | 12 | 11 | 7 | 1 | 0 | 0 | 0 |
+| Linux synthetic | 12 | 11 | 7 | 1 | 0 | 0 | 0 |
+| Mac first SF0.1 | 22 | 3 | 0 | 10 | 15 | 0 | 0 |
+| Linux first SF100 | 22 | 3 | 0 | 10 | 15 | 0 | 0 |
+| Mac second SF1 | 99 | 3 | 2 | 88 | 131 | 1 | 0 |
+| Linux second SF1 | 99 | 3 | 2 | 88 | 131 | 1 | 0 |
+| Linux second SF100 sample | 6 | 3 | 1 | 3 | 5 | 0 | 0 |
+| Mac single-table control | 43 | 0 | 0 | 0 | 0 | 0 | 0 |
+
+### Why statements fell back
+
+Each replanned statement contributes to one cause. The blocked and unvisited columns count
+candidates in those statements only, so they omit barriers that kept the original order.
+The counts below apply to each host unless indicated. The first set used SF0.1 on Mac and SF100
+on Linux. Both hosts used the same second SF1 set. The six-query sample ran on Linux alone.
+
+| Set | First cause | Replans | Blocked | Unvisited |
+| --- | --- | ---: | ---: | ---: |
+| Synthetic | `vertex_limit` | 1 | 0 | 0 |
+| First | `limit_barrier` | 5 | 5 | 0 |
+| First | `unsafe_compute` | 3 | 3 | 0 |
+| First | `overflow_sensitive_aggregate` | 1 | 1 | 0 |
+| First | `unsafe_filter` | 1 | 1 | 0 |
+| Second SF1 | `limit_barrier` | 76 | 100 | 0 |
+| Second SF1 | `declined_parent` | 4 | 7 | 0 |
+| Second SF1 | `unsafe_compute` | 2 | 2 | 0 |
+| Second SF1 | `vertex_limit` | 2 | 0 | 1 |
+| Second SF1 | `overlap_scan_deferred` | 1 | 0 | 0 |
+| Second SF1 | `scalar_barrier` | 1 | 8 | 0 |
+| Second SF1 | `set_operation_barrier` | 1 | 3 | 0 |
+| Second SF1 | `unsafe_filter` | 1 | 1 | 0 |
+| Linux second SF100 sample | `declined_parent` | 3 | 5 | 0 |
+
+The diagnostic times sum per-query medians in milliseconds over replanned statements.
+Discarded time covers the provisional bind and optimization, including diagnostic work. Replan
+time covers the DPccp fallback. The last two columns give the portions attributable to LIMIT.
+
+| Host and set | Replans | Discarded ms | Replan ms | LIMIT discarded ms | LIMIT replan ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Mac synthetic | 1 | 0.10 | 0.08 | — | — |
+| Linux synthetic | 1 | 0.80 | 0.66 | — | — |
+| Mac first SF0.1 | 10 | 5.41 | 2.13 | 2.51 | 1.26 |
+| Linux first SF100 | 10 | 176.82 | 47.19 | 94.06 | 33.50 |
+| Mac second SF1 | 88 | 328.27 | 205.40 | 279.20 | 173.46 |
+| Linux second SF1 | 88 | 1116.56 | 687.26 | 950.69 | 584.50 |
+| Linux second SF100 sample | 3 | 42.44 | 1.66 | — | — |
+
+In the second SF1 set, `LIMIT` accounted for 85% of the discarded planning time on each host.
+It stopped traversal in 83 statements. Seven kept a safe initial order.
+The other 76 had an unverified greedy order below the barrier. A limit can change which rows reach
+a consumer if a different plan changes the order of tied rows. The trace identifies the first
+failed proof. It cannot say which additional restrictions would apply under that boundary.
+
+For three of the four `declined_parent` cases, the parent was a lone INNER with no alternative
+association. The other had a set operation as an input. An unverified descendant could affect
+the parent's build side in all four cases. A separate `overlap_scan_deferred` replan occurred
+during binding, before region discovery. Increasing the vertex limit alone would address at
+most two of the 88 first causes.
+
+### Query-level diagnosis
+
+Queries with identical counts and fallback reasons share a row. Each count applies to **one**
+query in the row. A dash means no statement fallback. The query numbers refer to the workload
+definitions above. Attempted counts regions considered, including declines and exhausted searches.
+Retained counts cheaper orders kept after sharing checks. All replacements in this table survived
+planning. The 43 single-table control queries had zero region attempts and zero barriers.
+
+| Set | Query numbers | Fallback reason | Attempted | Declined | Completed | Retained | Blocked | Unvisited |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Synthetic | 1–6, 12 | — | 1 | 0 | 1 | 1 | 0 | 0 |
+| Synthetic | 7–9, 11 | — | 1 | 0 | 1 | 0 | 0 | 0 |
+| Synthetic | 10 | `vertex_limit` | 1 | 0 | 0 | 0 | 0 | 0 |
+| First | 1, 6 | — | 0 | 0 | 0 | 0 | 0 | 0 |
+| First | 2, 3, 10, 18, 21 | `limit_barrier` | 0 | 0 | 0 | 0 | 1 | 0 |
+| First | 4, 13, 16 | — | 1 | 0 | 1 | 0 | 0 | 0 |
+| First | 5, 7, 8 | `unsafe_compute` | 0 | 0 | 0 | 0 | 1 | 0 |
+| First | 9 | `overflow_sensitive_aggregate` | 0 | 0 | 0 | 0 | 1 | 0 |
+| First | 11 | `unsafe_filter` | 0 | 0 | 0 | 0 | 1 | 0 |
+| First | 12, 15 | — | 1 | 1 | 0 | 0 | 0 | 0 |
+| First | 14, 17, 19, 22 | — | 0 | 0 | 0 | 0 | 1 | 0 |
+| First | 20 | — | 1 | 1 | 0 | 0 | 1 | 0 |
+| Second SF1 | 1, 3, 4, 6–8, 10–12, 15–22, 25, 26, 29, 30, 32, 35, 37, 40, 42–47, 50, 52–55, 57–59, 61–63, 65, 67–70, 72, 74, 75, 79, 81–86, 89, 92, 94–96, 99 | `limit_barrier` | 0 | 0 | 0 | 0 | 1 | 0 |
+| Second SF1 | 2, 28, 41, 51, 78, 93, 97 | — | 0 | 0 | 0 | 0 | 1 | 0 |
+| Second SF1 | 5, 14, 27, 33, 36, 38, 56, 60, 76, 77, 80 | `limit_barrier` | 0 | 0 | 0 | 0 | 3 | 0 |
+| Second SF1 | 9 | `vertex_limit` | 1 | 0 | 0 | 0 | 0 | 0 |
+| Second SF1 | 13, 91 | — | 1 | 0 | 1 | 1 | 0 | 0 |
+| Second SF1 | 23, 66 | `limit_barrier` | 0 | 0 | 0 | 0 | 2 | 0 |
+| Second SF1 | 24 | `unsafe_filter` | 0 | 0 | 0 | 0 | 1 | 0 |
+| Second SF1 | 31, 98 | `unsafe_compute` | 0 | 0 | 0 | 0 | 1 | 0 |
+| Second SF1 | 34, 73 | `declined_parent` | 1 | 1 | 0 | 0 | 1 | 0 |
+| Second SF1 | 39 | `declined_parent` | 1 | 1 | 0 | 0 | 2 | 0 |
+| Second SF1 | 48 | — | 1 | 0 | 1 | 0 | 0 | 0 |
+| Second SF1 | 49 | — | 0 | 0 | 0 | 0 | 3 | 0 |
+| Second SF1 | 64 | `vertex_limit` | 2 | 1 | 0 | 0 | 0 | 1 |
+| Second SF1 | 71 | `declined_parent` | 1 | 1 | 0 | 0 | 3 | 0 |
+| Second SF1 | 87 | `set_operation_barrier` | 0 | 0 | 0 | 0 | 3 | 0 |
+| Second SF1 | 88 | `scalar_barrier` | 1 | 1 | 0 | 0 | 8 | 0 |
+| Second SF1 | 90 | `overlap_scan_deferred` | 0 | 0 | 0 | 0 | 0 | 0 |
+| Linux second SF100 sample | 13, 48 | — | 1 | 0 | 1 | 0 | 0 | 0 |
+| Linux second SF100 sample | 34, 73 | `declined_parent` | 1 | 1 | 0 | 0 | 1 | 0 |
+| Linux second SF100 sample | 71 | `declined_parent` | 1 | 1 | 0 | 0 | 3 | 0 |
+| Linux second SF100 sample | 91 | — | 1 | 0 | 1 | 1 | 0 | 0 |
+
+### Checking the cost of diagnostics when disabled
+
+The same 12 synthetic cases used the J10 and J11 static binaries. Each host ran one warm-up pair
+and 15 measured pairs per case, alternating which binary ran first. Both used DPhyp with
+`--plan-stats` alone. Each ratio is the geometric mean of per-query medians for J11 divided by J10.
+
+| Host | Bind | Search | Execution | Total | Peak |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Mac | 1.005 | 1.004 | 1.002 | 1.001 | 1.000 |
+| Linux | 0.972 | 1.001 | 1.005 | 1.003 | 1.006 |
+
+With details disabled, the physical plans and result bytes matched J10 in both join modes for
+all 133 comparisons on Mac and 139 on Linux. The Mac single-table control checked counters only.
+Detailed runs reproduced the ordinary counters and explained every planning fallback.

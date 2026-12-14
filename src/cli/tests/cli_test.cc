@@ -499,6 +499,7 @@ TEST_F(CliTest, BenchReportsRedactedPerTryPlanStatsOnlyWhenRequested) {
     const auto start = run.out.find(R"("plan_stats": [)");
     ASSERT_NE(start, std::string::npos) << run.out;
     const auto stats = run.out.substr(start);
+    EXPECT_FALSE(stats.contains("join_search_details"));
     EXPECT_TRUE(stats.contains("[null, null]"));
     EXPECT_TRUE(stats.contains(R"({"query": 1, "kind": "bind"})"));
     EXPECT_TRUE(stats.contains(R"(}, {"parse_ns": )"));
@@ -517,6 +518,53 @@ TEST_F(CliTest, BenchReportsRedactedPerTryPlanStatsOnlyWhenRequested) {
     EXPECT_EQ(stats.contains(R"("pairs": 0, "work": 0, "entries": 0,)"), mode == "dpccp");
     EXPECT_TRUE(stats.contains(R"("vertex_limit": 0, "work_limit": 0, "memo_limit": 0})"));
   }
+}
+
+TEST_F(CliTest, BenchJoinSearchDetailsRequirePlanStatsAndRedactEachTry) {
+  const auto queries = WriteFile(
+      "details.sql",
+      "SELECT a.EventDate FROM private_table a JOIN private_table b ON a.EventDate=b.EventDate "
+      "WHERE EXISTS (SELECT 1 FROM private_table c WHERE c.EventDate=a.EventDate)\n"
+      "SELECT a.EventDate FROM private_table a JOIN private_table b ON a.EventDate=b.EventDate "
+      "JOIN private_table c ON c.EventDate=b.EventDate LIMIT 1\n"
+      "SELECT private_column FROM private_table\n");
+  std::vector<std::string> args{
+      "bench",   "--queries", queries, "--table", "private_table=" + path_, "--threads", "1",
+      "--tries", "2",         "--out", "-",       "--join-search-details"};
+  const auto usage = Invoke(args);
+  EXPECT_EQ(usage.code, kExitUsage);
+  EXPECT_TRUE(usage.err.contains("--plan-stats")) << usage.err;
+  args.emplace_back("--plan-stats=false");
+  EXPECT_EQ(Invoke(args).code, kExitUsage);
+
+  args.back() = "--plan-stats";
+  args.insert(args.end(), {"--join-order", "dpccp"});
+  const auto control = Invoke(args);
+  ASSERT_EQ(control.code, kExitOk) << control.err;
+  EXPECT_TRUE(control.out.contains(R"("join_search_details": {"fallback_stage": "none")"));
+  EXPECT_TRUE(control.out.contains(R"("trials": 0, "regions": [], "barriers": [])"));
+
+  args.back() = "dphyp";
+  const auto run = Invoke(args);
+  ASSERT_EQ(run.code, kExitOk) << run.err;
+  for (const auto* secret : {"private_table", "private_column", "EventDate", "SELECT"}) {
+    EXPECT_FALSE(run.out.contains(secret));
+    EXPECT_FALSE(run.err.contains(secret));
+  }
+  const auto start = run.out.find(R"("plan_stats": [)");
+  ASSERT_NE(start, std::string::npos) << run.out;
+  const auto stats = run.out.substr(start);
+  EXPECT_TRUE(stats.contains("[null, null]"));
+  EXPECT_TRUE(stats.contains(R"("outcome": "reordered")")) << stats;
+  EXPECT_TRUE(stats.contains(R"("retained": true, "caused_fallback": false)")) << stats;
+  EXPECT_TRUE(stats.contains(R"("inputs": 3, "joins": 2, "hyperedges": )")) << stats;
+  EXPECT_TRUE(stats.contains(R"("fallback_reason": "limit_barrier")")) << stats;
+  EXPECT_TRUE(stats.contains(R"("has_deferred_order": true, "caused_fallback": true)")) << stats;
+  // Both attempts of the first query start at the same region and trial.
+  constexpr std::string_view kFirst = R"("regions": [{"id": 1, "trial": 1, "path": [)";
+  const auto first = stats.find(kFirst);
+  ASSERT_NE(first, std::string::npos) << stats;
+  EXPECT_LT(stats.find(kFirst, first + 1), stats.find(R"("legacy_fallback": true)")) << stats;
 }
 
 TEST_F(CliTest, BenchReportsDPhypPlanningFallbackSeparatelyFromExecutionRetry) {

@@ -1544,6 +1544,8 @@ Compare `explain --join-order dpccp` and `explain --join-order dphyp` on the sam
 its plan changed. The search can run below a sort. As with any change of plan, rows tied on all
 `ORDER BY` keys may appear in a different order. Include a unique tie-breaker when comparing ordered
 results. LIMIT and OFFSET stop the search.
+Use [`bench --plan-stats --join-search-details`](benchmarks.md#diagnosing-join-search) to identify
+the region or barrier that triggered a planning fallback and see which alternative orders survived.
 
 The binder's cost search chooses the order and tree shape from footer metadata only (row counts, and
 each key's domain from the parts' integer ranges capped at their non-NULL rows, else their distinct-count hints).

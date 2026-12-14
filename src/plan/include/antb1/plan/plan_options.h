@@ -13,6 +13,8 @@
 
 namespace antb1::plan {
 
+struct JoinSearchDetails;
+
 // What a caller may tell the planner about the plan it should choose, as opposed to what the query
 // means. Both passes take it -- plan::Bind chooses the join order and the build sides of a block's
 // joins, plan::Optimize chooses the build side of the join the unnesting pass creates -- so it
@@ -93,6 +95,8 @@ struct BindOptions {
   arrow::MemoryPool* bind_pool = arrow::default_memory_pool();
   // Optional caller-owned counters for the duration of planning.
   JoinSearchStats* join_search_stats = nullptr;
+  // Optional per-attempt diagnostics, independent of the statement counters.
+  JoinSearchDetails* join_search_details = nullptr;
 };
 
 }  // namespace antb1::plan

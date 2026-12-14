@@ -98,6 +98,9 @@ Responsibilities:
   memory-sensitive alternatives, since a different branch might have exhausted the budget. A failed replan
   or a guarded build rejection keeps the saved plan.
   `cost` (the default) and `dpccp` keep the binder search alone. `greedy` retains its existing order.
+  Optional [join search details](benchmarks.md#diagnosing-join-search) attach a reason and a path to
+  each decision. They follow the provisional plan through sharing trials, separately identifying
+  blocked branches and branches left unvisited after fallback. The inventory never runs a search.
   See the [measurements](dphyp-comparison.md) and [benchmark counters](benchmarks.md#comparing-join-orders).
   For a close hash-build decision in a fact-led join chain,
   the binder can scan a small filtered dimension's key and predicate columns and compare the selected keys with

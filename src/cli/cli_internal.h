@@ -31,6 +31,7 @@ struct BenchSettings {
   int tries = 3;
   bool drop_caches = false;  // before the first try of every query (else the run is lukewarm)
   bool plan_stats = false;
+  bool join_search_details = false;
   std::string machine;  // empty: this host (DefaultMachine())
   std::string git_sha;  // empty: unknown (null in the JSON)
   std::string out;      // the JSON file, or "-" for stdout

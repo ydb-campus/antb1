@@ -1,13 +1,16 @@
 #include "post_unnesting_search.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <set>
 #include <utility>
 #include <variant>
 #include <vector>
 
+#include "antb1/plan/join_search_details.h"
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/optimizer.h"
 #include "antb1/plan/plan_options.h"
@@ -35,48 +38,68 @@ bool HasDeferredOrder(const LogicalNodePtr& node) {
 
 namespace {
 
-bool OrderIndependent(const AggregateCall& call) {
-  switch (call.kind) {
-    case AggKind::kCountStar:
-    case AggKind::kCount:
-    case AggKind::kCountDistinct:
-      return true;
-    case AggKind::kMin:
-    case AggKind::kMax:
-    case AggKind::kSum:
-    case AggKind::kAvg:
-      // Checked accumulators can overflow before cancellation. A cast
-      // feeding the aggregate must also pass the Compute check below.
-      return call.arg && call.arg->type != LogicalType::kDouble && !CanFailOnGroup(call);
-    default:
-      return false;
+using enum JoinSearchReason;
+
+JoinSearchReason AggregateBarrier(const std::vector<AggregateCall>& calls) {
+  for (const auto& call : calls) {
+    switch (call.kind) {
+      case AggKind::kCountStar:
+      case AggKind::kCount:
+      case AggKind::kCountDistinct:
+        break;
+      case AggKind::kMin:
+      case AggKind::kMax:
+      case AggKind::kSum:
+      case AggKind::kAvg:
+        // Checked accumulators can overflow before cancellation. A cast
+        // feeding the aggregate must also pass the Compute check below.
+        if (!call.arg) {
+          return kOrderSensitiveAggregate;
+        }
+        if (call.arg->type == LogicalType::kDouble) {
+          return kFloatingPointAggregate;
+        }
+        if (CanFailOnGroup(call)) {
+          return kOverflowSensitiveAggregate;
+        }
+        break;
+      default:
+        return kOrderSensitiveAggregate;
+    }
   }
+  return kNone;
 }
 
 // Changing batch and row order can expose a different error or affect which
-// rows reach a consumer. Keep LIMIT (including OFFSET), windows, set operations
-// other than UNION ALL and unproved scalar checks intact. UNION ALL branches
-// are independent. Sort without LIMIT drains its input.
-bool CanReorderBelow(const LogicalNodePtr& node) {
+// rows reach a consumer. Return the first failed proof at this boundary.
+JoinSearchReason TraversalBarrier(const LogicalNodePtr& node) {
   if (const auto* group = std::get_if<GroupAggregateNode>(node.get())) {
-    return std::ranges::none_of(
-               group->keys,
-               [](const BoundColumn& key) { return key.type == LogicalType::kDouble; }) &&
-           std::ranges::all_of(group->aggregates, OrderIndependent);
+    if (std::ranges::any_of(
+            group->keys, [](const BoundColumn& key) { return key.type == LogicalType::kDouble; })) {
+      return kFloatingPointAggregate;
+    }
+    return AggregateBarrier(group->aggregates);
   }
   if (const auto* global = std::get_if<AggregateNode>(node.get())) {
-    return std::ranges::all_of(global->aggregates, OrderIndependent);
+    return AggregateBarrier(global->aggregates);
   }
   if (const auto* filter = std::get_if<FilterNode>(node.get())) {
-    return std::ranges::all_of(filter->predicates, CanSkipPredicate);
+    return std::ranges::all_of(filter->predicates, CanSkipPredicate) ? kNone : kUnsafeFilter;
   }
-  const auto safe = [](const std::vector<ExprPtr>& expressions, const LogicalNodePtr& input) {
-    return std::ranges::all_of(expressions, [&](const ExprPtr& expr) {
-      return IsDeterministic(expr) && CanEvaluateOnUnmatchedRow(*expr, input);
-    });
+  const auto check = [](const std::vector<ExprPtr>& expressions, const LogicalNodePtr& input,
+                        JoinSearchReason unsafe) {
+    for (const auto& expr : expressions) {
+      if (!IsDeterministic(expr)) {
+        return kVolatileExpression;
+      }
+      if (!CanEvaluateOnUnmatchedRow(*expr, input)) {
+        return unsafe;
+      }
+    }
+    return kNone;
   };
   if (const auto* compute = std::get_if<ComputeNode>(node.get())) {
-    return safe(compute->exprs, compute->input);
+    return check(compute->exprs, compute->input, kUnsafeCompute);
   }
   if (const auto* join = std::get_if<JoinNode>(node.get())) {
     const auto traits = Traits(join->kind);
@@ -84,14 +107,109 @@ bool CanReorderBelow(const LogicalNodePtr& node) {
     // probe pipeline could make PreparePhysicalJoins reverse a preserved
     // build, changing which input an empty build skips.
     if (join->build == BuildSide::kLeft && EmitsBuildRows(join->kind, join->build)) {
-      return false;
+      return kPreservedBuild;
     }
-    return !GuardedJoin(*join) && !traits.single_match && !traits.one_row &&
-           safe(join->residual, node);
+    if (GuardedJoin(*join)) {
+      return kGuardedJoin;
+    }
+    if (traits.single_match || traits.one_row) {
+      return kScalarBarrier;
+    }
+    return check(join->residual, node, kUnsafeResidual);
   }
+  if (std::holds_alternative<LimitNode>(*node)) {
+    return kLimitBarrier;
+  }
+  if (std::holds_alternative<WindowNode>(*node)) {
+    return kWindowBarrier;
+  }
+  if (std::holds_alternative<SetOperationNode>(*node)) {
+    return kSetOperationBarrier;
+  }
+  // UNION ALL branches are independent. Sort without LIMIT drains its input.
   return std::holds_alternative<ProjectNode>(*node) || std::holds_alternative<SortNode>(*node) ||
-         std::holds_alternative<UnionAllNode>(*node);
+                 std::holds_alternative<UnionAllNode>(*node)
+             ? kNone
+             : kOtherBarrier;
 }
+
+bool StartsRegion(LogicalNodePtr top) {
+  while (const auto* alias = DirectProject(top)) {
+    top = alias->input;
+  }
+  return std::holds_alternative<JoinNode>(*top);
+}
+
+// The observer follows only the unmodified input tree. It never constructs
+// plans, reads estimates or runs a second search on a skipped branch.
+struct SearchTrace {
+  JoinSearchDetails& details;
+  std::vector<std::size_t> path;
+
+  JoinRegionStats& Begin(const LogicalNodePtr& node) {
+    auto& record = details.regions.emplace_back();
+    record.id = details.regions.size();
+    record.trial = details.trials;
+    record.path = path;
+    record.has_deferred_order = HasDeferredOrder(node);
+    return record;
+  }
+
+  // Count the first structural join root per stopped branch. Do not count
+  // its nested joins again or imply that a new order here would be legal.
+  void Inventory(const LogicalNodePtr& node, JoinSearchReason reason, bool in_region = false) {
+    if (!in_region && StartsRegion(node)) {
+      auto& record = Begin(node);
+      record.stage = "inventory";
+      record.outcome = reason == kEarlierFallback ? "unvisited" : "blocked";
+      record.reason = reason;
+      if (auto region = ExtractJoinRegion(node, JoinRegionMode::kDirected)) {
+        record.inputs = region->inputs.size();
+        record.joins = region->joins.size();
+      }
+      return;
+    }
+    // At a declined parent, skip the joins already covered by its extraction.
+    // A group, guarded join or other opaque input starts an independent branch.
+    const auto* join = std::get_if<JoinNode>(node.get());
+    const bool inside =
+        in_region &&
+        (DirectProject(node) != nullptr ||
+         (join != nullptr && JoinRegionRejection(*join, JoinRegionMode::kDirected) == kNone));
+    const auto inputs = InputsOf(*node);
+    for (std::size_t i = 0; i < inputs.size(); ++i) {
+      if (inputs[i]) {
+        path.push_back(i);
+        Inventory(inputs[i], reason, inside);
+        path.pop_back();
+      }
+    }
+  }
+
+  void Fallback(JoinRegionStats& region) const {
+    region.caused_fallback = true;
+    details.fallback_stage = region.stage;
+    details.fallback_reason = region.reason;
+  }
+
+  void Stop(const LogicalNodePtr& node, JoinSearchReason reason, bool deferred) {
+    const auto count = details.regions.size();
+    const bool join = std::holds_alternative<JoinNode>(*node);
+    Inventory(node, kAncestorBarrier, join);
+    if (!join && details.regions.size() == count) {
+      return;  // A leaf or an operator with no join to hide.
+    }
+    details.barriers.push_back({.trial = details.trials,
+                                .path = path,
+                                .reason = reason,
+                                .has_deferred_order = deferred,
+                                .caused_fallback = deferred});
+    if (deferred) {
+      details.fallback_stage = "traversal";
+      details.fallback_reason = reason;
+    }
+  }
+};
 
 struct RegionSearch {
   RowEstimates& estimates;
@@ -99,6 +217,7 @@ struct RegionSearch {
   const std::set<const LogicalNode*>& preserve;
   DPhypLimits limits;
   JoinSearchStats& stats;
+  SearchTrace* trace;
 
   bool Protected(const LogicalNodePtr& node) const {
     return preserve.contains(node.get()) ||
@@ -107,32 +226,65 @@ struct RegionSearch {
   }
 
   template <class Result>
-  LogicalNodePtr Finish(const LogicalNodePtr& root, const Result& result) {
+  LogicalNodePtr Finish(const LogicalNodePtr& root, const Result& result, JoinRegionStats* record) {
+    if (record != nullptr) {
+      record->stage = result.search ? "search" : "eligibility";
+      record->reason = result.reason;
+      record->hyperedges = result.hyperedges;
+      record->pairs = result.pairs;
+      record->work = result.work;
+      record->entries = result.entries;
+      if (result.input_cost >= 0) {
+        record->initial_cost = result.input_cost;
+      }
+    }
     if (!result.search) {
       return nullptr;
     }
     stats.pairs += result.pairs;
     stats.work += result.work;
     stats.entries += result.entries;
+    JoinSearchReason reason = kNone;
     switch (*result.search) {
       case DPhypStatus::kComplete:
         ++stats.completed;
         if (result.root != root) {
           ++stats.changed;
         }
-        break;
+        if (record != nullptr) {
+          record->stage = "cost";
+          record->best_cost = result.best_cost;
+          record->retained = result.root != root;
+          record->outcome = record->retained ? "reordered" : "unchanged";
+          if (record->retained) {
+            record->reason = kCheaperPlanFound;
+          } else {
+            record->reason =
+                result.input_cost == result.best_cost ? kEqualCost : kInitialPlanCheaper;
+          }
+        }
+        return result.root;
       case DPhypStatus::kVertexLimit:
         ++stats.vertex_limit;
+        reason = kVertexLimit;
         break;
       case DPhypStatus::kWorkLimit:
         ++stats.work_limit;
+        reason = kWorkLimit;
         break;
       case DPhypStatus::kMemoLimit:
         ++stats.memo_limit;
+        reason = kMemoLimit;
         break;
       case DPhypStatus::kNoPlan:
         ++stats.no_plan;
+        reason = kNoPlan;
         break;
+    }
+    if (record != nullptr) {
+      record->reason = reason;
+      record->outcome = reason == kNoPlan ? "no_plan" : "exhausted";
+      trace->Fallback(*record);
     }
     return result.root;
   }
@@ -140,18 +292,30 @@ struct RegionSearch {
   // A null result is an ineligible region. Only then try smaller regions
   // below the boundary. A completed search or a budget stop owns the
   // whole region, including on a tie, so never re-search its subsets.
-  LogicalNodePtr TryRegion(const LogicalNodePtr& node) {
+  LogicalNodePtr TryRegion(const LogicalNodePtr& node, JoinRegionStats* record) {
     if (!preserve.empty() && Protected(node)) {
+      if (record != nullptr) {
+        record->reason = kProtectedSharedInput;
+      }
       return nullptr;
     }
     bool oversized = false;
-    auto region = ExtractJoinRegion(node, JoinRegionMode::kDirected, &oversized);
+    auto region = ExtractJoinRegion(node, JoinRegionMode::kDirected, &oversized,
+                                    record != nullptr ? &record->reason : nullptr);
     if (oversized) {
       ++stats.vertex_limit;
+      if (record != nullptr) {
+        record->outcome = "exhausted";
+        trace->Fallback(*record);
+      }
       return node;
     }
     if (!region) {
       return nullptr;
+    }
+    if (record != nullptr) {
+      record->inputs = region->inputs.size();
+      record->joins = region->joins.size();
     }
     if (std::ranges::all_of(region->joins, [](const RegionJoin& op) {
           return op.node().kind == JoinKind::kInner;
@@ -160,50 +324,79 @@ struct RegionSearch {
       // from individual filter estimates can undo a better binder choice
       // when the filters are correlated (ADR 0044, J9 measurements).
       if (region->joins.size() == 1) {
+        if (record != nullptr) {
+          record->reason = kSingleInner;
+        }
         return nullptr;
       }
-      return Finish(node, SearchInnerRegion(node, *region, estimates, ratio, limits));
+      return Finish(node, SearchInnerRegion(node, *region, estimates, ratio, limits), record);
     }
-    return Finish(node, SearchDirectedRegion(node, *region, estimates, ratio, limits));
+    return Finish(node, SearchDirectedRegion(node, *region, estimates, ratio, limits), record);
+  }
+
+  LogicalNodePtr Attempt(const LogicalNodePtr& node) {
+    if (trace == nullptr) {
+      return TryRegion(node, nullptr);
+    }
+    using Clock = std::chrono::steady_clock;
+    auto& record = trace->Begin(node);
+    const auto start = Clock::now();
+    auto result = TryRegion(node, &record);
+    record.search_ns =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
+    return result;
+  }
+
+  LogicalNodePtr Stop(const LogicalNodePtr& node, JoinSearchReason reason) {
+    stats.unproved_order = HasDeferredOrder(node);
+    if (trace != nullptr) {
+      trace->Stop(node, reason, stats.unproved_order);
+    }
+    return node;
   }
 
   LogicalNodePtr Visit(const LogicalNodePtr& node, bool start = true) {
     if (stats.NeedsLegacyPlan()) {
+      if (trace != nullptr) {
+        trace->Inventory(node, kEarlierFallback);
+      }
       return node;
     }
     if (preserve.contains(node.get())) {
-      stats.unproved_order = HasDeferredOrder(node);
-      return node;
+      return Stop(node, kProtectedSharedInput);
     }
     const bool project = DirectProject(node) != nullptr;
-    if (start) {
-      auto top = node;
-      while (const auto* alias = DirectProject(top)) {
-        top = alias->input;
+    if (start && StartsRegion(node)) {
+      if (auto result = Attempt(node)) {
+        return result;
       }
-      if (std::holds_alternative<JoinNode>(*top)) {
-        if (auto result = TryRegion(node)) {
-          return result;
-        }
-        ++stats.declined;
-      }
+      ++stats.declined;
     }
-    if (!CanReorderBelow(node)) {
-      stats.unproved_order = HasDeferredOrder(node);
-      return node;
+    if (const auto reason = TraversalBarrier(node); reason != kNone) {
+      return Stop(node, reason);
     }
     if (std::holds_alternative<JoinNode>(*node) && HasDeferredOrder(node)) {
       // A declined join can already depend on a provisional descendant:
       // its row estimate can reverse the parent build and expose a failing
       // sibling. Proving just the child would not validate that choice.
       stats.unproved_order = true;
+      if (trace != nullptr) {
+        trace->Stop(node, kDeclinedParent, true);
+      }
       return node;
     }
     auto inputs = InputsOf(*node);
     bool changed = false;
-    for (auto& input : inputs) {
+    for (std::size_t i = 0; i < inputs.size(); ++i) {
+      auto& input = inputs[i];
       if (input) {
+        if (trace != nullptr) {
+          trace->path.push_back(i);
+        }
         auto next = Visit(input, !project);
+        if (trace != nullptr) {
+          trace->path.pop_back();
+        }
         changed = changed || input != next;
         input = std::move(next);
       }
@@ -219,11 +412,22 @@ LogicalNodePtr SearchJoinRegions(const LogicalNodePtr& root, RowEstimates& estim
                                  const std::set<const LogicalNode*>& preserve, DPhypLimits limits) {
   JoinSearchStats local;
   auto& stats = options.join_search_stats != nullptr ? *options.join_search_stats : local;
+  // A previous sharing trial already requested a rebind and counted its
+  // unvisited siblings. A retry from the root must not count them again.
+  if (stats.NeedsLegacyPlan()) {
+    return root;
+  }
+  std::optional<SearchTrace> trace;
+  if (auto* details = options.join_search_details) {
+    ++details->trials;
+    trace.emplace(*details);
+  }
   RegionSearch search{.estimates = estimates,
                       .ratio = options.build_side_ratio,
                       .preserve = preserve,
                       .limits = limits,
-                      .stats = stats};
+                      .stats = stats,
+                      .trace = trace ? &*trace : nullptr};
   return search.Visit(root);
 }
 

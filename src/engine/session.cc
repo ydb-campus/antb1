@@ -22,6 +22,7 @@
 #include "antb1/plan/binder.h"
 #include "antb1/plan/catalog.h"
 #include "antb1/plan/explain.h"
+#include "antb1/plan/join_search_details.h"
 #include "antb1/plan/optimizer.h"
 #include "antb1/plan/sql_status.h"
 #include "antb1/sql/parser.h"
@@ -110,6 +111,7 @@ auto RunStatement(const plan::LogicalPlan& logical, const plan::LogicalPlan& fal
     }
     options.join_order = plan::JoinOrderSearch::kDPccp;
     options.join_search_stats = nullptr;
+    options.join_search_details = nullptr;
     // The failed allocation may belong to a later rewrite in a different
     // branch. Keep DPccp's order without repeating those alternatives.
     plan::LogicalPlan original;
@@ -169,11 +171,16 @@ arrow::Status Session::RegisterParquet(const std::string& name,
 }
 
 arrow::Result<QueryResult> Session::Execute(std::string_view sql,
-                                            plan::JoinSearchStats* join_search_stats) {
+                                            plan::JoinSearchStats* join_search_stats,
+                                            plan::JoinSearchDetails* join_search_details) {
   QueryResult result;
   memory_->ResetPeak();
   plan::LogicalPlan fallback;
   auto options = BindOptionsOf(options_, memory_.get());
+  if (join_search_details != nullptr) {
+    *join_search_details = {};
+    options.join_search_details = join_search_details;
+  }
   if (join_search_stats != nullptr) {
     *join_search_stats = {};
     options.join_search_stats = join_search_stats;

@@ -38,22 +38,53 @@ const ColumnExpr* DomainSource(const Expr* expr) {
   return std::get_if<ColumnExpr>(&expr->node);
 }
 
+// Only called for inputs outside the admitted scan/filter/compute chain.
+JoinSearchReason OpaqueInputReason(const LogicalNode& node) {
+  using enum JoinSearchReason;
+  if (const auto* join = std::get_if<JoinNode>(&node)) {
+    const auto reason = JoinRegionRejection(*join, JoinRegionMode::kDirected);
+    return reason == kNone ? kNestedJoinInput : reason;
+  }
+  if (std::holds_alternative<LimitNode>(node)) {
+    return kLimitBarrier;
+  }
+  if (std::holds_alternative<WindowNode>(node)) {
+    return kWindowBarrier;
+  }
+  if (std::holds_alternative<SetOperationNode>(node) ||
+      std::holds_alternative<UnionAllNode>(node)) {
+    return kSetOperationBarrier;
+  }
+  if (std::holds_alternative<AggregateNode>(node) ||
+      std::holds_alternative<GroupAggregateNode>(node) ||
+      std::holds_alternative<GroupingSetsNode>(node)) {
+    return kAggregateInput;
+  }
+  return kUnsupportedInput;
+}
+
 struct InputBuilder {
   RowEstimates& estimates;
+  JoinSearchReason& reason;
   InnerInputs out;
   std::set<ColumnId> keys;
   std::vector<ColumnId> reads;
 
+  bool Reject(JoinSearchReason why) {
+    reason = why;
+    return false;
+  }
+
   bool Scan(const ScanNode& scan, const LogicalNode& filtered) {
     if (!scan.table || scan.fields.size() != scan.ids.size()) {
-      return false;
+      return Reject(JoinSearchReason::kInvalidScan);
     }
     const auto& schema = scan.table->schema();
     const auto rows = scan.table->exact_row_count();
     for (std::size_t i = 0; i < scan.ids.size(); ++i) {
       const int field = scan.fields[i];
       if (field < 0 || field >= schema->num_fields()) {
-        return false;
+        return Reject(JoinSearchReason::kInvalidScan);
       }
       const auto& physical = schema->field(field);
       const auto type = FromArrow(*physical->type());
@@ -85,7 +116,7 @@ struct InputBuilder {
     while (const auto* filter = std::get_if<FilterNode>(node)) {
       for (const Predicate& predicate : filter->predicates) {
         if (!CanSkipPredicate(predicate)) {
-          return false;
+          return Reject(JoinSearchReason::kUnsafeFilter);
         }
         if (predicate.column) {
           reads.push_back(predicate.column->id);
@@ -101,14 +132,17 @@ struct InputBuilder {
     }
     const auto* compute = std::get_if<ComputeNode>(node);
     if (compute == nullptr) {
-      return false;
+      return Reject(OpaqueInputReason(*node));
     }
     // Pass key demand down to the scan, then copy its statistics back up.
     std::vector<std::pair<ColumnId, ColumnId>> copies;
     for (std::size_t i = 0; i < compute->exprs.size(); ++i) {
       const auto& expr = compute->exprs[i];
-      if (!IsDeterministic(expr) || !CanEvaluateOnUnmatchedRow(*expr, compute->input)) {
-        return false;
+      if (!IsDeterministic(expr)) {
+        return Reject(JoinSearchReason::kVolatileExpression);
+      }
+      if (!CanEvaluateOnUnmatchedRow(*expr, compute->input)) {
+        return Reject(JoinSearchReason::kUnsafeCompute);
       }
       CollectColumnIds(*expr, reads);
       const ColumnId id = compute->ids[i];
@@ -124,7 +158,7 @@ struct InputBuilder {
     for (const auto& [id, source] : copies) {
       const auto from = out.columns.find(source);
       if (from == out.columns.end()) {
-        return false;
+        return Reject(JoinSearchReason::kUnsupportedColumn);
       }
       auto& to = out.columns[id];
       to.domain = from->second.domain;
@@ -142,7 +176,7 @@ struct InputBuilder {
              call.kind == AggKind::kMin || call.kind == AggKind::kMax;
     };
     if (!std::ranges::all_of(calls, total)) {
-      return false;
+      return Reject(JoinSearchReason::kUnsafeScalarAggregate);
     }
     for (const auto& call : calls) {
       out.columns[call.id].column = {
@@ -154,23 +188,28 @@ struct InputBuilder {
   bool Scalar(const LogicalNode& root, const JoinNode& join, const JoinRegion& region) {
     // Keep reads below the aggregate private. Its input IDs are not visible
     // to the region, even for a key passed straight through the grouping.
-    InputBuilder child{.estimates = estimates};
+    InputBuilder child{.estimates = estimates, .reason = reason};
     if (Traits(join.kind).one_row) {
       if (const auto* count = std::get_if<RowCountNode>(&root)) {
         if (!count->table || !count->table->exact_row_count()) {
-          return false;
+          return Reject(JoinSearchReason::kUnprovedScalarCardinality);
         }
         out.columns[count->id].column = {.id = count->id, .name = "COUNT"};
       } else {
         const auto* global = std::get_if<AggregateNode>(&root);
-        if (global == nullptr || !AggregateColumns(global->aggregates) ||
-            !child.Input(*global->input)) {
+        if (global == nullptr) {
+          return Reject(JoinSearchReason::kUnprovedScalarCardinality);
+        }
+        if (!AggregateColumns(global->aggregates) || !child.Input(*global->input)) {
           return false;
         }
       }
     } else {
       const auto* group = std::get_if<GroupAggregateNode>(&root);
-      if (group == nullptr || group->keys.empty() || !AggregateColumns(group->aggregates)) {
+      if (group == nullptr || group->keys.empty()) {
+        return Reject(JoinSearchReason::kUnprovedScalarCardinality);
+      }
+      if (!AggregateColumns(group->aggregates)) {
         return false;
       }
       // Ordinary GROUP BY has at most one row per tuple, including NULLs.
@@ -180,7 +219,7 @@ struct InputBuilder {
         if (std::ranges::none_of(join.keys, [&](const JoinKey& key) {
               return region.SourceOf(key.right.id).source == group->key_ids[i];
             })) {
-          return false;
+          return Reject(JoinSearchReason::kUnprovedScalarCardinality);
         }
         child.keys.insert(group->keys[i].id);
       }
@@ -191,7 +230,7 @@ struct InputBuilder {
         const auto& key = group->keys[i];
         const auto source = child.out.columns.find(key.id);
         if (source == child.out.columns.end() || source->second.column.type != key.type) {
-          return false;
+          return Reject(JoinSearchReason::kUnsupportedColumn);
         }
         auto& column = out.columns[group->key_ids[i]];
         column.column = key;
@@ -256,13 +295,18 @@ LogicalNodePtr InnerInputs::Restore(const JoinRegion& region, const LogicalNodeP
   return PruneForMaterialization(root);
 }
 
-std::optional<InnerInputs> DescribeInnerInputs(const JoinRegion& region, RowEstimates& estimates) {
-  InputBuilder builder{.estimates = estimates, .reads = region.output};
+std::optional<InnerInputs> DescribeInnerInputs(const JoinRegion& region, RowEstimates& estimates,
+                                               JoinSearchReason* reason) {
+  JoinSearchReason local = JoinSearchReason::kNone;
+  auto& why = reason != nullptr ? *reason : local;
+  why = JoinSearchReason::kNone;
+  InputBuilder builder{.estimates = estimates, .reason = why, .reads = region.output};
   std::vector<const JoinNode*> scalars(region.inputs.size());
   for (const auto& op : region.joins) {
     const auto& join = op.node();
     if (Traits(join.kind).one_row || Traits(join.kind).single_match) {
       if (!std::has_single_bit(op.right)) {
+        why = JoinSearchReason::kUnprovedScalarCardinality;
         return std::nullopt;
       }
       scalars[Narrow<std::size_t>(std::bit_width(op.right) - 1)] = &join;
@@ -289,11 +333,13 @@ std::optional<InnerInputs> DescribeInnerInputs(const JoinRegion& region, RowEsti
   }
   for (const ColumnId id : builder.reads) {
     if (!builder.out.columns.contains(region.SourceOf(id).source)) {
+      why = JoinSearchReason::kUnsupportedColumn;
       return std::nullopt;
     }
   }
   for (const ColumnId id : builder.keys) {
     if (!builder.out.columns.contains(id)) {
+      why = JoinSearchReason::kUnsupportedColumn;
       return std::nullopt;
     }
   }

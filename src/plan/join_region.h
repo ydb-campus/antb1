@@ -6,6 +6,7 @@
 #include <optional>
 #include <vector>
 
+#include "antb1/plan/join_search_reason.h"
 #include "antb1/plan/logical_plan.h"
 
 #include "join_graph.h"
@@ -70,6 +71,9 @@ enum class JoinRegionMode { kInner, kDirected };
 // The FULL proof in ADR 0044 covers only conjunctions of ordinary equality keys.
 [[nodiscard]] bool IsStrictFullJoin(const JoinNode& join);
 [[nodiscard]] bool GuardedJoin(const JoinNode& join);
+// A rejected child join is opaque during extraction. Use the same reason
+// if the caller subsequently declines the region because of that input.
+[[nodiscard]] JoinSearchReason JoinRegionRejection(const JoinNode& join, JoinRegionMode mode);
 
 // Extract one bounded region at root, looking through direct projections.
 // Directed mode also includes LEFT, SEMI, ANTI, strict FULL, MARK and the
@@ -80,7 +84,8 @@ enum class JoinRegionMode { kInner, kDirected };
 // region. Logical ids must be available, but column positions may still be stale.
 std::optional<JoinRegion> ExtractJoinRegion(const LogicalNodePtr& root,
                                             JoinRegionMode mode = JoinRegionMode::kInner,
-                                            bool* oversized = nullptr);
+                                            bool* oversized = nullptr,
+                                            JoinSearchReason* reason = nullptr);
 
 // Replay the extracted splits and projections over the inputs, each used once.
 // The input order is unchanged, so the recorded estimates and demand are still valid.

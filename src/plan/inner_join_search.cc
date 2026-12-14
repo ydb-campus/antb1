@@ -186,13 +186,13 @@ struct InnerGraph {
     }
   }
 
-  bool Collect() {
+  JoinSearchReason Collect() {
     for (const RegionJoin& op : region.joins) {
       const auto& join = op.node();
       for (std::size_t i = 0; i < op.keys.size(); ++i) {
         auto key = inputs.Key(region, join.keys[i]);
         if (!key) {
-          return false;
+          return JoinSearchReason::kUnsupportedKey;
         }
         keys.push_back(*key);
         graph.push_back(op.keys[i]);
@@ -200,8 +200,11 @@ struct InnerGraph {
       }
       for (std::size_t i = 0; i < op.residuals.size(); ++i) {
         const auto& expr = join.residual[i];
-        if (!IsDeterministic(expr) || !CanEvaluateOnUnmatchedRow(*expr, op.original)) {
-          return false;
+        if (!IsDeterministic(expr)) {
+          return JoinSearchReason::kVolatileExpression;
+        }
+        if (!CanEvaluateOnUnmatchedRow(*expr, op.original)) {
+          return JoinSearchReason::kUnsafeResidual;
         }
         const auto id = op.residuals[i].predicate;
         const auto reads = op.residuals[i].inputs;
@@ -221,7 +224,7 @@ struct InnerGraph {
     for (const auto& residual : residuals) {
       Connect(residual);
     }
-    return true;
+    return JoinSearchReason::kNone;
   }
 
   // Match the binder's payload model. Direct aliases share one live value.
@@ -354,9 +357,10 @@ struct Winner {
 
 InnerJoinResult SearchInnerJoins(const LogicalNodePtr& root, RowEstimates& estimates,
                                  int64_t build_side_ratio, DPhypLimits limits) {
-  auto region = ExtractJoinRegion(root);
+  JoinSearchReason reason{};
+  auto region = ExtractJoinRegion(root, JoinRegionMode::kInner, nullptr, &reason);
   if (!region) {
-    return {.root = root};
+    return {.root = root, .reason = reason};
   }
   return SearchInnerRegion(root, *region, estimates, build_side_ratio, limits);
 }
@@ -366,14 +370,16 @@ InnerJoinResult SearchInnerRegion(const LogicalNodePtr& root, JoinRegion& region
                                   DPhypLimits limits) {
   InnerJoinResult result{.root = root};
   NumberForSearch(region);
-  const auto inputs = DescribeInnerInputs(region, estimates);
+  const auto inputs = DescribeInnerInputs(region, estimates, &result.reason);
   if (!inputs) {
     return result;
   }
   InnerGraph g{.region = region, .inputs = *inputs};
-  if (!g.Collect()) {
+  result.reason = g.Collect();
+  if (result.reason != JoinSearchReason::kNone) {
     return result;
   }
+  result.hyperedges = g.graph.size();
   g.PricePayload();
   const JoinCostInputs payload{
       .comparisons = g.comparisons, .columns = g.columns, .build_side_ratio = build_side_ratio};

@@ -21,6 +21,7 @@
 #include "antb1/cli/cli.h"
 #include "antb1/common/version.h"
 #include "antb1/engine/session.h"
+#include "antb1/plan/join_search_details.h"
 
 #include "cli_internal.h"
 #include <sys/utsname.h>
@@ -39,19 +40,75 @@ std::string_view Trim(std::string_view s) {
 // Plain fixed-point seconds (never an exponent), as ClickBench's tables expect.
 std::string Seconds(double seconds) { return std::format("{:.6f}", seconds); }
 
+template <class T, class Encode>
+std::string JsonArray(const std::vector<T>& values, Encode encode) {
+  std::string out = "[";
+  for (std::size_t i = 0; i < values.size(); ++i) {
+    if (i != 0) {
+      out += ", ";
+    }
+    out += encode(values[i]);
+  }
+  out += ']';
+  return out;
+}
+
+std::string PathJson(const std::vector<std::size_t>& path) {
+  return JsonArray(path, [](std::size_t index) { return std::to_string(index); });
+}
+
+std::string CostJson(std::optional<int64_t> cost) { return cost ? std::to_string(*cost) : "null"; }
+
+std::string RegionJson(const plan::JoinRegionStats& region) {
+  return std::format(
+      R"({{"id": {}, "trial": {}, "path": {}, "outcome": {}, "stage": {}, "reason": {}, )"
+      R"("has_deferred_order": {}, "retained": {}, "caused_fallback": {}, )"
+      R"("inputs": {}, "joins": {}, "hyperedges": {}, "work": {}, "pairs": {}, "entries": {}, )"
+      R"("initial_cost": {}, "best_cost": {}, "search_ns": {}}})",
+      region.id, region.trial, PathJson(region.path), JsonString(region.outcome),
+      JsonString(region.stage), JsonString(plan::JoinSearchReasonName(region.reason)),
+      region.has_deferred_order, region.retained, region.caused_fallback, region.inputs,
+      region.joins, region.hyperedges, region.work, region.pairs, region.entries,
+      CostJson(region.initial_cost), CostJson(region.best_cost), region.search_ns);
+}
+
+std::string BarrierJson(const plan::JoinBarrierStats& barrier) {
+  return std::format(
+      R"({{"trial": {}, "path": {}, "reason": {}, "has_deferred_order": {}, "caused_fallback": {}}})",
+      barrier.trial, PathJson(barrier.path), JsonString(plan::JoinSearchReasonName(barrier.reason)),
+      barrier.has_deferred_order, barrier.caused_fallback);
+}
+
+std::string JoinSearchDetailsJson(const plan::JoinSearchDetails& details) {
+  return std::format(
+      R"({{"fallback_stage": {}, "fallback_reason": {}, "provisional_ns": {}, "replan_ns": {}, )"
+      R"("trials": {}, "regions": {}, "barriers": {}}})",
+      JsonString(details.fallback_stage),
+      JsonString(plan::JoinSearchReasonName(details.fallback_reason)), details.provisional_ns,
+      details.replan_ns, details.trials, JsonArray(details.regions, RegionJson),
+      JsonArray(details.barriers, BarrierJson));
+}
+
 // Keep this independent of EXPLAIN. Per-operator profiling changes execution
 // time and can expose expressions, while these counters contain no query data.
-std::string PlanStatsJson(const engine::QueryResult& result, const plan::JoinSearchStats& stats) {
-  return std::format(
+std::string PlanStatsJson(const engine::QueryResult& result, const plan::JoinSearchStats& stats,
+                          const plan::JoinSearchDetails* details) {
+  auto out = std::format(
       R"({{"parse_ns": {}, "bind_ns": {}, "search_ns": {}, "execute_ns": {}, )"
       R"("peak_memory": {}, "retried": {}, "legacy_fallback": {}, "unproved_order": {}, )"
       R"("pairs": {}, "work": {}, "entries": {}, )"
       R"("completed": {}, "changed": {}, "declined": {}, "no_plan": {}, )"
-      R"("vertex_limit": {}, "work_limit": {}, "memo_limit": {}}})",
+      R"("vertex_limit": {}, "work_limit": {}, "memo_limit": {})",
       result.timings.parse.count(), result.timings.bind.count(), stats.search_ns,
       result.timings.execute.count(), result.peak_memory, result.retried, stats.legacy_fallback,
       stats.unproved_order, stats.pairs, stats.work, stats.entries, stats.completed, stats.changed,
       stats.declined, stats.no_plan, stats.vertex_limit, stats.work_limit, stats.memo_limit);
+  if (details != nullptr) {
+    out += R"(, "join_search_details": )";
+    out += JoinSearchDetailsJson(*details);
+  }
+  out += '}';
+  return out;
 }
 
 // Both arrays use the same query and try indices. A failure on any try
@@ -193,6 +250,8 @@ int RunBench(engine::Session& session, const BenchSettings& settings, BenchRepor
   report.tries = settings.tries;
   report.cold = settings.drop_caches;
   std::optional<arrow::Status> first_failure;
+  plan::JoinSearchDetails details;
+  auto* trace = settings.join_search_details ? &details : nullptr;
   for (std::size_t q = 0; q < queries.size(); ++q) {
     BenchQuery result;
     if (settings.drop_caches) {
@@ -204,12 +263,13 @@ int RunBench(engine::Session& session, const BenchSettings& settings, BenchRepor
     plan::JoinSearchStats stats;
     for (int t = 0; t < settings.tries && result.error.ok(); ++t) {
       const double start = hooks.seconds();
-      auto answer = session.Execute(queries[q], report.join_order.empty() ? nullptr : &stats);
+      auto answer =
+          session.Execute(queries[q], report.join_order.empty() ? nullptr : &stats, trace);
       const double elapsed = hooks.seconds() - start;
       if (answer.ok()) {
         result.seconds.emplace_back(elapsed);
         if (!report.join_order.empty()) {
-          result.plan_stats.push_back(PlanStatsJson(*answer, stats));
+          result.plan_stats.push_back(PlanStatsJson(*answer, stats, trace));
         }
       } else {
         result.error = answer.status();

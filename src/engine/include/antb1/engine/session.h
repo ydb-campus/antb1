@@ -106,9 +106,10 @@ class Session {
   // Registers a Parquet table over files/globs (see io::ParquetTable).
   arrow::Status RegisterParquet(const std::string& name, const std::vector<std::string>& paths);
 
-  // Optional per-call join search counters for benchmarks. Reset before parsing.
+  // Optional per-call join search diagnostics for benchmarks. Reset before parsing.
   arrow::Result<QueryResult> Execute(std::string_view sql,
-                                     plan::JoinSearchStats* join_search_stats = nullptr);
+                                     plan::JoinSearchStats* join_search_stats = nullptr,
+                                     plan::JoinSearchDetails* join_search_details = nullptr);
   arrow::Result<std::string> Explain(std::string_view sql);
   // The physical plan of a query without running it: what the physical planner decided, which the
   // logical plan of Explain does not hold (part pipelines, hoisted builds, pushed predicates, key

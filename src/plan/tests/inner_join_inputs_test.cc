@@ -34,7 +34,8 @@ LogicalNodePtr Scan(const std::shared_ptr<testing::FakeTable>& table) {
       ScanNode{.table = table, .table_name = "data", .fields = {2, 0}, .ids = {kKey, kPayload}});
 }
 
-std::optional<InnerInputs> Describe(LogicalNodePtr left, ColumnId key, RowEstimates& estimates) {
+std::optional<InnerInputs> Describe(LogicalNodePtr left, ColumnId key, RowEstimates& estimates,
+                                    JoinSearchReason* reason = nullptr) {
   const auto right = Node(ScanNode{
       .table = std::make_shared<testing::FakeTable>(testing::AllTypesSchema(), std::nullopt),
       .table_name = "lookup",
@@ -48,7 +49,7 @@ std::optional<InnerInputs> Describe(LogicalNodePtr left, ColumnId key, RowEstima
     ADD_FAILURE() << "Expected an extractable inner join";
     return std::nullopt;
   }
-  return DescribeInnerInputs(*region, estimates);
+  return DescribeInnerInputs(*region, estimates, reason);
 }
 
 LogicalNodePtr AtMost(LogicalNodePtr input, int64_t value) {
@@ -118,7 +119,9 @@ TEST(InnerJoinInputsTest, WidensAKeyWithADistinctCountHintAndIgnoresUnusedUnsupp
   if (!unprojected) {
     FAIL() << "Expected the join below the projection";
   }
-  EXPECT_FALSE(DescribeInnerInputs(*unprojected, estimates));
+  JoinSearchReason reason{};
+  EXPECT_FALSE(DescribeInnerInputs(*unprojected, estimates, &reason));
+  EXPECT_EQ(reason, JoinSearchReason::kUnsupportedColumn);
 }
 
 TEST(InnerJoinInputsTest, RequiresSafeArithmeticAndLeavesTheResultDomainUnknown) {
@@ -131,11 +134,14 @@ TEST(InnerJoinInputsTest, RequiresSafeArithmeticAndLeavesTheResultDomainUnknown)
   RowEstimates estimates;
   auto unbounded = std::make_shared<testing::FakeTable>(testing::AllTypesSchema(), 100);
   unbounded->WithDistinctCount(0, 2, 100);
-  EXPECT_FALSE(Describe(compute(unbounded), kComputed, estimates));
+  JoinSearchReason reason{};
+  EXPECT_FALSE(Describe(compute(unbounded), kComputed, estimates, &reason));
+  EXPECT_EQ(reason, JoinSearchReason::kUnsafeCompute);
 
   auto bounded = std::make_shared<testing::FakeTable>(testing::AllTypesSchema(), 100);
   bounded->WithStats(0, 2, {.min = 1, .max = 100, .rows = 100});
-  const auto inputs = Describe(compute(bounded), kComputed, estimates);
+  const auto inputs = Describe(compute(bounded), kComputed, estimates, &reason);
+  EXPECT_EQ(reason, JoinSearchReason::kNone);
   if (!inputs) {
     FAIL() << "The known range rules out overflow";
   }
@@ -150,8 +156,12 @@ TEST(InnerJoinInputsTest, DeclinesOpaqueInputsAndFiltersThatCannotBeSkipped) {
                         .other = BoundColumn{.id = kPayload, .type = LogicalType::kSmallInt},
                         .op = CompareOp::kLt};
   RowEstimates estimates;
-  EXPECT_FALSE(Describe(Node(FilterNode{.input = scan, .predicates = {mixed}}), kKey, estimates));
-  EXPECT_FALSE(Describe(Node(LimitNode{.input = scan, .limit = 2}), kKey, estimates));
+  JoinSearchReason reason{};
+  EXPECT_FALSE(
+      Describe(Node(FilterNode{.input = scan, .predicates = {mixed}}), kKey, estimates, &reason));
+  EXPECT_EQ(reason, JoinSearchReason::kUnsafeFilter);
+  EXPECT_FALSE(Describe(Node(LimitNode{.input = scan, .limit = 2}), kKey, estimates, &reason));
+  EXPECT_EQ(reason, JoinSearchReason::kLimitBarrier);
 }
 
 TEST(InnerJoinInputsTest, RejectsMissingOrInvalidPhysicalFieldsEvenUnderACompute) {
@@ -159,7 +169,9 @@ TEST(InnerJoinInputsTest, RejectsMissingOrInvalidPhysicalFieldsEvenUnderACompute
   RowEstimates estimates;
   for (const int field : {-1, 11}) {
     const auto bad = Node(ScanNode{.table = table, .fields = {field}, .ids = {kKey}});
-    EXPECT_FALSE(Describe(bad, kKey, estimates));
+    JoinSearchReason reason{};
+    EXPECT_FALSE(Describe(bad, kKey, estimates, &reason));
+    EXPECT_EQ(reason, JoinSearchReason::kInvalidScan);
   }
   const auto copy = std::make_shared<const Expr>(Expr{.node = ColumnExpr{.id = kKey}});
   const auto compute = [&copy](LogicalNodePtr input) {

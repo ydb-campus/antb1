@@ -5,8 +5,8 @@ Date: 2026-12-13
 ## Status
 
 Proposed. The maintainer requested this design ahead of the code under the
-[ADR 0001](0001-record-architecture-decisions.md) exception. This documentation PR precedes ten planned
-implementation PRs, J1 to J10. The new planner and command-line options described below are proposals.
+[ADR 0001](0001-record-architecture-decisions.md) exception. The original implementation sequence
+covered J1 to J10. J11 adds diagnostics after the [J10 comparison](../dphyp-comparison.md#j10-primary-search).
 Changing the default requires a separate decision based on measurements.
 
 ## Context
@@ -396,12 +396,31 @@ guarded build.
 Extend `JoinOrderSearch` through session options, `query`, `explain`, `bench` and the differential harness.
 All entry points must select the same path. No new flag is available from this ADR alone.
 
-| `--join-order` | J9 comparison | After J10 promotion |
-| --- | --- | --- |
-| `cost` (default) | Current binder DPccp with its greedy fallback | Post-unnesting DPhyp |
-| `dphyp` | DPhyp over the existing plan | Explicit selection of the new default |
-| `dpccp` | Explicit selection of the current default | Legacy binder search and pipeline |
-| `greedy` | Existing greedy path | Existing greedy path |
+| `--join-order` | J9 comparison | J10 and J11 | If promoted |
+| --- | --- | --- | --- |
+| `cost` (default) | Binder DPccp with its greedy fallback | Binder DPccp | Post-unnesting DPhyp |
+| `dphyp` | DPhyp over the existing plan | Post-unnesting DPhyp over a cheap initial order | Explicit selection of the new default |
+| `dpccp` | Explicit selection of the current default | Binder DPccp | Legacy binder search and pipeline |
+| `greedy` | Existing greedy path | Existing greedy path | Existing greedy path |
+
+**J11, eligibility and fallback diagnostics.** The J10 comparison left `cost` on DPccp. Many statements
+required a second bind, and the statement counters could not identify which decision forced it.
+Use [`bench --plan-stats --join-search-details`](../benchmarks.md#diagnosing-join-search) to record
+the first cause of fallback and the time spent on each planning attempt. A bounded key scan or an
+unnesting refusal can trigger replanning before any region exists. Keep the separate execution retry
+out of these counters.
+
+Record each candidate at its child-index path in the input to join search. Distinguish sharing trials
+at the same path, the reason for declining a region, search limits, costs and the fate of a cheaper
+order. A barrier alone does not imply fallback. Only a barrier above an unverified initial order
+requires a new bind. Preserve the actual reason at the decision point, including when a declined
+parent depends on the order of its children.
+
+When traversal stops, an optional read-only walk records the first join root in each blocked or
+unvisited branch. This inventory makes no claim that reordering there would be safe or beneficial.
+Do not run a second search, read additional table statistics or change any planning choice.
+Keep detailed records out of ordinary execution and timing comparisons. Publish only redacted
+measurements under [ADR 0006](0006-test-strategy-and-data-policy.md).
 
 ## Implementation order
 
@@ -420,6 +439,7 @@ changing the default. Keep the existing DPccp implementation available as a cont
 | J8 | J5 | Admit SINGLE and ONE-ROW with structural proofs. Verify duplicate-match errors on surviving probes and their absence on eliminated probes. |
 | J9 | J6–J8 | Integrate the opt-in path and comparison modes. Publish redacted correctness, planning, runtime and memory comparisons. Calibrate provisional settings. |
 | J10 | J9 | Move the primary search, repeat the comparisons with the cheap initial tree and deferred aggregate placement, then switch the default only if justified. |
+| J11 | J10 | Attribute fallbacks by query and region. Account for discarded work and unvisited branches, repeat the comparisons and verify that detailed diagnostics preserve plans, counters, results and errors. |
 
 Update the architecture, SQL and CLI documentation with the PR that changes each behavior. A failed
 promotion comparison leaves the current default in place. The explicit legacy selection remains a way to
