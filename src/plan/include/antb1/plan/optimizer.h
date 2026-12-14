@@ -27,8 +27,13 @@ class GroupFilterContext {
   bool preserve_batches_ = false;
 };
 
+// Does this tree include a multi-input order from the provisional binder?
+bool HasDeferredOrder(const LogicalNodePtr& node);
+
 // Rule-based rewrites of a bound plan, applied in this order (docs/architecture.md). The unnesting
-// pass runs first and is the only one that can fail:
+// pass runs first. On search exhaustion direct callers keep a nonprovisional tree.
+// An unverified provisional order requires the statement for rebinding, otherwise
+// Optimize returns Invalid. Use BindAndOptimize for a complete statement.
 //  0. Unnesting (ADR 0023): every DependentJoin becomes ordinary joins -- a semi or anti join
 //     (Path 1) or a grouped inner join (Path 2) -- or the query is rejected with kUnsupported
 //     (exit code 4) at the subquery's span. A dependent join left in the plan afterwards is a bug
@@ -48,12 +53,12 @@ class GroupFilterContext {
 //  4. Limit below Project and Compute, so that it sits right above a Sort (top-N).
 //  5. Aggregate placement (docs/adr/0032-aggregate-placement.md's G2b): a grouped aggregate is
 //     computed on one input of the join it reads, as partials, where the gate admits it.
+//     DPhyp defers this rule until after join search in step 8.
 //  6. Integer arithmetic as DuckDB computes it: every expression a Compute or a join's residual
 //     computes goes through the three rules of DuckDB's expression rewriter that decide which
 //     integer additions and multiplications run (arithmetic_rewrite.h): the constants of a + or *
 //     chain first and folded, x + 0, x * 1 and x // 1 as x. Its name, type and values stay; only
-//     the rows an overflow fails on change, to DuckDB's. Last of the rules that read expressions,
-//     so that none of them meets a rewritten one.
+//     the rows an overflow fails on change, to DuckDB's.
 //  7. Projection pruning: every Scan reads only the fields that the nodes above it reference
 //     (possibly none), and Computes keep only the expressions used. A Project and a UnionAll keep
 //     every output, so a derived table's or a union's branch computes its columns whether or not
@@ -66,8 +71,9 @@ class GroupFilterContext {
 //     from a residual-free INNER join to its grouped probe, above the aggregation. Rule 7 then
 //     refreshes the changed join's and filters' column demand.
 //     In the opt-in DPhyp mode, search maximal safe regions here, keeping the incoming order
-//     for ties and budget stops. Refresh demand before UNION aggregate placement. The unchanged
-//     pre-search plan remains available for the one execution retry (ADR 0044).
+//     for ties. BindAndOptimize handles budget stops and unproved orders with one DPccp replan.
+//     Recheck rule 5 on normalized expressions and refresh demand before UNION placement.
+//     The unchanged pre-search plan is available for one execution retry (ADR 0044).
 //  9. An inner join from grouped detail to its own one-key average can compute that average in a
 //     whole-partition window. Require structurally equivalent inputs over the same tables,
 //     exact arithmetic with a proven bound, and a total residual. Either side can supply the
@@ -89,7 +95,7 @@ class GroupFilterContext {
 // the number of a UnionAll's inputs, and no node's output columns.
 // A new UNION ALL placement, grouped join build or window can keep extra buffers live. Under a
 // finite memory limit callers may request the plan before the change for a single OOM retry.
-// An empty fallback means no such retry is needed.
+// BindAndOptimize owns statement-level replanning when a provisional order cannot be used.
 arrow::Result<LogicalPlan> Optimize(const LogicalPlan& plan, const BindOptions& options = {},
                                     LogicalPlan* memory_fallback = nullptr);
 

@@ -271,8 +271,9 @@ antb1 bench --queries queries.sql --table hits=/data/hits_0.parquet --clickbench
   The JSON records it.
 - `--memory-limit SIZE` (default: 80% of physical memory) as for `antb1 query`; the JSON records it in bytes.
 - `--join-order cost|dpccp|dphyp|greedy` selects the same search as for `antb1 query`. The default `cost`
-  and explicit `dpccp` both use the binder's cost search. The opt-in `dphyp` starts with that order
-  and searches again after unnesting ([ADR 0044](adr/0044-dphyp-join-order.md)).
+  and explicit `dpccp` both use the binder's cost search. The opt-in `dphyp` starts with a greedy order
+  and searches eligible joins after unnesting. If a search hits a limit or cannot prove a safe order, the
+  planner replans the whole statement once with `dpccp` ([ADR 0044](adr/0044-dphyp-join-order.md)).
 - `--plan-stats` adds [per-try planner and execution measurements](#comparing-join-orders) to the JSON.
 - `--machine TEXT` describes the machine (default: operating system, architecture and CPU count of the host);
   `--git-sha SHA` records another commit than the one built into the binary.
@@ -295,7 +296,7 @@ ClickBench queries.
 Static glibc has no vDSO, so in the static binary every clock read is a system call:
 
 - **A profile** costs up to about 4% of a query's time on the worst cases measured: many batches, many operators.
-- **A `bench` run** without `--plan-stats` reads the clock 7 times per run of a query, about 2.4 µs
+- **A default `bench` run** without `--plan-stats` reads the clock 7 times per run of a query, about 2.4 µs
   ([ADR 0033](adr/0033-standalone-static-binary.md)).
 
 The JSON (timings shortened):
@@ -349,7 +350,7 @@ that cannot be dropped stop the run (exit code 3).
 
 ### Comparing join orders
 
-See the [J9 comparison](dphyp-comparison.md) for measurements and the search limits they informed.
+See the [J9 and J10 comparisons](dphyp-comparison.md) for measurements, limits and the default decision.
 
 Use the same static binary, data, cache conditions, thread count, batch size and memory limit for both modes.
 Warm up both, then interleave at least five measured runs per mode, alternating which goes first. For example,
@@ -371,13 +372,24 @@ The extra fields contain no SQL text, plans or results.
 | `search_ns` | Time inside `bind_ns` spent on the post-unnesting DPhyp pass |
 | `peak_memory` | Peak tracked session bytes during the query, including the result |
 | `retried` | True if execution used the fallback logical plan after a memory or guarded-build failure |
+| `legacy_fallback` | True if planning switched from DPhyp to a fresh DPccp plan for the statement |
+| `unproved_order` | True if the search could not verify a provisional multi-input order, for example below LIMIT |
 | `pairs`, `work`, `entries` | Connected pairs, work including search growth and attempted combinations, and retained memo entries across DPhyp trials |
 | `completed`, `changed` | Completed region searches and replacements retained after sharing checks |
 | `declined` | Regions skipped before enumeration, including unsupported shapes, protected inputs and lone INNER joins |
 | `no_plan` | Searches with no complete legal plan |
 | `vertex_limit`, `work_limit`, `memo_limit` | Counts of regions that reached each search limit |
 
-Compare per-query medians. Check `changed` and `retried` before attributing a speedup to a new order.
+Readers should ignore unknown fields. J10 adds `legacy_fallback` and `unproved_order` to the opt-in
+object in every mode. A sharing retry may search the same region twice. Its work counts toward both
+trials but only the retained tree contributes to `changed`.
+
+Compare per-query medians. Check `changed`, `legacy_fallback` and `retried` before attributing a speedup
+to a new order. On a planning fallback, `changed` is zero and the other DPhyp counters still describe
+the attempted search. A tie with a greedy initial order can have `changed = 0` even when the final
+plan differs from DPccp. Compare physical plans between modes as well.
+The execution retry is independent of the planning fallback. A retry that constructs a DPccp plan
+on demand after a memory failure includes its replanning time in `execute_ns`.
 The DPhyp counters are zero for the other modes. Collect operator rows with a separate
 `explain --analyze --format json` run so profiling overhead stays out of these measurements.
 Compare a join's `metrics.estimated_rows`, when available, with its `rows`. The estimate covers the

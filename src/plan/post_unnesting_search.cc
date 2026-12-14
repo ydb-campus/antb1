@@ -21,6 +21,18 @@
 #include "logical_plan_internal.h"
 
 namespace antb1::plan {
+
+// A two-way join (including one introduced by unnesting) and an ordinary
+// ineligible input can keep their order. A provisional multi-way seed is
+// different: if we cannot prove it safe, even keeping it could move a
+// checked expression across a filter, or change which rows reach a LIMIT.
+bool HasDeferredOrder(const LogicalNodePtr& node) {
+  const auto* join = std::get_if<JoinNode>(node.get());
+  return (join != nullptr && join->deferred_order) ||
+         std::ranges::any_of(InputsOf(*node),
+                             [](const auto& child) { return child && HasDeferredOrder(child); });
+}
+
 namespace {
 
 bool OrderIndependent(const AggregateCall& call) {
@@ -156,7 +168,11 @@ struct RegionSearch {
   }
 
   LogicalNodePtr Visit(const LogicalNodePtr& node, bool start = true) {
+    if (stats.NeedsLegacyPlan()) {
+      return node;
+    }
     if (preserve.contains(node.get())) {
+      stats.unproved_order = HasDeferredOrder(node);
       return node;
     }
     const bool project = DirectProject(node) != nullptr;
@@ -173,6 +189,14 @@ struct RegionSearch {
       }
     }
     if (!CanReorderBelow(node)) {
+      stats.unproved_order = HasDeferredOrder(node);
+      return node;
+    }
+    if (std::holds_alternative<JoinNode>(*node) && HasDeferredOrder(node)) {
+      // A declined join can already depend on a provisional descendant:
+      // its row estimate can reverse the parent build and expose a failing
+      // sibling. Proving just the child would not validate that choice.
+      stats.unproved_order = true;
       return node;
     }
     auto inputs = InputsOf(*node);

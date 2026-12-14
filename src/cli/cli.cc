@@ -185,9 +185,9 @@ void AddBuildSideRatioOption(CLI::App* cmd, Inputs& in) {
 // The same modes are available in the differential runner (ADR 0044).
 void AddJoinOrderOption(CLI::App* cmd, Inputs& in) {
   cmd->add_option("--join-order", in.join_order,
-                  "Join search mode. cost and dpccp use dynamic programming during binding, "
-                  "dphyp also searches eligible joins after unnesting, and greedy chooses "
-                  "one join at a time")
+                  "cost and dpccp use dynamic programming during binding. greedy chooses one "
+                  "join at a time. dphyp starts with greedy, searches after unnesting and "
+                  "replans once with dpccp if a limit is reached or no safe order is proved")
       ->default_val("cost")
       ->check(CLI::IsMember(plan::kJoinOrderNames));
 }

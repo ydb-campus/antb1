@@ -15,10 +15,12 @@
 #include <gtest/gtest.h>
 
 #include "antb1/common/int128.h"
+#include "antb1/plan/binder.h"
 #include "antb1/plan/explain.h"
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/plan_options.h"
 #include "antb1/plan/sql_status.h"
+#include "antb1/sql/parser.h"
 
 #include "../join_statistics.h"
 #include "plan_test_util.h"
@@ -967,6 +969,41 @@ TEST(UnnestingTest, KeylessScalarDomainExplainsGuardedRefusals) {
   EXPECT_TRUE(RefusalOf(kOrderSensitive, unchanged)
                   .contains("order-sensitive aggregate in the binding source"));
   EXPECT_TRUE(RefusalOf(kPlainScalar, unchanged).contains("outside a scalar aggregate"));
+}
+
+TEST(UnnestingTest, DPhypPreservesTheFirstUnsupportedScalarSpanAcrossJoinOrders) {
+  // Both derived tables bind. Each scalar fails the mixed-width comparison
+  // check during unnesting. Greedy starts with t (100 rows), while DPccp
+  // visits the first derived table (dec, 10 rows) before t.
+  const auto stmt = sql::Parse(
+      "SELECT a.x, b.y FROM "
+      "(SELECT p.s16 AS k, (SELECT COUNT(*) FROM u WHERE u.i16 = p.s16 AND u.i16 < p.i) "
+      "AS x FROM dec p) a JOIN (SELECT q.i16 AS k, (SELECT COUNT(*) FROM u "
+      "WHERE u.i16 = q.i16 AND u.i16 < q.i32) AS y FROM t q) b "
+      "ON a.k = b.k JOIN ok c ON a.k = c.i16");
+  ASSERT_TRUE(stmt.has_value()) << stmt.error().message;
+  const auto catalog = MakeCatalog();
+  const auto seed = Bind(*stmt, catalog, {.join_order = JoinOrderSearch::kDPhyp});
+  ASSERT_TRUE(seed.ok()) << seed.status();
+  const auto first = Unnest(seed->root, kBuildSideRatio);
+  const auto legacy = BindAndOptimize(*stmt, catalog, {.join_order = JoinOrderSearch::kDPccp});
+  const auto initial = GetSqlError(first.status());
+  const auto expected = GetSqlError(legacy.status());
+  ASSERT_NE(initial, nullptr) << first.status() << Explain(*seed);
+  ASSERT_NE(expected, nullptr) << legacy.status();
+  ASSERT_EQ(initial->kind(), SqlErrorDetail::Kind::kUnsupported);
+  ASSERT_EQ(expected->kind(), SqlErrorDetail::Kind::kUnsupported);
+  ASSERT_LT(expected->span().offset, initial->span().offset);
+
+  JoinSearchStats stats;
+  const auto result = BindAndOptimize(
+      *stmt, catalog, {.join_order = JoinOrderSearch::kDPhyp, .join_search_stats = &stats});
+  const auto actual = GetSqlError(result.status());
+  ASSERT_NE(actual, nullptr) << result.status();
+  EXPECT_TRUE(stats.legacy_fallback);
+  EXPECT_EQ(actual->kind(), expected->kind());
+  EXPECT_EQ(actual->span(), expected->span());
+  EXPECT_EQ(result.status().message(), legacy.status().message());
 }
 
 TEST(UnnestingTest, KeylessScalarDomainAcceptsSafeComputedInequalities) {

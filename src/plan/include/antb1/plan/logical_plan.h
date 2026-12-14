@@ -564,6 +564,9 @@ struct JoinNode {
   // other kind.
   ColumnId mark = kNoColumnId;
   BuildSide build = BuildSide::kRight;
+  // The cheap initial order of a multi-way block must be proved safe by
+  // post-unnesting search.
+  bool deferred_order = false;
   // The rows this join outputs, as the join order estimated them (join_order.h's rule 3, which
   // divides by the largest domain of the keys), or std::nullopt where nothing estimated it. The
   // binder computes it to choose the order and the build side and would otherwise discard it;

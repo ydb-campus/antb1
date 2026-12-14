@@ -9,10 +9,13 @@
 
 #include <gtest/gtest.h>
 
+#include "antb1/plan/binder.h"
 #include "antb1/plan/catalog.h"
 #include "antb1/plan/explain.h"
 #include "antb1/plan/logical_plan.h"
+#include "antb1/plan/optimizer.h"
 #include "antb1/plan/shared_sub_plans.h"
+#include "antb1/sql/parser.h"
 
 #include "../union_aggregate.h"
 #include "plan_test_util.h"
@@ -659,6 +662,87 @@ TEST(AggregatePlacementTest, PerformsThePlacementTheGateAdmits) {
   EXPECT_NE(text.find("GroupAggregate keys=[wide.dk] SUM("), std::string::npos) << text;
 }
 
+TEST(AggregatePlacementTest, DeferredPartialChecksTheNormalizedArgumentAndAccumulator) {
+  const auto catalog = GateCatalog();
+  struct Case {
+    std::string_view call;
+    bool moves;
+  };
+  for (const auto& test : {
+           // Normalization removes the opposing constants. No range proof is needed for v.
+           Case{.call = "MIN(facts.v + 1 + -1)", .moves = true},
+           // The same normalization leaves an overflowing constant on every evaluated row.
+           Case{.call = "MIN(facts.v + 2147483647 + 1)", .moves = false},
+           // The cast is total but the partial can overflow in a group with no match.
+           Case{.call = "SUM(CAST(facts.v AS HUGEINT))", .moves = false},
+       }) {
+    SCOPED_TRACE(test.call);
+    const auto plan =
+        BindSql(std::format("SELECT wide.dk, {} FROM facts JOIN wide ON facts.few = wide.dk "
+                            "GROUP BY wide.dk",
+                            test.call),
+                catalog);
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    const auto placements = AggregatePlacements(*plan);
+    ASSERT_EQ(placements.size(), 1U);
+    ASSERT_EQ(placements.front().verdict, AggregatePlacement::Verdict::kWorth);
+    const auto result = Optimize(*plan, {.join_order = JoinOrderSearch::kDPhyp});
+    ASSERT_TRUE(result.ok()) << result.status();
+    const auto* join = testing::FirstJoin(*result);
+    ASSERT_NE(join, nullptr);
+    EXPECT_EQ(std::holds_alternative<GroupAggregateNode>(*join->left) ||
+                  std::holds_alternative<GroupAggregateNode>(*join->right),
+              test.moves)
+        << Explain(*result);
+    EXPECT_EQ(PositionMismatch(*result), std::nullopt);
+    EXPECT_EQ(OutputIds(*result->root), OutputIds(*plan->root));
+  }
+}
+
+TEST(AggregatePlacementTest, DeferredPartialCrossesOnlyAnIdPreservingProjection) {
+  const auto plan = BindSql(
+      "SELECT wide.dk, SUM(facts.v) FROM facts JOIN wide "
+      "ON facts.few = wide.dk GROUP BY wide.dk",
+      GateCatalog());
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  const auto placements = AggregatePlacements(*plan);
+  ASSERT_EQ(placements.size(), 1U);
+  ASSERT_EQ(placements.front().verdict, AggregatePlacement::Verdict::kWorth);
+  for (const bool alias : {false, true}) {
+    SCOPED_TRACE(alias);
+    auto group = std::get<GroupAggregateNode>(*placements.front().aggregate);
+    const auto& key = group.keys.front();
+    const auto& argument = group.aggregates.front().arg;
+    if (!argument.has_value()) {
+      FAIL() << "the bound SUM must have an argument";
+    }
+    const auto& value = *argument;
+    // Restore only the columns the group reads, as a search winner can do.
+    ProjectNode order{.input = group.input, .columns = {key, value}, .ids = {key.id, value.id}};
+    if (alias) {
+      constexpr ColumnId kAlias{999};
+      order.ids.front() = kAlias;
+      group.keys.front().id = kAlias;
+    }
+    group.input = std::make_shared<const LogicalNode>(std::move(order));
+    auto output = std::get<ProjectNode>(*plan->root);
+    ASSERT_EQ(output.input, placements.front().aggregate);
+    output.input = std::make_shared<const LogicalNode>(std::move(group));
+    const auto input = ResolvePositions(
+        {.root = std::make_shared<const LogicalNode>(std::move(output)), .output = plan->output});
+    const auto result = Optimize(input, {.join_order = JoinOrderSearch::kDPhyp});
+    ASSERT_TRUE(result.ok()) << result.status();
+    const auto* join = testing::FirstJoin(*result);
+    ASSERT_NE(join, nullptr);
+    EXPECT_EQ(std::holds_alternative<GroupAggregateNode>(*join->left) ||
+                  std::holds_alternative<GroupAggregateNode>(*join->right),
+              !alias)
+        << Explain(*result);
+    EXPECT_EQ(PositionMismatch(*result), std::nullopt);
+    EXPECT_EQ(OutputIds(*result->root), OutputIds(*input.root));
+  }
+}
+
 // A count exchanges through the kind that merges partial counts: COUNT below, SUM_COUNTS above.
 // Its result stays BIGINT, which is what the query asked for and what a SUM of integers would not
 // have given.
@@ -698,6 +782,32 @@ TEST(AggregatePlacementTest, AFilteredLeftJoinBuildCanBePreAggregated) {
   ASSERT_NE(partial, nullptr) << Explain(optimized);
   EXPECT_TRUE(std::holds_alternative<FilterNode>(*partial->input));
   EXPECT_FALSE(join->right_input_estimate.has_value());
+
+  // Pruning drops unused fields from facts before the deferred pass.
+  // Losing its filtered count would make 1,000 rows compete with 100
+  // above the join, rejecting the same partial as below a filter.
+  const auto deferred = Optimize(*bound, {.join_order = JoinOrderSearch::kDPhyp});
+  ASSERT_TRUE(deferred.ok()) << deferred.status();
+  EXPECT_EQ(Explain(*deferred), Explain(optimized));
+  EXPECT_EQ(PositionMismatch(*deferred), std::nullopt);
+}
+
+TEST(AggregatePlacementTest, LegacyPruningKeepsTheOriginalPlacementNote) {
+  // AVG is costed but not exchanged. The filtered estimate is needed only
+  // before the deferred pass. Legacy EXPLAIN keeps its original verdict.
+  const auto plan = BindSql(
+      "SELECT wide.dk, AVG(facts.v) FROM wide LEFT JOIN facts "
+      "ON wide.dk = facts.few AND facts.v = 42 GROUP BY wide.dk",
+      GateCatalog());
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  for (const auto mode :
+       {JoinOrderSearch::kCost, JoinOrderSearch::kDPccp, JoinOrderSearch::kGreedy}) {
+    const auto optimized = Optimize(*plan, {.join_order = mode});
+    ASSERT_TRUE(optimized.ok()) << optimized.status();
+    const auto notes = AggregatePlacements(*optimized);
+    ASSERT_EQ(notes.size(), 1U);
+    EXPECT_EQ(notes.front().verdict, AggregatePlacement::Verdict::kBelowAFilter);
+  }
 }
 
 // Everything the exchange declines to build, each leaving one aggregate where the query wrote one.
@@ -746,6 +856,41 @@ TEST(AggregatePlacementTest, ReportsTheDeeperPlacementOfAChain) {
   const std::string text = GatePlan(kChain);
   EXPECT_NE(text.find("GroupAggregate keys=[deep.mk] SUM(deep.v)"), std::string::npos) << text;
   EXPECT_NE(text.find("1 from the grouping set, unknown"), std::string::npos) << text;
+}
+
+TEST(AggregatePlacementTest, SearchesTheChainBeforePlacingThePartialAndKeepsTheOriginalRetry) {
+  const auto stmt = sql::Parse(kChain);
+  ASSERT_TRUE(stmt.has_value()) << stmt.error().message;
+  JoinSearchStats stats;
+  LogicalPlan retry;
+  const auto result = BindAndOptimize(*stmt, GateCatalog(),
+                                      {.join_order = JoinOrderSearch::kDPhyp,
+                                       .memory_limit = 1'000'000,
+                                       .join_search_stats = &stats},
+                                      &retry);
+  ASSERT_TRUE(result.ok()) << result.status();
+  ASSERT_FALSE(stats.legacy_fallback);
+  ASSERT_EQ(stats.completed, 1U);
+  ASSERT_EQ(stats.changed, 1U);
+  ASSERT_NE(retry.root, nullptr);
+
+  // Greedy starts with top and mid. Search joins deep with mid first,
+  // then the partial groups deep by its join key below both joins.
+  const auto groups = [](const auto& self, const LogicalNodePtr& node) -> int {
+    int count = std::holds_alternative<GroupAggregateNode>(*node) ? 1 : 0;
+    for (const auto& input : InputsOf(*node)) {
+      count += self(self, input);
+    }
+    return count;
+  };
+  EXPECT_EQ(groups(groups, result->root), 2) << Explain(*result);
+  EXPECT_NE(Explain(*result).find("GroupAggregate keys=[deep.mk] SUM(deep.v)"), std::string::npos);
+  EXPECT_EQ(groups(groups, retry.root), 1) << Explain(retry);
+  EXPECT_EQ(PositionMismatch(*result), std::nullopt);
+  EXPECT_EQ(PositionMismatch(retry), std::nullopt);
+  EXPECT_EQ(OutputIds(*result->root), OutputIds(*retry.root));
+  EXPECT_EQ(ExplainOutput(*result), ExplainOutput(retry));
+  EXPECT_GT(MaxColumnId(*result->root), MaxColumnId(*retry.root));
 }
 
 // The narrowing is what carries that placement, and it is the one condition of the gate not founded

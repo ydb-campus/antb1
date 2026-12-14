@@ -30,8 +30,8 @@ enum class JoinOrderSearch : std::uint8_t {
   // ADR 0022's rule throughout: the largest relation probes, then the neighbour whose own join is
   // smallest. One join at a time, with no account of what the order costs as a whole.
   kGreedy,
-  // ADR 0044, J9. Both start with the current cost order. Only DPhyp
-  // searches the decorrelated plan again after logical rewrites.
+  // ADR 0044. DPccp retains the binder search. DPhyp starts with a cheap
+  // initial order and searches after decorrelation and predicate pushdown.
   kDPccp,
   kDPhyp,
 };
@@ -66,6 +66,13 @@ struct JoinSearchStats {
   std::size_t vertex_limit = 0;
   std::size_t work_limit = 0;
   std::size_t memo_limit = 0;
+  bool unproved_order = false;
+  bool legacy_fallback = false;
+
+  [[nodiscard]] bool NeedsLegacyPlan() const {
+    return unproved_order || no_plan != 0 || vertex_limit != 0 || work_limit != 0 ||
+           memo_limit != 0;
+  }
 };
 
 struct BindOptions {

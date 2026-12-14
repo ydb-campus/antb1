@@ -199,8 +199,7 @@ TEST_F(CliTest, DPhypPreservesTheNestedUnnestingRefusalAndItsSpan) {
   EXPECT_EQ(searched.err, control.err);
 }
 
-TEST_F(CliTest, DefaultBuildSideRatioMatchesOneAndAllowsThePreviousThreshold) {
-  const auto join_path = (dir_ / "join-ratio.parquet").string();
+void WriteDistinctKeys(const std::string& join_path) {
   arrow::Int64Builder keys;
   ASSERT_TRUE(keys.AppendValues({0, 1, 2}).ok());
   const auto table = arrow::Table::Make(arrow::schema({arrow::field("k", arrow::int64())}),
@@ -208,6 +207,11 @@ TEST_F(CliTest, DefaultBuildSideRatioMatchesOneAndAllowsThePreviousThreshold) {
   const auto output = arrow::io::FileOutputStream::Open(join_path).ValueOrDie();
   ASSERT_TRUE(parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), output, 3).ok());
   ASSERT_TRUE(output->Close().ok());
+}
+
+TEST_F(CliTest, DefaultBuildSideRatioMatchesOneAndAllowsThePreviousThreshold) {
+  const auto join_path = (dir_ / "join-ratio.parquet").string();
+  ASSERT_NO_FATAL_FAILURE(WriteDistinctKeys(join_path));
   const std::string sql =
       "SELECT COUNT(*) FROM t a, t b, t c "
       "WHERE a.k = b.k AND b.k = c.k AND a.k = 1";
@@ -503,6 +507,8 @@ TEST_F(CliTest, BenchReportsRedactedPerTryPlanStatsOnlyWhenRequested) {
     EXPECT_TRUE(stats.contains(R"("execute_ns": )"));
     EXPECT_TRUE(stats.contains(R"("peak_memory": )"));
     EXPECT_TRUE(stats.contains(R"("retried": false)"));
+    EXPECT_TRUE(stats.contains(R"("legacy_fallback": false)"));
+    EXPECT_TRUE(stats.contains(R"("unproved_order": false)"));
     // Both tries start with fresh counters. DPccp does no post-unnesting search.
     const std::string completed = mode == "dphyp" ? R"("completed": 1,)" : R"("completed": 0,)";
     const auto first = stats.find(completed);
@@ -511,6 +517,28 @@ TEST_F(CliTest, BenchReportsRedactedPerTryPlanStatsOnlyWhenRequested) {
     EXPECT_EQ(stats.contains(R"("pairs": 0, "work": 0, "entries": 0,)"), mode == "dpccp");
     EXPECT_TRUE(stats.contains(R"("vertex_limit": 0, "work_limit": 0, "memo_limit": 0})"));
   }
+}
+
+TEST_F(CliTest, BenchReportsDPhypPlanningFallbackSeparatelyFromExecutionRetry) {
+  // Thirteen aliases exceed the search limit. Unique keys keep every join at three rows.
+  const auto path = (dir_ / "keys.parquet").string();
+  ASSERT_NO_FATAL_FAILURE(WriteDistinctKeys(path));
+  std::string sql = "SELECT a0.k FROM t a0";
+  for (int i = 1; i < 13; ++i) {
+    sql += std::format(" JOIN t a{0} ON a{1}.k = a{0}.k", i, i - 1);
+  }
+  const auto queries = WriteFile(
+      "wide.sql",
+      sql + "\n" + "SELECT a.k FROM t a JOIN t b ON a.k = b.k JOIN t c ON b.k = c.k LIMIT 1\n");
+  const auto run = Invoke({"bench", "--queries", queries, "--table", "t=" + path, "--tries", "1",
+                           "--threads", "1", "--join-order", "dphyp", "--plan-stats", "--out", "-"},
+                          "", FakeHooks(std::make_shared<int>(0)));
+  ASSERT_EQ(run.code, kExitOk) << run.err;
+  EXPECT_TRUE(run.out.contains(R"("legacy_fallback": true)")) << run.out;
+  EXPECT_TRUE(run.out.contains(R"("vertex_limit": 1,)")) << run.out;
+  EXPECT_TRUE(run.out.contains(R"("unproved_order": true)")) << run.out;
+  EXPECT_TRUE(run.out.contains(R"("changed": 0,)")) << run.out;
+  EXPECT_TRUE(run.out.contains(R"("retried": false)")) << run.out;
 }
 
 TEST_F(CliTest, BatchSizeOption) {
