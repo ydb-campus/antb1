@@ -412,6 +412,11 @@ LogicalNodePtr SearchJoinRegions(const LogicalNodePtr& root, RowEstimates& estim
                                  const std::set<const LogicalNode*>& preserve, DPhypLimits limits) {
   JoinSearchStats local;
   auto& stats = options.join_search_stats != nullptr ? *options.join_search_stats : local;
+  // A previous sharing trial already requested a rebind and counted its
+  // unvisited siblings. A retry from the root must not count them again.
+  if (stats.NeedsLegacyPlan()) {
+    return root;
+  }
   std::optional<SearchTrace> trace;
   if (auto* details = options.join_search_details) {
     ++details->trials;

@@ -421,9 +421,9 @@ fallback fields are `none`.
 | `fallback_stage`, `fallback_reason` | Where and why statement planning switched to DPccp, or `none` for both if it did not |
 | `provisional_ns` | Time in the first DPhyp planning attempt, including binding and any optimization and search |
 | `replan_ns` | Time spent planning again with DPccp after a planning fallback |
-| `trials` | Number of join search passes, including repeated passes to protect shared aggregates |
+| `trials` | Number of join search passes, including retries to protect shared aggregates. Counting stops when a pass requests fallback. |
 | `regions` | Region decisions and a structural inventory of candidates the search did not visit |
-| `barriers` | Operators where the planner stopped descending, even when it could not extract a region |
+| `barriers` | Joins where the planner stopped descending and other operators where it stopped above at least one join |
 
 Start with `fallback_reason`. A planning decision such as `overlap_scan_deferred` can precede
 region discovery. For a fallback during traversal, find the record with `caused_fallback: true`.
