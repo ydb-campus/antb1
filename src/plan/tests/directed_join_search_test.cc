@@ -394,10 +394,13 @@ TEST(DirectedJoinSearchTest, KeepsCrossProductsAndGuardedOrInvalidInputsOutOfSea
   wrong_type.keys[0].left.type = LogicalType::kInteger;
   wrong_type.keys[0].right.type = LogicalType::kInteger;
   const auto cross = Join({.left = a, .right = b, .residual = {IsNull(Ref(kA)), IsNull(Ref(kB))}});
-  for (const auto& pair : {Join(guarded), Join(wrong_type), cross}) {
+  for (const auto& [pair, reason] : {std::pair{Join(guarded), JoinSearchReason::kGuardedJoin},
+                                     std::pair{Join(wrong_type), JoinSearchReason::kUnsupportedKey},
+                                     std::pair{cross, JoinSearchReason::kCrossProduct}}) {
     const auto input = semi(pair);
     const auto result = SearchDirectedJoins(input, estimates);
     EXPECT_FALSE(result.search);
+    EXPECT_EQ(result.reason, reason);
     EXPECT_EQ(result.root, input);
   }
 }
@@ -846,6 +849,7 @@ TEST(DirectedJoinSearchTest, SingleRequiresEveryGroupingKeyThroughAliases) {
   const auto incomplete = input(kRepeat);
   const auto rejected = SearchDirectedJoins(incomplete, estimates);
   EXPECT_FALSE(rejected.search);
+  EXPECT_EQ(rejected.reason, JoinSearchReason::kUnprovedScalarCardinality);
   EXPECT_EQ(rejected.root, incomplete);
   const auto complete = input(kSecond);
   const auto result = SearchDirectedJoins(complete, estimates);
@@ -886,6 +890,8 @@ TEST(DirectedJoinSearchTest, OneRowUsesOneOfSeveralAnchorsExactlyOnce) {
     // Both INNER orientations for each early placement and just one late
     // placement over AB, even though both discovery edges cross AB and C.
     EXPECT_EQ(result.complete_orders, 5U);
+    EXPECT_EQ(result.hyperedges, 3U);
+    EXPECT_EQ(result.reason, JoinSearchReason::kNone);
     EXPECT_EQ(result.input_cost, 500 + 1 + (2 * 400));
     EXPECT_EQ(result.best_cost, 500 + 1 + (2 * 100));
     const auto& root = Top(result.root);
@@ -941,12 +947,17 @@ TEST(DirectedJoinSearchTest, ScalarBuildNeedsBothCardinalityAndTotalEvaluation) 
                    .id = kC});
   const auto unsafe = std::make_shared<const LogicalNode>(
       AggregateNode{.input = checked, .aggregates = {{.kind = AggKind::kCountStar, .id = kZone}}});
-  for (const auto& build : {d, checked, pair, grouped, folded, unsafe}) {
+  using enum JoinSearchReason;
+  for (const auto& [build, reason] :
+       {std::pair{d, kUnprovedScalarCardinality}, std::pair{checked, kUnsafeScalarAggregate},
+        std::pair{pair, kUnprovedScalarCardinality}, std::pair{grouped, kUnprovedScalarCardinality},
+        std::pair{folded, kUnprovedScalarCardinality}, std::pair{unsafe, kAggregateInput}}) {
     const auto input =
         ResolveSubtreePositions(Join({.kind = JoinKind::kOneRow, .left = probe, .right = build}));
     RowEstimates estimates;
     const auto result = SearchDirectedJoins(input, estimates);
     EXPECT_FALSE(result.search);
+    EXPECT_EQ(result.reason, reason);
     EXPECT_EQ(result.root, input);
   }
 }
@@ -968,6 +979,8 @@ TEST(DirectedJoinSearchTest, SingleRejectsRepeatedGroupingSetsAndComputedKeys) {
     RowEstimates estimates;
     const auto result = SearchDirectedJoins(input, estimates);
     EXPECT_FALSE(result.search);
+    EXPECT_EQ(result.reason, build == sets ? JoinSearchReason::kUnprovedScalarCardinality
+                                           : JoinSearchReason::kComputedScalar);
     EXPECT_EQ(result.root, input);
   }
 }
@@ -988,6 +1001,7 @@ TEST(DirectedJoinSearchTest, UnsafeOnCannotMoveAcrossAnEmptyBuild) {
   RowEstimates estimates;
   const auto result = SearchDirectedJoins(input, estimates);
   EXPECT_FALSE(result.search);
+  EXPECT_EQ(result.reason, JoinSearchReason::kUnsafeResidual);
   EXPECT_EQ(result.root, input);
   ExpectResolved(input, result.root);
 }

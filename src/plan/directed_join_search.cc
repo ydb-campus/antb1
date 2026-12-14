@@ -146,7 +146,7 @@ struct Problem {
   std::vector<JoinHyperedge> graph;
   JoinMask outputs = 0;
 
-  bool Prepare() {
+  JoinSearchReason Prepare() {
     JoinMask padded = 0;
     for (const auto id : region.output) {
       outputs |= region.SourceOf(id).Visibility();
@@ -157,7 +157,7 @@ struct Problem {
       for (const auto& key : join.keys) {
         auto edge = inputs.Key(region, key);
         if (!edge) {
-          return false;
+          return JoinSearchReason::kUnsupportedKey;
         }
         const auto sources = JoinVertex(edge->a) | JoinVertex(edge->b);
         operation.reads |= sources;
@@ -181,8 +181,11 @@ struct Problem {
       bool connected = !join.keys.empty();
       for (std::size_t i = 0; i < join.residual.size(); ++i) {
         const auto& expr = join.residual[i];
-        if (!IsDeterministic(expr) || !CanEvaluateOnUnmatchedRow(*expr, op.original)) {
-          return false;
+        if (!IsDeterministic(expr)) {
+          return JoinSearchReason::kVolatileExpression;
+        }
+        if (!CanEvaluateOnUnmatchedRow(*expr, op.original)) {
+          return JoinSearchReason::kUnsafeResidual;
         }
         const auto& residual = op.residuals[i];
         operation.reads |= residual.reads;
@@ -191,7 +194,7 @@ struct Problem {
       }
       // Separate single-side terms cannot connect a Cartesian product.
       if (join.kind == JoinKind::kInner && !connected) {
-        return false;
+        return JoinSearchReason::kCrossProduct;
       }
       if (Traits(join.kind).pads_left) {
         padded |= op.left;
@@ -208,7 +211,7 @@ struct Problem {
       }
       operations.push_back(std::move(operation));
     }
-    return true;
+    return JoinSearchReason::kNone;
   }
 
   int64_t InputCost() const {
@@ -439,11 +442,14 @@ struct Winner {
 
 DirectedJoinResult SearchDirectedJoins(const LogicalNodePtr& root, RowEstimates& estimates,
                                        int64_t build_side_ratio, DPhypLimits limits) {
-  const auto region = ExtractJoinRegion(root, JoinRegionMode::kDirected);
-  if (!region || std::ranges::all_of(region->joins, [](const RegionJoin& op) {
-        return op.node().kind == JoinKind::kInner;
-      })) {
-    return {.root = root};
+  JoinSearchReason reason{};
+  const auto region = ExtractJoinRegion(root, JoinRegionMode::kDirected, nullptr, &reason);
+  if (!region) {
+    return {.root = root, .reason = reason};
+  }
+  if (std::ranges::all_of(
+          region->joins, [](const RegionJoin& op) { return op.node().kind == JoinKind::kInner; })) {
+    return {.root = root, .reason = JoinSearchReason::kUnsupportedJoinShape};
   }
   return SearchDirectedRegion(root, *region, estimates, build_side_ratio, limits);
 }
@@ -452,14 +458,16 @@ DirectedJoinResult SearchDirectedRegion(const LogicalNodePtr& root, const JoinRe
                                         RowEstimates& estimates, int64_t build_side_ratio,
                                         DPhypLimits limits) {
   DirectedJoinResult result{.root = root};
-  const auto inputs = DescribeInnerInputs(region, estimates);
+  const auto inputs = DescribeInnerInputs(region, estimates, &result.reason);
   if (!inputs) {
     return result;
   }
   Problem problem{.region = region, .inputs = *inputs, .eligibility = DetectJoinConflicts(region)};
-  if (!problem.Prepare()) {
+  result.reason = problem.Prepare();
+  if (result.reason != JoinSearchReason::kNone) {
     return result;
   }
+  result.hyperedges = problem.graph.size();
   result.input_cost = problem.InputCost();
   Search search{.problem = problem, .ratio = build_side_ratio, .limits = limits, .result = result};
   search.memo.resize(std::size_t{1} << region.inputs.size());

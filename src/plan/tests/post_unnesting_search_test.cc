@@ -7,6 +7,7 @@
 #include <optional>
 #include <string>
 #include <variant>
+#include <vector>
 
 #include <arrow/api.h>
 #include <gtest/gtest.h>
@@ -14,6 +15,7 @@
 #include "antb1/plan/binder.h"
 #include "antb1/plan/catalog.h"
 #include "antb1/plan/explain.h"
+#include "antb1/plan/join_search_details.h"
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/optimizer.h"
 #include "antb1/plan/plan_options.h"
@@ -175,6 +177,135 @@ constexpr auto kFanout =
     " FROM people a JOIN trips b ON a.k = b.k "
     "WHERE EXISTS (SELECT 1 FROM visits d WHERE d.k = a.v)";
 
+TEST(PostUnnestingSearchTest, DetailsSeparateDiscardedWinnersFromUnvisitedBranches) {
+  const auto branch = std::string{"SELECT a.k"} + kFanout;
+  const auto stmt = sql::Parse(branch +
+                               " UNION ALL SELECT a.k FROM people a JOIN trips b ON a.k = b.k "
+                               "JOIN picked c ON (a.v = c.k OR a.k = c.v) UNION ALL " +
+                               branch);
+  ASSERT_TRUE(stmt.has_value());
+  const auto catalog = FanoutCatalog();
+  JoinSearchStats stats;
+  BindOptions options{.join_order = JoinOrderSearch::kDPhyp, .join_search_stats = &stats};
+  const auto ordinary = BindAndOptimize(*stmt, catalog, options);
+  ASSERT_TRUE(ordinary.ok()) << ordinary.status();
+  const auto counts = stats;
+  JoinSearchDetails details;
+  options.join_search_details = &details;
+  const auto result = BindAndOptimize(*stmt, catalog, options);
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_EQ(Explain(*result), Explain(*ordinary));
+  EXPECT_EQ(counts.work, stats.work);
+  EXPECT_EQ(counts.pairs, stats.pairs);
+  EXPECT_EQ(counts.entries, stats.entries);
+  EXPECT_EQ(counts.legacy_fallback, stats.legacy_fallback);
+  ASSERT_TRUE(stats.legacy_fallback);
+  EXPECT_EQ(stats.completed, 1U);
+  EXPECT_EQ(stats.changed, 0U);
+  EXPECT_EQ(details.fallback_reason, JoinSearchReason::kNoPlan);
+  EXPECT_EQ(details.fallback_stage, "search");
+  EXPECT_EQ(details.trials, 1U);
+  ASSERT_EQ(details.regions.size(), 3U);
+  const auto& first = details.regions[0];
+  const auto& failed = details.regions[1];
+  const auto& skipped = details.regions[2];
+  EXPECT_EQ(first.path, (std::vector<std::size_t>{0}));
+  EXPECT_EQ(first.reason, JoinSearchReason::kCheaperPlanFound);
+  EXPECT_EQ(first.outcome, "reordered");
+  ASSERT_TRUE(first.initial_cost.has_value());
+  ASSERT_TRUE(first.best_cost.has_value());
+  EXPECT_GT(first.initial_cost, first.best_cost);
+  EXPECT_FALSE(first.retained);
+  EXPECT_FALSE(first.caused_fallback);
+  EXPECT_EQ(failed.path, (std::vector<std::size_t>{1}));
+  EXPECT_TRUE(failed.caused_fallback);
+  EXPECT_EQ(failed.reason, details.fallback_reason);
+  EXPECT_EQ(failed.outcome, "no_plan");
+  EXPECT_FALSE(failed.best_cost.has_value());
+  EXPECT_EQ(skipped.path, (std::vector<std::size_t>{2}));
+  EXPECT_EQ(skipped.outcome, "unvisited");
+  EXPECT_EQ(skipped.reason, JoinSearchReason::kEarlierFallback);
+  EXPECT_EQ(skipped.inputs, 3U);
+  EXPECT_EQ(skipped.work, 0U);
+  EXPECT_EQ(first.work + failed.work, stats.work);
+
+  // The trace belongs to this try. A fresh call must erase the earlier stop.
+  const auto one = sql::Parse(branch);
+  ASSERT_TRUE(one.has_value());
+  options.join_search_stats = nullptr;
+  const auto next = BindAndOptimize(*one, catalog, options);
+  ASSERT_TRUE(next.ok()) << next.status();
+  EXPECT_EQ(details.fallback_reason, JoinSearchReason::kNone);
+  EXPECT_EQ(details.replan_ns, 0);
+  ASSERT_EQ(details.regions.size(), 1U);
+  EXPECT_EQ(details.regions.front().id, 1U);
+  EXPECT_TRUE(details.regions.front().retained);
+  EXPECT_EQ(details.regions.front().inputs, 3U);
+  EXPECT_EQ(details.regions.front().joins, 2U);
+  EXPECT_GE(details.regions.front().hyperedges, 2U);
+}
+
+TEST(PostUnnestingSearchTest, BarrierOnlyForcesFallbackAboveAProvisionalOrder) {
+  const auto catalog = FanoutCatalog();
+  for (const bool deferred : {false, true}) {
+    const std::string from =
+        deferred ? " FROM people a JOIN trips b ON a.k = b.k JOIN picked c ON a.v = c.k" : kFanout;
+    for (const bool window : {false, true}) {
+      const auto stmt =
+          sql::Parse(window ? "SELECT a.k, ROW_NUMBER() OVER (PARTITION BY a.k ORDER BY b.v)" + from
+                            : "SELECT a.k" + from + " LIMIT 1");
+      ASSERT_TRUE(stmt.has_value());
+      JoinSearchStats stats;
+      JoinSearchDetails trace;
+      const auto plan = BindAndOptimize(*stmt, catalog,
+                                        {.join_order = JoinOrderSearch::kDPhyp,
+                                         .join_search_stats = &stats,
+                                         .join_search_details = &trace});
+      ASSERT_TRUE(plan.ok()) << plan.status();
+      EXPECT_EQ(stats.legacy_fallback, deferred);
+      EXPECT_EQ(stats.declined, 0U);
+      EXPECT_EQ(stats.completed, 0U);
+      ASSERT_EQ(trace.barriers.size(), 1U);
+      const auto& stop = trace.barriers.front();
+      EXPECT_EQ(stop.reason,
+                window ? JoinSearchReason::kWindowBarrier : JoinSearchReason::kLimitBarrier);
+      EXPECT_EQ(stop.caused_fallback, deferred);
+      EXPECT_EQ(stop.has_deferred_order, deferred);
+      EXPECT_EQ(trace.fallback_reason, deferred ? stop.reason : JoinSearchReason::kNone);
+      ASSERT_EQ(trace.regions.size(), 1U);
+      const auto& candidate = trace.regions.front();
+      EXPECT_EQ(candidate.outcome, "blocked");
+      EXPECT_EQ(candidate.reason, JoinSearchReason::kAncestorBarrier);
+      EXPECT_EQ(candidate.inputs, 3U);
+      EXPECT_FALSE(candidate.caused_fallback);
+      EXPECT_EQ(candidate.work, 0U);
+    }
+  }
+}
+
+TEST(PostUnnestingSearchTest, DeclinedParentCanHideAJoinBelowGrouping) {
+  const auto stmt = sql::Parse(
+      "SELECT g.k FROM (SELECT a.k AS k, COUNT(*) AS n FROM people a "
+      "JOIN trips b ON a.k = b.k JOIN picked c ON a.v = c.k GROUP BY a.k) g "
+      "JOIN visits d ON d.k = g.k");
+  ASSERT_TRUE(stmt.has_value());
+  JoinSearchDetails trace;
+  const auto result =
+      BindAndOptimize(*stmt, FanoutCatalog(),
+                      {.join_order = JoinOrderSearch::kDPhyp, .join_search_details = &trace});
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_EQ(trace.fallback_reason, JoinSearchReason::kDeclinedParent);
+  ASSERT_EQ(trace.barriers.size(), 1U);
+  EXPECT_TRUE(trace.barriers.front().caused_fallback);
+  ASSERT_EQ(trace.regions.size(), 2U);
+  EXPECT_EQ(trace.regions[0].reason, JoinSearchReason::kSingleInner);
+  EXPECT_EQ(trace.regions[0].inputs, 2U);
+  EXPECT_FALSE(trace.regions[0].caused_fallback);
+  EXPECT_EQ(trace.regions[1].outcome, "blocked");
+  EXPECT_EQ(trace.regions[1].inputs, 3U);
+  EXPECT_TRUE(trace.regions[1].has_deferred_order);
+}
+
 TEST(PostUnnestingSearchTest, ARegionLimitDiscardsWinnersInOtherQueryBlocks) {
   const auto catalog = FanoutCatalog();
   auto sql = std::string{"SELECT a.k"} + kFanout + " UNION ALL SELECT p.k FROM people p";
@@ -192,8 +323,10 @@ TEST(PostUnnestingSearchTest, ARegionLimitDiscardsWinnersInOtherQueryBlocks) {
   const auto bound = Bind(*stmt, catalog, options);
   ASSERT_TRUE(bound.ok()) << bound.status();
   options.join_order = JoinOrderSearch::kDPhyp;
+  JoinSearchDetails trace;
   for (const bool report : {true, false}) {
     options.join_search_stats = report ? &stats : nullptr;
+    options.join_search_details = report ? &trace : nullptr;
     // A standalone optimizer can safely retain a nonprovisional input.
     // It must discard the first arm's winner even without diagnostics.
     const auto raw = Optimize(*bound, options, &retry);
@@ -213,6 +346,10 @@ TEST(PostUnnestingSearchTest, ARegionLimitDiscardsWinnersInOtherQueryBlocks) {
   EXPECT_EQ(stats.vertex_limit, 1U);
   EXPECT_TRUE(stats.legacy_fallback);
   EXPECT_FALSE(stats.unproved_order);
+  EXPECT_EQ(trace.fallback_reason, JoinSearchReason::kVertexLimit);
+  ASSERT_EQ(trace.regions.size(), 2U);
+  EXPECT_EQ(trace.regions.back().outcome, "exhausted");
+  EXPECT_TRUE(trace.regions.back().caused_fallback);
 }
 
 TEST(PostUnnestingSearchTest, MissingConnectingEdgeReplansTheStatement) {
@@ -345,7 +482,10 @@ TEST(PostUnnestingSearchTest, RetriesWhenOnlyOneReaderCanReorderASharedAggregate
   ASSERT_EQ(groups.size(), 1U) << Explain(control);
   ASSERT_EQ(groups.front().members.size(), 2U);
   JoinSearchStats stats;
-  const BindOptions options{.join_order = JoinOrderSearch::kDPhyp, .join_search_stats = &stats};
+  JoinSearchDetails trace;
+  const BindOptions options{.join_order = JoinOrderSearch::kDPhyp,
+                            .join_search_stats = &stats,
+                            .join_search_details = &trace};
   RowEstimates estimates;
   auto trial = control;
   trial.root = SearchJoinRegions(control.root, estimates, options, {});
@@ -354,6 +494,13 @@ TEST(PostUnnestingSearchTest, RetriesWhenOnlyOneReaderCanReorderASharedAggregate
   const auto winner = Optimize(*bound, options);
   ASSERT_TRUE(winner.ok()) << winner.status();
   EXPECT_GT(stats.completed, 0U);
+  EXPECT_EQ(trace.trials, 2U);
+  EXPECT_TRUE(std::ranges::any_of(trace.regions, [](const auto& region) {
+    return region.trial == 1 && region.outcome == "reordered" && !region.retained;
+  }));
+  EXPECT_TRUE(std::ranges::any_of(trace.regions, [](const auto& region) {
+    return region.trial == 2 && region.reason == JoinSearchReason::kProtectedSharedInput;
+  }));
   EXPECT_EQ(stats.changed, 0U);
   EXPECT_EQ(Explain(*winner), Explain(control));
   EXPECT_EQ(MaterializableSubPlans(*winner).size(), 1U);
@@ -441,15 +588,25 @@ TEST(PostUnnestingSearchTest, ExhaustionKeepsTheWholeRegionAndReportsTheReason) 
   const auto input = Optimized(*bound);
   RowEstimates estimates;
   JoinSearchStats stats;
-  const BindOptions options{.join_order = JoinOrderSearch::kDPhyp, .join_search_stats = &stats};
+  JoinSearchDetails trace;
+  const BindOptions options{.join_order = JoinOrderSearch::kDPhyp,
+                            .join_search_stats = &stats,
+                            .join_search_details = &trace};
   EXPECT_EQ(SearchJoinRegions(input.root, estimates, options, {}, {.max_work = 1}), input.root);
   EXPECT_EQ(stats.work_limit, 1U);
+  EXPECT_EQ(trace.fallback_reason, JoinSearchReason::kWorkLimit);
+  ASSERT_EQ(trace.regions.size(), 1U);
+  EXPECT_EQ(trace.regions.front().work, stats.work);
+  trace = {};
   EXPECT_TRUE(stats.NeedsLegacyPlan());
   EXPECT_EQ(stats.work, 1U);
   EXPECT_EQ(stats.completed, 0U);
   stats = {};
   EXPECT_EQ(SearchJoinRegions(input.root, estimates, options, {}, {.max_entries = 2}), input.root);
   EXPECT_EQ(stats.memo_limit, 1U);
+  EXPECT_EQ(trace.fallback_reason, JoinSearchReason::kMemoLimit);
+  ASSERT_EQ(trace.regions.size(), 1U);
+  EXPECT_EQ(trace.regions.front().entries, stats.entries);
   EXPECT_TRUE(stats.NeedsLegacyPlan());
   EXPECT_EQ(stats.entries, 2U);
   EXPECT_EQ(stats.changed, 0U);

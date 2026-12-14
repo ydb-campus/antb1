@@ -275,6 +275,8 @@ antb1 bench --queries queries.sql --table hits=/data/hits_0.parquet --clickbench
   and searches eligible joins after unnesting. If a search hits a limit or cannot prove a safe order, the
   planner replans the whole statement once with `dpccp` ([ADR 0044](adr/0044-dphyp-join-order.md)).
 - `--plan-stats` adds [per-try planner and execution measurements](#comparing-join-orders) to the JSON.
+- `--join-search-details` requires `--plan-stats` and adds [join search decisions](#diagnosing-join-search)
+  for each try.
 - `--machine TEXT` describes the machine (default: operating system, architecture and CPU count of the host);
   `--git-sha SHA` records another commit than the one built into the binary.
 - `--drop-caches` (Linux) drops the page cache before the first run of every query, with
@@ -350,7 +352,7 @@ that cannot be dropped stop the run (exit code 3).
 
 ### Comparing join orders
 
-See the [J9 and J10 comparisons](dphyp-comparison.md) for measurements, limits and the default decision.
+See the [DPhyp comparison](dphyp-comparison.md) for measurements, limits and the default decision.
 
 Use the same static binary, data, cache conditions, thread count, batch size and memory limit for both modes.
 Warm up both, then interleave at least five measured runs per mode, alternating which goes first. For example,
@@ -397,6 +399,64 @@ entire join across all parts. Under `PartUnion`, use the per-part `HashJoin` wit
 When `RightJoin` emits the final rows, it owns the estimate instead of its partial probe. Fused operators
 that produce aggregate counts directly have no joined-row output to compare. The optional JSON metric
 is available in every mode. Text profiles are unchanged.
+
+### Diagnosing join search
+
+To find out why a query used DPccp, collect details in a separate run. Recording decisions and
+inspecting unsearched branches adds planning work. Leave `--join-search-details` off for timing comparisons.
+
+```bash
+antb1 bench --queries queries.sql --table a=a.parquet --table b=b.parquet \
+  --threads 16 --batch-size 65536 --memory-limit 16GiB --tries 1 \
+  --join-order dphyp --plan-stats --join-search-details --out decisions.json
+```
+
+Each successful `antb1.plan_stats[q][t]` now contains a `join_search_details` object. A failed
+query still has `null` for every try. The object contains no SQL text, identifiers, literals or results.
+In `cost`, `dpccp` and `greedy` modes the arrays are empty, counts and times are zero and the
+fallback fields are `none`.
+
+| Field | Meaning |
+| --- | --- |
+| `fallback_stage`, `fallback_reason` | Where and why statement planning switched to DPccp, or `none` for both if it did not |
+| `provisional_ns` | Time in the first DPhyp planning attempt, including binding and any optimization and search |
+| `replan_ns` | Time spent planning again with DPccp after a planning fallback |
+| `trials` | Number of join search passes, including repeated passes to protect shared aggregates |
+| `regions` | Region decisions and a structural inventory of candidates the search did not visit |
+| `barriers` | Operators where the planner stopped descending, even when it could not extract a region |
+
+Start with `fallback_reason`. A planning decision such as `overlap_scan_deferred` can precede
+region discovery. For a fallback during traversal, find the record with `caused_fallback: true`.
+For example, a `limit_barrier` above a provisional greedy order can trigger a rebind. A LIMIT
+without such an order can stop descent without triggering a rebind.
+With `declined_parent`, the parent cannot safely retain a provisional order below it. The
+corresponding `declined` region explains why the parent could not be searched. Its path may
+start at a projection directly above the join. A deferred key scan during binding and a refusal
+during unnesting can leave both arrays empty.
+
+Both arrays record the one-based `trial` and the `path` of zero-based child indices from the
+pre-search root (`[]`). Compare paths across trials of the same try. Each record has a `reason`,
+whether the subtree contains a provisional greedy order (`has_deferred_order`) and whether that
+decision caused the fallback (`caused_fallback`). Region records also contain the following fields.
+
+| Region field | Meaning |
+| --- | --- |
+| `id` | One-based record number within the try |
+| `stage`, `outcome` | Where the decision was made and what happened |
+| `retained` | True only for a replacement that survived both sharing checks and statement planning |
+| `inputs`, `joins`, `hyperedges` | Region and graph sizes, zero where unavailable |
+| `pairs`, `work`, `entries`, `search_ns` | Work counters and elapsed nanoseconds for this region |
+| `initial_cost`, `best_cost` | Estimated costs of the initial order and the best complete alternative, `null` where unavailable |
+
+An `outcome` of `declined` means the planner skipped enumeration. A completed search is
+`unchanged` or `reordered`. Count a `reordered` record with `retained: false` as a discarded
+replacement. A search limit gives `exhausted`, and `no_plan` means the search could not construct
+a complete legal tree. The inventory distinguishes `blocked` candidates below a barrier from
+`unvisited` candidates skipped after an earlier fallback. It records the first join root in each
+such branch, looking through aliases and skipping joins already covered by a declined parent.
+Neither observation establishes that a local search would be legal or profitable. The inventory
+never runs enumeration. Its time counts toward the pass, while each region's `search_ns` covers
+only the actual attempt, including extraction and eligibility checks.
 
 ### `pixi run bench-clickbench`
 

@@ -28,6 +28,7 @@
 #include "antb1/exec/profile.h"
 #include "antb1/plan/binder.h"
 #include "antb1/plan/explain.h"
+#include "antb1/plan/join_search_details.h"
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/optimizer.h"
 #include "antb1/plan/sql_status.h"
@@ -1340,11 +1341,17 @@ TEST_F(SessionTest, DPhypRetriesWithDPccpWhenTheTiedGreedyOrderExceedsTheBudget)
     ASSERT_TRUE(session->RegisterParquet("t", {path_}).ok());
     {
       plan::JoinSearchStats stats;
-      const auto result = session->Execute(sql, &stats);
+      plan::JoinSearchDetails details;
+      const auto result = session->Execute(sql, &stats, &details);
       ASSERT_TRUE(result.ok()) << result.status();
       EXPECT_EQ(stats.completed, changed_branch ? 2U : 1U);
       EXPECT_EQ(stats.changed, changed_branch ? 1U : 0U);
       EXPECT_TRUE(result->retried);
+      // The execution retry must not overwrite the original planning decisions.
+      ASSERT_EQ(details.regions.size(), stats.completed);
+      EXPECT_EQ(details.regions.front().reason, plan::JoinSearchReason::kEqualCost);
+      EXPECT_EQ(details.fallback_reason, plan::JoinSearchReason::kNone);
+      EXPECT_EQ(details.replan_ns, 0);
       EXPECT_EQ(Rows(*result), Rows(*expected));
     }  // Release the result so the profiled run gets the same budget.
     const auto profile = session->ExplainAnalyze(sql);

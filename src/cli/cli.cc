@@ -446,6 +446,9 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
   bench->add_flag(
       "--plan-stats", in.bench.plan_stats,
       "Include per-try planning, execution and memory statistics in the benchmark JSON");
+  bench->add_flag(
+      "--join-search-details", in.bench.join_search_details,
+      "Include per-region join search decisions and fallback reasons (requires --plan-stats)");
   AddThreadsOption(bench, in);
   AddBatchSizeOption(bench, in);
   AddMemoryLimitOption(bench, in);
@@ -469,6 +472,11 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
     return code == 0 ? kExitOk : kExitUsage;
   }
 
+  // CLI11 needs() checks presence only, which also accepts --plan-stats=false.
+  if (in.bench.join_search_details && !in.bench.plan_stats) {
+    err << "antb1: usage error: --join-search-details requires --plan-stats\n";
+    return kExitUsage;
+  }
   if (explain->parsed() && in.analyze) {
     in.format = in.profile_format;  // errors as JSON with --format json, as `query` prints them
   }

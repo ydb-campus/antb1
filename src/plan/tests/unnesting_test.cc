@@ -17,6 +17,7 @@
 #include "antb1/common/int128.h"
 #include "antb1/plan/binder.h"
 #include "antb1/plan/explain.h"
+#include "antb1/plan/join_search_details.h"
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/plan_options.h"
 #include "antb1/plan/sql_status.h"
@@ -996,10 +997,16 @@ TEST(UnnestingTest, DPhypPreservesTheFirstUnsupportedScalarSpanAcrossJoinOrders)
   ASSERT_LT(expected->span().offset, initial->span().offset);
 
   JoinSearchStats stats;
-  const auto result = BindAndOptimize(
-      *stmt, catalog, {.join_order = JoinOrderSearch::kDPhyp, .join_search_stats = &stats});
+  JoinSearchDetails details;
+  const auto result = BindAndOptimize(*stmt, catalog,
+                                      {.join_order = JoinOrderSearch::kDPhyp,
+                                       .join_search_stats = &stats,
+                                       .join_search_details = &details});
   const auto actual = GetSqlError(result.status());
   ASSERT_NE(actual, nullptr) << result.status();
+  EXPECT_EQ(details.fallback_reason, JoinSearchReason::kUnnestingRefusal);
+  EXPECT_EQ(details.fallback_stage, "unnesting");
+  EXPECT_TRUE(details.regions.empty());
   EXPECT_TRUE(stats.legacy_fallback);
   EXPECT_EQ(actual->kind(), expected->kind());
   EXPECT_EQ(actual->span(), expected->span());

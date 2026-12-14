@@ -23,50 +23,53 @@ bool GuardedJoin(const JoinNode& join) {
          join.shared_group_prefilter || join.routes_periods || join.build_row_limit.has_value();
 }
 
-namespace {
-
-const JoinNode* RegionOperator(const LogicalNodePtr& node, JoinRegionMode mode) {
-  const auto* join = std::get_if<JoinNode>(node.get());
-  if (join == nullptr || GuardedJoin(*join)) {
-    return nullptr;
+JoinSearchReason JoinRegionRejection(const JoinNode& join, JoinRegionMode mode) {
+  using enum JoinSearchReason;
+  if (GuardedJoin(join)) {
+    return kGuardedJoin;
   }
   // ONE-ROW is the only predicate-free placement. DescribeInnerInputs
   // must still prove totality and cardinality for either scalar kind.
-  if (Traits(join->kind).one_row || Traits(join->kind).single_match) {
-    return mode == JoinRegionMode::kDirected ? join : nullptr;
+  if (Traits(join.kind).one_row || Traits(join.kind).single_match) {
+    return mode == JoinRegionMode::kDirected ? kNone : kUnsupportedJoinShape;
   }
-  if (join->keys.empty() && join->residual.empty()) {
-    return nullptr;
+  if (join.keys.empty() && join.residual.empty()) {
+    return kCrossProduct;
   }
-  if (join->kind == JoinKind::kInner) {
-    return join;
+  if (join.kind == JoinKind::kInner) {
+    return kNone;
   }
   if (mode != JoinRegionMode::kDirected) {
-    return nullptr;
+    return kUnsupportedJoinShape;
   }
-  if (Traits(join->kind).null_aware) {
+  if (Traits(join.kind).null_aware) {
     // HasResolvableColumns already rejects NULL-equal keys and residuals.
-    return join->build == BuildSide::kRight && join->keys.size() == 1 ? join : nullptr;
+    return join.build == BuildSide::kRight && join.keys.size() == 1 ? kNone : kUnsupportedJoinShape;
   }
-  const bool directed = join->kind == JoinKind::kLeft || join->kind == JoinKind::kSemi ||
-                        join->kind == JoinKind::kAnti || join->kind == JoinKind::kMark ||
-                        IsStrictFullJoin(*join);
-  return directed ? join : nullptr;
+  const bool directed = join.kind == JoinKind::kLeft || join.kind == JoinKind::kSemi ||
+                        join.kind == JoinKind::kAnti || join.kind == JoinKind::kMark ||
+                        IsStrictFullJoin(join);
+  return directed ? kNone : kUnsupportedJoinShape;
 }
+
+namespace {
 
 // HasResolvableColumns checks visibility at each read before this walk. The map
 // here tracks provenance, including ids no longer visible after a projection.
 class RegionBuilder {
  public:
-  explicit RegionBuilder(JoinRegionMode mode = JoinRegionMode::kInner, bool* oversized = nullptr)
-      : mode_(mode), oversized_(oversized) {}
+  explicit RegionBuilder(JoinRegionMode mode = JoinRegionMode::kInner) : mode_(mode) {}
+
+  [[nodiscard]] JoinSearchReason reason() const { return reason_; }
 
   std::optional<JoinRegion> Extract(const LogicalNodePtr& root) {
     auto top = root;
     while (const auto* project = DirectProject(top)) {
       top = project->input;
     }
-    if (RegionOperator(top, mode_) == nullptr || Visit(root) == 0) {
+    const auto* join = std::get_if<JoinNode>(top.get());
+    reason_ = join == nullptr ? JoinSearchReason::kNotJoin : JoinRegionRejection(*join, mode_);
+    if (reason_ != JoinSearchReason::kNone || Visit(root) == 0) {
       return std::nullopt;
     }
     region_.output = OutputIds(*root);
@@ -90,6 +93,7 @@ class RegionBuilder {
         for (std::size_t i = 0; i < compute->exprs.size(); ++i) {
           const auto* read = std::get_if<ColumnExpr>(&compute->exprs[i]->node);
           if (read == nullptr) {
+            reason_ = JoinSearchReason::kComputedScalar;
             return 0;
           }
           region_.columns.emplace(compute->ids[i], region_.SourceOf(read->id));
@@ -98,14 +102,13 @@ class RegionBuilder {
         return child;
       }
     }
-    if (const auto* join = RegionOperator(node, mode_)) {
+    if (const auto* join = std::get_if<JoinNode>(node.get());
+        join != nullptr && JoinRegionRejection(*join, mode_) == JoinSearchReason::kNone) {
       return Join(node, *join);
     }
     const std::size_t input = region_.inputs.size();
     if (input == kSearchRelations) {
-      if (oversized_ != nullptr) {
-        *oversized_ = true;
-      }
+      reason_ = JoinSearchReason::kVertexLimit;
       return 0;
     }
     region_.inputs.push_back(node);
@@ -148,6 +151,7 @@ class RegionBuilder {
       const auto& a = region_.SourceOf(key.left.id);
       const auto& b = region_.SourceOf(key.right.id);
       if (a.is_mark || b.is_mark) {
+        reason_ = JoinSearchReason::kMarkKey;
         return 0;  // The executor cannot hash a BOOLEAN key.
       }
       op.keys.emplace_back(JoinVertex(a.producer), JoinVertex(b.producer),
@@ -177,7 +181,7 @@ class RegionBuilder {
   }
 
   JoinRegionMode mode_;
-  bool* oversized_;
+  JoinSearchReason reason_ = JoinSearchReason::kNone;
   JoinRegion region_;
   std::size_t next_predicate_ = 0;
 };
@@ -242,14 +246,26 @@ const RegionColumn& JoinRegion::SourceOf(ColumnId id) const {
 }
 
 std::optional<JoinRegion> ExtractJoinRegion(const LogicalNodePtr& root, JoinRegionMode mode,
-                                            bool* oversized) {
+                                            bool* oversized, JoinSearchReason* reason) {
+  const bool dependent = FirstDependentJoin(root) != nullptr;
   if (oversized != nullptr) {
     *oversized = false;
   }
-  if (FirstDependentJoin(root) != nullptr || !HasResolvableColumns(root)) {
+  if (dependent || !HasResolvableColumns(root)) {
+    if (reason != nullptr) {
+      *reason = dependent ? JoinSearchReason::kDependentJoin : JoinSearchReason::kUnresolvedColumns;
+    }
     return std::nullopt;
   }
-  return RegionBuilder{mode, oversized}.Extract(root);
+  RegionBuilder builder(mode);
+  auto region = builder.Extract(root);
+  if (reason != nullptr) {
+    *reason = builder.reason();
+  }
+  if (oversized != nullptr && builder.reason() == JoinSearchReason::kVertexLimit) {
+    *oversized = true;
+  }
+  return region;
 }
 
 LogicalNodePtr RebuildJoinRegion(const JoinRegion& region) {

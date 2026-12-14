@@ -24,6 +24,7 @@
 #include "antb1/common/int128.h"
 #include "antb1/common/narrow.h"
 #include "antb1/plan/explain.h"
+#include "antb1/plan/join_search_details.h"
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/optimizer.h"
 #include "antb1/plan/shared_sub_plans.h"
@@ -4429,9 +4430,15 @@ TEST(BinderTest, RefinesCloseBuildSideFromSelectedKeyOverlap) {
   ASSERT_TRUE(control.ok()) << control.status();
   const int before_deferred = regions->reads();
   JoinSearchStats stats;
-  const auto deferred = BindAndOptimize(
-      *branches, catalog, {.join_order = JoinOrderSearch::kDPhyp, .join_search_stats = &stats});
+  JoinSearchDetails details;
+  const auto deferred = BindAndOptimize(*branches, catalog,
+                                        {.join_order = JoinOrderSearch::kDPhyp,
+                                         .join_search_stats = &stats,
+                                         .join_search_details = &details});
   ASSERT_TRUE(deferred.ok()) << deferred.status();
+  EXPECT_EQ(details.fallback_reason, JoinSearchReason::kOverlapScanDeferred);
+  EXPECT_EQ(details.fallback_stage, "binding");
+  EXPECT_TRUE(details.regions.empty());
   EXPECT_TRUE(stats.legacy_fallback);
   EXPECT_EQ(Explain(*deferred), Explain(*control));
   EXPECT_EQ(regions->reads() - before_deferred, kBranchCount - 1);

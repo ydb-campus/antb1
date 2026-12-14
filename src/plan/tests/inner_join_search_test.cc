@@ -131,6 +131,8 @@ TEST(InnerJoinSearchTest, InfersTheSmallPairAndKeepsOneIndependentKeyAboveIt) {
     EXPECT_EQ(result.input_cost, 24'009);
     EXPECT_EQ(result.best_cost, 20'044);
     EXPECT_EQ(result.inferred_keys, 1U);
+    EXPECT_EQ(result.hyperedges, 3U);
+    EXPECT_EQ(result.reason, JoinSearchReason::kNone);
     const auto& root = Top(result.root);
     EXPECT_EQ(OutputIds(*root.left), (std::vector{kA, kC}));
     EXPECT_EQ(OutputIds(*root.right), std::vector{kB});
@@ -261,6 +263,7 @@ TEST(InnerJoinSearchTest, LeavesPotentiallyOverflowingSumInPlace) {
   RowEstimates estimates;
   const auto result = SearchInnerJoins(input, estimates);
   EXPECT_EQ(result.search, std::nullopt);
+  EXPECT_EQ(result.reason, JoinSearchReason::kUnsafeResidual);
   EXPECT_EQ(result.root, input);
 }
 
@@ -405,7 +408,9 @@ TEST(InnerJoinSearchTest, DeclinesOpaqueInputsAndMismatchedKeyTypes) {
   EXPECT_FALSE(SearchInnerJoins(a, estimates).search);
   auto limited = std::make_shared<const LogicalNode>(LimitNode{.input = a, .limit = 2});
   const auto opaque = Join(limited, Scan(kB, 5), kA, kB);
-  EXPECT_FALSE(SearchInnerJoins(opaque, estimates).search);
+  const auto limited_result = SearchInnerJoins(opaque, estimates);
+  EXPECT_FALSE(limited_result.search);
+  EXPECT_EQ(limited_result.reason, JoinSearchReason::kLimitBarrier);
   auto invalid = Top(Join(a, Scan(kB, 5), kA, kB));
   // The key pair agrees internally, but neither side agrees with its scan.
   invalid.keys.front().left.type = LogicalType::kInteger;
@@ -413,6 +418,7 @@ TEST(InnerJoinSearchTest, DeclinesOpaqueInputsAndMismatchedKeyTypes) {
   const auto input = std::make_shared<const LogicalNode>(std::move(invalid));
   const auto result = SearchInnerJoins(input, estimates);
   EXPECT_FALSE(result.search);
+  EXPECT_EQ(result.reason, JoinSearchReason::kUnsupportedKey);
   EXPECT_EQ(result.root, input);
 }
 

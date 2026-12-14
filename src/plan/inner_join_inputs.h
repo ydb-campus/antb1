@@ -5,6 +5,7 @@
 #include <optional>
 #include <vector>
 
+#include "antb1/plan/join_search_reason.h"
 #include "antb1/plan/logical_plan.h"
 
 #include "join_graph.h"
@@ -41,6 +42,7 @@ struct InnerInputs {
 
 // Changing the build order can skip an input or evaluate one formerly skipped.
 // Require total inputs and read domain statistics only for the region's keys.
-std::optional<InnerInputs> DescribeInnerInputs(const JoinRegion& region, RowEstimates& estimates);
+std::optional<InnerInputs> DescribeInnerInputs(const JoinRegion& region, RowEstimates& estimates,
+                                               JoinSearchReason* reason = nullptr);
 
 }  // namespace antb1::plan

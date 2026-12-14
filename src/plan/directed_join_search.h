@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <optional>
 
+#include "antb1/plan/join_search_reason.h"
 #include "antb1/plan/logical_plan.h"
 
 #include "dphyp.h"
@@ -14,7 +15,9 @@ namespace antb1::plan {
 
 struct DirectedJoinResult {
   LogicalNodePtr root;
-  std::optional<DPhypStatus> search;  // absent for an ineligible region
+  std::optional<DPhypStatus> search;                  // absent for an ineligible region
+  JoinSearchReason reason = JoinSearchReason::kNone;  // ineligibility before enumeration
+  std::size_t hyperedges = 0;                         // includes alternative anchors for ONE-ROW
   int64_t input_cost = -1;
   int64_t best_cost = -1;
   std::size_t pairs = 0;

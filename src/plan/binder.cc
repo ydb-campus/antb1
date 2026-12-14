@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <deque>
@@ -34,6 +35,7 @@
 #include "antb1/common/narrow.h"
 #include "antb1/common/source_span.h"
 #include "antb1/plan/catalog.h"
+#include "antb1/plan/join_search_details.h"
 #include "antb1/plan/literal.h"
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/optimizer.h"
@@ -12500,11 +12502,25 @@ arrow::Result<LogicalPlan> BindAndOptimize(const sql::SelectStatement& stmt, con
   JoinSearchStats local;
   auto& stats = options.join_search_stats != nullptr ? *options.join_search_stats : local;
   stats = {};
+  auto* details = options.join_search_details;
+  if (details != nullptr) {
+    *details = {};
+  }
   const auto folded = FoldDateCasts(stmt);
   ARROW_RETURN_NOT_OK(CheckSupported(folded));
   RowEstimates estimates;
   auto mode = options;
+  using Clock = std::chrono::steady_clock;
+  const auto elapsed = [](Clock::time_point start) {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
+  };
+  const auto final_bind = [&] -> arrow::Result<LogicalPlan> {
+    ARROW_ASSIGN_OR_RAISE(auto bound, BindFolded(folded, catalog, mode, estimates));
+    ARROW_RETURN_NOT_OK(RefuseWindowExecution(stmt));
+    return Optimize(bound, mode, memory_fallback);
+  };
   if (mode.join_order == JoinOrderSearch::kDPhyp) {
+    const auto start = details != nullptr ? Clock::now() : Clock::time_point{};
     mode.join_search_stats = &stats;
     ARROW_ASSIGN_OR_RAISE(auto bound, BindFolded(folded, catalog, mode, estimates));
     ARROW_RETURN_NOT_OK(RefuseWindowExecution(stmt));
@@ -12512,10 +12528,17 @@ arrow::Result<LogicalPlan> BindAndOptimize(const sql::SelectStatement& stmt, con
     // dimension. Leave that budget intact for the order it will refine.
     if (estimates.overlap_deferred()) {
       stats.unproved_order = true;
+      if (details != nullptr) {
+        details->fallback_stage = "binding";
+        details->fallback_reason = JoinSearchReason::kOverlapScanDeferred;
+      }
     } else {
       auto result = Optimize(bound, mode, memory_fallback);
       if (!stats.NeedsLegacyPlan()) {
         if (result.ok()) {
+          if (details != nullptr) {
+            details->provisional_ns = elapsed(start);
+          }
           return result;
         }
         // Unnesting may encounter two refusals in a different order.
@@ -12525,6 +12548,10 @@ arrow::Result<LogicalPlan> BindAndOptimize(const sql::SelectStatement& stmt, con
             !HasDeferredOrder(bound.root)) {
           return result.status();
         }
+        if (details != nullptr) {
+          details->fallback_stage = "unnesting";
+          details->fallback_reason = JoinSearchReason::kUnnestingRefusal;
+        }
       }
     }
     // Discard all regions together. Rebind with fresh IDs, retaining only
@@ -12533,10 +12560,16 @@ arrow::Result<LogicalPlan> BindAndOptimize(const sql::SelectStatement& stmt, con
     stats.changed = 0;
     mode.join_order = JoinOrderSearch::kDPccp;
     mode.join_search_stats = nullptr;
+    mode.join_search_details = nullptr;
+    if (details != nullptr) {
+      details->provisional_ns = elapsed(start);
+      const auto rebind = Clock::now();
+      auto result = final_bind();
+      details->replan_ns = elapsed(rebind);
+      return result;
+    }
   }
-  ARROW_ASSIGN_OR_RAISE(auto bound, BindFolded(folded, catalog, mode, estimates));
-  ARROW_RETURN_NOT_OK(RefuseWindowExecution(stmt));
-  return Optimize(bound, mode, memory_fallback);
+  return final_bind();
 }
 
 arrow::Status RefuseWindowExecution(const sql::SelectStatement& statement) {
