@@ -441,8 +441,10 @@ The counts agree across hosts where both ran the set. In the first set, cases 3,
 now plan directly and case 2 still replans. In the second SF1 set, 56 of the 76 LIMIT replans
 disappeared. Case 90 also plans directly. Its first J11 fallback reason was a deferred key scan.
 The remaining LIMIT replans are cases 4, 5, 11, 14, 23, 27, 30, 33, 54, 56, 58, 60, 66, 70, 74,
-76, 77, 80, 81 and 83. J12 retains the existing checks when a UNION ALL arm or a nested join in
-a subquery could disappear. In both versions only cases 13 and 91 changed order in this set.
+76, 77, 80, 81 and 83. A separate count of the binder's two exclusions on Mac found nine cases
+with only a reachable UNION ALL, five with only the combination of a subquery expression and
+a nested block of at least three inputs, and six with both. Case 2 of the first set met only
+the second exclusion. In both versions only cases 13 and 91 changed order in the second SF1 set.
 
 The slice cases use the 64-key synthetic table `tiny`. Cases 1–5 join three copies on their key with
 LIMIT 8, sorted LIMIT 8, OFFSET 5, sorted LIMIT 8 OFFSET 5 and LIMIT 0. Case 6 groups a six-way

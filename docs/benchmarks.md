@@ -418,9 +418,9 @@ fallback fields and `direct_reason` are `none`.
 
 | Field | Meaning |
 | --- | --- |
-| `direct_reason` | `limit_barrier` when an outermost LIMIT or positive OFFSET lets DPhyp use the final DPccp plan in one pass, otherwise `none` |
+| `direct_reason` | `limit_barrier` when the optimizer chooses the DPccp phases after unnesting a statement bound in final order, otherwise `none` |
 | `fallback_stage`, `fallback_reason` | Where and why a provisional attempt triggered a DPccp rebind, or `none` for both if it did not |
-| `provisional_ns` | Time in the first DPhyp planning attempt, including binding and any optimization and search |
+| `provisional_ns` | Time in the first DPhyp planning attempt, including binding, optimization and search, even if the plan is retained. Zero for a direct decision. |
 | `replan_ns` | Time spent planning again with DPccp after a planning fallback |
 | `trials` | Number of join search passes, including retries to protect shared aggregates. Counting stops when a pass requests fallback. |
 | `regions` | Region decisions and a structural inventory of candidates the search did not visit |
@@ -429,7 +429,8 @@ fallback fields and `direct_reason` are `none`.
 Check `direct_reason` first. The selected mode remains `dphyp` on a direct decision. The single DPccp
 pass contributes to `bind_ns`. Both `legacy_fallback` and `unproved_order` are false, `search_ns`,
 `provisional_ns`, `replan_ns` and `trials` are zero and the arrays are empty. A scan or binary join
-alone still uses the usual DPhyp phases. A reachable UNION ALL or a subquery expression with a
+alone still uses the usual DPhyp phases, so its first pass counts toward `provisional_ns` and
+`direct_reason` remains `none`. A reachable UNION ALL or a subquery expression with a
 potential nested multiway join can still lead to a rebind under an outermost LIMIT.
 
 For a rebind, check `fallback_reason`. A decision such as `overlap_scan_deferred` can precede

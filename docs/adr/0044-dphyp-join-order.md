@@ -442,7 +442,8 @@ Use the existing support check to exclude two cases based on reachable blocks. I
 - If the statement contains a subquery expression and any nested block with at least three FROM
   inputs, keep the existing path. Binding or unnesting can discard a subquery even though its
   provisional order requested a bounded key scan. The final order may make a different request.
-  This conservative test includes nested derived tables and referenced CTEs.
+  This conservative test includes nested derived tables and referenced CTEs even if they have
+  their own LIMIT. A nested LIMIT alone does not disqualify the outer statement.
 
 Otherwise bind once with DPccp. Mark the root of each connected component with 3 to 12 inputs
 before combining components with cross products. A pair has just one split. Above 12 inputs both
@@ -456,9 +457,11 @@ set branch or subquery when the outer statement has no slice. Other branches can
 and a nested slice may disappear. Keep the late checks for those cases and for callers that supply
 a provisional plan to `Optimize` directly.
 
-Record `direct_reason = limit_barrier` in the optional details. A direct decision has no provisional
-attempt, replan, search trial or region inventory. Measure the saved work against J11's actual
-fallbacks with detailed diagnostics off. Confirm the number of input opens independently of timers.
+Record `direct_reason = limit_barrier` in the optional details only when the optimizer selects the
+DPccp phases. An unnesting refusal precedes this decision and leaves the field at `none`. A direct
+decision has no provisional attempt, replan, search trial or region inventory. Measure the saved
+work against J11's actual fallbacks with detailed diagnostics off. Confirm the number of input
+opens independently of timers.
 
 ## Implementation order
 

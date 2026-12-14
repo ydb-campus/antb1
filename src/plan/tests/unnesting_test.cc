@@ -1013,8 +1013,8 @@ TEST(UnnestingTest, DPhypPreservesTheFirstUnsupportedScalarSpanAcrossJoinOrders)
   EXPECT_EQ(actual->span(), expected->span());
   EXPECT_EQ(result.status().message(), legacy.status().message());
 
-  // The same refusal under an outer LIMIT must report the original span
-  // immediately, with no first attempt in the greedy traversal order.
+  // A sliced statement binds in final order, but the refusal happens
+  // before the optimizer can select the aggregate placement phases.
   const auto limited = sql::Parse(std::string{kQuery} + " LIMIT 1");
   ASSERT_TRUE(limited.has_value());
   const auto direct = BindAndOptimize(*limited, catalog,
@@ -1026,9 +1026,12 @@ TEST(UnnestingTest, DPhypPreservesTheFirstUnsupportedScalarSpanAcrossJoinOrders)
   EXPECT_EQ(refusal->kind(), expected->kind());
   EXPECT_EQ(refusal->span(), expected->span());
   EXPECT_EQ(direct.status().message(), legacy.status().message());
-  EXPECT_EQ(details.direct_reason, JoinSearchReason::kLimitBarrier);
+  EXPECT_EQ(details.direct_reason, JoinSearchReason::kNone);
   EXPECT_EQ(details.fallback_reason, JoinSearchReason::kNone);
   EXPECT_FALSE(stats.legacy_fallback);
+  EXPECT_EQ(details.trials, 0U);
+  EXPECT_EQ(details.provisional_ns, 0);
+  EXPECT_EQ(details.replan_ns, 0);
 }
 
 TEST(UnnestingTest, KeylessScalarDomainAcceptsSafeComputedInequalities) {

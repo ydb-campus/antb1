@@ -151,6 +151,39 @@ TEST(PostUnnestingSearchTest, OutermostSliceOpensEachInputOnceAndUsesTheFinalOrd
   }
 }
 
+TEST(PostUnnestingSearchTest, OutermostSliceFindsTheFinalOrderUnderASemiJoinOrCte) {
+  const auto catalog = FanoutCatalog();
+  const std::string three =
+      "SELECT a.k FROM people a JOIN trips b ON a.k = b.k JOIN picked c ON a.v = c.k";
+  for (const bool correlated : {false, true}) {
+    const auto query = correlated
+                           ? std::format(
+                                 "{} WHERE EXISTS (SELECT 1 FROM visits d JOIN picked e "
+                                 "ON d.v = e.k WHERE d.k = a.v) LIMIT 1",
+                                 three)
+                           : std::format("WITH q AS ({} LIMIT 5) SELECT k FROM q LIMIT 1", three);
+    SCOPED_TRACE(query);
+    const auto stmt = sql::Parse(query);
+    ASSERT_TRUE(stmt.has_value()) << stmt.error().message;
+    const auto control = BindAndOptimize(*stmt, catalog, {.join_order = JoinOrderSearch::kDPccp});
+    ASSERT_TRUE(control.ok()) << control.status();
+    JoinSearchDetails trace;
+    const auto plan = BindAndOptimize(
+        *stmt, catalog, {.join_order = JoinOrderSearch::kDPhyp, .join_search_details = &trace});
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    EXPECT_EQ(Explain(*plan), Explain(*control));
+    EXPECT_EQ(trace.direct_reason, JoinSearchReason::kLimitBarrier);
+    EXPECT_EQ(trace.trials, 0U);
+    EXPECT_EQ(trace.fallback_reason, JoinSearchReason::kNone);
+    if (correlated) {
+      const auto* semi = testing::FirstJoin(*plan);
+      ASSERT_NE(semi, nullptr);
+      ASSERT_EQ(semi->kind, JoinKind::kSemi);
+      EXPECT_TRUE(HasJoinOrder(semi->left, JoinOrderSource::kDPccp));
+    }
+  }
+}
+
 TEST(PostUnnestingSearchTest, SliceChecksConnectedComponentsAndOnlyReachableUnionBranches) {
   const auto catalog = FanoutCatalog();
   const auto check = [&](const std::string& query, bool direct, bool fallback) {
@@ -158,7 +191,7 @@ TEST(PostUnnestingSearchTest, SliceChecksConnectedComponentsAndOnlyReachableUnio
     const auto stmt = sql::Parse(query);
     ASSERT_TRUE(stmt.has_value()) << stmt.error().message;
     JoinSearchStats stats;
-    JoinSearchDetails trace;
+    JoinSearchDetails trace{.provisional_ns = -1};
     const auto plan = BindAndOptimize(*stmt, catalog,
                                       {.join_order = JoinOrderSearch::kDPhyp,
                                        .join_search_stats = &stats,
@@ -167,16 +200,35 @@ TEST(PostUnnestingSearchTest, SliceChecksConnectedComponentsAndOnlyReachableUnio
     EXPECT_EQ(trace.direct_reason,
               direct ? JoinSearchReason::kLimitBarrier : JoinSearchReason::kNone);
     EXPECT_EQ(stats.legacy_fallback, fallback);
+    EXPECT_EQ(trace.trials, direct ? 0U : 1U);
+    // A retained trial also records provisional time. A coarse clock may return zero.
+    EXPECT_GE(trace.provisional_ns, 0);
+    if (!fallback) {
+      EXPECT_EQ(trace.fallback_reason, JoinSearchReason::kNone);
+      EXPECT_EQ(trace.replan_ns, 0);
+    }
   };
   const std::string three =
       "SELECT a.k FROM people a JOIN trips b ON a.k = b.k JOIN picked c ON a.v = c.k";
   check(three + " CROSS JOIN visits v LIMIT 1", true, false);
+  check("SELECT a.k FROM people a JOIN trips b ON a.k = b.k LIMIT 1", false, false);
   check("SELECT a.k FROM people a JOIN trips b ON a.k = b.k CROSS JOIN picked c LIMIT 1", false,
         false);
+  std::string wide = "SELECT p.k FROM people p";
+  for (int i = 0; i < 12; ++i) {
+    wide += std::format(" JOIN trips t{0} ON p.k = t{0}.k", i);
+  }
+  check(wide + " LIMIT 1", false, false);
   check(
       "WITH unused AS (SELECT k FROM visits UNION ALL SELECT k FROM people) " + three + " LIMIT 1",
       true, false);
   check("SELECT k FROM (" + three + " UNION ALL SELECT k FROM visits) q LIMIT 1", false, true);
+  // The tag filter removes the only branch with a provisional order.
+  check(
+      "SELECT k FROM (SELECT k, 1 AS tag FROM visits UNION ALL SELECT a.k, 2 AS tag "
+      "FROM people a JOIN trips b ON a.k = b.k JOIN picked c ON a.v = c.k) q "
+      "WHERE tag = 1 LIMIT 1",
+      false, false);
 }
 
 TEST(PostUnnestingSearchTest, UnprovedOrderRebindsWithTheOriginalErrorAndLimitBoundaries) {
@@ -508,12 +560,15 @@ TEST(PostUnnestingSearchTest, DetailsSeparateDiscardedWinnersFromUnvisitedBranch
 TEST(PostUnnestingSearchTest, LimitWithoutAJoinLeavesTheInventoryEmpty) {
   const auto stmt = sql::Parse("SELECT k FROM people LIMIT 1");
   ASSERT_TRUE(stmt.has_value());
-  JoinSearchDetails trace;
+  JoinSearchDetails trace{.provisional_ns = -1};
   const auto plan =
       BindAndOptimize(*stmt, FanoutCatalog(),
                       {.join_order = JoinOrderSearch::kDPhyp, .join_search_details = &trace});
   ASSERT_TRUE(plan.ok()) << plan.status();
   EXPECT_EQ(trace.direct_reason, JoinSearchReason::kNone);
+  EXPECT_EQ(trace.trials, 1U);
+  EXPECT_GE(trace.provisional_ns, 0);
+  EXPECT_EQ(trace.replan_ns, 0);
   EXPECT_TRUE(trace.barriers.empty());
   EXPECT_TRUE(trace.regions.empty());
   EXPECT_EQ(trace.fallback_reason, JoinSearchReason::kNone);

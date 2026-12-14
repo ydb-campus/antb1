@@ -12559,13 +12559,8 @@ arrow::Result<LogicalPlan> BindAndOptimize(const sql::SelectStatement& stmt, con
       mode.join_order = JoinOrderSearch::kDPhyp;
       const auto order = estimates.overlap_reserved() ? SliceOrder::kRefined : SliceOrder::kBound;
       auto result = OptimizeBoundPlan(bound, mode, memory_fallback, order);
-      if (details != nullptr && details->direct_reason == JoinSearchReason::kNone) {
-        if (result.ok()) {
-          details->provisional_ns = elapsed(start);
-        } else if (order == SliceOrder::kRefined ||
-                   HasJoinOrder(bound.root, JoinOrderSource::kDPccp)) {
-          details->direct_reason = JoinSearchReason::kLimitBarrier;
-        }
+      if (result.ok() && details != nullptr && details->direct_reason == JoinSearchReason::kNone) {
+        details->provisional_ns = elapsed(start);
       }
       return result;
     }
