@@ -152,8 +152,12 @@ struct RowsOf {
 
 }  // namespace
 
-bool RowEstimates::ReserveOverlapScan(int64_t rows, int64_t parts) {
+bool RowEstimates::ReserveOverlapScan(int64_t rows, int64_t parts, bool defer) {
   if (rows <= 0 || parts <= 0 || rows > overlap_rows_left_ || parts > overlap_parts_left_) {
+    return false;
+  }
+  if (defer) {
+    overlap_deferred_ = true;
     return false;
   }
   overlap_rows_left_ -= rows;

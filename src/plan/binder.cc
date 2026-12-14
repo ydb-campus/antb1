@@ -9409,7 +9409,8 @@ std::vector<JoinStep> Binder::OrderConnectedBlock(const JoinBlock& block) const 
                       inputs);
   };
   // Begin with flat projection blocks, where every output dependency is available here.
-  if (options_.join_order == JoinOrderSearch::kGreedy || block.relations.size() < 3 ||
+  if (options_.join_order == JoinOrderSearch::kGreedy ||
+      options_.join_order == JoinOrderSearch::kDPhyp || block.relations.size() < 3 ||
       block.relations.size() > kSearchRelations || block.residuals.empty() ||
       shape_ != Shape::kProjection || !units_.empty() || !block.slot.empty() ||
       !row_tail_.empty() || !windows_.empty() || !correlated_filter_.empty()) {
@@ -9551,7 +9552,8 @@ std::optional<int64_t> Binder::EstimateKeyOverlap(const JoinBlock& block, const 
   const int64_t build_parts = build->table->num_parts();
   const int64_t rows = build->table->exact_row_count().value_or(0);
   if (probe_parts <= build_parts || probe_parts > kMaxProbeParts ||
-      !estimates_.ReserveOverlapScan(rows, build_parts)) {
+      !estimates_.ReserveOverlapScan(rows, build_parts,
+                                     options_.join_order == JoinOrderSearch::kDPhyp)) {
     return std::nullopt;
   }
 
@@ -10895,6 +10897,7 @@ LogicalNodePtr Binder::CoreTree(std::size_t b) {
         .keys = std::move(keys),
         .residual = std::move(residual),
         .build = step.build,
+        .deferred_order = step.deferred_order,
         .estimate = step.estimate,  // kept for the passes above (ADR 0026)
         .span = item.connector == sql::Connector::kFirst ? item.span : item.connector_span});
   }
@@ -12469,18 +12472,71 @@ arrow::Result<BoundBlock> BindBlock(const sql::SelectStatement& stmt, const Cata
   return finish(binder, std::move(result));
 }
 
-}  // namespace
-
-arrow::Result<LogicalPlan> Bind(const sql::SelectStatement& stmt, const Catalog& catalog,
-                                const BindOptions& options) {
-  const sql::SelectStatement folded = FoldDateCasts(stmt);  // the binder refers to it
-  ARROW_RETURN_NOT_OK(CheckSupported(folded));
+arrow::Result<LogicalPlan> BindFolded(const sql::SelectStatement& folded, const Catalog& catalog,
+                                      const BindOptions& options, RowEstimates& estimates) {
   ColumnIdSource ids;  // one per query: every block's columns are minted from it
-  RowEstimates estimates;
   ARROW_ASSIGN_OR_RAISE(BoundBlock bound,
                         BindBlock(folded, catalog, options, ids, estimates, /*ctes=*/nullptr,
                                   /*outer=*/nullptr));
   return ResolvePositions(bound.plan);  // the binder refers to columns by id (ADR 0022)
+}
+
+}  // namespace
+
+arrow::Result<LogicalPlan> Bind(const sql::SelectStatement& stmt, const Catalog& catalog,
+                                const BindOptions& options) {
+  const auto folded = FoldDateCasts(stmt);
+  ARROW_RETURN_NOT_OK(CheckSupported(folded));
+  RowEstimates estimates;
+  return BindFolded(folded, catalog, options, estimates);
+}
+
+arrow::Result<LogicalPlan> BindAndOptimize(const sql::SelectStatement& stmt, const Catalog& catalog,
+                                           const BindOptions& options,
+                                           LogicalPlan* memory_fallback) {
+  if (memory_fallback != nullptr) {
+    *memory_fallback = {};
+  }
+  JoinSearchStats local;
+  auto& stats = options.join_search_stats != nullptr ? *options.join_search_stats : local;
+  stats = {};
+  const auto folded = FoldDateCasts(stmt);
+  ARROW_RETURN_NOT_OK(CheckSupported(folded));
+  RowEstimates estimates;
+  auto mode = options;
+  if (mode.join_order == JoinOrderSearch::kDPhyp) {
+    mode.join_search_stats = &stats;
+    ARROW_ASSIGN_OR_RAISE(auto bound, BindFolded(folded, catalog, mode, estimates));
+    ARROW_RETURN_NOT_OK(RefuseWindowExecution(stmt));
+    // Close build decisions depend on a bounded read of the selected
+    // dimension. Leave that budget intact for the order it will refine.
+    if (estimates.overlap_deferred()) {
+      stats.unproved_order = true;
+    } else {
+      auto result = Optimize(bound, mode, memory_fallback);
+      if (result.ok()) {
+        return result;
+      }
+      if (!stats.NeedsLegacyPlan()) {
+        // Unnesting may encounter two refusals in a different order.
+        // Match the legacy span, without retrying internal errors.
+        const auto detail = GetSqlError(result.status());
+        if (!detail || detail->kind() != SqlErrorDetail::Kind::kUnsupported ||
+            !HasDeferredOrder(bound.root)) {
+          return result.status();
+        }
+      }
+    }
+    // Discard all regions together. Rebind with fresh IDs, retaining only
+    // diagnostics from the attempt. Optimize sets up its own execution retry.
+    stats.legacy_fallback = true;
+    stats.changed = 0;
+    mode.join_order = JoinOrderSearch::kDPccp;
+    mode.join_search_stats = nullptr;
+  }
+  ARROW_ASSIGN_OR_RAISE(auto bound, BindFolded(folded, catalog, mode, estimates));
+  ARROW_RETURN_NOT_OK(RefuseWindowExecution(stmt));
+  return Optimize(bound, mode, memory_fallback);
 }
 
 arrow::Status RefuseWindowExecution(const sql::SelectStatement& statement) {

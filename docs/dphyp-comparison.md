@@ -1,5 +1,12 @@
 # Post-unnesting join search comparison
 
+**Keep `cost` on DPccp.** [J10](#j10-primary-search) moves the opt-in cost search after unnesting
+and defers partial aggregate placement. It cuts planning time on dense joins and reduces work on
+selective existence tests. Many analytical statements still need a second bind, and moving a MARK
+or ONE-ROW join earlier can slow execution even when the intermediate result is smaller.
+
+## J9 second search
+
 [ADR 0044, J9](adr/0044-dphyp-join-order.md) adds an opt-in second search. Both arms start with the
 binder's cost plan. `dpccp` stops there for join enumeration and `dphyp` also searches the decorrelated
 plan. **Keep the default on DPccp.** Moving a selective existence check before a fan-out pays off on
@@ -8,7 +15,7 @@ ONE-ROW plan slower even when it correctly predicts fewer intermediate rows.
 
 ## Method
 
-The comparison uses J9 standalone static builds on top of `ec09e125` and the
+The initial comparison uses J9 standalone static builds on top of `ec09e125` and the
 [benchmark counters](benchmarks.md#comparing-join-orders). On each machine the two modes use the same
 binary and local Parquet files. Use a warm page cache, batches of 65,536, the default build ratio and
 `bench --plan-stats --tries 1`. Run one warm-up pair and five measured pairs per query, alternating
@@ -137,3 +144,107 @@ and the individual 10% plus 50 ms slowdown check are useful screens, but passing
 unchanged plans would be weak evidence for promotion. Repeat the comparison when the initial binder
 tree and aggregate placement change. Include MARK and ONE-ROW and check memory at matching limits before
 changing the default.
+
+## J10 primary search
+
+J10 starts from `cee29488` and uses the same [method](#method), hosts, data, settings and cases as J9.
+Only `dphyp` starts with a greedy multi-input order and delays partial aggregation until after search.
+A tie keeps that order. The `changed` counter measures replacements of the initial order within a
+mode. Physical plans can therefore differ between modes even with zero replacements.
+A planning fallback discards every winner in the statement and calls DPccp once. A query that
+completed a search in another branch before the fallback contributes to both counts.
+
+### Calibration
+
+In the first Linux run at SF100, query 13 of the first set slowed from 3.72 to 7.14 seconds.
+Pruning had discarded the right input's filtered row estimate. Deferred aggregate placement compared
+the unfiltered count with the filtered join output and rejected a useful partial aggregate.
+Preserving estimates across column pruning restores the partial and the original build side.
+In the five-pair rerun the medians were 3.99 s and 4.00 s. Tracked peak was 1,403 MB and 1,402 MB,
+respectively. The full 22-query rerun had no slowdowns exceeding both 10% and 50 ms.
+
+### Performance by workload
+
+The two analytical sets and the six-query SF100 sample are defined in
+[Analytical coverage and calibration](#analytical-coverage-and-calibration). The ratios use the
+geometric mean of per-query medians. A ratio below one favors DPhyp. Replans count statements
+that fell back to the binder's cost search before execution.
+
+| Host and set | Successful | Searched | Changed | Replans | Bind | Execution | Total | Peak |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Mac synthetic | 12 | 11 | 7 | 1 | 1.037 | 0.843 | 0.783 | 1.009 |
+| Linux synthetic | 12 | 11 | 7 | 1 | 1.171 | 0.887 | 0.877 | 0.937 |
+| Mac first SF0.1 | 22 | 3 | 0 | 10 | 1.121 | 0.997 | 1.002 | 1.000 |
+| Linux first SF100 | 22 | 3 | 0 | 10 | 1.190 | 0.999 | 1.000 | 1.000 |
+| Mac second SF1 | 99 | 3 | 2 | 88 | 1.079 | 0.997 | 1.002 | 1.004 |
+| Linux second SF1 | 99 | 3 | 2 | 88 | 1.101 | 1.001 | 1.006 | 1.003 |
+| Linux second SF100 sample | 6 | 3 | 1 | 3 | 1.332 | 1.013 | 1.017 | 1.002 |
+| Mac single-table control | 43 | 0 | 0 | 0 | 1.028 | 1.001 | — | 1.001 |
+
+All timed queries succeeded without an execution retry at the stated budgets. The single-table
+control measured timing and memory only. Neither host had an execution slowdown above both 10%
+and 50 ms in the final five-pair run. In the first Linux SF1 run, queries 44, 59 and 61 crossed
+that threshold. All three had already switched back to DPccp before execution. On repetition their
+medians went from 639 to 617, 339 to 341 and 236 to 241 ms respectively.
+
+In the 99-query set, each host replanned 86 statements because the initial order could not be
+verified and two because of the vertex limit. Only queries 13 and 91 retained a DPhyp replacement.
+At SF1 query 91 took 48.1 → 51.5 ms on the Mac and 70.9 → 78.7 ms on Linux. At SF100 it was
+the only replacement in the sample and took 137.3 → 147.9 ms. In contrast, the 22-query set kept
+the initial orders for all three completed searches and replanned ten statements.
+
+### Synthetic join costs
+
+Arrows run from DPccp to DPhyp for the [original cases](#original-synthetic-cases).
+Times are median execution in milliseconds. Peak is tracked memory in decimal MB.
+
+| Case | Mac ms | Linux ms | Mac MB | Linux MB |
+| --- | ---: | ---: | ---: | ---: |
+| 1 · SEMI, few | 10.56 → 5.21 | 43.35 → 27.37 | 7.67 → 5.36 | 23.53 → 21.21 |
+| 2 · SEMI, everyone | 12.32 → 11.50 | 56.54 → 54.00 | 17.68 → 14.39 | 57.10 → 45.49 |
+| 3 · ANTI, few | 13.54 → 11.39 | 49.21 → 49.24 | 16.52 → 16.64 | 57.01 → 48.60 |
+| 4 · ANTI, everyone | 13.59 → 2.44 | 56.68 → 21.36 | 18.72 → 4.81 | 57.64 → 5.34 |
+| 5 · SINGLE | 21.91 → 19.27 | 66.10 → 53.91 | 24.96 → 19.40 | 72.77 → 62.58 |
+| 6 · ONE-ROW | 10.60 → 12.79 | 39.95 → 39.95 | 14.91 → 17.29 | 43.85 → 52.56 |
+| 11 · LEFT | 17.71 → 17.44 | 48.16 → 47.77 | 17.30 → 17.30 | 55.20 → 51.02 |
+| 12 · MARK | 12.22 → 25.53 | 48.05 → 62.51 | 17.74 → 15.53 | 56.72 → 51.52 |
+
+The Mac profiles reproduce J9's intermediate counts. In case 1 the estimated join outputs fell from
+8,000,000 to 41,000 rows, the observed outputs from 93,383 to 41,000, and the hash build inputs
+from 101,000 to 2,000. Each order built once on each side. In case 4 two right builds replaced one
+left and one right build, eliminating 4,000,000 output rows. SINGLE, ONE-ROW and MARK all reduced
+both estimated and observed intermediate rows from 8,000,000 to 4,100,000. Only SINGLE consistently
+improved execution. A smaller output can still cost more to carry through the next join.
+
+### Dense joins and memory
+
+The memo sizes and work bounds are unchanged from J9. The 12-input search visits 261,625 pairs,
+uses 788,970 work units and retains 4,095 entries. At 13 inputs the planner stops before allocating
+a memo and rebinds once. Bind time includes the entire planning fallback.
+
+| Inputs | Mac bind ms | Linux bind ms | DPhyp pass ms, Mac / Linux |
+| ---: | ---: | ---: | ---: |
+| 6 | 0.22 → 0.23 | 0.98 → 0.95 | 0.06 / 0.28 |
+| 10 | 3.04 → 1.59 | 9.83 → 8.56 | 1.39 / 7.64 |
+| 12 | 26.08 → 8.49 | 47.04 → 33.27 | 8.26 / 32.16 |
+| 13 | 0.24 → 0.34 | 1.17 → 1.42 | 0.01 / 0.04 |
+
+On ties, cases 7–9 kept the greedy order. Identical join counts and work estimates hid a difference
+in simultaneously live builds. With 12 aliases the Mac peak rose from 19 to 46 kB. In the first sweep,
+the 10- and 12-input queries failed only under DPhyp at 24 and 32 KiB. At 40 KiB only the 12-input case
+still failed. Retrying the same order would make the same allocations, including when a different
+branch supplied the pre-search retry plan.
+
+The session now constructs a DPccp plan on demand for the single memory retry when the saved plan
+would still use that initial order. The repeated Mac sweep covered all 12 cases at 24, 32, 40, 48
+and 64 KiB and at 1, 2, 4, 8, 12, 16, 20, 24 and 32 MiB. No budget produced a new out-of-memory
+failure. Both modes completed every case from 8 MiB. Session tests cover the tie alone, the tie
+in one branch of a union with a changed order in another branch, and execution under profiling.
+
+### Default decision
+
+The final runs pass the execution-time screens in [ADR 0044](adr/0044-dphyp-join-order.md#performance)
+and the matched memory sweep. The small number of analytical plans changed, frequent second binds
+and the MARK slowdown make this insufficient evidence for promotion. Keep the existing limits and
+`cost` default. Before another review, measure how often a cheaper safe initial order can avoid
+rebinding, and price the cost of carrying marks and scalar results through a fan-out.

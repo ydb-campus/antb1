@@ -267,6 +267,23 @@ class Orderer {
   }
 
   std::vector<JoinStep> Order() {
+    if (search_ == JoinOrderSearch::kDPhyp) {
+      if (relations_.size() == 2) {
+        // Same orientation as Searcher::Emit, without constructing a memo.
+        // Largest-first here would silently change an explicit build ratio.
+        const std::size_t left = relations_[0].rows && !relations_[1].rows ? 1U : 0U;
+        const std::size_t right = 1 - left;
+        joined_[left] = true;
+        const auto rows = JoinRowsOf(edges_, Rows(left), Rows(right), Crossing(right));
+        return {Add({.index = left}, right, rows, relations_[left].rows)};
+      }
+      auto steps = Greedy();
+      if (!steps.empty() && relations_.size() <= kSearchRelations) {
+        // Larger components use this same greedy order even in DPccp.
+        steps.back().deferred_order = true;
+      }
+      return steps;
+    }
     if (search_ != JoinOrderSearch::kGreedy && relations_.size() >= 2 &&
         relations_.size() <= kSearchRelations) {
       Searcher searcher(relations_, edges_, cost_inputs_);

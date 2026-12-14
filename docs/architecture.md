@@ -39,7 +39,7 @@ Responsibilities:
 - `plan`: logical types and their Arrow mapping, the `plan::Table` interface, the case-insensitive `Catalog`, the binder
   with exact literal folding (`binder.h`, `literal.h`) and its private name scopes (`src/plan/scope.h`: the bindings of
   a query block and the name rules of [ADR 0022](adr/0022-joins-and-query-blocks.md)) and join order
-  (`src/plan/join_order.h`). DPccp searches connected blocks of up to 12 relations. Larger blocks use a greedy
+  (`src/plan/join_order.h`). By default DPccp searches connected blocks of up to 12 relations. Larger blocks use a greedy
   left-deep order. Within each search, `join_graph.h` identifies input occurrences and predicates.
   `join_statistics.h` provides row counts, ranges and distinct-count estimates. `join_cost.h` prices each split
   and separately estimates the rows used to choose the build side. These private interfaces are shared under
@@ -77,17 +77,26 @@ Responsibilities:
   The memo distinguishes applied operators, visible inputs and marks, estimated
   rows and whether the probe can stream. Both searches keep the original tree unless they find a strictly
   cheaper complete plan.
-  With `--join-order dphyp`, `post_unnesting_search.cc` takes the binder's cost plan through unnesting,
-  group-filter pushdown, pruning and the dependency check before starting a second search. It tries
-  the largest eligible join region through direct projections. When a region is ineligible it looks
-  for independent regions below safe consumers. LIMIT, windows, unsafe expressions, order-sensitive
-  aggregates and guarded builds stop the walk. A single INNER keeps its binder build side. Search
-  allows up to 12 inputs, one million work units and 65,536 memo entries per region. Exceeding a limit keeps
-  the incoming tree for that region. Sharing checks protect reusable aggregates. A change refreshes
-  column demand before UNION aggregate placement. The tree from before the search remains available
-  for the existing single logical retry on a memory failure or rejected guarded build.
+  The session calls `BindAndOptimize` for queries, plans and benchmarks. With `--join-order dphyp`,
+  the binder constructs greedy multi-input blocks and keeps DPccp's binary orientation without a memo.
+  Unnesting, arithmetic normalization, pruning, group-filter pushdown and the dependency check precede
+  join search. In `post_unnesting_search.cc` the planner tries the largest eligible join region through
+  direct projections. When a region is ineligible it looks for independent regions below safe consumers.
+  LIMIT, windows, unsafe expressions, order-sensitive aggregates and guarded builds stop the walk.
+  A single INNER keeps its binder build side. A tie keeps the initial order.
+  Search allows up to 12 inputs, one million work units and 65,536 memo entries per region.
+  A limit, a missing complete plan or an unverified initial order discards all choices for the statement.
+  This includes a provisional estimate that could reverse a declined parent join's build and expose a
+  failing sibling. A close build that needs a bounded key scan leaves the read budget to the final bind.
+  In each case the statement planner binds once more with DPccp and fresh IDs. It also checks unnesting
+  refusals against the original traversal when the provisional order could change the reported span.
+  After a successful search, aggregate placement checks the normalized expressions against unmatched rows,
+  allocates fresh IDs and refreshes column demand before UNION placement. Sharing checks protect reusable
+  aggregates throughout. The pre-search tree is available for a single execution retry if the plan changed.
+  If a bounded execution runs out of memory and the retry would still contain a provisional greedy order,
+  the session builds a DPccp plan on demand for that same retry. A guarded build rejection keeps the saved plan.
   `cost` (the default) and `dpccp` keep the binder search alone. `greedy` retains its existing order.
-  See the [J9 comparison](dphyp-comparison.md) and [benchmark counters](benchmarks.md#comparing-join-orders).
+  See the [measurements](dphyp-comparison.md) and [benchmark counters](benchmarks.md#comparing-join-orders).
   For a close hash-build decision in a fact-led join chain,
   the binder can scan a small filtered dimension's key and predicate columns and compare the selected keys with
   the fact row groups' footer ranges. Each bind allows up to 100,000 dimension rows and four dimension row groups
@@ -185,7 +194,8 @@ steps (only step 7 uses more than one thread):
    below it) count against the depth limit too. Syntax outside the
    grammar is a `kUnsupported` error with the span of the offending token. The engine converts a parse error with
    `plan::ToArrowStatus` into an `arrow::Status` that carries a `SqlErrorDetail`.
-4. Bind (`plan::Bind`): what the binder does not answer yet (an `IN` subquery outside a condition of `WHERE`, of an
+4. Binding starts in `plan::BindAndOptimize`. What the binder does not answer yet
+   (an `IN` subquery outside a condition of `WHERE`, of an
    inner `ON` or of `HAVING` and outside a `CASE WHEN` of a select item, `GROUP BY` key, aggregate argument or `ORDER
    BY` item (the parser refuses the quantified comparisons other than `= ANY`, `= SOME`, `<> ALL` and `!= ALL`, which
    it reads as IN and NOT IN); a scalar subquery or an `EXISTS`
@@ -240,7 +250,7 @@ steps (only step 7 uses more than one thread):
    product ([ADR 0040](adr/0040-nested-loop-joins.md)): a relation the keys leave out that is a sub-plan of exactly one
    row (an aggregate without groups) that no key, no residual and no conjunct of its own branch reads joins above the
    others as a one-row join, and the parts the keys connect are crossed left-deep, each the build of an inner join
-   without keys (a nested loop), the largest part the probe. The relations of a part join in the tree a cost search
+   without keys (a nested loop), the largest part the probe. By default the relations join in the tree a cost search
    chooses from the footer row counts, integer ranges and distinct-count hints (`src/plan/join_order.h`; left-deep and
    greedy beyond 12 relations), each join building on its right input unless the estimates make that side decisively the
    larger. `HAVING` binds the same way against the aggregation's output and becomes a `Compute` of its operands and a
@@ -280,17 +290,20 @@ steps (only step 7 uses more than one thread):
    a single ordinary equality on the NULL-supplying input of a left join can instead turn both joins into inner
    joins and build from the restricted input. The estimate must predict a build no larger than half the smaller
    of the original inputs. If the build exceeds that bound at runtime, the session discards the attempt and
-   retries the original order, including for queries with no memory limit;
-   `Limit` below `Project`; a grouped aggregate computed as partials on one input of its join, where the gate admits
-   it (ADR 0032's G2b); integer arithmetic in every `Compute` and join residual as DuckDB's expression rewriter
+   retries the original order, including for queries with no memory limit.
+   `Limit` moves below `Project`. Except in `dphyp`, eligible grouped aggregates become partials on one input
+   of a join here (ADR 0032's G2b). The optimizer rewrites integer arithmetic in every `Compute` and join
+   residual as DuckDB's expression rewriter
    computes it (the constants of a `+` or `*` chain first and folded, `x + 0` as `x`: docs/sql-subset.md; the binder
-   reads the same rewrite before it moves a comparison's constants or rewrites a `SUM`); and projection pruning (a
+   reads the same rewrite before it moves a comparison's constants or rewrites a `SUM`). Projection pruning follows (a
    `Scan` reads only the fields used above it; a `Join` asks both
    inputs for what is used above it plus its keys and residuals; a `Project`, a `UnionAll` and a `SetOperation`
    keep every output, each asking its inputs for the columns it maps). Integer/DATE key equalities then move below
    grouping and direct projections, and grouped-input restrictions propagate across compatible join keys (only
    from the preserved side of a LEFT join). Limits, windows, grouping sets and potentially failing computations
    remain barriers; new filters over `UNION ALL` use its branch rule. Pruning runs again to refresh column demand.
+   After this second pruning pass and the dependency check, `dphyp` searches for a join order and applies
+   deferred partial aggregation to the resulting tree.
    The optimizer can turn a left equijoin into an inner join when a filter directly above it rejects the rows
    padded with NULLs and neither the filter nor the inputs can raise a value error. A selective join on the
    preserved input can move below this filter first. The optimizer then moves right-only conjuncts into the

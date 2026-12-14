@@ -27,6 +27,13 @@ namespace antb1::plan {
 arrow::Result<LogicalPlan> Bind(const sql::SelectStatement& stmt, const Catalog& catalog,
                                 const BindOptions& options = {});
 
+// Plan a complete statement, including window refusals and optimization.
+// Only this entry point has the original AST for a single legacy replan
+// when post-unnesting search cannot finish or validate the initial order.
+arrow::Result<LogicalPlan> BindAndOptimize(const sql::SelectStatement& stmt, const Catalog& catalog,
+                                           const BindOptions& options = {},
+                                           LogicalPlan* memory_fallback = nullptr);
+
 // Refuse deferred window forms in the original AST, including unused CTE bodies, after Bind
 // and before Optimize. W2 whole-partition aggregates, W3 RANK and W4 ROWS prefixes execute;
 // no option enables deferred forms.

@@ -4421,6 +4421,21 @@ TEST(BinderTest, RefinesCloseBuildSideFromSelectedKeyOverlap) {
   }
   EXPECT_EQ(regions->reads() - initial_reads, kBranchCount - 1);
 
+  // The tentative order cannot spend the shared read budget or leave
+  // the final order without the four measured build choices.
+  const auto branches = sql::Parse(union_sql);
+  ASSERT_TRUE(branches.has_value());
+  const auto control = BindAndOptimize(*branches, catalog);
+  ASSERT_TRUE(control.ok()) << control.status();
+  const int before_deferred = regions->reads();
+  JoinSearchStats stats;
+  const auto deferred = BindAndOptimize(
+      *branches, catalog, {.join_order = JoinOrderSearch::kDPhyp, .join_search_stats = &stats});
+  ASSERT_TRUE(deferred.ok()) << deferred.status();
+  EXPECT_TRUE(stats.legacy_fallback);
+  EXPECT_EQ(Explain(*deferred), Explain(*control));
+  EXPECT_EQ(regions->reads() - before_deferred, kBranchCount - 1);
+
   ASSERT_TRUE(
       catalog.Register("next_products", std::make_shared<FakeTable>(products_schema, 1'200)).ok());
   const auto reuse = sql::Parse(

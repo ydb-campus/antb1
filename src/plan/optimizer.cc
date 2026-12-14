@@ -1832,8 +1832,12 @@ struct Pruner {
       CollectColumnIds(*conjunct, reads);
       needed.insert(reads.begin(), reads.end());
     }
-    const LogicalNodePtr with = Make(std::move(out));
-    return WithInputs(*with, {Prune(join.left, needed), Prune(join.right, needed)});
+    // Pruning preserves input cardinality. WithInputs would invalidate
+    // the filtered right estimate on a pointer change, so the deferred
+    // placement gate would compare unfiltered rows with filtered output.
+    out.left = Prune(join.left, needed);
+    out.right = Prune(join.right, needed);
+    return Make(std::move(out));
   }
   LogicalNodePtr operator()(const DependentJoinNode& /*join*/) const {
     // Prune nothing through a dependent join: its right input reads columns of its left input as
@@ -3095,21 +3099,26 @@ arrow::Result<LogicalPlan> Optimize(const LogicalPlan& plan, const BindOptions& 
   // pruned (ADR 0036's X7a); before ExchangeAggregates, whose gate reads the unions' estimates.
   root = FilterIntoUnionBranches(root);
   root = LimitBelowProject(DependentKeys(CountStarToRowCount(root), /*limited=*/false));
-  // A grouped aggregate computed on one input of the join it reads, where the gate admits it
-  // (docs/adr/0032-aggregate-placement.md's G2b). After the unnesting, so that a correlated
-  // subquery's own aggregate is a candidate too, and before Prune, which then drops the columns
-  // the aggregated side no longer has to carry.
-  const ColumnId last = MaxColumnId(*root);
+  // DPccp and greedy keep the original G2b placement before normalization.
+  // DPhyp must see the whole join region before a partial fixes its order.
+  const bool deferred = options.join_order == JoinOrderSearch::kDPhyp;
   SharingEstimates estimates;
-  ColumnId last_exchanged = last;
-  PushdownState exchange_state;
-  root = PreserveSharedAggregates(root, estimates, exchange_state, [&](const PushdownState& state) {
-    last_exchanged = last;
-    return ExchangeAggregates(root, last_exchanged, state.preserve);
-  });
-  // Integer arithmetic as DuckDB computes it (rule 6): after every rule that reads expressions, so
-  // that none meets a rewritten one, and before Prune, which then drops a column that a rewritten
-  // expression no longer reads.
+  ColumnId last_exchanged = MaxColumnId(*root);
+  const auto exchange = [&](const LogicalNodePtr& input) {
+    const ColumnId last = last_exchanged;
+    PushdownState exchange_state;
+    return PreserveSharedAggregates(
+        input, estimates, exchange_state, [&](const PushdownState& state) {
+          last_exchanged = last;
+          return ExchangeAggregates(
+              input, last_exchanged, state.preserve,
+              deferred ? ExchangeMode::kAfterSearch : ExchangeMode::kOriginal);
+        });
+  };
+  if (!deferred) {
+    root = exchange(root);
+  }
+  // Normalize before pruning so a rewritten expression can drop an input.
   root = RewriteArithmeticIn(root);
   const std::vector<ColumnId> output = OutputIds(*root);
   root = Prune(root, Needed(output.begin(), output.end()));
@@ -3131,25 +3140,37 @@ arrow::Result<LogicalPlan> Optimize(const LogicalPlan& plan, const BindOptions& 
   // Keep the post-pushdown tree intact for the single execution retry.
   // Each sharing trial starts there, including its original column demand.
   auto ordered = root;
-  if (options.join_order == JoinOrderSearch::kDPhyp) {
-    auto* stats = options.join_search_stats;
+  if (deferred) {
+    JoinSearchStats local;
+    auto search_options = options;
+    auto& stats = options.join_search_stats != nullptr ? *options.join_search_stats : local;
+    search_options.join_search_stats = &stats;
     using Clock = std::chrono::steady_clock;
-    const auto start = stats != nullptr ? Clock::now() : Clock::time_point{};
+    const auto start = Clock::now();
     PushdownState search_state;
     ordered =
         PreserveSharedAggregates(root, estimates, search_state, [&](const PushdownState& state) {
-          if (stats != nullptr) {
-            stats->changed = 0;
-          }
-          auto next = SearchJoinRegions(root, join_estimates, options, state.preserve);
+          stats.changed = 0;
+          auto next = SearchJoinRegions(root, join_estimates, search_options, state.preserve);
           return next == root ? root : Prune(next, Needed(output.begin(), output.end()));
         });
-    if (stats != nullptr) {
-      stats->search_ns =
-          std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
-      if (ordered == root) {
-        stats->changed = 0;
-      }
+    stats.search_ns =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
+    if (stats.NeedsLegacyPlan()) {
+      // Only the statement planner has the SQL needed to repeat binding.
+      // Never hand an unchecked initial order to a direct Optimize caller.
+      stats.changed = 0;
+      return arrow::Status::Invalid("join search requires a DPccp replan via BindAndOptimize");
+    }
+    if (ordered == root) {
+      stats.changed = 0;
+    }
+    // Keep IDs of pruned columns reserved as well as those in the winner.
+    // Recheck aggregate safety on the normalized inputs. Each sharing
+    // trial starts with the same fresh ID range.
+    last_exchanged = std::max(last_exchanged, MaxColumnId(*ordered));
+    if (auto placed = exchange(ordered); placed != ordered) {
+      ordered = Prune(placed, Needed(output.begin(), output.end()));
     }
   }
   PushdownState union_state;
@@ -3164,7 +3185,7 @@ arrow::Result<LogicalPlan> Optimize(const LogicalPlan& plan, const BindOptions& 
   if (candidate == ordered && reconsider_groups) {
     candidate = PreferGroupedBuild(ordered, filters, options.build_side_ratio);
   }
-  if (reconsider_groups) {
+  if (reconsider_groups && !deferred) {
     // A reader's equality can reach its lookup scan only after group-filter pushdown. Retry just
     // the placements whose estimates now use that restriction.
     const ColumnId last_filtered = MaxColumnId(*candidate);
@@ -3173,7 +3194,7 @@ arrow::Result<LogicalPlan> Optimize(const LogicalPlan& plan, const BindOptions& 
         candidate, estimates, filtered_exchange, [&](const PushdownState& state) {
           ColumnId last_partial = last_filtered;
           return ExchangeAggregates(candidate, last_partial, state.preserve,
-                                    /*filtered_lookups_only=*/true);
+                                    ExchangeMode::kFilteredLookups);
         });
   }
   candidate = RewriteAggregateWindow(candidate);

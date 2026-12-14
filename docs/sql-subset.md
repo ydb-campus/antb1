@@ -1529,16 +1529,21 @@ value is a `Join ONE-ROW` there, and the conjunct that holds it a `Compute` of w
 | --- | --- |
 | `cost` (default) | The binder uses DPccp for each eligible inner join block, with the greedy fallback described below. |
 | `dpccp` | Explicitly selects the current `cost` path for comparison. |
-| `dphyp` | Starts with the same plan, then searches eligible regions after unnesting and filter pushdown. |
+| `dphyp` | Starts multi-input blocks with a greedy order. Searches after unnesting and filter pushdown, before partial aggregate placement. |
 | `greedy` | Uses the binder's greedy rule for all blocks. |
 
 With `--join-order dphyp`, a join introduced by a subquery can move across an independent inner join.
-For example, an `EXISTS` check can run before a join that produces many copies of each probe row. The
-search keeps the complete original order for a region when it cannot prove an alternative safe, reaches
-a search limit or finds no cheaper complete plan. Compare `explain --join-order dpccp` and
-`explain --join-order dphyp` on the same query to see whether its plan changed. The extra search can
-run below a sort. As with any change of plan, rows tied on all `ORDER BY` keys may appear in a different
-order. Include a unique tie-breaker when comparing ordered results. LIMIT and OFFSET stop the extra search.
+For example, an `EXISTS` check can run before a join that produces many copies of each probe row. A tie
+keeps the initial order. The planner can search independent children of an ineligible region. If it
+cannot verify a provisional order, reaches a search limit or finds no complete plan, it replans the
+statement once with `dpccp`. A separate execution retry can use the pre-search plan. After a memory
+failure, if that retry would still use a provisional greedy order, the session builds a DPccp plan
+on demand for the retry.
+
+Compare `explain --join-order dpccp` and `explain --join-order dphyp` on the same query to see whether
+its plan changed. The search can run below a sort. As with any change of plan, rows tied on all
+`ORDER BY` keys may appear in a different order. Include a unique tie-breaker when comparing ordered
+results. LIMIT and OFFSET stop the search.
 
 The binder's cost search chooses the order and tree shape from footer metadata only (row counts, and
 each key's domain from the parts' integer ranges capped at their non-NULL rows, else their distinct-count hints).
@@ -2263,7 +2268,7 @@ are not prerequisites for using the 2.0 oracle. Intentional differences are regi
   table. The cost counts the rows each join produces and the rows it has to hold to produce them; it does not count
   the scans, which every order pays alike. A block of more than 12 relations keeps ADR 0022's older rule, the
   largest relation probing and the smallest join next, which `--join-order greedy` also selects for any block.
-  `--join-order dpccp` explicitly selects the same search as `cost`. `--join-order dphyp` additionally searches the
+  `--join-order dpccp` explicitly selects the same search as `cost`. `--join-order dphyp` moves the cost search to the
   logical plan after unnesting, where joins from different query blocks can participate in the same search.
 - The estimates behind that order account for the conjuncts routed to each relation, from the row counts, minimums,
   maximums and null counts in the Parquet footers, with a documented default factor for every condition the footers

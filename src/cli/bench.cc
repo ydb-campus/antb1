@@ -42,15 +42,16 @@ std::string Seconds(double seconds) { return std::format("{:.6f}", seconds); }
 // Keep this independent of EXPLAIN. Per-operator profiling changes execution
 // time and can expose expressions, while these counters contain no query data.
 std::string PlanStatsJson(const engine::QueryResult& result, const plan::JoinSearchStats& stats) {
-  return std::format(R"({{"parse_ns": {}, "bind_ns": {}, "search_ns": {}, "execute_ns": {}, )"
-                     R"("peak_memory": {}, "retried": {}, "pairs": {}, "work": {}, "entries": {}, )"
-                     R"("completed": {}, "changed": {}, "declined": {}, "no_plan": {}, )"
-                     R"("vertex_limit": {}, "work_limit": {}, "memo_limit": {}}})",
-                     result.timings.parse.count(), result.timings.bind.count(), stats.search_ns,
-                     result.timings.execute.count(), result.peak_memory, result.retried,
-                     stats.pairs, stats.work, stats.entries, stats.completed, stats.changed,
-                     stats.declined, stats.no_plan, stats.vertex_limit, stats.work_limit,
-                     stats.memo_limit);
+  return std::format(
+      R"({{"parse_ns": {}, "bind_ns": {}, "search_ns": {}, "execute_ns": {}, )"
+      R"("peak_memory": {}, "retried": {}, "legacy_fallback": {}, "unproved_order": {}, )"
+      R"("pairs": {}, "work": {}, "entries": {}, )"
+      R"("completed": {}, "changed": {}, "declined": {}, "no_plan": {}, )"
+      R"("vertex_limit": {}, "work_limit": {}, "memo_limit": {}}})",
+      result.timings.parse.count(), result.timings.bind.count(), stats.search_ns,
+      result.timings.execute.count(), result.peak_memory, result.retried, stats.legacy_fallback,
+      stats.unproved_order, stats.pairs, stats.work, stats.entries, stats.completed, stats.changed,
+      stats.declined, stats.no_plan, stats.vertex_limit, stats.work_limit, stats.memo_limit);
 }
 
 // Both arrays use the same query and try indices. A failure on any try

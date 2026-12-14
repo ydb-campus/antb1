@@ -45,7 +45,8 @@ struct JoinStep {
   // input's by more than `build_side_ratio` (ADR 0026). An unknown estimate on either side keeps
   // the right: unknown must never read as small.
   BuildSide build = BuildSide::kRight;
-  int64_t estimate = 0;  // the rows this join outputs, estimated and saturated
+  int64_t estimate = 0;         // the rows this join outputs, estimated and saturated
+  bool deferred_order = false;  // a provisional multi-input order awaiting a legality check
 };
 
 // The first relation, in FROM order, that the edges do not connect to relation 0, or std::nullopt
@@ -75,7 +76,8 @@ std::optional<std::size_t> FirstUnconnected(std::size_t relations, std::span<con
 // narrows the pair once. Ties keep the plan found first, and the subsets are
 // visited in a fixed order, so the choice is a function of the relations and the edges alone.
 //
-// With `kGreedy`, or above kSearchRelations relations, ADR 0022's rule instead:
+// With `kGreedy`, above kSearchRelations relations, or for DPhyp's multi-input seed, ADR 0022's
+// rule instead. A two-input DPhyp seed has no grouping decision and keeps DPccp's orientation.
 //   1. The probe, first, is the relation with the most rows (unknown counts as the most).
 //   2. Then, of the relations with an edge to those already joined, the one with the smallest
 //      estimate joins next. Its edges to them all become its keys, so the edge that closes a cycle

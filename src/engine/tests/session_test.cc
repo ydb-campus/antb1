@@ -1276,6 +1276,54 @@ TEST_F(SessionTest, DPhypRetriesTheInitialJoinOrderWhenThePreservedBuildDoesNotF
   EXPECT_EQ(Rows(*result), (std::vector<std::vector<std::string>>(10, {"kept"})));
 }
 
+TEST_F(SessionTest, DPhypRetriesWithDPccpWhenTheTiedGreedyOrderExceedsTheBudget) {
+  // Every alias has the same ten distinct keys. Every order costs the same,
+  // but the greedy chain retains more simultaneous builds than the DPccp tree.
+  std::string sql = "SELECT COUNT(*) FROM t a0";
+  for (int i = 1; i < 10; ++i) {
+    sql += std::format(" JOIN t a{0} ON a0.AdvEngineID = a{0}.AdvEngineID", i);
+  }
+  for (const bool changed_branch : {false, true}) {
+    SCOPED_TRACE(changed_branch);
+    if (changed_branch) {
+      // The second branch supplies a pre-search retry, but that retry
+      // still has the same high peak in the first branch.
+      sql +=
+          " UNION ALL SELECT COUNT(*) FROM t a JOIN t b ON a.EventDate = b.EventDate "
+          "WHERE EXISTS (SELECT 1 FROM t c WHERE c.AdvEngineID = a.AdvEngineID)";
+    }
+    auto control = Session::Make({.join_order = plan::JoinOrderSearch::kDPccp}).ValueOrDie();
+    ASSERT_TRUE(control->RegisterParquet("t", {path_}).ok());
+    const auto baseline = control->ExplainAnalyze(sql);
+    ASSERT_TRUE(baseline.ok()) << baseline.status();
+    const auto expected = control->Execute(sql);
+    ASSERT_TRUE(expected.ok()) << expected.status();
+    ASSERT_EQ(expected->table->num_rows(), changed_branch ? 2 : 1);
+    const auto expected_rows = Rows(*expected);
+    EXPECT_EQ(expected_rows.front().front(), "10");
+
+    const auto limit = std::max(expected->peak_memory, baseline->peak_memory);
+    auto session =
+        Session::Make({.memory_limit = limit, .join_order = plan::JoinOrderSearch::kDPhyp})
+            .ValueOrDie();
+    ASSERT_TRUE(session->RegisterParquet("t", {path_}).ok());
+    {
+      plan::JoinSearchStats stats;
+      const auto result = session->Execute(sql, &stats);
+      ASSERT_TRUE(result.ok()) << result.status();
+      EXPECT_EQ(stats.completed, changed_branch ? 2U : 1U);
+      EXPECT_EQ(stats.changed, changed_branch ? 1U : 0U);
+      EXPECT_TRUE(result->retried);
+      EXPECT_EQ(Rows(*result), Rows(*expected));
+    }  // Release the result so the profiled run gets the same budget.
+    const auto profile = session->ExplainAnalyze(sql);
+    ASSERT_TRUE(profile.ok()) << profile.status();
+    EXPECT_EQ(profile->rows, baseline->rows);
+    EXPECT_EQ(FormatPhysicalPlan(profile->output, *profile->root),
+              FormatPhysicalPlan(baseline->output, *baseline->root));
+  }
+}
+
 // Every query shape of the grammar runs; results carry the output names (also as the table's
 // field names) and types.
 TEST_F(SessionTest, ExecutesAggregatesProjectionsFiltersAndLimits) {

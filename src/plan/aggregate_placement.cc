@@ -21,7 +21,9 @@
 #include "antb1/plan/optimizer.h"
 
 #include "compute_safety.h"
+#include "join_region.h"
 #include "join_statistics.h"
+#include "logical_plan_internal.h"
 #include "predicate_domain.h"
 #include "strictness.h"
 
@@ -58,11 +60,14 @@ struct Below {
 // the one carrying every aggregate call's argument, which is decided per join. So this yields a
 // candidate and is asked where to go next.
 template <class F>
-void EachBelowAggregate(const LogicalNodePtr& input, const F& candidate) {
+void EachBelowAggregate(const LogicalNodePtr& input, bool after_search, const F& candidate) {
   Below out;
   LogicalNodePtr node = input;
   while (node != nullptr) {
     if (const auto* join = std::get_if<JoinNode>(node.get())) {
+      if (after_search && GuardedJoin(*join)) {
+        return;
+      }
       out.node = node;
       out.join = join;
       out.path.push_back(node);
@@ -72,6 +77,16 @@ void EachBelowAggregate(const LogicalNodePtr& input, const F& candidate) {
         return;  // the candidate was refused, and a deeper one reads through it
       }
       node = *left ? join->left : join->right;
+      continue;
+    }
+    // A search winner can restore the old column order with a projection.
+    // Everything on this path reads by ID. Only a projection that defines
+    // no new IDs or constants can disappear with the partial's old inputs.
+    if (const auto* project = DirectProject(node);
+        after_search && project != nullptr &&
+        std::ranges::equal(project->columns, project->ids, {}, &BoundColumn::id)) {
+      out.path.push_back(node);
+      node = project->input;
       continue;
     }
     const auto* compute = std::get_if<ComputeNode>(node.get());
@@ -458,6 +473,19 @@ void Add(std::vector<ColumnId>& out, ColumnId id) {
   }
 }
 
+// A partial can see groups the join would discard, and the final aggregate
+// combines partials in a different order. COUNT only observes NULLs.
+bool SafePartial(const GroupAggregateNode& group) {
+  return std::ranges::all_of(group.aggregates,
+                             [](const AggregateCall& call) {
+                               return !CanFailOnGroup(call) &&
+                                      (call.kind == AggKind::kCount || !call.arg ||
+                                       call.arg->type != LogicalType::kDouble);
+                             }) &&
+         std::ranges::none_of(
+             group.keys, [](const BoundColumn& key) { return key.type == LogicalType::kDouble; });
+}
+
 // The placement at one candidate join, or none where any of ADR 0032's legality conditions fails
 // there. `aggregate` is the node `below` was walked from.
 std::optional<AggregatePlacement> PlacementAt(const LogicalNodePtr& node,
@@ -576,16 +604,7 @@ std::optional<AggregatePlacement> PlacementAt(const LogicalNodePtr& node,
   }
   out.groups = DistinctValues(*aggregated_side, out.pre_grouping);
   if (Judge(out) == AggregatePlacement::Verdict::kNoReduction && join.kind == JoinKind::kInner &&
-      out.rows_below && *out.rows_below > 0 && out.rows_now &&
-      std::ranges::all_of(aggregate->aggregates,
-                          [](const AggregateCall& call) {
-                            return !CanFailOnGroup(call) &&
-                                   (call.kind == AggKind::kCount || !call.arg ||
-                                    call.arg->type != LogicalType::kDouble);
-                          }) &&
-      std::ranges::none_of(aggregate->keys, [](const BoundColumn& key) {
-        return key.type == LogicalType::kDouble;
-      })) {
+      out.rows_below && *out.rows_below > 0 && out.rows_now && SafePartial(*aggregate)) {
     if (const auto slice = EstimateLookupSlice(*aggregated_side, out.pre_grouping);
         slice && slice->estimated_rows > *out.rows_below) {
       auto domains = EachDistinctValues(*aggregated_side, out.pre_grouping);
@@ -615,19 +634,21 @@ std::optional<AggregatePlacement> PlacementOf(const LogicalNodePtr& node) {
   }
   std::optional<AggregatePlacement> nearest;
   std::optional<AggregatePlacement> best;
-  EachBelowAggregate(aggregate->input, [&](const Below& below) -> std::optional<bool> {
-    std::optional<AggregatePlacement> here = PlacementAt(node, *aggregate, below);
-    if (!here.has_value()) {
-      return std::nullopt;  // refused here, and a deeper partial would have to pass through this
-    }
-    if (!nearest.has_value()) {
-      nearest = here;
-    }
-    if (Admitted(here->verdict)) {
-      best = here;  // the deepest so far: the walk only ever goes down
-    }
-    return here->left_is_aggregated;
-  });
+  EachBelowAggregate(
+      aggregate->input, /*after_search=*/false, [&](const Below& below) -> std::optional<bool> {
+        std::optional<AggregatePlacement> here = PlacementAt(node, *aggregate, below);
+        if (!here.has_value()) {
+          return std::nullopt;  // refused here, and a deeper partial would have to pass through
+                                // this
+        }
+        if (!nearest.has_value()) {
+          nearest = here;
+        }
+        if (Admitted(here->verdict)) {
+          best = here;  // the deepest so far: the walk only ever goes down
+        }
+        return here->left_is_aggregated;
+      });
   return best.has_value() ? best : nearest;
 }
 
@@ -635,22 +656,24 @@ std::optional<AggregatePlacement> PlacementOf(const LogicalNodePtr& node) {
 // EXPLAIN, because the note is keyed by the aggregate node and appends; the rewrite wants the
 // others as fallbacks, since the deepest can be admitted and still decline to build -- and then
 // leaving the plan alone would lose a nearer rewrite that was both admitted and buildable.
-std::vector<AggregatePlacement> AdmittedPlacements(const LogicalNodePtr& node) {
+std::vector<AggregatePlacement> AdmittedPlacements(const LogicalNodePtr& node, bool after_search) {
   std::vector<AggregatePlacement> out;
   const auto* aggregate = std::get_if<GroupAggregateNode>(node.get());
-  if (aggregate == nullptr || aggregate->aggregates.empty()) {
+  if (aggregate == nullptr || aggregate->aggregates.empty() ||
+      (after_search && !SafePartial(*aggregate))) {
     return out;
   }
-  EachBelowAggregate(aggregate->input, [&](const Below& below) -> std::optional<bool> {
-    std::optional<AggregatePlacement> here = PlacementAt(node, *aggregate, below);
-    if (!here.has_value()) {
-      return std::nullopt;
-    }
-    if (Admitted(here->verdict)) {
-      out.push_back(*here);
-    }
-    return here->left_is_aggregated;
-  });
+  EachBelowAggregate(
+      aggregate->input, after_search, [&](const Below& below) -> std::optional<bool> {
+        std::optional<AggregatePlacement> here = PlacementAt(node, *aggregate, below);
+        if (!here.has_value()) {
+          return std::nullopt;
+        }
+        if (Admitted(here->verdict)) {
+          out.push_back(*here);
+        }
+        return here->left_is_aggregated;
+      });
   std::ranges::reverse(out);  // deepest first: the walk only ever goes down
   return out;
 }
@@ -714,7 +737,8 @@ struct Columns {
 };
 
 // One placement performed, or nullopt where this declines to build it.
-std::optional<LogicalNodePtr> Exchange(const AggregatePlacement& placement, ColumnId& last_id) {
+std::optional<LogicalNodePtr> Exchange(const AggregatePlacement& placement, ColumnId& last_id,
+                                       bool after_search) {
   const auto& aggregate = std::get<GroupAggregateNode>(*placement.aggregate);
   const auto* join = std::get_if<JoinNode>(placement.join.get());
   if (join == nullptr || placement.path.empty() || placement.path.back() != placement.join) {
@@ -831,8 +855,10 @@ std::optional<LogicalNodePtr> Exchange(const AggregatePlacement& placement, Colu
       }
       std::vector<ColumnId> reads;
       for (const ExprPtr& expr : compute->exprs) {
-        // The filtered lookup estimate cannot prove that later joins match every row.
-        if (placement.filtered_lookup && !CanEvaluateOnUnmatchedRow(*expr, aggregated_side)) {
+        // A join estimate cannot prove that every input row matches. Check
+        // the expression actually evaluated after arithmetic normalization.
+        if ((after_search || placement.filtered_lookup) &&
+            (!IsDeterministic(expr) || !CanEvaluateOnUnmatchedRow(*expr, aggregated_side))) {
           return std::nullopt;
         }
         CollectColumnIds(*expr, reads);
@@ -927,7 +953,8 @@ std::optional<LogicalNodePtr> Exchange(const AggregatePlacement& placement, Colu
   LogicalNodePtr replaced = placement.path.back();
   for (std::size_t i = placement.path.size() - 1; i-- > 0;) {
     const LogicalNodePtr& above = placement.path[i];
-    if (std::get_if<ComputeNode>(above.get()) != nullptr) {
+    if (std::holds_alternative<ComputeNode>(*above) ||
+        std::holds_alternative<ProjectNode>(*above)) {
       replaced = above;
       continue;
     }
@@ -974,26 +1001,26 @@ std::optional<LogicalNodePtr> Exchange(const AggregatePlacement& placement, Colu
 }  // namespace
 
 LogicalNodePtr ExchangeAggregates(const LogicalNodePtr& root, ColumnId& last_id,
-                                  const std::set<const LogicalNode*>& preserve,
-                                  bool filtered_lookups_only) {
+                                  const std::set<const LogicalNode*>& preserve, ExchangeMode mode) {
   if (root == nullptr || preserve.contains(root.get())) {
     return root;
   }
   std::vector<LogicalNodePtr> inputs = InputsOf(*root);
   bool changed = false;
   for (LogicalNodePtr& input : inputs) {
-    LogicalNodePtr rewritten = ExchangeAggregates(input, last_id, preserve, filtered_lookups_only);
+    LogicalNodePtr rewritten = ExchangeAggregates(input, last_id, preserve, mode);
     changed = changed || rewritten != input;
     input = std::move(rewritten);
   }
   LogicalNodePtr here = changed ? WithInputs(*root, std::move(inputs)) : root;
   // Deepest first, falling back to a nearer one: the gate admitting a placement does not mean the
   // rewrite can build it, and the nearer candidate may be both.
-  for (const AggregatePlacement& placement : AdmittedPlacements(here)) {
-    if (filtered_lookups_only && !placement.filtered_lookup) {
+  const bool after_search = mode == ExchangeMode::kAfterSearch;
+  for (const AggregatePlacement& placement : AdmittedPlacements(here, after_search)) {
+    if (mode == ExchangeMode::kFilteredLookups && !placement.filtered_lookup) {
       continue;
     }
-    if (std::optional<LogicalNodePtr> exchanged = Exchange(placement, last_id);
+    if (std::optional<LogicalNodePtr> exchanged = Exchange(placement, last_id, after_search);
         exchanged.has_value()) {
       return *exchanged;
     }

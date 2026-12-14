@@ -77,13 +77,16 @@ class RowEstimates {
   // Rows looks through filters. For filters immediately over a scan, a caller can instead
   // apply the strongest single restriction to an existing row count.
   [[nodiscard]] int64_t FilteredScanRows(const LogicalNode& node, int64_t rows);
-  [[nodiscard]] bool ReserveOverlapScan(int64_t rows, int64_t parts);
+  // Only the final order may spend the statement's bounded read budget.
+  [[nodiscard]] bool ReserveOverlapScan(int64_t rows, int64_t parts, bool defer = false);
+  [[nodiscard]] bool overlap_deferred() const { return overlap_deferred_; }
 
  private:
   // Own the table handles so a released table's address cannot be reused as a cache key.
   std::unordered_map<std::shared_ptr<Table>, std::unordered_map<int, ColumnRange>> ranges_;
   int64_t overlap_rows_left_ = 100'000;
   int64_t overlap_parts_left_ = 4;
+  bool overlap_deferred_ = false;
 };
 
 // The distinct values a grouping of `columns` over `node` would produce -- the groups a

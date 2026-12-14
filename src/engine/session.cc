@@ -88,18 +88,30 @@ arrow::Result<plan::LogicalPlan> ParseAndBind(std::string_view sql, const plan::
   if (!stmt) {
     return plan::ToArrowStatus(stmt.error());
   }
-  auto bound = plan::Bind(*stmt, catalog, options);
-  if (bound.ok()) {
-    ARROW_RETURN_NOT_OK(plan::RefuseWindowExecution(*stmt));
-    // Optimize can fail (ADR 0023's unnesting pass), and every caller of ParseAndBind propagates
-    // it, so `explain` and `explain --analyze` reject exactly what `query` rejects.
-    bound = plan::Optimize(*bound, options, memory_fallback);
-  }
+  auto bound = plan::BindAndOptimize(*stmt, catalog, options, memory_fallback);
   if (timings != nullptr) {
     timings->parse = t1 - t0;
     timings->bind = Clock::now() - t1;  // bind and optimize
   }
   return bound;
+}
+
+// A tied greedy order can retain more simultaneous builds than DPccp.
+// Even a saved pre-search tree may contain this order in another branch.
+// Replan only on OOM, after the failed drain has released its buffers.
+template <class Run>
+auto RunStatement(const plan::LogicalPlan& logical, const plan::LogicalPlan& fallback,
+                  std::string_view sql, const plan::Catalog& catalog, plan::BindOptions options,
+                  Run run) {
+  return RunWithMemoryFallback(logical, fallback, run, [&] -> arrow::Result<plan::LogicalPlan> {
+    if (!options.memory_limit || options.join_order != plan::JoinOrderSearch::kDPhyp ||
+        !plan::HasDeferredOrder(fallback.root ? fallback.root : logical.root)) {
+      return plan::LogicalPlan{};
+    }
+    options.join_order = plan::JoinOrderSearch::kDPccp;
+    options.join_search_stats = nullptr;
+    return ParseAndBind(sql, catalog, options, nullptr);
+  });
 }
 
 }  // namespace
@@ -168,7 +180,7 @@ arrow::Result<QueryResult> Session::Execute(std::string_view sql,
   result.memory = memory_;
   auto run = [&](const plan::LogicalPlan& chosen, std::atomic<bool>* speculative_memory_used)
       -> arrow::Result<std::shared_ptr<arrow::Table>> {
-    result.retried = &chosen == &fallback;
+    result.retried = &chosen != &logical;
     exec::ExecContext ctx{.pool = memory_.get(),
                           .batch_size = options_.batch_size,
                           .executor = pool_.get(),
@@ -184,7 +196,7 @@ arrow::Result<QueryResult> Session::Execute(std::string_view sql,
     ARROW_ASSIGN_OR_RAISE(auto op, exec::BuildPhysicalPlan(chosen));
     return exec::Drain(*op, ctx);
   };
-  ARROW_ASSIGN_OR_RAISE(auto table, RunWithMemoryFallback(logical, fallback, run));
+  ARROW_ASSIGN_OR_RAISE(auto table, RunStatement(logical, fallback, sql, catalog_, options, run));
   for (const auto& col : logical.output) {
     result.names.push_back(col.name);
     result.types.push_back(col.type);
@@ -220,9 +232,8 @@ arrow::Result<std::string> Session::ExplainPhysical(std::string_view sql) {
 arrow::Result<QueryProfile> Session::ExplainAnalyze(std::string_view sql) {
   memory_->ResetPeak();
   plan::LogicalPlan fallback;
-  ARROW_ASSIGN_OR_RAISE(
-      auto logical,
-      ParseAndBind(sql, catalog_, BindOptionsOf(options_, memory_.get()), nullptr, &fallback));
+  auto options = BindOptionsOf(options_, memory_.get());
+  ARROW_ASSIGN_OR_RAISE(auto logical, ParseAndBind(sql, catalog_, options, nullptr, &fallback));
   QueryProfile profile;
   profile.output = plan::ExplainOutput(logical);
   profile.threads = options_.threads;
@@ -246,7 +257,7 @@ arrow::Result<QueryProfile> Session::ExplainAnalyze(std::string_view sql) {
     ARROW_ASSIGN_OR_RAISE(auto table, exec::Drain(*op, ctx));
     return table->num_rows();
   };
-  ARROW_ASSIGN_OR_RAISE(profile.rows, RunWithMemoryFallback(logical, fallback, run));
+  ARROW_ASSIGN_OR_RAISE(profile.rows, RunStatement(logical, fallback, sql, catalog_, options, run));
   profile.time = Clock::now() - t0;
   profile.peak_memory = memory_->max_memory();
   return profile;

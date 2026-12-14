@@ -155,6 +155,8 @@ std::string_view ToString(AggregatePlacement::Verdict verdict);
 // than ADR 0032's gate and is why this reports rather than rewrites.
 std::vector<AggregatePlacement> AggregatePlacements(const LogicalPlan& plan);
 
+enum class ExchangeMode : std::uint8_t { kOriginal, kFilteredLookups, kAfterSearch };
+
 // `root` with every placement the gate admits (`kWorth` or `kWorthNarrower`) performed: the
 // aggregated side grouped by
 // `pre_grouping` into partial states, the join over those partials, and the original aggregate left
@@ -164,6 +166,11 @@ std::vector<AggregatePlacement> AggregatePlacements(const LogicalPlan& plan);
 // `last_id` is the largest column id in use and is advanced for each column this mints; the caller
 // owns it because a plan's ids must stay unique across every pass that adds one. The optimizer
 // can protect members of shared aggregate groups when retrying a placement that lost reuse.
+//
+// After join search the input is already normalized. Check that the partial is order-independent,
+// cannot raise a value error and can evaluate every moved expression on unmatched input rows.
+// The search may have restored column order with a projection that passes through existing IDs.
+// Such a projection is redundant on the path from the grouped aggregate to its replacement input.
 //
 // **Indices are not maintained and do not need to be.** A column this introduces carries the id of
 // the column it stands for, or a fresh one, and `plan::ResolvePositions` -- which `Optimize` runs
@@ -191,6 +198,6 @@ std::vector<AggregatePlacement> AggregatePlacements(const LogicalPlan& plan);
 //     AVG in a position the gate admits.
 LogicalNodePtr ExchangeAggregates(const LogicalNodePtr& root, ColumnId& last_id,
                                   const std::set<const LogicalNode*>& preserve = {},
-                                  bool filtered_lookups_only = false);
+                                  ExchangeMode mode = ExchangeMode::kOriginal);
 
 }  // namespace antb1::plan
