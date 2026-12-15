@@ -105,7 +105,10 @@ Responsibilities:
   join search. In `post_unnesting_search.cc` the planner tries the largest eligible join region through
   direct projections. When a region is ineligible it looks for independent regions below safe consumers.
   LIMIT, windows, unsafe expressions, order-sensitive aggregates and guarded builds stop the walk.
-  A single INNER keeps its binder build side. A tie keeps the initial order.
+  A single INNER keeps its binder build side. [J18](adr/0044-dphyp-join-order.md#j18-searching-below-a-fixed-inner-join)
+  lets a fixed, keyed INNER without residuals keep that choice above a provisional child after
+  checking both inputs down to the scans. Each child still needs its own search proof. A tie keeps
+  the initial order.
   Search allows up to 12 inputs, one million work units and 65,536 memo entries per region.
   A search budget limit, a missing complete plan or an unverified initial order discards all choices for the statement.
   This includes a provisional estimate that could reverse a declined parent join's build and expose a

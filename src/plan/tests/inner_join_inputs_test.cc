@@ -149,6 +149,32 @@ TEST(InnerJoinInputsTest, RequiresSafeArithmeticAndLeavesTheResultDomainUnknown)
   EXPECT_FALSE(inputs->columns.at(kComputed).non_null);
 }
 
+TEST(InnerJoinInputsTest, ChecksBothEndsOfAnIntegerDomainAtTheDecimalPrecisionCap) {
+  const auto scan = Scan(std::make_shared<testing::FakeTable>(testing::AllTypesSchema(), 100));
+  const auto column = std::make_shared<const Expr>(
+      Expr{.node = ColumnExpr{.id = kPayload}, .type = LogicalType::kSmallInt});
+  const auto check = [&](int64_t factor, JoinSearchReason expected) {
+    SCOPED_TRACE(factor);
+    const auto type = LogicalType::Decimal(14, 1);
+    const auto literal = std::make_shared<const Expr>(
+        Expr{.node = ConstantExpr{.value = {.type = type, .value = Int128{factor}}}, .type = type});
+    const auto product = std::make_shared<const Expr>(
+        Expr{.node = ArithExpr{.op = ArithOp::kMultiply, .left = column, .right = literal},
+             .type = LogicalType::Decimal(18, 1)});
+    const auto compute = Node(ComputeNode{.input = scan, .exprs = {product}, .ids = {kComputed}});
+    RowEstimates estimates;
+    JoinSearchReason reason{};
+    EXPECT_EQ(Describe(compute, kKey, estimates, &reason).has_value(),
+              expected == JoinSearchReason::kNone);
+    EXPECT_EQ(reason, expected);
+  };
+  // Only -32768 reaches a magnitude of 10^18 at the boundary.
+  constexpr int64_t kBoundary = 30'517'578'125'000;
+  check(kBoundary - 1, JoinSearchReason::kNone);
+  check(kBoundary, JoinSearchReason::kUnsafeCompute);
+  check(-kBoundary, JoinSearchReason::kUnsafeCompute);
+}
+
 TEST(InnerJoinInputsTest, DeclinesOpaqueInputsAndFiltersThatCannotBeSkipped) {
   const auto scan = Scan(std::make_shared<testing::FakeTable>(testing::AllTypesSchema(), 100));
   const Predicate mixed{.kind = Predicate::Kind::kCompareColumns,

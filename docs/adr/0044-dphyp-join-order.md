@@ -17,6 +17,7 @@ the cost of carrying build columns through a join that multiplies rows.
 [J14 regressions](../dphyp-comparison.md#remaining-analytical-differences).
 [J16](#j16-binding-once-under-an-outer-limit) narrows the exclusions from J12's single bind.
 [J17](#j17-sharing-column-statistics) reuses the binder's column statistics during join search.
+[J18](#j18-searching-below-a-fixed-inner-join) searches safe children of a fixed INNER.
 Changing the default requires a separate decision.
 
 ## Context
@@ -586,7 +587,7 @@ guarded build.
 Extend `JoinOrderSearch` through session options, `query`, `explain`, `bench` and the differential harness.
 All entry points must select the same path. No new flag is available from this ADR alone.
 
-| `--join-order` | J9 comparison | J10–J17 | If promoted |
+| `--join-order` | J9 comparison | J10–J18 | If promoted |
 | --- | --- | --- | --- |
 | `cost` (default) | Binder DPccp with its greedy fallback | Binder DPccp | Post-unnesting DPhyp |
 | `dphyp` | DPhyp over the existing plan | Post-unnesting DPhyp over a cheap initial order, subject to J12 below | Explicit selection of the new default |
@@ -688,6 +689,38 @@ rules, retry behavior and `direct_reason` accounting. The
 [comparison](../dphyp-comparison.md#j16-binding-once-under-an-outer-limit) checks plans and answers
 separately from detailed counters and timing.
 
+#### J18 searching below a fixed inner join
+
+A [declined parent](../dphyp-comparison.md#j11-eligibility-and-fallback-diagnostics) can
+hide a multiway region below a group or a UNION ALL. A lone INNER has no alternative
+association. Its build side can still depend on provisional child estimates. An empty
+build can skip the probe side entirely. Reversing the build can therefore expose a
+checked cast even in a sibling with no join of its own.
+
+Keep the parent's build side when all of the following hold.
+
+- Extraction found exactly one INNER, with a fixed order, at least one key and no
+  residual. Carry this decision through the direct projections covering the join.
+- Both complete inputs pass the traversal checks down to scans. Require keyed INNER
+  joins throughout those inputs. Check filters, computed expressions, residuals and
+  aggregates on both sides. A nested LIMIT, an order-sensitive aggregate or an
+  unproved expression blocks the exception.
+- Each child independently passes the usual search and sharing rules. A failed
+  proof for a provisional child or an exhausted budget still discards all the
+  statement's choices and triggers one DPccp rebind.
+
+For a Compute above or inside a region, allow an integer column through BIGINT
+times a DECIMAL literal in either order when multiplication preserves the literal's
+scale. The executor multiplies unscaled integers. The binder may cap precision at
+18 or 38 digits. Multiply both endpoints of the column's full type range by the
+unscaled literal with checked Int128 arithmetic and require both products to fit
+the result precision. This covers the whole interval even for a negative factor.
+Keep the existing rules for DECIMAL columns, join residuals and other rewrites.
+
+The [comparison](../dphyp-comparison.md#j18-searching-below-a-fixed-inner-join)
+separates a completed child search from a change of order or a change of physical
+plan. Keep `cost` on DPccp.
+
 ## Implementation order
 
 Each row is a planned PR with its own tests. J1–J8 can exercise private planning entry points without
@@ -712,6 +745,7 @@ changing the default. Keep the existing DPccp implementation available as a cont
 | J15 | J14 | Combine discrete scan restrictions across distinct domains in multiway inner joins. Remove redundant permutations below aggregates. Check plan choices, build widths, memory failures and timings against J14 and DPccp. |
 | J16 | J15 | Narrow the UNION ALL and subquery exclusions for an outermost LIMIT or OFFSET. Check input opens, discarded arms, key reads, plans, answers and planning time. |
 | J17 | J16 | Profile join planning and share physical column ranges and domains across binding and search. Check footer reads, missing hints, planning time, plans and memory behavior. |
+| J18 | J17 | Search independent children of a fixed INNER after proving both inputs safe. Test empty builds, decimal overflow, child budget failures and eligibility with and without diagnostics. |
 
 Update the architecture, SQL and CLI documentation with the PR that changes each behavior. A failed
 promotion comparison leaves the current default in place. The explicit legacy selection remains a way to

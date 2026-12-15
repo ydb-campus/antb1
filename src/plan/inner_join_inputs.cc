@@ -19,6 +19,7 @@
 #include "antb1/plan/optimizer.h"
 #include "antb1/plan/types.h"
 
+#include "compute_safety.h"
 #include "join_region.h"
 #include "join_statistics.h"
 #include "key_type.h"
@@ -142,7 +143,7 @@ struct InputBuilder {
       if (!IsDeterministic(expr)) {
         return Reject(JoinSearchReason::kVolatileExpression);
       }
-      if (!CanEvaluateOnUnmatchedRow(*expr, compute->input)) {
+      if (!CanReorderCompute(*expr, compute->input)) {
         return Reject(JoinSearchReason::kUnsafeCompute);
       }
       CollectColumnIds(*expr, reads);
