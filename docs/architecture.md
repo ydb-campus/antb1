@@ -86,7 +86,11 @@ Responsibilities:
   `IN` filters on distinct known domains in multiway inner regions. After search, an aggregate
   can read the reordered inputs by ID without an intervening permutation. Pruning can then
   discard unused build columns before positions are resolved.
-  The session calls `BindAndOptimize` for queries, plans and benchmarks. With `--join-order dphyp`,
+  The session calls `BindAndOptimize` for queries, plans and benchmarks.
+  [J17](adr/0044-dphyp-join-order.md#j17-sharing-column-statistics) shares a single `RowEstimates`
+  across binding, join search and a possible DPccp rebind. It caches ranges and domains by table
+  handle and physical field. Each alias keeps its own filters and row estimates.
+  With `--join-order dphyp`,
   an outermost LIMIT or positive OFFSET can select DPccp on the first bind. The slice covers all
   joins even after it moves through projections or computations. A nested slice alone leaves siblings
   eligible for search. [J16](adr/0044-dphyp-join-order.md#j16-binding-once-under-an-outer-limit) tracks

@@ -95,7 +95,9 @@ class FakeTable : public Table {
     const auto it = stats_.find({part, field});
     return it != stats_.end() ? std::optional(it->second) : std::nullopt;
   }
+  [[nodiscard]] int64_t distinct_reads() const { return distinct_reads_; }
   std::optional<int64_t> part_distinct_count(int64_t part, int field) const override {
+    ++distinct_reads_;
     const auto it = distinct_counts_.find({part, field});
     return it != distinct_counts_.end() ? std::optional(it->second) : std::nullopt;
   }
@@ -140,6 +142,7 @@ class FakeTable : public Table {
   std::optional<std::vector<int64_t>> parts_;
   std::map<std::pair<int64_t, int>, PartStats> stats_;
   mutable int64_t stats_reads_ = 0;
+  mutable int64_t distinct_reads_ = 0;
   std::map<std::pair<int64_t, int>, int64_t> distinct_counts_;
 };
 

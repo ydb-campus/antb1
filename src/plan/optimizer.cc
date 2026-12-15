@@ -373,8 +373,7 @@ std::optional<int64_t> FilteredJoinRows(int64_t probe_rows, const LogicalNode& i
   if (!rows || *rows <= 0 || !key_field) {
     return std::nullopt;
   }
-  const auto domain =
-      ColumnDomain(*scan->table, *key_field, estimates.Range(scan->table, *key_field));
+  const auto domain = estimates.Column(scan->table, *key_field).domain;
   // A domain below the table row count is evidence that one probe may expand into many rows.
   if (!domain || *domain < *rows) {
     return std::nullopt;
@@ -3085,11 +3084,13 @@ LogicalNodePtr SharedConsumerFilters::JoinKeyProducer(const SharedSubPlan& group
 
 arrow::Result<LogicalPlan> Optimize(const LogicalPlan& plan, const BindOptions& options,
                                     LogicalPlan* memory_fallback) {
-  return OptimizeBoundPlan(plan, options, memory_fallback, SliceOrder::kNone);
+  RowEstimates estimates;
+  return OptimizeBoundPlan(plan, options, memory_fallback, estimates);
 }
 
 arrow::Result<LogicalPlan> OptimizeBoundPlan(const LogicalPlan& plan, const BindOptions& options,
-                                             LogicalPlan* memory_fallback, SliceOrder slice) {
+                                             LogicalPlan* memory_fallback,
+                                             RowEstimates& join_estimates, SliceOrder slice) {
   if (options.join_search_details != nullptr) {
     *options.join_search_details = {};
   }
@@ -3103,7 +3104,6 @@ arrow::Result<LogicalPlan> OptimizeBoundPlan(const LogicalPlan& plan, const Bind
     return plan;
   }
   ARROW_ASSIGN_OR_RAISE(LogicalNodePtr root, Unnest(plan.root, options.build_side_ratio));
-  RowEstimates join_estimates;
   // Move a selective inner join into the preserved input of a left join before pruning its
   // columns. Consumers resolve by id. If the root's positional output changes, discard the
   // entire trial.

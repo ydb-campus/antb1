@@ -390,6 +390,10 @@ Compare per-query medians. Check `changed`, `legacy_fallback` and `retried` befo
 to a new order. On a planning fallback, `changed` is zero and the other DPhyp counters still describe
 the attempted search. A tie with a greedy initial order can have `changed = 0` even when the final
 plan differs from DPccp. Compare physical plans between modes as well.
+To isolate planning overhead, also compare `search_ns` and the rest of `bind_ns`.
+Subtract the timers within each attempt before taking medians. A change in the cost
+of preparing a region can lower `search_ns` with identical `pairs`, `work` and
+`entries`, as in [J17](dphyp-comparison.md#j17-sharing-column-statistics).
 The execution retry is independent of the planning fallback. A retry that constructs a DPccp plan
 on demand after a memory failure includes its replanning time in `execute_ns`.
 The DPhyp counters are zero for the other modes. Collect operator rows with a separate

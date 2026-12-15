@@ -12,10 +12,13 @@
 namespace antb1::plan {
 
 // The statement planner can supply the final DPccp order under an
-// outermost slice. Standalone Optimize never assumes this of its input.
+// outermost slice. Share the statement's footer estimates across binding
+// and join search. Standalone Optimize starts with a fresh cache.
 enum class SliceOrder : std::uint8_t { kNone, kBound, kRefined };
 arrow::Result<LogicalPlan> OptimizeBoundPlan(const LogicalPlan& plan, const BindOptions& options,
-                                             LogicalPlan* memory_fallback, SliceOrder slice);
+                                             LogicalPlan* memory_fallback,
+                                             RowEstimates& join_estimates,
+                                             SliceOrder slice = SliceOrder::kNone);
 
 // Read component markers on the current tree, after any branch pruning.
 bool HasJoinOrder(const LogicalNodePtr& node, JoinOrderSource source);

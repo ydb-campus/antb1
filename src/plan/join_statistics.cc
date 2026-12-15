@@ -404,8 +404,7 @@ int64_t RowEstimates::FilteredScanRows(const LogicalNode& node, int64_t rows, Sc
         continue;
       }
       const int field = scan->fields[Narrow<std::size_t>(at - scan->ids.begin())];
-      const auto range = Range(scan->table, field);
-      const auto domain = ColumnDomain(*scan->table, field, range);
+      const auto& [range, domain] = Column(scan->table, field);
       const auto count = PredicateRows(rows, predicate, range, domain);
       kept = std::min(kept, count);
       const auto size = domain.value_or(0);
@@ -431,12 +430,25 @@ int64_t RowEstimates::FilteredScanRows(const LogicalNode& node, int64_t rows, Sc
   return kept;
 }
 
-ColumnRange RowEstimates::Range(const std::shared_ptr<Table>& table, int field) {
-  auto [entry, inserted] = ranges_[table].try_emplace(field);
+RowEstimates::CachedColumn& RowEstimates::Lookup(const std::shared_ptr<Table>& table, int field) {
+  auto [entry, inserted] = columns_[table].try_emplace(field);
   if (inserted) {
-    entry->second = ColumnRangeOf(*table, field);
+    entry->second.estimate.range = ColumnRangeOf(*table, field);
   }
   return entry->second;
+}
+
+ColumnRange RowEstimates::Range(const std::shared_ptr<Table>& table, int field) {
+  return Lookup(table, field).estimate.range;
+}
+
+const ColumnEstimate& RowEstimates::Column(const std::shared_ptr<Table>& table, int field) {
+  auto& column = Lookup(table, field);
+  if (!column.domain_read) {
+    column.estimate.domain = ColumnDomain(*table, field, column.estimate.range);
+    column.domain_read = true;
+  }
+  return column.estimate;
 }
 
 std::optional<int64_t> RowEstimates::Rows(const Binding& binding) {

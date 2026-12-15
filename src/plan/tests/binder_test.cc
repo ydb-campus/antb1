@@ -4996,7 +4996,66 @@ TEST(BinderTest, GroupEstimatesCacheMissingRanges) {
       catalog);
   ASSERT_TRUE(plan.ok()) << plan.status();
   EXPECT_EQ(events->stats_reads(), 1);
+  EXPECT_EQ(events->distinct_reads(), 0);  // Group bounds require an exact range.
   EXPECT_EQ(EstimateRows(*plan->root), 10'000);
+}
+
+TEST(BinderTest, DPhypReusesRangesAcrossBindingAndSearch) {
+  Catalog catalog;
+  const auto schema =
+      arrow::schema({arrow::field("k", arrow::int64()), arrow::field("bucket", arrow::int64())});
+  auto events = std::make_shared<FakeTable>(schema, 1000);
+  events->WithParts({500, 500});
+  for (int part : {0, 1}) {
+    events->WithStats(part, 0, PartStats{.min = 1, .max = 100, .null_count = 0, .rows = 500})
+        .WithStats(part, 1, PartStats{.min = 1, .max = 10, .null_count = 0, .rows = 500});
+  }
+  auto lookup = std::make_shared<FakeTable>(schema, 100);
+  lookup->WithStats(0, 0, PartStats{.min = 1, .max = 100, .null_count = 0, .rows = 100});
+  ASSERT_TRUE(catalog.Register("events", events).ok());
+  ASSERT_TRUE(catalog.Register("lookup", lookup).ok());
+  const auto stmt = sql::Parse(
+      "SELECT a.k FROM events a JOIN lookup l ON a.k = l.k JOIN events b ON l.k = b.k "
+      "WHERE a.bucket = 1 AND b.bucket = 2");
+  ASSERT_TRUE(stmt.has_value());
+
+  // Both aliases need the key and the filter field. Only a new statement reads them again.
+  for (int statement : {1, 2}) {
+    JoinSearchStats stats;
+    const auto plan = BindAndOptimize(
+        *stmt, catalog, {.join_order = JoinOrderSearch::kDPhyp, .join_search_stats = &stats});
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    EXPECT_EQ(stats.completed, 1U);
+    EXPECT_FALSE(stats.legacy_fallback);
+    EXPECT_EQ(events->stats_reads(), 4 * statement);
+    EXPECT_EQ(lookup->stats_reads(), statement);
+    EXPECT_EQ(events->distinct_reads(), 0);  // exact ranges suffice
+  }
+}
+
+TEST(BinderTest, DPhypCachesDistinctCountsAndMisses) {
+  Catalog catalog;
+  const auto schema =
+      arrow::schema({arrow::field("k", arrow::int64()), arrow::field("bucket", arrow::int64())});
+  auto events = std::make_shared<FakeTable>(schema, 100);
+  events->WithParts({50, 50})
+      .WithDistinctCount(0, 0, 5)
+      .WithDistinctCount(1, 0, 10)
+      .WithDistinctCount(0, 1, 4);  // the second part has no hint for bucket
+  ASSERT_TRUE(catalog.Register("events", events).ok());
+  const auto stmt = sql::Parse(
+      "SELECT a.k FROM events a JOIN events b ON a.k = b.k JOIN events c ON b.bucket = c.bucket");
+  ASSERT_TRUE(stmt.has_value());
+  JoinSearchStats stats;
+  const auto plan = BindAndOptimize(
+      *stmt, catalog, {.join_order = JoinOrderSearch::kDPhyp, .join_search_stats = &stats});
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  EXPECT_EQ(stats.completed, 1U);
+  EXPECT_FALSE(stats.legacy_fallback);
+  EXPECT_EQ(events->stats_reads(), 2);     // both ranges missing in the first part
+  EXPECT_EQ(events->distinct_reads(), 4);  // both fields checked through the second part
+  // Only k has a known domain, so only its equality divides the product of the inputs.
+  EXPECT_EQ(EstimateRows(*plan->root), 100'000);
 }
 
 TEST(BinderTest, JoinsTheSmallEndpointsThroughAnImpliedKey) {

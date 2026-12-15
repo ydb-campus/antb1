@@ -1566,6 +1566,8 @@ the region or barrier that triggered a planning fallback and see which alternati
 
 The binder's cost search chooses the order and tree shape from footer metadata only (row counts, and
 each key's domain from the parts' integer ranges capped at their non-NULL rows, else their distinct-count hints).
+Binding and join search share these ranges and domains for the same table handle and field within one
+statement. They estimate each alias separately using its own filters.
 For ordinary grouped aggregates, the row estimator caps the input estimate by the product of known grouping-key
 ranges, allowing one NULL value per key. It follows direct projections and earlier grouping keys back to scan fields
 and counts aliases of the same field in one scan only once. If a key's integer range is unavailable, the aggregate
