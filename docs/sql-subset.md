@@ -1545,11 +1545,13 @@ still make the estimate inaccurate.
 With a memory limit, DPhyp prefers a plan whose estimated overlapping builds and probe windows
 fit the budget. Among plans that fit, or if none fit, lower work wins. A tie keeps the initial
 order. A large estimate alone never rejects a query. Each region is estimated separately.
-The planner can search independent children of an ineligible region. If it
-cannot verify a provisional order, reaches a search limit or finds no complete plan, it replans the
-statement once with `dpccp`. A separate execution retry can use the pre-search plan. After a memory
-failure, if that retry would still use a provisional greedy order, the session builds a DPccp plan
-on demand for the retry.
+The planner can search independent children of an ineligible region. For example, a single
+inner join can keep its build side while DPhyp searches joins below a GROUP BY or in the
+branches of a UNION ALL. The planner checks both inputs because an empty build can skip
+evaluation of the other input. If it cannot verify a provisional order, reaches a search
+limit or finds no complete plan, it replans the statement once with `dpccp`. A separate execution
+retry can use the pre-search plan. After a memory failure, if that retry would still use a
+provisional greedy order, the session builds a DPccp plan on demand for the retry.
 
 Compare `explain --join-order dpccp` and `explain --join-order dphyp` on the same query to see whether
 its plan changed. The search can run below a sort. As with any change of plan, rows tied on all

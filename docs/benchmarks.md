@@ -445,8 +445,10 @@ For example, a nested `limit_barrier` above a provisional greedy order can trigg
 without such an order can stop descent without triggering a rebind.
 With `declined_parent`, the parent cannot safely retain a provisional order below it. The
 corresponding `declined` region explains why the parent could not be searched. Its path may
-start at a projection directly above the join. A deferred key scan during binding and a refusal
-during unnesting can leave both arrays empty.
+start at a projection directly above the join. Since [J18](dphyp-comparison.md#j18-searching-below-a-fixed-inner-join),
+a `single_inner` decline can be followed by completed child searches when both inputs are safe.
+Look at the child records and the statement's fallback reason to distinguish these outcomes.
+A deferred key scan during binding and a refusal during unnesting can leave both arrays empty.
 
 Both arrays record the one-based `trial` and the `path` of zero-based child indices from the
 pre-search root (`[]`). Compare paths across trials of the same try. Each record has a `reason`,

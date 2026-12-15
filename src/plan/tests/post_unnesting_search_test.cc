@@ -503,29 +503,50 @@ TEST(PostUnnestingSearchTest, DeferredChildEstimateCanReverseAnUnsafeParentBuild
   // Greedy joins a and b first (9 rows, then 13). The latter ties d, so the parent
   // builds d and evaluates its failing cast. Building s instead finds no matching
   // keys between a and b and skips d entirely.
-  const auto stmt = sql::Parse(
-      "SELECT t.x FROM (SELECT a.k FROM a JOIN b ON a.k = b.k JOIN c ON b.v = c.k) s "
-      "JOIN (SELECT k, CAST(v AS SMALLINT) AS x FROM d) t ON s.k = t.k");
-  ASSERT_TRUE(stmt.has_value()) << stmt.error().message;
-  const auto cost = Bind(*stmt, catalog, {.join_order = JoinOrderSearch::kDPccp});
-  const auto seed = Bind(*stmt, catalog, {.join_order = JoinOrderSearch::kDPhyp});
-  ASSERT_TRUE(cost.ok()) << cost.status();
-  ASSERT_TRUE(seed.ok()) << seed.status();
-  ASSERT_NE(testing::FirstJoin(*cost), nullptr);
-  ASSERT_NE(testing::FirstJoin(*seed), nullptr);
-  ASSERT_EQ(testing::FirstJoin(*cost)->build, BuildSide::kLeft) << Explain(*cost);
-  ASSERT_EQ(testing::FirstJoin(*seed)->build, BuildSide::kRight) << Explain(*seed);
+  // Grouping isolates the parent as a single INNER. The group bound of 3^3
+  // leaves both estimates intact, so the same build reversal still matters.
+  for (const bool grouped : {false, true}) {
+    SCOPED_TRACE(grouped);
+    const auto stmt = sql::Parse(std::format(
+        "SELECT t.x FROM (SELECT a.k FROM a JOIN b ON a.k = b.k JOIN c ON b.v = c.k{}) s "
+        "JOIN (SELECT k, CAST(v AS SMALLINT) AS x FROM d) t ON s.k = t.k",
+        grouped ? " GROUP BY a.k, a.v, b.v" : ""));
+    ASSERT_TRUE(stmt.has_value()) << stmt.error().message;
+    const auto cost = Bind(*stmt, catalog, {.join_order = JoinOrderSearch::kDPccp});
+    const auto seed = Bind(*stmt, catalog, {.join_order = JoinOrderSearch::kDPhyp});
+    ASSERT_TRUE(cost.ok()) << cost.status();
+    ASSERT_TRUE(seed.ok()) << seed.status();
+    ASSERT_NE(testing::FirstJoin(*cost), nullptr);
+    ASSERT_NE(testing::FirstJoin(*seed), nullptr);
+    ASSERT_EQ(testing::FirstJoin(*cost)->build, BuildSide::kLeft) << Explain(*cost);
+    ASSERT_EQ(testing::FirstJoin(*seed)->build, BuildSide::kRight) << Explain(*seed);
 
-  const auto control = BindAndOptimize(*stmt, catalog, {.join_order = JoinOrderSearch::kDPccp});
-  JoinSearchStats stats;
-  const auto plan = BindAndOptimize(
-      *stmt, catalog, {.join_order = JoinOrderSearch::kDPhyp, .join_search_stats = &stats});
-  ASSERT_TRUE(control.ok()) << control.status();
-  ASSERT_TRUE(plan.ok()) << plan.status();
-  EXPECT_TRUE(stats.unproved_order);
-  EXPECT_TRUE(stats.legacy_fallback);
-  EXPECT_EQ(Explain(*plan), Explain(*control));
-  EXPECT_EQ(PositionMismatch(*plan), std::nullopt);
+    const auto control = BindAndOptimize(*stmt, catalog, {.join_order = JoinOrderSearch::kDPccp});
+    JoinSearchStats stats;
+    JoinSearchDetails trace;
+    const auto plan = BindAndOptimize(*stmt, catalog,
+                                      {.join_order = JoinOrderSearch::kDPhyp,
+                                       .join_search_stats = &stats,
+                                       .join_search_details = &trace});
+    ASSERT_TRUE(control.ok()) << control.status();
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    EXPECT_TRUE(stats.unproved_order);
+    EXPECT_TRUE(stats.legacy_fallback);
+    EXPECT_EQ(Explain(*plan), Explain(*control));
+    EXPECT_EQ(PositionMismatch(*plan), std::nullopt);
+    if (grouped) {
+      EXPECT_EQ(trace.fallback_reason, JoinSearchReason::kDeclinedParent);
+      ASSERT_EQ(trace.barriers.size(), 1U);
+      EXPECT_TRUE(trace.barriers.front().caused_fallback);
+      ASSERT_EQ(trace.regions.size(), 2U);
+      EXPECT_EQ(trace.regions[0].reason, JoinSearchReason::kSingleInner);
+      EXPECT_EQ(trace.regions[0].inputs, 2U);
+      EXPECT_FALSE(trace.regions[0].caused_fallback);
+      EXPECT_EQ(trace.regions[1].outcome, "blocked");
+      EXPECT_EQ(trace.regions[1].inputs, 3U);
+      EXPECT_TRUE(trace.regions[1].has_deferred_order);
+    }
+  }
 }
 
 constexpr auto kFanout =
@@ -916,27 +937,144 @@ TEST(PostUnnestingSearchTest, BarrierOnlyForcesFallbackAboveAProvisionalOrder) {
   }
 }
 
-TEST(PostUnnestingSearchTest, DeclinedParentCanHideAJoinBelowGrouping) {
+constexpr auto kGroupedInput =
+    "SELECT a.k AS k, COUNT(*) AS n FROM people a JOIN trips b ON a.k = b.k "
+    "JOIN picked c ON a.v = c.k GROUP BY a.k";
+
+TEST(PostUnnestingSearchTest, SingleInnerKeepsItsBuildWhileSearchingGroupedAndUnionInputs) {
+  const auto catalog = FanoutCatalog();
+  const auto check = [&](const std::string& query, std::size_t children) {
+    SCOPED_TRACE(query);
+    const auto stmt = sql::Parse(query);
+    ASSERT_TRUE(stmt.has_value()) << stmt.error().message;
+    JoinSearchStats stats;
+    JoinSearchDetails trace;
+    const BindOptions options{.join_order = JoinOrderSearch::kDPhyp,
+                              .memory_limit = 1'000'000,
+                              .join_search_stats = &stats,
+                              .join_search_details = &trace};
+    LogicalPlan retry;
+    const auto result = BindAndOptimize(*stmt, catalog, options, &retry);
+    ASSERT_TRUE(result.ok()) << result.status();
+    EXPECT_FALSE(stats.legacy_fallback);
+    EXPECT_EQ(stats.completed, children);
+    EXPECT_EQ(stats.changed, children);
+    EXPECT_EQ(trace.fallback_reason, JoinSearchReason::kNone);
+    EXPECT_TRUE(trace.barriers.empty());
+    ASSERT_EQ(trace.regions.size(), 1 + children);
+    EXPECT_EQ(trace.regions[0].reason, JoinSearchReason::kSingleInner);
+    EXPECT_EQ(trace.regions[0].inputs, 2U);
+    EXPECT_FALSE(trace.regions[0].retained);
+    for (std::size_t i = 1; i < trace.regions.size(); ++i) {
+      EXPECT_EQ(trace.regions[i].inputs, 3U);
+      EXPECT_TRUE(trace.regions[i].has_deferred_order);
+      EXPECT_TRUE(trace.regions[i].retained);
+    }
+
+    const auto* parent = testing::FirstJoin(*result);
+    const auto* initial = testing::FirstJoin(retry);
+    ASSERT_NE(parent, nullptr);
+    ASSERT_NE(initial, nullptr);
+    EXPECT_EQ(parent->order_source, JoinOrderSource::kFixed);
+    EXPECT_EQ(parent->build, initial->build);
+    EXPECT_EQ(parent->estimate, initial->estimate);
+    EXPECT_EQ(ExplainOutput(*result), ExplainOutput(retry));
+    EXPECT_EQ(PositionMismatch(*result), std::nullopt);
+    EXPECT_EQ(PositionMismatch(retry), std::nullopt);
+
+    auto quiet = options;
+    quiet.join_search_details = nullptr;
+    const auto untraced = BindAndOptimize(*stmt, catalog, quiet);
+    ASSERT_TRUE(untraced.ok()) << untraced.status();
+    EXPECT_EQ(stats.changed, children);
+    EXPECT_EQ(Explain(*untraced), Explain(*result));
+  };
+  check(std::format("SELECT g.k FROM ({}) g JOIN visits d ON d.k = g.k", kGroupedInput), 1);
+  constexpr auto kBranch =
+      "SELECT a.k FROM people a JOIN trips b ON a.k = b.k JOIN picked c ON a.v = c.k";
+  check(std::format("SELECT g.k FROM visits d JOIN ({0} UNION ALL {0}) g ON d.k = g.k", kBranch),
+        2);
+}
+
+TEST(PostUnnestingSearchTest, SingleInnerAcceptsOnlyTotalDecimalProducts) {
+  const auto catalog = FanoutCatalog();
+  const auto check = [&](const char* product, bool total) {
+    SCOPED_TRACE(product);
+    const auto stmt = sql::Parse(
+        std::format("SELECT g.k, g.ratio FROM (SELECT a.k AS k, "
+                    "CASE WHEN a.k > 0 THEN ({}) / 2 END AS ratio FROM people a "
+                    "JOIN trips b ON a.k = b.k JOIN picked c ON a.v = c.k GROUP BY a.k) g "
+                    "JOIN visits d ON d.k = g.k",
+                    product));
+    ASSERT_TRUE(stmt.has_value()) << stmt.error().message;
+    JoinSearchStats stats;
+    JoinSearchDetails trace;
+    const auto plan = BindAndOptimize(*stmt, catalog,
+                                      {.join_order = JoinOrderSearch::kDPhyp,
+                                       .join_search_stats = &stats,
+                                       .join_search_details = &trace});
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    ASSERT_FALSE(trace.regions.empty());
+    EXPECT_EQ(trace.regions.front().reason, JoinSearchReason::kSingleInner);
+    EXPECT_EQ(stats.completed, total ? 1U : 0U);
+    EXPECT_EQ(stats.legacy_fallback, !total);
+    EXPECT_EQ(trace.fallback_reason,
+              total ? JoinSearchReason::kNone : JoinSearchReason::kDeclinedParent);
+    EXPECT_EQ(PositionMismatch(*plan), std::nullopt);
+  };
+  check("COUNT(*) * 1.0", true);
+  check("0.5 * COUNT(*)", true);
+  // At BIGINT's upper bound the unscaled product exceeds DECIMAL(38,1)
+  // even when it still fits Int128. The larger multiplier overflows both.
+  check("COUNT(*) * 1200000000000000000.0", false);
+  check("2000000000000000000.0 * COUNT(*)", false);
+}
+
+TEST(PostUnnestingSearchTest, SingleInnerPropagatesAChildBudgetStop) {
   const auto stmt = sql::Parse(
-      "SELECT g.k FROM (SELECT a.k AS k, COUNT(*) AS n FROM people a "
-      "JOIN trips b ON a.k = b.k JOIN picked c ON a.v = c.k GROUP BY a.k) g "
-      "JOIN visits d ON d.k = g.k");
+      std::format("SELECT g.k FROM ({}) g JOIN ({}) h ON g.k = h.k", kGroupedInput, kGroupedInput));
   ASSERT_TRUE(stmt.has_value());
+  JoinSearchStats stats;
   JoinSearchDetails trace;
-  const auto result =
-      BindAndOptimize(*stmt, FanoutCatalog(),
-                      {.join_order = JoinOrderSearch::kDPhyp, .join_search_details = &trace});
-  ASSERT_TRUE(result.ok()) << result.status();
-  EXPECT_EQ(trace.fallback_reason, JoinSearchReason::kDeclinedParent);
-  ASSERT_EQ(trace.barriers.size(), 1U);
-  EXPECT_TRUE(trace.barriers.front().caused_fallback);
-  ASSERT_EQ(trace.regions.size(), 2U);
+  const BindOptions options{.join_order = JoinOrderSearch::kDPhyp,
+                            .join_search_stats = &stats,
+                            .join_search_details = &trace};
+  const auto seed = Bind(*stmt, FanoutCatalog(), options);
+  ASSERT_TRUE(seed.ok()) << seed.status();
+  RowEstimates estimates;
+  EXPECT_EQ(SearchJoinRegions(seed->root, estimates, options, {}, {.max_work = 1}), seed->root);
+  EXPECT_TRUE(stats.NeedsLegacyPlan());
+  EXPECT_EQ(stats.work_limit, 1U);
+  EXPECT_EQ(stats.completed, 0U);
+  EXPECT_EQ(trace.fallback_reason, JoinSearchReason::kWorkLimit);
+  ASSERT_EQ(trace.regions.size(), 3U);
   EXPECT_EQ(trace.regions[0].reason, JoinSearchReason::kSingleInner);
-  EXPECT_EQ(trace.regions[0].inputs, 2U);
-  EXPECT_FALSE(trace.regions[0].caused_fallback);
-  EXPECT_EQ(trace.regions[1].outcome, "blocked");
-  EXPECT_EQ(trace.regions[1].inputs, 3U);
-  EXPECT_TRUE(trace.regions[1].has_deferred_order);
+  EXPECT_TRUE(trace.regions[1].caused_fallback);
+  EXPECT_EQ(trace.regions[2].reason, JoinSearchReason::kEarlierFallback);
+}
+
+TEST(PostUnnestingSearchTest, DeclinedParentStillBlocksLimitedSiblingsAndMultiwayOrders) {
+  const auto catalog = FanoutCatalog();
+  for (const auto* sibling : {"(SELECT k FROM visits LIMIT 1) d ON d.k = g.k",
+                              "visits d ON d.k = g.k JOIN picked e ON d.v = e.k"}) {
+    SCOPED_TRACE(sibling);
+    const auto stmt =
+        sql::Parse(std::format("SELECT g.k FROM ({}) g JOIN {}", kGroupedInput, sibling));
+    ASSERT_TRUE(stmt.has_value()) << stmt.error().message;
+    JoinSearchStats stats;
+    JoinSearchDetails trace;
+    const auto result = BindAndOptimize(*stmt, catalog,
+                                        {.join_order = JoinOrderSearch::kDPhyp,
+                                         .join_search_stats = &stats,
+                                         .join_search_details = &trace});
+    ASSERT_TRUE(result.ok()) << result.status();
+    EXPECT_TRUE(stats.legacy_fallback);
+    EXPECT_EQ(stats.completed, 0U);
+    EXPECT_EQ(trace.fallback_reason, JoinSearchReason::kDeclinedParent);
+    ASSERT_EQ(trace.regions.size(), 2U);
+    EXPECT_EQ(trace.regions[1].outcome, "blocked");
+    EXPECT_TRUE(trace.regions[1].has_deferred_order);
+  }
 }
 
 TEST(PostUnnestingSearchTest, ARegionLimitDiscardsWinnersInOtherQueryBlocks) {

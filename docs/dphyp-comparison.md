@@ -12,6 +12,8 @@ queries that prompted the change.
 [J16](#j16-binding-once-under-an-outer-limit) avoids six more replans on the 99-query set.
 [J17](#j17-sharing-column-statistics) cuts the cost of planning the three SF1 searches
 by reusing the binder's column statistics.
+[J18](#j18-searching-below-a-fixed-inner-join) admits two more SF1 searches below
+fixed joins and reduces fallbacks from 25 to 23.
 
 ## J9 second search
 
@@ -1011,3 +1013,72 @@ and budget combinations per arm on Mac and 348 on Linux. Both DPhyp versions
 failed on the same 110 combinations on each host. Each retried once on Linux
 and never on Mac. All eight decisions on each host to change order for a
 better memory fit were preserved.
+
+## J18 searching below a fixed inner join
+
+[J18](adr/0044-dphyp-join-order.md#j18-searching-below-a-fixed-inner-join)
+avoids two of the four `declined_parent` fallbacks on the second analytical set at SF1.
+Both child searches tie the provisional plan. The main gain is wider search coverage.
+The measurements give no reason to switch the default from DPccp.
+
+The first analytical set is derived from the TPC-H Benchmark and is not comparable to
+published TPC-H Benchmark results, as this implementation does not comply with all
+requirements of the TPC-H Benchmark. The second is derived from the TPC-DS Benchmark and
+is not comparable to published TPC-DS Benchmark results, as this implementation does
+not comply with all requirements of the TPC-DS Benchmark.
+
+### Which children became eligible
+
+Revisit the [J11 inventory](#j11-eligibility-and-fallback-diagnostics). In cases 34
+and 73 the parent remains a declined `single_inner`. After checking both inputs,
+the planner reaches one four-input region per case. Proving that an integer column
+times a decimal literal always fits is needed both above the group and inside the
+region. Each search visits 12 pairs, spends 47 work units and keeps 11 memo entries.
+Case 39 still has an order-sensitive aggregate and an unproved expression. Case 71
+has a multiway parent with a set operation. Both still rebind.
+
+Add nine synthetic cases to the [original inputs](#original-synthetic-cases).
+Put a grouped three-way join on the left, right or both sides of a single INNER.
+Also test two UNION ALL arms and a grouped join with a larger fan-out. These five
+cases complete seven searches. Each replaces the greedy child order and reaches
+the same physical plan as J17's fallback. A limited sibling, a checked cast, a
+multiway parent and a duplicate-eliminating union still require fallback.
+
+### Cost of the extra searches
+
+Compare static builds of J17 (`67e3ac7c`) and J18 on the [Mac](#method), with four
+threads, a 4 GiB limit and 65,536 rows per batch. Use the [J13 rotation](#j13-directed-join-costs)
+and one warm-up per arm. Take medians over 11 rounds on the four SF1 cases and 15 on
+the synthetic cases. The three arms are **J18 DPccp / J17 DPhyp / J18 DPhyp**.
+Times are milliseconds with detailed diagnostics off. Search is part of planning.
+
+| SF1 case | Bind and optimize | Search J17 / J18 | Execute | Total |
+| --- | --- | --- | --- | --- |
+| 34 | 4.152 / 4.242 / 4.172 | 0.015 / 0.053 | 78.77 / 77.96 / 79.28 | 83.08 / 82.46 / 83.54 |
+| 39 | 10.835 / 10.924 / 11.197 | 0.019 / 0.018 | 134.73 / 136.30 / 134.61 | 145.64 / 147.26 / 145.69 |
+| 71 | 2.252 / 2.307 / 2.383 | 0.018 / 0.020 | 62.36 / 61.81 / 62.56 | 64.68 / 64.21 / 65.04 |
+| 73 | 4.311 / 4.439 / 4.281 | 0.013 / 0.052 | 65.15 / 64.06 / 64.99 | 69.59 / 68.61 / 69.65 |
+
+Cases 34 and 73 saved 0.070 and 0.158 ms in planning against J17. Execution
+varied by more than those savings. On the five newly eligible synthetic cases,
+planning rose by 0.011 to 0.033 ms in four and fell by 0.017 ms in the UNION ALL
+case. The extra proof and search can cost more than rebinding. Across all nine
+new cases the geometric means of the J18 to J17 ratios were 1.015 for planning,
+0.994 for execution and 1.000 for tracked peak memory. Across all 53 timed cases
+no execution slowdown exceeded both 10% and 50 ms against either baseline.
+
+### Eligibility and memory checks
+
+Repeat the [J17 checks](#checking-plan-stability) on the Mac. All 170 cases returned
+identical JSON result bytes in both modes on both builds. Physical plans stayed
+identical within each mode. Compare ordinary counters with three detailed attempts
+per case, including another 43 single-table controls. Only the seven newly eligible
+cases changed diagnostics apart from timers. The 99-query set kept 63 direct decisions.
+Fallbacks fell from 25 to 23, searches completed on five queries instead of three,
+and two queries still changed order.
+
+Repeat the 312 case and budget combinations from J17. Add 11 limits from 24 KiB to
+64 MiB on the nine new cases and eight from 2 to 256 MiB on SF1 cases 34 and 73.
+Both DPhyp builds failed on the same 146 of 427 combinations. Neither retried.
+J18 preserved the eight previous choices for a better memory fit and made one more
+at 4 MiB on the larger synthetic fan-out. Repeat on Linux before a promotion decision.

@@ -720,6 +720,30 @@ std::optional<Predicate> ThroughProject(const ProjectNode& project, const Predic
   return below;
 }
 
+// DecimalArith multiplies the unscaled values without a rescale. The
+// binder can cap precision at 18 or 38, so check both endpoints against
+// the actual result type. A DECIMAL column's declared width is no proof.
+bool TotalDecimalProduct(const Expr& column, const Expr& factor, LogicalType result) {
+  if (!std::holds_alternative<ColumnExpr>(column.node) || !IsInteger(column.type) ||
+      column.type == LogicalType::kHugeInt || factor.type != LogicalType::kDecimal ||
+      factor.type.scale() != result.scale()) {
+    return false;
+  }
+  const auto* literal = std::get_if<ConstantExpr>(&factor.node);
+  const auto* value = literal == nullptr ? nullptr : std::get_if<Int128>(&literal->value.value);
+  if (value == nullptr || literal->value.type != factor.type) {
+    return false;
+  }
+  const auto limit = RangeOf(result);
+  const auto fits = [&](Int128 endpoint) {
+    Int128 product = 0;
+    return !__builtin_mul_overflow(endpoint, *value, &product) && product >= limit.min &&
+           product <= limit.max;
+  };
+  const auto range = RangeOf(column.type);
+  return fits(range.min) && fits(range.max);
+}
+
 // A filter can discard rows before a Compute only if every expression it skips is total.
 // Cache exact footer ranges by physical field so multiple consumers of a table pay once.
 class ComputeSafety {
@@ -727,6 +751,7 @@ class ComputeSafety {
   enum class Use : std::uint8_t { kFilter, kSharedProducer, kScalarKey };
   Use use = Use::kFilter;
   bool use_aggregate_extrema = false;
+  bool allow_decimal_product = false;
 
   bool Total(const Expr& expr, const LogicalNodePtr& input) {
     if (std::holds_alternative<ColumnExpr>(expr.node) ||
@@ -770,6 +795,11 @@ class ComputeSafety {
     const auto* op = std::get_if<ArithExpr>(&expr.node);
     if (op == nullptr || op->left == nullptr || op->right == nullptr) {
       return false;
+    }
+    if (allow_decimal_product && expr.type == LogicalType::kDecimal &&
+        op->op == ArithOp::kMultiply) {
+      return TotalDecimalProduct(*op->left, *op->right, expr.type) ||
+             TotalDecimalProduct(*op->right, *op->left, expr.type);
     }
     if ((use != Use::kFilter) && NarrowExact(expr.type) &&
         (op->op == ArithOp::kAdd || op->op == ArithOp::kSubtract ||
@@ -2422,6 +2452,13 @@ bool IsDeterministic(const ExprPtr& expr) {
         }
       },
       expr->node);
+}
+
+bool CanReorderCompute(const Expr& expr, const LogicalNodePtr& input) {
+  ComputeSafety safety;
+  safety.use = ComputeSafety::Use::kScalarKey;
+  safety.allow_decimal_product = true;
+  return SafeScalarOperand(expr, input, /*check_comparisons=*/true, safety);
 }
 
 bool CanEvaluateOnUnmatchedRow(const Expr& expr, const LogicalNodePtr& input) {
