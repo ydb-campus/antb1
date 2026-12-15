@@ -15,6 +15,7 @@ the cost of carrying build columns through a join that multiplies rows.
 [J14](#j14-overlapping-build-memory) accounts for overlapping builds under a memory limit.
 [J15](#j15-filtered-inner-joins-and-aggregate-inputs) revises two decisions behind the
 [J14 regressions](../dphyp-comparison.md#remaining-analytical-differences).
+[J16](#j16-binding-once-under-an-outer-limit) narrows the exclusions from J12's single bind.
 Changing the default requires a separate decision.
 
 ## Context
@@ -557,7 +558,7 @@ guarded build.
 Extend `JoinOrderSearch` through session options, `query`, `explain`, `bench` and the differential harness.
 All entry points must select the same path. No new flag is available from this ADR alone.
 
-| `--join-order` | J9 comparison | J10–J15 | If promoted |
+| `--join-order` | J9 comparison | J10–J16 | If promoted |
 | --- | --- | --- | --- |
 | `cost` (default) | Binder DPccp with its greedy fallback | Binder DPccp | Post-unnesting DPhyp |
 | `dphyp` | DPhyp over the existing plan | Post-unnesting DPhyp over a cheap initial order, subject to J12 below | Explicit selection of the new default |
@@ -593,7 +594,8 @@ through projections and computations. Search stops at this boundary, with or wit
 If a provisional join order would require a rebind, the first bind can already use the final
 DPccp order. This preserves the choice among tied rows. Validate the whole statement even for LIMIT 0.
 
-Use the existing support check to exclude two cases based on reachable blocks. Ignore unused CTEs.
+J12 used the support check to exclude two cases based on reachable blocks.
+[J16](#j16-binding-once-under-an-outer-limit) narrows both exclusions. Ignore unused CTEs.
 
 - A UNION ALL arm can disappear during group-filter pushdown, after the optimizer has chosen
   when to place aggregates. The discarded arm may contain the only provisional join.
@@ -621,6 +623,43 @@ decision has no provisional attempt, replan, search trial or region inventory. M
 work against J11's actual fallbacks with detailed diagnostics off. Confirm the number of input
 opens independently of timers.
 
+#### J16 binding once under an outer limit
+
+An outermost LIMIT or positive OFFSET still blocks join search across the statement.
+The question for the binder is whether choosing DPccp immediately could change a
+decision when a join disappears. J12 excluded every reachable UNION ALL. It also
+excluded a multiway join in one derived table if a different part of the statement
+contained a subquery expression.
+
+During the existing support walk, record the largest FROM list in each block's subtree.
+Take the maximum over derived tables, referenced CTEs, set branches and subquery expressions.
+A CTE resolves names at its definition. Visit it once and reuse its maximum at every
+reference, even when a later reference is inside a subquery. Keep the existing visit order
+so the first error and its source span stay the same.
+
+Keep the provisional path in either of these cases.
+
+- A subquery expression reaches a block with three or more FROM inputs. Even a discarded
+  scalar expression can request a bounded key scan in just one order.
+- A compound containing UNION ALL reaches such a block and any arm projects a literal.
+  Check the first arm too. A filter may remove an arm before the aggregate placement
+  decision or during the later group-filter pushdown. Check each compound separately.
+
+A shorter FROM list has no choice of association and cannot trigger the key refinement,
+which requires at least two join steps. In an untagged union, a movable predicate cannot
+prove an arm empty. `TruthInBranch` needs a visible constant for that proof. The binder
+exposes a literal select item as a constant, including a NULL retyped for the union.
+A widening cast can carry that constant forward. A projected column does not expose
+constants behind its projection. Revisit this test if the binder exposes more constants
+or union pruning learns another way to discard arms.
+
+For the remaining statements use J12's single bind and its post-unnesting decision.
+The maximum is an upper bound. Only a surviving component marker or a reserved key scan
+selects DPccp's aggregate placement. Preserve validation under LIMIT 0, the nested-slice
+rules, retry behavior and `direct_reason` accounting. The
+[comparison](../dphyp-comparison.md#j16-binding-once-under-an-outer-limit) checks plans and answers
+separately from detailed counters and timing.
+
 ## Implementation order
 
 Each row is a planned PR with its own tests. J1–J8 can exercise private planning entry points without
@@ -643,6 +682,7 @@ changing the default. Keep the existing DPccp implementation available as a cont
 | J13 | J12 | Price live build columns and gathers in directed regions. Compare work estimates, operator profiles, timings, answers and memory failures against J12 and DPccp on both hosts. |
 | J14 | J13 | Estimate concurrent build memory in inner and directed regions. Prefer a fitting order, report peaks, and compare retries, failures and planning overhead at matched limits. |
 | J15 | J14 | Combine discrete scan restrictions across distinct domains in multiway inner joins. Remove redundant permutations below aggregates. Check plan choices, build widths, memory failures and timings against J14 and DPccp. |
+| J16 | J15 | Narrow the UNION ALL and subquery exclusions for an outermost LIMIT or OFFSET. Check input opens, discarded arms, key reads, plans, answers and planning time. |
 
 Update the architecture, SQL and CLI documentation with the PR that changes each behavior. A failed
 promotion comparison leaves the current default in place. The explicit legacy selection remains a way to

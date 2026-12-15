@@ -50,6 +50,8 @@ std::size_t CountRelations(const sql::SelectStatement& block);
 struct ReachableBlock {
   const sql::SelectStatement* query;
   bool subquery_expression = false;
+  // Largest single FROM list here or in a descendant, including reached CTE bodies.
+  std::size_t max_from = 0;
 };
 
 // Every block `block` reaches, outermost first (but for a compound, which follows its blocks):

@@ -185,6 +185,24 @@ TEST(RelationCountTest, ReachesTheBlockOfEverySubquery) {
             (std::vector<std::string>{"t", "c", "w"}));
 }
 
+TEST(RelationCountTest, LargestFromFollowsEachCteReferenceInItsDeclarationScope) {
+  const auto stmt = sql::Parse(
+      "WITH m AS (SELECT a FROM p, q, r), bridge AS (SELECT a FROM m) "
+      "SELECT a FROM m WHERE EXISTS ("
+      "WITH m AS (SELECT a FROM t, u), unused AS (SELECT a FROM w, x, y, z) "
+      "SELECT a FROM (SELECT a FROM bridge) d UNION ALL SELECT a FROM m)");
+  ASSERT_TRUE(stmt.has_value()) << stmt.error().message;
+  // The first arm reaches the already visited outer m through bridge. Only the
+  // second sees the local m. The compound takes the larger of its two arms.
+  std::vector<std::size_t> widths;
+  for (const auto& block : ReachableBlocks(*stmt)) {
+    if (block.subquery_expression) {
+      widths.push_back(block.max_from);
+    }
+  }
+  EXPECT_EQ(widths, (std::vector<std::size_t>{3, 2, 3}));
+}
+
 // A CTE's body sees the CTEs before it in its own list, never itself and never a later one.
 TEST(RelationCountTest, ACteBodySeesOnlyTheCtesBeforeIt) {
   EXPECT_EQ(Count("WITH a AS (SELECT 1 FROM t, u), b AS (SELECT 1 FROM a) SELECT 1 FROM b"), 4U);

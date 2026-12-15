@@ -89,8 +89,10 @@ Responsibilities:
   The session calls `BindAndOptimize` for queries, plans and benchmarks. With `--join-order dphyp`,
   an outermost LIMIT or positive OFFSET can select DPccp on the first bind. The slice covers all
   joins even after it moves through projections or computations. A nested slice alone leaves siblings
-  eligible for search. [ADR 0044](adr/0044-dphyp-join-order.md) keeps the ordinary path when a
-  UNION ALL arm or a nested multiway join could disappear. After unnesting, a surviving DPccp
+  eligible for search. [J16](adr/0044-dphyp-join-order.md#j16-binding-once-under-an-outer-limit) tracks
+  the largest FROM list reachable from each block, reusing a CTE's count at every reference.
+  A subquery expression or a UNION ALL with a literal output keeps the provisional path
+  if its own subtree can contain a multiway join. After unnesting, a surviving DPccp
   component of 3 to 12 inputs or a reserved key scan selects the original DPccp aggregate placement
   for a statement bound this way. Otherwise DPhyp still defers partial aggregates.
   On the ordinary path the DPhyp binder constructs greedy multi-input blocks and keeps DPccp's
