@@ -8,7 +8,6 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
-#include <unordered_set>
 #include <variant>
 #include <vector>
 
@@ -363,26 +362,20 @@ namespace {
 // The same frames as the count, walked for the blocks rather than for their size.
 class Reach {
  public:
-  void Walk(const sql::SelectStatement& block, const CteFrame* outer,
-            bool subquery_expression = false) {
+  std::size_t Walk(const sql::SelectStatement& block, const CteFrame* outer,
+                   bool subquery_expression = false) {
     static_assert(sql::kSelectStatementFields == 21, "revisit this walk");
     const CteFrame& frame = MakeFrame(block, outer);
-    if (!block.set_operation.empty()) {
-      // A compound's branches are blocks of their own, in its frame, and they come before it: its
-      // own clauses (ORDER BY, LIMIT, OFFSET) follow them in the query (ADR 0036).
-      for (const sql::SetBranch& branch : block.set_operation) {
-        Walk(*branch.query, &frame, subquery_expression);
-      }
-      blocks_.push_back({.query = &block, .subquery_expression = subquery_expression});
-      EachSubqueryIn(block, [&](const sql::SubqueryExpr& s) {
-        Walk(*s.query, &frame, /*subquery_expression=*/true);
-      });
-      return;
+    std::size_t largest = block.from.size();
+    // A compound's branches precede its own ORDER BY, LIMIT and OFFSET in query order.
+    for (const sql::SetBranch& branch : block.set_operation) {
+      largest = std::max(largest, Walk(*branch.query, &frame, subquery_expression));
     }
+    const auto index = blocks_.size();
     blocks_.push_back({.query = &block, .subquery_expression = subquery_expression});
     for (const sql::FromItem& item : block.from) {
       if (const auto* derived = std::get_if<sql::DerivedTable>(&item.source)) {
-        Walk(*derived->query, &frame);
+        largest = std::max(largest, Walk(*derived->query, &frame));
         continue;
       }
       const sql::TableRef* ref = item.table();
@@ -390,16 +383,24 @@ class Reach {
         continue;
       }
       const sql::CommonTableExpr* cte = frame.Find(AsciiLower(ref->name));
-      if (cte != nullptr && seen_.insert(cte).second) {
-        const auto declared = declared_in_.find(cte);
-        Walk(*cte->query, declared == declared_in_.end() ? nullptr : declared->second);
+      if (cte != nullptr) {
+        // Check a CTE once but include its subtree at every reference, even
+        // when a later one is inside a subquery expression. Walking the body
+        // may rehash the map. References to its values survive a rehash.
+        const auto [entry, first] = max_from_.try_emplace(cte, 0);
+        auto& width = entry->second;
+        if (first) {
+          const auto declared = declared_in_.find(cte);
+          width = Walk(*cte->query, declared == declared_in_.end() ? nullptr : declared->second);
+        }
+        largest = std::max(largest, width);
       }
     }
-    // A subquery's query is a block of its own, after the blocks of this one's FROM list: a check
-    // over the result reports at the first unsupported construct in query order.
     EachSubqueryIn(block, [&](const sql::SubqueryExpr& s) {
-      Walk(*s.query, &frame, /*subquery_expression=*/true);
+      largest = std::max(largest, Walk(*s.query, &frame, /*subquery_expression=*/true));
     });
+    blocks_[index].max_from = largest;
+    return largest;
   }
 
   std::vector<ReachableBlock> take() { return std::move(blocks_); }
@@ -418,7 +419,7 @@ class Reach {
   }
 
   std::vector<ReachableBlock> blocks_;
-  std::unordered_set<const sql::CommonTableExpr*> seen_;
+  std::unordered_map<const sql::CommonTableExpr*, std::size_t> max_from_;
   std::unordered_map<const sql::CommonTableExpr*, const CteFrame*> declared_in_;
   std::deque<CteFrame> frames_;
 };

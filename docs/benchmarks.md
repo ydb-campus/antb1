@@ -430,8 +430,10 @@ Check `direct_reason` first. The selected mode remains `dphyp` on a direct decis
 pass contributes to `bind_ns`. Both `legacy_fallback` and `unproved_order` are false, `search_ns`,
 `provisional_ns`, `replan_ns` and `trials` are zero and the arrays are empty. A scan or binary join
 alone still uses the usual DPhyp phases, so its first pass counts toward `provisional_ns` and
-`direct_reason` remains `none`. A reachable UNION ALL or a subquery expression with a
-potential nested multiway join can still lead to a rebind under an outermost LIMIT.
+`direct_reason` remains `none`. With [J16](dphyp-comparison.md#j16-binding-once-under-an-outer-limit),
+a subquery expression prevents a direct decision only if it reaches a FROM list of
+three or more inputs. A UNION ALL also needs a literal output in at least one arm to
+prevent a direct decision. Count these transitions separately from completed DPhyp searches.
 
 For a rebind, check `fallback_reason`. A decision such as `overlap_scan_deferred` can precede
 region discovery. For a fallback during traversal, find the record with `caused_fallback: true`.

@@ -279,16 +279,37 @@ TEST(PostUnnestingSearchTest, OutermostSliceOpensEachInputOnceAndUsesTheFinalOrd
     ++opens;
     return tables.Find(path);
   });
-  const std::string query =
+  const std::string three =
       "SELECT a.k FROM 'people' a JOIN 'trips' b ON a.k = b.k "
       "JOIN 'picked' c ON a.v = c.k";
-  for (const auto* suffix :
-       {" LIMIT 0", " LIMIT 1", " OFFSET 1", " ORDER BY a.k LIMIT 1 OFFSET 2"}) {
-    SCOPED_TRACE(suffix);
-    const auto stmt = sql::Parse(query + suffix);
+  const std::string exists = " WHERE EXISTS (SELECT 1 FROM 'visits' v WHERE v.k = q.k)";
+  struct Case {
+    std::string sql;
+    int tables = 3;
+  };
+  for (const auto& [query, tables_read] :
+       {Case{.sql = three + " LIMIT 0"}, Case{.sql = three + " LIMIT 1"},
+        Case{.sql = three + " OFFSET 1"}, Case{.sql = three + " ORDER BY a.k LIMIT 1 OFFSET 2"},
+        Case{
+            .sql = std::format(
+                "SELECT k FROM ({} UNION ALL SELECT k FROM 'visits') q WHERE k = 1 LIMIT 1", three),
+            .tables = 4},
+        // A computed tag stays hidden behind the projection. If it becomes
+        // visible, this filter could prune the only multiway arm (ADR 0044).
+        Case{.sql = "SELECT k FROM (SELECT a.k, CAST(2 AS BIGINT) AS tag FROM 'people' a "
+                    "JOIN 'trips' b ON a.k = b.k JOIN 'picked' c ON a.v = c.k "
+                    "UNION ALL SELECT k, v FROM 'visits') q WHERE tag = 3 LIMIT 1",
+             .tables = 4},
+        Case{.sql = std::format("SELECT k FROM ({}) q{} OFFSET 1", three, exists), .tables = 4},
+        Case{.sql = std::format("WITH q AS ({}) SELECT k FROM q{} LIMIT 1", three, exists),
+             .tables = 4}}) {
+    SCOPED_TRACE(query);
+    const auto stmt = sql::Parse(query);
     ASSERT_TRUE(stmt.has_value()) << stmt.error().message;
+    opens = 0;
     const auto control = BindAndOptimize(*stmt, catalog, {.join_order = JoinOrderSearch::kDPccp});
     ASSERT_TRUE(control.ok()) << control.status();
+    ASSERT_EQ(opens, tables_read);
 
     // Raw binding still makes a provisional plan. Only the complete
     // statement planner can select DPccp before opening any tables.
@@ -308,7 +329,7 @@ TEST(PostUnnestingSearchTest, OutermostSliceOpensEachInputOnceAndUsesTheFinalOrd
                                          .join_search_details = observe ? &trace : nullptr},
                                         &retry);
       ASSERT_TRUE(plan.ok()) << plan.status();
-      EXPECT_EQ(opens, 3);
+      EXPECT_EQ(opens, tables_read);
       EXPECT_EQ(Explain(*plan), Explain(*control));
       EXPECT_EQ(OutputIds(*plan->root), OutputIds(*control->root));
       EXPECT_EQ(PositionMismatch(*plan), std::nullopt);
@@ -399,7 +420,27 @@ TEST(PostUnnestingSearchTest, SliceChecksConnectedComponentsAndOnlyReachableUnio
   check(
       "WITH unused AS (SELECT k FROM visits UNION ALL SELECT k FROM people) " + three + " LIMIT 1",
       true, false);
-  check("SELECT k FROM (" + three + " UNION ALL SELECT k FROM visits) q LIMIT 1", false, true);
+  check("SELECT k FROM (" + three + " UNION ALL SELECT k FROM visits) q LIMIT 1", true, false);
+  // Only the first arm has a tag. Both a widened integer and a retyped
+  // NULL remain visible to the pruning pass. These filters keep that arm.
+  const std::string arms =
+      " AS tag FROM people a JOIN trips b ON a.k = b.k JOIN picked c ON a.v = c.k "
+      "UNION ALL SELECT k, v FROM visits";
+  check("SELECT k FROM (SELECT a.k, 2" + arms + ") q WHERE tag = 2 LIMIT 1", false, true);
+  check("SELECT k FROM (SELECT a.k, NULL" + arms + ") q WHERE tag IS NULL LIMIT 1", false, true);
+  // This filter reaches the union only after group-filter pushdown.
+  check("SELECT k FROM (SELECT k, tag FROM (SELECT a.k, 2" + arms +
+            ") u GROUP BY k, tag) q WHERE tag = 1 LIMIT 1",
+        false, false);
+  // A compound with no multiway component cannot lose the outer block's order.
+  check(
+      "WITH u AS (SELECT k, 1 AS tag FROM people UNION ALL SELECT k, 2 FROM visits) "
+      "SELECT a.k FROM u a JOIN trips b ON a.k = b.k JOIN picked c ON b.v = c.k "
+      "WHERE a.tag = 1 LIMIT 1",
+      true, false);
+  check("SELECT p.k FROM people p WHERE EXISTS (SELECT 1 FROM (" + three +
+            ") q WHERE q.k = p.k) LIMIT 1",
+        false, true);
   // The tag filter removes the only branch with a provisional order.
   check(
       "SELECT k FROM (SELECT k, 1 AS tag FROM visits UNION ALL SELECT a.k, 2 AS tag "

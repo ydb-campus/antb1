@@ -11657,6 +11657,34 @@ arrow::Status CheckBlock(const sql::SelectStatement& stmt, bool subquery_express
   return arrow::Status::OK();
 }
 
+// A discarded subquery can request a bounded key scan in just one order.
+// UNION ALL can lose an arm before or after aggregate placement, but a movable
+// predicate can only rule one out via a visible constant (TruthInBranch).
+// BindSelectList exposes only literal items this way, including retyped NULLs.
+// Widening a branch column cannot introduce another constant (ADR 0044, J16).
+bool MayDiscardOrder(const ReachableBlock& block) {
+  if (block.max_from < 3) {
+    return false;
+  }
+  if (block.subquery_expression) {
+    return true;
+  }
+  const auto& branches = block.query->set_operation;
+  const auto union_all = [](const sql::SetBranch& branch) {
+    return branch.op == sql::SetOp::kUnion && branch.all;
+  };
+  if (std::ranges::none_of(branches, union_all)) {
+    return false;
+  }
+  // Include the first branch even though the operator is on the next one.
+  return std::ranges::any_of(branches, [](const sql::SetBranch& branch) {
+    return std::ranges::any_of(branch.query->items, [](const sql::SelectItem& item) {
+      const auto* expr = item.expr();
+      return expr != nullptr && std::holds_alternative<sql::Literal>(*expr);
+    });
+  });
+}
+
 // What antb1 answers, over the whole statement: the relation limit first, like the parser's depth
 // limit, then every block the statement reaches -- its own, each derived table's, each subquery's,
 // a UNION ALL's blocks before the UNION ALL itself, and the body of each CTE a reached block
@@ -11664,25 +11692,14 @@ arrow::Status CheckBlock(const sql::SelectStatement& stmt, bool subquery_express
 // and an unreferenced CTE is not checked at all, as DuckDB never binds one.
 arrow::Status CheckSupported(const sql::SelectStatement& stmt, bool* can_bind_final = nullptr) {
   ARROW_RETURN_NOT_OK(CheckRelationLimit(stmt));
-  bool union_all = false;
-  bool expression = false;
-  bool nested_multiway = false;
+  if (can_bind_final != nullptr) {
+    *can_bind_final = true;
+  }
   for (const auto& block : ReachableBlocks(stmt)) {
     ARROW_RETURN_NOT_OK(CheckBlock(*block.query, block.subquery_expression));
-    if (can_bind_final != nullptr) {
-      expression |= block.subquery_expression;
-      nested_multiway |= block.query != &stmt && block.query->from.size() >= 3;
-      union_all |= std::ranges::any_of(block.query->set_operation, [](const auto& branch) {
-        return branch.op == sql::SetOp::kUnion && branch.all;
-      });
+    if (can_bind_final != nullptr && MayDiscardOrder(block)) {
+      *can_bind_final = false;
     }
-  }
-  if (can_bind_final != nullptr) {
-    // Group-filter pushdown can discard a UNION ALL arm after the choice
-    // of aggregate placement. An expression subquery can lose a nested
-    // join during binding or unnesting, but still request a key scan in
-    // one order and not the other. Include derived tables and reached CTEs.
-    *can_bind_final = !union_all && !(expression && nested_multiway);
   }
   return arrow::Status::OK();
 }

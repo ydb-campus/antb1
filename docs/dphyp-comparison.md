@@ -9,6 +9,7 @@ builds and avoids five retries on each host. The number of final memory failures
 [J15](#j15-filtered-inner-joins-and-aggregate-inputs) restores column pruning under aggregates
 and improves estimates on selective inner joins. Binding still costs more on the two SF1
 queries that prompted the change.
+[J16](#j16-binding-once-under-an-outer-limit) avoids six more replans on the 99-query set.
 
 ## J9 second search
 
@@ -806,3 +807,102 @@ the original 12 had 67 / 66 / 66 final failures and the five new ones had 41 / 3
 The two DPhyp versions failed on exactly the same cases and limits. Neither retried on
 the original 12. For those 12, the geometric mean of the J15 to J14 total time ratios was
 0.996 on Mac and 0.984 on Linux. Only case 4 changed physical plan, dropping a projection.
+
+## J16 binding once under an outer limit
+
+[ADR 0044](adr/0044-dphyp-join-order.md#j16-binding-once-under-an-outer-limit) narrows two
+[J12 exclusions](#j12-planning-under-an-outermost-limit-or-offset). Under an outer LIMIT
+or positive OFFSET a multiway join in a derived table can use the final DPccp order
+on the first bind even when a separate subquery expression reads one table. A UNION ALL
+without literal outputs also permits a single bind. Both cases still require that no
+other reachable block can discard a multiway join.
+
+Use the [same hosts and settings](#method) and the [J13 rotation](#j13-directed-join-costs)
+with static builds of J15 (`bbf6db29`) and J16. Compare both DPccp and DPhyp across builds.
+Check exact physical plans within each mode and JSON result bytes across all four runs.
+For DPhyp compare ordinary counters to three detailed attempts. A new direct decision
+must replace a fallback with zero search work and keep execution retry behavior.
+Other decisions must have identical counters and details, excluding times.
+
+Add 16 original cases on the [synthetic](#original-synthetic-cases) table `tiny`. Use a
+three-way equijoin on its key in a derived table or a CTE and a separate correlated
+existence check. Also put the join in the expression itself. Exercise UNION ALL with
+two such arms or with a scan and a join distinguished by literal tags. Include tag
+filters that remove or retain the multiway arm, LIMIT 0, positive and zero offsets,
+a nested limit, an unused CTE and unsliced controls.
+
+### Planning decisions
+
+The first analytical set is derived from the TPC-H Benchmark and is not comparable to
+published TPC-H Benchmark results, as this implementation does not comply with all
+requirements of the TPC-H Benchmark. The second is derived from the TPC-DS Benchmark and
+is not comparable to published TPC-DS Benchmark results, as this implementation does
+not comply with all requirements of the TPC-DS Benchmark.
+
+The second set at SF1 had 57 direct decisions and 31 fallbacks with J15. J16 had
+63 direct decisions and 25 fallbacks. Cases 33, 54, 56, 58, 60 and 83 switched from
+a LIMIT replan to a single bind. Fourteen LIMIT replans remain. The number of queries
+with a completed DPhyp search stayed at three and the number with a new order at two.
+
+Of the 16 new synthetic cases, three switched to a single bind. One has two untagged
+UNION ALL arms. The other two have a small correlated subquery alongside a multiway
+join in a derived table or a CTE. Four cases now bind directly and nine still fall back.
+The [J12 cases](#j12-planning-under-an-outermost-limit-or-offset) retain eight direct
+decisions and one fallback. Case 2 of the first analytical set still replans.
+
+### Planning and execution time
+
+Discard one warm-up per arm. Take medians over 15 rounds for synthetic cases, 11 for the
+20 previous LIMIT fallbacks in the second set at SF1 and seven for case 2 of the first
+set at SF0.1 on Mac and SF100 on Linux. Each cell sums per-query medians in milliseconds
+in the order **DPccp / J15 DPhyp / J16 DPhyp**. The first two groups overlap.
+
+| Group | Host | Bind and optimize | Total |
+| --- | --- | ---: | ---: |
+| Six new direct decisions at SF1 | Mac | 30.30 / 31.88 / 29.61 | 388.16 / 391.93 / 395.20 |
+| Six new direct decisions at SF1 | Linux | 111.60 / 120.36 / 112.19 | 3103.35 / 3135.79 / 3114.50 |
+| All 20 previous LIMIT fallbacks at SF1 | Mac | 153.01 / 172.92 / 168.83 | 3387.87 / 3376.54 / 3388.50 |
+| All 20 previous LIMIT fallbacks at SF1 | Linux | 564.43 / 614.61 / 625.39 | 23856.48 / 24156.82 / 23336.60 |
+| Three new synthetic direct decisions | Mac | 0.53 / 0.74 / 0.58 | 4.17 / 4.49 / 4.21 |
+| Three new synthetic direct decisions | Linux | 2.68 / 3.41 / 2.47 | 28.55 / 29.28 / 27.85 |
+| First set, case 2 | Mac | 0.50 / 0.71 / 0.69 | 9.07 / 9.25 / 9.41 |
+| First set, case 2 | Linux | 4.27 / 5.69 / 5.48 | 1124.09 / 1144.97 / 1123.65 |
+
+On the six affected queries, binding and optimization took 7.1% less time on Mac and
+6.8% less on Linux. Total time moved in opposite directions on the two hosts. Across
+all 20 queries the geometric mean of the J16 to J15 planning time ratios was 0.964 on
+Mac and 0.979 on Linux. On Linux one unchanged fallback, case 4, added 21.49 ms to
+the sum of planning times, more than the increase across the whole group.
+
+Three Linux execution slowdowns exceeded both 10% and 50 ms. Case 60 crossed the
+threshold against J15, cases 76 and 80 against DPccp. Repeat these three cases and
+case 4 together for 17 rounds with the same settings. The medians below use the same
+arm order and units as above.
+
+| SF1 case | Phase | Original 11 rounds | Repeat 17 rounds |
+| --- | --- | ---: | ---: |
+| 4 | Bind and optimize | 80.25 / 79.99 / 101.48 | 80.62 / 102.81 / 102.43 |
+| 60 | Execute | 568.99 / 494.52 / 564.55 | 238.89 / 238.79 / 239.86 |
+| 76 | Execute | 619.33 / 779.45 / 807.80 | 241.87 / 234.64 / 238.04 |
+| 80 | Execute | 1037.59 / 1084.39 / 1180.27 | 452.46 / 449.54 / 433.90 |
+
+None crossed the execution threshold again. Both DPhyp versions still spent more
+time planning case 4 than DPccp in the repeat. Absolute times varied considerably
+on the shared host. The clearest gain is the six avoided replans. These measurements
+do not establish an end-to-end speedup or justify changing the default.
+
+### Plan, result and memory checks
+
+All four runs returned identical JSON result bytes on 161 cases on Mac and 167 on Linux.
+Each mode kept its physical plans across versions. Both hosts covered 40 synthetic cases,
+the 22 queries in the first analytical set and all 99 in the second at SF1. Linux also
+covered cases 13, 34, 48, 71, 73 and 91 of the second set at SF100.
+Detailed attempts agreed with the ordinary counters. Outside the nine new direct
+cases, the time-independent diagnostics stayed the same. The 43 single-table controls
+on Mac also kept their original diagnostics.
+
+For the 16 new synthetic cases, test each arm at 1, 4, 8, 12, 16, 24, 32 and 64 KiB
+and 1 MiB. On each host all three arms failed on exactly the same 44 of 144 case and
+budget combinations. Neither DPhyp version retried on Mac. On Linux both retried once,
+on the unsliced control with a derived table and an existence check at 12 KiB. DPccp
+never retried. The result comparisons above used the normal memory budgets.

@@ -4465,22 +4465,30 @@ TEST(BinderTest, RefinesCloseBuildSideFromSelectedKeyOverlap) {
   // The scalar in the unused SELECT item is bound for errors, then discarded.
   // Only the provisional order asks for a key scan. The outer slice cannot
   // decide how to place aggregates from the surviving joins alone.
-  const auto discarded = sql::Parse(
-      "SELECT id FROM products WHERE EXISTS (SELECT (SELECT sales.product_key "
+  constexpr std::string_view kDiscarded =
+      "SELECT sales.product_key "
       "FROM regions JOIN sales ON sales.region_key = regions.id "
-      "JOIN products ON sales.product_key = products.id WHERE regions.zone = 2) "
-      "FROM products) LIMIT 1");
-  ASSERT_TRUE(discarded.has_value());
-  const int before_discard = regions->reads();
-  const auto checked = BindAndOptimize(*discarded, catalog,
-                                       {.join_order = JoinOrderSearch::kDPhyp,
-                                        .join_search_stats = &stats,
-                                        .join_search_details = &details});
-  ASSERT_TRUE(checked.ok()) << checked.status();
-  EXPECT_EQ(regions->reads(), before_discard);
-  EXPECT_TRUE(stats.legacy_fallback);
-  EXPECT_EQ(details.direct_reason, JoinSearchReason::kNone);
-  EXPECT_EQ(details.fallback_reason, JoinSearchReason::kOverlapScanDeferred);
+      "JOIN products ON sales.product_key = products.id WHERE regions.zone = 2";
+  const auto check_discarded = [&](std::string_view scalar, std::string_view prefix = "") {
+    SCOPED_TRACE(scalar);
+    const auto discarded = sql::Parse(
+        std::format("{}SELECT id FROM products WHERE EXISTS (SELECT ({}) FROM products) LIMIT 1",
+                    prefix, scalar));
+    ASSERT_TRUE(discarded.has_value()) << discarded.error().message;
+    const int before_discard = regions->reads();
+    const auto checked = BindAndOptimize(*discarded, catalog,
+                                         {.join_order = JoinOrderSearch::kDPhyp,
+                                          .join_search_stats = &stats,
+                                          .join_search_details = &details});
+    ASSERT_TRUE(checked.ok()) << checked.status();
+    EXPECT_EQ(regions->reads(), before_discard);
+    EXPECT_TRUE(stats.legacy_fallback);
+    EXPECT_EQ(details.direct_reason, JoinSearchReason::kNone);
+    EXPECT_EQ(details.fallback_reason, JoinSearchReason::kOverlapScanDeferred);
+  };
+  check_discarded(kDiscarded);
+  check_discarded(std::format("SELECT product_key FROM ({}) q", kDiscarded));
+  check_discarded("SELECT product_key FROM q", std::format("WITH q AS ({}) ", kDiscarded));
 
   ASSERT_TRUE(
       catalog.Register("next_products", std::make_shared<FakeTable>(products_schema, 1'200)).ok());
