@@ -1053,10 +1053,9 @@ TEST(PostUnnestingSearchTest, SingleInnerPropagatesAChildBudgetStop) {
   EXPECT_EQ(trace.regions[2].reason, JoinSearchReason::kEarlierFallback);
 }
 
-TEST(PostUnnestingSearchTest, DeclinedParentStillBlocksLimitedSiblingsAndMultiwayOrders) {
+TEST(PostUnnestingSearchTest, DeclinedParentRejectsUnsafeSiblingsAndUnprovedOrders) {
   const auto catalog = FanoutCatalog();
-  for (const auto* sibling : {"(SELECT k FROM visits LIMIT 1) d ON d.k = g.k",
-                              "visits d ON d.k = g.k JOIN picked e ON d.v = e.k"}) {
+  const auto check = [&](const char* sibling, std::size_t parent_inputs, std::size_t regions) {
     SCOPED_TRACE(sibling);
     const auto stmt =
         sql::Parse(std::format("SELECT g.k FROM ({}) g JOIN {}", kGroupedInput, sibling));
@@ -1071,10 +1070,48 @@ TEST(PostUnnestingSearchTest, DeclinedParentStillBlocksLimitedSiblingsAndMultiwa
     EXPECT_TRUE(stats.legacy_fallback);
     EXPECT_EQ(stats.completed, 0U);
     EXPECT_EQ(trace.fallback_reason, JoinSearchReason::kDeclinedParent);
-    ASSERT_EQ(trace.regions.size(), 2U);
+    ASSERT_EQ(trace.regions.size(), regions);
+    EXPECT_EQ(trace.regions.front().inputs, parent_inputs);
+    if (parent_inputs == 2) {
+      EXPECT_EQ(trace.regions.front().reason, JoinSearchReason::kSingleInner);
+    }
     EXPECT_EQ(trace.regions[1].outcome, "blocked");
     EXPECT_TRUE(trace.regions[1].has_deferred_order);
-  }
+  };
+  check("(SELECT k FROM visits LIMIT 1) d ON d.k = g.k", 2, 2);
+  check("visits d ON d.k = g.k JOIN picked e ON d.v = e.k", 3, 2);
+  check("visits d ON d.k = g.k AND d.v > g.n", 2, 2);
+  check("visits d ON d.v > g.n", 2, 2);
+  // A group keeps the sibling out of the parent region. Its join must
+  // still pass the complete input check even with no deferred order.
+  check("(SELECT v.k FROM visits v LEFT JOIN picked e ON v.v = e.k GROUP BY v.k) d ON d.k = g.k", 2,
+        3);
+  check("(SELECT v.k FROM visits v CROSS JOIN picked e GROUP BY v.k) d ON d.k = g.k", 2, 3);
+}
+
+TEST(PostUnnestingSearchTest, SingleInnerMustHaveAFixedOrderOfItsOwn) {
+  const auto stmt =
+      sql::Parse(std::format("SELECT g.k FROM ({}) g JOIN visits d ON d.k = g.k", kGroupedInput));
+  ASSERT_TRUE(stmt.has_value());
+  const auto seed = Bind(*stmt, FanoutCatalog(), {.join_order = JoinOrderSearch::kDPhyp});
+  ASSERT_TRUE(seed.ok()) << seed.status();
+  ASSERT_NE(testing::FirstJoin(*seed), nullptr);
+  auto parent = *testing::FirstJoin(*seed);
+  ASSERT_EQ(parent.order_source, JoinOrderSource::kFixed);
+  parent.order_source = JoinOrderSource::kDeferred;
+  const auto root = std::make_shared<const LogicalNode>(std::move(parent));
+  RowEstimates estimates;
+  JoinSearchStats stats;
+  JoinSearchDetails trace;
+  const BindOptions options{.join_order = JoinOrderSearch::kDPhyp,
+                            .join_search_stats = &stats,
+                            .join_search_details = &trace};
+  EXPECT_EQ(SearchJoinRegions(root, estimates, options, {}), root);
+  EXPECT_TRUE(stats.unproved_order);
+  EXPECT_EQ(stats.completed, 0U);
+  EXPECT_EQ(trace.fallback_reason, JoinSearchReason::kDeclinedParent);
+  ASSERT_FALSE(trace.regions.empty());
+  EXPECT_EQ(trace.regions.front().reason, JoinSearchReason::kSingleInner);
 }
 
 TEST(PostUnnestingSearchTest, ARegionLimitDiscardsWinnersInOtherQueryBlocks) {

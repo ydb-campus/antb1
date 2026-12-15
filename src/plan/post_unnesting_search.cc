@@ -157,6 +157,14 @@ bool SafeParentInput(const LogicalNodePtr& node) {
 // Carry the decision through those projections even with diagnostics off.
 enum class RegionEntry { kStart, kCovered, kSingleInner };
 
+// Only a fixed, lone INNER can keep its build without proving a local
+// association. Visit must still validate each child separately.
+bool CanKeepParent(const JoinNode& join, RegionEntry entry) {
+  return entry == RegionEntry::kSingleInner && join.order_source == JoinOrderSource::kFixed &&
+         !join.keys.empty() && join.residual.empty() && SafeParentInput(join.left) &&
+         SafeParentInput(join.right);
+}
+
 bool StartsRegion(LogicalNodePtr top) {
   while (const auto* alias = DirectProject(top)) {
     top = alias->input;
@@ -428,14 +436,8 @@ struct RegionSearch {
       return Stop(node, reason);
     }
     if (const auto* join = std::get_if<JoinNode>(node.get());
-        join != nullptr && HasDeferredOrder(node)) {
-      // Only a fixed, lone INNER can keep its build without proving a
-      // local association. Visit must still validate each child separately.
-      if (entry != RegionEntry::kSingleInner || join->order_source != JoinOrderSource::kFixed ||
-          join->keys.empty() || !join->residual.empty() || !SafeParentInput(join->left) ||
-          !SafeParentInput(join->right)) {
-        return Stop(node, kDeclinedParent);
-      }
+        join != nullptr && HasDeferredOrder(node) && !CanKeepParent(*join, entry)) {
+      return Stop(node, kDeclinedParent);
     }
     const bool child_by_id = std::holds_alternative<AggregateNode>(*node) ||
                              std::holds_alternative<GroupAggregateNode>(*node) ||

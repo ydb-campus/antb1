@@ -12,7 +12,7 @@ namespace antb1::plan {
 // A value that can be computed before matching a scalar aggregate's correlation keys.
 bool CanPrecomputeScalarKey(const Expr& expr, const LogicalNodePtr& input);
 
-// Total expressions above a post-unnesting search, including proven DECIMAL products.
+// Total expressions above or inside a join region, including proven DECIMAL products.
 bool CanReorderCompute(const Expr& expr, const LogicalNodePtr& input);
 
 // The first operand that may fail on an unmatched row, using one range cache.
