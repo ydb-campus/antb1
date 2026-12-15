@@ -5033,6 +5033,51 @@ TEST(BinderTest, DPhypReusesRangesAcrossBindingAndSearch) {
   }
 }
 
+TEST(BinderTest, SharesColumnEstimatesOnDirectAndFallbackPaths) {
+  Catalog catalog;
+  auto events =
+      std::make_shared<FakeTable>(arrow::schema({arrow::field("k", arrow::int64())}), 100);
+  events->WithDistinctCount(0, 0, 100);
+  ASSERT_TRUE(catalog.Register("events", events).ok());
+  // The WHERE clause rejects padding. Simplifying this LEFT join needs
+  // the key's domain again even when there is no DPhyp search.
+  const std::string query =
+      "SELECT d.k FROM (SELECT a.k FROM events a LEFT JOIN events b ON a.k = b.k "
+      "WHERE b.k = 2) d JOIN events e ON d.k = e.k JOIN events f ON e.k = f.k";
+  const auto bound = BindSql(query, catalog);
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  ASSERT_EQ(events->stats_reads(), 1);
+  ASSERT_EQ(events->distinct_reads(), 1);
+  // Standalone Optimize has no access to the binder's cache.
+  const auto separate = Optimize(*bound);
+  ASSERT_TRUE(separate.ok()) << separate.status();
+  ASSERT_EQ(events->stats_reads(), 2);
+  ASSERT_EQ(events->distinct_reads(), 2);
+
+  const auto check = [&](const std::string& sql, JoinOrderSearch mode, bool direct, bool fallback) {
+    SCOPED_TRACE(sql);
+    const auto stmt = sql::Parse(sql);
+    ASSERT_TRUE(stmt.has_value());
+    const auto reads = events->stats_reads();
+    const auto hints = events->distinct_reads();
+    JoinSearchStats stats;
+    JoinSearchDetails details;
+    const auto plan = BindAndOptimize(
+        *stmt, catalog,
+        {.join_order = mode, .join_search_stats = &stats, .join_search_details = &details});
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    EXPECT_EQ(details.direct_reason,
+              direct ? JoinSearchReason::kLimitBarrier : JoinSearchReason::kNone);
+    EXPECT_EQ(stats.legacy_fallback, fallback);
+    EXPECT_EQ(events->stats_reads(), reads + 1);
+    EXPECT_EQ(events->distinct_reads(), hints + 1);
+  };
+  check(query, JoinOrderSearch::kCost, false, false);
+  check(query, JoinOrderSearch::kDPccp, false, false);
+  check(query + " LIMIT 1", JoinOrderSearch::kDPhyp, true, false);
+  check("SELECT k FROM (" + query + " LIMIT 1) q", JoinOrderSearch::kDPhyp, false, true);
+}
+
 TEST(BinderTest, DPhypCachesDistinctCountsAndMisses) {
   Catalog catalog;
   const auto schema =
