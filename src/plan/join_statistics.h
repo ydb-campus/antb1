@@ -70,10 +70,18 @@ int64_t PredicateRows(int64_t rows, const Predicate& predicate, const ColumnRang
 
 enum class ScanFilterMode { kStrongest, kDistinctDomains };
 
-// Reuse footer ranges for a statement's bindings and across one recursive estimate.
+struct ColumnEstimate {
+  ColumnRange range;
+  std::optional<int64_t> domain;
+};
+
+// Reuse physical column statistics across aliases, binding and join search.
+// Predicates and plan column IDs belong to individual occurrences, never to the cache.
 class RowEstimates {
  public:
+  // Range-only callers do not need a second walk for distinct-count hints.
   [[nodiscard]] ColumnRange Range(const std::shared_ptr<Table>& table, int field);
+  [[nodiscard]] const ColumnEstimate& Column(const std::shared_ptr<Table>& table, int field);
   [[nodiscard]] std::optional<int64_t> Rows(const Binding& binding);
   [[nodiscard]] std::optional<int64_t> Rows(const LogicalNode& node);
   // Rows looks through filters. For filters immediately over a scan, a caller can instead
@@ -87,8 +95,13 @@ class RowEstimates {
   [[nodiscard]] bool overlap_reserved() const { return overlap_parts_left_ < kOverlapParts; }
 
  private:
+  struct CachedColumn {
+    ColumnEstimate estimate;
+    bool domain_read = false;  // A missing hint is also a result.
+  };
+  CachedColumn& Lookup(const std::shared_ptr<Table>& table, int field);
   // Own the table handles so a released table's address cannot be reused as a cache key.
-  std::unordered_map<std::shared_ptr<Table>, std::unordered_map<int, ColumnRange>> ranges_;
+  std::unordered_map<std::shared_ptr<Table>, std::unordered_map<int, CachedColumn>> columns_;
   int64_t overlap_rows_left_ = 100'000;
   static constexpr int64_t kOverlapParts = 4;
   int64_t overlap_parts_left_ = kOverlapParts;

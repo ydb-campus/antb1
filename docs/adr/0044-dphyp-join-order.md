@@ -16,6 +16,7 @@ the cost of carrying build columns through a join that multiplies rows.
 [J15](#j15-filtered-inner-joins-and-aggregate-inputs) revises two decisions behind the
 [J14 regressions](../dphyp-comparison.md#remaining-analytical-differences).
 [J16](#j16-binding-once-under-an-outer-limit) narrows the exclusions from J12's single bind.
+[J17](#j17-sharing-column-statistics) reuses the binder's column statistics during join search.
 Changing the default requires a separate decision.
 
 ## Context
@@ -515,6 +516,33 @@ subsets and the public result order. Recompute column demand and resolve positio
 as usual. This lets unused build columns die before execution. Search still prices
 the full region output before it knows whether the parent needs that permutation.
 
+#### J17 sharing column statistics
+
+Profiling the [J15 cases](../dphyp-comparison.md#where-the-sf1-differences-came-from)
+found repeated footer reads inside join search. The binder already requests the
+domains of equality keys and fields used in scan predicates. Rebuilding the same
+estimates from Parquet metadata can cost more than enumerating the region.
+
+Use one `RowEstimates` for binding and join optimization within a call to
+`BindAndOptimize`. Pass it to `OptimizeBoundPlan` on the ordinary path, under an
+outer slice and on a DPccp rebind. A standalone `Optimize` starts with a fresh
+cache. Keep the existing statement budget for bounded key scans. Reusing an
+estimate neither reserves a scan nor changes which order can spend the budget.
+
+- Key entries by owning table handle and physical field. A new handle for the
+  same path gets a separate entry. Keep the handles alive for the statement.
+- Read the range on first use. A range-only request stops there. On the first
+  domain request use that range if exact, otherwise consult the distinct-count
+  hints. Remember an unknown domain as well as a known zero.
+- Share only physical column facts. Resolve IDs, filters, nullable sides, grouping
+  and cardinalities separately for each occurrence. Keep the binder's cumulative
+  predicate estimates and the search's [J15 rules](#j15-filtered-inner-joins-and-aggregate-inputs).
+
+This cache covers consumers of `RowEstimates`. Independent range proofs for
+expression safety and estimates for aggregate placement retain their own reads.
+Require unchanged orders, search work, diagnostics apart from timers, and memory
+retry decisions in the [comparison](../dphyp-comparison.md#j17-sharing-column-statistics).
+
 ### 7. Rebuild and integrate
 
 ```text
@@ -558,7 +586,7 @@ guarded build.
 Extend `JoinOrderSearch` through session options, `query`, `explain`, `bench` and the differential harness.
 All entry points must select the same path. No new flag is available from this ADR alone.
 
-| `--join-order` | J9 comparison | J10–J16 | If promoted |
+| `--join-order` | J9 comparison | J10–J17 | If promoted |
 | --- | --- | --- | --- |
 | `cost` (default) | Binder DPccp with its greedy fallback | Binder DPccp | Post-unnesting DPhyp |
 | `dphyp` | DPhyp over the existing plan | Post-unnesting DPhyp over a cheap initial order, subject to J12 below | Explicit selection of the new default |
@@ -683,6 +711,7 @@ changing the default. Keep the existing DPccp implementation available as a cont
 | J14 | J13 | Estimate concurrent build memory in inner and directed regions. Prefer a fitting order, report peaks, and compare retries, failures and planning overhead at matched limits. |
 | J15 | J14 | Combine discrete scan restrictions across distinct domains in multiway inner joins. Remove redundant permutations below aggregates. Check plan choices, build widths, memory failures and timings against J14 and DPccp. |
 | J16 | J15 | Narrow the UNION ALL and subquery exclusions for an outermost LIMIT or OFFSET. Check input opens, discarded arms, key reads, plans, answers and planning time. |
+| J17 | J16 | Profile join planning and share physical column ranges and domains across binding and search. Check footer reads, missing hints, planning time, plans and memory behavior. |
 
 Update the architecture, SQL and CLI documentation with the PR that changes each behavior. A failed
 promotion comparison leaves the current default in place. The explicit legacy selection remains a way to

@@ -97,8 +97,8 @@ struct InputBuilder {
       info.column = {
           .id = id, .name = physical->name(), .type = *type, .qualifier = scan.table_name};
       if (keys.contains(id)) {
-        const auto range = estimates.Range(scan.table, field);
-        info.domain = ColumnDomain(*scan.table, field, range);
+        const auto& [range, domain] = estimates.Column(scan.table, field);
+        info.domain = domain;
         info.non_null = range.exact && rows == range.non_null;
         if (range.exact && rows && range.non_null < *rows) {
           info.nullable_scan = NullableKey{.non_null = range.non_null, .rows = *rows};

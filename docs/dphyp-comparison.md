@@ -10,6 +10,8 @@ builds and avoids five retries on each host. The number of final memory failures
 and improves estimates on selective inner joins. Binding still costs more on the two SF1
 queries that prompted the change.
 [J16](#j16-binding-once-under-an-outer-limit) avoids six more replans on the 99-query set.
+[J17](#j17-sharing-column-statistics) cuts the cost of planning the three SF1 searches
+by reusing the binder's column statistics.
 
 ## J9 second search
 
@@ -906,3 +908,106 @@ and 1 MiB. On each host all three arms failed on exactly the same 44 of 144 case
 budget combinations. Neither DPhyp version retried on Mac. On Linux both retried once,
 on the unsliced control with a derived table and an existence check at 12 KiB. DPccp
 never retried. The result comparisons above used the normal memory budgets.
+
+## J17 sharing column statistics
+
+**Keep `cost` on DPccp.** [J17](adr/0044-dphyp-join-order.md#j17-sharing-column-statistics)
+reuses the binder's estimates of key and predicate columns during join search.
+The [J15 comparison](#where-the-sf1-differences-came-from) found that planning the
+second analytical set's cases 13 and 91 still took 1.7 to 2 times as long as DPccp
+at SF1. Include case 48 because its search spends substantial time on just 32 pairs
+and keeps the initial order.
+
+The first analytical set is derived from the TPC-H Benchmark and is not comparable to
+published TPC-H Benchmark results, as this implementation does not comply with all
+requirements of the TPC-H Benchmark. The second is derived from the TPC-DS Benchmark and
+is not comparable to published TPC-DS Benchmark results, as this implementation does
+not comply with all requirements of the TPC-DS Benchmark.
+
+### Locating the work
+
+On Linux sample user-mode cycles on the planning thread with `perf record` and
+hardware branch records over 30 attempts per SF1 case. In J16 (`4c71750d`), of the
+samples showing both `BindAndOptimize` and `SearchJoinRegions`, 757 of 883 in case 13
+and 626 of 750 in case 48 also showed `RowEstimates::Range`. These short stacks
+did not capture both callers in case 91. Treat the counts as a clue to where to look.
+Use separate runs for timing.
+
+The binder and search each walked the parts of the same columns. Reading a part
+can involve decoding Parquet statistics and converting its extrema to Arrow scalars.
+A second walk for distinct-count hints was also repeated when ranges were unknown.
+Planner tests count the reads directly. Two aliases of a two-part table need four
+range reads for a key and a filter field combined. With two missing ranges the
+hint test reads each field's two hints once, even when the last hint is missing.
+
+### Planning time by case
+
+Use static builds on the [same hosts](#method), with the [J13 rotation](#j13-directed-join-costs)
+and one warm-up per arm. Take medians over 11 rounds at SF1, seven at SF100 and
+on the first set, and 15 on the synthetic cases. The three arms are **J17 DPccp /
+J16 DPhyp / J17 DPhyp**. Times are milliseconds with detailed diagnostics off.
+Search is part of binding and optimization. DPccp does not record a DPhyp search time.
+
+| SF1 case | Host | Bind and optimize | Search J16 / J17 | Total |
+| --- | --- | ---: | ---: | ---: |
+| 13 | Mac | 6.51 / 11.59 / 6.75 | 5.242 / 0.151 | 99.18 / 104.67 / 100.11 |
+| 13 | Linux | 15.74 / 30.35 / 16.15 | 14.466 / 0.425 | 197.38 / 206.95 / 197.76 |
+| 48 | Mac | 5.72 / 9.96 / 5.73 | 4.333 / 0.073 | 155.34 / 159.85 / 155.78 |
+| 48 | Linux | 13.32 / 25.58 / 13.55 | 12.204 / 0.169 | 228.86 / 233.38 / 240.87 |
+| 91 | Mac | 2.95 / 4.99 / 3.80 | 1.507 / 0.173 | 40.04 / 42.48 / 41.22 |
+| 91 | Linux | 7.29 / 13.17 / 9.25 | 4.409 / 0.458 | 80.46 / 82.63 / 79.58 |
+
+Summing the three medians, planning fell from 26.53 to 16.27 ms on Mac and
+69.09 to 38.95 ms on Linux. For each attempt subtract `search_ns` from `bind_ns`
+before taking the median. The sums outside search moved from 15.48 to 15.88 ms
+on Mac and 37.98 to 37.90 ms on Linux. In case 91 the remaining planning gap
+to DPccp was 0.84 ms on Mac and 1.96 ms on Linux. The entire DPhyp search took
+less than a quarter of that gap on each host.
+
+Execution varied on unchanged plans. In particular, Linux case 48 took 207.54 ms
+to execute on J16 and 227.00 ms on J17, offsetting the planning gain. The three
+total times sum to 307.00 and 297.10 ms on Mac, 522.96 and 518.21 ms on Linux.
+
+The default planner also uses the shared cache. In a separate alternating comparison
+of DPccp on the three SF1 cases, with one warm-up and 11 measured rounds per build,
+planning totals moved from 14.95 to 15.26 ms on Mac and 40.58 to 40.05 ms on Linux.
+There was no consistent change across hosts.
+
+### Other planning costs
+
+At SF100 on Linux the same three cases of the second set took 26.74 / 50.12 /
+27.23 ms to plan. Search fell from 23.21 to 0.70 ms. Total time was
+3474.37 / 3488.05 / 3456.75 ms.
+
+Time all three completed searches in the first set as well. In cases 4, 13 and 16
+combined, planning took 0.98 / 1.49 / 1.24 ms on Mac at SF0.1 and 13.10 / 30.70 /
+27.17 ms on Linux at SF100. The largest remaining difference was case 4 on Linux.
+DPhyp spent 10.05 ms in search for one pair. Five separate detailed rounds on each
+host confirmed the pair counts for both analytical sets at their primary scales.
+The number of pairs alone is a poor predictor of the cost of a region.
+
+On the [original 12 synthetic cases](#original-synthetic-cases), J16 and J17
+took 13.68 and 13.40 ms to plan on Mac, 51.84 and 53.29 ms on Linux. Total time
+was 116.60 and 116.51 ms on Mac, 557.54 and 558.53 ms on Linux. Neither host
+showed a consistent benefit on this set. Across the timed comparisons no execution
+slowdown exceeded both 10% and 50 ms.
+
+### Checking plan stability
+
+Repeat [J16's checks](#plan-result-and-memory-checks) on both hosts. Check the
+four combinations of planner and version at normal memory limits. Compare ordinary
+DPhyp counters with three detailed attempts. Require identical diagnostics between
+versions after removing timers.
+
+The 161 cases on Mac and 167 on Linux returned identical JSON result bytes across
+all four runs. Physical plans stayed identical within each mode. DPhyp counters
+and time-independent diagnostics matched on both hosts and on the additional
+43 single-table controls on Mac. The second set at SF1 kept 63 direct decisions,
+25 fallbacks, three completed searches and two changes of order.
+
+Repeat the nine budgets for J16's 16 new synthetic cases and the
+[J14 sweep](#outcomes-across-budgets) for the original 12. This gives 312 case
+and budget combinations per arm on Mac and 348 on Linux. Both DPhyp versions
+failed on the same 110 combinations on each host. Each retried once on Linux
+and never on Mac. All eight decisions on each host to change order for a
+better memory fit were preserved.

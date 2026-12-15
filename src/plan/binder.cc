@@ -8417,7 +8417,7 @@ std::optional<int64_t> Binder::KeyDomainOf(const Expr& side) {
     return std::nullopt;
   }
   const int field = Narrow<int>(location->column);
-  return ColumnDomain(*source->table, field, estimates_.Range(source->table, field));
+  return estimates_.Column(source->table, field).domain;
 }
 
 arrow::Status Binder::BindWhere() {
@@ -9827,10 +9827,6 @@ std::optional<int64_t> Binder::FilteredRelationRows(std::size_t r) const {
     return rows;
   }
   int64_t kept = *rows;
-  // Reading a column's statistics walks every part of the table, and a part's are not free to
-  // fetch, so each column is read once however many conjuncts name it. The range gives the domain
-  // too (ColumnDomain), which is why one walk serves both.
-  std::map<int, std::pair<ColumnRange, std::optional<int64_t>>> columns;
   for (const Predicate& predicate : relations_[r].scan_filter) {
     if (!predicate.column.has_value()) {  // kFalse: no column, and it keeps no row
       kept = PredicateRows(kept, predicate, ColumnRange{}, std::nullopt);
@@ -9841,15 +9837,8 @@ std::optional<int64_t> Binder::FilteredRelationRows(std::size_t r) const {
       continue;  // a column this binding does not define: no statistics of ours to read
     }
     const int field = Narrow<int>(location->column);
-    const auto read = columns.find(field);
-    if (read == columns.end()) {
-      ColumnRange range = estimates_.Range(source->table, field);
-      std::optional<int64_t> domain = ColumnDomain(*source->table, field, range);
-      kept = PredicateRows(kept, predicate, range, domain);
-      columns.emplace(field, std::pair{range, domain});
-      continue;
-    }
-    kept = PredicateRows(kept, predicate, read->second.first, read->second.second);
+    const auto& column = estimates_.Column(source->table, field);
+    kept = PredicateRows(kept, predicate, column.range, column.domain);
   }
   return kept;
 }
@@ -12557,7 +12546,7 @@ arrow::Result<LogicalPlan> BindAndOptimize(const sql::SelectStatement& stmt, con
   const auto final_bind = [&] -> arrow::Result<LogicalPlan> {
     ARROW_ASSIGN_OR_RAISE(auto bound, BindFolded(folded, catalog, mode, estimates));
     ARROW_RETURN_NOT_OK(RefuseWindowExecution(stmt));
-    return Optimize(bound, mode, memory_fallback);
+    return OptimizeBoundPlan(bound, mode, memory_fallback, estimates);
   };
   if (mode.join_order == JoinOrderSearch::kDPhyp) {
     const auto start = details != nullptr ? Clock::now() : Clock::time_point{};
@@ -12575,7 +12564,7 @@ arrow::Result<LogicalPlan> BindAndOptimize(const sql::SelectStatement& stmt, con
       // Otherwise let the optimizer check which components survive pruning.
       mode.join_order = JoinOrderSearch::kDPhyp;
       const auto order = estimates.overlap_reserved() ? SliceOrder::kRefined : SliceOrder::kBound;
-      auto result = OptimizeBoundPlan(bound, mode, memory_fallback, order);
+      auto result = OptimizeBoundPlan(bound, mode, memory_fallback, estimates, order);
       if (result.ok() && details != nullptr && details->direct_reason == JoinSearchReason::kNone) {
         details->provisional_ns = elapsed(start);
       }
@@ -12590,7 +12579,7 @@ arrow::Result<LogicalPlan> BindAndOptimize(const sql::SelectStatement& stmt, con
         details->fallback_reason = JoinSearchReason::kOverlapScanDeferred;
       }
     } else {
-      auto result = Optimize(bound, mode, memory_fallback);
+      auto result = OptimizeBoundPlan(bound, mode, memory_fallback, estimates);
       if (!stats.NeedsLegacyPlan()) {
         if (result.ok()) {
           if (details != nullptr) {
@@ -12611,8 +12600,8 @@ arrow::Result<LogicalPlan> BindAndOptimize(const sql::SelectStatement& stmt, con
         }
       }
     }
-    // Discard all regions together. Rebind with fresh IDs, retaining only
-    // diagnostics from the attempt. Optimize sets up its own execution retry.
+    // Discard all regions together. Rebind with fresh IDs, keeping the
+    // statement's footer estimates, key scan budget and attempt diagnostics.
     stats.legacy_fallback = true;
     stats.changed = 0;
     mode.join_order = JoinOrderSearch::kDPccp;
