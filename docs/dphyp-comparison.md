@@ -497,7 +497,7 @@ kept their earlier lookups. The sparse LEFT join stayed in place. Each host comp
 and replaced five initial orders, down from seven. The only counter that changed was `changed`.
 
 Use the [same hosts and settings](#method) with the J12 static binary at `a745a2fc` and the
-J13 static binary. Time three arms per query in the order shown below, rotating the starting
+J13 static binary after the wide-key correction. Time three arms per query, rotating the starting
 arm and reversing adjacent rounds to cover all six orders. Discard one warm-up round, then
 take medians over 15 rounds with details off. Separately compare physical plans and JSON result
 bytes, including J12 DPccp as a fourth control. Check ordinary counters against three detailed
@@ -510,18 +510,18 @@ decimal MB. The unchanged plans help show the timing and memory variation betwee
 
 | Case | Mac ms | Linux ms | Mac MB | Linux MB |
 | --- | ---: | ---: | ---: | ---: |
-| 1 · SEMI, few | 10.17 / 4.74 / 4.72 | 50.54 / 33.51 / 33.29 | 7.67 / 5.34 / 5.35 | 23.55 / 21.23 / 21.23 |
-| 2 · SEMI, everyone | 11.63 / 10.95 / 10.89 | 62.13 / 57.03 / 58.44 | 17.68 / 14.39 / 14.39 | 55.54 / 45.42 / 47.03 |
-| 3 · ANTI, few | 12.88 / 10.68 / 10.64 | 56.20 / 54.66 / 54.52 | 16.50 / 16.64 / 16.64 | 54.91 / 48.36 / 51.47 |
-| 4 · ANTI, everyone | 12.81 / 2.10 / 2.12 | 64.03 / 24.10 / 23.54 | 18.72 / 4.81 / 4.81 | 58.16 / 4.81 / 4.81 |
-| 5 · SINGLE | 20.54 / 17.63 / 17.69 | 74.92 / 65.72 / 63.96 | 24.96 / 19.40 / 19.40 | 74.42 / 60.99 / 58.37 |
-| 6 · ONE-ROW | 10.05 / 12.22 / 10.01 | 43.52 / 48.35 / 44.10 | 14.91 / 17.29 / 14.91 | 48.10 / 53.07 / 47.03 |
-| 11 · LEFT | 16.28 / 16.44 / 16.48 | 51.82 / 53.06 / 52.96 | 17.30 / 17.30 / 17.30 | 54.70 / 52.54 / 54.70 |
-| 12 · MARK | 11.54 / 24.19 / 11.47 | 57.82 / 67.05 / 57.91 | 17.63 / 15.54 / 17.18 | 56.08 / 51.48 / 54.53 |
+| 1 · SEMI, few | 10.08 / 4.81 / 4.85 | 50.97 / 34.40 / 34.94 | 7.68 / 5.36 / 5.36 | 23.56 / 21.19 / 21.20 |
+| 2 · SEMI, everyone | 11.87 / 10.88 / 11.00 | 63.51 / 58.00 / 59.85 | 18.20 / 14.39 / 14.39 | 57.64 / 44.96 / 46.01 |
+| 3 · ANTI, few | 13.83 / 11.37 / 11.83 | 56.44 / 55.79 / 54.93 | 16.51 / 16.64 / 16.64 | 55.94 / 49.43 / 49.41 |
+| 4 · ANTI, everyone | 12.99 / 2.22 / 2.24 | 65.72 / 24.04 / 24.75 | 18.72 / 4.81 / 4.81 | 58.67 / 4.81 / 4.81 |
+| 5 · SINGLE | 20.76 / 18.23 / 18.23 | 73.51 / 63.68 / 63.58 | 24.96 / 19.40 / 19.40 | 73.81 / 59.87 / 58.86 |
+| 6 · ONE-ROW | 10.24 / 12.60 / 10.08 | 44.83 / 48.63 / 44.57 | 14.91 / 17.29 / 14.91 | 48.08 / 53.07 / 47.01 |
+| 11 · LEFT | 18.27 / 17.95 / 18.52 | 53.18 / 52.28 / 52.44 | 17.30 / 17.30 / 17.30 | 53.13 / 54.17 / 53.60 |
+| 12 · MARK | 12.20 / 26.47 / 12.84 | 56.36 / 68.06 / 58.12 | 17.66 / 15.53 / 17.65 | 56.60 / 51.46 / 54.96 |
 
 Across all 12 cases, including the dense joins, the geometric mean execution ratio of J13 to
-J12 was 0.919 on Mac and 0.979 on Linux. Against DPccp it was 0.773 and 0.870. Search time
-relative to J12 was 1.019 and 1.002. These are small synthetic workloads with one particular
+J12 was 0.931 on Mac and 0.982 on Linux. Against DPccp it was 0.789 and 0.872. Search time
+relative to J12 was 0.983 on both hosts. These are small synthetic workloads with one particular
 key distribution. The gains do not predict how often a different plan will help other queries.
 
 ### Why more output rows can cost less
@@ -533,9 +533,9 @@ initial order to the best complete order **within J13**, in relative work units.
 
 | Case | J13 initial / best | Join rows, millions | Mac gather ms | Linux gather ms |
 | --- | ---: | ---: | ---: | ---: |
-| 5 · SINGLE | 16,102,000 / 8,502,000 | 4.1 → 4.1 | 32.40 → 32.11 | 127.24 → 122.84 |
-| 6 · ONE-ROW | 8,100,001 / 8,100,001 | 4.1 → 8.0 | 16.71 → 8.61 | 128.41 → 71.29 |
-| 12 · MARK | 12,101,000 / 12,101,000 | 4.1 → 8.0 | 59.31 → 8.37 | 352.60 → 68.56 |
+| 5 · SINGLE | 16,102,000 / 8,502,000 | 4.1 → 4.1 | 33.93 → 34.37 | 134.31 → 135.61 |
+| 6 · ONE-ROW | 8,100,001 / 8,100,001 | 4.1 → 8.0 | 18.42 → 8.82 | 128.78 → 72.07 |
+| 12 · MARK | 12,101,000 / 12,101,000 | 4.1 → 8.0 | 63.71 → 8.60 | 345.02 → 66.71 |
 
 In case 12, checking existence on 100,000 rows before the fan-out saves 3.9 million probes
 and 3.9 million mark outputs. But carrying the packed flag costs 100,000 units to retain it and
@@ -579,13 +579,15 @@ median execution in ms and peak in decimal MB over five rounds after one warm-up
 
 | Host and scale | Query | Execution ms | Peak MB |
 | --- | ---: | ---: | ---: |
-| Mac SF1 | 13 | 93.06 / 97.07 / 98.00 | 12.98 / 17.48 / 17.48 |
-| Mac SF1 | 91 | 38.42 / 42.19 / 40.87 | 2.27 / 2.27 / 2.27 |
-| Linux SF1 | 13 | 246.57 / 267.59 / 270.15 | 15.44 / 20.01 / 19.72 |
-| Linux SF1 | 91 | 90.05 / 101.84 / 106.63 | 2.48 / 2.97 / 3.00 |
-| Linux SF100 | 91 | 165.04 / 167.42 / 164.67 | 129.45 / 130.13 / 132.38 |
+| Mac SF1 | 13 | 108.24 / 115.02 / 114.26 | 12.98 / 17.48 / 17.48 |
+| Mac SF1 | 91 | 47.85 / 48.98 / 49.75 | 2.27 / 2.27 / 2.27 |
+| Linux SF1 | 13 | 250.36 / 265.86 / 248.51 | 14.91 / 19.50 / 19.25 |
+| Linux SF1 | 91 | 84.79 / 103.01 / 101.20 | 2.27 / 3.09 / 2.95 |
+| Linux SF100 | 91 | 182.12 / 175.37 / 171.61 | 125.81 / 131.28 / 129.12 |
 
-Both SF1 plans still trailed DPccp on both machines. J12 and J13 picked the same orders on
-these queries, so the small timing differences between versions give no evidence of improvement.
-The next comparison should account for overlapping build lifetimes, including ties on dense
-joins, before revisiting the default.
+Query 91 at SF1 still trailed DPccp on both machines, by 19% on Linux. For query 13 the
+Linux timing was close to DPccp, but both machines used more memory. J12 and J13 picked
+the same orders on these queries. In the first run, before the wide-key correction, query 13
+at SF1 took 246.57 / 267.59 / 270.15 ms on Linux. The variation on unchanged plans makes
+the timing difference inconclusive. The next comparison should account for overlapping
+build lifetimes, including ties on dense joins, before revisiting the default.

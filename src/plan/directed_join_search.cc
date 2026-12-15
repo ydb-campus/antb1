@@ -45,12 +45,10 @@ struct Output {
   auto operator<=>(const Output&) const = default;
 };
 
-// A build retains keys regardless of demand. The row cost already includes
-// those. Group extra fields with identical lifetimes so a wide projection
-// does not add a per-column loop to every candidate split.
+// Group fields with identical lifetimes so a wide projection does not
+// add a per-column loop to every candidate split.
 struct Lifetime {
   JoinMask source = 0;  // the input occurrence or the operator that made a mark
-  JoinMask keys = 0;
   JoinMask consumers = 0;
   auto operator<=>(const Lifetime&) const = default;
 };
@@ -97,8 +95,8 @@ std::vector<Payload> DescribePayload(const JoinRegion& region, const InnerInputs
   for (std::size_t i = 0; i < region.joins.size(); ++i) {
     const auto& join = region.joins[i].node();
     for (const auto& key : join.keys) {
-      field(key.left.id).keys |= JoinVertex(i);
-      field(key.right.id).keys |= JoinVertex(i);
+      field(key.left.id).consumers |= JoinVertex(i);
+      field(key.right.id).consumers |= JoinVertex(i);
     }
     std::vector<ColumnId> reads;
     for (const auto& residual : join.residual) {
@@ -116,8 +114,9 @@ std::vector<Payload> DescribePayload(const JoinRegion& region, const InnerInputs
     total.gather += width.gather;
   }
   std::vector<Payload> payload;
+  payload.reserve(groups.size());
   for (const auto& [lifetime, width] : groups) {
-    payload.push_back({lifetime, width});
+    payload.push_back({.lifetime = lifetime, .width = width});
   }
   return payload;
 }
@@ -263,18 +262,21 @@ struct Operation {
     // its own rows. A hidden right witness contributes no output fields.
     if (traits.outputs_right || EmitsBuildRows(kind, side)) {
       const auto spent = left.used | right.used;
-      const auto here = output.used & ~spent;
       Width live;
       for (const auto& [life, width] : payload) {
-        // The current residual and later uses are live. Keys of this
-        // operator are already covered by its base charge.
-        if ((life.source & build.visible) != 0 && (life.keys & here) == 0 &&
-            ((life.keys | life.consumers) & ~spent) != 0) {
+        // GatherBuild reads retained keys too, even on their last use.
+        if ((life.source & build.visible) != 0 && (life.consumers & ~spent) != 0) {
           live.words += width.words;
           live.gather += width.gather;
         }
       }
-      work += Int128{held} * live.words + Int128{gathered} * live.gather;
+      // The base charge covers one word of the build key. Price the
+      // rest of a wide or composite key just like other live columns.
+      if (!keys.empty()) {
+        --live.words;
+        --live.gather;
+      }
+      work += (Int128{held} * live.words) + (Int128{gathered} * live.gather);
     }
     return SaturatedEstimate(work);
   }

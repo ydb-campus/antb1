@@ -242,8 +242,8 @@ TEST(DirectedJoinSearchTest, RetainsACostlierSubsetWhenItsSmallerEstimateWinsAbo
   RowEstimates estimates;
   const auto result = SearchDirectedJoins(input, estimates);
   ASSERT_NO_FATAL_FAILURE(ExpectWinner(input, result));
-  EXPECT_EQ(result.input_cost, 306 + 3 * (32 + 3200));
-  EXPECT_EQ(result.best_cost, 322 + (53 + 31) + 3 * (31 + 3100));
+  EXPECT_EQ(result.input_cost, 306 + (3 * (32 + 3200)));
+  EXPECT_EQ(result.best_cost, 322 + (53 + 31) + (3 * (31 + 3100)));
   const auto& pair = Top(Side(Top(result.root), kB));
   EXPECT_EQ(pair.estimate, 31);
   EXPECT_EQ(Top(Side(pair, kA)).kind, JoinKind::kSemi);
@@ -527,9 +527,10 @@ TEST(DirectedJoinSearchTest, FullSwapReversesEveryKeyAndPricesTheNewRightBuild) 
     ASSERT_NO_FATAL_FAILURE(ExpectWinner(input, result));
     EXPECT_EQ(result.complete_orders, 2U);
     // Both orientations estimate two matches plus both potentially unmatched
-    // inputs. The original must pay for its ten-row right build at either ratio.
-    EXPECT_EQ(result.input_cost, 14 + 10);
-    EXPECT_EQ(result.best_cost, 14 + 2);
+    // inputs. Both keys are retained and gathered, including the second
+    // word on the ten-row original or the two-row swapped build.
+    EXPECT_EQ(result.input_cost, 14 + 10 + 10 + (2 + 10));
+    EXPECT_EQ(result.best_cost, 14 + 2 + 2 + (2 + 2));
     const auto& full = Top(result.root);
     ASSERT_EQ(full.kind, JoinKind::kFull);
     EXPECT_EQ(full.build, BuildSide::kRight);
@@ -789,6 +790,27 @@ TEST(DirectedJoinSearchTest, ChargesPreservedBuildFieldsAndSkipsNullPaddingReads
   EXPECT_EQ(SearchDirectedJoins(sparse, estimates).input_cost, 101 + 99 + 1 + 1);
 }
 
+TEST(DirectedJoinSearchTest, GathersTheEntireVarcharBuildKey) {
+  const auto scan = [](ColumnId id, int64_t rows) {
+    auto table = std::make_shared<testing::FakeTable>(
+        arrow::schema({arrow::field("k", arrow::utf8())}), rows);
+    return std::make_shared<const LogicalNode>(
+        ScanNode{.table = table, .table_name = "t", .fields = {0}, .ids = {id}});
+  };
+  auto key = Key(kA, kB);
+  key.left.type = LogicalType::kVarchar;
+  key.right.type = LogicalType::kVarchar;
+  const auto input =
+      Join({.kind = JoinKind::kLeft, .left = scan(kA, 5), .right = scan(kB, 2), .keys = {key}});
+  RowEstimates estimates;
+  const auto result = SearchDirectedJoins(input, estimates);
+  ASSERT_EQ(result.search, DPhypStatus::kComplete);
+  // Both keys are output. With unknown domains all ten pairs can match.
+  // The right key takes four words to hold per row and gather per match.
+  EXPECT_EQ(result.input_cost, (2 + 10) * 4);
+  EXPECT_EQ(result.best_cost, result.input_cost);
+}
+
 TEST(DirectedJoinSearchTest, PricesWidthAndSaturatesLargeGathers) {
   const auto cost = [](const std::shared_ptr<arrow::DataType>& type, int64_t rows) {
     auto table = std::make_shared<testing::FakeTable>(
@@ -993,8 +1015,9 @@ TEST(DirectedJoinSearchTest, SingleRequiresEveryGroupingKeyThroughAliases) {
   ASSERT_NO_FATAL_FAILURE(ExpectWinner(complete, result));
   // The residual assembles and tests at most one candidate per probe,
   // even when the estimated number of groups exceeds the key domain.
-  EXPECT_EQ(result.input_cost, 400 + (2 * 100) + 2 + (2 * 100));
-  EXPECT_EQ(result.best_cost, 400 + (2 * 1) + 2 + (2 * 1));
+  // The second grouping key is also held and gathered once per output.
+  EXPECT_EQ(result.input_cost, 400 + (2 * 100) + 2 + (2 * 100) + (400 + 100));
+  EXPECT_EQ(result.best_cost, 400 + (2 * 1) + 2 + (2 * 1) + (400 + 1));
   const auto& single = Top(result.root);
   ASSERT_EQ(single.kind, JoinKind::kSingle);
   EXPECT_EQ(single.span, kCondition);

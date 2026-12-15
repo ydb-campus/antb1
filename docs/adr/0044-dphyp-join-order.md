@@ -376,15 +376,22 @@ elapsed time or the number of bytes live at once.
    assemble and test estimated pairs at two units per pair. The grouping proof caps SINGLE
    candidates at one per probe. LEFT adds one unit per estimated unmatched preserved row.
 2. Resolve direct aliases to their source once per region. Group fields by producing input or
-   mark, key uses and residual or output uses. Include the whole region output because restoring
+   mark and the operators that read them. Include the whole region output because restoring
    its order can introduce a projection that reads it all. A use below the current split is
-   finished. The current residual and later uses still need their fields. The base charge covers
-   the current keys.
-3. For each additional live field of a visible build, charge for retaining it once per build row
-   and gathering it once per estimated read. A hidden witness contributes no output fields.
+   finished. The current keys, residuals and later uses still need their fields.
+3. For each live field of a visible build, charge for retaining it once per build row and
+   gathering it once per estimated read. The executor retains keys even at their last use.
+   The base charge includes one word of the build key. Charge the remaining words of wide
+   and composite keys like any other field. A hidden witness contributes no output fields.
    SEMI and ANTI building on the preserved side gather the surviving build rows. A right-build
    LEFT reads only matches. FULL counts matches plus its upper bound on unmatched build rows.
-   SINGLE uses a nullable gather per probe. Passing through probe columns adds no build gathers.
+   SINGLE uses a nullable gather per probe.
+
+J13 assigns zero extra weight to probe columns. A unique match can pass the probe through
+as a slice, but the general pair path can copy probe columns with Arrow `Take` on every match.
+The profile groups those copies with build gathers and does not isolate a per-column cost.
+This approximation can favor a wide probe when many pairs match. Calibrate that path
+separately before assigning it a weight.
 
 | Field | Retain | Gather |
 | --- | ---: | ---: |
