@@ -35,8 +35,14 @@ constexpr ColumnId kD{4};
 constexpr ColumnId kBx{5};
 constexpr ColumnId kCx{6};
 constexpr ColumnId kAx{7};
+constexpr ColumnId kCy{8};
 
-const char* FieldName(ColumnId id) { return id == kAx || id == kBx || id == kCx ? "x" : "k"; }
+const char* FieldName(ColumnId id) {
+  if (id == kCy) {
+    return "y";
+  }
+  return id == kAx || id == kBx || id == kCx ? "x" : "k";
+}
 
 // Only k has a known range when supplied. A second column x always has an unknown domain.
 LogicalNodePtr Scan(ColumnId k, std::optional<int64_t> rows,
@@ -325,20 +331,23 @@ TEST(InnerJoinSearchTest, KeepsACostlierChildToFitAnOverlappingBuild) {
   EXPECT_EQ(space.best_peak_bytes, -1);
 }
 
-TEST(InnerJoinSearchTest, RoomierBudgetStillMinimizesExecutableWork) {
-  // Independent keys give AB a divisor of 10 and AC, BC and CD a divisor of 100 each.
-  constexpr ColumnId kCy{8};
+// C joins D on k, A on x and B on y. The three equalities are independent.
+LogicalNodePtr ScanC(int64_t rows, int64_t k_max, int64_t xy_max) {
   auto table = std::make_shared<testing::FakeTable>(
       arrow::schema({arrow::field("k", arrow::int64()), arrow::field("x", arrow::int64()),
                      arrow::field("y", arrow::int64())}),
-      200);
+      rows);
   for (int field = 0; field < 3; ++field) {
-    table->WithStats(0, field, {.min = 1, .max = 100, .rows = 200});
+    table->WithStats(0, field, {.min = 1, .max = field == 0 ? k_max : xy_max, .rows = rows});
   }
-  const auto c = std::make_shared<const LogicalNode>(
+  return std::make_shared<const LogicalNode>(
       ScanNode{.table = table, .fields = {0, 1, 2}, .ids = {kC, kCx, kCy}});
+}
+
+TEST(InnerJoinSearchTest, RoomierBudgetStillMinimizesExecutableWork) {
+  // Independent keys give AB a divisor of 10 and AC, BC and CD a divisor of 100 each.
   const auto ab = Join(Scan(kA, 100, 10, kAx), Scan(kB, 100, 10, kBx), kA, kB);
-  const auto cd = Join(c, Scan(kD, 50), kC, kD);
+  const auto cd = Join(ScanC(200, 100, 100), Scan(kD, 50), kC, kD);
   auto root = Top(Join(ab, cd, kAx, kCx));
   root.keys.push_back({.left = {.id = kBx, .name = "x"}, .right = {.id = kCy, .name = "y"}});
   const auto input = ResolveSubtreePositions(std::make_shared<const LogicalNode>(std::move(root)));
@@ -356,6 +365,31 @@ TEST(InnerJoinSearchTest, RoomierBudgetStillMinimizesExecutableWork) {
     EXPECT_LE(result.best_peak_bytes, limit);
     EXPECT_EQ(result.best_cost, 460);
   }
+}
+
+TEST(InnerJoinSearchTest, UnlimitedSearchKeepsTheInputOnAMemoTie) {
+  const auto cb = Join(ScanC(3, 1, 2), Scan(kB, 2, 2, kBx), kCy, kBx);
+  auto cba = Top(Join(cb, Scan(kA, 2, 2, kAx), kB, kA));
+  cba.keys.push_back({.left = {.id = kCx, .name = "x"}, .right = {.id = kAx, .name = "x"}});
+  auto root = Top(Join(std::make_shared<const LogicalNode>(std::move(cba)), Scan(kD, 2), kC, kD));
+  root.residual = {Less(Ref(kD), Ref(kCx))};
+  const auto input = ResolveSubtreePositions(std::make_shared<const LogicalNode>(std::move(root)));
+
+  // The comparison activates payload costs. ((CB)A)D costs 192 + 112 + 264. The
+  // work-only memo prices ((AB)C)D at 128 + 144 + 296 by building one wide ABC row.
+  RowEstimates estimates;
+  const auto unlimited = SearchInnerJoins(input, estimates);
+  ASSERT_EQ(unlimited.search, DPhypStatus::kComplete);
+  EXPECT_EQ(unlimited.input_cost, 568);
+  EXPECT_EQ(unlimited.best_cost, unlimited.input_cost);
+  EXPECT_EQ(unlimited.best_peak_bytes, -1);
+  EXPECT_EQ(unlimited.root, input);
+
+  // Finite search sees three ABC rows and builds two narrow D rows instead, saving 32.
+  const auto finite = SearchInnerJoins(input, estimates, kBuildSideRatio, {.memory_limit = 4096});
+  ASSERT_NO_FATAL_FAILURE(ExpectWinner(input, finite));
+  EXPECT_EQ(finite.input_cost, 568);
+  EXPECT_EQ(finite.best_cost, 536);
 }
 
 TEST(InnerJoinSearchTest, UnknownAndOverflowingBuildsCannotAppearSmall) {
@@ -399,6 +433,15 @@ TEST(InnerJoinSearchTest, TiedCostsKeepTheOriginalTree) {
   EXPECT_EQ(result.search, DPhypStatus::kComplete);
   EXPECT_EQ(result.best_cost, result.input_cost);
   EXPECT_EQ(result.root, input);
+  // An unlimited tie stops at the work memo as it did in J13. A finite
+  // budget needs the alternative's peak even when the work estimate ties.
+  EXPECT_GE(result.input_peak_bytes, 0);
+  EXPECT_EQ(result.best_peak_bytes, -1);
+  const auto finite = SearchInnerJoins(input, estimates, kBuildSideRatio,
+                                       {.memory_limit = result.input_peak_bytes});
+  EXPECT_EQ(finite.root, input);
+  EXPECT_EQ(finite.best_cost, finite.input_cost);
+  EXPECT_GE(finite.best_peak_bytes, 0);
 }
 
 TEST(InnerJoinSearchTest, OneSidedResidualCannotConnectC) {

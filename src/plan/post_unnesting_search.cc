@@ -438,9 +438,9 @@ LogicalNodePtr SearchJoinRegions(const LogicalNodePtr& root, RowEstimates& estim
     ++details->trials;
     trace.emplace(*details);
   }
-  if (options.memory_limit) {
-    limits.memory_limit = options.memory_limit;
-  }
+  // Both resource settings belong to the statement. Callers can override
+  // the search work and entry caps independently.
+  limits.memory_limit = options.memory_limit;
   limits.batch_size = options.batch_size;
   RegionSearch search{.estimates = estimates,
                       .ratio = options.build_side_ratio,

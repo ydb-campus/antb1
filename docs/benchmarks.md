@@ -462,6 +462,8 @@ A `reason` of `better_memory_fit` means only one order fits the session limit.
 Within either budget class lower work wins and a tie retains the original order.
 The [peak estimates](adr/0044-dphyp-join-order.md#j14-overlapping-build-memory) cover one
 region. Compare them with the measured session `peak_memory` and `retried` separately.
+Without a memory limit, an inner search skips reconstruction if its memo finds no work
+saving. In that case `best_cost` is the memo estimate and `best_peak_bytes` is `null`.
 
 An `outcome` of `declined` means the planner skipped enumeration. A completed search is
 `unchanged` or `reordered`. Count a `reordered` record with `retained: false` as a discarded

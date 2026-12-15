@@ -487,6 +487,8 @@ TEST(PostUnnestingSearchTest, AResidualCanMakeTheInitialPlanCheaperThanEveryConn
     FAIL() << "expected both costs after a completed search";
   }
   EXPECT_LT(*region.initial_cost, *region.best_cost);
+  EXPECT_TRUE(region.initial_peak_bytes.has_value());
+  EXPECT_FALSE(region.best_peak_bytes.has_value());
 }
 
 TEST(PostUnnestingSearchTest, SessionBudgetBreaksAWorkTieOnlyWhenOneOrderFits) {
@@ -530,6 +532,16 @@ TEST(PostUnnestingSearchTest, SessionBudgetBreaksAWorkTieOnlyWhenOneOrderFits) {
   const auto fits = trace.regions[1].initial_peak_bytes.value_or(-1);
   ASSERT_GT(fits, 1);
   ASSERT_GT(above, fits);
+
+  // The statement owns both resource settings. A region's work limits
+  // must not replace the unlimited session or its single-row batch.
+  trace = {};
+  EXPECT_EQ(SearchJoinRegions(wide, estimates, options, {}, {.memory_limit = fits}), wide);
+  ASSERT_EQ(trace.regions.size(), 1U);
+  EXPECT_EQ(trace.regions.front().initial_peak_bytes, above);
+  EXPECT_EQ(trace.regions.front().reason, JoinSearchReason::kEqualCost);
+  EXPECT_FALSE(trace.regions.front().best_peak_bytes.has_value());
+
   for (const auto limit : {int64_t{1}, above}) {
     trace = {};
     options.memory_limit = limit;

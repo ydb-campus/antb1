@@ -674,6 +674,13 @@ InnerJoinResult SearchInnerRegion(const LogicalNodePtr& root, JoinRegion& region
   result.entries = search.entries;
   result.work = search.work;
   if (search.status == DPhypStatus::kComplete) {
+    // Preserve J13's first comparison for an unlimited session. The
+    // emitted build can reprice a memo tie in either direction. A finite
+    // budget needs the executable peak even when the work estimate ties.
+    result.best_cost = search.memo.back().cost;
+    if (!limits.memory_limit && result.best_cost >= result.input_cost) {
+      return result;
+    }
     Winner winner{.g = g,
                   .price = price,
                   .memo = search.memo,

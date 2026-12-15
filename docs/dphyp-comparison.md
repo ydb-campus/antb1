@@ -651,7 +651,9 @@ still finished faster on Linux at every limit that forced a J13 retry.
 
 The tight 12-input search retained 6,605 entries and used 973,772 of its 1,000,000 work
 units. The 10-input search retained 1,409 entries and used 94,796 units. Neither exhausted
-a limit. At 64 KiB the bound on disjoint builds proves every order fits. The 12-input
+a limit. The tight 12-input search had only 26,228 work units left. A wider range of
+row estimates can produce more alternatives and trigger a full DPccp replan. At 64 KiB
+the bound on disjoint builds proves every order fits. The 12-input
 search then needs only 4,095 entries and 788,970 units, the same as J13. An earlier
 bound charged every column to every build. That kept the extra states even at 64 KiB
 and raised Mac total time from 10.53 to 20.23 ms in the pilot.

@@ -466,8 +466,13 @@ Keep distinct executable row estimates even when memory drops out. A subset can 
 several independent equalities that drive down its work estimate. The executor uses
 only the strongest divisor at each step, so it may build on the opposite side. If every
 input and every possible keyed step preserves the same row count and every order fits,
-use a single entry per subset with a right build on each tie. Unlimited sessions keep
-the previous work search. Always reprice the reconstructed tree before replacing the input.
+use a single entry per subset with a right build on each tie.
+
+With no session limit, keep the J13 inner search. Rebuild only when the work memo
+predicts a strict improvement, then reprice the executable tree and require a strict
+improvement again. A candidate rejected at the first comparison has a memo cost but
+no estimated peak. With a finite limit, compare the reconstructed tree even on a work
+tie because its peak may change the decision.
 
 The estimates describe one region. Actual memory can differ with opaque inputs, overlapping
 regions, worker count, materialization, key filters, direct addressing, variable-length values,
