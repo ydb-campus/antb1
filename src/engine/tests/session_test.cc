@@ -1228,6 +1228,61 @@ TEST_F(SessionTest, RetriesOriginalJoinOrderWhenTheScalarBuildExceedsTheBudget) 
   EXPECT_LT(executed.find("ONE-ROW"), executed.find("INNER")) << executed;
 }
 
+TEST_F(SessionTest, DPhypPreservesSkippedAndReachedDecimalCastErrors) {
+  auto control = Session::Make({.join_order = plan::JoinOrderSearch::kDPccp}).ValueOrDie();
+  auto search = Session::Make({.join_order = plan::JoinOrderSearch::kDPhyp}).ValueOrDie();
+  const auto write = [&](const std::string& name, int rows, int first_key) {
+    arrow::Int64Builder keys;
+    arrow::Int64Builder values;
+    arrow::Decimal128Builder amounts(arrow::decimal128(4, 2));
+    for (int i = 0; i < rows; ++i) {
+      ASSERT_TRUE(keys.Append(first_key + (i % 2)).ok());
+      ASSERT_TRUE(values.Append(i % 2).ok());
+      // Fits the physical INT32 but rescaling to DECIMAL(5,3) fails.
+      ASSERT_TRUE(amounts.Append(arrow::Decimal128(10000)).ok());
+    }
+    const auto table = arrow::Table::Make(
+        arrow::schema({arrow::field("k", arrow::int64()), arrow::field("v", arrow::int64()),
+                       arrow::field("amount", amounts.type())}),
+        {keys.Finish().ValueOrDie(), values.Finish().ValueOrDie(), amounts.Finish().ValueOrDie()});
+    const auto path = (dir_ / (name + ".parquet")).string();
+    const auto out = arrow::io::FileOutputStream::Open(path).ValueOrDie();
+    parquet::WriterProperties::Builder props;
+    props.enable_store_decimal_as_integer();
+    ASSERT_TRUE(
+        parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), out, rows, props.build())
+            .ok());
+    ASSERT_TRUE(out->Close().ok());
+    ASSERT_TRUE(control->RegisterParquet(name, {path}).ok());
+    ASSERT_TRUE(search->RegisterParquet(name, {path}).ok());
+  };
+  // The grouped build estimates are 12 under DPccp and 13 under greedy.
+  // The tie with d flips the build, exposing its cast even when a and b are disjoint.
+  ASSERT_NO_FATAL_FAILURE(write("a", 6, 0));
+  ASSERT_NO_FATAL_FAILURE(write("b", 3, 2));
+  ASSERT_NO_FATAL_FAILURE(write("c", 3, 0));
+  ASSERT_NO_FATAL_FAILURE(write("d", 13, 0));
+  for (const bool empty : {true, false}) {
+    const auto sql = std::format(
+        "SELECT t.x FROM (SELECT a.k FROM a JOIN {} b ON a.k = b.k JOIN c ON b.v = c.k "
+        "GROUP BY a.k, a.v, b.v) s JOIN (SELECT k, CAST(amount AS DECIMAL(5,3)) AS x FROM d) t "
+        "ON s.k = t.k",
+        empty ? "b" : "c");
+    const auto baseline = control->Execute(sql);
+    plan::JoinSearchStats stats;
+    const auto actual = search->Execute(sql, &stats);
+    if (empty) {
+      ASSERT_TRUE(baseline.ok()) << baseline.status();
+      ASSERT_TRUE(actual.ok()) << actual.status();
+      EXPECT_EQ(actual->table->num_rows(), 0);
+      EXPECT_TRUE(stats.legacy_fallback);
+    } else {
+      ASSERT_TRUE(baseline.status().IsExecutionError()) << baseline.status();
+      EXPECT_EQ(actual.status().ToString(), baseline.status().ToString());
+    }
+  }
+}
+
 TEST_F(SessionTest, DPhypKeepsCheckedAggregateAndCastErrorsAboveAFanout) {
   auto control = Session::Make({.join_order = plan::JoinOrderSearch::kDPccp}).ValueOrDie();
   auto search = Session::Make({.join_order = plan::JoinOrderSearch::kDPhyp}).ValueOrDie();

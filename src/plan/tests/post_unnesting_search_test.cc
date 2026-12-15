@@ -485,20 +485,28 @@ TEST(PostUnnestingSearchTest, UnprovedOrderRebindsWithTheOriginalErrorAndLimitBo
   }
 }
 
-TEST(PostUnnestingSearchTest, DeferredChildEstimateCanReverseAnUnsafeParentBuild) {
+Catalog ReversedParentCatalog(const std::shared_ptr<arrow::DataType>& sibling_type,
+                              std::optional<int64_t> sibling_min) {
   Catalog catalog;
-  const auto add = [&](const char* name, int64_t rows, int64_t k, int64_t v) {
+  const auto add = [&](const char* name, int64_t rows, int64_t k,
+                       const std::shared_ptr<arrow::DataType>& type, std::optional<int64_t> v) {
     auto table = std::make_shared<testing::FakeTable>(
-        arrow::schema({arrow::field("k", arrow::int64()), arrow::field("v", arrow::int64())}),
-        rows);
+        arrow::schema({arrow::field("k", arrow::int64()), arrow::field("v", type)}), rows);
     table->WithStats(0, 0, {.min = k, .max = k + 1, .rows = rows});
-    table->WithStats(0, 1, {.min = v, .max = v + 1, .rows = rows});
+    if (v) {
+      table->WithStats(0, 1, {.min = *v, .max = *v + 1, .rows = rows});
+    }
     EXPECT_TRUE(catalog.Register(name, table).ok());
   };
-  add("a", 6, 0, 0);
-  add("b", 3, 2, 0);
-  add("c", 3, 0, 0);
-  add("d", 13, 0, 40000);
+  add("a", 6, 0, arrow::int64(), 0);
+  add("b", 3, 2, arrow::int64(), 0);
+  add("c", 3, 0, arrow::int64(), 0);
+  add("d", 13, 0, sibling_type, sibling_min);
+  return catalog;
+}
+
+TEST(PostUnnestingSearchTest, DeferredChildEstimateCanReverseAnUnsafeParentBuild) {
+  const auto catalog = ReversedParentCatalog(arrow::int64(), 40000);
   // Each key domain has size two. DPccp joins b and c first (4 rows, then 12).
   // Greedy joins a and b first (9 rows, then 13). The latter ties d, so the parent
   // builds d and evaluates its failing cast. Building s instead finds no matching
@@ -546,6 +554,52 @@ TEST(PostUnnestingSearchTest, DeferredChildEstimateCanReverseAnUnsafeParentBuild
       EXPECT_EQ(trace.regions[1].inputs, 3U);
       EXPECT_TRUE(trace.regions[1].has_deferred_order);
     }
+  }
+}
+
+TEST(PostUnnestingSearchTest, DecimalWideningOnASkippableSiblingNeedsPhysicalBounds) {
+  // Both the explicit cast and the selected CASE arm rescale d.v by ten.
+  // A file can hold 10000 unscaled in DECIMAL(4,2). That would overflow
+  // DECIMAL(5,3) on the greedy build, but DPccp's empty build skips d.
+  const auto check = [](const char* value, std::optional<int64_t> min, bool safe) {
+    SCOPED_TRACE(value);
+    SCOPED_TRACE(::testing::PrintToString(min));
+    const auto catalog = ReversedParentCatalog(arrow::decimal128(4, 2), min);
+    const auto stmt = sql::Parse(
+        std::format("SELECT t.x FROM (SELECT a.k FROM a JOIN b ON a.k = b.k JOIN c ON b.v = c.k "
+                    "GROUP BY a.k, a.v, b.v) s JOIN (SELECT k, {} AS x FROM d) t ON s.k = t.k",
+                    value));
+    ASSERT_TRUE(stmt.has_value()) << stmt.error().message;
+    const auto seed = Bind(*stmt, catalog, {.join_order = JoinOrderSearch::kDPhyp});
+    ASSERT_TRUE(seed.ok()) << seed.status();
+    ASSERT_EQ(seed->output.size(), 1U);
+    ASSERT_EQ(seed->output.front().type, LogicalType::Decimal(5, 3));
+    ASSERT_NE(testing::FirstJoin(*seed), nullptr);
+    ASSERT_EQ(testing::FirstJoin(*seed)->build, BuildSide::kRight);
+    JoinSearchStats stats;
+    JoinSearchDetails trace;
+    const auto plan = BindAndOptimize(*stmt, catalog,
+                                      {.join_order = JoinOrderSearch::kDPhyp,
+                                       .join_search_stats = &stats,
+                                       .join_search_details = &trace});
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    EXPECT_EQ(stats.legacy_fallback, !safe);
+    EXPECT_EQ(stats.completed, safe ? 1U : 0U);
+    EXPECT_EQ(trace.fallback_reason,
+              safe ? JoinSearchReason::kNone : JoinSearchReason::kDeclinedParent);
+    if (!safe) {
+      const auto control = BindAndOptimize(*stmt, catalog, {.join_order = JoinOrderSearch::kDPccp});
+      ASSERT_TRUE(control.ok()) << control.status();
+      ASSERT_NE(testing::FirstJoin(*control), nullptr);
+      ASSERT_EQ(testing::FirstJoin(*control)->build, BuildSide::kLeft);
+      EXPECT_EQ(Explain(*plan), Explain(*control));
+    }
+  };
+  for (const auto* value : {"CAST(v AS DECIMAL(5,3))", "CASE WHEN k = 0 THEN v ELSE 1.234 END"}) {
+    check(value, std::nullopt, false);
+    check(value, -10000, false);
+    check(value, 9999, false);
+    check(value, 9998, true);
   }
 }
 

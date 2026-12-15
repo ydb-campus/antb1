@@ -12,8 +12,10 @@ namespace antb1::plan {
 // A value that can be computed before matching a scalar aggregate's correlation keys.
 bool CanPrecomputeScalarKey(const Expr& expr, const LogicalNodePtr& input);
 
-// Total expressions above or inside a join region, including proven DECIMAL products.
-bool CanReorderCompute(const Expr& expr, const LogicalNodePtr& input);
+// Both sites must prove implicit and explicit DECIMAL conversions safe.
+// Only Compute admits the additional integer times decimal literal proof.
+enum class JoinExpression { kCompute, kResidual };
+bool CanReorderJoinExpression(const Expr& expr, const LogicalNodePtr& input, JoinExpression site);
 
 // The first operand that may fail on an unmatched row, using one range cache.
 std::optional<std::size_t> FirstUnsafeUnmatchedOperand(std::span<const Expr* const> operands,
