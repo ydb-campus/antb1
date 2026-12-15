@@ -1307,6 +1307,65 @@ TEST_F(SessionTest, DPhypPlansRowSlicesOnceAndPreservesCheckedErrors) {
   EXPECT_EQ(stats.completed, 1U);
 }
 
+TEST_F(SessionTest, DPhypFitsTiedDenseJoinsWithoutAnExecutionRetry) {
+  constexpr int64_t kRows = 64;
+  arrow::Int64Builder keys;
+  for (int64_t i = 0; i < kRows; ++i) {
+    ASSERT_TRUE(keys.Append(i).ok());
+  }
+  const auto table = arrow::Table::Make(arrow::schema({arrow::field("k", arrow::int64(), false)}),
+                                        {keys.Finish().ValueOrDie()});
+  const auto path = (dir_ / "keys.parquet").string();
+  const auto file = arrow::io::FileOutputStream::Open(path).ValueOrDie();
+  ASSERT_TRUE(parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), file, kRows).ok());
+  ASSERT_TRUE(file->Close().ok());
+
+  // Every join preserves all 64 rows. Only the overlap of live builds
+  // distinguishes the two orders when the budget is tight.
+  std::string sql = "SELECT COUNT(*) FROM t a0";
+  for (int i = 1; i < 10; ++i) {
+    sql += std::format(" JOIN t a{0} ON a0.k = a{0}.k", i);
+  }
+  constexpr int64_t kTight = int64_t{24} * 1024;
+  constexpr int64_t kRoomy = int64_t{40} * 1024;
+  for (const int64_t limit : {kTight, kRoomy, int64_t{128} * 1024}) {
+    SCOPED_TRACE(limit);
+    auto session =
+        Session::Make(
+            {.threads = 1, .memory_limit = limit, .join_order = plan::JoinOrderSearch::kDPhyp})
+            .ValueOrDie();
+    ASSERT_TRUE(session->RegisterParquet("t", {path}).ok());
+    plan::JoinSearchStats stats;
+    plan::JoinSearchDetails details;
+    const auto result = session->Execute(sql, &stats, &details);
+    ASSERT_TRUE(result.ok()) << result.status();
+    EXPECT_EQ(Rows(*result), (std::vector<std::vector<std::string>>{{"64"}}));
+    EXPECT_FALSE(result->retried);
+    EXPECT_LE(result->peak_memory, limit);
+    EXPECT_FALSE(stats.legacy_fallback);
+    EXPECT_EQ(stats.completed, 1U);
+    ASSERT_EQ(details.regions.size(), 1U);
+    const auto& region = details.regions.front();
+    ASSERT_TRUE(region.initial_cost.has_value());
+    EXPECT_EQ(region.best_cost, region.initial_cost);
+    ASSERT_TRUE(region.initial_peak_bytes.has_value());
+    ASSERT_TRUE(region.best_peak_bytes.has_value());
+    EXPECT_GT(region.initial_peak_bytes, kTight);
+    EXPECT_LE(region.initial_peak_bytes, kRoomy);
+    EXPECT_LE(region.best_peak_bytes, limit);
+    const bool tight = limit == kTight;
+    // The full probe path uses disjoint builds. Even at 40 KiB the
+    // memory bound allows the one-entry search for all 1,023 subsets.
+    if (!tight) {
+      EXPECT_EQ(region.entries, 1023U);
+    }
+    EXPECT_EQ(stats.changed, tight ? 1U : 0U);
+    EXPECT_EQ(region.retained, tight);
+    EXPECT_EQ(region.reason, tight ? plan::JoinSearchReason::kBetterMemoryFit
+                                   : plan::JoinSearchReason::kEqualCost);
+  }
+}
+
 TEST_F(SessionTest, DPhypRetriesTheInitialJoinOrderWhenThePreservedBuildDoesNotFit) {
   constexpr int64_t kRows = 256;
   constexpr int64_t kBatch = 8;

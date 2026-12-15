@@ -20,6 +20,7 @@
 
 #include "../dphyp.h"
 #include "../join_cost.h"
+#include "../join_memory.h"
 #include "../join_statistics.h"
 #include "../post_unnesting_search.h"
 #include "plan_test_util.h"
@@ -265,6 +266,129 @@ TEST(InnerJoinSearchTest, LeavesPotentiallyOverflowingSumInPlace) {
   EXPECT_EQ(result.search, std::nullopt);
   EXPECT_EQ(result.reason, JoinSearchReason::kUnsafeResidual);
   EXPECT_EQ(result.root, input);
+}
+
+TEST(InnerJoinSearchTest, KeepsACostlierChildToFitAnOverlappingBuild) {
+  // AB emits 30 rows, either ABC emits 120. Building AB while its A
+  // table is live reaches 2,176 bytes but leaves only 1,840. Probing
+  // BC with A built separately costs more work but peaks at 2,064.
+  const auto ab = Join(Scan(kB, 30, 10, kBx), Scan(kA, 10, 10), kB, kA);
+  const auto abc = Join(Scan(kC, 40, 10, kCx), ab, kC, kBx);
+  const auto root = ResolveSubtreePositions(Join(abc, Scan(kD, 100, 10), kCx, kD));
+  RowEstimates estimates;
+  DPhypLimits limits{.memory_limit = 6160, .batch_size = 4};
+  const auto search = [&](const LogicalNodePtr& input) {
+    return SearchInnerJoins(input, estimates, kBuildSideRatio, limits);
+  };
+  // D adds 4,000 retained bytes before executing ABC. Its 96-byte
+  // window overlaps ABC's retained state, not the setup peak of AB.
+  const auto chosen = search(root);
+  ASSERT_EQ(chosen.search, DPhypStatus::kComplete);
+  ASSERT_NE(chosen.root, root);
+  EXPECT_EQ(chosen.input_cost, 1490);
+  EXPECT_EQ(chosen.best_cost, 1580);
+  EXPECT_EQ(chosen.input_peak_bytes, 6176);
+  EXPECT_EQ(chosen.best_peak_bytes, 6160);
+  EXPECT_EQ(OutputIds(*chosen.root), OutputIds(*root));
+  const auto replay = search(chosen.root);
+  EXPECT_EQ(replay.input_cost, chosen.best_cost);
+  EXPECT_EQ(replay.input_peak_bytes, chosen.best_peak_bytes);
+  EXPECT_EQ(replay.root, chosen.root);
+
+  // One byte less requires a different, more expensive order.
+  limits.memory_limit = 6159;
+  const auto tighter = search(root);
+  ASSERT_EQ(tighter.search, DPhypStatus::kComplete);
+  EXPECT_EQ(tighter.best_cost, 1710);
+  EXPECT_LE(tighter.best_peak_bytes, 6159);
+  EXPECT_NE(tighter.root, root);
+
+  // With every plan on the same side of the budget, rank by work.
+  for (const int64_t bytes : {1, 6176, 1'000'000}) {
+    limits.memory_limit = bytes;
+    const auto same = search(root);
+    ASSERT_EQ(same.search, DPhypStatus::kComplete);
+    EXPECT_EQ(same.root, root);
+    EXPECT_EQ(same.best_cost, same.input_cost);
+  }
+  limits.memory_limit = 6160;
+  limits.max_work = chosen.work - 1;
+  const auto work = search(root);
+  EXPECT_EQ(work.search, DPhypStatus::kWorkLimit);
+  EXPECT_EQ(work.root, root);
+  EXPECT_EQ(work.best_peak_bytes, -1);
+  limits.max_work = chosen.work;
+  limits.max_entries = chosen.entries - 1;
+  const auto space = search(root);
+  EXPECT_EQ(space.search, DPhypStatus::kMemoLimit);
+  EXPECT_EQ(space.root, root);
+  EXPECT_EQ(space.best_peak_bytes, -1);
+}
+
+TEST(InnerJoinSearchTest, RoomierBudgetStillMinimizesExecutableWork) {
+  // Independent keys give AB a divisor of 10 and AC, BC and CD a divisor of 100 each.
+  constexpr ColumnId kCy{8};
+  auto table = std::make_shared<testing::FakeTable>(
+      arrow::schema({arrow::field("k", arrow::int64()), arrow::field("x", arrow::int64()),
+                     arrow::field("y", arrow::int64())}),
+      200);
+  for (int field = 0; field < 3; ++field) {
+    table->WithStats(0, field, {.min = 1, .max = 100, .rows = 200});
+  }
+  const auto c = std::make_shared<const LogicalNode>(
+      ScanNode{.table = table, .fields = {0, 1, 2}, .ids = {kC, kCx, kCy}});
+  const auto ab = Join(Scan(kA, 100, 10, kAx), Scan(kB, 100, 10, kBx), kA, kB);
+  const auto cd = Join(c, Scan(kD, 50), kC, kD);
+  auto root = Top(Join(ab, cd, kAx, kCx));
+  root.keys.push_back({.left = {.id = kBx, .name = "x"}, .right = {.id = kCy, .name = "y"}});
+  const auto input = ResolveSubtreePositions(std::make_shared<const LogicalNode>(std::move(root)));
+
+  // The subset model prices (A(BC))D at 450 by building 20 ABC rows. The executable
+  // estimate is 200, so it builds 50 D rows and costs 480. Joining CD first costs 460.
+  RowEstimates estimates;
+  constexpr int64_t kMiB = int64_t{1024} * 1024;
+  for (const int64_t limit : {kMiB, 64 * kMiB}) {
+    SCOPED_TRACE(limit);
+    const auto result =
+        SearchInnerJoins(input, estimates, kBuildSideRatio, {.memory_limit = limit});
+    ASSERT_NO_FATAL_FAILURE(ExpectWinner(input, result));
+    EXPECT_LE(result.input_peak_bytes, limit);
+    EXPECT_LE(result.best_peak_bytes, limit);
+    EXPECT_EQ(result.best_cost, 460);
+  }
+}
+
+TEST(InnerJoinSearchTest, UnknownAndOverflowingBuildsCannotAppearSmall) {
+  constexpr auto kMax = std::numeric_limits<int64_t>::max();
+  RowEstimates estimates;
+  for (const auto count : {std::optional<int64_t>{}, std::optional<int64_t>{kMax}}) {
+    const auto root = ResolveSubtreePositions(Join(Scan(kA, 4), Scan(kB, count), kA, kB));
+    auto join = Top(root);
+    join.build = BuildSide::kRight;
+    const auto input = std::make_shared<const LogicalNode>(std::move(join));
+    const auto result = SearchInnerJoins(input, estimates, kBuildSideRatio,
+                                         {.memory_limit = 1024, .batch_size = 1});
+    ASSERT_EQ(result.search, DPhypStatus::kComplete);
+    EXPECT_EQ(result.input_peak_bytes, kMax);
+    EXPECT_EQ(result.best_peak_bytes, 184);
+    EXPECT_NE(result.root, input);
+  }
+}
+
+TEST(InnerJoinSearchTest, SizesProbeWindowsAndMatchBitsWithoutOverflow) {
+  constexpr auto kMax = std::numeric_limits<int64_t>::max();
+  EXPECT_EQ(JoinBuildBytes(65, 8, JoinKind::kFull, BuildSide::kRight, true), (65 * 40) + 16);
+  EXPECT_EQ(JoinBuildBytes(65, 8, JoinKind::kInner, BuildSide::kRight, false), 65 * 16);
+  EXPECT_EQ(JoinProbeBytes(1, 200, 8, JoinKind::kInner, BuildSide::kRight, true, 10),
+            8 + (10 * 16));
+  EXPECT_EQ(JoinProbeBytes(0, 100, 8, JoinKind::kFull, BuildSide::kRight, true, 10), 10 * 16);
+  EXPECT_EQ(JoinProbeBytes(1, 200, 128, JoinKind::kSemi, BuildSide::kLeft, true, 100), 100 * 136);
+  EXPECT_EQ(JoinProbeBytes(kMax, kMax, 8, JoinKind::kInner, BuildSide::kRight, true, kMax), kMax);
+  EXPECT_EQ(
+      CombineJoinMemory({.peak = 470, .retained = 210}, {.peak = 200, .retained = 180}, 300, 10)
+          .peak,
+      510);
+  EXPECT_EQ(CombineJoinMemory({}, {.peak = kMax, .retained = 1}, kMax, 1).retained, kMax);
 }
 
 TEST(InnerJoinSearchTest, TiedCostsKeepTheOriginalTree) {

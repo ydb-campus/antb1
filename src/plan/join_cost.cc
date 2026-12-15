@@ -197,13 +197,20 @@ JoinCostModel::SubsetCost JoinCostModel::CostOfSubset(const RelationSet& set) co
   const auto ready = [&set](const RelationSet& use) { return (set & use) == use; };
   SubsetCost cost;
   cost.comparisons_ready = std::ranges::count_if(inputs_.comparisons, ready);
+  cost.width += PayloadBytes(set);
+  return cost;
+}
+
+int64_t JoinCostModel::PayloadBytes(const RelationSet& set) const {
+  int64_t width = 0;
+  const auto pending = [&set](const RelationSet& use) { return (set & use) != use; };
   for (const JoinCostColumn& column : inputs_.columns) {
     if (set.test(column.relation) &&
-        (column.needed_above || !std::ranges::all_of(column.uses, ready))) {
-      cost.width += column.bytes;
+        (column.needed_above || std::ranges::any_of(column.uses, pending))) {
+      width += column.bytes;
     }
   }
-  return cost;
+  return width;
 }
 
 int64_t JoinCostModel::StepCost(JoinMask left, JoinMask right, std::optional<BuildSide> side) {

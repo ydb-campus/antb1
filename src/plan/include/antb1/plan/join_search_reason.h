@@ -36,6 +36,7 @@ enum class JoinSearchReason : std::uint8_t {
   kEqualCost,
   kInitialPlanCheaper,
   kCheaperPlanFound,
+  kBetterMemoryFit,
   kEarlierFallback,
   kAncestorBarrier,
   kNotJoin,
@@ -112,6 +113,8 @@ constexpr std::string_view JoinSearchReasonName(JoinSearchReason reason) {
       return "initial_plan_cheaper";
     case kCheaperPlanFound:
       return "cheaper_plan_found";
+    case kBetterMemoryFit:
+      return "better_memory_fit";
     case kEarlierFallback:
       return "earlier_fallback";
     case kAncestorBarrier:

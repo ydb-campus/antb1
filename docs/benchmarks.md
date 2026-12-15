@@ -455,6 +455,13 @@ decision caused the fallback (`caused_fallback`). Region records also contain th
 | `inputs`, `joins`, `hyperedges` | Region and graph sizes, zero where unavailable |
 | `pairs`, `work`, `entries`, `search_ns` | Work counters and elapsed nanoseconds for this region |
 | `initial_cost`, `best_cost` | Estimated work of the initial order and best complete alternative, `null` where unavailable. Compare orders within one region using the same binary. [Directed join costs](adr/0044-dphyp-join-order.md#j13-directed-join-costs) include live build columns and gathers. |
+| `initial_peak_bytes`, `best_peak_bytes` | Estimated peak bytes of overlapping builds and probe windows for the corresponding orders, `null` where unavailable |
+
+A `reason` of `better_memory_fit` means only one order fits the session limit.
+`reordered` selects the fitting alternative. `unchanged` keeps a fitting initial tree.
+Within either budget class lower work wins and a tie retains the original order.
+The [peak estimates](adr/0044-dphyp-join-order.md#j14-overlapping-build-memory) cover one
+region. Compare them with the measured session `peak_memory` and `retried` separately.
 
 An `outcome` of `declined` means the planner skipped enumeration. A completed search is
 `unchanged` or `reordered`. Count a `reordered` record with `retained: false` as a discarded

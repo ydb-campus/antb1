@@ -18,6 +18,7 @@
 #include "antb1/plan/types.h"
 
 #include "../dphyp.h"
+#include "../join_memory.h"
 #include "../join_statistics.h"
 #include "../unnesting.h"
 #include "plan_test_util.h"
@@ -734,9 +735,19 @@ TEST(DirectedJoinSearchTest, PricesOneLiveMarkAcrossFanoutEvenThroughRepeatedAli
     // gather. The earlier lookup saves probes but copies a packed flag.
     EXPECT_EQ(result.input_cost, 220 + 1100 + 100 + (2 * 1000));
     EXPECT_EQ(result.best_cost, 1100 + 2020);
+    const int64_t batch = DPhypLimits{}.batch_size;
+    const auto witness = JoinBuildBytes(20, 8, kind, BuildSide::kRight, true);
+    const auto lookup = CombineJoinMemory(
+        {}, {}, witness, JoinProbeBytes(100, 100, 8, kind, BuildSide::kRight, true, batch));
+    const auto width = 8 + JoinFieldBytes(LogicalType::kBoolean);
+    const auto copies = JoinBuildBytes(100, width, JoinKind::kInner, BuildSide::kLeft, true);
+    const auto window =
+        JoinProbeBytes(1000, 1000, width, JoinKind::kInner, BuildSide::kLeft, true, batch);
+    EXPECT_EQ(result.input_peak_bytes, CombineJoinMemory(lookup, {}, copies, window).peak);
     EXPECT_EQ(Top(result.root).kind, kind);
     const auto again = SearchDirectedJoins(result.root, estimates);
     EXPECT_EQ(again.input_cost, result.best_cost);
+    EXPECT_EQ(again.input_peak_bytes, result.best_peak_bytes);
     EXPECT_EQ(again.root, result.root);
   }
 }
@@ -848,6 +859,118 @@ TEST(DirectedJoinSearchTest, RestoringAFullJoinPricesTheSameOutputOnRepeat) {
   const auto again = SearchDirectedJoins(result.root, estimates);
   EXPECT_EQ(again.input_cost, result.best_cost);
   EXPECT_EQ(again.root, result.root);
+}
+
+TEST(DirectedJoinSearchTest, HiddenBuildKeepsOnlyKeysAndResidualFields) {
+  const auto estimate = [](bool residual) {
+    JoinNode semi{.kind = JoinKind::kSemi,
+                  .left = Scan(kA, 400),
+                  .right = Scan(kD, 100, kPickup),
+                  .keys = {Key(kA, kD)}};
+    if (residual) {
+      semi.residual.push_back(IsNull(Ref(kPickup)));
+    }
+    RowEstimates estimates;
+    return SearchDirectedJoins(ResolveSubtreePositions(Join(std::move(semi))), estimates);
+  };
+  const auto keys = estimate(false);
+  const auto both = estimate(true);
+  const auto expected = [](int64_t width) {
+    constexpr auto kKind = JoinKind::kSemi;
+    const auto bytes = JoinBuildBytes(100, width, kKind, BuildSide::kRight, true);
+    const auto window =
+        JoinProbeBytes(400, 400, width, kKind, BuildSide::kRight, true, DPhypLimits{}.batch_size);
+    return CombineJoinMemory({}, {}, bytes, window).peak;
+  };
+  ASSERT_EQ(keys.search, DPhypStatus::kComplete);
+  ASSERT_EQ(both.search, DPhypStatus::kComplete);
+  EXPECT_EQ(keys.input_peak_bytes, expected(8));
+  EXPECT_EQ(both.input_peak_bytes, expected(16));
+  EXPECT_EQ(keys.best_peak_bytes, keys.input_peak_bytes);
+  EXPECT_EQ(both.best_peak_bytes, both.input_peak_bytes);
+  EXPECT_LT(keys.best_peak_bytes, both.best_peak_bytes);
+}
+
+TEST(DirectedJoinSearchTest, CostlierFullBuildFitsWhileItsParentsWitnessIsLive) {
+  // Both orientations of A FULL B have identical output properties. Building
+  // on A costs more work because every match gathers its extra payload.
+  const auto ab = Join({.kind = JoinKind::kFull,
+                        .left = Scan(kA, 100, kRider),
+                        .right = Scan(kB, 1000),
+                        .keys = {Key(kA, kB)}});
+  const auto input = ResolveSubtreePositions(
+      Join({.kind = JoinKind::kSemi, .left = ab, .right = Scan(kC, 1500), .keys = {Key(kA, kC)}}));
+  constexpr int64_t kBatch = 4;
+  const auto full = [](int64_t held, int64_t probed, int64_t width) {
+    const auto bytes = JoinBuildBytes(held, width, JoinKind::kFull, BuildSide::kRight, true);
+    const auto window =
+        JoinProbeBytes(probed, 2100, width, JoinKind::kFull, BuildSide::kRight, true, kBatch);
+    return CombineJoinMemory({}, {}, bytes, window);
+  };
+  const auto parent = [](JoinMemory child) {
+    const auto bytes = JoinBuildBytes(1500, 8, JoinKind::kSemi, BuildSide::kRight, true);
+    const auto window =
+        JoinProbeBytes(2100, 2100, 8, JoinKind::kSemi, BuildSide::kRight, true, kBatch);
+    return CombineJoinMemory({}, child, bytes, window).peak;
+  };
+  const auto cheap = full(1000, 100, 8);
+  const auto small = full(100, 1000, 16);
+  // Both child plans fit by themselves. Only the smaller build fits
+  // when the parent has already built C and starts probing with AB.
+  const int64_t limit = parent(small);
+  ASSERT_LT(small.peak, cheap.peak);
+  ASSERT_LT(cheap.peak, limit);
+  ASSERT_LT(limit, parent(cheap));
+  RowEstimates estimates;
+  DPhypLimits limits;
+  limits.batch_size = kBatch;
+  const auto unconstrained = SearchDirectedJoins(input, estimates, kBuildSideRatio, limits);
+  ASSERT_EQ(unconstrained.search, DPhypStatus::kComplete);
+  EXPECT_EQ(unconstrained.root, input);
+  EXPECT_EQ(unconstrained.input_peak_bytes, parent(cheap));
+  EXPECT_EQ(unconstrained.best_peak_bytes, parent(cheap));
+
+  limits.memory_limit = limit;
+  const auto fitting = SearchDirectedJoins(input, estimates, kBuildSideRatio, limits);
+  ASSERT_EQ(fitting.search, DPhypStatus::kComplete);
+  ASSERT_NE(fitting.root, input);
+  ASSERT_NO_FATAL_FAILURE(ExpectResolved(input, fitting.root));
+  EXPECT_EQ(fitting.input_peak_bytes, parent(cheap));
+  EXPECT_EQ(fitting.best_peak_bytes, limit);
+  EXPECT_GT(fitting.best_cost, fitting.input_cost);
+  EXPECT_GT(fitting.entries, unconstrained.entries);
+  EXPECT_GT(fitting.work, unconstrained.work);
+  const auto& swapped = Top(Top(fitting.root).left);
+  ASSERT_EQ(swapped.kind, JoinKind::kFull);
+  EXPECT_EQ(OutputIds(*swapped.right), (std::vector{kA, kRider}));
+  const auto replay = SearchDirectedJoins(fitting.root, estimates, kBuildSideRatio, limits);
+  EXPECT_EQ(replay.input_cost, fitting.best_cost);
+  EXPECT_EQ(replay.input_peak_bytes, limit);
+  EXPECT_EQ(replay.root, fitting.root);
+
+  // If both plans fit or neither fits, work again decides.
+  for (const int64_t budget : {limit - 1, parent(cheap)}) {
+    limits.memory_limit = budget;
+    const auto result = SearchDirectedJoins(input, estimates, kBuildSideRatio, limits);
+    EXPECT_EQ(result.search, DPhypStatus::kComplete);
+    EXPECT_EQ(result.root, input);
+    EXPECT_EQ(result.best_peak_bytes, parent(cheap));
+  }
+  // Additional alternatives count against both limits. Never accept
+  // an incomplete search even when it has seen a plan that fits.
+  limits.memory_limit = limit;
+  limits.max_entries = unconstrained.entries;
+  const auto memo = SearchDirectedJoins(input, estimates, kBuildSideRatio, limits);
+  EXPECT_EQ(memo.search, DPhypStatus::kMemoLimit);
+  EXPECT_EQ(memo.root, input);
+  EXPECT_EQ(memo.input_peak_bytes, parent(cheap));
+  EXPECT_EQ(memo.best_peak_bytes, -1);
+  limits.max_entries = fitting.entries;
+  limits.max_work = fitting.work - 1;
+  const auto work = SearchDirectedJoins(input, estimates, kBuildSideRatio, limits);
+  EXPECT_EQ(work.search, DPhypStatus::kWorkLimit);
+  EXPECT_EQ(work.root, input);
+  EXPECT_EQ(work.best_peak_bytes, -1);
 }
 
 TEST(DirectedJoinSearchTest, NullAwareJoinsDeclineInvalidMatchingInputs) {

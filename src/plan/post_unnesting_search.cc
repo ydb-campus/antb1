@@ -19,6 +19,7 @@
 #include "directed_join_search.h"
 #include "dphyp.h"
 #include "inner_join_search.h"
+#include "join_memory.h"
 #include "join_region.h"
 #include "join_statistics.h"
 #include "logical_plan_internal.h"
@@ -242,6 +243,9 @@ struct RegionSearch {
       if (result.input_cost >= 0) {
         record->initial_cost = result.input_cost;
       }
+      if (result.input_peak_bytes >= 0) {
+        record->initial_peak_bytes = result.input_peak_bytes;
+      }
     }
     if (!result.search) {
       return nullptr;
@@ -259,9 +263,16 @@ struct RegionSearch {
         if (record != nullptr) {
           record->stage = "cost";
           record->best_cost = result.best_cost;
+          if (result.best_peak_bytes >= 0) {
+            record->best_peak_bytes = result.best_peak_bytes;
+          }
           record->retained = result.root != root;
           record->outcome = record->retained ? "reordered" : "unchanged";
-          if (record->retained) {
+          if (record->initial_peak_bytes && record->best_peak_bytes &&
+              FitsJoinMemory(*record->initial_peak_bytes, limits.memory_limit) !=
+                  FitsJoinMemory(*record->best_peak_bytes, limits.memory_limit)) {
+            record->reason = kBetterMemoryFit;
+          } else if (record->retained) {
             record->reason = kCheaperPlanFound;
           } else {
             record->reason =
@@ -427,6 +438,10 @@ LogicalNodePtr SearchJoinRegions(const LogicalNodePtr& root, RowEstimates& estim
     ++details->trials;
     trace.emplace(*details);
   }
+  if (options.memory_limit) {
+    limits.memory_limit = options.memory_limit;
+  }
+  limits.batch_size = options.batch_size;
   RegionSearch search{.estimates = estimates,
                       .ratio = options.build_side_ratio,
                       .preserve = preserve,

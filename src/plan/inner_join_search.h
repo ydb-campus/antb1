@@ -21,6 +21,8 @@ struct InnerJoinResult {
   std::size_t hyperedges = 0;  // includes inferred keys and connecting residuals
   int64_t input_cost = -1;
   int64_t best_cost = -1;
+  int64_t input_peak_bytes = -1;
+  int64_t best_peak_bytes = -1;
   std::size_t inferred_keys = 0;
   std::size_t pairs = 0;
   std::size_t work = 0;
@@ -33,8 +35,9 @@ struct InnerJoinResult {
                                                 DPhypLimits limits);
 
 // Search one closed inner region (ADR 0044, J4). The caller must allow reordering
-// at this boundary, including the order of its output rows. Only a strictly cheaper
-// complete plan replaces root. A replacement has the same output ids and fresh positions.
+// at this boundary, including the order of its output rows. Prefer plans within the memory
+// budget, then lower work. Preserve root on a tie. A replacement has the same output ids and fresh
+// positions.
 [[nodiscard]] InnerJoinResult SearchInnerJoins(const LogicalNodePtr& root, RowEstimates& estimates,
                                                int64_t build_side_ratio = kBuildSideRatio,
                                                DPhypLimits limits = {});

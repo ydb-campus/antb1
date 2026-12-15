@@ -77,8 +77,11 @@ Responsibilities:
   The memo distinguishes applied operators, visible inputs and marks, estimated
   rows and whether the probe can stream. In a directed region these properties also identify the
   live build columns. [J13](adr/0044-dphyp-join-order.md#j13-directed-join-costs) groups columns
-  by source and uses, then prices retention and gathers on the executable build side. Both searches
-  keep the original tree unless they find a strictly cheaper complete plan.
+  by source and uses, then prices retention and gathers on the executable build side.
+  [J14](adr/0044-dphyp-join-order.md#j14-overlapping-build-memory) carries peak and retained
+  bytes for overlapping builds. Both searches prefer plans that fit the session limit. Within
+  the same budget class they minimize work and keep the initial tree on ties. The inner search
+  can use a single entry per subset if all orders fit and preserve the same row count.
   The session calls `BindAndOptimize` for queries, plans and benchmarks. With `--join-order dphyp`,
   an outermost LIMIT or positive OFFSET can select DPccp on the first bind. The slice covers all
   joins even after it moves through projections or computations. A nested slice alone leaves siblings

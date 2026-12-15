@@ -11,8 +11,9 @@ J12 uses [J11's findings](../dphyp-comparison.md#j11-eligibility-and-fallback-di
 second bind under an outermost LIMIT or OFFSET. The
 [J12 comparison](../dphyp-comparison.md#j12-planning-under-an-outermost-limit-or-offset) shows
 the effect on planning and execution. [J13](../dphyp-comparison.md#j13-directed-join-costs) prices
-the cost of carrying build columns through a join that multiplies rows. Changing the default
-requires a separate decision.
+the cost of carrying build columns through a join that multiplies rows.
+[J14](#j14-overlapping-build-memory) accounts for overlapping builds under a memory limit.
+Changing the default requires a separate decision.
 
 ## Context
 
@@ -300,7 +301,7 @@ for each recorded split in increasing size of its union, then stable discovery o
                 for each permitted physical choice:
                     estimate output, work and peak memory
                     retain the best equivalent entry with child references
-winner = cheapest complete entry satisfying the region's output contract
+winner = best complete entry by budget class and work satisfying the region's output contract
 ```
 
 Skip an unsolved pair. A mask alone suffices only when it determines the logical result and all properties
@@ -308,7 +309,7 @@ used by future decisions. Otherwise distinguish applied operators and predicates
 padding and marks, and any physical properties used in later costs. Merge alternatives only when equivalent.
 If their row or memory estimates depend on the split, retain non-dominated alternatives for future costs.
 Use stable iteration, never hash iteration or wall time, to break ties. Compare the winner with the input
-tree under the same model and keep the input on equal cost.
+tree under the same model and keep the input on equal work within the same budget class.
 
 Start with these **provisional per-region limits**. Check the vertex cap before allocating subset tables.
 Bound both candidate generation and retained state, including incomplete growth and alternative orientations.
@@ -403,8 +404,76 @@ separately before assigning it a weight.
 These are heuristics. The Boolean weight reflects unpacking and repacking during a gather.
 VARCHAR uses the inner search's 32-byte estimate. Widen products before saturating. Keep the
 incoming tree on a tie. Pure inner regions retain their own cost model. This step changes no
-eligibility rule, search budget, fallback or default. Accounting for overlapping build lifetimes
-and testing the predicted peak against the session budget remain separate work.
+eligibility rule, search budget, fallback or default.
+
+#### J14 overlapping build memory
+
+A tie on work can hide a large difference in peak memory. A chain of probes keeps all its
+hash tables live while the innermost probe streams. A join inside a build can retire its
+own children once the parent table is ready. J14 estimates these lifetimes for both the
+incoming tree and the alternatives in an eligible region.
+
+For a join with build child B, probe child P, new table of T bytes and active probe window W,
+[carry two quantities](../../src/plan/join_memory.h) in bytes. Start each region input at zero.
+
+```text
+retained = T + W + P.retained
+peak = max(B.peak, B.retained + T, T + P.peak, retained)
+```
+
+The build can overlap its child's steady state while it fills. The table then stays live
+during probe preparation and while the probe streams. The probe window starts after setup.
+For example, with a 4,000-byte table, a 96-byte window and a probe that peaks at 2,176
+bytes during setup but retains 1,840, the peak is 6,176. A different probe that peaks at
+and retains 2,064 brings the peak down to 6,160 despite retaining more memory.
+
+- Use the executable build orientation, the configured build ratio and conservative
+  single-divisor estimates for the row counts. Charge each build row eight bytes for a
+  row reference, another 24 for the slot and bucket on keyed builds, and the live field
+  widths. Estimate VARCHAR at 32 bytes. Include keys, required payload and residual reads,
+  following aliases. Preserved builds need one match bit per row in 64-bit words.
+- Allow one active window per join. Keyed probes use eight bytes of match state per probe
+  row. For pair output, charge eight bytes for the reference plus retained build width
+  per emitted row. Bound each count by the session batch size. A preserved SEMI or ANTI
+  emits its build separately, so only the larger of those two phases counts. ONE-ROW
+  prepares a batch of repeated values with the build.
+- Widen arithmetic before saturating. An unknown build count costs the largest representable
+  estimate. Unknown probe and output counts can fill a batch. A region can still run when
+  its estimate exceeds the budget. The session enforces the real limit and keeps its
+  existing execution retry.
+
+With a finite session limit, prefer a complete plan whose peak fits, including equality
+with the limit. Within either class minimize work, keeping the incoming tree on a tie.
+An unlimited session uses work alone. These choices do not establish legality. Keep the
+same discovery, sharing checks and bounded fallbacks.
+
+A subset may need several entries. For identical output properties, including the row
+estimate, discard an alternative if another has no more work, no higher peak and no more
+retained bytes. Once a subtree exceeds the limit, every parent also exceeds it, so any
+equivalent entry with no more work can replace it. Keep child references until reconstruction.
+Count retained alternatives and attempted combinations against the existing limits.
+
+For pure inner regions, drop memory from the comparison if every order provably fits
+under this model. Let M be the largest input estimate, at least one, and D a lower bound
+on each crossing divisor. Use D = 1 if a residual can connect a split without a key.
+A k-input result has at most M × ceil(M / D)^(k − 1) estimated rows. Bound the fixed
+table and window costs using the largest possible child and output. For payloads, the
+builds along a probe path are disjoint and exclude at least its final probe input.
+At most one of those tables can still be filling from another streaming path. This
+second path excludes at least two inputs and the table being filled has no window yet.
+
+Keep distinct executable row estimates even when memory drops out. A subset can have
+several independent equalities that drive down its work estimate. The executor uses
+only the strongest divisor at each step, so it may build on the opposite side. If every
+input and every possible keyed step preserves the same row count and every order fits,
+use a single entry per subset with a right build on each tie. Unlimited sessions keep
+the previous work search. Always reprice the reconstructed tree before replacing the input.
+
+The estimates describe one region. Actual memory can differ with opaque inputs, overlapping
+regions, worker count, materialization, key filters, direct addressing, variable-length values,
+scratch buffers and the result. Inferred equalities can conservatively keep a column live
+even when reconstruction omits a redundant key. [The comparison](../dphyp-comparison.md#j14-overlapping-build-memory)
+checks tracked peaks, retries and final failures at matched limits separately.
 
 ### 7. Rebuild and integrate
 
@@ -449,7 +518,7 @@ guarded build.
 Extend `JoinOrderSearch` through session options, `query`, `explain`, `bench` and the differential harness.
 All entry points must select the same path. No new flag is available from this ADR alone.
 
-| `--join-order` | J9 comparison | J10–J13 | If promoted |
+| `--join-order` | J9 comparison | J10–J14 | If promoted |
 | --- | --- | --- | --- |
 | `cost` (default) | Binder DPccp with its greedy fallback | Binder DPccp | Post-unnesting DPhyp |
 | `dphyp` | DPhyp over the existing plan | Post-unnesting DPhyp over a cheap initial order, subject to J12 below | Explicit selection of the new default |
@@ -464,8 +533,8 @@ unnesting refusal can trigger replanning before any region exists. Keep the sepa
 out of these counters.
 
 Record each candidate at its child-index path in the input to join search. Distinguish sharing trials
-at the same path, the reason for declining a region, search limits, costs and the fate of a cheaper
-order. A barrier alone does not imply fallback. Only a barrier above an unverified initial order
+at the same path, the reason for declining a region, search limits, estimated work and peak bytes.
+Record whether a proposed replacement survives. Only a barrier above an unverified initial order
 requires a new bind. Preserve the actual reason at the decision point, including when a declined
 parent depends on the order of its children.
 
@@ -533,6 +602,7 @@ changing the default. Keep the existing DPccp implementation available as a cont
 | J11 | J10 | Attribute fallbacks by query and region. Account for discarded work and unvisited branches, repeat the comparisons and verify that detailed diagnostics preserve plans, counters, results and errors. |
 | J12 | J11 | Avoid replanning under an outermost LIMIT or positive OFFSET when the final order is known. Verify a single bind, preserve nested searches and error spans, and measure planning and execution against J11. |
 | J13 | J12 | Price live build columns and gathers in directed regions. Compare work estimates, operator profiles, timings, answers and memory failures against J12 and DPccp on both hosts. |
+| J14 | J13 | Estimate concurrent build memory in inner and directed regions. Prefer a fitting order, report peaks, and compare retries, failures and planning overhead at matched limits. |
 
 Update the architecture, SQL and CLI documentation with the PR that changes each behavior. A failed
 promotion comparison leaves the current default in place. The explicit legacy selection remains a way to

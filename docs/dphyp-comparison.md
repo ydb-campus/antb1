@@ -4,7 +4,8 @@
 and defers partial aggregate placement. It cuts planning time on dense joins and reduces work on
 selective existence tests. [J12](#j12-planning-under-an-outermost-limit-or-offset) reduces replans
 from 88 to 31 on the 99-query set. [J13](#j13-directed-join-costs) fixes the MARK and ONE-ROW
-slowdowns in the original cases. It leaves the peak cost of overlapping builds unresolved.
+slowdowns in the original cases. [J14](#j14-overlapping-build-memory) accounts for overlapping
+builds and avoids five retries on each host. The number of final memory failures stays the same.
 
 ## J9 second search
 
@@ -591,3 +592,115 @@ the same orders on these queries. In the first run, before the wide-key correcti
 at SF1 took 246.57 / 267.59 / 270.15 ms on Linux. The variation on unchanged plans makes
 the timing difference inconclusive. The next comparison should account for overlapping
 build lifetimes, including ties on dense joins, before revisiting the default.
+
+## J14 overlapping build memory
+
+[J14](adr/0044-dphyp-join-order.md#j14-overlapping-build-memory) prefers a plan whose
+estimated peak fits the session budget. This matters even when two plans have the same work
+estimate. Stacking hash tables on a chain of probes keeps them all live. Building a subtree
+first can release its own tables before the next probe.
+
+Compare J13 (`982a556a`) and J14 using the [same hosts and settings](#method). For the
+[12 synthetic cases](#original-synthetic-cases), run DPccp, J13 DPhyp and J14 DPhyp after
+one warm-up per arm. Rotate through the six permutations and take medians over 15 rounds.
+Time ordinary `bench --plan-stats` separately from detailed diagnostics and five operator
+profiles. Repeat the [J13 memory sweep](#memory-limits) on each host. Check the final
+outcome and the retry flag separately. A retry can turn an out-of-memory error on the
+first plan into a successful query.
+
+### What changes at a tight limit
+
+The 10-input join switched orders at 24 and 32 KiB. The 12-input join also switched at
+40 KiB. **All five J13 retries disappeared on each host.** At 24 KiB the plans tie on
+work at 1,152 units for 10 inputs and 1,408 for 12. The six-input control already fits.
+The estimates below compare the initial order with the best complete alternative. The
+measured peaks compare the selected J14 order at 64 KiB with the one at 24 KiB. Both
+measurements are first attempts, so neither includes a failed allocation or a retry.
+
+| Inputs | Estimated initial / best bytes | Mac tracked bytes | Linux tracked bytes |
+| ---: | ---: | ---: | ---: |
+| 6 | 20,480 / 11,776 | 21,844 → 21,844 | 22,036 → 22,036 |
+| 10 | 36,864 / 17,920 | 37,988 → 16,844 | 38,180 → 17,036 |
+| 12 | 45,056 / 20,992 | 46,060 → 19,036 | 46,252 → 19,228 |
+
+The six-input search keeps the original order because both plans fit and tie on work.
+The comparison covers eight `better_memory_fit` decisions per host. Besides the five
+changes above, SEMI at 2 and 4 MiB and ANTI at 8 MiB already favored the fitting plan
+on work alone. These are cases 1 and 4. The estimates cover the join region. The tracked
+peaks include the rest of the session and can be higher or lower.
+
+### Time spent to avoid a retry
+
+Median total time in ms includes search and any execution retry. Each cell gives
+**DPccp / J13 DPhyp / J14 DPhyp**. Both versions use the initial order at 64 KiB.
+
+| Inputs | Limit | Mac ms | Linux ms |
+| ---: | ---: | ---: | ---: |
+| 10 | 24 KiB | 5.26 / 7.93 / 4.88 | 44.57 / 73.50 / 47.90 |
+| 10 | 32 KiB | 5.28 / 8.39 / 4.96 | 47.45 / 81.28 / 50.00 |
+| 10 | 64 KiB | 5.33 / 3.91 / 3.94 | 47.53 / 43.40 / 44.75 |
+| 12 | 24 KiB | 26.69 / 35.99 / 20.93 | 91.76 / 145.68 / 111.76 |
+| 12 | 32 KiB | 26.72 / 36.76 / 21.11 | 94.38 / 156.13 / 114.62 |
+| 12 | 40 KiB | 26.83 / 36.96 / 21.07 | 92.27 / 160.69 / 114.97 |
+| 12 | 64 KiB | 26.90 / 11.00 / 10.80 | 95.61 / 73.92 / 76.97 |
+
+At 24 KiB the 12-input search rose from 7.86 to 17.73 ms on Mac and 30.83 to 69.36 ms
+on Linux. Execution including retry fell from 27.85 to 2.96 ms and from 113.78 to 41.53 ms
+respectively. Avoiding the retry paid for the extra planning on both machines. DPccp
+still finished faster on Linux at every limit that forced a J13 retry.
+
+The tight 12-input search retained 6,605 entries and used 973,772 of its 1,000,000 work
+units. The 10-input search retained 1,409 entries and used 94,796 units. Neither exhausted
+a limit. At 64 KiB the bound on disjoint builds proves every order fits. The 12-input
+search then needs only 4,095 entries and 788,970 units, the same as J13. An earlier
+bound charged every column to every build. That kept the extra states even at 64 KiB
+and raised Mac total time from 10.53 to 20.23 ms in the pilot.
+
+### Outcomes across budgets
+
+All successful runs matched the normal-budget DPccp answers. Each arm ran 168 combinations
+on Mac and 204 on Linux. On **each** host DPccp had 67 final memory failures. J13 and
+J14 each had the same 66. Only case 1 at 2 MiB succeeded exclusively under DPhyp.
+The change avoids wasted work on successful queries. It leaves the set of failures intact.
+
+At the normal 4 GiB and 16 GiB limits the geometric means across the 12 synthetic cases
+were as follows. Ratios divide J14 DPhyp by J13 DPhyp. Small differences on identical
+plans include run-to-run variation.
+
+| Host | Bind | Search | Execution | Total | Peak |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Mac | 0.992 | 1.026 | 0.998 | 0.997 | 1.000 |
+| Linux | 0.967 | 1.003 | 0.987 | 0.991 | 1.000 |
+
+### Remaining analytical differences
+
+The first set is derived from TPC-H. This workload is derived from the TPC-H Benchmark and is not
+comparable to published TPC-H Benchmark results, as this implementation does not comply with all
+requirements of the TPC-H Benchmark.
+
+The second set is derived from TPC-DS. This workload is derived from the TPC-DS Benchmark and is not
+comparable to published TPC-DS Benchmark results, as this implementation does not comply with all
+requirements of the TPC-DS Benchmark.
+
+Repeat the [J13 comparison](#analytical-checks-and-remaining-regressions) at the normal
+budgets with both versions of DPccp and DPhyp. All four arms returned identical JSON
+bytes on 145 cases on Mac and 151 on Linux. Every physical plan matched J13 within each
+mode. The additional 43 single-table controls on Mac had unchanged diagnostics.
+
+The same queries in the second set still differed between DPccp and DPhyp. The table
+gives median execution in ms and peak in decimal MB over five rounds after one warm-up,
+in **DPccp / J13 DPhyp / J14 DPhyp** order.
+
+| Host and scale | Query | Execution ms | Peak MB |
+| --- | ---: | ---: | ---: |
+| Mac SF1 | 13 | 93.27 / 96.17 / 95.78 | 12.98 / 17.48 / 17.48 |
+| Mac SF1 | 91 | 37.12 / 41.32 / 42.20 | 2.27 / 2.27 / 2.27 |
+| Linux SF1 | 13 | 256.81 / 272.36 / 259.35 | 15.16 / 19.76 / 19.76 |
+| Linux SF1 | 91 | 93.97 / 101.46 / 110.48 | 2.27 / 3.08 / 3.01 |
+| Linux SF100 | 91 | 171.01 / 184.03 / 182.35 | 130.64 / 131.44 / 131.36 |
+
+At SF1 query 13 still used more memory than DPccp on both machines. Query 91 took
+14% longer on Mac and 18% longer on Linux. Both orders fit the budget, so the new
+preference leaves these decisions to the work model. The Linux SF100 timing difference
+for query 91 changed direction from the J13 comparison on unchanged plans. Keep the
+default on DPccp and investigate the SF1 choices separately.

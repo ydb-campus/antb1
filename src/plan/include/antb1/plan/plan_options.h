@@ -88,6 +88,7 @@ struct BindOptions {
   // search gets wrong has somewhere to go.
   JoinOrderSearch join_order = JoinOrderSearch::kCost;
   // Execution resources for costing alternative aggregate placements above UNION ALL.
+  // DPhyp also uses the batch size and memory limit to price overlapping builds.
   int threads = 1;
   int64_t batch_size = int64_t{64} * 1024;
   std::optional<int64_t> memory_limit;
