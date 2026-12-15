@@ -1,9 +1,8 @@
 # Post-unnesting join search comparison
 
-**[J19](#j19-promotion-assessment) recommends a separate switch of `cost` to DPhyp.**
-The default is still DPccp. DPhyp reduced work on selective joins and met the execution
-and memory criteria on both hosts. Most analytical queries still used DPccp or kept
-the initial order.
+**Keep `cost` on DPccp.** [J19](#j19-promotion-assessment) met the execution
+and memory criteria on both hosts. [One existing error test](#why-promotion-is-blocked)
+would fail after a switch. DPccp raises an overflow where DPhyp returns three groups.
 
 [J10](#j10-primary-search) moves the opt-in cost search after unnesting
 and defers partial aggregate placement. It cuts planning time on dense joins and reduces work on
@@ -1116,11 +1115,42 @@ before allowing a change of order across the conversion. The test checks both
 the empty result and a matching input where both modes must raise the same
 error. Planner tests cover implicit CASE conversions, missing bounds, both
 endpoints, a safe range and a residual evaluated on newly formed pairs.
+For a residual, both inputs are visible even when the join hides right-side
+columns in its output. Tests cover INNER, LEFT, SEMI, ANTI and MARK, and
+the decision to descend past a residual into a grouped child.
+
+### Why promotion is blocked
+
+The [D25 record](../tests/slt/cases/aggregates/placement.slt) expects a BIGINT
+multiplication overflow. DPccp moves the computation below the join with a
+partial aggregate. It evaluates rows the join later discards. DPhyp checks
+the normalized argument before moving it, leaves it above the join and
+returns three groups. This difference occurs on a binary join with only
+one possible split. It comes from aggregate placement.
+
+Run the D25 overflow statement and its control separately with `query`
+against the `star` fixtures, selecting `cost`, `dpccp` and `dphyp`. Use
+one thread with batches of 65,536 and 1,000, and four threads with batches
+of 1,000. J18 and J19 agreed on both hosts. The control prevents placement
+and all modes returned the same three groups. Only `dphyp` returned those
+groups on the overflow statement. The extra DPhyp SQL logic tests cover
+joins and subqueries. This record lives in the aggregate suite, which runs
+with the default, so a green test run can miss the discrepancy.
+
+There is a related limit to the DECIMAL fix. In a separate Mac test with
+`MIN(CAST(x AS DECIMAL(5,3)))`, only unmatched rows held 100.00. With
+DECIMAL(5,2) input, DPccp raised an error and DPhyp returned nine groups.
+With the same physical integer outside a declared DECIMAL(4,2) precision,
+both modes moved the computation and failed. Both also failed when the
+offending rows matched. J19 changes the proof for join search. The
+[aggregate placement rule](adr/0032-aggregate-placement.md) is unchanged.
 
 ### Comparing the modes
 
 Use one J19 static binary per [host](#method), with the same data, thread counts,
-memory limits and batch size as before. Discard one warm-up pair and alternate
+memory limits and batch size as before. Timings and memory sweeps used the
+initial J19 implementation (`6960eb10`), before review extended the residual
+range lookup to hidden inputs. Discard one warm-up pair and alternate
 which mode runs first on each subsequent pair. Run 16 measured pairs on each
 synthetic case, 12 on the Mac analytical sets, 10 on the Linux first set and
 second set at SF1, eight on the Linux SF100 sample of the second set and six
@@ -1247,9 +1277,10 @@ memory improvement from the DECIMAL fix.
 
 ### Recommendation
 
-Proceed to a separate change of the `cost` default. The measured gains come
-from moving selective joins ahead of large intermediates. The analytical
-sets show little overall execution change and some extra planning work.
-Keep explicit `dpccp` for comparison and rollback. When `cost` selects
-DPhyp, run the second serial and parallel join, subquery and differential
-test legs with explicit DPccp so both planners remain covered.
+Hold promotion until the two modes agree on the D25 cases or a separate
+decision revises the error contract. Exercise aggregate placement explicitly
+in both modes, including matched and discarded rows. Keep the existing
+overflow expectation in force. Repeat the comparisons after any change to
+placement. If `cost` switches, retain explicit `dpccp` for rollback and run
+the second serial and parallel join, subquery and differential test legs
+with it so both planners remain covered.

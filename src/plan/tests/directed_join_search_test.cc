@@ -287,7 +287,8 @@ ExprPtr Ref(ColumnId id) {
 }
 
 ExprPtr IsNull(ExprPtr operand) {
-  const Predicate test{.kind = Predicate::Kind::kIsNull, .column = BoundColumn{}};
+  const Predicate test{.kind = Predicate::Kind::kIsNull,
+                       .column = BoundColumn{.type = operand->type}};
   return std::make_shared<const Expr>(
       Expr{.node = PredicateExpr{.predicate = test, .operands = {std::move(operand)}},
            .type = LogicalType::kBoolean});
@@ -1292,6 +1293,45 @@ TEST(DirectedJoinSearchTest, UnsafeOnCannotMoveAcrossAnEmptyBuild) {
   EXPECT_EQ(result.reason, JoinSearchReason::kUnsafeResidual);
   EXPECT_EQ(result.root, input);
   ExpectResolved(input, result.root);
+}
+
+TEST(DirectedJoinSearchTest, DecimalResidualCanUseBoundsOnAHiddenRightInput) {
+  // SEMI, ANTI and MARK hide the right columns from the output, but the
+  // residual reads them before deciding whether the pair matches.
+  const auto amount = std::make_shared<const Expr>(
+      Expr{.node = ColumnExpr{.id = kPickup}, .type = LogicalType::Decimal(4, 2)});
+  const auto cast = std::make_shared<const Expr>(
+      Expr{.node = CastExpr{.operand = amount}, .type = LogicalType::Decimal(5, 3)});
+  const auto schema = arrow::schema(
+      {arrow::field("k", arrow::int64()), arrow::field("v", arrow::decimal128(4, 2))});
+  for (const bool bounded : {false, true}) {
+    SCOPED_TRACE(bounded);
+    auto table = std::make_shared<testing::FakeTable>(schema, 10);
+    if (bounded) {
+      table->WithStats(0, 1, {.min = -9999, .max = 9999, .rows = 10});
+    }
+    const auto right = std::make_shared<const LogicalNode>(
+        ScanNode{.table = table, .table_name = "d", .fields = {0, 1}, .ids = {kD, kPickup}});
+    for (const auto kind : {JoinKind::kLeft, JoinKind::kSemi, JoinKind::kAnti, JoinKind::kMark}) {
+      SCOPED_TRACE(ToString(kind));
+      const auto mark = Traits(kind).appends_mark ? kMark : kNoColumnId;
+      const auto input = ResolveSubtreePositions(Join({.kind = kind,
+                                                       .left = Scan(kA, 100),
+                                                       .right = right,
+                                                       .keys = {Key(kA, kD)},
+                                                       .residual = {IsNull(cast)},
+                                                       .mark = mark}));
+      RowEstimates estimates;
+      const auto result = SearchDirectedJoins(input, estimates);
+      if (bounded) {
+        EXPECT_EQ(result.search, DPhypStatus::kComplete);
+      } else {
+        EXPECT_FALSE(result.search);
+        EXPECT_EQ(result.reason, JoinSearchReason::kUnsafeResidual);
+        EXPECT_EQ(result.root, input);
+      }
+    }
+  }
 }
 
 TEST(DirectedJoinSearchTest, BudgetExhaustionKeepsTheOriginalCompletePlan) {

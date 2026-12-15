@@ -275,19 +275,34 @@ TEST(InnerJoinSearchTest, LeavesPotentiallyOverflowingSumInPlace) {
 }
 
 TEST(InnerJoinSearchTest, DecimalWideningInAResidualRequiresPhysicalBounds) {
-  // Both columns are DECIMAL(15,2) without statistics. Rescaling either
-  // value may fail on a pair that a different join order never compares.
-  const auto bound = testing::BindSql(
-      "SELECT a.i FROM dec a JOIN dec b ON a.i = b.i "
-      "AND CAST(a.p AS DECIMAL(16,3)) < CAST(b.q AS DECIMAL(16,3)) "
-      "JOIN dec c ON b.i = c.i",
-      testing::MakeCatalog());
-  ASSERT_TRUE(bound.ok()) << bound.status();
-  RowEstimates estimates;
-  const auto result = SearchInnerJoins(bound->root, estimates);
-  EXPECT_EQ(result.search, std::nullopt);
-  EXPECT_EQ(result.reason, JoinSearchReason::kUnsafeResidual);
-  EXPECT_EQ(result.root, bound->root);
+  // Rescaling either input may fail on a pair that a different order never compares.
+  for (const bool bounded : {false, true}) {
+    SCOPED_TRACE(bounded);
+    Catalog catalog;
+    auto table = std::make_shared<testing::FakeTable>(
+        arrow::schema(
+            {arrow::field("i", arrow::int64()), arrow::field("p", arrow::decimal128(4, 2))}),
+        10);
+    if (bounded) {
+      table->WithStats(0, 1, {.min = -9999, .max = 9999, .rows = 10});
+    }
+    ASSERT_TRUE(catalog.Register("dec", table).ok());
+    const auto bound = testing::BindSql(
+        "SELECT a.i FROM dec a JOIN dec b ON a.i = b.i "
+        "AND CAST(a.p AS DECIMAL(5,3)) < CAST(b.p AS DECIMAL(5,3)) "
+        "JOIN dec c ON b.i = c.i",
+        catalog);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    RowEstimates estimates;
+    const auto result = SearchInnerJoins(bound->root, estimates);
+    if (bounded) {
+      EXPECT_EQ(result.search, DPhypStatus::kComplete);
+    } else {
+      EXPECT_EQ(result.search, std::nullopt);
+      EXPECT_EQ(result.reason, JoinSearchReason::kUnsafeResidual);
+      EXPECT_EQ(result.root, bound->root);
+    }
+  }
 }
 
 TEST(InnerJoinSearchTest, KeepsACostlierChildToFitAnOverlappingBuild) {

@@ -603,6 +603,44 @@ TEST(PostUnnestingSearchTest, DecimalWideningOnASkippableSiblingNeedsPhysicalBou
   }
 }
 
+TEST(PostUnnestingSearchTest, DecimalResidualCanBlockTraversalIntoAGroupedChild) {
+  // Bind a final child order so the parent residual alone decides whether
+  // traversal may reach the three-way join below the group.
+  const auto stmt = sql::Parse(
+      "SELECT g.k FROM (SELECT x.k, x.v FROM d x JOIN a ON x.k = a.k "
+      "JOIN c ON a.v = c.k GROUP BY x.k, x.v) g JOIN d ON g.k = d.k "
+      "AND CAST(g.v AS DECIMAL(5,3)) < CAST(d.v AS DECIMAL(5,3))");
+  ASSERT_TRUE(stmt.has_value()) << stmt.error().message;
+  for (const bool bounded : {false, true}) {
+    SCOPED_TRACE(bounded);
+    const auto min = bounded ? std::optional<int64_t>{9998} : std::nullopt;
+    const auto catalog = ReversedParentCatalog(arrow::decimal128(4, 2), min);
+    const auto seed = Bind(*stmt, catalog, {.join_order = JoinOrderSearch::kDPccp});
+    ASSERT_TRUE(seed.ok()) << seed.status();
+    ASSERT_FALSE(HasDeferredOrder(seed->root));
+    JoinSearchStats stats;
+    JoinSearchDetails trace;
+    const BindOptions options{.join_order = JoinOrderSearch::kDPhyp,
+                              .join_search_stats = &stats,
+                              .join_search_details = &trace};
+    RowEstimates estimates;
+    const auto result = SearchJoinRegions(seed->root, estimates, options, {});
+    ASSERT_EQ(trace.regions.size(), 2U);
+    EXPECT_EQ(trace.regions[0].reason, JoinSearchReason::kSingleInner);
+    EXPECT_EQ(trace.regions[1].inputs, 3U);
+    if (bounded) {
+      EXPECT_TRUE(trace.barriers.empty());
+      EXPECT_EQ(stats.completed, 1U);
+    } else {
+      EXPECT_EQ(result, seed->root);
+      ASSERT_EQ(trace.barriers.size(), 1U);
+      EXPECT_EQ(trace.barriers.front().reason, JoinSearchReason::kUnsafeResidual);
+      EXPECT_EQ(trace.regions[1].reason, JoinSearchReason::kAncestorBarrier);
+      EXPECT_EQ(stats.completed, 0U);
+    }
+  }
+}
+
 constexpr auto kFanout =
     " FROM people a JOIN trips b ON a.k = b.k "
     "WHERE EXISTS (SELECT 1 FROM visits d WHERE d.k = a.v)";

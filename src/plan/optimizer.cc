@@ -1032,10 +1032,21 @@ class ComputeSafety {
                                                                   : std::nullopt;
   }
 
+  const ColumnRange* DecimalRangeFor(const LogicalNodePtr& input, ColumnId id) {
+    if (join_expression != JoinExpression::kResidual) {
+      return RangeFor(input, id);
+    }
+    // A residual reads the pair before the join hides either input. Look
+    // through this join only, keeping ordinary visibility inside each child.
+    const auto& join = std::get<JoinNode>(*input);
+    const ColumnRange* left = RangeFor(join.left, id);
+    return left != nullptr ? left : RangeFor(join.right, id);
+  }
+
   bool DecimalFits(const Expr& expr, const LogicalNodePtr& input) {
     const IntegerRange allowed = RangeOf(expr.type);
     if (const auto* col = std::get_if<ColumnExpr>(&expr.node)) {
-      const ColumnRange* range = col->id == kNoColumnId ? nullptr : RangeFor(input, col->id);
+      const ColumnRange* range = col->id == kNoColumnId ? nullptr : DecimalRangeFor(input, col->id);
       return range != nullptr && range->exact &&
              (range->non_null == 0 || (range->min.has_value() && range->max.has_value() &&
                                        *range->min >= allowed.min && *range->max <= allowed.max));

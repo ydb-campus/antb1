@@ -1555,6 +1555,10 @@ limit or finds no complete plan, it replans the statement once with `dpccp`. A s
 retry can use the pre-search plan. After a memory failure, if that retry would still use a
 provisional greedy order, the session builds a DPccp plan on demand for the retry.
 
+The opt-in path also delays partial aggregation. In the [D25 overflow case](dphyp-comparison.md#why-promotion-is-blocked)
+it leaves a checked expression above a join, where only matched rows reach it.
+The default computes it before the join and raises an error on a discarded row.
+
 Compare `explain --join-order dpccp` and `explain --join-order dphyp` on the same query to see whether
 its plan changed. The search can run below a sort. As with any change of plan, rows tied on all
 `ORDER BY` keys may appear in a different order. Include a unique tie-breaker when comparing ordered

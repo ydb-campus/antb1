@@ -747,13 +747,18 @@ conversions in computed inputs, expressions above a region and join residuals.
 Keep J18's multiplication rule specific to Compute. Preserve the existing
 binding and unnesting rules in both modes.
 
-With this fix, the [comparison](../dphyp-comparison.md#j19-promotion-assessment)
-supports a separate proposal to switch `cost`. Selective SEMI and ANTI joins
-reduced intermediate work and execution time on both hosts. Every measured
-suite met the execution threshold and there were no new final memory failures
-at matched budgets. Most analytical queries still used DPccp or kept their
-initial order. J19 leaves the default unchanged. A switch should keep explicit
-DPccp coverage in both serial and parallel tests.
+A residual reads both inputs before the join forms its output. Check ranges
+on both sides of that join, including the hidden right input of SEMI, ANTI
+and MARK. Keep ordinary visibility rules within each input. A range proof
+does not relax structural restrictions such as the exclusion of FULL residuals.
+
+**Keep `cost` on DPccp.** The [comparison](../dphyp-comparison.md#j19-promotion-assessment)
+met the performance and memory criteria. A separate [error comparison](../dphyp-comparison.md#why-promotion-is-blocked)
+failed on both hosts. The existing D25 test expects overflow on an unmatched
+row because DPccp moves an aggregate argument below a join. DPhyp checks the
+argument after normalization and leaves it above the join. It returns groups
+instead. Resolve the error contract for partial aggregation before promotion.
+Keep explicit DPccp coverage in both serial and parallel tests after any switch.
 
 ## Implementation order
 
