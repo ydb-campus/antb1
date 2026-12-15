@@ -1535,8 +1535,12 @@ value is a `Join ONE-ROW` there, and the conjunct that holds it a `Compute` of w
 With `--join-order dphyp`, a join introduced by a subquery can move across an independent inner join.
 For example, an `EXISTS` check can run before a join that produces many copies of each probe row.
 If the check produces a Boolean that later steps need, the planner also prices copying it from
-the build side for every match. Computing the Boolean after the join can be cheaper. A tie keeps
-the initial order. The planner can search independent children of an ineligible region. If it
+the build side for every match. Computing the Boolean after the join can be cheaper.
+
+With a memory limit, DPhyp prefers a plan whose estimated overlapping builds and probe windows
+fit the budget. Among plans that fit, or if none fit, lower work wins. A tie keeps the initial
+order. A large estimate alone never rejects a query. Each region is estimated separately.
+The planner can search independent children of an ineligible region. If it
 cannot verify a provisional order, reaches a search limit or finds no complete plan, it replans the
 statement once with `dpccp`. A separate execution retry can use the pre-search plan. After a memory
 failure, if that retry would still use a provisional greedy order, the session builds a DPccp plan

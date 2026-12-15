@@ -30,6 +30,10 @@ struct JoinRegionStats {
   std::size_t entries = 0;
   std::optional<int64_t> initial_cost;
   std::optional<int64_t> best_cost;
+  // Estimated overlapping builds in this region, independent of the
+  // session's observed peak for the whole statement.
+  std::optional<int64_t> initial_peak_bytes;
+  std::optional<int64_t> best_peak_bytes;
   int64_t search_ns = 0;
 };
 

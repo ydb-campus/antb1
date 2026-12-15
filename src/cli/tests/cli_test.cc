@@ -500,6 +500,8 @@ TEST_F(CliTest, BenchReportsRedactedPerTryPlanStatsOnlyWhenRequested) {
     ASSERT_NE(start, std::string::npos) << run.out;
     const auto stats = run.out.substr(start);
     EXPECT_FALSE(stats.contains("join_search_details"));
+    EXPECT_FALSE(stats.contains("initial_peak_bytes"));
+    EXPECT_FALSE(stats.contains("best_peak_bytes"));
     EXPECT_TRUE(stats.contains("[null, null]"));
     EXPECT_TRUE(stats.contains(R"({"query": 1, "kind": "bind"})"));
     EXPECT_TRUE(stats.contains(R"(}, {"parse_ns": )"));
@@ -528,6 +530,7 @@ TEST_F(CliTest, BenchJoinSearchDetailsRequirePlanStatsAndRedactEachTry) {
       "SELECT q.EventDate FROM (SELECT a.EventDate FROM private_table a "
       "JOIN private_table b ON a.EventDate=b.EventDate "
       "JOIN private_table c ON c.EventDate=b.EventDate LIMIT 1) q\n"
+      "SELECT a.EventDate FROM private_table a JOIN private_table b ON a.EventDate=b.EventDate\n"
       "SELECT private_column FROM private_table\n");
   std::vector<std::string> args{
       "bench",   "--queries", queries, "--table", "private_table=" + path_, "--threads", "1",
@@ -560,6 +563,13 @@ TEST_F(CliTest, BenchJoinSearchDetailsRequirePlanStatsAndRedactEachTry) {
   EXPECT_TRUE(stats.contains(R"("outcome": "reordered")")) << stats;
   EXPECT_TRUE(stats.contains(R"("retained": true, "caused_fallback": false)")) << stats;
   EXPECT_TRUE(stats.contains(R"("inputs": 3, "joins": 2, "hyperedges": )")) << stats;
+  for (const std::string_view field : {R"("initial_peak_bytes": )", R"("best_peak_bytes": )"}) {
+    const auto at = stats.find(field);
+    ASSERT_NE(at, std::string::npos) << stats;
+    EXPECT_EQ(stats.find_first_of("123456789", at + field.size()), at + field.size()) << stats;
+  }
+  // The binary INNER is declined before costing.
+  EXPECT_TRUE(stats.contains(R"("initial_peak_bytes": null, "best_peak_bytes": null)")) << stats;
   EXPECT_TRUE(stats.contains(R"("fallback_reason": "limit_barrier", "direct_reason": "none")"))
       << stats;
   EXPECT_TRUE(stats.contains(R"("has_deferred_order": true, "caused_fallback": true)")) << stats;

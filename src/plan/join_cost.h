@@ -75,6 +75,8 @@ class JoinCostModel {
                 JoinCostInputs inputs = {});
 
   [[nodiscard]] int64_t Rows(JoinMask set);
+  // Bytes of columns still read above the subset, excluding row references.
+  [[nodiscard]] int64_t PayloadBytes(const RelationSet& set) const;
   // Excludes child costs. Use the same input order as the candidate, including on row ties.
   // An existing tree or an emitted step already has a concrete build side.
   [[nodiscard]] int64_t StepCost(JoinMask left, JoinMask right,

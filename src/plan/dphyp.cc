@@ -136,6 +136,7 @@ class DPhypEnumerator {
   DPhypEnumerator(const DPhypProblem& problem, DPhypLimits limits)
       : graph_(problem.graph),
         limits_(limits),
+        fixed_build_(problem.fixed_build),
         model_(problem.relations, problem.keys, problem.inputs),
         memo_(std::size_t{1} << problem.relations.size()) {}
 
@@ -208,12 +209,13 @@ class DPhypEnumerator {
       return false;
     }
     const Int128 children = Int128{memo_[left].cost} + memo_[right].cost;
-    const int64_t total = SaturatedEstimate(children + model_.StepCost(left, right));
+    const int64_t total = SaturatedEstimate(children + model_.StepCost(left, right, fixed_build_));
     return Retain(left | right, total, {.left = left, .right = right});
   }
 
   std::span<const JoinHyperedge> graph_;
   DPhypLimits limits_;
+  std::optional<BuildSide> fixed_build_;
   JoinCostModel model_;
   std::vector<DPhypEntry> memo_;
   DPhypResult result_;

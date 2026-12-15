@@ -487,6 +487,86 @@ TEST(PostUnnestingSearchTest, AResidualCanMakeTheInitialPlanCheaperThanEveryConn
     FAIL() << "expected both costs after a completed search";
   }
   EXPECT_LT(*region.initial_cost, *region.best_cost);
+  EXPECT_TRUE(region.initial_peak_bytes.has_value());
+  EXPECT_FALSE(region.best_peak_bytes.has_value());
+}
+
+TEST(PostUnnestingSearchTest, SessionBudgetBreaksAWorkTieOnlyWhenOneOrderFits) {
+  // Every key is unique. All orders tie on work. Building B retains its
+  // extra output column while C's build is already live.
+  constexpr ColumnId kA{1};
+  constexpr ColumnId kB{2};
+  constexpr ColumnId kC{3};
+  constexpr ColumnId kValue{4};
+  const auto table = FanoutCatalog().Find("people");
+  const auto scan = [&](ColumnId id) {
+    ScanNode input{.table = table, .table_name = "people", .fields = {0}, .ids = {id}};
+    if (id == kB) {
+      input.fields.push_back(1);
+      input.ids.push_back(kValue);
+    }
+    return std::make_shared<const LogicalNode>(std::move(input));
+  };
+  const auto input = [&](BuildSide side) {
+    const auto ab = std::make_shared<const LogicalNode>(
+        JoinNode{.left = scan(kA),
+                 .right = scan(kB),
+                 .keys = {{.left = {.id = kA, .name = "k"}, .right = {.id = kB, .name = "k"}}},
+                 .build = side});
+    return ResolveSubtreePositions(std::make_shared<const LogicalNode>(
+        JoinNode{.left = ab,
+                 .right = scan(kC),
+                 .keys = {{.left = {.id = kA, .name = "k"}, .right = {.id = kC, .name = "k"}}}}));
+  };
+  const auto wide = input(BuildSide::kRight);
+  const auto narrow = input(BuildSide::kLeft);
+  RowEstimates estimates;
+  JoinSearchDetails trace;
+  BindOptions options{
+      .join_order = JoinOrderSearch::kDPhyp, .batch_size = 1, .join_search_details = &trace};
+  for (const auto& root : {wide, narrow}) {
+    EXPECT_EQ(SearchJoinRegions(root, estimates, options, {}), root);
+  }
+  ASSERT_EQ(trace.regions.size(), 2U);
+  const auto above = trace.regions[0].initial_peak_bytes.value_or(-1);
+  const auto fits = trace.regions[1].initial_peak_bytes.value_or(-1);
+  ASSERT_GT(fits, 1);
+  ASSERT_GT(above, fits);
+
+  // The statement owns both resource settings. A region's work limits
+  // must not replace the unlimited session or its single-row batch.
+  trace = {};
+  EXPECT_EQ(SearchJoinRegions(wide, estimates, options, {}, {.memory_limit = fits}), wide);
+  ASSERT_EQ(trace.regions.size(), 1U);
+  EXPECT_EQ(trace.regions.front().initial_peak_bytes, above);
+  EXPECT_EQ(trace.regions.front().reason, JoinSearchReason::kEqualCost);
+  EXPECT_FALSE(trace.regions.front().best_peak_bytes.has_value());
+
+  for (const auto limit : {int64_t{1}, above}) {
+    trace = {};
+    options.memory_limit = limit;
+    EXPECT_EQ(SearchJoinRegions(wide, estimates, options, {}), wide);
+    ASSERT_EQ(trace.regions.size(), 1U);
+    EXPECT_EQ(trace.regions.front().reason, JoinSearchReason::kEqualCost);
+  }
+  trace = {};
+  options.memory_limit = fits;
+  const auto result = SearchJoinRegions(wide, estimates, options, {});
+  ASSERT_NE(result, wide);
+  ASSERT_EQ(trace.regions.size(), 1U);
+  const auto& region = trace.regions.front();
+  EXPECT_EQ(region.initial_peak_bytes, above);
+  ASSERT_TRUE(region.best_peak_bytes.has_value());
+  EXPECT_LE(region.best_peak_bytes, fits);
+  EXPECT_TRUE(region.initial_cost.has_value());
+  EXPECT_EQ(region.initial_cost, region.best_cost);
+  EXPECT_EQ(region.reason, JoinSearchReason::kBetterMemoryFit);
+  EXPECT_EQ(region.outcome, "reordered");
+  EXPECT_TRUE(region.retained);
+  EXPECT_FALSE(region.caused_fallback);
+  options.join_search_details = nullptr;
+  const auto untraced = SearchJoinRegions(wide, estimates, options, {});
+  EXPECT_EQ(Explain({.root = untraced}), Explain({.root = result}));
 }
 
 TEST(PostUnnestingSearchTest, DetailsSeparateDiscardedWinnersFromUnvisitedBranches) {
@@ -527,6 +607,8 @@ TEST(PostUnnestingSearchTest, DetailsSeparateDiscardedWinnersFromUnvisitedBranch
   ASSERT_TRUE(first.initial_cost.has_value());
   ASSERT_TRUE(first.best_cost.has_value());
   EXPECT_GT(first.initial_cost, first.best_cost);
+  EXPECT_TRUE(first.initial_peak_bytes.has_value());
+  EXPECT_TRUE(first.best_peak_bytes.has_value());
   EXPECT_FALSE(first.retained);
   EXPECT_FALSE(first.caused_fallback);
   EXPECT_EQ(failed.path, (std::vector<std::size_t>{1}));
@@ -534,9 +616,12 @@ TEST(PostUnnestingSearchTest, DetailsSeparateDiscardedWinnersFromUnvisitedBranch
   EXPECT_EQ(failed.reason, details.fallback_reason);
   EXPECT_EQ(failed.outcome, "no_plan");
   EXPECT_FALSE(failed.best_cost.has_value());
+  EXPECT_FALSE(failed.best_peak_bytes.has_value());
   EXPECT_EQ(skipped.path, (std::vector<std::size_t>{2}));
   EXPECT_EQ(skipped.outcome, "unvisited");
   EXPECT_EQ(skipped.reason, JoinSearchReason::kEarlierFallback);
+  EXPECT_FALSE(skipped.initial_peak_bytes.has_value());
+  EXPECT_FALSE(skipped.best_peak_bytes.has_value());
   EXPECT_EQ(skipped.inputs, 3U);
   EXPECT_EQ(skipped.work, 0U);
   EXPECT_EQ(first.work + failed.work, stats.work);

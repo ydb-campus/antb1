@@ -57,19 +57,24 @@ std::string PathJson(const std::vector<std::size_t>& path) {
   return JsonArray(path, [](std::size_t index) { return std::to_string(index); });
 }
 
-std::string CostJson(std::optional<int64_t> cost) { return cost ? std::to_string(*cost) : "null"; }
+std::string EstimateJson(std::optional<int64_t> value) {
+  return value ? std::to_string(*value) : "null";
+}
 
 std::string RegionJson(const plan::JoinRegionStats& region) {
   return std::format(
       R"({{"id": {}, "trial": {}, "path": {}, "outcome": {}, "stage": {}, "reason": {}, )"
       R"("has_deferred_order": {}, "retained": {}, "caused_fallback": {}, )"
       R"("inputs": {}, "joins": {}, "hyperedges": {}, "work": {}, "pairs": {}, "entries": {}, )"
-      R"("initial_cost": {}, "best_cost": {}, "search_ns": {}}})",
+      R"("initial_cost": {}, "best_cost": {}, "initial_peak_bytes": {}, "best_peak_bytes": {}, )"
+      R"("search_ns": {}}})",
       region.id, region.trial, PathJson(region.path), JsonString(region.outcome),
       JsonString(region.stage), JsonString(plan::JoinSearchReasonName(region.reason)),
       region.has_deferred_order, region.retained, region.caused_fallback, region.inputs,
       region.joins, region.hyperedges, region.work, region.pairs, region.entries,
-      CostJson(region.initial_cost), CostJson(region.best_cost), region.search_ns);
+      EstimateJson(region.initial_cost), EstimateJson(region.best_cost),
+      EstimateJson(region.initial_peak_bytes), EstimateJson(region.best_peak_bytes),
+      region.search_ns);
 }
 
 std::string BarrierJson(const plan::JoinBarrierStats& barrier) {

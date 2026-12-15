@@ -13,8 +13,6 @@
 #include <variant>
 #include <vector>
 
-#include <arrow/type.h>
-
 #include "antb1/common/check.h"
 #include "antb1/common/int128.h"
 #include "antb1/common/narrow.h"
@@ -26,6 +24,7 @@
 #include "inner_join_inputs.h"
 #include "join_cost.h"
 #include "join_graph.h"
+#include "join_memory.h"
 #include "join_order.h"
 #include "join_region.h"
 #include "join_statistics.h"
@@ -229,16 +228,12 @@ struct InnerGraph {
 
   // Match the binder's payload model. Direct aliases share one live value.
   void PricePayload() {
-    if (comparisons.empty()) {
-      return;
-    }
     std::map<ColumnId, std::size_t> positions;
     const auto remember = [&](ColumnId id) -> JoinCostColumn& {
       const auto [it, inserted] = positions.try_emplace(id, columns.size());
       if (inserted) {
-        const int64_t bits = ToArrow(inputs.Column(id).column.type)->bit_width();
-        columns.push_back(
-            {.relation = region.SourceOf(id).producer, .bytes = bits > 0 ? (bits + 7) / 8 : 32});
+        columns.push_back({.relation = region.SourceOf(id).producer,
+                           .bytes = JoinFieldBytes(inputs.Column(id).column.type)});
       }
       return columns[it->second];
     };
@@ -260,17 +255,287 @@ struct InnerGraph {
   }
 };
 
+// The conservative row count used when the executor chooses a build can
+// depend on how the subset was joined. Keep it separate from SubsetRows,
+// which can multiply independent divisors when estimating work.
+struct Estimate {
+  std::optional<int64_t> rows;
+  int64_t cost = 0;
+  JoinMemory memory;
+};
+
+struct Pricing {
+  const InnerGraph& g;
+  JoinCostModel& model;
+  int64_t ratio;
+  DPhypLimits limits;
+  std::vector<int64_t> widths;
+
+  int64_t Width(JoinMask mask) {
+    auto& width = widths[mask];
+    if (width < 0) {
+      width = model.PayloadBytes(mask);
+    }
+    return width;
+  }
+
+  Estimate Combine(JoinMask a, JoinMask b, const Estimate& left, const Estimate& right,
+                   BuildSide side, std::span<const std::size_t> crossing) {
+    const bool first = side == BuildSide::kLeft;
+    const auto& build = first ? left : right;
+    const auto& probe = first ? right : left;
+    const auto width = Width(first ? a : b);
+    const auto bytes = JoinBuildBytes(build.rows, width, JoinKind::kInner, side, !crossing.empty());
+    Estimate out;
+    if (left.rows && right.rows) {
+      out.rows = JoinRowsOf(g.keys, *left.rows, *right.rows, crossing);
+    }
+    out.cost = SaturatedEstimate(Int128{left.cost} + right.cost + model.StepCost(a, b, side));
+    const auto window = JoinProbeBytes(probe.rows, out.rows, width, JoinKind::kInner, side,
+                                       !crossing.empty(), limits.batch_size);
+    out.memory = CombineJoinMemory(build.memory, probe.memory, bytes, window);
+    return out;
+  }
+
+  Estimate Input() {
+    std::vector<Estimate> estimates(widths.size());
+    const auto& relations = g.inputs.relations;
+    for (std::size_t i = 0; i < relations.size(); ++i) {
+      estimates[JoinVertex(i)].rows = relations[i].rows;
+    }
+    std::size_t next = 0;
+    for (const auto& op : g.region.joins) {
+      std::vector<std::size_t> crossing(op.keys.size());
+      for (auto& index : crossing) {
+        index = next++;
+      }
+      estimates[op.left | op.right] = Combine(op.left, op.right, estimates[op.left],
+                                              estimates[op.right], op.node().build, crossing);
+    }
+    return estimates.back();
+  }
+
+  // Every legal split has a key and preserves the same M rows. The
+  // executor builds on the right, even if the subset model discounts
+  // several independent equalities and predicts a smaller left input.
+  bool ConstantRows() const {
+    const auto rows = g.inputs.relations.front().rows;
+    return rows.value_or(0) > 0 && g.keys.size() == g.graph.size() &&
+           std::ranges::all_of(g.inputs.relations,
+                               [&](const JoinRelation& r) { return r.rows == rows; }) &&
+           std::ranges::all_of(g.keys, [&](const JoinEdge& key) {
+             const auto a = key.a_domain.value_or(1);
+             const auto b = key.b_domain.value_or(1);
+             return a > 0 && b > 0 && std::max(a, b) == rows;
+           });
+  }
+
+  // If the largest leaf has M rows and every possible split has a
+  // divisor >= D, induction bounds a k-input subtree by M*ceil(M/D)^(k-1).
+  // Allow D=1 whenever a residual alone can connect a split.
+  bool AllFit() const {
+    if (!limits.memory_limit) {
+      return true;
+    }
+    int64_t rows = 1;
+    for (const auto& relation : g.inputs.relations) {
+      if (!relation.rows) {
+        return false;
+      }
+      rows = std::max(rows, *relation.rows);
+    }
+    int64_t divisor = g.graph.size() == g.keys.size() ? rows : 1;
+    for (const auto& key : g.keys) {
+      divisor = std::min(divisor, std::max(key.a_domain.value_or(1), key.b_domain.value_or(1)));
+    }
+    const auto factor = 1 + ((rows - 1) / std::max<int64_t>(1, divisor));
+    const auto joins = g.region.joins.size();
+    for (std::size_t i = 1; i < joins; ++i) {
+      rows = SaturatedEstimate(Int128{rows} * factor);
+    }
+    std::vector<int64_t> widths_by_input(g.inputs.relations.size());
+    Int128 width = 0;
+    for (const auto& field : g.columns) {
+      widths_by_input[field.relation] += field.bytes;
+      width += field.bytes;
+    }
+    const Int128 smallest = std::ranges::min(widths_by_input);
+    const Int128 table = JoinBuildBytes(rows, 0, JoinKind::kInner, BuildSide::kRight, true);
+    const auto emitted = SaturatedEstimate(Int128{rows} * factor);
+    const Int128 window = JoinProbeBytes(rows, emitted, 0, JoinKind::kInner, BuildSide::kRight,
+                                         true, limits.batch_size);
+    const Int128 batch = std::min(emitted, std::max<int64_t>(1, limits.batch_size));
+
+    // Along a probe path the builds are disjoint and exclude the terminal
+    // probe input. At most one of them can still be filling from a second
+    // streaming path (build.retained + T). That path excludes at least two
+    // inputs, and the table being filled has no probe window yet.
+    const auto tables = (table * joins) + ((width - smallest) * rows);
+    const auto streaming = (window * joins) + ((width - smallest) * batch);
+    const auto filling = (window * (joins - 1)) + ((width - (2 * smallest)) * (rows + batch));
+    return tables + std::max(streaming, filling) <= *limits.memory_limit;
+  }
+};
+
+// Pair discovery and search limits are shared with the one-entry search.
+// A child can be more expensive in isolation yet leave room for its parent's
+// build. Keep incomparable alternatives until their last possible use.
+struct MemorySearch {
+  struct Choice {
+    Estimate estimate;
+    DPhypSplit split;
+    const Choice* left = nullptr;
+    const Choice* right = nullptr;
+  };
+
+  Pricing& price;
+  DPhypResult result;
+  std::vector<std::vector<Choice>> memo;
+  bool uniform_keys = false;
+
+  bool Retain(JoinMask set, const Choice& next) {
+    auto& choices = memo[set];
+    const auto dominates = [&](const Estimate& a, const Estimate& b) {
+      return a.rows == b.rows &&
+             DominatesJoinOrder(a.cost, a.memory, b.cost, b.memory, price.limits.memory_limit);
+    };
+    if (std::ranges::any_of(
+            choices, [&](const Choice& c) { return dominates(c.estimate, next.estimate); })) {
+      return true;
+    }
+    result.entries -= std::erase_if(
+        choices, [&](const Choice& c) { return dominates(next.estimate, c.estimate); });
+    if (result.entries == price.limits.max_entries) {
+      result.status = DPhypStatus::kMemoLimit;
+      return false;
+    }
+    ++result.entries;
+    choices.push_back(next);
+    return true;
+  }
+
+  // The equalities enforced in each child span exactly the internal key
+  // classes of that set. Seed both classes before applying the crossing
+  // keys in emission order, so an inferred cycle cannot add a divisor.
+  void Crossing(JoinMask a, JoinMask b, std::vector<std::size_t>& crossing) const {
+    const auto& graph = price.g;
+    crossing.clear();
+    if (uniform_keys) {
+      // At least one key crosses, and the single-divisor estimate is
+      // identical for every nonempty selection of those keys.
+      crossing.push_back(0);
+      return;
+    }
+    IndependentKeys enforced;
+    for (const auto& key : graph.keys) {
+      const auto pair = JoinVertex(key.a) | JoinVertex(key.b);
+      if ((pair & a) == pair || (pair & b) == pair) {
+        enforced.Add(key);
+      }
+    }
+    for (std::size_t i = 0; i < graph.keys.size(); ++i) {
+      if (graph.graph[i].Crosses(a, b) && enforced.Add(graph.keys[i])) {
+        crossing.push_back(i);
+      }
+    }
+  }
+
+  bool Consider(JoinMask a, JoinMask b, const Choice& left, const Choice& right,
+                std::span<const std::size_t> crossing) {
+    if (result.work == price.limits.max_work) {
+      result.status = DPhypStatus::kWorkLimit;
+      return false;
+    }
+    ++result.work;
+    // Match Winner's normalization of a single unknown input.
+    const bool reverse = left.estimate.rows && !right.estimate.rows;
+    if (reverse) {
+      std::swap(a, b);
+    }
+    const auto& x = reverse ? right : left;
+    const auto& y = reverse ? left : right;
+    const auto side = ChooseBuildSide(x.estimate.rows, y.estimate.rows, price.ratio);
+    const auto estimate = price.Combine(a, b, x.estimate, y.estimate, side, crossing);
+    return Retain(
+        a | b, {.estimate = estimate, .split = {.left = a, .right = b}, .left = &x, .right = &y});
+  }
+
+  bool Visit(JoinMask a, JoinMask b, std::vector<std::size_t>& crossing) {
+    if (memo[a].empty() || memo[b].empty()) {
+      return true;
+    }
+    ++result.pairs;
+    Crossing(a, b, crossing);
+    // Buckets finish all smaller sets first. Appending to the parent's
+    // frontier cannot move or invalidate the saved child pointers.
+    for (const auto& x : memo[a]) {
+      for (const auto& y : memo[b]) {
+        if (!Consider(a, b, x, y, crossing) || !Consider(b, a, y, x, crossing)) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  void Save(JoinMask set, const Choice& choice) {
+    result.memo[set] = {.cost = choice.estimate.cost, .split = choice.split};
+    if (choice.left != nullptr) {
+      Save(choice.split.left, *choice.left);
+      Save(choice.split.right, *choice.right);
+    }
+  }
+
+  DPhypResult Solve() {
+    const auto& relations = price.g.inputs.relations;
+    memo.resize(price.widths.size());
+    const auto& keys = price.g.keys;
+    uniform_keys =
+        !keys.empty() && keys.size() == price.g.graph.size() &&
+        std::ranges::all_of(keys, [&](const JoinEdge& key) {
+          return key.a_domain == keys.front().a_domain && key.b_domain == keys.front().b_domain;
+        });
+    for (std::size_t i = 0; i < relations.size(); ++i) {
+      if (!Retain(JoinVertex(i), {.estimate = {.rows = relations[i].rows}})) {
+        return std::move(result);
+      }
+    }
+    const auto pairs = DiscoverDPhypPairs(relations.size(), price.g.graph, price.limits.max_work);
+    result.work = pairs.work;
+    if (!pairs.complete) {
+      result.status = DPhypStatus::kWorkLimit;
+      return std::move(result);
+    }
+    std::vector<std::size_t> crossing;
+    for (const auto& bucket : pairs.buckets) {
+      for (const auto& [a, b] : bucket) {
+        if (!Visit(a, b, crossing)) {
+          return std::move(result);
+        }
+      }
+    }
+    const auto best = std::ranges::min_element(memo.back(), [&](const Choice& a, const Choice& b) {
+      return BetterJoinOrder(a.estimate.cost, a.estimate.memory.peak, b.estimate.cost,
+                             b.estimate.memory.peak, price.limits.memory_limit);
+    });
+    if (best != memo.back().end()) {
+      result.status = DPhypStatus::kComplete;
+      result.memo.resize(memo.size());
+      Save(Narrow<JoinMask>(memo.size() - 1), *best);
+    }
+    return std::move(result);
+  }
+};
+
 struct Built {
   LogicalNodePtr root;
-  std::optional<int64_t> rows;
+  Estimate estimate;
 };
 
 struct Winner {
   const InnerGraph& g;
-  JoinCostModel& model;
+  Pricing& price;
   std::span<const DPhypEntry> memo;
-  int64_t ratio;
-  Int128 cost = 0;
   IndependentKeys enforced;
   JoinMask leaves = 0;
   std::vector<bool> accounted;
@@ -286,12 +551,12 @@ struct Winner {
       ANTB1_CHECK((leaves & set) == 0);
       leaves |= set;
       const auto i = Narrow<std::size_t>(std::bit_width(set) - 1);
-      return {.root = g.region.inputs[i], .rows = g.inputs.relations[i].rows};
+      return {.root = g.region.inputs[i], .estimate = {.rows = g.inputs.relations[i].rows}};
     }
     auto [a, b] = memo[set].split;
     auto left = Build(a);
     auto right = Build(b);
-    if (!right.rows && left.rows) {
+    if (!right.estimate.rows && left.estimate.rows) {
       // ChooseBuildSide keeps the right on unknown counts. Probe the unknown input.
       std::swap(left, right);
       std::swap(a, b);
@@ -333,23 +598,18 @@ struct Winner {
     if (join.keys.empty()) {
       ANTB1_CHECK(!join.residual.empty());
     }
-    join.build = ChooseBuildSide(left.rows, right.rows, ratio);
-    cost += model.StepCost(a, b, join.build);
-    // Unknown counts stay unknown through the join. Dividing a sentinel by a
-    // large domain could otherwise make an unknown subtree look cheap to build.
-    if (left.rows && right.rows) {
-      join.estimate = JoinRowsOf(g.keys, *left.rows, *right.rows, crossing);
-    }
-    const auto rows = join.estimate;
-    return {.root = std::make_shared<const LogicalNode>(std::move(join)), .rows = rows};
+    join.build = ChooseBuildSide(left.estimate.rows, right.estimate.rows, price.ratio);
+    const auto estimate = price.Combine(a, b, left.estimate, right.estimate, join.build, crossing);
+    join.estimate = estimate.rows;
+    return {.root = std::make_shared<const LogicalNode>(std::move(join)), .estimate = estimate};
   }
 
-  LogicalNodePtr Restore(const LogicalNodePtr& original) {
+  Built Rebuild() {
     const auto all = Narrow<JoinMask>(memo.size() - 1);
-    auto root = Build(all).root;
+    auto root = Build(all);
     ANTB1_CHECK(leaves == all);
     ANTB1_CHECK(std::ranges::all_of(accounted, [](bool done) { return done; }));
-    return g.inputs.Restore(g.region, original, std::move(root));
+    return root;
   }
 };
 
@@ -385,34 +645,54 @@ InnerJoinResult SearchInnerRegion(const LogicalNodePtr& root, JoinRegion& region
       .comparisons = g.comparisons, .columns = g.columns, .build_side_ratio = build_side_ratio};
   const auto cost_keys = g.CostKeys();
   JoinCostModel model(inputs->relations, cost_keys, payload);
-  Int128 cost = 0;
-  for (const auto& op : region.joins) {
-    cost += model.StepCost(op.left, op.right, op.node().build);
-  }
-  result.input_cost = SaturatedEstimate(cost);
+  Pricing price{.g = g,
+                .model = model,
+                .ratio = build_side_ratio,
+                .limits = limits,
+                .widths = std::vector<int64_t>(std::size_t{1} << region.inputs.size(), -1)};
+  const auto initial = price.Input();
+  result.input_cost = initial.cost;
+  result.input_peak_bytes = initial.memory.peak;
   result.inferred_keys = g.keys.size() - g.written_keys;
-  const auto search = SearchDPhyp(
-      {.relations = inputs->relations, .keys = cost_keys, .graph = g.graph, .inputs = payload},
-      limits);
+  // Preserve the work-only search for unlimited sessions. With a finite
+  // limit, proving every order fits removes memory from dominance, but
+  // differing row estimates can still affect an ancestor's build side.
+  const bool all_fit = price.AllFit();
+  if (all_fit) {
+    price.limits.memory_limit.reset();
+  }
+  DPhypProblem problem{
+      .relations = inputs->relations, .keys = cost_keys, .graph = g.graph, .inputs = payload};
+  if (limits.memory_limit && all_fit && price.ConstantRows()) {
+    problem.fixed_build = BuildSide::kRight;
+  }
+  const auto search = !limits.memory_limit || problem.fixed_build
+                          ? SearchDPhyp(problem, limits)
+                          : MemorySearch{.price = price}.Solve();
   result.search = search.status;
   result.pairs = search.pairs;
   result.entries = search.entries;
   result.work = search.work;
   if (search.status == DPhypStatus::kComplete) {
+    // Preserve J13's first comparison for an unlimited session. The
+    // emitted build can reprice a memo tie in either direction. A finite
+    // budget needs the executable peak even when the work estimate ties.
     result.best_cost = search.memo.back().cost;
-    if (result.best_cost < result.input_cost) {
-      Winner winner{.g = g,
-                    .model = model,
-                    .memo = search.memo,
-                    .ratio = build_side_ratio,
-                    .accounted = std::vector<bool>(g.spans.size())};
-      auto candidate = winner.Restore(root);
-      // Conservative single-divisor estimates at emission may change the build
-      // side from the subset model's prediction. Compare the actual choices.
-      result.best_cost = SaturatedEstimate(winner.cost);
-      if (result.best_cost < result.input_cost) {
-        result.root = std::move(candidate);
-      }
+    if (!limits.memory_limit && result.best_cost >= result.input_cost) {
+      return result;
+    }
+    Winner winner{.g = g,
+                  .price = price,
+                  .memo = search.memo,
+                  .accounted = std::vector<bool>(g.spans.size())};
+    auto candidate = winner.Rebuild();
+    // The work-only search can predict a different build side. Always
+    // compare the actual choices, including the original tree on a tie.
+    result.best_cost = candidate.estimate.cost;
+    result.best_peak_bytes = candidate.estimate.memory.peak;
+    if (BetterJoinOrder(result.best_cost, result.best_peak_bytes, result.input_cost,
+                        result.input_peak_bytes, limits.memory_limit)) {
+      result.root = inputs->Restore(region, root, std::move(candidate.root));
     }
   }
   return result;

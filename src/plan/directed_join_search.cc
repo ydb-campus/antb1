@@ -8,6 +8,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -24,6 +25,7 @@
 #include "join_conflicts.h"
 #include "join_cost.h"
 #include "join_graph.h"
+#include "join_memory.h"
 #include "join_region.h"
 #include "join_statistics.h"
 
@@ -45,6 +47,12 @@ struct Output {
   auto operator<=>(const Output&) const = default;
 };
 
+struct Plan {
+  Output output;
+  int64_t cost = 0;
+  JoinMemory memory;
+};
+
 // Group fields with identical lifetimes so a wide projection does not
 // add a per-column loop to every candidate split.
 struct Lifetime {
@@ -56,6 +64,7 @@ struct Lifetime {
 struct Width {
   int64_t words = 0;
   int64_t gather = 0;
+  int64_t bytes = 0;
 };
 
 struct Payload {
@@ -109,9 +118,11 @@ std::vector<Payload> DescribePayload(const JoinRegion& region, const InnerInputs
   std::map<Lifetime, Width> groups;
   for (const auto& [id, lifetime] : fields) {
     auto& total = groups[lifetime];
-    const auto width = FieldWidth(inputs.Column(id).column.type);
+    const auto type = inputs.Column(id).column.type;
+    const auto width = FieldWidth(type);
     total.words += width.words;
     total.gather += width.gather;
+    total.bytes += JoinFieldBytes(type);
   }
   std::vector<Payload> payload;
   payload.reserve(groups.size());
@@ -216,7 +227,7 @@ struct Operation {
   }
 
   int64_t Cost(const Output& left, const Output& right, const Output& output, BuildSide side,
-               const std::vector<Payload>& payload) const {
+               Width live) const {
     constexpr int64_t kUnknown = std::numeric_limits<int64_t>::max();
     const auto& build = side == BuildSide::kLeft ? left : right;
     const auto& probe = side == BuildSide::kLeft ? right : left;
@@ -261,15 +272,6 @@ struct Operation {
     // A preserved build (including left-build SEMI or ANTI) gathers
     // its own rows. A hidden right witness contributes no output fields.
     if (traits.outputs_right || EmitsBuildRows(kind, side)) {
-      const auto spent = left.used | right.used;
-      Width live;
-      for (const auto& [life, width] : payload) {
-        // GatherBuild reads retained keys too, even on their last use.
-        if ((life.source & build.visible) != 0 && (life.consumers & ~spent) != 0) {
-          live.words += width.words;
-          live.gather += width.gather;
-        }
-      }
       // The base charge covers one word of the build key. Price the
       // rest of a wide or composite key just like other live columns.
       if (!keys.empty()) {
@@ -279,6 +281,37 @@ struct Operation {
       work += (Int128{held} * live.words) + (Int128{gathered} * live.gather);
     }
     return SaturatedEstimate(work);
+  }
+
+  Plan Combine(const Plan& left, const Plan& right, BuildSide side, std::size_t index,
+               const std::vector<Payload>& payload, int64_t batch_size) const {
+    const auto& build = side == BuildSide::kLeft ? left : right;
+    const auto& probe = side == BuildSide::kLeft ? right : left;
+    const auto spent = left.output.used | right.output.used;
+    Width live;
+    for (const auto& [life, width] : payload) {
+      // Include keys even on their last use. A hidden witness can still
+      // need payload to evaluate the residual, though it emits none.
+      if ((life.source & build.output.visible) != 0 && (life.consumers & ~spent) != 0) {
+        live.words += width.words;
+        live.gather += width.gather;
+        live.bytes += width.bytes;
+      }
+    }
+    const auto output = Produce(left.output, right.output, side, index);
+    const auto step = Cost(left.output, right.output, output, side, live);
+    auto bytes = JoinBuildBytes(build.output.rows, live.bytes, kind, side, !keys.empty());
+    int64_t window = 0;
+    if (Traits(kind).one_row) {
+      // The repeated values are allocated before preparing the probe.
+      bytes = SaturatedEstimate(bytes + (Int128{std::max<int64_t>(batch_size, 1)} * live.bytes));
+    } else {
+      window = JoinProbeBytes(probe.output.rows, output.rows, live.bytes, kind, side, !keys.empty(),
+                              batch_size);
+    }
+    return {.output = output,
+            .cost = SaturatedEstimate(Int128{left.cost} + right.cost + step),
+            .memory = CombineJoinMemory(build.memory, probe.memory, bytes, window)};
   }
 };
 
@@ -360,33 +393,33 @@ struct Problem {
     return JoinSearchReason::kNone;
   }
 
-  int64_t InputCost() const {
-    std::vector<Output> outputs_by_set(std::size_t{1} << region.inputs.size());
+  Plan InputPlan(int64_t batch_size) const {
+    std::vector<Plan> plans(std::size_t{1} << region.inputs.size());
     for (std::size_t i = 0; i < region.inputs.size(); ++i) {
-      outputs_by_set[JoinVertex(i)] = {.visible = JoinVertex(i), .rows = inputs.relations[i].rows};
+      plans[JoinVertex(i)].output = {.visible = JoinVertex(i), .rows = inputs.relations[i].rows};
     }
-    Int128 cost = 0;
     for (std::size_t i = 0; i < operations.size(); ++i) {
       const auto& op = region.joins[i];
-      const auto& left = outputs_by_set[op.left];
-      const auto& right = outputs_by_set[op.right];
-      const auto side = operations[i].Executable(op.node().build, right.streaming);
-      const auto output = operations[i].Produce(left, right, side, i);
-      outputs_by_set[op.left | op.right] = output;
-      cost += operations[i].Cost(left, right, output, side, payload);
+      const auto& left = plans[op.left];
+      const auto& right = plans[op.right];
+      const auto side = operations[i].Executable(op.node().build, right.output.streaming);
+      plans[op.left | op.right] = operations[i].Combine(left, right, side, i, payload, batch_size);
     }
-    return SaturatedEstimate(cost);
+    return plans.back();
   }
 };
 
 struct Choice {
-  int64_t cost = 0;
+  Plan plan;
   std::size_t index = 0;  // input for a leaf, operator otherwise
-  Rows rows;
   BuildSide build = BuildSide::kRight;
   bool reversed = false;
   const Choice* left = nullptr;
   const Choice* right = nullptr;
+
+  // Only entries with identical output properties compete for a place
+  // on the same work and memory frontier.
+  bool operator<(const Choice& other) const { return plan.output < other.plan.output; }
 };
 
 struct Search {
@@ -396,23 +429,32 @@ struct Search {
   DirectedJoinResult& result;
   // The enumerator completes each size before visiting its parents. References
   // to the chosen children remain stable for the lifetime of this search.
-  std::vector<std::map<Output, Choice>> memo;
+  std::vector<std::multiset<Choice>> memo;
 
-  bool Retain(JoinMask set, const Output& properties, const Choice& plan) {
+  bool Retain(JoinMask set, const Choice& choice) {
     auto& entries = memo[set];
-    const auto prior = entries.find(properties);
-    if (prior != entries.end()) {
-      if (plan.cost < prior->second.cost) {
-        prior->second = plan;
-      }
+    const auto [first, last] = entries.equal_range(choice);
+    const auto dominates = [&](const Plan& a, const Plan& b) {
+      return DominatesJoinOrder(a.cost, a.memory, b.cost, b.memory, limits.memory_limit);
+    };
+    if (std::ranges::any_of(
+            first, last, [&](const Choice& other) { return dominates(other.plan, choice.plan); })) {
       return true;
+    }
+    for (auto it = first; it != last;) {
+      if (dominates(choice.plan, it->plan)) {
+        it = entries.erase(it);
+        --result.entries;
+      } else {
+        ++it;
+      }
     }
     if (result.entries == limits.max_entries) {
       result.search = DPhypStatus::kMemoLimit;
       return false;
     }
     ++result.entries;
-    entries.emplace(properties, plan);
+    entries.insert(last, choice);
     return true;
   }
 
@@ -429,8 +471,10 @@ struct Search {
   }
 
   bool Combine(JoinMask a, JoinMask b) {
-    for (const auto& [x, left] : memo[a]) {
-      for (const auto& [y, right] : memo[b]) {
+    for (const auto& left : memo[a]) {
+      const auto& x = left.plan.output;
+      for (const auto& right : memo[b]) {
+        const auto& y = right.plan.output;
         // Charge an attempted orientation even if the directed edge forbids it.
         if (result.work == limits.max_work) {
           result.search = DPhypStatus::kWorkLimit;
@@ -460,20 +504,17 @@ struct Search {
             continue;
           }
           const auto side = op.Build(x, y, ratio);
-          const auto output = op.Produce(x, y, side, i);
-          const int64_t cost = SaturatedEstimate(Int128{left.cost} + right.cost +
-                                                 op.Cost(x, y, output, side, problem.payload));
+          const auto plan =
+              op.Combine(left.plan, right.plan, side, i, problem.payload, limits.batch_size);
           if ((a | b) == memo.size() - 1) {
             ++result.complete_orders;
           }
-          if (!Retain(a | b, output,
-                      {.cost = cost,
-                       .index = i,
-                       .rows = output.rows,
-                       .build = side,
-                       .reversed = reversed,
-                       .left = &left,
-                       .right = &right})) {
+          if (!Retain(a | b, {.plan = plan,
+                              .index = i,
+                              .build = side,
+                              .reversed = reversed,
+                              .left = &left,
+                              .right = &right})) {
             return false;
           }
         }
@@ -486,8 +527,8 @@ struct Search {
     const auto n = problem.region.inputs.size();
     for (std::size_t i = 0; i < n; ++i) {
       const auto rows = problem.inputs.relations[i].rows;
-      if (!Retain(JoinVertex(i), {.visible = JoinVertex(i), .rows = rows},
-                  {.index = i, .rows = rows})) {
+      if (!Retain(JoinVertex(i),
+                  {.plan = {.output = {.visible = JoinVertex(i), .rows = rows}}, .index = i})) {
         return nullptr;
       }
     }
@@ -509,9 +550,11 @@ struct Search {
       }
     }
     const Choice* best = nullptr;
-    for (const auto& [properties, choice] : memo.back()) {
-      ANTB1_CHECK(properties.used == JoinVertex(n - 1) - 1);
-      if (best == nullptr || choice.cost < best->cost) {
+    for (const auto& choice : memo.back()) {
+      ANTB1_CHECK(choice.plan.output.used == JoinVertex(n - 1) - 1);
+      if (best == nullptr ||
+          BetterJoinOrder(choice.plan.cost, choice.plan.memory.peak, best->plan.cost,
+                          best->plan.memory.peak, limits.memory_limit)) {
         best = &choice;
       }
     }
@@ -525,34 +568,34 @@ struct Winner {
   JoinMask leaves = 0;
   JoinMask used = 0;
 
-  LogicalNodePtr Build(const Choice& plan) {
+  LogicalNodePtr Build(const Choice& choice) {
     const auto& region = problem.region;
-    const auto bit = JoinVertex(plan.index);
-    if (plan.left == nullptr) {
+    const auto bit = JoinVertex(choice.index);
+    if (choice.left == nullptr) {
       ANTB1_CHECK((leaves & bit) == 0);
       leaves |= bit;
-      return region.inputs[plan.index];
+      return region.inputs[choice.index];
     }
     ANTB1_CHECK((used & bit) == 0);
     used |= bit;
-    const auto& op = problem.operations[plan.index];
-    const auto& original = region.joins[plan.index].node();
+    const auto& op = problem.operations[choice.index];
+    const auto& original = region.joins[choice.index].node();
     JoinNode join{.kind = op.kind,
-                  .left = Build(*plan.left),
-                  .right = Build(*plan.right),
+                  .left = Build(*choice.left),
+                  .right = Build(*choice.right),
                   .mark = original.mark,
-                  .build = plan.build,
-                  .estimate = plan.rows,
+                  .build = choice.build,
+                  .estimate = choice.plan.output.rows,
                   .span = original.span};
     if (Traits(op.kind).pads_right) {
-      join.left_input_estimate = plan.left->rows;
-      join.right_input_estimate = plan.right->rows;
+      join.left_input_estimate = choice.left->plan.output.rows;
+      join.right_input_estimate = choice.right->plan.output.rows;
     }
     for (const auto& key : op.keys) {
       const auto& a = problem.inputs.Column(key.a_key).column;
       const auto& b = problem.inputs.Column(key.b_key).column;
-      join.keys.push_back({.left = plan.reversed ? b : a,
-                           .right = plan.reversed ? a : b,
+      join.keys.push_back({.left = choice.reversed ? b : a,
+                           .right = choice.reversed ? a : b,
                            .null_equal = key.null_equal});
     }
     for (const auto& expr : original.residual) {
@@ -595,12 +638,16 @@ DirectedJoinResult SearchDirectedRegion(const LogicalNodePtr& root, const JoinRe
     return result;
   }
   result.hyperedges = problem.graph.size();
-  result.input_cost = problem.InputCost();
+  const auto input = problem.InputPlan(limits.batch_size);
+  result.input_cost = input.cost;
+  result.input_peak_bytes = input.memory.peak;
   Search search{.problem = problem, .ratio = build_side_ratio, .limits = limits, .result = result};
   search.memo.resize(std::size_t{1} << region.inputs.size());
   if (const auto* best = search.Solve()) {
-    result.best_cost = best->cost;
-    if (best->cost < result.input_cost) {
+    result.best_cost = best->plan.cost;
+    result.best_peak_bytes = best->plan.memory.peak;
+    if (BetterJoinOrder(result.best_cost, result.best_peak_bytes, result.input_cost,
+                        result.input_peak_bytes, limits.memory_limit)) {
       Winner winner{.problem = problem};
       auto tree = winner.Build(*best);
       ANTB1_CHECK(winner.leaves == search.memo.size() - 1);

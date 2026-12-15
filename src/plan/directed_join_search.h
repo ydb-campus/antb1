@@ -20,6 +20,8 @@ struct DirectedJoinResult {
   std::size_t hyperedges = 0;                         // includes alternative anchors for ONE-ROW
   int64_t input_cost = -1;
   int64_t best_cost = -1;
+  int64_t input_peak_bytes = -1;
+  int64_t best_peak_bytes = -1;
   std::size_t pairs = 0;
   std::size_t work = 0;
   std::size_t entries = 0;
