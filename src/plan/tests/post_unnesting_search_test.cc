@@ -142,8 +142,11 @@ TEST(PostUnnestingSearchTest, AggregateReadsThroughSortFilterAndComputeUntilAPro
   const auto* agg = std::get_if<AggregateNode>(bound->root.get());
   ASSERT_NE(agg, nullptr) << Explain(*bound);
   ASSERT_EQ(agg->aggregates.size(), 1U);
-  ASSERT_TRUE(agg->aggregates.front().arg.has_value());
-  const auto& arg = *agg->aggregates.front().arg;
+  const auto& argument = agg->aggregates.front().arg;
+  if (!argument.has_value()) {
+    FAIL() << "COUNT(DISTINCT) must have an argument";
+  }
+  const auto& arg = *argument;
   // Both operators read the computed value, keeping the filter above the join.
   const auto filter = std::make_shared<const LogicalNode>(FilterNode{
       .input = agg->input, .predicates = {{.kind = Predicate::Kind::kIsNotNull, .column = arg}}});
