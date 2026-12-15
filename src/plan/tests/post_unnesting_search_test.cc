@@ -75,13 +75,25 @@ TEST(PostUnnestingSearchTest, OnlyDPhypDefersTheCostSearch) {
   }
 }
 
-TEST(PostUnnestingSearchTest, AggregateReadsOnlyItsInputAfterInnerReordering) {
+TEST(PostUnnestingSearchTest, AggregateReadsOnlyItsInputAfterReordering) {
   const auto catalog = FanoutCatalog();
   const std::string from = " FROM picked c JOIN people a ON c.k = a.v JOIN trips b ON a.k = b.k";
-  for (const bool grouped : {false, true}) {
-    SCOPED_TRACE(grouped);
-    const auto stmt = sql::Parse(grouped ? "SELECT b.v, COUNT(*)" + from + " GROUP BY b.v"
-                                         : "SELECT COUNT(DISTINCT b.v)" + from);
+  struct Case {
+    std::string sql;
+    int depth = 1;
+    JoinKind outer = JoinKind::kInner;
+  };
+  for (const auto& test :
+       {Case{.sql = "SELECT COUNT(DISTINCT b.v)" + from},
+        // GROUP BY has a final select-list Project.
+        Case{.sql = "SELECT b.v, COUNT(*)" + from + " GROUP BY b.v", .depth = 2},
+        // The selective inner join moves below LEFT, changing the layout even
+        // though the aggregate still reads only the nullable field.
+        Case{.sql = "SELECT COUNT(b.v) FROM people a LEFT JOIN trips b ON a.k = b.k "
+                    "JOIN picked c ON a.v = c.k",
+             .outer = JoinKind::kLeft}}) {
+    SCOPED_TRACE(test.sql);
+    const auto stmt = sql::Parse(test.sql);
     ASSERT_TRUE(stmt.has_value()) << stmt.error().message;
     JoinSearchStats stats;
     const BindOptions options{.join_order = JoinOrderSearch::kDPhyp,
@@ -96,14 +108,12 @@ TEST(PostUnnestingSearchTest, AggregateReadsOnlyItsInputAfterInnerReordering) {
     EXPECT_EQ(PositionMismatch(*plan), std::nullopt);
     EXPECT_EQ(PositionMismatch(retry), std::nullopt);
 
-    // GROUP BY has a final select-list Project. Neither aggregate needs a
-    // permutation below it to put the reordered join back in the seed order.
-    const int depth = grouped ? 2 : 1;
-    const auto* input = testing::Down(*plan->root, depth);
-    const auto* seed = testing::Down(*retry.root, depth);
+    const auto* input = testing::Down(*plan->root, test.depth);
+    const auto* seed = testing::Down(*retry.root, test.depth);
     const auto* join = std::get_if<JoinNode>(input);
     ASSERT_NE(join, nullptr) << Explain(*plan);
     ASSERT_NE(seed, nullptr);
+    EXPECT_EQ(join->kind, test.outer);
     EXPECT_NE(OutputIds(*input), OutputIds(*seed));
     EXPECT_EQ(join->needed_above.size(), 1U);
 
@@ -111,8 +121,77 @@ TEST(PostUnnestingSearchTest, AggregateReadsOnlyItsInputAfterInnerReordering) {
     const auto again = Optimize(*plan, options, &retry);
     ASSERT_TRUE(again.ok()) << again.status();
     EXPECT_EQ(Explain(*again), Explain(*plan));
+    EXPECT_EQ(PositionMismatch(*again), std::nullopt);
     EXPECT_EQ(stats.changed, 0U);
     EXPECT_EQ(retry.root, nullptr);
+  }
+}
+
+TEST(PostUnnestingSearchTest, AggregateReadsThroughSortFilterAndComputeUntilAProject) {
+  const auto stmt = sql::Parse(
+      "SELECT COUNT(DISTINCT CASE WHEN b.v < a.k THEN b.v END) "
+      "FROM picked c JOIN people a ON c.k = a.v "
+      "JOIN trips b ON a.k = b.k");
+  ASSERT_TRUE(stmt.has_value()) << stmt.error().message;
+  JoinSearchStats stats;
+  const BindOptions options{.join_order = JoinOrderSearch::kDPhyp,
+                            .memory_limit = 1'000'000,
+                            .join_search_stats = &stats};
+  const auto bound = Bind(*stmt, FanoutCatalog(), options);
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto* agg = std::get_if<AggregateNode>(bound->root.get());
+  ASSERT_NE(agg, nullptr) << Explain(*bound);
+  ASSERT_EQ(agg->aggregates.size(), 1U);
+  ASSERT_TRUE(agg->aggregates.front().arg.has_value());
+  const auto& arg = *agg->aggregates.front().arg;
+  // Both operators read the computed value, keeping the filter above the join.
+  const auto filter = std::make_shared<const LogicalNode>(FilterNode{
+      .input = agg->input, .predicates = {{.kind = Predicate::Kind::kIsNotNull, .column = arg}}});
+  const auto sort =
+      std::make_shared<const LogicalNode>(SortNode{.input = filter, .keys = {{.column = arg}}});
+  for (const bool project : {false, true}) {
+    SCOPED_TRACE(project);
+    auto top = *agg;
+    top.input = sort;
+    if (project) {
+      top.input = std::make_shared<const LogicalNode>(
+          ProjectNode{.input = sort, .columns = {arg}, .ids = {arg.id}});
+    }
+    const auto seed = ResolvePositions(
+        {.root = std::make_shared<const LogicalNode>(top), .output = bound->output});
+    stats = {};
+    LogicalPlan retry;
+    const auto plan = Optimize(seed, options, &retry);
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    ASSERT_EQ(stats.changed, 1U) << Explain(*plan);
+    EXPECT_EQ(PositionMismatch(*plan), std::nullopt);
+    ASSERT_NE(retry.root, nullptr);
+    EXPECT_EQ(PositionMismatch(retry), std::nullopt);
+    // Compare with the order at search entry, after pruning unused scan columns.
+    const auto* initial = testing::FirstJoin(retry);
+    ASSERT_NE(initial, nullptr);
+    const auto order = OutputIds(*initial);
+    const auto* sorted = std::get_if<SortNode>(testing::Down(*plan->root, project ? 2 : 1));
+    ASSERT_NE(sorted, nullptr) << Explain(*plan);
+    const auto* filtered = std::get_if<FilterNode>(sorted->input.get());
+    ASSERT_NE(filtered, nullptr);
+    const auto* computed = std::get_if<ComputeNode>(filtered->input.get());
+    ASSERT_NE(computed, nullptr);
+    if (project) {
+      const auto* restore = std::get_if<ProjectNode>(computed->input.get());
+      ASSERT_NE(restore, nullptr) << Explain(*plan);
+      EXPECT_EQ(restore->ids, order);
+      EXPECT_NE(OutputIds(*restore->input), order);
+    } else {
+      ASSERT_TRUE(std::holds_alternative<JoinNode>(*computed->input)) << Explain(*plan);
+      EXPECT_NE(OutputIds(*computed->input), order);
+    }
+    stats = {};
+    const auto again = Optimize(*plan, options);
+    ASSERT_TRUE(again.ok()) << again.status();
+    EXPECT_EQ(stats.changed, 0U);
+    EXPECT_EQ(Explain(*again), Explain(*plan));
+    EXPECT_EQ(PositionMismatch(*again), std::nullopt);
   }
 }
 
