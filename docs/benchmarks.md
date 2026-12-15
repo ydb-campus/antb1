@@ -462,6 +462,10 @@ A `reason` of `better_memory_fit` means only one order fits the session limit.
 Within either budget class lower work wins and a tie retains the original order.
 The [peak estimates](adr/0044-dphyp-join-order.md#j14-overlapping-build-memory) cover one
 region. Compare them with the measured session `peak_memory` and `retried` separately.
+The estimate precedes final column pruning. For example, an aggregate
+[can consume a reordered join directly](dphyp-comparison.md#j15-filtered-inner-joins-and-aggregate-inputs).
+Its measured peak can fall even if the estimated cost includes all the columns needed
+to restore the previous order.
 Without a memory limit, an inner search skips reconstruction if its memo finds no work
 saving. In that case `best_cost` is the memo estimate and `best_peak_bytes` is `null`.
 

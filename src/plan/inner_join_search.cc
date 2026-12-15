@@ -630,7 +630,9 @@ InnerJoinResult SearchInnerRegion(const LogicalNodePtr& root, JoinRegion& region
                                   DPhypLimits limits) {
   InnerJoinResult result{.root = root};
   NumberForSearch(region);
-  const auto inputs = DescribeInnerInputs(region, estimates, &result.reason);
+  const auto filters =
+      region.joins.size() > 1 ? ScanFilterMode::kDistinctDomains : ScanFilterMode::kStrongest;
+  const auto inputs = DescribeInnerInputs(region, estimates, &result.reason, filters);
   if (!inputs) {
     return result;
   }

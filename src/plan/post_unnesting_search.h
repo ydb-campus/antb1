@@ -22,6 +22,7 @@ bool HasJoinOrder(const LogicalNodePtr& node, JoinOrderSource source);
 
 // Search maximal safe regions after unnesting. Use the existing tree for
 // ties or exhausted budgets. Protected producers are opaque on sharing retries.
+// As with other rewrites, read columns by id until Optimize resolves positions.
 LogicalNodePtr SearchJoinRegions(const LogicalNodePtr& root, RowEstimates& estimates,
                                  const BindOptions& options,
                                  const std::set<const LogicalNode*>& preserve,

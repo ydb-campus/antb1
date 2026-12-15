@@ -371,7 +371,7 @@ struct RegionSearch {
     return node;
   }
 
-  LogicalNodePtr Visit(const LogicalNodePtr& node, bool start = true) {
+  LogicalNodePtr Visit(const LogicalNodePtr& node, bool start = true, bool by_id = false) {
     if (stats.NeedsLegacyPlan()) {
       if (trace != nullptr) {
         trace->Inventory(node, kEarlierFallback);
@@ -384,6 +384,17 @@ struct RegionSearch {
     const bool project = DirectProject(node) != nullptr;
     if (start && StartsRegion(node)) {
       if (auto result = Attempt(node)) {
+        // An aggregate reads by column id and defines a new output order. A
+        // generated permutation would make Prune keep every build field alive.
+        // Leave aliases, partial projections and the public result intact.
+        if (by_id && !project) {
+          const auto* restore = DirectProject(result);
+          if (restore != nullptr &&
+              std::ranges::equal(restore->columns, restore->ids, {}, &BoundColumn::id) &&
+              restore->ids.size() == OutputIds(*restore->input).size()) {
+            return restore->input;
+          }
+        }
         return result;
       }
       ++stats.declined;
@@ -401,6 +412,11 @@ struct RegionSearch {
       }
       return node;
     }
+    const bool child_by_id = std::holds_alternative<AggregateNode>(*node) ||
+                             std::holds_alternative<GroupAggregateNode>(*node) ||
+                             (by_id && (std::holds_alternative<FilterNode>(*node) ||
+                                        std::holds_alternative<ComputeNode>(*node) ||
+                                        std::holds_alternative<SortNode>(*node)));
     auto inputs = InputsOf(*node);
     bool changed = false;
     for (std::size_t i = 0; i < inputs.size(); ++i) {
@@ -409,7 +425,7 @@ struct RegionSearch {
         if (trace != nullptr) {
           trace->path.push_back(i);
         }
-        auto next = Visit(input, !project);
+        auto next = Visit(input, !project, child_by_id);
         if (trace != nullptr) {
           trace->path.pop_back();
         }

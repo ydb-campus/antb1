@@ -5,10 +5,12 @@
 #include <cstdint>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
 #include <span>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <variant>
@@ -373,7 +375,7 @@ int64_t PredicateRows(int64_t rows, const Predicate& predicate, const ColumnRang
   return rows;
 }
 
-int64_t RowEstimates::FilteredScanRows(const LogicalNode& node, int64_t rows) {
+int64_t RowEstimates::FilteredScanRows(const LogicalNode& node, int64_t rows, ScanFilterMode mode) {
   const LogicalNode* input = &node;
   while (const auto* filter = std::get_if<FilterNode>(input)) {
     input = filter->input.get();
@@ -383,8 +385,11 @@ int64_t RowEstimates::FilteredScanRows(const LogicalNode& node, int64_t rows) {
     return rows;
   }
   int64_t kept = rows;
-  // Use the strongest single restriction across the stack. Adjacent filters can constrain
-  // the same rows, so applying their selectivities independently can overstate the reduction.
+  // Every predicate caps the estimate. For discrete restrictions, also combine
+  // distinct domains. Treat fields with indistinguishable bounds and domain
+  // size as potentially correlated, even if they have different column ids.
+  using Domain = std::tuple<std::optional<Int128>, std::optional<Int128>, int64_t>;
+  std::map<Domain, int64_t> factors;
   for (const LogicalNode* current = &node; current != input;) {
     const auto& filter = std::get<FilterNode>(*current);
     for (const Predicate& predicate : filter.predicates) {
@@ -400,10 +405,28 @@ int64_t RowEstimates::FilteredScanRows(const LogicalNode& node, int64_t rows) {
       }
       const int field = scan->fields[Narrow<std::size_t>(at - scan->ids.begin())];
       const auto range = Range(scan->table, field);
-      kept = std::min(
-          kept, PredicateRows(rows, predicate, range, ColumnDomain(*scan->table, field, range)));
+      const auto domain = ColumnDomain(*scan->table, field, range);
+      const auto count = PredicateRows(rows, predicate, range, domain);
+      kept = std::min(kept, count);
+      const auto size = domain.value_or(0);
+      if (mode == ScanFilterMode::kDistinctDomains && size > 0 &&
+          (predicate.kind == Predicate::Kind::kIn ||
+           (predicate.kind == Predicate::Kind::kCompare && predicate.op == CompareOp::kEq))) {
+        auto& strongest =
+            factors.try_emplace(Domain{range.min, range.max, size}, rows).first->second;
+        strongest = std::min(strongest, count);
+      }
     }
     current = filter.input.get();
+  }
+  // Domain order fixes rounding across predicate order, aliases and
+  // filter stacks. A positive estimate must not round down to an empty scan.
+  if (kept > 0 && factors.size() > 1) {
+    int64_t combined = rows;
+    for (const auto& [domain, count] : factors) {
+      combined = std::max<int64_t>(1, SaturatedEstimate((Int128{combined} * count) / rows));
+    }
+    kept = std::min(kept, combined);
   }
   return kept;
 }
