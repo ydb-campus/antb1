@@ -385,8 +385,8 @@ class Reach {
       const sql::CommonTableExpr* cte = frame.Find(AsciiLower(ref->name));
       if (cte != nullptr) {
         // Check a CTE once but include its subtree at every reference, even
-        // when a later one is inside a subquery expression. Keep a reference
-        // to the value since walking the body may rehash the map.
+        // when a later one is inside a subquery expression. Walking the body
+        // may rehash the map. References to its values survive a rehash.
         const auto [entry, first] = max_from_.try_emplace(cte, 0);
         auto& width = entry->second;
         if (first) {

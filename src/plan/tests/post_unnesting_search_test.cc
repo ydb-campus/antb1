@@ -294,6 +294,12 @@ TEST(PostUnnestingSearchTest, OutermostSliceOpensEachInputOnceAndUsesTheFinalOrd
             .sql = std::format(
                 "SELECT k FROM ({} UNION ALL SELECT k FROM 'visits') q WHERE k = 1 LIMIT 1", three),
             .tables = 4},
+        // A computed tag stays hidden behind the projection. If it becomes
+        // visible, this filter could prune the only multiway arm (ADR 0044).
+        Case{.sql = "SELECT k FROM (SELECT a.k, CAST(2 AS BIGINT) AS tag FROM 'people' a "
+                    "JOIN 'trips' b ON a.k = b.k JOIN 'picked' c ON a.v = c.k "
+                    "UNION ALL SELECT k, v FROM 'visits') q WHERE tag = 3 LIMIT 1",
+             .tables = 4},
         Case{.sql = std::format("SELECT k FROM ({}) q{} OFFSET 1", three, exists), .tables = 4},
         Case{.sql = std::format("WITH q AS ({}) SELECT k FROM q{} LIMIT 1", three, exists),
              .tables = 4}}) {

@@ -1555,11 +1555,12 @@ Compare `explain --join-order dpccp` and `explain --join-order dphyp` on the sam
 its plan changed. The search can run below a sort. As with any change of plan, rows tied on all
 `ORDER BY` keys may appear in a different order. Include a unique tie-breaker when comparing ordered
 results. An outermost LIMIT (including LIMIT 0) or positive OFFSET stops search for the whole
-statement. The planner can then bind multiway joins directly with `dpccp`, even with a UNION ALL
-without literal outputs or a subquery expression containing only scans and binary joins.
-It still validates every reachable block. If removing a union arm or a subquery could affect
-the chosen order or a key scan, the planner keeps the provisional pass. OFFSET 0 alone has no
-effect. A limit inside a subquery can stop search there while other branches remain eligible.
+statement. The planner can then bind multiway joins directly with `dpccp`. It keeps the
+provisional pass if a subquery expression reaches a FROM list of three or more inputs,
+or if a UNION ALL reaches such a list and at least one arm projects a literal. For example,
+a tagged union of two scans still allows a single bind for a multiway join elsewhere.
+The planner validates every reachable block. OFFSET 0 alone has no effect. A limit inside
+a subquery can stop search there while other branches remain eligible.
 Use [`bench --plan-stats --join-search-details`](benchmarks.md#diagnosing-join-search) to identify
 the region or barrier that triggered a planning fallback and see which alternative orders survived.
 
