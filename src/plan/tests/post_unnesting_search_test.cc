@@ -75,6 +75,183 @@ TEST(PostUnnestingSearchTest, OnlyDPhypDefersTheCostSearch) {
   }
 }
 
+TEST(PostUnnestingSearchTest, AggregateReadsOnlyItsInputAfterReordering) {
+  const auto catalog = FanoutCatalog();
+  const std::string from = " FROM picked c JOIN people a ON c.k = a.v JOIN trips b ON a.k = b.k";
+  struct Case {
+    std::string sql;
+    int depth = 1;
+    JoinKind outer = JoinKind::kInner;
+  };
+  for (const auto& test :
+       {Case{.sql = "SELECT COUNT(DISTINCT b.v)" + from},
+        // GROUP BY has a final select-list Project.
+        Case{.sql = "SELECT b.v, COUNT(*)" + from + " GROUP BY b.v", .depth = 2},
+        // The selective inner join moves below LEFT, changing the layout even
+        // though the aggregate still reads only the nullable field.
+        Case{.sql = "SELECT COUNT(b.v) FROM people a LEFT JOIN trips b ON a.k = b.k "
+                    "JOIN picked c ON a.v = c.k",
+             .outer = JoinKind::kLeft}}) {
+    SCOPED_TRACE(test.sql);
+    const auto stmt = sql::Parse(test.sql);
+    ASSERT_TRUE(stmt.has_value()) << stmt.error().message;
+    JoinSearchStats stats;
+    const BindOptions options{.join_order = JoinOrderSearch::kDPhyp,
+                              .memory_limit = 1'000'000,
+                              .join_search_stats = &stats};
+    LogicalPlan retry;
+    const auto plan = BindAndOptimize(*stmt, catalog, options, &retry);
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    ASSERT_EQ(stats.changed, 1U) << Explain(*plan);
+    ASSERT_NE(retry.root, nullptr);
+    EXPECT_EQ(ExplainOutput(*plan), ExplainOutput(retry));
+    EXPECT_EQ(PositionMismatch(*plan), std::nullopt);
+    EXPECT_EQ(PositionMismatch(retry), std::nullopt);
+
+    const auto* input = testing::Down(*plan->root, test.depth);
+    const auto* seed = testing::Down(*retry.root, test.depth);
+    const auto* join = std::get_if<JoinNode>(input);
+    ASSERT_NE(join, nullptr) << Explain(*plan);
+    ASSERT_NE(seed, nullptr);
+    EXPECT_EQ(join->kind, test.outer);
+    EXPECT_NE(OutputIds(*input), OutputIds(*seed));
+    EXPECT_EQ(join->needed_above.size(), 1U);
+
+    stats = {};
+    const auto again = Optimize(*plan, options, &retry);
+    ASSERT_TRUE(again.ok()) << again.status();
+    EXPECT_EQ(Explain(*again), Explain(*plan));
+    EXPECT_EQ(PositionMismatch(*again), std::nullopt);
+    EXPECT_EQ(stats.changed, 0U);
+    EXPECT_EQ(retry.root, nullptr);
+  }
+}
+
+TEST(PostUnnestingSearchTest, AggregateReadsThroughSortFilterAndComputeUntilAProject) {
+  const auto stmt = sql::Parse(
+      "SELECT COUNT(DISTINCT CASE WHEN b.v < a.k THEN b.v END) "
+      "FROM picked c JOIN people a ON c.k = a.v "
+      "JOIN trips b ON a.k = b.k");
+  ASSERT_TRUE(stmt.has_value()) << stmt.error().message;
+  JoinSearchStats stats;
+  const BindOptions options{.join_order = JoinOrderSearch::kDPhyp,
+                            .memory_limit = 1'000'000,
+                            .join_search_stats = &stats};
+  const auto bound = Bind(*stmt, FanoutCatalog(), options);
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto* agg = std::get_if<AggregateNode>(bound->root.get());
+  ASSERT_NE(agg, nullptr) << Explain(*bound);
+  ASSERT_EQ(agg->aggregates.size(), 1U);
+  const auto& argument = agg->aggregates.front().arg;
+  if (!argument.has_value()) {
+    FAIL() << "COUNT(DISTINCT) must have an argument";
+  }
+  const auto& arg = *argument;
+  // Both operators read the computed value, keeping the filter above the join.
+  const auto filter = std::make_shared<const LogicalNode>(FilterNode{
+      .input = agg->input, .predicates = {{.kind = Predicate::Kind::kIsNotNull, .column = arg}}});
+  const auto sort =
+      std::make_shared<const LogicalNode>(SortNode{.input = filter, .keys = {{.column = arg}}});
+  for (const bool project : {false, true}) {
+    SCOPED_TRACE(project);
+    auto top = *agg;
+    top.input = sort;
+    if (project) {
+      top.input = std::make_shared<const LogicalNode>(
+          ProjectNode{.input = sort, .columns = {arg}, .ids = {arg.id}});
+    }
+    const auto seed = ResolvePositions(
+        {.root = std::make_shared<const LogicalNode>(top), .output = bound->output});
+    stats = {};
+    LogicalPlan retry;
+    const auto plan = Optimize(seed, options, &retry);
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    ASSERT_EQ(stats.changed, 1U) << Explain(*plan);
+    EXPECT_EQ(PositionMismatch(*plan), std::nullopt);
+    ASSERT_NE(retry.root, nullptr);
+    EXPECT_EQ(PositionMismatch(retry), std::nullopt);
+    // Compare with the order at search entry, after pruning unused scan columns.
+    const auto* initial = testing::FirstJoin(retry);
+    ASSERT_NE(initial, nullptr);
+    const auto order = OutputIds(*initial);
+    const auto* sorted = std::get_if<SortNode>(testing::Down(*plan->root, project ? 2 : 1));
+    ASSERT_NE(sorted, nullptr) << Explain(*plan);
+    const auto* filtered = std::get_if<FilterNode>(sorted->input.get());
+    ASSERT_NE(filtered, nullptr);
+    const auto* computed = std::get_if<ComputeNode>(filtered->input.get());
+    ASSERT_NE(computed, nullptr);
+    if (project) {
+      const auto* restore = std::get_if<ProjectNode>(computed->input.get());
+      ASSERT_NE(restore, nullptr) << Explain(*plan);
+      EXPECT_EQ(restore->ids, order);
+      EXPECT_NE(OutputIds(*restore->input), order);
+    } else {
+      ASSERT_TRUE(std::holds_alternative<JoinNode>(*computed->input)) << Explain(*plan);
+      EXPECT_NE(OutputIds(*computed->input), order);
+    }
+    stats = {};
+    const auto again = Optimize(*plan, options);
+    ASSERT_TRUE(again.ok()) << again.status();
+    EXPECT_EQ(stats.changed, 0U);
+    EXPECT_EQ(Explain(*again), Explain(*plan));
+    EXPECT_EQ(PositionMismatch(*again), std::nullopt);
+  }
+}
+
+TEST(PostUnnestingSearchTest, AggregateKeepsDerivedProjectionAliases) {
+  const auto stmt = sql::Parse(
+      "SELECT COUNT(DISTINCT s.z) FROM (SELECT b.v AS z FROM picked c "
+      "JOIN people a ON c.k = a.v JOIN trips b ON a.k = b.k) s");
+  ASSERT_TRUE(stmt.has_value()) << stmt.error().message;
+  JoinSearchStats stats;
+  const auto plan = BindAndOptimize(
+      *stmt, FanoutCatalog(), {.join_order = JoinOrderSearch::kDPhyp, .join_search_stats = &stats});
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  ASSERT_EQ(stats.changed, 1U) << Explain(*plan);
+  EXPECT_EQ(PositionMismatch(*plan), std::nullopt);
+  const auto* project = std::get_if<ProjectNode>(testing::Down(*plan->root, 1));
+  ASSERT_NE(project, nullptr) << Explain(*plan);
+  ASSERT_EQ(project->ids.size(), 1U);
+  ASSERT_EQ(project->columns.size(), 1U);
+  EXPECT_NE(project->ids.front(), project->columns.front().id);
+}
+
+TEST(PostUnnestingSearchTest, DistinctFilterDomainsChangeTheFirstInnerJoin) {
+  const auto stmt = sql::Parse(
+      "SELECT b.k, b.v FROM trips b JOIN people a ON b.k = a.k JOIN tags x ON b.v = x.k "
+      "WHERE a.v < 5 AND x.color = 1 AND x.code = 1");
+  ASSERT_TRUE(stmt.has_value()) << stmt.error().message;
+  for (const bool same_range : {false, true}) {
+    SCOPED_TRACE(same_range);
+    auto catalog = FanoutCatalog();
+    auto tags = std::make_shared<testing::FakeTable>(
+        arrow::schema({arrow::field("k", arrow::int64()), arrow::field("color", arrow::int64()),
+                       arrow::field("code", arrow::int64())}),
+        100);
+    tags->WithStats(0, 0, {.min = 0, .max = 99, .rows = 100});
+    tags->WithStats(0, 1, {.min = 0, .max = 9, .rows = 100});
+    tags->WithStats(0, 2, {.min = 0, .max = same_range ? 9 : 4, .rows = 100});
+    ASSERT_TRUE(catalog.Register("tags", tags).ok());
+    JoinSearchStats stats;
+    const auto plan = BindAndOptimize(
+        *stmt, catalog, {.join_order = JoinOrderSearch::kDPhyp, .join_search_stats = &stats});
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    ASSERT_EQ(stats.completed, 1U);
+    EXPECT_FALSE(stats.legacy_fallback);
+    EXPECT_EQ(PositionMismatch(*plan), std::nullopt);
+    const auto* top = testing::FirstJoin(*plan);
+    ASSERT_NE(top, nullptr);
+    const auto* first = std::get_if<JoinNode>(top->left.get());
+    if (first == nullptr) {
+      first = std::get_if<JoinNode>(top->right.get());
+    }
+    ASSERT_NE(first, nullptr) << Explain(*plan);
+    // Distinct ranges leave two tags, identical ranges ten. Five people
+    // compete with them for the first join, with four trips per key.
+    EXPECT_EQ(first->estimate, same_range ? 20 : 8) << Explain(*plan);
+  }
+}
+
 TEST(PostUnnestingSearchTest, BinarySeedPreservesOrientationAndRatio) {
   const auto catalog = testing::MakeCatalog();
   for (const auto* query : {"SELECT a.i16 FROM ok a JOIN t b ON a.i16 = b.i16",

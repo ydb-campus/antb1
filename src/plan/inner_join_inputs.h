@@ -43,6 +43,7 @@ struct InnerInputs {
 // Changing the build order can skip an input or evaluate one formerly skipped.
 // Require total inputs and read domain statistics only for the region's keys.
 std::optional<InnerInputs> DescribeInnerInputs(const JoinRegion& region, RowEstimates& estimates,
-                                               JoinSearchReason* reason = nullptr);
+                                               JoinSearchReason* reason = nullptr,
+                                               ScanFilterMode filters = ScanFilterMode::kStrongest);
 
 }  // namespace antb1::plan

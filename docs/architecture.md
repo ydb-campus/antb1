@@ -82,6 +82,10 @@ Responsibilities:
   bytes for overlapping builds. Both searches prefer plans that fit the session limit. Within
   the same budget class they minimize work and keep the initial tree on ties. The inner search
   can use a single entry per subset if all orders fit and preserve the same row count.
+  [J15](adr/0044-dphyp-join-order.md#j15-filtered-inner-joins-and-aggregate-inputs) combines equality and
+  `IN` filters on distinct known domains in multiway inner regions. After search, an aggregate
+  can read the reordered inputs by ID without an intervening permutation. Pruning can then
+  discard unused build columns before positions are resolved.
   The session calls `BindAndOptimize` for queries, plans and benchmarks. With `--join-order dphyp`,
   an outermost LIMIT or positive OFFSET can select DPccp on the first bind. The slice covers all
   joins even after it moves through projections or computations. A nested slice alone leaves siblings

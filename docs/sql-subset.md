@@ -1537,6 +1537,11 @@ For example, an `EXISTS` check can run before a join that produces many copies o
 If the check produces a Boolean that later steps need, the planner also prices copying it from
 the build side for every match. Computing the Boolean after the join can be cheaper.
 
+For three or more inputs joined by inner joins, DPhyp can combine the estimated effects
+of equality and `IN` filters on a table. It counts only the strongest such filter when
+columns have the same known range and domain size. Correlation between columns can
+still make the estimate inaccurate.
+
 With a memory limit, DPhyp prefers a plan whose estimated overlapping builds and probe windows
 fit the budget. Among plans that fit, or if none fit, lower work wins. A tie keeps the initial
 order. A large estimate alone never rejects a query. Each region is estimated separately.

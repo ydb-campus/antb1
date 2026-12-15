@@ -66,6 +66,7 @@ JoinSearchReason OpaqueInputReason(const LogicalNode& node) {
 struct InputBuilder {
   RowEstimates& estimates;
   JoinSearchReason& reason;
+  ScanFilterMode filters = ScanFilterMode::kStrongest;
   InnerInputs out;
   std::set<ColumnId> keys;
   std::vector<ColumnId> reads;
@@ -106,7 +107,7 @@ struct InputBuilder {
     }
     auto& relation = out.relations.emplace_back();
     if (rows) {
-      relation.rows = estimates.FilteredScanRows(filtered, *rows);
+      relation.rows = estimates.FilteredScanRows(filtered, *rows, filters);
     }
     return true;
   }
@@ -296,11 +297,12 @@ LogicalNodePtr InnerInputs::Restore(const JoinRegion& region, const LogicalNodeP
 }
 
 std::optional<InnerInputs> DescribeInnerInputs(const JoinRegion& region, RowEstimates& estimates,
-                                               JoinSearchReason* reason) {
+                                               JoinSearchReason* reason, ScanFilterMode filters) {
   JoinSearchReason local = JoinSearchReason::kNone;
   auto& why = reason != nullptr ? *reason : local;
   why = JoinSearchReason::kNone;
-  InputBuilder builder{.estimates = estimates, .reason = why, .reads = region.output};
+  InputBuilder builder{
+      .estimates = estimates, .reason = why, .filters = filters, .reads = region.output};
   std::vector<const JoinNode*> scalars(region.inputs.size());
   for (const auto& op : region.joins) {
     const auto& join = op.node();

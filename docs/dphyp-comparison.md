@@ -6,6 +6,9 @@ selective existence tests. [J12](#j12-planning-under-an-outermost-limit-or-offse
 from 88 to 31 on the 99-query set. [J13](#j13-directed-join-costs) fixes the MARK and ONE-ROW
 slowdowns in the original cases. [J14](#j14-overlapping-build-memory) accounts for overlapping
 builds and avoids five retries on each host. The number of final memory failures stays the same.
+[J15](#j15-filtered-inner-joins-and-aggregate-inputs) restores column pruning under aggregates
+and improves estimates on selective inner joins. Binding still costs more on the two SF1
+queries that prompted the change.
 
 ## J9 second search
 
@@ -706,3 +709,100 @@ At SF1 query 13 still used more memory than DPccp on both machines. Query 91 too
 preference leaves these decisions to the work model. The Linux SF100 timing difference
 for query 91 changed direction from the J13 comparison on unchanged plans. Keep the
 default on DPccp and investigate the SF1 choices separately.
+
+## J15 filtered inner joins and aggregate inputs
+
+[The J14 comparison](#remaining-analytical-differences) identified two SF1 regressions.
+One came from restoring column order after search. The other also involved the order of
+the joins. [J15](adr/0044-dphyp-join-order.md#j15-filtered-inner-joins-and-aggregate-inputs) changes the
+opt-in search and leaves `cost` on DPccp.
+
+Compare static builds of J14 (`e40727bb`) and J15 on the [same hosts](#method).
+Use the [J13 rotation](#j13-directed-join-costs) and one warm-up per arm. Take medians
+over 15 rounds for synthetic queries, 11 at SF1 and seven at SF100. Run five separate
+operator profiles per arm for synthetic queries and the two SF1 cases. Compare ordinary
+counters with three detailed attempts. Tables give **DPccp / J14 DPhyp / J15 DPhyp**
+in that order. Peak is tracked memory in decimal MB. Total includes binding.
+
+### Where the SF1 differences came from
+
+The analytical checks use the same two sets as [J13](#analytical-checks-and-remaining-regressions).
+The first workload is derived from the TPC-H Benchmark and is not comparable to published
+TPC-H Benchmark results, as this implementation does not comply with all requirements
+of the TPC-H Benchmark. The second workload is derived from the TPC-DS Benchmark and is
+not comparable to published TPC-DS Benchmark results, as this implementation does not
+comply with all requirements of the TPC-DS Benchmark.
+
+At the normal limits, both versions of DPccp and DPhyp returned identical JSON bytes
+on all 150 Mac and 156 Linux cases. These include the [J13 suites](#analytical-checks-and-remaining-regressions)
+and the five new synthetic cases below. Every DPccp plan matched across builds. Within
+the analytical sets J15 changed only queries 13 and 91 at SF1 and query 91 at SF100.
+Only SF1 query 91 still differed from DPccp. The 43 single-table controls on Mac kept
+the same diagnostics. On Mac the SF1 estimates also changed for query 48, with no change
+to its physical plan.
+
+In the second set, **query 13** already had the same build sides, 110,766 build rows and
+656,548 join rows under both searches. J14 added a projection to restore the previous
+column order. That projection read every column even though the aggregate above it could
+address its inputs by ID. Removing the permutation let pruning drop 16 unused build
+columns. The SF1 physical plan now matches DPccp.
+
+For **query 91**, taking only the strongest scan restriction missed the combined effect
+of filters on different columns. The first join builds on 30 rows in J15 and
+5,449 in J14. Total build rows fell from 17,824 to 3,996 and join rows from 12,782 to 4,021.
+DPccp built 4,024 rows and emitted 4,049. Removing the permutation also let J15 drop
+48 build columns, matching DPccp. Both hosts recorded the same row and column counts.
+
+| Host and scale | Query | Execution ms | Total ms | Peak MB |
+| --- | ---: | ---: | ---: | ---: |
+| Mac SF1 | 13 | 92.93 / 96.94 / 92.84 | 99.71 / 108.97 / 104.90 | 12.98 / 17.48 / 12.98 |
+| Mac SF1 | 91 | 36.87 / 41.45 / 37.43 | 40.08 / 46.39 / 42.61 | 2.27 / 2.27 / 2.27 |
+| Linux SF1 | 13 | 180.48 / 188.74 / 178.18 | 196.34 / 218.78 / 208.72 | 15.40 / 19.69 / 15.40 |
+| Linux SF1 | 91 | 72.81 / 79.58 / 69.70 | 80.39 / 92.70 / 83.07 | 2.27 / 3.00 / 2.31 |
+| Linux SF100 | 13 | 2230.70 / 2232.83 / 2238.37 | 2251.04 / 2271.21 / 2277.35 | 183.04 / 180.65 / 180.19 |
+| Linux SF100 | 91 | 143.66 / 141.74 / 145.09 | 146.24 / 145.44 / 148.80 | 129.79 / 129.72 / 129.39 |
+
+On each host a separate SF1 run of query 13 needed a retry with J14 at 14 and 16 MiB.
+J15 and DPccp finished on the first attempt at both limits. All three failed at 12 MiB
+and finished without a retry at 18 and 20 MiB. On query 91 all three failed at 2 MiB
+and finished directly at 2.5, 3 and 4 MiB. These are individual observations. A tighter
+budget can change both the plan and the overlap between workers.
+
+**Keep the default on DPccp.** J15 reduced SF1 execution time on both machines, but
+binding still took 1.7 to 2 times as long as DPccp on these two queries. Total time
+was 3–6% higher. Neither SF100 case showed a clear improvement.
+
+### How much to trust two filters
+
+Use an original star with 2,097,152 events and two dimensions of 65,536 keys each.
+Write uncompressed Parquet with 65,536 rows per group. For zero-based event number
+`i`, use `i % 65536` as the first key and `(i % 16) * 4096 + (i // 16) % 4096` as
+the second. Join each to its dimension's unique key and count the matches. Take
+`zone = key % 4` on the first dimension and `bucket = key % 8` on the second.
+Keep zones 1 and 3 and buckets 0, 3 and 5 unless specified.
+
+1. Also keep bands 1 and 3 where `band = (key // 4 + key) % 4`.
+2. Repeat with `band = zone`. The two columns have the same footer statistics as in case 1.
+3. Drop the band condition.
+4. Use the first layout and keep only zone 1, band 1 and bucket 0.
+5. Keep bands 0, 2, 5 and 7 where `band = (key // 128 + key) % 8`.
+   Every combination of zone, band and bucket occurs 8,192 times.
+
+Multiplying filters on all distinct physical fields helped case 1 but increased intermediate
+rows in case 2 from 786,432 to 1,048,576. In case 4 the new order lost a runtime filter.
+Intermediate rows rose from 16,384 to 131,072. This first version failed at 8 MiB in case 2
+and 4 MiB in case 4 on both hosts where J14 succeeded.
+
+J15 counts the strongest restriction once per set of matching bounds and domain size.
+Cases 1–4 keep the J14 order. This misses the opportunity in case 1, where J15 took
+7.29 ms on Mac and 64.03 ms on Linux versus 6.36 and 60.42 ms for DPccp. It also
+cannot detect copies with shifted bounds. In case 5 the two reductions combine.
+Intermediate rows fell from 786,432 to 524,288. Execution fell from 7.86 to 6.49 ms
+on Mac and 65.25 to 62.65 ms on Linux. DPccp took 6.46 and 62.28 ms.
+
+Repeat the [memory sweep](#memory-limits) on all 17 synthetic cases. Each arm ran 238 query
+and budget combinations on Mac and 289 on Linux. Every successful answer matched. On each host
+the original 12 had 67 / 66 / 66 final failures and the five new ones had 41 / 39 / 39.
+The two DPhyp versions failed on exactly the same cases and limits. Neither retried on
+the original 12. For those 12, the geometric mean of the J15 to J14 total time ratios was
+0.996 on Mac and 0.984 on Linux. Only case 4 changed physical plan, dropping a projection.

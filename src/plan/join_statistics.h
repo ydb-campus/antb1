@@ -68,6 +68,8 @@ std::optional<int64_t> ColumnDomain(const Table& table, int field, const ColumnR
 int64_t PredicateRows(int64_t rows, const Predicate& predicate, const ColumnRange& range,
                       std::optional<int64_t> domain);
 
+enum class ScanFilterMode { kStrongest, kDistinctDomains };
+
 // Reuse footer ranges for a statement's bindings and across one recursive estimate.
 class RowEstimates {
  public:
@@ -75,8 +77,10 @@ class RowEstimates {
   [[nodiscard]] std::optional<int64_t> Rows(const Binding& binding);
   [[nodiscard]] std::optional<int64_t> Rows(const LogicalNode& node);
   // Rows looks through filters. For filters immediately over a scan, a caller can instead
-  // apply the strongest single restriction to an existing row count.
-  [[nodiscard]] int64_t FilteredScanRows(const LogicalNode& node, int64_t rows);
+  // apply the strongest restriction. Multi-way inner DPhyp also combines
+  // equality and IN restrictions on distinct known domains.
+  [[nodiscard]] int64_t FilteredScanRows(const LogicalNode& node, int64_t rows,
+                                         ScanFilterMode mode = ScanFilterMode::kStrongest);
   // Only the final order may spend the statement's bounded read budget.
   [[nodiscard]] bool ReserveOverlapScan(int64_t rows, int64_t parts, bool defer = false);
   [[nodiscard]] bool overlap_deferred() const { return overlap_deferred_; }

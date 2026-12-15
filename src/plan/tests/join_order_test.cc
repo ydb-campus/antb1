@@ -1181,6 +1181,78 @@ TEST(RowEstimatesTest, StackedScanFiltersUsePhysicalFieldsAndTheStrongestRestric
   EXPECT_EQ(estimates.FilteredScanRows(*filtered, 100), 20);
 }
 
+Predicate EqualsOne(ColumnId id) {
+  auto predicate = Compare(CompareOp::kEq, 1);
+  predicate.column = BoundColumn{.id = id};
+  return predicate;
+}
+
+TEST(RowEstimatesTest, CombinesEqualityAndInOnlyAcrossDistinctKnownDomains) {
+  const auto table = std::make_shared<FakeTable>(
+      arrow::schema({arrow::field("a", arrow::int64()), arrow::field("b", arrow::int64()),
+                     arrow::field("c", arrow::int64()), arrow::field("unknown", arrow::int64())}),
+      100);
+  table->WithStats(0, 0, {.min = 1, .max = 3, .rows = 100})
+      .WithStats(0, 1, {.min = 1, .max = 8, .rows = 100})
+      .WithStats(0, 2, {.min = 1, .max = 2, .rows = 100});
+  constexpr ColumnId kA{9};
+  constexpr ColumnId kAlias{8};
+  constexpr ColumnId kB{7};
+  constexpr ColumnId kC{6};
+  constexpr ColumnId kUnknown{5};
+  const auto scan = std::make_shared<const LogicalNode>(
+      ScanNode{.table = table, .fields = {2, 1, 0, 0, 3}, .ids = {kC, kB, kAlias, kA, kUnknown}});
+  const auto two = [](ColumnId id) {
+    const auto value = [](Int128 v) { return Constant{.type = LogicalType::kBigInt, .value = v}; };
+    return Predicate{.kind = Predicate::Kind::kIn,
+                     .column = BoundColumn{.id = id},
+                     .values = {value(1), value(2)}};
+  };
+  const auto lower = std::make_shared<const LogicalNode>(
+      FilterNode{.input = scan, .predicates = {EqualsOne(kC), two(kAlias), two(kB)}});
+  const FilterNode stacked{.input = lower, .predicates = {EqualsOne(kA), two(kB)}};
+  RowEstimates estimates;
+  constexpr auto kMode = ScanFilterMode::kDistinctDomains;
+  EXPECT_EQ(estimates.FilteredScanRows(stacked, 100), 25);
+  // Domain order gives 50 * 33 / 100 = 16, then 16 * 25 / 100 = 4.
+  // Predicate order could give 3. Count neither the alias nor the duplicate twice.
+  EXPECT_EQ(estimates.FilteredScanRows(stacked, 100, kMode), 4);
+  const auto rows = [&](std::vector<Predicate> predicates) {
+    return estimates.FilteredScanRows(
+        FilterNode{.input = scan, .predicates = std::move(predicates)}, 100, kMode);
+  };
+  EXPECT_EQ(rows({EqualsOne(kA), two(kB), EqualsOne(kC)}), 4);
+  // A default selectivity or a range can cap the estimate but cannot multiply it.
+  EXPECT_EQ(rows({EqualsOne(kA), EqualsOne(kUnknown)}), 10);
+  EXPECT_EQ(rows({EqualsOne(kA), two(kB), two(kUnknown)}), 8);
+  auto range = Compare(CompareOp::kLe, 2);
+  range.column = BoundColumn{.id = kB};
+  EXPECT_EQ(rows({EqualsOne(kA), range}), 25);
+  range.constant.value = Int128{0};
+  EXPECT_EQ(rows({EqualsOne(kA), range}), 0);
+}
+
+TEST(RowEstimatesTest, DistinctDomainsWidenProductsAndPreserveEmptyInputs) {
+  const auto rows = [](int64_t count, int64_t second_min = 0) {
+    const auto table = std::make_shared<FakeTable>(
+        arrow::schema({arrow::field("a", arrow::int64()), arrow::field("b", arrow::int64())}),
+        count);
+    table->WithStats(0, 0, {.min = 1, .max = 2, .rows = count})
+        .WithStats(0, 1, {.min = second_min, .max = second_min + 1, .rows = count});
+    const auto scan = std::make_shared<const LogicalNode>(
+        ScanNode{.table = table, .fields = {0, 1}, .ids = {ColumnId{1}, ColumnId{2}}});
+    const FilterNode filtered{.input = scan,
+                              .predicates = {EqualsOne(ColumnId{1}), EqualsOne(ColumnId{2})}};
+    RowEstimates estimates;
+    return estimates.FilteredScanRows(filtered, count, ScanFilterMode::kDistinctDomains);
+  };
+  EXPECT_EQ(rows(0), 0);
+  EXPECT_EQ(rows(2), 1);
+  EXPECT_EQ(rows(kLargest), kLargest / 4);
+  // Matching marginal statistics cannot distinguish copies from independent columns.
+  EXPECT_EQ(rows(100, 1), 50);
+}
+
 TEST(RowEstimatesTest, ScanFiltersNeedAnIdentifiablePhysicalField) {
   const auto table = std::make_shared<FakeTable>(testing::AllTypesSchema(), 100);
   RowEstimates estimates;

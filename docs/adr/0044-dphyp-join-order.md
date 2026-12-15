@@ -13,6 +13,8 @@ second bind under an outermost LIMIT or OFFSET. The
 the effect on planning and execution. [J13](../dphyp-comparison.md#j13-directed-join-costs) prices
 the cost of carrying build columns through a join that multiplies rows.
 [J14](#j14-overlapping-build-memory) accounts for overlapping builds under a memory limit.
+[J15](#j15-filtered-inner-joins-and-aggregate-inputs) revises two decisions behind the
+[J14 regressions](../dphyp-comparison.md#remaining-analytical-differences).
 Changing the default requires a separate decision.
 
 ## Context
@@ -480,6 +482,38 @@ scratch buffers and the result. Inferred equalities can conservatively keep a co
 even when reconstruction omits a redundant key. [The comparison](../dphyp-comparison.md#j14-overlapping-build-memory)
 checks tracked peaks, retries and final failures at matched limits separately.
 
+#### J15 filtered inner joins and aggregate inputs
+
+For DPhyp regions with at least two joins, all INNER, estimate stacked filters directly
+above a scan in two steps. First, keep the strongest individual restriction as an upper
+bound on the estimate. Then combine equality to a constant and positive `IN` restrictions
+with known, positive domain sizes. Group them by footer minimum, maximum and estimated
+domain size. If only a distinct-count hint is available, both bounds are absent.
+Keep the smallest row estimate in each group. This counts a repeated predicate or an
+alias of the same field only once. It also avoids multiplying reductions on different
+fields that look like copies in the available statistics.
+
+Starting with the scan count, multiply by each group's rows and divide by the scan
+count in that order, using a 128-bit product. Visit groups in sorted order so integer
+rounding is independent of predicate order. Preserve empty inputs and zero estimates.
+Round a positive estimate up to at least one row. Use the smaller of this estimate and
+the single-restriction bound for the input tree and its alternatives, including build
+orientation and memory estimates. Leave directed regions, binary seeds and DPccp alone.
+
+This is an independence assumption across groups. Two independent columns can have
+identical statistics. Correlated columns with different ranges can still cause the
+search to underestimate a build. The [comparison](../dphyp-comparison.md#j15-filtered-inner-joins-and-aggregate-inputs)
+includes both independent columns and copies, and checks memory failures separately.
+
+A second change applies to either search. A global or grouped aggregate consumes
+columns by ID and defines its own output order. Carry that property down through
+filters, computations and sorts. When a bare join there changes order, discard the
+generated whole-input projection if every read keeps its ID and the width is unchanged.
+The validated IDs then describe a permutation. Preserve explicit projects, aliases,
+subsets and the public result order. Recompute column demand and resolve positions
+as usual. This lets unused build columns die before execution. Search still prices
+the full region output before it knows whether the parent needs that permutation.
+
 ### 7. Rebuild and integrate
 
 ```text
@@ -523,7 +557,7 @@ guarded build.
 Extend `JoinOrderSearch` through session options, `query`, `explain`, `bench` and the differential harness.
 All entry points must select the same path. No new flag is available from this ADR alone.
 
-| `--join-order` | J9 comparison | J10–J14 | If promoted |
+| `--join-order` | J9 comparison | J10–J15 | If promoted |
 | --- | --- | --- | --- |
 | `cost` (default) | Binder DPccp with its greedy fallback | Binder DPccp | Post-unnesting DPhyp |
 | `dphyp` | DPhyp over the existing plan | Post-unnesting DPhyp over a cheap initial order, subject to J12 below | Explicit selection of the new default |
@@ -608,6 +642,7 @@ changing the default. Keep the existing DPccp implementation available as a cont
 | J12 | J11 | Avoid replanning under an outermost LIMIT or positive OFFSET when the final order is known. Verify a single bind, preserve nested searches and error spans, and measure planning and execution against J11. |
 | J13 | J12 | Price live build columns and gathers in directed regions. Compare work estimates, operator profiles, timings, answers and memory failures against J12 and DPccp on both hosts. |
 | J14 | J13 | Estimate concurrent build memory in inner and directed regions. Prefer a fitting order, report peaks, and compare retries, failures and planning overhead at matched limits. |
+| J15 | J14 | Combine discrete scan restrictions across distinct domains in multiway inner joins. Remove redundant permutations below aggregates. Check plan choices, build widths, memory failures and timings against J14 and DPccp. |
 
 Update the architecture, SQL and CLI documentation with the PR that changes each behavior. A failed
 promotion comparison leaves the current default in place. The explicit legacy selection remains a way to
