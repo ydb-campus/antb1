@@ -97,10 +97,11 @@ void ExpectWinner(const LogicalNodePtr& original, const DirectedJoinResult& resu
 
 // ADR 0044's two-key example. A and B join on city. A second key on each
 // identifies the rider and zone that must match the same row of D.
-LogicalNodePtr TwoKeys(int64_t matches, bool early, JoinKind kind = JoinKind::kSemi) {
+LogicalNodePtr TwoKeys(int64_t matches, bool early, JoinKind kind = JoinKind::kSemi,
+                       int64_t c_rows = 120) {
   const auto a = Scan(kA, 100, kRider);
   const auto b = Scan(kB, 400, kZone);
-  const auto c = Scan(kC, 120);
+  const auto c = Scan(kC, c_rows);
   const auto d = Scan(kD, matches, kPickup);
   const auto witness = [&](const LogicalNodePtr& probe) {
     return Join({.kind = kind,
@@ -192,10 +193,17 @@ TEST(DirectedJoinSearchTest, SearchesAnUnnestedTwoKeyExistsThroughRepeatedAliase
 }
 
 TEST(DirectedJoinSearchTest, FullCoverageFavorsTheSmallerInnerPairBeforeExistence) {
-  // AB carries 400 rows, AC only 120. With no reduction from D it is
-  // cheaper to form AC first, add B, and only then check the two keys.
-  const auto input = TwoKeys(100, true);
   RowEstimates estimates;
+  // AC has fewer rows than AB but building it to join B would gather
+  // both the rider and C through the fan-out. Keep the narrow build.
+  const auto wide = TwoKeys(100, true);
+  const auto retained = SearchDirectedJoins(wide, estimates);
+  EXPECT_EQ(retained.search, DPhypStatus::kComplete);
+  EXPECT_EQ(retained.root, wide);
+  EXPECT_EQ(retained.best_cost, retained.input_cost);
+  // With a selective C it pays to form AC first and check the same
+  // two-key witness only after joining B.
+  const auto input = TwoKeys(100, true, JoinKind::kSemi, 50);
   const auto result = SearchDirectedJoins(input, estimates);
   ASSERT_NO_FATAL_FAILURE(ExpectWinner(input, result));
   EXPECT_GE(result.complete_orders, 2U);
@@ -203,8 +211,8 @@ TEST(DirectedJoinSearchTest, FullCoverageFavorsTheSmallerInnerPairBeforeExistenc
   ASSERT_NO_FATAL_FAILURE(ExpectOneWitness(semi));
   const auto& all = Top(semi.left);
   EXPECT_EQ(OutputIds(*Side(all, kB)), (std::vector{kB, kZone}));
-  EXPECT_EQ(Top(Side(all, kA)).estimate, 120);
-  EXPECT_EQ(semi.estimate, 480);
+  EXPECT_EQ(Top(Side(all, kA)).estimate, 50);
+  EXPECT_EQ(semi.estimate, 200);
 }
 
 TEST(DirectedJoinSearchTest, AntiKeepsTheComplementOfEstimatedCoverage) {
@@ -221,8 +229,10 @@ TEST(DirectedJoinSearchTest, AntiKeepsTheComplementOfEstimatedCoverage) {
 }
 
 TEST(DirectedJoinSearchTest, RetainsACostlierSubsetWhenItsSmallerEstimateWinsAbove) {
-  // AB then SEMI costs 306 and carries 32 rows. SEMI then AB costs 322
-  // and carries 31 rows after rounding. C multiplies the difference by 100.
+  // AB then SEMI costs 306 and carries 32 rows. SEMI then AB additionally
+  // holds and gathers the rider on the 53-row build and emits 31 rows
+  // after rounding. C multiplies the difference by 100, carrying two
+  // extra fields from A on the final build in either order.
   const auto ab =
       Join({.left = Scan(kA, 149, kRider), .right = Scan(kB, 60), .keys = {Key(kA, kB)}});
   const auto late =
@@ -232,8 +242,8 @@ TEST(DirectedJoinSearchTest, RetainsACostlierSubsetWhenItsSmallerEstimateWinsAbo
   RowEstimates estimates;
   const auto result = SearchDirectedJoins(input, estimates);
   ASSERT_NO_FATAL_FAILURE(ExpectWinner(input, result));
-  EXPECT_EQ(result.input_cost, 306 + 32 + 3200);
-  EXPECT_EQ(result.best_cost, 322 + 31 + 3100);
+  EXPECT_EQ(result.input_cost, 306 + 3 * (32 + 3200));
+  EXPECT_EQ(result.best_cost, 322 + (53 + 31) + 3 * (31 + 3100));
   const auto& pair = Top(Side(Top(result.root), kB));
   EXPECT_EQ(pair.estimate, 31);
   EXPECT_EQ(Top(Side(pair, kA)).kind, JoinKind::kSemi);
@@ -243,10 +253,9 @@ TEST(DirectedJoinSearchTest, MovementKeepsTheEntireWitnessInput) {
   // Every A has a matching D, but no D passes its join to empty B.
   // Checking D alone would change every filter or mark.
   const auto witness = Join({.left = Scan(kD, 100), .right = Scan(kB, 0), .keys = {Key(kD, kB)}});
-  const auto copies = Join({.left = Scan(kA, 100),
-                            .right = Scan(kC, 10'000),
-                            .keys = {Key(kA, kC)},
-                            .build = BuildSide::kLeft});
+  // Keep the witness result on the probe. Moving it before the fan-out
+  // saves lookups without gathering a mark from the multiplying build.
+  const auto copies = Join({.left = Scan(kA, 400), .right = Scan(kC, 200), .keys = {Key(kA, kC)}});
   for (const auto kind : {JoinKind::kSemi, JoinKind::kAnti, JoinKind::kMark,
                           JoinKind::kNullAwareMark, JoinKind::kNullAwareAnti}) {
     SCOPED_TRACE(ToString(kind));
@@ -262,7 +271,7 @@ TEST(DirectedJoinSearchTest, MovementKeepsTheEntireWitnessInput) {
     ASSERT_EQ(test.kind, kind);
     EXPECT_EQ(test.mark, mark);
     EXPECT_EQ(OutputIds(*test.left), std::vector{kA});
-    EXPECT_EQ(test.estimate, kind == JoinKind::kSemi ? 0 : 100);
+    EXPECT_EQ(test.estimate, kind == JoinKind::kSemi ? 0 : 400);
     const auto& qualifier = Top(test.right);
     ASSERT_EQ(qualifier.kind, JoinKind::kInner);
     ASSERT_EQ(qualifier.keys.size(), 1U);
@@ -700,6 +709,125 @@ TEST(DirectedJoinSearchTest, InnerResidualWaitsForItsMarkThroughRepeatedAliases)
   EXPECT_EQ(project.columns[2].type, LogicalType::kBoolean);
 }
 
+TEST(DirectedJoinSearchTest, PricesOneLiveMarkAcrossFanoutEvenThroughRepeatedAliases) {
+  for (const auto kind : {JoinKind::kMark, JoinKind::kNullAwareMark}) {
+    SCOPED_TRACE(ToString(kind));
+    const auto mark = Join({.kind = kind,
+                            .left = Scan(kA, 100),
+                            .right = Scan(kD, 20, kPickup),
+                            .keys = {Key(kA, kD)},
+                            .mark = kMark});
+    const BoundColumn flag{.id = kMark, .name = "mark", .type = LogicalType::kBoolean};
+    const auto projected = std::make_shared<const LogicalNode>(
+        ProjectNode{.input = mark,
+                    .columns = {{.id = kA, .name = "k"}, flag, flag},
+                    .ids = {kA, kAlias, kAgain}});
+    const auto input = ResolveSubtreePositions(Join({.left = projected,
+                                                     .right = Scan(kB, 1000),
+                                                     .keys = {Key(kA, kB)},
+                                                     .build = BuildSide::kLeft}));
+    RowEstimates estimates;
+    const auto result = SearchDirectedJoins(input, estimates);
+    ASSERT_NO_FATAL_FAILURE(ExpectWinner(input, result));
+    // Neither the hidden witness payload nor the second alias adds a
+    // gather. The earlier lookup saves probes but copies a packed flag.
+    EXPECT_EQ(result.input_cost, 220 + 1100 + 100 + (2 * 1000));
+    EXPECT_EQ(result.best_cost, 1100 + 2020);
+    EXPECT_EQ(Top(result.root).kind, kind);
+    const auto again = SearchDirectedJoins(result.root, estimates);
+    EXPECT_EQ(again.input_cost, result.best_cost);
+    EXPECT_EQ(again.root, result.root);
+  }
+}
+
+TEST(DirectedJoinSearchTest, DropsAResidualOnlyFieldAfterItsLastUse) {
+  const auto copies = Join({.left = Scan(kA, 100, kRider),
+                            .right = Scan(kB, 1000),
+                            .keys = {Key(kA, kB)},
+                            .build = BuildSide::kLeft});
+  const auto semi = Join({.kind = JoinKind::kSemi,
+                          .left = copies,
+                          .right = Scan(kD, 20),
+                          .keys = {Key(kA, kD)},
+                          .residual = {IsNull(Ref(kRider))}});
+  const auto input = ResolveSubtreePositions(std::make_shared<const LogicalNode>(
+      ProjectNode{.input = semi, .columns = {{.id = kB, .name = "k"}}, .ids = {kB}}));
+  RowEstimates estimates;
+  const auto result = SearchDirectedJoins(input, estimates);
+  ASSERT_NO_FATAL_FAILURE(ExpectWinner(input, result));
+  // The rider crosses the multiplying build only in the initial order.
+  // Unknown residual selectivity keeps all probes in both estimates.
+  EXPECT_EQ(result.input_cost, 1100 + (100 + 1000) + 2020 + (2 * 200));
+  EXPECT_EQ(result.best_cost, 1100 + 220 + (2 * 20));
+  EXPECT_EQ(Top(result.root).kind, JoinKind::kInner);
+  EXPECT_EQ(SearchDirectedJoins(result.root, estimates).input_cost, result.best_cost);
+}
+
+TEST(DirectedJoinSearchTest, ChargesPreservedBuildFieldsAndSkipsNullPaddingReads) {
+  const auto cost = [](JoinKind kind, BuildSide side) {
+    const auto tree = Join({.kind = kind,
+                            .left = Scan(kA, 2, kRider),
+                            .right = Scan(kB, 100, kZone),
+                            .keys = {Key(kA, kB)},
+                            .build = side});
+    RowEstimates estimates;
+    return SearchDirectedJoins(tree, estimates).input_cost;
+  };
+  // Both probes match. An ANTI built on A holds but never emits its payload.
+  EXPECT_EQ(cost(JoinKind::kSemi, BuildSide::kLeft), 104 + 2 + 2);
+  EXPECT_EQ(cost(JoinKind::kSemi, BuildSide::kRight), 104);
+  EXPECT_EQ(cost(JoinKind::kAnti, BuildSide::kLeft), 102 + 2);
+  EXPECT_EQ(cost(JoinKind::kAnti, BuildSide::kRight), 102);
+  EXPECT_EQ(cost(JoinKind::kLeft, BuildSide::kLeft), 4 + 2 + 2);
+
+  const auto sparse = Join({.kind = JoinKind::kLeft,
+                            .left = Scan(kA, 100),
+                            .right = Scan(kB, 1, kZone),
+                            .keys = {Key(kA, kB)}});
+  RowEstimates estimates;
+  // One build value is held and gathered once. The other 99 rows are padded.
+  EXPECT_EQ(SearchDirectedJoins(sparse, estimates).input_cost, 101 + 99 + 1 + 1);
+}
+
+TEST(DirectedJoinSearchTest, PricesWidthAndSaturatesLargeGathers) {
+  const auto cost = [](const std::shared_ptr<arrow::DataType>& type, int64_t rows) {
+    auto table = std::make_shared<testing::FakeTable>(
+        arrow::schema({arrow::field("k", arrow::int64()), arrow::field("v", type)}), 100);
+    table->WithStats(0, 0, {.min = 0, .max = 99, .rows = 100});
+    const auto build = std::make_shared<const LogicalNode>(
+        ScanNode{.table = table, .table_name = "t", .fields = {0, 1}, .ids = {kB, kZone}});
+    const auto tree = Join(
+        {.kind = JoinKind::kLeft, .left = Scan(kA, rows), .right = build, .keys = {Key(kA, kB)}});
+    RowEstimates estimates;
+    const auto result = SearchDirectedJoins(tree, estimates);
+    EXPECT_EQ(result.search, DPhypStatus::kComplete);
+    return result.input_cost;
+  };
+  EXPECT_EQ(cost(arrow::int64(), 400), 500 + 500);
+  EXPECT_EQ(cost(arrow::decimal128(20, 0), 400), 500 + (2 * 500));
+  EXPECT_EQ(cost(arrow::utf8(), 400), 500 + (4 * 500));
+  constexpr auto kMax = std::numeric_limits<int64_t>::max();
+  EXPECT_EQ(cost(arrow::utf8(), kMax / 2), kMax);
+}
+
+TEST(DirectedJoinSearchTest, RestoringAFullJoinPricesTheSameOutputOnRepeat) {
+  const auto input = ResolveSubtreePositions(Join({.kind = JoinKind::kFull,
+                                                   .left = Scan(kA, 2, kRider),
+                                                   .right = Scan(kB, 10),
+                                                   .keys = {Key(kA, kB)},
+                                                   .needed_above = {kA}}));
+  RowEstimates estimates;
+  const auto result = SearchDirectedJoins(input, estimates);
+  ASSERT_NO_FATAL_FAILURE(ExpectWinner(input, result));
+  EXPECT_EQ(result.input_cost, 14 + 10);
+  // Restoring the original output after a swap reads the extra field
+  // even though the original root's pruning hint omitted it.
+  EXPECT_EQ(result.best_cost, 14 + 2 + 2 + (2 + 2));
+  const auto again = SearchDirectedJoins(result.root, estimates);
+  EXPECT_EQ(again.input_cost, result.best_cost);
+  EXPECT_EQ(again.root, result.root);
+}
+
 TEST(DirectedJoinSearchTest, NullAwareJoinsDeclineInvalidMatchingInputs) {
   for (const auto kind : {JoinKind::kNullAwareMark, JoinKind::kNullAwareAnti}) {
     const JoinNode lookup{.kind = kind,
@@ -813,6 +941,15 @@ TEST(DirectedJoinSearchTest, SearchesScalarSubqueriesAfterUnnesting) {
     ASSERT_EQ(Top(input.root).kind, kind) << Explain(input);
     RowEstimates estimates;
     const auto result = SearchDirectedJoins(input.root, estimates);
+    if (kind == JoinKind::kOneRow) {
+      // The late broadcast ties attaching to the probe. Attaching to
+      // the smaller build would gather the scalar once per match.
+      EXPECT_EQ(result.search, DPhypStatus::kComplete);
+      EXPECT_EQ(result.complete_orders, 5U);
+      EXPECT_EQ(result.best_cost, result.input_cost);
+      EXPECT_EQ(result.root, input.root);
+      continue;
+    }
     ASSERT_NE(result.root, input.root) << Explain(input);
     const LogicalPlan winner{.root = result.root, .output = input.output};
     EXPECT_EQ(PositionMismatch(winner), std::nullopt);
@@ -854,8 +991,10 @@ TEST(DirectedJoinSearchTest, SingleRequiresEveryGroupingKeyThroughAliases) {
   const auto complete = input(kSecond);
   const auto result = SearchDirectedJoins(complete, estimates);
   ASSERT_NO_FATAL_FAILURE(ExpectWinner(complete, result));
-  EXPECT_EQ(result.input_cost, 400 + (2 * 100) + 2);
-  EXPECT_EQ(result.best_cost, 400 + (2 * 1) + 2);
+  // The residual assembles and tests at most one candidate per probe,
+  // even when the estimated number of groups exceeds the key domain.
+  EXPECT_EQ(result.input_cost, 400 + (2 * 100) + 2 + (2 * 100));
+  EXPECT_EQ(result.best_cost, 400 + (2 * 1) + 2 + (2 * 1));
   const auto& single = Top(result.root);
   ASSERT_EQ(single.kind, JoinKind::kSingle);
   EXPECT_EQ(single.span, kCondition);
@@ -878,11 +1017,12 @@ TEST(DirectedJoinSearchTest, OneRowUsesOneOfSeveralAnchorsExactlyOnce) {
     return Join({.kind = JoinKind::kOneRow, .left = probe, .right = count, .span = kCondition});
   };
   const auto a = Scan(kA, 400);
-  const auto b = Scan(kB, 100);
-  const auto inner = [&](const LogicalNodePtr& left) {
-    return Join({.left = left, .right = b, .keys = {Key(kA, kB)}});
+  const auto b = Scan(kB, 200);
+  const auto inner = [&](const LogicalNodePtr& right) {
+    return Join({.left = a, .right = right, .keys = {Key(kA, kB)}});
   };
-  for (const auto& tree : {scalar(inner(a)), inner(scalar(a))}) {
+  for (const bool early_build : {false, true}) {
+    const auto tree = early_build ? inner(scalar(b)) : scalar(inner(b));
     const auto input = ResolveSubtreePositions(tree);
     RowEstimates estimates;
     const auto result = SearchDirectedJoins(input, estimates);
@@ -892,15 +1032,17 @@ TEST(DirectedJoinSearchTest, OneRowUsesOneOfSeveralAnchorsExactlyOnce) {
     EXPECT_EQ(result.complete_orders, 5U);
     EXPECT_EQ(result.hyperedges, 3U);
     EXPECT_EQ(result.reason, JoinSearchReason::kNone);
-    EXPECT_EQ(result.input_cost, 500 + 1 + (2 * 400));
-    EXPECT_EQ(result.best_cost, 500 + 1 + (2 * 100));
+    // The 400-row probe is a better anchor than the 200-row build
+    // (800 extra gathers) or the 800-row join result.
+    EXPECT_EQ(result.input_cost, 1000 + 1 + (early_build ? 200 + 200 + 800 : 800));
+    EXPECT_EQ(result.best_cost, 1000 + 1 + 400);
     const auto& root = Top(result.root);
     ASSERT_EQ(root.kind, JoinKind::kInner);
-    const auto& lookup = Top(Side(root, kB));
+    const auto& lookup = Top(Side(root, kA));
     ASSERT_EQ(lookup.kind, JoinKind::kOneRow);
     EXPECT_EQ(lookup.span, kCondition);
     EXPECT_EQ(lookup.build, BuildSide::kRight);
-    EXPECT_EQ(lookup.estimate, 100);
+    EXPECT_EQ(lookup.estimate, 400);
     EXPECT_TRUE(lookup.keys.empty());
     EXPECT_TRUE(lookup.residual.empty());
     EXPECT_EQ(OutputIds(*lookup.right), std::vector{kC});

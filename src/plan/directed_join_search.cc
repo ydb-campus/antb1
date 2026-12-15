@@ -17,6 +17,7 @@
 #include "antb1/plan/join_kind.h"
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/optimizer.h"
+#include "antb1/plan/types.h"
 
 #include "dphyp.h"
 #include "inner_join_inputs.h"
@@ -31,12 +32,95 @@ namespace {
 
 using Rows = std::optional<int64_t>;
 
-// A join emitting its build rows ends the part pipeline. A later preserved
-// build requires a streaming probe (physical_planner.cc, PreparePhysicalJoins).
+// A subset alone no longer describes the result. Keep separate entries for
+// distinct consumed operators, visibility, pipelines and row estimates.
+// CD-C checks padding-sensitive rotations. Prepare already excludes unsafe
+// domain reductions, so no later decision needs a separate padding mask.
+// In particular, a more expensive child can make its parent cheaper.
 struct Output {
+  JoinMask used = 0;
+  JoinMask visible = 0;
+  bool streaming = true;  // A preserved build requires a streaming probe.
   Rows rows;
-  bool streaming = true;
+  auto operator<=>(const Output&) const = default;
 };
+
+// A build retains keys regardless of demand. The row cost already includes
+// those. Group extra fields with identical lifetimes so a wide projection
+// does not add a per-column loop to every candidate split.
+struct Lifetime {
+  JoinMask source = 0;  // the input occurrence or the operator that made a mark
+  JoinMask keys = 0;
+  JoinMask consumers = 0;
+  auto operator<=>(const Lifetime&) const = default;
+};
+
+struct Width {
+  int64_t words = 0;
+  int64_t gather = 0;
+};
+
+struct Payload {
+  Lifetime lifetime;
+  Width width;
+};
+
+// A fixed-width gather copies at least one word. Use the same 32-byte
+// VARCHAR estimate as the inner search. JoinRowRef gathers of packed
+// booleans take the slice path in gather.cc, unpacking and repacking bits.
+Width FieldWidth(LogicalType type) {
+  if (type == LogicalType::kBoolean) {
+    return {.words = 1, .gather = 2};
+  }
+  if (type == LogicalType::kVarchar) {
+    return {.words = 4, .gather = 4};
+  }
+  const bool wide =
+      type == LogicalType::kHugeInt ||
+      (type == LogicalType::kDecimal && type.width() > LogicalType::kMaxNarrowDecimalWidth);
+  const int64_t words = wide ? 2 : 1;
+  return {.words = words, .gather = words};
+}
+
+std::vector<Payload> DescribePayload(const JoinRegion& region, const InnerInputs& inputs) {
+  std::map<ColumnId, Lifetime> fields;
+  const auto field = [&](ColumnId id) -> Lifetime& {
+    const auto& column = region.SourceOf(id);
+    return fields.try_emplace(column.source, Lifetime{.source = column.Visibility()}).first->second;
+  };
+  // Price the same output contract before and after a reorder. Restore
+  // can introduce a projection that reads all these columns, even when
+  // the old root join had a narrower needed_above hint.
+  for (const auto id : region.output) {
+    field(id).consumers = std::numeric_limits<JoinMask>::max();
+  }
+  for (std::size_t i = 0; i < region.joins.size(); ++i) {
+    const auto& join = region.joins[i].node();
+    for (const auto& key : join.keys) {
+      field(key.left.id).keys |= JoinVertex(i);
+      field(key.right.id).keys |= JoinVertex(i);
+    }
+    std::vector<ColumnId> reads;
+    for (const auto& residual : join.residual) {
+      CollectColumnIds(*residual, reads);
+    }
+    for (const auto id : reads) {
+      field(id).consumers |= JoinVertex(i);
+    }
+  }
+  std::map<Lifetime, Width> groups;
+  for (const auto& [id, lifetime] : fields) {
+    auto& total = groups[lifetime];
+    const auto width = FieldWidth(inputs.Column(id).column.type);
+    total.words += width.words;
+    total.gather += width.gather;
+  }
+  std::vector<Payload> payload;
+  for (const auto& [lifetime, width] : groups) {
+    payload.push_back({lifetime, width});
+  }
+  return payload;
+}
 
 // Each operation owns its keys and all of its residuals. In particular two
 // equalities in a SEMI join constrain one witness, even if they read different
@@ -116,23 +200,81 @@ struct Operation {
     return Executable(ChooseBuildSide(left.rows, right.rows, threshold), right.streaming);
   }
 
-  Output Produce(const Output& left, const Output& right, BuildSide side) const {
+  Output Produce(const Output& left, const Output& right, BuildSide side, std::size_t index) const {
     const auto& probe = side == BuildSide::kLeft ? right : left;
-    return {.rows = Estimate(left.rows, right.rows),
-            .streaming = probe.streaming && !EmitsBuildRows(kind, side)};
+    const auto traits = Traits(kind);
+    JoinMask visible = left.visible;
+    if (traits.outputs_right) {
+      visible |= right.visible;
+    }
+    if (traits.appends_mark) {
+      visible |= MarkBit(index);
+    }
+    return {.used = left.used | right.used | JoinVertex(index),
+            .visible = visible,
+            .streaming = probe.streaming && !EmitsBuildRows(kind, side),
+            .rows = Estimate(left.rows, right.rows)};
   }
 
-  int64_t Cost(Rows left, Rows right, Rows output, BuildSide side) const {
+  int64_t Cost(const Output& left, const Output& right, const Output& output, BuildSide side,
+               const std::vector<Payload>& payload) const {
     constexpr int64_t kUnknown = std::numeric_limits<int64_t>::max();
-    const auto build = side == BuildSide::kLeft ? left : right;
-    Int128 work = Int128{output.value_or(kUnknown)} + build.value_or(kUnknown);
+    const auto& build = side == BuildSide::kLeft ? left : right;
+    const auto& probe = side == BuildSide::kLeft ? right : left;
+    const int64_t emitted = output.rows.value_or(kUnknown);
+    const int64_t held = build.rows.value_or(kUnknown);
+    Int128 work = Int128{emitted} + held;
     const auto traits = Traits(kind);
-    if (keys.empty() && !traits.one_row) {
-      work += Int128{left.value_or(kUnknown)} * right.value_or(kUnknown);
-    } else if (traits.filters_left || traits.appends_mark || traits.single_match ||
-               traits.one_row) {
-      const auto probe = side == BuildSide::kLeft ? right : left;
-      work += probe.value_or(kUnknown);
+    // ONE-ROW broadcasts slices of a prebuilt vector. It does no hash
+    // probe and gathers no build values per row (NextOneRow).
+    if (traits.one_row) {
+      return SaturatedEstimate(work);
+    }
+    const auto matches = [&] {
+      return left.rows && right.rows ? JoinRowsOf(keys, *left.rows, *right.rows, crossing)
+                                     : kUnknown;
+    };
+    if (keys.empty()) {
+      work += Int128{left.rows.value_or(kUnknown)} * right.rows.value_or(kUnknown);
+    } else if (traits.filters_left || traits.appends_mark || traits.single_match) {
+      work += probe.rows.value_or(kUnknown);
+      // A lookup with a residual must assemble and test candidate pairs
+      // before deciding which probes matched.
+      if (has_residual) {
+        // A proven SINGLE has at most one candidate per probe.
+        const auto pairs = traits.single_match ? std::min(matches(), emitted) : matches();
+        work += Int128{2} * pairs;
+      }
+    }
+    // LEFT has to emit a padded row for every unmatched preserved row.
+    // A right build reads payload only for matches. FULL's row estimate
+    // includes both padding bounds, including the entire build.
+    int64_t gathered = emitted;
+    if (kind == JoinKind::kLeft) {
+      const auto pairs = matches();
+      work += emitted - pairs;
+      if (side == BuildSide::kRight) {
+        gathered = pairs;
+      }
+    } else if (kind == JoinKind::kFull) {
+      gathered = SaturatedEstimate(Int128{matches()} + held);
+    }
+    // A preserved build (including left-build SEMI or ANTI) gathers
+    // its own rows. A hidden right witness contributes no output fields.
+    if (traits.outputs_right || EmitsBuildRows(kind, side)) {
+      const auto spent = left.used | right.used;
+      const auto here = output.used & ~spent;
+      Width live;
+      for (const auto& [life, width] : payload) {
+        // The current residual and later uses are live. Keys of this
+        // operator are already covered by its base charge.
+        if ((life.source & build.visible) != 0 && (life.keys & here) == 0 &&
+            ((life.keys | life.consumers) & ~spent) != 0) {
+          live.words += width.words;
+          live.gather += width.gather;
+        }
+      }
+      work += Int128{held} * live.words + Int128{gathered} * live.gather;
     }
     return SaturatedEstimate(work);
   }
@@ -142,6 +284,7 @@ struct Problem {
   const JoinRegion& region;
   const InnerInputs& inputs;
   std::vector<JoinEligibility> eligibility;
+  std::vector<Payload> payload;
   std::vector<Operation> operations;
   std::vector<JoinHyperedge> graph;
   JoinMask outputs = 0;
@@ -211,13 +354,14 @@ struct Problem {
       }
       operations.push_back(std::move(operation));
     }
+    payload = DescribePayload(region, inputs);
     return JoinSearchReason::kNone;
   }
 
   int64_t InputCost() const {
     std::vector<Output> outputs_by_set(std::size_t{1} << region.inputs.size());
     for (std::size_t i = 0; i < region.inputs.size(); ++i) {
-      outputs_by_set[JoinVertex(i)].rows = inputs.relations[i].rows;
+      outputs_by_set[JoinVertex(i)] = {.visible = JoinVertex(i), .rows = inputs.relations[i].rows};
     }
     Int128 cost = 0;
     for (std::size_t i = 0; i < operations.size(); ++i) {
@@ -225,25 +369,12 @@ struct Problem {
       const auto& left = outputs_by_set[op.left];
       const auto& right = outputs_by_set[op.right];
       const auto side = operations[i].Executable(op.node().build, right.streaming);
-      const auto output = operations[i].Produce(left, right, side);
+      const auto output = operations[i].Produce(left, right, side, i);
       outputs_by_set[op.left | op.right] = output;
-      cost += operations[i].Cost(left.rows, right.rows, output.rows, side);
+      cost += operations[i].Cost(left, right, output, side, payload);
     }
     return SaturatedEstimate(cost);
   }
-};
-
-// A subset alone no longer describes the result. Keep separate entries for
-// distinct consumed operators, visibility, pipelines and row estimates.
-// CD-C checks padding-sensitive rotations. Prepare already excludes unsafe
-// domain reductions, so no later decision needs a separate padding mask.
-// In particular, a more expensive child can make its parent cheaper.
-struct Properties {
-  JoinMask used = 0;
-  JoinMask visible = 0;
-  bool streaming = true;
-  Rows rows;
-  auto operator<=>(const Properties&) const = default;
 };
 
 struct Choice {
@@ -263,9 +394,9 @@ struct Search {
   DirectedJoinResult& result;
   // The enumerator completes each size before visiting its parents. References
   // to the chosen children remain stable for the lifetime of this search.
-  std::vector<std::map<Properties, Choice>> memo;
+  std::vector<std::map<Output, Choice>> memo;
 
-  bool Retain(JoinMask set, const Properties& properties, const Choice& plan) {
+  bool Retain(JoinMask set, const Output& properties, const Choice& plan) {
     auto& entries = memo[set];
     const auto prior = entries.find(properties);
     if (prior != entries.end()) {
@@ -326,23 +457,17 @@ struct Search {
               (b != problem.region.joins[i].right || !CanHide(y.visible, used))) {
             continue;
           }
-          const Output left_input{.rows = x.rows, .streaming = x.streaming};
-          const Output right_input{.rows = y.rows, .streaming = y.streaming};
-          const auto side = op.Build(left_input, right_input, ratio);
-          const auto [rows, streaming] = op.Produce(left_input, right_input, side);
+          const auto side = op.Build(x, y, ratio);
+          const auto output = op.Produce(x, y, side, i);
           const int64_t cost = SaturatedEstimate(Int128{left.cost} + right.cost +
-                                                 op.Cost(x.rows, y.rows, rows, side));
-          auto out = traits.outputs_right ? visible : x.visible;
-          if (traits.appends_mark) {
-            out |= MarkBit(i);
-          }
+                                                 op.Cost(x, y, output, side, problem.payload));
           if ((a | b) == memo.size() - 1) {
             ++result.complete_orders;
           }
-          if (!Retain(a | b, {.used = used, .visible = out, .streaming = streaming, .rows = rows},
+          if (!Retain(a | b, output,
                       {.cost = cost,
                        .index = i,
-                       .rows = rows,
+                       .rows = output.rows,
                        .build = side,
                        .reversed = reversed,
                        .left = &left,

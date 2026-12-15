@@ -454,7 +454,7 @@ decision caused the fallback (`caused_fallback`). Region records also contain th
 | `retained` | True only for a replacement that survived both sharing checks and statement planning |
 | `inputs`, `joins`, `hyperedges` | Region and graph sizes, zero where unavailable |
 | `pairs`, `work`, `entries`, `search_ns` | Work counters and elapsed nanoseconds for this region |
-| `initial_cost`, `best_cost` | Estimated costs of the initial order and the best complete alternative, `null` where unavailable |
+| `initial_cost`, `best_cost` | Estimated work of the initial order and best complete alternative, `null` where unavailable. Compare orders within one region using the same binary. [Directed join costs](adr/0044-dphyp-join-order.md#j13-directed-join-costs) include live build columns and gathers. |
 
 An `outcome` of `declined` means the planner skipped enumeration. A completed search is
 `unchanged` or `reordered`. Count a `reordered` record with `retained: false` as a discarded

@@ -842,7 +842,8 @@ TEST_F(JoinTest, FullJoinNullEqualKeyMatchesPaddingWhenMiddleInputIsEmpty) {
   EXPECT_EQ(result.root, input);
 }
 
-void ExpectLookupBeforeFanout(const plan::LogicalNodePtr& input, const Rows& expected) {
+void ExpectLookupPlacement(const plan::LogicalNodePtr& input, const Rows& expected,
+                           plan::JoinKind top = plan::JoinKind::kInner) {
   plan::RowEstimates estimates;
   const auto result = plan::SearchDirectedJoins(input, estimates);
   ASSERT_EQ(result.search, plan::DPhypStatus::kComplete);
@@ -854,41 +855,53 @@ void ExpectLookupBeforeFanout(const plan::LogicalNodePtr& input, const Rows& exp
   }
   const auto* join = std::get_if<plan::JoinNode>(root.get());
   ASSERT_NE(join, nullptr);
-  EXPECT_EQ(join->kind, plan::JoinKind::kInner);
+  EXPECT_EQ(join->kind, top);
   ExpectBag(input, expected);
   ExpectBag(result.root, expected);
 }
 
 // B duplicates the probe 1 and preserves the NULL probe via a NULL-safe inner key.
 // The lookup in C uses ordinary equality on A alone, so it can precede that fanout.
-void ExpectEarlyLookup(plan::JoinKind kind, const std::vector<std::optional<int64_t>>& witnesses,
-                       const Rows& expected) {
+void ExpectLookupAcrossFanout(plan::JoinKind kind,
+                              const std::vector<std::optional<int64_t>>& witnesses,
+                              const Rows& expected) {
   SCOPED_TRACE(::testing::PrintToString(witnesses));
   constexpr plan::ColumnId kMark{4};
   const auto mark = plan::Traits(kind).appends_mark ? kMark : plan::kNoColumnId;
-  const auto ab = Node(plan::JoinNode{.left = KeyInput(kA, {1, 2, std::nullopt}),
-                                      .right = KeyInput(kB, {1, 1, 2, std::nullopt}),
-                                      .keys = {{.left = {.id = kA, .name = "k"},
-                                                .right = {.id = kB, .name = "k"},
-                                                .null_equal = true}}});
-  const auto input = plan::ResolveSubtreePositions(Node(
-      plan::JoinNode{.kind = kind,
-                     .left = ab,
-                     .right = KeyInput(kC, witnesses),
-                     .keys = {{.left = {.id = kA, .name = "k"}, .right = {.id = kC, .name = "k"}}},
-                     .mark = mark}));
-  ExpectLookupBeforeFanout(input, expected);
+  const auto lookup = [&](const plan::LogicalNodePtr& a) {
+    const auto ab = Node(plan::JoinNode{.left = a,
+                                        .right = KeyInput(kB, {1, 1, 2, std::nullopt}),
+                                        .keys = {{.left = {.id = kA, .name = "k"},
+                                                  .right = {.id = kB, .name = "k"},
+                                                  .null_equal = true}}});
+    return plan::ResolveSubtreePositions(Node(plan::JoinNode{
+        .kind = kind,
+        .left = ab,
+        .right = KeyInput(kC, witnesses),
+        .keys = {{.left = {.id = kA, .name = "k"}, .right = {.id = kC, .name = "k"}}},
+        .mark = mark}));
+  };
+  // With A smaller, the search flips the build. A mark would have to be
+  // gathered for each copy, so it stays above the INNER. ANTI still moves.
+  ExpectLookupPlacement(lookup(KeyInput(kA, {1, 2, std::nullopt})), expected,
+                        plan::Traits(kind).appends_mark ? kind : plan::JoinKind::kInner);
+  if (plan::Traits(kind).appends_mark) {
+    // Two unmatched keys leave the result intact but keep A on the
+    // probe side. Moving the lookup early now avoids the repeated work.
+    ExpectLookupPlacement(lookup(KeyInput(kA, {1, 2, std::nullopt, 3, 4})), expected);
+  }
 }
 
 TEST_F(JoinTest, MarkJoinKeepsTwoValuedExistenceAcrossFanout) {
-  ExpectEarlyLookup(
+  ExpectLookupAcrossFanout(
       plan::JoinKind::kMark, {1, 1, std::nullopt},
       {{"1", "1", "true"}, {"1", "1", "true"}, {"2", "2", "false"}, {"null", "null", "false"}});
 }
 
 TEST_F(JoinTest, MarkJoinPreservesDownstreamOrAfterUnnesting) {
   plan::Catalog catalog;
-  ASSERT_TRUE(catalog.Register("a", KeyTable({1, 2, 3})).ok());
+  // Keep the flag on the probe side. Keys 4 and 5 have no copies in B.
+  ASSERT_TRUE(catalog.Register("a", KeyTable({1, 2, 3, 4, 5})).ok());
   ASSERT_TRUE(catalog.Register("b", KeyTable({1, 1, 2, 3})).ok());
   ASSERT_TRUE(catalog.Register("c", KeyTable({1})).ok());
   const auto bound = plan::testing::BindSql(
@@ -923,22 +936,22 @@ TEST_F(JoinTest, MarkJoinPreservesDownstreamOrAfterUnnesting) {
 
 TEST_F(JoinTest, NullAwareMarkJoinKeepsAllThreeTruthValuesAcrossFanout) {
   constexpr auto kKind = plan::JoinKind::kNullAwareMark;
-  ExpectEarlyLookup(
+  ExpectLookupAcrossFanout(
       kKind, {1, 1},
       {{"1", "1", "true"}, {"1", "1", "true"}, {"2", "2", "false"}, {"null", "null", "null"}});
-  ExpectEarlyLookup(
+  ExpectLookupAcrossFanout(
       kKind, {1, std::nullopt},
       {{"1", "1", "true"}, {"1", "1", "true"}, {"2", "2", "null"}, {"null", "null", "null"}});
-  ExpectEarlyLookup(
+  ExpectLookupAcrossFanout(
       kKind, {},
       {{"1", "1", "false"}, {"1", "1", "false"}, {"2", "2", "false"}, {"null", "null", "false"}});
 }
 
 TEST_F(JoinTest, NullAwareAntiJoinKeepsTheEmptyAndNullWitnessCasesAcrossFanout) {
   constexpr auto kKind = plan::JoinKind::kNullAwareAnti;
-  ExpectEarlyLookup(kKind, {1, 1}, {{"2", "2"}});
-  ExpectEarlyLookup(kKind, {1, std::nullopt}, {});
-  ExpectEarlyLookup(kKind, {}, {{"1", "1"}, {"1", "1"}, {"2", "2"}, {"null", "null"}});
+  ExpectLookupAcrossFanout(kKind, {1, 1}, {{"2", "2"}});
+  ExpectLookupAcrossFanout(kKind, {1, std::nullopt}, {});
+  ExpectLookupAcrossFanout(kKind, {}, {{"1", "1"}, {"1", "1"}, {"2", "2"}, {"null", "null"}});
 }
 
 plan::LogicalNodePtr ScalarProbes(const std::vector<std::optional<int64_t>>& b) {
@@ -960,7 +973,7 @@ TEST_F(JoinTest, ScalarSinglePreservesCopiedCountAndPaddingAfterUnnesting) {
   const auto& project = std::get<plan::ProjectNode>(*input.root);
   ASSERT_EQ(std::get<plan::JoinNode>(*project.input).kind, plan::JoinKind::kSingle);
   // Probe 1 needs the copied count of 2. A missing group yields NULL.
-  ExpectLookupBeforeFanout(input.root, {{"1", "2"}, {"1", "2"}, {"2", "null"}});
+  ExpectLookupPlacement(input.root, {{"1", "2"}, {"1", "2"}, {"2", "null"}});
 }
 
 TEST_F(JoinTest, ScalarOneRowRepeatsCountOfEmptyInputAcrossFanout) {
@@ -970,7 +983,7 @@ TEST_F(JoinTest, ScalarOneRowRepeatsCountOfEmptyInputAcrossFanout) {
                                .aggregates = {{.kind = plan::AggKind::kCountStar, .id = kCount}}});
   const auto input = plan::ResolveSubtreePositions(
       JoinOf(plan::JoinKind::kOneRow, ScalarProbes({1, 1, 2}), count, {}, {}));
-  ExpectLookupBeforeFanout(input, {{"1", "1", "0"}, {"1", "1", "0"}, {"2", "2", "0"}});
+  ExpectLookupPlacement(input, {{"1", "1", "0"}, {"1", "1", "0"}, {"2", "2", "0"}});
 }
 
 TEST_F(JoinTest, ScalarOneRowMovesToTheOppositeInnerBranch) {
@@ -981,14 +994,29 @@ TEST_F(JoinTest, ScalarOneRowMovesToTheOppositeInnerBranch) {
                      {.kind = plan::AggKind::kMin, .arg = key, .id = plan::ColumnId{5}},
                      {.kind = plan::AggKind::kMax, .arg = key, .id = plan::ColumnId{6}}}});
   const auto a = JoinOf(plan::JoinKind::kOneRow, KeyInput(kA, {1, 1, 2}), totals, {}, {});
-  const auto input = plan::ResolveSubtreePositions(
-      JoinOf(a, KeyInput(kB, {1, 2}), {{.id = kA, .name = "k"}}, {{.id = kB, .name = "k"}}));
+  const Rows expected{
+      {"1", "3", "7", "9", "1"}, {"1", "3", "7", "9", "1"}, {"2", "3", "7", "9", "2"}};
   plan::RowEstimates estimates;
+  const auto original = plan::ResolveSubtreePositions(
+      JoinOf(a, KeyInput(kB, {1, 2}), {{.id = kA, .name = "k"}}, {{.id = kB, .name = "k"}}));
+  // A is already the probe. Moving the scalar to the smaller B would
+  // require gathering three extra columns on every match.
+  const auto retained = plan::SearchDirectedJoins(original, estimates);
+  ASSERT_EQ(retained.search, plan::DPhypStatus::kComplete);
+  EXPECT_EQ(retained.best_cost, retained.input_cost);
+  EXPECT_EQ(retained.root, original);
+  ExpectBag(retained.root, expected);
+
+  // Now build on A. The extra B keys do not match. Put the scalar on
+  // the B probe and restore the scalar outputs between A and B.
+  const auto input = plan::ResolveSubtreePositions(Node(
+      plan::JoinNode{.left = a,
+                     .right = KeyInput(kB, {1, 2, 3, 4}),
+                     .keys = {{.left = {.id = kA, .name = "k"}, .right = {.id = kB, .name = "k"}}},
+                     .build = plan::BuildSide::kLeft}));
   const auto result = plan::SearchDirectedJoins(input, estimates);
   ASSERT_EQ(result.search, plan::DPhypStatus::kComplete);
   ASSERT_LT(result.best_cost, result.input_cost);
-  // B is the smaller probe. Restore the scalar outputs between A and B
-  // regardless of the orientation chosen for the INNER join.
   ASSERT_EQ(plan::OutputIds(*result.root), plan::OutputIds(*input));
   const auto& project = std::get<plan::ProjectNode>(*result.root);
   const auto& inner = std::get<plan::JoinNode>(*project.input);
@@ -1000,8 +1028,6 @@ TEST_F(JoinTest, ScalarOneRowMovesToTheOppositeInnerBranch) {
   ASSERT_NE(scalar, nullptr);
   EXPECT_EQ(scalar->kind, plan::JoinKind::kOneRow);
   EXPECT_EQ(plan::OutputIds(*scalar->left), std::vector{kB});
-  const Rows expected{
-      {"1", "3", "7", "9", "1"}, {"1", "3", "7", "9", "1"}, {"2", "3", "7", "9", "2"}};
   ExpectBag(input, expected);
   ExpectBag(result.root, expected);
 }

@@ -10,7 +10,9 @@ covered J1 to J10. J11 adds diagnostics after the [J10 comparison](../dphyp-comp
 J12 uses [J11's findings](../dphyp-comparison.md#j11-eligibility-and-fallback-diagnostics) to avoid a
 second bind under an outermost LIMIT or OFFSET. The
 [J12 comparison](../dphyp-comparison.md#j12-planning-under-an-outermost-limit-or-offset) shows
-the effect on planning and execution. Changing the default requires a separate decision.
+the effect on planning and execution. [J13](../dphyp-comparison.md#j13-directed-join-costs) prices
+the cost of carrying build columns through a join that multiplies rows. Changing the default
+requires a separate decision.
 
 ## Context
 
@@ -356,6 +358,47 @@ estimation formulas nor the eventual relative cost of gathering, probing and bui
   chains, with one statement-wide read budget, never one scan per candidate. Do not use any estimate to prove
   uniqueness, totality or a semantic transformation.
 
+#### J13 directed join costs
+
+The J10 comparison found a case where moving a MARK before an INNER join cut the total rows
+emitted by both joins almost in half and doubled execution time. The earlier lookup put a packed
+Boolean on the build side. The INNER join then had to gather the flag for every match. Moving
+a ONE-ROW join earlier can turn a cheap broadcast into a similar gather.
+
+Use the [same operation](../../src/plan/directed_join_search.cc) to derive output properties and
+price each step of the initial tree and the alternatives in a directed region. Count work in
+relative units. The estimates are useful for comparing orders within a region. They cannot predict
+elapsed time or the number of bytes live at once.
+
+1. Charge one unit per emitted row and per build row. A ONE-ROW join broadcasts slices of a
+   prebuilt vector and stops here. A keyless nested loop adds the product of its input counts.
+   Keyed existence, mark and SINGLE lookups add one unit per probe. With a residual they also
+   assemble and test estimated pairs at two units per pair. The grouping proof caps SINGLE
+   candidates at one per probe. LEFT adds one unit per estimated unmatched preserved row.
+2. Resolve direct aliases to their source once per region. Group fields by producing input or
+   mark, key uses and residual or output uses. Include the whole region output because restoring
+   its order can introduce a projection that reads it all. A use below the current split is
+   finished. The current residual and later uses still need their fields. The base charge covers
+   the current keys.
+3. For each additional live field of a visible build, charge for retaining it once per build row
+   and gathering it once per estimated read. A hidden witness contributes no output fields.
+   SEMI and ANTI building on the preserved side gather the surviving build rows. A right-build
+   LEFT reads only matches. FULL counts matches plus its upper bound on unmatched build rows.
+   SINGLE uses a nullable gather per probe. Passing through probe columns adds no build gathers.
+
+| Field | Retain | Gather |
+| --- | ---: | ---: |
+| Ordinary fixed width | 1 | 1 |
+| Boolean, including a mark | 1 | 2 |
+| HUGEINT or wide DECIMAL | 2 | 2 |
+| VARCHAR | 4 | 4 |
+
+These are heuristics. The Boolean weight reflects unpacking and repacking during a gather.
+VARCHAR uses the inner search's 32-byte estimate. Widen products before saturating. Keep the
+incoming tree on a tie. Pure inner regions retain their own cost model. This step changes no
+eligibility rule, search budget, fallback or default. Accounting for overlapping build lifetimes
+and testing the predicted peak against the session budget remain separate work.
+
 ### 7. Rebuild and integrate
 
 ```text
@@ -399,7 +442,7 @@ guarded build.
 Extend `JoinOrderSearch` through session options, `query`, `explain`, `bench` and the differential harness.
 All entry points must select the same path. No new flag is available from this ADR alone.
 
-| `--join-order` | J9 comparison | J10–J12 | If promoted |
+| `--join-order` | J9 comparison | J10–J13 | If promoted |
 | --- | --- | --- | --- |
 | `cost` (default) | Binder DPccp with its greedy fallback | Binder DPccp | Post-unnesting DPhyp |
 | `dphyp` | DPhyp over the existing plan | Post-unnesting DPhyp over a cheap initial order, subject to J12 below | Explicit selection of the new default |
@@ -482,6 +525,7 @@ changing the default. Keep the existing DPccp implementation available as a cont
 | J10 | J9 | Move the primary search, repeat the comparisons with the cheap initial tree and deferred aggregate placement, then switch the default only if justified. |
 | J11 | J10 | Attribute fallbacks by query and region. Account for discarded work and unvisited branches, repeat the comparisons and verify that detailed diagnostics preserve plans, counters, results and errors. |
 | J12 | J11 | Avoid replanning under an outermost LIMIT or positive OFFSET when the final order is known. Verify a single bind, preserve nested searches and error spans, and measure planning and execution against J11. |
+| J13 | J12 | Price live build columns and gathers in directed regions. Compare work estimates, operator profiles, timings, answers and memory failures against J12 and DPccp on both hosts. |
 
 Update the architecture, SQL and CLI documentation with the PR that changes each behavior. A failed
 promotion comparison leaves the current default in place. The explicit legacy selection remains a way to
