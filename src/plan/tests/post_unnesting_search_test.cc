@@ -770,6 +770,47 @@ TEST(PostUnnestingSearchTest, MovesExistenceBeforeFanoutAndKeepsTheOriginalRetry
   }
 }
 
+TEST(PostUnnestingSearchTest, PricesMarkAndScalarPayloadsAcrossFanout) {
+  const auto catalog = FanoutCatalog(4'000);
+  const auto check = [&](const char* query, JoinKind kind) {
+    SCOPED_TRACE(query);
+    const auto stmt = sql::Parse(query);
+    ASSERT_TRUE(stmt.has_value()) << stmt.error().message;
+    JoinSearchStats stats;
+    const auto plan = BindAndOptimize(
+        *stmt, catalog, {.join_order = JoinOrderSearch::kDPhyp, .join_search_stats = &stats});
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    EXPECT_FALSE(stats.legacy_fallback);
+    EXPECT_EQ(stats.completed, 1U);
+    const auto* top = testing::FirstJoin(*plan);
+    ASSERT_NE(top, nullptr);
+    // Only the keyed scalar saves enough probe work to justify gathering
+    // the extra build column on all 4,000 trips.
+    const bool early = kind == JoinKind::kSingle;
+    EXPECT_EQ(stats.changed, early ? 1U : 0U);
+    ASSERT_EQ(top->kind, early ? JoinKind::kInner : kind) << Explain(*plan);
+    if (early) {
+      const auto& build = top->build == BuildSide::kLeft ? top->left : top->right;
+      const auto* lookup = testing::FirstJoin(LogicalPlan{.root = build});
+      ASSERT_NE(lookup, nullptr);
+      EXPECT_EQ(lookup->kind, kind);
+    }
+  };
+  check(
+      "SELECT COUNT(*) FROM people a JOIN trips b ON a.k = b.k "
+      "WHERE EXISTS (SELECT 1 FROM picked p WHERE p.k = a.k) OR a.k = 7",
+      JoinKind::kMark);
+  check(
+      "SELECT COUNT(x.n) FROM (SELECT (SELECT COUNT(*) FROM picked) AS n "
+      "FROM people a JOIN trips b ON a.k = b.k) x",
+      JoinKind::kOneRow);
+  check(
+      "SELECT COUNT(x.n) FROM (SELECT (SELECT d.n FROM "
+      "(SELECT k, COUNT(*) AS n FROM picked GROUP BY k) d WHERE d.k = a.k) AS n "
+      "FROM people a JOIN trips b ON a.k = b.k) x",
+      JoinKind::kSingle);
+}
+
 TEST(PostUnnestingSearchTest, KeepsTheInputOrderForLimitsOffsetsAndRowNumbers) {
   const auto catalog = FanoutCatalog();
   const auto query = std::string{"SELECT a.k"} + kFanout;

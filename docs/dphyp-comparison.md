@@ -3,8 +3,8 @@
 **Keep `cost` on DPccp.** [J10](#j10-primary-search) moves the opt-in cost search after unnesting
 and defers partial aggregate placement. It cuts planning time on dense joins and reduces work on
 selective existence tests. [J12](#j12-planning-under-an-outermost-limit-or-offset) reduces replans
-from 88 to 31 on the 99-query set. Moving a MARK or ONE-ROW join earlier can still slow execution
-even when the intermediate result is smaller.
+from 88 to 31 on the 99-query set. [J13](#j13-directed-join-costs) fixes the MARK and ONE-ROW
+slowdowns in the original cases. It leaves the peak cost of overlapping builds unresolved.
 
 ## J9 second search
 
@@ -487,3 +487,107 @@ give no evidence of a consistent execution speedup.
 With detailed diagnostics off, physical plans and result bytes matched J11 for 145 cases on Mac
 and 151 on Linux in each of `dphyp` and `dpccp`. The separate Mac single-table control checked
 counters for all 43 queries. Outside the direct decisions, the search counters were unchanged.
+
+## J13 directed join costs
+
+**Keep `cost` on DPccp.** On the [original synthetic cases](#original-synthetic-cases),
+[J13](adr/0044-dphyp-join-order.md#j13-directed-join-costs) changed just two physical plans
+relative to J12. MARK and ONE-ROW both returned to the DPccp order. SEMI, ANTI and SINGLE
+kept their earlier lookups. The sparse LEFT join stayed in place. Each host completed 11 searches
+and replaced five initial orders, down from seven. The only counter that changed was `changed`.
+
+Use the [same hosts and settings](#method) with the J12 static binary at `a745a2fc` and the
+J13 static binary after the wide-key correction. Time three arms per query, rotating the starting
+arm and reversing adjacent rounds to cover all six orders. Discard one warm-up round, then
+take medians over 15 rounds with details off. Separately compare physical plans and JSON result
+bytes, including J12 DPccp as a fourth control. Check ordinary counters against three detailed
+attempts. Run five separate `explain --analyze` profiles per arm.
+
+### Execution and peak memory
+
+Each cell gives **DPccp / J12 DPhyp / J13 DPhyp**. Execution is in ms and tracked peak is in
+decimal MB. The unchanged plans help show the timing and memory variation between runs.
+
+| Case | Mac ms | Linux ms | Mac MB | Linux MB |
+| --- | ---: | ---: | ---: | ---: |
+| 1 · SEMI, few | 10.08 / 4.81 / 4.85 | 50.97 / 34.40 / 34.94 | 7.68 / 5.36 / 5.36 | 23.56 / 21.19 / 21.20 |
+| 2 · SEMI, everyone | 11.87 / 10.88 / 11.00 | 63.51 / 58.00 / 59.85 | 18.20 / 14.39 / 14.39 | 57.64 / 44.96 / 46.01 |
+| 3 · ANTI, few | 13.83 / 11.37 / 11.83 | 56.44 / 55.79 / 54.93 | 16.51 / 16.64 / 16.64 | 55.94 / 49.43 / 49.41 |
+| 4 · ANTI, everyone | 12.99 / 2.22 / 2.24 | 65.72 / 24.04 / 24.75 | 18.72 / 4.81 / 4.81 | 58.67 / 4.81 / 4.81 |
+| 5 · SINGLE | 20.76 / 18.23 / 18.23 | 73.51 / 63.68 / 63.58 | 24.96 / 19.40 / 19.40 | 73.81 / 59.87 / 58.86 |
+| 6 · ONE-ROW | 10.24 / 12.60 / 10.08 | 44.83 / 48.63 / 44.57 | 14.91 / 17.29 / 14.91 | 48.08 / 53.07 / 47.01 |
+| 11 · LEFT | 18.27 / 17.95 / 18.52 | 53.18 / 52.28 / 52.44 | 17.30 / 17.30 / 17.30 | 53.13 / 54.17 / 53.60 |
+| 12 · MARK | 12.20 / 26.47 / 12.84 | 56.36 / 68.06 / 58.12 | 17.66 / 15.53 / 17.65 | 56.60 / 51.46 / 54.96 |
+
+Across all 12 cases, including the dense joins, the geometric mean execution ratio of J13 to
+J12 was 0.931 on Mac and 0.982 on Linux. Against DPccp it was 0.789 and 0.872. Search time
+relative to J12 was 0.983 on both hosts. These are small synthetic workloads with one particular
+key distribution. The gains do not predict how often a different plan will help other queries.
+
+### Why more output rows can cost less
+
+The two joins together emitted exactly the estimated number of rows in these profiles. The
+timings below are the median `gather_ns` of the multiplying INNER join, in ms summed across
+workers. They can exceed elapsed time. Each arrow runs from J12 to J13. Costs compare the
+initial order to the best complete order **within J13**, in relative work units.
+
+| Case | J13 initial / best | Join rows, millions | Mac gather ms | Linux gather ms |
+| --- | ---: | ---: | ---: | ---: |
+| 5 · SINGLE | 16,102,000 / 8,502,000 | 4.1 → 4.1 | 33.93 → 34.37 | 134.31 → 135.61 |
+| 6 · ONE-ROW | 8,100,001 / 8,100,001 | 4.1 → 8.0 | 18.42 → 8.82 | 128.78 → 72.07 |
+| 12 · MARK | 12,101,000 / 12,101,000 | 4.1 → 8.0 | 63.71 → 8.60 | 345.02 → 66.71 |
+
+In case 12, checking existence on 100,000 rows before the fan-out saves 3.9 million probes
+and 3.9 million mark outputs. But carrying the packed flag costs 100,000 units to retain it and
+eight million to gather it four million times. That puts the early plan at 12,401,000 units.
+The late plan wins by 300,000. Case 6 broadcasts slices with no hash lookup. The savings from
+moving the broadcast onto the build also fall short of the gather cost. Case 5 still saves
+enough keyed lookups and nullable gathers to move the SINGLE early.
+
+### Memory limits
+
+MARK traded higher peak memory for lower execution time relative to J12. ONE-ROW reduced both.
+Repeat the [J10 sweep](#j10-primary-search) at 24, 32, 40, 48 and 64 KiB and at 1, 2, 4, 8, 12,
+16, 20, 24 and 32 MiB. Add 48, 64 and 96 MiB on Linux. Count a memory failure only on exit 1
+with a JSON memory error. Check every successful answer against DPccp at the normal budget.
+
+Each arm covered 168 query and budget combinations on Mac and 204 on Linux. On **each** host
+DPccp had 67 memory failures and both DPhyp versions had the same 66. Only case 1 at 2 MiB
+succeeded exclusively under DPhyp. All successful answers matched. This includes the session's
+existing retry. The test says nothing about whether the first plan would fit without a retry.
+
+### Analytical checks and remaining regressions
+
+The first set is derived from TPC-H. This workload is derived from the TPC-H Benchmark and is not
+comparable to published TPC-H Benchmark results, as this implementation does not comply with all
+requirements of the TPC-H Benchmark.
+
+The second set is derived from TPC-DS. This workload is derived from the TPC-DS Benchmark and is not
+comparable to published TPC-DS Benchmark results, as this implementation does not comply with all
+requirements of the TPC-DS Benchmark.
+
+All four arms returned identical JSON bytes on 145 cases on Mac and 151 on Linux. Each host
+ran the 12 original and 12 slice cases, all 22 queries of the first set (Mac SF0.1, Linux SF100)
+and all 99 of the second at SF1. Linux also ran the six-query SF100 sample of the second set.
+All DPccp plans matched across versions. All analytical and slice plans in DPhyp matched J12.
+On Mac the additional 43 single-table control queries had unchanged diagnostics.
+
+Within the analytical sets, the only physical plan differences between DPhyp and DPccp were
+queries 13 and 91 at SF1 and query 91 in the SF100 sample. For those cases the table gives
+median execution in ms and peak in decimal MB over five rounds after one warm-up, in the same
+**DPccp / J12 DPhyp / J13 DPhyp** order.
+
+| Host and scale | Query | Execution ms | Peak MB |
+| --- | ---: | ---: | ---: |
+| Mac SF1 | 13 | 108.24 / 115.02 / 114.26 | 12.98 / 17.48 / 17.48 |
+| Mac SF1 | 91 | 47.85 / 48.98 / 49.75 | 2.27 / 2.27 / 2.27 |
+| Linux SF1 | 13 | 250.36 / 265.86 / 248.51 | 14.91 / 19.50 / 19.25 |
+| Linux SF1 | 91 | 84.79 / 103.01 / 101.20 | 2.27 / 3.09 / 2.95 |
+| Linux SF100 | 91 | 182.12 / 175.37 / 171.61 | 125.81 / 131.28 / 129.12 |
+
+Query 91 at SF1 still trailed DPccp on both machines, by 19% on Linux. For query 13 the
+Linux timing was close to DPccp, but both machines used more memory. J12 and J13 picked
+the same orders on these queries. In the first run, before the wide-key correction, query 13
+at SF1 took 246.57 / 267.59 / 270.15 ms on Linux. The variation on unchanged plans makes
+the timing difference inconclusive. The next comparison should account for overlapping
+build lifetimes, including ties on dense joins, before revisiting the default.
