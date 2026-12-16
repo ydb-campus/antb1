@@ -210,6 +210,9 @@ Every module except `common` may also depend on `common` directly; those edges a
 
 ## Query lifecycle
 
+The [optimizer pipeline](optimizer-pipeline.md) lists the logical passes in execution order and
+shows how unnesting, DPhyp search and DPccp fallback interact in steps 4 and 5.
+
 A query such as `antb1 query -c "SELECT COUNT(*) FROM t" --table "t=/data/part_*.parquet"` runs through these
 steps (only step 7 uses more than one thread):
 
@@ -306,7 +309,7 @@ steps (only step 7 uses more than one thread):
    column gets a `plan::ColumnId` where it is created (a field, a computed expression, an aggregate call or key, a
    select item), and a column reference names the column it reads by id and by its position in the input ([ADR
    0022](adr/0022-joins-and-query-blocks.md)).
-5. Optimize (`plan::Optimize`, which can fail): first the unnesting pass (`src/plan/unnesting.h`), which replaces
+5. `plan::BindAndOptimize` calls `OptimizeBoundPlan`. Its first pass, unnesting (`src/plan/unnesting.h`), replaces
    every `DependentJoin` with ordinary joins or rejects the query with exit code 4, so no later rule and no operator
    meets one (ADR 0023): one rule table, read by the join's kind traits, with a rule per node type on the way to the
    correlated filter and substitution as its terminal step (ADR 0041's decisions 16 to 20). A scalar subquery's
