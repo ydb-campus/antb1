@@ -30,7 +30,6 @@
 #include "antb1/plan/explain.h"
 #include "antb1/plan/join_search_details.h"
 #include "antb1/plan/logical_plan.h"
-#include "antb1/plan/optimizer.h"
 #include "antb1/plan/sql_status.h"
 #include "antb1/plan/types.h"
 #include "antb1/sql/parser.h"
@@ -321,11 +320,15 @@ TEST_F(SessionTest, SharedCandidateJoinReleasesItsBuildBeforeMemoryRetry) {
   constexpr std::string_view kSql =
       "SELECT c.k FROM c WHERE EXISTS (SELECT 1 FROM p WHERE p.k = c.k) "
       "AND NOT EXISTS (SELECT 1 FROM r WHERE r.k = c.k)";
+  const auto answer = session->Execute(kSql);
+  ASSERT_TRUE(answer.ok()) << answer.status();
+  EXPECT_EQ(answer->table->num_rows(), kCandidates);
   const auto stmt = sql::Parse(kSql);
   ASSERT_TRUE(stmt.has_value());
-  const auto bound = plan::Bind(*stmt, session->catalog(), {});
-  ASSERT_TRUE(bound.ok()) << bound.status();
-  const auto optimized = plan::Optimize(*bound);
+  // Inject the failure into the original SEMI / ANTI chain. Searching the
+  // unnested joins can remove the shared candidate build altogether.
+  const auto optimized = plan::BindAndOptimize(*stmt, session->catalog(),
+                                               {.join_order = plan::JoinOrderSearch::kDPccp});
   ASSERT_TRUE(optimized.ok()) << optimized.status();
   auto parent = *optimized;
   constexpr auto kParentKey = plan::ColumnId{1'000'000};
@@ -746,21 +749,27 @@ TEST_F(SessionTest, RegroupingHasTheSameMatchesWithEitherJoinBuild) {
       "SELECT a,b,bucket,n FROM (SELECT a,b,bucket,SUM(v) AS n FROM readings JOIN labels "
       "ON readings.k=labels.k GROUP BY a,b,bucket) g WHERE bucket=2 ORDER BY a,b";
   QueryResult reference;
-  for (const int ratio : {200, 100}) {
-    auto session = Session::Make({.build_side_ratio = ratio}).ValueOrDie();
-    ASSERT_TRUE(session->RegisterParquet("labels", {(dir_ / "labels.parquet").string()}).ok());
-    ASSERT_TRUE(session->RegisterParquet("readings", {(dir_ / "readings.parquet").string()}).ok());
-    const auto plan = session->ExplainPhysical(kSql);
-    ASSERT_TRUE(plan.ok()) << plan.status();
-    EXPECT_EQ(plan->contains("PartGroupAggregate GroupAggregate keys=[labels.a"), ratio == 100)
-        << *plan;
-    const auto result = session->Execute(kSql);
-    ASSERT_TRUE(result.ok()) << result.status();
-    ASSERT_GT(result->table->num_rows(), 0);
-    if (reference.table == nullptr) {
-      reference = *result;
-    } else {
-      EXPECT_TRUE(reference.table->Equals(*result->table));
+  // DPccp can exchange this DOUBLE aggregate and exercises both builds.
+  // DPhyp keeps it above the join to preserve accumulation order.
+  for (const auto search : {plan::JoinOrderSearch::kDPccp, plan::JoinOrderSearch::kCost}) {
+    for (const int ratio : {200, 100}) {
+      auto session = Session::Make({.build_side_ratio = ratio, .join_order = search}).ValueOrDie();
+      ASSERT_TRUE(session->RegisterParquet("labels", {(dir_ / "labels.parquet").string()}).ok());
+      ASSERT_TRUE(
+          session->RegisterParquet("readings", {(dir_ / "readings.parquet").string()}).ok());
+      const auto physical = session->ExplainPhysical(kSql);
+      ASSERT_TRUE(physical.ok()) << physical.status();
+      EXPECT_EQ(physical->contains("PartGroupAggregate GroupAggregate keys=[labels.a"),
+                search == plan::JoinOrderSearch::kCost || ratio == 100)
+          << *physical;
+      const auto result = session->Execute(kSql);
+      ASSERT_TRUE(result.ok()) << result.status();
+      ASSERT_GT(result->table->num_rows(), 0);
+      if (reference.table == nullptr) {
+        reference = *result;
+      } else {
+        EXPECT_TRUE(reference.table->Equals(*result->table));
+      }
     }
   }
 }
@@ -1536,37 +1545,48 @@ TEST_F(SessionTest, DPhypRetriesWithDPccpWhenTheTiedGreedyOrderExceedsTheBudget)
     ASSERT_TRUE(control->RegisterParquet("t", {path_}).ok());
     const auto baseline = control->ExplainAnalyze(sql);
     ASSERT_TRUE(baseline.ok()) << baseline.status();
-    const auto expected = control->Execute(sql);
+    plan::JoinSearchStats control_stats;
+    plan::JoinSearchDetails control_details;
+    const auto expected = control->Execute(sql, &control_stats, &control_details);
     ASSERT_TRUE(expected.ok()) << expected.status();
+    EXPECT_EQ(control_stats.completed, 0U);
+    EXPECT_EQ(control_details.trials, 0U);
+    EXPECT_FALSE(expected->retried);
     ASSERT_EQ(expected->table->num_rows(), changed_branch ? 2 : 1);
     const auto expected_rows = Rows(*expected);
     EXPECT_EQ(expected_rows.front().front(), "10");
 
     const auto limit = std::max(expected->peak_memory, baseline->peak_memory);
-    auto session =
-        Session::Make({.memory_limit = limit, .join_order = plan::JoinOrderSearch::kDPhyp})
-            .ValueOrDie();
-    ASSERT_TRUE(session->RegisterParquet("t", {path_}).ok());
-    {
-      plan::JoinSearchStats stats;
-      plan::JoinSearchDetails details;
-      const auto result = session->Execute(sql, &stats, &details);
-      ASSERT_TRUE(result.ok()) << result.status();
-      EXPECT_EQ(stats.completed, changed_branch ? 2U : 1U);
-      EXPECT_EQ(stats.changed, changed_branch ? 1U : 0U);
-      EXPECT_TRUE(result->retried);
-      // The execution retry must not overwrite the original planning decisions.
-      ASSERT_EQ(details.regions.size(), stats.completed);
-      EXPECT_EQ(details.regions.front().reason, plan::JoinSearchReason::kEqualCost);
-      EXPECT_EQ(details.fallback_reason, plan::JoinSearchReason::kNone);
-      EXPECT_EQ(details.replan_ns, 0);
-      EXPECT_EQ(Rows(*result), Rows(*expected));
-    }  // Release the result so the profiled run gets the same budget.
-    const auto profile = session->ExplainAnalyze(sql);
-    ASSERT_TRUE(profile.ok()) << profile.status();
-    EXPECT_EQ(profile->rows, baseline->rows);
-    EXPECT_EQ(FormatPhysicalPlan(profile->output, *profile->root),
-              FormatPhysicalPlan(baseline->output, *baseline->root));
+    // Both the session default and explicit cost must run DPhyp first and
+    // be able to request a fresh DPccp order on an execution memory failure.
+    constexpr std::array<std::optional<plan::JoinOrderSearch>, 3> kModes = {
+        std::nullopt, plan::JoinOrderSearch::kCost, plan::JoinOrderSearch::kDPhyp};
+    for (const auto mode : kModes) {
+      SCOPED_TRACE(::testing::PrintToString(mode));
+      auto session = Session::Make({.memory_limit = limit, .join_order = mode}).ValueOrDie();
+      ASSERT_TRUE(session->RegisterParquet("t", {path_}).ok());
+      {
+        plan::JoinSearchStats stats;
+        plan::JoinSearchDetails details;
+        const auto result = session->Execute(sql, &stats, &details);
+        ASSERT_TRUE(result.ok()) << result.status();
+        EXPECT_EQ(stats.completed, changed_branch ? 2U : 1U);
+        EXPECT_EQ(stats.changed, changed_branch ? 1U : 0U);
+        EXPECT_FALSE(stats.legacy_fallback);
+        EXPECT_TRUE(result->retried);
+        // The execution retry must not overwrite the original planning decisions.
+        ASSERT_EQ(details.regions.size(), stats.completed);
+        EXPECT_EQ(details.regions.front().reason, plan::JoinSearchReason::kEqualCost);
+        EXPECT_EQ(details.fallback_reason, plan::JoinSearchReason::kNone);
+        EXPECT_EQ(details.replan_ns, 0);
+        EXPECT_EQ(Rows(*result), expected_rows);
+      }  // Release the result so the profiled run gets the same budget.
+      const auto profile = session->ExplainAnalyze(sql);
+      ASSERT_TRUE(profile.ok()) << profile.status();
+      EXPECT_EQ(profile->rows, baseline->rows);
+      EXPECT_EQ(FormatPhysicalPlan(profile->output, *profile->root),
+                FormatPhysicalPlan(baseline->output, *baseline->root));
+    }
   }
 }
 
@@ -2035,16 +2055,25 @@ TEST_F(SessionTest, BindOverlapReadsRealParquetWithinTheQueryBudget) {
   ASSERT_TRUE(statement.has_value());
   exec::MemoryBudget normal(std::nullopt);
   exec::MemoryBudget limited(1);
-  const auto refined = plan::Bind(*statement, session->catalog(), {.bind_pool = &normal});
-  const auto fallback = plan::Bind(*statement, session->catalog(), {.bind_pool = &limited});
+  // Only the final binder order can spend the overlap-read budget.
+  const auto refined =
+      plan::Bind(*statement, session->catalog(),
+                 {.join_order = plan::JoinOrderSearch::kDPccp, .bind_pool = &normal});
+  const auto fallback =
+      plan::Bind(*statement, session->catalog(),
+                 {.join_order = plan::JoinOrderSearch::kDPccp, .bind_pool = &limited});
   ASSERT_TRUE(refined.ok()) << refined.status();
   ASSERT_TRUE(fallback.ok()) << fallback.status();
   EXPECT_GT(normal.max_memory(), 0);
   EXPECT_EQ(normal.bytes_allocated(), 0);
   EXPECT_EQ(limited.max_memory(), 0);
   EXPECT_NE(plan::Explain(*refined), plan::Explain(*fallback));
-  const auto answer = session->Execute(kSql);
+  plan::JoinSearchStats stats;
+  plan::JoinSearchDetails details;
+  const auto answer = session->Execute(kSql, &stats, &details);
   ASSERT_TRUE(answer.ok()) << answer.status();
+  EXPECT_TRUE(stats.legacy_fallback);
+  EXPECT_EQ(details.fallback_reason, plan::JoinSearchReason::kOverlapScanDeferred);
   EXPECT_EQ(answer->table->column(0)->GetScalar(0).ValueOrDie()->ToString(), "9000");
 }
 
@@ -2433,10 +2462,8 @@ TEST_F(SessionTest, RetriesTheOriginalJoinWhenTheAggregateWindowExceedsTheBudget
   const auto stmt = sql::Parse(kSql);
   ASSERT_TRUE(stmt.has_value());
   const plan::BindOptions options{.memory_limit = kLimit};
-  const auto bound = plan::Bind(*stmt, session->catalog(), options);
-  ASSERT_TRUE(bound.ok()) << bound.status();
   plan::LogicalPlan fallback;
-  const auto optimized = plan::Optimize(*bound, options, &fallback);
+  const auto optimized = plan::BindAndOptimize(*stmt, session->catalog(), options, &fallback);
   ASSERT_TRUE(optimized.ok()) << optimized.status();
   ASSERT_NE(fallback.root, nullptr);
   EXPECT_TRUE(plan::Explain(*optimized).contains("Window"));

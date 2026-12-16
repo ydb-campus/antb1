@@ -267,7 +267,7 @@ class Orderer {
   }
 
   std::vector<JoinStep> Order() {
-    if (search_ == JoinOrderSearch::kDPhyp) {
+    if (UsesDPhyp(search_)) {
       if (relations_.size() == 2) {
         // Same orientation as Searcher::Emit, without constructing a memo.
         // Largest-first here would silently change an explicit build ratio.
@@ -514,7 +514,7 @@ std::vector<JoinStep> OrderJoins(std::span<const JoinRelation> relations,
     // each component before combining disconnected parts with crosses.
     if (part.size() >= 3 && part.size() <= kSearchRelations && search != JoinOrderSearch::kGreedy) {
       steps.back().order_source =
-          search == JoinOrderSearch::kDPhyp ? JoinOrderSource::kDeferred : JoinOrderSource::kDPccp;
+          UsesDPhyp(search) ? JoinOrderSource::kDeferred : JoinOrderSource::kDPccp;
     }
     // Walk the chosen tree in dependency order. Retain a written or inferred predicate exactly
     // when the inputs and the keys already retained do not yet establish it.

@@ -166,11 +166,11 @@ TEST_F(CliTest, DPhypCanMoveAnUnnestedSemiBeforeFanout) {
     SCOPED_TRACE(mode);
     const auto plan = run("explain", mode);
     ASSERT_EQ(plan.code, kExitOk) << plan.err;
-    if (std::string_view(mode) == "dphyp") {
+    if (std::string_view(mode) != "dpccp") {
+      EXPECT_EQ(plan.out, original.out);
       ASSERT_TRUE(plan.out.contains("Join SEMI")) << plan.out;
       EXPECT_LT(plan.out.find("Join INNER"), plan.out.find("Join SEMI")) << plan.out;
     } else {
-      EXPECT_EQ(plan.out, original.out);
       ASSERT_TRUE(plan.out.contains("Join INNER")) << plan.out;
       EXPECT_LT(plan.out.find("Join SEMI"), plan.out.find("Join INNER")) << plan.out;
     }
@@ -486,16 +486,20 @@ TEST_F(CliTest, BenchReportsRedactedPerTryPlanStatsOnlyWhenRequested) {
       WriteFile("plans.sql",
                 "SELECT a.EventDate FROM t a JOIN t b ON a.EventDate=b.EventDate "
                 "JOIN t c ON b.EventDate=c.EventDate\nSELECT private_name FROM t\n");
-  for (const std::string mode : {"dpccp", "dphyp"}) {
+  for (const std::string mode : {"", "cost", "dpccp", "dphyp"}) {
     SCOPED_TRACE(mode);
-    const auto run = Invoke({"bench", "--queries", queries, "--table", "t=" + path_, "--tries", "2",
-                             "--threads", "1", "--join-order", mode, "--plan-stats", "--out", "-"},
-                            "", FakeHooks(std::make_shared<int>(0)));
+    std::vector<std::string> args{"bench",      "--queries",    queries, "--table",
+                                  "t=" + path_, "--tries",      "2",     "--threads",
+                                  "1",          "--plan-stats", "--out", "-"};
+    if (!mode.empty()) {
+      args.insert(args.end(), {"--join-order", mode});
+    }
+    const auto run = Invoke(args, "", FakeHooks(std::make_shared<int>(0)));
     ASSERT_EQ(run.code, kExitOk) << run.err;
     EXPECT_FALSE(run.out.contains("EventDate"));
     EXPECT_FALSE(run.out.contains("private_name"));
     EXPECT_FALSE(run.err.contains("private_name"));
-    EXPECT_TRUE(run.out.contains("\"join_order\": \"" + mode + "\""));
+    EXPECT_TRUE(run.out.contains("\"join_order\": \"" + (mode.empty() ? "cost" : mode) + "\""));
     const auto start = run.out.find(R"("plan_stats": [)");
     ASSERT_NE(start, std::string::npos) << run.out;
     const auto stats = run.out.substr(start);
@@ -513,7 +517,7 @@ TEST_F(CliTest, BenchReportsRedactedPerTryPlanStatsOnlyWhenRequested) {
     EXPECT_TRUE(stats.contains(R"("legacy_fallback": false)"));
     EXPECT_TRUE(stats.contains(R"("unproved_order": false)"));
     // Both tries start with fresh counters. DPccp does no post-unnesting search.
-    const std::string completed = mode == "dphyp" ? R"("completed": 1,)" : R"("completed": 0,)";
+    const std::string completed = mode == "dpccp" ? R"("completed": 0,)" : R"("completed": 1,)";
     const auto first = stats.find(completed);
     ASSERT_NE(first, std::string::npos) << stats;
     EXPECT_NE(stats.find(completed, first + 1), std::string::npos) << stats;

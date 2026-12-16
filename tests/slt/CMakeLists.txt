@@ -116,16 +116,16 @@ foreach(area_dir IN LISTS _areas)
         ${_name}
         PROPERTIES LABELS parallel FIXTURES_REQUIRED antb1_fixtures TIMEOUT 300
       )
-      # ADR 0044: repeat join, subquery and aggregate placement cases with
-      # the same expectations and serial and parallel settings, including D25.
+      # ADR 0044: cost exercises DPhyp. Repeat join, subquery and aggregate
+      # placement cases (including D25) with DPccp under the same settings.
       if(
         _area STREQUAL "joins"
         OR _area STREQUAL "subqueries"
         OR (_area STREQUAL "aggregates" AND _stem STREQUAL "placement")
       )
         foreach(_label slt parallel)
-          set(_name "${_label}.dphyp.${_area}.${_stem}")
-          antb1_slt_args(_args ${_name} --engine antb1 --join-order dphyp)
+          set(_name "${_label}.dpccp.${_area}.${_stem}")
+          antb1_slt_args(_args ${_name} --engine antb1 --join-order dpccp)
           if(_label STREQUAL "parallel")
             list(APPEND _args ${_parallel_slt})
           endif()
@@ -260,15 +260,19 @@ set(
   promos
 )
 if(ANTB1_HAVE_DUCKDB)
-  antb1_slt_args(_args diff.random)
-  add_test(
-    NAME diff.random
-    COMMAND antb1-slt diff ${_args} ${_diff_tables} --seed 20260925 --count 300
-  )
-  set_tests_properties(
-    diff.random
-    PROPERTIES LABELS diff FIXTURES_REQUIRED antb1_fixtures TIMEOUT 300
-  )
+  function(antb1_add_random_diff name)
+    antb1_slt_args(_args ${name} ${ARGN})
+    add_test(
+      NAME ${name}
+      COMMAND antb1-slt diff ${_args} ${_diff_tables} --seed 20260925 --count 300
+    )
+    set_tests_properties(
+      ${name}
+      PROPERTIES LABELS diff FIXTURES_REQUIRED antb1_fixtures TIMEOUT 300
+    )
+  endfunction()
+  antb1_add_random_diff(diff.random)
+  antb1_add_random_diff(diff.dpccp.random --join-order dpccp)
   antb1_slt_args(_args diff.decimal)
   add_test(
     NAME diff.decimal
@@ -325,9 +329,9 @@ if(ANTB1_HAVE_DUCKDB)
     97
   )
   antb1_add_star_diff(diff.star diff)
-  antb1_add_star_diff(diff.dphyp.star diff --join-order dphyp)
+  antb1_add_star_diff(diff.dpccp.star diff --join-order dpccp)
   antb1_add_star_diff(parallel.diff.star parallel ${_parallel_star})
-  antb1_add_star_diff(parallel.dphyp.diff.star parallel ${_parallel_star} --join-order dphyp)
+  antb1_add_star_diff(parallel.dpccp.diff.star parallel ${_parallel_star} --join-order dpccp)
 
   # Self-tests: the differential test must catch every corruption of antb1's results. They run over the 16
   # tables tables.txt held before ADR 0037's PF1, in its order: the generator draws over the tables it is
@@ -402,28 +406,30 @@ if(ANTB1_HAVE_DUCKDB)
     )
   endforeach()
 
-  # The short replay command must select the same planner as the failed comparison.
-  set(_name harness.diff.dphyp_repro)
-  antb1_slt_args(
-    _args
-    ${_name}
-    --seed
-    1
-    --count
-    12
-    --mutate
-    value
-    --join-order
-    dphyp
-    ${_mutate_tables}
-  )
-  antb1_add_expect_test(
-    ${_name}
-    LABELS harness
-    FIXTURES_REQUIRED antb1_fixtures
-    REQUIRE "ANTB1_DIFF_SEED=1 ANTB1_DIFF_ONLY=[0-9]+ pixi run diff-random --join-order dphyp"
-    COMMAND $<TARGET_FILE:antb1-slt> diff ${_args}
-  )
+  # Keep the explicit selection in the replay even when it matches the default.
+  foreach(_mode dpccp dphyp)
+    set(_name harness.diff.${_mode}_repro)
+    antb1_slt_args(
+      _args
+      ${_name}
+      --seed
+      1
+      --count
+      12
+      --mutate
+      value
+      --join-order
+      ${_mode}
+      ${_mutate_tables}
+    )
+    antb1_add_expect_test(
+      ${_name}
+      LABELS harness
+      FIXTURES_REQUIRED antb1_fixtures
+      REQUIRE "ANTB1_DIFF_SEED=1 ANTB1_DIFF_ONLY=[0-9]+ pixi run diff-random --join-order ${_mode}"
+      COMMAND $<TARGET_FILE:antb1-slt> diff ${_args}
+    )
+  endforeach()
 
   # Redaction canary: the only table is named after a sentinel (it appears in the SQL only) and antb1's
   # first value becomes a sentinel; a redacted report prints neither, nor any SQL.

@@ -177,9 +177,10 @@ becomes two ctest tests: `slt.<area>.<file>` checks antb1 and `oracle.<area>.<fi
 expectations. The file format, the tables (`tests/slt/tables.txt`) and the DuckDB lockdown are described in
 [tests/slt/README.md](../tests/slt/README.md).
 
-The join and subquery files and [aggregate placement](../tests/slt/cases/aggregates/placement.slt)
-also run under `--join-order dphyp` against the same expectations, including the D25 overflow.
-`slt.dphyp.<area>.<file>` uses the ordinary serial settings and `parallel.dphyp.<area>.<file>` uses
+The default `cost` mode uses DPhyp. The join and subquery files and
+[aggregate placement](../tests/slt/cases/aggregates/placement.slt) also run under
+`--join-order dpccp` against the same expectations, including the D25 overflow.
+`slt.dpccp.<area>.<file>` uses the ordinary serial settings and `parallel.dpccp.<area>.<file>` uses
 the parallel suite's 1000-row batches and comparison with one thread.
 
 Workflow for new or changed SQL:
@@ -302,16 +303,17 @@ can differ in its last bits between the engines and so order near-ties different
 only on `s`, `i`, the tables and the supported features, so a single case reproduces on its own.
 
 - ctest `diff.random` (label `diff`) runs 300 queries with a fixed seed on every leg, over the tables it names in
-  `tests/slt/CMakeLists.txt`; `diff.decimal` runs 300 more over `decimals`, and `diff.star` 300 over the first eight
+  `tests/slt/CMakeLists.txt`. `diff.dpccp.random` repeats those queries with `--join-order dpccp`.
+  `diff.decimal` runs 300 more over `decimals`, and `diff.star` 300 over the first eight
   tables of the star schema, which it names (`parallel.diff.star` runs them on 4 threads in 97-row batches, so that a
-  row group spans several batches). `diff.dphyp.star` and `parallel.dphyp.diff.star` repeat the same
-  queries and batch settings with post-unnesting join search.
+  row group spans several batches). `diff.dpccp.star` and `parallel.dpccp.diff.star` repeat the same
+  queries and batch settings with DPccp during binding.
 - `pixi run diff-random` runs 2000 queries with a random seed, printed first. `ANTB1_DIFF_SEED` and
   `ANTB1_DIFF_COUNT` set the seed and the count. Extra arguments go to `antb1-slt diff`: `--list` prints the queries
   without running them, `--table NAME` restricts the tables, `--target-percent P` sets the share of queries that
   sample the full target grammar, and `--shard K/N` runs only the queries whose index is K - 1 modulo N.
   `--join-order` selects the antb1 search for both the main session and the `--same-as-threads` session.
-  The short reproduction command includes any nondefault selection.
+  The short reproduction command preserves an explicit `dpccp`, `dphyp` or `greedy` selection.
 - Most queries use only the features declared in `tests/slt/supported_features.h`; for them an antb1 `Unsupported`
   answer is a failure. The rest sample the whole target grammar of [sql-subset.md](sql-subset.md#grammar):
   there an `Unsupported` answer is counted per missing feature and reported, not a failure.

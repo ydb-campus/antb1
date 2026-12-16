@@ -1,8 +1,10 @@
 # Post-unnesting join search comparison
 
-**[J20](#j20-preserving-aggregate-placement-errors) resolves the D25 overflow
-discrepancy on both hosts.** DPhyp preserves the original aggregate placement
-decision when it can affect which rows raise errors. The default remains DPccp.
+**[J21](#j21-making-dphyp-the-default) makes DPhyp the default cost search.**
+Use `--join-order dpccp` to restore the previous planner.
+[J20](#j20-preserving-aggregate-placement-errors) resolved the D25 overflow
+discrepancy on both hosts by preserving the original aggregate placement
+decision when it can affect which rows raise errors.
 
 [J10](#j10-primary-search) moves the opt-in cost search after unnesting
 and defers partial aggregate placement. It cuts planning time on dense joins and reduces work on
@@ -1470,3 +1472,154 @@ for this change. A separate promotion decision should weigh the synthetic
 gains against the limited search coverage on the analytical sets, the
 planning cost on small queries and the variability near the memory limit.
 Keep explicit DPccp coverage and a rollback path if the default changes.
+
+## J21 making DPhyp the default
+
+The first analytical set is derived from the TPC-H Benchmark and is not comparable to
+published TPC-H Benchmark results, as this implementation does not comply with all
+requirements of the TPC-H Benchmark. The second is derived from the TPC-DS Benchmark and
+is not comparable to published TPC-DS Benchmark results, as this implementation does
+not comply with all requirements of the TPC-DS Benchmark.
+
+### What changes
+
+Omitting `--join-order` or passing `cost` now selects the same post-unnesting
+search as `dphyp`. The benchmark still records the requested name, so compare
+against explicit `dpccp` when testing a regression. The planner can still
+choose DPccp up front or rebind once if it cannot verify a provisional
+order. A separate execution retry can request DPccp after a memory failure.
+
+Run the [D25 probe and control](#j20-preserving-aggregate-placement-errors)
+on J20 and J21 with the flag omitted and with each of the four explicit
+modes. Check batches of 65,536 and 1,000 rows on one thread and 1,000 rows
+on four threads. All 60 checks per host agreed on the overflow and the
+successful control.
+
+### How the default was measured
+
+Use the [J19 cases](#comparing-the-modes) and [host settings](#method).
+Compare both explicit cost planners on J20 (`e30c44c8`) and J21, and add
+the J21 default and explicit `cost`. Check answers and physical plans
+separately from timings. Compare ordinary search counters and three detailed
+attempts for each of the three J21 selections of DPhyp, excluding timers.
+Include the 43 single-table controls on Mac only for timing and diagnostics.
+
+Time the default against explicit DPccp on the same J21 static binary.
+Discard a warm-up pair and alternate which runs first for six measured
+pairs. Report geometric means of per-query median ratios. Lower is better.
+Planning includes binding and optimization. Omit zero-byte peaks from the
+memory ratio only. Linux verification runs on separate cores on the other
+NUMA node. The six cases in the second SF100 sample were selected for search
+activity and do not represent the full set.
+
+### What the default searched
+
+All six combinations agreed on answers for 170 Mac and 176 Linux cases.
+Each explicit planner kept its physical plans across versions. The J21
+default, explicit `cost` and explicit `dphyp` agreed on every physical plan.
+Compared with DPccp, the default changed 11 synthetic plans and one
+analytical plan per host (case 91 of the second set at SF1).
+The default and both explicit selections of DPhyp agreed on search
+counters and detailed decisions on both hosts. The Linux pause came
+during diagnostics, after timing. Repeating the answer and plan checks
+on the final builds after formatting and test changes reproduced the
+results on both hosts.
+
+The counts below refer to statements where a search completed, where a new
+order replaced the provisional one and where the planner rebound the whole
+statement with DPccp. Changing the provisional order can lead to the same
+physical plan as DPccp.
+
+| Host and set | Cases | Searched | Changed | Rebinds | Plan | Execute | Total | Peak |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Mac original | 12 | 11 | 5 | 1 | 0.973 | 0.762 | 0.705 | 1.008 |
+| Linux original | 12 | 11 | 5 | 1 | 1.116 | 0.853 | 0.836 | 0.923 |
+| Mac J12 | 12 | 1 | 0 | 1 | 1.048 | 1.010 | 1.016 | 1.011 |
+| Linux J12 | 12 | 1 | 0 | 1 | 1.006 | 0.978 | 0.984 | 1.010 |
+| Mac J16 | 16 | 2 | 0 | 9 | 1.161 | 0.995 | 1.025 | 1.015 |
+| Linux J16 | 16 | 2 | 0 | 9 | 1.141 | 1.028 | 1.039 | 1.014 |
+| Mac J18 | 9 | 5 | 5 | 4 | 1.310 | 1.014 | 1.032 | 1.001 |
+| Linux J18 | 9 | 5 | 5 | 4 | 1.337 | 1.025 | 1.039 | 1.002 |
+| Mac first SF0.1 | 22 | 3 | 0 | 6 | 1.082 | 0.996 | 0.999 | 1.001 |
+| Linux first SF100 | 22 | 3 | 0 | 6 | 1.082 | 0.999 | 1.000 | 1.000 |
+| Mac second SF1 | 99 | 5 | 2 | 23 | 1.020 | 1.003 | 1.004 | 1.000 |
+| Linux second SF1 | 99 | 5 | 2 | 23 | 1.027 | 1.009 | 1.010 | 1.001 |
+| Linux second SF100 sample | 6 | 5 | 1 | 1 | 1.044 | 0.910 | 0.911 | 0.994 |
+| Mac single-table control | 43 | 0 | 0 | 0 | 1.026 | 0.999 | 1.001 | 1.000 |
+
+On the original synthetic set, execution fell by 24% on Mac and 15% on
+Linux. The gain is smaller where the planner rarely gets to search. On
+the 99-query set, only five statements completed a search and two kept
+a new order. Summing per-query medians, planning this set took an extra
+15.3 ms on Mac and 50.2 ms on Linux. On the nine J18 cases, the 31–34%
+planning overhead amounts to 0.53 ms on Mac and 2.70 ms on Linux. End-to-end
+time increased by 3.2% and 3.9% respectively.
+
+### Execution checks
+
+All sets were within the [1.03 execution threshold](adr/0044-dphyp-join-order.md#verification-and-promotion).
+No timed statement needed an execution retry. Two cases in the second set
+at SF1 on Linux took over 10% and 50 ms longer. Case 11 rebound with DPccp
+and case 94 completed no search. Neither changed physical plan.
+
+Repeat those cases for 32 alternating pairs on the same cores. Neither
+execution slowdown persisted. The extra planning work on case 11 did
+persist. Median planning time was 54.0 ms with the default and 46.2 ms
+with DPccp in the repeat.
+
+| Case | First execution ratio | Extra ms | Repeat execution ratio | Extra ms |
+| --- | ---: | ---: | ---: | ---: |
+| 11 | 1.127 | 77.8 | 0.979 | −15.1 |
+| 94 | 1.527 | 62.4 | 0.988 | −0.7 |
+
+Two other Linux queries in the first set at SF100 exceeded 50 ms but
+stayed below 10%. Case 4 added 74 ms (4.8%) and case 21 added 443 ms
+(3.8%). Neither changed physical plan.
+
+### Memory and retries
+
+Repeat the [matched budget sweep](#memory-under-pressure) with the option
+omitted and with explicit DPccp. Each successful query matched the
+high-budget answer. Failed queries emitted no rows. Count retries on
+successful `bench` runs only.
+
+| Host | Pairs | DPccp failures, bench / query | Default failures, bench / query | DPccp / default retries |
+| --- | ---: | ---: | ---: | ---: |
+| Mac | 427 | 147 / 147 | 146 / 146 | 0 / 0 |
+| Linux | 463 | 148 / 150 | 146 / 147 | 0 / 3 |
+
+No pair failed only with the default in the main sweep. Original case 1
+at 2 MiB again succeeded only with DPhyp on both hosts. On Linux the
+default retried J16 case 16 at 12 KiB, J18 case 5 at 4 MiB and case 34 of
+the second SF1 set at 8 MiB.
+
+For the two Linux cases where `bench` and `query` disagreed near the
+limit, repeat 16 pairs at each setting, alternating which mode runs first.
+
+| Case | Threads | Limit | DPccp failures, bench / query | Default failures, bench / query |
+| --- | ---: | ---: | ---: | ---: |
+| J18 case 5 | 16 | 4 MiB | 6 / 5 | 5 / 2 |
+| J18 case 5 | 16 | 8 MiB | 8 / 4 | 0 / 0 |
+| J18 case 5 | 1 | 4 MiB | 0 / 0 | 0 / 0 |
+| Second SF1 case 34 | 16 | 4 MiB | 4 / 1 | 0 / 0 |
+| Second SF1 case 34 | 16 | 8 MiB | 0 / 1 | 0 / 0 |
+| Second SF1 case 34 | 1 | 4 MiB | 0 / 0 | 0 / 0 |
+| Second SF1 case 34 | 1 | 8 MiB | 0 / 0 | 0 / 0 |
+
+The [J20 variability](#matched-memory-limits) remains visible. On J18
+case 5 with 16 threads at 4 MiB, one `query` pair failed only with the
+default and four failed only with DPccp. For `bench` those counts were
+four and five. Both modes passed every single-threaded repeat. These
+results show no consistent increase in failures, but individual parallel
+runs near the limit can still fail after switching planners.
+
+### J21 promotion recommendation
+
+The gain on selective joins repeated on both
+hosts, the D25 error stayed visible and no suite exceeded the execution
+threshold. The main cost is extra planning for queries that still run
+the DPccp plan. J21 proposes DPhyp as `cost` and keeps `--join-order dpccp`
+available for those workloads and for investigating regressions.
+The default-only failures in the parallel repeats mean the strict memory
+criterion was not met in every pair. [ADR 0044](adr/0044-dphyp-join-order.md#j21-making-dphyp-the-default)
+records the exception for maintainer review.

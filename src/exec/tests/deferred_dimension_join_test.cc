@@ -15,7 +15,6 @@
 #include "antb1/exec/physical_planner.h"
 #include "antb1/plan/binder.h"
 #include "antb1/plan/catalog.h"
-#include "antb1/plan/optimizer.h"
 #include "antb1/sql/parser.h"
 
 #include "exec_test_util.h"
@@ -152,8 +151,7 @@ class DeferredDimensionJoinTest : public testing::ExecTest {
     if (!parsed) {
       return arrow::Status::Invalid("sensor query did not parse: ", parsed.error().message);
     }
-    ARROW_ASSIGN_OR_RAISE(auto bound, plan::Bind(*parsed, catalog_));
-    ARROW_ASSIGN_OR_RAISE(auto optimized, plan::Optimize(bound));
+    ARROW_ASSIGN_OR_RAISE(auto optimized, plan::BindAndOptimize(*parsed, catalog_));
     ARROW_ASSIGN_OR_RAISE(auto op, BuildPhysicalPlan(optimized, &profile));
     return Drain(*op, {.pool = arrow::default_memory_pool(), .batch_size = batch_size});
   }

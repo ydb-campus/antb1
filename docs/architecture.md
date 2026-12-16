@@ -39,8 +39,9 @@ Responsibilities:
 - `plan`: logical types and their Arrow mapping, the `plan::Table` interface, the case-insensitive `Catalog`, the binder
   with exact literal folding (`binder.h`, `literal.h`) and its private name scopes (`src/plan/scope.h`: the bindings of
   a query block and the name rules of [ADR 0022](adr/0022-joins-and-query-blocks.md)) and join order
-  (`src/plan/join_order.h`). By default DPccp searches connected blocks of up to 12 relations. Larger blocks use a greedy
-  left-deep order. Within each search, `join_graph.h` identifies input occurrences and predicates.
+  (`src/plan/join_order.h`). By default the binder supplies an initial order and DPhyp searches
+  eligible regions after unnesting. DPccp can instead search connected blocks during binding.
+  Both searches are bounded at 12 inputs. Within each search, `join_graph.h` identifies input occurrences and predicates.
   `join_statistics.h` provides row counts, ranges and distinct-count estimates. `join_cost.h` prices each split
   and separately estimates the rows used to choose the build side. These private interfaces are shared under
   [ADR 0044](adr/0044-dphyp-join-order.md). The private DPhyp search in `src/plan/dphyp.h` accepts a supplied
@@ -90,7 +91,7 @@ Responsibilities:
   [J17](adr/0044-dphyp-join-order.md#j17-sharing-column-statistics) shares a single `RowEstimates`
   across binding, join search and a possible DPccp rebind. It caches ranges and domains by table
   handle and physical field. Each alias keeps its own filters and row estimates.
-  With `--join-order dphyp`,
+  With the default `cost` or explicit `--join-order dphyp`,
   an outermost LIMIT or positive OFFSET can select DPccp on the first bind. The slice covers all
   joins even after it moves through projections or computations. A nested slice alone leaves siblings
   eligible for search. [J16](adr/0044-dphyp-join-order.md#j16-binding-once-under-an-outer-limit) tracks
@@ -127,7 +128,7 @@ Responsibilities:
   the session builds a DPccp plan on demand for that same retry. It takes the DPccp tree from before the
   memory-sensitive alternatives, since a different branch might have exhausted the budget. A failed replan
   or a guarded build rejection keeps the saved plan.
-  `cost` (the default) and `dpccp` keep the binder search alone. `greedy` retains its existing order.
+  Use `--join-order dpccp` to restore the previous binder search. `greedy` retains its existing order.
   Optional [join search details](benchmarks.md#diagnosing-join-search) attach a reason and a path to
   each decision. They follow the provisional plan through sharing trials, separately identifying
   blocked branches and branches left unvisited after fallback. The inventory never runs a search.
@@ -285,10 +286,10 @@ steps (only step 7 uses more than one thread):
    product ([ADR 0040](adr/0040-nested-loop-joins.md)): a relation the keys leave out that is a sub-plan of exactly one
    row (an aggregate without groups) that no key, no residual and no conjunct of its own branch reads joins above the
    others as a one-row join, and the parts the keys connect are crossed left-deep, each the build of an inner join
-   without keys (a nested loop), the largest part the probe. By default the relations join in the tree a cost search
-   chooses from the footer row counts, integer ranges and distinct-count hints (`src/plan/join_order.h`; left-deep and
-   greedy beyond 12 relations), each join building on its right input unless the estimates make that side decisively the
-   larger. `HAVING` binds the same way against the aggregation's output and becomes a `Compute` of its operands and a
+   without keys (a nested loop), the largest part the probe. The binder chooses an initial tree using
+   footer row counts, integer ranges and distinct-count hints (`src/plan/join_order.h`). The default can
+   replace that tree after unnesting. Each join builds on its right input unless that side is estimated to be
+   much larger. `HAVING` binds against the aggregate output and becomes a `Compute` of its operands and a
    `Filter` directly above it, then a join for each subquery conjunct of it, all below the `Compute` of the select list
    and `ORDER BY` (DuckDB filters `HAVING` before it computes the select list). The result is a
    `plan::LogicalPlan`: a tree of immutable nodes in a `std::variant` (`Scan`, `Filter`, `Compute`, `Project`,

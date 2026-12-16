@@ -10,7 +10,7 @@ time: the ctest `fixtures.tpch` (label `setup`) writes it to `build/<preset>/fix
 | Directory | ctest names | Label | What it checks |
 |---|---|---|---|
 | `slt/` | `slt.<area>.<file>`, `oracle.<area>.<file>` | `slt`, `oracle` | sqllogictest files on antb1 and DuckDB |
-| `slt/` | `diff.random`, `diff.decimal`, `diff.star` | `diff` | generated queries, antb1 vs DuckDB (fixed seeds) |
+| `slt/` | `diff.random`, `diff.decimal`, `diff.star`, `diff.dpccp.{random,star}` | `diff` | generated queries, antb1 vs DuckDB (fixed seeds) |
 | `metamorphic/` | `metamorphic.*` | `metamorphic` | relations between antb1 answers |
 | `integration/` | `integration.*` | `integration` | `engine::Session` end to end; bad Parquet inputs; globs; hand-built hash-join plans over the star fixtures |
 | `cli/` | `cli.<case>` | `cli` | stdout, stderr and exit code of the `antb1` binary |

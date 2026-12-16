@@ -66,7 +66,7 @@ std::optional<std::size_t> FirstUnconnected(std::size_t relations, std::span<con
 // a part, where the estimates could not tell it from a keyed join, and no build is a product of
 // parts. Ties go to the part first in FROM. The rest of this comment is about one connected part.
 //
-// With `JoinOrderSearch::kCost` and at most kSearchRelations relations, dynamic programming over
+// With `JoinOrderSearch::kDPccp` and at most kSearchRelations relations, dynamic programming over
 // connected subsets chooses the order: of all the trees the edges allow, including those that are
 // not a chain, it takes one whose joins carry the fewest rows in total. The cost of a subset is the
 // cost of the two it joins plus the rows it produces and the rows of the smaller of the two, the
@@ -76,8 +76,8 @@ std::optional<std::size_t> FirstUnconnected(std::size_t relations, std::span<con
 // narrows the pair once. Ties keep the plan found first, and the subsets are
 // visited in a fixed order, so the choice is a function of the relations and the edges alone.
 //
-// With `kGreedy`, above kSearchRelations relations, or for DPhyp's multi-input seed, ADR 0022's
-// rule instead. A two-input DPhyp seed has no grouping decision and keeps DPccp's orientation.
+// Use ADR 0022's greedy rule for `kGreedy`, above kSearchRelations relations and for the
+// multi-input DPhyp seed (`kCost` or `kDPhyp`). A pair keeps DPccp's orientation.
 //   1. The probe, first, is the relation with the most rows (unknown counts as the most).
 //   2. Then, of the relations with an edge to those already joined, the one with the smallest
 //      estimate joins next. Its edges to them all become its keys, so the edge that closes a cycle

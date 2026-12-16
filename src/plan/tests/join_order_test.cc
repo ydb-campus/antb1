@@ -57,7 +57,13 @@ JoinEdge Edge(std::size_t a, std::size_t b, std::optional<int64_t> a_domain = st
   return JoinEdge{.a = a, .b = b, .a_domain = a_domain, .b_domain = b_domain};
 }
 
-// The relations of the steps, in order.
+// The binder's complete cost search. The default returns a provisional
+// order for multi-way joins and defers the search until after unnesting.
+std::vector<JoinStep> DPccpOrder(std::span<const JoinRelation> relations,
+                                 std::span<const JoinEdge> edges) {
+  return OrderJoins(relations, edges, kBuildSideRatio, JoinOrderSearch::kDPccp);
+}
+
 // ADR 0022's rule, which the search replaced. The cases below that pin rules 1 to 5 ask for it by
 // name, because it is still what orders a block of more relations than the search is bounded for,
 // and what `--join-order greedy` selects.
@@ -175,7 +181,7 @@ TEST(JoinOrderTest, TransitiveKeysConnectTheCheapPairAndChargeOnlyIndependentEqu
   RelationSet endpoints;
   endpoints.set(0).set(2);
   EXPECT_EQ(SubsetRows(relations, edges, endpoints), 1);
-  const auto steps = OrderJoins(relations, edges);
+  const auto steps = DPccpOrder(relations, edges);
   ASSERT_EQ(steps.size(), 2U);
   EXPECT_EQ(steps.front().edges, std::vector<std::size_t>{2});
   EXPECT_EQ(steps.back().edges.size(), 1U);
@@ -204,7 +210,8 @@ TEST(JoinOrderTest, ClosurePreservesNullSemanticsAndIndependentColumnsOfOneRelat
   InferJoinEdges(edges);
   ASSERT_EQ(edges.size(), 4U);
   EXPECT_TRUE(edges.back().null_equal);
-  for (const auto search : {JoinOrderSearch::kCost, JoinOrderSearch::kGreedy}) {
+  for (const auto& [name, search] : kJoinOrderNames) {
+    SCOPED_TRACE(name);
     const auto steps = OrderJoins(Relations({2, 800, 3}), edges, kBuildSideRatio, search);
     ASSERT_EQ(steps.size(), 2U);
     EXPECT_EQ(steps[0].edges.size() + steps[1].edges.size(), 3U);
@@ -259,7 +266,7 @@ TEST(JoinOrderTest, TheSearchChoosesAnOrderOfTheLowestCost) {
             .what = "a fact table, its dimensions, and a cycle through the last of them"}}) {
     SCOPED_TRACE(c.what);
     const std::vector<JoinRelation> relations = Relations(c.rows);
-    const auto steps = OrderJoins(relations, c.edges);
+    const auto steps = DPccpOrder(relations, c.edges);
     ASSERT_EQ(steps.size(), c.rows.size() - 1);
     EXPECT_EQ(OrderCost(relations, c.edges, steps), OptimalCost(relations, c.edges));
     // And it is at least as good as the rule it replaced, which is the point of having it.
@@ -327,7 +334,7 @@ TEST(JoinOrderTest, TheSearchChoosesATreeThatIsNotAChain) {
   // carries a million rows twice, where the two pairs first carry it once.
   const std::vector<JoinEdge> edges = {Edge(0, 1, 1000, 1000), Edge(2, 3, 1000, 1000),
                                        Edge(1, 2, 1, 1)};
-  const auto steps = OrderJoins(relations, edges);
+  const auto steps = DPccpOrder(relations, edges);
   ASSERT_EQ(steps.size(), 3U);
   EXPECT_EQ(OrderCost(relations, edges, steps), OptimalCost(relations, edges));
   EXPECT_LT(OrderCost(relations, edges, steps),
@@ -355,17 +362,27 @@ TEST(JoinOrderTest, TheSearchGivesWayToTheGreedyRuleAboveTheCap) {
   };
   const std::vector<JoinRelation> at_cap =
       Relations(std::vector<std::optional<int64_t>>(kSearchRelations, 1000));
-  const std::vector<JoinStep> searched = OrderJoins(at_cap, graph(kSearchRelations));
+  const auto edges = graph(kSearchRelations);
+  const std::vector<JoinStep> searched = DPccpOrder(at_cap, edges);
   ASSERT_EQ(searched.size(), kSearchRelations - 1);
   EXPECT_TRUE(bushy(searched)) << "at the cap the search runs";
+  EXPECT_EQ(searched.back().order_source, JoinOrderSource::kDPccp);
+  const auto initial = OrderJoins(at_cap, edges);
+  ASSERT_EQ(initial.size(), searched.size());
+  EXPECT_EQ(initial.back().order_source, JoinOrderSource::kDeferred);
+  EXPECT_EQ(Order(initial), Order(GreedyOrder(at_cap, edges)));
 
   const std::vector<JoinRelation> over_cap =
       Relations(std::vector<std::optional<int64_t>>(kSearchRelations + 1, 1000));
   const std::vector<JoinEdge> over = graph(kSearchRelations + 1);
-  const std::vector<JoinStep> fell_back = OrderJoins(over_cap, over);
+  const std::vector<JoinStep> fell_back = DPccpOrder(over_cap, over);
   ASSERT_EQ(fell_back.size(), kSearchRelations);
   EXPECT_FALSE(bushy(fell_back)) << "one relation more and the greedy rule orders it";
   EXPECT_EQ(Order(fell_back), Order(GreedyOrder(over_cap, over)));
+  const auto fixed = OrderJoins(over_cap, over);
+  ASSERT_EQ(fixed.size(), fell_back.size());
+  EXPECT_EQ(fixed.back().order_source, JoinOrderSource::kFixed);
+  EXPECT_EQ(Order(fixed), Order(fell_back));
 }
 
 // Rule 2: of the relations joined to those already joined, the smallest estimate |L| x |R| /
@@ -1012,10 +1029,10 @@ TEST(JoinOrderDeathTest, EdgesJoinTwoRelationsOfTheBlock) {
 // ordered on its own, keyed joins only, and the parts are crossed left-deep -- the part of the
 // most rows (an unknown count as the most) first, the others from the fewest rows up, each the
 // right input and the build of a cross step whose edges are empty and whose estimate is the
-// product. The same with either search.
+// product. The same with every search mode.
 TEST(JoinOrderTest, DisconnectedPartsCrossLeftDeep) {
-  for (const JoinOrderSearch search : {JoinOrderSearch::kCost, JoinOrderSearch::kGreedy}) {
-    SCOPED_TRACE(search == JoinOrderSearch::kCost ? "cost" : "greedy");
+  for (const auto& [name, search] : kJoinOrderNames) {
+    SCOPED_TRACE(name);
     // A keyed pair and a relation apart: the pair joins first, then the cross.
     const auto pair_and_one = OrderJoins(Relations({1000, 10, 5}), std::vector{Edge(0, 1, 10, 10)},
                                          kBuildSideRatio, search);
@@ -1082,7 +1099,8 @@ TEST(JoinOrderTest, DisconnectedPartsCrossLeftDeep) {
 TEST(JoinOrderTest, AConnectedGraphNeverCrosses) {
   const std::vector<JoinRelation> star = Relations({1'000'000, 10, 10});
   const std::vector<JoinEdge> edges = {Edge(0, 1, 10, 10), Edge(0, 2, 10, 10)};
-  for (const JoinOrderSearch search : {JoinOrderSearch::kCost, JoinOrderSearch::kGreedy}) {
+  for (const auto& [name, search] : kJoinOrderNames) {
+    SCOPED_TRACE(name);
     for (const JoinStep& step : OrderJoins(star, edges, kBuildSideRatio, search)) {
       EXPECT_FALSE(step.edges.empty());
     }
@@ -1122,7 +1140,7 @@ TEST(JoinGraphTest, EdgesWithoutColumnIdsRemainIndependentPredicates) {
   ASSERT_EQ(edges.size(), 2U);
   EXPECT_FALSE(edges.front().null_equal);
   EXPECT_TRUE(edges.back().null_equal);
-  const auto steps = OrderJoins(Relations({100, 5, 2}), edges);
+  const auto steps = DPccpOrder(Relations({100, 5, 2}), edges);
   EXPECT_EQ(Keys(steps), (std::vector<std::vector<std::size_t>>{{1}, {0}}));
 }
 
@@ -1281,7 +1299,7 @@ TEST(JoinOrderTest, SearchAndBuildUseDifferentEstimatesForACycle) {
   const auto relations = Relations({1000, 10, 100, 5});
   const std::vector edges = {Edge(0, 1, 1000, 10), Edge(0, 2, 100, 100), Edge(1, 2, 10, 10),
                              Edge(2, 3, 5, 5)};
-  const auto steps = OrderJoins(relations, edges);
+  const auto steps = DPccpOrder(relations, edges);
   EXPECT_EQ(Order(steps), (std::vector<std::size_t>{0, 1, 2, 3}));
   EXPECT_EQ(Keys(steps), (std::vector<std::vector<std::size_t>>{{0}, {1, 2}, {3}}));
   // Dividing by both independent keys into C gives the search 10 * 100 / 100 / 10 = 1 row.
@@ -1307,7 +1325,7 @@ TEST(JoinOrderTest, LivePayloadChangesTheOrderWithoutDiscountingEmittedRows) {
       {.relation = 0, .bytes = 8, .uses = {ac}}, {.relation = 2, .bytes = 8, .uses = {ac}},
       {.relation = 0, .bytes = 8, .uses = {ac}}, {.relation = 2, .bytes = 8, .uses = {ac}}};
   const auto search = [&] {
-    return OrderJoins(relations, edges, kBuildSideRatio, JoinOrderSearch::kCost,
+    return OrderJoins(relations, edges, kBuildSideRatio, JoinOrderSearch::kDPccp,
                       {.comparisons = comparisons, .columns = columns});
   };
   // With only keys and comparison columns, joining B first halves the rows gathered for A-C.
@@ -1322,7 +1340,7 @@ TEST(JoinOrderTest, LivePayloadChangesTheOrderWithoutDiscountingEmittedRows) {
 TEST(JoinOrderTest, OrderCostSaturatesWhenAddingTheBuildToAnUnknownOutput) {
   const auto relations = Relations({1, std::nullopt});
   const std::vector edges = {Edge(0, 1)};
-  const auto steps = OrderJoins(relations, edges);
+  const auto steps = DPccpOrder(relations, edges);
   // The unknown side probes. Adding the single build row to the output needs a wide sum.
   EXPECT_EQ(Order(steps), (std::vector<std::size_t>{1, 0}));
   EXPECT_EQ(Estimates(steps), (std::vector<int64_t>{kLargest}));

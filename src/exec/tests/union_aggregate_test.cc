@@ -12,7 +12,7 @@
 #include "antb1/exec/physical_planner.h"
 #include "antb1/plan/binder.h"
 #include "antb1/plan/catalog.h"
-#include "antb1/plan/optimizer.h"
+#include "antb1/plan/plan_options.h"
 #include "antb1/sql/parser.h"
 
 #include "exec_test_util.h"
@@ -54,16 +54,12 @@ class UnionAggregateTest : public testing::ExecTest {
                     .ok());
   }
 
-  arrow::Result<plan::LogicalPlan> Bound(std::string_view outputs) {
-    auto stmt =
-        sql::Parse(std::format("SELECT d.v, {} FROM (SELECT v,k FROM a UNION ALL "
-                               "SELECT v,k FROM b) f JOIN dim d ON d.k=f.k "
-                               "GROUP BY d.v ORDER BY d.v",
-                               outputs));
-    if (!stmt) {
-      return arrow::Status::Invalid("test SQL failed to parse");
-    }
-    return plan::Bind(*stmt, catalog_);
+  static auto Statement(std::string_view outputs) {
+    return sql::Parse(
+        std::format("SELECT d.v, {} FROM (SELECT v,k FROM a UNION ALL "
+                    "SELECT v,k FROM b) f JOIN dim d ON d.k=f.k "
+                    "GROUP BY d.v ORDER BY d.v",
+                    outputs));
   }
 
   static arrow::Result<std::shared_ptr<arrow::Table>> Rows(const plan::LogicalPlan& logical) {
@@ -89,13 +85,14 @@ class UnionAggregateTest : public testing::ExecTest {
 };
 
 TEST_F(UnionAggregateTest, ConditionalSumsUseOnePartialForEachDistinctMeasure) {
-  const auto bound = Bound(
+  const auto stmt = Statement(
       "SUM(CASE WHEN d.v=1 THEN f.v END), "
       "SUM(CASE WHEN d.v=2 THEN f.v END), "
       "SUM(CASE WHEN d.v=1 THEN f.k END)");
-  ASSERT_TRUE(bound.ok()) << bound.status();
+  ASSERT_TRUE(stmt.has_value()) << stmt.error().message;
   plan::LogicalPlan fallback;
-  const auto opt = plan::Optimize(*bound, {.memory_limit = 1024 * 1024 * 32}, &fallback);
+  const auto opt =
+      plan::BindAndOptimize(*stmt, catalog_, {.memory_limit = 1024 * 1024 * 32}, &fallback);
   ASSERT_TRUE(opt.ok()) << opt.status();
   ASSERT_TRUE(fallback.root);
   const auto* branches = FindUnion(*opt->root);
@@ -117,13 +114,13 @@ TEST_F(UnionAggregateTest, ConditionalSumsUseOnePartialForEachDistinctMeasure) {
 }
 
 TEST_F(UnionAggregateTest, BranchJoinsMergeCountsAndExtremaInOriginalOutputTypes) {
-  const auto bound = Bound(
+  const auto stmt = Statement(
       "COUNT(*), COUNT(f.v), MIN(f.v), MAX(f.v), "
       "SUM(CASE WHEN d.v=1 THEN f.v ELSE 1 END)");
-  ASSERT_TRUE(bound.ok()) << bound.status();
+  ASSERT_TRUE(stmt.has_value()) << stmt.error().message;
   plan::LogicalPlan fallback;
-  const auto opt =
-      plan::Optimize(*bound, {.threads = 4, .memory_limit = 1024 * 1024 * 32}, &fallback);
+  const auto opt = plan::BindAndOptimize(
+      *stmt, catalog_, {.threads = 4, .memory_limit = 1024 * 1024 * 32}, &fallback);
   ASSERT_TRUE(opt.ok()) << opt.status();
   ASSERT_TRUE(fallback.root);
   const auto* branches = FindUnion(*opt->root);
@@ -144,9 +141,9 @@ TEST_F(UnionAggregateTest, BranchJoinsMergeCountsAndExtremaInOriginalOutputTypes
   for (const auto options :
        {plan::BindOptions{.threads = 1}, plan::BindOptions{.threads = 4, .batch_size = 4},
         plan::BindOptions{.threads = 4, .memory_limit = 128}}) {
-    const auto refused = plan::Optimize(*bound, options, &fallback);
+    const auto refused = plan::BindAndOptimize(*stmt, catalog_, options, &fallback);
     EXPECT_FALSE(fallback.root);
-    ASSERT_TRUE(refused.ok());
+    ASSERT_TRUE(refused.ok()) << refused.status();
     const auto* refused_union = FindUnion(*refused->root);
     ASSERT_NE(refused_union, nullptr);
     EXPECT_TRUE(std::holds_alternative<plan::ProjectNode>(*refused_union->inputs.front()));
@@ -155,9 +152,9 @@ TEST_F(UnionAggregateTest, BranchJoinsMergeCountsAndExtremaInOriginalOutputTypes
 
 TEST_F(UnionAggregateTest, UnsafeOrFactDependentConditionalSumsKeepTheOriginalPlan) {
   const auto verify = [&](std::string_view expr, int threads) {
-    const auto bound = Bound(expr);
-    ASSERT_TRUE(bound.ok()) << bound.status();
-    const auto opt = plan::Optimize(*bound, {.threads = threads});
+    const auto stmt = Statement(expr);
+    ASSERT_TRUE(stmt.has_value()) << stmt.error().message;
+    const auto opt = plan::BindAndOptimize(*stmt, catalog_, {.threads = threads});
     ASSERT_TRUE(opt.ok()) << opt.status();
     const auto* branches = FindUnion(*opt->root);
     ASSERT_NE(branches, nullptr);

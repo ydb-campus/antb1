@@ -9412,11 +9412,11 @@ std::vector<JoinStep> Binder::OrderConnectedBlock(const JoinBlock& block) const 
                       inputs);
   };
   // Begin with flat projection blocks, where every output dependency is available here.
-  if (options_.join_order == JoinOrderSearch::kGreedy ||
-      options_.join_order == JoinOrderSearch::kDPhyp || block.relations.size() < 3 ||
-      block.relations.size() > kSearchRelations || block.residuals.empty() ||
-      shape_ != Shape::kProjection || !units_.empty() || !block.slot.empty() ||
-      !row_tail_.empty() || !windows_.empty() || !correlated_filter_.empty()) {
+  if (options_.join_order == JoinOrderSearch::kGreedy || UsesDPhyp(options_.join_order) ||
+      block.relations.size() < 3 || block.relations.size() > kSearchRelations ||
+      block.residuals.empty() || shape_ != Shape::kProjection || !units_.empty() ||
+      !block.slot.empty() || !row_tail_.empty() || !windows_.empty() ||
+      !correlated_filter_.empty()) {
     return order();
   }
 
@@ -9555,8 +9555,7 @@ std::optional<int64_t> Binder::EstimateKeyOverlap(const JoinBlock& block, const 
   const int64_t build_parts = build->table->num_parts();
   const int64_t rows = build->table->exact_row_count().value_or(0);
   if (probe_parts <= build_parts || probe_parts > kMaxProbeParts ||
-      !estimates_.ReserveOverlapScan(rows, build_parts,
-                                     options_.join_order == JoinOrderSearch::kDPhyp)) {
+      !estimates_.ReserveOverlapScan(rows, build_parts, UsesDPhyp(options_.join_order))) {
     return std::nullopt;
   }
 
@@ -12534,7 +12533,7 @@ arrow::Result<LogicalPlan> BindAndOptimize(const sql::SelectStatement& stmt, con
     *details = {};
   }
   const auto folded = FoldDateCasts(stmt);
-  const bool sliced = options.join_order == JoinOrderSearch::kDPhyp && HasRowSlice(folded);
+  const bool sliced = UsesDPhyp(options.join_order) && HasRowSlice(folded);
   bool bind_final = false;
   ARROW_RETURN_NOT_OK(CheckSupported(folded, sliced ? &bind_final : nullptr));
   RowEstimates estimates;
@@ -12548,7 +12547,7 @@ arrow::Result<LogicalPlan> BindAndOptimize(const sql::SelectStatement& stmt, con
     ARROW_RETURN_NOT_OK(RefuseWindowExecution(stmt));
     return OptimizeBoundPlan(bound, mode, memory_fallback, estimates);
   };
-  if (mode.join_order == JoinOrderSearch::kDPhyp) {
+  if (UsesDPhyp(mode.join_order)) {
     const auto start = details != nullptr ? Clock::now() : Clock::time_point{};
     mode.join_search_stats = &stats;
     // The outermost slice stays above every join. Bind with the final order
@@ -12562,7 +12561,7 @@ arrow::Result<LogicalPlan> BindAndOptimize(const sql::SelectStatement& stmt, con
     if (bind_final) {
       // A bounded key read would itself have required the legacy path.
       // Otherwise let the optimizer check which components survive pruning.
-      mode.join_order = JoinOrderSearch::kDPhyp;
+      mode.join_order = options.join_order;
       const auto order = estimates.overlap_reserved() ? SliceOrder::kRefined : SliceOrder::kBound;
       auto result = OptimizeBoundPlan(bound, mode, memory_fallback, estimates, order);
       if (result.ok() && details != nullptr && details->direct_reason == JoinSearchReason::kNone) {

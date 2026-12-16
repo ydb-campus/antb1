@@ -29,8 +29,6 @@
 #include "antb1/plan/binder.h"
 #include "antb1/plan/catalog.h"
 #include "antb1/plan/logical_plan.h"
-#include "antb1/plan/optimizer.h"
-#include "antb1/plan/plan_options.h"
 #include "antb1/sql/parser.h"
 
 #include "exec_test_util.h"
@@ -95,9 +93,7 @@ arrow::Status PlanOnly(std::string_view sql, const std::shared_ptr<MemoryTable>&
   if (!parsed.has_value()) {
     return arrow::Status::Invalid("parse failed");
   }
-  ARROW_ASSIGN_OR_RAISE(const plan::LogicalPlan bound,
-                        plan::Bind(*parsed, catalog, plan::BindOptions{}));
-  ARROW_ASSIGN_OR_RAISE(const plan::LogicalPlan plan, plan::Optimize(bound));
+  ARROW_ASSIGN_OR_RAISE(const plan::LogicalPlan plan, plan::BindAndOptimize(*parsed, catalog));
   ARROW_ASSIGN_OR_RAISE(const std::unique_ptr<Operator> op, BuildPhysicalPlan(plan, profile));
   return arrow::Status::OK();
 }

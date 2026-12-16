@@ -16,18 +16,17 @@ namespace antb1::plan {
 struct JoinSearchDetails;
 
 // What a caller may tell the planner about the plan it should choose, as opposed to what the query
-// means. Both passes take it -- plan::Bind chooses the join order and the build sides of a block's
-// joins, plan::Optimize chooses the build side of the join the unnesting pass creates -- so it
+// means. Both passes take it -- plan::Bind chooses the initial order and build sides,
+// plan::Optimize can reorder joins after unnesting -- so it
 // lives here rather than in either header, which keeps the two passes siblings instead of making
 // the optimizer depend on the binder's API. Every field has a default that holds for every query,
 // so a caller with no opinion passes none and gets the plan the engine would choose for itself.
 //
 // Named for binding because that is where it started (ADR 0026's C1); it governs planning as a
 // whole.
-// How the join order of an inner block is chosen (docs/adr/0026-join-performance.md, C5).
+// Join ordering for the statement (ADRs 0026 and 0044).
 enum class JoinOrderSearch : std::uint8_t {
-  // Dynamic programming over connected subsets, minimising the rows the joins carry between them;
-  // the greedy rule still orders a block of more relations than the search is bounded for.
+  // The default cost search. Preserve the requested spelling in benchmark metadata.
   kCost,
   // ADR 0022's rule throughout: the largest relation probes, then the neighbour whose own join is
   // smallest. One join at a time, with no account of what the order costs as a whole.
@@ -37,6 +36,11 @@ enum class JoinOrderSearch : std::uint8_t {
   kDPccp,
   kDPhyp,
 };
+
+// Keep binding, post-unnesting search and the execution retry on the same policy.
+constexpr bool UsesDPhyp(JoinOrderSearch search) {
+  return search == JoinOrderSearch::kCost || search == JoinOrderSearch::kDPhyp;
+}
 
 inline constexpr std::array<std::pair<std::string_view, JoinOrderSearch>, 4> kJoinOrderNames{{
     {"cost", JoinOrderSearch::kCost},
@@ -83,9 +87,7 @@ struct BindOptions {
   // the default, builds on the smaller estimated side. Ties and unknown estimates keep the right.
   // Below 100 is invalid.
   int64_t build_side_ratio = kBuildSideRatio;
-  // Which search chooses a block's join order. The greedy rule is what every plan used before C5;
-  // it is kept so that a plan can be compared against it and so that a query whose order the
-  // search gets wrong has somewhere to go.
+  // Default to DPhyp with a DPccp rebind when a provisional order is unsafe.
   JoinOrderSearch join_order = JoinOrderSearch::kCost;
   // Execution resources for costing alternative aggregate placements above UNION ALL.
   // DPhyp also uses the batch size and memory limit to price overlapping builds.

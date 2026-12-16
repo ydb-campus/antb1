@@ -16,7 +16,8 @@ namespace antb1::plan {
 // order the footer statistics choose; each item's own conjuncts filter its own branch, a
 // cross-relation equality of one key type is a join key and anything else over two relations is a
 // join's residual. The binder refers to columns by their ids, and plan::ResolvePositions sets every
-// position at the end (ADR 0022). The plan is not optimized yet (see plan::Optimize). Errors carry
+// position at the end (ADR 0022). With the default cost search this can be a provisional order.
+// Use BindAndOptimize for a complete statement including any required rebind. Errors carry
 // a SqlErrorDetail with the span of the offending AST node: kBind for SQL that is wrong for the
 // tables (unknown or ambiguous column, a qualifier no FROM item is named by, `*` over two items of
 // one name sharing a column name, a `t.*` that names no FROM item of its own block or two of them,

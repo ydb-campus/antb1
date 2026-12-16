@@ -20,7 +20,7 @@ the cost of carrying build columns through a join that multiplies rows.
 [J18](#j18-searching-below-a-fixed-inner-join) searches safe children of a fixed INNER.
 [J19](#j19-promotion-assessment) checks observable errors and compares the two modes on both hosts.
 [J20](#j20-preserving-aggregate-placement-errors) preserves the existing unmatched-row error behavior.
-Changing the default requires a separate decision.
+[J21](#j21-making-dphyp-the-default) selects DPhyp for `cost` and keeps explicit `dpccp` for rollback.
 
 ## Context
 
@@ -30,7 +30,7 @@ before assembly. A derived table contributes one relation to its parent. An oute
 ordered first and the unit contributes one estimate. Correlated references survive in a `DependentJoin`
 ([ADR 0022](0022-joins-and-query-blocks.md), [ADR 0023](0023-unnesting.md)).
 
-Today `--join-order cost` uses DPccp for a connected component of up to 12 relations and greedy ordering
+Before J21, `--join-order cost` used DPccp for a connected component of up to 12 relations and greedy ordering
 above that limit. The [search](../../src/plan/join_order.cc) can choose bushy trees. Its edges are pairwise
 equalities. A residual may affect cost and runs at the first join with its inputs, but cannot connect two
 subsets for the search. [ADR 0026](0026-join-performance.md) deferred DPhyp until there were useful hyperedges.
@@ -38,7 +38,7 @@ subsets for the search. [ADR 0026](0026-join-performance.md) deferred DPhyp unti
 After binding the whole statement, [`Optimize`](../../src/plan/optimizer.cc) unnests outermost dependencies
 first. [Decorrelation](0041-subqueries-and-decorrelation.md) creates ordinary joins with keys and residuals.
 Subsequent passes simplify outer joins, push filters, place partial aggregates, prune columns and reconsider
-particular build sides and join orders. None repeats the general search over the resulting tree.
+particular build sides and join orders. The DPccp path does no general search over the resulting tree.
 
 ### A join the binder cannot price
 
@@ -57,7 +57,7 @@ WHERE EXISTS (
 )
 ```
 
-With the current default, logical `EXPLAIN` on those fixtures gives the join order on the left. Both trees
+With `--join-order dpccp`, logical `EXPLAIN` on those fixtures gives the join order on the left. Both trees
 use the same filtered input D. The alternative on the right becomes visible after unnesting.
 
 ```text
@@ -590,11 +590,11 @@ guarded build.
 Extend `JoinOrderSearch` through session options, `query`, `explain`, `bench` and the differential harness.
 All entry points must select the same path. No new flag is available from this ADR alone.
 
-| `--join-order` | J9 comparison | J10–J20 | If promoted |
+| `--join-order` | J9 comparison | J10–J20 | J21 |
 | --- | --- | --- | --- |
 | `cost` (default) | Binder DPccp with its greedy fallback | Binder DPccp | Post-unnesting DPhyp |
 | `dphyp` | DPhyp over the existing plan | Post-unnesting DPhyp over a cheap initial order, subject to the slice and placement checks below | Explicit selection of the new default |
-| `dpccp` | Explicit selection of the current default | Binder DPccp | Legacy binder search and pipeline |
+| `dpccp` | Explicit selection of the J9 default | Binder DPccp | Legacy binder search and pipeline |
 | `greedy` | Existing greedy path | Existing greedy path | Existing greedy path |
 
 **J11, eligibility and fallback diagnostics.** The J10 comparison left `cost` on DPccp. Many statements
@@ -803,6 +803,44 @@ and parallel. Compare errors on matched and discarded rows, results when placeme
 is blocked, retry plans, and the [two-host comparison](../dphyp-comparison.md#j20-preserving-aggregate-placement-errors).
 Keep `cost` on DPccp in J20.
 
+#### J21 making DPhyp the default
+
+Select DPhyp for the default `cost` mode. The [J20 comparison](../dphyp-comparison.md#j20-preserving-aggregate-placement-errors)
+resolved the error discrepancy, found repeatable gains on selective synthetic joins
+and saw no sustained execution regression above both review thresholds. Search
+coverage remains limited on the analytical sets. Retain the conservative statement
+fallback, the existing work and memory limits and explicit `--join-order dpccp`.
+Use that option to restore the previous planner for a query or a session.
+
+Keep the four public mode names. Use one decision in `plan_options.h` for the
+initial order, the slice and aggregate placement checks, post-unnesting search and
+the on-demand execution retry. Omitting the option and specifying `cost` both
+record `cost` in benchmark metadata. Explicit `dphyp` keeps its own name.
+The DPccp rebind and retry select `dpccp` explicitly so they cannot reenter DPhyp.
+Keep `greedy` unchanged.
+
+Call `BindAndOptimize` to plan a complete statement. A raw `Bind` can now yield
+a provisional order by default. A caller that passes just that tree to `Optimize`
+cannot recover the original SQL when a rebind is required. In that case the
+optimizer returns an error rather than executing an unverified order.
+
+Exercise the default in the ordinary suites and keep the second serial, parallel
+and random differential runs on explicit DPccp. Select DPccp in tests of the
+binder's exact tree or a rewrite before post-unnesting search. Compare the default
+against explicit `cost` and `dphyp` on both hosts, including answers, physical
+plans, search decisions and retries. Check both explicit planners against J20
+and [measure the default against DPccp](../dphyp-comparison.md#j21-making-dphyp-the-default).
+
+**Memory criterion for review.** The [main sweep](../dphyp-comparison.md#memory-and-retries)
+met the matched-budget criterion on both hosts. The repeats did not meet it
+for every pair. On Linux with 16 threads and 4 MiB, J18 case 5 failed only
+with the default in one of 16 `query` pairs and four of 16 `bench` pairs.
+It failed only with DPccp in four and five pairs respectively. All single-threaded
+controls passed. Both planners also varied on this case in J20. The criterion
+below still applies. Before merging J21, the accountable reviewer must decide
+whether to accept this specific exception or keep DPccp as the default until
+the parallel failures are resolved.
+
 ## Implementation order
 
 Each row is a planned PR with its own tests. J1–J8 can exercise private planning entry points without
@@ -830,6 +868,7 @@ changing the default. Keep the existing DPccp implementation available as a cont
 | J18 | J17 | Search independent children of a fixed INNER after proving both inputs safe. Test empty builds, decimal overflow, child budget failures and eligibility with and without diagnostics. |
 | J19 | J18 | Prove DECIMAL widening safe during join search. Check errors with empty and nonempty builds and assess promotion against explicit DPccp on both hosts. |
 | J20 | J19 | Preserve D25 errors across join modes. Check early and deferred placement, run the placement suite in both modes and repeat the comparisons. |
+| J21 | J20 | Promote DPhyp to the default cost search. Retain explicit DPccp tests and rollback, verify the execution retry and compare both hosts. |
 
 Update the architecture, SQL and CLI documentation with the PR that changes each behavior. A failed
 promotion comparison leaves the current default in place. The explicit legacy selection remains a way to

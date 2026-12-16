@@ -42,8 +42,7 @@ struct JoinEdge {
 // copy and to union.
 using RelationSet = std::bitset<kMaxRelations>;
 
-// The most relations a block may have before `kCost` gives way to `kGreedy`: beyond it the search's
-// own work is no longer bounded for every shape a query may have.
+// Maximum inputs to one bounded search. Beyond it the binder keeps a greedy order.
 inline constexpr std::size_t kSearchRelations = 12;
 
 // The bounded searches number input occurrences locally, even for two scans of one table.
