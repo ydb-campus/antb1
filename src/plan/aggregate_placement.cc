@@ -20,6 +20,7 @@
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/optimizer.h"
 
+#include "arithmetic_rewrite.h"
 #include "compute_safety.h"
 #include "join_region.h"
 #include "join_statistics.h"
@@ -486,6 +487,37 @@ bool SafePartial(const GroupAggregateNode& group) {
              group.keys, [](const BoundColumn& key) { return key.type == LogicalType::kDouble; });
 }
 
+bool SafePartialArgument(const ExprPtr& expr, const LogicalNodePtr& input,
+                         RowEstimates* estimates = nullptr) {
+  return IsDeterministic(expr) &&
+         CanReorderJoinExpression(*expr, input, JoinExpression::kPartial, estimates);
+}
+
+// Follow the same Compute and join paths as the early exchange. A different
+// binder order can change both the aggregated side and the cost verdict, so
+// neither choice on a provisional plan can rule out an observable error.
+bool MayExposeError(const LogicalNodePtr& node, bool can_fail, RowEstimates& estimates) {
+  if (const auto* compute = std::get_if<ComputeNode>(node.get())) {
+    // Nothing moves across a scan or a boundary such as a filter or Project.
+    const auto* input = compute->input.get();
+    if (std::get_if<JoinNode>(input) == nullptr && std::get_if<ComputeNode>(input) == nullptr) {
+      return false;
+    }
+    const auto unsafe = [&](const ExprPtr& expr) {
+      return !SafePartialArgument(RewriteArithmetic(expr), compute->input, &estimates);
+    };
+    return MayExposeError(compute->input, can_fail || std::ranges::any_of(compute->exprs, unsafe),
+                          estimates);
+  }
+  const auto* join = std::get_if<JoinNode>(node.get());
+  if (join == nullptr ||
+      (join->order_source != JoinOrderSource::kDeferred && !Exchangeable(*join))) {
+    return false;
+  }
+  return can_fail || MayExposeError(join->left, false, estimates) ||
+         MayExposeError(join->right, false, estimates);
+}
+
 // The placement at one candidate join, or none where any of ADR 0032's legality conditions fails
 // there. `aggregate` is the node `below` was walked from.
 std::optional<AggregatePlacement> PlacementAt(const LogicalNodePtr& node,
@@ -857,7 +889,10 @@ std::optional<LogicalNodePtr> Exchange(const AggregatePlacement& placement, Colu
       for (const ExprPtr& expr : compute->exprs) {
         // A join estimate cannot prove that every input row matches. Check
         // the expression actually evaluated after arithmetic normalization.
-        if ((after_search || placement.filtered_lookup) &&
+        if (after_search && !SafePartialArgument(expr, aggregated_side)) {
+          return std::nullopt;
+        }
+        if (!after_search && placement.filtered_lookup &&
             (!IsDeterministic(expr) || !CanEvaluateOnUnmatchedRow(*expr, aggregated_side))) {
           return std::nullopt;
         }
@@ -999,6 +1034,26 @@ std::optional<LogicalNodePtr> Exchange(const AggregatePlacement& placement, Colu
 }
 
 }  // namespace
+
+bool NeedsOriginalPlacement(const LogicalNodePtr& root, RowEstimates& estimates) {
+  if (const auto* group = std::get_if<GroupAggregateNode>(root.get())) {
+    // At least one argument has to select an input. An AVG or a call
+    // without a merge rule prevents placement of the entire group.
+    const auto& calls = group->aggregates;
+    const auto movable = [](const AggregateCall& call) {
+      return call.kind != AggKind::kAvg && Decomposable(call.kind);
+    };
+    if (std::ranges::any_of(calls,
+                            [](const AggregateCall& call) { return call.arg.has_value(); }) &&
+        std::ranges::all_of(calls, movable) &&
+        MayExposeError(group->input, std::ranges::any_of(calls, CanFailOnGroup), estimates)) {
+      return true;
+    }
+  }
+  return root && std::ranges::any_of(InputsOf(*root), [&](const LogicalNodePtr& input) {
+           return NeedsOriginalPlacement(input, estimates);
+         });
+}
 
 LogicalNodePtr ExchangeAggregates(const LogicalNodePtr& root, ColumnId& last_id,
                                   const std::set<const LogicalNode*>& preserve, ExchangeMode mode) {

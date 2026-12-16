@@ -422,7 +422,7 @@ fallback fields and `direct_reason` are `none`.
 
 | Field | Meaning |
 | --- | --- |
-| `direct_reason` | `limit_barrier` when the optimizer chooses the DPccp phases after unnesting a statement bound in final order, otherwise `none` |
+| `direct_reason` | `limit_barrier` or `aggregate_placement` when the optimizer chooses the DPccp phases with a final order, otherwise `none` |
 | `fallback_stage`, `fallback_reason` | Where and why a provisional attempt triggered a DPccp rebind, or `none` for both if it did not |
 | `provisional_ns` | Time in the first DPhyp planning attempt, including binding, optimization and search, even if the plan is retained. Zero for a direct decision. |
 | `replan_ns` | Time spent planning again with DPccp after a planning fallback |
@@ -432,12 +432,21 @@ fallback fields and `direct_reason` are `none`.
 
 Check `direct_reason` first. The selected mode remains `dphyp` on a direct decision. The single DPccp
 pass contributes to `bind_ns`. Both `legacy_fallback` and `unproved_order` are false, `search_ns`,
-`provisional_ns`, `replan_ns` and `trials` are zero and the arrays are empty. A scan or binary join
-alone still uses the usual DPhyp phases, so its first pass counts toward `provisional_ns` and
-`direct_reason` remains `none`. With [J16](dphyp-comparison.md#j16-binding-once-under-an-outer-limit),
-a subquery expression prevents a direct decision only if it reaches a FROM list of
+`provisional_ns`, `replan_ns` and `trials` are zero and the arrays are empty.
+With [J16](dphyp-comparison.md#j16-binding-once-under-an-outer-limit),
+a subquery expression prevents a direct slice decision only if it reaches a FROM list of
 three or more inputs. A UNION ALL also needs a literal output in at least one arm to
 prevent a direct decision. Count these transitions separately from completed DPhyp searches.
+
+With [J20](dphyp-comparison.md#j20-preserving-aggregate-placement-errors), a checked aggregate
+argument above a binary join can select `direct_reason = aggregate_placement`. If a provisional
+order remains elsewhere in the statement, the check requests a rebind with
+`fallback_stage = placement` and `fallback_reason = aggregate_placement`.
+An outer slice can already require the rebind and takes priority. If group-filter
+pushdown removes the last provisional join under that slice, the placement check can
+still request a rebind after one traversal trial. That trial records the barrier
+and skipped regions. The placement reason identifies a possible error. It does
+not imply a partial was built.
 
 For a rebind, check `fallback_reason`. A decision such as `overlap_scan_deferred` can precede
 region discovery. For a fallback during traversal, find the record with `caused_fallback: true`.

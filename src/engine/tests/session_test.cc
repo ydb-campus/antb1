@@ -1228,13 +1228,17 @@ TEST_F(SessionTest, RetriesOriginalJoinOrderWhenTheScalarBuildExceedsTheBudget) 
   EXPECT_LT(executed.find("ONE-ROW"), executed.find("INNER")) << executed;
 }
 
-TEST_F(SessionTest, DPhypPreservesSkippedAndReachedDecimalCastErrors) {
-  auto control = Session::Make({.join_order = plan::JoinOrderSearch::kDPccp}).ValueOrDie();
-  auto search = Session::Make({.join_order = plan::JoinOrderSearch::kDPhyp}).ValueOrDie();
-  const auto write = [&](const std::string& name, int rows, int first_key) {
+struct DecimalJoinInputs {
+  fs::path directory;
+  std::unique_ptr<Session> control =
+      Session::Make({.join_order = plan::JoinOrderSearch::kDPccp}).ValueOrDie();
+  std::unique_ptr<Session> search =
+      Session::Make({.join_order = plan::JoinOrderSearch::kDPhyp}).ValueOrDie();
+
+  void Write(const std::string& name, int rows, int first_key, int precision) const {
     arrow::Int64Builder keys;
     arrow::Int64Builder values;
-    arrow::Decimal128Builder amounts(arrow::decimal128(4, 2));
+    arrow::Decimal128Builder amounts(arrow::decimal128(precision, 2));
     for (int i = 0; i < rows; ++i) {
       ASSERT_TRUE(keys.Append(first_key + (i % 2)).ok());
       ASSERT_TRUE(values.Append(i % 2).ok());
@@ -1245,7 +1249,7 @@ TEST_F(SessionTest, DPhypPreservesSkippedAndReachedDecimalCastErrors) {
         arrow::schema({arrow::field("k", arrow::int64()), arrow::field("v", arrow::int64()),
                        arrow::field("amount", amounts.type())}),
         {keys.Finish().ValueOrDie(), values.Finish().ValueOrDie(), amounts.Finish().ValueOrDie()});
-    const auto path = (dir_ / (name + ".parquet")).string();
+    const auto path = (directory / (name + ".parquet")).string();
     const auto out = arrow::io::FileOutputStream::Open(path).ValueOrDie();
     parquet::WriterProperties::Builder props;
     props.enable_store_decimal_as_integer();
@@ -1255,22 +1259,26 @@ TEST_F(SessionTest, DPhypPreservesSkippedAndReachedDecimalCastErrors) {
     ASSERT_TRUE(out->Close().ok());
     ASSERT_TRUE(control->RegisterParquet(name, {path}).ok());
     ASSERT_TRUE(search->RegisterParquet(name, {path}).ok());
-  };
+  }
+};
+
+TEST_F(SessionTest, DPhypPreservesSkippedAndReachedDecimalCastErrors) {
+  const DecimalJoinInputs inputs{.directory = dir_};
   // The grouped build estimates are 12 under DPccp and 13 under greedy.
   // The tie with d flips the build, exposing its cast even when a and b are disjoint.
-  ASSERT_NO_FATAL_FAILURE(write("a", 6, 0));
-  ASSERT_NO_FATAL_FAILURE(write("b", 3, 2));
-  ASSERT_NO_FATAL_FAILURE(write("c", 3, 0));
-  ASSERT_NO_FATAL_FAILURE(write("d", 13, 0));
+  ASSERT_NO_FATAL_FAILURE(inputs.Write("a", 6, 0, 4));
+  ASSERT_NO_FATAL_FAILURE(inputs.Write("b", 3, 2, 4));
+  ASSERT_NO_FATAL_FAILURE(inputs.Write("c", 3, 0, 4));
+  ASSERT_NO_FATAL_FAILURE(inputs.Write("d", 13, 0, 4));
   for (const bool empty : {true, false}) {
     const auto sql = std::format(
         "SELECT t.x FROM (SELECT a.k FROM a JOIN {} b ON a.k = b.k JOIN c ON b.v = c.k "
         "GROUP BY a.k, a.v, b.v) s JOIN (SELECT k, CAST(amount AS DECIMAL(5,3)) AS x FROM d) t "
         "ON s.k = t.k",
         empty ? "b" : "c");
-    const auto baseline = control->Execute(sql);
+    const auto baseline = inputs.control->Execute(sql);
     plan::JoinSearchStats stats;
-    const auto actual = search->Execute(sql, &stats);
+    const auto actual = inputs.search->Execute(sql, &stats);
     if (empty) {
       ASSERT_TRUE(baseline.ok()) << baseline.status();
       ASSERT_TRUE(actual.ok()) << actual.status();
@@ -1279,6 +1287,42 @@ TEST_F(SessionTest, DPhypPreservesSkippedAndReachedDecimalCastErrors) {
     } else {
       ASSERT_TRUE(baseline.status().IsExecutionError()) << baseline.status();
       EXPECT_EQ(actual.status().ToString(), baseline.status().ToString());
+    }
+  }
+}
+
+TEST_F(SessionTest, DPhypPreservesDecimalCastErrorsWhenPlacingPartialAggregates) {
+  const DecimalJoinInputs inputs{.directory = dir_};
+  // 100.00 fits DECIMAL(5,2) and exceeds the declared precision of DECIMAL(4,2).
+  // Neither value fits DECIMAL(5,3). The dimension has either all keys or none.
+  ASSERT_NO_FATAL_FAILURE(inputs.Write("valid", 6, 0, 5));
+  ASSERT_NO_FATAL_FAILURE(inputs.Write("oversized", 6, 0, 4));
+  ASSERT_NO_FATAL_FAILURE(inputs.Write("matches", 13, 0, 5));
+  ASSERT_NO_FATAL_FAILURE(inputs.Write("disjoint", 13, 2, 5));
+  for (const auto* facts : {"valid", "oversized"}) {
+    for (const bool matched : {false, true}) {
+      for (const bool blocked : {false, true}) {
+        // The partial evaluates the cast even on discarded rows (D25).
+        // COUNT(DISTINCT) keeps the computation above the join.
+        const auto sql = std::format(
+            "SELECT b.k, MIN(CAST(a.amount AS DECIMAL(5,3))) FROM {} a "
+            "JOIN {} b ON a.k = b.k GROUP BY b.k{}",
+            facts, matched ? "matches" : "disjoint",
+            blocked ? " HAVING COUNT(DISTINCT a.k) > 0" : "");
+        SCOPED_TRACE(sql);
+        const auto baseline = inputs.control->Execute(sql);
+        const auto actual = inputs.search->Execute(sql);
+        if (blocked && !matched) {
+          ASSERT_TRUE(baseline.ok()) << baseline.status();
+          ASSERT_TRUE(actual.ok()) << actual.status();
+          EXPECT_EQ(baseline->table->num_rows(), 0);
+          EXPECT_EQ(actual->table->num_rows(), 0);
+        } else {
+          ASSERT_TRUE(baseline.status().IsExecutionError()) << baseline.status();
+          EXPECT_TRUE(baseline.status().message().contains("out of range")) << baseline.status();
+          EXPECT_EQ(actual.status().ToString(), baseline.status().ToString());
+        }
+      }
     }
   }
 }

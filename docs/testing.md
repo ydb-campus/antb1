@@ -177,7 +177,8 @@ becomes two ctest tests: `slt.<area>.<file>` checks antb1 and `oracle.<area>.<fi
 expectations. The file format, the tables (`tests/slt/tables.txt`) and the DuckDB lockdown are described in
 [tests/slt/README.md](../tests/slt/README.md).
 
-The join and subquery files also run under `--join-order dphyp` against the same expectations.
+The join and subquery files and [aggregate placement](../tests/slt/cases/aggregates/placement.slt)
+also run under `--join-order dphyp` against the same expectations, including the D25 overflow.
 `slt.dphyp.<area>.<file>` uses the ordinary serial settings and `parallel.dphyp.<area>.<file>` uses
 the parallel suite's 1000-row batches and comparison with one thread.
 

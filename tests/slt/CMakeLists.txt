@@ -116,9 +116,13 @@ foreach(area_dir IN LISTS _areas)
         ${_name}
         PROPERTIES LABELS parallel FIXTURES_REQUIRED antb1_fixtures TIMEOUT 300
       )
-      # ADR 0044: repeat the join and subquery files against the same expectations
-      # and with the same serial and parallel settings after post-unnesting search.
-      if(_area STREQUAL "joins" OR _area STREQUAL "subqueries")
+      # ADR 0044: repeat join, subquery and aggregate placement cases with
+      # the same expectations and serial and parallel settings, including D25.
+      if(
+        _area STREQUAL "joins"
+        OR _area STREQUAL "subqueries"
+        OR (_area STREQUAL "aggregates" AND _stem STREQUAL "placement")
+      )
         foreach(_label slt parallel)
           set(_name "${_label}.dphyp.${_area}.${_stem}")
           antb1_slt_args(_args ${_name} --engine antb1 --join-order dphyp)

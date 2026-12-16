@@ -9,14 +9,17 @@
 
 namespace antb1::plan {
 
+class RowEstimates;
+
 // A value that can be computed before matching a scalar aggregate's correlation keys.
 bool CanPrecomputeScalarKey(const Expr& expr, const LogicalNodePtr& input);
 
-// Both sites must prove implicit and explicit DECIMAL conversions safe.
+// All three sites must prove implicit and explicit DECIMAL conversions safe.
 // Only Compute admits the additional integer times decimal literal proof.
-enum class JoinExpression { kCompute, kResidual };
-// Pass the Compute's input or the JoinNode that evaluates the residual.
-bool CanReorderJoinExpression(const Expr& expr, const LogicalNodePtr& input, JoinExpression site);
+enum class JoinExpression { kCompute, kResidual, kPartial };
+// Pass the Compute's input, the JoinNode evaluating a residual or the input to a partial.
+bool CanReorderJoinExpression(const Expr& expr, const LogicalNodePtr& input, JoinExpression site,
+                              RowEstimates* estimates = nullptr);
 
 // The first operand that may fail on an unmatched row, using one range cache.
 std::optional<std::size_t> FirstUnsafeUnmatchedOperand(std::span<const Expr* const> operands,

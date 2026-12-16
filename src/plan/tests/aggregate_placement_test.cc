@@ -12,11 +12,13 @@
 #include "antb1/plan/binder.h"
 #include "antb1/plan/catalog.h"
 #include "antb1/plan/explain.h"
+#include "antb1/plan/join_search_details.h"
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/optimizer.h"
 #include "antb1/plan/shared_sub_plans.h"
 #include "antb1/sql/parser.h"
 
+#include "../join_statistics.h"
 #include "../union_aggregate.h"
 #include "plan_test_util.h"
 
@@ -662,6 +664,29 @@ TEST(AggregatePlacementTest, PerformsThePlacementTheGateAdmits) {
   EXPECT_NE(text.find("GroupAggregate keys=[wide.dk] SUM("), std::string::npos) << text;
 }
 
+// A search winner can restore the columns the group reads with this projection.
+// The early exchange stops at it. Only the delayed pass can cross it.
+LogicalPlan ProjectGroupInputs(const LogicalPlan& plan, bool alias) {
+  auto output = std::get<ProjectNode>(*plan.root);
+  auto group = std::get<GroupAggregateNode>(*output.input);
+  const auto& key = group.keys.front();
+  const auto& value = group.aggregates.front().arg;
+  if (!value.has_value()) {
+    ADD_FAILURE() << "expected an aggregate with an input column";
+    return plan;
+  }
+  ProjectNode order{.input = group.input, .columns = {key, *value}, .ids = {key.id, value->id}};
+  if (alias) {
+    constexpr ColumnId kAlias{999};
+    order.ids.front() = kAlias;
+    group.keys.front().id = kAlias;
+  }
+  group.input = std::make_shared<const LogicalNode>(std::move(order));
+  output.input = std::make_shared<const LogicalNode>(std::move(group));
+  return ResolvePositions(
+      {.root = std::make_shared<const LogicalNode>(std::move(output)), .output = plan.output});
+}
+
 TEST(AggregatePlacementTest, DeferredPartialChecksTheNormalizedArgumentAndAccumulator) {
   const auto catalog = GateCatalog();
   struct Case {
@@ -686,8 +711,30 @@ TEST(AggregatePlacementTest, DeferredPartialChecksTheNormalizedArgumentAndAccumu
     const auto placements = AggregatePlacements(*plan);
     ASSERT_EQ(placements.size(), 1U);
     ASSERT_EQ(placements.front().verdict, AggregatePlacement::Verdict::kWorth);
-    const auto result = Optimize(*plan, {.join_order = JoinOrderSearch::kDPhyp});
+    // On the original input a checked call must keep the actual early placement.
+    // A total normalized argument can still use delayed placement and its retry.
+    JoinSearchDetails trace;
+    LogicalPlan retry;
+    const auto original = Optimize(*plan,
+                                   {.join_order = JoinOrderSearch::kDPhyp,
+                                    .memory_limit = 1'000'000,
+                                    .join_search_details = &trace},
+                                   &retry);
+    ASSERT_TRUE(original.ok()) << original.status();
+    EXPECT_EQ(trace.direct_reason,
+              test.moves ? JoinSearchReason::kNone : JoinSearchReason::kAggregatePlacement);
+    EXPECT_EQ(retry.root != nullptr, test.moves);
+    if (!test.moves) {
+      EXPECT_EQ(Explain(*original), Explain(Optimized(*plan)));
+    }
+
+    // Independently check the same three arguments when only the delayed
+    // placement can fire. It must still refuse both unsafe partials.
+    const auto projected = ProjectGroupInputs(*plan, false);
+    const auto result =
+        Optimize(projected, {.join_order = JoinOrderSearch::kDPhyp, .join_search_details = &trace});
     ASSERT_TRUE(result.ok()) << result.status();
+    EXPECT_EQ(trace.direct_reason, JoinSearchReason::kNone);
     const auto* join = testing::FirstJoin(*result);
     ASSERT_NE(join, nullptr);
     EXPECT_EQ(std::holds_alternative<GroupAggregateNode>(*join->left) ||
@@ -699,7 +746,67 @@ TEST(AggregatePlacementTest, DeferredPartialChecksTheNormalizedArgumentAndAccumu
   }
 }
 
-TEST(AggregatePlacementTest, LimitOverBinaryJoinKeepsDeferredPlacementAndRetry) {
+TEST(AggregatePlacementTest, EarlyAndDelayedWideningNeedPhysicalDecimalBounds) {
+  for (const int maximum : {0, 9999, 10000}) {
+    SCOPED_TRACE(maximum);
+    auto catalog = GateCatalog();
+    auto table = std::make_shared<testing::FakeTable>(
+        arrow::schema(
+            {arrow::field("k", arrow::int32()), arrow::field("v", arrow::decimal128(4, 2))}),
+        1000);
+    table->WithDistinctCount(0, 0, 10);
+    if (maximum != 0) {
+      table->WithStats(0, 1, {.min = -9999, .max = maximum, .rows = 1000});
+    }
+    ASSERT_TRUE(catalog.Register("prices", table).ok());
+    const auto plan = BindSql(
+        "SELECT dk, MIN(CAST(v AS DECIMAL(5,3))) FROM prices "
+        "JOIN wide ON k = dk GROUP BY dk",
+        catalog);
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    // The early check shares the statement's physical range, including missing
+    // statistics. A new column ID or a second use must not reread the footer.
+    RowEstimates estimates;
+    const auto reads = table->stats_reads();
+    EXPECT_EQ(estimates.Range(table, 1).exact, maximum != 0);
+    EXPECT_EQ(NeedsOriginalPlacement(plan->root, estimates), maximum != 9999);
+    EXPECT_EQ(table->stats_reads(), reads + 1);
+    // This projection only admits delayed placement. Check the same bounds
+    // again on the input the argument would actually move to.
+    const auto input = ProjectGroupInputs(*plan, false);
+    JoinSearchDetails trace;
+    const auto result =
+        Optimize(input, {.join_order = JoinOrderSearch::kDPhyp, .join_search_details = &trace});
+    ASSERT_TRUE(result.ok()) << result.status();
+    EXPECT_EQ(trace.direct_reason, JoinSearchReason::kNone);
+    const auto* join = testing::FirstJoin(*result);
+    ASSERT_NE(join, nullptr);
+    EXPECT_EQ(std::holds_alternative<GroupAggregateNode>(*join->left) ||
+                  std::holds_alternative<GroupAggregateNode>(*join->right),
+              maximum == 9999)
+        << Explain(*result);
+  }
+}
+
+TEST(AggregatePlacementTest, CallsThatCannotMoveDoNotRequireEarlyPlacement) {
+  const auto catalog = GateCatalog();
+  for (const auto* sql : {
+           "SELECT COUNT(*) FROM facts JOIN wide ON facts.few = wide.dk "
+           "GROUP BY CAST(facts.v AS SMALLINT)",
+           "SELECT wide.dk, MIN(CAST(facts.v AS SMALLINT)), COUNT(DISTINCT facts.v) "
+           "FROM facts JOIN wide ON facts.few = wide.dk GROUP BY wide.dk",
+           "SELECT wide.dk, AVG(CAST(facts.v AS SMALLINT)) "
+           "FROM facts JOIN wide ON facts.few = wide.dk GROUP BY wide.dk",
+       }) {
+    SCOPED_TRACE(sql);
+    const auto plan = BindSql(sql, catalog);
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    RowEstimates estimates;
+    EXPECT_FALSE(NeedsOriginalPlacement(plan->root, estimates));
+  }
+}
+
+TEST(AggregatePlacementTest, LimitOverBinaryJoinPreservesPlacementAndRetry) {
   const auto catalog = GateCatalog();
   for (const auto* call : {"SUM(facts.v)", "MIN(facts.v + 2147483647 + 1)"}) {
     SCOPED_TRACE(call);
@@ -712,8 +819,8 @@ TEST(AggregatePlacementTest, LimitOverBinaryJoinKeepsDeferredPlacementAndRetry) 
     const auto seed = Bind(*stmt, catalog, mode);
     ASSERT_TRUE(seed.ok()) << seed.status();
     ASSERT_FALSE(HasDeferredOrder(seed->root));
-    // J11 can defer the exchange without rebinding. It keeps an unsafe
-    // partial above the join and saves the pre-exchange tree for a safe one.
+    // The safe call keeps its delayed placement and retry. The checked
+    // argument keeps the early placement even with an outermost LIMIT.
     LogicalPlan baseline;
     const auto expected = Optimize(*seed, mode, &baseline);
     ASSERT_TRUE(expected.ok()) << expected.status();
@@ -729,6 +836,59 @@ TEST(AggregatePlacementTest, LimitOverBinaryJoinKeepsDeferredPlacementAndRetry) 
   }
 }
 
+TEST(AggregatePlacementTest, CheckedPlacementUsesTheFinalOrderBeforeJudgingCost) {
+  const auto catalog = GateCatalog();
+  for (const bool chain : {false, true}) {
+    const auto stmt =
+        sql::Parse(chain ? "SELECT top.w1, top.w2, top.w3, mid.g, MIN(CAST(deep.v AS SMALLINT)) "
+                           "FROM deep, mid, top WHERE deep.mk = mid.mk AND mid.tk = top.tk "
+                           "GROUP BY top.w1, top.w2, top.w3, mid.g"
+                         : "SELECT wide.dk, MIN(CAST(facts.v AS SMALLINT)) FROM facts "
+                           "JOIN wide ON facts.few = wide.dk GROUP BY wide.dk");
+    ASSERT_TRUE(stmt.has_value()) << stmt.error().message;
+    const auto control = BindAndOptimize(*stmt, catalog, {.join_order = JoinOrderSearch::kDPccp});
+    ASSERT_TRUE(control.ok()) << control.status();
+    const auto seed = Bind(*stmt, catalog, {.join_order = JoinOrderSearch::kDPhyp});
+    ASSERT_TRUE(seed.ok()) << seed.status();
+    ASSERT_EQ(HasDeferredOrder(seed->root), chain);
+    for (const bool detailed : {false, true}) {
+      SCOPED_TRACE(chain);
+      SCOPED_TRACE(detailed);
+      JoinSearchStats stats;
+      JoinSearchDetails trace;
+      LogicalPlan retry;
+      const auto plan = BindAndOptimize(*stmt, catalog,
+                                        {.join_order = JoinOrderSearch::kDPhyp,
+                                         .memory_limit = 1'000'000,
+                                         .join_search_stats = &stats,
+                                         .join_search_details = detailed ? &trace : nullptr},
+                                        &retry);
+      ASSERT_TRUE(plan.ok()) << plan.status();
+      EXPECT_EQ(Explain(*plan), Explain(*control));
+      EXPECT_EQ(PositionMismatch(*plan), std::nullopt);
+      EXPECT_EQ(retry.root, nullptr);
+      EXPECT_EQ(stats.legacy_fallback, chain);
+      EXPECT_EQ(stats.unproved_order, chain);
+      EXPECT_EQ(stats.completed, 0U);
+      EXPECT_EQ(stats.changed, 0U);
+      if (detailed) {
+        EXPECT_EQ(trace.direct_reason,
+                  chain ? JoinSearchReason::kNone : JoinSearchReason::kAggregatePlacement);
+        EXPECT_EQ(trace.fallback_stage, chain ? "placement" : "none");
+        EXPECT_EQ(trace.fallback_reason,
+                  chain ? JoinSearchReason::kAggregatePlacement : JoinSearchReason::kNone);
+        EXPECT_EQ(trace.trials, 0U);
+        EXPECT_TRUE(trace.regions.empty());
+        EXPECT_TRUE(trace.barriers.empty());
+        if (!chain) {
+          EXPECT_EQ(trace.provisional_ns, 0);
+          EXPECT_EQ(trace.replan_ns, 0);
+        }
+      }
+    }
+  }
+}
+
 TEST(AggregatePlacementTest, DeferredPartialCrossesOnlyAnIdPreservingProjection) {
   const auto plan = BindSql(
       "SELECT wide.dk, SUM(facts.v) FROM facts JOIN wide "
@@ -740,26 +900,9 @@ TEST(AggregatePlacementTest, DeferredPartialCrossesOnlyAnIdPreservingProjection)
   ASSERT_EQ(placements.front().verdict, AggregatePlacement::Verdict::kWorth);
   for (const bool alias : {false, true}) {
     SCOPED_TRACE(alias);
-    auto group = std::get<GroupAggregateNode>(*placements.front().aggregate);
-    const auto& key = group.keys.front();
-    const auto& argument = group.aggregates.front().arg;
-    if (!argument.has_value()) {
-      FAIL() << "the bound SUM must have an argument";
-    }
-    const auto& value = *argument;
-    // Restore only the columns the group reads, as a search winner can do.
-    ProjectNode order{.input = group.input, .columns = {key, value}, .ids = {key.id, value.id}};
-    if (alias) {
-      constexpr ColumnId kAlias{999};
-      order.ids.front() = kAlias;
-      group.keys.front().id = kAlias;
-    }
-    group.input = std::make_shared<const LogicalNode>(std::move(order));
-    auto output = std::get<ProjectNode>(*plan->root);
-    ASSERT_EQ(output.input, placements.front().aggregate);
-    output.input = std::make_shared<const LogicalNode>(std::move(group));
-    const auto input = ResolvePositions(
-        {.root = std::make_shared<const LogicalNode>(std::move(output)), .output = plan->output});
+    ASSERT_EQ(std::get<ProjectNode>(*plan->root).input, placements.front().aggregate);
+    ASSERT_TRUE(std::get<GroupAggregateNode>(*placements.front().aggregate).aggregates.front().arg);
+    const auto input = ProjectGroupInputs(*plan, alias);
     const auto result = Optimize(input, {.join_order = JoinOrderSearch::kDPhyp});
     ASSERT_TRUE(result.ok()) << result.status();
     const auto* join = testing::FirstJoin(*result);

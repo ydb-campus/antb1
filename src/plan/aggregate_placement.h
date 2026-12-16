@@ -27,6 +27,8 @@
 
 namespace antb1::plan {
 
+class RowEstimates;
+
 // One legal placement of a grouped aggregate below a join on the chain beneath it: `joins_down` is
 // 1 for the join it reads and more for a deeper one.
 struct AggregatePlacement {
@@ -154,6 +156,10 @@ std::string_view ToString(AggregatePlacement::Verdict verdict);
 // So a `kWorth` verdict here means "every condition a logical plan can decide", which is weaker
 // than ADR 0032's gate and is why this reports rather than rewrites.
 std::vector<AggregatePlacement> AggregatePlacements(const LogicalPlan& plan);
+
+// D25: a partial and the expressions feeding it can run on rows a join discards.
+// Decide whether to retain the original placement phase before changing the order.
+bool NeedsOriginalPlacement(const LogicalNodePtr& root, RowEstimates& estimates);
 
 enum class ExchangeMode : std::uint8_t { kOriginal, kFilteredLookups, kAfterSearch };
 
