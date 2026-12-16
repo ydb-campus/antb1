@@ -85,12 +85,14 @@ An outermost `LIMIT` or positive `OFFSET` can select DPccp on the first bind.
 
 [`OptimizeBoundPlan`](../src/plan/optimizer.cc) runs a fixed sequence of passes. Individual rules
 can revisit a subtree. The numbers below follow the source, including conditional calls and checks.
+[`optimizer.h`](../src/plan/include/antb1/plan/optimizer.h) numbers rules 0–9 by purpose. For example,
+rule 5 (aggregate placement) appears at steps 9, 18 and 22, and rule 7 (pruning) at steps 11, 13, 16, 19 and 28.
 
 ### Unnest and simplify
 
 | Step | Operation | Effect |
 | ---: | --- | --- |
-| 1 | [`Unnest`](../src/plan/unnesting.cc) | Replace dependent joins, normally outermost first. The resulting joins preserve membership, NULL and scalar semantics. |
+| 1 | [`Unnest`](../src/plan/unnesting.cc) | Replace dependent joins outermost first. If a pending dependency obscures the binding source, the walker can finish the probe first and retry the enclosing dependent join. |
 | 2 | `ReassociatePreservedJoins` for LEFT | Move a selective inner join onto the preserved input when safe and beneficial. |
 | 3 | `SimplifyFilteredLeftJoins` | Convert eligible LEFT joins to INNER when a filter rejects the NULL-padded rows. |
 | 4 | [`FilterIntoUnionBranches`](../src/plan/union_branches.cc) | Translate filters into each UNION ALL arm and discard impossible branches. |
@@ -117,13 +119,15 @@ why the planner sometimes needs the original placement decision.
 
 ### Search and place aggregates
 
-Steps 15–19 run on the deferred path. Explicit DPccp and greedy skip them.
+Steps 15–19 run only when `cost` or `dphyp` defers placement. Explicit DPccp and greedy use
+step 9 instead. So do statements where step 8 chooses the original phases with a final order
+and records `limit_barrier` or `aggregate_placement` in `direct_reason`.
 
 | Step | Operation | Effect |
 | ---: | --- | --- |
 | 15 | [`SearchJoinRegions`](../src/plan/post_unnesting_search.cc) | Search the eligible regions of the post-pushdown tree. |
 | 16 | `Prune` | Refresh demand when a search trial changes the tree. |
-| 17 | `NeedsLegacyPlan` and pending placement check | Reject an unverified provisional order. Check any placement decision postponed by a slice. |
+| 17 | `NeedsLegacyPlan` and pending placement check | Request fallback for an unproved order, an exhausted budget or a missing complete plan. Otherwise check any placement decision postponed by a slice. |
 | 18 | `ExchangeAggregates` | Recheck partial aggregation on the chosen tree using normalized expressions and fresh column IDs. |
 | 19 | `Prune` | Refresh demand if placement changed the tree. |
 
@@ -132,8 +136,8 @@ Steps 15–19 run on the deferred path. Explicit DPccp and greedy skip them.
 | Step | Operation | Effect |
 | ---: | --- | --- |
 | 20 | [`RewriteUnionAggregates`](../src/plan/union_aggregate.cc) | Cost alternatives for aggregation over UNION ALL. |
-| 21 | `PreferGroupedBuild` | Reconsider a grouped build after key restrictions when step 20 left the tree unchanged. |
-| 22 | `ExchangeAggregates` for filtered lookups | On the early-placement path, revisit eligible placements affected by new restrictions. |
+| 21 | `PreferGroupedBuild` | Reconsider the build side if step 12 changed the tree by pushing group keys and step 20 left it unchanged. |
+| 22 | `ExchangeAggregates` for filtered lookups | If step 12 changed the tree by pushing group keys, revisit affected placements on the early-placement path. |
 | 23 | `RewriteAggregateWindow` | Replace an eligible join to a grouped average with a window computation. |
 | 24 | `RemoveRepeatedSelfJoinMembership` | Remove redundant membership work. |
 | 25 | `ReassociateNullRejectedLeftJoin` | Try a guarded reassociation when the caller can retain a fallback. |
@@ -167,7 +171,8 @@ query blocks. Conversely, two branches of a single statement can have independen
    DPhyp does not introduce Cartesian products to complete a plan. It considers estimated cardinalities,
    intermediate work and build costs. With a memory limit, a plan whose overlapping builds and
    probe windows fit the budget wins over one estimated to exceed it. When both fit or both exceed
-   the budget, only lower cost can replace the incoming tree.
+   the budget, only lower cost can replace the incoming tree. If `AllFit` proves that every
+   inner join order fits, memory no longer affects the ranking.
 4. **Reconstruct from the winning split.** Restore the required output columns. Within a trial, a completed
    search owns the whole region, even on a tie. A budget stop also ends that attempt.
 
@@ -195,12 +200,16 @@ The direction of a tree walk can differ from the direction a predicate moves.
 
 ## Planning fallback and execution retry
 
-**Planning.** An ineligible region alone does not force a rebind. An unproved order, an exhausted
-search budget or a missing complete plan can cause `BindAndOptimize` to discard all search choices
-and rebind the statement once with DPccp. It assigns fresh IDs and reuses the estimates. A deferred
-key-overlap read or an unnesting refusal whose reported location could change can also trigger this path.
-Calling `Bind` and `Optimize` separately can return `Invalid` when the provisional order needs a rebind.
-Use `BindAndOptimize` for a complete statement.
+**Planning.** An ineligible region alone does not force a rebind. When `NeedsLegacyPlan()` is true
+at step 17, the result depends on the entry point.
+
+- **`BindAndOptimize`** discards all search choices and rebinds the whole statement once with DPccp,
+  using fresh IDs and the same estimates. A deferred key-overlap read, an unnesting refusal whose
+  reported location could change or an aggregate placement safety check can also trigger this path.
+- **`Optimize`** has only the bound tree. If that tree contains a provisional order, it returns
+  `Invalid`. Otherwise it resolves positions on the tree from step 14 and returns immediately,
+  skipping steps 18–28 and saving no execution fallback. The full statement planner checks the
+  search status even when this intermediate result succeeded.
 
 **Execution.** [`BuildPhysicalPlan`](../src/exec/physical_planner.cc) turns the logical plan into
 operators. When available, the saved fallback is the tree after step 14. A guarded build rejection
