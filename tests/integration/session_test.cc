@@ -84,34 +84,56 @@ TEST(Session, CountStarOverEveryFixtureTable) {
   }
 }
 
-TEST(Session, DPhypLimitKeepsCheckedAggregationAboveABinaryJoin) {
+TEST(Session, DPhypLimitPreservesD25WithAndWithoutPlacement) {
   auto session = engine::Session::Make({.join_order = plan::JoinOrderSearch::kDPhyp}).ValueOrDie();
-  ASSERT_TRUE(session->RegisterParquet("riders", {Fixture("star/riders.parquet")}).ok());
-  ASSERT_TRUE(session->RegisterParquet("cities", {Fixture("star/cities.parquet")}).ok());
-  // D25: the product overflows only for cities without riders. Moving the
-  // computation to the build input would turn a successful query into an error.
-  const std::string group =
-      "SELECT rd_tier, SUM(ct_id * 3000000000000000000) AS s, 1 AS tag "
-      "FROM riders JOIN cities ON rd_city = ct_id GROUP BY rd_tier";
-  const std::string branches =
-      group +
-      " UNION ALL SELECT a.rd_tier, SUM(b.ct_id), 2 FROM riders a JOIN cities b "
-      "ON a.rd_city = b.ct_id JOIN cities c ON b.ct_id = c.ct_id GROUP BY a.rd_tier";
-  const std::string tail = " ORDER BY rd_tier LIMIT 1";
-  // A filter can eliminate the only three-way order, even when it must
-  // first move through grouping to reach the union.
-  for (const auto& query :
-       {group + tail, std::format("SELECT rd_tier, s FROM ({}) q WHERE tag = 1{}", branches, tail),
-        std::format("SELECT rd_tier, s FROM (SELECT rd_tier, tag, MIN(s) AS s FROM ({}) q "
-                    "GROUP BY rd_tier, tag) g WHERE tag = 1{}",
-                    branches, tail)}) {
-    SCOPED_TRACE(query);
-    plan::JoinSearchDetails details;
-    const auto result = session->Execute(query, nullptr, &details);
-    ASSERT_TRUE(result.ok()) << result.status();
-    EXPECT_EQ(result->table->num_rows(), 1);
-    EXPECT_EQ(details.direct_reason, plan::JoinSearchReason::kNone);
-    EXPECT_EQ(details.fallback_reason, plan::JoinSearchReason::kNone);
+  auto control = engine::Session::Make({.join_order = plan::JoinOrderSearch::kDPccp}).ValueOrDie();
+  for (auto* engine : {session.get(), control.get()}) {
+    ASSERT_TRUE(engine->RegisterParquet("riders", {Fixture("star/riders.parquet")}).ok());
+    ASSERT_TRUE(engine->RegisterParquet("cities", {Fixture("star/cities.parquet")}).ok());
+  }
+  for (const bool blocked : {false, true}) {
+    // D25 overflows only for cities without riders. A distinct count keeps
+    // the product above the join, where the unmatched cities cannot reach it.
+    std::string group =
+        "SELECT rd_tier, SUM(ct_id * 3000000000000000000) AS s, 1 AS tag "
+        "FROM riders JOIN cities ON rd_city = ct_id GROUP BY rd_tier";
+    if (blocked) {
+      group += " HAVING COUNT(DISTINCT ct_pop) > 0";
+    }
+    const std::string branches =
+        group +
+        " UNION ALL SELECT a.rd_tier, SUM(b.ct_id), 2 FROM riders a JOIN cities b "
+        "ON a.rd_city = b.ct_id JOIN cities c ON b.ct_id = c.ct_id GROUP BY a.rd_tier";
+    const std::string tail = " ORDER BY rd_tier LIMIT 1";
+    // In the last case the tag filter reaches the union only after moving
+    // through the outer group, too late to remove the provisional order.
+    const auto check = [&](const std::string& query, bool late_filter) {
+      SCOPED_TRACE(query);
+      plan::JoinSearchDetails details;
+      const auto baseline = control->Execute(query);
+      const auto result = session->Execute(query, nullptr, &details);
+      using enum plan::JoinSearchReason;
+      if (blocked) {
+        ASSERT_TRUE(baseline.ok()) << baseline.status();
+        ASSERT_TRUE(result.ok()) << result.status();
+        EXPECT_EQ(result->table->num_rows(), 1);
+        EXPECT_TRUE(result->table->Equals(*baseline->table));
+        EXPECT_EQ(details.direct_reason, kNone);
+        EXPECT_EQ(details.fallback_reason, kNone);
+      } else {
+        ASSERT_TRUE(baseline.status().IsExecutionError()) << baseline.status();
+        EXPECT_TRUE(baseline.status().message().contains("Overflow in multiplication of BIGINT"));
+        EXPECT_EQ(result.status().ToString(), baseline.status().ToString());
+        EXPECT_EQ(details.direct_reason, late_filter ? kNone : kAggregatePlacement);
+        EXPECT_EQ(details.fallback_reason, late_filter ? kAggregatePlacement : kNone);
+      }
+    };
+    check(group + tail, false);
+    check(std::format("SELECT rd_tier, s FROM ({}) q WHERE tag = 1{}", branches, tail), false);
+    check(std::format("SELECT rd_tier, s FROM (SELECT rd_tier, tag, MIN(s) AS s FROM ({}) q "
+                      "GROUP BY rd_tier, tag) g WHERE tag = 1{}",
+                      branches, tail),
+          true);
   }
 }
 

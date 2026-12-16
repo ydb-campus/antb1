@@ -98,7 +98,11 @@ Responsibilities:
   A subquery expression or a UNION ALL with a literal output keeps the provisional path
   if its own subtree can contain a multiway join. After unnesting, a surviving DPccp
   component of 3 to 12 inputs or a reserved key scan selects the original DPccp aggregate placement
-  for a statement bound this way. Otherwise DPhyp still defers partial aggregates.
+  for a statement bound this way. [J20](adr/0044-dphyp-join-order.md#j20-preserving-aggregate-placement-errors)
+  also keeps the original placement phase when a partial or its argument could fail on
+  rows a join discards. It reuses the bound tree if its order is final, or asks the
+  statement planner for one DPccp rebind if a provisional order survives. Otherwise
+  DPhyp still defers partial aggregates.
   On the ordinary path the DPhyp binder constructs greedy multi-input blocks and keeps DPccp's
   binary orientation without a memo.
   Unnesting, arithmetic normalization, pruning, group-filter pushdown and the dependency check precede

@@ -1555,9 +1555,12 @@ limit or finds no complete plan, it replans the statement once with `dpccp`. A s
 retry can use the pre-search plan. After a memory failure, if that retry would still use a
 provisional greedy order, the session builds a DPccp plan on demand for the retry.
 
-The opt-in path also delays partial aggregation. In the [D25 overflow case](dphyp-comparison.md#why-promotion-is-blocked)
-it leaves a checked expression above a join, where only matched rows reach it.
-The default computes it before the join and raises an error on a discarded row.
+The opt-in path usually delays partial aggregation until after join search.
+When moving an aggregate or its argument could change which errors are visible,
+it keeps the original placement decision. In the [D25 overflow case](dphyp-comparison.md#j20-preserving-aggregate-placement-errors)
+both modes evaluate the multiplication before the join and raise the same error
+on a discarded row. Blocking the placement keeps the multiplication above the
+join, where only matched rows reach it.
 
 Compare `explain --join-order dpccp` and `explain --join-order dphyp` on the same query to see whether
 its plan changed. The search can run below a sort. As with any change of plan, rows tied on all

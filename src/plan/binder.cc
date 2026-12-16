@@ -12579,10 +12579,11 @@ arrow::Result<LogicalPlan> BindAndOptimize(const sql::SelectStatement& stmt, con
         details->fallback_reason = JoinSearchReason::kOverlapScanDeferred;
       }
     } else {
-      auto result = OptimizeBoundPlan(bound, mode, memory_fallback, estimates);
+      auto result = OptimizeBoundPlan(bound, mode, memory_fallback, estimates,
+                                      sliced ? SliceOrder::kProvisional : SliceOrder::kNone);
       if (!stats.NeedsLegacyPlan()) {
         if (result.ok()) {
-          if (details != nullptr) {
+          if (details != nullptr && details->direct_reason == JoinSearchReason::kNone) {
             details->provisional_ns = elapsed(start);
           }
           return result;

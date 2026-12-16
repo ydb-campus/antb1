@@ -12,6 +12,7 @@ enum class JoinSearchReason : std::uint8_t {
   kNone,
   kOverlapScanDeferred,
   kUnnestingRefusal,
+  kAggregatePlacement,
   kLimitBarrier,
   kWindowBarrier,
   kSetOperationBarrier,
@@ -65,6 +66,8 @@ constexpr std::string_view JoinSearchReasonName(JoinSearchReason reason) {
       return "overlap_scan_deferred";
     case kUnnestingRefusal:
       return "unnesting_refusal";
+    case kAggregatePlacement:
+      return "aggregate_placement";
     case kLimitBarrier:
       return "limit_barrier";
     case kWindowBarrier:

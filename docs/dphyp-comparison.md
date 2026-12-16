@@ -1,8 +1,8 @@
 # Post-unnesting join search comparison
 
-**Keep `cost` on DPccp.** [J19](#j19-promotion-assessment) met the execution
-and memory criteria on both hosts. [One existing error test](#why-promotion-is-blocked)
-would fail after a switch. DPccp raises an overflow where DPhyp returns three groups.
+**[J20](#j20-preserving-aggregate-placement-errors) resolves the D25 overflow
+discrepancy on both hosts.** DPhyp preserves the original aggregate placement
+decision when it can affect which rows raise errors. The default remains DPccp.
 
 [J10](#j10-primary-search) moves the opt-in cost search after unnesting
 and defers partial aggregate placement. It cuts planning time on dense joins and reduces work on
@@ -19,7 +19,7 @@ by reusing the binder's column statistics.
 [J18](#j18-searching-below-a-fixed-inner-join) admits two more SF1 searches below
 fixed joins and reduces fallbacks from 25 to 23.
 [J19](#j19-promotion-assessment) fixes a DECIMAL error exposed by reversing a build
-and compares DPhyp with DPccp on the same binaries.
+and identifies the [aggregate placement discrepancy](#why-promotion-is-blocked).
 
 ## J9 second search
 
@@ -1284,3 +1284,189 @@ overflow expectation in force. Repeat the comparisons after any change to
 placement. If `cost` switches, retain explicit `dpccp` for rollback and run
 the second serial and parallel join, subquery and differential test legs
 with it so both planners remain covered.
+
+## J20 preserving aggregate placement errors
+
+[ADR 0044 J20](adr/0044-dphyp-join-order.md#j20-preserving-aggregate-placement-errors)
+keeps D25's error behavior. A partial can evaluate an argument on a row
+that a join would discard. If evaluating that row could fail, preserve
+the early decision about placing the partial. That includes the cases in
+which the optimizer decides to keep the computation above the join.
+
+### Error checks
+
+On J19 (`8e1217f8`), running the unchanged
+[placement file](../tests/slt/cases/aggregates/placement.slt) with explicit
+DPhyp failed on the overflow statement in both serial and parallel tests.
+With J20 the same file passes. Both runs now belong to the regular test suite.
+
+Repeat the [D25 comparison](#why-promotion-is-blocked) on both hosts with
+the J19 and J20 static binaries. Include `greedy` as a fourth mode.
+
+| Statement | J19 DPhyp | J20 DPhyp | Both builds with cost, DPccp or greedy |
+| --- | --- | --- | --- |
+| BIGINT multiplication before a join discards rows | Three groups | Overflow | Overflow |
+| Control with a distinct count blocking placement | Three groups | Three groups | Three groups |
+
+Every successful run returned the same three groups. Each error left
+standard output empty. The Parquet regression also checks the DECIMAL cast
+on matching and disjoint inputs. The error now matches DPccp even when
+100.00 fits the declared DECIMAL(5,2) source. With placement blocked,
+disjoint inputs return no rows and matching inputs still raise the error.
+
+### Comparison method
+
+The first analytical set is derived from the TPC-H Benchmark and is not comparable to
+published TPC-H Benchmark results, as this implementation does not comply with all
+requirements of the TPC-H Benchmark. The second is derived from the TPC-DS Benchmark and
+is not comparable to published TPC-DS Benchmark results, as this implementation does
+not comply with all requirements of the TPC-DS Benchmark.
+
+Use the [J19 cases](#comparing-the-modes) and [host settings](#method).
+Compare J20 DPccp, J19 DPhyp and J20 DPhyp. Discard one warm-up per mode.
+Run six measured rounds, using each possible order once. Compare per-query
+medians and report their geometric mean ratios. Lower is better. Check
+answers, physical plans, three detailed attempts and matched memory limits
+separately. Linux verification runs on separate cores on the other NUMA node.
+
+### Cost of the placement check
+
+The first version read Parquet statistics separately for each argument.
+On the Mac second set at SF1, planning cases 4, 11, 49 and 80 took an extra
+11.8, 3.7, 1.7 and 2.2 ms respectively compared with J19. The time was spent
+in provisional planning. None of those cases changed physical plan.
+
+Use the [J17 cache](#j17-sharing-column-statistics) for this check. On case 49
+the extra time disappeared in a focused repeat. In the other three cases an
+outer LIMIT already forced a rebind. Defer the check until that decision is
+known, retaining the original input in case group-filter pushdown removes the
+last provisional component. In the full rerun the planning differences on
+the same four cases were −0.1, +0.5, +0.4 and +0.5 ms.
+
+### Six-round comparison
+
+Each cell compares J20 DPhyp with the named baseline. DPccp uses the same
+J20 binary. J19 uses explicit DPhyp on `8e1217f8`. Use the same definitions
+and exclusions for zero-byte peaks as in [J19](#comparing-the-modes).
+
+| Host and set | Plan vs DPccp | Execute vs DPccp | Total vs DPccp | Peak vs DPccp | Plan vs J19 | Execute vs J19 | Total vs J19 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Mac original | 0.952 | 0.785 | 0.723 | 1.005 | 1.015 | 1.000 | 1.003 |
+| Linux original | 1.079 | 0.879 | 0.865 | 0.919 | 0.973 | 1.040 | 1.047 |
+| Mac J12 | 1.080 | 1.039 | 1.032 | 1.011 | 1.009 | 1.019 | 1.015 |
+| Linux J12 | 0.983 | 0.994 | 0.993 | 1.010 | 0.889 | 0.971 | 0.955 |
+| Mac J16 | 1.156 | 0.990 | 1.020 | 1.015 | 1.010 | 0.999 | 1.004 |
+| Linux J16 | 1.127 | 0.983 | 1.012 | 1.014 | 0.899 | 0.961 | 0.955 |
+| Mac J18 | 1.296 | 0.994 | 1.015 | 1.000 | 0.993 | 0.995 | 1.000 |
+| Linux J18 | 1.413 | 0.993 | 1.009 | 1.001 | 0.965 | 0.998 | 0.994 |
+| Mac first SF0.1 | 1.066 | 1.002 | 1.005 | 0.999 | 1.002 | 0.999 | 0.999 |
+| Linux first SF100 | 1.081 | 0.990 | 0.991 | 1.004 | 0.974 | 1.004 | 1.004 |
+| Mac second SF1 | 1.025 | 0.999 | 1.000 | 1.000 | 1.025 | 0.999 | 1.000 |
+| Linux second SF1 | 1.032 | 0.997 | 0.998 | 1.008 | 0.988 | 1.007 | 1.005 |
+| Linux second SF100 sample | 1.049 | 1.019 | 1.020 | 1.001 | 0.975 | 1.008 | 1.007 |
+| Mac single-table control | 1.036 | 1.000 | 1.002 | 0.999 | 1.000 | 0.998 | 0.999 |
+
+The original synthetic set still benefits from DPhyp. Planning was more
+expensive on the J18 cases, which exercise searches below a fixed INNER
+join. On both hosts the total time for that set was within 2% of DPccp.
+No timed query used a memory retry.
+
+### Checking the slower cases
+
+The Mac J12 set exceeded the 1.03 execution threshold against DPccp.
+The Linux original set exceeded it against J19. Repeat all four synthetic
+sets for 30 balanced rounds per host. The extra execution time did not
+repeat. On Mac the J16 and J18 sets still took 3.8% and 3.5% longer overall
+than DPccp, including planning.
+
+| Set | Mac execution vs DPccp | Linux execution vs DPccp | Mac execution vs J19 | Linux execution vs J19 |
+| --- | ---: | ---: | ---: | ---: |
+| Original | 0.785 | 0.856 | 0.999 | 0.995 |
+| J12 | 0.995 | 1.006 | 0.991 | 0.970 |
+| J16 | 1.010 | 0.993 | 0.985 | 0.972 |
+| J18 | 1.019 | 0.989 | 1.009 | 0.986 |
+
+Three individual Linux comparisons exceeded both 10% and 50 ms. None of
+these queries completed a search or changed physical plan. Repeat cases
+28, 39, 70 and 74 of the second set at SF1 for 24 rounds and the full
+six-case sample at SF100 for 12 rounds. The SF100 execution ratio against
+DPccp fell from 1.019 to 0.997. None of the three differences remained
+above both thresholds.
+
+| Second set | Baseline | First ratio | Extra ms | Repeat ratio | Extra ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| SF1 case 70 | DPccp | 1.173 | 61.0 | 1.018 | 5.3 |
+| SF1 case 74 | J19 DPhyp | 1.135 | 106.9 | 1.034 | 24.9 |
+| SF100 case 71 | DPccp | 1.112 | 180.4 | 0.987 | −20.7 |
+
+SF1 case 28 still took 43.4 ms longer than J19 DPhyp in the repeat.
+Both J20 modes were within 1% of each other and neither searched any
+region. A further 24 rounds using the final build and adding the J19
+DPccp control measured 368.5 ms for J19 DPccp, 362.0 ms for J19 DPhyp
+and 367.3 ms for J20 DPhyp. These measurements do not isolate a cause
+for the earlier difference.
+
+### Plans and answers
+
+Compare all four combinations of J19 and J20 with DPccp and DPhyp.
+All JSON answers agreed across modes and versions on 170 Mac and 176 Linux
+cases. Physical plans stayed the same within each mode across versions.
+The two modes differed on 11 synthetic cases and just one analytical case
+(91 at SF1) per host. The six cases at SF100 in the second set were selected
+for search activity. None differed in physical plan between modes.
+
+DPhyp search counters agreed with and without diagnostics. The counts
+of searches, order changes and rebinds stayed at the [J19 values](#comparing-the-modes).
+For example, on each host only five of the 99 second-set SF1 queries
+completed a search and two kept a different order. The other cases
+include 63 direct decisions and 23 rebinds.
+
+Excluding timers, only cases 5 and 11 of the first set changed detailed
+diagnostics on each host. Both already required a DPccp rebind. J19
+stopped at `unsafe_compute` and `unsafe_filter` respectively. J20 requests
+the rebind at `placement` with `aggregate_placement` before the first
+traversal. All three attempts agreed. The 43 Mac single-table controls
+kept their decisions.
+
+After timing, a lint fix made a pointer comparison explicit and the test
+helper began checking for a missing argument. Repeating the answer and plan
+comparisons on both hosts and the diagnostic comparison on Mac confirmed
+that these edits changed none of those results.
+
+### Matched memory limits
+
+Repeat the [J19 budget sweep](#memory-under-pressure) with J20. Verify each
+successful query against the high-budget answer and check that failed queries
+emit no rows. Count retries only on successful `bench` runs. DPhyp had no
+additional failures in the main sweep.
+
+| Host | Pairs | DPccp failures, bench / query | DPhyp failures, bench / query | DPccp / DPhyp retries |
+| --- | ---: | ---: | ---: | ---: |
+| Mac | 427 | 147 / 147 | 146 / 146 | 0 / 0 |
+| Linux | 463 | 148 / 147 | 146 / 146 | 0 / 2 |
+
+Original case 1 at 2 MiB again succeeded only with DPhyp on both hosts.
+On Linux, DPhyp retried J16 case 16 at 12 KiB and J18 case 5 at 4 MiB.
+On the latter, DPccp failed in `bench` and succeeded in `query`. Repeat
+that case 16 times per configuration, alternating which mode runs first.
+
+| Build | Threads | Limit | DPccp failures, bench / query | DPhyp failures, bench / query |
+| --- | ---: | ---: | ---: | ---: |
+| J19 | 16 | 4 MiB | 6 / 5 | 2 / 3 |
+| J20 | 16 | 4 MiB | 4 / 5 | 1 / 4 |
+| J20 | 1 | 4 MiB | 0 / 0 | 0 / 0 |
+| J20 | 16 | 8 MiB | 2 / 3 | 1 / 1 |
+
+At 4 MiB with 16 threads, both builds had pairs where only DPhyp failed
+and pairs where only DPccp failed. On J20, three `query` pairs failed only
+with DPhyp and four only with DPccp. Each successful answer matched.
+The single-threaded control was stable. This variability limits what a
+single sweep can establish about memory near the limit.
+
+### Decision after J20
+
+The D25 discrepancy that blocked J19 is resolved. Keep `cost` on DPccp
+for this change. A separate promotion decision should weigh the synthetic
+gains against the limited search coverage on the analytical sets, the
+planning cost on small queries and the variability near the memory limit.
+Keep explicit DPccp coverage and a rollback path if the default changes.

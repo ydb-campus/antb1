@@ -19,6 +19,7 @@ the cost of carrying build columns through a join that multiplies rows.
 [J17](#j17-sharing-column-statistics) reuses the binder's column statistics during join search.
 [J18](#j18-searching-below-a-fixed-inner-join) searches safe children of a fixed INNER.
 [J19](#j19-promotion-assessment) checks observable errors and compares the two modes on both hosts.
+[J20](#j20-preserving-aggregate-placement-errors) preserves the existing unmatched-row error behavior.
 Changing the default requires a separate decision.
 
 ## Context
@@ -540,8 +541,9 @@ estimate neither reserves a scan nor changes which order can spend the budget.
   and cardinalities separately for each occurrence. Keep the binder's cumulative
   predicate estimates and the search's [J15 rules](#j15-filtered-inner-joins-and-aggregate-inputs).
 
-This cache covers consumers of `RowEstimates`. Independent range proofs for
-expression safety and estimates for aggregate placement retain their own reads.
+This cache covers consumers of `RowEstimates`, including the
+[J20 placement check](#j20-preserving-aggregate-placement-errors). Other range proofs
+for expression safety and estimates for aggregate placement retain their own reads.
 Require unchanged orders, search work, diagnostics apart from timers, and memory
 retry decisions in the [comparison](../dphyp-comparison.md#j17-sharing-column-statistics).
 
@@ -588,10 +590,10 @@ guarded build.
 Extend `JoinOrderSearch` through session options, `query`, `explain`, `bench` and the differential harness.
 All entry points must select the same path. No new flag is available from this ADR alone.
 
-| `--join-order` | J9 comparison | J10–J19 | If promoted |
+| `--join-order` | J9 comparison | J10–J20 | If promoted |
 | --- | --- | --- | --- |
 | `cost` (default) | Binder DPccp with its greedy fallback | Binder DPccp | Post-unnesting DPhyp |
-| `dphyp` | DPhyp over the existing plan | Post-unnesting DPhyp over a cheap initial order, subject to J12 below | Explicit selection of the new default |
+| `dphyp` | DPhyp over the existing plan | Post-unnesting DPhyp over a cheap initial order, subject to the slice and placement checks below | Explicit selection of the new default |
 | `dpccp` | Explicit selection of the current default | Binder DPccp | Legacy binder search and pipeline |
 | `greedy` | Existing greedy path | Existing greedy path | Existing greedy path |
 
@@ -638,9 +640,8 @@ J12 used the support check to exclude two cases based on reachable blocks.
 Otherwise bind once with DPccp. Mark the root of each connected component with 3 to 12 inputs
 before combining components with cross products. A pair has just one split. Above 12 inputs both
 modes use the same greedy order. After unnesting, use the DPccp optimization phases if a marked
-component remains or binding reserved a bounded key scan. For all other cases, including ordinary
-scans and binary joins, retain DPhyp's delayed aggregate placement and memory retry. Moving a
-checked aggregate earlier can overflow on a row the join would discard (ADR 0032, D25).
+component remains or binding reserved a bounded key scan. Otherwise retain DPhyp's delayed
+aggregate placement and memory retry subject to the [J20 check](#j20-preserving-aggregate-placement-errors).
 
 OFFSET 0 alone leaves no slice. Keep the existing path for a slice inside a derived table, CTE,
 set branch or subquery when the outer statement has no slice. Other branches can still be searched,
@@ -685,7 +686,7 @@ or union pruning learns another way to discard arms.
 
 For the remaining statements use J12's single bind and its post-unnesting decision.
 The maximum is an upper bound. Only a surviving component marker or a reserved key scan
-selects DPccp's aggregate placement. Preserve validation under LIMIT 0, the nested-slice
+selects the direct `limit_barrier` path. Preserve validation under LIMIT 0, the nested-slice
 rules, retry behavior and `direct_reason` accounting. The
 [comparison](../dphyp-comparison.md#j16-binding-once-under-an-outer-limit) checks plans and answers
 separately from detailed counters and timing.
@@ -760,6 +761,48 @@ argument after normalization and leaves it above the join. It returns groups
 instead. Resolve the error contract for partial aggregation before promotion.
 Keep explicit DPccp coverage in both serial and parallel tests after any switch.
 
+#### J20 preserving aggregate placement errors
+
+Preserve [ADR 0032](0032-aggregate-placement.md) and the existing D25 expectation.
+When the early optimizer moves a partial aggregate below a join, it also moves the
+expressions feeding that partial. An overflow can then occur on an input row with no
+match. Omitting the partial can hide that error. Forcing a partial on a different
+join order can introduce one. Keep the original placement decision in either case.
+
+Check grouped aggregates after unnesting and UNION branch pruning, before the first
+exchange. A group needs an argument to select an input, and every call must support
+the exchange. AVG has no partial rewrite here. Follow Compute nodes and candidate
+joins, including computations between joins. Check the expression after arithmetic
+normalization and the accumulator separately. Reuse physical column ranges from
+the statement's `RowEstimates` even when a column lacks statistics. A provisional order can change the
+side, keys, residuals and cost verdict. Inspect both branches and leave the final
+decision to the existing exchange pass. This conservative check can retain the
+original phases for a statement whose exchange ultimately declines.
+
+If a value error is possible, use the same optimizer phases as DPccp for the whole
+statement. With no remaining provisional component, keep the bound tree and record
+`direct_reason = aggregate_placement`. Otherwise rebind once with DPccp, recording
+`fallback_stage = placement` and `fallback_reason = aggregate_placement`. Both decisions
+precede region enumeration.
+
+An outer slice takes priority. If it already selected the DPccp phases, keep its
+`limit_barrier` reason. If it still covers a provisional component, save the input
+to the early exchange. The slice will force a rebind unless group-filter pushdown
+removes the last such component. Only in that case check the saved input after
+the traversal stops at the slice. This avoids reading argument statistics for
+plans the slice discards. A placement fallback after this trial keeps the
+traversal diagnostics.
+
+Safe partials retain delayed placement and the existing retry. Recheck each argument
+where it would move. A late opportunity such as a projection that restores column
+order must also prove DECIMAL widening safe. Keep the additional integer times
+DECIMAL proof specific to join search Compute nodes.
+
+Run the unchanged aggregate placement SQL logic file with both planners in serial
+and parallel. Compare errors on matched and discarded rows, results when placement
+is blocked, retry plans, and the [two-host comparison](../dphyp-comparison.md#j20-preserving-aggregate-placement-errors).
+Keep `cost` on DPccp in J20.
+
 ## Implementation order
 
 Each row is a planned PR with its own tests. J1–J8 can exercise private planning entry points without
@@ -786,6 +829,7 @@ changing the default. Keep the existing DPccp implementation available as a cont
 | J17 | J16 | Profile join planning and share physical column ranges and domains across binding and search. Check footer reads, missing hints, planning time, plans and memory behavior. |
 | J18 | J17 | Search independent children of a fixed INNER after proving both inputs safe. Test empty builds, decimal overflow, child budget failures and eligibility with and without diagnostics. |
 | J19 | J18 | Prove DECIMAL widening safe during join search. Check errors with empty and nonempty builds and assess promotion against explicit DPccp on both hosts. |
+| J20 | J19 | Preserve D25 errors across join modes. Check early and deferred placement, run the placement suite in both modes and repeat the comparisons. |
 
 Update the architecture, SQL and CLI documentation with the PR that changes each behavior. A failed
 promotion comparison leaves the current default in place. The explicit legacy selection remains a way to

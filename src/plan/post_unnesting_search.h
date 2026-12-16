@@ -14,7 +14,7 @@ namespace antb1::plan {
 // The statement planner can supply the final DPccp order under an
 // outermost slice. Share the statement's footer estimates across binding
 // and join search. Standalone Optimize starts with a fresh cache.
-enum class SliceOrder : std::uint8_t { kNone, kBound, kRefined };
+enum class SliceOrder : std::uint8_t { kNone, kProvisional, kBound, kRefined };
 arrow::Result<LogicalPlan> OptimizeBoundPlan(const LogicalPlan& plan, const BindOptions& options,
                                              LogicalPlan* memory_fallback,
                                              RowEstimates& join_estimates,

@@ -752,6 +752,7 @@ class ComputeSafety {
   Use use = Use::kFilter;
   bool use_aggregate_extrema = false;
   std::optional<JoinExpression> join_expression;
+  RowEstimates* estimates = nullptr;
 
   bool CanWiden(const Expr& operand, LogicalType target, const LogicalNodePtr& input) {
     if (!IsExactWidening(operand.type, target)) {
@@ -937,7 +938,8 @@ class ComputeSafety {
     const int field = scan->fields[Narrow<std::size_t>(at - scan->ids.begin())];
     auto [it, inserted] = ranges_.try_emplace({scan->table.get(), field});
     if (inserted) {
-      it->second = ColumnRangeOf(*scan->table, field);
+      it->second = estimates != nullptr ? estimates->Range(scan->table, field)
+                                        : ColumnRangeOf(*scan->table, field);
     }
     return &it->second;
   }
@@ -2476,10 +2478,12 @@ bool IsDeterministic(const ExprPtr& expr) {
       expr->node);
 }
 
-bool CanReorderJoinExpression(const Expr& expr, const LogicalNodePtr& input, JoinExpression site) {
+bool CanReorderJoinExpression(const Expr& expr, const LogicalNodePtr& input, JoinExpression site,
+                              RowEstimates* estimates) {
   ComputeSafety safety;
   safety.use = ComputeSafety::Use::kScalarKey;
   safety.join_expression = site;
+  safety.estimates = estimates;
   return SafeScalarOperand(expr, input, /*check_comparisons=*/true, safety);
 }
 
@@ -3180,14 +3184,43 @@ arrow::Result<LogicalPlan> OptimizeBoundPlan(const LogicalPlan& plan, const Bind
   // DPhyp must see the whole join region before a partial fixes its order.
   // A sliced statement can arrive with the final binder order (ADR 0044,
   // J12). Check the components that survived unnesting. With no multi-way
-  // choice, retain delayed placement and the memory retry. Earlier placement
-  // can expose unmatched-row errors (D25).
-  const bool direct = slice == SliceOrder::kRefined ||
-                      (slice == SliceOrder::kBound && HasJoinOrder(root, JoinOrderSource::kDPccp));
-  if (direct && options.join_search_details != nullptr) {
-    options.join_search_details->direct_reason = JoinSearchReason::kLimitBarrier;
+  // choice, retain delayed placement and the memory retry where safe.
+  const auto replan_for_placement = [&] {
+    if (auto* stats = options.join_search_stats) {
+      stats->unproved_order = true;
+    }
+    if (auto* details = options.join_search_details) {
+      details->fallback_stage = "placement";
+      details->fallback_reason = JoinSearchReason::kAggregatePlacement;
+    }
+    return arrow::Status::Invalid(
+        "aggregate placement requires a DPccp replan via BindAndOptimize");
+  };
+  auto direct = JoinSearchReason::kNone;
+  LogicalNodePtr pending_placement;
+  if (slice == SliceOrder::kRefined ||
+      (slice == SliceOrder::kBound && HasJoinOrder(root, JoinOrderSource::kDPccp))) {
+    direct = JoinSearchReason::kLimitBarrier;
+  } else if (slice == SliceOrder::kProvisional && HasDeferredOrder(root)) {
+    // The outer slice already requires a rebind unless group-filter pushdown
+    // removes every provisional component. Save the original placement input
+    // and read its argument ranges only if the slice lets this plan through.
+    pending_placement = root;
+  } else if (options.join_order == JoinOrderSearch::kDPhyp &&
+             NeedsOriginalPlacement(root, join_estimates)) {
+    // The early exchange can evaluate an argument on discarded rows (D25).
+    // Preserve its actual cost decision, including a refusal to move it.
+    // A UNION tag predicate may have removed the only provisional component.
+    if (HasDeferredOrder(root)) {
+      return replan_for_placement();
+    }
+    direct = JoinSearchReason::kAggregatePlacement;
   }
-  const bool deferred = options.join_order == JoinOrderSearch::kDPhyp && !direct;
+  if (options.join_search_details != nullptr) {
+    options.join_search_details->direct_reason = direct;
+  }
+  const bool deferred =
+      options.join_order == JoinOrderSearch::kDPhyp && direct == JoinSearchReason::kNone;
   SharingEstimates estimates;
   ColumnId last_exchanged = MaxColumnId(*root);
   const auto exchange = [&](const LogicalNodePtr& input) {
@@ -3257,6 +3290,9 @@ arrow::Result<LogicalPlan> OptimizeBoundPlan(const LogicalPlan& plan, const Bind
         return ResolvePositions({.root = root, .output = plan.output});
       }
       return arrow::Status::Invalid("join search requires a DPccp replan via BindAndOptimize");
+    }
+    if (pending_placement && NeedsOriginalPlacement(pending_placement, join_estimates)) {
+      return replan_for_placement();
     }
     if (ordered == root) {
       stats.changed = 0;

@@ -449,6 +449,65 @@ TEST(PostUnnestingSearchTest, SliceChecksConnectedComponentsAndOnlyReachableUnio
       false, false);
 }
 
+TEST(PostUnnestingSearchTest, SliceChecksPlacementIfPushdownRemovesTheDeferredArm) {
+  const auto catalog = FanoutCatalog();
+  for (const int tag : {1, 2}) {
+    SCOPED_TRACE(tag);
+    // The filter reaches the UNION only after group-filter pushdown. When
+    // it removes the provisional order, LIMIT alone no longer forces a
+    // rebind. The original placement still needs its checked argument.
+    const auto stmt =
+        sql::Parse(std::format("SELECT k FROM (SELECT k, tag FROM ("
+                               "SELECT MIN(CAST(v.v AS SMALLINT)) AS k, 1 AS tag "
+                               "FROM visits v JOIN picked p ON v.k = p.k GROUP BY p.k "
+                               "UNION ALL SELECT CAST(a.k AS SMALLINT), 2 AS tag FROM people a "
+                               "JOIN trips b ON a.k = b.k JOIN picked c ON a.v = c.k"
+                               ") u GROUP BY k, tag) q WHERE tag = {} LIMIT 1",
+                               tag));
+    ASSERT_TRUE(stmt.has_value()) << stmt.error().message;
+    const auto control = BindAndOptimize(*stmt, catalog, {.join_order = JoinOrderSearch::kDPccp});
+    ASSERT_TRUE(control.ok()) << control.status();
+    JoinSearchStats stats;
+    JoinSearchDetails trace;
+    const auto plan = BindAndOptimize(*stmt, catalog,
+                                      {.join_order = JoinOrderSearch::kDPhyp,
+                                       .join_search_stats = &stats,
+                                       .join_search_details = &trace});
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    EXPECT_EQ(Explain(*plan), Explain(*control));
+    EXPECT_TRUE(stats.legacy_fallback);
+    EXPECT_EQ(trace.fallback_reason,
+              tag == 1 ? JoinSearchReason::kAggregatePlacement : JoinSearchReason::kLimitBarrier);
+    EXPECT_EQ(trace.trials, 1U);
+  }
+}
+
+TEST(PostUnnestingSearchTest, RemovedUnionArmDoesNotForceARebindForCheckedPlacement) {
+  const auto catalog = FanoutCatalog();
+  const auto stmt = sql::Parse(
+      "SELECT k FROM (SELECT MIN(CAST(v.v AS SMALLINT)) AS k, 1 AS tag "
+      "FROM visits v JOIN picked p ON v.k = p.k GROUP BY p.k "
+      "UNION ALL SELECT CAST(a.k AS SMALLINT), 2 AS tag FROM people a "
+      "JOIN trips b ON a.k = b.k JOIN picked c ON a.v = c.k) q WHERE tag = 1 LIMIT 1");
+  ASSERT_TRUE(stmt.has_value()) << stmt.error().message;
+  const auto seed = Bind(*stmt, catalog, {.join_order = JoinOrderSearch::kDPhyp});
+  ASSERT_TRUE(seed.ok()) << seed.status();
+  ASSERT_TRUE(HasDeferredOrder(seed->root));
+  const auto control = BindAndOptimize(*stmt, catalog, {.join_order = JoinOrderSearch::kDPccp});
+  ASSERT_TRUE(control.ok()) << control.status();
+  JoinSearchStats stats;
+  JoinSearchDetails trace;
+  const auto plan = BindAndOptimize(*stmt, catalog,
+                                    {.join_order = JoinOrderSearch::kDPhyp,
+                                     .join_search_stats = &stats,
+                                     .join_search_details = &trace});
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  EXPECT_EQ(Explain(*plan), Explain(*control));
+  EXPECT_EQ(trace.direct_reason, JoinSearchReason::kAggregatePlacement);
+  EXPECT_FALSE(stats.legacy_fallback);
+  EXPECT_EQ(trace.trials, 0U);
+}
+
 TEST(PostUnnestingSearchTest, UnprovedOrderRebindsWithTheOriginalErrorAndLimitBoundaries) {
   const auto catalog = FanoutCatalog();
   for (const auto* query :
