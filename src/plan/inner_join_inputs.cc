@@ -143,7 +143,7 @@ struct InputBuilder {
       if (!IsDeterministic(expr)) {
         return Reject(JoinSearchReason::kVolatileExpression);
       }
-      if (!CanReorderCompute(*expr, compute->input)) {
+      if (!CanReorderJoinExpression(*expr, compute->input, JoinExpression::kCompute)) {
         return Reject(JoinSearchReason::kUnsafeCompute);
       }
       CollectColumnIds(*expr, reads);

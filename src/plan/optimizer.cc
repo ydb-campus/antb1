@@ -751,7 +751,18 @@ class ComputeSafety {
   enum class Use : std::uint8_t { kFilter, kSharedProducer, kScalarKey };
   Use use = Use::kFilter;
   bool use_aggregate_extrema = false;
-  bool allow_decimal_product = false;
+  std::optional<JoinExpression> join_expression;
+
+  bool CanWiden(const Expr& operand, LogicalType target, const LogicalNodePtr& input) {
+    if (!IsExactWidening(operand.type, target)) {
+      return false;
+    }
+    // A file can contain values outside a DECIMAL column's declared precision.
+    // Convert checks the rescaled value even for a widening. A join can skip
+    // this input entirely, so prove the source bounds before changing order.
+    return !join_expression || operand.type == target || operand.type != LogicalType::kDecimal ||
+           DecimalFits(operand, input);
+  }
 
   bool Total(const Expr& expr, const LogicalNodePtr& input) {
     if (std::holds_alternative<ColumnExpr>(expr.node) ||
@@ -796,7 +807,7 @@ class ComputeSafety {
     if (op == nullptr || op->left == nullptr || op->right == nullptr) {
       return false;
     }
-    if (allow_decimal_product && expr.type == LogicalType::kDecimal &&
+    if (join_expression == JoinExpression::kCompute && expr.type == LogicalType::kDecimal &&
         op->op == ArithOp::kMultiply) {
       return TotalDecimalProduct(*op->left, *op->right, expr.type) ||
              TotalDecimalProduct(*op->right, *op->left, expr.type);
@@ -1021,10 +1032,21 @@ class ComputeSafety {
                                                                   : std::nullopt;
   }
 
+  const ColumnRange* DecimalRangeFor(const LogicalNodePtr& input, ColumnId id) {
+    if (join_expression != JoinExpression::kResidual) {
+      return RangeFor(input, id);
+    }
+    // A residual reads the pair before the join hides either input. Look
+    // through this join only, keeping ordinary visibility inside each child.
+    const auto& join = std::get<JoinNode>(*input);
+    const ColumnRange* left = RangeFor(join.left, id);
+    return left != nullptr ? left : RangeFor(join.right, id);
+  }
+
   bool DecimalFits(const Expr& expr, const LogicalNodePtr& input) {
     const IntegerRange allowed = RangeOf(expr.type);
     if (const auto* col = std::get_if<ColumnExpr>(&expr.node)) {
-      const ColumnRange* range = col->id == kNoColumnId ? nullptr : RangeFor(input, col->id);
+      const ColumnRange* range = col->id == kNoColumnId ? nullptr : DecimalRangeFor(input, col->id);
       return range != nullptr && range->exact &&
              (range->non_null == 0 || (range->min.has_value() && range->max.has_value() &&
                                        *range->min >= allowed.min && *range->max <= allowed.max));
@@ -2338,7 +2360,7 @@ bool SafeScalarOperand(const Expr& expr, const LogicalNodePtr& input, bool check
     return true;
   }
   if (const auto* cast = std::get_if<CastExpr>(&expr.node)) {
-    return IsExactWidening(cast->operand->type, expr.type) &&
+    return safety.CanWiden(*cast->operand, expr.type, input) &&
            SafeScalarOperand(*cast->operand, input, check_comparisons, safety);
   }
   if (const auto* fn = std::get_if<FunctionExpr>(&expr.node)) {
@@ -2367,7 +2389,7 @@ bool SafeScalarOperand(const Expr& expr, const LogicalNodePtr& input, bool check
   }
   if (const auto* arms = std::get_if<CaseExpr>(&expr.node)) {
     const auto safe_arm = [&](const ExprPtr& arm) {
-      return arm == nullptr || (IsExactWidening(arm->type, expr.type) &&
+      return arm == nullptr || (safety.CanWiden(*arm, expr.type, input) &&
                                 SafeScalarOperand(*arm, input, check_comparisons, safety));
     };
     return std::ranges::all_of(arms->whens,
@@ -2454,10 +2476,10 @@ bool IsDeterministic(const ExprPtr& expr) {
       expr->node);
 }
 
-bool CanReorderCompute(const Expr& expr, const LogicalNodePtr& input) {
+bool CanReorderJoinExpression(const Expr& expr, const LogicalNodePtr& input, JoinExpression site) {
   ComputeSafety safety;
   safety.use = ComputeSafety::Use::kScalarKey;
-  safety.allow_decimal_product = true;
+  safety.join_expression = site;
   return SafeScalarOperand(expr, input, /*check_comparisons=*/true, safety);
 }
 

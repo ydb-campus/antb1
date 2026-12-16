@@ -18,6 +18,7 @@ the cost of carrying build columns through a join that multiplies rows.
 [J16](#j16-binding-once-under-an-outer-limit) narrows the exclusions from J12's single bind.
 [J17](#j17-sharing-column-statistics) reuses the binder's column statistics during join search.
 [J18](#j18-searching-below-a-fixed-inner-join) searches safe children of a fixed INNER.
+[J19](#j19-promotion-assessment) checks observable errors and compares the two modes on both hosts.
 Changing the default requires a separate decision.
 
 ## Context
@@ -587,7 +588,7 @@ guarded build.
 Extend `JoinOrderSearch` through session options, `query`, `explain`, `bench` and the differential harness.
 All entry points must select the same path. No new flag is available from this ADR alone.
 
-| `--join-order` | J9 comparison | J10–J18 | If promoted |
+| `--join-order` | J9 comparison | J10–J19 | If promoted |
 | --- | --- | --- | --- |
 | `cost` (default) | Binder DPccp with its greedy fallback | Binder DPccp | Post-unnesting DPhyp |
 | `dphyp` | DPhyp over the existing plan | Post-unnesting DPhyp over a cheap initial order, subject to J12 below | Explicit selection of the new default |
@@ -721,6 +722,44 @@ The [comparison](../dphyp-comparison.md#j18-searching-below-a-fixed-inner-join)
 separates a completed child search from a change of order or a change of physical
 plan. Keep `cost` on DPccp.
 
+#### J19 promotion assessment
+
+Use the [promotion criteria](#verification-and-promotion) to compare the two explicit
+modes on the same build. Check the [J18 cases](#j18-searching-below-a-fixed-inner-join)
+on Linux too. Separate three questions in the [report](../dphyp-comparison.md#j19-promotion-assessment).
+
+1. Can changing which input runs first change a result or an error?
+2. Which statements actually used DPhyp, and which of those chose different orders?
+3. At equal budgets, how did execution, planning, peak memory, retries and final failures change?
+
+The first check exposed a missing precondition in the DECIMAL widening rule. An
+exact type conversion preserves every value *within* the source precision. A file
+can contain an integer outside that interval. For example, 10000 fits in the
+physical INT32 of DECIMAL(4,2). Rescaling it to DECIMAL(5,3) produces 100000,
+one unit beyond the target's maximum unscaled value. The executor checks this
+conversion. A plan with an empty build may skip the offending row entirely.
+
+Before admitting a DECIMAL widening during join search, prove that all non-NULL
+source values fit their declared precision. Reuse exact bounds or the existing
+literal and arithmetic proofs. Without a proof, retain the barrier. A same-type
+copy needs no conversion. Apply the rule to explicit casts and implicit CASE
+conversions in computed inputs, expressions above a region and join residuals.
+Keep J18's multiplication rule specific to Compute. Preserve the existing
+binding and unnesting rules in both modes.
+
+A residual reads both inputs before the join forms its output. Check ranges
+on both sides of that join, including the hidden right input of SEMI, ANTI
+and MARK. Keep ordinary visibility rules within each input. A range proof
+does not relax structural restrictions such as the exclusion of FULL residuals.
+
+**Keep `cost` on DPccp.** The [comparison](../dphyp-comparison.md#j19-promotion-assessment)
+met the performance and memory criteria. A separate [error comparison](../dphyp-comparison.md#why-promotion-is-blocked)
+failed on both hosts. The existing D25 test expects overflow on an unmatched
+row because DPccp moves an aggregate argument below a join. DPhyp checks the
+argument after normalization and leaves it above the join. It returns groups
+instead. Resolve the error contract for partial aggregation before promotion.
+Keep explicit DPccp coverage in both serial and parallel tests after any switch.
+
 ## Implementation order
 
 Each row is a planned PR with its own tests. J1–J8 can exercise private planning entry points without
@@ -746,6 +785,7 @@ changing the default. Keep the existing DPccp implementation available as a cont
 | J16 | J15 | Narrow the UNION ALL and subquery exclusions for an outermost LIMIT or OFFSET. Check input opens, discarded arms, key reads, plans, answers and planning time. |
 | J17 | J16 | Profile join planning and share physical column ranges and domains across binding and search. Check footer reads, missing hints, planning time, plans and memory behavior. |
 | J18 | J17 | Search independent children of a fixed INNER after proving both inputs safe. Test empty builds, decimal overflow, child budget failures and eligibility with and without diagnostics. |
+| J19 | J18 | Prove DECIMAL widening safe during join search. Check errors with empty and nonempty builds and assess promotion against explicit DPccp on both hosts. |
 
 Update the architecture, SQL and CLI documentation with the PR that changes each behavior. A failed
 promotion comparison leaves the current default in place. The explicit legacy selection remains a way to

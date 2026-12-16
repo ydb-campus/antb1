@@ -448,6 +448,8 @@ corresponding `declined` region explains why the parent could not be searched. I
 start at a projection directly above the join. Since [J18](dphyp-comparison.md#j18-searching-below-a-fixed-inner-join),
 a `single_inner` decline can be followed by completed child searches when both inputs are safe.
 Look at the child records and the statement's fallback reason to distinguish these outcomes.
+An unproved DECIMAL widening can cause `declined_parent` when checking a sibling, or
+`unsafe_compute` or `unsafe_residual` when checking the expression in a candidate region.
 A deferred key scan during binding and a refusal during unnesting can leave both arrays empty.
 
 Both arrays record the one-based `trial` and the `path` of zero-based child indices from the

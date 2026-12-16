@@ -20,6 +20,7 @@
 #include "antb1/plan/optimizer.h"
 #include "antb1/plan/types.h"
 
+#include "compute_safety.h"
 #include "dphyp.h"
 #include "inner_join_inputs.h"
 #include "join_conflicts.h"
@@ -362,7 +363,7 @@ struct Problem {
         if (!IsDeterministic(expr)) {
           return JoinSearchReason::kVolatileExpression;
         }
-        if (!CanEvaluateOnUnmatchedRow(*expr, op.original)) {
+        if (!CanReorderJoinExpression(*expr, op.original, JoinExpression::kResidual)) {
           return JoinSearchReason::kUnsafeResidual;
         }
         const auto& residual = op.residuals[i];

@@ -93,19 +93,19 @@ JoinSearchReason TraversalBarrier(const LogicalNodePtr& node) {
     return std::ranges::all_of(filter->predicates, CanSkipPredicate) ? kNone : kUnsafeFilter;
   }
   const auto check = [](const std::vector<ExprPtr>& expressions, const LogicalNodePtr& input,
-                        JoinSearchReason unsafe, auto safe) {
+                        JoinSearchReason unsafe, JoinExpression site) {
     for (const auto& expr : expressions) {
       if (!IsDeterministic(expr)) {
         return kVolatileExpression;
       }
-      if (!safe(*expr, input)) {
+      if (!CanReorderJoinExpression(*expr, input, site)) {
         return unsafe;
       }
     }
     return kNone;
   };
   if (const auto* compute = std::get_if<ComputeNode>(node.get())) {
-    return check(compute->exprs, compute->input, kUnsafeCompute, CanReorderCompute);
+    return check(compute->exprs, compute->input, kUnsafeCompute, JoinExpression::kCompute);
   }
   if (const auto* join = std::get_if<JoinNode>(node.get())) {
     const auto traits = Traits(join->kind);
@@ -121,7 +121,7 @@ JoinSearchReason TraversalBarrier(const LogicalNodePtr& node) {
     if (traits.single_match || traits.one_row) {
       return kScalarBarrier;
     }
-    return check(join->residual, node, kUnsafeResidual, CanEvaluateOnUnmatchedRow);
+    return check(join->residual, node, kUnsafeResidual, JoinExpression::kResidual);
   }
   if (std::holds_alternative<LimitNode>(*node)) {
     return kLimitBarrier;

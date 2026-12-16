@@ -1548,10 +1548,16 @@ order. A large estimate alone never rejects a query. Each region is estimated se
 The planner can search independent children of an ineligible region. For example, a single
 inner join can keep its build side while DPhyp searches joins below a GROUP BY or in the
 branches of a UNION ALL. The planner checks both inputs because an empty build can skip
-evaluation of the other input. If it cannot verify a provisional order, reaches a search
+evaluation of the other input. For example, a wider DECIMAL cast can still fail if a file
+contains a value beyond the declared precision. DPhyp needs proof that the conversion
+is safe before changing which rows reach it. If it cannot verify a provisional order, reaches a search
 limit or finds no complete plan, it replans the statement once with `dpccp`. A separate execution
 retry can use the pre-search plan. After a memory failure, if that retry would still use a
 provisional greedy order, the session builds a DPccp plan on demand for the retry.
+
+The opt-in path also delays partial aggregation. In the [D25 overflow case](dphyp-comparison.md#why-promotion-is-blocked)
+it leaves a checked expression above a join, where only matched rows reach it.
+The default computes it before the join and raises an error on a discarded row.
 
 Compare `explain --join-order dpccp` and `explain --join-order dphyp` on the same query to see whether
 its plan changed. The search can run below a sort. As with any change of plan, rows tied on all

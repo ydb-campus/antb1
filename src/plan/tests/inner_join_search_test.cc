@@ -274,6 +274,37 @@ TEST(InnerJoinSearchTest, LeavesPotentiallyOverflowingSumInPlace) {
   EXPECT_EQ(result.root, input);
 }
 
+TEST(InnerJoinSearchTest, DecimalWideningInAResidualRequiresPhysicalBounds) {
+  // Rescaling either input may fail on a pair that a different order never compares.
+  for (const bool bounded : {false, true}) {
+    SCOPED_TRACE(bounded);
+    Catalog catalog;
+    auto table = std::make_shared<testing::FakeTable>(
+        arrow::schema(
+            {arrow::field("i", arrow::int64()), arrow::field("p", arrow::decimal128(4, 2))}),
+        10);
+    if (bounded) {
+      table->WithStats(0, 1, {.min = -9999, .max = 9999, .rows = 10});
+    }
+    ASSERT_TRUE(catalog.Register("dec", table).ok());
+    const auto bound = testing::BindSql(
+        "SELECT a.i FROM dec a JOIN dec b ON a.i = b.i "
+        "AND CAST(a.p AS DECIMAL(5,3)) < CAST(b.p AS DECIMAL(5,3)) "
+        "JOIN dec c ON b.i = c.i",
+        catalog);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    RowEstimates estimates;
+    const auto result = SearchInnerJoins(bound->root, estimates);
+    if (bounded) {
+      EXPECT_EQ(result.search, DPhypStatus::kComplete);
+    } else {
+      EXPECT_EQ(result.search, std::nullopt);
+      EXPECT_EQ(result.reason, JoinSearchReason::kUnsafeResidual);
+      EXPECT_EQ(result.root, bound->root);
+    }
+  }
+}
+
 TEST(InnerJoinSearchTest, KeepsACostlierChildToFitAnOverlappingBuild) {
   // AB emits 30 rows, either ABC emits 120. Building AB while its A
   // table is live reaches 2,176 bytes but leaves only 1,840. Probing
