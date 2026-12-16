@@ -547,6 +547,13 @@ TEST(PostUnnestingSearchTest, UnprovedOrderRebindsWithTheOriginalErrorAndLimitBo
     ASSERT_TRUE(seed.ok()) << seed.status();
     const auto raw = Optimize(*seed, mode);
     ASSERT_TRUE(raw.status().IsInvalid()) << raw.status();
+    const auto default_seed = Bind(*stmt, catalog);
+    ASSERT_TRUE(default_seed.ok()) << default_seed.status();
+    ASSERT_TRUE(HasDeferredOrder(default_seed->root));
+    EXPECT_EQ(Optimize(*default_seed).status(), raw.status());
+    const auto default_plan = BindAndOptimize(*stmt, catalog);
+    ASSERT_TRUE(default_plan.ok()) << default_plan.status();
+    EXPECT_EQ(Explain(*default_plan), Explain(*control));
     JoinSearchStats observed;
     mode.join_search_stats = &observed;
     EXPECT_EQ(Optimize(*seed, mode).status(), raw.status());

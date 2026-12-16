@@ -260,15 +260,19 @@ set(
   promos
 )
 if(ANTB1_HAVE_DUCKDB)
-  antb1_slt_args(_args diff.random)
-  add_test(
-    NAME diff.random
-    COMMAND antb1-slt diff ${_args} ${_diff_tables} --seed 20260925 --count 300
-  )
-  set_tests_properties(
-    diff.random
-    PROPERTIES LABELS diff FIXTURES_REQUIRED antb1_fixtures TIMEOUT 300
-  )
+  function(antb1_add_random_diff name)
+    antb1_slt_args(_args ${name} ${ARGN})
+    add_test(
+      NAME ${name}
+      COMMAND antb1-slt diff ${_args} ${_diff_tables} --seed 20260925 --count 300
+    )
+    set_tests_properties(
+      ${name}
+      PROPERTIES LABELS diff FIXTURES_REQUIRED antb1_fixtures TIMEOUT 300
+    )
+  endfunction()
+  antb1_add_random_diff(diff.random)
+  antb1_add_random_diff(diff.dpccp.random --join-order dpccp)
   antb1_slt_args(_args diff.decimal)
   add_test(
     NAME diff.decimal

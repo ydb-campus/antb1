@@ -831,6 +831,16 @@ against explicit `cost` and `dphyp` on both hosts, including answers, physical
 plans, search decisions and retries. Check both explicit planners against J20
 and [measure the default against DPccp](../dphyp-comparison.md#j21-making-dphyp-the-default).
 
+**Memory criterion for review.** The [main sweep](../dphyp-comparison.md#memory-and-retries)
+met the matched-budget criterion on both hosts. The repeats did not meet it
+for every pair. On Linux with 16 threads and 4 MiB, J18 case 5 failed only
+with the default in one of 16 `query` pairs and four of 16 `bench` pairs.
+It failed only with DPccp in four and five pairs respectively. All single-threaded
+controls passed. Both planners also varied on this case in J20. The criterion
+below still applies. Before merging J21, the accountable reviewer must decide
+whether to accept this specific exception or keep DPccp as the default until
+the parallel failures are resolved.
+
 ## Implementation order
 
 Each row is a planned PR with its own tests. J1–J8 can exercise private planning entry points without

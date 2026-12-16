@@ -303,7 +303,8 @@ can differ in its last bits between the engines and so order near-ties different
 only on `s`, `i`, the tables and the supported features, so a single case reproduces on its own.
 
 - ctest `diff.random` (label `diff`) runs 300 queries with a fixed seed on every leg, over the tables it names in
-  `tests/slt/CMakeLists.txt`; `diff.decimal` runs 300 more over `decimals`, and `diff.star` 300 over the first eight
+  `tests/slt/CMakeLists.txt`. `diff.dpccp.random` repeats those queries with `--join-order dpccp`.
+  `diff.decimal` runs 300 more over `decimals`, and `diff.star` 300 over the first eight
   tables of the star schema, which it names (`parallel.diff.star` runs them on 4 threads in 97-row batches, so that a
   row group spans several batches). `diff.dpccp.star` and `parallel.dpccp.diff.star` repeat the same
   queries and batch settings with DPccp during binding.

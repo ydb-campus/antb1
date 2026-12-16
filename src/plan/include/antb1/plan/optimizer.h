@@ -97,7 +97,8 @@ bool HasDeferredOrder(const LogicalNodePtr& node);
 // the number of a UnionAll's inputs, and no node's output columns.
 // A new UNION ALL placement, grouped join build or window can keep extra buffers live. Under a
 // finite memory limit callers may request the plan before the change for a single OOM retry.
-// BindAndOptimize owns statement-level replanning when a provisional order cannot be used.
+// With default options, Bind can return a provisional order. Optimize returns Invalid when
+// search or aggregate placement needs a DPccp rebind. Use BindAndOptimize for a full statement.
 arrow::Result<LogicalPlan> Optimize(const LogicalPlan& plan, const BindOptions& options = {},
                                     LogicalPlan* memory_fallback = nullptr);
 

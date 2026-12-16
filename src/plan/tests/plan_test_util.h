@@ -32,8 +32,9 @@
 
 namespace antb1::plan {
 
-// plan::Optimize where the test expects it to succeed. It can fail since ADR 0023's unnesting pass,
-// which rejects a correlated subquery; a test that wants the failure calls Optimize itself.
+// Use Optimize for a bound tree that needs no rebind. It can refuse unnesting (ADR 0023) or
+// require a DPccp replan (ADR 0044). Use PlanSql for complete statements and call Optimize
+// directly to test a failure.
 inline LogicalPlan Optimized(const LogicalPlan& plan, const BindOptions& options = {}) {
   arrow::Result<LogicalPlan> out = Optimize(plan, options);
   EXPECT_TRUE(out.ok()) << out.status().ToString();

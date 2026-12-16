@@ -39,7 +39,6 @@
 #include "antb1/plan/catalog.h"
 #include "antb1/plan/explain.h"
 #include "antb1/plan/logical_plan.h"
-#include "antb1/plan/optimizer.h"
 #include "antb1/plan/plan_options.h"
 #include "antb1/plan/shared_sub_plans.h"
 #include "antb1/sql/parser.h"
@@ -456,8 +455,7 @@ TEST_F(SharedBuildsTest, SharesExactPartitionsAndChecksTheTopNBoundary) {
     if (!parsed) {
       return arrow::Status::Invalid("parse failed");
     }
-    ARROW_ASSIGN_OR_RAISE(auto bound, plan::Bind(*parsed, catalog, {}));
-    return plan::Optimize(bound);
+    return plan::BindAndOptimize(*parsed, catalog);
   };
   struct Case {
     std::string_view lookup;
@@ -560,8 +558,7 @@ TEST_F(SharedBuildsTest, FusedLookupKeepsHighCardinalityGroups) {
   const auto run = [&](int64_t rows, ProfileNode& profile,
                        MemoryBudget& budget) -> arrow::Result<std::shared_ptr<arrow::Table>> {
     events->set_claimed_rows(rows);
-    ARROW_ASSIGN_OR_RAISE(const auto bound, plan::Bind(*parsed, catalog, {}));
-    ARROW_ASSIGN_OR_RAISE(const auto optimized, plan::Optimize(bound));
+    ARROW_ASSIGN_OR_RAISE(const auto optimized, plan::BindAndOptimize(*parsed, catalog));
     return RunPeriods(optimized, profile, budget, /*batch_size=*/4096);
   };
   MemoryBudget budget(std::nullopt);
@@ -1329,8 +1326,7 @@ TEST_F(SharedBuildsTest, UnionsFilteredLookupKeysAtTheSharedFactScan) {
     const auto parsed = sql::Parse(sql);
     ASSERT_TRUE(parsed.has_value());
     const auto execute = [&] -> arrow::Result<ExecutionResult> {
-      ARROW_ASSIGN_OR_RAISE(auto bound, plan::Bind(*parsed, catalog, plan::BindOptions{}));
-      ARROW_ASSIGN_OR_RAISE(auto optimized, plan::Optimize(bound));
+      ARROW_ASSIGN_OR_RAISE(auto optimized, plan::BindAndOptimize(*parsed, catalog));
       return ExecutePlan(optimized, facts);
     };
     facts->set_claimed_rows(20'000'000);
@@ -1383,8 +1379,7 @@ TEST_F(SharedBuildsTest, SharesFinalPeriodSumsAndRetriesDuplicateLookups) {
     ASSERT_TRUE(catalog.Register("events", facts).ok());
     ASSERT_TRUE(catalog.Register("bands", bands).ok());
     const auto execute = [&] -> arrow::Result<ExecutionResult> {
-      ARROW_ASSIGN_OR_RAISE(auto bound, plan::Bind(*query, catalog, plan::BindOptions{}));
-      ARROW_ASSIGN_OR_RAISE(auto optimized, plan::Optimize(bound));
+      ARROW_ASSIGN_OR_RAISE(auto optimized, plan::BindAndOptimize(*query, catalog));
       return ExecutePlan(optimized, facts);
     };
     facts->set_claimed_rows(20'000'000);
@@ -3010,8 +3005,7 @@ TEST_F(SharedBuildsTest, SharesAnIntersectJoinAndScalarAggregateAcrossUnionBranc
     plan::Catalog catalog;
     ARROW_RETURN_NOT_OK(catalog.Register("t", fact));
     ARROW_RETURN_NOT_OK(catalog.Register("d", KeyedTable()));
-    ARROW_ASSIGN_OR_RAISE(const auto bound, plan::Bind(*parsed, catalog, plan::BindOptions{}));
-    ARROW_ASSIGN_OR_RAISE(const auto optimized, plan::Optimize(bound));
+    ARROW_ASSIGN_OR_RAISE(const auto optimized, plan::BindAndOptimize(*parsed, catalog));
     return ExecutePlan(optimized, fact);
   };
   const auto fact = KeyedTable();
@@ -3073,8 +3067,7 @@ arrow::Result<plan::LogicalPlan> JoinedReaders(std::string_view sql,
   if (!parsed.has_value()) {
     return arrow::Status::Invalid("parse failed");
   }
-  ARROW_ASSIGN_OR_RAISE(const auto bound, plan::Bind(*parsed, catalog, plan::BindOptions{}));
-  return plan::Optimize(bound);
+  return plan::BindAndOptimize(*parsed, catalog);
 }
 
 TEST_F(SharedBuildsTest, SharesASelectiveJoinAcrossOrderedAggregateBranches) {
@@ -3458,8 +3451,7 @@ TEST_F(SharedBuildsTest, SizesSharedGroupsUsingTheRangeOfAUniqueJoinBuild) {
       plan::Catalog catalog;
       ARROW_RETURN_NOT_OK(catalog.Register("f", fact));
       ARROW_RETURN_NOT_OK(catalog.Register("d", dimension));
-      ARROW_ASSIGN_OR_RAISE(const auto bound, plan::Bind(*parsed, catalog, {}));
-      ARROW_ASSIGN_OR_RAISE(const auto optimized, plan::Optimize(bound));
+      ARROW_ASSIGN_OR_RAISE(const auto optimized, plan::BindAndOptimize(*parsed, catalog));
       EXPECT_EQ(std::ranges::any_of(plan::MaterializableSubPlans(optimized),
                                     &plan::SharedSubPlan::require_unique_join_build),
                 expect_unique_guard);
@@ -3590,8 +3582,7 @@ TEST_F(SharedBuildsTest, PreaggregatesExactConditionalSumsBeforeTheLookup) {
       if (!parsed) {
         return arrow::Status::Invalid("parse failed");
       }
-      ARROW_ASSIGN_OR_RAISE(const auto bound, plan::Bind(*parsed, catalog, {}));
-      ARROW_ASSIGN_OR_RAISE(const auto optimized, plan::Optimize(bound));
+      ARROW_ASSIGN_OR_RAISE(const auto optimized, plan::BindAndOptimize(*parsed, catalog));
       EXPECT_EQ(std::ranges::any_of(plan::MaterializableSubPlans(optimized),
                                     &plan::SharedSubPlan::require_unique_join_build),
                 large);

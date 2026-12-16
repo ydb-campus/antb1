@@ -32,7 +32,6 @@
 
 #include "antb1/plan/binder.h"
 #include "antb1/plan/join_search_details.h"
-#include "antb1/plan/optimizer.h"
 #include "antb1/plan/shared_sub_plans.h"
 #include "antb1/plan/sql_status.h"
 #include "antb1/plan/types.h"
@@ -168,9 +167,7 @@ TEST(Session, LeavesSmallUnorderedWindowsIndependent) {
       "WHERE a.total=12 AND b.total=12 AND a.r=1 AND b.r=1";
   const auto statement = sql::Parse(query);
   ASSERT_TRUE(statement.has_value());
-  const auto bound = plan::Bind(*statement, session->catalog());
-  ASSERT_TRUE(bound.ok()) << bound.status();
-  const auto optimized = plan::Optimize(*bound);
+  const auto optimized = plan::BindAndOptimize(*statement, session->catalog());
   ASSERT_TRUE(optimized.ok()) << optimized.status();
   std::vector<plan::SharedSubPlan> deferred;
   EXPECT_TRUE(plan::MaterializableSubPlans(*optimized, false, &deferred).empty());

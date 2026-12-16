@@ -30,7 +30,6 @@
 #include "antb1/plan/explain.h"
 #include "antb1/plan/join_search_details.h"
 #include "antb1/plan/logical_plan.h"
-#include "antb1/plan/optimizer.h"
 #include "antb1/plan/sql_status.h"
 #include "antb1/plan/types.h"
 #include "antb1/sql/parser.h"
@@ -2463,10 +2462,8 @@ TEST_F(SessionTest, RetriesTheOriginalJoinWhenTheAggregateWindowExceedsTheBudget
   const auto stmt = sql::Parse(kSql);
   ASSERT_TRUE(stmt.has_value());
   const plan::BindOptions options{.memory_limit = kLimit};
-  const auto bound = plan::Bind(*stmt, session->catalog(), options);
-  ASSERT_TRUE(bound.ok()) << bound.status();
   plan::LogicalPlan fallback;
-  const auto optimized = plan::Optimize(*bound, options, &fallback);
+  const auto optimized = plan::BindAndOptimize(*stmt, session->catalog(), options, &fallback);
   ASSERT_TRUE(optimized.ok()) << optimized.status();
   ASSERT_NE(fallback.root, nullptr);
   EXPECT_TRUE(plan::Explain(*optimized).contains("Window"));

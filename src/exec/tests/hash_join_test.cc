@@ -50,7 +50,6 @@
 #include "antb1/plan/catalog.h"
 #include "antb1/plan/explain.h"
 #include "antb1/plan/logical_plan.h"
-#include "antb1/plan/optimizer.h"
 #include "antb1/plan/sql_status.h"
 #include "antb1/plan/table.h"
 #include "antb1/sql/parser.h"
@@ -4084,8 +4083,7 @@ TEST_F(HashJoinPlanTest, FullJoinCountsMatchesMaterializedCompositeJoin) {
     if (!parsed) {
       return arrow::Status::Invalid("failed to parse test query: ", sql);
     }
-    ARROW_ASSIGN_OR_RAISE(const auto bound, plan::Bind(*parsed, catalog));
-    return plan::Optimize(bound);
+    return plan::BindAndOptimize(*parsed, catalog);
   };
   const auto run = [&](const std::string& sql,
                        ProfileNode* profile) -> arrow::Result<std::shared_ptr<arrow::Table>> {
@@ -4186,9 +4184,7 @@ TEST_F(HashJoinPlanTest, GroupedFullJoinCountsRetriesAfterBuildingItsGroups) {
         "ON l.lk = r.rk",
         predicate));
     ASSERT_TRUE(parsed) << predicate;
-    const auto bound = plan::Bind(*parsed, catalog);
-    ASSERT_TRUE(bound.ok()) << bound.status();
-    const auto plan = plan::Optimize(*bound);
+    const auto plan = plan::BindAndOptimize(*parsed, catalog);
     ASSERT_TRUE(plan.ok()) << plan.status();
     const auto reference = RunPlan(*plan, ContextOf(nullptr));
     ASSERT_TRUE(reference.ok()) << reference.status();
@@ -4215,9 +4211,7 @@ TEST_F(HashJoinPlanTest, GroupedFullJoinCountsRetriesAfterBuildingItsGroups) {
                   "ON l.lk IS NOT DISTINCT FROM r.rk",
                   kJoin));
   ASSERT_TRUE(null_equal);
-  const auto bound = plan::Bind(*null_equal, catalog);
-  ASSERT_TRUE(bound.ok()) << bound.status();
-  const auto optimized = plan::Optimize(*bound);
+  const auto optimized = plan::BindAndOptimize(*null_equal, catalog);
   ASSERT_TRUE(optimized.ok()) << optimized.status();
   ProfileNode null_profile;
   const auto matched = RunPlan(*optimized, ContextOf(nullptr), &null_profile);
@@ -4252,9 +4246,7 @@ TEST_F(HashJoinPlanTest, GroupedFullJoinCountsRetriesAfterBuildingItsGroups) {
       "ON l.lk = r.rk",
       kJoin));
   ASSERT_TRUE(overflow);
-  const auto overflow_bound = plan::Bind(*overflow, catalog);
-  ASSERT_TRUE(overflow_bound.ok()) << overflow_bound.status();
-  const auto overflow_plan = plan::Optimize(*overflow_bound);
+  const auto overflow_plan = plan::BindAndOptimize(*overflow, catalog);
   ASSERT_TRUE(overflow_plan.ok()) << overflow_plan.status();
   ProfileNode overflow_profile;
   const auto rejected = RunPlan(*overflow_plan, ContextOf(nullptr), &overflow_profile);
@@ -7676,8 +7668,7 @@ void CheckFullJoinCountsOverGroupedBatches(arrow::internal::ThreadPool* pool,
     if (!parsed) {
       return arrow::Status::Invalid("failed to parse full join count fixture");
     }
-    ARROW_ASSIGN_OR_RAISE(const auto bound, plan::Bind(*parsed, catalog));
-    ARROW_ASSIGN_OR_RAISE(const auto optimized, plan::Optimize(bound));
+    ARROW_ASSIGN_OR_RAISE(const auto optimized, plan::BindAndOptimize(*parsed, catalog));
     return RunPlan(optimized, ctx, &profile);
   };
   ProfileNode reference_profile;
@@ -8089,9 +8080,7 @@ void CheckBoundQuantityFilter(arrow::internal::ThreadPool* pool) {
     SCOPED_TRACE(sql);
     const auto parsed = sql::Parse(sql);
     ASSERT_TRUE(parsed.has_value());
-    const auto bound = plan::Bind(*parsed, catalog);
-    ASSERT_TRUE(bound.ok()) << bound.status();
-    const auto optimized = plan::Optimize(*bound);
+    const auto optimized = plan::BindAndOptimize(*parsed, catalog);
     ASSERT_TRUE(optimized.ok()) << optimized.status();
 
     const auto expected = RunPlan(*optimized, ContextOf(nullptr, 2048));

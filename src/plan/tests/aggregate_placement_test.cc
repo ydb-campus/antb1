@@ -852,6 +852,16 @@ TEST(AggregatePlacementTest, CheckedPlacementUsesTheFinalOrderBeforeJudgingCost)
     const auto seed = Bind(*stmt, catalog, {.join_order = JoinOrderSearch::kDPhyp});
     ASSERT_TRUE(seed.ok()) << seed.status();
     ASSERT_EQ(HasDeferredOrder(seed->root), chain);
+    if (chain) {
+      const auto provisional = Bind(*stmt, catalog);
+      ASSERT_TRUE(provisional.ok()) << provisional.status();
+      const auto raw = Optimize(*provisional);
+      ASSERT_TRUE(raw.status().IsInvalid()) << raw.status();
+      EXPECT_TRUE(raw.status().message().contains("aggregate placement"));
+      const auto replanned = BindAndOptimize(*stmt, catalog);
+      ASSERT_TRUE(replanned.ok()) << replanned.status();
+      EXPECT_EQ(Explain(*replanned), Explain(*control));
+    }
     for (const bool detailed : {false, true}) {
       SCOPED_TRACE(chain);
       SCOPED_TRACE(detailed);

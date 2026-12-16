@@ -196,9 +196,10 @@ ANTB1_DIFF_SEED=7 ANTB1_DIFF_ONLY=1234 pixi run diff-random  # one case
 pixi run diff-random --list --target-percent 100        # print generated queries, run nothing
 ```
 
-ctest runs `diff.random` (label `diff`) with a fixed seed and 300 queries over the tables it names, and `diff.decimal`
-(over `decimals`) and `diff.star` (over the first eight tables of the star schema of the join tests, which it names,
-so the tables ADR 0037's PF1 added do not change its queries) with seeds of their own; `parallel.diff.star`
+ctest runs `diff.random` (label `diff`) with a fixed seed and 300 queries over the tables it names.
+`diff.dpccp.random` repeats those queries with `--join-order dpccp`. `diff.decimal` (over `decimals`)
+and `diff.star` (over the first eight tables of the star schema of the join tests, which it names
+so the tables ADR 0037's PF1 added do not change its queries) use seeds of their own. `parallel.diff.star`
 runs the queries of `diff.star` on 4 threads in 97-row batches. `diff.dpccp.star` and `parallel.dpccp.diff.star`
 repeat those two runs with DPccp. `diff.tpch` and `diff.tpcds` run over the data derived
 from TPC-H and TPC-DS, redacted ([docs/testing.md](../../docs/testing.md)), and their parallel runs on 4 threads in

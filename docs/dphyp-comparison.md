@@ -1613,10 +1613,13 @@ four and five. Both modes passed every single-threaded repeat. These
 results show no consistent increase in failures, but individual parallel
 runs near the limit can still fail after switching planners.
 
-### Decision after J21
+### J21 promotion recommendation
 
-Promote DPhyp to `cost`. The gain on selective joins repeated on both
+The gain on selective joins repeated on both
 hosts, the D25 error stayed visible and no suite exceeded the execution
 threshold. The main cost is extra planning for queries that still run
-the DPccp plan. Keep `--join-order dpccp` available for those workloads
-and for investigating regressions.
+the DPccp plan. J21 proposes DPhyp as `cost` and keeps `--join-order dpccp`
+available for those workloads and for investigating regressions.
+The default-only failures in the parallel repeats mean the strict memory
+criterion was not met in every pair. [ADR 0044](adr/0044-dphyp-join-order.md#j21-making-dphyp-the-default)
+records the exception for maintainer review.
