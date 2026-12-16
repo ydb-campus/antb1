@@ -30,12 +30,13 @@ namespace {
 
 using testing::BindSql;
 using testing::MakeCatalog;
+using testing::PlanSql;
 
 LogicalPlan Planned(std::string_view sql) {
   static const Catalog catalog = MakeCatalog();
-  auto plan = BindSql(sql, catalog);
+  auto plan = PlanSql(sql, catalog);
   EXPECT_TRUE(plan.ok()) << plan.status().ToString();
-  return plan.ok() ? Optimized(*plan) : LogicalPlan{};
+  return plan.ok() ? *std::move(plan) : LogicalPlan{};
 }
 
 TEST(SharedSubPlansTest, TopNPartitionGuardNeedsProjectedComparableKeysAndAnExtraRow) {
@@ -288,12 +289,12 @@ TEST(SharedSubPlansTest, CostsRepeatedAggregatesByTheInputWorkTheyAvoid) {
     table->WithStats(0, 0, PartStats{.min = 1, .max = 100, .rows = rows});
     Catalog catalog;
     ASSERT_TRUE(catalog.Register("t", table).ok());
-    const auto two = BindSql(kTwoReaders, catalog);
+    const auto two = PlanSql(kTwoReaders, catalog);
     ASSERT_TRUE(two.ok()) << two.status();
-    const auto three = BindSql(kThreeReaders, catalog);
+    const auto three = PlanSql(kThreeReaders, catalog);
     ASSERT_TRUE(three.ok()) << three.status();
-    EXPECT_EQ(MaterializableSubPlans(Optimized(*two)).size(), rows >= 10'000'000 ? 1U : 0U);
-    const auto shared = MaterializableSubPlans(Optimized(*three));
+    EXPECT_EQ(MaterializableSubPlans(*two).size(), rows >= 10'000'000 ? 1U : 0U);
+    const auto shared = MaterializableSubPlans(*three);
     ASSERT_EQ(shared.size(), rows >= 5'000'000 ? 1U : 0U);
     if (!shared.empty()) {
       EXPECT_EQ(shared.front().members.size(), 3U);
@@ -478,10 +479,10 @@ class SharedSubPlansFilteredGroupsTest : public ::testing::Test {
   }
 
   bool SharesFactScan(std::string_view sql) const {
-    const auto bound = BindSql(sql, catalog_);
-    EXPECT_TRUE(bound.ok()) << bound.status();
-    return bound.ok() && std::ranges::any_of(MaterializableSubPlans(Optimized(*bound)),
-                                             &SharedSubPlan::separate_partition_states);
+    const auto plan = PlanSql(sql, catalog_);
+    EXPECT_TRUE(plan.ok()) << plan.status();
+    return plan.ok() && std::ranges::any_of(MaterializableSubPlans(*plan),
+                                            &SharedSubPlan::separate_partition_states);
   }
 
   Catalog catalog_;
@@ -785,7 +786,8 @@ TEST_F(SharedSubPlansFilteredGroupsTest, IndependentPlanRediscoversAnOverlapping
       "SELECT a.n AS x,b.n AS y,c.n AS z FROM ({}) a JOIN ({}) b ON a.slot=b.slot "
       "JOIN ({} UNION ALL {}) c ON b.slot=c.slot ORDER BY x,y,z",
       BandSum(4), BandSum(7), BandSum(7), BandSum(9));
-  const auto plan = BindSql(sql, catalog_);
+  // Inspect the binder's final order before pruning or producer rewrites.
+  const auto plan = BindSql(sql, catalog_, {.join_order = JoinOrderSearch::kDPccp});
   ASSERT_TRUE(plan.ok()) << plan.status();
   const auto combined = MaterializableSubPlans(*plan);
   ASSERT_EQ(combined.size(), 1U);

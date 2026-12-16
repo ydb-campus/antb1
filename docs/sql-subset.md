@@ -1527,12 +1527,12 @@ value is a `Join ONE-ROW` there, and the conjunct that holds it a `Compute` of w
 
 | Mode | Join search |
 | --- | --- |
-| `cost` (default) | The binder uses DPccp for each eligible inner join block, with the greedy fallback described below. |
-| `dpccp` | Explicitly selects the current `cost` path for comparison. |
-| `dphyp` | Searches after unnesting and filter pushdown. An outermost LIMIT or positive OFFSET can select the final DPccp order on the first bind. |
+| `cost` (default) | DPhyp searches after unnesting and filter pushdown, with a DPccp fallback. |
+| `dpccp` | Restores the previous cost search during binding, with the greedy fallback described below. |
+| `dphyp` | Explicitly selects the same search as `cost`. |
 | `greedy` | Uses the binder's greedy rule for all blocks. |
 
-With `--join-order dphyp`, a join introduced by a subquery can move across an independent inner join.
+With the default search, a join introduced by a subquery can move across an independent inner join.
 For example, an `EXISTS` check can run before a join that produces many copies of each probe row.
 If the check produces a Boolean that later steps need, the planner also prices copying it from
 the build side for every match. Computing the Boolean after the join can be cheaper.
@@ -1555,7 +1555,7 @@ limit or finds no complete plan, it replans the statement once with `dpccp`. A s
 retry can use the pre-search plan. After a memory failure, if that retry would still use a
 provisional greedy order, the session builds a DPccp plan on demand for the retry.
 
-The opt-in path usually delays partial aggregation until after join search.
+DPhyp usually delays partial aggregation until after join search.
 When moving an aggregate or its argument could change which errors are visible,
 it keeps the original placement decision. In the [D25 overflow case](dphyp-comparison.md#j20-preserving-aggregate-placement-errors)
 both modes evaluate the multiplication before the join and raise the same error
@@ -1575,7 +1575,7 @@ a subquery can stop search there while other branches remain eligible.
 Use [`bench --plan-stats --join-search-details`](benchmarks.md#diagnosing-join-search) to identify
 the region or barrier that triggered a planning fallback and see which alternative orders survived.
 
-The binder's cost search chooses the order and tree shape from footer metadata only (row counts, and
+The binder's DPccp search chooses the order and tree shape from footer metadata (row counts, and
 each key's domain from the parts' integer ranges capped at their non-NULL rows, else their distinct-count hints).
 Binding and join search share these ranges and domains for the same table handle and field within one
 statement. They estimate each alias separately using its own filters.
@@ -1597,7 +1597,8 @@ ties and unknown estimates retain the right input.
 An explicit `--build-side-ratio 4` restores the previous threshold. A block of more than 12
 relations, or any block under `--join-order greedy`, joins left-deep instead: the relation with the most rows (an
 unknown count counts as the most) is probed first, then the connected relation with the smallest estimate joins next.
-Because the order reads metadata alone, a plan does not depend on the thread count. The executor runs every kind as a
+With a memory limit, DPhyp also considers the batch size when pricing probe windows.
+The executor runs every kind as a
 hash join: it builds a hash table of the input it builds on before it reads the other input, which then streams through
 it in its rows' order.
 
@@ -2293,16 +2294,15 @@ are not prerequisites for using the 2.0 oracle. Intentional differences are regi
   a bind error, as for any number (divergence D4). A scan that reads a DECIMAL column applies no predicate itself, so
   every `WHERE` condition of that scan is evaluated by the `Filter` (`explain --analyze` shows no pushed predicate),
   and a condition on a DECIMAL column skips no row group ([ADR 0021](adr/0021-decimal-semantics.md)).
-- Join order and build sides: by default, the binder chooses the order and tree shape estimated to carry the
+- Join order and build sides. The default `cost` and explicit `dphyp` search the logical plan after unnesting,
+  where joins from different query blocks can participate in the same search.
+  With `--join-order dpccp`, the binder chooses the order and tree shape estimated to carry the
   fewest rows between joins, using dynamic programming over the subsets the join conditions connect
   ([ADR 0026](adr/0026-join-performance.md), C5). The tree need not be a chain: two groups of relations may be
   reduced separately and then joined, which is often much cheaper for a schema whose dimensions hang off one large
   table. The cost counts the rows each join produces and the rows it has to hold to produce them; it does not count
   the scans, which every order pays alike. A block of more than 12 relations keeps ADR 0022's older rule, the
   largest relation probing and the smallest join next, which `--join-order greedy` also selects for any block.
-  `--join-order dpccp` explicitly selects the same search as `cost`. Unless the statement has an outermost LIMIT
-  or positive OFFSET, `--join-order dphyp` moves the cost search to the logical plan after unnesting,
-  where joins from different query blocks can participate in the same search.
 - The estimates behind that order account for the conjuncts routed to each relation, from the row counts, minimums,
   maximums and null counts in the Parquet footers, with a documented default factor for every condition the footers
   cannot measure. An equality narrows by the larger of its two columns' distinct-value estimates. A path that

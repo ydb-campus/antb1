@@ -6,7 +6,9 @@ test oracle. DuckDB writes the expectations (`pixi run slt-complete`); humans re
 ## Layout
 
 - `cases/<area>/<file>.slt`: the test cases. Each file becomes the ctest tests `slt.<area>.<file>`
-  (antb1, label `slt`) and `oracle.<area>.<file>` (DuckDB, label `oracle`).
+  (antb1, label `slt`) and `oracle.<area>.<file>` (DuckDB, label `oracle`). The serial and parallel
+  antb1 runs use DPhyp by default. Join, subquery and aggregate placement cases also run with
+  `--join-order dpccp` as `slt.dpccp.<area>.<file>` and `parallel.dpccp.<area>.<file>`.
 - `selftest/`: harness self-tests. `mutate.slt` and `redact_canary.slt` must pass as they are, and must
   fail under `--mutate` (`harness.slt.mutate.<kind>`, `harness.slt.redact`). `lockdown.slt` checks the
   DuckDB lockdown. The pending records of `pending.slt` stay Unsupported, and the pending check must fail when
@@ -197,7 +199,8 @@ pixi run diff-random --list --target-percent 100        # print generated querie
 ctest runs `diff.random` (label `diff`) with a fixed seed and 300 queries over the tables it names, and `diff.decimal`
 (over `decimals`) and `diff.star` (over the first eight tables of the star schema of the join tests, which it names,
 so the tables ADR 0037's PF1 added do not change its queries) with seeds of their own; `parallel.diff.star`
-runs the queries of `diff.star` on 4 threads in 97-row batches. `diff.tpch` and `diff.tpcds` run over the data derived
+runs the queries of `diff.star` on 4 threads in 97-row batches. `diff.dpccp.star` and `parallel.dpccp.diff.star`
+repeat those two runs with DPccp. `diff.tpch` and `diff.tpcds` run over the data derived
 from TPC-H and TPC-DS, redacted ([docs/testing.md](../../docs/testing.md)), and their parallel runs on 4 threads in
 1000-row batches. Every run prints how many of the declared refs a join can follow (`antb1-slt diff: N of the M
 declared refs can be joined`), since the generator drops a ref it cannot follow without an error: `diff.tpcds` requires

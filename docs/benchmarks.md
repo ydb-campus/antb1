@@ -271,8 +271,8 @@ antb1 bench --queries queries.sql --table hits=/data/hits_0.parquet --clickbench
   The JSON records it.
 - `--memory-limit SIZE` (default: 80% of physical memory) as for `antb1 query`; the JSON records it in bytes.
 - `--join-order cost|dpccp|dphyp|greedy` selects the same search as for `antb1 query`. The default `cost`
-  and explicit `dpccp` both use the binder's cost search. The opt-in `dphyp` starts with a greedy order
-  and searches eligible joins after unnesting. If a search hits a limit or cannot prove a safe order, the
+  and explicit `dphyp` search eligible joins after unnesting. Use `dpccp` to compare with the previous
+  binder search. If DPhyp hits a limit or cannot prove a safe order, the
   planner replans the whole statement once with `dpccp` ([ADR 0044](adr/0044-dphyp-join-order.md)).
 - `--plan-stats` adds [per-try planner and execution measurements](#comparing-join-orders) to the JSON.
 - `--join-search-details` requires `--plan-stats` and adds [join search decisions](#diagnosing-join-search)
@@ -396,7 +396,8 @@ of preparing a region can lower `search_ns` with identical `pairs`, `work` and
 `entries`, as in [J17](dphyp-comparison.md#j17-sharing-column-statistics).
 The execution retry is independent of the planning fallback. A retry that constructs a DPccp plan
 on demand after a memory failure includes its replanning time in `execute_ns`.
-The DPhyp counters are zero for the other modes. Collect operator rows with a separate
+Omitting `--join-order` records `cost`. Explicit `dphyp` records its own name with the same search
+and counters. The DPhyp counters are zero for `dpccp` and `greedy`. Collect operator rows with a separate
 `explain --analyze --format json` run so profiling overhead stays out of these measurements.
 Compare a join's `metrics.estimated_rows`, when available, with its `rows`. The estimate covers the
 entire join across all parts. Under `PartUnion`, use the per-part `HashJoin` with its accumulated rows.
@@ -417,7 +418,7 @@ antb1 bench --queries queries.sql --table a=a.parquet --table b=b.parquet \
 
 Each successful `antb1.plan_stats[q][t]` now contains a `join_search_details` object. A failed
 query still has `null` for every try. The object contains no SQL text, identifiers, literals or results.
-In `cost`, `dpccp` and `greedy` modes the arrays are empty, counts and times are zero and the
+In `dpccp` and `greedy` modes the arrays are empty, counts and times are zero and the
 fallback fields and `direct_reason` are `none`.
 
 | Field | Meaning |
@@ -430,7 +431,7 @@ fallback fields and `direct_reason` are `none`.
 | `regions` | Region decisions and a structural inventory of candidates the search did not visit |
 | `barriers` | Joins where the planner stopped descending and other operators where it stopped above at least one join |
 
-Check `direct_reason` first. The selected mode remains `dphyp` on a direct decision. The single DPccp
+Check `direct_reason` first. A direct decision preserves the selected mode (`cost` or `dphyp`). The single DPccp
 pass contributes to `bind_ns`. Both `legacy_fallback` and `unproved_order` are false, `search_ns`,
 `provisional_ns`, `replan_ns` and `trials` are zero and the arrays are empty.
 With [J16](dphyp-comparison.md#j16-binding-once-under-an-outer-limit),

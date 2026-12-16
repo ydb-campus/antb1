@@ -170,7 +170,7 @@ TEST(DirectedJoinSearchTest, SearchesAnUnnestedTwoKeyExistsThroughRepeatedAliase
   RowEstimates estimates;
   ASSERT_NE(FirstDependentJoin(bound->root), nullptr);
   EXPECT_FALSE(SearchDirectedJoins(bound->root, estimates).search);
-  const auto input = Optimized(*bound);
+  const auto input = Optimized(*bound, {.join_order = JoinOrderSearch::kDPccp});
   const auto result = SearchDirectedJoins(input.root, estimates);
   ASSERT_NE(result.root, input.root) << Explain(input);
   const LogicalPlan winner{.root = result.root, .output = input.output};
@@ -1083,7 +1083,7 @@ TEST(DirectedJoinSearchTest, SearchesScalarSubqueriesAfterUnnesting) {
             : "SELECT a.k, (SELECT count(*) FROM visits) FROM people a JOIN trips b ON a.k = b.k",
         catalog);
     ASSERT_TRUE(bound.ok()) << bound.status();
-    const auto input = Optimized(*bound);
+    const auto input = Optimized(*bound, {.join_order = JoinOrderSearch::kDPccp});
     ASSERT_EQ(Top(input.root).kind, kind) << Explain(input);
     RowEstimates estimates;
     const auto result = SearchDirectedJoins(input.root, estimates);

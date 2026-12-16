@@ -34,8 +34,8 @@ namespace antb1::plan {
 
 // plan::Optimize where the test expects it to succeed. It can fail since ADR 0023's unnesting pass,
 // which rejects a correlated subquery; a test that wants the failure calls Optimize itself.
-inline LogicalPlan Optimized(const LogicalPlan& plan) {
-  arrow::Result<LogicalPlan> out = Optimize(plan);
+inline LogicalPlan Optimized(const LogicalPlan& plan, const BindOptions& options = {}) {
+  arrow::Result<LogicalPlan> out = Optimize(plan, options);
   EXPECT_TRUE(out.ok()) << out.status().ToString();
   return out.ok() ? *std::move(out) : LogicalPlan{};
 }
@@ -214,12 +214,24 @@ inline Catalog MakeCatalog() {
   return catalog;
 }
 
-inline arrow::Result<LogicalPlan> BindSql(std::string_view sql, const Catalog& catalog) {
+inline arrow::Result<LogicalPlan> BindSql(std::string_view sql, const Catalog& catalog,
+                                          const BindOptions& options = {}) {
   auto stmt = sql::Parse(sql);
   if (!stmt) {
     return ToArrowStatus(stmt.error());
   }
-  return Bind(*stmt, catalog);
+  return Bind(*stmt, catalog, options);
+}
+
+// Keep the statement available for the planner's one DPccp rebind when a
+// provisional order cannot be proved safe.
+inline arrow::Result<LogicalPlan> PlanSql(std::string_view sql, const Catalog& catalog,
+                                          const BindOptions& options = {}) {
+  auto stmt = sql::Parse(sql);
+  if (!stmt) {
+    return ToArrowStatus(stmt.error());
+  }
+  return BindAndOptimize(*stmt, catalog, options);
 }
 
 // The query text an error's span points at ("" without a SqlErrorDetail).

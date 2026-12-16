@@ -1919,21 +1919,27 @@ TEST(Session, ErrorKindsAtTheBoundary) {
 // is worth the most on, every plan still printed the same, every answer was right, and 2,887 tests
 // passed. A query of three relations is the smallest shape that has a nested join at all.
 TEST(Session, ANestedJoinsBuildDropsWhatNothingReadsAboveIt) {
-  // Keep the build orientation this pruning regression exercises; default-ratio selection is
-  // covered separately by the planner, session and CLI tests.
-  auto session = engine::Session::Make({.build_side_ratio = 400}).ValueOrDie();
+  // Keep DPccp's order and build orientation for this pruning regression.
+  // DPhyp may put the nested join itself on the upper build side.
+  auto session =
+      engine::Session::Make({.build_side_ratio = 400, .join_order = plan::JoinOrderSearch::kDPccp})
+          .ValueOrDie();
+  auto current = engine::Session::Make({.build_side_ratio = 400}).ValueOrDie();
   // One fixture under three names: a self-join needs no second file and the shape is what matters.
   for (const std::string_view name : {"a", "b", "c"}) {
-    ASSERT_TRUE(session->RegisterParquet(std::string(name), {Fixture("hits_like.parquet")}).ok())
-        << name;
+    for (auto* engine : {session.get(), current.get()}) {
+      ASSERT_TRUE(engine->RegisterParquet(std::string(name), {Fixture("hits_like.parquet")}).ok())
+          << name;
+    }
   }
   // The lower join is a.WatchID = b.WatchID and the upper one joins c on a.UserID -- both keys are
   // all but unique in this fixture, so neither join multiplies its input. Only a.RegionID is read
   // above, so b.RegionID reaches a build through the Filter that needs it and dies there.
-  const auto profile = session->ExplainAnalyze(
+  const std::string sql =
       "SELECT a.RegionID, COUNT(*) FROM a, b, c "
       "WHERE a.WatchID = b.WatchID AND a.UserID = c.UserID AND b.RegionID > 100 "
-      "GROUP BY a.RegionID");
+      "GROUP BY a.RegionID";
+  const auto profile = session->ExplainAnalyze(sql);
   ASSERT_TRUE(profile.ok()) << profile.status().ToString();
   ASSERT_NE(profile->root, nullptr);
   // Every HashBuild of the run with its depth, so that the assertion names which one dropped: the
@@ -1961,6 +1967,11 @@ TEST(Session, ANestedJoinsBuildDropsWhatNothingReadsAboveIt) {
       << "the upper join's build: every column of c is a key or read";
   EXPECT_EQ(builds.back().second, 1)
       << "the nested join's build dropped nothing: the retain set did not survive the chain";
+  const auto expected = session->Execute(sql + " ORDER BY a.RegionID");
+  ASSERT_TRUE(expected.ok()) << expected.status();
+  const auto actual = current->Execute(sql + " ORDER BY a.RegionID");
+  ASSERT_TRUE(actual.ok()) << actual.status();
+  EXPECT_TRUE(actual->table->Equals(*expected->table));
 }
 
 #ifdef ANTB1_INTEGRATION_HAVE_DUCKDB

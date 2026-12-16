@@ -3206,8 +3206,7 @@ arrow::Result<LogicalPlan> OptimizeBoundPlan(const LogicalPlan& plan, const Bind
     // removes every provisional component. Save the original placement input
     // and read its argument ranges only if the slice lets this plan through.
     pending_placement = root;
-  } else if (options.join_order == JoinOrderSearch::kDPhyp &&
-             NeedsOriginalPlacement(root, join_estimates)) {
+  } else if (UsesDPhyp(options.join_order) && NeedsOriginalPlacement(root, join_estimates)) {
     // The early exchange can evaluate an argument on discarded rows (D25).
     // Preserve its actual cost decision, including a refusal to move it.
     // A UNION tag predicate may have removed the only provisional component.
@@ -3219,8 +3218,7 @@ arrow::Result<LogicalPlan> OptimizeBoundPlan(const LogicalPlan& plan, const Bind
   if (options.join_search_details != nullptr) {
     options.join_search_details->direct_reason = direct;
   }
-  const bool deferred =
-      options.join_order == JoinOrderSearch::kDPhyp && direct == JoinSearchReason::kNone;
+  const bool deferred = UsesDPhyp(options.join_order) && direct == JoinSearchReason::kNone;
   SharingEstimates estimates;
   ColumnId last_exchanged = MaxColumnId(*root);
   const auto exchange = [&](const LogicalNodePtr& input) {

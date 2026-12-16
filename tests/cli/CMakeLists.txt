@@ -203,9 +203,16 @@ antb1_add_cli_golden(
 # ---- join plans (ADR 0022): the shapes whose order and build sides the statistics decide ----
 # One --table per table, never a glob: the star files have different schemas (tests/slt/tables.txt),
 # so one glob table would be an I/O error. The plan reads footers only, so --threads 1 shows it all.
+# Retain the original DPccp shapes under their existing names. Also check the new default
+# without a flag on each statement where post-unnesting search changes the plan (ADR 0044).
+function(antb1_add_join_plans name)
+  antb1_add_cli_golden(${name} ${ARGN} --join-order dpccp)
+  antb1_add_cli_golden(${name}_default ${ARGN})
+endfunction()
+
 # A cycle of four tables: every edge of the relations already joined becomes a key, so the edge that
 # closes the cycle is a second key of its join.
-antb1_add_cli_golden(
+antb1_add_join_plans(
   explain_join_cycle
   ARGS
     explain
@@ -239,12 +246,12 @@ antb1_add_cli_golden(
     --table
     "drivers=${_f}/star/drivers.parquet"
 )
-# --build-side-ratio (ADR 0026): the same query, the same answer, a different build side. The
+# --build-side-ratio with DPccp (ADR 0026): the same query, the same answer, a different build side. The
 # equality on `a` leaves the relations joined so far estimated at far fewer rows than the relation
 # the last step adds, so building on the smaller side (ratio 1) builds on them instead, while a
 # ratio that trusts the estimates only beyond a 400-fold difference keeps the relation it adds.
 # Two cases, because one would still pass if the flag were unwired and the default happened to match.
-antb1_add_cli_golden(
+antb1_add_join_plans(
   explain_build_side_ratio_prefers_the_smaller_side
   ARGS
     explain
@@ -257,7 +264,7 @@ antb1_add_cli_golden(
     --table
     "trips=${_f}/star/trips.parquet"
 )
-antb1_add_cli_golden(
+antb1_add_join_plans(
   explain_build_side_ratio_keeps_the_added_relation
   ARGS
     explain
@@ -292,10 +299,10 @@ antb1_add_cli_golden(
     --table
     "riders=${_f}/star/riders.parquet"
 )
-# A LEFT JOIN unit that is one relation of an inner join (ADR 0022's join-order rule 3): estimated
+# DPccp treats a LEFT JOIN unit as one relation of an inner join (ADR 0022's rule 3), estimated
 # like an inner join of its inputs, never below its left input, so the 240-row unit riders LEFT JOIN
 # promos is built and the 3000 trips probe it.
-antb1_add_cli_golden(
+antb1_add_join_plans(
   explain_join_left_unit_built
   ARGS
     explain
@@ -328,12 +335,12 @@ antb1_add_cli_golden(
     "promos=${_f}/star/promos.parquet"
 )
 # A pair of facts joined many-to-many on a model, closed by a cycle through two roles of the calendar (ADR 0037's
-# PF1): the search first reduces bookings through riders and the year of the booking's day, joins the days of that
+# PF1): DPccp first reduces bookings through riders and the year of the booking's day, joins the days of that
 # week (the week equality, the only key of its join), and builds that side, so that the snapshot fleet streams as the
 # probe of the join of the two facts, on two keys: the model, and fleet's day against those days. Joining the facts on
 # the model alone would multiply every booking by the model's 312 snapshot rows. The greedy rule, the control, probes
 # from fleet and builds the whole of bookings.
-antb1_add_cli_golden(
+antb1_add_join_plans(
   explain_join_fact_pair
   ARGS
     explain
@@ -383,7 +390,7 @@ antb1_add_cli_golden(
 )
 # A FROM list that starts with two tables sharing no predicate: no cross product, since the chain
 # connects them through the third.
-antb1_add_cli_golden(
+antb1_add_join_plans(
   explain_join_unconnected_first
   ARGS
     explain
@@ -435,9 +442,9 @@ antb1_add_cli_golden(
     "zones=${_f}/star/zones.parquet"
 )
 # Two joins in one part pipeline. The planner prepares both HashBuilds on the aggregate, outermost
-# first, and the text claims each one onto its HashJoin. zones and riders are the left inputs, so
-# each HashBuild is printed before the trips probe.
-antb1_add_cli_golden(
+# first, and the text claims each one onto its HashJoin. DPccp puts zones and riders on the
+# left, so both builds print before the trips probe. DPhyp puts them on the right, after it.
+antb1_add_join_plans(
   explain_physical_stacked
   ARGS
     explain

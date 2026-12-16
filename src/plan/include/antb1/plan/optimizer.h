@@ -53,7 +53,8 @@ bool HasDeferredOrder(const LogicalNodePtr& node);
 //  4. Limit below Project and Compute, so that it sits right above a Sort (top-N).
 //  5. Aggregate placement (docs/adr/0032-aggregate-placement.md's G2b): a grouped aggregate is
 //     computed on one input of the join it reads, as partials, where the gate admits it.
-//     DPhyp defers this rule until after join search in step 8.
+//     DPhyp defers this rule until after step 8 unless a slice or a possible
+//     evaluation error requires the original DPccp phases.
 //  6. Integer arithmetic as DuckDB computes it: every expression a Compute or a join's residual
 //     computes goes through the three rules of DuckDB's expression rewriter that decide which
 //     integer additions and multiplications run (arithmetic_rewrite.h): the constants of a + or *
@@ -70,8 +71,9 @@ bool HasDeferredOrder(const LogicalNodePtr& node);
 //     use rule 1. A conjunction of bound comparisons on completed aggregate results can move
 //     from a residual-free INNER join to its grouped probe, above the aggregation. Rule 7 then
 //     refreshes the changed join's and filters' column demand.
-//     In the opt-in DPhyp mode, search maximal safe regions here, keeping the incoming order
-//     for ties. BindAndOptimize handles budget stops and unproved orders with one DPccp replan.
+//     With cost (the default) or explicit DPhyp, search maximal safe regions here. Keep the
+//     incoming order for ties. BindAndOptimize replans once with DPccp on a budget stop or
+//     an unproved order.
 //     Recheck rule 5 on normalized expressions and refresh demand before UNION placement.
 //     The unchanged pre-search plan is available for one execution retry (ADR 0044).
 //  9. An inner join from grouped detail to its own one-key average can compute that average in a

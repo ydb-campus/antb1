@@ -105,7 +105,7 @@ auto RunStatement(const plan::LogicalPlan& logical, const plan::LogicalPlan& fal
                   std::string_view sql, const plan::Catalog& catalog, plan::BindOptions options,
                   Run run) {
   return RunWithMemoryFallback(logical, fallback, run, [&] -> arrow::Result<plan::LogicalPlan> {
-    if (!options.memory_limit || options.join_order != plan::JoinOrderSearch::kDPhyp ||
+    if (!options.memory_limit || !plan::UsesDPhyp(options.join_order) ||
         !plan::HasDeferredOrder(fallback.root ? fallback.root : logical.root)) {
       return plan::LogicalPlan{};
     }

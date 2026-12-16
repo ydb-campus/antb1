@@ -93,7 +93,7 @@ Catalog GateCatalog() {
 // for the reason Verdicts gives.
 std::vector<std::string> GatePlacements(std::string_view sql) {
   static const Catalog catalog = GateCatalog();
-  auto plan = BindSql(sql, catalog);
+  auto plan = BindSql(sql, catalog, {.join_order = JoinOrderSearch::kDPccp});
   EXPECT_TRUE(plan.ok()) << sql << ": " << plan.status().ToString();
   std::vector<std::string> out;
   if (!plan.ok()) {
@@ -111,14 +111,15 @@ std::vector<std::string> GatePlacements(std::string_view sql) {
 // The optimized plan of a gate-catalog query, to read the shape the exchange built.
 std::string GatePlan(std::string_view sql) {
   static const Catalog catalog = GateCatalog();
-  auto plan = BindSql(sql, catalog);
+  auto plan = BindSql(sql, catalog, {.join_order = JoinOrderSearch::kDPccp});
   EXPECT_TRUE(plan.ok()) << sql << ": " << plan.status().ToString();
-  return plan.ok() ? Explain(Optimized(*plan)) : std::string();
+  return plan.ok() ? Explain(Optimized(*plan, {.join_order = JoinOrderSearch::kDPccp}))
+                   : std::string();
 }
 
 std::vector<std::string> Verdicts(std::string_view sql) {
   static const Catalog catalog = GateCatalog();
-  auto plan = BindSql(sql, catalog);
+  auto plan = BindSql(sql, catalog, {.join_order = JoinOrderSearch::kDPccp});
   EXPECT_TRUE(plan.ok()) << sql << ": " << plan.status().ToString();
   std::vector<std::string> out;
   if (!plan.ok()) {
@@ -324,7 +325,7 @@ TEST(AggregatePlacementTest, PricesPartialGroupingAfterAFilteredLookup) {
                             "JOIN calendar c ON e.slot = c.slot JOIN actors a ON e.actor = a.actor "
                             "WHERE {} GROUP BY a.name, c.bucket",
                             c.amount, c.select),
-                catalog);
+                catalog, {.join_order = JoinOrderSearch::kDPccp});
     ASSERT_TRUE(plan.ok()) << plan.status();
     const auto placements = AggregatePlacements(*plan);
     ASSERT_EQ(placements.size(), 1U);
@@ -340,7 +341,7 @@ TEST(AggregatePlacementTest, PricesPartialGroupingAfterAFilteredLookup) {
       EXPECT_NE(placement.verdict, AggregatePlacement::Verdict::kWorth);
     }
     const auto check_partial = [&](const LogicalPlan& bound) {
-      const auto optimized = Optimized(bound);
+      const auto optimized = Optimized(bound, {.join_order = JoinOrderSearch::kDPccp});
       EXPECT_EQ(PositionMismatch(optimized), std::nullopt);
       const std::string text = Explain(optimized);
       const std::size_t group = text.find("GroupAggregate");
@@ -348,7 +349,7 @@ TEST(AggregatePlacementTest, PricesPartialGroupingAfterAFilteredLookup) {
       EXPECT_EQ(text.find("GroupAggregate", group + 1) != std::string::npos,
                 c.expect_partial || c.expect_ordinary)
           << text;
-      EXPECT_EQ(Explain(Optimized(optimized)), text);
+      EXPECT_EQ(Explain(Optimized(optimized, {.join_order = JoinOrderSearch::kDPccp})), text);
     };
     check_partial(*plan);
     if (c.expect_partial && !c.date_slots && c.select == "c.bucket = 10" && c.amount == "e.score") {
@@ -453,7 +454,7 @@ TEST(AggregatePlacementTest, PricesPartialGroupingAfterAFilteredLookup) {
         "SELECT a.name, c.bucket, SUM(e.score) AS total FROM events e "
         "JOIN calendar c ON e.slot = c.slot JOIN actors a ON e.actor = a.actor "
         "WHERE c.bucket IN (10, 11) GROUP BY a.name, c.bucket) g WHERE bucket = 10",
-        catalog);
+        catalog, {.join_order = JoinOrderSearch::kDPccp});
     ASSERT_TRUE(late.ok()) << late.status();
     check_partial(*late);
   }
@@ -502,13 +503,13 @@ TEST(AggregatePlacementTest, SharesExactPartialsBelowTheFinalDecimalRollup) {
           "WHERE c.bucket={} GROUP BY a.name,c.bucket",
           bucket);
     };
-    const auto bound =
-        BindSql(std::format("SELECT x.name, x.total AS a, y.total AS b "
-                            "FROM ({}) x JOIN ({}) y ON x.name=y.name ORDER BY x.name LIMIT 2",
-                            branch(10), branch(11)),
-                catalog);
-    ASSERT_TRUE(bound.ok()) << bound.status();
-    const auto optimized = Optimized(*bound);
+    const auto plan = testing::PlanSql(
+        std::format("SELECT x.name, x.total AS a, y.total AS b "
+                    "FROM ({}) x JOIN ({}) y ON x.name=y.name ORDER BY x.name LIMIT 2",
+                    branch(10), branch(11)),
+        catalog);
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    const auto& optimized = *plan;
     const auto groups = MaterializableSubPlans(optimized);
     const auto shared = std::ranges::find_if(
         groups, [](const auto& group) { return group.combined_producer != nullptr; });
@@ -965,7 +966,7 @@ TEST(AggregatePlacementTest, AFilteredLeftJoinBuildCanBePreAggregated) {
   EXPECT_EQ(PositionMismatch(*deferred), std::nullopt);
 }
 
-TEST(AggregatePlacementTest, LegacyPruningKeepsTheOriginalPlacementNote) {
+TEST(AggregatePlacementTest, PlacementNoteUsesTheSelectedPruningPhase) {
   // AVG is costed but not exchanged. The filtered estimate is needed only
   // before the deferred pass. Legacy EXPLAIN keeps its original verdict.
   const auto plan = BindSql(
@@ -973,13 +974,15 @@ TEST(AggregatePlacementTest, LegacyPruningKeepsTheOriginalPlacementNote) {
       "ON wide.dk = facts.few AND facts.v = 42 GROUP BY wide.dk",
       GateCatalog());
   ASSERT_TRUE(plan.ok()) << plan.status();
-  for (const auto mode :
-       {JoinOrderSearch::kCost, JoinOrderSearch::kDPccp, JoinOrderSearch::kGreedy}) {
+  for (const auto mode : {JoinOrderSearch::kCost, JoinOrderSearch::kDPhyp, JoinOrderSearch::kDPccp,
+                          JoinOrderSearch::kGreedy}) {
     const auto optimized = Optimize(*plan, {.join_order = mode});
     ASSERT_TRUE(optimized.ok()) << optimized.status();
     const auto notes = AggregatePlacements(*optimized);
     ASSERT_EQ(notes.size(), 1U);
-    EXPECT_EQ(notes.front().verdict, AggregatePlacement::Verdict::kBelowAFilter);
+    const bool deferred = mode == JoinOrderSearch::kCost || mode == JoinOrderSearch::kDPhyp;
+    EXPECT_EQ(notes.front().verdict, deferred ? AggregatePlacement::Verdict::kWorth
+                                              : AggregatePlacement::Verdict::kBelowAFilter);
   }
 }
 

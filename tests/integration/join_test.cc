@@ -36,11 +36,13 @@
 #include "antb1/exec/physical_planner.h"
 #include "antb1/exec/profile.h"
 #include "antb1/io/parquet_table.h"
+#include "antb1/plan/binder.h"
 #include "antb1/plan/catalog.h"
 #include "antb1/plan/join_kind.h"
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/sql_status.h"
 #include "antb1/plan/types.h"
+#include "antb1/sql/parser.h"
 
 // Exercise the planner's private search and in-memory table fixture through
 // the public executor API before the search is available through SQL.
@@ -904,13 +906,15 @@ TEST_F(JoinTest, MarkJoinPreservesDownstreamOrAfterUnnesting) {
   ASSERT_TRUE(catalog.Register("a", KeyTable({1, 2, 3, 4, 5})).ok());
   ASSERT_TRUE(catalog.Register("b", KeyTable({1, 1, 2, 3})).ok());
   ASSERT_TRUE(catalog.Register("c", KeyTable({1})).ok());
-  const auto bound = plan::testing::BindSql(
+  const auto stmt = sql::Parse(
       "SELECT a.k FROM a JOIN b ON a.k = b.k "
-      "WHERE b.k = 2 OR EXISTS (SELECT 1 FROM c WHERE c.k = a.k)",
-      catalog);
-  ASSERT_TRUE(bound.ok()) << bound.status();
-  const auto input = plan::Optimized(*bound);
-  const auto* project = std::get_if<plan::ProjectNode>(input.root.get());
+      "WHERE b.k = 2 OR EXISTS (SELECT 1 FROM c WHERE c.k = a.k)");
+  ASSERT_TRUE(stmt.has_value());
+  // Start the standalone search from the original unnested MARK.
+  const auto input =
+      plan::BindAndOptimize(*stmt, catalog, {.join_order = plan::JoinOrderSearch::kDPccp});
+  ASSERT_TRUE(input.ok()) << input.status();
+  const auto* project = std::get_if<plan::ProjectNode>(input->root.get());
   ASSERT_NE(project, nullptr);
   const auto* filter = std::get_if<plan::FilterNode>(project->input.get());
   ASSERT_NE(filter, nullptr);
@@ -927,11 +931,14 @@ TEST_F(JoinTest, MarkJoinPreservesDownstreamOrAfterUnnesting) {
   ASSERT_LT(result.best_cost, result.input_cost);
   const auto computed = plan::WithInputs(*filter->input, {result.root});
   const auto filtered = plan::WithInputs(*project->input, {computed});
-  const auto winner = plan::WithInputs(*input.root, {filtered});
+  const auto winner = plan::WithInputs(*input->root, {filtered});
   // Both 2 and 3 have a false mark. The other disjunct keeps only 2.
   const Rows expected{{"1"}, {"1"}, {"2"}};
-  ExpectBag(input.root, expected);
+  ExpectBag(input->root, expected);
   ExpectBag(winner, expected);
+  const auto actual = plan::BindAndOptimize(*stmt, catalog);
+  ASSERT_TRUE(actual.ok()) << actual.status();
+  ExpectBag(actual->root, expected);
 }
 
 TEST_F(JoinTest, NullAwareMarkJoinKeepsAllThreeTruthValuesAcrossFanout) {
@@ -964,16 +971,21 @@ TEST_F(JoinTest, ScalarSinglePreservesCopiedCountAndPaddingAfterUnnesting) {
   ASSERT_TRUE(catalog.Register("a", KeyTable({1, 2})).ok());
   ASSERT_TRUE(catalog.Register("b", KeyTable({1, 1, 2})).ok());
   ASSERT_TRUE(catalog.Register("c", KeyTable({1, 1, 3})).ok());
-  const auto bound = plan::testing::BindSql(
+  const auto stmt = sql::Parse(
       "SELECT a.k, (SELECT d.n FROM (SELECT k, count(*) AS n FROM c GROUP BY k) d "
-      "WHERE d.k = a.k) FROM a JOIN b ON a.k = b.k",
-      catalog);
-  ASSERT_TRUE(bound.ok()) << bound.status();
-  const auto input = plan::Optimized(*bound);
-  const auto& project = std::get<plan::ProjectNode>(*input.root);
+      "WHERE d.k = a.k) FROM a JOIN b ON a.k = b.k");
+  ASSERT_TRUE(stmt.has_value());
+  const auto input =
+      plan::BindAndOptimize(*stmt, catalog, {.join_order = plan::JoinOrderSearch::kDPccp});
+  ASSERT_TRUE(input.ok()) << input.status();
+  const auto& project = std::get<plan::ProjectNode>(*input->root);
   ASSERT_EQ(std::get<plan::JoinNode>(*project.input).kind, plan::JoinKind::kSingle);
   // Probe 1 needs the copied count of 2. A missing group yields NULL.
-  ExpectLookupPlacement(input.root, {{"1", "2"}, {"1", "2"}, {"2", "null"}});
+  const Rows expected{{"1", "2"}, {"1", "2"}, {"2", "null"}};
+  ExpectLookupPlacement(input->root, expected);
+  const auto actual = plan::BindAndOptimize(*stmt, catalog);
+  ASSERT_TRUE(actual.ok()) << actual.status();
+  ExpectBag(actual->root, expected);
 }
 
 TEST_F(JoinTest, ScalarOneRowRepeatsCountOfEmptyInputAcrossFanout) {

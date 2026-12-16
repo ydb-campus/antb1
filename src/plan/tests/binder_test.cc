@@ -4370,7 +4370,7 @@ TEST(BinderTest, RefinesCloseBuildSideFromSelectedKeyOverlap) {
                     "ON {} {} regions.id JOIN {} AS lookup "
                     "ON sales.product_key = lookup.id WHERE {}",
                     probe_key, null_equal ? "IS NOT DISTINCT FROM" : "=", lookup, predicate),
-        catalog);
+        catalog, {.join_order = JoinOrderSearch::kDPccp});
     ASSERT_TRUE(plan.ok()) << plan.status();
     const auto* join = testing::FirstJoin(*plan);
     ASSERT_NE(join, nullptr);
@@ -4409,7 +4409,7 @@ TEST(BinderTest, RefinesCloseBuildSideFromSelectedKeyOverlap) {
     union_sql += kBranch;
   }
   const int initial_reads = regions->reads();
-  const auto union_plan = BindSql(union_sql, catalog);
+  const auto union_plan = BindSql(union_sql, catalog, {.join_order = JoinOrderSearch::kDPccp});
   ASSERT_TRUE(union_plan.ok()) << union_plan.status();
   const auto* union_node = std::get_if<UnionAllNode>(union_plan->root.get());
   ASSERT_NE(union_node, nullptr);
@@ -4426,7 +4426,7 @@ TEST(BinderTest, RefinesCloseBuildSideFromSelectedKeyOverlap) {
   // the final order without the four measured build choices.
   const auto branches = sql::Parse(union_sql);
   ASSERT_TRUE(branches.has_value());
-  const auto control = BindAndOptimize(*branches, catalog);
+  const auto control = BindAndOptimize(*branches, catalog, {.join_order = JoinOrderSearch::kDPccp});
   ASSERT_TRUE(control.ok()) << control.status();
   const int before_deferred = regions->reads();
   JoinSearchStats stats;
@@ -4526,7 +4526,7 @@ TEST(BinderTest, RefinesCloseBuildSideFromSelectedKeyOverlap) {
                             "SELECT f.product_key FROM {} f JOIN {} r ON f.region_key = r.id "
                             "JOIN {} p ON f.product_key = p.id WHERE r.zone = 2",
                             c.table, c.sales, c.regions, c.products),
-                catalog);
+                catalog, {.join_order = JoinOrderSearch::kDPccp});
     ASSERT_TRUE(plan.ok()) << plan.status();
     const auto* join = testing::FirstJoin(*plan);
     ASSERT_NE(join, nullptr);
@@ -4653,7 +4653,7 @@ TEST(BinderTest, OverlapRefinementSkipsUnsupportedFiltersAndKeys) {
                                             "ON sales.region_key = regions.id JOIN products "
                                             "ON sales.product_key = products.id WHERE {}",
                                             test.predicate),
-                                catalog);
+                                catalog, {.join_order = JoinOrderSearch::kDPccp});
     ASSERT_TRUE(result.ok()) << result.status();
     const auto* join = testing::FirstJoin(*result);
     ASSERT_NE(join, nullptr);
@@ -4900,14 +4900,15 @@ TEST(BinderTest, JoinCostAppliesAComparisonBeforeFetchingWideOutput) {
   const std::string sql =
       "SELECT labels.label FROM fact JOIN labels ON fact.item = labels.id "
       "JOIN bounds ON fact.bucket = bounds.id";
-  const auto baseline = BindSql(sql + " ORDER BY labels.detail", catalog);
+  const BindOptions mode{.join_order = JoinOrderSearch::kDPccp};
+  const auto baseline = BindSql(sql + " ORDER BY labels.detail", catalog, mode);
   ASSERT_TRUE(baseline.ok()) << baseline.status();
   const auto* earlier = JoinBetween(*baseline->root, "fact", "labels");
   ASSERT_NE(earlier, nullptr);
   EXPECT_FALSE(ScannedTables(LogicalNode(*earlier)).contains("bounds"));
 
   const auto changed =
-      BindSql(sql + " WHERE fact.value < bounds.maximum ORDER BY labels.detail", catalog);
+      BindSql(sql + " WHERE fact.value < bounds.maximum ORDER BY labels.detail", catalog, mode);
   ASSERT_TRUE(changed.ok()) << changed.status();
   const auto* comparison = JoinBetween(*changed->root, "fact", "bounds");
   ASSERT_NE(comparison, nullptr);
@@ -5121,7 +5122,7 @@ TEST(BinderTest, JoinsTheSmallEndpointsThroughAnImpliedKey) {
                                "bridge.k AND bridge.k {} omega.k",
                                first, second));
     ASSERT_TRUE(stmt.has_value());
-    auto plan = Bind(*stmt, catalog);
+    auto plan = Bind(*stmt, catalog, {.join_order = JoinOrderSearch::kDPccp});
     ASSERT_TRUE(plan.ok()) << plan.status().ToString();
     const JoinNode* endpoints = JoinBetween(*plan->root, "alpha", "omega");
     ASSERT_NE(endpoints, nullptr);
@@ -5169,7 +5170,7 @@ const LogicalNode& ProbeOf(const JoinNode& join) {
 // on the product alone would be 1M x 800 rows.
 TEST(BinderTest, AFactPairClosedByACycleMeetsOnTwoKeysAfterTheSalesSideShrinks) {
   const Catalog catalog = FactPairCatalog();
-  auto plan = BindSql(kFactPair, catalog);
+  auto plan = BindSql(kFactPair, catalog, {.join_order = JoinOrderSearch::kDPccp});
   ASSERT_TRUE(plan.ok()) << plan.status().ToString();
   const JoinNode* meet = JoinBetween(*plan->root, "sales", "stock");
   ASSERT_NE(meet, nullptr) << Explain(*plan);
@@ -9132,9 +9133,7 @@ TEST(BinderTest, ACorrelatedSumOfAnAdditionIsNotRewritten) {
         "u.i32 = dec.i)",
         "SELECT p FROM dec WHERE b < (SELECT SUM(u.i32 + 1) FROM u JOIN ok ON ok.i16 = u.i16 AND "
         "u.i32 = i JOIN dec AS d2 ON d2.s16 = u.i16)"}) {
-    auto on = BindSql(sql, catalog);
-    ASSERT_TRUE(on.ok()) << sql << ": " << on.status().ToString();
-    const auto unnested = Optimize(*on);
+    const auto unnested = testing::PlanSql(sql, catalog);
     ASSERT_TRUE(unnested.ok()) << sql << ": " << unnested.status().ToString();
     EXPECT_FALSE(Explain(*unnested).contains("COUNT(")) << Explain(*unnested);
   }
@@ -9156,23 +9155,19 @@ TEST(BinderTest, ASubqueryInAnOnSeesTheItemsTheOnSees) {
   EXPECT_EQ(error_of("SELECT t.i16 FROM t JOIN ok ON t.i16 = ok.i16 AND EXISTS (SELECT * FROM dec "
                      "WHERE dec.i = x.i32) JOIN u AS x ON x.i16 = t.i16"),
             SqlErrorDetail::Kind::kBind);
-  const auto distant = BindSql(
+  const auto distant_plan = testing::PlanSql(
       "SELECT x.i16 FROM u AS x WHERE EXISTS (SELECT * FROM t JOIN ok ON t.i16 = "
       "ok.i16 AND EXISTS (SELECT * FROM dec WHERE dec.i = x.i32) JOIN u AS x ON "
       "x.i16 = t.i16)",
       catalog);
-  ASSERT_TRUE(distant.ok()) << distant.status();
-  const auto distant_plan = Optimize(*distant);
   ASSERT_TRUE(distant_plan.ok()) << distant_plan.status();
   EXPECT_EQ(PositionMismatch(*distant_plan), std::nullopt);
 
   // i32 is t's and u's; the ON of t JOIN ok sees only t's.
-  auto plan = BindSql(
+  const auto optimized = testing::PlanSql(
       "SELECT t.i16 FROM t JOIN ok ON t.i16 = ok.i16 AND EXISTS (SELECT * FROM dec WHERE dec.i = "
       "i32) JOIN u ON u.i16 = t.i16",
       catalog);
-  ASSERT_TRUE(plan.ok()) << plan.status().ToString();
-  const auto optimized = Optimize(*plan);
   ASSERT_TRUE(optimized.ok()) << optimized.status().ToString();
   // The semi join's key reads t's i32: t's scan reads it, u's does not.
   const std::string text = Explain(*optimized);
@@ -9189,9 +9184,10 @@ TEST(BinderTest, ASubqueryInAnOnSeesTheItemsTheOnSees) {
 TEST(BinderTest, ASemiJoinOverOneRelationRunsOnItsBranch) {
   const Catalog catalog = MakeCatalog();
   const auto plan_of = [&catalog](std::string_view sql) {
-    auto plan = BindSql(sql, catalog);
+    // Isolate D0's placement before DPhyp can move the semi join again.
+    auto plan = testing::PlanSql(sql, catalog, {.join_order = JoinOrderSearch::kDPccp});
     EXPECT_TRUE(plan.ok()) << sql << ": " << plan.status().ToString();
-    return plan.ok() ? Explain(Optimized(*plan)) : std::string();
+    return plan.ok() ? Explain(*plan) : std::string();
   };
   // `ok` holds 7 rows, fewer than the join above it is estimated to output, so the semi join moves
   // onto its scan and the INNER join probes what the semi join kept.

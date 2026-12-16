@@ -129,7 +129,8 @@ void CheckAgainstExhaustiveSearch(const Graph& graph) {
     ASSERT_EQ(result.memo[set].cost, best[set]) << "subset " << set;
   }
   if (graph.edges.size() == graph.keys.size()) {
-    const auto steps = OrderJoins(graph.relations, graph.keys);
+    const auto steps =
+        OrderJoins(graph.relations, graph.keys, kBuildSideRatio, JoinOrderSearch::kDPccp);
     EXPECT_EQ(OrderCost(graph.relations, graph.keys, steps), best.back());
   }
 }

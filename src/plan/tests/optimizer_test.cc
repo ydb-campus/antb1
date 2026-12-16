@@ -37,11 +37,15 @@ using testing::Nth;
 LogicalNodePtr Node(LogicalNode node);
 LogicalPlan PlanOver(LogicalNodePtr root);
 
-LogicalPlan Optimized(std::string_view sql) {
+// Isolate a rewrite whose exact input or output tree the subsequent DPhyp
+// search can change. Keep the same mode when checking a second optimization.
+BindOptions DPccp() { return {.join_order = JoinOrderSearch::kDPccp}; }
+
+LogicalPlan Optimized(std::string_view sql, const BindOptions& options = {}) {
   static const Catalog catalog = MakeCatalog();
-  auto plan = BindSql(sql, catalog);
+  auto plan = BindSql(sql, catalog, options);
   EXPECT_TRUE(plan.ok()) << sql << ": " << plan.status().ToString();
-  return plan.ok() ? Optimized(*plan) : LogicalPlan{};
+  return plan.ok() ? Optimized(*plan, options) : LogicalPlan{};
 }
 
 TEST(OptimizerTest, RemovesRepeatedSelfJoinFromAnExistingMembershipTest) {
@@ -237,7 +241,8 @@ TEST(OptimizerTest, UnknownScalarFunctionPreventsMovingItsWholeExpression) {
 TEST(OptimizerTest, ReplacesLeftJoinNullKeyFilterWithAntiJoin) {
   const auto plan = Optimized(
       "SELECT a.i32 FROM t a LEFT JOIN t b ON a.i16 = b.i16, ok d "
-      "WHERE b.i16 IS NULL AND a.i16 = d.i16");
+      "WHERE b.i16 IS NULL AND a.i16 = d.i16",
+      DPccp());
   const auto* inner = testing::FirstJoin(plan);
   ASSERT_NE(inner, nullptr) << Explain(plan);
   ASSERT_EQ(inner->kind, JoinKind::kInner);
@@ -249,7 +254,7 @@ TEST(OptimizerTest, ReplacesLeftJoinNullKeyFilterWithAntiJoin) {
   EXPECT_EQ(anti->kind, JoinKind::kAnti);
   EXPECT_EQ(OutputIds(LogicalNode(*anti)), OutputIds(*anti->left));
   EXPECT_EQ(PositionMismatch(plan), std::nullopt);
-  EXPECT_EQ(Explain(Optimized(plan)), Explain(plan));
+  EXPECT_EQ(Explain(Optimized(plan, DPccp())), Explain(plan));
 }
 
 TEST(OptimizerTest, KeepsLeftJoinWhenNullTestDoesNotProveAnUnusedUnmatchedRow) {
@@ -369,12 +374,12 @@ TEST(OptimizerTest, ASelectiveWhereDoesNotMakeAnUnrestrictedDimensionJoinSelecti
   const auto bound = BindSql(
       "SELECT a.i32, b.i32, d.i16 FROM t a LEFT JOIN t b ON a.i16 = b.i16 "
       "JOIN t d ON a.i16 = d.i16 WHERE b.i32 = 2",
-      MakeCatalog());
+      MakeCatalog(), DPccp());
   ASSERT_TRUE(bound.ok()) << bound.status();
   const auto* before = testing::FirstJoin(*bound);
   ASSERT_NE(before, nullptr);
   EXPECT_EQ(before->estimate, 100);
-  const auto plan = Optimized(*bound);
+  const auto plan = Optimized(*bound, DPccp());
   const auto* join = testing::FirstJoin(plan);
   ASSERT_NE(join, nullptr);
   ASSERT_EQ(join->kind, JoinKind::kInner);
@@ -422,7 +427,7 @@ TEST(OptimizerTest, PushesDateSideFilterPastInnerJoinWithSafeAntiProbe) {
         "WHERE b.i16 IS NULL AND a.i16 = d.i16{} GROUP BY d.i32) g WHERE k = 4",
         on, where);
     SCOPED_TRACE(sql);
-    const auto plan = Optimized(sql);
+    const auto plan = Optimized(sql, DPccp());
     const auto* inner = testing::FirstJoin(plan);
     ASSERT_NE(inner, nullptr);
     ASSERT_EQ(inner->kind, JoinKind::kInner);
@@ -498,10 +503,12 @@ TEST(OptimizerTest, MovesSelectiveInnerJoinBelowAntiAfterFilterPushdown) {
         "WHERE b.i16 IS NULL AND a.i16 = d.i16{} GROUP BY d.i32) g{}",
         from, extra, filter);
     SCOPED_TRACE(sql);
-    const auto bound = BindSql(sql, catalog);
+    auto options = DPccp();
+    options.memory_limit = 1'000'000;
+    const auto bound = BindSql(sql, catalog, options);
     ASSERT_TRUE(bound.ok()) << bound.status();
     LogicalPlan fallback;
-    const auto plan = Optimize(*bound, {.memory_limit = 1'000'000}, &fallback);
+    const auto plan = Optimize(*bound, options, &fallback);
     ASSERT_TRUE(plan.ok()) << plan.status();
     const auto* top = testing::FirstJoin(*plan);
     ASSERT_NE(top, nullptr);
@@ -517,7 +524,7 @@ TEST(OptimizerTest, MovesSelectiveInnerJoinBelowAntiAfterFilterPushdown) {
       EXPECT_TRUE(top->prepare_probe_build_first);
       ASSERT_NE(testing::FirstJoin(fallback), nullptr);
       EXPECT_EQ(testing::FirstJoin(fallback)->kind, JoinKind::kInner);
-      EXPECT_EQ(Explain(Optimized(*plan)), Explain(*plan));
+      EXPECT_EQ(Explain(Optimized(*plan, options)), Explain(*plan));
     }
   }
 }
@@ -527,7 +534,7 @@ TEST(OptimizerTest, MovesSelectiveInnerJoinToPreservedInput) {
   const auto bound = BindSql(
       "SELECT a.i32, b.i32, d.i16 FROM t AS a LEFT JOIN t AS b ON a.i16 = b.i16, ok AS d "
       "WHERE a.i16 = d.i16",
-      catalog);
+      catalog, DPccp());
   ASSERT_TRUE(bound.ok()) << bound.status().ToString();
   const auto* before = testing::FirstJoin(*bound);
   ASSERT_NE(before, nullptr);
@@ -539,7 +546,7 @@ TEST(OptimizerTest, MovesSelectiveInnerJoinToPreservedInput) {
   ASSERT_NE(before_outer, nullptr);
   ASSERT_EQ(before_outer->kind, JoinKind::kLeft);
 
-  const auto plan = Optimized(*bound);
+  const auto plan = Optimized(*bound, DPccp());
   const auto* outer = testing::FirstJoin(plan);
   ASSERT_NE(outer, nullptr);
   ASSERT_EQ(outer->kind, JoinKind::kLeft) << Explain(plan);
@@ -565,7 +572,7 @@ TEST(OptimizerTest, MovesSelectiveInnerJoinToPreservedInput) {
   EXPECT_EQ(outer->keys.front().right.id, before_outer->keys.front().right.id);
   EXPECT_EQ(OutputIds(*plan.root), OutputIds(*bound->root));
   EXPECT_EQ(PositionMismatch(plan), std::nullopt);
-  EXPECT_EQ(Explain(Optimized(plan)), Explain(plan));
+  EXPECT_EQ(Explain(Optimized(plan, DPccp())), Explain(plan));
 }
 
 TEST(OptimizerTest, ReassociationKeepsRootOutputOrder) {
@@ -620,7 +627,7 @@ TEST(OptimizerTest, LeavesIneligibleInnerJoinsAboveLeftJoin) {
        }) {
     SCOPED_TRACE(sql);
     static const Catalog catalog = MakeCatalog();
-    const auto bound = BindSql(sql, catalog);
+    const auto bound = BindSql(sql, catalog, DPccp());
     ASSERT_TRUE(bound.ok()) << bound.status();
     const auto* before = testing::FirstJoin(*bound);
     ASSERT_NE(before, nullptr);
@@ -632,7 +639,7 @@ TEST(OptimizerTest, LeavesIneligibleInnerJoinsAboveLeftJoin) {
     }
     ASSERT_NE(original_left_join, nullptr);
     ASSERT_EQ(original_left_join->kind, JoinKind::kLeft);
-    const auto plan = Optimized(*bound);
+    const auto plan = Optimized(*bound, DPccp());
     const auto* join = testing::FirstJoin(plan);
     ASSERT_NE(join, nullptr);
     EXPECT_EQ(join->kind, JoinKind::kInner) << Explain(plan);
@@ -648,7 +655,7 @@ TEST(OptimizerTest, ReassociationRequiresOrdinaryKeysAndKnownProbeReduction) {
   const auto bound = BindSql(
       "SELECT a.i32, b.i32, d.i16 FROM t AS a LEFT JOIN t AS b ON a.i16 = b.i16 "
       "JOIN ok AS d ON a.i16 = d.i16",
-      catalog);
+      catalog, DPccp());
   ASSERT_TRUE(bound.ok()) << bound.status();
   const auto* top = testing::FirstJoin(*bound);
   ASSERT_NE(top, nullptr);
@@ -692,7 +699,7 @@ TEST(OptimizerTest, ReassociationRequiresOrdinaryKeysAndKnownProbeReduction) {
     higher.left = Node(std::move(lower));
     LogicalPlan trial = *bound;
     trial.root = WithInputs(*bound->root, {Node(std::move(higher))});
-    const auto plan = Optimized(trial);
+    const auto plan = Optimized(trial, DPccp());
     const auto* outermost = testing::FirstJoin(plan);
     ASSERT_NE(outermost, nullptr);
     ASSERT_EQ(outermost->kind, JoinKind::kInner) << Explain(plan);
@@ -812,9 +819,9 @@ TEST(OptimizerTest, PreservesSharedGroupingAcrossConsumerFilters) {
   for (const auto& [restriction, pushed] :
        {std::pair{" AND b.k = 5", false}, std::pair{"", false}, std::pair{" AND b.k = 4", true}}) {
     SCOPED_TRACE(restriction);
-    const auto bound = BindSql(std::string(kQuery) + restriction, catalog);
-    ASSERT_TRUE(bound.ok()) << bound.status().ToString();
-    const auto plan = Optimized(*bound);
+    const auto result = testing::PlanSql(std::string(kQuery) + restriction, catalog);
+    ASSERT_TRUE(result.ok()) << result.status().ToString();
+    const auto& plan = *result;
     EXPECT_EQ(FilteredGroupScans(plan.root), 1) << "the unrelated group still filters its scan";
     const auto shared = SharedSubPlans(plan);
     ASSERT_EQ(shared.size(), 1U) << Explain(plan);
@@ -858,9 +865,9 @@ TEST(OptimizerTest, KeepsPushdownWhenConsumersStillShareThePartialAggregate) {
       "JOIN t ON facts.i16 = t.i16 GROUP BY t.i32) "
       "SELECT a.n, b.n FROM g AS a JOIN g AS b ON a.n = b.n "
       "WHERE a.label = 4 AND b.label = 5",
-      catalog);
+      catalog, DPccp());
   ASSERT_TRUE(bound.ok()) << bound.status().ToString();
-  const auto plan = Optimized(*bound);
+  const auto plan = Optimized(*bound, DPccp());
   auto shared = SharedSubPlans(plan);
   std::erase_if(shared, [](const SharedSubPlan& group) { return !WorthSharing(group); });
   ASSERT_EQ(shared.size(), 1U) << Explain(plan);
@@ -871,7 +878,7 @@ TEST(OptimizerTest, KeepsPushdownWhenConsumersStillShareThePartialAggregate) {
     ASSERT_TRUE(std::holds_alternative<ScanNode>(*partial->input)) << Explain(plan);
     EXPECT_EQ(std::get<ScanNode>(*partial->input).table_name, "facts");
   }
-  EXPECT_EQ(Explain(Optimized(plan)), Explain(plan));
+  EXPECT_EQ(Explain(Optimized(plan, DPccp())), Explain(plan));
 }
 
 TEST(OptimizerTest, GroupKeyEqualitiesComposeWithoutRepeatedRewrites) {
@@ -2693,9 +2700,10 @@ TEST(OptimizerTest, ReconsidersFilteredGroupsForAParallelJoinProbe) {
         "FROM readings JOIN labels ON readings.k=labels.k "
         "GROUP BY {0},bucket) g",
         labels_used, sample.variable_width_group ? "MAX" : "SUM");
-    const auto bound = BindSql(sql + std::string(sample.restriction), catalog);
+    const auto bound = BindSql(sql + std::string(sample.restriction), catalog, DPccp());
     ASSERT_TRUE(bound.ok()) << bound.status();
     const BindOptions options{.build_side_ratio = sample.ratio,
+                              .join_order = JoinOrderSearch::kDPccp,
                               .threads = sample.threads,
                               .memory_limit = 64 * 1024 * 1024};
     LogicalPlan fallback;
@@ -4416,17 +4424,19 @@ TEST(OptimizerTest, TheSemiJoinReductionRestrictsOneKeyOverAJoin) {
                     .build = BuildSide::kRight,
                     .estimate = 1000,
                     .span = {}});
-  const LogicalPlan plan = Optimized(PlanOverJoin(
-      Node(DependentJoinNode{
-          .kind = JoinKind::kOneRow,
-          .left = FourFieldsRows(1, 10),
-          .right = Node(AggregateNode{.input = CorrelatedBlockOver(joined, one, 50),
-                                      .aggregates = {AggregateCall{.kind = AggKind::kMin,
-                                                                   .arg = FieldOf(11, 2),
-                                                                   .type = LogicalType::kBigInt,
-                                                                   .id = ColumnId{140}}}}),
-          .span = {}}),
-      1));
+  const LogicalPlan plan = Optimized(
+      PlanOverJoin(
+          Node(DependentJoinNode{
+              .kind = JoinKind::kOneRow,
+              .left = FourFieldsRows(1, 10),
+              .right = Node(AggregateNode{.input = CorrelatedBlockOver(joined, one, 50),
+                                          .aggregates = {AggregateCall{.kind = AggKind::kMin,
+                                                                       .arg = FieldOf(11, 2),
+                                                                       .type = LogicalType::kBigInt,
+                                                                       .id = ColumnId{140}}}}),
+              .span = {}}),
+          1),
+      DPccp());
   // The block's own join is also directly under the aggregate in this shape, so the assertions have
   // to name what distinguishes the restriction from it: its kind, its build side, and a probe that
   // is the block's join rather than a scan.

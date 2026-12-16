@@ -46,31 +46,43 @@ Catalog FanoutCatalog(int64_t trips = 400) {
   return catalog;
 }
 
-TEST(PostUnnestingSearchTest, OnlyDPhypDefersTheCostSearch) {
+TEST(PostUnnestingSearchTest, DefaultAndExplicitCostDeferTheSearchLikeDPhyp) {
   // Greedy starts with trips. DPccp reduces people through picked first.
   const auto stmt = sql::Parse(
       "SELECT a.k, b.k, c.k FROM people a JOIN trips b ON a.k = b.k "
       "JOIN picked c ON a.v = c.k");
   ASSERT_TRUE(stmt.has_value()) << stmt.error().message;
   const auto catalog = FanoutCatalog();
-  const auto cost = Bind(*stmt, catalog);
+  const auto legacy = Bind(*stmt, catalog, {.join_order = JoinOrderSearch::kDPccp});
   const auto greedy = Bind(*stmt, catalog, {.join_order = JoinOrderSearch::kGreedy});
-  ASSERT_TRUE(cost.ok()) << cost.status();
+  ASSERT_TRUE(legacy.ok()) << legacy.status();
   ASSERT_TRUE(greedy.ok()) << greedy.status();
-  ASSERT_NE(Explain(*cost), Explain(*greedy));
-  for (const auto mode : {JoinOrderSearch::kDPccp, JoinOrderSearch::kDPhyp}) {
+  ASSERT_NE(Explain(*legacy), Explain(*greedy));
+  const auto seed = Bind(*stmt, catalog);
+  ASSERT_TRUE(seed.ok()) << seed.status();
+  EXPECT_TRUE(HasDeferredOrder(seed->root));
+  const auto default_plan = BindAndOptimize(*stmt, catalog);
+  ASSERT_TRUE(default_plan.ok()) << default_plan.status();
+  for (const auto mode :
+       {JoinOrderSearch::kDPccp, JoinOrderSearch::kCost, JoinOrderSearch::kDPhyp}) {
+    SCOPED_TRACE(::testing::PrintToString(mode));
+    const bool deferred = mode != JoinOrderSearch::kDPccp;
     JoinSearchStats stats;
     const auto bound = Bind(*stmt, catalog, {.join_order = mode, .join_search_stats = &stats});
     ASSERT_TRUE(bound.ok()) << bound.status();
-    EXPECT_EQ(Explain(*bound), Explain(mode == JoinOrderSearch::kDPhyp ? *greedy : *cost));
+    EXPECT_EQ(Explain(*bound), Explain(deferred ? *greedy : *legacy));
+    EXPECT_EQ(HasDeferredOrder(bound->root), deferred);
     EXPECT_EQ(stats.completed, 0U);
     const auto plan =
         BindAndOptimize(*stmt, catalog, {.join_order = mode, .join_search_stats = &stats});
     ASSERT_TRUE(plan.ok()) << plan.status();
-    EXPECT_EQ(stats.completed, mode == JoinOrderSearch::kDPhyp ? 1U : 0U);
+    EXPECT_EQ(stats.completed, deferred ? 1U : 0U);
     EXPECT_EQ(stats.changed, stats.completed);
     EXPECT_FALSE(stats.legacy_fallback);
-    EXPECT_EQ(ExplainOutput(*plan), ExplainOutput(*cost));
+    EXPECT_EQ(ExplainOutput(*plan), ExplainOutput(*legacy));
+    if (deferred) {
+      EXPECT_EQ(Explain(*plan), Explain(*default_plan));
+    }
     EXPECT_EQ(PositionMismatch(*plan), std::nullopt);
   }
 }
@@ -262,12 +274,13 @@ TEST(PostUnnestingSearchTest, BinarySeedPreservesOrientationAndRatio) {
     const auto stmt = sql::Parse(query);
     ASSERT_TRUE(stmt.has_value());
     for (const int64_t ratio : {100, 2000}) {
-      const auto cost = Bind(*stmt, catalog, {.build_side_ratio = ratio});
+      const auto dpccp =
+          Bind(*stmt, catalog, {.build_side_ratio = ratio, .join_order = JoinOrderSearch::kDPccp});
       const auto seed =
           Bind(*stmt, catalog, {.build_side_ratio = ratio, .join_order = JoinOrderSearch::kDPhyp});
-      ASSERT_TRUE(cost.ok()) << cost.status();
+      ASSERT_TRUE(dpccp.ok()) << dpccp.status();
       ASSERT_TRUE(seed.ok()) << seed.status();
-      EXPECT_EQ(Explain(*seed), Explain(*cost));
+      EXPECT_EQ(Explain(*seed), Explain(*dpccp));
     }
   }
 }
@@ -1350,20 +1363,20 @@ TEST(PostUnnestingSearchTest, MovesExistenceBeforeFanoutAndKeepsTheOriginalRetry
     ASSERT_NE(FirstDependentJoin(bound->root), nullptr);
     const auto cost = Optimize(*bound, {.build_side_ratio = ratio});
     ASSERT_TRUE(cost.ok()) << cost.status();
-    ASSERT_NE(testing::FirstJoin(*cost), nullptr);
-    ASSERT_EQ(testing::FirstJoin(*cost)->kind, JoinKind::kSemi);
     auto control = options;
     control.join_order = JoinOrderSearch::kDPccp;
     const auto dpccp = Optimize(*bound, control);
     ASSERT_TRUE(dpccp.ok()) << dpccp.status();
-    EXPECT_EQ(Explain(*dpccp), Explain(*cost));
+    ASSERT_NE(testing::FirstJoin(*dpccp), nullptr);
+    ASSERT_EQ(testing::FirstJoin(*dpccp)->kind, JoinKind::kSemi);
     EXPECT_EQ(stats.completed, 0U);
 
     LogicalPlan fallback;
     const auto winner = Optimize(*bound, options, &fallback);
     ASSERT_TRUE(winner.ok()) << winner.status();
     ASSERT_NE(fallback.root, nullptr);
-    EXPECT_EQ(Explain(fallback), Explain(*cost));
+    EXPECT_EQ(Explain(fallback), Explain(*dpccp));
+    EXPECT_EQ(Explain(*winner), Explain(*cost));
     const auto check_output = [&](const LogicalPlan& plan) {
       EXPECT_EQ(FirstDependentJoin(plan.root), nullptr);
       EXPECT_EQ(PositionMismatch(plan), std::nullopt);
@@ -1458,7 +1471,7 @@ TEST(PostUnnestingSearchTest, KeepsTheInputOrderForLimitsOffsetsAndRowNumbers) {
     SCOPED_TRACE(sql);
     const auto bound = testing::BindSql(sql, catalog);
     ASSERT_TRUE(bound.ok()) << bound.status();
-    const auto cost = Optimized(*bound);
+    const auto cost = Optimized(*bound, {.join_order = JoinOrderSearch::kDPccp});
     JoinSearchStats stats;
     const auto result =
         Optimize(*bound, {.join_order = JoinOrderSearch::kDPhyp, .join_search_stats = &stats});
@@ -1509,7 +1522,7 @@ TEST(PostUnnestingSearchTest, RetriesWhenOnlyOneReaderCanReorderASharedAggregate
   const auto sql = SharedAggregateWithOneReorderableReader();
   const auto bound = testing::BindSql(sql, FanoutCatalog(20'000'000));
   ASSERT_TRUE(bound.ok()) << bound.status();
-  const auto control = Optimized(*bound);
+  const auto control = Optimized(*bound, {.join_order = JoinOrderSearch::kDPccp});
   const auto groups = MaterializableSubPlans(control);
   ASSERT_EQ(groups.size(), 1U) << Explain(control);
   ASSERT_EQ(groups.front().members.size(), 2U);
@@ -1542,7 +1555,7 @@ TEST(PostUnnestingSearchTest, SingleInnerKeepsTheBindersBuildSide) {
   const auto bound =
       testing::BindSql("SELECT a.k FROM people a JOIN trips b ON a.k = b.k", FanoutCatalog());
   ASSERT_TRUE(bound.ok()) << bound.status();
-  const auto input = Optimized(*bound);
+  const auto input = Optimized(*bound, {.join_order = JoinOrderSearch::kDPccp});
   const auto& project = std::get<ProjectNode>(*input.root);
   auto join = std::get<JoinNode>(*project.input);
   // Deliberately keep the larger input as the build. Only the binder
@@ -1561,7 +1574,7 @@ TEST(PostUnnestingSearchTest, SearchesIndependentBranchesWithoutEnteringProtecte
   const auto branch = std::string{"SELECT a.k AS k"} + kFanout;
   const auto bound = testing::BindSql(branch + " UNION ALL " + branch, FanoutCatalog());
   ASSERT_TRUE(bound.ok()) << bound.status();
-  const auto input = Optimized(*bound);
+  const auto input = Optimized(*bound, {.join_order = JoinOrderSearch::kDPccp});
   const auto& branches = std::get<UnionAllNode>(*input.root).inputs;
   ASSERT_EQ(branches.size(), 2U);
   const auto& first = std::get<ProjectNode>(*branches[0]);
@@ -1586,7 +1599,7 @@ TEST(PostUnnestingSearchTest, SearchesIndependentBranchesWithoutEnteringProtecte
 TEST(PostUnnestingSearchTest, DeclinedOuterRegionStillSearchesASafeChild) {
   const auto bound = testing::BindSql(std::string{"SELECT a.k"} + kFanout, FanoutCatalog());
   ASSERT_TRUE(bound.ok()) << bound.status();
-  const auto input = Optimized(*bound);
+  const auto input = Optimized(*bound, {.join_order = JoinOrderSearch::kDPccp});
   const auto& lookup = std::get<ProjectNode>(*input.root).input;
   const auto& semi = std::get<JoinNode>(*lookup);
   // An unconnected input cannot join the region. Keep the cross step
@@ -1617,7 +1630,7 @@ TEST(PostUnnestingSearchTest, DeclinedOuterRegionStillSearchesASafeChild) {
 TEST(PostUnnestingSearchTest, ExhaustionKeepsTheWholeRegionAndReportsTheReason) {
   const auto bound = testing::BindSql(std::string{"SELECT a.k"} + kFanout, FanoutCatalog());
   ASSERT_TRUE(bound.ok()) << bound.status();
-  const auto input = Optimized(*bound);
+  const auto input = Optimized(*bound, {.join_order = JoinOrderSearch::kDPccp});
   RowEstimates estimates;
   JoinSearchStats stats;
   JoinSearchDetails trace;
@@ -1651,7 +1664,7 @@ TEST(PostUnnestingSearchTest, ExhaustionKeepsTheWholeRegionAndReportsTheReason) 
   const auto large = testing::BindSql(sql, FanoutCatalog());
   ASSERT_TRUE(large.ok()) << large.status();
   stats = {};
-  const auto outer = Optimized(*large);
+  const auto outer = Optimized(*large, {.join_order = JoinOrderSearch::kDPccp});
   EXPECT_EQ(SearchJoinRegions(outer.root, estimates, options, {}), outer.root);
   EXPECT_EQ(stats.vertex_limit, 1U);
   EXPECT_EQ(stats.work, 0U);
@@ -1675,7 +1688,7 @@ TEST(PostUnnestingSearchTest, DeclinedPreservedBuildKeepsItsStreamingProbe) {
       "WHERE EXISTS (SELECT 1 FROM visits d WHERE d.k = a.v)",
       catalog);
   ASSERT_TRUE(bound.ok()) << bound.status();
-  const auto probe = Optimized(*bound);
+  const auto probe = Optimized(*bound, {.join_order = JoinOrderSearch::kDPccp});
   const auto* original = testing::FirstJoin(probe);
   ASSERT_NE(original, nullptr);
   ASSERT_EQ(original->kind, JoinKind::kSemi);
@@ -1703,7 +1716,8 @@ TEST(PostUnnestingSearchTest, DeclinedPreservedBuildKeepsItsStreamingProbe) {
       testing::BindSql("SELECT k FROM picked WHERE CAST(v + 40000 AS SMALLINT) > 0", catalog);
   ASSERT_TRUE(checked.ok()) << checked.status();
   auto last = MaxColumnId(*probe.root);
-  const auto left = CloneWithFreshIds(Optimized(*checked).root, last);
+  const auto left =
+      CloneWithFreshIds(Optimized(*checked, {.join_order = JoinOrderSearch::kDPccp}).root, last);
   const auto parent = std::make_shared<const LogicalNode>(
       JoinNode{.kind = JoinKind::kSemi,
                .left = left,

@@ -83,9 +83,7 @@ arrow::Result<plan::LogicalPlan> PlanOf(std::string_view sql,
   if (!parsed.has_value()) {
     return arrow::Status::Invalid("parse failed");
   }
-  ARROW_ASSIGN_OR_RAISE(const plan::LogicalPlan bound,
-                        plan::Bind(*parsed, catalog, plan::BindOptions{}));
-  return plan::Optimize(bound);
+  return plan::BindAndOptimize(*parsed, catalog);
 }
 
 struct ExecutionResult {
@@ -169,8 +167,7 @@ struct PeriodSums {
     if (!parsed) {
       return arrow::Status::Invalid("parse failed");
     }
-    ARROW_ASSIGN_OR_RAISE(auto bound, plan::Bind(*parsed, catalog, {}));
-    return plan::Optimize(bound);
+    return plan::BindAndOptimize(*parsed, catalog);
   }
 
   arrow::Result<plan::LogicalPlan> Plan(int right_period, bool large,
@@ -1839,7 +1836,10 @@ TEST_F(SharedBuildsTest, EncodesTwoLookupTuplesBelowALeftBuild) {
     ARROW_RETURN_NOT_OK(catalog.Register("events", facts));
     ARROW_RETURN_NOT_OK(catalog.Register("topics", lookup));
     ARROW_RETURN_NOT_OK(catalog.Register("shops", shops));
-    ARROW_ASSIGN_OR_RAISE(auto bound, plan::Bind(*parsed, catalog, plan::BindOptions{}));
+    // This test edits the bound tree directly. Keep DPccp's final order
+    // so the small fact table is the control with no dictionary encoding.
+    ARROW_ASSIGN_OR_RAISE(
+        auto bound, plan::Bind(*parsed, catalog, {.join_order = plan::JoinOrderSearch::kDPccp}));
     // Put the outer lookup on the left so the inner lookup's output slots have a prefix.
     const auto left_build = [](const auto& self,
                                const plan::LogicalNodePtr& node) -> plan::LogicalNodePtr {

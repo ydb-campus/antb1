@@ -28,8 +28,6 @@
 #include "antb1/plan/binder.h"
 #include "antb1/plan/catalog.h"
 #include "antb1/plan/logical_plan.h"
-#include "antb1/plan/optimizer.h"
-#include "antb1/plan/plan_options.h"
 #include "antb1/sql/parser.h"
 
 #include "exec_test_util.h"
@@ -139,9 +137,7 @@ arrow::Result<Run> Execute(std::string_view sql, const std::shared_ptr<MemoryTab
   if (!parsed.has_value()) {
     return arrow::Status::Invalid("parse failed");
   }
-  ARROW_ASSIGN_OR_RAISE(const plan::LogicalPlan bound,
-                        plan::Bind(*parsed, catalog, plan::BindOptions{}));
-  ARROW_ASSIGN_OR_RAISE(const plan::LogicalPlan plan, plan::Optimize(bound));
+  ARROW_ASSIGN_OR_RAISE(const plan::LogicalPlan plan, plan::BindAndOptimize(*parsed, catalog));
   return ExecutePlan(plan);
 }
 
@@ -270,9 +266,7 @@ TEST_F(AggregateFilterTest, FilteredLookupPlacementPreservesCastsAndDoubleSum) {
         "ORDER BY a.name",
         cast ? "CAST(f.cost AS SMALLINT)" : "f.score"));
     ASSERT_TRUE(sql);
-    const auto bound = plan::Bind(*sql, catalog, {});
-    ASSERT_TRUE(bound.ok()) << bound.status();
-    const auto optimized = plan::Optimize(*bound);
+    const auto optimized = plan::BindAndOptimize(*sql, catalog);
     ASSERT_TRUE(optimized.ok()) << optimized.status();
     const auto result = ExecutePlan(*optimized);
     ASSERT_TRUE(result.ok()) << result.status();
