@@ -20,9 +20,11 @@
 
 namespace antb1::exec {
 
+class ProfileNode;
+
 // Whether the producers of every wide decimal SUM/AVG argument guarantee its declared precision.
 // A scan can deliver an out-of-precision decimal128. A row-count bound alone cannot justify reuse.
-bool WideDecimalInputsChecked(const plan::GroupingSetsNode& node);
+bool WideDecimalInputsChecked(const plan::GroupingSetsNode& node, ProfileNode* slot = nullptr);
 
 // Whether every set of an aggregation by `keys` with `calls` may be merged from the groups of a set
 // that contains it and still equal the GROUP BY of that set exactly, whatever the order of the
@@ -36,7 +38,7 @@ bool WideDecimalInputsChecked(const plan::GroupingSetsNode& node);
 // DECIMAL(38,s).
 bool MergesExactly(const std::vector<plan::BoundColumn>& keys,
                    const std::vector<plan::AggregateCall>& calls,
-                   std::optional<int64_t> max_rows = std::nullopt);
+                   std::optional<int64_t> max_rows = std::nullopt, ProfileNode* slot = nullptr);
 
 // The work of a list of grouping sets (indices into the node's keys, each ascending).
 struct GroupingSetsShape {
@@ -65,7 +67,8 @@ struct GroupingSetsShape {
 // With `exact` (MergesExactly), the roots are the distinct sets no other distinct set contains and
 // every other set is assigned to the smallest root that contains it (the first on a tie);
 // without, every distinct set is a root, aggregated from the input in a table of its own.
-GroupingSetsShape PlanGroupingSets(const std::vector<std::vector<std::size_t>>& sets, bool exact);
+GroupingSetsShape PlanGroupingSets(const std::vector<std::vector<std::size_t>>& sets, bool exact,
+                                   ProfileNode* slot = nullptr);
 
 // The GROUPING values of a set's rows: one per call, bit n-1-i set when argument i is not in `set`.
 std::vector<std::int64_t> GroupingValues(const std::vector<std::size_t>& set,

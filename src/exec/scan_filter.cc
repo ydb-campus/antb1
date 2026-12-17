@@ -25,6 +25,7 @@
 #include "antb1/exec/filter.h"
 #include "antb1/exec/join_table.h"
 #include "antb1/exec/like.h"
+#include "antb1/exec/profile.h"
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/table.h"
 
@@ -691,7 +692,8 @@ std::int64_t SurvivesOf(const plan::Predicate& p) {
 // leave int64, and a cost is bounded by the length of the query's IN lists.
 static_assert(kFixedWidthCost > 0 && kStringCompareCost > 0 && kStringLikeCost > 0);
 
-void Order(std::vector<int>& columns, std::vector<ColumnPredicates>& per_column) {
+void Order(std::vector<int>& columns, std::vector<ColumnPredicates>& per_column,
+           ProfileNode* profile) {
   std::vector<std::size_t> by_rank(columns.size());
   std::ranges::iota(by_rank, std::size_t{0});
   std::ranges::stable_sort(by_rank, [&](std::size_t a, std::size_t b) {
@@ -704,6 +706,16 @@ void Order(std::vector<int>& columns, std::vector<ColumnPredicates>& per_column)
   ordered_columns.reserve(columns.size());
   ordered.reserve(per_column.size());
   for (const std::size_t at : by_rank) {
+    if (profile != nullptr && profile->choices() != nullptr) {
+      TraceChoice(profile, "runtime", "filter_order", plan::TraceOutcome::kApplied,
+                  "rejection_per_cost",
+                  {{"column", columns[at]},
+                   {"original", at},
+                   {"rank", ordered_columns.size()},
+                   {"cost", per_column[at].cost},
+                   {"removed", kAllSurvive - per_column[at].survives},
+                   {"scale", kAllSurvive}});
+    }
     ordered_columns.push_back(columns[at]);
     ordered.push_back(std::move(per_column[at]));
   }
@@ -861,7 +873,7 @@ arrow::Result<std::shared_ptr<const plan::ScanFilter>> MakeKeyScanFilter(
 arrow::Result<std::shared_ptr<const plan::ScanFilter>> MakeScanFilter(
     const std::vector<plan::Predicate>& predicates, const arrow::Schema& schema,
     arrow::MemoryPool* pool, std::shared_ptr<std::atomic<int64_t>> dictionary_pieces,
-    std::shared_ptr<std::atomic<int64_t>> fixed_dropped) {
+    std::shared_ptr<std::atomic<int64_t>> fixed_dropped, ProfileNode* profile) {
   std::vector<int> columns;
   std::vector<ColumnPredicates> per_column;
   for (const plan::Predicate& p : predicates) {
@@ -898,7 +910,7 @@ arrow::Result<std::shared_ptr<const plan::ScanFilter>> MakeScanFilter(
       c.fixed.push_back(std::move(evaluator));
     }
   }
-  Order(columns, per_column);
+  Order(columns, per_column, profile);
   return std::make_shared<const PredicateScanFilter>(std::move(columns), std::move(per_column),
                                                      pool, std::move(dictionary_pieces),
                                                      std::move(fixed_dropped));

@@ -14,6 +14,8 @@
 #include <arrow/status.h>
 #include <arrow/util/future.h>
 
+#include "antb1/exec/profile.h"
+
 #include "submit_status.h"
 
 namespace antb1::exec {
@@ -144,7 +146,11 @@ arrow::Result<Batch> ParallelComputeOperator::Next() {
   --in_flight_;
   front.done.reset();
   arrow::Result<Batch> result = shared_->TakeSlot(front.id);
+  const auto before = window_;
   if (!result.ok() && result.status().IsOutOfMemory()) {
+    TraceChoice(
+        profile(), "runtime", "compute_window", plan::TraceOutcome::kApplied, "retry_batch",
+        {{"before", before}, {"window", 1}, {"discarded", in_flight_}, {"batch", front.id}});
     // Out of memory on a worker, maybe next to other batches (taken since, or still in flight):
     // drop those in flight (their memory with them; they are computed again when reached) and
     // compute this one alone here. Only a failure alone fails the query.
@@ -153,8 +159,13 @@ arrow::Result<Batch> ParallelComputeOperator::Next() {
     result = shared_->Compute(front.input, pool_);
   } else if (budget_ != nullptr && budget_->under_pressure()) {
     window_ = std::max<std::size_t>(1, window_ / 2);
+    TraceChoice(profile(), "runtime", "compute_window", plan::TraceOutcome::kApplied, "pressure",
+                {{"before", before}, {"window", window_}, {"maximum", max_window_}});
   } else {
     window_ = std::min(max_window_, window_ + 1);
+    TraceChoice(profile(), "runtime", "compute_window", plan::TraceOutcome::kApplied,
+                before == window_ ? "steady" : "recovery",
+                {{"before", before}, {"window", window_}, {"maximum", max_window_}});
   }
   entries_.pop_front();
   return result;

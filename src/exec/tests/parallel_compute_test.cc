@@ -19,6 +19,7 @@
 #include "antb1/exec/compute.h"
 #include "antb1/exec/memory_budget.h"
 #include "antb1/exec/operator.h"
+#include "antb1/exec/profile.h"
 #include "antb1/plan/logical_plan.h"
 
 #include "exec_test_util.h"
@@ -254,6 +255,8 @@ TEST_F(ParallelComputeTest, OutOfMemoryOnAWorkerComputesTheBatchAgainAlone) {
   {
     ParallelComputeOperator op(std::make_unique<ScriptedSource>(Schema(), Batches(12, {}, 1000)),
                                PlusOne());
+    ProfileNode observed(true);
+    op.set_profile(&observed);
     ExecContext ctx{.pool = &failing, .executor = pool->get(), .threads = 4, .budget = &budget};
     ASSERT_TRUE(op.Open(ctx).ok());
     for (std::size_t i = 0; i < serial.batches.size(); ++i) {
@@ -267,6 +270,10 @@ TEST_F(ParallelComputeTest, OutOfMemoryOnAWorkerComputesTheBatchAgainAlone) {
     ASSERT_TRUE(end.ok());
     EXPECT_TRUE(end->end());
     EXPECT_TRUE(op.Close().ok());
+    const auto& decisions = observed.choices()->decisions;
+    ASSERT_FALSE(decisions.empty());
+    EXPECT_EQ(decisions.front().rule, "compute_window");
+    EXPECT_EQ(decisions.front().reason, "retry_batch");
   }
   EXPECT_GE(failing.failures(), 12);  // every batch failed on a worker first
   EXPECT_EQ(budget.bytes_allocated(), 0);

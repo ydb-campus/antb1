@@ -24,13 +24,14 @@ GroupingSetsOperator::GroupingSetsOperator(std::unique_ptr<Operator> input,
                                            std::vector<plan::BoundColumn> keys,
                                            const std::vector<std::vector<std::size_t>>& sets,
                                            std::vector<plan::AggregateCall> aggregates,
-                                           std::vector<plan::GroupingCall> grouping, bool per_set)
+                                           std::vector<plan::GroupingCall> grouping, bool per_set,
+                                           ProfileNode* slot)
     : input_(std::move(input)),
       keys_(std::move(keys)),
       aggregates_(std::move(aggregates)),
       grouping_(std::move(grouping)),
-      shape_(std::make_unique<GroupingSetsShape>(
-          PlanGroupingSets(sets, !per_set && MergesExactly(keys_, aggregates_)))),
+      shape_(std::make_unique<GroupingSetsShape>(PlanGroupingSets(
+          sets, !per_set && MergesExactly(keys_, aggregates_, std::nullopt, slot), slot))),
       schema_(GroupingSetsSchema(keys_, aggregates_, grouping_.size())) {}
 
 GroupingSetsOperator::~GroupingSetsOperator() = default;
@@ -58,9 +59,10 @@ arrow::Status GroupingSetsOperator::Aggregate() {
   tables_.resize(shape.sets.size());
   for (std::size_t s = 0; s < shape.sets.size(); ++s) {
     ARROW_ASSIGN_OR_RAISE(
-        tables_[s], GroupTable::Make(SetKeys(keys_, shape.sets[s]), aggregates_, width, ctx_.pool,
-                                     ctx_.budget, /*first_keys=*/true, GroupTable::kPartitions,
-                                     {.estimate = shape.root(s)}));
+        tables_[s],
+        GroupTable::Make(SetKeys(keys_, shape.sets[s]), aggregates_, width, ctx_.pool, ctx_.budget,
+                         /*first_keys=*/true, GroupTable::kPartitions, {.estimate = shape.root(s)},
+                         GroupTableMode::kSeparate, profile()));
   }
   while (true) {
     ARROW_ASSIGN_OR_RAISE(const Batch in, input_->Next());

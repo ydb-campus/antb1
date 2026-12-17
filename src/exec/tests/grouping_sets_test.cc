@@ -164,6 +164,39 @@ TEST(GroupingSetsShapeTest, WideDecimalReuseRequiresABoundForEveryCheckedSum) {
   EXPECT_FALSE(MergesExactly({Column(1, "k", LogicalType::kDouble)}, {sum(26)}, 1));
 }
 
+TEST(GroupingSetsShapeTest, TraceLinksDecimalMergeProofToRollupAndRootChoices) {
+  const plan::AggregateCall sum{.kind = AggKind::kSum,
+                                .arg = Column(0, "x", LogicalType::Decimal(38, 2)),
+                                .type = LogicalType::Decimal(38, 2)};
+  const Sets sets{{0, 1}, {0}, {}};
+  for (const int64_t bound : {1, 2}) {
+    ProfileNode profile(true);
+    const bool exact = MergesExactly({}, {sum}, bound, &profile);
+    const auto shape = PlanGroupingSets(sets, exact, &profile);
+    EXPECT_EQ(exact, bound == 1);
+    EXPECT_EQ(shape.sources, PlanGroupingSets(sets, exact).sources);
+    const auto& events = profile.choices()->decisions;
+    const auto proof = std::ranges::find(events, "decimal_row_bound", &OperatorDecision::reason);
+    ASSERT_NE(proof, events.end());
+    EXPECT_EQ(proof->outcome == plan::TraceOutcome::kApplied, exact);
+    EXPECT_TRUE(std::ranges::any_of(
+        proof->evidence, [](const auto& fact) { return fact.key == "limit" && fact.value == 1; }));
+    EXPECT_TRUE(std::ranges::any_of(events, [exact](const auto& event) {
+      return event.rule == "grouping_rollup" &&
+             event.reason == (exact ? "nested" : "separate_sets");
+    }));
+    EXPECT_EQ(std::ranges::count(events, "from_root", &OperatorDecision::reason), exact ? 2 : 0);
+  }
+  ProfileNode profile(true);
+  EXPECT_FALSE(MergesExactly({}, {sum}, std::nullopt, &profile));
+  EXPECT_FALSE(MergesExactly({Column(1, "k", LogicalType::kDouble)}, {}, 1, &profile));
+  EXPECT_TRUE(PlanGroupingSets({{0}, {1}, {}}, true, &profile).rollup.empty());
+  const auto& events = profile.choices()->decisions;
+  EXPECT_TRUE(std::ranges::contains(events, "missing_row_bound", &OperatorDecision::reason));
+  EXPECT_TRUE(std::ranges::contains(events, "double_key", &OperatorDecision::reason));
+  EXPECT_TRUE(std::ranges::contains(events, "not_nested", &OperatorDecision::reason));
+}
+
 // ---- GroupTable::MergeProjected ----
 
 // Groups 0 .. n - 1 of a table.

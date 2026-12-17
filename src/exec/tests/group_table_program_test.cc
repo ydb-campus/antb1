@@ -19,6 +19,7 @@
 
 #include "../group_table.h"
 #include "exec_test_util.h"
+#include "runtime_choice.h"
 
 namespace antb1::exec {
 namespace {
@@ -602,6 +603,7 @@ TEST_F(GroupTableProgramTest, LocalGroupLimitIncludesEveryLaneAndPromotedSeed) {
       SCOPED_TRACE(overflow);
       MemoryBudget budget(std::nullopt);
       std::unique_ptr<PartitionedGroupTables> lanes;
+      ProfileNode profile(true);
       std::unique_ptr<CardinalityLocalGroups> observed;
       if (promote) {
         observed = CardinalityLocalGroups::Make(query.keys, query.calls, 1, &budget, &budget, true,
@@ -614,12 +616,16 @@ TEST_F(GroupTableProgramTest, LocalGroupLimitIncludesEveryLaneAndPromotedSeed) {
       }
       const auto consume = [&](std::int64_t offset, std::int64_t length) {
         const auto batch = rows->Slice(offset, length);
-        return observed ? observed->Consume(*batch) : lanes->Consume(*batch);
+        return observed ? observed->Consume(*batch, nullptr, nullptr, nullptr, &profile)
+                        : lanes->Consume(*batch);
       };
       ASSERT_TRUE(consume(0, 2).ok());
       ASSERT_TRUE(consume(2, 1).ok());
       if (observed) {
         ASSERT_EQ(observed->promoted_groups(), 2U);
+        testing::ExpectRuntimeChoice(profile, "group_promotion", "above_threshold",
+                                     plan::TraceOutcome::kApplied,
+                                     {{"groups", 2}, {"threshold", 1}});
       }
       // All three existing keys can still be updated at the exact limit.
       ASSERT_TRUE(consume(0, 3).ok());

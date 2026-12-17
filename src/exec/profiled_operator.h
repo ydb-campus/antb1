@@ -39,6 +39,7 @@ class ProfiledOperator final : public Operator {
  private:
   std::unique_ptr<Operator> input_;
   ProfileNode* node_;
+  bool exhausted_ = false;
 };
 
 }  // namespace antb1::exec

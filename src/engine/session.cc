@@ -61,7 +61,12 @@ arrow::Result<std::unique_ptr<exec::Operator>> PreparePhysical(const plan::Logic
   auto op = exec::BuildPhysicalPlan(logical, profile, trace);
   if (trace != nullptr) {
     trace->Summary("physical", "build", op.ok() ? TraceOutcome::kApplied : TraceOutcome::kFailed,
-                   op.ok() ? "built" : "build_error");
+                   op.ok() ? "built" : "build_error",
+                   {{"status", static_cast<int>(op.status().code())},
+                    {"node_id", trace->NodeId(logical.root)}});
+    if (!op.ok() && profile != nullptr && ProfileDecisions(trace)) {
+      OperatorTrace(*trace).Planned(*profile);
+    }
   }
   return op;
 }
@@ -81,9 +86,45 @@ arrow::Result<std::shared_ptr<arrow::Table>> ExecutePhysical(const plan::Logical
   }
   const auto retries = ctx.budget->part_retries();
   const auto start = Clock::now();
-  auto result = exec::Drain(*op, ctx);
+  // All speculative allocations normally share the same retry flag. Keep the
+  // flags separate while tracing, then restore their disjunction before retry.
+  std::atomic<bool> probe{};
+  std::atomic<bool> composite{};
+  std::atomic<bool> window{};
+  std::atomic<bool> sets{};
+  std::atomic<bool> lookup{};
+  std::atomic<bool> groups{};
+  std::atomic<bool> candidates{};
+  auto run = ctx;
+  const bool track = operators.has_value() && ctx.ready_probe_used != nullptr;
+  if (track) {
+    run.ready_probe_used = &probe;
+    run.composite_filter_used = &composite;
+    run.shared_window_used = &window;
+    run.partitioned_set_used = &sets;
+    run.encoded_lookup_used = &lookup;
+    run.multi_part_grouping_used = &groups;
+    run.shared_candidates_used = &candidates;
+  }
+  auto result = exec::Drain(*op, run);
   const auto elapsed =
       std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
+  if (track) {
+    const bool any = probe || composite || window || sets || lookup || groups || candidates;
+    if (any) {
+      ctx.ready_probe_used->store(true, std::memory_order_relaxed);
+    }
+    trace->Decision("execution", "speculation",
+                    any ? TraceOutcome::kApplied : TraceOutcome::kSkipped,
+                    result.status().IsOutOfMemory() ? "out_of_memory" : "observed",
+                    {{"ready_probe", probe.load()},
+                     {"composite_filter", composite.load()},
+                     {"shared_window", window.load()},
+                     {"partitioned_set", sets.load()},
+                     {"encoded_lookup", lookup.load()},
+                     {"multi_part_grouping", groups.load()},
+                     {"shared_candidates", candidates.load()}});
+  }
   const auto repeated = ctx.budget->part_retries() - retries;
   if (repeated != 0) {
     trace->Summary("runtime", "part_retry", TraceOutcome::kApplied, "out_of_memory_alone",
@@ -93,7 +134,7 @@ arrow::Result<std::shared_ptr<arrow::Table>> ExecutePhysical(const plan::Logical
                  result.ok() ? "completed" : "failed", {{"elapsed_ns", elapsed}});
   if (operators) {
     // Report the attempted tree even when it failed. A retry builds a fresh profile.
-    operators->Executed(*profile);
+    operators->Executed(*profile, result.ok());
   }
   return result;
 }
@@ -178,8 +219,24 @@ auto RunStatement(const plan::LogicalPlan& logical, const plan::LogicalPlan& fal
   return RunWithMemoryFallback(
       logical, fallback, run,
       [&] -> arrow::Result<plan::LogicalPlan> {
-        if (!options.memory_limit || !plan::UsesDPhyp(options.join_order) ||
-            !plan::HasDeferredOrder(fallback.root ? fallback.root : logical.root)) {
+        const auto& source = fallback.root ? fallback.root : logical.root;
+        const bool eligible = plan::UsesDPhyp(options.join_order);
+        const bool deferred = options.memory_limit && eligible && plan::HasDeferredOrder(source);
+        if (auto* trace = options.trace) {
+          std::string_view reason = deferred ? "deferred_order" : "no_deferred_order";
+          if (!options.memory_limit) {
+            reason = "unlimited";
+          } else if (!eligible) {
+            reason = "other_policy";
+          }
+          trace->Decision("execution", "replan_policy",
+                          deferred ? TraceOutcome::kApplied : TraceOutcome::kSkipped, reason,
+                          {{"node_id", trace->NodeId(source)},
+                           {"saved", fallback.root != nullptr},
+                           {"limit", options.memory_limit.value_or(-1)},
+                           {"policy", std::to_underlying(options.join_order)}});
+        }
+        if (!deferred) {
           return plan::LogicalPlan{};
         }
         options.join_order = plan::JoinOrderSearch::kDPccp;
@@ -189,6 +246,11 @@ auto RunStatement(const plan::LogicalPlan& logical, const plan::LogicalPlan& fal
         // branch. Keep DPccp's order without repeating those alternatives.
         plan::LogicalPlan original;
         ARROW_ASSIGN_OR_RAISE(auto retry, ParseAndBind(sql, catalog, options, nullptr, &original));
+        if (auto* trace = options.trace) {
+          trace->Decision("execution", "replan_tree", TraceOutcome::kApplied,
+                          original.root ? "original" : "rewritten",
+                          {{"node_id", trace->NodeId(original.root ? original.root : retry.root)}});
+        }
         return original.root ? std::move(original) : std::move(retry);
       },
       options.trace);
@@ -282,7 +344,7 @@ arrow::Result<QueryResult> Session::Execute(std::string_view sql,
                             .shared_candidates_used = speculative_memory_used};
       std::optional<exec::ProfileNode> profile;
       if (ProfileDecisions(trace)) {
-        profile.emplace(true);
+        profile.emplace(true, trace->selected_rule());
       }
       return ExecutePhysical(chosen, ctx, profile ? &*profile : nullptr, trace);
     };
@@ -315,7 +377,8 @@ arrow::Result<std::string> Session::ExplainPhysical(std::string_view sql,
     ARROW_ASSIGN_OR_RAISE(auto logical,
                           ParseAndBind(sql, catalog_, BindOptionsOf(options_, memory_.get(), trace),
                                        nullptr, &fallback));
-    exec::ProfileNode root(ProfileDecisions(trace));
+    exec::ProfileNode root(ProfileDecisions(trace),
+                           trace ? trace->selected_rule() : std::string_view{});
     // The operator tree is built and dropped: it is the plan-time build of the plan that names
     // every node and records what the planner decided (physical_planner.cc's Builder), and nothing
     // here opens a part or reserves a buffer.
@@ -341,7 +404,8 @@ arrow::Result<QueryProfile> Session::ExplainAnalyze(std::string_view sql,
     const auto t0 = Clock::now();
     auto run = [&](const plan::LogicalPlan& chosen,
                    std::atomic<bool>* speculative_memory_used) -> arrow::Result<int64_t> {
-      profile.root = std::make_shared<exec::ProfileNode>(ProfileDecisions(trace));
+      profile.root = std::make_shared<exec::ProfileNode>(
+          ProfileDecisions(trace), trace ? trace->selected_rule() : std::string_view{});
       exec::ExecContext ctx{.pool = memory_.get(),
                             .batch_size = options_.batch_size,
                             .executor = pool_.get(),

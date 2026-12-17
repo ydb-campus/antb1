@@ -20,8 +20,10 @@
 #include "antb1/plan/explain.h"
 #include "antb1/plan/logical_plan.h"
 
+#include "../part_pruning.h"
 #include "../profiled_operator.h"
 #include "exec_test_util.h"
+#include "runtime_choice.h"
 
 namespace antb1::exec {
 namespace {
@@ -569,6 +571,55 @@ TEST_F(ProfileTest, FailuresPassThrough) {
   EXPECT_EQ(root.instances(), 1);
   EXPECT_EQ(root.rows(), 0);
   EXPECT_EQ(root.children()[0]->instances(), 5) << "parts 0 .. 4 ran";
+}
+
+TEST_F(ProfileTest, TraceDistinguishesFailedOpenFromFailedCloseAfterExhaustion) {
+  class FailingOperator final : public Operator {
+   public:
+    explicit FailingOperator(bool fail_open) : fail_open_(fail_open) {}
+    const std::shared_ptr<arrow::Schema>& output_schema() const override { return schema_; }
+    arrow::Status Open(ExecContext&) override {
+      return fail_open_ ? arrow::Status::OutOfMemory("open") : arrow::Status::OK();
+    }
+    arrow::Result<Batch> Next() override { return Batch{}; }
+    arrow::Status Close() override { return arrow::Status::IOError("close"); }
+
+   private:
+    bool fail_open_;
+    std::shared_ptr<arrow::Schema> schema_ = arrow::schema({arrow::field("x", arrow::int64())});
+  };
+
+  for (const bool fail_open : {true, false}) {
+    ProfileNode profile(true);
+    ProfiledOperator op(std::make_unique<FailingOperator>(fail_open), &profile);
+    const auto result = Drain(op, {});
+    ASSERT_FALSE(result.ok());
+    EXPECT_TRUE(fail_open ? result.status().IsOutOfMemory() : result.status().IsIOError());
+    testing::ExpectRuntimeChoice(
+        profile, "operator_failure", fail_open ? "open" : "close", plan::TraceOutcome::kFailed,
+        {{"oom", fail_open}, {"status", static_cast<int>(result.status().code())}});
+    EXPECT_EQ(profile.choices()->failed.load(), 1);
+    EXPECT_EQ(profile.choices()->exhausted.load(), fail_open ? 0 : 1);
+    EXPECT_EQ(profile.instances(), 1);
+  }
+}
+
+TEST_F(ProfileTest, UnmappedFieldKeepsThePartUntilAnotherPredicateExcludesIt) {
+  const auto table = Table();
+  ProfileNode profile(true);
+  const auto predicate = [](int index) {
+    return testing::Compare(Column(index, "x", LogicalType::kBigInt), plan::CompareOp::kGe,
+                            testing::BigInt(7));
+  };
+  EXPECT_TRUE(PartMayMatch(*table, 0, {0}, {predicate(1)}, &profile));
+  EXPECT_FALSE(PartMayMatch(*table, 0, {0}, {predicate(1), predicate(0)}, &profile));
+  const auto& events = profile.choices()->decisions;
+  ASSERT_EQ(events.size(), 2U);
+  EXPECT_EQ(events[0].reason, "no_scan_field");
+  EXPECT_EQ(events[0].outcome, plan::TraceOutcome::kSkipped);
+  EXPECT_EQ(events[0].occurrences, 2U);
+  EXPECT_EQ(events[1].reason, "excluded_by_statistics");
+  EXPECT_EQ(events[1].outcome, plan::TraceOutcome::kApplied);
 }
 
 // Without a profile root nothing is wrapped: the plan is the one of an unprofiled query.

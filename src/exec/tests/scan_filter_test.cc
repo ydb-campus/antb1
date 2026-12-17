@@ -29,6 +29,7 @@
 
 #include "../group_table.h"
 #include "exec_test_util.h"
+#include "runtime_choice.h"
 
 namespace antb1::exec {
 namespace {
@@ -460,13 +461,17 @@ TEST_F(ScanFilterTest, DecimalsComparedInDouble) {
 // outranks a VARCHAR column asked for a LIKE and an IS NOT NULL, even though the VARCHAR one is
 // named first (ADR 0020's predicate ordering).
 TEST_F(ScanFilterTest, ReadsEachColumnOnceCheapestFirst) {
+  ProfileNode profile(true);
   const auto batch = Batch();
   const auto filter = MakeScanFilter(
       {Like(S(), "a%", false), testing::Compare(B(), CompareOp::kGt, testing::BigInt(0)),
        Of(Kind::kIsNotNull, S())},
-      *batch->schema(), arrow::default_memory_pool());
+      *batch->schema(), arrow::default_memory_pool(), nullptr, nullptr, &profile);
   ASSERT_TRUE(filter.ok()) << filter.status().ToString();
   EXPECT_EQ((*filter)->columns(), (std::vector<int>{0, 3}));
+  testing::ExpectRuntimeChoice(profile, "filter_order", "rejection_per_cost",
+                               plan::TraceOutcome::kApplied,
+                               {{"column", 0}, {"original", 1}, {"rank", 0}});
 }
 
 // And the order does not depend on the order the query wrote its conjuncts in, which is the whole

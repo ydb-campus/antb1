@@ -46,6 +46,11 @@ enum class Proof { kUniqueDimension, kSharedGroups };
 
 void DeclineGuard(ProfileNode* profile, std::string_view reason) {
   if (profile != nullptr && profile->choices() != nullptr) {
+    // Choice emits the final refusal. Preserve every previous refusal on this slot.
+    if (!profile->choices()->declined_guard.empty()) {
+      TraceChoice(profile, "physical", "guard", plan::TraceOutcome::kRejected,
+                  profile->choices()->declined_guard);
+    }
     profile->choices()->declined_guard = reason;
   }
 }
@@ -72,6 +77,12 @@ class VerifiedPlanOperator final : public Operator {
     ctx_ = ctx;
     finish_fallback_ = ctx.scans == nullptr;
     started_ = false;
+    if (profile() != nullptr && profile()->choices() != nullptr) {
+      auto& choices = *profile()->choices();
+      choices.verification = {};
+      choices.retry_plan = nullptr;
+      choices.retry_reason = {};
+    }
     return arrow::Status::OK();
   }
 
@@ -119,7 +130,6 @@ class VerifiedPlanOperator final : public Operator {
   // A caller that never pulls the root must not open a dimension file.
   arrow::Status Start(ExecContext& ctx) {
     try {
-      Verification("candidate_failed");
       const auto kept = KeyTableNoBadAlloc([&] { return TryCandidate(ctx); });
       if (kept.ok() && *kept) {
         Verification("verified");
@@ -127,6 +137,19 @@ class VerifiedPlanOperator final : public Operator {
           profile()->AddNoThrow("dimension_verified", MetricUnit::kCount, 1);
         }
         return arrow::Status::OK();
+      }
+      if (profile() != nullptr && profile()->choices() != nullptr) {
+        auto& reason = profile()->choices()->verification;
+        // Verify can report a rejected candidate as OK(false). The recorded reason
+        // distinguishes its allocation failure from an ordinary refusal.
+        if (kept.status().IsOutOfMemory()) {
+          reason = "candidate_oom";
+        } else if (reason.empty()) {
+          reason = "candidate_failed";
+        }
+        TraceChoice(profile(), "runtime", "guard_retry", plan::TraceOutcome::kApplied, "original",
+                    {{"unique_dimension", proof_ == Proof::kUniqueDimension},
+                     {"oom", reason == "candidate_oom"}});
       }
       // Drop all speculative memory and scan validation state before the retry. Only the
       // original plan determines which error, if any, is visible.
@@ -138,7 +161,15 @@ class VerifiedPlanOperator final : public Operator {
             MetricUnit::kCount, 1);
       }
       const auto caller_scans = std::exchange(ctx.scans, std::make_shared<plan::ScanContext>());
-      ARROW_ASSIGN_OR_RAISE(original_op_, build_(original_, Child(1)));
+      auto* original_slot = Child(1);
+      ARROW_ASSIGN_OR_RAISE(original_op_, build_(original_, original_slot));
+      if (profile() != nullptr && profile()->choices() != nullptr) {
+        // The guard owns both child plans. Keep the retry edge separate from the
+        // replacement used to hide abandoned operators in EXPLAIN ANALYZE.
+        auto& choices = *profile()->choices();
+        choices.retry_plan = original_slot;
+        choices.retry_reason = choices.verification;
+      }
       auto opened = original_op_->Open(ctx);
       if (opened.ok() && caller_scans != nullptr) {
         // Opening a shared build may itself retry with a new context.
@@ -254,6 +285,8 @@ class VerifiedPlanOperator final : public Operator {
       });
       if (built.ok()) {
         fast = *std::move(built);
+      } else if (built.status().IsOutOfMemory()) {
+        Verification("candidate_oom");
       }
       if (fast == nullptr && (proof_ == Proof::kSharedGroups || build_fast_ == build_)) {
         return false;
@@ -264,14 +297,33 @@ class VerifiedPlanOperator final : public Operator {
       if (kept.ok() && *kept) {
         return true;
       }
+      if (!kept.ok()) {
+        // Final scan validation can fail after the candidate itself closed cleanly.
+        Verification(kept.status().IsOutOfMemory() ? "candidate_oom" : "candidate_error");
+      }
       const auto* shared = dynamic_cast<const SharedBuildsOperator*>(fast.get());
       if (proof_ == Proof::kSharedGroups || shared == nullptr || !shared->UsedCombinedDomains()) {
+        const std::string_view shape =
+            shared == nullptr ? "no_shared_build" : "independent_domains";
+        TraceChoice(profile(), "runtime", "guard_retry", plan::TraceOutcome::kSkipped,
+                    proof_ == Proof::kSharedGroups ? "shared_groups" : shape);
         return false;
       }
     }
     // Widening can exhaust the budget in the consumer, or reach EOF before proving which
     // scans were needed. Drop that attempt, including any buffered prefix, and keep the
     // deferred lookup while retrying the independent per-value aggregates.
+    const bool built = fast != nullptr;
+    if (auto* slot = profile(); slot != nullptr && slot->choices() != nullptr) {
+      auto reason = slot->choices()->verification;
+      if (reason.empty()) {
+        reason = built ? "candidate_failed" : "combined_build_failed";
+      }
+      TraceChoice(slot, "runtime", "guard", plan::TraceOutcome::kRejected, reason,
+                  {{"combined", true}});
+      TraceChoice(slot, "runtime", "guard_retry", plan::TraceOutcome::kApplied,
+                  "independent_groups", {{"combined_built", built}});
+    }
     fast.reset();
     DiscardOutput();
     ProfileNode* retry = Child(0);

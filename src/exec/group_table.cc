@@ -222,7 +222,8 @@ arrow::Result<KeyBuckets> SplitByKeys(const arrow::compute::ExecBatch& keys, std
 arrow::Result<std::unique_ptr<GroupTable>> GroupTable::Make(
     std::vector<plan::BoundColumn> keys, std::vector<plan::AggregateCall> aggregates,
     int input_width, arrow::MemoryPool* pool, MemoryBudget* budget, bool first_keys,
-    std::size_t partitions, const KeyTableOptions& key_table, GroupTableMode mode) {
+    std::size_t partitions, const KeyTableOptions& key_table, GroupTableMode mode,
+    ProfileNode* profile) {
   std::unique_ptr<GroupTable> table(
       new GroupTable(std::move(keys), std::move(aggregates), pool, first_keys));
   ANTB1_CHECK(std::has_single_bit(partitions));  // PartitionOf masks
@@ -286,8 +287,8 @@ arrow::Result<std::unique_ptr<GroupTable>> GroupTable::Make(
   }
   table->kernels_ = std::make_unique<arrow::compute::ExecContext>(pool);
   if (!table->keys_.empty()) {
-    ARROW_ASSIGN_OR_RAISE(table->key_table_,
-                          MakeKeyTable(key_types, table->kernels_.get(), key_table, budget));
+    ARROW_ASSIGN_OR_RAISE(table->key_table_, MakeKeyTable(key_types, table->kernels_.get(),
+                                                          key_table, budget, profile));
   }
   if (mode == GroupTableMode::kBatch) {
     if (auto* stored = dynamic_cast<StoredKeyTable*>(table->key_table_.get()); stored != nullptr) {

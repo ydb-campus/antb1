@@ -27,6 +27,7 @@
 #include "antb1/common/check.h"
 #include "antb1/common/narrow.h"
 #include "antb1/exec/memory_budget.h"
+#include "antb1/exec/profile.h"
 
 #include "column_key_table.h"
 #include "fixed_key_table.h"
@@ -259,10 +260,11 @@ class PackedStringKeyTable final : public KeyTable {
  public:
   PackedStringKeyTable(std::unique_ptr<KeyTable> backend,
                        std::vector<arrow::TypeHolder> original_types,
-                       arrow::compute::ExecContext* ctx)
+                       arrow::compute::ExecContext* ctx, ProfileNode* profile)
       : backend_(std::move(backend)),
         original_types_(std::move(original_types)),
         ctx_(ctx),
+        profile_(profile),
         scratch_(original_types_.size()) {}
 
   arrow::Result<KeyIds> Consume(const arrow::compute::ExecBatch& keys) override {
@@ -387,6 +389,8 @@ class PackedStringKeyTable final : public KeyTable {
     public_to_backend_ = std::move(to_backend);
     backend_ = std::move(replacement);
     packed_ = false;
+    TraceChoice(profile_, "runtime", "key_table", plan::TraceOutcome::kApplied, "unpackable_value",
+                {{"groups", seed.after}, {"remapped", !identity}});
     return arrow::Status::OK();
   }
 
@@ -398,6 +402,7 @@ class PackedStringKeyTable final : public KeyTable {
   std::unique_ptr<KeyTable> backend_;
   std::vector<arrow::TypeHolder> original_types_;
   arrow::compute::ExecContext* ctx_;
+  ProfileNode* profile_;
   std::vector<std::shared_ptr<arrow::Buffer>> scratch_;
   std::shared_ptr<arrow::Buffer> backend_to_public_;
   std::shared_ptr<arrow::Buffer> public_to_backend_;
@@ -562,7 +567,7 @@ arrow::Status StoredKeyTable::AppendColumn(KeySnapshot& snapshot,
 
 arrow::Result<std::unique_ptr<KeyTable>> MakeKeyTable(
     const std::vector<arrow::TypeHolder>& key_types, arrow::compute::ExecContext* ctx,
-    const KeyTableOptions& options, MemoryBudget* budget) {
+    const KeyTableOptions& options, MemoryBudget* budget, ProfileNode* profile) {
   ANTB1_CHECK(!key_types.empty());
   // Automatic selection retains the approved Grouper/packed-string paths: the fixed-width
   // candidate missed ADR 0019's end-to-end gates. Explicit fixed kinds serve tests and benchmarks.
@@ -578,11 +583,20 @@ arrow::Result<std::unique_ptr<KeyTable>> MakeKeyTable(
       }
       return table;
     };
-    if ((options.kind == KeyTableKind::kAuto || options.kind == KeyTableKind::kPackedStrings) &&
-        SupportsPackedStrings(key_types)) {
+    const bool automatic =
+        options.kind == KeyTableKind::kAuto || options.kind == KeyTableKind::kPackedStrings;
+    const bool pack = automatic && SupportsPackedStrings(key_types);
+    if (automatic && profile != nullptr) {
+      TraceChoice(
+          profile, "runtime", "key_table", plan::TraceOutcome::kApplied,
+          pack ? "packed_strings" : "arrow_grouper",
+          {{"keys", key_types.size()}, {"first_seen", options.first_seen_order}, {"packed", pack}});
+    }
+    if (pack) {
       const std::vector<arrow::TypeHolder> packed_types(key_types.size(), arrow::uint64());
       ARROW_ASSIGN_OR_RAISE(auto backend, MakeGrouper(packed_types, ctx));
-      return ordered(std::make_unique<PackedStringKeyTable>(std::move(backend), key_types, ctx));
+      return ordered(
+          std::make_unique<PackedStringKeyTable>(std::move(backend), key_types, ctx, profile));
     }
     if (options.kind == KeyTableKind::kFixed || options.kind == KeyTableKind::kFixedIdOrder) {
       if (auto layout = FixedKeyLayoutOf(key_types); layout.has_value()) {

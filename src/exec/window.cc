@@ -13,6 +13,7 @@
 #include <numeric>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -230,7 +231,7 @@ struct WindowBuckets {
 std::size_t SplitRankBuckets(std::span<RowRef> rows, std::span<std::size_t> ends,
                              const RowComparator& partition,
                              std::span<const RowComparator::KeyArrays> arrays, std::size_t threads,
-                             std::size_t& splits) {
+                             std::size_t& splits, ProfileNode* profile) {
   std::size_t tasks = 0;
   std::size_t previous = 0;
   for (const auto end : ends) {
@@ -248,7 +249,17 @@ std::size_t SplitRankBuckets(std::span<RowRef> rows, std::span<std::size_t> ends
   for (std::size_t i = 0; i < populated && tasks < max_tasks; ++i) {
     const auto begin = i == 0 ? 0 : ends[i - 1];
     auto bucket = rows.subspan(begin, ends[i] - begin);
+    const auto observe = [&](bool split, std::string_view reason) {
+      TraceChoice(profile, "runtime", "rank_split",
+                  split ? plan::TraceOutcome::kApplied : plan::TraceOutcome::kRejected, reason,
+                  {{"bucket", i},
+                   {"rows", bucket.size()},
+                   {"min_half", minimum},
+                   {"tasks", tasks},
+                   {"task_limit", max_tasks}});
+    };
     if (bucket.size() / 2 < minimum) {
+      observe(false, "small_bucket");
       continue;
     }
     std::array<RowRef, 16> sample;
@@ -258,10 +269,12 @@ std::size_t SplitRankBuckets(std::span<RowRef> rows, std::span<std::size_t> ends
     }
     std::ranges::sort(sample, less);
     if (!less(sample[3], sample[12])) {
+      observe(false, "same_quartiles");
       continue;
     }
     // The sampled quartiles straddle a partition boundary even if the median equals the first
     // quartile. Both sides of the actual partition therefore contain at least one sampled row.
+    observe(true, "different_partitions");
     const RowRef pivot = less(sample[3], sample[8]) ? sample[8] : sample[12];
     const auto right = std::ranges::partition(bucket, [&](RowRef row) { return less(row, pivot); });
     ends[tasks++] = begin + Narrow<std::size_t>(right.begin() - bucket.begin());
@@ -285,7 +298,7 @@ arrow::Result<OrderedLayout> OrderRows(const plan::WindowCall& call,
                                        const arrow::RecordBatchVector& input, std::size_t rows,
                                        bool rank, const ExecContext& ctx,
                                        const WindowBuckets& buckets, bool local,
-                                       std::span<DirectColumn> direct) {
+                                       std::span<DirectColumn> direct, ProfileNode* profile) {
   OrderedLayout layout(ctx.pool);
   int64_t* ranks = nullptr;
   if (rank) {
@@ -377,7 +390,7 @@ arrow::Result<OrderedLayout> OrderRows(const plan::WindowCall& call,
   if (rank && buckets.source != nullptr && ctx.executor != nullptr && ctx.threads > 1) {
     tasks =
         SplitRankBuckets({layout.permutation.data(), rows}, {ends.data(), ends.size()}, partition,
-                         arrays, Narrow<std::size_t>(ctx.threads), layout.rank_splits);
+                         arrays, Narrow<std::size_t>(ctx.threads), layout.rank_splits, profile);
   }
   // Each bucket owns a disjoint range of the permutation and disjoint result rows.
   // Compare actual partition keys inside it, since distinct SQL partitions can collide.
@@ -530,7 +543,8 @@ arrow::Status PrepareAverageFromRank(Specification& spec, const plan::WindowCall
 arrow::Status PrepareOrdered(Specification& spec, const std::vector<plan::WindowCall>& calls,
                              const arrow::RecordBatchVector& input, std::size_t rows,
                              MemoryReservation& memory, const ExecContext& ctx,
-                             const WindowBuckets& buckets, Specification* average = nullptr) {
+                             const WindowBuckets& buckets, Specification* average,
+                             ProfileNode* profile) {
   const bool rank = std::ranges::any_of(
       spec.calls, [&](std::size_t i) { return calls[i].kind == plan::WindowCall::Kind::kRank; });
   const bool row_number = std::ranges::any_of(spec.calls, [&](std::size_t i) {
@@ -543,6 +557,8 @@ arrow::Status PrepareOrdered(Specification& spec, const std::vector<plan::Window
   if (first.order_by.empty()) {
     spec.input_row_numbers = row_number && first.partition_by.empty() && !prefix;
     if ((!prefix && !row_number) || spec.input_row_numbers) {
+      TraceChoice(profile, "runtime", "window_order", plan::TraceOutcome::kApplied,
+                  "input_positions", {{"call", spec.calls.front()}, {"rows", rows}});
       // These calls can use input positions directly, with no permutation.
       if (!std::in_range<int64_t>(rows)) {
         return arrow::Status::CapacityError("window row count overflow");
@@ -578,14 +594,46 @@ arrow::Status PrepareOrdered(Specification& spec, const std::vector<plan::Window
       direct_memory.Release();
     }
   }
-  auto ordered = OrderRows(first, input, rows, rank, ctx, buckets, local, direct);
+  if (profile != nullptr && profile->choices() != nullptr) {
+    std::string_view reason;
+    if (buckets.source != nullptr) {
+      reason = "upstream_partition";
+    } else if (rank && average == nullptr) {
+      reason = "standalone_rank";
+    } else if (first.partition_by.empty()) {
+      reason = "unpartitioned";
+    } else if (first.partition_by.front().type == plan::LogicalType::kDouble) {
+      reason = "double_peers";
+    } else if (ctx.executor == nullptr || ctx.threads <= 1) {
+      reason = "serial";
+    } else {
+      reason = local ? "local_hash" : "small_input";
+    }
+    TraceChoice(profile, "runtime", "window_order", plan::TraceOutcome::kApplied, reason,
+                {{"call", spec.calls.front()},
+                 {"rows", rows},
+                 {"threads", ctx.threads},
+                 {"rank", rank},
+                 {"local", local},
+                 {"min_local_rows", (rank ? std::size_t{2} : std::size_t{4}) * kChunkRows},
+                 {"upstream_buckets", buckets.source != nullptr ? buckets.source->count : 0}});
+  }
+  auto ordered = OrderRows(first, input, rows, rank, ctx, buckets, local, direct, profile);
   spec.local_rank_order = local && rank && ordered.ok();
   if (local && ordered.status().IsOutOfMemory()) {
     std::vector<DirectColumn>().swap(direct);
     direct_memory.Release();
-    ordered = OrderRows(first, input, rows, rank, ctx, buckets, false, {});
+    TraceChoice(profile, "runtime", "window_order", plan::TraceOutcome::kRejected, "local_memory",
+                {{"call", spec.calls.front()}});
+    ordered = OrderRows(first, input, rows, rank, ctx, buckets, false, {}, profile);
   }
   ARROW_ASSIGN_OR_RAISE(auto layout, std::move(ordered));
+  TraceChoice(profile, "runtime", "window_order", plan::TraceOutcome::kApplied,
+              layout.packed_rows > 0 ? "packed_sort" : "comparator_sort",
+              {{"call", spec.calls.front()},
+               {"rows", rows},
+               {"packed_rows", layout.packed_rows},
+               {"splits", layout.rank_splits}});
   spec.packed_rows = layout.packed_rows;
   spec.rank_splits = layout.rank_splits;
   if (!direct.empty()) {
@@ -651,6 +699,14 @@ arrow::Status PrepareOrdered(Specification& spec, const std::vector<plan::Window
       return PrepareAverageFromRank(*average, calls[average->calls.front()], first, layout, input,
                                     ctx);
     });
+    TraceChoice(
+        profile, "runtime", "window_reuse",
+        average->ordered_average ? plan::TraceOutcome::kApplied : plan::TraceOutcome::kRejected,
+        average->ordered_average ? "rank_average" : "rank_average_refused",
+        {{"call", average->calls.front()},
+         {"source", spec.calls.front()},
+         {"budget", status.IsOutOfMemory()},
+         {"capacity", status.IsCapacityError()}});
     if (!status.ok() && !status.IsOutOfMemory() && !status.IsCapacityError()) {
       return status;
     }
@@ -934,13 +990,16 @@ arrow::Status WindowOperator::Prepare() {
       ARROW_RETURN_NOT_OK(Reserve(s.specifications, s.specifications.size() + 1, s.memory));
       s.specifications.emplace_back(s.ctx.pool);
       at = s.specifications.end() - 1;
+    } else {
+      TraceChoice(profile(), "runtime", "window_reuse", plan::TraceOutcome::kApplied,
+                  "same_specification", {{"call", i}, {"source", at->calls.front()}});
     }
     ARROW_RETURN_NOT_OK(Reserve(at->calls, at->calls.size() + 1, s.memory));
     at->calls.push_back(i);
   }
   const auto order = [&](Specification& spec, Specification* average) -> arrow::Status {
-    ARROW_RETURN_NOT_OK(
-        PrepareOrdered(spec, calls_, s.input, s.rows, s.memory, s.ctx, s.buckets, average));
+    ARROW_RETURN_NOT_OK(PrepareOrdered(spec, calls_, s.input, s.rows, s.memory, s.ctx, s.buckets,
+                                       average, profile()));
     if (profile() != nullptr && spec.rank_splits > 0) {
       profile()->Add("rank_bucket_splits", MetricUnit::kCount, Narrow<int64_t>(spec.rank_splits));
     }
@@ -1010,7 +1069,8 @@ arrow::Status WindowOperator::Prepare() {
         auto table,
         GroupTable::Make(calls_[spec.calls.front()].partition_by, std::move(aggregates),
                          input_->output_schema()->num_fields(), s.ctx.pool, s.ctx.budget,
-                         /*first_keys=*/false));
+                         /*first_keys=*/false, GroupTable::kPartitions, {},
+                         GroupTableMode::kSeparate, profile()));
     ARROW_RETURN_NOT_OK(spec.ids.Resize(s.rows));
     std::vector<std::uint32_t> ids;
     ARROW_RETURN_NOT_OK(Reserve(ids, std::min<std::size_t>(s.rows, kChunkRows), scratch));

@@ -201,7 +201,8 @@ class PartGrouper {
                                          const std::vector<plan::AggregateCall>& aggregates,
                                          int input_width, const ExecContext& part_ctx,
                                          LocalGroupLayout layout = LocalGroupLayout::kAdaptive,
-                                         const RoutedSums* routed_sums = nullptr);
+                                         const RoutedSums* routed_sums = nullptr,
+                                         ProfileNode* profile = nullptr);
   void SetRoutingKey(std::optional<std::size_t> key) { groups_->table->set_routing_key(key); }
   void KeepGroupingLocally() { decided_ = true; }
   [[nodiscard]] std::uint32_t local_group_count() const { return groups_->table->num_groups(); }

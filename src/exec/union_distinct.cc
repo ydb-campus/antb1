@@ -444,10 +444,10 @@ std::size_t DistinctSet::Lane(std::uint64_t hash) const {
 arrow::Result<KeyIds> ConsumeDistinctKeys(const arrow::RecordBatch& rows,
                                           std::unique_ptr<KeyTable>& table,
                                           arrow::compute::ExecContext& kernels,
-                                          MemoryBudget* budget) {
+                                          MemoryBudget* budget, ProfileNode* profile) {
   ARROW_ASSIGN_OR_RAISE(auto keys, NormalizedKeys(rows, kernels.memory_pool()));
   if (table == nullptr) {
-    ARROW_ASSIGN_OR_RAISE(table, MakeKeyTable(keys.GetTypes(), &kernels, {}, budget));
+    ARROW_ASSIGN_OR_RAISE(table, MakeKeyTable(keys.GetTypes(), &kernels, {}, budget, profile));
   }
   return table->Consume(keys);
 }
@@ -471,7 +471,8 @@ arrow::Result<std::shared_ptr<arrow::UInt32Array>> FirstDistinctRows(const KeyId
 }
 
 arrow::Status DistinctSet::ConsumeSerial(const std::shared_ptr<arrow::RecordBatch>& rows) {
-  ARROW_ASSIGN_OR_RAISE(const auto ids, ConsumeDistinctKeys(*rows, serial_, kernels_, ctx_.budget));
+  ARROW_ASSIGN_OR_RAISE(const auto ids,
+                        ConsumeDistinctKeys(*rows, serial_, kernels_, ctx_.budget, profile_));
   const auto added = ids.after - ids.before;
   if (added == 0) {
     return arrow::Status::OK();

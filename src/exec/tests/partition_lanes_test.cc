@@ -17,6 +17,7 @@
 #include <gtest/gtest.h>
 
 #include "antb1/exec/memory_budget.h"
+#include "antb1/exec/profile.h"
 
 #include "exec_test_util.h"
 
@@ -42,7 +43,9 @@ TEST(PartitionLanesTest, EveryLaneMergesThePartsInOrder) {
     constexpr std::size_t kLanes = 8;
     std::vector<std::vector<int64_t>> seen(kLanes);  // each lane writes only its own
     {
+      ProfileNode profile(true);
       PartitionLanes lanes(kLanes, executor, 3);
+      lanes.set_profile(&profile);
       for (int64_t part = 0; part < 50; ++part) {
         ASSERT_TRUE(lanes
                         .Add(part,
@@ -54,6 +57,13 @@ TEST(PartitionLanesTest, EveryLaneMergesThePartsInOrder) {
       }
       ASSERT_TRUE(lanes.Finish().ok());
       EXPECT_EQ(lanes.pending(), 0);
+      const auto& records = profile.choices()->decisions;
+      ASSERT_FALSE(records.empty());
+      EXPECT_EQ(records.front().rule, "merge_backlog");
+      EXPECT_EQ(records.front().reason, executor == nullptr ? "inline" : "queued");
+      if (executor == nullptr) {
+        EXPECT_EQ(records.front().occurrences, 50U);
+      }
     }
     for (std::size_t lane = 0; lane < kLanes; ++lane) {
       ASSERT_EQ(seen[lane].size(), 50U) << lane;

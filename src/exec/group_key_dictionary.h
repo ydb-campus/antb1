@@ -6,6 +6,7 @@
 #include <memory>
 #include <new>
 #include <optional>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -249,12 +250,18 @@ class WithEncodedLookup final : public Operator {
       profile()->set_fallback_plan(nullptr);
     }
     if (ctx.budget != nullptr && ctx.encoded_lookup_used == nullptr) {
-      return OpenFallback(ctx);
+      return OpenFallback(ctx, "disabled");
     }
     retry_ = ctx;
     active_ = encoded_.get();
-    const auto status = KeyTableNoBadAlloc([&] { return active_->Open(ctx); });
-    return status.IsOutOfMemory() && cache_->out_of_memory ? OpenFallback(ctx) : status;
+    auto status = KeyTableNoBadAlloc([&] { return active_->Open(ctx); });
+    if (status.IsOutOfMemory() && cache_->out_of_memory) {
+      return OpenFallback(ctx, "cache_open_oom");
+    }
+    TraceChoice(profile(), "runtime", "encoded_lookup",
+                status.ok() ? plan::TraceOutcome::kApplied : plan::TraceOutcome::kFailed,
+                status.ok() ? "encoded" : "open_failed");
+    return status;
   }
 
   arrow::Result<Batch> Next() override {
@@ -264,7 +271,7 @@ class WithEncodedLookup final : public Operator {
     auto result = active_->Next();
     if (result.status().IsOutOfMemory() && cache_->out_of_memory && retry_) {
       auto ctx = *retry_;
-      ARROW_RETURN_NOT_OK(OpenFallback(ctx));
+      ARROW_RETURN_NOT_OK(OpenFallback(ctx, "cache_read_oom"));
       return active_->Next();
     }
     retry_.reset();
@@ -284,7 +291,8 @@ class WithEncodedLookup final : public Operator {
   }
 
  private:
-  arrow::Status OpenFallback(ExecContext ctx) {
+  arrow::Status OpenFallback(ExecContext ctx, std::string_view reason) {
+    TraceChoice(profile(), "runtime", "encoded_lookup", plan::TraceOutcome::kRejected, reason);
     ARROW_RETURN_NOT_OK(Close());
     ctx.ready_probe_used = nullptr;
     ctx.composite_filter_used = nullptr;
@@ -301,7 +309,7 @@ class WithEncodedLookup final : public Operator {
         ARROW_ASSIGN_OR_RAISE(independent_, fallback_(fallback_profile_));
       }
       if (profile() != nullptr) {
-        profile()->set_fallback_plan(fallback_profile_);
+        profile()->set_fallback_plan(fallback_profile_, reason);
       }
       active_ = independent_.get();
       return active_->Open(ctx);
@@ -372,8 +380,11 @@ class DecodeGroupTuple final : public Operator {
         if (input.status().IsOutOfMemory() && retry_ &&
             std::ranges::any_of(
                 tuples_, [](const auto& tuple) { return tuple.dictionary->encoding_failed; })) {
-          return Retry();
+          return Retry("encoding_oom");
         }
+        TraceChoice(profile_node_, "runtime", "decode_retry", plan::TraceOutcome::kRejected,
+                    "input_failure",
+                    {{"replay_safe", retry_.has_value()}, {"oom", input.status().IsOutOfMemory()}});
         return input.status();
       }
       pending_ = std::move(*input);
@@ -386,8 +397,12 @@ class DecodeGroupTuple final : public Operator {
       }
     }
     auto decoded = DecodeChunk();
-    if (decoded.status().IsOutOfMemory() && retry_) {
-      return Retry();
+    if (decoded.status().IsOutOfMemory()) {
+      if (retry_) {
+        return Retry("decoding_oom");
+      }
+      TraceChoice(profile_node_, "runtime", "decode_retry", plan::TraceOutcome::kRejected,
+                  "output_started", {{"replay_safe", false}});
     }
     retry_.reset();
     return decoded;
@@ -401,7 +416,9 @@ class DecodeGroupTuple final : public Operator {
   }
 
  private:
-  arrow::Result<Batch> Retry() {
+  arrow::Result<Batch> Retry(std::string_view reason) {
+    TraceChoice(profile_node_, "runtime", "decode_retry", plan::TraceOutcome::kApplied, reason,
+                {{"replay_safe", true}});
     ANTB1_CHECK(retry_.has_value());
     auto& context = *retry_;
     ARROW_RETURN_NOT_OK(input_->Close());
@@ -422,7 +439,7 @@ class DecodeGroupTuple final : public Operator {
       using_independent_ = true;
       if (fallback_profile_ != nullptr) {
         fallback_profile_->AddNoThrow("tuple_group_key_fallbacks", MetricUnit::kCount, 1);
-        profile_node_->set_fallback_plan(fallback_profile_);
+        profile_node_->set_fallback_plan(fallback_profile_, reason);
       }
       ARROW_RETURN_NOT_OK(independent_->Open(context));
       return independent_->Next();

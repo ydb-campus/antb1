@@ -9,6 +9,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -182,6 +183,8 @@ arrow::Status SetOperationOperator::Open(ExecContext& ctx) {
   ctx_ = ctx;
   memory_.Reset(ctx.budget);
   if (tuple_dictionary_ != nullptr) {
+    TraceChoice(profile(), "runtime", "set_strategy", plan::TraceOutcome::kApplied, "tuple_bitmap",
+                {{"inputs", inputs_.size()}});
     opened_ = true;
     return arrow::Status::OK();
   }
@@ -189,14 +192,47 @@ arrow::Status SetOperationOperator::Open(ExecContext& ctx) {
     return term.kind == SetTermKind::kInput || term.kind == SetTermKind::kUnion;
   });
   const bool difference = IsLeftDistinctDifference(formula_);
-  const bool parallel_membership =
-      ctx.executor != nullptr && ctx.threads > 1 && !ctx.executor->IsCurrentExecutor() &&
-      inputs_.size() <= std::numeric_limits<std::uint32_t>::max() &&
-      (ctx.budget == nullptr ||
-       (ctx.partitioned_set_used != nullptr && !ctx.budget->under_pressure())) &&
-      (difference || std::ranges::all_of(formula_, [](const auto& term) {
-         return term.kind == SetTermKind::kInput || term.kind == SetTermKind::kIntersect;
-       }));
+  const auto membership = [&] -> std::string_view {
+    if (ctx.executor == nullptr || ctx.threads <= 1) {
+      return "serial";
+    }
+    if (ctx.executor->IsCurrentExecutor()) {
+      return "on_worker";
+    }
+    if (inputs_.size() > std::numeric_limits<std::uint32_t>::max()) {
+      return "input_limit";
+    }
+    if (ctx.budget != nullptr) {
+      if (ctx.partitioned_set_used == nullptr) {
+        return "speculation_disabled";
+      }
+      if (ctx.budget->under_pressure()) {
+        return "pressure";
+      }
+    }
+    if (difference || std::ranges::all_of(formula_, [](const auto& term) {
+          return term.kind == SetTermKind::kInput || term.kind == SetTermKind::kIntersect;
+        })) {
+      return {};
+    }
+    return "formula";
+  };
+  const auto refusal = membership();
+  const bool parallel_membership = refusal.empty();
+  if (profile() != nullptr && profile()->choices() != nullptr) {
+    std::string_view reason = refusal;
+    if (pure_union) {
+      reason = "union_distinct";
+    } else if (parallel_membership) {
+      reason = difference ? "parallel_except" : "parallel_intersect";
+    }
+    TraceChoice(profile(), "runtime", "set_strategy", plan::TraceOutcome::kApplied, reason,
+                {{"inputs", inputs_.size()},
+                 {"threads", ctx.threads},
+                 {"all", all_root_},
+                 {"counted", !pure_union && !parallel_membership},
+                 {"speculative", parallel_membership && ctx.partitioned_set_used != nullptr}});
+  }
   if (pure_union || parallel_membership) {
     return KeyTableNoBadAlloc([&] {
       if (parallel_membership && ctx.partitioned_set_used != nullptr) {
@@ -224,7 +260,8 @@ arrow::Status SetOperationOperator::Open(ExecContext& ctx) {
   // An ALL root shows the normalized keys (uniques()), so it keeps no first-seen copy.
   ARROW_ASSIGN_OR_RAISE(
       table_, GroupTable::Make(std::move(keys), {}, schema_->num_fields(), ctx.pool, ctx.budget,
-                               /*first_keys=*/!all_root_));
+                               /*first_keys=*/!all_root_, GroupTable::kPartitions, {},
+                               GroupTableMode::kSeparate, profile()));
   bits_.assign(inputs_.size(), {});
   counts_.assign(inputs_.size(), {});
   opened_ = true;

@@ -15,6 +15,7 @@
 #include <arrow/util/thread_pool.h>
 
 #include "antb1/exec/memory_budget.h"
+#include "antb1/exec/profile.h"
 
 #include "submit_status.h"
 
@@ -106,6 +107,8 @@ void PartitionLanes::Done(Part& part) {
 
 arrow::Status PartitionLanes::Add(int64_t part, Merge merge) {
   if (executor_ == nullptr) {  // every lane in order, here
+    TraceChoice(profile_, "runtime", "merge_backlog", plan::TraceOutcome::kApplied, "inline",
+                {{"lanes", lanes_.size()}});
     {
       const std::scoped_lock lock(mu_);
       if (failure_.has_value()) {
@@ -123,9 +126,13 @@ arrow::Status PartitionLanes::Add(int64_t part, Merge merge) {
     return arrow::Status::OK();
   }
   std::unique_lock lock(mu_);
-  changed_.wait(lock, [this] {
-    const bool pressure = budget_ != nullptr && budget_->under_pressure();
-    return failure_.has_value() || pending_ < (pressure ? 1 : max_pending_);
+  bool pressure = false;
+  bool waited = false;
+  changed_.wait(lock, [this, &pressure, &waited] {
+    pressure = budget_ != nullptr && budget_->under_pressure();
+    const bool ready = failure_.has_value() || pending_ < (pressure ? 1 : max_pending_);
+    waited = waited || !ready;
+    return ready;
   });
   if (failure_.has_value()) {
     lock.unlock();
@@ -143,6 +150,13 @@ arrow::Status PartitionLanes::Add(int64_t part, Merge merge) {
     lock.unlock();
     return Finish();
   }
+  TraceChoice(profile_, "runtime", "merge_backlog", plan::TraceOutcome::kApplied,
+              pressure ? "pressure" : "queued",
+              {{"lanes", lanes_.size()},
+               {"pending", pending_},
+               {"maximum", max_pending_},
+               {"allowed", pressure ? 1 : max_pending_},
+               {"waited", waited}});
   ++pending_;
   bool failed = false;
   for (std::size_t lane = 0; lane < lanes_.size(); ++lane) {

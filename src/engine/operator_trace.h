@@ -9,6 +9,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "antb1/common/narrow.h"
 #include "antb1/exec/profile.h"
 #include "antb1/plan/planner_trace.h"
 
@@ -23,7 +24,8 @@ class OperatorTrace {
 
   void Planned(const exec::ProfileNode& root) { Visit(&root, 0, false); }
 
-  void Executed(const exec::ProfileNode& root) {
+  void Executed(const exec::ProfileNode& root, bool succeeded = true) {
+    succeeded_ = succeeded;
     visited_.clear();
     Visit(&root, 0, true);
   }
@@ -147,15 +149,24 @@ class OperatorTrace {
     const auto estimated = Count(metrics, "estimated_rows", -1);
     const bool opened = node.instances() != 0 || node.batches() != 0;
     if (opened) {
+      const auto* choices = node.choices();
+      const auto exhausted = choices != nullptr ? choices->exhausted.load() : 0;
+      const auto failures = choices != nullptr ? choices->failed.load() : 0;
+      const bool complete = succeeded_ && failures == 0 && node.instances() > 0 &&
+                            exhausted == node.instances() && Replacement(node) == nullptr;
       trace_.Decision("runtime", "cardinality", Outcome::kApplied,
                       estimated < 0 ? "no_estimate" : "join_output",
                       {{"operator_id", id},
                        {"estimated_rows", estimated},
                        {"actual_rows", node.rows()},
+                       {"complete", complete},
+                       {"exhausted", exhausted},
+                       {"failures", failures},
+                       {"run_succeeded", succeeded_},
                        {"instances", node.instances()}});
     } else {
       trace_.Decision("runtime", "cardinality", Outcome::kSkipped, "unobserved",
-                      {{"operator_id", id}, {"estimated_rows", estimated}});
+                      {{"operator_id", id}, {"estimated_rows", estimated}, {"complete", false}});
     }
     if (const auto* choices = node.choices();
         choices != nullptr && !choices->verification.empty()) {
@@ -216,6 +227,14 @@ class OperatorTrace {
     }
   }
 
+  static const exec::ProfileNode* Replacement(const exec::ProfileNode& node) {
+    if (const auto* choices = node.choices();
+        choices != nullptr && choices->retry_plan != nullptr) {
+      return choices->retry_plan;
+    }
+    return node.fallback_plan();
+  }
+
   void Visit(const exec::ProfileNode* node, uint64_t parent, bool executed) {
     if (node == nullptr || !visited_.insert(node).second) {
       return;
@@ -225,6 +244,25 @@ class OperatorTrace {
     const auto metrics = node->metrics();
     if (first) {
       Choice(*node, metrics, id, parent, executed);
+    }
+    if (const auto* choices = node->choices()) {
+      // Profile writers have not started yet or have all joined. Each phase delivers
+      // its own observations, including choices made by a local runtime rebuild.
+      auto& cursor = delivered_[node];
+      // A part built after Open can repeat the plan-time decision. Export only
+      // new occurrences without changing the profile exposed to the caller.
+      cursor.counts.resize(choices->decisions.size());
+      for (std::size_t i = 0; i < choices->decisions.size(); ++i) {
+        const auto& choice = choices->decisions[i];
+        if (choice.occurrences > cursor.counts[i]) {
+          trace_.OperatorDecision(id, choice.phase, choice.rule, choice.outcome, choice.reason,
+                                  choice.evidence, choice.occurrences - cursor.counts[i]);
+          cursor.counts[i] = choice.occurrences;
+        }
+      }
+      const auto lost = choices->dropped + Narrow<uint64_t>(node->lost());
+      trace_.DroppedDecisions(lost - cursor.lost);
+      cursor.lost = lost;
     }
     if (executed) {
       Observed(*node, metrics, id);
@@ -239,13 +277,23 @@ class OperatorTrace {
                         {{"operator_id", id}, {"producer_id", ids_.at(producer)}});
       }
     }
-    if (const auto* fallback = node->fallback_plan(); fallback != nullptr) {
+    if (const auto* fallback = Replacement(*node); fallback != nullptr) {
       Visit(fallback, id, executed);
-      trace_.Decision("runtime", "local_retry", Outcome::kApplied, "replaced_operator",
+      const auto* choices = node->choices();
+      const std::string_view trigger = choices != nullptr && !choices->retry_reason.empty()
+                                           ? choices->retry_reason
+                                           : "replaced_operator";
+      trace_.Decision("runtime", "local_retry", Outcome::kApplied, trigger,
                       {{"operator_id", id}, {"replacement_id", ids_.at(fallback)}});
     }
   }
 
+  struct Cursor {
+    std::vector<uint64_t> counts;
+    uint64_t lost = 0;
+  };
+  bool succeeded_ = true;
+  std::unordered_map<const exec::ProfileNode*, Cursor> delivered_;
   plan::PlannerTrace& trace_;
   std::unordered_map<const exec::ProfileNode*, uint64_t> ids_;
   std::unordered_set<const exec::ProfileNode*> visited_;

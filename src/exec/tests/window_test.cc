@@ -25,6 +25,7 @@
 
 #include "../rank_neighbors.h"
 #include "exec_test_util.h"
+#include "runtime_choice.h"
 
 namespace antb1::exec {
 namespace {
@@ -355,11 +356,13 @@ TEST_F(WindowTest, BucketWorkersWriteNullablePrefixesToTheirOriginalBatchPositio
         .batch_size = 509, .executor = executor, .threads = executor == nullptr ? 1 : 4};
     return Drain(op, ctx);
   };
-  ProfileNode serial_profile;
+  ProfileNode serial_profile(true);
   const auto serial = run(nullptr, serial_profile);
   ASSERT_TRUE(serial.ok()) << serial.status();
+  testing::ExpectRuntimeChoice(serial_profile, "window_order", "serial",
+                               plan::TraceOutcome::kApplied, {{"threads", 1}, {"local", 0}});
   InlineWindowExecutor executor;
-  ProfileNode profile;
+  ProfileNode profile(true);
   const auto bucketed = run(&executor, profile);
   ASSERT_TRUE(bucketed.ok()) << bucketed.status();
   EXPECT_TRUE((*serial)->Equals(**bucketed));
@@ -370,6 +373,10 @@ TEST_F(WindowTest, BucketWorkersWriteNullablePrefixesToTheirOriginalBatchPositio
   const auto packed = std::ranges::find(metrics, "packed_sort_rows", &ProfileMetric::name);
   ASSERT_NE(packed, metrics.end());
   EXPECT_GT(packed->value, 0);
+  testing::ExpectRuntimeChoice(profile, "window_order", "packed_sort", plan::TraceOutcome::kApplied,
+                               {{"rows", kRows}});
+  testing::ExpectRuntimeChoice(profile, "window_reuse", "same_specification",
+                               plan::TraceOutcome::kApplied, {{"source", 0}, {"call", 1}});
 }
 
 // All batches come from one bucket. Other buckets in the advertised distribution are empty.
@@ -415,16 +422,25 @@ TEST_F(WindowTest, OversizedRankBucketsSplitOnlyBetweenCompletePartitions) {
     const std::vector<Batch> batches{{.data = batch->Slice(0, 47003), .selection = {}},
                                      {.data = batch->Slice(47003), .selection = {}}};
     WindowOperator serial(std::make_unique<ScriptedSource>(schema, batches), {Rank()});
+    ProfileNode serial_profile(true);
+    serial.set_profile(&serial_profile);
     ExecContext one;
     const auto expected = Drain(serial, one);
     ASSERT_TRUE(expected.ok()) << expected.status();
+    testing::ExpectRuntimeChoice(serial_profile, "window_order", "standalone_rank",
+                                 plan::TraceOutcome::kApplied, {{"rank", 1}, {"local", 0}});
     WindowOperator distributed(std::make_unique<OneBucketSource>(schema, batches), {Rank()});
-    ProfileNode profile;
+    ProfileNode profile(true);
     distributed.set_profile(&profile);
     ExecContext ctx{.executor = &executor, .threads = 4};
     const auto actual = Drain(distributed, ctx);
     ASSERT_TRUE(actual.ok()) << actual.status();
     EXPECT_TRUE((*expected)->Equals(**actual));
+    testing::ExpectRuntimeChoice(profile, "window_order", "upstream_partition",
+                                 plan::TraceOutcome::kApplied, {{"rank", 1}});
+    testing::ExpectRuntimeChoice(
+        profile, "rank_split", mixed ? "different_partitions" : "same_quartiles",
+        mixed ? plan::TraceOutcome::kApplied : plan::TraceOutcome::kRejected, {{"rows", kRows}});
     const auto metrics = profile.metrics();
     const auto splits = std::ranges::find(metrics, "rank_bucket_splits", &ProfileMetric::name);
     if (mixed) {
@@ -437,7 +453,7 @@ TEST_F(WindowTest, OversizedRankBucketsSplitOnlyBetweenCompletePartitions) {
     auto calls = std::vector{Rank(), average};
     WindowOperator plain(std::make_unique<ScriptedSource>(schema, batches), calls);
     WindowOperator local(std::make_unique<ScriptedSource>(schema, batches), std::move(calls));
-    ProfileNode local_profile;
+    ProfileNode local_profile(true);
     local.set_profile(&local_profile);
     const auto plain_result = Drain(plain, one);
     const auto local_result = Drain(local, ctx);
@@ -449,6 +465,10 @@ TEST_F(WindowTest, OversizedRankBucketsSplitOnlyBetweenCompletePartitions) {
         std::ranges::find(local_metrics, "local_rank_order_rows", &ProfileMetric::name);
     ASSERT_NE(ordered, local_metrics.end());
     EXPECT_EQ(ordered->value, kRows);
+    testing::ExpectRuntimeChoice(local_profile, "window_order", "local_hash",
+                                 plan::TraceOutcome::kApplied, {{"rows", kRows}});
+    testing::ExpectRuntimeChoice(local_profile, "window_reuse", "rank_average",
+                                 plan::TraceOutcome::kApplied, {{"source", 0}, {"call", 1}});
   }
 }
 

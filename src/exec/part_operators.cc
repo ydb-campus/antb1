@@ -187,9 +187,29 @@ int64_t CompactDistinctBatch(Batch& batch, int64_t kept, int64_t width, int64_t 
 arrow::Result<int64_t> DeduplicatePart(std::vector<Batch>& batches, int64_t rows,
                                        const std::vector<int>& columns, const arrow::Schema& schema,
                                        const ExecContext& ctx, int64_t window,
-                                       const std::atomic<bool>& stop) {
+                                       const std::atomic<bool>& stop, ProfileNode* profile) {
+  const auto decide = [&](std::string_view reason, int64_t sampled = 0, int64_t removed = 0,
+                          bool apply = false) -> int64_t {
+    if (profile != nullptr && profile->choices() != nullptr) {
+      int64_t minimum = 0;
+      if (sampled == kDistinctProbeRows) {
+        minimum = 1;
+      } else if (sampled >= kDistinctSampleRows) {
+        minimum = ((sampled - 1) / 8) + 1;
+      }
+      TraceChoice(profile, "runtime", "local_distinct",
+                  apply ? plan::TraceOutcome::kApplied : plan::TraceOutcome::kRejected, reason,
+                  {{"rows", rows},
+                   {"probe_rows", kDistinctProbeRows},
+                   {"sample_rows", kDistinctSampleRows},
+                   {"examined", sampled},
+                   {"removed", removed},
+                   {"min_removed", minimum}});
+    }
+    return apply ? removed : 0;
+  };
   if (rows <= kDistinctSampleRows) {
-    return 0;
+    return decide("short_part");
   }
   auto allowance = kMaxPartDistinctBytes;
   const auto limit = ctx.budget == nullptr ? std::nullopt : ctx.budget->limit();
@@ -209,7 +229,8 @@ arrow::Result<int64_t> DeduplicatePart(std::vector<Batch>& batches, int64_t rows
       if (column < 0 || column >= batch.data->num_columns() || column >= schema.num_fields() ||
           !batch.data->column(column)->type()->Equals(*schema.field(column)->type()) ||
           LacksValues(*batch.data->column_data(column))) {
-        return 0;  // Let the regular set operation handle the original columns.
+        return decide("unsupported_column",
+                      consumed);  // Let the regular set operation handle the original columns.
       }
     }
     ARROW_ASSIGN_OR_RAISE(const auto keys, batch.data->SelectColumns(columns));
@@ -217,7 +238,7 @@ arrow::Result<int64_t> DeduplicatePart(std::vector<Batch>& batches, int64_t rows
     int64_t kept = 0;
     for (int64_t start = 0; start < keys->num_rows();) {
       if (stop.load() || (ctx.budget != nullptr && ctx.budget->under_pressure())) {
-        return 0;
+        return decide("cancelled_or_pressure", consumed);
       }
       const auto target = consumed < kDistinctProbeRows ? kDistinctProbeRows : kDistinctSampleRows;
       const auto count = DistinctChunkSize(batch, start, target - consumed);
@@ -236,14 +257,15 @@ arrow::Result<int64_t> DeduplicatePart(std::vector<Batch>& batches, int64_t rows
         continue;
       }
       ARROW_ASSIGN_OR_RAISE(const auto ids,
-                            ConsumeDistinctKeys(*selected, table, kernels, ctx.budget));
+                            ConsumeDistinctKeys(*selected, table, kernels, ctx.budget, profile));
       consumed += selected->num_rows();
       const auto removed = consumed - ids.after;
       // Stop on a completely unique short probe. A longer sample needs at least one eighth
       // duplicates to pay for the full pass.
       if ((consumed == kDistinctProbeRows && removed == 0) ||
           (consumed >= kDistinctSampleRows && removed <= (consumed - 1) / 8)) {
-        return 0;
+        return decide(consumed == kDistinctProbeRows ? "unique_probe" : "low_reduction", consumed,
+                      removed);
       }
       if (ids.before == ids.after) {
         continue;
@@ -251,11 +273,11 @@ arrow::Result<int64_t> DeduplicatePart(std::vector<Batch>& batches, int64_t rows
       if (mask == nullptr) {
         const auto bytes = arrow::bit_util::BytesForBits(keys->num_rows());
         if (bytes > allowance - retained_bytes) {
-          return 0;
+          return decide("mask_budget", consumed, removed);
         }
         ARROW_ASSIGN_OR_RAISE(mask, arrow::AllocateEmptyBitmap(keys->num_rows(), ctx.pool));
         if (mask->capacity() > allowance - retained_bytes) {
-          return 0;
+          return decide("capacity", consumed, removed);
         }
       }
       ARROW_ASSIGN_OR_RAISE(const auto positions, FirstDistinctRows(ids, &scratch));
@@ -274,10 +296,10 @@ arrow::Result<int64_t> DeduplicatePart(std::vector<Batch>& batches, int64_t rows
     }
   }
   if (ctx.budget != nullptr && ctx.budget->under_pressure()) {
-    return 0;
+    return decide("pressure", consumed);
   }
   batches.swap(reduced);
-  return consumed - table->num_groups();
+  return decide("deduplicate", consumed, consumed - table->num_groups(), true);
 }
 
 }  // namespace
@@ -338,14 +360,20 @@ arrow::Status PartUnionOperator::Open(ExecContext& ctx) {
         }));
     if (!columns.empty() && !cap.has_value() && rows > 0) {
       const auto removed = KeyTableNoBadAlloc([&] {
-        return DeduplicatePart(result.batches, rows, columns, *schema, part_ctx, window, stop);
+        return DeduplicatePart(result.batches, rows, columns, *schema, part_ctx, window, stop,
+                               profile);
       });
+      if (!removed.ok()) {
+        TraceChoice(profile, "runtime", "local_distinct", plan::TraceOutcome::kRejected,
+                    removed.status().IsOutOfMemory() ? "budget" : "failed", {{"rows", rows}});
+      }
       result.distinct_rows_removed = removed.ValueOr(0);
     }
     return result;
   };
   scheduler_ = std::make_unique<PartScheduler<PartBatches>>(
       num_parts_, std::move(task), ctx.executor, PartWindow(ctx), ctx.budget);
+  scheduler_->set_profile(profile());
   return arrow::Status::OK();
 }
 
@@ -425,6 +453,7 @@ arrow::Status PartAggregateOperator::Open(ExecContext& ctx) {
   };
   scheduler_ = std::make_unique<PartScheduler<PartStates>>(
       num_parts_, std::move(task), ctx.executor, MergeWindow(ctx), ctx.budget);
+  scheduler_->set_profile(profile());
   return arrow::Status::OK();
 }
 
@@ -503,10 +532,10 @@ constexpr KeyTableOptions kLocalFixedKeys{.kind = KeyTableKind::kFixed, .estimat
 arrow::Result<std::unique_ptr<GroupTable>> MakePartTable(
     const std::vector<plan::BoundColumn>& keys, const std::vector<plan::AggregateCall>& calls,
     int width, arrow::MemoryPool* pool, MemoryBudget* budget, bool first_keys,
-    LocalGroupLayout layout) {
+    LocalGroupLayout layout, ProfileNode* profile) {
   if (layout == LocalGroupLayout::kAdaptive) {
     return GroupTable::Make(keys, calls, width, pool, budget, first_keys, GroupTable::kPartitions,
-                            {.estimate = false});
+                            {.estimate = false}, GroupTableMode::kSeparate, profile);
   }
   return GroupTable::MakeLocal(keys, calls, width, pool, budget, first_keys,
                                GroupTable::kPartitions, kLocalFixedKeys);
@@ -606,8 +635,8 @@ class GroupScanWindow {
 arrow::Result<PartGrouper> PartGrouper::Make(const std::vector<plan::BoundColumn>& keys,
                                              const std::vector<plan::AggregateCall>& aggregates,
                                              int input_width, const ExecContext& part_ctx,
-                                             LocalGroupLayout layout,
-                                             const RoutedSums* routed_sums) {
+                                             LocalGroupLayout layout, const RoutedSums* routed_sums,
+                                             ProfileNode* profile) {
   PartGrouper grouper;
   grouper.layout_ = layout;
   grouper.pool_ = part_ctx.pool;
@@ -630,18 +659,30 @@ arrow::Result<PartGrouper> PartGrouper::Make(const std::vector<plan::BoundColumn
                                        part_ctx.budget, PartKeepsFirstKeys(keys),
                                        GroupTable::kPartitions, kLocalFixedKeys));
     } else {
-      ARROW_ASSIGN_OR_RAISE(grouper.groups_->table,
-                            MakePartTable(keys, aggregates, input_width, part_ctx.pool,
-                                          part_ctx.budget, PartKeepsFirstKeys(keys), layout));
+      ARROW_ASSIGN_OR_RAISE(
+          grouper.groups_->table,
+          MakePartTable(keys, aggregates, input_width, part_ctx.pool, part_ctx.budget,
+                        PartKeepsFirstKeys(keys), layout, profile));
     }
     return grouper;
   }
   grouper.groups_ = std::make_shared<PartGroups>();
-  ARROW_ASSIGN_OR_RAISE(grouper.groups_->table,
-                        GroupTable::Make(keys, aggregates, input_width, part_ctx.pool,
-                                         part_ctx.budget, PartKeepsFirstKeys(keys)));
+  ARROW_ASSIGN_OR_RAISE(
+      grouper.groups_->table,
+      GroupTable::Make(keys, aggregates, input_width, part_ctx.pool, part_ctx.budget,
+                       PartKeepsFirstKeys(keys), GroupTable::kPartitions, {},
+                       GroupTableMode::kSeparate, profile));
   grouper.decide_after_ = std::min<int64_t>(kRouteDecisionRows, part_ctx.batch_size);
   grouper.decided_ = !MayRouteRows(keys, aggregates);
+  if (profile != nullptr && profile->choices() != nullptr) {
+    const std::string_view blocked = keys.empty() ? "no_keys" : "order_sensitive_aggregate";
+    TraceChoice(profile, "runtime", "raw_groups",
+                grouper.decided_ ? plan::TraceOutcome::kRejected : plan::TraceOutcome::kApplied,
+                grouper.decided_ ? blocked : "sample_allowed",
+                {{"keys", keys.size()},
+                 {"calls", aggregates.size()},
+                 {"sample_rows", grouper.decide_after_}});
+  }
   return grouper;
 }
 
@@ -658,8 +699,8 @@ arrow::Status PartGrouper::AddLocal(const arrow::RecordBatch& rows,
   const ProfileTimer timer(profile, "local_update");
   auto* dispatch = profile != nullptr ? &dispatch_elapsed_ : nullptr;
   if (cardinality_) {
-    ARROW_RETURN_NOT_OK(cardinality_->Consume(rows, selection, dispatch,
-                                              profile != nullptr ? &promotion_elapsed_ : nullptr));
+    ARROW_RETURN_NOT_OK(cardinality_->Consume(
+        rows, selection, dispatch, profile != nullptr ? &promotion_elapsed_ : nullptr, profile));
   } else if (groups_->partitioned) {
     ARROW_RETURN_NOT_OK(groups_->partitioned->Consume(rows, selection, dispatch));
   } else {
@@ -704,6 +745,13 @@ arrow::Status PartGrouper::Add(const arrow::RecordBatch& rows, ProfileNode* prof
       route_ = true;
       groups_->rows.resize(GroupTable::kPartitions);
     }
+    TraceChoice(profile, "runtime", "raw_groups",
+                route_ ? plan::TraceOutcome::kApplied : plan::TraceOutcome::kRejected,
+                route_ ? "low_reduction" : "local_reduction",
+                {{"rows", groups_->local_rows},
+                 {"groups", table.num_groups()},
+                 {"sample_rows", decide_after_},
+                 {"ratio", 4}});
   }
   return arrow::Status::OK();
 }
@@ -713,7 +761,7 @@ arrow::Result<std::shared_ptr<PartGroups>> PartGrouper::Finish(ProfileNode* prof
     const ProfileTimer partitioning(
         profile, layout_ == LocalGroupLayout::kAdaptive ? "local_path" : "local_handoff");
     if (cardinality_) {
-      ARROW_RETURN_NOT_OK(cardinality_->Finish(groups_->table, groups_->partitioned));
+      ARROW_RETURN_NOT_OK(cardinality_->Finish(groups_->table, groups_->partitioned, profile));
     } else if (groups_->partitioned) {
       ARROW_RETURN_NOT_OK(groups_->partitioned->Finish());
     } else {
@@ -820,13 +868,37 @@ arrow::Status PartGroupAggregateOperator::Open(ExecContext& ctx) {
                              return key.type == plan::LogicalType::kVarchar;
                            }));
   group_parts_per_task_ = composite_strings ? kCompositeStringPartsPerTask : kGroupPartsPerTask;
+  const bool enabled = ctx.multi_part_grouping_used != nullptr;
+  const bool pressure = enabled && ctx.budget != nullptr && ctx.budget->under_pressure();
   const bool sample =
-      ctx.multi_part_grouping_used != nullptr &&
-      (ctx.budget == nullptr || !ctx.budget->under_pressure()) &&
-      (num_parts_ - sample_parts) / group_parts_per_task_ >= 4 * workers &&
+      enabled && !pressure && (num_parts_ - sample_parts) / group_parts_per_task_ >= 4 * workers &&
       layout_ == LocalGroupLayout::kAdaptive && !top_n_ && !routing_key_ && !routed_sums_ &&
       domain_predicates_.empty() && ctx.join_filter == CombinedJoinFilter::kOrdinary &&
       !ctx.require_unique_join_build && CanGroupMultipleParts(aggregates_, composite_strings);
+  if (profile() != nullptr && profile()->choices() != nullptr) {
+    std::string_view reason = "sample";
+    if (!enabled) {
+      reason = "speculation_disabled";
+    } else if (pressure) {
+      reason = "pressure";
+    } else if ((num_parts_ - sample_parts) / group_parts_per_task_ < 4 * workers) {
+      reason = "few_parts";
+    } else if (layout_ != LocalGroupLayout::kAdaptive || top_n_ || routing_key_ || routed_sums_) {
+      reason = "layout";
+    } else if (!domain_predicates_.empty() || ctx.join_filter != CombinedJoinFilter::kOrdinary ||
+               ctx.require_unique_join_build) {
+      reason = "join_guard";
+    } else if (!sample) {
+      reason = "aggregate";
+    }
+    TraceChoice(profile(), "runtime", "group_tasks",
+                sample ? plan::TraceOutcome::kApplied : plan::TraceOutcome::kRejected, reason,
+                {{"parts", num_parts_},
+                 {"sample_parts", sample_parts},
+                 {"task_parts", group_parts_per_task_},
+                 {"min_tasks", 4 * workers},
+                 {"allow_counts", composite_strings}});
+  }
   sample_parts_ = sample ? sample_parts : 0;
   multi_part_grouping_used_ = ctx.multi_part_grouping_used;
   group_task_ =
@@ -835,8 +907,9 @@ arrow::Status PartGroupAggregateOperator::Open(ExecContext& ctx) {
        routed_sums = routed_sums_, predicates = domain_predicates_](
           int64_t begin, int64_t end, const std::atomic<bool>& stop) -> arrow::Result<PartTable> {
     const ProfileTimer part_time(profile, "part_time");
-    ARROW_ASSIGN_OR_RAISE(PartGrouper grouper, PartGrouper::Make(keys, aggregates, width, part_ctx,
-                                                                 layout, routed_sums.get()));
+    ARROW_ASSIGN_OR_RAISE(
+        PartGrouper grouper,
+        PartGrouper::Make(keys, aggregates, width, part_ctx, layout, routed_sums.get(), profile));
     if (routing_key) {
       grouper.SetRoutingKey(routing_key);
     }
@@ -844,6 +917,8 @@ arrow::Status PartGroupAggregateOperator::Open(ExecContext& ctx) {
     if (predicates.empty()) {
       if (end - begin > 1) {
         grouper.KeepGroupingLocally();
+        TraceChoice(profile, "runtime", "raw_groups", plan::TraceOutcome::kSkipped,
+                    "multi_part_task", {{"parts", end - begin}});
       }
       for (int64_t i = begin; i < end; ++i) {
         ARROW_RETURN_NOT_OK(
@@ -860,7 +935,9 @@ arrow::Status PartGroupAggregateOperator::Open(ExecContext& ctx) {
       const bool separate_states =
           predicates.size() == 2 && !routing_key && layout == LocalGroupLayout::kAdaptive;
       ANTB1_CHECK(separate_states);
-      ARROW_ASSIGN_OR_RAISE(auto second, PartGrouper::Make(keys, aggregates, width, part_ctx));
+      ARROW_ASSIGN_OR_RAISE(auto second,
+                            PartGrouper::Make(keys, aggregates, width, part_ctx,
+                                              LocalGroupLayout::kAdaptive, nullptr, profile));
       ARROW_RETURN_NOT_OK(
           RunPart(*pipeline, begin, part_ctx, stop, [&](const Batch& batch) -> arrow::Result<bool> {
             ARROW_ASSIGN_OR_RAISE(auto rows, Materialize(batch, part_ctx.pool));
@@ -889,6 +966,7 @@ void PartGroupAggregateOperator::ScheduleGroupTasks(int64_t begin, int64_t end,
   const auto scans = parts_per_task == 1 ? window_ : Narrow<int64_t>(threads_);
   scheduler_ =
       std::make_unique<PartScheduler<PartTable>>(tasks, std::move(run), executor_, scans, budget_);
+  scheduler_->set_profile(profile());
   scheduler_->set_retry_alone(parts_per_task == 1);
 }
 
@@ -930,6 +1008,7 @@ arrow::Status PartGroupAggregateOperator::Merge() {
   };
   const auto reset_lanes = [&](int64_t backlog) {
     lanes = std::make_unique<PartitionLanes>(tables_.size(), executor_, backlog, budget_);
+    lanes->set_profile(profile());
   };
   const auto resume_per_part = [&](std::string_view metric) -> arrow::Status {
     ARROW_RETURN_NOT_OK(finish_lanes());
@@ -956,6 +1035,9 @@ arrow::Status PartGroupAggregateOperator::Merge() {
       }
       // The scheduler dropped the failed task and the tasks ahead. Earlier tasks are still
       // valid. Finish their merges, then retry from this task's first part.
+      TraceChoice(profile(), "runtime", "group_tasks", plan::TraceOutcome::kRejected,
+                  status.IsOutOfMemory() ? "retry_memory" : "retry_capacity",
+                  {{"first_part", next_part}, {"task_parts", stride}});
       ARROW_RETURN_NOT_OK(resume_per_part("group_task_retries"));
       status = arrow::Status::OK();
       continue;
@@ -971,6 +1053,13 @@ arrow::Status PartGroupAggregateOperator::Merge() {
       const int64_t estimated_groups = int64_t{part->first_part_groups} * task_parts;
       if (!ReducesGroups(part_local_groups, part_local_rows) ||
           (estimated_groups > 0 && !ReducesGroups(part_local_groups, estimated_groups))) {
+        TraceChoice(profile(), "runtime", "group_tasks", plan::TraceOutcome::kRejected,
+                    "task_reduction",
+                    {{"first_part", next_part},
+                     {"task_parts", task_parts},
+                     {"rows", part_local_rows},
+                     {"groups", part_local_groups},
+                     {"estimated_groups", estimated_groups}});
         part->first.reset();
         scheduler_->Stop();
         ARROW_RETURN_NOT_OK(resume_per_part("group_task_downgrades"));
@@ -991,8 +1080,9 @@ arrow::Status PartGroupAggregateOperator::Merge() {
     if (lanes == nullptr) {
       tables_.reserve(partitions);
       for (std::size_t p = 0; p < partitions; ++p) {
-        ARROW_ASSIGN_OR_RAISE(auto table, MakePartTable(keys_, aggregates_, input_width_, pool_,
-                                                        budget_, /*first_keys=*/true, layout_));
+        ARROW_ASSIGN_OR_RAISE(auto table,
+                              MakePartTable(keys_, aggregates_, input_width_, pool_, budget_,
+                                            /*first_keys=*/true, layout_, profile()));
         tables_.push_back(std::move(table));
       }
       reset_lanes(window_);
@@ -1056,7 +1146,28 @@ arrow::Status PartGroupAggregateOperator::Merge() {
         profile()->Add("group_sample_local_groups", MetricUnit::kCount, sample_groups);
         profile()->Add("group_sample_groups", MetricUnit::kCount, merged);
       }
-      if (merged > 0 && ReducesGroups(merged, sample_groups) && !under_pressure()) {
+      const bool combine = merged > 0 && ReducesGroups(merged, sample_groups) && !under_pressure();
+      if (profile() != nullptr && profile()->choices() != nullptr) {
+        std::string_view reason = "combine";
+        if (sample_routed) {
+          reason = "raw_rows";
+        } else if (sample_rows < kGroupSampleRows) {
+          reason = "short_sample";
+        } else if (merged > 0 && !ReducesGroups(merged, sample_groups)) {
+          reason = "low_reduction";
+        } else if (!combine) {
+          reason = "pressure";
+        }
+        TraceChoice(profile(), "runtime", "group_tasks",
+                    combine ? plan::TraceOutcome::kApplied : plan::TraceOutcome::kRejected, reason,
+                    {{"rows", sample_rows},
+                     {"min_rows", kGroupSampleRows},
+                     {"groups", sample_groups},
+                     {"merged", merged},
+                     {"max_percent", 75},
+                     {"task_parts", combine ? group_parts_per_task_ : 1}});
+      }
+      if (combine) {
         multi_part_grouping_used_->store(true, std::memory_order_relaxed);
         reset_lanes(narrow_window);
         if (profile() != nullptr) {
@@ -1069,6 +1180,8 @@ arrow::Status PartGroupAggregateOperator::Merge() {
       }
     } else if (stride > 1 && next_part < num_parts_) {
       if (under_pressure()) {
+        TraceChoice(profile(), "runtime", "group_tasks", plan::TraceOutcome::kRejected,
+                    "return_to_parts", {{"first_part", next_part}, {"task_parts", stride}});
         scheduler_->StopSubmitting();
       }
       if (scheduler_->done()) {
@@ -1279,7 +1392,8 @@ arrow::Status PartGroupingSetsOperator::Open(ExecContext& ctx) {
   opened_ = true;
   // BuildsFirstOperator has prepared the probe pipeline's join tables by this point.
   const auto max_rows = checked_decimal_rows_ ? checked_decimal_rows_() : std::nullopt;
-  shape_ = PlanGroupingSets(sets_, !per_set_ && MergesExactly(keys_, aggregates_, max_rows));
+  shape_ = PlanGroupingSets(
+      sets_, !per_set_ && MergesExactly(keys_, aggregates_, max_rows, profile()), profile());
   roots_.clear();
   set_schemas_.clear();
   grouping_.clear();
@@ -1306,7 +1420,8 @@ arrow::Status PartGroupingSetsOperator::Open(ExecContext& ctx) {
     groupers.reserve(keys_of.size());
     for (const std::vector<plan::BoundColumn>& keys : keys_of) {
       ARROW_ASSIGN_OR_RAISE(PartGrouper grouper,
-                            PartGrouper::Make(keys, aggregates, width, part_ctx));
+                            PartGrouper::Make(keys, aggregates, width, part_ctx,
+                                              LocalGroupLayout::kAdaptive, nullptr, profile));
       grouper.SetRoutingKey(routing[groupers.size()]);
       groupers.push_back(std::move(grouper));
     }
@@ -1328,6 +1443,7 @@ arrow::Status PartGroupingSetsOperator::Open(ExecContext& ctx) {
   };
   scheduler_ = std::make_unique<PartScheduler<PartRoots>>(num_parts_, std::move(task), ctx.executor,
                                                           window_, ctx.budget);
+  scheduler_->set_profile(profile());
   return arrow::Status::OK();
 }
 
@@ -1344,13 +1460,14 @@ arrow::Status PartGroupingSetsOperator::Merge() {
       ARROW_ASSIGN_OR_RAISE(
           auto table, GroupTable::Make(SetKeys(keys_, shape_.sets[r]), aggregates_, input_width_,
                                        pool_, budget_, /*first_keys=*/true, GroupTable::kPartitions,
-                                       {.estimate = false}));
+                                       {.estimate = false}, GroupTableMode::kSeparate, profile()));
       tables_[r].push_back(std::move(table));
     }
   }
   // Partitions are disjoint: each merges the parts in part order in its own lane, every root's
   // partition p in lane p.
   PartitionLanes lanes(lanes_count, executor_, window_, budget_);
+  lanes.set_profile(profile());
   scheduler_->set_before_retry([&lanes] { lanes.Wait(); });
   arrow::Status status;
   for (int64_t index = 0; !scheduler_->done(); ++index) {
@@ -1475,7 +1592,8 @@ arrow::Status PartGroupingSetsOperator::Probe() {
         auto table,
         GroupTable::Make(SetKeys(keys_, shape.sets[s]), aggregates_, input_width_, pool_, budget_,
                          /*first_keys=*/true, GroupTable::kPartitions,
-                         {.estimate = false, .first_seen_order = !shape.rollup.empty()}));
+                         {.estimate = false, .first_seen_order = !shape.rollup.empty()},
+                         GroupTableMode::kSeparate, profile()));
     ARROW_RETURN_NOT_OK(table->MergeProjectedChunks(source, columns));
     const int64_t groups = table->num_groups();
     // The set's groups over the whole root, at the partition's ratio, and at most the root's.
@@ -1573,7 +1691,8 @@ arrow::Status PartGroupingSetsOperator::DeriveBatch(const std::vector<std::size_
     return GroupTable::Make(
         SetKeys(keys_, shape.sets[s]), aggregates_, input_width_, pool_, budget_,
         /*first_keys=*/true, GroupTable::kPartitions,
-        {.estimate = false, .first_seen_order = partial && !shape.rollup.empty()});
+        {.estimate = false, .first_seen_order = partial && !shape.rollup.empty()},
+        GroupTableMode::kSeparate, profile());
   };
   const std::size_t sets = shape.sets.size();
   std::size_t partitions = 1;
@@ -1883,7 +2002,8 @@ struct InnerSpec {
 arrow::Result<std::vector<std::unique_ptr<GroupTable>>> MakeInnerTables(const InnerSpec& spec,
                                                                         arrow::MemoryPool* pool,
                                                                         MemoryBudget* budget,
-                                                                        bool estimate) {
+                                                                        bool estimate,
+                                                                        ProfileNode* profile) {
   const KeyTableOptions key_table{.estimate = estimate};
   std::vector<std::unique_ptr<GroupTable>> tables;
   for (const plan::BoundColumn& column : spec.distinct) {
@@ -1891,13 +2011,15 @@ arrow::Result<std::vector<std::unique_ptr<GroupTable>>> MakeInnerTables(const In
     keys.push_back(column);
     ARROW_ASSIGN_OR_RAISE(auto table,
                           GroupTable::Make(std::move(keys), {}, spec.width, pool, budget,
-                                           /*first_keys=*/false, kTwoLevelPartitions, key_table));
+                                           /*first_keys=*/false, kTwoLevelPartitions, key_table,
+                                           GroupTableMode::kSeparate, profile));
     tables.push_back(std::move(table));
   }
   if (!spec.plain.empty()) {
     ARROW_ASSIGN_OR_RAISE(auto table,
                           GroupTable::Make(spec.keys, spec.plain, spec.width, pool, budget,
-                                           /*first_keys=*/false, kTwoLevelPartitions, key_table));
+                                           /*first_keys=*/false, kTwoLevelPartitions, key_table,
+                                           GroupTableMode::kSeparate, profile));
     tables.push_back(std::move(table));
   }
   return tables;
@@ -2061,8 +2183,8 @@ arrow::Status PartTwoLevelAggregateOperator::Aggregate() {
                     int64_t i, const std::atomic<bool>& stop) -> arrow::Result<PartTables> {
       const ProfileTimer part_time(profile, "part_time");
       auto part = std::make_shared<InnerPart>();
-      ARROW_ASSIGN_OR_RAISE(
-          part->tables, MakeInnerTables(*spec, part_ctx.pool, part_ctx.budget, /*estimate=*/true));
+      ARROW_ASSIGN_OR_RAISE(part->tables, MakeInnerTables(*spec, part_ctx.pool, part_ctx.budget,
+                                                          /*estimate=*/true, profile));
       ARROW_RETURN_NOT_OK(RunPart(
           *pipeline, first + i, part_ctx, stop, [&](const Batch& batch) -> arrow::Result<bool> {
             ARROW_ASSIGN_OR_RAISE(const auto rows, Materialize(batch, part_ctx.pool));
@@ -2084,14 +2206,17 @@ arrow::Status PartTwoLevelAggregateOperator::Aggregate() {
       }
       return part;
     };
-    return std::make_unique<PartScheduler<PartTables>>(count, std::move(task), executor_, window_,
-                                                       budget_);
+    auto scheduler = std::make_unique<PartScheduler<PartTables>>(count, std::move(task), executor_,
+                                                                 window_, budget_);
+    scheduler->set_profile(profile());
+    return scheduler;
   };
 
   // Per inner table, one merged table per partition.
   tables_.clear();
   for (std::size_t p = 0; p < kTwoLevelPartitions; ++p) {
-    ARROW_ASSIGN_OR_RAISE(auto made, MakeInnerTables(*spec, pool_, budget_, /*estimate=*/false));
+    ARROW_ASSIGN_OR_RAISE(auto made,
+                          MakeInnerTables(*spec, pool_, budget_, /*estimate=*/false, profile()));
     tables_.resize(made.size());
     for (std::size_t t = 0; t < made.size(); ++t) {
       tables_[t].push_back(std::move(made[t]));
@@ -2116,6 +2241,8 @@ arrow::Status PartTwoLevelAggregateOperator::Aggregate() {
   if (keys_.empty()) {
     // The one outer group is heavy: every table spreads its groups by the hash of its column.
     ARROW_ASSIGN_OR_RAISE(heavy_, KeyHashes(arrow::compute::ExecBatch({}, 1)));
+    TraceChoice(profile(), "runtime", "distinct_skew", plan::TraceOutcome::kApplied, "global_group",
+                {{"sample_parts", sample}});
   } else {
     HeavyHitters summary(kHeavyCounters);
     for (const PartTables& part : sampled) {
@@ -2125,6 +2252,14 @@ arrow::Status PartTwoLevelAggregateOperator::Aggregate() {
       part->key_hashes = {};
     }
     heavy_ = summary.Above(kHeavyShare);
+    TraceChoice(profile(), "runtime", "distinct_skew",
+                heavy_.empty() ? plan::TraceOutcome::kRejected : plan::TraceOutcome::kApplied,
+                heavy_.empty() ? "no_heavy_keys" : "spread_heavy_keys",
+                {{"sample_parts", sample},
+                 {"sampled", summary.count()},
+                 {"counters", kHeavyCounters},
+                 {"share_denominator", 2 * kTwoLevelPartitions},
+                 {"heavy_keys", heavy_.size()}});
     if (profile() != nullptr) {
       profile()->Add("sample_parts", MetricUnit::kCount, sample);
       profile()->Add("heavy_keys", MetricUnit::kCount, static_cast<int64_t>(heavy_.size()));
@@ -2139,6 +2274,7 @@ arrow::Status PartTwoLevelAggregateOperator::Aggregate() {
   // Every part merges in part order, each partition in its own lane: the sample's parts, then the
   // others, partitioned on their workers.
   PartitionLanes lanes(kTwoLevelPartitions, executor_, window_, budget_);
+  lanes.set_profile(profile());
   int64_t index = 0;
   arrow::Status status;
   for (PartTables& part : sampled) {
@@ -2335,7 +2471,8 @@ arrow::Status PartTopNOperator::Open(ExecContext& ctx) {
       }
       const std::optional<plan::PartStats> stats = pruning->table->part_stats(
           (*pruning->parts)[static_cast<std::size_t>(part)], pruning->field);
-      if (worst.has_value() && stats.has_value() && !PartMayBeat(*stats, keys.front(), *worst)) {
+      if (worst.has_value() && stats.has_value() &&
+          !PartMayBeat(*stats, keys.front(), *worst, profile)) {
         if (profile != nullptr) {
           profile->Add("pruned", MetricUnit::kCount, 1);
         }
@@ -2356,6 +2493,7 @@ arrow::Status PartTopNOperator::Open(ExecContext& ctx) {
   };
   scheduler_ = std::make_unique<PartScheduler<PartBuffer>>(
       num_parts_, std::move(task), ctx.executor, MergeWindow(ctx), ctx.budget);
+  scheduler_->set_profile(profile());
   return arrow::Status::OK();
 }
 

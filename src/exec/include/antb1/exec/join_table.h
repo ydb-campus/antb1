@@ -415,7 +415,7 @@ class JoinTable {
   // Builds the table from the parts (in part order) and each partition's runs of rows.
   arrow::Status Build(std::span<const std::shared_ptr<const JoinBuildPart>> parts,
                       const Segments& segments, int64_t min_key, int64_t max_key,
-                      arrow::internal::Executor* executor);
+                      arrow::internal::Executor* executor, ProfileNode* profile);
   arrow::Status BuildDirect(const Segments& segments, arrow::internal::Executor* executor);
   arrow::Status BuildHashed(const Segments& segments, arrow::internal::Executor* executor);
   // The directory of partition `partition` from its runs, its rows going to rows_[first, ...);
@@ -446,7 +446,8 @@ class JoinTable {
   [[nodiscard]] arrow::Status DoFind(std::span<const std::shared_ptr<arrow::Array>> keys,
                                      const arrow::BooleanArray* selection, arrow::MemoryPool* pool,
                                      std::span<JoinMatches> out, ProfileNode* profile) const;
-  arrow::Status MakeCompositeFilter(std::atomic<bool>* speculative_memory_used);
+  arrow::Status MakeCompositeFilter(std::atomic<bool>* speculative_memory_used,
+                                    ProfileNode* profile);
   // The views of chunk `chunk`'s keys.
   [[nodiscard]] std::span<const KeyView> ChunkKeys(std::uint32_t chunk) const;
   // Whether the keys of row `row` of `keys` (one view per key) equal those of build row `ref`;
@@ -488,7 +489,8 @@ class JoinTableBuilder {
   // under memory pressure). Invalid without a spec or for a negative number of parts.
   static arrow::Result<std::unique_ptr<JoinTableBuilder>> Make(
       std::shared_ptr<const JoinBuildSpec> spec, int64_t num_parts,
-      arrow::internal::Executor* executor, int64_t max_pending, MemoryBudget* budget);
+      arrow::internal::Executor* executor, int64_t max_pending, MemoryBudget* budget,
+      ProfileNode* profile = nullptr);
   JoinTableBuilder(const JoinTableBuilder&) = delete;
   JoinTableBuilder& operator=(const JoinTableBuilder&) = delete;
   JoinTableBuilder(JoinTableBuilder&&) = delete;
@@ -509,7 +511,7 @@ class JoinTableBuilder {
   // The table, once every part is added: Invalid for a second call; otherwise the build's failure
   // first (as Merged), then Invalid for a missing part; OutOfMemory past the budget.
   arrow::Result<std::shared_ptr<const JoinTable>> Finish(
-      std::atomic<bool>* speculative_memory_used = nullptr);
+      std::atomic<bool>* speculative_memory_used = nullptr, ProfileNode* profile = nullptr);
 
   // A Bloom filter over the key hash of every row the parts kept, for the scan of a probe side to
   // reject rows that can match nothing (docs/adr/0029-dynamic-join-filters.md, D1). Null -- not an

@@ -30,7 +30,8 @@ class GroupingSetsOperator final : public Operator {
   GroupingSetsOperator(std::unique_ptr<Operator> input, std::vector<plan::BoundColumn> keys,
                        const std::vector<std::vector<std::size_t>>& sets,
                        std::vector<plan::AggregateCall> aggregates,
-                       std::vector<plan::GroupingCall> grouping, bool per_set = false);
+                       std::vector<plan::GroupingCall> grouping, bool per_set = false,
+                       ProfileNode* slot = nullptr);
   GroupingSetsOperator(const GroupingSetsOperator&) = delete;
   GroupingSetsOperator& operator=(const GroupingSetsOperator&) = delete;
   GroupingSetsOperator(GroupingSetsOperator&&) = delete;

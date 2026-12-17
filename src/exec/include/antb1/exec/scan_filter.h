@@ -19,6 +19,7 @@
 namespace antb1::exec {
 
 class JoinTable;
+class ProfileNode;
 
 struct PeriodRoutes {
   int64_t first;
@@ -51,7 +52,7 @@ std::shared_ptr<const plan::ScanFilter> MakePeriodScanFilter(
 arrow::Result<std::shared_ptr<const plan::ScanFilter>> MakeScanFilter(
     const std::vector<plan::Predicate>& predicates, const arrow::Schema& schema,
     arrow::MemoryPool* pool, std::shared_ptr<std::atomic<int64_t>> dictionary_pieces = nullptr,
-    std::shared_ptr<std::atomic<int64_t>> fixed_dropped = nullptr);
+    std::shared_ptr<std::atomic<int64_t>> fixed_dropped = nullptr, ProfileNode* profile = nullptr);
 
 // The plan::ScanFilter of a hash join's key filter over field `column` of the scan
 // (docs/adr/0029-dynamic-join-filters.md, D1): it clears the rows whose key the build certainly

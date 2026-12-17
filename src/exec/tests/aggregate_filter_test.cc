@@ -85,6 +85,7 @@ std::shared_ptr<MemoryTable> Dimension() {
 
 struct Run {
   std::shared_ptr<arrow::Table> rows;
+  std::vector<std::string_view> filter_reasons;
   int64_t dropped = 0;             // the rows every key filter of the plan rejected
   std::vector<std::string> scans;  // every Scan's detail, which names the column of its candidate
 };
@@ -92,9 +93,14 @@ struct Run {
 // Every Scan's detail, which carries the column a key filter could be applied to (`explain
 // --physical`): the one way to tell *which* join's keys reached a scan when a plan has more than
 // one.
-void ScansIn(const ProfileNode& node, std::vector<std::string>& out) {
+void ScansIn(const ProfileNode& node, Run& out) {
   if (node.name() == "Scan") {
-    out.push_back(node.detail());
+    out.scans.push_back(node.detail());
+  }
+  for (const auto& event : node.choices()->decisions) {
+    if (event.rule == "group_filter") {
+      out.filter_reasons.push_back(event.reason);
+    }
   }
   for (const ProfileNode* child : node.children()) {
     ScansIn(*child, out);
@@ -118,14 +124,14 @@ int64_t DroppedIn(const ProfileNode& node) {
 }
 
 arrow::Result<Run> ExecutePlan(const plan::LogicalPlan& plan) {
-  ProfileNode profile;
+  ProfileNode profile(true);
   ARROW_ASSIGN_OR_RAISE(std::unique_ptr<Operator> op, BuildPhysicalPlan(plan, &profile));
   MemoryBudget budget(int64_t{1024} * 1024 * 1024);
   ExecContext ctx{.pool = arrow::default_memory_pool(), .budget = &budget};
   ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Table> rows, Drain(*op, ctx));
-  std::vector<std::string> scans;
-  ScansIn(profile, scans);
-  return Run{.rows = std::move(rows), .dropped = DroppedIn(profile), .scans = std::move(scans)};
+  Run result{.rows = std::move(rows), .dropped = DroppedIn(profile)};
+  ScansIn(profile, result);
+  return result;
 }
 
 arrow::Result<Run> Execute(std::string_view sql, const std::shared_ptr<MemoryTable>& facts,
@@ -302,6 +308,9 @@ TEST_F(AggregateFilterTest, FiltersTheAggregatesInputAndKeepsTheAnswer) {
   auto without = Execute(kAggregateUnderJoin, few, Dimension());
   ASSERT_TRUE(without.ok()) << without.status().ToString();
 
+  EXPECT_TRUE(std::ranges::contains(with->filter_reasons, "group_key"));
+  EXPECT_TRUE(std::ranges::contains(with->filter_reasons, "row_filter"));
+  EXPECT_TRUE(std::ranges::contains(without->filter_reasons, "build_share"));
   EXPECT_GT(with->dropped, 0) << "the filter reached the aggregate's input";
   EXPECT_EQ(without->dropped, 0) << "and is not attached when the build is too large a share";
   ASSERT_NE(with->rows, nullptr);
@@ -357,6 +366,7 @@ TEST_F(AggregateFilterTest, YieldsToPredicatesPushedIntoTheScan) {
   facts->set_claimed_rows(20'000'000);  // the share gate would admit it
   auto run = Execute(kQuery, facts, Dimension());
   ASSERT_TRUE(run.ok()) << run.status().ToString();
+  EXPECT_TRUE(std::ranges::contains(run->filter_reasons, "pushed_predicates"));
   EXPECT_EQ(run->dropped, 0) << "the offer is not read where a scan's predicates are pushed";
 
   auto control = Execute(kQuery, Facts(), Dimension());

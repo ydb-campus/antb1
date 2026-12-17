@@ -19,7 +19,7 @@ namespace antb1::exec {
 arrow::Result<KeyIds> ConsumeDistinctKeys(const arrow::RecordBatch& rows,
                                           std::unique_ptr<KeyTable>& table,
                                           arrow::compute::ExecContext& kernels,
-                                          MemoryBudget* budget);
+                                          MemoryBudget* budget, ProfileNode* profile = nullptr);
 arrow::Result<std::shared_ptr<arrow::UInt32Array>> FirstDistinctRows(const KeyIds& ids,
                                                                      arrow::MemoryPool* pool);
 

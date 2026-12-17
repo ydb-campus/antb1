@@ -57,6 +57,7 @@
 #include "../gather.h"
 #include "../part_operators.h"
 #include "exec_test_util.h"
+#include "runtime_choice.h"
 
 namespace antb1::exec {
 namespace {
@@ -73,6 +74,13 @@ using testing::MemoryTable;
 using testing::ScriptedSource;
 using testing::Strings;
 using testing::WorkerFailingPool;
+
+bool HasChoice(const ProfileNode& profile, std::string_view rule, std::string_view reason = {}) {
+  const auto* choices = profile.choices();
+  return choices != nullptr && std::ranges::any_of(choices->decisions, [&](const auto& event) {
+           return event.rule == rule && (reason.empty() || event.reason == reason);
+         });
+}
 
 constexpr int kThreads = 4;
 
@@ -2471,6 +2479,24 @@ TEST_F(HashJoinTest, NullKeyMatrixOfEveryKind) {
   build->Release();
 }
 
+TEST_F(HashJoinTest, RecordsReassociationRowGuardAtAndAboveTheLimit) {
+  const auto schema = Int64Schema({"k"});
+  auto ctx = ContextOf(nullptr);
+  for (const int64_t limit : {2, 3}) {
+    ProfileNode profile(true);
+    const auto build = DrainedBuild(SourceOf(schema, {Int64s({1, 2, 3})}), {0}, &profile);
+    build->SetBuildRowLimit(limit);
+    const auto status = build->Prepare(ctx);
+    EXPECT_EQ(status.IsCapacityError(), limit == 2);
+    EXPECT_EQ(status.ok(), limit == 3);
+    testing::ExpectRuntimeChoice(
+        profile, "build_guard", limit == 2 ? "row_limit" : "within_limit",
+        limit == 2 ? plan::TraceOutcome::kRejected : plan::TraceOutcome::kApplied,
+        {{"limit", limit}, {"rows", 3}});
+    build->Release();
+  }
+}
+
 // A join whose build empties it, an inner or a semi join over a build without rows, ends the chain
 // below it: the inner join's build below it is never prepared, and the probe table is never
 // scanned. Any other kind reads on, its build prepared first: an anti join over no build row and a
@@ -2516,8 +2542,9 @@ TEST_F(HashJoinTest, EmptyBuildsDecidePerKind) {
         batches.push_back(
             Batch{.data = BatchOf(schema, {Int64s(c.keys), Int64s({0})}), .selection = nullptr});
       }
-      const auto outer =
-          DrainedBuild(c.kind, std::make_unique<ScriptedSource>(schema, std::move(batches)), {0});
+      ProfileNode profile(true);
+      const auto outer = DrainedBuild(
+          c.kind, std::make_unique<ScriptedSource>(schema, std::move(batches)), {0}, &profile);
       // The probe joins `inner` on pk = ck, then `outer` on ck.
       const PartPipeline chain = [probe_table, inner,
                                   outer](int64_t part) -> arrow::Result<std::unique_ptr<Operator>> {
@@ -2534,6 +2561,9 @@ TEST_F(HashJoinTest, EmptyBuildsDecidePerKind) {
       ASSERT_TRUE(result.ok()) << result.status().ToString();
       EXPECT_EQ(inner->table(), nullptr);  // released
       if (c.empties) {
+        testing::ExpectRuntimeChoice(profile, "empty_join", "empty_build",
+                                     plan::TraceOutcome::kApplied,
+                                     {{"rows", 0}, {"skipped_builds", 1}});
         EXPECT_EQ((*result)->num_rows(), 0);
         EXPECT_TRUE(inner_table->scanned_parts().empty());
         EXPECT_TRUE(probe_table->scanned_parts().empty());
@@ -4118,10 +4148,20 @@ TEST_F(HashJoinPlanTest, FullJoinCountsMatchesMaterializedCompositeJoin) {
   for (const auto& test : cases) {
     SCOPED_TRACE(test.expression);
     const auto from = std::format(kFrom, test.right_keys);
-    ProfileNode profile;
+    ProfileNode profile(true);
     const auto actual = run(std::format("SELECT SUM({}){}", test.expression, from), &profile);
     ASSERT_TRUE(actual.ok()) << actual.status();
     EXPECT_EQ(profile.name(), test.physical);
+    if (test.physical == "ScalarAggregate") {
+      EXPECT_TRUE(HasChoice(profile, "full_counts", "key_presence") ||
+                  HasChoice(profile, "full_counts", "indicator_case"));
+    } else {
+      EXPECT_TRUE(HasChoice(profile, "full_counts", "presence_mask"));
+      EXPECT_TRUE(HasChoice(profile, "full_counts", "count_matches"));
+      EXPECT_TRUE(
+          HasChoice(profile, "full_count_groups",
+                    test.physical == "GroupedFullJoinCounts" ? "matching_keys" : "position"));
+    }
     ProfileNode reference_profile;
     const auto reference =
         run(std::format("SELECT SUM({}), COUNT(*){}", test.expression, from), &reference_profile);
@@ -4129,6 +4169,26 @@ TEST_F(HashJoinPlanTest, FullJoinCountsMatchesMaterializedCompositeJoin) {
     EXPECT_EQ(reference_profile.name(), "ScalarAggregate");
     EXPECT_TRUE((*actual)->column(0)->Equals((*reference)->column(0)));
   }
+  // These grouped inputs still support counting, but cannot hand integer group tables
+  // directly from part pipelines to the join.
+  ASSERT_TRUE(
+      catalog.Register("mixed", MixedTable("l", 2, 6, [](int64_t i) { return i % 3; })).ok());
+  const auto check_input = [&](std::string_view input, std::string_view reason) {
+    ProfileNode profile(true);
+    const auto actual =
+        run(std::format(
+                "SELECT SUM({}) FROM ({}) l FULL JOIN (SELECT rk, rid FROM b GROUP BY rid, rk) r "
+                "ON l.lid = r.rid AND l.lk = r.rk",
+                cases.front().expression, input),
+            &profile);
+    ASSERT_TRUE(actual.ok()) << actual.status();
+    EXPECT_EQ(profile.name(), "FullJoinCounts");
+    EXPECT_TRUE(HasChoice(profile, "full_count_groups", reason));
+  };
+  check_input("SELECT lk, lid FROM mixed GROUP BY lid, lk, ls", "non_integer");
+  check_input("SELECT lk, lid FROM (SELECT lk, lid FROM a LIMIT 8) x GROUP BY lid, lk",
+              "no_pipeline");
+
   const auto& grouped = cases.front();
   auto unsupported = prepare(
       std::format("SELECT SUM({}){}", grouped.expression, std::format(kFrom, grouped.right_keys)));
@@ -4140,7 +4200,9 @@ TEST_F(HashJoinPlanTest, FullJoinCountsMatchesMaterializedCompositeJoin) {
   compute.input = Node(std::move(join));
   aggregate.input = Node(std::move(compute));
   unsupported->root = Node(std::move(aggregate));
-  const auto rejected = BuildPhysicalPlan(*unsupported);
+  ProfileNode rejected_profile(true);
+  const auto rejected = BuildPhysicalPlan(*unsupported, &rejected_profile);
+  EXPECT_TRUE(HasChoice(rejected_profile, "keep_build", "fixed_side"));
   ASSERT_FALSE(rejected.ok());
   EXPECT_TRUE(rejected.status().message().contains("FULL hash join that builds on its left input"));
 }
@@ -4274,6 +4336,13 @@ int64_t DirectBuildsIn(const ProfileNode& node) {
     found += DirectBuildsIn(*child);
   }
   return found;
+}
+
+bool HasChoiceIn(const ProfileNode& node, std::string_view rule, std::string_view reason) {
+  return HasChoice(node, rule, reason) ||
+         std::ranges::any_of(node.children(), [rule, reason](const ProfileNode* child) {
+           return HasChoiceIn(*child, rule, reason);
+         });
 }
 
 int64_t KeyFiltersIn(const ProfileNode& node) {
@@ -4961,6 +5030,29 @@ TEST_F(HashJoinPlanTest, AKeyFilterDropsProbeRowsAndKeepsTheAnswer) {
   }
 }
 
+TEST_F(HashJoinPlanTest, ExplainsWhyAnUnrequestedBuildPayloadIsRetained) {
+  const auto probe = KeyTable("p", 1, 2, [](int64_t i) { return i; });
+  const auto build = KeyTable("b", 1, 2, [](int64_t i) { return i; });
+  for (const std::string_view reason : {"width_mismatch", "foreign_id", "verify_dimension"}) {
+    SCOPED_TRACE(reason);
+    auto join = std::get<plan::JoinNode>(*JoinOf(ScanOf(probe, "p", 1), ScanOf(build, "b", 3),
+                                                 {MixedColumn("p", 0)}, {MixedColumn("b", 0)}));
+    join.needed_above = {plan::ColumnId{1}};
+    if (reason == "width_mismatch") {
+      join.right = ScanOf(build, "b");  // No IDs for the build fields.
+    } else if (reason == "foreign_id") {
+      join.needed_above = {plan::ColumnId{99}};
+    } else {
+      join.verify_dimension_business_field = 1;
+    }
+    ProfileNode profile(true);
+    auto result = RunPlan(PlanOf(Node(std::move(join)), 4), ContextOf(nullptr), &profile);
+    ASSERT_TRUE(result.ok()) << result.status();
+    EXPECT_TRUE(HasChoiceIn(profile, "build_payload", reason));
+    EXPECT_EQ(RowsOf(**result), (Rows{{"0", "0", "0", "0"}, {"1", "1", "1", "1"}}));
+  }
+}
+
 TEST_F(HashJoinPlanTest, SharedCandidateCostSelectsFusionAndKeepsOrderedSurvivors) {
   const auto schema = arrow::schema({arrow::field("k", arrow::int64())});
   const auto scan =
@@ -5008,29 +5100,51 @@ TEST_F(HashJoinPlanTest, SharedCandidateCostSelectsFusionAndKeepsOrderedSurvivor
   std::atomic<bool> used{false};
   auto ctx = ContextOf(nullptr, 1);
   ctx.shared_candidates_used = &used;
-  ProfileNode fused;
+  ProfileNode fused(true);
   auto result = RunPlan(chain(7, false), ctx, &fused);
   ASSERT_TRUE(result.ok()) << result.status();
   EXPECT_EQ(fused.name(), "SharedCandidateJoin");
+  EXPECT_TRUE(HasChoice(fused, "candidate_chain", "eligible"));
+  EXPECT_TRUE(HasChoice(fused, "shared_retention", "shared_candidates"));
   EXPECT_TRUE(used.load());
   EXPECT_EQ(RowsOf(**result), expected);
 
   ctx.shared_candidates_used = nullptr;
-  ProfileNode fallback;
+  ProfileNode fallback(true);
   auto separate = RunPlan(chain(7, false), ctx, &fallback);
   ASSERT_TRUE(separate.ok()) << separate.status();
   ASSERT_NE(fallback.fallback_plan(), nullptr);
   EXPECT_EQ(fallback.fallback_plan()->name(), "RightJoin");
+  EXPECT_TRUE(HasChoice(fallback, "shared_retention", "independent_candidates"));
+  ASSERT_NE(fallback.choices(), nullptr);
+  EXPECT_EQ(fallback.choices()->retry_reason, "separate_candidates");
   EXPECT_EQ(RowsOf(**separate), expected);
 
   ctx.shared_candidates_used = &used;
   for (const auto estimate : {std::optional<int64_t>{}, std::optional<int64_t>{1}}) {
     used.store(false);
-    ProfileNode declined;
+    ProfileNode declined(true);
     auto rows = RunPlan(chain(estimate, false), ctx, &declined);
     ASSERT_TRUE(rows.ok()) << rows.status();
     EXPECT_EQ(declined.name(), "RightJoin");
+    EXPECT_EQ(HasChoice(declined, "candidate_chain", "unknown_candidates"), !estimate);
     EXPECT_FALSE(used.load());
+    EXPECT_EQ(RowsOf(**rows), expected);
+  }
+
+  // Both variants preserve the matches. A guard or an unestimated probe join
+  // prevents the outer semi join from sharing the candidate table.
+  for (const bool guarded : {false, true}) {
+    auto outer = std::get<plan::JoinNode>(*chain(7, false).root);
+    if (guarded) {
+      outer.build_row_limit = 7;
+    } else {
+      outer.right = JoinOf(outer.right, scan("valid", 5, {{2, 4, 5}}), {key(4)}, {key(5)});
+    }
+    ProfileNode declined(true);
+    auto rows = RunPlan(PlanOf(Node(std::move(outer)), 1), ctx, &declined);
+    ASSERT_TRUE(rows.ok()) << rows.status();
+    EXPECT_TRUE(HasChoice(declined, "candidate_chain", guarded ? "guarded" : "unknown_probe_rows"));
     EXPECT_EQ(RowsOf(**rows), expected);
   }
 
@@ -5288,18 +5402,33 @@ TEST_F(HashJoinPlanTest, FusedSemiAntiKeepsAnExistsMatchUntilARestrictedMatchRej
       .build = BuildSide::kLeft};
   const auto pool = MakeThreadPool();
   for (auto* executor : Executors(pool.get())) {
-    ProfileNode fused;
+    ProfileNode fused(true);
     auto result = RunPlan(PlanOf(Node(anti), 2), ContextOf(executor, 1), &fused);
     ASSERT_TRUE(result.ok()) << result.status();
     EXPECT_EQ(fused.name(), "FusedSemiAntiJoin");
+    EXPECT_TRUE(HasChoice(fused, "fusion", "same_probe"));
     EXPECT_NE(fused.detail().find("done > due"), std::string::npos);
     EXPECT_EQ(RowsOf(**result), (Rows{{"2", "10"}, {"2", "10"}}));
   }
+  // A later semi join must leave the existing fused probe intact.
+  auto outer = std::get<plan::JoinNode>(*semi);
+  outer.left = Node(anti);
+  outer.right = ScanOf(activity, "confirm", 23);
+  outer.keys.front().right = column(0, 23, "ticket", LogicalType::kBigInt);
+  outer.residual.clear();
+  ProfileNode nested(true);
+  auto confirmed = RunPlan(PlanOf(Node(std::move(outer)), 2), ContextOf(nullptr), &nested);
+  ASSERT_TRUE(confirmed.ok()) << confirmed.status();
+  EXPECT_TRUE(HasChoice(nested, "candidate_chain", "prefer_fusion"));
+  EXPECT_EQ(RowsOf(**confirmed), (Rows{{"2", "10"}, {"2", "10"}}));
+
   const auto check_declined = [](const plan::JoinNode& join) {
-    ProfileNode profile;
+    ProfileNode profile(true);
     auto rows = RunPlan(PlanOf(Node(join), 2), ContextOf(nullptr, 1), &profile);
     ASSERT_TRUE(rows.ok()) << rows.status();
     EXPECT_EQ(profile.name(), "RightJoin");
+    EXPECT_TRUE(HasChoice(profile, "fusion"));
+    EXPECT_FALSE(HasChoice(profile, "fusion", "same_probe"));
   };
   auto guarded = anti;
   auto probe_filter = std::get<plan::FilterNode>(*restricted);
@@ -5354,28 +5483,55 @@ TEST_F(HashJoinPlanTest, FusedSemiAntiKeepsAnExistsMatchUntilARestrictedMatchRej
 TEST_F(HashJoinPlanTest, SparseDirectBuildFiltersPayloadAtTheScan) {
   const auto probe = MixedTable("p", 2, 120, [](int64_t i) { return i % 80; });
   const auto build = MixedTable("b", 1, 5, [](int64_t i) { return i * 16; });
-  ProfileNode profile;
+  ProfileNode profile(true);
   const auto plan = PlanOf(
       JoinOf(ScanOf(probe, "p"), ScanOf(build, "b"), {MixedColumn("p", 0)}, {MixedColumn("b", 0)}),
       6);
-  auto result = RunPlan(plan, ContextOf(nullptr), &profile);
+  auto op = BuildPhysicalPlan(plan, &profile);
+  ASSERT_TRUE(op.ok()) << op.status();
+  // Building the schema sample cannot yet tell whether a filter will be published.
+  EXPECT_TRUE(HasChoiceIn(profile, "scan_candidate", "row_filter_or_part_skip"));
+  EXPECT_FALSE(HasChoiceIn(profile, "key_scan", {}));
+  auto result = Drain(**op, ContextOf(nullptr));
   ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_TRUE(HasChoiceIn(profile, "key_scan", "sample_exact"));
+  EXPECT_FALSE(HasChoiceIn(profile, "key_scan", "unpublished"));
+  EXPECT_FALSE(HasChoiceIn(profile, "key_scan", "no_row_filter"));
   EXPECT_EQ(DirectBuildsIn(profile), 1);
+  EXPECT_TRUE(HasChoiceIn(profile, "join_layout", "affordable"));
+  EXPECT_TRUE(HasChoiceIn(profile, "scan_sample", "selective"));
   EXPECT_EQ(KeyFiltersIn(profile), 1);
   EXPECT_EQ(RowsOf(**result),
             ReferenceJoin(RowsOf(*probe), RowsOf(*build), {0}, {0}, BuildSide::kRight));
 }
 
+TEST_F(HashJoinPlanTest, RoutedPeriodScanOnlyUsesThePartPruningHint) {
+  const auto probe = KeyTable("p", 2, 120, [](int64_t i) { return i % 80; });
+  const auto build = KeyTable("b", 1, 5, [](int64_t i) { return i * 16; });
+  auto join = std::get<plan::JoinNode>(*JoinOf(ScanOf(probe, "p"), ScanOf(build, "b"),
+                                               {MixedColumn("p", 0)}, {MixedColumn("b", 0)}));
+  join.routes_periods = true;
+  ProfileNode profile(true);
+  auto result = RunPlan(PlanOf(Node(std::move(join)), 4), ContextOf(nullptr), &profile);
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_EQ((*result)->num_rows(), 15);
+  EXPECT_EQ(probe->mapped_scans(), 2);
+  EXPECT_TRUE(HasChoiceIn(profile, "key_scan", "period_route"));
+  EXPECT_FALSE(HasChoiceIn(profile, "key_scan", "sample_exact"));
+}
+
 TEST_F(HashJoinPlanTest, SparseDirectBuildKeepsOrdinaryScanWhenTheProbeMatches) {
   const auto probe = MixedTable("p", 2, 120, [](int64_t i) { return (i % 5) * 16; });
   const auto build = MixedTable("b", 1, 5, [](int64_t i) { return i * 16; });
-  ProfileNode profile;
+  ProfileNode profile(true);
   const auto plan = PlanOf(
       JoinOf(ScanOf(probe, "p"), ScanOf(build, "b"), {MixedColumn("p", 0)}, {MixedColumn("b", 0)}),
       6);
   auto result = RunPlan(plan, ContextOf(nullptr), &profile);
   ASSERT_TRUE(result.ok()) << result.status();
   EXPECT_EQ(DirectBuildsIn(profile), 1);
+  EXPECT_TRUE(HasChoiceIn(profile, "join_layout", "affordable"));
+  EXPECT_TRUE(HasChoiceIn(profile, "scan_sample", "low_rejection"));
   EXPECT_EQ(KeyFiltersIn(profile), 0);
   EXPECT_EQ(probe->filtered_scans(), 0);
   EXPECT_EQ((*result)->num_rows(), 240);
@@ -5671,11 +5827,12 @@ TEST_F(HashJoinPlanTest, NarrowDirectBuildFiltersWidePartsThroughAnEarlierJoin) 
     };
 
     const auto probe = fact();
-    ProfileNode profile;
+    ProfileNode profile(true);
     const auto got = RunPlan(plan(probe), ContextOf(nullptr), &profile);
     ASSERT_TRUE(got.ok()) << got.status();
     EXPECT_EQ(DirectBuildsIn(profile), 2);
     EXPECT_EQ(KeyFiltersIn(profile), 1);
+    EXPECT_TRUE(HasChoiceIn(profile, "key_scan", rows_per_part == 24 ? "dense_range" : "narrow"));
     EXPECT_EQ(probe->filtered_scans(), 6);
 
     const auto control = fact();
@@ -5708,7 +5865,9 @@ TEST_F(HashJoinPlanTest, DenseRangeFromAHigherJoinKeepsEarlierJoinErrorsInTheSam
                                ScanOf(guarded, "c"), {key}, {MixedColumn("c", 0)},
                                single ? std::vector<plan::ExprPtr>{} : std::vector{residual});
     const auto outer = JoinOf(middle, ScanOf(upper, "d"), {key}, {MixedColumn("d", 0)});
-    const auto result = RunPlan(PlanOf(outer, 12), ContextOf(nullptr));
+    ProfileNode profile(true);
+    const auto result = RunPlan(PlanOf(outer, 12), ContextOf(nullptr), &profile);
+    EXPECT_TRUE(HasChoiceIn(profile, "key_scan", "error_barrier"));
     EXPECT_TRUE(result.status().IsExecutionError()) << result.status();
     if (single) {
       EXPECT_TRUE(result.status().message().contains("More than one row returned by a subquery"));
@@ -6258,7 +6417,7 @@ TEST_F(HashJoinPlanTest, PartPruningReadsOnlyTheScansOwnFilters) {
     // pid >= 28 on the probe's scan: its parts 0 to 3 (pid 0 to 27) are skipped.
     const auto p = MixedTable("p", 6, 7, ProbeKey);
     const auto b = MixedTable("b", 3, 5, key);
-    ProfileNode profile;
+    ProfileNode profile(true);
     auto result = RunPlan(
         PlanOf(JoinOf(Node(plan::FilterNode{.input = ScanOf(p, "p"),
                                             .predicates = {testing::Compare(
@@ -6267,6 +6426,8 @@ TEST_F(HashJoinPlanTest, PartPruningReadsOnlyTheScansOwnFilters) {
                6),
         ContextOf(nullptr), &profile);
     ASSERT_TRUE(result.ok()) << result.status().ToString();
+    EXPECT_TRUE(HasChoiceIn(profile, "part_predicate", "excluded_by_statistics"));
+    EXPECT_TRUE(HasChoiceIn(profile, "part_predicate", "may_match"));
     EXPECT_EQ(MetricOf(profile, "skipped"), 4);
     EXPECT_EQ(MetricOf(*profile.children()[1], "skipped"), 0);
     EXPECT_EQ(p->scanned_parts(), (std::vector<int64_t>{4, 5}));
@@ -7450,9 +7611,10 @@ TEST_F(HashJoinTest, PreservedLeftBuildKeepsMatchesAndPadsItsUnmatchedRows) {
                             .right = sorted,
                             .keys = {{.left = left_key, .right = right_key}},
                             .build = BuildSide::kLeft};
-  ProfileNode profile;
+  ProfileNode profile(true);
   const auto fallback = RunPlan(PlanOf(Node(join), 4), ContextOf(pool.get(), 3), &profile);
   ASSERT_TRUE(fallback.ok()) << fallback.status();
+  EXPECT_TRUE(HasChoice(profile, "build_right", "no_probe_pipeline"));
   EXPECT_EQ(profile.name(), "PartUnion");
   const auto children = profile.children();
   ASSERT_FALSE(children.empty());
@@ -7467,10 +7629,11 @@ TEST_F(HashJoinTest, PreservedLeftBuildKeepsMatchesAndPadsItsUnmatchedRows) {
   auto keyless = join;
   keyless.right = ScanOf(right, "r");
   keyless.keys.clear();
-  ProfileNode keyless_profile;
+  ProfileNode keyless_profile(true);
   const auto nested_loop =
       RunPlan(PlanOf(Node(keyless), 4), ContextOf(nullptr, 3), &keyless_profile);
   ASSERT_TRUE(nested_loop.ok()) << nested_loop.status();
+  EXPECT_TRUE(HasChoice(keyless_profile, "build_right", "keyless_left"));
   EXPECT_EQ((*nested_loop)->num_rows(), 15 * 56);
   EXPECT_EQ(keyless_profile.name(), "PartUnion");
 }
@@ -7678,11 +7841,13 @@ void CheckFullJoinCountsOverGroupedBatches(arrow::internal::ThreadPool* pool,
   std::atomic<bool> used = false;
   auto ctx = ContextOf(pool, 2048);
   ctx.ready_probe_used = &used;
-  ProfileNode profile;
+  ProfileNode profile(true);
   const auto actual = run("", ctx, profile);
   ASSERT_TRUE(actual.ok()) << actual.status();
   EXPECT_EQ(profile.name(), "FullJoinCounts");
   EXPECT_TRUE(used.load());
+  testing::ExpectRuntimeChoice(profile, "ready_probes", "dispatch", plan::TraceOutcome::kApplied,
+                               {{"min_rows", 512}});
   EXPECT_GT(MetricOf(profile, "parallel_probe_batches").value_or(0), 1);
   for (int i = 0; i < (*actual)->num_columns(); ++i) {
     EXPECT_TRUE((*actual)->column(i)->Equals((*reference)->column(i)));
@@ -7943,10 +8108,12 @@ void CheckGroupedLeftJoinQuantityFilter(arrow::internal::ThreadPool* pool) {
   std::atomic<bool> used = false;
   auto ctx = ContextOf(pool, 2048, &budget);
   ctx.ready_probe_used = &used;
-  ProfileNode profile;
+  ProfileNode profile(true);
   const auto result = RunPlan(plan, ctx, &profile);
   ASSERT_TRUE(result.ok()) << result.status();
   EXPECT_TRUE((*result)->Equals(**serial));
+  EXPECT_TRUE(HasChoice(*profile.Child(0), "quantity_filter", "joined_payloads"));
+  EXPECT_TRUE(HasChoice(*profile.Child(0), "quantity_group", "anti_shape"));
   const auto& lower_profile = *profile.Child(0)->Child(0)->Child(0);
   EXPECT_EQ(MetricOf(lower_profile, "quantity_filter_rows").value_or(0), 4 * 6144);
   EXPECT_EQ(MetricOf(lower_profile, "quantity_filter_kept").value_or(0), (*serial)->num_rows());
@@ -7965,9 +8132,15 @@ void CheckGroupedLeftJoinQuantityFilter(arrow::internal::ThreadPool* pool) {
     const auto expected = RunPlan(query, ContextOf(nullptr, 2048));
     ASSERT_TRUE(expected.ok()) << expected.status();
     ASSERT_GT((*expected)->num_rows(), 0);
-    ProfileNode early_profile;
+    ProfileNode early_profile(true);
     const auto actual = RunPlan(query, ctx, &early_profile);
     ASSERT_TRUE(actual.ok()) << actual.status();
+    if (filters) {
+      EXPECT_TRUE(HasChoice(*early_profile.Child(0), "quantity_group", "group_keys"));
+    }
+    if (plan_options.upper_uses_lower_key) {
+      EXPECT_TRUE(HasChoice(*early_profile.Child(0), "quantity_filter", "upper_probe_keys"));
+    }
     // Rejecting whole groups can change the aggregate's unordered output order.
     auto actual_rows = RowsOf(**actual);
     auto expected_rows = RowsOf(**expected);

@@ -142,6 +142,74 @@ class PhysicalPlannerTest : public testing::ExecTest {
   }
 };
 
+const OperatorDecision* PhysicalDecision(const ProfileNode& profile, std::string_view rule,
+                                         std::string_view reason) {
+  if (const auto* choices = profile.choices()) {
+    for (const auto& event : choices->decisions) {
+      if (event.phase == "physical" && event.rule == rule && event.reason == reason) {
+        return &event;
+      }
+    }
+  }
+  return nullptr;
+}
+
+std::optional<int64_t> Evidence(const OperatorDecision& event, std::string_view key) {
+  const auto found = std::ranges::find(event.evidence, key, &plan::TraceNumber::key);
+  return found == event.evidence.end() ? std::nullopt : std::optional(found->value);
+}
+
+TEST_F(PhysicalPlannerTest, ReportsActualBuildRetentionAndInputSource) {
+  const auto probe =
+      Node(plan::ScanNode{.table = Table(true), .fields = {0}, .ids = {ColumnId{1}}});
+  const auto build = Node(
+      plan::ScanNode{.table = Table(true), .fields = {0, 1}, .ids = {ColumnId{2}, ColumnId{3}}});
+  const plan::BoundColumn x{.index = 0, .id = ColumnId{1}};
+  const plan::BoundColumn y{.index = 0, .id = ColumnId{2}};
+  const auto sorted_build = Node(plan::SortNode{.input = build, .keys = {{.column = y}}});
+  for (const bool sorted : {false, true}) {
+    const auto& right = sorted ? sorted_build : build;
+    const auto join = Node(plan::JoinNode{.left = probe,
+                                          .right = right,
+                                          .keys = {{.left = x, .right = y, .null_equal = true}},
+                                          .needed_above = {x.id}});
+    const auto query =
+        PlanOf(Node(plan::ProjectNode{.input = join, .columns = {x}, .ids = {x.id}}));
+    ProfileNode profile(true);
+    const auto op = BuildPhysicalPlan(query, &profile);
+    ASSERT_TRUE(op.ok()) << op.status();
+    EXPECT_NE(PhysicalDecision(profile, "build_order", "hoisted"), nullptr);
+    const auto& hash = *profile.Child(1);
+    const auto* input =
+        PhysicalDecision(hash, "build_input", sorted ? "drain_input" : "gather_parts");
+    ASSERT_NE(input, nullptr);
+    EXPECT_EQ(Evidence(*input, "retained"), 1);
+    EXPECT_EQ(Evidence(*input, "fields"), 2);
+    const auto* key = PhysicalDecision(hash, "build_payload", "key");
+    ASSERT_NE(key, nullptr);
+    EXPECT_EQ(Evidence(*key, "field"), 0);
+    EXPECT_EQ(Evidence(*key, "null_equal"), 1);
+    const auto* dropped = PhysicalDecision(hash, "build_payload", "dropped");
+    ASSERT_NE(dropped, nullptr);
+    EXPECT_EQ(Evidence(*dropped, "field"), 1);
+    EXPECT_NE(PhysicalDecision(hash, "pipeline_boundary", sorted ? "blocking_operator" : "scan"),
+              nullptr);
+  }
+}
+
+TEST_F(PhysicalPlannerTest, ReportsFailureOnTheOperatorThatDeclinedConstruction) {
+  const auto root = Node(plan::ScanNode{});
+  ProfileNode profile(true);
+  const auto op = BuildPhysicalPlan(PlanOf(root), &profile);
+  ASSERT_TRUE(op.status().IsInvalid());
+  const auto* event = PhysicalDecision(profile, "build_failure", "operator");
+  ASSERT_NE(event, nullptr);
+  EXPECT_EQ(event->outcome, plan::TraceOutcome::kFailed);
+  EXPECT_EQ(Evidence(*event, "kind"), Narrow<int64_t>(root->index()));
+  EXPECT_EQ(Evidence(*event, "status"), static_cast<int>(op.status().code()));
+  EXPECT_NE(PhysicalDecision(profile, "pipeline_boundary", "missing_table"), nullptr);
+}
+
 TEST_F(PhysicalPlannerTest, RowCountIsAnsweredFromMetadata) {
   const auto table = Table();
   const auto result = Run(PlanOf(Node(plan::RowCountNode{.table = table, .table_name = "t"})));
@@ -1516,9 +1584,17 @@ TEST_F(PhysicalPlannerTest, ASemiJoinWithoutAProbePipelineBuildsOnItsRightInputI
 TEST_F(PhysicalPlannerTest, TraceExplainsWhereTheChosenLeftBuildWasReversed) {
   struct Reversals final : plan::PlannerTraceSink {
     std::vector<plan::TraceEvent> events;
+    std::vector<std::string_view> refusals;
+    std::string_view kept;
     void OnEvent(const plan::TraceEvent& event) override {
       if (event.phase == "physical" && event.rule == "build_right") {
         events.push_back(event);
+      }
+      if (event.phase == "physical" && event.rule == "keep_build") {
+        kept = event.reason;
+      }
+      if (event.phase == "physical" && event.rule == "guard_refusal") {
+        refusals.push_back(event.reason);
       }
     }
   };
@@ -1545,7 +1621,11 @@ TEST_F(PhysicalPlannerTest, TraceExplainsWhereTheChosenLeftBuildWasReversed) {
     const auto physical = BuildPhysicalPlan(PlanOf(root, 4), nullptr, &trace);
     trace.Finish(physical.ok());
     ASSERT_TRUE(physical.ok()) << physical.status();
+    EXPECT_EQ(sink.refusals,
+              (std::vector<std::string_view>{"no_deferred_dimension", "no_combined_producer",
+                                             "no_joined_input"}));
     if (reason == "kept") {
+      EXPECT_EQ(sink.kept, "probe_pipeline");
       EXPECT_TRUE(sink.events.empty());
       continue;
     }
@@ -1766,10 +1846,24 @@ TEST_F(PhysicalPlannerTest, GroupedProbeRequiresBoundTypesAndIdsForEveryConjunct
     const auto second = testing::Compare(test.column, test.op, test.constant);
     const auto query =
         PlanOf(Node(plan::FilterNode{.input = join, .predicates = {positive, second}}), 3);
-    ProfileNode profile;
+    ProfileNode profile(true);
     const auto op = BuildPhysicalPlan(query, &profile);
     ASSERT_TRUE(op.ok()) << op.status();
     EXPECT_EQ(profile.name(), test.moves ? "HashJoin" : "Filter");
+    std::string_view reason = "movable";
+    if (!test.moves) {
+      reason = "aggregate_type";
+      if (test.column.id == key_id) {
+        reason = "group_key_comparison";
+      } else if (test.column.id == plan::kNoColumnId) {
+        reason = "comparison_shape";
+      }
+    }
+    const auto* event = PhysicalDecision(profile, "filter_grouped_probe", reason);
+    ASSERT_NE(event, nullptr);
+    EXPECT_EQ(event->outcome,
+              test.moves ? plan::TraceOutcome::kApplied : plan::TraceOutcome::kRejected);
+    EXPECT_EQ(Evidence(*event, "predicates"), 2);
   }
 }
 
@@ -1811,6 +1905,13 @@ TEST_F(PhysicalPlannerTest, ReassociatedAntiPreparesDimensionBeforeReturns) {
                          .right = Node(plan::ScanNode{.table = returns, .fields = {0}}),
                          .keys = {{.left = key, .right = Column(0, "k", LogicalType::kBigInt)}},
                          .prepare_probe_build_first = true});
+      ProfileNode profile(true);
+      const auto op = BuildPhysicalPlan(PlanOf(anti, 4), &profile);
+      ASSERT_TRUE(op.ok()) << op.status();
+      const auto* order = PhysicalDecision(profile, "build_order", "probe_first");
+      ASSERT_NE(order, nullptr);
+      EXPECT_EQ(Evidence(*order, "build"), 0);
+      EXPECT_EQ(Evidence(*order, "requires"), 1);
       const auto rows = Run(PlanOf(anti, 4));
       ASSERT_NE(rows, nullptr);
       if (empty_dimension) {

@@ -1596,18 +1596,28 @@ const ProjectNode* DirectProject(const LogicalNodePtr& node) {
   return project;
 }
 
-LogicalNodePtr FilterGroupedProbe(const FilterNode& filter, GroupedProbeFilterMode mode) {
+LogicalNodePtr FilterGroupedProbe(const FilterNode& filter, GroupedProbeFilterMode mode,
+                                  std::string_view* refusal) {
+  if (refusal != nullptr) {
+    *refusal = {};
+  }
+  const auto reject = [refusal](std::string_view reason) -> LogicalNodePtr {
+    if (refusal != nullptr) {
+      *refusal = reason;
+    }
+    return {};
+  };
   const auto* join = std::get_if<JoinNode>(filter.input.get());
   if (join == nullptr || join->kind != JoinKind::kInner || !join->residual.empty() || !join->left ||
       !join->right || filter.predicates.empty()) {
-    return nullptr;
+    return reject("join_shape");
   }
   // Preserve the build and the complete aggregation. An empty build still skips this probe.
   const bool build_left = join->build == BuildSide::kLeft;
   const auto& probe = build_left ? join->right : join->left;
   const auto* group = std::get_if<GroupAggregateNode>(probe.get());
   if (group == nullptr || group->key_ids.size() != group->keys.size()) {
-    return nullptr;
+    return reject("grouped_input");
   }
   const bool physical = mode == GroupedProbeFilterMode::kPhysical;
   const auto ids = OutputIds(*probe);
@@ -1616,19 +1626,19 @@ LogicalNodePtr FilterGroupedProbe(const FilterNode& filter, GroupedProbeFilterMo
   for (auto& p : predicates) {
     if (p.kind != Predicate::Kind::kCompare || !p.column || p.other ||
         p.column->id == kNoColumnId) {
-      return nullptr;
+      return reject("comparison_shape");
     }
     const auto at = std::ranges::find(ids, p.column->id);
     if (at == ids.end()) {
-      return nullptr;
+      return reject("outside_group");
     }
     const auto slot = Narrow<std::size_t>(at - ids.begin());
     if (physical && !std::cmp_equal(p.column->index, offset + slot)) {
-      return nullptr;
+      return reject("stale_position");
     }
     if (slot < group->keys.size()) {
       if (!physical || !IsIntegerOrDateEquality(p) || p.column->type != group->keys[slot].type) {
-        return nullptr;
+        return reject("group_key_comparison");
       }
     } else {
       const auto type = group->aggregates[slot - group->keys.size()].type;
@@ -1637,11 +1647,11 @@ LogicalNodePtr FilterGroupedProbe(const FilterNode& filter, GroupedProbeFilterMo
       // when an empty join build skips the probe.
       if (p.column->type != type ||
           (p.constant.type != type && !ComparesDecimalInDouble(*p.column, p.constant))) {
-        return nullptr;
+        return reject("aggregate_type");
       }
     }
     if (!ToArrowScalar(p.constant).ok()) {
-      return nullptr;
+      return reject("invalid_constant");
     }
     p.column->index = Narrow<int>(slot);
   }

@@ -30,6 +30,8 @@ class ExecContext;
 
 namespace antb1::exec {
 
+class ProfileNode;
+
 // Private measurement control for ADR 0019. Ordinary operators use the separate ID/update path.
 enum class GroupTableMode : std::uint8_t { kSeparate, kBatch };
 
@@ -91,7 +93,7 @@ class GroupTable {
       std::vector<plan::BoundColumn> keys, std::vector<plan::AggregateCall> aggregates,
       int input_width, arrow::MemoryPool* pool, MemoryBudget* budget, bool first_keys = true,
       std::size_t partitions = kPartitions, const KeyTableOptions& key_table = {},
-      GroupTableMode mode = GroupTableMode::kSeparate);
+      GroupTableMode mode = GroupTableMode::kSeparate, ProfileNode* profile = nullptr);
   // Fixed-key batch program with query-budgeted per-table metadata for matched local layouts.
   static arrow::Result<std::unique_ptr<GroupTable>> MakeLocal(
       const std::vector<plan::BoundColumn>& keys, const std::vector<plan::AggregateCall>& calls,
@@ -357,9 +359,11 @@ class CardinalityLocalGroups {
   arrow::Status Consume(const arrow::RecordBatch& rows,
                         const arrow::BooleanArray* selection = nullptr,
                         std::chrono::nanoseconds* dispatch_elapsed = nullptr,
-                        std::chrono::nanoseconds* promotion_elapsed = nullptr);
+                        std::chrono::nanoseconds* promotion_elapsed = nullptr,
+                        ProfileNode* profile = nullptr);
   arrow::Status Finish(std::unique_ptr<GroupTable>& single,
-                       std::unique_ptr<PartitionedGroupTables>& partitioned);
+                       std::unique_ptr<PartitionedGroupTables>& partitioned,
+                       ProfileNode* profile = nullptr);
   [[nodiscard]] bool promoted() const { return promoted_groups_ != 0; }
   [[nodiscard]] std::uint32_t promoted_groups() const { return promoted_groups_; }
   [[nodiscard]] std::uint64_t num_groups() const;

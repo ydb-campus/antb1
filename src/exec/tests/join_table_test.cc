@@ -36,6 +36,7 @@
 #include "../group_table.h"
 #include "../partition_lanes.h"
 #include "exec_test_util.h"
+#include "runtime_choice.h"
 
 namespace antb1::exec {
 namespace {
@@ -694,7 +695,7 @@ TEST_F(JoinTableTest, CompositeFilterKeepsDuplicateMatchesAndRespectsSelection) 
   expected[103] = {2};
   expected[104] = {3};
   const Probe probe{.keys = {Int32s(first), Int32s(second)}, .selection = Bools(selected)};
-  ProfileNode profile;
+  ProfileNode profile(true);
   EXPECT_EQ(MatchIds(**table, FindAll(**table, probe, arrow::default_memory_pool(), &profile)),
             expected);
   const auto metrics = profile.metrics();
@@ -702,15 +703,21 @@ TEST_F(JoinTableTest, CompositeFilterKeepsDuplicateMatchesAndRespectsSelection) 
       std::ranges::find(metrics, "composite_filter_rejected", &ProfileMetric::name);
   ASSERT_NE(rejected, metrics.end());
   EXPECT_GT(rejected->value, 0);
+  testing::ExpectRuntimeChoice(profile, "composite_filter", "selective",
+                               plan::TraceOutcome::kApplied, {{"min_samples", 8}});
 
   const auto bypassed = [&](const Probe& input, const Ids& matches) {
-    ProfileNode skipped;
+    ProfileNode skipped(true);
     EXPECT_EQ(MatchIds(**table, FindAll(**table, input, arrow::default_memory_pool(), &skipped)),
               matches);
     const auto counts = skipped.metrics();
     ASSERT_EQ(counts.size(), 1U);
     EXPECT_EQ(counts.front().name, "composite_filter_bypassed_batches");
     EXPECT_EQ(counts.front().value, 1);
+    if (input.selection == nullptr) {
+      testing::ExpectRuntimeChoice(skipped, "composite_filter", "low_rejection",
+                                   plan::TraceOutcome::kRejected, {{"min_rejected", 24}});
+    }
   };
   bypassed({.keys = {Int32s(std::vector<std::optional<int32_t>>(kRows, 1)),
                      Int32s(std::vector<std::optional<int32_t>>(kRows, 2))},

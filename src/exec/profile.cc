@@ -11,17 +11,57 @@
 
 namespace antb1::exec {
 
+void ProfileNode::RecordChoice(std::string_view phase, std::string_view rule,
+                               plan::TraceOutcome outcome, std::string_view reason,
+                               plan::PlannerTrace::Facts facts) noexcept {
+  // A plan may open thousands of identical part operators. Group equal measurements
+  // and bound distinct observations without retaining a worker's input or sink.
+  constexpr std::size_t kMaxChoices = 128;
+  if (!choices_ || (!choices_->selected_rule.empty() && choices_->selected_rule != rule)) {
+    return;
+  }
+  try {
+    const std::scoped_lock lock(mutex_);
+    auto& records = choices_->decisions;
+    for (auto& record : records) {
+      if (record.rule == rule && record.phase == phase && record.reason == reason &&
+          record.outcome == outcome &&
+          std::ranges::equal(record.evidence, facts, [](const auto& a, const auto& b) {
+            return a.key == b.key && a.value == b.value;
+          })) {
+        ++record.occurrences;
+        return;
+      }
+    }
+    if (records.size() == kMaxChoices) {
+      ++choices_->dropped;
+      return;
+    }
+    records.push_back(
+        {.phase = phase, .rule = rule, .outcome = outcome, .reason = reason, .evidence = facts});
+  } catch (...) {
+    lost_.fetch_add(1, std::memory_order_relaxed);
+  }
+}
+
+std::unique_ptr<ProfileNode> ProfileNode::NewProfile() const {
+  if (choices_) {
+    return std::make_unique<ProfileNode>(true, choices_->selected_rule);
+  }
+  return std::make_unique<ProfileNode>();
+}
+
 ProfileNode* ProfileNode::Child(std::size_t index) {
   const std::scoped_lock lock(mutex_);
   while (children_.size() <= index) {
-    children_.push_back(std::make_unique<ProfileNode>(choices_ != nullptr));
+    children_.push_back(NewProfile());
   }
   return children_[index].get();
 }
 
 ProfileNode* ProfileNode::Park() {
   const std::scoped_lock lock(mutex_);
-  parked_.push_back(std::make_unique<ProfileNode>(choices_ != nullptr));
+  parked_.push_back(NewProfile());
   return parked_.back().get();
 }
 

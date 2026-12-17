@@ -33,6 +33,7 @@
 
 #include "../group_table.h"
 #include "exec_test_util.h"
+#include "runtime_choice.h"
 
 namespace antb1::exec {
 namespace {
@@ -693,6 +694,21 @@ TEST_P(KeyTableTest, StringIdsAndUniquesOwnTheirMemoryAcrossPromotionAndDestruct
 }
 
 class PackedStringKeyTableTest : public testing::ExecTest {};
+
+TEST_F(PackedStringKeyTableTest, RecordsPackingAndPromotionWithoutKeyValues) {
+  ProfileNode profile(true);
+  arrow::compute::ExecContext ctx;
+  auto table = MakeKeyTable({arrow::binary()}, &ctx, {}, nullptr, &profile);
+  ASSERT_TRUE(table.ok()) << table.status();
+  Expected expected;
+  ASSERT_NO_FATAL_FAILURE(ConsumeAndCheck(**table, BatchOf({StringKeys({"ab"})}), expected));
+  ASSERT_NO_FATAL_FAILURE(
+      ConsumeAndCheck(**table, BatchOf({StringKeys({"longer than seven"})}), expected));
+  testing::ExpectRuntimeChoice(profile, "key_table", "packed_strings", plan::TraceOutcome::kApplied,
+                               {{"keys", 1}});
+  testing::ExpectRuntimeChoice(profile, "key_table", "unpackable_value",
+                               plan::TraceOutcome::kApplied, {{"groups", 1}});
+}
 
 TEST_F(PackedStringKeyTableTest, FailedPromotionPreservesKeysAndReleasesAllocations) {
   constexpr std::int64_t kLimit = std::int64_t{4} * 1024 * 1024;
