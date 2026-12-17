@@ -1947,7 +1947,12 @@ TEST(PostUnnestingSearchTest, RetriesWhenOnlyOneReaderCanReorderASharedAggregate
   ASSERT_TRUE(retry.ok()) << retry.status();
   EXPECT_EQ(Explain(*retry), Explain(*winner));
   EXPECT_EQ(trace.trials, 2U);
-  EXPECT_NE(events.Find("trial", "lost_consumer"), nullptr);
+  const auto* lost = events.Find("trial", "lost_consumer");
+  ASSERT_NE(lost, nullptr);
+  EXPECT_TRUE(std::ranges::any_of(events.events, [&](const TraceEvent& event) {
+    return event.rule == "select_producer" && event.reason == "structural" &&
+           event.trial_id == lost->trial_id && event.event_id < lost->event_id;
+  }));
   ExpectSearchDiagnostics(events, trace, stats);
 }
 

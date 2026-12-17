@@ -231,7 +231,7 @@ bool PlannerTrace::Selected(std::string_view rule) const {
 
 void PlannerTrace::Decision(std::string_view phase, std::string_view rule, TraceOutcome outcome,
                             std::string_view reason, Facts facts) {
-  if (WantsDecisions() && Selected(rule)) {
+  if (WantsDecision(rule)) {
     Summary(phase, rule, outcome, reason, facts);
   }
 }

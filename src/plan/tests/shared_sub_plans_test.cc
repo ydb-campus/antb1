@@ -16,9 +16,11 @@
 #include <arrow/api.h>
 #include <gtest/gtest.h>
 
+#include "antb1/common/narrow.h"
 #include "antb1/plan/catalog.h"
 #include "antb1/plan/explain.h"
 #include "antb1/plan/logical_plan.h"
+#include "antb1/plan/planner_trace.h"
 #include "antb1/plan/table.h"
 #include "antb1/plan/types.h"
 
@@ -75,7 +77,18 @@ TEST(SharedSubPlansTest, TopNPartitionGuardNeedsProjectedComparableKeysAndAnExtr
                                           c.projection, c.order, c.limit),
                               catalog);
     ASSERT_TRUE(plan.ok()) << plan.status();
-    const auto guard = SharedPartitionTopN(Optimized(*plan));
+    const auto optimized = Optimized(*plan);
+    testing::TraceRecorder events;
+    PlannerTrace trace(events);
+    trace.Start();
+    const auto guard = SharedPartitionTopN(optimized, &trace);
+    trace.Finish(true);
+    const auto* decision = events.Find("partition_order");
+    ASSERT_NE(decision, nullptr);
+    EXPECT_EQ(decision->outcome, guard ? TraceOutcome::kApplied : TraceOutcome::kRejected);
+    EXPECT_EQ(decision->reason == "verify_boundary", guard.has_value());
+    EXPECT_NE(decision->node_id, 0U);
+    EXPECT_EQ(guard.has_value(), SharedPartitionTopN(optimized).has_value());
     if (c.slots.empty()) {
       EXPECT_FALSE(guard);
     } else if (guard) {
@@ -147,6 +160,55 @@ TEST(SharedSubPlansTest, FindsTheSubPlanTwoCteReferencesRepeat) {
                    "SELECT COUNT(*) FROM g AS a, g AS b WHERE a.k = b.k"),
             (std::vector<std::string>{"Project 2x1"}))
       << "the Project heads it, not the Scan or the GroupAggregate inside it";
+}
+
+TEST(SharedDiscoveryTraceTest, LinksTheTwoReadersAndDistinguishesStructuralFromPhysicalReuse) {
+  const auto plan = Planned(
+      "WITH g AS (SELECT i64 AS k, COUNT(*) AS n FROM t GROUP BY i64) "
+      "SELECT COUNT(*) FROM g a JOIN g b ON a.k = b.k");
+  const auto control = SharedSubPlans(plan);
+  ASSERT_EQ(control.size(), 1U);
+  testing::TraceRecorder events;
+  PlannerTrace trace(events);
+  trace.Start();
+  const auto structural = SharedSubPlans(plan, &trace);
+  const auto physical = MaterializableSubPlans(plan, false, nullptr, &trace);
+  ASSERT_EQ(structural.size(), 1U);
+  EXPECT_EQ(structural.front().members, control.front().members);
+  ASSERT_EQ(structural.front().members.size(), 2U);
+  const auto first = trace.NodeId(structural.front().members.front());
+  const auto second = trace.NodeId(structural.front().members.back());
+  trace.Finish(true);
+  EXPECT_TRUE(physical.empty());
+  const auto* selected = events.Find("select_producer", "structural");
+  ASSERT_NE(selected, nullptr);
+  EXPECT_EQ(selected->node_id, first);
+  EXPECT_EQ(testing::Fact(*selected, "members"), 2);
+  EXPECT_TRUE(std::ranges::any_of(events.events, [&](const TraceEvent& event) {
+    return event.rule == "collect" && event.reason == "equivalent" && event.node_id == second &&
+           testing::Fact(event, "representative") == Narrow<int64_t>(first);
+  }));
+  EXPECT_NE(events.Find("result", "small_input"), nullptr);
+  EXPECT_NE(events.Find("select_producer", "no_strategy"), nullptr);
+  EXPECT_NE(events.Find("topn_build", "no_dependency"), nullptr);
+}
+
+TEST(SharedDiscoveryTraceTest, ExplainsStreamingLimitsAndHonorsRuleAndSummarySelection) {
+  const auto plan =
+      Planned("SELECT i64 FROM (SELECT i64 FROM t UNION ALL SELECT i64 FROM t) q LIMIT 3");
+  for (const auto level : {TraceLevel::kDecisions, TraceLevel::kSummary}) {
+    testing::TraceRecorder events;
+    PlannerTrace trace(events, {.level = level, .rule = "collect"});
+    trace.Start();
+    EXPECT_TRUE(MaterializableSubPlans(plan, false, nullptr, &trace).empty());
+    trace.Finish(true);
+    EXPECT_EQ(events.Find("collect", "streaming_limit") != nullptr,
+              level == TraceLevel::kDecisions);
+    EXPECT_EQ(events.Find("discovery"), nullptr);
+    EXPECT_EQ(events.Find("equivalence"), nullptr);
+    EXPECT_EQ(events.Find("topn_build"), nullptr);
+    EXPECT_EQ(events.events.back().reason, "completed");
+  }
 }
 
 // The case exact structural equality misses, and the one this ADR was amended for: two sub-plans
@@ -268,6 +330,50 @@ TEST(SharedSubPlansTest, WindowSharingRequiresMatchingPeerAndPartitionRules) {
                              "RANK() OVER (PARTITION BY i16,i32 ORDER BY i64)"));
 }
 
+TEST(SharedEquivalenceTraceTest, WindowProofsBelongToTheWindowBeingCompared) {
+  const auto catalog = MakeCatalog();
+  struct Case {
+    std::string_view expression;
+    std::string_view reason;
+    TraceOutcome outcome;
+  };
+  for (const auto& test :
+       {Case{"RANK() OVER (PARTITION BY i32 ORDER BY i64)", "rank", TraceOutcome::kApplied},
+        Case{"COUNT(*) OVER ()", "count", TraceOutcome::kApplied},
+        Case{"SUM(i32) OVER ()", "narrow_summand", TraceOutcome::kApplied},
+        Case{"AVG(d) OVER ()", "unsafe_accumulation", TraceOutcome::kRejected},
+        Case{"MIN(d) OVER ()", "floating_extremum", TraceOutcome::kRejected},
+        Case{"MAX(s) OVER ()", "string_extremum", TraceOutcome::kRejected},
+        Case{"SUM(i32) OVER (ORDER BY i64 ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)",
+             "requires_implicit_partition", TraceOutcome::kRejected},
+        Case{"COUNT(*) OVER ()", "windows_disabled", TraceOutcome::kSkipped}}) {
+    SCOPED_TRACE(test.expression);
+    const auto plan = BindSql(std::format("SELECT {} AS w FROM t", test.expression), catalog);
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    testing::TraceRecorder sink;
+    PlannerTrace trace(sink);
+    trace.Start();
+    const bool enabled = test.outcome != TraceOutcome::kSkipped;
+    EXPECT_TRUE(MaterializableIndependentSubPlans(*plan, {}, enabled, &trace).empty());
+    trace.Finish(true);
+    const auto* proof = sink.Find("window_eligibility", test.reason);
+    ASSERT_NE(proof, nullptr);
+    EXPECT_EQ(proof->phase, "sharing");
+    EXPECT_EQ(proof->outcome, test.outcome);
+    EXPECT_NE(proof->node_id, 0U);
+    if (enabled) {
+      EXPECT_EQ(testing::Fact(*proof, "call"), 0);
+      EXPECT_GT(testing::Fact(*proof, "input_node_id").value_or(0), 0);
+      const auto* key =
+          sink.Find("equivalence", test.outcome == TraceOutcome::kApplied ? "window_origins"
+                                                                          : "ineligible_window");
+      ASSERT_NE(key, nullptr);
+      EXPECT_EQ(key->node_id, proof->node_id);
+      EXPECT_EQ(key->outcome, test.outcome);
+    }
+  }
+}
+
 // Three references give one group of three, not three groups of two.
 TEST(SharedSubPlansTest, GroupsEveryMemberTogether) {
   EXPECT_EQ(Groups("WITH g AS (SELECT i64 AS k, COUNT(*) AS n FROM t GROUP BY i64) "
@@ -297,8 +403,28 @@ TEST(SharedSubPlansTest, CostsRepeatedAggregatesByTheInputWorkTheyAvoid) {
     EXPECT_EQ(MaterializableSubPlans(*two).size(), rows >= 10'000'000 ? 1U : 0U);
     const auto shared = MaterializableSubPlans(*three);
     ASSERT_EQ(shared.size(), rows >= 5'000'000 ? 1U : 0U);
+    testing::TraceRecorder sink;
+    PlannerTrace trace(sink);
+    trace.Start();
+    const auto traced = MaterializableSubPlans(*three, false, nullptr, &trace);
+    trace.Finish(true);
+    ASSERT_EQ(traced.size(), shared.size());
+    const auto* result = sink.Find("result", shared.empty() ? "small_input" : "fits");
+    ASSERT_NE(result, nullptr);
+    EXPECT_EQ(result->phase, "sharing");
+    EXPECT_EQ(testing::Fact(*result, "members"), 3);
+    EXPECT_EQ(testing::Fact(*result, "avoided"), 2);
+    EXPECT_EQ(testing::Fact(*result, "min_rows"), 5'000'000);
+    EXPECT_EQ(testing::Fact(*result, "input_rows"), rows);
     if (!shared.empty()) {
       EXPECT_EQ(shared.front().members.size(), 3U);
+      EXPECT_EQ(traced.front().members, shared.front().members);
+      const auto* bounds = sink.Find("bounds", "direct_fit");
+      ASSERT_NE(bounds, nullptr);
+      EXPECT_EQ(bounds->node_id, result->node_id);
+      EXPECT_EQ(testing::Fact(*bounds, "max_bytes"), kMaxSharedResultBytes);
+    } else {
+      EXPECT_EQ(sink.Find("bounds"), nullptr);
     }
   }
 }
@@ -317,9 +443,75 @@ TEST(SharedSubPlansTest, CostsARepeatedIntersectionAgainstItsFullInput) {
         "SELECT a.k FROM common_keys AS a JOIN common_keys AS b ON a.k = b.k",
         catalog);
     ASSERT_TRUE(bound.ok()) << bound.status();
-    const auto groups = MaterializableSubPlans(Optimized(*bound));
+    const auto plan = Optimized(*bound);
+    const auto groups = MaterializableSubPlans(plan);
     ASSERT_EQ(groups.size(), 1U) << "the 11-million-row bound fits for one BIGINT column";
     EXPECT_EQ(groups.front().members.size(), 2U);
+    testing::TraceRecorder sink;
+    PlannerTrace trace(sink, {.rule = "compound"});
+    trace.Start();
+    const auto traced = MaterializableSubPlans(plan, false, nullptr, &trace);
+    trace.Finish(true);
+    ASSERT_EQ(traced.size(), groups.size());
+    EXPECT_EQ(traced.front().members, groups.front().members);
+    const auto* compound = sink.Find("compound", "fits");
+    ASSERT_NE(compound, nullptr);
+    EXPECT_EQ(testing::Fact(*compound, "row_bytes"), 9);
+    EXPECT_EQ(testing::Fact(*compound, "max_rows"), kMaxSharedResultBytes / 9);
+    EXPECT_EQ(testing::Fact(*compound, "rows"), 11'000'000);
+    EXPECT_EQ(sink.Find("result"), nullptr);
+  }
+}
+
+TEST(SharedSelectionCostTraceTest, JoinRequiresReductionAndRoomForTheWidestOutput) {
+  const auto schema = arrow::schema({arrow::field("k", arrow::int64())});
+  Catalog catalog;
+  for (const auto* name : {"f", "d"}) {
+    ASSERT_TRUE(
+        catalog.Register(name, std::make_shared<testing::FakeTable>(schema, 80'000'000)).ok());
+  }
+  const auto optimized = PlanSql(
+      "SELECT n FROM (SELECT MIN(f.k) AS n FROM f JOIN d ON f.k=d.k UNION ALL "
+      "SELECT MAX(f.k) AS n FROM f JOIN d ON f.k=d.k) AS q ORDER BY n LIMIT 1",
+      catalog);
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+  // Isolate both gates from changes to the join estimator. Two BIGINTs with validity
+  // consume 18 bytes per row. The reduction gate permits up to 20 million rows.
+  constexpr int64_t kMaxRows = kMaxSharedResultBytes / 18;
+  for (const auto rows : {kMaxRows, kMaxRows + 1, int64_t{20'000'001}}) {
+    SCOPED_TRACE(rows);
+    const auto estimate = [&](const auto& self, const LogicalNodePtr& node) -> LogicalNodePtr {
+      if (const auto* join = std::get_if<JoinNode>(node.get())) {
+        auto copy = *join;
+        copy.estimate = rows;
+        return std::make_shared<const LogicalNode>(std::move(copy));
+      }
+      auto inputs = InputsOf(*node);
+      for (auto& input : inputs) {
+        input = self(self, input);
+      }
+      return inputs.empty() ? node : WithInputs(*node, std::move(inputs));
+    };
+    auto plan = *optimized;
+    plan.root = estimate(estimate, plan.root);
+    testing::TraceRecorder sink;
+    PlannerTrace trace(sink, {.rule = "join"});
+    trace.Start();
+    const auto groups = MaterializableSubPlans(plan, false, nullptr, &trace);
+    trace.Finish(true);
+    EXPECT_EQ(std::ranges::any_of(groups, &SharedSubPlan::joined_input), rows == kMaxRows);
+    const auto* join = sink.Find("join");
+    ASSERT_NE(join, nullptr) << Explain(plan);
+    EXPECT_EQ(join->phase, "sharing");
+    EXPECT_EQ(testing::Fact(*join, "rows"), rows);
+    EXPECT_EQ(testing::Fact(*join, "reduction_limit"), 20'000'000);
+    if (rows > 20'000'000) {
+      EXPECT_EQ(join->reason, "insufficient_reduction");
+    } else {
+      EXPECT_EQ(join->reason, rows == kMaxRows ? "fits" : "result_too_large");
+      EXPECT_EQ(testing::Fact(*join, "max_rows"), kMaxRows);
+      EXPECT_EQ(testing::Fact(*join, "row_bytes"), 18);
+    }
   }
 }
 
@@ -443,6 +635,13 @@ TEST(SharedSubPlansTest, BoundsUniqueJoinSharingByTheOverlapOfBigIntKeys) {
     EXPECT_EQ(std::ranges::any_of(MaterializableSubPlans(plan),
                                   &SharedSubPlan::require_unique_join_build),
               test.accepts);
+    testing::TraceRecorder sink;
+    PlannerTrace trace(sink, {.rule = "bounds"});
+    trace.Start();
+    const auto shared = MaterializableSubPlans(plan, false, nullptr, &trace);
+    trace.Finish(true);
+    EXPECT_EQ(std::ranges::any_of(shared, &SharedSubPlan::require_unique_join_build), test.accepts);
+    EXPECT_EQ(sink.Find("bounds", "unique_build") != nullptr, test.accepts);
   }
 }
 
@@ -495,6 +694,134 @@ class SharedSubPlansFilteredGroupsTest : public ::testing::Test {
 std::string BandSum(int band) {
   return BandCount(std::format("d.band={}", band), "d.band", "SUM(p.voltage*d.voltage)",
                    "packets p JOIN lookup d ON p.slot=d.slot");
+}
+
+TEST_F(SharedSubPlansFilteredGroupsTest, TraceSeparatesScanOverlapFromProducerBudget) {
+  constexpr int64_t kLow = 713'283'923;
+  constexpr int64_t kHigh = kLow + 1;
+  const auto query = BandCount(std::format("p.band={}", kLow)) + " UNION ALL " +
+                     BandCount(std::format("p.band={}", kHigh));
+  constexpr int64_t kPart = kRows / 2;
+  packets_->WithParts({kPart, kPart}).WithStats(1, 1, {.min = kHigh, .max = kHigh, .rows = kPart});
+  for (const auto& [overlap, fits] :
+       {std::pair{false, true}, std::pair{true, false}, std::pair{true, true}}) {
+    packets_->WithStats(0, 1, {.min = kLow, .max = overlap ? kHigh : kLow, .rows = kPart});
+    for (int part = 0; part < 2; ++part) {
+      packets_->WithStats(part, 0, {.min = 1, .max = fits ? 100 : kPart, .rows = kPart});
+    }
+    const auto plan = BindSql(query, catalog_);
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    const auto baseline = MaterializableSubPlans(*plan, true);
+    testing::TraceRecorder events;
+    PlannerTrace trace(events);
+    trace.Start();
+    const auto groups = MaterializableSubPlans(*plan, true, nullptr, &trace);
+    if (overlap && fits) {
+      const auto* selection = events.Find("select_producer", "combined_partitions");
+      ASSERT_NE(selection, nullptr);
+      ASSERT_FALSE(groups.empty());
+      const auto& group = groups.front();
+      ASSERT_NE(group.combined_producer, nullptr);
+      const auto producer = testing::Fact(*selection, "producer");
+      EXPECT_EQ(producer, Narrow<int64_t>(trace.NodeId(group.combined_producer)));
+      EXPECT_NE(producer, Narrow<int64_t>(trace.NodeId(group.members[group.widest])));
+    }
+    trace.Finish(true);
+    EXPECT_EQ(groups.size(), baseline.size());
+    EXPECT_EQ(std::ranges::any_of(
+                  groups, [](const auto& group) { return group.combined_producer != nullptr; }),
+              overlap && fits);
+    EXPECT_NE(events.Find("partition_pruning", "direct_scan"), nullptr);
+    const auto* readers =
+        events.Find("reader_parts", overlap ? "possible_overlap" : "disjoint_parts");
+    ASSERT_NE(readers, nullptr);
+    EXPECT_EQ(testing::Fact(*readers, "distinct_values"), 2);
+    EXPECT_EQ(testing::Fact(*readers, "lookup"), 0);
+    const auto* budget = events.Find("partition_budget");
+    ASSERT_NE(budget, nullptr);
+    EXPECT_NE(budget->node_id, 0U);
+    EXPECT_EQ(budget->node_id, readers->node_id);
+    EXPECT_EQ(testing::Fact(*budget, "max_bytes"), kMaxSharedResultBytes);
+    EXPECT_EQ(testing::Fact(*budget, "row_bytes"), 27);
+    if (overlap) {
+      const auto* scan = events.Find("partition_scan", fits ? "within_budget" : "exhausted");
+      ASSERT_NE(scan, nullptr);
+      EXPECT_EQ(testing::Fact(*scan, "remaining_groups"),
+                testing::Fact(*budget, "remaining_groups"));
+      EXPECT_EQ(budget->reason, fits ? "fits" : "result_too_large");
+    } else {
+      EXPECT_EQ(budget->reason, "reader_parts");
+    }
+    EXPECT_EQ(events.Find("partition_candidate", "combined") != nullptr, overlap && fits);
+    for (const auto& event : events.events) {
+      for (const auto& fact : event.evidence) {
+        EXPECT_NE(fact.value, kLow);
+        EXPECT_NE(fact.value, kHigh);
+      }
+    }
+  }
+}
+
+TEST_F(SharedSubPlansFilteredGroupsTest, TraceExplainsIndependentSumsAndLookupCoverage) {
+  const auto lookup = std::make_shared<testing::FakeTable>(packets_->schema(), 20);
+  ASSERT_TRUE(catalog_.Register("lookup", lookup).ok());
+  const auto query = std::format(
+      "SELECT a.n AS x,b.n AS y FROM ({}) a JOIN ({}) b "
+      "ON a.slot=b.slot ORDER BY x,y",
+      BandSum(4), BandSum(7));
+  for (const bool both : {false, true}) {
+    lookup->WithStats(0, 1, {.min = 4, .max = both ? 7 : 6, .rows = 20});
+    const auto plan = BindSql(query, catalog_);
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    testing::TraceRecorder events;
+    PlannerTrace trace(events);
+    trace.Start();
+    const auto groups = MaterializableSubPlans(*plan, false, nullptr, &trace);
+    trace.Finish(true);
+    EXPECT_EQ(std::ranges::any_of(groups, &SharedSubPlan::separate_partition_states), both);
+    const auto* states = events.Find("separate_states", "independent_sums");
+    ASSERT_NE(states, nullptr);
+    EXPECT_EQ(testing::Fact(*states, "fact_rows"), kRows);
+    const auto* readers =
+        events.Find("reader_parts", both ? "all_readers_possible" : "missing_reader");
+    ASSERT_NE(readers, nullptr);
+    EXPECT_EQ(testing::Fact(*readers, "lookup"), 1);
+    EXPECT_EQ(readers->outcome, both ? TraceOutcome::kApplied : TraceOutcome::kRejected);
+  }
+}
+
+TEST_F(SharedSubPlansFilteredGroupsTest, TraceExplainsExactPartitionsAndRollupSafety) {
+  const auto lookup = std::make_shared<testing::FakeTable>(packets_->schema(), 20);
+  lookup->WithStats(0, 0, {.min = 1, .max = 20, .rows = 20})
+      .WithStats(0, 1, {.min = 1, .max = 20, .rows = 20});
+  ASSERT_TRUE(catalog_.Register("lookup", lookup).ok());
+  for (const bool exact : {false, true}) {
+    const auto branch = [&](int band) {
+      return BandCount(std::format("d.band={}", band), "d.band",
+                       exact ? "COUNT(*)" : "SUM(p.voltage)",
+                       "packets p JOIN lookup d ON p.slot=d.slot");
+    };
+    const auto query = std::format(
+        "SELECT a.slot,a.n,b.n FROM ({}) a JOIN ({}) b "
+        "ON a.slot=b.slot ORDER BY a.slot LIMIT 2",
+        branch(4), branch(7));
+    const auto bound = BindSql(query, catalog_);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const auto plan = Optimized(*bound);
+    testing::TraceRecorder events;
+    PlannerTrace trace(events);
+    trace.Start();
+    const auto groups = MaterializableSubPlans(plan, false, nullptr, &trace);
+    trace.Finish(true);
+    EXPECT_EQ(std::ranges::any_of(
+                  groups, [](const auto& group) { return group.combined_producer != nullptr; }),
+              exact);
+    EXPECT_NE(events.Find("exact_partitions", exact ? "exact_states" : "unsafe_aggregate"),
+              nullptr);
+    const auto* rollup = events.Find("rollup");
+    ASSERT_NE(rollup, nullptr);
+    EXPECT_EQ(rollup->outcome, exact ? TraceOutcome::kApplied : TraceOutcome::kRejected);
+  }
 }
 
 TEST_F(SharedSubPlansFilteredGroupsTest, OrderedJoinSharesTwoLookupBandsWithIndependentSums) {
@@ -646,6 +973,25 @@ TEST_F(SharedSubPlansFilteredGroupsTest, PricesTheFinalOrderedOutputBeforeSharin
   const auto text = "SELECT a.n AS x,b.n AS y,c.label AS z" + expanded + " ORDER BY x,y,z";
   EXPECT_FALSE(SharesFactScan(text));
   EXPECT_TRUE(SharesFactScan(text + " LIMIT 3"));
+  const auto check_bound = [&](const std::string& sql, std::string_view reason, bool expected) {
+    const auto plan = PlanSql(sql, catalog_);
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    testing::TraceRecorder events;
+    PlannerTrace trace(events, {.rule = "ordered_output"});
+    trace.Start();
+    const auto groups = MaterializableSubPlans(*plan, false, nullptr, &trace);
+    trace.Finish(true);
+    EXPECT_EQ(std::ranges::any_of(groups, &SharedSubPlan::separate_partition_states), expected);
+    const auto* decision = events.Find("ordered_output", reason);
+    ASSERT_NE(decision, nullptr) << reason;
+    EXPECT_EQ(decision->outcome, expected ? TraceOutcome::kApplied : TraceOutcome::kRejected);
+    EXPECT_EQ(testing::Fact(*decision, "byte_cap"), kMaxSharedResultBytes);
+    EXPECT_GT(testing::Fact(*decision, "width").value_or(0), 0);
+  };
+  check_bound(fixed + pair + " ORDER BY x,y", "bound_fits", true);
+  check_bound(fixed + expanded + " ORDER BY x,y", "row_budget", false);
+  check_bound(text, "unbounded_variable_width", false);
+  check_bound(text + " LIMIT 3", "limit_fits", true);
   // The payload of a string constant is known. Count it even for a bounded result.
   const auto literal = std::format("SELECT a.n AS x,b.n AS y,'{}' AS z", std::string(4096, 'a'));
   EXPECT_TRUE(SharesFactScan(literal + expanded + " ORDER BY x,y LIMIT 3"));
@@ -797,6 +1143,16 @@ TEST_F(SharedSubPlansFilteredGroupsTest, IndependentPlanRediscoversAnOverlapping
   ASSERT_EQ(independent.size(), 1U);
   EXPECT_EQ(independent.front().combined_producer, nullptr);
   EXPECT_EQ(independent.front().members.size(), 2U);
+
+  testing::TraceRecorder events;
+  PlannerTrace trace(events);
+  trace.Start();
+  const auto excluded =
+      MaterializableIndependentSubPlans(*plan, combined.front().members, true, &trace);
+  trace.Finish(true);
+  EXPECT_TRUE(excluded.empty());
+  EXPECT_NE(events.Find("collect", "already_selected"), nullptr);
+  EXPECT_NE(events.Find("collect", "overlap"), nullptr);
 }
 
 TEST_F(SharedSubPlansFilteredGroupsTest, MapsEachReaderToItsOwnOutputKeyAndLiteral) {
@@ -1171,6 +1527,18 @@ TEST(SharedSubPlansTest, ReservesValidityBytesForNullableAggregateResults) {
   int exhausted = 0;
   EXPECT_FALSE(WorthSharing(groups.front(), exhausted));
   EXPECT_TRUE(WorthSharing(groups.front())) << "the smaller filtered result fits with validity";
+  testing::TraceRecorder sink;
+  PlannerTrace trace(sink);
+  trace.Start();
+  int remaining = kSharingEstimateBudget;
+  EXPECT_FALSE(WorthSharing(groups.front(), exhausted, &trace));
+  EXPECT_TRUE(WorthSharing(groups.front(), remaining, &trace));
+  trace.Finish(true);
+  EXPECT_NE(sink.Find("bounds", "budget_exhausted"), nullptr);
+  const auto* filtered = sink.Find("bounds", "filtered_groups");
+  ASSERT_NE(filtered, nullptr);
+  EXPECT_EQ(testing::Fact(*filtered, "max_groups"), kGroups);
+  EXPECT_EQ(testing::Fact(*filtered, "refined_max_groups"), kMaxSharedResultBytes / 36);
 }
 
 TEST(SharedSubPlansTest, RequiresTheWholeDisjunctionWithinThePlanningBudget) {
@@ -1367,6 +1735,70 @@ LogicalNodePtr JoinedOnFirst(const LogicalNodePtr& left, const LogicalNodePtr& r
           .left = BoundColumn{.id = OutputIds(*left).front(), .type = LogicalType::kBigInt},
           .right = BoundColumn{.id = OutputIds(*right).front(), .type = LogicalType::kBigInt}}},
       .span = {}});
+}
+
+TEST(SharedEquivalenceTraceTest, IneligibleChildExplainsTheParentRefusal) {
+  const auto plan = JoinOfUnions(/*swapped=*/false, /*sorted=*/true);
+  testing::TraceRecorder sink;
+  PlannerTrace trace(sink, {.rule = "equivalence"});
+  trace.Start();
+  EXPECT_EQ(MaterializableIndependentSubPlans(plan, {}, true, &trace).size(),
+            MaterializableIndependentSubPlans(plan).size());
+  trace.Finish(true);
+  const auto* barrier = sink.Find("equivalence", "ordered_output");
+  const auto* parent = sink.Find("equivalence", "ineligible_input");
+  ASSERT_NE(barrier, nullptr);
+  ASSERT_NE(parent, nullptr);
+  EXPECT_EQ(parent->outcome, TraceOutcome::kRejected);
+  EXPECT_TRUE(
+      std::cmp_equal(testing::Fact(*parent, "input_node_id").value_or(-1), barrier->node_id));
+  EXPECT_NE(parent->node_id, barrier->node_id);
+  EXPECT_NE(sink.Find("equivalence", "group_origins"), nullptr);
+  EXPECT_EQ(sink.Find("group_mapping"), nullptr);
+}
+
+TEST(SharedEquivalenceTraceTest, MapsNarrowReadersAndReportsNonNestedOutputs) {
+  for (const bool nested : {true, false}) {
+    SCOPED_TRACE(nested);
+    auto left = std::get<ScanNode>(*ScanOf("private_source", 10));
+    auto right = left;
+    right.fields = {1, 2};
+    right.ids = {ColumnId{20}, ColumnId{21}};
+    if (!nested) {
+      left.fields.push_back(0);
+      left.ids.push_back(ColumnId{11});
+    }
+    const auto plan =
+        JoinOf(Node(std::move(left)), Node(std::move(right)), ColumnId{10}, ColumnId{21});
+    testing::TraceRecorder sink;
+    PlannerTrace trace(sink, {.rule = "group_mapping"});
+    trace.Start();
+    EXPECT_TRUE(MaterializableIndependentSubPlans(plan, {}, true, &trace).empty());
+    trace.Finish(true);
+    const auto* producer = sink.Find("group_mapping", "widest");
+    if (!nested) {
+      EXPECT_EQ(producer, nullptr);
+      const auto* missing = sink.Find("group_mapping", "missing_output");
+      ASSERT_NE(missing, nullptr);
+      EXPECT_EQ(missing->outcome, TraceOutcome::kRejected);
+      EXPECT_EQ(testing::Fact(*missing, "widest"), 0);
+      EXPECT_EQ(testing::Fact(*missing, "member"), 1);
+      EXPECT_EQ(testing::Fact(*missing, "slot"), 0);
+      continue;
+    }
+    ASSERT_NE(producer, nullptr);
+    EXPECT_EQ(testing::Fact(*producer, "widest"), 1);
+    EXPECT_EQ(testing::Fact(*producer, "width"), 2);
+    EXPECT_EQ(testing::Fact(*producer, "fields"), 2);
+    const auto* slot = sink.Find("group_mapping", "remapped_slot");
+    ASSERT_NE(slot, nullptr);
+    EXPECT_NE(slot->node_id, producer->node_id);
+    EXPECT_TRUE(
+        std::cmp_equal(testing::Fact(*slot, "producer_node_id").value_or(-1), producer->node_id));
+    EXPECT_EQ(testing::Fact(*slot, "slot"), 0);
+    EXPECT_EQ(testing::Fact(*slot, "producer_slot"), 1);
+    EXPECT_EQ(sink.Find("equivalence"), nullptr);
+  }
 }
 
 enum class PeriodVariant {

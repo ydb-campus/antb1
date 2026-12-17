@@ -2365,7 +2365,7 @@ struct SharingEstimates {
 std::vector<ReusableAggregate> ReusableAggregates(const LogicalNodePtr& root,
                                                   SharingEstimates& estimates) {
   std::vector<ReusableAggregate> result;
-  for (SharedSubPlan& group : SharedSubPlans({.root = root, .output = {}})) {
+  for (SharedSubPlan& group : SharedSubPlans({.root = root, .output = {}}, estimates.trace)) {
     if (estimates.WorthHolding(group)) {
       ReusableAggregate reuse{.members = std::move(group.members), .consumers = {}};
       for (const LogicalNodePtr& member : reuse.members) {
@@ -2593,7 +2593,7 @@ LogicalNodePtr TryAggregateWindow(const LogicalNodePtr& node, const JoinNode& jo
     return reject("unsafe_residual");
   }
   if (!shared.has_value()) {
-    shared = SharedSubPlans({.root = root, .output = {}});
+    shared = SharedSubPlans({.root = root, .output = {}}, trace);
   }
   std::vector<BoundColumn> peer_columns;
   for (const auto& match : *shared) {

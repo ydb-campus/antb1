@@ -66,11 +66,12 @@ struct SharedPartitionOrder {
   std::vector<int> keys;
 };
 
-std::optional<SharedPartitionOrder> SharedPartitionTopN(const LogicalPlan& plan);
+std::optional<SharedPartitionOrder> SharedPartitionTopN(const LogicalPlan& plan,
+                                                        PlannerTrace* trace = nullptr);
 
 // Whether the ordered result can fit the guard's buffer. The caller has checked positions and
 // established FullyOrderedJoin or SharedPartitionTopN.
-bool FitsSharedOrderedOutput(const LogicalPlan& plan);
+bool FitsSharedOrderedOutput(const LogicalPlan& plan, PlannerTrace* trace = nullptr);
 
 // Index parents once so a shared producer can find restrictions common to all its readers.
 // A consumer with no restriction on a key needs its full domain.
@@ -133,7 +134,7 @@ class SharedConsumerFilters {
 // A repeated UnionAll is keyed by its inputs in order. The structural report stops at unions and
 // set operations and reports outermost matches regardless of their cost. Physical materialization
 // visits their branches and continues past matches that are ineligible.
-std::vector<SharedSubPlan> SharedSubPlans(const LogicalPlan& plan);
+std::vector<SharedSubPlan> SharedSubPlans(const LogicalPlan& plan, PlannerTrace* trace = nullptr);
 
 // The physical planner's worthwhile producers, in dependency order, including candidates inside
 // compound queries. It leaves the logical EXPLAIN's structural groups alone.
