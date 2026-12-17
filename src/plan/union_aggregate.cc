@@ -8,10 +8,12 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 #include "antb1/common/int128.h"
+#include "antb1/plan/planner_trace.h"
 
 #include "join_statistics.h"
 
@@ -196,9 +198,24 @@ bool FitsStates(const BindOptions& options, int64_t groups, std::size_t columns)
 }
 
 bool WorthSplitting(const Candidate& c, const BindOptions& options) {
-  if (options.threads < 2 || Int128{4} * c.groups > std::min<int64_t>(65536, options.batch_size) ||
-      !FitsStates(options, c.groups, c.group.aggregates.size())) {
+  const auto reject = [&](std::string_view reason) {
+    if (options.trace != nullptr) {
+      options.trace->Decision("placement", "union_split", TraceOutcome::kRejected, reason,
+                              {{"groups", c.groups},
+                               {"threads", options.threads},
+                               {"batch_size", options.batch_size},
+                               {"memory_limit", options.memory_limit.value_or(-1)}});
+    }
     return false;
+  };
+  if (options.threads < 2) {
+    return reject("single_thread");
+  }
+  if (Int128{4} * c.groups > std::min<int64_t>(65536, options.batch_size)) {
+    return reject("too_many_groups");
+  }
+  if (!FitsStates(options, c.groups, c.group.aggregates.size())) {
+    return reject("state_budget");
   }
   // Units of probe rows: charge a build row or a serial state merge four units and a task 1024.
   // Fold the largest-part limit into the quotient rather than rounding the effective workers.
@@ -215,10 +232,22 @@ bool WorthSplitting(const Candidate& c, const BindOptions& options) {
           probe + (Int128{4} * (arm.parts + Int128{1}) * c.groups) + (Int128{1024} * arm.parts);
     }
     if (split > keep) {
-      return false;
+      break;
     }
   }
-  return 5 * split <= 4 * keep;
+  const bool worth = split <= keep && 5 * split <= 4 * keep;
+  if (options.trace != nullptr) {
+    const std::string_view loss = split > keep ? "cost_exceeded" : "insufficient_margin";
+    options.trace->Decision("placement", "union_split",
+                            worth ? TraceOutcome::kApplied : TraceOutcome::kRejected,
+                            worth ? "lower_cost" : loss,
+                            {{"keep_cost", SaturatedEstimate(keep)},
+                             {"split_cost", SaturatedEstimate(split)},
+                             {"workers", workers},
+                             {"groups", c.groups},
+                             {"arms", c.arms.size()}});
+  }
+  return worth;
 }
 
 LogicalNodePtr ReplaceUnion(const LogicalNodePtr& probe, const LogicalNodePtr& arm) {
@@ -323,6 +352,11 @@ LogicalNodePtr PreSum(const Candidate& c, const BindOptions& options, ColumnId& 
     const auto& arm_key = columns[*key_slot];
     const auto domain = GroupDomain(input, arm_key.id);
     if (!domain || !FitsStates(options, *domain, measures.size())) {
+      if (options.trace != nullptr) {
+        options.trace->Decision("placement", "union_pre_sum", TraceOutcome::kRejected,
+                                domain ? "state_budget" : "unknown_domain",
+                                {{"arm", i}, {"domain", domain.value_or(-1)}});
+      }
       return nullptr;
     }
     output_groups += *domain;
@@ -349,6 +383,13 @@ LogicalNodePtr PreSum(const Candidate& c, const BindOptions& options, ColumnId& 
   }
   // Reserve a substantial reduction for the extra scan-side hash aggregation. Every emitted
   // group is a row the join still has to probe, including groups from different arms.
+  if (options.trace != nullptr) {
+    const bool worth = 8 * output_groups <= c.rows;
+    options.trace->Decision(
+        "placement", "union_pre_sum", worth ? TraceOutcome::kApplied : TraceOutcome::kRejected,
+        worth ? "reduction" : "no_reduction",
+        {{"groups", SaturatedEstimate(output_groups)}, {"rows", c.rows}, {"min_reduction", 8}});
+  }
   if (8 * output_groups > c.rows) {
     return nullptr;
   }
@@ -414,6 +455,11 @@ LogicalNodePtr RewriteUnionAggregates(const LogicalNodePtr& root, const BindOpti
   auto here = changed ? WithInputs(*root, std::move(inputs)) : root;
   if (const auto* group = std::get_if<GroupAggregateNode>(here.get())) {
     const auto c = Find(*group);
+    if (options.trace != nullptr) {
+      options.trace->Decision(
+          "placement", "union_candidate", c ? TraceOutcome::kApplied : TraceOutcome::kSkipped,
+          c ? "eligible" : "no_eligible_union", {{"node_id", options.trace->NodeId(here)}});
+    }
     if (c) {
       ColumnId tentative = last_id;
       if (auto partial = PreSum(*c, options, tentative)) {

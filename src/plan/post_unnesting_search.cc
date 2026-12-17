@@ -14,6 +14,7 @@
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/optimizer.h"
 #include "antb1/plan/plan_options.h"
+#include "antb1/plan/planner_trace.h"
 
 #include "compute_safety.h"
 #include "directed_join_search.h"
@@ -176,6 +177,7 @@ bool StartsRegion(LogicalNodePtr top) {
 // plans, reads estimates or runs a second search on a skipped branch.
 struct SearchTrace {
   JoinSearchDetails& details;
+  PlannerTrace* events;
   std::vector<std::size_t> path;
 
   JoinRegionStats& Begin(const LogicalNodePtr& node) {
@@ -184,7 +186,39 @@ struct SearchTrace {
     record.trial = details.trials;
     record.path = path;
     record.has_deferred_order = HasDeferredOrder(node);
+    if (events != nullptr) {
+      events->SetRegion(record.id);
+    }
     return record;
+  }
+
+  // This is the local decision, before sharing can restart the trial or
+  // a later failure can invalidate every replacement in this attempt.
+  void End(const LogicalNodePtr& node, const JoinRegionStats& record) const {
+    if (events == nullptr) {
+      return;
+    }
+    auto outcome = TraceOutcome::kRejected;
+    if (record.stage == "inventory") {
+      outcome = TraceOutcome::kSkipped;
+    } else if (record.stage == "cost") {
+      outcome = record.retained ? TraceOutcome::kApplied : TraceOutcome::kUnchanged;
+    }
+    events->Decision("dphyp", "region", outcome, JoinSearchReasonName(record.reason),
+                     {{"node_id", events->NodeId(node)},
+                      {"deferred", record.has_deferred_order},
+                      {"fallback", record.caused_fallback},
+                      {"inputs", record.inputs},
+                      {"joins", record.joins},
+                      {"hyperedges", record.hyperedges},
+                      {"work", record.work},
+                      {"pairs", record.pairs},
+                      {"entries", record.entries},
+                      {"initial_cost", record.initial_cost.value_or(-1)},
+                      {"best_cost", record.best_cost.value_or(-1)},
+                      {"initial_peak_bytes", record.initial_peak_bytes.value_or(-1)},
+                      {"best_peak_bytes", record.best_peak_bytes.value_or(-1)}});
+    events->SetRegion(0);
   }
 
   // Count the first structural join root per stopped branch. Do not count
@@ -199,6 +233,7 @@ struct SearchTrace {
         record.inputs = region->inputs.size();
         record.joins = region->joins.size();
       }
+      End(node, record);
       return;
     }
     // At a declined parent, skip the joins already covered by its extraction.
@@ -236,6 +271,10 @@ struct SearchTrace {
                                 .reason = reason,
                                 .has_deferred_order = deferred,
                                 .caused_fallback = deferred});
+    if (events != nullptr) {
+      events->Decision("dphyp", "barrier", TraceOutcome::kRejected, JoinSearchReasonName(reason),
+                       {{"node_id", events->NodeId(node)}, {"fallback", deferred}});
+    }
     if (deferred) {
       details.fallback_stage = "traversal";
       details.fallback_reason = reason;
@@ -360,6 +399,7 @@ struct RegionSearch {
       record->inputs = region->inputs.size();
       record->joins = region->joins.size();
     }
+    auto* events = trace != nullptr ? trace->events : nullptr;
     if (std::ranges::all_of(region->joins, [](const RegionJoin& op) {
           return op.node().kind == JoinKind::kInner;
         })) {
@@ -373,9 +413,11 @@ struct RegionSearch {
         }
         return nullptr;
       }
-      return Finish(node, SearchInnerRegion(node, *region, estimates, ratio, limits), record);
+      return Finish(node, SearchInnerRegion(node, *region, estimates, ratio, limits, events),
+                    record);
     }
-    return Finish(node, SearchDirectedRegion(node, *region, estimates, ratio, limits), record);
+    return Finish(node, SearchDirectedRegion(node, *region, estimates, ratio, limits, events),
+                  record);
   }
 
   LogicalNodePtr Attempt(const LogicalNodePtr& node, RegionEntry& entry) {
@@ -388,6 +430,7 @@ struct RegionSearch {
     auto result = TryRegion(node, &record, entry);
     record.search_ns =
         std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
+    trace->End(node, record);
     return result;
   }
 
@@ -477,9 +520,17 @@ LogicalNodePtr SearchJoinRegions(const LogicalNodePtr& root, RowEstimates& estim
     return root;
   }
   std::optional<SearchTrace> trace;
-  if (auto* details = options.join_search_details) {
+  // Direct callers can request a trace independently of benchmark diagnostics.
+  std::optional<JoinSearchDetails> local_details;
+  auto* details = options.join_search_details;
+  auto* events =
+      options.trace != nullptr && options.trace->WantsDecisions() ? options.trace : nullptr;
+  if (details == nullptr && events != nullptr) {
+    details = &local_details.emplace();
+  }
+  if (details != nullptr) {
     ++details->trials;
-    trace.emplace(*details);
+    trace.emplace(*details, events);
   }
   // Both resource settings belong to the statement. Callers can override
   // the search work and entry caps independently.

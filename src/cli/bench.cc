@@ -19,11 +19,13 @@
 #include <arrow/util/config.h>
 
 #include "antb1/cli/cli.h"
+#include "antb1/common/narrow.h"
 #include "antb1/common/version.h"
 #include "antb1/engine/session.h"
 #include "antb1/plan/join_search_details.h"
 
 #include "cli_internal.h"
+#include "trace.h"
 #include <sys/utsname.h>
 
 namespace antb1::cli {
@@ -246,7 +248,7 @@ std::string ClickBenchJson(const BenchReport& report) {
 }
 
 int RunBench(engine::Session& session, const BenchSettings& settings, BenchReport report,
-             const CliHooks& hooks, std::ostream& out, std::ostream& err) {
+             const CliHooks& hooks, std::ostream& out, std::ostream& err, TraceOutput& output) {
   std::ifstream file(settings.queries_file, std::ios::binary);
   if (!file) {
     err << std::format("antb1: io error: cannot read the query file '{}'\n", settings.queries_file);
@@ -269,9 +271,10 @@ int RunBench(engine::Session& session, const BenchSettings& settings, BenchRepor
     }
     plan::JoinSearchStats stats;
     for (int t = 0; t < settings.tries && result.error.ok(); ++t) {
+      auto recorder = output.Recorder(q + 1, Narrow<uint64_t>(t + 1));
       const double start = hooks.seconds();
-      auto answer =
-          session.Execute(queries[q], report.join_order.empty() ? nullptr : &stats, trace);
+      auto answer = session.Execute(queries[q], report.join_order.empty() ? nullptr : &stats, trace,
+                                    recorder.get());
       const double elapsed = hooks.seconds() - start;
       if (answer.ok()) {
         result.seconds.emplace_back(elapsed);
@@ -298,6 +301,10 @@ int RunBench(engine::Session& session, const BenchSettings& settings, BenchRepor
     err << line << '\n';
     report.queries.push_back(std::move(result));
   }
+  const bool traced = output.Close();
+  if (!traced) {
+    err << "antb1: io error: cannot write planner trace\n";
+  }
   if (const arrow::Status written = WriteReport(settings.out, ClickBenchJson(report), out);
       !written.ok()) {
     err << "antb1: io error: " << written.message() << '\n';
@@ -311,7 +318,10 @@ int RunBench(engine::Session& session, const BenchSettings& settings, BenchRepor
                      answered, queries.size() - answered,
                      settings.out == "-" ? "JSON on stdout" : "wrote " + settings.out,
                      report.cold ? "cold: page cache dropped before each query" : "lukewarm");
-  return first_failure.has_value() ? ExitCodeFor(*first_failure) : kExitOk;
+  if (first_failure.has_value()) {
+    return ExitCodeFor(*first_failure);
+  }
+  return traced ? kExitOk : kExitIo;
 }
 
 }  // namespace antb1::cli

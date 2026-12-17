@@ -32,7 +32,7 @@ struct InnerJoinResult {
 // For a maximal region already classified by the optimizer as all INNER.
 [[nodiscard]] InnerJoinResult SearchInnerRegion(const LogicalNodePtr& root, JoinRegion& region,
                                                 RowEstimates& estimates, int64_t build_side_ratio,
-                                                DPhypLimits limits);
+                                                DPhypLimits limits, PlannerTrace* trace = nullptr);
 
 // Search one closed inner region (ADR 0044, J4). The caller must allow reordering
 // at this boundary, including the order of its output rows. Prefer plans within the memory

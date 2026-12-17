@@ -17,6 +17,8 @@
 
 namespace antb1::plan {
 
+class PlannerTrace;
+
 // A column's value when the static aggregation below it had no input row (ADR 0041's decision 19):
 // a Constant, whose std::monostate is NULL as branch_truth.h spells it, or std::nullopt where the
 // pass does not know it.
@@ -72,6 +74,6 @@ bool SafeForEnclosingMembershipMark(const LogicalNodePtr& input,
 // `root` with every dependent join rewritten into ordinary joins, or the refusal of the first one
 // the pass does not answer (exit code 4 at the subquery's span). `root` itself when it holds none.
 arrow::Result<LogicalNodePtr> Unnest(const LogicalNodePtr& root, int64_t build_side_ratio,
-                                     UnnestReport* report = nullptr);
+                                     UnnestReport* report = nullptr, PlannerTrace* trace = nullptr);
 
 }  // namespace antb1::plan

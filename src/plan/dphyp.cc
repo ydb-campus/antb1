@@ -6,13 +6,16 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 #include "antb1/common/check.h"
 #include "antb1/common/int128.h"
 #include "antb1/common/narrow.h"
+#include "antb1/plan/planner_trace.h"
 
+#include "dphyp_trace.h"
 #include "join_cost.h"
 #include "join_graph.h"
 #include "join_statistics.h"
@@ -133,8 +136,9 @@ class PairDiscovery {
 
 class DPhypEnumerator {
  public:
-  DPhypEnumerator(const DPhypProblem& problem, DPhypLimits limits)
+  DPhypEnumerator(const DPhypProblem& problem, DPhypLimits limits, PlannerTrace* trace)
       : graph_(problem.graph),
+        trace_(trace),
         limits_(limits),
         fixed_build_(problem.fixed_build),
         model_(problem.relations, problem.keys, problem.inputs),
@@ -158,6 +162,7 @@ class DPhypEnumerator {
     for (const auto& bucket : pairs.buckets) {
       for (const auto& [left, right] : bucket) {
         if (memo_[left].cost < 0 || memo_[right].cost < 0) {
+          TraceMissingChild(trace_, left, right);
           continue;
         }
         ++result_.pairs;
@@ -173,6 +178,14 @@ class DPhypEnumerator {
       }
     }
     if (memo_.back().cost >= 0) {
+      if (trace_ != nullptr) {
+        const auto& best = memo_.back();
+        trace_->Search("dphyp", "winner", TraceOutcome::kApplied, "best_memo_entry",
+                       {{"set", memo_.size() - 1},
+                        {"left", best.split.left},
+                        {"right", best.split.right},
+                        {"cost", best.cost}});
+      }
       result_.status = DPhypStatus::kComplete;
       result_.memo = std::move(memo_);
     }
@@ -191,15 +204,28 @@ class DPhypEnumerator {
 
   bool Retain(JoinMask set, int64_t cost, DPhypSplit split) {
     DPhypEntry& entry = memo_[set];
+    const auto observe = [&](TraceOutcome outcome, std::string_view reason) {
+      if (trace_ != nullptr) {
+        trace_->Search("dphyp", "memo", outcome, reason,
+                       {{"set", set},
+                        {"left", split.left},
+                        {"right", split.right},
+                        {"cost", cost},
+                        {"previous_cost", entry.cost}});
+      }
+    };
     if (entry.cost < 0) {
       if (result_.entries == limits_.max_entries) {
         result_.status = DPhypStatus::kMemoLimit;
+        observe(TraceOutcome::kRejected, "memo_limit");
         return false;
       }
       ++result_.entries;
     } else if (entry.cost <= cost) {
+      observe(TraceOutcome::kRejected, entry.cost == cost ? "equal_cost" : "more_expensive");
       return true;  // A tie keeps the first orientation of the first winning split.
     }
+    observe(TraceOutcome::kApplied, entry.cost < 0 ? "insert" : "cheaper_plan_found");
     entry = {.cost = cost, .split = split};
     return true;
   }
@@ -214,6 +240,7 @@ class DPhypEnumerator {
   }
 
   std::span<const JoinHyperedge> graph_;
+  PlannerTrace* trace_;
   DPhypLimits limits_;
   std::optional<BuildSide> fixed_build_;
   JoinCostModel model_;
@@ -234,7 +261,7 @@ DPhypPairs DiscoverDPhypPairs(std::size_t vertices, std::span<const JoinHyperedg
 }
 
 DPhypResult SearchDPhyp(const DPhypProblem& problem, DPhypLimits limits,
-                        std::vector<DPhypSplit>* splits) {
+                        std::vector<DPhypSplit>* splits, PlannerTrace* trace) {
   if (splits != nullptr) {
     splits->clear();
   }
@@ -258,7 +285,7 @@ DPhypResult SearchDPhyp(const DPhypProblem& problem, DPhypLimits limits,
       ANTB1_CHECK((use & outside).none());
     }
   }
-  return DPhypEnumerator(problem, limits).Solve(n, splits);
+  return DPhypEnumerator(problem, limits, trace).Solve(n, splits);
 }
 
 }  // namespace antb1::plan

@@ -12,6 +12,8 @@
 // union will share (ADR 0037's PF10).
 namespace antb1::plan {
 
+class PlannerTrace;
+
 // The constant that column `id` of `node` holds in every row, typed as that column, or
 // std::nullopt where that is not certain. Found only through nodes that keep a column's value
 // (Filter, Sort, Limit, and a Compute that does not define it), an exact widening cast in a Compute
@@ -37,6 +39,7 @@ BranchTruth TruthInBranch(const UnionAllNode& node, std::size_t branch, const Pr
 // one that reads a column the union does not output, stays as it is. Reads ids, never positions;
 // running it twice changes nothing more. Sets `*pruned` if any input was ruled out, including
 // in a nested union. A cost-based retry must not reintroduce that input's unevaluated expressions.
-LogicalNodePtr FilterIntoUnionBranches(const LogicalNodePtr& root, bool* pruned = nullptr);
+LogicalNodePtr FilterIntoUnionBranches(const LogicalNodePtr& root, bool* pruned = nullptr,
+                                       PlannerTrace* trace = nullptr);
 
 }  // namespace antb1::plan

@@ -8,6 +8,10 @@
 #include "antb1/exec/profile.h"
 #include "antb1/plan/logical_plan.h"
 
+namespace antb1::plan {
+class PlannerTrace;
+}  // namespace antb1::plan
+
 namespace antb1::exec {
 
 // Builds the operator tree of an (optimized) logical plan, one operator per node: Scan ->
@@ -31,5 +35,10 @@ namespace antb1::exec {
 // under the operator that prepares it.
 arrow::Result<std::unique_ptr<Operator>> BuildPhysicalPlan(const plan::LogicalPlan& plan,
                                                            ProfileNode* profile = nullptr);
+// Keep the two-argument API usable as a DimensionPlanBuilder. The physical planner
+// uses the trace only while constructing the tree. No worker holds this pointer.
+arrow::Result<std::unique_ptr<Operator>> BuildPhysicalPlan(const plan::LogicalPlan& plan,
+                                                           ProfileNode* profile,
+                                                           plan::PlannerTrace* trace);
 
 }  // namespace antb1::exec

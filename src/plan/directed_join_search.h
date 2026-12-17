@@ -32,7 +32,8 @@ struct DirectedJoinResult {
 [[nodiscard]] DirectedJoinResult SearchDirectedRegion(const LogicalNodePtr& root,
                                                       const JoinRegion& region,
                                                       RowEstimates& estimates,
-                                                      int64_t build_side_ratio, DPhypLimits limits);
+                                                      int64_t build_side_ratio, DPhypLimits limits,
+                                                      PlannerTrace* trace = nullptr);
 
 // Search one closed, order-insensitive region containing LEFT, SEMI, ANTI, strict FULL,
 // MARK, a NULL-aware lookup or a proven scalar join (ADR 0044, J5-J8).

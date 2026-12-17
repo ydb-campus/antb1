@@ -25,6 +25,7 @@
 
 #include "../join_statistics.h"
 #include "plan_test_util.h"
+#include "trace_test_util.h"
 
 namespace antb1::plan {
 namespace {
@@ -1013,6 +1014,20 @@ TEST(UnnestingTest, DPhypPreservesTheFirstUnsupportedScalarSpanAcrossJoinOrders)
   EXPECT_EQ(actual->span(), expected->span());
   EXPECT_EQ(result.status().message(), legacy.status().message());
 
+  // The trace must retain both failures without the benchmark details sink.
+  testing::TraceRecorder sink;
+  PlannerTrace trace(sink);
+  trace.Start();
+  const auto traced = BindAndOptimize(*stmt, catalog, {.trace = &trace});
+  trace.Finish(traced.ok());
+  ASSERT_FALSE(traced.ok());
+  EXPECT_EQ(traced.status().message(), legacy.status().message());
+  EXPECT_NE(sink.Find("rebind_dpccp", "unnesting_refusal", 1), nullptr);
+  EXPECT_NE(sink.Find("unnest_refusal", {}, 1), nullptr);
+  EXPECT_NE(sink.Find("unnest_refusal", {}, 2), nullptr);
+  EXPECT_NE(sink.Find("initial_order", "deferred", 1), nullptr);
+  EXPECT_NE(sink.Find("initial_order", "dpccp", 2), nullptr);
+
   // A sliced statement binds in final order, but the refusal happens
   // before the optimizer can select the aggregate placement phases.
   const auto limited = sql::Parse(std::string{kQuery} + " LIMIT 1");
@@ -1909,6 +1924,37 @@ TEST(UnnestingTest, AnUncorrelatedOneRowJoinMovesUpWithTheItem) {
   EXPECT_EQ(RefusalOf(kScalar, correlated_one_row),
             "a correlated scalar subquery over a block that is not an ungrouped aggregate over its "
             "correlation is not supported");
+}
+
+TEST(UnnestingTest, TraceLinksScalarProofToTheOriginalDependentJoin) {
+  const auto catalog = MakeCatalog();
+  const auto bound = BindSql(kScalar, catalog);
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  LogicalNodePtr alone = bound->root;
+  while (!std::holds_alternative<DependentJoinNode>(*alone)) {
+    alone = InputsOf(*alone).front();
+  }
+  for (const auto& root : {bound->root, alone}) {
+    testing::TraceRecorder sink;
+    PlannerTrace trace(sink);
+    trace.Start();
+    const auto source = trace.NodeId(alone);
+    const auto unnested = Unnest(root, kBuildSideRatio, nullptr, &trace);
+    trace.Finish(unnested.ok());
+    ASSERT_TRUE(unnested.ok()) << unnested.status();
+    const bool inner = root != alone;
+    const auto* proof =
+        sink.Find("join_back", inner ? "rejects_empty_value" : "preserve_empty_value");
+    ASSERT_NE(proof, nullptr);
+    EXPECT_EQ(proof->node_id, source);
+    EXPECT_EQ(testing::Fact(*proof, "inner"), inner ? 1 : 0);
+    EXPECT_NE(sink.Find("unnest_strategy", "scalar_value"), nullptr);
+    EXPECT_NE(sink.Find("unnest_proof", "closed_input_and_preserved_outputs"), nullptr);
+    const auto* applied = sink.Find("dependent_join", "decorrelated");
+    ASSERT_NE(applied, nullptr);
+    EXPECT_EQ(applied->node_id, source);
+    EXPECT_GT(testing::Fact(*applied, "result_id").value_or(0), 0);
+  }
 }
 
 }  // namespace

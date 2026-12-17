@@ -9,6 +9,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <string_view>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -18,10 +19,12 @@
 #include "antb1/plan/join_kind.h"
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/optimizer.h"
+#include "antb1/plan/planner_trace.h"
 #include "antb1/plan/types.h"
 
 #include "compute_safety.h"
 #include "dphyp.h"
+#include "dphyp_trace.h"
 #include "inner_join_inputs.h"
 #include "join_conflicts.h"
 #include "join_cost.h"
@@ -394,6 +397,30 @@ struct Problem {
     return JoinSearchReason::kNone;
   }
 
+  void TraceEdges(PlannerTrace& trace) const {
+    // All anchors of a directed operator consume the same predicate bundle.
+    for (const auto& edge : graph) {
+      const auto i = edge.predicate().index;
+      const auto& op = operations[i];
+      trace.Search("dphyp", "hyperedge", TraceOutcome::kApplied, "operator_bundle",
+                   {{"predicate", i},
+                    {"left", edge.left()},
+                    {"right", edge.right()},
+                    {"node_id", trace.NodeId(region.joins[i].original)},
+                    {"kind", std::to_underlying(op.kind)},
+                    {"reads", op.reads},
+                    {"fixed_right", eligibility[i].fixed_right},
+                    {"keys", op.keys.size()},
+                    {"residual", op.has_residual}});
+    }
+    for (std::size_t i = 0; i < eligibility.size(); ++i) {
+      for (const auto& rule : eligibility[i].conflicts) {
+        trace.Search("dphyp", "conflict", TraceOutcome::kApplied, "required_inputs",
+                     {{"predicate", i}, {"trigger", rule.trigger}, {"required", rule.required}});
+      }
+    }
+  }
+
   Plan InputPlan(int64_t batch_size) const {
     std::vector<Plan> plans(std::size_t{1} << region.inputs.size());
     for (std::size_t i = 0; i < region.inputs.size(); ++i) {
@@ -415,6 +442,7 @@ struct Choice {
   std::size_t index = 0;  // input for a leaf, operator otherwise
   BuildSide build = BuildSide::kRight;
   bool reversed = false;
+  std::size_t id = 0;  // Region-local trace identity. Only output properties order the memo.
   const Choice* left = nullptr;
   const Choice* right = nullptr;
 
@@ -428,22 +456,56 @@ struct Search {
   int64_t ratio;
   DPhypLimits limits;
   DirectedJoinResult& result;
+  PlannerTrace* trace;
+  std::size_t next_id = 0;
   // The enumerator completes each size before visiting its parents. References
   // to the chosen children remain stable for the lifetime of this search.
   std::vector<std::multiset<Choice>> memo;
 
-  bool Retain(JoinMask set, const Choice& choice) {
+  bool Retain(JoinMask set, Choice choice, DPhypSplit split = {}) {
     auto& entries = memo[set];
+    if (trace != nullptr) {
+      choice.id = ++next_id;
+    }
+    const auto observe = [&](TraceOutcome outcome, std::string_view reason, std::size_t other = 0) {
+      if (trace != nullptr) {
+        const auto& plan = choice.plan;
+        trace->Search("dphyp", "memo", outcome, reason,
+                      {{"set", set},
+                       {"left", split.left},
+                       {"right", split.right},
+                       {"candidate", choice.id},
+                       {"dominated_by", other},
+                       {"left_candidate", choice.left != nullptr ? choice.left->id : 0},
+                       {"right_candidate", choice.right != nullptr ? choice.right->id : 0},
+                       {"operator", choice.index},
+                       {"reversed", choice.reversed},
+                       {"build_left", choice.build == BuildSide::kLeft},
+                       {"used", plan.output.used},
+                       {"visible", plan.output.visible},
+                       {"streaming", plan.output.streaming},
+                       {"rows", plan.output.rows.value_or(-1)},
+                       {"cost", plan.cost},
+                       {"peak_bytes", plan.memory.peak},
+                       {"retained_bytes", plan.memory.retained}});
+      }
+    };
     const auto [first, last] = entries.equal_range(choice);
     const auto dominates = [&](const Plan& a, const Plan& b) {
       return DominatesJoinOrder(a.cost, a.memory, b.cost, b.memory, limits.memory_limit);
     };
-    if (std::ranges::any_of(
-            first, last, [&](const Choice& other) { return dominates(other.plan, choice.plan); })) {
+    const auto better = std::ranges::find_if(
+        first, last, [&](const Choice& other) { return dominates(other.plan, choice.plan); });
+    if (better != last) {
+      observe(TraceOutcome::kRejected, "dominated", better->id);
       return true;
     }
     for (auto it = first; it != last;) {
       if (dominates(choice.plan, it->plan)) {
+        if (trace != nullptr) {
+          trace->Search("dphyp", "evict", TraceOutcome::kApplied, "dominated",
+                        {{"set", set}, {"candidate", it->id}, {"dominated_by", choice.id}});
+        }
         it = entries.erase(it);
         --result.entries;
       } else {
@@ -452,9 +514,11 @@ struct Search {
     }
     if (result.entries == limits.max_entries) {
       result.search = DPhypStatus::kMemoLimit;
+      observe(TraceOutcome::kRejected, "memo_limit");
       return false;
     }
     ++result.entries;
+    observe(TraceOutcome::kApplied, "insert");
     entries.insert(last, choice);
     return true;
   }
@@ -486,7 +550,22 @@ struct Search {
         for (std::size_t i = 0; i < problem.operations.size(); ++i) {
           const auto& op = problem.operations[i];
           const auto& rule = problem.eligibility[i];
-          if (((x.used | y.used) & JoinVertex(i)) != 0 || (op.reads & visible) != op.reads) {
+          const auto reject = [&](std::string_view reason) {
+            if (trace != nullptr) {
+              trace->Search("dphyp", "split", TraceOutcome::kRejected, reason,
+                            {{"left", a},
+                             {"right", b},
+                             {"operator", i},
+                             {"left_candidate", left.id},
+                             {"right_candidate", right.id}});
+            }
+          };
+          if (((x.used | y.used) & JoinVertex(i)) != 0) {
+            reject("operator_consumed");
+            continue;
+          }
+          if ((op.reads & visible) != op.reads) {
+            reject("missing_input");
             continue;
           }
           const bool reversed = !rule.Applies(a, b);
@@ -494,6 +573,7 @@ struct Search {
           // requires a right build, now on the opposite input.
           const bool commutes = op.kind == JoinKind::kInner || op.kind == JoinKind::kFull;
           if (reversed && (!commutes || !rule.Applies(b, a))) {
+            reject("ineligible_orientation");
             continue;
           }
           const JoinMask used = x.used | y.used | JoinVertex(i);
@@ -502,6 +582,7 @@ struct Search {
           // a different collection of inputs or a still-live column.
           if (!traits.outputs_right &&
               (b != problem.region.joins[i].right || !CanHide(y.visible, used))) {
+            reject(b != problem.region.joins[i].right ? "split_witness" : "live_witness");
             continue;
           }
           const auto side = op.Build(x, y, ratio);
@@ -510,12 +591,14 @@ struct Search {
           if ((a | b) == memo.size() - 1) {
             ++result.complete_orders;
           }
-          if (!Retain(a | b, {.plan = plan,
-                              .index = i,
-                              .build = side,
-                              .reversed = reversed,
-                              .left = &left,
-                              .right = &right})) {
+          if (!Retain(a | b,
+                      {.plan = plan,
+                       .index = i,
+                       .build = side,
+                       .reversed = reversed,
+                       .left = &left,
+                       .right = &right},
+                      {.left = a, .right = b})) {
             return false;
           }
         }
@@ -542,6 +625,7 @@ struct Search {
     for (const auto& bucket : pairs.buckets) {
       for (const auto& [a, b] : bucket) {
         if (memo[a].empty() || memo[b].empty()) {
+          TraceMissingChild(trace, a, b);
           continue;
         }
         ++result.pairs;
@@ -560,12 +644,19 @@ struct Search {
       }
     }
     result.search = best == nullptr ? DPhypStatus::kNoPlan : DPhypStatus::kComplete;
+    if (trace != nullptr && best != nullptr) {
+      trace->Search("dphyp", "winner", TraceOutcome::kApplied, "best_memo_entry",
+                    {{"candidate", best->id},
+                     {"cost", best->plan.cost},
+                     {"peak_bytes", best->plan.memory.peak}});
+    }
     return best;
   }
 };
 
 struct Winner {
   const Problem& problem;
+  PlannerTrace* trace;
   JoinMask leaves = 0;
   JoinMask used = 0;
 
@@ -605,6 +696,15 @@ struct Winner {
         return read;
       }));
     }
+    if (trace != nullptr) {
+      trace->Decision("dphyp", "reconstruct", TraceOutcome::kApplied, "executable_build",
+                      {{"operator", choice.index},
+                       {"reversed", choice.reversed},
+                       {"build_left", choice.build == BuildSide::kLeft},
+                       {"rows", choice.plan.output.rows.value_or(-1)},
+                       {"cost", choice.plan.cost},
+                       {"peak_bytes", choice.plan.memory.peak}});
+    }
     return std::make_shared<const LogicalNode>(std::move(join));
   }
 };
@@ -627,7 +727,7 @@ DirectedJoinResult SearchDirectedJoins(const LogicalNodePtr& root, RowEstimates&
 
 DirectedJoinResult SearchDirectedRegion(const LogicalNodePtr& root, const JoinRegion& region,
                                         RowEstimates& estimates, int64_t build_side_ratio,
-                                        DPhypLimits limits) {
+                                        DPhypLimits limits, PlannerTrace* trace) {
   DirectedJoinResult result{.root = root};
   const auto inputs = DescribeInnerInputs(region, estimates, &result.reason);
   if (!inputs) {
@@ -642,14 +742,24 @@ DirectedJoinResult SearchDirectedRegion(const LogicalNodePtr& root, const JoinRe
   const auto input = problem.InputPlan(limits.batch_size);
   result.input_cost = input.cost;
   result.input_peak_bytes = input.memory.peak;
-  Search search{.problem = problem, .ratio = build_side_ratio, .limits = limits, .result = result};
+  if (trace != nullptr) {
+    TraceDPhypInputs(*trace, region, inputs->relations, limits, build_side_ratio, "directed");
+    if (trace->WantsSearch()) {
+      problem.TraceEdges(*trace);
+    }
+  }
+  Search search{.problem = problem,
+                .ratio = build_side_ratio,
+                .limits = limits,
+                .result = result,
+                .trace = trace != nullptr && trace->WantsSearch() ? trace : nullptr};
   search.memo.resize(std::size_t{1} << region.inputs.size());
   if (const auto* best = search.Solve()) {
     result.best_cost = best->plan.cost;
     result.best_peak_bytes = best->plan.memory.peak;
     if (BetterJoinOrder(result.best_cost, result.best_peak_bytes, result.input_cost,
                         result.input_peak_bytes, limits.memory_limit)) {
-      Winner winner{.problem = problem};
+      Winner winner{.problem = problem, .trace = trace};
       auto tree = winner.Build(*best);
       ANTB1_CHECK(winner.leaves == search.memo.size() - 1);
       ANTB1_CHECK(winner.used == JoinVertex(region.joins.size()) - 1);

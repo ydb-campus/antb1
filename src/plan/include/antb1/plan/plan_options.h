@@ -14,6 +14,7 @@
 namespace antb1::plan {
 
 struct JoinSearchDetails;
+class PlannerTrace;
 
 // What a caller may tell the planner about the plan it should choose, as opposed to what the query
 // means. Both passes take it -- plan::Bind chooses the initial order and build sides,
@@ -100,6 +101,7 @@ struct BindOptions {
   JoinSearchStats* join_search_stats = nullptr;
   // Optional per-attempt diagnostics, independent of the statement counters.
   JoinSearchDetails* join_search_details = nullptr;
+  PlannerTrace* trace = nullptr;
 };
 
 }  // namespace antb1::plan

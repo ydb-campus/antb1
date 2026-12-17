@@ -7,6 +7,7 @@
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <format>
 #include <fstream>
 #include <istream>
@@ -41,6 +42,7 @@
 #include "allocator.h"
 #include "cli_internal.h"
 #include "memory_size.h"
+#include "trace.h"
 #include <spawn.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -145,6 +147,7 @@ struct Inputs {
                             100.0;  // --build-side-ratio (query, explain and bench)
   std::string join_order = "cost";  // --join-order (query, explain and bench)
   BenchSettings bench;
+  TraceSettings trace;
   bool verbose = false;  // version --verbose
 };
 
@@ -189,6 +192,57 @@ void AddJoinOrderOption(CLI::App* cmd, Inputs& in) {
                   "dpccp searches during binding. greedy chooses one join at a time")
       ->default_val("cost")
       ->check(CLI::IsMember(plan::kJoinOrderNames));
+}
+
+void AddTraceOptions(CLI::App* cmd, Inputs& in, bool workload = false) {
+  auto& config = in.trace;
+  auto* level = cmd->add_option("--trace", config.level,
+                                "Trace planner decisions to stderr or a new JSONL file");
+  if (workload) {
+    level->check(CLI::IsMember({"summary", "decisions"}));
+  } else {
+    level->check(CLI::IsMember({"summary", "decisions", "search"}));
+  }
+  auto* file = cmd->add_option("--trace-out", config.path, "Create a new private JSONL trace file")
+                   ->needs(level)
+                   ->check([](const std::string& path) -> std::string {
+                     return path.empty() ? "trace path must not be empty" : "";
+                   })
+                   ->check(CLI::NonexistentPath);
+  cmd->add_option("--trace-rule", config.options.rule, "Include detail for this rule")
+      ->needs(level);
+  cmd->add_option("--trace-attempt", config.options.attempt_id,
+                  "Include detail for this logical attempt (from 1)")
+      ->check(CLI::PositiveNumber)
+      ->needs(level);
+  cmd->add_option("--trace-trial", config.options.trial_id,
+                  "Include detail for this sharing trial (from 1)")
+      ->check(CLI::PositiveNumber)
+      ->needs(level);
+  cmd->add_option("--trace-region", config.options.region_id,
+                  "Include detail for this region (from 1)")
+      ->check(CLI::PositiveNumber)
+      ->needs(level);
+  cmd->add_option("--trace-limit", config.options.max_events,
+                  "Event limit per try, excluding finish (default 100000)")
+      ->check(CLI::PositiveNumber)
+      ->needs(level);
+  if (workload) {
+    level->needs(file);
+    cmd->add_option("--trace-try", config.attempt, "Select a repetition (from 1)")
+        ->check(CLI::PositiveNumber)
+        ->needs(level);
+    cmd->add_option("--trace-query", config.query, "Select one query by ordinal (from 1)")
+        ->check(CLI::PositiveNumber)
+        ->needs(level);
+  } else {
+    cmd->add_option("--trace-plans", config.plans, "Record logical plan snapshots")
+        ->needs(level)
+        ->check(CLI::IsMember({"none", "changed", "all"}));
+    cmd->add_flag("--trace-full", config.options.full,
+                  "Include private EXPLAIN labels in plan snapshots")
+        ->needs(level);
+  }
 }
 
 void AddThreadsOption(CLI::App* cmd, Inputs& in) {
@@ -336,8 +390,8 @@ int Fail(const arrow::Status& status, std::string_view sql, const Inputs& in, st
 }
 
 // `antb1 bench` once the tables are registered (in load_time seconds).
-int Bench(engine::Session& session, const Inputs& in, double load_time, const CliHooks& hooks,
-          std::ostream& out, std::ostream& err) {
+int Bench(engine::Session& session, const Inputs& in, TraceOutput& output, double load_time,
+          const CliHooks& hooks, std::ostream& out, std::ostream& err) {
 #ifndef __linux__
   if (in.bench.drop_caches) {
     err << "antb1: usage error: --drop-caches is only supported on Linux\n";
@@ -356,7 +410,7 @@ int Bench(engine::Session& session, const Inputs& in, double load_time, const Cl
     const auto table = session.catalog().Find(spec.substr(0, spec.find('=')));
     report.data_size += table == nullptr ? 0 : table->data_size().value_or(0);
   }
-  return RunBench(session, in.bench, std::move(report), hooks, out, err);
+  return RunBench(session, in.bench, std::move(report), hooks, out, err, output);
 }
 
 }  // namespace
@@ -396,6 +450,7 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
   AddMemoryLimitOption(query, in);
   AddBuildSideRatioOption(query, in);
   AddJoinOrderOption(query, in);
+  AddTraceOptions(query, in);
 
   auto* explain = app.add_subcommand(
       "explain",
@@ -420,6 +475,7 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
   AddMemoryLimitOption(explain, in);
   AddBuildSideRatioOption(explain, in);
   AddJoinOrderOption(explain, in);
+  AddTraceOptions(explain, in);
 
   auto* schema = app.add_subcommand("schema", "Print the columns of the registered tables");
   AddTableOptions(schema, in);
@@ -453,6 +509,7 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
   AddMemoryLimitOption(bench, in);
   AddBuildSideRatioOption(bench, in);
   AddJoinOrderOption(bench, in);
+  AddTraceOptions(bench, in, true);
 
   auto* version = app.add_subcommand("version", "Print version information");
   version->add_flag("--verbose", in.verbose,
@@ -478,6 +535,26 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
   }
   if (explain->parsed() && in.analyze) {
     in.format = in.profile_format;  // errors as JSON with --format json, as `query` prints them
+  }
+
+  in.trace.options.workload = bench->parsed();
+  if (in.format == "json" && !in.trace.level.empty() && in.trace.path.empty()) {
+    ReportError(arrow::Status::Invalid("--format json with --trace requires --trace-out"), "", true,
+                err, "usage");
+    return kExitUsage;
+  }
+  if (in.trace.options.full && (in.trace.plans.empty() || in.trace.plans == "none")) {
+    ReportError(arrow::Status::Invalid("--trace-full needs --trace-plans changed or all"), "",
+                in.format == "json", err, "usage");
+    return kExitUsage;
+  }
+  if (bench->parsed() && !in.trace.path.empty() && in.bench.out != "-") {
+    std::error_code error;
+    const auto path = std::filesystem::weakly_canonical(in.trace.path, error);
+    if (error || path == std::filesystem::weakly_canonical(in.bench.out, error) || error) {
+      err << "antb1: usage error: --trace-out and --out need different paths\n";
+      return kExitUsage;
+    }
   }
 
   if (version->parsed()) {
@@ -506,8 +583,25 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
     return io ? kExitIo : kExitUsage;
   }
 
+  TraceOutput trace(err);
+  if (!in.trace.level.empty()) {
+    std::error_code file_error;
+    if (bench->parsed() && !std::filesystem::exists(in.bench.queries_file, file_error)) {
+      return Fail(arrow::Status::IOError("cannot read the query file"), "", in, err);
+    }
+    if (!trace.Open(in.trace)) {
+      return Fail(arrow::Status::IOError("cannot create new trace file"), "", in, err);
+    }
+    if (bench->parsed() && in.bench.out != "-") {
+      std::error_code error;
+      if (std::filesystem::equivalent(in.trace.path, in.bench.out, error)) {
+        err << "antb1: usage error: --trace-out and --out need different paths\n";
+        return kExitUsage;
+      }
+    }
+  }
   if (bench->parsed()) {
-    return Bench(**session, in, h.seconds() - start, h, out, err);
+    return Bench(**session, in, trace, h.seconds() - start, h, out, err);
   }
 
   if (schema->parsed()) {
@@ -527,7 +621,11 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
   }
 
   if (explain->parsed() && in.analyze) {
-    auto profile = (*session)->ExplainAnalyze(sql);
+    auto recorder = trace.Recorder(1, 1);
+    auto profile = (*session)->ExplainAnalyze(sql, recorder.get());
+    if (!trace.Close() && profile.ok()) {
+      return Fail(arrow::Status::IOError("cannot write planner trace"), "", in, err);
+    }
     if (!profile.ok()) {
       return Fail(profile.status(), sql, in, err);
     }
@@ -538,7 +636,12 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
   }
 
   if (explain->parsed()) {
-    auto text = in.physical ? (*session)->ExplainPhysical(sql) : (*session)->Explain(sql);
+    auto recorder = trace.Recorder(1, 1);
+    auto text = in.physical ? (*session)->ExplainPhysical(sql, recorder.get())
+                            : (*session)->Explain(sql, recorder.get());
+    if (!trace.Close() && text.ok()) {
+      return Fail(arrow::Status::IOError("cannot write planner trace"), "", in, err);
+    }
     if (!text.ok()) {
       return Fail(text.status(), sql, in, err);
     }
@@ -546,7 +649,11 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
     return kExitOk;
   }
 
-  auto result = (*session)->Execute(sql);
+  auto recorder = trace.Recorder(1, 1);
+  auto result = (*session)->Execute(sql, nullptr, nullptr, recorder.get());
+  if (!trace.Close() && result.ok()) {
+    return Fail(arrow::Status::IOError("cannot write planner trace"), "", in, err);
+  }
   if (!result.ok()) {
     return Fail(result.status(), sql, in, err);
   }

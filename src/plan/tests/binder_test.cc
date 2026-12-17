@@ -33,6 +33,7 @@
 
 #include "../join_statistics.h"
 #include "plan_test_util.h"
+#include "trace_test_util.h"
 
 namespace antb1::plan {
 namespace {
@@ -13077,6 +13078,68 @@ TEST(WindowBinding, WindowSubplansAreNotSharedAcrossConsumers) {
     for (const LogicalNodePtr& member : group.members) {
       EXPECT_TRUE(FindWindows(member).empty());
     }
+  }
+}
+
+TEST(BinderTest, TraceRecordsConstantsRoutingAndEstimatesWithoutExtraReads) {
+  Catalog catalog;
+  auto source = std::make_shared<FakeTable>(testing::AllTypesSchema(), 100);
+  source->WithDistinctCount(0, 0, 10).WithStats(
+      0, 1, {.min = 1, .max = 100, .null_count = 0, .rows = 100});
+  ASSERT_TRUE(catalog.Register("t", source).ok());
+  constexpr std::string_view kQuery =
+      "SELECT a.i16 FROM t a JOIN t b ON a.i16 = b.i16 "
+      "WHERE a.i32 + 1 = 1 + 3 AND b.dt = CAST('2020-01-01' AS DATE)";
+  const auto plain = BindSql(kQuery, catalog);
+  ASSERT_TRUE(plain.ok()) << plain.status();
+  const auto ranges = source->stats_reads();
+  const auto domains = source->distinct_reads();
+
+  testing::TraceRecorder sink;
+  PlannerTrace trace(sink);
+  trace.Start();
+  const auto bound = BindSql(kQuery, catalog, {.trace = &trace});
+  trace.Finish(bound.ok());
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  EXPECT_EQ(source->stats_reads(), 2 * ranges);
+  EXPECT_EQ(source->distinct_reads(), 2 * domains);
+  EXPECT_EQ(Explain(*bound), Explain(*plain));
+  EXPECT_NE(sink.Find("fold_date_cast", "string_literal"), nullptr);
+  EXPECT_NE(sink.Find("fold_constant", "comparison"), nullptr);
+  EXPECT_NE(sink.Find("move_constants", "simplified_operand"), nullptr);
+  EXPECT_NE(sink.Find("route_predicate", "scan_filter"), nullptr);
+  EXPECT_NE(sink.Find("route_predicate", "join_key"), nullptr);
+  const auto* key = sink.Find("key_domain", "distinct_hint");
+  ASSERT_NE(key, nullptr);
+  EXPECT_EQ(testing::Fact(*key, "domain"), 10);
+  const auto* join = sink.Find("join_step", "keyed_join");
+  ASSERT_NE(join, nullptr);
+  EXPECT_EQ(testing::Fact(*join, "left_rows"), 1);
+  EXPECT_NE(join->node_id, 0U);
+  EXPECT_EQ(join->block_id, key->block_id);
+  EXPECT_NE(join->block_id, 0U);
+}
+
+TEST(BinderTest, TraceDistinguishesComponentSearchFromProvisionalAndGreedyOrdering) {
+  const auto catalog = MakeCatalog();
+  for (const auto order :
+       {JoinOrderSearch::kDPccp, JoinOrderSearch::kCost, JoinOrderSearch::kGreedy}) {
+    testing::TraceRecorder sink;
+    PlannerTrace trace(sink, {.level = TraceLevel::kSearch});
+    trace.Start();
+    const auto bound = BindSql(
+        "SELECT a.i16 FROM t a JOIN t b ON a.i16 = b.i16 "
+        "JOIN t c ON c.i16 = b.i16",
+        catalog, {.join_order = order, .trace = &trace});
+    trace.Finish(bound.ok());
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    const bool dpccp = order == JoinOrderSearch::kDPccp;
+    const std::string_view initial = order == JoinOrderSearch::kCost ? "deferred" : "greedy";
+    const auto* choice = sink.Find("initial_order", dpccp ? "dpccp" : initial);
+    ASSERT_NE(choice, nullptr);
+    EXPECT_EQ(testing::Fact(*choice, "inputs"), 3);
+    EXPECT_EQ(sink.Find("dpccp_candidate") != nullptr, dpccp);
+    EXPECT_EQ(sink.Find("greedy_candidate") != nullptr, !dpccp);
   }
 }
 

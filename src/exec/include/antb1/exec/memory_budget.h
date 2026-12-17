@@ -45,6 +45,13 @@ class MemoryBudget final : public arrow::MemoryPool {
   int64_t num_allocations() const override { return backend_->num_allocations(); }
   std::string backend_name() const override { return backend_->backend_name(); }
 
+  // Session-wide, like peak memory. A run reads the delta after the
+  // schedulers stop. No task needs access to a caller's trace or sink.
+  void RecordPartRetry() const { part_retries_.fetch_add(1, std::memory_order_relaxed); }
+  [[nodiscard]] uint64_t part_retries() const {
+    return part_retries_.load(std::memory_order_relaxed);
+  }
+
   // Charges `bytes` of memory held outside Arrow buffers (e.g. the vectors of a grouped
   // aggregate), or fails with OutOfMemory. Release gives them back.
   arrow::Status Reserve(int64_t bytes);
@@ -62,6 +69,7 @@ class MemoryBudget final : public arrow::MemoryPool {
 
   std::optional<int64_t> limit_;
   arrow::MemoryPool* backend_;
+  mutable std::atomic<uint64_t> part_retries_ = 0;
   // Each on a cache line of its own: every thread's allocations update used_, and peak_ only
   // while it grows.
   alignas(64) std::atomic<int64_t> used_ = 0;

@@ -26,6 +26,7 @@
 
 #include "../compute_safety.h"
 #include "plan_test_util.h"
+#include "trace_test_util.h"
 
 namespace antb1::plan {
 namespace {
@@ -525,6 +526,20 @@ TEST(OptimizerTest, MovesSelectiveInnerJoinBelowAntiAfterFilterPushdown) {
       ASSERT_NE(testing::FirstJoin(fallback), nullptr);
       EXPECT_EQ(testing::FirstJoin(fallback)->kind, JoinKind::kInner);
       EXPECT_EQ(Explain(Optimized(*plan, options)), Explain(*plan));
+
+      testing::TraceRecorder sink;
+      PlannerTrace trace(sink);
+      options.trace = &trace;
+      trace.Start();
+      const auto traced = Optimize(*bound, options, &fallback);
+      trace.Finish(traced.ok());
+      ASSERT_TRUE(traced.ok()) << traced.status();
+      EXPECT_EQ(Explain(*traced), Explain(*plan));
+      const auto* event = sink.Find("reassociate_anti", "fewer_probes");
+      ASSERT_NE(event, nullptr);
+      EXPECT_EQ(event->phase, "rewrite");
+      EXPECT_EQ(event->step, 26);
+      EXPECT_EQ(event->outcome, TraceOutcome::kApplied);
     }
   }
 }
@@ -971,6 +986,57 @@ TEST(OptimizerTest, RowCountNeedsASingleCountStarWithoutWhereAndAKnownRowCount) 
     const LogicalPlan plan = Optimized(sql);
     ASSERT_NE(plan.root, nullptr);
     EXPECT_TRUE(std::holds_alternative<AggregateNode>(*plan.root)) << sql << "\n" << Explain(plan);
+  }
+}
+
+TEST(OptimizerTest, TraceExplainsMetadataCountsDependentKeysAndLimitMovement) {
+  const auto catalog = MakeCatalog();
+  struct Case {
+    std::string_view sql;
+    int step;
+    std::string_view rule;
+    std::string_view reason;
+    TraceOutcome outcome;
+  };
+  for (const auto& test :
+       {Case{.sql = "SELECT COUNT(*) FROM t",
+             .step = 5,
+             .rule = "metadata_count",
+             .reason = "exact_count",
+             .outcome = TraceOutcome::kApplied},
+        Case{.sql = "SELECT COUNT(*) FROM u",
+             .step = 5,
+             .rule = "metadata_count",
+             .reason = "unknown_count",
+             .outcome = TraceOutcome::kRejected},
+        Case{.sql = "SELECT i32, i32 + 1, COUNT(*) FROM t GROUP BY i32, i32 + 1",
+             .step = 6,
+             .rule = "dependent_keys",
+             .reason = "determined_by_other_keys",
+             .outcome = TraceOutcome::kApplied},
+        Case{.sql = "SELECT i32, i32 + 1, COUNT(*) FROM t GROUP BY i32, i32 + 1 LIMIT 1",
+             .step = 6,
+             .rule = "dependent_keys",
+             .reason = "early_stop",
+             .outcome = TraceOutcome::kRejected},
+        Case{.sql = "SELECT i16 FROM t LIMIT 3",
+             .step = 7,
+             .rule = "limit_below_project",
+             .reason = "row_preserving_project",
+             .outcome = TraceOutcome::kApplied}}) {
+    SCOPED_TRACE(test.sql);
+    testing::TraceRecorder sink;
+    PlannerTrace trace(sink);
+    trace.Start();
+    const auto plan = testing::PlanSql(test.sql, catalog, {.trace = &trace});
+    trace.Finish(plan.ok());
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    EXPECT_EQ(Explain(*plan), Explain(Optimized(test.sql)));
+    const auto* event = sink.Find(test.rule, test.reason);
+    ASSERT_NE(event, nullptr);
+    EXPECT_EQ(event->phase, "rewrite");
+    EXPECT_EQ(event->step, test.step);
+    EXPECT_EQ(event->outcome, test.outcome);
   }
 }
 

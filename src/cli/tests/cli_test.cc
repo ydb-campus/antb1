@@ -145,6 +145,231 @@ TEST_F(CliTest, QueryCountStarJson) {
   EXPECT_EQ(r.out, "[\n {\"count_star()\": 3}\n]\n");
 }
 
+TEST_F(CliTest, TraceSeparatesSnapshotsFromResultsAndRedactsPrivateDetails) {
+  const std::string sql = "SELECT EventDate, 'private_sentinel' FROM secret_table";
+  const auto table = "secret_table=" + path_;
+  const auto plain = Invoke({"explain", "--table", table, "-c", sql});
+  ASSERT_EQ(plain.code, kExitOk) << plain.err;
+  const auto file = (dir_ / "trace.jsonl").string();
+  const auto traced = Invoke({"explain", "--table", table, "-c", sql, "--trace", "decisions",
+                              "--trace-plans", "all", "--trace-out", file});
+  ASSERT_EQ(traced.code, kExitOk) << traced.err;
+  EXPECT_EQ(traced.out, plain.out);
+  EXPECT_EQ(traced.err, plain.err);
+  const auto data = ReadFile(file);
+  for (const auto& sensitive :
+       {"secret_table", "EventDate", "private_sentinel", "parquet", "SELECT"}) {
+    EXPECT_EQ(data.find(sensitive), std::string::npos) << sensitive;
+  }
+  EXPECT_NE(data.find(R"("kind":"Scan")"), std::string::npos);
+  EXPECT_NE(data.find(R"("rule":"scan_columns")"), std::string::npos);
+  EXPECT_NE(data.find(R"("rule":"finish","outcome":"applied")"), std::string::npos);
+  for (int step = 1; step <= 29; ++step) {
+    EXPECT_NE(data.find(std::format(R"("step":{},"phase":"logical")", step)), std::string::npos)
+        << step;
+  }
+  const auto full = Invoke({"explain", "--table", table, "-c", sql, "--trace", "summary",
+                            "--trace-plans", "changed", "--trace-full"});
+  ASSERT_EQ(full.code, kExitOk) << full.err;
+  EXPECT_EQ(full.out, plain.out);
+  EXPECT_NE(full.err.find("table=secret_table"), std::string::npos);
+  EXPECT_EQ(full.err.find("scan_columns"), std::string::npos);
+  const auto existing =
+      Invoke({"explain", "--table", table, "-c", sql, "--trace", "summary", "--trace-out", file});
+  EXPECT_NE(existing.code, kExitOk);
+  EXPECT_EQ(ReadFile(file), data);
+}
+
+TEST_F(CliTest, TraceJoinTimelineOmitsPrivateLabelsUnlessExplicitlyRequested) {
+  const std::string sql =
+      "SELECT a.EventDate FROM t a JOIN t b ON a.EventDate=b.EventDate "
+      "WHERE EXISTS (SELECT 1 FROM t c WHERE c.EventDate=a.EventDate)";
+  const auto table = "t=" + path_;
+  const auto timeline = Invoke(
+      {"explain", "--table", table, "-c", sql, "--trace", "search", "--trace-plans", "changed"});
+  ASSERT_EQ(timeline.code, kExitOk) << timeline.err;
+  EXPECT_NE(timeline.err.find("region 1 "), std::string::npos);
+  EXPECT_NE(timeline.err.find(" build="), std::string::npos);
+  EXPECT_NE(timeline.err.find(" estimated_rows="), std::string::npos);
+  EXPECT_EQ(timeline.err.find("EventDate"), std::string::npos);
+
+  const auto file = (dir_ / "private.jsonl").string();
+  const auto full = Invoke({"explain", "--table", table, "-c", sql, "--trace", "search",
+                            "--trace-plans", "changed", "--trace-full", "--trace-out", file});
+  ASSERT_EQ(full.code, kExitOk) << full.err;
+  EXPECT_EQ(full.out, timeline.out);
+  EXPECT_TRUE(full.err.empty());
+  const auto data = ReadFile(file);
+  EXPECT_NE(data.find(R"("detail":)"), std::string::npos);
+  EXPECT_NE(data.find("EventDate"), std::string::npos);
+  EXPECT_NE(data.find(R"("rule":"hyperedge")"), std::string::npos);
+}
+
+TEST_F(CliTest, TraceLimitsDetailButAlwaysReportsCompletion) {
+  const auto table = "t=" + path_;
+  const auto plain = Invoke({"query", "--table", table, "-c", "SELECT COUNT(*) FROM t"});
+  const auto limited = Invoke({"query", "--table", table, "-c", "SELECT COUNT(*) FROM t", "--trace",
+                               "search", "--trace-limit", "2", "--trace-plans", "all"});
+  ASSERT_EQ(limited.code, kExitOk) << limited.err;
+  EXPECT_EQ(limited.out, plain.out);
+  EXPECT_NE(limited.err.find("finish applied (truncated)"), std::string::npos);
+  EXPECT_EQ(limited.err.find("dropped=0"), std::string::npos);
+  const auto failure = Invoke(
+      {"explain", "--table", table, "-c", "SELECT nothing_here FROM t", "--trace", "decisions"});
+  EXPECT_EQ(failure.code, kExitQueryError);
+  EXPECT_NE(failure.err.find("finish failed"), std::string::npos);
+}
+
+TEST_F(CliTest, TraceIncludesRejectedAlternativesAndUnionPruning) {
+  const auto table = "t=" + path_;
+  const std::string sql =
+      "SELECT tag FROM (SELECT 1 AS tag FROM t UNION ALL SELECT 2 AS tag FROM t) u WHERE tag = 1";
+  const auto run = Invoke({"explain", "--table", table, "--trace", "decisions", "--trace-rule",
+                           "union_branch", "-c", sql});
+  ASSERT_EQ(run.code, kExitOk) << run.err;
+  EXPECT_NE(run.err.find("union_branch applied (never_true)"), std::string::npos);
+  EXPECT_NE(run.err.find("union_branch applied (always_true)"), std::string::npos);
+  EXPECT_EQ(run.err.find("scan_columns"), std::string::npos);
+}
+
+TEST_F(CliTest, TraceRejectsEmptyOutputAndReportsTimelineFailure) {
+  const auto table = "t=" + path_;
+  const auto empty =
+      Invoke({"explain", "--table", table, "-c", "SELECT 'private_sentinel' FROM t", "--trace",
+              "summary", "--trace-plans", "all", "--trace-full", "--trace-out", ""});
+  EXPECT_EQ(empty.code, kExitUsage);
+  EXPECT_EQ(empty.err.find("private_sentinel"), std::string::npos);
+  const auto queries = WriteFile("cases.sql", "SELECT EventDate FROM t");
+  EXPECT_EQ(Invoke({"bench", "--queries", queries, "--table", table, "--out", "-", "--trace",
+                    "summary", "--trace-out", ""})
+                .code,
+            kExitUsage);
+
+  for (const std::string command : {"query", "explain", "analyze"}) {
+    SCOPED_TRACE(command);
+    std::vector<std::string> args{
+        "antb1", command == "query" ? "query" : "explain", "--table", table, "--trace", "summary"};
+    if (command == "analyze") {
+      args.emplace_back("--analyze");
+    }
+    args.emplace_back("-c");
+    args.emplace_back("SELECT EventDate FROM t");
+    std::istringstream input;
+    std::ostringstream result;
+    std::ostream broken(nullptr);
+    EXPECT_EQ(RunCli(args, input, result, broken), kExitIo);
+    // When both fail the query error takes precedence.
+    args.back() = "SELECT missing_column FROM t";
+    EXPECT_EQ(RunCli(args, input, result, broken), kExitQueryError);
+  }
+}
+
+TEST_F(CliTest, TraceProtectsJsonErrorsAndMissingInputFiles) {
+  const auto json = Invoke({"query", "--format", "json", "--trace", "decisions", "--table",
+                            "t=" + path_, "-c", "SELECT missing FROM t"});
+  EXPECT_EQ(json.code, kExitUsage);
+  EXPECT_TRUE(json.err.starts_with(R"({"error":)"));
+  const auto invalid = Invoke({"query", "--table", "t=" + path_, "-c", "SELECT EventDate FROM t",
+                               "--format", "json", "--trace", "summary", "--trace-out",
+                               (dir_ / "invalid.jsonl").string(), "--trace-full"});
+  EXPECT_EQ(invalid.code, kExitUsage);
+  EXPECT_TRUE(invalid.err.starts_with(R"({"error":)"));
+  const auto file = (dir_ / "missing").string();
+  const auto bad_path = Invoke({"query", "--format", "json", "--trace", "summary", "--trace-out",
+                                (dir_ / "missing" / "trace.jsonl").string(), "--table",
+                                "t=" + path_, "-c", "SELECT EventDate FROM t"});
+  EXPECT_EQ(bad_path.code, kExitIo);
+  EXPECT_TRUE(bad_path.err.starts_with(R"({"error":)"));
+  const auto missing = Invoke({"bench", "--queries", file, "--table", "t=" + path_, "--out", "-",
+                               "--trace", "decisions", "--trace-out", file});
+  EXPECT_EQ(missing.code, kExitIo);
+  EXPECT_FALSE(fs::exists(file));
+  const auto report = (dir_ / "report").string();
+  fs::create_symlink(file, report);
+  const auto alias =
+      Invoke({"bench", "--queries", WriteFile("test.sql", "SELECT EventDate FROM t"), "--table",
+              "t=" + path_, "--out", report, "--trace", "decisions", "--trace-out", file});
+  EXPECT_EQ(alias.code, kExitUsage);
+}
+
+TEST_F(CliTest, TraceWorkloadKeepsFailedTriesSeparateAndAnonymous) {
+  const auto queries =
+      WriteFile("cases.sql", "SELECT EventDate FROM t\nSELECT private_column FROM t\n");
+  const auto file = (dir_ / "trace.jsonl").string();
+  const auto table = "t=" + path_;
+  const auto hooks = FakeHooks(std::make_shared<int>(0));
+  const auto run = Invoke({"bench", "--queries", queries, "--table", table, "--tries", "2", "--out",
+                           "-", "--trace", "decisions", "--trace-out", file},
+                          "", hooks);
+  ASSERT_EQ(run.code, kExitOk) << run.err;
+  const auto data = ReadFile(file);
+  EXPECT_NE(data.find(R"("query_id":1,"try_id":2)"), std::string::npos);
+  EXPECT_NE(data.find(R"("query_id":2,"try_id":1)"), std::string::npos);
+  EXPECT_NE(data.find(R"("rule":"finish","outcome":"failed")"), std::string::npos);
+  EXPECT_EQ(data.find("private_column"), std::string::npos);
+  EXPECT_EQ(data.find("EventDate"), std::string::npos);
+  EXPECT_EQ(run.out.find("event_id"), std::string::npos);
+  for (const auto* key : {R"("node":)", R"("kind":)", R"("actual_rows":)", R"("rows":)",
+                          R"("columns":)", R"("cost":)", R"("operator_id":)"}) {
+    EXPECT_EQ(data.find(key), std::string::npos) << key;
+  }
+  EXPECT_EQ(Invoke({"bench", "--queries", queries, "--table", table, "--out", "-", "--trace",
+                    "decisions", "--trace-plans", "changed", "--trace-out", file + "3"})
+                .code,
+            kExitUsage);
+  EXPECT_EQ(Invoke({"bench", "--queries", queries, "--table", table, "--out", "-", "--trace",
+                    "search", "--trace-out", file + "4"})
+                .code,
+            kExitUsage);
+  EXPECT_EQ(Invoke({"bench", "--queries", queries, "--table", table, "--out", "-", "--trace",
+                    "decisions", "--trace-full", "--trace-out", file + "2"})
+                .code,
+            kExitUsage);
+}
+
+TEST_F(CliTest, TraceRegionAgreesWithDiagnosticsForTheSelectedTry) {
+  const auto queries =
+      WriteFile("checks.sql",
+                "SELECT a.EventDate FROM t a JOIN t b ON a.EventDate=b.EventDate "
+                "WHERE EXISTS (SELECT 1 FROM t c WHERE c.EventDate=a.EventDate)\n");
+  const auto file = (dir_ / "workload.jsonl").string();
+  const auto run = Invoke({"bench",
+                           "--queries",
+                           queries,
+                           "--table",
+                           "t=" + path_,
+                           "--tries",
+                           "2",
+                           "--threads",
+                           "1",
+                           "--plan-stats",
+                           "--join-search-details",
+                           "--out",
+                           "-",
+                           "--trace",
+                           "decisions",
+                           "--trace-query",
+                           "1",
+                           "--trace-try",
+                           "2",
+                           "--trace-region",
+                           "1",
+                           "--trace-out",
+                           file});
+  ASSERT_EQ(run.code, kExitOk) << run.err;
+  const auto data = ReadFile(file);
+  EXPECT_FALSE(data.contains(R"("try_id":1)"));
+  EXPECT_TRUE(data.contains(R"("try_id":2)"));
+  constexpr std::string_view kReason = "cheaper_plan_found";
+  EXPECT_TRUE(run.out.contains(std::format(R"("reason": "{}")", kReason)));
+  const auto label = std::format(R"("rule":"region","outcome":"applied","reason":"{}")", kReason);
+  const auto first = data.find(label);
+  ASSERT_NE(first, std::string::npos) << data;
+  EXPECT_EQ(data.find(label, first + 1), std::string::npos);
+  EXPECT_FALSE(data.contains("best_cost"));
+  EXPECT_FALSE(data.contains("hyperedges"));
+}
+
 TEST_F(CliTest, DPhypCanMoveAnUnnestedSemiBeforeFanout) {
   // Every row has the same date. Probing the existence test three times
   // costs less than probing it after the inner join makes nine copies.

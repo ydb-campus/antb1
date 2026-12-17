@@ -30,16 +30,85 @@
 #include "antb1/plan/explain.h"
 #include "antb1/plan/join_search_details.h"
 #include "antb1/plan/logical_plan.h"
+#include "antb1/plan/planner_trace.h"
 #include "antb1/plan/sql_status.h"
 #include "antb1/plan/types.h"
 #include "antb1/sql/parser.h"
 
 #include "../memory_fallback.h"
+#include "../operator_trace.h"
 
 namespace antb1::engine {
 namespace {
 
 namespace fs = std::filesystem;
+
+class SessionTrace final : public plan::PlannerTraceSink {
+ public:
+  void OnEvent(const plan::TraceEvent& event) override { events.push_back(event); }
+
+  [[nodiscard]] bool Has(std::string_view phase, std::string_view rule,
+                         std::string_view reason) const {
+    return std::ranges::any_of(events, [&](const auto& event) {
+      return event.phase == phase && event.rule == rule && event.reason == reason;
+    });
+  }
+
+  std::vector<plan::TraceEvent> events;
+};
+
+int64_t TraceValue(const plan::TraceEvent& event, std::string_view key) {
+  const auto found = std::ranges::find(event.evidence, key, &plan::TraceNumber::key);
+  return found == event.evidence.end() ? -1 : found->value;
+}
+
+TEST(MemoryFallbackTest, TraceSeparatesSpeculationAndLogicalRetries) {
+  SessionTrace sink;
+  plan::PlannerTrace trace(sink);
+  trace.Start();
+  trace.BeginAttempt();
+  plan::LogicalPlan logical;
+  logical.root = std::make_shared<const plan::LogicalNode>(plan::RowCountNode{});
+  plan::LogicalPlan saved;
+  saved.root = std::make_shared<const plan::LogicalNode>(plan::RowCountNode{});
+  const auto run = [&](const plan::LogicalPlan& chosen,
+                       std::atomic<bool>* used) -> arrow::Result<int> {
+    if (&chosen == &saved) {
+      return 1;
+    }
+    if (used != nullptr) {
+      used->store(true);
+    }
+    return arrow::Status::OutOfMemory("private error detail");
+  };
+  const auto replan = [&trace] -> arrow::Result<plan::LogicalPlan> {
+    trace.BeginAttempt();
+    return arrow::Status::IOError("private path");
+  };
+  const auto result = RunWithMemoryFallback(logical, saved, run, replan, &trace);
+  trace.Finish(result.ok());
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_TRUE(sink.Has("execution", "retry", "disable_speculation"));
+  EXPECT_TRUE(sink.Has("execution", "replan", "replan_error"));
+  EXPECT_TRUE(sink.Has("execution", "retry", "saved_plan"));
+  std::vector<uint64_t> runs;
+  for (const auto& event : sink.events) {
+    EXPECT_FALSE(event.reason.contains("private"));
+    if (event.phase == "execution" && event.rule == "run" && event.reason != "begin") {
+      EXPECT_EQ(event.attempt_id, 1U);
+      runs.push_back(event.run_id);
+      EXPECT_EQ(event.outcome,
+                event.run_id == 3 ? plan::TraceOutcome::kApplied : plan::TraceOutcome::kFailed);
+    }
+  }
+  EXPECT_EQ(runs, (std::vector<uint64_t>{1, 2, 3}));
+  const auto rejected = std::ranges::find(sink.events, "superseded", &plan::TraceEvent::reason);
+  ASSERT_NE(rejected, sink.events.end());
+  EXPECT_EQ(rejected->attempt_id, 2U);
+  EXPECT_EQ(rejected->run_id, 0U);
+  EXPECT_EQ(sink.events.back().attempt_id, 1U);
+  EXPECT_EQ(TraceValue(sink.events.back(), "attempts"), 2);
+}
 
 TEST(MemoryFallbackTest, ReleasesPendingProbeOutputBeforeRetryingAParentAllocation) {
   constexpr int64_t kLimit = 128;
@@ -170,6 +239,234 @@ class SessionTest : public ::testing::Test {
   fs::path dir_;
   std::string path_;
 };
+
+TEST_F(SessionTest, TraceObservesOnlyRequestedPhasesAndNeverChangesThePlan) {
+  auto session = Session::Make().ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("private_table", {path_}).ok());
+  constexpr std::string_view kSql =
+      "SELECT AdvEngineID, COUNT(*) FROM private_table WHERE AdvEngineID > 2 "
+      "GROUP BY AdvEngineID ORDER BY AdvEngineID LIMIT 5";
+  SessionTrace sink;
+  plan::PlannerTrace trace(sink);
+  auto logical = session->Explain(kSql, &trace);
+  ASSERT_TRUE(logical.ok()) << logical.status();
+  EXPECT_EQ(*logical, session->Explain(kSql).ValueOrDie());
+  EXPECT_FALSE(sink.Has("physical", "build", "built"));
+  sink.events.clear();
+  auto physical = session->ExplainPhysical(kSql, &trace);
+  ASSERT_TRUE(physical.ok()) << physical.status();
+  EXPECT_EQ(*physical, session->ExplainPhysical(kSql).ValueOrDie());
+  EXPECT_TRUE(sink.Has("physical", "operator", "PartGroupAggregate"));
+  EXPECT_TRUE(sink.Has("physical", "scan_filters", "pushed"));
+  EXPECT_TRUE(sink.Has("physical", "group_layout", "adaptive"));
+  for (const auto& event : sink.events) {
+    EXPECT_EQ(event.run_id, 0U);
+    EXPECT_FALSE(event.reason.contains("private_table"));
+  }
+  sink.events.clear();
+  const auto control = session->Execute(kSql);
+  auto actual = session->Execute(kSql, nullptr, nullptr, &trace);
+  ASSERT_TRUE(control.ok()) << control.status();
+  ASSERT_TRUE(actual.ok()) << actual.status();
+  EXPECT_TRUE(actual->table->Equals(*control->table));
+  EXPECT_TRUE(sink.Has("execution", "run", "completed"));
+  EXPECT_TRUE(sink.Has("runtime", "cardinality", "no_estimate"));
+  sink.events.clear();
+  const auto invalid = session->Explain("SELECT )", &trace);
+  EXPECT_EQ(invalid.status().ToString(), session->Explain("SELECT )").status().ToString());
+  EXPECT_TRUE(sink.Has("parse", "statement", "parse_error"));
+  ASSERT_FALSE(sink.events.empty());
+  EXPECT_EQ(sink.events.back().outcome, plan::TraceOutcome::kFailed);
+  EXPECT_EQ(sink.events.back().run_id, 0U);
+}
+
+TEST(OperatorTraceTest, TransientJoinKeepsItsIdAndBuildChoiceAfterPlanning) {
+  SessionTrace sink;
+  plan::PlannerTrace trace(sink);
+  trace.Start();
+  exec::ProfileNode profile(true);
+  profile.set_name("HashJoin");
+  auto* choices = profile.choices();
+  auto transient = std::make_shared<const plan::LogicalNode>(plan::JoinNode{});
+  const auto id = trace.NodeId(transient);
+  choices->logical = transient;
+  choices->build_side = "right";
+  choices->keys = 1;
+  transient.reset();
+  ASSERT_TRUE(choices->logical.expired());
+  OperatorTrace(trace).Planned(profile);
+  const auto op = std::ranges::find(sink.events, "operator", &plan::TraceEvent::rule);
+  ASSERT_NE(op, sink.events.end());
+  EXPECT_EQ(op->node_id, id);
+  const auto build = std::ranges::find(sink.events, "join_build", &plan::TraceEvent::rule);
+  ASSERT_NE(build, sink.events.end());
+  EXPECT_EQ(build->reason, "right");
+  EXPECT_EQ(TraceValue(*build, "keys"), 1);
+  EXPECT_EQ(trace.OwnerId({}), 0U);
+  EXPECT_NE(trace.NodeId(std::make_shared<const plan::LogicalNode>(plan::JoinNode{})), id);
+}
+
+TEST(OperatorTraceTest, SharedReadersKeepOneProducerAndLinkTheRuntimeReplacement) {
+  SessionTrace sink;
+  plan::PlannerTrace trace(sink);
+  trace.Start();
+  trace.BeginAttempt();
+  trace.BeginRun();
+  exec::ProfileNode profile(true);
+  profile.set_name("UnionAll");
+  auto* producer = profile.Park();
+  producer->set_name("PartGroupAggregate");
+  for (std::size_t i = 0; i < 2; ++i) {
+    auto* reader = profile.Child(i);
+    reader->set_name("Scan");
+    reader->set_shared_producer(producer);
+  }
+  OperatorTrace operators(trace);
+  operators.Planned(profile);
+  producer->AddRows(3);
+  // A guard can add an operator only during execution. Preserve the previous
+  // tree and give the replacement its own ID in the same run.
+  auto* retry = profile.Park();
+  retry->set_name("ScalarAggregate");
+  retry->AddInstance();
+  retry->AddRows(1);
+  profile.set_fallback_plan(retry);
+  operators.Executed(profile);
+  int64_t producer_id = 0;
+  int64_t replacement_id = 0;
+  int64_t original_id = 0;
+  for (const auto& event : sink.events) {
+    if (event.rule == "operator") {
+      const auto id = TraceValue(event, "operator_id");
+      if (event.reason == "PartGroupAggregate") {
+        EXPECT_EQ(producer_id, 0);
+        producer_id = id;
+      } else if (event.reason == "ScalarAggregate") {
+        EXPECT_EQ(TraceValue(event, "rebuilt"), 1);
+        replacement_id = id;
+      } else if (event.reason == "UnionAll") {
+        original_id = id;
+      }
+    }
+  }
+  ASSERT_GT(producer_id, 0);
+  ASSERT_GT(replacement_id, 0);
+  ASSERT_GT(original_id, 0);
+  EXPECT_NE(replacement_id, original_id);
+  EXPECT_EQ(std::ranges::count_if(sink.events,
+                                  [&](const auto& event) {
+                                    return event.rule == "shared_reader" &&
+                                           TraceValue(event, "producer_id") == producer_id;
+                                  }),
+            2);
+  EXPECT_EQ(std::ranges::count_if(sink.events,
+                                  [&](const auto& event) {
+                                    return event.rule == "cardinality" &&
+                                           TraceValue(event, "operator_id") == producer_id &&
+                                           TraceValue(event, "actual_rows") == 3;
+                                  }),
+            1);
+  const auto replaced = std::ranges::find(sink.events, "local_retry", &plan::TraceEvent::rule);
+  ASSERT_NE(replaced, sink.events.end());
+  EXPECT_EQ(TraceValue(*replaced, "operator_id"), original_id);
+  EXPECT_EQ(TraceValue(*replaced, "replacement_id"), replacement_id);
+  EXPECT_EQ(replaced->run_id, 1U);
+}
+
+TEST(OperatorTraceTest, DistinguishesCandidateCostFromGuardVerification) {
+  for (const bool shared : {true, false}) {
+    SessionTrace sink;
+    plan::PlannerTrace trace(sink);
+    trace.Start();
+    exec::ProfileNode guard(true);
+    guard.set_name("DeferredDimensionJoin");
+    auto* probe = guard.Child(0);
+    probe->set_name(shared ? "SharedCandidateJoin" : "RightJoin");
+    const int64_t saved = shared ? 9 : 3;
+    probe->Max("candidate_saved_inserts_estimate", exec::MetricUnit::kCount, saved);
+    probe->Max("candidate_extra_work_estimate", exec::MetricUnit::kCount, 3);
+    if (!shared) {
+      guard.choices()->declined_guard = "combined_build_failed";
+    }
+    OperatorTrace operators(trace);
+    operators.Planned(guard);
+    guard.choices()->verification = shared ? "order_tie" : "verified";
+    operators.Executed(guard);
+    const auto cost = std::ranges::find(sink.events, "share_candidates", &plan::TraceEvent::rule);
+    ASSERT_NE(cost, sink.events.end());
+    EXPECT_EQ(cost->outcome, shared ? plan::TraceOutcome::kApplied : plan::TraceOutcome::kRejected);
+    EXPECT_EQ(cost->reason, shared ? "saves_work" : "no_savings");
+    EXPECT_EQ(TraceValue(*cost, "saved_inserts"), saved);
+    EXPECT_EQ(TraceValue(*cost, "extra_work"), 3);
+    EXPECT_EQ(sink.Has("physical", "guard", "combined_build_failed"), !shared);
+    EXPECT_TRUE(sink.Has("runtime", "guard", shared ? "order_tie" : "verified"));
+  }
+}
+
+TEST(OperatorTraceTest, UnknownOperatorWithNoChoicesDoesNotLeakItsLabel) {
+  SessionTrace sink;
+  plan::PlannerTrace trace(sink);
+  trace.Start();
+  exec::ProfileNode profile;
+  profile.set_name("private_operator");
+  profile.set_detail("private_identifier");
+  OperatorTrace operators(trace);
+  operators.Planned(profile);
+  operators.Executed(profile);
+  EXPECT_TRUE(sink.Has("physical", "operator", "unknown"));
+  EXPECT_TRUE(sink.Has("runtime", "cardinality", "unobserved"));
+  for (const auto& event : sink.events) {
+    EXPECT_FALSE(event.reason.contains("private"));
+    EXPECT_EQ(event.node_id, 0U);
+  }
+}
+
+TEST_F(SessionTest, TraceKeepsTheOriginalExecutionErrorWithoutRetrying) {
+  auto session = Session::Make().ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("t", {path_}).ok());
+  constexpr std::string_view kSql = "SELECT CAST(AdvEngineID * 10000 AS SMALLINT) FROM t";
+  const auto control = session->Execute(kSql);
+  ASSERT_TRUE(control.status().IsExecutionError()) << control.status();
+  SessionTrace sink;
+  plan::PlannerTrace trace(sink);
+  const auto profile = session->ExplainAnalyze(kSql, &trace);
+  EXPECT_EQ(profile.status().ToString(), control.status().ToString());
+  EXPECT_TRUE(sink.Has("execution", "run", "error"));
+  EXPECT_EQ(std::ranges::count(sink.events, "retry", &plan::TraceEvent::rule), 0);
+  ASSERT_FALSE(sink.events.empty());
+  EXPECT_EQ(sink.events.back().outcome, plan::TraceOutcome::kFailed);
+  EXPECT_EQ(TraceValue(sink.events.back(), "runs"), 1);
+}
+
+TEST_F(SessionTest, TraceRelatesOnlyCompleteJoinOperatorsToTheirEstimates) {
+  auto session = Session::Make().ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("t", {path_}).ok());
+  for (const bool full : {false, true}) {
+    SessionTrace sink;
+    plan::PlannerTrace trace(sink);
+    const auto sql = std::format(
+        "SELECT a.AdvEngineID, b.AdvEngineID FROM t a {} JOIN t b ON a.AdvEngineID=b.AdvEngineID",
+        full ? "FULL" : "INNER");
+    const auto profile = session->ExplainAnalyze(sql, &trace);
+    ASSERT_TRUE(profile.ok()) << profile.status();
+    int links = 0;
+    for (const auto& event : sink.events) {
+      if (event.phase == "runtime" && event.reason == "join_output") {
+        ++links;
+        EXPECT_EQ(TraceValue(event, "actual_rows"), 10);
+        EXPECT_EQ(TraceValue(event, "estimated_rows"), full ? 30 : 10);
+        EXPECT_EQ(event.run_id, 1U);
+        const auto id = TraceValue(event, "operator_id");
+        EXPECT_TRUE(std::ranges::any_of(sink.events, [&](const auto& planned) {
+          return planned.phase == "physical" && planned.rule == "operator" &&
+                 planned.reason == (full ? "RightJoin" : "HashJoin") &&
+                 TraceValue(planned, "operator_id") == id && planned.node_id != 0;
+        }));
+      }
+    }
+    EXPECT_EQ(links, 1);
+  }
+}
 
 TEST_F(SessionTest, CountsFullJoinKeyPresenceWithoutMaterializingRows) {
   using Key = std::pair<std::optional<int32_t>, std::optional<int32_t>>;
@@ -2188,9 +2485,14 @@ void CheckConditionalPreaggregationRetry(const fs::path& directory, const std::s
     EXPECT_TRUE(actual->retried);
     EXPECT_TRUE(actual->table->Equals(*control->table));
   }
-  const auto profile = session->ExplainAnalyze(query("f.amount"));
+  SessionTrace sink;
+  plan::PlannerTrace trace(sink);
+  const auto profile = session->ExplainAnalyze(query("f.amount"), &trace);
   ASSERT_TRUE(profile.ok()) << profile.status();
   EXPECT_EQ(profile->rows, control->table->num_rows());
+  EXPECT_TRUE(sink.Has("execution", "run", "out_of_memory"));
+  EXPECT_TRUE(sink.Has("execution", "retry", tied_order ? "dpccp_replan" : "saved_plan"));
+  EXPECT_TRUE(sink.Has("execution", "run", "completed"));
 }
 
 TEST_F(SessionTest, ConditionalPreaggregationRetriesWithLessAvailableMemory) {

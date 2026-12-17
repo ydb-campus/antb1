@@ -2,6 +2,7 @@ antb1_add_module(
   plan
   SOURCES
     types.cc
+    planner_trace.cc
     catalog.cc
     sql_status.cc
     literal.cc

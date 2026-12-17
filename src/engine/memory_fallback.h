@@ -2,10 +2,12 @@
 
 #include <atomic>
 #include <cstddef>
+#include <string_view>
 #include <type_traits>
 
 #include "antb1/exec/operator.h"
 #include "antb1/plan/logical_plan.h"
+#include "antb1/plan/planner_trace.h"
 
 namespace antb1::engine {
 
@@ -14,14 +16,43 @@ namespace antb1::engine {
 // A guarded join order can also reject its intermediate build size.
 template <class Run, class Replan = std::nullptr_t>
 auto RunWithMemoryFallback(const plan::LogicalPlan& logical, const plan::LogicalPlan& fallback,
-                           Run run, Replan replan = nullptr) {
-  auto attempt = [&run](const plan::LogicalPlan& chosen) {
+                           Run run, Replan replan = nullptr, plan::PlannerTrace* trace = nullptr) {
+  using plan::TraceOutcome;
+  const auto execute = [&](const plan::LogicalPlan& chosen, std::atomic<bool>* used) {
+    if (trace != nullptr) {
+      trace->BeginRun();
+      trace->Summary("execution", "mode", TraceOutcome::kApplied,
+                     used != nullptr ? "speculative" : "conservative",
+                     {{"node_id", trace->NodeId(chosen.root)}});
+    }
+    auto result = run(chosen, used);
+    if (trace != nullptr) {
+      if (result.ok()) {
+        trace->Summary("execution", "run", TraceOutcome::kApplied, "completed");
+      } else {
+        const auto& status = result.status();
+        std::string_view reason = "error";
+        if (status.IsOutOfMemory()) {
+          reason = "out_of_memory";
+        } else if (exec::JoinReassociationRejected(status)) {
+          reason = "join_guard";
+        }
+        trace->Summary("execution", "run", TraceOutcome::kFailed, reason);
+      }
+      trace->EndRun();
+    }
+    return result;
+  };
+  auto attempt = [&](const plan::LogicalPlan& chosen) {
     // The backend can refuse an allocation while an operator holds optional state, even with
     // an unlimited query budget. Drop the tree and retry without those allocations.
     std::atomic<bool> used = false;
-    auto result = run(chosen, &used);
+    auto result = execute(chosen, &used);
     if (!result.ok() && result.status().IsOutOfMemory() && used.load(std::memory_order_relaxed)) {
-      return run(chosen, nullptr);
+      if (trace != nullptr) {
+        trace->Summary("execution", "retry", TraceOutcome::kApplied, "disable_speculation");
+      }
+      return execute(chosen, nullptr);
     }
     return result;
   };
@@ -29,16 +60,33 @@ auto RunWithMemoryFallback(const plan::LogicalPlan& logical, const plan::Logical
   if constexpr (!std::is_null_pointer_v<Replan>) {
     if (!result.ok() && result.status().IsOutOfMemory()) {
       // A replacement consumes the same retry as the saved plan.
+      if (trace != nullptr) {
+        trace->BeginReplan();
+      }
       auto replacement = replan();
+      if (trace != nullptr) {
+        trace->EndReplan(replacement.ok() && replacement->root != nullptr);
+      }
       // Replanning is optional. On failure keep the saved retry, or
       // return the original execution error if there was no saved plan.
       if (replacement.ok() && replacement->root) {
+        if (trace != nullptr) {
+          trace->Summary("execution", "retry", TraceOutcome::kApplied, "dpccp_replan");
+        }
         return attempt(*replacement);
+      }
+      if (trace != nullptr) {
+        trace->Summary("execution", "replan",
+                       replacement.ok() ? TraceOutcome::kSkipped : TraceOutcome::kFailed,
+                       replacement.ok() ? "ineligible" : "replan_error");
       }
     }
   }
   if (!result.ok() && fallback.root &&
       (result.status().IsOutOfMemory() || exec::JoinReassociationRejected(result.status()))) {
+    if (trace != nullptr) {
+      trace->Summary("execution", "retry", TraceOutcome::kApplied, "saved_plan");
+    }
     return attempt(fallback);
   }
   return result;

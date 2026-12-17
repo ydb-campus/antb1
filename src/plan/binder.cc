@@ -39,6 +39,7 @@
 #include "antb1/plan/literal.h"
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/optimizer.h"
+#include "antb1/plan/planner_trace.h"
 #include "antb1/plan/sql_status.h"
 #include "antb1/plan/type_fold.h"
 #include "antb1/plan/types.h"
@@ -5907,6 +5908,9 @@ struct Binder::BindConditionOf {
         list.push_back(*literal);
       } else {
         ARROW_ASSIGN_OR_RAISE(sql::Literal folded, FoldConstant(value));
+        if (auto* trace = binder.options_.trace) {
+          trace->Decision("binding", "fold_constant", TraceOutcome::kApplied, "in_list");
+        }
         list.push_back(std::move(folded));
       }
     }
@@ -5937,6 +5941,9 @@ struct Binder::BindConditionOf {
       if (!input && binder.PaddedDuplicateGroupKey() && IsDuplicateGroupLiteral(folded)) {
         continue;
       }
+      if (auto* trace = binder.options_.trace) {
+        trace->Decision("binding", "fold_constant", TraceOutcome::kApplied, "comparison");
+      }
       sql::BinaryExpr literal = binary;
       (left ? literal.left : literal.right) = sql::Box<sql::Expr>(sql::Expr(std::move(folded)));
       BindConditionOf typed = *this;
@@ -5961,6 +5968,18 @@ struct Binder::BindConditionOf {
         ARROW_ASSIGN_OR_RAISE(const auto moved,
                               binder.MoveConstants(operand_expr, oriented, literal, bind,
                                                    folded_type, distinct_from));
+        if (auto* trace = binder.options_.trace) {
+          if (moved.has_value()) {
+            const std::string_view decided =
+                moved->outcome == Moved::Outcome::kFalse ? "always_false" : "not_null";
+            trace->Decision(
+                "binding", "move_constants", TraceOutcome::kApplied,
+                moved->outcome == Moved::Outcome::kCompare ? "simplified_operand" : decided);
+          } else if (std::holds_alternative<sql::BinaryExpr>(operand_expr) ||
+                     std::holds_alternative<sql::CastExpr>(operand_expr)) {
+            trace->Decision("binding", "move_constants", TraceOutcome::kUnchanged, "no_exact_move");
+          }
+        }
         if (moved.has_value()) {
           const Typed operand{.expr = moved->operand};
           if (written_for != nullptr) {
@@ -6926,6 +6945,11 @@ arrow::Result<Typed> Binder::BindCast(const sql::CastExpr& cast, const BindFn& b
           own_type || (group_output && ReadsDuplicateGroupValue(*cast.operand))
               ? std::nullopt
               : CastConstant(*cast.operand, to)) {
+    if (options_.trace != nullptr) {
+      options_.trace->Decision("binding", "fold_cast",
+                               constant->ok() ? TraceOutcome::kApplied : TraceOutcome::kFailed,
+                               constant->ok() ? "constant" : "invalid_constant");
+    }
     ARROW_ASSIGN_OR_RAISE(Constant value, *std::move(constant));
     return Leaf(Expr{.node = ConstantExpr{.value = std::move(value)}, .type = to, .name = name});
   }
@@ -6940,6 +6964,10 @@ arrow::Result<Typed> Binder::BindCast(const sql::CastExpr& cast, const BindFn& b
   // An identity too is a CastExpr (IsExactWidening holds of a type and itself): a computed value,
   // so a GROUP BY of it groups by the cast and not by its column, as in DuckDB.
   if (!value.literal && IsExecutableCast(from, to)) {
+    if (options_.trace != nullptr) {
+      options_.trace->Decision("binding", "fold_cast", TraceOutcome::kUnchanged,
+                               own_type ? "preserve_arithmetic" : "runtime_evaluation");
+    }
     return Leaf(Expr{.node = CastExpr{.operand = value.expr}, .type = to, .name = std::move(name)});
   }
   return UnsupportedError(
@@ -7275,6 +7303,10 @@ arrow::Status Binder::BindUnitConjunct(std::size_t u, const sql::Expr& conjunct,
     // classified inside that input, which is an inner block of its own, so a right input of several
     // relations routes it to the right one of them.
     const std::size_t outer = block_;
+    if (options_.trace != nullptr) {
+      options_.trace->Decision("binding", "route_outer_on", TraceOutcome::kApplied, "right_input",
+                               {{"unit", u}});
+    }
     block_ = right;
     const arrow::Status status = BindConjunct(conjunct, element);
     block_ = outer;
@@ -7331,6 +7363,12 @@ arrow::Status Binder::BindUnitConjunct(std::size_t u, const sql::Expr& conjunct,
           JoinKeyColumn(on_left.relation, predicate->operands[first_left ? 0 : 1], *type);
       BoundColumn key_right =
           JoinKeyColumn(on_right.relation, predicate->operands[first_left ? 1 : 0], *type);
+      if (options_.trace != nullptr) {
+        options_.trace->Decision("binding", "route_outer_on", TraceOutcome::kApplied, "join_key",
+                                 {{"unit", u},
+                                  {"left_id", std::to_underlying(key_left.id)},
+                                  {"right_id", std::to_underlying(key_right.id)}});
+      }
       units_[u].keys.push_back(
           JoinKey{.left = std::move(key_left),
                   .right = std::move(key_right),
@@ -7340,6 +7378,11 @@ arrow::Status Binder::BindUnitConjunct(std::size_t u, const sql::Expr& conjunct,
                     KeyDomainOf(*predicate->operands[1]).value_or(0)});
       return arrow::Status::OK();
     }
+  }
+  if (options_.trace != nullptr) {
+    options_.trace->Decision(
+        "binding", "route_outer_on", TraceOutcome::kApplied, "residual",
+        {{"unit", u}, {"reads_left", reads_left}, {"reads_right", reads_right}});
   }
   units_[u].residual.push_back(bound.expr);
   return arrow::Status::OK();
@@ -7395,6 +7438,10 @@ arrow::Status Binder::BindOnOneRelation(const sql::Expr& conjunct, SourceSpan el
     ARROW_ASSIGN_OR_RAISE(
         const Typed condition,
         BindBool(conjunct, [this](const sql::Expr& e) { return BindInput(e); }, /*input=*/true));
+    if (options_.trace != nullptr) {
+      options_.trace->Decision("binding", "route_predicate", TraceOutcome::kApplied,
+                               "compound_filter", {{"relation", relation}});
+    }
     relations_[relation].input_filter.push_back(
         IsTrue(InputColumn(condition, /*where=*/true), conjunct.span()));
     return arrow::Status::OK();
@@ -7426,6 +7473,12 @@ arrow::Status Binder::BindOnOneRelation(const sql::Expr& conjunct, SourceSpan el
         (!predicate.column.has_value() || scope_.Find(predicate.column->id).has_value()) &&
         (!predicate.other.has_value() || scope_.Find(predicate.other->id).has_value());
     Relation& own = relations_[relation];
+    if (options_.trace != nullptr) {
+      const std::string_view input = own.unit ? "padded_input" : "computed_filter";
+      options_.trace->Decision(
+          "binding", "route_predicate", TraceOutcome::kApplied, on_scan ? "scan_filter" : input,
+          {{"relation", relation}, {"kind", std::to_underlying(predicate.kind)}});
+    }
     (on_scan ? own.scan_filter : own.input_filter).push_back(std::move(predicate));
   }
   return arrow::Status::OK();
@@ -7477,6 +7530,13 @@ arrow::Status Binder::BindAcrossRelations(const sql::Expr& conjunct,
                (edge.a_key == b.column.id && edge.b_key == a.column.id);
       };
       const auto found = std::ranges::find_if(block.edges, same);
+      if (options_.trace != nullptr) {
+        options_.trace->Decision("binding", "route_predicate", TraceOutcome::kApplied,
+                                 found == block.edges.end() ? "join_key" : "merge_join_key",
+                                 {{"left_id", std::to_underlying(a.column.id)},
+                                  {"right_id", std::to_underlying(b.column.id)},
+                                  {"null_equal", null_equal}});
+      }
       if (found == block.edges.end()) {
         block.edges.push_back(JoinEdge{.a = a.relation,
                                        .b = b.relation,
@@ -7492,6 +7552,10 @@ arrow::Status Binder::BindAcrossRelations(const sql::Expr& conjunct,
       }
       return arrow::Status::OK();
     }
+  }
+  if (options_.trace != nullptr) {
+    options_.trace->Decision("binding", "route_predicate", TraceOutcome::kApplied, "residual",
+                             {{"inputs", relations.size()}});
   }
   blocks_[block_].residuals.push_back(
       Residual{.relations = LocalsOf(block_, relations), .expr = bound.expr});
@@ -8417,7 +8481,16 @@ std::optional<int64_t> Binder::KeyDomainOf(const Expr& side) {
     return std::nullopt;
   }
   const int field = Narrow<int>(location->column);
-  return estimates_.Column(source->table, field).domain;
+  const auto& column_stats = estimates_.Column(source->table, field);
+  if (options_.trace != nullptr) {
+    const std::string_view fallback = column_stats.domain ? "distinct_hint" : "unknown_domain";
+    options_.trace->Decision("statistics", "key_domain",
+                             column_stats.domain ? TraceOutcome::kApplied : TraceOutcome::kSkipped,
+                             column_stats.range.exact ? "footer_range" : fallback,
+                             {{"column_id", std::to_underlying(column->id)},
+                              {"domain", column_stats.domain.value_or(-1)}});
+  }
+  return column_stats.domain;
 }
 
 arrow::Status Binder::BindWhere() {
@@ -8454,7 +8527,13 @@ arrow::Status Binder::BindWhere() {
     ARROW_RETURN_NOT_OK(BindElement(element, where_siblings));
   }
   for (JoinBlock& block : blocks_) {
+    const auto written = block.edges.size();
     InferJoinEdges(block.edges);
+    if (options_.trace != nullptr && block.edges.size() > written) {
+      options_.trace->Decision("binding", "infer_join_edges", TraceOutcome::kApplied,
+                               "equivalent_keys",
+                               {{"written", written}, {"inferred", block.edges.size() - written}});
+    }
   }
   return arrow::Status::OK();
 }
@@ -9339,6 +9418,10 @@ arrow::Status Binder::BindElement(const sql::Expr& element,
   std::vector<sql::Box<sql::Expr>> owned;  // keeps the rewrite's expressions alive
   std::vector<FactoredConjunct> conjuncts;
   FactorSharedConjuncts(element, siblings, owned, conjuncts);
+  if (options_.trace != nullptr && !owned.empty()) {
+    options_.trace->Decision("binding", "factor_or", TraceOutcome::kApplied, "shared_conjuncts",
+                             {{"conjuncts", conjuncts.size()}});
+  }
   // In the order they are written, so that the error reported is the element's first, as it is
   // without the rewrite and as it is in DuckDB.
   for (const FactoredConjunct& conjunct : conjuncts) {
@@ -9409,7 +9492,7 @@ bool Binder::JoinsAsOneRow(std::size_t b, std::size_t i) const {
 std::vector<JoinStep> Binder::OrderConnectedBlock(const JoinBlock& block) const {
   const auto order = [&](JoinCostInputs inputs = {}) {
     return OrderJoins(block.stats, block.edges, options_.build_side_ratio, options_.join_order,
-                      inputs);
+                      inputs, options_.trace);
   };
   // Begin with flat projection blocks, where every output dependency is available here.
   if (options_.join_order == JoinOrderSearch::kGreedy || UsesDPhyp(options_.join_order) ||
@@ -9688,12 +9771,30 @@ void Binder::RefineBuildSides(JoinBlock& block) {
     }
     if (!overlap.has_value()) {
       overlap = EstimateKeyOverlap(block, first);
+      if (options_.trace != nullptr) {
+        const std::string_view missing =
+            estimates_.overlap_deferred() ? "overlap_scan_deferred" : "unavailable";
+        options_.trace->Decision(
+            "statistics", "key_overlap", overlap ? TraceOutcome::kApplied : TraceOutcome::kRejected,
+            overlap ? "bounded_read" : missing, {{"estimate", overlap.value_or(-1)}});
+      }
       if (!overlap.has_value()) {
         return;
       }
     }
     const Int128 refined = Int128{left} * *overlap / first.estimate;
-    if (refined >= Int128{*dimension_rows} * 2) {
+    const bool flip = refined >= Int128{*dimension_rows} * 2;
+    if (options_.trace != nullptr) {
+      options_.trace->Decision("binding", "refine_build",
+                               flip ? TraceOutcome::kApplied : TraceOutcome::kUnchanged,
+                               flip ? "build_dimension" : "insufficient_margin",
+                               {{"join", i},
+                                {"left_rows", left},
+                                {"right_rows", right},
+                                {"refined_rows", SaturatedEstimate(refined)},
+                                {"dimension_rows", *dimension_rows}});
+    }
+    if (flip) {
       step.build = BuildSide::kRight;
     }
   }
@@ -9712,6 +9813,27 @@ arrow::Status Binder::OrderBlock(std::size_t b) {
   block.stats.reserve(block.relations.size());
   for (const std::size_t r : block.relations) {
     block.stats.push_back(JoinRelation{.rows = RelationEstimate(r)});
+    if (options_.trace != nullptr) {
+      const auto rows = block.stats.back().rows;
+      std::string_view source = "unknown_rows";
+      if (rows.has_value()) {
+        if (relations_[r].unit) {
+          source = "outer_join";
+        } else if (!relations_[r].scan_filter.empty()) {
+          source = "filtered_input";
+        } else {
+          source = std::holds_alternative<TableSource>(scope_.bindings()[r].source())
+                       ? "footer_rows"
+                       : "derived_input";
+        }
+      }
+      options_.trace->Decision("statistics", "input_rows",
+                               rows ? TraceOutcome::kApplied : TraceOutcome::kSkipped, source,
+                               {{"relation", r},
+                                {"local_input", block.stats.size() - 1},
+                                {"join_block", b},
+                                {"rows", rows.value_or(-1)}});
+    }
   }
   block.root = 0;
   block.one_row.clear();
@@ -9774,7 +9896,13 @@ arrow::Status Binder::OrderBlock(std::size_t b) {
     edge.a = index_in_core[edge.a];
     edge.b = index_in_core[edge.b];
   }
-  block.steps = OrderJoins(stats, edges, options_.build_side_ratio, options_.join_order);
+  if (options_.trace != nullptr) {
+    options_.trace->Decision("binding", "disconnected_inputs", TraceOutcome::kApplied,
+                             "separate_components",
+                             {{"core", core.size()}, {"one_row", block.one_row.size()}});
+  }
+  block.steps =
+      OrderJoins(stats, edges, options_.build_side_ratio, options_.join_order, {}, options_.trace);
   for (JoinStep& step : block.steps) {
     for (JoinOperand* operand : {&step.left, &step.right}) {
       if (!operand->step) {
@@ -9837,7 +9965,18 @@ std::optional<int64_t> Binder::FilteredRelationRows(std::size_t r) const {
     }
     const int field = Narrow<int>(location->column);
     const auto& column = estimates_.Column(source->table, field);
+    const auto before = kept;
     kept = PredicateRows(kept, predicate, column.range, column.domain);
+    if (options_.trace != nullptr) {
+      options_.trace->Decision("statistics", "predicate_rows", TraceOutcome::kApplied,
+                               "scan_predicate",
+                               {{"column_id", std::to_underlying(predicate.column->id)},
+                                {"kind", std::to_underlying(predicate.kind)},
+                                {"exact_range", column.range.exact},
+                                {"domain", column.domain.value_or(-1)},
+                                {"input_rows", before},
+                                {"rows", kept}});
+    }
   }
   return kept;
 }
@@ -10788,6 +10927,16 @@ LogicalNodePtr Binder::UnitNode(std::size_t u) {
           ? ChooseBuildSide(left_rows, right_rows,
                             std::max(kPreservedBuildRatio, options_.build_side_ratio))
           : BuildSide::kRight;
+  if (options_.trace != nullptr) {
+    options_.trace->Decision(
+        "binding", "outer_build", TraceOutcome::kApplied,
+        unit.kind == JoinKind::kLeft && !unit.keys.empty() ? "preserved_ratio" : "fixed_build",
+        {{"unit", u},
+         {"left_rows", left_rows.value_or(-1)},
+         {"right_rows", right_rows.value_or(-1)},
+         {"build_left", build == BuildSide::kLeft},
+         {"build_ratio", std::max(kPreservedBuildRatio, options_.build_side_ratio)}});
+  }
   // Its left input's slot inside that input, below the unit, which pads what the slot's filters
   // keep (ADR 0041's decision 9).
   return Make(JoinNode{
@@ -10894,6 +11043,27 @@ LogicalNodePtr Binder::CoreTree(std::size_t b) {
         .order_source = step.order_source,
         .estimate = step.estimate,  // kept for the passes above (ADR 0026)
         .span = item.connector == sql::Connector::kFirst ? item.span : item.connector_span});
+    if (auto* trace = options_.trace; trace != nullptr && trace->WantsDecisions()) {
+      const auto& join = std::get<JoinNode>(*built[k]);
+      const auto rows = [&](const JoinOperand& input) {
+        return input.step ? block.steps[input.index].estimate
+                          : block.stats[input.index].rows.value_or(-1);
+      };
+      trace->Decision("binding", "join_step", TraceOutcome::kApplied,
+                      step.edges.empty() ? "cross_product" : "keyed_join",
+                      {{"join_block", b},
+                       {"join", k},
+                       {"node_id", trace->NodeId(built[k])},
+                       {"left_id", trace->NodeId(join.left)},
+                       {"right_id", trace->NodeId(join.right)},
+                       {"left_rows", rows(step.left)},
+                       {"right_rows", rows(step.right)},
+                       {"rows", step.estimate},
+                       {"build_left", step.build == BuildSide::kLeft},
+                       {"build_ratio", options_.build_side_ratio},
+                       {"keys", join.keys.size()},
+                       {"residuals", join.residual.size()}});
+    }
   }
   return built.back();  // the last step is the root: the steps are in dependency order
 }
@@ -10972,6 +11142,10 @@ void Binder::PushSemiJoinsDown() {
     const auto* join = std::get_if<SubqueryJoin>(&entry);
     if (const std::optional<std::size_t> relation =
             join != nullptr ? PushableSemiJoin(*join) : std::nullopt) {
+      if (options_.trace != nullptr) {
+        options_.trace->Decision("binding", "push_semi_join", TraceOutcome::kApplied,
+                                 "single_input", {{"relation", *relation}});
+      }
       relations_[*relation].semi_joins.push_back(std::get<SubqueryJoin>(std::move(entry)));
     } else {
       kept.push_back(std::move(entry));
@@ -11291,27 +11465,21 @@ std::optional<sql::Literal> DateLiteralOf(const sql::CastExpr& cast) {
       .kind = sql::Literal::Kind::kDate, .negative = false, .text = lit->text, .span = cast.span};
 }
 
-void FoldDateCasts(sql::Expr& expr);
-void FoldDateCastsInBlock(sql::SelectStatement& stmt);  // a subquery folds its own block
-
-void FoldWindowSpec(sql::WindowSpec& spec) {
-  for (sql::Expr& expr : spec.partition_by) {
-    FoldDateCasts(expr);
-  }
-  for (auto& key : spec.order_by) {
-    FoldDateCasts(*key.expr);
-  }
-  if (spec.frame) {
-    if (spec.frame->start.offset) {
-      FoldDateCasts(**spec.frame->start.offset);
-    }
-    if (spec.frame->end && spec.frame->end->offset) {
-      FoldDateCasts(**spec.frame->end->offset);
-    }
-  }
-}
-
 struct FoldDateCastsOf {
+  PlannerTrace* trace;
+  void FoldDateCasts(sql::Expr& expr) const;
+  void FoldDateCastsInBlock(sql::SelectStatement& stmt) const;
+  void FoldWindowSpec(sql::WindowSpec& spec) const;
+
+  void FoldGrouping(sql::GroupingElement& element) const {
+    for (sql::Expr& expr : element.exprs) {
+      FoldDateCasts(expr);
+    }
+    for (sql::GroupingElement& child : element.elements) {
+      FoldGrouping(child);
+    }
+  }
+
   void operator()(sql::WindowCall& call) const {
     for (sql::Expr& arg : call.args) {
       FoldDateCasts(arg);
@@ -11385,12 +11553,32 @@ struct FoldDateCastsOf {
   void operator()(sql::CastExpr& cast) const { FoldDateCasts(*cast.operand); }
 };
 
+void FoldDateCastsOf::FoldWindowSpec(sql::WindowSpec& spec) const {
+  for (sql::Expr& expr : spec.partition_by) {
+    FoldDateCasts(expr);
+  }
+  for (auto& key : spec.order_by) {
+    FoldDateCasts(*key.expr);
+  }
+  if (spec.frame) {
+    if (spec.frame->start.offset) {
+      FoldDateCasts(**spec.frame->start.offset);
+    }
+    if (spec.frame->end && spec.frame->end->offset) {
+      FoldDateCasts(**spec.frame->end->offset);
+    }
+  }
+}
+
 // Every date cast of a string literal in `expr` as its DATE literal, innermost first (a cast of
 // that literal again stays a cast).
-void FoldDateCasts(sql::Expr& expr) {
-  std::visit(FoldDateCastsOf{}, static_cast<sql::ExprNode&>(expr));
+void FoldDateCastsOf::FoldDateCasts(sql::Expr& expr) const {
+  std::visit(*this, static_cast<sql::ExprNode&>(expr));
   if (const auto* cast = std::get_if<sql::CastExpr>(&expr)) {
     if (std::optional<sql::Literal> date = DateLiteralOf(*cast)) {
+      if (trace != nullptr) {
+        trace->Decision("binding", "fold_date_cast", TraceOutcome::kApplied, "string_literal");
+      }
       expr = sql::Expr(*std::move(date));
     }
   }
@@ -11399,7 +11587,7 @@ void FoldDateCasts(sql::Expr& expr) {
 // Every block of the statement, nested ones included: one folded tree serves every level, so a
 // nested CAST('YYYY-MM-DD' AS DATE) is a date literal there too (the binder holds a reference to
 // the folded statement, so folding per level would fold a copy nothing reads).
-void FoldDateCastsInBlock(sql::SelectStatement& stmt) {
+void FoldDateCastsOf::FoldDateCastsInBlock(sql::SelectStatement& stmt) const {
   static_assert(sql::kSelectStatementFields == 21, "revisit this walk");
   static_assert(sql::kSelectItemKinds == 2, "revisit this walk");
   for (auto& window : stmt.windows) {
@@ -11422,16 +11610,8 @@ void FoldDateCastsInBlock(sql::SelectStatement& stmt) {
     }
   }
   // A grouping element's expressions (ADR 0038), as the plain list's.
-  const auto fold_element = [](this const auto& self, sql::GroupingElement& element) -> void {
-    for (sql::Expr& expr : element.exprs) {
-      FoldDateCasts(expr);
-    }
-    for (sql::GroupingElement& child : element.elements) {
-      self(child);
-    }
-  };
   for (sql::GroupingElement& element : stmt.grouping) {
-    fold_element(element);
+    FoldGrouping(element);
   }
   for (sql::FromItem& item : stmt.from) {  // an ON is a conjunction like WHERE (rule 10)
     for (sql::Expr& expr : item.on) {
@@ -11446,8 +11626,11 @@ void FoldDateCastsInBlock(sql::SelectStatement& stmt) {
   }
 }
 
-sql::SelectStatement FoldDateCasts(sql::SelectStatement stmt) {
-  FoldDateCastsInBlock(stmt);
+sql::SelectStatement FoldDateCasts(sql::SelectStatement stmt, PlannerTrace* trace) {
+  if (trace != nullptr) {
+    trace->BeginAttempt();
+  }
+  FoldDateCastsOf{.trace = trace}.FoldDateCastsInBlock(stmt);
   return stmt;
 }
 
@@ -12384,12 +12567,13 @@ BoundBlock BoundBlockOf(LogicalPlan plan) {
   return BoundBlock{.plan = std::move(plan), .columns = std::move(columns)};
 }
 
-arrow::Result<BoundBlock> BindBlock(const sql::SelectStatement& stmt, const Catalog& catalog,
-                                    const BindOptions& options, ColumnIdSource& ids,
-                                    RowEstimates& estimates, const CteFrame* ctes,
-                                    const Scope* outer, bool outer_encloses,
-                                    const SubqueryContext* exists, Visibility outer_visible,
-                                    bool has_preceding_scope, bool capture_compound_order) {
+arrow::Result<BoundBlock> BindBlockContents(const sql::SelectStatement& stmt,
+                                            const Catalog& catalog, const BindOptions& options,
+                                            ColumnIdSource& ids, RowEstimates& estimates,
+                                            const CteFrame* ctes, const Scope* outer,
+                                            bool outer_encloses, const SubqueryContext* exists,
+                                            Visibility outer_visible, bool has_preceding_scope,
+                                            bool capture_compound_order) {
   static_assert(sql::kSelectStatementFields == 21, "revisit this walk");
   // The frames of this block: one per CTE holding the CTEs before it, then the block's own.
   std::deque<CteFrame> frames;
@@ -12492,12 +12676,53 @@ arrow::Result<BoundBlock> BindBlock(const sql::SelectStatement& stmt, const Cata
                 outer_encloses, exists, outer_visible, has_preceding_scope, &own);
   auto result = binder.Bind();
   if (binder.NeedsGlobalRebind()) {
+    if (options.trace != nullptr) {
+      options.trace->Decision("binding", "rebind_block", TraceOutcome::kApplied, "implicit_global");
+    }
     Binder global(stmt, binder.Bindings(), ids, options, estimates, outer, &bind_sub,
                   outer_encloses, exists, outer_visible, has_preceding_scope, &own,
                   /*implicit_global=*/true);
     return finish(global, global.Bind());
   }
   return finish(binder, std::move(result));
+}
+
+arrow::Result<BoundBlock> BindBlock(const sql::SelectStatement& stmt, const Catalog& catalog,
+                                    const BindOptions& options, ColumnIdSource& ids,
+                                    RowEstimates& estimates, const CteFrame* ctes,
+                                    const Scope* outer, bool outer_encloses,
+                                    const SubqueryContext* exists, Visibility outer_visible,
+                                    bool has_preceding_scope, bool capture_compound_order) {
+  auto* trace = options.trace;
+  const auto parent = trace != nullptr ? trace->BeginBlock() : 0;
+  auto result =
+      BindBlockContents(stmt, catalog, options, ids, estimates, ctes, outer, outer_encloses, exists,
+                        outer_visible, has_preceding_scope, capture_compound_order);
+  if (trace != nullptr) {
+    if (result.ok()) {
+      std::string_view shape = "projection";
+      if (!stmt.set_operation.empty()) {
+        shape = "set_operation";
+      } else if (result->global_aggregate) {
+        shape = "global_aggregate";
+      } else if (HasGroupBy(stmt)) {
+        shape = "grouped";
+      }
+      trace->Decision("binding", "bind_block", TraceOutcome::kApplied, shape,
+                      {{"parent_block", parent},
+                       {"inputs", stmt.from.size()},
+                       {"outputs", result->columns.size()},
+                       {"node_id", trace->NodeId(result->plan.root)}});
+    } else {
+      const auto detail = GetSqlError(result.status());
+      trace->Decision("binding", "bind_block", TraceOutcome::kFailed,
+                      detail && detail->kind() == SqlErrorDetail::Kind::kUnsupported
+                          ? "unsupported"
+                          : "bind_error");
+    }
+    trace->EndBlock(parent);
+  }
+  return result;
 }
 
 arrow::Result<LogicalPlan> BindFolded(const sql::SelectStatement& folded, const Catalog& catalog,
@@ -12513,7 +12738,7 @@ arrow::Result<LogicalPlan> BindFolded(const sql::SelectStatement& folded, const 
 
 arrow::Result<LogicalPlan> Bind(const sql::SelectStatement& stmt, const Catalog& catalog,
                                 const BindOptions& options) {
-  const auto folded = FoldDateCasts(stmt);
+  const auto folded = FoldDateCasts(stmt, options.trace);
   ARROW_RETURN_NOT_OK(CheckSupported(folded));
   RowEstimates estimates;
   return BindFolded(folded, catalog, options, estimates);
@@ -12528,16 +12753,33 @@ arrow::Result<LogicalPlan> BindAndOptimize(const sql::SelectStatement& stmt, con
   JoinSearchStats local;
   auto& stats = options.join_search_stats != nullptr ? *options.join_search_stats : local;
   stats = {};
+  std::optional<JoinSearchDetails> trace_details;
   auto* details = options.join_search_details;
   if (details != nullptr) {
     *details = {};
+  } else if (options.trace != nullptr && options.trace->WantsDecisions()) {
+    details = &trace_details.emplace();
   }
-  const auto folded = FoldDateCasts(stmt);
+  const auto folded = FoldDateCasts(stmt, options.trace);
   const bool sliced = UsesDPhyp(options.join_order) && HasRowSlice(folded);
   bool bind_final = false;
-  ARROW_RETURN_NOT_OK(CheckSupported(folded, sliced ? &bind_final : nullptr));
+  const auto supported = CheckSupported(folded, sliced ? &bind_final : nullptr);
+  if (options.trace != nullptr) {
+    options.trace->Summary("binding", "check_supported",
+                           supported.ok() ? TraceOutcome::kApplied : TraceOutcome::kFailed,
+                           supported.ok() ? "supported" : "unsupported");
+    if (supported.ok()) {
+      std::string_view policy = options.join_order == JoinOrderSearch::kGreedy ? "greedy" : "dpccp";
+      if (UsesDPhyp(options.join_order)) {
+        policy = bind_final ? "limit_barrier" : "post_unnesting";
+      }
+      options.trace->Decision("binding", "order_policy", TraceOutcome::kApplied, policy);
+    }
+  }
+  ARROW_RETURN_NOT_OK(supported);
   RowEstimates estimates;
   auto mode = options;
+  mode.join_search_details = details;
   using Clock = std::chrono::steady_clock;
   const auto elapsed = [](Clock::time_point start) {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
@@ -12602,6 +12844,15 @@ arrow::Result<LogicalPlan> BindAndOptimize(const sql::SelectStatement& stmt, con
     }
     // Discard all regions together. Rebind with fresh IDs, keeping the
     // statement's footer estimates, key scan budget and attempt diagnostics.
+    if (options.trace != nullptr) {
+      const auto rebind_reason =
+          details == nullptr || details->fallback_reason == JoinSearchReason::kNone
+              ? "unproved_order"
+              : JoinSearchReasonName(details->fallback_reason);
+      options.trace->Summary("binding", "rebind_dpccp", TraceOutcome::kApplied, rebind_reason,
+                             {{"discarded_changes", stats.changed}});
+      options.trace->BeginAttempt();
+    }
     stats.legacy_fallback = true;
     stats.changed = 0;
     mode.join_order = JoinOrderSearch::kDPccp;

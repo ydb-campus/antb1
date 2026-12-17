@@ -22,6 +22,7 @@
 #include "antb1/exec/scalar_aggregate.h"
 #include "antb1/exec/sort.h"
 #include "antb1/plan/logical_plan.h"
+#include "antb1/plan/planner_trace.h"
 #include "antb1/plan/sql_status.h"
 
 #include "../hash_join.h"
@@ -1510,6 +1511,54 @@ TEST_F(PhysicalPlannerTest, ASemiJoinWithoutAProbePipelineBuildsOnItsRightInputI
   // shape below the join, not about the kind or the side.
   EXPECT_EQ(tree(PlanOf(join_of(scan, plan::BuildSide::kLeft), 2)),
             "RightJoin/HashJoin/Scan/HashBuild/Scan/");
+}
+
+TEST_F(PhysicalPlannerTest, TraceExplainsWhereTheChosenLeftBuildWasReversed) {
+  struct Reversals final : plan::PlannerTraceSink {
+    std::vector<plan::TraceEvent> events;
+    void OnEvent(const plan::TraceEvent& event) override {
+      if (event.phase == "physical" && event.rule == "build_right") {
+        events.push_back(event);
+      }
+    }
+  };
+  const auto scan = Node(plan::ScanNode{.table = Table(true), .fields = {0, 1}});
+  const auto x = Column(0, "x", LogicalType::kBigInt);
+  const auto sorted = Node(plan::SortNode{.input = scan, .keys = {plan::SortKey{.column = x}}});
+  for (const std::string_view reason :
+       {"no_probe_pipeline", "early_stop", "keyless_left", "kept"}) {
+    SCOPED_TRACE(reason);
+    plan::JoinNode join{.kind = plan::JoinKind::kLeft,
+                        .left = scan,
+                        .right = reason == "no_probe_pipeline" ? sorted : scan,
+                        .build = plan::BuildSide::kLeft};
+    if (reason != "keyless_left") {
+      join.keys.push_back({.left = x, .right = x});
+    }
+    const auto original = Node(std::move(join));
+    const auto root =
+        reason == "early_stop" ? Node(plan::LimitNode{.input = original, .limit = 1}) : original;
+    Reversals sink;
+    plan::PlannerTrace trace(sink);
+    trace.Start();
+    const auto id = trace.NodeId(original);
+    const auto physical = BuildPhysicalPlan(PlanOf(root, 4), nullptr, &trace);
+    trace.Finish(physical.ok());
+    ASSERT_TRUE(physical.ok()) << physical.status();
+    if (reason == "kept") {
+      EXPECT_TRUE(sink.events.empty());
+      continue;
+    }
+    ASSERT_EQ(sink.events.size(), 1U);
+    const auto& event = sink.events.front();
+    EXPECT_EQ(event.reason, reason);
+    EXPECT_EQ(event.node_id, id);
+    const auto replacement =
+        std::ranges::find(event.evidence, "replacement_id", &plan::TraceNumber::key);
+    ASSERT_NE(replacement, event.evidence.end());
+    EXPECT_GT(replacement->value, 0);
+    EXPECT_NE(replacement->value, Narrow<int64_t>(id));
+  }
 }
 
 TEST_F(PhysicalPlannerTest, FiltersCompletedProbeGroupsBeforeAnInnerJoin) {

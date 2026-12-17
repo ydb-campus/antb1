@@ -10,6 +10,7 @@
 #include <optional>
 #include <set>
 #include <span>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -17,6 +18,7 @@
 #include "antb1/common/int128.h"
 #include "antb1/common/narrow.h"
 #include "antb1/plan/logical_plan.h"
+#include "antb1/plan/planner_trace.h"
 
 #include "column_classes.h"
 #include "join_cost.h"
@@ -50,11 +52,12 @@ class Searcher {
   using Mask = JoinMask;
 
   Searcher(std::span<const JoinRelation> relations, std::span<const JoinEdge> edges,
-           JoinCostInputs cost_inputs)
+           JoinCostInputs cost_inputs, PlannerTrace* trace)
       : relations_(relations),
         edges_(edges),
         model_(relations, edges, cost_inputs),
-        n_(relations.size()) {
+        n_(relations.size()),
+        trace_(trace) {
     ANTB1_CHECK(n_ >= 2);
     ANTB1_CHECK(n_ <= kSearchRelations);
     adjacent_.assign(n_, 0);
@@ -233,7 +236,16 @@ class Searcher {
     const int64_t total =
         SaturatedEstimate(Int128{left.cost} + right.cost + model_.StepCost(s1, s2));
     Entry& out = memo_[s];
-    if (out.cost >= 0 && out.cost <= total) {
+    const bool retain = out.cost < 0 || total < out.cost;
+    if (trace_ != nullptr && trace_->WantsSearch()) {
+      const std::string_view win = out.cost < 0 ? "first_plan" : "cheaper_plan_found";
+      const std::string_view lose = total == out.cost ? "equal_cost" : "initial_plan_cheaper";
+      trace_->Search(
+          "binding", "dpccp_candidate", retain ? TraceOutcome::kApplied : TraceOutcome::kRejected,
+          retain ? win : lose,
+          {{"left_mask", s1}, {"right_mask", s2}, {"cost", total}, {"previous_cost", out.cost}});
+    }
+    if (!retain) {
       return;
     }
     // The lower minimum relation is the left input, so that a tree reads from where it begins.
@@ -245,6 +257,7 @@ class Searcher {
   std::span<const JoinEdge> edges_;
   JoinCostModel model_;
   std::size_t n_;
+  PlannerTrace* trace_;
   std::vector<Mask> adjacent_;
   std::vector<JoinHyperedge> graph_;
   std::vector<Entry> memo_;
@@ -255,20 +268,35 @@ class Searcher {
 class Orderer {
  public:
   Orderer(std::span<const JoinRelation> relations, std::span<const JoinEdge> edges,
-          int64_t build_side_ratio, JoinOrderSearch search, JoinCostInputs cost_inputs)
+          int64_t build_side_ratio, JoinOrderSearch search, JoinCostInputs cost_inputs,
+          PlannerTrace* trace)
       : relations_(relations),
         edges_(edges),
         edges_of_(EdgesOf(relations.size(), edges)),
         joined_(relations.size(), false),
         ratio_(build_side_ratio),
         search_(search),
-        cost_inputs_(cost_inputs) {
+        cost_inputs_(cost_inputs),
+        trace_(trace) {
     ANTB1_CHECK(build_side_ratio >= 100);
   }
 
   std::vector<JoinStep> Order() {
+    const auto record = [&](std::string_view reason) {
+      if (trace_ != nullptr) {
+        trace_->Decision("binding", "initial_order", TraceOutcome::kApplied, reason,
+                         {{"inputs", relations_.size()},
+                          {"edges", edges_.size()},
+                          {"limit", kSearchRelations},
+                          {"build_ratio", ratio_}});
+      }
+    };
+    if (relations_.size() < 2) {
+      return Greedy();
+    }
     if (UsesDPhyp(search_)) {
       if (relations_.size() == 2) {
+        record("binary_orientation");
         // Same orientation as Searcher::Emit, without constructing a memo.
         // Largest-first here would silently change an explicit build ratio.
         const std::size_t left = relations_[0].rows && !relations_[1].rows ? 1U : 0U;
@@ -277,18 +305,22 @@ class Orderer {
         const auto rows = JoinRowsOf(edges_, Rows(left), Rows(right), Crossing(right));
         return {Add({.index = left}, right, rows, relations_[left].rows)};
       }
+      record(relations_.size() <= kSearchRelations ? "deferred" : "vertex_limit");
       return Greedy();
     }
-    if (search_ != JoinOrderSearch::kGreedy && relations_.size() >= 2 &&
-        relations_.size() <= kSearchRelations) {
-      Searcher searcher(relations_, edges_, cost_inputs_);
+    if (search_ != JoinOrderSearch::kGreedy && relations_.size() <= kSearchRelations) {
+      Searcher searcher(relations_, edges_, cost_inputs_, trace_);
       if (searcher.Solve()) {
+        record("dpccp");
         std::vector<JoinStep> steps;
         searcher.Emit(searcher.All(), ratio_, steps);
         return steps;
       }
       // No plan for every relation at once: they are not connected, which the binder never
       // passes. Falling through lets the greedy walk's own check say so.
+      record("no_plan");
+    } else {
+      record(search_ == JoinOrderSearch::kGreedy ? "greedy" : "vertex_limit");
     }
     return Greedy();
   }
@@ -309,6 +341,11 @@ class Orderer {
     }
     // The probe is the left input of the first step rather than a step of its own: a step is a
     // join, and the probe joins nothing by itself.
+    if (trace_ != nullptr) {
+      trace_->Decision("binding", "greedy_probe", TraceOutcome::kApplied,
+                       relations_[probe].rows ? "largest_input" : "unknown_rows",
+                       {{"input", probe}, {"rows", relations_[probe].rows.value_or(-1)}});
+    }
     joined_[probe] = true;
     JoinOperand left{.step = false, .index = probe};
     int64_t joined_rows = Rows(probe);
@@ -320,7 +357,18 @@ class Orderer {
           continue;
         }
         const std::optional<int64_t> estimate = Estimate(c, joined_rows);
-        if (estimate.has_value() && (!next.has_value() || *estimate < smallest)) {
+        const bool better = estimate.has_value() && (!next.has_value() || *estimate < smallest);
+        if (trace_ != nullptr && trace_->WantsSearch()) {
+          const std::string_view loss = estimate ? "no_improvement" : "disconnected";
+          trace_->Search("binding", "greedy_candidate",
+                         better ? TraceOutcome::kApplied : TraceOutcome::kRejected,
+                         better ? "smallest_so_far" : loss,
+                         {{"step", steps.size()},
+                          {"input", c},
+                          {"rows", estimate.value_or(-1)},
+                          {"previous_rows", next.has_value() ? smallest : -1}});
+        }
+        if (better) {
           next = c;
           smallest = *estimate;
         }
@@ -394,6 +442,7 @@ class Orderer {
   int64_t ratio_;  // hundredths of a factor, at least 100
   JoinOrderSearch search_;
   JoinCostInputs cost_inputs_;
+  PlannerTrace* trace_;
 };
 
 }  // namespace
@@ -505,10 +554,11 @@ void InferJoinEdges(std::vector<JoinEdge>& edges) {
 
 std::vector<JoinStep> OrderJoins(std::span<const JoinRelation> relations,
                                  std::span<const JoinEdge> edges, int64_t build_side_ratio,
-                                 JoinOrderSearch search, JoinCostInputs cost_inputs) {
+                                 JoinOrderSearch search, JoinCostInputs cost_inputs,
+                                 PlannerTrace* trace) {
   const auto connected_order = [&](std::span<const JoinRelation> part,
                                    std::span<const JoinEdge> keys, JoinCostInputs cost) {
-    auto steps = Orderer(part, keys, build_side_ratio, search, cost).Order();
+    auto steps = Orderer(part, keys, build_side_ratio, search, cost, trace).Order();
     // Only this range has a choice of association. A pair has just one
     // split and above the cap both modes use the same greedy walk. Mark
     // each component before combining disconnected parts with crosses.

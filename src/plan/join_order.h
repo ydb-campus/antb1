@@ -95,7 +95,7 @@ std::vector<JoinStep> OrderJoins(std::span<const JoinRelation> relations,
                                  std::span<const JoinEdge> edges,
                                  int64_t build_side_ratio = kBuildSideRatio,
                                  JoinOrderSearch search = JoinOrderSearch::kCost,
-                                 JoinCostInputs cost_inputs = {});
+                                 JoinCostInputs cost_inputs = {}, PlannerTrace* trace = nullptr);
 
 // The row-only cost of `steps`: the rows every one of its joins produces plus the rows
 // of its smaller input (the side a hash join holds), summed over its steps.

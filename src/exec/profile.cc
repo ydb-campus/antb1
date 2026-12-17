@@ -14,14 +14,14 @@ namespace antb1::exec {
 ProfileNode* ProfileNode::Child(std::size_t index) {
   const std::scoped_lock lock(mutex_);
   while (children_.size() <= index) {
-    children_.push_back(std::make_unique<ProfileNode>());
+    children_.push_back(std::make_unique<ProfileNode>(choices_ != nullptr));
   }
   return children_[index].get();
 }
 
 ProfileNode* ProfileNode::Park() {
   const std::scoped_lock lock(mutex_);
-  parked_.push_back(std::make_unique<ProfileNode>());
+  parked_.push_back(std::make_unique<ProfileNode>(choices_ != nullptr));
   return parked_.back().get();
 }
 

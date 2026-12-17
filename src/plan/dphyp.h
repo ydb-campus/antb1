@@ -12,6 +12,8 @@
 
 namespace antb1::plan {
 
+class PlannerTrace;
+
 // Private search over a single inner region (ADR 0044, J2). The complete graph determines
 // connectivity. Only the binary equalities in keys contribute divisors to the cost model.
 // The caller supplies both views and cost inputs with the same local numbering for the search.
@@ -77,6 +79,7 @@ struct DPhypResult {
 // trace records each buildable split once, lowest vertex on the left, before orientation.
 // It includes connected components of a disconnected graph and is cleared on any limit.
 [[nodiscard]] DPhypResult SearchDPhyp(const DPhypProblem& problem, DPhypLimits limits = {},
-                                      std::vector<DPhypSplit>* splits = nullptr);
+                                      std::vector<DPhypSplit>* splits = nullptr,
+                                      PlannerTrace* trace = nullptr);
 
 }  // namespace antb1::plan

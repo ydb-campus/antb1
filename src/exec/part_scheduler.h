@@ -190,6 +190,9 @@ class PartScheduler {
     shared_->stop = false;  // no task runs any more
     next_submit_ = next_result_ + 1;
     window_ = 1;
+    if (budget_ != nullptr) {
+      budget_->RecordPartRetry();
+    }
     if (before_retry_) {
       before_retry_();
     }
