@@ -7,6 +7,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -48,18 +49,31 @@ std::shared_ptr<arrow::Schema> FieldsOf(const plan::Table& table, const std::vec
 // A sparse build can still cover the whole probe. Read one key-only batch before committing this
 // part to the filtered decoder. Failure to obtain a sample leaves the ordinary scan in charge.
 bool SampleRejectsKeys(const plan::Table& table, int64_t part, int field, const KeyFilter& filter,
-                       const ExecContext& ctx) {
+                       const ExecContext& ctx, ProfileNode* profile) {
+  const auto decide = [&](bool use, std::string_view reason, int64_t count = 0,
+                          int64_t misses = 0) {
+    if (profile != nullptr && profile->choices() != nullptr) {
+      TraceChoice(profile, "runtime", "scan_sample",
+                  use ? plan::TraceOutcome::kApplied : plan::TraceOutcome::kRejected, reason,
+                  {{"part", part},
+                   {"field", field},
+                   {"sampled", count},
+                   {"rejected", misses},
+                   {"min_rejected", (count / 2) + 1}});
+    }
+    return use;
+  };
   if (ctx.budget != nullptr && ctx.budget->under_pressure()) {
-    return false;
+    return decide(false, "pressure");
   }
   constexpr int64_t kSampleRows = 128;
   auto sample = table.ScanPart(part, {field}, kSampleRows, ctx.pool, ctx.scans);
   if (!sample.ok()) {
-    return false;
+    return decide(false, "scan_error");
   }
   std::shared_ptr<arrow::RecordBatch> batch;
   if (!(*sample)->ReadNext(&batch).ok() || batch == nullptr || batch->num_rows() == 0) {
-    return false;
+    return decide(false, "no_sample");
   }
   const auto rejected = [&]<typename Array>(const Array& keys) {
     const int64_t count = std::min(keys.length(), kSampleRows);
@@ -69,7 +83,8 @@ bool SampleRejectsKeys(const plan::Table& table, int64_t part, int field, const 
         ++misses;
       }
     }
-    return misses > count / 2;
+    const bool use = misses > count / 2;
+    return decide(use, use ? "selective" : "low_rejection", count, misses);
   };
   const auto& keys = *batch->column(0);
   if (keys.type_id() == arrow::Type::INT32) {
@@ -78,7 +93,7 @@ bool SampleRejectsKeys(const plan::Table& table, int64_t part, int field, const 
   if (keys.type_id() == arrow::Type::INT64) {
     return rejected(static_cast<const arrow::Int64Array&>(keys));
   }
-  return false;
+  return decide(false, "unsupported_type");
 }
 
 class RoutedPeriodScan final : public Operator {
@@ -270,8 +285,8 @@ arrow::Status TableScanOperator::Open(ExecContext& ctx) {
       if (on_strings) {
         dictionary_pieces_ = std::make_shared<std::atomic<int64_t>>(0);
       }
-      ARROW_ASSIGN_OR_RAISE(
-          filter, MakeScanFilter(scan_pushed_, *scan_schema_, ctx.pool, dictionary_pieces_));
+      ARROW_ASSIGN_OR_RAISE(filter, MakeScanFilter(scan_pushed_, *scan_schema_, ctx.pool,
+                                                   dictionary_pieces_, nullptr, profile()));
     }
     if (key_scan_.has_value() && key_scan_->exact.has_value()) {
       const auto& exact = *key_scan_->exact;
@@ -298,7 +313,7 @@ arrow::Status TableScanOperator::Open(ExecContext& ctx) {
     if (key_scan_.has_value() && key_scan_->filter != nullptr &&
         (!key_scan_->sample_exact ||
          SampleRejectsKeys(*table_, *part_, fields_[antb1::Narrow<std::size_t>(key_scan_->column)],
-                           *key_scan_->filter, ctx))) {
+                           *key_scan_->filter, ctx, profile()))) {
       if (key_scan_->sample_exact && profile() != nullptr) {
         profile()->Max("key_filter", MetricUnit::kCount, 1);
       }

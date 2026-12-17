@@ -54,7 +54,7 @@ using BuildPart = std::shared_ptr<const JoinBuildPart>;
 // key of this build. Verify the *same retained values* the join probes and gathers. The join
 // index already determined uniqueness and counted NULL surrogate keys when it was built.
 arrow::Result<bool> VerifyDimension(const JoinTable& table, int business_field,
-                                    const ExecContext& ctx) {
+                                    const ExecContext& ctx, ProfileNode* profile) {
   if (table.empty() || table.has_null() || !table.unique() || business_field < 0 ||
       business_field >= table.spec().schema()->num_fields() ||
       !table.spec().retains(business_field)) {
@@ -63,7 +63,8 @@ arrow::Result<bool> VerifyDimension(const JoinTable& table, int business_field,
   MemoryBudget scratch(plan::kMaxSharedResultBytes, ctx.pool);
   arrow::compute::ExecContext kernels(&scratch);
   const auto& type = table.spec().schema()->field(business_field)->type();
-  ARROW_ASSIGN_OR_RAISE(auto business_keys, MakeKeyTable({type}, &kernels, {}, ctx.budget));
+  ARROW_ASSIGN_OR_RAISE(auto business_keys,
+                        MakeKeyTable({type}, &kernels, {}, ctx.budget, profile));
   for (const auto& batch : table.chunks()) {
     const auto& column = batch->column(business_field);
     if (column->null_count() != 0) {
@@ -217,8 +218,21 @@ class JoinReassociationRejection final : public arrow::StatusDetail {
   std::string ToString() const override { return "reassociated join build exceeded its row limit"; }
 };
 
-arrow::Status CheckBuildRows(std::atomic<int64_t>* remaining, int64_t rows) {
-  if (remaining != nullptr && remaining->fetch_sub(rows, std::memory_order_relaxed) < rows) {
+arrow::Status CheckBuildRows(std::atomic<int64_t>* remaining, int64_t rows, int64_t limit,
+                             ProfileNode* profile) {
+  if (remaining == nullptr) {
+    return arrow::Status::OK();
+  }
+  const int64_t before = remaining->fetch_sub(rows, std::memory_order_relaxed);
+  if (before < rows) {
+    // Report the first crossing only, even when parallel parts exceed the bound together.
+    if (before >= 0 && profile != nullptr) {
+      TraceChoice(profile, "runtime", "build_guard", plan::TraceOutcome::kRejected, "row_limit",
+                  {{"limit", limit},
+                   {"before", limit - before},
+                   {"batch_rows", rows},
+                   {"rows", static_cast<uint64_t>(limit - before) + static_cast<uint64_t>(rows)}});
+    }
     return arrow::Status::CapacityError("reassociated join build exceeded its row limit")
         .WithDetail(std::make_shared<JoinReassociationRejection>());
   }
@@ -341,7 +355,7 @@ arrow::Result<std::vector<Batch>> JoinBuild::DrainInput(ExecContext& ctx, Memory
       if (rows == 0) {
         continue;
       }
-      status = CheckBuildRows(remaining, rows);
+      status = CheckBuildRows(remaining, rows, build_row_limit_.value_or(0), profile_);
       if (!status.ok()) {
         break;
       }
@@ -382,13 +396,14 @@ arrow::Status JoinBuild::BuildTable(ExecContext& ctx) {
   auto* row_cap = build_row_limit_ ? &remaining : nullptr;
   if (pipeline_ != nullptr) {
     task = [pipeline = pipeline_, part_ctx = PartContext(ctx), spec = spec_, profile = profile_,
-            row_cap](int64_t part, const std::atomic<bool>& stop) -> arrow::Result<BuildPart> {
+            row_cap, limit = build_row_limit_.value_or(0)](
+               int64_t part, const std::atomic<bool>& stop) -> arrow::Result<BuildPart> {
       const ProfileTimer part_time(profile, "part_time");
       auto rows = std::make_shared<JoinBuildPart>(spec, part_ctx.budget);
       ARROW_RETURN_NOT_OK(
           RunPart(*pipeline, part, part_ctx, stop, [&](const Batch& batch) -> arrow::Result<bool> {
             if (row_cap != nullptr) {
-              ARROW_RETURN_NOT_OK(CheckBuildRows(row_cap, batch.selected_rows()));
+              ARROW_RETURN_NOT_OK(CheckBuildRows(row_cap, batch.selected_rows(), limit, profile));
             }
             ARROW_RETURN_NOT_OK(rows->Append(batch, part_ctx.pool));
             return true;
@@ -411,14 +426,16 @@ arrow::Status JoinBuild::BuildTable(ExecContext& ctx) {
     profile_->Max("parts", MetricUnit::kCount, num_parts);
   }
   const int64_t window = PartWindow(ctx);
-  ARROW_ASSIGN_OR_RAISE(std::unique_ptr<JoinTableBuilder> builder,
-                        JoinTableBuilder::Make(spec_, num_parts, ctx.executor, window, ctx.budget));
+  ARROW_ASSIGN_OR_RAISE(
+      std::unique_ptr<JoinTableBuilder> builder,
+      JoinTableBuilder::Make(spec_, num_parts, ctx.executor, window, ctx.budget, profile_));
   arrow::Status status;
   {
     PartScheduler<BuildPart> scheduler(num_parts, std::move(task), ctx.executor, window,
                                        ctx.budget);
     // A part that runs out of memory runs again alone once the parts before it are merged. A
     // merge failure found here stays the build's: the next Add returns it.
+    scheduler.set_profile(profile_);
     scheduler.set_before_retry([&builder] { static_cast<void>(builder->Merged()); });
     for (int64_t part = 0; !scheduler.done(); ++part) {
       arrow::Result<BuildPart> rows = [&] {
@@ -449,7 +466,12 @@ arrow::Status JoinBuild::BuildTable(ExecContext& ctx) {
     const ProfileTimer finish(profile_, "finish");
     // Before Finish: it frees the parts the per-row hashes live in (ADR 0029's D1).
     ARROW_ASSIGN_OR_RAISE(key_filter, builder->MakeKeyFilter());
-    ARROW_ASSIGN_OR_RAISE(table_, builder->Finish(ctx.composite_filter_used));
+    ARROW_ASSIGN_OR_RAISE(table_, builder->Finish(ctx.composite_filter_used, profile_));
+    if (profile_ != nullptr && build_row_limit_) {
+      TraceChoice(profile_, "runtime", "build_guard", plan::TraceOutcome::kApplied, "within_limit",
+                  {{"limit", *build_row_limit_},
+                   {"rows", *build_row_limit_ - remaining.load(std::memory_order_relaxed)}});
+    }
     if (route_periods_) {
       auto routes = MakePeriodRoutes(*table_, ctx.pool);
       if (routes.ok()) {
@@ -469,8 +491,9 @@ arrow::Status JoinBuild::BuildTable(ExecContext& ctx) {
     }
     if (verify_dimension_business_field_) {
       const ProfileTimer check(profile_, "dimension_check");
-      ARROW_ASSIGN_OR_RAISE(const bool verified,
-                            VerifyDimension(*table_, *verify_dimension_business_field_, ctx));
+      ARROW_ASSIGN_OR_RAISE(
+          const bool verified,
+          VerifyDimension(*table_, *verify_dimension_business_field_, ctx, profile_));
       if (!verified) {
         return arrow::Status::Invalid("dimension keys do not identify unique non-NULL rows");
       }
@@ -543,11 +566,25 @@ arrow::Status PrepareBuilds(std::span<const std::shared_ptr<JoinBuild>> builds, 
       ANTB1_CHECK(builds[i].get() == build->probe_build());
       ARROW_RETURN_NOT_OK(prepare(*builds[i]));
       if (build->ProbeBuildIsEmpty()) {
+        TraceChoice(builds[i]->profile(), "runtime", "empty_join", plan::TraceOutcome::kApplied,
+                    "empty_probe_build",
+                    {{"skipped_builds", builds.size() - i},
+                     {"kind", std::to_underlying(builds[i]->kind())}});
         break;
       }
     }
     ARROW_RETURN_NOT_OK(prepare(*build));
-    if (EmptiesJoin(build->kind(), *build->table())) {
+    const bool stop = EmptiesJoin(build->kind(), *build->table());
+    if (build->profile() != nullptr) {
+      const std::string_view keep = build->table()->num_rows() == 0 ? "preserved" : "nonempty";
+      TraceChoice(build->profile(), "runtime", "empty_join",
+                  stop ? plan::TraceOutcome::kApplied : plan::TraceOutcome::kRejected,
+                  stop ? "empty_build" : keep,
+                  {{"kind", std::to_underlying(build->kind())},
+                   {"rows", build->table()->num_rows()},
+                   {"skipped_builds", stop ? builds.size() - i - 1 : 0}});
+    }
+    if (stop) {
       break;  // no row comes out of its join: the joins below it are never probed
     }
   }
@@ -794,6 +831,7 @@ void PartRightJoinOperator::StartProbe(const std::shared_ptr<const PartPipeline>
   };
   scheduler_ = std::make_unique<PartScheduler<PartBatches>>(count, std::move(task), ctx.executor,
                                                             PartWindow(ctx), ctx.budget);
+  scheduler_->set_profile(profile());
 }
 
 arrow::Status PartRightJoinOperator::StartGather() {
@@ -826,6 +864,7 @@ arrow::Status PartRightJoinOperator::StartGather() {
   };
   gathers_ = std::make_unique<PartScheduler<Batch>>(
       starts_->length(), std::move(task), context_.executor, context_.threads, context_.budget);
+  gathers_->set_profile(profile());
   return arrow::Status::OK();
 }
 
@@ -1401,29 +1440,48 @@ arrow::Status HashJoinOperator::StartReadyProbes(Batch& first) {
   // A worker must have enough rows to repay dispatch, and its whole output must fit one batch.
   constexpr int64_t kMinProbeTaskRows = 512;
   const auto max_rows = std::min<int64_t>(batch_size_, std::numeric_limits<std::uint32_t>::max());
-  if (first.selection != nullptr || first.data->num_rows() < kMinProbeTaskRows ||
-      first.data->num_rows() > max_rows || ctx_.executor->IsCurrentExecutor()) {
+  const int64_t rows = first.data->num_rows();
+  const auto decide = [&](std::string_view reason, std::size_t ready = 0, bool dispatch = false) {
+    if (profile() != nullptr && profile()->choices() != nullptr) {
+      TraceChoice(profile(), "runtime", "ready_probes",
+                  dispatch ? plan::TraceOutcome::kApplied : plan::TraceOutcome::kRejected, reason,
+                  {{"rows", rows},
+                   {"min_rows", kMinProbeTaskRows},
+                   {"max_rows", max_rows},
+                   {"successors", ready},
+                   {"threads", ctx_.threads},
+                   {"reference_bytes", ready == 0 ? 0 : (ready + 1) * sizeof(Batch)}});
+    }
     return arrow::Status::OK();
+  };
+  if (first.selection != nullptr) {
+    return decide("selection");
+  }
+  if (rows < kMinProbeTaskRows || rows > max_rows) {
+    return decide(rows < kMinProbeTaskRows ? "too_small" : "too_large");
+  }
+  if (ctx_.executor->IsCurrentExecutor()) {
+    return decide("on_worker");
   }
   // Pulling the first batch may have finished an entire wave of grouped output. Let the first
   // batch use a worker too, even when only one other partition is ready.
   const auto successors =
       input_->ReadyBatches(static_cast<std::size_t>(ctx_.threads - 1), kMinProbeTaskRows, max_rows);
   if (successors == 0) {
-    return arrow::Status::OK();
+    return decide("no_successor");
   }
   // If the extra references cannot fit, Pull still owns the first batch for its serial probe.
   const auto count = successors + 1;
   const auto status = ready_memory_.Resize(Narrow<int64_t>(count * sizeof(Batch)));
   if (status.IsOutOfMemory()) {
-    return arrow::Status::OK();
+    return decide("budget", successors);
   }
   ARROW_RETURN_NOT_OK(status);
   try {
     ready_batches_.reserve(count);
   } catch (const std::bad_alloc&) {
     ready_memory_.Release();
-    return arrow::Status::OK();
+    return decide("allocation", successors);
   }
   // Even a ready projection may allocate heap metadata when Next() wraps its arrays.
   ctx_.ready_probe_used->store(true, std::memory_order_relaxed);
@@ -1449,6 +1507,7 @@ arrow::Status HashJoinOperator::StartReadyProbes(Batch& first) {
   };
   ready_probes_ = std::make_unique<PartScheduler<Batch>>(parts, std::move(task), ctx_.executor,
                                                          parts, ctx_.budget);
+  ready_probes_->set_profile(profile());
   if (kind_ == plan::JoinKind::kLeft) {
     // Each result is published after its worker finishes reading that slot. Materialize this
     // wave so the join above can submit its own probes without pulling from in-flight workers.
@@ -1457,7 +1516,7 @@ arrow::Status HashJoinOperator::StartReadyProbes(Batch& first) {
     }
     ready_probes_.reset();
   }
-  return arrow::Status::OK();
+  return decide("dispatch", successors, true);
 }
 
 arrow::Result<Batch> HashJoinOperator::ProbeReady(const Batch& input) const {
@@ -1631,7 +1690,7 @@ arrow::Result<Batch> GroupedFullJoinCountsOperator::Next() {
   ProfileNode* fallback_profile = profile() == nullptr ? nullptr : profile()->Park();
   ARROW_ASSIGN_OR_RAISE(fallback_, make_fallback_(fallback_profile));
   if (profile() != nullptr) {
-    profile()->set_fallback_plan(fallback_profile);
+    profile()->set_fallback_plan(fallback_profile, "full_counts_oom");
   }
   ARROW_RETURN_NOT_OK(fallback_->Open(*ctx_));
   return fallback_->Next();
@@ -1813,11 +1872,15 @@ arrow::Status HashJoinOperator::FilterProbeQuantities(Batch& input) {
     const auto& build = probe.build->columns();
     if (build == nullptr || !build->table->unique() ||
         !build->table->spec().retains(probe.quantity)) {
+      TraceChoice(profile(), "runtime", "quantity_filter", plan::TraceOutcome::kRejected,
+                  "build_unavailable", {{"field", probe.quantity}});
       return arrow::Status::OK();
     }
   }
 
   ctx_.composite_filter_used->store(true, std::memory_order_relaxed);
+  TraceChoice(profile(), "runtime", "quantity_filter", plan::TraceOutcome::kApplied, "speculative",
+              {{"probes", probes.size()}});
   const ProfileTimer timer(profile(), "early_quantity_filter");
   const auto before = input.selected_rows();
   // Check a short prefix before paying for two lookups on every row of a large part. A
@@ -1833,7 +1896,14 @@ arrow::Status HashJoinOperator::FilterProbeQuantities(Batch& input) {
     const int64_t sampled = sample.selected_rows();
     if (sampled >= kSampleRows / 2) {
       ARROW_ASSIGN_OR_RAISE(const auto kept, QuantitySelection(sample));
-      if (kept->true_count() * 2 >= sampled) {
+      const auto retained = kept->true_count();
+      const bool bypass = retained * 2 >= sampled;
+      TraceChoice(
+          profile(), "runtime", "quantity_filter",
+          bypass ? plan::TraceOutcome::kRejected : plan::TraceOutcome::kApplied,
+          bypass ? "low_rejection" : "selective",
+          {{"sampled", sampled}, {"retained", retained}, {"min_rejected", (sampled / 2) + 1}});
+      if (bypass) {
         early_quantity_mode_ = EarlyQuantityMode::kBypass;
         if (profile() != nullptr) {
           profile()->AddNoThrow("early_quantity_bypassed_parts", MetricUnit::kCount, 1);
@@ -2614,21 +2684,55 @@ HashJoinOperator::GroupedLookupMode HashJoinOperator::ChooseGroupedLookup() cons
   constexpr int64_t kMaxLookupRows = 1024;
   const auto field = grouped_lookup_;
   const auto& spec = table_->spec();
-  if (!field || kind_ != plan::JoinKind::kInner || !residual_.empty() || !table_->unique() ||
-      table_->layout() != JoinTable::Layout::kDirect || table_->num_rows() > kMaxLookupRows ||
-      spec.keys().size() != 1 || spec.any_null_equal()) {
-    return GroupedLookupMode::kOrdinary;
+  const auto choose = [&](std::string_view reason,
+                          GroupedLookupMode mode = GroupedLookupMode::kOrdinary) {
+    if (profile() != nullptr && profile()->choices() != nullptr) {
+      TraceChoice(profile(), "runtime", "grouped_lookup",
+                  mode == GroupedLookupMode::kOrdinary ? plan::TraceOutcome::kRejected
+                                                       : plan::TraceOutcome::kApplied,
+                  reason,
+                  {{"field", field.value_or(-1)},
+                   {"rows", table_->num_rows()},
+                   {"limit", kMaxLookupRows},
+                   {"keys", spec.keys().size()}});
+    }
+    return mode;
+  };
+  if (!field) {
+    return choose("no_field");
+  }
+  if (kind_ != plan::JoinKind::kInner) {
+    return choose("not_inner");
+  }
+  if (!residual_.empty()) {
+    return choose("residual");
+  }
+  if (!table_->unique()) {
+    return choose("duplicates");
+  }
+  if (table_->layout() != JoinTable::Layout::kDirect) {
+    return choose("hashed");
+  }
+  if (table_->num_rows() > kMaxLookupRows) {
+    return choose("row_limit");
+  }
+  if (spec.keys().size() != 1 || spec.any_null_equal()) {
+    return choose("key_shape");
   }
   const auto& schema = *spec.schema();
-  if (*field < 0 || *field >= schema.num_fields() || !spec.retains(*field) ||
-      schema.field(*field)->type()->id() != arrow::Type::INT64 ||
-      !std::ranges::all_of(
-          columns_->arrays.column(*field),
-          [](const auto* array) { return array->null_count() == 0; })) {
-    return GroupedLookupMode::kOrdinary;
+  if (*field < 0 || *field >= schema.num_fields() || !spec.retains(*field)) {
+    return choose("unavailable_field");
   }
-  return spec.keys().front().type == plan::LogicalType::kBigInt ? GroupedLookupMode::kDirect
-                                                                : GroupedLookupMode::kWindow;
+  if (schema.field(*field)->type()->id() != arrow::Type::INT64) {
+    return choose("field_type");
+  }
+  if (!std::ranges::all_of(columns_->arrays.column(*field),
+                           [](const auto* array) { return array->null_count() == 0; })) {
+    return choose("nullable_values");
+  }
+  return spec.keys().front().type == plan::LogicalType::kBigInt
+             ? choose("one_pass", GroupedLookupMode::kDirect)
+             : choose("window", GroupedLookupMode::kWindow);
 }
 
 arrow::Result<std::optional<Batch>> HashJoinOperator::NextGroupedValues() {

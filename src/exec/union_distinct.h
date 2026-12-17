@@ -19,7 +19,7 @@ namespace antb1::exec {
 arrow::Result<KeyIds> ConsumeDistinctKeys(const arrow::RecordBatch& rows,
                                           std::unique_ptr<KeyTable>& table,
                                           arrow::compute::ExecContext& kernels,
-                                          MemoryBudget* budget);
+                                          MemoryBudget* budget, ProfileNode* profile = nullptr);
 arrow::Result<std::shared_ptr<arrow::UInt32Array>> FirstDistinctRows(const KeyIds& ids,
                                                                      arrow::MemoryPool* pool);
 
@@ -65,6 +65,7 @@ class DistinctSet {
   std::size_t next_ = 0;
   std::uint32_t input_ = 0;
   bool no_matches_ = false;
+  bool reported_lane_refusal_ = false;
   int64_t parallel_windows_ = 0;
   int64_t pending_rows_ = 0;
   int64_t groups_ = 0;

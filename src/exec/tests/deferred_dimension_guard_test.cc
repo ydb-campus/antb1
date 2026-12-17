@@ -4,6 +4,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -20,6 +21,7 @@
 #include "../deferred_dimension_join.h"
 #include "../shared_builds.h"
 #include "exec_test_util.h"
+#include "runtime_choice.h"
 
 namespace antb1::exec {
 namespace {
@@ -99,6 +101,13 @@ TEST_F(DeferredDimensionGuardTest, SharedGroupsDiscardAllOutputWhenTheFinalResul
   EXPECT_TRUE((*result)->column(0)->chunk(0)->Equals(*answer->column(0)));
   ASSERT_NE(profile.choices(), nullptr);
   EXPECT_EQ(profile.choices()->verification, "retention_limit");
+  EXPECT_EQ(profile.fallback_plan(), nullptr);
+  ASSERT_EQ(profile.children().size(), 2U);
+  EXPECT_EQ(profile.choices()->retry_plan, profile.children()[1]);
+  EXPECT_EQ(profile.choices()->retry_reason, "retention_limit");
+  EXPECT_TRUE(std::ranges::any_of(profile.choices()->decisions, [](const auto& decision) {
+    return decision.rule == "guard_retry" && decision.reason == "original";
+  }));
   EXPECT_TRUE(std::ranges::any_of(profile.metrics(), [](const ProfileMetric& metric) {
     return metric.name == "shared_fallbacks" && metric.value == 1;
   }));
@@ -119,6 +128,118 @@ TEST_F(DeferredDimensionGuardTest, KeepsDeferredLookupAfterACombinedPlanCannotBe
   const auto result = Drain(**guarded, {});
   ASSERT_TRUE(result.ok()) << result.status();
   EXPECT_EQ((*result)->num_rows(), 2);
+}
+
+TEST_F(DeferredDimensionGuardTest, PreservesBothRefusalsBeforeTheOriginalPlan) {
+  // The combined producer has the wrong width. Its independent replacement has
+  // the right width but cannot supply the binary payload.
+  const auto combined = [](const plan::LogicalPlan&,
+                           ProfileNode*) -> arrow::Result<std::unique_ptr<Operator>> {
+    return std::make_unique<testing::ScriptedSource>(
+        arrow::schema({arrow::field("n", arrow::int64()), arrow::field("k", arrow::int64())}),
+        std::vector<Batch>{});
+  };
+  const auto independent = [](const plan::LogicalPlan& logical,
+                              ProfileNode* slot) -> arrow::Result<std::unique_ptr<Operator>> {
+    if (logical.output.front().name == "deferred") {
+      return std::make_unique<testing::ScriptedSource>(
+          arrow::schema({arrow::field("n", arrow::int64())}), std::vector<Batch>{});
+    }
+    return BuildPhysicalPlan(logical, slot);
+  };
+  const auto row = Payload(3);
+  auto deferred = Payloads({row, row});
+  deferred.output.front().name = "deferred";
+  for (const bool traced : {false, true}) {
+    ProfileNode profile(true);
+    auto op = MakeDeferredDimensionJoin(deferred, Payloads({row}), traced ? &profile : nullptr,
+                                        independent, combined);
+    ASSERT_TRUE(op.ok()) << op.status();
+    const auto result = Drain(**op, {});
+    ASSERT_TRUE(result.ok()) << result.status();
+    ASSERT_EQ((*result)->num_rows(), 1);
+    EXPECT_TRUE((*result)->column(0)->chunk(0)->Equals(*row->column(0)));
+    if (traced) {
+      const auto& choices = *profile.choices();
+      EXPECT_EQ(choices.declined_guard, "candidate_build_failed");
+      EXPECT_TRUE(std::ranges::any_of(choices.decisions, [](const auto& event) {
+        return event.phase == "physical" && event.rule == "guard" &&
+               event.outcome == plan::TraceOutcome::kRejected &&
+               event.reason == "combined_build_failed" && event.occurrences == 1;
+      }));
+      EXPECT_TRUE(choices.verification.empty());
+      EXPECT_EQ(choices.retry_plan, nullptr);
+    }
+  }
+}
+
+TEST_F(DeferredDimensionGuardTest, DistinguishesBuildErrorsOnSharedGuardReopen) {
+  // Construction supplies the first operator. Reopening must rebuild it before
+  // any rows can be emitted. Fail once with a shape error, then with an OOM.
+  const auto combined = [](const plan::LogicalPlan& logical,
+                           ProfileNode* slot) -> arrow::Result<std::unique_ptr<Operator>> {
+    if (slot->instances() == 0) {
+      return BuildPhysicalPlan(logical);
+    }
+    // The guard builds lazily on Next, after Open counted the new instance.
+    if (slot->instances() == 2) {
+      return arrow::Status::Invalid("combined shape unavailable");
+    }
+    return arrow::Status::OutOfMemory("combined build exhausted");
+  };
+  ProfileNode profile(true);
+  auto op = MakeGuardedSharedGroups(Payloads({Payload(3)}), &profile, BuildPhysicalPlan, combined);
+  ASSERT_TRUE(op.ok()) << op.status();
+  for (const std::string_view reason : {"verified", "candidate_failed", "candidate_oom"}) {
+    const auto result = Drain(**op, {});
+    ASSERT_TRUE(result.ok()) << result.status();
+    EXPECT_EQ((*result)->num_rows(), 1);
+    const auto& choices = *profile.choices();
+    EXPECT_EQ(choices.verification, reason);
+    if (reason != "verified") {
+      EXPECT_EQ(choices.retry_reason, reason);
+      testing::ExpectRuntimeChoice(profile, "guard_retry", "original", plan::TraceOutcome::kApplied,
+                                   {{"unique_dimension", 0}, {"oom", reason == "candidate_oom"}});
+    }
+  }
+}
+
+TEST_F(DeferredDimensionGuardTest, FailedRebuildRecordsBothRetryTargets) {
+  const auto combined = [](const plan::LogicalPlan& logical,
+                           ProfileNode* slot) -> arrow::Result<std::unique_ptr<Operator>> {
+    if (slot->instances() != 0) {
+      return arrow::Status::Invalid("combined plan unavailable");
+    }
+    return BuildPhysicalPlan(logical, slot);
+  };
+  const auto independent = [](const plan::LogicalPlan& logical,
+                              ProfileNode* slot) -> arrow::Result<std::unique_ptr<Operator>> {
+    if (logical.output.front().name == "deferred") {
+      return arrow::Status::OutOfMemory("independent build exhausted");
+    }
+    return BuildPhysicalPlan(logical, slot);
+  };
+  const auto row = Payload(3);
+  auto deferred = Payloads({row, row});
+  deferred.output.front().name = "deferred";
+  ProfileNode profile(true);
+  auto op = MakeDeferredDimensionJoin(deferred, Payloads({row}), &profile, independent, combined);
+  ASSERT_TRUE(op.ok()) << op.status();
+  const auto first = Drain(**op, {});
+  ASSERT_TRUE(first.ok()) << first.status();
+  EXPECT_EQ((*first)->num_rows(), 2);
+  const auto retry = Drain(**op, {});
+  ASSERT_TRUE(retry.ok()) << retry.status();
+  EXPECT_EQ((*retry)->num_rows(), 1);
+  testing::ExpectRuntimeChoice(profile, "guard", "combined_build_failed",
+                               plan::TraceOutcome::kRejected, {{"combined", 1}});
+  testing::ExpectRuntimeChoice(profile, "guard_retry", "independent_groups",
+                               plan::TraceOutcome::kApplied, {{"combined_built", 0}});
+  testing::ExpectRuntimeChoice(profile, "guard_retry", "original", plan::TraceOutcome::kApplied,
+                               {{"unique_dimension", 1}, {"oom", 1}});
+  EXPECT_EQ(profile.choices()->retry_reason, "candidate_oom");
+  ASSERT_EQ(profile.children().size(), 2U);
+  EXPECT_EQ(profile.choices()->retry_plan, profile.children()[1]);
 }
 
 // The speculative input emits a row, then fails while retaining its working buffer until
@@ -181,7 +302,7 @@ TEST_F(DeferredDimensionGuardTest, DiscardsPartialResultsAndWorkingMemoryBeforeE
     input->set_profile(profile);
     return input;
   };
-  ProfileNode profile;
+  ProfileNode profile(/*trace=*/true);
   auto op = MakeDeferredDimensionJoin(plan_for("fast"), plan_for("original"), &profile, build);
   ASSERT_TRUE(op.ok()) << op.status();
   MemoryBudget budget(16 * 1024 * 1024);
@@ -198,6 +319,22 @@ TEST_F(DeferredDimensionGuardTest, DiscardsPartialResultsAndWorkingMemoryBeforeE
   EXPECT_EQ(testing::SingleInt64(**retried), 22);
   EXPECT_EQ(tight.max_memory(), kWorkingBytes);
   EXPECT_EQ(tight.bytes_allocated(), 0);
+  const auto* choices = profile.choices();
+  ASSERT_NE(choices, nullptr);
+  EXPECT_EQ(choices->retry_reason, "candidate_oom");
+  const auto retries = [&](int64_t oom) {
+    for (const auto& decision : choices->decisions) {
+      if (decision.rule == "guard_retry" && decision.reason == "original" &&
+          std::ranges::any_of(decision.evidence, [oom](const auto& fact) {
+            return fact.key == "oom" && fact.value == oom;
+          })) {
+        return decision.occurrences;
+      }
+    }
+    return uint64_t{0};
+  };
+  EXPECT_EQ(retries(0), 2U);
+  EXPECT_EQ(retries(1), 1U);
   int64_t failures = 0;
   for (const auto* child : profile.children()) {
     for (const auto& metric : child->metrics()) {
@@ -251,7 +388,7 @@ TEST_F(DeferredDimensionGuardTest, RetriesAFailedCombinedConsumerBeforeDroppingD
   };
   for (const bool producer_fails : {false, true}) {
     SCOPED_TRACE(producer_fails);
-    ProfileNode profile;
+    ProfileNode profile(true);
     const auto fast = plan_for(producer_fails ? "producer failure" : "consumer failure");
     auto op =
         MakeDeferredDimensionJoin(fast, plan_for("original"), &profile, independent, combined);
@@ -263,6 +400,28 @@ TEST_F(DeferredDimensionGuardTest, RetriesAFailedCombinedConsumerBeforeDroppingD
       // PF5 already tried an independent consumer after a producer failure. Its subsequent
       // failure goes straight to the original. A failed combined consumer gets the guarded retry.
       EXPECT_EQ(testing::SingleInt64(**result), producer_fails ? 33 : 22);
+      EXPECT_EQ(profile.fallback_plan(), nullptr);
+      if (producer_fails) {
+        ASSERT_EQ(profile.children().size(), 2U);
+        EXPECT_EQ(profile.choices()->retry_plan, profile.children()[1]);
+      } else {
+        ASSERT_EQ(profile.children().size(), 1U);
+        const auto retries = profile.children()[0]->children();
+        ASSERT_FALSE(retries.empty());
+        EXPECT_EQ(profile.choices()->retry_plan, retries.back());
+        EXPECT_EQ(profile.choices()->retry_reason, "independent_groups");
+      }
+    }
+    if (producer_fails) {
+      testing::ExpectRuntimeChoice(profile, "guard_retry", "independent_domains",
+                                   plan::TraceOutcome::kSkipped);
+      EXPECT_EQ(profile.choices()->retry_reason, "candidate_error");
+    } else {
+      testing::ExpectRuntimeChoice(profile, "guard", "candidate_error",
+                                   plan::TraceOutcome::kRejected, {{"combined", 1}});
+      testing::ExpectRuntimeChoice(profile, "guard_retry", "independent_groups",
+                                   plan::TraceOutcome::kApplied, {{"combined_built", 1}});
+      EXPECT_EQ(profile.choices()->verification, "verified");
     }
     EXPECT_EQ(budget.bytes_allocated(), 0);
   }
@@ -301,6 +460,44 @@ class GuardScanTable final : public plan::Table {
   const std::shared_ptr<arrow::Schema> schema_ = arrow::schema({arrow::field("n", arrow::int64())});
 };
 
+TEST_F(DeferredDimensionGuardTest, GuardRetryPreservesTheProfileAndClearsOnSuccessfulReopen) {
+  const auto plan_for = [](const std::shared_ptr<GuardScanTable>& table) {
+    const plan::ColumnId id{1};
+    auto root = std::make_shared<plan::LogicalNode>(
+        plan::ScanNode{.table = table, .fields = {0}, .ids = {id}});
+    return plan::LogicalPlan{.root = std::move(root), .output = {{.name = "n", .id = id}}};
+  };
+  for (const bool trace : {false, true}) {
+    SCOPED_TRACE(trace);
+    const auto candidate = std::make_shared<GuardScanTable>();
+    const auto original = std::make_shared<GuardScanTable>();
+    candidate->state->status = arrow::Status::IOError("candidate validation failed");
+    ProfileNode profile(trace);
+    auto guarded = MakeDeferredDimensionJoin(plan_for(candidate), plan_for(original), &profile,
+                                             BuildPhysicalPlan);
+    ASSERT_TRUE(guarded.ok()) << guarded.status();
+    const auto retry = Drain(**guarded, {});
+    ASSERT_TRUE(retry.ok()) << retry.status();
+    EXPECT_EQ(original->state->reads, 1);
+    EXPECT_EQ(profile.name(), "DeferredDimensionJoin");
+    EXPECT_EQ(profile.fallback_plan(), nullptr);
+    ASSERT_EQ(profile.children().size(), 2U);
+    if (trace) {
+      EXPECT_EQ(profile.choices()->retry_plan, profile.children()[1]);
+      EXPECT_EQ(profile.choices()->retry_reason, "candidate_error");
+    }
+    candidate->state->status = arrow::Status::OK();
+    const auto verified = Drain(**guarded, {});
+    ASSERT_TRUE(verified.ok()) << verified.status();
+    EXPECT_EQ(original->state->reads, 1);
+    if (trace) {
+      EXPECT_EQ(profile.choices()->verification, "verified");
+      EXPECT_EQ(profile.choices()->retry_plan, nullptr);
+      EXPECT_TRUE(profile.choices()->retry_reason.empty());
+    }
+  }
+}
+
 TEST_F(DeferredDimensionGuardTest, EmptyJoinedResultDiscardsUnusedProducerScans) {
   const auto probe = std::make_shared<GuardScanTable>();
   const auto empty = std::make_shared<testing::MemoryTable>(
@@ -333,7 +530,7 @@ TEST_F(DeferredDimensionGuardTest, EmptyJoinedResultDiscardsUnusedProducerScans)
         std::move(inner), std::move(producers),
         [plan](ProfileNode* fallback) { return BuildPhysicalPlan(plan, fallback); });
   };
-  ProfileNode profile;
+  ProfileNode profile(true);
   const auto op = MakeDeferredDimensionJoin(joined, joined, &profile, BuildPhysicalPlan, candidate);
   ASSERT_TRUE(op.ok()) << op.status();
   ExecContext ctx{.scans = std::make_shared<plan::ScanContext>()};
@@ -350,6 +547,12 @@ TEST_F(DeferredDimensionGuardTest, EmptyJoinedResultDiscardsUnusedProducerScans)
     return metric.name == "dimension_verified" && metric.value == 1;
   }));
   ASSERT_EQ(profile.children().size(), 1U);
+  const auto candidates = profile.children().front()->children();
+  ASSERT_FALSE(candidates.empty());
+  EXPECT_EQ(profile.choices()->retry_plan, candidates.back());
+  EXPECT_EQ(profile.choices()->retry_reason, "independent_groups");
+  EXPECT_EQ(profile.choices()->verification, "verified");
+  EXPECT_EQ(candidates.back()->instances(), 1);
   EXPECT_TRUE(std::ranges::any_of(profile.children().front()->metrics(), [](const auto& metric) {
     return metric.name == "shared_fallbacks" && metric.value == 1;
   }));

@@ -118,6 +118,7 @@ class PlannerTrace {
     return options_.level == TraceLevel::kSearch &&
            (options_.region_id == 0 || scope_.region_id == options_.region_id);
   }
+  [[nodiscard]] std::string_view selected_rule() const { return options_.rule; }
   [[nodiscard]] bool WantsOperators() const {
     return WantsDecisions() && !options_.workload && events_ < options_.max_events &&
            options_.region_id == 0 && options_.trial_id == 0 &&
@@ -137,6 +138,12 @@ class PlannerTrace {
                 std::string_view reason, Facts facts = {});
   void Search(std::string_view phase, std::string_view rule, TraceOutcome outcome,
               std::string_view reason, Facts facts = {});
+
+  // Session-thread delivery of bounded decisions collected in an operator profile.
+  void OperatorDecision(uint64_t id, std::string_view phase, std::string_view rule,
+                        TraceOutcome outcome, std::string_view reason,
+                        std::vector<TraceNumber> evidence, uint64_t occurrences);
+  void DroppedDecisions(uint64_t count) { dropped_ += count; }
 
   // Begin before the operation. Record a terminal event even for a failed pass.
   void BeginStep(int step, const LogicalNodePtr& input);

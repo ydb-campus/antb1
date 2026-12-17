@@ -25,6 +25,8 @@ class ExecContext;
 
 namespace antb1::exec {
 
+class ProfileNode;
+
 // A fixed-width column with no values buffer, which the Arrow format allows when it has no rows or
 // only NULLs.
 bool LacksValues(const arrow::ArrayData& data);
@@ -162,7 +164,8 @@ struct KeyTableOptions {
 // when the pool wraps it, so heap metadata can be charged for the lifetime of returned keys.
 arrow::Result<std::unique_ptr<KeyTable>> MakeKeyTable(
     const std::vector<arrow::TypeHolder>& key_types, arrow::compute::ExecContext* ctx,
-    const KeyTableOptions& options = {}, MemoryBudget* budget = nullptr);
+    const KeyTableOptions& options = {}, MemoryBudget* budget = nullptr,
+    ProfileNode* profile = nullptr);
 
 // Preserve a query pool's allocation diagnostic and convert ordinary heap failures to Status.
 template <class Body>

@@ -29,9 +29,9 @@ can miss a covered site because its inputs never reached that decision.
 | order | 7 | 0 | 3 |
 | cost | 15 | 0 | 0 |
 | search | 18 | 4 | 13 |
-| physical | 2 | 13 | 16 |
-| run | 2 | 7 | 26 |
-| io | 0 | 0 | 9 |
+| physical | 31 | 0 | 0 |
+| run | 36 | 0 | 0 |
+| io | 1 | 0 | 8 |
 
 ### How to read an entry
 
@@ -367,76 +367,77 @@ survived. In particular, check `sharing.trial` and `planning.attempt` before ass
 | Site | Source | Rules | Status | Decision and remaining gap |
 | --- | --- | --- | --- | --- |
 | physical.parse | engine/session.cc#ParseAndBind | parse.statement | covered | Reports parse success or failure before binding, including a reparse for a memory retry. |
-| physical.build | engine/session.cc#PreparePhysical | physical.build | partial | Reports whether physical construction succeeded. A failure gives no rejected operator or cause. |
-| physical.guard_candidate | exec/physical_planner.cc#BuildPhysicalPlan | physical.guard_candidate | partial | Names the first eligible guard for deferred dimension lookup, grouped partitions or shared join input. Earlier refusals are missing. |
-| physical.guard_refusal | engine/operator_trace.h#Choice | physical.guard | partial | Reports a recorded refusal such as unavailable boundary rows, unproved order or failed construction. Multiple refusals on one guard can overwrite one another. |
-| physical.reverse | exec/physical_planner.cc#PreparePhysicalJoins | physical.build_right | partial | Links a reversed build to its old node and distinguishes keyless LEFT, early stop and absent probe pipeline. Retained sides and guarded rebuilds lack reasons. |
-| physical.grouped_probe | exec/physical_planner.cc#PreparePhysicalJoins | physical.filter_grouped_probe | partial | Links the old and new filter roots on success. A blocked move gives no failed condition. |
-| physical.sharing | exec/physical_planner.cc#BuildUnconditionalPlan | physical.materialize | partial | Reports a producer choice and consumer count on the ordinary path. Guarded builds and rediscovery after a declined split lack equivalent detail. |
-| physical.shared_window | exec/physical_planner.cc#SharedWindowInput | - | silent | No reason identifies why a window could or could not reuse one materialized input across readers. |
-| physical.rank_neighbors | exec/physical_planner.cc#RewriteRankNeighbors | - | silent | A rank neighbor scan can appear in the operator tree. The rank order proof and rejected join patterns are absent. |
-| physical.operator | engine/operator_trace.h#Choice | physical.operator | partial | Identifies operator, parent, available logical owner, per-part execution and local rebuilds. It does not explain most operator alternatives. |
+| physical.build | engine/session.cc#PreparePhysical | physical.build | covered | Reports success or failure with root and status code. The partial profile can identify the rejected operator through build_failure. |
+| physical.guard_candidate | exec/physical_planner.cc#BuildPhysicalPlan | physical.guard_candidate physical.guard_refusal physical.build_failure | covered | Reports the first admitted guard, earlier refusals and which guarded construction was attempted. |
+| physical.guard_refusal | engine/operator_trace.h#Choice | physical.guard | covered | Reports the last planning refusal. Earlier refusals on the same operator are buffered in order by the guard. |
+| physical.reverse | exec/physical_planner.cc#PreparePhysicalJoins | physical.build_right physical.keep_build | covered | Reports retained or reversed builds and the streaming, key and early stop checks, including guarded construction. |
+| physical.grouped_probe | exec/physical_planner.cc#PreparePhysicalJoins | physical.filter_grouped_probe | covered | Reports whether the grouped probe filter moved and the failed condition when movement was blocked. |
+| physical.sharing | exec/physical_planner.cc#BuildUnconditionalPlan | physical.materialize | covered | Reports producer and reader counts, guarded materialization and rediscovery after a partition split is declined. |
+| physical.shared_window | exec/physical_planner.cc#SharedWindowInput | physical.shared_window | covered | Reports whether the window readers share one materialized input, with width and boundary failures. |
+| physical.rank_neighbors | exec/physical_planner.cc#RewriteRankNeighbors | physical.rank_neighbors | covered | Explains adjacency, rank, reader and output checks when replacing a self join with a neighbor scan. |
+| physical.operator | engine/operator_trace.h#Choice | physical.operator | covered | Links an original or rebuilt operator to its parent and available logical owner. The individual rules below explain alternatives. |
 | physical.shared_reader | engine/operator_trace.h#Visit | physical.shared_reader | covered | Each shared reader references its producer and the trace visits the producer only once per traversal. |
-| physical.pipeline | engine/operator_trace.h#Choice | physical.pipeline | partial | Reports kept and skipped parts on profiled consumers. It omits the predicate or statistics behind each exclusion. |
-| physical.pipeline_boundary | exec/physical_planner.cc#PipelineScan | - | silent | No decision names the blocking operator, build row emission or materialized group partition that stops a probe pipeline. |
-| physical.build_order | exec/physical_planner.cc#PipelineBuildsOf | - | silent | The trace omits why a build is hoisted, reused or prepared after a dependent probe build. |
-| physical.join_build | engine/operator_trace.h#Choice | physical.join_build | partial | Reports actual build side and counts of keys and residuals. It omits the build payload and rejected layouts. |
-| physical.build_payload | exec/physical_planner.cc#MakeJoinBuild | - | silent | No choice records which columns must survive, how NULL keys are treated or why a build gathers parts instead of draining an input. |
-| physical.fusion | exec/physical_planner.cc#FuseSemiAnti | - | silent | The final operator can show a fused existence test. The key, predicate and probe equivalence checks are absent. |
-| physical.candidate_sharing | engine/operator_trace.h#Choice | physical.share_candidates | partial | Compares saved inserts with extra work when both estimates exist. Failed chain recognition and missing input estimates leave no event. |
-| physical.quantity_filter | exec/physical_planner.cc#BuildQuantityFilteredInput | - | silent | No event explains the proof for filtering grouped quantities before joins or why the original filter stays. |
-| physical.full_counts | exec/physical_planner.cc#FindFullJoinCounts | - | silent | The operator name can reveal FULL join counting. The key presence proof and eligibility for counting groups directly are absent. |
-| physical.scan_filters | engine/operator_trace.h#Choice | physical.scan_filters | partial | Reports pushed predicate and candidate key counts. It omits individual residuals and the distinction between part skipping and row filtering. |
-| physical.filter_only | exec/physical_planner.cc#FilterOnlyFields | - | silent | No decision records how later column demand limits omission of fields read solely for filtering. |
-| physical.aggregate | exec/physical_planner.cc#OnlyDistinctColumn | - | silent | No event explains when a single distinct argument becomes parallel grouping followed by counting. |
-| physical.group_layout | engine/operator_trace.h#Choice | physical.group_layout | partial | Reports adaptive, partitioned or single local grouping, dictionary counts and partition top-N. Rejected layouts and thresholds are missing. |
-| physical.dictionary_keys | exec/physical_planner.cc#FindDictionaryGroupKeys | - | silent | The proof for replacing one or several grouped labels with lookup IDs and its effect on sort order are absent. |
-| physical.conditional_sums | exec/physical_planner.cc#PreaggregateConditionalSums | - | silent | No decision explains key domain and safety checks before reducing the input to a shared producer. |
-| physical.routed_sums | exec/physical_planner.cc#FindRoutedSums | - | silent | No event explains when conditional sums can share an argument and route updates by predicate. |
-| physical.grouping_sets | exec/grouping_sets_shape.cc#PlanGroupingSets | - | silent | The trace omits exact merge proofs, rollup nesting and decimal safety gates for deriving grouping sets. |
-| physical.set_dictionary | exec/physical_planner.cc#SharedSetLookupKeys | - | silent | No reason identifies why set operands can share tuple IDs or must compare their original keys. |
-| physical.top_n | exec/physical_planner.cc#Builder | - | silent | Operator names show the selected sort or top-N. Limit fusion, local caps and partition offers have no explicit decision. |
-| physical.late_columns | engine/operator_trace.h#Choice | physical.late_materialization | partial | Distinguishes a narrow scan, no late columns, the row cap and the part share gate. The compared counts and thresholds are missing. |
+| physical.pipeline | engine/operator_trace.h#Choice | physical.pipeline | covered | Counts parts kept and skipped. Match part_predicate to the operator for the failing predicate and statistics check. |
+| physical.pipeline_boundary | exec/physical_planner.cc#PipelineScan | physical.pipeline_boundary | covered | Identifies the scan or the operator, build row emission or grouped partition that stops a probe pipeline. |
+| physical.build_order | exec/physical_planner.cc#PipelineBuildsOf | physical.build_order | covered | Distinguishes reused, hoisted and dependent builds in the probe pipeline. |
+| physical.join_build | engine/operator_trace.h#Choice | physical.join_build | covered | Reports executable side and key and residual counts. See build_payload, build_input and join_layout for payload and lookup choices. |
+| physical.build_payload | exec/physical_planner.cc#MakeJoinBuild | physical.build_payload physical.build_input | covered | Reports key and payload demand, residual fields, discarded columns, null matching and the source of the build input. |
+| physical.fusion | exec/physical_planner.cc#FuseSemiAnti | physical.fusion physical.candidate_chain runtime.shared_retention | covered | Reports existence predicates, key and probe equivalence and why a candidate was rejected. |
+| physical.candidate_sharing | engine/operator_trace.h#Choice | physical.share_candidates | covered | Compares saved inserts with extra work. See candidate_chain for the rejected phase or unavailable estimate. |
+| physical.quantity_filter | exec/physical_planner.cc#BuildQuantityFilteredInput | physical.quantity_filter physical.quantity_group | covered | Reports candidate joins, proof of grouped quantities, payload checks and the decision to keep or move filtering. |
+| physical.full_counts | exec/physical_planner.cc#FindFullJoinCounts | physical.full_counts physical.full_count_groups | covered | Reports key presence, matching and group checks for counting FULL join rows directly. |
+| physical.scan_filters | engine/operator_trace.h#Choice | physical.scan_filters | covered | Reports predicate and candidate counts. See scan_predicate, scan_candidate and filter_placement for residuals and filtering stages. |
+| physical.filter_only | exec/physical_planner.cc#FilterOnlyFields | physical.filter_only physical.scan_predicate physical.scan_candidate physical.filter_placement physical.compute_layout physical.group_filter | covered | Links scan field demand to filter-only reads, candidate pruning, residual evaluation, key filtering and parallel computation. |
+| physical.aggregate | exec/physical_planner.cc#OnlyDistinctColumn | physical.distinct_argument physical.aggregate_path | covered | Explains the common distinct argument test and the choice among scalar, grouped and part aggregation. |
+| physical.group_layout | engine/operator_trace.h#Choice | physical.group_layout | covered | Names the layout, dictionary count and partition limit. See group_strategy and grouping_bound for thresholds and refusals. |
+| physical.dictionary_keys | exec/physical_planner.cc#FindDictionaryGroupKeys | physical.dictionary_key physical.dictionary_group physical.grouped_lookup physical.group_strategy physical.grouping_bound | covered | Explains label and tuple encoding, lookup and pipeline constraints, table sizes and local grouping choices. |
+| physical.conditional_sums | exec/physical_planner.cc#PreaggregateConditionalSums | physical.conditional_sums physical.subtotal_limit physical.subtotal_domains | covered | Reports whether conditional subtotals can move below a producer and which domain, row or expression gate refused them. |
+| physical.routed_sums | exec/physical_planner.cc#FindRoutedSums | physical.routed_sums | covered | Reports whether calls share an argument and allow routing updates to disjoint buckets. |
+| physical.grouping_sets | exec/grouping_sets_shape.cc#PlanGroupingSets | physical.decimal_input physical.merge_exact physical.grouping_source physical.grouping_rollup | covered | Reports decimal precision, row bounds, exact merging, rollup nesting and derivation from roots or input rows. |
+| physical.set_dictionary | exec/physical_planner.cc#SharedSetLookupKeys | physical.set_dictionary physical.set_layout | covered | Reports compatibility of lookup tuples, cache and multiplicity restrictions and fallback to original columns. |
+| physical.top_n | exec/physical_planner.cc#Builder | physical.top_n physical.partition_limit physical.late_gate | covered | Reports sort and limit fusion, local caps, partition offers and narrow scan gates. |
+| physical.late_columns | engine/operator_trace.h#Choice | physical.late_materialization | covered | Reports narrow or wide scans and why. See late_gate for row counts, part share and thresholds. |
 
 ## Execution, adaptive choices and retries
 
 | Site | Source | Rules | Status | Decision and remaining gap |
 | --- | --- | --- | --- | --- |
 | run.mode | engine/memory_fallback.h#RunWithMemoryFallback | execution.mode execution.run | covered | Identifies the logical root and speculative or conservative mode for each run. Distinguishes completion, memory failure, join rejection and other errors. |
-| run.retry | engine/memory_fallback.h#RunWithMemoryFallback | execution.retry | partial | Distinguishes disabling speculation, switching to a saved tree and using a DPccp replan. The individual speculative allocation that triggered a retry is unknown. |
-| run.replan | engine/memory_fallback.h#RunWithMemoryFallback | execution.replan execution.retry | partial | Reports ineligible, failed and successful replacements. An ineligible retry gives no individual gate. |
-| run.replan_policy | engine/session.cc#RunStatement | - | silent | The budget, requested join policy and surviving deferred order tests are absent, as is the choice of the replacement's original or rewritten tree. |
+| run.retry | exec/profiled_operator.cc#ProfiledOperator | runtime.operator_failure | covered | Reports the failing operator, operation and status. Match execution.speculation in that run to the optional allocations that enabled execution.retry. Concurrent failures do not establish which allocation caused memory pressure. |
+| run.replan | engine/memory_fallback.h#RunWithMemoryFallback | execution.replan execution.retry | covered | Distinguishes ineligible, failed and successful replacements. See execution.replan_policy for the failed prerequisite. |
+| run.replan_policy | engine/session.cc#RunStatement | execution.replan_policy execution.replan_tree execution.speculation | covered | Explains the budget, policy and deferred order tests, selection of an original or rewritten replacement and speculative features used by the run. |
 | run.drain | engine/session.cc#ExecutePhysical | runtime.drain | covered | Reports elapsed nanoseconds and outcome for each drain, including abandoned runs. |
-| run.part_retry | engine/session.cc#ExecutePhysical | runtime.part_retry | partial | Counts parts retried alone after memory failure. The affected operator, abandoned work and scheduling window are missing. |
-| run.rows | engine/operator_trace.h#Observed | runtime.cardinality | partial | Associates emitted rows with operator IDs and available whole-join estimates. Early stop, replay and failure can leave partial counts without a completeness flag. |
-| run.verification | engine/operator_trace.h#Observed | runtime.guard | partial | Reports final guard verification, order ties, retention limits and candidate errors. A later verification can replace the earlier refusal. |
-| run.local_retry | engine/operator_trace.h#Visit | runtime.local_retry | partial | Links a replaced operator to a new subtree when the profile records a fallback. The link carries no specific trigger. |
-| run.adaptive | engine/operator_trace.h#Observed | runtime.adaptive | partial | Exports selected counters for filtering, joins, grouping, shared results, set operations and ranking. Counts omit the competing strategies and their costs. |
-| run.guard_retry | exec/deferred_dimension_join.cc#TryCandidate | - | silent | No distinct decision explains why an unverified combined plan retries independent groups before abandoning the deferred lookup. |
-| run.shared_retention | exec/shared_builds.cc#SharedBuildsOperator | - | silent | No trigger explains why a producer could not be retained or why the fallback drops deferred windows, all sharing or the combined join. |
-| run.encoded_lookup | exec/group_key_dictionary.h#OpenFallback | - | silent | No event identifies whether speculation was disabled or caching the encoded lookup exhausted memory before replay. |
-| run.decode_retry | exec/group_key_dictionary.h#DecodeGroupTuple | - | silent | A counter records tuple fallback. The failed input or decoding allocation and whether replay was safe are absent. |
-| run.task_window | exec/part_scheduler.h#PartScheduler | - | silent | Memory pressure halves the submission window and recovery grows it. Consumer caps and discarded tasks are absent. |
-| run.merge_backlog | exec/partition_lanes.cc#PartitionLanes | - | silent | The decision to run merges inline or queue them with a pressure-sensitive backlog is absent. |
-| run.compute_window | exec/parallel_compute.cc#ParallelComputeOperator | - | silent | No event records reducing concurrent computation or replaying one failed batch after releasing other tasks. |
-| run.build_guard | exec/hash_join.cc#CheckBuildRows | - | silent | A failed run can identify join rejection. The measured intermediate build size and allowed bound are absent. |
-| run.empty_join | exec/hash_join.cc#PrepareBuilds | - | silent | The trace omits why an empty build makes remaining builds and probes unnecessary. |
-| run.join_layout | exec/join_table.cc#JoinTable | - | silent | A counter shows direct lookup. Key span, density, NULL equality and affordability tests for the directory are absent. |
-| run.composite_filter | exec/join_table.cc#UseCompositeFilter | - | silent | A bypass count omits the sample and rejection threshold that controlled use of the composite filter. |
-| run.key_filter | exec/physical_planner.cc#KeyScanOf | - | silent | No event explains prioritizing one join's key filter, checking an exact set or range, skipping a part or refusing to cross an error check. |
-| run.scan_sample | exec/table_scan.cc#SampleRejectsKeys | - | silent | Filter application is counted. The measured rejection rate and threshold for accepting a sampled filter are absent. |
-| run.filter_order | exec/scan_filter.cc#Order | - | silent | The order of pushed filters and estimated rejection per unit of evaluation cost are absent. |
-| run.ready_probes | exec/hash_join.cc#StartReadyProbes | - | silent | A batch count omits task size, ready input and budget tests behind parallel probing. |
-| run.grouped_lookup | exec/hash_join.cc#ChooseGroupedLookup | - | silent | Row counts do not explain the choice between ordinary lookup, grouped lookup and a single pass over a small build. |
-| run.key_table | exec/key_table.cc#MakeKeyTable | - | silent | No event identifies automatic selection of packed string keys versus Arrow grouping or promotion when packing stops working. |
-| run.group_tasks | exec/part_operators.cc#CanGroupMultipleParts | - | silent | The selected task size can appear as a counter. Eligibility, sampled reduction and reasons for returning to single parts are absent. |
-| run.group_promotion | exec/group_table_dispatch.cc#CardinalityLocalGroups | - | silent | Promotion counters omit the cardinality threshold and the point at which a local table becomes partitioned. |
-| run.raw_groups | exec/part_operators.cc#MayRouteRows | - | silent | A raw part count omits the safety and reduction tests for routing unaggregated rows to merge lanes. |
-| run.distinct_skew | exec/part_operators.cc#PartTwoLevelAggregateOperator | - | silent | No event records sample size or the classification of heavy keys that distribute distinct aggregation work. |
-| run.set_strategy | exec/set_operation.cc#SetOperationOperator | - | silent | A tuple bitmap count omits why set operations use parallel membership, distinct accumulation or a counted table. |
-| run.local_distinct | exec/part_operators.cc#DeduplicatePart | - | silent | The sample and savings test for removing duplicate keys locally before set processing are absent. |
-| run.window_order | exec/window.cc#OrderRows | - | silent | Bucket and packed sort counts omit why the operator accepts existing partitions, hashes locally, splits a rank bucket or reuses another call's order. |
-| run.top_n_pruning | exec/part_pruning.cc#PartMayBeat | - | silent | Pruned parts are counted. The leading sort key bounds and tie test behind a skip are absent. |
+| run.part_retry | engine/session.cc#ExecutePhysical | runtime.part_retry | covered | Counts retries for a run. See retry_task for the operator, task, discarded submissions and scheduling window. |
+| run.rows | engine/operator_trace.h#Observed | runtime.cardinality | covered | Reports output rows, whole join estimates, failures, exhausted instances and whether the operator finished its input on a successful run. |
+| run.verification | engine/operator_trace.h#Observed | runtime.guard | covered | Reports the final verification. The guard records earlier failed attempts before an independent retry. |
+| run.local_retry | engine/operator_trace.h#Visit | runtime.local_retry | covered | Links an operator to its replacement and identifies the triggering fallback. |
+| run.adaptive | engine/operator_trace.h#Observed | runtime.adaptive | covered | Reports counters for the chosen strategy. See the operator-specific events below for alternatives, gates and measurements. |
+| run.guard_retry | exec/deferred_dimension_join.cc#TryCandidate | physical.guard runtime.guard runtime.guard_retry | covered | Preserves previous refusals and explains retries with independent groups or the original input after verification fails. |
+| run.shared_retention | exec/shared_builds.cc#SharedBuildsOperator | runtime.shared_retention | covered | Reports retained producers, window budget refusals, producer errors, empty combined joins and fallback to unshared computation. |
+| run.encoded_lookup | exec/group_key_dictionary.h#OpenFallback | runtime.encoded_lookup | covered | Distinguishes disabled speculation from opening or reading an encoded cache that exhausted memory. |
+| run.decode_retry | exec/group_key_dictionary.h#DecodeGroupTuple | runtime.decode_retry | covered | Reports encoding and decoding allocation failures and when returning a batch has ruled out replay. |
+| run.task_window | exec/part_scheduler.h#PartScheduler | runtime.task_window runtime.retry_task | covered | Reports consumer caps, pressure, recovery and the discarded submissions and task ordinal for an isolated retry. |
+| run.merge_backlog | exec/partition_lanes.cc#PartitionLanes | runtime.merge_backlog | covered | Reports inline or queued merges, pending parts, pressure limits and whether the caller waited. |
+| run.compute_window | exec/parallel_compute.cc#ParallelComputeOperator | runtime.compute_window | covered | Records pressure and recovery changes or an isolated batch replay with discarded work and the previous window. |
+| run.build_guard | exec/hash_join.cc#CheckBuildRows | runtime.build_guard | covered | Compares the intermediate build size with the permitted row bound. |
+| run.empty_join | exec/hash_join.cc#PrepareBuilds | runtime.empty_join | covered | Reports the empty build that stops later work and identifies the affected join. |
+| run.join_layout | exec/join_table.cc#JoinTable | runtime.join_layout | covered | Reports the direct directory decision with span, density, null equality and allocation checks. |
+| run.composite_filter | exec/join_table.cc#UseCompositeFilter | runtime.composite_filter | covered | Reports whether a speculative composite filter was built and how the rejection sample controlled its use. |
+| run.key_filter | exec/physical_planner.cc#KeyScanOf | runtime.key_scan runtime.group_filter | covered | Reports the selected key, priority and error barriers, exact or range filtering and skipped parts. |
+| run.scan_sample | exec/table_scan.cc#SampleRejectsKeys | runtime.scan_sample | covered | Compares sampled key rejections against the threshold for applying the filter. |
+| run.filter_order | exec/scan_filter.cc#Order | runtime.filter_order | covered | Records the rank and estimated rejection per evaluation cost for each pushed filter. |
+| run.ready_probes | exec/hash_join.cc#StartReadyProbes | runtime.ready_probes | covered | Reports row thresholds, input readiness, thread and budget gates for probing ahead. |
+| run.grouped_lookup | exec/hash_join.cc#ChooseGroupedLookup | runtime.grouped_lookup runtime.quantity_filter | covered | Explains ordinary, grouped or single pass lookup and optional early quantity probes. |
+| run.key_table | exec/key_table.cc#MakeKeyTable | runtime.key_table | covered | Reports packed string or Arrow grouping and promotion when a key no longer packs. |
+| run.group_tasks | exec/part_operators.cc#CanGroupMultipleParts | runtime.group_tasks | covered | Reports task size, sample reduction and capacity or memory failures that restore per-part grouping. |
+| run.group_promotion | exec/group_table_dispatch.cc#CardinalityLocalGroups | runtime.group_promotion | covered | Reports the local cardinality threshold and whether promotion to partitions can transfer the states. |
+| run.raw_groups | exec/part_operators.cc#MayRouteRows | runtime.raw_groups | covered | Reports the safety and observed reduction gates for routing raw parts to merge lanes. |
+| run.distinct_skew | exec/part_operators.cc#PartTwoLevelAggregateOperator | runtime.distinct_skew | covered | Reports sample size and heavy key classification for distributing distinct work. |
+| run.set_strategy | exec/set_operation.cc#SetOperationOperator | runtime.set_strategy | covered | Reports tuple bitmaps, parallel membership, distinct accumulation or counted sets and their prerequisites. |
+| run.distinct_lanes | exec/union_distinct.cc#DistinctSet | runtime.distinct_lanes | covered | Reports the serial distinct prefix and the switch to partitioned indexes, including the group threshold and executor restrictions. |
+| run.local_distinct | exec/part_operators.cc#DeduplicatePart | runtime.local_distinct | covered | Reports local deduplication eligibility, estimated savings and failed attempts. |
+| run.window_order | exec/window.cc#OrderRows | runtime.window_order runtime.window_reuse runtime.rank_split | covered | Reports existing order, local sorting, rank bucket splitting and reuse across window calls. |
+| run.top_n_pruning | exec/part_pruning.cc#PartMayBeat | runtime.top_n_pruning | covered | Reports direction, null ordering, tie handling and the bound comparison without exposing key values. |
 
 ## Storage and scan decisions
 
@@ -446,7 +447,7 @@ survived. In particular, check `sharing.trial` and `planning.attempt` before ass
 | io.projection | io/parquet_table.cc#MakeScan | - | silent | No event explains the mapping from requested fields to Parquet leaves and required engine type conversions. |
 | io.range_stats | io/parquet_table.cc#part_stats | - | silent | The trace omits why range statistics are trusted, missing or rejected, including decimal storage and invalid bounds. |
 | io.distinct_stats | io/parquet_table.cc#part_distinct_count | - | silent | No event distinguishes missing, invalid or unusable distinct counts from an available metadata hint. |
-| io.part_pruning | exec/part_pruning.cc#PartMayMatch | - | silent | The aggregate skip count omits the predicate and NULL or range proof that eliminated a row group. |
+| io.part_pruning | exec/part_pruning.cc#PartMayMatch | physical.part_predicate | covered | Identifies the part, predicate and field, missing statistics or the first condition that rules out the part without exposing extrema. |
 | io.filtered_reader | io/parquet_table.cc#supports_scan_filter | - | silent | No event identifies the projected type, nesting or physical encoding that prevents filtered decoding. |
 | io.dictionary | io/filtered_scan.cc#EveryDataPageIsDictionary | - | silent | A dictionary piece count omits whether Arrow exposed the dictionary, metadata proved it safe or plain decoding was required. |
 | io.read_strategy | io/filtered_scan.cc#ReadBatch | - | silent | Predicate-first decoding can skip payload columns, emit positions or map values. The chosen strategy has no event. |

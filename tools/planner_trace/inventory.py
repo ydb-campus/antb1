@@ -79,6 +79,9 @@ def read_steps(document: str, sites: dict[str, Site]) -> list[Step]:
 # Scan the trace API rather than guessing which C++ conditions are planner choices.
 # Registrations with new dynamic labels need an explicit mapping here.
 CALL = re.compile(r"(?:->|\.)\s*(?:Decision|Summary|Search)\s*\(")
+# Profile observations are collected in workers and forwarded by the session.
+# Attribute them to the literal call site, never to the generic delivery loop.
+CHOICE = re.compile(r"\bTraceChoice\s*\(\s*[^,;]+,\s*")
 SUMMARY = re.compile(r"\bSummary\s*\(")
 ARGUMENTS = re.compile(rf'\s*"({NAME})"\s*,\s*(?:"({NAME})"|rule)\s*,')
 COMMENT_OR_STRING = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:[^"\\]|\\.)*"', re.DOTALL)
@@ -86,6 +89,14 @@ COMMENT_OR_STRING = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:[^"\\]|\\.)*"', re.DOTAL
 
 def source_labels(path: str, source: str) -> set[str]:
     labels = set()
+    for call in CHOICE.finditer(source):
+        if path == "exec/include/antb1/exec/profile.h" and source.startswith("std::string_view phase", call.end()):
+            continue  # the wrapper definition
+        args = ARGUMENTS.match(source, call.end())
+        if not args or not args[2]:
+            line = source.count("\n", 0, call.start()) + 1
+            raise ValueError(f"{path}:{line} unrecognized operator trace dispatch")
+        labels.add(f"{args[1]}.{args[2]}")
     recorder = path == "plan/planner_trace.cc"
     calls = SUMMARY if recorder else CALL
     for call in calls.finditer(source):

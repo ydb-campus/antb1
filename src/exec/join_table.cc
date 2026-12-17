@@ -14,6 +14,7 @@
 #include <numeric>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -270,12 +271,27 @@ void ForEachRowHash(const RowMask& mask, const RowHashes& hashed, const Visit& v
   });
 }
 
-bool UseCompositeFilter(const KeyFilter& filter, const RowMask& mask, const RowHashes& hashed) {
+bool UseCompositeFilter(const KeyFilter& filter, const RowMask& mask, const RowHashes& hashed,
+                        ProfileNode* profile) {
   constexpr std::size_t kSamples = 32;
   constexpr std::size_t kMinSamples = 8;
   const std::size_t stride = hashed.hashes.size() / kSamples;
+  const auto decide = [&](bool use, std::string_view reason, std::size_t sampled = 0,
+                          std::size_t rejected = 0) {
+    if (profile != nullptr && profile->choices() != nullptr) {
+      TraceChoice(profile, "runtime", "composite_filter",
+                  use ? plan::TraceOutcome::kApplied : plan::TraceOutcome::kRejected, reason,
+                  {{"stride", stride},
+                   {"min_stride", 4},
+                   {"sampled", sampled},
+                   {"min_samples", kMinSamples},
+                   {"rejected", rejected},
+                   {"min_rejected", ((sampled * 3) + 3) / 4}});
+    }
+    return use;
+  };
   if (stride < 4) {
-    return false;
+    return decide(false, "short_batch");
   }
   std::size_t sampled = 0;
   std::size_t rejected = 0;
@@ -288,7 +304,11 @@ bool UseCompositeFilter(const KeyFilter& filter, const RowMask& mask, const RowH
       }
     }
   }
-  return sampled >= kMinSamples && rejected * 4 >= sampled * 3;
+  if (sampled < kMinSamples) {
+    return decide(false, "small_sample", sampled, rejected);
+  }
+  const bool use = rejected * 4 >= sampled * 3;
+  return decide(use, use ? "selective" : "low_rejection", sampled, rejected);
 }
 
 }  // namespace
@@ -946,7 +966,7 @@ int64_t JoinTable::MemoryUsage() const {
 
 arrow::Status JoinTable::Build(std::span<const std::shared_ptr<const JoinBuildPart>> parts,
                                const Segments& segments, int64_t min_key, int64_t max_key,
-                               arrow::internal::Executor* executor) {
+                               arrow::internal::Executor* executor, ProfileNode* profile) {
   const std::vector<plan::BoundColumn>& keys = spec_->keys();
   std::size_t num_chunks = 0;
   std::size_t num_rows = 0;
@@ -966,6 +986,35 @@ arrow::Status JoinTable::Build(std::span<const std::shared_ptr<const JoinBuildPa
                        (span < kSparseDirectSlotsPerRow * num_rows &&
                         Affordable(budget_, Narrow<int64_t>((span + 3) * sizeof(std::uint32_t)))));
   layout_ = direct ? Layout::kDirect : Layout::kHashed;
+  if (profile != nullptr && profile->choices() != nullptr) {
+    std::string_view reason;
+    if (keys.empty()) {
+      reason = "keyless";
+    } else if (!spec_->direct_candidate()) {
+      reason = "key_shape";
+    } else if (num_rows == 0) {
+      reason = "empty";
+    } else if (null_equal_nulls_) {
+      reason = "null_equal";
+    } else if (span < kDirectSlotsPerRow * num_rows) {
+      reason = "dense";
+    } else if (span >= kSparseDirectSlotsPerRow * num_rows) {
+      reason = "sparse";
+    } else {
+      reason = direct ? "affordable" : "budget";
+    }
+    const bool valid_span = spec_->direct_candidate() && num_rows > 0 && !null_equal_nulls_;
+    TraceChoice(profile, "runtime", "join_layout",
+                direct ? plan::TraceOutcome::kApplied : plan::TraceOutcome::kRejected, reason,
+                {{"keys", keys.size()},
+                 {"rows", num_rows},
+                 {"known_span", valid_span},
+                 {"span", valid_span ? span : 0},
+                 {"dense_limit", kDirectSlotsPerRow * num_rows},
+                 {"sparse_limit", kSparseDirectSlotsPerRow * num_rows},
+                 {"null_equal_nulls", null_equal_nulls_},
+                 {"direct", direct}});
+  }
   // Everything but the hashed directories, reserved before it is allocated (the counting of the
   // direct layout needs one offset more than it keeps).
   const std::uint64_t offsets = direct ? span + 3 : 0;
@@ -1137,7 +1186,8 @@ arrow::Status JoinTable::BuildHashed(const Segments& segments,
   return arrow::Status::OK();
 }
 
-arrow::Status JoinTable::MakeCompositeFilter(std::atomic<bool>* speculative_memory_used) {
+arrow::Status JoinTable::MakeCompositeFilter(std::atomic<bool>* speculative_memory_used,
+                                             ProfileNode* profile) {
   // Two integer keys are the measured shape. At most 1M build rows cap the filter at 2 MiB.
   constexpr std::uint64_t kMaxCompositeFilterRows = 1'048'576;
   if (speculative_memory_used == nullptr || layout_ != Layout::kHashed ||
@@ -1160,6 +1210,8 @@ arrow::Status JoinTable::MakeCompositeFilter(std::atomic<bool>* speculative_memo
     }
     composite_filter_ = std::move(*filter);
     speculative_memory_used->store(true, std::memory_order_relaxed);
+    TraceChoice(profile, "runtime", "composite_filter", plan::TraceOutcome::kApplied,
+                "speculative_build", {{"rows", rows_.size()}, {"limit", kMaxCompositeFilterRows}});
   }
   return arrow::Status::OK();
 }
@@ -1412,7 +1464,7 @@ arrow::Status JoinTable::DoFind(std::span<const std::shared_ptr<arrow::Array>> k
   ARROW_ASSIGN_OR_RAISE(const RowHashes hashed, HashRows(keys, mask, kept, pool, scratch));
   const std::vector<KeyView> views = ViewsOf(keys);
   const KeyFilter* filter = composite_filter_.get();
-  const bool use_filter = filter != nullptr && UseCompositeFilter(*filter, mask, hashed);
+  const bool use_filter = filter != nullptr && UseCompositeFilter(*filter, mask, hashed, profile);
   int64_t rejected = 0;
   const auto probe = [&]<bool kValidity, bool kFiltered> {
     ForEachRowHash(mask, hashed, [&](int64_t row, std::uint64_t hash) {
@@ -1523,7 +1575,8 @@ JoinTableBuilder::~JoinTableBuilder() = default;
 
 arrow::Result<std::unique_ptr<JoinTableBuilder>> JoinTableBuilder::Make(
     std::shared_ptr<const JoinBuildSpec> spec, int64_t num_parts,
-    arrow::internal::Executor* executor, int64_t max_pending, MemoryBudget* budget) {
+    arrow::internal::Executor* executor, int64_t max_pending, MemoryBudget* budget,
+    ProfileNode* profile) {
   if (spec == nullptr) {
     return arrow::Status::Invalid("a join build without a spec");
   }
@@ -1547,6 +1600,7 @@ arrow::Result<std::unique_ptr<JoinTableBuilder>> JoinTableBuilder::Make(
     }
     builder->lanes_ =
         std::make_unique<PartitionLanes>(kJoinPartitions, executor, max_pending, budget);
+    builder->lanes_->set_profile(profile);
     return builder;
   });
 }
@@ -1733,14 +1787,14 @@ arrow::Result<std::shared_ptr<KeyFilter>> JoinTableBuilder::MakeKeyFilter() cons
 }
 
 arrow::Result<std::shared_ptr<const JoinTable>> JoinTableBuilder::Finish(
-    std::atomic<bool>* speculative_memory_used) {
+    std::atomic<bool>* speculative_memory_used, ProfileNode* profile) {
   if (finished_) {
     return arrow::Status::Invalid("a join build finished twice");
   }
   finished_ = true;
   arrow::Result<std::shared_ptr<const JoinTable>> table = NoBadAlloc(
       "a join build",
-      [this, speculative_memory_used] -> arrow::Result<std::shared_ptr<const JoinTable>> {
+      [this, speculative_memory_used, profile] -> arrow::Result<std::shared_ptr<const JoinTable>> {
         ARROW_RETURN_NOT_OK(Merged());
         if (next_part_ < num_parts_) {
           return arrow::Status::Invalid("join build part ", next_part_, " was not added");
@@ -1749,8 +1803,9 @@ arrow::Result<std::shared_ptr<const JoinTable>> JoinTableBuilder::Finish(
         built->input_rows_ = input_rows_;
         built->null_key_rows_ = null_key_rows_;
         built->null_equal_nulls_ = holds_null_equal_nulls_;
-        ARROW_RETURN_NOT_OK(built->Build(parts_, segments_, min_key_, max_key_, executor_));
-        ARROW_RETURN_NOT_OK(built->MakeCompositeFilter(speculative_memory_used));
+        ARROW_RETURN_NOT_OK(
+            built->Build(parts_, segments_, min_key_, max_key_, executor_, profile));
+        ARROW_RETURN_NOT_OK(built->MakeCompositeFilter(speculative_memory_used, profile));
         return built;
       });
   // Whatever the outcome, the parts' hashes and the runs go; a table holds the parts' rows it

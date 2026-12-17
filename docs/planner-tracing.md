@@ -77,7 +77,13 @@ physical planning and execution. Inspect the phase to distinguish them.
 | Why did a partial aggregate move? | `placement` | `partial_legality`, `lookup_slice`, `grouping_width`, `partial_cost`, `exchange_aggregates` |
 | Why split aggregation across UNION arms? | `placement` | `union_states`, `union_arm_cost`, `union_split`, `union_pre_sum` |
 | How did the physical tree differ? | `physical` | `scan_filters`, `pipeline`, `join_build`, `materialize`, `group_layout`, `operator` |
+| Why did the probe or build change? | `physical` | `pipeline_boundary`, `keep_build`, `build_right`, `build_order`, `build_payload`, `fusion` |
+| How were fields and parts eliminated? | `physical` | `part_predicate`, `scan_predicate`, `filter_placement`, `filter_only`, `late_gate` |
+| Why use this grouping strategy? | `physical` | `group_strategy`, `grouping_bound`, `dictionary_key`, `merge_exact`, `grouping_source` |
 | What happened to that implementation? | `runtime` | `guard`, `local_retry`, `part_retry`, `adaptive`, `cardinality`, `drain` |
+| How did execution adapt? | `runtime` | `join_layout`, `grouped_lookup`, `scan_sample`, `group_promotion`, `set_strategy`, `distinct_lanes`, `window_order` |
+| What reduced parallelism? | `runtime` | `task_window`, `retry_task`, `compute_window`, `merge_backlog`, `group_tasks` |
+| What triggered a retry? | `runtime`, `execution` | `operator_failure`, `guard_retry`, `speculation`, `retry`, `replan_policy`, `replan_tree` |
 | Which attempt reached the caller? | `execution` | `run`, `retry`, `replan`. Check the final `statement.finish` too |
 
 For example, a positive `reassociate_anti` decision compares `probes_before` with `probes_after`. A later
@@ -149,6 +155,51 @@ estimate silently. Use `--trace search` to see how DPhyp or DPccp priced the can
 Search and execution can use different cardinalities. `join_rows` uses the strongest crossing divisor
 for one executable join. Its `a_column` and `b_column` follow the stored edge even when a candidate
 swaps left and right. A uniform estimate uses one representative key. No raw key values are recorded.
+
+### Follow a physical operator through execution
+
+Use the synthetic fixture to compare the planned filter with the work the scan performed.
+
+```sh
+pixi run antb1 explain --analyze --table t=build/dev/fixtures/edge.parquet \
+  -c "SELECT i16, COUNT(*) FROM t WHERE i32 > 121617 GROUP BY i16 ORDER BY i16 LIMIT 5" \
+  --trace decisions --trace-out operators.jsonl
+```
+
+1. Find the `physical.operator` events. Use `operator_id` and `parent_operator_id` within one run to
+   follow the pipeline. A shared reader links to its producer. A local retry links to a replacement.
+   Some choices precede construction of the physical tree. For example, a guarded rebuild can
+   reconsider build order or shared inputs. The operator ID on those choices identifies the root
+   of the subtree being built. Use the resulting operator events to find its inputs.
+2. Compare `scan_predicate` with `part_predicate`. Pushing a filter into a scan can avoid decoding
+   rows even if all parts pass the statistics check. A skipped part identifies the first predicate
+   that ruled it out. In this example, part 0 reports `may_match` and parts 1 and 2 report
+   `excluded_by_statistics`. The trace omits the predicate value and the footer extrema.
+3. Check `runtime.cardinality` before comparing estimates with actual output. `complete=1` means the
+   observed instances reached end of stream without a recorded failure or local replacement and
+   the run succeeded. A prefix, a failed run or a replay can give incomplete measurements. An
+   unopened operator has no actual row count.
+
+Workers record decisions on their operator profiles. The session publishes them after construction
+and after workers finish. Equal decisions with identical evidence share an `occurrences` count.
+The count covers new observations since the previous publication. Event order across operators
+follows the profile tree, so it cannot establish the order of concurrent operations. Each operator
+retains up to 128 distinct observations after rule selection. Overflow contributes to the
+`dropped` count on `statement.finish` even when the overall event limit is higher.
+
+For a distinct union, `key_table` explains the serial implementation. Once enough distinct rows
+accumulate, `distinct_lanes` can report a switch to partitioned indexes. These indexes have their
+own insertion path, so there is no separate `key_table` event for each lane.
+
+A runtime choice can change during the same run. For example, `window_order` can first select
+`local_hash` and then report `local_memory` if the local ordering runs out of memory. Check the
+subsequent sort choice to see which layout finished. A lost profile metric is counted separately
+from a dropped decision.
+
+For a failed run, inspect `operator_failure` for the operation and status, then `execution.speculation`
+for the optional allocations that enabled a conservative retry. Several features can hold memory
+together. Their flags alone cannot identify a single cause of memory pressure. Check `replan_policy`
+and `replan_tree` to distinguish a fresh DPccp plan from reuse of a saved tree.
 
 ## Compare traces with DuckDB
 

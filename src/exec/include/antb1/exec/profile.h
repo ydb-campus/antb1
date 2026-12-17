@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "antb1/plan/logical_plan.h"
+#include "antb1/plan/planner_trace.h"
 
 // Query profiles (`antb1 explain --analyze`, docs/adr/0015-query-profiles.md): one ProfileNode per
 // physical operator, filled in while the query runs. Profiling is off unless the physical plan is
@@ -24,12 +25,25 @@
 
 namespace antb1::exec {
 
+class ProfileNode;
+
 enum class MetricUnit { kCount, kNanos, kBytes };
 
 struct ProfileMetric {
   std::string name;
   MetricUnit unit = MetricUnit::kCount;
   int64_t value = 0;
+};
+
+// Static labels and numeric evidence only. A worker records choices on its shared
+// profile. Only the session thread delivers them, before Open and after Close.
+struct OperatorDecision {
+  std::string_view phase;
+  std::string_view rule;
+  plan::TraceOutcome outcome;
+  std::string_view reason;
+  std::vector<plan::TraceNumber> evidence;
+  uint64_t occurrences = 1;
 };
 
 // Populated by the plan-time build of an operator and, for root guards, by the
@@ -47,20 +61,33 @@ struct OperatorChoices {
   std::string_view late_materialization;
   std::string_view declined_guard;
   std::string_view verification;
+  // A verified guard keeps both attempts visible in EXPLAIN. Its replacement
+  // is a child in this tree, separate from the EXPLAIN fallback override.
+  const ProfileNode* retry_plan = nullptr;
+  std::string_view retry_reason;
+  std::string selected_rule;
   bool partition_top_n = false;
   bool bound = false;
+  std::vector<OperatorDecision> decisions;
+  // A failed lock or allocation can lose a decision independently of metrics.
+  std::atomic<uint64_t> dropped{0};
+  std::atomic<int64_t> exhausted{0};
+  std::atomic<int64_t> failed{0};
 };
 
 class ProfileNode {
  public:
   ProfileNode() = default;
-  explicit ProfileNode(bool trace) {
+  explicit ProfileNode(bool trace, std::string_view selected_rule = {}) {
     if (trace) {
       choices_ = std::make_unique<OperatorChoices>();
+      choices_->selected_rule = selected_rule;
     }
   }
   [[nodiscard]] OperatorChoices* choices() { return choices_.get(); }
   [[nodiscard]] const OperatorChoices* choices() const { return choices_.get(); }
+  void RecordChoice(std::string_view phase, std::string_view rule, plan::TraceOutcome outcome,
+                    std::string_view reason, plan::PlannerTrace::Facts facts) noexcept;
   ProfileNode(const ProfileNode&) = delete;
   ProfileNode& operator=(const ProfileNode&) = delete;
   ProfileNode(ProfileNode&&) = delete;
@@ -75,6 +102,8 @@ class ProfileNode {
   // Input `index` (created when missing; the nodes of a part pipeline are created by its first
   // build and found again by the builds of the other parts). Thread-safe.
   ProfileNode* Child(std::size_t index);
+  // Create a detached producer with the same trace selection as this tree.
+  [[nodiscard]] std::unique_ptr<ProfileNode> NewProfile() const;
   // A shared producer's profile. Owned here, and not an input: EXPLAIN draws it under the first
   // consumer and leaves the others as scans of the retained result. Plan time only.
   ProfileNode* Park();
@@ -84,7 +113,12 @@ class ProfileNode {
   void set_shared_producer(const ProfileNode* producer) { shared_producer_ = producer; }
   [[nodiscard]] const ProfileNode* shared_producer() const { return shared_producer_; }
   // Set when sharing was dropped and the original plan ran. EXPLAIN shows that plan.
-  void set_fallback_plan(const ProfileNode* plan) { fallback_plan_ = plan; }
+  void set_fallback_plan(const ProfileNode* plan, std::string_view reason = {}) {
+    fallback_plan_ = plan;
+    if (choices_) {
+      choices_->retry_reason = reason;
+    }
+  }
   [[nodiscard]] const ProfileNode* fallback_plan() const { return fallback_plan_; }
 
   // While the query runs; thread-safe.
@@ -140,6 +174,16 @@ class ProfileNode {
   const ProfileNode* shared_producer_ = nullptr;
   const ProfileNode* fallback_plan_ = nullptr;
 };
+
+// Only opted-in profiles allocate decision storage. The normal profile and its
+// metrics remain independent of tracing.
+inline void TraceChoice(ProfileNode* slot, std::string_view phase, std::string_view rule,
+                        plan::TraceOutcome outcome, std::string_view reason,
+                        plan::PlannerTrace::Facts facts = {}) noexcept {
+  if (slot != nullptr && slot->choices() != nullptr) {
+    slot->RecordChoice(phase, rule, outcome, reason, facts);
+  }
+}
 
 // Adds the time from its construction to its destruction to duration metric `name` of `node`;
 // nothing without a node.

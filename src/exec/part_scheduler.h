@@ -8,6 +8,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 
@@ -17,6 +18,7 @@
 #include <arrow/util/thread_pool.h>
 
 #include "antb1/exec/memory_budget.h"
+#include "antb1/exec/profile.h"
 
 #include "submit_status.h"
 
@@ -72,6 +74,8 @@ class PartScheduler {
   // Whether every part's result has been taken (or the scheduler was stopped).
   [[nodiscard]] bool done() const { return stopped_ || next_result_ >= num_parts_; }
 
+  void set_profile(ProfileNode* profile) { profile_ = profile; }
+
   // The result of the next part in order. Invalid once done().
   arrow::Result<T> Next() { return Next(max_window_); }
 
@@ -89,10 +93,23 @@ class PartScheduler {
       return result;
     }
     if (executor_ != nullptr) {
-      if (budget_ != nullptr && budget_->under_pressure()) {
+      const auto before = window_;
+      const bool pressure = budget_ != nullptr && budget_->under_pressure();
+      if (pressure) {
         window_ = std::max<int64_t>(1, std::min(window_, scan_cap) / 2);
       } else if (window_ < max_window_) {
         ++window_;
+      }
+      if (profile_ != nullptr && profile_->choices() != nullptr) {
+        const std::string_view change = before < window_ ? "recovery" : "steady";
+        TraceChoice(profile_, "runtime", "task_window", plan::TraceOutcome::kApplied,
+                    pressure ? "pressure" : change,
+                    {{"before", before},
+                     {"window", window_},
+                     {"maximum", max_window_},
+                     {"scan_cap", scan_cap},
+                     {"effective", std::min(window_, scan_cap)},
+                     {"pending", in_flight_.size()}});
       }
       if (arrow::Status submitted = Submit(scan_cap); !submitted.ok()) {  // keep the window full
         Stop();
@@ -183,6 +200,12 @@ class PartScheduler {
     if (result.ok() || !retry_alone_ || !result.status().IsOutOfMemory()) {
       return result;
     }
+    TraceChoice(profile_, "runtime", "retry_task", plan::TraceOutcome::kApplied, "alone",
+                {{"task", next_result_},
+                 {"discarded", in_flight_.size()},
+                 {"before", window_},
+                 {"window", 1},
+                 {"scan_cap", scan_cap}});
     // Out of memory in parallel: drop the parts ahead (their memory with them; they run again
     // when reached) and run this part alone.
     shared_->stop = true;
@@ -253,6 +276,7 @@ class PartScheduler {
   std::shared_ptr<Shared> shared_;
   int64_t num_parts_;
   arrow::internal::Executor* executor_;
+  ProfileNode* profile_ = nullptr;
   int64_t max_window_;
   int64_t window_;  // max_window_ halved under pressure, widened again without
   const MemoryBudget* budget_;

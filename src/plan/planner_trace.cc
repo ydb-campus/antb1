@@ -243,6 +243,26 @@ void PlannerTrace::Search(std::string_view phase, std::string_view rule, TraceOu
   }
 }
 
+void PlannerTrace::OperatorDecision(uint64_t id, std::string_view phase, std::string_view rule,
+                                    TraceOutcome outcome, std::string_view reason,
+                                    std::vector<TraceNumber> evidence, uint64_t occurrences) {
+  if (!WantsOperators() || !Selected(rule)) {
+    if (events_ >= options_.max_events && Selected(rule)) {
+      ++dropped_;
+    }
+    return;
+  }
+  TraceEvent event = scope_;
+  event.phase = phase;
+  event.rule = rule;
+  event.outcome = outcome;
+  event.reason = reason;
+  event.evidence = std::move(evidence);
+  event.evidence.emplace_back("operator_id", id);
+  event.evidence.emplace_back("occurrences", occurrences);
+  Emit(event);
+}
+
 uint64_t PlannerTrace::NodeId(const LogicalNodePtr& node) {
   if (!node) {
     return 0;

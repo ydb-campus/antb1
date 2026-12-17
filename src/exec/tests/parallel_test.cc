@@ -49,8 +49,10 @@
 #include "../part_pruning.h"
 #include "../part_scheduler.h"
 #include "../set_operation.h"
+#include "../union_distinct.h"
 #include "../variance.h"
 #include "exec_test_util.h"
+#include "runtime_choice.h"
 
 namespace antb1::exec {
 namespace {
@@ -452,6 +454,8 @@ TEST(PartSchedulerTest, OutOfMemoryInParallelFallsBackToOnePartAtATime) {
   int retries = 0;
   MemoryBudget budget(std::nullopt);
   PartScheduler<int64_t> hooked(10, task, pool.get(), 4, &budget);
+  ProfileNode observed(true);
+  hooked.set_profile(&observed);
   hooked.set_before_retry([&] {
     EXPECT_TRUE(on_caller->empty()) << "before the part runs again";
     ++retries;
@@ -464,6 +468,19 @@ TEST(PartSchedulerTest, OutOfMemoryInParallelFallsBackToOnePartAtATime) {
   }
   EXPECT_EQ(retries, 1);
   EXPECT_EQ(budget.part_retries(), 1U);
+  const auto& records = observed.choices()->decisions;
+  const auto retry = std::ranges::find(records, "retry_task", &OperatorDecision::rule);
+  ASSERT_NE(retry, records.end());
+  EXPECT_EQ(retry->reason, "alone");
+  const auto field = [&](std::string_view key) {
+    const auto at = std::ranges::find(retry->evidence, key, &plan::TraceNumber::key);
+    return at == retry->evidence.end() ? -1 : at->value;
+  };
+  EXPECT_EQ(field("task"), 3);
+  EXPECT_EQ(field("window"), 1);
+  EXPECT_EQ(field("discarded"), 1);
+  EXPECT_EQ(field("scan_cap"), 2);
+  EXPECT_NE(std::ranges::find(records, "recovery", &OperatorDecision::reason), records.end());
 
   PartScheduler<int64_t> inline_scheduler(
       10,
@@ -926,7 +943,7 @@ void CheckDistinctUnion(arrow::internal::Executor* executor) {
                                         {.kind = plan::SetTermKind::kInput, .input = 2},
                                         {.kind = plan::SetTermKind::kUnion, .operands = 3}});
   ASSERT_TRUE(op.ok()) << op.status();
-  ProfileNode profile;
+  ProfileNode profile(true);
   (*op)->set_profile(&profile);
   MemoryBudget budget(std::nullopt);
   ExecContext ctx{.pool = &budget,
@@ -960,6 +977,12 @@ void CheckDistinctUnion(arrow::internal::Executor* executor) {
   const auto lanes = std::ranges::find(metrics, "distinct_lanes", &ProfileMetric::name);
   ASSERT_NE(lanes, metrics.end());
   EXPECT_EQ(lanes->value, executor == nullptr ? 1 : kThreads);
+  testing::ExpectRuntimeChoice(profile, "key_table", "arrow_grouper", plan::TraceOutcome::kApplied,
+                               {{"keys", 2}});
+  testing::ExpectRuntimeChoice(
+      profile, "distinct_lanes", executor == nullptr ? "single_thread" : "promote_union",
+      executor == nullptr ? plan::TraceOutcome::kRejected : plan::TraceOutcome::kApplied,
+      {{"min_groups", 16'384}, {"lanes", lanes->value}});
   MemoryBudget tiny(64 * 1024);
   ctx.pool = &tiny;
   ctx.budget = &tiny;
@@ -978,6 +1001,18 @@ void CheckDistinctSetWindow(arrow::internal::Executor* executor) {
   std::vector<std::optional<int64_t>> keys(kDistinct);
   std::ranges::iota(keys, int64_t{0});
   const auto prefix = arrow::RecordBatch::Make(schema, kDistinct, {Int64s(keys)});
+  // Promotion is only useful for a subsequent tile, even when the last one qualifies.
+  for (const int64_t rows : {int64_t{1}, kDistinct}) {
+    ProfileNode profile(true);
+    DistinctSet distinct({.executor = executor, .threads = kThreads}, DistinctSet::Kind::kUnion,
+                         &profile);
+    ASSERT_TRUE(distinct.Append(prefix->Slice(0, rows)).ok());
+    ASSERT_TRUE(distinct.EndInput().ok());
+    ASSERT_TRUE(distinct.Finish().ok());
+    testing::ExpectRuntimeChoice(profile, "distinct_lanes",
+                                 rows == 1 ? "few_groups" : "no_more_rows",
+                                 plan::TraceOutcome::kSkipped, {{"groups", rows}, {"lanes", 1}});
+  }
   const auto repeated = arrow::RecordBatch::Make(
       schema, kDistinct, {Int64s(std::vector<std::optional<int64_t>>(kDistinct, 1))});
   auto excluded = keys;
@@ -1010,7 +1045,7 @@ void CheckDistinctSetWindow(arrow::internal::Executor* executor) {
       auto op = SetOperationOperator::Make(std::move(sources), std::move(columns),
                                            {LogicalType::kBigInt}, std::move(formula));
       ASSERT_TRUE(op.ok()) << op.status();
-      ProfileNode profile;
+      ProfileNode profile(true);
       (*op)->set_profile(&profile);
       std::atomic<bool> used{false};
       const auto expected = difference ? excluded : std::vector<std::optional<int64_t>>{1};
@@ -1022,11 +1057,20 @@ void CheckDistinctSetWindow(arrow::internal::Executor* executor) {
                                    .partitioned_set_used = &used});
         ASSERT_TRUE(result.ok()) << result.status();
         if (kind == plan::SetTermKind::kUnion) {
+          testing::ExpectRuntimeChoice(profile, "set_strategy", "union_distinct",
+                                       plan::TraceOutcome::kApplied, {{"counted", 0}});
           ASSERT_TRUE((*result)->column(0)->Equals(arrow::ChunkedArray(prefix->column(0))));
         } else {
           EXPECT_EQ(Int64Column(**result, 0), expected);
           EXPECT_EQ(used.load(), executor != nullptr);
+          const std::string_view reason = difference ? "parallel_except" : "parallel_intersect";
+          testing::ExpectRuntimeChoice(
+              profile, "set_strategy", executor != nullptr ? reason : "serial",
+              plan::TraceOutcome::kApplied, {{"counted", executor == nullptr}});
           if (executor != nullptr) {
+            testing::ExpectRuntimeChoice(profile, "distinct_lanes", "membership_index",
+                                         plan::TraceOutcome::kApplied,
+                                         {{"min_groups", 0}, {"lanes", kThreads}});
             EXPECT_GE(MetricValue(profile, difference ? "except_parallel_windows"
                                                       : "intersect_parallel_windows"),
                       2);
@@ -1230,7 +1274,7 @@ TEST_F(PartOperatorsTest, IntersectDedupBypassesTheRestOfAPartAfterAUniqueSample
     }
     return std::make_unique<testing::ScriptedSource>(schema, std::move(batches));
   };
-  ProfileNode profile;
+  ProfileNode profile(true);
   PartUnionOperator op(pipeline, 2, schema, std::nullopt, {0});
   op.set_profile(&profile);
   MemoryBudget memory(std::nullopt);
@@ -1253,6 +1297,11 @@ TEST_F(PartOperatorsTest, IntersectDedupBypassesTheRestOfAPartAfterAUniqueSample
   EXPECT_TRUE(op.Close().ok());
   EXPECT_EQ(MetricValue(profile, "local_distinct_parts_bypassed"), 2);
   EXPECT_EQ(MetricValue(profile, "local_distinct_rows_removed"), 0);
+  testing::ExpectRuntimeChoice(profile, "local_distinct", "short_part",
+                               plan::TraceOutcome::kRejected, {{"rows", kSampleRows}});
+  testing::ExpectRuntimeChoice(profile, "local_distinct", "unique_probe",
+                               plan::TraceOutcome::kRejected,
+                               {{"examined", 256}, {"min_removed", 1}, {"removed", 0}});
 }
 
 TEST_F(PartOperatorsTest, IntersectDedupRestoresTheCompactedPrefixOnLateBypass) {
@@ -2197,8 +2246,8 @@ void CheckMultiPartGrouping(arrow::internal::Executor* executor) {
                         .budget = &memory,
                         .multi_part_grouping_used = enabled});
     };
-    ProfileNode baseline;
-    ProfileNode profile;
+    ProfileNode baseline(true);
+    ProfileNode profile(true);
     {
       const auto expected = run(baseline, nullptr);
       ASSERT_TRUE(expected.ok()) << expected.status();
@@ -2223,6 +2272,14 @@ void CheckMultiPartGrouping(arrow::internal::Executor* executor) {
     const bool reuse = scenario == Scenario::kReuse || scenario == Scenario::kTailDistinct ||
                        scenario == Scenario::kTaskPressure || scenario == Scenario::kTaskRefusal;
     EXPECT_EQ(used.load(), reuse);
+    testing::ExpectRuntimeChoice(baseline, "group_tasks", "speculation_disabled",
+                                 plan::TraceOutcome::kRejected);
+    testing::ExpectRuntimeChoice(profile, "group_tasks", "sample", plan::TraceOutcome::kApplied,
+                                 {{"sample_parts", kSample}});
+    if (reuse) {
+      testing::ExpectRuntimeChoice(profile, "group_tasks", "combine", plan::TraceOutcome::kApplied,
+                                   {{"task_parts", kStride}});
+    }
     EXPECT_EQ(MetricValue(profile, "group_parts_per_task"), reuse ? kStride : 0);
     EXPECT_EQ(MetricValue(profile, "group_task_retries"),
               scenario == Scenario::kTaskRefusal ? 1 : 0);
@@ -2940,7 +2997,7 @@ TEST_F(PartOperatorsTest, TopNSkipsPartsItsBoundRulesOut) {
   // window, and the 19 parts after it are all ruled out.
   {
     const auto table = Table();
-    ProfileNode profile;
+    ProfileNode profile(true);
     auto op = BuildPhysicalPlan(plan(table, 5, /*by_double=*/false), &profile);
     ASSERT_TRUE(op.ok()) << op.status().ToString();
     ExecContext ctx{.pool = arrow::default_memory_pool(), .batch_size = 3, .threads = 1};
@@ -2948,6 +3005,9 @@ TEST_F(PartOperatorsTest, TopNSkipsPartsItsBoundRulesOut) {
     ASSERT_TRUE(rows.ok()) << rows.status().ToString();
     EXPECT_EQ((*rows)->num_rows(), 5);
     EXPECT_EQ(pruned(profile), kParts - 1);
+    testing::ExpectRuntimeChoice(profile, "top_n_pruning", "worse",
+                                 antb1::plan::TraceOutcome::kApplied,
+                                 {{"descending", 0}, {"keep", 0}});
     EXPECT_EQ(read(table), std::vector<int64_t>{0});
   }
   // A broken part the bound rules out is never read, so it cannot fail the query. The deliberate
@@ -3987,6 +4047,43 @@ std::shared_ptr<MemoryTable> WideTable(bool split) {
     return std::make_shared<MemoryTable>(schema, arrow::RecordBatchVector{one}, false);
   }
   return std::make_shared<MemoryTable>(schema, std::move(batches), true);
+}
+
+TEST_F(PartOperatorsTest, TraceExplainsTheLateScanBoundaryAndLocalLimit) {
+  const auto scan =
+      Node(plan::ScanNode{.table = WideTable(true), .table_name = "t", .fields = {0, 1, 2, 3, 4}});
+  const auto sort = Node(
+      plan::SortNode{.input = scan, .keys = {{.column = Column(0, "k", LogicalType::kBigInt)}}});
+  const auto inspect = [&](bool ordered, int64_t limit, int64_t offset, std::string_view expected) {
+    ProfileNode trace(true);
+    const auto plan = PlanOf(
+        Node(plan::LimitNode{.input = ordered ? sort : scan, .limit = limit, .offset = offset}), 5);
+    const auto op = BuildPhysicalPlan(plan, &trace);
+    ASSERT_TRUE(op.ok()) << op.status();
+    const auto& events = trace.choices()->decisions;
+    const auto gate = std::ranges::find(events, expected, &OperatorDecision::reason);
+    ASSERT_NE(gate, events.end()) << expected;
+    if (!ordered) {
+      EXPECT_EQ(gate->rule, "partition_limit");
+      return;
+    }
+    EXPECT_EQ(gate->rule, "late_gate");
+    EXPECT_EQ(gate->outcome == plan::TraceOutcome::kApplied, expected == "narrow_scan");
+    const auto fact = [&](std::string_view name, int64_t value) {
+      EXPECT_TRUE(std::ranges::any_of(gate->evidence, [&](const auto& entry) {
+        return entry.key == name && entry.value == value;
+      })) << name;
+    };
+    fact("parts", 16);
+    fact("max_parts", 8);
+    fact("row_cap", 65536);
+    fact("bounded_keep", std::min<int64_t>(limit + offset, 65536));
+    fact("late_columns", 4);
+  };
+  inspect(true, 7, 1, "narrow_scan");
+  inspect(true, 7, 2, "part_share");
+  inspect(true, 100000, 1, "row_cap");
+  inspect(false, 7, 2, "local_cap");
 }
 
 // A narrow scan of a part reads only the early columns: a late column is a NullArray of the

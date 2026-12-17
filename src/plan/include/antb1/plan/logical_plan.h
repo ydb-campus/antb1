@@ -728,7 +728,9 @@ LogicalNodePtr WithInputs(const LogicalNode& node, std::vector<LogicalNodePtr> i
 // its grouped probe. Logical planning uses column ids; physical planning also checks positions
 // and admits the existing integer/DATE equality on grouping keys. Null means no placement.
 enum class GroupedProbeFilterMode : std::uint8_t { kLogical, kPhysical };
-LogicalNodePtr FilterGroupedProbe(const FilterNode& filter, GroupedProbeFilterMode mode);
+// An optional diagnostic for a declined move. Empty when the filter moves.
+LogicalNodePtr FilterGroupedProbe(const FilterNode& filter, GroupedProbeFilterMode mode,
+                                  std::string_view* refusal = nullptr);
 
 // The ids of a node's output columns, in order. A node's output takes one of two shapes, and a node
 // with two inputs may take both. It defines new columns where it creates them: Scan (`ids`),

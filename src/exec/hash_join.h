@@ -152,6 +152,7 @@ class JoinBuild {
   [[nodiscard]] plan::JoinKind kind() const { return kind_; }
   void SetProbeBuild(std::shared_ptr<JoinBuild> build) { probe_build_ = std::move(build); }
   void EnablePeriodRouting() { route_periods_ = true; }
+  [[nodiscard]] ProfileNode* profile() const { return profile_; }
   void SetBuildRowLimit(std::optional<int64_t> limit) { build_row_limit_ = limit; }
   [[nodiscard]] const std::shared_ptr<const PeriodRoutes>& period_routes() const {
     return period_routes_;

@@ -40,11 +40,13 @@
 #include "antb1/plan/explain.h"
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/plan_options.h"
+#include "antb1/plan/planner_trace.h"
 #include "antb1/plan/shared_sub_plans.h"
 #include "antb1/sql/parser.h"
 
 #include "../group_key_dictionary.h"
 #include "exec_test_util.h"
+#include "runtime_choice.h"
 
 namespace antb1::exec {
 namespace {
@@ -191,6 +193,47 @@ int64_t MetricSum(const ProfileNode& node, std::string_view name) {
   return result;
 }
 
+bool HasPhysicalChoice(const ProfileNode& node, std::string_view rule, std::string_view reason) {
+  if (node.choices() != nullptr &&
+      std::ranges::any_of(node.choices()->decisions, [&](const OperatorDecision& event) {
+        return event.phase == "physical" && event.rule == rule && event.reason == reason;
+      })) {
+    return true;
+  }
+  if (node.shared_producer() != nullptr &&
+      HasPhysicalChoice(*node.shared_producer(), rule, reason)) {
+    return true;
+  }
+  return std::ranges::any_of(
+      node.children(), [&](const auto* child) { return HasPhysicalChoice(*child, rule, reason); });
+}
+
+TEST_F(SharedBuildsTest, TraceExplainsDistinctGroupingAndFilterOnlyColumns) {
+  const auto table = KeyedTable();
+  const auto plan = PlanOf("SELECT COUNT(DISTINCT k) FROM t WHERE v > 3", table);
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  ProfileNode trace(true);
+  auto op = BuildPhysicalPlan(*plan, &trace);
+  ASSERT_TRUE(op.ok()) << op.status();
+  EXPECT_TRUE(HasPhysicalChoice(trace, "distinct_argument", "same_column"));
+  EXPECT_TRUE(HasPhysicalChoice(trace, "aggregate_path", "group_then_count"));
+  EXPECT_TRUE(HasPhysicalChoice(trace, "group_strategy", "adaptive"));
+  EXPECT_TRUE(HasPhysicalChoice(trace, "scan_predicate", "pushable"));
+  EXPECT_TRUE(HasPhysicalChoice(trace, "filter_only", "predicate_only"));
+  const auto filtered = Drain(**op, ExecContext{});
+  ASSERT_TRUE(filtered.ok()) << filtered.status();
+
+  table->set_scan_filter(false);
+  ProfileNode no_decoder(true);
+  auto plain = BuildPhysicalPlan(*plan, &no_decoder);
+  ASSERT_TRUE(plain.ok()) << plain.status();
+  EXPECT_TRUE(HasPhysicalChoice(no_decoder, "filter_placement", "no_decoder"));
+  EXPECT_FALSE(HasPhysicalChoice(no_decoder, "filter_only", "predicate_only"));
+  const auto result = Drain(**plain, ExecContext{});
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_TRUE((*filtered)->Equals(**result));
+}
+
 TEST_F(SharedBuildsTest, RoutesExclusiveConditionalSumsOnOriginalValues) {
   const auto decimal = plan::ToArrow(plan::LogicalType::Decimal(12, 2));
   const auto schema =
@@ -227,7 +270,7 @@ TEST_F(SharedBuildsTest, RoutesExclusiveConditionalSumsOnOriginalValues) {
   };
   for (const std::string_view otherwise : {"NULL", "0"}) {
     SCOPED_TRACE(otherwise);
-    ProfileNode routed_profile;
+    ProfileNode routed_profile(true);
     ProfileNode control_profile;
     const auto routed = run(table, 1024, "tag='x'", otherwise, routed_profile);
     ASSERT_TRUE(routed.ok()) << routed.status();
@@ -236,6 +279,9 @@ TEST_F(SharedBuildsTest, RoutesExclusiveConditionalSumsOnOriginalValues) {
     EXPECT_TRUE((*routed)->Equals(**control));
     EXPECT_EQ(MetricSum(routed_profile, "routed_sums"), otherwise == "NULL" ? 2 : 0);
     EXPECT_EQ(MetricSum(control_profile, "routed_sums"), 0);
+    EXPECT_EQ(HasPhysicalChoice(routed_profile, "routed_sums", "disjoint_buckets"),
+              otherwise == "NULL");
+    EXPECT_FALSE(HasPhysicalChoice(control_profile, "routed_sums", "disjoint_buckets"));
   }
 
   for (std::size_t i = 0; i < keys.size(); ++i) {
@@ -661,10 +707,11 @@ TEST_F(SharedBuildsTest, DeclinedLookupUsesOrdinaryPhysicalRoot) {
   ASSERT_TRUE(plan.ok()) << plan.status();
   ASSERT_TRUE(std::ranges::any_of(plan::MaterializableSubPlans(*plan),
                                   &plan::SharedSubPlan::separate_partition_states));
-  ProfileNode profile;
+  ProfileNode profile(true);
   auto op = BuildPhysicalPlan(*plan, &profile);
   ASSERT_TRUE(op.ok()) << op.status();
   EXPECT_NE(profile.name(), "SharedGroupPartitions");
+  EXPECT_TRUE(HasPhysicalChoice(profile, "group_strategy", "exact_key_limit"));
   MemoryBudget budget(std::nullopt);
   auto rows = Drain(**op, ExecContext{.pool = &budget, .budget = &budget});
   ASSERT_TRUE(rows.ok()) << rows.status();
@@ -745,9 +792,11 @@ TEST_F(SharedBuildsTest, SharesIdenticalWindowsAndKeepsAggregateSharingOnRetry) 
     table->set_claimed_rows(20'000'000);
     const auto plan = PlanOf(kSql, table);
     ASSERT_TRUE(plan.ok()) << plan.status();
-    ProfileNode profile;
+    ProfileNode profile(true);
     auto op = BuildPhysicalPlan(*plan, &profile);
     ASSERT_TRUE(op.ok()) << op.status();
+    EXPECT_TRUE(HasPhysicalChoice(profile, "rank_neighbors", "not_ordered_rank"));
+    EXPECT_TRUE(HasPhysicalChoice(profile, "rank_neighbors", "unproved_peer_order"));
     std::atomic<bool> used = false;
     ExecContext ctx{.shared_window_used = enable ? &used : nullptr};
     const auto rows = Drain(**op, ctx);
@@ -798,9 +847,31 @@ TEST_F(SharedBuildsTest, SharedWindowFitsWithManyRankSlices) {
       "SELECT COUNT(*) FROM w a JOIN w b ON a.r=b.r",
       table);
   ASSERT_TRUE(plan.ok()) << plan.status();
-  ProfileNode profile;
-  const auto op = BuildPhysicalPlan(*plan, &profile);
+  struct Materializations : plan::PlannerTraceSink {
+    std::vector<plan::TraceEvent> windows;
+    void OnEvent(const plan::TraceEvent& event) override {
+      if (event.phase == "physical" && event.rule == "materialize" &&
+          event.reason == "shared_window") {
+        windows.push_back(event);
+      }
+    }
+  };
+  Materializations sink;
+  plan::PlannerTrace trace(sink);
+  trace.Start();
+  ProfileNode profile(true);
+  const auto op = BuildPhysicalPlan(*plan, &profile, &trace);
+  trace.Finish(op.ok());
   ASSERT_TRUE(op.ok()) << op.status();
+  ASSERT_EQ(sink.windows.size(), 1U);
+  const auto& event = sink.windows.front();
+  EXPECT_EQ(event.outcome, plan::TraceOutcome::kApplied);
+  EXPECT_NE(event.node_id, 0U);
+  const auto readers = std::ranges::find(event.evidence, "consumers", &plan::TraceNumber::key);
+  ASSERT_NE(readers, event.evidence.end());
+  EXPECT_EQ(readers->value, 2);
+  EXPECT_TRUE(HasPhysicalChoice(profile, "rank_neighbors", "covers_group_keys"));
+  EXPECT_TRUE(HasPhysicalChoice(profile, "rank_neighbors", "reader_count"));
   std::atomic<bool> used = false;
   const auto answer = Drain(**op, ExecContext{.batch_size = 1, .shared_window_used = &used});
   ASSERT_TRUE(answer.ok()) << answer.status();
@@ -832,9 +903,11 @@ TEST_F(SharedBuildsTest, DecidesWhetherToShareWindowsAfterGrouping) {
   ASSERT_EQ(windows.size(), 1U);
   EXPECT_EQ(windows.front().members.size(), 3U);
 
-  ProfileNode profile;
+  ProfileNode profile(true);
   const auto op = BuildPhysicalPlan(*plan, &profile);
   ASSERT_TRUE(op.ok()) << op.status();
+  EXPECT_TRUE(HasPhysicalChoice(profile, "shared_window", "same_materialized_input"));
+  EXPECT_TRUE(HasPhysicalChoice(profile, "materialize", "shared_window"));
   std::atomic<bool> used = false;
   ExecContext ctx{.shared_window_used = &used};
   const auto shared = Drain(**op, ctx);
@@ -867,6 +940,34 @@ TEST_F(SharedBuildsTest, DecidesWhetherToShareWindowsAfterGrouping) {
   EXPECT_TRUE((*shared)->Equals(**reopened));
   EXPECT_TRUE(used.load());
   EXPECT_EQ(profile.fallback_plan(), nullptr);
+}
+
+TEST_F(SharedBuildsTest, DeferredWindowRequiresAnAlreadySharedGroupedInput) {
+  // With a wider domain the grouped rows themselves no longer fit. The deferred
+  // window cannot use an input that was never selected for materialization.
+  const auto schema = arrow::schema({arrow::field("k", arrow::int64())});
+  const auto batch = arrow::RecordBatch::Make(schema, 4, {testing::Int64s({0, 0, 0, 39'999'999})});
+  const auto table =
+      std::make_shared<MemoryTable>(schema, arrow::RecordBatchVector{batch}, /*split=*/true);
+  table->set_claimed_rows(40'000'000);
+  table->set_stats(false);
+  table->set_distinct_count(0, 40'000'000);
+  const auto plan = PlanOf(
+      "WITH g AS (SELECT k, COUNT(*) AS n FROM t GROUP BY k), "
+      "w AS (SELECT k, RANK() OVER (ORDER BY n,k) AS r FROM g) "
+      "SELECT a.k,b.k FROM w a JOIN w b ON a.r=b.r",
+      table);
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  ProfileNode profile(true);
+  const auto op = BuildPhysicalPlan(*plan, &profile);
+  ASSERT_TRUE(op.ok()) << op.status();
+  EXPECT_TRUE(HasPhysicalChoice(profile, "shared_window", "input_boundary"));
+  EXPECT_FALSE(HasPhysicalChoice(profile, "materialize", "shared_window"));
+  std::atomic<bool> used = false;
+  const auto answer = Drain(**op, ExecContext{.shared_window_used = &used});
+  ASSERT_TRUE(answer.ok()) << answer.status();
+  EXPECT_FALSE(used.load());
+  EXPECT_EQ((*answer)->num_rows(), 2);
 }
 
 TEST_F(SharedBuildsTest, ReleasesRetainedWindowAfterConsumerExhaustsBudget) {
@@ -931,12 +1032,15 @@ TEST_F(SharedBuildsTest, ReleasesEarlierDeferredWindowsWhenALaterOneCannotFit) {
                             EXPECT_FALSE(later->exact_row_count().has_value());
                             return source();
                           });
-  ProfileNode profile;
+  ProfileNode profile(true);
   op.set_profile(&profile);
   std::atomic<bool> used = false;
   const auto answer = Drain(op, {.shared_window_used = &used});
   ASSERT_TRUE(answer.ok()) << answer.status();
   EXPECT_EQ(testing::SingleInt64(**answer), 42);
+  testing::ExpectRuntimeChoice(profile, "shared_retention", "window_budget",
+                               plan::TraceOutcome::kRejected,
+                               {{"producer", 2}, {"window", 1}, {"deferred_window", 1}});
   EXPECT_FALSE(used.load());
   EXPECT_EQ(MetricSum(profile, "shared_window_fallbacks"), 1);
   EXPECT_EQ(MetricSum(profile, "shared_rows"), 1);
@@ -962,7 +1066,8 @@ TEST_F(SharedBuildsTest, RankedNeighborsRequireUniqueRanksAndOrdinaryPartitionEq
   for (const auto& [order, equality, first_shift, second_from, second_shift, expected_rows] :
        {std::tuple{"v", "=", "+1", "m", "-1", 3}, std::tuple{"v", "=", "-1", "p", "-1", 3},
         std::tuple{"v", "=", "+1", "p", "+1", 3}, std::tuple{"k", "=", "+1", "m", "-1", 0},
-        std::tuple{"v", "IS NOT DISTINCT FROM", "+1", "m", "-1", 4}}) {
+        std::tuple{"v", "IS NOT DISTINCT FROM", "+1", "m", "-1", 4},
+        std::tuple{"v", "=", "+1", "m", "+1", 5}, std::tuple{"v", "=", "+2", "m", "-1", 2}}) {
     SCOPED_TRACE(
         std::format("{} {} {} {} {}", order, equality, first_shift, second_from, second_shift));
     const auto plan =
@@ -974,9 +1079,18 @@ TEST_F(SharedBuildsTest, RankedNeighborsRequireUniqueRanksAndOrdinaryPartitionEq
              std::ranges::any_of(profile.children(),
                                  [&](const auto* child) { return walk(walk, *child); });
     };
-    ProfileNode profile;
+    ProfileNode profile(true);
     auto active = BuildPhysicalPlan(*plan, &profile);
     ASSERT_TRUE(active.ok()) << active.status();
+    EXPECT_EQ(HasPhysicalChoice(profile, "rank_neighbors", "adjacent_readers"), expected_rows == 3);
+    if (expected_rows == 4) {
+      EXPECT_TRUE(HasPhysicalChoice(profile, "rank_neighbors", "rank_or_partition_keys"));
+    } else if (expected_rows == 5) {
+      // Both readers ask for the same neighbor, so the three ranks are not adjacent.
+      EXPECT_TRUE(HasPhysicalChoice(profile, "rank_neighbors", "not_adjacent"));
+    } else if (expected_rows == 2) {
+      EXPECT_TRUE(HasPhysicalChoice(profile, "rank_neighbors", "rank_shift"));
+    }
     std::atomic<bool> used = false;
     const auto actual = Drain(**active, ExecContext{.batch_size = 1, .shared_window_used = &used});
     ASSERT_TRUE(actual.ok()) << actual.status();
@@ -992,6 +1106,46 @@ TEST_F(SharedBuildsTest, RankedNeighborsRequireUniqueRanksAndOrdinaryPartitionEq
     ASSERT_TRUE(named.ok()) << named.status();
     EXPECT_TRUE((*named)->Equals(**expected));
   }
+}
+
+TEST_F(SharedBuildsTest, SharedRankRejectsUnrelatedReadersAndOuterJoins) {
+  const auto table = KeyedTable();
+  table->set_claimed_rows(20'000'000);
+  constexpr std::string_view kSql =
+      "WITH g AS (SELECT k, COUNT(*) AS n FROM t GROUP BY k), "
+      "w AS (SELECT k, RANK() OVER (ORDER BY n,k) AS r FROM g), "
+      "h AS (SELECT v FROM t GROUP BY v) "
+      "SELECT COUNT(*) FROM w a JOIN w b ON a.r=b.r {}";
+  for (const auto& [extra, reason] :
+       {std::pair{"LEFT JOIN t x ON a.r=x.k", "join_shape"},
+        std::pair{"JOIN t x ON a.r=x.k", "not_materialized"},
+        std::pair{"JOIN h x ON a.r=x.v JOIN h y ON y.v=x.v", "missing_rank_proof"}}) {
+    SCOPED_TRACE(reason);
+    const auto plan = PlanOf(std::format(kSql, extra), table);
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    ProfileNode profile(true);
+    const auto op = BuildPhysicalPlan(*plan, &profile);
+    ASSERT_TRUE(op.ok()) << op.status();
+    EXPECT_TRUE(HasPhysicalChoice(profile, "rank_neighbors", reason)) << plan::Explain(*plan);
+    EXPECT_FALSE(HasPhysicalChoice(profile, "rank_neighbors", "adjacent_readers"));
+  }
+}
+
+TEST_F(SharedBuildsTest, SharedRankNeedsThePartitionKeyInItsProjection) {
+  const auto table = KeyedTable();
+  table->set_claimed_rows(20'000'000);
+  const auto plan = PlanOf(
+      "WITH g AS (SELECT k,v,COUNT(*) AS n FROM t GROUP BY k,v), "
+      "w AS (SELECT RANK() OVER (PARTITION BY k ORDER BY v) AS r FROM g) "
+      "SELECT COUNT(*) FROM w a JOIN w b ON a.r=b.r",
+      table);
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  ProfileNode profile(true);
+  const auto op = BuildPhysicalPlan(*plan, &profile);
+  ASSERT_TRUE(op.ok()) << op.status();
+  EXPECT_TRUE(HasPhysicalChoice(profile, "rank_neighbors", "partition_fields"))
+      << plan::Explain(*plan);
+  EXPECT_FALSE(HasPhysicalChoice(profile, "rank_neighbors", "covers_group_keys"));
 }
 
 TEST_F(SharedBuildsTest, ProfilesTheProducerAndPointsEveryReaderAtIt) {
@@ -1496,21 +1650,25 @@ TEST_F(SharedBuildsTest, EncodesLookupTuplesOnEitherBuildSide) {
   };
   for (const std::string_view from : {"events f JOIN labels d", "labels d JOIN events f"}) {
     SCOPED_TRACE(from);
-    ProfileNode encoded_profile;
+    ProfileNode encoded_profile(true);
     const auto encoded = run(from, "f.v", 24'000, encoded_profile);
     ASSERT_TRUE(encoded.ok()) << encoded.status();
     EXPECT_EQ(MetricSum(encoded_profile, "tuple_group_key_columns"), 2);
+    EXPECT_TRUE(HasPhysicalChoice(encoded_profile, "dictionary_key", "tuple"));
+    EXPECT_TRUE(HasPhysicalChoice(encoded_profile, "dictionary_group", "tuples"));
     EXPECT_EQ(MetricSum(encoded_profile, "group_key_dictionary_values"), 3);
-    ProfileNode plain_profile;
+    ProfileNode plain_profile(true);
     const auto plain = run(from, "f.v", 8'000, plain_profile);
     ASSERT_TRUE(plain.ok()) << plain.status();
     EXPECT_TRUE((*encoded)->Equals(**plain));
     EXPECT_EQ(MetricSum(plain_profile, "tuple_group_key_columns"), 0);
+    EXPECT_TRUE(HasPhysicalChoice(plain_profile, "dictionary_key", "fact_share"));
     EXPECT_EQ((*encoded)->num_rows(), 4);
-    ProfileNode read_profile;
+    ProfileNode read_profile(true);
     const auto reads_label = run(from, "f.v+strlen(d.topic)", 24'000, read_profile);
     ASSERT_TRUE(reads_label.ok()) << reads_label.status();
     EXPECT_EQ(MetricSum(read_profile, "tuple_group_key_columns"), 0);
+    EXPECT_TRUE(HasPhysicalChoice(read_profile, "dictionary_key", "other_reader"));
   }
 }
 
@@ -1551,10 +1709,13 @@ TEST_F(SharedBuildsTest, CountOverExceptSharesEncodedLookupTuples) {
   ASSERT_TRUE(parsed.has_value());
   const auto bound = plan::Bind(*parsed, catalog, plan::BindOptions{});
   ASSERT_TRUE(bound.ok()) << bound.status();
-  ProfileNode profile;
+  ProfileNode profile(true);
   const auto op = BuildPhysicalPlan(*bound, &profile);
   ASSERT_TRUE(op.ok()) << op.status();
   EXPECT_EQ(MetricSum(profile, "shared_lookup_tuple_columns"), 2);
+  EXPECT_TRUE(HasPhysicalChoice(profile, "set_dictionary", "compatible_input"));
+  EXPECT_TRUE(HasPhysicalChoice(profile, "set_layout", "tuple"));
+  EXPECT_TRUE(HasPhysicalChoice(profile, "aggregate_path", "encoded_difference"));
   for (int scans = 1; scans <= 2; ++scans) {
     const auto result = Drain(**op, ExecContext{});
     ASSERT_TRUE(result.ok()) << result.status();
@@ -3590,7 +3751,7 @@ TEST_F(SharedBuildsTest, PreaggregatesExactConditionalSumsBeforeTheLookup) {
       EXPECT_EQ(fact->scanned_parts().size(), large && !duplicate ? 2U : 4U);
       return rows;
     };
-    ProfileNode shared;
+    ProfileNode shared(true);
     ProfileNode ordinary;
     const auto actual = run(true, shared);
     const auto control = run(false, ordinary);
@@ -3600,6 +3761,8 @@ TEST_F(SharedBuildsTest, PreaggregatesExactConditionalSumsBeforeTheLookup) {
     EXPECT_EQ(MetricSum(shared, "shared_fallbacks"), duplicate ? 1 : 0);
     const auto* producer = FindSharedProducer(shared);
     ASSERT_NE(producer, nullptr);
+    EXPECT_EQ(HasPhysicalChoice(shared, "conditional_sums", "factor_subtotals"), !doubles);
+    EXPECT_EQ(HasPhysicalChoice(shared, "subtotal_domains", "within_limit"), !doubles);
     if (duplicate || doubles) {
       EXPECT_EQ(PreaggregatedLookupRows(*producer), 0);
     } else {

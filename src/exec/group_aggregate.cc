@@ -55,9 +55,10 @@ arrow::Status GroupAggregateOperator::Open(ExecContext& ctx) {
   }
   tables_.clear();
   tables_.resize(partition_ != nullptr ? partition_->count : 1);
-  ARROW_ASSIGN_OR_RAISE(tables_.front(),
-                        GroupTable::Make(keys_, aggregates_, input_->output_schema()->num_fields(),
-                                         pool_, ctx.budget));
+  ARROW_ASSIGN_OR_RAISE(
+      tables_.front(),
+      GroupTable::Make(keys_, aggregates_, input_->output_schema()->num_fields(), pool_, ctx.budget,
+                       true, GroupTable::kPartitions, {}, GroupTableMode::kSeparate, profile()));
   opened_ = true;
   return input_->Open(ctx);
 }
@@ -85,7 +86,8 @@ arrow::Result<Batch> GroupAggregateOperator::Next() {
         if (table == nullptr) {
           ARROW_ASSIGN_OR_RAISE(
               table, GroupTable::Make(keys_, aggregates_, input_->output_schema()->num_fields(),
-                                      pool_, budget_));
+                                      pool_, budget_, true, GroupTable::kPartitions, {},
+                                      GroupTableMode::kSeparate, profile()));
         }
         ARROW_RETURN_NOT_OK(table->Consume(*rows));
       }

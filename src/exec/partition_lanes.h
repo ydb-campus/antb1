@@ -17,6 +17,8 @@
 
 namespace antb1::exec {
 
+class ProfileNode;
+
 // Runs fn(0) .. fn(n - 1) on the executor (here, one after another, without one) and waits for all
 // of them: the first failure in index order decides the status (without an executor, the tasks
 // after it do not run). std::bad_alloc in a task becomes OutOfMemory. A task that cannot be
@@ -62,6 +64,7 @@ class PartitionLanes {
   PartitionLanes(PartitionLanes&&) = delete;
   PartitionLanes& operator=(PartitionLanes&&) = delete;
   ~PartitionLanes();
+  void set_profile(ProfileNode* profile) { profile_ = profile; }
 
   // Queues part `part` (parts come in increasing order) on every lane.
   arrow::Status Add(int64_t part, Merge merge);
@@ -104,6 +107,7 @@ class PartitionLanes {
   static arrow::Status Run(const Merge& merge, std::size_t lane);
 
   arrow::internal::Executor* executor_;
+  ProfileNode* profile_ = nullptr;
   int64_t max_pending_;
   const MemoryBudget* budget_;
   mutable std::mutex mu_;

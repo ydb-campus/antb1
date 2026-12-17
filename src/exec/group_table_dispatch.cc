@@ -9,6 +9,7 @@
 #include <numeric>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -18,6 +19,7 @@
 #include "antb1/common/check.h"
 #include "antb1/common/narrow.h"
 #include "antb1/exec/memory_budget.h"
+#include "antb1/exec/profile.h"
 
 #include "double_key.h"
 #include "group_table.h"
@@ -432,7 +434,8 @@ arrow::Status CardinalityLocalGroups::Promote() {
 arrow::Status CardinalityLocalGroups::Consume(const arrow::RecordBatch& rows,
                                               const arrow::BooleanArray* selection,
                                               std::chrono::nanoseconds* dispatch_elapsed,
-                                              std::chrono::nanoseconds* promotion_elapsed) {
+                                              std::chrono::nanoseconds* promotion_elapsed,
+                                              ProfileNode* profile) {
   ARROW_RETURN_NOT_OK(error_);
   if (!single_ && !partitioned_) {
     return arrow::Status::Invalid("update of a finished cardinality-based grouping");
@@ -456,7 +459,14 @@ arrow::Status CardinalityLocalGroups::Consume(const arrow::RecordBatch& rows,
             }
             using Clock = std::chrono::steady_clock;
             const auto start = promotion_elapsed != nullptr ? Clock::now() : Clock::time_point{};
-            ARROW_RETURN_NOT_OK(Promote());
+            const auto prior = single_->num_groups();
+            const auto status = Promote();
+            TraceChoice(
+                profile, "runtime", "group_promotion",
+                status.ok() ? plan::TraceOutcome::kApplied : plan::TraceOutcome::kFailed,
+                status.ok() ? "above_threshold" : "transfer_failed",
+                {{"groups", prior}, {"threshold", threshold_}, {"incoming", batch.num_rows()}});
+            ARROW_RETURN_NOT_OK(status);
             if (promotion_elapsed != nullptr) {
               *promotion_elapsed += Clock::now() - start;
             }
@@ -476,7 +486,8 @@ std::uint64_t CardinalityLocalGroups::num_groups() const {
 }
 
 arrow::Status CardinalityLocalGroups::Finish(std::unique_ptr<GroupTable>& single,
-                                             std::unique_ptr<PartitionedGroupTables>& partitioned) {
+                                             std::unique_ptr<PartitionedGroupTables>& partitioned,
+                                             ProfileNode* profile) {
   ARROW_RETURN_NOT_OK(error_);
   if (!single_ && !partitioned_) {
     return arrow::Status::Invalid("cardinality-based grouping already finished");
@@ -484,6 +495,13 @@ arrow::Status CardinalityLocalGroups::Finish(std::unique_ptr<GroupTable>& single
   error_ = partitioned_ ? partitioned_->Finish() : single_->Partition();
   ARROW_RETURN_NOT_OK(error_);
   finished_groups_ = num_groups();
+  if (single_ && profile != nullptr) {
+    const std::string_view reason =
+        finished_groups_ > threshold_ ? "no_later_rows" : "within_threshold";
+    TraceChoice(profile, "runtime", "group_promotion", plan::TraceOutcome::kRejected,
+                can_promote_ ? reason : "floating_sum",
+                {{"groups", finished_groups_}, {"threshold", threshold_}});
+  }
   single = std::move(single_);
   partitioned = std::move(partitioned_);
   return arrow::Status::OK();

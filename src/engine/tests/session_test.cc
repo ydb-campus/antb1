@@ -271,6 +271,10 @@ TEST_F(SessionTest, TraceObservesOnlyRequestedPhasesAndNeverChangesThePlan) {
   EXPECT_TRUE(actual->table->Equals(*control->table));
   EXPECT_TRUE(sink.Has("execution", "run", "completed"));
   EXPECT_TRUE(sink.Has("runtime", "cardinality", "no_estimate"));
+  EXPECT_TRUE(std::ranges::any_of(sink.events, [](const auto& event) {
+    return event.rule == "cardinality" && TraceValue(event, "complete") == 1 &&
+           TraceValue(event, "instances") == TraceValue(event, "exhausted");
+  }));
   sink.events.clear();
   const auto invalid = session->Explain("SELECT )", &trace);
   EXPECT_EQ(invalid.status().ToString(), session->Explain("SELECT )").status().ToString());
@@ -306,6 +310,119 @@ TEST(OperatorTraceTest, TransientJoinKeepsItsIdAndBuildChoiceAfterPlanning) {
   EXPECT_NE(trace.NodeId(std::make_shared<const plan::LogicalNode>(plan::JoinNode{})), id);
 }
 
+TEST(OperatorTraceTest, CoalescesEqualDecisionsAndDeliversOnlyAfterWorkersFinish) {
+  SessionTrace sink;
+  plan::PlannerTrace trace(sink);
+  trace.Start();
+  trace.BeginRun();
+  exec::ProfileNode profile(true);
+  profile.set_name("Scan");
+  OperatorTrace operators(trace);
+  exec::TraceChoice(&profile, "physical", "part_predicate", plan::TraceOutcome::kSkipped,
+                    "may_match", {{"part", 3}});
+  operators.Planned(profile);
+  EXPECT_TRUE(sink.Has("physical", "part_predicate", "may_match"));
+  exec::TraceChoice(&profile, "physical", "part_predicate", plan::TraceOutcome::kSkipped,
+                    "may_match", {{"part", 3}});
+  for (const int before : {4, 4, 2}) {
+    exec::TraceChoice(&profile, "runtime", "task_window", plan::TraceOutcome::kApplied, "pressure",
+                      {{"before", before}, {"window", before / 2}});
+  }
+  EXPECT_FALSE(sink.Has("runtime", "task_window", "pressure"));
+  profile.AddInstance();
+  profile.AddRows(2);
+  operators.Executed(profile);
+  trace.EndRun();
+  trace.Finish(true);
+  EXPECT_EQ(std::ranges::count(sink.events, "part_predicate", &plan::TraceEvent::rule), 2);
+  for (const auto& event : sink.events) {
+    if (event.rule == "part_predicate") {
+      EXPECT_EQ(TraceValue(event, "occurrences"), 1);
+    }
+  }
+  EXPECT_EQ(std::ranges::count(sink.events, "task_window", &plan::TraceEvent::rule), 2);
+  const auto item = std::ranges::find(sink.events, "task_window", &plan::TraceEvent::rule);
+  ASSERT_NE(item, sink.events.end());
+  EXPECT_EQ(TraceValue(*item, "operator_id"), 1);
+  EXPECT_EQ(TraceValue(*item, "before"), 4);
+  EXPECT_EQ(TraceValue(*item, "window"), 2);
+  EXPECT_EQ(TraceValue(*item, "occurrences"), 2);
+  EXPECT_EQ(item->run_id, 1U);
+  const auto prefix = std::ranges::find(sink.events, "cardinality", &plan::TraceEvent::rule);
+  ASSERT_NE(prefix, sink.events.end());
+  EXPECT_EQ(TraceValue(*prefix, "complete"), 0);
+}
+
+TEST(OperatorTraceTest, BoundedOperatorEvidenceSignalsDropsAndHonorsSelection) {
+  SessionTrace sink;
+  plan::PlannerTrace trace(sink, {.rule = "part_predicate"});
+  trace.Start();
+  exec::ProfileNode root(true, trace.selected_rule());
+  auto& profile = *root.Child(0);
+  profile.set_name("Scan");
+  // A rejected rule must neither consume a slot nor cause a truncated trace.
+  for (int i = 0; i < 150; ++i) {
+    exec::TraceChoice(&profile, "runtime", "scan_sample", plan::TraceOutcome::kSkipped, "empty",
+                      {{"part", i}});
+  }
+  ASSERT_TRUE(profile.choices()->decisions.empty());
+  EXPECT_EQ(profile.choices()->dropped.load(), 0U);
+  for (int i = 0; i < 150; ++i) {
+    exec::TraceChoice(&profile, "physical", "part_predicate", plan::TraceOutcome::kSkipped,
+                      "may_match", {{"part", i}});
+  }
+  OperatorTrace operators(trace);
+  operators.Planned(profile);
+  operators.Executed(profile);
+  trace.Finish(true);
+  EXPECT_FALSE(sink.Has("physical", "operator", "Scan"));
+  EXPECT_EQ(std::ranges::count(sink.events, "part_predicate", &plan::TraceEvent::rule), 128);
+  ASSERT_FALSE(sink.events.empty());
+  EXPECT_EQ(sink.events.back().reason, "truncated");
+  EXPECT_EQ(TraceValue(sink.events.back(), "dropped"), 22);
+}
+
+TEST(OperatorTraceTest, SuccessfulIndependentReplayLinksTheReplacementAndMarksTheGuardIncomplete) {
+  SessionTrace sink;
+  plan::PlannerTrace trace(sink);
+  trace.Start();
+  trace.BeginRun();
+  exec::ProfileNode profile(true);
+  profile.set_name("DeferredDimensionJoin");
+  auto* candidate = profile.Child(0);
+  candidate->set_name("SharedBuilds");
+  OperatorTrace operators(trace);
+  operators.Planned(profile);
+  auto* retry = candidate->Child(0);
+  retry->set_name("PartGroupAggregate");
+  profile.choices()->retry_plan = retry;
+  profile.choices()->retry_reason = "independent_groups";
+  for (auto* node : {&profile, retry}) {
+    node->AddInstance();
+    node->AddRows(1);
+    node->choices()->exhausted.store(1);
+  }
+  operators.Executed(profile);
+  trace.EndRun();
+  trace.Finish(true);
+  const auto link = std::ranges::find(sink.events, "local_retry", &plan::TraceEvent::rule);
+  ASSERT_NE(link, sink.events.end());
+  EXPECT_EQ(link->reason, "independent_groups");
+  const auto guard_id = TraceValue(*link, "operator_id");
+  const auto retry_id = TraceValue(*link, "replacement_id");
+  ASSERT_NE(guard_id, retry_id);
+  const auto complete = [&](int64_t id) {
+    for (const auto& event : sink.events) {
+      if (event.rule == "cardinality" && TraceValue(event, "operator_id") == id) {
+        return TraceValue(event, "complete");
+      }
+    }
+    return int64_t{-1};
+  };
+  EXPECT_EQ(complete(guard_id), 0);
+  EXPECT_EQ(complete(retry_id), 1);
+}
+
 TEST(OperatorTraceTest, SharedReadersKeepOneProducerAndLinkTheRuntimeReplacement) {
   SessionTrace sink;
   plan::PlannerTrace trace(sink);
@@ -330,7 +447,7 @@ TEST(OperatorTraceTest, SharedReadersKeepOneProducerAndLinkTheRuntimeReplacement
   retry->set_name("ScalarAggregate");
   retry->AddInstance();
   retry->AddRows(1);
-  profile.set_fallback_plan(retry);
+  profile.set_fallback_plan(retry, "drop_sharing");
   operators.Executed(profile);
   int64_t producer_id = 0;
   int64_t replacement_id = 0;
@@ -370,6 +487,7 @@ TEST(OperatorTraceTest, SharedReadersKeepOneProducerAndLinkTheRuntimeReplacement
   ASSERT_NE(replaced, sink.events.end());
   EXPECT_EQ(TraceValue(*replaced, "operator_id"), original_id);
   EXPECT_EQ(TraceValue(*replaced, "replacement_id"), replacement_id);
+  EXPECT_EQ(replaced->reason, "drop_sharing");
   EXPECT_EQ(replaced->run_id, 1U);
 }
 
@@ -2492,6 +2610,13 @@ void CheckConditionalPreaggregationRetry(const fs::path& directory, const std::s
   EXPECT_EQ(profile->rows, control->table->num_rows());
   EXPECT_TRUE(sink.Has("execution", "run", "out_of_memory"));
   EXPECT_TRUE(sink.Has("execution", "retry", tied_order ? "dpccp_replan" : "saved_plan"));
+  EXPECT_TRUE(sink.Has("execution", "speculation", "out_of_memory"));
+  EXPECT_TRUE(
+      sink.Has("execution", "replan_policy", tied_order ? "deferred_order" : "no_deferred_order"));
+  if (tied_order) {
+    EXPECT_TRUE(sink.Has("execution", "replan_tree", "original") ||
+                sink.Has("execution", "replan_tree", "rewritten"));
+  }
   EXPECT_TRUE(sink.Has("execution", "run", "completed"));
 }
 

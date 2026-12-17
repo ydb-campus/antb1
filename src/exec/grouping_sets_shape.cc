@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <format>
+#include <limits>
 #include <map>
 #include <memory>
 #include <numeric>
@@ -18,6 +19,7 @@
 #include "antb1/common/check.h"
 #include "antb1/common/int128.h"
 #include "antb1/common/narrow.h"
+#include "antb1/exec/profile.h"
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/types.h"
 
@@ -91,10 +93,11 @@ bool DecimalProofs::Trace(const plan::LogicalNode& node, plan::ColumnId id) {
   return false;
 }
 
-bool MergesExactly(const plan::AggregateCall& call, std::optional<int64_t> max_rows) {
+bool MergesExactly(const plan::AggregateCall& call, std::optional<int64_t> max_rows,
+                   ProfileNode* slot) {
   const std::optional<plan::LogicalType> input =
       call.arg.has_value() ? std::optional(call.arg->type) : std::nullopt;
-  const auto exact_sum = [max_rows](plan::LogicalType type) {
+  const auto exact_sum = [max_rows, slot](plan::LogicalType type) {
     if (type != plan::LogicalType::kDecimal) {
       return plan::IsInteger(type) && type != plan::LogicalType::kHugeInt;
     }
@@ -103,9 +106,25 @@ bool MergesExactly(const plan::AggregateCall& call, std::optional<int64_t> max_r
     }
     // The absolute sum bounds every intermediate in any merge order, including cancellation.
     // Divide first: multiplying a wide unscaled value by the row count can itself overflow.
-    return max_rows.has_value() && *max_rows >= 0 &&
-           *max_rows <= (PowerOfTen(plan::LogicalType::kMaxDecimalWidth) - 1) /
-                            (PowerOfTen(type.width()) - 1);
+    if (!max_rows || *max_rows < 0) {
+      TraceChoice(slot, "physical", "merge_exact", plan::TraceOutcome::kRejected,
+                  "missing_row_bound", {{"width", type.width()}});
+      return false;
+    }
+    const auto limit =
+        (PowerOfTen(plan::LogicalType::kMaxDecimalWidth) - 1) / (PowerOfTen(type.width()) - 1);
+    const bool fits = *max_rows <= limit;
+    if (slot != nullptr && slot->choices() != nullptr) {
+      constexpr auto kLargest = std::numeric_limits<int64_t>::max();
+      TraceChoice(slot, "physical", "merge_exact",
+                  fits ? plan::TraceOutcome::kApplied : plan::TraceOutcome::kRejected,
+                  "decimal_row_bound",
+                  {{"width", type.width()},
+                   {"rows", *max_rows},
+                   {"limit", static_cast<int64_t>(std::min<Int128>(limit, kLargest))},
+                   {"saturated", limit > kLargest}});
+    }
+    return fits;
   };
   switch (call.kind) {
     case plan::AggKind::kCountStar:
@@ -170,7 +189,7 @@ std::vector<GroupingSetsShape::RollupLevel> NestedRollup(
 
 }  // namespace
 
-bool WideDecimalInputsChecked(const plan::GroupingSetsNode& node) {
+bool WideDecimalInputsChecked(const plan::GroupingSetsNode& node, ProfileNode* slot) {
   DecimalProofs proofs;
   return std::ranges::all_of(node.aggregates, [&](const plan::AggregateCall& call) {
     if ((call.kind != plan::AggKind::kSum && call.kind != plan::AggKind::kAvg) ||
@@ -178,21 +197,39 @@ bool WideDecimalInputsChecked(const plan::GroupingSetsNode& node) {
         call.arg->type.width() <= plan::LogicalType::kMaxNarrowDecimalWidth) {
       return true;
     }
-    return proofs.Column(*node.input, call.arg->id);
+    const bool checked = proofs.Column(*node.input, call.arg->id);
+    TraceChoice(slot, "physical", "decimal_input",
+                checked ? plan::TraceOutcome::kApplied : plan::TraceOutcome::kRejected,
+                checked ? "checked_precision" : "unproved_precision",
+                {{"column", std::to_underlying(call.arg->id)}, {"width", call.arg->type.width()}});
+    return checked;
   });
 }
 
 bool MergesExactly(const std::vector<plan::BoundColumn>& keys,
-                   const std::vector<plan::AggregateCall>& calls, std::optional<int64_t> max_rows) {
-  return std::ranges::none_of(
-             keys,
-             [](const plan::BoundColumn& key) { return key.type == plan::LogicalType::kDouble; }) &&
-         std::ranges::all_of(calls, [max_rows](const plan::AggregateCall& call) {
-           return MergesExactly(call, max_rows);
-         });
+                   const std::vector<plan::AggregateCall>& calls, std::optional<int64_t> max_rows,
+                   ProfileNode* slot) {
+  for (std::size_t k = 0; k < keys.size(); ++k) {
+    if (keys[k].type == plan::LogicalType::kDouble) {
+      TraceChoice(slot, "physical", "merge_exact", plan::TraceOutcome::kRejected, "double_key",
+                  {{"key", k}});
+      return false;
+    }
+  }
+  for (std::size_t i = 0; i < calls.size(); ++i) {
+    if (!MergesExactly(calls[i], max_rows, slot)) {
+      TraceChoice(slot, "physical", "merge_exact", plan::TraceOutcome::kRejected, "inexact_call",
+                  {{"call", i}, {"kind", std::to_underlying(calls[i].kind)}});
+      return false;
+    }
+  }
+  TraceChoice(slot, "physical", "merge_exact", plan::TraceOutcome::kApplied, "order_independent",
+              {{"keys", keys.size()}, {"calls", calls.size()}});
+  return true;
 }
 
-GroupingSetsShape PlanGroupingSets(const std::vector<std::vector<std::size_t>>& sets, bool exact) {
+GroupingSetsShape PlanGroupingSets(const std::vector<std::vector<std::size_t>>& sets, bool exact,
+                                   ProfileNode* slot) {
   GroupingSetsShape shape;
   shape.entries.reserve(sets.size());
   for (const std::vector<std::size_t>& set : sets) {
@@ -235,6 +272,22 @@ GroupingSetsShape PlanGroupingSets(const std::vector<std::vector<std::size_t>>& 
   }
   if (exact) {
     shape.rollup = NestedRollup(shape.sets);
+  }
+  if (slot != nullptr && slot->choices() != nullptr) {
+    const std::string_view skipped = n < 3 ? "too_few_sets" : "not_nested";
+    const std::string_view reason = exact ? skipped : "separate_sets";
+    TraceChoice(slot, "physical", "grouping_rollup",
+                shape.rollup.empty() ? plan::TraceOutcome::kRejected : plan::TraceOutcome::kApplied,
+                shape.rollup.empty() ? reason : "nested",
+                {{"entries", sets.size()},
+                 {"distinct", n},
+                 {"levels", shape.rollup.size()},
+                 {"exact", exact}});
+    for (std::size_t i = 0; i < n; ++i) {
+      TraceChoice(slot, "physical", "grouping_source", plan::TraceOutcome::kApplied,
+                  shape.root(i) ? "from_input" : "from_root",
+                  {{"set", i}, {"source", shape.sources[i]}, {"keys", shape.sets[i].size()}});
+    }
   }
   shape.last_entries.assign(n, 0);
   for (std::size_t e = 0; e < shape.entries.size(); ++e) {

@@ -79,6 +79,13 @@ def test_added_or_moved_emission_and_pass_removal():
             inventory.audit(DOCUMENT, {**SOURCES, "plan/optimizer.cc": starts})
 
 
+def test_operator_decisions_are_registered_at_the_call_site():
+    source = 'TraceChoice(profile(), "runtime", "retry", outcome, reason);'
+    assert inventory.source_labels("exec/task.cc", source) == {"runtime.retry"}
+    with pytest.raises(ValueError, match="unrecognized operator trace dispatch"):
+        inventory.source_labels("exec/task.cc", source.replace('"retry"', "rule"))
+
+
 def test_wrapper_rules_require_the_forwarding_edge():
     record = 'correlation.Record("rollback", false, reason);'
     assert not inventory.source_labels("plan/unnesting.cc", record)
