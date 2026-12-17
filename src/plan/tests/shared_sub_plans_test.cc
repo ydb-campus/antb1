@@ -338,15 +338,30 @@ TEST(SharedEquivalenceTraceTest, WindowProofsBelongToTheWindowBeingCompared) {
     TraceOutcome outcome;
   };
   for (const auto& test :
-       {Case{"RANK() OVER (PARTITION BY i32 ORDER BY i64)", "rank", TraceOutcome::kApplied},
-        Case{"COUNT(*) OVER ()", "count", TraceOutcome::kApplied},
-        Case{"SUM(i32) OVER ()", "narrow_summand", TraceOutcome::kApplied},
-        Case{"AVG(d) OVER ()", "unsafe_accumulation", TraceOutcome::kRejected},
-        Case{"MIN(d) OVER ()", "floating_extremum", TraceOutcome::kRejected},
-        Case{"MAX(s) OVER ()", "string_extremum", TraceOutcome::kRejected},
-        Case{"SUM(i32) OVER (ORDER BY i64 ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)",
-             "requires_implicit_partition", TraceOutcome::kRejected},
-        Case{"COUNT(*) OVER ()", "windows_disabled", TraceOutcome::kSkipped}}) {
+       {Case{.expression = "RANK() OVER (PARTITION BY i32 ORDER BY i64)",
+             .reason = "rank",
+             .outcome = TraceOutcome::kApplied},
+        Case{
+            .expression = "COUNT(*) OVER ()", .reason = "count", .outcome = TraceOutcome::kApplied},
+        Case{.expression = "SUM(i32) OVER ()",
+             .reason = "narrow_summand",
+             .outcome = TraceOutcome::kApplied},
+        Case{.expression = "AVG(d) OVER ()",
+             .reason = "unsafe_accumulation",
+             .outcome = TraceOutcome::kRejected},
+        Case{.expression = "MIN(d) OVER ()",
+             .reason = "floating_extremum",
+             .outcome = TraceOutcome::kRejected},
+        Case{.expression = "MAX(s) OVER ()",
+             .reason = "string_extremum",
+             .outcome = TraceOutcome::kRejected},
+        Case{.expression =
+                 "SUM(i32) OVER (ORDER BY i64 ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)",
+             .reason = "requires_implicit_partition",
+             .outcome = TraceOutcome::kRejected},
+        Case{.expression = "COUNT(*) OVER ()",
+             .reason = "windows_disabled",
+             .outcome = TraceOutcome::kSkipped}}) {
     SCOPED_TRACE(test.expression);
     const auto plan = BindSql(std::format("SELECT {} AS w FROM t", test.expression), catalog);
     ASSERT_TRUE(plan.ok()) << plan.status();
