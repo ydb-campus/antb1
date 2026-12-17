@@ -43,6 +43,7 @@
 #include "antb1/plan/explain.h"
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/optimizer.h"
+#include "antb1/plan/planner_trace.h"
 #include "antb1/plan/shared_sub_plans.h"
 #include "antb1/plan/sql_status.h"
 #include "antb1/plan/types.h"
@@ -209,7 +210,8 @@ bool InputMayStopEarly(const plan::LogicalNode& node, bool may_stop_early) {
 // normalized separately from the substituted consumer tree, after sharing has chosen its scans.
 plan::LogicalNodePtr PreparePhysicalJoins(const plan::LogicalNodePtr& node,
                                           plan::GroupFilterContext context = {},
-                                          bool may_stop_early = false) {
+                                          bool may_stop_early = false,
+                                          plan::PlannerTrace* trace = nullptr) {
   if (node == nullptr) {
     return node;
   }
@@ -217,7 +219,8 @@ plan::LogicalNodePtr PreparePhysicalJoins(const plan::LogicalNodePtr& node,
   bool changed = false;
   const bool input_may_stop_early = InputMayStopEarly(*node, may_stop_early);
   for (auto& input : inputs) {
-    auto normalized = PreparePhysicalJoins(input, context.ForInput(*node), input_may_stop_early);
+    auto normalized =
+        PreparePhysicalJoins(input, context.ForInput(*node), input_may_stop_early, trace);
     changed = changed || normalized != input;
     input = std::move(normalized);
   }
@@ -230,12 +233,31 @@ plan::LogicalNodePtr PreparePhysicalJoins(const plan::LogicalNodePtr& node,
        PipelineScan(current, /*through_right_join=*/true) == nullptr)) {
     plan::JoinNode right = *join;
     right.build = plan::BuildSide::kRight;
-    return std::make_shared<const plan::LogicalNode>(std::move(right));
+    auto rebuilt = std::make_shared<const plan::LogicalNode>(std::move(right));
+    if (trace != nullptr && trace->WantsDecisions()) {
+      std::string_view reason = "no_probe_pipeline";
+      if (join->kind == plan::JoinKind::kLeft) {
+        if (join->keys.empty()) {
+          reason = "keyless_left";
+        } else if (may_stop_early) {
+          reason = "early_stop";
+        }
+      }
+      trace->Decision(
+          "physical", "build_right", plan::TraceOutcome::kApplied, reason,
+          {{"node_id", trace->NodeId(node)}, {"replacement_id", trace->NodeId(rebuilt)}});
+    }
+    return rebuilt;
   }
   // Downstream filters can inspect masked rows, and a LIMIT can expose batch boundaries.
   if (const auto* filter = std::get_if<plan::FilterNode>(current.get());
       filter != nullptr && context.CanMove()) {
     if (auto pushed = plan::FilterGroupedProbe(*filter, plan::GroupedProbeFilterMode::kPhysical)) {
+      if (trace != nullptr && trace->WantsDecisions()) {
+        trace->Decision(
+            "physical", "filter_grouped_probe", plan::TraceOutcome::kApplied, "movable",
+            {{"node_id", trace->NodeId(node)}, {"replacement_id", trace->NodeId(pushed)}});
+      }
       return pushed;
     }
   }
@@ -2653,6 +2675,9 @@ struct Builder {
         // whether a key reaches it: the per-row filter needs a filtered decoder over the fields
         // this scan reads, and a part the published keys are not in is skipped whole and needs
         // none (ADR 0029's D2). Without that decoder the honest claim is the narrower one.
+        if (auto* choices = slot->choices(); choices != nullptr) {
+          choices->key_candidates = columns.size();
+        }
         const bool rows = node.table->supports_scan_filter(ReadFields(node, nullptr));
         std::string on;
         for (const int column : columns) {
@@ -2715,7 +2740,12 @@ struct Builder {
         // scan with no predicates of its own now that the two can be applied together.
         if (names_it) {
           std::string on;
-          for (const int column : KeyFilterCandidates(*scan, builds, late_scan)) {
+          const auto candidates = KeyFilterCandidates(*scan, builds, late_scan);
+          if (auto* choices = input_slot->choices(); choices != nullptr) {
+            choices->pushed_predicates = pushed.size();
+            choices->key_candidates = candidates.size();
+          }
+          for (const int column : candidates) {
             on += (on.empty() ? "" : " or ") + ScanFieldName(*scan, column);
           }
           if (!on.empty()) {
@@ -2899,14 +2929,15 @@ struct Builder {
           ARROW_ASSIGN_OR_RAISE(encoded, Profiled(std::move(encoded), node.input, set_profile));
           auto count =
               std::make_unique<ScalarAggregateOperator>(std::move(encoded), node.aggregates);
-          auto fallback = [node](ProfileNode* fallback_slot) -> OperatorResult {
+          auto fallback = [source = node.input,
+                           calls = node.aggregates](ProfileNode* fallback_slot) -> OperatorResult {
             ARROW_ASSIGN_OR_RAISE(
-                auto input, Build(node.input, std::nullopt,
+                auto input, Build(source, std::nullopt,
                                   fallback_slot == nullptr ? nullptr : fallback_slot->Child(0)));
             if (fallback_slot != nullptr) {
               fallback_slot->set_name("ScalarAggregate");
             }
-            return std::make_unique<ScalarAggregateOperator>(std::move(input), node.aggregates);
+            return std::make_unique<ScalarAggregateOperator>(std::move(input), calls);
           };
           return std::make_unique<WithEncodedLookup>(std::move(count), std::move(cache),
                                                      std::move(fallback));
@@ -3108,6 +3139,16 @@ struct Builder {
       } else if (grouped_lookup) {
         layout = LocalGroupLayout::kSingle;
       }
+      if (slot != nullptr && slot->choices() != nullptr) {
+        auto& choices = *slot->choices();
+        choices.group_layout = "adaptive";
+        if (layout == LocalGroupLayout::kPartitioned) {
+          choices.group_layout = "partitioned_handoff";
+        } else if (layout == LocalGroupLayout::kSingle) {
+          choices.group_layout = "single_lookup";
+        }
+        choices.partition_top_n = partition_top_n != nullptr;
+      }
       auto op = std::make_unique<PartGroupAggregateOperator>(
           std::move(parts.pipeline), parts.count, width, std::move(keys), node.aggregates,
           serial.output_schema(),
@@ -3227,8 +3268,18 @@ struct Builder {
         };
         // Late materialization (ADR 0016): the parts read only the columns the pipeline and the
         // keys use, when at most half of the parts can own a row of the result.
-        if (auto split = LateSplit(sort->input, *scan, sort->keys);
-            split.has_value() && keep <= kMaxLateRows && keep <= parts.count / 2) {
+        auto split = LateSplit(sort->input, *scan, sort->keys);
+        if (slot != nullptr && slot->choices() != nullptr) {
+          auto& decision = slot->choices()->late_materialization;
+          if (!split.has_value()) {
+            decision = "no_late_columns";
+          } else if (keep > kMaxLateRows) {
+            decision = "row_cap";
+          } else {
+            decision = keep > parts.count / 2 ? "part_share" : "narrow_scan";
+          }
+        }
+        if (split.has_value() && keep <= kMaxLateRows && keep <= parts.count / 2) {
           const auto spec = std::make_shared<const LateScan>(std::move(*split));
           ARROW_ASSIGN_OR_RAISE(Parts narrow, PartsOf(sort->input, *scan, slot, spec));
           ARROW_ASSIGN_OR_RAISE(auto narrow_sample, narrow.pipeline(0));
@@ -3803,6 +3854,17 @@ OperatorResult Profiled(OperatorResult op, const plan::LogicalNodePtr& node, Pro
   if (!op.ok() || slot == nullptr) {
     return op;
   }
+  // As with the name and detail, the schema sample binds a pipeline's slot before any
+  // worker builds a part. The per-part builds only read this flag.
+  if (auto* choices = slot->choices(); choices != nullptr && !choices->bound) {
+    choices->logical = node;
+    if (const auto* join = std::get_if<plan::JoinNode>(node.get()); join != nullptr) {
+      choices->build_side = plan::ToString(join->build);
+      choices->keys = join->keys.size();
+      choices->residuals = join->residual.size();
+    }
+    choices->bound = true;
+  }
   // Compare a logical estimate only with the operator emitting that join's
   // complete output. A PartUnion can wrap the same join, and the per-part
   // probe under a RightJoin can emit just matches or mark build rows.
@@ -4180,7 +4242,8 @@ enum class SharedPlanGuard { kNone, kGroupPartitions, kJoinedInput };
 OperatorResult BuildUnconditionalPlan(const plan::LogicalPlan& plan, ProfileNode* profile,
                                       const std::vector<plan::SharedSubPlan>& groups,
                                       SharedPlanGuard guard = SharedPlanGuard::kNone,
-                                      std::span<const plan::SharedSubPlan> deferred_windows = {}) {
+                                      std::span<const plan::SharedSubPlan> deferred_windows = {},
+                                      plan::PlannerTrace* trace = nullptr) {
   if (!plan.root || plan.output.empty()) {
     return arrow::Status::Invalid("empty logical plan");
   }
@@ -4212,7 +4275,7 @@ OperatorResult BuildUnconditionalPlan(const plan::LogicalPlan& plan, ProfileNode
       // materialized reader can ask for any of the producer's output slots.
       node = plan::PruneForMaterialization(Substituted(node, replacements));
     }
-    node = PreparePhysicalJoins(node);
+    node = PreparePhysicalJoins(node, {}, false, trace);
     if (!compact && group.require_unique_join_build && !group.widens_join_build &&
         !group.separate_partition_states) {
       node = PreaggregateConditionalSums(node);
@@ -4223,7 +4286,7 @@ OperatorResult BuildUnconditionalPlan(const plan::LogicalPlan& plan, ProfileNode
     // Held aside until the producer is accepted, so a declined group does not park a node on
     // the guard profile.
     std::unique_ptr<ProfileNode> held =
-        profile == nullptr ? nullptr : std::make_unique<ProfileNode>();
+        profile == nullptr ? nullptr : std::make_unique<ProfileNode>(profile->choices() != nullptr);
     ProfileNode* const producer_profile = held.get();
     auto make_producer = [node, widened, split, predicates = group.reader_predicates, profile,
                           producer_profile] -> OperatorResult {
@@ -4242,6 +4305,21 @@ OperatorResult BuildUnconditionalPlan(const plan::LogicalPlan& plan, ProfileNode
       return Profiled(std::move(accepted), node, producer_profile);
     };
     ARROW_ASSIGN_OR_RAISE(auto op, make_producer());
+    if (trace != nullptr && trace->WantsDecisions()) {
+      std::string_view reason = "shared_producer";
+      if (op == nullptr) {
+        reason = "producer_declined";
+      } else if (compact.has_value()) {
+        reason = "compact_periods";
+      } else if (group.window_result) {
+        reason = "shared_window";
+      }
+      trace->Decision("physical", "materialize",
+                      op != nullptr ? plan::TraceOutcome::kApplied : plan::TraceOutcome::kRejected,
+                      reason,
+                      {{"node_id", trace->NodeId(group.members[group.widest])},
+                       {"consumers", group.members.size()}});
+    }
     if (!op) {
       declined_partition |= group.combined_producer != nullptr;
       return arrow::Status::OK();
@@ -4353,8 +4431,8 @@ OperatorResult BuildUnconditionalPlan(const plan::LogicalPlan& plan, ProfileNode
   for (std::size_t i = 0; i < shared.size(); ++i) {
     shared[i].table->set_shared_id(i + 1);
   }
-  auto root_node =
-      PreparePhysicalJoins(replacements.empty() ? plan.root : Substituted(plan.root, replacements));
+  auto root_node = PreparePhysicalJoins(
+      replacements.empty() ? plan.root : Substituted(plan.root, replacements), {}, false, trace);
   if (std::ranges::any_of(shared,
                           [](const auto& build) { return build.table->rank_keys().has_value(); })) {
     root_node = RewriteRankNeighbors(root_node);
@@ -4398,14 +4476,29 @@ OperatorResult BuildIndependentGroups(const plan::LogicalPlan& plan, ProfileNode
 
 arrow::Result<std::unique_ptr<Operator>> BuildPhysicalPlan(const plan::LogicalPlan& plan,
                                                            ProfileNode* profile) {
-  if (auto candidate = plan::FindDeferredDimensionJoin(plan)) {
+  return BuildPhysicalPlan(plan, profile, nullptr);
+}
+
+arrow::Result<std::unique_ptr<Operator>> BuildPhysicalPlan(const plan::LogicalPlan& plan,
+                                                           ProfileNode* profile,
+                                                           plan::PlannerTrace* trace) {
+  const auto candidate = [&](std::string_view reason, std::size_t groups) {
+    if (trace != nullptr) {
+      trace->Decision(
+          "physical", "guard_candidate",
+          reason == "none" ? plan::TraceOutcome::kSkipped : plan::TraceOutcome::kApplied, reason,
+          {{"groups", groups}});
+    }
+  };
+  if (auto dimension = plan::FindDeferredDimensionJoin(plan)) {
+    candidate("deferred_dimension", 0);
     // Sharing differently filtered aggregates may change group emission order. Only the
     // dimension candidate has proved that its fully ordered output can be buffered and retried.
     const auto guarded = [](const plan::LogicalPlan& p, ProfileNode* slot) {
       return BuildUnconditionalPlan(
           p, slot, plan::MaterializableSubPlans(p, /*share_filtered_groups=*/true));
     };
-    return MakeDeferredDimensionJoin(std::move(*candidate), plan, profile, BuildIndependentGroups,
+    return MakeDeferredDimensionJoin(std::move(*dimension), plan, profile, BuildIndependentGroups,
                                      guarded);
   }
   std::vector<plan::SharedSubPlan> deferred_windows;
@@ -4420,6 +4513,7 @@ arrow::Result<std::unique_ptr<Operator>> BuildPhysicalPlan(const plan::LogicalPl
       return BuildUnconditionalPlan(p, slot, plan::MaterializableSubPlans(p),
                                     SharedPlanGuard::kGroupPartitions);
     };
+    candidate("group_partitions", groups.size());
     return MakeGuardedSharedGroups(plan, profile, BuildIndependentGroups, combined,
                                    /*joined_input=*/false, require_unique_order);
   }
@@ -4430,10 +4524,13 @@ arrow::Result<std::unique_ptr<Operator>> BuildPhysicalPlan(const plan::LogicalPl
     };
     // Retained join batches compete with consumer aggregates and top-N for the query budget.
     // Retry the original readers if the whole speculative plan cannot run to completion.
+    candidate("joined_input", groups.size());
     return MakeGuardedSharedGroups(plan, profile, BuildIndependentGroups, materialized,
                                    /*joined_input=*/true);
   }
-  return BuildUnconditionalPlan(plan, profile, groups, SharedPlanGuard::kNone, deferred_windows);
+  candidate("none", groups.size());
+  return BuildUnconditionalPlan(plan, profile, groups, SharedPlanGuard::kNone, deferred_windows,
+                                trace);
 }
 
 }  // namespace antb1::exec

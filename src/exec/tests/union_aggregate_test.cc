@@ -138,7 +138,7 @@ TEST_F(UnionAggregateTest, BranchJoinsMergeCountsAndExtremaInOriginalOutputTypes
   ASSERT_TRUE(original.ok()) << original.status();
   EXPECT_TRUE((*actual)->Equals(**original));
 
-  for (const auto options :
+  for (const auto& options :
        {plan::BindOptions{.threads = 1}, plan::BindOptions{.threads = 4, .batch_size = 4},
         plan::BindOptions{.threads = 4, .memory_limit = 128}}) {
     const auto refused = plan::BindAndOptimize(*stmt, catalog_, options, &fallback);

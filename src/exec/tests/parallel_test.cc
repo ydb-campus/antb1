@@ -450,7 +450,8 @@ TEST(PartSchedulerTest, OutOfMemoryInParallelFallsBackToOnePartAtATime) {
   // The consumer frees what it holds before the part runs again alone, once.
   on_caller->clear();
   int retries = 0;
-  PartScheduler<int64_t> hooked(10, task, pool.get(), 4);
+  MemoryBudget budget(std::nullopt);
+  PartScheduler<int64_t> hooked(10, task, pool.get(), 4, &budget);
   hooked.set_before_retry([&] {
     EXPECT_TRUE(on_caller->empty()) << "before the part runs again";
     ++retries;
@@ -462,6 +463,7 @@ TEST(PartSchedulerTest, OutOfMemoryInParallelFallsBackToOnePartAtATime) {
     }
   }
   EXPECT_EQ(retries, 1);
+  EXPECT_EQ(budget.part_retries(), 1U);
 
   PartScheduler<int64_t> inline_scheduler(
       10,

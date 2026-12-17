@@ -7,6 +7,7 @@
 #include <new>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -42,6 +43,12 @@ bool SameTypes(const arrow::Schema& first, const arrow::Schema& second) {
 }
 
 enum class Proof { kUniqueDimension, kSharedGroups };
+
+void DeclineGuard(ProfileNode* profile, std::string_view reason) {
+  if (profile != nullptr && profile->choices() != nullptr) {
+    profile->choices()->declined_guard = reason;
+  }
+}
 
 class VerifiedPlanOperator final : public Operator {
  public:
@@ -103,11 +110,19 @@ class VerifiedPlanOperator final : public Operator {
   }
 
  private:
+  void Verification(std::string_view reason) const {
+    if (profile() != nullptr && profile()->choices() != nullptr) {
+      profile()->choices()->verification = reason;
+    }
+  }
+
   // A caller that never pulls the root must not open a dimension file.
   arrow::Status Start(ExecContext& ctx) {
     try {
+      Verification("candidate_failed");
       const auto kept = KeyTableNoBadAlloc([&] { return TryCandidate(ctx); });
       if (kept.ok() && *kept) {
+        Verification("verified");
         if (profile() != nullptr && proof_ == Proof::kUniqueDimension) {
           profile()->AddNoThrow("dimension_verified", MetricUnit::kCount, 1);
         }
@@ -185,6 +200,7 @@ class VerifiedPlanOperator final : public Operator {
       if (order_) {
         const int64_t take = order_->limit - verified;
         if (HasAdjacentTie(*rows, output.empty() ? nullptr : output.back().get(), order_->keys)) {
+          Verification("order_tie");
           return false;
         }
         verified += rows->num_rows();
@@ -201,6 +217,7 @@ class VerifiedPlanOperator final : public Operator {
       const int64_t bytes = arrow::util::TotalBufferSize(*rows);
       constexpr int64_t kEntryBytes = sizeof(std::shared_ptr<arrow::RecordBatch>);
       if (bytes > plan::kMaxSharedResultBytes - retained_bytes - kEntryBytes) {
+        Verification("retention_limit");
         return false;
       }
       // The sort already allocated its result buffers from the query pool. Count their sizes
@@ -216,6 +233,10 @@ class VerifiedPlanOperator final : public Operator {
     const auto kept = KeyTableNoBadAlloc([&] { return Collect(fast, run); });
     const auto closed = fast.Close();
     if (!closed.ok() || !kept.ok() || !*kept) {
+      if (!kept.ok() || !closed.ok()) {
+        Verification(kept.status().IsOutOfMemory() || closed.IsOutOfMemory() ? "candidate_oom"
+                                                                             : "candidate_error");
+      }
       return false;
     }
     ARROW_RETURN_NOT_OK(FinishScans(run));
@@ -258,6 +279,7 @@ class VerifiedPlanOperator final : public Operator {
       retry->AddNoThrow("shared_fallbacks", MetricUnit::kCount, 1);
       retry = retry->Child(retry->children().size());
     }
+    Verification("independent_failed");
     ARROW_ASSIGN_OR_RAISE(auto independent, build_(fast_, retry));
     return Verify(*independent, ctx);
   }
@@ -322,11 +344,13 @@ arrow::Result<std::unique_ptr<Operator>> MakeVerifiedPlan(
   };
   auto first = KeyTableNoBadAlloc(candidate);
   if (!first.ok() && proof == Proof::kUniqueDimension && build_fast != build) {
+    DeclineGuard(profile, "combined_build_failed");
     build_fast = build;
     first = KeyTableNoBadAlloc(candidate);
   }
   if (proof == Proof::kSharedGroups) {
     if (first.ok() && !*first) {
+      DeclineGuard(profile, "no_shared_partition");
       return build(original, profile);
     }
     if (profile != nullptr) {
@@ -340,6 +364,7 @@ arrow::Result<std::unique_ptr<Operator>> MakeVerifiedPlan(
     if (profile == nullptr) {
       return build(original, nullptr);
     }
+    DeclineGuard(profile, "candidate_build_failed");
     ARROW_ASSIGN_OR_RAISE(auto fallback, build(original, profile->Child(1)));
     profile->set_detail("original plan after planning fallback");
     return std::make_unique<ProfiledOperator>(std::move(fallback), profile);
@@ -362,6 +387,7 @@ arrow::Result<std::unique_ptr<Operator>> MakeDeferredDimensionJoin(
   auto order = plan::FullyOrderedJoin(original) == nullptr ? plan::SharedPartitionTopN(original)
                                                            : std::nullopt;
   if (order && !RequestBoundaryRow(fast, *order)) {
+    DeclineGuard(profile, "boundary_row_unavailable");
     return build(original, profile);
   }
   return MakeVerifiedPlan(Proof::kUniqueDimension, std::move(fast), std::move(original), profile,
@@ -376,6 +402,7 @@ arrow::Result<std::unique_ptr<Operator>> MakeGuardedSharedGroups(
   if (require_unique_order) {
     order = plan::SharedPartitionTopN(plan);
     if (!order || !RequestBoundaryRow(fast, *order)) {
+      DeclineGuard(profile, "unique_order_unproved");
       return independent(plan, profile);
     }
   }

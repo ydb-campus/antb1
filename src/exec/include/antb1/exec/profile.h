@@ -10,6 +10,8 @@
 #include <string_view>
 #include <vector>
 
+#include "antb1/plan/logical_plan.h"
+
 // Query profiles (`antb1 explain --analyze`, docs/adr/0015-query-profiles.md): one ProfileNode per
 // physical operator, filled in while the query runs. Profiling is off unless the physical plan is
 // built with a profile root (BuildPhysicalPlan); then every operator is timed and counted by a
@@ -30,9 +32,35 @@ struct ProfileMetric {
   int64_t value = 0;
 };
 
+// Populated by the plan-time build of an operator and, for root guards, by the
+// coordinator during execution. The logical node can disappear (e.g. a synthetic
+// producer). Never keep a plan or a caller's sink alive
+// via the profile, which can outlive both and is also shared by worker threads.
+struct OperatorChoices {
+  std::weak_ptr<const plan::LogicalNode> logical;
+  std::string_view build_side;
+  std::size_t keys = 0;
+  std::size_t residuals = 0;
+  std::size_t pushed_predicates = 0;
+  std::size_t key_candidates = 0;
+  std::string_view group_layout;
+  std::string_view late_materialization;
+  std::string_view declined_guard;
+  std::string_view verification;
+  bool partition_top_n = false;
+  bool bound = false;
+};
+
 class ProfileNode {
  public:
   ProfileNode() = default;
+  explicit ProfileNode(bool trace) {
+    if (trace) {
+      choices_ = std::make_unique<OperatorChoices>();
+    }
+  }
+  [[nodiscard]] OperatorChoices* choices() { return choices_.get(); }
+  [[nodiscard]] const OperatorChoices* choices() const { return choices_.get(); }
   ProfileNode(const ProfileNode&) = delete;
   ProfileNode& operator=(const ProfileNode&) = delete;
   ProfileNode(ProfileNode&&) = delete;
@@ -96,6 +124,7 @@ class ProfileNode {
  private:
   ProfileMetric& Find(std::string_view name, MetricUnit unit);  // under mutex_
 
+  std::unique_ptr<OperatorChoices> choices_;
   std::string name_;
   std::string detail_;
   bool per_part_ = false;

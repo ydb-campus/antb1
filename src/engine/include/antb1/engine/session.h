@@ -105,18 +105,23 @@ class Session {
   // Registers a Parquet table over files/globs (see io::ParquetTable).
   arrow::Status RegisterParquet(const std::string& name, const std::vector<std::string>& paths);
 
+  // A trace belongs to one call. The caller owns it and its sink for the duration of the call.
+  // Detail levels that collect runtime decisions also enable operator profiling in Execute.
   // Optional per-call join search diagnostics for benchmarks. Reset before parsing.
   arrow::Result<QueryResult> Execute(std::string_view sql,
                                      plan::JoinSearchStats* join_search_stats = nullptr,
-                                     plan::JoinSearchDetails* join_search_details = nullptr);
-  arrow::Result<std::string> Explain(std::string_view sql);
+                                     plan::JoinSearchDetails* join_search_details = nullptr,
+                                     plan::PlannerTrace* trace = nullptr);
+  arrow::Result<std::string> Explain(std::string_view sql, plan::PlannerTrace* trace = nullptr);
   // The physical plan of a query without running it: what the physical planner decided, which the
   // logical plan of Explain does not hold (part pipelines, hoisted builds, pushed predicates, key
   // filter candidates). It builds and drops the operator tree without executing it. Binding can
   // read a bounded set of dimension keys to estimate overlap.
-  arrow::Result<std::string> ExplainPhysical(std::string_view sql);
+  arrow::Result<std::string> ExplainPhysical(std::string_view sql,
+                                             plan::PlannerTrace* trace = nullptr);
   // Runs the query with every physical operator profiled; the result rows are dropped.
-  arrow::Result<QueryProfile> ExplainAnalyze(std::string_view sql);
+  arrow::Result<QueryProfile> ExplainAnalyze(std::string_view sql,
+                                             plan::PlannerTrace* trace = nullptr);
 
   [[nodiscard]] const plan::Catalog& catalog() const { return catalog_; }
   [[nodiscard]] const SessionOptions& options() const { return options_; }

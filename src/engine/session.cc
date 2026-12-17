@@ -5,6 +5,7 @@
 #include <chrono>
 #include <format>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -24,15 +25,78 @@
 #include "antb1/plan/explain.h"
 #include "antb1/plan/join_search_details.h"
 #include "antb1/plan/optimizer.h"
+#include "antb1/plan/planner_trace.h"
 #include "antb1/plan/sql_status.h"
 #include "antb1/sql/parser.h"
 
 #include "memory_fallback.h"
+#include "operator_trace.h"
 
 namespace antb1::engine {
 namespace {
 
 using Clock = std::chrono::steady_clock;
+using plan::TraceOutcome;
+
+// The top-level boundary owns the trace across early Arrow returns, replanning and retries.
+// Error statuses remain the caller's. Trace failures carry only stable codes.
+template <class Run>
+auto Traced(plan::PlannerTrace* trace, Run run) {
+  if (trace == nullptr) {
+    return run();
+  }
+  trace->Start();
+  auto result = run();
+  trace->Finish(result.ok());
+  return result;
+}
+
+bool ProfileDecisions(const plan::PlannerTrace* trace) {
+  return trace != nullptr && trace->WantsOperators();
+}
+
+arrow::Result<std::unique_ptr<exec::Operator>> PreparePhysical(const plan::LogicalPlan& logical,
+                                                               exec::ProfileNode* profile,
+                                                               plan::PlannerTrace* trace) {
+  auto op = exec::BuildPhysicalPlan(logical, profile, trace);
+  if (trace != nullptr) {
+    trace->Summary("physical", "build", op.ok() ? TraceOutcome::kApplied : TraceOutcome::kFailed,
+                   op.ok() ? "built" : "build_error");
+  }
+  return op;
+}
+
+arrow::Result<std::shared_ptr<arrow::Table>> ExecutePhysical(const plan::LogicalPlan& logical,
+                                                             const exec::ExecContext& ctx,
+                                                             exec::ProfileNode* profile,
+                                                             plan::PlannerTrace* trace) {
+  ARROW_ASSIGN_OR_RAISE(auto op, PreparePhysical(logical, profile, trace));
+  if (trace == nullptr) {
+    return exec::Drain(*op, ctx);
+  }
+  std::optional<OperatorTrace> operators;
+  if (ProfileDecisions(trace) && profile != nullptr) {
+    operators.emplace(*trace);
+    operators->Planned(*profile);
+  }
+  const auto retries = ctx.budget->part_retries();
+  const auto start = Clock::now();
+  auto result = exec::Drain(*op, ctx);
+  const auto elapsed =
+      std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
+  const auto repeated = ctx.budget->part_retries() - retries;
+  if (repeated != 0) {
+    trace->Summary("runtime", "part_retry", TraceOutcome::kApplied, "out_of_memory_alone",
+                   {{"parts", repeated}});
+  }
+  trace->Summary("runtime", "drain", result.ok() ? TraceOutcome::kApplied : TraceOutcome::kFailed,
+                 result.ok() ? "completed" : "failed", {{"elapsed_ns", elapsed}});
+  if (operators) {
+    // Report the attempted tree even when it failed. A retry builds a fresh profile.
+    operators->Executed(*profile);
+  }
+  return result;
+}
 
 io::ParquetTableOptions TableOptions(const SessionOptions& options,
                                      const std::shared_ptr<io::ParquetTable>& probe) {
@@ -64,8 +128,10 @@ arrow::Result<std::shared_ptr<plan::Table>> OpenParquet(const SessionOptions& op
 
 // What the session tells the binder about the plan to choose (ADR 0026). Session::Make validated
 // it; an option the caller left unset keeps the planner's own default.
-plan::BindOptions BindOptionsOf(const SessionOptions& options, arrow::MemoryPool* pool) {
+plan::BindOptions BindOptionsOf(const SessionOptions& options, arrow::MemoryPool* pool,
+                                plan::PlannerTrace* trace) {
   plan::BindOptions out;
+  out.trace = trace;
   out.bind_pool = pool;
   out.threads = options.threads;
   out.batch_size = options.batch_size;
@@ -86,6 +152,11 @@ arrow::Result<plan::LogicalPlan> ParseAndBind(std::string_view sql, const plan::
   const auto t0 = Clock::now();
   auto stmt = sql::Parse(sql);
   const auto t1 = Clock::now();
+  if (options.trace != nullptr) {
+    options.trace->Summary("parse", "statement",
+                           stmt ? TraceOutcome::kApplied : TraceOutcome::kFailed,
+                           stmt ? "parsed" : "parse_error");
+  }
   if (!stmt) {
     return plan::ToArrowStatus(stmt.error());
   }
@@ -104,20 +175,23 @@ template <class Run>
 auto RunStatement(const plan::LogicalPlan& logical, const plan::LogicalPlan& fallback,
                   std::string_view sql, const plan::Catalog& catalog, plan::BindOptions options,
                   Run run) {
-  return RunWithMemoryFallback(logical, fallback, run, [&] -> arrow::Result<plan::LogicalPlan> {
-    if (!options.memory_limit || !plan::UsesDPhyp(options.join_order) ||
-        !plan::HasDeferredOrder(fallback.root ? fallback.root : logical.root)) {
-      return plan::LogicalPlan{};
-    }
-    options.join_order = plan::JoinOrderSearch::kDPccp;
-    options.join_search_stats = nullptr;
-    options.join_search_details = nullptr;
-    // The failed allocation may belong to a later rewrite in a different
-    // branch. Keep DPccp's order without repeating those alternatives.
-    plan::LogicalPlan original;
-    ARROW_ASSIGN_OR_RAISE(auto retry, ParseAndBind(sql, catalog, options, nullptr, &original));
-    return original.root ? std::move(original) : std::move(retry);
-  });
+  return RunWithMemoryFallback(
+      logical, fallback, run,
+      [&] -> arrow::Result<plan::LogicalPlan> {
+        if (!options.memory_limit || !plan::UsesDPhyp(options.join_order) ||
+            !plan::HasDeferredOrder(fallback.root ? fallback.root : logical.root)) {
+          return plan::LogicalPlan{};
+        }
+        options.join_order = plan::JoinOrderSearch::kDPccp;
+        options.join_search_stats = nullptr;
+        options.join_search_details = nullptr;
+        // The failed allocation may belong to a later rewrite in a different
+        // branch. Keep DPccp's order without repeating those alternatives.
+        plan::LogicalPlan original;
+        ARROW_ASSIGN_OR_RAISE(auto retry, ParseAndBind(sql, catalog, options, nullptr, &original));
+        return original.root ? std::move(original) : std::move(retry);
+      },
+      options.trace);
 }
 
 }  // namespace
@@ -172,106 +246,123 @@ arrow::Status Session::RegisterParquet(const std::string& name,
 
 arrow::Result<QueryResult> Session::Execute(std::string_view sql,
                                             plan::JoinSearchStats* join_search_stats,
-                                            plan::JoinSearchDetails* join_search_details) {
-  QueryResult result;
-  memory_->ResetPeak();
-  plan::LogicalPlan fallback;
-  auto options = BindOptionsOf(options_, memory_.get());
-  if (join_search_details != nullptr) {
-    *join_search_details = {};
-    options.join_search_details = join_search_details;
-  }
-  if (join_search_stats != nullptr) {
-    *join_search_stats = {};
-    options.join_search_stats = join_search_stats;
-  }
-  ARROW_ASSIGN_OR_RAISE(auto logical,
-                        ParseAndBind(sql, catalog_, options, &result.timings, &fallback));
-  const auto t0 = Clock::now();
-  result.memory = memory_;
-  auto run = [&](const plan::LogicalPlan& chosen, std::atomic<bool>* speculative_memory_used)
-      -> arrow::Result<std::shared_ptr<arrow::Table>> {
-    result.retried = &chosen != &logical;
-    exec::ExecContext ctx{.pool = memory_.get(),
-                          .batch_size = options_.batch_size,
-                          .executor = pool_.get(),
-                          .threads = options_.threads,
-                          .budget = memory_.get(),
-                          .ready_probe_used = speculative_memory_used,
-                          .composite_filter_used = speculative_memory_used,
-                          .shared_window_used = speculative_memory_used,
-                          .partitioned_set_used = speculative_memory_used,
-                          .encoded_lookup_used = speculative_memory_used,
-                          .multi_part_grouping_used = speculative_memory_used,
-                          .shared_candidates_used = speculative_memory_used};
-    ARROW_ASSIGN_OR_RAISE(auto op, exec::BuildPhysicalPlan(chosen));
-    return exec::Drain(*op, ctx);
-  };
-  ARROW_ASSIGN_OR_RAISE(auto table, RunStatement(logical, fallback, sql, catalog_, options, run));
-  for (const auto& col : logical.output) {
-    result.names.push_back(col.name);
-    result.types.push_back(col.type);
-  }
-  ARROW_ASSIGN_OR_RAISE(result.table, table->RenameColumns(result.names));
-  result.timings.execute = Clock::now() - t0;
-  result.peak_memory = memory_->max_memory();
-  return result;
+                                            plan::JoinSearchDetails* join_search_details,
+                                            plan::PlannerTrace* trace) {
+  return Traced(trace, [&] -> arrow::Result<QueryResult> {
+    QueryResult result;
+    memory_->ResetPeak();
+    plan::LogicalPlan fallback;
+    auto options = BindOptionsOf(options_, memory_.get(), trace);
+    if (join_search_details != nullptr) {
+      *join_search_details = {};
+      options.join_search_details = join_search_details;
+    }
+    if (join_search_stats != nullptr) {
+      *join_search_stats = {};
+      options.join_search_stats = join_search_stats;
+    }
+    ARROW_ASSIGN_OR_RAISE(auto logical,
+                          ParseAndBind(sql, catalog_, options, &result.timings, &fallback));
+    const auto t0 = Clock::now();
+    result.memory = memory_;
+    auto run = [&](const plan::LogicalPlan& chosen, std::atomic<bool>* speculative_memory_used)
+        -> arrow::Result<std::shared_ptr<arrow::Table>> {
+      result.retried = &chosen != &logical;
+      exec::ExecContext ctx{.pool = memory_.get(),
+                            .batch_size = options_.batch_size,
+                            .executor = pool_.get(),
+                            .threads = options_.threads,
+                            .budget = memory_.get(),
+                            .ready_probe_used = speculative_memory_used,
+                            .composite_filter_used = speculative_memory_used,
+                            .shared_window_used = speculative_memory_used,
+                            .partitioned_set_used = speculative_memory_used,
+                            .encoded_lookup_used = speculative_memory_used,
+                            .multi_part_grouping_used = speculative_memory_used,
+                            .shared_candidates_used = speculative_memory_used};
+      std::optional<exec::ProfileNode> profile;
+      if (ProfileDecisions(trace)) {
+        profile.emplace(true);
+      }
+      return ExecutePhysical(chosen, ctx, profile ? &*profile : nullptr, trace);
+    };
+    ARROW_ASSIGN_OR_RAISE(auto table, RunStatement(logical, fallback, sql, catalog_, options, run));
+    for (const auto& col : logical.output) {
+      result.names.push_back(col.name);
+      result.types.push_back(col.type);
+    }
+    ARROW_ASSIGN_OR_RAISE(result.table, table->RenameColumns(result.names));
+    result.timings.execute = Clock::now() - t0;
+    result.peak_memory = memory_->max_memory();
+    return result;
+  });
 }
 
-arrow::Result<std::string> Session::Explain(std::string_view sql) {
-  plan::LogicalPlan fallback;
-  ARROW_ASSIGN_OR_RAISE(
-      auto logical,
-      ParseAndBind(sql, catalog_, BindOptionsOf(options_, memory_.get()), nullptr, &fallback));
-  return plan::Explain(logical);
+arrow::Result<std::string> Session::Explain(std::string_view sql, plan::PlannerTrace* trace) {
+  return Traced(trace, [&] -> arrow::Result<std::string> {
+    plan::LogicalPlan fallback;
+    ARROW_ASSIGN_OR_RAISE(auto logical,
+                          ParseAndBind(sql, catalog_, BindOptionsOf(options_, memory_.get(), trace),
+                                       nullptr, &fallback));
+    return plan::Explain(logical);
+  });
 }
 
-arrow::Result<std::string> Session::ExplainPhysical(std::string_view sql) {
-  plan::LogicalPlan fallback;
-  ARROW_ASSIGN_OR_RAISE(
-      auto logical,
-      ParseAndBind(sql, catalog_, BindOptionsOf(options_, memory_.get()), nullptr, &fallback));
-  exec::ProfileNode root;
-  // The operator tree is built and dropped: it is the plan-time build of the plan that names every
-  // node and records what the planner decided (physical_planner.cc's Builder), and nothing here
-  // opens a part or reserves a buffer.
-  ARROW_ASSIGN_OR_RAISE(const std::unique_ptr<exec::Operator> op,
-                        exec::BuildPhysicalPlan(logical, &root));
-  return FormatPhysicalPlan(plan::ExplainOutput(logical), root);
+arrow::Result<std::string> Session::ExplainPhysical(std::string_view sql,
+                                                    plan::PlannerTrace* trace) {
+  return Traced(trace, [&] -> arrow::Result<std::string> {
+    plan::LogicalPlan fallback;
+    ARROW_ASSIGN_OR_RAISE(auto logical,
+                          ParseAndBind(sql, catalog_, BindOptionsOf(options_, memory_.get(), trace),
+                                       nullptr, &fallback));
+    exec::ProfileNode root(ProfileDecisions(trace));
+    // The operator tree is built and dropped: it is the plan-time build of the plan that names
+    // every node and records what the planner decided (physical_planner.cc's Builder), and nothing
+    // here opens a part or reserves a buffer.
+    ARROW_ASSIGN_OR_RAISE(const std::unique_ptr<exec::Operator> op,
+                          PreparePhysical(logical, &root, trace));
+    if (ProfileDecisions(trace)) {
+      OperatorTrace(*trace).Planned(root);
+    }
+    return FormatPhysicalPlan(plan::ExplainOutput(logical), root);
+  });
 }
 
-arrow::Result<QueryProfile> Session::ExplainAnalyze(std::string_view sql) {
-  memory_->ResetPeak();
-  plan::LogicalPlan fallback;
-  auto options = BindOptionsOf(options_, memory_.get());
-  ARROW_ASSIGN_OR_RAISE(auto logical, ParseAndBind(sql, catalog_, options, nullptr, &fallback));
-  QueryProfile profile;
-  profile.output = plan::ExplainOutput(logical);
-  profile.threads = options_.threads;
-  const auto t0 = Clock::now();
-  auto run = [&](const plan::LogicalPlan& chosen,
-                 std::atomic<bool>* speculative_memory_used) -> arrow::Result<int64_t> {
-    profile.root = std::make_shared<exec::ProfileNode>();
-    ARROW_ASSIGN_OR_RAISE(auto op, exec::BuildPhysicalPlan(chosen, profile.root.get()));
-    exec::ExecContext ctx{.pool = memory_.get(),
-                          .batch_size = options_.batch_size,
-                          .executor = pool_.get(),
-                          .threads = options_.threads,
-                          .budget = memory_.get(),
-                          .ready_probe_used = speculative_memory_used,
-                          .composite_filter_used = speculative_memory_used,
-                          .shared_window_used = speculative_memory_used,
-                          .partitioned_set_used = speculative_memory_used,
-                          .encoded_lookup_used = speculative_memory_used,
-                          .multi_part_grouping_used = speculative_memory_used,
-                          .shared_candidates_used = speculative_memory_used};
-    ARROW_ASSIGN_OR_RAISE(auto table, exec::Drain(*op, ctx));
-    return table->num_rows();
-  };
-  ARROW_ASSIGN_OR_RAISE(profile.rows, RunStatement(logical, fallback, sql, catalog_, options, run));
-  profile.time = Clock::now() - t0;
-  profile.peak_memory = memory_->max_memory();
-  return profile;
+arrow::Result<QueryProfile> Session::ExplainAnalyze(std::string_view sql,
+                                                    plan::PlannerTrace* trace) {
+  return Traced(trace, [&] -> arrow::Result<QueryProfile> {
+    memory_->ResetPeak();
+    plan::LogicalPlan fallback;
+    auto options = BindOptionsOf(options_, memory_.get(), trace);
+    ARROW_ASSIGN_OR_RAISE(auto logical, ParseAndBind(sql, catalog_, options, nullptr, &fallback));
+    QueryProfile profile;
+    profile.output = plan::ExplainOutput(logical);
+    profile.threads = options_.threads;
+    const auto t0 = Clock::now();
+    auto run = [&](const plan::LogicalPlan& chosen,
+                   std::atomic<bool>* speculative_memory_used) -> arrow::Result<int64_t> {
+      profile.root = std::make_shared<exec::ProfileNode>(ProfileDecisions(trace));
+      exec::ExecContext ctx{.pool = memory_.get(),
+                            .batch_size = options_.batch_size,
+                            .executor = pool_.get(),
+                            .threads = options_.threads,
+                            .budget = memory_.get(),
+                            .ready_probe_used = speculative_memory_used,
+                            .composite_filter_used = speculative_memory_used,
+                            .shared_window_used = speculative_memory_used,
+                            .partitioned_set_used = speculative_memory_used,
+                            .encoded_lookup_used = speculative_memory_used,
+                            .multi_part_grouping_used = speculative_memory_used,
+                            .shared_candidates_used = speculative_memory_used};
+      ARROW_ASSIGN_OR_RAISE(auto table, ExecutePhysical(chosen, ctx, profile.root.get(), trace));
+      return table->num_rows();
+    };
+    ARROW_ASSIGN_OR_RAISE(profile.rows,
+                          RunStatement(logical, fallback, sql, catalog_, options, run));
+    profile.time = Clock::now() - t0;
+    profile.peak_memory = memory_->max_memory();
+    return profile;
+  });
 }
 
 }  // namespace antb1::engine
