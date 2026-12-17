@@ -17,6 +17,7 @@
 
 #include "../join_graph.h"
 #include "../join_order.h"
+#include "trace_test_util.h"
 
 namespace antb1::plan {
 namespace {
@@ -354,6 +355,57 @@ TEST(DPhypTest, ACheaperReverseOrientationReplacesAnEntryWithoutSpendingAnotherS
   EXPECT_EQ(result.memo.back().cost, (5 * 12) + (5 * 28) + (3 * 16));
   EXPECT_EQ(result.memo.back().split, (DPhypSplit{.left = kB, .right = kA}));
   EXPECT_EQ(result.entries, 3U);
+}
+
+TEST(DPhypTest, TraceLinksOrientedStepChargesToMemoCosts) {
+  Graph graph(3);
+  graph.Key(0, 1);
+  graph.Key(1, 2);
+  const DPhypProblem problem{.relations = graph.relations,
+                             .keys = graph.keys,
+                             .graph = graph.edges,
+                             .fixed_build = BuildSide::kRight};
+  const auto plain = SearchDPhyp(problem);
+  ASSERT_EQ(plain.status, DPhypStatus::kComplete);
+  for (const auto level : {TraceLevel::kDecisions, TraceLevel::kSearch}) {
+    testing::TraceRecorder sink;
+    PlannerTrace trace(sink, {.level = level});
+    trace.Start();
+    const auto traced = SearchDPhyp(problem, {}, nullptr, &trace);
+    trace.Finish(true);
+    ASSERT_EQ(traced.status, DPhypStatus::kComplete);
+    EXPECT_EQ(traced.work, plain.work);
+    EXPECT_EQ(traced.memo.back().split, plain.memo.back().split);
+    EXPECT_EQ(traced.memo.back().cost, plain.memo.back().cost);
+    if (level != TraceLevel::kSearch) {
+      EXPECT_EQ(sink.Find("work"), nullptr);
+      EXPECT_EQ(sink.Find("subset_rows"), nullptr);
+      continue;
+    }
+    const TraceEvent* charge = nullptr;
+    std::size_t steps = 0;
+    for (const auto& event : sink.events) {
+      if (event.rule == "work") {
+        EXPECT_EQ(charge, nullptr);
+        charge = &event;
+      } else if (event.rule == "memo" && testing::Fact(event, "left") != 0) {
+        ASSERT_NE(charge, nullptr);
+        EXPECT_EQ(testing::Fact(*charge, "fixed_build"), 1);
+        EXPECT_EQ(testing::Fact(*charge, "build_left"), 0);
+        for (const auto* key : {"left", "right", "work"}) {
+          EXPECT_EQ(testing::Fact(*charge, key), testing::Fact(event, key));
+        }
+        EXPECT_EQ(testing::Fact(event, "cost"),
+                  testing::Fact(event, "left_cost").value_or(-1) +
+                      testing::Fact(event, "right_cost").value_or(-1) +
+                      testing::Fact(event, "work").value_or(-1));
+        charge = nullptr;
+        ++steps;
+      }
+    }
+    EXPECT_EQ(steps, 2 * plain.pairs);
+    EXPECT_EQ(charge, nullptr);
+  }
 }
 
 TEST(DPhypTest, SaturatedCostsStillHavePlans) {

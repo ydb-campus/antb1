@@ -24,11 +24,11 @@ can miss a covered site because its inputs never reached that decision.
 | bind | 47 | 0 | 0 |
 | unnest | 23 | 0 | 0 |
 | rewrite | 27 | 0 | 0 |
-| place | 2 | 8 | 3 |
+| place | 6 | 7 | 0 |
 | share | 0 | 0 | 27 |
-| order | 5 | 0 | 5 |
-| cost | 0 | 0 | 15 |
-| search | 9 | 9 | 17 |
+| order | 7 | 0 | 3 |
+| cost | 15 | 0 | 0 |
+| search | 18 | 4 | 13 |
 | physical | 2 | 13 | 16 |
 | run | 2 | 7 | 26 |
 | io | 0 | 0 | 9 |
@@ -88,20 +88,20 @@ survived. In particular, check `sharing.trial` and `planning.attempt` before ass
 | 6 | dependent_keys | rewrite.dependency |
 | 7 | limit_below_project | rewrite.limit |
 | 8 | placement_policy | bind.policy place.defer |
-| 9 | exchange_aggregates | place.price place.exchange share.protect |
+| 9 | exchange_aggregates | place.price place.width place.exchange cost.group_rows share.protect |
 | 10 | rewrite_arithmetic | rewrite.arithmetic |
 | 11 | prune | rewrite.scan rewrite.compute rewrite.anti |
 | 12 | push_group_filters | rewrite.group_filter rewrite.key_transfer share.protect |
 | 13 | prune | rewrite.scan rewrite.demand |
 | 14 | check_dependencies | - |
-| 15 | search_join_regions | search.entry search.region_result search.barrier share.protect |
+| 15 | search_join_regions | search.entry search.inner_strategy cost.subset_rows cost.work cost.peak_memory cost.preference search.region_result search.barrier share.protect |
 | 16 | prune | rewrite.scan rewrite.demand |
 | 17 | check_search | search.region_result place.defer bind.fallback |
-| 18 | exchange_aggregates | place.price place.exchange share.protect |
+| 18 | exchange_aggregates | place.price place.width place.exchange cost.group_rows share.protect |
 | 19 | prune | rewrite.scan rewrite.demand |
-| 20 | rewrite_union_aggregates | place.union place.split place.pre_sum |
+| 20 | rewrite_union_aggregates | place.union place.states place.split place.pre_sum |
 | 21 | prefer_grouped_build | rewrite.group_build |
-| 22 | exchange_aggregates | place.lookup place.exchange |
+| 22 | exchange_aggregates | place.lookup place.width place.exchange cost.group_rows |
 | 23 | aggregate_window | rewrite.window |
 | 24 | remove_self_membership | rewrite.membership |
 | 25 | reassociate_null_rejected_left | rewrite.guarded rewrite.output |
@@ -240,15 +240,15 @@ survived. In particular, check `sharing.trial` and `planning.attempt` before ass
 | place.walk | plan/aggregate_placement.cc#EachBelowAggregate | placement.partial_path | partial | Guarded joins, filters and projections have reasons. Other boundaries can end the walk without one. |
 | place.legality | plan/aggregate_placement.cc#PlacementAt | placement.partial_legality | partial | Distinguishes illegal paths, keys, sides and argument forms. The specific failing argument or key is absent. |
 | place.enumeration | plan/aggregate_placement.cc#AdmittedPlacements | placement.partial_legality | partial | Reports a refusal before costing placements. No separate event explains the resulting order of admitted candidates. |
-| place.lookup | plan/aggregate_placement.cc#EstimateLookupSlice | - | silent | A filtered lookup can change the row estimates. The trace omits which statistics or safety condition made the estimate usable. |
+| place.lookup | plan/aggregate_placement.cc#EstimateLookupSlice | placement.lookup_slice | covered | Explains the safety and statistics checks for a filtered lookup and the resulting row estimates. |
 | place.price | plan/aggregate_placement.cc#PlacementAt | placement.partial_cost | covered | Records input, join, depth, side, row and group estimates, thresholds, costs and the gate verdict before construction. |
-| place.width | plan/aggregate_placement.cc#GroupingCostOf | - | silent | Group costs are visible as totals. The contribution of each key type is absent. |
+| place.width | plan/aggregate_placement.cc#GroupingCostOf | placement.grouping_width | covered | Reports the type and contribution of each grouping key to the cost. |
 | place.construct | plan/aggregate_placement.cc#Exchange | placement.exchange_aggregates | partial | Distinguishes AVG state, padding, demand, unsafe arguments and path failures. A refusal lacks the exact offending expression. |
 | place.exchange | plan/aggregate_placement.cc#ExchangeAggregates | placement.exchange_aggregates | covered | Reports protected members and filtered lookup skips, and identifies the constructed result, chosen join and depth. |
 | place.union | plan/union_aggregate.cc#RewriteUnionAggregates | placement.union_candidate | partial | Gives eligibility. Mergeability, key provenance, input shape, domain estimates and part sizes can all collapse to the same reason. |
-| place.split | plan/union_aggregate.cc#WorthSplitting | placement.union_split | partial | Gives thread, group and budget gates and comparative costs. Per-arm lanes, largest-part skew and early termination of the cost sum are absent. |
+| place.split | plan/union_aggregate.cc#WorthSplitting | placement.union_split placement.union_arm_cost | covered | Reports the thread, group and budget gates, lanes and skew per arm, running cost and early termination. |
 | place.pre_sum | plan/union_aggregate.cc#PreSum | placement.union_pre_sum | partial | Gives per-arm domain or state failures and the reduction test. Conditional shapes and SUM arguments can fail silently. |
-| place.states | plan/union_aggregate.cc#FitsStates | - | silent | No separate comparison of required state bytes with available memory accompanies a budget refusal. |
+| place.states | plan/union_aggregate.cc#FitsStates | placement.union_states | covered | Compares the required state bytes with available memory and distinguishes an unlimited budget. |
 
 ## Sharing and deferred work
 
@@ -289,32 +289,32 @@ survived. In particular, check `sharing.trial` and `planning.attempt` before ass
 | order.relation_limit | plan/relation_count.cc#Top | - | silent | Checks expanded reference counts against the relation limit and computes the widest reachable FROM list. Neither limiting block is identified. |
 | order.infer_keys | plan/join_order.cc#InferJoinEdges | binding.equivalent_key | covered | Links written and inferred column pairs by equality class and join block. Identifies null-safe keys strengthened by ordinary equality. |
 | order.independent_keys | plan/join_graph.h#IndependentKeys | - | silent | Removes redundant equality keys separately for each null matching mode. Dropped keys are absent. |
-| order.components | plan/join_order.cc#OrderJoins | - | silent | Renumbers disconnected components and combines them with the largest probe first. The original positions, component estimates and ties are absent. |
+| order.components | plan/join_order.cc#OrderJoins | binding.component_input binding.component_order | covered | Maps original inputs to local component positions and reports estimates, probe choice and ties. |
 | order.strategy | plan/join_order.cc#Order | binding.initial_order | covered | Reports binary orientation, deferred search, DPccp, greedy ordering or fallback with input and edge counts, the vertex limit and build ratio. |
 | order.greedy_start | plan/join_order.cc#Greedy | binding.greedy_probe | covered | Identifies the starting input and whether its row count is largest or unknown. |
 | order.greedy_step | plan/join_order.cc#Greedy | binding.greedy_candidate | covered | Reports disconnected inputs and each comparison against the smallest output estimate so far, grouped by step. |
 | order.dpccp_pairs | plan/join_order.cc#Solve | - | silent | Enumerates connected splits in a stable order. Excluded neighbors and the ordering that breaks ties are absent. |
 | order.dpccp_memo | plan/join_order.cc#Consider | binding.dpccp_candidate | covered | Reports the split masks, candidate and incumbent costs, first insertions, improvements, ties and losses. |
-| order.dpccp_orientation | plan/join_order.cc#Emit | - | silent | Normalizes operand order, moves an unknown input to the probe side and applies the build ratio. No link explains changes from the costed split. |
+| order.dpccp_orientation | plan/join_order.cc#Emit | binding.dpccp_orientation | covered | Links the costed split to operand normalization, unknown probe handling and the executable build choice. |
 
 ## Cardinality, cost and memory
 
 | Site | Source | Rules | Status | Decision and remaining gap |
 | --- | --- | --- | --- | --- |
-| cost.overlap_scan | plan/join_statistics.cc#ReserveOverlapScan | - | silent | Checks the part and statement row budgets before allowing or deferring an overlap scan. Remaining capacity and refusals are absent. |
-| cost.domain | plan/join_statistics.cc#ColumnDomain | - | silent | Uses valid part bounds to cap an integer span by non-null rows or falls back to distinct counts. Missing hints and invalid ranges are absent. |
-| cost.predicate | plan/join_statistics.cc#PredicateRows | - | silent | Estimates comparisons and IN lists from bounds and domains or applies predicate-specific defaults. The selected formula and discarded values are absent. |
-| cost.filter | plan/join_statistics.cc#FilteredScanRows | - | silent | Uses the strongest filter or combines discrete restrictions on distinct domains. No record explains which estimates were treated as correlated. |
-| cost.operator_rows | plan/join_statistics.cc#RowsOf | - | silent | Derives output counts from scans, stored join estimates, children or set operation bounds. The derivation and propagation of unknown counts are absent. |
-| cost.group_rows | plan/join_statistics.cc#GroupedRows | - | silent | Caps products of group domains by input rows, accounts for nulls and avoids double counting aliases. Missing or inexact source bounds are absent. |
-| cost.subset_rows | plan/join_cost.cc#SubsetRows | - | silent | Combines the strongest divisors per pair in fixed relation order and handles unknown inputs and empty domains. The contributing keys and intermediate counts are absent. |
-| cost.join_rows | plan/join_cost.cc#JoinRowsOf | - | silent | Uses the strongest crossing divisor to estimate an executable join. The winning key and lower bound on nonempty estimates are absent. |
-| cost.build_side | plan/join_cost.cc#ChooseBuildSide | - | silent | Switches to a left build only above the configured ratio. No local record distinguishes ties, unknown estimates or the threshold comparison. |
-| cost.work | plan/join_cost.cc#StepCost | - | silent | Prices the build, live fields, output and gathering. Individual charges and the comparison discount are absent. |
-| cost.build_memory | plan/join_memory.h#JoinBuildBytes | - | silent | Estimates stored rows, keyed or unkeyed overhead and match tracking. The breakdown and treatment of unknown rows are absent. |
-| cost.peak_memory | plan/join_memory.h#CombineJoinMemory | - | silent | Combines the probe window, overlapping child builds and retained memory. The individual charges and the stage that sets the peak are absent. |
-| cost.memory_dominance | plan/join_memory.h#DominatesJoinOrder | - | silent | Tests whether memory can be ignored or both peak and retained bytes must improve or tie. The active comparison is absent. |
-| cost.preference | plan/join_memory.h#BetterJoinOrder | - | silent | Prefers a plan that fits, then strictly lower work, keeping the incumbent on ties. Individual comparisons are absent here. |
+| cost.overlap_scan | plan/join_statistics.cc#ReserveOverlapScan | statistics.overlap_scan | covered | Reports requested rows and parts, available budgets and the reason a scan proceeds or is deferred. |
+| cost.domain | plan/join_statistics.cc#ColumnDomain | statistics.column_range statistics.column_domain | covered | Reports range validity, the first failing part, non-null counts, capped spans and distinct-count fallbacks without exposing extrema. |
+| cost.predicate | plan/join_statistics.cc#PredicateRows | statistics.selectivity | covered | Identifies the comparison or list formula, defaults, eligible values and estimated rows without exposing literals. |
+| cost.filter | plan/join_statistics.cc#FilteredScanRows | statistics.filter_factor statistics.filter_rows | covered | Shows the strongest restriction, correlated domains, the factors multiplied across distinct domains and the final cap. |
+| cost.operator_rows | plan/join_statistics.cc#RowsOf | statistics.operator_rows statistics.set_rows | covered | Reports scan, join and child estimates, set operation bounds and where counts become unknown. |
+| cost.group_rows | plan/join_statistics.cc#GroupedRows | statistics.group_key statistics.group_rows | covered | Shows the source of each domain, alias reuse, null allowance, missing bounds and the cap by input rows. |
+| cost.subset_rows | plan/join_cost.cc#SubsetRows | cost.subset_key cost.subset_input cost.subset_rows | covered | Identifies the strongest divisor per relation pair and shows the running estimate in input order, including empty and unknown inputs. |
+| cost.join_rows | plan/join_cost.cc#JoinRowsOf | cost.join_rows | covered | Reports the crossing divisor and controlling key, product, nonempty floor or empty result. Marks use of a representative uniform key. |
+| cost.build_side | plan/join_cost.cc#ChooseBuildSide | cost.build_side | covered | Compares row estimates against the strict build threshold with the configured ratio in hundredths. Distinguishes unknown estimates and ties. |
+| cost.work | plan/join_cost.cc#StepCost | cost.work | covered | Breaks down the step cost into build, output, live field and gathering charges with any comparison discount. |
+| cost.build_memory | plan/join_memory.h#JoinBuildBytes | cost.build_memory | covered | Shows stored rows and width, row references, hash state, match tracking and the treatment of unknown rows. |
+| cost.peak_memory | plan/join_memory.h#CombineJoinMemory | cost.probe_memory cost.peak_memory | covered | Reports window and match storage, retained child state and overlapping builds. Identifies the stage that sets the peak. |
+| cost.memory_dominance | plan/join_memory.h#DominatesJoinOrder | cost.memory_dominance | covered | Compares work, peak and retained bytes for a pair of alternatives and explains when memory can be ignored. |
+| cost.preference | plan/join_memory.h#BetterJoinOrder | cost.preference | covered | Reports both costs, peaks, the limit and fit decisions. A tie keeps the incumbent. |
 
 ## Region traversal and join legality
 
@@ -331,7 +331,7 @@ survived. In particular, check `sharing.trial` and `planning.attempt` before ass
 | search.extraction | plan/join_region.cc#Visit | - | silent | Follows direct aliases and eligible scalar copies while collecting vertices. No event names the projection boundary or input beyond the limit. |
 | search.mark_dependencies | plan/join_region.cc#Join | - | silent | Rejects mark keys and anchors each residual mark consumer to its producer’s full matching input. The precise dependency is absent. |
 | search.input_safety | plan/inner_join_inputs.cc#Input | - | silent | Accepts safe filters and deterministic computations while rejecting opaque inputs. No local record identifies the expression that blocks reordering. |
-| search.input_domains | plan/inner_join_inputs.cc#SetDomains | - | silent | Propagates domains through supported sources and drops null-equal estimates without a non-null proof. The specific proof or discarded domain is absent. |
+| search.input_domains | plan/inner_join_inputs.cc#SetDomains | statistics.input_domain statistics.key_domains | covered | Reports domain sources through scans, grouping and copied columns, plus non-null evidence for null-equal keys. |
 | search.scalar_proof | plan/inner_join_inputs.cc#Scalar | - | silent | Checks one-row sources, grouping key coverage and supported total aggregates. No event identifies the missing key or unsupported call. |
 | search.rotations | plan/join_conflicts.cc#BlocksBothRotations | - | silent | Tests which joins may rotate past FULL, mark, null-aware or scalar operators. The operator pair and failed law are absent. |
 | search.eligibility | plan/join_conflicts.cc#Eligibility | - | silent | Checks associativity including null rejection for LEFT joins, closes dependencies and removes implications satisfied by endpoints. Proofs and absorbed conflicts are absent. |
@@ -348,19 +348,19 @@ survived. In particular, check `sharing.trial` and `planning.attempt` before ass
 | search.discovery | plan/dphyp.cc#Grow | - | silent | Uses minimal reachable far endpoints and charges subset expansion against the work budget. Redundant neighbors and the exact operation at exhaustion are absent. |
 | search.work_memo | plan/dphyp.cc#Retain | dphyp.memo | covered | Reports oriented splits, candidate and incumbent costs, insertions, improvements, ties, higher costs and entry limit failures. |
 | search.work_winner | plan/dphyp.cc#Solve | dphyp.winner | covered | Reports the final full-set split and winning work estimate. |
-| search.inner_graph | plan/inner_join_search.cc#TraceEdges | dphyp.hyperedge | partial | Reports written and inferred keys, domains, null matching and residual endpoints. The derivation of each inferred equality is absent. |
-| search.residuals | plan/inner_join_search.cc#Collect | - | silent | Rejects unsafe residuals and anchors constants or single-input predicates at the original split. The reason for each anchor is absent. |
-| search.inner_strategy | plan/inner_join_search.cc#SearchInnerRegion | - | silent | Checks whether every order fits and whether constant rows allow a fixed build. The bounds and the unlimited search shortcut that skips reconstruction are absent. |
+| search.inner_graph | plan/inner_join_search.cc#TraceEdges | dphyp.hyperedge | covered | Reports keys, null matching, domains and residual endpoints. Match column pairs with binding.equivalent_key in the region to follow equality inference. |
+| search.residuals | plan/inner_join_search.cc#Collect | dphyp.residual_anchor | covered | Explains unsafe residuals and why constants or single-input predicates stay at their original split. |
+| search.inner_strategy | plan/inner_join_search.cc#SearchInnerRegion | cost.memory_bound cost.fixed_build cost.reprice | covered | Reports the bound for all orders, the proof for a fixed build and when work alone can rule out reconstruction. |
 | search.inner_memo | plan/inner_join_search.cc#Retain | dphyp.memo dphyp.evict | covered | Reports insertions, dominance, evictions and capacity failures with candidate links, build choice, rows, work, peak and retained bytes. |
-| search.inner_winner | plan/inner_join_search.cc#Solve | dphyp.winner | partial | Reports the chosen candidate, cost and peak. The comparison against each other complete plan is absent. |
-| search.inner_build | plan/inner_join_search.cc#Build | dphyp.reconstruct | partial | Reports the executable split, build, rows and repricing. Reasons for omitting redundant keys or assigning residuals to this step are absent. |
+| search.inner_winner | plan/inner_join_search.cc#Solve | dphyp.winner | covered | Identifies the best memo entry with cost and peak. Follow cost.preference for comparisons between complete alternatives. |
+| search.inner_build | plan/inner_join_search.cc#Build | dphyp.reconstruct dphyp.reconstruct_key dphyp.reconstruct_residual cost.inner_step | covered | Reports key independence, placement at the first split covering each residual, executable build and repriced steps. |
 | search.directed_graph | plan/directed_join_search.cc#TraceEdges | dphyp.hyperedge dphyp.conflict | covered | Reports operator endpoints, reads, fixed right inputs, key count, residual presence and outstanding trigger and required masks. |
-| search.directed_proofs | plan/directed_join_search.cc#Prepare | - | silent | Suppresses domains across null padding and checks witness statistics, residual safety and connectivity. The specific missing proof is absent. |
-| cost.witness_rows | plan/directed_join_search.cc#Survivors | - | silent | Derives SEMI and ANTI counts from witness coverage and accounts for null-aware rejection. The controlling key and null evidence are absent. |
+| search.directed_proofs | plan/directed_join_search.cc#Prepare | cost.directed_proof | covered | Reports suppression across null padding, missing witness statistics, residual safety and connectivity. |
+| cost.witness_rows | plan/directed_join_search.cc#Survivors | cost.witness_rows cost.directed_rows cost.directed_work cost.broadcast_memory | covered | Shows the controlling witness key, coverage and null evidence, survivor and padded row estimates, work charges and broadcast storage. |
 | search.directed_split | plan/directed_join_search.cc#Combine | dphyp.split | partial | Reports consumed operators, missing inputs, illegal orientations and split or live witnesses. The exact failing implication or live consumer is absent. |
 | search.directed_memo | plan/directed_join_search.cc#Retain | dphyp.memo dphyp.evict | covered | Links retained, rejected and evicted candidates to their children with operator use, visibility, orientation, streaming state, rows, work and memory. |
-| search.directed_winner | plan/directed_join_search.cc#Solve | dphyp.winner | partial | Reports the winning candidate, work and peak. The fit and work comparisons against other complete candidates are absent. |
-| search.directed_build | plan/directed_join_search.cc#Build | dphyp.reconstruct | partial | Reports operator, reversal, executable build, rows, cost and peak. The physical restriction or ratio threshold that forced the build side is absent. |
+| search.directed_winner | plan/directed_join_search.cc#Solve | dphyp.winner | covered | Identifies the best memo entry with work and peak. Follow cost.preference for fit and work comparisons by candidate. |
+| search.directed_build | plan/directed_join_search.cc#Build | dphyp.reconstruct cost.directed_build | covered | Reports reversal, build restrictions and ratio decisions alongside the reconstructed operator, rows, cost and peak. |
 
 ## Physical planning and operator selection
 

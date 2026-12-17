@@ -7,7 +7,6 @@
 #include <memory>
 #include <optional>
 #include <ranges>
-#include <span>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
@@ -253,18 +252,42 @@ int64_t GroupingCost(LogicalType type) {
   return kVarcharCost;  // an id this does not know, costed as the most expensive one it does
 }
 
+// Charge each grouping key once, with enough context to reconcile the two totals in partial_cost.
+void TraceGroupingCost(PlannerTrace* trace, const AggregatePlacement& placement, ColumnId column,
+                       const LogicalType* type, bool partial, int64_t charge) {
+  if (trace == nullptr) {
+    return;
+  }
+  std::string_view reason = partial ? "partial_key" : "final_key";
+  if (type == nullptr) {
+    reason = "unknown_type";
+  }
+  trace->Decision("placement", "grouping_width",
+                  type == nullptr ? TraceOutcome::kSkipped : TraceOutcome::kApplied, reason,
+                  {{"node_id", trace->NodeId(placement.aggregate)},
+                   {"join_id", trace->NodeId(placement.join)},
+                   {"column", std::to_underlying(column)},
+                   {"type", type == nullptr ? -1 : std::to_underlying(type->id())},
+                   {"width", type == nullptr ? 0 : type->width()},
+                   {"charge", charge}});
+}
+
 // The cost of grouping by a set of columns, or std::nullopt where any column's type is not among
 // `types` -- which a column computed above the candidate join is. A placement is admitted on this
 // quantity, so an unknown must withhold it rather than guess at it.
-std::optional<int64_t> GroupingCostOf(std::span<const ColumnId> columns,
-                                      const std::unordered_map<ColumnId, LogicalType>& types) {
+std::optional<int64_t> GroupingCostOf(const AggregatePlacement& placement,
+                                      const std::unordered_map<ColumnId, LogicalType>& types,
+                                      PlannerTrace* trace) {
   int64_t total = 0;
-  for (const ColumnId column : columns) {
+  for (const ColumnId column : placement.pre_grouping) {
     const auto found = types.find(column);
     if (found == types.end()) {
+      TraceGroupingCost(trace, placement, column, nullptr, true, -1);
       return std::nullopt;
     }
-    total += GroupingCost(found->second);
+    const auto charge = GroupingCost(found->second);
+    TraceGroupingCost(trace, placement, column, &found->second, true, charge);
+    total += charge;
   }
   return total;
 }
@@ -291,12 +314,12 @@ bool MuchNarrower(const AggregatePlacement& placement) {
 // ranked, and a LEFT JOIN unit's by ADR 0022's rule 3), else one computed the same way rule 3 does:
 // the inputs multiplied over the larger of the two key domains, and never below the preserved side
 // for an outer join.
-std::optional<int64_t> JoinRows(const JoinNode& join) {
+std::optional<int64_t> JoinRows(const JoinNode& join, PlannerTrace* trace) {
   if (join.estimate.has_value()) {
     return join.estimate;
   }
-  const std::optional<int64_t> left = EstimateRows(*join.left);
-  const std::optional<int64_t> right = EstimateRows(*join.right);
+  const std::optional<int64_t> left = EstimateRows(*join.left, trace);
+  const std::optional<int64_t> right = EstimateRows(*join.right, trace);
   if (!left.has_value() || !right.has_value()) {
     return std::nullopt;
   }
@@ -313,7 +336,7 @@ std::optional<int64_t> JoinRows(const JoinNode& join) {
   int64_t divisor = 1;
   for (const auto& [node, ids] :
        {std::pair(join.left.get(), &on_left), std::pair(join.right.get(), &on_right)}) {
-    for (const std::optional<int64_t>& domain : EachDistinctValues(*node, *ids)) {
+    for (const std::optional<int64_t>& domain : EachDistinctValues(*node, *ids, {}, trace)) {
       if (domain.has_value()) {
         divisor = std::max(divisor, *domain);
       }
@@ -335,11 +358,29 @@ struct LookupSlice {
 };
 
 std::optional<LookupSlice> EstimateLookupSlice(const LogicalNode& input,
-                                               std::span<const ColumnId> group_keys) {
-  const auto* join = std::get_if<JoinNode>(&input);
-  if (join == nullptr || join->kind != JoinKind::kInner || join->keys.size() != 1 ||
-      !join->residual.empty() || join->keys.front().null_equal) {
+                                               const AggregatePlacement& placement,
+                                               PlannerTrace* trace) {
+  const auto reject = [&](std::string_view reason, std::optional<bool> fact_left = std::nullopt,
+                          int64_t lookup_rows = -1, int64_t fact_rows = -1) {
+    if (trace != nullptr) {
+      trace->Decision("placement", "lookup_slice", TraceOutcome::kRejected, reason,
+                      {{"node_id", trace->NodeId(placement.aggregate)},
+                       {"join_id", trace->NodeId(placement.join)},
+                       {"fact_left", fact_left ? static_cast<int>(*fact_left) : -1},
+                       {"lookup_rows", lookup_rows},
+                       {"fact_rows", fact_rows}});
+    }
     return std::nullopt;
+  };
+  const auto* join = std::get_if<JoinNode>(&input);
+  if (join == nullptr || join->kind != JoinKind::kInner) {
+    return reject("requires_inner_join");
+  }
+  if (join->keys.size() != 1 || !join->residual.empty()) {
+    return reject(join->keys.size() != 1 ? "key_count" : "residual");
+  }
+  if (join->keys.front().null_equal) {
+    return reject("null_equal");
   }
   const auto& key = join->keys.front();
   const auto field = [](const ScanNode* scan, ColumnId id) -> std::optional<int> {
@@ -358,14 +399,15 @@ std::optional<LookupSlice> EstimateLookupSlice(const LogicalNode& input,
     if (fact == nullptr || filter == nullptr) {
       continue;
     }
+    // A scan opposite a filter fixes the orientation. The reverse cannot also match.
     const auto fixed = std::ranges::find_if(filter->predicates, IsIntegerOrDateEquality);
     if (fixed == filter->predicates.end()) {
-      continue;
+      return reject("no_fixed_key", fact_left);
     }
     const Predicate& predicate = *fixed;
     const auto& column = predicate.column;
-    if (!column || !std::ranges::contains(group_keys, column->id)) {
-      continue;
+    if (!column || !std::ranges::contains(placement.pre_grouping, column->id)) {
+      return reject("fixed_key_not_grouped", fact_left);
     }
     const ColumnId fixed_key = column->id;
     // A broader IN pushed into the producer can sit beside the reader's exact equality.
@@ -377,7 +419,7 @@ std::optional<LookupSlice> EstimateLookupSlice(const LogicalNode& input,
                            value.value == predicate.constant.value;
                   }));
         })) {
-      continue;
+      return reject("other_predicates", fact_left);
     }
     const auto* lookup = std::get_if<ScanNode>(filter->input.get());
     const auto& fact_key = fact_left ? key.left : key.right;
@@ -385,48 +427,76 @@ std::optional<LookupSlice> EstimateLookupSlice(const LogicalNode& input,
     const auto fact_field = field(fact, fact_key.id);
     const auto lookup_field = field(lookup, lookup_key.id);
     const auto filter_field = field(lookup, fixed_key);
-    if (!fact_field || !lookup_field || !filter_field || fact_key.type != lookup_key.type ||
+    if (!fact_field || !lookup_field || !filter_field) {
+      return reject("unknown_field", fact_left);
+    }
+    if (fact_key.type != lookup_key.type ||
         (!IsInteger(fact_key.type) && fact_key.type != LogicalType::kDate) ||
         fact_key.type == LogicalType::kHugeInt) {
-      continue;
+      return reject("unsupported_key_type", fact_left);
     }
     const auto lookup_rows = lookup->table->exact_row_count();
     const auto fact_rows = fact->table->exact_row_count();
-    if (!lookup_rows || !fact_rows || *lookup_rows <= 0 || *lookup_rows >= *fact_rows) {
-      continue;
+    if (!lookup_rows || !fact_rows) {
+      return reject("unknown_rows", fact_left, lookup_rows.value_or(-1), fact_rows.value_or(-1));
     }
-    const auto lookup_range = ColumnRangeOf(*lookup->table, *lookup_field);
-    if (!lookup_range.exact || !lookup_range.min || !lookup_range.max ||
-        lookup_range.non_null != *lookup_rows ||
-        *lookup_range.min < std::numeric_limits<int64_t>::min() ||
+    if (*lookup_rows <= 0 || *lookup_rows >= *fact_rows) {
+      return reject("lookup_size", fact_left, *lookup_rows, *fact_rows);
+    }
+    const auto lookup_range = ColumnRangeOf(*lookup->table, *lookup_field, trace);
+    if (!lookup_range.exact || !lookup_range.min || !lookup_range.max) {
+      return reject("unknown_lookup_range", fact_left);
+    }
+    if (lookup_range.non_null != *lookup_rows) {
+      return reject("nullable_lookup", fact_left);
+    }
+    if (*lookup_range.min < std::numeric_limits<int64_t>::min() ||
         *lookup_range.max > std::numeric_limits<int64_t>::max() ||
         *lookup_range.max - *lookup_range.min + 1 != Int128{*lookup_rows}) {
-      continue;
+      return reject("lookup_not_dense", fact_left, *lookup_rows, *fact_rows);
     }
-    const auto fact_range = ColumnRangeOf(*fact->table, *fact_field);
-    if (!fact_range.exact || !fact_range.min || !fact_range.max ||
-        *fact_range.min < *lookup_range.min || *fact_range.max > *lookup_range.max) {
-      continue;
+    const auto fact_range = ColumnRangeOf(*fact->table, *fact_field, trace);
+    if (!fact_range.exact || !fact_range.min || !fact_range.max) {
+      return reject("unknown_fact_range", fact_left);
+    }
+    if (*fact_range.min < *lookup_range.min || *fact_range.max > *lookup_range.max) {
+      return reject("fact_outside_lookup", fact_left);
     }
     const Int128 fact_span = *fact_range.max - *fact_range.min + 1;
     if (fact_span >= Int128{*lookup_rows}) {
-      continue;
+      return reject("fact_not_narrower", fact_left, *lookup_rows, *fact_rows);
     }
-    const auto filter_range = ColumnRangeOf(*lookup->table, *filter_field);
-    const auto domain = ColumnDomain(*lookup->table, *filter_field, filter_range);
+    const auto filter_range = ColumnRangeOf(*lookup->table, *filter_field, trace);
+    const auto domain = ColumnDomain(*lookup->table, *filter_field, filter_range, trace);
     if (!filter_range.exact || !domain) {
-      continue;
+      return reject("unknown_filter_domain", fact_left);
     }
-    const int64_t selected = PredicateRows(*lookup_rows, predicate, filter_range, domain);
+    const int64_t selected = PredicateRows(*lookup_rows, predicate, filter_range, domain, trace);
     if (selected <= 0 || Int128{selected} >= fact_span) {
-      continue;
+      return reject(selected <= 0 ? "nothing_selected" : "selection_not_narrower", fact_left);
     }
-    return LookupSlice{
-        .fixed_key = fixed_key,
-        .estimated_rows = Int128ToInt64(Int128{fact_range.non_null} * selected / fact_span)
-                              .value_or(kLargestRows)};
+    const auto rows =
+        Int128ToInt64(Int128{fact_range.non_null} * selected / fact_span).value_or(kLargestRows);
+    if (trace != nullptr) {
+      const auto before = placement.rows_below.value_or(-1);
+      trace->Decision("placement", "lookup_slice",
+                      rows > before ? TraceOutcome::kApplied : TraceOutcome::kRejected,
+                      rows > before ? "selected_fraction" : "no_increase",
+                      {{"node_id", trace->NodeId(placement.aggregate)},
+                       {"join_id", trace->NodeId(placement.join)},
+                       {"fact_left", fact_left},
+                       {"fixed_key", std::to_underlying(fixed_key)},
+                       {"fact_rows", *fact_rows},
+                       {"lookup_rows", *lookup_rows},
+                       {"fact_non_null", fact_range.non_null},
+                       {"fact_span", SaturatedEstimate(fact_span)},
+                       {"selected", selected},
+                       {"before", before},
+                       {"rows", rows}});
+    }
+    return LookupSlice{.fixed_key = fixed_key, .estimated_rows = rows};
   }
-  return std::nullopt;
+  return reject("requires_scan_and_filter");
 }
 
 // Whether the gate admits a placement: both of the two arguments for one, and nothing else. Asked
@@ -663,33 +733,40 @@ std::optional<AggregatePlacement> PlacementAt(const LogicalNodePtr& node,
   }
   for (const BoundColumn& grouping : aggregate->keys) {
     types.emplace(grouping.id, grouping.type);
-    out.grouping_cost += GroupingCost(grouping.type);
+    const auto charge = GroupingCost(grouping.type);
+    TraceGroupingCost(trace, out, grouping.id, &grouping.type, false, charge);
+    out.grouping_cost += charge;
   }
-  out.pre_grouping_cost = GroupingCostOf(out.pre_grouping, types);
+  out.pre_grouping_cost = GroupingCostOf(out, types, trace);
   // The estimates the gate judges on, and then the verdict.
   const LogicalNodePtr& aggregated_side = left_aggregated ? join.left : join.right;
-  out.rows_now = JoinRows(join);
+  out.rows_now = JoinRows(join, trace);
   // The partial runs after the input's filters. Use the same filtered count that the binder
   // used for the join output, since EstimateRows reads through filters.
   if (!left_aggregated && join.estimate.has_value()) {
     out.rows_below = join.right_input_estimate;
   }
   if (!out.rows_below.has_value()) {
-    out.rows_below = EstimateRows(*aggregated_side);
+    out.rows_below = EstimateRows(*aggregated_side, trace);
   }
-  out.groups = DistinctValues(*aggregated_side, out.pre_grouping);
+  out.groups = DistinctValues(*aggregated_side, out.pre_grouping, trace);
   if (Judge(out) == AggregatePlacement::Verdict::kNoReduction && join.kind == JoinKind::kInner &&
-      out.rows_below && *out.rows_below > 0 && out.rows_now && SafePartial(*aggregate)) {
-    if (const auto slice = EstimateLookupSlice(*aggregated_side, out.pre_grouping);
-        slice && slice->estimated_rows > *out.rows_below) {
-      auto domains = EachDistinctValues(*aggregated_side, out.pre_grouping);
+      out.rows_below && *out.rows_below > 0 && out.rows_now) {
+    if (!SafePartial(*aggregate)) {
+      if (trace != nullptr) {
+        trace->Decision("placement", "lookup_slice", TraceOutcome::kRejected, "unsafe_partial",
+                        {{"node_id", trace->NodeId(node)}, {"join_id", trace->NodeId(out.join)}});
+      }
+    } else if (const auto slice = EstimateLookupSlice(*aggregated_side, out, trace);
+               slice && slice->estimated_rows > *out.rows_below) {
+      auto domains = EachDistinctValues(*aggregated_side, out.pre_grouping, {}, trace);
       const auto at = std::ranges::find(out.pre_grouping, slice->fixed_key);
       domains[Narrow<std::size_t>(at - out.pre_grouping.begin())] = 1;
       out.rows_now = Int128ToInt64(Int128{*out.rows_now} * slice->estimated_rows / *out.rows_below)
                          .value_or(kLargestRows);
       out.rows_below = slice->estimated_rows;
       out.filtered_lookup = true;
-      out.groups = GroupCountFromDomains(domains, out.rows_below);
+      out.groups = GroupCountFromDomains(domains, out.rows_below, trace);
     }
   }
   out.verdict = Judge(out);

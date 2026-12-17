@@ -13,6 +13,8 @@
 
 namespace antb1::plan {
 
+class PlannerTrace;
+
 // A column can leave a subset once all consumers inside the join block have run.
 struct JoinCostColumn {
   std::size_t relation = 0;
@@ -43,12 +45,14 @@ struct JoinCostInputs {
 // build side reads a join's rows the other way (ADR 0026's C5). It is public so that a test can
 // check the search's choice against every other order of the same graph.
 int64_t SubsetRows(std::span<const JoinRelation> relations, std::span<const JoinEdge> edges,
-                   RelationSet set);
+                   RelationSet set, PlannerTrace* trace = nullptr);
 
 // Conservative estimate carried by an executable step. Only the strongest crossing divisor
 // counts, even when the search could multiply several independent divisors.
+// In the uniform shortcut, crossing contains one representative of all equivalent key costs.
 int64_t JoinRowsOf(std::span<const JoinEdge> edges, int64_t left, int64_t right,
-                   std::span<const std::size_t> crossing);
+                   std::span<const std::size_t> crossing, PlannerTrace* trace = nullptr,
+                   bool uniform = false);
 
 // Building the preserved side of a LEFT join requires match tracking and
 // a second emission phase. Both the binder and the logical search require 2x.
@@ -62,7 +66,8 @@ inline constexpr int64_t kPreservedBuildRatio = 200;
 // that turns out to be large is the mistake the rule exists to avoid. A ratio below 100 is a
 // programming error. One function so that the order's rule and the unnesting pass's cannot drift.
 BuildSide ChooseBuildSide(const std::optional<int64_t>& left, const std::optional<int64_t>& right,
-                          int64_t build_side_ratio = kBuildSideRatio);
+                          int64_t build_side_ratio = kBuildSideRatio,
+                          PlannerTrace* trace = nullptr);
 
 // Incremental cost of an inner join when no payload information is available.
 int64_t RowJoinCost(int64_t left, int64_t right, int64_t output);
@@ -72,15 +77,18 @@ int64_t RowJoinCost(int64_t left, int64_t right, int64_t output);
 class JoinCostModel {
  public:
   JoinCostModel(std::span<const JoinRelation> relations, std::span<const JoinEdge> edges,
-                JoinCostInputs inputs = {});
+                JoinCostInputs inputs = {}, PlannerTrace* trace = nullptr);
 
-  [[nodiscard]] int64_t Rows(JoinMask set);
+  [[nodiscard]] int64_t Rows(JoinMask set, PlannerTrace* trace = nullptr);
   // Bytes of columns still read above the subset, excluding row references.
   [[nodiscard]] int64_t PayloadBytes(const RelationSet& set) const;
   // Excludes child costs. Use the same input order as the candidate, including on row ties.
   // An existing tree or an emitted step already has a concrete build side.
+  // A non-null trace overrides the model's search recorder, so input and winning
+  // steps can be explained at decision level without emitting every candidate.
   [[nodiscard]] int64_t StepCost(JoinMask left, JoinMask right,
-                                 std::optional<BuildSide> side = std::nullopt);
+                                 std::optional<BuildSide> side = std::nullopt,
+                                 PlannerTrace* trace = nullptr);
 
  private:
   struct SubsetCost {
@@ -93,6 +101,7 @@ class JoinCostModel {
   std::span<const JoinRelation> relations_;
   std::span<const JoinEdge> edges_;
   JoinCostInputs inputs_;
+  PlannerTrace* trace_;
   std::vector<int64_t> rows_;
   std::vector<SubsetCost> costs_;
 };

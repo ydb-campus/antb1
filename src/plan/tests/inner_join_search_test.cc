@@ -24,6 +24,7 @@
 #include "../join_statistics.h"
 #include "../post_unnesting_search.h"
 #include "plan_test_util.h"
+#include "trace_test_util.h"
 
 namespace antb1::plan {
 namespace {
@@ -332,6 +333,59 @@ TEST(InnerJoinSearchTest, KeepsACostlierChildToFitAnOverlappingBuild) {
   EXPECT_EQ(replay.input_peak_bytes, chosen.best_peak_bytes);
   EXPECT_EQ(replay.root, chosen.root);
 
+  // The trace explains why the more expensive candidate wins, including
+  // the exact one-byte-sensitive peak. Only search traces enumerate losers.
+  for (const auto level : {TraceLevel::kSummary, TraceLevel::kDecisions, TraceLevel::kSearch}) {
+    testing::TraceRecorder sink;
+    PlannerTrace trace(sink, {.level = level});
+    trace.Start();
+    trace.SetRegion(3);
+    RowEstimates traced_estimates(&trace);
+    const auto traced = SearchInnerJoins(root, traced_estimates, kBuildSideRatio, limits);
+    trace.Finish(true);
+    EXPECT_EQ(traced.search, chosen.search);
+    EXPECT_EQ(traced.input_cost, chosen.input_cost);
+    EXPECT_EQ(traced.best_cost, chosen.best_cost);
+    EXPECT_EQ(traced.best_peak_bytes, chosen.best_peak_bytes);
+    EXPECT_EQ(traced.work, chosen.work);
+    EXPECT_EQ(traced.entries, chosen.entries);
+    EXPECT_EQ(traced.pairs, chosen.pairs);
+    EXPECT_EQ(Explain(LogicalPlan{.root = traced.root}), Explain(LogicalPlan{.root = chosen.root}));
+    const auto* comparison = sink.Find("preference", "only_candidate_fits");
+    EXPECT_EQ(sink.Find("memory_dominance") != nullptr, level == TraceLevel::kSearch);
+    EXPECT_EQ(sink.Find("inner_step", "candidate") != nullptr, level == TraceLevel::kSearch);
+    if (level == TraceLevel::kSummary) {
+      EXPECT_EQ(comparison, nullptr);
+      EXPECT_EQ(sink.Find("work"), nullptr);
+      continue;
+    }
+    EXPECT_NE(sink.Find("memory_bound", "needs_frontier"), nullptr);
+    EXPECT_NE(sink.Find("reprice", "need_peak"), nullptr);
+    EXPECT_NE(sink.Find("inner_step", "input"), nullptr);
+    EXPECT_NE(sink.Find("inner_step", "reconstructed"), nullptr);
+    EXPECT_NE(sink.Find("work", "rows"), nullptr);
+    ASSERT_NE(comparison, nullptr);
+    EXPECT_TRUE(std::ranges::any_of(sink.events, [&](const TraceEvent& e) {
+      return e.rule == "preference" && e.reason == "only_candidate_fits" && e.region_id == 3 &&
+             testing::Fact(e, "incumbent_cost") == chosen.input_cost &&
+             testing::Fact(e, "cost") == chosen.best_cost &&
+             testing::Fact(e, "peak_bytes") == chosen.best_peak_bytes &&
+             testing::Fact(e, "incumbent_peak") == chosen.input_peak_bytes &&
+             testing::Fact(e, "limit") == limits.memory_limit;
+    }));
+    if (level == TraceLevel::kSearch) {
+      const auto* step = sink.Find("inner_step", "candidate");
+      ASSERT_NE(step, nullptr);
+      const auto candidate = testing::Fact(*step, "candidate").value_or(0);
+      ASSERT_GT(candidate, 0);
+      EXPECT_TRUE(std::ranges::any_of(sink.events, [&](const TraceEvent& e) {
+        return e.rule == "memo" && testing::Fact(e, "candidate") == candidate &&
+               testing::Fact(e, "cost") == testing::Fact(*step, "cost") &&
+               testing::Fact(e, "peak_bytes") == testing::Fact(*step, "peak_bytes");
+      }));
+    }
+  }
+
   // One byte less requires a different, more expensive order.
   limits.memory_limit = 6159;
   const auto tighter = search(root);
@@ -456,6 +510,76 @@ TEST(InnerJoinSearchTest, SizesProbeWindowsAndMatchBitsWithoutOverflow) {
   EXPECT_EQ(CombineJoinMemory({}, {.peak = kMax, .retained = 1}, kMax, 1).retained, kMax);
 }
 
+TEST(InnerJoinSearchTest, TraceSeparatesBuildStorageProbeWindowsAndPeakStages) {
+  testing::TraceRecorder sink;
+  PlannerTrace trace(sink);
+  trace.Start();
+  const JoinCostTrace context{.trace = &trace, .left = 3, .right = 4};
+  EXPECT_EQ(JoinBuildBytes(65, 8, JoinKind::kFull, BuildSide::kRight, true, context), 2616);
+  EXPECT_EQ(JoinBuildBytes(65, 8, JoinKind::kInner, BuildSide::kRight, false, context), 1040);
+  EXPECT_EQ(JoinBuildBytes(std::nullopt, 8, JoinKind::kInner, BuildSide::kRight, true, context),
+            std::numeric_limits<int64_t>::max());
+  EXPECT_EQ(JoinProbeBytes(1, 200, 8, JoinKind::kInner, BuildSide::kRight, true, 10, context), 168);
+  EXPECT_EQ(JoinProbeBytes(1, 200, 8, JoinKind::kSemi, BuildSide::kLeft, true, 10, context), 160);
+  EXPECT_EQ(JoinProbeBytes(1, 200, 8, JoinKind::kSemi, BuildSide::kRight, true, 10, context), 8);
+  const JoinMemory larger{.peak = 470, .retained = 210};
+  const JoinMemory smaller{.peak = 200, .retained = 180};
+  EXPECT_EQ(CombineJoinMemory(larger, smaller, 100, 10, context).peak, 470);
+  EXPECT_EQ(CombineJoinMemory(larger, smaller, 300, 10, context).peak, 510);
+  EXPECT_EQ(CombineJoinMemory(smaller, larger, 300, 10, context).peak, 770);
+  EXPECT_EQ(CombineJoinMemory(larger, smaller, 300, 40, context).peak, 520);
+  trace.Finish(true);
+  const auto* keyed = sink.Find("build_memory", "keyed");
+  ASSERT_NE(keyed, nullptr);
+  EXPECT_EQ(testing::Fact(*keyed, "reference_bytes"), 520);
+  EXPECT_EQ(testing::Fact(*keyed, "payload_bytes"), 520);
+  EXPECT_EQ(testing::Fact(*keyed, "hash_bytes"), 1560);
+  EXPECT_EQ(testing::Fact(*keyed, "match_bytes"), 16);
+  EXPECT_EQ(testing::Fact(*keyed, "build_bytes"), 2616);
+  EXPECT_NE(sink.Find("build_memory", "unknown_rows"), nullptr);
+  EXPECT_NE(sink.Find("build_memory", "unkeyed"), nullptr);
+  for (const auto* reason : {"matches_only", "concurrent", "separate_phases"}) {
+    EXPECT_NE(sink.Find("probe_memory", reason), nullptr) << reason;
+  }
+  for (const auto* reason : {"build_child", "build_overlap", "probe_setup", "steady_probe"}) {
+    const auto* event = sink.Find("peak_memory", reason);
+    ASSERT_NE(event, nullptr) << reason;
+    EXPECT_EQ(testing::Fact(*event, "left"), 3);
+    EXPECT_EQ(testing::Fact(*event, "right"), 4);
+  }
+}
+
+TEST(InnerJoinSearchTest, TraceExplainsWhichFrontierDimensionsMatter) {
+  testing::TraceRecorder sink;
+  PlannerTrace trace(sink, {.level = TraceLevel::kSearch});
+  trace.Start();
+  const JoinCostTrace context{.trace = &trace, .candidate = 4, .other = 5};
+  const JoinMemory a{.peak = 100, .retained = 80};
+  const JoinMemory b{.peak = 120, .retained = 60};
+  EXPECT_TRUE(DominatesJoinOrder(2, a, 3, b, std::nullopt, context));
+  EXPECT_TRUE(DominatesJoinOrder(2, a, 3, b, 119, context));
+  EXPECT_FALSE(DominatesJoinOrder(2, a, 3, b, 120, context));
+  EXPECT_FALSE(DominatesJoinOrder(2, b, 3, a, 120, context));
+  EXPECT_FALSE(DominatesJoinOrder(3, a, 2, b, 120, context));
+  EXPECT_TRUE(DominatesJoinOrder(2, a, 2, a, 120, context));
+  EXPECT_FALSE(BetterJoinOrder(1, 120, 2, 100, 119, context));
+  EXPECT_TRUE(BetterJoinOrder(1, 120, 2, 100, 120, context));
+  EXPECT_FALSE(BetterJoinOrder(2, 100, 1, 120, 99, context));
+  EXPECT_FALSE(BetterJoinOrder(2, 100, 2, 120, 120, context));
+  trace.Finish(true);
+  for (const auto* reason : {"higher_work", "work_only", "other_over_limit", "no_worse",
+                             "higher_peak", "higher_retained"}) {
+    const auto* event = sink.Find("memory_dominance", reason);
+    ASSERT_NE(event, nullptr) << reason;
+    EXPECT_EQ(testing::Fact(*event, "candidate"), 4);
+    EXPECT_EQ(testing::Fact(*event, "other"), 5);
+  }
+  EXPECT_NE(sink.Find("preference", "only_incumbent_fits"), nullptr);
+  EXPECT_NE(sink.Find("preference", "lower_work"), nullptr);
+  EXPECT_NE(sink.Find("preference", "higher_work"), nullptr);
+  EXPECT_NE(sink.Find("preference", "equal_cost"), nullptr);
+}
+
 TEST(InnerJoinSearchTest, TiedCostsKeepTheOriginalTree) {
   const auto ab = Join(Scan(kA, 5), Scan(kB, 5), kA, kB);
   const auto input = ResolveSubtreePositions(Join(ab, Scan(kC, 5), kB, kC));
@@ -473,6 +597,39 @@ TEST(InnerJoinSearchTest, TiedCostsKeepTheOriginalTree) {
   EXPECT_EQ(finite.root, input);
   EXPECT_EQ(finite.best_cost, finite.input_cost);
   EXPECT_GE(finite.best_peak_bytes, 0);
+  testing::TraceRecorder sink;
+  PlannerTrace trace(sink);
+  trace.Start();
+  RowEstimates observed(&trace);
+  EXPECT_EQ(SearchInnerJoins(input, observed).root, input);
+  trace.Finish(true);
+  EXPECT_NE(sink.Find("memory_bound", "unlimited"), nullptr);
+  EXPECT_NE(sink.Find("reprice", "no_work_saving"), nullptr);
+  EXPECT_EQ(sink.Find("inner_step", "reconstructed"), nullptr);
+}
+
+TEST(InnerJoinSearchTest, TraceLinksMemoryBoundToTheFixedBuildShortcut) {
+  for (const auto count :
+       {std::optional<int64_t>{}, std::optional<int64_t>{8}, std::optional<int64_t>{10}}) {
+    const auto ab = Join(Scan(kA, 10, 10), Scan(kB, 10, 10), kA, kB);
+    const auto input = ResolveSubtreePositions(Join(ab, Scan(kC, count, 10), kB, kC));
+    testing::TraceRecorder sink;
+    PlannerTrace trace(sink);
+    trace.Start();
+    RowEstimates estimates(&trace);
+    const auto result = SearchInnerJoins(input, estimates, kBuildSideRatio,
+                                         {.memory_limit = 100'000, .batch_size = 8});
+    trace.Finish(true);
+    ASSERT_EQ(result.search, DPhypStatus::kComplete);
+    if (!count) {
+      EXPECT_NE(sink.Find("memory_bound", "unknown_rows"), nullptr);
+      EXPECT_EQ(sink.Find("fixed_build"), nullptr);
+    } else {
+      EXPECT_NE(sink.Find("memory_bound", "all_fit"), nullptr);
+      EXPECT_NE(sink.Find("fixed_build", count == 10 ? "constant_rows" : "different_rows"),
+                nullptr);
+    }
+  }
 }
 
 TEST(InnerJoinSearchTest, OneSidedResidualCannotConnectC) {
@@ -564,10 +721,19 @@ TEST(InnerJoinSearchTest, AccountsForConstantsSingleInputAndRepeatedResidualsInO
            .type = LogicalType::kBoolean});
   abc.residual = {repeated, repeated, unknown};
   const auto input = ResolveSubtreePositions(std::make_shared<const LogicalNode>(std::move(abc)));
-  RowEstimates estimates;
+  testing::TraceRecorder sink;
+  PlannerTrace trace(sink, {.level = TraceLevel::kSearch});
+  trace.Start();
+  RowEstimates estimates(&trace);
   const auto result = SearchInnerJoins(input, estimates);
+  trace.Finish(true);
   ASSERT_NO_FATAL_FAILURE(ExpectWinner(input, result));
   const auto& root = Top(result.root);
+  for (const auto* reason : {"constant", "single_input", "requires_inputs"}) {
+    EXPECT_NE(sink.Find("residual_anchor", reason), nullptr);
+  }
+  EXPECT_NE(sink.Find("reconstruct_key", "already_implied"), nullptr);
+  EXPECT_NE(sink.Find("reconstruct_residual", "first_covering_split"), nullptr);
   EXPECT_EQ(root.keys.size(), 1U);
   ASSERT_EQ(root.residual.size(), 3U);
   EXPECT_TRUE(SameExpr(*root.residual[0], *unknown));
@@ -590,10 +756,20 @@ TEST(InnerJoinSearchTest, AllNullDomainsStillMatchOnInferredNullSafeKeys) {
   };
   const auto ab = Join(nulls(kA, 4), nulls(kB, 1000), kA, kB, true);
   const auto input = ResolveSubtreePositions(Join(ab, nulls(kC, 5), kB, kC, true));
-  RowEstimates estimates;
+  testing::TraceRecorder sink;
+  PlannerTrace trace(sink, {.level = TraceLevel::kSearch});
+  trace.Start();
+  RowEstimates estimates(&trace);
   const auto result = SearchInnerJoins(input, estimates);
+  trace.Finish(true);
   ASSERT_NO_FATAL_FAILURE(ExpectWinner(input, result));
   const auto& root = Top(result.root);
+  const auto* proof = sink.Find("key_domains", "nulls_can_match");
+  ASSERT_NE(proof, nullptr);
+  EXPECT_EQ(proof->outcome, TraceOutcome::kSkipped);
+  EXPECT_EQ(testing::Fact(*proof, "left_non_null"), 0);
+  EXPECT_EQ(testing::Fact(*proof, "right_non_null"), 0);
+  EXPECT_NE(sink.Find("equivalent_key", "inferred_key"), nullptr);
   EXPECT_EQ(root.estimate, 20'000);
   const auto& ac = Top(ChildContaining(root, kA));
   EXPECT_EQ(ac.estimate, 20);

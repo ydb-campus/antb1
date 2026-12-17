@@ -8561,13 +8561,13 @@ LogicalNodePtr SubqueryJoinNode(
     // every kind this builds -- the same bound ADR 0023's Path 1 keeps on the joins it makes.
     // Without it every pass above reads this join's rows as unknown, which is what kept ADR
     // 0023's semi-join reduction from seeing the one query it gains most on.
-    const std::optional<int64_t> left_rows = EstimateRows(*node);
+    const std::optional<int64_t> left_rows = EstimateRows(*node, options.trace);
     const bool flexible = Traits(join.kind).may_build_left;
     // A fixed build never needs the right estimate. Tracing must not trigger extra footer reads.
-    const auto right_rows = flexible ? EstimateRows(*join.right) : std::nullopt;
-    const BuildSide build = flexible
-                                ? ChooseBuildSide(left_rows, right_rows, options.build_side_ratio)
-                                : BuildSide::kRight;
+    const auto right_rows = flexible ? EstimateRows(*join.right, options.trace) : std::nullopt;
+    const BuildSide build =
+        flexible ? ChooseBuildSide(left_rows, right_rows, options.build_side_ratio, options.trace)
+                 : BuildSide::kRight;
     node = Make(JoinNode{.kind = join.kind,
                          .left = std::move(node),
                          .right = std::move(join.right),
@@ -10435,7 +10435,7 @@ std::optional<int64_t> Binder::FilteredRelationRows(std::size_t r) const {
   for (const Predicate& predicate : relations_[r].scan_filter) {
     const auto before = kept;
     if (!predicate.column.has_value()) {  // kFalse: no column, and it keeps no row
-      kept = PredicateRows(kept, predicate, ColumnRange{}, std::nullopt);
+      kept = PredicateRows(kept, predicate, ColumnRange{}, std::nullopt, options_.trace);
       if (auto* trace = options_.trace; trace != nullptr && trace->WantsDecisions()) {
         trace->Decision("statistics", "predicate_rows", TraceOutcome::kApplied, "constant_false",
                         {{"relation", r}, {"input_rows", before}, {"rows", kept}});
@@ -10454,7 +10454,7 @@ std::optional<int64_t> Binder::FilteredRelationRows(std::size_t r) const {
     }
     const int field = Narrow<int>(location->column);
     const auto& column = estimates_.Column(source->table, field);
-    kept = PredicateRows(kept, predicate, column.range, column.domain);
+    kept = PredicateRows(kept, predicate, column.range, column.domain, options_.trace);
     if (options_.trace != nullptr) {
       options_.trace->Decision("statistics", "predicate_rows", TraceOutcome::kApplied,
                                "scan_predicate",
@@ -11476,7 +11476,8 @@ LogicalNodePtr Binder::UnitNode(std::size_t u) {
   const BuildSide build =
       unit.kind == JoinKind::kLeft && !unit.keys.empty()
           ? ChooseBuildSide(left_rows, right_rows,
-                            std::max(kPreservedBuildRatio, options_.build_side_ratio))
+                            std::max(kPreservedBuildRatio, options_.build_side_ratio),
+                            options_.trace)
           : BuildSide::kRight;
   if (options_.trace != nullptr) {
     options_.trace->Decision(
@@ -13400,7 +13401,7 @@ arrow::Result<LogicalPlan> Bind(const sql::SelectStatement& stmt, const Catalog&
                                 const BindOptions& options) {
   const auto folded = FoldDateCasts(stmt, options.trace);
   ARROW_RETURN_NOT_OK(CheckSupported(folded, options.trace));
-  RowEstimates estimates;
+  RowEstimates estimates(options.trace);
   return BindFolded(folded, catalog, options, estimates);
 }
 
@@ -13437,7 +13438,7 @@ arrow::Result<LogicalPlan> BindAndOptimize(const sql::SelectStatement& stmt, con
     }
   }
   ARROW_RETURN_NOT_OK(supported);
-  RowEstimates estimates;
+  RowEstimates estimates(options.trace);
   auto mode = options;
   mode.join_search_details = details;
   using Clock = std::chrono::steady_clock;

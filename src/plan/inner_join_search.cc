@@ -117,7 +117,7 @@ struct InnerGraph {
   std::vector<JoinCostColumn> columns;
   std::size_t written_keys = 0;
 
-  void CloseEqualities() {
+  void CloseEqualities(PlannerTrace* trace) {
     // Keep a separate proof for each NULL mode, even in a mixed class. A generated
     // key gets its own id after all written predicates, including the residuals.
     for (const bool null_equal : {false, true}) {
@@ -128,7 +128,7 @@ struct InnerGraph {
         }
       }
       const auto written = group.size();
-      InferJoinEdges(group);
+      InferJoinEdges(group, trace);
       for (const auto& key : std::span(group).subspan(written)) {
         keys.push_back(key);
         graph.emplace_back(JoinVertex(key.a), JoinVertex(key.b), JoinPredicateId{spans.size()});
@@ -136,7 +136,7 @@ struct InnerGraph {
       }
     }
     for (auto& key : keys) {
-      inputs.SetDomains(key);
+      inputs.SetDomains(key, trace);
     }
   }
 
@@ -204,17 +204,31 @@ struct InnerGraph {
       for (std::size_t i = 0; i < op.residuals.size(); ++i) {
         const auto& expr = join.residual[i];
         const auto proof = CheckJoinExpression(expr, op.original, JoinExpression::kResidual, trace);
-        if (proof == ReorderProof::kVolatile) {
-          return JoinSearchReason::kVolatileExpression;
-        }
-        if (proof == ReorderProof::kUnsafe) {
-          return JoinSearchReason::kUnsafeResidual;
-        }
         const auto id = op.residuals[i].predicate;
         const auto reads = op.residuals[i].inputs;
         // A constant or a single-input test has no split of its own. Anchor it to
         // the smallest new subtree containing all inputs of the original operator.
         const JoinMask required = std::popcount(reads) < 2 ? op.left | op.right : reads;
+        if (trace != nullptr) {
+          const bool safe = proof == ReorderProof::kTotal;
+          std::string_view reason = "requires_inputs";
+          if (!safe) {
+            reason = proof == ReorderProof::kVolatile ? "volatile" : "may_fail";
+          } else if (std::popcount(reads) < 2) {
+            reason = reads == 0 ? "constant" : "single_input";
+          }
+          trace->Decision("dphyp", "residual_anchor",
+                          safe ? TraceOutcome::kApplied : TraceOutcome::kRejected, reason,
+                          {{"predicate", id.index},
+                           {"reads", reads},
+                           {"required", required},
+                           {"left", op.left},
+                           {"right", op.right}});
+        }
+        if (proof != ReorderProof::kTotal) {
+          return proof == ReorderProof::kVolatile ? JoinSearchReason::kVolatileExpression
+                                                  : JoinSearchReason::kUnsafeResidual;
+        }
         residuals.push_back(
             {.id = id, .required = required, .expr = MapColumns(expr, [&](ColumnExpr read) {
                                                read.id = region.SourceOf(read.id).source;
@@ -224,7 +238,7 @@ struct InnerGraph {
       }
     }
     written_keys = keys.size();
-    CloseEqualities();
+    CloseEqualities(trace != nullptr && trace->WantsSearch() ? trace : nullptr);
     for (const auto& residual : residuals) {
       Connect(residual);
     }
@@ -309,24 +323,41 @@ struct Pricing {
   }
 
   Estimate Combine(JoinMask a, JoinMask b, const Estimate& left, const Estimate& right,
-                   BuildSide side, std::span<const std::size_t> crossing) {
+                   BuildSide side, std::span<const std::size_t> crossing,
+                   const JoinCostTrace& context, std::string_view stage, bool uniform = false) {
     const bool first = side == BuildSide::kLeft;
     const auto& build = first ? left : right;
     const auto& probe = first ? right : left;
     const auto width = Width(first ? a : b);
-    const auto bytes = JoinBuildBytes(build.rows, width, JoinKind::kInner, side, !crossing.empty());
+    const auto bytes =
+        JoinBuildBytes(build.rows, width, JoinKind::kInner, side, !crossing.empty(), context);
     Estimate out;
     if (left.rows && right.rows) {
-      out.rows = JoinRowsOf(g.keys, *left.rows, *right.rows, crossing);
+      out.rows = JoinRowsOf(g.keys, *left.rows, *right.rows, crossing, context.trace, uniform);
     }
-    out.cost = SaturatedEstimate(Int128{left.cost} + right.cost + model.StepCost(a, b, side));
+    const auto step = model.StepCost(a, b, side, context.trace);
+    out.cost = SaturatedEstimate(Int128{left.cost} + right.cost + step);
     const auto window = JoinProbeBytes(probe.rows, out.rows, width, JoinKind::kInner, side,
-                                       !crossing.empty(), limits.batch_size);
-    out.memory = CombineJoinMemory(build.memory, probe.memory, bytes, window);
+                                       !crossing.empty(), limits.batch_size, context);
+    out.memory = CombineJoinMemory(build.memory, probe.memory, bytes, window, context);
+    if (context.trace != nullptr) {
+      context.trace->Decision("cost", "inner_step", TraceOutcome::kApplied, stage,
+                              {{"left", a},
+                               {"right", b},
+                               {"candidate", context.candidate},
+                               {"build_left", first},
+                               {"rows", out.rows.value_or(-1)},
+                               {"left_cost", left.cost},
+                               {"right_cost", right.cost},
+                               {"step_cost", step},
+                               {"cost", out.cost},
+                               {"peak_bytes", out.memory.peak},
+                               {"retained_bytes", out.memory.retained}});
+    }
     return out;
   }
 
-  Estimate Input() {
+  Estimate Input(PlannerTrace* trace) {
     std::vector<Estimate> estimates(widths.size());
     const auto& relations = g.inputs.relations;
     for (std::size_t i = 0; i < relations.size(); ++i) {
@@ -338,8 +369,9 @@ struct Pricing {
       for (auto& index : crossing) {
         index = next++;
       }
-      estimates[op.left | op.right] = Combine(op.left, op.right, estimates[op.left],
-                                              estimates[op.right], op.node().build, crossing);
+      estimates[op.left | op.right] =
+          Combine(op.left, op.right, estimates[op.left], estimates[op.right], op.node().build,
+                  crossing, {.trace = trace, .left = op.left, .right = op.right}, "input");
     }
     return estimates.back();
   }
@@ -347,28 +379,56 @@ struct Pricing {
   // Every legal split has a key and preserves the same M rows. The
   // executor builds on the right, even if the subset model discounts
   // several independent equalities and predicts a smaller left input.
-  bool ConstantRows() const {
+  bool ConstantRows(PlannerTrace* trace) const {
     const auto rows = g.inputs.relations.front().rows;
-    return rows.value_or(0) > 0 && g.keys.size() == g.graph.size() &&
-           std::ranges::all_of(g.inputs.relations,
-                               [&](const JoinRelation& r) { return r.rows == rows; }) &&
-           std::ranges::all_of(g.keys, [&](const JoinEdge& key) {
-             const auto a = key.a_domain.value_or(1);
-             const auto b = key.b_domain.value_or(1);
-             return a > 0 && b > 0 && std::max(a, b) == rows;
-           });
+    const auto verdict = [&](bool fixed, std::string_view reason) {
+      if (trace != nullptr) {
+        trace->Decision("cost", "fixed_build",
+                        fixed ? TraceOutcome::kApplied : TraceOutcome::kRejected, reason,
+                        {{"first_rows", rows.value_or(-1)},
+                         {"keys", g.keys.size()},
+                         {"edges", g.graph.size()}});
+      }
+      return fixed;
+    };
+    if (rows.value_or(0) <= 0) {
+      return verdict(false, "unknown_or_empty");
+    }
+    if (g.keys.size() != g.graph.size()) {
+      return verdict(false, "residual_edge");
+    }
+    for (const auto& relation : g.inputs.relations) {
+      if (relation.rows != rows) {
+        return verdict(false, "different_rows");
+      }
+    }
+    for (const auto& key : g.keys) {
+      const auto a = key.a_domain.value_or(1);
+      const auto b = key.b_domain.value_or(1);
+      if (a <= 0 || b <= 0 || std::max(a, b) != rows) {
+        return verdict(false, "different_divisor");
+      }
+    }
+    return verdict(true, "constant_rows");
   }
 
   // If the largest leaf has M rows and every possible split has a
   // divisor >= D, induction bounds a k-input subtree by M*ceil(M/D)^(k-1).
   // Allow D=1 whenever a residual alone can connect a split.
-  bool AllFit() const {
+  bool AllFit(PlannerTrace* trace) const {
     if (!limits.memory_limit) {
+      if (trace != nullptr) {
+        trace->Decision("cost", "memory_bound", TraceOutcome::kSkipped, "unlimited");
+      }
       return true;
     }
     int64_t rows = 1;
     for (const auto& relation : g.inputs.relations) {
       if (!relation.rows) {
+        if (trace != nullptr) {
+          trace->Decision("cost", "memory_bound", TraceOutcome::kRejected, "unknown_rows",
+                          {{"limit", *limits.memory_limit}});
+        }
         return false;
       }
       rows = std::max(rows, *relation.rows);
@@ -402,7 +462,24 @@ struct Pricing {
     const auto tables = (table * joins) + ((width - smallest) * rows);
     const auto streaming = (window * joins) + ((width - smallest) * batch);
     const auto filling = (window * (joins - 1)) + ((width - (2 * smallest)) * (rows + batch));
-    return tables + std::max(streaming, filling) <= *limits.memory_limit;
+    const auto bound = tables + std::max(streaming, filling);
+    const bool fits = bound <= *limits.memory_limit;
+    if (trace != nullptr) {
+      trace->Decision("cost", "memory_bound",
+                      fits ? TraceOutcome::kApplied : TraceOutcome::kRejected,
+                      fits ? "all_fit" : "needs_frontier",
+                      {{"divisor", divisor},
+                       {"factor", factor},
+                       {"joins", joins},
+                       {"build_rows", rows},
+                       {"output_rows", emitted},
+                       {"tables", SaturatedEstimate(tables)},
+                       {"streaming", SaturatedEstimate(streaming)},
+                       {"filling", SaturatedEstimate(filling)},
+                       {"peak_bound", SaturatedEstimate(bound)},
+                       {"limit", *limits.memory_limit}});
+    }
+    return fits;
   }
 };
 
@@ -447,18 +524,20 @@ struct MemorySearch {
                        {"retained_bytes", next.estimate.memory.retained}});
       }
     };
-    const auto dominates = [&](const Estimate& a, const Estimate& b) {
-      return a.rows == b.rows &&
-             DominatesJoinOrder(a.cost, a.memory, b.cost, b.memory, price.limits.memory_limit);
+    const auto dominates = [&](const Choice& a, const Choice& b) {
+      return a.estimate.rows == b.estimate.rows &&
+             DominatesJoinOrder(a.estimate.cost, a.estimate.memory, b.estimate.cost,
+                                b.estimate.memory, price.limits.memory_limit,
+                                {.trace = trace, .candidate = a.id, .other = b.id});
     };
-    const auto better = std::ranges::find_if(
-        choices, [&](const Choice& c) { return dominates(c.estimate, next.estimate); });
+    const auto better =
+        std::ranges::find_if(choices, [&](const Choice& c) { return dominates(c, next); });
     if (better != choices.end()) {
       observe(TraceOutcome::kRejected, "dominated", better->id);
       return true;
     }
     result.entries -= std::erase_if(choices, [&](const Choice& c) {
-      const bool remove = dominates(next.estimate, c.estimate);
+      const bool remove = dominates(next, c);
       if (remove && trace != nullptr) {
         trace->Search("dphyp", "evict", TraceOutcome::kApplied, "dominated",
                       {{"set", set}, {"candidate", c.id}, {"dominated_by", next.id}});
@@ -516,8 +595,11 @@ struct MemorySearch {
     }
     const auto& x = reverse ? right : left;
     const auto& y = reverse ? left : right;
-    const auto side = ChooseBuildSide(x.estimate.rows, y.estimate.rows, price.ratio);
-    const auto estimate = price.Combine(a, b, x.estimate, y.estimate, side, crossing);
+    const auto side = ChooseBuildSide(x.estimate.rows, y.estimate.rows, price.ratio, trace);
+    const auto estimate =
+        price.Combine(a, b, x.estimate, y.estimate, side, crossing,
+                      {.trace = trace, .left = a, .right = b, .candidate = next_id + 1},
+                      "candidate", uniform_keys);
     return Retain(a | b,
                   {.estimate = estimate, .split = {.left = a, .right = b}, .left = &x, .right = &y},
                   side);
@@ -580,7 +662,8 @@ struct MemorySearch {
     }
     const auto best = std::ranges::min_element(memo.back(), [&](const Choice& a, const Choice& b) {
       return BetterJoinOrder(a.estimate.cost, a.estimate.memory.peak, b.estimate.cost,
-                             b.estimate.memory.peak, price.limits.memory_limit);
+                             b.estimate.memory.peak, price.limits.memory_limit,
+                             {.trace = trace, .candidate = a.id, .other = b.id});
     });
     if (best != memo.back().end()) {
       result.status = DPhypStatus::kComplete;
@@ -643,7 +726,17 @@ struct Winner {
       const auto& key = g.keys[i];
       // Postorder makes a path of already emitted equalities the proof for
       // every omitted key. Written keys take precedence at the same split.
-      if (!enforced.Add(key)) {
+      const bool independent = enforced.Add(key);
+      if (trace != nullptr) {
+        trace->Decision("dphyp", "reconstruct_key",
+                        independent ? TraceOutcome::kApplied : TraceOutcome::kSkipped,
+                        independent ? "crossing" : "already_implied",
+                        {{"predicate", edge.predicate().index},
+                         {"left", a},
+                         {"right", b},
+                         {"inferred", i >= g.written_keys}});
+      }
+      if (!independent) {
         continue;
       }
       crossing.push_back(i);
@@ -660,6 +753,11 @@ struct Winner {
     for (const auto& r : g.residuals) {
       if ((r.required & set) == r.required && (r.required & a) != 0 && (r.required & b) != 0) {
         Account(r.id);
+        if (trace != nullptr) {
+          trace->Decision(
+              "dphyp", "reconstruct_residual", TraceOutcome::kApplied, "first_covering_split",
+              {{"predicate", r.id.index}, {"left", a}, {"right", b}, {"required", r.required}});
+        }
         if (join.keys.empty() && join.residual.empty()) {
           join.span = g.spans[r.id.index];
         }
@@ -669,8 +767,9 @@ struct Winner {
     if (join.keys.empty()) {
       ANTB1_CHECK(!join.residual.empty());
     }
-    join.build = ChooseBuildSide(left.estimate.rows, right.estimate.rows, price.ratio);
-    const auto estimate = price.Combine(a, b, left.estimate, right.estimate, join.build, crossing);
+    join.build = ChooseBuildSide(left.estimate.rows, right.estimate.rows, price.ratio, trace);
+    const auto estimate = price.Combine(a, b, left.estimate, right.estimate, join.build, crossing,
+                                        {.trace = trace, .left = a, .right = b}, "reconstructed");
     join.estimate = estimate.rows;
     if (trace != nullptr) {
       trace->Decision("dphyp", "reconstruct", TraceOutcome::kApplied, "executable_build",
@@ -703,7 +802,7 @@ InnerJoinResult SearchInnerJoins(const LogicalNodePtr& root, RowEstimates& estim
   if (!region) {
     return {.root = root, .reason = reason};
   }
-  return SearchInnerRegion(root, *region, estimates, build_side_ratio, limits);
+  return SearchInnerRegion(root, *region, estimates, build_side_ratio, limits, estimates.trace());
 }
 
 InnerJoinResult SearchInnerRegion(const LogicalNodePtr& root, JoinRegion& region,
@@ -727,26 +826,27 @@ InnerJoinResult SearchInnerRegion(const LogicalNodePtr& root, JoinRegion& region
   const JoinCostInputs payload{
       .comparisons = g.comparisons, .columns = g.columns, .build_side_ratio = build_side_ratio};
   const auto cost_keys = g.CostKeys();
-  JoinCostModel model(inputs->relations, cost_keys, payload);
+  auto* detail = trace != nullptr && trace->WantsSearch() ? trace : nullptr;
+  JoinCostModel model(inputs->relations, cost_keys, payload, detail);
   Pricing price{.g = g,
                 .model = model,
                 .ratio = build_side_ratio,
                 .limits = limits,
                 .widths = std::vector<int64_t>(std::size_t{1} << region.inputs.size(), -1)};
-  const auto initial = price.Input();
+  const auto initial = price.Input(trace);
   result.input_cost = initial.cost;
   result.input_peak_bytes = initial.memory.peak;
   result.inferred_keys = g.keys.size() - g.written_keys;
   // Preserve the work-only search for unlimited sessions. With a finite
   // limit, proving every order fits removes memory from dominance, but
   // differing row estimates can still affect an ancestor's build side.
-  const bool all_fit = price.AllFit();
+  const bool all_fit = price.AllFit(trace);
   if (all_fit) {
     price.limits.memory_limit.reset();
   }
   DPhypProblem problem{
       .relations = inputs->relations, .keys = cost_keys, .graph = g.graph, .inputs = payload};
-  if (limits.memory_limit && all_fit && price.ConstantRows()) {
+  if (limits.memory_limit && all_fit && price.ConstantRows(trace)) {
     problem.fixed_build = BuildSide::kRight;
   }
   if (trace != nullptr) {
@@ -761,7 +861,6 @@ InnerJoinResult SearchInnerRegion(const LogicalNodePtr& root, JoinRegion& region
       g.TraceEdges(*trace);
     }
   }
-  auto* detail = trace != nullptr && trace->WantsSearch() ? trace : nullptr;
   const auto search = !limits.memory_limit || problem.fixed_build
                           ? SearchDPhyp(problem, limits, nullptr, detail)
                           : MemorySearch{.price = price, .trace = detail}.Solve();
@@ -774,7 +873,14 @@ InnerJoinResult SearchInnerRegion(const LogicalNodePtr& root, JoinRegion& region
     // emitted build can reprice a memo tie in either direction. A finite
     // budget needs the executable peak even when the work estimate ties.
     result.best_cost = search.memo.back().cost;
-    if (!limits.memory_limit && result.best_cost >= result.input_cost) {
+    const bool skip = !limits.memory_limit && result.best_cost >= result.input_cost;
+    if (trace != nullptr) {
+      const std::string_view reason = skip ? "no_work_saving" : "verify_saving";
+      trace->Decision("cost", "reprice", skip ? TraceOutcome::kSkipped : TraceOutcome::kApplied,
+                      limits.memory_limit ? "need_peak" : reason,
+                      {{"input_cost", result.input_cost}, {"memo_cost", result.best_cost}});
+    }
+    if (skip) {
       return result;
     }
     Winner winner{.g = g,
@@ -788,7 +894,7 @@ InnerJoinResult SearchInnerRegion(const LogicalNodePtr& root, JoinRegion& region
     result.best_cost = candidate.estimate.cost;
     result.best_peak_bytes = candidate.estimate.memory.peak;
     if (BetterJoinOrder(result.best_cost, result.best_peak_bytes, result.input_cost,
-                        result.input_peak_bytes, limits.memory_limit)) {
+                        result.input_peak_bytes, limits.memory_limit, {.trace = trace})) {
       result.root = inputs->Restore(region, root, std::move(candidate.root));
     }
   }

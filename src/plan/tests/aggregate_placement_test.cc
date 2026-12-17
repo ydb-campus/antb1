@@ -358,7 +358,8 @@ TEST(AggregatePlacementTest, PricesPartialGroupingAfterAFilteredLookup) {
       const auto& source = placement.left_is_aggregated ? outer.left : outer.right;
       const auto& inner = std::get<JoinNode>(*source);
       const bool fact_left = std::holds_alternative<ScanNode>(*inner.left);
-      const auto check_lookup = [&](std::string_view name, auto edit, bool accepts = false) {
+      const auto check_lookup = [&](std::string_view name, std::string_view reason, auto edit,
+                                    bool accepts = false) {
         SCOPED_TRACE(name);
         auto changed = inner;
         auto& fact = fact_left ? changed.left : changed.right;
@@ -374,25 +375,49 @@ TEST(AggregatePlacementTest, PricesPartialGroupingAfterAFilteredLookup) {
           }
           return WithInputs(*node, std::move(inputs));
         };
-        const auto plans =
-            AggregatePlacements({.root = replace(replace, plan->root), .output = plan->output});
+        const auto root = replace(replace, plan->root);
+        const auto plans = AggregatePlacements({.root = root, .output = plan->output});
         ASSERT_EQ(plans.size(), 1U);
         EXPECT_EQ(plans.front().filtered_lookup, accepts);
+
+        testing::TraceRecorder sink;
+        PlannerTrace trace(sink);
+        trace.Start();
+        auto last = MaxColumnId(*root);
+        const auto result =
+            ExchangeAggregates(root, last, {}, ExchangeMode::kFilteredLookups, &trace);
+        trace.Finish(true);
+        EXPECT_EQ(result != root, accepts);
+        const auto* slice = sink.Find("lookup_slice", reason);
+        ASSERT_NE(slice, nullptr) << reason;
+        EXPECT_EQ(slice->outcome, accepts ? TraceOutcome::kApplied : TraceOutcome::kRejected);
+        if (accepts) {
+          EXPECT_EQ(testing::Fact(*slice, "fact_non_null"), kEvents);
+          EXPECT_EQ(testing::Fact(*slice, "selected"), 5);
+          EXPECT_EQ(testing::Fact(*slice, "fact_span"), 50);
+          EXPECT_EQ(testing::Fact(*slice, "rows"), 10'000);
+          const auto* price = sink.Find("partial_cost", "reduction");
+          ASSERT_NE(price, nullptr);
+          EXPECT_EQ(slice->node_id, price->node_id);
+          EXPECT_EQ(testing::Fact(*slice, "join_id"), testing::Fact(*price, "join_id"));
+          EXPECT_EQ(testing::Fact(*price, "rows_below"), 10'000);
+          EXPECT_EQ(testing::Fact(*price, "groups"), kActors);
+        }
       };
       check_lookup(
-          "fact on the other side",
+          "fact on the other side", "selected_fraction",
           [](JoinNode& join, auto&, auto&) {
             std::swap(join.left, join.right);
             std::swap(join.keys.front().left, join.keys.front().right);
           },
           true);
-      check_lookup("NULL-equal key",
+      check_lookup("NULL-equal key", "null_equal",
                    [](JoinNode& join, auto&, auto&) { join.keys.front().null_equal = true; });
-      check_lookup("pad unmatched rows",
+      check_lookup("pad unmatched rows", "requires_inner_join",
                    [](JoinNode& join, auto&, auto&) { join.kind = JoinKind::kFull; });
-      check_lookup("two keys",
+      check_lookup("two keys", "key_count",
                    [](JoinNode& join, auto&, auto&) { join.keys.push_back(join.keys.front()); });
-      check_lookup("unknown fact cardinality", [&](JoinNode&, auto& fact, auto&) {
+      check_lookup("unknown fact cardinality", "unknown_rows", [&](JoinNode&, auto& fact, auto&) {
         auto scan = std::get<ScanNode>(*fact);
         auto unknown = std::make_shared<testing::FakeTable>(events->schema(), std::nullopt);
         unknown->WithStats(0, 0, {.min = 1, .max = kActors, .rows = kEvents})
@@ -416,11 +441,15 @@ TEST(AggregatePlacementTest, PricesPartialGroupingAfterAFilteredLookup) {
           lookup = std::make_shared<LogicalNode>(std::move(filter));
         };
       };
-      check_lookup("unknown lookup cardinality", change_lookup_stats(std::nullopt, 200));
-      check_lookup("empty lookup", change_lookup_stats(0, 200));
-      check_lookup("all lookup slots NULL", change_lookup_stats(kCalendar, 200, kCalendar));
-      check_lookup("estimated slice outside the filter range", change_lookup_stats(kCalendar, 5));
-      check_lookup("slice at least as wide as the probe range", change_lookup_stats(kCalendar, 10));
+      check_lookup("unknown lookup cardinality", "unknown_rows",
+                   change_lookup_stats(std::nullopt, 200));
+      check_lookup("empty lookup", "lookup_size", change_lookup_stats(0, 200));
+      check_lookup("all lookup slots NULL", "unknown_lookup_range",
+                   change_lookup_stats(kCalendar, 200, kCalendar));
+      check_lookup("estimated slice outside the filter range", "nothing_selected",
+                   change_lookup_stats(kCalendar, 5));
+      check_lookup("slice at least as wide as the probe range", "selection_not_narrower",
+                   change_lookup_stats(kCalendar, 10));
       const auto change_fact_stats = [&](int64_t null_slots) {
         return [&, null_slots](JoinNode&, auto& fact, auto&) {
           auto scan = std::get<ScanNode>(*fact);
@@ -431,21 +460,23 @@ TEST(AggregatePlacementTest, PricesPartialGroupingAfterAFilteredLookup) {
           fact = std::make_shared<LogicalNode>(std::move(scan));
         };
       };
-      check_lookup("no non-NULL probe keys", change_fact_stats(kEvents));
-      check_lookup("ordinary estimate already larger", change_fact_stats(kEvents - 1000));
-      check_lookup("lookup filter over a projection", [](JoinNode&, auto&, auto& lookup) {
-        auto filter = std::get<FilterNode>(*lookup);
-        ProjectNode project{.input = filter.input};
-        const auto& scan = std::get<ScanNode>(*filter.input);
-        int position = 0;
-        for (const auto id : scan.ids) {
-          project.columns.push_back(
-              BoundColumn{.index = position++, .id = id, .type = LogicalType::kInteger});
-          project.ids.push_back(id);
-        }
-        filter.input = std::make_shared<LogicalNode>(std::move(project));
-        lookup = std::make_shared<LogicalNode>(std::move(filter));
-      });
+      check_lookup("no non-NULL probe keys", "unknown_fact_range", change_fact_stats(kEvents));
+      check_lookup("ordinary estimate already larger", "no_increase",
+                   change_fact_stats(kEvents - 1000));
+      check_lookup(
+          "lookup filter over a projection", "unknown_field", [](JoinNode&, auto&, auto& lookup) {
+            auto filter = std::get<FilterNode>(*lookup);
+            ProjectNode project{.input = filter.input};
+            const auto& scan = std::get<ScanNode>(*filter.input);
+            int position = 0;
+            for (const auto id : scan.ids) {
+              project.columns.push_back(
+                  BoundColumn{.index = position++, .id = id, .type = LogicalType::kInteger});
+              project.ids.push_back(id);
+            }
+            filter.input = std::make_shared<LogicalNode>(std::move(project));
+            lookup = std::make_shared<LogicalNode>(std::move(filter));
+          });
     }
     if (c.select != "c.bucket = 10" || c.amount != "e.score") {
       continue;
@@ -1335,7 +1366,8 @@ TEST(AggregatePlacementTest, ValuesOverAJoinBack) {
 }
 
 TEST(AggregatePlacementTest, UnionCostRejectsSinglePartSkewAndHighCardinality) {
-  const auto planned = [](std::vector<int64_t> parts, int64_t groups, int64_t build_rows) {
+  const auto planned = [](std::vector<int64_t> parts, int64_t groups, int64_t build_rows,
+                          testing::TraceRecorder* sink = nullptr) {
     Catalog catalog;
     const int64_t total = std::accumulate(parts.begin(), parts.end(), int64_t{0});
     const auto schema =
@@ -1358,12 +1390,57 @@ TEST(AggregatePlacementTest, UnionCostRejectsSinglePartSkewAndHighCardinality) {
     const auto result = Optimize(
         *bound, {.threads = 14, .memory_limit = int64_t{32} * 1024 * 1024 * 1024}, &fallback);
     EXPECT_TRUE(result.ok()) << result.status();
+    if (sink != nullptr && result.ok()) {
+      PlannerTrace trace(*sink);
+      LogicalPlan traced_fallback;
+      trace.Start();
+      const auto traced = Optimize(
+          *bound,
+          {.threads = 14, .memory_limit = int64_t{32} * 1024 * 1024 * 1024, .trace = &trace},
+          &traced_fallback);
+      trace.Finish(traced.ok());
+      EXPECT_TRUE(traced.ok()) << traced.status();
+      if (traced.ok()) {
+        EXPECT_EQ(Explain(*traced), Explain(*result));
+        EXPECT_EQ(traced_fallback.root != nullptr, fallback.root != nullptr);
+      }
+    }
     return fallback.root != nullptr;
   };
   EXPECT_FALSE(planned({1000000}, 7, 300000));  // Rebuilding the dimension gains no parallelism.
-  EXPECT_FALSE(planned({999997, 1, 1, 1}, 7, 32));  // One part limits the parallel work.
-  EXPECT_FALSE(planned({250000, 250000, 250000, 250000}, 512000, 512000));
-  EXPECT_TRUE(planned({250000, 250000, 250000, 250000}, 7, 32));
+  testing::TraceRecorder skew;
+  EXPECT_FALSE(planned({999997, 1, 1, 1}, 7, 32, &skew));  // One part limits the parallel work.
+  const auto* arm = skew.Find("union_arm_cost", "largest_part");
+  ASSERT_NE(arm, nullptr);
+  EXPECT_EQ(testing::Fact(*arm, "lanes"), 4);
+  EXPECT_EQ(testing::Fact(*arm, "balanced_rows"), 250000);
+  EXPECT_EQ(testing::Fact(*arm, "probe_cost"), 999997);
+  EXPECT_EQ(testing::Fact(*arm, "build_cost"), 4 * 32);
+  EXPECT_EQ(testing::Fact(*arm, "merge_cost"), 4 * 5 * 7);
+  EXPECT_EQ(testing::Fact(*arm, "task_cost"), 1024 * 4);
+
+  testing::TraceRecorder groups;
+  EXPECT_FALSE(planned({250000, 250000, 250000, 250000}, 512000, 512000, &groups));
+  EXPECT_NE(groups.Find("union_split", "too_many_groups"), nullptr);
+  testing::TraceRecorder balanced;
+  EXPECT_TRUE(planned({250000, 250000, 250000, 250000}, 7, 32, &balanced));
+  EXPECT_NE(balanced.Find("union_arm_cost", "balanced"), nullptr);
+  const auto* split = balanced.Find("union_split", "lower_cost");
+  ASSERT_NE(split, nullptr);
+  EXPECT_EQ(testing::Fact(*split, "priced_arms"), 2);
+  EXPECT_EQ(testing::Fact(*split, "stopped_early"), 0);
+  EXPECT_EQ(testing::Fact(*split, "split_cost"), 2 * (128 + 250000 + 140 + 4096));
+  EXPECT_EQ(testing::Fact(*split, "max_split_cost"), 4 * (2000000 + 128) / 5);
+
+  testing::TraceRecorder small;
+  EXPECT_FALSE(planned({1000}, 7, 32, &small));
+  const auto* stopped = small.Find("union_split", "cost_exceeded");
+  ASSERT_NE(stopped, nullptr);
+  EXPECT_EQ(testing::Fact(*stopped, "priced_arms"), 1);
+  EXPECT_EQ(testing::Fact(*stopped, "stopped_early"), 1);
+  testing::TraceRecorder margin;
+  EXPECT_FALSE(planned({850000, 50000, 50000, 50000}, 7, 32, &margin));
+  EXPECT_NE(margin.Find("union_split", "insufficient_margin"), nullptr);
 }
 
 TEST(AggregatePlacementTest, ConditionalPreSumNeedsAnEightfoldReductionAcrossTheArms) {
@@ -1398,6 +1475,12 @@ TEST(AggregatePlacementTest, ConditionalPreSumNeedsAnEightfoldReductionAcrossThe
     const std::string_view decline = domain == 800 ? "state_budget" : "no_reduction";
     EXPECT_NE(sink.Find("union_pre_sum", domain == 100 ? "reduction" : decline), nullptr);
     EXPECT_EQ(sink.Find("union_split", "single_thread") != nullptr, domain != 100);
+    const auto* states = sink.Find("union_states", domain == 800 ? "over_budget" : "within_budget");
+    ASSERT_NE(states, nullptr);
+    EXPECT_EQ(testing::Fact(*states, "arm"), 0);
+    EXPECT_EQ(testing::Fact(*states, "tables"), 6);
+    EXPECT_EQ(testing::Fact(*states, "required_bytes"), 192 * domain * 6);
+    EXPECT_EQ(testing::Fact(*states, "budget"), 512 * 1024);
   }
 }
 
@@ -1486,6 +1569,19 @@ TEST(AggregatePlacementTest, UnionPlacementRequiresUsableScanEstimates) {
     ColumnId last{6};
     const auto rewritten = RewriteUnionAggregates(group, {.threads = 4}, last, {});
     EXPECT_EQ(rewritten != group, test.splits);
+    if (test.splits) {
+      testing::TraceRecorder sink;
+      PlannerTrace trace(sink);
+      ColumnId traced_last{6};
+      trace.Start();
+      const auto traced =
+          RewriteUnionAggregates(group, {.threads = 4, .trace = &trace}, traced_last, {});
+      trace.Finish(true);
+      EXPECT_NE(traced, group);
+      EXPECT_EQ(traced_last, last);
+      EXPECT_NE(sink.Find("union_states", "unlimited"), nullptr);
+      EXPECT_EQ(sink.Find("union_arm_cost", "empty_arm") != nullptr, test.rows == 0);
+    }
   }
 }
 
@@ -1555,6 +1651,15 @@ TEST(AggregatePlacementTest, TraceSeparatesCostVerdictFromTheActualExchange) {
     EXPECT_EQ(testing::Fact(*cost, "groups"), item.groups);
     EXPECT_EQ(testing::Fact(*cost, "rows_below"), 1000);
     EXPECT_EQ(testing::Fact(*cost, "min_reduction"), 3);
+    for (const bool partial : {false, true}) {
+      const auto* width = sink.Find("grouping_width", partial ? "partial_key" : "final_key");
+      ASSERT_NE(width, nullptr);
+      EXPECT_EQ(width->node_id, cost->node_id);
+      EXPECT_EQ(testing::Fact(*width, "join_id"), testing::Fact(*cost, "join_id"));
+      EXPECT_EQ(testing::Fact(*width, "charge"), 4);
+      EXPECT_EQ(testing::Fact(*width, "charge"),
+                testing::Fact(*cost, partial ? "partial_cost" : "grouping_cost"));
+    }
     const auto* exchange = sink.Find("exchange_aggregates", item.exchange);
     if (item.exchange.empty()) {
       EXPECT_EQ(cost->outcome, TraceOutcome::kRejected);
