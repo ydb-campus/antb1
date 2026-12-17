@@ -499,16 +499,11 @@ bool SafePartial(const GroupAggregateNode& group) {
              group.keys, [](const BoundColumn& key) { return key.type == LogicalType::kDouble; });
 }
 
-bool SafePartialArgument(const ExprPtr& expr, const LogicalNodePtr& input,
-                         RowEstimates* estimates = nullptr) {
-  return IsDeterministic(expr) &&
-         CanReorderJoinExpression(*expr, input, JoinExpression::kPartial, estimates);
-}
-
 // Follow the same Compute and join paths as the early exchange. A different
 // binder order can change both the aggregated side and the cost verdict, so
 // neither choice on a provisional plan can rule out an observable error.
-bool MayExposeError(const LogicalNodePtr& node, bool can_fail, RowEstimates& estimates) {
+bool MayExposeError(const LogicalNodePtr& node, bool can_fail, RowEstimates& estimates,
+                    PlannerTrace* trace) {
   if (const auto* compute = std::get_if<ComputeNode>(node.get())) {
     // Nothing moves across a scan or a boundary such as a filter or Project.
     const auto* input = compute->input.get();
@@ -516,18 +511,20 @@ bool MayExposeError(const LogicalNodePtr& node, bool can_fail, RowEstimates& est
       return false;
     }
     const auto unsafe = [&](const ExprPtr& expr) {
-      return !SafePartialArgument(RewriteArithmetic(expr), compute->input, &estimates);
+      // Report the safety verdict. The normalized expression is discarded after this check.
+      return CheckJoinExpression(RewriteArithmetic(expr), compute->input, JoinExpression::kPartial,
+                                 trace, &estimates) != ReorderProof::kTotal;
     };
     return MayExposeError(compute->input, can_fail || std::ranges::any_of(compute->exprs, unsafe),
-                          estimates);
+                          estimates, trace);
   }
   const auto* join = std::get_if<JoinNode>(node.get());
   if (join == nullptr ||
       (join->order_source != JoinOrderSource::kDeferred && !Exchangeable(*join))) {
     return false;
   }
-  return can_fail || MayExposeError(join->left, false, estimates) ||
-         MayExposeError(join->right, false, estimates);
+  return can_fail || MayExposeError(join->left, false, estimates, trace) ||
+         MayExposeError(join->right, false, estimates, trace);
 }
 
 // Keep the event vocabulary independent of the human-readable EXPLAIN annotations.
@@ -972,7 +969,8 @@ std::optional<LogicalNodePtr> Exchange(const AggregatePlacement& placement, Colu
       for (const ExprPtr& expr : compute->exprs) {
         // A join estimate cannot prove that every input row matches. Check
         // the expression actually evaluated after arithmetic normalization.
-        if (after_search && !SafePartialArgument(expr, aggregated_side)) {
+        if (after_search && CheckJoinExpression(expr, aggregated_side, JoinExpression::kPartial,
+                                                trace) != ReorderProof::kTotal) {
           return refuse("unsafe_argument");
         }
         if (!after_search && placement.filtered_lookup &&
@@ -1131,7 +1129,8 @@ bool NeedsOriginalPlacement(const LogicalNodePtr& root, RowEstimates& estimates,
     if (std::ranges::any_of(calls,
                             [](const AggregateCall& call) { return call.arg.has_value(); }) &&
         std::ranges::all_of(calls, movable) &&
-        MayExposeError(group->input, std::ranges::any_of(calls, CanFailOnGroup), estimates)) {
+        MayExposeError(group->input, std::ranges::any_of(calls, CanFailOnGroup), estimates,
+                       trace)) {
       if (trace != nullptr) {
         trace->Decision("placement", "defer_partial", TraceOutcome::kRejected, "may_expose_error",
                         {{"node_id", trace->NodeId(root)}});

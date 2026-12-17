@@ -8,6 +8,8 @@
 
 namespace antb1::plan {
 
+class PlannerTrace;
+
 // What a predicate is over rows that all hold the same constants in the columns it reads: true for
 // every such row, for none, or not decided here. The optimizer prunes a UNION ALL branch whose
 // constants make a condition above the union never true, and drops a condition they make always
@@ -31,6 +33,6 @@ std::string_view ToString(BranchTruth truth);
 // Unknown for DOUBLE, LIKE, a computed condition and anything else: an answer is never kNever or
 // kAlways by default.
 BranchTruth TruthOver(const Predicate& predicate, const std::optional<Constant>& column_value,
-                      const std::optional<Constant>& other_value);
+                      const std::optional<Constant>& other_value, PlannerTrace* trace = nullptr);
 
 }  // namespace antb1::plan

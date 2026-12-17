@@ -13,6 +13,7 @@
 #include "antb1/common/check.h"
 #include "antb1/common/int128.h"
 #include "antb1/plan/literal.h"
+#include "antb1/plan/planner_trace.h"
 #include "antb1/plan/types.h"
 #include "antb1/sql/parser.h"
 
@@ -124,7 +125,7 @@ bool Foldable(const Expr& expr) {
 // a cast of a value its type cannot hold), for a zero divisor (computed later to report the
 // execution error) and for anything but literals and + - * // %, negation,
 // casts and abs over them.
-std::optional<Int128> Evaluate(const Expr& expr) {
+std::optional<Int128> Evaluate(const Expr& expr, std::string_view* refusal) {
   if (!IsInteger(expr.type)) {
     return std::nullopt;
   }
@@ -137,9 +138,12 @@ std::optional<Int128> Evaluate(const Expr& expr) {
     return value == nullptr ? std::nullopt : within(*value);
   }
   if (const auto* arith = std::get_if<ArithExpr>(&expr.node)) {
-    const std::optional<Int128> left = within(Evaluate(*arith->left));
-    const std::optional<Int128> right = within(Evaluate(*arith->right));
-    if (!left.has_value() || !right.has_value()) {
+    const std::optional<Int128> left = within(Evaluate(*arith->left, refusal));
+    if (!left.has_value()) {
+      return std::nullopt;
+    }
+    const std::optional<Int128> right = within(Evaluate(*arith->right, refusal));
+    if (!right.has_value()) {
       return std::nullopt;
     }
     Int128 out = 0;
@@ -165,19 +169,27 @@ std::optional<Int128> Evaluate(const Expr& expr) {
       default:
         break;
     }
+    if (overflow && refusal != nullptr) {
+      const bool division = arith->op == ArithOp::kIntegerDivide || arith->op == ArithOp::kModulo;
+      *refusal = division && *right == 0 ? "zero_divisor" : "arithmetic_overflow";
+    }
     return overflow ? std::nullopt : within(out);
   }
   if (const auto* negate = std::get_if<NegateExpr>(&expr.node)) {
-    const std::optional<Int128> value = Evaluate(*negate->operand);
+    const std::optional<Int128> value = Evaluate(*negate->operand, refusal);
     return value.has_value() ? within(-*value) : std::nullopt;
   }
   if (const auto* cast = std::get_if<CastExpr>(&expr.node)) {
-    return within(Evaluate(*cast->operand));
+    return within(Evaluate(*cast->operand, refusal));
   }
   if (const auto* function = std::get_if<FunctionExpr>(&expr.node);
       function != nullptr && function->function == Function::kAbs && function->args.size() == 1) {
-    const std::optional<Int128> value = Evaluate(*function->args.front());
+    const std::optional<Int128> value = Evaluate(*function->args.front(), refusal);
     return value.has_value() ? within(*value < 0 ? -*value : *value) : std::nullopt;
+  }
+  if (refusal != nullptr) {
+    *refusal =
+        std::holds_alternative<ColumnExpr>(expr.node) ? "reads_column" : "unsupported_expression";
   }
   return std::nullopt;
 }
@@ -236,7 +248,7 @@ std::size_t Depth(const Expr& expr) {
 // the top) whose left-deep form would take the expression deeper than the parser lets one be
 // (sql::kMaxExpressionDepth: a balanced chain of many operands) is left as it is, so that no walk
 // of the plan recurses deeper than parsing does.
-ExprPtr OrderConstants(const ExprPtr& expr, std::size_t level) {
+ExprPtr OrderConstants(const ExprPtr& expr, std::size_t level, PlannerTrace* trace) {
   const auto* arith = std::get_if<ArithExpr>(&expr->node);
   if (arith == nullptr || (arith->op != ArithOp::kAdd && arith->op != ArithOp::kMultiply) ||
       !IsInteger(expr->type)) {
@@ -245,8 +257,19 @@ ExprPtr OrderConstants(const ExprPtr& expr, std::size_t level) {
   // Decided first without listing the operands, as most chains at most passes are left as they are.
   ChainShape shape;
   ShapeOf(expr, arith->op, expr->type, shape);
-  if (shape.constants < 2 || !shape.constant_after_variable ||
-      level - 1 + shape.operands > sql::kMaxExpressionDepth) {
+  const auto record = [&](bool applied, std::string_view reason) {
+    if (trace != nullptr) {
+      trace->Decision(
+          "arithmetic", "constant_order", applied ? TraceOutcome::kApplied : TraceOutcome::kSkipped,
+          reason, {{"operands", shape.operands}, {"constants", shape.constants}, {"level", level}});
+    }
+  };
+  if (shape.constants < 2 || !shape.constant_after_variable) {
+    record(false, shape.constants < 2 ? "too_few_constants" : "already_ordered");
+    return nullptr;
+  }
+  if (level - 1 + shape.operands > sql::kMaxExpressionDepth) {
+    record(false, "depth_limit");
     return nullptr;
   }
   std::vector<ExprPtr> operands;
@@ -256,8 +279,10 @@ ExprPtr OrderConstants(const ExprPtr& expr, std::size_t level) {
     deepest = std::max(deepest, Depth(*operand));
   }
   if (level - 1 + operands.size() - 1 + deepest > sql::kMaxExpressionDepth) {
+    record(false, "depth_limit");
     return nullptr;
   }
+  record(true, "constants_first");
   std::ranges::stable_partition(operands, [](const ExprPtr& e) { return Foldable(*e); });
   ExprPtr out = operands.front();
   for (std::size_t i = 1; i < operands.size(); ++i) {
@@ -271,11 +296,18 @@ ExprPtr OrderConstants(const ExprPtr& expr, std::size_t level) {
 
 // Rule 2, ConstantFolding: the value of an integer expression that reads no column, or nullptr
 // where it is a constant already or its evaluation fails.
-ExprPtr FoldConstant(const ExprPtr& expr) {
+ExprPtr FoldConstant(const ExprPtr& expr, PlannerTrace* trace) {
   if (std::holds_alternative<ConstantExpr>(expr->node)) {
     return nullptr;
   }
-  const std::optional<Int128> value = Evaluate(*expr);
+  std::string_view refusal = "evaluation_deferred";
+  const std::optional<Int128> value = Evaluate(*expr, trace != nullptr ? &refusal : nullptr);
+  if (trace != nullptr && trace->WantsDecisions() && IsInteger(expr->type) &&
+      !std::holds_alternative<ColumnExpr>(expr->node)) {
+    trace->Decision("arithmetic", "arithmetic_fold",
+                    value ? TraceOutcome::kApplied : TraceOutcome::kRejected,
+                    value ? "integer_constant" : refusal);
+  }
   if (!value.has_value()) {
     return nullptr;
   }
@@ -309,7 +341,7 @@ ExprPtr ConstantOrNullZero(const ExprPtr& x, LogicalType type, std::string name)
 // Rule 3, ArithmeticSimplification: the operand that x + 0, 0 + x, x - 0, x * 1, 1 * x or x // 1
 // keeps, x * 0 and 0 * x as DuckDB's constant_or_null(0, x), or nullptr. DuckDB reads the first
 // constant operand, the left one where both are.
-ExprPtr Simplify(const ExprPtr& expr) {
+ExprPtr Simplify(const ExprPtr& expr, PlannerTrace* trace) {
   const auto* arith = std::get_if<ArithExpr>(&expr->node);
   if (arith == nullptr || !IsInteger(expr->type) || !IsInteger(arith->left->type) ||
       !IsInteger(arith->right->type)) {
@@ -322,6 +354,13 @@ ExprPtr Simplify(const ExprPtr& expr) {
   if (number == nullptr) {
     return nullptr;
   }
+  const auto record = [trace, left_constant](bool applied, std::string_view reason) {
+    if (trace != nullptr) {
+      trace->Decision("arithmetic", "identity",
+                      applied ? TraceOutcome::kApplied : TraceOutcome::kRejected, reason,
+                      {{"constant_left", left_constant}});
+    }
+  };
   bool keep = false;
   switch (arith->op) {
     case ArithOp::kAdd:
@@ -332,6 +371,7 @@ ExprPtr Simplify(const ExprPtr& expr) {
       break;
     case ArithOp::kMultiply:
       if (*number == 0) {
+        record(true, "zero_preserves_null");
         return ConstantOrNullZero(left_constant ? arith->right : arith->left, expr->type,
                                   expr->name);
       }
@@ -344,16 +384,20 @@ ExprPtr Simplify(const ExprPtr& expr) {
       break;
   }
   if (!keep) {
+    record(false, "not_identity");
     return nullptr;
   }
   const ExprPtr& kept = left_constant ? arith->right : arith->left;
   if (kept->type == expr->type) {
+    record(true, "neutral_operand");
     return kept;
   }
   // DuckDB's operand is of the expression's type already, through a cast.
   if (!IsExactWidening(kept->type, expr->type)) {
+    record(false, "lossy_widening");
     return nullptr;
   }
+  record(true, "widen_kept_operand");
   std::string name = std::format("CAST({} AS {})", kept->name, ToString(expr->type));
   return Share(
       Expr{.node = CastExpr{.operand = kept}, .type = expr->type, .name = std::move(name)});
@@ -361,16 +405,17 @@ ExprPtr Simplify(const ExprPtr& expr) {
 
 // DuckDB 2.0 rewrites children before their parent, revisiting children after every parent
 // replacement. In particular, comparisons must see fully simplified arithmetic operands.
-ExprPtr Pass(ExprPtr expr, bool& changed, std::size_t level) {
+ExprPtr Pass(ExprPtr expr, bool& changed, std::size_t level, PlannerTrace* trace) {
   for (;;) {
-    expr = MapChildren(
-        expr, [&changed, level](const ExprPtr& child) { return Pass(child, changed, level + 1); });
-    ExprPtr next = OrderConstants(expr, level);
+    expr = MapChildren(expr, [&changed, level, trace](const ExprPtr& child) {
+      return Pass(child, changed, level + 1, trace);
+    });
+    ExprPtr next = OrderConstants(expr, level, trace);
     if (next == nullptr) {
-      next = FoldConstant(expr);
+      next = FoldConstant(expr, trace);
     }
     if (next == nullptr) {
-      next = Simplify(expr);
+      next = Simplify(expr, trace);
     }
     if (next == nullptr) {
       break;
@@ -408,18 +453,18 @@ ExprPtr NamedAs(const ExprPtr& out, const ExprPtr& expr) {
 
 }  // namespace
 
-ExprPtr RewriteArithmetic(const ExprPtr& expr) {
+ExprPtr RewriteArithmetic(const ExprPtr& expr, PlannerTrace* trace) {
   ExprPtr out = StripIdentityCasts(expr);
   for (bool changed = true; changed;) {
     changed = false;
-    out = Pass(out, changed, 1);
+    out = Pass(out, changed, 1, trace);
   }
   return NamedAs(out, expr);
 }
 
 ExprPtr RewriteArithmeticPass(const ExprPtr& expr) {
   bool changed = false;
-  return NamedAs(Pass(StripIdentityCasts(expr), changed, 1), expr);
+  return NamedAs(Pass(StripIdentityCasts(expr), changed, 1, nullptr), expr);
 }
 
 }  // namespace antb1::plan

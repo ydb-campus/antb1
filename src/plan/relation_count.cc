@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "antb1/plan/catalog.h"
+#include "antb1/plan/planner_trace.h"
 #include "antb1/sql/ast.h"
 
 namespace antb1::plan {
@@ -352,9 +353,17 @@ std::size_t CountRelations(const sql::SelectStatement& block) {
   return counter.Count(block, nullptr);
 }
 
-std::optional<RelationOverflow> RelationsExceedLimit(const sql::SelectStatement& block) {
+std::optional<RelationOverflow> RelationsExceedLimit(const sql::SelectStatement& block,
+                                                     PlannerTrace* trace) {
   Counter counter;
-  return counter.Top(block);
+  const auto over = counter.Top(block);
+  if (trace != nullptr) {
+    trace->Decision(
+        "binding", "relation_limit", over ? TraceOutcome::kRejected : TraceOutcome::kApplied,
+        over ? "expanded_limit_exceeded" : "within_limit",
+        {{"limit", kMaxRelations}, {"from_item", over && !over->span ? over->item + 1 : 0}});
+  }
+  return over;
 }
 
 namespace {
@@ -403,6 +412,21 @@ class Reach {
     return largest;
   }
 
+  // Report in query order after the last reference. An unused body is never walked.
+  void TraceCtes(PlannerTrace* trace) const {
+    for (std::size_t i = 0; i < blocks_.size(); ++i) {
+      const auto& declarations = blocks_[i].query->with;
+      for (std::size_t j = 0; j < declarations.size(); ++j) {
+        const auto reached = max_from_.find(&declarations[j]);
+        const bool used = reached != max_from_.end();
+        trace->Decision(
+            "binding", "cte_reachability", used ? TraceOutcome::kApplied : TraceOutcome::kSkipped,
+            used ? "referenced" : "unused",
+            {{"block_index", i}, {"cte_index", j}, {"max_from", used ? reached->second : 0}});
+      }
+    }
+  }
+
   std::vector<ReachableBlock> take() { return std::move(blocks_); }
 
  private:
@@ -426,9 +450,13 @@ class Reach {
 
 }  // namespace
 
-std::vector<ReachableBlock> ReachableBlocks(const sql::SelectStatement& block) {
+std::vector<ReachableBlock> ReachableBlocks(const sql::SelectStatement& block,
+                                            PlannerTrace* trace) {
   Reach reach;
   reach.Walk(block, nullptr);
+  if (trace != nullptr && trace->WantsDecisions()) {
+    reach.TraceCtes(trace);
+  }
   return reach.take();
 }
 

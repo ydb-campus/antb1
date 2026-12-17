@@ -21,12 +21,12 @@ can miss a covered site because its inputs never reached that decision.
 
 | Area | Covered | Partial | Silent |
 | --- | ---: | ---: | ---: |
-| bind | 9 | 13 | 25 |
-| unnest | 4 | 9 | 10 |
-| rewrite | 4 | 14 | 9 |
+| bind | 47 | 0 | 0 |
+| unnest | 23 | 0 | 0 |
+| rewrite | 27 | 0 | 0 |
 | place | 2 | 8 | 3 |
 | share | 0 | 0 | 27 |
-| order | 4 | 0 | 6 |
+| order | 5 | 0 | 5 |
 | cost | 0 | 0 | 15 |
 | search | 9 | 9 | 17 |
 | physical | 2 | 13 | 16 |
@@ -114,122 +114,122 @@ survived. In particular, check `sharing.trial` and `planning.attempt` before ass
 
 | Site | Source | Rules | Status | Decision and remaining gap |
 | --- | --- | --- | --- | --- |
-| bind.support | plan/binder.cc#BindAndOptimize | binding.check_supported | partial | The statement summary reports support or refusal. It omits the failing clause and the capability check that stopped binding. |
-| bind.reachability | plan/relation_count.cc#ReachableBlocks | - | silent | The trace omits which CTE bodies are reachable, which go unused and when expansion would exceed the relation limit. |
+| bind.support | plan/binder.cc#BindAndOptimize | binding.check_supported binding.check_block | covered | Reports statement support and the first failing clause or window check by block index. |
+| bind.reachability | plan/relation_count.cc#ReachableBlocks | binding.relation_limit binding.cte_reachability | covered | Reports relation limit checks before binding, then each reachable block’s referenced and unused CTEs by declaration index. |
 | bind.policy | plan/binder.cc#BindAndOptimize | binding.order_policy | covered | Distinguishes greedy, DPccp, post-unnesting search and direct binding behind a row limit. |
-| bind.discarded_order | plan/binder.cc#MayDiscardOrder | - | silent | No reason identifies a subquery or a UNION ALL arm whose removal could invalidate the initial order under a row limit. |
-| bind.fallback | plan/binder.cc#BindAndOptimize | binding.rebind_dpccp | partial | Records a full rebind and the number of discarded changes. Without detailed diagnostics the reason can be the generic unproved_order. |
+| bind.discarded_order | plan/binder.cc#MayDiscardOrder | binding.discard_order | covered | Shows which subqueries or UNION ALL arms with literal outputs can lose their order under a row limit and which blocks are safe. |
+| bind.fallback | plan/binder.cc#BindAndOptimize | binding.rebind_dpccp binding.discard_attempt | covered | Reports the triggering stage and reason, discarded changes, trials and search limits. Summary traces can omit the detailed cause. |
 | bind.block | plan/binder.cc#BindBlock | binding.bind_block | covered | Identifies the enclosing block, projection or aggregate shape, set operations and output node on success. Distinguishes unsupported forms from other binding failures. |
 | bind.implicit_global | plan/binder.cc#BindBlockContents | binding.rebind_block | covered | Reports when the binder repeats a block as an implicit global aggregate. |
-| bind.group_keys | plan/binder.cc#BindGroupBy | - | silent | No event explains whether a key uses a column, alias, select position or computed expression, or which keys grouping sets repeat or pad. |
-| bind.aggregate_owner | plan/binder.cc#OuterAggregateOwner | - | silent | The trace omits which enclosing block owns an aggregate and whether its use permits forwarding. |
-| bind.aggregate_filter | plan/binder.cc#FilteredArgument | - | silent | No event identifies a filtered aggregate converted to a masked argument or operands that must still evaluate eagerly. |
-| bind.sum_rewrite | plan/binder.cc#RewritableSum | - | silent | No event shows when SUM of an integer plus a constant becomes SUM plus a scaled COUNT, or why grouping, correlation, DISTINCT or FILTER prevents it. |
-| bind.filtered_count | plan/binder.cc#UseExistenceJoinForBindingConstantCount | - | silent | The trace omits conversion of a single filtered COUNT to a semi or anti join when EXISTS reads only farther enclosing bindings. |
-| bind.window | plan/binder.cc#BindWindow | - | silent | No event explains reuse of identical windows, omission of constant sort keys or folding a filtered window count to zero while preserving error checks. |
-| bind.order | plan/binder.cc#BindOrderBy | - | silent | No event explains reuse of a select expression, an extra sort expression or omission of a sort over a single aggregate row. |
-| bind.set_operation | plan/binder.cc#SetOperationBinder | - | silent | The trace omits where UNION ALL stays separate from other set operators and which leaves require exact widening to a common type. |
+| bind.group_keys | plan/binder.cc#BindGroupBy | binding.group_key binding.grouping_sets | covered | Distinguishes columns, aliases, positions and computed keys, including reused slots and counts of sets that pad each key. |
+| bind.aggregate_owner | plan/binder.cc#OuterAggregateOwner | binding.aggregate_owner binding.forward_aggregate | covered | Identifies the nearest owner by scope distance, local grouping exceptions and the scope checks that permit or block forwarding. |
+| bind.aggregate_filter | plan/binder.cc#FilteredArgument | binding.aggregate_filter | covered | Distinguishes masking an argument from masking COUNT(*) and reports eager evaluation of Boolean operands for ordinary and window aggregates. |
+| bind.sum_rewrite | plan/binder.cc#RewritableSum | binding.rewrite_sum | covered | Reports conversion to SUM plus a scaled COUNT and refusals for grouping keys, DISTINCT, FILTER, correlation or an ineligible argument. |
+| bind.filtered_count | plan/binder.cc#UseExistenceJoinForBindingConstantCount | binding.filtered_count_join | covered | Reports semi and anti join replacements for filtered COUNT and the first failed check for a safe enclosing reference. |
+| bind.window | plan/binder.cc#BindWindow | binding.window | covered | Reports reused windows, independent scalar ordering keys and when filtered COUNT folds to zero or retains partition evaluation. |
+| bind.order | plan/binder.cc#BindOrderBy | binding.order_key | covered | Reports select item reuse, extra expressions, repeated keys, skipped single-row sorts and refusals outside a DISTINCT list. |
+| bind.set_operation | plan/binder.cc#SetOperationBinder | binding.set_operation binding.set_column | covered | Distinguishes UNION ALL inputs from other set regions and identifies leaf columns that need widening, NULL typing or refusal. |
 
 ## Literals, arithmetic and predicate simplification
 
 | Site | Source | Rules | Status | Decision and remaining gap |
 | --- | --- | --- | --- | --- |
 | bind.date_cast | plan/binder.cc#FoldDateCasts | binding.fold_date_cast | covered | Reports conversion of a string cast to a date literal before the statement support check. |
-| bind.number | plan/literal.cc#ClassifyNumber | - | silent | No event identifies exact, approximate or oversized numeric literals and the resulting precision choice. |
-| bind.common_type | plan/type_fold.cc#CommonValueType | - | silent | The trace omits type promotion across numeric, temporal and NULL operands, including reductions in decimal scale. |
-| bind.integer_range | plan/literal.cc#FoldIntegerComparison | - | silent | No event shows rounding of fractional bounds or reduction of an impossible or unconditional comparison to FALSE or IS NOT NULL. |
-| bind.constant_operand | plan/binder.cc#BindConditionOf | binding.fold_constant | partial | Reports constant expressions folded in comparisons and IN lists. It omits failures and exceptions for padded grouping keys. |
-| bind.constant_cast | plan/binder.cc#BindCast | binding.fold_cast | partial | Distinguishes constant conversion, invalid constants, preserved arithmetic and runtime evaluation. It omits why a cast cannot run at all. |
-| bind.move_constants | plan/binder.cc#BindConditionOf | binding.move_constants | partial | Shows simplification, FALSE, a non-null test or failure to move exactly. It omits which arithmetic or cast guard stopped the move. |
-| bind.constant_order | plan/arithmetic_rewrite.cc#OrderConstants | - | silent | The trace omits reordering of constants in integer addition and multiplication chains and the depth limit that can prevent it. |
-| bind.arithmetic_fold | plan/arithmetic_rewrite.cc#FoldConstant | - | silent | No event separates successful integer folding from an expression left for execution because evaluation failed. |
-| bind.identity | plan/arithmetic_rewrite.cc#Simplify | - | silent | No event distinguishes removal of a neutral operand, insertion of a widening cast or multiplication by zero that preserves NULL and evaluates the other operand. |
-| bind.factor_or | plan/binder.cc#BindElement | binding.factor_or | partial | Reports the conjunct count when factoring creates expressions. It omits branches bound only to preserve errors and can label a derived IN list as a shared conjunct. |
-| bind.implied_list | plan/or_factoring.cc#DeriveImpliedInLists | - | silent | No event explains which expression every OR arm constrains, or whether a missing bound, mixed literal kinds or an existing predicate blocks an implied IN list. |
-| bind.domain_bound | plan/predicate_domain.cc#PredicateTupleBound | - | silent | The trace omits how restrictions on individual keys and entire OR arms bound the number of tuples, including exhaustion of the analysis budget. |
+| bind.number | plan/literal.cc#ClassifyNumber | binding.number_kind | covered | Identifies exact decimal, integer precision, approximate, oversized and invalid numeric inputs to comparison coercion. |
+| bind.common_type | plan/type_fold.cc#CommonValueType | binding.common_type | covered | Reports operand and result type IDs, width and scale, NULL identities and decimal scale reduction. |
+| bind.integer_range | plan/literal.cc#FoldIntegerComparison | binding.integer_range | covered | Distinguishes floor, ceiling, an exact comparison and reduction to FALSE or IS NOT NULL, with fractional and out-of-range flags. |
+| bind.constant_operand | plan/binder.cc#BindConditionOf | binding.fold_constant | covered | Identifies folded comparisons and IN items, arithmetic overflow and expressions preserved for padded grouping keys. |
+| bind.constant_cast | plan/binder.cc#BindCast | binding.fold_cast | covered | Distinguishes folded and invalid constants, runtime evaluation, preserved arithmetic, malformed decimal types and unsupported conversions. |
+| bind.move_constants | plan/binder.cc#BindConditionOf | binding.move_constants binding.move_guard | covered | Reports simplification, FALSE and non-null tests, plus the literal, arithmetic or cast guard that stopped further moves. |
+| bind.constant_order | plan/arithmetic_rewrite.cc#OrderConstants | arithmetic.constant_order | covered | Reports operands, constants, expression level and whether order, count or depth prevents regrouping. |
+| bind.arithmetic_fold | plan/arithmetic_rewrite.cc#FoldConstant | arithmetic.arithmetic_fold | covered | Separates an evaluated integer constant from a column dependency and a constant left for execution. |
+| bind.identity | plan/arithmetic_rewrite.cc#Simplify | arithmetic.identity | covered | Identifies the constant side, neutral operand, exact widening, refusal or zero preserving NULL and evaluation. |
+| bind.factor_or | plan/binder.cc#BindElement | binding.factor_or | covered | Separates shared conjuncts from implied IN lists and records branches bound only to preserve errors, including failed checks. |
+| bind.implied_list | plan/or_factoring.cc#DeriveImpliedInLists | binding.implied_list | covered | Tracks candidate ordinal and branch count. Distinguishes missing bounds, mixed kinds, singletons, existing predicates and a new list. |
+| bind.domain_bound | plan/predicate_domain.cc#PredicateTupleBound | statistics.domain_bound statistics.domain_key statistics.domain_combine | covered | Shows key reductions, intersection or union of arms, which bound wins, and remaining work or exhaustion. Bounds themselves stay private. |
 
 ## Predicate placement, input estimates and initial joins
 
 | Site | Source | Rules | Status | Decision and remaining gap |
 | --- | --- | --- | --- | --- |
-| bind.outer_blocks | plan/binder.cc#BuildBlocks | - | silent | The trace omits where a LEFT or FULL join divides the FROM list into separately ordered inputs. |
-| bind.outer_condition | plan/binder.cc#BindUnitConjunct | binding.route_outer_on | covered | Reports whether an outer join condition goes to the right input, becomes a key or remains a residual and which inputs the residual reads. |
+| bind.outer_blocks | plan/binder.cc#BuildBlocks | binding.outer_blocks | covered | Identifies each LEFT or FULL join by FROM position, its left and right join blocks and the relation the enclosing block orders. |
+| bind.outer_condition | plan/binder.cc#BindUnitConjunct | binding.route_outer_on | covered | Reports right input filtering, key creation, residual inputs and rejection of references outside the outer join. |
 | bind.local_condition | plan/binder.cc#BindOnOneRelation | binding.route_predicate | covered | Distinguishes a scan predicate from a compound condition, a computed filter or a filter above an input that can contain padded rows. |
-| bind.join_condition | plan/binder.cc#BindAcrossRelations | binding.route_predicate | partial | Reports key creation, merging of equivalent keys and residual placement. The residual event omits the failed key test. |
-| bind.key_type | plan/key_type.cc#KeyType | - | silent | No event explains selection of an exact common key type or refusal due to floating point, Boolean or excessive decimal precision. |
-| bind.equivalent_keys | plan/binder.cc#BindWhere | binding.infer_join_edges | partial | Reports counts of written and inferred edges. It omits the equivalence classes and the endpoints of each inferred edge. |
-| bind.key_domain | plan/binder.cc#KeyDomainOf | statistics.key_domain | partial | Reports the domain estimate from a footer range, a distinct count hint or unknown statistics. Expressions that cannot map to a table column have no reason. |
-| bind.predicate_rows | plan/binder.cc#FilteredRelationRows | statistics.predicate_rows | partial | Shows rows before and after a scan predicate, range precision and domain size. Constant FALSE and predicates without local column statistics bypass this event. |
+| bind.join_condition | plan/binder.cc#BindAcrossRelations | binding.route_predicate binding.join_key | covered | Reports new and merged keys. For residuals, distinguishes predicate shape, invalid input sets, missing key types and inexact widening. |
+| bind.key_type | plan/key_type.cc#KeyType | binding.key_type | covered | Reports input types, decimal widths and scales, and the common key type or the reason exact comparison is unavailable. |
+| bind.equivalent_keys | plan/binder.cc#BindWhere | binding.infer_join_edges | covered | Reports written and inferred edge counts per join block. Match the block to order.infer_keys for each equality class and its endpoints. |
+| bind.key_domain | plan/binder.cc#KeyDomainOf | statistics.key_domain | covered | Distinguishes footer ranges, distinct count hints, missing statistics, expressions, unsupported casts and columns outside a base table. |
+| bind.predicate_rows | plan/binder.cc#FilteredRelationRows | statistics.predicate_rows | covered | Reports scan predicate estimates and constant FALSE, and explains skipped estimates for unknown row counts, derived inputs and nonlocal columns. |
 | bind.input_rows | plan/binder.cc#OrderBlock | statistics.input_rows | covered | Reports each local input estimate and distinguishes table rows, filtered rows, derived inputs, outer joins and unknown counts. |
-| bind.disconnected | plan/binder.cc#OrderBlock | binding.disconnected_inputs | partial | Reports how many inputs enter the core and how many join separately as single rows. It omits the proof for each separated input. |
-| bind.residual_cost | plan/binder.cc#OrderConnectedBlock | - | silent | No event shows whether the initial DPccp search received comparison and column width costs or why the block was ineligible. |
-| bind.overlap | plan/binder.cc#RefineBuildSides | statistics.key_overlap binding.refine_build | partial | Reports a bounded overlap estimate, deferral or failure, then the refined build choice and row estimates. Earlier shape and selectivity checks have no reasons. |
+| bind.disconnected | plan/binder.cc#OrderBlock | binding.disconnected_inputs binding.one_row_input | covered | Shows which inputs qualify as unfiltered one-row aggregates and why others stay in the core. Identifies the seed and both counts. |
+| bind.residual_cost | plan/binder.cc#OrderConnectedBlock | binding.residual_cost | covered | Reports the comparison and payload column counts passed to DPccp or the ordering policy, block shape or predicate test that rules out this cost model. |
+| bind.overlap | plan/binder.cc#RefineBuildSides | statistics.key_overlap binding.refine_build | covered | Explains shape, selectivity and scan limits, unavailable statistics and failed reads. Reports the overlap estimate and build choice against the required margin. |
 | bind.outer_build | plan/binder.cc#UnitNode | binding.outer_build | covered | Shows the chosen build side, both input estimates and whether the preserved side ratio or a fixed choice governs it. |
 | bind.join_step | plan/binder.cc#CoreTree | binding.join_step | covered | Records keyed joins and cross products, both child IDs, row estimates, build orientation and the resulting node. |
-| bind.semi_pushdown | plan/binder.cc#PushSemiJoinsDown | binding.push_semi_join | partial | Reports movement to one input. It omits rejection for multiple inputs, missing estimates or an input larger than the joined result. |
+| bind.semi_pushdown | plan/binder.cc#PushSemiJoinsDown | binding.push_semi_join | covered | Reports the chosen relation or a blocking join shape, probe, missing estimate or unfavorable input and result row counts. |
 
 ## Subquery binding and unnesting
 
 | Site | Source | Rules | Status | Decision and remaining gap |
 | --- | --- | --- | --- | --- |
-| bind.subquery_shape | plan/binder.cc#BindSubqueryBlock | - | silent | No event identifies free variables that require a dependent join, a one-row proof for a scalar, or conversion of independent EXISTS to COUNT over LIMIT 1. |
-| bind.subquery_kind | plan/binder.cc#JoinSubquery | - | silent | The trace omits selection of semi, anti and null-aware joins, including when a grouped membership test must keep a mark and filter. |
-| bind.subquery_reuse | plan/binder.cc#SubqueryValue | - | silent | The trace omits reuse of a previous scalar value and rechecks needed when visible input bindings change. |
-| bind.subquery_build | plan/binder.cc#SubqueryJoinNode | - | silent | No event reports the row estimates and build side used for a direct subquery join. |
+| bind.subquery_shape | plan/binder.cc#BindSubqueryBlock | binding.subquery_shape binding.subquery_binding | covered | Links each free column to its subplan and distinguishes dependent joins, one-row proofs, scalar cardinality checks, EXISTS over LIMIT 1 and shape refusals. |
+| bind.subquery_kind | plan/binder.cc#JoinSubquery | binding.subquery_kind binding.replace_mark | covered | Reports the join kind for scalar, existence and membership tests. Shows whether a mark can become a semi or anti join or must remain for safety or another consumer. |
+| bind.subquery_reuse | plan/binder.cc#SubqueryValue | binding.subquery_reuse | covered | Links scalar values and membership marks by column ID. Reports fresh bindings, immediate reuse and reuse after visibility, alias or probe checks. |
+| bind.subquery_build | plan/binder.cc#SubqueryJoinNode | binding.subquery_build | covered | Reports the estimates used to choose the build side, fixed right builds and deferred choices for dependent joins. |
 | unnest.walk | plan/unnesting.cc#WalkNode | unnest.dependent_join | covered | Links the original dependent join to its rewritten result, or reports an unsupported shape or invariant failure after walking the replacement. |
 | unnest.skip | plan/unnesting.cc#Unnest | unnest.dependent_join | covered | Reports a skipped pass when the tree contains no dependent join. |
 | unnest.strategy | plan/unnesting.cc#UnnestWithoutMixedGrouping | unnest.unnest_strategy | covered | Distinguishes membership, single-match scalar, lifted EXISTS, an independent filtered aggregate and scalar aggregation. |
-| unnest.descent | plan/unnesting.cc#Descend | - | silent | The trace omits which maps and sorts the chosen mode discards or carries, and the operator that stops descent to the correlated filter. |
-| unnest.refusal | plan/unnesting.cc#Refuse | unnest.unnest_refusal | partial | Reports the rejected candidate, join kind and depth, including unsafe inputs, unsupported keys and order-sensitive evaluation. Generic shape refusals omit the failed condition. |
-| unnest.exists | plan/unnesting.cc#ExistsJoin | - | silent | No event distinguishes an empty existence test, removal of a redundant LIMIT, a direct join or evaluation per binding after grouping or OFFSET. |
-| unnest.lift | plan/unnesting.cc#LiftJoin | - | silent | The trace omits which correlated conjuncts become keys, stay as residuals or remain on the inner input, and how the lifted join chooses its build side. |
-| unnest.joined_bindings | plan/unnesting.cc#LiftJoinedBindings | - | silent | No event explains when both join inputs carry the same bindings or when existence alone lets one input filter the other. |
-| unnest.membership_key | plan/unnesting.cc#MembershipUsesHashKey | - | silent | No event explains when a semi join hashes the membership key or keeps a residual to preserve evaluation of a deferred item or unsafe condition. |
-| unnest.mark | plan/unnesting.cc#LiftJoin | - | silent | The trace omits the choice between a direct mark, grouped row and NULL counts, or separate candidate tests based on nullability and expected reduction. |
-| unnest.membership | plan/unnesting.cc#WalkDependent | unnest.membership | partial | Reports conversion to independent NOT IN or nested lookups. It omits rejections for low probe counts, a limiting ancestor, costly key domains or unsafe copying. |
-| unnest.scalar | plan/unnesting.cc#SingleJoin | - | silent | The trace omits the choice between a lifted scalar, ranking per binding and an aggregate join, including whether every binding must be consumed. |
-| unnest.scalar_keys | plan/unnesting.cc#ValueJoin | unnest.rollback | partial | Reports a retry with normalized scalar keys. It omits which outer columns lacked inner representatives and how computed equalities supplied them. |
+| unnest.descent | plan/unnesting.cc#Descend | unnest.descent | covered | Identifies the operator, mode and depth when maps or sorts are dropped, operations are carried, the correlation is found or descent stops. |
+| unnest.refusal | plan/unnesting.cc#Refuse | unnest.unnest_refusal unnest.descent | covered | Distinguishes blocked descent by strategy, missing correlations, unsafe inputs, unsupported keys and order-sensitive evaluation for each rejected attempt. |
+| unnest.exists | plan/unnesting.cc#ExistsJoin | unnest.exists | covered | Distinguishes empty and redundant limits, a lifted join, a single witness, static aggregation and grouping or OFFSET per binding. |
+| unnest.lift | plan/unnesting.cc#LiftJoin | unnest.lift_conjunct unnest.lift_build | covered | Classifies conjuncts by ordinal as equality keys, NULL-equal keys or residuals reading one or both inputs. Reports build orientation, estimates, ratio and witness limits. |
+| unnest.joined_bindings | plan/unnesting.cc#LiftJoinedBindings | unnest.joined_bindings unnest.unnest_refusal | covered | Reports matching tuple width, join kind, build side and whether one input only supplies a witness. Identifies mismatched keys and unsafe join conditions. |
+| unnest.membership_key | plan/unnesting.cc#MembershipUsesHashKey | unnest.membership_key | covered | Reports a correlation key or safe residuals permitting hashing, or the deferred item, unsafe residual or NULL semantics requiring a comparison. |
+| unnest.mark | plan/unnesting.cc#LiftJoin | unnest.mark unnest.mark_reduction | covered | Distinguishes a direct key, presence test, grouped counts and candidate tests. Gives nullability proofs and estimated groups and rows when they affect the choice. |
+| unnest.membership | plan/unnesting.cc#WalkDependent | unnest.membership unnest.nested_cost | covered | Reports independent NOT IN and nested lookups, probe and domain barriers, replay safety, and the estimated candidate pairs compared with the cost threshold. |
+| unnest.scalar | plan/unnesting.cc#SingleJoin | unnest.scalar unnest.unnest_refusal | covered | Distinguishes a lifted single match, ranking per binding, a scalar aggregate and partitioned evaluation. Reports whether all bindings must be consumed and why a slice is refused. |
+| unnest.scalar_keys | plan/unnesting.cc#ValueJoin | unnest.scalar_key unnest.rollback | covered | Identifies missing and selected representatives by column ID, computed or widened equalities by expression slot, lifted guards and retries with normalized keys. |
 | unnest.join_back | plan/unnesting.cc#ValueJoin | unnest.join_back | covered | Reports INNER or LEFT, treatment of empty values, an empty outer input, dependence on the outer row and the need for enabled keys. |
-| unnest.empty_proof | plan/unnesting.cc#ProveJoinBack | - | silent | The trace omits the strict expression or rejecting predicate that proves empty values cannot survive, or the ancestor that blocks the proof. |
-| unnest.key_restriction | plan/unnesting.cc#RestrictToTheOuterKeys | - | silent | No event shows whether restricting aggregation to outer keys pays for a second build, including the fourfold row estimate test and guards on copying the input. |
-| unnest.domain | plan/unnesting.cc#CorrelatedDomainJoin | unnest.unnest_strategy unnest.unnest_refusal | partial | Reports a binding, grouping, slice or window domain and refusals for unsupported keys or unsafe replay. It omits the chosen binding source and reductions to a single existence witness. |
-| unnest.domain_operations | plan/unnesting.cc#DomainBindings | - | silent | No event identifies where binding columns enter each set arm or join, or when an independent input avoids duplication across bindings. |
-| unnest.window | plan/unnesting.cc#CorrelatedDomainJoin | unnest.rollback | partial | Reports abandonment of a scalar window reduction. It omits successful reduction to an aggregate and elimination of unused windows in EXISTS. |
-| unnest.grouping | plan/unnesting.cc#UnnestOrdinary | unnest.rollback | partial | Reports rollback to a binding domain after ordinary unnesting fails for mixed grouping sets. It omits why a block starts directly with a domain. |
-| unnest.retry | plan/unnesting.cc#UnnestJoin | unnest.unnest_strategy unnest.rollback | partial | Reports empty marked EXISTS and retries after ordinary refusal or unresolved correlation. It omits why one failed alternative takes precedence over another. |
-| unnest.proof | plan/unnesting.cc#UnnestJoin | unnest.unnest_proof | partial | Confirms closure of the right input and preservation of output columns. Failures do not distinguish a remaining free variable from a lost output. |
-| unnest.nested_retry | plan/unnesting.cc#WalkDependent | unnest.rollback unnest.unnest_refusal | partial | Reports finishing a pending probe, retrying with exact bindings, and rejection of unsafe siblings, scalar groups or set inputs. It omits when an empty probe suppresses the build. |
+| unnest.empty_proof | plan/unnesting.cc#ProveJoinBack | unnest.empty_proof | covered | Identifies strict expressions that propagate NULL, the rejecting predicate by ordinal and ancestor depth, a blocking operator or the absence of a rejecting filter. |
+| unnest.key_restriction | plan/unnesting.cc#RestrictToTheOuterKeys | unnest.key_restriction | covered | Reports the scan filter shortcut, cloning and key barriers, and the fourfold row test with estimates and the selected outer source. |
+| unnest.domain | plan/unnesting.cc#CorrelatedDomainJoin | unnest.unnest_strategy unnest.unnest_refusal unnest.domain unnest.rollback | covered | Identifies the domain type, exact binding source, replay failures and reductions to a flag, a grouping detail or a single witness. |
+| unnest.domain_operations | plan/unnesting.cc#DomainBindings | unnest.domain_operation unnest.unnest_refusal | covered | Shows which join inputs and set arms carry bindings, which independent inputs can run once, and where predicates or witness limits apply. |
+| unnest.window | plan/unnesting.cc#CorrelatedDomainJoin | unnest.window unnest.rollback | covered | Distinguishes scalar or membership reduction, a rejected reduction, per-binding partitioning, elimination for EXISTS and rollback of a failed lift. |
+| unnest.grouping | plan/unnesting.cc#UnnestOrdinary | unnest.grouping unnest.rollback | covered | Distinguishes direct set and correlated grouping domains from an ordinary attempt for independent grouping sets and its possible rollback. |
+| unnest.retry | plan/unnesting.cc#UnnestJoin | unnest.unnest_strategy unnest.rollback unnest.retry | covered | Reports empty marked EXISTS, retry eligibility and whether a slice, unresolved reference or domain error determines the final result. |
+| unnest.proof | plan/unnesting.cc#UnnestJoin | unnest.unnest_proof | covered | Confirms closure and preserved columns or distinguishes an open right input, a new free variable and a lost output column. |
+| unnest.nested_retry | plan/unnesting.cc#WalkDependent | unnest.rollback unnest.unnest_refusal unnest.suppress_build | covered | Reports pending probe completion, retries with exact bindings, unsafe siblings, scalar groups or set inputs and suppression of the build for an empty probe. |
 
 ## Logical rewrites and pruning
 
 | Site | Source | Rules | Status | Decision and remaining gap |
 | --- | --- | --- | --- | --- |
-| rewrite.preserved | plan/optimizer.cc#ReassociatePreservedJoins | rewrite.reassociate_left rewrite.reassociate_anti | partial | Compares probe counts and reports missing estimates. Preserved key, input safety and orientation checks can return earlier. |
-| rewrite.padding | plan/optimizer.cc#SimplifyFilteredLeftJoins | rewrite.left_to_inner | partial | Reports NULL rejection or a refusal. The trace omits the predicate that proves rejection and the effect on the new build side. |
-| rewrite.push_union | plan/union_branches.cc#Movable | - | silent | Compatibility of predicates and projected keys determines whether any arm can receive a filter. |
+| rewrite.preserved | plan/optimizer.cc#ReassociatePreservedJoins | rewrite.reassociate_left rewrite.reassociate_anti | covered | Reports orientation, join conditions, preserved-key and input safety failures, missing estimates and probe comparisons. |
+| rewrite.padding | plan/optimizer.cc#SimplifyFilteredLeftJoins | rewrite.left_to_inner rewrite.padding_proof | covered | Links the rejecting predicate ordinal and kind to the join, or reports why it stays outer. A conversion gives moved predicate count and old and new builds. |
+| rewrite.push_union | plan/union_branches.cc#Movable | rewrite.push_union | covered | Checks the union mapping, predicate columns and constant barriers before moving the filter. |
 | rewrite.arm | plan/union_branches.cc#IntoBranches | rewrite.union_branch | covered | Distinguishes a discarded arm, an unconditional arm and an arm retaining residual filters by input ordinal. |
-| rewrite.empty_union | plan/union_branches.cc#IntoBranches | - | silent | When all arms are impossible, a false filter over the first arm preserves the output schema. The per-arm verdicts omit this choice. |
-| rewrite.arm_proof | plan/union_branches.cc#TruthInBranch | - | silent | Constant propagation through projections and widening casts can prove a predicate. The proof source is absent. |
-| rewrite.truth | plan/branch_truth.cc#TruthOver | - | silent | No trace distinguishes incompatible domains, NULLs, comparisons and membership tests when deriving branch truth. |
+| rewrite.empty_union | plan/union_branches.cc#IntoBranches | rewrite.empty_union | covered | Reports surviving arm count or retention of the first arm under FALSE to preserve the output schema. |
+| rewrite.arm_proof | plan/union_branches.cc#TruthInBranch | rewrite.arm_proof | covered | Traces constant sources through projections, computations and exact casts, including failed proofs and type mismatches. |
+| rewrite.truth | plan/branch_truth.cc#TruthOver | rewrite.branch_truth | covered | Distinguishes NULLs, membership, comparisons, incompatible domains and missing operands with always and never verdicts. |
 | rewrite.count | plan/optimizer.cc#CountStarToRowCount | rewrite.metadata_count | covered | A sole global count uses an exact row count or reports an indirect scan or unknown count. |
-| rewrite.dependency | plan/optimizer.cc#DependentKeys | rewrite.dependent_keys | partial | Reports early stopping, a safe dependency or no proof. Omitted details include which expression failed the input or DOUBLE check. |
-| rewrite.limit | plan/optimizer.cc#LimitBelowProject | rewrite.limit_below_project | partial | Reports crossing a projection or computation. The first operator stopping movement has no separate event. |
-| rewrite.arithmetic | plan/optimizer.cc#RewriteArithmeticIn | rewrite.arithmetic | partial | Reports normalization or retention per expression. The event alone cannot distinguish multiple expressions at one node. |
+| rewrite.dependency | plan/optimizer.cc#DependentKeys | rewrite.dependent_keys rewrite.dependency_proof | covered | Reports early stops and identifies each computed key, its inputs and whether a non-key or DOUBLE blocks the proof. |
+| rewrite.limit | plan/optimizer.cc#LimitBelowProject | rewrite.limit_below_project rewrite.limit_barrier | covered | Reports each projection or computation crossed, then the node and operator stopping movement. |
+| rewrite.arithmetic | plan/optimizer.cc#RewriteArithmeticIn | rewrite.arithmetic | covered | Reports normalization or retention by node and expression ordinal. The arithmetic phase reports individual rule choices. |
 | rewrite.scan | plan/optimizer.cc#Pruner | rewrite.scan_columns | covered | Reports required and incoming column counts on each scan visit, including unchanged demand. |
-| rewrite.compute | plan/optimizer.cc#Pruner | - | silent | No decision identifies a discarded expression or removal of the final computation. |
-| rewrite.demand | plan/optimizer.cc#Pruner | - | silent | The trace omits how keys, predicates, residuals and set or window barriers determine the columns needed below a node. |
-| rewrite.anti | plan/optimizer.cc#Pruner | rewrite.anti_join | partial | Reports conversion to ANTI. Required columns or an insufficient unmatched-row proof can prevent conversion without an event. |
-| rewrite.group_filter | plan/optimizer.cc#PushGroupFilters | rewrite.group_filter | partial | Gives predicate count and whether the filter moved. It omits per-predicate barriers and partially retained conditions. |
-| rewrite.key_transfer | plan/optimizer.cc#PushGroupFilters | rewrite.propagate_key | partial | Gives the direction and result of an attempted transfer. No reason explains a transfer suppressed by join semantics. |
-| rewrite.key_safety | plan/optimizer.cc#PushKeyFilter | - | silent | No local verdict identifies a projection, unsafe computation, protected aggregate or incompatible key that stops pushdown. |
-| rewrite.domain | plan/optimizer.cc#ComputeSafety | - | silent | Range and error proofs gate movement past a checked computation. Their availability and outcomes lack events. |
-| rewrite.determinism | plan/optimizer.cc#CanReorderJoinExpression | - | silent | No direct event reports whether a site permits reordering an expression that could fail or change on re-evaluation. |
-| rewrite.group_build | plan/optimizer.cc#PreferGroupedBuild | rewrite.prefer_grouped_build | partial | Reports a range refusal, build ratio refusal or unique group keys. Width, pushed key and equality proofs can exit earlier. |
-| rewrite.window | plan/optimizer.cc#RewriteAggregateWindow | rewrite.aggregate_window | partial | Gives the summary side or a generic failure. Source identity, row bounds, exact arguments and residual safety lack separate verdicts. |
-| rewrite.membership | plan/optimizer.cc#RemoveRepeatedSelfJoinMembership | rewrite.remove_self_membership | partial | Gives the membership proof result. Earlier key, type and build shape mismatches are silent. |
-| rewrite.guarded | plan/optimizer.cc#ReassociateNullRejectedLeftJoin | rewrite.reassociate_null_rejected_left | partial | Reports reduction, guard limit and estimate failures. Missing padding and totality proofs can stop it earlier. |
-| rewrite.scalar | plan/optimizer.cc#PlaceScalarEqualityOnBuild | rewrite.scalar_on_build | partial | Gives build extraction, probe key or scalar preservation outcomes. Scalar arity, comparison type and input safety failures are silent. |
-| rewrite.output | plan/optimizer.cc#OptimizeBoundPlan | rewrite.preserve_output | partial | Output order mismatch discards a candidate at steps 2, 25 or 27. The discarded root has no snapshot link. |
+| rewrite.compute | plan/optimizer.cc#Pruner | rewrite.prune_compute | covered | Identifies each discarded expression and output column, then whether the compute node survives. |
+| rewrite.demand | plan/optimizer.cc#Pruner | rewrite.column_demand | covered | Reports the size of the propagated ID set after predicates, keys, residuals and set or window barriers. This set can include IDs belonging to sibling inputs. |
+| rewrite.anti | plan/optimizer.cc#Pruner | rewrite.anti_join | covered | Reports conversion to ANTI or the failed build, predicate, unmatched-row or unused-output proof. |
+| rewrite.group_filter | plan/optimizer.cc#PushGroupFilters | rewrite.group_filter rewrite.group_predicate | covered | Records grouped probe and safety gates, per-predicate retention or key movement, and the final filter disposition. |
+| rewrite.key_transfer | plan/optimizer.cc#PushGroupFilters | rewrite.propagate_key | covered | Reports direction, failure to prove safety, incompatible keys and restrictions on transfers from a nullable input. |
+| rewrite.key_safety | plan/optimizer.cc#PushKeyFilter | rewrite.key_safety | covered | Identifies protected producers, projections, aggregate keys, computations and join barriers along the pushdown path. |
+| rewrite.domain | plan/optimizer.cc#ComputeSafety | rewrite.compute_domain | covered | Records the arithmetic proof used and whether it succeeded, including missing bounds, checked ranges and decimal precision. |
+| rewrite.determinism | plan/optimizer.cc#CheckJoinExpression | rewrite.join_expression | covered | Reports compute, residual and partial aggregate proofs, distinguishing volatility from a possible evaluation failure. |
+| rewrite.group_build | plan/optimizer.cc#PreferGroupedBuild | rewrite.prefer_grouped_build | covered | Distinguishes build shape, pushed keys, width, equality and key type, provenance, range and ratio failures. |
+| rewrite.window | plan/optimizer.cc#RewriteAggregateWindow | rewrite.aggregate_window rewrite.window_proof | covered | Identifies each attempted summary side and its first mismatch, including source identity, row bound, argument and residual safety. |
+| rewrite.membership | plan/optimizer.cc#RemoveRepeatedSelfJoinMembership | rewrite.remove_self_membership | covered | Reports semi and inner join shape, key, build scan, type and membership proof outcomes. |
+| rewrite.guarded | plan/optimizer.cc#ReassociateNullRejectedLeftJoin | rewrite.reassociate_null_rejected_left | covered | Distinguishes padding, outer conditions, unsafe inputs, missing estimates, reduction and guard limits. |
+| rewrite.scalar | plan/optimizer.cc#PlaceScalarEqualityOnBuild | rewrite.scalar_on_build | covered | Identifies predicate count, column equality, type, safety, scalar arity, build extraction and probe key decisions. |
+| rewrite.output | plan/optimizer.cc#OptimizeBoundPlan | rewrite.preserve_output | covered | Reports discarded candidates at steps 2, 25 and 27. With snapshots enabled, candidate_id links to the discarded tree. |
 | rewrite.fallback | plan/optimizer.cc#OptimizeBoundPlan | rewrite.memory_fallback | covered | Distinguishes a saved tree for a memory limit or guarded build from a missing retry slot or limit. |
 
 ## Aggregate placement and UNION alternatives
@@ -287,7 +287,7 @@ survived. In particular, check `sharing.trial` and `planning.attempt` before ass
 | Site | Source | Rules | Status | Decision and remaining gap |
 | --- | --- | --- | --- | --- |
 | order.relation_limit | plan/relation_count.cc#Top | - | silent | Checks expanded reference counts against the relation limit and computes the widest reachable FROM list. Neither limiting block is identified. |
-| order.infer_keys | plan/join_order.cc#InferJoinEdges | - | silent | Infers equalities between representatives and strengthens null matching when an ordinary equality rejects nulls. The proof chain is absent. |
+| order.infer_keys | plan/join_order.cc#InferJoinEdges | binding.equivalent_key | covered | Links written and inferred column pairs by equality class and join block. Identifies null-safe keys strengthened by ordinary equality. |
 | order.independent_keys | plan/join_graph.h#IndependentKeys | - | silent | Removes redundant equality keys separately for each null matching mode. Dropped keys are absent. |
 | order.components | plan/join_order.cc#OrderJoins | - | silent | Renumbers disconnected components and combines them with the largest probe first. The original positions, component estimates and ties are absent. |
 | order.strategy | plan/join_order.cc#Order | binding.initial_order | covered | Reports binary orientation, deferred search, DPccp, greedy ordering or fallback with input and edge counts, the vertex limit and build ratio. |

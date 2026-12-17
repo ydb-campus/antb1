@@ -14,6 +14,8 @@
 
 namespace antb1::plan {
 
+class PlannerTrace;
+
 // Exact counts on the physical scan for a key with at least one NULL.
 struct NullableKey {
   int64_t non_null;
@@ -44,6 +46,7 @@ struct InnerInputs {
 // Require total inputs and read domain statistics only for the region's keys.
 std::optional<InnerInputs> DescribeInnerInputs(const JoinRegion& region, RowEstimates& estimates,
                                                JoinSearchReason* reason = nullptr,
-                                               ScanFilterMode filters = ScanFilterMode::kStrongest);
+                                               ScanFilterMode filters = ScanFilterMode::kStrongest,
+                                               PlannerTrace* trace = nullptr);
 
 }  // namespace antb1::plan

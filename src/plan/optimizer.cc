@@ -83,6 +83,15 @@ void TraceRewrite(PlannerTrace* trace, const LogicalNodePtr& node, std::string_v
   }
 }
 
+void TraceDiscardedOutput(PlannerTrace* trace, const LogicalNodePtr& retained,
+                          const LogicalNodePtr& discarded) {
+  if (trace != nullptr && trace->WantsDecisions()) {
+    trace->Decision("rewrite", "preserve_output", TraceOutcome::kRejected, "output_order_changed",
+                    {{"node_id", trace->NodeId(retained)},
+                     {"candidate_id", trace->CandidateSnapshot("preserve_output", discarded)}});
+  }
+}
+
 bool IsOrdinaryEquijoin(const JoinNode& join) {
   return !join.keys.empty() && join.residual.empty() &&
          !join.verify_dimension_business_field.has_value() &&
@@ -199,18 +208,26 @@ LogicalNodePtr RemoveRepeatedSelfJoinMembership(const LogicalNodePtr& node, Plan
            join->keys.size() == 1 && IsOrdinaryEquijoin(*join);
   };
   if (!left_semi(second)) {
+    if (second != nullptr && second->kind == JoinKind::kSemi) {
+      TraceRewrite(trace, node, "remove_self_membership", TraceOutcome::kRejected,
+                   "semi_build_or_keys");
+    }
     return current;
   }
   const auto* first = std::get_if<JoinNode>(second->left.get());
   const auto& second_key = second->keys.front();
   if (!left_semi(first) || second_key.left.id == kNoColumnId ||
       first->keys.front().left.id != second_key.left.id) {
+    TraceRewrite(trace, node, "remove_self_membership", TraceOutcome::kRejected,
+                 "different_semi_key");
     return current;
   }
   ColumnId id = second_key.right.id;
   const auto* inner = std::get_if<JoinNode>(MembershipKeyInput(second->right.get(), id));
   if (inner == nullptr || inner->kind != JoinKind::kInner || inner->keys.size() != 1 ||
       !IsOrdinaryEquijoin(*inner)) {
+    TraceRewrite(trace, node, "remove_self_membership", TraceOutcome::kRejected,
+                 "inner_build_shape");
     return current;
   }
   const bool build_left = inner->build == BuildSide::kLeft;
@@ -221,11 +238,17 @@ LogicalNodePtr RemoveRepeatedSelfJoinMembership(const LogicalNodePtr& node, Plan
   const auto& probe_key = build_left ? equal.right : equal.left;
   const auto* scan = std::get_if<ScanNode>(build_input.get());
   const std::array equalities{&first->keys.front(), &second_key, &equal};
-  if (id != build_key.id || scan == nullptr || scan->table == nullptr || !ScanField(*scan, id) ||
-      !std::ranges::all_of(equalities, [&](const JoinKey* equality) {
+  if (id != build_key.id || scan == nullptr || scan->table == nullptr || !ScanField(*scan, id)) {
+    TraceRewrite(trace, node, "remove_self_membership", TraceOutcome::kRejected,
+                 "build_key_not_scan");
+    return current;
+  }
+  if (!std::ranges::all_of(equalities, [&](const JoinKey* equality) {
         return equality->left.type == second_key.left.type &&
                equality->right.type == second_key.left.type;
       })) {
+    TraceRewrite(trace, node, "remove_self_membership", TraceOutcome::kRejected,
+                 "incompatible_keys");
     return current;
   }
   const auto known = UnequalSelfJoin(first->right.get(), first->keys.front().right.id);
@@ -313,30 +336,44 @@ LogicalNodePtr PlaceScalarEqualityOnBuild(const LogicalNodePtr& node, PlannerTra
     return PlaceScalarEqualityOnBuild(input, trace);
   });
   const auto* filter = std::get_if<FilterNode>(current.get());
-  if (filter == nullptr || filter->predicates.size() != 1) {
+  if (filter == nullptr) {
     return current;
   }
   const auto* scalar = std::get_if<JoinNode>(filter->input.get());
+  if (scalar == nullptr || scalar->kind != JoinKind::kOneRow) {
+    return current;
+  }
+  if (filter->predicates.size() != 1) {
+    TraceRewrite(trace, node, "scalar_on_build", TraceOutcome::kRejected, "predicate_count");
+    return current;
+  }
   const Predicate& predicate = filter->predicates.front();
-  if (scalar == nullptr || scalar->kind != JoinKind::kOneRow ||
-      predicate.kind != Predicate::Kind::kCompareColumns || predicate.op != CompareOp::kEq ||
+  if (predicate.kind != Predicate::Kind::kCompareColumns || predicate.op != CompareOp::kEq ||
       !predicate.column || !predicate.other) {
+    TraceRewrite(trace, node, "scalar_on_build", TraceOutcome::kRejected, "not_column_equality");
     return current;
   }
   const BoundColumn& left = *predicate.column;
   const BoundColumn& right = *predicate.other;
-  if (left.type != right.type || (!IsInteger(left.type) && left.type != LogicalType::kDate) ||
-      !IsTotalJoinInput(*scalar->left)) {
+  if (left.type != right.type || (!IsInteger(left.type) && left.type != LogicalType::kDate)) {
+    TraceRewrite(trace, node, "scalar_on_build", TraceOutcome::kRejected,
+                 "unsupported_comparison_type");
+    return current;
+  }
+  if (!IsTotalJoinInput(*scalar->left)) {
+    TraceRewrite(trace, node, "scalar_on_build", TraceOutcome::kRejected, "unsafe_input");
     return current;
   }
 
   const auto scalar_ids = OutputIds(*scalar->right);
   if (scalar_ids.size() != 1) {
+    TraceRewrite(trace, node, "scalar_on_build", TraceOutcome::kRejected, "scalar_arity");
     return current;
   }
   const ColumnId value = scalar_ids.front();
   const bool value_on_left = left.id == value;
   if (value_on_left == (right.id == value)) {
+    TraceRewrite(trace, node, "scalar_on_build", TraceOutcome::kRejected, "not_one_scalar_operand");
     return current;
   }
   const ColumnId column = value_on_left ? right.id : left.id;
@@ -462,18 +499,31 @@ LogicalNodePtr ReassociateNullRejectedLeftJoin(const LogicalNodePtr& node, RowEs
   if (!outer_on_left) {
     outer = std::get_if<JoinNode>(inner->right.get());
   }
-  if (outer == nullptr || outer->kind != JoinKind::kLeft || !CanReassociate(*outer) ||
-      !IsTotalJoinInput(*outer->left) || !IsTotalJoinInput(*outer->right)) {
+  if (outer == nullptr || outer->kind != JoinKind::kLeft) {
+    return current;
+  }
+  if (!CanReassociate(*outer)) {
+    TraceRewrite(trace, node, "reassociate_null_rejected_left", TraceOutcome::kRejected,
+                 "outer_conditions");
+    return current;
+  }
+  if (!IsTotalJoinInput(*outer->left) || !IsTotalJoinInput(*outer->right)) {
+    TraceRewrite(trace, node, "reassociate_null_rejected_left", TraceOutcome::kRejected,
+                 "unsafe_outer");
     return current;
   }
   const auto& dimension = outer_on_left ? inner->right : inner->left;
   if (!IsTotalJoinInput(*dimension)) {
+    TraceRewrite(trace, node, "reassociate_null_rejected_left", TraceOutcome::kRejected,
+                 "unsafe_dimension");
     return current;
   }
   const auto padded_ids = OutputIds(*outer->right);
   const JoinKey& key = inner->keys.front();
   const ColumnId id = (outer_on_left ? key.left : key.right).id;
   if (!std::ranges::contains(padded_ids, id)) {
+    TraceRewrite(trace, node, "reassociate_null_rejected_left", TraceOutcome::kRejected,
+                 "not_padded_key");
     return current;
   }
   const auto domain = DistinctValues(*outer->right, std::span(&id, 1));
@@ -561,17 +611,25 @@ bool RejectsPadding(const Predicate& predicate, const std::vector<ColumnId>& pad
   return false;
 }
 
-const JoinNode* LeftJoinRejectedBy(const FilterNode& filter) {
+const JoinNode* LeftJoinRejectedBy(const FilterNode& filter, PlannerTrace* trace = nullptr) {
   const auto* join = std::get_if<JoinNode>(filter.input.get());
   if (join == nullptr || join->kind != JoinKind::kLeft || !CanReassociate(*join) ||
       !std::ranges::all_of(filter.predicates, CanSkipPredicate)) {
     return nullptr;
   }
   const auto padded = OutputIds(*join->right);
-  return std::ranges::any_of(filter.predicates,
-                             [&](const Predicate& p) { return RejectsPadding(p, padded); })
-             ? join
-             : nullptr;
+  const auto proof = std::ranges::find_if(
+      filter.predicates, [&](const Predicate& p) { return RejectsPadding(p, padded); });
+  if (proof == filter.predicates.end()) {
+    return nullptr;
+  }
+  if (trace != nullptr && trace->WantsDecisions()) {
+    trace->Decision("rewrite", "padding_proof", TraceOutcome::kApplied, "predicate_rejects_null",
+                    {{"node_id", trace->NodeId(filter.input)},
+                     {"predicate", proof - filter.predicates.begin()},
+                     {"predicate_kind", std::to_underlying(proof->kind)}});
+  }
+  return join;
 }
 
 LogicalNodePtr SimplifyFilteredLeftJoins(const LogicalNodePtr& node, RowEstimates& estimates,
@@ -580,11 +638,11 @@ LogicalNodePtr SimplifyFilteredLeftJoins(const LogicalNodePtr& node, RowEstimate
     return SimplifyFilteredLeftJoins(input, estimates, build_ratio, trace);
   });
   const auto* filter = std::get_if<FilterNode>(current.get());
-  const auto* join = filter == nullptr ? nullptr : LeftJoinRejectedBy(*filter);
+  const auto* join = filter == nullptr ? nullptr : LeftJoinRejectedBy(*filter, trace);
   // An empty inner build can skip its probe. Changing the build or pushing a filter can
   // also skip evaluation on either input, so checked computations must keep their order.
   if (join == nullptr || !IsTotalJoinInput(*join->left) || !IsTotalJoinInput(*join->right)) {
-    if (trace != nullptr && filter != nullptr) {
+    if (trace != nullptr && trace->WantsDecisions() && filter != nullptr) {
       const auto* original = std::get_if<JoinNode>(filter->input.get());
       if (original != nullptr && original->kind == JoinKind::kLeft) {
         trace->Decision("rewrite", "left_to_inner", TraceOutcome::kRejected,
@@ -593,10 +651,6 @@ LogicalNodePtr SimplifyFilteredLeftJoins(const LogicalNodePtr& node, RowEstimate
       }
     }
     return current;
-  }
-  if (trace != nullptr) {
-    trace->Decision("rewrite", "left_to_inner", TraceOutcome::kApplied, "null_rejected",
-                    {{"node_id", trace->NodeId(node)}});
   }
   JoinNode inner = *join;
   inner.kind = JoinKind::kInner;
@@ -623,6 +677,13 @@ LogicalNodePtr SimplifyFilteredLeftJoins(const LogicalNodePtr& node, RowEstimate
     }
   }
   inner.build = ChooseBuildSide(inner.left_input_estimate, inner.right_input_estimate, build_ratio);
+  if (trace != nullptr && trace->WantsDecisions()) {
+    trace->Decision("rewrite", "left_to_inner", TraceOutcome::kApplied, "null_rejected",
+                    {{"node_id", trace->NodeId(node)},
+                     {"old_build_left", join->build == BuildSide::kLeft},
+                     {"build_left", inner.build == BuildSide::kLeft},
+                     {"pushed", filter->predicates.size() - above.predicates.size()}});
+  }
   above.input = Make(std::move(inner));
   return above.predicates.empty() ? above.input : Make(std::move(above));
 }
@@ -641,7 +702,7 @@ LogicalNodePtr ReassociatePreservedJoins(const LogicalNodePtr& node, JoinKind ki
   const auto find_outer = [&](const LogicalNodePtr& input) -> const JoinNode* {
     filter = kind == JoinKind::kLeft ? std::get_if<FilterNode>(input.get()) : nullptr;
     const auto* join =
-        filter == nullptr ? std::get_if<JoinNode>(input.get()) : LeftJoinRejectedBy(*filter);
+        filter == nullptr ? std::get_if<JoinNode>(input.get()) : LeftJoinRejectedBy(*filter, trace);
     return join != nullptr && join->kind == kind ? join : nullptr;
   };
   const auto* outer = find_outer(inner->left);
@@ -649,11 +710,18 @@ LogicalNodePtr ReassociatePreservedJoins(const LogicalNodePtr& node, JoinKind ki
   if (!outer_on_left) {
     outer = find_outer(inner->right);
   }
-  if (outer == nullptr || (filter == nullptr && outer->build != BuildSide::kRight) ||
-      !IsOrdinaryEquijoin(*outer) || (filter != nullptr && !CanReassociate(*inner))) {
+  const std::string_view rule = kind == JoinKind::kAnti ? "reassociate_anti" : "reassociate_left";
+  if (outer == nullptr) {
     return current;
   }
-  const std::string_view rule = kind == JoinKind::kAnti ? "reassociate_anti" : "reassociate_left";
+  if (filter == nullptr && outer->build != BuildSide::kRight) {
+    TraceRewrite(trace, node, rule, TraceOutcome::kRejected, "outer_build_orientation");
+    return current;
+  }
+  if (!IsOrdinaryEquijoin(*outer) || (filter != nullptr && !CanReassociate(*inner))) {
+    TraceRewrite(trace, node, rule, TraceOutcome::kRejected, "unsafe_conditions");
+    return current;
+  }
   const std::optional<int64_t> preserved_rows = outer->left_input_estimate;
   if (!preserved_rows.has_value() || *preserved_rows == std::numeric_limits<int64_t>::max()) {
     TraceRewrite(trace, node, rule, TraceOutcome::kRejected, "unknown_estimate");
@@ -663,11 +731,13 @@ LogicalNodePtr ReassociatePreservedJoins(const LogicalNodePtr& node, JoinKind ki
   if (!std::ranges::all_of(inner->keys, [&](const JoinKey& key) {
         return std::ranges::contains(preserved, (outer_on_left ? key.left : key.right).id);
       })) {
+    TraceRewrite(trace, node, rule, TraceOutcome::kRejected, "not_preserved_key");
     return current;
   }
   const LogicalNodePtr& dimension = outer_on_left ? inner->right : inner->left;
   if (!IsTotalJoinInput(*outer->left) || !IsTotalJoinInput(*outer->right) ||
       !IsTotalJoinInput(*dimension)) {
+    TraceRewrite(trace, node, rule, TraceOutcome::kRejected, "unsafe_input");
     return current;
   }
   std::optional<int64_t> joined = inner->estimate;
@@ -677,6 +747,7 @@ LogicalNodePtr ReassociatePreservedJoins(const LogicalNodePtr& node, JoinKind ki
     // the second join to probe than anti-first.
     const BuildSide dimension_build = outer_on_left ? BuildSide::kRight : BuildSide::kLeft;
     if (inner->keys.size() != 1 || inner->build != dimension_build) {
+      TraceRewrite(trace, node, rule, TraceOutcome::kRejected, "anti_build_orientation");
       return current;
     }
     const JoinKey& key = inner->keys.front();
@@ -807,6 +878,7 @@ class ComputeSafety {
   bool use_aggregate_extrema = false;
   std::optional<JoinExpression> join_expression;
   RowEstimates* estimates = nullptr;
+  PlannerTrace* trace = nullptr;
 
   bool CanWiden(const Expr& operand, LogicalType target, const LogicalNodePtr& input) {
     if (!IsExactWidening(operand.type, target)) {
@@ -858,14 +930,23 @@ class ComputeSafety {
   }
 
   bool Arithmetic(const Expr& expr, const LogicalNodePtr& input) {
+    const auto record = [&](bool total, std::string_view proof) {
+      if (trace != nullptr && trace->WantsDecisions()) {
+        trace->Decision("rewrite", "compute_domain",
+                        total ? TraceOutcome::kApplied : TraceOutcome::kRejected, proof,
+                        {{"node_id", trace->NodeId(input)}, {"total", total}});
+      }
+      return total;
+    };
     const auto* op = std::get_if<ArithExpr>(&expr.node);
     if (op == nullptr || op->left == nullptr || op->right == nullptr) {
       return false;
     }
     if (join_expression == JoinExpression::kCompute && expr.type == LogicalType::kDecimal &&
         op->op == ArithOp::kMultiply) {
-      return TotalDecimalProduct(*op->left, *op->right, expr.type) ||
-             TotalDecimalProduct(*op->right, *op->left, expr.type);
+      return record(TotalDecimalProduct(*op->left, *op->right, expr.type) ||
+                        TotalDecimalProduct(*op->right, *op->left, expr.type),
+                    "decimal_product");
     }
     if ((use != Use::kFilter) && NarrowExact(expr.type) &&
         (op->op == ArithOp::kAdd || op->op == ArithOp::kSubtract ||
@@ -879,12 +960,14 @@ class ComputeSafety {
           const auto products = {left->min * right->min, left->min * right->max,
                                  left->max * right->min, left->max * right->max};
           const auto [lo, hi] = std::ranges::minmax(products);
-          return lo >= limit.min && hi <= limit.max;
+          return record(lo >= limit.min && hi <= limit.max, "product_bounds");
         }
         const bool add = op->op == ArithOp::kAdd;
-        return (add ? left->min + right->min : left->min - right->max) >= limit.min &&
-               (add ? left->max + right->max : left->max - right->min) <= limit.max;
+        return record((add ? left->min + right->min : left->min - right->max) >= limit.min &&
+                          (add ? left->max + right->max : left->max - right->min) <= limit.max,
+                      "sum_bounds");
       }
+      record(false, "missing_bounds");
     }
     if (expr.type == LogicalType::kDecimal &&
         (op->op == ArithOp::kAdd || op->op == ArithOp::kSubtract)) {
@@ -895,12 +978,12 @@ class ComputeSafety {
                arg->type.width() - arg->type.scale() < expr.type.width() - expr.type.scale() &&
                DecimalFits(*arg, input);
       };
-      return fits(op->left) && fits(op->right);
+      return record(fits(op->left) && fits(op->right), "decimal_carry");
     }
     if (expr.type != LogicalType::kDouble ||
         (op->op != ArithOp::kAdd && op->op != ArithOp::kSubtract && op->op != ArithOp::kMultiply &&
          op->op != ArithOp::kDivide)) {
-      return false;
+      return record(false, "unchecked_arithmetic");
     }
     // These operands convert to DOUBLE without a value error. Its four kernels use IEEE
     // arithmetic, including ordinary division by zero. Integer division and modulo differ.
@@ -912,7 +995,7 @@ class ComputeSafety {
              (std::holds_alternative<ColumnExpr>(arg->node) ||
               std::holds_alternative<ConstantExpr>(arg->node) || Arithmetic(*arg, input));
     };
-    return total(op->left) && total(op->right);
+    return record(total(op->left) && total(op->right), "double_operands");
   }
 
   const ColumnRange* RangeFor(const LogicalNodePtr& node, ColumnId id) {
@@ -1154,7 +1237,15 @@ bool CanSkipCompute(const ComputeNode& compute, ComputeSafety* safety) {
 
 LogicalNodePtr PushKeyFilter(const LogicalNodePtr& node, const Predicate& predicate,
                              PushdownState& state, GroupFilterContext context = {}) {
+  const auto record = [&](bool allowed, std::string_view reason) {
+    if (state.trace != nullptr && state.trace->WantsDecisions()) {
+      state.trace->Decision("rewrite", "key_safety",
+                            allowed ? TraceOutcome::kApplied : TraceOutcome::kRejected, reason,
+                            {{"node_id", state.trace->NodeId(node)}, {"operator", node->index()}});
+    }
+  };
   if (state.preserve.contains(node.get())) {
+    record(false, "protected_producer");
     return Make(FilterNode{.input = node, .predicates = {predicate}, .span = predicate.span});
   }
   ANTB1_CHECK(predicate.column.has_value());  // the equality or its remapped copy
@@ -1162,10 +1253,12 @@ LogicalNodePtr PushKeyFilter(const LogicalNodePtr& node, const Predicate& predic
   if (const auto* filter = std::get_if<FilterNode>(node.get())) {
     if (state.compute_safety.use == ComputeSafety::Use::kSharedProducer &&
         !std::ranges::all_of(filter->predicates, CanSkipPredicate)) {
+      record(false, "unsafe_filter");
       return Make(FilterNode{.input = node, .predicates = {predicate}, .span = predicate.span});
     }
     if (std::ranges::any_of(filter->predicates,
                             [&](const Predicate& p) { return SameEquality(p, predicate); })) {
+      record(false, "already_present");
       return node;
     }
     LogicalNodePtr below = PushKeyFilter(filter->input, predicate, state, below_context);
@@ -1180,18 +1273,22 @@ LogicalNodePtr PushKeyFilter(const LogicalNodePtr& node, const Predicate& predic
   if (const auto* project = std::get_if<ProjectNode>(node.get())) {
     if (const auto below = ThroughProject(
             *project, predicate, state.compute_safety.use == ComputeSafety::Use::kSharedProducer)) {
+      record(true, "remap_project");
       return WithInputs(*node, {PushKeyFilter(project->input, *below, state, below_context)});
     }
+    record(false, "unmapped_projection");
   }
   if (const auto* group = std::get_if<GroupAggregateNode>(node.get())) {
     const auto at = std::ranges::find(group->key_ids, predicate.column->id);
     if (at != group->key_ids.end()) {
       if (std::ranges::any_of(group->aggregates, CanFailOnGroup)) {
         if (state.compute_safety.use == ComputeSafety::Use::kSharedProducer) {
+          record(false, "checked_aggregate");
           return Make(FilterNode{.input = node, .predicates = {predicate}, .span = predicate.span});
         }
         state.keep_filtered_plan = true;
       }
+      record(true, "group_key");
       Predicate below = predicate;
       below.column = group->keys[Narrow<std::size_t>(at - group->key_ids.begin())];
       auto pushed = PushKeyFilter(group->input, below, state, below_context);
@@ -1200,13 +1297,18 @@ LogicalNodePtr PushKeyFilter(const LogicalNodePtr& node, const Predicate& predic
       }
       return WithInputs(*node, {std::move(pushed)});
     }
+    record(false, "not_group_key");
   }
   // Do not move a filter ahead of expressions which may fail, or through a computed key.
-  if (const auto* compute = std::get_if<ComputeNode>(node.get());
-      compute != nullptr &&
-      std::ranges::find(compute->ids, predicate.column->id) == compute->ids.end() &&
-      CanSkipCompute(*compute, &state.compute_safety)) {
-    return WithInputs(*node, {PushKeyFilter(compute->input, predicate, state, below_context)});
+  if (const auto* compute = std::get_if<ComputeNode>(node.get()); compute != nullptr) {
+    if (std::ranges::contains(compute->ids, predicate.column->id)) {
+      record(false, "computed_key");
+    } else if (CanSkipCompute(*compute, &state.compute_safety)) {
+      record(true, "total_compute");
+      return WithInputs(*node, {PushKeyFilter(compute->input, predicate, state, below_context)});
+    } else {
+      record(false, "unsafe_compute");
+    }
   }
   if (const auto* join = std::get_if<JoinNode>(node.get());
       join != nullptr && join->residual.empty() &&
@@ -1219,6 +1321,7 @@ LogicalNodePtr PushKeyFilter(const LogicalNodePtr& node, const Predicate& predic
     // A condition on a LEFT join's preserved input may move; one on its nullable input may not.
     if ((left && (join->kind == JoinKind::kInner || join->kind == JoinKind::kLeft)) ||
         (right && join->kind == JoinKind::kInner)) {
+      record(true, "join_input");
       JoinNode out = *join;
       auto& input = left ? out.left : out.right;
       input = PushKeyFilter(input, predicate, state, below_context);
@@ -1234,6 +1337,9 @@ LogicalNodePtr PushKeyFilter(const LogicalNodePtr& node, const Predicate& predic
       }
       return Make(std::move(out));
     }
+    record(false, "join_semantics_or_key");
+  } else if (join != nullptr) {
+    record(false, join->residual.empty() ? "unsafe_join_input" : "join_residual");
   }
   LogicalNodePtr placed =
       Make(FilterNode{.input = node, .predicates = {predicate}, .span = predicate.span});
@@ -1267,6 +1373,13 @@ LogicalNodePtr PushKeyFilter(const LogicalNodePtr& node, const Predicate& predic
     LogicalNodePtr branches =
         FilterIntoUnionBranches(placed, &state.keep_filtered_plan, state.trace);
     return branches != placed ? PushGroupFilters(branches, state, context) : placed;
+  }
+  if (state.trace != nullptr && !std::holds_alternative<ProjectNode>(*node) &&
+      !std::holds_alternative<ComputeNode>(*node) &&
+      !std::holds_alternative<GroupAggregateNode>(*node) &&
+      !std::holds_alternative<JoinNode>(*node)) {
+    const bool scan = std::holds_alternative<ScanNode>(*node);
+    record(scan, scan ? "scan" : "operator_barrier");
   }
   // Windows, limits, global aggregates, grouping sets and distinct set operations are barriers.
   return placed;
@@ -1381,29 +1494,46 @@ LogicalNodePtr PlaceGroupFilter(const LogicalNodePtr& current, const FilterNode&
           (join->build == BuildSide::kLeft ? join->right : join->left).get()) != nullptr;
   if (grouped_probe) {
     if (!context.CanMove()) {
+      TraceRewrite(state.trace, current, "group_filter", TraceOutcome::kRejected,
+                   "order_sensitive");
       return current;
     }
     if (auto moved = FilterGroupedProbe(filter, GroupedProbeFilterMode::kLogical)) {
+      TraceRewrite(state.trace, current, "group_filter", TraceOutcome::kApplied, "grouped_probe");
       return moved;
     }
     // A mixed filter may still have an exact key equality eligible for the existing
     // pushdown, provided every conjunct evaluated on the original matches is total.
     if (!std::ranges::all_of(filter.predicates, CanSkipPredicate)) {
+      TraceRewrite(state.trace, current, "group_filter", TraceOutcome::kRejected,
+                   "unsafe_predicate");
       return current;
     }
   }
   LogicalNodePtr below = filter.input;
   std::vector<Predicate> kept;
-  for (const Predicate& predicate : filter.predicates) {
+  for (std::size_t i = 0; i < filter.predicates.size(); ++i) {
+    const auto& predicate = filter.predicates[i];
+    const auto verdict = [&](bool moved, std::string_view reason) {
+      if (state.trace != nullptr && state.trace->WantsDecisions()) {
+        state.trace->Decision("rewrite", "group_predicate",
+                              moved ? TraceOutcome::kApplied : TraceOutcome::kRejected, reason,
+                              {{"node_id", state.trace->NodeId(current)}, {"predicate", i}});
+      }
+    };
     if (IsIntegerOrDateEquality(predicate)) {
       LogicalNodePtr pushed = PushKeyFilter(below, predicate, state, context.ForInput(*current));
       const auto* placed = std::get_if<FilterNode>(pushed.get());
       // Keep the original predicate order and filter span when nothing moved. In particular,
       // ordinary scan filters and repeated EXISTS checks need no rewrite here.
       if (pushed != below && (placed == nullptr || placed->input != below)) {
+        verdict(true, "key_moved");
         below = std::move(pushed);
         continue;
       }
+      verdict(false, "kept_at_boundary");
+    } else {
+      verdict(false, "not_key_equality");
     }
     kept.push_back(predicate);
   }
@@ -1435,7 +1565,7 @@ LogicalNodePtr PushGroupFilters(const LogicalNodePtr& node, PushdownState& state
   });
   if (const auto* filter = std::get_if<FilterNode>(current.get())) {
     auto placed = PlaceGroupFilter(current, *filter, state, context);
-    if (state.trace != nullptr) {
+    if (state.trace != nullptr && state.trace->WantsDecisions()) {
       state.trace->Decision(
           "rewrite", "group_filter",
           placed == current ? TraceOutcome::kUnchanged : TraceOutcome::kApplied,
@@ -1444,16 +1574,19 @@ LogicalNodePtr PushGroupFilters(const LogicalNodePtr& node, PushdownState& state
     }
     current = std::move(placed);
   }
-  if (const auto* join = std::get_if<JoinNode>(current.get());
-      join != nullptr && (join->kind == JoinKind::kInner || join->kind == JoinKind::kLeft)) {
+  const auto* join = std::get_if<JoinNode>(current.get());
+  if (join != nullptr && (join->kind == JoinKind::kInner || join->kind == JoinKind::kLeft)) {
     JoinNode out = *join;
     const GroupEqualities left = KnownGroupEqualities(out.left);
     const GroupEqualities right = KnownGroupEqualities(out.right);
     if (!left.safe || !right.safe) {
+      TraceRewrite(state.trace, node, "propagate_key", TraceOutcome::kRejected, "unsafe_input");
       return current;
     }
     const auto infer = [&](const GroupEqualities& known, bool from_left) {
       if (!known.grouped) {
+        TraceRewrite(state.trace, node, "propagate_key", TraceOutcome::kRejected,
+                     from_left ? "left_not_grouped" : "right_not_grouped");
         return;
       }
       for (const Predicate& predicate : known.values) {
@@ -1461,12 +1594,16 @@ LogicalNodePtr PushGroupFilters(const LogicalNodePtr& node, PushdownState& state
         for (const JoinKey& key : join->keys) {
           const BoundColumn& source = from_left ? key.left : key.right;
           const BoundColumn& target = from_left ? key.right : key.left;
+          if (predicate.column->id == source.id && source.type != target.type) {
+            TraceRewrite(state.trace, node, "propagate_key", TraceOutcome::kRejected,
+                         "incompatible_key");
+          }
           if (predicate.column->id == source.id && source.type == target.type) {
             Predicate inferred = predicate;
             inferred.column = target;
             auto& input = from_left ? out.right : out.left;
             auto pushed = PushKeyFilter(input, inferred, state, context.ForInput(*current));
-            if (state.trace != nullptr) {
+            if (state.trace != nullptr && state.trace->WantsDecisions()) {
               state.trace->Decision(
                   "rewrite", "propagate_key",
                   pushed == input ? TraceOutcome::kUnchanged : TraceOutcome::kApplied,
@@ -1481,8 +1618,14 @@ LogicalNodePtr PushGroupFilters(const LogicalNodePtr& node, PushdownState& state
     infer(left, true);
     if (join->kind == JoinKind::kInner) {
       infer(out.right == join->right ? right : KnownGroupEqualities(out.right), false);
+    } else {
+      TraceRewrite(state.trace, node, "propagate_key", TraceOutcome::kRejected,
+                   "nullable_to_preserved");
     }
     return out.left == join->left && out.right == join->right ? current : Make(std::move(out));
+  }
+  if (join != nullptr) {
+    TraceRewrite(state.trace, node, "propagate_key", TraceOutcome::kRejected, "join_semantics");
   }
   return current;
 }
@@ -1524,9 +1667,13 @@ LogicalNodePtr PreferGroupedBuild(const LogicalNodePtr& node, PushdownState& sta
       node, [&](const LogicalNodePtr& input) { return PreferGroupedBuild(input, state, ratio); });
   const auto* parent = std::get_if<GroupAggregateNode>(current.get());
   const auto* join = parent == nullptr ? nullptr : std::get_if<JoinNode>(parent->input.get());
-  if (join == nullptr || join->kind != JoinKind::kInner || !join->residual.empty() ||
-      join->keys.size() != 1 || join->keys.front().null_equal ||
+  if (join == nullptr || join->kind != JoinKind::kInner) {
+    return current;
+  }
+  if (!join->residual.empty() || join->keys.size() != 1 || join->keys.front().null_equal ||
       std::ranges::any_of(parent->aggregates, CanFailOnGroup)) {
+    TraceRewrite(state.trace, node, "prefer_grouped_build", TraceOutcome::kRejected,
+                 "unsafe_join_or_aggregate");
     return current;
   }
   const bool left = join->build == BuildSide::kLeft;
@@ -1535,10 +1682,20 @@ LogicalNodePtr PreferGroupedBuild(const LogicalNodePtr& node, PushdownState& sta
   const auto* scan = std::get_if<ScanNode>(build.get());
   const auto* group = std::get_if<GroupAggregateNode>(probe.get());
   if (scan == nullptr || scan->table == nullptr || scan->table->num_parts() < 2 ||
-      group == nullptr || group->keys.size() < 2 || group->keys.size() != group->key_ids.size() ||
-      std::ranges::none_of(group->key_ids,
-                           [&](ColumnId id) { return state.pushed_group_keys.contains(id); }) ||
-      !GroupedBuildIsNarrower(*group, *parent, *scan)) {
+      group == nullptr || group->keys.size() < 2 || group->keys.size() != group->key_ids.size()) {
+    TraceRewrite(state.trace, node, "prefer_grouped_build", TraceOutcome::kRejected,
+                 "scan_or_group_shape");
+    return current;
+  }
+  if (std::ranges::none_of(group->key_ids,
+                           [&](ColumnId id) { return state.pushed_group_keys.contains(id); })) {
+    TraceRewrite(state.trace, node, "prefer_grouped_build", TraceOutcome::kRejected,
+                 "no_pushed_key");
+    return current;
+  }
+  if (!GroupedBuildIsNarrower(*group, *parent, *scan)) {
+    TraceRewrite(state.trace, node, "prefer_grouped_build", TraceOutcome::kRejected,
+                 "not_narrower");
     return current;
   }
   const auto& key = join->keys.front();
@@ -1549,6 +1706,8 @@ LogicalNodePtr PreferGroupedBuild(const LogicalNodePtr& node, PushdownState& sta
       scan_key.type != group_key.type ||
       (!IsInteger(group_key.type) && group_key.type != LogicalType::kDate) ||
       group_key.type == LogicalType::kHugeInt) {
+    TraceRewrite(state.trace, node, "prefer_grouped_build", TraceOutcome::kRejected,
+                 "unsupported_key");
     return current;
   }
   const auto facts = KnownGroupEqualities(probe, &state.compute_safety);
@@ -1557,12 +1716,16 @@ LogicalNodePtr PreferGroupedBuild(const LogicalNodePtr& node, PushdownState& sta
                  return p.column.has_value() && p.column->id == id;
                });
       })) {
+    TraceRewrite(state.trace, node, "prefer_grouped_build", TraceOutcome::kRejected,
+                 "uniqueness_unproved");
     return current;
   }
   const auto id = group->keys[Narrow<std::size_t>(at - group->key_ids.begin())].id;
   auto input = group->input;
   while (const auto* compute = std::get_if<ComputeNode>(input.get())) {
     if (std::ranges::contains(compute->ids, id)) {
+      TraceRewrite(state.trace, node, "prefer_grouped_build", TraceOutcome::kRejected,
+                   "computed_key");
       return current;
     }
     input = compute->input;
@@ -1643,7 +1806,7 @@ const ExprPtr* ComputedBy(const ComputeNode& compute, ColumnId id) {
   return &compute.exprs.at(Narrow<std::size_t>(it - compute.ids.begin()));
 }
 
-LogicalNodePtr GroupByDeterminingKeys(const GroupAggregateNode& group) {
+LogicalNodePtr GroupByDeterminingKeys(const GroupAggregateNode& group, PlannerTrace* trace) {
   const auto* compute = std::get_if<ComputeNode>(group.input.get());
   if (compute == nullptr) {
     return nullptr;
@@ -1658,11 +1821,27 @@ LogicalNodePtr GroupByDeterminingKeys(const GroupAggregateNode& group) {
     }
     std::vector<ColumnId> reads;
     CollectColumnIds(**expr, reads);
+    bool approximate = false;
     dependent[k] = !reads.empty() && std::ranges::all_of(reads, [&](ColumnId read) {
       return std::ranges::any_of(group.keys, [&](const BoundColumn& key) {
-        return key.id == read && key.type != LogicalType::kDouble;
+        if (key.id != read) {
+          return false;
+        }
+        approximate = key.type == LogicalType::kDouble;
+        return !approximate;
       });
     });
+    if (trace != nullptr && trace->WantsDecisions()) {
+      const std::string_view invalid = approximate ? "double_key" : "non_key_input";
+      const std::string_view reason = reads.empty() ? "no_input" : invalid;
+      trace->Decision("rewrite", "dependency_proof",
+                      dependent[k] ? TraceOutcome::kApplied : TraceOutcome::kRejected,
+                      dependent[k] ? "key_inputs_only" : reason,
+                      {{"node_id", trace->NodeId(group.input)},
+                       {"key", k},
+                       {"column", std::to_underlying(group.keys[k].id)},
+                       {"inputs", reads.size()}});
+    }
   }
   if (std::ranges::none_of(dependent, [](bool d) { return d; })) {
     return nullptr;
@@ -1729,7 +1908,7 @@ LogicalNodePtr DependentKeys(const LogicalNodePtr& node, bool limited, PlannerTr
   if (const auto* aggregate = std::get_if<GroupAggregateNode>(current.get())) {
     if (limited) {
       TraceRewrite(trace, node, "dependent_keys", TraceOutcome::kRejected, "early_stop");
-    } else if (LogicalNodePtr rewritten = GroupByDeterminingKeys(*aggregate)) {
+    } else if (LogicalNodePtr rewritten = GroupByDeterminingKeys(*aggregate, trace)) {
       TraceRewrite(trace, node, "dependent_keys", TraceOutcome::kApplied,
                    "determined_by_other_keys");
       return rewritten;
@@ -1765,6 +1944,11 @@ LogicalNodePtr LimitBelowProject(const LogicalNodePtr& node, PlannerTrace* trace
       above.input = LimitBelowProject(Make(std::move(below)), trace);
       return Make(std::move(above));
     }
+    if (trace != nullptr && trace->WantsDecisions()) {
+      trace->Decision(
+          "rewrite", "limit_barrier", TraceOutcome::kSkipped, "operator_boundary",
+          {{"node_id", trace->NodeId(limit->input)}, {"operator", limit->input->index()}});
+    }
   }
   return MapInputs(
       node, [trace](const LogicalNodePtr& input) { return LimitBelowProject(input, trace); });
@@ -1781,18 +1965,26 @@ void Need(Needed& needed, const BoundColumn& column) { needed.insert(column.id);
 LogicalNodePtr Prune(const LogicalNodePtr& node, Needed needed, bool before_exchange = false,
                      PlannerTrace* trace = nullptr);
 
-LogicalNodePtr AntiJoinForFilter(const FilterNode& filter, const Needed& needed) {
+LogicalNodePtr AntiJoinForFilter(const FilterNode& filter, const Needed& needed,
+                                 PlannerTrace* trace) {
   const auto* join = std::get_if<JoinNode>(filter.input.get());
   // Keep the right-build probe order. Residual predicates can fail on a later matching pair
   // that an anti join would skip after the first match.
-  if (join == nullptr || join->kind != JoinKind::kLeft || join->build != BuildSide::kRight ||
-      !join->residual.empty() || join->verify_dimension_business_field.has_value() ||
-      filter.predicates.size() != 1) {
+  if (join == nullptr || join->kind != JoinKind::kLeft) {
+    return nullptr;
+  }
+  if (join->build != BuildSide::kRight || !join->residual.empty() ||
+      join->verify_dimension_business_field.has_value() || filter.predicates.size() != 1) {
+    const std::string_view barrier =
+        filter.predicates.size() != 1 ? "predicate_count" : "checked_match";
+    TraceRewrite(trace, filter.input, "anti_join", TraceOutcome::kRejected,
+                 join->build != BuildSide::kRight ? "left_build" : barrier);
     return nullptr;
   }
   const Predicate& predicate = filter.predicates.front();
   if (predicate.kind != Predicate::Kind::kIsNull || !predicate.column.has_value() ||
       !ReadsSlot(*predicate.column, OutputIds(*filter.input))) {
+    TraceRewrite(trace, filter.input, "anti_join", TraceOutcome::kRejected, "no_null_test");
     return nullptr;
   }
   const auto right_ids = OutputIds(*join->right);
@@ -1804,6 +1996,8 @@ LogicalNodePtr AntiJoinForFilter(const FilterNode& filter, const Needed& needed)
   });
   if (!rejects_matches ||
       std::ranges::any_of(right_ids, [&](ColumnId id) { return needed.contains(id); })) {
+    TraceRewrite(trace, filter.input, "anti_join", TraceOutcome::kRejected,
+                 rejects_matches ? "right_output_required" : "match_may_be_null");
     return nullptr;
   }
   JoinNode anti = *join;
@@ -1824,6 +2018,13 @@ struct Pruner {
   bool before_exchange;
   PlannerTrace* trace;
 
+  void Demand(std::string_view reason, std::size_t count) const {
+    if (trace != nullptr && trace->WantsDecisions()) {
+      trace->Decision("rewrite", "column_demand", TraceOutcome::kApplied, reason,
+                      {{"node_id", trace->NodeId(node)}, {"propagated_ids", count}});
+    }
+  }
+
   [[nodiscard]] LogicalNodePtr PruneInput(const LogicalNodePtr& input, Needed columns) const {
     return Prune(input, std::move(columns), before_exchange, trace);
   }
@@ -1843,7 +2044,7 @@ struct Pruner {
         out.ids.push_back(scan.ids.at(i));
       }
     }
-    if (trace != nullptr) {
+    if (trace != nullptr && trace->WantsDecisions()) {
       const bool changed = out.ids.size() != scan.ids.size();
       trace->Decision("rewrite", "scan_columns",
                       changed ? TraceOutcome::kApplied : TraceOutcome::kUnchanged,
@@ -1856,8 +2057,8 @@ struct Pruner {
   }
 
   LogicalNodePtr operator()(const FilterNode& filter) const {
-    if (auto anti = AntiJoinForFilter(filter, needed)) {
-      if (trace != nullptr) {
+    if (auto anti = AntiJoinForFilter(filter, needed, trace)) {
+      if (trace != nullptr && trace->WantsDecisions()) {
         trace->Decision("rewrite", "anti_join", TraceOutcome::kApplied, "unmatched_only",
                         {{"node_id", trace->NodeId(node)}});
       }
@@ -1888,6 +2089,7 @@ struct Pruner {
         Need(needed, *p.other);
       }
     }
+    Demand("filter_predicates", needed.size());
     const LogicalNodePtr with = Make(std::move(out));
     return WithInputs(*with, {PruneInput(filter.input, std::move(needed))});
   }
@@ -1907,6 +2109,7 @@ struct Pruner {
         Need(needed, key.column);
       }
     }
+    Demand("window_barrier", needed.size());
     return Over(std::move(needed));
   }
 
@@ -1919,8 +2122,16 @@ struct Pruner {
         needed.insert(reads.begin(), reads.end());
         out.exprs.push_back(compute.exprs[k]);
         out.ids.push_back(compute.ids.at(k));
+      } else if (trace != nullptr && trace->WantsDecisions()) {
+        trace->Decision("rewrite", "prune_compute", TraceOutcome::kApplied, "unused_expression",
+                        {{"node_id", trace->NodeId(node)},
+                         {"expression", k},
+                         {"column", std::to_underlying(compute.ids.at(k))}});
       }
     }
+    TraceRewrite(trace, node, "prune_compute",
+                 out.exprs.empty() ? TraceOutcome::kApplied : TraceOutcome::kUnchanged,
+                 out.exprs.empty() ? "remove_compute" : "keep_compute");
     out.input = PruneInput(compute.input, std::move(needed));
     return out.exprs.empty() ? out.input : Make(std::move(out));
   }
@@ -1994,11 +2205,13 @@ struct Pruner {
       Need(needed, key.left);
       Need(needed, key.right);
     }
+    Demand("join_keys", needed.size());
     for (const ExprPtr& conjunct : join.residual) {
       std::vector<ColumnId> reads;
       CollectColumnIds(*conjunct, reads);
       needed.insert(reads.begin(), reads.end());
     }
+    Demand("join_residuals", needed.size());
     // Pruning preserves input cardinality. WithInputs would invalidate
     // the filtered right estimate on a pointer change, so the deferred
     // placement gate would compare unfiltered rows with filtered output.
@@ -2028,6 +2241,7 @@ struct Pruner {
       for (const BoundColumn& column : set.columns.at(k)) {
         Need(below, column);
       }
+      Demand("deduplication_keys", below.size());
       inputs.push_back(PruneInput(set.inputs[k], std::move(below)));
     }
     return WithInputs(*node, std::move(inputs));
@@ -2054,6 +2268,7 @@ struct Pruner {
       for (const BoundColumn& column : union_all.columns.at(k)) {
         Need(below, column);
       }
+      Demand("union_outputs", below.size());
       inputs.push_back(PruneInput(union_all.inputs[k], std::move(below)));
     }
     return WithInputs(*node, std::move(inputs));
@@ -2074,13 +2289,14 @@ LogicalNodePtr RewriteArithmeticIn(const LogicalNodePtr& node, PlannerTrace* tra
       node, [trace](const LogicalNodePtr& input) { return RewriteArithmeticIn(input, trace); });
   const auto rewrite = [&](std::vector<ExprPtr>& exprs) {
     bool changed = false;
-    for (ExprPtr& expr : exprs) {
-      ExprPtr rewritten = RewriteArithmetic(expr);
-      if (trace != nullptr) {
+    for (std::size_t i = 0; i < exprs.size(); ++i) {
+      auto& expr = exprs[i];
+      ExprPtr rewritten = RewriteArithmetic(expr, trace);
+      if (trace != nullptr && trace->WantsDecisions()) {
         trace->Decision("rewrite", "arithmetic",
                         rewritten != expr ? TraceOutcome::kApplied : TraceOutcome::kUnchanged,
                         rewritten != expr ? "normalized" : "kept_expression",
-                        {{"node_id", trace->NodeId(node)}});
+                        {{"node_id", trace->NodeId(node)}, {"expression", i}});
       }
       if (rewritten != expr) {
         expr = std::move(rewritten);
@@ -2121,6 +2337,7 @@ struct ReusableAggregate {
 };
 
 struct SharingEstimates {
+  PlannerTrace* trace = nullptr;
   int remaining = kSharingEstimateBudget;
   // A rewrite often keeps its producers unchanged. Remember the decisions that spent the
   // allowance so exhausting it later cannot make the same producer appear to have lost reuse.
@@ -2132,7 +2349,7 @@ struct SharingEstimates {
       return found->second;
     }
     const int before = remaining;
-    const bool worth = WorthSharing(group, remaining);
+    const bool worth = WorthSharing(group, remaining, trace);
     if (remaining < before) {
       refined.emplace(producer, worth);
     }
@@ -2254,7 +2471,8 @@ std::optional<int64_t> WindowSourceRowBound(const LogicalNode& node) {
   return product;
 }
 
-bool ExactWindowDetail(const ProjectNode& detail, const BoundColumn& avg_argument) {
+bool ExactWindowDetail(const ProjectNode& detail, const BoundColumn& avg_argument,
+                       bool& missing_bound) {
   const auto* group = std::get_if<GroupAggregateNode>(detail.input.get());
   const auto arg = std::ranges::find(detail.ids, avg_argument.id);
   if (group == nullptr || group->aggregates.size() != 1 || arg == detail.ids.end() ||
@@ -2263,10 +2481,13 @@ bool ExactWindowDetail(const ProjectNode& detail, const BoundColumn& avg_argumen
     return false;
   }
   const auto& sum = group->aggregates.front();
-  return detail.columns[Narrow<std::size_t>(arg - detail.ids.begin())].id == sum.id &&
-         sum.kind == AggKind::kSum && sum.arg && sum.arg->type == LogicalType::kDecimal &&
-         sum.arg->type.width() <= LogicalType::kMaxNarrowDecimalWidth &&
-         WindowSourceRowBound(*group->input).has_value();
+  if (detail.columns[Narrow<std::size_t>(arg - detail.ids.begin())].id != sum.id ||
+      sum.kind != AggKind::kSum || !sum.arg || sum.arg->type != LogicalType::kDecimal ||
+      sum.arg->type.width() > LogicalType::kMaxNarrowDecimalWidth) {
+    return false;
+  }
+  missing_bound = !WindowSourceRowBound(*group->input).has_value();
+  return !missing_bound;
 }
 
 // Admit a single numeric comparison in DOUBLE and require total operands.
@@ -2326,17 +2547,24 @@ std::vector<BoundColumn> WindowPeerColumns(const SharedSubPlan& group, const Log
 LogicalNodePtr TryAggregateWindow(const LogicalNodePtr& node, const JoinNode& join,
                                   bool summary_left, const LogicalNodePtr& root,
                                   std::optional<std::vector<SharedSubPlan>>& shared,
-                                  ColumnId& last_id) {
+                                  ColumnId& last_id, PlannerTrace* trace) {
+  const auto reject = [&](std::string_view reason) {
+    if (trace != nullptr && trace->WantsDecisions()) {
+      trace->Decision("rewrite", "window_proof", TraceOutcome::kRejected, reason,
+                      {{"node_id", trace->NodeId(node)}, {"summary_left", summary_left}});
+    }
+    return node;
+  };
   const auto* summary = DirectProject(summary_left ? join.left : join.right);
   const auto& peer_node = summary_left ? join.right : join.left;
   const auto* peer = DirectProject(peer_node);
   if (summary == nullptr || peer == nullptr) {
-    return node;
+    return reject("project_shape");
   }
   const auto* group = std::get_if<GroupAggregateNode>(summary->input.get());
   if (group == nullptr || group->keys.size() != 1 || group->aggregates.size() != 1 ||
       !IsInteger(group->keys.front().type)) {
-    return node;
+    return reject("group_shape");
   }
   const auto& avg = group->aggregates.front();
   const auto* avg_argument = avg.arg ? &*avg.arg : nullptr;
@@ -2349,9 +2577,15 @@ LogicalNodePtr TryAggregateWindow(const LogicalNodePtr& node, const JoinNode& jo
   if (avg.kind != AggKind::kAvg || avg_argument == nullptr || detail == nullptr ||
       key_slot == summary->ids.end() ||
       summary->columns[Narrow<std::size_t>(key_slot - summary->ids.begin())].id !=
-          group->key_ids.front() ||
-      !ExactWindowDetail(*detail, *avg_argument) || !TotalWindowResidual(node, join)) {
-    return node;
+          group->key_ids.front()) {
+    return reject("summary_key");
+  }
+  bool missing_bound = false;
+  if (!ExactWindowDetail(*detail, *avg_argument, missing_bound)) {
+    return reject(missing_bound ? "unknown_row_bound" : "inexact_argument");
+  }
+  if (!TotalWindowResidual(node, join)) {
+    return reject("unsafe_residual");
   }
   if (!shared.has_value()) {
     shared = SharedSubPlans({.root = root, .output = {}});
@@ -2366,14 +2600,14 @@ LogicalNodePtr TryAggregateWindow(const LogicalNodePtr& node, const JoinNode& jo
   const auto peer_slot = std::ranges::find(peer->ids, peer_key);
   if (peer_columns.size() != peer->ids.size() || peer_slot == peer->ids.end() ||
       peer_columns[Narrow<std::size_t>(peer_slot - peer->ids.begin())].id != partition.id) {
-    return node;
+    return reject("source_mismatch");
   }
 
   ProjectNode output{.ids = OutputIds(*node), .span = join.span};
   std::vector<BoundColumn> summary_columns;
   for (const auto& column : summary->columns) {
     if (column.id != group->key_ids.front() && column.id != avg.id) {
-      return node;
+      return reject("unexpected_output");
     }
     auto& mapped = summary_columns.emplace_back(column);
     mapped.id = column.id == avg.id ? avg.id : partition.id;
@@ -2433,7 +2667,8 @@ LogicalNodePtr RewriteAggregateWindow(const LogicalNodePtr& root, PlannerTrace* 
         context.CanMove() && join != nullptr && join->kind == JoinKind::kInner &&
         join->keys.size() == 1) {
       for (const bool summary_left : {true, false}) {
-        if (auto candidate = TryAggregateWindow(node, *join, summary_left, root, shared, last_id);
+        if (auto candidate =
+                TryAggregateWindow(node, *join, summary_left, root, shared, last_id, trace);
             candidate != node) {
           TraceRewrite(trace, node, "aggregate_window", TraceOutcome::kApplied,
                        summary_left ? "summary_left" : "summary_right");
@@ -2616,13 +2851,30 @@ bool IsDeterministic(const ExprPtr& expr) {
       expr->node);
 }
 
-bool CanReorderJoinExpression(const Expr& expr, const LogicalNodePtr& input, JoinExpression site,
-                              RowEstimates* estimates) {
+ReorderProof CheckJoinExpression(const ExprPtr& expr, const LogicalNodePtr& input,
+                                 JoinExpression site, PlannerTrace* trace,
+                                 RowEstimates* estimates) {
+  const auto verdict = [&](ReorderProof proof, std::string_view reason) {
+    if (trace != nullptr && trace->WantsDecisions()) {
+      trace->Decision(
+          "rewrite", "join_expression",
+          proof == ReorderProof::kTotal ? TraceOutcome::kApplied : TraceOutcome::kRejected, reason,
+          {{"node_id", trace->NodeId(input)}, {"site", std::to_underlying(site)}});
+    }
+    return proof;
+  };
+  if (!IsDeterministic(expr)) {
+    return verdict(ReorderProof::kVolatile, "volatile_expression");
+  }
   ComputeSafety safety;
   safety.use = ComputeSafety::Use::kScalarKey;
   safety.join_expression = site;
   safety.estimates = estimates;
-  return SafeScalarOperand(expr, input, /*check_comparisons=*/true, safety);
+  safety.trace = trace;
+  if (!SafeScalarOperand(*expr, input, /*check_comparisons=*/true, safety)) {
+    return verdict(ReorderProof::kUnsafe, "may_fail");
+  }
+  return verdict(ReorderProof::kTotal, "deterministic_and_total");
 }
 
 bool CanEvaluateOnUnmatchedRow(const Expr& expr, const LogicalNodePtr& input) {
@@ -3344,7 +3596,7 @@ arrow::Result<LogicalPlan> OptimizeBoundPlan(const LogicalPlan& plan, const Bind
       reordered != root && OutputIds(*reordered) == OutputIds(*root)) {
     root = std::move(reordered);
   } else if (reordered != root) {
-    TraceRewrite(trace, root, "preserve_output", TraceOutcome::kRejected, "output_order_changed");
+    TraceDiscardedOutput(trace, root, reordered);
   }
   end(root);
   begin(3, root);
@@ -3414,7 +3666,7 @@ arrow::Result<LogicalPlan> OptimizeBoundPlan(const LogicalPlan& plan, const Bind
     }
     end(root, reason, TraceOutcome::kApplied);
   }
-  SharingEstimates estimates;
+  SharingEstimates estimates{.trace = trace};
   ColumnId last_exchanged = MaxColumnId(*root);
   const auto exchange = [&](const LogicalNodePtr& input) {
     const ColumnId last = last_exchanged;
@@ -3447,6 +3699,7 @@ arrow::Result<LogicalPlan> OptimizeBoundPlan(const LogicalPlan& plan, const Bind
   // new filters and changed join inputs need their own needed_above sets for scan pushdown.
   begin(12, root);
   PushdownState filters{.trace = trace};
+  filters.compute_safety.trace = trace;
   const auto pushed =
       PreserveSharedAggregates(root, estimates, filters, trace, [&](PushdownState& state) {
         state.pushed_group_keys.clear();  // each sharing trial starts from the original tree
@@ -3597,8 +3850,7 @@ arrow::Result<LogicalPlan> OptimizeBoundPlan(const LogicalPlan& plan, const Bind
       candidate = std::move(reordered);
       guarded_reassociation = true;
     } else if (reordered != candidate) {
-      TraceRewrite(trace, candidate, "preserve_output", TraceOutcome::kRejected,
-                   "output_order_changed");
+      TraceDiscardedOutput(trace, candidate, reordered);
     }
     end(candidate);
   } else {
@@ -3617,8 +3869,7 @@ arrow::Result<LogicalPlan> OptimizeBoundPlan(const LogicalPlan& plan, const Bind
       placed != candidate && OutputIds(*placed) == output) {
     candidate = std::move(placed);
   } else if (placed != candidate) {
-    TraceRewrite(trace, candidate, "preserve_output", TraceOutcome::kRejected,
-                 "output_order_changed");
+    TraceDiscardedOutput(trace, candidate, placed);
   }
   end(candidate);
   if (candidate != root) {

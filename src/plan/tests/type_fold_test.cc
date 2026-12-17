@@ -6,6 +6,8 @@
 
 #include "antb1/plan/types.h"
 
+#include "trace_test_util.h"
+
 namespace antb1::plan {
 namespace {
 
@@ -26,6 +28,45 @@ std::vector<ValueType> Types() {
           LogicalType(kDate),
           LogicalType(kTimestamp),
           LogicalType(kBoolean)};
+}
+
+TEST(TypeFoldTest, TracksScaleReductionAndNullOrTemporalPromotion) {
+  testing::TraceRecorder sink;
+  PlannerTrace trace(sink);
+  trace.Start();
+  EXPECT_EQ(CommonValueType(LogicalType::Decimal(38, 10), LogicalType::Decimal(38, 1), &trace),
+            LogicalType::Decimal(38, 1));
+  EXPECT_EQ(CommonValueType(LogicalType(kTimestamp), LogicalType(kDate), &trace),
+            LogicalType(kTimestamp));
+  EXPECT_EQ(CommonValueType(std::nullopt, LogicalType(kDate), &trace), LogicalType(kDate));
+  trace.Finish(true);
+  const auto* decimal = sink.Find("common_type", "decimal_scale_reduced");
+  ASSERT_NE(decimal, nullptr);
+  EXPECT_EQ(testing::Fact(*decimal, "scale"), 1);
+  EXPECT_NE(sink.Find("common_type", "timestamp"), nullptr);
+  EXPECT_NE(sink.Find("common_type", "null_left"), nullptr);
+}
+
+TEST(TypeFoldTest, TraceMatchesBothOperandsIncludingUntypedNulls) {
+  const auto id = [](ValueType type) { return type ? static_cast<int>(type->id()) : -1; };
+  for (const auto& a : Types()) {
+    for (const auto& b : Types()) {
+      testing::TraceRecorder sink;
+      PlannerTrace trace(sink);
+      trace.Start();
+      const auto result = CommonValueType(a, b, &trace);
+      trace.Finish(true);
+      EXPECT_EQ(result, CommonValueType(a, b));
+      const auto* event = sink.Find("common_type");
+      ASSERT_NE(event, nullptr);
+      EXPECT_EQ(event->outcome, a == b ? TraceOutcome::kUnchanged : TraceOutcome::kApplied);
+      EXPECT_EQ(testing::Fact(*event, "left_type"), id(a));
+      EXPECT_EQ(testing::Fact(*event, "right_type"), id(b));
+      EXPECT_EQ(testing::Fact(*event, "result_type"), id(result));
+      EXPECT_EQ(testing::Fact(*event, "width"), result ? result->width() : 0);
+      EXPECT_EQ(testing::Fact(*event, "scale"), result ? result->scale() : 0);
+    }
+  }
 }
 
 // NULL is the identity, on either side; NULL with NULL stays NULL.

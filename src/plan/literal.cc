@@ -19,6 +19,7 @@
 #include "antb1/common/int128.h"
 #include "antb1/common/narrow.h"
 #include "antb1/plan/logical_plan.h"
+#include "antb1/plan/planner_trace.h"
 #include "antb1/plan/types.h"
 
 namespace antb1::plan {
@@ -178,14 +179,24 @@ struct DuckDbNumber {
 };
 
 // std::nullopt if the text (without its sign) is not a number.
-std::optional<DuckDbNumber> ClassifyNumber(std::string_view text, bool negative) {
+std::optional<DuckDbNumber> ClassifyNumber(std::string_view text, bool negative,
+                                           PlannerTrace* trace) {
+  const auto record = [trace](std::string_view reason,
+                              TraceOutcome outcome = TraceOutcome::kApplied) {
+    if (trace != nullptr) {
+      trace->Decision("binding", "number_kind", outcome, reason);
+    }
+  };
   if (!ParseExactNumber(text, negative).has_value()) {
+    record("invalid", TraceOutcome::kRejected);
     return std::nullopt;
   }
   if (IsApproximateNumber(text)) {
+    record("approximate");
     return DuckDbNumber{};  // an exponent or more than 38 digits
   }
   if (const auto decimal = ParseDecimalLiteral(text, negative)) {
+    record("exact_decimal");
     return DuckDbNumber{.kind = DuckDbNumber::Kind::kDecimal, .decimal = *decimal};
   }
   // An integer, typed by value; the magnitude is checked against 2^128 - 1 while it is read.
@@ -193,28 +204,33 @@ std::optional<DuckDbNumber> ClassifyNumber(std::string_view text, bool negative)
   for (const char c : text) {
     if (__builtin_mul_overflow(magnitude, UInt128{10}, &magnitude) ||
         __builtin_add_overflow(magnitude, static_cast<UInt128>(c - '0'), &magnitude)) {
+      record("oversized");
       return DuckDbNumber{.kind = DuckDbNumber::Kind::kBigNum};
     }
   }
   constexpr UInt128 kHugeIntLimit = UInt128{1} << 127U;  // |HUGEINT min|
   if (!negative && magnitude >= kHugeIntLimit) {
+    record("unsigned_hugeint");
     return DuckDbNumber{.kind = DuckDbNumber::Kind::kUHugeInt, .uhugeint = magnitude};
   }
   if (negative && magnitude > kHugeIntLimit) {
+    record("oversized");
     return DuckDbNumber{.kind = DuckDbNumber::Kind::kBigNum};
   }
   const auto value =
       negative ? static_cast<Int128>(UInt128{0} - magnitude) : static_cast<Int128>(magnitude);
   if (const auto small = Int128ToInt64(value)) {
+    record("bigint");
     return DuckDbNumber{.kind = DuckDbNumber::Kind::kBigInt, .bigint = *small};
   }
+  record("hugeint");
   return DuckDbNumber{.kind = DuckDbNumber::Kind::kHugeInt, .hugeint = value};
 }
 
 }  // namespace
 
-std::optional<float> DuckDbFloatOf(std::string_view text, bool negative) {
-  const auto number = ClassifyNumber(text, negative);
+std::optional<float> DuckDbFloatOf(std::string_view text, bool negative, PlannerTrace* trace) {
+  const auto number = ClassifyNumber(text, negative, trace);
   if (!number.has_value()) {
     return std::nullopt;
   }
@@ -235,18 +251,18 @@ std::optional<float> DuckDbFloatOf(std::string_view text, bool negative) {
   return std::nullopt;
 }
 
-bool DuckDbTypesAsDouble(std::string_view text, bool negative) {
-  const auto number = ClassifyNumber(text, negative);
+bool DuckDbTypesAsDouble(std::string_view text, bool negative, PlannerTrace* trace) {
+  const auto number = ClassifyNumber(text, negative, trace);
   return number.has_value() && number->kind == DuckDbNumber::Kind::kDouble;
 }
 
-bool DuckDbTypesAsBigNum(std::string_view text, bool negative) {
-  const auto number = ClassifyNumber(text, negative);
+bool DuckDbTypesAsBigNum(std::string_view text, bool negative, PlannerTrace* trace) {
+  const auto number = ClassifyNumber(text, negative, trace);
   return number.has_value() && number->kind == DuckDbNumber::Kind::kBigNum;
 }
 
-std::optional<double> DuckDbDoubleOf(std::string_view text, bool negative) {
-  const auto number = ClassifyNumber(text, negative);
+std::optional<double> DuckDbDoubleOf(std::string_view text, bool negative, PlannerTrace* trace) {
+  const auto number = ClassifyNumber(text, negative, trace);
   if (!number.has_value()) {
     return std::nullopt;
   }
@@ -501,8 +517,15 @@ IntegerRange RangeOf(LogicalType integer_type) {
   return {};
 }
 
-FoldedComparison FoldIntegerComparison(CompareOp op, const ExactNumber& literal,
-                                       IntegerRange range) {
+FoldedComparison FoldIntegerComparison(CompareOp op, const ExactNumber& literal, IntegerRange range,
+                                       PlannerTrace* trace) {
+  const auto record = [trace, &literal](std::string_view reason, bool outside = false) {
+    if (trace != nullptr) {
+      trace->Decision("binding", "integer_range",
+                      reason == "exact" ? TraceOutcome::kUnchanged : TraceOutcome::kApplied, reason,
+                      {{"fractional", literal.fraction}, {"outside", outside}});
+    }
+  };
   using Kind = Predicate::Kind;
   const Int128 magnitude = literal.magnitude;
   Int128 value = literal.negative ? -magnitude : magnitude;
@@ -511,8 +534,10 @@ FoldedComparison FoldIntegerComparison(CompareOp op, const ExactNumber& literal,
     // comparison keeps: c > 1.5 and c >= 1.5 are c >= 2; c < -1.5 and c <= -1.5 are c <= -2.
     switch (op) {
       case CompareOp::kEq:
+        record("always_false");
         return {.kind = Kind::kFalse};
       case CompareOp::kNe:
+        record("non_null_only");
         return {.kind = Kind::kIsNotNull};
       case CompareOp::kGt:
       case CompareOp::kGe:
@@ -529,6 +554,8 @@ FoldedComparison FoldIntegerComparison(CompareOp op, const ExactNumber& literal,
   const bool below = literal.huge ? literal.negative : value < range.min;
   const bool above = literal.huge ? !literal.negative : value > range.max;
   if (!below && !above) {
+    const std::string_view rounding = op == CompareOp::kGe ? "ceiling" : "floor";
+    record(literal.fraction ? rounding : "exact");
     return {.kind = Kind::kCompare, .op = op, .value = value};
   }
   // Every column value lies on the other side of the literal.
@@ -548,6 +575,7 @@ FoldedComparison FoldIntegerComparison(CompareOp op, const ExactNumber& literal,
       always = below;
       break;
   }
+  record(always ? "non_null_only" : "always_false", true);
   return {.kind = always ? Kind::kIsNotNull : Kind::kFalse};
 }
 

@@ -229,6 +229,16 @@ TEST(OptimizerTest, UnknownScalarFunctionPreventsMovingItsWholeExpression) {
       node(FunctionExpr{.function = static_cast<Function>(std::numeric_limits<std::uint8_t>::max()),
                         .args = {column}});
   EXPECT_FALSE(IsDeterministic(unknown));
+  testing::TraceRecorder sink;
+  PlannerTrace trace(sink);
+  trace.Start();
+  EXPECT_EQ(CheckJoinExpression(unknown, nullptr, JoinExpression::kResidual, &trace),
+            ReorderProof::kVolatile);
+  EXPECT_EQ(CheckJoinExpression(column, nullptr, JoinExpression::kCompute, &trace),
+            ReorderProof::kTotal);
+  trace.Finish(true);
+  EXPECT_NE(sink.Find("join_expression", "volatile_expression"), nullptr);
+  EXPECT_NE(sink.Find("join_expression", "deterministic_and_total"), nullptr);
   const auto call = node(FunctionExpr{.function = Function::kAbs, .args = {unknown}});
   EXPECT_FALSE(IsDeterministic(call));
   EXPECT_FALSE(IsDeterministic(node(ArithExpr{.left = unknown, .right = column})));
@@ -603,6 +613,28 @@ TEST(OptimizerTest, ReassociationKeepsRootOutputOrder) {
 
   const auto left_first = PlanOver(Node(*top));
   const auto kept = Optimized(left_first);
+  for (const auto capture : {TracePlans::kNone, TracePlans::kChanged, TracePlans::kAll}) {
+    testing::TraceRecorder sink;
+    PlannerTrace trace(sink, {.plans = capture, .rule = "preserve_output"});
+    trace.Start();
+    const auto traced = Optimized(left_first, {.trace = &trace});
+    trace.Finish(true);
+    EXPECT_EQ(Explain(traced), Explain(kept));
+    const auto* discarded = sink.Find("preserve_output", "output_order_changed");
+    ASSERT_NE(discarded, nullptr);
+    EXPECT_EQ(discarded->step, 2);
+    const auto id = testing::Fact(*discarded, "candidate_id").value_or(-1);
+    ASSERT_GE(id, 0);
+    if (capture == TracePlans::kNone) {
+      EXPECT_EQ(id, 0);
+    } else {
+      EXPECT_GT(id, 0);
+      EXPECT_TRUE(std::ranges::any_of(sink.events, [&](const TraceEvent& e) {
+        return e.node && std::cmp_equal(e.node_id, id) && e.event_id < discarded->event_id &&
+               e.node_id != discarded->node_id;
+      }));
+    }
+  }
   ASSERT_NE(testing::FirstJoin(kept), nullptr);
   EXPECT_EQ(testing::FirstJoin(kept)->kind, JoinKind::kInner);
   EXPECT_EQ(OutputIds(*kept.root), OutputIds(*left_first.root));
@@ -681,7 +713,7 @@ TEST(OptimizerTest, ReassociationRequiresOrdinaryKeysAndKnownProbeReduction) {
   ASSERT_EQ(inputs.size(), 1U);
   ASSERT_EQ(std::get_if<JoinNode>(inputs.front().get()), top);
   for (const std::string_view gate :
-       {"inner null-equal", "outer null-equal", "unknown output", "unknown probe",
+       {"inner null-equal", "outer null-equal", "unknown output", "more probes", "unknown probe",
         "saturated probe", "key on nullable side", "fallible comparison", "preserved build"}) {
     SCOPED_TRACE(gate);
     JoinNode higher = *top;
@@ -692,6 +724,8 @@ TEST(OptimizerTest, ReassociationRequiresOrdinaryKeysAndKnownProbeReduction) {
       lower.keys.front().null_equal = true;
     } else if (gate == "unknown output") {
       higher.estimate.reset();
+    } else if (gate == "more probes") {
+      higher.estimate = 101;
     } else if (gate == "unknown probe") {
       lower.left_input_estimate.reset();
     } else if (gate == "saturated probe") {
@@ -714,7 +748,21 @@ TEST(OptimizerTest, ReassociationRequiresOrdinaryKeysAndKnownProbeReduction) {
     higher.left = Node(std::move(lower));
     LogicalPlan trial = *bound;
     trial.root = WithInputs(*bound->root, {Node(std::move(higher))});
-    const auto plan = Optimized(trial, DPccp());
+    testing::TraceRecorder sink;
+    PlannerTrace trace(sink);
+    auto options = DPccp();
+    options.trace = &trace;
+    trace.Start();
+    const auto plan = Optimized(trial, options);
+    trace.Finish(true);
+    if (gate == "more probes" || gate == "unknown output") {
+      const auto* refused = sink.Find("reassociate_left",
+                                      gate == "more probes" ? "no_reduction" : "unknown_estimate");
+      ASSERT_NE(refused, nullptr);
+      EXPECT_EQ(refused->outcome, TraceOutcome::kRejected);
+      EXPECT_EQ(testing::Fact(*refused, "probes_before"), 100);
+      EXPECT_EQ(testing::Fact(*refused, "probes_after"), gate == "more probes" ? 101 : -1);
+    }
     const auto* outermost = testing::FirstJoin(plan);
     ASSERT_NE(outermost, nullptr);
     ASSERT_EQ(outermost->kind, JoinKind::kInner) << Explain(plan);
@@ -743,7 +791,17 @@ TEST(OptimizerTest, ReassociationUsesFilteredPreservedRows) {
   ASSERT_NE(inner, nullptr);
   ASSERT_EQ(inner->kind, JoinKind::kInner);
   EXPECT_EQ(inner->estimate, 50);
-  const auto plan = Optimized(*bound);
+  testing::TraceRecorder sink;
+  PlannerTrace trace(sink);
+  trace.Start();
+  const auto plan = Optimized(*bound, {.trace = &trace});
+  trace.Finish(true);
+  // The five surviving rows now build the join. The orientation check fires before the probe
+  // comparison.
+  const auto* refused = sink.Find("reassociate_left", "outer_build_orientation");
+  ASSERT_NE(refused, nullptr);
+  EXPECT_EQ(refused->outcome, TraceOutcome::kRejected);
+  EXPECT_EQ(testing::Fact(*refused, "probes_after"), std::nullopt);
   inner = testing::FirstJoin(plan);
   ASSERT_NE(inner, nullptr);
   ASSERT_EQ(inner->kind, JoinKind::kInner) << Explain(plan);
@@ -989,6 +1047,111 @@ TEST(OptimizerTest, RowCountNeedsASingleCountStarWithoutWhereAndAKnownRowCount) 
   }
 }
 
+TEST(OptimizerTest, TraceExplainsProofsAndBarriersWithoutChangingPlans) {
+  const auto catalog = MakeCatalog();
+  struct Case {
+    std::string_view sql;
+    std::string_view rule;
+    std::string_view reason;
+  };
+  for (const auto& test :
+       {Case{.sql = "SELECT b.i32 FROM t a LEFT JOIN t b ON a.i16=b.i16 WHERE b.i16 IS NULL",
+             .rule = "anti_join",
+             .reason = "right_output_required"},
+        Case{.sql = "SELECT a.i32 FROM t a LEFT JOIN t b ON a.i16=b.i16 WHERE b.i32 IS NULL",
+             .rule = "anti_join",
+             .reason = "match_may_be_null"},
+        Case{.sql = "SELECT a.i32 FROM t a LEFT JOIN t b ON a.i16=b.i16 WHERE b.i16 IS NULL",
+             .rule = "anti_join",
+             .reason = "unmatched_only"},
+        Case{.sql = "SELECT a.i32 FROM t a LEFT JOIN t b ON a.i16=b.i16 WHERE b.i32 > 2",
+             .rule = "padding_proof",
+             .reason = "predicate_rejects_null"},
+        Case{.sql = "SELECT b.v FROM t a LEFT JOIN "
+                    "(SELECT i16 AS k, i32 AS n, CAST(i32 AS SMALLINT) AS v FROM t) b "
+                    "ON a.i16 = b.k WHERE b.n > 2",
+             .rule = "left_to_inner",
+             .reason = "unsafe_input"},
+        Case{.sql = "SELECT a.i32 FROM t a LEFT JOIN t b ON a.i16=b.i16",
+             .rule = "propagate_key",
+             .reason = "nullable_to_preserved"},
+        Case{.sql = "SELECT i32 + 1, COUNT(*) FROM t GROUP BY i32 + 1",
+             .rule = "dependency_proof",
+             .reason = "non_key_input"},
+        Case{.sql = "SELECT i32, i32 + 1, COUNT(*) FROM t GROUP BY i32, i32 + 1",
+             .rule = "dependency_proof",
+             .reason = "key_inputs_only"},
+        Case{.sql = "SELECT i16 FROM t LIMIT 3",
+             .rule = "limit_barrier",
+             .reason = "operator_boundary"},
+        Case{.sql = "SELECT i16 FROM t WHERE i16 = 3",
+             .rule = "column_demand",
+             .reason = "filter_predicates"},
+        Case{.sql = "SELECT bucket,n FROM (SELECT i64 AS bucket, COUNT(*) AS n FROM t GROUP BY "
+                    "i64) g WHERE bucket=4",
+             .rule = "key_safety",
+             .reason = "group_key"},
+        Case{.sql = "SELECT k FROM (SELECT i64 AS k, COUNT(*) AS n FROM t GROUP BY i64 LIMIT 2) g "
+                    "WHERE k=4",
+             .rule = "key_safety",
+             .reason = "operator_barrier"},
+        Case{.sql = "SELECT k FROM (SELECT i64 AS k, COUNT(*) AS n FROM t GROUP BY i64) g "
+                    "WHERE n=4",
+             .rule = "key_safety",
+             .reason = "not_group_key"},
+        Case{.sql = "WITH g AS (SELECT i64 AS k, COUNT(*) AS n FROM t GROUP BY i64) "
+                    "SELECT a.k, a.n, b.n FROM g a LEFT JOIN g b ON a.k=b.k WHERE a.k=4",
+             .rule = "propagate_key",
+             .reason = "left_to_right"},
+        Case{.sql = "WITH g AS (SELECT i64 AS k, COUNT(*) AS n FROM t GROUP BY i64) "
+                    "SELECT a.k, a.n, b.n FROM g a JOIN g b ON a.k=b.k WHERE b.k=4",
+             .rule = "propagate_key",
+             .reason = "right_to_left"},
+        Case{.sql = "SELECT bucket,n FROM (SELECT i64 AS bucket, COUNT(*) AS n FROM t GROUP BY "
+                    "i64) g WHERE bucket=4 AND n>2",
+             .rule = "group_predicate",
+             .reason = "not_key_equality"}}) {
+    SCOPED_TRACE(test.sql);
+    const auto original = Explain(Optimized(test.sql));
+    for (const auto level : {TraceLevel::kSummary, TraceLevel::kDecisions}) {
+      testing::TraceRecorder sink;
+      PlannerTrace trace(sink, {.level = level});
+      trace.Start();
+      const auto plan = testing::PlanSql(test.sql, catalog, {.trace = &trace});
+      trace.Finish(plan.ok());
+      ASSERT_TRUE(plan.ok()) << plan.status();
+      EXPECT_EQ(Explain(*plan), original);
+      if (level == TraceLevel::kSummary) {
+        EXPECT_EQ(sink.Find(test.rule), nullptr);
+      } else {
+        EXPECT_NE(sink.Find(test.rule, test.reason), nullptr) << test.reason;
+      }
+    }
+  }
+}
+
+TEST(OptimizerTest, TraceNumbersIndividualExpressionsWithinOneComputation) {
+  testing::TraceRecorder sink;
+  PlannerTrace trace(sink);
+  trace.Start();
+  const auto plan =
+      testing::PlanSql("SELECT i32 + 0, i64 * 0 FROM t", MakeCatalog(), {.trace = &trace});
+  trace.Finish(plan.ok());
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  const auto* first = sink.Find("arithmetic", "normalized");
+  ASSERT_NE(first, nullptr);
+  EXPECT_EQ(first->step, 10);
+  EXPECT_EQ(testing::Fact(*first, "expression"), 0);
+  EXPECT_TRUE(std::ranges::any_of(sink.events, [&](const TraceEvent& event) {
+    return event.rule == "arithmetic" && event.node_id == first->node_id &&
+           testing::Fact(event, "expression") == 1;
+  }));
+  const auto* identity = sink.Find("identity", "zero_preserves_null");
+  ASSERT_NE(identity, nullptr);
+  EXPECT_EQ(identity->phase, "arithmetic");
+  EXPECT_EQ(identity->step, 10);
+}
+
 TEST(OptimizerTest, TraceExplainsMetadataCountsDependentKeysAndLimitMovement) {
   const auto catalog = MakeCatalog();
   struct Case {
@@ -1111,8 +1274,25 @@ TEST(OptimizerTest, ComputeKeepsOnlyWhatIsUsed) {
   wider.ids.push_back(ColumnId{std::to_underlying(std::ranges::max(OutputIds(project))) + 1});
   ProjectNode top = project;
   top.input = std::make_shared<const LogicalNode>(std::move(wider));
-  const LogicalPlan pruned = Optimized(LogicalPlan{
-      .root = std::make_shared<const LogicalNode>(std::move(top)), .output = bound->output});
+  const LogicalPlan expanded{.root = std::make_shared<const LogicalNode>(std::move(top)),
+                             .output = bound->output};
+  const LogicalPlan pruned = Optimized(expanded);
+  for (const auto level : {TraceLevel::kSummary, TraceLevel::kDecisions}) {
+    testing::TraceRecorder sink;
+    PlannerTrace trace(sink, {.level = level});
+    trace.Start();
+    const auto traced = Optimized(expanded, {.trace = &trace});
+    trace.Finish(true);
+    EXPECT_EQ(Explain(traced), Explain(pruned));
+    const auto* unused = sink.Find("prune_compute", "unused_expression");
+    if (level == TraceLevel::kSummary) {
+      EXPECT_EQ(unused, nullptr);
+    } else {
+      ASSERT_NE(unused, nullptr);
+      EXPECT_EQ(testing::Fact(*unused, "expression"), 1);
+      EXPECT_NE(sink.Find("prune_compute", "keep_compute"), nullptr);
+    }
+  }
   EXPECT_EQ(Explain(pruned),
             "Output: i16:SMALLINT (i16 + 1):SMALLINT\n"
             "Project i16, \"(i16 + 1)\"\n"
@@ -1906,7 +2086,17 @@ TEST(OptimizerTest, MembershipEliminationPreservesJoinPreconditions) {
                       .ids = {constant_id}});
       second.keys.front().right.id = constant_id;
     }
-    const auto plan = Optimized(PlanOver(Node(std::move(second))));
+    testing::TraceRecorder sink;
+    PlannerTrace trace(sink);
+    trace.Start();
+    const auto plan = Optimized(PlanOver(Node(std::move(second))), {.trace = &trace});
+    trace.Finish(true);
+    if (v == Variation::kBareSecond) {
+      EXPECT_NE(sink.Find("remove_self_membership", "inner_build_shape"), nullptr);
+    }
+    if (v == Variation::kBuildRight) {
+      EXPECT_NE(sink.Find("remove_self_membership", "membership_proved"), nullptr);
+    }
     const auto* result = testing::FirstJoin(plan);
     ASSERT_NE(result, nullptr);
     EXPECT_EQ(std::holds_alternative<ScanNode>(*result->right),
@@ -1960,7 +2150,17 @@ TEST(OptimizerTest, PlacesScalarEqualityOnTheFirstBuild) {
       const auto input = PlanOver(Node(ProjectNode{.input = filtered,
                                                    .columns = {fact_key, other_key},
                                                    .ids = {ColumnId{41}, ColumnId{42}}}));
-      const auto plan = Optimized(input);
+      testing::TraceRecorder sink;
+      PlannerTrace trace(sink);
+      trace.Start();
+      const auto plan = Optimized(input, {.trace = &trace});
+      trace.Finish(true);
+      const std::string_view refusal =
+          intervening == InterveningJoin::kHasResidual ? "unsafe_input" : "no_matching_build";
+      EXPECT_NE(sink.Find("scalar_on_build", intervening == InterveningJoin::kIndependent
+                                                 ? "preserve_scalar_check"
+                                                 : refusal),
+                nullptr);
       const auto* top = testing::FirstJoin(plan);
       ASSERT_NE(top, nullptr);
       EXPECT_EQ(PositionMismatch(plan), std::nullopt);
@@ -2163,6 +2363,7 @@ TEST(OptimizerTest, AggregateWindowKeepsJoinsWithoutASafeWindowEquivalent) {
     std::string_view detail = kDetail;
     std::string_view summary = kSummary;
     std::string_view on = kOn;
+    std::string_view refusal;
   };
   for (const auto& test : std::vector<Case>{
            // The summary must be grouped by exactly the integer join key.
@@ -2178,9 +2379,11 @@ TEST(OptimizerTest, AggregateWindowKeepsJoinsWithoutASafeWindowEquivalent) {
            {.detail = "SELECT i,r AS b,SUM(p) AS v FROM dec GROUP BY i,r"},
            {.detail = "SELECT i,b,SUM(z) AS v FROM dec GROUP BY i,b"},
            {.detail = "SELECT i,b,SUM(f) AS v FROM dec GROUP BY i,b"},
-           {.detail = "SELECT i,b,MAX(p) AS v FROM dec GROUP BY i,b"},
+           {.detail = "SELECT i,b,MAX(p) AS v FROM dec GROUP BY i,b",
+            .refusal = "inexact_argument"},
            {.detail = "SELECT i,b,SUM(p) AS v,COUNT(*) AS n FROM dec GROUP BY i,b"},
-           {.detail = "SELECT i,b,SUM(p) AS v FROM unknown_rows GROUP BY i,b"},
+           {.detail = "SELECT i,b,SUM(p) AS v FROM unknown_rows GROUP BY i,b",
+            .refusal = "unknown_row_bound"},
            {.detail = "SELECT i,b,SUM(p) AS v FROM dec WHERE p<r GROUP BY i,b"},
            {.detail = "SELECT i,b+1 AS b,SUM(p) AS v FROM dec GROUP BY i,b+1"},
            {.detail = "SELECT i,b,SUM(p) AS v FROM paired GROUP BY i,b",
@@ -2196,7 +2399,7 @@ TEST(OptimizerTest, AggregateWindowKeepsJoinsWithoutASafeWindowEquivalent) {
            {.detail = "SELECT l.i,l.b,SUM(l.p) AS v FROM dec l LEFT JOIN dec r ON l.i=r.i "
                       "GROUP BY l.i,l.b"},
            // Extra conjuncts and conversions in the residual stay on the join.
-           {.on = "a.i=m.i AND a.v<m.mean AND a.b>m.mean"},
+           {.on = "a.i=m.i AND a.v<m.mean AND a.b>m.mean", .refusal = "unsafe_residual"},
            {.on = "a.i=m.i AND a.v<m.i"},
            {.on = "a.i=m.i AND a.v IS DISTINCT FROM m.mean"},
            {.on = "a.i=m.i AND (a.v<m.mean OR a.b<m.mean)"},
@@ -2210,6 +2413,15 @@ TEST(OptimizerTest, AggregateWindowKeepsJoinsWithoutASafeWindowEquivalent) {
     const auto plan = Optimized(*bound);
     EXPECT_EQ(Find<WindowNode>(plan.root), nullptr) << Explain(plan);
     EXPECT_NE(Find<JoinNode>(plan.root), nullptr) << Explain(plan);
+    if (!test.refusal.empty()) {
+      testing::TraceRecorder sink;
+      PlannerTrace trace(sink);
+      trace.Start();
+      const auto traced = Optimized(*bound, {.trace = &trace});
+      trace.Finish(true);
+      EXPECT_EQ(Explain(traced), Explain(plan));
+      EXPECT_NE(sink.Find("window_proof", test.refusal), nullptr) << test.refusal;
+    }
   }
 }
 
@@ -2462,7 +2674,13 @@ TEST(OptimizerTest, GroupKeyCrossesDecimalComputeOnlyWithBoundsForEveryPart) {
         "FROM samples JOIN t ON samples.k = t.i16 GROUP BY t.i32) g WHERE bucket = 5",
         catalog);
     ASSERT_TRUE(bound.ok()) << bound.status();
-    const auto plan = Optimized(*bound);
+    testing::TraceRecorder sink;
+    PlannerTrace trace(sink);
+    trace.Start();
+    const auto plan = Optimized(*bound, {.trace = &trace});
+    trace.Finish(true);
+    EXPECT_NE(sink.Find("compute_domain", "decimal_carry"), nullptr);
+    EXPECT_NE(sink.Find("key_safety", proven ? "total_compute" : "unsafe_compute"), nullptr);
     // The equality on the dimension is distinct from the join key. It can reach its scan
     // only by crossing the computed aggregate argument and the join.
     const auto* filter = Find<FilterNode>(plan.root);
@@ -2620,6 +2838,7 @@ TEST(OptimizerTest, ReordersLeftJoinWhenInnerJoinRejectsPaddedRows) {
   ASSERT_TRUE(catalog.Register("records", table(100'000, 100)).ok());
   ASSERT_TRUE(catalog.Register("details", table(10'000, 100)).ok());
   ASSERT_TRUE(catalog.Register("tags", table(2, 2)).ok());
+  ASSERT_TRUE(catalog.Register("many_tags", table(70, 70)).ok());
   ASSERT_TRUE(catalog.Register("dense_tags", table(100, 100)).ok());
   ASSERT_TRUE(catalog
                   .Register("unstatted", std::make_shared<testing::FakeTable>(
@@ -2673,6 +2892,45 @@ TEST(OptimizerTest, ReordersLeftJoinWhenInnerJoinRejectsPaddedRows) {
       "JOIN tags c ON b.tag=c.tag",
       catalog);
   ASSERT_TRUE(bound.ok()) << bound.status();
+  // Both dimensions shrink the estimated build, but only one fits the guarded retry limit.
+  for (const auto& [dimension, rows] : {std::pair{"tags", 200}, std::pair{"many_tags", 7'000}}) {
+    SCOPED_TRACE(dimension);
+    const auto trial =
+        BindSql(std::format("SELECT a.k,b.tag,c.k FROM records a LEFT JOIN details b ON a.k=b.k "
+                            "JOIN {} c ON b.tag=c.tag",
+                            dimension),
+                catalog);
+    ASSERT_TRUE(trial.ok()) << trial.status();
+    const auto original = with_fallback(*trial);
+    for (const auto level : {TraceLevel::kSummary, TraceLevel::kDecisions}) {
+      testing::TraceRecorder sink;
+      PlannerTrace trace(sink, {.level = level});
+      trace.Start();
+      LogicalPlan fallback;
+      const auto traced = Optimize(*trial, {.trace = &trace}, &fallback);
+      trace.Finish(traced.ok());
+      ASSERT_TRUE(traced.ok()) << traced.status();
+      EXPECT_EQ(Explain(*traced), Explain(original));
+      const bool accepted = rows <= 5'000;
+      EXPECT_EQ(fallback.root != nullptr, accepted);
+      const auto* decision =
+          sink.Find("reassociate_null_rejected_left", accepted ? "smaller_build" : "build_guard");
+      if (level == TraceLevel::kSummary) {
+        EXPECT_EQ(decision, nullptr);
+        const auto* pass = sink.Find("reassociate_null_rejected_left");
+        ASSERT_NE(pass, nullptr);
+        EXPECT_EQ(pass->phase, "logical");
+        continue;
+      }
+      ASSERT_NE(decision, nullptr);
+      EXPECT_EQ(decision->phase, "rewrite");
+      EXPECT_EQ(decision->step, 25);
+      EXPECT_EQ(testing::Fact(*decision, "build_rows"), 10'000);
+      EXPECT_EQ(testing::Fact(*decision, "reduced_rows"), rows);
+      EXPECT_EQ(testing::Fact(*decision, "build_limit"), 5'000);
+      EXPECT_EQ(sink.Find("memory_fallback", "guarded_build") != nullptr, accepted);
+    }
+  }
   const auto* original = testing::FirstJoin(*bound);
   ASSERT_NE(original, nullptr);
   JoinNode reversed = *original;
@@ -2780,6 +3038,21 @@ TEST(OptimizerTest, ReconsidersFilteredGroupsForAParallelJoinProbe) {
     const auto& build = join->build == BuildSide::kLeft ? join->left : join->right;
     EXPECT_EQ(std::holds_alternative<GroupAggregateNode>(*build), expect_flip) << Explain(*result);
     EXPECT_EQ(fallback.root != nullptr, expect_flip);
+    if (expect_flip || sample.compact_labels || !sample.complete) {
+      testing::TraceRecorder sink;
+      PlannerTrace trace(sink);
+      auto traced_options = options;
+      traced_options.trace = &trace;
+      LogicalPlan traced_fallback;
+      trace.Start();
+      const auto traced = Optimize(*bound, traced_options, &traced_fallback);
+      trace.Finish(traced.ok());
+      ASSERT_TRUE(traced.ok()) << traced.status();
+      EXPECT_EQ(Explain(*traced), Explain(*result));
+      const std::string_view refusal = sample.compact_labels ? "not_narrower" : "range_unproved";
+      EXPECT_NE(sink.Find("prefer_grouped_build", expect_flip ? "unique_group_keys" : refusal),
+                nullptr);
+    }
     EXPECT_EQ(PositionMismatch(*result), std::nullopt);
     if (fallback.root != nullptr) {
       const auto* previous = Find<JoinNode>(fallback.root);

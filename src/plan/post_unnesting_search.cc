@@ -79,7 +79,7 @@ JoinSearchReason AggregateBarrier(const std::vector<AggregateCall>& calls) {
 
 // Changing batch and row order can expose a different error or affect which
 // rows reach a consumer. Return the first failed proof at this boundary.
-JoinSearchReason TraversalBarrier(const LogicalNodePtr& node) {
+JoinSearchReason TraversalBarrier(const LogicalNodePtr& node, PlannerTrace* events) {
   if (const auto* group = std::get_if<GroupAggregateNode>(node.get())) {
     if (std::ranges::any_of(
             group->keys, [](const BoundColumn& key) { return key.type == LogicalType::kDouble; })) {
@@ -93,13 +93,14 @@ JoinSearchReason TraversalBarrier(const LogicalNodePtr& node) {
   if (const auto* filter = std::get_if<FilterNode>(node.get())) {
     return std::ranges::all_of(filter->predicates, CanSkipPredicate) ? kNone : kUnsafeFilter;
   }
-  const auto check = [](const std::vector<ExprPtr>& expressions, const LogicalNodePtr& input,
-                        JoinSearchReason unsafe, JoinExpression site) {
+  const auto check = [events](const std::vector<ExprPtr>& expressions, const LogicalNodePtr& input,
+                              JoinSearchReason unsafe, JoinExpression site) {
     for (const auto& expr : expressions) {
-      if (!IsDeterministic(expr)) {
+      const auto proof = CheckJoinExpression(expr, input, site, events);
+      if (proof == ReorderProof::kVolatile) {
         return kVolatileExpression;
       }
-      if (!CanReorderJoinExpression(*expr, input, site)) {
+      if (proof == ReorderProof::kUnsafe) {
         return unsafe;
       }
     }
@@ -143,7 +144,7 @@ JoinSearchReason TraversalBarrier(const LogicalNodePtr& node) {
 // A provisional child's estimate can flip its parent's build side. In
 // particular, an empty build can skip the other input. Check both subtrees,
 // including branches that contain no provisional join of their own.
-bool SafeParentInput(const LogicalNodePtr& node) {
+bool SafeParentInput(const LogicalNodePtr& node, PlannerTrace* events) {
   if (std::holds_alternative<ScanNode>(*node)) {
     return true;
   }
@@ -151,7 +152,10 @@ bool SafeParentInput(const LogicalNodePtr& node) {
       join != nullptr && (join->kind != JoinKind::kInner || join->keys.empty())) {
     return false;
   }
-  return TraversalBarrier(node) == kNone && std::ranges::all_of(InputsOf(*node), SafeParentInput);
+  return TraversalBarrier(node, events) == kNone &&
+         std::ranges::all_of(InputsOf(*node), [events](const auto& input) {
+           return SafeParentInput(input, events);
+         });
 }
 
 // A direct projection and the join it covers have one extraction result.
@@ -160,10 +164,10 @@ enum class RegionEntry { kStart, kCovered, kSingleInner };
 
 // Only a fixed, lone INNER can keep its build without proving a local
 // association. Visit must still validate each child separately.
-bool CanKeepParent(const JoinNode& join, RegionEntry entry) {
+bool CanKeepParent(const JoinNode& join, RegionEntry entry, PlannerTrace* events) {
   return entry == RegionEntry::kSingleInner && join.order_source == JoinOrderSource::kFixed &&
-         !join.keys.empty() && join.residual.empty() && SafeParentInput(join.left) &&
-         SafeParentInput(join.right);
+         !join.keys.empty() && join.residual.empty() && SafeParentInput(join.left, events) &&
+         SafeParentInput(join.right, events);
 }
 
 bool StartsRegion(LogicalNodePtr top) {
@@ -475,11 +479,12 @@ struct RegionSearch {
       }
       ++stats.declined;
     }
-    if (const auto reason = TraversalBarrier(node); reason != kNone) {
+    auto* events = trace != nullptr ? trace->events : nullptr;
+    if (const auto reason = TraversalBarrier(node, events); reason != kNone) {
       return Stop(node, reason);
     }
     if (const auto* join = std::get_if<JoinNode>(node.get());
-        join != nullptr && HasDeferredOrder(node) && !CanKeepParent(*join, entry)) {
+        join != nullptr && HasDeferredOrder(node) && !CanKeepParent(*join, entry, events)) {
       return Stop(node, kDeclinedParent);
     }
     const bool child_by_id = std::holds_alternative<AggregateNode>(*node) ||

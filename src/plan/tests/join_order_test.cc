@@ -31,16 +31,21 @@ using testing::FakeTable;
 constexpr int64_t kLargest = std::numeric_limits<int64_t>::max();
 
 TEST(RowEstimatesTest, BoundsOverlapScansAcrossJoinBlocks) {
+  using Scan = RowEstimates::OverlapScan;
   RowEstimates estimates;
-  EXPECT_FALSE(estimates.ReserveOverlapScan(0, 1));
-  EXPECT_FALSE(estimates.ReserveOverlapScan(1, 0));
-  EXPECT_FALSE(estimates.ReserveOverlapScan(100'001, 1));
-  EXPECT_FALSE(estimates.ReserveOverlapScan(1, 5));
-  EXPECT_TRUE(estimates.ReserveOverlapScan(90'000, 2));
-  EXPECT_FALSE(estimates.ReserveOverlapScan(10'001, 1));
-  EXPECT_FALSE(estimates.ReserveOverlapScan(1, 3));
-  EXPECT_TRUE(estimates.ReserveOverlapScan(10'000, 2));
-  EXPECT_FALSE(estimates.ReserveOverlapScan(1, 1));
+  EXPECT_EQ(estimates.ReserveOverlapScan(100'000, 4, true), Scan::kDeferred);
+  EXPECT_EQ(estimates.ReserveOverlapScan(100'001, 4, true), Scan::kUnavailable);
+  EXPECT_TRUE(estimates.overlap_deferred());
+  EXPECT_FALSE(estimates.overlap_reserved());
+  EXPECT_EQ(estimates.ReserveOverlapScan(0, 1), Scan::kUnavailable);
+  EXPECT_EQ(estimates.ReserveOverlapScan(1, 0), Scan::kUnavailable);
+  EXPECT_EQ(estimates.ReserveOverlapScan(100'001, 1), Scan::kUnavailable);
+  EXPECT_EQ(estimates.ReserveOverlapScan(1, 5), Scan::kUnavailable);
+  EXPECT_EQ(estimates.ReserveOverlapScan(90'000, 2), Scan::kReserved);
+  EXPECT_EQ(estimates.ReserveOverlapScan(10'001, 1), Scan::kUnavailable);
+  EXPECT_EQ(estimates.ReserveOverlapScan(1, 3), Scan::kUnavailable);
+  EXPECT_EQ(estimates.ReserveOverlapScan(10'000, 2), Scan::kReserved);
+  EXPECT_EQ(estimates.ReserveOverlapScan(1, 1), Scan::kUnavailable);
 }
 
 std::vector<JoinRelation> Relations(const std::vector<std::optional<int64_t>>& rows) {

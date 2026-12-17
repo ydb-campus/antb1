@@ -12,6 +12,8 @@
 
 namespace antb1::plan {
 
+class PlannerTrace;
+
 // A value's type in the fold: a LogicalType, or the NULL type of a NULL value (std::nullopt).
 using ValueType = std::optional<LogicalType>;
 
@@ -27,7 +29,7 @@ using ValueType = std::optional<LogicalType>;
 //   - DATE with TIMESTAMP: TIMESTAMP; either with a number or BOOLEAN: the DATE or TIMESTAMP (whose
 //     cast then fails in DuckDB);
 //   - VARCHAR with any type: VARCHAR.
-ValueType CommonValueType(ValueType a, ValueType b);
+ValueType CommonValueType(ValueType a, ValueType b, PlannerTrace* trace = nullptr);
 
 // Whether DuckDB's CASE takes values of `a` and `b` together, at CommonValueType's type: every pair
 // of numbers but BOOLEAN with a DECIMAL or DOUBLE, DATE with TIMESTAMP, and any type with itself or

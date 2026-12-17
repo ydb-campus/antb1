@@ -9,6 +9,8 @@
 // DuckDB's own constant moving and sum rewriter see these expressions only after it.
 namespace antb1::plan {
 
+class PlannerTrace;
+
 // `expr` rewritten by the three rules of DuckDB's expression rewriter that decide which integer
 // additions and multiplications it computes, applied as it applies them: bottom up, children first,
 // then the node's rules in this order; a parent rewrite revisits its children, until no rule fires
@@ -38,7 +40,7 @@ namespace antb1::plan {
 //     reads through. Division by zero is an execution error, as in DuckDB 2.0.
 // The result keeps `expr`'s name, type and values; only the rows an overflow fails on can differ,
 // and they become DuckDB's. The same pointer where no rule fires.
-ExprPtr RewriteArithmetic(const ExprPtr& expr);
+ExprPtr RewriteArithmetic(const ExprPtr& expr, PlannerTrace* trace = nullptr);
 
 // One bottom-up pass, revisiting children after a parent rewrite. Keeps the expression's
 // name and type, and returns the same pointer when no rule fires.

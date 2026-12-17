@@ -124,6 +124,10 @@ class PlannerTrace {
            (options_.attempt_id == 0 || scope_.attempt_id == options_.attempt_id);
   }
   uint64_t NodeId(const LogicalNodePtr& node);
+  // A rejected candidate is absent from both pass roots. Capture it only for selected decisions.
+  uint64_t CandidateSnapshot(std::string_view rule, const LogicalNodePtr& candidate) {
+    return WantsDecisions() && Selected(rule) ? Snapshot(candidate) : 0;
+  }
   // A transient physical rewrite can die before the session reads its profile.
   uint64_t OwnerId(const std::weak_ptr<const LogicalNode>& node);
 

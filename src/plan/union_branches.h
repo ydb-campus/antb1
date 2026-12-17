@@ -19,12 +19,14 @@ class PlannerTrace;
 // (Filter, Sort, Limit, and a Compute that does not define it), an exact widening cast in a Compute
 // (IsExactWidening, the binder's cast below a union) and a Project's constant; any other node ends
 // the search, so a LEFT JOIN that pads NULLs or an aggregate never passes one through.
-std::optional<Constant> ConstantColumn(const LogicalNodePtr& node, ColumnId id);
+std::optional<Constant> ConstantColumn(const LogicalNodePtr& node, ColumnId id,
+                                       PlannerTrace* trace = nullptr);
 
 // What `predicate`, read over `node`'s output, is in every row of input `branch`: TruthOver of the
 // constants that branch holds in the columns the predicate reads. Unknown for a column the union
 // does not output and for a branch it does not have.
-BranchTruth TruthInBranch(const UnionAllNode& node, std::size_t branch, const Predicate& predicate);
+BranchTruth TruthInBranch(const UnionAllNode& node, std::size_t branch, const Predicate& predicate,
+                          PlannerTrace* trace = nullptr);
 
 // Every Filter directly above a UnionAll -- the conditions the binder puts on a derived table or a
 // CTE reference whose body is a union -- goes into the union's branches, in order:

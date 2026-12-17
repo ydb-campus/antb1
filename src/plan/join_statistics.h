@@ -90,7 +90,9 @@ class RowEstimates {
   [[nodiscard]] int64_t FilteredScanRows(const LogicalNode& node, int64_t rows,
                                          ScanFilterMode mode = ScanFilterMode::kStrongest);
   // Only the final order may spend the statement's bounded read budget.
-  [[nodiscard]] bool ReserveOverlapScan(int64_t rows, int64_t parts, bool defer = false);
+  // The result describes this request. overlap_deferred() remains true across later attempts.
+  enum class OverlapScan { kReserved, kDeferred, kUnavailable };
+  [[nodiscard]] OverlapScan ReserveOverlapScan(int64_t rows, int64_t parts, bool defer = false);
   [[nodiscard]] bool overlap_deferred() const { return overlap_deferred_; }
   [[nodiscard]] bool overlap_reserved() const { return overlap_parts_left_ < kOverlapParts; }
 

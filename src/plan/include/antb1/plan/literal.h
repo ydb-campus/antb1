@@ -14,6 +14,8 @@
 
 namespace antb1::plan {
 
+class PlannerTrace;
+
 // The exact value of a numeric literal, as far as comparisons with integer columns need it.
 struct ExactNumber {
   bool negative = false;
@@ -53,14 +55,15 @@ std::optional<DecimalLiteral> ParseDecimalLiteral(std::string_view text, bool ne
 // to FLOAT, while HUGEINT/UHUGEINT retain DuckDB's integer conversion. std::nullopt for DOUBLE
 // literals (compared in DOUBLE) and BIGNUM literals (DuckDB has no BIGNUM-to-FLOAT cast).
 // `text` is written without its sign.
-std::optional<float> DuckDbFloatOf(std::string_view text, bool negative);
+std::optional<float> DuckDbFloatOf(std::string_view text, bool negative,
+                                   PlannerTrace* trace = nullptr);
 
 // Whether DuckDB types a numeric literal as DOUBLE: an exponent, or a decimal with more
 // than 38 digits. Integer literals outside its 128-bit ranges are BIGNUM instead.
-bool DuckDbTypesAsDouble(std::string_view text, bool negative);
+bool DuckDbTypesAsDouble(std::string_view text, bool negative, PlannerTrace* trace = nullptr);
 
 // DuckDB 2.0 uses BIGNUM for integer literals beyond HUGEINT/UHUGEINT, not DOUBLE.
-bool DuckDbTypesAsBigNum(std::string_view text, bool negative);
+bool DuckDbTypesAsBigNum(std::string_view text, bool negative, PlannerTrace* trace = nullptr);
 
 // The double DuckDB 2.0 converts a numeric literal to when it compares it in DOUBLE: a literal
 // it types as DOUBLE (DuckDbTypesAsDouble) is the nearest double, a decimal literal converts as its
@@ -68,7 +71,8 @@ bool DuckDbTypesAsBigNum(std::string_view text, bool negative);
 // double, a HUGEINT goes through DuckDB's 128-bit formula and a UHUGEINT through its own.
 // std::nullopt for a BIGNUM literal or text that is not a number. `text` is written without its
 // sign.
-std::optional<double> DuckDbDoubleOf(std::string_view text, bool negative);
+std::optional<double> DuckDbDoubleOf(std::string_view text, bool negative,
+                                     PlannerTrace* trace = nullptr);
 
 // The exact value of a double: +-inf and magnitudes of 10^38 or more are huge; NaN is zero.
 ExactNumber ExactNumberOf(double value);
@@ -117,7 +121,7 @@ struct FoldedComparison {
   CompareOp op = CompareOp::kEq;
   Int128 value = 0;
 };
-FoldedComparison FoldIntegerComparison(CompareOp op, const ExactNumber& literal,
-                                       IntegerRange range);
+FoldedComparison FoldIntegerComparison(CompareOp op, const ExactNumber& literal, IntegerRange range,
+                                       PlannerTrace* trace = nullptr);
 
 }  // namespace antb1::plan

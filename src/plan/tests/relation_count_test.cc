@@ -11,6 +11,9 @@
 #include "antb1/common/source_span.h"
 #include "antb1/sql/parser.h"
 
+#include "plan_test_util.h"
+#include "trace_test_util.h"
+
 // The relation count of ADR 0022's limit, on its own: the binder's use of it is pinned by
 // plan.FromLists/BindErrorTest.
 namespace antb1::plan {
@@ -53,6 +56,97 @@ std::vector<std::string> ReachedTables(const std::string& sql) {
     names.emplace_back(ref == nullptr ? "<derived>" : ref->name);
   }
   return names;
+}
+
+TEST(RelationCountTest, TracesCteReachabilityWithoutVisitingAnUnusedBody) {
+  testing::TraceRecorder sink;
+  PlannerTrace trace(sink);
+  trace.Start();
+  const auto plan = testing::PlanSql(
+      "WITH used AS (SELECT i16 FROM t), unused AS (SELECT bad FROM missing) "
+      "SELECT a.i16 FROM used a JOIN used b ON a.i16 = b.i16 LIMIT 1",
+      testing::MakeCatalog(), {.trace = &trace});
+  trace.Finish(plan.ok());
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  EXPECT_NE(sink.Find("relation_limit", "within_limit"), nullptr);
+  const auto* used = sink.Find("cte_reachability", "referenced");
+  const auto* unused = sink.Find("cte_reachability", "unused");
+  ASSERT_NE(used, nullptr);
+  ASSERT_NE(unused, nullptr);
+  EXPECT_EQ(testing::Fact(*used, "cte_index"), 0);
+  EXPECT_EQ(testing::Fact(*used, "max_from"), 1);
+  EXPECT_EQ(testing::Fact(*unused, "cte_index"), 1);
+  EXPECT_EQ(unused->outcome, TraceOutcome::kSkipped);
+  EXPECT_NE(sink.Find("discard_order", "too_few_inputs"), nullptr);
+  EXPECT_NE(sink.Find("order_policy", "limit_barrier"), nullptr);
+}
+
+TEST(RelationCountTest, TracesFirstFailedCapabilityBeforeNameResolution) {
+  testing::TraceRecorder sink;
+  PlannerTrace trace(sink);
+  trace.Start();
+  const auto plan = testing::PlanSql("SELECT 1 FROM missing UNION ALL SELECT 1 FROM t ORDER BY 1",
+                                     testing::MakeCatalog(), {.trace = &trace});
+  trace.Finish(plan.ok());
+  ASSERT_FALSE(plan.ok());
+  const auto* refused = sink.Find("check_block", "compound_tail");
+  ASSERT_NE(refused, nullptr);
+  EXPECT_EQ(testing::Fact(*refused, "block_index"), 2);
+  EXPECT_EQ(refused->outcome, TraceOutcome::kFailed);
+  EXPECT_NE(sink.Find("check_supported", "unsupported"), nullptr);
+  EXPECT_EQ(sink.Find("bind_block"), nullptr);
+}
+
+TEST(RelationCountTest, TracesWhyALimitNeedsProvisionalOrdering) {
+  testing::TraceRecorder sink;
+  PlannerTrace trace(sink);
+  trace.Start();
+  const auto plan = testing::PlanSql(
+      "SELECT i16 FROM t WHERE EXISTS (SELECT 1 FROM t a JOIN u b ON a.i16 = b.i16 "
+      "JOIN ok c ON b.i16 = c.i16) LIMIT 1",
+      testing::MakeCatalog(), {.trace = &trace});
+  trace.Finish(plan.ok());
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  const auto* discarded = sink.Find("discard_order", "subquery_expression");
+  ASSERT_NE(discarded, nullptr);
+  EXPECT_EQ(testing::Fact(*discarded, "max_from"), 3);
+  EXPECT_NE(sink.Find("order_policy", "post_unnesting"), nullptr);
+}
+
+TEST(RelationCountTest, SummaryBindingKeepsNoTemporaryNodeIdentities) {
+  const auto catalog = testing::MakeCatalog();
+  const auto other = testing::BindSql("SELECT i32 FROM t", catalog);
+  ASSERT_TRUE(other.ok()) << other.status();
+  testing::TraceRecorder sink;
+  PlannerTrace trace(sink, {.level = TraceLevel::kSummary});
+  trace.Start();
+  const auto plan = testing::BindSql(
+      "WITH x AS (SELECT i16 FROM t) SELECT i16, SUM(i16) FROM x GROUP BY ROLLUP(i16)", catalog,
+      {.trace = &trace});
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  EXPECT_EQ(sink.Find("cte_reachability"), nullptr);
+  EXPECT_EQ(sink.Find("grouping_sets"), nullptr);
+  EXPECT_EQ(sink.Find("bind_block"), nullptr);
+  // A node from a separate statement gets the first available identity.
+  EXPECT_EQ(trace.NodeId(other->root), 1U);
+  trace.Finish(true);
+}
+
+TEST(RelationCountTest, ReportsStageAndAttemptBeforeRebindingBehindANestedLimit) {
+  testing::TraceRecorder sink;
+  PlannerTrace trace(sink);
+  trace.Start();
+  const auto plan = testing::PlanSql(
+      "SELECT d.i16 FROM (SELECT a.i16 FROM t a JOIN u b ON a.i16 = b.i16 "
+      "JOIN ok c ON b.i16 = c.i16 LIMIT 1) d",
+      testing::MakeCatalog(), {.trace = &trace});
+  trace.Finish(plan.ok());
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  const auto* discarded = sink.Find("discard_attempt", "traversal", 1);
+  ASSERT_NE(discarded, nullptr);
+  EXPECT_EQ(testing::Fact(*discarded, "unproved_order"), 1);
+  EXPECT_NE(sink.Find("rebind_dpccp", "limit_barrier", 1), nullptr);
+  EXPECT_NE(sink.Find("bind_block", {}, 2), nullptr);
 }
 
 // A FROM list of tables and paths counts one per item, whatever they name.
@@ -134,8 +228,16 @@ TEST(RelationCountTest, RejectsTheDoublingChainBehindASubquery) {
   EXPECT_EQ(Count(sql), kMaxRelations + 1) << "saturated, not 2^30";
   auto stmt = sql::Parse(sql);
   ASSERT_TRUE(stmt.has_value()) << stmt.error().message;
-  const auto over = RelationsExceedLimit(*stmt);
+  testing::TraceRecorder sink;
+  PlannerTrace trace(sink);
+  trace.Start();
+  const auto over = RelationsExceedLimit(*stmt, &trace);
+  trace.Finish(!over);
   ASSERT_TRUE(over.has_value());
+  const auto* refusal = sink.Find("relation_limit", "expanded_limit_exceeded");
+  ASSERT_NE(refusal, nullptr);
+  EXPECT_EQ(testing::Fact(*refusal, "limit"), kMaxRelations);
+  EXPECT_EQ(refusal->outcome, TraceOutcome::kRejected);
   const RelationOverflow overflow = over.value_or(RelationOverflow{});
   ASSERT_TRUE(overflow.span.has_value()) << "no FROM item holds the overflow";
   const SourceSpan span = overflow.span.value_or(SourceSpan{});

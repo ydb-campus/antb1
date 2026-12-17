@@ -127,17 +127,43 @@ constexpr std::string_view kNotExists =
 constexpr std::string_view kScalar =
     "SELECT i16 FROM t WHERE i32 > (SELECT MAX(u.i32) FROM u WHERE u.i64 = t.i64)";
 
+// Exercise the same bound tree both ways, including the first error on a failed retry.
+arrow::Result<LogicalNodePtr> UnnestWithParity(const LogicalNodePtr& root,
+                                               testing::TraceRecorder& sink,
+                                               UnnestReport* report = nullptr) {
+  const auto plain = Unnest(root, kBuildSideRatio, report);
+  UnnestReport traced_report;
+  PlannerTrace trace(sink);
+  trace.Start();
+  const auto traced =
+      Unnest(root, kBuildSideRatio, report != nullptr ? &traced_report : nullptr, &trace);
+  trace.Finish(traced.ok());
+  EXPECT_EQ(traced.status().ToString(), plain.status().ToString());
+  if (traced.ok() && plain.ok()) {
+    EXPECT_EQ(TreeText(*traced), TreeText(*plain));
+  }
+  if (report != nullptr) {
+    EXPECT_EQ(traced_report.join_backs.size(), report->join_backs.size());
+  }
+  return plain;
+}
+
 // The refusal Unnest gives the bound `sql` with `change` applied to its plan, or "" where it
 // answers.
 std::string RefusalOf(std::string_view sql,
-                      const std::function<LogicalNodePtr(const LogicalNodePtr&)>& change) {
+                      const std::function<LogicalNodePtr(const LogicalNodePtr&)>& change,
+                      std::string_view reason = {}) {
   const Catalog catalog = MakeCatalog();
   auto plan = BindSql(sql, catalog);
   EXPECT_TRUE(plan.ok()) << sql << ": " << plan.status().ToString();
   if (!plan.ok()) {
     return "<bind error>";
   }
-  const arrow::Result<LogicalNodePtr> out = Unnest(change(plan->root), kBuildSideRatio);
+  testing::TraceRecorder sink;
+  const auto out = UnnestWithParity(change(plan->root), sink);
+  if (!reason.empty()) {
+    EXPECT_NE(sink.Find("unnest_refusal", reason), nullptr) << sql << ": " << reason;
+  }
   if (out.ok()) {
     return "";
   }
@@ -212,8 +238,14 @@ TEST(UnnestingTest, WindowAggregateReductionChecksCardinalityAndArguments) {
     auto plan = BindSql(sql, catalog);
     ASSERT_TRUE(plan.ok()) << plan.status().ToString();
     UnnestReport report{.join_backs = {{}}};
-    const auto out = Unnest(plan->root, kBuildSideRatio, &report);
+    testing::TraceRecorder sink;
+    PlannerTrace trace(sink);
+    trace.Start();
+    const auto out = Unnest(plan->root, kBuildSideRatio, &report, &trace);
+    trace.Finish(out.ok());
     ASSERT_TRUE(out.ok()) << out.status().ToString();
+    EXPECT_NE(sink.Find("window", keep_window ? "partition_by_binding" : "scalar_aggregate"),
+              nullptr);
     const std::string tree = TreeText(*out);
     EXPECT_EQ(tree.contains("Window ["), keep_window) << tree;
     if (keep_window) {
@@ -236,8 +268,25 @@ TEST(UnnestingTest, ALiftedMarkKeepsItsIdKeysAndResiduals) {
   ASSERT_TRUE(plan.ok()) << plan.status().ToString();
   const LogicalNodePtr marked = AsMark(plan->root);
   const ColumnId mark = FirstDependentJoin(marked)->mark;
-  const arrow::Result<LogicalNodePtr> out = Unnest(marked, kBuildSideRatio);
+  testing::TraceRecorder sink;
+  PlannerTrace trace(sink);
+  trace.Start();
+  const arrow::Result<LogicalNodePtr> out = Unnest(marked, kBuildSideRatio, nullptr, &trace);
+  trace.Finish(out.ok());
   ASSERT_TRUE(out.ok()) << out.status().ToString();
+  EXPECT_NE(sink.Find("descent", "correlated_filter"), nullptr);
+  EXPECT_NE(sink.Find("exists", "lift_predicates"), nullptr);
+  for (const auto* reason :
+       {"equality_key", "null_equal_key", "mixed_residual", "outer_residual"}) {
+    const auto* decision = sink.Find("lift_conjunct", reason);
+    ASSERT_NE(decision, nullptr) << reason;
+    EXPECT_TRUE(testing::Fact(*decision, "predicate").has_value());
+  }
+  const auto* build = sink.Find("lift_build");
+  ASSERT_NE(build, nullptr);
+  EXPECT_EQ(testing::Fact(*build, "build_left"), 0);
+  EXPECT_EQ(testing::Fact(*build, "keys"), 2);
+  EXPECT_EQ(testing::Fact(*build, "residuals"), 2);
   EXPECT_EQ(TreeText(*out),
             "Project i16\n"
             "  Join MARK build=right keys=[\"t.i16\" = \"u.i16\", \"t.i64\" IS NOT DISTINCT FROM "
@@ -282,9 +331,11 @@ TEST(UnnestingTest, ADependentJoinWhoseMarkDisagreesWithItsKindIsAnInternalError
   const Catalog catalog = MakeCatalog();
   auto plan = BindSql(kExists, catalog);
   ASSERT_TRUE(plan.ok()) << plan.status().ToString();
-  const arrow::Result<LogicalNodePtr> without =
-      Unnest(WithKind(plan->root, JoinKind::kMark), kBuildSideRatio);
+  testing::TraceRecorder sink;
+  const auto without = UnnestWithParity(WithKind(plan->root, JoinKind::kMark), sink);
   ASSERT_TRUE(without.status().IsNotImplemented()) << without.status().ToString();
+  EXPECT_NE(sink.Find("unnest_proof", "inconsistent_mark"), nullptr);
+  EXPECT_NE(sink.Find("dependent_join", "invariant_failed"), nullptr);
   EXPECT_EQ(GetSqlError(without.status()), nullptr);
   EXPECT_EQ(without.status().message(),
             "the unnesting pass met a MARK dependent join without a mark");
@@ -874,6 +925,7 @@ TEST(UnnestingTest, TheWalkerTellsTheInputsOfAJoinApart) {
 struct Unnested {
   std::string text;
   std::vector<JoinBack> join_backs;
+  testing::TraceRecorder decisions;
 };
 Unnested UnnestedOf(std::string_view sql) {
   const Catalog catalog = MakeCatalog();
@@ -883,12 +935,13 @@ Unnested UnnestedOf(std::string_view sql) {
     return {};
   }
   UnnestReport report;
-  const arrow::Result<LogicalNodePtr> out = Unnest(plan->root, kBuildSideRatio, &report);
+  Unnested unnested;
+  const auto out = UnnestWithParity(plan->root, unnested.decisions, &report);
   EXPECT_TRUE(out.ok()) << sql << ": " << out.status().ToString();
   if (!out.ok()) {
     return {};
   }
-  Unnested unnested{.text = TreeText(*out), .join_backs = {}};
+  unnested.text = TreeText(*out);
   for (const UnnestReport::Entry& entry : report.join_backs) {
     unnested.join_backs.push_back(entry.join_back);
   }
@@ -959,18 +1012,19 @@ TEST(UnnestingTest, KeylessScalarDomainExplainsGuardedRefusals) {
   const auto unchanged = [](const LogicalNodePtr& root) { return root; };
 
   for (const std::string_view sql : {kUnsafeSource, kUnsafeInner}) {
-    EXPECT_TRUE(
-        RefusalOf(sql, unchanged).contains("potentially failing binding source or inner input"))
+    EXPECT_TRUE(RefusalOf(sql, unchanged, "unsafe_binding_or_inner_input")
+                    .contains("potentially failing binding source or inner input"))
         << sql;
   }
   for (const std::string_view sql : {kMixedWithAnchor, kComputedWithAnchor}) {
-    EXPECT_TRUE(RefusalOf(sql, unchanged)
+    EXPECT_TRUE(RefusalOf(sql, unchanged, "mixed_comparison_with_anchor")
                     .contains("both an equality anchor and a mixed-width or computed comparison"))
         << sql;
   }
-  EXPECT_TRUE(RefusalOf(kOrderSensitive, unchanged)
+  EXPECT_TRUE(RefusalOf(kOrderSensitive, unchanged, "order_sensitive_binding")
                   .contains("order-sensitive aggregate in the binding source"));
-  EXPECT_TRUE(RefusalOf(kPlainScalar, unchanged).contains("outside a scalar aggregate"));
+  EXPECT_TRUE(RefusalOf(kPlainScalar, unchanged, "mixed_comparison")
+                  .contains("outside a scalar aggregate"));
 }
 
 TEST(UnnestingTest, DPhypPreservesTheFirstUnsupportedScalarSpanAcrossJoinOrders) {
@@ -1280,6 +1334,7 @@ TEST(UnnestingTest, BindingOnlyFilterAggregatesIndependentRowsOnce) {
     const auto plan = UnnestedOf(
         std::format("SELECT (SELECT SUM(i.i16) FILTER (WHERE {}) FROM u i) FROM t o", predicate));
     EXPECT_TRUE(plan.text.contains("Aggregate SUM(")) << plan.text;
+    EXPECT_NE(plan.decisions.Find("unnest_strategy", "independent_filtered_aggregate"), nullptr);
     EXPECT_TRUE(plan.text.contains("Join ONE-ROW")) << plan.text;
     EXPECT_FALSE(plan.text.contains("GroupAggregate")) << plan.text;
   }
@@ -1320,6 +1375,7 @@ TEST(UnnestingTest, EmptyGroupingSetSuppliesAnUnconditionalExistenceWitness) {
       "SELECT t.i16 FROM t WHERE EXISTS "
       "(SELECT 1 FROM u WHERE u.i16 < t.i16 GROUP BY ROLLUP(u.i32) LIMIT 1)");
   EXPECT_FALSE(plan.text.contains("Scan table=u")) << plan.text;
+  EXPECT_NE(plan.decisions.Find("domain", "guaranteed_group"), nullptr);
   EXPECT_FALSE(plan.text.contains("GroupingSets")) << plan.text;
 }
 
@@ -1378,6 +1434,7 @@ TEST(UnnestingTest, MixedGroupingDetailMembershipUsesTheSelectedMaskKey) {
                                "GROUP BY CUBE(u.i16, u.i32) HAVING GROUPING(u.i16, u.i32) = 0)",
                                test));
     EXPECT_TRUE(plan.text.contains(join)) << plan.text;
+    EXPECT_NE(plan.decisions.Find("domain", "lift_group_detail"), nullptr);
     EXPECT_FALSE(plan.text.contains("GroupingSets")) << plan.text;
   }
 }
@@ -1492,8 +1549,10 @@ TEST(UnnestingTest, NestedGroupedScalarsSkipTheBuildForAKnownEmptyProbe) {
         std::pair{" GROUP BY ROLLUP(e.i16)", false}}) {
     const auto bound = BindSql(std::format("{}{}", kSql, grouping), catalog);
     ASSERT_TRUE(bound.ok()) << bound.status();
-    const auto unnested = Unnest(bound->root, kBuildSideRatio);
+    testing::TraceRecorder sink;
+    const auto unnested = UnnestWithParity(bound->root, sink);
     ASSERT_TRUE(unnested.ok()) << unnested.status();
+    EXPECT_EQ(sink.Find("suppress_build", "empty_probe") != nullptr, empty);
     const auto text = TreeText(*unnested);
     EXPECT_EQ(text.contains("Limit 0"), empty) << text;
   }
@@ -1926,6 +1985,155 @@ TEST(UnnestingTest, AnUncorrelatedOneRowJoinMovesUpWithTheItem) {
             "correlation is not supported");
 }
 
+TEST(UnnestingTest, TraceDistinguishesARequiredSliceRetryFromItsFailure) {
+  for (const bool replayable : {true, false}) {
+    const auto* probe = replayable ? "t.i32" : "(SELECT MAX(s.i32) FROM u s WHERE s.i16=t.i16)";
+    const auto plan =
+        BindSql(std::format("SELECT CASE WHEN {} IN (SELECT u.i32 FROM u WHERE u.i16 <= t.i16 "
+                            "ORDER BY u.i16 LIMIT 1) THEN 1 ELSE 0 END FROM t",
+                            probe),
+                MakeCatalog());
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    testing::TraceRecorder sink;
+    const auto result = UnnestWithParity(plan->root, sink);
+    EXPECT_EQ(result.ok(), replayable) << result.status();
+    const auto* rollback = sink.Find("rollback", "ordinary_refusal");
+    const auto* domain = sink.Find("unnest_strategy", "slice_domain");
+    const auto* retry =
+        sink.Find("retry", replayable ? "domain_succeeded" : "slice_requires_domain");
+    ASSERT_NE(rollback, nullptr);
+    ASSERT_NE(domain, nullptr);
+    ASSERT_NE(retry, nullptr);
+    EXPECT_EQ(rollback->node_id, domain->node_id);
+    EXPECT_EQ(domain->node_id, retry->node_id);
+    EXPECT_LT(rollback->event_id, domain->event_id);
+    EXPECT_LT(domain->event_id, retry->event_id);
+    EXPECT_EQ(retry->outcome, replayable ? TraceOutcome::kApplied : TraceOutcome::kFailed);
+    EXPECT_NE(sink.Find("mark", "single_slice_stream"), nullptr);
+    EXPECT_EQ(sink.Find("unnest_refusal", "inexact_probe") == nullptr, replayable);
+  }
+}
+
+TEST(UnnestingTest, TraceDistinguishesSafeAndUnsafeIndependentNotIn) {
+  for (const bool safe : {false, true}) {
+    const auto plan = UnnestedOf(
+        std::format("SELECT t.i16 FROM t WHERE t.i32 NOT IN (SELECT u.i32 FROM u WHERE {})",
+                    safe ? "t.i16 % 2 = 0 AND t.i16 IS NOT NULL" : "CAST(t.i32 AS SMALLINT) > 0"));
+    EXPECT_NE(plan.decisions.Find("membership_key", "null_semantics"), nullptr);
+    const auto* choice = plan.decisions.Find(
+        "membership", safe ? "independent_not_in" : "unsafe_or_dependent_inputs");
+    ASSERT_NE(choice, nullptr);
+    EXPECT_EQ(choice->outcome, safe ? TraceOutcome::kApplied : TraceOutcome::kRejected);
+  }
+}
+
+TEST(UnnestingTest, TraceExplainsWhenNestedLookupsPayForTwoBuilds) {
+  for (const int keys : {2, 8192}) {
+    auto catalog = MakeCatalog();
+    auto table = std::make_shared<testing::FakeTable>(testing::AllTypesSchema(), 8192);
+    table->WithStats(0, 0, {.min = 0, .max = keys - 1, .null_count = 0, .rows = 8192});
+    ASSERT_TRUE(catalog.Register("probes", table).ok());
+    const auto plan = BindSql(
+        "SELECT g.i32 FROM probes g WHERE g.i32 NOT IN "
+        "(SELECT m.i32 FROM probes m WHERE m.i16=g.i16 AND "
+        "EXISTS (SELECT 1 FROM ok i WHERE i.i16=g.i16))",
+        catalog);
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    testing::TraceRecorder sink;
+    const auto result = UnnestWithParity(plan->root, sink);
+    ASSERT_TRUE(result.ok()) << result.status();
+    const bool repeat = keys == 2;
+    const auto* cost = sink.Find("nested_cost", repeat ? "repeat_probes" : "few_candidate_pairs");
+    ASSERT_NE(cost, nullptr);
+    EXPECT_EQ(testing::Fact(*cost, "probes"), 8192);
+    EXPECT_EQ(testing::Fact(*cost, "pairs").value_or(-1) >=
+                  testing::Fact(*cost, "threshold").value_or(-1),
+              repeat);
+    EXPECT_EQ(sink.Find("membership", "nested_lookups") != nullptr, repeat);
+  }
+}
+
+TEST(UnnestingTest, TraceExplainsSetWitnessesAndIndependentPresence) {
+  const auto catalog = MakeCatalog();
+  for (const auto* op : {"UNION ALL", "INTERSECT"}) {
+    SCOPED_TRACE(op);
+    const auto plan = BindSql(
+        std::format("SELECT t.i16 FROM t WHERE EXISTS (SELECT u.i16 FROM u WHERE u.i16 = t.i16 "
+                    "{} SELECT ok.i16 FROM ok)",
+                    op),
+        catalog);
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    testing::TraceRecorder sink;
+    PlannerTrace trace(sink);
+    trace.Start();
+    const auto result = Unnest(plan->root, kBuildSideRatio, nullptr, &trace);
+    trace.Finish(result.ok());
+    ASSERT_TRUE(result.ok()) << result.status();
+    EXPECT_NE(sink.Find("grouping", "set_domain"), nullptr);
+    const auto* domain = sink.Find("domain", "outer_input");
+    ASSERT_NE(domain, nullptr);
+    EXPECT_EQ(testing::Fact(*domain, "bindings"), 1);
+    if (std::string_view(op) == "UNION ALL") {
+      const auto* arm = sink.Find("domain_operation", "bind_set_arm");
+      ASSERT_NE(arm, nullptr);
+      EXPECT_EQ(testing::Fact(*arm, "witness_limit"), 1);
+      EXPECT_NE(sink.Find("domain_operation", "one_witness"), nullptr);
+    } else {
+      EXPECT_NE(sink.Find("domain_operation", "independent_presence"), nullptr);
+      EXPECT_EQ(sink.Find("domain_operation", "bind_set_arm"), nullptr);
+    }
+    const auto plain = Unnest(plan->root, kBuildSideRatio);
+    ASSERT_TRUE(plain.ok()) << plain.status();
+    EXPECT_EQ(TreeText(*result), TreeText(*plain));
+  }
+}
+
+TEST(UnnestingTest, TraceExplainsUnsafeGroupingDomainRefusal) {
+  const auto plan = BindSql(
+      "SELECT t.i16 FROM t WHERE EXISTS "
+      "(SELECT 1 FROM u WHERE u.i16 = t.i16 AND CAST(u.i64 AS SMALLINT) > 0 "
+      "GROUP BY ROLLUP(u.i32) HAVING COUNT(*) = 0)",
+      MakeCatalog());
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  testing::TraceRecorder sink;
+  const auto result = UnnestWithParity(plan->root, sink);
+  ASSERT_FALSE(result.ok());
+  const auto* grouping = sink.Find("grouping", "correlated_grouping_sets");
+  ASSERT_NE(grouping, nullptr);
+  const auto* refused = sink.Find("unnest_refusal", "unsafe_binding_input");
+  ASSERT_NE(refused, nullptr);
+  EXPECT_EQ(refused->outcome, TraceOutcome::kRejected);
+  EXPECT_EQ(refused->node_id, grouping->node_id);
+  EXPECT_EQ(sink.Find("unnest_proof", "closed_input_and_preserved_outputs"), nullptr);
+}
+
+TEST(UnnestingTest, TraceShowsTheOuterKeyRestrictionBoundary) {
+  for (const int rows : {399, 400}) {
+    auto catalog = MakeCatalog();
+    ASSERT_TRUE(
+        catalog
+            .Register("many", std::make_shared<testing::FakeTable>(testing::AllTypesSchema(), rows))
+            .ok());
+    const auto plan =
+        BindSql("SELECT (SELECT MAX(m.i32) FROM many m WHERE m.i64 = t.i64) FROM t", catalog);
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    testing::TraceRecorder sink;
+    PlannerTrace trace(sink);
+    trace.Start();
+    const auto result = Unnest(plan->root, kBuildSideRatio, nullptr, &trace);
+    trace.Finish(result.ok());
+    ASSERT_TRUE(result.ok()) << result.status();
+    const auto* event =
+        sink.Find("key_restriction", rows == 400 ? "clone_outer" : "insufficient_reduction");
+    ASSERT_NE(event, nullptr);
+    EXPECT_EQ(event->outcome, rows == 400 ? TraceOutcome::kApplied : TraceOutcome::kRejected);
+    EXPECT_EQ(testing::Fact(*event, "inner_rows"), rows);
+    EXPECT_EQ(testing::Fact(*event, "outer_rows"), 100);
+    EXPECT_EQ(testing::Fact(*event, "min_ratio"), 4);
+    EXPECT_EQ(TreeText(*result).contains("Join SEMI"), rows == 400);
+  }
+}
+
 TEST(UnnestingTest, TraceLinksScalarProofToTheOriginalDependentJoin) {
   const auto catalog = MakeCatalog();
   const auto bound = BindSql(kScalar, catalog);
@@ -1943,6 +2151,14 @@ TEST(UnnestingTest, TraceLinksScalarProofToTheOriginalDependentJoin) {
     trace.Finish(unnested.ok());
     ASSERT_TRUE(unnested.ok()) << unnested.status();
     const bool inner = root != alone;
+    const auto* empty =
+        sink.Find("empty_proof", inner ? "rejecting_predicate" : "no_rejecting_filter");
+    ASSERT_NE(empty, nullptr);
+    EXPECT_EQ(empty->node_id, source);
+    EXPECT_EQ(empty->outcome, inner ? TraceOutcome::kApplied : TraceOutcome::kRejected);
+    EXPECT_NE(sink.Find("scalar_key", "equivalence_class"), nullptr);
+    EXPECT_NE(sink.Find("key_restriction", inner ? "single_scan_key" : "missing_estimate"),
+              nullptr);
     const auto* proof =
         sink.Find("join_back", inner ? "rejects_empty_value" : "preserve_empty_value");
     ASSERT_NE(proof, nullptr);
