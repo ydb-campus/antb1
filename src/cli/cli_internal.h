@@ -16,6 +16,8 @@
 
 namespace antb1::cli {
 
+class TraceOutput;
+
 // The error kind of a failed status: parse, unsupported, bind, io, execution, memory or internal
 // (the kinds of the error report and of `bench`).
 std::string_view ErrorKind(const arrow::Status& status);
@@ -76,6 +78,6 @@ std::string ClickBenchJson(const BenchReport& report);
 // when every query ran or failed as out of the subset (parse, bind or unsupported), else the exit
 // code of the first other failure; the JSON is written in every case.
 int RunBench(engine::Session& session, const BenchSettings& settings, BenchReport report,
-             const CliHooks& hooks, std::ostream& out, std::ostream& err);
+             const CliHooks& hooks, std::ostream& out, std::ostream& err, TraceOutput& output);
 
 }  // namespace antb1::cli
