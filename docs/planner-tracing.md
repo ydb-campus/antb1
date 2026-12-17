@@ -218,10 +218,22 @@ SELECT * FROM trace_cardinality WHERE estimated_rows IS NOT NULL;
 SELECT * FROM trace_first_difference;
 ```
 
-Check `completeness` first. The comparison pairs complete recordings by query and try, then compares events
-in order, excluding durations and transient IDs. It compares selected evidence and, with snapshots, anonymous
-structural signatures. For this example the order policy differs during binding. Matching signatures do not
-prove semantic equivalence. A scan without an identifiable input occurrence can make a signature ambiguous.
+Check `trace_tries.completeness` first. A failed statement can have a complete trace. A successful statement
+can have a truncated one.
+
+- `trace_reasons` counts observations. If an operator recorded the same decision six times in one event,
+  it contributes six to `occurrences`. The `discarded` count uses the same units for lost trials and
+  superseded attempts.
+- `trace_cardinality` links measurements to operators within each run. Filter on `complete AND NOT failed_run`
+  to compare fully observed outputs from successful runs. A false `complete` can indicate a prefix. It is
+  NULL for recordings without this field. A missing row count differs from a measured zero.
+- `trace_first_difference` pairs complete recordings by query and try. Use the same trace level, filters
+  and snapshot policy on both sides. It compares decisions in order, ignoring durations and transient IDs.
+  Selected evidence includes step costs, observation counts and measurement completeness. With snapshots
+  it also compares anonymous structural signatures. A scan without an identifiable input occurrence can
+  make a signature ambiguous. Matching signatures do not prove semantic equivalence.
+
+In the example above, the first difference is the join order policy during binding.
 
 ## Record a workload
 

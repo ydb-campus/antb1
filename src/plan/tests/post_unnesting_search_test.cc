@@ -27,6 +27,7 @@
 
 #include "../unnesting.h"
 #include "plan_test_util.h"
+#include "trace_test_util.h"
 
 namespace antb1::plan {
 namespace {
@@ -741,6 +742,15 @@ struct DPhypEvents final : PlannerTraceSink {
       return event.rule == rule && event.reason == reason;
     });
   }
+
+  // Replacing an entry with a cheaper plan does not grow the work-only memo.
+  // Frontier searches can also evict previously inserted candidates.
+  int64_t MemoEntries() const {
+    const auto inserts = std::ranges::count_if(records, [](const TraceEvent& event) {
+      return event.rule == "memo" && event.reason == "insert";
+    });
+    return inserts - std::ranges::count(records, "evict", &TraceEvent::rule);
+  }
 };
 
 int64_t Metric(const TraceEvent& event, std::string_view name) {
@@ -750,6 +760,104 @@ int64_t Metric(const TraceEvent& event, std::string_view name) {
     return -1;
   }
   return item->value;
+}
+
+// Diagnostics number only join-search trials. The trace also numbers sharing
+// trials for the other rewrites, so match by the pass that ran the search.
+void ExpectSearchDiagnostics(const testing::TraceRecorder& trace, const JoinSearchDetails& details,
+                             const JoinSearchStats& stats) {
+  std::vector<uint64_t> trials;
+  for (const auto& event : trace.events) {
+    if (event.rule == "search_join_regions" && event.outcome != TraceOutcome::kSkipped) {
+      EXPECT_NE(event.trial_id, 0U);
+      trials.push_back(event.trial_id);
+    }
+  }
+  ASSERT_EQ(trials.size(), details.trials);
+  const auto* superseded = trace.Find("attempt", "superseded");
+  EXPECT_EQ(superseded != nullptr, stats.legacy_fallback);
+  if (stats.legacy_fallback) {
+    const auto* rebind = trace.Find("rebind_dpccp", JoinSearchReasonName(details.fallback_reason));
+    ASSERT_NE(rebind, nullptr);
+    ASSERT_NE(superseded, nullptr);
+    EXPECT_EQ(rebind->attempt_id, superseded->attempt_id);
+    EXPECT_NE(trace.Find("discard_attempt", details.fallback_stage, rebind->attempt_id), nullptr);
+    EXPECT_NE(trace.Find("attempt", "begin", rebind->attempt_id + 1), nullptr);
+  }
+
+  std::size_t regions = 0;
+  std::size_t barriers = 0;
+  JoinSearchStats totals;
+  for (const auto& event : trace.events) {
+    if (event.phase != "dphyp" || (event.rule != "region" && event.rule != "barrier")) {
+      continue;
+    }
+    SCOPED_TRACE(event.event_id);
+    EXPECT_GT(event.node_id, 0U);
+    EXPECT_EQ(Metric(event, "node_id"), Narrow<int64_t>(event.node_id));
+    if (event.rule == "barrier") {
+      ASSERT_LT(barriers, details.barriers.size());
+      const auto& stop = details.barriers[barriers++];
+      ASSERT_GE(stop.trial, 1U);
+      ASSERT_LE(stop.trial, trials.size());
+      EXPECT_EQ(event.trial_id, trials[stop.trial - 1]);
+      EXPECT_EQ(event.region_id, 0U);
+      EXPECT_EQ(event.outcome, TraceOutcome::kRejected);
+      EXPECT_EQ(event.reason, JoinSearchReasonName(stop.reason));
+      EXPECT_EQ(Metric(event, "fallback"), stop.caused_fallback);
+      continue;
+    }
+    ASSERT_LT(regions, details.regions.size());
+    const auto& region = details.regions[regions++];
+    ASSERT_GE(region.trial, 1U);
+    ASSERT_LE(region.trial, trials.size());
+    EXPECT_EQ(event.trial_id, trials[region.trial - 1]);
+    EXPECT_EQ(event.region_id, region.id);
+    EXPECT_EQ(event.reason, JoinSearchReasonName(region.reason));
+    EXPECT_EQ(Metric(event, "deferred"), region.has_deferred_order);
+    EXPECT_EQ(Metric(event, "fallback"), region.caused_fallback);
+    EXPECT_EQ(Metric(event, "inputs"), Narrow<int64_t>(region.inputs));
+    EXPECT_EQ(Metric(event, "joins"), Narrow<int64_t>(region.joins));
+    EXPECT_EQ(Metric(event, "hyperedges"), Narrow<int64_t>(region.hyperedges));
+    EXPECT_EQ(Metric(event, "work"), Narrow<int64_t>(region.work));
+    EXPECT_EQ(Metric(event, "pairs"), Narrow<int64_t>(region.pairs));
+    EXPECT_EQ(Metric(event, "entries"), Narrow<int64_t>(region.entries));
+    EXPECT_EQ(Metric(event, "initial_cost"), region.initial_cost.value_or(-1));
+    EXPECT_EQ(Metric(event, "best_cost"), region.best_cost.value_or(-1));
+    EXPECT_EQ(Metric(event, "initial_peak_bytes"), region.initial_peak_bytes.value_or(-1));
+    EXPECT_EQ(Metric(event, "best_peak_bytes"), region.best_peak_bytes.value_or(-1));
+
+    // A local winner still counts as work if its trial or entire attempt is discarded.
+    const auto terminal = std::ranges::find_if(trace.events, [&](const TraceEvent& end) {
+      return end.rule == "trial" && end.trial_id == event.trial_id &&
+             end.attempt_id == event.attempt_id && end.reason != "begin";
+    });
+    ASSERT_NE(terminal, trace.events.end());
+    EXPECT_GT(terminal->event_id, event.event_id);
+    EXPECT_EQ(event.outcome == TraceOutcome::kApplied, region.outcome == "reordered");
+    EXPECT_EQ(event.outcome == TraceOutcome::kUnchanged, region.outcome == "unchanged");
+    EXPECT_EQ(event.outcome == TraceOutcome::kSkipped, region.stage == "inventory");
+    const bool retained = event.outcome == TraceOutcome::kApplied &&
+                          terminal->reason == "retained" &&
+                          (superseded == nullptr || superseded->attempt_id != event.attempt_id);
+    EXPECT_EQ(retained, region.retained);
+    totals.work += region.work;
+    totals.pairs += region.pairs;
+    totals.entries += region.entries;
+    if (event.outcome == TraceOutcome::kApplied || event.outcome == TraceOutcome::kUnchanged) {
+      ++totals.completed;
+    }
+    if (retained) {
+      ++totals.changed;
+    }
+  }
+  EXPECT_EQ(regions, details.regions.size());
+  EXPECT_EQ(barriers, details.barriers.size());
+  EXPECT_EQ(totals.work, stats.work);
+  EXPECT_EQ(totals.pairs, stats.pairs);
+  EXPECT_EQ(totals.entries, stats.entries);
+  EXPECT_EQ(totals.completed, stats.completed);
+  EXPECT_EQ(totals.changed, stats.changed);
 }
 
 TEST(PostUnnestingSearchTest, TracesDirectedEligibilityAndMemoWithoutChangingBenchmarkDetails) {
@@ -797,6 +905,7 @@ TEST(PostUnnestingSearchTest, TracesDirectedEligibilityAndMemoWithoutChangingBen
   EXPECT_EQ(decision.rule, "region");
   EXPECT_EQ(decision.outcome, TraceOutcome::kApplied);
   EXPECT_EQ(decision.reason, JoinSearchReasonName(region.reason));
+  EXPECT_EQ(events.MemoEntries(), Narrow<int64_t>(region.entries));
   EXPECT_EQ(Metric(decision, "work"), Narrow<int64_t>(region.work));
   EXPECT_EQ(Metric(decision, "initial_cost"), region.initial_cost);
   EXPECT_EQ(Metric(decision, "best_cost"), region.best_cost);
@@ -834,6 +943,9 @@ TEST(PostUnnestingSearchTest, TracesBothInnerEnumeratorsAndFiltersCandidateDetai
       EXPECT_EQ(events.Saw("hyperedge", "written_key"), level == TraceLevel::kSearch);
       EXPECT_TRUE(events.Saw("region", "cheaper_plan_found"));
       const auto entries = std::ranges::count(events.records, "memo", &TraceEvent::rule);
+      if (level == TraceLevel::kSearch) {
+        EXPECT_EQ(events.MemoEntries(), Narrow<int64_t>(stats.entries));
+      }
       if (level == TraceLevel::kDecisions) {
         EXPECT_EQ(entries, 0);
       } else if (bounded) {
@@ -843,6 +955,80 @@ TEST(PostUnnestingSearchTest, TracesBothInnerEnumeratorsAndFiltersCandidateDetai
         // One entry per leaf, two orientations per connected pair.
         EXPECT_EQ(entries, Narrow<int64_t>(3 + (2 * stats.pairs)));
       }
+    }
+  }
+}
+
+TEST(PostUnnestingSearchTest, RegionFilterPreservesMixedSearchDiagnosticsAndPlan) {
+  const auto stmt = sql::Parse(std::string{"SELECT a.k"} + kFanout +
+                               " UNION ALL SELECT a.k FROM people a JOIN trips b ON a.k = b.k "
+                               "JOIN picked c ON a.v = c.k");
+  ASSERT_TRUE(stmt.has_value());
+  const auto catalog = FanoutCatalog();
+  JoinSearchStats stats;
+  JoinSearchDetails details;
+  BindOptions options{.join_order = JoinOrderSearch::kDPhyp,
+                      .join_search_stats = &stats,
+                      .join_search_details = &details};
+  const auto control = BindAndOptimize(*stmt, catalog, options);
+  ASSERT_TRUE(control.ok()) << control.status();
+  ASSERT_EQ(stats.completed, 2U);
+  const auto baseline = stats;
+  for (const auto level : {TraceLevel::kDecisions, TraceLevel::kSearch}) {
+    testing::TraceRecorder all;
+    PlannerTrace trace(all, {.level = level});
+    trace.Start();
+    options.trace = &trace;
+    const auto plan = BindAndOptimize(*stmt, catalog, options);
+    trace.Finish(plan.ok());
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    EXPECT_EQ(Explain(*plan), Explain(*control));
+    ExpectSearchDiagnostics(all, details, stats);
+    ASSERT_EQ(details.regions.size(), 2U);
+    const auto* inner = all.Find("enumerator", "work_only");
+    ASSERT_NE(inner, nullptr);
+    EXPECT_EQ(inner->region_id, details.regions.back().id);
+    ASSERT_NE(all.Find("enumerator", "directed"), nullptr);
+
+    DPhypEvents selected;
+    PlannerTrace filtered(selected, {.level = level, .region_id = inner->region_id});
+    filtered.Start();
+    options.trace = &filtered;
+    const auto result = BindAndOptimize(*stmt, catalog, options);
+    filtered.Finish(result.ok());
+    ASSERT_TRUE(result.ok()) << result.status();
+    EXPECT_EQ(Explain(*result), Explain(*control));
+    EXPECT_EQ(stats.work, baseline.work);
+    EXPECT_EQ(stats.pairs, baseline.pairs);
+    EXPECT_EQ(stats.entries, baseline.entries);
+    EXPECT_EQ(stats.changed, baseline.changed);
+    ASSERT_EQ(details.regions.size(), 2U);
+
+    // Filtering should be equivalent to projecting the full event stream,
+    // even though the directed search ran first and still contributes work.
+    std::size_t next = 0;
+    for (const auto& event : all.events) {
+      if (event.phase != "dphyp" || event.region_id != inner->region_id) {
+        continue;
+      }
+      ASSERT_LT(next, selected.records.size());
+      const auto& actual = selected.records[next++];
+      EXPECT_EQ(actual.region_id, event.region_id);
+      EXPECT_EQ(actual.trial_id, event.trial_id);
+      EXPECT_EQ(actual.attempt_id, event.attempt_id);
+      EXPECT_EQ(actual.rule, event.rule);
+      EXPECT_EQ(actual.reason, event.reason);
+      EXPECT_EQ(actual.outcome, event.outcome);
+      for (const auto& fact : event.evidence) {
+        if (fact.key != "node_id") {
+          EXPECT_EQ(Metric(actual, fact.key), fact.value) << fact.key;
+        }
+      }
+    }
+    EXPECT_EQ(next, selected.records.size());
+    EXPECT_EQ(selected.Saw("memo", "insert"), level == TraceLevel::kSearch);
+    if (level == TraceLevel::kSearch) {
+      EXPECT_EQ(selected.MemoEntries(), Narrow<int64_t>(details.regions.back().entries));
     }
   }
 }
@@ -1174,8 +1360,15 @@ TEST(PostUnnestingSearchTest, DetailsSeparateDiscardedWinnersFromUnvisitedBranch
   const auto counts = stats;
   JoinSearchDetails details;
   options.join_search_details = &details;
+  testing::TraceRecorder events;
+  PlannerTrace trace(events, {.level = TraceLevel::kSearch});
+  options.trace = &trace;
+  trace.Start();
   const auto result = BindAndOptimize(*stmt, catalog, options);
+  trace.Finish(result.ok());
+  options.trace = nullptr;
   ASSERT_TRUE(result.ok()) << result.status();
+  ExpectSearchDiagnostics(events, details, stats);
   EXPECT_EQ(Explain(*result), Explain(*ordinary));
   EXPECT_EQ(counts.work, stats.work);
   EXPECT_EQ(counts.pairs, stats.pairs);
@@ -1261,11 +1454,17 @@ TEST(PostUnnestingSearchTest, BarrierOnlyForcesFallbackAboveAProvisionalOrder) {
       ASSERT_TRUE(stmt.has_value());
       JoinSearchStats stats;
       JoinSearchDetails trace;
+      testing::TraceRecorder events;
+      PlannerTrace decisions(events);
+      decisions.Start();
       const auto plan = BindAndOptimize(*stmt, catalog,
                                         {.join_order = JoinOrderSearch::kDPhyp,
                                          .join_search_stats = &stats,
-                                         .join_search_details = &trace});
+                                         .join_search_details = &trace,
+                                         .trace = &decisions});
+      decisions.Finish(plan.ok());
       ASSERT_TRUE(plan.ok()) << plan.status();
+      ExpectSearchDiagnostics(events, trace, stats);
       EXPECT_EQ(trace.direct_reason, JoinSearchReason::kNone);
       EXPECT_EQ(stats.legacy_fallback, deferred);
       EXPECT_EQ(stats.declined, 0U);
@@ -1736,6 +1935,20 @@ TEST(PostUnnestingSearchTest, RetriesWhenOnlyOneReaderCanReorderASharedAggregate
   EXPECT_EQ(stats.changed, 0U);
   EXPECT_EQ(Explain(*winner), Explain(control));
   EXPECT_EQ(MaterializableSubPlans(*winner).size(), 1U);
+
+  testing::TraceRecorder events;
+  PlannerTrace decisions(events, {.level = TraceLevel::kSearch});
+  decisions.Start();
+  decisions.BeginAttempt();
+  auto traced = options;
+  traced.trace = &decisions;
+  const auto retry = Optimize(*bound, traced);
+  decisions.Finish(retry.ok());
+  ASSERT_TRUE(retry.ok()) << retry.status();
+  EXPECT_EQ(Explain(*retry), Explain(*winner));
+  EXPECT_EQ(trace.trials, 2U);
+  EXPECT_NE(events.Find("trial", "lost_consumer"), nullptr);
+  ExpectSearchDiagnostics(events, trace, stats);
 }
 
 TEST(PostUnnestingSearchTest, SingleInnerKeepsTheBindersBuildSide) {
