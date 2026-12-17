@@ -1,0 +1,893 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>antb1 · Planner trace</title>
+<style>
+:root {
+  color-scheme: light;
+  --ink:#192c38; --muted:#60717e; --line:#dce4e8; --wash:#f3f6f7;
+  --accent:#006e68; --hint:#e3f5ef; --rust:#a74725; --amber:#915819; --blue:#385991;
+  --mono:ui-monospace, SFMono-Regular, Consolas, monospace;
+  font:14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  color:var(--ink); background:var(--wash); font-variant-numeric:tabular-nums;
+}
+* { box-sizing:border-box }
+body,h1,h2,h3,p { margin:0 }
+[hidden] { display:none !important }
+body { display:flex; flex-direction:column; height:100dvh }
+button,input,select { color:inherit; font:inherit; min-width:0 }
+button,select,input[type=search] {
+  border:1px solid #cbd6db; border-radius:6px; background:white; padding:6px 9px;
+}
+button,select { cursor:pointer }
+button:hover:not(:disabled),button.on { color:var(--accent); background:var(--hint); border-color:#84bdb3 }
+:focus-visible { outline:3px solid #468dd1; outline-offset:2px }
+button:disabled { opacity:.45; cursor:default }
+button.primary { color:white; background:#007770; border-color:#007770; font-weight:600 }
+header { background:#152e3b; color:white; min-height:60px; padding:12px 20px; gap:18px }
+header strong { flex:none; letter-spacing:-.3px; font-size:17px }
+header strong span { color:#91e2cd; margin-right:12px }
+header small { color:#c3d5df }
+header button { flex:none }
+.flex,header,.bar,.pager,.title,.controls { display:flex; align-items:center; gap:8px }
+.flex { flex-wrap:wrap }
+.grow { flex:1; min-width:0 }
+.clip { white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+small,.muted,.pager { font-size:12px; color:var(--muted) }
+code,.number,pre { font:12px/1.6 var(--mono) }
+pre,code { white-space:pre-wrap; overflow-wrap:anywhere }
+pre { margin:0; padding:10px; background:var(--wash); border-radius:6px }
+h1 { font-size:28px; letter-spacing:-.7px }
+h2 { font-size:17px; letter-spacing:-.35px; overflow-wrap:anywhere }
+h3 { font-size:11px; color:var(--muted); letter-spacing:1px; text-transform:uppercase }
+#start { margin:auto; padding:28px; max-width:650px }
+#start p { margin:10px 0; color:var(--muted) }
+#start pre { border-left:3px solid #7bb7ae; background:white; margin:24px 0 }
+#start button { padding:10px 18px }
+body.drag::after {
+  content:"Drop a JSON Lines file to inspect it"; position:fixed; inset:12px;
+  background:#e3f5eff2; border:2px dashed var(--accent); border-radius:10px;
+  display:grid; place-items:center; z-index:20; color:var(--accent); font-size:22px; pointer-events:none;
+}
+#message,.notice { padding:9px 18px; color:#80470d; background:#fff0d6; font-size:13px }
+#status { display:flex; gap:18px; align-items:center; flex-wrap:wrap; padding:9px 20px;
+  background:white; border-bottom:1px solid var(--line); font-size:13px }
+#status label { display:flex; align-items:center; gap:6px }
+#status select { max-width:145px; padding-block:4px }
+#workspace { display:grid; grid-template-columns:clamp(265px,23vw,370px) minmax(0,1fr) clamp(265px,22vw,350px);
+  flex:1; min-height:0 }
+#rail,#right { background:white; overflow:auto }
+#rail { display:flex; flex-direction:column; border-right:1px solid var(--line) }
+#right { border-left:1px solid var(--line); overflow-wrap:anywhere }
+#middle { min-width:0; display:flex; flex-direction:column }
+.bar { justify-content:space-between; padding:14px 14px 9px }
+.controls { flex-wrap:wrap; padding:0 12px 10px; font-size:12px }
+.controls > * { flex:1 }
+#filter { flex-basis:100% }
+#timeline { flex:1; min-height:160px; overflow:auto; border-top:1px solid var(--line) }
+.pager { justify-content:space-between; padding:8px 12px; border-top:1px solid var(--line) }
+.pager button { padding:3px 8px }
+.event { display:block; text-align:left; width:100%; padding:11px 14px; border:none;
+  border-bottom:1px solid #e8edef; border-radius:0 }
+.event[aria-current=true] { background:var(--hint); box-shadow:inset 4px 0 var(--accent) }
+.event strong,.event small { display:block; overflow-wrap:anywhere }
+.event strong { font:600 12px/1.45 var(--mono); margin:4px 0 }
+.event .flex { gap:5px }
+.event:focus-visible { outline-offset:-3px }
+.badge { display:inline-flex; align-items:center; gap:6px; font-size:11px; padding:2px 6px;
+  border-radius:4px; background:var(--wash); color:var(--muted); font-weight:600 }
+.applied { color:var(--accent); background:var(--hint) }
+.rejected { color:var(--rust); background:#fff0e8 }
+.failed { color:#ad2941; background:#ffe5ea }
+.skipped { color:var(--amber); background:#fff5da }
+#tabs { display:flex; background:white; border-bottom:1px solid var(--line); padding-inline:12px }
+#tabs button { border:0; background:none; padding:15px 11px; color:var(--muted);
+  border-radius:0; font-size:13px; font-weight:600 }
+#tabs .on { color:var(--accent); box-shadow:inset 0 -3px var(--accent) }
+#content { overflow:auto; padding:16px; flex:1 }
+.title { align-items:flex-start; flex-wrap:wrap; margin-bottom:13px }
+.title p { margin-top:3px }
+.box { border:1px solid var(--line); background:white; border-radius:8px; overflow:auto }
+.box + .box { margin-top:14px }
+.box .bar { padding:11px 12px; border-bottom:1px solid var(--line) }
+.note { padding:15px; color:var(--muted); font-size:13px }
+#right section { padding:14px 16px; border-bottom:1px solid var(--line) }
+#right section > * + * { margin-top:9px }
+#right h2 { font:600 14px/1.5 var(--mono) }
+#right .fact { display:flex; justify-content:space-between; gap:10px; font-size:12px; margin-top:6px }
+.fact span { color:var(--muted) }
+.fact code { text-align:right }
+.link { font-size:12px; color:var(--accent); border:none; text-align:left; background:#edf7f4; padding:4px 7px }
+.trees { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(240px,100%),1fr)); gap:10px }
+.trees .box { margin:0; min-width:0; padding-bottom:12px }
+.tree { display:grid; width:max-content; min-width:100%; gap:4px; padding:12px }
+.node { display:flex; align-items:center; gap:6px; padding:6px 9px; white-space:nowrap;
+  font-size:12px; text-align:left; border-radius:5px; border-left:3px solid #c9d4db }
+.node.added { border-left-color:var(--accent); background:#effaf6 }
+.node.removed { border-left-color:#d67d46; background:#fff6ee }
+.node.picked { outline:2px solid var(--blue); outline-offset:-2px }
+.legend { display:flex; gap:16px; flex-wrap:wrap; font-size:12px; margin:10px 0; color:var(--muted) }
+.legend span { padding-left:7px; border-left:3px solid #c9d4db }
+.legend .plus { border-color:var(--accent) }
+.legend .minus { border-color:#d67d46 }
+table { width:100%; border-collapse:collapse; font-size:12px; text-align:left; white-space:nowrap }
+th,td { padding:8px 10px; border-bottom:1px solid var(--line) }
+th { color:var(--muted); font-weight:500; background:#fafbfc }
+tr.active td { background:var(--hint) }
+td .link { font-family:var(--mono) }
+#graph { width:100%; min-width:390px; display:block }
+svg text { font:12px var(--mono); fill:var(--ink); text-anchor:middle; pointer-events:none }
+svg .chip { cursor:pointer }
+svg .chip rect { fill:white; stroke:#9db0bd; stroke-width:1 }
+svg .chip.picked rect,svg .chip:hover rect { fill:var(--hint); stroke:var(--accent); stroke-width:2 }
+svg path { fill:none; stroke:#96aab9; stroke-width:1.5 }
+svg .active { stroke:#007770; stroke-width:3 }
+svg .inferred { stroke-dasharray:4 }
+@media (max-width:980px) {
+  body { height:auto; min-height:100dvh }
+  #workspace { grid-template-columns:minmax(230px,30%) minmax(0,1fr) }
+  #right { grid-column:1/-1; display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)) }
+  #rail,#middle { height:72dvh }
+}
+@media (max-width:650px) {
+  header { flex-wrap:wrap }
+  #status { gap:9px }
+  #workspace { display:block }
+  #rail { height:46dvh }
+  #middle { height:auto }
+  #content { padding:10px }
+  #tabs button { padding:11px 8px }
+}
+</style>
+</head>
+<body>
+<header>
+  <strong><span>antb1</span>Planner trace</strong>
+  <small id="filename" class="grow clip">Offline viewer</small>
+  <button class="primary" id="open">Open trace</button>
+  <input type="file" id="file" accept=".jsonl,.ndjson,.json" hidden>
+</header>
+<div id="message" role="status" hidden></div>
+<main id="start">
+  <h1>Follow a planner decision</h1>
+  <p>Drop a JSON Lines trace here or open one from your computer. Inspect a rewrite, follow a retry or compare join candidates. The file stays in this tab.</p>
+  <pre>antb1 explain --analyze -f query.sql --trace search \
+  --trace-plans changed --trace-out trace.jsonl</pre>
+  <button class="primary" id="choose">Choose a trace</button>
+</main>
+<div id="status" hidden>
+  <label>Query <select id="query"></select></label>
+  <label>Try <select id="attempt"></select></label>
+  <div id="counts" class="flex"></div>
+  <div class="grow"></div>
+  <small id="privacy"></small>
+</div>
+<main id="workspace" hidden>
+  <aside id="rail">
+    <div class="bar"><h2>Timeline</h2><small id="matches"></small></div>
+    <div class="controls">
+      <input id="filter" type="search" aria-label="Filter events" placeholder="Find a rule, reason or #event">
+      <select id="phase" aria-label="Event group"></select>
+      <select id="outcome" aria-label="Event outcome">
+        <option value="">All outcomes</option><option>applied</option><option>unchanged</option>
+        <option>skipped</option><option>rejected</option><option>failed</option>
+      </select>
+    </div>
+    <nav id="timeline" aria-label="Trace events"></nav>
+    <div id="pages"></div>
+  </aside>
+  <section id="middle">
+    <nav id="tabs" aria-label="Views">
+      <button value="plans">Plan changes</button>
+      <button value="regions">Join search</button>
+      <button value="runs">Execution</button>
+    </nav>
+    <div id="content"></div>
+  </section>
+  <aside id="right" aria-label="Decision evidence"></aside>
+</main>
+
+<script>
+"use strict";
+// Keep file data in text nodes. Traces can contain private EXPLAIN labels.
+const $ = id => document.getElementById(id);
+function tag(name, cls = "", text) {
+  const x = document.createElement(name);
+  if (cls) x.className = cls;
+  if (text !== undefined) x.textContent = text;
+  return x;
+}
+function add(parent, name, cls, text) {
+  const x = tag(name, cls, text);
+  parent.append(x);
+  return x;
+}
+function button(parent, text, action, cls = "link") {
+  const x = add(parent, "button", cls, text);
+  x.onclick = action;
+  return x;
+}
+const count = n => Number(n).toLocaleString("en-US");
+const number = n => n == null || n === -1 ? "—" : String(n);
+const duration = n => n >= 1e6 ? (n / 1e6).toFixed(2) + " ms" :
+                      n >= 1000 ? (n / 1000).toFixed(1) + " μs" : n + " ns";
+const readable = value => String(value).replaceAll("_", " ");
+const note = (p, s) => add(p, "p", "note", s);
+const label = (p, s) => add(p, "h3", "", s);
+function badge(parent, event) {
+  const status = event.outcome;
+  const cls = ["applied","rejected","failed","skipped"].includes(status) ? status : "";
+  add(parent, "span", "badge " + cls, status);
+}
+function options(select, list) {
+  select.replaceChildren(...list.map(([value, name]) => new Option(name, value)));
+}
+function message(text) {
+  $("message").textContent = text;
+  $("message").hidden = !text;
+}
+function pager(parent, length, offset, size, move) {
+  if (length <= size) return;
+  const p = add(parent, "div", "pager");
+  button(p, "← Prev", () => move(offset - size), "").disabled = offset === 0;
+  add(p, "span", "", count(offset + 1) + "–" + count(Math.min(offset + size, length)) + " of " + count(length));
+  button(p, "Next →", () => move(offset + size), "").disabled = offset + size >= length;
+}
+function collect(map, key, value) {
+  if (!map.has(key)) map.set(key, []);
+  map.get(key).push(value);
+}
+
+// Index byte ranges once. Keep only the selected try in memory. Incrementing
+// generation cancels a stale read when another file or try is selected.
+let file, catalog, generation = 0, fileWarning = "";
+const MB = 1024 * 1024;
+async function lines(start, end, token, visit, progress) {
+  const decoder = new TextDecoder("utf-8", {fatal:true});
+  let carry = new Uint8Array();
+  for (let pos = start; pos < end; pos += MB) {
+    const bytes = new Uint8Array(await file.slice(pos, Math.min(end, pos + MB)).arrayBuffer());
+    if (token !== generation) return;
+    const data = new Uint8Array(carry.length + bytes.length);
+    data.set(carry);
+    data.set(bytes, carry.length);
+    const base = pos - carry.length;
+    let at = 0;
+    while (at < data.length) {
+      let next = data.indexOf(10, at);
+      if (next < 0 && pos + bytes.length < end) break;
+      if (next < 0) next = data.length;
+      const line = decoder.decode(data.subarray(at, next)).trim();
+      if (line && visit(line, base + at, Math.min(end, base + next + 1)) === false) return;
+      at = next + 1;
+    }
+    carry = data.slice(at);
+    if (carry.length > 2 * MB) throw Error("Oversized trace line");
+    if (progress) progress(Math.min(100, Math.round(100 * (pos + bytes.length - start) / (end - start))));
+  }
+}
+function parse(line, full) {
+  // Recent engines expose the original spelling of a JSON integer. Preserve
+  // saturated costs exactly and identify rounded values on older engines.
+  function exact(key, value, context) {
+    return typeof value === "number" && !Number.isSafeInteger(value) ?
+      (context?.source ?? "≈" + value) : value;
+  }
+  try {
+    const e = JSON.parse(line, full ? exact : undefined);
+    if (e?.version !== 1 || ![e.event_id,e.query_id,e.try_id].every(Number.isSafeInteger) ||
+        ![e.phase,e.rule,e.reason,e.outcome].every(x => typeof x === "string" && x.length <= 256)) return;
+    if (full) {
+      for (const id of ["parent_id","node_id","step","trial_id","run_id","region_id","attempt_id","block_id","before","after"]) {
+        e[id] ??= 0;
+        if (!Number.isSafeInteger(e[id]) || e[id] < 0) return;
+      }
+      const n = e.node;
+      if (n && (typeof n.kind !== "string" || !Array.isArray(n.inputs) || !Array.isArray(n.columns) ||
+          !n.inputs.every(Number.isSafeInteger) || !n.columns.every(Number.isSafeInteger) ||
+          ![n.join,n.build,n.detail].every(x => x == null || typeof x === "string"))) return;
+      e.evidence ??= {};
+      if (typeof e.evidence !== "object" || Object.keys(e.evidence).length > 256 ||
+          !Object.values(e.evidence).every(v => typeof v === "number" || typeof v === "string")) return;
+    }
+    return e;
+  } catch { return; }
+}
+async function load(source) {
+  if (!source) return;
+  const token = ++generation;
+  file = source;
+  $("filename").textContent = file.name;
+  $("start").hidden = $("status").hidden = $("workspace").hidden = true;
+  catalog = new Map();
+  let bad = 0, current, tries = 0;
+  const warnings = [];
+  try {
+    message("Indexing trace…");
+    await lines(0, file.size, token, (line, start, end) => {
+      const e = parse(line, false);
+      if (!e) { bad++; return; }
+      const q = e.query_id, t = e.try_id;
+      if (!catalog.has(q)) catalog.set(q, new Map());
+      const group = catalog.get(q);
+      if (!group.has(t)) {
+        if (++tries > 10000) {
+          if (!group.size) catalog.delete(q);
+          warnings.push("Showing the first 10,000 tries.");
+          return false;
+        }
+        group.set(t, {start, end, count:0});
+      }
+      current = group.get(t);
+      current.end = end;
+      current.count++;
+    }, n => message("Indexing trace · " + n + "%"));
+    if (token !== generation) return;
+    if (bad) warnings.push(count(bad) + " malformed or unsupported lines skipped.");
+    if (!catalog.size) throw Error("No records");
+    fileWarning = warnings.join(" ");
+    options($("query"), [...catalog.keys()].map(x => [x, x]));
+    $("status").hidden = false;
+    selectQuery();
+  } catch {
+    if (token !== generation) return;
+    $("start").hidden = false;
+    message("Cannot read this trace. Choose UTF-8 schema v1 JSON Lines with records under 2 MiB.");
+  }
+}
+function selectQuery() {
+  const group = catalog.get(Number($("query").value));
+  options($("attempt"), [...group.keys()].map(x => [x,x]));
+  selectTry();
+}
+let events, byId, nodes, regions, ops, byNode, scopes, selected, focused;
+let shown = [], offset = 0, regionKey, run, edgeOffset, candidateOffset, candidateMode, runOffset;
+const opKey = e => [e.run_id, e.evidence.operator_id].join("/");
+const graphKey = e => [e.attempt_id,e.trial_id,e.region_id].join("/");
+const isEnd = e => e?.phase === "statement" && e.rule === "finish";
+// Conditional skips are pass events without a duration.
+const isPass = e => e.phase === "logical" && e.step > 0;
+const isOp = e => e.phase === "physical" && e.rule === "operator";
+// --trace-rule cardinality may omit the matching physical record.
+const operatorRow = e => isOp(e) || (e.phase === "runtime" && e.rule === "cardinality" &&
+  !ops.get(opKey(e))?.some(isOp));
+const retryEvent = e => ["retry","local_retry","part_retry"].includes(e.rule);
+const isRetry = e => retryEvent(e) || e.reason === "superseded" ||
+  e.reason === "lost_consumer" || e.outcome === "failed";
+const detailed = new Set(["memo","split","evict","vertex","hyperedge","conflict"]);
+async function selectTry() {
+  const token = ++generation;
+  const q = Number($("query").value), t = Number($("attempt").value);
+  const group = catalog.get(q).get(t);
+  $("workspace").hidden = true;
+  $("counts").replaceChildren();
+  $("privacy").textContent = "";
+  const records = [];
+  let previous = 0, gap = false;
+  try {
+    message("Reading query " + q + "…");
+    await lines(group.start, group.end, token, (line, pos) => {
+      if (records.length >= 150000 || pos - group.start >= 96 * MB) return false;
+      const e = parse(line, true);
+      if (!e || e.query_id !== q || e.try_id !== t) return;
+      if (e.event_id !== previous + 1) gap = true;
+      if (e.event_id <= previous) return false;
+      previous = e.event_id;
+      records.push(e);
+    });
+    if (token !== generation) return;
+    if (!records.length) throw Error("Invalid try");
+    events = records;
+    const first = events[0], last = events.at(-1);
+    const warnings = [fileWarning];
+    if (group.count > events.length || gap) warnings.push("Partial view. Loaded " + count(events.length) +
+      " of " + count(group.count) + " records. Check event IDs or export a smaller trace (150,000 events or 96 MiB per try).");
+    if (first.phase !== "statement" || first.rule !== "start") warnings.push("Missing start event.");
+    if (!isEnd(last)) warnings.push("Missing finish event. Decisions may be incomplete.");
+    else if (last.reason === "truncated" || last.evidence.dropped > 0) {
+      warnings.push("Truncated trace. " + count(last.evidence.dropped || 0) + " events dropped.");
+    }
+    message(warnings.filter(Boolean).join(" "));
+    if (isEnd(last)) {
+      badge($("counts"),last);
+      if (last.duration_ns != null) add($("counts"), "strong", "", duration(last.duration_ns));
+    }
+    add($("counts"), "span", "", count(events.length) + " events");
+    $("privacy").textContent = first.evidence.full ? "Full detail · private" : "Local file · schema v1";
+    indexTry();
+    $("workspace").hidden = false;
+  } catch {
+    if (token === generation) message("Cannot display this try. Choose a valid schema v1 recording.");
+  }
+}
+function indexTry() {
+  byId = new Map(); nodes = new Map(); regions = new Map(); ops = new Map();
+  byNode = new Map(); scopes = new Map();
+  const phases = new Set();
+  for (const e of events) {
+    byId.set(e.event_id, e);
+    phases.add(e.phase);
+    if (e.node) nodes.set(e.node_id, e);
+    else if (e.node_id) collect(byNode, e.node_id, e);
+    if (e.phase === "dphyp" && e.region_id) collect(regions, graphKey(e), e);
+    if (e.evidence.operator_id) collect(ops, opKey(e), e);
+    if (e.rule === "attempt" && e.reason === "superseded") scopes.set("a" + e.attempt_id, e);
+    if (e.rule === "trial" && e.reason !== "begin") scopes.set("t" + e.trial_id, e);
+    if (e.rule === "run" && e.reason !== "begin") scopes.set("r" + e.run_id, e);
+  }
+  options($("phase"), [["main","Overview"],["steps","Passes"],["retry","Retries & failures"],
+    ["all","All events"], ...[...phases].slice(0,100).map(s => ["phase/" + s,s])]);
+  $("filter").value = $("outcome").value = "";
+  selected = null;
+  run = null;
+  regionKey = null;
+  offset = runOffset = 0;
+  add($("counts"), "span", "muted", count(regions.size) + (regions.size === 1 ? " region" : " regions"));
+  filterTimeline();
+  const first = events.find(e => e.before && e.after && e.before !== e.after) ||
+    events.find(e => e.rule === "region" && e.region_id) || events.find(isRetry) || shown[0] || events[0];
+  selectEvent(first);
+}
+
+const pageSize = 60;
+function filterTimeline() {
+  const phase = $("phase").value, outcome = $("outcome").value;
+  const term = $("filter").value.trim().toLowerCase();
+  shown = events.filter(e => {
+    if (outcome && outcome !== e.outcome) return false;
+    if (phase === "main" && (e.node || (e.phase === "dphyp" && detailed.has(e.rule)))) return false;
+    if (phase === "steps" && (!isPass(e) || e.rule === "initial")) return false;
+    if (phase === "retry" && !isRetry(e)) return false;
+    if (phase.startsWith("phase/") && phase.slice(6) !== e.phase) return false;
+    if (term.startsWith("#")) return String(e.event_id) === term.slice(1);
+    return !term || [e.rule,e.reason,e.phase].some(s => s.toLowerCase().includes(term));
+  });
+  offset = 0;
+  timeline();
+}
+function timeline() {
+  const list = $("timeline");
+  list.replaceChildren();
+  $("matches").textContent = count(shown.length) + " shown";
+  if (!shown.length) note(list, "No events match these filters.");
+  for (const e of shown.slice(offset, offset + pageSize)) {
+    const row = button(list, "", () => selectEvent(e), "event");
+    row.setAttribute("aria-current", e === selected);
+    const line = add(row, "span", "flex");
+    add(line, "small", "grow", "#" + e.event_id + " · " + e.phase + (e.step ? " " + e.step : "") +
+        (e.region_id ? " · R" + e.region_id : ""));
+    badge(line, e);
+    add(row, "strong", "", e.rule + (e.node ? " #" + e.node_id + " " + e.node.kind : ""));
+    const info = add(row, "span", "flex");
+    add(info, "small", "grow", readable(e.reason));
+    if (e.duration_ns != null) add(info, "small", "", duration(e.duration_ns));
+  }
+  $("pages").replaceChildren();
+  pager($("pages"), shown.length, offset, pageSize, pos => {
+    offset = pos;
+    timeline();
+    list.scrollTop = 0;
+  });
+}
+function selectEvent(e, view) {
+  selected = e;
+  focused = e.node_id || ops.get(opKey(e))?.find(isOp)?.node_id || 0;
+  let index = shown.indexOf(e);
+  if (index < 0) {
+    $("filter").value = $("outcome").value = "";
+    $("phase").value = "all";
+    filterTimeline();
+    index = shown.indexOf(e);
+  }
+  offset = Math.floor(index / pageSize) * pageSize;
+  timeline();
+  const list = $("timeline");
+  const row = list.querySelector('[aria-current="true"]');
+  if (row) {
+    const dy = row.getBoundingClientRect().top - list.getBoundingClientRect().top;
+    if (dy < 0 || dy + row.offsetHeight > list.clientHeight) list.scrollTop += dy - list.clientHeight / 3;
+  }
+  if (regions.has(graphKey(e))) {
+    changeRegion(graphKey(e));
+    const region = regions.get(regionKey);
+    if (e.rule === "hyperedge") {
+      edgeOffset = Math.floor(region.filter(x => x.rule === "hyperedge").indexOf(e) / 12) * 12;
+    } else if (isChoice(e)) {
+      if (!matchesChoice(e)) candidateMode = "";
+      const i = region.filter(x => isChoice(x) && matchesChoice(x)).indexOf(e);
+      candidateOffset = Math.floor(i / 20) * 20;
+    }
+    view ??= "regions";
+  }
+  if (["physical","runtime","execution"].includes(e.phase)) {
+    run = e.run_id;
+    // A logical retry is recorded between runs. Follow the next execution
+    // when available, or the failed run if the recording ends here.
+    if (!run && e.phase === "execution") {
+      const next = events.find(x => x.run_id && x.event_id > e.event_id);
+      run = next?.run_id ?? events.findLast(x => x.run_id && x.event_id < e.event_id)?.run_id;
+    }
+    const i = events.filter(x => operatorRow(x) && x.run_id === run).findIndex(x => opKey(x) === opKey(e));
+    runOffset = Math.floor(Math.max(i,0) / 50) * 50;
+    view ??= "runs";
+  }
+  render(view || "plans");
+  const active = $("content").querySelector("tr.active");
+  if (active) {
+    const top = active.getBoundingClientRect().top - $("content").getBoundingClientRect().top;
+    if (top + active.offsetHeight > $("content").clientHeight) $("content").scrollTop = top - 80;
+  }
+}
+function render(view) {
+  for (const b of $("tabs").children) {
+    b.classList.toggle("on", b.value === view);
+    b.setAttribute("aria-pressed", b.value === view);
+  }
+  const main = $("content");
+  main.replaceChildren();
+  main.scrollTop = 0;
+  if (view === "regions") searchView(main);
+  else if (view === "runs") executionView(main);
+  else plans(main);
+  inspector();
+}
+function jump(parent, event, caption) {
+  if (event) button(parent, caption || "#" + event.event_id + " " + event.rule, () => selectEvent(event));
+}
+function fact(parent, key, value) {
+  const row = add(parent, "div", "fact");
+  add(row, "span", "", key);
+  add(row, "code", "", value);
+}
+function inspector() {
+  const panel = $("right"), e = selected, f = e.evidence;
+  panel.replaceChildren();
+  panel.scrollTop = 0;
+  function section(title) {
+    const x = add(panel, "section");
+    label(x, title);
+    return x;
+  }
+  const top = section("Event " + e.event_id + " · " + e.phase);
+  add(top, "h2", "", e.rule);
+  const reason = add(top, "div", "flex");
+  badge(reason, e);
+  add(reason, "code", "", e.reason);
+  const ids = [["Attempt",e.attempt_id],["Block",e.block_id],["Trial",e.trial_id],
+               ["Step",e.step],["Region",e.region_id],["Run",e.run_id]];
+  add(top, "p", "muted", ids.filter(([,v]) => v).map(([k,v]) => k + " " + v).join(" · "));
+  const links = add(top, "div", "flex");
+  jump(links, byId.get(e.parent_id), "Parent #" + e.parent_id);
+  for (const [kind,id] of [["a",e.attempt_id],["t",e.trial_id],["r",e.run_id]]) {
+    const event = scopes.get(kind + id);
+    if (event && event !== e) jump(links, event, event.rule + " · " + readable(event.reason));
+  }
+  if (focused) {
+    const box = section("Logical node #" + focused), n = nodes.get(focused)?.node;
+    if (n) {
+      add(box,"strong","", [n.join,n.kind].filter(Boolean).join(" "));
+      if (n.build) fact(box,"Build side", n.build);
+      if (n.estimate != null) fact(box,"Estimated rows", number(n.estimate));
+      fact(box,"Columns",n.columns.join(", ") || "none");
+      const inputs = add(box,"div","flex");
+      for (const id of n.inputs.slice(0,40)) if (id) button(inputs,"Input #" + id, () => focusNode(id));
+      if (n.detail) add(box,"pre","",n.detail);
+    } else add(box,"small","","No snapshot for this node.");
+    const related = byNode.get(focused) || [];
+    for (const op of related.filter(isOp).slice(0,20)) {
+      const actual = ops.get(opKey(op))?.find(x => x.rule === "cardinality");
+      jump(box, actual || op, "Run " + op.run_id + " · " + op.reason + " · " +
+           number(actual?.evidence.actual_rows) + " rows");
+    }
+    const refs = add(box, "div", "flex");
+    for (const x of related.filter(x => x !== e && !isOp(x)).slice(0,10)) jump(refs,x);
+  }
+  const evidence = section("Evidence");
+  if (e.duration_ns != null) fact(evidence,"duration_ns", e.duration_ns);
+  if (e.before) fact(evidence,"before", "#" + e.before);
+  if (e.after) fact(evidence,"after", "#" + e.after);
+  for (const [k,v] of Object.entries(f)) fact(evidence,k,number(v));
+  if (evidence.children.length === 1) add(evidence,"small","","No additional measurements.");
+  if (e.region_id && regions.has(graphKey(e))) {
+    const block = regions.get(graphKey(e)), refs = add(evidence, "div", "flex");
+    for (const key of ["left_candidate","right_candidate","dominated_by","candidate"]) {
+      if (f[key]) jump(refs,block.find(x => x.rule === "memo" && x.evidence.candidate === f[key] && x !== e),
+                       readable(key) + " " + f[key]);
+    }
+    jump(refs,block.find(x => x.rule === "region" && x !== e),"Region decision");
+  }
+  if (f.operator_id) {
+    const block = section("Operator " + f.operator_id + " · run " + e.run_id);
+    for (const x of (ops.get(opKey(e)) || []).slice(0,100)) {
+      if (x !== e) jump(block,x,x.rule + " · " + x.reason);
+    }
+    for (const key of ["parent_operator_id","producer_id","replacement_id"]) {
+      if (f[key]) jump(block,ops.get(e.run_id + "/" + f[key])?.find(isOp),readable(key) + " " + f[key]);
+    }
+  }
+}
+
+function focusNode(id) {
+  focused = id;
+  for (const row of $("content").querySelectorAll("[data-node]")) {
+    row.classList.toggle("picked", Number(row.dataset.node) === id);
+  }
+  inspector();
+}
+// Flatten iteratively. Repeated DAG nodes link to their first definition.
+function walk(root) {
+  const stack = [[root,0]], seen = new Set(), rows = [];
+  while (stack.length && rows.length < 500) {
+    const [id,depth] = stack.pop();
+    const node = nodes.get(id)?.node;
+    rows.push({id,depth,node,again:seen.has(id)});
+    if (!node || seen.has(id)) continue;
+    seen.add(id);
+    for (let i = node.inputs.length - 1; i >= 0; --i) {
+      if (node.inputs[i]) stack.push([node.inputs[i],depth+1]);
+    }
+  }
+  return {root, rows, seen, more:stack.length > 0};
+}
+function plans(main) {
+  const e = selected;
+  // Search records one pass per trial. Placement and filter rewrites end
+  // their pass outside the trial. Only link that result to the kept trial.
+  const retained = scopes.get("t" + e.trial_id)?.reason === "retained";
+  const context = isPass(e) ? e : e.step ? events.find(x => isPass(x) && x.event_id >= e.event_id &&
+    x.attempt_id === e.attempt_id && x.step === e.step &&
+    (x.trial_id === e.trial_id || (retained && !x.trial_id))) : null;
+  const pass = context || e;
+  const before = pass.before, after = pass.after || (nodes.has(pass.node_id) ? pass.node_id : 0);
+  const heading = add(main, "div", "title");
+  const text = add(heading,"div","grow");
+  add(text,"h2","", (pass.step ? pass.step + " · " : "") + readable(pass.rule));
+  add(text,"p","muted", "Attempt " + pass.attempt_id + " · " + readable(pass.reason));
+  if (pass !== e) jump(heading,pass,"Pass #" + pass.event_id);
+  if (pass.duration_ns != null) add(heading, "code", "", duration(pass.duration_ns));
+  if (!before && !after) {
+    note(add(main,"div","box"),"No tree recorded for this event. Select a logical pass or capture snapshots with --trace-plans changed.");
+    return;
+  }
+  const left = walk(before), right = walk(after);
+  if (before && after && before !== after) {
+    const legend = add(main,"div","legend");
+    add(legend,"span","minus","Before only");
+    add(legend,"span","plus","After only");
+    add(legend,"span","","Same node ID");
+  }
+  const trees = add(main,"div","trees");
+  function tree(name, current, other, color) {
+    const box = add(trees,"div","box");
+    const bar = add(box,"div","bar");
+    label(bar,name);
+    add(bar,"code","","Root #" + current.root);
+    const body = add(box,"div","tree");
+    for (const {id,depth,node:n,again} of current.rows) {
+      const diff = other.root && !other.seen.has(id) && !other.more ? color : "";
+      const b = button(body,"",() => focusNode(id),"node " + diff);
+      b.classList.toggle("picked", id === focused);
+      b.style.marginLeft = Math.min(20,depth) * 14 + "px";
+      b.dataset.node = id;
+      add(b,"small","", (depth ? "└ " : "") + "#" + id);
+      add(b,"strong","", n ? [n.join,n.kind].filter(Boolean).join(" ") : "Missing node");
+      if (again) add(b,"small","","↗ shared");
+      if (n?.build) add(b,"small","","build " + n.build);
+      if (n?.estimate != null) add(b,"small","","~" + n.estimate);
+    }
+    if (current.more) note(box,"First 500 nodes shown. Some differences may be hidden.");
+  }
+  if (before && before !== after) tree("Before",left,right,"removed");
+  if (after) tree(before === after ? "Unchanged" : before ? "After" : "Recorded tree",right,left,"added");
+  note(main,"Choose a node for columns, related decisions and observed operator rows. Colors compare node IDs, including rebuilt ancestors.");
+}
+const letters = "ABCDEFGHIJKL";
+const joinKinds = ["INNER","LEFT","SEMI","ANTI","NULL ANTI","SINGLE","ONE-ROW","FULL","NULL MARK","MARK"];
+const maskName = m => [...letters].filter((_,i) => m & (1 << i)).join("") || "—";
+function changeRegion(key) {
+  if (key === regionKey) return;
+  regionKey = key;
+  edgeOffset = candidateOffset = 0;
+  candidateMode = "";
+}
+function table(box, names) {
+  const x = add(box,"table");
+  const head = add(add(x,"thead"),"tr");
+  for (const name of names) add(head,"th","",name);
+  return add(x,"tbody");
+}
+function svg(parent, name, attrs = {}, text) {
+  const shape = document.createElementNS("http://www.w3.org/2000/svg",name);
+  for (const [k,v] of Object.entries(attrs)) shape.setAttribute(k,v);
+  if (text !== undefined) shape.textContent = text;
+  parent.append(shape);
+  return shape;
+}
+function graph(box, vertices, edges) {
+  // Left and right columns repeat the same occurrences. Each center chip
+  // represents a full hyperedge, including multi-vertex endpoints.
+  const page = edges.slice(edgeOffset,edgeOffset + 12);
+  const height = 50 + Math.max(vertices.length,page.length) * 40;
+  const root = svg(box,"svg",{id:"graph",viewBox:"0 0 510 " + height,role:"group","aria-label":"Join hypergraph"});
+  const y = (i,n) => 34 + (i + 0.5) * (height - 44) / n;
+  for (const [x,name] of [[74,"Left inputs"],[255,"Predicate"],[436,"Right inputs"]]) {
+    svg(root,"text",{x,y:22},name);
+  }
+  function chip(event,x,cy,text,width,id) {
+    const group = svg(root,"g",{tabindex:0,role:"button","aria-label":text,
+      class:"chip" + (event === selected || id && id === focused ? " picked" : "")});
+    svg(group,"rect",{x:x-width/2,y:cy-14,rx:5,width,height:28});
+    svg(group,"text",{x,y:cy+4},text);
+    group.onclick = () => selectEvent(event);
+    group.onkeydown = ev => {
+      if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); group.onclick(); }
+    };
+  }
+  page.forEach((e,i) => {
+    const mid = y(i,page.length);
+    vertices.forEach((v,j) => {
+      const cy = y(j,vertices.length);
+      for (const [mask,x,end] of [[e.evidence.left,132,190],[e.evidence.right,378,320]]) {
+        if (!(mask & v.evidence.mask)) continue;
+        const active = selected === e || selected === v || selected.evidence.operator === e.evidence.predicate;
+        const bend = (x + end) / 2;
+        svg(root,"path",{d:"M" + x + " " + cy + " C" + bend + " " + cy + " " + bend + " " + mid + " " + end + " " + mid,
+          class:(active ? "active " : "") + (e.reason === "inferred_key" ? "inferred" : "")});
+      }
+    });
+  });
+  page.forEach((e,i) => {
+    const directed = e.reason === "operator_bundle";
+    const name = directed ? (joinKinds[e.evidence.kind] || "Join") : readable(e.reason);
+    chip(e,255,y(i,page.length),name + " " + e.evidence.predicate + (directed ? " →" : ""),130);
+  });
+  vertices.forEach((v,i) => {
+    const text = maskName(v.evidence.mask) + " · #" + v.node_id;
+    for (const x of [74,436]) chip(v,x,y(i,vertices.length),text,116,v.node_id);
+  });
+  pager(box,edges.length,edgeOffset,12,pos => { edgeOffset = pos; render("regions"); });
+}
+const isChoice = e => ["memo","split","evict"].includes(e.rule);
+const matchesChoice = e => !candidateMode ||
+    candidateMode === "kept" && e.rule === "memo" && e.outcome === "applied" ||
+    candidateMode === "rejected" && e.outcome === "rejected" ||
+    candidateMode === "evict" && e.rule === "evict";
+function searchView(main) {
+  if (!regions.size) {
+    note(add(main,"div","box"),"No join regions recorded. Use --trace search with cost or dphyp ordering to inspect candidates.");
+    return;
+  }
+  if (!regions.has(regionKey)) changeRegion(regions.keys().next().value);
+  const title = add(main,"div","title");
+  const select = add(title,"select","grow");
+  select.setAttribute("aria-label","Join region");
+  options(select,[...regions].slice(0,10000).map(([key,items]) => {
+    const e = items[0];
+    return [key,"Region " + e.region_id + " · Attempt " + e.attempt_id + " · Trial " + e.trial_id];
+  }));
+  select.value = regionKey;
+  select.onchange = () => {
+    const items = regions.get(select.value);
+    selectEvent(items.find(e => e.rule === "region") || items[0]);
+  };
+  const block = regions.get(regionKey);
+  const decision = block.find(e => e.rule === "region");
+  const strategy = block.find(e => e.rule === "enumerator");
+  const winner = block.find(e => e.rule === "winner");
+  jump(title,decision,"Decision");
+  jump(title,winner,"Memo winner");
+  const overview = add(main,"div","box");
+  const line = add(overview,"div","bar flex");
+  if (decision) {
+    badge(line,decision);
+    add(line,"strong","",readable(decision.reason));
+    const f = decision.evidence;
+    add(line,"code","","Cost " + number(f.initial_cost) + " → " + number(f.best_cost));
+    add(line,"code","","Peak bytes " + number(f.initial_peak_bytes) + " → " + number(f.best_peak_bytes));
+  } else add(line,"small","","Region outcome unavailable.");
+  jump(line,strategy,strategy ? readable(strategy.reason) : "");
+  const vertices = block.filter(e => e.rule === "vertex").slice(0,12);
+  const edges = block.filter(e => e.rule === "hyperedge");
+  if (vertices.length && edges.length) {
+    graph(overview,vertices,edges);
+    note(overview,"Both sides show the same inputs. Select a predicate for its endpoints and evidence. Dashed lines mark inferred keys. Arrows mark operator bundles in their original direction.");
+  } else note(overview,"No hypergraph available. Only eligible regions at search detail record vertices and edges.");
+  const conflicts = block.filter(e => e.rule === "conflict");
+  if (conflicts.length) {
+    const bar = add(overview,"div","bar flex");
+    label(bar,"Conflicts");
+    for (const e of conflicts.slice(0,20)) jump(bar,e,"P" + e.evidence.predicate + " · " +
+      maskName(e.evidence.trigger) + " needs " + maskName(e.evidence.required));
+    if (conflicts.length > 20) jump(bar,conflicts[20],"More in timeline");
+  }
+  const choices = block.filter(isChoice);
+  if (!choices.length) return;
+  const box = add(main,"div","box");
+  const bar = add(box,"div","bar");
+  label(bar,"Alternatives");
+  const modes = add(bar,"select");
+  modes.setAttribute("aria-label","Candidate outcomes");
+  options(modes,[["","All candidates"],["kept","Memo inserts"],["rejected","Rejected"],["evict","Evicted"]]);
+  modes.value = candidateMode;
+  modes.onchange = () => { candidateMode = modes.value; candidateOffset = 0; render("regions"); };
+  const filtered = choices.filter(matchesChoice);
+  const body = table(box,["Event","Split","Decision","Cost","Peak bytes"]);
+  for (const e of filtered.slice(candidateOffset,candidateOffset + 20)) {
+    const f = e.evidence;
+    const row = add(body,"tr",e === selected ? "active" : "");
+    jump(add(row,"td"),e,"#" + e.event_id);
+    add(row,"td","number",f.left ? maskName(f.left) + " | " + maskName(f.right) : maskName(f.set));
+    add(row,"td","",e.rule === "evict" ? "evicted" : readable(e.reason));
+    add(row,"td","number",number(f.cost));
+    add(row,"td","number",number(f.peak_bytes));
+  }
+  if (!filtered.length) note(box,"No matching alternatives.");
+  pager(box,filtered.length,candidateOffset,20,pos => {
+    const y = main.scrollTop;
+    candidateOffset = pos;
+    render("regions");
+    main.scrollTop = y;
+  });
+  note(main,"An insert can be evicted later. A memo winner can lose to the incoming order, or its entire trial can be discarded.");
+}
+
+function executionView(main) {
+  // Only a physical EXPLAIN can have operators without an execution run.
+  const runs = [...new Set(events.filter(e => e.run_id || e.phase === "physical").map(e => e.run_id))];
+  if (!runs.length) {
+    note(add(main,"div","box"),"No runs recorded. Use explain --analyze with --trace decisions to see operator rows.");
+    return;
+  }
+  if (!runs.includes(run)) run = runs[0];
+  const title = add(main,"div","title");
+  for (const id of runs.slice(0,20)) {
+    const state = scopes.get("r" + id);
+    button(title,id ? "Run " + id + (state ? " · " + readable(state.reason) : "") : "Planned",
+      () => { run = id; runOffset = 0; render("runs"); },id === run ? "on" : "");
+  }
+  const retries = events.filter(retryEvent);
+  for (const e of retries.slice(0,20)) jump(title,e,"↻ " + readable(e.reason));
+  const box = add(main,"div","box");
+  const plans = events.filter(e => operatorRow(e) && e.run_id === run);
+  if (!plans.length) {
+    note(box,"No operator records for this run. Check the timeline for failures, filters or a summary-only trace.");
+    return;
+  }
+  const body = table(box,["Operator","Parent","Node","Estimated","Observed","Instances"]);
+  for (const e of plans.slice(runOffset,runOffset+50)) {
+    const actual = ops.get(opKey(e))?.find(x => x.rule === "cardinality");
+    const f = actual?.evidence || {};
+    const row = add(body,"tr",opKey(selected) === opKey(e) ? "active" : "");
+    jump(add(row,"td"),e,"#" + number(e.evidence.operator_id) + " " + (isOp(e) ? e.reason : "unknown"));
+    add(row,"td","number",e.evidence.parent_operator_id || "—");
+    add(row,"td","number",e.node_id || "—");
+    add(row,"td","number",number(f.estimated_rows));
+    const observed = add(row,"td","number");
+    if (actual) jump(observed,actual,number(f.actual_rows));
+    else observed.textContent = "—";
+    add(row,"td","number",number(f.instances));
+  }
+  pager(box,plans.length,runOffset,50,pos => { runOffset = pos; render("runs"); });
+  note(main,"Observed output can be partial under a limit or a failed run. Dashes mean unavailable. Only explicit operator links connect measurements to logical nodes.");
+}
+
+$("open").onclick = $("choose").onclick = () => $("file").click();
+$("file").onchange = e => { load(e.target.files[0]); e.target.value = ""; };
+$("query").onchange = selectQuery;
+$("attempt").onchange = selectTry;
+$("phase").onchange = $("outcome").onchange = filterTimeline;
+$("filter").oninput = filterTimeline;
+for (const b of $("tabs").children) b.onclick = () => render(b.value);
+document.ondragover = e => { e.preventDefault(); document.body.classList.add("drag"); };
+document.ondragleave = e => { if (!e.relatedTarget) document.body.classList.remove("drag"); };
+document.ondrop = e => {
+  e.preventDefault();
+  document.body.classList.remove("drag");
+  load(e.dataTransfer.files[0]);
+};
+</script>
+</body>
+</html>

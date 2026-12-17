@@ -4,6 +4,8 @@ The default planner binds nested queries recursively, unnests the resulting logi
 for a join order **after** predicate pushdown. This lets joins from different SQL blocks compete in the
 same search. Unnesting finishes before DPhyp starts.
 
+To follow these steps on one statement, see [Tracing planner decisions](planner-tracing.md).
+
 This diagram follows the default path through [`Session`](../src/engine/session.cc) and
 [`BindAndOptimize`](../src/plan/binder.cc). The numbers refer to the [logical pass order](#logical-pass-order).
 
