@@ -260,6 +260,23 @@ test("execution retries follow the next run and never merge reused operator IDs"
   assert.match($("right").textContent, /Operator 1 · run 1/);
 });
 
+test("the 2 MiB limit is exclusive for buffered and final records", async () => {
+  const {$, load} = viewer();
+  const limit = 2 * 1024 * 1024;
+  const [start, finish] = trace([]).split("\n");
+  // ASCII padding counts in bytes. The newline after the first valid record
+  // aligns the second record with the next 1 MiB read.
+  const first = start.padEnd(limit - 1) + "\n";
+  await load(first + finish.padEnd(limit - 1));
+  assert.equal($("message").textContent, "");
+  assert.equal($("workspace").hidden, false);
+  for (const data of [start.padEnd(limit) + "\n" + finish, first + finish.padEnd(limit)]) {
+    await load(data);
+    assert.equal($("workspace").hidden, true);
+    assert.match($("message").textContent, /^Cannot read/);
+  }
+});
+
 test("incomplete and malformed traces warn without echoing private input", async () => {
   const {$, load} = viewer();
   await load("private\n" + trace([], {dropped:17}));

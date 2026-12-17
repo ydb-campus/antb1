@@ -2,6 +2,7 @@
 # the production analysis script from this checkout.
 cmake_minimum_required(VERSION 3.28)
 set(WORK "${CMAKE_CURRENT_BINARY_DIR}/harness.planner_trace.${CASE}")
+set(ENV{TEST_TMPDIR} "${WORK}")
 file(MAKE_DIRECTORY "${WORK}")
 file(COPY_FILE "${ANALYSIS}" "${WORK}/analysis.sql")
 
