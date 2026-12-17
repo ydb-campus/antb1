@@ -22,6 +22,7 @@
 #include "../join_statistics.h"
 #include "../scope.h"
 #include "plan_test_util.h"
+#include "trace_test_util.h"
 
 namespace antb1::plan {
 namespace {
@@ -32,7 +33,10 @@ constexpr int64_t kLargest = std::numeric_limits<int64_t>::max();
 
 TEST(RowEstimatesTest, BoundsOverlapScansAcrossJoinBlocks) {
   using Scan = RowEstimates::OverlapScan;
-  RowEstimates estimates;
+  testing::TraceRecorder sink;
+  PlannerTrace trace(sink);
+  trace.Start();
+  RowEstimates estimates(&trace);
   EXPECT_EQ(estimates.ReserveOverlapScan(100'000, 4, true), Scan::kDeferred);
   EXPECT_EQ(estimates.ReserveOverlapScan(100'001, 4, true), Scan::kUnavailable);
   EXPECT_TRUE(estimates.overlap_deferred());
@@ -46,6 +50,18 @@ TEST(RowEstimatesTest, BoundsOverlapScansAcrossJoinBlocks) {
   EXPECT_EQ(estimates.ReserveOverlapScan(1, 3), Scan::kUnavailable);
   EXPECT_EQ(estimates.ReserveOverlapScan(10'000, 2), Scan::kReserved);
   EXPECT_EQ(estimates.ReserveOverlapScan(1, 1), Scan::kUnavailable);
+  trace.Finish(true);
+  const auto* deferred = sink.Find("overlap_scan", "provisional_order");
+  ASSERT_NE(deferred, nullptr);
+  EXPECT_EQ(testing::Fact(*deferred, "rows_left"), 100'000);
+  EXPECT_EQ(testing::Fact(*deferred, "parts_left"), 4);
+  const auto* reserved = sink.Find("overlap_scan", "reserved");
+  ASSERT_NE(reserved, nullptr);
+  EXPECT_EQ(testing::Fact(*reserved, "rows_left"), 10'000);
+  EXPECT_EQ(testing::Fact(*reserved, "parts_left"), 2);
+  EXPECT_NE(sink.Find("overlap_scan", "invalid_size"), nullptr);
+  EXPECT_NE(sink.Find("overlap_scan", "row_budget"), nullptr);
+  EXPECT_NE(sink.Find("overlap_scan", "part_budget"), nullptr);
 }
 
 std::vector<JoinRelation> Relations(const std::vector<std::optional<int64_t>>& rows) {
@@ -577,6 +593,70 @@ TEST(JoinOrderTest, KeyDomainsOfExtremeStatistics) {
   EXPECT_EQ(KeyDomain(negative, 0), std::optional<int64_t>(10));
 }
 
+TEST(RowEstimatesTest, TracesFooterFallbacksWithoutRepeatingReads) {
+  const auto table = std::make_shared<FakeTable>(testing::AllTypesSchema(), 100);
+  table->WithParts({60, 40})
+      .WithStats(0, 0, {.min = 70101, .max = 70199, .rows = 60})
+      .WithStats(1, 0, {.min = 70199, .max = 70101, .rows = 40})
+      .WithDistinctCount(0, 0, 41)
+      .WithDistinctCount(1, 0, 17)
+      .WithDistinctCount(0, 1, 15);
+  testing::TraceRecorder sink;
+  PlannerTrace trace(sink);
+  trace.Start();
+  RowEstimates estimates(&trace);
+  for (int i = 0; i < 2; ++i) {
+    EXPECT_FALSE(estimates.Range(table, 0).exact);
+    EXPECT_EQ(estimates.Column(table, 0).domain, 41);
+    EXPECT_EQ(estimates.Column(table, 1).domain, std::nullopt);
+  }
+  trace.Finish(true);
+  EXPECT_EQ(table->stats_reads(), 3);
+  EXPECT_EQ(table->distinct_reads(), 4);
+  const auto* invalid = sink.Find("column_range", "invalid_range");
+  ASSERT_NE(invalid, nullptr);
+  EXPECT_EQ(testing::Fact(*invalid, "part"), 1);
+  const auto* hint = sink.Find("column_domain", "largest_hint");
+  ASSERT_NE(hint, nullptr);
+  EXPECT_EQ(testing::Fact(*hint, "domain"), 41);
+  const auto* missing = sink.Find("column_domain", "missing_hint");
+  ASSERT_NE(missing, nullptr);
+  EXPECT_EQ(testing::Fact(*missing, "field"), 1);
+  EXPECT_EQ(testing::Fact(*missing, "part"), 1);
+  EXPECT_EQ(testing::Fact(*missing, "domain"), -1);
+}
+
+TEST(RowEstimatesTest, TracesSetBoundsAndPropagationOfUnknownJoinRows) {
+  const auto known = std::make_shared<const LogicalNode>(JoinNode{.estimate = 27});
+  const auto unknown = std::make_shared<const LogicalNode>(JoinNode{});
+  testing::TraceRecorder sink;
+  PlannerTrace trace(sink);
+  trace.Start();
+  const auto estimate = [&](SetTermKind kind) {
+    const LogicalNode set = SetOperationNode{
+        .inputs = {known, unknown}, .formula = {{.input = 0}, {.input = 1}, {.kind = kind}}};
+    const auto rows = EstimateRows(set, &trace);
+    EXPECT_EQ(rows, EstimateRows(set));
+    return rows;
+  };
+  EXPECT_EQ(estimate(SetTermKind::kUnion), std::nullopt);
+  EXPECT_EQ(estimate(SetTermKind::kIntersect), 27);
+  EXPECT_EQ(estimate(SetTermKind::kIntersectAll), 27);
+  EXPECT_EQ(estimate(SetTermKind::kExcept), 27);
+  EXPECT_EQ(EstimateRows(UnionAllNode{.inputs = {known, unknown}}, &trace), std::nullopt);
+  trace.Finish(true);
+  const auto* joined = sink.Find("operator_rows", "stored_join_estimate");
+  ASSERT_NE(joined, nullptr);
+  EXPECT_NE(joined->node_id, 0U);
+  EXPECT_EQ(testing::Fact(*joined, "rows"), 27);
+  const auto* sum = sink.Find("set_rows", "union_sum");
+  ASSERT_NE(sum, nullptr);
+  EXPECT_EQ(testing::Fact(*sum, "rows"), -1);
+  EXPECT_NE(sink.Find("operator_rows", "unknown_union_input"), nullptr);
+  EXPECT_NE(sink.Find("set_rows", "minimum_known"), nullptr);
+  EXPECT_NE(sink.Find("set_rows", "first_operand"), nullptr);
+}
+
 // RowEstimates and EstimateRows: a table's exact row count; for a sub-plan, a Scan's table's rows
 // through every single-input node, one row for an ungrouped aggregate and a RowCount, and unknown
 // for a join.
@@ -629,6 +709,36 @@ TEST(JoinOrderTest, RowsOfRelationsAndSubPlans) {
   EXPECT_EQ(RowEstimates{}.Rows(sub), std::optional<int64_t>(1));
 }
 
+TEST(RowEstimatesTest, TracesAllNullGroupKeyAsAFactorOfOne) {
+  const auto table = std::make_shared<FakeTable>(testing::AllTypesSchema(), 10);
+  table->WithParts({10})
+      .WithStats(0, 0, {.min = 1, .max = 3, .rows = 10})
+      .WithStats(0, 1, {.null_count = 10, .rows = 10});
+  const std::vector keys{ColumnId{1}, ColumnId{2}};
+  const LogicalNode scan = ScanNode{.table = table, .fields = {0, 1}, .ids = keys};
+  EXPECT_EQ(DistinctValues(scan, keys), 3);
+
+  testing::TraceRecorder sink;
+  PlannerTrace trace(sink);
+  trace.Start();
+  EXPECT_EQ(DistinctValues(scan, keys, &trace), 3);
+  trace.Finish(true);
+
+  std::vector<const TraceEvent*> factors;
+  for (const auto& event : sink.events) {
+    if (event.rule == "group_key" && event.reason == "estimated_domain") {
+      factors.push_back(&event);
+    }
+  }
+  ASSERT_EQ(factors.size(), 2U);
+  EXPECT_EQ(testing::Fact(*factors[0], "domain"), 3);
+  EXPECT_EQ(testing::Fact(*factors[0], "factor"), 3);
+  EXPECT_EQ(testing::Fact(*factors[0], "groups"), 3);
+  EXPECT_EQ(testing::Fact(*factors[1], "domain"), 0);
+  EXPECT_EQ(testing::Fact(*factors[1], "factor"), 1);
+  EXPECT_EQ(testing::Fact(*factors[1], "groups"), 3);
+}
+
 TEST(JoinOrderTest, GroupEstimatesDistinguishAliasesFromRepeatedScanOccurrences) {
   const auto table = std::make_shared<FakeTable>(testing::AllTypesSchema(), 100);
   table->WithParts({100}).WithStats(0, 0,
@@ -641,18 +751,34 @@ TEST(JoinOrderTest, GroupEstimatesDistinguishAliasesFromRepeatedScanOccurrences)
       ProjectNode{.input = scan, .columns = {key(1), key(1)}, .ids = {ColumnId{2}, ColumnId{3}}});
   // Two aliases of a source column have the same values. A reused scan under two inputs can
   // contribute independent values, even if both input plans refer to the same scan object.
-  EXPECT_EQ(EstimateRows(GroupAggregateNode{.input = twice, .keys = {key(2), key(3)}}), 3);
+  testing::TraceRecorder sink;
+  PlannerTrace trace(sink);
+  trace.Start();
+  EXPECT_EQ(EstimateRows(GroupAggregateNode{.input = twice, .keys = {key(2), key(3)}}, &trace), 3);
   const auto left = node(ProjectNode{.input = scan, .columns = {key(1)}, .ids = {ColumnId{2}}});
   const auto right = node(ProjectNode{.input = scan, .columns = {key(1)}, .ids = {ColumnId{3}}});
   const auto joined = node(JoinNode{.left = left, .right = right, .estimate = 100});
-  EXPECT_EQ(EstimateRows(GroupAggregateNode{.input = joined, .keys = {key(2), key(3)}}), 9);
+  EXPECT_EQ(EstimateRows(GroupAggregateNode{.input = joined, .keys = {key(2), key(3)}}, &trace), 9);
 
   const auto unnamed = node(ProjectNode{.input = scan, .columns = {key(1)}, .ids = {kNoColumnId}});
-  EXPECT_EQ(EstimateRows(GroupAggregateNode{.input = unnamed, .keys = {key(2)}}), 100);
+  EXPECT_EQ(EstimateRows(GroupAggregateNode{.input = unnamed, .keys = {key(2)}}, &trace), 100);
   EXPECT_EQ(DistinctValues(*scan, {}), std::nullopt);
 
   table->WithStats(0, 0, PartStats{.min = 1, .max = std::nullopt, .null_count = 0, .rows = 100});
   EXPECT_EQ(KeyDomain(*table, 0), std::nullopt);
+  EXPECT_EQ(EstimateRows(GroupAggregateNode{.input = twice, .keys = {key(2)}}, &trace), 100);
+  trace.Finish(true);
+  const auto* source = sink.Find("group_key", "source_field");
+  ASSERT_NE(source, nullptr);
+  EXPECT_EQ(testing::Fact(*source, "domain"), 2);
+  EXPECT_EQ(testing::Fact(*source, "null_groups"), 1);
+  const auto* alias = sink.Find("group_key", "same_field");
+  ASSERT_NE(alias, nullptr);
+  EXPECT_EQ(testing::Fact(*alias, "column"), 3);
+  EXPECT_EQ(testing::Fact(*alias, "groups"), 3);
+  EXPECT_NE(sink.Find("group_key", "reused_scan"), nullptr);
+  EXPECT_NE(sink.Find("group_rows", "missing_source"), nullptr);
+  EXPECT_NE(sink.Find("group_rows", "inexact_range"), nullptr);
 }
 
 // The relation limit's worst cases stay cheap: a chain of 256 relations joins from its largest end,
@@ -889,6 +1015,44 @@ Predicate Compare(CompareOp op, Int128 value) {
 
 // A column of 100 rows whose values run 1 to 100, one row each.
 ColumnRange Hundred() { return ColumnRange{.min = 1, .max = 100, .non_null = 100, .exact = true}; }
+
+TEST(RowEstimatesTest, ExplainsSelectivityWithoutRecordingLiteralsOrBounds) {
+  const ColumnRange range{.min = 70101, .max = 70199, .non_null = 98, .exact = true};
+  const auto value = [](Int128 v) { return Constant{.type = LogicalType::kBigInt, .value = v}; };
+  Predicate list{.kind = Predicate::Kind::kIn,
+                 .column = BoundColumn{.id = ColumnId{7}},
+                 .values = {value(70107), value(70113), value(79101)}};
+  testing::TraceRecorder sink;
+  PlannerTrace trace(sink, {.rule = "selectivity"});
+  trace.Start();
+  EXPECT_EQ(PredicateRows(100, list, range, 50, &trace), 4);
+  list.kind = Predicate::Kind::kNotIn;
+  EXPECT_EQ(PredicateRows(100, list, range, 50, &trace), 96);
+  EXPECT_EQ(PredicateRows(100, list, {}, std::nullopt, &trace), 90);
+  EXPECT_EQ(PredicateRows(100, Compare(CompareOp::kLt, 70150), range, 50, &trace), 49);
+  EXPECT_EQ(PredicateRows(100, Compare(CompareOp::kEq, 79101), range, 50, &trace), 0);
+  EXPECT_EQ(PredicateRows(100, Compare(CompareOp::kGe, kInt128Min), range, 50, &trace), 33);
+  trace.Finish(true);
+  const auto* in = sink.Find("selectivity", "list_domain");
+  ASSERT_NE(in, nullptr);
+  EXPECT_EQ(testing::Fact(*in, "column"), 7);
+  EXPECT_EQ(testing::Fact(*in, "matching"), 2);
+  EXPECT_EQ(testing::Fact(*in, "excluded"), 1);
+  EXPECT_NE(sink.Find("selectivity", "list_complement"), nullptr);
+  const auto* fallback = sink.Find("selectivity", "list_default");
+  ASSERT_NE(fallback, nullptr);
+  EXPECT_EQ(testing::Fact(*fallback, "default_percent"), 90);
+  EXPECT_NE(sink.Find("selectivity", "range_fraction"), nullptr);
+  EXPECT_NE(sink.Find("selectivity", "outside_range"), nullptr);
+  EXPECT_NE(sink.Find("selectivity", "range_overflow"), nullptr);
+  for (const auto& event : sink.events) {
+    if (event.rule == "selectivity") {
+      for (const auto& fact : event.evidence) {
+        EXPECT_LT(fact.value, 70101) << fact.key;
+      }
+    }
+  }
+}
 
 // PredicateRows over a range the footers give exactly: the part of the range the comparison admits.
 TEST(JoinOrderTest, PredicateRowsFromAnExactRange) {
@@ -1240,6 +1404,24 @@ TEST(RowEstimatesTest, CombinesEqualityAndInOnlyAcrossDistinctKnownDomains) {
   // Domain order gives 50 * 33 / 100 = 16, then 16 * 25 / 100 = 4.
   // Predicate order could give 3. Count neither the alias nor the duplicate twice.
   EXPECT_EQ(estimates.FilteredScanRows(stacked, 100, kMode), 4);
+  testing::TraceRecorder sink;
+  PlannerTrace trace(sink);
+  trace.Start();
+  RowEstimates traced(&trace);
+  EXPECT_EQ(traced.FilteredScanRows(stacked, 100), 25);
+  EXPECT_EQ(traced.FilteredScanRows(stacked, 100, kMode), 4);
+  trace.Finish(true);
+  const auto* alias = sink.Find("filter_factor", "correlated_domain");
+  ASSERT_NE(alias, nullptr);
+  EXPECT_EQ(testing::Fact(*alias, "column"), std::to_underlying(kAlias));
+  EXPECT_EQ(testing::Fact(*alias, "first_column"), std::to_underlying(kA));
+  EXPECT_EQ(testing::Fact(*alias, "strongest"), 33);
+  EXPECT_NE(sink.Find("filter_factor", "cap_only"), nullptr);
+  EXPECT_NE(sink.Find("filter_rows", "strongest"), nullptr);
+  const auto* product = sink.Find("filter_rows", "combined_domains");
+  ASSERT_NE(product, nullptr);
+  EXPECT_EQ(testing::Fact(*product, "domains"), 3);
+  EXPECT_EQ(testing::Fact(*product, "kept"), 4);
   const auto rows = [&](std::vector<Predicate> predicates) {
     return estimates.FilteredScanRows(
         FilterNode{.input = scan, .predicates = std::move(predicates)}, 100, kMode);
@@ -1350,6 +1532,159 @@ TEST(JoinOrderTest, OrderCostSaturatesWhenAddingTheBuildToAnUnknownOutput) {
   EXPECT_EQ(Order(steps), (std::vector<std::size_t>{1, 0}));
   EXPECT_EQ(Estimates(steps), (std::vector<int64_t>{kLargest}));
   EXPECT_EQ(OrderCost(relations, edges, steps), kLargest);
+}
+
+TEST(JoinCostModelTest, TraceSeparatesIndependentDivisorsFromExecutableKeys) {
+  const auto inputs = Relations({10, 12, 8});
+  const std::vector<JoinEdge> edges = {
+      {.a = 0, .b = 1, .a_domain = 6, .a_key = ColumnId{1}, .b_key = ColumnId{2}},
+      Edge(0, 1, 3),  // A weaker column of the same composite key.
+      {.a = 1, .b = 2, .b_domain = 4, .a_key = ColumnId{2}, .b_key = ColumnId{3}},
+      {.a = 0, .b = 2, .b_domain = 100, .a_key = ColumnId{1}, .b_key = ColumnId{3}}};
+  const std::vector<std::size_t> crossing{2, 3};
+  testing::TraceRecorder sink;
+  PlannerTrace trace(sink);
+  trace.Start();
+  // The last edge closes a cycle in the subset. A binary executable join still uses the
+  // largest domain of any crossing key, here the very same edge.
+  EXPECT_EQ(SubsetRows(inputs, edges, RelationSet{7}, &trace), 40);
+  EXPECT_EQ(JoinRowsOf(edges, 20, 8, crossing, &trace), 1);
+  trace.Finish(true);
+  const auto* weaker = sink.Find("subset_key", "no_improvement");
+  ASSERT_NE(weaker, nullptr);
+  EXPECT_EQ(testing::Fact(*weaker, "divisor"), 6);
+  const auto* cycle = sink.Find("subset_key", "dependent_key");
+  ASSERT_NE(cycle, nullptr);
+  EXPECT_EQ(testing::Fact(*cycle, "set"), 7);
+  EXPECT_EQ(testing::Fact(*cycle, "edge"), 3);
+  EXPECT_EQ(testing::Fact(*cycle, "divisor"), 1);
+  const auto* step = sink.Find("join_rows", "strongest_key");
+  ASSERT_NE(step, nullptr);
+  EXPECT_EQ(testing::Fact(*step, "edge"), 3);
+  EXPECT_EQ(testing::Fact(*step, "a_column"), 1);
+  EXPECT_EQ(testing::Fact(*step, "b_column"), 3);
+  EXPECT_EQ(testing::Fact(*step, "b_domain"), 100);
+  EXPECT_EQ(testing::Fact(*cycle, "b_domain"), 100);
+  EXPECT_EQ(testing::Fact(*step, "divisor"), 100);
+  EXPECT_EQ(testing::Fact(*step, "lower_bound"), 0);
+}
+
+TEST(JoinCostModelTest, TraceSeparatesEmptyUnknownAndRoundedCounts) {
+  const auto inputs = Relations({1, 2});
+  const std::vector<std::size_t> crossing{0};
+  for (const int64_t domain : {0, 100}) {
+    const std::vector edges = {Edge(0, 1, domain)};
+    testing::TraceRecorder sink;
+    PlannerTrace trace(sink);
+    trace.Start();
+    const int64_t expected = domain == 0 ? 0 : 1;
+    EXPECT_EQ(SubsetRows(inputs, edges, RelationSet{3}, &trace), expected);
+    EXPECT_EQ(JoinRowsOf(edges, 1, 2, crossing, &trace, true), expected);
+    trace.Finish(true);
+    for (const auto* rule : {"subset_rows", "join_rows"}) {
+      const auto* event = sink.Find(rule);
+      ASSERT_NE(event, nullptr);
+      EXPECT_EQ(testing::Fact(*event, "lower_bound"), expected);
+      EXPECT_EQ(testing::Fact(*event, "rows"), expected);
+    }
+    EXPECT_EQ(sink.Find("join_rows", "empty_domain") != nullptr, domain == 0);
+    EXPECT_EQ(sink.Find("subset_key", "empty_domain") != nullptr, domain == 0);
+  }
+  testing::TraceRecorder sink;
+  PlannerTrace trace(sink);
+  trace.Start();
+  const auto unknown = Relations({std::nullopt, 2});
+  const std::vector edges = {Edge(0, 1)};
+  EXPECT_EQ(SubsetRows(unknown, edges, RelationSet{3}, &trace), kLargest);
+  EXPECT_EQ(JoinRowsOf(edges, kLargest, 2, crossing, &trace), kLargest);
+  EXPECT_EQ(JoinRowsOf(edges, 0, 2, crossing, &trace), 0);
+  // A direct estimate can involve inputs whose indexes exceed the search mask.
+  const std::vector<JoinRelation> wide(101, {.rows = 2});
+  RelationSet set;
+  set.set(100);
+  EXPECT_EQ(SubsetRows(wide, {}, set, &trace), 2);
+  trace.Finish(true);
+  EXPECT_NE(sink.Find("subset_input", "unknown_as_largest"), nullptr);
+  EXPECT_NE(sink.Find("join_rows", "empty_input"), nullptr);
+  const auto* product = sink.Find("join_rows", "product");
+  ASSERT_NE(product, nullptr);
+  EXPECT_EQ(testing::Fact(*product, "saturated"), 1);
+  EXPECT_EQ(testing::Fact(*product, "edge"), -1);
+  EXPECT_TRUE(std::ranges::any_of(sink.events, [](const TraceEvent& event) {
+    return event.rule == "subset_input" && testing::Fact(event, "set") == -1 &&
+           testing::Fact(event, "input") == 100 && testing::Fact(event, "running") == 2;
+  }));
+}
+
+TEST(JoinCostModelTest, TraceExplainsBuildThresholdAndChargesEachComparisonOnce) {
+  const auto inputs = Relations({5, 5, 2});
+  const std::vector edges = {Edge(0, 1, 5), Edge(1, 2, 2)};
+  const std::vector comparisons = {RelationSet{3}, RelationSet{6}};
+  const std::vector<JoinCostColumn> columns = {
+      {.relation = 0, .bytes = 4, .uses = {RelationSet{3}}},
+      {.relation = 1, .bytes = 8, .needed_above = true},
+      {.relation = 2, .bytes = 4, .uses = {RelationSet{6}}}};
+  testing::TraceRecorder sink;
+  PlannerTrace trace(sink);
+  trace.Start();
+  EXPECT_EQ(ChooseBuildSide(5, 10, 200, &trace), BuildSide::kRight);
+  EXPECT_EQ(ChooseBuildSide(5, 11, 200, &trace), BuildSide::kLeft);
+  EXPECT_EQ(ChooseBuildSide(0, 5, 200, &trace), BuildSide::kRight);
+  JoinCostModel model(inputs, edges,
+                      {.comparisons = comparisons, .columns = columns, .build_side_ratio = 100});
+  const auto cost = model.StepCost(3, 4, std::nullopt, &trace);
+  EXPECT_EQ(cost, model.StepCost(3, 4));
+  trace.Finish(true);
+  EXPECT_NE(sink.Find("build_side", "ratio_tie"), nullptr);
+  EXPECT_NE(sink.Find("build_side", "nonpositive_rows"), nullptr);
+  EXPECT_NE(sink.Find("build_side", "below_ratio"), nullptr);
+  const auto* flipped = sink.Find("build_side", "above_ratio");
+  ASSERT_NE(flipped, nullptr);
+  EXPECT_EQ(testing::Fact(*flipped, "build_left"), 1);
+  EXPECT_EQ(testing::Fact(*flipped, "ratio"), 200);
+  const auto* step = sink.Find("work", "bytes");
+  ASSERT_NE(step, nullptr);
+  EXPECT_EQ(testing::Fact(*step, "left_comparisons"), 1);
+  EXPECT_EQ(testing::Fact(*step, "new_comparisons"), 1);
+  EXPECT_EQ(testing::Fact(*step, "rows"), 5);
+  EXPECT_EQ(testing::Fact(*step, "candidates"), 3);
+  EXPECT_EQ(testing::Fact(*step, "survivors"), 3);
+  EXPECT_EQ(testing::Fact(*step, "build"), 2 * 12);
+  EXPECT_EQ(testing::Fact(*step, "gather"), 3 * (16 + 12));
+  EXPECT_EQ(testing::Fact(*step, "output"), 3 * 16);
+  EXPECT_EQ(testing::Fact(*step, "work"), cost);
+}
+
+TEST(JoinOrderTest, TraceRestoresComponentNumbersAndProbesAnUnknownInput) {
+  const auto inputs = Relations({4, 100, std::nullopt, std::nullopt});
+  const std::vector edges = {Edge(0, 2, 4)};
+  const auto plain = DPccpOrder(inputs, edges);
+  for (const auto level : {TraceLevel::kDecisions, TraceLevel::kSearch}) {
+    testing::TraceRecorder sink;
+    PlannerTrace trace(sink, {.level = level});
+    trace.Start();
+    const auto traced =
+        OrderJoins(inputs, edges, kBuildSideRatio, JoinOrderSearch::kDPccp, {}, &trace);
+    trace.Finish(true);
+    EXPECT_EQ(Order(traced), Order(plain));
+    EXPECT_EQ(Estimates(traced), Estimates(plain));
+    EXPECT_EQ(Keys(traced), Keys(plain));
+    EXPECT_NE(sink.Find("build_side", "unknown_rows"), nullptr);
+    EXPECT_EQ(sink.Find("work", "rows") != nullptr, level == TraceLevel::kSearch);
+    EXPECT_TRUE(std::ranges::any_of(sink.events, [](const TraceEvent& event) {
+      return event.rule == "component_input" && testing::Fact(event, "input") == 2 &&
+             testing::Fact(event, "component") == 0 && testing::Fact(event, "local") == 1;
+    }));
+    const auto* orientation = sink.Find("dpccp_orientation", "probe_unknown");
+    ASSERT_NE(orientation, nullptr);
+    EXPECT_EQ(testing::Fact(*orientation, "normalized_left"), 1);
+    EXPECT_EQ(testing::Fact(*orientation, "left"), 2);
+    EXPECT_EQ(testing::Fact(*orientation, "build_left"), 0);
+    const auto* probe = sink.Find("component_order", "largest_probe");
+    ASSERT_NE(probe, nullptr);
+    EXPECT_EQ(testing::Fact(*probe, "first_input"), 0);
+    EXPECT_EQ(testing::Fact(*probe, "tie"), 1);
+  }
 }
 
 }  // namespace

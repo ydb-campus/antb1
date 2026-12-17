@@ -55,7 +55,8 @@ class Searcher {
            JoinCostInputs cost_inputs, PlannerTrace* trace)
       : relations_(relations),
         edges_(edges),
-        model_(relations, edges, cost_inputs),
+        model_(relations, edges, cost_inputs,
+               trace != nullptr && trace->WantsSearch() ? trace : nullptr),
         n_(relations.size()),
         trace_(trace) {
     ANTB1_CHECK(n_ >= 2);
@@ -144,12 +145,30 @@ class Searcher {
         crossing.push_back(edge.predicate().index);
       }
     }
-    const int64_t rows = JoinRowsOf(edges_, std::max<int64_t>(left.rows.value_or(kLargest), 0),
-                                    std::max<int64_t>(right.rows.value_or(kLargest), 0), crossing);
+    const int64_t rows =
+        JoinRowsOf(edges_, std::max<int64_t>(left.rows.value_or(kLargest), 0),
+                   std::max<int64_t>(right.rows.value_or(kLargest), 0), crossing, trace_);
+    const auto build = ChooseBuildSide(left.rows, right.rows, ratio, trace_);
+    if (trace_ != nullptr) {
+      trace_->Decision("binding", "dpccp_orientation", TraceOutcome::kApplied,
+                       unknown_right ? "probe_unknown" : "lowest_input_first",
+                       {{"set", s},
+                        {"normalized_left", entry.left},
+                        {"normalized_right", entry.right},
+                        {"left", left_mask},
+                        {"right", right_mask},
+                        {"left_rows", left.rows.value_or(-1)},
+                        {"right_rows", right.rows.value_or(-1)},
+                        {"step", steps.size()},
+                        {"ratio", ratio},
+                        {"build_left", build == BuildSide::kLeft},
+                        {"rows", rows},
+                        {"cost", entry.cost}});
+    }
     steps.push_back(JoinStep{.left = left.operand,
                              .right = right.operand,
                              .edges = std::move(crossing),
-                             .build = ChooseBuildSide(left.rows, right.rows, ratio),
+                             .build = build,
                              .estimate = rows});
     return Emitted{.operand = JoinOperand{.step = true, .index = steps.size() - 1}, .rows = rows};
   }
@@ -233,23 +252,29 @@ class Searcher {
     ANTB1_CHECK(left.cost >= 0);  // applied in order of size: a sub-plan is always solved
     ANTB1_CHECK(right.cost >= 0);
     const Mask s = s1 | s2;
-    const int64_t total =
-        SaturatedEstimate(Int128{left.cost} + right.cost + model_.StepCost(s1, s2));
+    const auto work = model_.StepCost(s1, s2);
+    const int64_t total = SaturatedEstimate(Int128{left.cost} + right.cost + work);
     Entry& out = memo_[s];
     const bool retain = out.cost < 0 || total < out.cost;
+    // The lower minimum relation is the left input, so that a tree reads from where it begins.
+    const bool flip = retain && Lowest(s2) < Lowest(s1);
     if (trace_ != nullptr && trace_->WantsSearch()) {
       const std::string_view win = out.cost < 0 ? "first_plan" : "cheaper_plan_found";
       const std::string_view lose = total == out.cost ? "equal_cost" : "initial_plan_cheaper";
-      trace_->Search(
-          "binding", "dpccp_candidate", retain ? TraceOutcome::kApplied : TraceOutcome::kRejected,
-          retain ? win : lose,
-          {{"left_mask", s1}, {"right_mask", s2}, {"cost", total}, {"previous_cost", out.cost}});
+      trace_->Search("binding", "dpccp_candidate",
+                     retain ? TraceOutcome::kApplied : TraceOutcome::kRejected, retain ? win : lose,
+                     {{"left_mask", s1},
+                      {"right_mask", s2},
+                      {"left_cost", left.cost},
+                      {"right_cost", right.cost},
+                      {"work", work},
+                      {"cost", total},
+                      {"previous_cost", out.cost},
+                      {"flipped", flip}});
     }
     if (!retain) {
       return;
     }
-    // The lower minimum relation is the left input, so that a tree reads from where it begins.
-    const bool flip = Lowest(s2) < Lowest(s1);
     out = Entry{.cost = total, .left = flip ? s2 : s1, .right = flip ? s1 : s2};
   }
 
@@ -302,7 +327,7 @@ class Orderer {
         const std::size_t left = relations_[0].rows && !relations_[1].rows ? 1U : 0U;
         const std::size_t right = 1 - left;
         joined_[left] = true;
-        const auto rows = JoinRowsOf(edges_, Rows(left), Rows(right), Crossing(right));
+        const auto rows = JoinRowsOf(edges_, Rows(left), Rows(right), Crossing(right), trace_);
         return {Add({.index = left}, right, rows, relations_[left].rows)};
       }
       record(relations_.size() <= kSearchRelations ? "deferred" : "vertex_limit");
@@ -408,7 +433,8 @@ class Orderer {
     if (crossing.empty()) {
       return std::nullopt;  // no edge to the joined relations: it cannot join yet
     }
-    return JoinRowsOf(edges_, rows, Rows(candidate), crossing);
+    return JoinRowsOf(edges_, rows, Rows(candidate), crossing,
+                      trace_ != nullptr && trace_->WantsSearch() ? trace_ : nullptr);
   }
 
   // The side the step that adds `relation` builds on (rule 5): the relation it adds, unless its
@@ -419,7 +445,7 @@ class Orderer {
   [[nodiscard]] BuildSide Build(std::size_t relation,
                                 const std::optional<int64_t>& joined_rows) const {
     // The left input is the relations joined so far, the right the relation this step adds.
-    return ChooseBuildSide(joined_rows, relations_[relation].rows, ratio_);
+    return ChooseBuildSide(joined_rows, relations_[relation].rows, ratio_, trace_);
   }
 
   // The step that joins `relation` to `left`, with its edges to the joined relations as keys.
@@ -629,6 +655,15 @@ std::vector<JoinStep> OrderJoins(std::span<const JoinRelation> relations,
   std::vector<Part> ordered;
   ordered.reserve(parts.size());
   for (const std::vector<std::size_t>& members : parts) {
+    if (trace != nullptr && trace->WantsDecisions()) {
+      for (std::size_t i = 0; i < members.size(); ++i) {
+        trace->Decision("binding", "component_input", TraceOutcome::kApplied, "local_numbering",
+                        {{"component", part_of[members.front()]},
+                         {"input", members[i]},
+                         {"local", i},
+                         {"rows", relations[members[i]].rows.value_or(-1)}});
+      }
+    }
     if (members.size() == 1) {
       ordered.push_back(
           Part{.root = JoinOperand{.step = false, .index = members.front()},
@@ -684,15 +719,31 @@ std::vector<JoinStep> OrderJoins(std::span<const JoinRelation> relations,
   std::ranges::rotate(ordered.begin(), largest, largest + 1);
   std::ranges::stable_sort(ordered.begin() + 1, ordered.end(),
                            [](const Part& x, const Part& y) { return x.rows < y.rows; });
+  if (trace != nullptr && trace->WantsDecisions()) {
+    for (std::size_t p = 0; p < ordered.size(); ++p) {
+      const auto& part = ordered[p];
+      // The first FROM item wins a probe tie. The remaining equal builds keep their FROM order.
+      const bool tied =
+          p == 0 ? part.rows == ordered.back().rows : part.rows == ordered[p - 1].rows;
+      trace->Decision("binding", "component_order", TraceOutcome::kApplied,
+                      p == 0 ? "largest_probe" : "ascending_build",
+                      {{"component", part_of[part.first]},
+                       {"first_input", part.first},
+                       {"rows", part.rows},
+                       {"position", p},
+                       {"tie", tied}});
+    }
+  }
   JoinOperand left = ordered.front().root;
   int64_t left_rows = ordered.front().rows;
   for (std::size_t p = 1; p < ordered.size(); ++p) {
-    const int64_t rows = JoinRowsOf(edges, left_rows, ordered[p].rows, {});
-    steps.push_back(JoinStep{.left = left,
-                             .right = ordered[p].root,
-                             .edges = {},
-                             .build = ChooseBuildSide(left_rows, ordered[p].rows, build_side_ratio),
-                             .estimate = rows});
+    const int64_t rows = JoinRowsOf(edges, left_rows, ordered[p].rows, {}, trace);
+    steps.push_back(
+        JoinStep{.left = left,
+                 .right = ordered[p].root,
+                 .edges = {},
+                 .build = ChooseBuildSide(left_rows, ordered[p].rows, build_side_ratio, trace),
+                 .estimate = rows});
     left = JoinOperand{.step = true, .index = steps.size() - 1};
     left_rows = rows;
   }

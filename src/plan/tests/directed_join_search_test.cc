@@ -22,6 +22,7 @@
 #include "../join_statistics.h"
 #include "../unnesting.h"
 #include "plan_test_util.h"
+#include "trace_test_util.h"
 
 namespace antb1::plan {
 namespace {
@@ -94,6 +95,35 @@ void ExpectWinner(const LogicalNodePtr& original, const DirectedJoinResult& resu
   EXPECT_GE(result.best_cost, 0);
   EXPECT_LT(result.best_cost, result.input_cost);
   ASSERT_NO_FATAL_FAILURE(ExpectResolved(original, result.root));
+}
+
+testing::TraceRecorder TraceDirected(const LogicalNodePtr& input,
+                                     TraceLevel level = TraceLevel::kSearch,
+                                     DPhypLimits limits = {}) {
+  RowEstimates plain_estimates;
+  const auto plain = SearchDirectedJoins(input, plain_estimates, kBuildSideRatio, limits);
+  const auto region = ExtractJoinRegion(input, JoinRegionMode::kDirected);
+  if (!region) {
+    ADD_FAILURE() << "expected a directed region";
+    return {};
+  }
+  testing::TraceRecorder sink;
+  PlannerTrace trace(sink, {.level = level});
+  trace.Start();
+  RowEstimates estimates(&trace);
+  const auto result =
+      SearchDirectedRegion(input, *region, estimates, kBuildSideRatio, limits, &trace);
+  trace.Finish(result.search == DPhypStatus::kComplete);
+  EXPECT_EQ(result.search, DPhypStatus::kComplete);
+  EXPECT_EQ(result.work, plain.work);
+  EXPECT_EQ(result.entries, plain.entries);
+  EXPECT_EQ(result.complete_orders, plain.complete_orders);
+  EXPECT_EQ(result.input_cost, plain.input_cost);
+  EXPECT_EQ(result.best_cost, plain.best_cost);
+  EXPECT_EQ(result.input_peak_bytes, plain.input_peak_bytes);
+  EXPECT_EQ(result.best_peak_bytes, plain.best_peak_bytes);
+  EXPECT_EQ(Explain({.root = result.root}), Explain({.root = plain.root}));
+  return sink;
 }
 
 // ADR 0044's two-key example. A and B join on city. A second key on each
@@ -229,6 +259,42 @@ TEST(DirectedJoinSearchTest, AntiKeepsTheComplementOfEstimatedCoverage) {
   EXPECT_EQ(anti.estimate, 4);
 }
 
+TEST(DirectedJoinSearchTest, TraceIdentifiesTheControllingWitnessKeyAndItsComplement) {
+  auto table = std::make_shared<testing::FakeTable>(
+      arrow::schema({arrow::field("k", arrow::int64()), arrow::field("v", arrow::int64())}), 100);
+  table->WithStats(0, 0, {.min = 0, .max = 99, .rows = 100});
+  table->WithStats(0, 1, {.min = 0, .max = 19, .rows = 100});
+  const auto witness = std::make_shared<const LogicalNode>(
+      ScanNode{.table = table, .table_name = "t", .fields = {0, 1}, .ids = {kB, kZone}});
+  for (const auto kind : {JoinKind::kSemi, JoinKind::kAnti}) {
+    const auto input = ResolveSubtreePositions(Join({.kind = kind,
+                                                     .left = Scan(kA, 100, kRider),
+                                                     .right = witness,
+                                                     .keys = {Key(kA, kB), Key(kRider, kZone)}}));
+    const auto sink = TraceDirected(input);
+    const auto* coverage =
+        sink.Find("witness_rows", kind == JoinKind::kSemi ? "matches" : "complement");
+    ASSERT_NE(coverage, nullptr);
+    EXPECT_EQ(testing::Fact(*coverage, "key"), 1);
+    EXPECT_EQ(testing::Fact(*coverage, "probe_key"), std::to_underlying(kRider));
+    EXPECT_EQ(testing::Fact(*coverage, "witness_key"), std::to_underlying(kZone));
+    EXPECT_EQ(testing::Fact(*coverage, "probe_domain"), 100);
+    EXPECT_EQ(testing::Fact(*coverage, "witness_domain"), 20);
+    EXPECT_EQ(testing::Fact(*coverage, "matched"), 20);
+    EXPECT_EQ(testing::Fact(*coverage, "rows"), kind == JoinKind::kSemi ? 20 : 80);
+    const auto* winner = sink.Find("winner");
+    ASSERT_NE(winner, nullptr);
+    const auto id = testing::Fact(*winner, "candidate").value_or(0);
+    ASSERT_GT(id, 0);
+    for (const auto* rule :
+         {"witness_rows", "directed_work", "directed_rows", "peak_memory", "memo"}) {
+      EXPECT_TRUE(std::ranges::any_of(sink.events, [&](const TraceEvent& event) {
+        return event.rule == rule && testing::Fact(event, "candidate") == id;
+      })) << rule;
+    }
+  }
+}
+
 TEST(DirectedJoinSearchTest, RetainsACostlierSubsetWhenItsSmallerEstimateWinsAbove) {
   // AB then SEMI costs 306 and carries 32 rows. SEMI then AB additionally
   // holds and gathers the rider on the 53-row build and emits 31 rows
@@ -352,6 +418,12 @@ TEST(DirectedJoinSearchTest, AntiKeepsProbeOnlyOnWhenMovingAheadOfMultiplication
   ASSERT_EQ(anti.residual.size(), 1U);
   EXPECT_TRUE(SameExpr(*anti.residual.front(), *probe_only));
   EXPECT_EQ(anti.estimate, 100);
+  const auto trace = TraceDirected(input);
+  EXPECT_NE(trace.Find("witness_rows", "residual_unknown"), nullptr);
+  EXPECT_TRUE(std::ranges::any_of(trace.events, [](const TraceEvent& event) {
+    return event.rule == "directed_work" && testing::Fact(event, "lookup_work") == 100 &&
+           testing::Fact(event, "pair_work") == 20;
+  }));
 }
 
 TEST(DirectedJoinSearchTest, DoesNotPriceAPreservedBuildOverANonStreamingProbe) {
@@ -369,6 +441,12 @@ TEST(DirectedJoinSearchTest, DoesNotPriceAPreservedBuildOverANonStreamingProbe) 
   EXPECT_EQ(result.search, DPhypStatus::kComplete);
   EXPECT_EQ(result.best_cost, result.input_cost);
   EXPECT_EQ(result.root, input);
+  const auto trace = TraceDirected(input);
+  const auto* forced = trace.Find("directed_build", "non_streaming_probe");
+  ASSERT_NE(forced, nullptr);
+  EXPECT_EQ(testing::Fact(*forced, "proposed_left"), 1);
+  EXPECT_EQ(testing::Fact(*forced, "build_left"), 0);
+  EXPECT_EQ(testing::Fact(*forced, "threshold"), 200);
 }
 
 TEST(DirectedJoinSearchTest, KeylessLeftKeepsTheWholeOnAndBuildsRight) {
@@ -387,6 +465,15 @@ TEST(DirectedJoinSearchTest, KeylessLeftKeepsTheWholeOnAndBuildsRight) {
   EXPECT_TRUE(root.keys.empty());
   ASSERT_EQ(root.residual.size(), 1U);
   EXPECT_TRUE(SameExpr(*root.residual.front(), *Top(outer).residual.front()));
+  const auto trace = TraceDirected(input, TraceLevel::kDecisions);
+  const auto* forced = trace.Find("directed_build", "keyless_left");
+  ASSERT_NE(forced, nullptr);
+  EXPECT_EQ(testing::Fact(*forced, "reconstructed"), 1);
+  EXPECT_EQ(testing::Fact(*forced, "proposed_left"), 1);
+  EXPECT_EQ(testing::Fact(*forced, "build_left"), 0);
+  const auto* work = trace.Find("directed_work", "nested_loop");
+  ASSERT_NE(work, nullptr);
+  EXPECT_EQ(testing::Fact(*work, "pair_work"), 2000);
 }
 
 TEST(DirectedJoinSearchTest, KeepsCrossProductsAndGuardedOrInvalidInputsOutOfSearch) {
@@ -455,6 +542,21 @@ TEST(DirectedJoinSearchTest, DistinguishesUnknownCountsUnknownCoverageAndAllNull
   EXPECT_EQ(cost(null_a, b, JoinKind::kSemi), 105);
   EXPECT_EQ(cost(a, null_b, JoinKind::kSemi), 105);
   EXPECT_EQ(cost(a, null_b, JoinKind::kAnti), 205);
+  const auto observe = [&](std::optional<int64_t> rows) {
+    return TraceDirected(Join({.kind = JoinKind::kAnti,
+                               .left = a,
+                               .right = unmeasured(kB, rows, false),
+                               .keys = {Key(kA, kB)}}));
+  };
+  const auto missing_domain = observe(5);
+  const auto* coverage = missing_domain.Find("witness_rows", "unknown_domain");
+  ASSERT_NE(coverage, nullptr);
+  EXPECT_EQ(testing::Fact(*coverage, "witness_domain"), -1);
+  EXPECT_EQ(testing::Fact(*coverage, "matched"), -1);
+  EXPECT_EQ(testing::Fact(*coverage, "rows"), 100);
+  const auto missing_count = observe(std::nullopt);
+  EXPECT_EQ(missing_count.Find("witness_rows"), nullptr);
+  EXPECT_NE(missing_count.Find("directed_rows", "unknown_input"), nullptr);
 }
 
 TEST(DirectedJoinSearchTest, PaddedKeyCannotJoinCBeforeLeft) {
@@ -507,6 +609,11 @@ TEST(DirectedJoinSearchTest, OnlyStrictLeftCanRotateThroughEmptyMiddleInput) {
   EXPECT_EQ(OutputIds(*below.right), std::vector{kC});
   EXPECT_EQ(below.estimate, 0);
   EXPECT_EQ(root.estimate, 1000);
+  const auto trace = TraceDirected(strict, TraceLevel::kDecisions);
+  const auto* build = trace.Find("directed_build", "nonpositive_rows");
+  ASSERT_NE(build, nullptr);
+  EXPECT_EQ(testing::Fact(*build, "left_rows"), 0);
+  EXPECT_EQ(testing::Fact(*build, "build_left"), 0);
 
   const auto null_safe = plan(true);
   const auto blocked = SearchDirectedJoins(null_safe, estimates);
@@ -615,6 +722,12 @@ TEST(DirectedJoinSearchTest, FullPaddingInvalidatesBothNonNullProofsAboveTheJoin
     const auto& inner = Top(result.root);
     ASSERT_EQ(inner.kind, JoinKind::kInner);
     EXPECT_EQ(Top(Side(inner, key)).kind, JoinKind::kFull);
+    const auto trace = TraceDirected(input);
+    const auto* suppression = trace.Find("directed_proof", "padded_null_equal");
+    ASSERT_NE(suppression, nullptr);
+    EXPECT_EQ(suppression->outcome, TraceOutcome::kSkipped);
+    EXPECT_EQ(testing::Fact(*suppression, "left_key"), std::to_underlying(key));
+    EXPECT_GT(testing::Fact(*suppression, "padded").value_or(0), 0);
     EXPECT_EQ(inner.estimate, 14 * 2);
     EXPECT_EQ(result.best_cost, (14 + 2) + (28 + 2));
   }
@@ -800,6 +913,15 @@ TEST(DirectedJoinSearchTest, ChargesPreservedBuildFieldsAndSkipsNullPaddingReads
   RowEstimates estimates;
   // One build value is held and gathered once. The other 99 rows are padded.
   EXPECT_EQ(SearchDirectedJoins(sparse, estimates).input_cost, 101 + 99 + 1 + 1);
+  const auto trace = TraceDirected(sparse, TraceLevel::kDecisions);
+  const auto* work = trace.Find("directed_work", "keyed");
+  ASSERT_NE(work, nullptr);
+  EXPECT_EQ(testing::Fact(*work, "candidate"), 0);
+  EXPECT_EQ(testing::Fact(*work, "padding_work"), 99);
+  EXPECT_EQ(testing::Fact(*work, "payload_work"), 1);
+  EXPECT_EQ(testing::Fact(*work, "gather_work"), 1);
+  EXPECT_EQ(testing::Fact(*work, "step_cost"), 202);
+  EXPECT_EQ(trace.Find("memo"), nullptr);
 }
 
 TEST(DirectedJoinSearchTest, GathersTheEntireVarcharBuildKey) {
@@ -941,6 +1063,16 @@ TEST(DirectedJoinSearchTest, CostlierFullBuildFitsWhileItsParentsWitnessIsLive) 
   EXPECT_GT(fitting.best_cost, fitting.input_cost);
   EXPECT_GT(fitting.entries, unconstrained.entries);
   EXPECT_GT(fitting.work, unconstrained.work);
+  const auto trace = TraceDirected(input, TraceLevel::kSearch, limits);
+  EXPECT_NE(trace.Find("memory_dominance"), nullptr);
+  EXPECT_NE(trace.Find("directed_rows", "full_upper_bound"), nullptr);
+  const auto* preferred = trace.Find("preference", "only_candidate_fits");
+  ASSERT_NE(preferred, nullptr);
+  EXPECT_EQ(testing::Fact(*preferred, "limit"), limit);
+  EXPECT_EQ(testing::Fact(*preferred, "peak_bytes"), limit);
+  const auto* forced = trace.Find("directed_build", "right_only");
+  ASSERT_NE(forced, nullptr);
+  EXPECT_EQ(testing::Fact(*forced, "build_left"), 0);
   const auto& swapped = Top(Top(fitting.root).left);
   ASSERT_EQ(swapped.kind, JoinKind::kFull);
   EXPECT_EQ(OutputIds(*swapped.right), (std::vector{kA, kRider}));
@@ -1021,6 +1153,26 @@ TEST(DirectedJoinSearchTest, NullAwareAntiPricesEmptyAndNullSetsBeforeKeyCoverag
   // six NULL probes. With two non-NULL keys, two of four values survive.
   EXPECT_EQ(cost(a, Scan(kD, 0)), 10 + 10);
   EXPECT_EQ(cost(a, Scan(kD, 2)), 2 + 10 + 2);
+  const auto observe = [&](const LogicalNodePtr& witness) {
+    return TraceDirected(Join(
+        {.kind = JoinKind::kNullAwareAnti, .left = a, .right = witness, .keys = {Key(kA, kD)}}));
+  };
+  const auto coverage = observe(Scan(kD, 2));
+  const auto* anti = coverage.Find("witness_rows", "complement");
+  ASSERT_NE(anti, nullptr);
+  EXPECT_EQ(testing::Fact(*anti, "probe_non_null"), 4);
+  EXPECT_EQ(testing::Fact(*anti, "probe_total"), 10);
+  EXPECT_EQ(testing::Fact(*anti, "eligible"), 4);
+  EXPECT_EQ(testing::Fact(*anti, "rows"), 2);
+  const auto empty = observe(Scan(kD, 0));
+  const auto* kept = empty.Find("witness_rows", "empty_witness");
+  ASSERT_NE(kept, nullptr);
+  EXPECT_EQ(testing::Fact(*kept, "rows"), 10);
+  const auto with_null = observe(d);
+  const auto* none = with_null.Find("witness_rows", "null_witness");
+  ASSERT_NE(none, nullptr);
+  EXPECT_EQ(testing::Fact(*none, "witness_has_null"), 1);
+  EXPECT_EQ(testing::Fact(*none, "rows"), 0);
   EXPECT_EQ(cost(TwoNullKeys(kA), Scan(kD, 2)), 2 + 2);
   EXPECT_EQ(cost(a, TwoNullKeys(kD)), 2 + 10);
   EXPECT_EQ(cost(Scan(kA, 100), d), 10 + 100);
@@ -1030,6 +1182,12 @@ TEST(DirectedJoinSearchTest, NullAwareAntiPricesEmptyAndNullSetsBeforeKeyCoverag
   const auto filtered =
       std::make_shared<const LogicalNode>(FilterNode{.input = d, .predicates = {non_null}});
   EXPECT_EQ(cost(Scan(kA, 100), filtered), 4 + 100 + 96);
+  const auto filtered_trace = observe(filtered);
+  const auto* evidence = filtered_trace.Find("directed_proof", "null_evidence");
+  ASSERT_NE(evidence, nullptr);
+  EXPECT_EQ(testing::Fact(*evidence, "raw_witness"), 0);
+  EXPECT_EQ(testing::Fact(*evidence, "witness_has_null"), 0);
+  EXPECT_EQ(testing::Fact(*evidence, "probe_fraction_known"), 1);
   const auto joined = Join({.left = d, .right = Scan(kB, 4), .keys = {Key(kD, kB)}});
   EXPECT_EQ(cost(Scan(kA, 100), joined), (4 + 10) + (10 + 100 + 96));
 }
@@ -1171,6 +1329,14 @@ TEST(DirectedJoinSearchTest, OneRowUsesOneOfSeveralAnchorsExactlyOnce) {
   for (const bool early_build : {false, true}) {
     const auto tree = early_build ? inner(scalar(b)) : scalar(inner(b));
     const auto input = ResolveSubtreePositions(tree);
+    const auto trace = TraceDirected(input, TraceLevel::kSearch, {.batch_size = 3});
+    EXPECT_NE(trace.Find("directed_work", "broadcast"), nullptr);
+    const auto* memory = trace.Find("broadcast_memory", "repeated_values");
+    ASSERT_NE(memory, nullptr);
+    EXPECT_EQ(testing::Fact(*memory, "batch_size"), 3);
+    EXPECT_EQ(testing::Fact(*memory, "width"), 8);
+    EXPECT_EQ(testing::Fact(*memory, "repeated_bytes"), 24);
+    EXPECT_EQ(testing::Fact(*memory, "build_bytes"), 40);
     RowEstimates estimates;
     const auto result = SearchDirectedJoins(input, estimates);
     ASSERT_NO_FATAL_FAILURE(ExpectWinner(input, result));
@@ -1293,6 +1459,20 @@ TEST(DirectedJoinSearchTest, UnsafeOnCannotMoveAcrossAnEmptyBuild) {
   EXPECT_EQ(result.reason, JoinSearchReason::kUnsafeResidual);
   EXPECT_EQ(result.root, input);
   ExpectResolved(input, result.root);
+  const auto region = ExtractJoinRegion(input, JoinRegionMode::kDirected);
+  if (!region) {
+    FAIL() << "expected a directed region";
+  }
+  testing::TraceRecorder sink;
+  PlannerTrace trace(sink);
+  trace.Start();
+  const auto refused = SearchDirectedRegion(input, *region, estimates, kBuildSideRatio, {}, &trace);
+  trace.Finish(true);
+  EXPECT_EQ(refused.reason, result.reason);
+  const auto* rejection = sink.Find("directed_proof", "unsafe_residual");
+  ASSERT_NE(rejection, nullptr);
+  EXPECT_EQ(testing::Fact(*rejection, "residual"), 0);
+  EXPECT_EQ(sink.Find("directed_work"), nullptr);
 }
 
 TEST(DirectedJoinSearchTest, DecimalResidualCanUseBoundsOnAHiddenRightInput) {

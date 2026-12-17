@@ -178,7 +178,7 @@ bool RestrictionIsWorth(const std::optional<int64_t>& outer, const std::optional
 // At 3,000 rows with 101 groups it cost 20%; at 4,096 distinct rows it already saved 15%.
 constexpr int64_t kMinRestrictionRows = 4096;
 
-bool NeedsKeyRestriction(const LogicalNodePtr& node, ColumnId key) {
+bool NeedsKeyRestriction(const LogicalNodePtr& node, ColumnId key, PlannerTrace* trace) {
   if (node == nullptr) {
     return false;
   }
@@ -188,7 +188,7 @@ bool NeedsKeyRestriction(const LogicalNodePtr& node, ColumnId key) {
   }
   if (const auto* compute = std::get_if<ComputeNode>(node.get());
       compute != nullptr && std::ranges::contains(compute->ids, key) &&
-      EstimateRows(*compute->input).value_or(0) >= kMinRestrictionRows) {
+      EstimateRows(*compute->input, trace).value_or(0) >= kMinRestrictionRows) {
     return true;
   }
   if (const auto* project = std::get_if<ProjectNode>(node.get())) {
@@ -197,8 +197,8 @@ bool NeedsKeyRestriction(const LogicalNodePtr& node, ColumnId key) {
       key = project->columns.at(Narrow<std::size_t>(at - project->ids.begin())).id;
     }
   }
-  return std::ranges::any_of(InputsOf(*node), [key](const LogicalNodePtr& input) {
-    return NeedsKeyRestriction(input, key);
+  return std::ranges::any_of(InputsOf(*node), [key, trace](const LogicalNodePtr& input) {
+    return NeedsKeyRestriction(input, key, trace);
   });
 }
 
@@ -395,7 +395,7 @@ LogicalNodePtr RestrictToTheOuterKeys(LogicalNodePtr input, const DependentJoinN
   // keeps every outer row and builds the aggregation. Without the restriction it would group and
   // build every inner key.
   if (join_back == JoinBack::kInner && equivalent.size() == 1 &&
-      !NeedsKeyRestriction(input, equivalent.begin()->second)) {
+      !NeedsKeyRestriction(input, equivalent.begin()->second, trace)) {
     restriction(TraceOutcome::kSkipped, "single_scan_key");
     return input;
   }
@@ -424,8 +424,8 @@ LogicalNodePtr RestrictToTheOuterKeys(LogicalNodePtr input, const DependentJoinN
     restriction(TraceOutcome::kRejected, "no_cloneable_base");
     return input;
   }
-  const auto outer_rows = EstimateRows(*base);
-  const auto inner_rows = EstimateRows(*input);
+  const auto outer_rows = EstimateRows(*base, trace);
+  const auto inner_rows = EstimateRows(*input, trace);
   if (!RestrictionIsWorth(outer_rows, inner_rows)) {
     restriction(TraceOutcome::kRejected,
                 !outer_rows || !inner_rows ? "missing_estimate" : "insufficient_reduction",
@@ -463,8 +463,9 @@ LogicalNodePtr RestrictToTheOuterKeys(LogicalNodePtr input, const DependentJoinN
   }
   restriction(TraceOutcome::kApplied, base == join.left ? "clone_outer" : "clone_base",
               outer_rows.value_or(-1), inner_rows.value_or(-1));
-  const std::optional<int64_t> rows = EstimateRows(*input);
-  const BuildSide build = ChooseBuildSide(rows, EstimateRows(*domain), build_side_ratio);
+  const std::optional<int64_t> rows = EstimateRows(*input, trace);
+  const BuildSide build =
+      ChooseBuildSide(rows, EstimateRows(*domain, trace), build_side_ratio, trace);
   return Make(JoinNode{.kind = JoinKind::kSemi,
                        .left = std::move(input),
                        .right = domain,
@@ -1453,7 +1454,7 @@ LogicalNodePtr KeepNullMembershipItems(LogicalNodePtr input, const BoundColumn& 
 // For a non-NULL probe, a two-column COALESCE contributes UNKNOWN only when both
 // columns are NULL. Apply those restrictions before visiting candidate pairs.
 bool RestrictCoalesceNullPairs(JoinNode& join, const ExprPtr& item, const ClonedInput& build,
-                               ColumnId& last_id) {
+                               ColumnId& last_id, PlannerTrace* trace) {
   const auto* arms =
       item == nullptr ? nullptr : std::get_if<CaseExpr>(&BeforeExactWidening(item.get())->node);
   if (arms == nullptr || arms->whens.size() != 1 || arms->thens.size() != 1 ||
@@ -1475,8 +1476,8 @@ bool RestrictCoalesceNullPairs(JoinNode& join, const ExprPtr& item, const Cloned
   if (join.keys.empty()) {
     // A constant hash key adds build state. Keep the keyless lookup when the
     // build is larger than the probe or the planner cannot compare their sizes.
-    const auto probe_rows = EstimateRows(*join.left);
-    const auto build_rows = EstimateRows(*join.right);
+    const auto probe_rows = EstimateRows(*join.left, trace);
+    const auto build_rows = EstimateRows(*join.right, trace);
     if (!probe_rows.has_value() || !build_rows.has_value() || *build_rows > *probe_rows) {
       return false;
     }
@@ -1495,6 +1496,7 @@ bool RestrictCoalesceNullPairs(JoinNode& join, const ExprPtr& item, const Cloned
 // evaluating a deferred item, using the build's own column IDs.
 LogicalNodePtr CandidateMembershipMarks(JoinNode join, const JoinKey& membership,
                                         bool probe_non_null, bool item_non_null, ColumnId& last_id,
+                                        PlannerTrace* trace,
                                         const ExprPtr& deferred_item = nullptr) {
   const bool needs_null_mark = !probe_non_null || !item_non_null;
   join.kind = JoinKind::kMark;
@@ -1527,7 +1529,7 @@ LogicalNodePtr CandidateMembershipMarks(JoinNode join, const JoinKey& membership
   } else if (item_non_null) {
     MatchOnlyNullProbes(unknown, membership.left, last_id);
   } else if (!probe_non_null ||
-             !RestrictCoalesceNullPairs(unknown, deferred_item, input, last_id)) {
+             !RestrictCoalesceNullPairs(unknown, deferred_item, input, last_id, trace)) {
     const auto item = deferred_item == nullptr ? ColumnValue(input.Rename(membership.right))
                                                : MapColumns(deferred_item, rename);
     auto null_item = IsNullValue(item);
@@ -1659,8 +1661,8 @@ bool GroupedLookupReducesBuild(const JoinNode& join, const Correlation& correlat
       break;
     }
   }
-  const auto groups = DistinctValues(*source, keys);
-  const auto rows = EstimateRows(*join.right);
+  const auto groups = DistinctValues(*source, keys, correlation.trace);
+  const auto rows = EstimateRows(*join.right, correlation.trace);
   const bool reduces = !groups.has_value() || !rows.has_value() || Int128{*groups} * 2 < *rows;
   if (correlation.trace != nullptr) {
     const auto* reason = reduces ? "fewer_groups" : "broad_domain";
@@ -1763,15 +1765,17 @@ struct MembershipDomain {
 };
 
 MembershipDomain MembershipKeyDomain(const LogicalNodePtr& input, ColumnId id, int64_t rows,
-                                     bool count_shifted_remainders = false) {
+                                     PlannerTrace* trace, bool count_shifted_remainders = false) {
   if (const auto* scan = std::get_if<ScanNode>(input.get())) {
     const auto at = std::ranges::find(scan->ids, id);
     if (at == scan->ids.end()) {
       return {};
     }
     const int field = scan->fields.at(Narrow<std::size_t>(at - scan->ids.begin()));
-    const ColumnRange range = ColumnRangeOf(*scan->table, field);
-    return {.values = ColumnDomain(*scan->table, field, range), .min = range.min, .max = range.max};
+    const ColumnRange range = ColumnRangeOf(*scan->table, field, trace);
+    return {.values = ColumnDomain(*scan->table, field, range, trace),
+            .min = range.min,
+            .max = range.max};
   }
   if (const auto* project = std::get_if<ProjectNode>(input.get())) {
     const auto at = std::ranges::find(project->ids, id);
@@ -1780,12 +1784,12 @@ MembershipDomain MembershipKeyDomain(const LogicalNodePtr& input, ColumnId id, i
                : MembershipKeyDomain(
                      project->input,
                      project->columns.at(Narrow<std::size_t>(at - project->ids.begin())).id, rows,
-                     count_shifted_remainders);
+                     trace, count_shifted_remainders);
   }
   if (const auto* compute = std::get_if<ComputeNode>(input.get())) {
     if (const auto* definition = DefinedBy(*compute, id)) {
       if (const auto column = WidenedColumn(**definition)) {
-        return MembershipKeyDomain(compute->input, *column, rows, count_shifted_remainders);
+        return MembershipKeyDomain(compute->input, *column, rows, trace, count_shifted_remainders);
       }
       const Expr& expr =
           count_shifted_remainders ? *BeforeExactWidening(definition->get()) : **definition;
@@ -1812,11 +1816,11 @@ MembershipDomain MembershipKeyDomain(const LogicalNodePtr& input, ColumnId id, i
       }
       return {};
     }
-    return MembershipKeyDomain(compute->input, id, rows, count_shifted_remainders);
+    return MembershipKeyDomain(compute->input, id, rows, trace, count_shifted_remainders);
   }
   if (const auto* join = std::get_if<JoinNode>(input.get());
       join != nullptr && Traits(join->kind).filters_left) {
-    return MembershipKeyDomain(join->left, id, rows, count_shifted_remainders);
+    return MembershipKeyDomain(join->left, id, rows, trace, count_shifted_remainders);
   }
   return {};
 }
@@ -1856,16 +1860,16 @@ bool WorthNestedLookups(const JoinNode& join, std::span<const Ancestor> above, P
       })) {
     return reject("limiting_ancestor");
   }
-  const int64_t probes = EstimateRows(*probe).value_or(-1);
-  const int64_t rows = EstimateRows(*join.right).value_or(-1);
+  const int64_t probes = EstimateRows(*probe, trace).value_or(-1);
+  const int64_t rows = EstimateRows(*join.right, trace).value_or(-1);
   // Two hash builds and a grouped count cost more than a few candidate tests per row.
   if (std::min(rows, probes) <= kNestedLookupPairsPerRow) {
     return reject(probes < 0 || rows < 0 ? "missing_estimate" : "small_nested_input", probes, rows);
   }
   Int128 pairs = Int128{rows} * probes;
   for (const JoinKey& key : join.keys) {
-    const auto outer = MembershipKeyDomain(join.left, key.left.id, probes);
-    const auto inner = MembershipKeyDomain(join.right, key.right.id, rows);
+    const auto outer = MembershipKeyDomain(join.left, key.left.id, probes, trace);
+    const auto inner = MembershipKeyDomain(join.right, key.right.id, rows, trace);
     if (!outer.values || !inner.values || (outer.min && inner.max && *outer.min > *inner.max) ||
         (inner.min && outer.max && *inner.min > *outer.max)) {
       return reject(!outer.values || !inner.values ? "missing_domain" : "disjoint_domains", probes,
@@ -2464,7 +2468,7 @@ arrow::Result<Rewritten> LiftJoin(const Correlation& correlation, const Spine& s
   // preserves, when the subquery side is decisively larger -- the shape a correlated EXISTS or NOT
   // EXISTS over a large relation has, where ADR 0022's rule built the whole of that relation to
   // probe it with far fewer rows.
-  const std::optional<int64_t> left_rows = EstimateRows(*left);
+  const std::optional<int64_t> left_rows = EstimateRows(*left, correlation.trace);
   if (join.kind == JoinKind::kNullAwareMark && join.membership.has_value()) {
     if (guard_item) {
       // Restrict the build after computing both sides' keys. Evaluate every item in
@@ -2521,8 +2525,9 @@ arrow::Result<Rewritten> LiftJoin(const Correlation& correlation, const Spine& s
         // A large build can cost less memory as a candidate lookup when few rows probe it.
         if (spine.filter == nullptr &&
             (left_rows.value_or(kNestedLookupPairsPerRow + 1) > kNestedLookupPairsPerRow ||
-             ChooseBuildSide(left_rows, EstimateRows(*mark.right), correlation.build_side_ratio) ==
-                 BuildSide::kRight)) {
+             ChooseBuildSide(left_rows, EstimateRows(*mark.right, correlation.trace),
+                             correlation.build_side_ratio,
+                             correlation.trace) == BuildSide::kRight)) {
           if (auto split = ProjectionOnlyCoalesceMark(mark, *join.membership, *deferred_item,
                                                       correlation.outer, last_id)) {
             correlation.Record("mark", TraceOutcome::kApplied, "coalesce_lookups");
@@ -2534,8 +2539,9 @@ arrow::Result<Rewritten> LiftJoin(const Correlation& correlation, const Spine& s
         const bool item_non_null =
             DeferredMembershipItemIsNonNull(*deferred_item, mark.left, mark.right);
         record_candidates(probe_non_null, item_non_null);
-        rewritten.node = CandidateMembershipMarks(std::move(mark), *join.membership, probe_non_null,
-                                                  item_non_null, last_id, deferred_item);
+        rewritten.node =
+            CandidateMembershipMarks(std::move(mark), *join.membership, probe_non_null,
+                                     item_non_null, last_id, correlation.trace, deferred_item);
       } else {
         // Every qualifying row supplies the same item. Only presence needs a join.
         correlation.Record("mark", TraceOutcome::kApplied, "outer_item_presence");
@@ -2589,7 +2595,7 @@ arrow::Result<Rewritten> LiftJoin(const Correlation& correlation, const Spine& s
       } else {
         record_candidates(probe_non_null, item_non_null);
         rewritten.node = CandidateMembershipMarks(std::move(mark), *join.membership, probe_non_null,
-                                                  item_non_null, last_id);
+                                                  item_non_null, last_id, correlation.trace);
       }
     }
     if (gate != nullptr) {
@@ -2600,10 +2606,10 @@ arrow::Result<Rewritten> LiftJoin(const Correlation& correlation, const Spine& s
   }
   // EstimateRows looks through LIMIT. The limited build's proven bound is at most one row.
   const bool choose = Traits(join.kind).may_build_left && !limited_keyless_build;
-  const auto right_rows = choose ? EstimateRows(*right) : std::nullopt;
-  const BuildSide build = choose
-                              ? ChooseBuildSide(left_rows, right_rows, correlation.build_side_ratio)
-                              : BuildSide::kRight;
+  const auto right_rows = choose ? EstimateRows(*right, correlation.trace) : std::nullopt;
+  const BuildSide build = choose ? ChooseBuildSide(left_rows, right_rows,
+                                                   correlation.build_side_ratio, correlation.trace)
+                                 : BuildSide::kRight;
   if (correlation.trace != nullptr) {
     const auto* reason = limited_keyless_build ? "limited_build" : "fixed_orientation";
     correlation.trace->Decision("unnest", "lift_build", TraceOutcome::kApplied,
@@ -2839,16 +2845,18 @@ LogicalNodePtr GuardMembershipItem(const Correlation& correlation, const Logical
     return right;
   }
   const ClonedInput domain = CloneInput(left, correlation.last_id);
-  const auto build =
-      ChooseBuildSide(EstimateRows(*right), EstimateRows(*left), correlation.build_side_ratio);
+  const auto build = ChooseBuildSide(EstimateRows(*right, correlation.trace),
+                                     EstimateRows(*left, correlation.trace),
+                                     correlation.build_side_ratio, correlation.trace);
   // A separate grouping hash only pays off if the tuple domain is much smaller
   // than the scan. Divide the budget per key to avoid overflowing their product.
   bool group_bindings = build == BuildSide::kRight && rows >= kMinRestrictionRows;
   if (group_bindings) {
     int64_t remaining = rows / 2;
     for (const JoinKey& key : keys) {
-      const auto values =
-          MembershipKeyDomain(left, key.left.id, rows, /*count_shifted_remainders=*/true).values;
+      const auto values = MembershipKeyDomain(left, key.left.id, rows, correlation.trace,
+                                              /*count_shifted_remainders=*/true)
+                              .values;
       if (!values || *values >= remaining) {
         group_bindings = false;
         break;
@@ -2881,7 +2889,7 @@ LogicalNodePtr GuardMembershipItem(const Correlation& correlation, const Logical
                        .keys = std::move(guard_keys),
                        .residual = {},
                        .build = build,
-                       .estimate = EstimateRows(*right),
+                       .estimate = EstimateRows(*right, correlation.trace),
                        .span = correlation.join.span});
 }
 
@@ -3464,8 +3472,9 @@ arrow::Result<Representatives> ScalarDomain(const Correlation& correlation, cons
     }
   }
   // An empty inner build short-circuits the nested loop before it opens the binding domain.
-  const BuildSide build =
-      anchors.empty() && EstimateRows(*input) == 0 ? BuildSide::kLeft : BuildSide::kRight;
+  const BuildSide build = anchors.empty() && EstimateRows(*input, correlation.trace) == 0
+                              ? BuildSide::kLeft
+                              : BuildSide::kRight;
   input = Make(JoinNode{.kind = JoinKind::kInner,
                         .left = std::move(input),
                         .right = std::move(domain_rows),
@@ -3628,12 +3637,12 @@ bool HasEnoughMembershipProbes(const LogicalNodePtr& outer, ColumnId probe, Plan
         return reject("unknown_filter_selectivity");
       }
       const int field = scan->fields.at(Narrow<std::size_t>(at - scan->ids.begin()));
-      const auto range = ColumnRangeOf(*scan->table, field);
+      const auto range = ColumnRangeOf(*scan->table, field, trace);
       if (!range.exact) {
         return reject("unknown_filter_selectivity");
       }
-      const auto filtered =
-          PredicateRows(rows, *predicate, range, ColumnDomain(*scan->table, field, range));
+      const auto filtered = PredicateRows(rows, *predicate, range,
+                                          ColumnDomain(*scan->table, field, range, trace), trace);
       return filtered >= kMinProbes || reject("few_filtered_probes", filtered);
     }
     if (const auto* compute = std::get_if<ComputeNode>(input)) {
@@ -3739,38 +3748,40 @@ bool RangeFitsRows(const std::optional<Int128>& min, const std::optional<Int128>
   return min && max && !__builtin_sub_overflow(*max, *min, &width) && width >= 0 && width < rows;
 }
 
-std::optional<int64_t> CompactDomain(const Table& table, int field, const ColumnRange& range) {
+std::optional<int64_t> CompactDomain(const Table& table, int field, const ColumnRange& range,
+                                     PlannerTrace* trace) {
   return range.exact && RangeFitsRows(range.min, range.max, range.non_null)
-             ? ColumnDomain(table, field, range)
-             : ColumnDomain(table, field, ColumnRange{});
+             ? ColumnDomain(table, field, range, trace)
+             : ColumnDomain(table, field, ColumnRange{}, trace);
 }
 
 // A global range can look dense simply because every part spans the same wide interval.
 // Require a dense range within each part as well before speculatively re-reading a large
 // outer table. A recorded distinct count can establish the group count directly.
-bool ManyScalarGroups(const Table& table, int field, bool speculative) {
+bool ManyScalarGroups(const Table& table, int field, bool speculative, PlannerTrace* trace) {
   if (speculative) {
     for (int64_t part = 0; part < table.num_parts(); ++part) {
       const auto stats = table.part_stats(part, field);
       if (!stats || stats->null_count < 0 ||
           (stats->rows > stats->null_count &&
            !RangeFitsRows(stats->min, stats->max, stats->rows - stats->null_count))) {
-        return ColumnDomain(table, field, ColumnRange{}).value_or(0) >= kMinRestrictionRows;
+        return ColumnDomain(table, field, ColumnRange{}, trace).value_or(0) >= kMinRestrictionRows;
       }
     }
   }
-  return CompactDomain(table, field, ColumnRangeOf(table, field)).value_or(0) >=
+  return CompactDomain(table, field, ColumnRangeOf(table, field, trace), trace).value_or(0) >=
          kMinRestrictionRows;
 }
 
 // Estimate a simple guard on the outer scan using the join planner's footer statistics.
 // For AND, each conjunct bounds the result on its own; do not assume they are independent.
-int64_t EnabledScanRows(const Expr& condition, const ScanNode& scan, int64_t rows) {
+int64_t EnabledScanRows(const Expr& condition, const ScanNode& scan, int64_t rows,
+                        PlannerTrace* trace) {
   if (const auto* both = std::get_if<BoolExpr>(&condition.node);
       both != nullptr && both->op == BoolOp::kAnd) {
     int64_t kept = rows;
     for (const ExprPtr& arg : both->args) {
-      kept = std::min(kept, EnabledScanRows(*arg, scan, rows));
+      kept = std::min(kept, EnabledScanRows(*arg, scan, rows, trace));
     }
     return kept;
   }
@@ -3787,13 +3798,13 @@ int64_t EnabledScanRows(const Expr& condition, const ScanNode& scan, int64_t row
     return rows;
   }
   const int field = scan.fields.at(Narrow<std::size_t>(at - scan.ids.begin()));
-  const ColumnRange range = ColumnRangeOf(*scan.table, field);
+  const ColumnRange range = ColumnRangeOf(*scan.table, field, trace);
   if (test->predicate.kind == Predicate::Kind::kIsNull ||
       test->predicate.kind == Predicate::Kind::kIsNotNull) {
-    return range.exact ? PredicateRows(rows, test->predicate, range, std::nullopt) : rows;
+    return range.exact ? PredicateRows(rows, test->predicate, range, std::nullopt, trace) : rows;
   }
-  const auto domain = CompactDomain(*scan.table, field, range);
-  return domain.has_value() ? PredicateRows(rows, test->predicate, range, domain) : rows;
+  const auto domain = CompactDomain(*scan.table, field, range, trace);
+  return domain.has_value() ? PredicateRows(rows, test->predicate, range, domain, trace) : rows;
 }
 
 // Limit the speculative read and the membership table to a few hundred bindings. This
@@ -3804,18 +3815,19 @@ constexpr int64_t kMaxPrefilterRows = 512;
 // only when it is no larger than the input and the expected enabled rows are few relative
 // to the groups. An enabled row can request at most one group, even with duplicate keys.
 bool RestrictSelectiveBindings(const LogicalNodePtr& outer, const Expr& condition,
-                               const LogicalNodePtr& inner, std::span<const ColumnId> keys) {
+                               const LogicalNodePtr& inner, std::span<const ColumnId> keys,
+                               PlannerTrace* trace) {
   const auto* scan = std::get_if<ScanNode>(outer.get());
   const auto* grouped_scan = std::get_if<ScanNode>(inner.get());
   if (scan == nullptr || grouped_scan == nullptr || keys.size() != 1) {
     return false;
   }
   const auto rows = scan->table->exact_row_count();
-  const int64_t inner_rows = EstimateRows(*inner).value_or(0);
+  const int64_t inner_rows = EstimateRows(*inner, trace).value_or(0);
   if (!rows.has_value() || *rows <= 0 || *rows > inner_rows || inner_rows < kMinRestrictionRows) {
     return false;
   }
-  const int64_t enabled = EnabledScanRows(condition, *scan, *rows);
+  const int64_t enabled = EnabledScanRows(condition, *scan, *rows, trace);
   if (enabled >= *rows || enabled > kMaxPrefilterRows) {
     return false;
   }
@@ -3824,7 +3836,7 @@ bool RestrictSelectiveBindings(const LogicalNodePtr& outer, const Expr& conditio
     return false;
   }
   const int field = grouped_scan->fields.at(Narrow<std::size_t>(key - grouped_scan->ids.begin()));
-  return ManyScalarGroups(*grouped_scan->table, field, *rows > kMaxPrefilterRows);
+  return ManyScalarGroups(*grouped_scan->table, field, *rows > kMaxPrefilterRows, trace);
 }
 
 // A bounded set is enough for an optional prefilter. Above the limit a NULL in the
@@ -3937,7 +3949,7 @@ arrow::Result<LogicalNodePtr> RestrictBindingInput(const Correlation& correlatio
   if (prefilter_only) {
     return PrefilterScalarGroups(correlation, input, domain.node, keys.front());
   }
-  const auto estimate = EstimateRows(*input);
+  const auto estimate = EstimateRows(*input, correlation.trace);
   return Make(JoinNode{.kind = JoinKind::kSemi,
                        .left = input,
                        .right = domain.node,
@@ -4743,8 +4755,9 @@ arrow::Result<Rewritten> ValueJoin(const Correlation& correlation, const Spine& 
         right, GuardDerivedProjection(correlation, right, unsafe, representatives, equivalences));
     restricted = true;
   }
-  const bool prefilter = !needs_enabled_keys && guarded && join_back == JoinBack::kLeft &&
-                         RestrictSelectiveBindings(join.left, *outer_condition, right, group);
+  const bool prefilter =
+      !needs_enabled_keys && guarded && join_back == JoinBack::kLeft &&
+      RestrictSelectiveBindings(join.left, *outer_condition, right, group, correlation.trace);
   if (needs_enabled_keys || prefilter) {
     if (needs_enabled_keys && !ConsumesAllBindings(correlation.above, OutputIds(*join.right))) {
       return correlation.Refuse("missing_enabled_binding",
@@ -5077,7 +5090,7 @@ arrow::Result<Rewritten> ValueJoin(const Correlation& correlation, const Spine& 
 
   const LogicalNodePtr& probe =
       representatives.computed_probe == nullptr ? join.left : representatives.computed_probe;
-  const std::optional<int64_t> left_rows = EstimateRows(*probe);
+  const std::optional<int64_t> left_rows = EstimateRows(*probe, correlation.trace);
   if (join_back == JoinBack::kInner) {
     if (rebuilt && !guarded && !outer_maps) {
       // Over the group: a HAVING's CASE reads it as it is, and a one-row join moves up with the
@@ -5086,7 +5099,7 @@ arrow::Result<Rewritten> ValueJoin(const Correlation& correlation, const Spine& 
     }
     // An inner join, so either side may build: the aggregate it puts on the right is often far
     // larger than the outer rows that probe it (ADR 0026).
-    const std::optional<int64_t> right_rows = EstimateRows(*right);
+    const std::optional<int64_t> right_rows = EstimateRows(*right, correlation.trace);
     LogicalNodePtr out = Make(JoinNode{
         .kind = JoinKind::kInner,
         .left = guarded ? FilterOnExpression(probe, outer_condition, last_id, join.span) : probe,
@@ -5094,7 +5107,8 @@ arrow::Result<Rewritten> ValueJoin(const Correlation& correlation, const Spine& 
         .keys = std::move(keys),
         .residual = std::move(binding_residual),
         .build = empty_outer ? BuildSide::kLeft
-                             : ChooseBuildSide(left_rows, right_rows, correlation.build_side_ratio),
+                             : ChooseBuildSide(left_rows, right_rows, correlation.build_side_ratio,
+                                               correlation.trace),
         .estimate = left_rows,
         .span = join.span});
     if (guarded || outer_maps) {
@@ -5475,8 +5489,9 @@ LogicalNodePtr RestrictSliceToBindingRange(const LogicalNodePtr& input,
     return input;
   }
   const auto& probe = correlation.join.left;
-  const auto domain = MembershipKeyDomain(probe, outer, EstimateRows(*probe).value_or(0));
-  const auto inner = MembershipKeyDomain(input, column.id, inner_rows);
+  const auto domain = MembershipKeyDomain(
+      probe, outer, EstimateRows(*probe, correlation.trace).value_or(0), correlation.trace);
+  const auto inner = MembershipKeyDomain(input, column.id, inner_rows, correlation.trace);
   if (!domain.min || !domain.max || !RestrictionIsWorth(domain.values, inner.values)) {
     return input;
   }
@@ -5567,9 +5582,11 @@ arrow::Result<Rewritten> PartitionedBlock(const Correlation& correlation, const 
   const auto& outer_input = correlation.join.left;
   const bool rank_bindings = slice != nullptr && !slice->IsUnbounded();
   const bool needs_partition_work = has_nested_scalar || rank_bindings;
-  const auto inner_rows = needs_partition_work ? EstimateRows(*right) : std::nullopt;
+  const auto inner_rows =
+      needs_partition_work ? EstimateRows(*right, correlation.trace) : std::nullopt;
   const bool enough_inner_rows = inner_rows.value_or(0) >= kMinRestrictionRows;
-  const auto outer_rows = enough_inner_rows ? EstimateRows(*outer_input) : std::nullopt;
+  const auto outer_rows =
+      enough_inner_rows ? EstimateRows(*outer_input, correlation.trace) : std::nullopt;
   const bool few_rows = RestrictionIsWorth(outer_rows, inner_rows);
   const bool exact_nested = has_nested_scalar && correlation.exact_nested_bindings;
   if (exact_nested) {
@@ -5882,7 +5899,7 @@ arrow::Result<Rewritten> PartitionedBlock(const Correlation& correlation, const 
                 .residual = {},
                 .mark = correlation.join.mark,
                 .build = BuildSide::kRight,
-                .estimate = EstimateRows(*correlation.join.left),
+                .estimate = EstimateRows(*correlation.join.left, correlation.trace),
                 .span = correlation.join.span};
   if (join.kind == JoinKind::kNullAwareMark) {
     Rewritten out{.node = nullptr, .right = join.right};
@@ -5890,7 +5907,7 @@ arrow::Result<Rewritten> PartitionedBlock(const Correlation& correlation, const 
     if (MembershipValueIsNonNull(join.left, membership.left.id) &&
         MembershipValueIsNonNull(join.right, membership.right.id)) {
       out.node = CandidateMembershipMarks(std::move(join), membership, /*probe_non_null=*/true,
-                                          /*item_non_null=*/true, last_id);
+                                          /*item_non_null=*/true, last_id, correlation.trace);
     } else if (at_most_one && membership.right.type != LogicalType::kVarchar) {
       // A LEFT join copies its item for each probe. Wide strings stay in the hash lookup.
       last_id = ColumnId{std::to_underlying(last_id) + 1};
@@ -6034,7 +6051,8 @@ arrow::Result<LogicalNodePtr> CarryJoinedBindings(const Correlation& correlation
 // EXISTS and membership ignore multiplicity. When only one arm supplies the projected value,
 // the other arm only has to witness a match.
 void UseJoinedExistence(JoinNode& join, JoinedBindings& left, JoinedBindings& right,
-                        std::span<const ColumnId> reads, int64_t build_side_ratio) {
+                        std::span<const ColumnId> reads, int64_t build_side_ratio,
+                        PlannerTrace* trace) {
   if (join.kind != JoinKind::kInner) {
     return;
   }
@@ -6053,8 +6071,9 @@ void UseJoinedExistence(JoinNode& join, JoinedBindings& left, JoinedBindings& ri
     }
   }
   join.kind = JoinKind::kSemi;
-  join.estimate = EstimateRows(*join.left);
-  join.build = ChooseBuildSide(join.estimate, EstimateRows(*join.right), build_side_ratio);
+  join.estimate = EstimateRows(*join.left, trace);
+  join.build =
+      ChooseBuildSide(join.estimate, EstimateRows(*join.right, trace), build_side_ratio, trace);
 }
 
 // SQ10's two-input join rule. Equal binding tuples partition the inputs before the original ON
@@ -6115,7 +6134,7 @@ arrow::Result<LogicalNodePtr> LiftJoinedBindings(const Correlation& correlation,
     return correlation.Refuse("different_binding_keys",
                               "whose two join inputs need the same plain binding keys");
   }
-  UseJoinedExistence(out, left, right, reads, correlation.build_side_ratio);
+  UseJoinedExistence(out, left, right, reads, correlation.build_side_ratio, correlation.trace);
   if (correlation.trace != nullptr) {
     correlation.trace->Decision(
         "unnest", "joined_bindings", TraceOutcome::kApplied,
@@ -6338,7 +6357,7 @@ std::vector<KeyParts> MembershipEquivalents(const LogicalNodePtr& right,
 // mark on the enclosing rows, and let the correlated filter consume it. Moving a semi/anti filter
 // instead would incorrectly remove outer rows of NOT EXISTS.
 LogicalNodePtr RewriteOuterMembership(const LogicalNodePtr& node, LogicalNodePtr& outer,
-                                      std::span<const KeyParts> equivalents) {
+                                      std::span<const KeyParts> equivalents, PlannerTrace* trace) {
   if (std::holds_alternative<WindowNode>(*node)) {
     return node;
   }
@@ -6351,7 +6370,8 @@ LogicalNodePtr RewriteOuterMembership(const LogicalNodePtr& node, LogicalNodePtr
       join != nullptr && Traits(join->kind).pads_left) {
     return node;
   }
-  const LogicalNodePtr rewritten = RewriteOuterMembership(inputs.front(), outer, equivalents);
+  const LogicalNodePtr rewritten =
+      RewriteOuterMembership(inputs.front(), outer, equivalents, trace);
   LogicalNodePtr current = node;
   if (rewritten != inputs.front()) {
     inputs.front() = rewritten;
@@ -6417,7 +6437,7 @@ LogicalNodePtr RewriteOuterMembership(const LogicalNodePtr& node, LogicalNodePtr
   }
   JoinNode lifted = *join;
   lifted.left = std::move(outer);
-  lifted.estimate = EstimateRows(*lifted.left);
+  lifted.estimate = EstimateRows(*lifted.left, trace);
   lifted.needed_above.clear();
   outer = Make(std::move(lifted));
   return inner;
@@ -6492,7 +6512,8 @@ arrow::Result<Rewritten> SingleJoin(const Correlation& correlation) {
     // A LIMIT can stop between input batches. A filter or join above the scalar may
     // also move below it. Only check bindings eagerly when every outer row is consumed.
     const bool all_bindings = ConsumesAllBindings(correlation.above);
-    if (!single.keys.empty() || EstimateRows(*single.right) == 0 || !all_bindings) {
+    if (!single.keys.empty() || EstimateRows(*single.right, correlation.trace) == 0 ||
+        !all_bindings) {
       if (correlation.trace != nullptr) {
         correlation.trace->Decision("unnest", "scalar", TraceOutcome::kApplied, "lift_single",
                                     {{"node_id", correlation.source_id},
@@ -7099,8 +7120,9 @@ class DomainBindings {
     JoinNode join{.kind = JoinKind::kInner,
                   .left = domain.node,
                   .right = input,
-                  .build = ChooseBuildSide(EstimateRows(*domain.node), EstimateRows(*input),
-                                           correlation_.build_side_ratio),
+                  .build = ChooseBuildSide(EstimateRows(*domain.node, correlation_.trace),
+                                           EstimateRows(*input, correlation_.trace),
+                                           correlation_.build_side_ratio, correlation_.trace),
                   .span = correlation_.join.span};
     for (const ExprPtr& expr : predicates) {
       const auto key = AsKey(*expr, correlation_.outer);
@@ -7361,9 +7383,10 @@ class DomainBindings {
                       .left = std::move(left.node),
                       .right = node.inputs[i],
                       .span = node.span};
-      filter.estimate = EstimateRows(*filter.left);
-      filter.build = ChooseBuildSide(filter.estimate, EstimateRows(*filter.right),
-                                     correlation_.build_side_ratio);
+      filter.estimate = EstimateRows(*filter.left, correlation_.trace);
+      filter.build =
+          ChooseBuildSide(filter.estimate, EstimateRows(*filter.right, correlation_.trace),
+                          correlation_.build_side_ratio, correlation_.trace);
       for (std::size_t j = 0; j < node.columns.front().size(); ++j) {
         filter.keys.push_back(
             {.left = node.columns.front()[j], .right = node.columns[i].at(j), .null_equal = true});
@@ -7385,28 +7408,28 @@ class DomainBindings {
     return WithOutputBindings(std::move(node));
   }
 
-  static bool WorthCountingIndependentRights(const SetOperationNode& node) {
+  static bool WorthCountingIndependentRights(const SetOperationNode& node, PlannerTrace* trace) {
     // The native set operator streams its inputs. Keep it when numbering the
     // left arm would materialize many rows just to avoid a small lookup.
     constexpr int64_t kMaxEstimatedLeftRows = 65'536;
     constexpr int64_t kLeftToRightRatio = 4;
-    const auto left = EstimateRows(*node.inputs.front());
+    const auto left = EstimateRows(*node.inputs.front(), trace);
     if (!left || *left > kMaxEstimatedLeftRows) {
       return false;
     }
     return std::ranges::all_of(std::span(node.inputs).subspan(1), [&](const auto& input) {
-      const auto right = EstimateRows(*input);
+      const auto right = EstimateRows(*input, trace);
       return right && Int128{*left} <= Int128{*right} * kLeftToRightRatio;
     });
   }
 
-  static std::optional<Int128> EstimateRankRows(const LogicalNode& node) {
-    if (const auto rows = EstimateRows(node)) {
+  static std::optional<Int128> EstimateRankRows(const LogicalNode& node, PlannerTrace* trace) {
+    if (const auto rows = EstimateRows(node, trace)) {
       return *rows;
     }
     if (const auto* join = std::get_if<JoinNode>(&node)) {
-      const auto left = EstimateRows(*join->left);
-      const auto right = EstimateRows(*join->right);
+      const auto left = EstimateRows(*join->left, trace);
+      const auto right = EstimateRows(*join->right, trace);
       if (!left || !right) {
         return std::nullopt;
       }
@@ -7415,11 +7438,11 @@ class DomainBindings {
       for (const auto& key : join->keys) {
         keys.push_back(key.right.id);
       }
-      const auto distinct = keys.empty() ? std::nullopt : DistinctValues(*join->right, keys);
+      const auto distinct = keys.empty() ? std::nullopt : DistinctValues(*join->right, keys, trace);
       return Int128{*left} * *right / std::max<int64_t>(1, distinct.value_or(1));
     }
     const auto inputs = InputsOf(node);
-    return inputs.size() == 1 ? EstimateRankRows(*inputs.front()) : std::nullopt;
+    return inputs.size() == 1 ? EstimateRankRows(*inputs.front(), trace) : std::nullopt;
   }
 
   arrow::Result<Rows> CombineSet(SetOperationNode node, bool existence) {
@@ -7436,7 +7459,8 @@ class DomainBindings {
     const auto& join = correlation_.join;
     const bool can_rank = !correlation_.in_nested_scalar_build && !join.guard_membership &&
                           join.middle_key != DependentJoinNode::MiddleKey::kSubstituted;
-    if ((test_presence || (count_copies && can_rank && WorthCountingIndependentRights(node))) &&
+    if ((test_presence ||
+         (count_copies && can_rank && WorthCountingIndependentRights(node, correlation_.trace))) &&
         node.formula.size() - 1 == node.inputs.size() &&
         std::ranges::all_of(
             std::span(node.inputs).subspan(1),
@@ -7449,7 +7473,8 @@ class DomainBindings {
       // Check the bound arm as well as the original input. Attaching D can
       // duplicate even a small scan when the correlation only projects a value.
       constexpr int64_t kMaxEstimatedRankRows = 65'536;
-      const auto rows = count_copies ? EstimateRankRows(*left.node) : std::nullopt;
+      const auto rows =
+          count_copies ? EstimateRankRows(*left.node, correlation_.trace) : std::nullopt;
       if (!count_copies || (rows && *rows <= kMaxEstimatedRankRows)) {
         correlation_.Record("domain_operation", TraceOutcome::kApplied,
                             count_copies ? "independent_counts" : "independent_presence");
@@ -7749,7 +7774,8 @@ bool KeepRepeatedDetailBindings(const Correlation& correlation, const LogicalNod
   // Keep the domain when its estimated binding count is much smaller.
   const auto ids =
       columns | std::views::transform(&BoundColumn::id) | std::ranges::to<std::vector<ColumnId>>();
-  return RestrictionIsWorth(DistinctValues(source, ids), EstimateRows(source));
+  return RestrictionIsWorth(DistinctValues(source, ids, correlation.trace),
+                            EstimateRows(source, correlation.trace));
 }
 
 // A binding-only condition can share one binding for FALSE and UNKNOWN where
@@ -7987,7 +8013,7 @@ LogicalNodePtr ReduceWindowAggregate(const LogicalNodePtr& input, const Correlat
   }
   if (!AsKey(*condition, outer)) {
     // For a small product, the window avoids a grouped aggregate and its join back.
-    const auto rows = EstimateRows(binding_source);
+    const auto rows = EstimateRows(binding_source, correlation.trace);
     if (rows && inner_rows && Int128{*rows} * *inner_rows < kMinRestrictionRows) {
       return refuse("small_product");
     }
@@ -8262,7 +8288,7 @@ arrow::Result<Rewritten> CorrelatedDomainJoin(const Correlation& correlation,
                 .right = rows.node,
                 .mark = dependent.mark,
                 .build = BuildSide::kRight,
-                .estimate = EstimateRows(*dependent.left),
+                .estimate = EstimateRows(*dependent.left, correlation.trace),
                 .span = dependent.span};
   for (std::size_t i = 0; i < columns.size(); ++i) {
     join.keys.push_back({.left = columns[i], .right = rows.bindings[i], .null_equal = true});
@@ -8360,7 +8386,7 @@ std::optional<Rewritten> IndependentFilteredExtreme(const Correlation& correlati
                               .left = join.left,
                               .right = witness,
                               .mark = present.id,
-                              .estimate = EstimateRows(*join.left),
+                              .estimate = EstimateRows(*join.left, correlation.trace),
                               .span = join.span});
   const auto result = std::make_shared<const Expr>(
       Expr{.node = CaseExpr{.whens = {ColumnValue(present)}, .thens = {value}},
@@ -8469,7 +8495,7 @@ std::optional<Rewritten> IndependentFilteredAggregate(const Correlation& correla
                                 .left = std::move(left),
                                 .right = right,
                                 .build = BuildSide::kRight,
-                                .estimate = EstimateRows(*join.left),
+                                .estimate = EstimateRows(*join.left, correlation.trace),
                                 .span = join.span});
   return Rewritten{
       .node = Make(ComputeNode{
@@ -8590,7 +8616,7 @@ arrow::Result<Rewritten> UnnestJoin(DependentJoinNode join, ColumnId& last_id,
   }
   const LogicalNodePtr original_left = join.left;
   const LogicalNodePtr original_right = join.right;
-  join.right = RewriteOuterMembership(join.right, join.left, equivalents);
+  join.right = RewriteOuterMembership(join.right, join.left, equivalents, trace);
   // An existence test over an empty middle scan never reads the mark, whether
   // it was lifted or remapped. Check the original right input, including the build.
   LogicalNodePtr empty_scan;

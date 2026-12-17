@@ -141,7 +141,8 @@ class DPhypEnumerator {
         trace_(trace),
         limits_(limits),
         fixed_build_(problem.fixed_build),
-        model_(problem.relations, problem.keys, problem.inputs),
+        model_(problem.relations, problem.keys, problem.inputs,
+               trace != nullptr && trace->WantsSearch() ? trace : nullptr),
         memo_(std::size_t{1} << problem.relations.size()) {}
 
   DPhypResult Solve(std::size_t vertices, std::vector<DPhypSplit>* splits) {
@@ -202,7 +203,7 @@ class DPhypEnumerator {
     return true;
   }
 
-  bool Retain(JoinMask set, int64_t cost, DPhypSplit split) {
+  bool Retain(JoinMask set, int64_t cost, DPhypSplit split, int64_t work = 0) {
     DPhypEntry& entry = memo_[set];
     const auto observe = [&](TraceOutcome outcome, std::string_view reason) {
       if (trace_ != nullptr) {
@@ -210,6 +211,9 @@ class DPhypEnumerator {
                        {{"set", set},
                         {"left", split.left},
                         {"right", split.right},
+                        {"left_cost", split.left == 0 ? 0 : memo_[split.left].cost},
+                        {"right_cost", split.right == 0 ? 0 : memo_[split.right].cost},
+                        {"work", work},
                         {"cost", cost},
                         {"previous_cost", entry.cost}});
       }
@@ -235,8 +239,9 @@ class DPhypEnumerator {
       return false;
     }
     const Int128 children = Int128{memo_[left].cost} + memo_[right].cost;
-    const int64_t total = SaturatedEstimate(children + model_.StepCost(left, right, fixed_build_));
-    return Retain(left | right, total, {.left = left, .right = right});
+    const auto work = model_.StepCost(left, right, fixed_build_);
+    const int64_t total = SaturatedEstimate(children + work);
+    return Retain(left | right, total, {.left = left, .right = right}, work);
   }
 
   std::span<const JoinHyperedge> graph_;

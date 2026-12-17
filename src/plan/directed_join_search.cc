@@ -17,6 +17,7 @@
 #include "antb1/common/check.h"
 #include "antb1/common/int128.h"
 #include "antb1/plan/join_kind.h"
+#include "antb1/plan/join_search_reason.h"
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/optimizer.h"
 #include "antb1/plan/planner_trace.h"
@@ -150,71 +151,159 @@ struct Operation {
   // eligible for the coverage estimate.
   std::optional<NullableKey> nullable_probe;
 
-  int64_t Survivors(int64_t probe, int64_t witness) const {
+  int64_t Survivors(int64_t probe, int64_t witness, std::size_t index,
+                    const JoinCostTrace& context) const {
+    const auto original = probe;
+    const auto record = [&](std::string_view reason, int64_t rows, int64_t matched = -1,
+                            const JoinEdge* controlling = nullptr) {
+      if (context.trace != nullptr) {
+        context.trace->Decision(
+            "cost", "witness_rows", TraceOutcome::kApplied, reason,
+            {{"candidate", context.candidate},
+             {"operator", index},
+             {"kind", std::to_underlying(kind)},
+             {"probe_rows", original},
+             {"witness_rows", witness},
+             {"witness_has_null", witness_has_null},
+             {"probe_non_null", nullable_probe ? nullable_probe->non_null : -1},
+             {"probe_total", nullable_probe ? nullable_probe->rows : -1},
+             {"eligible", probe},
+             {"matched", matched},
+             {"rows", rows},
+             {"key", controlling != nullptr ? controlling - keys.data() : -1},
+             {"probe_key",
+              std::to_underlying(controlling != nullptr ? controlling->a_key : kNoColumnId)},
+             {"witness_key",
+              std::to_underlying(controlling != nullptr ? controlling->b_key : kNoColumnId)},
+             {"probe_domain", controlling != nullptr ? controlling->a_domain.value_or(-1) : -1},
+             {"witness_domain", controlling != nullptr ? controlling->b_domain.value_or(-1) : -1}});
+      }
+      return rows;
+    };
     if (witness == 0) {
-      return kind == JoinKind::kSemi ? 0 : probe;
+      return record("empty_witness", kind == JoinKind::kSemi ? 0 : probe, 0);
     }
     if (kind == JoinKind::kNullAwareAnti) {
       if (witness_has_null) {
-        return 0;
+        return record("null_witness", 0);
       }
       if (nullable_probe) {
         probe = SaturatedEstimate(Int128{probe} * nullable_probe->non_null / nullable_probe->rows);
       }
     }
     if (has_residual) {
-      return probe;  // Unknown coverage. Do not predict a reduction for either kind.
+      return record("residual_unknown", probe);
     }
     // Estimate a composite key by its most selective component. A repeated
     // witness never multiplies a probe. ANTI keeps the complement.
     int64_t matched = probe;
+    const JoinEdge* controlling = nullptr;
     for (const auto& key : keys) {
       if (!key.a_domain || !key.b_domain) {
-        return probe;
+        return record("unknown_domain", probe, -1, &key);
       }
       const auto domain = *key.a_domain;
       const auto covered = std::min(witness, *key.b_domain);
       if (domain == 0 || covered == 0) {
         matched = 0;
+        controlling = &key;
         break;
       }
+      const auto previous = matched;
       if (covered < domain) {
         matched = std::min(matched, SaturatedEstimate(Int128{probe} * covered / domain));
       }
+      if (context.trace != nullptr && (matched < previous || controlling == nullptr)) {
+        controlling = &key;
+      }
     }
-    return kind == JoinKind::kSemi ? matched : probe - matched;
+    return kind == JoinKind::kSemi ? record("matches", matched, matched, controlling)
+                                   : record("complement", probe - matched, matched, controlling);
   }
 
-  Rows Estimate(Rows left, Rows right) const {
+  Rows Estimate(Rows left, Rows right, std::size_t index, const JoinCostTrace& context) const {
+    const auto record = [&](std::string_view reason, Rows rows, int64_t matches = -1) {
+      if (context.trace != nullptr) {
+        context.trace->Decision("cost", "directed_rows", TraceOutcome::kApplied, reason,
+                                {{"candidate", context.candidate},
+                                 {"operator", index},
+                                 {"kind", std::to_underlying(kind)},
+                                 {"left", context.left},
+                                 {"right", context.right},
+                                 {"left_rows", left.value_or(-1)},
+                                 {"right_rows", right.value_or(-1)},
+                                 {"matches", matches},
+                                 {"rows", rows.value_or(-1)}});
+      }
+      return rows;
+    };
     const auto traits = Traits(kind);
     if (traits.appends_mark || traits.single_match || traits.one_row) {
-      return left;
+      return record("preserve_left", left);
     }
     if (!left || !right) {
-      return std::nullopt;
+      return record("unknown_input", std::nullopt);
     }
     if (traits.filters_left) {
-      return Survivors(*left, *right);
+      return record("witness", Survivors(*left, *right, index, context));
     }
-    const auto matches = JoinRowsOf(keys, *left, *right, crossing);
-    return PaddedJoinRows(kind, matches, *left, *right);
+    const auto matches = JoinRowsOf(keys, *left, *right, crossing, context.trace);
+    const std::string_view reason = kind == JoinKind::kLeft ? "preserved_floor" : "matches";
+    return record(kind == JoinKind::kFull ? "full_upper_bound" : reason,
+                  PaddedJoinRows(kind, matches, *left, *right), matches);
+  }
+
+  int64_t Threshold(int64_t ratio) const {
+    return kind == JoinKind::kLeft ? std::max(ratio, kPreservedBuildRatio) : ratio;
+  }
+
+  std::string_view BuildConstraint(bool right_streams) const {
+    if (!Traits(kind).may_build_left) {
+      return "right_only";
+    }
+    if (keys.empty() && kind == JoinKind::kLeft) {
+      return "keyless_left";
+    }
+    if (EmitsBuildRows(kind, BuildSide::kLeft) && !right_streams) {
+      return "non_streaming_probe";
+    }
+    return {};
   }
 
   BuildSide Executable(BuildSide proposed, bool right_streams) const {
-    if (proposed == BuildSide::kLeft &&
-        (!Traits(kind).may_build_left || (keys.empty() && kind == JoinKind::kLeft) ||
-         (EmitsBuildRows(kind, proposed) && !right_streams))) {
+    if (proposed == BuildSide::kLeft && !BuildConstraint(right_streams).empty()) {
       return BuildSide::kRight;
     }
     return proposed;
   }
 
-  BuildSide Build(const Output& left, const Output& right, int64_t ratio) const {
-    const auto threshold = kind == JoinKind::kLeft ? std::max(ratio, kPreservedBuildRatio) : ratio;
-    return Executable(ChooseBuildSide(left.rows, right.rows, threshold), right.streaming);
+  void TraceBuild(PlannerTrace& trace, const Output& left, const Output& right, int64_t ratio,
+                  std::size_t index, std::size_t candidate, BuildSide proposed, BuildSide side,
+                  bool reconstructed) const {
+    auto reason = BuildConstraint(right.streaming);
+    if (reason.empty()) {
+      if (!left.rows || !right.rows) {
+        reason = "unknown_rows";
+      } else {
+        reason = *left.rows <= 0 || *right.rows <= 0 ? "nonpositive_rows" : "ratio";
+      }
+    }
+    trace.Decision("cost", "directed_build", TraceOutcome::kApplied, reason,
+                   {{"candidate", candidate},
+                    {"operator", index},
+                    {"kind", std::to_underlying(kind)},
+                    {"left_rows", left.rows.value_or(-1)},
+                    {"right_rows", right.rows.value_or(-1)},
+                    {"ratio", ratio},
+                    {"threshold", Threshold(ratio)},
+                    {"right_streams", right.streaming},
+                    {"proposed_left", proposed == BuildSide::kLeft},
+                    {"build_left", side == BuildSide::kLeft},
+                    {"reconstructed", reconstructed}});
   }
 
-  Output Produce(const Output& left, const Output& right, BuildSide side, std::size_t index) const {
+  Output Produce(const Output& left, const Output& right, BuildSide side, std::size_t index,
+                 const JoinCostTrace& context) const {
     const auto& probe = side == BuildSide::kLeft ? right : left;
     const auto traits = Traits(kind);
     JoinMask visible = left.visible;
@@ -227,37 +316,68 @@ struct Operation {
     return {.used = left.used | right.used | JoinVertex(index),
             .visible = visible,
             .streaming = probe.streaming && !EmitsBuildRows(kind, side),
-            .rows = Estimate(left.rows, right.rows)};
+            .rows = Estimate(left.rows, right.rows, index, context)};
   }
 
   int64_t Cost(const Output& left, const Output& right, const Output& output, BuildSide side,
-               Width live) const {
+               Width live, std::size_t index, const JoinCostTrace& context) const {
     constexpr int64_t kUnknown = std::numeric_limits<int64_t>::max();
     const auto& build = side == BuildSide::kLeft ? left : right;
     const auto& probe = side == BuildSide::kLeft ? right : left;
     const int64_t emitted = output.rows.value_or(kUnknown);
     const int64_t held = build.rows.value_or(kUnknown);
-    Int128 work = Int128{emitted} + held;
     const auto traits = Traits(kind);
+    // Keep individual charges in the same precision as the total. Only the
+    // exported measurements and the final step cost saturate to 64 bits.
+    int64_t lookups = 0;
+    Int128 pairs_work = 0;
+    int64_t padding = 0;
+    Int128 payload_work = 0;
+    Int128 gather_work = 0;
+    const auto finish = [&] {
+      const auto step = SaturatedEstimate(Int128{emitted} + held + lookups + pairs_work + padding +
+                                          payload_work + gather_work);
+      if (context.trace != nullptr) {
+        const std::string_view method = keys.empty() ? "nested_loop" : "keyed";
+        context.trace->Decision("cost", "directed_work", TraceOutcome::kApplied,
+                                traits.one_row ? "broadcast" : method,
+                                {{"candidate", context.candidate},
+                                 {"operator", index},
+                                 {"left", context.left},
+                                 {"right", context.right},
+                                 {"kind", std::to_underlying(kind)},
+                                 {"build_left", side == BuildSide::kLeft},
+                                 {"output_work", emitted},
+                                 {"build_work", held},
+                                 {"lookup_work", lookups},
+                                 {"pair_work", SaturatedEstimate(pairs_work)},
+                                 {"padding_work", padding},
+                                 {"payload_work", SaturatedEstimate(payload_work)},
+                                 {"gather_work", SaturatedEstimate(gather_work)},
+                                 {"step_cost", step}});
+      }
+      return step;
+    };
     // ONE-ROW broadcasts slices of a prebuilt vector. It does no hash
     // probe and gathers no build values per row (NextOneRow).
     if (traits.one_row) {
-      return SaturatedEstimate(work);
+      return finish();
     }
     const auto matches = [&] {
-      return left.rows && right.rows ? JoinRowsOf(keys, *left.rows, *right.rows, crossing)
-                                     : kUnknown;
+      return left.rows && right.rows
+                 ? JoinRowsOf(keys, *left.rows, *right.rows, crossing, context.trace)
+                 : kUnknown;
     };
     if (keys.empty()) {
-      work += Int128{left.rows.value_or(kUnknown)} * right.rows.value_or(kUnknown);
+      pairs_work = Int128{left.rows.value_or(kUnknown)} * right.rows.value_or(kUnknown);
     } else if (traits.filters_left || traits.appends_mark || traits.single_match) {
-      work += probe.rows.value_or(kUnknown);
+      lookups = probe.rows.value_or(kUnknown);
       // A lookup with a residual must assemble and test candidate pairs
       // before deciding which probes matched.
       if (has_residual) {
         // A proven SINGLE has at most one candidate per probe.
         const auto pairs = traits.single_match ? std::min(matches(), emitted) : matches();
-        work += Int128{2} * pairs;
+        pairs_work = Int128{2} * pairs;
       }
     }
     // LEFT has to emit a padded row for every unmatched preserved row.
@@ -266,7 +386,7 @@ struct Operation {
     int64_t gathered = emitted;
     if (kind == JoinKind::kLeft) {
       const auto pairs = matches();
-      work += emitted - pairs;
+      padding = emitted - pairs;
       if (side == BuildSide::kRight) {
         gathered = pairs;
       }
@@ -282,13 +402,15 @@ struct Operation {
         --live.words;
         --live.gather;
       }
-      work += (Int128{held} * live.words) + (Int128{gathered} * live.gather);
+      payload_work = Int128{held} * live.words;
+      gather_work = Int128{gathered} * live.gather;
     }
-    return SaturatedEstimate(work);
+    return finish();
   }
 
   Plan Combine(const Plan& left, const Plan& right, BuildSide side, std::size_t index,
-               const std::vector<Payload>& payload, int64_t batch_size) const {
+               const std::vector<Payload>& payload, int64_t batch_size,
+               const JoinCostTrace& context) const {
     const auto& build = side == BuildSide::kLeft ? left : right;
     const auto& probe = side == BuildSide::kLeft ? right : left;
     const auto spent = left.output.used | right.output.used;
@@ -302,20 +424,34 @@ struct Operation {
         live.bytes += width.bytes;
       }
     }
-    const auto output = Produce(left.output, right.output, side, index);
-    const auto step = Cost(left.output, right.output, output, side, live);
-    auto bytes = JoinBuildBytes(build.output.rows, live.bytes, kind, side, !keys.empty());
+    const auto output = Produce(left.output, right.output, side, index, context);
+    const auto step = Cost(left.output, right.output, output, side, live, index, context);
+    auto bytes = JoinBuildBytes(build.output.rows, live.bytes, kind, side, !keys.empty(), context);
     int64_t window = 0;
     if (Traits(kind).one_row) {
       // The repeated values are allocated before preparing the probe.
-      bytes = SaturatedEstimate(bytes + (Int128{std::max<int64_t>(batch_size, 1)} * live.bytes));
+      const auto batch = std::max<int64_t>(batch_size, 1);
+      const Int128 repeated = Int128{batch} * live.bytes;
+      const auto table = bytes;
+      bytes = SaturatedEstimate(table + repeated);
+      if (context.trace != nullptr) {
+        context.trace->Decision("cost", "broadcast_memory", TraceOutcome::kApplied,
+                                "repeated_values",
+                                {{"candidate", context.candidate},
+                                 {"operator", index},
+                                 {"batch_size", batch},
+                                 {"width", live.bytes},
+                                 {"table_bytes", table},
+                                 {"repeated_bytes", SaturatedEstimate(repeated)},
+                                 {"build_bytes", bytes}});
+      }
     } else {
       window = JoinProbeBytes(probe.output.rows, output.rows, live.bytes, kind, side, !keys.empty(),
-                              batch_size);
+                              batch_size, context);
     }
     return {.output = output,
             .cost = SaturatedEstimate(Int128{left.cost} + right.cost + step),
-            .memory = CombineJoinMemory(build.memory, probe.memory, bytes, window)};
+            .memory = CombineJoinMemory(build.memory, probe.memory, bytes, window, context)};
   }
 };
 
@@ -336,25 +472,62 @@ struct Problem {
     for (const auto& op : region.joins) {
       const auto& join = op.node();
       Operation operation{.kind = join.kind, .has_residual = !join.residual.empty()};
+      const auto reject = [&](JoinSearchReason reason, std::size_t item) {
+        if (trace != nullptr) {
+          std::string_view field = "residual";
+          if (reason == JoinSearchReason::kUnsupportedKey) {
+            field = "key";
+          } else if (reason == JoinSearchReason::kCrossProduct) {
+            field = "residuals";
+          }
+          trace->Decision("cost", "directed_proof", TraceOutcome::kRejected,
+                          JoinSearchReasonName(reason),
+                          {{"operator", operations.size()},
+                           {"node_id", trace->NodeId(op.original)},
+                           {"left", op.left},
+                           {"right", op.right},
+                           {field, item}});
+        }
+        return reason;
+      };
       for (const auto& key : join.keys) {
         auto edge = inputs.Key(region, key);
         if (!edge) {
-          return JoinSearchReason::kUnsupportedKey;
+          return reject(JoinSearchReason::kUnsupportedKey, operation.keys.size());
         }
         const auto sources = JoinVertex(edge->a) | JoinVertex(edge->b);
         operation.reads |= sources;
         // Earlier outer joins can invalidate a scan's non-NULL proof.
         if (!key.null_equal || (padded & sources) == 0) {
-          inputs.SetDomains(*edge);
+          inputs.SetDomains(*edge, trace);
+        } else if (trace != nullptr) {
+          trace->Decision("cost", "directed_proof", TraceOutcome::kSkipped, "padded_null_equal",
+                          {{"operator", operations.size()},
+                           {"key", operation.keys.size()},
+                           {"left_key", std::to_underlying(edge->a_key)},
+                           {"right_key", std::to_underlying(edge->b_key)},
+                           {"sources", sources},
+                           {"padded", padded & sources}});
         }
         if (join.kind == JoinKind::kNullAwareAnti) {
           // A filter or a join on the matching side may remove the NULL.
-          operation.witness_has_null = op.right == JoinVertex(edge->b) &&
-                                       std::holds_alternative<ScanNode>(*region.inputs[edge->b]) &&
-                                       inputs.Column(edge->b_key).nullable_scan.has_value();
-          if ((padded & JoinVertex(edge->a)) == 0 &&
-              std::holds_alternative<ScanNode>(*region.inputs[edge->a])) {
+          const bool raw_witness = op.right == JoinVertex(edge->b) &&
+                                   std::holds_alternative<ScanNode>(*region.inputs[edge->b]);
+          operation.witness_has_null =
+              raw_witness && inputs.Column(edge->b_key).nullable_scan.has_value();
+          const bool raw_probe = (padded & JoinVertex(edge->a)) == 0 &&
+                                 std::holds_alternative<ScanNode>(*region.inputs[edge->a]);
+          if (raw_probe) {
             operation.nullable_probe = inputs.Column(edge->a_key).nullable_scan;
+          }
+          if (trace != nullptr) {
+            trace->Decision("cost", "directed_proof", TraceOutcome::kApplied, "null_evidence",
+                            {{"operator", operations.size()},
+                             {"raw_witness", raw_witness},
+                             {"witness_has_null", operation.witness_has_null},
+                             {"raw_probe", raw_probe},
+                             {"padded_probe", (padded & JoinVertex(edge->a)) != 0},
+                             {"probe_fraction_known", operation.nullable_probe.has_value()}});
           }
         }
         operation.crossing.push_back(operation.keys.size());
@@ -365,10 +538,10 @@ struct Problem {
         const auto& expr = join.residual[i];
         const auto proof = CheckJoinExpression(expr, op.original, JoinExpression::kResidual, trace);
         if (proof == ReorderProof::kVolatile) {
-          return JoinSearchReason::kVolatileExpression;
+          return reject(JoinSearchReason::kVolatileExpression, i);
         }
         if (proof == ReorderProof::kUnsafe) {
-          return JoinSearchReason::kUnsafeResidual;
+          return reject(JoinSearchReason::kUnsafeResidual, i);
         }
         const auto& residual = op.residuals[i];
         operation.reads |= residual.reads;
@@ -377,7 +550,18 @@ struct Problem {
       }
       // Separate single-side terms cannot connect a Cartesian product.
       if (join.kind == JoinKind::kInner && !connected) {
-        return JoinSearchReason::kCrossProduct;
+        return reject(JoinSearchReason::kCrossProduct, join.residual.size());
+      }
+      if (trace != nullptr) {
+        const std::string_view reason = connected ? "residual_connects" : "directed";
+        trace->Decision("cost", "directed_proof", TraceOutcome::kApplied,
+                        !join.keys.empty() ? "keyed" : reason,
+                        {{"operator", operations.size()},
+                         {"node_id", trace->NodeId(op.original)},
+                         {"left", op.left},
+                         {"right", op.right},
+                         {"keys", join.keys.size()},
+                         {"residuals", join.residual.size()}});
       }
       if (Traits(join.kind).pads_left) {
         padded |= op.left;
@@ -422,7 +606,7 @@ struct Problem {
     }
   }
 
-  Plan InputPlan(int64_t batch_size) const {
+  Plan InputPlan(int64_t batch_size, PlannerTrace* trace) const {
     std::vector<Plan> plans(std::size_t{1} << region.inputs.size());
     for (std::size_t i = 0; i < region.inputs.size(); ++i) {
       plans[JoinVertex(i)].output = {.visible = JoinVertex(i), .rows = inputs.relations[i].rows};
@@ -432,7 +616,9 @@ struct Problem {
       const auto& left = plans[op.left];
       const auto& right = plans[op.right];
       const auto side = operations[i].Executable(op.node().build, right.output.streaming);
-      plans[op.left | op.right] = operations[i].Combine(left, right, side, i, payload, batch_size);
+      plans[op.left | op.right] =
+          operations[i].Combine(left, right, side, i, payload, batch_size,
+                                {.trace = trace, .left = op.left, .right = op.right});
     }
     return plans.back();
   }
@@ -442,6 +628,7 @@ struct Choice {
   Plan plan;
   std::size_t index = 0;  // input for a leaf, operator otherwise
   BuildSide build = BuildSide::kRight;
+  BuildSide proposed = BuildSide::kRight;  // Before executable constraints, for reconstruction.
   bool reversed = false;
   std::size_t id = 0;  // Region-local trace identity. Only output properties order the memo.
   const Choice* left = nullptr;
@@ -492,17 +679,19 @@ struct Search {
       }
     };
     const auto [first, last] = entries.equal_range(choice);
-    const auto dominates = [&](const Plan& a, const Plan& b) {
-      return DominatesJoinOrder(a.cost, a.memory, b.cost, b.memory, limits.memory_limit);
+    const auto dominates = [&](const Choice& a, const Choice& b) {
+      return DominatesJoinOrder(a.plan.cost, a.plan.memory, b.plan.cost, b.plan.memory,
+                                limits.memory_limit,
+                                {.trace = trace, .candidate = a.id, .other = b.id});
     };
     const auto better = std::ranges::find_if(
-        first, last, [&](const Choice& other) { return dominates(other.plan, choice.plan); });
+        first, last, [&](const Choice& other) { return dominates(other, choice); });
     if (better != last) {
       observe(TraceOutcome::kRejected, "dominated", better->id);
       return true;
     }
     for (auto it = first; it != last;) {
-      if (dominates(choice.plan, it->plan)) {
+      if (dominates(choice, *it)) {
         if (trace != nullptr) {
           trace->Search("dphyp", "evict", TraceOutcome::kApplied, "dominated",
                         {{"set", set}, {"candidate", it->id}, {"dominated_by", choice.id}});
@@ -586,9 +775,16 @@ struct Search {
             reject(b != problem.region.joins[i].right ? "split_witness" : "live_witness");
             continue;
           }
-          const auto side = op.Build(x, y, ratio);
-          const auto plan =
-              op.Combine(left.plan, right.plan, side, i, problem.payload, limits.batch_size);
+          const auto proposed = ChooseBuildSide(x.rows, y.rows, op.Threshold(ratio), trace);
+          const auto side = op.Executable(proposed, y.streaming);
+          // Retain consumes the next candidate ID even when the candidate loses.
+          const JoinCostTrace context{
+              .trace = trace, .left = a, .right = b, .candidate = next_id + 1};
+          if (trace != nullptr) {
+            op.TraceBuild(*trace, x, y, ratio, i, context.candidate, proposed, side, false);
+          }
+          const auto plan = op.Combine(left.plan, right.plan, side, i, problem.payload,
+                                       limits.batch_size, context);
           if ((a | b) == memo.size() - 1) {
             ++result.complete_orders;
           }
@@ -596,6 +792,7 @@ struct Search {
                       {.plan = plan,
                        .index = i,
                        .build = side,
+                       .proposed = proposed,
                        .reversed = reversed,
                        .left = &left,
                        .right = &right},
@@ -640,7 +837,8 @@ struct Search {
       ANTB1_CHECK(choice.plan.output.used == JoinVertex(n - 1) - 1);
       if (best == nullptr ||
           BetterJoinOrder(choice.plan.cost, choice.plan.memory.peak, best->plan.cost,
-                          best->plan.memory.peak, limits.memory_limit)) {
+                          best->plan.memory.peak, limits.memory_limit,
+                          {.trace = trace, .candidate = choice.id, .other = best->id})) {
         best = &choice;
       }
     }
@@ -657,6 +855,7 @@ struct Search {
 
 struct Winner {
   const Problem& problem;
+  int64_t ratio;
   PlannerTrace* trace;
   JoinMask leaves = 0;
   JoinMask used = 0;
@@ -698,8 +897,11 @@ struct Winner {
       }));
     }
     if (trace != nullptr) {
+      op.TraceBuild(*trace, choice.left->plan.output, choice.right->plan.output, ratio,
+                    choice.index, choice.id, choice.proposed, choice.build, true);
       trace->Decision("dphyp", "reconstruct", TraceOutcome::kApplied, "executable_build",
-                      {{"operator", choice.index},
+                      {{"candidate", choice.id},
+                       {"operator", choice.index},
                        {"reversed", choice.reversed},
                        {"build_left", choice.build == BuildSide::kLeft},
                        {"rows", choice.plan.output.rows.value_or(-1)},
@@ -741,7 +943,7 @@ DirectedJoinResult SearchDirectedRegion(const LogicalNodePtr& root, const JoinRe
     return result;
   }
   result.hyperedges = problem.graph.size();
-  const auto input = problem.InputPlan(limits.batch_size);
+  const auto input = problem.InputPlan(limits.batch_size, trace);
   result.input_cost = input.cost;
   result.input_peak_bytes = input.memory.peak;
   if (trace != nullptr) {
@@ -760,8 +962,9 @@ DirectedJoinResult SearchDirectedRegion(const LogicalNodePtr& root, const JoinRe
     result.best_cost = best->plan.cost;
     result.best_peak_bytes = best->plan.memory.peak;
     if (BetterJoinOrder(result.best_cost, result.best_peak_bytes, result.input_cost,
-                        result.input_peak_bytes, limits.memory_limit)) {
-      Winner winner{.problem = problem, .trace = trace};
+                        result.input_peak_bytes, limits.memory_limit,
+                        {.trace = trace, .candidate = best->id})) {
+      Winner winner{.problem = problem, .ratio = build_side_ratio, .trace = trace};
       auto tree = winner.Build(*best);
       ANTB1_CHECK(winner.leaves == search.memo.size() - 1);
       ANTB1_CHECK(winner.used == JoinVertex(region.joins.size()) - 1);

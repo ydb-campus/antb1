@@ -35,7 +35,7 @@ from your checkout. The viewer reads it on your machine, with no server, network
 | --- | --- |
 | `--trace summary` | Attempts, pass outcomes, skips, timings, trials, physical builds and runs |
 | `--trace decisions` | Also reasons and evidence at instrumented sites from binding to runtime |
-| `--trace search` | Also individual graph vertices, hyperedges, conflicts, splits and memo choices |
+| `--trace search` | Also graph vertices, hyperedges, conflicts, splits, candidate calculations and memo choices |
 | `--trace-plans none\|changed\|all` | No snapshots by default, initial and replaced roots plus final, or references on every pass |
 | `--trace-full` | Add private EXPLAIN labels to snapshots. Requires `changed` or `all` |
 | `--trace-out FILE` | Write JSON Lines. Required with `--format json` and `bench` |
@@ -60,8 +60,10 @@ physical planning and execution. Inspect the phase to distinguish them.
 | Why did the comparison change? | `binding` | `number_kind`, `common_type`, `integer_range`, `move_guard`, `implied_list` |
 | Did arithmetic fold or stay for execution? | `arithmetic` | `constant_order`, `arithmetic_fold`, `identity` |
 | Which subquery did the binder build or reuse? | `binding` | `subquery_shape`, `subquery_kind`, `subquery_reuse`, `subquery_build` |
-| Why that initial join order? | `binding` | `order_policy`, `initial_order`, `join_step`, `refine_build`, `rebind_dpccp` |
-| What supported the estimate? | `statistics` | `input_rows`, `predicate_rows`, `key_domain`, `key_overlap` |
+| Why that initial join order? | `binding` | `initial_order`, `component_order`, `dpccp_orientation`, `join_step`, `refine_build`, `rebind_dpccp` |
+| What supported the estimate? | `statistics` | `input_rows`, `column_domain`, `key_domains`, `overlap_scan`, `key_overlap` |
+| Which predicates reduced the count? | `statistics` | `selectivity`, `filter_factor`, `filter_rows`, `operator_rows` |
+| How many groups or join rows survived? | `statistics`, `cost` | `group_key`, `group_rows`, `subset_rows`, `join_rows`, `witness_rows`, `directed_rows` |
 | What replaced the correlated subquery? | `unnest` | `dependent_join`, `membership`, `join_back`, `rollback`, `unnest_refusal` |
 | Which proof allowed the replacement? | `unnest` | `descent`, `lift_conjunct`, `empty_proof`, `key_restriction`, `unnest_proof` |
 | Why was a UNION arm retained? | `rewrite` | `push_union`, `arm_proof`, `branch_truth`, `union_branch`, `empty_union` |
@@ -70,7 +72,10 @@ physical planning and execution. Inspect the phase to distinguish them.
 | Why did a join move or change kind? | `rewrite` | `left_to_inner`, `anti_join`, `reassociate_left`, `reassociate_anti`, `preserve_output` |
 | Was the region eligible and did it win? | `dphyp` | `barrier`, `enumerator`, `region` |
 | Where was an alternative lost? | `dphyp`, with `search` | `vertex`, `hyperedge`, `conflict`, `split`, `memo`, `evict`, `winner` |
-| Why did a partial aggregate move? | `placement` | `partial_legality`, `partial_cost`, `exchange_aggregates`, `union_split` |
+| What did the join cost? | `cost` | `build_side`, `work`, `inner_step`, `directed_build`, `directed_work` |
+| Did memory change the winner? | `cost` | `memory_bound`, `build_memory`, `probe_memory`, `peak_memory`, `memory_dominance`, `preference` |
+| Why did a partial aggregate move? | `placement` | `partial_legality`, `lookup_slice`, `grouping_width`, `partial_cost`, `exchange_aggregates` |
+| Why split aggregation across UNION arms? | `placement` | `union_states`, `union_arm_cost`, `union_split`, `union_pre_sum` |
 | How did the physical tree differ? | `physical` | `scan_filters`, `pipeline`, `join_build`, `materialize`, `group_layout`, `operator` |
 | What happened to that implementation? | `runtime` | `guard`, `local_retry`, `part_retry`, `adaptive`, `cardinality`, `drain` |
 | Which attempt reached the caller? | `execution` | `run`, `retry`, `replan`. Check the final `statement.finish` too |
@@ -101,6 +106,49 @@ pixi run antb1 explain --table t=build/dev/fixtures/edge.parquet \
 For a rejected `preserve_output` decision, `node_id` identifies the retained root and
 `evidence.candidate_id` references the discarded snapshot when captured. A zero value means there
 is no snapshot link. The logical pass still ends on the retained tree.
+
+### Read a group estimate
+
+For `statistics.group_key` with reason `estimated_domain`, `domain` is the estimated number of
+distinct non-null values. Multiply the running product by `factor` to get `groups`. A key with
+only NULLs has domain zero and contributes a factor of one. For example, domains of three and
+zero give three groups before the input row cap in `statistics.group_rows`.
+
+When `statistics.operator_rows` reports `evidence.node_id` of zero, the estimator received a root
+by reference and has no node link for it. The row estimate is still in the event.
+
+### Explain a join order under a memory limit
+
+Start with `--trace decisions` and find the region at step 15. To isolate the final comparison,
+add `--trace-rule preference`. The planner prefers an order that fits. When both orders fit or both
+exceed the limit, lower work wins. Equal work keeps the incumbent.
+
+In the [four-input planner test](../src/plan/tests/inner_join_search_test.cc), the input order costs
+1,490 units of work and peaks at 6,176 bytes. The alternative costs 1,580 and peaks at 6,160 bytes.
+With a limit of 6,160 bytes, `cost.preference` reports `only_candidate_fits`. Follow the estimates
+in the unfiltered recording to see where the extra 16 bytes came from.
+
+1. Compare `cost.inner_step` events for `input` and `reconstructed`. Each adds `step_cost` to both
+   child costs. The preceding `cost.work` breaks down the charge in rows or bytes. For a directed join,
+   inspect `directed_work` and `directed_build` for the operator's charges and build restrictions.
+   A restriction can agree with the proposed side. Compare `proposed_left` and `build_left` to see
+   whether it changed the choice.
+2. Check `cost.peak_memory` on the same split. Its reason identifies the stage that set the peak.
+   A child can retain memory after its peak has passed. Check which bytes overlap the next build
+   or the probe window before adding estimates from different steps.
+3. Use `--trace search` to inspect rejected alternatives. In a memory-aware search, match positive
+   `candidate` IDs with `dphyp.memo` in the same attempt, trial and region. Zero means no memo link.
+   `cost.memory_dominance` explains when one partial order can replace another. A work-only search
+   compares splits directly in `dphyp.memo`. Check `cost.memory_bound` and `cost.reprice` for shortcuts.
+
+Each cost model emits `subset_key`, `subset_input` and `subset_rows` only when it first computes
+a subset. With `--trace decisions`, you can see those calculations when pricing the input or
+rebuilding the winner. If candidate search already filled the cache, reconstruction reuses the
+estimate silently. Use `--trace search` to see how DPhyp or DPccp priced the candidates.
+
+Search and execution can use different cardinalities. `join_rows` uses the strongest crossing divisor
+for one executable join. Its `a_column` and `b_column` follow the stored edge even when a candidate
+swaps left and right. A uniform estimate uses one representative key. No raw key values are recorded.
 
 ## Compare traces with DuckDB
 

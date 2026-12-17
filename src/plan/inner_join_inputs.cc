@@ -7,6 +7,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -17,6 +18,7 @@
 #include "antb1/common/narrow.h"
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/optimizer.h"
+#include "antb1/plan/planner_trace.h"
 #include "antb1/plan/types.h"
 
 #include "compute_safety.h"
@@ -102,6 +104,13 @@ struct InputBuilder {
         const auto& [range, domain] = estimates.Column(scan.table, field);
         info.domain = domain;
         info.non_null = range.exact && rows == range.non_null;
+        if (trace != nullptr) {
+          trace->Decision("statistics", "input_domain", TraceOutcome::kApplied, "scan",
+                          {{"column", std::to_underlying(id)},
+                           {"field", field},
+                           {"domain", domain.value_or(-1)},
+                           {"non_null", info.non_null}});
+        }
         if (range.exact && rows && range.non_null < *rows) {
           info.nullable_scan = NullableKey{.non_null = range.non_null, .rows = *rows};
         }
@@ -151,9 +160,19 @@ struct InputBuilder {
       CollectColumnIds(*expr, reads);
       const ColumnId id = compute->ids[i];
       out.columns[id].column = {.id = id, .name = expr->name, .type = expr->type};
-      if (const auto* source = DomainSource(expr.get()); source != nullptr && keys.contains(id)) {
-        keys.insert(source->id);
-        copies.emplace_back(id, source->id);
+      if (keys.contains(id)) {
+        const auto* source = DomainSource(expr.get());
+        if (source != nullptr) {
+          keys.insert(source->id);
+          copies.emplace_back(id, source->id);
+        }
+        if (trace != nullptr) {
+          trace->Decision("statistics", "input_domain",
+                          source != nullptr ? TraceOutcome::kApplied : TraceOutcome::kSkipped,
+                          source != nullptr ? "copy_or_widen" : "computed_value",
+                          {{"column", std::to_underlying(id)},
+                           {"source", source != nullptr ? std::to_underlying(source->id) : 0}});
+        }
       }
     }
     if (!Input(*compute->input)) {
@@ -241,6 +260,11 @@ struct InputBuilder {
         column.column.id = group->key_ids[i];
         column.domain = source->second.domain;
         column.non_null = source->second.non_null;
+        if (trace != nullptr) {
+          trace->Decision("statistics", "input_domain", TraceOutcome::kApplied, "group_key",
+                          {{"column", std::to_underlying(column.column.id)},
+                           {"source", std::to_underlying(key.id)}});
+        }
       }
     }
     out.relations.push_back({.rows = estimates.Rows(root)});
@@ -271,13 +295,26 @@ std::optional<JoinEdge> InnerInputs::Key(const JoinRegion& region, const JoinKey
                   .null_equal = key.null_equal};
 }
 
-void InnerInputs::SetDomains(JoinEdge& key) const {
+void InnerInputs::SetDomains(JoinEdge& key, PlannerTrace* trace) const {
   const auto& a = Column(key.a_key);
   const auto& b = Column(key.b_key);
   // Non-NULL domains alone cannot rule out matches between two NULLs.
-  if (!key.null_equal || a.non_null || b.non_null) {
+  const bool use = !key.null_equal || a.non_null || b.non_null;
+  if (use) {
     key.a_domain = a.domain;
     key.b_domain = b.domain;
+  }
+  if (trace != nullptr) {
+    const std::string_view proof = use ? "non_null_input" : "nulls_can_match";
+    trace->Search("statistics", "key_domains",
+                  use ? TraceOutcome::kApplied : TraceOutcome::kSkipped,
+                  key.null_equal ? proof : "ordinary",
+                  {{"left_column", std::to_underlying(key.a_key)},
+                   {"right_column", std::to_underlying(key.b_key)},
+                   {"left_non_null", a.non_null},
+                   {"right_non_null", b.non_null},
+                   {"left_domain", a.domain.value_or(-1)},
+                   {"right_domain", b.domain.value_or(-1)}});
   }
 }
 

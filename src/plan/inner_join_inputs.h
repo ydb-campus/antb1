@@ -35,7 +35,7 @@ struct InnerInputs {
 
   [[nodiscard]] const InnerColumn& Column(ColumnId source) const;
   [[nodiscard]] std::optional<JoinEdge> Key(const JoinRegion& region, const JoinKey& key) const;
-  void SetDomains(JoinEdge& key) const;
+  void SetDomains(JoinEdge& key, PlannerTrace* trace = nullptr) const;
   // Restore the output contract at the boundary of a reordered region, then
   // refresh demand and resolve the positions of all reads.
   [[nodiscard]] LogicalNodePtr Restore(const JoinRegion& region, const LogicalNodePtr& original,

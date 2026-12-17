@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "antb1/common/int128.h"
+#include "antb1/common/narrow.h"
 #include "antb1/plan/planner_trace.h"
 
 #include "join_statistics.h"
@@ -62,13 +63,13 @@ std::optional<ColumnId> ThroughProjects(const LogicalNode* node, ColumnId id) {
 }
 
 // Use a table-wide bound including NULL. A single part's dictionary hint cannot bound an arm.
-std::optional<int64_t> GroupDomain(const LogicalNodePtr& input, ColumnId id) {
+std::optional<int64_t> GroupDomain(const LogicalNodePtr& input, ColumnId id, PlannerTrace* trace) {
   const auto column = ThroughProjects(input.get(), id);
   if (!column.has_value()) {
     return std::nullopt;
   }
   std::array<ScanKeyDomain, 1> source;
-  EachDistinctValues(*input, std::array{*column}, source);
+  EachDistinctValues(*input, std::array{*column}, source, trace);
   return source.front().max_values;
 }
 
@@ -136,7 +137,7 @@ struct Candidate {
   int64_t rows;
 };
 
-std::optional<Candidate> Find(const GroupAggregateNode& group) {
+std::optional<Candidate> Find(const GroupAggregateNode& group, PlannerTrace* trace) {
   const auto* compute = std::get_if<ComputeNode>(group.input.get());
   const auto* join =
       std::get_if<JoinNode>(compute != nullptr ? compute->input.get() : group.input.get());
@@ -153,7 +154,7 @@ std::optional<Candidate> Find(const GroupAggregateNode& group) {
     return std::nullopt;
   }
   const auto build_rows = dim->table->exact_row_count();
-  const auto groups = GroupDomain(build, group.keys[0].id);
+  const auto groups = GroupDomain(build, group.keys[0].id, trace);
   if (!build_rows || *build_rows <= 0 || !groups.has_value()) {
     return std::nullopt;
   }
@@ -185,16 +186,38 @@ std::optional<Candidate> Find(const GroupAggregateNode& group) {
   return candidate;
 }
 
-bool FitsStates(const BindOptions& options, int64_t groups, std::size_t columns) {
+// An arm index identifies a pre-sum. The split check covers all arms together.
+bool FitsStates(const BindOptions& options, int64_t groups, std::size_t columns, int64_t arm = -1) {
   if (!options.memory_limit.has_value()) {
+    if (options.trace != nullptr) {
+      options.trace->Decision("placement", "union_states", TraceOutcome::kSkipped, "unlimited",
+                              {{"arm", arm}, {"groups", groups}, {"columns", columns}});
+    }
     return true;
   }
   // The scheduler holds at most four parts per worker, plus the branch and final tables.
   // Reserve room for hash slots, keys, validity, aggregate state and table growth. The rest
   // of the budget covers the join and batches; their actual sizes are charged at execution.
-  const Int128 bytes =
-      (Int128{128} + (64 * Int128{columns})) * groups * ((4 * Int128{options.threads}) + 2);
-  return bytes <= *options.memory_limit / 2;
+  const Int128 per_group = Int128{128} + (64 * Int128{columns});
+  const Int128 tables = (4 * Int128{options.threads}) + 2;
+  const Int128 bytes = per_group * groups * tables;
+  const auto budget = *options.memory_limit / 2;
+  const bool fits = bytes <= budget;
+  if (options.trace != nullptr) {
+    options.trace->Decision("placement", "union_states",
+                            fits ? TraceOutcome::kApplied : TraceOutcome::kRejected,
+                            fits ? "within_budget" : "over_budget",
+                            {{"arm", arm},
+                             {"groups", groups},
+                             {"columns", columns},
+                             {"threads", options.threads},
+                             {"tables", SaturatedEstimate(tables)},
+                             {"bytes_per_group", SaturatedEstimate(per_group)},
+                             {"required_bytes", SaturatedEstimate(bytes)},
+                             {"memory_limit", *options.memory_limit},
+                             {"budget", budget}});
+  }
+  return fits;
 }
 
 bool WorthSplitting(const Candidate& c, const BindOptions& options) {
@@ -204,6 +227,7 @@ bool WorthSplitting(const Candidate& c, const BindOptions& options) {
                               {{"groups", c.groups},
                                {"threads", options.threads},
                                {"batch_size", options.batch_size},
+                               {"group_limit", std::min<int64_t>(65536, options.batch_size) / 4},
                                {"memory_limit", options.memory_limit.value_or(-1)}});
     }
     return false;
@@ -220,17 +244,35 @@ bool WorthSplitting(const Candidate& c, const BindOptions& options) {
   // Units of probe rows: charge a build row or a serial state merge four units and a task 1024.
   // Fold the largest-part limit into the quotient rather than rounding the effective workers.
   const int workers = std::min(options.threads, 4);
-  const Int128 keep = c.rows + (Int128{4} * c.build_rows);
+  const Int128 build = Int128{4} * c.build_rows;
+  const Int128 keep = c.rows + build;
   Int128 split = 0;
+  std::size_t priced = 0;
   for (const auto& arm : c.arms) {
     // Even an empty arm may open its join build.
-    split += Int128{4} * c.build_rows;
-    if (arm.parts > 0) {
-      const int64_t lanes = std::min<int64_t>(workers, arm.parts);
-      const Int128 probe = std::max<Int128>(arm.largest, (Int128{arm.rows} + lanes - 1) / lanes);
-      split +=
-          probe + (Int128{4} * (arm.parts + Int128{1}) * c.groups) + (Int128{1024} * arm.parts);
+    const int64_t lanes = std::min<int64_t>(workers, arm.parts);
+    const Int128 balanced = lanes > 0 ? (Int128{arm.rows} + lanes - 1) / lanes : 0;
+    const Int128 probe = std::max<Int128>(arm.largest, balanced);
+    const Int128 merge = lanes > 0 ? Int128{4} * (arm.parts + Int128{1}) * c.groups : 0;
+    const Int128 tasks = Int128{1024} * arm.parts;
+    split += build + probe + merge + tasks;
+    if (options.trace != nullptr) {
+      const std::string_view limit = arm.largest > balanced ? "largest_part" : "balanced";
+      options.trace->Decision("placement", "union_arm_cost", TraceOutcome::kApplied,
+                              lanes > 0 ? limit : "empty_arm",
+                              {{"arm", priced},
+                               {"rows", arm.rows},
+                               {"parts", arm.parts},
+                               {"lanes", lanes},
+                               {"largest_part", arm.largest},
+                               {"balanced_rows", SaturatedEstimate(balanced)},
+                               {"build_cost", SaturatedEstimate(build)},
+                               {"probe_cost", SaturatedEstimate(probe)},
+                               {"merge_cost", SaturatedEstimate(merge)},
+                               {"task_cost", SaturatedEstimate(tasks)},
+                               {"running_cost", SaturatedEstimate(split)}});
     }
+    ++priced;
     if (split > keep) {
       break;
     }
@@ -243,6 +285,11 @@ bool WorthSplitting(const Candidate& c, const BindOptions& options) {
                             worth ? "lower_cost" : loss,
                             {{"keep_cost", SaturatedEstimate(keep)},
                              {"split_cost", SaturatedEstimate(split)},
+                             {"rows", c.rows},
+                             {"build_rows", c.build_rows},
+                             {"max_split_cost", SaturatedEstimate((4 * keep) / 5)},
+                             {"priced_arms", priced},
+                             {"stopped_early", priced < c.arms.size()},
                              {"workers", workers},
                              {"groups", c.groups},
                              {"arms", c.arms.size()}});
@@ -350,8 +397,8 @@ LogicalNodePtr PreSum(const Candidate& c, const BindOptions& options, ColumnId& 
     const auto& input = c.branches.inputs[i];
     const auto& columns = c.branches.columns[i];
     const auto& arm_key = columns[*key_slot];
-    const auto domain = GroupDomain(input, arm_key.id);
-    if (!domain || !FitsStates(options, *domain, measures.size())) {
+    const auto domain = GroupDomain(input, arm_key.id, options.trace);
+    if (!domain || !FitsStates(options, *domain, measures.size(), Narrow<int64_t>(i))) {
       if (options.trace != nullptr) {
         options.trace->Decision("placement", "union_pre_sum", TraceOutcome::kRejected,
                                 domain ? "state_budget" : "unknown_domain",
@@ -454,7 +501,7 @@ LogicalNodePtr RewriteUnionAggregates(const LogicalNodePtr& root, const BindOpti
   }
   auto here = changed ? WithInputs(*root, std::move(inputs)) : root;
   if (const auto* group = std::get_if<GroupAggregateNode>(here.get())) {
-    const auto c = Find(*group);
+    const auto c = Find(*group, options.trace);
     if (options.trace != nullptr) {
       options.trace->Decision(
           "placement", "union_candidate", c ? TraceOutcome::kApplied : TraceOutcome::kSkipped,

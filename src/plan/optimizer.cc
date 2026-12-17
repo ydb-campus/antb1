@@ -400,7 +400,7 @@ LogicalNodePtr PlaceScalarEqualityOnBuild(const LogicalNodePtr& node, PlannerTra
   auto& probe = build_left ? join.right : join.left;
   JoinNode one_row = *scalar;
   one_row.left = std::move(build);
-  one_row.estimate = EstimateRows(*one_row.left);
+  one_row.estimate = EstimateRows(*one_row.left, trace);
   FilterNode selection = *filter;
   selection.input = Make(std::move(one_row));
   build = Make(std::move(selection));
@@ -445,8 +445,10 @@ std::optional<int64_t> FilteredJoinRows(int64_t probe_rows, const LogicalNode& i
     if (const auto field = field_of(predicate.column->id)) {
       const auto range = estimates.Range(scan->table, *field);
       if (range.exact) {
-        kept = std::min(kept, PredicateRows(*rows, predicate, range,
-                                            ColumnDomain(*scan->table, *field, range)));
+        kept = std::min(kept,
+                        PredicateRows(*rows, predicate, range,
+                                      ColumnDomain(*scan->table, *field, range, estimates.trace()),
+                                      estimates.trace()));
       }
     }
   }
@@ -466,7 +468,7 @@ std::optional<int64_t> AntiSurvivorEstimate(const JoinNode& anti, int64_t probe_
   for (const JoinKey& key : anti.keys) {
     keys.push_back(key.left.id);
   }
-  const auto domain = DistinctValues(*anti.left, keys);
+  const auto domain = DistinctValues(*anti.left, keys, estimates.trace());
   const auto build_rows = estimates.Rows(*anti.right);
   if (!domain || !build_rows || *domain <= *build_rows || *build_rows < 0) {
     return std::nullopt;
@@ -526,7 +528,7 @@ LogicalNodePtr ReassociateNullRejectedLeftJoin(const LogicalNodePtr& node, RowEs
                  "not_padded_key");
     return current;
   }
-  const auto domain = DistinctValues(*outer->right, std::span(&id, 1));
+  const auto domain = DistinctValues(*outer->right, std::span(&id, 1), trace);
   const auto build_rows = estimates.Rows(*outer->right);
   const auto preserved_rows = estimates.Rows(*outer->left);
   const auto unfiltered_dimension_rows = estimates.Rows(*dimension);
@@ -545,8 +547,9 @@ LogicalNodePtr ReassociateNullRejectedLeftJoin(const LogicalNodePtr& node, RowEs
   // An extra pass over B must buy a smaller hash build. Bound that build during execution,
   // since skew and duplicates can invalidate the estimate from the column's range.
   const int64_t build_limit = std::min(*build_rows, *preserved_rows) / 2;
-  const bool smaller = reduced && *reduced <= build_limit &&
-                       ChooseBuildSide(preserved_rows, reduced, build_ratio) == BuildSide::kRight;
+  const bool smaller =
+      reduced && *reduced <= build_limit &&
+      ChooseBuildSide(preserved_rows, reduced, build_ratio, trace) == BuildSide::kRight;
   if (trace != nullptr && trace->WantsDecisions()) {
     trace->Decision("rewrite", "reassociate_null_rejected_left",
                     smaller ? TraceOutcome::kApplied : TraceOutcome::kRejected,
@@ -563,7 +566,8 @@ LogicalNodePtr ReassociateNullRejectedLeftJoin(const LogicalNodePtr& node, RowEs
   (outer_on_left ? below.left : below.right) = outer->right;
   below.left_input_estimate = outer_on_left ? build_rows : dimension_rows;
   below.right_input_estimate = outer_on_left ? dimension_rows : build_rows;
-  below.build = ChooseBuildSide(below.left_input_estimate, below.right_input_estimate, build_ratio);
+  below.build =
+      ChooseBuildSide(below.left_input_estimate, below.right_input_estimate, build_ratio, trace);
   below.estimate = reduced;
   below.needed_above.clear();
   JoinNode above = *outer;
@@ -676,7 +680,8 @@ LogicalNodePtr SimplifyFilteredLeftJoins(const LogicalNodePtr& node, RowEstimate
       }
     }
   }
-  inner.build = ChooseBuildSide(inner.left_input_estimate, inner.right_input_estimate, build_ratio);
+  inner.build =
+      ChooseBuildSide(inner.left_input_estimate, inner.right_input_estimate, build_ratio, trace);
   if (trace != nullptr && trace->WantsDecisions()) {
     trace->Decision("rewrite", "left_to_inner", TraceOutcome::kApplied, "null_rejected",
                     {{"node_id", trace->NodeId(node)},
@@ -789,8 +794,8 @@ LogicalNodePtr ReassociatePreservedJoins(const LogicalNodePtr& node, JoinKind ki
     if (dimension_rows) {
       (outer_on_left ? below.right_input_estimate : below.left_input_estimate) =
           estimates.FilteredScanRows(*dimension, *dimension_rows);
-      below.build =
-          ChooseBuildSide(below.left_input_estimate, below.right_input_estimate, build_ratio);
+      below.build = ChooseBuildSide(below.left_input_estimate, below.right_input_estimate,
+                                    build_ratio, trace);
     }
   }
   below.estimate = joined;
@@ -1076,7 +1081,7 @@ class ComputeSafety {
     auto [it, inserted] = ranges_.try_emplace({scan->table.get(), field});
     if (inserted) {
       it->second = estimates != nullptr ? estimates->Range(scan->table, field)
-                                        : ColumnRangeOf(*scan->table, field);
+                                        : ColumnRangeOf(*scan->table, field, trace);
     }
     return &it->second;
   }
@@ -3537,7 +3542,7 @@ LogicalNodePtr SharedConsumerFilters::JoinKeyProducer(const SharedSubPlan& group
 
 arrow::Result<LogicalPlan> Optimize(const LogicalPlan& plan, const BindOptions& options,
                                     LogicalPlan* memory_fallback) {
-  RowEstimates estimates;
+  RowEstimates estimates(options.trace);
   return OptimizeBoundPlan(plan, options, memory_fallback, estimates);
 }
 

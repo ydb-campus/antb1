@@ -16,6 +16,8 @@
 
 namespace antb1::plan {
 
+class PlannerTrace;
+
 // Shared by cardinality estimation and costing. Inputs are nonnegative.
 inline int64_t SaturatedEstimate(Int128 count) {
   return Int128ToInt64(count).value_or(std::numeric_limits<int64_t>::max());
@@ -39,7 +41,7 @@ inline Int128 MultiplyEstimate(Int128 a, int64_t b) {
 //   3. else std::nullopt: unknown, which divides nothing in a join estimate (join_cost.cc's
 //      DivisorOf) and gives a predicate its default factor.
 // A table without parts has no value: 0.
-std::optional<int64_t> KeyDomain(const Table& table, int field);
+std::optional<int64_t> KeyDomain(const Table& table, int field, PlannerTrace* trace = nullptr);
 
 // What the parts' footers say about one top-level column over the whole table, as the estimates of
 // ADR 0026 read them: the range of its non-NULL values and how many of its rows are not NULL.
@@ -52,12 +54,13 @@ struct ColumnRange {
 
 // The footer statistics of top-level field `field` of `table` (Table::part_stats). A column whose
 // type has no statistics -- DECIMAL, VARCHAR, DOUBLE (ADR 0021) -- is not exact.
-ColumnRange ColumnRangeOf(const Table& table, int field);
+ColumnRange ColumnRangeOf(const Table& table, int field, PlannerTrace* trace = nullptr);
 
 // KeyDomain's answer for a column whose range has already been read, so that an estimate needing
 // both pays for one walk of the parts rather than two: rule 1 comes from `range` alone, and only a
 // column without exact statistics is walked again for rule 2's distinct-count hints.
-std::optional<int64_t> ColumnDomain(const Table& table, int field, const ColumnRange& range);
+std::optional<int64_t> ColumnDomain(const Table& table, int field, const ColumnRange& range,
+                                    PlannerTrace* trace = nullptr);
 
 // The rows of `rows` that `predicate` keeps, estimated (ADR 0026): from `range` and `domain`
 // (KeyDomain) where the footers have them, and from a documented default factor for every shape
@@ -66,7 +69,7 @@ std::optional<int64_t> ColumnDomain(const Table& table, int field, const ColumnR
 // that the estimate depends on the metadata alone and is the same on every host. Never below 0, and
 // never above `rows`; `rows` must not be negative.
 int64_t PredicateRows(int64_t rows, const Predicate& predicate, const ColumnRange& range,
-                      std::optional<int64_t> domain);
+                      std::optional<int64_t> domain, PlannerTrace* trace = nullptr);
 
 enum class ScanFilterMode { kStrongest, kDistinctDomains };
 
@@ -79,6 +82,9 @@ struct ColumnEstimate {
 // Predicates and plan column IDs belong to individual occurrences, never to the cache.
 class RowEstimates {
  public:
+  explicit RowEstimates(PlannerTrace* trace = nullptr);
+  [[nodiscard]] PlannerTrace* trace() const { return trace_; }
+
   // Range-only callers do not need a second walk for distinct-count hints.
   [[nodiscard]] ColumnRange Range(const std::shared_ptr<Table>& table, int field);
   [[nodiscard]] const ColumnEstimate& Column(const std::shared_ptr<Table>& table, int field);
@@ -97,6 +103,7 @@ class RowEstimates {
   [[nodiscard]] bool overlap_reserved() const { return overlap_parts_left_ < kOverlapParts; }
 
  private:
+  PlannerTrace* trace_;
   struct CachedColumn {
     ColumnEstimate estimate;
     bool domain_read = false;  // A missing hint is also a result.
@@ -123,13 +130,16 @@ class RowEstimates {
 // The product assumes the columns vary independently, which over-states the groups of a correlated
 // pair; over-stating argues *against* a rewrite, so it errs the safe way for this caller. The cap
 // is what keeps it from arguing against one absurdly.
-std::optional<int64_t> DistinctValues(const LogicalNode& node, std::span<const ColumnId> columns);
+std::optional<int64_t> DistinctValues(const LogicalNode& node, std::span<const ColumnId> columns,
+                                      PlannerTrace* trace = nullptr);
 
 // The same product and input-row cap, when the caller already has the individual estimates.
 std::optional<int64_t> GroupCountFromDomains(const LogicalNode& node,
-                                             std::span<const std::optional<int64_t>> domains);
+                                             std::span<const std::optional<int64_t>> domains,
+                                             PlannerTrace* trace = nullptr);
 std::optional<int64_t> GroupCountFromDomains(std::span<const std::optional<int64_t>> domains,
-                                             std::optional<int64_t> rows);
+                                             std::optional<int64_t> rows,
+                                             PlannerTrace* trace = nullptr);
 
 struct ScanKeyDomain {
   const ScanNode* scan = nullptr;
@@ -146,7 +156,8 @@ struct ScanKeyDomain {
 // the scan and grouping bound from the same footer read.
 std::vector<std::optional<int64_t>> EachDistinctValues(const LogicalNode& node,
                                                        std::span<const ColumnId> columns,
-                                                       std::span<ScanKeyDomain> sources = {});
+                                                       std::span<ScanKeyDomain> sources = {},
+                                                       PlannerTrace* trace = nullptr);
 
 // The rows a plan's node outputs, estimated from footer row counts: a Scan's table's, one for an
 // ungrouped Aggregate and a RowCount, its input's for any other single-input node (an upper bound),
@@ -156,6 +167,6 @@ std::vector<std::optional<int64_t>> EachDistinctValues(const LogicalNode& node,
 // two nested dependent joins is rewritten while its left input still holds the inner one, so
 // without that it could not choose a build side at all (ADR 0026). A UnionAll's is the sum of its
 // inputs', saturated at INT64_MAX, and unknown where any input's is.
-std::optional<int64_t> EstimateRows(const LogicalNode& node);
+std::optional<int64_t> EstimateRows(const LogicalNode& node, PlannerTrace* trace = nullptr);
 
 }  // namespace antb1::plan
