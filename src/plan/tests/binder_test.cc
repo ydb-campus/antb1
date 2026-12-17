@@ -67,6 +67,22 @@ TEST_P(BindErrorTest, ReportsKindSpanAndMessage) {
   EXPECT_NE(plan.status().message().find(c.message), std::string::npos) << plan.status().message();
   // kUnsupported is NotImplemented (exit code 4); kBind is Invalid (exit code 1).
   EXPECT_EQ(plan.status().IsNotImplemented(), c.kind == SqlErrorDetail::Kind::kUnsupported);
+
+  // An observer must see the same first failure, including when a nested block or an
+  // earlier capability check refuses the statement before binding the outer SELECT.
+  testing::TraceRecorder sink;
+  PlannerTrace trace(sink);
+  trace.Start();
+  const auto traced = BindSql(c.sql, catalog, {.trace = &trace});
+  trace.Finish(traced.ok());
+  ASSERT_FALSE(traced.ok());
+  EXPECT_EQ(traced.status().ToString(), plan.status().ToString());
+  EXPECT_EQ(SpanText(c.sql, traced.status()), c.span);
+  // Some unsupported forms are caught by the parser, before the binder can record a decision.
+  const bool failed_binding = std::ranges::any_of(sink.events, [](const TraceEvent& event) {
+    return event.phase == "binding" && event.outcome == TraceOutcome::kFailed;
+  });
+  EXPECT_EQ(failed_binding, sql::Parse(c.sql).has_value()) << c.sql;
 }
 
 constexpr auto kBind = SqlErrorDetail::Kind::kBind;
@@ -4445,11 +4461,21 @@ TEST(BinderTest, RefinesCloseBuildSideFromSelectedKeyOverlap) {
   const int before_deferred = regions->reads();
   JoinSearchStats stats;
   JoinSearchDetails details;
+  testing::TraceRecorder rebind;
+  PlannerTrace rebind_trace(rebind);
+  rebind_trace.Start();
   const auto deferred = BindAndOptimize(*branches, catalog,
                                         {.join_order = JoinOrderSearch::kDPhyp,
                                          .join_search_stats = &stats,
-                                         .join_search_details = &details});
+                                         .join_search_details = &details,
+                                         .trace = &rebind_trace});
+  rebind_trace.Finish(deferred.ok());
   ASSERT_TRUE(deferred.ok()) << deferred.status();
+  EXPECT_NE(rebind.Find("key_overlap", "overlap_scan_deferred", 1), nullptr);
+  EXPECT_NE(rebind.Find("discard_attempt", "binding", 1), nullptr);
+  EXPECT_EQ(rebind.Find("key_overlap", "bounded_read", 1), nullptr);
+  EXPECT_NE(rebind.Find("key_overlap", "bounded_read", 2), nullptr);
+  EXPECT_NE(rebind.Find("key_overlap", "scan_budget", 2), nullptr);
   EXPECT_EQ(details.fallback_reason, JoinSearchReason::kOverlapScanDeferred);
   EXPECT_EQ(details.fallback_stage, "binding");
   EXPECT_TRUE(details.regions.empty());
@@ -13171,6 +13197,40 @@ TEST(BinderTest, TraceExplainsJoinBlocksAndExactKeyRefusals) {
   EXPECT_NE(floating.Find("route_predicate", "residual"), nullptr);
   const auto decimal = TraceJoinBinding("SELECT t.i16 FROM t JOIN dec ON t.h = dec.z");
   EXPECT_NE(decimal.Find("key_type", "decimal_overflow"), nullptr);
+}
+
+TEST(BinderTest, TraceExplainsWhyFullJoinRetainsARightInputPredicate) {
+  const auto left =
+      TraceJoinBinding("SELECT t.i16 FROM t LEFT JOIN dec ON t.i16 = dec.p AND dec.i > 1");
+  EXPECT_NE(left.Find("route_outer_on", "right_input"), nullptr);
+  const auto* key = left.Find("key_type", "decimal_widening");
+  ASSERT_NE(key, nullptr);
+  EXPECT_EQ(testing::Fact(*key, "scale"), 2);
+  const auto full =
+      TraceJoinBinding("SELECT t.i16 FROM t FULL JOIN dec ON t.i16 = dec.p AND dec.i > 1");
+  EXPECT_EQ(full.Find("route_outer_on", "right_input"), nullptr);
+  const auto* residual = full.Find("route_outer_on", "residual");
+  ASSERT_NE(residual, nullptr);
+  EXPECT_EQ(testing::Fact(*residual, "reads_left"), 0);
+  EXPECT_EQ(testing::Fact(*residual, "reads_right"), 1);
+  const auto sibling =
+      TraceJoinBinding("SELECT t.i16 FROM t, ok LEFT JOIN u ON t.i16 = u.i16", false);
+  EXPECT_NE(sibling.Find("route_outer_on", "outside_inputs"), nullptr);
+}
+
+TEST(BinderTest, TraceIdentifiesTheRefusedWindowBinding) {
+  const auto outer = TraceJoinBinding(
+      "SELECT (SELECT COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM u WHERE u.i16 = o.i16)) "
+      "OVER () FROM t) FROM ok o",
+      false);
+  EXPECT_NE(outer.Find("subquery_shape", "outside_window"), nullptr);
+  EXPECT_NE(outer.Find("subquery_shape", "block_refused"), nullptr);
+  const auto floating = TraceJoinBinding(
+      "SELECT RANK() OVER (ORDER BY (SELECT MAX(u.i16) FROM u WHERE u.d = t.d)) FROM t", false);
+  const auto* rejected = floating.Find("subquery_shape", "floating_window_binding");
+  ASSERT_NE(rejected, nullptr);
+  EXPECT_EQ(testing::Fact(*rejected, "dependent"), 1);
+  EXPECT_EQ(testing::Fact(*rejected, "bindings"), 1);
 }
 
 TEST(BinderTest, TraceLinksInferredEqualitiesToWrittenKeysAndResidualCosts) {

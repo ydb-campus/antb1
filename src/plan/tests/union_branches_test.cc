@@ -112,12 +112,22 @@ TEST(UnionBranchesTest, FindsAndRulesOutTheNullItemOfABranch) {
                   {Column(ColumnId{5}, LogicalType::kVarchar)}},
       .ids = {ColumnId{30}},
       .span = {}};
-  const LogicalNodePtr rewritten = FilterIntoUnionBranches(Node(
-      FilterNode{.input = Node(node),
-                 .predicates = {Predicate{.kind = Predicate::Kind::kCompare,
-                                          .column = Column(ColumnId{30}, LogicalType::kVarchar),
-                                          .op = CompareOp::kNe,
-                                          .constant = Text("b")}}}));
+  testing::TraceRecorder sink;
+  PlannerTrace trace(sink);
+  trace.Start();
+  const LogicalNodePtr rewritten = FilterIntoUnionBranches(
+      Node(
+          FilterNode{.input = Node(node),
+                     .predicates = {Predicate{.kind = Predicate::Kind::kCompare,
+                                              .column = Column(ColumnId{30}, LogicalType::kVarchar),
+                                              .op = CompareOp::kNe,
+                                              .constant = Text("b")}}}),
+      nullptr, &trace);
+  trace.Finish(true);
+  EXPECT_NE(sink.Find("arm_proof", "computed_constant"), nullptr);
+  const auto* truth = sink.Find("branch_truth", "null_operand");
+  ASSERT_NE(truth, nullptr);
+  EXPECT_EQ(testing::Fact(*truth, "never"), 1);
   const auto& out = std::get<UnionAllNode>(*rewritten);
   ASSERT_EQ(out.inputs.size(), 1U) << "the NULL branch is ruled out";
   EXPECT_EQ(out.inputs[0], node.inputs[0]);
@@ -179,11 +189,19 @@ TEST(UnionBranchesTest, FindsNoConstantWhereItIsUnsure) {
                        .constants = {Number(7, LogicalType::kBigInt)},
                        .ids = {ColumnId{10}},
                        .span = {}});
+  testing::TraceRecorder sink;
+  PlannerTrace trace(sink);
+  trace.Start();
   EXPECT_EQ(
       ConstantColumn(Cast(bigint, ColumnId{10}, LogicalType::kBigInt, LogicalType::kInteger, 20),
-                     ColumnId{20}),
+                     ColumnId{20}, &trace),
       std::nullopt)
       << "a narrowing";
+  trace.Finish(true);
+  const auto* refusal = sink.Find("arm_proof", "unsafe_cast");
+  ASSERT_NE(refusal, nullptr);
+  EXPECT_EQ(refusal->outcome, TraceOutcome::kRejected);
+  EXPECT_EQ(testing::Fact(*refusal, "column"), 20);
   EXPECT_EQ(
       ConstantColumn(Cast(bigint, ColumnId{10}, LogicalType::kInteger, LogicalType::kBigInt, 20),
                      ColumnId{20}),
@@ -305,8 +323,39 @@ TEST(UnionBranchesTest, PrunesTheFirstTheMiddleAndTheLastBranch) {
 // column, with no set of needed columns (Prune computes it).
 TEST(UnionBranchesTest, PutsWhatItCannotDecideOnTopOfTheBranch) {
   const UnionAllNode node = ThreeBranches();
-  const LogicalNodePtr rewritten = FilterIntoUnionBranches(
-      Node(FilterNode{.input = Node(node), .predicates = {TagIs(CompareOp::kGt, "a")}}));
+  const auto input =
+      Node(FilterNode{.input = Node(node), .predicates = {TagIs(CompareOp::kGt, "a")}});
+  const LogicalNodePtr rewritten = FilterIntoUnionBranches(input);
+  for (const auto level : {TraceLevel::kSummary, TraceLevel::kDecisions}) {
+    testing::TraceRecorder sink;
+    PlannerTrace trace(sink, {.level = level});
+    trace.Start();
+    const auto traced = FilterIntoUnionBranches(input, nullptr, &trace);
+    trace.Finish(true);
+    EXPECT_EQ(std::get<UnionAllNode>(*traced).inputs.size(), 2U);
+    if (level == TraceLevel::kSummary) {
+      EXPECT_EQ(sink.Find("union_branch"), nullptr);
+      EXPECT_EQ(sink.Find("arm_proof"), nullptr);
+      continue;
+    }
+    const auto* rejected = sink.Find("union_branch", "never_true");
+    const auto* accepted = sink.Find("union_branch", "always_true");
+    const auto* partial = sink.Find("union_branch", "residual_filter");
+    const auto* missing = sink.Find("arm_proof", "no_constant");
+    const auto* survivors = sink.Find("empty_union", "surviving_arms");
+    ASSERT_NE(rejected, nullptr);
+    ASSERT_NE(accepted, nullptr);
+    ASSERT_NE(partial, nullptr);
+    ASSERT_NE(missing, nullptr);
+    ASSERT_NE(survivors, nullptr);
+    EXPECT_EQ(testing::Fact(*rejected, "branch"), 0);
+    EXPECT_EQ(testing::Fact(*accepted, "branch"), 1);
+    EXPECT_EQ(testing::Fact(*partial, "branch"), 2);
+    EXPECT_EQ(testing::Fact(*partial, "remaining"), 1);
+    EXPECT_EQ(missing->node_id, partial->node_id);
+    EXPECT_EQ(testing::Fact(*missing, "column"), 31);
+    EXPECT_EQ(testing::Fact(*survivors, "survivors"), 2);
+  }
   const auto& out = std::get<UnionAllNode>(*rewritten);
   ASSERT_EQ(out.inputs.size(), 2U) << "'a' > 'a' rules the first out";
   EXPECT_EQ(out.inputs[0], node.inputs[1]) << "'b' > 'a': decided";

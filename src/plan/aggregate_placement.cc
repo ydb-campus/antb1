@@ -511,9 +511,9 @@ bool MayExposeError(const LogicalNodePtr& node, bool can_fail, RowEstimates& est
       return false;
     }
     const auto unsafe = [&](const ExprPtr& expr) {
-      return CheckJoinExpression(RewriteArithmetic(expr, trace), compute->input,
-                                 JoinExpression::kPartial, trace,
-                                 &estimates) != ReorderProof::kTotal;
+      // Report the safety verdict. The normalized expression is discarded after this check.
+      return CheckJoinExpression(RewriteArithmetic(expr), compute->input, JoinExpression::kPartial,
+                                 trace, &estimates) != ReorderProof::kTotal;
     };
     return MayExposeError(compute->input, can_fail || std::ranges::any_of(compute->exprs, unsafe),
                           estimates, trace);

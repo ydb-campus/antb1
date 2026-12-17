@@ -30,7 +30,6 @@ std::vector<ValueType> Types() {
           LogicalType(kBoolean)};
 }
 
-// NULL is the identity, on either side; NULL with NULL stays NULL.
 TEST(TypeFoldTest, TracksScaleReductionAndNullOrTemporalPromotion) {
   testing::TraceRecorder sink;
   PlannerTrace trace(sink);
@@ -48,6 +47,29 @@ TEST(TypeFoldTest, TracksScaleReductionAndNullOrTemporalPromotion) {
   EXPECT_NE(sink.Find("common_type", "null_left"), nullptr);
 }
 
+TEST(TypeFoldTest, TraceMatchesBothOperandsIncludingUntypedNulls) {
+  const auto id = [](ValueType type) { return type ? static_cast<int>(type->id()) : -1; };
+  for (const auto& a : Types()) {
+    for (const auto& b : Types()) {
+      testing::TraceRecorder sink;
+      PlannerTrace trace(sink);
+      trace.Start();
+      const auto result = CommonValueType(a, b, &trace);
+      trace.Finish(true);
+      EXPECT_EQ(result, CommonValueType(a, b));
+      const auto* event = sink.Find("common_type");
+      ASSERT_NE(event, nullptr);
+      EXPECT_EQ(event->outcome, a == b ? TraceOutcome::kUnchanged : TraceOutcome::kApplied);
+      EXPECT_EQ(testing::Fact(*event, "left_type"), id(a));
+      EXPECT_EQ(testing::Fact(*event, "right_type"), id(b));
+      EXPECT_EQ(testing::Fact(*event, "result_type"), id(result));
+      EXPECT_EQ(testing::Fact(*event, "width"), result ? result->width() : 0);
+      EXPECT_EQ(testing::Fact(*event, "scale"), result ? result->scale() : 0);
+    }
+  }
+}
+
+// NULL is the identity, on either side; NULL with NULL stays NULL.
 TEST(TypeFoldTest, NullIsTheIdentity) {
   for (const ValueType& t : Types()) {
     EXPECT_EQ(CommonValueType(std::nullopt, t), t);

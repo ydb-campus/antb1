@@ -154,17 +154,18 @@ struct RowsOf {
 
 }  // namespace
 
-bool RowEstimates::ReserveOverlapScan(int64_t rows, int64_t parts, bool defer) {
+RowEstimates::OverlapScan RowEstimates::ReserveOverlapScan(int64_t rows, int64_t parts,
+                                                           bool defer) {
   if (rows <= 0 || parts <= 0 || rows > overlap_rows_left_ || parts > overlap_parts_left_) {
-    return false;
+    return OverlapScan::kUnavailable;
   }
   if (defer) {
     overlap_deferred_ = true;
-    return false;
+    return OverlapScan::kDeferred;
   }
   overlap_rows_left_ -= rows;
   overlap_parts_left_ -= parts;
-  return true;
+  return OverlapScan::kReserved;
 }
 
 std::optional<int64_t> ColumnDomain(const Table& table, int field, const ColumnRange& range) {

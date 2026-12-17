@@ -97,6 +97,40 @@ TEST(BindingTrace, ExplainsArithmeticAndCastGuards) {
   EXPECT_NE(invalid.Find("fold_cast", "invalid_decimal_type"), nullptr);
 }
 
+TEST(BindingTrace, SeparatesNoninvertibleMovesFromImpossibleEqualities) {
+  const auto guards = TraceBinding(
+      "SELECT i16 FROM t WHERE i16 + 1 > 1e0 AND i16 + 1 > 0.5 AND i16 + 1 > -32768 "
+      "AND i16 + 1 > 40000 AND d + 1 > 2 AND i32 // 2 = 4 AND CAST(i16 AS INTEGER) = 40000");
+  for (const auto* reason : {"approximate_literal", "non_integral_decimal", "result_out_of_range",
+                             "constant_out_of_range", "non_integer_operand",
+                             "unsupported_arithmetic", "constant_out_of_cast_range"}) {
+    EXPECT_NE(guards.Find("move_guard", reason), nullptr) << reason;
+  }
+  const auto impossible = TraceBinding("SELECT i32 FROM t WHERE i32 * 2 = 3");
+  EXPECT_NE(impossible.Find("move_constants", "always_false"), nullptr);
+  const auto non_null = TraceBinding("SELECT i32 FROM t WHERE i32 * 2 <> 3");
+  EXPECT_NE(non_null.Find("move_constants", "not_null"), nullptr);
+  const auto distinct = TraceBinding("SELECT i32 FROM t WHERE i32 * 2 IS DISTINCT FROM 3");
+  const auto* blocked = distinct.Find("move_guard", "non_integral_quotient");
+  ASSERT_NE(blocked, nullptr);
+  EXPECT_EQ(testing::Fact(*blocked, "distinct"), 1);
+}
+
+TEST(BindingTrace, SeparatesUnsupportedCastsFromBindingErrors) {
+  const auto unknown = TraceBinding("SELECT CAST(nope AS FLOAT) FROM t", false);
+  const auto* gate = unknown.Find("check_block", "select_value");
+  ASSERT_NE(gate, nullptr);
+  EXPECT_EQ(gate->outcome, TraceOutcome::kFailed);
+  EXPECT_EQ(unknown.Find("fold_cast"), nullptr);
+  const auto exponent = TraceBinding("SELECT CAST(1e3 AS DOUBLE) FROM t", false);
+  EXPECT_NE(exponent.Find("fold_cast", "double_literal"), nullptr);
+  const auto invalid = TraceBinding("SELECT CAST('2020-02-30' AS DATE) FROM t", false);
+  EXPECT_NE(invalid.Find("fold_date_cast", "string_literal"), nullptr);
+  EXPECT_NE(invalid.Find("bind_block", "bind_error"), nullptr);
+  const auto expression = TraceBinding("SELECT CAST(1 + 1 AS INTEGER) FROM t");
+  EXPECT_NE(expression.Find("fold_cast", "preserve_arithmetic"), nullptr);
+}
+
 TEST(BindingTrace, SeparatesImpliedListsAndErrorCheckingFromFactoring) {
   const auto derived = TraceBinding("SELECT i16 FROM t WHERE i16 = 1 OR i16 = 2");
   EXPECT_EQ(derived.Find("factor_or", "shared_conjuncts"), nullptr);
@@ -200,6 +234,24 @@ TEST(BindingTrace, ExplainsSetBoundariesAndWidening) {
   EXPECT_NE(nulls.Find("set_column", "all_null"), nullptr);
   const auto widths = TraceBinding("SELECT i16 FROM t UNION ALL SELECT i16, i32 FROM u", false);
   EXPECT_NE(widths.Find("set_column", "width_mismatch"), nullptr);
+}
+
+TEST(BindingTrace, IdentifiesTheFirstLossySetColumnAndTheLeafThatRequiresIt) {
+  const auto failed =
+      TraceBinding("SELECT SUM(i32), MIN(i32) FROM t UNION ALL SELECT p, 'x' FROM dec", false);
+  const auto* loss = failed.Find("set_column", "lossy_conversion");
+  const auto* mismatch = failed.Find("set_column", "incompatible_types");
+  ASSERT_NE(loss, nullptr);
+  ASSERT_NE(mismatch, nullptr);
+  EXPECT_EQ(testing::Fact(*loss, "leaf_index"), 0);
+  EXPECT_EQ(testing::Fact(*loss, "column_index"), 0);
+  EXPECT_EQ(testing::Fact(*mismatch, "leaf_index"), 1);
+  EXPECT_EQ(testing::Fact(*mismatch, "column_index"), 1);
+  const auto ok = TraceBinding("SELECT i32, NULL FROM t UNION ALL SELECT i32, s FROM u");
+  const auto* inferred = ok.Find("set_column", "type_null");
+  ASSERT_NE(inferred, nullptr);
+  EXPECT_EQ(testing::Fact(*inferred, "leaf_index"), 0);
+  EXPECT_EQ(testing::Fact(*inferred, "column_index"), 1);
 }
 
 constexpr std::array<CompareOp, 6> kOps = {CompareOp::kEq, CompareOp::kNe, CompareOp::kLt,

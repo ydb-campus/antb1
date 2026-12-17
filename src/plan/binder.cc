@@ -10070,9 +10070,12 @@ std::optional<int64_t> Binder::EstimateKeyOverlap(const JoinBlock& block, const 
   if (probe_parts <= build_parts || probe_parts > kMaxProbeParts) {
     return reject("probe_part_count", rows, probe_parts);
   }
-  if (!estimates_.ReserveOverlapScan(rows, build_parts, UsesDPhyp(options_.join_order))) {
-    return reject(estimates_.overlap_deferred() ? "overlap_scan_deferred" : "scan_budget", rows,
-                  build_parts);
+  const auto scan =
+      estimates_.ReserveOverlapScan(rows, build_parts, UsesDPhyp(options_.join_order));
+  if (scan != RowEstimates::OverlapScan::kReserved) {
+    return reject(
+        scan == RowEstimates::OverlapScan::kDeferred ? "overlap_scan_deferred" : "scan_budget",
+        rows, build_parts);
   }
 
   const std::vector<int> fields = build_field == filter_field

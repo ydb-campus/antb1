@@ -1489,6 +1489,29 @@ TEST(AggregatePlacementTest, UnionPlacementRequiresUsableScanEstimates) {
   }
 }
 
+TEST(AggregatePlacementTest, TracesSafetyWithoutReportingSpeculativeArithmeticAsApplied) {
+  const auto catalog = GateCatalog();
+  for (const bool unsafe : {false, true}) {
+    const auto plan = BindSql(std::format("SELECT wide.dk, MIN({}) FROM facts JOIN wide ON "
+                                          "facts.few = wide.dk GROUP BY wide.dk",
+                                          unsafe ? "facts.v + 2147483647 + 1" : "facts.v + 0"),
+                              catalog);
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    testing::TraceRecorder sink;
+    PlannerTrace trace(sink);
+    RowEstimates estimates;
+    trace.Start();
+    EXPECT_EQ(NeedsOriginalPlacement(plan->root, estimates, &trace), unsafe);
+    trace.Finish(true);
+    EXPECT_NE(sink.Find("join_expression", unsafe ? "may_fail" : "deterministic_and_total"),
+              nullptr);
+    EXPECT_EQ(sink.Find("defer_partial", "may_expose_error") != nullptr, unsafe);
+    EXPECT_EQ(sink.Find("identity"), nullptr);
+    EXPECT_EQ(sink.Find("constant_order"), nullptr);
+    EXPECT_EQ(sink.Find("arithmetic_fold"), nullptr);
+  }
+}
+
 TEST(AggregatePlacementTest, TraceSeparatesCostVerdictFromTheActualExchange) {
   const auto catalog = GateCatalog();
   struct Case {

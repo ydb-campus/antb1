@@ -139,8 +139,11 @@ std::optional<Int128> Evaluate(const Expr& expr, std::string_view* refusal) {
   }
   if (const auto* arith = std::get_if<ArithExpr>(&expr.node)) {
     const std::optional<Int128> left = within(Evaluate(*arith->left, refusal));
+    if (!left.has_value()) {
+      return std::nullopt;
+    }
     const std::optional<Int128> right = within(Evaluate(*arith->right, refusal));
-    if (!left.has_value() || !right.has_value()) {
+    if (!right.has_value()) {
       return std::nullopt;
     }
     Int128 out = 0;

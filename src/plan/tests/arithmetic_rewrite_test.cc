@@ -191,7 +191,6 @@ TEST(ArithmeticRewriteTest, IntegerChainsAsDuckDbComputesThem) {
   }
 }
 
-// An expression no rule changes is the same pointer, and so is a plan the pass does not change.
 TEST(ArithmeticRewriteTest, TracesChainFoldingAndNullPreservingIdentities) {
   testing::TraceRecorder sink;
   PlannerTrace trace(sink);
@@ -213,6 +212,30 @@ TEST(ArithmeticRewriteTest, TracesChainFoldingAndNullPreservingIdentities) {
   EXPECT_NE(sink.Find("identity", "widen_kept_operand"), nullptr);
 }
 
+TEST(ArithmeticRewriteTest, RecordsTheFirstFailedOperandOfEachFold) {
+  for (const bool column_first : {false, true}) {
+    const auto bound = Item(column_first ? "i32 + (1 // 0)" : "(1 // 0) + i32");
+    ASSERT_NE(bound, nullptr);
+    testing::TraceRecorder sink;
+    PlannerTrace trace(sink);
+    trace.Start();
+    EXPECT_EQ(RewriteArithmetic(bound, &trace), bound);
+    trace.Finish(true);
+    std::vector<std::string_view> refusals;
+    for (const auto& event : sink.events) {
+      if (event.rule == "arithmetic_fold") {
+        EXPECT_EQ(event.outcome, TraceOutcome::kRejected);
+        refusals.push_back(event.reason);
+      }
+    }
+    // The child division fails first. The parent then checks its operands from the left.
+    ASSERT_EQ(refusals.size(), 2U);
+    EXPECT_EQ(refusals.front(), "zero_divisor");
+    EXPECT_EQ(refusals.back(), column_first ? "reads_column" : "zero_divisor");
+  }
+}
+
+// An expression no rule changes is the same pointer, and so is a plan the pass does not change.
 TEST(ArithmeticRewriteTest, NothingToRewriteIsTheSameExpression) {
   for (const std::string_view item : {"i32 + 1", "i32 + i64 + 1", "-i32", "d * 2", "i32 - 1 - 2"}) {
     const ExprPtr bound = Item(item);

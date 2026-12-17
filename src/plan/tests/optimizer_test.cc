@@ -713,7 +713,7 @@ TEST(OptimizerTest, ReassociationRequiresOrdinaryKeysAndKnownProbeReduction) {
   ASSERT_EQ(inputs.size(), 1U);
   ASSERT_EQ(std::get_if<JoinNode>(inputs.front().get()), top);
   for (const std::string_view gate :
-       {"inner null-equal", "outer null-equal", "unknown output", "unknown probe",
+       {"inner null-equal", "outer null-equal", "unknown output", "more probes", "unknown probe",
         "saturated probe", "key on nullable side", "fallible comparison", "preserved build"}) {
     SCOPED_TRACE(gate);
     JoinNode higher = *top;
@@ -724,6 +724,8 @@ TEST(OptimizerTest, ReassociationRequiresOrdinaryKeysAndKnownProbeReduction) {
       lower.keys.front().null_equal = true;
     } else if (gate == "unknown output") {
       higher.estimate.reset();
+    } else if (gate == "more probes") {
+      higher.estimate = 101;
     } else if (gate == "unknown probe") {
       lower.left_input_estimate.reset();
     } else if (gate == "saturated probe") {
@@ -746,7 +748,21 @@ TEST(OptimizerTest, ReassociationRequiresOrdinaryKeysAndKnownProbeReduction) {
     higher.left = Node(std::move(lower));
     LogicalPlan trial = *bound;
     trial.root = WithInputs(*bound->root, {Node(std::move(higher))});
-    const auto plan = Optimized(trial, DPccp());
+    testing::TraceRecorder sink;
+    PlannerTrace trace(sink);
+    auto options = DPccp();
+    options.trace = &trace;
+    trace.Start();
+    const auto plan = Optimized(trial, options);
+    trace.Finish(true);
+    if (gate == "more probes" || gate == "unknown output") {
+      const auto* refused = sink.Find("reassociate_left",
+                                      gate == "more probes" ? "no_reduction" : "unknown_estimate");
+      ASSERT_NE(refused, nullptr);
+      EXPECT_EQ(refused->outcome, TraceOutcome::kRejected);
+      EXPECT_EQ(testing::Fact(*refused, "probes_before"), 100);
+      EXPECT_EQ(testing::Fact(*refused, "probes_after"), gate == "more probes" ? 101 : -1);
+    }
     const auto* outermost = testing::FirstJoin(plan);
     ASSERT_NE(outermost, nullptr);
     ASSERT_EQ(outermost->kind, JoinKind::kInner) << Explain(plan);
@@ -775,7 +791,17 @@ TEST(OptimizerTest, ReassociationUsesFilteredPreservedRows) {
   ASSERT_NE(inner, nullptr);
   ASSERT_EQ(inner->kind, JoinKind::kInner);
   EXPECT_EQ(inner->estimate, 50);
-  const auto plan = Optimized(*bound);
+  testing::TraceRecorder sink;
+  PlannerTrace trace(sink);
+  trace.Start();
+  const auto plan = Optimized(*bound, {.trace = &trace});
+  trace.Finish(true);
+  // The five surviving rows now build the join. The orientation check fires before the probe
+  // comparison.
+  const auto* refused = sink.Find("reassociate_left", "outer_build_orientation");
+  ASSERT_NE(refused, nullptr);
+  EXPECT_EQ(refused->outcome, TraceOutcome::kRejected);
+  EXPECT_EQ(testing::Fact(*refused, "probes_after"), std::nullopt);
   inner = testing::FirstJoin(plan);
   ASSERT_NE(inner, nullptr);
   ASSERT_EQ(inner->kind, JoinKind::kInner) << Explain(plan);
@@ -1041,6 +1067,11 @@ TEST(OptimizerTest, TraceExplainsProofsAndBarriersWithoutChangingPlans) {
         Case{.sql = "SELECT a.i32 FROM t a LEFT JOIN t b ON a.i16=b.i16 WHERE b.i32 > 2",
              .rule = "padding_proof",
              .reason = "predicate_rejects_null"},
+        Case{.sql = "SELECT b.v FROM t a LEFT JOIN "
+                    "(SELECT i16 AS k, i32 AS n, CAST(i32 AS SMALLINT) AS v FROM t) b "
+                    "ON a.i16 = b.k WHERE b.n > 2",
+             .rule = "left_to_inner",
+             .reason = "unsafe_input"},
         Case{.sql = "SELECT a.i32 FROM t a LEFT JOIN t b ON a.i16=b.i16",
              .rule = "propagate_key",
              .reason = "nullable_to_preserved"},
@@ -1060,19 +1091,42 @@ TEST(OptimizerTest, TraceExplainsProofsAndBarriersWithoutChangingPlans) {
                     "i64) g WHERE bucket=4",
              .rule = "key_safety",
              .reason = "group_key"},
+        Case{.sql = "SELECT k FROM (SELECT i64 AS k, COUNT(*) AS n FROM t GROUP BY i64 LIMIT 2) g "
+                    "WHERE k=4",
+             .rule = "key_safety",
+             .reason = "operator_barrier"},
+        Case{.sql = "SELECT k FROM (SELECT i64 AS k, COUNT(*) AS n FROM t GROUP BY i64) g "
+                    "WHERE n=4",
+             .rule = "key_safety",
+             .reason = "not_group_key"},
+        Case{.sql = "WITH g AS (SELECT i64 AS k, COUNT(*) AS n FROM t GROUP BY i64) "
+                    "SELECT a.k, a.n, b.n FROM g a LEFT JOIN g b ON a.k=b.k WHERE a.k=4",
+             .rule = "propagate_key",
+             .reason = "left_to_right"},
+        Case{.sql = "WITH g AS (SELECT i64 AS k, COUNT(*) AS n FROM t GROUP BY i64) "
+                    "SELECT a.k, a.n, b.n FROM g a JOIN g b ON a.k=b.k WHERE b.k=4",
+             .rule = "propagate_key",
+             .reason = "right_to_left"},
         Case{.sql = "SELECT bucket,n FROM (SELECT i64 AS bucket, COUNT(*) AS n FROM t GROUP BY "
                     "i64) g WHERE bucket=4 AND n>2",
              .rule = "group_predicate",
              .reason = "not_key_equality"}}) {
     SCOPED_TRACE(test.sql);
-    testing::TraceRecorder sink;
-    PlannerTrace trace(sink);
-    trace.Start();
-    const auto plan = testing::PlanSql(test.sql, catalog, {.trace = &trace});
-    trace.Finish(plan.ok());
-    ASSERT_TRUE(plan.ok()) << plan.status();
-    EXPECT_EQ(Explain(*plan), Explain(Optimized(test.sql)));
-    EXPECT_NE(sink.Find(test.rule, test.reason), nullptr) << test.reason;
+    const auto original = Explain(Optimized(test.sql));
+    for (const auto level : {TraceLevel::kSummary, TraceLevel::kDecisions}) {
+      testing::TraceRecorder sink;
+      PlannerTrace trace(sink, {.level = level});
+      trace.Start();
+      const auto plan = testing::PlanSql(test.sql, catalog, {.trace = &trace});
+      trace.Finish(plan.ok());
+      ASSERT_TRUE(plan.ok()) << plan.status();
+      EXPECT_EQ(Explain(*plan), original);
+      if (level == TraceLevel::kSummary) {
+        EXPECT_EQ(sink.Find(test.rule), nullptr);
+      } else {
+        EXPECT_NE(sink.Find(test.rule, test.reason), nullptr) << test.reason;
+      }
+    }
   }
 }
 
@@ -1220,8 +1274,25 @@ TEST(OptimizerTest, ComputeKeepsOnlyWhatIsUsed) {
   wider.ids.push_back(ColumnId{std::to_underlying(std::ranges::max(OutputIds(project))) + 1});
   ProjectNode top = project;
   top.input = std::make_shared<const LogicalNode>(std::move(wider));
-  const LogicalPlan pruned = Optimized(LogicalPlan{
-      .root = std::make_shared<const LogicalNode>(std::move(top)), .output = bound->output});
+  const LogicalPlan expanded{.root = std::make_shared<const LogicalNode>(std::move(top)),
+                             .output = bound->output};
+  const LogicalPlan pruned = Optimized(expanded);
+  for (const auto level : {TraceLevel::kSummary, TraceLevel::kDecisions}) {
+    testing::TraceRecorder sink;
+    PlannerTrace trace(sink, {.level = level});
+    trace.Start();
+    const auto traced = Optimized(expanded, {.trace = &trace});
+    trace.Finish(true);
+    EXPECT_EQ(Explain(traced), Explain(pruned));
+    const auto* unused = sink.Find("prune_compute", "unused_expression");
+    if (level == TraceLevel::kSummary) {
+      EXPECT_EQ(unused, nullptr);
+    } else {
+      ASSERT_NE(unused, nullptr);
+      EXPECT_EQ(testing::Fact(*unused, "expression"), 1);
+      EXPECT_NE(sink.Find("prune_compute", "keep_compute"), nullptr);
+    }
+  }
   EXPECT_EQ(Explain(pruned),
             "Output: i16:SMALLINT (i16 + 1):SMALLINT\n"
             "Project i16, \"(i16 + 1)\"\n"
@@ -2767,6 +2838,7 @@ TEST(OptimizerTest, ReordersLeftJoinWhenInnerJoinRejectsPaddedRows) {
   ASSERT_TRUE(catalog.Register("records", table(100'000, 100)).ok());
   ASSERT_TRUE(catalog.Register("details", table(10'000, 100)).ok());
   ASSERT_TRUE(catalog.Register("tags", table(2, 2)).ok());
+  ASSERT_TRUE(catalog.Register("many_tags", table(70, 70)).ok());
   ASSERT_TRUE(catalog.Register("dense_tags", table(100, 100)).ok());
   ASSERT_TRUE(catalog
                   .Register("unstatted", std::make_shared<testing::FakeTable>(
@@ -2820,6 +2892,45 @@ TEST(OptimizerTest, ReordersLeftJoinWhenInnerJoinRejectsPaddedRows) {
       "JOIN tags c ON b.tag=c.tag",
       catalog);
   ASSERT_TRUE(bound.ok()) << bound.status();
+  // Both dimensions shrink the estimated build, but only one fits the guarded retry limit.
+  for (const auto& [dimension, rows] : {std::pair{"tags", 200}, std::pair{"many_tags", 7'000}}) {
+    SCOPED_TRACE(dimension);
+    const auto trial =
+        BindSql(std::format("SELECT a.k,b.tag,c.k FROM records a LEFT JOIN details b ON a.k=b.k "
+                            "JOIN {} c ON b.tag=c.tag",
+                            dimension),
+                catalog);
+    ASSERT_TRUE(trial.ok()) << trial.status();
+    const auto original = with_fallback(*trial);
+    for (const auto level : {TraceLevel::kSummary, TraceLevel::kDecisions}) {
+      testing::TraceRecorder sink;
+      PlannerTrace trace(sink, {.level = level});
+      trace.Start();
+      LogicalPlan fallback;
+      const auto traced = Optimize(*trial, {.trace = &trace}, &fallback);
+      trace.Finish(traced.ok());
+      ASSERT_TRUE(traced.ok()) << traced.status();
+      EXPECT_EQ(Explain(*traced), Explain(original));
+      const bool accepted = rows <= 5'000;
+      EXPECT_EQ(fallback.root != nullptr, accepted);
+      const auto* decision =
+          sink.Find("reassociate_null_rejected_left", accepted ? "smaller_build" : "build_guard");
+      if (level == TraceLevel::kSummary) {
+        EXPECT_EQ(decision, nullptr);
+        const auto* pass = sink.Find("reassociate_null_rejected_left");
+        ASSERT_NE(pass, nullptr);
+        EXPECT_EQ(pass->phase, "logical");
+        continue;
+      }
+      ASSERT_NE(decision, nullptr);
+      EXPECT_EQ(decision->phase, "rewrite");
+      EXPECT_EQ(decision->step, 25);
+      EXPECT_EQ(testing::Fact(*decision, "build_rows"), 10'000);
+      EXPECT_EQ(testing::Fact(*decision, "reduced_rows"), rows);
+      EXPECT_EQ(testing::Fact(*decision, "build_limit"), 5'000);
+      EXPECT_EQ(sink.Find("memory_fallback", "guarded_build") != nullptr, accepted);
+    }
+  }
   const auto* original = testing::FirstJoin(*bound);
   ASSERT_NE(original, nullptr);
   JoinNode reversed = *original;
