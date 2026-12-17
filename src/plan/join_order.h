@@ -22,7 +22,8 @@ namespace antb1::plan {
 
 // Adds the missing relation pairs that compare equivalent keys in this inner block.
 // Written edges stay first. A class matches NULLs only when all its comparisons do.
-void InferJoinEdges(std::vector<JoinEdge>& edges);
+void InferJoinEdges(std::vector<JoinEdge>& edges, PlannerTrace* trace = nullptr,
+                    std::size_t join_block = 0);
 
 // An input of a join step: a relation of the block, or the result of an earlier step. Naming the
 // inputs rather than "the relation this step adds" is what lets an order be something other than a

@@ -21,6 +21,8 @@
 
 namespace antb1::plan {
 
+class PlannerTrace;
+
 // A shared result and its readers. With a combined producer, each reader takes one disjoint
 // group-key partition; otherwise every member computes the same rows.
 struct SharedSubPlan {
@@ -143,13 +145,13 @@ std::vector<SharedSubPlan> SharedSubPlans(const LogicalPlan& plan);
 // admit exact aggregates that differ on a grouping key.
 std::vector<SharedSubPlan> MaterializableSubPlans(
     const LogicalPlan& plan, bool share_filtered_groups = false,
-    std::vector<SharedSubPlan>* deferred_windows = nullptr);
+    std::vector<SharedSubPlan>* deferred_windows = nullptr, PlannerTrace* trace = nullptr);
 
 // Recompute exact shares, excluding the subtrees already used by physically accepted partitions.
 // An independent fallback has no such exclusions.
 std::vector<SharedSubPlan> MaterializableIndependentSubPlans(
     const LogicalPlan& plan, std::span<const LogicalNodePtr> accepted_members = {},
-    bool share_windows = true);
+    bool share_windows = true, PlannerTrace* trace = nullptr);
 
 // The cap used for both the plan-time estimate and the bytes held at execution.
 inline constexpr int64_t kMaxSharedResultBytes = int64_t{256} * 1024 * 1024;
@@ -161,6 +163,6 @@ bool WorthSharing(const SharedSubPlan& group);
 // Share one allowance across all candidates and rewrites in a planning stage. Only an otherwise
 // oversized result spends it, on plan nodes, predicates and computed-column lookups.
 inline constexpr int kSharingEstimateBudget = 256;
-bool WorthSharing(const SharedSubPlan& group, int& remaining);
+bool WorthSharing(const SharedSubPlan& group, int& remaining, PlannerTrace* trace = nullptr);
 
 }  // namespace antb1::plan

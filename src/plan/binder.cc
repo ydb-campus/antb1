@@ -2073,7 +2073,8 @@ arrow::Result<Predicate> BindLike(const sql::Comparison& cmp, const BoundColumn&
 }
 
 arrow::Result<Predicate> BindEquality(const sql::Comparison& cmp, const BoundColumn& column,
-                                      bool stored_as_float, bool as_double = false);
+                                      PlannerTrace* trace, bool stored_as_float,
+                                      bool as_double = false);
 
 // `column [NOT] IN (v1, ...)`: each value is bound as `column = v` (the same typing and exact
 // folding); a value no column value can equal is dropped. With no value left, IN is FALSE and
@@ -2084,7 +2085,7 @@ arrow::Result<Predicate> BindEquality(const sql::Comparison& cmp, const BoundCol
 // exponent or a decimal of more than 38 digits: an integer column folds the nearest doubles
 // exactly (divergence D7), and a FLOAT column takes no FLOAT literals.
 arrow::Result<Predicate> BindIn(const sql::Comparison& cmp, const BoundColumn& column,
-                                bool stored_as_float) {
+                                PlannerTrace* trace, bool stored_as_float) {
   const bool negated = cmp.op == sql::CompareOp::kNotIn;
   Predicate p{.kind = negated ? Predicate::Kind::kNotIn : Predicate::Kind::kIn,
               .column = column,
@@ -2093,11 +2094,11 @@ arrow::Result<Predicate> BindIn(const sql::Comparison& cmp, const BoundColumn& c
               .values = {},
               .span = cmp.span};
   const bool decimal = column.type == LogicalType::kDecimal;
-  const bool as_double = std::ranges::any_of(cmp.list, [decimal](const sql::Literal& value) {
+  const bool as_double = std::ranges::any_of(cmp.list, [decimal, trace](const sql::Literal& value) {
     if (value.kind != sql::Literal::Kind::kInteger && value.kind != sql::Literal::Kind::kDecimal) {
       return false;
     }
-    return decimal ? DuckDbTypesAsDouble(value.text, value.negative)
+    return decimal ? DuckDbTypesAsDouble(value.text, value.negative, trace)
                    : IsApproximateNumber(value.text);
   });
   for (const sql::Literal& value : cmp.list) {
@@ -2107,7 +2108,7 @@ arrow::Result<Predicate> BindIn(const sql::Comparison& cmp, const BoundColumn& c
                                 .list = {},
                                 .span = cmp.span};
     ARROW_ASSIGN_OR_RAISE(const Predicate one,
-                          BindEquality(equal, column, stored_as_float, as_double));
+                          BindEquality(equal, column, trace, stored_as_float, as_double));
     if (one.kind == Predicate::Kind::kCompare) {
       p.values.push_back(one.constant);
     }
@@ -2124,14 +2125,14 @@ arrow::Result<Predicate> BindIn(const sql::Comparison& cmp, const BoundColumn& c
 // `stored_as_float`: the column holds FLOAT values (widened to DOUBLE), which DuckDB compares in
 // FLOAT.
 arrow::Result<Predicate> BindComparison(const sql::Comparison& cmp, const BoundColumn& column,
-                                        bool stored_as_float) {
+                                        PlannerTrace* trace, bool stored_as_float) {
   if (cmp.op == sql::CompareOp::kLike || cmp.op == sql::CompareOp::kNotLike) {
     return BindLike(cmp, column);
   }
   if (cmp.op == sql::CompareOp::kIn || cmp.op == sql::CompareOp::kNotIn) {
-    return BindIn(cmp, column, stored_as_float);
+    return BindIn(cmp, column, trace, stored_as_float);
   }
-  return BindEquality(cmp, column, stored_as_float);
+  return BindEquality(cmp, column, trace, stored_as_float);
 }
 
 // `column <op> literal`, with the literal folded exactly into the column's type. `as_double`: a
@@ -2139,7 +2140,7 @@ arrow::Result<Predicate> BindComparison(const sql::Comparison& cmp, const BoundC
 // list with such a number). A DECIMAL column compared in DOUBLE keeps a DOUBLE constant, which the
 // executor compares with the column's values converted as DuckDB converts them.
 arrow::Result<Predicate> BindEquality(const sql::Comparison& cmp, const BoundColumn& column,
-                                      bool stored_as_float, bool as_double) {
+                                      PlannerTrace* trace, bool stored_as_float, bool as_double) {
   const sql::Literal& lit = cmp.literal;
   const auto mismatch = [&](std::string_view hint) {
     return BindError(std::format("cannot compare {} column '{}' with {}; {}", ToString(column.type),
@@ -2148,7 +2149,7 @@ arrow::Result<Predicate> BindEquality(const sql::Comparison& cmp, const BoundCol
   };
   const bool number =
       lit.kind == sql::Literal::Kind::kInteger || lit.kind == sql::Literal::Kind::kDecimal;
-  if (number && DuckDbTypesAsBigNum(lit.text, lit.negative)) {
+  if (number && DuckDbTypesAsBigNum(lit.text, lit.negative, trace)) {
     if (column.type == LogicalType::kDecimal) {
       return BindError("Cannot compare DECIMAL and BIGNUM - an explicit cast is required",
                        lit.span);
@@ -2183,7 +2184,8 @@ arrow::Result<Predicate> BindEquality(const sql::Comparison& cmp, const BoundCol
       if (!exact.has_value()) {
         return BindError("invalid number " + Clip(lit.text), lit.span);
       }
-      const FoldedComparison folded = FoldIntegerComparison(p.op, *exact, RangeOf(column.type));
+      const FoldedComparison folded =
+          FoldIntegerComparison(p.op, *exact, RangeOf(column.type), trace);
       p.kind = folded.kind;
       p.op = folded.op;
       p.constant.value = folded.value;
@@ -2200,8 +2202,8 @@ arrow::Result<Predicate> BindEquality(const sql::Comparison& cmp, const BoundCol
       // outside -2^127 to 2^128 - 1), or any number of an IN list with one, is compared in DOUBLE,
       // not folded: the literal as DuckDB converts it to DOUBLE, the column as DuckDB converts a
       // DECIMAL (ADR 0021 rules 8 and 11), so `p = 1e-1` holds for 0.10.
-      if (as_double || DuckDbTypesAsDouble(lit.text, lit.negative)) {
-        const auto value = DuckDbDoubleOf(lit.text, lit.negative);
+      if (as_double || DuckDbTypesAsDouble(lit.text, lit.negative, trace)) {
+        const auto value = DuckDbDoubleOf(lit.text, lit.negative, trace);
         if (!value.has_value()) {
           return BindError("invalid number " + Clip(lit.text), lit.span);
         }
@@ -2216,7 +2218,8 @@ arrow::Result<Predicate> BindEquality(const sql::Comparison& cmp, const BoundCol
       if (!exact.has_value()) {
         return BindError("invalid number " + Clip(lit.text), lit.span);
       }
-      const FoldedComparison folded = FoldIntegerComparison(p.op, *exact, RangeOf(column.type));
+      const FoldedComparison folded =
+          FoldIntegerComparison(p.op, *exact, RangeOf(column.type), trace);
       p.kind = folded.kind;
       p.op = folded.op;
       p.constant.value = folded.value;
@@ -2244,7 +2247,7 @@ arrow::Result<Predicate> BindEquality(const sql::Comparison& cmp, const BoundCol
       // Widening that float to double is exact and keeps the order, so comparing the widened
       // column with it gives DuckDB's answer.
       if (!as_double && stored_as_float) {
-        if (const auto f = DuckDbFloatOf(lit.text, lit.negative)) {
+        if (const auto f = DuckDbFloatOf(lit.text, lit.negative, trace)) {
           p.constant.value = static_cast<double>(*f);
         }
       }
@@ -2633,7 +2636,7 @@ std::optional<Int128> IntegerConstant(const Expr& expr) {
 // (DuckDbHugeintToDouble) -- or a decimal or exponent literal, its sign included, as DuckDbDoubleOf
 // converts it: a DECIMAL of more than 18 digits by that formula, which is not symmetric in the
 // sign (-(000009007199254740994.) is -9007199254740992). std::nullopt for anything else.
-std::optional<double> DivisionOperand(const sql::Expr& expr) {
+std::optional<double> DivisionOperand(const sql::Expr& expr, PlannerTrace* trace) {
   if (std::optional<arrow::Result<TypedConstant>> folded = FoldTyped(expr); folded.has_value()) {
     if (!folded->ok()) {
       return std::nullopt;
@@ -2647,7 +2650,7 @@ std::optional<double> DivisionOperand(const sql::Expr& expr) {
   if (const auto* lit = std::get_if<sql::Literal>(&expr);
       lit != nullptr &&
       (lit->kind == sql::Literal::Kind::kInteger || lit->kind == sql::Literal::Kind::kDecimal)) {
-    return DuckDbDoubleOf(lit->text, lit->negative);
+    return DuckDbDoubleOf(lit->text, lit->negative, trace);
   }
   return std::nullopt;
 }
@@ -2655,13 +2658,13 @@ std::optional<double> DivisionOperand(const sql::Expr& expr) {
 // `a / b` of two numbers (DivisionOperand) as the DOUBLE DuckDB computes for it (ADR 0037's CT4):
 // both converted to double and divided, so 2.0 / 3.0 is 0.6666666666666666. std::nullopt for any
 // other expression, and for a quotient that is not finite (a zero divisor), which stays refused.
-std::optional<double> ConstantQuotient(const sql::Expr& expr) {
+std::optional<double> ConstantQuotient(const sql::Expr& expr, PlannerTrace* trace = nullptr) {
   const auto* binary = std::get_if<sql::BinaryExpr>(&expr);
   if (binary == nullptr || binary->op != sql::BinaryOp::kDivide) {
     return std::nullopt;
   }
-  const std::optional<double> left = DivisionOperand(*binary->left);
-  const std::optional<double> right = DivisionOperand(*binary->right);
+  const std::optional<double> left = DivisionOperand(*binary->left, trace);
+  const std::optional<double> right = DivisionOperand(*binary->right, trace);
   if (!left.has_value() || !right.has_value()) {
     return std::nullopt;
   }
@@ -2679,8 +2682,8 @@ bool IsFoldableConstant(const sql::Expr& expr) {
 // The literal of a foldable constant's value, spanning it (IsFoldableConstant): a constant integer
 // expression's integer, or the bind error of its overflow; a quotient's DOUBLE, written with an
 // exponent so that it reads back as that DOUBLE (DuckDbTypesAsDouble).
-arrow::Result<sql::Literal> FoldConstant(const sql::Expr& expr) {
-  if (const std::optional<double> quotient = ConstantQuotient(expr)) {
+arrow::Result<sql::Literal> FoldConstant(const sql::Expr& expr, PlannerTrace* trace) {
+  if (const std::optional<double> quotient = ConstantQuotient(expr, trace)) {
     std::array<char, 64> buf{};
     const auto written = std::to_chars(buf.data(), buf.data() + buf.size(), std::fabs(*quotient),
                                        std::chars_format::scientific);
@@ -3646,8 +3649,14 @@ class Binder {
                        .node = ConstantExpr{.value = {.type = kCountInput, .value = Int128{1}}},
                        .type = kCountInput,
                        .name = "1"});
-    if (std::holds_alternative<BoolExpr>(filter->node)) {
+    const bool eager = std::holds_alternative<BoolExpr>(filter->node);
+    if (eager) {
       filter = EagerFilterOperands(std::move(filter), exprs, ids);
+    }
+    if (options_.trace != nullptr) {
+      options_.trace->Decision("binding", "aggregate_filter", TraceOutcome::kApplied,
+                               argument ? "mask_argument" : "mask_count_star",
+                               {{"eager_boolean", eager}, {"window", &masks == &window_masks_}});
     }
     return ComputedColumn(
         Leaf(Expr{.node = CaseExpr{.whens = {std::move(filter)}, .thens = {value}},
@@ -3736,6 +3745,10 @@ class Binder {
     for (std::size_t i = 0; i < window_written_.size(); ++i) {
       if (sql::EqualIgnoringSpans(sql::Expr(window_written_[i]), sql::Expr(call))) {
         const WindowCall& known = windows_[i];
+        if (options_.trace != nullptr) {
+          options_.trace->Decision("binding", "window", TraceOutcome::kApplied, "reuse",
+                                   {{"column_id", std::to_underlying(known.id)}});
+        }
         return ColumnLeaf(known.id, known.type, known.name, window_float_[i]);
       }
     }
@@ -3780,12 +3793,16 @@ class Binder {
     }
     // A count of no rows has the same value in every partition. Keep evaluating
     // keys that may fail, including columns produced by a derived input.
-    const bool constant_zero =
+    const bool empty_count =
         call.filter && FilterConstant(**call.filter) && !IsTrueFilterLiteral(**call.filter) &&
-        bound.kind == WindowCall::Kind::kAggregate && bound.aggregate == AggKind::kCountStar &&
-        bound.frame == WindowCall::Frame::kWholePartition && call.specification.order_by.empty() &&
-        shape_ == Shape::kProjection && !outer_encloses_ && scope_.bindings().size() == 1 &&
-        std::holds_alternative<TableSource>(scope_.bindings().front().source()) &&
+        bound.kind == WindowCall::Kind::kAggregate && bound.aggregate == AggKind::kCountStar;
+    const bool simple_input =
+        empty_count && bound.frame == WindowCall::Frame::kWholePartition &&
+        call.specification.order_by.empty() && shape_ == Shape::kProjection && !outer_encloses_ &&
+        scope_.bindings().size() == 1 &&
+        std::holds_alternative<TableSource>(scope_.bindings().front().source());
+    const bool constant_zero =
+        simple_input &&
         std::ranges::all_of(call.specification.partition_by, [](const sql::Expr& key) {
           return std::holds_alternative<sql::ColumnRef>(key);
         });
@@ -3826,12 +3843,31 @@ class Binder {
       if (bound.kind != WindowCall::Kind::kAggregate &&
           std::holds_alternative<sql::SubqueryExpr>(*key.expr) &&
           IndependentWindowScalar(column.id)) {
+        if (options_.trace != nullptr) {
+          options_.trace->Decision("binding", "window", TraceOutcome::kSkipped,
+                                   "independent_scalar_order",
+                                   {{"column_id", std::to_underlying(column.id)}});
+        }
         continue;
       }
       bound.order_by.push_back(
           SortKey{.column = std::move(column),
                   .descending = key.direction == sql::WindowOrder::Direction::kDesc,
                   .nulls_first = key.nulls == sql::WindowOrder::Nulls::kFirst});
+    }
+    if (options_.trace != nullptr) {
+      std::string_view reason = empty_count ? "retain_filtered_count" : "new_window";
+      if (constant_zero) {
+        reason = "constant_zero";
+      }
+      options_.trace->Decision(
+          "binding", "window", dry_run_ ? TraceOutcome::kSkipped : TraceOutcome::kApplied,
+          dry_run_ ? "bind_only" : reason,
+          {{"partition_keys", bound.partition_by.size()},
+           {"order_keys", bound.order_by.size()},
+           {"whole_partition", bound.frame == WindowCall::Frame::kWholePartition},
+           {"simple_input", simple_input},
+           {"computed_partition", simple_input && !constant_zero}});
     }
     if (constant_zero) {
       return Leaf(Expr{.node = ConstantExpr{.value = {.type = bound.type, .value = Int128{0}}},
@@ -3870,9 +3906,23 @@ class Binder {
   // DuckDB has given groups by the time its rewriter runs: there the addition is computed, as in
   // DuckDB, and the SUM stays one that ADR 0023's Path 2 answers.
   arrow::Result<std::optional<SumRewrite>> RewritableSum(const sql::AggregateCall& call) {
-    if (HasGroupingKeys(stmt_) || call.kind != sql::AggKind::kSum || call.distinct || call.filter ||
-        !call.arg.has_value() || Correlated()) {
+    if (call.kind != sql::AggKind::kSum) {
       return std::nullopt;
+    }
+    const auto refuse = [&](std::string_view reason) -> std::optional<SumRewrite> {
+      if (options_.trace != nullptr) {
+        options_.trace->Decision("binding", "rewrite_sum", TraceOutcome::kRejected, reason);
+      }
+      return std::nullopt;
+    };
+    if (HasGroupingKeys(stmt_)) {
+      return refuse("grouping_keys");
+    }
+    if (call.distinct || call.filter) {
+      return refuse(call.distinct ? "distinct" : "filter");
+    }
+    if (!call.arg.has_value() || Correlated()) {
+      return refuse(call.arg ? "correlated" : "no_argument");
     }
     const bool argument = std::exchange(aggregate_argument_, true);
     const bool dry_run = std::exchange(dry_run_, false);  // as BindAggregate's
@@ -3880,7 +3930,11 @@ class Binder {
     aggregate_argument_ = argument;
     dry_run_ = dry_run;
     ARROW_RETURN_NOT_OK(whole.status());
-    return SumRewriteOf(RewriteArithmetic(whole->expr));
+    auto rewrite = SumRewriteOf(RewriteArithmetic(whole->expr, options_.trace));
+    if (!rewrite) {
+      return refuse("no_signed_constant_addition");
+    }
+    return rewrite;
   }
 
   // The sum rewrite of SUM(arg) for a bound and rewritten `arg`, or std::nullopt.
@@ -3929,6 +3983,11 @@ class Binder {
   // `other` as it is: SUM(1 + (2 + x)), whose constants lead and so stay apart, is
   // SUM(x) + 2 * COUNT(x) + 1 * COUNT(2 + x), which computes 2 + x, as DuckDB does.
   arrow::Result<Typed> RewrittenSum(const SumRewrite& rewrite, SourceSpan span, std::string name) {
+    if (options_.trace != nullptr) {
+      options_.trace->Decision("binding", "rewrite_sum", TraceOutcome::kApplied,
+                               "sum_plus_scaled_count",
+                               {{"type", std::to_underlying(rewrite.other.expr->type.id())}});
+    }
     const std::string& other = rewrite.other.expr->name;
     Typed sum_column;
     if (const auto again = SumRewriteOf(rewrite.other.expr)) {
@@ -4399,8 +4458,8 @@ class Binder {
   arrow::Result<SubqueryBlock> BindSubqueryBlock(const SubqueryConjunct& form, bool having,
                                                  bool where_exists = false);
   // The key type of an IN subquery's join, of its probe and its set's column, or its refusal.
-  static arrow::Result<LogicalType> InKeyType(const Typed& probe, LogicalType set,
-                                              const sql::SubqueryExpr& s);
+  arrow::Result<LogicalType> InKeyType(const Typed& probe, LogicalType set,
+                                       const sql::SubqueryExpr& s) const;
   void InKeys(SubqueryJoin& join, const Typed& probe, const SubqueryBlock& block, LogicalType type,
               SourceSpan span);
   // A subquery's value (ADR 0041's decisions 9 and 10), in HAVING's slot (`group`) or else the
@@ -4413,6 +4472,8 @@ class Binder {
   Typed PlantValue(const sql::SubqueryExpr& s, SubqueryBlock block, bool group);
   // The value of a subquery written alike in the same slot before, or nullptr.
   struct BoundValue;
+  void TraceValueReuse(const BoundValue& value, std::string_view reason,
+                       TraceOutcome outcome = TraceOutcome::kApplied) const;
   enum class ValueStage : std::uint8_t { kQueryBlock, kBeforeWindow, kAfterWindow };
   enum class AliasLookup : std::uint8_t { kSameClause, kValidated };
   [[nodiscard]] BoundValue* FindValue(const sql::SubqueryExpr& s, bool group,
@@ -4536,7 +4597,7 @@ class Binder {
   arrow::Status OrderRelations();
   arrow::Status OrderBlock(std::size_t b);
   struct JoinBlock;
-  [[nodiscard]] std::vector<JoinStep> OrderConnectedBlock(const JoinBlock& block) const;
+  [[nodiscard]] std::vector<JoinStep> OrderConnectedBlock(std::size_t b) const;
   void RefineBuildSides(JoinBlock& block);
   [[nodiscard]] std::optional<int64_t> EstimateKeyOverlap(const JoinBlock& block,
                                                           const JoinStep& step);
@@ -5565,24 +5626,27 @@ struct MoveStep {
 };
 
 MoveStep MoveStepOf(ArithOp arith, Int128 c, bool constant_right, Int128 k, sql::CompareOp op,
-                    IntegerRange range, bool distinct) {
+                    IntegerRange range, bool distinct, std::string_view& guard) {
   const auto fits = [&range](Int128 v) { return v >= range.min && v <= range.max; };
   const bool equal = op == sql::CompareOp::kEq && !distinct;
   const bool not_equal = op == sql::CompareOp::kNe && !distinct;
-  const MoveStep stop{};
+  const auto stop = [&](std::string_view reason) {
+    guard = reason;
+    return MoveStep{};
+  };
   const MoveStep never{.kind = MoveStep::Kind::kDecide, .truth = false};
   Int128 moved = 0;
   sql::CompareOp next = op;
   switch (arith) {
     case ArithOp::kAdd:
       if (__builtin_sub_overflow(k, c, &moved)) {
-        return stop;
+        return stop("subtraction_overflow");
       }
       break;
     case ArithOp::kSubtract:
       if (constant_right ? __builtin_add_overflow(k, c, &moved)
                          : __builtin_sub_overflow(c, k, &moved)) {
-        return stop;
+        return stop(constant_right ? "addition_overflow" : "subtraction_overflow");
       }
       if (!constant_right) {
         next = Mirror(op);
@@ -5590,25 +5654,26 @@ MoveStep MoveStepOf(ArithOp arith, Int128 c, bool constant_right, Int128 k, sql:
       break;
     case ArithOp::kMultiply:
       if (c == 0) {
-        return stop;  // DuckDB leaves x * 0 to its ArithmeticSimplification (and k % 0 is none)
+        return stop("zero_multiplier");  // DuckDB leaves x * 0 to its ArithmeticSimplification (and
+                                         // k % 0 is none)
       }
       if (k % c != 0) {
         if (equal || not_equal) {
           return MoveStep{.kind = MoveStep::Kind::kDecide, .truth = not_equal};
         }
-        return stop;
+        return stop("non_integral_quotient");
       }
       moved = k / c;
       next = c < 0 ? Mirror(op) : op;
       break;
     default:
-      return stop;
+      return stop("unsupported_arithmetic");
   }
   if (!fits(moved)) {
     if (arith == ArithOp::kMultiply && not_equal) {
       return MoveStep{.kind = MoveStep::Kind::kDecide, .truth = true};
     }
-    return equal ? never : stop;
+    return equal ? never : stop("result_out_of_range");
   }
   return MoveStep{.kind = MoveStep::Kind::kMove, .k = moved, .op = next};
 }
@@ -5624,21 +5689,24 @@ bool IsIntegerLiteral(const sql::Expr& expr) {
 // Whether DuckDB 2.0 removes a comparison's cast from `from` to `to`: the column cast must
 // be lossless and the constant k must convert back exactly under its invertibility rules.
 // A narrowing or otherwise lossy cast stays in the expression and can still fail at runtime.
-bool DropsCast(LogicalType from, LogicalType to, Int128 k) {
+bool DropsCast(LogicalType from, LogicalType to, Int128 k, std::string_view& guard) {
   // DuckDB 2.0 checks the column cast before trying to cast the constant back. Integer
   // narrowing can throw; a signed target must also hold every unsigned source value.
   const bool floating = to == LogicalType::kDouble &&
                         (from == LogicalType::kSmallInt || from == LogicalType::kUSmallInt ||
                          from == LogicalType::kInteger);
   if (!floating && !IsExactWidening(from, to)) {
+    guard = "lossy_cast";
     return false;
   }
   if (!floating && IsInteger(from) != IsInteger(to)) {
     // Integer/DECIMAL casts do not meet DuckDB's constant-side invertibility rule: an
     // integer type cannot hold all values of a DECIMAL with the same digit width.
+    guard = "integer_decimal_cast";
     return false;
   }
   if (from == LogicalType::kDecimal && to == LogicalType::kDecimal && from.scale() != to.scale()) {
+    guard = "scale_change";
     return false;
   }
   // An integer k in an integer type's range, or within a DECIMAL(p, s)'s p - s integer digits.
@@ -5650,7 +5718,11 @@ bool DropsCast(LogicalType from, LogicalType to, Int128 k) {
     const Int128 limit = PowerOfTen(type.width() - type.scale());
     return k > -limit && k < limit;
   };
-  return holds(from) && (floating || holds(to));
+  if (!holds(from) || (!floating && !holds(to))) {
+    guard = "constant_out_of_cast_range";
+    return false;
+  }
+  return true;
 }
 
 // The type DuckDB's binder gives a BETWEEN, casting its operand and both bounds to it, so that both
@@ -5660,7 +5732,8 @@ bool DropsCast(LogicalType from, LogicalType to, Int128 k) {
 // (CommonValueType). std::nullopt where a value does not bind or is no number (a string literal,
 // which takes the other's type, or a date): the comparisons then move as they would alone.
 template <class BindFn>
-std::optional<LogicalType> BetweenType(const sql::BetweenExpr& between, const BindFn& bind) {
+std::optional<LogicalType> BetweenType(const sql::BetweenExpr& between, const BindFn& bind,
+                                       PlannerTrace* trace) {
   struct Value {
     LogicalType type;
     std::optional<Int128> literal;  // an integer literal's value, of its own type
@@ -5687,14 +5760,14 @@ std::optional<LogicalType> BetweenType(const sql::BetweenExpr& between, const Bi
     const IntegerRange range = RangeOf(type);
     return value >= range.min && value <= range.max;
   };
-  const auto compared = [&fits](const Value& a, const Value& b) {
+  const auto compared = [&fits, trace](const Value& a, const Value& b) {
     if (a.literal.has_value() && !b.literal.has_value() && fits(*a.literal, b.type)) {
       return b.type;
     }
     if (b.literal.has_value() && !a.literal.has_value() && fits(*b.literal, a.type)) {
       return a.type;
     }
-    return CommonValueType(a.type, b.type).value_or(a.type);
+    return CommonValueType(a.type, b.type, trace).value_or(a.type);
   };
   const std::optional<Value> operand = value_of(*between.operand);
   const std::optional<Value> low = value_of(*between.low);
@@ -5718,8 +5791,16 @@ template <class BindFn>
 arrow::Result<std::optional<Binder::Moved>> Binder::MoveConstants(
     const sql::Expr& operand, sql::CompareOp op, const sql::Literal& literal, const BindFn& bind,
     std::optional<LogicalType> folded_type, bool distinct) {
-  if (IsApproximateNumber(literal.text)) {
+  const auto stopped = [&](std::string_view guard) {
+    if (options_.trace != nullptr && (std::holds_alternative<sql::BinaryExpr>(operand) ||
+                                      std::holds_alternative<sql::CastExpr>(operand))) {
+      options_.trace->Decision("binding", "move_guard", TraceOutcome::kRejected, guard,
+                               {{"comparison", std::to_underlying(op)}, {"distinct", distinct}});
+    }
     return std::nullopt;
+  };
+  if (IsApproximateNumber(literal.text)) {
+    return stopped("approximate_literal");
   }
   Int128 k = 0;
   if (literal.kind == sql::Literal::Kind::kDecimal) {
@@ -5728,18 +5809,18 @@ arrow::Result<std::optional<Binder::Moved>> Binder::MoveConstants(
     const std::optional<DecimalLiteral> decimal =
         ParseDecimalLiteral(literal.text, literal.negative);
     if (!decimal.has_value() || decimal->type.scale() != 0) {
-      return std::nullopt;
+      return stopped("non_integral_decimal");
     }
     k = decimal->unscaled;
-    folded_type = CommonValueType(folded_type, decimal->type);
+    folded_type = CommonValueType(folded_type, decimal->type, options_.trace);
   } else if (literal.kind == sql::Literal::Kind::kInteger) {
     const auto exact = ParseExactNumber(literal.text, literal.negative);
     if (!exact.has_value() || exact->huge) {
-      return std::nullopt;
+      return stopped("oversized_integer");
     }
     k = exact->negative ? -exact->magnitude : exact->magnitude;
   } else {
-    return std::nullopt;
+    return stopped("non_numeric_literal");
   }
   sql::CompareOp current = op;
   bool changed = false;
@@ -5753,19 +5834,21 @@ arrow::Result<std::optional<Binder::Moved>> Binder::MoveConstants(
   // a constant expression k was folded from or of a BETWEEN (BetweenType) where wider; then that
   // of each operand a dropped cast reaches.
   ARROW_ASSIGN_OR_RAISE(const Typed whole, bind(operand));
-  LogicalType compared = CommonValueType(whole.expr->type, folded_type).value_or(whole.expr->type);
+  LogicalType compared =
+      CommonValueType(whole.expr->type, folded_type, options_.trace).value_or(whole.expr->type);
   // In DuckDB 2.0 the complete operand is simplified before the comparison's rules run.
-  ExprPtr x = RewriteArithmetic(whole.expr);
+  ExprPtr x = RewriteArithmetic(whole.expr, options_.trace);
   changed = x != whole.expr;
   // The passes, each followed by the moves it allows (a pass reads no cast of a value to its own
   // type, which DuckDB's binder never writes).
   for (;;) {
-    ExprPtr passed = RewriteArithmetic(x);
+    ExprPtr passed = RewriteArithmetic(x, options_.trace);
     bool stepped = passed != x;
     x = std::move(passed);
+    std::string_view guard;
     for (;;) {
       if (x->type != compared) {
-        if (!DropsCast(x->type, compared, k)) {
+        if (!DropsCast(x->type, compared, k, guard)) {
           break;
         }
         compared = x->type;
@@ -5773,7 +5856,7 @@ arrow::Result<std::optional<Binder::Moved>> Binder::MoveConstants(
       }
       const LogicalType type = x->type;
       if (const auto* cast = std::get_if<CastExpr>(&x->node)) {
-        if (!DropsCast(cast->operand->type, type, k)) {
+        if (!DropsCast(cast->operand->type, type, k, guard)) {
           break;
         }
         x = cast->operand;
@@ -5782,10 +5865,12 @@ arrow::Result<std::optional<Binder::Moved>> Binder::MoveConstants(
         continue;
       }
       if (!IsInteger(type)) {
+        guard = "non_integer_operand";
         break;
       }
       const IntegerRange range = RangeOf(type);
       if (k < range.min || k > range.max) {
+        guard = "constant_out_of_range";
         break;
       }
       const auto* arith = std::get_if<ArithExpr>(&x->node);
@@ -5795,11 +5880,12 @@ arrow::Result<std::optional<Binder::Moved>> Binder::MoveConstants(
       const std::optional<Int128> right = IntegerConstant(*arith->right);
       const std::optional<Int128> left = IntegerConstant(*arith->left);
       if (right.has_value() == left.has_value()) {
-        break;  // no constant, or two that DuckDB leaves unfolded
+        guard = right ? "two_unfolded_constants" : "no_constant";
+        break;
       }
       const ExprPtr& rest = right.has_value() ? arith->left : arith->right;
       const MoveStep step = MoveStepOf(arith->op, right.value_or(left.value_or(0)),
-                                       right.has_value(), k, current, range, distinct);
+                                       right.has_value(), k, current, range, distinct, guard);
       if (step.kind == MoveStep::Kind::kDecide) {
         return decided(rest, step);
       }
@@ -5812,6 +5898,9 @@ arrow::Result<std::optional<Binder::Moved>> Binder::MoveConstants(
       stepped = true;
     }
     if (!stepped) {
+      if (!guard.empty()) {
+        stopped(guard);
+      }
       break;
     }
     changed = true;
@@ -5889,7 +5978,7 @@ struct Binder::BindConditionOf {
         .literal = literal,
         .list = list,
         .span = span};
-    return BindComparison(cmp, column, operand.stored_as_float);
+    return BindComparison(cmp, column, binder.options_.trace, operand.stored_as_float);
   }
 
   arrow::Result<Predicate> operator()(const sql::LikeExpr& like) const {
@@ -5907,11 +5996,15 @@ struct Binder::BindConditionOf {
       if (const auto* literal = std::get_if<sql::Literal>(&value)) {
         list.push_back(*literal);
       } else {
-        ARROW_ASSIGN_OR_RAISE(sql::Literal folded, FoldConstant(value));
+        auto folded = FoldConstant(value, binder.options_.trace);
         if (auto* trace = binder.options_.trace) {
-          trace->Decision("binding", "fold_constant", TraceOutcome::kApplied, "in_list");
+          trace->Decision("binding", "fold_constant",
+                          folded.ok() ? TraceOutcome::kApplied : TraceOutcome::kFailed,
+                          folded.ok() ? "in_list" : "in_list_overflow",
+                          {{"item_index", list.size()}});
         }
-        list.push_back(std::move(folded));
+        ARROW_RETURN_NOT_OK(folded.status());
+        list.push_back(*std::move(folded));
       }
     }
     return WithLiteral(*in.operand, in.negated ? sql::CompareOp::kNotIn : sql::CompareOp::kIn,
@@ -5933,30 +6026,52 @@ struct Binder::BindConditionOf {
     // of its own type, which DuckDB casts the operand to (MoveConstants).
     for (const bool left : {true, false}) {
       const sql::Expr& side = left ? *binary.left : *binary.right;
-      if (std::holds_alternative<sql::Literal>(side) || !IsFoldableConstant(side) ||
-          (!input && binder.ReadsDuplicateGroupValue(side))) {
+      if (std::holds_alternative<sql::Literal>(side) || !IsFoldableConstant(side)) {
         continue;
       }
-      ARROW_ASSIGN_OR_RAISE(sql::Literal folded, FoldConstant(side));
+      auto* trace = binder.options_.trace;
+      if (!input && binder.ReadsDuplicateGroupValue(side)) {
+        if (trace != nullptr) {
+          trace->Decision("binding", "fold_constant", TraceOutcome::kSkipped, "reads_padded_key",
+                          {{"left", left}});
+        }
+        continue;
+      }
+      auto result = FoldConstant(side, binder.options_.trace);
+      if (!result.ok() && trace != nullptr) {
+        trace->Decision("binding", "fold_constant", TraceOutcome::kFailed, "comparison_overflow",
+                        {{"left", left}});
+      }
+      ARROW_ASSIGN_OR_RAISE(sql::Literal folded, std::move(result));
       if (!input && binder.PaddedDuplicateGroupKey() && IsDuplicateGroupLiteral(folded)) {
+        if (trace != nullptr) {
+          trace->Decision("binding", "fold_constant", TraceOutcome::kSkipped, "matches_padded_key",
+                          {{"left", left}});
+        }
         continue;
       }
-      if (auto* trace = binder.options_.trace) {
-        trace->Decision("binding", "fold_constant", TraceOutcome::kApplied, "comparison");
+      if (trace != nullptr) {
+        trace->Decision("binding", "fold_constant", TraceOutcome::kApplied, "comparison",
+                        {{"left", left}});
       }
       sql::BinaryExpr literal = binary;
       (left ? literal.left : literal.right) = sql::Box<sql::Expr>(sql::Expr(std::move(folded)));
       BindConditionOf typed = *this;
       if (const auto constant = FoldTyped(side); constant.has_value() && constant->ok()) {
-        typed.folded_type = CommonValueType(typed.folded_type, (*constant)->type);
+        typed.folded_type =
+            CommonValueType(typed.folded_type, (*constant)->type, binder.options_.trace);
       }
       return typed(literal);
     }
     const sql::CompareOp op = SqlCompareOp(binary.op);
-    const auto literal_of = [&](const sql::Expr& operand) {
-      return !input && binder.PaddedDuplicateGroupKey() && IsDuplicateGroupLiteral(operand)
-                 ? nullptr
-                 : std::get_if<sql::Literal>(&operand);
+    const auto literal_of = [&](const sql::Expr& operand) -> const sql::Literal* {
+      if (!input && binder.PaddedDuplicateGroupKey() && IsDuplicateGroupLiteral(operand)) {
+        if (auto* trace = binder.options_.trace) {
+          trace->Decision("binding", "fold_constant", TraceOutcome::kSkipped, "padded_literal");
+        }
+        return nullptr;
+      }
+      return std::get_if<sql::Literal>(&operand);
     };
     const auto* left_literal = literal_of(*binary.left);
     const auto* right_literal = literal_of(*binary.right);
@@ -6327,7 +6442,7 @@ arrow::Result<Typed> Binder::BindBool(const sql::Expr& expr, const BindFn& bind,
     // operand >= low AND operand <= high, under a NOT when negated; named as DuckDB names it.
     ARROW_RETURN_NOT_OK(CheckBetweenTypes(*between, bind));
     BoolExpr both{.op = BoolOp::kAnd, .args = {}};
-    const std::optional<LogicalType> folded = BetweenType(*between, bind);
+    const std::optional<LogicalType> folded = BetweenType(*between, bind, options_.trace);
     for (const sql::Expr& comparison : BetweenComparisons(*between)) {
       const WrittenScope written(*this, comparison, WrittenComparison{.folded_type = folded});
       ARROW_ASSIGN_OR_RAISE(Typed arg, BindBool(comparison, bind, input));
@@ -6443,11 +6558,11 @@ bool IsExactNumber(LogicalType type) { return IsInteger(type) || type == Logical
 // integers or DECIMALs, whose blocks it casts below the union, and FLOAT is DOUBLE here, its flag
 // aside. Every other mix -- VARCHAR, DATE or TIMESTAMP with another type, a DOUBLE with an integer
 // or a DECIMAL -- has no exact widening, so no type.
-std::optional<LogicalType> UnionAllType(LogicalType so_far, LogicalType next) {
+std::optional<LogicalType> UnionAllType(LogicalType so_far, LogicalType next, PlannerTrace* trace) {
   if (so_far != next && !(IsExactNumber(so_far) && IsExactNumber(next))) {
     return std::nullopt;
   }
-  return CommonValueType(so_far, next);
+  return CommonValueType(so_far, next, trace);
 }
 
 // Where values are typed together, as the refusals name it: CASE's values, or COALESCE's
@@ -6463,10 +6578,10 @@ constexpr ValuesContext kCoalesceValues{.name = "COALESCE", .value = "a COALESCE
 // fold's (CommonValueType, ADR 0037's NL1) for two numbers. antb1 refuses DATE with TIMESTAMP
 // (exit 4) and every other mix, as DuckDB refuses most of them.
 arrow::Result<LogicalType> CaseCommon(LogicalType a, LogicalType b, SourceSpan span,
-                                      ValuesContext context = kCaseValues) {
+                                      ValuesContext context, PlannerTrace* trace) {
   const auto number = [](LogicalType t) { return IsNumeric(t) || t == LogicalType::kDecimal; };
   // The fold has a type for any two types; only NULL with NULL is none.
-  if (const ValueType common = CommonValueType(a, b);
+  if (const ValueType common = CommonValueType(a, b, trace);
       common.has_value() && (a == b || (number(a) && number(b)))) {
     return *common;
   }
@@ -6551,7 +6666,7 @@ std::optional<TypedConstant> CaseIntegerLiteral(const sql::Expr& expr) {
 arrow::Result<LogicalType> DecimalCaseType(const std::vector<Typed>& values,
                                            const std::vector<const sql::Expr*>& exprs,
                                            const std::vector<std::size_t>& order, bool first_kept,
-                                           ValuesContext context) {
+                                           ValuesContext context, PlannerTrace* trace) {
   struct Folded {
     enum class Kind : std::uint8_t { kNull, kPlain, kInteger, kString };
     Kind kind = Kind::kNull;
@@ -6628,7 +6743,7 @@ arrow::Result<LogicalType> DecimalCaseType(const std::vector<Typed>& values,
       }
     }
     ARROW_ASSIGN_OR_RAISE(const LogicalType type,
-                          CaseCommon(folded.type, next.type, span, context));
+                          CaseCommon(folded.type, next.type, span, context, trace));
     folded = Folded{.kind = kPlain, .type = type, .value = 0};
   }
   if (string_literal != nullptr) {
@@ -6655,11 +6770,12 @@ arrow::Result<LogicalType> DecimalCaseType(const std::vector<Typed>& values,
 arrow::Result<std::optional<LogicalType>> ValuesType(std::vector<Typed>& values,
                                                      const std::vector<const sql::Expr*>& exprs,
                                                      const std::vector<std::size_t>& order,
-                                                     bool first_kept, ValuesContext context) {
+                                                     bool first_kept, ValuesContext context,
+                                                     PlannerTrace* trace) {
   if (std::ranges::any_of(values, [](const Typed& v) {
         return v.expr != nullptr && v.expr->type == LogicalType::kDecimal;
       })) {
-    return DecimalCaseType(values, exprs, order, first_kept, context);
+    return DecimalCaseType(values, exprs, order, first_kept, context, trace);
   }
   std::optional<LogicalType> type;
   // In written order (CASE: the THEN values, then the ELSE value).
@@ -6679,7 +6795,7 @@ arrow::Result<std::optional<LogicalType>> ValuesType(std::vector<Typed>& values,
       if (!type.has_value()) {
         type = v.expr->type;
       } else if (!(v.literal && IsInteger(*type) && Fits(*v.expr, *type))) {
-        ARROW_ASSIGN_OR_RAISE(type, CaseCommon(*type, v.expr->type, span, context));
+        ARROW_ASSIGN_OR_RAISE(type, CaseCommon(*type, v.expr->type, span, context, trace));
       }
     }
   }
@@ -6718,7 +6834,7 @@ arrow::Result<std::optional<LogicalType>> ValuesType(std::vector<Typed>& values,
                                           context.value, ToString(*type)),
                               lit.span);
     } else if (*type != LogicalType::kVarchar) {
-      ARROW_RETURN_NOT_OK(CaseCommon(*type, LogicalType::kVarchar, lit.span, context));
+      ARROW_RETURN_NOT_OK(CaseCommon(*type, LogicalType::kVarchar, lit.span, context, trace));
     }
   }
   return type;
@@ -6767,7 +6883,8 @@ arrow::Result<Typed> Binder::BindCase(const sql::CaseExpr& c, const BindFn& bind
   }
   ARROW_ASSIGN_OR_RAISE(
       const std::optional<LogicalType> type,
-      ValuesType(values, value_exprs, order, /*first_kept=*/c.otherwise.has_value(), kCaseValues));
+      ValuesType(values, value_exprs, order, /*first_kept=*/c.otherwise.has_value(), kCaseValues,
+                 options_.trace));
   for (std::size_t i = 0; i < c.branches.size(); ++i) {
     node.thens.push_back(std::move(values[i].expr));
   }
@@ -6803,8 +6920,9 @@ arrow::Result<Typed> Binder::BindCoalesce(const sql::FunctionCall& call, const B
     order.push_back(i);
   }
   name += ')';
-  ARROW_ASSIGN_OR_RAISE(const std::optional<LogicalType> type,
-                        ValuesType(values, exprs, order, /*first_kept=*/true, kCoalesceValues));
+  ARROW_ASSIGN_OR_RAISE(
+      const std::optional<LogicalType> type,
+      ValuesType(values, exprs, order, /*first_kept=*/true, kCoalesceValues, options_.trace));
   if (!type.has_value()) {
     return arrow::Status::Invalid("COALESCE without a typed argument");  // no argument is NULL
   }
@@ -6924,8 +7042,16 @@ std::optional<arrow::Result<Constant>> CastConstant(const sql::Expr& expr, Logic
 template <class BindFn>
 arrow::Result<Typed> Binder::BindCast(const sql::CastExpr& cast, const BindFn& bind,
                                       bool group_output) {
-  ARROW_ASSIGN_OR_RAISE(const std::optional<CastTarget> target, CastTargetOf(cast));
+  auto resolved = CastTargetOf(cast);
+  if (!resolved.ok() && options_.trace != nullptr) {
+    options_.trace->Decision("binding", "fold_cast", TraceOutcome::kFailed, "invalid_decimal_type");
+  }
+  ARROW_ASSIGN_OR_RAISE(const std::optional<CastTarget> target, std::move(resolved));
   if (!target.has_value()) {
+    if (options_.trace != nullptr) {
+      options_.trace->Decision("binding", "fold_cast", TraceOutcome::kRejected,
+                               "unsupported_target");
+    }
     return UnsupportedError(std::format("CAST to {} is not supported", Clip(TypeText(cast))),
                             cast.type_span);
   }
@@ -6941,21 +7067,30 @@ arrow::Result<Typed> Binder::BindCast(const sql::CastExpr& cast, const BindFn& b
     const auto folded = FoldTyped(*cast.operand);
     return folded.has_value() && folded->ok() && (*folded)->type == to;
   }();
+  const bool padded = !own_type && group_output && ReadsDuplicateGroupValue(*cast.operand);
   if (std::optional<arrow::Result<Constant>> constant =
-          own_type || (group_output && ReadsDuplicateGroupValue(*cast.operand))
-              ? std::nullopt
-              : CastConstant(*cast.operand, to)) {
+          own_type || padded ? std::nullopt : CastConstant(*cast.operand, to)) {
     if (options_.trace != nullptr) {
       options_.trace->Decision("binding", "fold_cast",
                                constant->ok() ? TraceOutcome::kApplied : TraceOutcome::kFailed,
-                               constant->ok() ? "constant" : "invalid_constant");
+                               constant->ok() ? "constant" : "invalid_constant",
+                               {{"to_type", std::to_underlying(to.id())}});
     }
     ARROW_ASSIGN_OR_RAISE(Constant value, *std::move(constant));
     return Leaf(Expr{.node = ConstantExpr{.value = std::move(value)}, .type = to, .name = name});
   }
   ARROW_ASSIGN_OR_RAISE(const Typed value, bind(*cast.operand));
   const LogicalType from = value.expr->type;
+  const auto report = [&](TraceOutcome outcome, std::string_view reason) {
+    if (options_.trace != nullptr) {
+      options_.trace->Decision("binding", "fold_cast", outcome, reason,
+                               {{"from_type", std::to_underlying(from.id())},
+                                {"to_type", std::to_underlying(to.id())},
+                                {"padded_key", padded}});
+    }
+  };
   if (value.literal && from == LogicalType::kDouble) {
+    report(TraceOutcome::kRejected, "double_literal");
     // A number DuckDB types as DOUBLE (1e3), which antb1 answers as no value of its own.
     return UnsupportedError(std::format("CAST of the number {} to {} is not supported",
                                         ExprName(*cast.operand), ToString(to)),
@@ -6964,12 +7099,10 @@ arrow::Result<Typed> Binder::BindCast(const sql::CastExpr& cast, const BindFn& b
   // An identity too is a CastExpr (IsExactWidening holds of a type and itself): a computed value,
   // so a GROUP BY of it groups by the cast and not by its column, as in DuckDB.
   if (!value.literal && IsExecutableCast(from, to)) {
-    if (options_.trace != nullptr) {
-      options_.trace->Decision("binding", "fold_cast", TraceOutcome::kUnchanged,
-                               own_type ? "preserve_arithmetic" : "runtime_evaluation");
-    }
+    report(TraceOutcome::kUnchanged, own_type ? "preserve_arithmetic" : "runtime_evaluation");
     return Leaf(Expr{.node = CastExpr{.operand = value.expr}, .type = to, .name = std::move(name)});
   }
+  report(TraceOutcome::kRejected, value.literal ? "literal_operand" : "unsupported_conversion");
   return UnsupportedError(
       std::format("CAST of {} values to {} is not supported", ToString(from), ToString(to)),
       cast.span);
@@ -7111,6 +7244,16 @@ void Binder::BuildBlocks() {
              .span = stmt_.from[i].connector_span});
     unit_at_[i] = units_.size() - 1;
     relations_.push_back(Relation{.unit = units_.size() - 1});
+    if (auto* trace = options_.trace; trace != nullptr && trace->WantsDecisions()) {
+      trace->Decision("binding", "outer_blocks", TraceOutcome::kApplied,
+                      connector == sql::Connector::kFull ? "full_join" : "left_join",
+                      {{"unit", unit_at_[i]},
+                       {"position", i},
+                       {"relation", relations_.size() - 1},
+                       {"left_block", left},
+                       {"right_block", right},
+                       {"left_inputs", group.size()}});
+    }
     group.assign({relations_.size() - 1});
   }
   top.insert(top.end(), group.begin(), group.end());
@@ -7241,7 +7384,8 @@ arrow::Status Binder::ClassifyConjunct(const sql::Expr& conjunct, SourceSpan ele
     return BindAcrossRelations(conjunct, bindings);
   }
   const std::optional<LogicalType> folded = BetweenType(
-      std::get<sql::BetweenExpr>(conjunct), [this](const sql::Expr& e) { return BindInput(e); });
+      std::get<sql::BetweenExpr>(conjunct), [this](const sql::Expr& e) { return BindInput(e); },
+      options_.trace);
   for (const sql::Expr* part : {&comparisons.front(), &comparisons.back()}) {
     const WrittenScope written(*this, *part, WrittenComparison{.folded_type = folded});
     ARROW_RETURN_NOT_OK(BindConjunct(*part, element));
@@ -7291,6 +7435,10 @@ arrow::Status Binder::BindUnitConjunct(std::size_t u, const sql::Expr& conjunct,
     } else if (BlockHolds(right, binding)) {
       reads_right = true;
     } else {
+      if (auto* trace = options_.trace; trace != nullptr && trace->WantsDecisions()) {
+        trace->Decision("binding", "route_outer_on", TraceOutcome::kRejected, "outside_inputs",
+                        {{"unit", u}, {"binding", binding}});
+      }
       return UnsupportedError(std::format("a {} JOIN's ON must read its own two inputs only, and "
                                           "this reads a FROM item before them",
                                           ToString(units_[u].kind)),
@@ -7349,7 +7497,7 @@ arrow::Status Binder::BindUnitConjunct(std::size_t u, const sql::Expr& conjunct,
     const std::optional<Side> b = side(1);
     const std::optional<LogicalType> type =
         a.has_value() && b.has_value() && a->block != b->block
-            ? KeyType(predicate->operands[0]->type, predicate->operands[1]->type)
+            ? KeyType(predicate->operands[0]->type, predicate->operands[1]->type, options_.trace)
             : std::nullopt;
     if (type.has_value() && IsExactWidening(predicate->operands[0]->type, *type) &&
         IsExactWidening(predicate->operands[1]->type, *type)) {
@@ -7460,9 +7608,11 @@ arrow::Status Binder::BindOnOneRelation(const sql::Expr& conjunct, SourceSpan el
           ? std::vector<const sql::Expr*>{&conjunct}
           : std::vector<const sql::Expr*>{&comparisons.front(), &comparisons.back()};
   const std::optional<LogicalType> folded =
-      comparisons.empty() ? std::nullopt
-                          : BetweenType(std::get<sql::BetweenExpr>(conjunct),
-                                        [this](const sql::Expr& e) { return BindInput(e); });
+      comparisons.empty()
+          ? std::nullopt
+          : BetweenType(
+                std::get<sql::BetweenExpr>(conjunct),
+                [this](const sql::Expr& e) { return BindInput(e); }, options_.trace);
   for (const sql::Expr* part : parts) {
     const WrittenScope written(*this, *part, WrittenComparison{.folded_type = folded});
     ARROW_ASSIGN_OR_RAISE(Predicate predicate, BindCondition(*part, /*having=*/false));
@@ -7492,13 +7642,14 @@ arrow::Status Binder::BindAcrossRelations(const sql::Expr& conjunct,
       const Typed bound,
       BindBool(conjunct, [this](const sql::Expr& e) { return BindInput(e); }, /*input=*/true));
   const auto* predicate = std::get_if<PredicateExpr>(&bound.expr->node);
+  std::string_view refusal = "not_key_equality";
   if (predicate != nullptr && IsKeyPredicate(predicate->predicate) &&
       predicate->operands.size() == 2) {
     const std::vector<std::size_t> left = RelationsOf(*predicate->operands[0]);
     const std::vector<std::size_t> right = RelationsOf(*predicate->operands[1]);
     const std::optional<LogicalType> type =
         left.size() == 1 && right.size() == 1 && left.front() != right.front()
-            ? KeyType(predicate->operands[0]->type, predicate->operands[1]->type)
+            ? KeyType(predicate->operands[0]->type, predicate->operands[1]->type, options_.trace)
             : std::nullopt;
     if (type.has_value() && IsExactWidening(predicate->operands[0]->type, *type) &&
         IsExactWidening(predicate->operands[1]->type, *type)) {
@@ -7552,8 +7703,19 @@ arrow::Status Binder::BindAcrossRelations(const sql::Expr& conjunct,
       }
       return arrow::Status::OK();
     }
+    if (options_.trace != nullptr && options_.trace->WantsDecisions()) {
+      if (left.size() != 1 || right.size() != 1) {
+        refusal = left.empty() || right.empty() ? "constant_side" : "multiple_inputs";
+      } else if (left.front() == right.front()) {
+        refusal = "same_input";
+      } else {
+        refusal = type ? "inexact_widening" : "no_key_type";
+      }
+    }
   }
-  if (options_.trace != nullptr) {
+  if (options_.trace != nullptr && options_.trace->WantsDecisions()) {
+    options_.trace->Decision("binding", "join_key", TraceOutcome::kRejected, refusal,
+                             {{"join_block", block_}, {"inputs", relations.size()}});
     options_.trace->Decision("binding", "route_predicate", TraceOutcome::kApplied, "residual",
                              {{"inputs", relations.size()}});
   }
@@ -7860,6 +8022,10 @@ arrow::Result<Binder::SubqueryBlock> Binder::BindSubqueryBlock(const SubqueryCon
   parent->set_group_output(previous_group);
   parent->set_filter_aliases(previous_aliases);
   parent->set_subquery_place(previous_place);
+  if (auto* trace = options_.trace; trace != nullptr && trace->WantsDecisions() && !inner.ok()) {
+    trace->Decision("binding", "subquery_shape", TraceOutcome::kFailed, "block_refused",
+                    {{"scalar", form.scalar()}, {"exists", form.exists()}, {"group", having}});
+  }
   ARROW_ASSIGN_OR_RAISE(BoundBlock bound, std::move(inner));
   // A subquery whose plan reads ids its own nodes do not define is correlated, and becomes a
   // dependent join over the block's plan at this point, which defines them (ADR 0023). An
@@ -7873,11 +8039,35 @@ arrow::Result<Binder::SubqueryBlock> Binder::BindSubqueryBlock(const SubqueryCon
   if (!free.empty()) {
     auto root = WithoutConstantBindingOrder(bound.plan.root, free);
     if (root != bound.plan.root) {
+      if (auto* trace = options_.trace; trace != nullptr && trace->WantsDecisions()) {
+        trace->Decision("binding", "subquery_shape", TraceOutcome::kApplied, "constant_order",
+                        {{"node_id", trace->NodeId(bound.plan.root)}, {"bindings", free.size()}});
+      }
       free = FreeVariables(*root);
       bound.plan.root = std::move(root);
     }
   }
   const bool correlated = !free.empty();
+  const auto shape = [&](std::string_view reason, TraceOutcome outcome = TraceOutcome::kApplied) {
+    if (auto* trace = options_.trace; trace != nullptr && trace->WantsDecisions()) {
+      trace->Decision("binding", "subquery_shape", outcome, reason,
+                      {{"node_id", trace->NodeId(bound.plan.root)},
+                       {"scalar", form.scalar()},
+                       {"exists", form.exists()},
+                       {"group", having},
+                       {"columns", bound.columns.size()},
+                       {"global", bound.global_aggregate},
+                       {"bindings", free.size()},
+                       {"dependent", correlated}});
+    }
+  };
+  if (auto* trace = options_.trace; trace != nullptr && trace->WantsDecisions() && correlated) {
+    const auto node_id = trace->NodeId(bound.plan.root);
+    for (const ColumnId id : free) {
+      trace->Decision("binding", "subquery_binding", TraceOutcome::kApplied, "free_variable",
+                      {{"node_id", node_id}, {"column_id", std::to_underlying(id)}});
+    }
+  }
   if ((correlated || direct_filter_safety_) && NeedsFilterSafetyProof()) {
     filter_reads_correlated_value_ |= correlated;
     const auto* limit = std::get_if<LimitNode>(bound.plan.root.get());
@@ -7887,6 +8077,7 @@ arrow::Result<Binder::SubqueryBlock> Binder::BindSubqueryBlock(const SubqueryCon
         !AtMostOneGroupPerBinding(*bound.plan.root, free, /*allow_static=*/true);
     if (cardinality_check || !SafeForEnclosingMembershipMark(bound.plan.root) ||
         !SafeColumnSources(scope_, free)) {
+      shape(cardinality_check ? "filter_cardinality" : "unsafe_filter", TraceOutcome::kRejected);
       failing_filter_ = form.subquery->op_span;
     }
   }
@@ -7900,6 +8091,7 @@ arrow::Result<Binder::SubqueryBlock> Binder::BindSubqueryBlock(const SubqueryCon
     for (const ColumnId id : free) {
       const auto type = WindowBindingType(id);
       if (!type) {
+        shape("outside_window", TraceOutcome::kRejected);
         return UnsupportedError(
             "W11g/SQ17: a window subquery cannot read a binding outside its window block",
             form.subquery->op_span);
@@ -7909,6 +8101,7 @@ arrow::Result<Binder::SubqueryBlock> Binder::BindSubqueryBlock(const SubqueryCon
     // DuckDB can group signed zeros together while a raw probe distinguishes
     // their signs. This applies to nested correlations too.
     if (floating_binding || HasFloatingCorrelation(*bound.plan.root)) {
+      shape("floating_window_binding", TraceOutcome::kRejected);
       return UnsupportedError("W11g/SQ17: a window subquery requires non-floating bindings",
                               form.subquery->op_span);
     }
@@ -7916,6 +8109,7 @@ arrow::Result<Binder::SubqueryBlock> Binder::BindSubqueryBlock(const SubqueryCon
     // would reject on a NULL binding. A projection, aggregate, or nested scalar on the build
     // may also be checked before the outer binding restricts its input.
     if (HasCheckedWindowSubqueryEvaluation(*bound.plan.root)) {
+      shape("checked_window_expression", TraceOutcome::kRejected);
       return UnsupportedError(
           "W11g/SQ17: a correlated window subquery with a potentially failing computation is not "
           "supported",
@@ -7927,6 +8121,7 @@ arrow::Result<Binder::SubqueryBlock> Binder::BindSubqueryBlock(const SubqueryCon
     // The scope gate sees expressions of the current block. An admitted projected input can
     // supply the free variables from below its FROM item, so check the bound plan as well.
     if (correlated && having && !grouped_value && !reads_only_aggregates) {
+      shape("exists_above_aggregate", TraceOutcome::kRejected);
       return UnsupportedError(
           exists.outside_having
               ? "a correlated EXISTS over a query block's aggregates is not supported"
@@ -7936,6 +8131,7 @@ arrow::Result<Binder::SubqueryBlock> Binder::BindSubqueryBlock(const SubqueryCon
     // Before the column-count rule below: an EXISTS block's select list is dropped, so it may have
     // no columns at all.
     if (correlated) {
+      shape("dependent_exists");
       return SubqueryBlock{.right = bound.plan.root,
                            .column = {},
                            .type = LogicalType::kBigInt,
@@ -7946,6 +8142,7 @@ arrow::Result<Binder::SubqueryBlock> Binder::BindSubqueryBlock(const SubqueryCon
     }
     // An uncorrelated EXISTS is DuckDB's own plan (ADR 0041's decision 5): COUNT(*) over LIMIT 1 of
     // the block, a one-row value, without the block's select list (WithoutSelectList).
+    shape("exists_count_limit");
     LogicalNodePtr input = WithoutSelectList(bound.plan.root);
     const ColumnId count = ids_.Next();
     LogicalNodePtr right = Make(AggregateNode{
@@ -7970,6 +8167,7 @@ arrow::Result<Binder::SubqueryBlock> Binder::BindSubqueryBlock(const SubqueryCon
   }
   // The column count first, whatever the shape: a subquery of two columns is DuckDB's bind error.
   if (bound.columns.size() != 1) {
+    shape("column_count", TraceOutcome::kRejected);
     return BindError(
         form.scalar() && form.other == nullptr
             ? std::format("a scalar subquery must have one column, not {}", bound.columns.size())
@@ -7979,6 +8177,7 @@ arrow::Result<Binder::SubqueryBlock> Binder::BindSubqueryBlock(const SubqueryCon
   }
   BindingColumn column = bound.columns.front();
   if (!column.type.has_value()) {
+    shape("unsupported_column", TraceOutcome::kRejected);
     // Defensive: a block that selects a column of an unsupported type fails while that block is
     // bound, so this is a message no input reaches today rather than an invariant worth aborting
     // on.
@@ -7992,10 +8191,12 @@ arrow::Result<Binder::SubqueryBlock> Binder::BindSubqueryBlock(const SubqueryCon
     const auto* limit = std::get_if<LimitNode>(bound.plan.root.get());
     if (limit != nullptr && limit->limit > 0 && limit->offset == 0 &&
         AtMostOneGroupPerBinding(*limit->input, free, /*allow_static=*/grouped_value)) {
+      shape("redundant_limit");
       bound.plan.root = limit->input;
     }
   }
   if (correlated && having && !grouped_value && !reads_only_aggregates) {
+    shape("binding_above_aggregate", TraceOutcome::kRejected);
     // Outside the grouped binding path, a dependent join above the aggregation would
     // read ids the aggregation does not emit. Refuse before ResolvePositions sees them.
     return Reject(Rejection{.span = form.subquery->op_span,
@@ -8006,6 +8207,7 @@ arrow::Result<Binder::SubqueryBlock> Binder::BindSubqueryBlock(const SubqueryCon
   }
   LogicalNodePtr right = bound.plan.root;
   if (form.scalar() && !correlated && !ExactlyOneRow(*right)) {
+    shape("single_value_check");
     // An uncorrelated scalar subquery of any shape is its single value (ADR 0041's decision 4):
     // NULL over no row, the row's over one, DuckDB's error over more. A plan that is exactly one
     // row, an aggregate over every row, needs none, so every scalar subquery answered before keeps
@@ -8021,6 +8223,12 @@ arrow::Result<Binder::SubqueryBlock> Binder::BindSubqueryBlock(const SubqueryCon
                           .span = form.subquery->op_span}},
                       .span = form.subquery->span});
     column.id = value;
+  } else if (!form.scalar()) {
+    shape(correlated ? "dependent_membership" : "direct_membership");
+  } else if (correlated) {
+    shape(bound.global_aggregate ? "dependent_aggregate" : "dependent_single");
+  } else {
+    shape("one_row_proved");
   }
   return SubqueryBlock{.right = std::move(right),
                        .column = std::move(column),
@@ -8057,6 +8265,16 @@ arrow::Status Binder::CheckMembershipProbe(const ExprPtr& expr, SourceSpan span,
 template <class BindFn>
 arrow::Status Binder::JoinSubquery(const sql::Expr& conjunct, const SubqueryConjunct& form,
                                    bool having, const BindFn& bind, SubqueryBlock block) {
+  const auto choose = [&](JoinKind kind, std::string_view reason, ColumnId mark = kNoColumnId) {
+    if (auto* trace = options_.trace; trace != nullptr && trace->WantsDecisions()) {
+      trace->Decision("binding", "subquery_kind", TraceOutcome::kApplied, reason,
+                      {{"kind", std::to_underlying(kind)},
+                       {"dependent", block.correlated},
+                       {"negated", form.negated},
+                       {"group", having},
+                       {"mark", std::to_underlying(mark)}});
+    }
+  };
   // Surface references do not include the set's correlations. Every dependent join needs
   // the same placement check, including membership with a local probe and an outer set.
   if (block.correlated && padded_unit_.has_value()) {
@@ -8064,7 +8282,9 @@ arrow::Status Binder::JoinSubquery(const sql::Expr& conjunct, const SubqueryConj
   }
   if (form.exists()) {
     if (block.correlated) {
-      RowSlot().emplace_back(SubqueryJoin{.kind = form.negated ? JoinKind::kAnti : JoinKind::kSemi,
+      const auto kind = form.negated ? JoinKind::kAnti : JoinKind::kSemi;
+      choose(kind, form.negated ? "not_exists" : "exists");
+      RowSlot().emplace_back(SubqueryJoin{.kind = kind,
                                           .dependent = true,
                                           .used_middle_key = block.used_middle_key,
                                           .right = std::move(block.right),
@@ -8098,6 +8318,7 @@ arrow::Status Binder::JoinSubquery(const sql::Expr& conjunct, const SubqueryConj
                       .span = form.subquery->op_span,
                       .mark = kNoColumnId};
     join.filter.push_back(std::move(test));
+    choose(join.kind, "exists_count_filter");
     (having ? group_slot_ : RowSlot()).emplace_back(std::move(join));
     return arrow::Status::OK();
   }
@@ -8138,6 +8359,7 @@ arrow::Status Binder::JoinSubquery(const sql::Expr& conjunct, const SubqueryConj
                           BindConditionWith(conjunct, /*input=*/!having, bind_side, column_of,
                                             /*nested=*/false));
     join.filter.push_back(std::move(predicate));
+    choose(join.kind, "scalar_comparison");
     if (block.correlated) {
       // Decision 10 for a correlated value too (ADR 0041's SQ5): a later occurrence in this slot
       // with the same binding reads this join's column rather than planting a join of its own.
@@ -8183,11 +8405,14 @@ arrow::Status Binder::JoinSubquery(const sql::Expr& conjunct, const SubqueryConj
       known->bound_in_having = true;
       TakeFromTail(*known, /*group=*/true);
       mark = known->value;
+      choose(JoinKind::kNullAwareMark, "reuse_group_mark");
+      TraceValueReuse(*known, "group_mark");
     } else {
       InKeys(join, probe, block, type, form.subquery->span);
       filter.join_replacement = SlotFilter::JoinReplacement{.mark = ids_.Next(), .kind = join.kind};
       join.kind = JoinKind::kNullAwareMark;
       join.mark = filter.join_replacement->mark;
+      choose(join.kind, "group_mark_filter", join.mark);
       mark = ColumnLeaf(join.mark, LogicalType::kBoolean, ExprName(conjunct),
                         /*stored_as_float=*/false);
       values_.push_back(
@@ -8214,6 +8439,7 @@ arrow::Status Binder::JoinSubquery(const sql::Expr& conjunct, const SubqueryConj
     return arrow::Status::OK();
   }
   InKeys(join, probe, block, type, form.subquery->span);
+  choose(join.kind, form.negated ? "not_in" : "in");
   (having ? group_slot_ : RowSlot()).emplace_back(std::move(join));
   return arrow::Status::OK();
 }
@@ -8222,7 +8448,7 @@ arrow::Status Binder::JoinSubquery(const sql::Expr& conjunct, const SubqueryConj
 // DOUBLE has none by decision, and so has a pair no exact widening reaches from. Its semi, anti
 // and mark joins type their keys alike.
 arrow::Result<LogicalType> Binder::InKeyType(const Typed& probe, LogicalType set,
-                                             const sql::SubqueryExpr& s) {
+                                             const sql::SubqueryExpr& s) const {
   // DuckDB's bind error (ADR 0041's decision 23): a VARCHAR against a value of another family, and
   // a DATE or a TIMESTAMP against a number. A DATE against a TIMESTAMP, which DuckDB answers, stays
   // a refusal below.
@@ -8237,12 +8463,17 @@ arrow::Result<LogicalType> Binder::InKeyType(const Typed& probe, LogicalType set
   const auto is = [&](LogicalType::Id id) { return probe_family == id || set_family == id; };
   const bool temporal_pair = is(LogicalType::kDate) && is(LogicalType::kTimestamp);
   if (probe_family != set_family && !temporal_pair) {
+    if (auto* trace = options_.trace; trace != nullptr && trace->WantsDecisions()) {
+      trace->Decision("binding", "join_key", TraceOutcome::kRejected, "incompatible_in_types",
+                      {{"left_type", std::to_underlying(probe.expr->type.id())},
+                       {"right_type", std::to_underlying(set.id())}});
+    }
     return BindError(std::format("cannot compare values of type {} and {} in IN (subquery) (write "
                                  "an explicit CAST)",
                                  ToString(probe.expr->type), ToString(set)),
                      s.op_span);
   }
-  const std::optional<LogicalType> type = KeyType(probe.expr->type, set);
+  const std::optional<LogicalType> type = KeyType(probe.expr->type, set, options_.trace);
   if (type.has_value() && IsExactWidening(probe.expr->type, *type) && IsExactWidening(set, *type)) {
     return *type;
   }
@@ -8290,7 +8521,7 @@ void Binder::InKeys(SubqueryJoin& join, const Typed& probe, const SubqueryBlock&
 
 // One subquery conjunct's join over `node`.
 LogicalNodePtr SubqueryJoinNode(
-    LogicalNodePtr node, SubqueryJoin& join, int64_t build_side_ratio,
+    LogicalNodePtr node, SubqueryJoin& join, const BindOptions& options,
     DependentJoinNode::MiddleKey middle_key = DependentJoinNode::MiddleKey::kNone) {
   if (!join.exprs.empty()) {
     node = Make(ComputeNode{.input = std::move(node),
@@ -8318,6 +8549,12 @@ LogicalNodePtr SubqueryJoinNode(
         .middle_key = middle_key,
         .guard_membership = join.guard_membership,
         .span = join.span});
+    if (auto* trace = options.trace; trace != nullptr && trace->WantsDecisions()) {
+      trace->Decision("binding", "subquery_build", TraceOutcome::kSkipped, "dependent",
+                      {{"node_id", trace->NodeId(node)},
+                       {"kind", std::to_underlying(join.kind)},
+                       {"middle_key", std::to_underlying(middle_key)}});
+    }
   } else {
     // A semi or anti join keeps a subset of its left input and a one-row join pairs each of its
     // rows with the subquery's single row, so the left input's estimate is an upper bound for
@@ -8325,10 +8562,12 @@ LogicalNodePtr SubqueryJoinNode(
     // Without it every pass above reads this join's rows as unknown, which is what kept ADR
     // 0023's semi-join reduction from seeing the one query it gains most on.
     const std::optional<int64_t> left_rows = EstimateRows(*node);
-    const BuildSide build =
-        Traits(join.kind).may_build_left
-            ? ChooseBuildSide(left_rows, EstimateRows(*join.right), build_side_ratio)
-            : BuildSide::kRight;
+    const bool flexible = Traits(join.kind).may_build_left;
+    // A fixed build never needs the right estimate. Tracing must not trigger extra footer reads.
+    const auto right_rows = flexible ? EstimateRows(*join.right) : std::nullopt;
+    const BuildSide build = flexible
+                                ? ChooseBuildSide(left_rows, right_rows, options.build_side_ratio)
+                                : BuildSide::kRight;
     node = Make(JoinNode{.kind = join.kind,
                          .left = std::move(node),
                          .right = std::move(join.right),
@@ -8338,6 +8577,17 @@ LogicalNodePtr SubqueryJoinNode(
                          .build = build,
                          .estimate = left_rows,
                          .span = join.span});
+    if (auto* trace = options.trace; trace != nullptr && trace->WantsDecisions()) {
+      const std::string_view choice = left_rows && right_rows ? "build_ratio" : "unknown_rows";
+      trace->Decision("binding", "subquery_build", TraceOutcome::kApplied,
+                      flexible ? choice : "fixed_right",
+                      {{"node_id", trace->NodeId(node)},
+                       {"kind", std::to_underlying(join.kind)},
+                       {"build_left", build == BuildSide::kLeft},
+                       {"left_rows", left_rows.value_or(-1)},
+                       {"right_rows", right_rows.value_or(-1)},
+                       {"build_ratio", options.build_side_ratio}});
+    }
   }
   if (!join.filter.empty()) {
     node = Make(FilterNode{
@@ -8348,9 +8598,9 @@ LogicalNodePtr SubqueryJoinNode(
 
 // The subquery conjuncts' joins over `node`, in the order they were written.
 LogicalNodePtr SubqueryJoins(LogicalNodePtr node, std::vector<SubqueryJoin>& joins,
-                             int64_t build_side_ratio) {
+                             const BindOptions& options) {
   for (SubqueryJoin& join : joins) {
-    node = SubqueryJoinNode(std::move(node), join, build_side_ratio);
+    node = SubqueryJoinNode(std::move(node), join, options);
   }
   return node;
 }
@@ -8384,7 +8634,7 @@ DependentJoinNode::MiddleKey SlotMiddleKey(const std::vector<SlotEntry>& slot,
 // A slot's entries over `node`, in the order they were bound: each join, and each filter as what
 // it computes, then its predicates.
 LogicalNodePtr SlotNodes(LogicalNodePtr node, std::vector<SlotEntry>& slot,
-                         int64_t build_side_ratio) {
+                         const BindOptions& options) {
   using enum DependentJoinNode::MiddleKey;
   const auto slot_key = SlotMiddleKey(slot, node);
   bool safe_matching_input = false;
@@ -8393,18 +8643,33 @@ LogicalNodePtr SlotNodes(LogicalNodePtr node, std::vector<SlotEntry>& slot,
     SlotEntry& entry = slot[i];
     if (auto* join = std::get_if<SubqueryJoin>(&entry)) {
       const auto middle_key = join->used_middle_key || slot_key == kNone ? slot_key : kSibling;
-      if (Traits(join->kind).appends_mark && i + 1 < slot.size()) {
-        const auto* filter = std::get_if<SlotFilter>(&slot[i + 1]);
+      if (Traits(join->kind).appends_mark) {
+        const auto* filter = i + 1 < slot.size() ? std::get_if<SlotFilter>(&slot[i + 1]) : nullptr;
         // A semi or anti join can skip evaluating one input. Keep the mark if
         // either side could raise a value error that the mark would expose.
         // The binder proves a replaceable mark's probe and widening safe before
         // applying the slot, using the grouping output for deferred HAVING probes.
-        if (filter != nullptr && filter->join_replacement.has_value() &&
-            filter->join_replacement->mark == join->mark &&
-            (follows_safe_join || SafeForEnclosingMembershipMark(node)) &&
-            SafeForEnclosingMembershipMark(join->right,
-                                           /*allow_integer_widening=*/
-                                           join->kind == JoinKind::kNullAwareMark)) {
+        const bool replaceable = filter != nullptr && filter->join_replacement.has_value() &&
+                                 filter->join_replacement->mark == join->mark;
+        const bool left_safe =
+            replaceable && (follows_safe_join || SafeForEnclosingMembershipMark(node));
+        const bool replace = left_safe && SafeForEnclosingMembershipMark(
+                                              join->right, /*allow_integer_widening=*/join->kind ==
+                                                               JoinKind::kNullAwareMark);
+        if (auto* trace = options.trace; trace != nullptr && trace->WantsDecisions()) {
+          std::string_view reason = !left_safe ? "unsafe_probe" : "unsafe_build";
+          if (!replaceable) {
+            reason = "mark_required";
+          } else if (replace) {
+            reason = "safe_inputs";
+          }
+          trace->Decision("binding", "replace_mark",
+                          replace ? TraceOutcome::kApplied : TraceOutcome::kRejected, reason,
+                          {{"mark", std::to_underlying(join->mark)},
+                           {"kind", std::to_underlying(replace ? filter->join_replacement->kind
+                                                               : join->kind)}});
+        }
+        if (replace) {
           join->kind = filter->join_replacement->kind;
           join->mark = kNoColumnId;
           // Both inputs were checked for this join. A consecutive conjunct can
@@ -8413,7 +8678,7 @@ LogicalNodePtr SlotNodes(LogicalNodePtr node, std::vector<SlotEntry>& slot,
           ++i;
         }
       }
-      node = SubqueryJoinNode(std::move(node), *join, build_side_ratio, middle_key);
+      node = SubqueryJoinNode(std::move(node), *join, options, middle_key);
       continue;
     }
     auto& filter = std::get<SlotFilter>(entry);
@@ -8469,16 +8734,25 @@ std::optional<int64_t> Binder::KeyDomainOf(const Expr& side) {
     inner = cast->operand.get();
   }
   const auto* column = std::get_if<ColumnExpr>(&inner->node);
-  if (column == nullptr) {
+  const auto skip = [&](std::string_view reason) {
+    if (auto* trace = options_.trace; trace != nullptr && trace->WantsDecisions()) {
+      trace->Decision(
+          "statistics", "key_domain", TraceOutcome::kSkipped, reason,
+          {{"column_id", std::to_underlying(column != nullptr ? column->id : kNoColumnId)},
+           {"domain", -1}});
+    }
     return std::nullopt;
+  };
+  if (column == nullptr) {
+    return skip(std::holds_alternative<CastExpr>(inner->node) ? "unsupported_cast" : "expression");
   }
   const std::optional<ColumnLocation> location = scope_.Find(column->id);
   if (!location.has_value()) {
-    return std::nullopt;
+    return skip("outside_scope");
   }
   const auto* source = std::get_if<TableSource>(&scope_.bindings()[location->binding].source());
   if (source == nullptr) {
-    return std::nullopt;
+    return skip("derived_input");
   }
   const int field = Narrow<int>(location->column);
   const auto& column_stats = estimates_.Column(source->table, field);
@@ -8526,16 +8800,35 @@ arrow::Status Binder::BindWhere() {
   for (const sql::Expr& element : stmt_.where) {
     ARROW_RETURN_NOT_OK(BindElement(element, where_siblings));
   }
-  for (JoinBlock& block : blocks_) {
+  for (std::size_t b = 0; b < blocks_.size(); ++b) {
+    JoinBlock& block = blocks_[b];
     const auto written = block.edges.size();
-    InferJoinEdges(block.edges);
-    if (options_.trace != nullptr && block.edges.size() > written) {
-      options_.trace->Decision("binding", "infer_join_edges", TraceOutcome::kApplied,
-                               "equivalent_keys",
-                               {{"written", written}, {"inferred", block.edges.size() - written}});
+    InferJoinEdges(block.edges, options_.trace, b);
+    if (auto* trace = options_.trace; trace != nullptr && trace->WantsDecisions() && written >= 2) {
+      const auto added = block.edges.size() - written;
+      trace->Decision("binding", "infer_join_edges",
+                      added != 0 ? TraceOutcome::kApplied : TraceOutcome::kUnchanged,
+                      added != 0 ? "equivalent_keys" : "no_missing_pairs",
+                      {{"join_block", b}, {"written", written}, {"inferred", added}});
     }
   }
   return arrow::Status::OK();
+}
+
+void Binder::TraceValueReuse(const BoundValue& value, std::string_view reason,
+                             TraceOutcome outcome) const {
+  auto* trace = options_.trace;
+  if (trace == nullptr || !trace->WantsDecisions()) {
+    return;
+  }
+  const auto* column = std::get_if<ColumnExpr>(&value.value.expr->node);
+  trace->Decision("binding", "subquery_reuse", outcome, reason,
+                  {{"column_id", std::to_underlying(column != nullptr ? column->id : kNoColumnId)},
+                   {"bindings", value.free.size()},
+                   {"membership", value.probe != nullptr},
+                   {"stage", std::to_underlying(value.stage)},
+                   {"deferred", value.deferred},
+                   {"same_visibility", value.on_position == on_position_}});
 }
 
 Binder::BoundValue* Binder::FindValue(const sql::SubqueryExpr& s, bool group,
@@ -8581,9 +8874,15 @@ arrow::Result<Typed> Binder::SubqueryValue(const sql::SubqueryExpr& s, bool grou
   // written alike before is that value (decision 10). A text is uncorrelated in every place of a
   // block or in none, since the block's own names resolve first.
   const bool recheck_binding = CheckFilterAliases() || direct_filter_safety_;
-  if (const BoundValue* const known = FindValue(s, group);
-      known != nullptr && known->free.empty() && !recheck_binding) {
-    return known->value;
+  if (const BoundValue* const known = FindValue(s, group)) {
+    if (known->free.empty() && !recheck_binding) {
+      TraceValueReuse(*known, "independent");
+      return known->value;
+    }
+    if (recheck_binding || known->on_position != on_position_) {
+      TraceValueReuse(*known, recheck_binding ? "recheck_filter" : "visibility_changed",
+                      TraceOutcome::kRejected);
+    }
   }
   if (lookup_only_) {
     // A GROUP BY key's value is bound before the speculation, so a correlated one written alike is
@@ -8595,8 +8894,12 @@ arrow::Result<Typed> Binder::SubqueryValue(const sql::SubqueryExpr& s, bool grou
       known = FindValue(s, group);
     }
     if (known == nullptr) {
+      if (auto* trace = options_.trace; trace != nullptr && trace->WantsDecisions()) {
+        trace->Decision("binding", "subquery_reuse", TraceOutcome::kRejected, "missing_group_key");
+      }
       return BindError("a subquery's value that no GROUP BY key holds", s.op_span);
     }
+    TraceValueReuse(*known, "group_key");
     TakeFromTail(*known, group);
     return known->value;
   }
@@ -8628,6 +8931,7 @@ arrow::Result<Typed> Binder::SubqueryValue(const sql::SubqueryExpr& s, bool grou
     if (!dry_run_) {
       ARROW_RETURN_NOT_OK(AdmitCorrelatedValue(s));
     }
+    TraceValueReuse(*same, "same_visibility");
     TakeFromTail(*same, group);
     return same->value;
   }
@@ -8652,12 +8956,14 @@ arrow::Result<Typed> Binder::SubqueryValue(const sql::SubqueryExpr& s, bool grou
             s, group, [&bound](const BoundValue& known) { return known.free == bound.free; });
         bound_alike != nullptr) {
       bound_alike->bound_in_having |= in_having;
+      TraceValueReuse(*bound_alike, "same_bindings");
       TakeFromTail(*bound_alike, group);
       return bound_alike->value;
     }
   } else if (recheck_binding) {
     if (const auto* known =
             FindValue(s, group, [](const BoundValue& value) { return value.free.empty(); })) {
+      TraceValueReuse(*known, "rechecked_independent");
       return known->value;
     }
   }
@@ -8674,6 +8980,7 @@ Typed Binder::PlantValue(const sql::SubqueryExpr& s, SubqueryBlock block, bool g
         known != nullptr) {
       known->alias_clause = clause_;
       known->bound_in_having |= clause_ == Clause::kHaving;
+      TraceValueReuse(*known, "validated_alias");
       TakeFromTail(*known, group);
       return known->value;
     }
@@ -8703,6 +9010,15 @@ Typed Binder::PlantValue(const sql::SubqueryExpr& s, SubqueryBlock block, bool g
                     .filter = {},
                     .span = s.op_span,
                     .mark = mark_id};
+  if (auto* trace = options_.trace; trace != nullptr && trace->WantsDecisions()) {
+    trace->Decision("binding", "subquery_kind", TraceOutcome::kApplied,
+                    mark ? "exists_mark" : "subquery_value",
+                    {{"kind", std::to_underlying(join.kind)},
+                     {"dependent", dependent},
+                     {"group", group},
+                     {"deferred", deferred},
+                     {"mark", std::to_underlying(mark_id)}});
+  }
   if (deferred) {
     ANTB1_CHECK(!padded_unit_.has_value());
     (group ? group_tail_ : row_tail_).emplace_back(std::move(join));
@@ -8721,6 +9037,7 @@ Typed Binder::PlantValue(const sql::SubqueryExpr& s, SubqueryBlock block, bool g
                  .on_position = dependent ? on_position_ : std::nullopt,
                  .bound_in_having = clause_ == Clause::kHaving,
                  .alias_clause = block.used_group_alias ? std::optional(clause_) : std::nullopt});
+  TraceValueReuse(values_.back(), "new_value", TraceOutcome::kSkipped);
   return value;
 }
 
@@ -8841,6 +9158,7 @@ arrow::Result<Typed> Binder::MarkValue(const sql::SubqueryExpr& s, const BindFn&
     if (!known->free.empty() && !dry_run_) {
       ARROW_RETURN_NOT_OK(AdmitCorrelatedValue(s));
     }
+    TraceValueReuse(*known, "same_mark");
     TakeFromTail(*known, group);
     return known->value;
   }
@@ -8887,6 +9205,7 @@ arrow::Result<Typed> Binder::MarkValue(const sql::SubqueryExpr& s, const BindFn&
     // enclosing-probe proof. Reuse it only after checking the new placement.
     if (known != values_.end()) {
       known->enclosing_probe_checked = true;
+      TraceValueReuse(*known, "validated_probe");
       TakeFromTail(*known, group);
       return known->value;
     }
@@ -8911,6 +9230,7 @@ arrow::Result<Typed> Binder::MarkValue(const sql::SubqueryExpr& s, const BindFn&
         same_binding->alias_clause = clause_;
       }
       same_binding->bound_in_having |= in_having;
+      TraceValueReuse(*same_binding, "same_mark_bindings");
       TakeFromTail(*same_binding, group);
       return same_binding->value;
     }
@@ -8929,6 +9249,14 @@ arrow::Result<Typed> Binder::MarkValue(const sql::SubqueryExpr& s, const BindFn&
   Typed value = ColumnLeaf(join.mark, LogicalType::kBoolean, name, /*stored_as_float=*/false);
   const LogicalNode* const right = join.right.get();  // after InKeys, before the join moves
   const bool deferred = deferring_ && SubqueryStage() == ValueStage::kQueryBlock;
+  if (auto* trace = options_.trace; trace != nullptr && trace->WantsDecisions()) {
+    trace->Decision("binding", "subquery_kind", TraceOutcome::kApplied, "membership_mark",
+                    {{"kind", std::to_underlying(join.kind)},
+                     {"dependent", bound.correlated},
+                     {"group", group},
+                     {"deferred", deferred},
+                     {"mark", std::to_underlying(join.mark)}});
+  }
   if (deferred) {
     ANTB1_CHECK(!padded_unit_.has_value());  // the select list binds outside every ON
     (group ? group_tail_ : row_tail_).emplace_back(std::move(join));
@@ -8948,6 +9276,7 @@ arrow::Result<Typed> Binder::MarkValue(const sql::SubqueryExpr& s, const BindFn&
                  .enclosing_probe_checked = enclosing_mark,
                  .bound_in_having = in_having,
                  .alias_clause = bound.used_group_alias ? std::optional(clause_) : std::nullopt});
+  TraceValueReuse(values_.back(), "new_mark", TraceOutcome::kSkipped);
   return value;
 }
 
@@ -9012,6 +9341,16 @@ arrow::Result<std::optional<Scope::OuterLookup>> Binder::OuterAggregateOwner(
       owner = outer;
     }
   }
+  if (options_.trace != nullptr) {
+    std::string_view reason = own ? "local_reference" : "no_references";
+    if (!own && owner) {
+      reason = "enclosing_block";
+    }
+    options_.trace->Decision("binding", "aggregate_owner", TraceOutcome::kApplied, reason,
+                             {{"distance", !own && owner ? owner->distance : 0},
+                              {"references", refs.size()},
+                              {"clause", std::to_underlying(clause)}});
+  }
   return own ? std::nullopt : owner;
 }
 
@@ -9049,7 +9388,14 @@ arrow::Result<std::optional<Scope::OuterLookup>> Binder::OutputAggregateOwner(
     return std::nullopt;
   }
   ARROW_ASSIGN_OR_RAISE(const auto owner, OuterAggregateOwner(call, clause));
-  if (!owner.has_value() || (has_preceding_scope_ && owner->scope == scope_.outer())) {
+  if (!owner.has_value()) {
+    return std::nullopt;
+  }
+  if (has_preceding_scope_ && owner->scope == scope_.outer()) {
+    if (options_.trace != nullptr) {
+      options_.trace->Decision("binding", "aggregate_owner", TraceOutcome::kRejected,
+                               "preceding_scope", {{"distance", owner->distance}});
+    }
     return std::nullopt;
   }
   if (!HasGroupBy(stmt_)) {
@@ -9062,6 +9408,10 @@ arrow::Result<std::optional<Scope::OuterLookup>> Binder::OutputAggregateOwner(
     const auto arg = scope_.LookUpOuter(*ref);
     return arg && GroupsOuterColumn(*ref, *arg);
   });
+  if (reads_group_key && options_.trace != nullptr) {
+    options_.trace->Decision("binding", "aggregate_owner", TraceOutcome::kApplied,
+                             "local_group_key", {{"distance", owner->distance}});
+  }
   return reads_group_key ? std::nullopt : owner;
 }
 
@@ -9192,9 +9542,22 @@ bool Binder::CanForwardAggregate(const Scope::OuterLookup& owner) const {
   const bool through_middle = owner.distance == 2 && (owner.scope->group_output().has_value() ||
                                                       scope_.outer()->subquery_place() ==
                                                           Scope::SubqueryPlace::kAggregateArgument);
-  return outer_encloses_ && !has_preceding_scope_ && (owner.distance == 1 || through_middle) &&
-         owner.scope->aggregate_binder() != nullptr &&
-         owner.scope->subquery_place() == Scope::SubqueryPlace::kOther;
+  const bool permitted = outer_encloses_ && !has_preceding_scope_ &&
+                         (owner.distance == 1 || through_middle) &&
+                         owner.scope->aggregate_binder() != nullptr &&
+                         owner.scope->subquery_place() == Scope::SubqueryPlace::kOther;
+  if (options_.trace != nullptr) {
+    options_.trace->Decision("binding", "forward_aggregate",
+                             permitted ? TraceOutcome::kApplied : TraceOutcome::kRejected,
+                             permitted ? "eligible" : "scope_barrier",
+                             {{"distance", owner.distance},
+                              {"through_middle", through_middle},
+                              {"enclosed", outer_encloses_},
+                              {"preceding_scope", has_preceding_scope_},
+                              {"has_binder", owner.scope->aggregate_binder() != nullptr},
+                              {"placement", std::to_underlying(owner.scope->subquery_place())}});
+  }
+  return permitted;
 }
 
 arrow::Result<Scope::AggregateOutput> Binder::BindEnclosingAggregate(
@@ -9398,7 +9761,7 @@ arrow::Status Binder::BindRowConjunct(const sql::Expr& conjunct, SourceSpan elem
         between != nullptr && !between->negated) {
       const auto bind = [this](const sql::Expr& e) { return BindInput(e); };
       ARROW_RETURN_NOT_OK(CheckBetweenTypes(*between, bind));
-      const std::optional<LogicalType> folded = BetweenType(*between, bind);
+      const std::optional<LogicalType> folded = BetweenType(*between, bind, options_.trace);
       for (const sql::Expr& comparison : BetweenComparisons(*between)) {
         const WrittenScope written(*this, comparison, WrittenComparison{.folded_type = folded});
         ARROW_RETURN_NOT_OK(HoldsSubquery(comparison) ? BindValueConjunct(comparison, element)
@@ -9417,10 +9780,23 @@ arrow::Status Binder::BindElement(const sql::Expr& element,
                                   const std::vector<const sql::Expr*>& siblings) {
   std::vector<sql::Box<sql::Expr>> owned;  // keeps the rewrite's expressions alive
   std::vector<FactoredConjunct> conjuncts;
-  FactorSharedConjuncts(element, siblings, owned, conjuncts);
-  if (options_.trace != nullptr && !owned.empty()) {
-    options_.trace->Decision("binding", "factor_or", TraceOutcome::kApplied, "shared_conjuncts",
-                             {{"conjuncts", conjuncts.size()}});
+  FactorSharedConjuncts(element, siblings, owned, conjuncts, options_.trace);
+  if (auto* trace = options_.trace; trace != nullptr && trace->WantsDecisions()) {
+    const auto implied = std::ranges::count(conjuncts, true, &FactoredConjunct::implied);
+    const auto dropped = std::ranges::count(conjuncts, true, &FactoredConjunct::bind_only);
+    // Each owned expression is either a residual OR or an implied IN list.
+    const bool shared = std::ssize(owned) > implied || dropped != 0;
+    if (shared || implied != 0) {
+      trace->Decision(
+          "binding", "factor_or", TraceOutcome::kApplied,
+          shared ? "shared_conjuncts" : "implied_lists",
+          {{"conjuncts", conjuncts.size()}, {"implied_lists", implied}, {"bind_only", dropped}});
+    } else if (std::ranges::any_of(conjuncts, [](const FactoredConjunct& entry) {
+                 const auto* binary = std::get_if<sql::BinaryExpr>(entry.expr);
+                 return binary != nullptr && binary->op == sql::BinaryOp::kOr;
+               })) {
+      trace->Decision("binding", "factor_or", TraceOutcome::kUnchanged, "no_shared_conjuncts");
+    }
   }
   // In the order they are written, so that the error reported is the element's first, as it is
   // without the rewrite and as it is in DuckDB.
@@ -9436,6 +9812,11 @@ arrow::Status Binder::BindElement(const sql::Expr& element,
           *conjunct.expr, [this](const sql::Expr& e) { return BindInput(e); },
           /*input=*/true);
       dry_run_ = false;  // restored on the error path too, before the status propagates
+      if (options_.trace != nullptr) {
+        options_.trace->Decision("binding", "factor_or",
+                                 dropped.ok() ? TraceOutcome::kSkipped : TraceOutcome::kFailed,
+                                 "bind_only");
+      }
       ARROW_RETURN_NOT_OK(dropped.status());
       continue;
     }
@@ -9475,32 +9856,70 @@ bool Binder::JoinsAsOneRow(std::size_t b, std::size_t i) const {
   const JoinBlock& block = blocks_[b];
   const std::size_t r = block.relations[i];
   const Relation& relation = relations_[r];
-  if (relation.unit.has_value() || !relation.scan_filter.empty() || !relation.where_exprs.empty() ||
+  const auto decide = [&](bool eligible, std::string_view reason) {
+    if (auto* trace = options_.trace; trace != nullptr && trace->WantsDecisions()) {
+      trace->Decision("binding", "one_row_input",
+                      eligible ? TraceOutcome::kApplied : TraceOutcome::kRejected, reason,
+                      {{"join_block", b}, {"local_input", i}, {"relation", r}});
+    }
+    return eligible;
+  };
+  if (relation.unit.has_value()) {
+    return decide(false, "outer_join");
+  }
+  if (!relation.scan_filter.empty() || !relation.where_exprs.empty() ||
       !relation.input_filter.empty() || !relation.join_key_exprs.empty() ||
       !relation.semi_joins.empty()) {
-    return false;
+    return decide(false, "input_conditions");
   }
-  if (std::ranges::any_of(block.edges, [i](const JoinEdge& e) { return e.a == i || e.b == i; }) ||
-      std::ranges::any_of(block.residuals, [i](const Residual& residual) {
+  if (std::ranges::any_of(block.edges, [i](const JoinEdge& e) { return e.a == i || e.b == i; })) {
+    return decide(false, "join_key");
+  }
+  if (std::ranges::any_of(block.residuals, [i](const Residual& residual) {
         return std::ranges::contains(residual.relations, i);
       })) {
-    return false;
+    return decide(false, "residual");
   }
-  return ExactlyOneRow(*scope_.bindings()[r].Node());
+  const bool one = ExactlyOneRow(*scope_.bindings()[r].Node());
+  return decide(one, one ? "global_aggregate" : "cardinality_unproved");
 }
 
-std::vector<JoinStep> Binder::OrderConnectedBlock(const JoinBlock& block) const {
-  const auto order = [&](JoinCostInputs inputs = {}) {
+std::vector<JoinStep> Binder::OrderConnectedBlock(std::size_t b) const {
+  const JoinBlock& block = blocks_[b];
+  const auto order = [&](std::string_view reason, JoinCostInputs inputs = {}) {
+    if (auto* trace = options_.trace;
+        trace != nullptr && trace->WantsDecisions() && block.relations.size() > 1) {
+      trace->Decision("binding", "residual_cost",
+                      inputs.comparisons.empty() ? TraceOutcome::kSkipped : TraceOutcome::kApplied,
+                      reason,
+                      {{"join_block", b},
+                       {"inputs", block.relations.size()},
+                       {"residuals", block.residuals.size()},
+                       {"comparisons", inputs.comparisons.size()},
+                       {"columns", inputs.columns.size()},
+                       {"limit", kSearchRelations}});
+    }
     return OrderJoins(block.stats, block.edges, options_.build_side_ratio, options_.join_order,
                       inputs, options_.trace);
   };
   // Begin with flat projection blocks, where every output dependency is available here.
-  if (options_.join_order == JoinOrderSearch::kGreedy || UsesDPhyp(options_.join_order) ||
-      block.relations.size() < 3 || block.relations.size() > kSearchRelations ||
-      block.residuals.empty() || shape_ != Shape::kProjection || !units_.empty() ||
-      !block.slot.empty() || !row_tail_.empty() || !windows_.empty() ||
-      !correlated_filter_.empty()) {
-    return order();
+  if (options_.join_order == JoinOrderSearch::kGreedy || UsesDPhyp(options_.join_order)) {
+    return order(options_.join_order == JoinOrderSearch::kGreedy ? "greedy" : "post_unnesting");
+  }
+  if (block.relations.size() < 3 || block.relations.size() > kSearchRelations) {
+    return order("input_count");
+  }
+  if (block.residuals.empty()) {
+    return order("no_residual");
+  }
+  if (shape_ != Shape::kProjection || !units_.empty()) {
+    return order(shape_ != Shape::kProjection ? "aggregation" : "outer_join");
+  }
+  if (!block.slot.empty() || !row_tail_.empty()) {
+    return order("subquery_slot");
+  }
+  if (!windows_.empty() || !correlated_filter_.empty()) {
+    return order(!windows_.empty() ? "window" : "correlated_filter");
   }
 
   std::vector<RelationSet> comparisons;
@@ -9516,7 +9935,7 @@ std::vector<JoinStep> Binder::OrderConnectedBlock(const JoinBlock& block) const 
     }
   }
   if (comparisons.empty()) {
-    return order();
+    return order("no_inequality");
   }
 
   std::vector<JoinCostColumn> columns;
@@ -9580,7 +9999,7 @@ std::vector<JoinStep> Binder::OrderConnectedBlock(const JoinBlock& block) const 
       }
     }
   }
-  return order({.comparisons = comparisons, .columns = columns});
+  return order("comparison_and_width", {.comparisons = comparisons, .columns = columns});
 }
 
 bool OverlapInteger(const arrow::DataType& type) {
@@ -9598,6 +10017,17 @@ int64_t OverlapValue(const arrow::Array& array, int64_t row) {
 std::optional<int64_t> Binder::EstimateKeyOverlap(const JoinBlock& block, const JoinStep& step) {
   const std::size_t fact = block.relations[step.left.index];
   const std::size_t dimension = block.relations[step.right.index];
+  const auto reject = [&](std::string_view reason, int64_t rows = -1, int64_t parts = -1) {
+    if (auto* trace = options_.trace; trace != nullptr && trace->WantsDecisions()) {
+      trace->Decision("statistics", "key_overlap", TraceOutcome::kRejected, reason,
+                      {{"fact", fact},
+                       {"dimension", dimension},
+                       {"estimate", -1},
+                       {"rows", rows},
+                       {"parts", parts}});
+    }
+    return std::nullopt;
+  };
   const auto* probe = std::get_if<TableSource>(&scope_.bindings()[fact].source());
   const auto* build = std::get_if<TableSource>(&scope_.bindings()[dimension].source());
   const Relation& fact_relation = relations_[fact];
@@ -9605,13 +10035,13 @@ std::optional<int64_t> Binder::EstimateKeyOverlap(const JoinBlock& block, const 
   if (probe == nullptr || build == nullptr || !fact_relation.scan_filter.empty() ||
       !fact_relation.where_exprs.empty() || !fact_relation.input_filter.empty() ||
       dim.scan_filter.size() != 1 || !dim.where_exprs.empty() || !dim.input_filter.empty()) {
-    return std::nullopt;
+    return reject("unsupported_input_filters");
   }
   const Predicate& filter = dim.scan_filter.front();
   const auto* value = std::get_if<Int128>(&filter.constant.value);
   if (filter.kind != Predicate::Kind::kCompare || filter.op != CompareOp::kEq ||
       !filter.column.has_value() || value == nullptr) {
-    return std::nullopt;
+    return reject("requires_integer_equality");
   }
   const JoinEdge& edge = block.edges[step.edges.front()];
   const bool a_is_fact = edge.a == step.left.index;
@@ -9621,7 +10051,7 @@ std::optional<int64_t> Binder::EstimateKeyOverlap(const JoinBlock& block, const 
   if (!probe_key.has_value() || !build_key.has_value() || !filter_key.has_value() ||
       probe_key->binding != fact || build_key->binding != dimension ||
       filter_key->binding != dimension) {
-    return std::nullopt;
+    return reject("nonlocal_keys");
   }
   const int probe_field = Narrow<int>(probe_key->column);
   const int build_field = Narrow<int>(build_key->column);
@@ -9631,15 +10061,18 @@ std::optional<int64_t> Binder::EstimateKeyOverlap(const JoinBlock& block, const 
   };
   if (!integer_field(*probe->table, probe_field) || !integer_field(*build->table, build_field) ||
       !integer_field(*build->table, filter_field)) {
-    return std::nullopt;
+    return reject("unsupported_key_type");
   }
   constexpr int64_t kMaxProbeParts = 4096;
   const int64_t probe_parts = probe->table->num_parts();
   const int64_t build_parts = build->table->num_parts();
   const int64_t rows = build->table->exact_row_count().value_or(0);
-  if (probe_parts <= build_parts || probe_parts > kMaxProbeParts ||
-      !estimates_.ReserveOverlapScan(rows, build_parts, UsesDPhyp(options_.join_order))) {
-    return std::nullopt;
+  if (probe_parts <= build_parts || probe_parts > kMaxProbeParts) {
+    return reject("probe_part_count", rows, probe_parts);
+  }
+  if (!estimates_.ReserveOverlapScan(rows, build_parts, UsesDPhyp(options_.join_order))) {
+    return reject(estimates_.overlap_deferred() ? "overlap_scan_deferred" : "scan_budget", rows,
+                  build_parts);
   }
 
   const std::vector<int> fields = build_field == filter_field
@@ -9647,7 +10080,7 @@ std::optional<int64_t> Binder::EstimateKeyOverlap(const JoinBlock& block, const 
                                       : std::vector{build_field, filter_field};
   auto storage = arrow::AllocateBuffer(rows * Narrow<int64_t>(sizeof(int64_t)), options_.bind_pool);
   if (!storage.ok()) {
-    return std::nullopt;
+    return reject("allocation_failed", rows, build_parts);
   }
   auto* keys = (*storage)->mutable_data_as<int64_t>();
   auto* end = keys;
@@ -9656,12 +10089,12 @@ std::optional<int64_t> Binder::EstimateKeyOverlap(const JoinBlock& block, const 
   for (int64_t part = 0; part < build_parts; ++part) {
     auto reader = build->table->ScanPart(part, fields, 4096, options_.bind_pool, scans);
     if (!reader.ok()) {
-      return std::nullopt;
+      return reject("scan_failed", rows, build_parts);
     }
     for (;;) {
       auto batch = (*reader)->Next();
       if (!batch.ok() || (*batch != nullptr && (*batch)->num_rows() > remaining)) {
-        return std::nullopt;
+        return reject(batch.ok() ? "row_count_mismatch" : "read_failed", rows, build_parts);
       }
       if (*batch == nullptr) {
         break;
@@ -9673,7 +10106,7 @@ std::optional<int64_t> Binder::EstimateKeyOverlap(const JoinBlock& block, const 
                ->column((*batch)->num_columns() - 1)
                ->type()
                ->Equals(*build->table->schema()->field(filter_field)->type())) {
-        return std::nullopt;
+        return reject("schema_mismatch", rows, build_parts);
       }
       remaining -= (*batch)->num_rows();
       const arrow::Array& join_keys = *(*batch)->column(0);
@@ -9687,11 +10120,11 @@ std::optional<int64_t> Binder::EstimateKeyOverlap(const JoinBlock& block, const 
     }
   }
   if (remaining != 0 || !scans->Finish(options_.bind_pool).ok()) {
-    return std::nullopt;
+    return reject(remaining != 0 ? "row_count_mismatch" : "finish_failed", rows, build_parts);
   }
   std::ranges::sort(keys, end);
   if (std::ranges::adjacent_find(keys, end) != end) {
-    return std::nullopt;
+    return reject("duplicate_keys", rows, build_parts);
   }
 
   const int64_t* const sorted_begin = keys;
@@ -9700,7 +10133,7 @@ std::optional<int64_t> Binder::EstimateKeyOverlap(const JoinBlock& block, const 
   for (int64_t part = 0; part < probe_parts; ++part) {
     const auto stats = probe->table->part_stats(part, probe_field);
     if (!stats.has_value() || stats->null_count < 0 || stats->rows < stats->null_count) {
-      return std::nullopt;
+      return reject("invalid_probe_statistics", rows, probe_parts);
     }
     if (stats->rows == stats->null_count) {
       continue;
@@ -9708,40 +10141,74 @@ std::optional<int64_t> Binder::EstimateKeyOverlap(const JoinBlock& block, const 
     const auto min = stats->min.and_then(Int128ToInt64);
     const auto max = stats->max.and_then(Int128ToInt64);
     if (!min.has_value() || !max.has_value() || *max < *min) {
-      return std::nullopt;
+      return reject("invalid_probe_range", rows, probe_parts);
     }
     const int64_t* const first = std::ranges::lower_bound(sorted_begin, sorted_end, *min);
     const int64_t* const last = std::ranges::upper_bound(first, sorted_end, *max);
     estimated +=
         Int128{stats->rows - stats->null_count} * (last - first) / (Int128{*max} - *min + 1);
   }
-  return Int128ToInt64(estimated);
+  const auto result = Int128ToInt64(estimated);
+  if (auto* trace = options_.trace; trace != nullptr && trace->WantsDecisions()) {
+    trace->Decision("statistics", "key_overlap",
+                    result ? TraceOutcome::kApplied : TraceOutcome::kRejected,
+                    result ? "bounded_read" : "estimate_overflow",
+                    {{"fact", fact},
+                     {"dimension", dimension},
+                     {"estimate", result.value_or(-1)},
+                     {"rows", rows},
+                     {"parts", build_parts},
+                     {"probe_parts", probe_parts}});
+  }
+  return result;
 }
 
 void Binder::RefineBuildSides(JoinBlock& block) {
-  if (!units_.empty() || !block.residuals.empty() || block.steps.size() < 2) {
+  const auto skip = [&](std::string_view reason, std::size_t i = 0, int64_t left = -1,
+                        int64_t right = -1) {
+    if (auto* trace = options_.trace;
+        trace != nullptr && trace->WantsDecisions() && !block.steps.empty()) {
+      trace->Decision("binding", "refine_build", TraceOutcome::kSkipped, reason,
+                      {{"join", i},
+                       {"steps", block.steps.size()},
+                       {"left_rows", left},
+                       {"right_rows", right},
+                       {"build_ratio", options_.build_side_ratio}});
+    }
+  };
+  if (!units_.empty() || !block.residuals.empty()) {
+    skip(!units_.empty() ? "outer_join" : "residual");
+    return;
+  }
+  if (block.steps.size() < 2) {
+    skip("single_join");
     return;
   }
   const JoinStep& first = block.steps.front();
   if (first.estimate <= 0) {
+    skip("empty_first_join");
     return;
   }
   if (first.left.step) {
+    skip("composite_probe");
     return;
   }
   const std::size_t fact = first.left.index;
   const auto* probe = std::get_if<TableSource>(&scope_.bindings()[block.relations[fact]].source());
   if (probe == nullptr) {
+    skip("derived_probe");
     return;
   }
   for (std::size_t i = 0; i < block.steps.size(); ++i) {
     const JoinStep& step = block.steps[i];
     if (step.right.step || step.edges.size() != 1 || step.left.step != (i != 0) ||
         (i != 0 && step.left.index != i - 1)) {
+      skip(step.edges.size() != 1 ? "key_count" : "not_left_deep", i);
       return;
     }
     const JoinEdge& edge = block.edges[step.edges.front()];
     if (edge.null_equal || (edge.a != fact && edge.b != fact)) {
+      skip(edge.null_equal ? "null_equal" : "not_fact_key", i);
       return;
     }
   }
@@ -9750,6 +10217,7 @@ void Binder::RefineBuildSides(JoinBlock& block) {
   for (std::size_t i = 1; i < block.steps.size(); ++i) {
     JoinStep& step = block.steps[i];
     if (step.build != BuildSide::kLeft) {
+      skip("already_build_right", i);
       continue;
     }
     const int64_t left = block.steps[i - 1].estimate;
@@ -9758,26 +10226,22 @@ void Binder::RefineBuildSides(JoinBlock& block) {
     // Refine only close decisions that would materialize the fact stream. Preserve the hash
     // build on the filtered dimension only when the new estimate has at least a twofold margin.
     if (left <= 0 || right <= 0 || Int128{right} * 100 > Int128{left} * ratio * 2) {
+      skip(left <= 0 || right <= 0 ? "nonpositive_rows" : "outside_ratio", i, left, right);
       continue;
     }
     const auto* dimension =
         std::get_if<TableSource>(&scope_.bindings()[block.relations[step.right.index]].source());
     if (dimension == nullptr || dimension->table->num_parts() >= probe->table->num_parts()) {
+      skip(dimension == nullptr ? "derived_dimension" : "dimension_part_count", i, left, right);
       continue;
     }
     const auto dimension_rows = dimension->table->exact_row_count();
     if (!dimension_rows.has_value() || *dimension_rows < right) {
+      skip("invalid_dimension_rows", i, left, right);
       continue;
     }
     if (!overlap.has_value()) {
       overlap = EstimateKeyOverlap(block, first);
-      if (options_.trace != nullptr) {
-        const std::string_view missing =
-            estimates_.overlap_deferred() ? "overlap_scan_deferred" : "unavailable";
-        options_.trace->Decision(
-            "statistics", "key_overlap", overlap ? TraceOutcome::kApplied : TraceOutcome::kRejected,
-            overlap ? "bounded_read" : missing, {{"estimate", overlap.value_or(-1)}});
-      }
       if (!overlap.has_value()) {
         return;
       }
@@ -9838,7 +10302,7 @@ arrow::Status Binder::OrderBlock(std::size_t b) {
   block.root = 0;
   block.one_row.clear();
   if (!FirstUnconnected(block.stats.size(), block.edges).has_value()) {
-    block.steps = OrderConnectedBlock(block);
+    block.steps = OrderConnectedBlock(b);
     RefineBuildSides(block);
     return arrow::Status::OK();
   }
@@ -9899,7 +10363,10 @@ arrow::Status Binder::OrderBlock(std::size_t b) {
   if (options_.trace != nullptr) {
     options_.trace->Decision("binding", "disconnected_inputs", TraceOutcome::kApplied,
                              "separate_components",
-                             {{"core", core.size()}, {"one_row", block.one_row.size()}});
+                             {{"join_block", b},
+                              {"seed", seed},
+                              {"core", core.size()},
+                              {"one_row", block.one_row.size()}});
   }
   block.steps =
       OrderJoins(stats, edges, options_.build_side_ratio, options_.join_order, {}, options_.trace);
@@ -9951,26 +10418,45 @@ std::optional<int64_t> Binder::FilteredRelationRows(std::size_t r) const {
   const std::optional<int64_t> rows = estimates_.Rows(binding);
   const auto* source = std::get_if<TableSource>(&binding.source());
   if (!rows.has_value() || source == nullptr || *rows < 0) {
+    if (auto* trace = options_.trace;
+        trace != nullptr && trace->WantsDecisions() && !relations_[r].scan_filter.empty()) {
+      trace->Decision("statistics", "predicate_rows", TraceOutcome::kSkipped,
+                      source == nullptr ? "derived_input" : "unknown_rows",
+                      {{"relation", r},
+                       {"predicates", relations_[r].scan_filter.size()},
+                       {"rows", rows.value_or(-1)}});
+    }
     return rows;
   }
   int64_t kept = *rows;
   for (const Predicate& predicate : relations_[r].scan_filter) {
+    const auto before = kept;
     if (!predicate.column.has_value()) {  // kFalse: no column, and it keeps no row
       kept = PredicateRows(kept, predicate, ColumnRange{}, std::nullopt);
+      if (auto* trace = options_.trace; trace != nullptr && trace->WantsDecisions()) {
+        trace->Decision("statistics", "predicate_rows", TraceOutcome::kApplied, "constant_false",
+                        {{"relation", r}, {"input_rows", before}, {"rows", kept}});
+      }
       continue;
     }
     const std::optional<ColumnLocation> location = scope_.Find(predicate.column->id);
     if (!location.has_value() || location->binding != r) {
+      if (auto* trace = options_.trace; trace != nullptr && trace->WantsDecisions()) {
+        trace->Decision("statistics", "predicate_rows", TraceOutcome::kSkipped, "nonlocal_column",
+                        {{"relation", r},
+                         {"column_id", std::to_underlying(predicate.column->id)},
+                         {"rows", kept}});
+      }
       continue;  // a column this binding does not define: no statistics of ours to read
     }
     const int field = Narrow<int>(location->column);
     const auto& column = estimates_.Column(source->table, field);
-    const auto before = kept;
     kept = PredicateRows(kept, predicate, column.range, column.domain);
     if (options_.trace != nullptr) {
       options_.trace->Decision("statistics", "predicate_rows", TraceOutcome::kApplied,
                                "scan_predicate",
-                               {{"column_id", std::to_underlying(predicate.column->id)},
+                               {{"relation", r},
+                                {"column_id", std::to_underlying(predicate.column->id)},
                                 {"kind", std::to_underlying(predicate.kind)},
                                 {"exact_range", column.range.exact},
                                 {"domain", column.domain.value_or(-1)},
@@ -10104,8 +10590,11 @@ arrow::Status Binder::BindGroupBy() {
     return key;
   };
   // One GROUP BY item's key, or std::nullopt for a constant (no key).
-  const auto key_of = [&](const sql::GroupExpr& expr) -> arrow::Result<std::optional<std::size_t>> {
+  const auto resolve_key =
+      [&](const sql::GroupExpr& expr,
+          std::string_view& source) -> arrow::Result<std::optional<std::size_t>> {
     if (const auto* lit = std::get_if<sql::Literal>(&expr)) {
+      source = "position";
       ARROW_ASSIGN_OR_RAISE(const auto position, PositionOf(*lit, select_, "GROUP BY"));
       if (!position.has_value()) {
         return std::nullopt;
@@ -10113,6 +10602,7 @@ arrow::Status Binder::BindGroupBy() {
       return select_key(*position, std::format("at position {}", *position + 1), lit->span, false);
     }
     if (const auto* ref = std::get_if<sql::ColumnRef>(&expr)) {
+      source = "column";
       auto column = Resolve(*ref, nullptr, /*bare_group_key=*/true);
       if (column.ok()) {
         return add(ColumnLeaf(column->id, column->type, column->name, false), /*from_item=*/false);
@@ -10126,9 +10616,11 @@ arrow::Status Binder::BindGroupBy() {
       if (!alias.has_value()) {
         return column.status();
       }
+      source = "alias";
       return select_key(*alias, std::format("'{}'", select_.aliases[*alias].value_or("")),
                         ref->span, true);
     }
+    source = "expression";
     ARROW_ASSIGN_OR_RAISE(const Typed t, BindInput(expr));
     std::vector<ColumnId> reads;
     CollectColumnIds(*t.expr, reads);
@@ -10136,6 +10628,26 @@ arrow::Status Binder::BindGroupBy() {
       return UnsupportedError("GROUP BY a constant expression is not supported", expr.span());
     }
     return add(t, /*from_item=*/false);
+  };
+  const auto key_of = [&](const sql::GroupExpr& expr) {
+    const auto before = keys_.size();
+    std::string_view source;
+    auto key = resolve_key(expr, source);
+    if (options_.trace != nullptr) {
+      if (key.ok() && key->has_value()) {
+        const auto index = **key;
+        options_.trace->Decision("binding", "group_key", TraceOutcome::kApplied, source,
+                                 {{"key_index", index},
+                                  {"reused", index < before},
+                                  {"duplicate_slot", duplicate_group_key_ == index},
+                                  {"column_id", std::to_underlying(key_ids_[index])}});
+      } else {
+        options_.trace->Decision("binding", "group_key",
+                                 key.ok() ? TraceOutcome::kSkipped : TraceOutcome::kFailed,
+                                 key.ok() ? "constant" : source);
+      }
+    }
+    return key;
   };
   for (const sql::GroupExpr& expr : stmt_.group_by) {
     ARROW_ASSIGN_OR_RAISE(const auto key, key_of(expr));
@@ -10257,6 +10769,21 @@ arrow::Status Binder::BindGroupBy() {
       }
     }
     sets = std::move(product);
+  }
+  if (auto* trace = options_.trace; trace != nullptr && trace->WantsDecisions()) {
+    // Sets contain unique key indices. Count their complements without expanding a key by set
+    // matrix.
+    std::vector<std::size_t> padded(keys_.size(), sets.size());
+    for (const auto& set : sets) {
+      for (const auto key : set) {
+        --padded[key];
+      }
+    }
+    for (std::size_t i = 0; i < padded.size(); ++i) {
+      trace->Decision("binding", "grouping_sets", TraceOutcome::kApplied,
+                      padded[i] == 0 ? "always_present" : "padded",
+                      {{"key_index", i}, {"sets", sets.size()}, {"padded_sets", padded[i]}});
+    }
   }
   // One set of every key is a plain GROUP BY (as DuckDB plans it): `GROUP BY (a, b)`, `a, ()`.
   if (sets.size() == 1 && !sets.front().empty()) {
@@ -10566,7 +11093,7 @@ arrow::Status Binder::BindGroupConjunct(const sql::Expr& conjunct, const BindFn&
     if (const auto* between = std::get_if<sql::BetweenExpr>(&conjunct);
         between != nullptr && !between->negated) {
       ARROW_RETURN_NOT_OK(CheckBetweenTypes(*between, bind));
-      const std::optional<LogicalType> folded = BetweenType(*between, bind);
+      const std::optional<LogicalType> folded = BetweenType(*between, bind, options_.trace);
       for (const sql::Expr& comparison : BetweenComparisons(*between)) {
         const WrittenScope written(*this, comparison, WrittenComparison{.folded_type = folded});
         if (HoldsSubquery(comparison) || NamesValueItem(comparison)) {
@@ -10587,7 +11114,7 @@ arrow::Status Binder::BindGroupConjunct(const sql::Expr& conjunct, const BindFn&
   }
   if (const auto* between = std::get_if<sql::BetweenExpr>(&conjunct)) {
     ARROW_RETURN_NOT_OK(CheckBetweenTypes(*between, bind));
-    const std::optional<LogicalType> folded = BetweenType(*between, bind);
+    const std::optional<LogicalType> folded = BetweenType(*between, bind, options_.trace);
     for (const sql::Expr& comparison : BetweenComparisons(*between)) {
       const WrittenScope written(*this, comparison, WrittenComparison{.folded_type = folded});
       ARROW_ASSIGN_OR_RAISE(Predicate predicate, BindCondition(comparison, /*having=*/true));
@@ -10687,6 +11214,11 @@ arrow::Status Binder::BindOrderBy() {
         }
         post_exprs_.resize(posts);
         post_ids_.resize(posts);
+        if (options_.trace != nullptr) {
+          options_.trace->Decision(
+              "binding", "order_key", TraceOutcome::kSkipped, "single_row",
+              {{"mark_input", marked}, {"window_input", windows_.size() != windows}});
+        }
         continue;
       }
       if (exists_ != nullptr && !exists_->membership && HasRowSlice(stmt_) &&
@@ -10708,6 +11240,10 @@ arrow::Status Binder::BindOrderBy() {
       key = t;
     }
     if (!key.has_value() || shape_ == Shape::kGlobal) {
+      if (options_.trace != nullptr) {
+        options_.trace->Decision("binding", "order_key", TraceOutcome::kSkipped,
+                                 shape_ == Shape::kGlobal ? "single_row" : "constant");
+      }
       continue;
     }
     const BoundColumn column = ScopedColumn(*key);
@@ -10722,6 +11258,10 @@ arrow::Status Binder::BindOrderBy() {
         }
       }
       if (!select_item.has_value()) {
+        if (options_.trace != nullptr) {
+          options_.trace->Decision("binding", "order_key", TraceOutcome::kRejected,
+                                   "outside_distinct_list");
+        }
         return UnsupportedError(
             "ORDER BY of an expression that is not in the SELECT DISTINCT list is not supported",
             item.expr.span());
@@ -10729,6 +11269,14 @@ arrow::Status Binder::BindOrderBy() {
     }
     const bool repeated =
         std::ranges::any_of(sort_keys_, [&](const SortKey& k) { return k.column.id == column.id; });
+    if (options_.trace != nullptr) {
+      const std::string_view source = select_item ? "select_item" : "extra_expression";
+      options_.trace->Decision("binding", "order_key",
+                               repeated ? TraceOutcome::kSkipped : TraceOutcome::kApplied,
+                               repeated ? "repeated" : source,
+                               {{"column_id", std::to_underlying(column.id)},
+                                {"select_position", select_item ? *select_item + 1 : 0}});
+    }
     if (!repeated) {
       sort_keys_.push_back(SortKey{.column = column,
                                    .descending = item.descending,
@@ -10903,7 +11451,7 @@ LogicalNodePtr Binder::RelationNode(std::size_t r) {
   // Above this relation's own filters, so the semi join sees the fewest rows, and below the join
   // keys computed for the joins it now runs under.
   if (!relation.semi_joins.empty()) {
-    node = SubqueryJoins(std::move(node), relation.semi_joins, options_.build_side_ratio);
+    node = SubqueryJoins(std::move(node), relation.semi_joins, options_);
     relation.semi_joins.clear();  // moved from: this relation's branch is built once (JoinTree)
   }
   if (!relation.join_key_exprs.empty()) {
@@ -10939,17 +11487,16 @@ LogicalNodePtr Binder::UnitNode(std::size_t u) {
   }
   // Its left input's slot inside that input, below the unit, which pads what the slot's filters
   // keep (ADR 0041's decision 9).
-  return Make(JoinNode{
-      .kind = unit.kind,
-      .left = SlotNodes(JoinTree(unit.left), blocks_[unit.left].slot, options_.build_side_ratio),
-      .right = JoinTree(unit.right),
-      .keys = std::move(unit.keys),
-      .residual = std::move(unit.residual),
-      .build = build,
-      .estimate = rows,
-      .left_input_estimate = left_rows,
-      .right_input_estimate = right_rows,
-      .span = unit.span});
+  return Make(JoinNode{.kind = unit.kind,
+                       .left = SlotNodes(JoinTree(unit.left), blocks_[unit.left].slot, options_),
+                       .right = JoinTree(unit.right),
+                       .keys = std::move(unit.keys),
+                       .residual = std::move(unit.residual),
+                       .build = build,
+                       .estimate = rows,
+                       .left_input_estimate = left_rows,
+                       .right_input_estimate = right_rows,
+                       .span = unit.span});
 }
 
 LogicalNodePtr Binder::JoinTree(std::size_t b) {
@@ -11081,6 +11628,19 @@ std::string Binder::QualifierOf(ColumnId id) const {
 // relaxes that for this one case, which ADR 0029's D0 measured as 600,037,902 rows gathered where
 // 44,786 are kept.
 std::optional<std::size_t> Binder::PushableSemiJoin(const SubqueryJoin& join) const {
+  const auto decide = [&](std::string_view reason, std::optional<std::size_t> target = {},
+                          int64_t rows = -1, int64_t joined = -1) {
+    if (auto* trace = options_.trace; trace != nullptr && trace->WantsDecisions()) {
+      trace->Decision("binding", "push_semi_join",
+                      target ? TraceOutcome::kApplied : TraceOutcome::kRejected, reason,
+                      {{"kind", std::to_underlying(join.kind)},
+                       {"column_id", std::to_underlying(join.left_key.id)},
+                       {"relation", target ? Narrow<int64_t>(*target) : -1},
+                       {"rows", rows},
+                       {"joined_rows", joined}});
+    }
+    return target;
+  };
   // A plain semi join only, and only the shape whose left side is already a column of the key's
   // type: a dependent join has no key until the unnesting pass gives it one, a null-aware anti join
   // reads its whole set to answer one row, and a join with a computed layer of its own (`exprs`) or
@@ -11091,29 +11651,31 @@ std::optional<std::size_t> Binder::PushableSemiJoin(const SubqueryJoin& join) co
   // A kind that keeps exactly the left rows with a match (a semi join): one that filters its left
   // input and drops its unmatched rows.
   const JoinKindTraits traits = Traits(join.kind);
-  if (!(traits.filters_left && traits.drops_unmatched_left) || join.dependent ||
-      !join.exprs.empty() || !join.filter.empty()) {
-    return std::nullopt;
+  if (!(traits.filters_left && traits.drops_unmatched_left) || join.dependent) {
+    return decide(join.dependent ? "dependent" : "not_semi");
+  }
+  if (!join.exprs.empty() || !join.filter.empty()) {
+    return decide(!join.exprs.empty() ? "computed_probe" : "join_filter");
   }
   const std::optional<ColumnLocation> location = scope_.Find(join.left_key.id);
   if (!location.has_value()) {
-    return std::nullopt;  // a computed column, which belongs to no binding
+    return decide("unbound_probe");
   }
   const JoinBlock& block = blocks_.front();
   const std::vector<std::size_t> locals = LocalsOf(0, {location->binding});
   if (locals.size() != 1) {
-    return std::nullopt;  // a key of no relation of this block, or of more than one
+    return decide(locals.empty() ? "outside_block" : "multiple_inputs");
   }
   const std::size_t relation = block.relations[locals.front()];
   if (relations_[relation].unit.has_value()) {
     // An outer join unit: its branch is a join of its own and its rows pad. Standing above that
     // join would answer the same, since a padded row's NULL key matches nothing either way, but a
     // unit is the one relation this pass has no measurement for, so it keeps its place.
-    return std::nullopt;
+    return decide("outer_join");
   }
   if (block.steps.empty() || std::ranges::contains(block.one_row, locals.front())) {
     // No join to stand below; or a relation that joins as one row, which must keep its row.
-    return std::nullopt;
+    return decide(block.steps.empty() ? "no_join" : "one_row_input");
   }
   // Only where it cannot cost more than it saves. The semi join probes the rows of whatever it
   // stands on, so moving it down is a loss when the branch holds more rows than the tree above it
@@ -11124,17 +11686,23 @@ std::optional<std::size_t> Binder::PushableSemiJoin(const SubqueryJoin& join) co
   // saturates the root's estimate, and against a saturated root every relation reads as small --
   // which is the regression this test exists to prevent, not a licence for it.
   if (std::ranges::any_of(block.stats, [](const JoinRelation& r) { return !r.rows.has_value(); })) {
-    return std::nullopt;
+    return decide("unknown_rows");
   }
   const std::optional<int64_t> rows = block.stats[locals.front()].rows;
-  if (!rows.has_value() || *rows > block.steps.back().estimate) {
-    return std::nullopt;
+  const auto joined = block.steps.back().estimate;
+  if (!rows.has_value() || *rows > joined) {
+    return decide("input_larger", {}, rows.value_or(-1), joined);
   }
-  return relation;
+  return decide("single_input", relation, *rows, joined);
 }
 
 void Binder::PushSemiJoinsDown() {
   if (blocks_.empty() || blocks_.front().relations.size() < 2) {
+    if (auto* trace = options_.trace; trace != nullptr && trace->WantsDecisions() &&
+                                      !blocks_.empty() && !blocks_.front().slot.empty()) {
+      trace->Decision("binding", "push_semi_join", TraceOutcome::kSkipped, "single_relation",
+                      {{"inputs", blocks_.front().relations.size()}});
+    }
     return;  // one relation: its branch and its tree are the same node, so this would only churn
   }
   std::vector<SlotEntry> kept;
@@ -11142,10 +11710,6 @@ void Binder::PushSemiJoinsDown() {
     const auto* join = std::get_if<SubqueryJoin>(&entry);
     if (const std::optional<std::size_t> relation =
             join != nullptr ? PushableSemiJoin(*join) : std::nullopt) {
-      if (options_.trace != nullptr) {
-        options_.trace->Decision("binding", "push_semi_join", TraceOutcome::kApplied,
-                                 "single_input", {{"relation", *relation}});
-      }
       relations_[*relation].semi_joins.push_back(std::get<SubqueryJoin>(std::move(entry)));
     } else {
       kept.push_back(std::move(entry));
@@ -11158,20 +11722,30 @@ void Binder::PushSemiJoinsDown() {
 // When EXISTS reads only farther-out bindings, decorrelation can count the
 // independent input once instead of pairing its rows with every binding.
 bool Binder::UseExistenceJoinForBindingConstantCount(LogicalNodePtr& input) {
+  const auto reject = [&](std::string_view reason) {
+    if (options_.trace != nullptr) {
+      options_.trace->Decision("binding", "filtered_count_join", TraceOutcome::kRejected, reason,
+                               {{"enclosed", outer_encloses_},
+                                {"global", shape_ == Shape::kGlobal},
+                                {"aggregates", select_.aggregates.size()},
+                                {"masks", aggregate_masks_.exprs.size()}});
+    }
+    return false;
+  };
   if (!outer_encloses_ || shape_ != Shape::kGlobal || select_.aggregates.size() != 1 ||
       aggregate_masks_.exprs.size() != 1) {
-    return false;
+    return reject("requires_single_enclosed_aggregate");
   }
   auto& count = select_.aggregates.front();
   if (count.kind != AggKind::kCount || !count.arg ||
       count.arg->id != aggregate_masks_.ids.front()) {
-    return false;
+    return reject("not_masked_count");
   }
   const auto* mask = std::get_if<CaseExpr>(&aggregate_masks_.exprs.front()->node);
   if (mask == nullptr || mask->otherwise || mask->whens.size() != 1 || mask->thens.size() != 1 ||
       mask->whens.front() == nullptr || mask->thens.front() == nullptr ||
       IntegerConstant(*mask->thens.front()) != 1) {
-    return false;
+    return reject("not_count_star");
   }
   const Expr* test = mask->whens.front().get();
   const LogicalNode* mark_input = input.get();
@@ -11182,7 +11756,7 @@ bool Binder::UseExistenceJoinForBindingConstantCount(LogicalNodePtr& input) {
     const auto* column = std::get_if<ColumnExpr>(&negation->args.front()->node);
     if (computed == nullptr || computed->exprs.size() != 1 || column == nullptr ||
         column->id != computed->ids.front()) {
-      return false;
+      return reject("negation_shape");
     }
     test = computed->exprs.front().get();
     mark_input = computed->input.get();
@@ -11190,22 +11764,34 @@ bool Binder::UseExistenceJoinForBindingConstantCount(LogicalNodePtr& input) {
   }
   const auto* join = std::get_if<DependentJoinNode>(mark_input);
   if (join == nullptr || join->kind != JoinKind::kMark || join->membership) {
-    return false;
+    return reject("not_exists_mark");
   }
   const auto* condition = std::get_if<PredicateExpr>(&test->node);
   if (condition == nullptr || condition->predicate.kind != Predicate::Kind::kIsTrue ||
       condition->operands.size() != 1) {
-    return false;
+    return reject("not_truth_test");
   }
   const auto* mark = std::get_if<ColumnExpr>(&condition->operands.front()->node);
   const auto reads = FreeVariables(*join->right);
   const auto left_ids = OutputIds(*join->left);
-  if (mark == nullptr || mark->id != join->mark || reads.empty() ||
-      std::ranges::any_of(reads,
-                          [&](ColumnId id) { return std::ranges::contains(left_ids, id); }) ||
-      !FreeVariables(*join->left).empty() || !SafeForEnclosingMembershipMark(join->left) ||
-      !SafeForEnclosingMembershipMark(join->right)) {
-    return false;
+  if (mark == nullptr || mark->id != join->mark) {
+    return reject("different_mark");
+  }
+  if (reads.empty() || std::ranges::any_of(reads, [&](ColumnId id) {
+        return std::ranges::contains(left_ids, id);
+      })) {
+    return reject(reads.empty() ? "uncorrelated" : "reads_local_input");
+  }
+  if (!FreeVariables(*join->left).empty()) {
+    return reject("correlated_input");
+  }
+  if (!SafeForEnclosingMembershipMark(join->left) || !SafeForEnclosingMembershipMark(join->right)) {
+    return reject("unsafe_input");
+  }
+  if (options_.trace != nullptr) {
+    options_.trace->Decision("binding", "filtered_count_join", TraceOutcome::kApplied,
+                             kind == JoinKind::kAnti ? "anti" : "semi",
+                             {{"enclosing_references", reads.size()}});
   }
   DependentJoinNode existence = *join;
   existence.kind = kind;
@@ -11222,8 +11808,8 @@ arrow::Result<LogicalPlan> Binder::Assemble() {
   const bool distinct = stmt_.distinct && shape_ != Shape::kGlobal;
   PushSemiJoinsDown();
   LogicalNodePtr node = JoinTree(0);
-  node = SlotNodes(std::move(node), blocks_.front().slot, options_.build_side_ratio);
-  node = SlotNodes(std::move(node), row_tail_, options_.build_side_ratio);
+  node = SlotNodes(std::move(node), blocks_.front().slot, options_);
+  node = SlotNodes(std::move(node), row_tail_, options_);
   // The correlated conjuncts of this block, above all of its joins and below its aggregation, in
   // one filter (ADR 0023): where the unnesting pass finds them, and where the free variables they
   // read are bound by the dependent join this block's plan becomes the right input of.
@@ -11275,9 +11861,9 @@ arrow::Result<LogicalPlan> Binder::Assemble() {
     }
     // HAVING's subquery conjuncts after its others, as in DuckDB: each join computes what it reads
     // in a layer of its own, from the aggregation's columns.
-    node = SlotNodes(std::move(node), group_slot_, options_.build_side_ratio);
-    node = SlotNodes(std::move(node), group_tail_, options_.build_side_ratio);
-    node = SlotNodes(std::move(node), window_input_slot_, options_.build_side_ratio);
+    node = SlotNodes(std::move(node), group_slot_, options_);
+    node = SlotNodes(std::move(node), group_tail_, options_);
+    node = SlotNodes(std::move(node), window_input_slot_, options_);
     if (!window_exprs_.empty()) {
       node = Make(ComputeNode{.input = std::move(node),
                               .exprs = window_exprs_,
@@ -11293,7 +11879,7 @@ arrow::Result<LogicalPlan> Binder::Assemble() {
       node = Make(WindowNode{
           .input = std::move(node), .calls = windows_, .span = windows_.front().over_span});
     }
-    node = SlotNodes(std::move(node), window_slot_, options_.build_side_ratio);
+    node = SlotNodes(std::move(node), window_slot_, options_);
     if (!post_exprs_.empty()) {
       node = Make(ComputeNode{
           .input = std::move(node), .exprs = post_exprs_, .ids = post_ids_, .span = select_.span});
@@ -11701,8 +12287,8 @@ arrow::Status CheckFromList(const std::vector<sql::FromItem>& from) {
 // (ADR 0022). A derived table, a CTE reference or a subquery expression counts 1 plus its body, so
 // a chain of CTEs that each join the previous one with itself is rejected before any sub-plan is
 // bound, whether the chain is referenced from a FROM list or from a subquery in an expression.
-arrow::Status CheckRelationLimit(const sql::SelectStatement& stmt) {
-  const std::optional<RelationOverflow> over = RelationsExceedLimit(stmt);
+arrow::Status CheckRelationLimit(const sql::SelectStatement& stmt, PlannerTrace* trace) {
+  const std::optional<RelationOverflow> over = RelationsExceedLimit(stmt, trace);
   if (!over.has_value()) {
     return arrow::Status::OK();
   }
@@ -11765,7 +12351,8 @@ arrow::Status CheckGroupingElement(const sql::GroupingElement& element, bool ins
   return arrow::Status::OK();
 }
 
-arrow::Status CheckBlock(const sql::SelectStatement& stmt, bool subquery_expression) {
+arrow::Status CheckBlock(const sql::SelectStatement& stmt, bool subquery_expression,
+                         std::string_view& gate) {
   static_assert(sql::kSelectStatementFields == 21, "revisit this walk");
   static_assert(sql::kSelectItemKinds == 2, "revisit this walk");
   if (!stmt.set_operation.empty()) {
@@ -11776,52 +12363,69 @@ arrow::Status CheckBlock(const sql::SelectStatement& stmt, bool subquery_express
     // A subquery's slice can only be admitted once its correlation is bound.
     if (!subquery_expression || (!stmt.limit && !stmt.offset)) {
       if (auto r = RejectCompoundTail(stmt)) {
+        gate = "compound_tail";
         return Reject(*r);
       }
     }
     return arrow::Status::OK();
   }
+  gate = "select_window";
   for (const auto& item : stmt.items) {
     if (item.expr() != nullptr) {
       ARROW_RETURN_NOT_OK(ValidateWindows(*item.expr(), true));
     }
   }
+  gate = "order_window";
   for (const auto& item : stmt.order_by) {
     ARROW_RETURN_NOT_OK(ValidateWindows(item.expr, true));
   }
   for (const auto* clause : {&stmt.where, &stmt.group_by, &stmt.having}) {
+    gate = clause == &stmt.where ? "where_window" : "group_window";
+    if (clause == &stmt.having) {
+      gate = "having_window";
+    }
     for (const auto& expr : *clause) {
       ARROW_RETURN_NOT_OK(ValidateWindows(expr, false));
     }
   }
+  gate = "grouping_set_window";
   for (const auto* expr : sql::GroupingExprs(stmt.grouping)) {
     ARROW_RETURN_NOT_OK(ValidateWindows(*expr, false));
   }
+  gate = "join_window";
   for (const auto& item : stmt.from) {
     for (const auto& expr : item.on) {
       ARROW_RETURN_NOT_OK(ValidateWindows(expr, false));
     }
   }
   if (!stmt.windows.empty()) {
+    gate = "named_window";
     return UnsupportedError("W7: named WINDOW definitions are not supported",
                             stmt.windows.front().span);
   }
   // A select item, a plain GROUP BY key, an ORDER BY item and an aggregate's argument may hold a
   // subquery's value (ADR 0041's SQ2).
+  gate = "select_value";
   for (const sql::SelectItem& item : stmt.items) {
     if (const sql::SelectExpr* expr = item.expr()) {  // a star's names bind later (BindSelectList)
       ARROW_RETURN_NOT_OK(CheckValue(*expr, /*values=*/true));
     }
   }
+  gate = "join_condition";
   ARROW_RETURN_NOT_OK(CheckFromList(stmt.from));
+  gate = "where_condition";
   ARROW_RETURN_NOT_OK(CheckConjuncts(stmt.where, /*having=*/false));
+  gate = "group_value";
   for (const sql::Expr& expr : stmt.group_by) {
     ARROW_RETURN_NOT_OK(CheckValue(expr, /*values=*/true));
   }
+  gate = "grouping_set";
   for (const sql::GroupingElement& element : stmt.grouping) {
     ARROW_RETURN_NOT_OK(CheckGroupingElement(element));
   }
+  gate = "having_condition";
   ARROW_RETURN_NOT_OK(CheckConjuncts(stmt.having, /*having=*/true));
+  gate = "order_value";
   for (const sql::OrderItem& item : stmt.order_by) {
     ARROW_RETURN_NOT_OK(CheckValue(item.expr, /*values=*/true));
   }
@@ -11833,27 +12437,36 @@ arrow::Status CheckBlock(const sql::SelectStatement& stmt, bool subquery_express
 // predicate can only rule one out via a visible constant (TruthInBranch).
 // BindSelectList exposes only literal items this way, including retyped NULLs.
 // Widening a branch column cannot introduce another constant (ADR 0044, J16).
-bool MayDiscardOrder(const ReachableBlock& block) {
+bool MayDiscardOrder(const ReachableBlock& block, std::size_t index, PlannerTrace* trace) {
+  const auto decide = [&](bool discard, std::string_view reason) {
+    if (trace != nullptr) {
+      trace->Decision("binding", "discard_order",
+                      discard ? TraceOutcome::kApplied : TraceOutcome::kRejected, reason,
+                      {{"block_index", index}, {"max_from", block.max_from}});
+    }
+    return discard;
+  };
   if (block.max_from < 3) {
-    return false;
+    return decide(false, "too_few_inputs");
   }
   if (block.subquery_expression) {
-    return true;
+    return decide(true, "subquery_expression");
   }
   const auto& branches = block.query->set_operation;
   const auto union_all = [](const sql::SetBranch& branch) {
     return branch.op == sql::SetOp::kUnion && branch.all;
   };
   if (std::ranges::none_of(branches, union_all)) {
-    return false;
+    return decide(false, "no_union_all");
   }
   // Include the first branch even though the operator is on the next one.
-  return std::ranges::any_of(branches, [](const sql::SetBranch& branch) {
+  const bool literal = std::ranges::any_of(branches, [](const sql::SetBranch& branch) {
     return std::ranges::any_of(branch.query->items, [](const sql::SelectItem& item) {
       const auto* expr = item.expr();
       return expr != nullptr && std::holds_alternative<sql::Literal>(*expr);
     });
   });
+  return decide(literal, literal ? "literal_arm" : "no_literal_arm");
 }
 
 // What antb1 answers, over the whole statement: the relation limit first, like the parser's depth
@@ -11861,14 +12474,25 @@ bool MayDiscardOrder(const ReachableBlock& block) {
 // a UNION ALL's blocks before the UNION ALL itself, and the body of each CTE a reached block
 // references. A static walk over names, so every kUnsupported is reported before any name resolves,
 // and an unreferenced CTE is not checked at all, as DuckDB never binds one.
-arrow::Status CheckSupported(const sql::SelectStatement& stmt, bool* can_bind_final = nullptr) {
-  ARROW_RETURN_NOT_OK(CheckRelationLimit(stmt));
+arrow::Status CheckSupported(const sql::SelectStatement& stmt, PlannerTrace* trace,
+                             bool* can_bind_final = nullptr) {
+  ARROW_RETURN_NOT_OK(CheckRelationLimit(stmt, trace));
   if (can_bind_final != nullptr) {
     *can_bind_final = true;
   }
-  for (const auto& block : ReachableBlocks(stmt)) {
-    ARROW_RETURN_NOT_OK(CheckBlock(*block.query, block.subquery_expression));
-    if (can_bind_final != nullptr && MayDiscardOrder(block)) {
+  const auto blocks = ReachableBlocks(stmt, trace);
+  for (std::size_t i = 0; i < blocks.size(); ++i) {
+    const auto& block = blocks[i];
+    std::string_view gate;
+    const auto status = CheckBlock(*block.query, block.subquery_expression, gate);
+    if (trace != nullptr) {
+      trace->Decision("binding", "check_block",
+                      status.ok() ? TraceOutcome::kApplied : TraceOutcome::kFailed,
+                      status.ok() ? "supported" : gate,
+                      {{"block_index", i}, {"subquery", block.subquery_expression}});
+    }
+    ARROW_RETURN_NOT_OK(status);
+    if (can_bind_final != nullptr && MayDiscardOrder(block, i, trace)) {
       *can_bind_final = false;
     }
   }
@@ -12168,7 +12792,7 @@ class SetOperationBinder {
       Column column = Fold(tree, i);
       if (!column.failed && !column.type.has_value()) {
         // NULL in every leaf: DuckDB's NULL type, which no column of antb1 holds.
-        Refuse(0, i,
+        Refuse(0, i, "all_null",
                std::format("a {} column whose values are all NULL is not supported",
                            SetOperatorName(tree.op, tree.all)));
       }
@@ -12178,8 +12802,8 @@ class SetOperationBinder {
       return Reject(Rejection{.span = leaves_[first_->leaf].spans[first_->column],
                               .message = std::move(first_->message)});
     }
-    for (Leaf& leaf : leaves_) {
-      Cast(leaf, columns);
+    for (std::size_t i = 0; i < leaves_.size(); ++i) {
+      Cast(i, columns);
     }
     Built root = Build(tree);
     std::vector<OutputColumn> output;
@@ -12307,6 +12931,11 @@ class SetOperationBinder {
     widths.reserve(tree.operands.size());
     const auto check = [&](std::size_t k) -> arrow::Status {
       if (widths[k] != widths.front()) {
+        if (options_.trace != nullptr) {
+          options_.trace->Decision(
+              "binding", "set_column", TraceOutcome::kRejected, "width_mismatch",
+              {{"operand", k}, {"expected", widths.front()}, {"columns", widths[k]}});
+        }
         return BindError(
             "Set operations can only apply to expressions with the same number of result columns",
             FirstLeaf(tree.operands[k]).op_span);
@@ -12328,7 +12957,11 @@ class SetOperationBinder {
 
   std::size_t LeafIndex(const sql::SetTree& tree) const { return index_.at(&FirstLeaf(tree)); }
 
-  void Refuse(std::size_t leaf, std::size_t column, std::string message) {
+  void Refuse(std::size_t leaf, std::size_t column, std::string_view reason, std::string message) {
+    if (options_.trace != nullptr) {
+      options_.trace->Decision("binding", "set_column", TraceOutcome::kRejected, reason,
+                               {{"leaf_index", leaf}, {"column_index", column}});
+    }
     if (!first_.has_value() || std::pair(leaf, column) < std::pair(first_->leaf, first_->column)) {
       first_ = Refusal{.leaf = leaf, .column = column, .message = std::move(message)};
     }
@@ -12353,7 +12986,7 @@ class SetOperationBinder {
     const bool binary = tree.op != sql::SetOp::kUnion;
     const auto not_exact = [&](std::size_t leaf, LogicalType from, LogicalType to) {
       Refuse(
-          leaf, i,
+          leaf, i, "lossy_conversion",
           std::format("{} of {} and {} values is not supported ({} does not widen exactly to {})",
                       name, ToString(to), ToString(from), ToString(from), ToString(to)));
       return Column{.failed = true};
@@ -12376,7 +13009,8 @@ class SetOperationBinder {
         typed = &operand;
         continue;
       }
-      const std::optional<LogicalType> type = UnionAllType(*column.type, *next.type);
+      const std::optional<LogicalType> type =
+          UnionAllType(*column.type, *next.type, options_.trace);
       if (!type.has_value()) {
         // DuckDB makes a FLOAT of FLOAT and integer or DECIMAL values, which antb1 reads as DOUBLE.
         const auto exact_number = [](LogicalType t) {
@@ -12384,7 +13018,7 @@ class SetOperationBinder {
         };
         const bool d11 = (column.stored_as_float && exact_number(*next.type)) ||
                          (next.stored_as_float && exact_number(*column.type));
-        Refuse(LeafIndex(operand), i,
+        Refuse(LeafIndex(operand), i, d11 ? "float_precision" : "incompatible_types",
                std::format("{} of {} and {} values is not supported{}", name,
                            SetTypeName(*column.type, column.stored_as_float),
                            SetTypeName(*next.type, next.stored_as_float),
@@ -12418,7 +13052,8 @@ class SetOperationBinder {
   }
 
   // The leaf's plan, its columns of another type cast below the compound to the root's.
-  void Cast(Leaf& leaf, const std::vector<Column>& columns) {
+  void Cast(std::size_t index, const std::vector<Column>& columns) {
+    auto& leaf = leaves_[index];
     std::vector<ExprPtr> casts;
     std::vector<ColumnId> cast_ids;
     for (std::size_t i = 0; i < columns.size(); ++i) {
@@ -12442,6 +13077,16 @@ class SetOperationBinder {
                     type));
         id = ids_.Next();
         cast_ids.push_back(id);
+      }
+      if (options_.trace != nullptr && (out.null_item || out.type != type)) {
+        options_.trace->Decision("binding", "set_column", TraceOutcome::kApplied,
+                                 out.null_item ? "type_null" : "exact_widening",
+                                 {{"leaf_index", index},
+                                  {"column_index", i},
+                                  {"from_type", std::to_underlying(out.type.id())},
+                                  {"to_type", std::to_underlying(type.id())},
+                                  {"width", type.width()},
+                                  {"scale", type.scale()}});
       }
       // The leaf's own name: the first leaf's are the compound's, which EXPLAIN shows.
       leaf.reads.push_back(BoundColumn{.id = id, .name = out.name, .type = type});
@@ -12468,10 +13113,21 @@ class SetOperationBinder {
         union_all.inputs.push_back(std::move(input.node));
         union_all.columns.push_back(std::move(input.columns));
       }
+      if (options_.trace != nullptr) {
+        options_.trace->Decision("binding", "set_operation", TraceOutcome::kApplied, "union_all",
+                                 {{"inputs", union_all.inputs.size()}});
+      }
       return Finish(std::move(union_all));
     }
     SetOperationNode set{.span = tree.op_span};
     Region(tree, set);
+    if (options_.trace != nullptr) {
+      options_.trace->Decision("binding", "set_operation", TraceOutcome::kApplied, "set_region",
+                               {{"inputs", set.inputs.size()},
+                                {"terms", set.formula.size()},
+                                {"root_operator", std::to_underlying(tree.op)},
+                                {"all", tree.all}});
+    }
     return Finish(std::move(set));
   }
 
@@ -12693,7 +13349,8 @@ arrow::Result<BoundBlock> BindBlock(const sql::SelectStatement& stmt, const Cata
                                     const Scope* outer, bool outer_encloses,
                                     const SubqueryContext* exists, Visibility outer_visible,
                                     bool has_preceding_scope, bool capture_compound_order) {
-  auto* trace = options.trace;
+  auto* trace =
+      options.trace != nullptr && options.trace->WantsDecisions() ? options.trace : nullptr;
   const auto parent = trace != nullptr ? trace->BeginBlock() : 0;
   auto result =
       BindBlockContents(stmt, catalog, options, ids, estimates, ctes, outer, outer_encloses, exists,
@@ -12739,7 +13396,7 @@ arrow::Result<LogicalPlan> BindFolded(const sql::SelectStatement& folded, const 
 arrow::Result<LogicalPlan> Bind(const sql::SelectStatement& stmt, const Catalog& catalog,
                                 const BindOptions& options) {
   const auto folded = FoldDateCasts(stmt, options.trace);
-  ARROW_RETURN_NOT_OK(CheckSupported(folded));
+  ARROW_RETURN_NOT_OK(CheckSupported(folded, options.trace));
   RowEstimates estimates;
   return BindFolded(folded, catalog, options, estimates);
 }
@@ -12763,7 +13420,7 @@ arrow::Result<LogicalPlan> BindAndOptimize(const sql::SelectStatement& stmt, con
   const auto folded = FoldDateCasts(stmt, options.trace);
   const bool sliced = UsesDPhyp(options.join_order) && HasRowSlice(folded);
   bool bind_final = false;
-  const auto supported = CheckSupported(folded, sliced ? &bind_final : nullptr);
+  const auto supported = CheckSupported(folded, options.trace, sliced ? &bind_final : nullptr);
   if (options.trace != nullptr) {
     options.trace->Summary("binding", "check_supported",
                            supported.ok() ? TraceOutcome::kApplied : TraceOutcome::kFailed,
@@ -12851,6 +13508,16 @@ arrow::Result<LogicalPlan> BindAndOptimize(const sql::SelectStatement& stmt, con
               : JoinSearchReasonName(details->fallback_reason);
       options.trace->Summary("binding", "rebind_dpccp", TraceOutcome::kApplied, rebind_reason,
                              {{"discarded_changes", stats.changed}});
+      if (details != nullptr && options.trace->WantsDecisions()) {
+        options.trace->Decision("binding", "discard_attempt", TraceOutcome::kApplied,
+                                details->fallback_stage,
+                                {{"trials", details->trials},
+                                 {"unproved_order", stats.unproved_order},
+                                 {"no_plan", stats.no_plan},
+                                 {"vertex_limit", stats.vertex_limit},
+                                 {"work_limit", stats.work_limit},
+                                 {"memo_limit", stats.memo_limit}});
+      }
       options.trace->BeginAttempt();
     }
     stats.legacy_fallback = true;

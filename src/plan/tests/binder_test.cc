@@ -4403,6 +4403,19 @@ TEST(BinderTest, RefinesCloseBuildSideFromSelectedKeyOverlap) {
   constexpr std::string_view kBranch =
       "SELECT sales.product_key FROM sales JOIN regions ON sales.region_key = regions.id "
       "JOIN products ON sales.product_key = products.id WHERE regions.zone = 2";
+  testing::TraceRecorder sink;
+  PlannerTrace trace(sink);
+  trace.Start();
+  const int before_trace = regions->reads();
+  const auto traced =
+      BindSql(kBranch, catalog, {.join_order = JoinOrderSearch::kDPccp, .trace = &trace});
+  trace.Finish(traced.ok());
+  ASSERT_TRUE(traced.ok()) << traced.status();
+  EXPECT_EQ(regions->reads() - before_trace, 1);
+  const auto* overlap = sink.Find("key_overlap", "bounded_read");
+  ASSERT_NE(overlap, nullptr);
+  EXPECT_EQ(testing::Fact(*overlap, "probe_parts"), 2);
+  EXPECT_NE(sink.Find("refine_build", "build_dimension"), nullptr);
   std::string union_sql(kBranch);
   constexpr int kBranchCount = 5;
   for (int i = 1; i < kBranchCount; ++i) {
@@ -13118,6 +13131,145 @@ TEST(BinderTest, TraceRecordsConstantsRoutingAndEstimatesWithoutExtraReads) {
   EXPECT_NE(join->node_id, 0U);
   EXPECT_EQ(join->block_id, key->block_id);
   EXPECT_NE(join->block_id, 0U);
+}
+
+// Compare the binding itself, before optimization can replace a subquery or reassociate a join.
+testing::TraceRecorder TraceJoinBinding(std::string_view sql, bool success = true) {
+  const auto catalog = MakeCatalog();
+  const auto plain = BindSql(sql, catalog, {.join_order = JoinOrderSearch::kDPccp});
+  testing::TraceRecorder sink;
+  PlannerTrace trace(sink);
+  trace.Start();
+  const auto bound =
+      BindSql(sql, catalog, {.join_order = JoinOrderSearch::kDPccp, .trace = &trace});
+  trace.Finish(bound.ok());
+  EXPECT_EQ(bound.ok(), success) << sql << ' ' << bound.status();
+  EXPECT_EQ(bound.status().ToString(), plain.status().ToString()) << sql;
+  if (bound.ok() && plain.ok()) {
+    EXPECT_EQ(Explain(*bound), Explain(*plain)) << sql;
+  }
+  return sink;
+}
+
+TEST(BinderTest, TraceExplainsJoinBlocksAndExactKeyRefusals) {
+  const auto outer = TraceJoinBinding(
+      "SELECT t.i16 FROM t LEFT JOIN ok ON t.i16 = ok.i16 FULL JOIN u ON t.i32 = u.i16");
+  const auto* left = outer.Find("outer_blocks", "left_join");
+  const auto* full = outer.Find("outer_blocks", "full_join");
+  ASSERT_NE(left, nullptr);
+  ASSERT_NE(full, nullptr);
+  EXPECT_EQ(testing::Fact(*left, "position"), 1);
+  EXPECT_EQ(testing::Fact(*full, "position"), 2);
+  const auto* widened = outer.Find("key_type", "integer_widening");
+  ASSERT_NE(widened, nullptr);
+  EXPECT_EQ(testing::Fact(*widened, "key_type"), std::to_underlying(LogicalType::kInteger));
+  const auto floating = TraceJoinBinding("SELECT COUNT(*) FROM t JOIN u ON t.d = u.d");
+  const auto* refused = floating.Find("key_type", "floating_point");
+  ASSERT_NE(refused, nullptr);
+  EXPECT_EQ(refused->outcome, TraceOutcome::kRejected);
+  EXPECT_NE(floating.Find("join_key", "no_key_type"), nullptr);
+  EXPECT_NE(floating.Find("route_predicate", "residual"), nullptr);
+  const auto decimal = TraceJoinBinding("SELECT t.i16 FROM t JOIN dec ON t.h = dec.z");
+  EXPECT_NE(decimal.Find("key_type", "decimal_overflow"), nullptr);
+}
+
+TEST(BinderTest, TraceLinksInferredEqualitiesToWrittenKeysAndResidualCosts) {
+  const auto sink = TraceJoinBinding(
+      "SELECT a.i16 FROM t a JOIN t b ON a.i16 IS NOT DISTINCT FROM b.i16 "
+      "JOIN t c ON c.i16 = b.i16 WHERE a.i32 < c.i32");
+  const auto* strengthened = sink.Find("equivalent_key", "reject_nulls");
+  const auto* inferred = sink.Find("equivalent_key", "inferred_key");
+  ASSERT_NE(strengthened, nullptr);
+  ASSERT_NE(inferred, nullptr);
+  EXPECT_EQ(testing::Fact(*strengthened, "class_id"), testing::Fact(*inferred, "class_id"));
+  EXPECT_EQ(testing::Fact(*inferred, "left"), 0);
+  EXPECT_EQ(testing::Fact(*inferred, "right"), 2);
+  EXPECT_EQ(testing::Fact(*inferred, "null_equal"), 0);
+  const auto* costs = sink.Find("residual_cost", "comparison_and_width");
+  ASSERT_NE(costs, nullptr);
+  EXPECT_EQ(testing::Fact(*costs, "comparisons"), 1);
+  EXPECT_NE(sink.Find("refine_build", "residual"), nullptr);
+  EXPECT_NE(sink.Find("join_key", "not_key_equality"), nullptr);
+}
+
+TEST(BinderTest, TraceExplainsDisconnectedInputsAndStatisticsGaps) {
+  const auto cross = TraceJoinBinding("SELECT t.i16 FROM t, (SELECT COUNT(*) AS n FROM ok) q");
+  EXPECT_NE(cross.Find("one_row_input", "cardinality_unproved"), nullptr);
+  EXPECT_NE(cross.Find("one_row_input", "global_aggregate"), nullptr);
+  const auto* summary = cross.Find("disconnected_inputs");
+  ASSERT_NE(summary, nullptr);
+  EXPECT_EQ(testing::Fact(*summary, "one_row"), 1);
+  const auto computed =
+      TraceJoinBinding("SELECT t.i16 FROM t JOIN (SELECT i32 FROM u) q ON t.i32 + 1 = q.i32");
+  EXPECT_NE(computed.Find("key_domain", "expression"), nullptr);
+  EXPECT_NE(computed.Find("key_domain", "derived_input"), nullptr);
+  const auto empty = TraceJoinBinding("SELECT i16 FROM t WHERE i16 + 1 > 40000");
+  const auto* never = empty.Find("predicate_rows", "constant_false");
+  ASSERT_NE(never, nullptr);
+  EXPECT_EQ(testing::Fact(*never, "input_rows"), 100);
+  EXPECT_EQ(testing::Fact(*never, "rows"), 0);
+}
+
+TEST(BinderTest, TraceComparesSemiJoinProbesAndRecordsSubqueryBuilds) {
+  const auto moved = TraceJoinBinding(
+      "SELECT COUNT(*) FROM t, ok WHERE t.i16 = ok.i16 AND ok.i16 IN (SELECT i16 FROM t)");
+  EXPECT_NE(moved.Find("push_semi_join", "single_input"), nullptr);
+  const auto* build = moved.Find("subquery_build", "build_ratio");
+  ASSERT_NE(build, nullptr);
+  EXPECT_EQ(testing::Fact(*build, "build_left"), 1);
+  EXPECT_EQ(testing::Fact(*build, "left_rows"), 7);
+  EXPECT_EQ(testing::Fact(*build, "right_rows"), 100);
+  const auto larger = TraceJoinBinding(
+      "SELECT COUNT(*) FROM t, ok WHERE t.i16 = ok.i16 AND t.i32 IN (SELECT i16 FROM ok)");
+  const auto* stay = larger.Find("push_semi_join", "input_larger");
+  ASSERT_NE(stay, nullptr);
+  EXPECT_EQ(stay->outcome, TraceOutcome::kRejected);
+  EXPECT_EQ(testing::Fact(*stay, "rows"), 100);
+  EXPECT_EQ(testing::Fact(*stay, "joined_rows"), 7);
+  const auto unknown = TraceJoinBinding(
+      "SELECT COUNT(*) FROM ok, u WHERE ok.i16 = u.i16 AND ok.i16 IN (SELECT i16 FROM t)");
+  EXPECT_NE(unknown.Find("push_semi_join", "unknown_rows"), nullptr);
+  const auto anti = TraceJoinBinding("SELECT i16 FROM t WHERE i16 NOT IN (SELECT i16 FROM ok)");
+  const auto* kind = anti.Find("subquery_kind", "not_in");
+  ASSERT_NE(kind, nullptr);
+  EXPECT_EQ(testing::Fact(*kind, "kind"), std::to_underlying(JoinKind::kNullAwareAnti));
+  EXPECT_NE(anti.Find("subquery_build", "fixed_right"), nullptr);
+}
+
+TEST(BinderTest, TraceDistinguishesSubqueryCardinalityReuseAndRefusal) {
+  const auto repeated =
+      TraceJoinBinding("SELECT (SELECT MAX(i16) FROM ok), (SELECT MAX(i16) FROM ok) FROM t");
+  EXPECT_NE(repeated.Find("subquery_shape", "one_row_proved"), nullptr);
+  const auto* first = repeated.Find("subquery_reuse", "new_value");
+  const auto* second = repeated.Find("subquery_reuse", "independent");
+  ASSERT_NE(first, nullptr);
+  ASSERT_NE(second, nullptr);
+  EXPECT_EQ(testing::Fact(*first, "column_id"), testing::Fact(*second, "column_id"));
+  const auto scalar = TraceJoinBinding("SELECT (SELECT i16 FROM ok) FROM t");
+  EXPECT_NE(scalar.Find("subquery_shape", "single_value_check"), nullptr);
+  const auto exists = TraceJoinBinding("SELECT i16 FROM t WHERE EXISTS (SELECT 1 FROM ok)");
+  EXPECT_NE(exists.Find("subquery_shape", "exists_count_limit"), nullptr);
+  const auto refused = TraceJoinBinding("SELECT (SELECT i16, i32 FROM u) FROM t", false);
+  const auto* rejection = refused.Find("subquery_shape", "column_count");
+  ASSERT_NE(rejection, nullptr);
+  EXPECT_EQ(rejection->outcome, TraceOutcome::kRejected);
+  EXPECT_EQ(testing::Fact(*rejection, "columns"), 2);
+}
+
+TEST(BinderTest, TraceDistinguishesReplaceableAndSharedGroupedMarks) {
+  const auto direct = TraceJoinBinding(
+      "SELECT t.i32 FROM t GROUP BY t.i16, t.i32 "
+      "HAVING t.i32 IN (SELECT u.i32 FROM u WHERE u.i16 = t.i16)");
+  EXPECT_NE(direct.Find("subquery_binding", "free_variable"), nullptr);
+  EXPECT_NE(direct.Find("subquery_kind", "group_mark_filter"), nullptr);
+  EXPECT_NE(direct.Find("replace_mark", "safe_inputs"), nullptr);
+  EXPECT_NE(direct.Find("subquery_build", "dependent"), nullptr);
+  const auto shared = TraceJoinBinding(
+      "SELECT t.i32 FROM t GROUP BY t.i16, t.i32 "
+      "HAVING t.i32 IN (SELECT u.i32 FROM u WHERE u.i16 = t.i16) "
+      "AND t.i32 IN (SELECT u.i32 FROM u WHERE u.i16 = t.i16)");
+  EXPECT_NE(shared.Find("replace_mark", "mark_required"), nullptr);
+  EXPECT_NE(shared.Find("subquery_reuse", "group_mark"), nullptr);
 }
 
 TEST(BinderTest, TraceDistinguishesComponentSearchFromProvisionalAndGreedyOrdering) {

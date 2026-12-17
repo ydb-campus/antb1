@@ -6,6 +6,8 @@
 
 #include "antb1/plan/types.h"
 
+#include "trace_test_util.h"
+
 namespace antb1::plan {
 namespace {
 
@@ -29,6 +31,23 @@ std::vector<ValueType> Types() {
 }
 
 // NULL is the identity, on either side; NULL with NULL stays NULL.
+TEST(TypeFoldTest, TracksScaleReductionAndNullOrTemporalPromotion) {
+  testing::TraceRecorder sink;
+  PlannerTrace trace(sink);
+  trace.Start();
+  EXPECT_EQ(CommonValueType(LogicalType::Decimal(38, 10), LogicalType::Decimal(38, 1), &trace),
+            LogicalType::Decimal(38, 1));
+  EXPECT_EQ(CommonValueType(LogicalType(kTimestamp), LogicalType(kDate), &trace),
+            LogicalType(kTimestamp));
+  EXPECT_EQ(CommonValueType(std::nullopt, LogicalType(kDate), &trace), LogicalType(kDate));
+  trace.Finish(true);
+  const auto* decimal = sink.Find("common_type", "decimal_scale_reduced");
+  ASSERT_NE(decimal, nullptr);
+  EXPECT_EQ(testing::Fact(*decimal, "scale"), 1);
+  EXPECT_NE(sink.Find("common_type", "timestamp"), nullptr);
+  EXPECT_NE(sink.Find("common_type", "null_left"), nullptr);
+}
+
 TEST(TypeFoldTest, NullIsTheIdentity) {
   for (const ValueType& t : Types()) {
     EXPECT_EQ(CommonValueType(std::nullopt, t), t);

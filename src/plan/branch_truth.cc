@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "antb1/common/int128.h"
+#include "antb1/plan/planner_trace.h"
 #include "antb1/plan/types.h"
 
 namespace antb1::plan {
@@ -174,7 +175,18 @@ std::string_view ToString(BranchTruth truth) {
 }
 
 BranchTruth TruthOver(const Predicate& predicate, const std::optional<Constant>& column_value,
-                      const std::optional<Constant>& other_value) {
+                      const std::optional<Constant>& other_value, PlannerTrace* trace) {
+  const auto verdict = [&](BranchTruth truth, std::string_view reason) {
+    if (trace != nullptr) {
+      trace->Decision(
+          "rewrite", "branch_truth",
+          truth == BranchTruth::kUnknown ? TraceOutcome::kRejected : TraceOutcome::kApplied, reason,
+          {{"always", truth == BranchTruth::kAlways},
+           {"never", truth == BranchTruth::kNever},
+           {"predicate_kind", static_cast<int>(predicate.kind)}});
+    }
+    return truth;
+  };
   // A NULL value makes no predicate but IS NULL and the DISTINCT FROM pair true: a comparison, IN
   // and NOT IN, LIKE and IS TRUE are NULL, and IS NOT NULL false. FALSE reads no column.
   if (predicate.kind == Predicate::Kind::kIsDistinct ||
@@ -189,70 +201,77 @@ BranchTruth TruthOver(const Predicate& predicate, const std::optional<Constant>&
     const Constant* value = OfItsType(predicate.column, column_value);
     const Constant* other = OfItsType(predicate.other, other_value);
     if (null && other_null) {
-      return decided(true);
+      return verdict(decided(true), "both_null");
     }
     if ((null && other != nullptr) || (other_null && value != nullptr)) {
-      return decided(false);
+      return verdict(decided(false), "one_null");
     }
     if (value == nullptr || other == nullptr) {
-      return BranchTruth::kUnknown;
+      return verdict(BranchTruth::kUnknown, "missing_or_mistyped_operand");
     }
     const std::optional<int> order = Order(*value, *other);
-    return order.has_value() ? decided(*order == 0) : BranchTruth::kUnknown;
+    return verdict(order.has_value() ? decided(*order == 0) : BranchTruth::kUnknown,
+                   order ? "distinct_comparison" : "incompatible_domain");
   }
   if (predicate.kind == Predicate::Kind::kIsNull) {
     if (IsNull(column_value)) {
-      return BranchTruth::kAlways;
+      return verdict(BranchTruth::kAlways, "null_operand");
     }
-    return OfItsType(predicate.column, column_value) != nullptr ? BranchTruth::kNever
-                                                                : BranchTruth::kUnknown;
+    return verdict(OfItsType(predicate.column, column_value) != nullptr ? BranchTruth::kNever
+                                                                        : BranchTruth::kUnknown,
+                   "is_null");
   }
   if (predicate.kind != Predicate::Kind::kFalse &&
       ((predicate.column.has_value() && IsNull(column_value)) ||
        (predicate.other.has_value() && IsNull(other_value)))) {
-    return BranchTruth::kNever;
+    return verdict(BranchTruth::kNever, "null_operand");
   }
   switch (predicate.kind) {
     case Predicate::Kind::kCompare: {
       const Constant* value = OfItsType(predicate.column, column_value);
       if (value == nullptr || predicate.constant.type != value->type) {
-        return BranchTruth::kUnknown;
+        return verdict(BranchTruth::kUnknown,
+                       value == nullptr ? "missing_or_mistyped_operand" : "incompatible_domain");
       }
       const std::optional<int> order = Order(*value, predicate.constant);
-      return order.has_value() ? Truth(predicate.op, *order) : BranchTruth::kUnknown;
+      return verdict(order.has_value() ? Truth(predicate.op, *order) : BranchTruth::kUnknown,
+                     order ? "comparison" : "incompatible_domain");
     }
     case Predicate::Kind::kCompareColumns: {
       const Constant* value = OfItsType(predicate.column, column_value);
       const Constant* other = OfItsType(predicate.other, other_value);
       if (value == nullptr || other == nullptr) {
-        return BranchTruth::kUnknown;
+        return verdict(BranchTruth::kUnknown, "missing_or_mistyped_operand");
       }
       const std::optional<int> order = Order(*value, *other);
-      return order.has_value() ? Truth(predicate.op, *order) : BranchTruth::kUnknown;
+      return verdict(order.has_value() ? Truth(predicate.op, *order) : BranchTruth::kUnknown,
+                     order ? "column_comparison" : "incompatible_domain");
     }
     case Predicate::Kind::kIn:
     case Predicate::Kind::kNotIn: {
       const Constant* value = OfItsType(predicate.column, column_value);
       if (value == nullptr) {
-        return BranchTruth::kUnknown;
+        return verdict(BranchTruth::kUnknown, "missing_or_mistyped_operand");
       }
       const BranchTruth in = InList(predicate.values, *value);
-      return predicate.kind == Predicate::Kind::kIn ? in : Negated(in);
+      return verdict(predicate.kind == Predicate::Kind::kIn ? in : Negated(in),
+                     in == BranchTruth::kUnknown ? "incompatible_domain" : "membership");
     }
     case Predicate::Kind::kIsNotNull:
-      return OfItsType(predicate.column, column_value) != nullptr ? BranchTruth::kAlways
-                                                                  : BranchTruth::kUnknown;
+      return verdict(OfItsType(predicate.column, column_value) != nullptr ? BranchTruth::kAlways
+                                                                          : BranchTruth::kUnknown,
+                     "is_not_null");
     case Predicate::Kind::kFalse:
-      return BranchTruth::kNever;
+      return verdict(BranchTruth::kNever, "false_predicate");
     case Predicate::Kind::kIsNull:  // decided above, as are the DISTINCT FROM pair
     case Predicate::Kind::kIsDistinct:
     case Predicate::Kind::kIsNotDistinct:
     case Predicate::Kind::kLike:
     case Predicate::Kind::kNotLike:
     case Predicate::Kind::kIsTrue:
-      return BranchTruth::kUnknown;
+      return verdict(BranchTruth::kUnknown, "unsupported_predicate");
   }
-  return BranchTruth::kUnknown;
+  return verdict(BranchTruth::kUnknown, "unsupported_predicate");
 }
 
 }  // namespace antb1::plan

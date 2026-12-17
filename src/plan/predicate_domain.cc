@@ -11,6 +11,7 @@
 
 #include "antb1/common/narrow.h"
 #include "antb1/plan/logical_plan.h"
+#include "antb1/plan/planner_trace.h"
 #include "antb1/plan/types.h"
 
 namespace antb1::plan {
@@ -61,8 +62,9 @@ int64_t AllowedValues(const Predicate& predicate, LogicalType type) {
 // correlation.
 class Analysis {
  public:
-  Analysis(std::span<const PredicateDomainKey> keys, Bounds all, int& remaining)
-      : keys_(keys), all_(all), remaining_(remaining) {}
+  Analysis(std::span<const PredicateDomainKey> keys, Bounds all, int& remaining,
+           PlannerTrace* trace)
+      : keys_(keys), all_(all), remaining_(remaining), trace_(trace) {}
 
   std::optional<Bounds> Read(const Expr& expr) {
     if (!Spend()) {
@@ -144,6 +146,12 @@ class Analysis {
     for (std::size_t i = 0; i < keys_.size(); ++i) {
       if (keys_[i].id == id) {
         result.per_key[i] = std::min(result.per_key[i], AllowedValues(predicate, type));
+        if (trace_ != nullptr) {
+          const bool tightened = result.per_key[i] < all_.per_key[i];
+          trace_->Decision("statistics", "domain_key",
+                           tightened ? TraceOutcome::kApplied : TraceOutcome::kUnchanged,
+                           tightened ? "restricted" : "no_reduction", {{"key", i}});
+        }
       }
     }
     result.tuples = Product(result, keys_.size());
@@ -159,26 +167,42 @@ class Analysis {
     for (std::size_t i = 0; i < keys_.size(); ++i) {
       result.per_key[i] = std::min(all_.per_key[i], combine(a.per_key[i], b.per_key[i]));
     }
-    result.tuples = std::min(combine(a.tuples, b.tuples), Product(result, keys_.size()));
+    const auto joined = combine(a.tuples, b.tuples);
+    const auto product = Product(result, keys_.size());
+    result.tuples = std::min(joined, product);
+    if (trace_ != nullptr) {
+      trace_->Decision("statistics", "domain_combine", TraceOutcome::kApplied,
+                       op == BoolOp::kAnd ? "intersection" : "union_of_arms",
+                       {{"product_tighter", product < joined}});
+    }
     return result;
   }
 
   std::span<const PredicateDomainKey> keys_;
   Bounds all_;
   int& remaining_;
+  PlannerTrace* trace_;
 };
 
 }  // namespace
 
 std::optional<int64_t> PredicateTupleBound(const FilterNode& filter,
                                            std::span<const PredicateDomainKey> keys,
-                                           int& remaining_nodes) {
+                                           int& remaining_nodes, PlannerTrace* trace) {
+  const auto record = [&](TraceOutcome outcome, std::string_view reason) {
+    if (trace != nullptr) {
+      trace->Decision("statistics", "domain_bound", outcome, reason,
+                      {{"keys", keys.size()}, {"remaining_nodes", remaining_nodes}});
+    }
+  };
   if (keys.empty() || keys.size() > kMaxPredicateDomainKeys || remaining_nodes <= 0) {
+    record(TraceOutcome::kSkipped, remaining_nodes <= 0 ? "budget_exhausted" : "key_count");
     return std::nullopt;
   }
   Bounds all;
   for (std::size_t i = 0; i < keys.size(); ++i) {
     if (keys[i].id == kNoColumnId || keys[i].max_values.value_or(0) < 0) {
+      record(TraceOutcome::kRejected, "unknown_key");
       return std::nullopt;
     }
     all.per_key[i] = keys[i].max_values.value_or(kUnknown);
@@ -186,11 +210,13 @@ std::optional<int64_t> PredicateTupleBound(const FilterNode& filter,
   all.tuples = Product(all, keys.size());
   const int budget = std::min(remaining_nodes, kPredicateDomainNodeBudget);
   int remaining = budget;
-  const auto result = Analysis(keys, all, remaining).Read(filter);
+  const auto result = Analysis(keys, all, remaining, trace).Read(filter);
   remaining_nodes -= budget - remaining;
   if (result.has_value() && result->tuples < all.tuples) {
+    record(TraceOutcome::kApplied, "tighter_bound");
     return result->tuples;
   }
+  record(TraceOutcome::kRejected, result ? "no_reduction" : "budget_exhausted");
   return std::nullopt;
 }
 

@@ -17,6 +17,7 @@
 #include "antb1/sql/parser.h"
 
 #include "plan_test_util.h"
+#include "trace_test_util.h"
 
 namespace antb1::plan {
 namespace {
@@ -191,6 +192,27 @@ TEST(ArithmeticRewriteTest, IntegerChainsAsDuckDbComputesThem) {
 }
 
 // An expression no rule changes is the same pointer, and so is a plan the pass does not change.
+TEST(ArithmeticRewriteTest, TracesChainFoldingAndNullPreservingIdentities) {
+  testing::TraceRecorder sink;
+  PlannerTrace trace(sink);
+  trace.Start();
+  for (const std::string_view item : {"i32 + 1 + 2", "i32 * 0", "i32 + 0", "u16 + 70000 + -70000",
+                                      "i32 + 2147483647 + 1", "i32 // (1 // 0)"}) {
+    const auto bound = Item(item);
+    ASSERT_NE(bound, nullptr) << item;
+    EXPECT_EQ(Shape(*RewriteArithmetic(bound, &trace), {}), Shape(*RewriteArithmetic(bound), {}))
+        << item;
+  }
+  trace.Finish(true);
+  EXPECT_NE(sink.Find("constant_order", "constants_first"), nullptr);
+  EXPECT_NE(sink.Find("arithmetic_fold", "integer_constant"), nullptr);
+  EXPECT_NE(sink.Find("arithmetic_fold", "evaluation_deferred"), nullptr);
+  EXPECT_NE(sink.Find("arithmetic_fold", "zero_divisor"), nullptr);
+  EXPECT_NE(sink.Find("identity", "zero_preserves_null"), nullptr);
+  EXPECT_NE(sink.Find("identity", "neutral_operand"), nullptr);
+  EXPECT_NE(sink.Find("identity", "widen_kept_operand"), nullptr);
+}
+
 TEST(ArithmeticRewriteTest, NothingToRewriteIsTheSameExpression) {
   for (const std::string_view item : {"i32 + 1", "i32 + i64 + 1", "-i32", "d * 2", "i32 - 1 - 2"}) {
     const ExprPtr bound = Item(item);
@@ -212,7 +234,12 @@ TEST(ArithmeticRewriteTest, AChainTooLongToRebuildStaysAsWritten) {
   }
   auto plan = BindSql(std::format("SELECT {} AS v FROM t", chain), catalog);
   ASSERT_TRUE(plan.ok()) << plan.status().ToString().substr(0, 200);
-  const LogicalPlan optimized = Optimized(*plan);
+  testing::TraceRecorder sink;
+  PlannerTrace trace(sink, {.rule = "constant_order"});
+  trace.Start();
+  const LogicalPlan optimized = Optimized(*plan, {.trace = &trace});
+  trace.Finish(true);
+  EXPECT_NE(sink.Find("constant_order", "depth_limit"), nullptr);
   const auto depth = [](auto&& self, const Expr& expr) -> std::size_t {
     if (const auto* arith = std::get_if<ArithExpr>(&expr.node)) {
       return 1 + std::max(self(self, *arith->left), self(self, *arith->right));

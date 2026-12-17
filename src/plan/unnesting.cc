@@ -354,7 +354,19 @@ LogicalNodePtr RestrictToTheOuterKeys(LogicalNodePtr input, const DependentJoinN
                                       const std::set<ColumnId>& null_equal,
                                       const std::map<ColumnId, BoundColumn>& described,
                                       JoinBack join_back, ColumnId& last_id,
-                                      int64_t build_side_ratio) {
+                                      int64_t build_side_ratio, PlannerTrace* trace,
+                                      uint64_t source_id) {
+  const auto restriction = [&](TraceOutcome outcome, std::string_view reason,
+                               int64_t outer_rows = -1, int64_t inner_rows = -1) {
+    if (trace != nullptr) {
+      trace->Decision("unnest", "key_restriction", outcome, reason,
+                      {{"node_id", source_id},
+                       {"keys", equivalent.size()},
+                       {"outer_rows", outer_rows},
+                       {"inner_rows", inner_rows},
+                       {"min_ratio", kLeastRestriction}});
+    }
+  };
   // **One correlated column over a bare scan is ADR 0029's D5 to restrict, not this -- under an
   // INNER join back.** D5 publishes the join's key set to the aggregation's own scan, which costs a
   // filter rather than a build and a probe, and it takes exactly one key. Where it can apply, this
@@ -384,6 +396,7 @@ LogicalNodePtr RestrictToTheOuterKeys(LogicalNodePtr input, const DependentJoinN
   // build every inner key.
   if (join_back == JoinBack::kInner && equivalent.size() == 1 &&
       !NeedsKeyRestriction(input, equivalent.begin()->second)) {
+    restriction(TraceOutcome::kSkipped, "single_scan_key");
     return input;
   }
   // **An outer side holding a dependent join is not cloned whole, and that is what bounds the
@@ -408,15 +421,22 @@ LogicalNodePtr RestrictToTheOuterKeys(LogicalNodePtr input, const DependentJoinN
   }
   const LogicalNodePtr base = DomainBase(join.left, wanted);
   if (base == nullptr) {
+    restriction(TraceOutcome::kRejected, "no_cloneable_base");
     return input;
   }
-  if (!RestrictionIsWorth(EstimateRows(*base), EstimateRows(*input))) {
+  const auto outer_rows = EstimateRows(*base);
+  const auto inner_rows = EstimateRows(*input);
+  if (!RestrictionIsWorth(outer_rows, inner_rows)) {
+    restriction(TraceOutcome::kRejected,
+                !outer_rows || !inner_rows ? "missing_estimate" : "insufficient_reduction",
+                outer_rows.value_or(-1), inner_rows.value_or(-1));
     return input;
   }
   const std::vector<ColumnId> outer_ids = OutputIds(*base);
   const LogicalNodePtr domain = CloneWithFreshIds(base, last_id);
   const std::vector<ColumnId> domain_ids = OutputIds(*domain);
   if (domain_ids.size() != outer_ids.size()) {
+    restriction(TraceOutcome::kRejected, "clone_columns");
     return input;  // a clone outputs what it cloned: nothing to key on if it does not
   }
   std::vector<JoinKey> keys;
@@ -426,6 +446,7 @@ LogicalNodePtr RestrictToTheOuterKeys(LogicalNodePtr input, const DependentJoinN
     const auto outer = described.find(outer_id);
     if (at == outer_ids.end() || inner == described.end() || outer == described.end() ||
         inner->second.type != outer->second.type) {
+      restriction(TraceOutcome::kRejected, "incompatible_key");
       return input;  // declining costs only speed: Path 2 without the restriction is the plan
     }
     BoundColumn key = outer->second;
@@ -437,8 +458,11 @@ LogicalNodePtr RestrictToTheOuterKeys(LogicalNodePtr input, const DependentJoinN
                            .null_equal = null_equal.contains(outer_id)});
   }
   if (keys.empty()) {
+    restriction(TraceOutcome::kRejected, "no_keys");
     return input;
   }
+  restriction(TraceOutcome::kApplied, base == join.left ? "clone_outer" : "clone_base",
+              outer_rows.value_or(-1), inner_rows.value_or(-1));
   const std::optional<int64_t> rows = EstimateRows(*input);
   const BuildSide build = ChooseBuildSide(rows, EstimateRows(*domain), build_side_ratio);
   return Make(JoinNode{.kind = JoinKind::kSemi,
@@ -534,8 +558,8 @@ struct Correlation {
         join.span);
   }
   // A node on the way to the correlated filter that this mode has no rule for.
-  [[nodiscard]] arrow::Status RefuseShape() const {
-    return Refuse("unsupported_shape",
+  [[nodiscard]] arrow::Status RefuseShape(std::string_view reason) const {
+    return Refuse(reason,
                   mode == Mode::kValue
                       ? "over a block that is not an ungrouped aggregate over its correlation"
                       : "over a block that is not a plain FROM and WHERE");
@@ -806,7 +830,8 @@ struct Descent {
 // The spine of `root`, a dependent join's right input, or std::nullopt where a rule declines, the
 // node it declined at in `declined`.
 std::optional<Spine> Descend(Mode mode, const LogicalNodePtr& root, LogicalNodePtr* declined,
-                             const std::set<ColumnId>& outer, bool exists_value = false,
+                             const std::set<ColumnId>& outer, PlannerTrace* trace,
+                             uint64_t source_id, bool exists_value = false,
                              bool allow_nested_scalar = false) {
   Descent descent{.mode = mode,
                   .outer = outer,
@@ -815,15 +840,27 @@ std::optional<Spine> Descend(Mode mode, const LogicalNodePtr& root, LogicalNodeP
                   .stage = Descent::Stage::kAbove,
                   .spine = {},
                   .node = root};
+  const auto record = [&](TraceOutcome outcome, std::string_view reason) {
+    if (trace != nullptr) {
+      trace->Decision("unnest", "descent", outcome, reason,
+                      {{"node_id", source_id},
+                       {"operator_id", trace->NodeId(descent.node)},
+                       {"operator_kind", descent.node->index()},
+                       {"mode", std::to_underlying(mode)},
+                       {"depth", descent.spine.steps.size()}});
+    }
+  };
   while (descent.node != nullptr) {
     if (descent.spine.independent_having && descent.stage == Descent::Stage::kUnderStatic) {
       // The child's left is the static aggregate over an independent input.
+      record(TraceOutcome::kApplied, "independent_having");
       descent.spine.below = descent.node;
       return std::move(descent.spine);
     }
     if (mode == Mode::kPartitioned && BindingGroup(descent.spine, outer) != nullptr &&
         FreeVariables(*descent.node).empty() && FirstDependentJoin(descent.node) == nullptr) {
       // Preserve the whole independent input, including a derived table's own sort or limit.
+      record(TraceOutcome::kApplied, "independent_group_input");
       descent.spine.below = descent.node;
       return std::move(descent.spine);
     }
@@ -839,16 +876,30 @@ std::optional<Spine> Descend(Mode mode, const LogicalNodePtr& root, LogicalNodeP
         })) {
       // The argument supplies the correlation when there is no WHERE
       // conjunct. Attach the binding before evaluating it.
+      record(TraceOutcome::kApplied, "correlated_arguments");
       descent.spine.below = descent.node;
       return std::move(descent.spine);
     }
     switch (std::visit(descent, *descent.node)) {
       case Descent::Next::kFound:
+        record(TraceOutcome::kApplied,
+               descent.spine.filter != nullptr ? "correlated_filter" : "nested_scalar");
         return std::move(descent.spine);
       case Descent::Next::kDeclined:
+        record(TraceOutcome::kRejected, "operator_barrier");
         *declined = descent.node;
         return std::nullopt;
       case Descent::Next::kInput:
+        if (trace != nullptr) {
+          const auto role = descent.spine.steps.back().role;
+          if (role == Role::kDropped) {
+            record(TraceOutcome::kApplied, std::holds_alternative<SortNode>(*descent.node)
+                                               ? "discard_order"
+                                               : "discard_projection");
+          } else {
+            record(TraceOutcome::kApplied, role == Role::kMap ? "carry_map" : "carry_operator");
+          }
+        }
         break;
     }
     if (const auto* join = std::get_if<JoinNode>(descent.node.get())) {
@@ -1149,15 +1200,21 @@ bool MembershipUsesHashKey(JoinKind kind, std::span<const JoinKey> correlation_k
   });
 }
 
-void AddMembership(const DependentJoinNode& join, JoinNode& rewritten,
+void AddMembership(const Correlation& correlation, JoinNode& rewritten,
                    const ExprPtr& deferred_item) {
+  const auto& join = correlation.join;
   if (!join.membership.has_value()) {
     return;
   }
   if (MembershipUsesHashKey(join.kind, rewritten.keys, rewritten.residual, deferred_item,
                             rewritten.left, rewritten.right)) {
+    correlation.Record("membership_key", TraceOutcome::kApplied,
+                       rewritten.keys.empty() ? "safe_residuals" : "correlation_key");
     rewritten.keys.push_back(*join.membership);
   } else {
+    const auto* reason = join.kind == JoinKind::kSemi ? "unsafe_residual" : "null_semantics";
+    correlation.Record("membership_key", TraceOutcome::kRejected,
+                       deferred_item != nullptr ? "deferred_item" : reason);
     rewritten.residual.push_back(
         MembershipMatch(*join.membership, join.kind == JoinKind::kAnti, deferred_item));
   }
@@ -1567,7 +1624,7 @@ LogicalNodePtr ProjectionOnlyCoalesceMark(const JoinNode& mark, const JoinKey& m
 }
 
 // Grouping a broad key domain adds count state without substantially shrinking the lookup.
-bool GroupedLookupReducesBuild(const JoinNode& join) {
+bool GroupedLookupReducesBuild(const JoinNode& join, const Correlation& correlation) {
   std::vector<ColumnId> keys;
   keys.reserve(join.keys.size());
   for (const JoinKey& key : join.keys) {
@@ -1604,7 +1661,18 @@ bool GroupedLookupReducesBuild(const JoinNode& join) {
   }
   const auto groups = DistinctValues(*source, keys);
   const auto rows = EstimateRows(*join.right);
-  return !groups.has_value() || !rows.has_value() || Int128{*groups} * 2 < *rows;
+  const bool reduces = !groups.has_value() || !rows.has_value() || Int128{*groups} * 2 < *rows;
+  if (correlation.trace != nullptr) {
+    const auto* reason = reduces ? "fewer_groups" : "broad_domain";
+    correlation.trace->Decision("unnest", "mark_reduction",
+                                reduces ? TraceOutcome::kApplied : TraceOutcome::kRejected,
+                                !groups || !rows ? "unknown_estimate" : reason,
+                                {{"node_id", correlation.source_id},
+                                 {"groups", groups.value_or(-1)},
+                                 {"rows", rows.value_or(-1)},
+                                 {"min_ratio", 2}});
+  }
+  return reduces;
 }
 
 // Keyed NOT IN and membership marks use the membership key and per-binding row/NULL counts.
@@ -1753,27 +1821,46 @@ MembershipDomain MembershipKeyDomain(const LogicalNodePtr& input, ColumnId id, i
   return {};
 }
 
+// Pair and replication estimates can exceed the signed 64-bit trace field.
+// Keep the full estimate for the actual comparison and saturate only the reported count.
+int64_t TraceCount(Int128 count) {
+  return static_cast<int64_t>(std::min<Int128>(count, std::numeric_limits<int64_t>::max()));
+}
+
 constexpr int64_t kNestedLookupPairsPerRow = 32;
 
 // Count probes only across row-preserving maps. A filter, LIMIT or another join could leave a
 // single probe; avoid building the nested set a second time on a speculative row count.
-bool WorthNestedLookups(const JoinNode& join, std::span<const Ancestor> above) {
+bool WorthNestedLookups(const JoinNode& join, std::span<const Ancestor> above, PlannerTrace* trace,
+                        uint64_t source_id) {
+  const auto reject = [&](std::string_view reason, int64_t probes = -1, int64_t rows = -1) {
+    if (trace != nullptr) {
+      trace->Decision("unnest", "membership", TraceOutcome::kRejected, reason,
+                      {{"node_id", source_id},
+                       {"probes", probes},
+                       {"build_rows", rows},
+                       {"pairs_per_row", kNestedLookupPairsPerRow}});
+    }
+    return false;
+  };
   auto probe = join.left;
   while (std::holds_alternative<ProjectNode>(*probe) ||
          std::holds_alternative<ComputeNode>(*probe)) {
     probe = InputsOf(*probe).front();
   }
-  if (!std::holds_alternative<ScanNode>(*probe) ||
-      std::ranges::any_of(above, [](const Ancestor& step) {
+  if (!std::holds_alternative<ScanNode>(*probe)) {
+    return reject("unbounded_probe_reduction");
+  }
+  if (std::ranges::any_of(above, [](const Ancestor& step) {
         return std::holds_alternative<LimitNode>(*step.node);
       })) {
-    return false;
+    return reject("limiting_ancestor");
   }
-  const int64_t probes = EstimateRows(*probe).value_or(0);
-  const int64_t rows = EstimateRows(*join.right).value_or(0);
+  const int64_t probes = EstimateRows(*probe).value_or(-1);
+  const int64_t rows = EstimateRows(*join.right).value_or(-1);
   // Two hash builds and a grouped count cost more than a few candidate tests per row.
   if (std::min(rows, probes) <= kNestedLookupPairsPerRow) {
-    return false;
+    return reject(probes < 0 || rows < 0 ? "missing_estimate" : "small_nested_input", probes, rows);
   }
   Int128 pairs = Int128{rows} * probes;
   for (const JoinKey& key : join.keys) {
@@ -1781,11 +1868,23 @@ bool WorthNestedLookups(const JoinNode& join, std::span<const Ancestor> above) {
     const auto inner = MembershipKeyDomain(join.right, key.right.id, rows);
     if (!outer.values || !inner.values || (outer.min && inner.max && *outer.min > *inner.max) ||
         (inner.min && outer.max && *inner.min > *outer.max)) {
-      return false;
+      return reject(!outer.values || !inner.values ? "missing_domain" : "disjoint_domains", probes,
+                    rows);
     }
     pairs /= std::max({int64_t{1}, *outer.values, *inner.values});
   }
-  return pairs >= kNestedLookupPairsPerRow * (Int128{rows} + probes);
+  const Int128 threshold = kNestedLookupPairsPerRow * (Int128{rows} + probes);
+  if (trace != nullptr) {
+    trace->Decision("unnest", "nested_cost",
+                    pairs >= threshold ? TraceOutcome::kApplied : TraceOutcome::kRejected,
+                    pairs >= threshold ? "repeat_probes" : "few_candidate_pairs",
+                    {{"node_id", source_id},
+                     {"probes", probes},
+                     {"build_rows", rows},
+                     {"pairs", TraceCount(pairs)},
+                     {"threshold", TraceCount(threshold)}});
+  }
+  return pairs >= threshold;
 }
 
 Rewritten MembershipNode(const Correlation& correlation, JoinNode join,
@@ -1796,14 +1895,20 @@ Rewritten MembershipNode(const Correlation& correlation, JoinNode join,
       !join.keys.empty() && join.residual.empty()) {
     if (FirstDependentJoin(join.right) != nullptr) {
       if (!ContainsDependentNotIn(join.right)) {
+        correlation.Record("membership", TraceOutcome::kSkipped, "pending_lookups");
         out.pending_lookups = membership;
+      } else {
+        correlation.Record("membership", TraceOutcome::kRejected, "dependent_not_in");
       }
     } else if (!UnsafeToClone(join.right) && FreeVariables(*join.right).empty()) {
+      correlation.Record("membership", TraceOutcome::kApplied, "keyed_lookups");
       out.node = MembershipLookups(std::move(join), *membership, correlation.last_id);
       return out;
+    } else {
+      correlation.Record("membership", TraceOutcome::kRejected, "unreplayable_build");
     }
   }
-  AddMembership(correlation.join, join, deferred_item);
+  AddMembership(correlation, join, deferred_item);
   if (deferred_item != nullptr) {
     out.deferred_match = join.residual.back();
   }
@@ -2135,12 +2240,19 @@ arrow::Result<Rewritten> LiftJoin(const Correlation& correlation, const Spine& s
 
   ARROW_ASSIGN_OR_RAISE(const std::vector<const ExprPtr*> conjuncts,
                         ConjunctsOf(correlation, spine));
-  for (const ExprPtr* defined : conjuncts) {
-    ExprPtr expr = *defined;
+  for (std::size_t i = 0; i < conjuncts.size(); ++i) {
+    const auto placed = [&](std::string_view reason) {
+      if (correlation.trace != nullptr) {
+        correlation.trace->Decision("unnest", "lift_conjunct", TraceOutcome::kApplied, reason,
+                                    {{"node_id", correlation.source_id}, {"predicate", i}});
+      }
+    };
+    ExprPtr expr = *conjuncts[i];
     const Sides sides = SidesOf(*expr, correlation.outer);
     if (!sides.outer) {
       // An inner-only conjunct stays where the binder put it; one can only reach the block's top
       // filter when it shares a computed column with a correlated one.
+      placed("inner_residual");
       residual.push_back(expr);
       continue;
     }
@@ -2157,6 +2269,7 @@ arrow::Result<Rewritten> LiftJoin(const Correlation& correlation, const Spine& s
       // join's output and so breaks Optimize's contract that a plan keeps its output columns,
       // and it would need a Project to undo. Pushing it down is a performance refinement, and
       // the pass is correct without it.
+      placed("outer_residual");
       residual.push_back(expr);
       continue;
     }
@@ -2209,6 +2322,7 @@ arrow::Result<Rewritten> LiftJoin(const Correlation& correlation, const Spine& s
         last_id = cast_ids.back();
         return BoundColumn{.id = cast_ids.back(), .name = casts.back()->name, .type = to};
       };
+      placed(key->null_equal ? "null_equal_key" : "equality_key");
       keys.push_back(JoinKey{.left = side(key->outer, key->outer_type, key->key_type, outer_casts,
                                           outer_cast_ids, key->outer_name),
                              .right = side(key->inner, key->inner_type, key->key_type, inner_casts,
@@ -2216,6 +2330,7 @@ arrow::Result<Rewritten> LiftJoin(const Correlation& correlation, const Spine& s
                              .null_equal = key->null_equal});
       continue;
     }
+    placed("mixed_residual");
     residual.push_back(expr);  // reads both sides and is no key: a residual over candidate pairs
   }
 
@@ -2234,7 +2349,7 @@ arrow::Result<Rewritten> LiftJoin(const Correlation& correlation, const Spine& s
     pending_set_safety = mapped.pending_set_safety;
     if (spine.filter == nullptr &&
         (deferred_item == nullptr || !SidesOf(*deferred_item, correlation.outer).outer)) {
-      return correlation.RefuseShape();
+      return correlation.RefuseShape("uncorrelated_membership_item");
     }
   } else if (Traits(join.kind).single_match) {
     // PlainScalarMaps proves these maps can run on the build before the residual.
@@ -2312,6 +2427,8 @@ arrow::Result<Rewritten> LiftJoin(const Correlation& correlation, const Spine& s
       // every binding whose predicates read only the outer input. Keep potentially failing builds.
       right = Make(
           LimitNode{.input = std::move(right), .limit = empty_outer ? 0 : 1, .span = join.span});
+      correlation.Record("lift_build", TraceOutcome::kApplied,
+                         empty_outer ? "empty_probe" : "one_witness");
       limited_keyless_build = true;
     }
   }
@@ -2375,6 +2492,7 @@ arrow::Result<Rewritten> LiftJoin(const Correlation& correlation, const Spine& s
           DeferredMembershipItemIsNonNull(*compute.exprs.front(), compute.input, nullptr);
     }
     if (SafeEmptyMembershipProbe(left)) {
+      correlation.Record("suppress_build", TraceOutcome::kApplied, "empty_mark_probe");
       right = Make(LimitNode{.input = std::move(right), .limit = 0, .span = join.span});
     }
     Rewritten rewritten{
@@ -2388,6 +2506,16 @@ arrow::Result<Rewritten> LiftJoin(const Correlation& correlation, const Spine& s
                   .build = BuildSide::kRight,
                   .estimate = left_rows,
                   .span = join.span};
+    const auto record_candidates = [&](bool probe_non_null, bool item_non_null) {
+      if (correlation.trace != nullptr) {
+        correlation.trace->Decision("unnest", "mark", TraceOutcome::kApplied,
+                                    deferred_item ? "deferred_candidates" : "candidate_tests",
+                                    {{"node_id", correlation.source_id},
+                                     {"probe_non_null", probe_non_null},
+                                     {"item_non_null", item_non_null},
+                                     {"residuals", mark.residual.size()}});
+      }
+    };
     if (deferred_item != nullptr) {
       if (SidesOf(*deferred_item, correlation.outer).inner) {
         // A large build can cost less memory as a candidate lookup when few rows probe it.
@@ -2397,6 +2525,7 @@ arrow::Result<Rewritten> LiftJoin(const Correlation& correlation, const Spine& s
                  BuildSide::kRight)) {
           if (auto split = ProjectionOnlyCoalesceMark(mark, *join.membership, *deferred_item,
                                                       correlation.outer, last_id)) {
+            correlation.Record("mark", TraceOutcome::kApplied, "coalesce_lookups");
             rewritten.node = std::move(split);
             return rewritten;
           }
@@ -2404,10 +2533,12 @@ arrow::Result<Rewritten> LiftJoin(const Correlation& correlation, const Spine& s
         const bool probe_non_null = MembershipValueIsNonNull(mark.left, join.membership->left.id);
         const bool item_non_null =
             DeferredMembershipItemIsNonNull(*deferred_item, mark.left, mark.right);
+        record_candidates(probe_non_null, item_non_null);
         rewritten.node = CandidateMembershipMarks(std::move(mark), *join.membership, probe_non_null,
                                                   item_non_null, last_id, deferred_item);
       } else {
         // Every qualifying row supplies the same item. Only presence needs a join.
+        correlation.Record("mark", TraceOutcome::kApplied, "outer_item_presence");
         mark.kind = JoinKind::kMark;
         last_id = ColumnId{std::to_underlying(last_id) + 1};
         mark.mark = last_id;
@@ -2438,21 +2569,25 @@ arrow::Result<Rewritten> LiftJoin(const Correlation& correlation, const Spine& s
       mark.mark = gated_mark.id;
     }
     if (mark.residual.empty() && mark.keys.empty()) {
+      correlation.Record("mark", TraceOutcome::kApplied, "direct_key");
       mark.keys.push_back(*join.membership);
       rewritten.node = Make(std::move(mark));
     } else if (mark.residual.empty() && gate == nullptr &&
                (!materialized_non_null ||
                 (!MembershipValueIsNonNull(mark.left, join.membership->left.id) &&
-                 GroupedLookupReducesBuild(mark)))) {
+                 GroupedLookupReducesBuild(mark, correlation)))) {
+      correlation.Record("mark", TraceOutcome::kApplied, "grouped_counts");
       rewritten.node = MembershipLookups(std::move(mark), *join.membership, last_id);
     } else {
       const bool probe_non_null = MembershipValueIsNonNull(mark.left, join.membership->left.id);
       const bool item_non_null =
           materialized_non_null || MembershipValueIsNonNull(mark.right, join.membership->right.id);
       if (mark.residual.empty() && !probe_non_null && !item_non_null &&
-          GroupedLookupReducesBuild(mark)) {
+          GroupedLookupReducesBuild(mark, correlation)) {
+        correlation.Record("mark", TraceOutcome::kApplied, "grouped_counts");
         rewritten.node = MembershipLookups(std::move(mark), *join.membership, last_id);
       } else {
+        record_candidates(probe_non_null, item_non_null);
         rewritten.node = CandidateMembershipMarks(std::move(mark), *join.membership, probe_non_null,
                                                   item_non_null, last_id);
       }
@@ -2464,10 +2599,23 @@ arrow::Result<Rewritten> LiftJoin(const Correlation& correlation, const Spine& s
     return rewritten;
   }
   // EstimateRows looks through LIMIT. The limited build's proven bound is at most one row.
-  const BuildSide build =
-      Traits(join.kind).may_build_left && !limited_keyless_build
-          ? ChooseBuildSide(left_rows, EstimateRows(*right), correlation.build_side_ratio)
-          : BuildSide::kRight;
+  const bool choose = Traits(join.kind).may_build_left && !limited_keyless_build;
+  const auto right_rows = choose ? EstimateRows(*right) : std::nullopt;
+  const BuildSide build = choose
+                              ? ChooseBuildSide(left_rows, right_rows, correlation.build_side_ratio)
+                              : BuildSide::kRight;
+  if (correlation.trace != nullptr) {
+    const auto* reason = limited_keyless_build ? "limited_build" : "fixed_orientation";
+    correlation.trace->Decision("unnest", "lift_build", TraceOutcome::kApplied,
+                                choose ? "estimate_ratio" : reason,
+                                {{"node_id", correlation.source_id},
+                                 {"build_left", build == BuildSide::kLeft},
+                                 {"left_rows", left_rows.value_or(-1)},
+                                 {"right_rows", right_rows.value_or(-1)},
+                                 {"ratio", correlation.build_side_ratio},
+                                 {"keys", keys.size()},
+                                 {"residuals", residual.size()}});
+  }
   Rewritten rewritten = MembershipNode(
       correlation,
       JoinNode{.kind = join.kind,
@@ -3061,7 +3209,8 @@ arrow::Result<Representatives> ScalarDomain(const Correlation& correlation, cons
   if (child != nullptr) {
     LogicalNodePtr declined;
     const Mode mode = Traits(child->kind).one_row ? Mode::kValue : Mode::kLift;
-    const auto nested = Descend(mode, child->right, &declined, correlation.outer);
+    const auto nested = Descend(mode, child->right, &declined, correlation.outer, correlation.trace,
+                                correlation.source_id);
     if (!nested || nested->filter == nullptr ||
         FirstUnsafeInnerNode(child->right, /*guarded=*/true, {nested->filter_node}) != nullptr ||
         FirstUnsafeInnerNode(nested->below, /*guarded=*/true) != nullptr ||
@@ -3370,6 +3519,16 @@ arrow::Result<Representatives> RepresentativesOf(const Correlation& correlation,
         equivalences.described.try_emplace(id, enabled->described.at(id));
       }
     }
+    if (correlation.trace != nullptr) {
+      const bool missing = found == kNoColumnId;
+      const auto* reason = out.null_equal.contains(id) ? "null_equal" : "equivalence_class";
+      correlation.trace->Decision("unnest", "scalar_key",
+                                  missing ? TraceOutcome::kRejected : TraceOutcome::kApplied,
+                                  missing ? "missing_representative" : reason,
+                                  {{"node_id", correlation.source_id},
+                                   {"outer_column", std::to_underlying(id)},
+                                   {"inner_column", std::to_underlying(found)}});
+    }
     if (found == kNoColumnId) {
       if (domain_input != nullptr) {
         return ScalarDomain(correlation, spine, equivalences, *domain_input);
@@ -3432,35 +3591,50 @@ LogicalNodePtr FilterOnExpression(LogicalNodePtr input, const ExprPtr& condition
 
 // A few probes can end the nested loop early without paying for a hash table. Estimate one
 // simple scan predicate. A computed predicate or a conjunction can be much more selective.
-bool HasEnoughMembershipProbes(const LogicalNodePtr& outer, ColumnId probe) {
+bool HasEnoughMembershipProbes(const LogicalNodePtr& outer, ColumnId probe, PlannerTrace* trace,
+                               uint64_t source_id) {
   constexpr int64_t kMinProbes = 32;
+  const auto reject = [&](std::string_view reason, int64_t rows = -1) {
+    if (trace != nullptr) {
+      trace->Decision("unnest", "membership", TraceOutcome::kRejected, reason,
+                      {{"node_id", source_id}, {"probes", rows}, {"min_probes", kMinProbes}});
+    }
+    return false;
+  };
   const LogicalNode* input = outer.get();
   const Predicate* predicate = nullptr;
   while (true) {
     if (const auto* scan = std::get_if<ScanNode>(input)) {
-      const int64_t rows = scan->table->exact_row_count().value_or(0);
+      const int64_t rows = scan->table->exact_row_count().value_or(-1);
       const auto key = std::ranges::find(scan->ids, probe);
       if (key == scan->ids.end()) {
-        return false;
+        return reject("no_probe_column");
       }
       const int key_field = scan->fields.at(Narrow<std::size_t>(key - scan->ids.begin()));
       if (KeyDomain(*scan->table, key_field).value_or(2) < 2) {
-        return false;
+        return reject("constant_probe_key", rows);
       }
-      if (rows < kMinProbes || predicate == nullptr) {
-        return rows >= kMinProbes;
+      if (rows < kMinProbes) {
+        return reject(rows < 0 ? "unknown_probes" : "few_probes", rows);
+      }
+      if (predicate == nullptr) {
+        return true;
       }
       if (!predicate->column.has_value()) {
-        return false;
+        return reject("unknown_filter_selectivity");
       }
       const auto at = std::ranges::find(scan->ids, predicate->column->id);
       if (at == scan->ids.end()) {
-        return false;
+        return reject("unknown_filter_selectivity");
       }
       const int field = scan->fields.at(Narrow<std::size_t>(at - scan->ids.begin()));
       const auto range = ColumnRangeOf(*scan->table, field);
-      return range.exact && PredicateRows(rows, *predicate, range,
-                                          ColumnDomain(*scan->table, field, range)) >= kMinProbes;
+      if (!range.exact) {
+        return reject("unknown_filter_selectivity");
+      }
+      const auto filtered =
+          PredicateRows(rows, *predicate, range, ColumnDomain(*scan->table, field, range));
+      return filtered >= kMinProbes || reject("few_filtered_probes", filtered);
     }
     if (const auto* compute = std::get_if<ComputeNode>(input)) {
       if (const ExprPtr* expr = DefinedBy(*compute, probe)) {
@@ -3477,14 +3651,14 @@ bool HasEnoughMembershipProbes(const LogicalNodePtr& outer, ColumnId probe) {
           }
         }
         if (!column.has_value()) {
-          return false;
+          return reject("computed_probe_key");
         }
         probe = *column;
       }
       input = compute->input.get();
     } else if (const auto* filter = std::get_if<FilterNode>(input)) {
       if (predicate != nullptr || filter->predicates.size() != 1) {
-        return false;
+        return reject("multiple_probe_predicates");
       }
       predicate = &filter->predicates.front();
       input = filter->input.get();
@@ -3493,16 +3667,25 @@ bool HasEnoughMembershipProbes(const LogicalNodePtr& outer, ColumnId probe) {
                limit->limit.value_or(kMinProbes) >= kMinProbes) {
       input = limit->input.get();
     } else {
-      return false;
+      return reject(limit != nullptr ? "limited_probe" : "unknown_probe_shape");
     }
   }
 }
 
 // A total outer-only filter gives each binding either the same independent set or an empty set.
-LogicalNodePtr IndependentNotIn(const JoinNode& join, const JoinKey& membership,
-                                ColumnId& last_id) {
-  if (join.build != BuildSide::kRight || !join.keys.empty() || join.residual.size() < 2 ||
-      !HasEnoughMembershipProbes(join.left, membership.left.id)) {
+LogicalNodePtr IndependentNotIn(const JoinNode& join, const JoinKey& membership, ColumnId& last_id,
+                                PlannerTrace* trace, uint64_t source_id) {
+  if (join.build != BuildSide::kRight || !join.keys.empty() || join.residual.size() < 2) {
+    if (trace != nullptr) {
+      trace->Decision("unnest", "membership", TraceOutcome::kRejected, "not_independent_shape",
+                      {{"node_id", source_id},
+                       {"keys", join.keys.size()},
+                       {"residuals", join.residual.size()},
+                       {"build_left", join.build == BuildSide::kLeft}});
+    }
+    return nullptr;
+  }
+  if (!HasEnoughMembershipProbes(join.left, membership.left.id, trace, source_id)) {
     return nullptr;
   }
   const auto ids = OutputIds(*join.left);
@@ -3515,6 +3698,10 @@ LogicalNodePtr IndependentNotIn(const JoinNode& join, const JoinKey& membership,
                            }) ||
       FirstUnsafeInnerNode(join.left, /*guarded=*/true) != nullptr ||
       FirstUnsafeInnerNode(join.right, /*guarded=*/true) != nullptr) {
+    if (trace != nullptr) {
+      trace->Decision("unnest", "membership", TraceOutcome::kRejected, "unsafe_or_dependent_inputs",
+                      {{"node_id", source_id}});
+    }
     return nullptr;
   }
 
@@ -4167,6 +4354,14 @@ arrow::Result<Rewritten> NormalizeScalarCorrelation(const Correlation& correlati
       const ExprPtr key = NormalizeEqualityKey(*defined, computed_pass, correlation.outer,
                                                inner_ids, left, right, correlation.last_id);
       if (key != *defined) {
+        if (correlation.trace != nullptr) {
+          correlation.trace->Decision("unnest", "scalar_key", TraceOutcome::kApplied,
+                                      computed_pass ? "computed_equality" : "exact_widening",
+                                      {{"node_id", correlation.source_id},
+                                       {"expression", slot(defined)},
+                                       {"left_keys", left.ids.size()},
+                                       {"right_keys", right.ids.size()}});
+        }
         predicates.exprs.at(slot(defined)) = key;
         changed_key = true;
       }
@@ -4195,8 +4390,11 @@ arrow::Result<Rewritten> NormalizeScalarCorrelation(const Correlation& correlati
       }
     }
     if (conditions.empty() || filter.predicates.empty()) {
+      correlation.Record("scalar_key", TraceOutcome::kRejected,
+                         conditions.empty() ? "no_safe_outer_guard" : "no_remaining_predicate");
       return missing_representative;
     }
+    correlation.Record("scalar_key", TraceOutcome::kApplied, "lift_outer_guard");
     ComputeNode kept{.input = predicates.input, .span = predicates.span};
     for (std::size_t i = 0; i < predicates.ids.size(); ++i) {
       if (!lifted.contains(predicates.ids[i])) {
@@ -4304,7 +4502,8 @@ LogicalNodePtr RestrictNestedGroupInput(const Correlation& correlation, LogicalN
   child.left = semi->right;
   return RestrictToTheOuterKeys(std::move(input), child, {{binding.right.id, inner->second}},
                                 null_equal, described, JoinBack::kLeft, correlation.last_id,
-                                correlation.build_side_ratio);
+                                correlation.build_side_ratio, correlation.trace,
+                                correlation.source_id);
 }
 
 // Value mode's rewrite (ADR 0023's Path 2; the formalization's Lemmas 4.14 and 4.2): each outer
@@ -4373,8 +4572,9 @@ arrow::Result<Rewritten> ValueJoin(const Correlation& correlation, const Spine& 
   // An empty outer relation needs no padding. Build that side so the grouped input never opens.
   const bool guarded = outer_condition != nullptr;
   const bool empty_outer = (computed_keys || guarded) && ReadsEmptyScan(join.left);
-  const JoinBack proof =
-      empty_outer ? JoinBack::kInner : ProveJoinBack(correlation.above, appended);
+  const JoinBack proof = empty_outer ? JoinBack::kInner
+                                     : ProveJoinBack(correlation.above, appended, correlation.trace,
+                                                     correlation.source_id);
   JoinBack join_back = proof;
   if ((outer_maps || spine.independent_having) && !empty_outer) {
     // The selected expression needs the actual outer row, including for an empty group.
@@ -4625,8 +4825,11 @@ arrow::Result<Rewritten> ValueJoin(const Correlation& correlation, const Spine& 
           if (!correlation.in_nested_scalar_build || CanCloneGroupedProbe(join.left)) {
             right = RestrictToTheOuterKeys(std::move(right), join, equivalent,
                                            representatives.null_equal, described, join_back,
-                                           last_id, correlation.build_side_ratio);
+                                           last_id, correlation.build_side_ratio, correlation.trace,
+                                           correlation.source_id);
           } else {
+            correlation.Record("key_restriction", TraceOutcome::kSkipped,
+                               "avoid_nested_probe_clone");
             right = RestrictNestedGroupInput(correlation, std::move(right), representatives,
                                              equivalences);
           }
@@ -4677,7 +4880,7 @@ arrow::Result<Rewritten> ValueJoin(const Correlation& correlation, const Spine& 
         if (has_domain && EnclosingInputSubquery(correlation, spine) != nullptr) {
           break;
         }
-        return correlation.RefuseShape();
+        return correlation.RefuseShape("nested_scalar_without_domain");
       case Role::kDropped:
       case Role::kGroup:
       case Role::kSets:
@@ -5079,9 +5282,10 @@ arrow::Result<Rewritten> StaticExistence(const Correlation& correlation,
                                   .span = scalar.span});
   LogicalNodePtr declined;
   const std::optional<Spine> spine =
-      Descend(Mode::kValue, scalar.right, &declined, correlation.outer, true);
+      Descend(Mode::kValue, scalar.right, &declined, correlation.outer, correlation.trace,
+              correlation.source_id, true);
   if (!spine.has_value()) {
-    return correlation.RefuseShape();
+    return correlation.RefuseShape("static_exists_descent_blocked");
   }
   const Correlation value{.join = scalar,
                           .mode = Mode::kLift,
@@ -5546,7 +5750,7 @@ arrow::Result<Rewritten> PartitionedBlock(const Correlation& correlation, const 
       }
       case Role::kNestedScalar: {
         if (!grouped) {
-          return correlation.RefuseShape();
+          return correlation.RefuseShape("nested_scalar_before_group");
         }
         // The child's right reads only the original group outputs. Their IDs survive
         // partitioning, so the walker can unnest the scalar or mark against the extended group.
@@ -5661,7 +5865,7 @@ arrow::Result<Rewritten> PartitionedBlock(const Correlation& correlation, const 
       case Role::kStatic:
       case Role::kArguments:
       case Role::kInputFilter:
-        return correlation.RefuseShape();
+        return correlation.RefuseShape("unsupported_partition_step");
     }
   }
   std::vector<JoinKey> keys;
@@ -5763,7 +5967,8 @@ arrow::Result<LogicalNodePtr> CarryJoinedBindings(const Correlation& correlation
                               "whose two join inputs need the same plain binding keys");
   };
   LogicalNodePtr declined;
-  const auto spine = Descend(Mode::kLift, input, &declined, correlation.outer);
+  const auto spine = Descend(Mode::kLift, input, &declined, correlation.outer, correlation.trace,
+                             correlation.source_id);
   if (!spine || !FreeVariables(*spine->below).empty() ||
       FirstUnsafeInnerNode(spine->below, true) != nullptr) {
     return refuse();
@@ -5911,6 +6116,15 @@ arrow::Result<LogicalNodePtr> LiftJoinedBindings(const Correlation& correlation,
                               "whose two join inputs need the same plain binding keys");
   }
   UseJoinedExistence(out, left, right, reads, correlation.build_side_ratio);
+  if (correlation.trace != nullptr) {
+    correlation.trace->Decision(
+        "unnest", "joined_bindings", TraceOutcome::kApplied,
+        out.kind == JoinKind::kSemi ? "one_side_witness" : "retain_both_inputs",
+        {{"node_id", correlation.source_id},
+         {"bindings", left.size()},
+         {"original_kind", std::to_underlying(join->kind)},
+         {"build_left", out.build == BuildSide::kLeft}});
+  }
   const auto fresh = [&] {
     correlation.last_id = ColumnId{std::to_underlying(correlation.last_id) + 1};
     return correlation.last_id;
@@ -5960,20 +6174,25 @@ arrow::Result<Rewritten> ExistsJoin(const Correlation& correlation) {
   const auto* limit = std::get_if<LimitNode>(input.get());
   const int64_t offset = limit == nullptr ? 0 : limit->offset;
   if (limit != nullptr && limit->limit == 0) {
+    correlation.Record("exists", TraceOutcome::kApplied, "empty_limit");
     return Rewritten{.node = EmptyExistence(correlation), .right = nullptr};
   }
   // A positive LIMIT without OFFSET is transparent even with residual correlations that have
   // no representative; retain the existing candidate-pair algorithm for that plain shape.
   if (limit != nullptr && limit->offset == 0) {
+    correlation.Record("exists", TraceOutcome::kApplied, "remove_limit");
     input = limit->input;
   }
   LogicalNodePtr declined;
-  if (const auto plain = Descend(Mode::kLift, input, &declined, correlation.outer)) {
+  if (const auto plain = Descend(Mode::kLift, input, &declined, correlation.outer,
+                                 correlation.trace, correlation.source_id)) {
+    correlation.Record("exists", TraceOutcome::kApplied, "lift_predicates");
     return LiftJoin(correlation, *plain);
   }
-  const auto spine = Descend(Mode::kPartitioned, input, &declined, correlation.outer);
+  const auto spine = Descend(Mode::kPartitioned, input, &declined, correlation.outer,
+                             correlation.trace, correlation.source_id);
   if (!spine.has_value()) {
-    return correlation.RefuseShape();
+    return correlation.RefuseShape("exists_descent_blocked");
   }
   const auto* group = BindingGroup(*spine, correlation.outer);
   if (group != nullptr && offset == 0 && spine->filter == nullptr && group->aggregates.empty() &&
@@ -5988,15 +6207,20 @@ arrow::Result<Rewritten> ExistsJoin(const Correlation& correlation) {
       !HasOrderSensitiveAggregate(spine->below)) {
     // Every binding has a group exactly when the same independent input has a
     // row. The plain existence join can stop reading after its first row.
+    correlation.Record("exists", TraceOutcome::kApplied, "independent_witness");
     return LiftJoin(correlation, Spine{.below = spine->below});
   }
   if (std::ranges::any_of(spine->steps,
                           [](const Step& step) { return step.role == Role::kStatic; })) {
     if (offset > 0) {
+      correlation.Record("exists", TraceOutcome::kApplied, "offset_exhausts_aggregate");
       return Rewritten{.node = EmptyExistence(correlation), .right = nullptr};
     }
+    correlation.Record("exists", TraceOutcome::kApplied, "static_aggregate");
     return StaticExistence(correlation, input);
   }
+  correlation.Record("exists", TraceOutcome::kApplied,
+                     offset > 0 ? "partitioned_offset" : "partitioned_group");
   return PartitionedBlock(correlation, *spine);
 }
 
@@ -6032,10 +6256,12 @@ arrow::Result<Rewritten> MembershipJoin(const Correlation& correlation) {
   ARROW_ASSIGN_OR_RAISE(auto input,
                         LiftJoinedBindings(correlation, StaticGrouping(correlation.join.right)));
   LogicalNodePtr declined;
-  if (const auto plain = Descend(Mode::kLift, input, &declined, correlation.outer)) {
+  if (const auto plain = Descend(Mode::kLift, input, &declined, correlation.outer,
+                                 correlation.trace, correlation.source_id)) {
     return LiftJoin(correlation, *plain);
   }
-  const auto spine = Descend(Mode::kPartitioned, input, &declined, correlation.outer);
+  const auto spine = Descend(Mode::kPartitioned, input, &declined, correlation.outer,
+                             correlation.trace, correlation.source_id);
   if (!spine.has_value()) {
     if (correlation.join.kind == JoinKind::kNullAwareMark) {
       if (const auto* limit = std::get_if<LimitNode>(input.get());
@@ -6046,7 +6272,7 @@ arrow::Result<Rewritten> MembershipJoin(const Correlation& correlation) {
         return LiftJoin(correlation, *projection);
       }
     }
-    return correlation.RefuseShape();
+    return correlation.RefuseShape("membership_descent_blocked");
   }
   for (const Step& step : spine->steps) {
     if (step.role == Role::kLimit) {
@@ -6085,9 +6311,11 @@ arrow::Result<Rewritten> MembershipJoin(const Correlation& correlation) {
 // Same-type keys in this block's own correlated filter may replace an enclosing probe below
 // that filter. A nested join's keys or a padded join's ON would not establish that equivalence.
 std::vector<KeyParts> MembershipEquivalents(const LogicalNodePtr& right,
-                                            const std::set<ColumnId>& outer) {
+                                            const std::set<ColumnId>& outer, PlannerTrace* trace,
+                                            uint64_t source_id) {
   LogicalNodePtr declined;
-  const std::optional<Spine> spine = Descend(Mode::kPartitioned, right, &declined, outer);
+  const std::optional<Spine> spine =
+      Descend(Mode::kPartitioned, right, &declined, outer, trace, source_id);
   std::vector<KeyParts> keys;
   if (!spine.has_value() || spine->filter == nullptr) {
     return keys;
@@ -6213,9 +6441,10 @@ arrow::Result<Rewritten> SingleJoin(const Correlation& correlation) {
   const auto input = WithScalarSliceOrder(StaticGrouping(correlation.join.right));
   LogicalNodePtr declined;
   const auto spine = Descend(Mode::kPartitioned, input, &declined, correlation.outer,
+                             correlation.trace, correlation.source_id,
                              /*exists_value=*/false, /*allow_nested_scalar=*/true);
   if (!spine.has_value()) {
-    return correlation.RefuseShape();
+    return correlation.RefuseShape("scalar_descent_blocked");
   }
   const auto limits = std::ranges::count(spine->steps, Role::kLimit, &Step::role);
   if (limits != 0) {
@@ -6239,6 +6468,7 @@ arrow::Result<Rewritten> SingleJoin(const Correlation& correlation) {
         return correlation.Refuse("unsafe_slice_input",
                                   "with a potentially failing per-binding LIMIT or OFFSET input");
       }
+      correlation.Record("scalar", TraceOutcome::kApplied, "rank_per_binding");
       const OrderedScalarSlice slice{.limit = *limit, .sort = *sort};
       return PartitionedBlock(correlation, *spine, &slice);
     }
@@ -6249,10 +6479,12 @@ arrow::Result<Rewritten> SingleJoin(const Correlation& correlation) {
     auto value = correlation;
     value.mode = Mode::kValue;
     const auto normalized = StaticBlockInput(input);
-    if (const auto aggregate = Descend(value.mode, normalized, &declined, value.outer)) {
+    if (const auto aggregate =
+            Descend(value.mode, normalized, &declined, value.outer, value.trace, value.source_id)) {
+      correlation.Record("scalar", TraceOutcome::kApplied, "static_aggregate");
       return ValueJoin(value, *aggregate);
     }
-    return correlation.RefuseShape();
+    return correlation.RefuseShape("scalar_aggregate_descent_blocked");
   }
   if (PlainScalarMaps(correlation, *spine)) {
     ARROW_ASSIGN_OR_RAISE(auto out, LiftJoin(correlation, *spine));
@@ -6261,8 +6493,15 @@ arrow::Result<Rewritten> SingleJoin(const Correlation& correlation) {
     // also move below it. Only check bindings eagerly when every outer row is consumed.
     const bool all_bindings = ConsumesAllBindings(correlation.above);
     if (!single.keys.empty() || EstimateRows(*single.right) == 0 || !all_bindings) {
+      if (correlation.trace != nullptr) {
+        correlation.trace->Decision("unnest", "scalar", TraceOutcome::kApplied, "lift_single",
+                                    {{"node_id", correlation.source_id},
+                                     {"keys", single.keys.size()},
+                                     {"all_bindings", all_bindings}});
+      }
       return out;
     }
+    correlation.Record("scalar", TraceOutcome::kApplied, "eager_binding_domain");
     LogicalNodePtr values = spine->below;
     Equivalences equivalences;
     ARROW_ASSIGN_OR_RAISE(const auto bindings,
@@ -6284,6 +6523,7 @@ arrow::Result<Rewritten> SingleJoin(const Correlation& correlation) {
                                            .span = single.span}),
                      .right = values};
   }
+  correlation.Record("scalar", TraceOutcome::kApplied, "partitioned_maps");
   return PartitionedBlock(correlation, *spine);
 }
 
@@ -6396,12 +6636,17 @@ class DomainBindings {
     const bool existence = witness_limit == 1;
     if ((mixed_grouping_ || slices_ || binding_windows_) && existence && !preserve_payload &&
         SkippableExistenceValues(*node, binding_windows_)) {
+      if (std::holds_alternative<WindowNode>(*node)) {
+        correlation_.Record("window", TraceOutcome::kApplied, "unused_exists_window");
+      }
       // These stages preserve the existence of a witness. DISTINCT and
       // set operations still request their payload, and OFFSET counts rows.
       return Apply(InputsOf(*node).front(), witness_limit);
     }
     if (FreeVariables(*node).empty()) {
       if (witness_limit != 0) {
+        correlation_.Record("domain_operation", TraceOutcome::kApplied,
+                            existence ? "one_witness" : "scalar_cardinality_witnesses");
         // Select the witnesses after the complete independent arm has run.
         return Attach(
             Make(LimitNode{.input = node, .limit = witness_limit, .span = correlation_.join.span}),
@@ -6411,6 +6656,7 @@ class DomainBindings {
     }
     if (const auto* window = std::get_if<WindowNode>(node.get());
         binding_windows_ && window != nullptr) {
+      correlation_.Record("window", TraceOutcome::kApplied, "partition_by_binding");
       // Every call runs on the complete input of one binding. A witness
       // limit must stay above this cardinality-preserving stage.
       ARROW_ASSIGN_OR_RAISE(auto rows, Apply(window->input));
@@ -6454,6 +6700,7 @@ class DomainBindings {
     }
     if (carry_through_joins_) {
       if (const auto* dependent = std::get_if<DependentJoinNode>(node.get())) {
+        correlation_.Record("domain_operation", TraceOutcome::kApplied, "dependent_probe");
         ARROW_ASSIGN_OR_RAISE(auto left, Apply(dependent->left));
         left.node = RebindFreeColumns(WithInputs(*node, {left.node, dependent->right}),
                                       Replacements(left.bindings));
@@ -6462,6 +6709,7 @@ class DomainBindings {
       if (const auto* join = std::get_if<JoinNode>(node.get())) {
         if (mixed_grouping_ && CarriesLeftBinding(join->kind) &&
             FreeVariables(*join->right).empty()) {
+          correlation_.Record("domain_operation", TraceOutcome::kApplied, "independent_right");
           ARROW_ASSIGN_OR_RAISE(auto left, Apply(join->left));
           left.node = RebindFreeColumns(WithInputs(*node, {left.node, join->right}),
                                         Replacements(left.bindings));
@@ -6473,6 +6721,8 @@ class DomainBindings {
     if (const auto* filter = std::get_if<FilterNode>(node.get())) {
       if (carry_through_joins_) {
         if (auto restricted = FilterBeforeDependent(*filter)) {
+          correlation_.Record("domain_operation", TraceOutcome::kApplied,
+                              "filter_before_dependent");
           return Apply(restricted);
         }
       }
@@ -6499,6 +6749,7 @@ class DomainBindings {
                 return std::ranges::all_of(
                     reads, [&](ColumnId id) { return correlation_.outer.contains(id); });
               })) {
+            correlation_.Record("domain_operation", TraceOutcome::kApplied, "outer_only_witnesses");
             input = Make(
                 LimitNode{.input = std::move(input), .limit = witness_limit, .span = filter->span});
           }
@@ -6766,6 +7017,16 @@ class DomainBindings {
     // when it is independent. For an inner join, one bound side suffices.
     const bool bind_left = left_reads || join.kind != JoinKind::kInner || !right_reads;
     const bool bind_right = right_reads || join.kind == JoinKind::kFull;
+    if (correlation_.trace != nullptr) {
+      const auto* side = bind_left ? "bind_left" : "bind_right";
+      correlation_.trace->Decision("unnest", "domain_operation", TraceOutcome::kApplied,
+                                   bind_left && bind_right ? "bind_both" : side,
+                                   {{"node_id", correlation_.source_id},
+                                    {"kind", std::to_underlying(join.kind)},
+                                    {"left_correlated", left_reads},
+                                    {"right_correlated", right_reads},
+                                    {"bindings", bindings_.size()}});
+    }
     Rows left{.node = join.left, .bindings = {}};
     Rows right{.node = join.right, .bindings = {}};
     if (bind_left) {
@@ -6881,6 +7142,16 @@ class DomainBindings {
     }
     if (!inner_keys.ids.empty()) {
       join.right = Make(std::move(inner_keys));
+    }
+    if (correlation_.trace != nullptr) {
+      correlation_.trace->Decision("unnest", "domain_operation", TraceOutcome::kApplied,
+                                   "attach_bindings",
+                                   {{"node_id", correlation_.source_id},
+                                    {"input_id", correlation_.trace->NodeId(input)},
+                                    {"bindings", bindings_.size()},
+                                    {"keys", join.keys.size()},
+                                    {"residuals", join.residual.size()},
+                                    {"build_left", join.build == BuildSide::kLeft}});
     }
     domain.node = Make(std::move(join));
     return domain;
@@ -7153,7 +7424,7 @@ class DomainBindings {
 
   arrow::Result<Rows> CombineSet(SetOperationNode node, bool existence) {
     if (node.inputs.empty() || node.inputs.size() != node.columns.size() || node.formula.empty()) {
-      return correlation_.RefuseShape();
+      return correlation_.RefuseShape("invalid_set_formula");
     }
     const auto root = node.formula.back().kind;
     // INTERSECT ALL can discard its counts when the enclosing consumer only
@@ -7180,7 +7451,16 @@ class DomainBindings {
       constexpr int64_t kMaxEstimatedRankRows = 65'536;
       const auto rows = count_copies ? EstimateRankRows(*left.node) : std::nullopt;
       if (!count_copies || (rows && *rows <= kMaxEstimatedRankRows)) {
+        correlation_.Record("domain_operation", TraceOutcome::kApplied,
+                            count_copies ? "independent_counts" : "independent_presence");
         return IndependentRights(std::move(node), std::move(left), count_copies);
+      }
+      if (correlation_.trace != nullptr) {
+        correlation_.trace->Decision("unnest", "domain_operation", TraceOutcome::kRejected,
+                                     rows ? "rank_too_large" : "unknown_rank_rows",
+                                     {{"node_id", correlation_.source_id},
+                                      {"rows", TraceCount(rows.value_or(-1))},
+                                      {"max_rows", kMaxEstimatedRankRows}});
       }
       correlation_.last_id = before;
     }
@@ -7192,9 +7472,18 @@ class DomainBindings {
   template <class Set>
   arrow::Result<Rows> Combine(Set node, int64_t witness_limit) {
     if (node.inputs.empty() || node.inputs.size() != node.columns.size()) {
-      return correlation_.RefuseShape();
+      return correlation_.RefuseShape("invalid_set_arms");
     }
     for (std::size_t i = 0; i < node.inputs.size(); ++i) {
+      if (correlation_.trace != nullptr) {
+        correlation_.trace->Decision("unnest", "domain_operation", TraceOutcome::kApplied,
+                                     "bind_set_arm",
+                                     {{"node_id", correlation_.source_id},
+                                      {"input_id", correlation_.trace->NodeId(node.inputs[i])},
+                                      {"arm", i},
+                                      {"witness_limit", witness_limit},
+                                      {"bindings", bindings_.size()}});
+      }
       // The set operation reads its arms' payload columns even in witness mode.
       ARROW_ASSIGN_OR_RAISE(auto input,
                             Apply(node.inputs[i], witness_limit, /*preserve_payload=*/true));
@@ -7628,45 +7917,50 @@ bool WindowDistinctOffsetIsEmpty(const LogicalNodePtr& input) {
 }
 
 // DISTINCT and set membership can collapse repeated results from one partition.
-LogicalNodePtr ReduceWindowAggregate(const LogicalNodePtr& input, const std::set<ColumnId>& outer,
+LogicalNodePtr ReduceWindowAggregate(const LogicalNodePtr& input, const Correlation& correlation,
                                      const LogicalNode& binding_source, bool membership) {
+  const auto& outer = correlation.outer;
+  const auto refuse = [&](std::string_view reason) -> LogicalNodePtr {
+    correlation.Record("window", TraceOutcome::kRejected, reason);
+    return nullptr;
+  };
   const auto* distinct = std::get_if<GroupAggregateNode>(input.get());
   if (distinct == nullptr ? !membership
                           : distinct->keys.size() != 1 || !distinct->aggregates.empty()) {
-    return nullptr;
+    return refuse("distinct_shape");
   }
   const auto* project =
       std::get_if<ProjectNode>((distinct == nullptr ? input : distinct->input).get());
   const auto* window = ProjectedWholeWindow(project);
   if (window == nullptr ||
       (distinct != nullptr && distinct->keys.front().id != project->ids.front())) {
-    return nullptr;
+    return refuse("projected_window");
   }
   const auto& call = window->calls.front();
   if (call.arguments.size() != 1) {
-    return nullptr;
+    return refuse("window_arity");
   }
   const auto* compute = std::get_if<ComputeNode>(window->input.get());
   if (compute == nullptr || compute->exprs.size() != 1 ||
       compute->ids.front() != call.arguments.front().id) {
-    return nullptr;
+    return refuse("argument_mapping");
   }
   const auto* scan = std::get_if<ScanNode>(compute->input.get());
   const auto* mask = std::get_if<CaseExpr>(&compute->exprs.front()->node);
   if (scan == nullptr || mask == nullptr || mask->whens.size() != 1 ||
       mask->whens.front() == nullptr || mask->otherwise != nullptr ||
       mask->thens.front() == nullptr) {
-    return nullptr;
+    return refuse("filter_mask");
   }
   const auto& condition = mask->whens.front();
   if (!std::holds_alternative<PredicateExpr>(condition->node) ||
       !SidesOf(*condition, outer).both()) {
-    return nullptr;
+    return refuse("uncorrelated_mask");
   }
   const auto inner_rows = scan->table->exact_row_count();
   // Membership distinguishes an empty set from a singleton containing NULL.
   if (membership && inner_rows.value_or(0) <= 0) {
-    return nullptr;
+    return refuse("membership_may_be_empty");
   }
   AggregateCall aggregate{
       .kind = call.aggregate,
@@ -7679,7 +7973,7 @@ LogicalNodePtr ReduceWindowAggregate(const LogicalNodePtr& input, const std::set
     const auto* counted = std::get_if<ConstantExpr>(&argument.node);
     if (inner_rows.value_or(0) <= 0 || counted == nullptr ||
         std::holds_alternative<std::monostate>(counted->value.value)) {
-      return nullptr;
+      return refuse("count_requires_nonempty_constant");
     }
     aggregate.kind = AggKind::kCountStar;
   } else {
@@ -7687,7 +7981,7 @@ LogicalNodePtr ReduceWindowAggregate(const LogicalNodePtr& input, const std::set
     // A scanned argument needs no computation before applying the filter.
     const auto* column = std::get_if<ColumnExpr>(&argument.node);
     if (column == nullptr || !std::ranges::contains(scan->ids, column->id)) {
-      return nullptr;
+      return refuse("non_scan_argument");
     }
     aggregate.arg = BoundColumn{.id = column->id, .name = argument.name, .type = argument.type};
   }
@@ -7695,7 +7989,7 @@ LogicalNodePtr ReduceWindowAggregate(const LogicalNodePtr& input, const std::set
     // For a small product, the window avoids a grouped aggregate and its join back.
     const auto rows = EstimateRows(binding_source);
     if (rows && inner_rows && Int128{*rows} * *inner_rows < kMinRestrictionRows) {
-      return nullptr;
+      return refuse("small_product");
     }
   }
   const auto pred_id = compute->ids.front();
@@ -7736,6 +8030,7 @@ arrow::Result<Rewritten> CorrelatedDomainJoin(const Correlation& correlation,
         !HasOrderSensitiveAggregate(dependent.right)) {
       // No binding can produce a row past this offset. The inner safety
       // proof lets an empty membership mark avoid replaying the probe.
+      correlation.Record("domain", TraceOutcome::kApplied, "unreachable_offset");
       return Rewritten{.node = EmptyExistence(correlation), .right = nullptr};
     }
   }
@@ -7755,6 +8050,14 @@ arrow::Result<Rewritten> CorrelatedDomainJoin(const Correlation& correlation,
     return correlation.Refuse("inexact_binding_source",
                               "without an exact, replayable binding source");
   }
+  if (correlation.trace != nullptr) {
+    correlation.trace->Decision("unnest", "domain", TraceOutcome::kApplied,
+                                source == dependent.left ? "outer_input" : "reduced_outer_input",
+                                {{"node_id", correlation.source_id},
+                                 {"source_id", correlation.trace->NodeId(source)},
+                                 {"bindings", columns.size()},
+                                 {"carry_through_joins", carry_through_joins}});
+  }
   if (FirstUnsafeInnerNode(source, /*guarded=*/true) != nullptr ||
       HasOrderSensitiveAggregate(source) ||
       FirstUnsafeInnerNode(dependent.right, /*guarded=*/true, {}, nullptr, &correlation.outer, {},
@@ -7773,7 +8076,7 @@ arrow::Result<Rewritten> CorrelatedDomainJoin(const Correlation& correlation,
                      "with a potentially failing or order-sensitive set-operation input");
   }
   if (binding_windows && Traits(dependent.kind).single_match) {
-    if (auto aggregate = ReduceWindowAggregate(dependent.right, correlation.outer, *source,
+    if (auto aggregate = ReduceWindowAggregate(dependent.right, correlation, *source,
                                                /*membership=*/false)) {
       auto scalar = dependent;
       scalar.kind = JoinKind::kOneRow;
@@ -7792,7 +8095,8 @@ arrow::Result<Rewritten> CorrelatedDomainJoin(const Correlation& correlation,
           .exact_nested_bindings = correlation.exact_nested_bindings};
       LogicalNodePtr declined;
       if (const auto spine =
-              Descend(value_correlation.mode, scalar.right, &declined, value_correlation.outer)) {
+              Descend(value_correlation.mode, scalar.right, &declined, value_correlation.outer,
+                      value_correlation.trace, value_correlation.source_id)) {
         const auto last_id = correlation.last_id;
         const auto reports =
             correlation.report == nullptr ? 0 : correlation.report->join_backs.size();
@@ -7801,6 +8105,8 @@ arrow::Result<Rewritten> CorrelatedDomainJoin(const Correlation& correlation,
             value.ok() && value->right != nullptr && !FreeVariables(*value->right).empty();
         const auto detail = GetSqlError(value.status());
         if (!unresolved && (!detail || detail->kind() != SqlErrorDetail::Kind::kUnsupported)) {
+          correlation.Record("window", value.ok() ? TraceOutcome::kApplied : TraceOutcome::kFailed,
+                             "scalar_aggregate");
           return value;
         }
         correlation.Record("rollback", TraceOutcome::kRejected, "window_aggregate");
@@ -7813,6 +8119,7 @@ arrow::Result<Rewritten> CorrelatedDomainJoin(const Correlation& correlation,
   }
   const bool existence = correlation.mode == Mode::kLift && !dependent.membership;
   if (binding_windows && existence && WindowDistinctOffsetIsEmpty(dependent.right)) {
+    correlation.Record("window", TraceOutcome::kApplied, "offset_exhausts_distinct");
     return Rewritten{.node = EmptyExistence(correlation), .right = nullptr};
   }
   if (binding_windows && existence && !slices) {
@@ -7824,27 +8131,33 @@ arrow::Result<Rewritten> CorrelatedDomainJoin(const Correlation& correlation,
     // direct existence join when the remaining input has a liftable shape.
     LogicalNodePtr declined;
     if (input != dependent.right) {
-      if (const auto spine = Descend(Mode::kLift, input, &declined, correlation.outer)) {
+      if (const auto spine = Descend(Mode::kLift, input, &declined, correlation.outer,
+                                     correlation.trace, correlation.source_id)) {
         const auto last_id = correlation.last_id;
         auto lifted = LiftJoin(correlation, *spine);
         const auto error = GetSqlError(lifted.status());
         const bool unresolved =
             lifted.ok() && lifted->right != nullptr && !FreeVariables(*lifted->right).empty();
         if (!unresolved && (!error || error->kind() != SqlErrorDetail::Kind::kUnsupported)) {
+          correlation.Record("window", lifted.ok() ? TraceOutcome::kApplied : TraceOutcome::kFailed,
+                             "lift_exists");
           return lifted;
         }
+        correlation.Record("rollback", TraceOutcome::kRejected, "window_exists");
         correlation.last_id = last_id;
       }
     }
   }
   if (mixed_grouping && existence && GuaranteedGroupingRows(*dependent.right) > 0) {
+    correlation.Record("domain", TraceOutcome::kApplied, "guaranteed_group");
     return Rewritten{.node = FixedExistence(correlation, true), .right = nullptr};
   }
   const BoundColumn* detail_item = dependent.membership ? &dependent.membership->right : nullptr;
   if (!slices && mixed_grouping && (existence || detail_item != nullptr)) {
     if (const auto detail = DetailGroupingInput(dependent.right, detail_item)) {
       LogicalNodePtr declined;
-      if (const auto spine = Descend(Mode::kLift, detail, &declined, correlation.outer)) {
+      if (const auto spine = Descend(Mode::kLift, detail, &declined, correlation.outer,
+                                     correlation.trace, correlation.source_id)) {
         ARROW_ASSIGN_OR_RAISE(const auto conjuncts, ConjunctsOf(correlation, *spine));
         // Keep the domain's computed-key normalization when the lifted join
         // would leave an equality as a residual.
@@ -7858,8 +8171,12 @@ arrow::Result<Rewritten> CorrelatedDomainJoin(const Correlation& correlation,
           const bool unresolved =
               lifted.ok() && lifted->right != nullptr && !FreeVariables(*lifted->right).empty();
           if (!unresolved && (!error || error->kind() != SqlErrorDetail::Kind::kUnsupported)) {
+            correlation.Record("domain",
+                               lifted.ok() ? TraceOutcome::kApplied : TraceOutcome::kFailed,
+                               "lift_group_detail");
             return lifted;
           }
+          correlation.Record("rollback", TraceOutcome::kRejected, "group_detail");
           correlation.last_id = last_id;
         }
       }
@@ -7868,8 +8185,9 @@ arrow::Result<Rewritten> CorrelatedDomainJoin(const Correlation& correlation,
   LogicalNodePtr probe = dependent.left;
   LogicalNodePtr input = dependent.right;
   if (binding_windows && dependent.membership && !slices) {
-    if (auto aggregate = ReduceWindowAggregate(input, correlation.outer, *source,
+    if (auto aggregate = ReduceWindowAggregate(input, correlation, *source,
                                                /*membership=*/true)) {
+      correlation.Record("window", TraceOutcome::kApplied, "membership_aggregate");
       input = std::move(aggregate);
     }
   }
@@ -7898,6 +8216,7 @@ arrow::Result<Rewritten> CorrelatedDomainJoin(const Correlation& correlation,
       probe = Make(enabled);
       enabled.input = std::move(source);
       source = Make(std::move(enabled));
+      correlation.Record("domain", TraceOutcome::kApplied, "filter_flag");
       columns = {flag};
       domain_correlation.outer.insert(flag.id);
       input = std::move(rewritten->node);
@@ -7911,6 +8230,7 @@ arrow::Result<Rewritten> CorrelatedDomainJoin(const Correlation& correlation,
       if (auto left = IndependentLeftExistence(dependent.right)) {
         // The safety proof above covers both inputs and the ON predicate.
         // A padded join always emits a witness for each preserved input row.
+        correlation.Record("domain", TraceOutcome::kApplied, "preserved_side_witness");
         return MembershipNode(
             correlation,
             JoinNode{.kind = dependent.kind,
@@ -7929,9 +8249,11 @@ arrow::Result<Rewritten> CorrelatedDomainJoin(const Correlation& correlation,
                    ? SplitMembershipArms(*dependent.right, next_id)
                    : std::nullopt;
   if (split && dependent.kind != JoinKind::kSemi && UnsafeToClone(split->correlated)) {
+    correlation.Record("domain_operation", TraceOutcome::kRejected, "unreplayable_split");
     split.reset();
   }
   if (split) {
+    correlation.Record("domain_operation", TraceOutcome::kApplied, "split_membership_arms");
     correlation.last_id = next_id;
   }
   ARROW_ASSIGN_OR_RAISE(auto rows, domain.Apply(split ? split->correlated : input, witness_limit));
@@ -7949,6 +8271,8 @@ arrow::Result<Rewritten> CorrelatedDomainJoin(const Correlation& correlation,
     const bool repeatable_window = binding_windows && !slices && CanReplayWindowMembership(input);
     if ((slices || (binding_windows && !repeatable_window)) &&
         dependent.kind == JoinKind::kNullAwareMark) {
+      correlation.Record("mark", TraceOutcome::kApplied,
+                         slices ? "single_slice_stream" : "single_window_stream");
       return domain.BindingMembershipMark(std::move(join), *membership);
     }
     if (split) {
@@ -7962,6 +8286,7 @@ arrow::Result<Rewritten> CorrelatedDomainJoin(const Correlation& correlation,
       if (!replayable) {
         return correlation.Refuse("non_replayable_set", "whose membership set cannot be replayed");
       }
+      correlation.Record("membership", TraceOutcome::kApplied, "replayable_domain");
       return Rewritten{.node = MembershipLookups(std::move(join), *membership, correlation.last_id),
                        .right = rows.node};
     }
@@ -8171,7 +8496,8 @@ arrow::Result<Rewritten> UnnestWithoutMixedGrouping(const Correlation& correlati
     return *independent;
   }
   LogicalNodePtr declined;
-  const auto spine = Descend(correlation.mode, join.right, &declined, correlation.outer);
+  const auto spine = Descend(correlation.mode, join.right, &declined, correlation.outer,
+                             correlation.trace, correlation.source_id);
   if (spine.has_value()) {
     correlation.Record("unnest_strategy", TraceOutcome::kApplied, "scalar_value");
     return ValueJoin(correlation, *spine);
@@ -8180,13 +8506,15 @@ arrow::Result<Rewritten> UnnestWithoutMixedGrouping(const Correlation& correlati
   if (filter != nullptr && Traits(filter->kind).filters_left) {
     return correlation.Refuse("having_membership", "whose HAVING holds an IN subquery");
   }
-  return correlation.RefuseShape();
+  return correlation.RefuseShape("value_descent_blocked");
 }
 
 arrow::Result<Rewritten> UnnestOrdinary(const Correlation& correlation) {
   const auto& input = correlation.join.right;
   if (IsSetOperationRooted(*input)) {
     const bool mixed_grouping = HasCorrelatedMixedGrouping(input);
+    correlation.Record("grouping", TraceOutcome::kApplied,
+                       mixed_grouping ? "mixed_set_domain" : "set_domain");
     return CorrelatedDomainJoin(correlation, /*carry_through_joins=*/mixed_grouping,
                                 mixed_grouping);
   }
@@ -8196,6 +8524,7 @@ arrow::Result<Rewritten> UnnestOrdinary(const Correlation& correlation) {
   }
   if (FreeVariables(*sets).empty()) {
     // Keep an ordinary join when correlation only wraps an independent aggregate.
+    correlation.Record("grouping", TraceOutcome::kApplied, "independent_grouping");
     const auto last_id = correlation.last_id;
     const auto reported = correlation.report == nullptr ? 0 : correlation.report->join_backs.size();
     auto ordinary = UnnestWithoutMixedGrouping(correlation);
@@ -8210,6 +8539,8 @@ arrow::Result<Rewritten> UnnestOrdinary(const Correlation& correlation) {
     if (correlation.report != nullptr) {
       correlation.report->join_backs.resize(reported);
     }
+  } else {
+    correlation.Record("grouping", TraceOutcome::kApplied, "correlated_grouping_sets");
   }
   return CorrelatedDomainJoin(correlation, /*carry_through_joins=*/true, /*mixed_grouping=*/true);
 }
@@ -8232,17 +8563,26 @@ arrow::Result<Rewritten> UnnestJoin(DependentJoinNode join, ColumnId& last_id,
   const std::optional<Mode> mode = ModeOf(join.kind);
   if (!mode.has_value() ||
       (join.kind == JoinKind::kNullAwareMark && !join.membership.has_value())) {
+    if (trace != nullptr) {
+      trace->Decision("unnest", "unnest_refusal", TraceOutcome::kRejected,
+                      !mode ? "unsupported_kind" : "missing_membership",
+                      {{"node_id", source_id}, {"kind", std::to_underlying(join.kind)}});
+    }
     return UnsupportedError("a correlated subquery is not supported", join.span);
   }
   if ((join.mark != kNoColumnId) != Traits(join.kind).appends_mark) {
+    if (trace != nullptr) {
+      trace->Decision("unnest", "unnest_proof", TraceOutcome::kFailed, "inconsistent_mark",
+                      {{"node_id", source_id}, {"kind", std::to_underlying(join.kind)}});
+    }
     // A binder bug: ResolvePositions would abort the process over it rather than fail the query.
     return arrow::Status::NotImplemented(
         std::format("the unnesting pass met a {} dependent join {} a mark", ToString(join.kind),
                     join.mark == kNoColumnId ? "without" : "with"));
   }
   const std::vector<ColumnId> initial_ids = OutputIds(*join.left);
-  const std::vector<KeyParts> equivalents =
-      MembershipEquivalents(join.right, std::set<ColumnId>(initial_ids.begin(), initial_ids.end()));
+  const std::vector<KeyParts> equivalents = MembershipEquivalents(
+      join.right, std::set<ColumnId>(initial_ids.begin(), initial_ids.end()), trace, source_id);
   std::set<const LogicalNode*> sibling_inputs;
   if (join.middle_key == DependentJoinNode::MiddleKey::kSibling) {
     sibling_inputs.insert(join.left.get());
@@ -8322,8 +8662,23 @@ arrow::Result<Rewritten> UnnestJoin(DependentJoinNode join, ColumnId& last_id,
         const auto domain_error = GetSqlError(domain.status());
         if (slices || unresolved || !domain_error ||
             domain_error->kind() != SqlErrorDetail::Kind::kUnsupported) {
+          if (domain.ok()) {
+            correlation.Record("retry", TraceOutcome::kApplied, "domain_succeeded");
+          } else {
+            const auto* reason = unresolved ? "ordinary_not_closed" : "domain_error";
+            correlation.Record("retry", TraceOutcome::kFailed,
+                               slices ? "slice_requires_domain" : reason);
+          }
           ordinary = std::move(domain);
+        } else {
+          correlation.Record("retry", TraceOutcome::kRejected, "prefer_ordinary_refusal");
         }
+      } else {
+        correlation.Record(
+            "retry", TraceOutcome::kSkipped,
+            unresolved || (detail && detail->kind() == SqlErrorDetail::Kind::kUnsupported)
+                ? "no_domain_candidate"
+                : "ordinary_error");
       }
     }
     ARROW_ASSIGN_OR_RAISE(out, std::move(ordinary));
@@ -8334,10 +8689,12 @@ arrow::Result<Rewritten> UnnestJoin(DependentJoinNode join, ColumnId& last_id,
   // process rather than fail the query.
   const std::vector<ColumnId> free_before = FreeVariables(LogicalNode{join});
   const std::vector<ColumnId> free_after = FreeVariables(*out.node);
-  if ((out.right != nullptr && !FreeVariables(*out.right).empty()) ||
-      !std::ranges::all_of(free_after, [&free_before](ColumnId id) {
+  const bool open_right = out.right != nullptr && !FreeVariables(*out.right).empty();
+  if (open_right || !std::ranges::all_of(free_after, [&free_before](ColumnId id) {
         return std::ranges::find(free_before, id) != free_before.end();
       })) {
+    correlation.Record("unnest_proof", TraceOutcome::kFailed,
+                       open_right ? "open_right_input" : "new_free_variable");
     return arrow::Status::NotImplemented(
         "the unnesting pass left a free variable in a rewritten join's right input");
   }
@@ -8346,6 +8703,10 @@ arrow::Result<Rewritten> UnnestJoin(DependentJoinNode join, ColumnId& last_id,
   const std::vector<ColumnId> outputs = OutputIds(*out.node);
   for (const ColumnId id : OutputIds(LogicalNode{join})) {
     if (std::ranges::find(outputs, id) == outputs.end()) {
+      if (trace != nullptr) {
+        trace->Decision("unnest", "unnest_proof", TraceOutcome::kFailed, "lost_output",
+                        {{"node_id", source_id}, {"column_id", std::to_underlying(id)}});
+      }
       return arrow::Status::NotImplemented("the unnesting pass lost an output of a rewritten join");
     }
   }
@@ -8524,6 +8885,10 @@ class Walker {
       // Keep the build's schema without opening its grouped inputs if the probe has no rows.
       if (ReadsEmptyScan(join.left, /*recognize_zero_limit=*/true, /*zero_limit=*/nullptr,
                          /*through_nonempty_groups=*/true)) {
+        if (trace_ != nullptr) {
+          trace_->Decision("unnest", "suppress_build", TraceOutcome::kApplied, "empty_probe",
+                           {{"node_id", source_id}});
+        }
         JoinNode empty = join;
         empty.right = Make(LimitNode{.input = join.right, .limit = 0, .span = join.span});
         return Make(std::move(empty));
@@ -8544,6 +8909,10 @@ class Walker {
       // This proof was blocked by the dependent join in the set. Revisit it after unnesting.
       if (ReadsEmptyScan(join.left, /*recognize_zero_limit=*/true) &&
           FirstUnsafeInnerNode(join.left, /*guarded=*/true) == nullptr) {
+        if (trace_ != nullptr) {
+          trace_->Decision("unnest", "suppress_build", TraceOutcome::kApplied, "empty_probe",
+                           {{"node_id", source_id}});
+        }
         JoinNode empty = join;
         empty.right = Make(LimitNode{.input = join.right, .limit = 0, .span = join.span});
         empty.build = BuildSide::kRight;
@@ -8554,7 +8923,8 @@ class Walker {
         rewritten.deferred_match == nullptr) {
       if (const auto* join = std::get_if<JoinNode>(result.get());
           join != nullptr && join->kind == JoinKind::kAnti) {
-        if (auto independent = IndependentNotIn(*join, *dependent->membership, last_id_)) {
+        if (auto independent =
+                IndependentNotIn(*join, *dependent->membership, last_id_, trace_, source_id)) {
           if (trace_ != nullptr) {
             trace_->Decision("unnest", "membership", TraceOutcome::kApplied, "independent_not_in",
                              {{"node_id", source_id}});
@@ -8565,8 +8935,10 @@ class Walker {
     }
     if (rewritten.pending_lookups.has_value()) {
       const auto& join = std::get<JoinNode>(*result);
-      if (WorthNestedLookups(join, above_) && !UnsafeToClone(join.right) &&
-          FreeVariables(*join.right).empty()) {
+      if (!WorthNestedLookups(join, above_, trace_, source_id)) {
+        return result;
+      }
+      if (!UnsafeToClone(join.right) && FreeVariables(*join.right).empty()) {
         if (trace_ != nullptr) {
           trace_->Decision("unnest", "membership", TraceOutcome::kApplied, "nested_lookups",
                            {{"node_id", source_id}});
@@ -8574,6 +8946,10 @@ class Walker {
         JoinNode keyed = join;
         keyed.residual.clear();  // The sole residual was the provisional NOT IN comparison.
         return MembershipLookups(std::move(keyed), *rewritten.pending_lookups, last_id_);
+      }
+      if (trace_ != nullptr) {
+        trace_->Decision("unnest", "membership", TraceOutcome::kRejected, "unreplayable_build",
+                         {{"node_id", source_id}});
       }
     }
     return result;
@@ -8664,7 +9040,8 @@ EmptyValue EmptyValueOf(const AggregateCall& call) {
 }
 
 JoinBack ProveJoinBack(std::span<const Ancestor> above,
-                       const std::map<ColumnId, EmptyValue>& values) {
+                       const std::map<ColumnId, EmptyValue>& values, PlannerTrace* trace,
+                       uint64_t source_id) {
   std::map<ColumnId, EmptyValue> tracked = values;
   const auto value_of = [&tracked](const std::optional<BoundColumn>& column) -> EmptyValue {
     if (!column.has_value()) {
@@ -8690,6 +9067,14 @@ JoinBack ProveJoinBack(std::span<const Ancestor> above,
               const auto it = tracked.find(id);
               return it != tracked.end() && IsNull(it->second);
             });
+        if (trace != nullptr) {
+          trace->Decision("unnest", "empty_proof",
+                          null ? TraceOutcome::kApplied : TraceOutcome::kUnchanged,
+                          null ? "strict_null" : "unknown_expression",
+                          {{"node_id", source_id},
+                           {"column_id", std::to_underlying(compute->ids[i])},
+                           {"expression", i}});
+        }
         tracked.insert_or_assign(
             compute->ids[i],
             null ? EmptyValue(Constant{.type = compute->exprs[i]->type, .value = std::monostate{}})
@@ -8702,6 +9087,13 @@ JoinBack ProveJoinBack(std::span<const Ancestor> above,
         if ((reads(predicate.column) || reads(predicate.other)) &&
             TruthOver(predicate, value_of(predicate.column), value_of(predicate.other)) ==
                 BranchTruth::kNever) {
+          if (trace != nullptr) {
+            trace->Decision("unnest", "empty_proof", TraceOutcome::kApplied, "rejecting_predicate",
+                            {{"node_id", source_id},
+                             {"predicate", &predicate - filter->predicates.data()},
+                             {"predicate_kind", std::to_underlying(predicate.kind)},
+                             {"depth", &step - above.data()}});
+          }
           return JoinBack::kInner;  // every row whose value is empty fails this conjunct
         }
       }
@@ -8715,7 +9107,18 @@ JoinBack ProveJoinBack(std::span<const Ancestor> above,
         join != nullptr && step.input == 0 && !Traits(join->kind).pads_left) {
       continue;
     }
+    if (trace != nullptr) {
+      trace->Decision("unnest", "empty_proof", TraceOutcome::kRejected, "ancestor_barrier",
+                      {{"node_id", source_id},
+                       {"operator_kind", node->index()},
+                       {"input", step.input},
+                       {"depth", &step - above.data()}});
+    }
     return JoinBack::kLeft;  // a node whose rows depend on other rows, or that hides the value
+  }
+  if (trace != nullptr) {
+    trace->Decision("unnest", "empty_proof", TraceOutcome::kRejected, "no_rejecting_filter",
+                    {{"node_id", source_id}});
   }
   return JoinBack::kLeft;  // nothing rejects the value: an INNER join would drop outer rows
 }
@@ -8757,7 +9160,9 @@ arrow::Result<LogicalNodePtr> Unnest(const LogicalNodePtr& root, int64_t build_s
     return root;
   }
   ColumnId last_id = MaxColumnId(*root);
-  return Walker(last_id, build_side_ratio, report, trace).Walk(root);
+  return Walker(last_id, build_side_ratio, report,
+                trace != nullptr && trace->WantsDecisions() ? trace : nullptr)
+      .Walk(root);
 }
 
 }  // namespace antb1::plan

@@ -9,6 +9,8 @@
 
 namespace antb1::plan {
 
+class PlannerTrace;
+
 class RowEstimates;
 
 // A value that can be computed before matching a scalar aggregate's correlation keys.
@@ -18,8 +20,10 @@ bool CanPrecomputeScalarKey(const Expr& expr, const LogicalNodePtr& input);
 // Only Compute admits the additional integer times decimal literal proof.
 enum class JoinExpression { kCompute, kResidual, kPartial };
 // Pass the Compute's input, the JoinNode evaluating a residual or the input to a partial.
-bool CanReorderJoinExpression(const Expr& expr, const LogicalNodePtr& input, JoinExpression site,
-                              RowEstimates* estimates = nullptr);
+enum class ReorderProof { kTotal, kVolatile, kUnsafe };
+ReorderProof CheckJoinExpression(const ExprPtr& expr, const LogicalNodePtr& input,
+                                 JoinExpression site, PlannerTrace* trace,
+                                 RowEstimates* estimates = nullptr);
 
 // The first operand that may fail on an unmatched row, using one range cache.
 std::optional<std::size_t> FirstUnsafeUnmatchedOperand(std::span<const Expr* const> operands,

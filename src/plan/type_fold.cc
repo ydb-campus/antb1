@@ -5,6 +5,7 @@
 #include <optional>
 
 #include "antb1/common/narrow.h"
+#include "antb1/plan/planner_trace.h"
 #include "antb1/plan/types.h"
 
 #include "key_type.h"
@@ -49,34 +50,51 @@ bool IsNumber(LogicalType type) { return IsNumeric(type) || type == LogicalType:
 
 }  // namespace
 
-ValueType CommonValueType(ValueType a, ValueType b) {
+ValueType CommonValueType(ValueType a, ValueType b, PlannerTrace* trace) {
+  const auto result = [&](ValueType type, std::string_view reason) {
+    if (trace != nullptr && trace->WantsDecisions()) {
+      const auto id = [](ValueType t) { return t ? static_cast<int>(t->id()) : -1; };
+      const bool reduced = type && type->id() == LogicalType::kDecimal &&
+                           ((a && type->scale() < a->scale()) || (b && type->scale() < b->scale()));
+      trace->Decision("binding", "common_type",
+                      a == b ? TraceOutcome::kUnchanged : TraceOutcome::kApplied,
+                      reduced ? "decimal_scale_reduced" : reason,
+                      {{"left_type", id(a)},
+                       {"right_type", id(b)},
+                       {"result_type", id(type)},
+                       {"width", type ? type->width() : 0},
+                       {"scale", type ? type->scale() : 0}});
+    }
+    return type;
+  };
   if (!a.has_value()) {
-    return b;
+    return result(b, "null_left");
   }
   if (!b.has_value() || *a == *b) {
-    return a;
+    return result(a, !b ? "null_right" : "same_type");
   }
   const LogicalType x = *a;
   const LogicalType y = *b;
   if (x == LogicalType::kVarchar || y == LogicalType::kVarchar) {
-    return LogicalType::kVarchar;
+    return result(LogicalType::kVarchar, "varchar");
   }
   if (IsTemporal(x) && IsTemporal(y)) {
-    return LogicalType::kTimestamp;  // DATE with TIMESTAMP
+    return result(LogicalType::kTimestamp, "timestamp");  // DATE with TIMESTAMP
   }
   if (IsTemporal(x) || IsTemporal(y)) {
-    return IsTemporal(x) ? x : y;  // with a number or BOOLEAN
+    return result(IsTemporal(x) ? x : y, "temporal");  // with a number or BOOLEAN
   }
   if (x == LogicalType::kBoolean || y == LogicalType::kBoolean) {
-    return x == LogicalType::kBoolean ? y : x;  // with a number
+    return result(x == LogicalType::kBoolean ? y : x, "boolean_to_numeric");  // with a number
   }
   if (x == LogicalType::kDouble || y == LogicalType::kDouble) {
-    return LogicalType::kDouble;
+    return result(LogicalType::kDouble, "double");
   }
   if (x == LogicalType::kDecimal || y == LogicalType::kDecimal) {
-    return x == LogicalType::kDecimal ? CommonDecimal(x, y) : CommonDecimal(y, x);
+    return result(x == LogicalType::kDecimal ? CommonDecimal(x, y) : CommonDecimal(y, x),
+                  "decimal");
   }
-  return CommonInteger(x, y);
+  return result(CommonInteger(x, y), "integer");
 }
 
 bool DuckDbCaseMixes(ValueType a, ValueType b) {

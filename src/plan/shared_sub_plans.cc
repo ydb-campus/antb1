@@ -800,6 +800,7 @@ struct GroupSizeLimit {
   std::span<const ScanKeyDomain> sources;
   int64_t max_groups;
   int& remaining;
+  PlannerTrace* trace;
 
   bool Fits(const FilterNode& filter, const ScanNode* scan) const {
     std::array<PredicateDomainKey, kMaxPredicateDomainKeys> local;
@@ -814,7 +815,7 @@ struct GroupSizeLimit {
         limit = AfterScan(*sources[i].scan, sources, limit);
       }
     }
-    const auto bound = PredicateTupleBound(filter, std::span(local).first(count), remaining);
+    const auto bound = PredicateTupleBound(filter, std::span(local).first(count), remaining, trace);
     return bound.has_value() && *bound <= limit;
   }
 };
@@ -909,7 +910,7 @@ bool FitsWithUniqueBuild(const LogicalNode& input, std::span<const ScanKeyDomain
 }
 
 bool FitsSharedResult(const AggregateSize& size, int64_t columns, int& remaining,
-                      bool* require_unique_build) {
+                      bool* require_unique_build, PlannerTrace* trace) {
   if (size.grouped == nullptr) {
     return size.fixed_row_bytes <= kMaxSharedResultBytes;
   }
@@ -936,9 +937,11 @@ bool FitsSharedResult(const AggregateSize& size, int64_t columns, int& remaining
   // batch rounds each column's bitmap up to whole bytes: one byte per row and column
   // covers even a one-row batch, independently of which output columns turn out nullable.
   const int64_t refined_limit = kMaxSharedResultBytes / (size.fixed_row_bytes + columns);
-  if (CheckFilteredGroups(
-          *group.input,
-          {.keys = keys, .sources = sources, .max_groups = refined_limit, .remaining = remaining})
+  if (CheckFilteredGroups(*group.input, {.keys = keys,
+                                         .sources = sources,
+                                         .max_groups = refined_limit,
+                                         .remaining = remaining,
+                                         .trace = trace})
           .fits) {
     return true;
   }
@@ -1175,7 +1178,7 @@ LogicalNodePtr SharedConsumerFilters::GroupKeyProducer(
 namespace {
 
 bool WorthSharingResult(const SharedSubPlan& group, int& remaining, bool* require_unique_build,
-                        bool* window_result = nullptr) {
+                        bool* window_result, PlannerTrace* trace) {
   if (group.members.size() < 2 || group.widest >= group.members.size() ||
       group.columns.size() != group.members.size()) {
     return false;
@@ -1194,13 +1197,13 @@ bool WorthSharingResult(const SharedSubPlan& group, int& remaining, bool* requir
   const int64_t min_rows = 1 + ((kMinSharedRows - 1) / avoided);
   return InputRows(*widest).value_or(0) >= min_rows &&
          FitsSharedResult(*size, std::ssize(group.columns[group.widest]), remaining,
-                          size->window ? nullptr : require_unique_build);
+                          size->window ? nullptr : require_unique_build, trace);
 }
 
 }  // namespace
 
-bool WorthSharing(const SharedSubPlan& group, int& remaining) {
-  return WorthSharingResult(group, remaining, nullptr);
+bool WorthSharing(const SharedSubPlan& group, int& remaining, PlannerTrace* trace) {
+  return WorthSharingResult(group, remaining, nullptr, nullptr, trace);
 }
 
 bool WorthSharing(const SharedSubPlan& group) {
@@ -2169,7 +2172,7 @@ enum class SharingMode { kStructural, kIndependent, kSeparateStates, kDeferredDi
 std::vector<SharedSubPlan> FindSharedSubPlans(
     const LogicalPlan& plan, SharingMode mode,
     std::span<const LogicalNodePtr> accepted_members = {}, bool share_windows = true,
-    std::vector<SharedSubPlan>* deferred_windows = nullptr) {
+    std::vector<SharedSubPlan>* deferred_windows = nullptr, PlannerTrace* trace = nullptr) {
   if (plan.root == nullptr) {
     return {};
   }
@@ -2290,7 +2293,7 @@ std::vector<SharedSubPlan> FindSharedSubPlans(
           const bool fits = WorthSharingResult(
               *group, remaining,
               mode == SharingMode::kSeparateStates ? &group->require_unique_join_build : nullptr,
-              &group->window_result);
+              &group->window_result, trace);
           if (group->window_result) {
             if (!fits && deferred_windows != nullptr && std::holds_alternative<WindowNode>(*node)) {
               const auto& widest = group->members[group->widest];
@@ -2383,15 +2386,18 @@ std::vector<SharedSubPlan> SharedSubPlans(const LogicalPlan& plan) {
 
 std::vector<SharedSubPlan> MaterializableSubPlans(const LogicalPlan& plan,
                                                   bool share_filtered_groups,
-                                                  std::vector<SharedSubPlan>* deferred_windows) {
+                                                  std::vector<SharedSubPlan>* deferred_windows,
+                                                  PlannerTrace* trace) {
   return FindSharedSubPlans(
       plan, share_filtered_groups ? SharingMode::kDeferredDimension : SharingMode::kSeparateStates,
-      {}, true, deferred_windows);
+      {}, true, deferred_windows, trace);
 }
 
 std::vector<SharedSubPlan> MaterializableIndependentSubPlans(
-    const LogicalPlan& plan, std::span<const LogicalNodePtr> accepted_members, bool share_windows) {
-  return FindSharedSubPlans(plan, SharingMode::kIndependent, accepted_members, share_windows);
+    const LogicalPlan& plan, std::span<const LogicalNodePtr> accepted_members, bool share_windows,
+    PlannerTrace* trace) {
+  return FindSharedSubPlans(plan, SharingMode::kIndependent, accepted_members, share_windows,
+                            nullptr, trace);
 }
 
 }  // namespace antb1::plan

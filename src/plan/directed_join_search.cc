@@ -328,7 +328,7 @@ struct Problem {
   std::vector<JoinHyperedge> graph;
   JoinMask outputs = 0;
 
-  JoinSearchReason Prepare() {
+  JoinSearchReason Prepare(PlannerTrace* trace) {
     JoinMask padded = 0;
     for (const auto id : region.output) {
       outputs |= region.SourceOf(id).Visibility();
@@ -363,10 +363,11 @@ struct Problem {
       bool connected = !join.keys.empty();
       for (std::size_t i = 0; i < join.residual.size(); ++i) {
         const auto& expr = join.residual[i];
-        if (!IsDeterministic(expr)) {
+        const auto proof = CheckJoinExpression(expr, op.original, JoinExpression::kResidual, trace);
+        if (proof == ReorderProof::kVolatile) {
           return JoinSearchReason::kVolatileExpression;
         }
-        if (!CanReorderJoinExpression(*expr, op.original, JoinExpression::kResidual)) {
+        if (proof == ReorderProof::kUnsafe) {
           return JoinSearchReason::kUnsafeResidual;
         }
         const auto& residual = op.residuals[i];
@@ -729,12 +730,13 @@ DirectedJoinResult SearchDirectedRegion(const LogicalNodePtr& root, const JoinRe
                                         RowEstimates& estimates, int64_t build_side_ratio,
                                         DPhypLimits limits, PlannerTrace* trace) {
   DirectedJoinResult result{.root = root};
-  const auto inputs = DescribeInnerInputs(region, estimates, &result.reason);
+  const auto inputs =
+      DescribeInnerInputs(region, estimates, &result.reason, ScanFilterMode::kStrongest, trace);
   if (!inputs) {
     return result;
   }
   Problem problem{.region = region, .inputs = *inputs, .eligibility = DetectJoinConflicts(region)};
-  result.reason = problem.Prepare();
+  result.reason = problem.Prepare(trace);
   if (result.reason != JoinSearchReason::kNone) {
     return result;
   }

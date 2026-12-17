@@ -57,9 +57,15 @@ physical planning and execution. Inspect the phase to distinguish them.
 | Question | Phase | Rules to inspect |
 | --- | --- | --- |
 | Where did this predicate go? | `binding` | `fold_constant`, `fold_cast`, `factor_or`, `route_predicate`, `route_outer_on` |
+| Why did the comparison change? | `binding` | `number_kind`, `common_type`, `integer_range`, `move_guard`, `implied_list` |
+| Did arithmetic fold or stay for execution? | `arithmetic` | `constant_order`, `arithmetic_fold`, `identity` |
+| Which subquery did the binder build or reuse? | `binding` | `subquery_shape`, `subquery_kind`, `subquery_reuse`, `subquery_build` |
 | Why that initial join order? | `binding` | `order_policy`, `initial_order`, `join_step`, `refine_build`, `rebind_dpccp` |
 | What supported the estimate? | `statistics` | `input_rows`, `predicate_rows`, `key_domain`, `key_overlap` |
 | What replaced the correlated subquery? | `unnest` | `dependent_join`, `membership`, `join_back`, `rollback`, `unnest_refusal` |
+| Which proof allowed the replacement? | `unnest` | `descent`, `lift_conjunct`, `empty_proof`, `key_restriction`, `unnest_proof` |
+| Why was a UNION arm retained? | `rewrite` | `push_union`, `arm_proof`, `branch_truth`, `union_branch`, `empty_union` |
+| What stopped filter movement? | `rewrite` | `group_predicate`, `key_safety`, `compute_domain`, `propagate_key` |
 | Why did an input disappear or shrink? | `rewrite` | `metadata_count`, `union_branch`, `scan_columns`, `group_filter`, `dependent_keys` |
 | Why did a join move or change kind? | `rewrite` | `left_to_inner`, `anti_join`, `reassociate_left`, `reassociate_anti`, `preserve_output` |
 | Was the region eligible and did it win? | `dphyp` | `barrier`, `enumerator`, `region` |
@@ -72,6 +78,29 @@ physical planning and execution. Inspect the phase to distinguish them.
 For example, a positive `reassociate_anti` decision compares `probes_before` with `probes_after`. A later
 memory failure can still switch execution to a saved tree. Check the execution runs before attributing
 the measured rows to the rewritten join. A part retry increments the count within one run.
+
+### Follow a folded comparison through unnesting
+
+This synthetic query exercises a fractional integer comparison, a correlated EXISTS and multiplication by
+zero. Export it without a rule filter to keep all three decisions in order.
+
+```sh
+pixi run antb1 explain --table t=build/dev/fixtures/edge.parquet \
+  -c "SELECT a.i32 * 0 FROM t a WHERE a.i32 > 121617.5 AND EXISTS (SELECT 1 FROM t c WHERE c.i32=a.i32)" \
+  --trace decisions --trace-plans changed --trace-out folded.jsonl
+```
+
+1. During binding, `integer_range` reports `ceiling`. The comparison now includes the next integer.
+   The event omits the original literal and the rounded bound.
+2. At step 1, `unnest_strategy` reports `lift_exists`. Follow the dependent join's node ID to
+   `unnest_proof` to check that the replacement preserved the output and closed the right input.
+3. At step 10, `identity` reports `zero_preserves_null`. The expression still evaluates its operand
+   and returns NULL for a NULL input. The surrounding `rewrite.arithmetic` event identifies the
+   expression by its zero-based index within the node. Arithmetic rules can also run during binding.
+
+For a rejected `preserve_output` decision, `node_id` identifies the retained root and
+`evidence.candidate_id` references the discarded snapshot when captured. A zero value means there
+is no snapshot link. The logical pass still ends on the retained tree.
 
 ## Compare traces with DuckDB
 

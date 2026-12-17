@@ -2,10 +2,12 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <string_view>
 #include <utility>
 #include <variant>
 #include <vector>
 
+#include "antb1/plan/planner_trace.h"
 #include "antb1/sql/ast.h"
 
 #include "relation_count.h"
@@ -117,7 +119,7 @@ bool SameKind(const std::vector<const sql::Expr*>& values) {
 void DeriveImpliedInLists(const std::vector<std::vector<const sql::Expr*>>& per_branch,
                           const std::vector<const sql::Expr*>& already,
                           std::vector<sql::Box<sql::Expr>>& owned,
-                          std::vector<FactoredConjunct>& out) {
+                          std::vector<FactoredConjunct>& out, PlannerTrace* trace) {
   std::vector<Constrained> candidates;
   // The first branch's columns are the only ones that can be constrained by every branch.
   for (const sql::Expr* conjunct : per_branch.front()) {
@@ -142,7 +144,17 @@ void DeriveImpliedInLists(const std::vector<std::vector<const sql::Expr*>>& per_
       candidates.push_back({.column = column, .values = {}});
     }
   }
+  std::size_t ordinal = 0;
   for (Constrained& candidate : candidates) {
+    ++ordinal;
+    const auto record = [&](std::string_view reason, std::size_t distinct = 0) {
+      if (trace != nullptr) {
+        trace->Decision(
+            "binding", "implied_list",
+            distinct != 0 ? TraceOutcome::kApplied : TraceOutcome::kRejected, reason,
+            {{"candidate", ordinal}, {"branches", per_branch.size()}, {"distinct", distinct}});
+      }
+    };
     bool every_branch = true;
     for (const std::vector<const sql::Expr*>& branch : per_branch) {
       const std::size_t before = candidate.values.size();
@@ -159,6 +171,9 @@ void DeriveImpliedInLists(const std::vector<std::vector<const sql::Expr*>>& per_
       }
     }
     if (!every_branch || candidate.values.size() < 2 || !SameKind(candidate.values)) {
+      const std::string_view incompatible =
+          candidate.values.size() < 2 ? "single_value" : "mixed_kinds";
+      record(every_branch ? incompatible : "missing_bound");
       continue;
     }
     // Deduplicate, keeping the written order so that the derived list is deterministic.
@@ -176,6 +191,7 @@ void DeriveImpliedInLists(const std::vector<std::vector<const sql::Expr*>>& per_
       }
     }
     if (derived.list.size() < 2) {
+      record("single_value");
       continue;  // every branch allows the same single value: the shared-conjunct path has it
     }
     // The element may already hold this conjunct, either because the writer wrote it or because
@@ -186,10 +202,12 @@ void DeriveImpliedInLists(const std::vector<std::vector<const sql::Expr*>>& per_
     };
     if (std::ranges::any_of(already, equal) ||
         std::ranges::any_of(out, [&equal](const FactoredConjunct& c) { return equal(c.expr); })) {
+      record("already_present");
       continue;
     }
+    record("all_branches", derived.list.size());
     owned.emplace_back(as_expr);
-    out.push_back({.expr = &*owned.back()});
+    out.push_back({.expr = &*owned.back(), .implied = true});
   }
 }
 
@@ -215,7 +233,7 @@ std::vector<const sql::Expr*> Conjuncts(const std::vector<sql::Expr>& predicate)
 
 void FactorSharedConjuncts(const sql::Expr& element, const std::vector<const sql::Expr*>& siblings,
                            std::vector<sql::Box<sql::Expr>>& owned,
-                           std::vector<FactoredConjunct>& out) {
+                           std::vector<FactoredConjunct>& out, PlannerTrace* trace) {
   std::vector<const sql::Expr*> flat;
   Conjuncts(element, flat);
   for (const sql::Expr* conjunct : flat) {
@@ -248,7 +266,7 @@ void FactorSharedConjuncts(const sql::Expr& element, const std::vector<const sql
     }
     if (shared.empty()) {
       out.push_back({.expr = conjunct});  // nothing to factor: the OR stands as it is
-      DeriveImpliedInLists(per_branch, siblings, owned, out);
+      DeriveImpliedInLists(per_branch, siblings, owned, out, trace);
       continue;
     }
     // What is left of each branch: its conjuncts that are not shared.
@@ -279,7 +297,7 @@ void FactorSharedConjuncts(const sql::Expr& element, const std::vector<const sql
     }
     owned.emplace_back(std::move(folded));
     out.push_back({.expr = &*owned.back()});
-    DeriveImpliedInLists(rest, siblings, owned, out);
+    DeriveImpliedInLists(rest, siblings, owned, out, trace);
   }
 }
 

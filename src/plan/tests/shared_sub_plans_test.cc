@@ -24,6 +24,7 @@
 
 #include "../predicate_domain.h"
 #include "plan_test_util.h"
+#include "trace_test_util.h"
 
 namespace antb1::plan {
 namespace {
@@ -1186,13 +1187,22 @@ TEST(SharedSubPlansTest, RequiresTheWholeDisjunctionWithinThePlanningBudget) {
     ASSERT_NE(filter, nullptr) << Explain(*bound);
     const std::vector keys{
         PredicateDomainKey{.id = project->columns.front().id, .max_values = std::nullopt}};
+    testing::TraceRecorder sink;
+    PlannerTrace trace(sink);
+    trace.Start();
     int budget = 2;
-    EXPECT_EQ(PredicateTupleBound(*filter, keys, budget), std::nullopt);
+    EXPECT_EQ(PredicateTupleBound(*filter, keys, budget, &trace), std::nullopt);
+    EXPECT_NE(sink.Find("domain_bound", "budget_exhausted"), nullptr);
     EXPECT_EQ(budget, 0);
     budget = kPredicateDomainNodeBudget;
-    EXPECT_EQ(PredicateTupleBound(*filter, keys, budget),
+    EXPECT_EQ(PredicateTupleBound(*filter, keys, budget, &trace),
               restrict_both_arms ? std::optional<int64_t>(3) : std::nullopt)
         << Explain(*bound);
+    trace.Finish(true);
+    EXPECT_NE(sink.Find("domain_bound", restrict_both_arms ? "tighter_bound" : "no_reduction"),
+              nullptr);
+    EXPECT_NE(sink.Find("domain_key", "restricted"), nullptr);
+    EXPECT_NE(sink.Find("domain_combine", "union_of_arms"), nullptr);
   }
 }
 

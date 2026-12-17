@@ -67,6 +67,7 @@ JoinSearchReason OpaqueInputReason(const LogicalNode& node) {
 struct InputBuilder {
   RowEstimates& estimates;
   JoinSearchReason& reason;
+  PlannerTrace* trace;
   ScanFilterMode filters = ScanFilterMode::kStrongest;
   InnerInputs out;
   std::set<ColumnId> keys;
@@ -140,10 +141,11 @@ struct InputBuilder {
     std::vector<std::pair<ColumnId, ColumnId>> copies;
     for (std::size_t i = 0; i < compute->exprs.size(); ++i) {
       const auto& expr = compute->exprs[i];
-      if (!IsDeterministic(expr)) {
+      const auto proof = CheckJoinExpression(expr, compute->input, JoinExpression::kCompute, trace);
+      if (proof == ReorderProof::kVolatile) {
         return Reject(JoinSearchReason::kVolatileExpression);
       }
-      if (!CanReorderJoinExpression(*expr, compute->input, JoinExpression::kCompute)) {
+      if (proof == ReorderProof::kUnsafe) {
         return Reject(JoinSearchReason::kUnsafeCompute);
       }
       CollectColumnIds(*expr, reads);
@@ -298,12 +300,16 @@ LogicalNodePtr InnerInputs::Restore(const JoinRegion& region, const LogicalNodeP
 }
 
 std::optional<InnerInputs> DescribeInnerInputs(const JoinRegion& region, RowEstimates& estimates,
-                                               JoinSearchReason* reason, ScanFilterMode filters) {
+                                               JoinSearchReason* reason, ScanFilterMode filters,
+                                               PlannerTrace* trace) {
   JoinSearchReason local = JoinSearchReason::kNone;
   auto& why = reason != nullptr ? *reason : local;
   why = JoinSearchReason::kNone;
-  InputBuilder builder{
-      .estimates = estimates, .reason = why, .filters = filters, .reads = region.output};
+  InputBuilder builder{.estimates = estimates,
+                       .reason = why,
+                       .trace = trace,
+                       .filters = filters,
+                       .reads = region.output};
   std::vector<const JoinNode*> scalars(region.inputs.size());
   for (const auto& op : region.joins) {
     const auto& join = op.node();

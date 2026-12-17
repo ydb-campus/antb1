@@ -189,7 +189,7 @@ struct InnerGraph {
     }
   }
 
-  JoinSearchReason Collect() {
+  JoinSearchReason Collect(PlannerTrace* trace) {
     for (const RegionJoin& op : region.joins) {
       const auto& join = op.node();
       for (std::size_t i = 0; i < op.keys.size(); ++i) {
@@ -203,10 +203,11 @@ struct InnerGraph {
       }
       for (std::size_t i = 0; i < op.residuals.size(); ++i) {
         const auto& expr = join.residual[i];
-        if (!IsDeterministic(expr)) {
+        const auto proof = CheckJoinExpression(expr, op.original, JoinExpression::kResidual, trace);
+        if (proof == ReorderProof::kVolatile) {
           return JoinSearchReason::kVolatileExpression;
         }
-        if (!CanReorderJoinExpression(*expr, op.original, JoinExpression::kResidual)) {
+        if (proof == ReorderProof::kUnsafe) {
           return JoinSearchReason::kUnsafeResidual;
         }
         const auto id = op.residuals[i].predicate;
@@ -712,12 +713,12 @@ InnerJoinResult SearchInnerRegion(const LogicalNodePtr& root, JoinRegion& region
   NumberForSearch(region);
   const auto filters =
       region.joins.size() > 1 ? ScanFilterMode::kDistinctDomains : ScanFilterMode::kStrongest;
-  const auto inputs = DescribeInnerInputs(region, estimates, &result.reason, filters);
+  const auto inputs = DescribeInnerInputs(region, estimates, &result.reason, filters, trace);
   if (!inputs) {
     return result;
   }
   InnerGraph g{.region = region, .inputs = *inputs};
-  result.reason = g.Collect();
+  result.reason = g.Collect(trace);
   if (result.reason != JoinSearchReason::kNone) {
     return result;
   }

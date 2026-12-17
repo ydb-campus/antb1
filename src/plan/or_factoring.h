@@ -12,6 +12,8 @@
 
 namespace antb1::plan {
 
+class PlannerTrace;
+
 // The conjuncts of a predicate, with parenthesized AND chains flattened; appended to `out`.
 void Conjuncts(const sql::Expr& expr, std::vector<const sql::Expr*>& out);
 
@@ -23,6 +25,7 @@ struct FactoredConjunct {
   const sql::Expr* expr;
   // An OR the shared conjuncts imply, kept only so that the caller can bind it: see below.
   bool bind_only = false;
+  bool implied = false;  // A redundant IN constraint implied by every OR branch.
 };
 
 // The conjuncts of `element` with the conjuncts every branch of a top-level OR shares factored out,
@@ -54,6 +57,6 @@ struct FactoredConjunct {
 // derived conjunct becomes an element of its own.
 void FactorSharedConjuncts(const sql::Expr& element, const std::vector<const sql::Expr*>& siblings,
                            std::vector<sql::Box<sql::Expr>>& owned,
-                           std::vector<FactoredConjunct>& out);
+                           std::vector<FactoredConjunct>& out, PlannerTrace* trace = nullptr);
 
 }  // namespace antb1::plan

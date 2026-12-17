@@ -25,6 +25,8 @@
 
 namespace antb1::plan {
 
+class PlannerTrace;
+
 // The limit itself is kMaxRelations, from join_graph.h: a count that reaches it stops the walk
 // rather than expanding the rest.
 
@@ -41,7 +43,8 @@ struct RelationOverflow {
 
 // The relations `block` expands to, saturated at kMaxRelations + 1; `std::nullopt` when the count
 // stays within the limit. `block` is the outermost block, whose own WITH list is in scope for it.
-std::optional<RelationOverflow> RelationsExceedLimit(const sql::SelectStatement& block);
+std::optional<RelationOverflow> RelationsExceedLimit(const sql::SelectStatement& block,
+                                                     PlannerTrace* trace = nullptr);
 
 // The relations `block` expands to, for tests and for the overflow search: saturated at
 // kMaxRelations + 1, so a result of kMaxRelations + 1 means "at least that many".
@@ -62,7 +65,8 @@ struct ReachableBlock {
 // and a compound's branches come before the compound (ADR 0036), whose own clauses follow them, so
 // a check over the result reports at the first unsupported construct in query order. Pure name
 // matching, like the count, so a check over the result runs before anything resolves.
-std::vector<ReachableBlock> ReachableBlocks(const sql::SelectStatement& block);
+std::vector<ReachableBlock> ReachableBlocks(const sql::SelectStatement& block,
+                                            PlannerTrace* trace = nullptr);
 
 // Whether `expr` holds a subquery expression, its IN operand included; not inside a nested query's
 // block, which is a block of its own.

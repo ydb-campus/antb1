@@ -4403,7 +4403,8 @@ OperatorResult BuildUnconditionalPlan(const plan::LogicalPlan& plan, ProfileNode
           }
         }
       }
-      for (const auto& group : plan::MaterializableIndependentSubPlans(plan, accepted_members)) {
+      for (const auto& group : plan::MaterializableIndependentSubPlans(
+               plan, accepted_members, /*share_windows=*/true, trace)) {
         ARROW_RETURN_NOT_OK(add_group(group));
       }
     }
@@ -4503,7 +4504,7 @@ arrow::Result<std::unique_ptr<Operator>> BuildPhysicalPlan(const plan::LogicalPl
   }
   std::vector<plan::SharedSubPlan> deferred_windows;
   const auto groups =
-      plan::MaterializableSubPlans(plan, /*share_filtered_groups=*/false, &deferred_windows);
+      plan::MaterializableSubPlans(plan, /*share_filtered_groups=*/false, &deferred_windows, trace);
   if (std::ranges::any_of(groups,
                           [](const auto& group) { return group.combined_producer != nullptr; })) {
     const bool require_unique_order = std::ranges::any_of(groups, [](const auto& group) {

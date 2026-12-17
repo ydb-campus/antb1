@@ -16,6 +16,7 @@
 #include "antb1/plan/types.h"
 
 #include "plan_test_util.h"
+#include "trace_test_util.h"
 
 namespace antb1::plan {
 namespace {
@@ -154,8 +155,13 @@ TEST(UnionBranchesTest, WidensAConstantAsTheBindersCastsDo) {
                          .constants = {c.constant},
                          .ids = {ColumnId{10}},
                          .span = {}});
-    const std::optional<Constant> found =
-        ConstantColumn(Cast(project, ColumnId{10}, c.constant.type, c.to, 20), ColumnId{20});
+    testing::TraceRecorder sink;
+    PlannerTrace trace(sink);
+    trace.Start();
+    const std::optional<Constant> found = ConstantColumn(
+        Cast(project, ColumnId{10}, c.constant.type, c.to, 20), ColumnId{20}, &trace);
+    trace.Finish(true);
+    EXPECT_NE(sink.Find("arm_proof", "exact_widening"), nullptr);
     ASSERT_TRUE(found.has_value());
     const Constant value = found.value_or(Constant{});
     EXPECT_EQ(value.type, c.to);
@@ -357,8 +363,21 @@ TEST(UnionBranchesTest, AUnionWithNoBranchLeftReadsNothing) {
   UnionAllNode node = ThreeBranches();
   node.inputs.pop_back();
   node.columns.pop_back();
+  testing::TraceRecorder sink;
+  PlannerTrace trace(sink);
+  trace.Start();
   const LogicalNodePtr rewritten = FilterIntoUnionBranches(
-      Node(FilterNode{.input = Node(node), .predicates = {TagIs(CompareOp::kEq, "z")}}));
+      Node(FilterNode{.input = Node(node), .predicates = {TagIs(CompareOp::kEq, "z")}}), nullptr,
+      &trace);
+  EXPECT_EQ(FilterIntoUnionBranches(rewritten, nullptr, &trace), rewritten);
+  trace.Finish(true);
+  EXPECT_NE(sink.Find("push_union", "mapped_columns"), nullptr);
+  EXPECT_NE(sink.Find("push_union", "constant_predicate"), nullptr);
+  EXPECT_NE(sink.Find("arm_proof", "projected_constant"), nullptr);
+  const auto* truth = sink.Find("branch_truth", "comparison");
+  ASSERT_NE(truth, nullptr);
+  EXPECT_EQ(testing::Fact(*truth, "never"), 1);
+  EXPECT_NE(sink.Find("empty_union", "preserve_schema"), nullptr);
   const auto& filter = std::get<FilterNode>(*rewritten);
   ASSERT_EQ(filter.predicates.size(), 1U);
   EXPECT_EQ(filter.predicates[0].kind, Predicate::Kind::kFalse);

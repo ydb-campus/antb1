@@ -11,6 +11,8 @@
 
 namespace antb1::plan {
 
+class PlannerTrace;
+
 // A physical producer reads by position, even if a hand-built plan attaches a different id.
 inline bool ReadsSlot(const BoundColumn& column, std::span<const ColumnId> ids) {
   const auto slot = TryNarrow<std::size_t>(column.index);
@@ -40,6 +42,6 @@ inline constexpr int kPredicateDomainNodeBudget = 64;
 // leaves the estimate unchanged.
 std::optional<int64_t> PredicateTupleBound(const FilterNode& filter,
                                            std::span<const PredicateDomainKey> keys,
-                                           int& remaining_nodes);
+                                           int& remaining_nodes, PlannerTrace* trace = nullptr);
 
 }  // namespace antb1::plan

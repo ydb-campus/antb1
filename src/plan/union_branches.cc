@@ -112,18 +112,30 @@ std::optional<Predicate> InBranch(const UnionAllNode& node, std::size_t branch,
 // Whether the pass may move `filter`'s predicates into `node`'s branches: every predicate reads
 // columns the union outputs, and none is a FALSE (which already reads nothing above the union, and
 // which the pass's own output for a union whose every branch is ruled out holds).
-bool Movable(const FilterNode& filter, const UnionAllNode& node) {
+bool Movable(const FilterNode& filter, const UnionAllNode& node, PlannerTrace* trace) {
+  const auto record = [&](bool allowed, std::string_view reason) {
+    if (trace != nullptr && trace->WantsDecisions()) {
+      trace->Decision(
+          "rewrite", "push_union", allowed ? TraceOutcome::kApplied : TraceOutcome::kRejected,
+          reason,
+          {{"node_id", trace->NodeId(filter.input)}, {"predicates", filter.predicates.size()}});
+    }
+    return allowed;
+  };
   if (filter.predicates.empty() || node.inputs.empty() ||
       node.columns.size() != node.inputs.size()) {
-    return false;
+    return record(false, "missing_inputs_or_predicates");
   }
-  return std::ranges::all_of(filter.predicates, [&node](const Predicate& predicate) {
+  for (const Predicate& predicate : filter.predicates) {
     if (predicate.kind == Predicate::Kind::kFalse || !predicate.column.has_value()) {
-      return false;
+      return record(false, "constant_predicate");
     }
-    return PositionOf(node.ids, predicate.column->id).has_value() &&
-           (!predicate.other.has_value() || PositionOf(node.ids, predicate.other->id).has_value());
-  });
+    if (!PositionOf(node.ids, predicate.column->id) ||
+        (predicate.other && !PositionOf(node.ids, predicate.other->id))) {
+      return record(false, "unmapped_column");
+    }
+  }
+  return record(true, "mapped_columns");
 }
 
 LogicalNodePtr IntoBranches(const FilterNode& filter, const UnionAllNode& node, bool* pruned,
@@ -134,7 +146,7 @@ LogicalNodePtr IntoBranches(const FilterNode& filter, const UnionAllNode& node, 
     std::vector<Predicate> kept;
     bool ruled_out = false;
     for (const Predicate& predicate : filter.predicates) {
-      const BranchTruth truth = TruthInBranch(node, k, predicate);
+      const BranchTruth truth = TruthInBranch(node, k, predicate, trace);
       if (truth == BranchTruth::kNever) {
         ruled_out = true;
         break;
@@ -148,7 +160,7 @@ LogicalNodePtr IntoBranches(const FilterNode& filter, const UnionAllNode& node, 
       }
       kept.push_back(*std::move(moved));
     }
-    if (trace != nullptr) {
+    if (trace != nullptr && trace->WantsDecisions()) {
       const std::string_view kept_reason = kept.empty() ? "always_true" : "residual_filter";
       trace->Decision("rewrite", "union_branch", TraceOutcome::kApplied,
                       ruled_out ? "never_true" : kept_reason,
@@ -173,6 +185,12 @@ LogicalNodePtr IntoBranches(const FilterNode& filter, const UnionAllNode& node, 
     inputs.push_back(FilterIntoUnionBranches(input, pruned, trace));
     columns.push_back(node.columns[k]);
   }
+  if (trace != nullptr && trace->WantsDecisions()) {
+    trace->Decision("rewrite", "empty_union",
+                    inputs.empty() ? TraceOutcome::kApplied : TraceOutcome::kSkipped,
+                    inputs.empty() ? "preserve_schema" : "surviving_arms",
+                    {{"node_id", trace->NodeId(filter.input)}, {"survivors", inputs.size()}});
+  }
   if (inputs.empty()) {
     UnionAllNode first{.inputs = {FilterIntoUnionBranches(node.inputs.front(), pruned, trace)},
                        .columns = {node.columns.front()},
@@ -192,7 +210,15 @@ LogicalNodePtr IntoBranches(const FilterNode& filter, const UnionAllNode& node, 
 
 }  // namespace
 
-std::optional<Constant> ConstantColumn(const LogicalNodePtr& node, ColumnId id) {
+std::optional<Constant> ConstantColumn(const LogicalNodePtr& node, ColumnId id,
+                                       PlannerTrace* trace) {
+  const auto record = [&](bool proved, std::string_view reason) {
+    if (trace != nullptr && trace->WantsDecisions()) {
+      trace->Decision("rewrite", "arm_proof",
+                      proved ? TraceOutcome::kApplied : TraceOutcome::kRejected, reason,
+                      {{"node_id", trace->NodeId(node)}, {"column", std::to_underlying(id)}});
+    }
+  };
   if (node == nullptr) {
     return std::nullopt;
   }
@@ -201,17 +227,18 @@ std::optional<Constant> ConstantColumn(const LogicalNodePtr& node, ColumnId id) 
         using T = std::decay_t<decltype(n)>;
         if constexpr (std::is_same_v<T, FilterNode> || std::is_same_v<T, SortNode> ||
                       std::is_same_v<T, LimitNode>) {
-          return ConstantColumn(n.input, id);
+          return ConstantColumn(n.input, id, trace);
         } else if constexpr (std::is_same_v<T, ComputeNode>) {
           const std::optional<std::size_t> at = PositionOf(n.ids, id);
           if (!at.has_value()) {
-            return ConstantColumn(n.input, id);
+            return ConstantColumn(n.input, id, trace);
           }
           if (*at >= n.exprs.size() || n.exprs[*at] == nullptr) {
             return std::nullopt;
           }
           const Expr& expr = *n.exprs[*at];
           if (const auto* constant = std::get_if<ConstantExpr>(&expr.node)) {
+            record(true, "computed_constant");
             return constant->value;  // the NULL item of a branch (ADR 0037's NL3), for one
           }
           const auto* cast = std::get_if<CastExpr>(&expr.node);
@@ -223,17 +250,20 @@ std::optional<Constant> ConstantColumn(const LogicalNodePtr& node, ColumnId id) 
             return std::nullopt;
           }
           // Widen admits only an exact widening of the operand's type.
-          const std::optional<Constant> from = ConstantColumn(n.input, column->id);
+          const std::optional<Constant> from = ConstantColumn(n.input, column->id, trace);
           if (!from.has_value() || from->type != cast->operand->type) {
             return std::nullopt;
           }
-          return Widen(*from, expr.type);
+          auto widened = Widen(*from, expr.type);
+          record(widened.has_value(), widened ? "exact_widening" : "unsafe_cast");
+          return widened;
         } else if constexpr (std::is_same_v<T, ProjectNode>) {
           const std::optional<std::size_t> at = PositionOf(n.ids, id);
           if (!at.has_value() || *at >= n.constants.size() || *at >= n.columns.size() ||
               !n.constants[*at].has_value() || n.constants[*at]->type != n.columns[*at].type) {
             return std::nullopt;
           }
+          record(true, "projected_constant");
           return n.constants[*at];
         } else if constexpr (std::is_same_v<T, ScanNode> || std::is_same_v<T, AggregateNode> ||
                              std::is_same_v<T, GroupAggregateNode> ||
@@ -250,8 +280,8 @@ std::optional<Constant> ConstantColumn(const LogicalNodePtr& node, ColumnId id) 
       *node);
 }
 
-BranchTruth TruthInBranch(const UnionAllNode& node, std::size_t branch,
-                          const Predicate& predicate) {
+BranchTruth TruthInBranch(const UnionAllNode& node, std::size_t branch, const Predicate& predicate,
+                          PlannerTrace* trace) {
   if (branch >= node.inputs.size() || branch >= node.columns.size()) {
     return BranchTruth::kUnknown;
   }
@@ -265,13 +295,22 @@ BranchTruth TruthInBranch(const UnionAllNode& node, std::size_t branch,
       return std::nullopt;
     }
     const BoundColumn& source = node.columns[branch][*at];
-    std::optional<Constant> value = ConstantColumn(node.inputs[branch], source.id);
+    std::optional<Constant> value = ConstantColumn(node.inputs[branch], source.id, trace);
     if (!value.has_value() || value->type != source.type) {
+      if (trace != nullptr && trace->WantsDecisions()) {
+        trace->Decision("rewrite", "arm_proof", TraceOutcome::kRejected,
+                        value ? "type_mismatch" : "no_constant",
+                        {{"node_id", trace->NodeId(node.inputs[branch])},
+                         {"branch", branch},
+                         {"column", std::to_underlying(source.id)}});
+      }
       return std::nullopt;
     }
     return value;
   };
-  return TruthOver(predicate, constant_of(predicate.column), constant_of(predicate.other));
+  const auto value = constant_of(predicate.column);
+  const auto other = constant_of(predicate.other);
+  return TruthOver(predicate, value, other, trace);
 }
 
 LogicalNodePtr FilterIntoUnionBranches(const LogicalNodePtr& root, bool* pruned,
@@ -282,7 +321,7 @@ LogicalNodePtr FilterIntoUnionBranches(const LogicalNodePtr& root, bool* pruned,
   if (const auto* filter = std::get_if<FilterNode>(root.get());
       filter != nullptr && filter->input != nullptr) {
     if (const auto* node = std::get_if<UnionAllNode>(filter->input.get());
-        node != nullptr && Movable(*filter, *node)) {
+        node != nullptr && Movable(*filter, *node, trace)) {
       if (LogicalNodePtr rewritten = IntoBranches(*filter, *node, pruned, trace);
           rewritten != nullptr) {
         return rewritten;

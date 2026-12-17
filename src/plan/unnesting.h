@@ -51,7 +51,8 @@ struct Ancestor {
 // `above`: the nodes from the plan's root down to the dependent join's parent, root first.
 // `values`: each column the dependent join appends, with its empty value.
 JoinBack ProveJoinBack(std::span<const Ancestor> above,
-                       const std::map<ColumnId, EmptyValue>& values);
+                       const std::map<ColumnId, EmptyValue>& values, PlannerTrace* trace = nullptr,
+                       uint64_t source_id = 0);
 
 // The proof's verdict for each dependent join that appends its right input's row, in the order the
 // pass met them: the join back each got (ADR 0041's SQ6).

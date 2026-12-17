@@ -13,6 +13,8 @@
 
 namespace antb1::plan {
 
+class PlannerTrace;
+
 // The wider signed type of two integer types, where USMALLINT with SMALLINT is BIGINT and with a
 // wider type that type (ADR 0021).
 LogicalType CombineIntegers(LogicalType a, LogicalType b);
@@ -25,7 +27,7 @@ LogicalType DecimalOfInteger(LogicalType type);
 // exact widening reaches it from each (ADR 0022's join keys); std::nullopt otherwise, and the
 // equality then stays a residual. DOUBLE never has one, by decision: its comparison is not exact.
 // BOOLEAN is defensive, mirroring exec's own Invalid: no condition is a comparison operand.
-std::optional<LogicalType> KeyType(LogicalType a, LogicalType b);
+std::optional<LogicalType> KeyType(LogicalType a, LogicalType b, PlannerTrace* trace = nullptr);
 
 // `expr` cast to `type`, or `expr` itself when it already has that type.
 ExprPtr WidenTo(const ExprPtr& expr, LogicalType type);
