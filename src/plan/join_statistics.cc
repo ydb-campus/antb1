@@ -830,10 +830,12 @@ std::optional<int64_t> GroupCountFromDomains(std::span<const std::optional<int64
     if (!domain.has_value()) {
       return result("unknown_domain", std::nullopt);
     }
-    product = MultiplyEstimate(product, std::max<int64_t>(*domain, 1));
+    const auto factor = std::max<int64_t>(*domain, 1);
+    product = MultiplyEstimate(product, factor);
     if (trace != nullptr) {
-      trace->Decision("statistics", "group_key", TraceOutcome::kApplied, "estimated_domain",
-                      {{"domain", *domain}, {"groups", SaturatedEstimate(product)}});
+      trace->Decision(
+          "statistics", "group_key", TraceOutcome::kApplied, "estimated_domain",
+          {{"domain", *domain}, {"factor", factor}, {"groups", SaturatedEstimate(product)}});
     }
   }
   const int64_t groups = SaturatedEstimate(product);

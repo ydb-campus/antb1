@@ -107,6 +107,16 @@ For a rejected `preserve_output` decision, `node_id` identifies the retained roo
 `evidence.candidate_id` references the discarded snapshot when captured. A zero value means there
 is no snapshot link. The logical pass still ends on the retained tree.
 
+### Read a group estimate
+
+For `statistics.group_key` with reason `estimated_domain`, `domain` is the estimated number of
+distinct non-null values. Multiply the running product by `factor` to get `groups`. A key with
+only NULLs has domain zero and contributes a factor of one. For example, domains of three and
+zero give three groups before the input row cap in `statistics.group_rows`.
+
+When `statistics.operator_rows` reports `evidence.node_id` of zero, the estimator received a root
+by reference and has no node link for it. The row estimate is still in the event.
+
 ### Explain a join order under a memory limit
 
 Start with `--trace decisions` and find the region at step 15. To isolate the final comparison,
@@ -121,6 +131,8 @@ in the unfiltered recording to see where the extra 16 bytes came from.
 1. Compare `cost.inner_step` events for `input` and `reconstructed`. Each adds `step_cost` to both
    child costs. The preceding `cost.work` breaks down the charge in rows or bytes. For a directed join,
    inspect `directed_work` and `directed_build` for the operator's charges and build restrictions.
+   A restriction can agree with the proposed side. Compare `proposed_left` and `build_left` to see
+   whether it changed the choice.
 2. Check `cost.peak_memory` on the same split. Its reason identifies the stage that set the peak.
    A child can retain memory after its peak has passed. Check which bytes overlap the next build
    or the probe window before adding estimates from different steps.
@@ -129,8 +141,12 @@ in the unfiltered recording to see where the extra 16 bytes came from.
    `cost.memory_dominance` explains when one partial order can replace another. A work-only search
    compares splits directly in `dphyp.memo`. Check `cost.memory_bound` and `cost.reprice` for shortcuts.
 
-Search and execution can use different cardinalities. `subset_key` and `subset_input` show how
-independent keys contribute to a subset estimate. `join_rows` uses the strongest crossing divisor
+Each cost model emits `subset_key`, `subset_input` and `subset_rows` only when it first computes
+a subset. With `--trace decisions`, you can see those calculations when pricing the input or
+rebuilding the winner. If candidate search already filled the cache, reconstruction reuses the
+estimate silently. Use `--trace search` to see how DPhyp or DPccp priced the candidates.
+
+Search and execution can use different cardinalities. `join_rows` uses the strongest crossing divisor
 for one executable join. Its `a_column` and `b_column` follow the stored edge even when a candidate
 swaps left and right. A uniform estimate uses one representative key. No raw key values are recorded.
 

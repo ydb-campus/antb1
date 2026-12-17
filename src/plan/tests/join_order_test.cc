@@ -709,6 +709,36 @@ TEST(JoinOrderTest, RowsOfRelationsAndSubPlans) {
   EXPECT_EQ(RowEstimates{}.Rows(sub), std::optional<int64_t>(1));
 }
 
+TEST(RowEstimatesTest, TracesAllNullGroupKeyAsAFactorOfOne) {
+  const auto table = std::make_shared<FakeTable>(testing::AllTypesSchema(), 10);
+  table->WithParts({10})
+      .WithStats(0, 0, {.min = 1, .max = 3, .rows = 10})
+      .WithStats(0, 1, {.null_count = 10, .rows = 10});
+  const std::vector keys{ColumnId{1}, ColumnId{2}};
+  const LogicalNode scan = ScanNode{.table = table, .fields = {0, 1}, .ids = keys};
+  EXPECT_EQ(DistinctValues(scan, keys), 3);
+
+  testing::TraceRecorder sink;
+  PlannerTrace trace(sink);
+  trace.Start();
+  EXPECT_EQ(DistinctValues(scan, keys, &trace), 3);
+  trace.Finish(true);
+
+  std::vector<const TraceEvent*> factors;
+  for (const auto& event : sink.events) {
+    if (event.rule == "group_key" && event.reason == "estimated_domain") {
+      factors.push_back(&event);
+    }
+  }
+  ASSERT_EQ(factors.size(), 2U);
+  EXPECT_EQ(testing::Fact(*factors[0], "domain"), 3);
+  EXPECT_EQ(testing::Fact(*factors[0], "factor"), 3);
+  EXPECT_EQ(testing::Fact(*factors[0], "groups"), 3);
+  EXPECT_EQ(testing::Fact(*factors[1], "domain"), 0);
+  EXPECT_EQ(testing::Fact(*factors[1], "factor"), 1);
+  EXPECT_EQ(testing::Fact(*factors[1], "groups"), 3);
+}
+
 TEST(JoinOrderTest, GroupEstimatesDistinguishAliasesFromRepeatedScanOccurrences) {
   const auto table = std::make_shared<FakeTable>(testing::AllTypesSchema(), 100);
   table->WithParts({100}).WithStats(0, 0,
