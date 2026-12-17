@@ -143,6 +143,29 @@ can also reference temporary nodes outside the snapshots. `sharing.trial` with `
 Only `statement.finish` reports the whole call's outcome. A missing finish or a nonzero `dropped` count means
 the history is incomplete.
 
-The [coverage inventory](adr/0045-planner-tracing.md#coverage-inventory-and-acceptance-cases) lists the decision
-families. Some passes currently report only whether they replaced the root. Per-part adaptive choices are
-aggregated at operator or run boundaries. The recorder does not reconstruct unvisited alternatives.
+## Check decision coverage
+
+The [decision inventory](planner-decision-inventory.md) identifies which choices have an explanation,
+which omit evidence and which are silent. Its [pass index](planner-decision-inventory.md#logical-pass-index)
+links each of the 29 steps to the places to investigate. The
+[ADR](adr/0045-planner-tracing.md#coverage-inventory-and-acceptance-cases) defines the acceptance cases.
+
+Use the offline report from the repository root with Python 3.11 or newer. It reads the checkout and needs
+no third-party packages. The third command uses the single-query recording from the example above.
+
+```sh
+python3 tools/planner_trace/inventory.py
+python3 tools/planner_trace/inventory.py --gaps
+python3 tools/planner_trace/inventory.py --trace cost.jsonl --json
+```
+
+The first command reports the reviewed site counts by area. The second lists each partial or silent site
+with its source and gap. The JSON export includes sites, their rule names, logical step links and counts.
+With `--trace`, `observed` counts known event labels, pass events and skips by step across the file. Check
+`incomplete` and `unknown` before comparing recordings. A skipped pass counts as both a pass event and a skip.
+
+For example, zero `dphyp.memo` events can mean a small region, a different join policy, filtered output
+or an early failure. A positive count confirms that some memo events reached the recorder. It cannot
+establish that every memo decision was explained. Use `--trace search` on your own query to inspect
+individual candidates. The same [privacy restrictions](adr/0006-test-strategy-and-data-policy.md) apply
+to reports derived from workload traces.
