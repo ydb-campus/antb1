@@ -5,6 +5,23 @@ set(_sql "${CMAKE_CURRENT_SOURCE_DIR}/sql")
 set(_t "t=${_f}/hits_like.parquet")
 set(_count "SELECT COUNT(*) FROM t")
 
+# Exercise the shipped SQL against both a real sidecar and controlled histories. The pinned
+# DuckDB CLI is part of every pixi test environment, including the static one.
+if(ANTB1_HAVE_DUCKDB AND ANTB1_DUCKDB_CLI)
+  foreach(case IN ITEMS consistency analysis)
+    set(_name harness.planner_trace.${case})
+    add_test(
+      NAME ${_name}
+      COMMAND
+        ${CMAKE_COMMAND} "-DCASE=${case}" "-DCLI=$<TARGET_FILE:antb1>" "-DEDGE=${_f}/edge.parquet"
+        "-DDUCKDB=${ANTB1_DUCKDB_CLI}" "-DANALYSIS=${PROJECT_SOURCE_DIR}/tools/planner_trace/analysis.sql" -P
+        "${CMAKE_CURRENT_SOURCE_DIR}/planner_trace.cmake"
+    )
+    set_tests_properties(${_name} PROPERTIES LABELS harness)
+  endforeach()
+  set_tests_properties(harness.planner_trace.consistency PROPERTIES FIXTURES_REQUIRED antb1_fixtures)
+endif()
+
 # ---- output formats ----
 antb1_add_cli_golden(
   query_table

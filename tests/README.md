@@ -84,6 +84,11 @@ together with `ANTB1_UPDATE_GOLDENS`).
 
 ## Harness self-tests (label `harness`)
 
+- `pixi run test -R '^harness\.planner_trace\.'` runs the [trace analysis](../docs/planner-tracing.md)
+  against real CLI sidecars from the synthetic edge fixture and controlled histories in DuckDB. The tests
+  check pass and operator links, redaction, retries, incomplete recordings and comparisons across runs.
+  `pixi run lint` also runs the offline viewer's JavaScript in Node with a simulated DOM. It checks
+  navigation and rendered content. Browser layout still needs a visual check.
 - `harness.slt.mutate.<kind>` and `harness.diff.mutate.<kind>`: corrupting antb1's answers (`--mutate`) must
   make the slt runner and the differential test fail, with the expected report.
 - `harness.slt.redact`, `harness.slt.redact_sentinels`, `harness.diff.redact`: with `--redact` a failure

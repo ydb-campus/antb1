@@ -1,0 +1,279 @@
+// Run the unmodified offline script, including the byte-range reader and its event handlers.
+// Only the DOM is simulated. No browser, network, external fixtures or dependencies are needed.
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import { Script } from "node:vm";
+
+const html = readFileSync(new URL("../../planner_trace/viewer.html", import.meta.url), "utf8");
+const script = new Script(html.match(/<script>([\s\S]*?)<\/script>/)[1], {filename:"viewer.html"});
+
+class Element {
+  children = [];
+  className = "";
+  dataset = {};
+  style = {};
+  attributes = {};
+  value = "";
+  text = "";
+  clientHeight = 600;
+  offsetHeight = 20;
+  classList = {
+    toggle: (name, on) => {
+      const classes = new Set(this.className.split(" ").filter(Boolean));
+      if (on) classes.add(name);
+      else classes.delete(name);
+      this.className = [...classes].join(" ");
+    },
+  };
+  constructor(tag) { this.tag = tag; }
+  setAttribute(name, value) { this.attributes[name] = String(value); }
+  set innerHTML(_) { assert.fail("Trace data must be rendered as text"); }
+  get textContent() { return this.text + this.children.map(x => x.textContent).join(""); }
+  set textContent(value) { this.replaceChildren(); this.text = String(value); }
+  append(...nodes) { this.children.push(...nodes); }
+  replaceChildren(...nodes) {
+    this.text = "";
+    this.children = nodes;
+    if (this.tag === "select") this.value = nodes[0]?.value ?? "";
+  }
+  getBoundingClientRect() { return {top:0}; }
+  descendants() { return this.children.flatMap(x => [x, ...x.descendants()]); }
+  querySelectorAll(selector) {
+    const matches = {
+      '[aria-current="true"]': x => x.attributes["aria-current"] === "true",
+      "tr.active": x => x.tag === "tr" && x.className === "active",
+      "[data-node]": x => x.dataset.node !== undefined,
+    };
+    return this.descendants().filter(matches[selector]);
+  }
+  querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null; }
+}
+
+class Option extends Element {
+  constructor(name, value) {
+    super("option");
+    this.textContent = name;
+    this.value = String(value);
+  }
+}
+
+function viewer() {
+  const elements = new Map();
+  for (const [,tag,id] of html.matchAll(/<(\w+)\b[^>]*\sid="([^"]+)"/g)) elements.set(id, new Element(tag));
+  const $ = id => elements.get(id);
+  for (const [,value,name] of html.matchAll(/<button value="([^"]+)">([^<]+)<\/button>/g)) {
+    $("tabs").append(Object.assign(new Element("button"), {value, textContent:name}));
+  }
+  const document = {
+    getElementById: $,
+    createElement: tag => new Element(tag),
+    createElementNS: (_,tag) => new Element(tag),
+  };
+  const page = {document, Option, TextDecoder};
+  script.runInNewContext(page);
+  return {$, load: data => page.load(new File([data], "test.jsonl"))};
+}
+
+function button(root, name) {
+  const b = root.descendants().find(x => x.tag === "button" && x.textContent === name);
+  assert.ok(b, "Missing button " + name);
+  return b;
+}
+
+function labeled(root, label) {
+  const x = root.descendants().find(x => x.attributes["aria-label"] === label);
+  assert.ok(x, "Missing control " + label);
+  return x;
+}
+
+function choose(select, value) {
+  assert.ok(select.children.some(x => x.value === value), "Missing option " + value);
+  select.value = value;
+  return select.onchange();
+}
+
+function trace(rows, {query = 1, attempt = 1, full = 0, dropped = 0} = {}) {
+  const start = {phase:"statement", rule:"start", reason:"requested", evidence:{full}};
+  const finish = {phase:"statement", rule:"finish", reason:dropped ? "truncated" : "completed", evidence:{dropped}};
+  return [start, ...rows, finish].map((row, i) => JSON.stringify({
+    version:1, query_id:query, try_id:attempt, event_id:i + 1,
+    outcome:"applied", evidence:{}, ...row,
+  })).join("\n");
+}
+
+test("query and try byte ranges, stale reads and split UTF-8 records", async () => {
+  const {$, load} = viewer();
+  const pass = {phase:"logical", rule:"unnest", reason:"changed", step:1};
+  const data = [
+    trace([pass], {query:2, full:1}),
+    trace([{...pass, rule:"prune", step:11}], {query:2, attempt:2}),
+    trace([pass], {query:3}),
+  ].join("\r\n");
+  // Start a multi-byte character on the final byte of a 1 MiB read.
+  const prefix = '{"padding":"';
+  const split = prefix + " ".repeat(1024 * 1024 - 1 - prefix.length) + '界",' + data.slice(1);
+  const old = load(trace([], {query:99}));
+  await load(split);
+  await old;
+  assert.equal($("message").textContent, "");
+  assert.equal($("privacy").textContent, "Full detail · private");
+  assert.match($("timeline").textContent, /unnest/);
+  await choose($("attempt"), "2");
+  assert.match($("timeline").textContent, /prune/);
+  assert.doesNotMatch($("timeline").textContent, /unnest/);
+  await choose($("query"), "3");
+  assert.equal($("attempt").children.length, 1);
+  assert.equal($("attempt").value, "1");
+  assert.doesNotMatch($("privacy").textContent, /private/);
+});
+
+test("timeline pagination and combined filters navigate to the right event", async () => {
+  const {$, load} = viewer();
+  const rewrite = {phase:"rewrite", rule:"identity", reason:"zero_preserves_null"};
+  const rows = Array.from({length:61}, () => rewrite);
+  rows[60] = {...rewrite, outcome:"rejected", reason:"unsafe"};
+  await load(trace(rows));
+  assert.equal($("matches").textContent, "63 shown");
+  button($("pages"), "Next →").onclick();
+  assert.match($("pages").textContent, /61–63 of 63/);
+  choose($("phase"), "phase/rewrite");
+  $("outcome").value = "rejected";
+  $("outcome").onchange();
+  assert.equal($("matches").textContent, "1 shown");
+  $("filter").value = "#61";
+  $("filter").oninput();
+  assert.match($("timeline").textContent, /No events/);
+  $("filter").value = "#62";
+  $("filter").oninput();
+  $("timeline").children[0].onclick();
+  assert.match($("right").textContent, /Event 62 · rewrite.*unsafe/);
+});
+
+test("before and after snapshots retain shared inputs and private labels as text", async () => {
+  const {$, load} = viewer();
+  const detail = "<em>private & name</em>";
+  const node = (node_id, kind, inputs, extra = {}) => ({
+    phase:"snapshot", rule:"node", reason:"defined", node_id, node:{kind, inputs, columns:[7], ...extra},
+  });
+  await load(trace([
+    node(1, "Scan", [], {detail}), node(2, "Filter", [1]), node(3, "Join", [1,1], {join:"LEFT", build:"right"}),
+    {phase:"logical", rule:"unnest", reason:"changed", step:1, before:2, after:3, node_id:3},
+  ], {full:1}));
+  choose($("phase"), "steps");
+  assert.equal($("matches").textContent, "1 shown");
+  const rows = $("content").querySelectorAll("[data-node]");
+  assert.match(rows[0].className, /removed/);
+  assert.match(rows[2].className, /added/);
+  assert.match(rows.at(-1).textContent, /shared/);
+  button($("right"), "Input #1").onclick();
+  assert.match($("right").textContent, /Logical node #1.*Columns7/);
+  const label = $("right").descendants().find(x => x.tag === "pre");
+  assert.equal(label.textContent, detail);
+  assert.equal(label.children.length, 0);
+});
+
+test("directed hyperedges and candidates are scoped by attempt, trial and region", async () => {
+  const {$, load} = viewer();
+  const search = (rule, reason, evidence, extra = {}) => ({
+    phase:"dphyp", attempt_id:1, trial_id:1, region_id:1, rule, reason, evidence, ...extra,
+  });
+  const maxCost = "9223372036854775807";
+  const data = trace([
+    ...[1,2,4].map(mask => search("vertex", "input", {mask}, {node_id:mask})),
+    search("hyperedge", "operator_bundle", {left:5, right:2, kind:1, predicate:0}),
+    search("memo", "insert", {set:5, candidate:1, cost:5}),
+    search("memo", "insert", {set:7, left:5, right:2, candidate:2, left_candidate:1, cost:10}),
+    search("memo", "dominated", {set:7, left:5, right:2, candidate:3, dominated_by:2, cost:"MAX"},
+      {outcome:"rejected"}),
+    search("winner", "best_memo_entry", {candidate:2, cost:10}),
+    search("region", "retained", {initial_cost:"MAX", best_cost:10}),
+    search("region", "ineligible", {}, {trial_id:2}),
+  ]).replaceAll('"MAX"', maxCost);
+  await load(data);
+  const main = $("content");
+  assert.ok(main.textContent.includes("Cost " + maxCost + " → 10"));
+  const paths = main.descendants().filter(x => x.tag === "path").map(x => x.attributes.d);
+  assert.deepEqual(paths.map(x => x.split(" ")[0]), ["M132","M378","M132"]);
+  labeled(main, "LEFT 0 →").onclick();
+  assert.match($("right").textContent, /operator_bundle.*left5right2/);
+  choose(labeled(main, "Candidate outcomes"), "rejected");
+  assert.match(main.textContent, /AC \| Bdominated9223372036854775807/);
+  button(main, "#8").onclick();
+  button($("right"), "dominated by 2").onclick();
+  assert.match($("right").textContent, /Event 7 · dphyp.*insert/);
+  assert.equal(labeled(main, "Candidate outcomes").value, "");
+  button($("right"), "left candidate 1").onclick();
+  assert.match($("right").textContent, /Event 6 · dphyp.*insert/);
+  button(main, "Memo winner").onclick();
+  button($("right"), "candidate 2").onclick();
+  assert.match($("right").textContent, /Event 7 · dphyp.*insert/);
+  choose(labeled(main, "Join region"), "1/2/1");
+  assert.match(main.textContent, /ineligible/);
+  assert.doesNotMatch(main.textContent, /Alternatives/);
+});
+
+test("logical descent and retry do not link to physical operators before execution", async () => {
+  const {$, load} = viewer();
+  await load(trace([
+    {phase:"unnest", rule:"descent", reason:"independent_having", evidence:{operator_id:1}},
+    {phase:"unnest", rule:"retry", reason:"domain_succeeded"},
+    {phase:"physical", rule:"operator", reason:"Scan", evidence:{operator_id:1}},
+  ]));
+  choose($("phase"), "retry");
+  assert.equal($("matches").textContent, "1 shown");
+  choose($("phase"), "phase/unnest");
+  $("timeline").children[0].onclick();
+  assert.doesNotMatch($("right").textContent, /Operator 1 · run 0/);
+  button($("tabs"), "Execution").onclick();
+  assert.doesNotMatch($("content").textContent, /↻ domain succeeded/);
+  button($("content"), "#1 Scan").onclick();
+  assert.match($("right").textContent, /Operator 1 · run 0/);
+  assert.doesNotMatch($("right").textContent, /descent/);
+});
+
+test("execution retries follow the next run and never merge reused operator IDs", async () => {
+  const {$, load} = viewer();
+  const op = (run_id, actual_rows) => [
+    {phase:"physical", rule:"operator", reason:"Scan", run_id, evidence:{operator_id:1}},
+    {phase:"runtime", rule:"cardinality", reason:"join_output", run_id, evidence:{operator_id:1, actual_rows}},
+  ];
+  const retry = (rule, reason, outcome = "applied") => ({
+    phase:"runtime", rule, reason, outcome, run_id:1, evidence:{operator_id:1},
+  });
+  await load(trace([
+    ...op(1, 0), retry("guard_retry", "original"), retry("decode_retry", "output_started", "rejected"),
+    retry("retry_task", "alone"),
+    {phase:"execution", rule:"run", reason:"out_of_memory", outcome:"failed", run_id:1},
+    {phase:"execution", rule:"retry", reason:"saved_plan"},
+    ...op(2, 91), {phase:"execution", rule:"run", reason:"completed", run_id:2},
+  ]));
+  choose($("phase"), "retry");
+  assert.equal($("matches").textContent, "5 shown");
+  const main = $("content");
+  assert.doesNotMatch(main.textContent, /↻ output started/);
+  button(main, "↻ saved plan").onclick();
+  button(main, "91").onclick();
+  assert.match($("right").textContent, /Operator 1 · run 2/);
+  button(main, "Run 1 · out of memory").onclick();
+  button(main, "0").onclick();
+  assert.match($("right").textContent, /Operator 1 · run 1/);
+});
+
+test("incomplete and malformed traces warn without echoing private input", async () => {
+  const {$, load} = viewer();
+  await load("private\n" + trace([], {dropped:17}));
+  assert.match($("message").textContent, /1 malformed.*17 events dropped/);
+  assert.doesNotMatch($("message").textContent, /private/);
+  await load(trace([]).split("\n")[0]);
+  assert.match($("message").textContent, /Missing finish/);
+  await load(trace([]).replace('"event_id":2', '"event_id":3'));
+  assert.match($("message").textContent, /Partial view/);
+  const oversized = trace([{phase:"snapshot", rule:"node", reason:"defined", node_id:1,
+    node:{kind:"Scan", inputs:[], columns:[], detail:"x".repeat(2 * 1024 * 1024)}}]);
+  for (const bad of ["private", new Uint8Array([0xff]), trace([]).replaceAll('"version":1', '"version":2'), oversized]) {
+    await load(bad);
+    assert.equal($("workspace").hidden, true);
+    assert.match($("message").textContent, /^Cannot read/);
+  }
+});

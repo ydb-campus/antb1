@@ -71,9 +71,14 @@ SELECT *,
 FROM trace_events WHERE version = 1 AND phase <> 'snapshot';
 
 CREATE OR REPLACE TEMP VIEW trace_reasons AS
-SELECT recording, query_id, try_id, phase, rule, outcome, reason, count(*) AS occurrences,
-       count(*) FILTER (superseded OR lost_trial) AS discarded
-FROM trace_decisions GROUP BY ALL;
+-- Operator profiles coalesce identical observations before publishing them.
+WITH counted AS (
+    SELECT *, coalesce(trace_number(evidence, 'occurrences'), 1) AS observations
+    FROM trace_decisions
+)
+SELECT recording, query_id, try_id, phase, rule, outcome, reason, sum(observations) AS occurrences,
+       sum(CASE WHEN superseded OR lost_trial THEN observations ELSE 0 END) AS discarded
+FROM counted GROUP BY ALL;
 
 CREATE OR REPLACE TEMP VIEW trace_passes AS
 SELECT recording, query_id, try_id, step, rule, count(*) AS invocations,
@@ -103,7 +108,8 @@ WITH measured AS (
     SELECT recording, query_id, try_id, attempt_id, run_id, failed_run,
            trace_number(evidence, 'operator_id') AS operator_id,
            nullif(trace_number(evidence, 'estimated_rows'), -1) AS estimated_rows,
-           trace_number(evidence, 'actual_rows') AS actual_rows
+           trace_number(evidence, 'actual_rows') AS actual_rows,
+           trace_number(evidence, 'complete') = 1 AS complete
     FROM trace_decisions WHERE phase = 'runtime' AND rule = 'cardinality'
 ), planned AS (
     SELECT recording, query_id, try_id, attempt_id, run_id, reason AS operator_kind,
@@ -170,7 +176,8 @@ WITH ordered AS (
                                      'left_rows', 'right_rows', 'build_ratio', 'keys', 'residuals',
                                      'kind', 'operator', 'trigger', 'required', 'null_equal',
                                      'rows_now', 'rows_below', 'groups', 'partial_cost', 'grouping_cost',
-                                     'probes_before', 'probes_after', 'build_rows', 'reduced_rows', 'build_limit']) AS facts
+                                     'probes_before', 'probes_after', 'build_rows', 'reduced_rows', 'build_limit',
+                                     'step_cost', 'complete', 'occurrences']) AS facts
     FROM trace_decisions e
     JOIN trace_tries q USING (recording, query_id, try_id)
     LEFT JOIN trace_plan_signatures s USING (recording, query_id, try_id, event_id)
