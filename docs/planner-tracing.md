@@ -81,7 +81,7 @@ physical planning and execution. Inspect the phase to distinguish them.
 | How were fields and parts eliminated? | `physical` | `part_predicate`, `scan_predicate`, `filter_placement`, `filter_only`, `late_gate` |
 | Why use this grouping strategy? | `physical` | `group_strategy`, `grouping_bound`, `dictionary_key`, `merge_exact`, `grouping_source` |
 | What happened to that implementation? | `runtime` | `guard`, `local_retry`, `part_retry`, `adaptive`, `cardinality`, `drain` |
-| How did execution adapt? | `runtime` | `join_layout`, `grouped_lookup`, `scan_sample`, `group_promotion`, `set_strategy`, `window_order` |
+| How did execution adapt? | `runtime` | `join_layout`, `grouped_lookup`, `scan_sample`, `group_promotion`, `set_strategy`, `distinct_lanes`, `window_order` |
 | What reduced parallelism? | `runtime` | `task_window`, `retry_task`, `compute_window`, `merge_backlog`, `group_tasks` |
 | What triggered a retry? | `runtime`, `execution` | `operator_failure`, `guard_retry`, `speculation`, `retry`, `replan_policy`, `replan_tree` |
 | Which attempt reached the caller? | `execution` | `run`, `retry`, `replan`. Check the final `statement.finish` too |
@@ -168,6 +168,9 @@ pixi run antb1 explain --analyze --table t=build/dev/fixtures/edge.parquet \
 
 1. Find the `physical.operator` events. Use `operator_id` and `parent_operator_id` within one run to
    follow the pipeline. A shared reader links to its producer. A local retry links to a replacement.
+   Some choices precede construction of the physical tree. For example, a guarded rebuild can
+   reconsider build order or shared inputs. The operator ID on those choices identifies the root
+   of the subtree being built. Use the resulting operator events to find its inputs.
 2. Compare `scan_predicate` with `part_predicate`. Pushing a filter into a scan can avoid decoding
    rows even if all parts pass the statistics check. A skipped part identifies the first predicate
    that ruled it out. In this example, part 0 reports `may_match` and parts 1 and 2 report
@@ -183,6 +186,15 @@ The count covers new observations since the previous publication. Event order ac
 follows the profile tree, so it cannot establish the order of concurrent operations. Each operator
 retains up to 128 distinct observations after rule selection. Overflow contributes to the
 `dropped` count on `statement.finish` even when the overall event limit is higher.
+
+For a distinct union, `key_table` explains the serial implementation. Once enough distinct rows
+accumulate, `distinct_lanes` can report a switch to partitioned indexes. These indexes have their
+own insertion path, so there is no separate `key_table` event for each lane.
+
+A runtime choice can change during the same run. For example, `window_order` can first select
+`local_hash` and then report `local_memory` if the local ordering runs out of memory. Check the
+subsequent sort choice to see which layout finished. A lost profile metric is counted separately
+from a dropped decision.
 
 For a failed run, inspect `operator_failure` for the operation and status, then `execution.speculation`
 for the optional allocations that enabled a conservative retry. Several features can hold memory

@@ -578,7 +578,7 @@ TEST_F(ProfileTest, TraceDistinguishesFailedOpenFromFailedCloseAfterExhaustion) 
    public:
     explicit FailingOperator(bool fail_open) : fail_open_(fail_open) {}
     const std::shared_ptr<arrow::Schema>& output_schema() const override { return schema_; }
-    arrow::Status Open(ExecContext&) override {
+    arrow::Status Open(ExecContext& /*ctx*/) override {
       return fail_open_ ? arrow::Status::OutOfMemory("open") : arrow::Status::OK();
     }
     arrow::Result<Batch> Next() override { return Batch{}; }

@@ -333,7 +333,15 @@ class VerifiedPlanOperator final : public Operator {
     }
     Verification("independent_failed");
     ARROW_ASSIGN_OR_RAISE(auto independent, build_(fast_, retry));
-    return Verify(*independent, ctx);
+    ARROW_ASSIGN_OR_RAISE(const bool verified, Verify(*independent, ctx));
+    // A failed independent attempt still falls through to the original plan in Start.
+    // Link the guard to the independent aggregates only when they supply its result.
+    if (verified && profile() != nullptr && profile()->choices() != nullptr) {
+      auto& choices = *profile()->choices();
+      choices.retry_plan = retry;
+      choices.retry_reason = "independent_groups";
+    }
+    return verified;
   }
 
   Proof proof_;

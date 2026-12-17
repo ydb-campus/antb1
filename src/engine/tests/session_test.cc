@@ -366,7 +366,7 @@ TEST(OperatorTraceTest, BoundedOperatorEvidenceSignalsDropsAndHonorsSelection) {
                       {{"part", i}});
   }
   ASSERT_TRUE(profile.choices()->decisions.empty());
-  EXPECT_EQ(profile.choices()->dropped, 0U);
+  EXPECT_EQ(profile.choices()->dropped.load(), 0U);
   for (int i = 0; i < 150; ++i) {
     exec::TraceChoice(&profile, "physical", "part_predicate", plan::TraceOutcome::kSkipped,
                       "may_match", {{"part", i}});
@@ -380,6 +380,47 @@ TEST(OperatorTraceTest, BoundedOperatorEvidenceSignalsDropsAndHonorsSelection) {
   ASSERT_FALSE(sink.events.empty());
   EXPECT_EQ(sink.events.back().reason, "truncated");
   EXPECT_EQ(TraceValue(sink.events.back(), "dropped"), 22);
+}
+
+TEST(OperatorTraceTest, SuccessfulIndependentReplayLinksTheReplacementAndMarksTheGuardIncomplete) {
+  SessionTrace sink;
+  plan::PlannerTrace trace(sink);
+  trace.Start();
+  trace.BeginRun();
+  exec::ProfileNode profile(true);
+  profile.set_name("DeferredDimensionJoin");
+  auto* candidate = profile.Child(0);
+  candidate->set_name("SharedBuilds");
+  OperatorTrace operators(trace);
+  operators.Planned(profile);
+  auto* retry = candidate->Child(0);
+  retry->set_name("PartGroupAggregate");
+  profile.choices()->retry_plan = retry;
+  profile.choices()->retry_reason = "independent_groups";
+  for (auto* node : {&profile, retry}) {
+    node->AddInstance();
+    node->AddRows(1);
+    node->choices()->exhausted.store(1);
+  }
+  operators.Executed(profile);
+  trace.EndRun();
+  trace.Finish(true);
+  const auto link = std::ranges::find(sink.events, "local_retry", &plan::TraceEvent::rule);
+  ASSERT_NE(link, sink.events.end());
+  EXPECT_EQ(link->reason, "independent_groups");
+  const auto guard_id = TraceValue(*link, "operator_id");
+  const auto retry_id = TraceValue(*link, "replacement_id");
+  ASSERT_NE(guard_id, retry_id);
+  const auto complete = [&](int64_t id) {
+    for (const auto& event : sink.events) {
+      if (event.rule == "cardinality" && TraceValue(event, "operator_id") == id) {
+        return TraceValue(event, "complete");
+      }
+    }
+    return int64_t{-1};
+  };
+  EXPECT_EQ(complete(guard_id), 0);
+  EXPECT_EQ(complete(retry_id), 1);
 }
 
 TEST(OperatorTraceTest, SharedReadersKeepOneProducerAndLinkTheRuntimeReplacement) {

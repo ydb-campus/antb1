@@ -34,13 +34,13 @@ void ProfileNode::RecordChoice(std::string_view phase, std::string_view rule,
       }
     }
     if (records.size() == kMaxChoices) {
-      ++choices_->dropped;
+      choices_->dropped.fetch_add(1, std::memory_order_relaxed);
       return;
     }
     records.push_back(
         {.phase = phase, .rule = rule, .outcome = outcome, .reason = reason, .evidence = facts});
   } catch (...) {
-    lost_.fetch_add(1, std::memory_order_relaxed);
+    choices_->dropped.fetch_add(1, std::memory_order_relaxed);
   }
 }
 

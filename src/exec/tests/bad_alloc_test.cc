@@ -297,6 +297,30 @@ TEST(ProfileBadAllocTest, ATimerThatCannotRecordDropsItsMetric) {
   EXPECT_EQ(node.metrics().size(), 2U);
 }
 
+TEST(ProfileBadAllocTest, MetricAndDecisionFailuresHaveSeparateCounts) {
+  ProfileNode node(true);
+  {
+    const FailAllocations fail(/*skip=*/0, /*count=*/1);
+    node.AddNoThrow("retry", MetricUnit::kCount, 1);
+  }
+  EXPECT_EQ(node.lost(), 1);
+  EXPECT_EQ(node.choices()->dropped.load(), 0U);
+  const auto record = [&] {
+    TraceChoice(&node, "runtime", "guard_retry", plan::TraceOutcome::kApplied, "original",
+                {{"oom", true}});
+  };
+  {
+    const FailAllocations fail(/*skip=*/0, /*count=*/1);
+    record();
+  }
+  EXPECT_EQ(node.lost(), 1);
+  EXPECT_TRUE(node.choices()->decisions.empty());
+  EXPECT_EQ(node.choices()->dropped.load(), 1U);
+  record();
+  EXPECT_EQ(node.choices()->decisions.size(), 1U);
+  EXPECT_EQ(node.choices()->dropped.load(), 1U);
+}
+
 // A task that cannot be submitted (Submit throws std::bad_alloc), and then no memory for its
 // OutOfMemory either: the std::bad_alloc leaves ForEach only once every task submitted has ended,
 // as they use its frame and `fn`; the later tasks never run. The tasks start their work only when

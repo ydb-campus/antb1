@@ -238,6 +238,8 @@ TEST_F(DeferredDimensionGuardTest, FailedRebuildRecordsBothRetryTargets) {
   testing::ExpectRuntimeChoice(profile, "guard_retry", "original", plan::TraceOutcome::kApplied,
                                {{"unique_dimension", 1}, {"oom", 1}});
   EXPECT_EQ(profile.choices()->retry_reason, "candidate_oom");
+  ASSERT_EQ(profile.children().size(), 2U);
+  EXPECT_EQ(profile.choices()->retry_plan, profile.children()[1]);
 }
 
 // The speculative input emits a row, then fails while retaining its working buffer until
@@ -398,6 +400,17 @@ TEST_F(DeferredDimensionGuardTest, RetriesAFailedCombinedConsumerBeforeDroppingD
       // PF5 already tried an independent consumer after a producer failure. Its subsequent
       // failure goes straight to the original. A failed combined consumer gets the guarded retry.
       EXPECT_EQ(testing::SingleInt64(**result), producer_fails ? 33 : 22);
+      EXPECT_EQ(profile.fallback_plan(), nullptr);
+      if (producer_fails) {
+        ASSERT_EQ(profile.children().size(), 2U);
+        EXPECT_EQ(profile.choices()->retry_plan, profile.children()[1]);
+      } else {
+        ASSERT_EQ(profile.children().size(), 1U);
+        const auto retries = profile.children()[0]->children();
+        ASSERT_FALSE(retries.empty());
+        EXPECT_EQ(profile.choices()->retry_plan, retries.back());
+        EXPECT_EQ(profile.choices()->retry_reason, "independent_groups");
+      }
     }
     if (producer_fails) {
       testing::ExpectRuntimeChoice(profile, "guard_retry", "independent_domains",
@@ -409,7 +422,6 @@ TEST_F(DeferredDimensionGuardTest, RetriesAFailedCombinedConsumerBeforeDroppingD
       testing::ExpectRuntimeChoice(profile, "guard_retry", "independent_groups",
                                    plan::TraceOutcome::kApplied, {{"combined_built", 1}});
       EXPECT_EQ(profile.choices()->verification, "verified");
-      EXPECT_EQ(profile.choices()->retry_plan, nullptr);
     }
     EXPECT_EQ(budget.bytes_allocated(), 0);
   }
@@ -518,7 +530,7 @@ TEST_F(DeferredDimensionGuardTest, EmptyJoinedResultDiscardsUnusedProducerScans)
         std::move(inner), std::move(producers),
         [plan](ProfileNode* fallback) { return BuildPhysicalPlan(plan, fallback); });
   };
-  ProfileNode profile;
+  ProfileNode profile(true);
   const auto op = MakeDeferredDimensionJoin(joined, joined, &profile, BuildPhysicalPlan, candidate);
   ASSERT_TRUE(op.ok()) << op.status();
   ExecContext ctx{.scans = std::make_shared<plan::ScanContext>()};
@@ -535,6 +547,12 @@ TEST_F(DeferredDimensionGuardTest, EmptyJoinedResultDiscardsUnusedProducerScans)
     return metric.name == "dimension_verified" && metric.value == 1;
   }));
   ASSERT_EQ(profile.children().size(), 1U);
+  const auto candidates = profile.children().front()->children();
+  ASSERT_FALSE(candidates.empty());
+  EXPECT_EQ(profile.choices()->retry_plan, candidates.back());
+  EXPECT_EQ(profile.choices()->retry_reason, "independent_groups");
+  EXPECT_EQ(profile.choices()->verification, "verified");
+  EXPECT_EQ(candidates.back()->instances(), 1);
   EXPECT_TRUE(std::ranges::any_of(profile.children().front()->metrics(), [](const auto& metric) {
     return metric.name == "shared_fallbacks" && metric.value == 1;
   }));

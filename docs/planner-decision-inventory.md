@@ -30,7 +30,7 @@ can miss a covered site because its inputs never reached that decision.
 | cost | 15 | 0 | 0 |
 | search | 18 | 4 | 13 |
 | physical | 31 | 0 | 0 |
-| run | 35 | 0 | 0 |
+| run | 36 | 0 | 0 |
 | io | 1 | 0 | 8 |
 
 ### How to read an entry
@@ -434,6 +434,7 @@ survived. In particular, check `sharing.trial` and `planning.attempt` before ass
 | run.raw_groups | exec/part_operators.cc#MayRouteRows | runtime.raw_groups | covered | Reports the safety and observed reduction gates for routing raw parts to merge lanes. |
 | run.distinct_skew | exec/part_operators.cc#PartTwoLevelAggregateOperator | runtime.distinct_skew | covered | Reports sample size and heavy key classification for distributing distinct work. |
 | run.set_strategy | exec/set_operation.cc#SetOperationOperator | runtime.set_strategy | covered | Reports tuple bitmaps, parallel membership, distinct accumulation or counted sets and their prerequisites. |
+| run.distinct_lanes | exec/union_distinct.cc#DistinctSet | runtime.distinct_lanes | covered | Reports the serial distinct prefix and the switch to partitioned indexes, including the group threshold and executor restrictions. |
 | run.local_distinct | exec/part_operators.cc#DeduplicatePart | runtime.local_distinct | covered | Reports local deduplication eligibility, estimated savings and failed attempts. |
 | run.window_order | exec/window.cc#OrderRows | runtime.window_order runtime.window_reuse runtime.rank_split | covered | Reports existing order, local sorting, rank bucket splitting and reuse across window calls. |
 | run.top_n_pruning | exec/part_pruning.cc#PartMayBeat | runtime.top_n_pruning | covered | Reports direction, null ordering, tie handling and the bound comparison without exposing key values. |

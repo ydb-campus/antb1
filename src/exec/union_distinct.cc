@@ -11,6 +11,7 @@
 #include <numeric>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -31,6 +32,7 @@ constexpr std::size_t kMaxUnionLanes = 16;
 constexpr std::size_t kMaxLanes = 32;
 constexpr std::uint32_t kFirst = 1U << 31U;
 constexpr int64_t kTileRows = 32'768;
+constexpr int64_t kMinUnionGroups = kTileRows / 2;
 constexpr int64_t kWindowRows = 16 * kTileRows;
 constexpr int64_t kTileBinaryBytes = GroupTable::kMaxJoinedKeyBytes;
 
@@ -210,8 +212,25 @@ arrow::Status DistinctSet::Append(const std::shared_ptr<arrow::RecordBatch>& row
       // Observe actual distinct rows before paying to repartition. A union running inside an
       // executor task must consume serially: nested waits could exhaust the shared executor.
       if (kind_ == Kind::kUnion &&
-          (groups_ < kTileRows / 2 || ctx_.threads <= 1 || ctx_.executor == nullptr ||
+          (groups_ < kMinUnionGroups || ctx_.threads <= 1 || ctx_.executor == nullptr ||
            ctx_.executor->IsCurrentExecutor())) {
+        // A serial union can test this gate on every tile. Report only its first refusal
+        // after the distinct count qualifies, using the executor check already made.
+        if (profile_ != nullptr && profile_->choices() != nullptr && !reported_lane_refusal_ &&
+            groups_ >= kMinUnionGroups) {
+          std::string_view reason = "on_worker";
+          if (ctx_.threads <= 1) {
+            reason = "single_thread";
+          } else if (ctx_.executor == nullptr) {
+            reason = "no_executor";
+          }
+          TraceChoice(profile_, "runtime", "distinct_lanes", plan::TraceOutcome::kRejected, reason,
+                      {{"groups", groups_},
+                       {"min_groups", kMinUnionGroups},
+                       {"threads", ctx_.threads},
+                       {"lanes", 1}});
+          reported_lane_refusal_ = true;
+        }
         const auto count = std::min(kTileRows, rows->num_rows() - start);
         ARROW_RETURN_NOT_OK(ConsumeSerial(rows->Slice(start, count)));
         start += count;
@@ -408,6 +427,17 @@ arrow::Status DistinctSet::FinishMembership() {
 
 arrow::Status DistinctSet::Finish() {
   if (profile_ != nullptr) {
+    if (profile_->choices() != nullptr && lanes_.empty() && !reported_lane_refusal_) {
+      std::string_view reason = "empty";
+      if (serial_ != nullptr) {
+        reason = groups_ < kMinUnionGroups ? "few_groups" : "no_more_rows";
+      }
+      TraceChoice(profile_, "runtime", "distinct_lanes", plan::TraceOutcome::kSkipped, reason,
+                  {{"groups", groups_},
+                   {"min_groups", kind_ == Kind::kUnion ? kMinUnionGroups : 0},
+                   {"threads", ctx_.threads},
+                   {"lanes", serial_ != nullptr ? 1 : 0}});
+    }
     profile_->Add("groups", MetricUnit::kCount, groups_);
     profile_->Add("distinct_lanes", MetricUnit::kCount,
                   Narrow<int64_t>(serial_ != nullptr ? 1U : lanes_.size()));
@@ -509,6 +539,13 @@ arrow::Status DistinctSet::SeedLanes() {
           lanes_[Lane(ref.hash)].Insert(ref, [](const auto&) { return false; }).status());
     }
   }
+  TraceChoice(profile_, "runtime", "distinct_lanes", plan::TraceOutcome::kApplied,
+              kind_ == Kind::kUnion ? "promote_union" : "membership_index",
+              {{"groups", groups_},
+               {"min_groups", kind_ == Kind::kUnion ? kMinUnionGroups : 0},
+               {"threads", ctx_.threads},
+               {"lanes", count},
+               {"max_lanes", max_lanes}});
   return arrow::Status::OK();
 }
 

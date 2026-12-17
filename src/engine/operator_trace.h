@@ -9,7 +9,6 @@
 #include <unordered_set>
 #include <vector>
 
-#include "antb1/common/narrow.h"
 #include "antb1/exec/profile.h"
 #include "antb1/plan/planner_trace.h"
 
@@ -260,7 +259,7 @@ class OperatorTrace {
           cursor.counts[i] = choice.occurrences;
         }
       }
-      const auto lost = choices->dropped + Narrow<uint64_t>(node->lost());
+      const auto lost = choices->dropped.load();
       trace_.DroppedDecisions(lost - cursor.lost);
       cursor.lost = lost;
     }

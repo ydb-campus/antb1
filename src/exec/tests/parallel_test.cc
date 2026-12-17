@@ -49,6 +49,7 @@
 #include "../part_pruning.h"
 #include "../part_scheduler.h"
 #include "../set_operation.h"
+#include "../union_distinct.h"
 #include "../variance.h"
 #include "exec_test_util.h"
 #include "runtime_choice.h"
@@ -942,7 +943,7 @@ void CheckDistinctUnion(arrow::internal::Executor* executor) {
                                         {.kind = plan::SetTermKind::kInput, .input = 2},
                                         {.kind = plan::SetTermKind::kUnion, .operands = 3}});
   ASSERT_TRUE(op.ok()) << op.status();
-  ProfileNode profile;
+  ProfileNode profile(true);
   (*op)->set_profile(&profile);
   MemoryBudget budget(std::nullopt);
   ExecContext ctx{.pool = &budget,
@@ -976,6 +977,12 @@ void CheckDistinctUnion(arrow::internal::Executor* executor) {
   const auto lanes = std::ranges::find(metrics, "distinct_lanes", &ProfileMetric::name);
   ASSERT_NE(lanes, metrics.end());
   EXPECT_EQ(lanes->value, executor == nullptr ? 1 : kThreads);
+  testing::ExpectRuntimeChoice(profile, "key_table", "arrow_grouper", plan::TraceOutcome::kApplied,
+                               {{"keys", 2}});
+  testing::ExpectRuntimeChoice(
+      profile, "distinct_lanes", executor == nullptr ? "single_thread" : "promote_union",
+      executor == nullptr ? plan::TraceOutcome::kRejected : plan::TraceOutcome::kApplied,
+      {{"min_groups", 16'384}, {"lanes", lanes->value}});
   MemoryBudget tiny(64 * 1024);
   ctx.pool = &tiny;
   ctx.budget = &tiny;
@@ -994,6 +1001,18 @@ void CheckDistinctSetWindow(arrow::internal::Executor* executor) {
   std::vector<std::optional<int64_t>> keys(kDistinct);
   std::ranges::iota(keys, int64_t{0});
   const auto prefix = arrow::RecordBatch::Make(schema, kDistinct, {Int64s(keys)});
+  // Promotion is only useful for a subsequent tile, even when the last one qualifies.
+  for (const int64_t rows : {int64_t{1}, kDistinct}) {
+    ProfileNode profile(true);
+    DistinctSet distinct({.executor = executor, .threads = kThreads}, DistinctSet::Kind::kUnion,
+                         &profile);
+    ASSERT_TRUE(distinct.Append(prefix->Slice(0, rows)).ok());
+    ASSERT_TRUE(distinct.EndInput().ok());
+    ASSERT_TRUE(distinct.Finish().ok());
+    testing::ExpectRuntimeChoice(profile, "distinct_lanes",
+                                 rows == 1 ? "few_groups" : "no_more_rows",
+                                 plan::TraceOutcome::kSkipped, {{"groups", rows}, {"lanes", 1}});
+  }
   const auto repeated = arrow::RecordBatch::Make(
       schema, kDistinct, {Int64s(std::vector<std::optional<int64_t>>(kDistinct, 1))});
   auto excluded = keys;
@@ -1045,10 +1064,13 @@ void CheckDistinctSetWindow(arrow::internal::Executor* executor) {
           EXPECT_EQ(Int64Column(**result, 0), expected);
           EXPECT_EQ(used.load(), executor != nullptr);
           const std::string_view reason = difference ? "parallel_except" : "parallel_intersect";
-          testing::ExpectRuntimeChoice(profile, "set_strategy", executor ? reason : "serial",
-                                       plan::TraceOutcome::kApplied,
-                                       {{"counted", executor == nullptr}});
+          testing::ExpectRuntimeChoice(
+              profile, "set_strategy", executor != nullptr ? reason : "serial",
+              plan::TraceOutcome::kApplied, {{"counted", executor == nullptr}});
           if (executor != nullptr) {
+            testing::ExpectRuntimeChoice(profile, "distinct_lanes", "membership_index",
+                                         plan::TraceOutcome::kApplied,
+                                         {{"min_groups", 0}, {"lanes", kThreads}});
             EXPECT_GE(MetricValue(profile, difference ? "except_parallel_windows"
                                                       : "intersect_parallel_windows"),
                       2);

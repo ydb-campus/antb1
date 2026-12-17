@@ -65,6 +65,7 @@ class DistinctSet {
   std::size_t next_ = 0;
   std::uint32_t input_ = 0;
   bool no_matches_ = false;
+  bool reported_lane_refusal_ = false;
   int64_t parallel_windows_ = 0;
   int64_t pending_rows_ = 0;
   int64_t groups_ = 0;

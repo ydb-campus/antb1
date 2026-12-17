@@ -69,7 +69,8 @@ struct OperatorChoices {
   bool partition_top_n = false;
   bool bound = false;
   std::vector<OperatorDecision> decisions;
-  uint64_t dropped = 0;
+  // A failed lock or allocation can lose a decision independently of metrics.
+  std::atomic<uint64_t> dropped{0};
   std::atomic<int64_t> exhausted{0};
   std::atomic<int64_t> failed{0};
 };
