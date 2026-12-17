@@ -1,0 +1,363 @@
+#include "antb1/plan/planner_trace.h"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string_view>
+#include <utility>
+#include <variant>
+
+#include "antb1/common/narrow.h"
+#include "antb1/plan/explain.h"
+#include "antb1/plan/join_kind.h"
+#include "antb1/plan/logical_plan.h"
+
+namespace antb1::plan {
+namespace {
+
+// Pipeline numbers identify repeated invocations of the same rule.
+constexpr std::array<std::string_view, 30> kSteps{"",
+                                                  "unnest",
+                                                  "reassociate_left",
+                                                  "simplify_filtered_left",
+                                                  "filter_union",
+                                                  "metadata_count",
+                                                  "dependent_keys",
+                                                  "limit_below_project",
+                                                  "placement_policy",
+                                                  "exchange_aggregates",
+                                                  "rewrite_arithmetic",
+                                                  "prune",
+                                                  "push_group_filters",
+                                                  "prune",
+                                                  "check_dependencies",
+                                                  "search_join_regions",
+                                                  "prune",
+                                                  "check_search",
+                                                  "exchange_aggregates",
+                                                  "prune",
+                                                  "rewrite_union_aggregates",
+                                                  "prefer_grouped_build",
+                                                  "exchange_aggregates",
+                                                  "aggregate_window",
+                                                  "remove_self_membership",
+                                                  "reassociate_null_rejected_left",
+                                                  "reassociate_anti",
+                                                  "scalar_on_build",
+                                                  "prune",
+                                                  "resolve_positions"};
+
+int64_t Elapsed(std::chrono::steady_clock::time_point start) {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() -
+                                                              start)
+      .count();
+}
+
+}  // namespace
+
+std::string_view ToString(TraceOutcome outcome) {
+  switch (outcome) {
+    case TraceOutcome::kApplied:
+      return "applied";
+    case TraceOutcome::kRejected:
+      return "rejected";
+    case TraceOutcome::kSkipped:
+      return "skipped";
+    case TraceOutcome::kUnchanged:
+      return "unchanged";
+    case TraceOutcome::kFailed:
+      return "failed";
+  }
+  std::unreachable();
+}
+
+PlannerTrace::PlannerTrace(PlannerTraceSink& sink, PlannerTraceOptions options)
+    : sink_(sink), options_(std::move(options)) {
+  if (options_.workload) {
+    options_.plans = TracePlans::kNone;
+    options_.full = false;
+    if (options_.level == TraceLevel::kSearch) {
+      options_.level = TraceLevel::kDecisions;
+    }
+  }
+  scope_.query_id = options_.query_id;
+  scope_.try_id = options_.try_id;
+}
+
+void PlannerTrace::Emit(TraceEvent& event, bool terminal) {
+  if (!terminal && events_ >= options_.max_events) {
+    ++dropped_;
+    return;
+  }
+  if (options_.workload) {
+    event.node_id = 0;
+    event.block_id = 0;
+    // Allow only recorder metadata and flags. Even anonymous plan structure
+    // and cardinalities stay out of the workload sidecar (ADR 0006).
+    if (event.phase != "statement") {
+      std::erase_if(event.evidence, [](const TraceNumber& fact) { return fact.key != "fallback"; });
+    }
+  }
+  event.event_id = ++events_;
+  sink_.OnEvent(event);
+}
+
+void PlannerTrace::Start() {
+  nodes_.clear();
+  events_ = dropped_ = trials_ = blocks_ = statement_ = attempts_ = runs_ = 0;
+  saved_.reset();
+  input_.reset();
+  scope_ = {};
+  scope_.query_id = options_.query_id;
+  scope_.try_id = options_.try_id;
+  start_ = Clock::now();
+  Summary("statement", "start", TraceOutcome::kApplied, "requested",
+          {{"level", std::to_underlying(options_.level)},
+           {"plans", std::to_underlying(options_.plans)},
+           {"full", options_.full},
+           {"max_events", options_.max_events}});
+  statement_ = events_;
+  scope_.parent_id = statement_;
+}
+
+void PlannerTrace::Finish(bool ok) {
+  TraceEvent event = scope_;
+  event.parent_id = statement_;
+  event.phase = "statement";
+  event.rule = "finish";
+  event.outcome = ok ? TraceOutcome::kApplied : TraceOutcome::kFailed;
+  event.reason = ok ? "completed" : "failed";
+  if (dropped_ != 0) {
+    event.reason = "truncated";
+  }
+  event.duration_ns = Elapsed(start_);
+  event.evidence = {{"dropped", dropped_},
+                    {"events", events_},
+                    {"attempts", attempts_},
+                    {"runs", runs_},
+                    {"trials", trials_}};
+  Emit(event, true);
+  nodes_.clear();
+}
+
+void PlannerTrace::BeginAttempt() {
+  if (scope_.attempt_id != 0 && (!saved_ || saved_->id != scope_.attempt_id)) {
+    Summary("planning", "attempt", TraceOutcome::kRejected, "superseded");
+  }
+  scope_.attempt_id = ++attempts_;
+  scope_.parent_id = statement_;
+  Summary("planning", "attempt", TraceOutcome::kApplied, "begin");
+  scope_.parent_id = events_;
+}
+
+void PlannerTrace::BeginReplan() {
+  saved_ = Attempt{.id = scope_.attempt_id, .parent = scope_.parent_id};
+}
+
+void PlannerTrace::EndReplan(bool accepted) {
+  if (saved_ && scope_.attempt_id != saved_->id) {
+    // Stamp the terminal event with the abandoned attempt's identity.
+    const Attempt previous = *saved_;
+    const Attempt replacement{.id = scope_.attempt_id, .parent = scope_.parent_id};
+    if (accepted) {
+      scope_.attempt_id = previous.id;
+      scope_.parent_id = previous.parent;
+    }
+    Summary("planning", "attempt", TraceOutcome::kRejected, "superseded");
+    const auto& kept = accepted ? replacement : previous;
+    scope_.attempt_id = kept.id;
+    scope_.parent_id = kept.parent;
+  }
+  saved_.reset();
+}
+
+void PlannerTrace::BeginRun() {
+  scope_.run_id = ++runs_;
+  run_parent_ = scope_.parent_id;
+  Summary("execution", "run", TraceOutcome::kApplied, "begin");
+  scope_.parent_id = events_;
+}
+
+void PlannerTrace::EndRun() {
+  scope_.parent_id = run_parent_;
+  scope_.run_id = 0;
+}
+
+uint64_t PlannerTrace::BeginBlock() { return std::exchange(scope_.block_id, ++blocks_); }
+
+void PlannerTrace::EndBlock(uint64_t previous) { scope_.block_id = previous; }
+
+void PlannerTrace::BeginTrial() {
+  scope_.trial_id = ++trials_;
+  Summary("sharing", "trial", TraceOutcome::kApplied, "begin");
+}
+
+void PlannerTrace::EndTrial(bool retained) {
+  Summary("sharing", "trial", retained ? TraceOutcome::kApplied : TraceOutcome::kRejected,
+          retained ? "retained" : "lost_consumer");
+  scope_.trial_id = 0;
+}
+
+void PlannerTrace::Summary(std::string_view phase, std::string_view rule, TraceOutcome outcome,
+                           std::string_view reason, Facts facts) {
+  if (events_ >= options_.max_events) {
+    ++dropped_;
+    return;
+  }
+  TraceEvent event = scope_;
+  event.phase = phase;
+  event.rule = rule;
+  event.outcome = outcome;
+  event.reason = reason;
+  for (const auto& fact : facts) {
+    if (fact.key == "node_id") {
+      event.node_id = Narrow<uint64_t>(fact.value);
+    }
+  }
+  event.evidence = facts;
+  Emit(event);
+}
+
+bool PlannerTrace::Selected(std::string_view rule) const {
+  return (options_.rule.empty() || options_.rule == rule) &&
+         (options_.attempt_id == 0 || scope_.attempt_id == options_.attempt_id) &&
+         (options_.trial_id == 0 || scope_.trial_id == options_.trial_id) &&
+         (options_.region_id == 0 || scope_.region_id == options_.region_id);
+}
+
+void PlannerTrace::Decision(std::string_view phase, std::string_view rule, TraceOutcome outcome,
+                            std::string_view reason, Facts facts) {
+  if (WantsDecisions() && Selected(rule)) {
+    Summary(phase, rule, outcome, reason, facts);
+  }
+}
+
+void PlannerTrace::Search(std::string_view phase, std::string_view rule, TraceOutcome outcome,
+                          std::string_view reason, Facts facts) {
+  if (WantsSearch() && Selected(rule)) {
+    Summary(phase, rule, outcome, reason, facts);
+  }
+}
+
+uint64_t PlannerTrace::NodeId(const LogicalNodePtr& node) {
+  if (!node) {
+    return 0;
+  }
+  return OwnerId(node);
+}
+
+uint64_t PlannerTrace::OwnerId(const WeakNode& node) {
+  const WeakNode empty;
+  if (!node.owner_before(empty) && !empty.owner_before(node)) {
+    return 0;
+  }
+  if (const auto it = nodes_.find(node); it != nodes_.end()) {
+    return it->second.id;
+  }
+  if (nodes_.size() >= options_.max_events) {
+    ++dropped_;
+    return 0;
+  }
+  const uint64_t id = nodes_.size() + 1;
+  nodes_.emplace(node, Identity{.id = id});
+  return id;
+}
+
+uint64_t PlannerTrace::Snapshot(const LogicalNodePtr& node) {
+  if (!node || options_.plans == TracePlans::kNone) {
+    return 0;
+  }
+  const uint64_t id = NodeId(node);
+  if (id == 0) {
+    return 0;
+  }
+  auto& identity = nodes_.find(node)->second;
+  if (identity.emitted) {
+    return id;
+  }
+  if (events_ >= options_.max_events) {
+    ++dropped_;
+    return 0;
+  }
+  TraceEvent event = scope_;
+  event.phase = "snapshot";
+  event.rule = "node";
+  event.reason = "defined";
+  event.outcome = TraceOutcome::kApplied;
+  event.node_id = id;
+  auto& data = event.node.emplace();
+  data.kind = NodeName(*node);
+  for (const auto& input : InputsOf(*node)) {
+    const auto child = Snapshot(input);
+    if (child == 0 && input) {
+      return 0;
+    }
+    data.inputs.push_back(child);
+  }
+  data.columns = OutputIds(*node);
+  if (const auto* join = std::get_if<JoinNode>(node.get())) {
+    data.join = ToString(join->kind);
+    data.build = ToString(join->build);
+    data.estimate = join->estimate;
+  }
+  if (options_.full) {
+    data.detail = ExplainNode(*node);
+  }
+  Emit(event);
+  identity.emitted = event.event_id != 0;
+  return identity.emitted ? id : 0;
+}
+
+void PlannerTrace::BeginStep(int step, const LogicalNodePtr& input) {
+  scope_.step = step;
+  input_ = input;
+  before_ = NodeId(input);
+  if (step == 1) {
+    TraceEvent event = scope_;
+    event.phase = "logical";
+    event.rule = "initial";
+    event.reason = "bound";
+    event.outcome = TraceOutcome::kApplied;
+    event.after = Snapshot(input);
+    event.node_id = before_;
+    Emit(event);
+  }
+  step_start_ = Clock::now();
+}
+
+void PlannerTrace::EndStep(const LogicalNodePtr& output, std::string_view reason,
+                           std::optional<TraceOutcome> outcome) {
+  TraceEvent event = scope_;
+  if (outcome != TraceOutcome::kSkipped) {
+    event.duration_ns = Elapsed(step_start_);
+  }
+  event.phase = "logical";
+  event.rule = kSteps[Narrow<std::size_t>(event.step)];
+  event.node_id = NodeId(output);
+  // Exhausting the node table must never turn two unknown IDs into a match.
+  const bool changed = input_.owner_before(output) || output.owner_before(input_);
+  input_.reset();
+  event.outcome = outcome.value_or(changed ? TraceOutcome::kApplied : TraceOutcome::kUnchanged);
+  event.reason = changed ? "root_replaced" : "same_root";
+  if (!reason.empty()) {
+    event.reason = reason;
+  }
+  if (options_.plans == TracePlans::kAll ||
+      (options_.plans == TracePlans::kChanged && (changed || event.step == 29))) {
+    event.before = before_;
+    event.after = Snapshot(output);
+  }
+  Emit(event);
+  scope_.step = 0;
+}
+
+void PlannerTrace::Skip(int step, const LogicalNodePtr& root, std::string_view reason) {
+  BeginStep(step, root);
+  EndStep(root, reason, TraceOutcome::kSkipped);
+}
+
+}  // namespace antb1::plan

@@ -21,6 +21,7 @@
 #include "../join_statistics.h"
 #include "../union_aggregate.h"
 #include "plan_test_util.h"
+#include "trace_test_util.h"
 
 namespace antb1::plan {
 namespace {
@@ -1384,6 +1385,19 @@ TEST(AggregatePlacementTest, ConditionalPreSumNeedsAnEightfoldReductionAcrossThe
     const auto result = Optimize(*bound, {.memory_limit = 1024 * 1024}, &fallback);
     ASSERT_TRUE(result.ok()) << result.status();
     EXPECT_EQ(fallback.root != nullptr, domain == 100);
+
+    testing::TraceRecorder sink;
+    PlannerTrace trace(sink);
+    trace.Start();
+    const auto traced = Optimize(*bound, {.memory_limit = 1024 * 1024, .trace = &trace}, &fallback);
+    trace.Finish(traced.ok());
+    ASSERT_TRUE(traced.ok()) << traced.status();
+    EXPECT_EQ(Explain(*traced), Explain(*result));
+    // With one worker and one measure the state budget covers 192 * groups * 6
+    // bytes per arm. At 800 groups the half-MiB limit binds before the cost test.
+    const std::string_view decline = domain == 800 ? "state_budget" : "no_reduction";
+    EXPECT_NE(sink.Find("union_pre_sum", domain == 100 ? "reduction" : decline), nullptr);
+    EXPECT_EQ(sink.Find("union_split", "single_thread") != nullptr, domain != 100);
   }
 }
 
@@ -1472,6 +1486,62 @@ TEST(AggregatePlacementTest, UnionPlacementRequiresUsableScanEstimates) {
     ColumnId last{6};
     const auto rewritten = RewriteUnionAggregates(group, {.threads = 4}, last, {});
     EXPECT_EQ(rewritten != group, test.splits);
+  }
+}
+
+TEST(AggregatePlacementTest, TraceSeparatesCostVerdictFromTheActualExchange) {
+  const auto catalog = GateCatalog();
+  struct Case {
+    std::string_view sql;
+    std::string_view cost;
+    std::string_view exchange;
+    int64_t groups;
+    bool changed;
+  };
+  for (const auto& item :
+       {Case{.sql = "SELECT wide.dk, COUNT(facts.v) FROM facts, wide WHERE facts.few = "
+                    "wide.dk GROUP BY wide.dk",
+             .cost = "reduction",
+             .exchange = "reduction",
+             .groups = 10,
+             .changed = true},
+        Case{.sql = "SELECT wide.dk, AVG(facts.v) FROM facts, wide WHERE facts.few = "
+                    "wide.dk GROUP BY wide.dk",
+             .cost = "reduction",
+             .exchange = "avg_requires_pair",
+             .groups = 10,
+             .changed = false},
+        Case{.sql = "SELECT twin.dk, SUM(facts.v) FROM facts, twin WHERE facts.many = "
+                    "twin.dk GROUP BY twin.dk",
+             .cost = "no_reduction",
+             .exchange = "",
+             .groups = 1000,
+             .changed = false}}) {
+    SCOPED_TRACE(item.sql);
+    const auto bound = BindSql(item.sql, catalog, {.join_order = JoinOrderSearch::kDPccp});
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    testing::TraceRecorder sink;
+    PlannerTrace trace(sink);
+    trace.Start();
+    auto last = MaxColumnId(*bound->root);
+    const auto result = ExchangeAggregates(bound->root, last, {}, ExchangeMode::kOriginal, &trace);
+    trace.Finish(true);
+    EXPECT_EQ(result != bound->root, item.changed);
+    const auto* cost = sink.Find("partial_cost", item.cost);
+    ASSERT_NE(cost, nullptr);
+    EXPECT_EQ(testing::Fact(*cost, "groups"), item.groups);
+    EXPECT_EQ(testing::Fact(*cost, "rows_below"), 1000);
+    EXPECT_EQ(testing::Fact(*cost, "min_reduction"), 3);
+    const auto* exchange = sink.Find("exchange_aggregates", item.exchange);
+    if (item.exchange.empty()) {
+      EXPECT_EQ(cost->outcome, TraceOutcome::kRejected);
+      EXPECT_EQ(exchange, nullptr);
+    } else {
+      EXPECT_EQ(cost->outcome, TraceOutcome::kApplied);
+      ASSERT_NE(exchange, nullptr);
+      EXPECT_EQ(exchange->node_id, cost->node_id);
+      EXPECT_EQ(exchange->outcome, item.changed ? TraceOutcome::kApplied : TraceOutcome::kRejected);
+    }
   }
 }
 

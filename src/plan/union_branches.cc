@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <memory>
 #include <optional>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -11,6 +12,7 @@
 
 #include "antb1/common/int128.h"
 #include "antb1/plan/literal.h"
+#include "antb1/plan/planner_trace.h"
 #include "antb1/plan/types.h"
 
 namespace antb1::plan {
@@ -124,7 +126,8 @@ bool Movable(const FilterNode& filter, const UnionAllNode& node) {
   });
 }
 
-LogicalNodePtr IntoBranches(const FilterNode& filter, const UnionAllNode& node, bool* pruned) {
+LogicalNodePtr IntoBranches(const FilterNode& filter, const UnionAllNode& node, bool* pruned,
+                            PlannerTrace* trace) {
   std::vector<LogicalNodePtr> inputs;
   std::vector<std::vector<BoundColumn>> columns;
   for (std::size_t k = 0; k < node.inputs.size(); ++k) {
@@ -145,6 +148,15 @@ LogicalNodePtr IntoBranches(const FilterNode& filter, const UnionAllNode& node, 
       }
       kept.push_back(*std::move(moved));
     }
+    if (trace != nullptr) {
+      const std::string_view kept_reason = kept.empty() ? "always_true" : "residual_filter";
+      trace->Decision("rewrite", "union_branch", TraceOutcome::kApplied,
+                      ruled_out ? "never_true" : kept_reason,
+                      {{"node_id", trace->NodeId(node.inputs[k])},
+                       {"branch", k},
+                       {"predicates", filter.predicates.size()},
+                       {"remaining", ruled_out ? 0U : kept.size()}});
+    }
     if (ruled_out) {
       if (pruned != nullptr) {
         *pruned = true;
@@ -158,11 +170,11 @@ LogicalNodePtr IntoBranches(const FilterNode& filter, const UnionAllNode& node, 
                               .needed_above = std::nullopt,
                               .span = filter.span});
     }
-    inputs.push_back(FilterIntoUnionBranches(input, pruned));
+    inputs.push_back(FilterIntoUnionBranches(input, pruned, trace));
     columns.push_back(node.columns[k]);
   }
   if (inputs.empty()) {
-    UnionAllNode first{.inputs = {FilterIntoUnionBranches(node.inputs.front(), pruned)},
+    UnionAllNode first{.inputs = {FilterIntoUnionBranches(node.inputs.front(), pruned, trace)},
                        .columns = {node.columns.front()},
                        .ids = node.ids,
                        .span = node.span};
@@ -262,7 +274,8 @@ BranchTruth TruthInBranch(const UnionAllNode& node, std::size_t branch,
   return TruthOver(predicate, constant_of(predicate.column), constant_of(predicate.other));
 }
 
-LogicalNodePtr FilterIntoUnionBranches(const LogicalNodePtr& root, bool* pruned) {
+LogicalNodePtr FilterIntoUnionBranches(const LogicalNodePtr& root, bool* pruned,
+                                       PlannerTrace* trace) {
   if (root == nullptr) {
     return root;
   }
@@ -270,13 +283,14 @@ LogicalNodePtr FilterIntoUnionBranches(const LogicalNodePtr& root, bool* pruned)
       filter != nullptr && filter->input != nullptr) {
     if (const auto* node = std::get_if<UnionAllNode>(filter->input.get());
         node != nullptr && Movable(*filter, *node)) {
-      if (LogicalNodePtr rewritten = IntoBranches(*filter, *node, pruned); rewritten != nullptr) {
+      if (LogicalNodePtr rewritten = IntoBranches(*filter, *node, pruned, trace);
+          rewritten != nullptr) {
         return rewritten;
       }
     }
   }
-  return MapInputs(root, [pruned](const LogicalNodePtr& input) {
-    return FilterIntoUnionBranches(input, pruned);
+  return MapInputs(root, [pruned, trace](const LogicalNodePtr& input) {
+    return FilterIntoUnionBranches(input, pruned, trace);
   });
 }
 

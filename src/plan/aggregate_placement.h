@@ -28,6 +28,7 @@
 namespace antb1::plan {
 
 class RowEstimates;
+class PlannerTrace;
 
 // One legal placement of a grouped aggregate below a join on the chain beneath it: `joins_down` is
 // 1 for the join it reads and more for a deeper one.
@@ -159,7 +160,8 @@ std::vector<AggregatePlacement> AggregatePlacements(const LogicalPlan& plan);
 
 // D25: a partial and the expressions feeding it can run on rows a join discards.
 // Decide whether to retain the original placement phase before changing the order.
-bool NeedsOriginalPlacement(const LogicalNodePtr& root, RowEstimates& estimates);
+bool NeedsOriginalPlacement(const LogicalNodePtr& root, RowEstimates& estimates,
+                            PlannerTrace* trace = nullptr);
 
 enum class ExchangeMode : std::uint8_t { kOriginal, kFilteredLookups, kAfterSearch };
 
@@ -204,6 +206,7 @@ enum class ExchangeMode : std::uint8_t { kOriginal, kFilteredLookups, kAfterSear
 //     AVG in a position the gate admits.
 LogicalNodePtr ExchangeAggregates(const LogicalNodePtr& root, ColumnId& last_id,
                                   const std::set<const LogicalNode*>& preserve = {},
-                                  ExchangeMode mode = ExchangeMode::kOriginal);
+                                  ExchangeMode mode = ExchangeMode::kOriginal,
+                                  PlannerTrace* trace = nullptr);
 
 }  // namespace antb1::plan

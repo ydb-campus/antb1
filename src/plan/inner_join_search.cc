@@ -8,6 +8,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <variant>
@@ -18,10 +19,12 @@
 #include "antb1/common/narrow.h"
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/optimizer.h"
+#include "antb1/plan/planner_trace.h"
 #include "antb1/plan/types.h"
 
 #include "compute_safety.h"
 #include "dphyp.h"
+#include "dphyp_trace.h"
 #include "inner_join_inputs.h"
 #include "join_cost.h"
 #include "join_graph.h"
@@ -227,6 +230,30 @@ struct InnerGraph {
     return JoinSearchReason::kNone;
   }
 
+  void TraceEdges(PlannerTrace& trace) const {
+    for (std::size_t i = 0; i < graph.size(); ++i) {
+      const auto& edge = graph[i];
+      if (i < keys.size()) {
+        const auto& key = keys[i];
+        trace.Search("dphyp", "hyperedge", TraceOutcome::kApplied,
+                     i < written_keys ? "written_key" : "inferred_key",
+                     {{"predicate", edge.predicate().index},
+                      {"left", edge.left()},
+                      {"right", edge.right()},
+                      {"left_column", std::to_underlying(key.a_key)},
+                      {"right_column", std::to_underlying(key.b_key)},
+                      {"left_domain", key.a_domain.value_or(-1)},
+                      {"right_domain", key.b_domain.value_or(-1)},
+                      {"null_equal", key.null_equal}});
+      } else {
+        trace.Search("dphyp", "hyperedge", TraceOutcome::kApplied, "residual",
+                     {{"predicate", edge.predicate().index},
+                      {"left", edge.left()},
+                      {"right", edge.right()}});
+      }
+    }
+  }
+
   // Match the binder's payload model. Direct aliases share one live value.
   void PricePayload() {
     std::map<ColumnId, std::size_t> positions;
@@ -387,30 +414,63 @@ struct MemorySearch {
     DPhypSplit split;
     const Choice* left = nullptr;
     const Choice* right = nullptr;
+    std::size_t id = 0;  // Region-local trace identity. Never participates in dominance.
   };
 
   Pricing& price;
+  PlannerTrace* trace;
+  std::size_t next_id = 0;
   DPhypResult result;
   std::vector<std::vector<Choice>> memo;
   bool uniform_keys = false;
 
-  bool Retain(JoinMask set, const Choice& next) {
+  bool Retain(JoinMask set, Choice next, BuildSide side = BuildSide::kRight) {
     auto& choices = memo[set];
+    if (trace != nullptr) {
+      next.id = ++next_id;
+    }
+    const auto observe = [&](TraceOutcome outcome, std::string_view reason, std::size_t other = 0) {
+      if (trace != nullptr) {
+        trace->Search("dphyp", "memo", outcome, reason,
+                      {{"set", set},
+                       {"left", next.split.left},
+                       {"right", next.split.right},
+                       {"candidate", next.id},
+                       {"dominated_by", other},
+                       {"left_candidate", next.left != nullptr ? next.left->id : 0},
+                       {"right_candidate", next.right != nullptr ? next.right->id : 0},
+                       {"build_left", side == BuildSide::kLeft},
+                       {"rows", next.estimate.rows.value_or(-1)},
+                       {"cost", next.estimate.cost},
+                       {"peak_bytes", next.estimate.memory.peak},
+                       {"retained_bytes", next.estimate.memory.retained}});
+      }
+    };
     const auto dominates = [&](const Estimate& a, const Estimate& b) {
       return a.rows == b.rows &&
              DominatesJoinOrder(a.cost, a.memory, b.cost, b.memory, price.limits.memory_limit);
     };
-    if (std::ranges::any_of(
-            choices, [&](const Choice& c) { return dominates(c.estimate, next.estimate); })) {
+    const auto better = std::ranges::find_if(
+        choices, [&](const Choice& c) { return dominates(c.estimate, next.estimate); });
+    if (better != choices.end()) {
+      observe(TraceOutcome::kRejected, "dominated", better->id);
       return true;
     }
-    result.entries -= std::erase_if(
-        choices, [&](const Choice& c) { return dominates(next.estimate, c.estimate); });
+    result.entries -= std::erase_if(choices, [&](const Choice& c) {
+      const bool remove = dominates(next.estimate, c.estimate);
+      if (remove && trace != nullptr) {
+        trace->Search("dphyp", "evict", TraceOutcome::kApplied, "dominated",
+                      {{"set", set}, {"candidate", c.id}, {"dominated_by", next.id}});
+      }
+      return remove;
+    });
     if (result.entries == price.limits.max_entries) {
       result.status = DPhypStatus::kMemoLimit;
+      observe(TraceOutcome::kRejected, "memo_limit");
       return false;
     }
     ++result.entries;
+    observe(TraceOutcome::kApplied, "insert");
     choices.push_back(next);
     return true;
   }
@@ -457,12 +517,14 @@ struct MemorySearch {
     const auto& y = reverse ? left : right;
     const auto side = ChooseBuildSide(x.estimate.rows, y.estimate.rows, price.ratio);
     const auto estimate = price.Combine(a, b, x.estimate, y.estimate, side, crossing);
-    return Retain(
-        a | b, {.estimate = estimate, .split = {.left = a, .right = b}, .left = &x, .right = &y});
+    return Retain(a | b,
+                  {.estimate = estimate, .split = {.left = a, .right = b}, .left = &x, .right = &y},
+                  side);
   }
 
   bool Visit(JoinMask a, JoinMask b, std::vector<std::size_t>& crossing) {
     if (memo[a].empty() || memo[b].empty()) {
+      TraceMissingChild(trace, a, b);
       return true;
     }
     ++result.pairs;
@@ -523,6 +585,12 @@ struct MemorySearch {
       result.status = DPhypStatus::kComplete;
       result.memo.resize(memo.size());
       Save(Narrow<JoinMask>(memo.size() - 1), *best);
+      if (trace != nullptr) {
+        trace->Search("dphyp", "winner", TraceOutcome::kApplied, "best_memo_entry",
+                      {{"candidate", best->id},
+                       {"cost", best->estimate.cost},
+                       {"peak_bytes", best->estimate.memory.peak}});
+      }
     }
     return std::move(result);
   }
@@ -536,6 +604,7 @@ struct Built {
 struct Winner {
   const InnerGraph& g;
   Pricing& price;
+  PlannerTrace* trace;
   std::span<const DPhypEntry> memo;
   IndependentKeys enforced;
   JoinMask leaves = 0;
@@ -602,6 +671,16 @@ struct Winner {
     join.build = ChooseBuildSide(left.estimate.rows, right.estimate.rows, price.ratio);
     const auto estimate = price.Combine(a, b, left.estimate, right.estimate, join.build, crossing);
     join.estimate = estimate.rows;
+    if (trace != nullptr) {
+      trace->Decision("dphyp", "reconstruct", TraceOutcome::kApplied, "executable_build",
+                      {{"left", a},
+                       {"right", b},
+                       {"build_left", join.build == BuildSide::kLeft},
+                       {"rows", estimate.rows.value_or(-1)},
+                       {"memo_cost", memo[set].cost},
+                       {"cost", estimate.cost},
+                       {"peak_bytes", estimate.memory.peak}});
+    }
     return {.root = std::make_shared<const LogicalNode>(std::move(join)), .estimate = estimate};
   }
 
@@ -628,7 +707,7 @@ InnerJoinResult SearchInnerJoins(const LogicalNodePtr& root, RowEstimates& estim
 
 InnerJoinResult SearchInnerRegion(const LogicalNodePtr& root, JoinRegion& region,
                                   RowEstimates& estimates, int64_t build_side_ratio,
-                                  DPhypLimits limits) {
+                                  DPhypLimits limits, PlannerTrace* trace) {
   InnerJoinResult result{.root = root};
   NumberForSearch(region);
   const auto filters =
@@ -669,9 +748,22 @@ InnerJoinResult SearchInnerRegion(const LogicalNodePtr& root, JoinRegion& region
   if (limits.memory_limit && all_fit && price.ConstantRows()) {
     problem.fixed_build = BuildSide::kRight;
   }
+  if (trace != nullptr) {
+    std::string_view strategy = "work_only";
+    if (problem.fixed_build) {
+      strategy = "constant_rows";
+    } else if (limits.memory_limit) {
+      strategy = all_fit ? "all_fit" : "memory_frontier";
+    }
+    TraceDPhypInputs(*trace, region, inputs->relations, limits, build_side_ratio, strategy);
+    if (trace->WantsSearch()) {
+      g.TraceEdges(*trace);
+    }
+  }
+  auto* detail = trace != nullptr && trace->WantsSearch() ? trace : nullptr;
   const auto search = !limits.memory_limit || problem.fixed_build
-                          ? SearchDPhyp(problem, limits)
-                          : MemorySearch{.price = price}.Solve();
+                          ? SearchDPhyp(problem, limits, nullptr, detail)
+                          : MemorySearch{.price = price, .trace = detail}.Solve();
   result.search = search.status;
   result.pairs = search.pairs;
   result.entries = search.entries;
@@ -686,6 +778,7 @@ InnerJoinResult SearchInnerRegion(const LogicalNodePtr& root, JoinRegion& region
     }
     Winner winner{.g = g,
                   .price = price,
+                  .trace = trace,
                   .memo = search.memo,
                   .accounted = std::vector<bool>(g.spans.size())};
     auto candidate = winner.Rebuild();

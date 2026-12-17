@@ -28,6 +28,7 @@
 #include "antb1/plan/join_search_details.h"
 #include "antb1/plan/literal.h"
 #include "antb1/plan/logical_plan.h"
+#include "antb1/plan/planner_trace.h"
 #include "antb1/plan/shared_sub_plans.h"
 #include "antb1/plan/sql_status.h"
 
@@ -71,6 +72,15 @@ LogicalNodePtr MapInputs(const LogicalNodePtr& node, const F& f) {
     }
   }
   return changed ? WithInputs(*node, std::move(inputs)) : node;
+}
+
+// Report a matched rewrite at the original occurrence. Later root guards can
+// discard a locally successful transformation.
+void TraceRewrite(PlannerTrace* trace, const LogicalNodePtr& node, std::string_view rule,
+                  TraceOutcome outcome, std::string_view reason) {
+  if (trace != nullptr && trace->WantsDecisions()) {
+    trace->Decision("rewrite", rule, outcome, reason, {{"node_id", trace->NodeId(node)}});
+  }
 }
 
 bool IsOrdinaryEquijoin(const JoinNode& join) {
@@ -179,8 +189,10 @@ std::optional<SelfJoinMembership> UnequalSelfJoin(const LogicalNode* node, Colum
 // Semi(Semi(outer, S), R INNER JOIN S) is Semi(Semi(outer, S), R) when all three
 // equalities use the same key. Keep the build order: R is read only after the first semi
 // leaves survivors, and the discarded self-join has already been evaluated for that key.
-LogicalNodePtr RemoveRepeatedSelfJoinMembership(const LogicalNodePtr& node) {
-  auto current = MapInputs(node, RemoveRepeatedSelfJoinMembership);
+LogicalNodePtr RemoveRepeatedSelfJoinMembership(const LogicalNodePtr& node, PlannerTrace* trace) {
+  auto current = MapInputs(node, [trace](const LogicalNodePtr& input) {
+    return RemoveRepeatedSelfJoinMembership(input, trace);
+  });
   const auto* second = std::get_if<JoinNode>(current.get());
   const auto left_semi = [](const JoinNode* join) {
     return join != nullptr && join->kind == JoinKind::kSemi && join->build == BuildSide::kLeft &&
@@ -218,8 +230,11 @@ LogicalNodePtr RemoveRepeatedSelfJoinMembership(const LogicalNodePtr& node) {
   }
   const auto known = UnequalSelfJoin(first->right.get(), first->keys.front().right.id);
   if (!known || known != UnequalSelfJoin(probe_input.get(), probe_key.id)) {
+    TraceRewrite(trace, node, "remove_self_membership", TraceOutcome::kRejected,
+                 "membership_unproved");
     return current;
   }
+  TraceRewrite(trace, node, "remove_self_membership", TraceOutcome::kApplied, "membership_proved");
   JoinNode out = *second;
   out.right = build_input;
   out.keys.front().right = build_key;
@@ -293,8 +308,10 @@ bool ScanProvidesProbeKey(const LogicalNode& node, ColumnId key) {
   return false;
 }
 
-LogicalNodePtr PlaceScalarEqualityOnBuild(const LogicalNodePtr& node) {
-  LogicalNodePtr current = MapInputs(node, PlaceScalarEqualityOnBuild);
+LogicalNodePtr PlaceScalarEqualityOnBuild(const LogicalNodePtr& node, PlannerTrace* trace) {
+  LogicalNodePtr current = MapInputs(node, [trace](const LogicalNodePtr& input) {
+    return PlaceScalarEqualityOnBuild(input, trace);
+  });
   const auto* filter = std::get_if<FilterNode>(current.get());
   if (filter == nullptr || filter->predicates.size() != 1) {
     return current;
@@ -325,6 +342,7 @@ LogicalNodePtr PlaceScalarEqualityOnBuild(const LogicalNodePtr& node) {
   const ColumnId column = value_on_left ? right.id : left.id;
   auto extracted = ExtractJoinForColumn(scalar->left, column);
   if (!extracted) {
+    TraceRewrite(trace, node, "scalar_on_build", TraceOutcome::kRejected, "no_matching_build");
     return current;
   }
 
@@ -337,8 +355,10 @@ LogicalNodePtr PlaceScalarEqualityOnBuild(const LogicalNodePtr& node) {
   const BoundColumn& probe_key = build_left ? key.right : key.left;
   if ((!IsInteger(probe_key.type) && probe_key.type != LogicalType::kDate) ||
       !ScanProvidesProbeKey(*extracted->remaining, probe_key.id)) {
+    TraceRewrite(trace, node, "scalar_on_build", TraceOutcome::kRejected, "unsupported_probe_key");
     return current;
   }
+  TraceRewrite(trace, node, "scalar_on_build", TraceOutcome::kApplied, "preserve_scalar_check");
   auto& build = build_left ? join.left : join.right;
   auto& probe = build_left ? join.right : join.left;
   JoinNode one_row = *scalar;
@@ -428,9 +448,9 @@ bool CanReassociate(const JoinNode& join) {
 // of B. Build the A/B join from the smaller B/C result when the estimates
 // predict a reduction. Bind by column ID until the final position resolution.
 LogicalNodePtr ReassociateNullRejectedLeftJoin(const LogicalNodePtr& node, RowEstimates& estimates,
-                                               int64_t build_ratio) {
+                                               int64_t build_ratio, PlannerTrace* trace) {
   LogicalNodePtr current = MapInputs(node, [&](const LogicalNodePtr& input) {
-    return ReassociateNullRejectedLeftJoin(input, estimates, build_ratio);
+    return ReassociateNullRejectedLeftJoin(input, estimates, build_ratio, trace);
   });
   const auto* inner = std::get_if<JoinNode>(current.get());
   if (inner == nullptr || inner->kind != JoinKind::kInner || inner->keys.size() != 1 ||
@@ -461,18 +481,32 @@ LogicalNodePtr ReassociateNullRejectedLeftJoin(const LogicalNodePtr& node, RowEs
   const auto preserved_rows = estimates.Rows(*outer->left);
   const auto unfiltered_dimension_rows = estimates.Rows(*dimension);
   if (!domain || !build_rows || !preserved_rows || !unfiltered_dimension_rows) {
+    TraceRewrite(trace, node, "reassociate_null_rejected_left", TraceOutcome::kRejected,
+                 "unknown_estimate");
     return current;
   }
   const int64_t dimension_rows = estimates.FilteredScanRows(*dimension, *unfiltered_dimension_rows);
   if (dimension_rows >= *domain || dimension_rows >= *build_rows) {
+    TraceRewrite(trace, node, "reassociate_null_rejected_left", TraceOutcome::kRejected,
+                 "no_reduction");
     return current;
   }
   const auto reduced = Int128ToInt64(Int128{*build_rows} * dimension_rows / *domain);
   // An extra pass over B must buy a smaller hash build. Bound that build during execution,
   // since skew and duplicates can invalidate the estimate from the column's range.
   const int64_t build_limit = std::min(*build_rows, *preserved_rows) / 2;
-  if (!reduced || *reduced > build_limit ||
-      ChooseBuildSide(preserved_rows, reduced, build_ratio) != BuildSide::kRight) {
+  const bool smaller = reduced && *reduced <= build_limit &&
+                       ChooseBuildSide(preserved_rows, reduced, build_ratio) == BuildSide::kRight;
+  if (trace != nullptr && trace->WantsDecisions()) {
+    trace->Decision("rewrite", "reassociate_null_rejected_left",
+                    smaller ? TraceOutcome::kApplied : TraceOutcome::kRejected,
+                    smaller ? "smaller_build" : "build_guard",
+                    {{"node_id", trace->NodeId(node)},
+                     {"build_rows", *build_rows},
+                     {"reduced_rows", reduced.value_or(-1)},
+                     {"build_limit", build_limit}});
+  }
+  if (!smaller) {
     return current;
   }
   JoinNode below = *inner;
@@ -541,16 +575,28 @@ const JoinNode* LeftJoinRejectedBy(const FilterNode& filter) {
 }
 
 LogicalNodePtr SimplifyFilteredLeftJoins(const LogicalNodePtr& node, RowEstimates& estimates,
-                                         int64_t build_ratio) {
+                                         int64_t build_ratio, PlannerTrace* trace) {
   auto current = MapInputs(node, [&](const LogicalNodePtr& input) {
-    return SimplifyFilteredLeftJoins(input, estimates, build_ratio);
+    return SimplifyFilteredLeftJoins(input, estimates, build_ratio, trace);
   });
   const auto* filter = std::get_if<FilterNode>(current.get());
   const auto* join = filter == nullptr ? nullptr : LeftJoinRejectedBy(*filter);
   // An empty inner build can skip its probe. Changing the build or pushing a filter can
   // also skip evaluation on either input, so checked computations must keep their order.
   if (join == nullptr || !IsTotalJoinInput(*join->left) || !IsTotalJoinInput(*join->right)) {
+    if (trace != nullptr && filter != nullptr) {
+      const auto* original = std::get_if<JoinNode>(filter->input.get());
+      if (original != nullptr && original->kind == JoinKind::kLeft) {
+        trace->Decision("rewrite", "left_to_inner", TraceOutcome::kRejected,
+                        join != nullptr ? "unsafe_input" : "null_rejection_unproved",
+                        {{"node_id", trace->NodeId(node)}});
+      }
+    }
     return current;
+  }
+  if (trace != nullptr) {
+    trace->Decision("rewrite", "left_to_inner", TraceOutcome::kApplied, "null_rejected",
+                    {{"node_id", trace->NodeId(node)}});
   }
   JoinNode inner = *join;
   inner.kind = JoinKind::kInner;
@@ -582,9 +628,10 @@ LogicalNodePtr SimplifyFilteredLeftJoins(const LogicalNodePtr& node, RowEstimate
 }
 
 LogicalNodePtr ReassociatePreservedJoins(const LogicalNodePtr& node, JoinKind kind,
-                                         RowEstimates& estimates, int64_t build_ratio) {
+                                         RowEstimates& estimates, int64_t build_ratio,
+                                         PlannerTrace* trace) {
   LogicalNodePtr current = MapInputs(node, [&](const LogicalNodePtr& input) {
-    return ReassociatePreservedJoins(input, kind, estimates, build_ratio);
+    return ReassociatePreservedJoins(input, kind, estimates, build_ratio, trace);
   });
   const auto* inner = std::get_if<JoinNode>(current.get());
   if (inner == nullptr || inner->kind != JoinKind::kInner || !IsOrdinaryEquijoin(*inner)) {
@@ -606,8 +653,10 @@ LogicalNodePtr ReassociatePreservedJoins(const LogicalNodePtr& node, JoinKind ki
       !IsOrdinaryEquijoin(*outer) || (filter != nullptr && !CanReassociate(*inner))) {
     return current;
   }
+  const std::string_view rule = kind == JoinKind::kAnti ? "reassociate_anti" : "reassociate_left";
   const std::optional<int64_t> preserved_rows = outer->left_input_estimate;
   if (!preserved_rows.has_value() || *preserved_rows == std::numeric_limits<int64_t>::max()) {
+    TraceRewrite(trace, node, rule, TraceOutcome::kRejected, "unknown_estimate");
     return current;
   }
   const std::vector<ColumnId> preserved = OutputIds(*outer->left);
@@ -622,6 +671,7 @@ LogicalNodePtr ReassociatePreservedJoins(const LogicalNodePtr& node, JoinKind ki
     return current;
   }
   std::optional<int64_t> joined = inner->estimate;
+  std::optional<int64_t> probes = preserved_rows;
   if (kind == JoinKind::kAnti) {
     // Keep both hash builds on the same inputs. Date-first has to produce fewer rows for
     // the second join to probe than anti-first.
@@ -632,26 +682,30 @@ LogicalNodePtr ReassociatePreservedJoins(const LogicalNodePtr& node, JoinKind ki
     const JoinKey& key = inner->keys.front();
     joined = FilteredJoinRows(*preserved_rows, *dimension, outer_on_left ? key.right : key.left,
                               estimates);
-    const auto survivors = AntiSurvivorEstimate(*outer, *preserved_rows, estimates);
-    if (!joined || !survivors || *joined >= *survivors) {
-      return current;
-    }
-  } else {
+    probes = AntiSurvivorEstimate(*outer, *preserved_rows, estimates);
+  } else if (filter != nullptr) {
     // The binder prices the outer unit before its WHERE filter (RelationEstimate). The
     // parent's estimate therefore measures the effect of the dimension join. For the filtered
     // case, scale it down to the original preserved input before comparing build sizes.
-    if (filter != nullptr) {
-      if (!joined || !outer->estimate || *outer->estimate <= 0 ||
-          *joined == std::numeric_limits<int64_t>::max() ||
-          *outer->estimate == std::numeric_limits<int64_t>::max()) {
-        return current;
-      }
-      const Int128 product = Int128{*joined} * *preserved_rows;
-      joined = Int128ToInt64((product + *outer->estimate - 1) / *outer->estimate);
-    }
-    if (!joined || *joined >= *preserved_rows) {
+    if (!joined || !outer->estimate || *outer->estimate <= 0 ||
+        *joined == std::numeric_limits<int64_t>::max() ||
+        *outer->estimate == std::numeric_limits<int64_t>::max()) {
       return current;
     }
+    const Int128 product = Int128{*joined} * *preserved_rows;
+    joined = Int128ToInt64((product + *outer->estimate - 1) / *outer->estimate);
+  }
+  const bool fewer = joined && probes && *joined < *probes;
+  if (trace != nullptr && trace->WantsDecisions()) {
+    const std::string_view refusal = !joined || !probes ? "unknown_estimate" : "no_reduction";
+    trace->Decision("rewrite", rule, fewer ? TraceOutcome::kApplied : TraceOutcome::kRejected,
+                    fewer ? "fewer_probes" : refusal,
+                    {{"node_id", trace->NodeId(node)},
+                     {"probes_before", probes.value_or(-1)},
+                     {"probes_after", joined.value_or(-1)}});
+  }
+  if (!fewer) {
+    return current;
   }
 
   // Keep the orientation. Reprice the moved join when the following simplification can
@@ -1064,6 +1118,7 @@ class ComputeSafety {
 };
 
 struct PushdownState {
+  PlannerTrace* trace = nullptr;
   std::set<const LogicalNode*> preserve;
   ComputeSafety compute_safety;
   std::set<ColumnId> pushed_group_keys;
@@ -1209,7 +1264,8 @@ LogicalNodePtr PushKeyFilter(const LogicalNodePtr& node, const Predicate& predic
   if (std::holds_alternative<UnionAllNode>(*node)) {
     // A new condition above UNION ALL must reach its branches in this Optimize, too. Their
     // projections or aggregates may then admit it farther down. FALSE filters are left alone.
-    LogicalNodePtr branches = FilterIntoUnionBranches(placed, &state.keep_filtered_plan);
+    LogicalNodePtr branches =
+        FilterIntoUnionBranches(placed, &state.keep_filtered_plan, state.trace);
     return branches != placed ? PushGroupFilters(branches, state, context) : placed;
   }
   // Windows, limits, global aggregates, grouping sets and distinct set operations are barriers.
@@ -1378,7 +1434,15 @@ LogicalNodePtr PushGroupFilters(const LogicalNodePtr& node, PushdownState& state
     return PushGroupFilters(input, state, context.ForInput(*node));
   });
   if (const auto* filter = std::get_if<FilterNode>(current.get())) {
-    current = PlaceGroupFilter(current, *filter, state, context);
+    auto placed = PlaceGroupFilter(current, *filter, state, context);
+    if (state.trace != nullptr) {
+      state.trace->Decision(
+          "rewrite", "group_filter",
+          placed == current ? TraceOutcome::kUnchanged : TraceOutcome::kApplied,
+          placed == current ? "kept_above" : "pushed_down",
+          {{"node_id", state.trace->NodeId(node)}, {"predicates", filter->predicates.size()}});
+    }
+    current = std::move(placed);
   }
   if (const auto* join = std::get_if<JoinNode>(current.get());
       join != nullptr && (join->kind == JoinKind::kInner || join->kind == JoinKind::kLeft)) {
@@ -1401,7 +1465,15 @@ LogicalNodePtr PushGroupFilters(const LogicalNodePtr& node, PushdownState& state
             Predicate inferred = predicate;
             inferred.column = target;
             auto& input = from_left ? out.right : out.left;
-            input = PushKeyFilter(input, inferred, state, context.ForInput(*current));
+            auto pushed = PushKeyFilter(input, inferred, state, context.ForInput(*current));
+            if (state.trace != nullptr) {
+              state.trace->Decision(
+                  "rewrite", "propagate_key",
+                  pushed == input ? TraceOutcome::kUnchanged : TraceOutcome::kApplied,
+                  from_left ? "left_to_right" : "right_to_left",
+                  {{"node_id", state.trace->NodeId(input)}});
+            }
+            input = std::move(pushed);
           }
         }
       }
@@ -1502,14 +1574,19 @@ LogicalNodePtr PreferGroupedBuild(const LogicalNodePtr& node, PushdownState& sta
       !indexed->max.has_value() || indexed->non_null <= 0 || *indexed->min > *domain->min ||
       *indexed->max < *domain->max || *domain->min < std::numeric_limits<int64_t>::min() ||
       *domain->max > std::numeric_limits<int64_t>::max()) {
+    TraceRewrite(state.trace, node, "prefer_grouped_build", TraceOutcome::kRejected,
+                 "range_unproved");
     return current;
   }
   // Keep a scan build whose range could prune any of the grouped keys. Inside that range
   // the join indexes at most one row per key; the remaining keys of the group are constant.
   const Int128 groups = std::min<Int128>((*domain->max - *domain->min) + 1, domain->non_null);
   if (groups <= 0 || (groups * ratio) > (Int128{indexed->non_null} * 100)) {
+    TraceRewrite(state.trace, node, "prefer_grouped_build", TraceOutcome::kRejected, "build_ratio");
     return current;
   }
+  TraceRewrite(state.trace, node, "prefer_grouped_build", TraceOutcome::kApplied,
+               "unique_group_keys");
   JoinNode changed = *join;
   changed.build = left ? BuildSide::kRight : BuildSide::kLeft;
   return WithInputs(*current, {Make(std::move(changed))});
@@ -1517,19 +1594,24 @@ LogicalNodePtr PreferGroupedBuild(const LogicalNodePtr& node, PushdownState& sta
 
 // ---- rule 1: COUNT(*) without WHERE -> RowCount ----
 
-LogicalNodePtr CountStarToRowCount(const LogicalNodePtr& node) {
+LogicalNodePtr CountStarToRowCount(const LogicalNodePtr& node, PlannerTrace* trace) {
   if (const auto* agg = std::get_if<AggregateNode>(node.get())) {
     const auto* scan = std::get_if<ScanNode>(agg->input.get());
-    if (scan != nullptr && agg->aggregates.size() == 1 &&
-        agg->aggregates.front().kind == AggKind::kCountStar &&
-        scan->table->exact_row_count().has_value()) {
-      return Make(RowCountNode{.table = scan->table,
-                               .table_name = scan->table_name,
-                               .id = agg->aggregates.front().id,
-                               .span = agg->aggregates.front().span});
+    if (agg->aggregates.size() == 1 && agg->aggregates.front().kind == AggKind::kCountStar) {
+      if (scan == nullptr || !scan->table->exact_row_count().has_value()) {
+        TraceRewrite(trace, node, "metadata_count", TraceOutcome::kRejected,
+                     scan == nullptr ? "not_direct_scan" : "unknown_count");
+      } else {
+        TraceRewrite(trace, node, "metadata_count", TraceOutcome::kApplied, "exact_count");
+        return Make(RowCountNode{.table = scan->table,
+                                 .table_name = scan->table_name,
+                                 .id = agg->aggregates.front().id,
+                                 .span = agg->aggregates.front().span});
+      }
     }
   }
-  return MapInputs(node, CountStarToRowCount);
+  return MapInputs(
+      node, [trace](const LogicalNodePtr& input) { return CountStarToRowCount(input, trace); });
 }
 
 // ---- rule 2: GROUP BY keys that are functions of other keys ----
@@ -1632,7 +1714,7 @@ LogicalNodePtr GroupByDeterminingKeys(const GroupAggregateNode& group) {
 // no longer fail the query, as it does when every row computes it. A Sort reads everything. Both
 // inputs of a join count as limited under a Limit (a probe may stop early; conservative for the
 // build).
-LogicalNodePtr DependentKeys(const LogicalNodePtr& node, bool limited) {
+LogicalNodePtr DependentKeys(const LogicalNodePtr& node, bool limited, PlannerTrace* trace) {
   if (std::holds_alternative<LimitNode>(*node)) {
     limited = true;
   } else if (std::holds_alternative<SortNode>(*node)) {
@@ -1641,12 +1723,18 @@ LogicalNodePtr DependentKeys(const LogicalNodePtr& node, bool limited) {
   // A set operation reads every input in full (ADR 0039), as a GROUP BY does.
   const bool group = std::holds_alternative<GroupAggregateNode>(*node) ||
                      std::holds_alternative<SetOperationNode>(*node);
-  LogicalNodePtr current = MapInputs(
-      node, [&](const LogicalNodePtr& input) { return DependentKeys(input, limited && !group); });
-  if (const auto* aggregate = std::get_if<GroupAggregateNode>(current.get());
-      aggregate != nullptr && !limited) {
-    if (LogicalNodePtr rewritten = GroupByDeterminingKeys(*aggregate); rewritten != nullptr) {
+  LogicalNodePtr current = MapInputs(node, [&](const LogicalNodePtr& input) {
+    return DependentKeys(input, limited && !group, trace);
+  });
+  if (const auto* aggregate = std::get_if<GroupAggregateNode>(current.get())) {
+    if (limited) {
+      TraceRewrite(trace, node, "dependent_keys", TraceOutcome::kRejected, "early_stop");
+    } else if (LogicalNodePtr rewritten = GroupByDeterminingKeys(*aggregate)) {
+      TraceRewrite(trace, node, "dependent_keys", TraceOutcome::kApplied,
+                   "determined_by_other_keys");
       return rewritten;
+    } else {
+      TraceRewrite(trace, node, "dependent_keys", TraceOutcome::kRejected, "no_safe_dependency");
     }
   }
   return current;
@@ -1657,24 +1745,29 @@ LogicalNodePtr DependentKeys(const LogicalNodePtr& node, bool limited) {
 // Limit(Project(x)) -> Project(Limit(x)), and likewise for Compute: both keep every row, so
 // limiting first gives the same rows, copies or computes only the rows kept, and puts the Limit
 // right above a Sort (top-N). A Limit never moves below a Join.
-LogicalNodePtr LimitBelowProject(const LogicalNodePtr& node) {
+LogicalNodePtr LimitBelowProject(const LogicalNodePtr& node, PlannerTrace* trace) {
   if (const auto* limit = std::get_if<LimitNode>(node.get())) {
     if (const auto* project = std::get_if<ProjectNode>(limit->input.get())) {
+      TraceRewrite(trace, node, "limit_below_project", TraceOutcome::kApplied,
+                   "row_preserving_project");
       LimitNode below = *limit;
       below.input = project->input;
       ProjectNode above = *project;
-      above.input = LimitBelowProject(Make(std::move(below)));
+      above.input = LimitBelowProject(Make(std::move(below)), trace);
       return Make(std::move(above));
     }
     if (const auto* compute = std::get_if<ComputeNode>(limit->input.get())) {
+      TraceRewrite(trace, node, "limit_below_project", TraceOutcome::kApplied,
+                   "row_preserving_compute");
       LimitNode below = *limit;
       below.input = compute->input;
       ComputeNode above = *compute;
-      above.input = LimitBelowProject(Make(std::move(below)));
+      above.input = LimitBelowProject(Make(std::move(below)), trace);
       return Make(std::move(above));
     }
   }
-  return MapInputs(node, LimitBelowProject);
+  return MapInputs(
+      node, [trace](const LogicalNodePtr& input) { return LimitBelowProject(input, trace); });
 }
 
 // ---- rule 4: projection pruning ----
@@ -1685,7 +1778,8 @@ using Needed = std::set<ColumnId>;
 
 void Need(Needed& needed, const BoundColumn& column) { needed.insert(column.id); }
 
-LogicalNodePtr Prune(const LogicalNodePtr& node, Needed needed, bool before_exchange = false);
+LogicalNodePtr Prune(const LogicalNodePtr& node, Needed needed, bool before_exchange = false,
+                     PlannerTrace* trace = nullptr);
 
 LogicalNodePtr AntiJoinForFilter(const FilterNode& filter, const Needed& needed) {
   const auto* join = std::get_if<JoinNode>(filter.input.get());
@@ -1728,9 +1822,10 @@ struct Pruner {
   const LogicalNodePtr& node;
   Needed& needed;
   bool before_exchange;
+  PlannerTrace* trace;
 
   [[nodiscard]] LogicalNodePtr PruneInput(const LogicalNodePtr& input, Needed columns) const {
-    return Prune(input, std::move(columns), before_exchange);
+    return Prune(input, std::move(columns), before_exchange, trace);
   }
 
   // `node` (of one input) over its input pruned to `below`.
@@ -1748,11 +1843,24 @@ struct Pruner {
         out.ids.push_back(scan.ids.at(i));
       }
     }
+    if (trace != nullptr) {
+      const bool changed = out.ids.size() != scan.ids.size();
+      trace->Decision("rewrite", "scan_columns",
+                      changed ? TraceOutcome::kApplied : TraceOutcome::kUnchanged,
+                      changed ? "unused_columns" : "all_required",
+                      {{"node_id", trace->NodeId(node)},
+                       {"input_columns", scan.ids.size()},
+                       {"required_columns", out.ids.size()}});
+    }
     return Make(std::move(out));
   }
 
   LogicalNodePtr operator()(const FilterNode& filter) const {
     if (auto anti = AntiJoinForFilter(filter, needed)) {
+      if (trace != nullptr) {
+        trace->Decision("rewrite", "anti_join", TraceOutcome::kApplied, "unmatched_only",
+                        {{"node_id", trace->NodeId(node)}});
+      }
       return PruneInput(anti, std::move(needed));
     }
     FilterNode out = filter;
@@ -1952,19 +2060,28 @@ struct Pruner {
   }
 };
 
-LogicalNodePtr Prune(const LogicalNodePtr& node, Needed needed, bool before_exchange) {
-  return std::visit(Pruner{.node = node, .needed = needed, .before_exchange = before_exchange},
-                    *node);
+LogicalNodePtr Prune(const LogicalNodePtr& node, Needed needed, bool before_exchange,
+                     PlannerTrace* trace) {
+  return std::visit(
+      Pruner{.node = node, .needed = needed, .before_exchange = before_exchange, .trace = trace},
+      *node);
 }
 
 // Rule 6: every expression a Compute or a join's residual computes, rewritten by
 // RewriteArithmetic (arithmetic_rewrite.h). Reads no column id and adds none.
-LogicalNodePtr RewriteArithmeticIn(const LogicalNodePtr& node) {
-  LogicalNodePtr out = MapInputs(node, RewriteArithmeticIn);
-  const auto rewrite = [](std::vector<ExprPtr>& exprs) {
+LogicalNodePtr RewriteArithmeticIn(const LogicalNodePtr& node, PlannerTrace* trace) {
+  LogicalNodePtr out = MapInputs(
+      node, [trace](const LogicalNodePtr& input) { return RewriteArithmeticIn(input, trace); });
+  const auto rewrite = [&](std::vector<ExprPtr>& exprs) {
     bool changed = false;
     for (ExprPtr& expr : exprs) {
       ExprPtr rewritten = RewriteArithmetic(expr);
+      if (trace != nullptr) {
+        trace->Decision("rewrite", "arithmetic",
+                        rewritten != expr ? TraceOutcome::kApplied : TraceOutcome::kUnchanged,
+                        rewritten != expr ? "normalized" : "kept_expression",
+                        {{"node_id", trace->NodeId(node)}});
+      }
       if (rewritten != expr) {
         expr = std::move(rewritten);
         changed = true;
@@ -2059,14 +2176,25 @@ bool StillShared(const ReusableAggregate& before, const ReusableAggregate& after
 // those producers as boundaries, so the consumer's restriction stays above the shared result.
 template <class Rewrite>
 LogicalNodePtr PreserveSharedAggregates(const LogicalNodePtr& root, SharingEstimates& estimates,
-                                        PushdownState& state, const Rewrite& rewrite) {
+                                        PushdownState& state, PlannerTrace* trace,
+                                        const Rewrite& rewrite) {
+  const auto keep = [&] {
+    if (trace != nullptr) {
+      trace->EndTrial(true);
+    }
+  };
+  if (trace != nullptr) {
+    trace->BeginTrial();
+  }
   LogicalNodePtr next = rewrite(state);
   if (next == root || state.keep_filtered_plan) {
+    keep();
     return next;
   }
   std::vector<ColumnId> aggregate_ids;
   CollectAggregateIds(root, aggregate_ids);
   if (aggregate_ids.size() < 2) {
+    keep();
     return next;
   }
   const auto before = ReusableAggregates(root, estimates);
@@ -2086,11 +2214,18 @@ LogicalNodePtr PreserveSharedAggregates(const LogicalNodePtr& root, SharingEstim
     if (!lost) {
       break;
     }
+    if (trace != nullptr) {
+      trace->EndTrial(false);
+    }
     if (state.preserve.size() == previous) {
       return root;  // A change outside the protected members also obscured their sharing.
     }
+    if (trace != nullptr) {
+      trace->BeginTrial();
+    }
     next = rewrite(state);
   }
+  keep();
   return next;
 }
 
@@ -2289,7 +2424,7 @@ LogicalNodePtr TryAggregateWindow(const LogicalNodePtr& node, const JoinNode& jo
 }
 
 // Match against the original tree. A successful match replaces the entire subtree.
-LogicalNodePtr RewriteAggregateWindow(const LogicalNodePtr& root) {
+LogicalNodePtr RewriteAggregateWindow(const LogicalNodePtr& root, PlannerTrace* trace) {
   ColumnId last_id = kNoColumnId;
   std::optional<std::vector<SharedSubPlan>> shared;
   const auto rewrite = [&](this const auto& self, const LogicalNodePtr& node,
@@ -2300,9 +2435,12 @@ LogicalNodePtr RewriteAggregateWindow(const LogicalNodePtr& root) {
       for (const bool summary_left : {true, false}) {
         if (auto candidate = TryAggregateWindow(node, *join, summary_left, root, shared, last_id);
             candidate != node) {
+          TraceRewrite(trace, node, "aggregate_window", TraceOutcome::kApplied,
+                       summary_left ? "summary_left" : "summary_right");
           return candidate;
         }
       }
+      TraceRewrite(trace, node, "aggregate_window", TraceOutcome::kRejected, "no_matching_summary");
     }
     return MapInputs(
         node, [&](const LogicalNodePtr& input) { return self(input, context.ForInput(*node)); });
@@ -3166,26 +3304,74 @@ arrow::Result<LogicalPlan> OptimizeBoundPlan(const LogicalPlan& plan, const Bind
   if (plan.root == nullptr) {
     return plan;
   }
-  ARROW_ASSIGN_OR_RAISE(LogicalNodePtr root, Unnest(plan.root, options.build_side_ratio));
+  auto* trace = options.trace;
+  const auto begin = [trace](int step, const LogicalNodePtr& input) {
+    if (trace != nullptr) {
+      trace->BeginStep(step, input);
+    }
+  };
+  const auto end = [trace](const LogicalNodePtr& result, std::string_view reason = {},
+                           std::optional<TraceOutcome> outcome = {}) {
+    if (trace != nullptr) {
+      trace->EndStep(result, reason, outcome);
+    }
+  };
+  const auto skip = [trace](int step, const LogicalNodePtr& input, std::string_view reason) {
+    if (trace != nullptr) {
+      trace->Skip(step, input, reason);
+    }
+  };
+  const auto resolve = [&](const LogicalNodePtr& input) {
+    begin(29, input);
+    auto result = ResolvePositions({.root = input, .output = plan.output});
+    end(result.root);
+    return result;
+  };
+  begin(1, plan.root);
+  auto unnested = Unnest(plan.root, options.build_side_ratio, nullptr, trace);
+  if (!unnested.ok()) {
+    end(plan.root, "unnesting_refusal", TraceOutcome::kFailed);
+    return unnested.status();
+  }
+  LogicalNodePtr root = *std::move(unnested);
+  end(root);
+  begin(2, root);
   // Move a selective inner join into the preserved input of a left join before pruning its
   // columns. Consumers resolve by id. If the root's positional output changes, discard the
   // entire trial.
   if (LogicalNodePtr reordered = ReassociatePreservedJoins(root, JoinKind::kLeft, join_estimates,
-                                                           options.build_side_ratio);
+                                                           options.build_side_ratio, trace);
       reordered != root && OutputIds(*reordered) == OutputIds(*root)) {
     root = std::move(reordered);
+  } else if (reordered != root) {
+    TraceRewrite(trace, root, "preserve_output", TraceOutcome::kRejected, "output_order_changed");
   }
-  root = SimplifyFilteredLeftJoins(root, join_estimates, options.build_side_ratio);
+  end(root);
+  begin(3, root);
+  root = SimplifyFilteredLeftJoins(root, join_estimates, options.build_side_ratio, trace);
   // WHERE conditions into the branches of the unions they sit on, and the branches they rule out
   // pruned (ADR 0036's X7a); before ExchangeAggregates, whose gate reads the unions' estimates.
-  root = FilterIntoUnionBranches(root);
-  root = LimitBelowProject(DependentKeys(CountStarToRowCount(root), /*limited=*/false));
+  end(root);
+  begin(4, root);
+  root = FilterIntoUnionBranches(root, nullptr, trace);
+  end(root);
+  begin(5, root);
+  root = CountStarToRowCount(root, trace);
+  end(root);
+  begin(6, root);
+  root = DependentKeys(root, /*limited=*/false, trace);
+  end(root);
+  begin(7, root);
+  root = LimitBelowProject(root, trace);
+  end(root);
+  begin(8, root);
   // DPccp and greedy keep the original G2b placement before normalization.
   // DPhyp must see the whole join region before a partial fixes its order.
   // A sliced statement can arrive with the final binder order (ADR 0044,
   // J12). Check the components that survived unnesting. With no multi-way
   // choice, retain delayed placement and the memory retry where safe.
-  const auto replan_for_placement = [&] {
+  const auto replan_for_placement = [&](const LogicalNodePtr& input) {
+    end(input, "aggregate_placement", TraceOutcome::kRejected);
     if (auto* stats = options.join_search_stats) {
       stats->unproved_order = true;
     }
@@ -3206,12 +3392,12 @@ arrow::Result<LogicalPlan> OptimizeBoundPlan(const LogicalPlan& plan, const Bind
     // removes every provisional component. Save the original placement input
     // and read its argument ranges only if the slice lets this plan through.
     pending_placement = root;
-  } else if (UsesDPhyp(options.join_order) && NeedsOriginalPlacement(root, join_estimates)) {
+  } else if (UsesDPhyp(options.join_order) && NeedsOriginalPlacement(root, join_estimates, trace)) {
     // The early exchange can evaluate an argument on discarded rows (D25).
     // Preserve its actual cost decision, including a refusal to move it.
     // A UNION tag predicate may have removed the only provisional component.
     if (HasDeferredOrder(root)) {
-      return replan_for_placement();
+      return replan_for_placement(root);
     }
     direct = JoinSearchReason::kAggregatePlacement;
   }
@@ -3219,57 +3405,96 @@ arrow::Result<LogicalPlan> OptimizeBoundPlan(const LogicalPlan& plan, const Bind
     options.join_search_details->direct_reason = direct;
   }
   const bool deferred = UsesDPhyp(options.join_order) && direct == JoinSearchReason::kNone;
+  if (trace != nullptr) {
+    std::string_view reason = deferred ? "after_search" : "original_order";
+    if (pending_placement) {
+      reason = "pending_slice";
+    } else if (direct != JoinSearchReason::kNone) {
+      reason = JoinSearchReasonName(direct);
+    }
+    end(root, reason, TraceOutcome::kApplied);
+  }
   SharingEstimates estimates;
   ColumnId last_exchanged = MaxColumnId(*root);
   const auto exchange = [&](const LogicalNodePtr& input) {
     const ColumnId last = last_exchanged;
     PushdownState exchange_state;
     return PreserveSharedAggregates(
-        input, estimates, exchange_state, [&](const PushdownState& state) {
+        input, estimates, exchange_state, trace, [&](const PushdownState& state) {
           last_exchanged = last;
-          return ExchangeAggregates(
-              input, last_exchanged, state.preserve,
-              deferred ? ExchangeMode::kAfterSearch : ExchangeMode::kOriginal);
+          return ExchangeAggregates(input, last_exchanged, state.preserve,
+                                    deferred ? ExchangeMode::kAfterSearch : ExchangeMode::kOriginal,
+                                    trace);
         });
   };
   if (!deferred) {
+    begin(9, root);
     root = exchange(root);
+    end(root);
+  } else {
+    skip(9, root, "deferred");
   }
   // Normalize before pruning so a rewritten expression can drop an input.
-  root = RewriteArithmeticIn(root);
+  begin(10, root);
+  root = RewriteArithmeticIn(root, trace);
+  end(root);
   const std::vector<ColumnId> output = OutputIds(*root);
-  root = Prune(root, Needed(output.begin(), output.end()), deferred);
+  begin(11, root);
+  root = Prune(root, Needed(output.begin(), output.end()), deferred, trace);
+  end(root);
   // After limits, projections and unused computations reach their final shape: otherwise a
   // second Optimize could move a predicate farther than the first. Refresh pruning afterwards:
   // new filters and changed join inputs need their own needed_above sets for scan pushdown.
-  PushdownState filters;
-  const auto pushed = PreserveSharedAggregates(root, estimates, filters, [&](PushdownState& state) {
-    state.pushed_group_keys.clear();  // each sharing trial starts from the original tree
-    return PushGroupFilters(root, state);
-  });
+  begin(12, root);
+  PushdownState filters{.trace = trace};
+  const auto pushed =
+      PreserveSharedAggregates(root, estimates, filters, trace, [&](PushdownState& state) {
+        state.pushed_group_keys.clear();  // each sharing trial starts from the original tree
+        return PushGroupFilters(root, state);
+      });
+  end(pushed);
   const bool reconsider_groups = pushed != root && !filters.pushed_group_keys.empty();
-  root = Prune(pushed, Needed(output.begin(), output.end()), deferred);
+  begin(13, pushed);
+  root = Prune(pushed, Needed(output.begin(), output.end()), deferred, trace);
+  end(root);
+  begin(14, root);
   // A dependent join that Unnest left behind is a bug in the pass, never an unsupported query: no
   // SqlErrorDetail, so it exits 70 and cannot pass for a refusal (ADR 0005, ADR 0023).
   if (FirstDependentJoin(root) != nullptr) {
+    end(root, "dependency_remaining", TraceOutcome::kFailed);
     return arrow::Status::NotImplemented("the unnesting pass left a dependent join in the plan");
   }
+  end(root, "no_dependency");
   // Keep the post-pushdown tree intact for the single execution retry.
   // Each sharing trial starts there, including its original column demand.
   auto ordered = root;
   if (deferred) {
     JoinSearchStats local;
     auto search_options = options;
+    std::optional<JoinSearchDetails> local_details;
+    if (trace != nullptr && trace->WantsDecisions() &&
+        search_options.join_search_details == nullptr) {
+      search_options.join_search_details = &local_details.emplace();
+    }
     auto& stats = options.join_search_stats != nullptr ? *options.join_search_stats : local;
     search_options.join_search_stats = &stats;
     using Clock = std::chrono::steady_clock;
     const auto start = Clock::now();
     PushdownState search_state;
-    ordered =
-        PreserveSharedAggregates(root, estimates, search_state, [&](const PushdownState& state) {
+    ordered = PreserveSharedAggregates(
+        root, estimates, search_state, trace, [&](const PushdownState& state) {
+          begin(15, root);
           stats.changed = 0;
           auto next = SearchJoinRegions(root, join_estimates, search_options, state.preserve);
-          return next == root ? root : Prune(next, Needed(output.begin(), output.end()), deferred);
+          end(next);
+          if (next == root) {
+            skip(16, root, "same_order");
+            return root;
+          }
+          begin(16, next);
+          auto pruned = Prune(next, Needed(output.begin(), output.end()), deferred, trace);
+          end(pruned);
+          return pruned;
         });
     stats.search_ns =
         std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
@@ -3280,18 +3505,26 @@ arrow::Result<LogicalPlan> OptimizeBoundPlan(const LogicalPlan& plan, const Bind
                           !stats.NeedsLegacyPlan();
       }
     }
+    begin(17, ordered);
     if (stats.NeedsLegacyPlan()) {
+      end(ordered, "legacy_required", TraceOutcome::kRejected);
       // Only the statement planner has the SQL needed to repeat binding.
       // Never hand an unchecked initial order to a direct Optimize caller.
       stats.changed = 0;
       if (!HasDeferredOrder(plan.root)) {
-        return ResolvePositions({.root = root, .output = plan.output});
+        if (trace != nullptr) {
+          for (int step = 18; step <= 28; ++step) {
+            skip(step, root, "return_original");
+          }
+        }
+        return resolve(root);
       }
       return arrow::Status::Invalid("join search requires a DPccp replan via BindAndOptimize");
     }
-    if (pending_placement && NeedsOriginalPlacement(pending_placement, join_estimates)) {
-      return replan_for_placement();
+    if (pending_placement && NeedsOriginalPlacement(pending_placement, join_estimates, trace)) {
+      return replan_for_placement(ordered);
     }
+    end(ordered, "order_proved");
     if (ordered == root) {
       stats.changed = 0;
     }
@@ -3299,62 +3532,111 @@ arrow::Result<LogicalPlan> OptimizeBoundPlan(const LogicalPlan& plan, const Bind
     // Recheck aggregate safety on the normalized inputs. Each sharing
     // trial starts with the same fresh ID range.
     last_exchanged = std::max(last_exchanged, MaxColumnId(*ordered));
-    if (auto placed = exchange(ordered); placed != ordered) {
-      ordered = Prune(placed, Needed(output.begin(), output.end()));
+    begin(18, ordered);
+    auto placed = exchange(ordered);
+    end(placed);
+    if (placed != ordered) {
+      begin(19, placed);
+      ordered = Prune(placed, Needed(output.begin(), output.end()), false, trace);
+      end(ordered);
+    } else {
+      skip(19, ordered, "same_placement");
+    }
+  } else if (trace != nullptr) {
+    for (int step = 15; step <= 19; ++step) {
+      skip(step, root,
+           direct == JoinSearchReason::kNone ? "binder_order" : JoinSearchReasonName(direct));
     }
   }
+  begin(20, ordered);
   PushdownState union_state;
-  const auto rewritten =
-      PreserveSharedAggregates(ordered, estimates, union_state, [&](const PushdownState& state) {
+  const auto rewritten = PreserveSharedAggregates(
+      ordered, estimates, union_state, trace, [&](const PushdownState& state) {
         ColumnId last_union = last_exchanged;
         return RewriteUnionAggregates(ordered, options, last_union, state.preserve);
       });
   // These alternatives may need an OOM retry. Give an admitted UNION placement priority over
   // reconsidering a build on groups that gained a restriction in this pass.
+  end(rewritten);
   auto candidate = rewritten;
   if (candidate == ordered && reconsider_groups) {
+    begin(21, ordered);
     candidate = PreferGroupedBuild(ordered, filters, options.build_side_ratio);
+    end(candidate);
+  } else {
+    skip(21, candidate, candidate != ordered ? "union_placement" : "no_group_filter");
   }
   if (reconsider_groups && !deferred) {
+    begin(22, candidate);
     // A reader's equality can reach its lookup scan only after group-filter pushdown. Retry just
     // the placements whose estimates now use that restriction.
     const ColumnId last_filtered = MaxColumnId(*candidate);
     PushdownState filtered_exchange;
     candidate = PreserveSharedAggregates(
-        candidate, estimates, filtered_exchange, [&](const PushdownState& state) {
+        candidate, estimates, filtered_exchange, trace, [&](const PushdownState& state) {
           ColumnId last_partial = last_filtered;
           return ExchangeAggregates(candidate, last_partial, state.preserve,
-                                    ExchangeMode::kFilteredLookups);
+                                    ExchangeMode::kFilteredLookups, trace);
         });
+    end(candidate);
+  } else {
+    skip(22, candidate, deferred ? "already_deferred" : "no_group_filter");
   }
-  candidate = RewriteAggregateWindow(candidate);
-  candidate = RemoveRepeatedSelfJoinMembership(candidate);
+  begin(23, candidate);
+  candidate = RewriteAggregateWindow(candidate, trace);
+  end(candidate);
+  begin(24, candidate);
+  candidate = RemoveRepeatedSelfJoinMembership(candidate, trace);
+  end(candidate);
   bool guarded_reassociation = false;
   if (memory_fallback != nullptr) {
-    if (LogicalNodePtr reordered =
-            ReassociateNullRejectedLeftJoin(candidate, join_estimates, options.build_side_ratio);
+    begin(25, candidate);
+    if (LogicalNodePtr reordered = ReassociateNullRejectedLeftJoin(candidate, join_estimates,
+                                                                   options.build_side_ratio, trace);
         reordered != candidate && OutputIds(*reordered) == output) {
       candidate = std::move(reordered);
       guarded_reassociation = true;
+    } else if (reordered != candidate) {
+      TraceRewrite(trace, candidate, "preserve_output", TraceOutcome::kRejected,
+                   "output_order_changed");
     }
+    end(candidate);
+  } else {
+    skip(25, candidate, "no_fallback");
   }
   // Price the anti alternative after restrictions on the dimension reach its scan. Keep the
   // original build order available for the memory retry.
+  begin(26, candidate);
   candidate = ReassociatePreservedJoins(candidate, JoinKind::kAnti, join_estimates,
-                                        options.build_side_ratio);
+                                        options.build_side_ratio, trace);
+  end(candidate);
+  begin(27, candidate);
   // The reordered build might exhaust the budget before a sibling build proves the join empty.
   // Keep this with the other memory-sensitive alternatives so the retry uses the original order.
-  if (LogicalNodePtr placed = PlaceScalarEqualityOnBuild(candidate);
+  if (LogicalNodePtr placed = PlaceScalarEqualityOnBuild(candidate, trace);
       placed != candidate && OutputIds(*placed) == output) {
     candidate = std::move(placed);
+  } else if (placed != candidate) {
+    TraceRewrite(trace, candidate, "preserve_output", TraceOutcome::kRejected,
+                 "output_order_changed");
   }
+  end(candidate);
   if (candidate != root) {
+    begin(28, candidate);
     if (memory_fallback != nullptr && (options.memory_limit.has_value() || guarded_reassociation)) {
       *memory_fallback = ResolvePositions({.root = root, .output = plan.output});
+      TraceRewrite(trace, root, "memory_fallback", TraceOutcome::kApplied,
+                   guarded_reassociation ? "guarded_build" : "memory_limit");
+    } else {
+      TraceRewrite(trace, root, "memory_fallback", TraceOutcome::kSkipped,
+                   memory_fallback == nullptr ? "no_fallback" : "no_limit");
     }
-    root = Prune(candidate, Needed(output.begin(), output.end()));
+    root = Prune(candidate, Needed(output.begin(), output.end()), false, trace);
+    end(root);
+  } else {
+    skip(28, root, "same_candidate");
   }
-  return ResolvePositions({.root = std::move(root), .output = plan.output});
+  return resolve(root);
 }
 
 }  // namespace antb1::plan

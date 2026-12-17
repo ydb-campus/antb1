@@ -6,12 +6,14 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <variant>
 #include <vector>
 
 #include <arrow/api.h>
 #include <gtest/gtest.h>
 
+#include "antb1/common/narrow.h"
 #include "antb1/plan/binder.h"
 #include "antb1/plan/catalog.h"
 #include "antb1/plan/explain.h"
@@ -19,6 +21,7 @@
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/optimizer.h"
 #include "antb1/plan/plan_options.h"
+#include "antb1/plan/planner_trace.h"
 #include "antb1/plan/shared_sub_plans.h"
 #include "antb1/sql/parser.h"
 
@@ -724,6 +727,166 @@ constexpr auto kFanout =
     " FROM people a JOIN trips b ON a.k = b.k "
     "WHERE EXISTS (SELECT 1 FROM visits d WHERE d.k = a.v)";
 
+struct DPhypEvents final : PlannerTraceSink {
+  std::vector<TraceEvent> records;
+
+  void OnEvent(const TraceEvent& event) override {
+    if (event.phase == "dphyp") {
+      records.push_back(event);
+    }
+  }
+
+  bool Saw(std::string_view rule, std::string_view reason) const {
+    return std::ranges::any_of(records, [&](const TraceEvent& event) {
+      return event.rule == rule && event.reason == reason;
+    });
+  }
+};
+
+int64_t Metric(const TraceEvent& event, std::string_view name) {
+  const auto item = std::ranges::find(event.evidence, name, &TraceNumber::key);
+  if (item == event.evidence.end()) {
+    ADD_FAILURE() << event.rule << " lacks " << name;
+    return -1;
+  }
+  return item->value;
+}
+
+TEST(PostUnnestingSearchTest, TracesDirectedEligibilityAndMemoWithoutChangingBenchmarkDetails) {
+  const auto stmt = sql::Parse(std::string{"SELECT a.k"} + kFanout);
+  ASSERT_TRUE(stmt.has_value());
+  const auto catalog = FanoutCatalog();
+  const auto normal = BindAndOptimize(*stmt, catalog);
+  ASSERT_TRUE(normal.ok()) << normal.status();
+  DPhypEvents events;
+  PlannerTrace trace(events, {.level = TraceLevel::kSearch});
+  JoinSearchDetails details;
+  trace.Start();
+  const auto traced =
+      BindAndOptimize(*stmt, catalog, {.join_search_details = &details, .trace = &trace});
+  trace.Finish(traced.ok());
+  ASSERT_TRUE(traced.ok()) << traced.status();
+  EXPECT_EQ(Explain(*normal), Explain(*traced));
+  ASSERT_EQ(details.regions.size(), 1U);
+  const auto& region = details.regions.front();
+  EXPECT_EQ(std::ranges::count(events.records, "vertex", &TraceEvent::rule), 3);
+  EXPECT_EQ(std::ranges::count(events.records, "hyperedge", &TraceEvent::rule), 2);
+  EXPECT_TRUE(events.Saw("enumerator", "directed"));
+  EXPECT_TRUE(events.Saw("hyperedge", "operator_bundle"));
+  EXPECT_TRUE(events.Saw("split", "ineligible_orientation"));
+  EXPECT_TRUE(events.Saw("memo", "insert"));
+  EXPECT_TRUE(events.Saw("winner", "best_memo_entry"));
+  EXPECT_TRUE(events.Saw("reconstruct", "executable_build"));
+  ASSERT_FALSE(events.records.empty());
+  for (const auto& event : events.records) {
+    EXPECT_EQ(event.region_id, region.id);
+    if (event.rule == "hyperedge") {
+      EXPECT_GT(Metric(event, "left"), 0);
+      EXPECT_GT(Metric(event, "right"), 0);
+      EXPECT_EQ(Narrow<uint64_t>(Metric(event, "left")) & Narrow<uint64_t>(Metric(event, "right")),
+                0U);
+    }
+    if (event.rule == "memo" && Metric(event, "left") != 0) {
+      EXPECT_EQ(Narrow<uint64_t>(Metric(event, "set")),
+                Narrow<uint64_t>(Metric(event, "left")) | Narrow<uint64_t>(Metric(event, "right")));
+      EXPECT_GT(Metric(event, "candidate"), Metric(event, "left_candidate"));
+      EXPECT_GT(Metric(event, "candidate"), Metric(event, "right_candidate"));
+    }
+  }
+  const auto& decision = events.records.back();
+  EXPECT_EQ(decision.rule, "region");
+  EXPECT_EQ(decision.outcome, TraceOutcome::kApplied);
+  EXPECT_EQ(decision.reason, JoinSearchReasonName(region.reason));
+  EXPECT_EQ(Metric(decision, "work"), Narrow<int64_t>(region.work));
+  EXPECT_EQ(Metric(decision, "initial_cost"), region.initial_cost);
+  EXPECT_EQ(Metric(decision, "best_cost"), region.best_cost);
+}
+
+TEST(PostUnnestingSearchTest, TracesBothInnerEnumeratorsAndFiltersCandidateDetail) {
+  const auto stmt = sql::Parse(
+      "SELECT a.k, b.k, c.k FROM people a JOIN trips b ON a.k = b.k JOIN picked c ON a.v = c.k");
+  ASSERT_TRUE(stmt.has_value());
+  const auto catalog = FanoutCatalog();
+  for (const bool bounded : {false, true}) {
+    BindOptions options;
+    if (bounded) {
+      options.memory_limit = 1;
+    }
+    const auto normal = BindAndOptimize(*stmt, catalog, options);
+    ASSERT_TRUE(normal.ok()) << normal.status();
+    for (const auto level : {TraceLevel::kSummary, TraceLevel::kDecisions, TraceLevel::kSearch}) {
+      DPhypEvents events;
+      PlannerTrace trace(events, {.level = level});
+      JoinSearchStats stats;
+      options.trace = &trace;
+      options.join_search_stats = &stats;
+      trace.Start();
+      const auto plan = BindAndOptimize(*stmt, catalog, options);
+      trace.Finish(plan.ok());
+      ASSERT_TRUE(plan.ok()) << plan.status();
+      EXPECT_EQ(Explain(*normal), Explain(*plan));
+      ASSERT_EQ(stats.completed, 1U);
+      if (level == TraceLevel::kSummary) {
+        EXPECT_TRUE(events.records.empty());
+        continue;
+      }
+      EXPECT_TRUE(events.Saw("enumerator", bounded ? "memory_frontier" : "work_only"));
+      EXPECT_EQ(events.Saw("hyperedge", "written_key"), level == TraceLevel::kSearch);
+      EXPECT_TRUE(events.Saw("region", "cheaper_plan_found"));
+      const auto entries = std::ranges::count(events.records, "memo", &TraceEvent::rule);
+      if (level == TraceLevel::kDecisions) {
+        EXPECT_EQ(entries, 0);
+      } else if (bounded) {
+        EXPECT_TRUE(events.Saw("memo", "dominated"));
+        EXPECT_TRUE(events.Saw("winner", "best_memo_entry"));
+      } else {
+        // One entry per leaf, two orientations per connected pair.
+        EXPECT_EQ(entries, Narrow<int64_t>(3 + (2 * stats.pairs)));
+      }
+    }
+  }
+}
+
+TEST(PostUnnestingSearchTest, ReportsBarriersAndBudgetStopsEvenWithoutBenchmarkDetails) {
+  const auto catalog = FanoutCatalog();
+  const auto branch = std::string{"SELECT a.k"} + kFanout;
+  const auto stmt = sql::Parse("SELECT d.k FROM (" + branch + " LIMIT 1) d");
+  ASSERT_TRUE(stmt.has_value());
+  DPhypEvents events;
+  PlannerTrace trace(events, {.level = TraceLevel::kSearch});
+  trace.Start();
+  const auto limited = BindAndOptimize(*stmt, catalog, {.trace = &trace});
+  trace.Finish(limited.ok());
+  ASSERT_TRUE(limited.ok()) << limited.status();
+  EXPECT_TRUE(events.Saw("region", "ancestor_barrier"));
+  EXPECT_TRUE(events.Saw("barrier", "limit_barrier"));
+
+  const auto bound = testing::BindSql(branch, catalog);
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto input = Optimized(*bound, {.join_order = JoinOrderSearch::kDPccp});
+  RowEstimates estimates;
+  for (const bool work : {false, true}) {
+    events.records.clear();
+    trace.Start();
+    DPhypLimits limits;
+    if (work) {
+      limits.max_work = 1;
+    } else {
+      limits.max_entries = 2;
+    }
+    EXPECT_EQ(SearchJoinRegions(input.root, estimates, {.trace = &trace}, {}, limits), input.root);
+    trace.Finish(true);
+    ASSERT_FALSE(events.records.empty());
+    const auto& stop = events.records.back();
+    EXPECT_EQ(stop.rule, "region");
+    EXPECT_EQ(stop.outcome, TraceOutcome::kRejected);
+    EXPECT_EQ(stop.reason, work ? "work_limit" : "memo_limit");
+    EXPECT_EQ(Metric(stop, "fallback"), 1);
+    EXPECT_EQ(Metric(stop, "best_cost"), -1);
+    EXPECT_EQ(Metric(stop, work ? "work" : "entries"), work ? 1 : 2);
+  }
+}
+
 TEST(PostUnnestingSearchTest, NestedSliceDoesNotBlockSearchInAnotherBranch) {
   const auto catalog = FanoutCatalog();
   const auto branch = std::string{"SELECT a.k"} + kFanout;
@@ -977,6 +1140,23 @@ TEST(PostUnnestingSearchTest, SessionBudgetBreaksAWorkTieOnlyWhenOneOrderFits) {
   options.join_search_details = nullptr;
   const auto untraced = SearchJoinRegions(wide, estimates, options, {});
   EXPECT_EQ(Explain({.root = untraced}), Explain({.root = result}));
+
+  DPhypEvents events;
+  PlannerTrace decisions(events, {.level = TraceLevel::kSearch});
+  options.trace = &decisions;
+  decisions.Start();
+  const auto traced = SearchJoinRegions(wide, estimates, options, {});
+  decisions.Finish(true);
+  EXPECT_EQ(Explain({.root = traced}), Explain({.root = result}));
+  EXPECT_TRUE(events.Saw("region", "better_memory_fit"));
+  EXPECT_TRUE(events.Saw("winner", "best_memo_entry"));
+  options.memory_limit.reset();
+  events.records.clear();
+  decisions.Start();
+  EXPECT_EQ(SearchJoinRegions(wide, estimates, options, {}), wide);
+  decisions.Finish(true);
+  EXPECT_TRUE(events.Saw("region", "equal_cost"));
+  EXPECT_TRUE(events.Saw("memo", "equal_cost"));
 }
 
 TEST(PostUnnestingSearchTest, DetailsSeparateDiscardedWinnersFromUnvisitedBranches) {
