@@ -76,6 +76,10 @@ physical planning and execution. Inspect the phase to distinguish them.
 | Did memory change the winner? | `cost` | `memory_bound`, `build_memory`, `probe_memory`, `peak_memory`, `memory_dominance`, `preference` |
 | Why did a partial aggregate move? | `placement` | `partial_legality`, `lookup_slice`, `grouping_width`, `partial_cost`, `exchange_aggregates` |
 | Why split aggregation across UNION arms? | `placement` | `union_states`, `union_arm_cost`, `union_split`, `union_pre_sum` |
+| What could multiple readers share? | `sharing` | `discovery`, `equivalence`, `collect`, `window_eligibility`, `group_mapping` |
+| Why was a producer selected? | `sharing` | `result`, `bounds`, `compound`, `join`, `topn_build`, `select_producer` |
+| Could the readers use different filters? | `sharing` | `partition_candidate`, `partition_pruning`, `reader_parts`, `partition_scan`, `partition_budget` |
+| Was it safe to combine the readers? | `sharing` | `separate_states`, `exact_partitions`, `rollup`, `partition_order`, `ordered_output` |
 | How did the physical tree differ? | `physical` | `scan_filters`, `pipeline`, `join_build`, `materialize`, `group_layout`, `operator` |
 | Why did the probe or build change? | `physical` | `pipeline_boundary`, `keep_build`, `build_right`, `build_order`, `build_payload`, `fusion` |
 | How were fields and parts eliminated? | `physical` | `part_predicate`, `scan_predicate`, `filter_placement`, `filter_only`, `late_gate` |
@@ -155,6 +159,35 @@ estimate silently. Use `--trace search` to see how DPhyp or DPccp priced the can
 Search and execution can use different cardinalities. `join_rows` uses the strongest crossing divisor
 for one executable join. Its `a_column` and `b_column` follow the stored edge even when a candidate
 swaps left and right. A uniform estimate uses one representative key. No raw key values are recorded.
+
+### Explain a repeated aggregate
+
+Use the edge fixture to see why two equivalent readers still run independently.
+
+```sh
+pixi run antb1 explain --analyze --table t=build/dev/fixtures/edge.parquet \
+  -c "WITH g AS (SELECT i32 AS k, COUNT(*) AS n FROM t WHERE i32 > 121617 GROUP BY i32) SELECT COUNT(*) FROM g a JOIN g b ON a.k = b.k WHERE a.k < 2000000000" \
+  --trace decisions --trace-out reuse.jsonl
+```
+
+1. Find the `sharing.discovery` boundaries. The `mode` identifies a structural check (0), independent
+   discovery (1), physical selection with separate states allowed (2) or a deferred dimension candidate (3).
+   The optimizer can check a rewrite for lost reuse. A pass that keeps its input may need no such check.
+2. Within one traversal, `collect` links each `equivalent` occurrence to the first node with the same key.
+   The trace omits the private expressions and literals in that key. `group_mapping` identifies the widest
+   reader and any slots other readers need to remap.
+3. For this aggregate, `result` reports `small_input`. Two readers would save one execution over 12 input
+   rows. The minimum for that case is 10 million rows. `select_producer` reports `no_strategy` and discovery
+   continues into the children. A structural match alone never guarantees a physical shared build.
+4. For larger inputs, check `bounds` for the estimated group count and available space. For different
+   equality restrictions, `partition_candidate` counts values observed until the cap is exceeded. Follow
+   `partition_scan` for the group budget left after each scan. A `combined_partitions` selection identifies
+   the newly widened producer separately from its original readers.
+
+Use `--trace-rule select_producer` for just the verdicts and summary context. The detailed events
+describe discovery in the optimizer and synchronous physical planner. A later execution retry can rebuild
+operators without repeating discovery events. Check `physical.materialize` and `runtime.local_retry` for
+the resulting implementation.
 
 ### Follow a physical operator through execution
 

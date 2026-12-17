@@ -3271,6 +3271,45 @@ std::string NestedSharedJoinQuery(std::string_view totals = "COUNT(*)",
       totals, join_keys, sizes, membership, tail);
 }
 
+TEST_F(SharedBuildsTest, ExplainsTopNBuildReuseAndMembershipRefusal) {
+  auto fact = KeyedTable();
+  fact->set_claimed_rows(12'000'000);
+  const auto observe = [&](std::string_view membership, std::string_view expected) {
+    const auto optimized =
+        JoinedReaders(NestedSharedJoinQuery("COUNT(*)", "COUNT(*)", membership), fact);
+    ASSERT_TRUE(optimized.ok()) << optimized.status();
+    struct Decisions final : plan::PlannerTraceSink {
+      std::vector<plan::TraceEvent> records;
+      void OnEvent(const plan::TraceEvent& event) override {
+        if (event.phase == "sharing" && event.rule == "topn_build") {
+          records.push_back(event);
+        }
+      }
+    };
+    Decisions sink;
+    plan::PlannerTrace trace(sink, {.rule = "topn_build"});
+    trace.Start();
+    ProfileNode profile(true);
+    const auto op = BuildPhysicalPlan(*optimized, &profile, &trace);
+    trace.Finish(op.ok());
+    ASSERT_TRUE(op.ok()) << op.status();
+    ASSERT_FALSE(sink.records.empty());
+    const auto& decision = sink.records.back();
+    EXPECT_EQ(decision.reason, expected);
+    EXPECT_EQ(decision.outcome, expected == "reuse_build" ? plan::TraceOutcome::kApplied
+                                                          : plan::TraceOutcome::kRejected);
+    if (expected == "reuse_build") {
+      const auto dependency =
+          std::ranges::find(decision.evidence, "dependency", &plan::TraceNumber::key);
+      ASSERT_NE(dependency, decision.evidence.end());
+      EXPECT_GT(dependency->value, 0);
+    }
+  };
+  observe("k IN (SELECT k FROM enabled)", "reuse_build");
+  observe("k IN (SELECT totals.k FROM totals JOIN d ON totals.k = d.k WHERE d.active = 0)",
+          "different_membership");
+}
+
 TEST_F(SharedBuildsTest, SharesAJoinBuildThatReadsAnAlreadySharedAggregate) {
   const auto query = NestedSharedJoinQuery();
   auto fact = KeyedTable();

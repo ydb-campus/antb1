@@ -114,6 +114,10 @@ class PlannerTrace {
   void EndTrial(bool retained);
   void SetRegion(uint64_t id) { scope_.region_id = id; }
   [[nodiscard]] bool WantsDecisions() const { return options_.level != TraceLevel::kSummary; }
+  // Check filters before looking up identities or building optional decision evidence.
+  [[nodiscard]] bool WantsDecision(std::string_view rule) const {
+    return WantsDecisions() && Selected(rule);
+  }
   [[nodiscard]] bool WantsSearch() const {
     return options_.level == TraceLevel::kSearch &&
            (options_.region_id == 0 || scope_.region_id == options_.region_id);
@@ -127,7 +131,7 @@ class PlannerTrace {
   uint64_t NodeId(const LogicalNodePtr& node);
   // A rejected candidate is absent from both pass roots. Capture it only for selected decisions.
   uint64_t CandidateSnapshot(std::string_view rule, const LogicalNodePtr& candidate) {
-    return WantsDecisions() && Selected(rule) ? Snapshot(candidate) : 0;
+    return WantsDecision(rule) ? Snapshot(candidate) : 0;
   }
   // A transient physical rewrite can die before the session reads its profile.
   uint64_t OwnerId(const std::weak_ptr<const LogicalNode>& node);

@@ -180,6 +180,38 @@ TEST_F(CliTest, TraceSeparatesSnapshotsFromResultsAndRedactsPrivateDetails) {
   EXPECT_EQ(ReadFile(file), data);
 }
 
+TEST_F(CliTest, TraceExplainsTheSharedProducerRefusalWithoutExportingKeys) {
+  const std::string sql =
+      "WITH private_group AS (SELECT EventDate AS private_key, COUNT(*) AS n FROM private_table "
+      "WHERE EventDate > 12345 GROUP BY EventDate) "
+      "SELECT COUNT(*) FROM private_group a JOIN private_group b ON a.private_key=b.private_key";
+  const auto table = "private_table=" + path_;
+  const auto run = Invoke({"query", "--format", "json", "-c", sql, "--table", table});
+  ASSERT_EQ(run.code, kExitOk) << run.err;
+  const auto file = (dir_ / "reuse.jsonl").string();
+  const auto traced = Invoke({"query", "--format", "json", "-c", sql, "--table", table, "--trace",
+                              "decisions", "--trace-out", file});
+  ASSERT_EQ(traced.code, run.code) << traced.err;
+  EXPECT_EQ(traced.out, run.out);
+  EXPECT_EQ(traced.err, run.err);
+  const auto data = ReadFile(file);
+  EXPECT_NE(
+      data.find(R"("phase":"sharing","rule":"collect","outcome":"applied","reason":"equivalent")"),
+      std::string::npos);
+  EXPECT_NE(data.find(R"("rule":"group_mapping","outcome":"applied","reason":"widest")"),
+            std::string::npos);
+  EXPECT_NE(data.find(R"("rule":"result","outcome":"rejected","reason":"small_input")"),
+            std::string::npos);
+  EXPECT_NE(data.find(R"("rule":"select_producer","outcome":"rejected","reason":"no_strategy")"),
+            std::string::npos);
+  for (const auto* secret :
+       {"private_group", "private_key", "private_table", "EventDate", "parquet"}) {
+    EXPECT_EQ(data.find(secret), std::string::npos);
+  }
+  // Restrict the literal check to decision evidence. A duration can contain any digits.
+  EXPECT_FALSE(std::regex_search(data, std::regex(R"("evidence":\{[^}]*:12345[,}])")));
+}
+
 TEST_F(CliTest, TraceJoinTimelineOmitsPrivateLabelsUnlessExplicitlyRequested) {
   const std::string sql =
       "SELECT a.EventDate FROM t a JOIN t b ON a.EventDate=b.EventDate "

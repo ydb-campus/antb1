@@ -13,6 +13,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -23,6 +24,7 @@
 
 #include "antb1/common/narrow.h"
 #include "antb1/plan/logical_plan.h"
+#include "antb1/plan/planner_trace.h"
 #include "antb1/plan/types.h"
 
 #include "compute_safety.h"
@@ -308,36 +310,70 @@ bool SumOfNarrowValues(const LogicalNode& node, ColumnId id) {
   return false;
 }
 
-bool ShareableWindow(const WindowCall& call, const LogicalNode& input) {
+bool ShareableWindow(const WindowNode& window, std::size_t index, const LogicalNodePtr& node,
+                     PlannerTrace* trace) {
+  const auto& call = window.calls[index];
+  const auto decide = [&](bool eligible, std::string_view reason) {
+    if (trace != nullptr && trace->WantsDecision("window_eligibility")) {
+      trace->Decision(
+          "sharing", "window_eligibility",
+          eligible ? TraceOutcome::kApplied : TraceOutcome::kRejected, reason,
+          {{"node_id", trace->NodeId(node)},
+           {"input_node_id", trace->NodeId(window.input)},
+           {"call", index},
+           {"kind", std::to_underlying(call.kind)},
+           {"aggregate",
+            call.kind == WindowCall::Kind::kAggregate ? static_cast<int>(call.aggregate) : -1},
+           {"frame", call.frame ? static_cast<int>(*call.frame) : -1},
+           {"frame_omitted", call.frame_omitted},
+           {"arguments", call.arguments.size()},
+           {"partition_keys", call.partition_by.size()},
+           {"order_keys", call.order_by.size()}});
+    }
+    return eligible;
+  };
   if (call.kind == WindowCall::Kind::kRank) {
-    return call.frame_omitted && !call.frame;
+    const bool eligible = call.frame_omitted && !call.frame;
+    return decide(eligible, eligible ? "rank" : "rank_frame");
   }
   // Whole partitions do not depend on peer order. Reject accumulations that could round
   // or overflow in one traversal order only.
-  if (!call.frame_omitted || call.frame != WindowCall::Frame::kWholePartition ||
-      !call.order_by.empty()) {
-    return false;
+  if (!call.frame_omitted || call.frame != WindowCall::Frame::kWholePartition) {
+    return decide(false, "requires_implicit_partition");
+  }
+  if (!call.order_by.empty()) {
+    return decide(false, "ordered_partition");
   }
   switch (call.aggregate) {
     case AggKind::kCountStar:
     case AggKind::kCount:
-      return true;
+      return decide(true, "count");
     case AggKind::kMin:
     case AggKind::kMax:
-      return call.arguments.size() == 1 && call.arguments.front().type != LogicalType::kDouble &&
-             call.type != LogicalType::kVarchar;
+      if (call.arguments.size() != 1) {
+        return decide(false, "argument_count");
+      }
+      if (call.arguments.front().type == LogicalType::kDouble) {
+        return decide(false, "floating_extremum");
+      }
+      return call.type == LogicalType::kVarchar ? decide(false, "string_extremum")
+                                                : decide(true, "extremum");
     case AggKind::kSum:
     case AggKind::kAvg: {
       if (call.arguments.size() != 1) {
-        return false;
+        return decide(false, "argument_count");
       }
       const auto& arg = call.arguments.front();
+      if (NarrowSummand(arg.type)) {
+        return decide(true, "narrow_summand");
+      }
       // Disjoint grouped sums of narrow values still contribute each original value
       // once, even though the intermediate SUM result is a wide type.
-      return NarrowSummand(arg.type) || SumOfNarrowValues(input, arg.id);
+      return SumOfNarrowValues(*window.input, arg.id) ? decide(true, "grouped_narrow_sum")
+                                                      : decide(false, "unsafe_accumulation");
     }
     default:
-      return false;
+      return decide(false, "unsupported_aggregate");
   }
 }
 
@@ -461,19 +497,34 @@ void Origins::Define(const JoinNode& node, const LogicalNode& at) {
 // returns, so two scans of one table differing only there compute the same rows and the shared
 // sub-plan reads the union. A Join's build side and estimate are absent too -- both are choices
 // about *how* to run it, and neither changes the rows or their order.
-std::optional<std::string> NodeKey(const LogicalNode& node, const Origins& origins,
-                                   const Predicate* partition) {
+std::optional<std::string> NodeKey(const LogicalNodePtr& source, const Origins& origins,
+                                   const Predicate* partition, PlannerTrace* trace) {
+  const auto& node = *source;
+  // This verdict concerns this operator alone. The key contains private data, so report
+  // only which properties participate. SubtreeKey checks its ordered inputs separately.
+  const auto record = [&](TraceOutcome outcome, std::string_view reason, std::size_t terms = 0) {
+    if (trace != nullptr && trace->WantsDecision("equivalence")) {
+      trace->Decision("sharing", "equivalence", outcome, reason,
+                      {{"node_id", trace->NodeId(source)},
+                       {"operator", node.index()},
+                       {"partition", partition != nullptr},
+                       {"terms", terms}});
+    }
+  };
   return std::visit(
       [&](const auto& n) -> std::optional<std::string> {
         using T = std::decay_t<decltype(n)>;
         if constexpr (std::is_same_v<T, ScanNode>) {
           if (n.table == nullptr) {
+            record(TraceOutcome::kRejected, "missing_table");
             return std::nullopt;  // sharing a valid member must not mask a malformed scan
           }
           if (partition == nullptr) {
+            record(TraceOutcome::kApplied, "scan_rows");
             return std::format("scan({})", n.table_name);
           }
           // The combined producer must decode every field an individual reader would visit.
+          record(TraceOutcome::kApplied, "scan_layout", n.fields.size());
           std::string key =
               std::format("scan({},{},", n.table_name, static_cast<const void*>(n.table.get()));
           for (const int field : n.fields) {
@@ -481,6 +532,7 @@ std::optional<std::string> NodeKey(const LogicalNode& node, const Origins& origi
           }
           return key + ')';
         } else if constexpr (std::is_same_v<T, FilterNode>) {
+          record(TraceOutcome::kApplied, "predicate_origins", n.predicates.size());
           std::string key = "filter(";
           for (const Predicate& p : n.predicates) {
             key += &p == partition
@@ -490,6 +542,7 @@ std::optional<std::string> NodeKey(const LogicalNode& node, const Origins& origi
           }
           return key + ')';
         } else if constexpr (std::is_same_v<T, ComputeNode>) {
+          record(TraceOutcome::kApplied, "expression_origins", n.exprs.size());
           std::string key = "compute(";
           for (const ExprPtr& expr : n.exprs) {
             key += ExprKey(expr, origins, node, partition != nullptr);
@@ -497,6 +550,7 @@ std::optional<std::string> NodeKey(const LogicalNode& node, const Origins& origi
           }
           return key + ')';
         } else if constexpr (std::is_same_v<T, ProjectNode>) {
+          record(TraceOutcome::kApplied, "projection_origins", n.columns.size());
           std::string key = "project(";
           for (std::size_t i = 0; i < n.columns.size(); ++i) {
             if (i < n.constants.size() && n.constants[i].has_value()) {
@@ -507,6 +561,7 @@ std::optional<std::string> NodeKey(const LogicalNode& node, const Origins& origi
           }
           return key + ')';
         } else if constexpr (std::is_same_v<T, AggregateNode>) {
+          record(TraceOutcome::kApplied, "aggregate_origins", n.aggregates.size());
           std::string key = "aggregate(";
           for (const AggregateCall& call : n.aggregates) {
             key +=
@@ -515,6 +570,7 @@ std::optional<std::string> NodeKey(const LogicalNode& node, const Origins& origi
           }
           return key + ')';
         } else if constexpr (std::is_same_v<T, GroupAggregateNode>) {
+          record(TraceOutcome::kApplied, "group_origins", n.keys.size() + n.aggregates.size());
           std::string key = "group(";
           for (const BoundColumn& k : n.keys) {
             key += origins.Key(k, node, partition != nullptr);
@@ -528,11 +584,18 @@ std::optional<std::string> NodeKey(const LogicalNode& node, const Origins& origi
           }
           return key + ')';
         } else if constexpr (std::is_same_v<T, WindowNode>) {
-          if (partition != nullptr || n.input == nullptr ||
-              !std::ranges::all_of(
-                  n.calls, [&](const auto& call) { return ShareableWindow(call, *n.input); })) {
+          if (partition != nullptr || n.input == nullptr) {
+            record(TraceOutcome::kRejected,
+                   partition != nullptr ? "partition_window" : "missing_window_input");
             return std::nullopt;
           }
+          for (std::size_t i = 0; i < n.calls.size(); ++i) {
+            if (!ShareableWindow(n, i, source, trace)) {
+              record(TraceOutcome::kRejected, "ineligible_window", n.calls.size());
+              return std::nullopt;
+            }
+          }
+          record(TraceOutcome::kApplied, "window_origins", n.calls.size());
           std::string key = "windows(";
           for (const WindowCall& call : n.calls) {
             key += WindowKey(call, origins, node);
@@ -540,6 +603,7 @@ std::optional<std::string> NodeKey(const LogicalNode& node, const Origins& origi
           }
           return key + ')';
         } else if constexpr (std::is_same_v<T, JoinNode>) {
+          record(TraceOutcome::kApplied, "join_origins", n.keys.size() + n.residual.size());
           std::string key = std::format("join({},", static_cast<int>(n.kind));
           if (partition != nullptr) {
             key += std::format("build{},", static_cast<int>(n.build));
@@ -562,12 +626,14 @@ std::optional<std::string> NodeKey(const LogicalNode& node, const Origins& origi
           if (n.columns.size() != n.inputs.size() ||
               std::ranges::any_of(n.columns,
                                   [&](const auto& cols) { return cols.size() != n.ids.size(); })) {
+            record(TraceOutcome::kRejected, "invalid_column_map");
             return std::nullopt;
           }
           // SubtreeKey appends the inputs in order. A distinct set operation also needs its
           // formula.
           std::string key;
           if constexpr (std::is_same_v<T, SetOperationNode>) {
+            record(TraceOutcome::kApplied, "set_formula", n.formula.size());
             key = "setop(";
             for (const SetTerm& term : n.formula) {
               key += std::format("{}:{}:{},", std::to_underlying(term.kind), term.input,
@@ -575,6 +641,7 @@ std::optional<std::string> NodeKey(const LogicalNode& node, const Origins& origi
             }
             key += ';';
           } else {
+            record(TraceOutcome::kApplied, "union_columns", n.ids.size());
             key = "union(";
           }
           for (const std::vector<BoundColumn>& input : n.columns) {
@@ -585,14 +652,22 @@ std::optional<std::string> NodeKey(const LogicalNode& node, const Origins& origi
             key += ';';
           }
           return key + ')';
-        } else if constexpr (std::is_same_v<T, SortNode> || std::is_same_v<T, LimitNode> ||
-                             std::is_same_v<T, RowCountNode> ||
-                             std::is_same_v<T, DependentJoinNode> ||
-                             std::is_same_v<T, GroupingSetsNode>) {
-          // Not shareable, so no sub-plan holding one is a candidate (shared_sub_plans.h).
-          return std::nullopt;
         } else {
-          static_assert(false, "a node type without a key");
+          // Not shareable, so no sub-plan holding one is a candidate (shared_sub_plans.h).
+          if constexpr (std::is_same_v<T, SortNode>) {
+            record(TraceOutcome::kRejected, "ordered_output");
+          } else if constexpr (std::is_same_v<T, LimitNode>) {
+            record(TraceOutcome::kRejected, "limited_output");
+          } else if constexpr (std::is_same_v<T, RowCountNode>) {
+            record(TraceOutcome::kRejected, "metadata_count");
+          } else if constexpr (std::is_same_v<T, DependentJoinNode>) {
+            record(TraceOutcome::kRejected, "dependent_join");
+          } else if constexpr (std::is_same_v<T, GroupingSetsNode>) {
+            record(TraceOutcome::kRejected, "grouping_sets");
+          } else {
+            static_assert(false, "a node type without a key");
+          }
+          return std::nullopt;
         }
       },
       node);
@@ -602,15 +677,18 @@ std::optional<std::string> NodeKey(const LogicalNode& node, const Origins& origi
 // pointers, so the memo never conflates them.
 using KeyMemo = std::unordered_map<const LogicalNode*, std::optional<std::string>>;
 
-void ExcludeWindows(const LogicalNodePtr& node, KeyMemo& memo) {
+void ExcludeWindows(const LogicalNodePtr& node, KeyMemo& memo, PlannerTrace* trace) {
   if (node == nullptr) {
     return;
   }
-  if (std::holds_alternative<WindowNode>(*node)) {
-    memo.try_emplace(node.get(), std::nullopt);
+  const bool excluded = std::holds_alternative<WindowNode>(*node) &&
+                        memo.try_emplace(node.get(), std::nullopt).second;
+  if (excluded && trace != nullptr && trace->WantsDecision("window_eligibility")) {
+    trace->Decision("sharing", "window_eligibility", TraceOutcome::kSkipped, "windows_disabled",
+                    {{"node_id", trace->NodeId(node)}});
   }
   for (const auto& input : InputsOf(*node)) {
-    ExcludeWindows(input, memo);
+    ExcludeWindows(input, memo, trace);
   }
 }
 
@@ -622,7 +700,8 @@ bool ContainsWindow(const LogicalNode& node) {
 }
 
 const std::optional<std::string>& SubtreeKey(const LogicalNodePtr& node, const Origins& origins,
-                                             KeyMemo& memo, const Predicate* partition = nullptr) {
+                                             KeyMemo& memo, const Predicate* partition = nullptr,
+                                             PlannerTrace* trace = nullptr) {
   if (node == nullptr) {
     // Keyed by nullptr rather than returning a reference to a static: a missing input is not
     // shareable, which is what an empty key says.
@@ -632,11 +711,17 @@ const std::optional<std::string>& SubtreeKey(const LogicalNodePtr& node, const O
   if (found != memo.end()) {
     return found->second;
   }
-  std::optional<std::string> key = NodeKey(*node, origins, partition);
+  std::optional<std::string> key = NodeKey(node, origins, partition, trace);
   if (key.has_value()) {
     for (const LogicalNodePtr& input : InputsOf(*node)) {
-      const std::optional<std::string>& child = SubtreeKey(input, origins, memo, partition);
+      const std::optional<std::string>& child = SubtreeKey(input, origins, memo, partition, trace);
       if (!child.has_value()) {
+        if (trace != nullptr && trace->WantsDecision("equivalence")) {
+          trace->Decision(
+              "sharing", "equivalence", TraceOutcome::kRejected,
+              input == nullptr ? "missing_input" : "ineligible_input",
+              {{"node_id", trace->NodeId(node)}, {"input_node_id", trace->NodeId(input)}});
+        }
         key.reset();
         break;
       }
@@ -909,13 +994,30 @@ bool FitsWithUniqueBuild(const LogicalNode& input, std::span<const ScanKeyDomain
   return overlap <= limit / std::max<int64_t>(*probe_source.max_values, 1);
 }
 
-bool FitsSharedResult(const AggregateSize& size, int64_t columns, int& remaining,
-                      bool* require_unique_build, PlannerTrace* trace) {
+bool FitsSharedResult(const LogicalNodePtr& producer, const AggregateSize& size, int64_t columns,
+                      int& remaining, bool* require_unique_build, PlannerTrace* trace) {
+  const auto decide = [&](bool fits, std::string_view reason, std::optional<int64_t> groups = {},
+                          int64_t limit = -1, int64_t refined_limit = -1) {
+    if (trace != nullptr && trace->WantsDecision("bounds")) {
+      trace->Decision("sharing", "bounds", fits ? TraceOutcome::kApplied : TraceOutcome::kRejected,
+                      reason,
+                      {{"node_id", trace->NodeId(producer)},
+                       {"row_bytes", size.fixed_row_bytes},
+                       {"columns", columns},
+                       {"max_bytes", kMaxSharedResultBytes},
+                       {"estimated_groups", groups.value_or(-1)},
+                       {"max_groups", limit},
+                       {"refined_max_groups", refined_limit},
+                       {"remaining", remaining},
+                       {"allow_unique_build", require_unique_build != nullptr}});
+    }
+    return fits;
+  };
   if (size.grouped == nullptr) {
-    return size.fixed_row_bytes <= kMaxSharedResultBytes;
+    return decide(size.fixed_row_bytes <= kMaxSharedResultBytes, "global_aggregate", 1);
   }
   if (size.fixed_row_bytes == 0) {
-    return true;
+    return decide(true, "no_fixed_bytes");
   }
   const auto& group = *size.grouped;
   std::vector<ColumnId> keys;
@@ -925,13 +1027,18 @@ bool FitsSharedResult(const AggregateSize& size, int64_t columns, int& remaining
   }
   const int64_t limit = kMaxSharedResultBytes / size.fixed_row_bytes;
   if (remaining <= 0 || keys.size() > kMaxPredicateDomainKeys) {
-    return DistinctValues(*group.input, keys).value_or(0) <= limit;
+    const auto groups = DistinctValues(*group.input, keys);
+    if (groups.value_or(0) <= limit) {
+      return decide(true, groups ? "direct_fit" : "unknown_groups", groups, limit);
+    }
+    return decide(false, remaining <= 0 ? "budget_exhausted" : "key_limit", groups, limit);
   }
   std::array<ScanKeyDomain, kMaxPredicateDomainKeys> storage;
   auto sources = std::span(storage).first(keys.size());
   const auto estimates = EachDistinctValues(*group.input, keys, sources);
-  if (GroupCountFromDomains(*group.input, estimates).value_or(0) <= limit) {
-    return true;
+  const auto groups = GroupCountFromDomains(*group.input, estimates);
+  if (groups.value_or(0) <= limit) {
+    return decide(true, groups ? "direct_fit" : "unknown_groups", groups, limit);
   }
   // Reversing the original refusal must leave room for validity buffers too. Each output
   // batch rounds each column's bitmap up to whole bytes: one byte per row and column
@@ -943,22 +1050,29 @@ bool FitsSharedResult(const AggregateSize& size, int64_t columns, int& remaining
                                          .remaining = remaining,
                                          .trace = trace})
           .fits) {
-    return true;
+    return decide(true, "filtered_groups", groups, limit, refined_limit);
   }
   if (require_unique_build != nullptr &&
       FitsWithUniqueBuild(*group.input, sources, refined_limit)) {
     *require_unique_build = true;
-    return true;
+    return decide(true, "unique_build", groups, limit, refined_limit);
   }
-  return false;
+  return decide(false, "result_too_large", groups, limit, refined_limit);
 }
 
 // The group of `members`, or none when their outputs do not nest -- when no member's output columns
 // contain every other's, so that one result could not serve them all. Overlapping-but-not-nested
 // outputs are possible in principle (two scans reading {0,1} and {1,2}) and are reported as nothing
 // rather than as a group a consumer could not read.
-std::optional<SharedSubPlan> GroupOf(std::vector<LogicalNodePtr> members, const Origins& origins) {
+std::optional<SharedSubPlan> GroupOf(std::vector<LogicalNodePtr> members, const Origins& origins,
+                                     PlannerTrace* trace = nullptr) {
+  const bool explain = trace != nullptr && trace->WantsDecision("group_mapping");
   if (members.size() < 2) {
+    if (explain) {
+      trace->Decision("sharing", "group_mapping", TraceOutcome::kRejected, "too_few_members",
+                      {{"node_id", members.empty() ? 0 : trace->NodeId(members.front())},
+                       {"members", members.size()}});
+    }
     return std::nullopt;
   }
   // Each member's output columns as origin ordinals and paths inside the member: two columns match
@@ -973,6 +1087,14 @@ std::optional<SharedSubPlan> GroupOf(std::vector<LogicalNodePtr> members, const 
       const int ordinal = origins.Of(id);
       const std::string* path = origins.Within(member.get(), id);
       if (ordinal == Origins::kUnknown || path == nullptr) {
+        if (explain) {
+          trace->Decision("sharing", "group_mapping", TraceOutcome::kRejected,
+                          ordinal == Origins::kUnknown ? "unknown_origin" : "missing_path",
+                          {{"node_id", trace->NodeId(member)},
+                           {"members", members.size()},
+                           {"member", outputs.size()},
+                           {"slot", columns.size()}});
+        }
         return std::nullopt;  // a column of no known origin matches nothing
       }
       columns.push_back(std::format("{}{}", ordinal, *path));
@@ -994,6 +1116,16 @@ std::optional<SharedSubPlan> GroupOf(std::vector<LogicalNodePtr> members, const 
     for (const std::string& column : output) {
       const auto at = std::ranges::find(outputs[widest], column);
       if (at == outputs[widest].end()) {
+        if (explain) {
+          trace->Decision("sharing", "group_mapping", TraceOutcome::kRejected, "missing_output",
+                          {{"node_id", trace->NodeId(members[columns.size()])},
+                           {"producer_node_id", trace->NodeId(members[widest])},
+                           {"member", columns.size()},
+                           {"widest", widest},
+                           {"slot", positions.size()},
+                           {"width", output.size()},
+                           {"producer_width", outputs[widest].size()}});
+        }
         return std::nullopt;  // not nested, so not one result's to serve
       }
       positions.push_back(static_cast<int>(at - outputs[widest].begin()));
@@ -1001,6 +1133,33 @@ std::optional<SharedSubPlan> GroupOf(std::vector<LogicalNodePtr> members, const 
     columns.push_back(std::move(positions));
   }
   const int64_t fields = FieldUnion(members);  // before the move, which empties `members`
+  if (explain) {
+    const auto producer = trace->NodeId(members[widest]);
+    trace->Decision("sharing", "group_mapping", TraceOutcome::kApplied, "widest",
+                    {{"node_id", producer},
+                     {"widest", widest},
+                     {"members", members.size()},
+                     {"width", columns[widest].size()},
+                     {"fields", fields}});
+    for (std::size_t i = 0; i < members.size(); ++i) {
+      const auto member = trace->NodeId(members[i]);
+      trace->Decision("sharing", "group_mapping", TraceOutcome::kApplied, "member",
+                      {{"node_id", member},
+                       {"producer_node_id", producer},
+                       {"member", i},
+                       {"width", columns[i].size()}});
+      // The identity map is implicit. Record only slots whose positions change.
+      for (std::size_t slot = 0; slot < columns[i].size(); ++slot) {
+        if (!std::cmp_equal(slot, columns[i][slot])) {
+          trace->Decision("sharing", "group_mapping", TraceOutcome::kApplied, "remapped_slot",
+                          {{"node_id", member},
+                           {"producer_node_id", producer},
+                           {"slot", slot},
+                           {"producer_slot", columns[i][slot]}});
+        }
+      }
+    }
+  }
   return SharedSubPlan{.members = std::move(members),
                        .widest = widest,
                        .columns = std::move(columns),
@@ -1181,6 +1340,12 @@ bool WorthSharingResult(const SharedSubPlan& group, int& remaining, bool* requir
                         bool* window_result, PlannerTrace* trace) {
   if (group.members.size() < 2 || group.widest >= group.members.size() ||
       group.columns.size() != group.members.size()) {
+    if (trace != nullptr) {
+      trace->Decision("sharing", "result", TraceOutcome::kRejected, "invalid_group",
+                      {{"members", group.members.size()},
+                       {"widest", group.widest},
+                       {"column_maps", group.columns.size()}});
+    }
     return false;
   }
   const LogicalNodePtr& widest = group.members[group.widest];
@@ -1189,15 +1354,38 @@ bool WorthSharingResult(const SharedSubPlan& group, int& remaining, bool* requir
     *window_result = size->window;
   }
   if (!size) {
+    if (trace != nullptr && trace->WantsDecision("result")) {
+      trace->Decision("sharing", "result", TraceOutcome::kRejected, "not_aggregate",
+                      {{"node_id", trace->NodeId(widest)}, {"members", group.members.size()}});
+    }
     return false;
   }
   // Sharing N copies of an aggregate avoids N - 1 executions. Keep the window cutoff unchanged
   // because its materialization can retain additional ordering state.
   const int64_t avoided = size->window ? 1 : std::ssize(group.members) - 1;
   const int64_t min_rows = 1 + ((kMinSharedRows - 1) / avoided);
-  return InputRows(*widest).value_or(0) >= min_rows &&
-         FitsSharedResult(*size, std::ssize(group.columns[group.widest]), remaining,
-                          size->window ? nullptr : require_unique_build, trace);
+  const auto rows = InputRows(*widest);
+  const bool enough = rows.value_or(0) >= min_rows;
+  const bool fits =
+      enough && FitsSharedResult(widest, *size, std::ssize(group.columns[group.widest]), remaining,
+                                 size->window ? nullptr : require_unique_build, trace);
+  if (trace != nullptr && trace->WantsDecision("result")) {
+    std::string_view reason = fits ? "fits" : "result_too_large";
+    if (!enough) {
+      reason = rows ? "small_input" : "unknown_input";
+    }
+    trace->Decision("sharing", "result", fits ? TraceOutcome::kApplied : TraceOutcome::kRejected,
+                    reason,
+                    {{"node_id", trace->NodeId(widest)},
+                     {"members", group.members.size()},
+                     {"window", size->window},
+                     {"avoided", avoided},
+                     {"input_rows", rows.value_or(-1)},
+                     {"min_rows", min_rows},
+                     {"row_bytes", size->fixed_row_bytes},
+                     {"max_bytes", kMaxSharedResultBytes}});
+  }
+  return fits;
 }
 
 }  // namespace
@@ -1263,29 +1451,46 @@ std::span<const BoundColumn> CompoundOutput(const LogicalNode& node) {
   return {};
 }
 
-bool WorthSharingCompound(const LogicalNode& node) {
-  const auto columns = CompoundOutput(node);
+bool WorthSharingCompound(const LogicalNodePtr& node, PlannerTrace* trace) {
+  const auto columns = CompoundOutput(*node);
+  const auto decide = [&](bool fits, std::string_view reason, int64_t input_rows = -1,
+                          int64_t rows = -1, int64_t width = -1) {
+    if (trace != nullptr && trace->WantsDecision("compound")) {
+      trace->Decision("sharing", "compound",
+                      fits ? TraceOutcome::kApplied : TraceOutcome::kRejected, reason,
+                      {{"node_id", trace->NodeId(node)},
+                       {"columns", columns.size()},
+                       {"input_rows", input_rows},
+                       {"min_rows", kMinSharedRows},
+                       {"rows", rows},
+                       {"row_bytes", width},
+                       {"max_bytes", kMaxSharedResultBytes},
+                       {"max_rows", width > 0 ? kMaxSharedResultBytes / width : -1}});
+    }
+    return fits;
+  };
   if (columns.empty()) {
-    return false;
+    return decide(false, "no_output");
   }
   // InputRows also checks that each scan has a table before CompoundRows asks for its metadata.
-  const int64_t input_rows = InputRows(node).value_or(0);
-  if (input_rows < kMinSharedRows) {
-    return false;
+  const auto input_rows = InputRows(*node);
+  if (!input_rows || *input_rows < kMinSharedRows) {
+    return decide(false, input_rows ? "small_input" : "unknown_input", input_rows.value_or(-1));
   }
-  const auto rows = CompoundRows(node);
-  if (!rows.has_value() || *rows >= input_rows) {
-    return false;
+  const auto rows = CompoundRows(*node);
+  if (!rows || *rows >= *input_rows) {
+    return decide(false, rows ? "no_reduction" : "unknown_rows", *input_rows, rows.value_or(-1));
   }
   int64_t width = 0;
   for (const BoundColumn& column : columns) {
     const int64_t bytes = FixedBytes(column.type);
     if (bytes == 0) {
-      return false;
+      return decide(false, "variable_width", *input_rows, *rows);
     }
     width += bytes + 1;  // room for validity even in one-row batches
   }
-  return *rows <= kMaxSharedResultBytes / width;
+  const bool fits = *rows <= kMaxSharedResultBytes / width;
+  return decide(fits, fits ? "fits" : "result_too_large", *input_rows, *rows, width);
 }
 
 // A joined result erases the input's partition boundaries. Admit only aggregates whose
@@ -1459,17 +1664,52 @@ std::optional<int64_t> SharedJoinWidth(const LogicalNode& widest, const LogicalN
   return width;
 }
 
-bool FitsSharedJoin(const SharedSubPlan& group, std::span<const LogicalNodePtr> shared_input = {}) {
-  const auto& widest = *group.members[group.widest];
-  const auto rows = EstimateRows(widest);
-  const auto input_rows = InputRows(widest).value_or(0);
-  if (!rows || input_rows < kMinSharedRows || *rows > input_rows / 8) {
-    return false;
+bool FitsSharedJoin(const SharedSubPlan& group, std::span<const LogicalNodePtr> shared_input,
+                    PlannerTrace* trace) {
+  const auto& widest = group.members[group.widest];
+  const auto rows = EstimateRows(*widest);
+  const auto input_rows = InputRows(*widest);
+  constexpr int64_t kReduction = 8;
+  const auto decide = [&](bool fits, std::string_view reason, int64_t width = -1,
+                          const LogicalNodePtr* rejected = nullptr) {
+    if (trace != nullptr && trace->WantsDecision("join")) {
+      trace->Decision("sharing", "join", fits ? TraceOutcome::kApplied : TraceOutcome::kRejected,
+                      reason,
+                      {{"node_id", trace->NodeId(widest)},
+                       {"members", group.members.size()},
+                       {"rejected_node", rejected == nullptr ? 0 : trace->NodeId(*rejected)},
+                       {"input_rows", input_rows.value_or(-1)},
+                       {"min_rows", kMinSharedRows},
+                       {"rows", rows.value_or(-1)},
+                       {"reduction_limit", input_rows ? *input_rows / kReduction : -1},
+                       {"row_bytes", width},
+                       {"max_bytes", kMaxSharedResultBytes},
+                       {"max_rows", width > 0 ? kMaxSharedResultBytes / width : -1}});
+    }
+    return fits;
+  };
+  if (!rows || !input_rows) {
+    return decide(false, !rows ? "unknown_rows" : "unknown_input");
   }
-  return std::ranges::all_of(group.members, [&](const auto& member) {
-    const auto width = SharedJoinWidth(widest, *member, shared_input);
-    return width && *width > 0 && *rows <= kMaxSharedResultBytes / *width;
-  });
+  if (*input_rows < kMinSharedRows) {
+    return decide(false, "small_input");
+  }
+  if (*rows > *input_rows / kReduction) {
+    return decide(false, "insufficient_reduction");
+  }
+  // Every compatible reader uses the widest member's output.
+  std::optional<int64_t> width;
+  for (const auto& member : group.members) {
+    width = SharedJoinWidth(*widest, *member, shared_input);
+    if (!width || *width <= 0) {
+      return decide(false, width ? "empty_output" : "incompatible_member", width.value_or(-1),
+                    &member);
+    }
+    if (*rows > kMaxSharedResultBytes / *width) {
+      return decide(false, "result_too_large", *width, &member);
+    }
+  }
+  return decide(true, "fits", width.value_or(-1));
 }
 
 // The semi join preserves its probe columns and can only discard rows. Nonfloating aggregates
@@ -1510,13 +1750,35 @@ std::optional<std::vector<int>> ParallelAggregateColumns(const GroupAggregateNod
 // An ordered top-N may build an inner join from the same selective relation that a semi join
 // uses for membership. Reuse that relation after (and only with) its already selected aggregate.
 std::optional<SharedSubPlan> SharedTopNBuild(const LogicalPlan& plan, const Origins& origins,
-                                             KeyMemo& memo, std::span<SharedSubPlan> groups) {
+                                             KeyMemo& memo, std::span<SharedSubPlan> groups,
+                                             PlannerTrace* trace) {
+  const auto report = [&](TraceOutcome outcome, std::string_view reason,
+                          const SharedSubPlan* dependency = nullptr) {
+    if (trace != nullptr && trace->WantsDecision("topn_build")) {
+      trace->Decision(
+          "sharing", "topn_build", outcome, reason,
+          {{"node_id", trace->NodeId(plan.root)},
+           {"groups", groups.size()},
+           {"dependency", dependency ? trace->NodeId(dependency->members[dependency->widest]) : 0},
+           {"readers", dependency ? dependency->members.size() : 0},
+           {"parallel", dependency && dependency->parallel_decimal_columns.has_value()}});
+    }
+  };
+  const auto reject = [&](std::string_view reason) {
+    report(TraceOutcome::kRejected, reason);
+    return std::nullopt;
+  };
   const auto* output = std::get_if<ProjectNode>(plan.root.get());
   const auto* limit = output == nullptr ? nullptr : std::get_if<LimitNode>(output->input.get());
   const auto* sort = FullyOrderedJoin(plan, /*allow_filters=*/true);
-  if (limit == nullptr || !limit->limit || *limit->limit <= 0 || sort == nullptr ||
-      !FitsSharedOrderedOutput(plan)) {
-    return std::nullopt;
+  if (limit == nullptr || !limit->limit || *limit->limit <= 0) {
+    return reject("no_positive_limit");
+  }
+  if (sort == nullptr) {
+    return reject("incomplete_order");
+  }
+  if (!FitsSharedOrderedOutput(plan, trace)) {
+    return reject("output_budget");
   }
   const LogicalNode* input = sort->input.get();
   while (const auto* filter = std::get_if<FilterNode>(input)) {
@@ -1524,7 +1786,7 @@ std::optional<SharedSubPlan> SharedTopNBuild(const LogicalPlan& plan, const Orig
   }
   const auto& inner = std::get<JoinNode>(*input);
   if (inner.kind != JoinKind::kInner || inner.keys.empty()) {
-    return std::nullopt;
+    return reject("not_keyed_inner");
   }
   const auto& probe = inner.build == BuildSide::kLeft ? inner.right : inner.left;
   input = ThroughProjects(probe.get());
@@ -1535,9 +1797,14 @@ std::optional<SharedSubPlan> SharedTopNBuild(const LogicalPlan& plan, const Orig
   const auto* semi = aggregate == nullptr ? nullptr : std::get_if<JoinNode>(aggregate->input.get());
   // Both join builds can read the same result. The semi join preserves the probe rows'
   // multiplicity, so its aggregate can also read more parts when its states merge exactly.
-  if (semi == nullptr || semi->kind != JoinKind::kSemi || semi->build != BuildSide::kRight ||
-      semi->keys.empty() || !semi->residual.empty()) {
-    return std::nullopt;
+  if (semi == nullptr || semi->kind != JoinKind::kSemi) {
+    return reject(aggregate == nullptr ? "probe_not_grouped" : "missing_semi");
+  }
+  if (semi->build != BuildSide::kRight) {
+    return reject("semi_build_side");
+  }
+  if (semi->keys.empty() || !semi->residual.empty()) {
+    return reject(semi->keys.empty() ? "missing_semi_keys" : "semi_residual");
   }
   const auto join_below_projects = [](LogicalNodePtr node) {
     while (const auto* project = std::get_if<ProjectNode>(node.get())) {
@@ -1549,33 +1816,40 @@ std::optional<SharedSubPlan> SharedTopNBuild(const LogicalPlan& plan, const Orig
       join_below_projects(inner.build == BuildSide::kLeft ? inner.left : inner.right);
   const auto membership = join_below_projects(semi->right);
   if (build == membership || !std::holds_alternative<JoinNode>(*build)) {
-    return std::nullopt;
+    return reject(build == membership ? "same_node" : "build_not_join");
   }
-  const auto key = SubtreeKey(build, origins, memo);
-  if (!key || key != SubtreeKey(membership, origins, memo)) {
-    return std::nullopt;
+  const auto key = SubtreeKey(build, origins, memo, nullptr, trace);
+  if (!key || key != SubtreeKey(membership, origins, memo, nullptr, trace)) {
+    return reject(key ? "different_membership" : "unshareable_build");
   }
-  auto group = GroupOf({build, membership}, origins);
+  auto group = GroupOf({build, membership}, origins, trace);
   if (!group) {
-    return std::nullopt;
+    return reject("incompatible_columns");
   }
   for (auto& dependency : groups) {
     const auto reader = std::ranges::find(dependency.members, semi->left);
-    if (dependency.members.size() < 3 || reader == dependency.members.end() ||
-        !std::ranges::all_of(dependency.members, [](const auto& member) {
+    if (dependency.members.size() < 3 || reader == dependency.members.end()) {
+      report(TraceOutcome::kSkipped,
+             dependency.members.size() < 3 ? "too_few_readers" : "missing_probe", &dependency);
+      continue;
+    }
+    if (!std::ranges::all_of(dependency.members, [](const auto& member) {
           const auto* project = std::get_if<ProjectNode>(member.get());
           return project != nullptr && std::holds_alternative<GroupAggregateNode>(*project->input);
         })) {
+      report(TraceOutcome::kSkipped, "dependency_not_grouped", &dependency);
       continue;
     }
-    if (FitsSharedJoin(*group, dependency.members)) {
+    if (FitsSharedJoin(*group, dependency.members, trace)) {
       group->joined_input = true;
       dependency.parallel_decimal_columns = ParallelAggregateColumns(
           *aggregate, dependency, Narrow<std::size_t>(reader - dependency.members.begin()));
+      report(TraceOutcome::kApplied, "reuse_build", &dependency);
       return group;
     }
+    report(TraceOutcome::kRejected, "join_budget", &dependency);
   }
-  return std::nullopt;
+  return reject("no_eligible_dependency");
 }
 
 void Cover(const LogicalNodePtr& node, std::unordered_set<const LogicalNode*>& covered) {
@@ -1612,7 +1886,8 @@ bool PrunesScanParts(const FilterNode& filter) {
 // A retained input key preserves its equality through row-wise nodes and inner joins. An
 // aggregate, a compound input, or a null-extending join would need a different proof.
 std::vector<GroupPartition> PartitionsOf(const LogicalNodePtr& member,
-                                         const GroupAggregateNode& group) {
+                                         const GroupAggregateNode& group,
+                                         PlannerTrace* trace = nullptr) {
   std::vector<GroupPartition> partitions;
   std::bitset<kMaxPredicateDomainKeys> fixed_keys;
   bool joined = false;
@@ -1662,6 +1937,13 @@ std::vector<GroupPartition> PartitionsOf(const LogicalNodePtr& member,
   for (auto& partition : partitions) {
     partition.fixed_keys = fixed_keys;
     partition.prunes_only_scan = partition.prunes_only_scan && !joined;
+    if (trace != nullptr && trace->WantsDecision("partition_pruning")) {
+      const std::string_view reason = joined ? "joined_input" : "indirect_scan";
+      trace->Decision("sharing", "partition_pruning",
+                      partition.prunes_only_scan ? TraceOutcome::kApplied : TraceOutcome::kSkipped,
+                      partition.prunes_only_scan ? "direct_scan" : reason,
+                      {{"node_id", trace->NodeId(member)}, {"key", partition.key}});
+    }
   }
   return partitions;
 }
@@ -1691,26 +1973,39 @@ bool AnyPartMayMatch(const Table& table, int field, const auto& range_matches) {
 
 // A direct scan saves a read only if two readers may visit the same part. A shared lookup
 // can save a fact scan across disjoint lookup parts, but its inner join needs both values.
-bool HasReaderParts(const Table& table, int field, const PartitionReaders& readers, bool lookup) {
-  if (lookup) {
-    return std::ranges::all_of(readers, [&](const auto& reader) {
-      return AnyPartMayMatch(table, field, [&](Int128 lo, Int128 hi) {
-        return lo <= reader.first && reader.first <= hi;
-      });
+bool HasReaderParts(const Table& table, int field, const PartitionReaders& readers, bool lookup,
+                    const GroupPartition& partition, PlannerTrace* trace) {
+  const auto possible = [&](const auto& reader) {
+    return AnyPartMayMatch(table, field, [&](Int128 lo, Int128 hi) {
+      return lo <= reader.first && reader.first <= hi;
     });
-  }
-  return AnyPartMayMatch(table, field, [&](Int128 lo, Int128 hi) {
+  };
+  const auto overlap = [&](Int128 lo, Int128 hi) {
     const auto first = readers.lower_bound(lo);
     const auto end = readers.upper_bound(hi);
     return first != end && (first->second > 1 || std::next(first) != end);
-  });
+  };
+  const bool eligible =
+      lookup ? std::ranges::all_of(readers, possible) : AnyPartMayMatch(table, field, overlap);
+  if (trace != nullptr && trace->WantsDecision("reader_parts")) {
+    const std::string_view direct = eligible ? "possible_overlap" : "disjoint_parts";
+    const std::string_view joined = eligible ? "all_readers_possible" : "missing_reader";
+    trace->Decision("sharing", "reader_parts",
+                    eligible ? TraceOutcome::kApplied : TraceOutcome::kRejected,
+                    lookup ? joined : direct,
+                    {{"node_id", trace->NodeId(partition.member)},
+                     {"key", partition.key},
+                     {"distinct_values", readers.size()},
+                     {"lookup", lookup}});
+  }
+  return eligible;
 }
 
 // Unlike the cost estimate for an exact match, widening an input needs a bound for the whole
 // producer. The varying key passes the IN list and the other equalities are the same in
 // every reader. Neither admits NULL. Unconstrained bounds include NULL and cover disjoint parts.
 bool WorthSharingPartitions(const GroupPartition& partition, const PartitionReaders& readers,
-                            bool split_lookup) {
+                            bool split_lookup, PlannerTrace* trace) {
   const auto& group = std::get<GroupAggregateNode>(*partition.member);
   std::vector<ColumnId> keys;
   int64_t width = 0;
@@ -1734,31 +2029,53 @@ bool WorthSharingPartitions(const GroupPartition& partition, const PartitionRead
     }
   }
   int64_t limit = kMaxSharedResultBytes / width;
+  const auto decide = [&](bool fits, std::string_view reason, std::size_t key) {
+    if (trace != nullptr && trace->WantsDecision("partition_budget")) {
+      trace->Decision("sharing", "partition_budget",
+                      fits ? TraceOutcome::kApplied : TraceOutcome::kRejected, reason,
+                      {{"node_id", trace->NodeId(partition.member)},
+                       {"key", key},
+                       {"row_bytes", width},
+                       {"max_bytes", kMaxSharedResultBytes},
+                       {"remaining_groups", limit}});
+    }
+    return fits;
+  };
   for (std::size_t i = 0; i < sources.size(); ++i) {
     const auto* scan = sources[i].scan;
     if (scan == nullptr || scan->ids.size() != scan->fields.size() || !scan->table->schema()) {
-      return false;  // including a computed key: its domain isn't the raw scan's
+      return decide(false, "missing_scan_key", i);
     }
     const auto pos =
         std::ranges::find(scan->ids, keys[i]);  // EachDistinctValues found this id here
     const int field = scan->fields[Narrow<std::size_t>(pos - scan->ids.begin())];
     if (field < 0 || field >= scan->table->schema()->num_fields()) {
-      return false;
+      return decide(false, "invalid_field", i);
     }
     const auto type = FromArrow(*scan->table->schema()->field(field)->type());
     if (!type.ok() || *type != group.keys[i].type) {
-      return false;
+      return decide(false, "key_type_mismatch", i);
     }
     if (i == partition.key && (partition.prunes_only_scan || split_lookup) &&
         HasComparableStatistics(*type) &&
-        !HasReaderParts(*scan->table, field, readers, split_lookup)) {
-      return false;
+        !HasReaderParts(*scan->table, field, readers, split_lookup, partition, trace)) {
+      return decide(false, "reader_parts", i);
     }
     if (!std::ranges::contains(std::span(sources).first(i), scan, &ScanKeyDomain::scan)) {
+      const auto before = limit;
       limit = AfterScan(*scan, sources, limit);
+      if (trace != nullptr && trace->WantsDecision("partition_scan")) {
+        trace->Decision("sharing", "partition_scan",
+                        limit > 0 ? TraceOutcome::kApplied : TraceOutcome::kRejected,
+                        limit > 0 ? "within_budget" : "exhausted",
+                        {{"node_id", trace->NodeId(partition.member)},
+                         {"first_key", i},
+                         {"available_groups", before},
+                         {"remaining_groups", limit}});
+      }
     }
   }
-  return limit > 0;
+  return decide(limit > 0, limit > 0 ? "fits" : "result_too_large", partition.key);
 }
 
 LogicalNodePtr WithPartitions(const LogicalNodePtr& node, const Predicate* equality,
@@ -1793,14 +2110,27 @@ LogicalNodePtr WithPartitions(const LogicalNodePtr& node, const Predicate* equal
 
 // Widen only the lookup side of an equijoin over one large fact scan. The part executor
 // reads each matching fact part once and preserves both readers' original summation orders.
-bool CanSeparateStates(const GroupAggregateNode& group) {
+bool CanSeparateStates(const LogicalNodePtr& member, const GroupAggregateNode& group,
+                       PlannerTrace* trace) {
+  const auto decide = [&](bool eligible, std::string_view reason, int64_t rows = -1) {
+    if (trace != nullptr && trace->WantsDecision("separate_states")) {
+      trace->Decision("sharing", "separate_states",
+                      eligible ? TraceOutcome::kApplied : TraceOutcome::kRejected, reason,
+                      {{"node_id", trace->NodeId(member)},
+                       {"keys", group.keys.size()},
+                       {"aggregates", group.aggregates.size()},
+                       {"fact_rows", rows},
+                       {"min_rows", kMinSharedRows}});
+    }
+    return eligible;
+  };
   if (group.keys.size() != 2 || group.aggregates.size() != 1) {
-    return false;
+    return decide(false, "group_shape");
   }
   const auto& sum = group.aggregates.front();
   if (sum.kind != AggKind::kSum || sum.type != LogicalType::kDouble || !sum.arg ||
       sum.arg->type != LogicalType::kDouble) {
-    return false;
+    return decide(false, "requires_double_sum");
   }
   const auto* input = group.input.get();
   if (const auto* compute = std::get_if<ComputeNode>(input)) {
@@ -1809,38 +2139,61 @@ bool CanSeparateStates(const GroupAggregateNode& group) {
   const auto* join = std::get_if<JoinNode>(input);
   if (join == nullptr || join->kind != JoinKind::kInner || join->keys.size() != 1 ||
       join->keys.front().null_equal || !join->residual.empty()) {
-    return false;
+    return decide(false, "requires_single_equality");
   }
   const bool left_build = join->build == BuildSide::kLeft;
   const auto* fact = std::get_if<ScanNode>((left_build ? join->right : join->left).get());
   const auto* lookup = std::get_if<FilterNode>((left_build ? join->left : join->right).get());
-  return fact != nullptr && fact->table &&
-         fact->table->exact_row_count().value_or(0) >= kMinSharedRows && lookup != nullptr &&
-         lookup->predicates.size() == 1 && IsIntegerOrDateEquality(lookup->predicates.front()) &&
-         std::get_if<ScanNode>(lookup->input.get()) != nullptr;
+  if (fact == nullptr || !fact->table) {
+    return decide(false, "missing_fact_scan");
+  }
+  const auto rows = fact->table->exact_row_count().value_or(-1);
+  if (rows < kMinSharedRows) {
+    return decide(false, "insufficient_fact_rows", rows);
+  }
+  const bool eligible = lookup != nullptr && lookup->predicates.size() == 1 &&
+                        IsIntegerOrDateEquality(lookup->predicates.front()) &&
+                        std::get_if<ScanNode>(lookup->input.get()) != nullptr;
+  return decide(eligible, eligible ? "independent_sums" : "lookup_equality_required", rows);
 }
 
 // An exact partial can group the widened lookup in one set of states. Keep its grouping
 // narrow and the lookup path simple enough to continue using the existing pruning guard.
-bool CanCombineExactPartitions(const GroupAggregateNode& group) {
-  if (group.keys.size() != 2 || group.aggregates.empty() ||
-      !std::ranges::all_of(group.aggregates, [](const auto& call) {
+bool CanCombineExactPartitions(const LogicalNodePtr& member, const GroupAggregateNode& group,
+                               PlannerTrace* trace) {
+  const auto decide = [&](bool eligible, std::string_view reason) {
+    if (trace != nullptr && trace->WantsDecision("exact_partitions")) {
+      trace->Decision("sharing", "exact_partitions",
+                      eligible ? TraceOutcome::kApplied : TraceOutcome::kRejected, reason,
+                      {{"node_id", trace->NodeId(member)},
+                       {"keys", group.keys.size()},
+                       {"aggregates", group.aggregates.size()}});
+    }
+    return eligible;
+  };
+  if (group.keys.size() != 2 || group.aggregates.empty()) {
+    return decide(false, "group_shape");
+  }
+  if (!std::ranges::all_of(group.aggregates, [](const auto& call) {
         return FixedBytes(call.type) > 0 && CanReadSharedJoin(call);
       })) {
-    return false;
+    return decide(false, "unsafe_aggregate");
   }
   const auto* join = std::get_if<JoinNode>(group.input.get());
   if (join == nullptr || join->kind != JoinKind::kInner || join->keys.size() != 1 ||
       join->keys.front().null_equal || !join->residual.empty() ||
       join->verify_dimension_business_field) {
-    return false;
+    return decide(false, "requires_unguarded_equality");
   }
   const bool left_build = join->build == BuildSide::kLeft;
   const auto* fact = std::get_if<ScanNode>((left_build ? join->right : join->left).get());
   const auto* lookup = std::get_if<FilterNode>((left_build ? join->left : join->right).get());
-  return fact != nullptr && fact->table && lookup != nullptr &&
-         std::get_if<ScanNode>(lookup->input.get()) != nullptr &&
-         std::ranges::all_of(lookup->predicates, CanSkipPredicate);
+  if (fact == nullptr || !fact->table || lookup == nullptr ||
+      std::get_if<ScanNode>(lookup->input.get()) == nullptr) {
+    return decide(false, "requires_fact_and_lookup_scans");
+  }
+  const bool eligible = std::ranges::all_of(lookup->predicates, CanSkipPredicate);
+  return decide(eligible, eligible ? "exact_states" : "unsafe_lookup_filter");
 }
 
 // Bound the absolute value of a rollup's SUM, even before its final group is complete.
@@ -1882,29 +2235,40 @@ Int128 DecimalMagnitude(int precision) {
   return magnitude - 1;
 }
 
-bool CanDiscoverBelowRollup(const GroupAggregateNode& group) {
+bool CanDiscoverBelowRollup(const LogicalNodePtr& node, const GroupAggregateNode& group,
+                            PlannerTrace* trace) {
+  const auto decide = [&](bool descend, std::string_view reason) {
+    if (trace != nullptr && trace->WantsDecision("rollup")) {
+      trace->Decision("sharing", "rollup",
+                      descend ? TraceOutcome::kApplied : TraceOutcome::kRejected, reason,
+                      {{"node_id", trace->NodeId(node)},
+                       {"keys", group.keys.size()},
+                       {"aggregates", group.aggregates.size()}});
+    }
+    return descend;
+  };
   if (std::ranges::any_of(group.keys,
                           [](const auto& key) { return key.type == LogicalType::kDouble; })) {
-    return false;
+    return decide(false, "floating_key");
   }
   if (std::ranges::all_of(group.aggregates, CanReadSharedJoin)) {
-    return true;
+    return decide(true, "safe_aggregates");
   }
   const auto* join = std::get_if<JoinNode>(group.input.get());
   if (join == nullptr || join->kind != JoinKind::kInner || !join->residual.empty()) {
-    return false;
+    return decide(false, "requires_inner_join");
   }
   const auto rows = CrossProductRows(*group.input);
   if (!rows) {
-    return false;
+    return decide(false, "unbounded_rows");
   }
-  return std::ranges::all_of(group.aggregates, [&](const AggregateCall& call) {
+  const bool bounded = std::ranges::all_of(group.aggregates, [&](const AggregateCall& call) {
     if (CanReadSharedJoin(call)) {
       return true;
     }
     if (call.kind != AggKind::kSum || !call.arg || call.type != LogicalType::kDecimal ||
         call.type.width() <= 0 || call.type.width() > LogicalType::kMaxDecimalWidth) {
-      return false;
+      return decide(false, "unsupported_aggregate");
     }
     for (const auto& input : {join->left, join->right}) {
       const auto* partial = std::get_if<GroupAggregateNode>(input.get());
@@ -1918,11 +2282,15 @@ bool CanDiscoverBelowRollup(const GroupAggregateNode& group) {
       }
       const int precision = sum->arg->type.width();
       Int128 bound = 0;
-      return precision > 0 && !__builtin_mul_overflow(*rows, DecimalMagnitude(precision), &bound) &&
-             bound <= DecimalMagnitude(call.type.width());
+      if (precision <= 0 || __builtin_mul_overflow(*rows, DecimalMagnitude(precision), &bound) ||
+          bound > DecimalMagnitude(call.type.width())) {
+        return decide(false, "sum_may_overflow");
+      }
+      return true;
     }
-    return false;
+    return decide(false, "missing_partial_sum");
   });
+  return bounded && decide(true, "bounded_decimal_sum");
 }
 
 // A row from the sorted result proves these inputs were actually used. A preserved outer
@@ -1944,7 +2312,8 @@ bool NonemptyRequiresInputs(const LogicalNode& node) {
 // Upper bound, capped at ceiling, for rows matching one tuple of the given keys. Each left
 // row of an equijoin fixes the right join keys. In particular, probing a grouped input on
 // all its grouping keys can add at most one row, irrespective of the size of its fact table.
-int64_t OrderedRows(const LogicalNodePtr& node, std::span<const ColumnId> fixed, int64_t ceiling) {
+int64_t OrderedRows(const LogicalNodePtr& node, std::span<const ColumnId> fixed, int64_t ceiling,
+                    PlannerTrace* trace) {
   const auto product = [ceiling](int64_t a, int64_t b) {
     return a > 0 && b > ceiling / a ? ceiling : a * b;
   };
@@ -1964,8 +2333,8 @@ int64_t OrderedRows(const LogicalNodePtr& node, std::span<const ColumnId> fixed,
     for (const auto& key : join->keys) {
       right.push_back(key.right.id);
     }
-    return product(OrderedRows(join->left, fixed, ceiling),
-                   OrderedRows(join->right, right, ceiling));
+    const auto left = OrderedRows(join->left, fixed, ceiling, trace);
+    return product(left, OrderedRows(join->right, right, ceiling, trace));
   }
   if (const auto* group = std::get_if<GroupAggregateNode>(node.get())) {
     if (group->keys.size() > kMaxPredicateDomainKeys) {
@@ -1973,7 +2342,7 @@ int64_t OrderedRows(const LogicalNodePtr& node, std::span<const ColumnId> fixed,
     }
     // Each reader still has its original lookup equality. Along the verified inner-join
     // path that key admits only one value, even if the lookup spans many periods.
-    const auto partitions = PartitionsOf(node, *group);
+    const auto partitions = PartitionsOf(node, *group, trace);
     std::vector<ColumnId> keys;
     for (std::size_t i = 0; i < group->keys.size(); ++i) {
       if ((partitions.empty() || !partitions.front().fixed_keys.test(i)) &&
@@ -1993,20 +2362,20 @@ int64_t OrderedRows(const LogicalNodePtr& node, std::span<const ColumnId> fixed,
   }
   if (const auto* project = std::get_if<ProjectNode>(node.get())) {
     return OrderedRows(project->input, mapped(project->ids, project->columns, project->constants),
-                       ceiling);
+                       ceiling, trace);
   }
   if (const auto* filter = std::get_if<FilterNode>(node.get())) {
-    return OrderedRows(filter->input, fixed, ceiling);
+    return OrderedRows(filter->input, fixed, ceiling, trace);
   }
   if (const auto* compute = std::get_if<ComputeNode>(node.get())) {
-    return OrderedRows(compute->input, fixed, ceiling);
+    return OrderedRows(compute->input, fixed, ceiling, trace);
   }
   if (const auto* compound = std::get_if<UnionAllNode>(node.get())) {
     int64_t rows = 0;
     for (std::size_t i = 0; i < compound->inputs.size() && rows < ceiling; ++i) {
-      rows += std::min(
-          ceiling - rows,
-          OrderedRows(compound->inputs[i], mapped(compound->ids, compound->columns[i]), ceiling));
+      rows += std::min(ceiling - rows,
+                       OrderedRows(compound->inputs[i], mapped(compound->ids, compound->columns[i]),
+                                   ceiling, trace));
     }
     return rows;
   }
@@ -2022,18 +2391,31 @@ int64_t OrderedRows(const LogicalNodePtr& node, std::span<const ColumnId> fixed,
 // The guard retains the final projection as well as the producers. A finite LIMIT bounds its
 // rows directly. Without one, require a bounded fixed-width result. Variable data in a top-N
 // and the allocator's actual buffers still have to pass the runtime cap.
-bool FitsSharedOrderedOutput(const LogicalPlan& plan) {
+bool FitsSharedOrderedOutput(const LogicalPlan& plan, PlannerTrace* trace) {
   const auto& output = std::get<ProjectNode>(*plan.root);
   const auto* limit = std::get_if<LimitNode>(output.input.get());
   const auto limit_rows = limit != nullptr ? limit->limit : std::nullopt;
   const std::optional<Constant> no_constant;
   int64_t width = sizeof(std::shared_ptr<arrow::RecordBatch>);  // at most one batch per row
+  const auto verdict = [&](bool fits, std::string_view reason, int64_t rows = -1) {
+    if (trace != nullptr && trace->WantsDecision("ordered_output")) {
+      trace->Decision("sharing", "ordered_output",
+                      fits ? TraceOutcome::kApplied : TraceOutcome::kRejected, reason,
+                      {{"node_id", trace->NodeId(plan.root)},
+                       {"limited", limit_rows.has_value()},
+                       {"width", width},
+                       {"byte_cap", kMaxSharedResultBytes},
+                       {"row_cap", kMaxSharedResultBytes / width},
+                       {"bounded_rows", rows}});
+    }
+    return fits;
+  };
   for (std::size_t i = 0; i < output.columns.size(); ++i) {
     const auto& constant = output.constants.empty() ? no_constant : output.constants[i];
     auto bytes = FixedBytes(constant.has_value() ? constant->type : output.columns[i].type);
     if (bytes == 0) {
       if (!constant.has_value() && !limit_rows.has_value()) {
-        return false;
+        return verdict(false, "unbounded_variable_width");
       }
       const auto* text =
           constant.has_value() ? std::get_if<std::string>(&constant->value) : nullptr;
@@ -2044,23 +2426,24 @@ bool FitsSharedOrderedOutput(const LogicalPlan& plan) {
     }
     width += bytes + 1;  // validity
     if (width > kMaxSharedResultBytes) {
-      return false;
+      return verdict(false, "row_too_wide");
     }
   }
   const auto max_rows = kMaxSharedResultBytes / width;
   if (limit_rows && *limit_rows <= max_rows) {
-    return true;
+    return verdict(true, "limit_fits");
   }
   const auto& sort = std::get<SortNode>(*(limit != nullptr ? limit->input : output.input));
-  return OrderedRows(sort.input, {}, max_rows + 1) <= max_rows;
+  const auto rows = OrderedRows(sort.input, {}, max_rows + 1, trace);
+  return verdict(rows <= max_rows, rows <= max_rows ? "bound_fits" : "row_budget", rows);
 }
 
 namespace {
 
 class FilteredGroups {
  public:
-  FilteredGroups(const LogicalPlan* ordered_join, bool exact)
-      : ordered_join_(ordered_join), exact_(exact) {}
+  FilteredGroups(const LogicalPlan* ordered_join, bool exact, PlannerTrace* trace)
+      : ordered_join_(ordered_join), exact_(exact), trace_(trace) {}
 
   void Collect(const LogicalNodePtr& node, const Origins& origins) {
     const auto* group = std::get_if<GroupAggregateNode>(node.get());
@@ -2070,23 +2453,33 @@ class FilteredGroups {
           return key.id != kNoColumnId && FixedBytes(key.type) > 0 &&
                  key.type != LogicalType::kDouble;
         })) {
+      if (group != nullptr && trace_ != nullptr) {
+        Candidate(node, false,
+                  candidates_.contains(node.get()) ? "already_seen" : "unsupported_keys");
+      }
       return;
     }
     if (ordered_join_ != nullptr
-            ? !(exact_ ? CanCombineExactPartitions(*group) : CanSeparateStates(*group))
+            ? !(exact_ ? CanCombineExactPartitions(node, *group, trace_)
+                       : CanSeparateStates(node, *group, trace_))
             : !std::ranges::all_of(group->aggregates, [](const auto& call) {
                 return FixedBytes(call.type) > 0 && call.type != LogicalType::kDouble &&
                        (call.kind == AggKind::kCountStar || call.kind == AggKind::kCount ||
                         call.kind == AggKind::kSum || call.kind == AggKind::kMin ||
                         call.kind == AggKind::kMax);
               })) {
+      Candidate(node, false, "unsupported_states");
       return;
     }
-    for (const auto& partition : PartitionsOf(node, *group)) {
+    const auto partitions = PartitionsOf(node, *group, trace_);
+    if (trace_ != nullptr && partitions.empty()) {
+      Candidate(node, false, "no_eligible_partition");
+    }
+    for (const auto& partition : partitions) {
       // Elide exactly one literal, preserving its type, column origin and path, predicate order,
       // every other filter, and every expression in the input and aggregate.
       KeyMemo memo;
-      const auto& key = SubtreeKey(node, origins, memo, partition.equality);
+      const auto& key = SubtreeKey(node, origins, memo, partition.equality, trace_);
       if (key.has_value()) {
         auto& bucket = by_key_[*key];
         bucket.push_back(partition);
@@ -2107,6 +2500,9 @@ class FilteredGroups {
         std::erase_if(partitions, [&](const auto& part) { return Overlaps(part.member, covered); });
       }
       if (partitions.size() < 2 || (ordered_join_ != nullptr && partitions.size() != 2)) {
+        if (trace_ != nullptr && !partitions.empty()) {
+          Candidate(node, false, "reader_count", partitions.size());
+        }
         continue;
       }
       PartitionReaders values;
@@ -2118,25 +2514,32 @@ class FilteredGroups {
         }
         members.push_back(part.member);
       }
-      if (values.size() < 2 || values.size() > kMaxSharedFilterValues ||
-          InputRows(*members.front()).value_or(0) < kMinSharedRows) {
+      if (values.size() < 2 || values.size() > kMaxSharedFilterValues) {
+        Candidate(node, false, "value_count", partitions.size(), values.size());
         continue;
       }
-      auto group = GroupOf(std::move(members), origins);
+      const auto rows = InputRows(*members.front()).value_or(-1);
+      if (rows < kMinSharedRows) {
+        Candidate(node, false, "insufficient_rows", partitions.size(), values.size(), rows);
+        continue;
+      }
+      auto group = GroupOf(std::move(members), origins, trace_);
       if (!group) {
         continue;
       }
       const auto& widest = partitions[group->widest];
-      if (!WorthSharingPartitions(widest, values, ordered_join_ != nullptr)) {
+      if (!WorthSharingPartitions(widest, values, ordered_join_ != nullptr, trace_)) {
         continue;
       }
       if (ordered_join_ != nullptr) {
         // A hand-built plan can carry stale slots or malformed maps. Verify all reader paths
         // once, after finding a pair whose scan is actually worth sharing.
         if (!safe_root_.has_value()) {
-          safe_root_ = !PositionMismatch(*ordered_join_) && FitsSharedOrderedOutput(*ordered_join_);
+          safe_root_ =
+              !PositionMismatch(*ordered_join_) && FitsSharedOrderedOutput(*ordered_join_, trace_);
         }
         if (!*safe_root_) {
+          Candidate(node, false, "unsafe_ordered_output", partitions.size(), values.size(), rows);
           return std::nullopt;
         }
         group->separate_partition_states = !exact_;
@@ -2151,14 +2554,32 @@ class FilteredGroups {
         reader.column->index = Narrow<int>(part.key);
         group->reader_predicates.push_back(std::move(reader));
       }
+      Candidate(widest.member, true, "combined", partitions.size(), values.size(), rows);
       return group;
     }
     return std::nullopt;
   }
 
  private:
+  void Candidate(const LogicalNodePtr& node, bool accepted, std::string_view reason,
+                 std::size_t readers = 0, std::size_t values = 0, int64_t rows = -1) const {
+    if (trace_ != nullptr && trace_->WantsDecision("partition_candidate")) {
+      trace_->Decision("sharing", "partition_candidate",
+                       accepted ? TraceOutcome::kApplied : TraceOutcome::kRejected, reason,
+                       {{"node_id", trace_->NodeId(node)},
+                        {"readers", readers},
+                        {"observed_values", values},
+                        {"max_values", kMaxSharedFilterValues},
+                        {"input_rows", rows},
+                        {"min_rows", kMinSharedRows},
+                        {"ordered", ordered_join_ != nullptr},
+                        {"exact", exact_}});
+    }
+  }
+
   const LogicalPlan* ordered_join_;
   bool exact_;
+  PlannerTrace* trace_;
   std::optional<bool> safe_root_;
   using Bucket = std::vector<GroupPartition>;
   // Bucket addresses survive rehashing, and a member need not store another copy of the
@@ -2181,25 +2602,48 @@ std::vector<SharedSubPlan> FindSharedSubPlans(
   KeyMemo memo;
   const bool executable = mode != SharingMode::kStructural;
   if (origins.has_window() && (!executable || !share_windows)) {
-    ExcludeWindows(plan.root, memo);
+    ExcludeWindows(plan.root, memo, trace);
   }
   const bool share_filtered_groups = mode == SharingMode::kDeferredDimension;
   const auto* fully_ordered =
       mode == SharingMode::kSeparateStates ? FullyOrderedJoin(plan) : nullptr;
   const bool exact_partitions = mode == SharingMode::kSeparateStates && fully_ordered == nullptr &&
-                                SharedPartitionTopN(plan).has_value();
+                                SharedPartitionTopN(plan, trace).has_value();
   const auto* order = fully_ordered;
   if (exact_partitions) {
     const auto& project = std::get<ProjectNode>(*plan.root);
     const auto& limit = std::get<LimitNode>(*project.input);
     order = std::get_if<SortNode>(limit.input.get());
   }
-  FilteredGroups filtered(order != nullptr ? &plan : nullptr, exact_partitions);
+  FilteredGroups filtered(order != nullptr ? &plan : nullptr, exact_partitions, trace);
   const auto joined_inputs = mode == SharingMode::kSeparateStates
                                  ? JoinedAggregateInputs(plan)
                                  : std::unordered_set<const LogicalNode*>{};
+  // A representative is local to this traversal. Never export the canonical key:
+  // it contains expressions and private literal values.
+  const bool collecting = trace != nullptr && trace->WantsDecision("collect");
+  const auto record = [&](const LogicalNodePtr& node, TraceOutcome outcome, std::string_view reason,
+                          const LogicalNodePtr& representative = {}, std::size_t members = 0) {
+    if (collecting) {
+      trace->Decision("sharing", "collect", outcome, reason,
+                      {{"node_id", trace->NodeId(node)},
+                       {"mode", std::to_underlying(mode)},
+                       {"representative", trace->NodeId(representative)},
+                       {"members", members}});
+    }
+  };
+  if (trace != nullptr && trace->WantsDecision("discovery")) {
+    trace->Decision("sharing", "discovery", TraceOutcome::kApplied, "begin",
+                    {{"node_id", trace->NodeId(plan.root)},
+                     {"mode", std::to_underlying(mode)},
+                     {"windows", executable && share_windows},
+                     {"accepted", accepted_members.size()},
+                     {"ordered", fully_ordered != nullptr},
+                     {"exact", exact_partitions}});
+  }
   std::unordered_set<const LogicalNode*> covered;
   for (const auto& member : accepted_members) {
+    record(member, TraceOutcome::kSkipped, "already_selected");
     Cover(member, covered);
   }
 
@@ -2218,11 +2662,13 @@ std::vector<SharedSubPlan> FindSharedSubPlans(
       // Preparing a producer here would open scans the limit may skip. Replacing it with a
       // scan could also make a consumer evaluate a whole part before yielding its first batch.
       // A positive LIMIT on a Sort consumes its input for top-N; OFFSET alone drains its input.
+      record(node, TraceOutcome::kSkipped, *limit->limit == 0 ? "zero_limit" : "streaming_limit");
       Cover(node, covered);
       return;
     }
     discover_partitions |= order != nullptr && node == order->input;
-    if (const std::optional<std::string>& key = SubtreeKey(node, origins, memo); key.has_value()) {
+    if (const std::optional<std::string>& key = SubtreeKey(node, origins, memo, nullptr, trace);
+        key.has_value()) {
       if (discover_partitions) {
         filtered.Collect(node, origins);
       }
@@ -2230,12 +2676,19 @@ std::vector<SharedSubPlan> FindSharedSubPlans(
       if (std::ranges::none_of(
               members, [&node](const LogicalNodePtr& m) { return m.get() == node.get(); })) {
         members.push_back(node);
+        if (collecting) {
+          record(node, TraceOutcome::kApplied, members.size() == 1 ? "first" : "equivalent",
+                 members.front(), members.size());
+        }
+      } else {
+        record(node, TraceOutcome::kSkipped, "same_node", members.front(), members.size());
       }
     }
     // Keep the structural report's compound boundary. Physical planning can share an eligible
     // branch now that a shared build can fall back to recomputation (ADR 0037, PF5).
     if (!executable && (std::holds_alternative<UnionAllNode>(*node) ||
                         std::holds_alternative<SetOperationNode>(*node))) {
+      record(node, TraceOutcome::kSkipped, "compound_boundary");
       return;
     }
     // The first grouped node in each deferred dimension branch is its verified fact partial.
@@ -2244,7 +2697,11 @@ std::vector<SharedSubPlan> FindSharedSubPlans(
     const bool descend =
         discover_partitions &&
         (order != nullptr ? NonemptyRequiresInputs(*node) : grouped == nullptr) &&
-        (!exact_partitions || grouped == nullptr || CanDiscoverBelowRollup(*grouped));
+        (!exact_partitions || grouped == nullptr || CanDiscoverBelowRollup(node, *grouped, trace));
+    if (collecting && discover_partitions && !descend) {
+      record(node, TraceOutcome::kSkipped,
+             order == nullptr ? "fact_partial" : "partition_boundary");
+    }
     for (const LogicalNodePtr& input : InputsOf(*node)) {
       self(self, input, descend);
     }
@@ -2257,12 +2714,33 @@ std::vector<SharedSubPlan> FindSharedSubPlans(
   std::vector<SharedSubPlan> out;
   std::set<std::string> reported;
   int remaining = kSharingEstimateBudget;
+  const auto selection = [&](const LogicalNodePtr& node, TraceOutcome outcome,
+                             std::string_view reason, const SharedSubPlan* group = nullptr) {
+    if (trace != nullptr && trace->WantsDecision("select_producer")) {
+      const auto producer = group == nullptr ? 0
+                                             : trace->NodeId(group->combined_producer
+                                                                 ? group->combined_producer
+                                                                 : group->members[group->widest]);
+      trace->Decision("sharing", "select_producer", outcome, reason,
+                      {{"node_id", trace->NodeId(node)},
+                       {"mode", std::to_underlying(mode)},
+                       {"producer", producer},
+                       {"members", group ? group->members.size() : 0},
+                       {"combined", group && group->combined_producer != nullptr},
+                       {"remaining", remaining}});
+    }
+  };
   const std::function<void(const LogicalNodePtr&)> emit = [&](const LogicalNodePtr& node) {
-    if (node == nullptr || covered.contains(node.get())) {
+    if (node == nullptr) {
+      return;
+    }
+    if (covered.contains(node.get())) {
+      record(node, TraceOutcome::kSkipped, "covered");
       return;
     }
     if (share_filtered_groups || order != nullptr) {
       if (auto group = filtered.Select(node, origins, covered)) {
+        selection(node, TraceOutcome::kApplied, "combined_partitions", &*group);
         for (const auto& member : group->members) {
           Cover(member, covered);
         }
@@ -2270,25 +2748,36 @@ std::vector<SharedSubPlan> FindSharedSubPlans(
         return;
       }
     }
-    const std::optional<std::string>& key = SubtreeKey(node, origins, memo);
+    const std::optional<std::string>& key = SubtreeKey(node, origins, memo, nullptr, trace);
     if (key.has_value() && by_key[*key].size() > 1) {
       if (reported.insert(*key).second) {
         auto members = by_key[*key];
         if (executable && !covered.empty()) {
-          std::erase_if(members, [&](const auto& member) { return Overlaps(member, covered); });
+          std::erase_if(members, [&](const auto& member) {
+            const bool overlaps = Overlaps(member, covered);
+            if (overlaps) {
+              record(member, TraceOutcome::kRejected, "overlap");
+            }
+            return overlaps;
+          });
         }
-        auto group = GroupOf(std::move(members), origins);
+        auto group = GroupOf(std::move(members), origins, trace);
         if (group.has_value()) {
           group->joined_input = !joined_inputs.empty() &&
                                 std::ranges::all_of(group->members,
                                                     [&](const auto& member) {
                                                       return joined_inputs.contains(member.get());
                                                     }) &&
-                                FitsSharedJoin(*group);
+                                FitsSharedJoin(*group, {}, trace);
         }
         const auto eligible = [&] {
-          if (!group || !executable) {
-            return group.has_value();
+          if (!group) {
+            selection(node, TraceOutcome::kRejected, "no_mapping");
+            return false;
+          }
+          if (!executable) {
+            selection(node, TraceOutcome::kApplied, "structural", &*group);
+            return true;
           }
           const bool fits = WorthSharingResult(
               *group, remaining,
@@ -2300,13 +2789,30 @@ std::vector<SharedSubPlan> FindSharedSubPlans(
               if (InputRows(*widest).value_or(0) >= kMinSharedRows) {
                 group->window_bytes_per_row = SharedAggregateSize(widest)->fixed_row_bytes;
                 deferred_windows->push_back(*group);
+                selection(node, TraceOutcome::kSkipped, "deferred_window", &*group);
+                return false;
               }
             }
+            selection(node, fits ? TraceOutcome::kApplied : TraceOutcome::kRejected,
+                      fits ? "window" : "window_budget", &*group);
             return fits;
           }
-          const auto& widest = *group->members[group->widest];
-          return (!origins.has_window() || !ContainsWindow(widest)) &&
-                 (fits || WorthSharingCompound(widest) || group->joined_input);
+          const auto& widest = group->members[group->widest];
+          if (origins.has_window() && ContainsWindow(*widest)) {
+            selection(node, TraceOutcome::kRejected, "nested_window", &*group);
+            return false;
+          }
+          if (fits) {
+            selection(node, TraceOutcome::kApplied, "aggregate", &*group);
+            return true;
+          }
+          if (WorthSharingCompound(widest, trace)) {
+            selection(node, TraceOutcome::kApplied, "compound", &*group);
+            return true;
+          }
+          selection(node, group->joined_input ? TraceOutcome::kApplied : TraceOutcome::kRejected,
+                    group->joined_input ? "joined_input" : "no_strategy", &*group);
+          return group->joined_input;
         };
         if (eligible()) {
           if (executable) {
@@ -2323,6 +2829,9 @@ std::vector<SharedSubPlan> FindSharedSubPlans(
         return;
       }
     }
+    if (key && collecting && by_key[*key].size() == 1) {
+      record(node, TraceOutcome::kSkipped, "no_match", node, 1);
+    }
     // Match the structural report's discovery boundary.
     if (!executable && (std::holds_alternative<UnionAllNode>(*node) ||
                         std::holds_alternative<SetOperationNode>(*node))) {
@@ -2337,51 +2846,83 @@ std::vector<SharedSubPlan> FindSharedSubPlans(
       std::ranges::none_of(out, [](const auto& group) {
         return group.combined_producer != nullptr || group.joined_input;
       })) {
-    if (auto group = SharedTopNBuild(plan, origins, memo, out)) {
+    if (auto group = SharedTopNBuild(plan, origins, memo, out, trace)) {
+      selection(plan.root, TraceOutcome::kApplied, "topn_build", &*group);
       out.push_back(std::move(*group));
     }
+  } else if (mode == SharingMode::kSeparateStates && trace != nullptr &&
+             trace->WantsDecision("topn_build")) {
+    trace->Decision("sharing", "topn_build", TraceOutcome::kSkipped,
+                    out.empty() ? "no_dependency" : "existing_guard",
+                    {{"node_id", trace->NodeId(plan.root)}, {"groups", out.size()}});
+  }
+  if (trace != nullptr && trace->WantsDecision("discovery")) {
+    trace->Decision("sharing", "discovery", TraceOutcome::kApplied, "complete",
+                    {{"node_id", trace->NodeId(plan.root)},
+                     {"mode", std::to_underlying(mode)},
+                     {"keys", by_key.size()},
+                     {"groups", out.size()},
+                     {"remaining", remaining}});
   }
   return out;
 }
 
 }  // namespace
 
-std::optional<SharedPartitionOrder> SharedPartitionTopN(const LogicalPlan& plan) {
+std::optional<SharedPartitionOrder> SharedPartitionTopN(const LogicalPlan& plan,
+                                                        PlannerTrace* trace) {
   const auto* output = std::get_if<ProjectNode>(plan.root.get());
   const auto* limit = output == nullptr ? nullptr : std::get_if<LimitNode>(output->input.get());
-  if (limit == nullptr || !limit->limit || *limit->limit <= 0 ||
-      *limit->limit >= std::numeric_limits<int64_t>::max() || limit->offset != 0) {
+  const auto reject = [&](std::string_view reason, std::size_t checked = 0) {
+    if (trace != nullptr && trace->WantsDecision("partition_order")) {
+      trace->Decision("sharing", "partition_order", TraceOutcome::kRejected, reason,
+                      {{"node_id", trace->NodeId(plan.root)}, {"checked_keys", checked}});
+    }
     return std::nullopt;
+  };
+  if (limit == nullptr || !limit->limit || *limit->limit <= 0) {
+    return reject("no_positive_limit");
+  }
+  if (*limit->limit >= std::numeric_limits<int64_t>::max() || limit->offset != 0) {
+    return reject(limit->offset != 0 ? "offset" : "no_extra_row");
   }
   const auto* sort = std::get_if<SortNode>(limit->input.get());
-  if (sort == nullptr || sort->keys.empty() ||
-      std::get_if<JoinNode>(sort->input.get()) == nullptr ||
-      (!output->constants.empty() && output->constants.size() != output->columns.size())) {
-    return std::nullopt;
+  if (sort == nullptr || sort->keys.empty()) {
+    return reject("missing_sort_keys");
+  }
+  if (std::get_if<JoinNode>(sort->input.get()) == nullptr) {
+    return reject("not_join");
+  }
+  if (!output->constants.empty() && output->constants.size() != output->columns.size()) {
+    return reject("constant_layout");
   }
   SharedPartitionOrder order{.limit = *limit->limit, .keys = {}};
   for (const auto& key : sort->keys) {
     // Scalar equality agrees with sort equality on the supported types, including NULL peers.
     if (!IsInteger(key.column.type) && key.column.type != LogicalType::kVarchar &&
         key.column.type != LogicalType::kDate) {
-      return std::nullopt;
+      return reject("unsupported_key_type", order.keys.size());
     }
     const auto column = std::ranges::find(output->columns, key.column.id, &BoundColumn::id);
     if (column == output->columns.end() || key.column.id == kNoColumnId) {
-      return std::nullopt;
+      return reject("key_not_projected", order.keys.size());
     }
     const auto index = Narrow<std::size_t>(column - output->columns.begin());
     if (column->type != key.column.type ||
         (!output->constants.empty() && output->constants[index])) {
-      return std::nullopt;
+      return reject("key_not_preserved", order.keys.size());
     }
     order.keys.push_back(Narrow<int>(index));
+  }
+  if (trace != nullptr && trace->WantsDecision("partition_order")) {
+    trace->Decision("sharing", "partition_order", TraceOutcome::kApplied, "verify_boundary",
+                    {{"node_id", trace->NodeId(plan.root)}, {"checked_keys", order.keys.size()}});
   }
   return order;
 }
 
-std::vector<SharedSubPlan> SharedSubPlans(const LogicalPlan& plan) {
-  return FindSharedSubPlans(plan, SharingMode::kStructural);
+std::vector<SharedSubPlan> SharedSubPlans(const LogicalPlan& plan, PlannerTrace* trace) {
+  return FindSharedSubPlans(plan, SharingMode::kStructural, {}, false, nullptr, trace);
 }
 
 std::vector<SharedSubPlan> MaterializableSubPlans(const LogicalPlan& plan,

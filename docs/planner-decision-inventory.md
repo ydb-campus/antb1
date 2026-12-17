@@ -25,13 +25,28 @@ can miss a covered site because its inputs never reached that decision.
 | unnest | 23 | 0 | 0 |
 | rewrite | 27 | 0 | 0 |
 | place | 6 | 7 | 0 |
-| share | 0 | 0 | 27 |
+| share | 17 | 0 | 10 |
 | order | 7 | 0 | 3 |
 | cost | 15 | 0 | 0 |
 | search | 18 | 4 | 13 |
 | physical | 31 | 0 | 0 |
 | run | 36 | 0 | 0 |
 | io | 1 | 0 | 8 |
+
+### Coverage roadmap
+
+The next stages follow the automated consistency, analysis and viewer tests in O20.
+The table above records current coverage.
+
+| Stage | Scope |
+| --- | --- |
+| O21 | Discover equivalent shared producers, map consumers and explain selection |
+| O22 | Explain sharing protection and rollback, consumer filter routing and deferred dimensions |
+| O23 | Identify DPhyp region boundaries, eligibility checks and legality proofs |
+| O24 | Explain DPhyp enumeration, pruning and remaining initial order and DPccp decisions |
+| O25 | Complete aggregate placement evidence |
+| O26 | Explain storage and I/O decisions |
+| O27 | Audit the inventory and measure tracing overhead with tracing off and on |
 
 ### How to read an entry
 
@@ -88,21 +103,21 @@ survived. In particular, check `sharing.trial` and `planning.attempt` before ass
 | 6 | dependent_keys | rewrite.dependency |
 | 7 | limit_below_project | rewrite.limit |
 | 8 | placement_policy | bind.policy place.defer |
-| 9 | exchange_aggregates | place.price place.width place.exchange cost.group_rows share.protect |
+| 9 | exchange_aggregates | place.price place.width place.exchange cost.group_rows share.collect share.equivalence share.group share.result share.bounds share.protect |
 | 10 | rewrite_arithmetic | rewrite.arithmetic |
 | 11 | prune | rewrite.scan rewrite.compute rewrite.anti |
-| 12 | push_group_filters | rewrite.group_filter rewrite.key_transfer share.protect |
+| 12 | push_group_filters | rewrite.group_filter rewrite.key_transfer share.collect share.equivalence share.group share.result share.bounds share.protect |
 | 13 | prune | rewrite.scan rewrite.demand |
 | 14 | check_dependencies | - |
-| 15 | search_join_regions | search.entry search.inner_strategy cost.subset_rows cost.work cost.peak_memory cost.preference search.region_result search.barrier share.protect |
+| 15 | search_join_regions | search.entry search.inner_strategy cost.subset_rows cost.work cost.peak_memory cost.preference search.region_result search.barrier share.collect share.equivalence share.group share.result share.bounds share.protect |
 | 16 | prune | rewrite.scan rewrite.demand |
 | 17 | check_search | search.region_result place.defer bind.fallback |
-| 18 | exchange_aggregates | place.price place.width place.exchange cost.group_rows share.protect |
+| 18 | exchange_aggregates | place.price place.width place.exchange cost.group_rows share.collect share.equivalence share.group share.result share.bounds share.protect |
 | 19 | prune | rewrite.scan rewrite.demand |
-| 20 | rewrite_union_aggregates | place.union place.states place.split place.pre_sum |
+| 20 | rewrite_union_aggregates | place.union place.states place.split place.pre_sum share.collect share.equivalence share.group share.result share.bounds share.protect |
 | 21 | prefer_grouped_build | rewrite.group_build |
-| 22 | exchange_aggregates | place.lookup place.width place.exchange cost.group_rows |
-| 23 | aggregate_window | rewrite.window |
+| 22 | exchange_aggregates | place.lookup place.width place.exchange cost.group_rows share.collect share.equivalence share.group share.result share.bounds share.protect |
+| 23 | aggregate_window | rewrite.window share.collect share.equivalence share.group |
 | 24 | remove_self_membership | rewrite.membership |
 | 25 | reassociate_null_rejected_left | rewrite.guarded rewrite.output |
 | 26 | reassociate_anti | rewrite.preserved |
@@ -254,23 +269,23 @@ survived. In particular, check `sharing.trial` and `planning.attempt` before ass
 
 | Site | Source | Rules | Status | Decision and remaining gap |
 | --- | --- | --- | --- | --- |
-| share.equivalence | plan/shared_sub_plans.cc#NodeKey | - | silent | No event explains whether canonical origins, expressions and column mappings make two producers interchangeable. |
-| share.windows | plan/shared_sub_plans.cc#ShareableWindow | - | silent | Eligibility of a window for sharing depends on its call, frame and input. Only later materialization is visible. |
-| share.collect | plan/shared_sub_plans.cc#FindSharedSubPlans | - | silent | Streaming limits, overlapping candidates and already selected consumers affect traversal and selection without local reasons. |
-| share.group | plan/shared_sub_plans.cc#GroupOf | - | silent | The choice of widest compatible member and mapping of consumers into one group have no direct events. |
-| share.result | plan/shared_sub_plans.cc#WorthSharingResult | - | silent | The minimum input size depends on avoided executions. The threshold and the fixed result byte cap lack events. |
-| share.bounds | plan/shared_sub_plans.cc#FitsSharedResult | - | silent | No reason distinguishes a direct fit from admission using filtered group bounds or a required unique join build. |
-| share.compound | plan/shared_sub_plans.cc#WorthSharingCompound | - | silent | Multiplicity and row bounds can exclude a compound producer without a reason. |
-| share.join | plan/shared_sub_plans.cc#FitsSharedJoin | - | silent | The shared join width and row budget checks do not expose their operands or outcome. |
-| share.topn | plan/shared_sub_plans.cc#SharedTopNBuild | - | silent | No event explains when INNER and SEMI joins can share a selective build after its aggregate was chosen. |
-| share.partition_order | plan/shared_sub_plans.cc#SharedPartitionTopN | - | silent | A positive limit, zero offset and supported projected sort keys enable boundary tie verification. The failed prerequisite is absent. |
-| share.pruning | plan/shared_sub_plans.cc#PrunesScanParts | - | silent | A consumer that would skip input parts can affect sharing. The decision lacks an event. |
-| share.partitions | plan/shared_sub_plans.cc#WorthSharingPartitions | - | silent | The trace omits the per-scan domain bounds used to test a widened producer against the result byte cap. |
-| share.readers | plan/shared_sub_plans.cc#HasReaderParts | - | silent | No event distinguishes possible overlap within one part from the requirement that every lookup value has a possible part. |
-| share.states | plan/shared_sub_plans.cc#CanSeparateStates | - | silent | The trace omits whether splitting aggregate states across reader partitions is safe. |
-| share.exact | plan/shared_sub_plans.cc#CanCombineExactPartitions | - | silent | No event explains whether exact partitions can be combined without changing aggregate behavior. |
-| share.rollup | plan/shared_sub_plans.cc#CanDiscoverBelowRollup | - | silent | No reason explains why discovery below a rollup is safe or blocked. |
-| share.order | plan/shared_sub_plans.cc#FitsSharedOrderedOutput | - | silent | Bound and width checks for materializing ordered output lack a local verdict. |
+| share.equivalence | plan/shared_sub_plans.cc#NodeKey | sharing.equivalence sharing.collect | covered | Describes which content and origins enter a key, identifies an ineligible child and links matching occurrences by the first node seen. The key stays private. |
+| share.windows | plan/shared_sub_plans.cc#ShareableWindow | sharing.window_eligibility | covered | Checks the call, frame, partition and ordering requirements and distinguishes safe inputs from disabled or unsupported windows. |
+| share.collect | plan/shared_sub_plans.cc#FindSharedSubPlans | sharing.discovery sharing.collect sharing.select_producer | covered | Identifies the traversal, equivalent occurrences, compound and streaming boundaries, overlap, accepted members and selected or deferred producers. |
+| share.group | plan/shared_sub_plans.cc#GroupOf | sharing.group_mapping | covered | Identifies the widest member, each reader and remapped slots. Reports the output that could not be matched by origin and path. |
+| share.result | plan/shared_sub_plans.cc#WorthSharingResult | sharing.result | covered | Compares input rows with the threshold for this number of readers. Distinguishes unknown or insufficient input, window results and the result size test. |
+| share.bounds | plan/shared_sub_plans.cc#FitsSharedResult | sharing.bounds | covered | Reports the group bound, byte cap, estimation allowance, refined row cap and direct, filtered or conditional unique-build admission. |
+| share.compound | plan/shared_sub_plans.cc#WorthSharingCompound | sharing.compound | covered | Compares input work, output rows and fixed result width against the reduction and size requirements for a compound producer. |
+| share.join | plan/shared_sub_plans.cc#FitsSharedJoin | sharing.join | covered | Reports the reduction threshold, widths, incompatible reader and row limit for a shared join. |
+| share.topn | plan/shared_sub_plans.cc#SharedTopNBuild | sharing.topn_build | covered | Checks the ordered inner and semi join builds, membership equivalence and dependency on a selected aggregate. Identifies the chosen dependency and parallel eligibility. |
+| share.partition_order | plan/shared_sub_plans.cc#SharedPartitionTopN | sharing.partition_order | covered | Checks a positive bounded limit, offset, sort shape and projected keys. Counts keys verified before a refusal. |
+| share.pruning | plan/shared_sub_plans.cc#PrunesScanParts | sharing.partition_pruning | covered | Reports whether a partition restriction can prune a direct scan or sits above an indirect or joined input. |
+| share.partitions | plan/shared_sub_plans.cc#WorthSharingPartitions | sharing.partition_candidate sharing.partition_scan sharing.partition_budget | covered | Reports candidate readers and observed value counts, the remaining group allowance before and after each scan, and the final budget verdict. |
+| share.readers | plan/shared_sub_plans.cc#HasReaderParts | sharing.reader_parts | covered | Distinguishes possible overlap on a direct scan from requiring a possible part for every lookup reader. |
+| share.states | plan/shared_sub_plans.cc#CanSeparateStates | sharing.separate_states | covered | Reports which aggregate state and argument checks permit independent per-reader accumulation. |
+| share.exact | plan/shared_sub_plans.cc#CanCombineExactPartitions | sharing.exact_partitions | covered | Reports whether the group shape, aggregate states, join and lookup filter permit combining exact partitions. |
+| share.rollup | plan/shared_sub_plans.cc#CanDiscoverBelowRollup | sharing.rollup | covered | Reports whether floating keys, incompatible states or overflow risk stop discovery below a rollup. |
+| share.order | plan/shared_sub_plans.cc#FitsSharedOrderedOutput | sharing.ordered_output | covered | Compares output width and a limit or capped row bound with the buffer budget. Identifies an unbounded variable-width result. |
 | share.protect | plan/optimizer.cc#PreserveSharedAggregates | - | silent | A lost trial is visible. Which consumer disappeared and whether protection grew or the original tree was restored are silent. |
 | share.key_union | plan/shared_sub_plans.cc#GroupKeyProducer | - | silent | No proof shows how bounded reader keys are combined into a restriction before grouping. |
 | share.common_filter | plan/shared_sub_plans.cc#Producer | - | silent | Only integer comparisons shared by all eligible readers can filter the grouped output. Matching and rejection reasons are absent. |
