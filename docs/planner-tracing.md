@@ -152,8 +152,10 @@ The binder counts the body of `s` once. In `binding.relation_expansion`, the fir
 and the two `cached_cte` references each add two relations, one for the reference and one for the
 table. The root's `expanded` reaches six. Its widest FROM has three entries. Use `from_width` to map
 the preflight ordinal `count_block` to `block_index` and find the widest block via `source_block`.
-If binding stops early, `relation_limit` gives the overflowing block and zero-based `slot` within its
-FROM list, branches or subqueries. A saturated count of 257 means at least 257.
+If binding stops early, `relation_limit` identifies the enclosing block and the zero-based `slot` in
+its FROM list, branches or subqueries whose contribution took the running total over the limit.
+The nested body can be within the limit on its own. Follow `relation_expansion.child` to that body's
+`count_block`. A plain FROM item has `child = 0` because it has no body. A count of 257 means at least 257.
 
 DPccp can infer the third equality. Group records by attempt, `block_id`, `join_block` and `component`
 before comparing masks. For disconnected inputs, `component_input` maps each local bit to the orderer's
@@ -215,8 +217,8 @@ Use `--trace search` in a single region. Start with the masks from `vertex` and 
 
 1. `destination` compares the far endpoint `to` with `other` when building the cache for a source set.
    Removing a superset only prunes growth. All predicates stay in the graph. `neighbor` identifies
-   forbidden endpoints and repeated seeds. `grow` records the bits added to the parent and the work
-   charged so far.
+   forbidden endpoints and repeated seeds. A repeated seed is already available, so the planner skips
+   adding it again. `grow` records the bits added to the parent and the work charged so far.
 2. A `pair` with `incomplete_endpoint` can still grow. A crossing pair gets a zero-based `position`
    in its size `bucket`. If a child has no plan, `split` reports `unsolved_child` with `missing_left`
    and `missing_right`. For a budget stop, use `--trace-rule work_limit` to capture the first growth
@@ -227,7 +229,8 @@ Use `--trace search` in a single region. Start with the masks from `vertex` and 
    A consumer of -1 means the region output needs them.
 4. For a memory-aware inner split, `crossing_key` checks whether the children and preceding keys
    already imply an equality. With `uniform_domains`, key index zero stands in for the whole set
-   during pricing. Read `reconstruct_key` for the actual predicates selected when rebuilding the tree.
+   during pricing. This emits one record per priced split. Use `--trace-rule reconstruct_key` to see
+   just the predicates kept or omitted when rebuilding the tree.
 
 ### Explain a join order under a memory limit
 

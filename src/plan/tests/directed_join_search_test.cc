@@ -1331,6 +1331,22 @@ TEST(DirectedJoinSearchTest, OneRowUsesOneOfSeveralAnchorsExactlyOnce) {
     const auto input = ResolveSubtreePositions(tree);
     const auto trace = TraceDirected(input, TraceLevel::kSearch, {.batch_size = 3});
     EXPECT_NE(trace.Find("directed_work", "broadcast"), nullptr);
+    // The scalar must be on the right, and when BC is already solved it
+    // cannot be attached again at the split A | BC.
+    const auto* rejected = trace.Find("split", "ineligible_orientation");
+    ASSERT_NE(rejected, nullptr);
+    const auto lookup_index = early_build ? 0U : 1U;
+    EXPECT_EQ(testing::Fact(*rejected, "operator"), lookup_index);
+    EXPECT_EQ(testing::Fact(*rejected, "tried_reverse"), 0);
+    EXPECT_EQ(testing::Fact(*rejected, "fixed_right"), 1);
+    EXPECT_TRUE(std::ranges::any_of(trace.events, [&](const TraceEvent& event) {
+      return event.rule == "split" && event.reason == "operator_consumed" &&
+             testing::Fact(event, "operator") == lookup_index &&
+             testing::Fact(event, "left") == JoinVertex(0) &&
+             testing::Fact(event, "right") == (JoinVertex(1) | JoinVertex(2)) &&
+             testing::Fact(event, "left_used") == 0 &&
+             testing::Fact(event, "right_used") == JoinVertex(lookup_index);
+    }));
     const auto* memory = trace.Find("broadcast_memory", "repeated_values");
     ASSERT_NE(memory, nullptr);
     EXPECT_EQ(testing::Fact(*memory, "batch_size"), 3);
@@ -1551,6 +1567,11 @@ TEST(DirectedJoinSearchTest, TraceIdentifiesTheConsumerThatStillNeedsAWitness) {
     EXPECT_EQ(testing::Fact(*live, "operator"), 0);
     EXPECT_EQ(testing::Fact(*live, "live"), JoinVertex(1));
     EXPECT_EQ(testing::Fact(*live, "consumer"), output ? -1 : 1);
+    const auto* reversed = events.Find("split", "ineligible_orientation");
+    ASSERT_NE(reversed, nullptr);
+    EXPECT_EQ(testing::Fact(*reversed, "operator"), 0);
+    EXPECT_EQ(testing::Fact(*reversed, "tried_reverse"), 0);
+    EXPECT_EQ(testing::Fact(*reversed, "fixed_right"), 0);
     EXPECT_GT(testing::Fact(*live, "left_candidate").value_or(0), 0);
     EXPECT_GT(testing::Fact(*live, "right_candidate").value_or(0), 0);
     const auto* child = events.Find("split", "unsolved_child");

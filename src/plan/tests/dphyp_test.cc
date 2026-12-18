@@ -341,9 +341,43 @@ TEST(DPhypTest, TraceExplainsEndpointReductionAndSeedExclusion) {
   }));
   const auto* repeated = events.Find("neighbor", "repeated_seed");
   ASSERT_NE(repeated, nullptr);
+  EXPECT_EQ(repeated->outcome, TraceOutcome::kSkipped);
   EXPECT_EQ(testing::Fact(*repeated, "to"), kB | kE);
   EXPECT_EQ(testing::Fact(*repeated, "seed"), kB);
-  EXPECT_NE(events.Find("neighbor", "forbidden"), nullptr);
+  const auto* forbidden = events.Find("neighbor", "forbidden");
+  ASSERT_NE(forbidden, nullptr);
+  EXPECT_EQ(forbidden->outcome, TraceOutcome::kRejected);
+}
+
+TEST(DPhypTest, FilteringPreservesTheWorkLimitWhenGrowthFillsTheTrace) {
+  Graph graph(3);
+  graph.Key(0, 1);
+  graph.Key(1, 2);
+  const auto baseline = DiscoverDPhypPairs(3, graph.edges, 8);
+  ASSERT_FALSE(baseline.complete);
+  for (const bool filtered : {false, true}) {
+    SCOPED_TRACE(filtered);
+    testing::TraceRecorder events;
+    PlannerTrace trace(
+        events,
+        {.level = TraceLevel::kSearch, .max_events = 3, .rule = filtered ? "work_limit" : ""});
+    trace.Start();
+    const auto pairs = DiscoverDPhypPairs(3, graph.edges, 8, &trace);
+    trace.Finish(true);
+    EXPECT_FALSE(pairs.complete);
+    EXPECT_EQ(pairs.work, baseline.work);
+    EXPECT_EQ(pairs.buckets, baseline.buckets);
+    const auto* finish = events.Find("finish", filtered ? "completed" : "truncated");
+    ASSERT_NE(finish, nullptr);
+    if (filtered) {
+      EXPECT_EQ(testing::Fact(*finish, "dropped"), 0);
+      EXPECT_NE(events.Find("work_limit"), nullptr);
+    } else {
+      EXPECT_GT(testing::Fact(*finish, "dropped").value_or(0), 0);
+      EXPECT_NE(events.Find("grow"), nullptr);
+      EXPECT_EQ(events.Find("work_limit"), nullptr);
+    }
+  }
 }
 
 TEST(DPhypTest, TraceLinksIncompleteComplementsToGrowthAndOrderedPairBuckets) {

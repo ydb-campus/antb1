@@ -1,6 +1,7 @@
 #include "../relation_count.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <format>
 #include <optional>
 #include <string>
@@ -8,6 +9,7 @@
 
 #include <gtest/gtest.h>
 
+#include "antb1/common/narrow.h"
 #include "antb1/common/source_span.h"
 #include "antb1/sql/parser.h"
 
@@ -73,6 +75,10 @@ TEST(RelationCountTest, TracesCteReachabilityWithoutVisitingAnUnusedBody) {
   EXPECT_EQ(testing::Fact(*limit, "expanded"), 4);
   const auto* first = sink.Find("relation_expansion", "cte");
   const auto* cached = sink.Find("relation_expansion", "cached_cte");
+  const auto* table = sink.Find("relation_expansion", "from_item");
+  ASSERT_NE(table, nullptr);
+  EXPECT_EQ(testing::Fact(*table, "count_block"), 1);
+  EXPECT_EQ(testing::Fact(*table, "child"), 0);
   ASSERT_NE(first, nullptr);
   ASSERT_NE(cached, nullptr);
   EXPECT_EQ(testing::Fact(*first, "count_block"), 0);
@@ -113,6 +119,7 @@ TEST(RelationCountTest, LinksTheWidestFromToAReusedCteAcrossCompoundBlocks) {
   ASSERT_EQ(blocks.size(), 5U);
   ASSERT_EQ(blocks.size(), ordinary.size());
   std::size_t widths = 0;
+  std::vector<int64_t> by_count(blocks.size(), -1);
   for (const auto& event : events.events) {
     if (event.rule != "from_width") {
       continue;
@@ -121,13 +128,16 @@ TEST(RelationCountTest, LinksTheWidestFromToAReusedCteAcrossCompoundBlocks) {
     // compound is checked last but entered first for the expansion count.
     EXPECT_EQ(testing::Fact(event, "source_block"), 1);
     EXPECT_EQ(testing::Fact(event, "max_from"), 3);
-    if (testing::Fact(event, "count_block") == 0) {
-      EXPECT_EQ(testing::Fact(event, "block_index"), 4);
+    const auto count = Narrow<std::size_t>(testing::Fact(event, "count_block").value_or(5));
+    ASSERT_LT(count, by_count.size());
+    by_count[count] = testing::Fact(event, "block_index").value_or(-1);
+    if (count == 0) {
       EXPECT_EQ(testing::Fact(event, "local_from"), 0);
     }
     ++widths;
   }
   EXPECT_EQ(widths, blocks.size());
+  EXPECT_EQ(by_count, (std::vector<int64_t>{4, 0, 1, 2, 3}));
   for (std::size_t i = 0; i < blocks.size(); ++i) {
     EXPECT_EQ(blocks[i].query, ordinary[i].query);
     EXPECT_EQ(blocks[i].max_from, ordinary[i].max_from);
@@ -342,7 +352,13 @@ TEST(RelationCountTest, StopsExpandingNestedSubqueriesAtTheFirstOverflow) {
     }
   }
   EXPECT_EQ(subqueries, 1U);
-  EXPECT_NE(events.Find("relation_limit", "expanded_limit_exceeded"), nullptr);
+  const auto* derived = events.Find("relation_expansion", "derived");
+  ASSERT_NE(derived, nullptr);
+  EXPECT_EQ(testing::Fact(*derived, "child"), 1);
+  const auto* limit = events.Find("relation_limit", "expanded_limit_exceeded");
+  ASSERT_NE(limit, nullptr);
+  EXPECT_EQ(testing::Fact(*limit, "count_block"), 0);
+  EXPECT_EQ(testing::Fact(*limit, "slot"), 0);
 }
 
 // A FROM item still wins when it crosses the limit first, even with a subquery in the same block:

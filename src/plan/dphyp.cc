@@ -113,10 +113,10 @@ class PairDiscovery {
       const bool allowed = (to & forbidden) == 0;
       if (observe) {
         const bool fresh = (seed & seeds) == 0;
+        const auto outcome = fresh ? TraceOutcome::kApplied : TraceOutcome::kSkipped;
         const std::string_view reason = fresh ? "seed" : "repeated_seed";
         trace_->Search(
-            "dphyp", "neighbor",
-            allowed && fresh ? TraceOutcome::kApplied : TraceOutcome::kRejected,
+            "dphyp", "neighbor", allowed ? outcome : TraceOutcome::kRejected,
             allowed ? reason : "forbidden",
             {{"set", set}, {"left", left}, {"forbidden", forbidden}, {"to", to}, {"seed", seed}});
       }

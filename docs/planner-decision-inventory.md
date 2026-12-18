@@ -130,7 +130,7 @@ survived. In particular, check `sharing.trial` and `planning.attempt` before ass
 | Site | Source | Rules | Status | Decision and remaining gap |
 | --- | --- | --- | --- | --- |
 | bind.support | plan/binder.cc#BindAndOptimize | binding.check_supported binding.check_block | covered | Reports statement support and the first failing clause or window check by block index. |
-| bind.reachability | plan/relation_count.cc#ReachableBlocks | binding.relation_limit binding.cte_reachability | covered | Reports relation limit checks before binding, then each reachable block’s referenced and unused CTEs by declaration index. |
+| bind.reachability | plan/relation_count.cc#ReachableBlocks | binding.relation_limit binding.relation_expansion binding.from_width binding.cte_reachability | covered | Links the preflight relation count to each reachable block, its widest FROM list and its referenced and unused CTEs by declaration index. |
 | bind.policy | plan/binder.cc#BindAndOptimize | binding.order_policy | covered | Distinguishes greedy, DPccp, post-unnesting search and direct binding behind a row limit. |
 | bind.discarded_order | plan/binder.cc#MayDiscardOrder | binding.discard_order | covered | Shows which subqueries or UNION ALL arms with literal outputs can lose their order under a row limit and which blocks are safe. |
 | bind.fallback | plan/binder.cc#BindAndOptimize | binding.rebind_dpccp binding.discard_attempt | covered | Reports the triggering stage and reason, discarded changes, trials and search limits. Summary traces can omit the detailed cause. |
@@ -301,7 +301,7 @@ survived. In particular, check `sharing.trial` and `planning.attempt` before ass
 
 | Site | Source | Rules | Status | Decision and remaining gap |
 | --- | --- | --- | --- | --- |
-| order.relation_limit | plan/relation_count.cc#Top | binding.relation_limit binding.relation_expansion binding.from_width | covered | Links the saturated expansion count to its first overflowing block and slot, including repeated CTE charges. Identifies the widest reachable FROM list for each block. |
+| order.relation_limit | plan/relation_count.cc#Top | binding.relation_limit binding.relation_expansion binding.from_width | covered | Identifies the enclosing item whose contribution exceeded the limit, including repeated CTE charges. Links nested bodies to their counts and widest reachable FROM lists. |
 | order.infer_keys | plan/join_order.cc#InferJoinEdges | binding.equivalent_key | covered | Links written and inferred column pairs by equality class and join block. Identifies null-safe keys strengthened by ordinary equality. |
 | order.independent_keys | plan/join_order.cc#OrderJoins | binding.independent_key | covered | Shows each retained or implied equality in the chosen order with its join block, component, step, edge, column pair and null matching mode. |
 | order.components | plan/join_order.cc#OrderJoins | binding.component_input binding.component_order | covered | Maps original inputs to local component positions and reports estimates, probe choice and ties. |
