@@ -43,6 +43,320 @@ std::string Display(std::string_view kind, const Digest& digest) {
   return out;
 }
 
+// Freeze v1 spellings separately from EXPLAIN. As in sql/ast.cc, structured bindings make
+// adding or removing a field a compile-time request to classify it in the encoder below.
+struct V1Kind {
+  std::string_view operator()(const ScanNode& node) const {
+    [[maybe_unused]] const auto& [table, table_name, fields, ids, span, registered_source] = node;
+    return "Scan";
+  }
+  std::string_view operator()(const RowCountNode& node) const {
+    [[maybe_unused]] const auto& [table, table_name, id, span, registered_source] = node;
+    return "RowCount";
+  }
+  std::string_view operator()(const FilterNode& node) const {
+    [[maybe_unused]] const auto& [input, predicates, needed_above, span] = node;
+    return "Filter";
+  }
+  std::string_view operator()(const ComputeNode& node) const {
+    [[maybe_unused]] const auto& [input, exprs, ids, span] = node;
+    return "Compute";
+  }
+  std::string_view operator()(const ProjectNode& node) const {
+    [[maybe_unused]] const auto& [input, columns, constants, ids, span] = node;
+    return "Project";
+  }
+  std::string_view operator()(const AggregateNode& node) const {
+    [[maybe_unused]] const auto& [input, aggregates, span] = node;
+    return "Aggregate";
+  }
+  std::string_view operator()(const GroupAggregateNode& node) const {
+    [[maybe_unused]] const auto& [input, keys, key_ids, aggregates, span] = node;
+    return "GroupAggregate";
+  }
+  std::string_view operator()(const GroupingSetsNode& node) const {
+    [[maybe_unused]] const auto& [input, keys, key_ids, sets, aggregates, grouping, span] = node;
+    return "GroupingSets";
+  }
+  std::string_view operator()(const WindowNode& node) const {
+    [[maybe_unused]] const auto& [input, calls, span] = node;
+    return "Window";
+  }
+  std::string_view operator()(const SortNode& node) const {
+    [[maybe_unused]] const auto& [input, keys, span] = node;
+    return "Sort";
+  }
+  std::string_view operator()(const LimitNode& node) const {
+    [[maybe_unused]] const auto& [input, limit, offset, span] = node;
+    return "Limit";
+  }
+  std::string_view operator()(const JoinNode& node) const {
+    [[maybe_unused]] const auto& [kind, left, right, keys, residual, mark, build, order_source,
+                                  estimate, left_input_estimate, right_input_estimate, needed_above,
+                                  span, verify_dimension_business_field, prepare_probe_build_first,
+                                  shared_group_prefilter, routes_periods, build_row_limit] = node;
+    return "Join";
+  }
+  std::string_view operator()(const DependentJoinNode& node) const {
+    [[maybe_unused]] const auto& [kind, left, right, mark, membership, middle_key, guard_membership,
+                                  span] = node;
+    return "DependentJoin";
+  }
+  std::string_view operator()(const UnionAllNode& node) const {
+    [[maybe_unused]] const auto& [inputs, columns, ids, span] = node;
+    return "UnionAll";
+  }
+  std::string_view operator()(const SetOperationNode& node) const {
+    [[maybe_unused]] const auto& [inputs, columns, ids, formula, span] = node;
+    return "SetOperation";
+  }
+};
+
+// The tags are independent of enum ordinals and display names. An added enumerator must
+// trigger a switch diagnostic, and a value outside the enum makes the ID unavailable.
+std::optional<std::uint8_t> V1Tag(LogicalType::Id kind) {
+  using enum LogicalType::Id;
+  switch (kind) {
+    case kSmallInt:
+      return 0;
+    case kInteger:
+      return 1;
+    case kBigInt:
+      return 2;
+    case kUSmallInt:
+      return 3;
+    case kHugeInt:
+      return 4;
+    case kDecimal:
+      return 5;
+    case kDouble:
+      return 6;
+    case kVarchar:
+      return 7;
+    case kDate:
+      return 8;
+    case kTimestamp:
+      return 9;
+    case kBoolean:
+      return 10;
+  }
+  return std::nullopt;
+}
+
+std::optional<std::uint8_t> V1Tag(Predicate::Kind kind) {
+  using enum Predicate::Kind;
+  switch (kind) {
+    case kCompare:
+      return 0;
+    case kCompareColumns:
+      return 1;
+    case kLike:
+      return 2;
+    case kNotLike:
+      return 3;
+    case kIn:
+      return 4;
+    case kNotIn:
+      return 5;
+    case kIsNotNull:
+      return 6;
+    case kIsNull:
+      return 7;
+    case kFalse:
+      return 8;
+    case kIsTrue:
+      return 9;
+    case kIsDistinct:
+      return 10;
+    case kIsNotDistinct:
+      return 11;
+  }
+  return std::nullopt;
+}
+
+std::optional<std::uint8_t> V1Tag(CompareOp kind) {
+  using enum CompareOp;
+  switch (kind) {
+    case kEq:
+      return 0;
+    case kNe:
+      return 1;
+    case kLt:
+      return 2;
+    case kLe:
+      return 3;
+    case kGt:
+      return 4;
+    case kGe:
+      return 5;
+  }
+  return std::nullopt;
+}
+
+std::optional<std::uint8_t> V1Tag(ArithOp kind) {
+  using enum ArithOp;
+  switch (kind) {
+    case kAdd:
+      return 0;
+    case kSubtract:
+      return 1;
+    case kMultiply:
+      return 2;
+    case kDivide:
+      return 3;
+    case kIntegerDivide:
+      return 4;
+    case kModulo:
+      return 5;
+  }
+  return std::nullopt;
+}
+
+std::optional<std::uint8_t> V1Tag(Function kind) {
+  using enum Function;
+  switch (kind) {
+    case kStrlen:
+      return 0;
+    case kRegexpReplace:
+      return 1;
+    case kEpochMs:
+      return 2;
+    case kExtract:
+      return 3;
+    case kDateTrunc:
+      return 4;
+    case kSubstring:
+      return 5;
+    case kRound:
+      return 6;
+    case kAbs:
+      return 7;
+    case kUpper:
+      return 8;
+    case kLower:
+      return 9;
+    case kConcat:
+      return 10;
+  }
+  return std::nullopt;
+}
+
+std::optional<std::uint8_t> V1Tag(BoolOp kind) {
+  using enum BoolOp;
+  switch (kind) {
+    case kAnd:
+      return 0;
+    case kOr:
+      return 1;
+    case kNot:
+      return 2;
+  }
+  return std::nullopt;
+}
+
+std::optional<std::uint8_t> V1Tag(AggKind kind) {
+  using enum AggKind;
+  switch (kind) {
+    case kCountStar:
+      return 0;
+    case kCount:
+      return 1;
+    case kSum:
+      return 2;
+    case kAvg:
+      return 3;
+    case kMin:
+      return 4;
+    case kMax:
+      return 5;
+    case kCountDistinct:
+      return 6;
+    case kSumCounts:
+      return 7;
+    case kStddevSamp:
+      return 8;
+    case kStddevPop:
+      return 9;
+    case kVarSamp:
+      return 10;
+    case kVarPop:
+      return 11;
+    case kSingleValue:
+      return 12;
+  }
+  return std::nullopt;
+}
+
+std::optional<std::uint8_t> V1Tag(WindowCall::Kind kind) {
+  using enum WindowCall::Kind;
+  switch (kind) {
+    case kAggregate:
+      return 0;
+    case kRank:
+      return 1;
+    case kRowNumber:
+      return 2;
+  }
+  return std::nullopt;
+}
+
+std::optional<std::uint8_t> V1Tag(WindowCall::Frame kind) {
+  using enum WindowCall::Frame;
+  switch (kind) {
+    case kWholePartition:
+      return 0;
+    case kRowsPrefix:
+      return 1;
+  }
+  return std::nullopt;
+}
+
+std::optional<std::uint8_t> V1Tag(JoinKind kind) {
+  using enum JoinKind;
+  switch (kind) {
+    case kInner:
+      return 0;
+    case kLeft:
+      return 1;
+    case kSemi:
+      return 2;
+    case kAnti:
+      return 3;
+    case kNullAwareAnti:
+      return 4;
+    case kSingle:
+      return 5;
+    case kOneRow:
+      return 6;
+    case kFull:
+      return 7;
+    case kNullAwareMark:
+      return 8;
+    case kMark:
+      return 9;
+  }
+  return std::nullopt;
+}
+
+std::optional<std::uint8_t> V1Tag(SetTermKind kind) {
+  using enum SetTermKind;
+  switch (kind) {
+    case kInput:
+      return 0;
+    case kUnion:
+      return 1;
+    case kIntersect:
+      return 2;
+    case kIntersectAll:
+      return 3;
+    case kExcept:
+      return 4;
+    case kExceptAll:
+      return 5;
+  }
+  return std::nullopt;
+}
+
 struct Entry;
 
 // For a free reference the depth selects its enclosing dependent join, and the digest and
@@ -114,6 +428,9 @@ struct Entry {
             }
           } else if constexpr (std::is_same_v<T, JoinNode> ||
                                std::is_same_v<T, DependentJoinNode>) {
+            if (!V1Tag(op.kind)) {
+              return;  // Traits assumes a known join kind. The encoder rejects this node.
+            }
             Forward(*inputs.front());
             if (Traits(op.kind).outputs_right) {
               Forward(*inputs.back());
@@ -167,59 +484,6 @@ std::optional<Binding> ResolveOuter(Entry& entry, ColumnId id) {
   return result;
 }
 
-// The positions in these lists are frozen v1 tags, independent of enum ordinals and display
-// names (COUNT, COUNT(*) and COUNT(DISTINCT ...) all have the same display name).
-constexpr auto Tags(LogicalType::Id /*kind*/) {
-  using enum LogicalType::Id;
-  return std::array{kSmallInt, kInteger, kBigInt, kUSmallInt, kHugeInt, kDecimal,
-                    kDouble,   kVarchar, kDate,   kTimestamp, kBoolean};
-}
-constexpr auto Tags(Predicate::Kind /*kind*/) {
-  using enum Predicate::Kind;
-  return std::array{kCompare,   kCompareColumns, kLike,  kNotLike, kIn,         kNotIn,
-                    kIsNotNull, kIsNull,         kFalse, kIsTrue,  kIsDistinct, kIsNotDistinct};
-}
-constexpr auto Tags(CompareOp /*kind*/) {
-  using enum CompareOp;
-  return std::array{kEq, kNe, kLt, kLe, kGt, kGe};
-}
-constexpr auto Tags(ArithOp /*kind*/) {
-  using enum ArithOp;
-  return std::array{kAdd, kSubtract, kMultiply, kDivide, kIntegerDivide, kModulo};
-}
-constexpr auto Tags(Function /*kind*/) {
-  using enum Function;
-  return std::array{kStrlen, kRegexpReplace, kEpochMs, kExtract, kDateTrunc, kSubstring,
-                    kRound,  kAbs,           kUpper,   kLower,   kConcat};
-}
-constexpr auto Tags(BoolOp /*kind*/) {
-  using enum BoolOp;
-  return std::array{kAnd, kOr, kNot};
-}
-constexpr auto Tags(AggKind /*kind*/) {
-  using enum AggKind;
-  return std::array{kCountStar, kCount,         kSum,        kAvg,        kMin,
-                    kMax,       kCountDistinct, kSumCounts,  kStddevSamp, kStddevPop,
-                    kVarSamp,   kVarPop,        kSingleValue};
-}
-constexpr auto Tags(WindowCall::Kind /*kind*/) {
-  using enum WindowCall::Kind;
-  return std::array{kAggregate, kRank, kRowNumber};
-}
-constexpr auto Tags(WindowCall::Frame /*kind*/) {
-  using enum WindowCall::Frame;
-  return std::array{kWholePartition, kRowsPrefix};
-}
-constexpr auto Tags(JoinKind /*kind*/) {
-  using enum JoinKind;
-  return std::array{kInner,  kLeft,   kSemi, kAnti,          kNullAwareAnti,
-                    kSingle, kOneRow, kFull, kNullAwareMark, kMark};
-}
-constexpr auto Tags(SetTermKind /*kind*/) {
-  using enum SetTermKind;
-  return std::array{kInput, kUnion, kIntersect, kIntersectAll, kExcept, kExceptAll};
-}
-
 // v1 uses fixed-width little-endian scalars, byte tags for alternatives and presence, and
 // uint64 lengths for strings and lists.
 // Hash child digests in canonical byte order, independently of the host or memory layout.
@@ -227,9 +491,9 @@ class Encoder {
  public:
   explicit Encoder(Entry& entry) : entry_(entry) {}
 
-  std::optional<Digest> Encode() {
+  std::optional<Digest> Encode(std::string_view kind) {
     Text("antb1:plan:v1");
-    Text(NodeName(*entry_.node));
+    Text(kind);
     Count(entry_.inputs.size());
     for (const Entry* input : entry_.inputs) {
       if (input == nullptr || !input->digest) {
@@ -257,13 +521,12 @@ class Encoder {
   void Count(std::uint64_t size) { Fixed(size); }
   void Flag(bool present) { Fixed(static_cast<std::uint8_t>(present)); }
   void Tag(auto kind) {
-    constexpr auto kTags = Tags(decltype(kind){});
-    const auto at = std::ranges::find(kTags, kind);
-    if (at == kTags.end()) {
+    const auto tag = V1Tag(kind);
+    if (!tag) {
       valid_ = false;
       return;
     }
-    Fixed(Narrow<std::uint8_t>(at - kTags.begin()));
+    Fixed(*tag);
   }
   void Text(std::string_view value) {
     Count(value.size());
@@ -426,7 +689,8 @@ class Encoder {
   }
 
   void Write(const ScanNode& node) {
-    if (node.path_source || node.table_name.empty() || !node.table || !node.table->schema()) {
+    if (!node.registered_source || node.table_name.empty() || !node.table ||
+        !node.table->schema()) {
       valid_ = false;
       return;
     }
@@ -446,22 +710,20 @@ class Encoder {
       }
       Text(field->name());
       const auto type = FromArrow(*field->type());
-      Flag(type.ok());
-      if (type.ok()) {
-        Write(*type);
-      } else {
-        // Before pruning, unreferenced fields can have no SQL type.
-        const auto& fingerprint = field->type()->fingerprint();
-        if (fingerprint.empty()) {
-          valid_ = false;
-          return;
-        }
-        Text(fingerprint);
+      if (!type.ok()) {
+        // A later pruned scan can become addressable once this unsupported field is gone.
+        valid_ = false;
+        return;
       }
+      Flag(true);  // v1's SQL type tag
+      Write(*type);
     }
   }
   void Write(const RowCountNode& node) {
-    valid_ = !node.path_source && !node.table_name.empty() && node.table != nullptr;
+    if (!node.registered_source || node.table_name.empty() || !node.table) {
+      valid_ = false;
+      return;
+    }
     Text(AsciiLower(node.table_name));
   }
   void Write(const FilterNode& node) { Write(node.predicates); }
@@ -537,6 +799,8 @@ class Encoder {
     Write(node.residual);
   }
   void Write(const DependentJoinNode& node) {
+    // middle_key and guard_membership constrain safe unnesting strategies. They do not
+    // describe new operands and must still be checked by the unnesting pass on every replay.
     Tag(node.kind);
     Write(node.membership);
   }
@@ -597,9 +861,10 @@ StableIds ComputeStableIds(const LogicalNodePtr& root) {
   // before the right subtree that can refer to it.
   StableIds result;
   for (Entry* entry : order) {
-    entry->digest = Encoder(*entry).Encode();
+    const auto kind = std::visit(V1Kind{}, *entry->node);
+    entry->digest = Encoder(*entry).Encode(kind);
     if (entry->digest) {
-      result.emplace(entry->node, Display(NodeName(*entry->node), *entry->digest));
+      result.emplace(entry->node, Display(kind, *entry->digest));
     }
   }
   return result;
