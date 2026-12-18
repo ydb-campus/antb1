@@ -35,8 +35,9 @@ can miss a covered site because its inputs never reached that decision.
 
 ### Coverage roadmap
 
-The next stages follow the automated consistency, analysis and viewer tests in O20.
-The table above records current coverage.
+These stages followed the automated consistency, analysis and viewer tests in O20.
+The [O27 audit](planner-trace-audit.md) distinguishes source coverage from observed decisions,
+measures tracing overhead and shows when a trace can omit an entire phase.
 
 | Stage | Scope |
 | --- | --- |

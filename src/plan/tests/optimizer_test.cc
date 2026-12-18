@@ -1174,6 +1174,28 @@ TEST(OptimizerTest, TraceExplainsProofsAndBarriersWithoutChangingPlans) {
   }
 }
 
+TEST(OptimizerTest, FilteredUnionRewritesDoNotTruncateAShortTrace) {
+  // More branch roots than the identity budget. Only the enclosing pass roots
+  // and a single unnesting verdict are relevant to this recording.
+  std::string sql = "SELECT COUNT(*) FROM (SELECT i32 FROM t";
+  for (int i = 0; i < 64; ++i) {
+    sql += " UNION ALL SELECT i32 FROM t";
+  }
+  sql += ") u WHERE i32 > 0";
+  const auto catalog = MakeCatalog();
+  const auto bound = BindSql(sql, catalog);
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  testing::TraceRecorder sink;
+  PlannerTrace trace(sink, {.max_events = 64, .rule = "dependent_join"});
+  trace.Start();
+  const auto result = Optimize(*bound, {.trace = &trace});
+  trace.Finish(result.ok());
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_NE(sink.Find("dependent_join", "no_dependency"), nullptr);
+  EXPECT_EQ(testing::Fact(sink.events.back(), "dropped"), 0);
+  EXPECT_EQ(sink.events.back().reason, "completed");
+}
+
 TEST(OptimizerTest, TraceNumbersIndividualExpressionsWithinOneComputation) {
   testing::TraceRecorder sink;
   PlannerTrace trace(sink);

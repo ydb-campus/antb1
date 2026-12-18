@@ -54,6 +54,10 @@ Start with `--trace decisions` to see why a choice survived. Use `--trace-rule` 
 to narrow the output. The filter applies to the rule name alone. For example, `guard` can appear in both
 physical planning and execution. Inspect the phase to distinguish them.
 
+For a binding failure, `check_block` identifies the first unsupported clause in a reachable block.
+An unused CTE has no reachable block index. After binding, `window_execution` can still reject its
+syntax with `named_window` or `deferred_window`, even if `check_supported` succeeded.
+
 | Question | Phase | Rules to inspect |
 | --- | --- | --- |
 | Where did this predicate go? | `binding` | `fold_constant`, `fold_cast`, `factor_or`, `route_predicate`, `route_outer_on` |
@@ -250,7 +254,9 @@ in the unfiltered recording to see where the extra 16 bytes came from.
    child costs. The preceding `cost.work` breaks down the charge in rows or bytes. For a directed join,
    inspect `directed_work` and `directed_build` for the operator's charges and build restrictions.
    A restriction can agree with the proposed side. Compare `proposed_left` and `build_left` to see
-   whether it changed the choice.
+   whether it changed the choice. When execution constraints change the original build before
+   pricing, `input_override=1` identifies that correction. No ratio was tested, so `ratio` and
+   `threshold` are both -1.
 2. Check `cost.peak_memory` on the same split. Its reason identifies the stage that set the peak.
    A child can retain memory after its peak has passed. Check which bytes overlap the next build
    or the probe window before adding estimates from different steps.
@@ -411,6 +417,10 @@ pixi run antb1 explain --analyze --table t=build/dev/fixtures/edge.parquet \
    the run succeeded. A prefix, a failed run or a replay can give incomplete measurements. An
    unopened operator has no actual row count.
 
+The `late_gate` rule reports whether the requested rows exceed the row cap or half the available
+parts. Use `over_cap` and `over_share` for these comparisons. The earlier `bounded_keep` field could
+reveal a literal `LIMIT` and has been removed.
+
 Workers record decisions on their operator profiles. The session publishes them after construction
 and after workers finish. Equal decisions with identical evidence share an `occurrences` count.
 The count covers new observations since the previous publication. Event order across operators
@@ -539,9 +549,16 @@ Snapshots define each immutable node once, children first. `before` and `after` 
 can also reference temporary nodes outside the snapshots. `sharing.trial` with `lost_consumer` and
 `planning.attempt` with `superseded` invalidate earlier local wins. A failed run can precede a successful retry.
 Only `statement.finish` reports the whole call's outcome. A missing finish or a nonzero `dropped` count means
-the history is incomplete.
+the history is incomplete. The event and node identity limits each use `--trace-limit`. A rule or
+scope filter preserves summary context and excludes unrelated detail from both budgets. IDs are local
+to a recording and can change with the filter. Once a limit stops collection, some optional profiles
+are never created. The drop count describes observed losses and cannot predict the size of an uncapped
+trace.
 
 ## Check decision coverage
+
+The [O27 audit](planner-trace-audit.md) measures disabled and enabled tracing costs and shows how to
+retain a late decision when an earlier phase fills the trace.
 
 The [decision inventory](planner-decision-inventory.md) identifies which choices have an explanation,
 which omit evidence and which are silent. Its [pass index](planner-decision-inventory.md#logical-pass-index)
