@@ -469,13 +469,16 @@ class Encoder {
   void Write(const ProjectNode& node) {
     Count(node.columns.size());
     for (std::size_t i = 0; i < node.columns.size(); ++i) {
-      const bool constant = i < node.constants.size() && node.constants[i].has_value();
-      Flag(constant);
-      if (constant) {
-        Write(*node.constants[i]);
-      } else {
-        Write(node.columns[i]);
+      if (i < node.constants.size()) {
+        const auto& constant = node.constants[i];
+        if (constant) {
+          Flag(true);
+          Write(*constant);
+          continue;
+        }
       }
+      Flag(false);
+      Write(node.columns[i]);
     }
   }
   void Write(const AggregateCall& call) {

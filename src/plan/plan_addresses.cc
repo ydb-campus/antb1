@@ -107,7 +107,7 @@ AddressMatch PlanAddresses::Resolve(std::string_view selector) const {
   const auto* node = match->second;
 
   std::vector<std::size_t> path;
-  for (const auto* at = node; at && at != root_.get();) {
+  for (const auto* at = node; at != nullptr && at != root_.get();) {
     const Parent parent = parents_.at(at);
     path.push_back(parent.input);
     at = parent.node;
