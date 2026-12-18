@@ -180,6 +180,49 @@ TEST_F(CliTest, TraceSeparatesSnapshotsFromResultsAndRedactsPrivateDetails) {
   EXPECT_EQ(ReadFile(file), data);
 }
 
+TEST_F(CliTest, TraceLinksColumnDefinitionsAndDemandWithoutPublicNames) {
+  const auto table = "private\"relation=" + path_;
+  const std::string sql = R"(SELECT EventDate FROM "private""relation" WHERE EventDate > 1)";
+  const auto file = (dir_ / "columns.jsonl").string();
+  const auto run = Invoke({"explain", "--table", table, "-c", sql, "--trace", "summary",
+                           "--trace-plans", "all", "--trace-out", file});
+  ASSERT_EQ(run.code, kExitOk) << run.err;
+  const auto data = ReadFile(file);
+  EXPECT_TRUE(data.starts_with(R"({"version":1,)"));
+  for (const auto* key : {R"("relation":)", R"("name":)", R"("detail":)", "private", "EventDate",
+                          R"("definitions":[])"}) {
+    EXPECT_FALSE(data.contains(key)) << key;
+  }
+  // The projection reads the scan column and the filter passes it up. Recover its ID from
+  // the existing ordered output list rather than assuming any particular binding order.
+  std::smatch scan;
+  ASSERT_TRUE(std::regex_search(
+      data, scan, std::regex(R"("kind":"Scan","inputs":\[\],"columns":\[([1-9][0-9]*)\])")));
+  const auto id = scan[1].str();
+  EXPECT_TRUE(
+      data.contains(R"("definitions":[{"id":)" + id + R"(,"type":"USMALLINT","sources":[]}])"));
+  EXPECT_TRUE(data.contains(R"("sources":[)" + id + "]"));
+  EXPECT_TRUE(data.contains(R"("needed_above":[)" + id + "]"));
+
+  const auto full_path = (dir_ / "full.jsonl").string();
+  const auto full = Invoke({"explain", "--table", table, "-c", sql, "--trace", "summary",
+                            "--trace-plans", "all", "--trace-full", "--trace-out", full_path});
+  ASSERT_EQ(full.code, kExitOk) << full.err;
+  EXPECT_EQ(full.out, run.out);
+  const auto labels = ReadFile(full_path);
+  EXPECT_TRUE(labels.contains(R"("relation":"private\"relation")"));
+  EXPECT_TRUE(labels.contains(R"("name":"EventDate")"));
+  EXPECT_TRUE(labels.contains(R"("detail":"Scan )"));
+
+  const auto counted_path = (dir_ / "counted.jsonl").string();
+  const auto counted =
+      Invoke({"explain", "--table", table, "-c",
+              R"(SELECT COUNT(*) FROM "private""relation" WHERE EventDate > 1)", "--trace",
+              "summary", "--trace-plans", "all", "--trace-out", counted_path});
+  ASSERT_EQ(counted.code, kExitOk) << counted.err;
+  EXPECT_TRUE(ReadFile(counted_path).contains(R"("needed_above":[])"));
+}
+
 TEST_F(CliTest, TraceExplainsTheSharedProducerRefusalWithoutExportingKeys) {
   const std::string sql =
       "WITH private_group AS (SELECT EventDate AS private_key, COUNT(*) AS n FROM private_table "
@@ -341,8 +384,9 @@ TEST_F(CliTest, TraceWorkloadKeepsFailedTriesSeparateAndAnonymous) {
   EXPECT_EQ(data.find("private_column"), std::string::npos);
   EXPECT_EQ(data.find("EventDate"), std::string::npos);
   EXPECT_EQ(run.out.find("event_id"), std::string::npos);
-  for (const auto* key : {R"("node":)", R"("kind":)", R"("actual_rows":)", R"("rows":)",
-                          R"("columns":)", R"("cost":)", R"("operator_id":)"}) {
+  for (const auto* key :
+       {R"("node":)", R"("kind":)", R"("actual_rows":)", R"("rows":)", R"("columns":)",
+        R"("cost":)", R"("operator_id":)", R"("definitions":)", R"("needed_above":)"}) {
     EXPECT_EQ(data.find(key), std::string::npos) << key;
   }
   EXPECT_EQ(Invoke({"bench", "--queries", queries, "--table", table, "--out", "-", "--trace",

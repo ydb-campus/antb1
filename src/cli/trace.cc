@@ -32,6 +32,33 @@ std::string Numbers(const std::vector<T>& values) {
   return result + "]";
 }
 
+void AppendColumnMetadata(std::string& out, const plan::TraceNode& node) {
+  if (!node.definitions.empty()) {
+    out += R"(,"definitions":[)";
+    bool first = true;
+    for (const auto& column : node.definitions) {
+      if (!first) {
+        out += ',';
+      }
+      first = false;
+      out += std::format(R"({{"id":{},"type":{},"sources":{})", std::to_underlying(column.id),
+                         JsonString(column.type), Numbers(column.sources));
+      if (!column.name.empty()) {
+        out += R"(,"name":)" + JsonString(column.name);
+      }
+      out += '}';
+    }
+    out += ']';
+  }
+  if (!node.relation.empty()) {
+    out += R"(,"relation":)" + JsonString(node.relation);
+  }
+  // An empty array records a known empty demand. Omission means there is no measurement.
+  if (node.needed_above) {
+    out += R"(,"needed_above":)" + Numbers(*node.needed_above);
+  }
+}
+
 std::string JsonLine(const plan::TraceEvent& e) {
   std::string out = std::format(
       R"({{"version":1,"query_id":{},"try_id":{},"event_id":{},"parent_id":{},"attempt_id":{},)"
@@ -56,6 +83,7 @@ std::string JsonLine(const plan::TraceEvent& e) {
         R"(,"node":{{"kind":{},"inputs":{},"columns":{},"join":{},"build":{},"estimate":{})",
         JsonString(n.kind), Numbers(n.inputs), Numbers(n.columns), JsonString(n.join),
         JsonString(n.build), n.estimate ? std::to_string(*n.estimate) : "null");
+    AppendColumnMetadata(out, n);
     if (!n.detail.empty()) {
       out += R"(,"detail":)" + JsonString(n.detail);
     }
