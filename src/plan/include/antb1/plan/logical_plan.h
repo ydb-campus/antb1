@@ -369,11 +369,11 @@ using LogicalNodePtr = std::shared_ptr<const LogicalNode>;
 // Reads top-level fields of a table. Output: the fields, in this order.
 struct ScanNode {
   std::shared_ptr<Table> table;
-  std::string table_name;     // the FROM reference: the name as written, or the path
-  std::vector<int> fields;    // indices into table->schema()
-  std::vector<ColumnId> ids;  // per field: its column
-  SourceSpan span;            // the FROM reference
-  bool path_source = false;   // A direct path or glob has no portable catalog name.
+  std::string table_name;          // the FROM reference: the name as written, or the path
+  std::vector<int> fields;         // indices into table->schema()
+  std::vector<ColumnId> ids;       // per field: its column
+  SourceSpan span;                 // the FROM reference
+  bool registered_source = false;  // A named catalog binding, never a path or synthetic scan.
 };
 
 // Keeps the rows for which every predicate is true (a NULL comparison rejects the row). Output:
@@ -525,9 +525,9 @@ struct LimitNode {
 struct RowCountNode {
   std::shared_ptr<Table> table;
   std::string table_name;
-  ColumnId id = kNoColumnId;  // the COUNT(*) column
-  SourceSpan span;            // the COUNT(*) call
-  bool path_source = false;   // Inherited from the scan.
+  ColumnId id = kNoColumnId;       // the COUNT(*) column
+  SourceSpan span;                 // the COUNT(*) call
+  bool registered_source = false;  // Inherited from the scan.
 };
 
 // How much larger a join's build side must be than the side that probes it before the join builds
