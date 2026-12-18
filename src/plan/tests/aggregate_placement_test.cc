@@ -946,6 +946,29 @@ TEST(AggregatePlacementTest, DeferredPartialCrossesOnlyAnIdPreservingProjection)
     ASSERT_EQ(std::get<ProjectNode>(*plan->root).input, placements.front().aggregate);
     ASSERT_TRUE(std::get<GroupAggregateNode>(*placements.front().aggregate).aggregates.front().arg);
     const auto input = ProjectGroupInputs(*plan, alias);
+    testing::TraceRecorder events;
+    PlannerTrace trace(events, {.rule = "partial_path"});
+    trace.Start();
+    auto last = MaxColumnId(*input.root);
+    const auto exchanged =
+        ExchangeAggregates(input.root, last, {}, ExchangeMode::kAfterSearch, &trace);
+    trace.Finish(true);
+    EXPECT_EQ(exchanged == input.root, alias);
+    const auto* project = events.Find("partial_path", alias ? "projection" : "id_projection");
+    ASSERT_NE(project, nullptr);
+    EXPECT_EQ(project->outcome, alias ? TraceOutcome::kRejected : TraceOutcome::kApplied);
+    EXPECT_EQ(testing::Fact(*project, "after_search"), 1);
+    EXPECT_EQ(testing::Fact(*project, "joins_down"), 0);
+    const auto* end = events.Find("partial_path", "Scan");
+    if (alias) {
+      EXPECT_EQ(end, nullptr);
+    } else {
+      ASSERT_NE(end, nullptr);
+      EXPECT_EQ(testing::Fact(*end, "aggregate_id"), testing::Fact(*project, "aggregate_id"));
+      EXPECT_EQ(testing::Fact(*end, "joins_down"), 1);
+      EXPECT_EQ(end->outcome, TraceOutcome::kSkipped);
+    }
+    EXPECT_EQ(events.Find("partial_cost"), nullptr);
     const auto result = Optimize(input, {.join_order = JoinOrderSearch::kDPhyp});
     ASSERT_TRUE(result.ok()) << result.status();
     const auto* join = testing::FirstJoin(*result);
@@ -1148,6 +1171,81 @@ TEST(AggregatePlacementTest, ANearerPlacementIsBuiltWhenTheDeepestDeclines) {
       "WHERE deep.mk = mid.mk AND top.tk = deep.ak GROUP BY top.w1, top.w2, top.w3, mid.g";
   EXPECT_EQ(GatePlacements(kDeclines), (std::vector<std::string>{"left 1+0 2 down"}));
   EXPECT_EQ(Aggregates(kDeclines), 1);  // the nearest is not admitted here, so nothing is built
+}
+
+TEST(AggregatePlacementTest, TraceLinksDeepestFirstCandidatesToTheFallbackThatBuilds) {
+  // Grouping by few reduces the row count but drops many, which the join with top needs.
+  // Grouping by many after the first join still pays because both final keys are wide.
+  const auto plan = BindSql(
+      "SELECT top.w1, top.w2, SUM(facts.v) FROM facts, wide, top "
+      "WHERE facts.few = wide.dk AND facts.many = top.tk GROUP BY top.w1, top.w2",
+      GateCatalog(), {.join_order = JoinOrderSearch::kDPccp});
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  auto last = MaxColumnId(*plan->root);
+  auto traced_last = last;
+  const auto plain = ExchangeAggregates(plan->root, last);
+  testing::TraceRecorder sink;
+  PlannerTrace trace(sink);
+  trace.Start();
+  const auto result =
+      ExchangeAggregates(plan->root, traced_last, {}, ExchangeMode::kOriginal, &trace);
+  trace.Finish(true);
+  ASSERT_NE(result, plan->root);
+  EXPECT_EQ(traced_last, last);
+  EXPECT_EQ(OutputIds(*result), OutputIds(*plain));
+  EXPECT_EQ(Explain(ResolvePositions({.root = result, .output = plan->output})),
+            Explain(ResolvePositions({.root = plain, .output = plan->output})));
+
+  std::vector<const TraceEvent*> order;
+  for (const auto& event : sink.events) {
+    if (event.rule == "partial_candidate") {
+      EXPECT_EQ(event.reason, "deepest_first");
+      EXPECT_EQ(testing::Fact(event, "candidates"), 2);
+      EXPECT_GT(testing::Fact(event, "join_id").value_or(0), 0);
+      order.push_back(&event);
+    }
+  }
+  ASSERT_EQ(order.size(), 2U);
+  EXPECT_EQ(testing::Fact(*order[0], "rank"), 0);
+  EXPECT_EQ(testing::Fact(*order[0], "joins_down"), 2);
+  EXPECT_EQ(testing::Fact(*order[1], "rank"), 1);
+  EXPECT_EQ(testing::Fact(*order[1], "joins_down"), 1);
+  const auto* refused = sink.Find("exchange_aggregates", "column_needed_above");
+  const auto* built = sink.Find("exchange_aggregates", "narrower_grouping");
+  ASSERT_NE(refused, nullptr);
+  ASSERT_NE(built, nullptr);
+  EXPECT_LT(order[1]->event_id, refused->event_id);
+  EXPECT_LT(refused->event_id, built->event_id);
+  EXPECT_EQ(refused->outcome, TraceOutcome::kRejected);
+  EXPECT_EQ(built->outcome, TraceOutcome::kApplied);
+  EXPECT_EQ(refused->node_id, order[0]->node_id);
+  EXPECT_EQ(built->node_id, order[1]->node_id);
+  EXPECT_EQ(testing::Fact(*refused, "join_id"), testing::Fact(*order[0], "join_id"));
+  EXPECT_EQ(testing::Fact(*built, "join_id"), testing::Fact(*order[1], "join_id"));
+  EXPECT_EQ(testing::Fact(*refused, "path_node"), testing::Fact(*built, "join_id"));
+  EXPECT_GT(testing::Fact(*refused, "column").value_or(0), 0);
+
+  // Start and the two candidates fit exactly. Filtered-out results must not consume node IDs.
+  testing::TraceRecorder filtered;
+  PlannerTrace capped(filtered, {.max_events = 3, .rule = "partial_candidate"});
+  capped.Start();
+  auto capped_last = MaxColumnId(*plan->root);
+  const auto capped_result =
+      ExchangeAggregates(plan->root, capped_last, {}, ExchangeMode::kOriginal, &capped);
+  EXPECT_EQ(EstimateRows(*capped_result, &capped), EstimateRows(*plain));
+  capped.Finish(true);
+  EXPECT_EQ(capped_last, last);
+  EXPECT_EQ(OutputIds(*capped_result), OutputIds(*plain));
+  ASSERT_EQ(filtered.events.size(), 4U);
+  for (std::size_t i = 1; i <= 2; ++i) {
+    EXPECT_EQ(filtered.events[i].rule, "partial_candidate");
+    EXPECT_EQ(filtered.events[i].node_id, filtered.events[1].node_id);
+    EXPECT_GT(testing::Fact(filtered.events[i], "join_id").value_or(0), 0);
+  }
+  EXPECT_NE(testing::Fact(filtered.events[1], "join_id"),
+            testing::Fact(filtered.events[2], "join_id"));
+  EXPECT_EQ(filtered.events.back().reason, "completed");
+  EXPECT_EQ(testing::Fact(filtered.events.back(), "dropped"), 0);
 }
 
 // The aggregate's argument is computed above both joins, so the Compute that defines it has to
@@ -1424,9 +1522,24 @@ TEST(AggregatePlacementTest, UnionCostRejectsSinglePartSkewAndHighCardinality) {
   EXPECT_NE(groups.Find("union_split", "too_many_groups"), nullptr);
   testing::TraceRecorder balanced;
   EXPECT_TRUE(planned({250000, 250000, 250000, 250000}, 7, 32, &balanced));
-  EXPECT_NE(balanced.Find("union_arm_cost", "balanced"), nullptr);
+  const auto* eligible = balanced.Find("union_eligibility", "mergeable");
+  ASSERT_NE(eligible, nullptr);
+  EXPECT_EQ(testing::Fact(*eligible, "groups"), 7);
+  EXPECT_EQ(testing::Fact(*eligible, "rows"), 2000000);
+  EXPECT_EQ(testing::Fact(*eligible, "build_rows"), 32);
+  const auto* direct = balanced.Find("union_pre_sum", "no_compute");
+  ASSERT_NE(direct, nullptr);
+  const auto* cost = balanced.Find("union_arm_cost", "balanced");
+  ASSERT_NE(cost, nullptr);
   const auto* split = balanced.Find("union_split", "lower_cost");
   ASSERT_NE(split, nullptr);
+  const auto* summary = balanced.Find("union_candidate", "eligible");
+  ASSERT_NE(summary, nullptr);
+  const auto aggregate = testing::Fact(*summary, "node_id");
+  ASSERT_GT(aggregate.value_or(0), 0);
+  for (const auto* event : {eligible, direct, cost, split}) {
+    EXPECT_EQ(testing::Fact(*event, "node_id"), aggregate);
+  }
   EXPECT_EQ(testing::Fact(*split, "priced_arms"), 2);
   EXPECT_EQ(testing::Fact(*split, "stopped_early"), 0);
   EXPECT_EQ(testing::Fact(*split, "split_cost"), 2 * (128 + 250000 + 140 + 4096));
@@ -1473,14 +1586,103 @@ TEST(AggregatePlacementTest, ConditionalPreSumNeedsAnEightfoldReductionAcrossThe
     // With one worker and one measure the state budget covers 192 * groups * 6
     // bytes per arm. At 800 groups the half-MiB limit binds before the cost test.
     const std::string_view decline = domain == 800 ? "state_budget" : "no_reduction";
-    EXPECT_NE(sink.Find("union_pre_sum", domain == 100 ? "reduction" : decline), nullptr);
+    const auto* pre_sum = sink.Find("union_pre_sum", domain == 100 ? "reduction" : decline);
+    ASSERT_NE(pre_sum, nullptr);
     EXPECT_EQ(sink.Find("union_split", "single_thread") != nullptr, domain != 100);
     const auto* states = sink.Find("union_states", domain == 800 ? "over_budget" : "within_budget");
     ASSERT_NE(states, nullptr);
+    EXPECT_EQ(testing::Fact(*states, "node_id"), testing::Fact(*pre_sum, "node_id"));
+    if (domain == 800) {
+      EXPECT_EQ(testing::Fact(*pre_sum, "arm"), 0);
+      EXPECT_EQ(testing::Fact(*pre_sum, "domain"), domain);
+      EXPECT_EQ(testing::Fact(*pre_sum, "from_scan"), 1);
+    }
     EXPECT_EQ(testing::Fact(*states, "arm"), 0);
     EXPECT_EQ(testing::Fact(*states, "tables"), 6);
     EXPECT_EQ(testing::Fact(*states, "required_bytes"), 192 * domain * 6);
     EXPECT_EQ(testing::Fact(*states, "budget"), 512 * 1024);
+  }
+}
+
+TEST(AggregatePlacementTest, ConditionalSumsCanProposeTheSameMeasureBeforeTheCostGate) {
+  const auto plan = BindSql(
+      "SELECT d.i32, SUM(CASE WHEN d.i16=1 THEN f.i32 END), "
+      "SUM(CASE WHEN d.i16=2 THEN f.i32 END) FROM "
+      "(SELECT i16,i32 FROM t UNION ALL SELECT i16,i32 FROM t) f "
+      "JOIN t d ON f.i16=d.i16 GROUP BY d.i32",
+      MakeCatalog());
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  testing::TraceRecorder events;
+  PlannerTrace trace(events);
+  trace.Start();
+  const auto traced = Optimize(*plan, {.trace = &trace});
+  trace.Finish(traced.ok());
+  ASSERT_TRUE(traced.ok()) << traced.status();
+  const auto* first = events.Find("union_measure", "new_measure");
+  const auto* second = events.Find("union_measure", "reuse_measure");
+  const auto* cost = events.Find("union_pre_sum", "no_reduction");
+  ASSERT_NE(first, nullptr);
+  ASSERT_NE(second, nullptr);
+  ASSERT_NE(cost, nullptr);
+  EXPECT_EQ(first->node_id, second->node_id);
+  EXPECT_EQ(second->node_id, cost->node_id);
+  EXPECT_EQ(testing::Fact(*first, "call"), 0);
+  EXPECT_EQ(testing::Fact(*second, "call"), 1);
+  EXPECT_EQ(testing::Fact(*first, "slot"), 1);
+  EXPECT_EQ(testing::Fact(*second, "slot"), 1);
+  EXPECT_EQ(testing::Fact(*first, "measure"), 0);
+  EXPECT_EQ(testing::Fact(*second, "measure"), 0);
+  EXPECT_EQ(testing::Fact(*cost, "measures"), 1);
+}
+
+TEST(AggregatePlacementTest, TraceIdentifiesTheFirstCallThatCannotUseAConditionalPreSum) {
+  const auto schema =
+      arrow::schema({arrow::field("k", arrow::int64()), arrow::field("v", arrow::int64())});
+  Catalog catalog;
+  ASSERT_TRUE(catalog.Register("items", std::make_shared<testing::FakeTable>(schema, 800)).ok());
+  ASSERT_TRUE(catalog.Register("labels", std::make_shared<testing::FakeTable>(schema, 4)).ok());
+  struct Case {
+    std::string_view call;
+    std::string_view reason;
+  };
+  // The first SUM has already tentatively minted a partial when the second call fails.
+  for (const auto& test : {
+           Case{.call = "COUNT(*)", .reason = "not_sum"},
+           Case{.call = "SUM(f.v)", .reason = "argument_not_computed"},
+           Case{.call = "SUM(f.v + 1)", .reason = "not_case"},
+           Case{.call = "SUM(CASE WHEN d.v=1 THEN f.v WHEN d.v=2 THEN f.k END)",
+                .reason = "case_arity"},
+           Case{.call = "SUM(CASE WHEN d.v=1 THEN f.v ELSE 0 END)", .reason = "explicit_else"},
+           Case{.call = "SUM(CASE WHEN d.v=1 THEN f.v + 1 END)", .reason = "then_not_column"},
+           Case{.call = "SUM(CASE WHEN f.v=1 THEN f.v END)", .reason = "when_not_build"},
+           Case{.call = "SUM(CASE WHEN d.v=1 THEN d.v END)", .reason = "then_not_union"},
+       }) {
+    SCOPED_TRACE(test.reason);
+    const auto plan =
+        BindSql(std::format("SELECT d.v, SUM(CASE WHEN d.v=1 THEN f.v END), {} FROM "
+                            "(SELECT k,v FROM items UNION ALL SELECT k,v FROM items) f "
+                            "JOIN labels d ON d.k=f.k GROUP BY d.v",
+                            test.call),
+                catalog);
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    const auto plain = Optimize(*plan);
+    ASSERT_TRUE(plain.ok()) << plain.status();
+    testing::TraceRecorder sink;
+    PlannerTrace trace(sink, {.rule = "union_pre_sum"});
+    trace.Start();
+    const auto traced = Optimize(*plan, {.trace = &trace});
+    trace.Finish(traced.ok());
+    ASSERT_TRUE(traced.ok()) << traced.status();
+    EXPECT_EQ(Explain(*traced), Explain(*plain));
+    EXPECT_EQ(sink.Find("union_eligibility"), nullptr);
+    const auto* refusal = sink.Find("union_pre_sum", test.reason);
+    ASSERT_NE(refusal, nullptr);
+    EXPECT_EQ(refusal->outcome, TraceOutcome::kRejected);
+    EXPECT_EQ(testing::Fact(*refusal, "call"), 1);
+    if (test.reason == "when_not_build") {
+      EXPECT_EQ(testing::Fact(*refusal, "operand"), 0);
+      EXPECT_GT(testing::Fact(*refusal, "column").value_or(0), 0);
+    }
   }
 }
 
@@ -1490,6 +1692,7 @@ TEST(AggregatePlacementTest, UnionPlacementRequiresUsableScanEstimates) {
   static constexpr int64_t kRows = 1'000'000;
   constexpr int64_t kLargest = std::numeric_limits<int64_t>::max();
   struct Case {
+    std::string_view reason = "mergeable";
     std::optional<int64_t> rows = kRows;
     std::optional<int64_t> dimension_rows = 4;
     std::vector<int64_t> parts = {250'000, 250'000, 250'000, 250'000};
@@ -1506,22 +1709,23 @@ TEST(AggregatePlacementTest, UnionPlacementRequiresUsableScanEstimates) {
   };
   for (const Case& test : {
            Case{.splits = true},
-           Case{.rows = std::nullopt},
-           Case{.rows = -1},
+           Case{.reason = "unknown_arm_rows", .rows = std::nullopt},
+           Case{.reason = "negative_arm_rows", .rows = -1},
            Case{.rows = 0, .parts = {0}, .splits = true},
-           Case{.rows = 0, .parts = {0}, .empty_union = true},
-           Case{.parts = {kRows, -1}},
-           Case{.rows = kLargest, .parts = {kLargest}},
-           Case{.dimension_rows = std::nullopt},
-           Case{.dimension_rows = 0},
-           Case{.dimension_rows = kLargest},
-           Case{.dimension_rows = kLargest, .sum = true},
-           Case{.single_arm = true},
-           Case{.filter_arm = true},
-           Case{.group_on_probe = true},
-           Case{.group_type = LogicalType::kDouble},
-           Case{.group_type = LogicalType::kVarchar},
+           Case{.reason = "empty_union", .rows = 0, .parts = {0}, .empty_union = true},
+           Case{.reason = "negative_part_rows", .parts = {kRows, -1}},
+           Case{.reason = "union_rows_overflow", .rows = kLargest, .parts = {kLargest}},
+           Case{.reason = "unknown_build_rows", .dimension_rows = std::nullopt},
+           Case{.reason = "non_positive_build_rows", .dimension_rows = 0},
+           Case{.reason = "count_overflow", .dimension_rows = kLargest},
+           Case{.reason = "sum_overflow", .dimension_rows = kLargest, .sum = true},
+           Case{.reason = "too_few_arms", .single_arm = true},
+           Case{.reason = "arm_not_scan", .filter_arm = true},
+           Case{.reason = "group_not_from_build", .group_on_probe = true},
+           Case{.reason = "group_type", .group_type = LogicalType::kDouble},
+           Case{.reason = "group_type", .group_type = LogicalType::kVarchar},
        }) {
+    SCOPED_TRACE(test.reason);
     const auto arm = [&](ColumnId id, std::optional<int64_t> rows,
                          const std::vector<int64_t>& parts) {
       auto table = std::make_shared<testing::FakeTable>(
@@ -1569,18 +1773,49 @@ TEST(AggregatePlacementTest, UnionPlacementRequiresUsableScanEstimates) {
     ColumnId last{6};
     const auto rewritten = RewriteUnionAggregates(group, {.threads = 4}, last, {});
     EXPECT_EQ(rewritten != group, test.splits);
+    testing::TraceRecorder sink;
+    PlannerTrace trace(sink);
+    ColumnId traced_last{6};
+    trace.Start();
+    const auto traced =
+        RewriteUnionAggregates(group, {.threads = 4, .trace = &trace}, traced_last, {});
+    trace.Finish(true);
+    EXPECT_EQ(traced != group, test.splits);
+    EXPECT_EQ(traced_last, last);
+    const auto* detail = sink.Find("union_eligibility", test.reason);
+    ASSERT_NE(detail, nullptr);
+    const auto* summary =
+        sink.Find("union_candidate", test.splits ? "eligible" : "no_eligible_union");
+    ASSERT_NE(summary, nullptr);
+    EXPECT_EQ(testing::Fact(*detail, "node_id"), testing::Fact(*summary, "node_id"));
+    if (test.reason == "negative_part_rows") {
+      EXPECT_EQ(testing::Fact(*detail, "arm"), 0);
+      EXPECT_EQ(testing::Fact(*detail, "part"), 1);
+    }
+    if (test.sum) {
+      EXPECT_EQ(testing::Fact(*detail, "call"), 0);
+      EXPECT_EQ(testing::Fact(*detail, "column"), 3);
+      EXPECT_EQ(testing::Fact(*detail, "build_rows"), kLargest);
+    }
     if (test.splits) {
-      testing::TraceRecorder sink;
-      PlannerTrace trace(sink);
-      ColumnId traced_last{6};
-      trace.Start();
-      const auto traced =
-          RewriteUnionAggregates(group, {.threads = 4, .trace = &trace}, traced_last, {});
-      trace.Finish(true);
-      EXPECT_NE(traced, group);
-      EXPECT_EQ(traced_last, last);
       EXPECT_NE(sink.Find("union_states", "unlimited"), nullptr);
       EXPECT_EQ(sink.Find("union_arm_cost", "empty_arm") != nullptr, test.rows == 0);
+      for (const auto* rule : {"union_states", "union_arm_cost", "union_split"}) {
+        testing::TraceRecorder selected;
+        PlannerTrace filtered(selected, {.rule = rule});
+        ColumnId filtered_last{6};
+        filtered.Start();
+        const auto result =
+            RewriteUnionAggregates(group, {.threads = 4, .trace = &filtered}, filtered_last, {});
+        const auto id = Narrow<int64_t>(filtered.NodeId(group));
+        filtered.Finish(true);
+        EXPECT_NE(result, group);
+        EXPECT_EQ(filtered_last, last);
+        EXPECT_EQ(selected.Find("union_candidate"), nullptr);
+        const auto* event = selected.Find(rule);
+        ASSERT_NE(event, nullptr);
+        EXPECT_EQ(testing::Fact(*event, "node_id"), id);
+      }
     }
   }
 }
@@ -1602,9 +1837,207 @@ TEST(AggregatePlacementTest, TracesSafetyWithoutReportingSpeculativeArithmeticAs
     EXPECT_NE(sink.Find("join_expression", unsafe ? "may_fail" : "deterministic_and_total"),
               nullptr);
     EXPECT_EQ(sink.Find("defer_partial", "may_expose_error") != nullptr, unsafe);
+    const auto* decision =
+        sink.Find("defer_partial", unsafe ? "may_expose_error" : "safe_to_defer");
+    ASSERT_NE(decision, nullptr);
+    EXPECT_EQ(decision->outcome, unsafe ? TraceOutcome::kRejected : TraceOutcome::kApplied);
+    if (unsafe) {
+      EXPECT_EQ(testing::Fact(*decision, "call"), 0);
+      EXPECT_EQ(testing::Fact(*decision, "key"), -1);
+      EXPECT_EQ(testing::Fact(*decision, "expression"), 0);
+      EXPECT_EQ(testing::Fact(*decision, "may_fail"), 1);
+      EXPECT_EQ(testing::Fact(*decision, "volatile_expression"), 0);
+      EXPECT_EQ(testing::Fact(*decision, "checked_group"), 0);
+      EXPECT_GT(testing::Fact(*decision, "column").value_or(0), 0);
+      EXPECT_GT(testing::Fact(*decision, "compute_id").value_or(0), 0);
+      EXPECT_GT(testing::Fact(*decision, "join_id").value_or(0), 0);
+    }
     EXPECT_EQ(sink.Find("identity"), nullptr);
     EXPECT_EQ(sink.Find("constant_order"), nullptr);
     EXPECT_EQ(sink.Find("arithmetic_fold"), nullptr);
+  }
+}
+
+TEST(AggregatePlacementTest, FilteredDeferralNamesTheFirstCheckedCallOrGroupingKey) {
+  const auto catalog = GateCatalog();
+  struct Case {
+    std::string_view calls;
+    std::string_view reason;
+    int call;
+    bool key = false;
+  };
+  for (const auto& test : {
+           Case{.calls = "COUNT(*)", .reason = "no_argument", .call = -1},
+           Case{.calls = "COUNT(*), AVG(facts.v)", .reason = "avg_requires_pair", .call = 1},
+           Case{.calls = "MIN(facts.v), COUNT(DISTINCT facts.v)",
+                .reason = "non_decomposable",
+                .call = 1},
+           Case{.calls = "MIN(facts.v), SUM(CAST(facts.v AS HUGEINT))",
+                .reason = "may_expose_error",
+                .call = 1},
+           Case{.calls = "MIN(facts.few)", .reason = "may_expose_error", .call = -1, .key = true},
+       }) {
+    SCOPED_TRACE(test.calls);
+    const auto plan =
+        BindSql(std::format("SELECT {} FROM facts JOIN wide ON facts.few = wide.dk GROUP BY {}",
+                            test.calls, test.key ? "CAST(facts.v AS SMALLINT)" : "wide.dk"),
+                catalog);
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    RowEstimates plain;
+    const auto early = NeedsOriginalPlacement(plan->root, plain);
+    EXPECT_EQ(early, test.reason == "may_expose_error");
+    testing::TraceRecorder events;
+    PlannerTrace trace(events, {.rule = "defer_partial"});
+    RowEstimates estimates;
+    trace.Start();
+    EXPECT_EQ(NeedsOriginalPlacement(plan->root, estimates, &trace), early);
+    trace.Finish(true);
+    EXPECT_EQ(events.Find("join_expression"), nullptr);
+    const auto* event = events.Find("defer_partial", test.reason);
+    ASSERT_NE(event, nullptr);
+    EXPECT_EQ(testing::Fact(*event, "call"), test.call);
+    if (early) {
+      EXPECT_EQ(testing::Fact(*event, "key"), test.key ? 0 : -1);
+      EXPECT_EQ(testing::Fact(*event, "expression"), test.key ? 0 : -1);
+      EXPECT_EQ(testing::Fact(*event, "checked_group"), !test.key);
+      EXPECT_EQ(testing::Fact(*event, "may_fail"), test.key);
+      EXPECT_GT(testing::Fact(*event, "column").value_or(0), 0);
+    } else {
+      EXPECT_EQ(event->outcome, TraceOutcome::kSkipped);
+    }
+  }
+}
+
+TEST(AggregatePlacementTest, LegalityNamesTheFirstOffendingArgumentOrKey) {
+  const auto catalog = MakeCatalog();
+  struct Case {
+    std::string_view calls;
+    std::string_view grouping;
+    std::string_view reason;
+    int call;
+    int key;
+    bool checked = false;
+  };
+  for (const auto& test : {
+           Case{.calls = "MIN(a.i32), MAX(b.i32)",
+                .grouping = "b.i32",
+                .reason = "mixed_or_missing_argument",
+                .call = 1,
+                .key = -1},
+           Case{.calls = "COUNT(*), MIN(a.i32 + b.i32)",
+                .grouping = "b.i32",
+                .reason = "mixed_or_missing_argument",
+                .call = 1,
+                .key = -1},
+           Case{.calls = "MIN(a.i32), COUNT(DISTINCT a.i32)",
+                .grouping = "b.i32",
+                .reason = "non_decomposable",
+                .call = 1,
+                .key = -1},
+           Case{.calls = "MIN(a.i32)",
+                .grouping = "b.i32, a.i32 + b.i32",
+                .reason = "mixed_grouping",
+                .call = -1,
+                .key = 1},
+           Case{.calls = "COUNT(*), SUM(CAST(a.i32 AS HUGEINT))",
+                .grouping = "b.i32",
+                .reason = "unsafe_partial",
+                .call = 1,
+                .key = -1,
+                .checked = true},
+           Case{.calls = "MIN(a.d)",
+                .grouping = "b.i32",
+                .reason = "unsafe_partial",
+                .call = 0,
+                .key = -1},
+           Case{.calls = "MIN(a.i32)",
+                .grouping = "b.d",
+                .reason = "unsafe_partial",
+                .call = -1,
+                .key = 0},
+       }) {
+    const auto query = std::format("SELECT {} FROM t a JOIN t b ON a.i16 = b.i16 GROUP BY {}",
+                                   test.calls, test.grouping);
+    SCOPED_TRACE(query);
+    const auto plan = BindSql(query, catalog);
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    const auto original = MaxColumnId(*plan->root);
+    auto last = original;
+    testing::TraceRecorder events;
+    PlannerTrace trace(events);
+    trace.Start();
+    EXPECT_EQ(ExchangeAggregates(plan->root, last, {}, ExchangeMode::kAfterSearch, &trace),
+              plan->root);
+    trace.Finish(true);
+    EXPECT_EQ(last, original);
+    const auto* event = events.Find("partial_legality", test.reason);
+    ASSERT_NE(event, nullptr);
+    EXPECT_EQ(event->outcome, TraceOutcome::kRejected);
+    EXPECT_EQ(testing::Fact(*event, "call"), test.call);
+    EXPECT_EQ(testing::Fact(*event, "key"), test.key);
+    EXPECT_GT(testing::Fact(*event, "column").value_or(0), 0);
+    EXPECT_EQ(events.Find("partial_candidate"), nullptr);
+    if (test.reason == "unsafe_partial") {
+      EXPECT_EQ(testing::Fact(*event, "checked_group"), test.checked);
+      EXPECT_EQ(events.Find("partial_path"), nullptr);
+    } else {
+      const auto* stop = events.Find("partial_path", "illegal_join");
+      ASSERT_NE(stop, nullptr);
+      EXPECT_EQ(testing::Fact(*stop, "aggregate_id"), event->node_id);
+      EXPECT_EQ(testing::Fact(*event, "join_id"), stop->node_id);
+      if (test.reason != "non_decomposable") {
+        const bool mixed = test.grouping.contains('+') || test.calls.contains('+');
+        if (mixed) {
+          EXPECT_EQ(testing::Fact(*event, "reads_left"), 1);
+          EXPECT_EQ(testing::Fact(*event, "reads_right"), 1);
+        } else {
+          EXPECT_NE(testing::Fact(*event, "reads_left"), testing::Fact(*event, "selected_left"));
+          EXPECT_EQ(testing::Fact(*event, "reads_right"), testing::Fact(*event, "selected_left"));
+        }
+        EXPECT_EQ(testing::Fact(*event, "reads_above"), 0);
+      }
+    }
+  }
+}
+
+TEST(AggregatePlacementTest, ExchangeNamesTheCallOrComputeThatCannotMove) {
+  const auto catalog = GateCatalog();
+  struct Case {
+    std::string_view call;
+    std::string_view reason;
+    bool computed;
+    ExchangeMode mode = ExchangeMode::kOriginal;
+  };
+  for (const auto& test : {
+           Case{.call = "AVG(facts.v)", .reason = "avg_requires_pair", .computed = false},
+           Case{.call = "COUNT(*)", .reason = "count_padded_row", .computed = false},
+           Case{.call = "SUM(COALESCE(facts.v, 0))", .reason = "null_padding", .computed = true},
+           Case{.call = "MIN(CAST(facts.v AS SMALLINT))",
+                .reason = "unsafe_argument",
+                .computed = true,
+                .mode = ExchangeMode::kAfterSearch},
+       }) {
+    SCOPED_TRACE(test.call);
+    const auto plan =
+        BindSql(std::format("SELECT wide.dk, MIN(facts.v), {} FROM wide LEFT JOIN facts "
+                            "ON wide.dk = facts.few GROUP BY wide.dk",
+                            test.call),
+                catalog);
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    auto last = MaxColumnId(*plan->root);
+    testing::TraceRecorder events;
+    PlannerTrace trace(events, {.rule = "exchange_aggregates"});
+    trace.Start();
+    EXPECT_EQ(ExchangeAggregates(plan->root, last, {}, test.mode, &trace), plan->root);
+    trace.Finish(true);
+    EXPECT_EQ(last, MaxColumnId(*plan->root));
+    const auto* event = events.Find("exchange_aggregates", test.reason);
+    ASSERT_NE(event, nullptr);
+    EXPECT_EQ(testing::Fact(*event, "call"), test.computed ? -1 : 1);
+    EXPECT_EQ(testing::Fact(*event, "expression"), test.computed ? 0 : -1);
+    EXPECT_EQ(testing::Fact(*event, "path_node").value_or(0) > 0, test.computed);
+    EXPECT_EQ(testing::Fact(*event, "column").value_or(0) > 0, test.call != "COUNT(*)");
+    EXPECT_EQ(events.Find("partial_candidate"), nullptr);
   }
 }
 

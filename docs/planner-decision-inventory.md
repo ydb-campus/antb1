@@ -24,7 +24,7 @@ can miss a covered site because its inputs never reached that decision.
 | bind | 47 | 0 | 0 |
 | unnest | 23 | 0 | 0 |
 | rewrite | 27 | 0 | 0 |
-| place | 6 | 7 | 0 |
+| place | 13 | 0 | 0 |
 | share | 27 | 0 | 0 |
 | order | 10 | 0 | 0 |
 | cost | 15 | 0 | 0 |
@@ -103,7 +103,7 @@ survived. In particular, check `sharing.trial` and `planning.attempt` before ass
 | 6 | dependent_keys | rewrite.dependency |
 | 7 | limit_below_project | rewrite.limit |
 | 8 | placement_policy | bind.policy place.defer |
-| 9 | exchange_aggregates | place.price place.width place.exchange cost.group_rows share.collect share.equivalence share.group share.result share.bounds share.protect |
+| 9 | exchange_aggregates | place.walk place.legality place.lookup place.price place.width place.enumeration place.construct place.exchange cost.group_rows share.collect share.equivalence share.group share.result share.bounds share.protect |
 | 10 | rewrite_arithmetic | rewrite.arithmetic |
 | 11 | prune | rewrite.scan rewrite.compute rewrite.anti |
 | 12 | push_group_filters | rewrite.group_filter rewrite.key_transfer share.collect share.equivalence share.group share.result share.bounds share.protect |
@@ -112,11 +112,11 @@ survived. In particular, check `sharing.trial` and `planning.attempt` before ass
 | 15 | search_join_regions | search.entry search.skipped_regions search.traversal_safety search.keep_parent search.descent search.join_shape search.extraction search.mark_dependencies search.input_safety search.scalar_proof search.rotations search.eligibility search.one_row_anchors search.orientation search.inner_graph search.inner_strategy search.discovery search.missing_child search.directed_split search.inner_memo cost.subset_rows cost.work cost.peak_memory cost.preference search.region_result search.barrier share.collect share.equivalence share.group share.result share.bounds share.protect |
 | 16 | prune | rewrite.scan rewrite.demand |
 | 17 | check_search | search.region_result place.defer bind.fallback |
-| 18 | exchange_aggregates | place.price place.width place.exchange cost.group_rows share.collect share.equivalence share.group share.result share.bounds share.protect |
+| 18 | exchange_aggregates | place.walk place.legality place.lookup place.price place.width place.enumeration place.construct place.exchange cost.group_rows share.collect share.equivalence share.group share.result share.bounds share.protect |
 | 19 | prune | rewrite.scan rewrite.demand |
 | 20 | rewrite_union_aggregates | place.union place.states place.split place.pre_sum share.collect share.equivalence share.group share.result share.bounds share.protect |
 | 21 | prefer_grouped_build | rewrite.group_build |
-| 22 | exchange_aggregates | place.lookup place.width place.exchange cost.group_rows share.collect share.equivalence share.group share.result share.bounds share.protect |
+| 22 | exchange_aggregates | place.walk place.legality place.lookup place.price place.width place.enumeration place.construct place.exchange cost.group_rows share.collect share.equivalence share.group share.result share.bounds share.protect |
 | 23 | aggregate_window | rewrite.window share.collect share.equivalence share.group |
 | 24 | remove_self_membership | rewrite.membership |
 | 25 | reassociate_null_rejected_left | rewrite.guarded rewrite.output |
@@ -251,18 +251,18 @@ survived. In particular, check `sharing.trial` and `planning.attempt` before ass
 
 | Site | Source | Rules | Status | Decision and remaining gap |
 | --- | --- | --- | --- | --- |
-| place.defer | plan/aggregate_placement.cc#NeedsOriginalPlacement | placement.defer_partial | partial | Reports checked arguments that may expose errors. The event omits the affected call and the exact safety test. |
-| place.walk | plan/aggregate_placement.cc#EachBelowAggregate | placement.partial_path | partial | Guarded joins, filters and projections have reasons. Other boundaries can end the walk without one. |
-| place.legality | plan/aggregate_placement.cc#PlacementAt | placement.partial_legality | partial | Distinguishes illegal paths, keys, sides and argument forms. The specific failing argument or key is absent. |
-| place.enumeration | plan/aggregate_placement.cc#AdmittedPlacements | placement.partial_legality | partial | Reports a refusal before costing placements. No separate event explains the resulting order of admitted candidates. |
+| place.defer | plan/aggregate_placement.cc#NeedsOriginalPlacement | placement.defer_partial | covered | Names calls that prevent movement or whose accumulator may fail. Links the first unsafe normalized expression to its compute, input column, call or grouping key and the join that can expose it. |
+| place.walk | plan/aggregate_placement.cc#EachBelowAggregate | placement.partial_path | covered | Reports descent through computes, projections and either join input, and identifies the aggregate, stopping operator, depth and search phase. |
+| place.legality | plan/aggregate_placement.cc#PlacementAt | placement.partial_legality | covered | Reports the offending call or key, column and input sides, the first padding ancestor or the checked accumulator or DOUBLE that blocks a delayed partial. |
+| place.enumeration | plan/aggregate_placement.cc#AdmittedPlacements | placement.partial_legality placement.partial_candidate | covered | Gives the rank, count, join, side and depth of every admitted candidate before construction starts, including untried alternatives. |
 | place.lookup | plan/aggregate_placement.cc#EstimateLookupSlice | placement.lookup_slice | covered | Explains the safety and statistics checks for a filtered lookup and the resulting row estimates. |
 | place.price | plan/aggregate_placement.cc#PlacementAt | placement.partial_cost | covered | Records input, join, depth, side, row and group estimates, thresholds, costs and the gate verdict before construction. |
 | place.width | plan/aggregate_placement.cc#GroupingCostOf | placement.grouping_width | covered | Reports the type and contribution of each grouping key to the cost. |
-| place.construct | plan/aggregate_placement.cc#Exchange | placement.exchange_aggregates | partial | Distinguishes AVG state, padding, demand, unsafe arguments and path failures. A refusal lacks the exact offending expression. |
+| place.construct | plan/aggregate_placement.cc#Exchange | placement.exchange_aggregates | covered | Identifies the call, key, expression, column or path node that prevented construction, including safety, null padding and demand above the partial. |
 | place.exchange | plan/aggregate_placement.cc#ExchangeAggregates | placement.exchange_aggregates | covered | Reports protected members and filtered lookup skips, and identifies the constructed result, chosen join and depth. |
-| place.union | plan/union_aggregate.cc#RewriteUnionAggregates | placement.union_candidate | partial | Gives eligibility. Mergeability, key provenance, input shape, domain estimates and part sizes can all collapse to the same reason. |
+| place.union | plan/union_aggregate.cc#RewriteUnionAggregates | placement.union_candidate placement.union_eligibility | covered | Distinguishes shape, build key provenance, row and domain estimates, arm and part sizes, and the first call that cannot merge at the join bound. |
 | place.split | plan/union_aggregate.cc#WorthSplitting | placement.union_split placement.union_arm_cost | covered | Reports the thread, group and budget gates, lanes and skew per arm, running cost and early termination. |
-| place.pre_sum | plan/union_aggregate.cc#PreSum | placement.union_pre_sum | partial | Gives per-arm domain or state failures and the reduction test. Conditional shapes and SUM arguments can fail silently. |
+| place.pre_sum | plan/union_aggregate.cc#PreSum | placement.union_measure placement.union_pre_sum | covered | Names the failing call, CASE shape, operand or column. Links each supported call to a new or reused measure and reports per-arm domain and state checks and the required reduction. |
 | place.states | plan/union_aggregate.cc#FitsStates | placement.union_states | covered | Compares the required state bytes with available memory and distinguishes an unlimited budget. |
 
 ## Sharing and deferred work
