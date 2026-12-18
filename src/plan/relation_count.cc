@@ -201,28 +201,81 @@ void EachSubqueryIn(const sql::SelectStatement& block, Fn fn) {
 
 class Counter {
  public:
+  explicit Counter(PlannerTrace* trace = nullptr) : trace_(trace) {}
+
   // The relations `block` expands to, saturated; `outer` is the frame around it. A compound's are
   // its branches', each a block in the compound's frame (ADR 0036).
   std::size_t Count(const sql::SelectStatement& block, const CteFrame* outer) {
     static_assert(sql::kSelectStatementFields == 21, "revisit this walk");
     const CteFrame& frame = MakeFrame(block, outer);
-    std::size_t total = 0;
-    for (const sql::SetBranch& branch : block.set_operation) {
-      total = AddSaturating(total, Count(*branch.query, &frame));
-      if (total >= kSaturated) {
+    const auto index = next_block_++;
+    Tally total;
+    for (std::size_t i = 0; i < block.set_operation.size(); ++i) {
+      if (Add(total, index, i, Nested(*block.set_operation[i].query, frame, "branch", 0))) {
         return kSaturated;
       }
     }
-    for (const sql::FromItem& item : block.from) {
-      total = AddSaturating(total, Item(item, frame));
-      if (total >= kSaturated) {
+    for (std::size_t i = 0; i < block.from.size(); ++i) {
+      if (Add(total, index, i, Item(block.from[i], frame))) {
         return kSaturated;
       }
     }
+    std::size_t subquery = 0;
     EachSubqueryIn(block, [&](const sql::SubqueryExpr& s) {
-      total = AddSaturating(total, Subquery(s, frame));
+      if (total.expanded != kSaturated) {
+        Add(total, index, subquery++, Nested(*s.query, frame, "subquery", 1));
+      }
     });
-    return total;
+    return total.expanded;
+  }
+
+  std::optional<RelationOverflow> Top(const sql::SelectStatement& block) {
+    Tally total;
+    const auto over = Check(block, total);
+    if (trace_ != nullptr) {
+      trace_->Decision("binding", "relation_limit",
+                       over ? TraceOutcome::kRejected : TraceOutcome::kApplied,
+                       over ? "expanded_limit_exceeded" : "within_limit",
+                       {{"limit", kMaxRelations},
+                        {"from_item", over && !over->span ? over->item + 1 : 0},
+                        {"expanded", total.expanded},
+                        {"count_block", over ? total.block : 0},
+                        over ? TraceNumber("slot", total.slot) : TraceNumber("slot", -1)});
+    }
+    return over;
+  }
+
+ private:
+  // Both walks number blocks on entry, before a compound's arms. This ordinal is available
+  // even when expansion overflows and the binder never requests ReachableBlocks.
+  struct Tally {
+    std::size_t expanded = 0;
+    std::size_t block = 0;
+    std::size_t slot = 0;
+  };
+
+  struct Contribution {
+    std::string_view kind;
+    std::size_t count;
+    std::size_t child = 0;  // 0 is the root, never the body of a reference.
+  };
+
+  bool Add(Tally& total, std::size_t block, std::size_t slot, Contribution part) const {
+    const auto before = total.expanded;
+    total = {.expanded = AddSaturating(before, part.count), .block = block, .slot = slot};
+    const bool saturated = total.expanded == kSaturated;
+    if (trace_ != nullptr && trace_->WantsDecision("relation_expansion")) {
+      trace_->Decision("binding", "relation_expansion",
+                       saturated ? TraceOutcome::kRejected : TraceOutcome::kApplied, part.kind,
+                       {{"count_block", block},
+                        {"slot", slot},
+                        {"child", part.child},
+                        {"before", before},
+                        {"added", part.count},
+                        {"expanded", total.expanded},
+                        {"limit", kMaxRelations}});
+    }
+    return saturated;
   }
 
   // The outermost block: the first FROM item whose expansion carries the running total past the
@@ -233,63 +286,53 @@ class Counter {
   // reports at the item (its connector, or the item itself when it is first in its branch) or the
   // subquery that carries it past the limit -- by span, the outermost block having no item of its
   // own to index.
-  std::optional<RelationOverflow> Top(const sql::SelectStatement& block) {
+  std::optional<RelationOverflow> Check(const sql::SelectStatement& block, Tally& total) {
     static_assert(sql::kSelectStatementFields == 21, "revisit this walk");
     const CteFrame& frame = MakeFrame(block, nullptr);
-    std::size_t total = 0;
-    for (const sql::SetBranch& branch : block.set_operation) {
-      const sql::SelectStatement& query = *branch.query;
+    const auto index = next_block_++;
+    for (std::size_t i = 0; i < block.set_operation.size(); ++i) {
+      const auto& query = *block.set_operation[i].query;
       if (sql::IsNestedQuery(query)) {
         // A parenthesized branch with its own WITH list, compound or tail (ADR 0039): its whole
         // count, reported at the branch, since its items are no block's of this compound.
-        total = AddSaturating(total, Count(query, &frame));
-        if (total > kMaxRelations) {
+        if (Add(total, index, i, Nested(query, frame, "branch", 0))) {
           return RelationOverflow{.span = query.span};
         }
         continue;
       }
-      const CteFrame& inner = MakeFrame(query, &frame);
-      for (const sql::FromItem& item : query.from) {
-        total = AddSaturating(total, Item(item, inner));
-        if (total > kMaxRelations) {
-          return RelationOverflow{
-              .span = item.connector == sql::Connector::kFirst ? item.span : item.connector_span};
-        }
-      }
-      std::optional<RelationOverflow> over;
-      EachSubqueryIn(query, [&](const sql::SubqueryExpr& s) {
-        if (over.has_value()) {
-          return;
-        }
-        total = AddSaturating(total, Subquery(s, inner));
-        if (total > kMaxRelations) {
-          over = RelationOverflow{.span = s.op_span};
-        }
-      });
-      if (over.has_value()) {
+      if (const auto over = CheckItems(query, MakeFrame(query, &frame), next_block_++, total)) {
         return over;
       }
     }
+    return CheckItems(block, frame, index, total);
+  }
+
+  std::optional<RelationOverflow> CheckItems(const sql::SelectStatement& block,
+                                             const CteFrame& frame, std::size_t index,
+                                             Tally& total) {
     for (std::size_t i = 0; i < block.from.size(); ++i) {
-      total = AddSaturating(total, Item(block.from[i], frame));
-      if (total > kMaxRelations) {
-        return RelationOverflow{.item = i};
+      const auto& item = block.from[i];
+      if (Add(total, index, i, Item(item, frame))) {
+        if (index == 0) {
+          return RelationOverflow{.item = i};
+        }
+        return RelationOverflow{
+            .span = item.connector == sql::Connector::kFirst ? item.span : item.connector_span};
       }
     }
     std::optional<RelationOverflow> over;
+    std::size_t subquery = 0;
     EachSubqueryIn(block, [&](const sql::SubqueryExpr& s) {
       if (over.has_value()) {
         return;  // the first one past the limit is the one reported
       }
-      total = AddSaturating(total, Subquery(s, frame));
-      if (total > kMaxRelations) {
+      if (Add(total, index, subquery++, Nested(*s.query, frame, "subquery", 1))) {
         over = RelationOverflow{.span = s.op_span};
       }
     });
     return over;
   }
 
- private:
   // The frame `block` counts in, and one frame per CTE of its list holding the CTEs before it.
   // Frames live in a deque, so a reference stays valid as the walk pushes more.
   const CteFrame& MakeFrame(const sql::SelectStatement& block, const CteFrame* outer) {
@@ -304,44 +347,52 @@ class Counter {
     return frames_.back();
   }
 
-  // The relations one FROM item expands to, in the frame of the block that holds it.
-  std::size_t Item(const sql::FromItem& item, const CteFrame& frame) {
+  // A derived table or a subquery expression counts once in addition to its body.
+  // A branch contributes just its body.
+  Contribution Nested(const sql::SelectStatement& query, const CteFrame& frame,
+                      std::string_view kind, std::size_t extra) {
+    const auto child = next_block_;
+    return {.kind = kind, .count = AddSaturating(extra, Count(query, &frame)), .child = child};
+  }
+
+  Contribution Item(const sql::FromItem& item, const CteFrame& frame) {
     if (const auto* derived = std::get_if<sql::DerivedTable>(&item.source)) {
-      return AddSaturating(1, Count(*derived->query, &frame));
+      return Nested(*derived->query, frame, "derived", 1);
     }
     const sql::TableRef* ref = item.table();
-    if (ref == nullptr) {
-      return 1;
-    }
     // A CTE hides a catalog table of the same name (rule 8), and an item written as a string
     // literal names a CTE before it names a path.
-    const sql::CommonTableExpr* cte = frame.Find(AsciiLower(ref->name));
-    return cte == nullptr ? 1 : AddSaturating(1, Body(*cte));
+    const auto* cte = ref != nullptr ? frame.Find(AsciiLower(ref->name)) : nullptr;
+    if (cte == nullptr) {
+      return {.kind = "from_item", .count = 1};
+    }
+    return Body(*cte);
   }
 
-  // One subquery expression: 1 plus its query, as a derived table counts, since the roadmap binds
-  // it as a join input of its own. Its query sees the CTEs of the block that holds it.
-  std::size_t Subquery(const sql::SubqueryExpr& s, const CteFrame& frame) {
-    return AddSaturating(1, Count(*s.query, &frame));
-  }
-
-  // A CTE's body, counted once however often it is referenced.
-  std::size_t Body(const sql::CommonTableExpr& cte) {
+  // A CTE's body is counted once, then charged again at each reference.
+  Contribution Body(const sql::CommonTableExpr& cte) {
     const auto memo = memo_.find(&cte);
     if (memo != memo_.end()) {
-      return memo->second;
+      return {.kind = "cached_cte", .count = memo->second.count, .child = memo->second.child};
     }
     // A body that reached itself would recurse forever; the parser rejects a repeated name and a
     // body never sees itself, so this is a stop, not a reachable path.
-    memo_.emplace(&cte, kSaturated);
+    const auto child = next_block_;
+    memo_.emplace(&cte, Cached{.count = kSaturated, .child = child});
     const auto declared = declared_in_.find(&cte);
     const CteFrame* outer = declared == declared_in_.end() ? nullptr : declared->second;
-    const std::size_t count = Count(*cte.query, outer);
-    memo_[&cte] = count;
-    return count;
+    const auto count = AddSaturating(1, Count(*cte.query, outer));
+    memo_[&cte].count = count;
+    return {.kind = "cte", .count = count, .child = child};
   }
 
-  std::unordered_map<const sql::CommonTableExpr*, std::size_t> memo_;
+  struct Cached {
+    std::size_t count;
+    std::size_t child;
+  };
+  PlannerTrace* trace_;
+  std::size_t next_block_ = 0;
+  std::unordered_map<const sql::CommonTableExpr*, Cached> memo_;
   std::unordered_map<const sql::CommonTableExpr*, const CteFrame*> declared_in_;
   std::deque<CteFrame> frames_;
 };
@@ -355,36 +406,47 @@ std::size_t CountRelations(const sql::SelectStatement& block) {
 
 std::optional<RelationOverflow> RelationsExceedLimit(const sql::SelectStatement& block,
                                                      PlannerTrace* trace) {
-  Counter counter;
-  const auto over = counter.Top(block);
-  if (trace != nullptr) {
-    trace->Decision(
-        "binding", "relation_limit", over ? TraceOutcome::kRejected : TraceOutcome::kApplied,
-        over ? "expanded_limit_exceeded" : "within_limit",
-        {{"limit", kMaxRelations}, {"from_item", over && !over->span ? over->item + 1 : 0}});
-  }
-  return over;
+  Counter counter(trace);
+  return counter.Top(block);
 }
 
 namespace {
 
 // The same frames as the count, walked for the blocks rather than for their size.
 class Reach {
+  struct Width {
+    std::size_t size = 0;
+    std::size_t source = 0;
+
+    void Include(Width other) {
+      if (other.size > size) {
+        *this = other;
+      }
+    }
+  };
+
  public:
-  std::size_t Walk(const sql::SelectStatement& block, const CteFrame* outer,
-                   bool subquery_expression = false) {
+  explicit Reach(PlannerTrace* trace)
+      : trace_(trace != nullptr && trace->WantsDecision("from_width") ? trace : nullptr) {}
+
+  Width Walk(const sql::SelectStatement& block, const CteFrame* outer,
+             bool subquery_expression = false) {
     static_assert(sql::kSelectStatementFields == 21, "revisit this walk");
     const CteFrame& frame = MakeFrame(block, outer);
-    std::size_t largest = block.from.size();
+    const auto count_block = next_block_++;
+    Width largest{.size = block.from.size()};
     // A compound's branches precede its own ORDER BY, LIMIT and OFFSET in query order.
     for (const sql::SetBranch& branch : block.set_operation) {
-      largest = std::max(largest, Walk(*branch.query, &frame, subquery_expression));
+      largest.Include(Walk(*branch.query, &frame, subquery_expression));
     }
     const auto index = blocks_.size();
+    if (largest.size == block.from.size()) {
+      largest.source = index;
+    }
     blocks_.push_back({.query = &block, .subquery_expression = subquery_expression});
     for (const sql::FromItem& item : block.from) {
       if (const auto* derived = std::get_if<sql::DerivedTable>(&item.source)) {
-        largest = std::max(largest, Walk(*derived->query, &frame));
+        largest.Include(Walk(*derived->query, &frame));
         continue;
       }
       const sql::TableRef* ref = item.table();
@@ -396,19 +458,29 @@ class Reach {
         // Check a CTE once but include its subtree at every reference, even
         // when a later one is inside a subquery expression. Walking the body
         // may rehash the map. References to its values survive a rehash.
-        const auto [entry, first] = max_from_.try_emplace(cte, 0);
+        const auto [entry, first] = max_from_.try_emplace(cte);
         auto& width = entry->second;
         if (first) {
           const auto declared = declared_in_.find(cte);
           width = Walk(*cte->query, declared == declared_in_.end() ? nullptr : declared->second);
         }
-        largest = std::max(largest, width);
+        largest.Include(width);
       }
     }
     EachSubqueryIn(block, [&](const sql::SubqueryExpr& s) {
-      largest = std::max(largest, Walk(*s.query, &frame, /*subquery_expression=*/true));
+      largest.Include(Walk(*s.query, &frame, /*subquery_expression=*/true));
     });
-    blocks_[index].max_from = largest;
+    blocks_[index].max_from = largest.size;
+    if (trace_ != nullptr) {
+      trace_->Decision("binding", "from_width", TraceOutcome::kApplied,
+                       largest.source == index ? "local" : "descendant",
+                       {{"count_block", count_block},
+                        {"block_index", index},
+                        {"local_from", block.from.size()},
+                        {"max_from", largest.size},
+                        {"source_block", largest.source},
+                        {"subquery", subquery_expression}});
+    }
     return largest;
   }
 
@@ -422,7 +494,7 @@ class Reach {
         trace->Decision(
             "binding", "cte_reachability", used ? TraceOutcome::kApplied : TraceOutcome::kSkipped,
             used ? "referenced" : "unused",
-            {{"block_index", i}, {"cte_index", j}, {"max_from", used ? reached->second : 0}});
+            {{"block_index", i}, {"cte_index", j}, {"max_from", used ? reached->second.size : 0}});
       }
     }
   }
@@ -443,7 +515,9 @@ class Reach {
   }
 
   std::vector<ReachableBlock> blocks_;
-  std::unordered_map<const sql::CommonTableExpr*, std::size_t> max_from_;
+  PlannerTrace* trace_;
+  std::size_t next_block_ = 0;
+  std::unordered_map<const sql::CommonTableExpr*, Width> max_from_;
   std::unordered_map<const sql::CommonTableExpr*, const CteFrame*> declared_in_;
   std::deque<CteFrame> frames_;
 };
@@ -452,9 +526,9 @@ class Reach {
 
 std::vector<ReachableBlock> ReachableBlocks(const sql::SelectStatement& block,
                                             PlannerTrace* trace) {
-  Reach reach;
+  Reach reach(trace);
   reach.Walk(block, nullptr);
-  if (trace != nullptr && trace->WantsDecisions()) {
+  if (trace != nullptr && trace->WantsDecision("cte_reachability")) {
     reach.TraceCtes(trace);
   }
   return reach.take();

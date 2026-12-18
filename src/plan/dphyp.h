@@ -51,7 +51,7 @@ struct DPhypPairs {
 
 [[nodiscard]] DPhypPairs DiscoverDPhypPairs(std::size_t vertices,
                                             std::span<const JoinHyperedge> graph,
-                                            std::size_t max_work);
+                                            std::size_t max_work, PlannerTrace* trace = nullptr);
 
 struct DPhypEntry {
   int64_t cost = -1;  // A saturated cost is valid. Only -1 means no plan.

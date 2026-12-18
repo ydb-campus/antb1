@@ -575,6 +575,10 @@ struct MemorySearch {
       // At least one key crosses, and the single-divisor estimate is
       // identical for every nonempty selection of those keys.
       crossing.push_back(0);
+      if (trace != nullptr) {
+        trace->Search("dphyp", "crossing_key", TraceOutcome::kSkipped, "uniform_domains",
+                      {{"left", a}, {"right", b}, {"representative", 0}});
+      }
       return;
     }
     IndependentKeys enforced;
@@ -585,7 +589,24 @@ struct MemorySearch {
       }
     }
     for (std::size_t i = 0; i < graph.keys.size(); ++i) {
-      if (graph.graph[i].Crosses(a, b) && enforced.Add(graph.keys[i])) {
+      if (!graph.graph[i].Crosses(a, b)) {
+        continue;
+      }
+      const auto& key = graph.keys[i];
+      const bool added = enforced.Add(key);
+      if (trace != nullptr && trace->WantsDecision("crossing_key")) {
+        trace->Search("dphyp", "crossing_key",
+                      added ? TraceOutcome::kApplied : TraceOutcome::kSkipped,
+                      added ? "independent" : "already_implied",
+                      {{"left", a},
+                       {"right", b},
+                       {"predicate", graph.graph[i].predicate().index},
+                       {"a_column", std::to_underlying(key.a_key)},
+                       {"b_column", std::to_underlying(key.b_key)},
+                       {"null_equal", key.null_equal},
+                       {"inferred", i >= graph.written_keys}});
+      }
+      if (added) {
         crossing.push_back(i);
       }
     }
@@ -595,6 +616,15 @@ struct MemorySearch {
                 std::span<const std::size_t> crossing) {
     if (result.work == price.limits.max_work) {
       result.status = DPhypStatus::kWorkLimit;
+      if (trace != nullptr) {
+        trace->Search("dphyp", "work_limit", TraceOutcome::kRejected, "orientation",
+                      {{"left", a},
+                       {"right", b},
+                       {"left_candidate", left.id},
+                       {"right_candidate", right.id},
+                       {"work", result.work},
+                       {"max_work", price.limits.max_work}});
+      }
       return false;
     }
     ++result.work;
@@ -617,7 +647,7 @@ struct MemorySearch {
 
   bool Visit(JoinMask a, JoinMask b, std::vector<std::size_t>& crossing) {
     if (memo[a].empty() || memo[b].empty()) {
-      TraceMissingChild(trace, a, b);
+      TraceMissingChild(trace, a, b, memo[a].empty(), memo[b].empty());
       return true;
     }
     ++result.pairs;
@@ -656,7 +686,8 @@ struct MemorySearch {
         return std::move(result);
       }
     }
-    const auto pairs = DiscoverDPhypPairs(relations.size(), price.g.graph, price.limits.max_work);
+    const auto pairs =
+        DiscoverDPhypPairs(relations.size(), price.g.graph, price.limits.max_work, trace);
     result.work = pairs.work;
     if (!pairs.complete) {
       result.status = DPhypStatus::kWorkLimit;
@@ -744,6 +775,9 @@ struct Winner {
                         {{"predicate", edge.predicate().index},
                          {"left", a},
                          {"right", b},
+                         {"a_column", std::to_underlying(key.a_key)},
+                         {"b_column", std::to_underlying(key.b_key)},
+                         {"null_equal", key.null_equal},
                          {"inferred", i >= g.written_keys}});
       }
       if (!independent) {

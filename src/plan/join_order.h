@@ -90,13 +90,15 @@ std::optional<std::size_t> FirstUnconnected(std::size_t relations, std::span<con
 //   5. Each step builds on its right input, unless that input's rows exceed its left input's
 //      estimate by more than `build_side_ratio` hundredths, when it builds on the left instead
 //      (JoinStep::build).
+// join_block identifies this inner block within the SELECT for trace consumers.
 // Edges that do not join two different relations below relations.size(), or a ratio below 100, are
 // a programming error.
 std::vector<JoinStep> OrderJoins(std::span<const JoinRelation> relations,
                                  std::span<const JoinEdge> edges,
                                  int64_t build_side_ratio = kBuildSideRatio,
                                  JoinOrderSearch search = JoinOrderSearch::kCost,
-                                 JoinCostInputs cost_inputs = {}, PlannerTrace* trace = nullptr);
+                                 JoinCostInputs cost_inputs = {}, PlannerTrace* trace = nullptr,
+                                 std::size_t join_block = 0);
 
 // The row-only cost of `steps`: the rows every one of its joins produces plus the rows
 // of its smaller input (the side a hash join holds), summed over its steps.

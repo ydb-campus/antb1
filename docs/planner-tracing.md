@@ -60,7 +60,9 @@ physical planning and execution. Inspect the phase to distinguish them.
 | Why did the comparison change? | `binding` | `number_kind`, `common_type`, `integer_range`, `move_guard`, `implied_list` |
 | Did arithmetic fold or stay for execution? | `arithmetic` | `constant_order`, `arithmetic_fold`, `identity` |
 | Which subquery did the binder build or reuse? | `binding` | `subquery_shape`, `subquery_kind`, `subquery_reuse`, `subquery_build` |
+| Why did expansion exceed the relation limit? | `binding` | `relation_expansion`, `relation_limit`, `from_width` |
 | Why that initial join order? | `binding` | `initial_order`, `component_order`, `dpccp_orientation`, `join_step`, `refine_build`, `rebind_dpccp` |
+| How did DPccp find and price each split? | `binding`, with `search` | `component_input`, `dpccp_neighbors`, `dpccp_pair`, `dpccp_candidate`, `independent_key` |
 | What supported the estimate? | `statistics` | `input_rows`, `column_domain`, `key_domains`, `overlap_scan`, `key_overlap` |
 | Which predicates reduced the count? | `statistics` | `selectivity`, `filter_factor`, `filter_rows`, `operator_rows` |
 | How many groups or join rows survived? | `statistics`, `cost` | `group_key`, `group_rows`, `subset_rows`, `join_rows`, `witness_rows`, `directed_rows` |
@@ -74,7 +76,9 @@ physical planning and execution. Inspect the phase to distinguish them.
 | Which joins and inputs were admitted? | `dphyp` | `join_shape`, `extraction`, `input_order`, `input_safety`, `scalar_proof`, `mark_dependency` |
 | Which rearrangements were legal? | `dphyp` | `rotation`, `eligibility`, `one_row_anchor`, `orientation` (search only) |
 | Which search ran and did it win? | `dphyp` | `enumerator`, `region` |
+| How far did enumeration get? | `dphyp`, with `search` | `destination`, `neighbor`, `grow`, `pair`, `work_limit` |
 | Where was an alternative lost? | `dphyp`, with `search` | `vertex`, `hyperedge`, `conflict`, `split`, `memo`, `evict`, `winner` |
+| Which equalities survived? | `dphyp`, with `search` | `crossing_key`, `reconstruct_key` |
 | What did the join cost? | `cost` | `build_side`, `work`, `inner_step`, `directed_build`, `directed_work` |
 | Did memory change the winner? | `cost` | `memory_bound`, `build_memory`, `probe_memory`, `peak_memory`, `memory_dominance`, `preference` |
 | Why did a partial aggregate move? | `placement` | `partial_legality`, `lookup_slice`, `grouping_width`, `partial_cost`, `exchange_aggregates` |
@@ -134,6 +138,36 @@ zero give three groups before the input row cap in `statistics.group_rows`.
 When `statistics.operator_rows` reports `evidence.node_id` of zero, the estimator received a root
 by reference and has no node link for it. The row estimate is still in the event.
 
+### Compare discovery and cost order
+
+Run this example with `--join-order dpccp --trace search` on the synthetic `edge.parquet` fixture as
+`t`. Repeat with `--join-order dphyp` and a fresh trace path to follow the post-unnesting search.
+
+```sql
+WITH s AS (SELECT i32 FROM t)
+SELECT a.i32 FROM s a JOIN s b ON a.i32 = b.i32 JOIN s c ON c.i32 = b.i32
+```
+
+The binder counts the body of `s` once. In `binding.relation_expansion`, the first reference (`cte`)
+and the two `cached_cte` references each add two relations, one for the reference and one for the
+table. The root's `expanded` reaches six. Its widest FROM has three entries. Use `from_width` to map
+the preflight ordinal `count_block` to `block_index` and find the widest block via `source_block`.
+If binding stops early, `relation_limit` identifies the enclosing block and the zero-based `slot` in
+its FROM list, branches or subqueries whose contribution took the running total over the limit.
+The nested body can be within the limit on its own. Follow `relation_expansion.child` to that body's
+`count_block`. A plain FROM item has `child = 0` because it has no body. A count of 257 means at least 257.
+
+DPccp can infer the third equality. Group records by attempt, `block_id`, `join_block` and `component`
+before comparing masks. For disconnected inputs, `component_input` maps each local bit to the orderer's
+input index. `dpccp_neighbors` separates excluded from available bits. Match the same `left_mask` and
+`right_mask` across these events.
+
+- `dpccp_pair` discovers (2, 4) first. `dpccp_candidate` prices (1, 2) first because it visits smaller
+  subsets first and breaks ties by the union mask. Both `discovery` and `order` start at zero.
+- For the full set, the candidates tie. `previous_left` and `previous_right` show that (1, 6) survives
+  both challenges. Follow `independent_key` in the chosen order to see which equalities already follow
+  from earlier keys. Ordinary and null-safe equalities have separate paths.
+
 ### Follow a region boundary
 
 Start at step 15 with `--trace decisions`. Match `dphyp.region` to the events in the same attempt, trial
@@ -176,6 +210,27 @@ directed operator bundle. The `predicate` on `rotation` or `mark_dependency` ins
 one condition. For two LEFT joins, `left_null_rejected` identifies the ordinary equality that
 rejects null padding. A residual that reads a mark needs the matching input of the producing
 join. Look for its `producer` and `required` mask in `mark_dependency`.
+
+### Find a missing DPhyp alternative
+
+Use `--trace search` in a single region. Start with the masks from `vertex` and `hyperedge`.
+
+1. `destination` compares the far endpoint `to` with `other` when building the cache for a source set.
+   Removing a superset only prunes growth. All predicates stay in the graph. `neighbor` identifies
+   forbidden endpoints and repeated seeds. A repeated seed is already available, so the planner skips
+   adding it again. `grow` records the bits added to the parent and the work charged so far.
+2. A `pair` with `incomplete_endpoint` can still grow. A crossing pair gets a zero-based `position`
+   in its size `bucket`. If a child has no plan, `split` reports `unsolved_child` with `missing_left`
+   and `missing_right`. For a budget stop, use `--trace-rule work_limit` to capture the first growth
+   or orientation the planner could not charge even when a full trace would fill up.
+3. For a directed split, match `operator` and both masks to `orientation`, including the reverse when
+   `tried_reverse` is set. Check the consumed operator masks, missing inputs or required witness.
+   With `live_witness`, `live` gives the inputs still needed by the first outstanding `consumer`.
+   A consumer of -1 means the region output needs them.
+4. For a memory-aware inner split, `crossing_key` checks whether the children and preceding keys
+   already imply an equality. With `uniform_domains`, key index zero stands in for the whole set
+   during pricing. This emits one record per priced split. Use `--trace-rule reconstruct_key` to see
+   just the predicates kept or omitted when rebuilding the tree.
 
 ### Explain a join order under a memory limit
 

@@ -26,9 +26,9 @@ can miss a covered site because its inputs never reached that decision.
 | rewrite | 27 | 0 | 0 |
 | place | 6 | 7 | 0 |
 | share | 27 | 0 | 0 |
-| order | 7 | 0 | 3 |
+| order | 10 | 0 | 0 |
 | cost | 15 | 0 | 0 |
-| search | 32 | 2 | 1 |
+| search | 35 | 0 | 0 |
 | physical | 31 | 0 | 0 |
 | run | 36 | 0 | 0 |
 | io | 1 | 0 | 8 |
@@ -109,7 +109,7 @@ survived. In particular, check `sharing.trial` and `planning.attempt` before ass
 | 12 | push_group_filters | rewrite.group_filter rewrite.key_transfer share.collect share.equivalence share.group share.result share.bounds share.protect |
 | 13 | prune | rewrite.scan rewrite.demand |
 | 14 | check_dependencies | - |
-| 15 | search_join_regions | search.entry search.skipped_regions search.traversal_safety search.keep_parent search.descent search.join_shape search.extraction search.mark_dependencies search.input_safety search.scalar_proof search.rotations search.eligibility search.one_row_anchors search.orientation search.inner_strategy cost.subset_rows cost.work cost.peak_memory cost.preference search.region_result search.barrier share.collect share.equivalence share.group share.result share.bounds share.protect |
+| 15 | search_join_regions | search.entry search.skipped_regions search.traversal_safety search.keep_parent search.descent search.join_shape search.extraction search.mark_dependencies search.input_safety search.scalar_proof search.rotations search.eligibility search.one_row_anchors search.orientation search.inner_graph search.inner_strategy search.discovery search.missing_child search.directed_split search.inner_memo cost.subset_rows cost.work cost.peak_memory cost.preference search.region_result search.barrier share.collect share.equivalence share.group share.result share.bounds share.protect |
 | 16 | prune | rewrite.scan rewrite.demand |
 | 17 | check_search | search.region_result place.defer bind.fallback |
 | 18 | exchange_aggregates | place.price place.width place.exchange cost.group_rows share.collect share.equivalence share.group share.result share.bounds share.protect |
@@ -130,7 +130,7 @@ survived. In particular, check `sharing.trial` and `planning.attempt` before ass
 | Site | Source | Rules | Status | Decision and remaining gap |
 | --- | --- | --- | --- | --- |
 | bind.support | plan/binder.cc#BindAndOptimize | binding.check_supported binding.check_block | covered | Reports statement support and the first failing clause or window check by block index. |
-| bind.reachability | plan/relation_count.cc#ReachableBlocks | binding.relation_limit binding.cte_reachability | covered | Reports relation limit checks before binding, then each reachable block’s referenced and unused CTEs by declaration index. |
+| bind.reachability | plan/relation_count.cc#ReachableBlocks | binding.relation_limit binding.relation_expansion binding.from_width binding.cte_reachability | covered | Links the preflight relation count to each reachable block, its widest FROM list and its referenced and unused CTEs by declaration index. |
 | bind.policy | plan/binder.cc#BindAndOptimize | binding.order_policy | covered | Distinguishes greedy, DPccp, post-unnesting search and direct binding behind a row limit. |
 | bind.discarded_order | plan/binder.cc#MayDiscardOrder | binding.discard_order | covered | Shows which subqueries or UNION ALL arms with literal outputs can lose their order under a row limit and which blocks are safe. |
 | bind.fallback | plan/binder.cc#BindAndOptimize | binding.rebind_dpccp binding.discard_attempt | covered | Reports the triggering stage and reason, discarded changes, trials and search limits. Summary traces can omit the detailed cause. |
@@ -301,15 +301,15 @@ survived. In particular, check `sharing.trial` and `planning.attempt` before ass
 
 | Site | Source | Rules | Status | Decision and remaining gap |
 | --- | --- | --- | --- | --- |
-| order.relation_limit | plan/relation_count.cc#Top | - | silent | Checks expanded reference counts against the relation limit and computes the widest reachable FROM list. Neither limiting block is identified. |
+| order.relation_limit | plan/relation_count.cc#Top | binding.relation_limit binding.relation_expansion binding.from_width | covered | Identifies the enclosing item whose contribution exceeded the limit, including repeated CTE charges. Links nested bodies to their counts and widest reachable FROM lists. |
 | order.infer_keys | plan/join_order.cc#InferJoinEdges | binding.equivalent_key | covered | Links written and inferred column pairs by equality class and join block. Identifies null-safe keys strengthened by ordinary equality. |
-| order.independent_keys | plan/join_graph.h#IndependentKeys | - | silent | Removes redundant equality keys separately for each null matching mode. Dropped keys are absent. |
+| order.independent_keys | plan/join_order.cc#OrderJoins | binding.independent_key | covered | Shows each retained or implied equality in the chosen order with its join block, component, step, edge, column pair and null matching mode. |
 | order.components | plan/join_order.cc#OrderJoins | binding.component_input binding.component_order | covered | Maps original inputs to local component positions and reports estimates, probe choice and ties. |
 | order.strategy | plan/join_order.cc#Order | binding.initial_order | covered | Reports binary orientation, deferred search, DPccp, greedy ordering or fallback with input and edge counts, the vertex limit and build ratio. |
 | order.greedy_start | plan/join_order.cc#Greedy | binding.greedy_probe | covered | Identifies the starting input and whether its row count is largest or unknown. |
 | order.greedy_step | plan/join_order.cc#Greedy | binding.greedy_candidate | covered | Reports disconnected inputs and each comparison against the smallest output estimate so far, grouped by step. |
-| order.dpccp_pairs | plan/join_order.cc#Solve | - | silent | Enumerates connected splits in a stable order. Excluded neighbors and the ordering that breaks ties are absent. |
-| order.dpccp_memo | plan/join_order.cc#Consider | binding.dpccp_candidate | covered | Reports the split masks, candidate and incumbent costs, first insertions, improvements, ties and losses. |
+| order.dpccp_pairs | plan/join_order.cc#Solve | binding.dpccp_neighbors binding.dpccp_pair | covered | Reports available and excluded neighbors and the order in which connected splits are discovered by component. Match the masks to dpccp_candidate for consideration order. |
+| order.dpccp_memo | plan/join_order.cc#Consider | binding.dpccp_candidate | covered | Reports consideration order, candidate and incumbent masks and costs, first insertions, improvements, ties and losses. |
 | order.dpccp_orientation | plan/join_order.cc#Emit | binding.dpccp_orientation | covered | Links the costed split to operand normalization, unknown probe handling and the executable build choice. |
 
 ## Cardinality, cost and memory
@@ -359,20 +359,20 @@ survived. In particular, check `sharing.trial` and `planning.attempt` before ass
 | --- | --- | --- | --- | --- |
 | search.strategy | plan/dphyp_trace.h#TraceDPhypInputs | dphyp.enumerator | covered | Reports the chosen strategy with work, entry, vertex and memory limits, batch size and build ratio. |
 | search.vertices | plan/dphyp_trace.h#TraceDPhypInputs | dphyp.vertex | covered | Maps each region mask to the input node and row estimate after renumbering, including unknown estimates. |
-| search.missing_child | plan/dphyp_trace.h#TraceMissingChild | dphyp.split | partial | Reports the two masks of a split without a legal child plan. It does not identify which child is missing. |
-| search.discovery | plan/dphyp.cc#Grow | - | silent | Uses minimal reachable far endpoints and charges subset expansion against the work budget. Redundant neighbors and the exact operation at exhaustion are absent. |
+| search.missing_child | plan/dphyp_trace.h#TraceMissingChild | dphyp.split | covered | Identifies the left and right masks and which children lack a legal plan in the work-only, memory-aware and directed searches. |
+| search.discovery | plan/dphyp.cc#Grow | dphyp.destination dphyp.neighbor dphyp.grow dphyp.pair dphyp.work_limit | covered | Explains far endpoint reduction, seed exclusions, subset growth charges and the position of each complete split in its size bucket. Identifies the first visit or orientation beyond the work budget. |
 | search.work_memo | plan/dphyp.cc#Retain | dphyp.memo | covered | Reports oriented splits, candidate and incumbent costs, insertions, improvements, ties, higher costs and entry limit failures. |
 | search.work_winner | plan/dphyp.cc#Solve | dphyp.winner | covered | Reports the final full-set split and winning work estimate. |
 | search.inner_graph | plan/inner_join_search.cc#TraceEdges | dphyp.input_order dphyp.hyperedge | covered | Maps extracted inputs to search ordinals before eligibility, then reports keys, null matching, domains and residual endpoints. Match column pairs with binding.equivalent_key to follow equality inference. |
 | search.residuals | plan/inner_join_search.cc#Collect | dphyp.residual_anchor | covered | Explains unsafe residuals and why constants or single-input predicates stay at their original split. |
 | search.inner_strategy | plan/inner_join_search.cc#SearchInnerRegion | cost.memory_bound cost.fixed_build cost.reprice | covered | Reports the bound for all orders, the proof for a fixed build and when work alone can rule out reconstruction. |
-| search.inner_memo | plan/inner_join_search.cc#Retain | dphyp.memo dphyp.evict | covered | Reports insertions, dominance, evictions and capacity failures with candidate links, build choice, rows, work, peak and retained bytes. |
+| search.inner_memo | plan/inner_join_search.cc#Retain | dphyp.memo dphyp.evict dphyp.crossing_key dphyp.work_limit | covered | Reports crossing key independence and uniform domains, work exhaustion, insertions, dominance, evictions and capacity failures with candidate links, build choice, rows, work and memory. |
 | search.inner_winner | plan/inner_join_search.cc#Solve | dphyp.winner | covered | Identifies the best memo entry with cost and peak. Follow cost.preference for comparisons between complete alternatives. |
 | search.inner_build | plan/inner_join_search.cc#Build | dphyp.reconstruct dphyp.reconstruct_key dphyp.reconstruct_residual cost.inner_step | covered | Reports key independence, placement at the first split covering each residual, executable build and repriced steps. |
 | search.directed_graph | plan/directed_join_search.cc#TraceEdges | dphyp.hyperedge dphyp.conflict | covered | Reports operator endpoints, reads, fixed right inputs, key count, residual presence and outstanding trigger and required masks. |
 | search.directed_proofs | plan/directed_join_search.cc#Prepare | cost.directed_proof | covered | Reports suppression across null padding, missing witness statistics, residual safety and connectivity. |
 | cost.witness_rows | plan/directed_join_search.cc#Survivors | cost.witness_rows cost.directed_rows cost.directed_work cost.broadcast_memory | covered | Shows the controlling witness key, coverage and null evidence, survivor and padded row estimates, work charges and broadcast storage. |
-| search.directed_split | plan/directed_join_search.cc#Combine | dphyp.split | partial | Reports consumed operators, missing inputs, illegal orientations and split or live witnesses. The exact failing implication or live consumer is absent. |
+| search.directed_split | plan/directed_join_search.cc#Combine | dphyp.split dphyp.work_limit | covered | Reports exhausted orientations, consumed operators, missing inputs, witness masks and the first live consumer or output. Match masks and operator with dphyp.orientation for failed implications. |
 | search.directed_memo | plan/directed_join_search.cc#Retain | dphyp.memo dphyp.evict | covered | Links retained, rejected and evicted candidates to their children with operator use, visibility, orientation, streaming state, rows, work and memory. |
 | search.directed_winner | plan/directed_join_search.cc#Solve | dphyp.winner | covered | Identifies the best memo entry with work and peak. Follow cost.preference for fit and work comparisons by candidate. |
 | search.directed_build | plan/directed_join_search.cc#Build | dphyp.reconstruct cost.directed_build | covered | Reports reversal, build restrictions and ratio decisions alongside the reconstructed operator, rows, cost and peak. |

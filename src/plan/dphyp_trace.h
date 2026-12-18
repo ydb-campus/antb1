@@ -37,10 +37,14 @@ inline void TraceDPhypInputs(PlannerTrace& trace, const JoinRegion& region,
 }
 
 // Discovery can reach a split even when a child has no legal plan.
-inline void TraceMissingChild(PlannerTrace* trace, JoinMask left, JoinMask right) {
+inline void TraceMissingChild(PlannerTrace* trace, JoinMask left, JoinMask right, bool missing_left,
+                              bool missing_right) {
   if (trace != nullptr) {
     trace->Search("dphyp", "split", TraceOutcome::kRejected, "unsolved_child",
-                  {{"left", left}, {"right", right}});
+                  {{"left", left},
+                   {"right", right},
+                   {"missing_left", missing_left},
+                   {"missing_right", missing_right}});
   }
 }
 

@@ -1,6 +1,7 @@
 #include "../relation_count.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <format>
 #include <optional>
 #include <string>
@@ -8,6 +9,7 @@
 
 #include <gtest/gtest.h>
 
+#include "antb1/common/narrow.h"
 #include "antb1/common/source_span.h"
 #include "antb1/sql/parser.h"
 
@@ -68,7 +70,25 @@ TEST(RelationCountTest, TracesCteReachabilityWithoutVisitingAnUnusedBody) {
       testing::MakeCatalog(), {.trace = &trace});
   trace.Finish(plan.ok());
   ASSERT_TRUE(plan.ok()) << plan.status();
-  EXPECT_NE(sink.Find("relation_limit", "within_limit"), nullptr);
+  const auto* limit = sink.Find("relation_limit", "within_limit");
+  ASSERT_NE(limit, nullptr);
+  EXPECT_EQ(testing::Fact(*limit, "expanded"), 4);
+  const auto* first = sink.Find("relation_expansion", "cte");
+  const auto* cached = sink.Find("relation_expansion", "cached_cte");
+  const auto* table = sink.Find("relation_expansion", "from_item");
+  ASSERT_NE(table, nullptr);
+  EXPECT_EQ(testing::Fact(*table, "count_block"), 1);
+  EXPECT_EQ(testing::Fact(*table, "child"), 0);
+  ASSERT_NE(first, nullptr);
+  ASSERT_NE(cached, nullptr);
+  EXPECT_EQ(testing::Fact(*first, "count_block"), 0);
+  EXPECT_EQ(testing::Fact(*first, "child"), 1);
+  EXPECT_EQ(testing::Fact(*first, "expanded"), 2);
+  EXPECT_EQ(testing::Fact(*cached, "child"), 1);
+  EXPECT_EQ(testing::Fact(*cached, "slot"), 1);
+  EXPECT_EQ(testing::Fact(*cached, "before"), 2);
+  EXPECT_EQ(testing::Fact(*cached, "added"), 2);
+  EXPECT_EQ(testing::Fact(*cached, "expanded"), 4);
   const auto* used = sink.Find("cte_reachability", "referenced");
   const auto* unused = sink.Find("cte_reachability", "unused");
   ASSERT_NE(used, nullptr);
@@ -79,6 +99,49 @@ TEST(RelationCountTest, TracesCteReachabilityWithoutVisitingAnUnusedBody) {
   EXPECT_EQ(unused->outcome, TraceOutcome::kSkipped);
   EXPECT_NE(sink.Find("discard_order", "too_few_inputs"), nullptr);
   EXPECT_NE(sink.Find("order_policy", "limit_barrier"), nullptr);
+}
+
+TEST(RelationCountTest, LinksTheWidestFromToAReusedCteAcrossCompoundBlocks) {
+  const auto stmt = sql::Parse(
+      "WITH source AS (SELECT a FROM p, q, r), unused AS (SELECT a FROM w, x, y, z) "
+      "SELECT a FROM source UNION ALL SELECT a FROM t WHERE EXISTS (SELECT a FROM source)");
+  ASSERT_TRUE(stmt.has_value());
+  const auto ordinary = ReachableBlocks(*stmt);
+  testing::TraceRecorder events;
+  PlannerTrace trace(events, {.rule = "from_width"});
+  trace.Start();
+  EXPECT_FALSE(RelationsExceedLimit(*stmt, &trace));
+  const auto blocks = ReachableBlocks(*stmt, &trace);
+  trace.Finish(true);
+  EXPECT_EQ(events.Find("relation_limit"), nullptr);
+  EXPECT_EQ(events.Find("relation_expansion"), nullptr);
+  EXPECT_EQ(events.Find("cte_reachability"), nullptr);
+  ASSERT_EQ(blocks.size(), 5U);
+  ASSERT_EQ(blocks.size(), ordinary.size());
+  std::size_t widths = 0;
+  std::vector<int64_t> by_count(blocks.size(), -1);
+  for (const auto& event : events.events) {
+    if (event.rule != "from_width") {
+      continue;
+    }
+    // Both arms and the EXISTS reach the same body at block index 1. The
+    // compound is checked last but entered first for the expansion count.
+    EXPECT_EQ(testing::Fact(event, "source_block"), 1);
+    EXPECT_EQ(testing::Fact(event, "max_from"), 3);
+    const auto count = Narrow<std::size_t>(testing::Fact(event, "count_block").value_or(5));
+    ASSERT_LT(count, by_count.size());
+    by_count[count] = testing::Fact(event, "block_index").value_or(-1);
+    if (count == 0) {
+      EXPECT_EQ(testing::Fact(event, "local_from"), 0);
+    }
+    ++widths;
+  }
+  EXPECT_EQ(widths, blocks.size());
+  EXPECT_EQ(by_count, (std::vector<int64_t>{4, 0, 1, 2, 3}));
+  for (std::size_t i = 0; i < blocks.size(); ++i) {
+    EXPECT_EQ(blocks[i].query, ordinary[i].query);
+    EXPECT_EQ(blocks[i].max_from, ordinary[i].max_from);
+  }
 }
 
 TEST(RelationCountTest, TracesFirstFailedCapabilityBeforeNameResolution) {
@@ -125,6 +188,8 @@ TEST(RelationCountTest, SummaryBindingKeepsNoTemporaryNodeIdentities) {
       {.trace = &trace});
   ASSERT_TRUE(plan.ok()) << plan.status();
   EXPECT_EQ(sink.Find("cte_reachability"), nullptr);
+  EXPECT_EQ(sink.Find("relation_expansion"), nullptr);
+  EXPECT_EQ(sink.Find("from_width"), nullptr);
   EXPECT_EQ(sink.Find("grouping_sets"), nullptr);
   EXPECT_EQ(sink.Find("bind_block"), nullptr);
   // A node from a separate statement gets the first available identity.
@@ -237,11 +302,63 @@ TEST(RelationCountTest, RejectsTheDoublingChainBehindASubquery) {
   const auto* refusal = sink.Find("relation_limit", "expanded_limit_exceeded");
   ASSERT_NE(refusal, nullptr);
   EXPECT_EQ(testing::Fact(*refusal, "limit"), kMaxRelations);
+  EXPECT_EQ(testing::Fact(*refusal, "expanded"), kMaxRelations + 1);
+  EXPECT_EQ(testing::Fact(*refusal, "count_block"), 0);
+  EXPECT_EQ(testing::Fact(*refusal, "slot"), 0);
+  const auto* subquery = sink.Find("relation_expansion", "subquery");
+  ASSERT_NE(subquery, nullptr);
+  EXPECT_EQ(subquery->outcome, TraceOutcome::kRejected);
+  EXPECT_EQ(testing::Fact(*subquery, "count_block"), 0);
+  EXPECT_EQ(testing::Fact(*subquery, "child"), 1);
+  EXPECT_EQ(testing::Fact(*subquery, "before"), 1);
+  EXPECT_EQ(testing::Fact(*subquery, "expanded"), kMaxRelations + 1);
   EXPECT_EQ(refusal->outcome, TraceOutcome::kRejected);
   const RelationOverflow overflow = over.value_or(RelationOverflow{});
   ASSERT_TRUE(overflow.span.has_value()) << "no FROM item holds the overflow";
   const SourceSpan span = overflow.span.value_or(SourceSpan{});
   EXPECT_EQ(sql.substr(span.offset, span.length), "IN");
+}
+
+TEST(RelationCountTest, StopsExpandingNestedSubqueriesAtTheFirstOverflow) {
+  // The first EXISTS costs two relations. The second cannot change the saturated count.
+  std::string sql = "SELECT 1 FROM (SELECT 1 FROM t1";
+  for (std::size_t i = 2; i < kMaxRelations; ++i) {
+    sql += std::format(", t{}", i);
+  }
+  sql += " WHERE EXISTS (SELECT 1 FROM u) AND EXISTS (SELECT 1 FROM v)) AS s";
+  const auto stmt = sql::Parse(sql);
+  ASSERT_TRUE(stmt.has_value()) << stmt.error().message;
+  EXPECT_EQ(CountRelations(*stmt), kMaxRelations + 1);
+  testing::TraceRecorder events;
+  PlannerTrace trace(events);
+  trace.Start();
+  const auto over = RelationsExceedLimit(*stmt, &trace);
+  trace.Finish(!over);
+  ASSERT_TRUE(over.has_value());
+  EXPECT_EQ(over.value_or(RelationOverflow{}).item, 0U);
+  std::size_t subqueries = 0;
+  for (const auto& event : events.events) {
+    if (event.rule != "relation_expansion") {
+      continue;
+    }
+    EXPECT_NE(testing::Fact(event, "count_block"), 3) << "the second body was visited";
+    if (event.reason == "subquery") {
+      ++subqueries;
+      EXPECT_EQ(event.outcome, TraceOutcome::kRejected);
+      EXPECT_EQ(testing::Fact(event, "count_block"), 1);
+      EXPECT_EQ(testing::Fact(event, "slot"), 0);
+      EXPECT_EQ(testing::Fact(event, "before"), kMaxRelations - 1);
+      EXPECT_EQ(testing::Fact(event, "expanded"), kMaxRelations + 1);
+    }
+  }
+  EXPECT_EQ(subqueries, 1U);
+  const auto* derived = events.Find("relation_expansion", "derived");
+  ASSERT_NE(derived, nullptr);
+  EXPECT_EQ(testing::Fact(*derived, "child"), 1);
+  const auto* limit = events.Find("relation_limit", "expanded_limit_exceeded");
+  ASSERT_NE(limit, nullptr);
+  EXPECT_EQ(testing::Fact(*limit, "count_block"), 0);
+  EXPECT_EQ(testing::Fact(*limit, "slot"), 0);
 }
 
 // A FROM item still wins when it crosses the limit first, even with a subquery in the same block:
@@ -443,8 +560,19 @@ TEST(RelationCountTest, ReportsTheItemOfACompoundsBlockThatCrossesTheLimit) {
   }
   auto stmt = sql::Parse(sql);
   ASSERT_TRUE(stmt.has_value()) << stmt.error().message;
-  const auto over = RelationsExceedLimit(*stmt);
+  testing::TraceRecorder events;
+  PlannerTrace trace(events, {.rule = "relation_limit"});
+  trace.Start();
+  const auto over = RelationsExceedLimit(*stmt, &trace);
+  trace.Finish(!over);
   ASSERT_TRUE(over.has_value());
+  const auto* refusal = events.Find("relation_limit", "expanded_limit_exceeded");
+  ASSERT_NE(refusal, nullptr);
+  EXPECT_EQ(testing::Fact(*refusal, "count_block"), 2);
+  EXPECT_EQ(testing::Fact(*refusal, "slot"), 56);
+  EXPECT_EQ(testing::Fact(*refusal, "expanded"), 257);
+  EXPECT_EQ(testing::Fact(*refusal, "from_item"), 0);
+  EXPECT_EQ(events.Find("relation_expansion"), nullptr);
   const SourceSpan span = over.value_or(RelationOverflow{}).span.value_or(SourceSpan{});
   EXPECT_EQ(sql.substr(span.offset, span.length), ",") << "the 257th item: u57's comma";
   EXPECT_EQ(sql.substr(span.offset, 5), ", u57");
