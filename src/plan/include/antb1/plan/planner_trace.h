@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <concepts>
 #include <cstddef>
@@ -8,6 +9,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -114,6 +116,7 @@ class PlannerTrace {
   void EndTrial(bool retained);
   void SetRegion(uint64_t id) { scope_.region_id = id; }
   [[nodiscard]] bool WantsDecisions() const { return options_.level != TraceLevel::kSummary; }
+  [[nodiscard]] bool WantsStorage() const;
   // Check filters before looking up identities or building optional decision evidence.
   [[nodiscard]] bool WantsDecision(std::string_view rule) const {
     return WantsDecisions() && Selected(rule);
@@ -156,6 +159,7 @@ class PlannerTrace {
   void Skip(int step, const LogicalNodePtr& root, std::string_view reason);
 
  private:
+  friend class StorageTrace;
   using Clock = std::chrono::steady_clock;
   struct Identity {
     uint64_t id = 0;
@@ -189,6 +193,28 @@ class PlannerTrace {
   // plan's lifetime. Snapshot records form a DAG keyed by these IDs.
   using WeakNode = std::weak_ptr<const LogicalNode>;
   std::map<WeakNode, Identity, std::owner_less<>> nodes_;
+};
+
+// Workers retain only static labels and numeric observations. The owner reads the buffer
+// on the session thread once all of the workers have finished.
+struct RecordedDecision {
+  std::string_view phase;
+  std::string_view rule;
+  TraceOutcome outcome;
+  std::string_view reason;
+  std::vector<TraceNumber> evidence;
+  uint64_t occurrences = 1;
+};
+
+struct TraceChoices {
+  std::string selected_rule;
+  std::vector<RecordedDecision> decisions;
+  std::atomic<uint64_t> dropped{0};
+  void Record(std::string_view phase, std::string_view rule, TraceOutcome outcome,
+              std::string_view reason, PlannerTrace::Facts facts) noexcept;
+
+ private:
+  std::mutex mutex_;
 };
 
 }  // namespace antb1::plan

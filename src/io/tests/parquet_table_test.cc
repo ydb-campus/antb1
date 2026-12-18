@@ -9,10 +9,13 @@
 #include <arrow/io/file.h>
 #include <gtest/gtest.h>
 #include <parquet/arrow/writer.h>
+#include <parquet/properties.h>
+#include <parquet/types.h>
 
 #include "antb1/plan/types.h"
 
 #include "../unfit_annotation.h"
+#include "trace_test_util.h"
 
 namespace antb1::io {
 namespace {
@@ -65,6 +68,79 @@ TEST_F(ParquetTableTest, OpensSingleFileWithRowCount) {
   EXPECT_EQ((*table)->exact_row_count(), 7);
   EXPECT_EQ((*table)->schema()->num_fields(), 2);
   EXPECT_EQ((*table)->schema()->field(1)->type()->id(), arrow::Type::UINT16);
+}
+
+TEST_F(ParquetTableTest, TracesRangeAndDistinctDecisionsIndependently) {
+  const auto table = ParquetTable::Open({Write("private.parquet", 5, /*with_extra=*/true)});
+  ASSERT_TRUE(table.ok()) << table.status().ToString();
+  TraceRecorder sink;
+  plan::PlannerTrace trace(sink);
+  trace.Start();
+  const auto traced = (*table)->WithTrace(std::make_shared<plan::StorageTrace>(trace, 7));
+  EXPECT_TRUE(traced->part_stats(1, 0).has_value());
+  EXPECT_FALSE(traced->part_stats(1, 2).has_value());
+  EXPECT_FALSE(traced->part_stats(2, 0).has_value());
+  // parquet-cpp writes bounds but omits distinct counts.
+  EXPECT_FALSE(traced->part_distinct_count(1, 0).has_value());
+  EXPECT_FALSE(traced->part_distinct_count(1, -1).has_value());
+  trace.Finish(true);
+
+  const auto* bounds = sink.Find("range_stats", "valid_bounds");
+  ASSERT_NE(bounds, nullptr);
+  EXPECT_EQ(bounds->outcome, plan::TraceOutcome::kApplied);
+  EXPECT_EQ(Fact(*bounds, "table_id"), 7);
+  EXPECT_EQ(Fact(*bounds, "part"), 1);
+  EXPECT_EQ(Fact(*bounds, "field"), 0);
+  EXPECT_FALSE(Fact(*bounds, "min").has_value());
+  EXPECT_FALSE(Fact(*bounds, "max").has_value());
+  EXPECT_NE(sink.Find("range_stats", "incomparable_type"), nullptr);
+  EXPECT_NE(sink.Find("range_stats", "invalid_coordinate"), nullptr);
+  const auto* missing = sink.Find("distinct_stats", "missing_distinct_count");
+  ASSERT_NE(missing, nullptr);
+  EXPECT_EQ(missing->outcome, plan::TraceOutcome::kSkipped);
+  EXPECT_EQ(Fact(*missing, "leaf"), 0);
+  EXPECT_NE(sink.Find("distinct_stats", "invalid_coordinate"), nullptr);
+}
+
+TEST_F(ParquetTableTest, DistinguishesAllNullUnsafeDecimalAndMissingStatistics) {
+  arrow::Int64Builder empty;
+  arrow::Decimal128Builder decimal(arrow::decimal128(38, 0));
+  ASSERT_TRUE(empty.AppendNull().ok());
+  ASSERT_TRUE(decimal.Append(arrow::Decimal128(-123)).ok());
+  const auto data =
+      arrow::Table::Make(arrow::schema({arrow::field("a", arrow::int64()),
+                                        arrow::field("b", arrow::decimal128(38, 0))}),
+                         {empty.Finish().ValueOrDie(), decimal.Finish().ValueOrDie()});
+  TraceRecorder sink;
+  plan::PlannerTrace trace(sink);
+  trace.Start();
+  for (const bool with_stats : {true, false}) {
+    const auto path = (dir_ / (with_stats ? "stats.parquet" : "bare.parquet")).string();
+    const auto out = arrow::io::FileOutputStream::Open(path).ValueOrDie();
+    parquet::WriterProperties::Builder properties;
+    if (!with_stats) {
+      properties.disable_statistics();
+    }
+    ASSERT_TRUE(
+        parquet::arrow::WriteTable(*data, arrow::default_memory_pool(), out, 1, properties.build())
+            .ok());
+    ASSERT_TRUE(out->Close().ok());
+    const auto table = ParquetTable::Open({path});
+    ASSERT_TRUE(table.ok()) << table.status().ToString();
+    const auto traced =
+        (*table)->WithTrace(std::make_shared<plan::StorageTrace>(trace, with_stats ? 1 : 2));
+    EXPECT_EQ(traced->part_stats(0, 0).has_value(), with_stats);
+    EXPECT_FALSE(traced->part_stats(0, 1).has_value());
+    EXPECT_FALSE(traced->part_distinct_count(0, 0).has_value());
+  }
+  trace.Finish(true);
+  EXPECT_NE(sink.Find("range_stats", "all_null"), nullptr);
+  const auto* decimal_skip = sink.Find("range_stats", "unsafe_decimal_storage");
+  ASSERT_NE(decimal_skip, nullptr);
+  EXPECT_EQ(Fact(*decimal_skip, "decimal_physical"),
+            static_cast<int>(parquet::Type::FIXED_LEN_BYTE_ARRAY));
+  EXPECT_NE(sink.Find("range_stats", "no_statistics"), nullptr);
+  EXPECT_NE(sink.Find("distinct_stats", "no_statistics"), nullptr);
 }
 
 TEST_F(ParquetTableTest, GlobSumsRowsInSortedOrder) {

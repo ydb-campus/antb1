@@ -32,6 +32,7 @@
 
 #include "antb1/plan/binder.h"
 #include "antb1/plan/join_search_details.h"
+#include "antb1/plan/planner_trace.h"
 #include "antb1/plan/shared_sub_plans.h"
 #include "antb1/plan/sql_status.h"
 #include "antb1/plan/types.h"
@@ -2089,8 +2090,19 @@ TEST(Session, ADictionaryPredicateOnAFileWithNoEncodingStats) {
   ASSERT_EQ(sum->length(), 1);
   EXPECT_EQ(sum->Value(0), 49'995'000);
 
-  const auto profile = session->ExplainAnalyze(sql);
+  struct DictionaryTrace final : plan::PlannerTraceSink {
+    bool proved = false;
+    void OnEvent(const plan::TraceEvent& event) override {
+      if (event.run_id != 0 && event.phase == "storage" && event.rule == "dictionary" &&
+          event.outcome == plan::TraceOutcome::kApplied && event.reason == "metadata_proof") {
+        proved = true;
+      }
+    }
+  } sink;
+  plan::PlannerTrace trace(sink, {.rule = "dictionary"});
+  const auto profile = session->ExplainAnalyze(sql, &trace);
   ASSERT_TRUE(profile.ok()) << profile.status().ToString();
+  EXPECT_TRUE(sink.proved) << "required encodings supplied the proof when Arrow declined";
   ASSERT_NE(profile->root, nullptr);
   const exec::ProfileNode* scan = FindNode(*profile->root, "Scan");
   ASSERT_NE(scan, nullptr);

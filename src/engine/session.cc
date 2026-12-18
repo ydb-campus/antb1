@@ -4,11 +4,13 @@
 #include <atomic>
 #include <chrono>
 #include <format>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include <arrow/api.h>
 #include <arrow/compute/api.h>
@@ -27,6 +29,7 @@
 #include "antb1/plan/optimizer.h"
 #include "antb1/plan/planner_trace.h"
 #include "antb1/plan/sql_status.h"
+#include "antb1/plan/storage_trace.h"
 #include "antb1/sql/parser.h"
 
 #include "memory_fallback.h"
@@ -38,15 +41,136 @@ namespace {
 using Clock = std::chrono::steady_clock;
 using plan::TraceOutcome;
 
+io::ParquetTableOptions TableOptions(const SessionOptions& options, const io::ParquetTable& probe,
+                                     plan::StorageTrace* trace = nullptr, bool registered = false) {
+  io::ParquetTableOptions table_options;
+  const bool report = trace != nullptr && trace->WantsDecision("override");
+  if (report && options.default_overrides.empty()) {
+    trace->Decision("storage", "override", TraceOutcome::kSkipped, "no_defaults");
+  }
+  const auto& fields = probe.schema()->fields();
+  for (std::size_t i = 0; i < options.default_overrides.size(); ++i) {
+    // One default can match several fields. Reopen once and apply it to every match.
+    const auto& [column, type] = options.default_overrides[i];
+    const std::string wanted = plan::AsciiLower(column);
+    bool present = false;
+    for (std::size_t field = 0; field < fields.size(); ++field) {
+      if (plan::AsciiLower(fields[field]->name()) != wanted) {
+        continue;
+      }
+      present = true;
+      if (!report) {
+        break;
+      }
+      trace->Decision(
+          "storage", "override", TraceOutcome::kApplied, registered ? "registered_match" : "reopen",
+          {{"default_index", i}, {"field", field}, {"target_type", std::to_underlying(type.id())}});
+    }
+    if (report && !present) {
+      trace->Decision(
+          "storage", "override", TraceOutcome::kSkipped, "missing_field",
+          {{"default_index", i}, {"field", -1}, {"target_type", std::to_underlying(type.id())}});
+    }
+    if (present) {
+      table_options.overrides.push_back(io::ColumnOverride{.column = column, .type = type});
+    }
+  }
+  return table_options;
+}
+
+arrow::Result<std::shared_ptr<io::ParquetTable>> OpenParquet(const SessionOptions& options,
+                                                             const std::vector<std::string>& paths,
+                                                             plan::StorageTrace* trace = nullptr) {
+  ARROW_ASSIGN_OR_RAISE(auto probe, io::ParquetTable::Open(paths));
+  auto table_options = TableOptions(options, *probe, trace);
+  if (table_options.overrides.empty()) {
+    return probe;
+  }
+  auto reopened = io::ParquetTable::Open(paths, table_options);
+  if (!reopened.ok() && trace != nullptr) {
+    trace->Decision("storage", "override", TraceOutcome::kFailed, "reopen_failed",
+                    {{"status", static_cast<int>(reopened.status().code())}});
+  }
+  return reopened;
+}
+
+// Only wrap a table on its first lookup. Preserve identity across aliases and replans without
+// attaching a caller's trace to the session catalog. Path references keep their usual fresh Open.
+class StorageTables {
+ public:
+  explicit StorageTables(plan::PlannerTrace& trace) : trace_(trace) {}
+
+  plan::Catalog View(const Session& session) {
+    return plan::Catalog(
+        [this, &session](const std::string& path) -> arrow::Result<std::shared_ptr<plan::Table>> {
+          const auto storage = NewTrace();
+          ARROW_ASSIGN_OR_RAISE(auto table, OpenParquet(session.options(), {path}, storage.get()));
+          return table->WithTrace(storage);
+        },
+        [this, &session](std::string_view name) -> std::shared_ptr<plan::Table> {
+          // Session registers only Parquet tables.
+          const auto original =
+              std::static_pointer_cast<io::ParquetTable>(session.catalog().Find(name));
+          if (!original) {
+            return nullptr;
+          }
+          auto& view = views_[original.get()];
+          if (!view) {
+            const auto storage = NewTrace();
+            // Registration preceded the statement. Replay just the name matches against
+            // the unchanged field names, without opening a file or reading its footer.
+            if (storage->WantsDecision("override")) {
+              TableOptions(session.options(), *original, storage.get(), /*registered=*/true);
+            }
+            view = original->WithTrace(storage);
+          }
+          return view;
+        });
+  }
+
+  void BeginDrain() {
+    for (const auto& table : tables_) {
+      table->BeginDrain();
+    }
+  }
+  void EndDrain() {
+    for (const auto& table : tables_) {
+      table->EndDrain(trace_);
+    }
+  }
+
+ private:
+  std::shared_ptr<plan::StorageTrace> NewTrace() {
+    return tables_.emplace_back(std::make_shared<plan::StorageTrace>(trace_, tables_.size() + 1));
+  }
+
+  plan::PlannerTrace& trace_;
+  std::vector<std::shared_ptr<plan::StorageTrace>> tables_;
+  std::map<const io::ParquetTable*, std::shared_ptr<io::ParquetTable>> views_;
+};
+
+struct Statement {
+  const plan::Catalog& catalog;
+  StorageTables* tables = nullptr;
+};
+
 // The top-level boundary owns the trace across early Arrow returns, replanning and retries.
 // Error statuses remain the caller's. Trace failures carry only stable codes.
 template <class Run>
-auto Traced(plan::PlannerTrace* trace, Run run) {
+auto Traced(const Session& session, plan::PlannerTrace* trace, Run run) {
   if (trace == nullptr) {
-    return run();
+    return run(Statement{.catalog = session.catalog()});
   }
   trace->Start();
-  auto result = run();
+  const auto observe = [&] {
+    if (!trace->WantsStorage()) {
+      return run(Statement{.catalog = session.catalog()});
+    }
+    StorageTables tables(*trace);
+    const auto catalog = tables.View(session);
+    return run(Statement{.catalog = catalog, .tables = &tables});
+  };
+  auto result = observe();
   trace->Finish(result.ok());
   return result;
 }
@@ -74,7 +198,8 @@ arrow::Result<std::unique_ptr<exec::Operator>> PreparePhysical(const plan::Logic
 arrow::Result<std::shared_ptr<arrow::Table>> ExecutePhysical(const plan::LogicalPlan& logical,
                                                              const exec::ExecContext& ctx,
                                                              exec::ProfileNode* profile,
-                                                             plan::PlannerTrace* trace) {
+                                                             plan::PlannerTrace* trace,
+                                                             StorageTables* tables) {
   ARROW_ASSIGN_OR_RAISE(auto op, PreparePhysical(logical, profile, trace));
   if (trace == nullptr) {
     return exec::Drain(*op, ctx);
@@ -106,9 +231,15 @@ arrow::Result<std::shared_ptr<arrow::Table>> ExecutePhysical(const plan::Logical
     run.multi_part_grouping_used = &groups;
     run.shared_candidates_used = &candidates;
   }
+  if (tables != nullptr) {
+    tables->BeginDrain();
+  }
   auto result = exec::Drain(*op, run);
   const auto elapsed =
       std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
+  if (tables != nullptr) {
+    tables->EndDrain();
+  }
   if (track) {
     const bool any = probe || composite || window || sets || lookup || groups || candidates;
     if (any) {
@@ -137,34 +268,6 @@ arrow::Result<std::shared_ptr<arrow::Table>> ExecutePhysical(const plan::Logical
     operators->Executed(*profile, result.ok());
   }
   return result;
-}
-
-io::ParquetTableOptions TableOptions(const SessionOptions& options,
-                                     const std::shared_ptr<io::ParquetTable>& probe) {
-  io::ParquetTableOptions table_options;
-  for (const auto& [column, type] : options.default_overrides) {
-    // Only apply session-wide overrides to tables that have the column (ASCII case-insensitive).
-    const std::string wanted = plan::AsciiLower(column);
-    const bool present =
-        probe && std::ranges::any_of(probe->schema()->fields(), [&](const auto& field) {
-          return plan::AsciiLower(field->name()) == wanted;
-        });
-    if (present) {
-      table_options.overrides.push_back(io::ColumnOverride{.column = column, .type = type});
-    }
-  }
-  return table_options;
-}
-
-arrow::Result<std::shared_ptr<plan::Table>> OpenParquet(const SessionOptions& options,
-                                                        const std::vector<std::string>& paths) {
-  ARROW_ASSIGN_OR_RAISE(auto probe, io::ParquetTable::Open(paths));
-  auto table_options = TableOptions(options, probe);
-  if (table_options.overrides.empty()) {
-    return probe;
-  }
-  ARROW_ASSIGN_OR_RAISE(auto table, io::ParquetTable::Open(paths, table_options));
-  return table;
 }
 
 // What the session tells the binder about the plan to choose (ADR 0026). Session::Make validated
@@ -310,7 +413,7 @@ arrow::Result<QueryResult> Session::Execute(std::string_view sql,
                                             plan::JoinSearchStats* join_search_stats,
                                             plan::JoinSearchDetails* join_search_details,
                                             plan::PlannerTrace* trace) {
-  return Traced(trace, [&] -> arrow::Result<QueryResult> {
+  return Traced(*this, trace, [&](Statement statement) -> arrow::Result<QueryResult> {
     QueryResult result;
     memory_->ResetPeak();
     plan::LogicalPlan fallback;
@@ -323,8 +426,8 @@ arrow::Result<QueryResult> Session::Execute(std::string_view sql,
       *join_search_stats = {};
       options.join_search_stats = join_search_stats;
     }
-    ARROW_ASSIGN_OR_RAISE(auto logical,
-                          ParseAndBind(sql, catalog_, options, &result.timings, &fallback));
+    ARROW_ASSIGN_OR_RAISE(
+        auto logical, ParseAndBind(sql, statement.catalog, options, &result.timings, &fallback));
     const auto t0 = Clock::now();
     result.memory = memory_;
     auto run = [&](const plan::LogicalPlan& chosen, std::atomic<bool>* speculative_memory_used)
@@ -346,9 +449,10 @@ arrow::Result<QueryResult> Session::Execute(std::string_view sql,
       if (ProfileDecisions(trace)) {
         profile.emplace(true, trace->selected_rule());
       }
-      return ExecutePhysical(chosen, ctx, profile ? &*profile : nullptr, trace);
+      return ExecutePhysical(chosen, ctx, profile ? &*profile : nullptr, trace, statement.tables);
     };
-    ARROW_ASSIGN_OR_RAISE(auto table, RunStatement(logical, fallback, sql, catalog_, options, run));
+    ARROW_ASSIGN_OR_RAISE(auto table,
+                          RunStatement(logical, fallback, sql, statement.catalog, options, run));
     for (const auto& col : logical.output) {
       result.names.push_back(col.name);
       result.types.push_back(col.type);
@@ -361,27 +465,28 @@ arrow::Result<QueryResult> Session::Execute(std::string_view sql,
 }
 
 arrow::Result<std::string> Session::Explain(std::string_view sql, plan::PlannerTrace* trace) {
-  return Traced(trace, [&] -> arrow::Result<std::string> {
+  return Traced(*this, trace, [&](Statement statement) -> arrow::Result<std::string> {
     plan::LogicalPlan fallback;
-    ARROW_ASSIGN_OR_RAISE(auto logical,
-                          ParseAndBind(sql, catalog_, BindOptionsOf(options_, memory_.get(), trace),
-                                       nullptr, &fallback));
+    ARROW_ASSIGN_OR_RAISE(auto logical, ParseAndBind(sql, statement.catalog,
+                                                     BindOptionsOf(options_, memory_.get(), trace),
+                                                     nullptr, &fallback));
     return plan::Explain(logical);
   });
 }
 
 arrow::Result<std::string> Session::ExplainPhysical(std::string_view sql,
                                                     plan::PlannerTrace* trace) {
-  return Traced(trace, [&] -> arrow::Result<std::string> {
+  return Traced(*this, trace, [&](Statement statement) -> arrow::Result<std::string> {
     plan::LogicalPlan fallback;
-    ARROW_ASSIGN_OR_RAISE(auto logical,
-                          ParseAndBind(sql, catalog_, BindOptionsOf(options_, memory_.get(), trace),
-                                       nullptr, &fallback));
+    ARROW_ASSIGN_OR_RAISE(auto logical, ParseAndBind(sql, statement.catalog,
+                                                     BindOptionsOf(options_, memory_.get(), trace),
+                                                     nullptr, &fallback));
     exec::ProfileNode root(ProfileDecisions(trace),
                            trace ? trace->selected_rule() : std::string_view{});
-    // The operator tree is built and dropped: it is the plan-time build of the plan that names
-    // every node and records what the planner decided (physical_planner.cc's Builder), and nothing
-    // here opens a part or reserves a buffer.
+    // The operator tree is built and dropped: it is the plan-time build of the plan
+    // that names every node and records what the planner decided
+    // (physical_planner.cc's Builder), and nothing here opens a part or reserves a
+    // buffer.
     ARROW_ASSIGN_OR_RAISE(const std::unique_ptr<exec::Operator> op,
                           PreparePhysical(logical, &root, trace));
     if (ProfileDecisions(trace)) {
@@ -393,11 +498,12 @@ arrow::Result<std::string> Session::ExplainPhysical(std::string_view sql,
 
 arrow::Result<QueryProfile> Session::ExplainAnalyze(std::string_view sql,
                                                     plan::PlannerTrace* trace) {
-  return Traced(trace, [&] -> arrow::Result<QueryProfile> {
+  return Traced(*this, trace, [&](Statement statement) -> arrow::Result<QueryProfile> {
     memory_->ResetPeak();
     plan::LogicalPlan fallback;
     auto options = BindOptionsOf(options_, memory_.get(), trace);
-    ARROW_ASSIGN_OR_RAISE(auto logical, ParseAndBind(sql, catalog_, options, nullptr, &fallback));
+    ARROW_ASSIGN_OR_RAISE(auto logical,
+                          ParseAndBind(sql, statement.catalog, options, nullptr, &fallback));
     QueryProfile profile;
     profile.output = plan::ExplainOutput(logical);
     profile.threads = options_.threads;
@@ -418,11 +524,12 @@ arrow::Result<QueryProfile> Session::ExplainAnalyze(std::string_view sql,
                             .encoded_lookup_used = speculative_memory_used,
                             .multi_part_grouping_used = speculative_memory_used,
                             .shared_candidates_used = speculative_memory_used};
-      ARROW_ASSIGN_OR_RAISE(auto table, ExecutePhysical(chosen, ctx, profile.root.get(), trace));
+      ARROW_ASSIGN_OR_RAISE(
+          auto table, ExecutePhysical(chosen, ctx, profile.root.get(), trace, statement.tables));
       return table->num_rows();
     };
     ARROW_ASSIGN_OR_RAISE(profile.rows,
-                          RunStatement(logical, fallback, sql, catalog_, options, run));
+                          RunStatement(logical, fallback, sql, statement.catalog, options, run));
     profile.time = Clock::now() - t0;
     profile.peak_memory = memory_->max_memory();
     return profile;

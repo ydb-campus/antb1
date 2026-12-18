@@ -27,6 +27,7 @@
 #include <parquet/types.h>
 
 #include "antb1/common/narrow.h"
+#include "antb1/plan/storage_trace.h"
 
 namespace antb1::io {
 namespace {
@@ -341,10 +342,28 @@ class FilteredScanReader final : public arrow::RecordBatchReader {
       state.reader = string_column ? row_group_->ColumnWithExposeEncoding(
                                          state.column.leaf, parquet::ExposedEncoding::DICTIONARY)
                                    : row_group_->Column(state.column.leaf);
+      const bool exposed = string_column && state.reader->GetExposedEncoding() ==
+                                                parquet::ExposedEncoding::DICTIONARY;
       state.dictionary =
-          string_column &&
-          (state.reader->GetExposedEncoding() == parquet::ExposedEncoding::DICTIONARY ||
+          exposed ||
+          (string_column &&
            EveryDataPageIsDictionary(*row_group_->metadata()->ColumnChunk(state.column.leaf)));
+      if (segment_.trace && segment_.trace->WantsDecision("dictionary")) {
+        auto outcome = plan::TraceOutcome::kApplied;
+        std::string_view reason = exposed ? "arrow_exposed" : "metadata_proof";
+        if (!string_column) {
+          outcome = plan::TraceOutcome::kSkipped;
+          reason = "fixed_width";
+        } else if (!state.dictionary) {
+          outcome = plan::TraceOutcome::kRejected;
+          reason = "plain_required";
+        }
+        segment_.trace->Decision("storage", "dictionary", outcome, reason,
+                                 {{"part", segment_.part},
+                                  {"file", segment_.file},
+                                  {"leaf", state.column.leaf},
+                                  {"returned", state.returned}});
+      }
       state.max_def =
           segment_.metadata->schema()->Column(state.column.leaf)->max_definition_level();
     }
@@ -373,6 +392,29 @@ class FilteredScanReader final : public arrow::RecordBatchReader {
     return arrow::Status::OK();
   }
 
+  // Only returned columns outside the filter are payload. A batch that loses all rows skips
+  // those columns, even when the caller requested positions or mapped values.
+  void TraceReadStrategy(std::span<const int> filtered, bool empty, bool mapped) const {
+    const auto payload =
+        returned_ - std::ranges::count_if(filtered, [this](int slot) { return slot < returned_; });
+    std::string_view reason = "predicate_first";
+    if (empty) {
+      reason = payload > 0 ? "skip_payload" : "no_matches";
+    } else if (positions_) {
+      reason = "emit_positions";
+    } else if (mapped) {
+      reason = "map_values";
+    }
+    segment_.trace->Decision("storage", "read_strategy", plan::TraceOutcome::kApplied, reason,
+                             {{"part", segment_.part},
+                              {"file", segment_.file},
+                              {"filter_columns", filtered.size()},
+                              {"returned_columns", returned_},
+                              {"payload_columns", payload},
+                              {"positions", positions_},
+                              {"mapped", mapped}});
+  }
+
   // The next `rows` rows, from row `first` of the row group on: the filter's columns first, then
   // the rows that pass of every column; nullptr when none passes.
   arrow::Result<std::shared_ptr<arrow::RecordBatch>> ReadBatch(int64_t rows, int64_t first) {
@@ -386,7 +428,8 @@ class FilteredScanReader final : public arrow::RecordBatchReader {
     std::vector<std::unique_ptr<Candidates>> candidates(columns_.size());
     std::vector<std::shared_ptr<arrow::Array>> whole(columns_.size());
     std::shared_ptr<arrow::Array> mapped;
-    for (const int position : filter_->columns()) {
+    const auto& filtered = filter_->columns();
+    for (const int position : filtered) {
       const auto p = static_cast<std::size_t>(position);
       ColumnState& state = columns_[p];
       const int index = filter_index_[p];
@@ -409,6 +452,9 @@ class FilteredScanReader final : public arrow::RecordBatchReader {
         (mapped == nullptr || mapped->length() != count ||
          !mapped->type()->Equals(schema_->fields().back()->type()))) {
       return arrow::Status::Invalid("a mapped scan filter returned the wrong array");
+    }
+    if (segment_.trace && segment_.trace->WantsDecision("read_strategy")) {
+      TraceReadStrategy(filtered, count == 0, mapped != nullptr);
     }
     for (std::size_t p = 0; p < columns_.size(); ++p) {
       ColumnState& state = columns_[p];
@@ -854,13 +900,20 @@ class FilteredScanReader final : public arrow::RecordBatchReader {
 
 std::optional<FilteredColumn> FilteredColumnOf(const parquet::FileMetaData& metadata, int leaf,
                                                const arrow::DataType& storage,
-                                               const arrow::DataType& engine) {
-  if (leaf < 0 || leaf >= metadata.num_columns()) {
+                                               const arrow::DataType& engine,
+                                               std::string_view* rejection) {
+  const auto reject = [rejection](std::string_view reason) {
+    if (rejection != nullptr) {
+      *rejection = reason;
+    }
     return std::nullopt;
+  };
+  if (leaf < 0 || leaf >= metadata.num_columns()) {
+    return reject("no_flat_leaf");
   }
   const parquet::ColumnDescriptor* descr = metadata.schema()->Column(leaf);
   if (descr->max_repetition_level() != 0 || descr->max_definition_level() > 1) {
-    return std::nullopt;
+    return reject("nested_or_repeated");
   }
   const parquet::Type::type physical = descr->physical_type();
   const auto of = [&](Physical p) {
@@ -914,11 +967,11 @@ std::optional<FilteredColumn> FilteredColumnOf(const parquet::FileMetaData& meta
       const auto& want = static_cast<const arrow::DecimalType&>(engine);
       if (s != arrow::Type::DECIMAL128 && s != arrow::Type::DECIMAL64 &&
           s != arrow::Type::DECIMAL32) {
-        break;
+        return reject("decimal_storage");
       }
       const auto& have = static_cast<const arrow::DecimalType&>(storage);
       if (have.precision() != want.precision() || have.scale() != want.scale()) {
-        break;
+        return reject("decimal_precision_or_scale");
       }
       if (physical == parquet::Type::INT32) {
         return of(Physical::kInt32);
@@ -926,7 +979,7 @@ std::optional<FilteredColumn> FilteredColumnOf(const parquet::FileMetaData& meta
       if (physical == parquet::Type::INT64) {
         return of(Physical::kInt64);
       }
-      break;
+      return reject("decimal_non_integer");
     }
     case arrow::Type::DECIMAL128: {
       // A DECIMAL Parquet stores as an integer: the decoded unscaled value widens to decimal128 in
@@ -942,11 +995,11 @@ std::optional<FilteredColumn> FilteredColumnOf(const parquet::FileMetaData& meta
       // unfiltered path costs only the filtered path's speed and keeps one rule to state.
       const auto& want = static_cast<const arrow::Decimal128Type&>(engine);
       if (s != arrow::Type::DECIMAL128) {
-        break;
+        return reject("decimal_storage");
       }
       const auto& have = static_cast<const arrow::Decimal128Type&>(storage);
       if (have.precision() != want.precision() || have.scale() != want.scale()) {
-        break;
+        return reject("decimal_precision_or_scale");
       }
       if (physical == parquet::Type::INT32) {
         return of(Physical::kInt32);
@@ -954,12 +1007,12 @@ std::optional<FilteredColumn> FilteredColumnOf(const parquet::FileMetaData& meta
       if (physical == parquet::Type::INT64) {
         return of(Physical::kInt64);
       }
-      break;
+      return reject("decimal_non_integer");
     }
     default:
-      break;
+      return reject("unsupported_type");
   }
-  return std::nullopt;
+  return reject("incompatible_encoding");
 }
 
 // Whether every DATA page of this column chunk is dictionary-encoded, so that the chunk can be

@@ -41,7 +41,10 @@ arrow::Status Catalog::Register(const std::string& name, const std::shared_ptr<T
 
 std::shared_ptr<Table> Catalog::Find(std::string_view name) const {
   const auto it = tables_.find(AsciiLower(name));
-  return it == tables_.end() ? nullptr : it->second.second;
+  if (it != tables_.end()) {
+    return it->second.second;
+  }
+  return lookup_ ? lookup_(name) : nullptr;
 }
 
 arrow::Result<std::shared_ptr<Table>> Catalog::OpenPath(const std::string& path) const {

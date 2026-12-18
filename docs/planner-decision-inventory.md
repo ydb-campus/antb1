@@ -31,7 +31,7 @@ can miss a covered site because its inputs never reached that decision.
 | search | 35 | 0 | 0 |
 | physical | 31 | 0 | 0 |
 | run | 36 | 0 | 0 |
-| io | 1 | 0 | 8 |
+| io | 9 | 0 | 0 |
 
 ### Coverage roadmap
 
@@ -458,12 +458,12 @@ survived. In particular, check `sharing.trial` and `planning.attempt` before ass
 
 | Site | Source | Rules | Status | Decision and remaining gap |
 | --- | --- | --- | --- | --- |
-| io.override | engine/session.cc#TableOptions | - | silent | No event identifies whether a default column type override matched the file schema and required reopening the table. |
-| io.projection | io/parquet_table.cc#MakeScan | - | silent | No event explains the mapping from requested fields to Parquet leaves and required engine type conversions. |
-| io.range_stats | io/parquet_table.cc#part_stats | - | silent | The trace omits why range statistics are trusted, missing or rejected, including decimal storage and invalid bounds. |
-| io.distinct_stats | io/parquet_table.cc#part_distinct_count | - | silent | No event distinguishes missing, invalid or unusable distinct counts from an available metadata hint. |
+| io.override | engine/session.cc#TableOptions | storage.override | covered | Reports every matched field and target type, missing fields and absent defaults. Distinguishes registration matches from path reopen requests and failures. |
+| io.projection | io/parquet_table.cc#OpenFile | storage.projection | covered | OpenFile and DoScanPartFiltered map output slots to fields and leaf columns, with conversion and type information, predicate-only columns and row-count-only scans. |
+| io.range_stats | io/parquet_table.cc#part_stats | storage.range_stats | covered | Explains usable bounds and all-null parts, missing statistics, unsafe decimal storage and invalid or unreadable bounds without exposing extrema. |
+| io.distinct_stats | io/parquet_table.cc#part_distinct_count | storage.distinct_stats | covered | Distinguishes available hints from missing, invalid or unusable metadata without emitting distinct values. |
 | io.part_pruning | exec/part_pruning.cc#PartMayMatch | physical.part_predicate | covered | Identifies the part, predicate and field, missing statistics or the first condition that rules out the part without exposing extrema. |
-| io.filtered_reader | io/parquet_table.cc#supports_scan_filter | - | silent | No event identifies the projected type, nesting or physical encoding that prevents filtered decoding. |
-| io.dictionary | io/filtered_scan.cc#EveryDataPageIsDictionary | - | silent | A dictionary piece count omits whether Arrow exposed the dictionary, metadata proved it safe or plain decoding was required. |
-| io.read_strategy | io/filtered_scan.cc#ReadBatch | - | silent | Predicate-first decoding can skip payload columns, emit positions or map values. The chosen strategy has no event. |
-| io.validation | io/parquet_table.cc#OpenSegmentFile | - | silent | No decision distinguishes a fresh footer check, reuse of a validated file version and validation after a version change. |
+| io.filtered_reader | io/parquet_table.cc#supports_scan_filter | storage.filtered_reader | covered | Identifies supported projections or the first incompatible field, leaf, nesting, type or physical encoding. |
+| io.dictionary | io/filtered_scan.cc#EveryDataPageIsDictionary | storage.dictionary | covered | Distinguishes an Arrow-exposed dictionary, a metadata proof, plain fallback and inapplicable fixed-width columns. |
+| io.read_strategy | io/filtered_scan.cc#ReadBatch | storage.read_strategy | covered | Explains predicate-first batches, skipped payloads, position emission and mapped output. |
+| io.validation | io/parquet_table.cc#OpenSegmentFile | storage.validation | covered | Reports initial, independent and final footer checks, version reuse, revalidation after changes, unused files and failures. |

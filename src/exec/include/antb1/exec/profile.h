@@ -37,20 +37,13 @@ struct ProfileMetric {
 
 // Static labels and numeric evidence only. A worker records choices on its shared
 // profile. Only the session thread delivers them, before Open and after Close.
-struct OperatorDecision {
-  std::string_view phase;
-  std::string_view rule;
-  plan::TraceOutcome outcome;
-  std::string_view reason;
-  std::vector<plan::TraceNumber> evidence;
-  uint64_t occurrences = 1;
-};
+using OperatorDecision = plan::RecordedDecision;
 
 // Populated by the plan-time build of an operator and, for root guards, by the
 // coordinator during execution. The logical node can disappear (e.g. a synthetic
 // producer). Never keep a plan or a caller's sink alive
 // via the profile, which can outlive both and is also shared by worker threads.
-struct OperatorChoices {
+struct OperatorChoices : plan::TraceChoices {
   std::weak_ptr<const plan::LogicalNode> logical;
   std::string_view build_side;
   std::size_t keys = 0;
@@ -65,12 +58,8 @@ struct OperatorChoices {
   // is a child in this tree, separate from the EXPLAIN fallback override.
   const ProfileNode* retry_plan = nullptr;
   std::string_view retry_reason;
-  std::string selected_rule;
   bool partition_top_n = false;
   bool bound = false;
-  std::vector<OperatorDecision> decisions;
-  // A failed lock or allocation can lose a decision independently of metrics.
-  std::atomic<uint64_t> dropped{0};
   std::atomic<int64_t> exhausted{0};
   std::atomic<int64_t> failed{0};
 };

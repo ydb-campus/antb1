@@ -13,6 +13,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -32,6 +33,7 @@
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/planner_trace.h"
 #include "antb1/plan/sql_status.h"
+#include "antb1/plan/storage_trace.h"
 #include "antb1/plan/types.h"
 #include "antb1/sql/parser.h"
 
@@ -45,7 +47,11 @@ namespace fs = std::filesystem;
 
 class SessionTrace final : public plan::PlannerTraceSink {
  public:
-  void OnEvent(const plan::TraceEvent& event) override { events.push_back(event); }
+  const std::thread::id caller = std::this_thread::get_id();
+  void OnEvent(const plan::TraceEvent& event) override {
+    ASSERT_EQ(std::this_thread::get_id(), caller);
+    events.push_back(event);
+  }
 
   [[nodiscard]] bool Has(std::string_view phase, std::string_view rule,
                          std::string_view reason) const {
@@ -282,6 +288,171 @@ TEST_F(SessionTest, TraceObservesOnlyRequestedPhasesAndNeverChangesThePlan) {
   ASSERT_FALSE(sink.events.empty());
   EXPECT_EQ(sink.events.back().outcome, plan::TraceOutcome::kFailed);
   EXPECT_EQ(sink.events.back().run_id, 0U);
+}
+
+TEST_F(SessionTest, TracesOnlyReferencedTablesAndKeepsRegistrationOutsideTheStatement) {
+  SessionOptions options;
+  options.default_overrides = {{"eventdate", plan::LogicalType::kDate},
+                               {"private_missing", plan::LogicalType::kDate}};
+  auto session = Session::Make(options).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("unused", {path_}).ok());
+  ASSERT_TRUE(session->RegisterParquet("t", {path_}).ok());
+  const auto original = session->catalog().Find("t");
+  SessionTrace sink;
+  plan::PlannerTrace trace(sink, {.rule = "override"});
+  const auto sql = std::format(
+      "SELECT a.EventDate FROM t a JOIN T b ON a.AdvEngineID = b.AdvEngineID "
+      "JOIN '{}' c ON a.AdvEngineID = c.AdvEngineID",
+      path_);
+  const auto observed = session->Explain(sql, &trace);
+  ASSERT_TRUE(observed.ok()) << observed.status();
+  EXPECT_EQ(*observed, session->Explain(sql).ValueOrDie());
+  EXPECT_EQ(session->catalog().Find("t"), original);
+  std::vector<int64_t> ids;
+  for (const auto& event : sink.events) {
+    if (event.phase == "storage") {
+      EXPECT_EQ(event.rule, "override");
+      EXPECT_EQ(event.attempt_id, 1U);
+      EXPECT_EQ(event.run_id, 0U);
+      ids.push_back(TraceValue(event, "table_id"));
+      if (TraceValue(event, "default_index") == 0) {
+        EXPECT_EQ(event.reason, ids.back() == 1 ? "registered_match" : "reopen");
+        EXPECT_EQ(TraceValue(event, "field"), 1);
+      } else {
+        EXPECT_EQ(event.reason, "missing_field");
+        EXPECT_EQ(TraceValue(event, "field"), -1);
+      }
+    }
+  }
+  EXPECT_EQ(ids, (std::vector<int64_t>{1, 1, 2, 2}));
+  for (const auto& settings : {plan::PlannerTraceOptions{.level = plan::TraceLevel::kSummary},
+                               plan::PlannerTraceOptions{.workload = true}}) {
+    sink.events.clear();
+    plan::PlannerTrace restricted(sink, settings);
+    ASSERT_TRUE(session->Execute("SELECT * FROM t", nullptr, nullptr, &restricted).ok());
+    EXPECT_EQ(std::ranges::count(sink.events, "storage", &plan::TraceEvent::phase), 0);
+  }
+}
+
+TEST_F(SessionTest, APathInARepeatedCteKeepsEachOpenIdentifiable) {
+  auto session = Session::Make().ValueOrDie();
+  const auto sql = std::format(
+      "WITH source AS (SELECT AdvEngineID AS k FROM '{}') "
+      "SELECT a.k FROM source a JOIN source b ON a.k = b.k",
+      path_);
+  SessionTrace sink;
+  plan::PlannerTrace trace(sink);
+  const auto profile = session->ExplainAnalyze(sql, &trace);
+  ASSERT_TRUE(profile.ok()) << profile.status();
+  EXPECT_EQ(profile->rows, 10);
+  int64_t opened = 0;
+  bool validated = false;
+  for (const auto& event : sink.events) {
+    if (event.phase != "storage") {
+      continue;
+    }
+    const auto id = TraceValue(event, "table_id");
+    if (event.rule == "override") {
+      ++opened;
+      EXPECT_EQ(id, opened);
+    }
+    EXPECT_GT(id, 0);
+    EXPECT_LE(id, opened);
+    validated |= event.rule == "validation" && event.reason == "final_footer";
+  }
+  EXPECT_TRUE(validated);
+}
+
+TEST_F(SessionTest, TracesEveryCaseInsensitiveMatchEvenWhenReopeningFails) {
+  const auto file = (dir_ / "private.parquet").string();
+  arrow::UInt16Builder days;
+  arrow::StringBuilder text;
+  ASSERT_TRUE(days.Append(5).ok());
+  ASSERT_TRUE(text.Append("private").ok());
+  const auto table = arrow::Table::Make(
+      arrow::schema({arrow::field("d", arrow::uint16()), arrow::field("D", arrow::utf8())}),
+      {days.Finish().ValueOrDie(), text.Finish().ValueOrDie()});
+  auto out = arrow::io::FileOutputStream::Open(file).ValueOrDie();
+  ASSERT_TRUE(parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), out, 1).ok());
+  ASSERT_TRUE(out->Close().ok());
+  SessionOptions options;
+  options.default_overrides.emplace_back("d", plan::LogicalType::kDate);
+  auto session = Session::Make(options).ValueOrDie();
+  SessionTrace sink;
+  plan::PlannerTrace trace(sink, {.rule = "override"});
+  const auto sql = std::format("SELECT COUNT(*) FROM '{}'", file);
+  const auto result = session->Explain(sql, &trace);
+  ASSERT_TRUE(result.status().IsInvalid());
+  EXPECT_EQ(result.status(), session->Explain(sql).status());
+  std::vector<int64_t> matches;
+  for (const auto& event : sink.events) {
+    if (event.rule == "override" && event.reason == "reopen") {
+      matches.push_back(TraceValue(event, "field"));
+    }
+  }
+  EXPECT_EQ(matches, (std::vector<int64_t>{0, 1}));
+  EXPECT_TRUE(sink.Has("storage", "override", "reopen_failed"));
+}
+
+TEST_F(SessionTest, DeliversStorageFailuresBeforeTheRunEnds) {
+  auto session = Session::Make().ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("t", {path_}).ok());
+  ASSERT_TRUE(fs::remove(path_));
+  SessionTrace sink;
+  plan::PlannerTrace trace(sink, {.rule = "validation"});
+  const auto result = session->Execute("SELECT * FROM t", nullptr, nullptr, &trace);
+  ASSERT_TRUE(result.status().IsIOError()) << result.status();
+  const auto failed = std::ranges::find(sink.events, "validation", &plan::TraceEvent::rule);
+  ASSERT_NE(failed, sink.events.end());
+  EXPECT_EQ(failed->reason, "open_file");
+  EXPECT_EQ(failed->outcome, plan::TraceOutcome::kFailed);
+  EXPECT_EQ(failed->run_id, 1U);
+  EXPECT_EQ(sink.events.back().outcome, plan::TraceOutcome::kFailed);
+}
+
+TEST(StorageTraceTest, FiltersBeforeCollectionAndCountsPlanningEventsBeyondTheLimit) {
+  SessionTrace sink;
+  plan::PlannerTrace unrelated(sink, {.rule = "memo"});
+  EXPECT_FALSE(unrelated.WantsStorage());
+  plan::PlannerTrace trace(sink, {.max_events = 1, .rule = "range_stats"});
+  trace.Start();
+  plan::StorageTrace storage(trace, 1);
+  storage.Decision("storage", "distinct_stats", plan::TraceOutcome::kSkipped, "no_statistics");
+  storage.Decision("storage", "range_stats", plan::TraceOutcome::kSkipped, "no_statistics");
+  trace.Finish(true);
+  ASSERT_EQ(sink.events.size(), 2U);
+  EXPECT_EQ(TraceValue(sink.events.back(), "dropped"), 1);
+}
+
+TEST(StorageTraceTest, DrainsCoalesceAfterFilteringAndReportOverflowAcrossRetries) {
+  SessionTrace sink;
+  plan::PlannerTrace trace(sink, {.rule = "projection"});
+  trace.Start();
+  trace.BeginAttempt();
+  plan::StorageTrace storage(trace, 3);
+  for (int run = 1; run <= 2; ++run) {
+    trace.BeginRun();
+    storage.BeginDrain();
+    const auto before = sink.events.size();
+    for (int part = 0; part < 130; ++part) {
+      storage.Decision("storage", "validation", plan::TraceOutcome::kApplied, "first_footer",
+                       {{"part", part}});
+      storage.Decision("storage", "projection", plan::TraceOutcome::kApplied, "row_counts_only",
+                       {{"part", part}});
+    }
+    storage.Decision("storage", "projection", plan::TraceOutcome::kApplied, "row_counts_only",
+                     {{"part", 0}});
+    EXPECT_EQ(sink.events.size(), before);
+    storage.EndDrain(trace);
+    ASSERT_EQ(sink.events.size(), before + 128);
+    EXPECT_EQ(TraceValue(sink.events[before], "occurrences"), 2);
+    EXPECT_EQ(TraceValue(sink.events[before], "table_id"), 3);
+    EXPECT_EQ(sink.events[before].run_id, static_cast<uint64_t>(run));
+    trace.EndRun();
+  }
+  trace.Finish(true);
+  EXPECT_EQ(sink.events.back().reason, "truncated");
+  EXPECT_EQ(TraceValue(sink.events.back(), "dropped"), 4);
 }
 
 TEST(OperatorTraceTest, TransientJoinKeepsItsIdAndBuildChoiceAfterPlanning) {
@@ -1493,8 +1664,20 @@ TEST_F(SessionTest, ExplainPhysicalIsTheProfiledPlanWithoutTheCounters) {
   // scan, which the logical plan of Explain cannot show.
   EXPECT_NE(physical->find("pushed predicate"), std::string::npos) << *physical;
 
-  const auto profile = session->ExplainAnalyze(sql);
+  SessionTrace sink;
+  plan::PlannerTrace trace(sink, {.rule = "validation"});
+  const auto profile = session->ExplainAnalyze(sql, &trace);
   ASSERT_TRUE(profile.ok()) << profile.status().ToString();
+  EXPECT_TRUE(sink.Has("storage", "validation", "first_footer"));
+  EXPECT_TRUE(sink.Has("storage", "validation", "reuse_version"));
+  EXPECT_TRUE(sink.Has("storage", "validation", "final_footer"));
+  for (const auto& event : sink.events) {
+    if (event.phase == "storage") {
+      EXPECT_EQ(event.rule, "validation");
+      EXPECT_EQ(event.run_id, 1U);
+      EXPECT_EQ(TraceValue(event, "table_id"), 1);
+    }
+  }
   std::string stripped;
   const std::string text = FormatProfile(*profile, ProfileFormat::kText);
   for (std::size_t start = 0; start < text.size();) {
@@ -2616,6 +2799,18 @@ void CheckConditionalPreaggregationRetry(const fs::path& directory, const std::s
   if (tied_order) {
     EXPECT_TRUE(sink.Has("execution", "replan_tree", "original") ||
                 sink.Has("execution", "replan_tree", "rewritten"));
+  }
+  // The first drain fails after scanning. Each run must publish its own storage evidence
+  // before the terminal run event, including the failed attempt before a DPccp replan.
+  std::map<uint64_t, bool> scanned;
+  for (const auto& event : sink.events) {
+    if (event.phase == "storage" && event.rule == "validation") {
+      scanned[event.run_id] = true;
+    }
+    if (event.phase == "execution" && event.rule == "run" &&
+        (event.reason == "out_of_memory" || event.reason == "completed")) {
+      EXPECT_TRUE(scanned[event.run_id]) << event.run_id;
+    }
   }
   EXPECT_TRUE(sink.Has("execution", "run", "completed"));
 }
