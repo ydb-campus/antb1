@@ -7,6 +7,7 @@
 -- SELECT * FROM trace_reasons WHERE outcome = 'rejected' ORDER BY occurrences DESC;
 -- SELECT * FROM trace_regions WHERE fallback OR discarded;
 -- SELECT * FROM trace_cardinality WHERE estimated_rows IS NOT NULL;
+-- SELECT * FROM trace_stable_ids WHERE step = 29 ORDER BY recording, event_id, child_path;
 -- SELECT * FROM trace_first_difference ORDER BY query_id, try_id;
 --
 -- Use one export per file. Compare the same workload, query numbering, trace filters,
@@ -118,6 +119,66 @@ WITH measured AS (
 )
 SELECT *, actual_rows / nullif(estimated_rows, 0) AS actual_over_estimate
 FROM measured LEFT JOIN planned USING (recording, query_id, try_id, attempt_id, run_id, operator_id);
+
+-- One row per occurrence in a complete logical pass tree from a private --trace-full recording.
+-- Compare stable_id across recordings for the same query and chosen passes. Exclude ambiguous
+-- rows on both sides for one-to-one matches. child_path uses zero-based input ordinals.
+-- Unchanged passes in "changed" mode can refer back to a previously defined root.
+-- Like the viewer, skip trees with more than 500 occurrences including the root. An explicit
+-- null ID is an unavailable node (e.g. a direct file path). Still visit its named inputs.
+CREATE OR REPLACE TEMP VIEW trace_stable_ids AS
+WITH RECURSIVE nodes AS (
+    SELECT recording, query_id, try_id, attempt_id, event_id AS defined, node_id,
+           node->>'kind' AS kind, node->>'stable_id' AS stable_id,
+           json_exists(node, '$.stable_id') AS has_id,
+           CASE WHEN json_array_length(node, '$.inputs') < 500
+                THEN try_cast((node->'inputs') AS BIGINT[]) END AS children
+    FROM trace_events WHERE version = 1 AND phase = 'snapshot' AND rule = 'node' AND node_id > 0
+    QUALIFY count(*) OVER (PARTITION BY recording, query_id, try_id, attempt_id, node_id) = 1
+), passes AS (
+    SELECT recording, query_id, try_id, attempt_id, trial_id, event_id, step, rule,
+           superseded OR lost_trial AS discarded, coalesce(nullif("after", 0), node_id) AS root_id
+    FROM trace_decisions JOIN trace_tries USING (recording, query_id, try_id)
+    JOIN (
+        SELECT recording, query_id, try_id FROM trace_events
+        WHERE event_id = 1 AND phase = 'statement' AND rule = 'start' AND trace_number(evidence, 'full') = 1
+    ) private_tries USING (recording, query_id, try_id)
+    WHERE phase = 'logical' AND completeness = 'complete' AND root_id > 0
+), tree AS (
+    SELECT recording, query_id, try_id, attempt_id, event_id, root_id AS node_id,
+           event_id AS parent_event, []::BIGINT[] AS child_path, 1::HUGEINT AS spent
+    FROM passes
+    UNION ALL
+    SELECT t.recording, t.query_id, t.try_id, t.attempt_id, t.event_id, u.child,
+           t.defined, list_append(t.child_path, u.ordinal - 1), t.next_spent
+    FROM (
+        -- Charge the whole next level before expanding a shared DAG. On overflow a missing
+        -- child invalidates this entire pass without generating that level or its descendants.
+        SELECT t.*, n.defined, n.children,
+               t.spent + sum(len(n.children)) OVER (
+                   PARTITION BY t.recording, t.query_id, t.try_id, t.event_id
+               ) AS next_spent
+        FROM tree t JOIN nodes n USING (recording, query_id, try_id, attempt_id, node_id)
+        WHERE n.defined < t.parent_event AND n.has_id
+    ) t
+    CROSS JOIN unnest(IF(t.next_spent > 500, [NULL]::BIGINT[], t.children))
+        WITH ORDINALITY AS u(child, ordinal)
+), indexed AS (
+    SELECT t.* EXCLUDE (parent_event, spent), n.kind, n.stable_id,
+           count(*) OVER (PARTITION BY recording, query_id, try_id, event_id, stable_id) AS occurrences
+    FROM tree t LEFT JOIN nodes n USING (recording, query_id, try_id, attempt_id, node_id)
+    -- Check every path before returning any occurrence. A missing child, cycle, or old
+    -- snapshot could otherwise turn an ambiguous ID into an apparently unique one.
+    QUALIFY bool_and(n.defined IS NOT NULL AND n.defined < t.parent_event AND n.children IS NOT NULL
+                     AND n.has_id AND n.kind IS NOT NULL
+                     AND (n.stable_id IS NULL OR (
+                         regexp_full_match(n.stable_id, '[A-Za-z]+:v1:[0-9a-f]{32}')
+                         AND split_part(n.stable_id, ':', 1) = n.kind)))
+        OVER (PARTITION BY recording, query_id, try_id, event_id)
+)
+SELECT p.*, i.child_path, i.node_id, i.kind, i.stable_id, i.occurrences, i.occurrences > 1 AS ambiguous
+FROM passes p JOIN indexed i USING (recording, query_id, try_id, attempt_id, event_id)
+WHERE i.stable_id IS NOT NULL;
 
 -- The initial scan traversal numbers input occurrences. Match a pruned scan by surviving
 -- output IDs within its own bind. The signature itself contains no IDs or private labels.

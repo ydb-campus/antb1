@@ -246,6 +246,47 @@ class SessionTest : public ::testing::Test {
   std::string path_;
 };
 
+TEST_F(SessionTest, TraceDefinesPrivateAddressesOnTheSelectedSavedPlan) {
+  auto session = Session::Make().ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("t", {path_}).ok());
+  const auto table = session->catalog().Find("t");
+  ASSERT_NE(table, nullptr);
+  const auto primary = std::make_shared<const plan::LogicalNode>(
+      plan::RowCountNode{.table = table, .table_name = "t", .id = plan::ColumnId{1}});
+  const auto backup =
+      std::make_shared<const plan::LogicalNode>(plan::LimitNode{.input = primary, .limit = 1});
+  const plan::LogicalPlan logical{.root = primary};
+  const plan::LogicalPlan saved{.root = backup};
+  const auto run = [&](const plan::LogicalPlan& chosen, std::atomic<bool>*) -> arrow::Result<int> {
+    if (&chosen == &saved) {
+      return 1;
+    }
+    return arrow::Status::OutOfMemory("retry");
+  };
+  SessionTrace sink;
+  plan::PlannerTrace trace(sink, {.plans = plan::TracePlans::kAll, .full = true});
+  trace.Start();
+  trace.BeginAttempt();
+  const auto result = RunWithMemoryFallback(logical, saved, run, nullptr, &trace);
+  trace.Finish(result.ok());
+  ASSERT_TRUE(result.ok()) << result.status();
+  std::map<uint64_t, std::string> ids;
+  std::vector<std::string> modes;
+  for (const auto& event : sink.events) {
+    if (event.node) {
+      EXPECT_TRUE(ids.emplace(event.node_id, event.node->stable_id).second);
+    }
+    if (event.rule == "mode") {
+      ASSERT_TRUE(ids.contains(event.node_id));
+      modes.push_back(ids.at(event.node_id));
+    }
+  }
+  ASSERT_EQ(modes.size(), 2U);
+  EXPECT_TRUE(modes[0].starts_with("RowCount:v1:"));
+  EXPECT_TRUE(modes[1].starts_with("Limit:v1:"));
+  EXPECT_EQ(ids.size(), 2U);
+}
+
 TEST_F(SessionTest, TraceObservesOnlyRequestedPhasesAndNeverChangesThePlan) {
   auto session = Session::Make().ValueOrDie();
   ASSERT_TRUE(session->RegisterParquet("private_table", {path_}).ok());

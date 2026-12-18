@@ -467,13 +467,14 @@ arrow::Result<QueryResult> Session::Execute(std::string_view sql,
   });
 }
 
-arrow::Result<std::string> Session::Explain(std::string_view sql, plan::PlannerTrace* trace) {
+arrow::Result<std::string> Session::Explain(std::string_view sql, plan::PlannerTrace* trace,
+                                            bool addresses) {
   return Traced(*this, trace, [&](Statement statement) -> arrow::Result<std::string> {
     plan::LogicalPlan fallback;
     ARROW_ASSIGN_OR_RAISE(auto logical, ParseAndBind(sql, statement.catalog,
                                                      BindOptionsOf(options_, memory_.get(), trace),
                                                      nullptr, &fallback));
-    return plan::Explain(logical);
+    return plan::Explain(logical, addresses);
   });
 }
 

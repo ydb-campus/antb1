@@ -112,7 +112,9 @@ class Session {
                                      plan::JoinSearchStats* join_search_stats = nullptr,
                                      plan::JoinSearchDetails* join_search_details = nullptr,
                                      plan::PlannerTrace* trace = nullptr);
-  arrow::Result<std::string> Explain(std::string_view sql, plan::PlannerTrace* trace = nullptr);
+  // Optionally append private operator addresses to the logical plan.
+  arrow::Result<std::string> Explain(std::string_view sql, plan::PlannerTrace* trace = nullptr,
+                                     bool addresses = false);
   // The physical plan of a query without running it: what the physical planner decided, which the
   // logical plan of Explain does not hold (part pipelines, hoisted builds, pushed predicates, key
   // filter candidates). It builds and drops the operator tree without executing it. Binding can

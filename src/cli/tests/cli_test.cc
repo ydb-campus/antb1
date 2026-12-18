@@ -223,6 +223,78 @@ TEST_F(CliTest, TraceLinksColumnDefinitionsAndDemandWithoutPublicNames) {
   EXPECT_TRUE(ReadFile(counted_path).contains(R"("needed_above":[])"));
 }
 
+TEST_F(CliTest, ExplainAddressesMatchPrivateSnapshotsAndStayOutOfAnonymousTraces) {
+  const std::string sql = "SELECT EventDate FROM t";
+  const auto table = "t=" + path_;
+  const auto plain = Invoke({"explain", "--table", table, "-c", sql});
+  ASSERT_EQ(plain.code, kExitOk) << plain.err;
+  EXPECT_FALSE(plain.out.contains("[address="));
+
+  const auto file = (dir_ / "anonymous.jsonl").string();
+  const auto addressed = Invoke({"explain", "--addresses", "--table", table, "-c", sql, "--trace",
+                                 "summary", "--trace-plans", "all", "--trace-out", file});
+  ASSERT_EQ(addressed.code, kExitOk) << addressed.err;
+  const std::regex address(R"( \[address=([A-Za-z]+:v1:[0-9a-f]{32})\])");
+  EXPECT_EQ(std::regex_replace(addressed.out, address, ""), plain.out);
+  const auto anonymous = ReadFile(file);
+  EXPECT_TRUE(anonymous.contains(R"("kind":"Scan")"));
+  EXPECT_FALSE(anonymous.contains("stable_id"));
+  EXPECT_FALSE(anonymous.contains(":v1:"));
+
+  const auto full_path = (dir_ / "private.jsonl").string();
+  const auto full = Invoke({"explain", "--table", table, "-c", sql, "--trace", "summary",
+                            "--trace-plans", "all", "--trace-full", "--trace-out", full_path});
+  ASSERT_EQ(full.code, kExitOk) << full.err;
+  EXPECT_EQ(full.out, plain.out);
+  const auto labels = ReadFile(full_path);
+  const auto text = Invoke({"explain", "--table", table, "-c", sql, "--trace", "summary",
+                            "--trace-plans", "changed", "--trace-full"});
+  ASSERT_EQ(text.code, kExitOk) << text.err;
+  EXPECT_EQ(text.out, plain.out);
+  bool saw_scan = false;
+  for (std::sregex_iterator it(addressed.out.begin(), addressed.out.end(), address), end; it != end;
+       ++it) {
+    const auto id = (*it)[1].str();
+    saw_scan = saw_scan || id.starts_with("Scan:");
+    EXPECT_TRUE(labels.contains(R"("stable_id":")" + id + '"')) << id;
+    EXPECT_TRUE(text.err.contains(" stable_id=" + id)) << id;
+  }
+  EXPECT_TRUE(saw_scan);
+}
+
+TEST_F(CliTest, ExplainAddressesQualifyDuplicateScansAndExcludePathSources) {
+  const auto repeated = Invoke({"explain", "--addresses", "--table", "t=" + path_, "-c",
+                                "SELECT EventDate FROM t UNION ALL SELECT EventDate FROM t"});
+  ASSERT_EQ(repeated.code, kExitOk) << repeated.err;
+  const std::regex qualified(R"(\[address=(Scan:v1:[0-9a-f]{32}~UnionAll:v1:[0-9a-f]{32})/0)");
+  std::smatch first;
+  ASSERT_TRUE(std::regex_search(repeated.out, first, qualified)) << repeated.out;
+  EXPECT_TRUE(repeated.out.contains("[address=" + first[1].str() + "/1"));
+
+  const auto path = Invoke({"explain", "--addresses", "-c", "-", "--trace", "summary",
+                            "--trace-plans", "all", "--trace-full"},
+                           "SELECT COUNT(*) FROM '" + path_ + "'");
+  ASSERT_EQ(path.code, kExitOk) << path.err;
+  EXPECT_TRUE(path.out.contains("[address=unavailable]"));
+  EXPECT_FALSE(path.err.contains(" stable_id="));
+  const auto file = (dir_ / "direct.jsonl").string();
+  const auto full = Invoke({"explain", "-c", "-", "--trace", "summary", "--trace-plans", "all",
+                            "--trace-full", "--trace-out", file},
+                           "SELECT COUNT(*) FROM '" + path_ + "'");
+  ASSERT_EQ(full.code, kExitOk) << full.err;
+  EXPECT_TRUE(ReadFile(file).contains(R"("stable_id":null)"));
+}
+
+TEST_F(CliTest, ExplainAddressesAreLogicalOnly) {
+  for (const auto* option : {"--physical", "--analyze"}) {
+    const auto run = Invoke({"explain", "--addresses", option, "--table", "t=" + path_, "-c",
+                             "SELECT COUNT(*) FROM t"});
+    EXPECT_EQ(run.code, kExitUsage) << option;
+    EXPECT_TRUE(run.out.empty());
+    EXPECT_TRUE(run.err.contains("--addresses"));
+  }
+}
+
 TEST_F(CliTest, TraceExplainsTheSharedProducerRefusalWithoutExportingKeys) {
   const std::string sql =
       "WITH private_group AS (SELECT EventDate AS private_key, COUNT(*) AS n FROM private_table "
@@ -267,6 +339,7 @@ TEST_F(CliTest, TraceJoinTimelineOmitsPrivateLabelsUnlessExplicitlyRequested) {
   EXPECT_NE(timeline.err.find(" build="), std::string::npos);
   EXPECT_NE(timeline.err.find(" estimated_rows="), std::string::npos);
   EXPECT_EQ(timeline.err.find("EventDate"), std::string::npos);
+  EXPECT_FALSE(timeline.err.contains(" stable_id="));
 
   const auto file = (dir_ / "private.jsonl").string();
   const auto full = Invoke({"explain", "--table", table, "-c", sql, "--trace", "search",

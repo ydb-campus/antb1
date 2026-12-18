@@ -85,6 +85,8 @@ std::string JsonLine(const plan::TraceEvent& e) {
         JsonString(n.build), n.estimate ? std::to_string(*n.estimate) : "null");
     AppendColumnMetadata(out, n);
     if (!n.detail.empty()) {
+      out += R"(,"stable_id":)";
+      out += n.stable_id.empty() ? "null" : JsonString(n.stable_id);
       out += R"(,"detail":)" + JsonString(n.detail);
     }
     out += '}';
@@ -109,6 +111,9 @@ void Timeline(std::ostream& out, const plan::TraceEvent& e) {
     }
     if (n.estimate) {
       out << " estimated_rows=" << *n.estimate;
+    }
+    if (!n.stable_id.empty()) {
+      out << " stable_id=" << n.stable_id;
     }
   } else {
     out << e.phase << '.' << e.rule << ' ' << plan::ToString(e.outcome) << " (" << e.reason << ')';

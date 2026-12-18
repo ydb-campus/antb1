@@ -138,6 +138,7 @@ struct Inputs {
   bool timing = false;
   bool analyze = false;                 // explain --analyze
   bool physical = false;                // explain --physical
+  bool addresses = false;               // explain --addresses
   std::string profile_format = "text";  // explain --analyze --format
   int64_t batch_size = engine::SessionOptions{}.batch_size;
   int threads = 1;  // --threads (query and bench)
@@ -240,7 +241,7 @@ void AddTraceOptions(CLI::App* cmd, Inputs& in, bool workload = false) {
         ->needs(level)
         ->check(CLI::IsMember({"none", "changed", "all"}));
     cmd->add_flag("--trace-full", config.options.full,
-                  "Include private EXPLAIN labels in plan snapshots")
+                  "Include private EXPLAIN labels and stable IDs in plan snapshots")
         ->needs(level);
   }
 }
@@ -462,10 +463,14 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
       "--analyze", in.analyze,
       "Run the query (dropping its rows) and print every physical operator with its rows, times "
       "and metrics");
+  auto* physical = explain->add_flag(
+      "--physical", in.physical,
+      "Print the physical plan without running the query: part pipelines, the builds "
+      "of its joins, pushed predicates and key filter candidates");
+  physical->excludes(analyze);
   explain
-      ->add_flag("--physical", in.physical,
-                 "Print the physical plan without running the query: part pipelines, the builds "
-                 "of its joins, pushed predicates and key filter candidates")
+      ->add_flag("--addresses", in.addresses, "Show private operator addresses on the logical plan")
+      ->excludes(physical)
       ->excludes(analyze);
   explain->add_option("--format", in.profile_format, "Profile format (with --analyze)")
       ->check(CLI::IsMember({"text", "json"}))
@@ -638,7 +643,7 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
   if (explain->parsed()) {
     auto recorder = trace.Recorder(1, 1);
     auto text = in.physical ? (*session)->ExplainPhysical(sql, recorder.get())
-                            : (*session)->Explain(sql, recorder.get());
+                            : (*session)->Explain(sql, recorder.get(), in.addresses);
     if (!trace.Close() && text.ok()) {
       return Fail(arrow::Status::IOError("cannot write planner trace"), "", in, err);
     }

@@ -71,9 +71,10 @@ struct TraceNode {
   std::string_view join;
   std::string_view build;
   std::optional<int64_t> estimate;
-  std::string detail;                                 // only with explicit full detail
-  std::vector<TraceColumn> definitions;               // only columns created here
-  std::string relation;                               // only with explicit full detail
+  std::string detail;                    // only with explicit full detail
+  std::vector<TraceColumn> definitions;  // only columns created here
+  std::string relation;                  // only with explicit full detail
+  std::string stable_id;  // private structural address, only when resolvable in full detail
   std::optional<std::vector<ColumnId>> needed_above;  // verified pruning metadata, if known
 };
 
@@ -146,6 +147,10 @@ class PlannerTrace {
   uint64_t CandidateSnapshot(std::string_view rule, const LogicalNodePtr& candidate) {
     return WantsDecision(rule) ? Snapshot(candidate) : 0;
   }
+  // A retry can select a saved tree which was never the output of a logical pass.
+  uint64_t RunRootId(const LogicalNodePtr& root) {
+    return options_.full && options_.plans != TracePlans::kNone ? Snapshot(root) : NodeId(root);
+  }
   // A transient physical rewrite can die before the session reads its profile.
   uint64_t OwnerId(const std::weak_ptr<const LogicalNode>& node);
 
@@ -171,17 +176,28 @@ class PlannerTrace {
  private:
   friend class StorageTrace;
   using Clock = std::chrono::steady_clock;
+  struct SnapshotContext;
+  struct Definition {
+    uint64_t id;
+    std::string stable_id;
+    std::vector<uint64_t> inputs;
+  };
   struct Identity {
     uint64_t id = 0;
     bool emitted = false;
+    // Private snapshots can see the same correlated node under different outer bindings.
+    std::vector<Definition> definitions;
   };
   void Emit(TraceEvent& event, bool terminal = false);
   uint64_t Snapshot(const LogicalNodePtr& node);
+  uint64_t SnapshotNode(const LogicalNodePtr& node, SnapshotContext* context);
+  uint64_t AllocateId();
   bool Selected(std::string_view rule) const;
   PlannerTraceSink& sink_;
   PlannerTraceOptions options_;
   TraceEvent scope_;
   uint64_t events_ = 0;
+  uint64_t node_count_ = 0;
   uint64_t dropped_ = 0;
   uint64_t blocks_ = 0;
   uint64_t trials_ = 0;
@@ -202,6 +218,7 @@ class PlannerTrace {
   // Weak ownership distinguishes allocator address reuse without extending a
   // plan's lifetime. Snapshot records form a DAG keyed by these IDs.
   using WeakNode = std::weak_ptr<const LogicalNode>;
+  WeakNode last_snapshot_;
   std::map<WeakNode, Identity, std::owner_less<>> nodes_;
 };
 

@@ -100,6 +100,7 @@ body.drag::after {
 #right .fact { display:flex; justify-content:space-between; gap:10px; font-size:12px; margin-top:6px }
 .fact span { color:var(--muted) }
 .fact code { text-align:right }
+.stable { display:block; user-select:all; -webkit-user-select:all; margin-block:3px 8px }
 .link { font-size:12px; color:var(--accent); border:none; text-align:left; background:#edf7f4; padding:4px 7px }
 .trees { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(240px,100%),1fr)); gap:10px }
 .trees .box { margin:0; min-width:0; padding-bottom:12px }
@@ -181,7 +182,7 @@ svg .inferred { stroke-dasharray:4 }
   <aside id="rail">
     <div class="bar"><h2>Timeline</h2><small id="matches"></small></div>
     <div class="controls">
-      <input id="filter" type="search" aria-label="Filter events" placeholder="Find a rule, reason or #event">
+      <input id="filter" type="search" aria-label="Filter events" placeholder="Rule, reason, #event or stable ID">
       <select id="phase" aria-label="Event group"></select>
       <select id="outcome" aria-label="Event outcome">
         <option value="">All outcomes</option><option>applied</option><option>unchanged</option>
@@ -283,6 +284,7 @@ async function lines(start, end, token, visit, progress) {
     if (progress) progress(Math.min(100, Math.round(100 * (pos + bytes.length - start) / (end - start))));
   }
 }
+const stablePattern = /^[A-Za-z]+:v1:[0-9a-f]{32}$/;
 function parse(line, full) {
   // Recent engines expose the original spelling of a JSON integer. Preserve
   // saturated costs exactly and identify rounded values on older engines.
@@ -303,6 +305,8 @@ function parse(line, full) {
       if (n && (typeof n.kind !== "string" || !Array.isArray(n.inputs) || !Array.isArray(n.columns) ||
           !n.inputs.every(Number.isSafeInteger) || !n.columns.every(Number.isSafeInteger) ||
           ![n.join,n.build,n.detail,n.relation].every(x => x == null || typeof x === "string"))) return;
+      if (n?.stable_id != null && (typeof n.stable_id !== "string" ||
+          !stablePattern.test(n.stable_id) || !n.stable_id.startsWith(n.kind + ":"))) return;
       if (n?.definitions != null && (!Array.isArray(n.definitions) || !n.definitions.every(d =>
           Number.isSafeInteger(d?.id) && typeof d.type === "string" &&
           (d.name == null || typeof d.name === "string") &&
@@ -363,12 +367,12 @@ function selectQuery() {
   options($("attempt"), [...group.keys()].map(x => [x,x]));
   return selectTry();
 }
-let events, byId, nodes, regions, ops, byNode, scopes, selected, focused;
+let events, byId, attempts, nodes, regions, ops, byNode, scopes, selected, focused, focusedRow;
 let shown = [], offset = 0, regionKey, run, edgeOffset, candidateOffset, candidateMode, runOffset;
 // unnest.descent uses operator_id for a logical node. It can overlap a physical
 // operator number when explain --physical records both without a run.
 const opKey = e => (e.phase === "physical" || e.phase === "runtime") && e.evidence.operator_id
-  ? [e.run_id, e.evidence.operator_id].join("/") : null;
+  ? [e.attempt_id, e.run_id, e.evidence.operator_id].join("/") : null;
 const graphKey = e => [e.attempt_id,e.trial_id,e.region_id].join("/");
 const isEnd = e => e?.phase === "statement" && e.rule === "finish";
 // Conditional skips are pass events without a duration.
@@ -419,22 +423,30 @@ async function selectTry() {
       if (last.duration_ns != null) add($("counts"), "strong", "", duration(last.duration_ns));
     }
     add($("counts"), "span", "", count(events.length) + " events");
-    $("privacy").textContent = first.evidence.full ? "Full detail · private" : "Local file · schema v1";
+    $("privacy").textContent = isPrivate(first) ? "Full detail · private" : "Local file · schema v1";
     indexTry();
     $("workspace").hidden = false;
   } catch {
     if (token === generation) message("Cannot display this try. Choose a valid schema v1 recording.");
   }
 }
+function isPrivate(e) {
+  return e.event_id === 1 && e.phase === "statement" && e.rule === "start" && e.evidence.full === 1;
+}
 function indexTry() {
-  byId = new Map(); nodes = new Map(); regions = new Map(); ops = new Map();
+  byId = new Map(); attempts = new Map(); regions = new Map(); ops = new Map();
   byNode = new Map(); scopes = new Map();
   const phases = new Set();
   for (const e of events) {
     byId.set(e.event_id, e);
     phases.add(e.phase);
-    if (e.node) nodes.set(e.node_id, e);
-    else if (e.node_id) collect(byNode, e.node_id, e);
+    if (e.node) {
+      if (!isPrivate(events[0])) delete e.node.stable_id;
+      if (!attempts.has(e.attempt_id)) attempts.set(e.attempt_id, new Map());
+      const local = attempts.get(e.attempt_id);
+      // An incomplete or malformed trace must never redirect a link to another definition.
+      local.set(e.node_id, local.has(e.node_id) ? null : e);
+    } else if (e.node_id) collect(byNode, e.node_id, e);
     if (e.phase === "dphyp" && e.region_id) collect(regions, graphKey(e), e);
     const key = opKey(e);
     if (key) collect(ops, key, e);
@@ -460,13 +472,15 @@ const pageSize = 60;
 function filterTimeline() {
   const phase = $("phase").value, outcome = $("outcome").value;
   const term = $("filter").value.trim().toLowerCase();
+  const stable = stablePattern.test(term);
   shown = events.filter(e => {
     if (outcome && outcome !== e.outcome) return false;
-    if (phase === "main" && (e.node || (e.phase === "dphyp" && detailed.has(e.rule)))) return false;
+    if (phase === "main" && !stable && (e.node || (e.phase === "dphyp" && detailed.has(e.rule)))) return false;
     if (phase === "steps" && (!isPass(e) || e.rule === "initial")) return false;
     if (phase === "retry" && !isRetry(e)) return false;
     if (phase.startsWith("phase/") && phase.slice(6) !== e.phase) return false;
     if (term.startsWith("#")) return String(e.event_id) === term.slice(1);
+    if (stable) return attempts.get(e.attempt_id)?.get(e.node_id)?.node.stable_id?.toLowerCase() === term;
     return !term || [e.rule,e.reason,e.phase].some(s => s.toLowerCase().includes(term));
   });
   offset = 0;
@@ -498,6 +512,8 @@ function timeline() {
 }
 function selectEvent(e, view) {
   selected = e;
+  nodes = attempts.get(e.attempt_id) || new Map();
+  focusedRow = null;
   compareScans = isPass(e) && e.rule === "prune";
   pickedColumn = null;
   focused = e.node_id || ops.get(opKey(e))?.find(isOp)?.node_id || 0;
@@ -570,6 +586,65 @@ function fact(parent, key, value) {
   add(row, "span", "", key);
   add(row, "code", "", value);
 }
+function copyable(box, title, value) {
+  const bar = add(box,"div","flex");
+  add(bar,"small","grow",title);
+  const copy = button(bar,"Copy",async () => {
+    try {
+      await navigator.clipboard.writeText(value);
+      copy.textContent = "Copied";
+    } catch {
+      copy.textContent = "Select text to copy";
+    }
+  });
+  add(box,"code","stable",value);
+}
+// Stable IDs describe subtrees. Count every occurrence in just the selected
+// side of a pass, including paths through a shared node. A standalone snapshot
+// or a partial graph cannot establish uniqueness in the containing plan.
+function stableInfo(box, n) {
+  copyable(box,"Stable ID",n.stable_id);
+  const pass = planContext();
+  if (!isPass(pass)) return;
+  let root = focusedRow;
+  while (root?.parent) root = root.parent;
+  const id = root?.id || pass.after || pass.node_id;
+  if (!id) return;
+  const tree = walk(id,true);
+  if (!tree || tree.more || tree.rows[0].event >= pass.event_id) {
+    add(box,"small","","Selector needs a complete tree with stable IDs (up to 500 occurrences).");
+    return;
+  }
+  const paths = tree.rows.filter(row => row.id === focused);
+  if (!paths.length) return;
+  const counts = new Map();
+  for (const {node} of tree.rows) {
+    const key = node.stable_id;
+    if (key !== null) counts.set(key,(counts.get(key) || 0) + 1);
+  }
+  const total = counts.get(n.stable_id);
+  const suffix = " in root #" + id;
+  const row = focusedRow || (paths.length === 1 ? paths[0] : null);
+  if (total === 1) {
+    add(box,"small","","Unique" + suffix);
+    return row;
+  }
+  add(box,"small","","Ambiguous" + suffix + " · " + total + " occurrences");
+  if (!row) {
+    add(box,"small","","Choose a specific occurrence in Plan changes.");
+    return;
+  }
+  const indices = [];
+  for (let at = row; at.parent; at = at.parent) {
+    indices.push(at.index);
+    const anchor = at.parent.node.stable_id;
+    if (anchor !== null && counts.get(anchor) === 1) {
+      copyable(box,"Selector for this occurrence",n.stable_id + "~" + anchor + "/" + indices.reverse().join("/"));
+      break;
+    }
+  }
+  return row;
+}
 function inspector() {
   const panel = $("right"), e = selected, f = e.evidence;
   panel.replaceChildren();
@@ -602,11 +677,22 @@ function inspector() {
       fact(box,"Columns",n.columns.length > 8 ? count(n.columns.length) + " outputs" : n.columns.join(", ") || "none");
       if (n.needed_above) fact(box,"Required above",count(n.needed_above.length));
       if (n.columns.length) button(box, "Inspect columns →", () => openColumns(focused));
-      const inputs = add(box,"div","flex");
-      for (const id of n.inputs.slice(0,40)) if (id) button(inputs,"Input #" + id, () => focusNode(id));
+      if (n.stable_id === null) fact(box,"Stable ID","unavailable");
+      const parent = (n.stable_id && stableInfo(box,n)) || focusedRow;
+      if (n.inputs.length) columnPages(add(box,"div"),n.inputs,0,(page,start) => {
+        const inputs = add(box,"div",n.stable_id ? "" : "flex");
+        for (const [i,id] of page.entries()) {
+          if (!id) continue;
+          const node = nodes.get(id)?.node, index = start + i;
+          const caption = n.stable_id ? "Input " + index + " · #" + id : "Input #" + id;
+          if (node) button(inputs,caption,() => focusNode(id,parent && {id,node,index,parent}));
+          else add(inputs,"small","",caption + " unavailable");
+          if (node?.stable_id) add(inputs,"code","stable",node.stable_id);
+        }
+      });
       if (n.detail) add(box,"pre","",n.detail);
     } else add(box,"small","","No snapshot for this node.");
-    const related = byNode.get(focused) || [];
+    const related = (byNode.get(focused) || []).filter(x => x.attempt_id === e.attempt_id);
     for (const op of related.filter(isOp).slice(0,20)) {
       const actual = ops.get(opKey(op))?.find(x => x.rule === "cardinality");
       jump(box, actual || op, "Run " + op.run_id + " · " + op.reason + " · " +
@@ -635,13 +721,14 @@ function inspector() {
       if (x !== e) jump(block,x,x.rule + " · " + x.reason);
     }
     for (const key of ["parent_operator_id","producer_id","replacement_id"]) {
-      if (f[key]) jump(block,ops.get(e.run_id + "/" + f[key])?.find(isOp),readable(key) + " " + f[key]);
+      if (f[key]) jump(block,ops.get([e.attempt_id,e.run_id,f[key]].join("/"))?.find(isOp),readable(key) + " " + f[key]);
     }
   }
 }
 
-function focusNode(id) {
+function focusNode(id, row = null) {
   focused = id;
+  focusedRow = row;
   compareScans = false;
   pickedColumn = null;
   if (activeView === "columns") return openColumns(id);
@@ -650,20 +737,30 @@ function focusNode(id) {
   }
   inspector();
 }
-// Flatten iteratively. Repeated DAG nodes link to their first definition.
-function walk(root) {
-  const stack = [[root,0]], seen = new Set(), rows = [];
-  while (stack.length && rows.length < 500) {
-    const [id,depth] = stack.pop();
-    const node = nodes.get(id)?.node;
-    rows.push({id,depth,node,again:seen.has(id)});
-    if (!node || seen.has(id)) continue;
-    seen.add(id);
-    for (let i = node.inputs.length - 1; i >= 0; --i) {
-      if (node.inputs[i]) stack.push([node.inputs[i],depth+1]);
+// Flatten iteratively. By default, repeated DAG nodes link to their first definition.
+function walk(root, occurrences = false) {
+  // Keep one cursor per ancestor even for a very wide UNION.
+  const stack = [{inputs:[root], next:0}], seen = new Set(), rows = [];
+  while (stack.length) {
+    const frame = stack.at(-1), parent = frame.parent;
+    if (frame.next === frame.inputs.length) {
+      stack.pop();
+      continue;
     }
+    const index = frame.next++, id = frame.inputs[index];
+    if (!id && !occurrences && parent) continue;
+    if (rows.length === 500) return {root, rows, seen, more:true};
+    const event = nodes.get(id), node = event?.node;
+    // Definitions precede their parents. An explicit null marks an unaddressable
+    // node whose children still count. A missing ID leaves uniqueness unknown.
+    if (occurrences && (node?.stable_id === undefined || !id || (parent && event.event_id >= parent.event))) return;
+    const row = {id,node,parent,index,event:event?.event_id,depth:parent ? parent.depth+1 : 0,again:seen.has(id)};
+    rows.push(row);
+    if (!node || (row.again && !occurrences)) continue;
+    seen.add(id);
+    stack.push({inputs:node.inputs, next:0, parent:row});
   }
-  return {root, rows, seen, more:stack.length > 0};
+  return {root, rows, seen, more:false};
 }
 function planContext() {
   const e = selected;
@@ -711,9 +808,10 @@ function plans(main) {
     label(bar,name);
     add(bar,"code","","Root #" + current.root);
     const body = add(box,"div","tree");
-    for (const {id,depth,node:n,again} of current.rows) {
+    for (const row of current.rows) {
+      const {id,depth,node:n,again} = row;
       const diff = other.root && !other.seen.has(id) && !other.more ? color : "";
-      const b = button(body,"",() => focusNode(id),"node " + diff);
+      const b = button(body,"",() => focusNode(id,row),"node " + diff);
       b.classList.toggle("picked", id === focused);
       b.style.marginLeft = Math.min(20,depth) * 14 + "px";
       b.dataset.node = id;
@@ -796,6 +894,7 @@ function scanSummary(diff) {
          " · " + count(diff.pruned) + " pruned";
 }
 function openColumns(id, column = null) {
+  if (focused !== id) focusedRow = null;
   focused = id;
   pickedColumn = column;
   compareScans = false;
@@ -925,7 +1024,7 @@ function columnsView(main) {
     count(needed.size) + " required above. Other columns can still be read here." :
     "Columns follow output order. Select a definition or an input ID to trace its source.");
   if (!n.columns.length) return note(add(main,"div","box"),"No output columns.");
-  if (!events[0].evidence.full) note(main,"Names and relations require --trace-full on private data.");
+  if (!isPrivate(events[0])) note(main,"Names and relations require --trace-full on private data.");
   const box = add(main,"div","box schema");
   const resolve = sourceResolver(pass);
   columnPages(box,n.columns,n.columns.indexOf(pickedColumn),(columns,offset) => {

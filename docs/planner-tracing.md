@@ -24,8 +24,8 @@ The first command prints a timeline on stderr and leaves the plan on stdout. In 
 from your checkout. The viewer reads it on your machine, with no server, network requests or SQL execution.
 
 1. Select **Passes** in the timeline and step 1 to see the dependent join become a semi join.
-2. Select step 15 and compare the two trees. A new node ID means the planner rebuilt that object. An ancestor
-   can get a new ID even when only one of its inputs changed.
+2. Select step 15 and compare the two trees. A new numeric ID identifies a rebuilt node or, in a private
+   recording, a change to its outer binding. An ancestor can get a new ID when just one input changes.
 3. Open **Join search** and select a region. Compare the incoming and best costs and peak estimates. Follow a
    hyperedge to its required inputs, or select a memo entry to inspect a winning or rejected split.
 4. Open **Execution**. A join's actual output can differ from its estimate. An early limit or a failed attempt
@@ -37,7 +37,7 @@ from your checkout. The viewer reads it on your machine, with no server, network
 | `--trace decisions` | Also reasons and evidence at instrumented sites from binding to runtime |
 | `--trace search` | Also graph vertices, hyperedges, conflicts, splits, candidate calculations and memo choices |
 | `--trace-plans none\|changed\|all` | No snapshots by default, initial and replaced roots plus final, or references on every pass |
-| `--trace-full` | Add private EXPLAIN labels, column names and source relations to snapshots. Requires `changed` or `all` |
+| `--trace-full` | Add private EXPLAIN labels, names, source relations and stable IDs. Requires `changed` or `all` |
 | `--trace-out FILE` | Write JSON Lines. Required with `--format json` and `bench` |
 | `--trace-rule NAME` | Select one detail rule by its exact machine name |
 | `--trace-attempt N`, `--trace-trial N`, `--trace-region N` | Intersect these ordinal filters for detail events. Summary context remains |
@@ -47,6 +47,42 @@ Structure and estimates can reveal sensitive information. Default single-query t
 literal and result values, footer extrema, domain bounds and raw errors. Use `--trace-full` only with your own
 private data. **Never commit, paste, publish or upload traces from ClickBench or TPC-derived workloads**, even
 when redacted. See [the data policy](adr/0006-test-strategy-and-data-policy.md).
+
+## Match a logical node across runs
+
+Use the numeric `node_id` to navigate one try. Use `node.stable_id` to find the same logical subtree
+after a new bind. This example prints addresses on the final plan and also records the intermediate plans.
+
+```sh
+pixi run antb1 explain --table ok=build/dev/fixtures/edge.parquet \
+  -c "SELECT i16 FROM ok WHERE i16 > 2" --addresses \
+  --trace decisions --trace-plans all --trace-full --trace-out private.jsonl
+```
+
+Open the file in the viewer, choose a pass, and click a node on either side of **Plan changes**.
+Copy **Stable ID**, switch to **All events** and paste it into the timeline search to see snapshots and
+events that reference the node.
+Follow the numbered inputs to inspect what determines the ID. A physical operator can lead to its
+logical owner via `node_id`. On a retry, follow `execution.mode` to the tree selected for that run,
+which can be a saved plan. Synthetic operators and temporary choices can have no recorded owner.
+
+For this example the scan has ID `Scan:v1:73a6d144991d9eb4782fc5acc7934175`. Change `2` to `3` and
+export to a second file. The filter and project change ID. The scan keeps its ID. Pruning a field,
+changing a key or swapping different inputs changes the affected subtree. Aliases, column numbering,
+estimates, build side and thread count do not enter the ID. Two plans can have the same ID and
+different costs or physical behavior.
+
+- A unique occurrence uses the bare ID. A self-join can contain two identical scans. Select the specific
+  occurrence to copy a selector such as `<scan-id>~<join-id>/1` for the right input of a unique join.
+  Positions start at zero and follow logical input order. Changing that ancestor can invalidate the selector.
+- A direct path or glob has no portable ID. Use a named table registration. A missing outer binding
+  also makes a correlated subtree unavailable. Full JSONL uses `"stable_id":null` for unavailable nodes.
+  Their independent inputs can still have IDs. Older and anonymous snapshots omit the field.
+- Selectors require a complete tree of at most 500 occurrences in the viewer. Use `explain --addresses`
+  for larger final plans. The flag affects logical EXPLAIN only and works independently of tracing.
+- Treat IDs as private. They expose equality across runs and can reveal guessed literals. The digest is
+  a lookup key with a finite collision risk. See [ADR 0031](adr/0031-runtime-knobs.md) for the version
+  and resolution rules. This interface identifies decision inputs. It does not change planning choices.
 
 ## Follow a column through pruning
 
@@ -534,6 +570,25 @@ can have a truncated one.
 
 In the example above, the first difference is the join order policy during binding.
 
+For two **private** exports, load them as `trace_a` and `trace_b` and run the analysis script again.
+`trace_stable_ids` lists each addressable occurrence after each logical pass, including the initial
+tree. `child_path` is relative to that root. Counts are per pass and include repeated edges to a shared
+node. The view omits incomplete tries, legacy snapshots and trees above the viewer's 500-occurrence
+limit. A unique match between the final plans of two single-attempt, single-trial runs looks like this.
+
+```sql
+WITH final AS (
+    SELECT * FROM trace_stable_ids
+    WHERE step = 29 AND NOT discarded AND NOT ambiguous
+)
+SELECT stable_id, a.node_id AS baseline, b.node_id AS candidate
+FROM final a JOIN final b USING (query_id, try_id, stable_id)
+WHERE a.recording = 'a' AND b.recording = 'b';
+```
+
+For retries or repeated passes, select the intended `attempt_id`, `trial_id` and `event_id` on each side.
+Inspect ambiguous rows separately using the input paths. A missing match can also mean unavailable data.
+
 ## Record a workload
 
 ```sh
@@ -576,12 +631,12 @@ context. Zero denotes an absent ID. `attempt_id` identifies a bind, `block_id` a
 trial, and `run_id` a physical run. `region_id` reuses the region ordinal from the join diagnostics for the attempt.
 Vertex masks make sense only within that region. An unavailable numeric estimate in evidence uses -1.
 
-Snapshots define each immutable node once, children first. `before` and `after` reference root IDs. Decisions
+Snapshots define each immutable node once per binding, children first. `before` and `after` reference root IDs. Decisions
 can also reference temporary nodes outside the snapshots. `sharing.trial` with `lost_consumer` and
 `planning.attempt` with `superseded` invalidate earlier local wins. A failed run can precede a successful retry.
 Only `statement.finish` reports the whole call's outcome. A missing finish or a nonzero `dropped` count means
 the history is incomplete. The event and node identity limits each use `--trace-limit`. A rule or
-scope filter preserves summary context and excludes unrelated detail from both budgets. IDs are local
+scope filter preserves summary context and excludes unrelated detail from both budgets. Numeric IDs are local
 to a recording and can change with the filter. Once a limit stops collection, some optional profiles
 are never created. The drop count describes observed losses and cannot predict the size of an uncapped
 trace.

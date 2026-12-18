@@ -11,6 +11,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -21,6 +22,7 @@
 #include "antb1/plan/explain.h"
 #include "antb1/plan/join_kind.h"
 #include "antb1/plan/logical_plan.h"
+#include "antb1/plan/stable_id.h"
 #include "antb1/plan/storage_trace.h"
 #include "antb1/plan/types.h"
 
@@ -294,7 +296,8 @@ void PlannerTrace::Emit(TraceEvent& event, bool terminal) {
 
 void PlannerTrace::Start() {
   nodes_.clear();
-  events_ = dropped_ = trials_ = blocks_ = statement_ = attempts_ = runs_ = 0;
+  last_snapshot_.reset();
+  node_count_ = events_ = dropped_ = trials_ = blocks_ = statement_ = attempts_ = runs_ = 0;
   saved_.reset();
   input_.reset();
   scope_ = {};
@@ -328,6 +331,7 @@ void PlannerTrace::Finish(bool ok) {
                     {"trials", trials_}};
   Emit(event, true);
   nodes_.clear();
+  last_snapshot_.reset();
 }
 
 void PlannerTrace::BeginAttempt() {
@@ -548,26 +552,66 @@ uint64_t PlannerTrace::OwnerId(const WeakNode& node) {
   if (const auto it = nodes_.find(node); it != nodes_.end()) {
     return it->second.id;
   }
-  if (nodes_.size() >= options_.max_events) {
+  const uint64_t id = AllocateId();
+  if (id != 0) {
+    nodes_.emplace(node, Identity{.id = id});
+  }
+  return id;
+}
+
+uint64_t PlannerTrace::AllocateId() {
+  if (node_count_ >= options_.max_events) {
     ++dropped_;
     return 0;
   }
-  const uint64_t id = nodes_.size() + 1;
-  nodes_.emplace(node, Identity{.id = id});
-  return id;
+  return ++node_count_;
 }
+
+struct PlannerTrace::SnapshotContext {
+  StableIds ids;
+  std::unordered_map<const LogicalNode*, uint64_t> visited;
+};
 
 uint64_t PlannerTrace::Snapshot(const LogicalNodePtr& node) {
   if (!node || options_.plans == TracePlans::kNone) {
     return 0;
   }
-  const uint64_t id = NodeId(node);
-  if (id == 0) {
+  if (!options_.full) {
+    return SnapshotNode(node, nullptr);
+  }
+  // An unchanged root has the same bindings. For a new tree, compute once at the root
+  // so dependent right inputs can see their outer columns. Never retain the tree.
+  if (!last_snapshot_.owner_before(node) && !node.owner_before(last_snapshot_)) {
+    return NodeId(node);
+  }
+  if (events_ >= options_.max_events) {
+    ++dropped_;
+    return 0;
+  }
+  last_snapshot_.reset();
+  SnapshotContext context{.ids = ComputeStableIds(node)};
+  const uint64_t id = SnapshotNode(node, &context);
+  if (id != 0) {
+    last_snapshot_ = node;
+  }
+  return id;
+}
+
+uint64_t PlannerTrace::SnapshotNode(const LogicalNodePtr& node, SnapshotContext* context) {
+  if (!node) {
+    return 0;
+  }
+  if (context != nullptr) {
+    if (const auto it = context->visited.find(node.get()); it != context->visited.end()) {
+      return it->second;
+    }
+  }
+  if (NodeId(node) == 0) {
     return 0;
   }
   auto& identity = nodes_.find(node)->second;
-  if (identity.emitted) {
-    return id;
+  if (context == nullptr && identity.emitted) {
+    return identity.id;
   }
   if (events_ >= options_.max_events) {
     ++dropped_;
@@ -578,24 +622,52 @@ uint64_t PlannerTrace::Snapshot(const LogicalNodePtr& node) {
   event.rule = "node";
   event.reason = "defined";
   event.outcome = TraceOutcome::kApplied;
-  event.node_id = id;
   auto& data = event.node.emplace();
   data.kind = NodeName(*node);
   for (const auto& input : InputsOf(*node)) {
-    const auto child = Snapshot(input);
+    const auto child = SnapshotNode(input, context);
     if (child == 0 && input) {
       return 0;
     }
     data.inputs.push_back(child);
   }
-  data.columns = OutputIds(*node);
-  std::visit(SnapshotColumns{.out = data, .full = options_.full}, *node);
-  if (options_.full) {
+  if (context != nullptr) {
+    if (const auto it = context->ids.find(node.get()); it != context->ids.end()) {
+      data.stable_id = it->second;
+    }
+    // A changed outer binding can change a descendant even under an unaddressable
+    // parent. Check child links as well as the digest, preserving earlier snapshots.
+    for (const auto& definition : identity.definitions) {
+      if (definition.stable_id == data.stable_id && definition.inputs == data.inputs) {
+        identity.id = definition.id;
+        context->visited.emplace(node.get(), identity.id);
+        return identity.id;
+      }
+    }
+    if (identity.emitted) {
+      const auto next = AllocateId();
+      if (next == 0) {
+        return 0;
+      }
+      identity.id = next;
+    }
     data.detail = ExplainNode(*node);
   }
+  event.node_id = identity.id;
+  data.columns = OutputIds(*node);
+  std::visit(SnapshotColumns{.out = data, .full = options_.full}, *node);
   Emit(event);
-  identity.emitted = event.event_id != 0;
-  return identity.emitted ? id : 0;
+  if (event.event_id == 0) {
+    return 0;
+  }
+  identity.emitted = true;
+  if (context != nullptr) {
+    context->visited.emplace(node.get(), identity.id);
+    identity.definitions.push_back({.id = identity.id,
+                                    .stable_id = std::move(data.stable_id),
+                                    .inputs = std::move(data.inputs)});
+  }
+  return identity.id;
 }
 
 void PlannerTrace::BeginStep(int step, const LogicalNodePtr& input) {
@@ -609,6 +681,9 @@ void PlannerTrace::BeginStep(int step, const LogicalNodePtr& input) {
     event.reason = "bound";
     event.outcome = TraceOutcome::kApplied;
     event.after = Snapshot(input);
+    if (event.after != 0) {
+      before_ = event.after;
+    }
     event.node_id = before_;
     Emit(event);
   }
@@ -636,6 +711,9 @@ void PlannerTrace::EndStep(const LogicalNodePtr& output, std::string_view reason
       (options_.plans == TracePlans::kChanged && (changed || event.step == 29))) {
     event.before = before_;
     event.after = Snapshot(output);
+    if (event.after != 0) {
+      event.node_id = event.after;
+    }
   }
   Emit(event);
   scope_.step = 0;
