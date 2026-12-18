@@ -188,8 +188,8 @@ arrow::Result<std::unique_ptr<exec::Operator>> PreparePhysical(const plan::Logic
                    op.ok() ? "built" : "build_error",
                    {{"status", static_cast<int>(op.status().code())},
                     {"node_id", trace->NodeId(logical.root)}});
-    // The build summary can consume the last slot. Still account for selected
-    // decisions already captured on a failed build or a physical EXPLAIN.
+    // The build summary can consume the last slot. Publish decisions from any
+    // profile that captured them, even if WantsOperators() has since become false.
     if (!op.ok() && profile != nullptr && profile->choices() != nullptr) {
       OperatorTrace(*trace).Planned(*profile);
     }
@@ -207,7 +207,7 @@ arrow::Result<std::shared_ptr<arrow::Table>> ExecutePhysical(const plan::Logical
     return exec::Drain(*op, ctx);
   }
   std::optional<OperatorTrace> operators;
-  if (ProfileDecisions(trace) && profile != nullptr) {
+  if (profile != nullptr && profile->choices() != nullptr) {
     operators.emplace(*trace);
     operators->Planned(*profile);
   }

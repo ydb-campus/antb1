@@ -320,6 +320,30 @@ TEST_F(SessionTest, PhysicalBuildAtTraceLimitCountsOnlySelectedOperators) {
   }
 }
 
+TEST_F(SessionTest, ExecutedTraceCountsSelectedDecisionsAfterLastSlot) {
+  auto session = Session::Make().ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("t", {path_}).ok());
+  constexpr std::string_view kSql = "SELECT AdvEngineID FROM t";
+  for (const auto* rule : {"operator", "cardinality"}) {
+    SessionTrace baseline;
+    plan::PlannerTrace full(baseline, {.rule = rule});
+    ASSERT_TRUE(session->ExplainAnalyze(kSql, &full).ok());
+    const auto build = std::ranges::find(baseline.events, "build", &plan::TraceEvent::rule);
+    ASSERT_NE(build, baseline.events.end());
+    ASSERT_NE(std::ranges::find(baseline.events, rule, &plan::TraceEvent::rule),
+              baseline.events.end());
+    const auto omitted = std::ranges::count_if(baseline.events, [&](const auto& event) {
+      return event.event_id > build->event_id && event.rule != "finish";
+    });
+    SessionTrace sink;
+    plan::PlannerTrace trace(sink, {.max_events = build->event_id, .rule = rule});
+    ASSERT_TRUE(session->ExplainAnalyze(kSql, &trace).ok());
+    ASSERT_EQ(sink.events.size(), build->event_id + 1);
+    EXPECT_EQ(sink.events.back().reason, "truncated");
+    EXPECT_EQ(TraceValue(sink.events.back(), "dropped"), omitted);
+  }
+}
+
 TEST_F(SessionTest, TracesOnlyReferencedTablesAndKeepsRegistrationOutsideTheStatement) {
   SessionOptions options;
   options.default_overrides = {{"eventdate", plan::LogicalType::kDate},
