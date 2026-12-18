@@ -81,8 +81,9 @@ physical planning and execution. Inspect the phase to distinguish them.
 | Which equalities survived? | `dphyp`, with `search` | `crossing_key`, `reconstruct_key` |
 | What did the join cost? | `cost` | `build_side`, `work`, `inner_step`, `directed_build`, `directed_work` |
 | Did memory change the winner? | `cost` | `memory_bound`, `build_memory`, `probe_memory`, `peak_memory`, `memory_dominance`, `preference` |
-| Why did a partial aggregate move? | `placement` | `partial_legality`, `lookup_slice`, `grouping_width`, `partial_cost`, `exchange_aggregates` |
-| Why split aggregation across UNION arms? | `placement` | `union_states`, `union_arm_cost`, `union_split`, `union_pre_sum` |
+| Could aggregation wait for join search? | `placement` | `defer_partial`, `partial_path`, `partial_legality` |
+| Why did a partial aggregate move? | `placement` | `lookup_slice`, `grouping_width`, `partial_cost`, `partial_candidate`, `exchange_aggregates` |
+| Why split aggregation across UNION arms? | `placement` | `union_eligibility`, `union_candidate`, `union_measure`, `union_pre_sum`, `union_states`, `union_arm_cost`, `union_split` |
 | What could multiple readers share? | `sharing` | `discovery`, `equivalence`, `collect`, `window_eligibility`, `group_mapping` |
 | Why was a producer selected? | `sharing` | `result`, `bounds`, `compound`, `join`, `topn_build`, `select_producer` |
 | Could the readers use different filters? | `sharing` | `partition_candidate`, `partition_pruning`, `reader_parts`, `partition_scan`, `partition_budget` |
@@ -264,6 +265,59 @@ estimate silently. Use `--trace search` to see how DPhyp or DPccp priced the can
 Search and execution can use different cardinalities. `join_rows` uses the strongest crossing divisor
 for one executable join. Its `a_column` and `b_column` follow the stored edge even when a candidate
 swaps left and right. A uniform estimate uses one representative key. No raw key values are recorded.
+
+### Follow a partial aggregate through join search
+
+Use `--trace decisions` with the synthetic edge fixture. All the rules below are in the `placement`
+phase. Call, expression, key and arm positions start at zero. A position of -1 means no such slot.
+
+```sh
+pixi run antb1 explain --table t=build/dev/fixtures/edge.parquet \
+  -c "SELECT a.i32, MIN(a.i16), MAX(b.i16) FROM t a JOIN t b ON a.i32=b.i32 GROUP BY a.i32" \
+  --trace decisions --trace-out mixed.jsonl
+```
+
+1. At step 8, `defer_partial` reports `safe_to_defer`. If moving the call might expose an error,
+   `checked_group` identifies an accumulator check. For a computed value, `compute_id` and
+   `expression` locate the normalized expression whose volatility or failure risk blocked deferral.
+   The planner can revisit this check at step 17.
+2. At step 18, `partial_legality` reports `mixed_or_missing_argument` for `call = 1`. The first
+   call chose the left input (`selected_left = 1`). The second reads only the right input. No single
+   partial can compute both. Match the aggregate's `node_id` and `join_id` to `partial_path`'s
+   `aggregate_id` and `node_id` within the same attempt, trial and step. Node IDs can change on a rewrite.
+3. When a placement is legal, `partial_cost` prices joins from nearest to deepest. The walk can
+   continue past a cost rejection. `partial_candidate` lists the admitted choices in the opposite
+   order, starting at rank zero. Match each to `exchange_aggregates` by aggregate and join IDs.
+   An early placement uses step 9. Step 22 retries only filtered lookups.
+
+The [fallback test](../src/plan/tests/aggregate_placement_test.cc) admits two choices. At depth two,
+`column_needed_above` names the column the partial would discard and the `path_node` that still needs it.
+At depth one, that node becomes the chosen join. The successful exchange identifies the new `result_id`.
+After a success, lower-ranked alternatives have no construction event.
+
+### Compare the two UNION alternatives
+
+```sh
+pixi run antb1 explain --table t=build/dev/fixtures/edge.parquet \
+  -c "SELECT d.i32, SUM(CASE WHEN d.i16=1 THEN f.i32 END) FROM (SELECT i16,i32 FROM t UNION ALL SELECT i16,i32 FROM t) f JOIN t d ON f.i16=d.i16 GROUP BY d.i32" \
+  --threads 4 --trace decisions --trace-out arms.jsonl
+```
+
+Here `call = 0` reads both join inputs. The general partial fails at step 18. At step 20, follow
+the same aggregate's `node_id` through the UNION checks.
+
+- `union_eligibility` reports `mergeable` for both arms. On refusal, inspect the build column, arm,
+  part or call that failed. `union_candidate` summarizes whether the planner can try either rewrite.
+- `union_measure` links each conditional sum to a proposed state. Calls reading the same UNION
+  `slot` can reuse a measure even when their conditions differ. Check `union_pre_sum` for the
+  decision to sum in each arm before testing the condition on the build side.
+  The state fits, but the planner estimates 22 groups for 24 input rows. It requires an eightfold
+  reduction, so `no_reduction` rules out this alternative. For a shape refusal, inspect `call`,
+  `argument` and the zero-based predicate `operand` when present.
+- The planner then prices a separate join and grouping per arm. `union_states` with `arm = -1`
+  checks the shared budget for this alternative. The first `union_arm_cost` already exceeds
+  `keep_cost`, so `union_split` reports `priced_arms = 1` and `stopped_early = 1`. A split that
+  gets through all arms still has to meet the stricter `max_split_cost` threshold.
 
 ### Explain a repeated aggregate
 

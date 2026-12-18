@@ -58,7 +58,8 @@ struct RowsOf {
 
   std::optional<int64_t> Report(std::string_view reason, std::optional<int64_t> rows,
                                 std::size_t count = 0) const {
-    if (auto* trace = estimates.trace()) {
+    if (auto* trace = estimates.trace();
+        trace != nullptr && trace->WantsDecision("operator_rows")) {
       trace->Decision("statistics", "operator_rows",
                       rows ? TraceOutcome::kApplied : TraceOutcome::kSkipped, reason,
                       {{"node_id", owner == nullptr ? 0 : trace->NodeId(*owner)},

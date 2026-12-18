@@ -63,14 +63,14 @@ std::optional<ColumnId> ThroughProjects(const LogicalNode* node, ColumnId id) {
 }
 
 // Use a table-wide bound including NULL. A single part's dictionary hint cannot bound an arm.
-std::optional<int64_t> GroupDomain(const LogicalNodePtr& input, ColumnId id, PlannerTrace* trace) {
+ScanKeyDomain GroupDomain(const LogicalNodePtr& input, ColumnId id, PlannerTrace* trace) {
   const auto column = ThroughProjects(input.get(), id);
   if (!column.has_value()) {
-    return std::nullopt;
+    return {};
   }
   std::array<ScanKeyDomain, 1> source;
   EachDistinctValues(*input, std::array{*column}, source, trace);
-  return source.front().max_values;
+  return source.front();
 }
 
 struct Arm {
@@ -79,20 +79,23 @@ struct Arm {
   int64_t largest;
 };
 
-std::optional<Arm> ScanArm(const LogicalNodePtr& input) {
-  const auto* scan = std::get_if<ScanNode>(BelowProjects(input.get()));
+std::optional<Arm> ScanArm(const LogicalNodePtr& input, std::size_t index, const auto& reject) {
+  const auto* source = BelowProjects(input.get());
+  const auto* scan = std::get_if<ScanNode>(source);
   if (scan == nullptr || !scan->table) {
-    return std::nullopt;
+    return reject(scan == nullptr ? "arm_not_scan" : "missing_arm_table", {"arm", index},
+                  {"constant_projection", source == nullptr});
   }
   const auto total = scan->table->exact_row_count();
   if (!total || *total < 0) {
-    return std::nullopt;
+    return reject(total ? "negative_arm_rows" : "unknown_arm_rows", {"arm", index},
+                  {"rows", total.value_or(-1)});
   }
   Arm arm{.rows = *total, .parts = 0, .largest = 0};
   for (int64_t p = 0; p < scan->table->num_parts(); ++p) {
     const auto rows = scan->table->part_rows(p);
     if (!rows.has_value() || *rows < 0) {
-      return std::nullopt;
+      return reject(rows ? "negative_part_rows" : "unknown_part_rows", {"arm", index}, {"part", p});
     }
     if (*rows > 0) {
       ++arm.parts;
@@ -107,21 +110,25 @@ bool NarrowSum(LogicalType type) {
          (type == LogicalType::kDecimal && type.width() <= LogicalType::kMaxNarrowDecimalWidth);
 }
 
-bool Mergeable(const AggregateCall& call, Int128 max_join_rows) {
+// An empty reason means the call can be merged even at the join's upper row bound.
+std::string_view MergeBlocker(const AggregateCall& call, Int128 max_join_rows) {
   if (call.kind == AggKind::kCount || call.kind == AggKind::kCountStar) {
-    return max_join_rows <= std::numeric_limits<int64_t>::max();
+    return max_join_rows <= std::numeric_limits<int64_t>::max() ? "" : "count_overflow";
   }
   if (!call.arg.has_value() || call.arg->type == LogicalType::kVarchar ||
       call.arg->type == LogicalType::kDouble) {
-    return false;
+    return call.arg ? "argument_type" : "missing_argument";
   }
   if (call.kind == AggKind::kMin || call.kind == AggKind::kMax) {
-    return true;
+    return {};
+  }
+  if (call.kind != AggKind::kSum || !NarrowSum(call.arg->type)) {
+    return call.kind == AggKind::kSum ? "wide_sum" : "aggregate_kind";
   }
   // Bound every intermediate as well as the final decimal(38,s) partial. Even a decimal64
   // outside the declared precision lies within the physical signed 64-bit range.
-  return call.kind == AggKind::kSum && NarrowSum(call.arg->type) &&
-         max_join_rows <= (PowerOfTen(38) - 1) / (Int128{std::numeric_limits<int64_t>::max()} + 1);
+  const Int128 limit = (PowerOfTen(38) - 1) / (Int128{std::numeric_limits<int64_t>::max()} + 1);
+  return max_join_rows <= limit ? "" : "sum_overflow";
 }
 
 struct Candidate {
@@ -137,26 +144,62 @@ struct Candidate {
   int64_t rows;
 };
 
-std::optional<Candidate> Find(const GroupAggregateNode& group, PlannerTrace* trace) {
+std::optional<Candidate> Find(const LogicalNodePtr& node, const GroupAggregateNode& group,
+                              PlannerTrace* trace) {
   const auto* compute = std::get_if<ComputeNode>(group.input.get());
   const auto* join =
       std::get_if<JoinNode>(compute != nullptr ? compute->input.get() : group.input.get());
-  if (join == nullptr || join->kind != JoinKind::kInner || join->keys.size() != 1 ||
-      !join->residual.empty() || group.keys.size() != 1 || group.aggregates.empty()) {
+  const bool observe = trace != nullptr && trace->WantsDecision("union_eligibility");
+  const auto reject = [&](std::string_view reason, TraceNumber first, TraceNumber second) {
+    if (observe) {
+      trace->Decision("placement", "union_eligibility", TraceOutcome::kRejected, reason,
+                      {{"node_id", trace->NodeId(node)}, first, second});
+    }
     return std::nullopt;
+  };
+  if (join == nullptr || join->kind != JoinKind::kInner) {
+    return reject(join == nullptr ? "no_join" : "join_kind", {"compute", compute != nullptr},
+                  {"kind", join == nullptr ? -1 : std::to_underlying(join->kind)});
+  }
+  if (join->keys.size() != 1 || !join->residual.empty()) {
+    return reject(join->keys.size() != 1 ? "join_keys" : "residual", {"keys", join->keys.size()},
+                  {"residuals", join->residual.size()});
+  }
+  if (group.keys.size() != 1 || group.aggregates.empty()) {
+    return reject(group.keys.size() != 1 ? "group_keys" : "no_calls", {"keys", group.keys.size()},
+                  {"calls", group.aggregates.size()});
   }
   const auto& probe = join->build == BuildSide::kRight ? join->left : join->right;
   const auto& build = join->build == BuildSide::kRight ? join->right : join->left;
-  const auto* branches = std::get_if<UnionAllNode>(BelowProjects(probe.get()));
-  const auto* dim = std::get_if<ScanNode>(BelowProjects(build.get()));
-  if (branches == nullptr || branches->inputs.size() < 2 || dim == nullptr || !dim->table ||
-      group.keys[0].type == LogicalType::kDouble || group.keys[0].type == LogicalType::kVarchar) {
-    return std::nullopt;
+  const auto* probe_source = BelowProjects(probe.get());
+  const auto* branches = std::get_if<UnionAllNode>(probe_source);
+  if (branches == nullptr || branches->inputs.size() < 2) {
+    return reject(branches == nullptr ? "probe_not_union" : "too_few_arms",
+                  {"constant_projection", probe_source == nullptr},
+                  {"arms", branches == nullptr ? 0 : branches->inputs.size()});
+  }
+  const auto* build_source = BelowProjects(build.get());
+  const auto* dim = std::get_if<ScanNode>(build_source);
+  if (dim == nullptr || !dim->table) {
+    return reject(dim == nullptr ? "build_not_scan" : "missing_build_table",
+                  {"build_left", join->build == BuildSide::kLeft},
+                  {"constant_projection", build_source == nullptr});
+  }
+  const auto& key = group.keys.front();
+  if (key.type == LogicalType::kDouble || key.type == LogicalType::kVarchar) {
+    return reject("group_type", {"column", std::to_underlying(key.id)},
+                  {"type", std::to_underlying(key.type.id())});
   }
   const auto build_rows = dim->table->exact_row_count();
-  const auto groups = GroupDomain(build, group.keys[0].id, trace);
-  if (!build_rows || *build_rows <= 0 || !groups.has_value()) {
-    return std::nullopt;
+  const auto domain = GroupDomain(build, key.id, trace);
+  if (!build_rows || *build_rows <= 0) {
+    return reject(build_rows ? "non_positive_build_rows" : "unknown_build_rows",
+                  {"build_rows", build_rows.value_or(-1)},
+                  {"groups", domain.max_values.value_or(-1)});
+  }
+  if (!domain.max_values) {
+    return reject(domain.scan == nullptr ? "group_not_from_build" : "unknown_group_domain",
+                  {"column", std::to_underlying(key.id)}, {"build_rows", *build_rows});
   }
   Candidate candidate{.group = group,
                       .compute = compute,
@@ -166,32 +209,65 @@ std::optional<Candidate> Find(const GroupAggregateNode& group, PlannerTrace* tra
                       .branches = *branches,
                       .arms = {},
                       .build_rows = *build_rows,
-                      .groups = *groups,
+                      .groups = *domain.max_values,
                       .rows = 0};
   for (const auto& input : branches->inputs) {
-    const auto arm = ScanArm(input);
-    if (!arm.has_value() || arm->rows < 0 ||
-        arm->rows > std::numeric_limits<int64_t>::max() - candidate.rows) {
+    const auto index = candidate.arms.size();
+    const auto arm = ScanArm(input, index, reject);
+    if (!arm.has_value()) {
       return std::nullopt;
+    }
+    if (arm->rows > std::numeric_limits<int64_t>::max() - candidate.rows) {
+      return reject("union_rows_overflow", {"arm", index}, {"rows_before", candidate.rows});
     }
     candidate.arms.push_back(*arm);
     candidate.rows += arm->rows;
   }
+  if (candidate.rows == 0) {
+    return reject("empty_union", {"arms", candidate.arms.size()}, {"rows", candidate.rows});
+  }
   const Int128 max_rows = Int128{candidate.rows} * candidate.build_rows;
-  if (candidate.rows == 0 || !std::ranges::all_of(group.aggregates, [&](const auto& call) {
-        return Mergeable(call, max_rows);
-      })) {
-    return std::nullopt;
+  for (std::size_t i = 0; i < group.aggregates.size(); ++i) {
+    const auto& call = group.aggregates[i];
+    const auto reason = MergeBlocker(call, max_rows);
+    if (!reason.empty()) {
+      if (observe) {
+        trace->Decision("placement", "union_eligibility", TraceOutcome::kRejected, reason,
+                        {{"node_id", trace->NodeId(node)},
+                         {"call", i},
+                         {"kind", std::to_underlying(call.kind)},
+                         {"column", std::to_underlying(call.arg ? call.arg->id : kNoColumnId)},
+                         {"type", call.arg ? std::to_underlying(call.arg->type.id()) : -1},
+                         {"rows", candidate.rows},
+                         {"build_rows", candidate.build_rows}});
+      }
+      return std::nullopt;
+    }
+  }
+  if (observe) {
+    trace->Decision("placement", "union_eligibility", TraceOutcome::kApplied, "mergeable",
+                    {{"node_id", trace->NodeId(node)},
+                     {"column", std::to_underlying(key.id)},
+                     {"groups", candidate.groups},
+                     {"calls", group.aggregates.size()},
+                     {"arms", candidate.arms.size()},
+                     {"rows", candidate.rows},
+                     {"build_rows", candidate.build_rows}});
   }
   return candidate;
 }
 
 // An arm index identifies a pre-sum. The split check covers all arms together.
-bool FitsStates(const BindOptions& options, int64_t groups, std::size_t columns, int64_t arm = -1) {
+bool FitsStates(const LogicalNodePtr& node, const BindOptions& options, int64_t groups,
+                std::size_t columns, int64_t arm = -1) {
+  const bool observe = options.trace != nullptr && options.trace->WantsDecision("union_states");
   if (!options.memory_limit.has_value()) {
-    if (options.trace != nullptr) {
+    if (observe) {
       options.trace->Decision("placement", "union_states", TraceOutcome::kSkipped, "unlimited",
-                              {{"arm", arm}, {"groups", groups}, {"columns", columns}});
+                              {{"node_id", options.trace->NodeId(node)},
+                               {"arm", arm},
+                               {"groups", groups},
+                               {"columns", columns}});
     }
     return true;
   }
@@ -203,11 +279,12 @@ bool FitsStates(const BindOptions& options, int64_t groups, std::size_t columns,
   const Int128 bytes = per_group * groups * tables;
   const auto budget = *options.memory_limit / 2;
   const bool fits = bytes <= budget;
-  if (options.trace != nullptr) {
+  if (observe) {
     options.trace->Decision("placement", "union_states",
                             fits ? TraceOutcome::kApplied : TraceOutcome::kRejected,
                             fits ? "within_budget" : "over_budget",
-                            {{"arm", arm},
+                            {{"node_id", options.trace->NodeId(node)},
+                             {"arm", arm},
                              {"groups", groups},
                              {"columns", columns},
                              {"threads", options.threads},
@@ -220,11 +297,13 @@ bool FitsStates(const BindOptions& options, int64_t groups, std::size_t columns,
   return fits;
 }
 
-bool WorthSplitting(const Candidate& c, const BindOptions& options) {
+bool WorthSplitting(const LogicalNodePtr& node, const Candidate& c, const BindOptions& options) {
+  const bool observe = options.trace != nullptr && options.trace->WantsDecision("union_split");
   const auto reject = [&](std::string_view reason) {
-    if (options.trace != nullptr) {
+    if (observe) {
       options.trace->Decision("placement", "union_split", TraceOutcome::kRejected, reason,
-                              {{"groups", c.groups},
+                              {{"node_id", options.trace->NodeId(node)},
+                               {"groups", c.groups},
                                {"threads", options.threads},
                                {"batch_size", options.batch_size},
                                {"group_limit", std::min<int64_t>(65536, options.batch_size) / 4},
@@ -238,7 +317,7 @@ bool WorthSplitting(const Candidate& c, const BindOptions& options) {
   if (Int128{4} * c.groups > std::min<int64_t>(65536, options.batch_size)) {
     return reject("too_many_groups");
   }
-  if (!FitsStates(options, c.groups, c.group.aggregates.size())) {
+  if (!FitsStates(node, options, c.groups, c.group.aggregates.size())) {
     return reject("state_budget");
   }
   // Units of probe rows: charge a build row or a serial state merge four units and a task 1024.
@@ -256,11 +335,12 @@ bool WorthSplitting(const Candidate& c, const BindOptions& options) {
     const Int128 merge = lanes > 0 ? Int128{4} * (arm.parts + Int128{1}) * c.groups : 0;
     const Int128 tasks = Int128{1024} * arm.parts;
     split += build + probe + merge + tasks;
-    if (options.trace != nullptr) {
+    if (options.trace != nullptr && options.trace->WantsDecision("union_arm_cost")) {
       const std::string_view limit = arm.largest > balanced ? "largest_part" : "balanced";
       options.trace->Decision("placement", "union_arm_cost", TraceOutcome::kApplied,
                               lanes > 0 ? limit : "empty_arm",
-                              {{"arm", priced},
+                              {{"node_id", options.trace->NodeId(node)},
+                               {"arm", priced},
                                {"rows", arm.rows},
                                {"parts", arm.parts},
                                {"lanes", lanes},
@@ -278,12 +358,13 @@ bool WorthSplitting(const Candidate& c, const BindOptions& options) {
     }
   }
   const bool worth = split <= keep && 5 * split <= 4 * keep;
-  if (options.trace != nullptr) {
+  if (observe) {
     const std::string_view loss = split > keep ? "cost_exceeded" : "insufficient_margin";
     options.trace->Decision("placement", "union_split",
                             worth ? TraceOutcome::kApplied : TraceOutcome::kRejected,
                             worth ? "lower_cost" : loss,
-                            {{"keep_cost", SaturatedEstimate(keep)},
+                            {{"node_id", options.trace->NodeId(node)},
+                             {"keep_cost", SaturatedEstimate(keep)},
                              {"split_cost", SaturatedEstimate(split)},
                              {"rows", c.rows},
                              {"build_rows", c.build_rows},
@@ -326,53 +407,100 @@ struct Measure {
   ColumnId partial;
 };
 
-LogicalNodePtr PreSum(const Candidate& c, const BindOptions& options, ColumnId& last) {
-  if (c.compute == nullptr) {
+LogicalNodePtr PreSum(const LogicalNodePtr& node, const Candidate& c, const BindOptions& options,
+                      ColumnId& last) {
+  auto* trace = options.trace;
+  const bool observe = trace != nullptr && trace->WantsDecision("union_pre_sum");
+  const auto reject = [&](std::string_view reason, TraceNumber first, TraceNumber second) {
+    if (observe) {
+      trace->Decision("placement", "union_pre_sum", TraceOutcome::kRejected, reason,
+                      {{"node_id", trace->NodeId(node)}, first, second});
+    }
     return nullptr;
+  };
+  if (c.compute == nullptr) {
+    return reject("no_compute", {"calls", c.group.aggregates.size()}, {"arms", c.arms.size()});
   }
   const auto& pair = c.join.keys.front();
   const BoundColumn& key = c.join.build == BuildSide::kRight ? pair.left : pair.right;
   const auto key_slot = UnionSlot(c, key.id);
   if (!key_slot || key.type == LogicalType::kVarchar || key.type == LogicalType::kDouble) {
-    return nullptr;
+    return reject(key_slot ? "probe_key_type" : "probe_key_not_union",
+                  {"column", std::to_underlying(key.id)},
+                  {"type", std::to_underlying(key.type.id())});
   }
   const auto build_ids = OutputIds(*c.build);
   std::vector<Measure> measures;
   auto compute = *c.compute;
   auto final = c.group;
   std::vector<bool> used(compute.exprs.size(), false);
-  for (auto& call : final.aggregates) {
-    if (call.kind != AggKind::kSum || !call.arg) {
+  for (std::size_t i = 0; i < final.aggregates.size(); ++i) {
+    auto& call = final.aggregates[i];
+    const auto refuse_call = [&](std::string_view reason, int64_t operand = -1,
+                                 ColumnId column = kNoColumnId) {
+      if (observe) {
+        trace->Decision("placement", "union_pre_sum", TraceOutcome::kRejected, reason,
+                        {{"node_id", trace->NodeId(node)},
+                         {"call", i},
+                         {"kind", std::to_underlying(call.kind)},
+                         {"argument", std::to_underlying(call.arg ? call.arg->id : kNoColumnId)},
+                         {"operand", operand},
+                         {"column", std::to_underlying(column)}});
+      }
       return nullptr;
+    };
+    if (call.kind != AggKind::kSum || !call.arg) {
+      return refuse_call(call.kind == AggKind::kSum ? "missing_argument" : "not_sum");
     }
     const auto pos = Position(compute.ids, call.arg->id);
     if (!pos) {
-      return nullptr;
+      return refuse_call("argument_not_computed");
     }
     const Expr& original = *c.compute->exprs[*pos];
     const auto* conditional = std::get_if<CaseExpr>(&original.node);
-    if (conditional == nullptr || conditional->whens.size() != 1 || !conditional->whens[0] ||
-        !conditional->thens[0] || conditional->otherwise ||
-        conditional->thens[0]->type != original.type) {
-      return nullptr;
+    if (conditional == nullptr || conditional->whens.size() != 1) {
+      return refuse_call(conditional == nullptr ? "not_case" : "case_arity");
+    }
+    if (!conditional->whens[0] || !conditional->thens[0]) {
+      return refuse_call(!conditional->whens[0] ? "missing_when" : "missing_then");
+    }
+    if (conditional->otherwise || conditional->thens[0]->type != original.type) {
+      return refuse_call(conditional->otherwise ? "explicit_else" : "then_type");
     }
     const auto* column = std::get_if<ColumnExpr>(&conditional->thens[0]->node);
     const auto* pred = std::get_if<PredicateExpr>(&conditional->whens[0]->node);
-    if (column == nullptr || pred == nullptr ||
-        !std::ranges::all_of(pred->operands, [&](const ExprPtr& operand) {
-          const auto* read = std::get_if<ColumnExpr>(&operand->node);
-          return read != nullptr && std::ranges::contains(build_ids, read->id);
-        })) {
-      return nullptr;
+    if (column == nullptr || pred == nullptr) {
+      return refuse_call(column == nullptr ? "then_not_column" : "when_not_predicate");
+    }
+    for (std::size_t j = 0; j < pred->operands.size(); ++j) {
+      const auto* read = std::get_if<ColumnExpr>(&pred->operands[j]->node);
+      if (read == nullptr || !std::ranges::contains(build_ids, read->id)) {
+        return refuse_call(read == nullptr ? "when_not_column" : "when_not_build",
+                           Narrow<int64_t>(j), read == nullptr ? kNoColumnId : read->id);
+      }
     }
     const auto slot = UnionSlot(c, column->id);
     if (!slot) {
-      return nullptr;
+      return refuse_call("then_not_union", -1, column->id);
     }
     auto measure = std::ranges::find(measures, *slot, &Measure::slot);
-    if (measure == measures.end()) {
+    const bool reuse = measure != measures.end();
+    if (!reuse) {
       measures.push_back({.slot = *slot, .sum_type = call.type, .partial = Mint(last)});
       measure = std::prev(measures.end());
+    }
+    // The same input can feed several conditional sums. Identify the proposed state
+    // by ordinal, since its tentative column ID can be reused if this rewrite loses.
+    if (trace != nullptr && trace->WantsDecision("union_measure")) {
+      trace->Decision("placement", "union_measure", TraceOutcome::kApplied,
+                      reuse ? "reuse_measure" : "new_measure",
+                      {{"node_id", trace->NodeId(node)},
+                       {"call", i},
+                       {"expression", *pos},
+                       {"column", std::to_underlying(column->id)},
+                       {"key_slot", *key_slot},
+                       {"slot", *slot},
+                       {"measure", measure - measures.begin()}});
     }
     auto value = *conditional->thens[0];
     value.node = ColumnExpr{.id = measure->partial};
@@ -384,8 +512,11 @@ LogicalNodePtr PreSum(const Candidate& c, const BindOptions& options, ColumnId& 
     call.arg->type = call.type;
     used[*pos] = true;
   }
-  if (std::ranges::find(used, false) != used.end()) {
-    return nullptr;
+  const auto unused = std::ranges::find(used, false);
+  if (unused != used.end()) {
+    const auto index = Narrow<std::size_t>(unused - used.begin());
+    return reject("unused_compute", {"slot", index},
+                  {"column", std::to_underlying(compute.ids[index])});
   }
 
   UnionAllNode partials{.ids = {key.id}, .span = c.branches.span};
@@ -397,12 +528,17 @@ LogicalNodePtr PreSum(const Candidate& c, const BindOptions& options, ColumnId& 
     const auto& input = c.branches.inputs[i];
     const auto& columns = c.branches.columns[i];
     const auto& arm_key = columns[*key_slot];
-    const auto domain = GroupDomain(input, arm_key.id, options.trace);
-    if (!domain || !FitsStates(options, *domain, measures.size(), Narrow<int64_t>(i))) {
-      if (options.trace != nullptr) {
-        options.trace->Decision("placement", "union_pre_sum", TraceOutcome::kRejected,
-                                domain ? "state_budget" : "unknown_domain",
-                                {{"arm", i}, {"domain", domain.value_or(-1)}});
+    const auto source = GroupDomain(input, arm_key.id, trace);
+    const auto domain = source.max_values;
+    if (!domain || !FitsStates(node, options, *domain, measures.size(), Narrow<int64_t>(i))) {
+      if (observe) {
+        trace->Decision("placement", "union_pre_sum", TraceOutcome::kRejected,
+                        domain ? "state_budget" : "unknown_domain",
+                        {{"node_id", trace->NodeId(node)},
+                         {"arm", i},
+                         {"column", std::to_underlying(arm_key.id)},
+                         {"from_scan", source.scan != nullptr},
+                         {"domain", domain.value_or(-1)}});
       }
       return nullptr;
     }
@@ -430,12 +566,17 @@ LogicalNodePtr PreSum(const Candidate& c, const BindOptions& options, ColumnId& 
   }
   // Reserve a substantial reduction for the extra scan-side hash aggregation. Every emitted
   // group is a row the join still has to probe, including groups from different arms.
-  if (options.trace != nullptr) {
+  if (observe) {
     const bool worth = 8 * output_groups <= c.rows;
-    options.trace->Decision(
-        "placement", "union_pre_sum", worth ? TraceOutcome::kApplied : TraceOutcome::kRejected,
-        worth ? "reduction" : "no_reduction",
-        {{"groups", SaturatedEstimate(output_groups)}, {"rows", c.rows}, {"min_reduction", 8}});
+    trace->Decision("placement", "union_pre_sum",
+                    worth ? TraceOutcome::kApplied : TraceOutcome::kRejected,
+                    worth ? "reduction" : "no_reduction",
+                    {{"node_id", trace->NodeId(node)},
+                     {"key_slot", *key_slot},
+                     {"measures", measures.size()},
+                     {"groups", SaturatedEstimate(output_groups)},
+                     {"rows", c.rows},
+                     {"min_reduction", 8}});
   }
   if (8 * output_groups > c.rows) {
     return nullptr;
@@ -490,6 +631,10 @@ LogicalNodePtr RewriteUnionAggregates(const LogicalNodePtr& root, const BindOpti
                                       ColumnId& last_id,
                                       const std::set<const LogicalNode*>& preserve) {
   if (!root || preserve.contains(root.get())) {
+    if (root && options.trace != nullptr && options.trace->WantsDecision("union_candidate")) {
+      options.trace->Decision("placement", "union_candidate", TraceOutcome::kSkipped,
+                              "protected_member", {{"node_id", options.trace->NodeId(root)}});
+    }
     return root;
   }
   auto inputs = InputsOf(*root);
@@ -501,19 +646,19 @@ LogicalNodePtr RewriteUnionAggregates(const LogicalNodePtr& root, const BindOpti
   }
   auto here = changed ? WithInputs(*root, std::move(inputs)) : root;
   if (const auto* group = std::get_if<GroupAggregateNode>(here.get())) {
-    const auto c = Find(*group, options.trace);
-    if (options.trace != nullptr) {
+    const auto c = Find(here, *group, options.trace);
+    if (options.trace != nullptr && options.trace->WantsDecision("union_candidate")) {
       options.trace->Decision(
           "placement", "union_candidate", c ? TraceOutcome::kApplied : TraceOutcome::kSkipped,
           c ? "eligible" : "no_eligible_union", {{"node_id", options.trace->NodeId(here)}});
     }
     if (c) {
       ColumnId tentative = last_id;
-      if (auto partial = PreSum(*c, options, tentative)) {
+      if (auto partial = PreSum(here, *c, options, tentative)) {
         last_id = tentative;
         return partial;
       }
-      if (WorthSplitting(*c, options)) {
+      if (WorthSplitting(here, *c, options)) {
         return Split(*c, last_id);
       }
     }
