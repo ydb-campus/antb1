@@ -154,6 +154,7 @@ struct SnapshotColumns {
     Grouped(node);
     for (const auto& call : node.grouping) {
       std::vector<ColumnId> sources;
+      sources.reserve(call.args.size());
       for (const auto index : call.args) {
         sources.push_back(node.keys[index].id);
       }
@@ -164,6 +165,7 @@ struct SnapshotColumns {
   void operator()(const WindowNode& node) const {
     for (const auto& call : node.calls) {
       std::vector<ColumnId> sources;
+      sources.reserve(call.arguments.size() + call.partition_by.size() + call.order_by.size());
       for (const auto& arg : call.arguments) {
         sources.push_back(arg.id);
       }
@@ -181,6 +183,7 @@ struct SnapshotColumns {
     for (std::size_t i = 0; i < node.ids.size(); ++i) {
       const auto& column = node.columns.front()[i];
       std::vector<ColumnId> sources;
+      sources.reserve(node.columns.size());
       for (const auto& branch : node.columns) {
         sources.push_back(branch[i].id);
       }
@@ -214,6 +217,7 @@ struct SnapshotColumns {
     }
     if (node.mark != kNoColumnId) {
       std::vector<ColumnId> sources;
+      sources.reserve(node.keys.size() * 2);
       for (const auto& key : node.keys) {
         sources.push_back(key.left.id);
         sources.push_back(key.right.id);
