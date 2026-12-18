@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -20,6 +21,7 @@
 #include <gtest/gtest.h>
 
 #include "antb1/io/parquet_table.h"
+#include "antb1/plan/storage_trace.h"
 
 #include "duckdb_engine.h"
 
@@ -128,6 +130,19 @@ TEST(ParquetDistinctCountOracle, HintsAreTheDistinctCountsDuckDbStores) {
   ASSERT_EQ((*table)->num_parts(), 3);
   const arrow::Schema& schema = *(*table)->schema();
   ASSERT_EQ(schema.num_fields(), 8);
+  struct HintTrace final : plan::PlannerTraceSink {
+    std::size_t recorded = 0;
+    void OnEvent(const plan::TraceEvent& event) override {
+      if (event.phase == "storage" && event.rule == "distinct_stats" &&
+          event.reason == "recorded_distinct_count") {
+        EXPECT_EQ(event.outcome, plan::TraceOutcome::kApplied);
+        ++recorded;
+      }
+    }
+  } sink;
+  plan::PlannerTrace trace(sink);
+  trace.Start();
+  const auto traced = (*table)->WithTrace(std::make_shared<plan::StorageTrace>(trace, 1));
   std::size_t hints = 0;
   for (int64_t part = 0; part < (*table)->num_parts(); ++part) {
     for (int field = 0; field < schema.num_fields(); ++field) {
@@ -138,11 +153,14 @@ TEST(ParquetDistinctCountOracle, HintsAreTheDistinctCountsDuckDbStores) {
       const std::optional<int64_t> want = it != stored.end() ? it->second : std::nullopt;
       EXPECT_EQ((*table)->part_distinct_count(part, field), want)
           << "part " << part << ", field " << name;
+      EXPECT_EQ(traced->part_distinct_count(part, field), want);
       if (want.has_value()) {
         ++hints;
       }
+      EXPECT_EQ(sink.recorded, hints);
     }
   }
+  trace.Finish(true);
   // Not vacuous: k, s, d, sm and dt have a hint in each of the three parts, i and n none.
   EXPECT_EQ(hints, 15U);
   EXPECT_EQ((*table)->part_distinct_count(0, 2), std::optional<int64_t>(7));  // k

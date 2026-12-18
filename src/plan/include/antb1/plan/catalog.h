@@ -15,11 +15,14 @@ namespace antb1::plan {
 
 // Opens a table for `FROM 'path'` references (installed by the engine; io implements it).
 using PathOpener = std::function<arrow::Result<std::shared_ptr<Table>>(const std::string& path)>;
+using TableLookup = std::function<std::shared_ptr<Table>(std::string_view name)>;
 
 // Named tables. Names are matched ASCII case-insensitively (DuckDB semantics).
 class Catalog {
  public:
-  explicit Catalog(PathOpener opener = {}) : opener_(std::move(opener)) {}
+  // A statement can supply a fallback lookup for names without a local registration.
+  explicit Catalog(PathOpener opener = {}, TableLookup lookup = {})
+      : opener_(std::move(opener)), lookup_(std::move(lookup)) {}
 
   arrow::Status Register(const std::string& name, const std::shared_ptr<Table>& table);
   // nullptr if not found.
@@ -31,6 +34,7 @@ class Catalog {
   std::map<std::string, std::pair<std::string, std::shared_ptr<Table>>>
       tables_;  // lower -> (name, table)
   PathOpener opener_;
+  TableLookup lookup_;
 };
 
 std::string AsciiLower(std::string_view text);

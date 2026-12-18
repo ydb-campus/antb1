@@ -15,6 +15,7 @@
 #include "antb1/plan/explain.h"
 #include "antb1/plan/join_kind.h"
 #include "antb1/plan/logical_plan.h"
+#include "antb1/plan/storage_trace.h"
 
 namespace antb1::plan {
 namespace {
@@ -261,6 +262,88 @@ void PlannerTrace::OperatorDecision(uint64_t id, std::string_view phase, std::st
   event.evidence.emplace_back("operator_id", id);
   event.evidence.emplace_back("occurrences", occurrences);
   Emit(event);
+}
+
+void TraceChoices::Record(std::string_view phase, std::string_view rule, TraceOutcome outcome,
+                          std::string_view reason, PlannerTrace::Facts facts) noexcept {
+  // A plan may open thousands of identical part operators. Group equal measurements
+  // and bound distinct observations without retaining a worker's input or sink.
+  constexpr std::size_t kMaxChoices = 128;
+  if (!selected_rule.empty() && selected_rule != rule) {
+    return;
+  }
+  try {
+    const std::scoped_lock lock(mutex_);
+    auto& records = decisions;
+    for (auto& record : records) {
+      if (record.rule == rule && record.phase == phase && record.reason == reason &&
+          record.outcome == outcome &&
+          std::ranges::equal(record.evidence, facts, [](const auto& a, const auto& b) {
+            return a.key == b.key && a.value == b.value;
+          })) {
+        ++record.occurrences;
+        return;
+      }
+    }
+    if (records.size() == kMaxChoices) {
+      dropped.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+    records.push_back(
+        {.phase = phase, .rule = rule, .outcome = outcome, .reason = reason, .evidence = facts});
+  } catch (...) {
+    dropped.fetch_add(1, std::memory_order_relaxed);
+  }
+}
+
+bool PlannerTrace::WantsStorage() const {
+  // Avoid creating table views for unrelated filters. Scope filters can start matching
+  // later in the statement, e.g. on a replan, so check those at the decision site.
+  constexpr auto kStorage = std::to_array<std::string_view>(
+      {"override", "projection", "range_stats", "distinct_stats", "filtered_reader", "dictionary",
+       "read_strategy", "validation"});
+  return WantsDecisions() && !options_.workload &&
+         (options_.rule.empty() || std::ranges::contains(kStorage, options_.rule));
+}
+
+void StorageTrace::Emit(RecordedDecision decision) {
+  TraceEvent event = trace_->scope_;
+  event.phase = decision.phase;
+  event.rule = decision.rule;
+  event.outcome = decision.outcome;
+  event.reason = decision.reason;
+  event.evidence = std::move(decision.evidence);
+  event.evidence.emplace_back("table_id", table_id_);
+  event.evidence.emplace_back("occurrences", decision.occurrences);
+  trace_->Emit(event);
+}
+
+void StorageTrace::Decision(std::string_view phase, std::string_view rule, TraceOutcome outcome,
+                            std::string_view reason, PlannerTrace::Facts facts) {
+  if (!WantsDecision(rule)) {
+    return;
+  }
+  if (trace_ == nullptr) {
+    choices_.Record(phase, rule, outcome, reason, facts);
+  } else if (trace_->events_ >= trace_->options_.max_events) {
+    trace_->DroppedDecisions(1);
+  } else {
+    Emit({.phase = phase, .rule = rule, .outcome = outcome, .reason = reason, .evidence = facts});
+  }
+}
+
+void StorageTrace::BeginDrain() {
+  selected_ = trace_->WantsStorage() && trace_->WantsDecision(choices_.selected_rule);
+  trace_ = nullptr;
+}
+
+void StorageTrace::EndDrain(PlannerTrace& trace) {
+  trace_ = &trace;
+  for (auto& decision : choices_.decisions) {
+    Emit(std::move(decision));
+  }
+  choices_.decisions.clear();
+  trace.DroppedDecisions(choices_.dropped.exchange(0));
 }
 
 uint64_t PlannerTrace::NodeId(const LogicalNodePtr& node) {

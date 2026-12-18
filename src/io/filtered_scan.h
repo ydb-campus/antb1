@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <string_view>
 #include <vector>
 
 #include <arrow/memory_pool.h>
@@ -35,9 +36,11 @@ struct FilteredColumn {
 // BINARY), and DECIMAL(p, s) where Parquet stores it as an INT32 or INT64 of the same scale (its
 // unscaled value widens to decimal128); std::nullopt for anything else (nested, repeated, a decimal
 // of another scale or stored as bytes, other types), which the filtered path does not read.
+// On rejection, provide a static diagnostic label when requested.
 std::optional<FilteredColumn> FilteredColumnOf(const parquet::FileMetaData& metadata, int leaf,
                                                const arrow::DataType& storage,
-                                               const arrow::DataType& engine);
+                                               const arrow::DataType& engine,
+                                               std::string_view* rejection = nullptr);
 
 // Whether every DATA page of `chunk` is dictionary-encoded, from the chunk's REQUIRED `encodings`
 // rather than the optional `encoding_stats` Arrow's own door needs (ADR 0020). Only a v1

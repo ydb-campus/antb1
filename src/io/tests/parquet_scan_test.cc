@@ -31,6 +31,8 @@
 #include "antb1/io/parquet_table.h"
 #include "antb1/plan/types.h"
 
+#include "trace_test_util.h"
+
 namespace antb1::io {
 namespace {
 
@@ -409,6 +411,70 @@ TEST_F(ParquetScanTest, NoFieldsGivesRowCountsOnly) {
   for (const int64_t rows : s.batch_rows) {
     EXPECT_LE(rows, 4);
   }
+}
+
+TEST_F(ParquetScanTest, TracesLeafProjectionAndFirstIncompatibleFilterField) {
+  const auto x = Build<arrow::Int32Builder, int32_t>(std::vector<int32_t>{1, 2});
+  const auto nested = arrow::StructArray::Make({x, x}, std::vector<std::string>{"x", "y"});
+  ASSERT_TRUE(nested.ok());
+  const auto f = Build<arrow::FloatBuilder, float>(std::vector<float>{1.5F, 2.5F});
+  const auto decimal = arrow::decimal128(38, 0);
+  arrow::Decimal128Builder d(decimal);
+  ASSERT_TRUE(d.Append(arrow::Decimal128(42)).ok());
+  ASSERT_TRUE(d.AppendNull().ok());
+  const auto data = arrow::Table::Make(
+      arrow::schema({arrow::field("st", (*nested)->type()), arrow::field("f", arrow::float32()),
+                     arrow::field("wide", decimal)}),
+      {*nested, f, d.Finish().ValueOrDie()});
+  const auto table = ParquetTable::Open({Write("nested.parquet", data, 1)});
+  ASSERT_TRUE(table.ok()) << table.status();
+  TraceRecorder sink;
+  plan::PlannerTrace trace(sink);
+  trace.Start();
+  const auto traced = (*table)->WithTrace(std::make_shared<plan::StorageTrace>(trace, 1));
+  EXPECT_TRUE(traced->supports_scan_filter({1}));
+  EXPECT_FALSE(traced->supports_scan_filter({1, 0, 2}));
+  EXPECT_EQ(sink.Find("filtered_reader", "decimal_non_integer"), nullptr);
+  EXPECT_FALSE(traced->supports_scan_filter({2}));
+  EXPECT_FALSE(traced->supports_scan_filter({-1}));
+  const Scanned projected = Scan(*traced, {1, 0}, 1);
+  ASSERT_NE(projected.table, nullptr);
+  EXPECT_EQ(projected.table->num_rows(), 2);
+  auto counts = traced->ScanPart(1, {}, 1, arrow::default_memory_pool());
+  ASSERT_TRUE(counts.ok());
+  EXPECT_EQ(CountRows(**counts), 1);
+  trace.Finish(true);
+
+  EXPECT_NE(sink.Find("filtered_reader", "supported"), nullptr);
+  EXPECT_NE(sink.Find("filtered_reader", "invalid_field"), nullptr);
+  const auto* blocked = sink.Find("filtered_reader", "no_flat_leaf");
+  ASSERT_NE(blocked, nullptr);
+  EXPECT_EQ(blocked->outcome, plan::TraceOutcome::kRejected);
+  EXPECT_EQ(Fact(*blocked, "field"), 0);
+  EXPECT_EQ(Fact(*blocked, "leaf"), -1);
+  const auto* encoded = sink.Find("filtered_reader", "decimal_non_integer");
+  ASSERT_NE(encoded, nullptr);
+  EXPECT_EQ(Fact(*encoded, "leaf"), 3);
+  EXPECT_EQ(Fact(*encoded, "physical_type"), parquet::Type::FIXED_LEN_BYTE_ARRAY);
+  const auto* widened = sink.Find("projection", "float_to_double");
+  ASSERT_NE(widened, nullptr);
+  EXPECT_EQ(Fact(*widened, "field"), 1);
+  EXPECT_EQ(Fact(*widened, "slot"), 0);
+  EXPECT_EQ(Fact(*widened, "leaf"), 2);
+  EXPECT_EQ(Fact(*widened, "storage_type"), arrow::Type::FLOAT);
+  EXPECT_EQ(Fact(*widened, "engine_type"), arrow::Type::DOUBLE);
+  std::vector<int64_t> leaves;
+  for (const auto& event : sink.events) {
+    if (event.rule == "projection" && event.reason == "direct") {
+      EXPECT_EQ(Fact(event, "slot"), 1);
+      EXPECT_EQ(Fact(event, "leaf_count"), 2);
+      leaves.push_back(Fact(event, "leaf").value_or(-1));
+    }
+  }
+  EXPECT_EQ(leaves, (std::vector<int64_t>{0, 1}));
+  const auto* rows = sink.Find("projection", "row_counts_only");
+  ASSERT_NE(rows, nullptr);
+  EXPECT_EQ(Fact(*rows, "part"), 1);
 }
 
 // Top-level field indices are not Parquet leaf column indices: a struct before a column shifts
@@ -918,6 +984,10 @@ TEST_F(ParquetScanTest, ScanContextRevalidatesAnUnchangedFooterAfterStampChange)
   const std::string path = WriteNumbers("a.parquet", 0, 8, 2);
   auto table = ParquetTable::Open({path});
   ASSERT_TRUE(table.ok()) << table.status().ToString();
+  TraceRecorder sink;
+  plan::PlannerTrace trace(sink, {.rule = "validation"});
+  trace.Start();
+  *table = (*table)->WithTrace(std::make_shared<plan::StorageTrace>(trace, 1));
   auto context = std::make_shared<plan::ScanContext>();
   arrow::ProxyMemoryPool pool(arrow::default_memory_pool());
   const auto scan_part = [&](int64_t part) {
@@ -936,6 +1006,16 @@ TEST_F(ParquetScanTest, ScanContextRevalidatesAnUnchangedFooterAfterStampChange)
   scan_part(3);
   EXPECT_EQ(pool.total_bytes_allocated(), 2 * footer_bytes);
   EXPECT_EQ(pool.bytes_allocated(), 0);
+  ASSERT_TRUE(context->Finish(&pool).ok());
+  trace.Finish(true);
+  ASSERT_EQ(sink.events.size(), 7U);
+  EXPECT_EQ(sink.events[1].reason, "first_footer");
+  EXPECT_EQ(sink.events[2].reason, "reuse_version");
+  EXPECT_EQ(sink.events[3].reason, "changed_version");
+  EXPECT_EQ(Fact(sink.events[3], "part"), 2);
+  EXPECT_EQ(sink.events[4].reason, "reuse_version");
+  EXPECT_EQ(sink.events[5].reason, "final_footer");
+  EXPECT_EQ(Fact(sink.events[5], "file"), 0);
 }
 
 // A part converts its columns to the engine view exactly as the scan of the whole table does.

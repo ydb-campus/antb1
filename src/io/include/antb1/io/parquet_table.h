@@ -17,6 +17,10 @@ namespace parquet {
 class FileMetaData;
 }  // namespace parquet
 
+namespace antb1::plan {
+class StorageTrace;
+}
+
 namespace antb1::io {
 
 // Reinterprets a stored column as another logical type, e.g. ClickBench EventDate (uint16 days
@@ -39,6 +43,9 @@ class ParquetTable final : public plan::Table {
  public:
   static arrow::Result<std::shared_ptr<ParquetTable>> Open(const std::vector<std::string>& paths,
                                                            const ParquetTableOptions& options = {});
+  // Statement-local view. Shares schemas and file metadata without opening the files again.
+  [[nodiscard]] std::shared_ptr<ParquetTable> WithTrace(
+      const std::shared_ptr<plan::StorageTrace>& trace) const;
 
   const std::shared_ptr<arrow::Schema>& schema() const override { return schema_; }
   std::optional<int64_t> exact_row_count() const override { return num_rows_; }
@@ -102,6 +109,7 @@ class ParquetTable final : public plan::Table {
   };
 
   ParquetTable() = default;
+  std::shared_ptr<plan::StorageTrace> trace_;
 
   // The footers read at Open are reused by every scan, so a scan never parses a footer and always
   // reads the row groups and types counted at Open; it checks that the file still ends with the

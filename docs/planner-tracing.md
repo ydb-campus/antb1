@@ -98,6 +98,8 @@ physical planning and execution. Inspect the phase to distinguish them.
 | Why use this grouping strategy? | `physical` | `group_strategy`, `grouping_bound`, `dictionary_key`, `merge_exact`, `grouping_source` |
 | What happened to that implementation? | `runtime` | `guard`, `local_retry`, `part_retry`, `adaptive`, `cardinality`, `drain` |
 | How did execution adapt? | `runtime` | `join_layout`, `grouped_lookup`, `scan_sample`, `group_promotion`, `set_strategy`, `distinct_lanes`, `window_order` |
+| Which metadata did a scan trust? | `storage` | `override`, `projection`, `range_stats`, `distinct_stats`, `validation` |
+| How did a scan read the projected columns? | `storage` | `filtered_reader`, `dictionary`, `read_strategy` |
 | What reduced parallelism? | `runtime` | `task_window`, `retry_task`, `compute_window`, `merge_backlog`, `group_tasks` |
 | What triggered a retry? | `runtime`, `execution` | `operator_failure`, `guard_retry`, `speculation`, `retry`, `replan_policy`, `replan_tree` |
 | Which attempt reached the caller? | `execution` | `run`, `retry`, `replan`. Check the final `statement.finish` too |
@@ -429,6 +431,31 @@ For a failed run, inspect `operator_failure` for the operation and status, then 
 for the optional allocations that enabled a conservative retry. Several features can hold memory
 together. Their flags alone cannot identify a single cause of memory pressure. Check `replan_policy`
 and `replan_tree` to distinguish a fresh DPccp plan from reuse of a saved tree.
+
+### Follow a Parquet scan
+
+Use `--trace decisions` with `explain --analyze` to see the scan through final file validation.
+Group `storage` events by `table_id` within one statement try. Aliases of the same registered table
+share an ID. Each direct path open gets a fresh ID. For registered tables, `override` replays the
+default matches against the already registered schema. It adds no file reads. Field, leaf, file
+and part indexes start at zero. A part of `-1` denotes a check without a single row group.
+
+1. Check `range_stats` and `distinct_stats` before interpreting a pruning or cost estimate.
+   The reasons distinguish missing metadata from a rejected bound or hint. Neither rule prints
+   the bounds or the distinct values.
+2. Follow `projection` from the requested fields to Parquet leaves. Check `filtered_reader` for
+   the first incompatible field. On the filtered path, `dictionary` distinguishes a dictionary
+   exposed by Arrow from a proof using encoding metadata. `read_strategy` reports batch choices
+   such as skipping payload columns when no rows pass, emitting positions or mapping values.
+3. Check `validation` for the first footer comparison, reuse of a validated version, a version
+   change and the final check. The outcome records failures without file paths or OS errors.
+
+Planning observations keep the scope of the lookup. During execution each table buffers up to
+128 distinct selected observations per drain. Identical observations share an `occurrences` count.
+The session publishes them after the workers finish, including on failure. Publication order
+does not indicate worker order. Overflow contributes to `statement.finish`'s `dropped` count.
+Use `--trace-rule validation`, for example, to reserve the buffer for that decision. Summary and
+workload traces omit the storage events.
 
 ## Compare traces with DuckDB
 

@@ -35,6 +35,7 @@
 #include "antb1/common/narrow.h"
 #include "antb1/io/glob.h"
 #include "antb1/plan/catalog.h"
+#include "antb1/plan/storage_trace.h"
 #include "antb1/plan/types.h"
 
 #include "filtered_scan.h"
@@ -53,9 +54,17 @@ struct FileValidation {
 
 namespace {
 
+void TraceValidation(const Segment& segment, plan::TraceOutcome outcome, std::string_view reason) {
+  if (segment.trace && segment.trace->WantsDecision("validation")) {
+    segment.trace->Decision("storage", "validation", outcome, reason,
+                            {{"file", segment.file}, {"part", segment.part}});
+  }
+}
+
 struct ParquetScanState final : public plan::TableScanState {
   ParquetScanState(const std::vector<std::string>& paths, const std::vector<int64_t>& bytes,
-                   const std::vector<std::shared_ptr<arrow::Buffer>>& footers) {
+                   const std::vector<std::shared_ptr<arrow::Buffer>>& footers,
+                   const std::shared_ptr<plan::StorageTrace>& trace) {
     files.reserve(paths.size());
     for (std::size_t file = 0; file < paths.size(); ++file) {
       files.push_back(Segment{.path = paths[file],
@@ -63,7 +72,9 @@ struct ParquetScanState final : public plan::TableScanState {
                               .bytes = bytes[file],
                               .footer = footers[file],
                               .row_groups = {},
-                              .validation = std::make_shared<FileValidation>()});
+                              .validation = std::make_shared<FileValidation>(),
+                              .trace = trace,
+                              .file = file});
     }
   }
 
@@ -77,13 +88,14 @@ struct ParquetScanState final : public plan::TableScanState {
     const Segment& file = files[Narrow<std::size_t>(part)];
     const std::scoped_lock lock(file.validation->mutex);
     if (!file.validation->version.has_value()) {
+      TraceValidation(file, plan::TraceOutcome::kSkipped, "unused_file");
       return arrow::Status::OK();  // Pruned/unused files must not be opened here.
     }
     // Timestamp granularity can hide an in-place rewrite within the execution. Compare the
     // exact footer again before the result is returned, independently of the cached identity.
     Segment check = file;
     check.validation.reset();
-    const auto input = OpenSegmentFile(check, pool);
+    const auto input = OpenSegmentFile(check, pool, /*final_check=*/true);
     if (!input.ok()) {
       if (input.status().IsOutOfMemory()) {
         return input.status();
@@ -557,6 +569,30 @@ void CollectLeaves(const parquet::arrow::SchemaField& field, std::vector<int>& l
   }
 }
 
+std::string_view ProjectionReason(Conversion conversion) {
+  switch (conversion) {
+    case Conversion::kNone:
+      return "direct";
+    case Conversion::kView:
+      return "view";
+    case Conversion::kLargeToBinary:
+      return "large_to_binary";
+    case Conversion::kUInt16ToDate32:
+      return "uint16_to_date32";
+    case Conversion::kFloatToDouble:
+      return "float_to_double";
+    case Conversion::kDecimal32To128:
+    case Conversion::kDecimal64To128:
+    case Conversion::kDecimal256To128:
+      return "to_decimal128";
+    case Conversion::kDecimal32To64:
+    case Conversion::kDecimal128To64:
+    case Conversion::kDecimal256To64:
+      return "to_decimal64";
+  }
+  std::unreachable();
+}
+
 // Reads the projected fields of every segment in order, one file at a time, as batches of the
 // engine view. Each segment's reader is opened when the previous segment is exhausted.
 class ScanReader final : public arrow::RecordBatchReader {
@@ -644,9 +680,32 @@ class ScanReader final : public arrow::RecordBatchReader {
     ARROW_ASSIGN_OR_RAISE(file_reader_, builder.properties(properties)->Build());
     const auto& top_level = file_reader_->manifest().schema_fields;
     std::vector<int> leaves;
-    for (const Column& column : columns_) {
-      const auto field = Narrow<std::size_t>(column.field);
-      CollectLeaves(top_level.at(field), leaves);  // the manifest of the footer read at Open
+    const auto& trace = segment.trace;
+    const bool project = trace && trace->WantsDecision("projection");
+    if (project && columns_.empty()) {
+      trace->Decision("storage", "projection", plan::TraceOutcome::kApplied, "row_counts_only",
+                      {{"file", segment.file}, {"part", segment.part}});
+    }
+    for (std::size_t slot = 0; slot < columns_.size(); ++slot) {
+      const Column& column = columns_[slot];
+      const auto& field = top_level.at(Narrow<std::size_t>(column.field));
+      const auto begin = leaves.size();
+      CollectLeaves(field, leaves);  // the manifest of the footer read at Open
+      if (project) {
+        for (std::size_t i = begin; i < leaves.size(); ++i) {
+          trace->Decision("storage", "projection", plan::TraceOutcome::kApplied,
+                          ProjectionReason(column.conversion),
+                          {{"file", segment.file},
+                           {"part", segment.part},
+                           {"field", column.field},
+                           {"slot", slot},
+                           {"leaf", leaves[i]},
+                           {"leaf_count", leaves.size() - begin},
+                           {"storage_type", std::to_underlying(field.field->type()->id())},
+                           {"engine_type",
+                            std::to_underlying(schema_->field(Narrow<int>(slot))->type()->id())}});
+        }
+      }
     }
     ARROW_ASSIGN_OR_RAISE(batch_reader_,
                           file_reader_->GetRecordBatchReader(segment.row_groups, leaves));
@@ -748,6 +807,30 @@ arrow::Result<std::unique_ptr<arrow::RecordBatchReader>> MakeScan(
                                       arrow::schema(std::move(engine_fields)), batch_size, pool);
 }
 
+// Report the first incompatible field both for capability checks (part -1) and for the
+// actual file of a filtered part. Files with the same Arrow schema may differ physically.
+std::optional<FilteredColumn> CheckFilteredColumn(const parquet::FileMetaData& metadata, int field,
+                                                  int leaf, const arrow::DataType& storage,
+                                                  const arrow::DataType& engine,
+                                                  plan::StorageTrace* trace, int64_t part) {
+  std::string_view rejection;
+  auto column =
+      FilteredColumnOf(metadata, leaf, storage, engine, trace != nullptr ? &rejection : nullptr);
+  if (!column && trace != nullptr && trace->WantsDecision("filtered_reader")) {
+    const int physical = leaf >= 0 && leaf < metadata.num_columns()
+                             ? static_cast<int>(metadata.schema()->Column(leaf)->physical_type())
+                             : -1;
+    trace->Decision("storage", "filtered_reader", plan::TraceOutcome::kRejected, rejection,
+                    {{"part", part},
+                     {"field", field},
+                     {"leaf", leaf},
+                     {"storage_type", std::to_underlying(storage.id())},
+                     {"engine_type", std::to_underlying(engine.id())},
+                     {"physical_type", physical}});
+  }
+  return column;
+}
+
 // The value of a statistics scalar of a column whose engine type is integer-valued: SMALLINT,
 // INTEGER, BIGINT, USMALLINT or DATE (also read from day numbers); std::nullopt for anything else.
 std::optional<Int128> IntegerOf(const arrow::Scalar& scalar) {
@@ -784,31 +867,45 @@ std::optional<Int128> IntegerOf(const arrow::Scalar& scalar) {
 }  // namespace
 
 arrow::Result<std::shared_ptr<arrow::io::ReadableFile>> OpenSegmentFile(const Segment& segment,
-                                                                        arrow::MemoryPool* pool) {
-  ARROW_ASSIGN_OR_RAISE(auto input, arrow::io::ReadableFile::Open(segment.path, pool));
-  if (segment.validation == nullptr) {
-    ARROW_ASSIGN_OR_RAISE(const int64_t size, input->GetSize());
-    ARROW_RETURN_NOT_OK(CheckFooter(*input, segment, size));
+                                                                        arrow::MemoryPool* pool,
+                                                                        bool final_check) {
+  std::string_view reason = "open_file";
+  const auto validate = [&] -> arrow::Result<std::shared_ptr<arrow::io::ReadableFile>> {
+    ARROW_ASSIGN_OR_RAISE(auto input, arrow::io::ReadableFile::Open(segment.path, pool));
+    if (segment.validation == nullptr) {
+      reason = final_check ? "final_footer" : "independent_footer";
+      ARROW_ASSIGN_OR_RAISE(const int64_t size, input->GetSize());
+      ARROW_RETURN_NOT_OK(CheckFooter(*input, segment, size));
+      return input;
+    }
+    // Only the first part reads the whole footer. The lock serializes validation, not column
+    // reads. Inspect this descriptor rather than the path, which may have been replaced since open.
+    const std::scoped_lock lock(segment.validation->mutex);
+    reason = "file_version";
+    ARROW_ASSIGN_OR_RAISE(const auto before, FileVersion(*input));
+    if (before.st_size != segment.bytes) {
+      reason = "size_changed";
+      return arrow::Status::IOError("the file changed after it was opened (", before.st_size,
+                                    " bytes, was ", segment.bytes, ")");
+    }
+    if (segment.validation->version.has_value() &&
+        SameFileVersion(before, *segment.validation->version)) {
+      reason = "reuse_version";
+      return input;
+    }
+    reason = segment.validation->version.has_value() ? "changed_version" : "first_footer";
+    ARROW_RETURN_NOT_OK(CheckFooter(*input, segment, segment.bytes));
+    ARROW_ASSIGN_OR_RAISE(const auto after, FileVersion(*input));
+    if (!SameFileVersion(before, after)) {
+      reason = "changed_during_check";
+      return arrow::Status::IOError("the file changed while its footer was being checked");
+    }
+    segment.validation->version = after;
     return input;
-  }
-  // Only the first part reads the whole footer. The lock serializes validation, not column
-  // reads. Inspect this descriptor rather than the path, which may have been replaced since open.
-  const std::scoped_lock lock(segment.validation->mutex);
-  ARROW_ASSIGN_OR_RAISE(const auto before, FileVersion(*input));
-  if (before.st_size != segment.bytes) {
-    return arrow::Status::IOError("the file changed after it was opened (", before.st_size,
-                                  " bytes, was ", segment.bytes, ")");
-  }
-  if (segment.validation->version.has_value() &&
-      SameFileVersion(before, *segment.validation->version)) {
-    return input;
-  }
-  ARROW_RETURN_NOT_OK(CheckFooter(*input, segment, segment.bytes));
-  ARROW_ASSIGN_OR_RAISE(const auto after, FileVersion(*input));
-  if (!SameFileVersion(before, after)) {
-    return arrow::Status::IOError("the file changed while its footer was being checked");
-  }
-  segment.validation->version = after;
+  };
+  auto input = validate();
+  TraceValidation(segment, input.ok() ? plan::TraceOutcome::kApplied : plan::TraceOutcome::kFailed,
+                  reason);
   return input;
 }
 
@@ -885,8 +982,15 @@ arrow::Result<std::shared_ptr<ParquetTable>> ParquetTable::Open(
   return table;
 }
 
+std::shared_ptr<ParquetTable> ParquetTable::WithTrace(
+    const std::shared_ptr<plan::StorageTrace>& trace) const {
+  auto view = std::make_shared<ParquetTable>(*this);
+  view->trace_ = trace;
+  return view;
+}
+
 std::shared_ptr<plan::TableScanState> ParquetTable::MakeScanState() const {
-  return std::make_shared<ParquetScanState>(files_, file_bytes_, footers_);
+  return std::make_shared<ParquetScanState>(files_, file_bytes_, footers_, trace_);
 }
 
 arrow::Result<std::unique_ptr<arrow::RecordBatchReader>> ParquetTable::DoScan(
@@ -903,7 +1007,9 @@ arrow::Result<std::unique_ptr<arrow::RecordBatchReader>> ParquetTable::DoScan(
                                .bytes = file_bytes_[file],
                                .footer = footers_[file],
                                .row_groups = std::move(row_groups),
-                               .validation = std::move(validation)});
+                               .validation = std::move(validation),
+                               .trace = trace_,
+                               .file = file});
   }
   return MakeScan(std::move(segments), *storage_schema_, *schema_, fields, batch_size, pool);
 }
@@ -918,15 +1024,31 @@ std::optional<int64_t> ParquetTable::part_rows(int64_t part) const {
 }
 
 std::optional<plan::PartStats> ParquetTable::part_stats(int64_t part, int field) const {
+  int leaf = -1;
+  int decimal_physical = -1;
+  const auto result = [&](std::string_view reason, std::optional<plan::PartStats> stats = {}) {
+    if (trace_ && trace_->WantsDecision("range_stats")) {
+      trace_->Decision("storage", "range_stats",
+                       stats ? plan::TraceOutcome::kApplied : plan::TraceOutcome::kSkipped, reason,
+                       {{"part", part},
+                        {"field", field},
+                        {"leaf", leaf},
+                        {"decimal_physical", decimal_physical}});
+    }
+    return stats;
+  };
   if (part < 0 || part >= num_parts() || field < 0 || field >= schema_->num_fields()) {
-    return std::nullopt;
+    return result("invalid_coordinate");
   }
-  const int leaf = leaf_of_field_[Narrow<std::size_t>(field)];
+  leaf = leaf_of_field_[Narrow<std::size_t>(field)];
+  if (leaf < 0) {
+    return result("nested_field");
+  }
   // The schema is the engine view, so its types always convert.
   const plan::LogicalType engine =
       plan::FromArrow(*schema_->field(field)->type()).ValueOr(plan::LogicalType::kVarchar);
-  if (leaf < 0 || !plan::HasComparableStatistics(engine)) {
-    return std::nullopt;
+  if (!plan::HasComparableStatistics(engine)) {
+    return result("incomparable_type");
   }
   // A DECIMAL's statistics are admitted only from an INT32- or INT64-backed column (ADR 0021's
   // part-statistics item). The reason is the writer hazard this comment has recorded since the
@@ -940,8 +1062,9 @@ std::optional<plan::PartStats> ParquetTable::part_stats(int64_t part, int field)
   if (engine == plan::LogicalType::kDecimal) {
     const parquet::Type::type physical =
         metadata_[parts_[Narrow<std::size_t>(part)].file]->schema()->Column(leaf)->physical_type();
+    decimal_physical = static_cast<int>(physical);
     if (physical != parquet::Type::INT32 && physical != parquet::Type::INT64) {
-      return std::nullopt;
+      return result("unsafe_decimal_storage");
     }
   }
   const Part& p = parts_[Narrow<std::size_t>(part)];
@@ -949,49 +1072,77 @@ std::optional<plan::PartStats> ParquetTable::part_stats(int64_t part, int field)
     const auto chunk = metadata_[p.file]->RowGroup(p.row_group)->ColumnChunk(leaf);
     const std::shared_ptr<parquet::Statistics> stats = chunk->statistics();
     // statistics() is null when there are none or the writer is known to get them wrong.
-    if (stats == nullptr || !stats->HasNullCount()) {
-      return std::nullopt;
+    if (stats == nullptr) {
+      return result("no_statistics");
+    }
+    if (!stats->HasNullCount()) {
+      return result("missing_null_count");
     }
     plan::PartStats out{.min = std::nullopt,
                         .max = std::nullopt,
                         .null_count = stats->null_count(),
                         .rows = p.rows};
     if (out.null_count >= out.rows) {
-      return out;  // every value NULL
+      return result("all_null", out);
     }
     std::shared_ptr<arrow::Scalar> min;
     std::shared_ptr<arrow::Scalar> max;
-    if (stats->HasMinMax() && parquet::arrow::StatisticsAsScalars(*stats, &min, &max).ok()) {
-      out.min = IntegerOf(*min);
-      out.max = IntegerOf(*max);
+    if (!stats->HasMinMax()) {
+      return result("missing_bounds");
     }
+    if (!parquet::arrow::StatisticsAsScalars(*stats, &min, &max).ok()) {
+      return result("unreadable_bounds");
+    }
+    out.min = IntegerOf(*min);
+    out.max = IntegerOf(*max);
     // Without both (or with min above max, which no valid file has) the part is never skipped.
-    return out.min.has_value() && out.max.has_value() && *out.min <= *out.max ? std::optional(out)
-                                                                              : std::nullopt;
+    if (!out.min || !out.max) {
+      return result("unsupported_bounds");
+    }
+    if (*out.min > *out.max) {
+      return result("reversed_bounds");
+    }
+    return result("valid_bounds", out);
   } catch (const std::exception&) {
-    return std::nullopt;  // no usable statistics: never skip
+    return result("metadata_error");  // no usable statistics: never skip
   }
 }
 
 std::optional<int64_t> ParquetTable::part_distinct_count(int64_t part, int field) const {
+  int leaf = -1;
+  const auto result = [&](std::string_view reason, std::optional<int64_t> count = {}) {
+    if (trace_ && trace_->WantsDecision("distinct_stats")) {
+      trace_->Decision("storage", "distinct_stats",
+                       count ? plan::TraceOutcome::kApplied : plan::TraceOutcome::kSkipped, reason,
+                       {{"part", part}, {"field", field}, {"leaf", leaf}});
+    }
+    return count;
+  };
   if (part < 0 || part >= num_parts() || field < 0 || field >= schema_->num_fields()) {
-    return std::nullopt;
+    return result("invalid_coordinate");
   }
-  const int leaf = leaf_of_field_[Narrow<std::size_t>(field)];
+  leaf = leaf_of_field_[Narrow<std::size_t>(field)];
   if (leaf < 0) {
-    return std::nullopt;  // a nested field: no single column chunk
+    return result("nested_field");  // no single column chunk
   }
   const Part& p = parts_[Narrow<std::size_t>(part)];
   try {
     const std::shared_ptr<parquet::Statistics> stats =
         metadata_[p.file]->RowGroup(p.row_group)->ColumnChunk(leaf)->statistics();
     // statistics() is null when there are none or the writer is known to get them wrong.
-    if (stats == nullptr || !stats->HasDistinctCount() || stats->distinct_count() < 0) {
-      return std::nullopt;
+    if (stats == nullptr) {
+      return result("no_statistics");
     }
-    return stats->distinct_count();
+    if (!stats->HasDistinctCount()) {
+      return result("missing_distinct_count");
+    }
+    const int64_t count = stats->distinct_count();
+    if (count < 0) {
+      return result("invalid_distinct_count");
+    }
+    return result("recorded_distinct_count", count);
   } catch (const std::exception&) {
-    return std::nullopt;  // no usable statistics: no hint
+    return result("metadata_error");  // no usable statistics: no hint
   }
 }
 
@@ -1010,20 +1161,39 @@ arrow::Result<std::unique_ptr<arrow::RecordBatchReader>> ParquetTable::DoScanPar
                              .bytes = file_bytes_[p.file],
                              .footer = footers_[p.file],
                              .row_groups = std::vector<int>{p.row_group},
-                             .validation = std::move(validation)});
+                             .validation = std::move(validation),
+                             .trace = trace_,
+                             .file = p.file,
+                             .part = part});
   return MakeScan(std::move(segments), *storage_schema_, *schema_, fields, batch_size, pool);
 }
 
 bool ParquetTable::supports_scan_filter(const std::vector<int>& fields) const {
   if (metadata_.empty()) {
+    if (trace_ && trace_->WantsDecision("filtered_reader")) {
+      trace_->Decision("storage", "filtered_reader", plan::TraceOutcome::kRejected, "no_metadata");
+    }
     return false;
   }
-  return std::ranges::all_of(fields, [&](int field) {
-    return field >= 0 && field < schema_->num_fields() &&
-           FilteredColumnOf(*metadata_.front(), leaf_of_field_[Narrow<std::size_t>(field)],
-                            *storage_schema_->field(field)->type(), *schema_->field(field)->type())
-               .has_value();
-  });
+  for (const int field : fields) {
+    if (field < 0 || field >= schema_->num_fields()) {
+      if (trace_ && trace_->WantsDecision("filtered_reader")) {
+        trace_->Decision("storage", "filtered_reader", plan::TraceOutcome::kRejected,
+                         "invalid_field", {{"field", field}});
+      }
+      return false;
+    }
+    if (!CheckFilteredColumn(*metadata_.front(), field, leaf_of_field_[Narrow<std::size_t>(field)],
+                             *storage_schema_->field(field)->type(), *schema_->field(field)->type(),
+                             trace_.get(), -1)) {
+      return false;
+    }
+  }
+  if (trace_ && trace_->WantsDecision("filtered_reader")) {
+    trace_->Decision("storage", "filtered_reader", plan::TraceOutcome::kApplied, "supported",
+                     {{"fields", fields.size()}});
+  }
+  return true;
 }
 
 arrow::Result<std::unique_ptr<arrow::RecordBatchReader>> ParquetTable::DoScanPartFiltered(
@@ -1044,15 +1214,31 @@ arrow::Result<std::unique_ptr<arrow::RecordBatchReader>> ParquetTable::DoScanPar
     }
     seen[Narrow<std::size_t>(field)] = true;
     // Every file has the schema of the first (checked at Open), and so the same leaves.
-    std::optional<FilteredColumn> column =
-        FilteredColumnOf(*metadata_[p.file], leaf_of_field_[Narrow<std::size_t>(field)],
-                         *storage_schema_->field(field)->type(), *schema_->field(field)->type());
+    const auto& storage = *storage_schema_->field(field)->type();
+    const auto& engine = *schema_->field(field)->type();
+    auto column =
+        CheckFilteredColumn(*metadata_[p.file], field, leaf_of_field_[Narrow<std::size_t>(field)],
+                            storage, engine, trace_.get(), part);
     if (!column.has_value()) {
       return arrow::Status::NotImplemented("a filtered scan cannot read field ", field);
     }
+    const bool output = std::cmp_less(engine_fields.size(), returned);
+    if (trace_ && trace_->WantsDecision("projection")) {
+      const auto* descriptor = metadata_[p.file]->schema()->Column(column->leaf);
+      trace_->Decision("storage", "projection", plan::TraceOutcome::kApplied,
+                       output ? "filtered_output" : "predicate_only",
+                       {{"file", p.file},
+                        {"part", part},
+                        {"field", field},
+                        {"slot", columns.size()},
+                        {"leaf", column->leaf},
+                        {"storage_type", std::to_underlying(storage.id())},
+                        {"engine_type", std::to_underlying(engine.id())},
+                        {"physical_type", std::to_underlying(descriptor->physical_type())}});
+    }
     columns.push_back(*std::move(column));
     // Only a returned field is in the batches' schema; the rest are read to be filtered on.
-    if (std::cmp_less(engine_fields.size(), returned)) {
+    if (output) {
       engine_fields.push_back(schema_->field(field));
     }
   }
@@ -1062,7 +1248,10 @@ arrow::Result<std::unique_ptr<arrow::RecordBatchReader>> ParquetTable::DoScanPar
                                   .bytes = file_bytes_[p.file],
                                   .footer = footers_[p.file],
                                   .row_groups = std::vector<int>{p.row_group},
-                                  .validation = std::move(validation)},
+                                  .validation = std::move(validation),
+                                  .trace = trace_,
+                                  .file = p.file,
+                                  .part = part},
                           std::move(columns), arrow::schema(std::move(engine_fields)), batch_size,
                           pool, filter, positions, returned);
 }

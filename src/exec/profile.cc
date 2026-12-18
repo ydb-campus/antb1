@@ -14,33 +14,8 @@ namespace antb1::exec {
 void ProfileNode::RecordChoice(std::string_view phase, std::string_view rule,
                                plan::TraceOutcome outcome, std::string_view reason,
                                plan::PlannerTrace::Facts facts) noexcept {
-  // A plan may open thousands of identical part operators. Group equal measurements
-  // and bound distinct observations without retaining a worker's input or sink.
-  constexpr std::size_t kMaxChoices = 128;
-  if (!choices_ || (!choices_->selected_rule.empty() && choices_->selected_rule != rule)) {
-    return;
-  }
-  try {
-    const std::scoped_lock lock(mutex_);
-    auto& records = choices_->decisions;
-    for (auto& record : records) {
-      if (record.rule == rule && record.phase == phase && record.reason == reason &&
-          record.outcome == outcome &&
-          std::ranges::equal(record.evidence, facts, [](const auto& a, const auto& b) {
-            return a.key == b.key && a.value == b.value;
-          })) {
-        ++record.occurrences;
-        return;
-      }
-    }
-    if (records.size() == kMaxChoices) {
-      choices_->dropped.fetch_add(1, std::memory_order_relaxed);
-      return;
-    }
-    records.push_back(
-        {.phase = phase, .rule = rule, .outcome = outcome, .reason = reason, .evidence = facts});
-  } catch (...) {
-    choices_->dropped.fetch_add(1, std::memory_order_relaxed);
+  if (choices_) {
+    choices_->Record(phase, rule, outcome, reason, facts);
   }
 }
 

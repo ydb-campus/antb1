@@ -7632,6 +7632,18 @@ TEST(BinderTest, DuplicateRegistrationFails) {
   EXPECT_TRUE(catalog.Register("x", nullptr).IsInvalid());
 }
 
+TEST(BinderTest, ALocalTableTakesPrecedenceOverTheStatementLookup) {
+  Catalog view({}, [](std::string_view) {
+    return std::make_shared<FakeTable>(testing::AllTypesSchema(), 1);
+  });
+  const auto local = std::make_shared<FakeTable>(testing::AllTypesSchema(), 2);
+  const auto original = view.Find("t");
+  ASSERT_NE(original, nullptr);
+  EXPECT_EQ(original->exact_row_count(), 1);
+  ASSERT_TRUE(view.Register("t", local).ok());
+  EXPECT_EQ(view.Find("T"), local);
+}
+
 // The double constants of the comparisons of every Filter, from the root down.
 std::vector<double> FilterConstants(const LogicalPlan& plan) {
   std::vector<double> out;

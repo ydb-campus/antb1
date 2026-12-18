@@ -32,6 +32,7 @@
 #include "antb1/plan/types.h"
 
 #include "../filtered_scan.h"
+#include "trace_test_util.h"
 
 namespace antb1::io {
 namespace {
@@ -490,10 +491,20 @@ TEST_P(ParquetFilterTest, AppendsMappedValuesInSelectedRowOrder) {
       Expected(*Drain(**plain, kBatchSize), {1},
                {[](const Value& value) { return !value.null && value.integer % 3 == 0; }});
   ASSERT_GT(expected->num_rows(), 0);
-  auto routed = table->ScanPart(0, fields, kBatchSize, arrow::default_memory_pool(),
-                                std::make_shared<Mapper>(), false, 1);
+  TraceRecorder sink;
+  plan::PlannerTrace trace(sink, {.rule = "read_strategy"});
+  trace.Start();
+  const auto traced = table->WithTrace(std::make_shared<plan::StorageTrace>(trace, 1));
+  auto routed = traced->ScanPart(0, fields, kBatchSize, arrow::default_memory_pool(),
+                                 std::make_shared<Mapper>(), false, 1);
   ASSERT_TRUE(routed.ok()) << routed.status();
   const auto got = Drain(**routed, kBatchSize);
+  trace.Finish(true);
+  const auto* strategy = sink.Find("read_strategy", "map_values");
+  ASSERT_NE(strategy, nullptr);
+  EXPECT_EQ(Fact(*strategy, "mapped"), 1);
+  EXPECT_EQ(Fact(*strategy, "payload_columns"), 1);
+  EXPECT_EQ(sink.Find("dictionary"), nullptr);
   ASSERT_EQ(got->num_columns(), 2);
   EXPECT_TRUE(got->column(0)->Equals(*expected->column(0)));
   arrow::Int64Builder values;
@@ -506,8 +517,57 @@ TEST_P(ParquetFilterTest, AppendsMappedValuesInSelectedRowOrder) {
   EXPECT_TRUE(got->column(1)->Equals(arrow::ChunkedArray(values.Finish().ValueOrDie())));
 }
 
-// A projection in another order, a filter on a column not output first, and no column at all
-// but the filter's (rows counted only through a filter column).
+TEST_P(ParquetFilterTest, TracesDictionaryAndPredicateFirstBatches) {
+  TraceRecorder sink;
+  plan::PlannerTrace trace(sink);
+  trace.Start();
+  const auto table =
+      Open(Write(GetParam()))->WithTrace(std::make_shared<plan::StorageTrace>(trace, 1));
+  // The increasing integer column is negative through the first batch. Only the second batch
+  // reads the string payload and emits positions. The integer column never reaches the output.
+  constexpr int64_t kBatchSize = 550;
+  const auto positive = [](const Value& v) { return !v.null && v.integer > 0; };
+  auto filter = std::make_shared<TestFilter>(std::vector<int>{1}, std::vector<Predicate>{positive});
+  auto reader = table->ScanPart(0, {6, 1}, kBatchSize, arrow::default_memory_pool(), filter,
+                                /*positions=*/true, /*returned=*/1);
+  ASSERT_TRUE(reader.ok()) << reader.status();
+  const auto rows = Drain(**reader, kBatchSize);
+  EXPECT_GT(rows->num_rows(), 0);
+  EXPECT_EQ(rows->num_columns(), 2);
+  // A filter alone has no payload to skip when the first batch loses all its rows.
+  filter = std::make_shared<TestFilter>(std::vector<int>{0}, std::vector<Predicate>{positive});
+  auto only = table->ScanPart(0, {1}, kBatchSize, arrow::default_memory_pool(), filter);
+  ASSERT_TRUE(only.ok()) << only.status();
+  EXPECT_EQ(Drain(**only, kBatchSize)->num_rows(), rows->num_rows());
+  trace.Finish(true);
+
+  const bool dictionary = GetParam() == Encoding::kDictionary;
+  const auto* choice = sink.Find("dictionary", dictionary ? "arrow_exposed" : "plain_required");
+  ASSERT_NE(choice, nullptr);
+  EXPECT_EQ(choice->outcome,
+            dictionary ? plan::TraceOutcome::kApplied : plan::TraceOutcome::kRejected);
+  EXPECT_EQ(Fact(*choice, "leaf"), 6);
+  EXPECT_EQ(Fact(*choice, "part"), 0);
+  EXPECT_NE(sink.Find("dictionary", "fixed_width"), nullptr);
+  const auto* output = sink.Find("projection", "filtered_output");
+  const auto* hidden = sink.Find("projection", "predicate_only");
+  ASSERT_NE(output, nullptr);
+  ASSERT_NE(hidden, nullptr);
+  EXPECT_EQ(Fact(*output, "field"), 6);
+  EXPECT_EQ(Fact(*hidden, "field"), 1);
+  const auto* skipped = sink.Find("read_strategy", "skip_payload");
+  ASSERT_NE(skipped, nullptr);
+  EXPECT_EQ(Fact(*skipped, "filter_columns"), 1);
+  EXPECT_EQ(Fact(*skipped, "returned_columns"), 1);
+  EXPECT_EQ(Fact(*skipped, "payload_columns"), 1);
+  EXPECT_EQ(Fact(*skipped, "positions"), 1);
+  EXPECT_NE(sink.Find("read_strategy", "emit_positions"), nullptr);
+  const auto* empty = sink.Find("read_strategy", "no_matches");
+  ASSERT_NE(empty, nullptr);
+  EXPECT_EQ(Fact(*empty, "payload_columns"), 0);
+  EXPECT_NE(sink.Find("read_strategy", "predicate_first"), nullptr);
+}
+
 // Which read a string column takes, per encoding (ADR 0020). The three cases above compare the
 // filtered scan against the unfiltered one for every encoding, so the dictionary read is already
 // checked to ANSWER the same; what this adds is that it happens at all -- without it the read
@@ -546,6 +606,8 @@ TEST_P(ParquetFilterTest, AStringColumnTakesTheDictionaryReadWhenArrowGrantsIt) 
   }
 }
 
+// A projection in another order, a filter on a column not output first, and no column at all
+// but the filter's (rows counted only through a filter column).
 TEST_P(ParquetFilterTest, AnyProjection) {
   const auto table = Open(Write(GetParam()));
   const std::vector<int> fields = {7, 3, 6};

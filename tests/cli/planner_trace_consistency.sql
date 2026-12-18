@@ -60,6 +60,16 @@ SELECT verify(count(DISTINCT rule) = 3 AND count(*) FILTER (recording = 'b') = 0
     'search detail only in search mode') FROM trace_events
 WHERE phase = 'dphyp' AND rule IN ('vertex','hyperedge','memo');
 
+-- All aliases of the registered source use one anonymous table, from binding through Drain.
+SELECT verify(count(DISTINCT recording) FILTER (run_id = 0 AND rule = 'override') = 2
+    AND count(DISTINCT recording) FILTER (run_id = 0 AND rule = 'range_stats') = 2
+    AND count(DISTINCT recording) FILTER (run_id = 1 AND rule = 'projection') = 2
+    AND count(DISTINCT recording) FILTER (run_id = 1 AND rule = 'validation' AND reason = 'final_footer') = 2
+    AND count(*) FILTER (trace_number(evidence,'table_id') = 1
+        AND trace_number(evidence,'occurrences') > 0) = count(*),
+    'anonymous storage evidence spans planning and the completed scan')
+FROM trace_events WHERE phase = 'storage';
+
 -- Check physical parentage and the owner of every operator-scoped observation.
 CREATE TEMP TABLE ops AS
     SELECT recording, attempt_id, run_id, event_id, node_id,
@@ -98,7 +108,7 @@ SELECT verify(count(*) FILTER (recording = 'a' AND completeness = 'complete' AND
                          AND dropped > 0 AND runs = 1) = 1, 'filtering versus truncation') FROM trace_tries;
 SELECT verify(count(*) FILTER (rule = 'part_predicate' AND reason = 'excluded_by_statistics') > 0
     AND count(*) FILTER (rule = 'search_join_regions') = 1
-    AND count(*) FILTER (phase IN ('snapshot','cost','dphyp') OR rule IN ('operator','cardinality')) = 0,
+    AND count(*) FILTER (phase IN ('snapshot','cost','dphyp','storage') OR rule IN ('operator','cardinality')) = 0,
     'selected decisions retain pass context') FROM trace_events WHERE recording = 'a';
 SELECT verify(count(*) = 0, 'no comparison against a truncated trace') FROM trace_first_difference;
 
@@ -109,7 +119,7 @@ RESET VARIABLE trace_b;
 SELECT verify(list((query_id, try_id, result) ORDER BY query_id, try_id) =
     [(1,1,'applied'), (1,2,'applied'), (2,1,'failed')] AND count(*) FILTER (completeness = 'complete') = 3,
     'workload try numbering and failure') FROM trace_tries;
-SELECT verify(count(*) = count(*) FILTER (node IS NULL AND node_id = 0 AND block_id = 0
+SELECT verify(count(*) = count(*) FILTER (phase <> 'storage' AND node IS NULL AND node_id = 0 AND block_id = 0
     AND "before" = 0 AND "after" = 0 AND (phase = 'statement' OR
         len(list_filter(json_keys(evidence), lambda k: k <> 'fallback')) = 0)),
     'workload redaction') FROM trace_events;
