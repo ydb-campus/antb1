@@ -4077,9 +4077,13 @@ TEST_F(PartOperatorsTest, TraceExplainsTheLateScanBoundaryAndLocalLimit) {
     fact("parts", 16);
     fact("max_parts", 8);
     fact("row_cap", 65536);
-    fact("bounded_keep", std::min<int64_t>(limit + offset, 65536));
+    fact("over_cap", limit + offset > 65536);
+    fact("over_share", limit + offset > 8);
+    EXPECT_TRUE(std::ranges::none_of(
+        gate->evidence, [](const auto& entry) { return entry.key == "bounded_keep"; }));
     fact("late_columns", 4);
   };
+  inspect(true, 7, 0, "narrow_scan");
   inspect(true, 7, 1, "narrow_scan");
   inspect(true, 7, 2, "part_share");
   inspect(true, 100000, 1, "row_cap");

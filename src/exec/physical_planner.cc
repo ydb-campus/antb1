@@ -68,6 +68,20 @@ namespace {
 
 using OperatorResult = arrow::Result<std::unique_ptr<Operator>>;
 
+// Eager rewrites report directly to the recorder. Deferred rebuilds and operator
+// choices have only the rule copied into the profile before execution.
+bool WantsChoice(const ProfileNode* slot, std::string_view rule,
+                 const plan::PlannerTrace* trace = nullptr) {
+  if (trace != nullptr) {
+    return trace->WantsDecision(rule);
+  }
+  if (slot == nullptr || slot->choices() == nullptr) {
+    return false;
+  }
+  const auto& selected = slot->choices()->selected_rule;
+  return selected.empty() || selected == rule;
+}
+
 // The joins whose probes run in one part pipeline, and their builds, outermost join first.
 // PrepareBuilds can prepare a moved INNER's build before its ANTI parent. Made once per
 // pipeline, before the factory of its parts, so every part's probe reads the same build and no
@@ -239,9 +253,6 @@ plan::LogicalNodePtr PreparePhysicalJoins(const plan::LogicalNodePtr& node,
     input = std::move(normalized);
   }
   auto current = changed ? plan::WithInputs(*node, std::move(inputs)) : node;
-  // A deferred rebuild runs after planning. Only its profile can carry evidence to the caller.
-  const bool record = (trace != nullptr && trace->WantsDecisions()) ||
-                      (slot != nullptr && slot->choices() != nullptr);
   const auto* join = std::get_if<plan::JoinNode>(current.get());
   if (join != nullptr && join->build == plan::BuildSide::kLeft &&
       plan::Traits(join->kind).may_build_left && EmitsBuildRows(join->kind, join->build) &&
@@ -251,7 +262,7 @@ plan::LogicalNodePtr PreparePhysicalJoins(const plan::LogicalNodePtr& node,
     plan::JoinNode right = *join;
     right.build = plan::BuildSide::kRight;
     auto rebuilt = std::make_shared<const plan::LogicalNode>(std::move(right));
-    if (record) {
+    if (WantsChoice(slot, "build_right", trace)) {
       std::string_view reason = "no_probe_pipeline";
       if (join->kind == plan::JoinKind::kLeft) {
         if (join->keys.empty()) {
@@ -271,7 +282,7 @@ plan::LogicalNodePtr PreparePhysicalJoins(const plan::LogicalNodePtr& node,
     }
     return rebuilt;
   }
-  if (join != nullptr && record) {
+  if (join != nullptr && WantsChoice(slot, "keep_build", trace)) {
     std::string_view reason = "probe_pipeline";
     if (join->build == plan::BuildSide::kRight) {
       reason = "already_right";
@@ -293,6 +304,7 @@ plan::LogicalNodePtr PreparePhysicalJoins(const plan::LogicalNodePtr& node,
   }
   // Downstream filters can inspect masked rows, and a LIMIT can expose batch boundaries.
   if (const auto* filter = std::get_if<plan::FilterNode>(current.get())) {
+    const bool record = WantsChoice(slot, "filter_grouped_probe", trace);
     std::string_view refusal = "preserve_batches";
     auto pushed = context.CanMove()
                       ? plan::FilterGroupedProbe(*filter, plan::GroupedProbeFilterMode::kPhysical,
@@ -878,7 +890,7 @@ arrow::Result<std::shared_ptr<JoinBuild>> MakeJoinBuild(
     retain.resize(ids.size());
     for (std::size_t i = 0; i < ids.size(); ++i) {
       retain[i] = std::ranges::binary_search(join.needed_above, ids[i]);
-      if (slot != nullptr && slot->choices() != nullptr && retain[i]) {
+      if (retain[i] && WantsChoice(slot, "build_payload")) {
         TraceChoice(slot, "physical", "build_payload", plan::TraceOutcome::kApplied, "needed_above",
                     {{"field", i}, {"column", std::to_underlying(ids[i])}});
       }
@@ -927,7 +939,7 @@ arrow::Result<std::shared_ptr<JoinBuild>> MakeJoinBuild(
                                std::move(retain), shape.null_equal);
   };
   const auto with_row_limit = [&](std::shared_ptr<JoinBuild> build, std::string_view source) {
-    if (slot != nullptr && slot->choices() != nullptr) {
+    if (WantsChoice(slot, "build_payload") || WantsChoice(slot, "build_input")) {
       // Read the final spec. Key retention and tuple encoding can override column demand.
       const auto& spec = *build->spec();
       int retained = 0;
@@ -1754,7 +1766,7 @@ std::vector<bool> FilterOnlyFields(const plan::FilterNode& filter, const plan::S
     }
     const bool residual = reads(rest, id);
     out[i] = !residual && std::ranges::find(needed_above, id) == needed_above.end();
-    if (slot != nullptr && slot->choices() != nullptr) {
+    if (WantsChoice(slot, "filter_only")) {
       const std::string_view retained = residual ? "residual" : "needed_above";
       TraceChoice(slot, "physical", "filter_only",
                   out[i] ? plan::TraceOutcome::kApplied : plan::TraceOutcome::kRejected,
@@ -2239,8 +2251,7 @@ arrow::Result<std::optional<TableScanOperator::KeyScan>> KeyScanOf(
   // The schema-only sample precedes PrepareBuilds. Its filters are still unpublished
   // by construction. Profiled binds the scan after that sample and before any worker runs.
   ProfileNode* const slot =
-      profile != nullptr && profile->choices() != nullptr && profile->choices()->bound ? profile
-                                                                                       : nullptr;
+      WantsChoice(profile, "key_scan") && profile->choices()->bound ? profile : nullptr;
   std::optional<TableScanOperator::KeyScan> row_filter;
   std::optional<TableScanOperator::KeyScan> narrow_filter;
   std::optional<TableScanOperator::KeyScan> range_filter;
@@ -2316,7 +2327,7 @@ arrow::Result<std::optional<TableScanOperator::KeyScan>> KeyScanOf(
       range_filter = TableScanOperator::KeyScan{
           .filter = filter, .column = key->column, .use_dense_range = true};
     }
-    if (slot != nullptr && slot->choices() != nullptr) {
+    if (slot != nullptr) {
       // Report only gates evaluated above. Never re-open a part or export its key bounds.
       const bool accepted = filter_rows || add_exact || narrow || range;
       std::string_view reason = "ineligible";
@@ -2639,7 +2650,7 @@ plan::LogicalNodePtr PreaggregateConditionalSums(const plan::LogicalNodePtr& nod
       ScanGroupDomain(*fact, fact->fields[Narrow<std::size_t>(join_key.index)]);
   const bool fits =
       group_domain && join_domain && *group_domain != 0 && *join_domain <= limit / *group_domain;
-  if (slot != nullptr && slot->choices() != nullptr) {
+  if (WantsChoice(slot, "subtotal_domains")) {
     const auto domain = [](const std::optional<Int128>& estimate) {
       return static_cast<int64_t>(
           std::min<Int128>(estimate.value_or(-1), std::numeric_limits<int64_t>::max()));
@@ -3054,7 +3065,7 @@ struct Builder {
             .column = static_cast<int>(at - node.ids.begin()),
         };
       }
-      if (slot != nullptr && slot->choices() != nullptr) {
+      if (WantsChoice(slot, "group_filter")) {
         const bool known = at != node.ids.end() && table != nullptr && rows.has_value();
         const std::string_view rejected = known ? "build_share" : "missing_key_or_rows";
         TraceChoice(slot, "runtime", "group_filter",
@@ -3132,7 +3143,7 @@ struct Builder {
       std::vector<plan::Predicate> rest;
       for (const plan::Predicate& predicate : node.predicates) {
         const bool pushable = PushableToScan(predicate);
-        if (slot != nullptr && slot->choices() != nullptr) {
+        if (WantsChoice(slot, "scan_predicate")) {
           TraceChoice(
               slot, "physical", "scan_predicate",
               pushable ? plan::TraceOutcome::kApplied : plan::TraceOutcome::kRejected,
@@ -3793,7 +3804,7 @@ struct Builder {
         // Late materialization (ADR 0016): the parts read only the columns the pipeline and the
         // keys use, when at most half of the parts can own a row of the result.
         auto split = LateSplit(sort->input, *scan, sort->keys);
-        if (slot != nullptr && slot->choices() != nullptr) {
+        if (WantsChoice(slot, "late_materialization") || WantsChoice(slot, "late_gate")) {
           auto& decision = slot->choices()->late_materialization;
           if (!split.has_value()) {
             decision = "no_late_columns";
@@ -3802,7 +3813,7 @@ struct Builder {
           } else {
             decision = keep > parts.count / 2 ? "part_share" : "narrow_scan";
           }
-          // Report only a bounded estimate, even for an overflowing LIMIT + OFFSET.
+          // Report comparisons only. Even a capped keep count can reveal a literal LIMIT.
           TraceChoice(slot, "physical", "late_gate",
                       decision == "narrow_scan" ? plan::TraceOutcome::kApplied
                                                 : plan::TraceOutcome::kRejected,
@@ -3810,7 +3821,6 @@ struct Builder {
                       {{"parts", parts.count},
                        {"max_parts", parts.count / 2},
                        {"row_cap", kMaxLateRows},
-                       {"bounded_keep", std::min(keep, kMaxLateRows)},
                        {"over_cap", keep > kMaxLateRows},
                        {"over_share", keep > parts.count / 2},
                        {"late_columns", split ? std::ranges::count(split->late, true) : 0},
@@ -4442,8 +4452,11 @@ OperatorResult Profiled(OperatorResult op, const plan::LogicalNodePtr& node, Pro
   // As with the name and detail, the schema sample binds a pipeline's slot before any
   // worker builds a part. The per-part builds only read this flag.
   if (auto* choices = slot->choices(); choices != nullptr && !choices->bound) {
-    choices->logical = node;
-    if (const auto* join = std::get_if<plan::JoinNode>(node.get()); join != nullptr) {
+    if (WantsChoice(slot, "operator")) {
+      choices->logical = node;
+    }
+    if (const auto* join = std::get_if<plan::JoinNode>(node.get());
+        join != nullptr && WantsChoice(slot, "join_build")) {
       choices->build_side = plan::ToString(join->build);
       choices->keys = join->keys.size();
       choices->residuals = join->residual.size();
@@ -4932,8 +4945,7 @@ OperatorResult BuildUnconditionalPlan(const plan::LogicalPlan& plan, ProfileNode
       return Profiled(std::move(accepted), node, producer_profile);
     };
     ARROW_ASSIGN_OR_RAISE(auto op, make_producer());
-    if ((trace != nullptr && trace->WantsDecisions()) ||
-        (profile != nullptr && profile->choices() != nullptr)) {
+    if (WantsChoice(profile, "materialize", trace)) {
       std::string_view reason = "shared_producer";
       if (op == nullptr) {
         reason = "producer_declined";

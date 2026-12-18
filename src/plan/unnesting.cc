@@ -355,12 +355,12 @@ LogicalNodePtr RestrictToTheOuterKeys(LogicalNodePtr input, const DependentJoinN
                                       const std::map<ColumnId, BoundColumn>& described,
                                       JoinBack join_back, ColumnId& last_id,
                                       int64_t build_side_ratio, PlannerTrace* trace,
-                                      uint64_t source_id) {
+                                      const LogicalNodePtr& origin) {
   const auto restriction = [&](TraceOutcome outcome, std::string_view reason,
                                int64_t outer_rows = -1, int64_t inner_rows = -1) {
-    if (trace != nullptr) {
+    if (trace != nullptr && trace->WantsDecision("key_restriction")) {
       trace->Decision("unnest", "key_restriction", outcome, reason,
-                      {{"node_id", source_id},
+                      {{"node_id", trace->NodeId(origin)},
                        {"keys", equivalent.size()},
                        {"outer_rows", outer_rows},
                        {"inner_rows", inner_rows},
@@ -519,16 +519,18 @@ struct Correlation {
   std::span<const Ancestor> above;  // the plan's root down to the join's parent
   UnnestReport* report = nullptr;
   PlannerTrace* trace = nullptr;
-  uint64_t source_id = 0;
+  // Borrow the original occurrence through retries. Resolve its ID only for a selected rule,
+  // so filtered decisions cannot exhaust the statement's bounded identity map.
+  const LogicalNodePtr& origin;
   bool in_nested_scalar_build = false;
   bool exact_nested_bindings = false;
 
   // Each nested attempt keeps the ID of the original dependent join. A refusal here can
   // be followed by a different strategy, so it only rejects the current candidate.
   void Record(std::string_view rule, TraceOutcome outcome, std::string_view reason) const {
-    if (trace != nullptr) {
+    if (trace != nullptr && trace->WantsDecision(rule)) {
       trace->Decision("unnest", rule, outcome, reason,
-                      {{"node_id", source_id},
+                      {{"node_id", trace->NodeId(origin)},
                        {"kind", std::to_underlying(join.kind)},
                        {"depth", above.size()},
                        {"membership", join.membership.has_value()}});
@@ -832,7 +834,7 @@ struct Descent {
 // node it declined at in `declined`.
 std::optional<Spine> Descend(Mode mode, const LogicalNodePtr& root, LogicalNodePtr* declined,
                              const std::set<ColumnId>& outer, PlannerTrace* trace,
-                             uint64_t source_id, bool exists_value = false,
+                             const LogicalNodePtr& origin, bool exists_value = false,
                              bool allow_nested_scalar = false) {
   Descent descent{.mode = mode,
                   .outer = outer,
@@ -842,9 +844,9 @@ std::optional<Spine> Descend(Mode mode, const LogicalNodePtr& root, LogicalNodeP
                   .spine = {},
                   .node = root};
   const auto record = [&](TraceOutcome outcome, std::string_view reason) {
-    if (trace != nullptr) {
+    if (trace != nullptr && trace->WantsDecision("descent")) {
       trace->Decision("unnest", "descent", outcome, reason,
-                      {{"node_id", source_id},
+                      {{"node_id", trace->NodeId(origin)},
                        {"operator_id", trace->NodeId(descent.node)},
                        {"operator_kind", descent.node->index()},
                        {"mode", std::to_underlying(mode)},
@@ -1664,12 +1666,12 @@ bool GroupedLookupReducesBuild(const JoinNode& join, const Correlation& correlat
   const auto groups = DistinctValues(*source, keys, correlation.trace);
   const auto rows = EstimateRows(*join.right, correlation.trace);
   const bool reduces = !groups.has_value() || !rows.has_value() || Int128{*groups} * 2 < *rows;
-  if (correlation.trace != nullptr) {
+  if (correlation.trace != nullptr && correlation.trace->WantsDecision("mark_reduction")) {
     const auto* reason = reduces ? "fewer_groups" : "broad_domain";
     correlation.trace->Decision("unnest", "mark_reduction",
                                 reduces ? TraceOutcome::kApplied : TraceOutcome::kRejected,
                                 !groups || !rows ? "unknown_estimate" : reason,
-                                {{"node_id", correlation.source_id},
+                                {{"node_id", correlation.trace->NodeId(correlation.origin)},
                                  {"groups", groups.value_or(-1)},
                                  {"rows", rows.value_or(-1)},
                                  {"min_ratio", 2}});
@@ -1836,11 +1838,11 @@ constexpr int64_t kNestedLookupPairsPerRow = 32;
 // Count probes only across row-preserving maps. A filter, LIMIT or another join could leave a
 // single probe; avoid building the nested set a second time on a speculative row count.
 bool WorthNestedLookups(const JoinNode& join, std::span<const Ancestor> above, PlannerTrace* trace,
-                        uint64_t source_id) {
+                        const LogicalNodePtr& origin) {
   const auto reject = [&](std::string_view reason, int64_t probes = -1, int64_t rows = -1) {
-    if (trace != nullptr) {
+    if (trace != nullptr && trace->WantsDecision("membership")) {
       trace->Decision("unnest", "membership", TraceOutcome::kRejected, reason,
-                      {{"node_id", source_id},
+                      {{"node_id", trace->NodeId(origin)},
                        {"probes", probes},
                        {"build_rows", rows},
                        {"pairs_per_row", kNestedLookupPairsPerRow}});
@@ -1878,11 +1880,11 @@ bool WorthNestedLookups(const JoinNode& join, std::span<const Ancestor> above, P
     pairs /= std::max({int64_t{1}, *outer.values, *inner.values});
   }
   const Int128 threshold = kNestedLookupPairsPerRow * (Int128{rows} + probes);
-  if (trace != nullptr) {
+  if (trace != nullptr && trace->WantsDecision("nested_cost")) {
     trace->Decision("unnest", "nested_cost",
                     pairs >= threshold ? TraceOutcome::kApplied : TraceOutcome::kRejected,
                     pairs >= threshold ? "repeat_probes" : "few_candidate_pairs",
-                    {{"node_id", source_id},
+                    {{"node_id", trace->NodeId(origin)},
                      {"probes", probes},
                      {"build_rows", rows},
                      {"pairs", TraceCount(pairs)},
@@ -2246,9 +2248,10 @@ arrow::Result<Rewritten> LiftJoin(const Correlation& correlation, const Spine& s
                         ConjunctsOf(correlation, spine));
   for (std::size_t i = 0; i < conjuncts.size(); ++i) {
     const auto placed = [&](std::string_view reason) {
-      if (correlation.trace != nullptr) {
-        correlation.trace->Decision("unnest", "lift_conjunct", TraceOutcome::kApplied, reason,
-                                    {{"node_id", correlation.source_id}, {"predicate", i}});
+      if (correlation.trace != nullptr && correlation.trace->WantsDecision("lift_conjunct")) {
+        correlation.trace->Decision(
+            "unnest", "lift_conjunct", TraceOutcome::kApplied, reason,
+            {{"node_id", correlation.trace->NodeId(correlation.origin)}, {"predicate", i}});
       }
     };
     ExprPtr expr = *conjuncts[i];
@@ -2511,10 +2514,10 @@ arrow::Result<Rewritten> LiftJoin(const Correlation& correlation, const Spine& s
                   .estimate = left_rows,
                   .span = join.span};
     const auto record_candidates = [&](bool probe_non_null, bool item_non_null) {
-      if (correlation.trace != nullptr) {
+      if (correlation.trace != nullptr && correlation.trace->WantsDecision("mark")) {
         correlation.trace->Decision("unnest", "mark", TraceOutcome::kApplied,
                                     deferred_item ? "deferred_candidates" : "candidate_tests",
-                                    {{"node_id", correlation.source_id},
+                                    {{"node_id", correlation.trace->NodeId(correlation.origin)},
                                      {"probe_non_null", probe_non_null},
                                      {"item_non_null", item_non_null},
                                      {"residuals", mark.residual.size()}});
@@ -2610,11 +2613,11 @@ arrow::Result<Rewritten> LiftJoin(const Correlation& correlation, const Spine& s
   const BuildSide build = choose ? ChooseBuildSide(left_rows, right_rows,
                                                    correlation.build_side_ratio, correlation.trace)
                                  : BuildSide::kRight;
-  if (correlation.trace != nullptr) {
+  if (correlation.trace != nullptr && correlation.trace->WantsDecision("lift_build")) {
     const auto* reason = limited_keyless_build ? "limited_build" : "fixed_orientation";
     correlation.trace->Decision("unnest", "lift_build", TraceOutcome::kApplied,
                                 choose ? "estimate_ratio" : reason,
-                                {{"node_id", correlation.source_id},
+                                {{"node_id", correlation.trace->NodeId(correlation.origin)},
                                  {"build_left", build == BuildSide::kLeft},
                                  {"left_rows", left_rows.value_or(-1)},
                                  {"right_rows", right_rows.value_or(-1)},
@@ -3218,7 +3221,7 @@ arrow::Result<Representatives> ScalarDomain(const Correlation& correlation, cons
     LogicalNodePtr declined;
     const Mode mode = Traits(child->kind).one_row ? Mode::kValue : Mode::kLift;
     const auto nested = Descend(mode, child->right, &declined, correlation.outer, correlation.trace,
-                                correlation.source_id);
+                                correlation.origin);
     if (!nested || nested->filter == nullptr ||
         FirstUnsafeInnerNode(child->right, /*guarded=*/true, {nested->filter_node}) != nullptr ||
         FirstUnsafeInnerNode(nested->below, /*guarded=*/true) != nullptr ||
@@ -3528,13 +3531,13 @@ arrow::Result<Representatives> RepresentativesOf(const Correlation& correlation,
         equivalences.described.try_emplace(id, enabled->described.at(id));
       }
     }
-    if (correlation.trace != nullptr) {
+    if (correlation.trace != nullptr && correlation.trace->WantsDecision("scalar_key")) {
       const bool missing = found == kNoColumnId;
       const auto* reason = out.null_equal.contains(id) ? "null_equal" : "equivalence_class";
       correlation.trace->Decision("unnest", "scalar_key",
                                   missing ? TraceOutcome::kRejected : TraceOutcome::kApplied,
                                   missing ? "missing_representative" : reason,
-                                  {{"node_id", correlation.source_id},
+                                  {{"node_id", correlation.trace->NodeId(correlation.origin)},
                                    {"outer_column", std::to_underlying(id)},
                                    {"inner_column", std::to_underlying(found)}});
     }
@@ -3601,12 +3604,13 @@ LogicalNodePtr FilterOnExpression(LogicalNodePtr input, const ExprPtr& condition
 // A few probes can end the nested loop early without paying for a hash table. Estimate one
 // simple scan predicate. A computed predicate or a conjunction can be much more selective.
 bool HasEnoughMembershipProbes(const LogicalNodePtr& outer, ColumnId probe, PlannerTrace* trace,
-                               uint64_t source_id) {
+                               const LogicalNodePtr& origin) {
   constexpr int64_t kMinProbes = 32;
   const auto reject = [&](std::string_view reason, int64_t rows = -1) {
-    if (trace != nullptr) {
-      trace->Decision("unnest", "membership", TraceOutcome::kRejected, reason,
-                      {{"node_id", source_id}, {"probes", rows}, {"min_probes", kMinProbes}});
+    if (trace != nullptr && trace->WantsDecision("membership")) {
+      trace->Decision(
+          "unnest", "membership", TraceOutcome::kRejected, reason,
+          {{"node_id", trace->NodeId(origin)}, {"probes", rows}, {"min_probes", kMinProbes}});
     }
     return false;
   };
@@ -3683,18 +3687,18 @@ bool HasEnoughMembershipProbes(const LogicalNodePtr& outer, ColumnId probe, Plan
 
 // A total outer-only filter gives each binding either the same independent set or an empty set.
 LogicalNodePtr IndependentNotIn(const JoinNode& join, const JoinKey& membership, ColumnId& last_id,
-                                PlannerTrace* trace, uint64_t source_id) {
+                                PlannerTrace* trace, const LogicalNodePtr& origin) {
   if (join.build != BuildSide::kRight || !join.keys.empty() || join.residual.size() < 2) {
-    if (trace != nullptr) {
+    if (trace != nullptr && trace->WantsDecision("membership")) {
       trace->Decision("unnest", "membership", TraceOutcome::kRejected, "not_independent_shape",
-                      {{"node_id", source_id},
+                      {{"node_id", trace->NodeId(origin)},
                        {"keys", join.keys.size()},
                        {"residuals", join.residual.size()},
                        {"build_left", join.build == BuildSide::kLeft}});
     }
     return nullptr;
   }
-  if (!HasEnoughMembershipProbes(join.left, membership.left.id, trace, source_id)) {
+  if (!HasEnoughMembershipProbes(join.left, membership.left.id, trace, origin)) {
     return nullptr;
   }
   const auto ids = OutputIds(*join.left);
@@ -3707,9 +3711,9 @@ LogicalNodePtr IndependentNotIn(const JoinNode& join, const JoinKey& membership,
                            }) ||
       FirstUnsafeInnerNode(join.left, /*guarded=*/true) != nullptr ||
       FirstUnsafeInnerNode(join.right, /*guarded=*/true) != nullptr) {
-    if (trace != nullptr) {
+    if (trace != nullptr && trace->WantsDecision("membership")) {
       trace->Decision("unnest", "membership", TraceOutcome::kRejected, "unsafe_or_dependent_inputs",
-                      {{"node_id", source_id}});
+                      {{"node_id", trace->NodeId(origin)}});
     }
     return nullptr;
   }
@@ -4366,10 +4370,10 @@ arrow::Result<Rewritten> NormalizeScalarCorrelation(const Correlation& correlati
       const ExprPtr key = NormalizeEqualityKey(*defined, computed_pass, correlation.outer,
                                                inner_ids, left, right, correlation.last_id);
       if (key != *defined) {
-        if (correlation.trace != nullptr) {
+        if (correlation.trace != nullptr && correlation.trace->WantsDecision("scalar_key")) {
           correlation.trace->Decision("unnest", "scalar_key", TraceOutcome::kApplied,
                                       computed_pass ? "computed_equality" : "exact_widening",
-                                      {{"node_id", correlation.source_id},
+                                      {{"node_id", correlation.trace->NodeId(correlation.origin)},
                                        {"expression", slot(defined)},
                                        {"left_keys", left.ids.size()},
                                        {"right_keys", right.ids.size()}});
@@ -4448,7 +4452,7 @@ arrow::Result<Rewritten> NormalizeScalarCorrelation(const Correlation& correlati
                             .above = correlation.above,
                             .report = correlation.report,
                             .trace = correlation.trace,
-                            .source_id = correlation.source_id,
+                            .origin = correlation.origin,
                             .in_nested_scalar_build = correlation.in_nested_scalar_build};
   // Each retry either normalizes an equality or removes the outer conditions in one pass.
   return ValueJoin(widened, spine, computed_keys, outer_condition,
@@ -4515,7 +4519,7 @@ LogicalNodePtr RestrictNestedGroupInput(const Correlation& correlation, LogicalN
   return RestrictToTheOuterKeys(std::move(input), child, {{binding.right.id, inner->second}},
                                 null_equal, described, JoinBack::kLeft, correlation.last_id,
                                 correlation.build_side_ratio, correlation.trace,
-                                correlation.source_id);
+                                correlation.origin);
 }
 
 // Value mode's rewrite (ADR 0023's Path 2; the formalization's Lemmas 4.14 and 4.2): each outer
@@ -4584,9 +4588,12 @@ arrow::Result<Rewritten> ValueJoin(const Correlation& correlation, const Spine& 
   // An empty outer relation needs no padding. Build that side so the grouped input never opens.
   const bool guarded = outer_condition != nullptr;
   const bool empty_outer = (computed_keys || guarded) && ReadsEmptyScan(join.left);
-  const JoinBack proof = empty_outer ? JoinBack::kInner
-                                     : ProveJoinBack(correlation.above, appended, correlation.trace,
-                                                     correlation.source_id);
+  auto* trace = correlation.trace;
+  const auto proof_id = !empty_outer && trace != nullptr && trace->WantsDecision("empty_proof")
+                            ? trace->NodeId(correlation.origin)
+                            : 0;
+  const JoinBack proof =
+      empty_outer ? JoinBack::kInner : ProveJoinBack(correlation.above, appended, trace, proof_id);
   JoinBack join_back = proof;
   if ((outer_maps || spine.independent_having) && !empty_outer) {
     // The selected expression needs the actual outer row, including for an empty group.
@@ -4627,7 +4634,7 @@ arrow::Result<Rewritten> ValueJoin(const Correlation& correlation, const Spine& 
                                 "with a potentially failing scalar correlation predicate");
     }
   }
-  if (correlation.trace != nullptr) {
+  if (correlation.trace != nullptr && correlation.trace->WantsDecision("join_back")) {
     std::string_view reason =
         proof == JoinBack::kInner ? "rejects_empty_value" : "preserve_empty_value";
     if (empty_outer) {
@@ -4638,7 +4645,7 @@ arrow::Result<Rewritten> ValueJoin(const Correlation& correlation, const Spine& 
       reason = "unsafe_empty_scalar";
     }
     correlation.trace->Decision("unnest", "join_back", TraceOutcome::kApplied, reason,
-                                {{"node_id", correlation.source_id},
+                                {{"node_id", correlation.trace->NodeId(correlation.origin)},
                                  {"inner", join_back == JoinBack::kInner},
                                  {"domain", has_domain},
                                  {"enabled_keys", needs_enabled_keys},
@@ -4839,7 +4846,7 @@ arrow::Result<Rewritten> ValueJoin(const Correlation& correlation, const Spine& 
             right = RestrictToTheOuterKeys(std::move(right), join, equivalent,
                                            representatives.null_equal, described, join_back,
                                            last_id, correlation.build_side_ratio, correlation.trace,
-                                           correlation.source_id);
+                                           correlation.origin);
           } else {
             correlation.Record("key_restriction", TraceOutcome::kSkipped,
                                "avoid_nested_probe_clone");
@@ -5297,7 +5304,7 @@ arrow::Result<Rewritten> StaticExistence(const Correlation& correlation,
   LogicalNodePtr declined;
   const std::optional<Spine> spine =
       Descend(Mode::kValue, scalar.right, &declined, correlation.outer, correlation.trace,
-              correlation.source_id, true);
+              correlation.origin, true);
   if (!spine.has_value()) {
     return correlation.RefuseShape("static_exists_descent_blocked");
   }
@@ -5309,7 +5316,7 @@ arrow::Result<Rewritten> StaticExistence(const Correlation& correlation,
                           .above = {},
                           .report = correlation.report,
                           .trace = correlation.trace,
-                          .source_id = correlation.source_id,
+                          .origin = correlation.origin,
                           .in_nested_scalar_build = correlation.in_nested_scalar_build};
   Spine bounded = *spine;
   const bool risky_arguments = std::ranges::any_of(spine->steps, [](const Step& step) {
@@ -5985,7 +5992,7 @@ arrow::Result<LogicalNodePtr> CarryJoinedBindings(const Correlation& correlation
   };
   LogicalNodePtr declined;
   const auto spine = Descend(Mode::kLift, input, &declined, correlation.outer, correlation.trace,
-                             correlation.source_id);
+                             correlation.origin);
   if (!spine || !FreeVariables(*spine->below).empty() ||
       FirstUnsafeInnerNode(spine->below, true) != nullptr) {
     return refuse();
@@ -6135,11 +6142,11 @@ arrow::Result<LogicalNodePtr> LiftJoinedBindings(const Correlation& correlation,
                               "whose two join inputs need the same plain binding keys");
   }
   UseJoinedExistence(out, left, right, reads, correlation.build_side_ratio, correlation.trace);
-  if (correlation.trace != nullptr) {
+  if (correlation.trace != nullptr && correlation.trace->WantsDecision("joined_bindings")) {
     correlation.trace->Decision(
         "unnest", "joined_bindings", TraceOutcome::kApplied,
         out.kind == JoinKind::kSemi ? "one_side_witness" : "retain_both_inputs",
-        {{"node_id", correlation.source_id},
+        {{"node_id", correlation.trace->NodeId(correlation.origin)},
          {"bindings", left.size()},
          {"original_kind", std::to_underlying(join->kind)},
          {"build_left", out.build == BuildSide::kLeft}});
@@ -6204,12 +6211,12 @@ arrow::Result<Rewritten> ExistsJoin(const Correlation& correlation) {
   }
   LogicalNodePtr declined;
   if (const auto plain = Descend(Mode::kLift, input, &declined, correlation.outer,
-                                 correlation.trace, correlation.source_id)) {
+                                 correlation.trace, correlation.origin)) {
     correlation.Record("exists", TraceOutcome::kApplied, "lift_predicates");
     return LiftJoin(correlation, *plain);
   }
   const auto spine = Descend(Mode::kPartitioned, input, &declined, correlation.outer,
-                             correlation.trace, correlation.source_id);
+                             correlation.trace, correlation.origin);
   if (!spine.has_value()) {
     return correlation.RefuseShape("exists_descent_blocked");
   }
@@ -6276,11 +6283,11 @@ arrow::Result<Rewritten> MembershipJoin(const Correlation& correlation) {
                         LiftJoinedBindings(correlation, StaticGrouping(correlation.join.right)));
   LogicalNodePtr declined;
   if (const auto plain = Descend(Mode::kLift, input, &declined, correlation.outer,
-                                 correlation.trace, correlation.source_id)) {
+                                 correlation.trace, correlation.origin)) {
     return LiftJoin(correlation, *plain);
   }
   const auto spine = Descend(Mode::kPartitioned, input, &declined, correlation.outer,
-                             correlation.trace, correlation.source_id);
+                             correlation.trace, correlation.origin);
   if (!spine.has_value()) {
     if (correlation.join.kind == JoinKind::kNullAwareMark) {
       if (const auto* limit = std::get_if<LimitNode>(input.get());
@@ -6331,10 +6338,10 @@ arrow::Result<Rewritten> MembershipJoin(const Correlation& correlation) {
 // that filter. A nested join's keys or a padded join's ON would not establish that equivalence.
 std::vector<KeyParts> MembershipEquivalents(const LogicalNodePtr& right,
                                             const std::set<ColumnId>& outer, PlannerTrace* trace,
-                                            uint64_t source_id) {
+                                            const LogicalNodePtr& origin) {
   LogicalNodePtr declined;
   const std::optional<Spine> spine =
-      Descend(Mode::kPartitioned, right, &declined, outer, trace, source_id);
+      Descend(Mode::kPartitioned, right, &declined, outer, trace, origin);
   std::vector<KeyParts> keys;
   if (!spine.has_value() || spine->filter == nullptr) {
     return keys;
@@ -6461,7 +6468,7 @@ arrow::Result<Rewritten> SingleJoin(const Correlation& correlation) {
   const auto input = WithScalarSliceOrder(StaticGrouping(correlation.join.right));
   LogicalNodePtr declined;
   const auto spine = Descend(Mode::kPartitioned, input, &declined, correlation.outer,
-                             correlation.trace, correlation.source_id,
+                             correlation.trace, correlation.origin,
                              /*exists_value=*/false, /*allow_nested_scalar=*/true);
   if (!spine.has_value()) {
     return correlation.RefuseShape("scalar_descent_blocked");
@@ -6500,7 +6507,7 @@ arrow::Result<Rewritten> SingleJoin(const Correlation& correlation) {
     value.mode = Mode::kValue;
     const auto normalized = StaticBlockInput(input);
     if (const auto aggregate =
-            Descend(value.mode, normalized, &declined, value.outer, value.trace, value.source_id)) {
+            Descend(value.mode, normalized, &declined, value.outer, value.trace, value.origin)) {
       correlation.Record("scalar", TraceOutcome::kApplied, "static_aggregate");
       return ValueJoin(value, *aggregate);
     }
@@ -6514,9 +6521,9 @@ arrow::Result<Rewritten> SingleJoin(const Correlation& correlation) {
     const bool all_bindings = ConsumesAllBindings(correlation.above);
     if (!single.keys.empty() || EstimateRows(*single.right, correlation.trace) == 0 ||
         !all_bindings) {
-      if (correlation.trace != nullptr) {
+      if (correlation.trace != nullptr && correlation.trace->WantsDecision("scalar")) {
         correlation.trace->Decision("unnest", "scalar", TraceOutcome::kApplied, "lift_single",
-                                    {{"node_id", correlation.source_id},
+                                    {{"node_id", correlation.trace->NodeId(correlation.origin)},
                                      {"keys", single.keys.size()},
                                      {"all_bindings", all_bindings}});
       }
@@ -7038,11 +7045,11 @@ class DomainBindings {
     // when it is independent. For an inner join, one bound side suffices.
     const bool bind_left = left_reads || join.kind != JoinKind::kInner || !right_reads;
     const bool bind_right = right_reads || join.kind == JoinKind::kFull;
-    if (correlation_.trace != nullptr) {
+    if (correlation_.trace != nullptr && correlation_.trace->WantsDecision("domain_operation")) {
       const auto* side = bind_left ? "bind_left" : "bind_right";
       correlation_.trace->Decision("unnest", "domain_operation", TraceOutcome::kApplied,
                                    bind_left && bind_right ? "bind_both" : side,
-                                   {{"node_id", correlation_.source_id},
+                                   {{"node_id", correlation_.trace->NodeId(correlation_.origin)},
                                     {"kind", std::to_underlying(join.kind)},
                                     {"left_correlated", left_reads},
                                     {"right_correlated", right_reads},
@@ -7165,10 +7172,10 @@ class DomainBindings {
     if (!inner_keys.ids.empty()) {
       join.right = Make(std::move(inner_keys));
     }
-    if (correlation_.trace != nullptr) {
+    if (correlation_.trace != nullptr && correlation_.trace->WantsDecision("domain_operation")) {
       correlation_.trace->Decision("unnest", "domain_operation", TraceOutcome::kApplied,
                                    "attach_bindings",
-                                   {{"node_id", correlation_.source_id},
+                                   {{"node_id", correlation_.trace->NodeId(correlation_.origin)},
                                     {"input_id", correlation_.trace->NodeId(input)},
                                     {"bindings", bindings_.size()},
                                     {"keys", join.keys.size()},
@@ -7480,10 +7487,10 @@ class DomainBindings {
                             count_copies ? "independent_counts" : "independent_presence");
         return IndependentRights(std::move(node), std::move(left), count_copies);
       }
-      if (correlation_.trace != nullptr) {
+      if (correlation_.trace != nullptr && correlation_.trace->WantsDecision("domain_operation")) {
         correlation_.trace->Decision("unnest", "domain_operation", TraceOutcome::kRejected,
                                      rows ? "rank_too_large" : "unknown_rank_rows",
-                                     {{"node_id", correlation_.source_id},
+                                     {{"node_id", correlation_.trace->NodeId(correlation_.origin)},
                                       {"rows", TraceCount(rows.value_or(-1))},
                                       {"max_rows", kMaxEstimatedRankRows}});
       }
@@ -7500,10 +7507,10 @@ class DomainBindings {
       return correlation_.RefuseShape("invalid_set_arms");
     }
     for (std::size_t i = 0; i < node.inputs.size(); ++i) {
-      if (correlation_.trace != nullptr) {
+      if (correlation_.trace != nullptr && correlation_.trace->WantsDecision("domain_operation")) {
         correlation_.trace->Decision("unnest", "domain_operation", TraceOutcome::kApplied,
                                      "bind_set_arm",
-                                     {{"node_id", correlation_.source_id},
+                                     {{"node_id", correlation_.trace->NodeId(correlation_.origin)},
                                       {"input_id", correlation_.trace->NodeId(node.inputs[i])},
                                       {"arm", i},
                                       {"witness_limit", witness_limit},
@@ -8076,10 +8083,10 @@ arrow::Result<Rewritten> CorrelatedDomainJoin(const Correlation& correlation,
     return correlation.Refuse("inexact_binding_source",
                               "without an exact, replayable binding source");
   }
-  if (correlation.trace != nullptr) {
+  if (correlation.trace != nullptr && correlation.trace->WantsDecision("domain")) {
     correlation.trace->Decision("unnest", "domain", TraceOutcome::kApplied,
                                 source == dependent.left ? "outer_input" : "reduced_outer_input",
-                                {{"node_id", correlation.source_id},
+                                {{"node_id", correlation.trace->NodeId(correlation.origin)},
                                  {"source_id", correlation.trace->NodeId(source)},
                                  {"bindings", columns.size()},
                                  {"carry_through_joins", carry_through_joins}});
@@ -8116,13 +8123,13 @@ arrow::Result<Rewritten> CorrelatedDomainJoin(const Correlation& correlation,
           .above = correlation.above,
           .report = correlation.report,
           .trace = correlation.trace,
-          .source_id = correlation.source_id,
+          .origin = correlation.origin,
           .in_nested_scalar_build = correlation.in_nested_scalar_build,
           .exact_nested_bindings = correlation.exact_nested_bindings};
       LogicalNodePtr declined;
       if (const auto spine =
               Descend(value_correlation.mode, scalar.right, &declined, value_correlation.outer,
-                      value_correlation.trace, value_correlation.source_id)) {
+                      value_correlation.trace, value_correlation.origin)) {
         const auto last_id = correlation.last_id;
         const auto reports =
             correlation.report == nullptr ? 0 : correlation.report->join_backs.size();
@@ -8158,7 +8165,7 @@ arrow::Result<Rewritten> CorrelatedDomainJoin(const Correlation& correlation,
     LogicalNodePtr declined;
     if (input != dependent.right) {
       if (const auto spine = Descend(Mode::kLift, input, &declined, correlation.outer,
-                                     correlation.trace, correlation.source_id)) {
+                                     correlation.trace, correlation.origin)) {
         const auto last_id = correlation.last_id;
         auto lifted = LiftJoin(correlation, *spine);
         const auto error = GetSqlError(lifted.status());
@@ -8183,7 +8190,7 @@ arrow::Result<Rewritten> CorrelatedDomainJoin(const Correlation& correlation,
     if (const auto detail = DetailGroupingInput(dependent.right, detail_item)) {
       LogicalNodePtr declined;
       if (const auto spine = Descend(Mode::kLift, detail, &declined, correlation.outer,
-                                     correlation.trace, correlation.source_id)) {
+                                     correlation.trace, correlation.origin)) {
         ARROW_ASSIGN_OR_RAISE(const auto conjuncts, ConjunctsOf(correlation, *spine));
         // Keep the domain's computed-key normalization when the lifted join
         // would leave an equality as a residual.
@@ -8523,7 +8530,7 @@ arrow::Result<Rewritten> UnnestWithoutMixedGrouping(const Correlation& correlati
   }
   LogicalNodePtr declined;
   const auto spine = Descend(correlation.mode, join.right, &declined, correlation.outer,
-                             correlation.trace, correlation.source_id);
+                             correlation.trace, correlation.origin);
   if (spine.has_value()) {
     correlation.Record("unnest_strategy", TraceOutcome::kApplied, "scalar_value");
     return ValueJoin(correlation, *spine);
@@ -8581,7 +8588,7 @@ arrow::Result<Rewritten> UnnestJoin(DependentJoinNode join, ColumnId& last_id,
                                     int64_t build_side_ratio, std::span<const Ancestor> above,
                                     UnnestReport* report, bool in_nested_scalar_build,
                                     bool exact_nested_bindings, PlannerTrace* trace,
-                                    uint64_t source_id) {
+                                    const LogicalNodePtr& origin) {
   const auto holds_window = [](this const auto& self, const LogicalNodePtr& node) -> bool {
     return std::holds_alternative<WindowNode>(*node) || std::ranges::any_of(InputsOf(*node), self);
   };
@@ -8589,17 +8596,19 @@ arrow::Result<Rewritten> UnnestJoin(DependentJoinNode join, ColumnId& last_id,
   const std::optional<Mode> mode = ModeOf(join.kind);
   if (!mode.has_value() ||
       (join.kind == JoinKind::kNullAwareMark && !join.membership.has_value())) {
-    if (trace != nullptr) {
-      trace->Decision("unnest", "unnest_refusal", TraceOutcome::kRejected,
-                      !mode ? "unsupported_kind" : "missing_membership",
-                      {{"node_id", source_id}, {"kind", std::to_underlying(join.kind)}});
+    if (trace != nullptr && trace->WantsDecision("unnest_refusal")) {
+      trace->Decision(
+          "unnest", "unnest_refusal", TraceOutcome::kRejected,
+          !mode ? "unsupported_kind" : "missing_membership",
+          {{"node_id", trace->NodeId(origin)}, {"kind", std::to_underlying(join.kind)}});
     }
     return UnsupportedError("a correlated subquery is not supported", join.span);
   }
   if ((join.mark != kNoColumnId) != Traits(join.kind).appends_mark) {
-    if (trace != nullptr) {
-      trace->Decision("unnest", "unnest_proof", TraceOutcome::kFailed, "inconsistent_mark",
-                      {{"node_id", source_id}, {"kind", std::to_underlying(join.kind)}});
+    if (trace != nullptr && trace->WantsDecision("unnest_proof")) {
+      trace->Decision(
+          "unnest", "unnest_proof", TraceOutcome::kFailed, "inconsistent_mark",
+          {{"node_id", trace->NodeId(origin)}, {"kind", std::to_underlying(join.kind)}});
     }
     // A binder bug: ResolvePositions would abort the process over it rather than fail the query.
     return arrow::Status::NotImplemented(
@@ -8608,7 +8617,7 @@ arrow::Result<Rewritten> UnnestJoin(DependentJoinNode join, ColumnId& last_id,
   }
   const std::vector<ColumnId> initial_ids = OutputIds(*join.left);
   const std::vector<KeyParts> equivalents = MembershipEquivalents(
-      join.right, std::set<ColumnId>(initial_ids.begin(), initial_ids.end()), trace, source_id);
+      join.right, std::set<ColumnId>(initial_ids.begin(), initial_ids.end()), trace, origin);
   std::set<const LogicalNode*> sibling_inputs;
   if (join.middle_key == DependentJoinNode::MiddleKey::kSibling) {
     sibling_inputs.insert(join.left.get());
@@ -8638,7 +8647,7 @@ arrow::Result<Rewritten> UnnestJoin(DependentJoinNode join, ColumnId& last_id,
                                 .above = above,
                                 .report = report,
                                 .trace = trace,
-                                .source_id = source_id,
+                                .origin = origin,
                                 .in_nested_scalar_build = in_nested_scalar_build,
                                 .exact_nested_bindings = exact_nested_bindings};
   Rewritten out;
@@ -8729,9 +8738,10 @@ arrow::Result<Rewritten> UnnestJoin(DependentJoinNode join, ColumnId& last_id,
   const std::vector<ColumnId> outputs = OutputIds(*out.node);
   for (const ColumnId id : OutputIds(LogicalNode{join})) {
     if (std::ranges::find(outputs, id) == outputs.end()) {
-      if (trace != nullptr) {
-        trace->Decision("unnest", "unnest_proof", TraceOutcome::kFailed, "lost_output",
-                        {{"node_id", source_id}, {"column_id", std::to_underlying(id)}});
+      if (trace != nullptr && trace->WantsDecision("unnest_proof")) {
+        trace->Decision(
+            "unnest", "unnest_proof", TraceOutcome::kFailed, "lost_output",
+            {{"node_id", trace->NodeId(origin)}, {"column_id", std::to_underlying(id)}});
       }
       return arrow::Status::NotImplemented("the unnesting pass lost an output of a rewritten join");
     }
@@ -8798,12 +8808,12 @@ class Walker {
   }
 
   arrow::Result<LogicalNodePtr> WalkDependent(const DependentJoinNode* dependent,
-                                              uint64_t source_id,
+                                              const LogicalNodePtr& origin,
                                               bool exact_nested_bindings = false) {
     const ColumnId before = last_id_;
     const std::size_t reports = report_ == nullptr ? 0 : report_->join_backs.size();
     auto attempt = UnnestJoin(*dependent, last_id_, build_side_ratio_, above_, report_,
-                              in_nested_scalar_build_, exact_nested_bindings, trace_, source_id);
+                              in_nested_scalar_build_, exact_nested_bindings, trace_, origin);
     if (!attempt.ok()) {
       const auto detail = GetSqlError(attempt.status());
       if (!replaying_probe_ && !dependent->membership.has_value() && detail &&
@@ -8812,9 +8822,9 @@ class Walker {
           FreeVariables(*dependent->left).empty()) {
         // A pending filter or an appended value can determine the exact
         // binding source. Finish the probe first and retry before cloning it.
-        if (trace_ != nullptr) {
+        if (trace_ != nullptr && trace_->WantsDecision("rollback")) {
           trace_->Decision("unnest", "rollback", TraceOutcome::kRejected, "pending_probe",
-                           {{"node_id", source_id}});
+                           {{"node_id", trace_->NodeId(origin)}});
         }
         last_id_ = before;
         if (report_ != nullptr) {
@@ -8831,15 +8841,15 @@ class Walker {
             !HasOrderSensitiveAggregate(*left)) {
           auto retry = *dependent;
           retry.left = *std::move(left);
-          return WalkDependent(&retry, source_id, exact_nested_bindings);
+          return WalkDependent(&retry, origin, exact_nested_bindings);
         }
       }
     }
     ARROW_ASSIGN_OR_RAISE(const Rewritten rewritten, std::move(attempt));
     if (dependent->middle_key == DependentJoinNode::MiddleKey::kUnsafeConsumer) {
-      if (trace_ != nullptr) {
+      if (trace_ != nullptr && trace_->WantsDecision("unnest_refusal")) {
         trace_->Decision("unnest", "unnest_refusal", TraceOutcome::kRejected,
-                         "unsafe_middle_sibling", {{"node_id", source_id}});
+                         "unsafe_middle_sibling", {{"node_id", trace_->NodeId(origin)}});
       }
       return UnsupportedError(
           "nested EXISTS with a middle-block key and a potentially failing sibling expression is "
@@ -8863,9 +8873,9 @@ class Walker {
       LogicalNodePtr outer = std::move(tracked_inputs_.back());
       tracked_inputs_.pop_back();
       if (walked.ok() && FirstUnsafeInnerNode(outer, true) != nullptr) {
-        if (trace_ != nullptr) {
+        if (trace_ != nullptr && trace_->WantsDecision("unnest_refusal")) {
           trace_->Decision("unnest", "unnest_refusal", TraceOutcome::kRejected,
-                           "unsafe_outer_input", {{"node_id", source_id}});
+                           "unsafe_outer_input", {{"node_id", trace_->NodeId(origin)}});
         }
         return UnsupportedError(
             std::format("a correlated {} with a mixed projection over a potentially failing "
@@ -8892,16 +8902,16 @@ class Walker {
             report_->join_backs.resize(reports);
           }
           tracked_inputs_ = tracked_before;
-          if (trace_ != nullptr) {
+          if (trace_ != nullptr && trace_->WantsDecision("rollback")) {
             trace_->Decision("unnest", "rollback", TraceOutcome::kRejected,
                              unsafe ? "unsafe_extra_groups" : "keyless_nested_join",
-                             {{"node_id", source_id}});
+                             {{"node_id", trace_->NodeId(origin)}});
           }
-          return WalkDependent(dependent, source_id, /*exact_nested_bindings=*/true);
+          return WalkDependent(dependent, origin, /*exact_nested_bindings=*/true);
         }
-        if (trace_ != nullptr) {
+        if (trace_ != nullptr && trace_->WantsDecision("unnest_refusal")) {
           trace_->Decision("unnest", "unnest_refusal", TraceOutcome::kRejected,
-                           "unsafe_nested_evaluation", {{"node_id", source_id}});
+                           "unsafe_nested_evaluation", {{"node_id", trace_->NodeId(origin)}});
         }
         return UnsupportedError(
             "a correlated grouped scalar subquery with potentially failing or "
@@ -8911,9 +8921,9 @@ class Walker {
       // Keep the build's schema without opening its grouped inputs if the probe has no rows.
       if (ReadsEmptyScan(join.left, /*recognize_zero_limit=*/true, /*zero_limit=*/nullptr,
                          /*through_nonempty_groups=*/true)) {
-        if (trace_ != nullptr) {
+        if (trace_ != nullptr && trace_->WantsDecision("suppress_build")) {
           trace_->Decision("unnest", "suppress_build", TraceOutcome::kApplied, "empty_probe",
-                           {{"node_id", source_id}});
+                           {{"node_id", trace_->NodeId(origin)}});
         }
         JoinNode empty = join;
         empty.right = Make(LimitNode{.input = join.right, .limit = 0, .span = join.span});
@@ -8923,9 +8933,9 @@ class Walker {
     if (rewritten.pending_keyless_set_safety) {
       const auto& join = std::get<JoinNode>(*result);
       if (FirstUnsafeInnerNode(join.right, /*guarded=*/true) != nullptr) {
-        if (trace_ != nullptr) {
+        if (trace_ != nullptr && trace_->WantsDecision("unnest_refusal")) {
           trace_->Decision("unnest", "unnest_refusal", TraceOutcome::kRejected, "unsafe_set_input",
-                           {{"node_id", source_id}});
+                           {{"node_id", trace_->NodeId(origin)}});
         }
         return UnsupportedError(
             std::format("a correlated {} with a potentially failing set input is not supported",
@@ -8935,9 +8945,9 @@ class Walker {
       // This proof was blocked by the dependent join in the set. Revisit it after unnesting.
       if (ReadsEmptyScan(join.left, /*recognize_zero_limit=*/true) &&
           FirstUnsafeInnerNode(join.left, /*guarded=*/true) == nullptr) {
-        if (trace_ != nullptr) {
+        if (trace_ != nullptr && trace_->WantsDecision("suppress_build")) {
           trace_->Decision("unnest", "suppress_build", TraceOutcome::kApplied, "empty_probe",
-                           {{"node_id", source_id}});
+                           {{"node_id", trace_->NodeId(origin)}});
         }
         JoinNode empty = join;
         empty.right = Make(LimitNode{.input = join.right, .limit = 0, .span = join.span});
@@ -8950,10 +8960,10 @@ class Walker {
       if (const auto* join = std::get_if<JoinNode>(result.get());
           join != nullptr && join->kind == JoinKind::kAnti) {
         if (auto independent =
-                IndependentNotIn(*join, *dependent->membership, last_id_, trace_, source_id)) {
-          if (trace_ != nullptr) {
+                IndependentNotIn(*join, *dependent->membership, last_id_, trace_, origin)) {
+          if (trace_ != nullptr && trace_->WantsDecision("membership")) {
             trace_->Decision("unnest", "membership", TraceOutcome::kApplied, "independent_not_in",
-                             {{"node_id", source_id}});
+                             {{"node_id", trace_->NodeId(origin)}});
           }
           return independent;
         }
@@ -8961,21 +8971,21 @@ class Walker {
     }
     if (rewritten.pending_lookups.has_value()) {
       const auto& join = std::get<JoinNode>(*result);
-      if (!WorthNestedLookups(join, above_, trace_, source_id)) {
+      if (!WorthNestedLookups(join, above_, trace_, origin)) {
         return result;
       }
       if (!UnsafeToClone(join.right) && FreeVariables(*join.right).empty()) {
-        if (trace_ != nullptr) {
+        if (trace_ != nullptr && trace_->WantsDecision("membership")) {
           trace_->Decision("unnest", "membership", TraceOutcome::kApplied, "nested_lookups",
-                           {{"node_id", source_id}});
+                           {{"node_id", trace_->NodeId(origin)}});
         }
         JoinNode keyed = join;
         keyed.residual.clear();  // The sole residual was the provisional NOT IN comparison.
         return MembershipLookups(std::move(keyed), *rewritten.pending_lookups, last_id_);
       }
-      if (trace_ != nullptr) {
+      if (trace_ != nullptr && trace_->WantsDecision("membership")) {
         trace_->Decision("unnest", "membership", TraceOutcome::kRejected, "unreplayable_build",
-                         {{"node_id", source_id}});
+                         {{"node_id", trace_->NodeId(origin)}});
       }
     }
     return result;
@@ -8986,11 +8996,11 @@ class Walker {
       return node;
     }
     if (const auto* dependent = std::get_if<DependentJoinNode>(node.get())) {
-      if (trace_ == nullptr || !trace_->WantsDecisions()) {
-        return WalkDependent(dependent, 0);
+      auto result = WalkDependent(dependent, node);
+      if (trace_ == nullptr || !trace_->WantsDecision("dependent_join")) {
+        return result;
       }
       const auto source = trace_->NodeId(node);
-      auto result = WalkDependent(dependent, source);
       if (result.ok()) {
         trace_->Decision("unnest", "dependent_join", TraceOutcome::kApplied, "decorrelated",
                          {{"node_id", source},

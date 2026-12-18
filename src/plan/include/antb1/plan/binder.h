@@ -38,6 +38,7 @@ arrow::Result<LogicalPlan> BindAndOptimize(const sql::SelectStatement& stmt, con
 // Refuse deferred window forms in the original AST, including unused CTE bodies, after Bind
 // and before Optimize. W2 whole-partition aggregates, W3 RANK and W4 ROWS prefixes execute;
 // no option enables deferred forms.
-arrow::Status RefuseWindowExecution(const sql::SelectStatement& statement);
+arrow::Status RefuseWindowExecution(const sql::SelectStatement& statement,
+                                    PlannerTrace* trace = nullptr);
 
 }  // namespace antb1::plan

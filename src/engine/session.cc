@@ -188,7 +188,9 @@ arrow::Result<std::unique_ptr<exec::Operator>> PreparePhysical(const plan::Logic
                    op.ok() ? "built" : "build_error",
                    {{"status", static_cast<int>(op.status().code())},
                     {"node_id", trace->NodeId(logical.root)}});
-    if (!op.ok() && profile != nullptr && ProfileDecisions(trace)) {
+    // The build summary can consume the last slot. Still account for selected
+    // decisions already captured on a failed build or a physical EXPLAIN.
+    if (!op.ok() && profile != nullptr && profile->choices() != nullptr) {
       OperatorTrace(*trace).Planned(*profile);
     }
   }
@@ -325,7 +327,8 @@ auto RunStatement(const plan::LogicalPlan& logical, const plan::LogicalPlan& fal
         const auto& source = fallback.root ? fallback.root : logical.root;
         const bool eligible = plan::UsesDPhyp(options.join_order);
         const bool deferred = options.memory_limit && eligible && plan::HasDeferredOrder(source);
-        if (auto* trace = options.trace) {
+        if (auto* trace = options.trace;
+            trace != nullptr && trace->WantsDecision("replan_policy")) {
           std::string_view reason = deferred ? "deferred_order" : "no_deferred_order";
           if (!options.memory_limit) {
             reason = "unlimited";
@@ -349,7 +352,7 @@ auto RunStatement(const plan::LogicalPlan& logical, const plan::LogicalPlan& fal
         // branch. Keep DPccp's order without repeating those alternatives.
         plan::LogicalPlan original;
         ARROW_ASSIGN_OR_RAISE(auto retry, ParseAndBind(sql, catalog, options, nullptr, &original));
-        if (auto* trace = options.trace) {
+        if (auto* trace = options.trace; trace != nullptr && trace->WantsDecision("replan_tree")) {
           trace->Decision("execution", "replan_tree", TraceOutcome::kApplied,
                           original.root ? "original" : "rewritten",
                           {{"node_id", trace->NodeId(original.root ? original.root : retry.root)}});
@@ -489,7 +492,7 @@ arrow::Result<std::string> Session::ExplainPhysical(std::string_view sql,
     // buffer.
     ARROW_ASSIGN_OR_RAISE(const std::unique_ptr<exec::Operator> op,
                           PreparePhysical(logical, &root, trace));
-    if (ProfileDecisions(trace)) {
+    if (root.choices() != nullptr) {
       OperatorTrace(*trace).Planned(root);
     }
     return FormatPhysicalPlan(plan::ExplainOutput(logical), root);

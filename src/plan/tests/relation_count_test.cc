@@ -160,6 +160,28 @@ TEST(RelationCountTest, TracesFirstFailedCapabilityBeforeNameResolution) {
   EXPECT_EQ(sink.Find("bind_block"), nullptr);
 }
 
+TEST(RelationCountTest, TracesWindowRefusalsInUnreachableCtesAfterBinding) {
+  for (const auto order : {JoinOrderSearch::kDPccp, JoinOrderSearch::kDPhyp}) {
+    for (const bool named : {false, true}) {
+      testing::TraceRecorder sink;
+      PlannerTrace trace(sink);
+      trace.Start();
+      const auto plan = testing::PlanSql(
+          named ? "WITH unused AS (SELECT i32 FROM t WINDOW w AS ()) SELECT COUNT(*) FROM t"
+                : "WITH unused AS (SELECT DENSE_RANK() OVER () FROM t) SELECT COUNT(*) FROM t",
+          testing::MakeCatalog(), {.join_order = order, .trace = &trace});
+      trace.Finish(plan.ok());
+      ASSERT_FALSE(plan.ok());
+      EXPECT_NE(sink.Find("check_supported", "supported"), nullptr);
+      const auto* refused =
+          sink.Find("window_execution", named ? "named_window" : "deferred_window");
+      ASSERT_NE(refused, nullptr);
+      EXPECT_EQ(refused->outcome, TraceOutcome::kFailed);
+      EXPECT_EQ(refused->phase, "binding");
+    }
+  }
+}
+
 TEST(RelationCountTest, TracesWhyALimitNeedsProvisionalOrdering) {
   testing::TraceRecorder sink;
   PlannerTrace trace(sink);

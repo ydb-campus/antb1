@@ -8022,7 +8022,8 @@ arrow::Result<Binder::SubqueryBlock> Binder::BindSubqueryBlock(const SubqueryCon
   parent->set_group_output(previous_group);
   parent->set_filter_aliases(previous_aliases);
   parent->set_subquery_place(previous_place);
-  if (auto* trace = options_.trace; trace != nullptr && trace->WantsDecisions() && !inner.ok()) {
+  if (auto* trace = options_.trace;
+      !inner.ok() && trace != nullptr && trace->WantsDecision("subquery_shape")) {
     trace->Decision("binding", "subquery_shape", TraceOutcome::kFailed, "block_refused",
                     {{"scalar", form.scalar()}, {"exists", form.exists()}, {"group", having}});
   }
@@ -8039,7 +8040,8 @@ arrow::Result<Binder::SubqueryBlock> Binder::BindSubqueryBlock(const SubqueryCon
   if (!free.empty()) {
     auto root = WithoutConstantBindingOrder(bound.plan.root, free);
     if (root != bound.plan.root) {
-      if (auto* trace = options_.trace; trace != nullptr && trace->WantsDecisions()) {
+      if (auto* trace = options_.trace;
+          trace != nullptr && trace->WantsDecision("subquery_shape")) {
         trace->Decision("binding", "subquery_shape", TraceOutcome::kApplied, "constant_order",
                         {{"node_id", trace->NodeId(bound.plan.root)}, {"bindings", free.size()}});
       }
@@ -8049,7 +8051,7 @@ arrow::Result<Binder::SubqueryBlock> Binder::BindSubqueryBlock(const SubqueryCon
   }
   const bool correlated = !free.empty();
   const auto shape = [&](std::string_view reason, TraceOutcome outcome = TraceOutcome::kApplied) {
-    if (auto* trace = options_.trace; trace != nullptr && trace->WantsDecisions()) {
+    if (auto* trace = options_.trace; trace != nullptr && trace->WantsDecision("subquery_shape")) {
       trace->Decision("binding", "subquery_shape", outcome, reason,
                       {{"node_id", trace->NodeId(bound.plan.root)},
                        {"scalar", form.scalar()},
@@ -8061,7 +8063,8 @@ arrow::Result<Binder::SubqueryBlock> Binder::BindSubqueryBlock(const SubqueryCon
                        {"dependent", correlated}});
     }
   };
-  if (auto* trace = options_.trace; trace != nullptr && trace->WantsDecisions() && correlated) {
+  if (auto* trace = options_.trace;
+      correlated && trace != nullptr && trace->WantsDecision("subquery_binding")) {
     const auto node_id = trace->NodeId(bound.plan.root);
     for (const ColumnId id : free) {
       trace->Decision("binding", "subquery_binding", TraceOutcome::kApplied, "free_variable",
@@ -8549,7 +8552,7 @@ LogicalNodePtr SubqueryJoinNode(
         .middle_key = middle_key,
         .guard_membership = join.guard_membership,
         .span = join.span});
-    if (auto* trace = options.trace; trace != nullptr && trace->WantsDecisions()) {
+    if (auto* trace = options.trace; trace != nullptr && trace->WantsDecision("subquery_build")) {
       trace->Decision("binding", "subquery_build", TraceOutcome::kSkipped, "dependent",
                       {{"node_id", trace->NodeId(node)},
                        {"kind", std::to_underlying(join.kind)},
@@ -8577,7 +8580,7 @@ LogicalNodePtr SubqueryJoinNode(
                          .build = build,
                          .estimate = left_rows,
                          .span = join.span});
-    if (auto* trace = options.trace; trace != nullptr && trace->WantsDecisions()) {
+    if (auto* trace = options.trace; trace != nullptr && trace->WantsDecision("subquery_build")) {
       const std::string_view choice = left_rows && right_rows ? "build_ratio" : "unknown_rows";
       trace->Decision("binding", "subquery_build", TraceOutcome::kApplied,
                       flexible ? choice : "fixed_right",
@@ -10773,7 +10776,7 @@ arrow::Status Binder::BindGroupBy() {
     }
     sets = std::move(product);
   }
-  if (auto* trace = options_.trace; trace != nullptr && trace->WantsDecisions()) {
+  if (auto* trace = options_.trace; trace != nullptr && trace->WantsDecision("grouping_sets")) {
     // Sets contain unique key indices. Count their complements without expanding a key by set
     // matrix.
     std::vector<std::size_t> padded(keys_.size(), sets.size());
@@ -11594,7 +11597,7 @@ LogicalNodePtr Binder::CoreTree(std::size_t b) {
         .order_source = step.order_source,
         .estimate = step.estimate,  // kept for the passes above (ADR 0026)
         .span = item.connector == sql::Connector::kFirst ? item.span : item.connector_span});
-    if (auto* trace = options_.trace; trace != nullptr && trace->WantsDecisions()) {
+    if (auto* trace = options_.trace; trace != nullptr && trace->WantsDecision("join_step")) {
       const auto& join = std::get<JoinNode>(*built[k]);
       const auto rows = [&](const JoinOperand& input) {
         return input.step ? block.steps[input.index].estimate
@@ -13359,7 +13362,7 @@ arrow::Result<BoundBlock> BindBlock(const sql::SelectStatement& stmt, const Cata
   auto result =
       BindBlockContents(stmt, catalog, options, ids, estimates, ctes, outer, outer_encloses, exists,
                         outer_visible, has_preceding_scope, capture_compound_order);
-  if (trace != nullptr) {
+  if (trace != nullptr && trace->WantsDecision("bind_block")) {
     if (result.ok()) {
       std::string_view shape = "projection";
       if (!stmt.set_operation.empty()) {
@@ -13381,6 +13384,8 @@ arrow::Result<BoundBlock> BindBlock(const sql::SelectStatement& stmt, const Cata
                           ? "unsupported"
                           : "bind_error");
     }
+  }
+  if (trace != nullptr) {
     trace->EndBlock(parent);
   }
   return result;
@@ -13447,7 +13452,7 @@ arrow::Result<LogicalPlan> BindAndOptimize(const sql::SelectStatement& stmt, con
   };
   const auto final_bind = [&] -> arrow::Result<LogicalPlan> {
     ARROW_ASSIGN_OR_RAISE(auto bound, BindFolded(folded, catalog, mode, estimates));
-    ARROW_RETURN_NOT_OK(RefuseWindowExecution(stmt));
+    ARROW_RETURN_NOT_OK(RefuseWindowExecution(stmt, options.trace));
     return OptimizeBoundPlan(bound, mode, memory_fallback, estimates);
   };
   if (UsesDPhyp(mode.join_order)) {
@@ -13460,7 +13465,7 @@ arrow::Result<LogicalPlan> BindAndOptimize(const sql::SelectStatement& stmt, con
       mode.join_order = JoinOrderSearch::kDPccp;
     }
     ARROW_ASSIGN_OR_RAISE(auto bound, BindFolded(folded, catalog, mode, estimates));
-    ARROW_RETURN_NOT_OK(RefuseWindowExecution(stmt));
+    ARROW_RETURN_NOT_OK(RefuseWindowExecution(stmt, options.trace));
     if (bind_final) {
       // A bounded key read would itself have required the legacy path.
       // Otherwise let the optimizer check which components survive pruning.
@@ -13540,32 +13545,42 @@ arrow::Result<LogicalPlan> BindAndOptimize(const sql::SelectStatement& stmt, con
   return final_bind();
 }
 
-arrow::Status RefuseWindowExecution(const sql::SelectStatement& statement) {
+arrow::Status RefuseWindowExecution(const sql::SelectStatement& statement, PlannerTrace* trace) {
+  // Unlike CheckSupported, this walk also visits unreachable syntax. An unused
+  // CTE has neither a reachable block index nor a binding scope.
+  const auto refusal = [trace](std::string_view reason, arrow::Status status) {
+    if (trace != nullptr) {
+      trace->Decision("binding", "window_execution", TraceOutcome::kFailed, reason);
+    }
+    return status;
+  };
   if (!statement.windows.empty()) {
-    return UnsupportedError("W7: named WINDOW definitions are not supported",
-                            statement.windows.front().span);
+    return refusal("named_window",
+                   UnsupportedError("W7: named WINDOW definitions are not supported",
+                                    statement.windows.front().span));
   }
   for (const auto& cte : statement.with) {
-    ARROW_RETURN_NOT_OK(RefuseWindowExecution(*cte.query));
+    ARROW_RETURN_NOT_OK(RefuseWindowExecution(*cte.query, trace));
   }
   for (const auto& branch : statement.set_operation) {
-    ARROW_RETURN_NOT_OK(RefuseWindowExecution(*branch.query));
+    ARROW_RETURN_NOT_OK(RefuseWindowExecution(*branch.query, trace));
   }
   for (const auto& item : statement.from) {
     if (const auto* derived = std::get_if<sql::DerivedTable>(&item.source)) {
-      ARROW_RETURN_NOT_OK(RefuseWindowExecution(*derived->query));
+      ARROW_RETURN_NOT_OK(RefuseWindowExecution(*derived->query, trace));
     }
   }
-  const auto refuse = [](this const auto& self, const sql::Expr& expr) -> arrow::Status {
+  const auto refuse = [trace, &refusal](this const auto& self,
+                                        const sql::Expr& expr) -> arrow::Status {
     if (std::holds_alternative<sql::WindowCall>(expr)) {
       // Unused CTE bodies have not been bound. Apply the syntax-based capability
       // checks without resolving their names.
       if (auto deferred = FirstUnsupported(expr, /*values=*/true)) {
-        return Reject(*deferred);
+        return refusal("deferred_window", Reject(*deferred));
       }
     }
     if (const auto* sub = std::get_if<sql::SubqueryExpr>(&expr)) {
-      ARROW_RETURN_NOT_OK(RefuseWindowExecution(*sub->query));
+      ARROW_RETURN_NOT_OK(RefuseWindowExecution(*sub->query, trace));
     }
     for (const sql::Expr* child : sql::ChildExpressions(expr)) {
       ARROW_RETURN_NOT_OK(self(*child));

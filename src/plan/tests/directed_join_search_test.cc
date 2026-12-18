@@ -444,9 +444,25 @@ TEST(DirectedJoinSearchTest, DoesNotPriceAPreservedBuildOverANonStreamingProbe) 
   const auto trace = TraceDirected(input);
   const auto* forced = trace.Find("directed_build", "non_streaming_probe");
   ASSERT_NE(forced, nullptr);
+  EXPECT_EQ(testing::Fact(*forced, "input_override"), 0);
   EXPECT_EQ(testing::Fact(*forced, "proposed_left"), 1);
   EXPECT_EQ(testing::Fact(*forced, "build_left"), 0);
   EXPECT_EQ(testing::Fact(*forced, "threshold"), 200);
+
+  // The same constraint also applies before enumeration, when pricing a
+  // left-building input. A tie keeps that tree and skips reconstruction.
+  auto placed = Top(input);
+  placed.build = BuildSide::kLeft;
+  const auto decisions = TraceDirected(Join(std::move(placed)), TraceLevel::kDecisions);
+  const auto* priced = decisions.Find("directed_build", "non_streaming_probe");
+  ASSERT_NE(priced, nullptr);
+  EXPECT_EQ(testing::Fact(*priced, "input_override"), 1);
+  EXPECT_EQ(testing::Fact(*priced, "proposed_left"), 1);
+  EXPECT_EQ(testing::Fact(*priced, "build_left"), 0);
+  EXPECT_EQ(testing::Fact(*priced, "ratio"), -1);
+  EXPECT_EQ(testing::Fact(*priced, "threshold"), -1);
+  EXPECT_EQ(testing::Fact(*priced, "candidate"), 0);
+  EXPECT_EQ(decisions.Find("reconstruct"), nullptr);
 }
 
 TEST(DirectedJoinSearchTest, KeylessLeftKeepsTheWholeOnAndBuildsRight) {
