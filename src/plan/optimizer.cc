@@ -1774,7 +1774,8 @@ LogicalNodePtr CountStarToRowCount(const LogicalNodePtr& node, PlannerTrace* tra
         return Make(RowCountNode{.table = scan->table,
                                  .table_name = scan->table_name,
                                  .id = agg->aggregates.front().id,
-                                 .span = agg->aggregates.front().span});
+                                 .span = agg->aggregates.front().span,
+                                 .path_source = scan->path_source});
       }
     }
   }

@@ -373,6 +373,7 @@ struct ScanNode {
   std::vector<int> fields;    // indices into table->schema()
   std::vector<ColumnId> ids;  // per field: its column
   SourceSpan span;            // the FROM reference
+  bool path_source = false;   // A direct path or glob has no portable catalog name.
 };
 
 // Keeps the rows for which every predicate is true (a NULL comparison rejects the row). Output:
@@ -526,6 +527,7 @@ struct RowCountNode {
   std::string table_name;
   ColumnId id = kNoColumnId;  // the COUNT(*) column
   SourceSpan span;            // the COUNT(*) call
+  bool path_source = false;   // Inherited from the scan.
 };
 
 // How much larger a join's build side must be than the side that probes it before the join builds

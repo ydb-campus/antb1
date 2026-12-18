@@ -267,7 +267,8 @@ LogicalNodePtr Binding::Node() const {
                     .table_name = table.table_name,
                     .fields = {},
                     .ids = {},
-                    .span = table.span};
+                    .span = table.span,
+                    .path_source = table.kind == sql::TableRef::Kind::kPath};
       scan.fields.reserve(columns.size());
       scan.ids.reserve(columns.size());
       for (std::size_t i = 0; i < columns.size(); ++i) {

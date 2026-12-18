@@ -3,6 +3,8 @@ antb1_add_module(
   SOURCES
     types.cc
     planner_trace.cc
+    stable_id.cc
+    plan_addresses.cc
     catalog.cc
     sql_status.cc
     literal.cc
@@ -44,6 +46,7 @@ if(ANTB1_BUILD_TESTS)
     plan
     SOURCES
       tests/types_test.cc
+      tests/stable_id_test.cc
       tests/literal_test.cc
       tests/type_fold_test.cc
       tests/binder_test.cc
