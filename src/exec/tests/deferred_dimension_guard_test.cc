@@ -17,6 +17,7 @@
 #include "antb1/exec/profile.h"
 #include "antb1/exec/table_scan.h"
 #include "antb1/plan/logical_plan.h"
+#include "antb1/plan/planner_trace.h"
 
 #include "../deferred_dimension_join.h"
 #include "../shared_builds.h"
@@ -83,8 +84,8 @@ TEST_F(DeferredDimensionGuardTest, RetriesWhenTheRetainedOutputExceedsTheSizeCap
 }
 
 TEST_F(DeferredDimensionGuardTest, SharedGroupsDiscardAllOutputWhenTheFinalResultExceedsTheCap) {
-  const auto combined = [](const plan::LogicalPlan&,
-                           ProfileNode*) -> arrow::Result<std::unique_ptr<Operator>> {
+  const auto combined = [](const plan::LogicalPlan&, ProfileNode*,
+                           plan::PlannerTrace*) -> arrow::Result<std::unique_ptr<Operator>> {
     // No materialized producer: only the guarded final-output buffer can reach its cap.
     const auto batch = Payload(1024 * kKiB);
     return std::make_unique<testing::ScriptedSource>(batch->schema(),
@@ -114,8 +115,8 @@ TEST_F(DeferredDimensionGuardTest, SharedGroupsDiscardAllOutputWhenTheFinalResul
 }
 
 TEST_F(DeferredDimensionGuardTest, KeepsDeferredLookupAfterACombinedPlanCannotBeBuilt) {
-  const auto refused = [](const plan::LogicalPlan&,
-                          ProfileNode*) -> arrow::Result<std::unique_ptr<Operator>> {
+  const auto refused = [](const plan::LogicalPlan&, ProfileNode*,
+                          plan::PlannerTrace*) -> arrow::Result<std::unique_ptr<Operator>> {
     return arrow::Status::OutOfMemory("cannot build combined plan");
   };
   const auto batch = Payload(kKiB);
@@ -133,14 +134,14 @@ TEST_F(DeferredDimensionGuardTest, KeepsDeferredLookupAfterACombinedPlanCannotBe
 TEST_F(DeferredDimensionGuardTest, PreservesBothRefusalsBeforeTheOriginalPlan) {
   // The combined producer has the wrong width. Its independent replacement has
   // the right width but cannot supply the binary payload.
-  const auto combined = [](const plan::LogicalPlan&,
-                           ProfileNode*) -> arrow::Result<std::unique_ptr<Operator>> {
+  const auto combined = [](const plan::LogicalPlan&, ProfileNode*,
+                           plan::PlannerTrace*) -> arrow::Result<std::unique_ptr<Operator>> {
     return std::make_unique<testing::ScriptedSource>(
         arrow::schema({arrow::field("n", arrow::int64()), arrow::field("k", arrow::int64())}),
         std::vector<Batch>{});
   };
-  const auto independent = [](const plan::LogicalPlan& logical,
-                              ProfileNode* slot) -> arrow::Result<std::unique_ptr<Operator>> {
+  const auto independent = [](const plan::LogicalPlan& logical, ProfileNode* slot,
+                              plan::PlannerTrace*) -> arrow::Result<std::unique_ptr<Operator>> {
     if (logical.output.front().name == "deferred") {
       return std::make_unique<testing::ScriptedSource>(
           arrow::schema({arrow::field("n", arrow::int64())}), std::vector<Batch>{});
@@ -176,8 +177,8 @@ TEST_F(DeferredDimensionGuardTest, PreservesBothRefusalsBeforeTheOriginalPlan) {
 TEST_F(DeferredDimensionGuardTest, DistinguishesBuildErrorsOnSharedGuardReopen) {
   // Construction supplies the first operator. Reopening must rebuild it before
   // any rows can be emitted. Fail once with a shape error, then with an OOM.
-  const auto combined = [](const plan::LogicalPlan& logical,
-                           ProfileNode* slot) -> arrow::Result<std::unique_ptr<Operator>> {
+  const auto combined = [](const plan::LogicalPlan& logical, ProfileNode* slot,
+                           plan::PlannerTrace*) -> arrow::Result<std::unique_ptr<Operator>> {
     if (slot->instances() == 0) {
       return BuildPhysicalPlan(logical);
     }
@@ -205,15 +206,18 @@ TEST_F(DeferredDimensionGuardTest, DistinguishesBuildErrorsOnSharedGuardReopen) 
 }
 
 TEST_F(DeferredDimensionGuardTest, FailedRebuildRecordsBothRetryTargets) {
-  const auto combined = [](const plan::LogicalPlan& logical,
-                           ProfileNode* slot) -> arrow::Result<std::unique_ptr<Operator>> {
+  const auto combined = [](const plan::LogicalPlan& logical, ProfileNode* slot,
+                           plan::PlannerTrace* trace) -> arrow::Result<std::unique_ptr<Operator>> {
+    EXPECT_EQ(trace != nullptr, slot->instances() == 0);
     if (slot->instances() != 0) {
       return arrow::Status::Invalid("combined plan unavailable");
     }
     return BuildPhysicalPlan(logical, slot);
   };
-  const auto independent = [](const plan::LogicalPlan& logical,
-                              ProfileNode* slot) -> arrow::Result<std::unique_ptr<Operator>> {
+  const auto independent =
+      [](const plan::LogicalPlan& logical, ProfileNode* slot,
+         plan::PlannerTrace* trace) -> arrow::Result<std::unique_ptr<Operator>> {
+    EXPECT_EQ(trace, nullptr);  // schema probe or execution retry
     if (logical.output.front().name == "deferred") {
       return arrow::Status::OutOfMemory("independent build exhausted");
     }
@@ -223,7 +227,18 @@ TEST_F(DeferredDimensionGuardTest, FailedRebuildRecordsBothRetryTargets) {
   auto deferred = Payloads({row, row});
   deferred.output.front().name = "deferred";
   ProfileNode profile(true);
-  auto op = MakeDeferredDimensionJoin(deferred, Payloads({row}), &profile, independent, combined);
+  // The recorder is destroyed before either run. The guard keeps only the builders.
+  auto op = [&] {
+    struct Sink final : plan::PlannerTraceSink {
+      void OnEvent(const plan::TraceEvent& /*event*/) override {}
+    } sink;
+    plan::PlannerTrace trace(sink);
+    trace.Start();
+    auto result = MakeDeferredDimensionJoin(deferred, Payloads({row}), &profile, independent,
+                                            combined, &trace);
+    trace.Finish(result.ok());
+    return result;
+  }();
   ASSERT_TRUE(op.ok()) << op.status();
   const auto first = Drain(**op, {});
   ASSERT_TRUE(first.ok()) << first.status();
@@ -295,8 +310,8 @@ TEST_F(DeferredDimensionGuardTest, DiscardsPartialResultsAndWorkingMemoryBeforeE
     return plan::LogicalPlan{.root = std::move(root),
                              .output = {{.name = "n", .id = plan::ColumnId{1}}}};
   };
-  const auto build = [](const plan::LogicalPlan& logical,
-                        ProfileNode* profile) -> arrow::Result<std::unique_ptr<Operator>> {
+  const auto build = [](const plan::LogicalPlan& logical, ProfileNode* profile,
+                        plan::PlannerTrace*) -> arrow::Result<std::unique_ptr<Operator>> {
     auto input =
         std::make_unique<RetryInput>(std::get<plan::ScanNode>(*logical.root).table_name == "fast");
     input->set_profile(profile);
@@ -357,15 +372,15 @@ TEST_F(DeferredDimensionGuardTest, RetriesAFailedCombinedConsumerBeforeDroppingD
         .table = table, .table_name = name, .fields = {0}, .ids = {plan::ColumnId{1}}});
     return plan::LogicalPlan{.root = root, .output = {{.name = "n", .id = plan::ColumnId{1}}}};
   };
-  const auto independent = [](const plan::LogicalPlan& logical,
-                              ProfileNode* profile) -> arrow::Result<std::unique_ptr<Operator>> {
+  const auto independent = [](const plan::LogicalPlan& logical, ProfileNode* profile,
+                              plan::PlannerTrace*) -> arrow::Result<std::unique_ptr<Operator>> {
     if (std::get<plan::ScanNode>(*logical.root).table_name == "original") {
       return BuildPhysicalPlan(logical, profile);
     }
     return std::make_unique<RetryInput>(false);  // checks all failed working memory was released
   };
-  const auto combined = [](const plan::LogicalPlan& logical,
-                           ProfileNode* profile) -> arrow::Result<std::unique_ptr<Operator>> {
+  const auto combined = [](const plan::LogicalPlan& logical, ProfileNode* profile,
+                           plan::PlannerTrace*) -> arrow::Result<std::unique_ptr<Operator>> {
     const auto& scan = std::get<plan::ScanNode>(*logical.root);
     auto fail_after_prefix = [](ProfileNode* node) {
       auto input = std::make_unique<RetryInput>(true);
@@ -515,8 +530,8 @@ TEST_F(DeferredDimensionGuardTest, EmptyJoinedResultDiscardsUnusedProducerScans)
   const plan::LogicalPlan joined{
       .root = std::make_shared<plan::LogicalNode>(join),
       .output = {{.name = "left", .id = left}, {.name = "right", .id = right}}};
-  const auto candidate = [](const plan::LogicalPlan& plan,
-                            ProfileNode* profile) -> arrow::Result<std::unique_ptr<Operator>> {
+  const auto candidate = [](const plan::LogicalPlan& plan, ProfileNode* profile,
+                            plan::PlannerTrace*) -> arrow::Result<std::unique_ptr<Operator>> {
     ARROW_ASSIGN_OR_RAISE(auto inner, BuildPhysicalPlan(plan, profile));
     const auto& input = std::get<plan::JoinNode>(*plan.root).left;
     const auto table = std::get<plan::ScanNode>(*input).table;
@@ -565,8 +580,8 @@ TEST_F(DeferredDimensionGuardTest, CallerFinishesOnlyTheChosenScansAfterReceivin
     return plan::LogicalPlan{.root = std::move(root),
                              .output = {{.name = "n", .id = plan::ColumnId{1}}}};
   };
-  const auto build = [](const plan::LogicalPlan& logical,
-                        ProfileNode* /*profile*/) -> arrow::Result<std::unique_ptr<Operator>> {
+  const auto build = [](const plan::LogicalPlan& logical, ProfileNode* /*profile*/,
+                        plan::PlannerTrace*) -> arrow::Result<std::unique_ptr<Operator>> {
     const auto& scan = std::get<plan::ScanNode>(*logical.root);
     const auto make_scan = [table = scan.table] {
       return std::make_unique<TableScanOperator>(table, std::vector<int>{0});

@@ -25,7 +25,7 @@ can miss a covered site because its inputs never reached that decision.
 | unnest | 23 | 0 | 0 |
 | rewrite | 27 | 0 | 0 |
 | place | 6 | 7 | 0 |
-| share | 17 | 0 | 10 |
+| share | 27 | 0 | 0 |
 | order | 7 | 0 | 3 |
 | cost | 15 | 0 | 0 |
 | search | 18 | 4 | 13 |
@@ -286,16 +286,16 @@ survived. In particular, check `sharing.trial` and `planning.attempt` before ass
 | share.exact | plan/shared_sub_plans.cc#CanCombineExactPartitions | sharing.exact_partitions | covered | Reports whether the group shape, aggregate states, join and lookup filter permit combining exact partitions. |
 | share.rollup | plan/shared_sub_plans.cc#CanDiscoverBelowRollup | sharing.rollup | covered | Reports whether floating keys, incompatible states or overflow risk stop discovery below a rollup. |
 | share.order | plan/shared_sub_plans.cc#FitsSharedOrderedOutput | sharing.ordered_output | covered | Compares output width and a limit or capped row bound with the buffer budget. Identifies an unbounded variable-width result. |
-| share.protect | plan/optimizer.cc#PreserveSharedAggregates | - | silent | A lost trial is visible. Which consumer disappeared and whether protection grew or the original tree was restored are silent. |
-| share.key_union | plan/shared_sub_plans.cc#GroupKeyProducer | - | silent | No proof shows how bounded reader keys are combined into a restriction before grouping. |
-| share.common_filter | plan/shared_sub_plans.cc#Producer | - | silent | Only integer comparisons shared by all eligible readers can filter the grouped output. Matching and rejection reasons are absent. |
-| share.push | plan/optimizer.cc#PushGroupKey | - | silent | No event explains which consumer restrictions can also filter the shared producer. |
-| share.fact | plan/optimizer.cc#FilterSharedFact | - | silent | No local event shows whether the fact to lookup ratio warrants a producer filter. |
-| share.period | plan/optimizer.cc#JoinPeriodLookup | - | silent | No proof links reader periods, fixed keys and lookup compatibility to the routed producer. |
-| share.deferred | plan/deferred_dimension_join.cc#FindDeferredDimensionJoin | - | silent | No local event explains a failed match before creation of a guarded dimension join candidate. |
-| share.surrogate | plan/deferred_dimension_join.cc#Group | - | silent | The trace omits checks for a common dimension and a single group per surrogate after fixing the other keys. |
-| share.dimension_join | plan/deferred_dimension_join.cc#Join | - | silent | Matching VARCHAR fields across branches and residuals using removed fields can determine surrogate substitution without a local event. |
-| share.dimension | plan/deferred_dimension_join.cc#KeepsPartial | - | silent | Whether aggregate states survive deferring a dimension lookup has no direct decision record. |
+| share.protect | plan/optimizer.cc#PreserveSharedAggregates | sharing.hold_estimate sharing.protect_consumer sharing.protect | covered | Distinguishes direct, refined and cached estimates. Links lost consumers to the original producer and explains retention, a retry with a larger protected set or restoration of the original tree. |
+| share.key_union | plan/shared_sub_plans.cc#GroupKeyProducer | sharing.group_key_union | covered | Shows mapped key slots, per-reader bounds, distinct value counts and the size cap. Records when a reader leaves a key unrestricted or the union cannot move below grouping. |
+| share.common_filter | plan/shared_sub_plans.cc#Producer | sharing.common_filter | covered | Maps reader comparisons to producer slots, rejects incompatible or unmatched predicates and counts those retained above the group. Identifies equalities already pushed. |
+| share.push | plan/optimizer.cc#PushGroupKey | sharing.reader_filter sharing.push_group_key rewrite.key_safety rewrite.compute_domain | covered | Explains reader barriers, discarded predicates and materialized selections. Links a combined restriction to the safety checks and resulting producer. |
+| share.fact | plan/optimizer.cc#FilterSharedFact | sharing.lookup_keys sharing.fact_filter | covered | Checks filtered lookup inputs, compatible join keys and the union of all readers. Compares lookup rows with the fact scan and the minimum reduction for an extra semi join. |
+| share.period | plan/optimizer.cc#JoinPeriodLookup | sharing.compact_periods sharing.period_lookup | covered | Checks disjoint periods, matching partials, lookup compatibility and the probe size. Reports whether a single period can restore fixed keys or the producer must carry lookup columns. |
+| share.deferred | plan/deferred_dimension_join.cc#FindDeferredDimensionJoin | sharing.deferred_dimension | covered | Identifies the first failed branch or output guard, or links the ordered plan to its deferred lookup candidate. |
+| share.surrogate | plan/deferred_dimension_join.cc#Group | sharing.surrogate | covered | Checks the common dimension, surrogate grouping, fixed extra keys and compatible fields. Reports which slot prevents a single group per surrogate. |
+| share.dimension_join | plan/deferred_dimension_join.cc#Join | sharing.dimension_join | covered | Checks that both branches use the same business field and that residuals survive surrogate substitution. Identifies a conflicting residual. |
+| share.dimension | plan/deferred_dimension_join.cc#KeepsPartial | sharing.keeps_partial | covered | Compares partial and final aggregate kinds and types and identifies the proof or refusal for carrying a state across the deferred lookup. |
 
 ## Initial join order
 

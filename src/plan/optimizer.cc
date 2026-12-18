@@ -2337,6 +2337,7 @@ void CollectAggregateIds(const LogicalNodePtr& node, std::vector<ColumnId>& ids)
 
 struct ReusableAggregate {
   std::vector<LogicalNodePtr> members;
+  std::size_t widest = 0;
   // One set per aggregate in the common subtree, one id per consumer of that aggregate.
   std::vector<std::set<ColumnId>> consumers;
 };
@@ -2350,15 +2351,27 @@ struct SharingEstimates {
 
   bool WorthHolding(const SharedSubPlan& group) {
     const auto& producer = group.members[group.widest];
-    if (const auto found = refined.find(producer); found != refined.end()) {
-      return found->second;
-    }
     const int before = remaining;
+    const auto report = [&](bool worth, std::string_view reason) {
+      if (trace != nullptr && trace->WantsDecision("hold_estimate")) {
+        trace->Decision("sharing", "hold_estimate",
+                        worth ? TraceOutcome::kApplied : TraceOutcome::kRejected, reason,
+                        {{"node_id", trace->NodeId(producer)},
+                         {"members", group.members.size()},
+                         {"before_budget", before},
+                         {"remaining", remaining}});
+      }
+      return worth;
+    };
+    if (const auto found = refined.find(producer); found != refined.end()) {
+      return report(found->second, "cached");
+    }
     const bool worth = WorthSharing(group, remaining, trace);
     if (remaining < before) {
       refined.emplace(producer, worth);
+      return report(worth, "refined");
     }
-    return worth;
+    return report(worth, "direct");
   }
 };
 
@@ -2367,7 +2380,8 @@ std::vector<ReusableAggregate> ReusableAggregates(const LogicalNodePtr& root,
   std::vector<ReusableAggregate> result;
   for (SharedSubPlan& group : SharedSubPlans({.root = root, .output = {}}, estimates.trace)) {
     if (estimates.WorthHolding(group)) {
-      ReusableAggregate reuse{.members = std::move(group.members), .consumers = {}};
+      ReusableAggregate reuse{
+          .members = std::move(group.members), .widest = group.widest, .consumers = {}};
       for (const LogicalNodePtr& member : reuse.members) {
         std::vector<ColumnId> ids;
         CollectAggregateIds(member, ids);
@@ -2393,6 +2407,37 @@ bool StillShared(const ReusableAggregate& before, const ReusableAggregate& after
   });
 }
 
+// The comparison uses sets, which lose the association between a member and its output.
+// Recover that association only for a selected refusal. An old consumer can still be in
+// a different reusable group even though no group covers the entire original cohort.
+void TraceLostConsumers(PlannerTrace& trace, const ReusableAggregate& group,
+                        const std::vector<ReusableAggregate>& after) {
+  for (const auto& member : group.members) {
+    std::vector<ColumnId> ids;
+    CollectAggregateIds(member, ids);
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+      const auto id = ids[i];
+      const auto survivor = std::ranges::find_if(after, [&](const auto& candidate) {
+        return std::ranges::any_of(candidate.consumers,
+                                   [id](const auto& consumers) { return consumers.contains(id); });
+      });
+      const bool found = survivor != after.end();
+      std::string_view reason = found ? "split_group" : "no_reuse";
+      if (id == kNoColumnId || i >= group.consumers.size() ||
+          group.consumers[i].size() != group.members.size()) {
+        reason = "ambiguous_output";
+      }
+      trace.Decision(
+          "sharing", "protect_consumer", TraceOutcome::kRejected, reason,
+          {{"node_id", trace.NodeId(member)},
+           {"producer", trace.NodeId(group.members[group.widest])},
+           {"aggregate", i},
+           {"output_id", std::to_underlying(id)},
+           {"other_producer", found ? trace.NodeId(survivor->members[survivor->widest]) : 0}});
+    }
+  }
+}
+
 // Try the ordinary rewrite first. All consumers can benefit when their inputs are rewritten
 // alike. If a materializable aggregate loses a consumer, retry from the original tree with
 // those producers as boundaries, so the consumer's restriction stays above the shared result.
@@ -2400,46 +2445,64 @@ template <class Rewrite>
 LogicalNodePtr PreserveSharedAggregates(const LogicalNodePtr& root, SharingEstimates& estimates,
                                         PushdownState& state, PlannerTrace* trace,
                                         const Rewrite& rewrite) {
-  const auto keep = [&] {
-    if (trace != nullptr) {
-      trace->EndTrial(true);
+  const auto record = [&](const LogicalNodePtr& candidate, TraceOutcome outcome,
+                          std::string_view reason, std::size_t previous, std::size_t lost = 0) {
+    if (trace != nullptr && trace->WantsDecision("protect")) {
+      trace->Decision("sharing", "protect", outcome, reason,
+                      {{"node_id", trace->NodeId(root)},
+                       {"candidate", trace->NodeId(candidate)},
+                       {"lost_groups", lost},
+                       {"previous", previous},
+                       {"protected", state.preserve.size()}});
     }
   };
   if (trace != nullptr) {
     trace->BeginTrial();
   }
   LogicalNodePtr next = rewrite(state);
+  const auto keep = [&](std::string_view reason) {
+    if (trace != nullptr) {
+      record(next, next == root ? TraceOutcome::kUnchanged : TraceOutcome::kApplied, reason,
+             state.preserve.size());
+      trace->EndTrial(true);
+    }
+  };
   if (next == root || state.keep_filtered_plan) {
-    keep();
+    keep(next == root ? "unchanged" : "required_filter");
     return next;
   }
   std::vector<ColumnId> aggregate_ids;
   CollectAggregateIds(root, aggregate_ids);
   if (aggregate_ids.size() < 2) {
-    keep();
+    keep("too_few_aggregates");
     return next;
   }
   const auto before = ReusableAggregates(root, estimates);
   while (!before.empty()) {
     const auto after = ReusableAggregates(next, estimates);
     const auto previous = state.preserve.size();
-    bool lost = false;
+    std::size_t lost = 0;
     for (const auto& group : before) {
       if (std::ranges::none_of(
               after, [&](const auto& candidate) { return StillShared(group, candidate); })) {
-        lost = true;
+        ++lost;
+        if (trace != nullptr && trace->WantsDecision("protect_consumer")) {
+          TraceLostConsumers(*trace, group, after);
+        }
         for (const LogicalNodePtr& member : group.members) {
           state.preserve.insert(member.get());
         }
       }
     }
-    if (!lost) {
+    if (lost == 0) {
       break;
     }
+    const bool retry = state.preserve.size() != previous;
     if (trace != nullptr) {
+      record(next, TraceOutcome::kRejected, retry ? "retry" : "restore_original", previous, lost);
       trace->EndTrial(false);
     }
-    if (state.preserve.size() == previous) {
+    if (!retry) {
       return root;  // A change outside the protected members also obscured their sharing.
     }
     if (trace != nullptr) {
@@ -2447,7 +2510,7 @@ LogicalNodePtr PreserveSharedAggregates(const LogicalNodePtr& root, SharingEstim
     }
     next = rewrite(state);
   }
-  keep();
+  keep(before.empty() ? "no_reusable_group" : "reuse_preserved");
   return next;
 }
 
@@ -2958,22 +3021,40 @@ GroupFilterContext GroupFilterContext::ForInput(const LogicalNode& parent) const
   return next;
 }
 
-std::vector<Predicate> SharedConsumerFilters::ReaderPredicates(const LogicalNode* member) const {
+std::vector<Predicate> SharedConsumerFilters::ReaderPredicates(const LogicalNodePtr& member,
+                                                               PlannerTrace* trace) const {
   std::vector<Predicate> result;
   std::size_t materialized = 0;
   std::vector<const ProjectNode*> projects;
   ComputeSafety safety;
+  safety.trace = trace;
   safety.use = ComputeSafety::Use::kSharedProducer;
+  const auto record = [&](TraceOutcome outcome, std::string_view reason, std::size_t dropped = 0) {
+    if (trace != nullptr && trace->WantsDecision("reader_filter")) {
+      trace->Decision("sharing", "reader_filter", outcome, reason,
+                      {{"node_id", trace->NodeId(member)},
+                       {"projects", projects.size()},
+                       {"retained", result.size()},
+                       {"materialized", materialized},
+                       {"discarded", dropped}});
+    }
+  };
   // Walk from the shared output towards this reader. Only a restriction reached before a
   // barrier holds for the producer. A node reached through two edges ends the walk as well.
-  for (auto at = parents_.find(member); at != parents_.end() && at->second != nullptr;
+  for (auto at = parents_.find(member.get()); at != parents_.end();
        at = parents_.find(at->second)) {
     const LogicalNode* parent = at->second;
+    if (parent == nullptr) {
+      record(TraceOutcome::kSkipped, "multiple_parents");
+      break;
+    }
     if (const auto* filter = std::get_if<FilterNode>(parent)) {
       // Adjacent filters evaluate on the same batch before combining masks. A Project or
       // Compute between them materializes the lower selection, so that restriction stands.
       if (!std::ranges::all_of(filter->predicates, CanSkipPredicate)) {
+        const auto dropped = result.size() - materialized;
         result.resize(materialized);
+        record(TraceOutcome::kRejected, "unsafe_filter", dropped);
         break;
       }
       const auto ids = OutputIds(*filter->input);
@@ -2981,6 +3062,7 @@ std::vector<Predicate> SharedConsumerFilters::ReaderPredicates(const LogicalNode
         if (!predicate.column ||
             (!HasBoundedDomain(predicate) && predicate.kind != Predicate::Kind::kCompare) ||
             !ReadsSlot(*predicate.column, ids)) {
+          record(TraceOutcome::kSkipped, "ineligible_predicate");
           continue;
         }
         std::optional<Predicate> below = predicate;
@@ -2992,6 +3074,9 @@ std::vector<Predicate> SharedConsumerFilters::ReaderPredicates(const LogicalNode
         }
         if (below) {
           result.push_back(std::move(*below));
+          record(TraceOutcome::kApplied, "mapped");
+        } else {
+          record(TraceOutcome::kRejected, "unmapped_projection");
         }
       }
     } else if (const auto* project = std::get_if<ProjectNode>(parent)) {
@@ -3001,18 +3086,35 @@ std::vector<Predicate> SharedConsumerFilters::ReaderPredicates(const LogicalNode
                compute != nullptr && CanSkipCompute(*compute, &safety)) {
       materialized = result.size();
     } else {
+      record(TraceOutcome::kSkipped, compute != nullptr ? "unsafe_compute" : "boundary");
       break;
     }
   }
+  record(result.empty() ? TraceOutcome::kSkipped : TraceOutcome::kApplied,
+         result.empty() ? "unrestricted" : "collected");
   return result;
 }
 
 LogicalNodePtr SharedConsumerFilters::PushGroupKey(const LogicalNodePtr& producer,
-                                                   const Predicate& predicate) {
-  PushdownState state;
+                                                   const Predicate& predicate,
+                                                   PlannerTrace* trace) {
+  PushdownState state{.trace = trace};
+  state.compute_safety.trace = trace;
   state.compute_safety.use = ComputeSafety::Use::kSharedProducer;
   auto filtered = PushKeyFilter(producer, predicate, state);
-  return state.pushed_group_keys.empty() ? producer : ResolveSubtreePositions(filtered);
+  const bool pushed = !state.pushed_group_keys.empty();
+  auto result = pushed ? ResolveSubtreePositions(filtered) : producer;
+  if (trace != nullptr && trace->WantsDecision("push_group_key")) {
+    trace->Decision("sharing", "push_group_key",
+                    pushed ? TraceOutcome::kApplied : TraceOutcome::kRejected,
+                    pushed ? "below_group" : "no_group_crossed",
+                    {{"node_id", trace->NodeId(producer)},
+                     {"producer", trace->NodeId(result)},
+                     {"slot", predicate.column ? predicate.column->index : -1},
+                     {"values", predicate.values.size()},
+                     {"group_keys", state.pushed_group_keys.size()}});
+  }
+  return result;
 }
 
 namespace {
@@ -3040,30 +3142,56 @@ std::optional<int64_t> FilteredLookupRows(const LogicalNodePtr& input) {
 // may remove whole groups, so stop at checked expressions, aggregates or joins.
 LogicalNodePtr FilterSharedFact(const LogicalNodePtr& node, BoundColumn key,
                                 const LogicalNodePtr& lookup, const BoundColumn& lookup_key,
-                                int64_t lookup_rows, ComputeSafety& safety, bool grouped = false) {
+                                int64_t lookup_rows, ComputeSafety& safety, PlannerTrace* trace,
+                                bool grouped = false) {
+  const auto decide = [&](const LogicalNodePtr& result, std::string_view reason,
+                          int64_t fact_rows = -1) {
+    if (trace != nullptr && trace->WantsDecision("fact_filter")) {
+      trace->Decision("sharing", "fact_filter",
+                      result == node ? TraceOutcome::kRejected : TraceOutcome::kApplied, reason,
+                      {{"node_id", trace->NodeId(node)},
+                       {"result", trace->NodeId(result)},
+                       {"lookup", trace->NodeId(lookup)},
+                       {"grouped", grouped},
+                       {"lookup_rows", lookup_rows},
+                       {"fact_rows", fact_rows},
+                       {"min_ratio", kMinFactToLookupRows},
+                       {"max_lookup_rows", fact_rows < 0 ? -1 : fact_rows / kMinFactToLookupRows}});
+    }
+    return result;
+  };
   if (node == nullptr) {
-    return node;
+    return decide(node, "missing_input");
   }
   LogicalNodePtr input;
   if (const auto* project = std::get_if<ProjectNode>(node.get())) {
     const auto below = ThroughProject(*project, Predicate{.column = key}, true);
-    if (below && below->column) {
-      key = *below->column;
-      input = project->input;
+    if (!below || !below->column) {
+      return decide(node, "unmapped_projection");
     }
+    key = *below->column;
+    input = project->input;
   } else if (const auto* group = std::get_if<GroupAggregateNode>(node.get());
              group != nullptr && !grouped) {
     const auto at = std::ranges::find(group->key_ids, key.id);
-    if (at != group->key_ids.end() && std::ranges::none_of(group->aggregates, CanFailOnGroup)) {
-      key = group->keys[Narrow<std::size_t>(at - group->key_ids.begin())];
-      input = group->input;
-      grouped = true;
+    if (at == group->key_ids.end()) {
+      return decide(node, "not_group_key");
     }
-  } else if (const auto* filter = std::get_if<FilterNode>(node.get());
-             filter != nullptr && std::ranges::all_of(filter->predicates, CanSkipPredicate)) {
+    if (std::ranges::any_of(group->aggregates, CanFailOnGroup)) {
+      return decide(node, "checked_aggregate");
+    }
+    key = group->keys[Narrow<std::size_t>(at - group->key_ids.begin())];
+    input = group->input;
+    grouped = true;
+  } else if (const auto* filter = std::get_if<FilterNode>(node.get()); filter != nullptr) {
+    if (!std::ranges::all_of(filter->predicates, CanSkipPredicate)) {
+      return decide(node, "unsafe_filter");
+    }
     input = filter->input;
-  } else if (const auto* compute = std::get_if<ComputeNode>(node.get());
-             compute != nullptr && CanSkipCompute(*compute, &safety)) {
+  } else if (const auto* compute = std::get_if<ComputeNode>(node.get()); compute != nullptr) {
+    if (!CanSkipCompute(*compute, &safety)) {
+      return decide(node, "unsafe_compute");
+    }
     input = compute->input;
   } else if (const auto* join = std::get_if<JoinNode>(node.get()); join != nullptr && grouped &&
                                                                    join->kind == JoinKind::kInner &&
@@ -3072,32 +3200,38 @@ LogicalNodePtr FilterSharedFact(const LogicalNodePtr& node, BoundColumn key,
     const bool left = join->build == BuildSide::kRight;
     const auto& probe = left ? join->left : join->right;
     const auto& build = left ? join->right : join->left;
-    if (probe != nullptr && build != nullptr && KnownGroupEqualities(build, &safety).safe) {
-      const auto rewritten =
-          FilterSharedFact(probe, key, lookup, lookup_key, lookup_rows, safety, grouped);
-      if (rewritten != probe) {
-        return WithInputs(*node,
-                          left ? std::vector{rewritten, build} : std::vector{build, rewritten});
-      }
+    if (probe == nullptr || build == nullptr || !KnownGroupEqualities(build, &safety).safe) {
+      return decide(node, "unsafe_join_build");
     }
+    const auto rewritten =
+        FilterSharedFact(probe, key, lookup, lookup_key, lookup_rows, safety, trace, grouped);
+    return rewritten == probe ? node
+                              : WithInputs(*node, left ? std::vector{rewritten, build}
+                                                       : std::vector{build, rewritten});
   } else if (const auto* scan = std::get_if<ScanNode>(node.get());
              scan != nullptr && grouped && scan->table != nullptr &&
              std::ranges::contains(scan->ids, key.id)) {
     // Price the additional lookup work against the raw fact scan. The lookup bound includes
     // rows its own filters discard, and the fact scan must be large enough to repay a probe.
-    const int64_t fact_rows = scan->table->exact_row_count().value_or(0);
-    if (fact_rows > 0 && lookup_rows <= fact_rows / kMinFactToLookupRows) {
-      return Make(JoinNode{.kind = JoinKind::kSemi,
-                           .left = node,
-                           .right = lookup,
-                           .keys = {{.left = key, .right = lookup_key}},
-                           .shared_group_prefilter = true});
+    const auto rows = scan->table->exact_row_count();
+    if (!rows || *rows <= 0) {
+      return decide(node, "missing_fact_rows", rows.value_or(-1));
     }
+    if (lookup_rows > *rows / kMinFactToLookupRows) {
+      return decide(node, "lookup_too_large", *rows);
+    }
+    return decide(Make(JoinNode{.kind = JoinKind::kSemi,
+                                .left = node,
+                                .right = lookup,
+                                .keys = {{.left = key, .right = lookup_key}},
+                                .shared_group_prefilter = true}),
+                  "semi_join", *rows);
   }
   if (input == nullptr) {
-    return node;
+    return decide(node, grouped ? "unsupported_input" : "missing_group");
   }
-  auto rewritten = FilterSharedFact(input, key, lookup, lookup_key, lookup_rows, safety, grouped);
+  auto rewritten =
+      FilterSharedFact(input, key, lookup, lookup_key, lookup_rows, safety, trace, grouped);
   return rewritten == input ? node : WithInputs(*node, {std::move(rewritten)});
 }
 
@@ -3138,17 +3272,20 @@ std::optional<PeriodOrigin> PeriodColumn(const LogicalNode* node, const std::vec
 }
 
 std::optional<PeriodReader> ReadPeriod(const LogicalNode* reader, const LogicalNode* parent,
-                                       const LogicalNode* outer) {
+                                       const LogicalNode* outer, const auto& reject) {
   const auto* joined = std::get_if<JoinNode>(parent);
   const auto* final = std::get_if<GroupAggregateNode>(outer);
   if (joined == nullptr || joined->kind != JoinKind::kInner || joined->keys.size() != 1 ||
-      !IsOrdinaryEquijoin(*joined) || final == nullptr || final->aggregates.size() != 1 ||
+      !IsOrdinaryEquijoin(*joined)) {
+    return reject("requires_inner_equality");
+  }
+  if (final == nullptr || final->aggregates.size() != 1 ||
       final->keys.size() != final->key_ids.size()) {
-    return std::nullopt;
+    return reject("invalid_regroup");
   }
   const bool left = joined->left.get() == reader;
   if (!left && joined->right.get() != reader) {
-    return std::nullopt;
+    return reject("missing_reader");
   }
   const auto& other = left ? joined->right : joined->left;
   const auto rows = FilteredLookupRows(other);
@@ -3156,19 +3293,22 @@ std::optional<PeriodReader> ReadPeriod(const LogicalNode* reader, const LogicalN
   const auto& date = left ? equality.left : equality.right;
   const auto& lookup_key = left ? equality.right : equality.left;
   const auto ids = OutputIds(*reader);
-  if (!rows || *rows < 0 || !ReadsSlot(date, ids) || date.type != lookup_key.type ||
+  if (!rows || *rows < 0) {
+    return reject("unproved_filtered_lookup");
+  }
+  if (!ReadsSlot(date, ids) || date.type != lookup_key.type ||
       ((!IsInteger(date.type) || date.type == LogicalType::kHugeInt) &&
        date.type != LogicalType::kDate)) {
-    return std::nullopt;
+    return reject("invalid_date_key");
   }
   const auto partial_date = PeriodColumn(reader, ids, date);
   if (!partial_date) {
-    return std::nullopt;
+    return reject("date_projection");
   }
   const auto* partial = std::get_if<GroupAggregateNode>(partial_date->node);
   if (partial == nullptr || partial->aggregates.size() != 1 ||
       !std::cmp_less(partial_date->column.index, partial->keys.size())) {
-    return std::nullopt;
+    return reject("invalid_partial_group");
   }
   const auto& subtotal = partial->aggregates.front();
   const auto& sum = final->aggregates.front();
@@ -3176,14 +3316,16 @@ std::optional<PeriodReader> ReadPeriod(const LogicalNode* reader, const LogicalN
   // A build-side uniqueness guard bounds both plans by the fact row count. With narrow
   // inputs this makes every subtotal and every merge order safe within the exact SUM range.
   if (subtotal.kind != AggKind::kSum || !subtotal.arg || CanFailOnGroup(subtotal) ||
-      (!IsInteger(subtotal.arg->type) && subtotal.arg->type != LogicalType::kDecimal) ||
-      sum.kind != AggKind::kSum || !sum_argument || sum_argument->column.id != subtotal.id ||
+      (!IsInteger(subtotal.arg->type) && subtotal.arg->type != LogicalType::kDecimal)) {
+    return reject("unsafe_subtotal");
+  }
+  if (sum.kind != AggKind::kSum || !sum_argument || sum_argument->column.id != subtotal.id ||
       sum_argument->column.type != subtotal.type || sum.type != subtotal.type) {
-    return std::nullopt;
+    return reject("incompatible_sum");
   }
   const auto lookup_ids = OutputIds(*other);
   if (!ReadsSlot(lookup_key, lookup_ids)) {
-    return std::nullopt;
+    return reject("invalid_lookup_slot");
   }
   const auto constraints = KnownGroupEqualities(other).values;
   PeriodReader out{.aggregate = outer,
@@ -3194,7 +3336,7 @@ std::optional<PeriodReader> ReadPeriod(const LogicalNode* reader, const LogicalN
                    .lookup_rows = *rows};
   for (const BoundColumn& key : final->keys) {
     if (key.type == LogicalType::kDouble || key.id == date.id || key.id == lookup_key.id) {
-      return std::nullopt;
+      return reject("unsafe_group_key");
     }
     const auto partial_key = PeriodColumn(reader, ids, key);
     if (partial_key && std::ranges::contains(partial->key_ids, partial_key->column.id)) {
@@ -3204,7 +3346,7 @@ std::optional<PeriodReader> ReadPeriod(const LogicalNode* reader, const LogicalN
     }
     const auto slot = std::ranges::find(lookup_ids, key.id);
     if (slot == lookup_ids.end()) {
-      return std::nullopt;
+      return reject("unknown_group_key");
     }
     auto column = key;
     column.index = Narrow<int>(slot - lookup_ids.begin());
@@ -3221,12 +3363,24 @@ std::optional<PeriodReader> ReadPeriod(const LogicalNode* reader, const LogicalN
 }
 
 // Only share disjoint slices. Each lookup row is retained with its original multiplicity.
-std::optional<std::size_t> PeriodPartition(const std::vector<PeriodReader>& readers) {
+std::optional<std::size_t> PeriodPartition(const std::vector<PeriodReader>& readers,
+                                           PlannerTrace* trace) {
   for (std::size_t k = 0; k < readers.front().equalities.size(); ++k) {
     std::set<Int128> values;
     if (std::ranges::all_of(readers, [&](const PeriodReader& reader) {
           const auto& value = reader.equalities[k];
-          return value && values.insert(std::get<Int128>(value->value)).second;
+          if (value && values.insert(std::get<Int128>(value->value)).second) {
+            return true;
+          }
+          if (trace != nullptr && trace->WantsDecision("compact_periods") &&
+              reader.partial_slots[k] < 0) {
+            trace->Decision("sharing", "compact_periods", TraceOutcome::kSkipped,
+                            value ? "periods_overlap" : "missing_period_equality",
+                            {{"node_id", trace->NodeId(reader.lookup)},
+                             {"key", k},
+                             {"distinct_periods", values.size()}});
+          }
+          return false;
         })) {
       return k;
     }
@@ -3241,7 +3395,7 @@ bool RoutedPeriodType(LogicalType type) {
 // A single period identifies the other lookup keys when all slices constrain those keys to the
 // same literals. Restore the literals once at group output instead of carrying them per fact row.
 std::optional<std::vector<std::optional<Constant>>> CommonPeriodKeys(
-    const std::vector<PeriodReader>& readers, std::size_t partition) {
+    const std::vector<PeriodReader>& readers, std::size_t partition, PlannerTrace* trace) {
   const auto& first = readers.front();
   std::vector<std::optional<Constant>> constants(first.partial_slots.size());
   for (std::size_t k = 0; k < constants.size(); ++k) {
@@ -3249,11 +3403,17 @@ std::optional<std::vector<std::optional<Constant>>> CommonPeriodKeys(
       continue;
     }
     const auto& common = first.equalities[k];
-    if (!common || !std::ranges::all_of(readers, [&](const PeriodReader& reader) {
-          const auto& value = reader.equalities[k];
-          return value && value->type == common->type && value->value == common->value;
-        })) {
-      return std::nullopt;
+    for (const auto& reader : readers) {
+      const auto& value = reader.equalities[k];
+      if (!common || !value || value->type != common->type || value->value != common->value) {
+        if (trace != nullptr && trace->WantsDecision("compact_periods")) {
+          trace->Decision(
+              "sharing", "compact_periods", TraceOutcome::kSkipped,
+              value ? "different_fixed_key" : "missing_fixed_key",
+              {{"node_id", trace->NodeId(reader.lookup)}, {"key", k}, {"period_key", partition}});
+        }
+        return std::nullopt;
+      }
     }
     constants[k] = common;
   }
@@ -3264,20 +3424,43 @@ std::optional<std::vector<std::optional<Constant>>> CommonPeriodKeys(
 // grouping. Keep the original address join above the date lookup.
 LogicalNodePtr JoinPeriodLookup(const GroupAggregateNode& partial, const BoundColumn& date,
                                 const LogicalNodePtr& lookup, const BoundColumn& lookup_key,
-                                int64_t lookup_rows, bool route) {
+                                int64_t lookup_rows, bool route, PlannerTrace* trace) {
   const auto* address = std::get_if<JoinNode>(partial.input.get());
   const auto& input = address == nullptr ? partial.input : address->left;
+  const auto decide = [&](LogicalNodePtr result, std::string_view reason, int64_t rows = -1) {
+    if (trace != nullptr && trace->WantsDecision("period_lookup")) {
+      trace->Decision("sharing", "period_lookup",
+                      result ? TraceOutcome::kApplied : TraceOutcome::kRejected, reason,
+                      {{"node_id", trace->NodeId(partial.input)},
+                       {"lookup_id", trace->NodeId(lookup)},
+                       {"result_id", trace->NodeId(result)},
+                       {"address_join", address != nullptr},
+                       {"fact_rows", rows},
+                       {"lookup_rows", lookup_rows},
+                       {"min_ratio", kMinFactToLookupRows},
+                       {"route", route}});
+    }
+    return result;
+  };
   const auto* fact = std::get_if<ScanNode>(input.get());
-  if (fact == nullptr || fact->table == nullptr || !std::ranges::contains(fact->ids, date.id) ||
-      (address != nullptr &&
-       (address->kind != JoinKind::kInner || address->build != BuildSide::kRight ||
-        !IsOrdinaryEquijoin(*address) || address->right == nullptr ||
-        !std::holds_alternative<ScanNode>(*address->right)))) {
-    return nullptr;
+  if (fact == nullptr || fact->table == nullptr) {
+    return decide(nullptr, "missing_fact_scan");
   }
-  const int64_t fact_rows = fact->table->exact_row_count().value_or(0);
-  if (fact_rows <= 0 || lookup_rows > fact_rows / kMinFactToLookupRows) {
-    return nullptr;
+  if (!std::ranges::contains(fact->ids, date.id)) {
+    return decide(nullptr, "date_not_in_fact");
+  }
+  if (address != nullptr &&
+      (address->kind != JoinKind::kInner || address->build != BuildSide::kRight ||
+       !IsOrdinaryEquijoin(*address) || address->right == nullptr ||
+       !std::holds_alternative<ScanNode>(*address->right))) {
+    return decide(nullptr, "incompatible_address_join");
+  }
+  const int64_t fact_rows = fact->table->exact_row_count().value_or(-1);
+  if (fact_rows <= 0) {
+    return decide(nullptr, "unknown_or_empty_fact", fact_rows);
+  }
+  if (lookup_rows > fact_rows / kMinFactToLookupRows) {
+    return decide(nullptr, "lookup_too_large", fact_rows);
   }
   auto joined = Make(JoinNode{.kind = JoinKind::kInner,
                               .left = input,
@@ -3286,21 +3469,33 @@ LogicalNodePtr JoinPeriodLookup(const GroupAggregateNode& partial, const BoundCo
                               .shared_group_prefilter = true,
                               .routes_periods = route});
   if (address == nullptr) {
-    return joined;
+    return decide(std::move(joined), "join_before_grouping", fact_rows);
   }
   auto above = *address;
   above.left = std::move(joined);
   above.needed_above.clear();  // The new grouping reads columns from the period lookup.
-  return Make(std::move(above));
+  return decide(Make(std::move(above)), "join_below_address", fact_rows);
 }
 
 }  // namespace
 
-std::optional<SharedSubPlan> SharedConsumerFilters::CompactPeriods(
-    const SharedSubPlan& group) const {
+std::optional<SharedSubPlan> SharedConsumerFilters::CompactPeriods(const SharedSubPlan& group,
+                                                                   PlannerTrace* trace) const {
+  const bool explain = trace != nullptr && trace->WantsDecision("compact_periods");
+  const auto reject = [&](std::string_view reason, std::size_t reader) {
+    if (explain) {
+      const auto& node = reader < group.members.size() ? group.members[reader] : root_;
+      trace->Decision("sharing", "compact_periods", TraceOutcome::kRejected, reason,
+                      {{"node_id", trace->NodeId(node)},
+                       {"reader", reader},
+                       {"readers", group.members.size()},
+                       {"widest", group.widest}});
+    }
+    return std::nullopt;
+  };
   if (group.combined_producer || group.members.size() < 2 ||
       group.members.size() != group.columns.size() || group.widest >= group.members.size()) {
-    return std::nullopt;
+    return reject(group.combined_producer ? "already_combined" : "invalid_group", group.widest);
   }
   const auto parent_of = [&](const LogicalNode* node) -> const LogicalNode* {
     const auto at = parents_.find(node);
@@ -3315,9 +3510,14 @@ std::optional<SharedSubPlan> SharedConsumerFilters::CompactPeriods(
       input = join;
       join = parent_of(input);
     }
-    auto reader = ReadPeriod(input, join, parent_of(join));
-    if (!reader || reader->lookup_rows > std::numeric_limits<int64_t>::max() - lookup_rows) {
+    auto reader = ReadPeriod(input, join, parent_of(join), [&](std::string_view reason) {
+      return reject(reason, readers.size());
+    });
+    if (!reader) {
       return std::nullopt;
+    }
+    if (reader->lookup_rows > std::numeric_limits<int64_t>::max() - lookup_rows) {
+      return reject("lookup_rows_overflow", readers.size());
     }
     lookup_rows += reader->lookup_rows;
     readers.push_back(std::move(*reader));
@@ -3326,27 +3526,36 @@ std::optional<SharedSubPlan> SharedConsumerFilters::CompactPeriods(
   const auto& partial = *widest.partial;
   const auto& final = std::get<GroupAggregateNode>(*widest.aggregate);
   const auto date_slot = TryNarrow<std::size_t>(widest.date_slot);
-  if (!date_slot || *date_slot >= partial.keys.size() ||
-      !std::ranges::all_of(readers, [&](const PeriodReader& reader) {
-        const auto& outer = std::get<GroupAggregateNode>(*reader.aggregate);
-        return reader.date_slot == widest.date_slot &&
-               reader.partial_slots == widest.partial_slots &&
-               outer.aggregates.front().type == final.aggregates.front().type &&
-               std::ranges::equal(outer.keys, final.keys, {}, &BoundColumn::type,
-                                  &BoundColumn::type) &&
-               std::ranges::equal(reader.lookup_columns, widest.lookup_columns, {},
-                                  &BoundColumn::type, &BoundColumn::type);
-      })) {
-    return std::nullopt;
+  if (!date_slot || *date_slot >= partial.keys.size()) {
+    return reject("invalid_date_slot", group.widest);
   }
-  const auto partition = PeriodPartition(readers);
+  for (std::size_t i = 0; i < readers.size(); ++i) {
+    const auto& reader = readers[i];
+    const auto& outer = std::get<GroupAggregateNode>(*reader.aggregate);
+    if (reader.date_slot != widest.date_slot || reader.partial_slots != widest.partial_slots) {
+      return reject("different_group_slots", i);
+    }
+    if (outer.aggregates.front().type != final.aggregates.front().type ||
+        !std::ranges::equal(outer.keys, final.keys, {}, &BoundColumn::type, &BoundColumn::type)) {
+      return reject("different_group_types", i);
+    }
+    if (!std::ranges::equal(reader.lookup_columns, widest.lookup_columns, {}, &BoundColumn::type,
+                            &BoundColumn::type)) {
+      return reject("different_lookup_types", i);
+    }
+  }
+  const auto partition = PeriodPartition(readers, trace);
   if (!partition) {
-    return std::nullopt;
+    return reject("no_disjoint_period", group.widest);
   }
-  const auto constants = RoutedPeriodType(partial.keys[*date_slot].type) &&
-                                 RoutedPeriodType(final.keys[*partition].type)
-                             ? CommonPeriodKeys(readers, *partition)
-                             : std::nullopt;
+  const bool routable = RoutedPeriodType(partial.keys[*date_slot].type) &&
+                        RoutedPeriodType(final.keys[*partition].type);
+  if (!routable && explain) {
+    trace->Decision(
+        "sharing", "compact_periods", TraceOutcome::kSkipped, "unsupported_route_type",
+        {{"node_id", trace->NodeId(group.members[group.widest])}, {"period_key", *partition}});
+  }
+  const auto constants = routable ? CommonPeriodKeys(readers, *partition, trace) : std::nullopt;
   const bool route = constants.has_value();
   const auto period_column = Narrow<std::size_t>(std::ranges::count(
                                  std::span(widest.partial_slots).first(*partition), -1)) +
@@ -3357,7 +3566,7 @@ std::optional<SharedSubPlan> SharedConsumerFilters::CompactPeriods(
   const auto last = std::to_underlying(MaxColumnId(*root_));
   const std::size_t lookup_width = route ? 2 : widest.lookup_columns.size();
   if (lookup_width > std::numeric_limits<std::uint32_t>::max() - last) {
-    return std::nullopt;
+    return reject("column_ids_exhausted", group.widest);
   }
   for (std::size_t k = 0; k < lookup_width; ++k) {
     lookup.ids.push_back(ColumnId{last + Narrow<std::uint32_t>(k + 1)});
@@ -3377,9 +3586,9 @@ std::optional<SharedSubPlan> SharedConsumerFilters::CompactPeriods(
   auto combined = final;
   const auto lookup_ids = lookup.ids;
   combined.input = JoinPeriodLookup(partial, partial.keys[*date_slot], Make(std::move(lookup)),
-                                    lookup_key, lookup_rows, route);
+                                    lookup_key, lookup_rows, route, trace);
   if (combined.input == nullptr) {
-    return std::nullopt;
+    return reject("lookup_not_eligible", group.widest);
   }
   combined.aggregates.front().arg = partial.aggregates.front().arg;
   combined.keys.clear();
@@ -3404,7 +3613,7 @@ std::optional<SharedSubPlan> SharedConsumerFilters::CompactPeriods(
     } else if (std::cmp_less(slot, partial.keys.size()) && slot != widest.date_slot) {
       key = partial.keys[Narrow<std::size_t>(slot)];
     } else {
-      return std::nullopt;
+      return reject("unmapped_partial_key", group.widest);
     }
     combined.keys.push_back(std::move(key));
     combined.key_ids.push_back(final.key_ids[k]);
@@ -3430,7 +3639,7 @@ std::optional<SharedSubPlan> SharedConsumerFilters::CompactPeriods(
     const auto& outer = std::get<GroupAggregateNode>(*reader.aggregate);
     const auto& literal = reader.equalities[*partition];
     if (!literal) {
-      return std::nullopt;
+      return reject("missing_reader_predicate", result.members.size());
     }
     BoundColumn key = outer.keys[*partition];
     key.id = outer.key_ids[*partition];
@@ -3442,16 +3651,44 @@ std::optional<SharedSubPlan> SharedConsumerFilters::CompactPeriods(
                                         .op = CompareOp::kEq,
                                         .constant = *literal});
   }
+  if (explain) {
+    trace->Decision("sharing", "compact_periods", TraceOutcome::kApplied,
+                    route ? "route_period" : "carry_lookup_keys",
+                    {{"node_id", trace->NodeId(group.members[group.widest])},
+                     {"producer_id", trace->NodeId(result.combined_producer)},
+                     {"readers", result.members.size()},
+                     {"widest", group.widest},
+                     {"period_key", *partition},
+                     {"date_slot", widest.date_slot},
+                     {"lookup_rows", lookup_rows},
+                     {"lookup_width", lookup_width},
+                     {"fixed_keys", widest.lookup_columns.size() - lookup_width},
+                     {"reader_predicates", result.reader_predicates.size()}});
+  }
   return result;
 }
 
 LogicalNodePtr SharedConsumerFilters::JoinKeyProducer(const SharedSubPlan& group,
-                                                      const LogicalNodePtr& producer) const {
+                                                      const LogicalNodePtr& producer,
+                                                      PlannerTrace* trace) const {
   SetOperationNode lookup;
   ColumnId last_id = kNoColumnId;
   const auto ids = OutputIds(*producer);
   std::optional<BoundColumn> producer_key;
   int64_t lookup_rows = 0;
+  const auto record = [&](TraceOutcome outcome, std::string_view reason, std::size_t reader,
+                          const LogicalNodePtr& result = {}) {
+    if (trace != nullptr && trace->WantsDecision("lookup_keys")) {
+      trace->Decision(
+          "sharing", "lookup_keys", outcome, reason,
+          {{"node_id", trace->NodeId(producer)},
+           {"members", group.members.size()},
+           {"reader", reader < group.members.size() ? trace->NodeId(group.members[reader]) : 0},
+           {"lookup_rows", lookup_rows},
+           {"slot", producer_key ? producer_key->index : -1},
+           {"result", trace->NodeId(result)}});
+    }
+  };
   for (std::size_t i = 0; i < group.members.size(); ++i) {
     const LogicalNode* reader = group.members[i].get();
     std::vector<const ProjectNode*> projects;
@@ -3468,10 +3705,12 @@ LogicalNodePtr SharedConsumerFilters::JoinKeyProducer(const SharedSubPlan& group
     const auto* join = at == parents_.end() ? nullptr : std::get_if<JoinNode>(at->second);
     if (join == nullptr || join->kind != JoinKind::kInner || join->keys.size() != 1 ||
         !IsOrdinaryEquijoin(*join)) {
+      record(TraceOutcome::kRejected, "requires_inner_equality", i);
       return producer;
     }
     const bool left = join->left.get() == reader;
     if (!left && join->right.get() != reader) {
+      record(TraceOutcome::kRejected, "missing_reader", i);
       return producer;
     }
     const auto& source = left ? join->right : join->left;
@@ -3481,27 +3720,42 @@ LogicalNodePtr SharedConsumerFilters::JoinKeyProducer(const SharedSubPlan& group
     for (const auto* project : projects | std::views::reverse) {
       mapped = ThroughProject(*project, *mapped, true);
       if (!mapped) {
+        record(TraceOutcome::kRejected, "unmapped_projection", i);
         return producer;
       }
     }
     if (!mapped || !mapped->column) {
+      record(TraceOutcome::kRejected, "missing_key", i);
       return producer;
     }
     const auto& key = *mapped->column;
     const auto rows = FilteredLookupRows(source);
-    if (!rows || *rows < 0 || *rows > std::numeric_limits<int64_t>::max() - lookup_rows ||
-        key.type != source_key.type ||
+    if (!rows || *rows < 0) {
+      record(TraceOutcome::kRejected, "requires_filtered_lookup", i);
+      return producer;
+    }
+    if (*rows > std::numeric_limits<int64_t>::max() - lookup_rows) {
+      record(TraceOutcome::kRejected, "row_count_overflow", i);
+      return producer;
+    }
+    if (key.type != source_key.type ||
         ((!IsInteger(key.type) || key.type == LogicalType::kHugeInt) &&
-         key.type != LogicalType::kDate) ||
-        !ReadsSlot(key, OutputIds(*group.members[i]))) {
+         key.type != LogicalType::kDate)) {
+      record(TraceOutcome::kRejected, "key_type", i);
+      return producer;
+    }
+    if (!ReadsSlot(key, OutputIds(*group.members[i]))) {
+      record(TraceOutcome::kRejected, "reader_slot", i);
       return producer;
     }
     const auto source_ids = OutputIds(*source);
     if (!ReadsSlot(source_key, source_ids)) {
+      record(TraceOutcome::kRejected, "lookup_slot", i);
       return producer;
     }
     const int pos = group.columns[i][Narrow<std::size_t>(key.index)];
     if (producer_key && (producer_key->index != pos || producer_key->type != key.type)) {
+      record(TraceOutcome::kRejected, "different_keys", i);
       return producer;
     }
     producer_key = key;
@@ -3514,6 +3768,7 @@ LogicalNodePtr SharedConsumerFilters::JoinKeyProducer(const SharedSubPlan& group
     // A filtered scan defines only its output ids. Save one for the union.
     if (source_ids.size() >=
         std::numeric_limits<std::uint32_t>::max() - std::to_underlying(last_id)) {
+      record(TraceOutcome::kRejected, "column_id_limit", i);
       return producer;
     }
     auto copy = CloneWithFreshIds(source, last_id);
@@ -3522,8 +3777,10 @@ LogicalNodePtr SharedConsumerFilters::JoinKeyProducer(const SharedSubPlan& group
     lookup.formula.push_back({.kind = SetTermKind::kInput, .input = i});
     lookup.inputs.push_back(std::move(copy));
     lookup.columns.push_back({std::move(column)});
+    record(TraceOutcome::kApplied, "mapped", i);
   }
   if (!producer_key || lookup.inputs.size() < 2) {
+    record(TraceOutcome::kRejected, "too_few_readers", group.members.size());
     return producer;
   }
   // UNION DISTINCT bounds the lookup to one row per key even with overlap or duplicates.
@@ -3534,10 +3791,17 @@ LogicalNodePtr SharedConsumerFilters::JoinKeyProducer(const SharedSubPlan& group
   lookup_key.id = ColumnId{std::to_underlying(last_id) + 1};
   lookup.ids = {lookup_key.id};
   ComputeSafety safety;
+  safety.trace = trace;
   safety.use = ComputeSafety::Use::kSharedProducer;
   const auto filtered = FilterSharedFact(producer, *producer_key, Make(std::move(lookup)),
-                                         lookup_key, lookup_rows, safety);
-  return filtered == producer ? producer : ResolveSubtreePositions(filtered);
+                                         lookup_key, lookup_rows, safety, trace);
+  if (filtered == producer) {
+    record(TraceOutcome::kRejected, "fact_unchanged", group.members.size(), producer);
+    return producer;
+  }
+  auto result = ResolveSubtreePositions(filtered);
+  record(TraceOutcome::kApplied, "union_distinct", group.members.size(), result);
+  return result;
 }
 
 arrow::Result<LogicalPlan> Optimize(const LogicalPlan& plan, const BindOptions& options,

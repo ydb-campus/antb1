@@ -15,8 +15,10 @@
 #include "antb1/common/narrow.h"
 #include "antb1/plan/catalog.h"
 #include "antb1/plan/logical_plan.h"
+#include "antb1/plan/planner_trace.h"
 
 #include "plan_test_util.h"
+#include "trace_test_util.h"
 
 namespace antb1::plan {
 namespace {
@@ -112,6 +114,75 @@ class DeferredDimensionJoinPlanTest : public ::testing::Test {
   LogicalPlan plan_;
 };
 
+testing::TraceRecorder TraceDimension(const LogicalPlan& plan, bool eligible,
+                                      PlannerTraceOptions options = {}) {
+  testing::TraceRecorder sink;
+  PlannerTrace trace(sink, std::move(options));
+  trace.Start();
+  const auto candidate = FindDeferredDimensionJoin(plan, &trace);
+  trace.Finish(true);
+  EXPECT_EQ(candidate.has_value(), eligible);
+  return sink;
+}
+
+TEST_F(DeferredDimensionJoinPlanTest, TracesBranchProofsAndTheGuardedCandidate) {
+  testing::TraceRecorder sink;
+  PlannerTrace trace(sink);
+  trace.Start();
+  const auto candidate = FindDeferredDimensionJoin(plan_, &trace);
+  if (!candidate) {
+    FAIL() << "expected a deferred dimension lookup";
+  }
+  const auto original_id = trace.NodeId(plan_.root);
+  const auto candidate_id = trace.NodeId(candidate->root);
+  trace.Finish(true);
+  EXPECT_FALSE(PositionMismatch(*candidate));
+  const auto* match = sink.Find("deferred_dimension", "guarded_lookup");
+  ASSERT_NE(match, nullptr);
+  EXPECT_EQ(match->phase, "sharing");
+  EXPECT_EQ(match->outcome, TraceOutcome::kApplied);
+  EXPECT_EQ(match->node_id, original_id);
+  EXPECT_EQ(testing::Fact(*match, "candidate_node_id"), Narrow<int64_t>(candidate_id));
+  EXPECT_EQ(testing::Fact(*match, "partial_order"), 0);
+  EXPECT_EQ(std::ranges::count_if(sink.events,
+                                  [](const auto& event) {
+                                    return event.rule == "surrogate" &&
+                                           event.reason == "one_group_per_surrogate";
+                                  }),
+            2);
+  const auto* join = sink.Find("dimension_join", "surrogate_substitution");
+  ASSERT_NE(join, nullptr);
+  EXPECT_EQ(testing::Fact(*join, "keys"), 1);
+  EXPECT_EQ(testing::Fact(*join, "residuals"), 0);
+  const auto* count = sink.Find("keeps_partial", "nonnull_count");
+  ASSERT_NE(count, nullptr);
+  EXPECT_EQ(testing::Fact(*count, "final_kind"), std::to_underlying(AggKind::kSumCounts));
+  EXPECT_EQ(testing::Fact(*count, "state_kind"), std::to_underlying(AggKind::kCount));
+}
+
+TEST_F(DeferredDimensionJoinPlanTest, TracesResidualUsingARemovedFieldAndHonorsRuleFilter) {
+  const auto plan = WithOuterJoin([](JoinNode& join) {
+    const auto& key = join.keys.front().left;
+    const auto operand = std::make_shared<const Expr>(
+        Expr{.node = ColumnExpr{.index = key.index, .id = key.id}, .type = key.type});
+    const Predicate test{.kind = Predicate::Kind::kIsNotNull,
+                         .column = BoundColumn{.type = key.type}};
+    join.residual.push_back(std::make_shared<const Expr>(
+        Expr{.node = PredicateExpr{.predicate = test, .operands = {operand}},
+             .type = LogicalType::kBoolean}));
+  });
+  const auto sink = TraceDimension(plan, false, {.rule = "dimension_join"});
+  const auto* refused = sink.Find("dimension_join", "residual_reads_dimension");
+  ASSERT_NE(refused, nullptr);
+  EXPECT_EQ(refused->outcome, TraceOutcome::kRejected);
+  EXPECT_EQ(testing::Fact(*refused, "residual"), 0);
+  EXPECT_EQ(sink.Find("surrogate"), nullptr);
+  EXPECT_EQ(sink.Find("keeps_partial"), nullptr);
+  EXPECT_EQ(sink.Find("deferred_dimension"), nullptr);
+  const auto summary = TraceDimension(plan_, true, {.level = TraceLevel::kSummary});
+  EXPECT_EQ(summary.events.size(), 2U);
+}
+
 TEST_F(DeferredDimensionJoinPlanTest, PartialTopNRequiresABoundedOrderedResult) {
   const auto sensors = catalog_.Find("sensors");
   const auto large_sensors = std::make_shared<testing::FakeTable>(sensors->schema(), 50'000'000);
@@ -144,6 +215,13 @@ TEST_F(DeferredDimensionJoinPlanTest, PartialTopNRequiresABoundedOrderedResult) 
   EXPECT_TRUE(FindDeferredDimensionJoin(plan_with_limit(1, true)));
   EXPECT_TRUE(FindDeferredDimensionJoin(plan_with_limit(kLastExpandableLimit, false)));
   EXPECT_FALSE(FindDeferredDimensionJoin(plan_with_limit(kLastExpandableLimit, true)));
+  const auto sink = TraceDimension(plan_with_limit(kLastExpandableLimit, true), false);
+  EXPECT_NE(sink.Find("partition_order", "verify_boundary"), nullptr);
+  EXPECT_NE(sink.Find("ordered_output", "row_budget"), nullptr);
+  const auto* refused = sink.Find("deferred_dimension", "ordered_output_budget");
+  ASSERT_NE(refused, nullptr);
+  EXPECT_EQ(refused->outcome, TraceOutcome::kRejected);
+  EXPECT_EQ(testing::Fact(*refused, "partial_order"), 1);
 }
 
 TEST_F(DeferredDimensionJoinPlanTest, SingletonMinAndMaxPreserveExactValues) {
@@ -163,6 +241,15 @@ TEST_F(DeferredDimensionJoinPlanTest, BothBranchesMustDescribeTheSameDimensionMa
     SCOPED_TRACE(std::format("{}.{} -> {}", right.table, right.surrogate, right.business));
     ASSERT_NO_FATAL_FAILURE(BuildBranches("SUM(f.sample)", right));
     EXPECT_FALSE(FindDeferredDimensionJoin(plan_));
+    const auto sink = TraceDimension(plan_, false);
+    if (right.business != "code") {
+      EXPECT_NE(sink.Find("dimension_join", "different_business_fields"), nullptr);
+    } else {
+      const auto* refusal = sink.Find(
+          "surrogate", right.table != "sensors" ? "different_dimension" : "different_surrogate");
+      ASSERT_NE(refusal, nullptr);
+      EXPECT_EQ(testing::Fact(*refusal, "previous_dimension"), 1);
+    }
   }
 }
 
@@ -202,6 +289,14 @@ TEST_F(DeferredDimensionJoinPlanTest, CountMergeRequiresANonNullPartial) {
     });
     // An all-NULL minimum would be passed through as NULL. SUM_COUNTS returns zero there.
     EXPECT_EQ(FindDeferredDimensionJoin(plan_).has_value(), kind == AggKind::kCountStar);
+    const auto sink = TraceDimension(plan_, kind == AggKind::kCountStar);
+    if (kind == AggKind::kMin) {
+      const auto* refusal = sink.Find("keeps_partial", "requires_count");
+      ASSERT_NE(refusal, nullptr);
+      EXPECT_EQ(refusal->outcome, TraceOutcome::kRejected);
+      EXPECT_EQ(testing::Fact(*refusal, "state_kind"), std::to_underlying(kind));
+      EXPECT_NE(sink.Find("surrogate", "partial_changed"), nullptr);
+    }
   }
 }
 
@@ -247,6 +342,12 @@ TEST_F(DeferredDimensionJoinPlanTest, NeedsEveryPartialKeyThatTheDimensionDoesNo
     return true;
   });
   EXPECT_FALSE(FindDeferredDimensionJoin(plan_));
+  const auto sink = TraceDimension(plan_, false);
+  const auto* refusal = sink.Find("surrogate", "unretained_key");
+  ASSERT_NE(refusal, nullptr);
+  EXPECT_EQ(refusal->outcome, TraceOutcome::kRejected);
+  EXPECT_EQ(testing::Fact(*refusal, "partial_keys"), 2);
+  EXPECT_EQ(testing::Fact(*refusal, "slot"), 1);
 }
 
 TEST_F(DeferredDimensionJoinPlanTest, OnlyAnInnerJoinPropagatesTheFixedKeyFromItsRight) {

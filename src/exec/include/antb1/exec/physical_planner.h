@@ -35,8 +35,8 @@ namespace antb1::exec {
 // under the operator that prepares it.
 arrow::Result<std::unique_ptr<Operator>> BuildPhysicalPlan(const plan::LogicalPlan& plan,
                                                            ProfileNode* profile = nullptr);
-// Keep the two-argument API usable as a DimensionPlanBuilder. The physical planner
-// uses the trace only while constructing the tree. No worker holds this pointer.
+// The physical planner borrows the trace only while constructing the tree. A later
+// execution retry invokes the plan builder with a null trace.
 arrow::Result<std::unique_ptr<Operator>> BuildPhysicalPlan(const plan::LogicalPlan& plan,
                                                            ProfileNode* profile,
                                                            plan::PlannerTrace* trace);

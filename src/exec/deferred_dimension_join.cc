@@ -162,7 +162,7 @@ class VerifiedPlanOperator final : public Operator {
       }
       const auto caller_scans = std::exchange(ctx.scans, std::make_shared<plan::ScanContext>());
       auto* original_slot = Child(1);
-      ARROW_ASSIGN_OR_RAISE(original_op_, build_(original_, original_slot));
+      ARROW_ASSIGN_OR_RAISE(original_op_, build_(original_, original_slot, nullptr));
       if (profile() != nullptr && profile()->choices() != nullptr) {
         // The guard owns both child plans. Keep the retry edge separate from the
         // replacement used to hide abandoned operators in EXPLAIN ANALYZE.
@@ -281,7 +281,7 @@ class VerifiedPlanOperator final : public Operator {
     auto fast = std::move(first_);
     if (fast == nullptr) {
       auto built = KeyTableNoBadAlloc([&] {
-        return build_fast_(fast_, proof_ == Proof::kSharedGroups ? profile() : Child(0));
+        return build_fast_(fast_, proof_ == Proof::kSharedGroups ? profile() : Child(0), nullptr);
       });
       if (built.ok()) {
         fast = *std::move(built);
@@ -332,7 +332,7 @@ class VerifiedPlanOperator final : public Operator {
       retry = retry->Child(retry->children().size());
     }
     Verification("independent_failed");
-    ARROW_ASSIGN_OR_RAISE(auto independent, build_(fast_, retry));
+    ARROW_ASSIGN_OR_RAISE(auto independent, build_(fast_, retry, nullptr));
     ARROW_ASSIGN_OR_RAISE(const bool verified, Verify(*independent, ctx));
     // A failed independent attempt still falls through to the original plan in Start.
     // Link the guard to the independent aggregates only when they supply its result.
@@ -363,8 +363,9 @@ class VerifiedPlanOperator final : public Operator {
 
 // Both transformations can change the arrival order of tied rows. Compare one row
 // beyond the requested window before returning the candidate's original limit.
-bool RequestBoundaryRow(plan::LogicalPlan& fast, const plan::SharedPartitionOrder& order) {
-  const auto candidate_order = plan::SharedPartitionTopN(fast);
+bool RequestBoundaryRow(plan::LogicalPlan& fast, const plan::SharedPartitionOrder& order,
+                        plan::PlannerTrace* trace) {
+  const auto candidate_order = plan::SharedPartitionTopN(fast, trace);
   if (!candidate_order || candidate_order->limit != order.limit ||
       candidate_order->keys != order.keys) {
     return false;
@@ -381,9 +382,10 @@ bool RequestBoundaryRow(plan::LogicalPlan& fast, const plan::SharedPartitionOrde
 
 arrow::Result<std::unique_ptr<Operator>> MakeVerifiedPlan(
     Proof proof, plan::LogicalPlan fast, plan::LogicalPlan original, ProfileNode* profile,
-    DimensionPlanBuilder build, DimensionPlanBuilder build_fast, bool joined_input = false,
-    std::optional<plan::SharedPartitionOrder> order = std::nullopt) {
-  ARROW_ASSIGN_OR_RAISE(auto ordinary, build(original, nullptr));
+    DimensionPlanBuilder build, DimensionPlanBuilder build_fast, bool joined_input,
+    std::optional<plan::SharedPartitionOrder> order, plan::PlannerTrace* trace) {
+  // This throwaway tree supplies the output schema only.
+  ARROW_ASSIGN_OR_RAISE(auto ordinary, build(original, nullptr, nullptr));
   auto schema = ordinary->output_schema();
   ordinary.reset();
   ProfileNode* child = profile;
@@ -396,7 +398,7 @@ arrow::Result<std::unique_ptr<Operator>> MakeVerifiedPlan(
     build_fast = build;
   }
   const auto candidate = [&] -> arrow::Result<std::unique_ptr<Operator>> {
-    ARROW_ASSIGN_OR_RAISE(auto op, build_fast(fast, child));
+    ARROW_ASSIGN_OR_RAISE(auto op, build_fast(fast, child, trace));
     if (op != nullptr && !SameTypes(*schema, *op->output_schema())) {
       return arrow::Status::Invalid("deferred dimension join candidate has incompatible types");
     }
@@ -411,7 +413,7 @@ arrow::Result<std::unique_ptr<Operator>> MakeVerifiedPlan(
   if (proof == Proof::kSharedGroups) {
     if (first.ok() && !*first) {
       DeclineGuard(profile, "no_shared_partition");
-      return build(original, profile);
+      return build(original, profile, trace);
     }
     if (profile != nullptr) {
       profile->set_name(joined_input ? "SharedJoinedInput" : "SharedGroupPartitions");
@@ -422,10 +424,10 @@ arrow::Result<std::unique_ptr<Operator>> MakeVerifiedPlan(
   if (!first.ok()) {
     // An optional physical shape may cost more to construct than the ordinary tree.
     if (profile == nullptr) {
-      return build(original, nullptr);
+      return build(original, nullptr, trace);
     }
     DeclineGuard(profile, "candidate_build_failed");
-    ARROW_ASSIGN_OR_RAISE(auto fallback, build(original, profile->Child(1)));
+    ARROW_ASSIGN_OR_RAISE(auto fallback, build(original, profile->Child(1), trace));
     profile->set_detail("original plan after planning fallback");
     return std::make_unique<ProfiledOperator>(std::move(fallback), profile);
   }
@@ -443,31 +445,33 @@ arrow::Result<std::unique_ptr<Operator>> MakeVerifiedPlan(
 
 arrow::Result<std::unique_ptr<Operator>> MakeDeferredDimensionJoin(
     plan::LogicalPlan fast, plan::LogicalPlan original, ProfileNode* profile,
-    DimensionPlanBuilder build, DimensionPlanBuilder build_fast) {
-  auto order = plan::FullyOrderedJoin(original) == nullptr ? plan::SharedPartitionTopN(original)
-                                                           : std::nullopt;
-  if (order && !RequestBoundaryRow(fast, *order)) {
+    DimensionPlanBuilder build, DimensionPlanBuilder build_fast, plan::PlannerTrace* trace) {
+  auto order = plan::FullyOrderedJoin(original) == nullptr
+                   ? plan::SharedPartitionTopN(original, trace)
+                   : std::nullopt;
+  if (order && !RequestBoundaryRow(fast, *order, trace)) {
     DeclineGuard(profile, "boundary_row_unavailable");
-    return build(original, profile);
+    return build(original, profile, trace);
   }
   return MakeVerifiedPlan(Proof::kUniqueDimension, std::move(fast), std::move(original), profile,
-                          build, build_fast, /*joined_input=*/false, std::move(order));
+                          build, build_fast, /*joined_input=*/false, std::move(order), trace);
 }
 
 arrow::Result<std::unique_ptr<Operator>> MakeGuardedSharedGroups(
     const plan::LogicalPlan& plan, ProfileNode* profile, DimensionPlanBuilder independent,
-    DimensionPlanBuilder combined, bool joined_input, bool require_unique_order) {
+    DimensionPlanBuilder combined, bool joined_input, bool require_unique_order,
+    plan::PlannerTrace* trace) {
   auto fast = plan;
   std::optional<plan::SharedPartitionOrder> order;
   if (require_unique_order) {
-    order = plan::SharedPartitionTopN(plan);
-    if (!order || !RequestBoundaryRow(fast, *order)) {
+    order = plan::SharedPartitionTopN(plan, trace);
+    if (!order || !RequestBoundaryRow(fast, *order, trace)) {
       DeclineGuard(profile, "unique_order_unproved");
-      return independent(plan, profile);
+      return independent(plan, profile, trace);
     }
   }
   return MakeVerifiedPlan(Proof::kSharedGroups, std::move(fast), plan, profile, independent,
-                          combined, joined_input, std::move(order));
+                          combined, joined_input, std::move(order), trace);
 }
 
 }  // namespace antb1::exec

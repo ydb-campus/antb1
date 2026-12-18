@@ -8,12 +8,14 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 #include <arrow/type.h>
 
 #include "antb1/common/narrow.h"
+#include "antb1/plan/planner_trace.h"
 #include "antb1/plan/shared_sub_plans.h"
 
 namespace antb1::plan {
@@ -103,35 +105,54 @@ bool FixedByEquality(const LogicalNodePtr& node, const BoundColumn& key) {
 
 // A final over one partial must preserve both its value and its type. SUM of a NULL partial
 // stays NULL. SUM_COUNTS returns zero for NULL, so it may pass through only a non-NULL count.
-bool KeepsPartial(const AggregateCall& call, const AggregateCall& state) {
+bool KeepsPartial(const LogicalNodePtr& node, std::size_t index, const AggregateCall& call,
+                  const AggregateCall& state, PlannerTrace* trace) {
+  const auto decide = [&](bool keeps, std::string_view reason) {
+    if (trace != nullptr && trace->WantsDecision("keeps_partial")) {
+      trace->Decision("sharing", "keeps_partial",
+                      keeps ? TraceOutcome::kApplied : TraceOutcome::kRejected, reason,
+                      {{"node_id", trace->NodeId(node)},
+                       {"aggregate", index},
+                       {"final_kind", std::to_underlying(call.kind)},
+                       {"state_kind", std::to_underlying(state.kind)}});
+    }
+    return keeps;
+  };
   if (call.type != state.type || call.type == LogicalType::kDouble) {
-    return false;
+    return decide(false, call.type != state.type ? "type_mismatch" : "floating_state");
   }
   if (call.kind == AggKind::kSumCounts) {
-    return call.type == LogicalType::kBigInt &&
-           (state.kind == AggKind::kCount || state.kind == AggKind::kCountStar);
+    if (call.type != LogicalType::kBigInt) {
+      return decide(false, "count_type");
+    }
+    const bool count = state.kind == AggKind::kCount || state.kind == AggKind::kCountStar;
+    return decide(count, count ? "nonnull_count" : "requires_count");
   }
   if (call.kind != state.kind) {
-    return false;
+    return decide(false, "kind_mismatch");
   }
   if (call.kind == AggKind::kSum) {
-    return call.type == LogicalType::kHugeInt ||
-           (call.type == LogicalType::kDecimal &&
-            call.type.width() == LogicalType::kMaxDecimalWidth);
+    const bool wide =
+        call.type == LogicalType::kHugeInt ||
+        (call.type == LogicalType::kDecimal && call.type.width() == LogicalType::kMaxDecimalWidth);
+    return decide(wide, wide ? "wide_sum" : "sum_type");
   }
-  return call.kind == AggKind::kMin || call.kind == AggKind::kMax;
+  const bool extremum = call.kind == AggKind::kMin || call.kind == AggKind::kMax;
+  return decide(extremum, extremum ? "extremum" : "unsupported_aggregate");
 }
 
 class Rewrite {
  public:
+  explicit Rewrite(PlannerTrace* trace) : trace_(trace) {}
   std::optional<LogicalPlan> Run(const LogicalPlan& plan);
 
  private:
   std::optional<Reduced> Tree(const LogicalNodePtr& node);
-  std::optional<Reduced> Group(const GroupAggregateNode& group, const ScanNode& dimension,
-                               const BoundColumn& dimension_key, const LogicalNodePtr& facts,
-                               BoundColumn fact_key);
-  std::optional<Reduced> Join(const JoinNode& join);
+  std::optional<Reduced> Group(const LogicalNodePtr& node, const GroupAggregateNode& group,
+                               const ScanNode& dimension, const BoundColumn& dimension_key,
+                               const LogicalNodePtr& facts, BoundColumn fact_key);
+  std::optional<Reduced> Join(const LogicalNodePtr& node, const JoinNode& join);
+  PlannerTrace* trace_;
   ScanNode dimension_;
   std::set<int> required_fields_;
   int surrogate_field_ = -1;
@@ -154,41 +175,74 @@ class Rewrite {
   }
 };
 
-std::optional<Reduced> Rewrite::Group(const GroupAggregateNode& group, const ScanNode& dimension,
-                                      const BoundColumn& dimension_key, const LogicalNodePtr& facts,
-                                      BoundColumn fact_key) {
+std::optional<Reduced> Rewrite::Group(const LogicalNodePtr& node, const GroupAggregateNode& group,
+                                      const ScanNode& dimension, const BoundColumn& dimension_key,
+                                      const LogicalNodePtr& facts, BoundColumn fact_key) {
   const auto* partial = std::get_if<GroupAggregateNode>(facts.get());
+  const auto report = [&](TraceOutcome outcome, std::string_view reason,
+                          std::optional<std::size_t> slot = {}) {
+    if (trace_ != nullptr && trace_->WantsDecision("surrogate")) {
+      trace_->Decision("sharing", "surrogate", outcome, reason,
+                       {{"node_id", trace_->NodeId(node)},
+                        {"partial_node_id", trace_->NodeId(facts)},
+                        {"partial_keys", partial ? partial->keys.size() : 0},
+                        {"keys", group.keys.size()},
+                        {"aggregates", group.aggregates.size()},
+                        {"previous_dimension", dimension_.table != nullptr},
+                        {"slot", slot ? Narrow<int64_t>(*slot) : -1}});
+    }
+  };
+  const auto reject = [&](std::string_view reason, std::optional<std::size_t> slot = {}) {
+    report(TraceOutcome::kRejected, reason, slot);
+    return std::nullopt;
+  };
   const auto pk = Position(dimension.ids, dimension_key.id);
-  if (partial == nullptr || !partial->input || !pk || !dimension.table ||
-      !IntegerKey(dimension_key.type) || fact_key.type != dimension_key.type ||
-      dimension.fields.size() != dimension.ids.size() ||
+  if (partial == nullptr || !partial->input) {
+    return reject("missing_partial");
+  }
+  if (!pk || !dimension.table) {
+    return reject("missing_dimension_key");
+  }
+  if (!IntegerKey(dimension_key.type) || fact_key.type != dimension_key.type) {
+    return reject("surrogate_type");
+  }
+  if (dimension.fields.size() != dimension.ids.size() ||
       group.keys.size() != group.key_ids.size() ||
       partial->keys.size() != partial->key_ids.size()) {
-    return std::nullopt;
+    return reject("invalid_key_map");
   }
   const auto fk = Position(partial->key_ids, fact_key.id);
   if (!fk || partial->keys[*fk].type != fact_key.type) {
-    return std::nullopt;
+    return reject("surrogate_not_grouped");
   }
   const auto& schema = dimension.table->schema();
   if (!schema || std::ranges::any_of(dimension.fields, [&](int field) {
         return field < 0 || field >= schema->num_fields();
       })) {
-    return std::nullopt;
+    return reject("invalid_dimension_fields");
   }
   const int pk_field = dimension.fields[*pk];
-  if (!HasType(*schema, pk_field, dimension_key.type) ||
-      (dimension_.table && (dimension.table != dimension_.table || pk_field != surrogate_field_))) {
-    return std::nullopt;
+  if (!HasType(*schema, pk_field, dimension_key.type)) {
+    return reject("dimension_key_type");
+  }
+  if (dimension_.table && dimension.table != dimension_.table) {
+    return reject("different_dimension");
+  }
+  if (dimension_.table && pk_field != surrogate_field_) {
+    return reject("different_surrogate");
   }
   // A unique dimension gives no guarantee that a fact key has a matching dimension row.
   // Require at most one group per surrogate in each branch: otherwise an orphan can make
   // a Cartesian product of fact groups before the final lookup discards them.
   for (std::size_t i = 0; i < partial->key_ids.size(); ++i) {
     const auto id = partial->key_ids[i];
-    if (id != fact_key.id && (!std::ranges::contains(group.keys, id, &BoundColumn::id) ||
-                              !FixedByEquality(partial->input, partial->keys[i]))) {
-      return std::nullopt;
+    if (id != fact_key.id) {
+      if (!std::ranges::contains(group.keys, id, &BoundColumn::id)) {
+        return reject("unretained_key", i);
+      }
+      if (!FixedByEquality(partial->input, partial->keys[i])) {
+        return reject("unfixed_key", i);
+      }
     }
   }
   // This one-input column mapping also stops key filters offered by the *new* integer joins.
@@ -199,12 +253,12 @@ std::optional<Reduced> Rewrite::Group(const GroupAggregateNode& group, const Sca
   for (std::size_t i = 0; i < group.keys.size(); ++i) {
     const auto& key = group.keys[i];
     if (key.type == LogicalType::kDouble) {
-      return std::nullopt;  // retained representative of grouped signed zero / NaN
+      return reject("floating_key", i);  // retained representative of grouped signed zero / NaN
     }
     if (const auto f = Position(dimension.ids, key.id)) {
       const int field = dimension.fields[*f];
       if (!HasType(*schema, field, key.type)) {
-        return std::nullopt;
+        return reject("dimension_field_type", i);
       }
       fields.emplace(group.key_ids[i], field);
     } else if (const auto k = Position(partial->key_ids, key.id);
@@ -212,19 +266,23 @@ std::optional<Reduced> Rewrite::Group(const GroupAggregateNode& group, const Sca
       columns.push_back(key);
       reduced.ids.push_back(group.key_ids[i]);
     } else {
-      return std::nullopt;
+      return reject("unmapped_key", i);
     }
   }
   if (fields.empty()) {
-    return std::nullopt;
+    return reject("no_dimension_fields");
   }
-  for (const auto& call : group.aggregates) {
+  for (std::size_t i = 0; i < group.aggregates.size(); ++i) {
+    const auto& call = group.aggregates[i];
     if (!call.arg || call.type != call.arg->type) {
-      return std::nullopt;
+      return reject("partial_argument", i);
     }
     const auto state = std::ranges::find(partial->aggregates, call.arg->id, &AggregateCall::id);
-    if (state == partial->aggregates.end() || !KeepsPartial(call, *state)) {
-      return std::nullopt;
+    if (state == partial->aggregates.end()) {
+      return reject("missing_state", i);
+    }
+    if (!KeepsPartial(node, i, call, *state, trace_)) {
+      return reject("partial_changed", i);
     }
     columns.push_back(*call.arg);
     reduced.ids.push_back(call.id);
@@ -232,6 +290,7 @@ std::optional<Reduced> Rewrite::Group(const GroupAggregateNode& group, const Sca
   columns.push_back(fact_key);
   fact_key.id = Mint();
   reduced.ids.push_back(fact_key.id);
+  report(TraceOutcome::kApplied, "one_group_per_surrogate");
   dimension_ = dimension;
   required_fields_.insert(dimension.fields.begin(), dimension.fields.end());
   surrogate_field_ = pk_field;
@@ -240,36 +299,63 @@ std::optional<Reduced> Rewrite::Group(const GroupAggregateNode& group, const Sca
                  .fields = std::move(fields)};
 }
 
-std::optional<Reduced> Rewrite::Join(const JoinNode& join) {
-  if (!InnerEquality(join)) {
+std::optional<Reduced> Rewrite::Join(const LogicalNodePtr& node, const JoinNode& join) {
+  const auto report = [&](TraceOutcome outcome, std::string_view reason,
+                          std::optional<std::size_t> residual = {}) {
+    if (trace_ != nullptr && trace_->WantsDecision("dimension_join")) {
+      trace_->Decision("sharing", "dimension_join", outcome, reason,
+                       {{"node_id", trace_->NodeId(node)},
+                        {"left_node_id", trace_->NodeId(join.left)},
+                        {"right_node_id", trace_->NodeId(join.right)},
+                        {"kind", std::to_underlying(join.kind)},
+                        {"keys", join.keys.size()},
+                        {"null_equal", !join.keys.empty() && join.keys.front().null_equal},
+                        {"guarded", join.verify_dimension_business_field.has_value()},
+                        {"residuals", join.residual.size()},
+                        {"residual", residual ? Narrow<int64_t>(*residual) : -1}});
+    }
+  };
+  const auto reject = [&](std::string_view reason, std::optional<std::size_t> residual = {}) {
+    report(TraceOutcome::kRejected, reason, residual);
     return std::nullopt;
+  };
+  if (!InnerEquality(join)) {
+    return reject("requires_inner_equality");
   }
   auto left = Tree(join.left);
   if (!left) {
-    return std::nullopt;
+    return reject("left_branch");
   }
   auto right = Tree(join.right);
   if (!right) {
-    return std::nullopt;
+    return reject("right_branch");
   }
   const auto& key = join.keys.front();
   auto l = left->fields.find(key.left.id);
   auto r = right->fields.find(key.right.id);
-  if (key.left.type != LogicalType::kVarchar || key.right.type != LogicalType::kVarchar ||
-      l == left->fields.end() || r == right->fields.end() || l->second != r->second ||
-      (business_field_ != -1 && business_field_ != l->second)) {
-    return std::nullopt;
+  if (key.left.type != LogicalType::kVarchar || key.right.type != LogicalType::kVarchar) {
+    return reject("business_key_type");
+  }
+  if (l == left->fields.end() || r == right->fields.end()) {
+    return reject("missing_business_field");
+  }
+  if (l->second != r->second) {
+    return reject("different_business_fields");
+  }
+  if (business_field_ != -1 && business_field_ != l->second) {
+    return reject("inconsistent_business_key");
   }
   business_field_ = l->second;
   left->fields.merge(right->fields);
-  for (const auto& expr : join.residual) {
+  for (std::size_t i = 0; i < join.residual.size(); ++i) {
+    const auto& expr = join.residual[i];
     if (expr == nullptr) {
-      return std::nullopt;
+      return reject("missing_residual", i);
     }
     std::vector<ColumnId> read;
     CollectColumnIds(*expr, read);
     if (std::ranges::any_of(read, [&](auto id) { return left->fields.contains(id); })) {
-      return std::nullopt;
+      return reject("residual_reads_dimension", i);
     }
   }
   JoinNode fast = join;
@@ -281,12 +367,20 @@ std::optional<Reduced> Rewrite::Join(const JoinNode& join) {
     fast.needed_above.push_back(left->surrogate.id);
   }
   left->node = Node(std::move(fast));
+  report(TraceOutcome::kApplied, "surrogate_substitution");
   return left;
 }
 
 std::optional<Reduced> Rewrite::Tree(const LogicalNodePtr& node) {
+  const auto reject = [&](std::string_view reason) {
+    if (trace_ != nullptr && trace_->WantsDecision("deferred_dimension")) {
+      trace_->Decision("sharing", "deferred_dimension", TraceOutcome::kRejected, reason,
+                       {{"node_id", trace_->NodeId(node)}});
+    }
+    return std::nullopt;
+  };
   if (const auto* join = std::get_if<JoinNode>(node.get())) {
-    return Join(*join);
+    return Join(node, *join);
   }
   if (const auto* filter = std::get_if<FilterNode>(node.get())) {
     auto child = Tree(filter->input);
@@ -296,7 +390,7 @@ std::optional<Reduced> Rewrite::Tree(const LogicalNodePtr& node) {
     for (const auto& pred : filter->predicates) {
       if ((pred.column && child->fields.contains(pred.column->id)) ||
           (pred.other && child->fields.contains(pred.other->id))) {
-        return std::nullopt;
+        return reject("filter_reads_dimension");
       }
     }
     FilterNode fast = *filter;
@@ -307,11 +401,14 @@ std::optional<Reduced> Rewrite::Tree(const LogicalNodePtr& node) {
   }
   if (const auto* projection = std::get_if<ProjectNode>(node.get())) {
     auto child = Tree(projection->input);
-    if (child && projection->ids.size() == projection->columns.size() &&
+    if (!child) {
+      return std::nullopt;
+    }
+    if (projection->ids.size() == projection->columns.size() &&
         (projection->constants.empty() || projection->constants.size() == projection->ids.size())) {
       return Project(std::move(*child), *projection);
     }
-    return std::nullopt;
+    return reject("invalid_projection");
   }
   if (const auto* u = std::get_if<UnionAllNode>(node.get())) {
     if (u->inputs.size() == 1 && u->columns.size() == 1 && u->ids.size() == u->columns[0].size()) {
@@ -319,29 +416,47 @@ std::optional<Reduced> Rewrite::Tree(const LogicalNodePtr& node) {
         return Project(std::move(*child),
                        {.columns = u->columns[0], .ids = u->ids, .span = u->span});
       }
+      return std::nullopt;
     }
-    return std::nullopt;
+    return reject("union_layout");
   }
   const auto* group = std::get_if<GroupAggregateNode>(node.get());
   const auto* join = group == nullptr ? nullptr : std::get_if<JoinNode>(group->input.get());
-  if (join == nullptr || !InnerEquality(*join) || !join->residual.empty()) {
-    return std::nullopt;
+  if (join == nullptr) {
+    return reject(group == nullptr ? "unsupported_input" : "missing_lookup");
+  }
+  if (!InnerEquality(*join) || !join->residual.empty()) {
+    return reject("requires_plain_lookup");
   }
   const auto& key = join->keys.front();
   if (const auto* dim = std::get_if<ScanNode>(join->left.get())) {
-    return Group(*group, *dim, key.left, join->right, key.right);
+    return Group(node, *group, *dim, key.left, join->right, key.right);
   }
   if (const auto* dim = std::get_if<ScanNode>(join->right.get())) {
-    return Group(*group, *dim, key.right, join->left, key.left);
+    return Group(node, *group, *dim, key.right, join->left, key.left);
   }
-  return std::nullopt;
+  return reject("missing_dimension_scan");
 }
 
 std::optional<LogicalPlan> Rewrite::Run(const LogicalPlan& plan) {
   const auto* sort = FullyOrderedJoin(plan);
   const bool partial_order = sort == nullptr;
-  if (partial_order && !SharedPartitionTopN(plan)) {
+  const auto report = [&](TraceOutcome outcome, std::string_view reason,
+                          const LogicalNodePtr& candidate = {}) {
+    if (trace_ != nullptr && trace_->WantsDecision("deferred_dimension")) {
+      trace_->Decision("sharing", "deferred_dimension", outcome, reason,
+                       {{"node_id", trace_->NodeId(plan.root)},
+                        {"candidate_node_id", trace_->NodeId(candidate)},
+                        {"partial_order", partial_order},
+                        {"dimension_fields", required_fields_.size()}});
+    }
+  };
+  const auto reject = [&](std::string_view reason) {
+    report(TraceOutcome::kRejected, reason);
     return std::nullopt;
+  };
+  if (partial_order && !SharedPartitionTopN(plan, trace_)) {
+    return reject("missing_order_guard");
   }
   const auto* output = std::get_if<ProjectNode>(plan.root.get());
   const auto* limit = std::get_if<LimitNode>(output->input.get());
@@ -349,23 +464,29 @@ std::optional<LogicalPlan> Rewrite::Run(const LogicalPlan& plan) {
     sort = std::get_if<SortNode>(limit->input.get());
   }
   if (sort == nullptr) {
-    return std::nullopt;
+    return reject("missing_sort");
   }
   root_ = plan.root.get();
   auto fast = Tree(sort->input);
-  if (!fast || business_field_ == -1 || !dimension_.table || PositionMismatch(plan)) {
-    return std::nullopt;
+  if (!fast) {
+    return reject("ineligible_tree");
   }
-  if (partial_order && !FitsSharedOrderedOutput(plan)) {
-    return std::nullopt;
+  if (business_field_ == -1 || !dimension_.table) {
+    return reject("missing_business_key");
+  }
+  if (PositionMismatch(plan)) {
+    return reject("position_mismatch");
+  }
+  if (partial_order && !FitsSharedOrderedOutput(plan, trace_)) {
+    return reject("ordered_output_budget");
   }
   if (!HasType(*dimension_.table->schema(), business_field_, LogicalType::kVarchar)) {
-    return std::nullopt;
+    return reject("business_field_type");
   }
   // A hand-built reordering Project can pass the same input ID through twice at the root.
   // Restoring that dimension field would turn both copies into definitions of the same ID.
   if (std::set<ColumnId>(output->ids.begin(), output->ids.end()).size() != output->ids.size()) {
-    return std::nullopt;
+    return reject("duplicate_output");
   }
   ScanNode scan = dimension_;
   scan.ids.clear();
@@ -408,14 +529,16 @@ std::optional<LogicalPlan> Rewrite::Run(const LogicalPlan& plan) {
     projected.input = WithInputs(*limit, {projected.input});
   }
   if (exhausted_) {
-    return std::nullopt;
+    return reject("column_ids_exhausted");
   }
-  return ResolvePositions({.root = Node(std::move(projected)), .output = plan.output});
+  auto candidate = ResolvePositions({.root = Node(std::move(projected)), .output = plan.output});
+  report(TraceOutcome::kApplied, "guarded_lookup", candidate.root);
+  return candidate;
 }
 }  // namespace
 
-std::optional<LogicalPlan> FindDeferredDimensionJoin(const LogicalPlan& plan) {
-  return Rewrite{}.Run(plan);
+std::optional<LogicalPlan> FindDeferredDimensionJoin(const LogicalPlan& plan, PlannerTrace* trace) {
+  return Rewrite(trace).Run(plan);
 }
 
 }  // namespace antb1::plan
