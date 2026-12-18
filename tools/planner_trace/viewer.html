@@ -679,17 +679,20 @@ function inspector() {
       if (n.columns.length) button(box, "Inspect columns →", () => openColumns(focused));
       if (n.stable_id === null) fact(box,"Stable ID","unavailable");
       const parent = (n.stable_id && stableInfo(box,n)) || focusedRow;
-      if (n.inputs.length) columnPages(add(box,"div"),n.inputs,0,(page,start) => {
-        const inputs = add(box,"div",n.stable_id ? "" : "flex");
-        for (const [i,id] of page.entries()) {
-          if (!id) continue;
-          const node = nodes.get(id)?.node, index = start + i;
-          const caption = n.stable_id ? "Input " + index + " · #" + id : "Input #" + id;
-          if (node) button(inputs,caption,() => focusNode(id,parent && {id,node,index,parent}));
-          else add(inputs,"small","",caption + " unavailable");
-          if (node?.stable_id) add(inputs,"code","stable",node.stable_id);
-        }
-      });
+      if (n.inputs.length) {
+        const pages = add(box,"div");
+        columnPages(pages,n.inputs,0,(page,start) => {
+          const inputs = add(pages,"div",n.stable_id ? "" : "flex");
+          for (const [i,id] of page.entries()) {
+            if (!id) continue;
+            const node = nodes.get(id)?.node, index = start + i;
+            const caption = n.stable_id ? "Input " + index + " · #" + id : "Input #" + id;
+            if (node) button(inputs,caption,() => focusNode(id,parent && {id,node,index,parent}));
+            else add(inputs,"small","",caption + " unavailable");
+            if (node?.stable_id) add(inputs,"code","stable",node.stable_id);
+          }
+        });
+      }
       if (n.detail) add(box,"pre","",n.detail);
     } else add(box,"small","","No snapshot for this node.");
     const related = (byNode.get(focused) || []).filter(x => x.attempt_id === e.attempt_id);

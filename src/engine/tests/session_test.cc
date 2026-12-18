@@ -251,8 +251,8 @@ TEST_F(SessionTest, TraceDefinesPrivateAddressesOnTheSelectedSavedPlan) {
   ASSERT_TRUE(session->RegisterParquet("t", {path_}).ok());
   const auto table = session->catalog().Find("t");
   ASSERT_NE(table, nullptr);
-  const auto primary = std::make_shared<const plan::LogicalNode>(
-      plan::RowCountNode{.table = table, .table_name = "t", .id = plan::ColumnId{1}});
+  const auto primary = std::make_shared<const plan::LogicalNode>(plan::RowCountNode{
+      .table = table, .table_name = "t", .id = plan::ColumnId{1}, .registered_source = true});
   const auto backup =
       std::make_shared<const plan::LogicalNode>(plan::LimitNode{.input = primary, .limit = 1});
   const plan::LogicalPlan logical{.root = primary};

@@ -75,8 +75,10 @@ different costs or physical behavior.
 - A unique occurrence uses the bare ID. A self-join can contain two identical scans. Select the specific
   occurrence to copy a selector such as `<scan-id>~<join-id>/1` for the right input of a unique join.
   Positions start at zero and follow logical input order. Changing that ancestor can invalidate the selector.
-- A direct path or glob has no portable ID. Use a named table registration. A missing outer binding
-  also makes a correlated subtree unavailable. Full JSONL uses `"stable_id":null` for unavailable nodes.
+- Direct paths, globs and synthetic scans have no portable ID. Use a named table registration.
+  A scan that still projects an unsupported field can gain an ID after pruning removes that field.
+  A missing outer binding also makes a correlated subtree unavailable. Full JSONL uses
+  `"stable_id":null` for unavailable nodes.
   Their independent inputs can still have IDs. Older and anonymous snapshots omit the field.
 - Selectors require a complete tree of at most 500 occurrences in the viewer. Use `explain --addresses`
   for larger final plans. The flag affects logical EXPLAIN only and works independently of tracing.

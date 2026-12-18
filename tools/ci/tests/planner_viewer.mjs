@@ -183,6 +183,36 @@ const pass = (before,after,rule = "prune") =>
 const stableId = (kind, digit) => kind + ":v1:" + digit.repeat(32);
 const stableNode = (id,kind,inputs,digit) => snapshot(id,kind,inputs,[],{stable_id:stableId(kind,digit)});
 
+test("wide UNION ALL replaces input pages and preserves absolute input positions", async () => {
+  const {$, load} = viewer();
+  const ids = Array.from({length:100},(_,i) => i+1);
+  const panel = $("right"), scan = stableId("Scan","a"), union = stableId("UnionAll","b");
+  for (const full of [1,0]) {
+    const scans = ids.map(id => snapshot(id,"Scan",[],[],full ? {stable_id:scan} : {}));
+    const root = snapshot(101,"UnionAll",ids,[],full ? {stable_id:union} : {});
+    await load(trace([...scans,root,pass(1,101,"unnest")],{full}));
+    const caption = id => full ? "Input " + (id-1) + " · #" + id : "Input #" + id;
+    function checkPage(start) {
+      const visible = panel.descendants().filter(x => x.tag === "button" && x.textContent.startsWith("Input "));
+      const expected = ids.slice(start,start+40);
+      assert.deepEqual(visible.map(x => x.textContent),expected.map(caption));
+      assert.equal(panel.descendants().filter(x => x.tag === "code" && x.textContent === scan).length,
+                   full ? expected.length : 0);
+      assert.equal(button(panel,"← Prev").disabled,start === 0);
+      assert.equal(button(panel,"Next →").disabled,start === 80);
+    }
+    checkPage(0);
+    for (const [action,start] of [["Next →",40],["Next →",80],["← Prev",40],["Next →",80]]) {
+      button(panel,action).onclick();
+      checkPage(start);
+    }
+    button(panel,caption(88)).onclick();
+    assert.match(panel.textContent,/Logical node #88Scan/);
+    if (full) assert.ok(panel.textContent.includes(scan + "~" + union + "/87"));
+    else assert.doesNotMatch(panel.textContent,/Stable ID|:v1:/);
+  }
+});
+
 test("stable IDs are searchable and duplicate selectors start at the nearest unique ancestor", async () => {
   const {$, load, clipboard} = viewer();
   const scan = stableId("Scan","a"), join = stableId("Join","c");

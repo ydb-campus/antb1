@@ -2064,6 +2064,19 @@ TraceNode SnapshotOf(const LogicalNodePtr& root, bool full = false) {
   return {};
 }
 
+TEST(OptimizerTest, PrivateSnapshotsGainAnAddressAfterPruningUnsupportedFields) {
+  // The unpruned catalog entry for t includes an unsupported LIST column.
+  const auto catalog = MakeCatalog();
+  constexpr auto kSql = "SELECT i16 FROM t";
+  const auto bound = BindSql(kSql, catalog);
+  const auto optimized = testing::PlanSql(kSql, catalog);
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+  EXPECT_TRUE(SnapshotOf(bound->root, true).stable_id.empty());
+  EXPECT_FALSE(SnapshotOf(optimized->root, true).stable_id.empty());
+  EXPECT_TRUE(SnapshotOf(optimized->root, false).stable_id.empty());
+}
+
 TEST(OptimizerTest, PrivateSnapshotsDistinguishOuterBindingsOfSharedNodes) {
   const auto plan = BindSql(
       "SELECT a.p FROM dec a WHERE EXISTS (SELECT 1 FROM dec b WHERE b.p=a.p)", MakeCatalog());
