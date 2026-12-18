@@ -173,6 +173,137 @@ test("before and after snapshots retain shared inputs and private labels as text
   assert.equal(label.children.length, 0);
 });
 
+function snapshot(node_id, kind, inputs, columns, extra = {}) {
+  return {phase:"snapshot", rule:"node", reason:"defined", node_id, node:{kind, inputs, columns, ...extra}};
+}
+const pass = (before,after,rule = "prune") =>
+  ({phase:"logical", rule, reason:"changed", step:11, before, after, node_id:after});
+
+test("pruning compares column IDs across rebuilt and shared scans below an unchanged schema", async () => {
+  const {$, load} = viewer();
+  const scan = (node,idList) => snapshot(node,"Scan",[],idList,{
+    relation:"<stock>", definitions:idList.map(id => ({id, name:id === 2 ? "spare" : "sku", type:"INT", sources:[]})),
+  });
+  await load(trace([
+    scan(1,[1,2]), scan(2,[3]), snapshot(3,"Join",[1,2],[1,2,3]),
+    snapshot(4,"Project",[3],[1]), scan(5,[1]), snapshot(6,"Join",[2,5],[3,1]),
+    snapshot(7,"Project",[6],[1]), pass(4,7),
+    // A shared producer should only count once.
+    snapshot(8,"Join",[2,2],[3]), pass(8,8),
+  ], {full:1}));
+  const main = $("content"), summary = "Scan columns 3 → 2 · 1 pruned";
+  assert.ok(main.textContent.includes(summary));
+  button(main,"Compare columns →").onclick();
+  const filter = labeled(main,"Scan column changes");
+  choose(filter,"kept");
+  assert.doesNotMatch(main.textContent,/spare/);
+  assert.match(main.textContent,/sku<stock>INTScan #1Scan #5/);
+  choose(filter,"pruned");
+  assert.match(main.textContent,/spare<stock>INTScan #1Pruned/);
+  assert.doesNotMatch(main.textContent,/sku/);
+  button(main,"Scan #1").onclick();
+  assert.match(main.textContent,/Scan #1 · 2 output columns/);
+  const picked = main.descendants().find(x => x.className === "picked");
+  assert.match(picked.textContent,/2Prunedspare/);
+  button(main,summary).onclick();
+  button(main,"Scan #5").onclick();
+  assert.match(main.textContent,/Scan #5 · 1 output/);
+  assert.doesNotMatch(main.textContent,/spare/);
+  choose($("phase"),"steps");
+  $("timeline").children.at(-1).onclick();
+  assert.match(main.textContent,/Scan columns 1 → 1 · 0 pruned/);
+});
+
+test("column links follow local definitions and input IDs through projections and filters", async () => {
+  const {$, load} = viewer();
+  const ids = Array.from({length:42},(_,i) => i+1);
+  const scan = (node,relation) => snapshot(node,"Scan",[],ids,{relation, definitions:ids.map(
+    id => ({id, name:"<item" + id + ">", type:"INT", sources:[]})
+  )});
+  await load(trace([
+    scan(1,"stock"), snapshot(2,"Filter",[1],ids,{needed_above:[42]}),
+    snapshot(3,"Project",[2],[51],{definitions:[{id:51,name:"value",type:"INT",sources:[42]}]}),
+    snapshot(4,"Filter",[3],[51],{needed_above:[]}), scan(5,"other"),
+    pass(5,4,"unnest"),
+  ], {full:1}));
+  const main = $("content");
+  button($("right"),"Inspect columns →").onclick();
+  assert.match(main.textContent,/0 required above.*valueFrom#42 · stock\.<item42>INTProject #3No/);
+  assert.doesNotMatch(main.textContent,/other/);
+  button(main,"Project #3").onclick();
+  assert.match(main.textContent,/Project #3 · 1 output/);
+  assert.doesNotMatch(main.textContent,/Required above/);
+  button(main,"#42 · stock.<item42>").onclick();
+  assert.match(main.textContent,/Scan #1 · 42 output columns.*41–42 of 42/);
+  assert.match(main.descendants().find(x => x.className === "picked").textContent,/<item42>/);
+  button(main,"← Prev").onclick();
+  assert.match(main.textContent,/1–40 of 42/);
+  button(main,"← Plan changes").onclick();
+  main.querySelectorAll("[data-node]").find(x => x.dataset.node === 2).onclick();
+  button($("tabs"),"Columns").onclick();
+  assert.match(main.textContent,/1 required above/);
+  button(main,"Next →").onclick();
+  assert.match(main.textContent,/<item41>stockINTScan #1No.*<item42>stockINTScan #1Yes/);
+});
+
+test("anonymous and older snapshots resolve only unambiguous definitions and tolerate missing inputs", async () => {
+  const {$, load} = viewer(), main = $("content");
+  await load([
+    trace([snapshot(1,"Scan",[],[1]),snapshot(2,"Filter",[1],[1]),pass(1,2,"unnest")],{full:1}),
+    trace([snapshot(1,"Scan",[],[1],{definitions:[{id:1,type:"TEXT",sources:[]}]}),
+      snapshot(2,"Join",[1,9],[1]),pass(2,1)],{query:2}),
+    trace([snapshot(1,"Scan",[],[1]),snapshot(2,"Scan",[],[1]),
+      snapshot(3,"Join",[1,2],[1]),pass(1,3)],{query:3}),
+    trace([snapshot(1,"Filter",[1],[1]),pass(9,1)],{query:4}),
+  ].join("\n"));
+  button($("tabs"),"Columns").onclick();
+  assert.match(main.textContent,/Scan #1.*older or incomplete/);
+  await choose($("query"),"2");
+  assert.doesNotMatch(main.textContent,/Compare columns/);
+  button($("tabs"),"Columns").onclick();
+  assert.match(main.textContent,/complete trees.*--trace-full.*TEXT/);
+  for (const q of ["3","4"]) {
+    await choose($("query"),q);
+    button($("tabs"),"Columns").onclick();
+    assert.match(main.textContent,/complete trees.*Unknown/);
+    assert.doesNotMatch(main.textContent,/TEXT/);
+  }
+});
+
+test("correlated links only use enclosing dependent joins with one unambiguous outer definition", async () => {
+  const {$, load} = viewer(), main = $("content");
+  const outer = (id,relation) => snapshot(id,"Scan",[],[1],{relation,
+    definitions:[{id:1,name:"key",type:"INTEGER",sources:[]}]});
+  const rows = [
+    outer(1,"stock"), snapshot(2,"Scan",[],[2]),
+    snapshot(3,"Compute",[2],[2,3],{definitions:[{id:3,name:"test",type:"BOOLEAN",sources:[1,2]}]}),
+    snapshot(4,"DependentJoin",[1,3],[1]), outer(5,"other"),
+    snapshot(6,"DependentJoin",[5,3],[1]),
+  ];
+  for (const [before,after,linked] of [[4,5,true],[4,6,false],[3,5,false]]) {
+    await load(trace([...rows,pass(before,after,"unnest")],{full:1}));
+    main.querySelectorAll("[data-node]").find(x => x.dataset.node === 3).onclick();
+    button($("tabs"),"Columns").onclick();
+    if (linked) {
+      button(main,"Outer #1 · stock.key").onclick();
+      assert.match(main.textContent,/Scan #1 · 1 output column/);
+    } else assert.match(main.textContent,/#1 · unresolved/);
+    assert.doesNotMatch(main.textContent,/other/);
+  }
+});
+
+test("malformed column metadata leaves a visible gap without inventing a pruning result", async () => {
+  const {$, load} = viewer();
+  for (const extra of [{relation:[]}, {definitions:[null]}, {needed_above:["1"]},
+    {definitions:[{id:1,type:"INT",sources:["invalid"]}]}]) {
+    await load(trace([snapshot(1,"Scan",[],[1],extra),snapshot(2,"Scan",[],[]),pass(1,2)]));
+    assert.match($("message").textContent,/Partial view/);
+    assert.doesNotMatch($("content").textContent,/Compare columns/);
+    button($("tabs"),"Columns").onclick();
+    assert.match($("content").textContent,/complete trees.*No output columns/);
+  }
+});
+
 test("directed hyperedges and candidates are scoped by attempt, trial and region", async () => {
   const {$, load} = viewer();
   const search = (rule, reason, evidence, extra = {}) => ({

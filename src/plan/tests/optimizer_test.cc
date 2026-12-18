@@ -2048,6 +2048,137 @@ LogicalPlan PlanOver(LogicalNodePtr root) {
   return LogicalPlan{.root = std::move(root), .output = std::move(output)};
 }
 
+TraceNode SnapshotOf(const LogicalNodePtr& root, bool full = false) {
+  testing::TraceRecorder sink;
+  PlannerTrace trace(sink, {.plans = TracePlans::kAll, .full = full});
+  trace.Start();
+  const auto id = trace.CandidateSnapshot("test", root);
+  trace.Finish(true);
+  for (const auto& event : sink.events) {
+    if (event.node && event.node_id == id) {
+      return *event.node;
+    }
+  }
+  ADD_FAILURE() << "missing snapshot";
+  return {};
+}
+
+TEST(OptimizerTest, SnapshotsNameOnlyTheScannedFieldsAndOnlyInFullDetail) {
+  // An unsupported STRUCT can contain private field names in its Arrow type.
+  auto schema = arrow::schema(
+      {arrow::field("unused", arrow::int16()),
+       arrow::field("nested", arrow::struct_({arrow::field("private", arrow::int32())})),
+       arrow::field("price", arrow::decimal128(15, 2))});
+  const auto scan = Node(ScanNode{.table = std::make_shared<testing::FakeTable>(schema, 10),
+                                  .table_name = "sales",
+                                  .fields = {2, 1},
+                                  .ids = {ColumnId{3}, ColumnId{2}}});
+  for (const bool full : {false, true}) {
+    const TraceNode snapshot = SnapshotOf(scan, full);
+    EXPECT_EQ(snapshot.columns, OutputIds(*scan));
+    EXPECT_EQ(snapshot.relation, full ? "sales" : "");
+    ASSERT_EQ(snapshot.definitions.size(), 2U);
+    EXPECT_EQ(snapshot.definitions[0].id, ColumnId{3});
+    EXPECT_EQ(snapshot.definitions[0].type, "DECIMAL(15,2)");
+    EXPECT_EQ(snapshot.definitions[0].name, full ? "price" : "");
+    EXPECT_TRUE(snapshot.definitions[0].sources.empty());
+    EXPECT_EQ(snapshot.definitions[1].type, "UNSUPPORTED");
+    EXPECT_EQ(snapshot.definitions[1].name, full ? "nested" : "");
+  }
+}
+
+TEST(OptimizerTest, SnapshotDefinitionsDistinguishForwardedComputedAndConstantColumns) {
+  const auto expr = Less(FieldOf(1, 1), FieldOf(1, 1));
+  const auto compute =
+      Node(ComputeNode{.input = FourFields(1), .exprs = {expr}, .ids = {ColumnId{5}}});
+  for (const bool full : {false, true}) {
+    const TraceNode snapshot = SnapshotOf(compute, full);
+    EXPECT_EQ(snapshot.columns.size(), 5U);
+    ASSERT_EQ(snapshot.definitions.size(), 1U);
+    EXPECT_EQ(snapshot.definitions[0].id, ColumnId{5});
+    EXPECT_EQ(snapshot.definitions[0].type, "BOOLEAN");
+    EXPECT_EQ(snapshot.definitions[0].name, full ? expr->name : "");
+    EXPECT_EQ(snapshot.definitions[0].sources, std::vector{ColumnId{2}});
+  }
+  const TraceNode project = SnapshotOf(
+      Node(ProjectNode{.input = compute,
+                       .columns = {FieldOf(1, 2), FieldOf(1, 1), BoundColumn{.index = -1}},
+                       .constants = {std::nullopt, std::nullopt, Constant{}},
+                       .ids = {ColumnId{3}, ColumnId{6}, ColumnId{7}}}));
+  EXPECT_EQ(project.columns.size(), 3U);
+  ASSERT_EQ(project.definitions.size(), 2U);
+  EXPECT_EQ(project.definitions[0].id, ColumnId{6});
+  EXPECT_EQ(project.definitions[0].sources, std::vector{ColumnId{2}});
+  EXPECT_EQ(project.definitions[1].id, ColumnId{7});
+  EXPECT_TRUE(project.definitions[1].sources.empty());
+}
+
+TEST(OptimizerTest, SnapshotSourcesAreDirectInputsAcrossGroupsWindowsAndSetBranches) {
+  const auto group = SnapshotOf(
+      Node(GroupingSetsNode{
+          .input = FourFields(1),
+          .keys = {FieldOf(1, 1)},
+          .key_ids = {ColumnId{5}},
+          .sets = {{0}, {}},
+          .aggregates = {{.kind = AggKind::kMin, .arg = FieldOf(1, 2), .id = ColumnId{6}},
+                         {.id = ColumnId{7}}},
+          .grouping = {{.args = {0}, .id = ColumnId{8}}}}),
+      true);
+  ASSERT_EQ(group.definitions.size(), 4U);
+  EXPECT_EQ(group.definitions[0].sources, std::vector{ColumnId{2}});
+  EXPECT_EQ(group.definitions[1].sources, std::vector{ColumnId{3}});
+  EXPECT_EQ(group.definitions[1].name, "MIN(i64)");
+  EXPECT_TRUE(group.definitions[2].sources.empty());
+  EXPECT_EQ(group.definitions[3].sources, std::vector{ColumnId{2}});
+
+  const auto window = SnapshotOf(Node(WindowNode{.input = FourFields(1),
+                                                 .calls = {{.aggregate = AggKind::kMin,
+                                                            .arguments = {FieldOf(1, 2)},
+                                                            .partition_by = {FieldOf(1, 1)},
+                                                            .order_by = {{.column = FieldOf(1, 0)}},
+                                                            .id = ColumnId{5}}}}));
+  ASSERT_EQ(window.definitions.size(), 1U);
+  EXPECT_EQ(window.definitions[0].sources, (std::vector{ColumnId{3}, ColumnId{2}, ColumnId{1}}));
+
+  const auto branches = SnapshotOf(Node(UnionAllNode{.inputs = {FourFields(11), FourFields(1)},
+                                                     .columns = {{FieldOf(11, 0)}, {FieldOf(1, 0)}},
+                                                     .ids = {ColumnId{21}}}));
+  ASSERT_EQ(branches.definitions.size(), 1U);
+  EXPECT_EQ(branches.definitions[0].sources, (std::vector{ColumnId{11}, ColumnId{1}}));
+}
+
+TEST(OptimizerTest, SnapshotsKeepPruningDemandSeparateFromOutputsAndRejectStaleIds) {
+  FilterNode filter{.input = FourFields(1)};
+  EXPECT_FALSE(SnapshotOf(Node(filter)).needed_above.has_value());
+  filter.needed_above.emplace();
+  const auto known = SnapshotOf(Node(filter));
+  ASSERT_TRUE(known.needed_above.has_value());
+  EXPECT_TRUE(known.needed_above->empty());
+  EXPECT_EQ(known.columns.size(), 4U);
+  EXPECT_TRUE(known.definitions.empty());
+  filter.needed_above = std::vector{ColumnId{1}, ColumnId{11}};
+  EXPECT_FALSE(SnapshotOf(Node(filter)).needed_above.has_value());
+
+  JoinNode join{.kind = JoinKind::kMark,
+                .left = FourFields(1),
+                .right = FourFields(11),
+                .keys = {{.left = FieldOf(1, 1), .right = FieldOf(11, 1)}},
+                .residual = {Less(FieldOf(1, 2), FieldOf(11, 2))},
+                .mark = ColumnId{21}};
+  EXPECT_FALSE(SnapshotOf(Node(join)).needed_above.has_value());
+  join.needed_above = {ColumnId{21}};
+  const auto snapshot = SnapshotOf(Node(join));
+  EXPECT_EQ(snapshot.columns.size(), 5U);
+  ASSERT_TRUE(snapshot.needed_above.has_value());
+  EXPECT_EQ(*snapshot.needed_above, join.needed_above);
+  ASSERT_EQ(snapshot.definitions.size(), 1U);
+  EXPECT_EQ(snapshot.definitions[0].id, join.mark);
+  EXPECT_EQ(snapshot.definitions[0].sources,
+            (std::vector{ColumnId{2}, ColumnId{12}, ColumnId{3}, ColumnId{13}}));
+  join.needed_above.push_back(ColumnId{12});  // key from the right, absent from mark join outputs
+  EXPECT_FALSE(SnapshotOf(Node(join)).needed_above.has_value());
+}
+
 TEST(OptimizerTest, MembershipEliminationPreservesJoinPreconditions) {
   enum class Variation : std::uint8_t {
     kBuildRight,

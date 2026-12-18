@@ -5,17 +5,24 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <format>
 #include <memory>
 #include <optional>
+#include <set>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <variant>
+#include <vector>
+
+#include <arrow/type.h>
 
 #include "antb1/common/narrow.h"
 #include "antb1/plan/explain.h"
 #include "antb1/plan/join_kind.h"
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/storage_trace.h"
+#include "antb1/plan/types.h"
 
 namespace antb1::plan {
 namespace {
@@ -57,6 +64,180 @@ int64_t Elapsed(std::chrono::steady_clock::time_point start) {
                                                               start)
       .count();
 }
+
+// Describe each column where it originates. A snapshot can reuse an input or replace the
+// definition of the same id in another snapshot, so resolve forwarded ids via this node's inputs.
+struct SnapshotColumns {
+  TraceNode& out;
+  bool full;
+
+  void Define(ColumnId id, std::string type, std::string_view name,
+              std::vector<ColumnId> sources = {}) const {
+    if (id == kNoColumnId) {
+      return;
+    }
+    std::erase(sources, kNoColumnId);
+    if (sources.size() > 1) {
+      std::set<ColumnId> seen;
+      std::erase_if(sources, [&](ColumnId source) { return !seen.insert(source).second; });
+    }
+    out.definitions.push_back({.id = id,
+                               .type = std::move(type),
+                               .name = full ? std::string(name) : std::string{},
+                               .sources = std::move(sources)});
+  }
+
+  void operator()(const ScanNode& node) const {
+    if (full) {
+      out.relation = node.table_name;
+    }
+    for (std::size_t i = 0; i < node.ids.size(); ++i) {
+      const auto& field = *node.table->schema()->field(node.fields[i]);
+      const auto type = FromArrow(*field.type());
+      // Before pruning, a scan can include unsupported fields. Arrow's type text can itself
+      // contain identifiers (e.g. nested field names), so never serialize it or the error.
+      Define(node.ids[i], type.ok() ? ToString(*type) : "UNSUPPORTED", field.name());
+    }
+  }
+
+  void operator()(const RowCountNode& node) const {
+    if (full) {
+      out.relation = node.table_name;
+    }
+    Define(node.id, ToString(LogicalType::kBigInt), "COUNT(*)");
+  }
+
+  void operator()(const ProjectNode& node) const {
+    for (std::size_t i = 0; i < node.ids.size(); ++i) {
+      const auto& column = node.columns[i];
+      if (node.ids[i] != column.id) {
+        Define(node.ids[i], ToString(column.type), column.name, {column.id});
+      }
+    }
+  }
+
+  void operator()(const ComputeNode& node) const {
+    for (std::size_t i = 0; i < node.ids.size(); ++i) {
+      const auto& expr = *node.exprs[i];
+      std::vector<ColumnId> sources;
+      CollectColumnIds(expr, sources);
+      Define(node.ids[i], ToString(expr.type), expr.name, std::move(sources));
+    }
+  }
+
+  void Aggregates(const std::vector<AggregateCall>& calls) const {
+    for (const auto& call : calls) {
+      if (!call.arg) {
+        Define(call.id, ToString(call.type), "COUNT(*)");
+        continue;
+      }
+      std::string name;
+      if (full) {
+        name = std::format("{}({}{})", ToString(call.kind),
+                           call.kind == AggKind::kCountDistinct ? "DISTINCT " : "", call.arg->name);
+      }
+      Define(call.id, ToString(call.type), name, {call.arg->id});
+    }
+  }
+
+  void Grouped(const auto& node) const {
+    for (std::size_t i = 0; i < node.key_ids.size(); ++i) {
+      const auto& key = node.keys[i];
+      Define(node.key_ids[i], ToString(key.type), key.name, {key.id});
+    }
+    Aggregates(node.aggregates);
+  }
+
+  void operator()(const AggregateNode& node) const { Aggregates(node.aggregates); }
+  void operator()(const GroupAggregateNode& node) const { Grouped(node); }
+  void operator()(const GroupingSetsNode& node) const {
+    Grouped(node);
+    for (const auto& call : node.grouping) {
+      std::vector<ColumnId> sources;
+      for (const auto index : call.args) {
+        sources.push_back(node.keys[index].id);
+      }
+      Define(call.id, ToString(LogicalType::kBigInt), "GROUPING", std::move(sources));
+    }
+  }
+
+  void operator()(const WindowNode& node) const {
+    for (const auto& call : node.calls) {
+      std::vector<ColumnId> sources;
+      for (const auto& arg : call.arguments) {
+        sources.push_back(arg.id);
+      }
+      for (const auto& key : call.partition_by) {
+        sources.push_back(key.id);
+      }
+      for (const auto& key : call.order_by) {
+        sources.push_back(key.column.id);
+      }
+      Define(call.id, ToString(call.type), call.name, std::move(sources));
+    }
+  }
+
+  void SetColumns(const auto& node) const {
+    for (std::size_t i = 0; i < node.ids.size(); ++i) {
+      const auto& column = node.columns.front()[i];
+      std::vector<ColumnId> sources;
+      for (const auto& branch : node.columns) {
+        sources.push_back(branch[i].id);
+      }
+      Define(node.ids[i], ToString(column.type), column.name, std::move(sources));
+    }
+  }
+
+  void operator()(const UnionAllNode& node) const { SetColumns(node); }
+  void operator()(const SetOperationNode& node) const { SetColumns(node); }
+
+  // As in the physical planner, discard stale metadata if even one id is foreign.
+  void Demand(const std::vector<ColumnId>& ids) const {
+    if (std::ranges::all_of(ids,
+                            [&](ColumnId id) { return std::ranges::contains(out.columns, id); })) {
+      out.needed_above = ids;
+    }
+  }
+
+  void operator()(const FilterNode& node) const {
+    if (node.needed_above) {
+      Demand(*node.needed_above);
+    }
+  }
+
+  void operator()(const JoinNode& node) const {
+    out.join = ToString(node.kind);
+    out.build = ToString(node.build);
+    out.estimate = node.estimate;
+    if (!node.needed_above.empty()) {
+      Demand(node.needed_above);
+    }
+    if (node.mark != kNoColumnId) {
+      std::vector<ColumnId> sources;
+      for (const auto& key : node.keys) {
+        sources.push_back(key.left.id);
+        sources.push_back(key.right.id);
+      }
+      for (const auto& expr : node.residual) {
+        CollectColumnIds(*expr, sources);
+      }
+      Define(node.mark, ToString(LogicalType::kBoolean), "mark", std::move(sources));
+    }
+  }
+
+  void operator()(const DependentJoinNode& node) const {
+    if (node.mark != kNoColumnId) {
+      std::vector<ColumnId> sources;
+      if (node.membership) {
+        sources = {node.membership->left.id, node.membership->right.id};
+      }
+      Define(node.mark, ToString(LogicalType::kBoolean), "mark", std::move(sources));
+    }
+  }
+
+  void operator()(const SortNode& /*node*/) const {}
+  void operator()(const LimitNode& /*node*/) const {}
+};
 
 }  // namespace
 
@@ -404,11 +585,7 @@ uint64_t PlannerTrace::Snapshot(const LogicalNodePtr& node) {
     data.inputs.push_back(child);
   }
   data.columns = OutputIds(*node);
-  if (const auto* join = std::get_if<JoinNode>(node.get())) {
-    data.join = ToString(join->kind);
-    data.build = ToString(join->build);
-    data.estimate = join->estimate;
-  }
+  std::visit(SnapshotColumns{.out = data, .full = options_.full}, *node);
   if (options_.full) {
     data.detail = ExplainNode(*node);
   }

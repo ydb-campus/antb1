@@ -37,7 +37,7 @@ from your checkout. The viewer reads it on your machine, with no server, network
 | `--trace decisions` | Also reasons and evidence at instrumented sites from binding to runtime |
 | `--trace search` | Also graph vertices, hyperedges, conflicts, splits, candidate calculations and memo choices |
 | `--trace-plans none\|changed\|all` | No snapshots by default, initial and replaced roots plus final, or references on every pass |
-| `--trace-full` | Add private EXPLAIN labels to snapshots. Requires `changed` or `all` |
+| `--trace-full` | Add private EXPLAIN labels, column names and source relations to snapshots. Requires `changed` or `all` |
 | `--trace-out FILE` | Write JSON Lines. Required with `--format json` and `bench` |
 | `--trace-rule NAME` | Select one detail rule by its exact machine name |
 | `--trace-attempt N`, `--trace-trial N`, `--trace-region N` | Intersect these ordinal filters for detail events. Summary context remains |
@@ -47,6 +47,37 @@ Structure and estimates can reveal sensitive information. Default single-query t
 literal and result values, footer extrema, domain bounds and raw errors. Use `--trace-full` only with your own
 private data. **Never commit, paste, publish or upload traces from ClickBench or TPC-derived workloads**, even
 when redacted. See [the data policy](adr/0006-test-strategy-and-data-policy.md).
+
+## Follow a column through pruning
+
+The binder gives each logical column an ID. A scan initially exposes the table schema, so an early join
+can list dozens of IDs even when the query returns one column. The list follows the node's output order.
+The IDs can be out of sequence when a rewrite changes the order of the inputs.
+
+```sh
+pixi run antb1 explain --table t=build/dev/fixtures/edge.parquet \
+  -c "SELECT i32 FROM t WHERE i16 > 0" \
+  --trace decisions --trace-plans all --trace-full --trace-out columns.jsonl
+```
+
+1. Open `columns.jsonl` in the viewer. Choose **Passes**, then step 11, **prune**. **Compare columns**
+   compares the scans across both trees, even if the result schema stayed the same. Select **Pruned only**
+   or **Kept only**. A scan link opens the corresponding snapshot with that column highlighted.
+2. In **Plan changes**, select a node and choose **Inspect columns**. **Pos.** counts positions from one.
+   **Defined by** takes you to the operator that created that ID. Follow **From** links to the defining
+   nodes of its direct inputs. Before unnesting, **Outer** follows a correlated reference to the left
+   input of an enclosing dependent join. Ambiguous references remain unresolved.
+   Names are local to the operator and can differ from final SQL aliases.
+   Two references to the same table can have the same relation label. Use their scan and column IDs
+   to distinguish them.
+3. Inspect the filter after pruning. It needs `i16` to test the predicate, but only `i32` is required above
+   it. **Required above** appears where the planner recorded this information. A logical output list
+   alone cannot tell you which fields the reader decoded or copied.
+
+The comparison matches logical column IDs across scans and counts shared nodes once. It requires two
+complete trees within the viewer's 500-node limit and unique scan column IDs on each side. Older recordings
+can still show IDs and the pruning comparison. Recapture them for types and direct dependencies. Omit
+`--trace-full` to keep names private while retaining types and links.
 
 ## Find the decision
 
@@ -554,6 +585,16 @@ scope filter preserves summary context and excludes unrelated detail from both b
 to a recording and can change with the filter. Once a limit stops collection, some optional profiles
 are never created. The drop count describes observed losses and cannot predict the size of an uncapped
 trace.
+
+In a snapshot, `node.columns` lists all output IDs. The optional `node.definitions` describes only columns
+created at that node. Each entry has an `id`, a SQL `type` (or `UNSUPPORTED` for an unmapped scan field)
+and `sources`, the distinct IDs directly referenced by that definition, including outer references.
+A forwarded ID inherits its definition from the input that outputs it. Follow the selected node's inputs
+instead of building a global dictionary keyed by column ID. A rewrite can reuse an ID with a different
+definition. Only full detail includes `name` and `node.relation` where available. On a filter or join,
+`node.needed_above` records the verified subset needed by consumers. An empty array on a filter means
+no columns are needed above.
+Omission means unknown, including joins whose empty list cannot distinguish the two cases.
 
 ## Check decision coverage
 

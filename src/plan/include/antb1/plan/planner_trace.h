@@ -31,7 +31,7 @@ std::string_view ToString(TraceOutcome outcome);
 struct PlannerTraceOptions {
   TraceLevel level = TraceLevel::kDecisions;
   TracePlans plans = TracePlans::kNone;
-  bool full = false;  // include private EXPLAIN labels in snapshots
+  bool full = false;  // include private EXPLAIN labels and names in snapshots
   std::size_t max_events = 100'000;
   uint64_t query_id = 1;
   uint64_t try_id = 1;
@@ -57,14 +57,24 @@ struct TraceNumber {
   }
 };
 
+struct TraceColumn {
+  ColumnId id = kNoColumnId;
+  std::string type;               // SQL type or UNSUPPORTED, never a raw Arrow type
+  std::string name;               // only with explicit full detail
+  std::vector<ColumnId> sources;  // direct input references, in first-use order
+};
+
 struct TraceNode {
   std::string_view kind;
   std::vector<uint64_t> inputs;
-  std::vector<ColumnId> columns;
+  std::vector<ColumnId> columns;  // ordered logical outputs, including forwarded columns
   std::string_view join;
   std::string_view build;
   std::optional<int64_t> estimate;
-  std::string detail;  // only with explicit full detail
+  std::string detail;                                 // only with explicit full detail
+  std::vector<TraceColumn> definitions;               // only columns created here
+  std::string relation;                               // only with explicit full detail
+  std::optional<std::vector<ColumnId>> needed_above;  // verified pruning metadata, if known
 };
 
 // IDs are scoped to one (query_id, try_id). Zero means absent. All views

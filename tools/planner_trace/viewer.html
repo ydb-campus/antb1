@@ -83,7 +83,7 @@ body.drag::after {
 .rejected { color:var(--rust); background:#fff0e8 }
 .failed { color:#ad2941; background:#ffe5ea }
 .skipped { color:var(--amber); background:#fff5da }
-#tabs { display:flex; background:white; border-bottom:1px solid var(--line); padding-inline:12px }
+#tabs { display:flex; flex-wrap:wrap; background:white; border-bottom:1px solid var(--line); padding-inline:12px }
 #tabs button { border:0; background:none; padding:15px 11px; color:var(--muted);
   border-radius:0; font-size:13px; font-weight:600 }
 #tabs .on { color:var(--accent); box-shadow:inset 0 -3px var(--accent) }
@@ -118,6 +118,18 @@ th,td { padding:8px 10px; border-bottom:1px solid var(--line) }
 th { color:var(--muted); font-weight:500; background:#fafbfc }
 tr.active td { background:var(--hint) }
 td .link { font-family:var(--mono) }
+.schema td { vertical-align:top }
+.schema .field { white-space:normal; overflow-wrap:anywhere; min-width:105px; max-width:32ch }
+.field strong,.field small { display:block }
+.field .flex { gap:4px; margin-top:4px }
+.field button { overflow-wrap:anywhere; white-space:normal }
+.schema tr.pruned { background:#fff6ee }
+.schema tr.picked { background:var(--hint); box-shadow:inset 3px 0 var(--accent) }
+.schema .badge { margin-left:4px }
+.pruning { margin-bottom:12px }
+.pruning .bar { flex-wrap:wrap; border:none }
+.pruning strong { font-size:14px }
+.pruning .link { font-weight:600 }
 #graph { width:100%; min-width:390px; display:block }
 svg text { font:12px var(--mono); fill:var(--ink); text-anchor:middle; pointer-events:none }
 svg .chip { cursor:pointer }
@@ -182,6 +194,7 @@ svg .inferred { stroke-dasharray:4 }
   <section id="middle">
     <nav id="tabs" aria-label="Views">
       <button value="plans">Plan changes</button>
+      <button value="columns">Columns</button>
       <button value="regions">Join search</button>
       <button value="runs">Execution</button>
     </nav>
@@ -289,7 +302,13 @@ function parse(line, full) {
       const n = e.node;
       if (n && (typeof n.kind !== "string" || !Array.isArray(n.inputs) || !Array.isArray(n.columns) ||
           !n.inputs.every(Number.isSafeInteger) || !n.columns.every(Number.isSafeInteger) ||
-          ![n.join,n.build,n.detail].every(x => x == null || typeof x === "string"))) return;
+          ![n.join,n.build,n.detail,n.relation].every(x => x == null || typeof x === "string"))) return;
+      if (n?.definitions != null && (!Array.isArray(n.definitions) || !n.definitions.every(d =>
+          Number.isSafeInteger(d?.id) && typeof d.type === "string" &&
+          (d.name == null || typeof d.name === "string") &&
+          Array.isArray(d.sources) && d.sources.every(Number.isSafeInteger)))) return;
+      if (n?.needed_above != null && (!Array.isArray(n.needed_above) ||
+          !n.needed_above.every(Number.isSafeInteger))) return;
       e.evidence ??= {};
       if (typeof e.evidence !== "object" || Object.keys(e.evidence).length > 256 ||
           !Object.values(e.evidence).every(v => typeof v === "number" || typeof v === "string")) return;
@@ -479,6 +498,8 @@ function timeline() {
 }
 function selectEvent(e, view) {
   selected = e;
+  compareScans = isPass(e) && e.rule === "prune";
+  pickedColumn = null;
   focused = e.node_id || ops.get(opKey(e))?.find(isOp)?.node_id || 0;
   let index = shown.indexOf(e);
   if (index < 0) {
@@ -527,6 +548,7 @@ function selectEvent(e, view) {
   }
 }
 function render(view) {
+  activeView = view;
   for (const b of $("tabs").children) {
     b.classList.toggle("on", b.value === view);
     b.setAttribute("aria-pressed", b.value === view);
@@ -536,6 +558,7 @@ function render(view) {
   main.scrollTop = 0;
   if (view === "regions") searchView(main);
   else if (view === "runs") executionView(main);
+  else if (view === "columns") columnsView(main);
   else plans(main);
   inspector();
 }
@@ -576,7 +599,9 @@ function inspector() {
       add(box,"strong","", [n.join,n.kind].filter(Boolean).join(" "));
       if (n.build) fact(box,"Build side", n.build);
       if (n.estimate != null) fact(box,"Estimated rows", number(n.estimate));
-      fact(box,"Columns",n.columns.join(", ") || "none");
+      fact(box,"Columns",n.columns.length > 8 ? count(n.columns.length) + " outputs" : n.columns.join(", ") || "none");
+      if (n.needed_above) fact(box,"Required above",count(n.needed_above.length));
+      if (n.columns.length) button(box, "Inspect columns →", () => openColumns(focused));
       const inputs = add(box,"div","flex");
       for (const id of n.inputs.slice(0,40)) if (id) button(inputs,"Input #" + id, () => focusNode(id));
       if (n.detail) add(box,"pre","",n.detail);
@@ -617,6 +642,9 @@ function inspector() {
 
 function focusNode(id) {
   focused = id;
+  compareScans = false;
+  pickedColumn = null;
+  if (activeView === "columns") return openColumns(id);
   for (const row of $("content").querySelectorAll("[data-node]")) {
     row.classList.toggle("picked", Number(row.dataset.node) === id);
   }
@@ -637,7 +665,7 @@ function walk(root) {
   }
   return {root, rows, seen, more:stack.length > 0};
 }
-function plans(main) {
+function planContext() {
   const e = selected;
   // Search records one pass per trial. Placement and filter rewrites end
   // their pass outside the trial. Only link that result to the kept trial.
@@ -645,7 +673,10 @@ function plans(main) {
   const context = isPass(e) ? e : e.step ? events.find(x => isPass(x) && x.event_id >= e.event_id &&
     x.attempt_id === e.attempt_id && x.step === e.step &&
     (x.trial_id === e.trial_id || (retained && !x.trial_id))) : null;
-  const pass = context || e;
+  return context || e;
+}
+function plans(main) {
+  const e = selected, pass = planContext();
   const before = pass.before, after = pass.after || (nodes.has(pass.node_id) ? pass.node_id : 0);
   const heading = add(main, "div", "title");
   const text = add(heading,"div","grow");
@@ -658,6 +689,15 @@ function plans(main) {
     return;
   }
   const left = walk(before), right = walk(after);
+  const diff = scanDifference(pass, left, right);
+  if (diff) {
+    const bar = add(add(main,"div","box pruning"),"div","bar");
+    add(bar,"strong","grow",scanSummary(diff));
+    button(bar, "Compare columns →", () => {
+      compareScans = true;
+      render("columns");
+    });
+  }
   if (before && after && before !== after) {
     const legend = add(main,"div","legend");
     add(legend,"span","minus","Before only");
@@ -680,6 +720,7 @@ function plans(main) {
       add(b,"small","", (depth ? "└ " : "") + "#" + id);
       add(b,"strong","", n ? [n.join,n.kind].filter(Boolean).join(" ") : "Missing node");
       if (again) add(b,"small","","↗ shared");
+      if (n) add(b,"small","",count(n.columns.length) + " cols");
       if (n?.build) add(b,"small","","build " + n.build);
       if (n?.estimate != null) add(b,"small","","~" + n.estimate);
     }
@@ -688,6 +729,231 @@ function plans(main) {
   if (before && before !== after) tree("Before",left,right,"removed");
   if (after) tree(before === after ? "Unchanged" : before ? "After" : "Recorded tree",right,left,"added");
   note(main,"Choose a node for columns, related decisions and observed operator rows. Colors compare node IDs, including rebuilt ancestors.");
+}
+// Definitions belong to one immutable node. A column ID alone cannot distinguish
+// another attempt, a discarded rewrite or the two sides of a pass.
+let activeView, compareScans, pickedColumn;
+const columnIndexes = new WeakMap();
+function indexColumns(n) {
+  if (!columnIndexes.has(n)) {
+    columnIndexes.set(n, {
+      output: new Set(n.columns),
+      definitions: new Map((n.definitions || []).map(d => [d.id,d])),
+    });
+  }
+  return columnIndexes.get(n);
+}
+function inputFor(n, column) {
+  let input;
+  for (const id of n.inputs) {
+    const child = nodes.get(id)?.node;
+    if (!child) return null;
+    if (!indexColumns(child).output.has(column)) continue;
+    if (input && input !== id) return null;  // Ambiguous ownership.
+    input = id;
+  }
+  return input;
+}
+function definition(id, column) {
+  const seen = new Set();
+  while (id && !seen.has(id)) {
+    seen.add(id);
+    const n = nodes.get(id)?.node;
+    if (!n || !indexColumns(n).output.has(column)) break;
+    const field = indexColumns(n).definitions.get(column);
+    // Older v1 snapshots have no definitions. Follow unchanged IDs through
+    // projections and joins, stopping where the column first appears.
+    const input = field ? undefined : inputFor(n,column);
+    if (input === undefined) return {id,n,field};
+    id = input;
+  }
+  return null;
+}
+function scanDifference(pass, left, right) {
+  if (!isPass(pass) || pass.rule !== "prune" || !pass.before || !pass.after) return;
+  // A rebuilt scan gets a new node ID. Match its fields by logical ID, never by
+  // a table label, child ordinal or position in the output.
+  function fields(tree) {
+    if (tree.more) return;
+    const result = new Map();
+    for (const {id,node,again} of tree.rows) {
+      if (!node || node.inputs.includes(0)) return;
+      if (again || node.kind !== "Scan") continue;
+      for (const column of node.columns) {
+        if (!column || result.has(column)) return;
+        result.set(column,id);
+      }
+    }
+    return result;
+  }
+  const before = fields(left), after = fields(right);
+  if (!before || !after) return;
+  const ids = [...new Set([...before.keys(),...after.keys()])];
+  return {ids,before,after,pruned:ids.length - after.size};
+}
+function scanSummary(diff) {
+  return "Scan columns " + count(diff.before.size) + " → " + count(diff.after.size) +
+         " · " + count(diff.pruned) + " pruned";
+}
+function openColumns(id, column = null) {
+  focused = id;
+  pickedColumn = column;
+  compareScans = false;
+  render("columns");
+}
+function columnLabel(row, owner) {
+  const cell = add(row,"td","field");
+  const name = owner?.field?.name;
+  add(cell,"strong","",name || "—");
+  if (owner?.n.relation) add(cell,"small","",owner.n.relation);
+  add(row,"td","number",owner?.field?.type || "—");
+  return cell;
+}
+// A correlated expression can read a free column from the left side of an
+// enclosing dependent join. Limit lookup to the selected trees and the right
+// subtrees that actually contain the expression. Shared trees can be ambiguous.
+function outerBindings(pass) {
+  const bindings = [];
+  for (const root of new Set([pass.before,pass.after])) {
+    if (!root) continue;
+    const tree = walk(root);
+    if (tree.more || !tree.seen.has(focused) || tree.rows.some(r => !r.node)) continue;
+    for (const {node,again} of tree.rows) {
+      if (again || node.kind !== "DependentJoin") continue;
+      const [left,right] = node.inputs;
+      bindings.push({left,scope:walk(right).seen});
+    }
+  }
+  return bindings;
+}
+function sourceResolver(pass) {
+  let bindings;
+  return (owner,id) => {
+    const input = inputFor(owner.n,id);
+    if (input !== undefined) return definition(input,id);
+    bindings ??= outerBindings(pass);
+    let result;
+    for (const {left,scope} of bindings) {
+      if (!scope.has(owner.id)) continue;
+      const source = definition(left,id);
+      if (!source) continue;
+      if (result && result.id !== source.id) return null;
+      result = {...source,outer:true};
+    }
+    return result;
+  };
+}
+function sourceLinks(cell, owner, resolve) {
+  const sources = owner.field?.sources;
+  if (!sources?.length) return;
+  const box = add(cell,"div");
+  columnPages(box,sources,0,page => {
+    const from = add(box,"div","flex");
+    add(from,"small","","From");
+    for (const id of page) {
+      const source = resolve(owner,id);
+      if (source) {
+        const path = [source.n.relation,source.field?.name].filter(Boolean).join(".");
+        const label = (source.outer ? "Outer #" : "#") + id + (path ? " · " + path : "");
+        button(from,label,() => openColumns(source.id,id));
+      } else add(from,"small","","#" + id + " · unresolved");
+    }
+  });
+}
+function columnPages(box, items, start, draw) {
+  const size = 40;
+  const show = offset => {
+    box.replaceChildren();
+    draw(items.slice(offset,offset+size),offset);
+    pager(box,items.length,offset,size,show);
+  };
+  show(Math.floor(Math.max(0,start) / size) * size);
+}
+function scanComparison(main, diff) {
+  const title = add(main,"div","title");
+  const text = add(title,"div","grow");
+  add(text,"h2","",scanSummary(diff));
+  add(text,"p","muted","All scans in this pass. Choose a scan to inspect that version of a column." +
+    (events[0].evidence.full ? "" : " Names and relations require --trace-full on private data."));
+  const filter = add(title,"select");
+  filter.setAttribute("aria-label","Scan column changes");
+  options(filter,[["all","All columns"],["pruned","Pruned only"],["kept","Kept only"]]);
+  const box = add(main,"div","box schema");
+  filter.onchange = () => {
+    const ids = diff.ids.filter(c => filter.value === "all" ||
+      (filter.value === "pruned" ? !diff.after.has(c) : diff.before.has(c) && diff.after.has(c)));
+    columnPages(box,ids,0,columns => {
+      if (!columns.length) return note(box,"No matching scan columns.");
+      const body = table(box,["ID","Column / relation","Type","Before","After"]);
+      for (const col of columns) {
+        const before = diff.before.get(col), after = diff.after.get(col);
+        const row = add(body,"tr",after ? "" : "pruned");
+        add(row,"td","number",col);
+        columnLabel(row,definition(before || after,col));
+        for (const [id,absent] of [[before,"Added"],[after,"Pruned"]]) {
+          const cell = add(row,"td");
+          if (id) button(cell,"Scan #" + id,() => openColumns(id,col));
+          else add(cell,"span","badge " + (after ? "applied" : "rejected"),absent);
+        }
+      }
+    });
+  };
+  filter.onchange();
+}
+function columnsView(main) {
+  const pass = planContext();
+  const diff = pass.rule === "prune" && scanDifference(pass,walk(pass.before),walk(pass.after));
+  const bar = add(main,"div","title");
+  button(bar,"← Plan changes",() => render("plans"));
+  const n = nodes.get(focused)?.node;
+  if (diff) {
+    if (compareScans) {
+      if (n) button(bar,"Node #" + focused + " output",() => openColumns(focused));
+      return scanComparison(main,diff);
+    }
+    button(bar,scanSummary(diff),() => { compareScans = true; render("columns"); });
+  } else if (isPass(pass) && pass.rule === "prune") {
+    note(main,"Comparison needs two complete trees with unique scan column IDs (up to 500 nodes each). Use --trace-plans all to capture both.");
+  }
+  if (!n) return note(add(main,"div","box"),"Choose a node in Plan changes or record snapshots with --trace-plans all.");
+  const title = add(main,"div","title");
+  const text = add(title,"div","grow");
+  add(text,"h2","",n.kind + " #" + focused + " · " + count(n.columns.length) +
+    (n.columns.length === 1 ? " output column" : " output columns"));
+  const needed = n.needed_above && new Set(n.needed_above);
+  add(text,"p","muted",needed ?
+    count(needed.size) + " required above. Other columns can still be read here." :
+    "Columns follow output order. Select a definition or an input ID to trace its source.");
+  if (!n.columns.length) return note(add(main,"div","box"),"No output columns.");
+  if (!events[0].evidence.full) note(main,"Names and relations require --trace-full on private data.");
+  const box = add(main,"div","box schema");
+  const resolve = sourceResolver(pass);
+  columnPages(box,n.columns,n.columns.indexOf(pickedColumn),(columns,offset) => {
+    const headings = ["Pos.","ID","Column / relation","Type","Defined by"];
+    if (needed) headings.push("Required above");
+    const body = table(box,headings);
+    let missing = false;
+    for (const [i,col] of columns.entries()) {
+      const owner = definition(focused,col);
+      if (!owner?.field) missing = true;
+      const pruned = diff && diff.before.has(col) && !diff.after.has(col);
+      const row = add(body,"tr",col === pickedColumn ? "picked" : pruned ? "pruned" : "");
+      add(row,"td","muted",offset+i+1);
+      const id = add(row,"td","number",col);
+      if (pruned) add(id,"span","badge rejected","Pruned");
+      const cell = columnLabel(row,owner);
+      const link = add(row,"td");
+      if (owner) {
+        const caption = owner.n.kind + " #" + owner.id;
+        if (owner.id === focused) add(link,"span","muted",caption);
+        else button(link,caption,() => openColumns(owner.id,col));
+        sourceLinks(cell,owner,resolve);
+      } else add(link,"small","","Unknown");
+      if (needed) add(row,"td","",needed.has(col) ? "Yes" : "No");
+      if (col === pickedColumn) row.scrollIntoView?.({block:"nearest"});
+    }
+    if (missing) note(box,"Some definitions are unavailable in this older or incomplete trace.");
+  });
 }
 const letters = "ABCDEFGHIJKL";
 const joinKinds = ["INNER","LEFT","SEMI","ANTI","NULL ANTI","SINGLE","ONE-ROW","FULL","NULL MARK","MARK"];
