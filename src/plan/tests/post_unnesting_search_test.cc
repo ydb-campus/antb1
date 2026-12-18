@@ -5,6 +5,7 @@
 #include <format>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <variant>
@@ -1953,6 +1954,31 @@ TEST(PostUnnestingSearchTest, RetriesWhenOnlyOneReaderCanReorderASharedAggregate
     return event.rule == "select_producer" && event.reason == "structural" &&
            event.trial_id == lost->trial_id && event.event_id < lost->event_id;
   }));
+  const auto* protect = events.Find("protect", "retry");
+  ASSERT_NE(protect, nullptr);
+  EXPECT_EQ(protect->trial_id, lost->trial_id);
+  EXPECT_LT(protect->event_id, lost->event_id);
+  EXPECT_EQ(Metric(*protect, "previous"), 0);
+  EXPECT_EQ(Metric(*protect, "protected"), 2);
+  EXPECT_EQ(Metric(*protect, "lost_groups"), 1);
+  EXPECT_NE(Metric(*protect, "candidate"), Narrow<int64_t>(protect->node_id));
+  std::set<uint64_t> readers;
+  for (const auto& event : events.events) {
+    if (event.trial_id == lost->trial_id && event.rule == "protect_consumer") {
+      readers.insert(event.node_id);
+      EXPECT_EQ(event.reason, "no_reuse");
+      EXPECT_GT(Metric(event, "output_id"), 0);
+      EXPECT_GT(Metric(event, "producer"), 0);
+      EXPECT_LT(event.event_id, protect->event_id);
+    }
+  }
+  EXPECT_EQ(readers.size(), 2U);
+  const auto* kept = events.Find("protect", "reuse_preserved");
+  ASSERT_NE(kept, nullptr);
+  EXPECT_EQ(kept->trial_id, lost->trial_id + 1);
+  EXPECT_EQ(Metric(*kept, "protected"), 2);
+  EXPECT_EQ(kept->node_id, protect->node_id);
+  EXPECT_NE(events.Find("hold_estimate", "direct"), nullptr);
   ExpectSearchDiagnostics(events, trace, stats);
 }
 

@@ -1484,6 +1484,57 @@ TEST_F(SharedBuildsTest, UnionsFilteredLookupKeysAtTheSharedFactScan) {
       return ExecutePlan(optimized, facts);
     };
     facts->set_claimed_rows(20'000'000);
+    // Change only the claimed lookup size after optimization. The selected plan,
+    // input batches and both readers are identical on either side of the ratio gate.
+    const auto optimized = plan::BindAndOptimize(*parsed, catalog);
+    ASSERT_TRUE(optimized.ok()) << optimized.status();
+    const auto trace_lookup = [&](int64_t rows, std::string_view expected) {
+      bands->set_claimed_rows(rows);
+      struct Decisions final : plan::PlannerTraceSink {
+        std::vector<plan::TraceEvent> records;
+        void OnEvent(const plan::TraceEvent& event) override {
+          if (event.rule == "fact_filter" || event.rule == "lookup_keys") {
+            records.push_back(event);
+          }
+        }
+      } sink;
+      plan::PlannerTrace trace(sink);
+      trace.Start();
+      const auto physical = BuildPhysicalPlan(*optimized, nullptr, &trace);
+      trace.Finish(physical.ok());
+      ASSERT_TRUE(physical.ok()) << physical.status();
+      const auto found = std::ranges::find(sink.records, expected, &plan::TraceEvent::reason);
+      ASSERT_NE(found, sink.records.end()) << expected;
+      if (!filtered) {
+        EXPECT_EQ(found->rule, "lookup_keys");
+        EXPECT_TRUE(std::ranges::none_of(
+            sink.records, [](const auto& event) { return event.rule == "fact_filter"; }));
+        return;
+      }
+      EXPECT_EQ(found->rule, "fact_filter");
+      EXPECT_EQ(found->outcome,
+                rows == 312'500 ? plan::TraceOutcome::kApplied : plan::TraceOutcome::kRejected);
+      const auto expect = [&](std::string_view name, int64_t value) {
+        const auto fact = std::ranges::find(found->evidence, name, &plan::TraceNumber::key);
+        ASSERT_NE(fact, found->evidence.end());
+        EXPECT_EQ(fact->value, value);
+      };
+      expect("fact_rows", 20'000'000);
+      expect("lookup_rows", 2 * rows);
+      expect("min_ratio", 32);
+      expect("max_lookup_rows", 625'000);
+      EXPECT_NE(
+          std::ranges::find(sink.records, rows == 312'500 ? "union_distinct" : "fact_unchanged",
+                            &plan::TraceEvent::reason),
+          sink.records.end());
+    };
+    if (filtered) {
+      trace_lookup(312'500, "semi_join");
+      trace_lookup(312'501, "lookup_too_large");
+    } else {
+      trace_lookup(7, "requires_filtered_lookup");
+    }
+    bands->set_claimed_rows(7);
     const auto scanned_parts = Narrow<int>(facts->scanned_parts().size());
     const auto shared = execute();
     ASSERT_TRUE(shared.ok()) << shared.status();

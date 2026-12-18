@@ -919,6 +919,50 @@ TEST(OptimizerTest, PreservesSharedGroupingAcrossConsumerFilters) {
   }
 }
 
+TEST(OptimizerTest, SharingTrialIdentifiesTheReaderThatLeftTheGroup) {
+  Catalog catalog;
+  ASSERT_TRUE(catalog
+                  .Register("facts", std::make_shared<testing::FakeTable>(testing::AllTypesSchema(),
+                                                                          20'000'000))
+                  .ok());
+  constexpr std::string_view kQuery =
+      "WITH g AS (SELECT i16 AS k, COUNT(*) AS n FROM facts GROUP BY i16) "
+      "SELECT a.k, b.k, c.k FROM g a JOIN g b ON a.n=b.n JOIN g c ON b.n=c.n "
+      "WHERE a.k=4 AND b.k=4 AND c.k=5";
+  const auto baseline = testing::PlanSql(kQuery, catalog, DPccp());
+  ASSERT_TRUE(baseline.ok()) << baseline.status();
+  testing::TraceRecorder events;
+  PlannerTrace trace(events);
+  trace.Start();
+  trace.BeginAttempt();
+  auto options = DPccp();
+  options.trace = &trace;
+  const auto result = testing::PlanSql(kQuery, catalog, options);
+  trace.Finish(result.ok());
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_EQ(Explain(*result), Explain(*baseline));
+
+  // The first two readers still match after the trial. The third needs a different
+  // restriction. The optimizer protects all three to keep the original sharing.
+  const auto* retry = events.Find("protect", "retry");
+  ASSERT_NE(retry, nullptr);
+  EXPECT_EQ(retry->step, 12);
+  EXPECT_EQ(testing::Fact(*retry, "protected"), 3);
+  const auto* missing = events.Find("protect_consumer", "no_reuse");
+  ASSERT_NE(missing, nullptr);
+  EXPECT_EQ(missing->trial_id, retry->trial_id);
+  EXPECT_EQ(testing::Fact(*missing, "other_producer"), 0);
+  EXPECT_EQ(std::ranges::count_if(
+                events.events,
+                [&](const TraceEvent& e) {
+                  return e.trial_id == retry->trial_id && e.rule == "protect_consumer" &&
+                         e.reason == "split_group" && e.node_id != missing->node_id &&
+                         testing::Fact(e, "producer") == testing::Fact(*missing, "producer") &&
+                         testing::Fact(e, "other_producer").value_or(0) > 0;
+                }),
+            2);
+}
+
 TEST(OptimizerTest, PushesDifferentKeyFiltersWhenRepeatedAggregationIsTooSmallToShare) {
   const auto plan = Optimized(
       "WITH g AS (SELECT i64 AS k, COUNT(*) AS n FROM t GROUP BY i64) "
@@ -2743,7 +2787,28 @@ TEST(OptimizerTest, SharedKeyReachesEachUnionScanOnlyPastSafeArithmetic) {
     const auto plan = Optimized(*bound);
     const auto groups = SharedSubPlans(plan);
     ASSERT_FALSE(groups.empty());
-    const auto producer = SharedConsumerFilters(plan).Producer(groups.front());
+    testing::TraceRecorder sink;
+    PlannerTrace trace(sink, {.rule = "group_key_union"});
+    trace.Start();
+    const auto producer = SharedConsumerFilters(plan).Producer(groups.front(), &trace);
+    const auto id = trace.NodeId(producer);
+    trace.Finish(true);
+    const auto* pushed = sink.Find("group_key_union", "before_grouping");
+    ASSERT_NE(pushed, nullptr);
+    EXPECT_EQ(pushed->node_id, id);
+    EXPECT_EQ(testing::Fact(*pushed, "readers"), 2);
+    EXPECT_EQ(testing::Fact(*pushed, "distinct_values"), 3);
+    EXPECT_EQ(sink.Find("common_filter"), nullptr);
+    testing::TraceRecorder arithmetic;
+    PlannerTrace proofs(arithmetic, {.rule = "compute_domain"});
+    proofs.Start();
+    const auto checked = SharedConsumerFilters(plan).Producer(groups.front(), &proofs);
+    proofs.Finish(true);
+    ASSERT_NE(checked, nullptr);
+    const auto* proof = arithmetic.Find("compute_domain", last ? "sum_bounds" : "missing_bounds");
+    ASSERT_NE(proof, nullptr);
+    EXPECT_EQ(proof->outcome, last == 0 ? TraceOutcome::kApplied : TraceOutcome::kRejected);
+    EXPECT_EQ(arithmetic.Find("group_key_union"), nullptr);
     const auto* set = Find<SetOperationNode>(producer);
     ASSERT_NE(set, nullptr);
     ASSERT_EQ(set->inputs.size(), 2U);

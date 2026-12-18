@@ -80,6 +80,10 @@ physical planning and execution. Inspect the phase to distinguish them.
 | Why was a producer selected? | `sharing` | `result`, `bounds`, `compound`, `join`, `topn_build`, `select_producer` |
 | Could the readers use different filters? | `sharing` | `partition_candidate`, `partition_pruning`, `reader_parts`, `partition_scan`, `partition_budget` |
 | Was it safe to combine the readers? | `sharing` | `separate_states`, `exact_partitions`, `rollup`, `partition_order`, `ordered_output` |
+| Why did the optimizer retry a rewrite? | `sharing` | `hold_estimate`, `protect_consumer`, `protect`, `trial` |
+| Which reader filters reached the producer? | `sharing` | `reader_filter`, `group_key_union`, `push_group_key`, `common_filter` |
+| Why add a fact-side filter or combine periods? | `sharing` | `lookup_keys`, `fact_filter`, `compact_periods`, `period_lookup` |
+| Could a dimension lookup move after grouping? | `sharing` | `deferred_dimension`, `surrogate`, `dimension_join`, `keeps_partial` |
 | How did the physical tree differ? | `physical` | `scan_filters`, `pipeline`, `join_build`, `materialize`, `group_layout`, `operator` |
 | Why did the probe or build change? | `physical` | `pipeline_boundary`, `keep_build`, `build_right`, `build_order`, `build_payload`, `fusion` |
 | How were fields and parts eliminated? | `physical` | `part_predicate`, `scan_predicate`, `filter_placement`, `filter_only`, `late_gate` |
@@ -188,6 +192,43 @@ Use `--trace-rule select_producer` for just the verdicts and summary context. Th
 describe discovery in the optimizer and synchronous physical planner. A later execution retry can rebuild
 operators without repeating discovery events. Check `physical.materialize` and `runtime.local_retry` for
 the resulting implementation.
+
+### Follow a sharing retry
+
+Filter on `--trace-rule protect` to find retries. To investigate a particular trial, use `--trace decisions`
+without the rule filter and match `attempt_id` and `trial_id`. For example, step 15 can reorder one
+reader of a repeated aggregate while another reader must retain its order below a limit. The trial spans
+both search and pruning (steps 15 and 16), so the protection verdict after these steps has `step` zero.
+
+1. `hold_estimate` records whether the original group is worth keeping. A cached estimate reuses a previous
+   refinement without spending the remaining allowance again.
+2. `protect_consumer` identifies each affected reader and aggregate output. `no_reuse` means the output
+   has no surviving reusable group. `split_group` means the output still has a group but the old readers
+   no longer share one. `ambiguous_output` means the output IDs cannot establish reuse.
+3. In the losing trial, `protect` gives the original root, candidate, number of lost groups and protected
+   set sizes. `retry` grows the set before the next trial. If the set cannot grow, `restore_original`
+   discards the candidate. A later `reuse_preserved` belongs to the trial that retained reuse.
+4. Check `sharing.trial` and `planning.attempt` before treating any candidate as the winner.
+
+### Follow filters to a shared producer
+
+A bounded key restriction must cover every reader. For example, two readers restricted to overlapping
+sets of two keys can admit three distinct values before grouping. `reader_filter` explains which
+restrictions reach a reader, including those discarded at an unsafe filter. `group_key_union` shows
+the common slots and distinct counts without exposing literal values. `push_group_key` links the
+resulting producer. Inspect `rewrite.key_safety` and `rewrite.compute_domain` for intermediate checks.
+`common_filter` identifies comparisons shared by every reader that can run after grouping.
+
+A filtered lookup can also restrict the fact scan. Follow `lookup_keys` through the reader joins and
+compare `lookup_rows` with `max_lookup_rows` in `fact_filter`. With 20 million fact rows, the limit
+is 625,000 lookup rows across all readers. At that limit the planner can add a semi join. A larger
+lookup fails this check. For disjoint periods, `period_lookup` prices the additional join and
+`compact_periods` distinguishes routing by one period from carrying all lookup keys.
+
+When a lookup can move after aggregation, `surrogate` and `keeps_partial` explain the grouping and
+state checks. `dimension_join` checks the business keys and residuals. `deferred_dimension` with
+`guarded_lookup` links the original and candidate roots. The runtime guard must still verify uniqueness
+and any ordering requirement. Look for `runtime.guard` and `runtime.guard_retry` to see which plan ran.
 
 ### Follow a physical operator through execution
 

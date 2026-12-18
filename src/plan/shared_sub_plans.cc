@@ -1198,13 +1198,26 @@ bool SharedConsumerFilters::HasBoundedDomain(const Predicate& p) {
          });
 }
 
-LogicalNodePtr SharedConsumerFilters::Producer(const SharedSubPlan& group) const {
+LogicalNodePtr SharedConsumerFilters::Producer(const SharedSubPlan& group,
+                                               PlannerTrace* trace) const {
+  const bool explain = trace != nullptr && trace->WantsDecision("common_filter");
   if (group.combined_producer) {
+    if (explain) {
+      trace->Decision(
+          "sharing", "common_filter", TraceOutcome::kSkipped, "combined_producer",
+          {{"node_id", trace->NodeId(group.combined_producer)}, {"readers", group.members.size()}});
+    }
     return group.combined_producer;
   }
   const auto& widest = group.members[group.widest];
   const auto ids = OutputIds(*widest);
   if (group.columns.size() != group.members.size()) {
+    if (explain) {
+      trace->Decision("sharing", "common_filter", TraceOutcome::kRejected, "map_count",
+                      {{"node_id", trace->NodeId(widest)},
+                       {"readers", group.members.size()},
+                       {"maps", group.columns.size()}});
+    }
     return widest;
   }
   std::vector<std::vector<Predicate>> readers;
@@ -1212,18 +1225,33 @@ LogicalNodePtr SharedConsumerFilters::Producer(const SharedSubPlan& group) const
   for (std::size_t i = 0; i < group.members.size(); ++i) {
     const auto& member = group.members[i];
     const auto& mapping = group.columns[i];
-    if (mapping.size() != OutputIds(*member).size() || std::ranges::any_of(mapping, [&](int pos) {
+    const auto width = OutputIds(*member).size();
+    if (mapping.size() != width || std::ranges::any_of(mapping, [&](int pos) {
           return pos < 0 || std::cmp_greater_equal(pos, ids.size());
         })) {
+      if (explain) {
+        trace->Decision("sharing", "common_filter", TraceOutcome::kRejected,
+                        mapping.size() != width ? "map_width" : "invalid_slot",
+                        {{"node_id", trace->NodeId(member)},
+                         {"reader", i},
+                         {"width", width},
+                         {"mapped", mapping.size()},
+                         {"producer_width", ids.size()}});
+      }
       return widest;
     }
-    readers.push_back(ReaderPredicates(member.get()));
+    readers.push_back(ReaderPredicates(member, trace));
   }
   std::optional<Predicate> applied;
-  auto producer = GroupKeyProducer(group, readers, applied);
-  producer = JoinKeyProducer(group, producer);
+  auto producer = GroupKeyProducer(group, readers, applied, trace);
+  producer = JoinKeyProducer(group, producer, trace);
   const auto size = SharedAggregateSize(producer);
   if (!size || size->grouped == nullptr || size->window) {
+    if (explain) {
+      trace->Decision("sharing", "common_filter", TraceOutcome::kRejected,
+                      size && size->window ? "window" : "not_grouped",
+                      {{"node_id", trace->NodeId(producer)}, {"readers", readers.size()}});
+    }
     return producer;
   }
 
@@ -1233,21 +1261,44 @@ LogicalNodePtr SharedConsumerFilters::Producer(const SharedSubPlan& group) const
   for (std::size_t i = 0; i < readers.size(); ++i) {
     std::vector<Predicate> mapped;
     const auto reader_ids = OutputIds(*group.members[i]);
+    const auto record = [&](TraceOutcome outcome, std::string_view reason, int slot = -1,
+                            int position = -1, const Predicate* comparison = nullptr) {
+      if (explain) {
+        trace->Decision("sharing", "common_filter", outcome, reason,
+                        {{"node_id", trace->NodeId(group.members[i])},
+                         {"producer_node_id", trace->NodeId(producer)},
+                         {"reader", i},
+                         {"predicates", readers[i].size()},
+                         {"slot", slot},
+                         {"producer_slot", position},
+                         {"comparison", comparison ? static_cast<int>(comparison->op) : -1}});
+      }
+    };
     for (const auto& predicate : readers[i]) {
-      if (predicate.kind != Predicate::Kind::kCompare || !predicate.column || predicate.other ||
-          !ReadsSlot(*predicate.column, reader_ids) ||
-          predicate.column->type != predicate.constant.type ||
-          !std::holds_alternative<Int128>(predicate.constant.value)) {
+      if (predicate.kind != Predicate::Kind::kCompare || !predicate.column || predicate.other) {
+        record(TraceOutcome::kSkipped, "not_literal_comparison");
         continue;
       }
-      const int position = group.columns[i][static_cast<std::size_t>(predicate.column->index)];
+      const auto slot = predicate.column->index;
+      if (!ReadsSlot(*predicate.column, reader_ids)) {
+        record(TraceOutcome::kRejected, "stale_slot", slot);
+        continue;
+      }
+      if (predicate.column->type != predicate.constant.type ||
+          !std::holds_alternative<Int128>(predicate.constant.value)) {
+        record(TraceOutcome::kRejected, "incompatible_literal", slot);
+        continue;
+      }
+      const int position = group.columns[i][static_cast<std::size_t>(slot)];
       const auto id = ids[static_cast<std::size_t>(position)];
       if (applied && applied->column && predicate.op == CompareOp::kEq &&
           applied->column->id == id && applied->column->index == position &&
           applied->values.size() == 1 &&
           applied->values.front().value == predicate.constant.value) {
+        record(TraceOutcome::kSkipped, "already_pushed", slot, position, &predicate);
         continue;
       }
+      record(TraceOutcome::kApplied, "mapped", slot, position, &predicate);
       Predicate comparison = predicate;
       comparison.column->index = position;
       comparison.column->id = id;
@@ -1257,24 +1308,40 @@ LogicalNodePtr SharedConsumerFilters::Producer(const SharedSubPlan& group) const
       common = std::move(mapped);
     } else {
       std::erase_if(common, [&](const Predicate& p) {
-        return !std::ranges::any_of(mapped, [&](const Predicate& q) {
+        const bool matches = std::ranges::any_of(mapped, [&](const Predicate& q) {
           return p.column->index == q.column->index && p.column->type == q.column->type &&
                  p.op == q.op && p.constant.value == q.constant.value;
         });
+        if (!matches) {
+          record(TraceOutcome::kRejected, "comparison_not_shared", -1, p.column->index, &p);
+        }
+        return !matches;
       });
     }
     if (common.empty()) {
+      record(TraceOutcome::kRejected,
+             readers[i].empty() ? "no_reader_predicates" : "no_common_comparison");
       return producer;
     }
   }
-  return std::make_shared<const LogicalNode>(
+  auto filtered = std::make_shared<const LogicalNode>(
       FilterNode{.input = std::move(producer), .predicates = std::move(common)});
+  if (explain) {
+    const auto& filter = std::get<FilterNode>(*filtered);
+    trace->Decision("sharing", "common_filter", TraceOutcome::kApplied, "after_grouping",
+                    {{"node_id", trace->NodeId(filtered)},
+                     {"input_node_id", trace->NodeId(filter.input)},
+                     {"readers", readers.size()},
+                     {"predicates", filter.predicates.size()}});
+  }
+  return filtered;
 }
 
 LogicalNodePtr SharedConsumerFilters::GroupKeyProducer(
     const SharedSubPlan& group, const std::vector<std::vector<Predicate>>& readers,
-    std::optional<Predicate>& applied) {
+    std::optional<Predicate>& applied, PlannerTrace* trace) {
   const auto& widest = group.members[group.widest];
+  const bool explain = trace != nullptr && trace->WantsDecision("group_key_union");
   // Intersect the constrained output positions across readers, unioning their allowed values.
   // Map by origin-derived producer position: every reference has its own ids and projection.
   using Domains = std::map<int, std::set<Int128>>;
@@ -1283,8 +1350,27 @@ LogicalNodePtr SharedConsumerFilters::GroupKeyProducer(
   for (std::size_t i = 0; i < group.members.size(); ++i) {
     const auto ids = OutputIds(*group.members[i]);
     Domains local;
+    const auto record = [&](TraceOutcome outcome, std::string_view reason, int position = -1,
+                            std::size_t count = 0, int slot = -1) {
+      if (explain) {
+        trace->Decision("sharing", "group_key_union", outcome, reason,
+                        {{"node_id", trace->NodeId(group.members[i])},
+                         {"producer_node_id", trace->NodeId(widest)},
+                         {"reader", i},
+                         {"slot", slot},
+                         {"producer_slot", position},
+                         {"distinct_values", count},
+                         {"max_values", kMaxSharedFilterValues}});
+      }
+    };
     for (const Predicate& p : readers[i]) {
-      if (!HasBoundedDomain(p) || !p.column || !ReadsSlot(*p.column, ids)) {
+      if (!HasBoundedDomain(p) || !p.column) {
+        record(TraceOutcome::kSkipped,
+               p.op != CompareOp::kEq ? "not_equality" : "unsupported_domain");
+        continue;
+      }
+      if (!ReadsSlot(*p.column, ids)) {
+        record(TraceOutcome::kRejected, "stale_slot");
         continue;
       }
       const auto& column = *p.column;
@@ -1294,6 +1380,7 @@ LogicalNodePtr SharedConsumerFilters::GroupKeyProducer(
       }
       if (p.kind == Predicate::Kind::kCompare) {
         local[position] = {std::get<Int128>(p.constant.value)};
+        record(TraceOutcome::kApplied, "equality", position, 1, column.index);
       } else {
         auto& values = local[position];
         // All predicates of this reader are conjuncts, so its shortest list suffices.
@@ -1302,20 +1389,36 @@ LogicalNodePtr SharedConsumerFilters::GroupKeyProducer(
           for (const auto& v : p.values) {
             values.insert(std::get<Int128>(v.value));
           }
+          record(TraceOutcome::kApplied, "in_list", position, values.size(), column.index);
+        } else {
+          record(TraceOutcome::kSkipped, "shorter_or_equal_list", position, values.size(),
+                 column.index);
         }
       }
     }
     if (i == 0) {
       common = std::move(local);
     } else {
-      std::erase_if(common, [&](const auto& entry) { return !local.contains(entry.first); });
+      std::erase_if(common, [&](const auto& entry) {
+        const bool absent = !local.contains(entry.first);
+        if (absent) {
+          record(TraceOutcome::kRejected, "unrestricted_slot", entry.first);
+        }
+        return absent;
+      });
       for (auto& [pos, values] : common) {
         values.merge(local.at(pos));
       }
-      std::erase_if(common,
-                    [](const auto& entry) { return entry.second.size() > kMaxSharedFilterValues; });
+      std::erase_if(common, [&](const auto& entry) {
+        const bool over_limit = entry.second.size() > kMaxSharedFilterValues;
+        record(over_limit ? TraceOutcome::kRejected : TraceOutcome::kApplied,
+               over_limit ? "too_many_values" : "merged", entry.first, entry.second.size());
+        return over_limit;
+      });
     }
     if (common.empty()) {
+      record(TraceOutcome::kRejected,
+             readers[i].empty() ? "no_reader_predicates" : "no_common_key");
       return widest;
     }
   }
@@ -1325,7 +1428,19 @@ LogicalNodePtr SharedConsumerFilters::GroupKeyProducer(
     for (const Int128 v : values) {
       combined.values.push_back(Constant{.type = column.type, .value = v});
     }
-    auto filtered = PushGroupKey(widest, combined);
+    auto filtered = PushGroupKey(widest, combined, trace);
+    if (explain) {
+      const bool pushed = filtered != widest;
+      trace->Decision("sharing", "group_key_union",
+                      pushed ? TraceOutcome::kApplied : TraceOutcome::kRejected,
+                      pushed ? "before_grouping" : "push_blocked",
+                      {{"node_id", trace->NodeId(filtered)},
+                       {"input_node_id", trace->NodeId(widest)},
+                       {"readers", readers.size()},
+                       {"producer_slot", pos},
+                       {"distinct_values", values.size()},
+                       {"max_values", kMaxSharedFilterValues}});
+    }
     if (filtered != widest) {
       applied = std::move(combined);
       return filtered;

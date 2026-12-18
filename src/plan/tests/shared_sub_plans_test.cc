@@ -2233,6 +2233,137 @@ TEST(SharedSubPlansTest, CompactsOnlyCompatibleFilteredPeriodReaders) {
       filters.CompactPeriods(SharedSubPlan{.combined_producer = branch.daily}).has_value());
 }
 
+TEST(SharedSubPlansTest, TraceDistinguishesPeriodRoutingFromCarryingLookupKeys) {
+  using enum PeriodVariant;
+  struct Case {
+    PeriodVariant first;
+    PeriodVariant second;
+    std::string_view skipped;
+  };
+  constexpr int kPeriod = 741'093;
+  for (const auto& test :
+       {Case{.first = kDefault, .second = kAlias, .skipped = {}},
+        Case{.first = kAddressJoin, .second = kAddressJoin, .skipped = {}},
+        Case{.first = kDefault, .second = kDifferentYear, .skipped = "different_fixed_key"},
+        Case{.first = kDefault, .second = kYearRange, .skipped = "missing_fixed_key"},
+        Case{.first = kDateKey, .second = kDateKey, .skipped = "unsupported_route_type"}}) {
+    SCOPED_TRACE(test.skipped);
+    const auto first = MakePeriodBranch(100, kPeriod, test.first);
+    const auto second = MakePeriodBranch(200, kPeriod + 1, test.second);
+    const SharedConsumerFilters filters(
+        {.root = Node(UnionAllNode{.inputs = {first.reader, second.reader}}), .output = {}});
+    const SharedSubPlan shared{.members = {first.daily, second.daily},
+                               .columns = {{0, 1, 2}, {0, 1, 2}}};
+    const auto baseline = filters.CompactPeriods(shared);
+    testing::TraceRecorder events;
+    PlannerTrace trace(events);
+    trace.Start();
+    const auto result = filters.CompactPeriods(shared, &trace);
+    if (!baseline || !result) {
+      FAIL() << "expected both calls to compact the same periods";
+    }
+    const auto producer = trace.NodeId(result->combined_producer);
+    trace.Finish(true);
+    EXPECT_EQ(result->columns, baseline->columns);
+    EXPECT_EQ(result->members, baseline->members);
+    const bool routed = test.skipped.empty();
+    if (!routed) {
+      const auto* skipped = events.Find("compact_periods", test.skipped);
+      ASSERT_NE(skipped, nullptr);
+      EXPECT_EQ(skipped->outcome, TraceOutcome::kSkipped);
+    }
+    const auto* compact =
+        events.Find("compact_periods", routed ? "route_period" : "carry_lookup_keys");
+    ASSERT_NE(compact, nullptr);
+    EXPECT_EQ(compact->outcome, TraceOutcome::kApplied);
+    EXPECT_EQ(testing::Fact(*compact, "producer_id"), Narrow<int64_t>(producer));
+    EXPECT_EQ(testing::Fact(*compact, "reader_predicates"), 2);
+    EXPECT_EQ(testing::Fact(*compact, "fixed_keys"), routed ? 1 : 0);
+    EXPECT_EQ(testing::Fact(*compact, "lookup_width"), routed ? 2 : 3);
+    const bool address = test.first == kAddressJoin;
+    const auto* lookup =
+        events.Find("period_lookup", address ? "join_below_address" : "join_before_grouping");
+    ASSERT_NE(lookup, nullptr);
+    EXPECT_EQ(testing::Fact(*lookup, "lookup_rows"), 200);
+    EXPECT_EQ(testing::Fact(*lookup, "route"), routed ? 1 : 0);
+    const auto* restore = std::get_if<ProjectNode>(result->combined_producer.get());
+    ASSERT_EQ(restore != nullptr, routed);
+    const auto& group = std::get<GroupAggregateNode>(
+        *(restore != nullptr ? restore->input : result->combined_producer));
+    const auto& input = std::get<JoinNode>(*group.input);
+    const auto& join = address ? std::get<JoinNode>(*input.left) : input;
+    EXPECT_TRUE(join.shared_group_prefilter);
+    EXPECT_EQ(join.routes_periods, routed);
+    for (const auto& event : events.events) {
+      for (const auto& fact : event.evidence) {
+        EXPECT_NE(fact.value, kPeriod);
+        EXPECT_NE(fact.value, kPeriod + 1);
+      }
+    }
+  }
+}
+
+TEST(SharedSubPlansTest, TraceIdentifiesIncompatiblePeriodReadersAndLookupCosts) {
+  using enum PeriodVariant;
+  struct Case {
+    PeriodVariant variant;
+    std::string_view reason;
+    std::string_view detail;
+  };
+  for (const auto& test :
+       {Case{.variant = kSamePeriod, .reason = "no_disjoint_period", .detail = "periods_overlap"},
+        Case{.variant = kRangeOnly,
+             .reason = "no_disjoint_period",
+             .detail = "missing_period_equality"},
+        Case{.variant = kDifferentGroupingSource, .reason = "different_group_slots", .detail = {}},
+        Case{.variant = kSmallPeriod, .reason = "different_group_types", .detail = {}},
+        Case{.variant = kNoRegroup, .reason = "invalid_regroup", .detail = {}},
+        Case{.variant = kApproximateSum, .reason = "unsafe_subtotal", .detail = {}},
+        Case{.variant = kUnknownLookup, .reason = "unproved_filtered_lookup", .detail = {}},
+        Case{.variant = kLookupRowsOverflow, .reason = "lookup_rows_overflow", .detail = {}}}) {
+    SCOPED_TRACE(test.reason);
+    const auto first = MakePeriodBranch(100, 1, kDefault);
+    const auto second = MakePeriodBranch(200, 2, test.variant);
+    const SharedConsumerFilters filters(
+        {.root = Node(UnionAllNode{.inputs = {first.reader, second.reader}}), .output = {}});
+    const SharedSubPlan shared{.members = {first.daily, second.daily},
+                               .columns = {{0, 1, 2}, {0, 1, 2}}};
+    testing::TraceRecorder events;
+    PlannerTrace trace(events);
+    trace.Start();
+    EXPECT_FALSE(filters.CompactPeriods(shared, &trace));
+    trace.Finish(true);
+    const auto* rejected = events.Find("compact_periods", test.reason);
+    ASSERT_NE(rejected, nullptr);
+    EXPECT_EQ(rejected->outcome, TraceOutcome::kRejected);
+    EXPECT_EQ(testing::Fact(*rejected, "readers"), 2);
+    if (test.detail.empty()) {
+      EXPECT_EQ(testing::Fact(*rejected, "reader"), 1);
+    } else {
+      EXPECT_NE(events.Find("compact_periods", test.detail), nullptr);
+    }
+    EXPECT_EQ(events.Find("period_lookup"), nullptr);
+  }
+  const auto first = MakePeriodBranch(100, 1, kSmallFact);
+  const auto second = MakePeriodBranch(200, 2, kSmallFact);
+  const SharedConsumerFilters filters(
+      {.root = Node(UnionAllNode{.inputs = {first.reader, second.reader}}), .output = {}});
+  const SharedSubPlan shared{.members = {first.daily, second.daily},
+                             .columns = {{0, 1, 2}, {0, 1, 2}}};
+  testing::TraceRecorder events;
+  PlannerTrace trace(events, {.rule = "period_lookup"});
+  trace.Start();
+  EXPECT_FALSE(filters.CompactPeriods(shared, &trace));
+  trace.Finish(true);
+  EXPECT_EQ(events.Find("compact_periods"), nullptr);
+  const auto* lookup = events.Find("period_lookup", "lookup_too_large");
+  ASSERT_NE(lookup, nullptr);
+  EXPECT_EQ(lookup->outcome, TraceOutcome::kRejected);
+  EXPECT_EQ(testing::Fact(*lookup, "fact_rows"), 500);
+  EXPECT_EQ(testing::Fact(*lookup, "lookup_rows"), 200);
+  EXPECT_EQ(testing::Fact(*lookup, "min_ratio"), 32);
+}
+
 TEST(SharedSubPlansTest, LeavesPeriodReadersIndependentWhenNoColumnIdsRemain) {
   const auto first = MakePeriodBranch(100, 1, PeriodVariant::kDefault);
   const auto second =
@@ -2290,10 +2421,103 @@ TEST(SharedSubPlansTest, MapsSharedHavingToTheProducerCountSlot) {
   EXPECT_EQ(SharedConsumerFilters({.root = with_compute, .output = {}}).Producer(shared), left);
   for (const int invalid : {-1, 2}) {
     shared.columns[1][1] = invalid;
-    EXPECT_EQ(filters.Producer(shared), left);
+    testing::TraceRecorder sink;
+    PlannerTrace trace(sink);
+    trace.Start();
+    EXPECT_EQ(filters.Producer(shared, &trace), left);
+    trace.Finish(true);
+    const auto* blocked = sink.Find("common_filter", "invalid_slot");
+    ASSERT_NE(blocked, nullptr);
+    EXPECT_EQ(testing::Fact(*blocked, "reader"), 1);
+    EXPECT_EQ(sink.Find("group_key_union"), nullptr);
   }
   shared.columns[1].pop_back();
   EXPECT_EQ(filters.Producer(shared), left);
+}
+
+TEST(SharedFilterTraceTest, CommonFilterRequiresTheSameMappedComparisonInEveryReader) {
+  const auto left = Grouped("t", 10);
+  const auto right = Grouped("t", 20);
+  const SharedSubPlan shared{.members = {left, right}, .columns = {{0, 1}, {0, 1}}};
+  const auto reader = [](const LogicalNodePtr& group, int bound) {
+    const Predicate having{.column = BoundColumn{.index = 1, .id = OutputIds(*group).back()},
+                           .op = CompareOp::kGe,
+                           .constant = {.type = LogicalType::kBigInt, .value = Int128{bound}}};
+    return Node(FilterNode{.input = group, .predicates = {having}});
+  };
+  for (const bool same : {true, false}) {
+    SCOPED_TRACE(same);
+    const auto root = JoinedOnFirst(reader(left, 924718), reader(right, same ? 924718 : 924719));
+    const SharedConsumerFilters filters({.root = root, .output = {}});
+    testing::TraceRecorder sink;
+    PlannerTrace trace(sink, {.rule = "common_filter"});
+    trace.Start();
+    const auto producer = filters.Producer(shared, &trace);
+    const auto id = trace.NodeId(producer);
+    trace.Finish(true);
+    EXPECT_EQ(std::holds_alternative<FilterNode>(*producer), same);
+    EXPECT_EQ(sink.Find("group_key_union"), nullptr);
+    const auto* mapped = sink.Find("common_filter", "mapped");
+    ASSERT_NE(mapped, nullptr);
+    EXPECT_EQ(testing::Fact(*mapped, "slot"), 1);
+    EXPECT_EQ(testing::Fact(*mapped, "producer_slot"), 1);
+    EXPECT_EQ(testing::Fact(*mapped, "comparison"), std::to_underlying(CompareOp::kGe));
+    const auto* result =
+        sink.Find("common_filter", same ? "after_grouping" : "comparison_not_shared");
+    ASSERT_NE(result, nullptr);
+    EXPECT_EQ(result->phase, "sharing");
+    EXPECT_EQ(result->outcome, same ? TraceOutcome::kApplied : TraceOutcome::kRejected);
+    if (same) {
+      EXPECT_EQ(result->node_id, id);
+      EXPECT_EQ(testing::Fact(*result, "predicates"), 1);
+      EXPECT_EQ(testing::Fact(*result, "readers"), 2);
+    } else {
+      EXPECT_EQ(testing::Fact(*result, "reader"), 1);
+      EXPECT_EQ(testing::Fact(*result, "producer_slot"), 1);
+      EXPECT_EQ(producer, left);
+    }
+    for (const auto& event : sink.events) {
+      for (const auto& fact : event.evidence) {
+        EXPECT_NE(fact.value, 924718);
+        EXPECT_NE(fact.value, 924719);
+      }
+    }
+  }
+}
+
+TEST(SharedFilterTraceTest, LimitsTheDistinctUnionOfReaderKeysBeforeGrouping) {
+  const auto left = Grouped("t", 10);
+  const auto right = Grouped("t", 20);
+  const SharedSubPlan shared{.members = {left, right}, .columns = {{0, 1}, {0, 1}}};
+  const auto reader = [](const LogicalNodePtr& group, int start) {
+    Predicate keys{.kind = Predicate::Kind::kIn,
+                   .column = BoundColumn{.id = OutputIds(*group).front()}};
+    for (int i = 0; i < 5; ++i) {
+      keys.values.push_back({.type = LogicalType::kBigInt, .value = Int128{start + i}});
+    }
+    return Node(FilterNode{.input = group, .predicates = {keys}});
+  };
+  for (const bool overlaps : {true, false}) {
+    SCOPED_TRACE(overlaps);
+    const auto root = JoinedOnFirst(reader(left, 1000), reader(right, overlaps ? 1004 : 1005));
+    const SharedConsumerFilters filters({.root = root, .output = {}});
+    testing::TraceRecorder sink;
+    PlannerTrace trace(sink);
+    trace.Start();
+    const auto producer = filters.Producer(shared, &trace);
+    trace.Finish(true);
+    EXPECT_EQ(producer != left, overlaps);
+    const auto* merged = sink.Find("group_key_union", overlaps ? "merged" : "too_many_values");
+    ASSERT_NE(merged, nullptr);
+    EXPECT_EQ(merged->phase, "sharing");
+    EXPECT_EQ(merged->outcome, overlaps ? TraceOutcome::kApplied : TraceOutcome::kRejected);
+    EXPECT_EQ(testing::Fact(*merged, "reader"), 1);
+    EXPECT_EQ(testing::Fact(*merged, "producer_slot"), 0);
+    EXPECT_EQ(testing::Fact(*merged, "distinct_values"), overlaps ? 9 : 10);
+    EXPECT_EQ(testing::Fact(*merged, "max_values"), 9);
+    EXPECT_EQ(sink.Find("group_key_union", "before_grouping") != nullptr, overlaps);
+    EXPECT_EQ(sink.Find("common_filter", "after_grouping"), nullptr);
+  }
 }
 
 TEST(SharedSubPlansTest, MapsOnlyAliasesOfAGroupingKeyToTheUnderlyingScan) {
@@ -2349,7 +2573,16 @@ TEST(SharedSubPlansTest, MapsOnlyAliasesOfAGroupingKeyToTheUnderlyingScan) {
   }
   const auto same_key =
       JoinedOnFirst(reader(left, 30, 4, Alias::kGroupKey), reader(right, 40, 4, Alias::kGroupKey));
-  const auto producer = SharedConsumerFilters({.root = same_key, .output = {}}).Producer(shared);
+  testing::TraceRecorder sink;
+  PlannerTrace trace(sink);
+  trace.Start();
+  const auto producer =
+      SharedConsumerFilters({.root = same_key, .output = {}}).Producer(shared, &trace);
+  trace.Finish(true);
+  const auto* skipped = sink.Find("common_filter", "already_pushed");
+  ASSERT_NE(skipped, nullptr);
+  EXPECT_EQ(skipped->outcome, TraceOutcome::kSkipped);
+  EXPECT_EQ(testing::Fact(*skipped, "producer_slot"), 0);
   const auto* group = std::get_if<GroupAggregateNode>(producer.get());
   ASSERT_NE(group, nullptr);
   const auto* below = std::get_if<FilterNode>(group->input.get());
@@ -2378,7 +2611,21 @@ TEST(SharedSubPlansTest, PreservesTheSlotOfAProjectedKeyInsideTheProducer) {
     const auto right = member(20, stale);
     const SharedSubPlan shared{.members = {left, right}, .columns = {{0}, {0}}};
     const auto root = JoinedOnFirst(reader(left, 3), reader(right, 7));
-    EXPECT_EQ(SharedConsumerFilters({.root = root, .output = {}}).Producer(shared) == left, stale);
+    testing::TraceRecorder events;
+    PlannerTrace trace(events);
+    trace.Start();
+    const auto producer =
+        SharedConsumerFilters({.root = root, .output = {}}).Producer(shared, &trace);
+    const auto result_id = trace.NodeId(producer);
+    trace.Finish(true);
+    EXPECT_EQ(producer == left, stale);
+    const auto* decision =
+        events.Find("push_group_key", stale ? "no_group_crossed" : "below_group");
+    ASSERT_NE(decision, nullptr);
+    EXPECT_EQ(testing::Fact(*decision, "producer"), Narrow<int64_t>(result_id));
+    EXPECT_EQ(testing::Fact(*decision, "values"), 2);
+    EXPECT_EQ(testing::Fact(*decision, "group_keys"), stale ? 0 : 1);
+    EXPECT_NE(events.Find("key_safety", stale ? "unmapped_projection" : "group_key"), nullptr);
   }
 }
 
@@ -2420,8 +2667,18 @@ TEST(SharedSubPlansTest, KeepsLowerReaderRestrictionsOnlyAfterTheirSelectionWasM
         .span = {}};
     const auto b = Node(FilterNode{.input = middle, .predicates = {mixed}, .span = {}});
     const auto root = JoinedOnFirst(a, b);
-    const auto producer = SharedConsumerFilters({.root = root, .output = {}}).Producer(shared);
+    testing::TraceRecorder events;
+    PlannerTrace trace(events, {.rule = "reader_filter"});
+    trace.Start();
+    const auto producer =
+        SharedConsumerFilters({.root = root, .output = {}}).Producer(shared, &trace);
+    trace.Finish(true);
     EXPECT_EQ(producer == left, middle == selected);
+    const auto* barrier = events.Find("reader_filter", "unsafe_filter");
+    ASSERT_NE(barrier, nullptr);
+    EXPECT_EQ(testing::Fact(*barrier, "retained"), middle == selected ? 0 : 1);
+    EXPECT_EQ(testing::Fact(*barrier, "discarded"), middle == selected ? 1 : 0);
+    EXPECT_EQ(events.Find("push_group_key"), nullptr);
   }
 }
 
@@ -2438,8 +2695,14 @@ TEST(SharedSubPlansTest, EveryUseOfTheGroupedOutputMustHaveASafeKeyRestriction) 
   const auto b = Node(FilterNode{.input = right, .predicates = {key_filter(right, 9)}, .span = {}});
   // The same grouped node also feeds an unfiltered branch of this plan DAG.
   const auto with_third_reader = JoinedOnFirst(a, JoinedOnFirst(b, right));
-  EXPECT_EQ(SharedConsumerFilters({.root = with_third_reader, .output = {}}).Producer(shared),
-            left);
+  testing::TraceRecorder events;
+  PlannerTrace trace(events);
+  trace.Start();
+  EXPECT_EQ(
+      SharedConsumerFilters({.root = with_third_reader, .output = {}}).Producer(shared, &trace),
+      left);
+  trace.Finish(true);
+  EXPECT_NE(events.Find("reader_filter", "multiple_parents"), nullptr);
 
   // A range between columns of different types has no same-type comparison proof.
   // Both conjuncts evaluate on the entire batch regardless of their written order.

@@ -78,19 +78,23 @@ bool FitsSharedOrderedOutput(const LogicalPlan& plan, PlannerTrace* trace = null
 class SharedConsumerFilters {
  public:
   explicit SharedConsumerFilters(const LogicalPlan& plan);
-  [[nodiscard]] LogicalNodePtr Producer(const SharedSubPlan& group) const;
-  [[nodiscard]] std::optional<SharedSubPlan> CompactPeriods(const SharedSubPlan& group) const;
+  [[nodiscard]] LogicalNodePtr Producer(const SharedSubPlan& group,
+                                        PlannerTrace* trace = nullptr) const;
+  [[nodiscard]] std::optional<SharedSubPlan> CompactPeriods(const SharedSubPlan& group,
+                                                            PlannerTrace* trace = nullptr) const;
 
  private:
   static bool HasBoundedDomain(const Predicate& predicate);
   // Returns safe literal comparisons and bounded domains. Check HasBoundedDomain before
   // interpreting a predicate as an equality or IN list for group-key pushdown.
-  std::vector<Predicate> ReaderPredicates(const LogicalNode* member) const;
+  std::vector<Predicate> ReaderPredicates(const LogicalNodePtr& member, PlannerTrace* trace) const;
   static LogicalNodePtr GroupKeyProducer(const SharedSubPlan& group,
                                          const std::vector<std::vector<Predicate>>& readers,
-                                         std::optional<Predicate>& applied);
-  static LogicalNodePtr PushGroupKey(const LogicalNodePtr& producer, const Predicate& predicate);
-  LogicalNodePtr JoinKeyProducer(const SharedSubPlan& group, const LogicalNodePtr& producer) const;
+                                         std::optional<Predicate>& applied, PlannerTrace* trace);
+  static LogicalNodePtr PushGroupKey(const LogicalNodePtr& producer, const Predicate& predicate,
+                                     PlannerTrace* trace);
+  LogicalNodePtr JoinKeyProducer(const SharedSubPlan& group, const LogicalNodePtr& producer,
+                                 PlannerTrace* trace) const;
   LogicalNodePtr root_;
   std::unordered_map<const LogicalNode*, const LogicalNode*> parents_;
 };
