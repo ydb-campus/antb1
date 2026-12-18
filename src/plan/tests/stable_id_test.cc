@@ -269,8 +269,7 @@ TEST(StableIdTest, DuplicateTargetsRequireUniqueAnchorAndVerifiedInputPath) {
 }
 
 TEST(StableIdTest, PathRegistrationSurvivesMetadataCountConversion) {
-  const auto table = testing::MakeCatalog().Find("ok");
-  const Catalog catalog([&](const std::string&) { return table; });
+  const Catalog catalog([](const std::string&) { return testing::MakeCatalog().Find("ok"); });
   const auto plan = testing::PlanSql("SELECT COUNT(*) FROM 'items.parquet'", catalog);
   ASSERT_TRUE(plan.ok()) << plan.status();
   ASSERT_TRUE(std::holds_alternative<RowCountNode>(*plan->root));
