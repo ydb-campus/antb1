@@ -436,9 +436,10 @@ and `replan_tree` to distinguish a fresh DPccp plan from reuse of a saved tree.
 
 Use `--trace decisions` with `explain --analyze` to see the scan through final file validation.
 Group `storage` events by `table_id` within one statement try. Aliases of the same registered table
-share an ID. Each direct path open gets a fresh ID. For registered tables, `override` replays the
-default matches against the already registered schema. It adds no file reads. Field, leaf, file
-and part indexes start at zero. A part of `-1` denotes a check without a single row group.
+share an ID. Each direct path open gets a fresh ID. For registered tables, `override` reports
+`registered_match` for each matching field in the existing schema, without reading the file.
+For a path, `reopen` records a requested override and `reopen_failed` reports a failed reopen.
+Field, leaf, file and part indexes start at zero. A part of `-1` denotes a check without a single row group.
 
 1. Check `range_stats` and `distinct_stats` before interpreting a pruning or cost estimate.
    The reasons distinguish missing metadata from a rejected bound or hint. Neither rule prints
@@ -448,7 +449,8 @@ and part indexes start at zero. A part of `-1` denotes a check without a single 
    exposed by Arrow from a proof using encoding metadata. `read_strategy` reports batch choices
    such as skipping payload columns when no rows pass, emitting positions or mapping values.
 3. Check `validation` for the first footer comparison, reuse of a validated version, a version
-   change and the final check. The outcome records failures without file paths or OS errors.
+   change and the final check. A failed open reports `open_file` during a scan or `final_open_file`
+   during final validation. Neither includes file paths or OS errors.
 
 Planning observations keep the scope of the lookup. During execution each table buffers up to
 128 distinct selected observations per drain. Identical observations share an `occurrences` count.

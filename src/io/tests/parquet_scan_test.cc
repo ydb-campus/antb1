@@ -12,6 +12,7 @@
 #include <numeric>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -551,6 +552,26 @@ TEST_F(ParquetScanTest, ConvertsToTheEngineView) {
     EXPECT_TRUE(schema.field(i)->type()->Equals(*engine_types[static_cast<std::size_t>(i)]))
         << i << ": " << schema.field(i)->type()->ToString();
   }
+  // Field order and output slots differ. Large strings need new offsets and both day
+  // columns reach DATE, but only the unsigned one requires a value conversion.
+  TraceRecorder sink;
+  plan::PlannerTrace trace(sink, {.rule = "projection"});
+  trace.Start();
+  const auto traced = (*table)->WithTrace(std::make_shared<plan::StorageTrace>(trace, 1));
+  const auto projection = Scan(*traced, {3, 4, 1, 2}, 1);
+  ASSERT_NE(projection.table, nullptr);
+  trace.Finish(true);
+  std::vector<std::string_view> conversions;
+  for (const auto& event : sink.events) {
+    if (event.rule == "projection") {
+      EXPECT_EQ(Fact(event, "slot"), conversions.size());
+      conversions.push_back(event.reason);
+    }
+  }
+  EXPECT_EQ(conversions, (std::vector<std::string_view>{"uint16_to_date32", "view",
+                                                        "large_to_binary", "large_to_binary"}));
+  EXPECT_EQ(Bytes(*projection.table, 2), strings);
+  EXPECT_EQ(Bytes(*projection.table, 3), strings);
   for (const int64_t batch_size : {int64_t{1}, int64_t{3}, int64_t{64}}) {
     const Scanned s = Scan(**table, {0, 1, 2, 3, 4, 5, 6, 7}, batch_size);
     ASSERT_NE(s.table, nullptr);
@@ -650,6 +671,25 @@ TEST_F(ParquetScanTest, ReadsEveryDecimalStorage) {
         }
         EXPECT_FALSE(plan::FromArrow(*schema.field(5)->type()).ok())
             << "a 40-digit decimal stays unsupported";
+        TraceRecorder sink;
+        plan::PlannerTrace trace(sink, {.rule = "projection"});
+        trace.Start();
+        const auto traced = (*table)->WithTrace(std::make_shared<plan::StorageTrace>(trace, 1));
+        const auto projection = Scan(*traced, {0, 3, 4}, 2);
+        ASSERT_NE(projection.table, nullptr);
+        trace.Finish(true);
+        EXPECT_EQ(Texts(*projection.table, 0), expected[0]);
+        EXPECT_EQ(Texts(*projection.table, 1), expected[3]);
+        EXPECT_EQ(Texts(*projection.table, 2), expected[4]);
+        const auto* narrow = sink.Find("projection", "to_decimal64");
+        ASSERT_NE(narrow, nullptr);
+        EXPECT_EQ(Fact(*narrow, "engine_type"), arrow::Type::DECIMAL64);
+        if (store_schema) {
+          const auto* wide_result = sink.Find("projection", "to_decimal128");
+          ASSERT_NE(wide_result, nullptr);
+          EXPECT_EQ(Fact(*wide_result, "storage_type"), arrow::Type::DECIMAL256);
+          EXPECT_EQ(Fact(*wide_result, "engine_type"), arrow::Type::DECIMAL128);
+        }
         for (const int64_t batch_size : {int64_t{1}, int64_t{3}}) {
           const Scanned s = Scan(**table, {0, 1, 2, 3, 4}, batch_size);
           ASSERT_NE(s.table, nullptr);
@@ -912,6 +952,46 @@ TEST_F(ParquetScanTest, ScanContextFinishesOnlyUsedFilesWithTheCurrentPool) {
   ASSERT_TRUE(status.ok()) << status.ToString();
   EXPECT_EQ(finish_pool.total_bytes_allocated(), footer_bytes);
   EXPECT_EQ(finish_pool.bytes_allocated(), 0);
+}
+
+TEST_F(ParquetScanTest, FailedFinalOpenIsSeparateFromAFirstOpenAndAnUnusedFile) {
+  const auto used = WriteNumbers("used.parquet", 0, 4, 2);
+  const auto unused = WriteNumbers("unused.parquet", 0, 2, 2);
+  TraceRecorder sink;
+  plan::PlannerTrace trace(sink, {.rule = "validation"});
+  trace.Start();
+  auto source = ParquetTable::Open({unused, used});
+  ASSERT_TRUE(source.ok()) << source.status();
+  const auto table = (*source)->WithTrace(std::make_shared<plan::StorageTrace>(trace, 1));
+  auto context = std::make_shared<plan::ScanContext>();
+  auto* pool = arrow::default_memory_pool();
+  {
+    auto part = table->ScanPart(1, {}, 2, pool, context);
+    ASSERT_TRUE(part.ok()) << part.status();
+    EXPECT_EQ(CountRows(**part), 2);
+  }
+  ASSERT_TRUE(fs::remove(used));
+  ASSERT_TRUE(fs::remove(unused));
+  EXPECT_TRUE(context->Finish(pool).IsIOError());
+  auto all = table->Scan({}, 2, pool);
+  ASSERT_TRUE(all.ok()) << all.status();
+  std::shared_ptr<arrow::RecordBatch> batch;
+  EXPECT_TRUE((*all)->ReadNext(&batch).IsIOError());
+  trace.Finish(false);
+  const auto* skip = sink.Find("validation", "unused_file");
+  ASSERT_NE(skip, nullptr);
+  EXPECT_EQ(skip->outcome, plan::TraceOutcome::kSkipped);
+  EXPECT_EQ(Fact(*skip, "file"), 0);
+  const auto* final_open = sink.Find("validation", "final_open_file");
+  ASSERT_NE(final_open, nullptr);
+  EXPECT_EQ(final_open->outcome, plan::TraceOutcome::kFailed);
+  EXPECT_EQ(Fact(*final_open, "file"), 1);
+  EXPECT_EQ(Fact(*final_open, "part"), -1);
+  const auto* initial = sink.Find("validation", "open_file");
+  ASSERT_NE(initial, nullptr);
+  EXPECT_EQ(initial->outcome, plan::TraceOutcome::kFailed);
+  EXPECT_EQ(Fact(*initial, "file"), 0);
+  EXPECT_EQ(Fact(*initial, "part"), -1);
 }
 
 TEST_F(ParquetScanTest, ScanContextFinishPartsValidateIndividualFiles) {

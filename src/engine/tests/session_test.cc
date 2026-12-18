@@ -316,7 +316,7 @@ TEST_F(SessionTest, TracesOnlyReferencedTablesAndKeepsRegistrationOutsideTheStat
       EXPECT_EQ(event.run_id, 0U);
       ids.push_back(TraceValue(event, "table_id"));
       if (TraceValue(event, "default_index") == 0) {
-        EXPECT_EQ(event.reason, "reopen");
+        EXPECT_EQ(event.reason, ids.back() == 1 ? "registered_match" : "reopen");
         EXPECT_EQ(TraceValue(event, "field"), 1);
       } else {
         EXPECT_EQ(event.reason, "missing_field");
@@ -332,6 +332,35 @@ TEST_F(SessionTest, TracesOnlyReferencedTablesAndKeepsRegistrationOutsideTheStat
     ASSERT_TRUE(session->Execute("SELECT * FROM t", nullptr, nullptr, &restricted).ok());
     EXPECT_EQ(std::ranges::count(sink.events, "storage", &plan::TraceEvent::phase), 0);
   }
+}
+
+TEST_F(SessionTest, APathInARepeatedCteKeepsEachOpenIdentifiable) {
+  auto session = Session::Make().ValueOrDie();
+  const auto sql = std::format(
+      "WITH source AS (SELECT AdvEngineID AS k FROM '{}') "
+      "SELECT a.k FROM source a JOIN source b ON a.k = b.k",
+      path_);
+  SessionTrace sink;
+  plan::PlannerTrace trace(sink);
+  const auto profile = session->ExplainAnalyze(sql, &trace);
+  ASSERT_TRUE(profile.ok()) << profile.status();
+  EXPECT_EQ(profile->rows, 10);
+  int64_t opened = 0;
+  bool validated = false;
+  for (const auto& event : sink.events) {
+    if (event.phase != "storage") {
+      continue;
+    }
+    const auto id = TraceValue(event, "table_id");
+    if (event.rule == "override") {
+      ++opened;
+      EXPECT_EQ(id, opened);
+    }
+    EXPECT_GT(id, 0);
+    EXPECT_LE(id, opened);
+    validated |= event.rule == "validation" && event.reason == "final_footer";
+  }
+  EXPECT_TRUE(validated);
 }
 
 TEST_F(SessionTest, TracesEveryCaseInsensitiveMatchEvenWhenReopeningFails) {
@@ -2770,6 +2799,18 @@ void CheckConditionalPreaggregationRetry(const fs::path& directory, const std::s
   if (tied_order) {
     EXPECT_TRUE(sink.Has("execution", "replan_tree", "original") ||
                 sink.Has("execution", "replan_tree", "rewritten"));
+  }
+  // The first drain fails after scanning. Each run must publish its own storage evidence
+  // before the terminal run event, including the failed attempt before a DPccp replan.
+  std::map<uint64_t, bool> scanned;
+  for (const auto& event : sink.events) {
+    if (event.phase == "storage" && event.rule == "validation") {
+      scanned[event.run_id] = true;
+    }
+    if (event.phase == "execution" && event.rule == "run" &&
+        (event.reason == "out_of_memory" || event.reason == "completed")) {
+      EXPECT_TRUE(scanned[event.run_id]) << event.run_id;
+    }
   }
   EXPECT_TRUE(sink.Has("execution", "run", "completed"));
 }

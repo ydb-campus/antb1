@@ -1305,6 +1305,19 @@ TEST_F(ParquetFilterErrorsTest, ReadableLeavesAndRequests) {
   EXPECT_FALSE(ok(-1, arrow::int32(), arrow::int32()));
   EXPECT_FALSE(ok(metadata->num_columns(), arrow::int32(), arrow::int32()));
 
+  // Identify precisely which decimal property prevents decoding without rescaling.
+  const auto rejection = [&](int leaf, const auto& storage, const auto& engine) {
+    std::string_view reason;
+    EXPECT_FALSE(FilteredColumnOf(*metadata, leaf, *storage, *engine, &reason).has_value());
+    return reason;
+  };
+  EXPECT_EQ(rejection(0, arrow::int32(), arrow::decimal64(9, 2)), "decimal_storage");
+  EXPECT_EQ(rejection(0, arrow::decimal32(9, 2), arrow::decimal64(9, 3)),
+            "decimal_precision_or_scale");
+  EXPECT_EQ(rejection(4, arrow::decimal128(9, 2), arrow::decimal64(9, 2)), "decimal_non_integer");
+  EXPECT_EQ(rejection(5, arrow::int32(), arrow::int32()), "nested_or_repeated");
+  EXPECT_EQ(rejection(1, arrow::int32(), arrow::int32()), "incompatible_encoding");
+
   // MakeFilteredScan: one row group, filter columns among the scanned fields, each once.
   const auto keep = std::vector<Predicate>{[](const Value&) { return true; }};
   const std::optional<FilteredColumn> readable =

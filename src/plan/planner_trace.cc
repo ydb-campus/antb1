@@ -338,6 +338,8 @@ void StorageTrace::BeginDrain() {
 }
 
 void StorageTrace::EndDrain(PlannerTrace& trace) {
+  // The recorder stays in the same attempt and run throughout Drain. Publish before
+  // closing that scope, including on failure, so a retry cannot inherit these choices.
   trace_ = &trace;
   for (auto& decision : choices_.decisions) {
     Emit(std::move(decision));

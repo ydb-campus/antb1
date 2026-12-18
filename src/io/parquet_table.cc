@@ -869,7 +869,7 @@ std::optional<Int128> IntegerOf(const arrow::Scalar& scalar) {
 arrow::Result<std::shared_ptr<arrow::io::ReadableFile>> OpenSegmentFile(const Segment& segment,
                                                                         arrow::MemoryPool* pool,
                                                                         bool final_check) {
-  std::string_view reason = "open_file";
+  std::string_view reason = final_check ? "final_open_file" : "open_file";
   const auto validate = [&] -> arrow::Result<std::shared_ptr<arrow::io::ReadableFile>> {
     ARROW_ASSIGN_OR_RAISE(auto input, arrow::io::ReadableFile::Open(segment.path, pool));
     if (segment.validation == nullptr) {
@@ -1068,44 +1068,49 @@ std::optional<plan::PartStats> ParquetTable::part_stats(int64_t part, int field)
     }
   }
   const Part& p = parts_[Narrow<std::size_t>(part)];
-  try {
-    const auto chunk = metadata_[p.file]->RowGroup(p.row_group)->ColumnChunk(leaf);
-    const std::shared_ptr<parquet::Statistics> stats = chunk->statistics();
-    // statistics() is null when there are none or the writer is known to get them wrong.
-    if (stats == nullptr) {
-      return result("no_statistics");
+  // Finish reading the metadata before tracing so a trace failure cannot invalidate a bound.
+  const auto read = [&] -> std::pair<std::string_view, std::optional<plan::PartStats>> {
+    try {
+      const auto chunk = metadata_[p.file]->RowGroup(p.row_group)->ColumnChunk(leaf);
+      const std::shared_ptr<parquet::Statistics> stats = chunk->statistics();
+      // statistics() is null when there are none or the writer is known to get them wrong.
+      if (stats == nullptr) {
+        return {"no_statistics", std::nullopt};
+      }
+      if (!stats->HasNullCount()) {
+        return {"missing_null_count", std::nullopt};
+      }
+      plan::PartStats out{.min = std::nullopt,
+                          .max = std::nullopt,
+                          .null_count = stats->null_count(),
+                          .rows = p.rows};
+      if (out.null_count >= out.rows) {
+        return {"all_null", out};
+      }
+      std::shared_ptr<arrow::Scalar> min;
+      std::shared_ptr<arrow::Scalar> max;
+      if (!stats->HasMinMax()) {
+        return {"missing_bounds", std::nullopt};
+      }
+      if (!parquet::arrow::StatisticsAsScalars(*stats, &min, &max).ok()) {
+        return {"unreadable_bounds", std::nullopt};
+      }
+      out.min = IntegerOf(*min);
+      out.max = IntegerOf(*max);
+      // Without both (or with min above max, which no valid file has) the part is never skipped.
+      if (!out.min || !out.max) {
+        return {"unsupported_bounds", std::nullopt};
+      }
+      if (*out.min > *out.max) {
+        return {"reversed_bounds", std::nullopt};
+      }
+      return {"valid_bounds", out};
+    } catch (const std::exception&) {
+      return {"metadata_error", std::nullopt};  // no usable statistics: never skip
     }
-    if (!stats->HasNullCount()) {
-      return result("missing_null_count");
-    }
-    plan::PartStats out{.min = std::nullopt,
-                        .max = std::nullopt,
-                        .null_count = stats->null_count(),
-                        .rows = p.rows};
-    if (out.null_count >= out.rows) {
-      return result("all_null", out);
-    }
-    std::shared_ptr<arrow::Scalar> min;
-    std::shared_ptr<arrow::Scalar> max;
-    if (!stats->HasMinMax()) {
-      return result("missing_bounds");
-    }
-    if (!parquet::arrow::StatisticsAsScalars(*stats, &min, &max).ok()) {
-      return result("unreadable_bounds");
-    }
-    out.min = IntegerOf(*min);
-    out.max = IntegerOf(*max);
-    // Without both (or with min above max, which no valid file has) the part is never skipped.
-    if (!out.min || !out.max) {
-      return result("unsupported_bounds");
-    }
-    if (*out.min > *out.max) {
-      return result("reversed_bounds");
-    }
-    return result("valid_bounds", out);
-  } catch (const std::exception&) {
-    return result("metadata_error");  // no usable statistics: never skip
-  }
+  };
+  const auto [reason, stats] = read();
+  return result(reason, stats);
 }
 
 std::optional<int64_t> ParquetTable::part_distinct_count(int64_t part, int field) const {
@@ -1126,24 +1131,28 @@ std::optional<int64_t> ParquetTable::part_distinct_count(int64_t part, int field
     return result("nested_field");  // no single column chunk
   }
   const Part& p = parts_[Narrow<std::size_t>(part)];
-  try {
-    const std::shared_ptr<parquet::Statistics> stats =
-        metadata_[p.file]->RowGroup(p.row_group)->ColumnChunk(leaf)->statistics();
-    // statistics() is null when there are none or the writer is known to get them wrong.
-    if (stats == nullptr) {
-      return result("no_statistics");
+  const auto read = [&] -> std::pair<std::string_view, std::optional<int64_t>> {
+    try {
+      const std::shared_ptr<parquet::Statistics> stats =
+          metadata_[p.file]->RowGroup(p.row_group)->ColumnChunk(leaf)->statistics();
+      // statistics() is null when there are none or the writer is known to get them wrong.
+      if (stats == nullptr) {
+        return {"no_statistics", std::nullopt};
+      }
+      if (!stats->HasDistinctCount()) {
+        return {"missing_distinct_count", std::nullopt};
+      }
+      const int64_t count = stats->distinct_count();
+      if (count < 0) {
+        return {"invalid_distinct_count", std::nullopt};
+      }
+      return {"recorded_distinct_count", count};
+    } catch (const std::exception&) {
+      return {"metadata_error", std::nullopt};  // no usable statistics: no hint
     }
-    if (!stats->HasDistinctCount()) {
-      return result("missing_distinct_count");
-    }
-    const int64_t count = stats->distinct_count();
-    if (count < 0) {
-      return result("invalid_distinct_count");
-    }
-    return result("recorded_distinct_count", count);
-  } catch (const std::exception&) {
-    return result("metadata_error");  // no usable statistics: no hint
-  }
+  };
+  const auto [reason, count] = read();
+  return result(reason, count);
 }
 
 arrow::Result<std::unique_ptr<arrow::RecordBatchReader>> ParquetTable::DoScanPart(

@@ -458,8 +458,8 @@ survived. In particular, check `sharing.trial` and `planning.attempt` before ass
 
 | Site | Source | Rules | Status | Decision and remaining gap |
 | --- | --- | --- | --- | --- |
-| io.override | engine/session.cc#TableOptions | storage.override | covered | Reports each default by index, the matched field and target type, or a missing field or no defaults. Matches require a reopen. |
-| io.projection | io/parquet_table.cc#MakeScan | storage.projection | covered | Maps output slots to fields and leaf columns, with conversion and type information, predicate-only columns and row-count-only scans. |
+| io.override | engine/session.cc#TableOptions | storage.override | covered | Reports every matched field and target type, missing fields and absent defaults. Distinguishes registration matches from path reopen requests and failures. |
+| io.projection | io/parquet_table.cc#OpenFile | storage.projection | covered | OpenFile and DoScanPartFiltered map output slots to fields and leaf columns, with conversion and type information, predicate-only columns and row-count-only scans. |
 | io.range_stats | io/parquet_table.cc#part_stats | storage.range_stats | covered | Explains usable bounds and all-null parts, missing statistics, unsafe decimal storage and invalid or unreadable bounds without exposing extrema. |
 | io.distinct_stats | io/parquet_table.cc#part_distinct_count | storage.distinct_stats | covered | Distinguishes available hints from missing, invalid or unusable metadata without emitting distinct values. |
 | io.part_pruning | exec/part_pruning.cc#PartMayMatch | physical.part_predicate | covered | Identifies the part, predicate and field, missing statistics or the first condition that rules out the part without exposing extrema. |

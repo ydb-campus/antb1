@@ -42,7 +42,7 @@ using Clock = std::chrono::steady_clock;
 using plan::TraceOutcome;
 
 io::ParquetTableOptions TableOptions(const SessionOptions& options, const io::ParquetTable& probe,
-                                     plan::StorageTrace* trace = nullptr) {
+                                     plan::StorageTrace* trace = nullptr, bool registered = false) {
   io::ParquetTableOptions table_options;
   const bool report = trace != nullptr && trace->WantsDecision("override");
   if (report && options.default_overrides.empty()) {
@@ -63,7 +63,7 @@ io::ParquetTableOptions TableOptions(const SessionOptions& options, const io::Pa
         break;
       }
       trace->Decision(
-          "storage", "override", TraceOutcome::kApplied, "reopen",
+          "storage", "override", TraceOutcome::kApplied, registered ? "registered_match" : "reopen",
           {{"default_index", i}, {"field", field}, {"target_type", std::to_underlying(type.id())}});
     }
     if (report && !present) {
@@ -120,7 +120,7 @@ class StorageTables {
             // Registration preceded the statement. Replay just the name matches against
             // the unchanged field names, without opening a file or reading its footer.
             if (storage->WantsDecision("override")) {
-              TableOptions(session.options(), *original, storage.get());
+              TableOptions(session.options(), *original, storage.get(), /*registered=*/true);
             }
             view = original->WithTrace(storage);
           }
