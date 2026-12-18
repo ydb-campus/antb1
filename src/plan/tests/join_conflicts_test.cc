@@ -13,9 +13,11 @@
 
 #include "antb1/plan/join_kind.h"
 #include "antb1/plan/logical_plan.h"
+#include "antb1/plan/planner_trace.h"
 
 #include "../join_graph.h"
 #include "../join_region.h"
+#include "trace_test_util.h"
 
 namespace antb1::plan {
 namespace {
@@ -495,6 +497,133 @@ TEST(JoinConflictsTest, UnreferencedSideAnchorsBothItsOwnEdgeAndLaterImplication
   EXPECT_EQ(rules[1].left, kA | kB);
   EXPECT_EQ(rules[2].left, kA | kB | kC);
   EXPECT_FALSE(rules[2].Applies(kA | kC, kD));
+}
+
+TEST(JoinConflictsTest, TraceExplainsLeftNullRejectionAndTransitiveEndpointClosure) {
+  for (const bool null_equal : {false, true}) {
+    JoinRegion region;
+    Add(region, JoinKind::kLeft, kA, kB, kA, kB);
+    Add(region, JoinKind::kLeft, kA | kB, kC, kB, kC, null_equal);
+    Add(region, JoinKind::kInner, kA | kB | kC, kD, kC, kD);
+    const auto baseline = DetectJoinConflicts(region);
+    testing::TraceRecorder events;
+    PlannerTrace trace(events);
+    trace.Start();
+    trace.SetRegion(3);
+    const auto rules = DetectJoinConflicts(region, &trace);
+    EXPECT_EQ(rules[1].Applies(kB, kC, 1, &trace), !null_equal);
+    trace.Finish(true);
+    EXPECT_EQ(rules[1].left, baseline[1].left);
+    EXPECT_EQ(rules[2].left, baseline[2].left);
+    EXPECT_EQ(events.Find("orientation"), nullptr);
+    const auto* proof =
+        events.Find("rotation", null_equal ? "left_null_rejection_unproved" : "left_null_rejected");
+    ASSERT_NE(proof, nullptr);
+    EXPECT_EQ(proof->region_id, 3U);
+    EXPECT_EQ(proof->outcome, null_equal ? TraceOutcome::kRejected : TraceOutcome::kApplied);
+    EXPECT_EQ(testing::Fact(*proof, "operator"), 1);
+    EXPECT_EQ(testing::Fact(*proof, "descendant"), 0);
+    EXPECT_EQ(testing::Fact(*proof, "predicate"), null_equal ? -1 : 2);
+    // C needs B, then B needs A. The second implication fires on the next pass.
+    EXPECT_TRUE(std::ranges::any_of(events.events, [](const TraceEvent& event) {
+      return event.rule == "eligibility" && event.reason == "expand" &&
+             testing::Fact(event, "operator") == 2 &&
+             testing::Fact(event, "previous") == (kB | kC | kD) &&
+             testing::Fact(event, "eligible") == (kA | kB | kC | kD);
+    }));
+    EXPECT_NE(events.Find("eligibility", "absorbed"), nullptr);
+    EXPECT_TRUE(rules[2].conflicts.empty());
+  }
+}
+
+TEST(JoinConflictsTest, TraceDistinguishesStrictFullAndLookupRotationRestrictions) {
+  for (const auto lower :
+       {JoinKind::kFull, JoinKind::kMark, JoinKind::kNullAwareAnti, JoinKind::kSingle}) {
+    JoinRegion region;
+    Add(region, lower, kA, kB, kA, kB);
+    Add(region, lower == JoinKind::kFull ? JoinKind::kFull : JoinKind::kLeft, kA | kB, kC, kA, kC);
+    Add(region, JoinKind::kInner, kA | kB | kC, kD, kA, kD);
+    testing::TraceRecorder events;
+    PlannerTrace trace(events, {.rule = "rotation"});
+    trace.Start();
+    const auto rules = DetectJoinConflicts(region, &trace);
+    trace.Finish(true);
+    const bool full = lower == JoinKind::kFull;
+    EXPECT_EQ(rules[1].Applies(kA, kC), full);
+    const auto* blocked =
+        events.Find("rotation", full ? "strict_full_pair_required" : "lookup_requires_inner");
+    ASSERT_NE(blocked, nullptr);
+    EXPECT_EQ(blocked->outcome, TraceOutcome::kRejected);
+    EXPECT_EQ(testing::Fact(*blocked, "descendant_kind"), std::to_underlying(lower));
+    EXPECT_NE(events.Find("rotation", full ? "strict_full_pair" : "left_exchange"), nullptr);
+    EXPECT_EQ(events.Find("eligibility"), nullptr);
+  }
+}
+
+TEST(JoinConflictsTest, TraceFollowsScalarAnchorsUntilAConsumerAndKeepsFullIntact) {
+  constexpr auto kF = JoinVertex(5);
+  JoinRegion region;
+  Add(region, JoinKind::kInner, kA, kB, kA, kB);
+  Add(region, JoinKind::kOneRow, kA | kB, kC, 0, 0);
+  Add(region, JoinKind::kFull, kD, kE, kD, kE);
+  Add(region, JoinKind::kInner, kA | kB | kC, kD | kE, kA, kD);
+  Add(region, JoinKind::kInner, kA | kB | kC | kD | kE, kF, kA, kF, false, kC);
+  testing::TraceRecorder events;
+  PlannerTrace trace(events, {.level = TraceLevel::kSearch});
+  trace.Start();
+  const auto rules = DetectJoinConflicts(region, &trace);
+  const auto& scalar = rules[1];
+  EXPECT_TRUE(scalar.Applies(kA, kC, 1, &trace));
+  EXPECT_TRUE(scalar.Applies(kD | kE, kC, 1, &trace));
+  EXPECT_FALSE(scalar.Applies(kD, kC, 1, &trace));
+  EXPECT_FALSE(scalar.Applies(kB, kC | kD, 1, &trace));
+  trace.Finish(true);
+  EXPECT_EQ(scalar.anchors, DetectJoinConflicts(region)[1].anchors);
+  EXPECT_NE(events.Find("one_row_anchor", "split_inner"), nullptr);
+  EXPECT_NE(events.Find("one_row_anchor", "independent_parent"), nullptr);
+  const auto* blocked = events.Find("one_row_anchor", "scalar_consumer");
+  ASSERT_NE(blocked, nullptr);
+  EXPECT_EQ(testing::Fact(*blocked, "other"), 4);
+  EXPECT_EQ(testing::Fact(*blocked, "anchor"), kF);
+  const auto* intact = events.Find("one_row_anchor", "cannot_split_subtree");
+  ASSERT_NE(intact, nullptr);
+  EXPECT_EQ(testing::Fact(*intact, "anchor"), kD | kE);
+  EXPECT_NE(events.Find("orientation", "missing_anchor"), nullptr);
+  EXPECT_NE(events.Find("orientation", "fixed_right"), nullptr);
+}
+
+TEST(JoinConflictsTest, SearchTraceNamesFirstUnmetImplicationForThisOrientation) {
+  JoinRegion region;
+  Add(region, JoinKind::kInner, kA, kB, kA, kB);
+  Add(region, JoinKind::kLeft, kA | kB, kC, kB, kC);
+  Add(region, JoinKind::kInner, kA | kB | kC, kD, kA, kD);
+  testing::TraceRecorder events;
+  PlannerTrace trace(events, {.level = TraceLevel::kSearch, .region_id = 4});
+  trace.Start();
+  const auto rules = DetectJoinConflicts(region, &trace);
+  EXPECT_FALSE(rules.back().Applies(kA | kC, kD, 2, &trace));
+  EXPECT_EQ(events.Find("orientation"), nullptr);
+  trace.SetRegion(4);
+  const auto traced = DetectJoinConflicts(region, &trace);
+  const auto& rule = traced.back();
+  EXPECT_FALSE(rule.Applies(kA | kC, kD, 2, &trace));
+  EXPECT_TRUE(rule.Applies(kA | kB | kC, kD, 2, &trace));
+  EXPECT_FALSE(rule.Applies(kD, kA, 2, &trace));
+  EXPECT_FALSE(rule.Applies(kD | kA, kD, 2, &trace));
+  trace.Finish(true);
+  EXPECT_NE(events.Find("eligibility", "conditional"), nullptr);
+  EXPECT_NE(events.Find("orientation", "overlap"), nullptr);
+  EXPECT_NE(events.Find("orientation", "missing_right"), nullptr);
+  const auto* failed = events.Find("orientation", "unsatisfied_implication");
+  ASSERT_NE(failed, nullptr);
+  EXPECT_EQ(failed->region_id, 4U);
+  EXPECT_EQ(failed->outcome, TraceOutcome::kRejected);
+  EXPECT_EQ(testing::Fact(*failed, "operator"), 2);
+  EXPECT_EQ(testing::Fact(*failed, "trigger"), kC);
+  EXPECT_EQ(testing::Fact(*failed, "required"), kB);
+  const auto* accepted = events.Find("orientation", "eligible");
+  ASSERT_NE(accepted, nullptr);
+  EXPECT_EQ(testing::Fact(*accepted, "anchor"), kA);
 }
 
 }  // namespace

@@ -758,11 +758,11 @@ struct Search {
             reject("missing_input");
             continue;
           }
-          const bool reversed = !rule.Applies(a, b);
+          const bool reversed = !rule.Applies(a, b, i, trace);
           // A logical FULL swap reorients the keys. Executable still
           // requires a right build, now on the opposite input.
           const bool commutes = op.kind == JoinKind::kInner || op.kind == JoinKind::kFull;
-          if (reversed && (!commutes || !rule.Applies(b, a))) {
+          if (reversed && (!commutes || !rule.Applies(b, a, i, trace))) {
             reject("ineligible_orientation");
             continue;
           }
@@ -917,7 +917,8 @@ struct Winner {
 DirectedJoinResult SearchDirectedJoins(const LogicalNodePtr& root, RowEstimates& estimates,
                                        int64_t build_side_ratio, DPhypLimits limits) {
   JoinSearchReason reason{};
-  const auto region = ExtractJoinRegion(root, JoinRegionMode::kDirected, nullptr, &reason);
+  const auto region =
+      ExtractJoinRegion(root, JoinRegionMode::kDirected, nullptr, &reason, estimates.trace());
   if (!region) {
     return {.root = root, .reason = reason};
   }
@@ -925,7 +926,8 @@ DirectedJoinResult SearchDirectedJoins(const LogicalNodePtr& root, RowEstimates&
           region->joins, [](const RegionJoin& op) { return op.node().kind == JoinKind::kInner; })) {
     return {.root = root, .reason = JoinSearchReason::kUnsupportedJoinShape};
   }
-  return SearchDirectedRegion(root, *region, estimates, build_side_ratio, limits);
+  return SearchDirectedRegion(root, *region, estimates, build_side_ratio, limits,
+                              estimates.trace());
 }
 
 DirectedJoinResult SearchDirectedRegion(const LogicalNodePtr& root, const JoinRegion& region,
@@ -937,7 +939,8 @@ DirectedJoinResult SearchDirectedRegion(const LogicalNodePtr& root, const JoinRe
   if (!inputs) {
     return result;
   }
-  Problem problem{.region = region, .inputs = *inputs, .eligibility = DetectJoinConflicts(region)};
+  Problem problem{
+      .region = region, .inputs = *inputs, .eligibility = DetectJoinConflicts(region, trace)};
   result.reason = problem.Prepare(trace);
   if (result.reason != JoinSearchReason::kNone) {
     return result;

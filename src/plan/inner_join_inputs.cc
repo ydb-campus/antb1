@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <bit>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <set>
@@ -71,25 +72,62 @@ struct InputBuilder {
   JoinSearchReason& reason;
   PlannerTrace* trace;
   ScanFilterMode filters = ScanFilterMode::kStrongest;
+  std::size_t input = 0;
   InnerInputs out;
   std::set<ColumnId> keys;
   std::vector<ColumnId> reads;
 
-  bool Reject(JoinSearchReason why) {
-    reason = why;
-    return false;
+  // Use the same input ordinal below a compute or a scalar aggregate. The
+  // node and slot identify the local proof within that input.
+  bool InputSafety(const LogicalNodePtr& node, JoinSearchReason why, std::string_view detail = {},
+                   std::optional<std::size_t> slot = {}, ColumnId column = kNoColumnId) {
+    const bool safe = why == JoinSearchReason::kNone;
+    if (trace != nullptr && trace->WantsDecision("input_safety")) {
+      trace->Decision("dphyp", "input_safety",
+                      safe ? TraceOutcome::kApplied : TraceOutcome::kRejected,
+                      detail.empty() ? JoinSearchReasonName(why) : detail,
+                      {{"node_id", trace->NodeId(node)},
+                       {"input", input},
+                       {"slot", slot ? Narrow<int64_t>(*slot) : -1},
+                       {"column", std::to_underlying(column)}});
+    }
+    if (!safe) {
+      reason = why;
+    }
+    return safe;
   }
 
-  bool Scan(const ScanNode& scan, const LogicalNode& filtered) {
+  bool ScalarProof(const LogicalNodePtr& node, JoinSearchReason why, std::string_view detail = {},
+                   std::optional<std::size_t> slot = {}, ColumnId column = kNoColumnId,
+                   std::optional<AggKind> aggregate = {}) {
+    const bool safe = why == JoinSearchReason::kNone;
+    if (trace != nullptr && trace->WantsDecision("scalar_proof")) {
+      trace->Decision("dphyp", "scalar_proof",
+                      safe ? TraceOutcome::kApplied : TraceOutcome::kRejected,
+                      detail.empty() ? JoinSearchReasonName(why) : detail,
+                      {{"node_id", trace->NodeId(node)},
+                       {"input", input},
+                       {"slot", slot ? Narrow<int64_t>(*slot) : -1},
+                       {"column", std::to_underlying(column)},
+                       {"aggregate", aggregate ? std::to_underlying(*aggregate) : -1}});
+    }
+    if (!safe) {
+      reason = why;
+    }
+    return safe;
+  }
+
+  bool Scan(const ScanNode& scan, const LogicalNode& filtered, const LogicalNodePtr& node) {
     if (!scan.table || scan.fields.size() != scan.ids.size()) {
-      return Reject(JoinSearchReason::kInvalidScan);
+      return InputSafety(node, JoinSearchReason::kInvalidScan,
+                         !scan.table ? "missing_table" : "field_count_mismatch");
     }
     const auto& schema = scan.table->schema();
     const auto rows = scan.table->exact_row_count();
     for (std::size_t i = 0; i < scan.ids.size(); ++i) {
       const int field = scan.fields[i];
       if (field < 0 || field >= schema->num_fields()) {
-        return Reject(JoinSearchReason::kInvalidScan);
+        return InputSafety(node, JoinSearchReason::kInvalidScan, "invalid_field", i, scan.ids[i]);
       }
       const auto& physical = schema->field(field);
       const auto type = FromArrow(*physical->type());
@@ -120,15 +158,17 @@ struct InputBuilder {
     if (rows) {
       relation.rows = estimates.FilteredScanRows(filtered, *rows, filters);
     }
-    return true;
+    return InputSafety(node, JoinSearchReason::kNone, "scan");
   }
 
-  bool Input(const LogicalNode& root) {
-    const LogicalNode* node = &root;
-    while (const auto* filter = std::get_if<FilterNode>(node)) {
-      for (const Predicate& predicate : filter->predicates) {
+  bool Input(const LogicalNodePtr& root) {
+    const auto* node = &root;
+    while (const auto* filter = std::get_if<FilterNode>(node->get())) {
+      for (std::size_t i = 0; i < filter->predicates.size(); ++i) {
+        const auto& predicate = filter->predicates[i];
         if (!CanSkipPredicate(predicate)) {
-          return Reject(JoinSearchReason::kUnsafeFilter);
+          return InputSafety(*node, JoinSearchReason::kUnsafeFilter, {}, i,
+                             predicate.column ? predicate.column->id : kNoColumnId);
         }
         if (predicate.column) {
           reads.push_back(predicate.column->id);
@@ -137,28 +177,29 @@ struct InputBuilder {
           reads.push_back(predicate.other->id);
         }
       }
-      node = filter->input.get();
+      InputSafety(*node, JoinSearchReason::kNone, "total_filter");
+      node = &filter->input;
     }
-    if (const auto* scan = std::get_if<ScanNode>(node)) {
-      return Scan(*scan, root);  // Only filters directly over a scan have field estimates.
+    if (const auto* scan = std::get_if<ScanNode>(node->get())) {
+      return Scan(*scan, *root, *node);  // Only direct scan filters have field estimates.
     }
-    const auto* compute = std::get_if<ComputeNode>(node);
+    const auto* compute = std::get_if<ComputeNode>(node->get());
     if (compute == nullptr) {
-      return Reject(OpaqueInputReason(*node));
+      return InputSafety(*node, OpaqueInputReason(**node));
     }
     // Pass key demand down to the scan, then copy its statistics back up.
     std::vector<std::pair<ColumnId, ColumnId>> copies;
     for (std::size_t i = 0; i < compute->exprs.size(); ++i) {
       const auto& expr = compute->exprs[i];
       const auto proof = CheckJoinExpression(expr, compute->input, JoinExpression::kCompute, trace);
-      if (proof == ReorderProof::kVolatile) {
-        return Reject(JoinSearchReason::kVolatileExpression);
-      }
-      if (proof == ReorderProof::kUnsafe) {
-        return Reject(JoinSearchReason::kUnsafeCompute);
+      if (proof != ReorderProof::kTotal) {
+        const auto why = proof == ReorderProof::kVolatile ? JoinSearchReason::kVolatileExpression
+                                                          : JoinSearchReason::kUnsafeCompute;
+        return InputSafety(*node, why, {}, i, compute->ids[i]);
       }
       CollectColumnIds(*expr, reads);
       const ColumnId id = compute->ids[i];
+      InputSafety(*node, JoinSearchReason::kNone, "total_compute", i, id);
       out.columns[id].column = {.id = id, .name = expr->name, .type = expr->type};
       if (keys.contains(id)) {
         const auto* source = DomainSource(expr.get());
@@ -175,13 +216,14 @@ struct InputBuilder {
         }
       }
     }
-    if (!Input(*compute->input)) {
+    if (!Input(compute->input)) {
       return false;
     }
     for (const auto& [id, source] : copies) {
       const auto from = out.columns.find(source);
       if (from == out.columns.end()) {
-        return Reject(JoinSearchReason::kUnsupportedColumn);
+        return InputSafety(*node, JoinSearchReason::kUnsupportedColumn, "missing_copy_source", {},
+                           source);
       }
       auto& to = out.columns[id];
       to.domain = from->second.domain;
@@ -193,13 +235,16 @@ struct InputBuilder {
   // Moving past an empty build can skip or expose the entire scalar input.
   // Admit only total calls, even for an aggregate known to return one row
   // on success (in particular, SINGLE_VALUE can throw on the second row).
-  bool AggregateColumns(const std::vector<AggregateCall>& calls) {
-    const auto total = [](const AggregateCall& call) {
-      return call.kind == AggKind::kCountStar || call.kind == AggKind::kCount ||
-             call.kind == AggKind::kMin || call.kind == AggKind::kMax;
-    };
-    if (!std::ranges::all_of(calls, total)) {
-      return Reject(JoinSearchReason::kUnsafeScalarAggregate);
+  bool AggregateColumns(const LogicalNodePtr& root, const std::vector<AggregateCall>& calls) {
+    for (std::size_t i = 0; i < calls.size(); ++i) {
+      const auto& call = calls[i];
+      const bool total = call.kind == AggKind::kCountStar || call.kind == AggKind::kCount ||
+                         call.kind == AggKind::kMin || call.kind == AggKind::kMax;
+      if (!total) {
+        return ScalarProof(root, JoinSearchReason::kUnsafeScalarAggregate, {}, i, call.id,
+                           call.kind);
+      }
+      ScalarProof(root, JoinSearchReason::kNone, "total_aggregate", i, call.id, call.kind);
     }
     for (const auto& call : calls) {
       out.columns[call.id].column = {
@@ -208,31 +253,39 @@ struct InputBuilder {
     return true;
   }
 
-  bool Scalar(const LogicalNode& root, const JoinNode& join, const JoinRegion& region) {
+  bool Scalar(const LogicalNodePtr& root, const JoinNode& join, const JoinRegion& region) {
+    using enum JoinSearchReason;
     // Keep reads below the aggregate private. Its input IDs are not visible
     // to the region, even for a key passed straight through the grouping.
-    InputBuilder child{.estimates = estimates, .reason = reason};
+    InputBuilder child{.estimates = estimates, .reason = reason, .trace = trace, .input = input};
+    std::string_view proof;
     if (Traits(join.kind).one_row) {
-      if (const auto* count = std::get_if<RowCountNode>(&root)) {
+      if (const auto* count = std::get_if<RowCountNode>(root.get())) {
         if (!count->table || !count->table->exact_row_count()) {
-          return Reject(JoinSearchReason::kUnprovedScalarCardinality);
+          return ScalarProof(root, kUnprovedScalarCardinality, "inexact_row_count", {}, count->id);
         }
+        proof = "exact_row_count";
         out.columns[count->id].column = {.id = count->id, .name = "COUNT"};
       } else {
-        const auto* global = std::get_if<AggregateNode>(&root);
+        const auto* global = std::get_if<AggregateNode>(root.get());
         if (global == nullptr) {
-          return Reject(JoinSearchReason::kUnprovedScalarCardinality);
+          return ScalarProof(root, kUnprovedScalarCardinality, "not_one_row");
         }
-        if (!AggregateColumns(global->aggregates) || !child.Input(*global->input)) {
+        if (!AggregateColumns(root, global->aggregates)) {
           return false;
         }
+        if (!child.Input(global->input)) {
+          return ScalarProof(root, reason);
+        }
+        proof = "global_aggregate";
       }
     } else {
-      const auto* group = std::get_if<GroupAggregateNode>(&root);
+      const auto* group = std::get_if<GroupAggregateNode>(root.get());
       if (group == nullptr || group->keys.empty()) {
-        return Reject(JoinSearchReason::kUnprovedScalarCardinality);
+        return ScalarProof(root, kUnprovedScalarCardinality,
+                           group == nullptr ? "not_grouped" : "no_group_keys");
       }
-      if (!AggregateColumns(group->aggregates)) {
+      if (!AggregateColumns(root, group->aggregates)) {
         return false;
       }
       // Ordinary GROUP BY has at most one row per tuple, including NULLs.
@@ -242,18 +295,20 @@ struct InputBuilder {
         if (std::ranges::none_of(join.keys, [&](const JoinKey& key) {
               return region.SourceOf(key.right.id).source == group->key_ids[i];
             })) {
-          return Reject(JoinSearchReason::kUnprovedScalarCardinality);
+          return ScalarProof(root, kUnprovedScalarCardinality, "missing_group_key", i,
+                             group->key_ids[i]);
         }
+        ScalarProof(root, kNone, "covered_group_key", i, group->key_ids[i]);
         child.keys.insert(group->keys[i].id);
       }
-      if (!child.Input(*group->input)) {
-        return false;
+      if (!child.Input(group->input)) {
+        return ScalarProof(root, reason);
       }
       for (std::size_t i = 0; i < group->keys.size(); ++i) {
         const auto& key = group->keys[i];
         const auto source = child.out.columns.find(key.id);
         if (source == child.out.columns.end() || source->second.column.type != key.type) {
-          return Reject(JoinSearchReason::kUnsupportedColumn);
+          return ScalarProof(root, kUnsupportedColumn, "unsupported_group_key", i, key.id);
         }
         auto& column = out.columns[group->key_ids[i]];
         column.column = key;
@@ -266,9 +321,10 @@ struct InputBuilder {
                            {"source", std::to_underlying(key.id)}});
         }
       }
+      proof = "unique_by_group_keys";
     }
-    out.relations.push_back({.rows = estimates.Rows(root)});
-    return true;
+    out.relations.push_back({.rows = estimates.Rows(*root)});
+    return ScalarProof(root, kNone, proof);
   }
 };
 
@@ -353,6 +409,10 @@ std::optional<InnerInputs> DescribeInnerInputs(const JoinRegion& region, RowEsti
     if (Traits(join.kind).one_row || Traits(join.kind).single_match) {
       if (!std::has_single_bit(op.right)) {
         why = JoinSearchReason::kUnprovedScalarCardinality;
+        if (trace != nullptr && trace->WantsDecision("scalar_proof")) {
+          trace->Decision("dphyp", "scalar_proof", TraceOutcome::kRejected, "multiple_build_inputs",
+                          {{"node_id", trace->NodeId(op.original)}, {"right", op.right}});
+        }
         return std::nullopt;
       }
       scalars[Narrow<std::size_t>(std::bit_width(op.right) - 1)] = &join;
@@ -370,22 +430,34 @@ std::optional<InnerInputs> DescribeInnerInputs(const JoinRegion& region, RowEsti
     }
   }
   for (std::size_t i = 0; i < region.inputs.size(); ++i) {
-    const auto& input = *region.inputs[i];
+    builder.input = i;
+    const auto& input = region.inputs[i];
     const bool admitted =
         scalars[i] != nullptr ? builder.Scalar(input, *scalars[i], region) : builder.Input(input);
     if (!admitted) {
       return std::nullopt;
     }
   }
+  const auto unsupported = [&](ColumnId id, std::string_view detail) {
+    why = JoinSearchReason::kUnsupportedColumn;
+    if (trace != nullptr && trace->WantsDecision("input_safety")) {
+      const auto& source = region.SourceOf(id);
+      trace->Decision("dphyp", "input_safety", TraceOutcome::kRejected, detail,
+                      {{"node_id", trace->NodeId(region.inputs[source.producer])},
+                       {"input", source.producer},
+                       {"column", std::to_underlying(id)},
+                       {"source", std::to_underlying(source.source)}});
+    }
+  };
   for (const ColumnId id : builder.reads) {
     if (!builder.out.columns.contains(region.SourceOf(id).source)) {
-      why = JoinSearchReason::kUnsupportedColumn;
+      unsupported(id, "unsupported_read");
       return std::nullopt;
     }
   }
   for (const ColumnId id : builder.keys) {
     if (!builder.out.columns.contains(id)) {
-      why = JoinSearchReason::kUnsupportedColumn;
+      unsupported(id, "unsupported_key");
       return std::nullopt;
     }
   }

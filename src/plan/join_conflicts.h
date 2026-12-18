@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <span>
 #include <vector>
 
@@ -7,6 +8,8 @@
 #include "join_region.h"
 
 namespace antb1::plan {
+
+class PlannerTrace;
 
 // If a proposed result contains any vertex of trigger it must contain all of required.
 struct JoinConflict {
@@ -31,11 +34,13 @@ struct JoinEligibility {
 
   // Directional even for INNER and FULL. The caller considers the reverse orientation
   // where commutation is legal and checks operator ownership and visible columns.
-  [[nodiscard]] bool Applies(JoinMask a, JoinMask b) const;
+  [[nodiscard]] bool Applies(JoinMask a, JoinMask b, std::size_t index = 0,
+                             PlannerTrace* trace = nullptr) const;
 };
 
 // CD-C for the relational core and the lookup and scalar extensions (ADR 0044).
 // The result is in region.joins order. Each operator keeps its complete bundle of predicates.
-[[nodiscard]] std::vector<JoinEligibility> DetectJoinConflicts(const JoinRegion& region);
+[[nodiscard]] std::vector<JoinEligibility> DetectJoinConflicts(const JoinRegion& region,
+                                                               PlannerTrace* trace = nullptr);
 
 }  // namespace antb1::plan

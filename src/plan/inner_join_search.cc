@@ -39,7 +39,7 @@ namespace {
 // SubsetRows rounds as it incorporates each input. A second search must use
 // the same order even after the first one changed the tree and pruned scans.
 // Number by the smallest surviving source id, independent of projection aliases.
-void NumberForSearch(JoinRegion& region) {
+void NumberForSearch(JoinRegion& region, PlannerTrace* trace) {
   const auto n = region.inputs.size();
   std::vector<std::pair<ColumnId, std::size_t>> order;
   order.reserve(n);
@@ -70,6 +70,16 @@ void NumberForSearch(JoinRegion& region) {
   for (std::size_t i = 0; i < n; ++i) {
     index[order[i].second] = i;
     region.inputs.push_back(std::move(inputs[order[i].second]));
+    // Eligibility can fail before the enumerator emits any vertex events.
+    if (trace != nullptr && trace->WantsDecision("input_order")) {
+      trace->Decision("dphyp", "input_order",
+                      order[i].second == i ? TraceOutcome::kUnchanged : TraceOutcome::kApplied,
+                      "source_order",
+                      {{"node_id", trace->NodeId(region.inputs.back())},
+                       {"original_input", order[i].second},
+                       {"input", i},
+                       {"source", std::to_underlying(order[i].first)}});
+    }
   }
   const auto renumber = [&](JoinMask set) {
     JoinMask mask = 0;
@@ -798,7 +808,8 @@ struct Winner {
 InnerJoinResult SearchInnerJoins(const LogicalNodePtr& root, RowEstimates& estimates,
                                  int64_t build_side_ratio, DPhypLimits limits) {
   JoinSearchReason reason{};
-  auto region = ExtractJoinRegion(root, JoinRegionMode::kInner, nullptr, &reason);
+  auto region =
+      ExtractJoinRegion(root, JoinRegionMode::kInner, nullptr, &reason, estimates.trace());
   if (!region) {
     return {.root = root, .reason = reason};
   }
@@ -809,7 +820,7 @@ InnerJoinResult SearchInnerRegion(const LogicalNodePtr& root, JoinRegion& region
                                   RowEstimates& estimates, int64_t build_side_ratio,
                                   DPhypLimits limits, PlannerTrace* trace) {
   InnerJoinResult result{.root = root};
-  NumberForSearch(region);
+  NumberForSearch(region, trace);
   const auto filters =
       region.joins.size() > 1 ? ScanFilterMode::kDistinctDomains : ScanFilterMode::kStrongest;
   const auto inputs = DescribeInnerInputs(region, estimates, &result.reason, filters, trace);

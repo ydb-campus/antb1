@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <optional>
 #include <set>
+#include <string_view>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -47,64 +48,85 @@ namespace {
 
 using enum JoinSearchReason;
 
-JoinSearchReason AggregateBarrier(const std::vector<AggregateCall>& calls) {
-  for (const auto& call : calls) {
-    switch (call.kind) {
-      case AggKind::kCountStar:
-      case AggKind::kCount:
-      case AggKind::kCountDistinct:
-        break;
-      case AggKind::kMin:
-      case AggKind::kMax:
-      case AggKind::kSum:
-      case AggKind::kAvg:
-        // Checked accumulators can overflow before cancellation. A cast
-        // feeding the aggregate must also pass the Compute check below.
-        if (!call.arg) {
-          return kOrderSensitiveAggregate;
-        }
-        if (call.arg->type == LogicalType::kDouble) {
-          return kFloatingPointAggregate;
-        }
-        if (CanFailOnGroup(call)) {
-          return kOverflowSensitiveAggregate;
-        }
-        break;
-      default:
+JoinSearchReason AggregateBarrier(const AggregateCall& call) {
+  switch (call.kind) {
+    case AggKind::kCountStar:
+    case AggKind::kCount:
+    case AggKind::kCountDistinct:
+      return kNone;
+    case AggKind::kMin:
+    case AggKind::kMax:
+    case AggKind::kSum:
+    case AggKind::kAvg:
+      // Checked accumulators can overflow before cancellation. A cast
+      // feeding the aggregate must also pass the Compute check below.
+      if (!call.arg) {
         return kOrderSensitiveAggregate;
-    }
+      }
+      if (call.arg->type == LogicalType::kDouble) {
+        return kFloatingPointAggregate;
+      }
+      if (CanFailOnGroup(call)) {
+        return kOverflowSensitiveAggregate;
+      }
+      return kNone;
+    default:
+      return kOrderSensitiveAggregate;
   }
-  return kNone;
 }
 
 // Changing batch and row order can expose a different error or affect which
 // rows reach a consumer. Return the first failed proof at this boundary.
 JoinSearchReason TraversalBarrier(const LogicalNodePtr& node, PlannerTrace* events) {
-  if (const auto* group = std::get_if<GroupAggregateNode>(node.get())) {
-    if (std::ranges::any_of(
-            group->keys, [](const BoundColumn& key) { return key.type == LogicalType::kDouble; })) {
-      return kFloatingPointAggregate;
+  const auto report = [&](JoinSearchReason reason, std::string_view proof,
+                          TraceNumber slot = {"slot", -1}) {
+    if (events != nullptr && events->WantsDecision("traversal_safety")) {
+      events->Decision("dphyp", "traversal_safety",
+                       reason == kNone ? TraceOutcome::kApplied : TraceOutcome::kRejected,
+                       reason == kNone ? proof : JoinSearchReasonName(reason),
+                       {{"node_id", events->NodeId(node)}, slot});
     }
-    return AggregateBarrier(group->aggregates);
+    return reason;
+  };
+  const auto aggregates = [&](const std::vector<AggregateCall>& calls) {
+    for (std::size_t i = 0; i < calls.size(); ++i) {
+      if (const auto reason = AggregateBarrier(calls[i]); reason != kNone) {
+        return report(reason, {}, {"aggregate", i});
+      }
+    }
+    return report(kNone, "safe_aggregates", {"aggregates", calls.size()});
+  };
+  if (const auto* group = std::get_if<GroupAggregateNode>(node.get())) {
+    for (std::size_t i = 0; i < group->keys.size(); ++i) {
+      if (group->keys[i].type == LogicalType::kDouble) {
+        return report(kFloatingPointAggregate, {}, {"group_key", i});
+      }
+    }
+    return aggregates(group->aggregates);
   }
   if (const auto* global = std::get_if<AggregateNode>(node.get())) {
-    return AggregateBarrier(global->aggregates);
+    return aggregates(global->aggregates);
   }
   if (const auto* filter = std::get_if<FilterNode>(node.get())) {
-    return std::ranges::all_of(filter->predicates, CanSkipPredicate) ? kNone : kUnsafeFilter;
-  }
-  const auto check = [events](const std::vector<ExprPtr>& expressions, const LogicalNodePtr& input,
-                              JoinSearchReason unsafe, JoinExpression site) {
-    for (const auto& expr : expressions) {
-      const auto proof = CheckJoinExpression(expr, input, site, events);
-      if (proof == ReorderProof::kVolatile) {
-        return kVolatileExpression;
-      }
-      if (proof == ReorderProof::kUnsafe) {
-        return unsafe;
+    for (std::size_t i = 0; i < filter->predicates.size(); ++i) {
+      if (!CanSkipPredicate(filter->predicates[i])) {
+        return report(kUnsafeFilter, {}, {"predicate", i});
       }
     }
-    return kNone;
+    return report(kNone, "safe_filter", {"predicates", filter->predicates.size()});
+  }
+  const auto check = [&](const std::vector<ExprPtr>& expressions, const LogicalNodePtr& input,
+                         JoinSearchReason unsafe, JoinExpression site) {
+    const bool residual = site == JoinExpression::kResidual;
+    for (std::size_t i = 0; i < expressions.size(); ++i) {
+      const auto proof = CheckJoinExpression(expressions[i], input, site, events);
+      if (proof == ReorderProof::kVolatile || proof == ReorderProof::kUnsafe) {
+        return report(proof == ReorderProof::kVolatile ? kVolatileExpression : unsafe, {},
+                      {residual ? "residual" : "expression", i});
+      }
+    }
+    return report(kNone, residual ? "safe_join" : "safe_compute",
+                  {"expressions", expressions.size()});
   };
   if (const auto* compute = std::get_if<ComputeNode>(node.get())) {
     return check(compute->exprs, compute->input, kUnsafeCompute, JoinExpression::kCompute);
@@ -115,47 +137,54 @@ JoinSearchReason TraversalBarrier(const LogicalNodePtr& node, PlannerTrace* even
     // probe pipeline could make PreparePhysicalJoins reverse a preserved
     // build, changing which input an empty build skips.
     if (join->build == BuildSide::kLeft && EmitsBuildRows(join->kind, join->build)) {
-      return kPreservedBuild;
+      return report(kPreservedBuild, {});
     }
     if (GuardedJoin(*join)) {
-      return kGuardedJoin;
+      return report(kGuardedJoin, {});
     }
     if (traits.single_match || traits.one_row) {
-      return kScalarBarrier;
+      return report(kScalarBarrier, {});
     }
     return check(join->residual, node, kUnsafeResidual, JoinExpression::kResidual);
   }
   if (std::holds_alternative<LimitNode>(*node)) {
-    return kLimitBarrier;
+    return report(kLimitBarrier, {});
   }
   if (std::holds_alternative<WindowNode>(*node)) {
-    return kWindowBarrier;
+    return report(kWindowBarrier, {});
   }
   if (std::holds_alternative<SetOperationNode>(*node)) {
-    return kSetOperationBarrier;
+    return report(kSetOperationBarrier, {});
   }
   // UNION ALL branches are independent. Sort without LIMIT drains its input.
-  return std::holds_alternative<ProjectNode>(*node) || std::holds_alternative<SortNode>(*node) ||
-                 std::holds_alternative<UnionAllNode>(*node)
-             ? kNone
-             : kOtherBarrier;
+  if (std::holds_alternative<ProjectNode>(*node) || std::holds_alternative<SortNode>(*node) ||
+      std::holds_alternative<UnionAllNode>(*node)) {
+    return report(kNone, "pass_through");
+  }
+  // An ordinary scan is a leaf, with no possible join below it.
+  return std::holds_alternative<ScanNode>(*node) ? kOtherBarrier : report(kOtherBarrier, {});
 }
 
 // A provisional child's estimate can flip its parent's build side. In
 // particular, an empty build can skip the other input. Check both subtrees,
 // including branches that contain no provisional join of their own.
-bool SafeParentInput(const LogicalNodePtr& node, PlannerTrace* events) {
+LogicalNodePtr UnsafeParentInput(const LogicalNodePtr& node, PlannerTrace* events) {
   if (std::holds_alternative<ScanNode>(*node)) {
-    return true;
+    return nullptr;
   }
   if (const auto* join = std::get_if<JoinNode>(node.get());
       join != nullptr && (join->kind != JoinKind::kInner || join->keys.empty())) {
-    return false;
+    return node;
   }
-  return TraversalBarrier(node, events) == kNone &&
-         std::ranges::all_of(InputsOf(*node), [events](const auto& input) {
-           return SafeParentInput(input, events);
-         });
+  if (TraversalBarrier(node, events) != kNone) {
+    return node;
+  }
+  for (const auto& input : InputsOf(*node)) {
+    if (auto unsafe = UnsafeParentInput(input, events)) {
+      return unsafe;
+    }
+  }
+  return nullptr;
 }
 
 // A direct projection and the join it covers have one extraction result.
@@ -164,10 +193,36 @@ enum class RegionEntry { kStart, kCovered, kSingleInner };
 
 // Only a fixed, lone INNER can keep its build without proving a local
 // association. Visit must still validate each child separately.
-bool CanKeepParent(const JoinNode& join, RegionEntry entry, PlannerTrace* events) {
-  return entry == RegionEntry::kSingleInner && join.order_source == JoinOrderSource::kFixed &&
-         !join.keys.empty() && join.residual.empty() && SafeParentInput(join.left, events) &&
-         SafeParentInput(join.right, events);
+bool CanKeepParent(const LogicalNodePtr& node, const JoinNode& join, RegionEntry entry,
+                   PlannerTrace* events) {
+  const auto report = [&](bool keep, std::string_view reason, const LogicalNodePtr& unsafe = {}) {
+    if (events != nullptr && events->WantsDecision("keep_parent")) {
+      const auto* child = std::get_if<JoinNode>(unsafe.get());
+      events->Decision("dphyp", "keep_parent",
+                       keep ? TraceOutcome::kApplied : TraceOutcome::kRejected, reason,
+                       {{"node_id", events->NodeId(node)},
+                        {"failed_input", events->NodeId(unsafe)},
+                        {"non_inner", child != nullptr && child->kind != JoinKind::kInner},
+                        {"keyless", child != nullptr && child->keys.empty()}});
+    }
+    return keep;
+  };
+  if (entry != RegionEntry::kSingleInner) {
+    return report(false, "not_single_inner");
+  }
+  if (join.order_source != JoinOrderSource::kFixed) {
+    return report(false, "order_not_fixed");
+  }
+  if (join.keys.empty() || !join.residual.empty()) {
+    return report(false, join.keys.empty() ? "no_keys" : "residual");
+  }
+  if (const auto unsafe = UnsafeParentInput(join.left, events)) {
+    return report(false, "unsafe_left", unsafe);
+  }
+  if (const auto unsafe = UnsafeParentInput(join.right, events)) {
+    return report(false, "unsafe_right", unsafe);
+  }
+  return report(true, "safe_inputs");
 }
 
 bool StartsRegion(LogicalNodePtr top) {
@@ -183,6 +238,10 @@ struct SearchTrace {
   JoinSearchDetails& details;
   PlannerTrace* events;
   std::vector<std::size_t> path;
+  // An exhausted region or a traversal barrier can suppress several siblings.
+  // Remember its identity even when a region filter selects only the skipped one.
+  LogicalNodePtr blocker;
+  std::size_t blocking_region = 0;
 
   JoinRegionStats& Begin(const LogicalNodePtr& node) {
     auto& record = details.regions.emplace_back();
@@ -198,8 +257,16 @@ struct SearchTrace {
 
   // This is the local decision, before sharing can restart the trial or
   // a later failure can invalidate every replacement in this attempt.
-  void End(const LogicalNodePtr& node, const JoinRegionStats& record) const {
+  void End(const LogicalNodePtr& node, const JoinRegionStats& record) {
     if (events == nullptr) {
+      return;
+    }
+    if (record.caused_fallback) {
+      blocker = node;
+      blocking_region = record.id;
+    }
+    if (!events->WantsDecision("region")) {
+      events->SetRegion(0);
       return;
     }
     auto outcome = TraceOutcome::kRejected;
@@ -212,6 +279,8 @@ struct SearchTrace {
                      {{"node_id", events->NodeId(node)},
                       {"deferred", record.has_deferred_order},
                       {"fallback", record.caused_fallback},
+                      {"blocker_node", record.stage == "inventory" ? events->NodeId(blocker) : 0},
+                      {"blocker_region", record.stage == "inventory" ? blocking_region : 0},
                       {"inputs", record.inputs},
                       {"joins", record.joins},
                       {"hyperedges", record.hyperedges},
@@ -266,6 +335,10 @@ struct SearchTrace {
   void Stop(const LogicalNodePtr& node, JoinSearchReason reason, bool deferred) {
     const auto count = details.regions.size();
     const bool join = std::holds_alternative<JoinNode>(*node);
+    if (events != nullptr) {
+      blocker = node;
+      blocking_region = 0;
+    }
     Inventory(node, kAncestorBarrier, join);
     if (!join && details.regions.size() == count) {
       return;  // A leaf or an operator with no join to hide.
@@ -295,8 +368,16 @@ struct RegionSearch {
   SearchTrace* trace;
 
   bool Protected(const LogicalNodePtr& node) const {
-    return preserve.contains(node.get()) ||
-           std::ranges::any_of(InputsOf(*node),
+    if (preserve.contains(node.get())) {
+      auto* events = trace != nullptr ? trace->events : nullptr;
+      if (events != nullptr && events->WantsDecision("region_entry")) {
+        events->Decision("dphyp", "region_entry", TraceOutcome::kRejected,
+                         JoinSearchReasonName(kProtectedSharedInput),
+                         {{"node_id", events->NodeId(node)}});
+      }
+      return true;
+    }
+    return std::ranges::any_of(InputsOf(*node),
                                [&](const auto& input) { return input && Protected(input); });
   }
 
@@ -386,8 +467,9 @@ struct RegionSearch {
       return nullptr;
     }
     bool oversized = false;
+    auto* events = trace != nullptr ? trace->events : nullptr;
     auto region = ExtractJoinRegion(node, JoinRegionMode::kDirected, &oversized,
-                                    record != nullptr ? &record->reason : nullptr);
+                                    record != nullptr ? &record->reason : nullptr, events);
     if (oversized) {
       ++stats.vertex_limit;
       if (record != nullptr) {
@@ -403,10 +485,19 @@ struct RegionSearch {
       record->inputs = region->inputs.size();
       record->joins = region->joins.size();
     }
-    auto* events = trace != nullptr ? trace->events : nullptr;
-    if (std::ranges::all_of(region->joins, [](const RegionJoin& op) {
-          return op.node().kind == JoinKind::kInner;
-        })) {
+    const bool inner = std::ranges::all_of(
+        region->joins, [](const RegionJoin& op) { return op.node().kind == JoinKind::kInner; });
+    if (events != nullptr && events->WantsDecision("region_entry")) {
+      const bool single = inner && region->joins.size() == 1;
+      const std::string_view strategy = inner ? "inner" : "directed";
+      events->Decision("dphyp", "region_entry",
+                       single ? TraceOutcome::kSkipped : TraceOutcome::kApplied,
+                       single ? "single_inner" : strategy,
+                       {{"node_id", events->NodeId(node)},
+                        {"inputs", region->inputs.size()},
+                        {"joins", region->joins.size()}});
+    }
+    if (inner) {
       // One INNER has no alternative association. Repricing its build
       // from individual filter estimates can undo a better binder choice
       // when the filters are correlated (ADR 0044, J9 measurements).
@@ -424,17 +515,40 @@ struct RegionSearch {
                   record);
   }
 
-  LogicalNodePtr Attempt(const LogicalNodePtr& node, RegionEntry& entry) {
-    if (trace == nullptr) {
-      return TryRegion(node, nullptr, entry);
-    }
+  LogicalNodePtr Attempt(const LogicalNodePtr& node, RegionEntry& entry, bool by_id) {
     using Clock = std::chrono::steady_clock;
-    auto& record = trace->Begin(node);
-    const auto start = Clock::now();
-    auto result = TryRegion(node, &record, entry);
-    record.search_ns =
-        std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
-    trace->End(node, record);
+    auto* record = trace != nullptr ? &trace->Begin(node) : nullptr;
+    const auto start = record != nullptr ? Clock::now() : Clock::time_point{};
+    auto result = TryRegion(node, record, entry);
+    if (record != nullptr) {
+      record->search_ns =
+          std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
+    }
+    // An aggregate reads by column id and defines a new output order. A
+    // generated permutation would make Prune keep every build field alive.
+    // Leave aliases, partial projections and the public result intact.
+    const auto* restore = result && by_id ? DirectProject(result) : nullptr;
+    const bool remove = restore != nullptr &&
+                        std::ranges::equal(restore->columns, restore->ids, {}, &BoundColumn::id) &&
+                        restore->ids.size() == OutputIds(*restore->input).size();
+    if (record != nullptr) {
+      auto* events = trace->events;
+      if (events != nullptr && events->WantsDecision("descent")) {
+        std::string_view reason = "check_boundary";
+        if (record->caused_fallback) {
+          reason = "fallback";
+        } else if (result) {
+          reason = remove ? "remove_permutation" : "region_owns_subsets";
+        }
+        events->Decision("dphyp", "descent",
+                         result && !remove ? TraceOutcome::kSkipped : TraceOutcome::kApplied,
+                         reason, {{"node_id", events->NodeId(node)}, {"by_id", by_id}});
+      }
+      trace->End(node, *record);
+    }
+    if (remove) {
+      return restore->input;
+    }
     return result;
   }
 
@@ -448,7 +562,12 @@ struct RegionSearch {
 
   LogicalNodePtr Visit(const LogicalNodePtr& node, RegionEntry entry = RegionEntry::kStart,
                        bool by_id = false) {
+    auto* events = trace != nullptr ? trace->events : nullptr;
     if (stats.NeedsLegacyPlan()) {
+      if (events != nullptr && events->WantsDecision("descent")) {
+        events->Decision("dphyp", "descent", TraceOutcome::kSkipped, "earlier_fallback",
+                         {{"node_id", events->NodeId(node)}});
+      }
       if (trace != nullptr) {
         trace->Inventory(node, kEarlierFallback);
       }
@@ -463,28 +582,16 @@ struct RegionSearch {
       entry = RegionEntry::kCovered;
     }
     if (start && StartsRegion(node)) {
-      if (auto result = Attempt(node, entry)) {
-        // An aggregate reads by column id and defines a new output order. A
-        // generated permutation would make Prune keep every build field alive.
-        // Leave aliases, partial projections and the public result intact.
-        if (by_id && !project) {
-          const auto* restore = DirectProject(result);
-          if (restore != nullptr &&
-              std::ranges::equal(restore->columns, restore->ids, {}, &BoundColumn::id) &&
-              restore->ids.size() == OutputIds(*restore->input).size()) {
-            return restore->input;
-          }
-        }
+      if (auto result = Attempt(node, entry, by_id && !project)) {
         return result;
       }
       ++stats.declined;
     }
-    auto* events = trace != nullptr ? trace->events : nullptr;
     if (const auto reason = TraversalBarrier(node, events); reason != kNone) {
       return Stop(node, reason);
     }
     if (const auto* join = std::get_if<JoinNode>(node.get());
-        join != nullptr && HasDeferredOrder(node) && !CanKeepParent(*join, entry, events)) {
+        join != nullptr && HasDeferredOrder(node) && !CanKeepParent(node, *join, entry, events)) {
       return Stop(node, kDeclinedParent);
     }
     const bool child_by_id = std::holds_alternative<AggregateNode>(*node) ||
@@ -522,6 +629,10 @@ LogicalNodePtr SearchJoinRegions(const LogicalNodePtr& root, RowEstimates& estim
   // A previous sharing trial already requested a rebind and counted its
   // unvisited siblings. A retry from the root must not count them again.
   if (stats.NeedsLegacyPlan()) {
+    if (options.trace != nullptr && options.trace->WantsDecision("descent")) {
+      options.trace->Decision("dphyp", "descent", TraceOutcome::kSkipped, "skip_retry",
+                              {{"node_id", options.trace->NodeId(root)}});
+    }
     return root;
   }
   std::optional<SearchTrace> trace;
