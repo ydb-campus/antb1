@@ -2152,8 +2152,7 @@ TEST(OptimizerTest, SnapshotsKeepPruningDemandSeparateFromOutputsAndRejectStaleI
   EXPECT_FALSE(SnapshotOf(Node(filter)).needed_above.has_value());
   filter.needed_above.emplace();
   const auto known = SnapshotOf(Node(filter));
-  ASSERT_TRUE(known.needed_above.has_value());
-  EXPECT_TRUE(known.needed_above->empty());
+  EXPECT_EQ(known.needed_above, std::optional{std::vector<ColumnId>{}});
   EXPECT_EQ(known.columns.size(), 4U);
   EXPECT_TRUE(known.definitions.empty());
   filter.needed_above = std::vector{ColumnId{1}, ColumnId{11}};
@@ -2169,8 +2168,7 @@ TEST(OptimizerTest, SnapshotsKeepPruningDemandSeparateFromOutputsAndRejectStaleI
   join.needed_above = {ColumnId{21}};
   const auto snapshot = SnapshotOf(Node(join));
   EXPECT_EQ(snapshot.columns.size(), 5U);
-  ASSERT_TRUE(snapshot.needed_above.has_value());
-  EXPECT_EQ(*snapshot.needed_above, join.needed_above);
+  EXPECT_EQ(snapshot.needed_above, std::optional{join.needed_above});
   ASSERT_EQ(snapshot.definitions.size(), 1U);
   EXPECT_EQ(snapshot.definitions[0].id, join.mark);
   EXPECT_EQ(snapshot.definitions[0].sources,
