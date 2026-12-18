@@ -713,12 +713,15 @@ struct Search {
     return true;
   }
 
-  bool CanHide(JoinMask hidden, JoinMask used) const {
+  bool CanHide(JoinMask hidden, JoinMask used, const auto& reject) const {
     if ((hidden & problem.outputs) != 0) {
+      // The region output remains live even after the last operator.
+      reject("live_witness", {"live", hidden & problem.outputs}, {"consumer", -1});
       return false;
     }
     for (std::size_t i = 0; i < problem.operations.size(); ++i) {
       if ((used & JoinVertex(i)) == 0 && (hidden & problem.operations[i].reads) != 0) {
+        reject("live_witness", {"live", hidden & problem.operations[i].reads}, {"consumer", i});
         return false;
       }
     }
@@ -733,6 +736,15 @@ struct Search {
         // Charge an attempted orientation even if the directed edge forbids it.
         if (result.work == limits.max_work) {
           result.search = DPhypStatus::kWorkLimit;
+          if (trace != nullptr) {
+            trace->Search("dphyp", "work_limit", TraceOutcome::kRejected, "orientation",
+                          {{"left", a},
+                           {"right", b},
+                           {"left_candidate", left.id},
+                           {"right_candidate", right.id},
+                           {"work", result.work},
+                           {"max_work", limits.max_work}});
+          }
           return false;
         }
         ++result.work;
@@ -740,22 +752,24 @@ struct Search {
         for (std::size_t i = 0; i < problem.operations.size(); ++i) {
           const auto& op = problem.operations[i];
           const auto& rule = problem.eligibility[i];
-          const auto reject = [&](std::string_view reason) {
+          const auto reject = [&](std::string_view reason, TraceNumber first, TraceNumber second) {
             if (trace != nullptr) {
               trace->Search("dphyp", "split", TraceOutcome::kRejected, reason,
                             {{"left", a},
                              {"right", b},
                              {"operator", i},
                              {"left_candidate", left.id},
-                             {"right_candidate", right.id}});
+                             {"right_candidate", right.id},
+                             first,
+                             second});
             }
           };
           if (((x.used | y.used) & JoinVertex(i)) != 0) {
-            reject("operator_consumed");
+            reject("operator_consumed", {"left_used", x.used}, {"right_used", y.used});
             continue;
           }
           if ((op.reads & visible) != op.reads) {
-            reject("missing_input");
+            reject("missing_input", {"reads", op.reads}, {"missing", op.reads & ~visible});
             continue;
           }
           const bool reversed = !rule.Applies(a, b, i, trace);
@@ -763,17 +777,23 @@ struct Search {
           // requires a right build, now on the opposite input.
           const bool commutes = op.kind == JoinKind::kInner || op.kind == JoinKind::kFull;
           if (reversed && (!commutes || !rule.Applies(b, a, i, trace))) {
-            reject("ineligible_orientation");
+            reject("ineligible_orientation", {"tried_reverse", commutes},
+                   {"fixed_right", rule.fixed_right});
             continue;
           }
           const JoinMask used = x.used | y.used | JoinVertex(i);
           const auto traits = Traits(op.kind);
           // A witness is indivisible. Optimize its interior, but never hide
           // a different collection of inputs or a still-live column.
-          if (!traits.outputs_right &&
-              (b != problem.region.joins[i].right || !CanHide(y.visible, used))) {
-            reject(b != problem.region.joins[i].right ? "split_witness" : "live_witness");
-            continue;
+          if (!traits.outputs_right) {
+            const auto witness = problem.region.joins[i].right;
+            if (b != witness) {
+              reject("split_witness", {"witness", witness}, {"visible", y.visible});
+              continue;
+            }
+            if (!CanHide(y.visible, used, reject)) {
+              continue;
+            }
           }
           const auto proposed = ChooseBuildSide(x.rows, y.rows, op.Threshold(ratio), trace);
           const auto side = op.Executable(proposed, y.streaming);
@@ -814,7 +834,7 @@ struct Search {
         return nullptr;
       }
     }
-    const auto pairs = DiscoverDPhypPairs(n, problem.graph, limits.max_work);
+    const auto pairs = DiscoverDPhypPairs(n, problem.graph, limits.max_work, trace);
     result.work = pairs.work;
     if (!pairs.complete) {
       result.search = DPhypStatus::kWorkLimit;
@@ -823,7 +843,7 @@ struct Search {
     for (const auto& bucket : pairs.buckets) {
       for (const auto& [a, b] : bucket) {
         if (memo[a].empty() || memo[b].empty()) {
-          TraceMissingChild(trace, a, b);
+          TraceMissingChild(trace, a, b, memo[a].empty(), memo[b].empty());
           continue;
         }
         ++result.pairs;

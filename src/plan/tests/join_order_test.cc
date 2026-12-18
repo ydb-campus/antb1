@@ -6,6 +6,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -13,6 +14,7 @@
 #include <gtest/gtest.h>
 
 #include "antb1/common/int128.h"
+#include "antb1/common/narrow.h"
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/table.h"
 #include "antb1/plan/types.h"
@@ -237,6 +239,51 @@ TEST(JoinOrderTest, ClosurePreservesNullSemanticsAndIndependentColumnsOfOneRelat
     ASSERT_EQ(steps.size(), 2U);
     EXPECT_EQ(steps[0].edges.size() + steps[1].edges.size(), 3U);
   }
+}
+
+TEST(JoinOrderTest, TraceKeepsKeyModesSeparateAndUsesOriginalComponentIndices) {
+  const auto inputs = Relations({2, 4, 8, 16});
+  const JoinEdge ordinary{.a = 1, .b = 3, .a_key = ColumnId{7}, .b_key = ColumnId{9}};
+  auto null_safe = ordinary;
+  null_safe.null_equal = true;
+  // The second component has local inputs 0 and 1, and local edge indices 0 to 3.
+  const std::vector edges{Edge(0, 2), ordinary, null_safe, ordinary, null_safe};
+  const auto plain = DPccpOrder(inputs, edges);
+  testing::TraceRecorder events;
+  PlannerTrace trace(events, {.rule = "independent_key"});
+  trace.Start();
+  const auto steps =
+      OrderJoins(inputs, edges, kBuildSideRatio, JoinOrderSearch::kDPccp, {}, &trace);
+  trace.Finish(true);
+  ASSERT_EQ(steps.size(), 3U);
+  ASSERT_EQ(steps.size(), plain.size());
+  for (std::size_t i = 0; i < steps.size(); ++i) {
+    EXPECT_EQ(steps[i].edges, plain[i].edges);
+  }
+  EXPECT_EQ(steps[1].edges, (std::vector<std::size_t>{1, 2}));
+  EXPECT_NE(events.Find("independent_key", "no_column_id"), nullptr);
+  int64_t seen = 0;
+  for (const auto& event : events.events) {
+    if (event.phase != "binding") {
+      continue;
+    }
+    ASSERT_EQ(event.rule, "independent_key");
+    const auto index = seen++;
+    EXPECT_EQ(testing::Fact(event, "edge"), index);
+    if (index == 0) {
+      continue;
+    }
+    EXPECT_EQ(testing::Fact(event, "component"), 1);
+    EXPECT_EQ(testing::Fact(event, "join"), 1);
+    EXPECT_EQ(testing::Fact(event, "a"), 1);
+    EXPECT_EQ(testing::Fact(event, "b"), 3);
+    EXPECT_EQ(testing::Fact(event, "a_column"), 7);
+    EXPECT_EQ(testing::Fact(event, "b_column"), 9);
+    EXPECT_EQ(testing::Fact(event, "null_equal"), index % 2 == 0);
+    EXPECT_EQ(event.reason, index <= 2 ? "independent" : "already_implied");
+    EXPECT_EQ(event.outcome, index <= 2 ? TraceOutcome::kApplied : TraceOutcome::kSkipped);
+  }
+  EXPECT_EQ(seen, 5);
 }
 
 TEST(JoinOrderTest, TheProbeIsTheLargestRelation) {
@@ -1655,6 +1702,168 @@ TEST(JoinCostModelTest, TraceExplainsBuildThresholdAndChargesEachComparisonOnce)
   EXPECT_EQ(testing::Fact(*step, "work"), cost);
 }
 
+TEST(JoinOrderTest, TraceExplainsDPccpDiscoveryAndStableTies) {
+  const auto inputs = Relations({1, 1, 1});
+  const std::vector edges = {Edge(0, 1), Edge(0, 2), Edge(1, 2)};
+  const auto plain = DPccpOrder(inputs, edges);
+  testing::TraceRecorder sink;
+  PlannerTrace trace(sink, {.level = TraceLevel::kSearch});
+  trace.Start();
+  const auto steps =
+      OrderJoins(inputs, edges, kBuildSideRatio, JoinOrderSearch::kDPccp, {}, &trace);
+  trace.Finish(true);
+  ASSERT_EQ(steps.size(), plain.size());
+  EXPECT_EQ(Keys(steps), Keys(plain));
+  EXPECT_EQ(Estimates(steps), Estimates(plain));
+  for (std::size_t i = 0; i < steps.size(); ++i) {
+    EXPECT_EQ(steps[i].left.step, plain[i].left.step);
+    EXPECT_EQ(steps[i].left.index, plain[i].left.index);
+    EXPECT_EQ(steps[i].right.step, plain[i].right.step);
+    EXPECT_EQ(steps[i].right.index, plain[i].right.index);
+    EXPECT_EQ(steps[i].build, plain[i].build);
+  }
+
+  // The triangle admits every split. Pairs for different sets move, but all three
+  // splits of set 7 keep discovery order. The first wins both equal-cost comparisons.
+  using Split = std::pair<int64_t, int64_t>;
+  std::vector<Split> discovered;
+  std::vector<Split> costed;
+  for (const auto& event : sink.events) {
+    if (event.rule != "dpccp_pair" && event.rule != "dpccp_candidate") {
+      continue;
+    }
+    EXPECT_EQ(event.phase, "binding");
+    const bool pair = event.rule == "dpccp_pair";
+    auto& seen = pair ? discovered : costed;
+    EXPECT_EQ(testing::Fact(event, pair ? "discovery" : "order"), Narrow<int64_t>(seen.size()));
+    seen.emplace_back(testing::Fact(event, "left_mask").value_or(-1),
+                      testing::Fact(event, "right_mask").value_or(-1));
+    if (!pair && seen.size() > 4) {
+      EXPECT_EQ(event.reason, "equal_cost");
+      EXPECT_EQ(event.outcome, TraceOutcome::kRejected);
+      EXPECT_EQ(testing::Fact(event, "previous_left"), 1);
+      EXPECT_EQ(testing::Fact(event, "previous_right"), 6);
+    }
+  }
+  EXPECT_EQ(discovered, (std::vector<Split>{{2, 4}, {1, 4}, {1, 2}, {1, 6}, {5, 2}, {3, 4}}));
+  EXPECT_EQ(costed, (std::vector<Split>{{1, 2}, {1, 4}, {2, 4}, {1, 6}, {5, 2}, {3, 4}}));
+  const auto* extension = sink.Find("dpccp_pair", "extension");
+  ASSERT_NE(extension, nullptr);
+  EXPECT_EQ(testing::Fact(*extension, "added"), 4);
+  EXPECT_EQ(testing::Fact(*extension, "size"), 3);
+  ASSERT_EQ(steps.size(), 2U);
+  EXPECT_FALSE(steps.back().left.step);
+  EXPECT_EQ(steps.back().left.index, 0U);
+  EXPECT_TRUE(steps.back().right.step);
+}
+
+TEST(JoinOrderTest, DPccpNeighborTraceExplainsExclusionsOnlyAtSearchLevel) {
+  const auto inputs = Relations({10, 5, 2});
+  const std::vector edges = {Edge(0, 1), Edge(0, 2), Edge(1, 2)};
+  for (const auto level : {TraceLevel::kDecisions, TraceLevel::kSearch}) {
+    testing::TraceRecorder sink;
+    PlannerTrace trace(sink, {.level = level, .rule = "dpccp_neighbors"});
+    trace.Start();
+    const auto steps =
+        OrderJoins(inputs, edges, kBuildSideRatio, JoinOrderSearch::kDPccp, {}, &trace);
+    trace.Finish(true);
+    EXPECT_EQ(OrderCost(inputs, edges, steps), OptimalCost(inputs, edges));
+    EXPECT_EQ(sink.Find("dpccp_pair"), nullptr);
+    EXPECT_EQ(sink.Find("dpccp_candidate"), nullptr);
+    if (level == TraceLevel::kDecisions) {
+      EXPECT_EQ(sink.Find("dpccp_neighbors"), nullptr);
+      continue;
+    }
+    EXPECT_NE(sink.Find("dpccp_neighbors", "grow_subgraph"), nullptr);
+    // Both 2 and 4 can seed a complement to 1. Growing 4 must exclude 2 so
+    // the pair (1, 6) is discovered only when growing 2.
+    const auto grow = [&](int64_t seed, int64_t excluded, int64_t available) {
+      return std::ranges::any_of(sink.events, [&](const TraceEvent& event) {
+        return event.rule == "dpccp_neighbors" && event.reason == "grow_complement" &&
+               testing::Fact(event, "paired") == 1 && testing::Fact(event, "set") == seed &&
+               testing::Fact(event, "excluded") == excluded &&
+               testing::Fact(event, "available") == available;
+      });
+    };
+    EXPECT_TRUE(grow(4, 3, 0));
+    EXPECT_TRUE(grow(2, 1, 4));
+    const auto* first = sink.Find("dpccp_neighbors", "find_complements");
+    ASSERT_NE(first, nullptr);
+    EXPECT_EQ(first->outcome, TraceOutcome::kSkipped);
+    EXPECT_EQ(testing::Fact(*first, "set"), 4);
+    EXPECT_EQ(testing::Fact(*first, "adjacent"), 3);
+    EXPECT_EQ(testing::Fact(*first, "forbidden"), 7);
+  }
+}
+
+TEST(JoinOrderTest, FilteredDPccpTraceDistinguishesIdenticalDisconnectedTriangles) {
+  const auto inputs = Relations({1, 1, 1, 1, 1, 1});
+  const std::vector edges = {Edge(0, 2), Edge(0, 4), Edge(2, 4),
+                             Edge(1, 3), Edge(1, 5), Edge(3, 5)};
+  const auto plain = DPccpOrder(inputs, edges);
+  for (const auto* rule : {"dpccp_pair", "dpccp_candidate", "dpccp_orientation"}) {
+    testing::TraceRecorder sink;
+    PlannerTrace trace(sink, {.level = TraceLevel::kSearch, .rule = rule});
+    trace.Start();
+    const auto steps = OrderJoins(inputs, edges, kBuildSideRatio, JoinOrderSearch::kDPccp, {},
+                                  &trace, /*join_block=*/7);
+    trace.Finish(true);
+    ASSERT_EQ(steps.size(), 5U);
+    EXPECT_EQ(Keys(steps), Keys(plain));
+    EXPECT_EQ(Estimates(steps), Estimates(plain));
+    // Both components restart their local numbering. The join number is block-wide.
+    int64_t count = 0;
+    const bool orientation = std::string_view(rule) == "dpccp_orientation";
+    const int64_t per_component = orientation ? 2 : 6;
+    for (const auto& event : sink.events) {
+      if (event.phase != "binding") {
+        continue;
+      }
+      ASSERT_EQ(event.rule, rule);
+      EXPECT_EQ(testing::Fact(event, "join_block"), 7);
+      EXPECT_EQ(testing::Fact(event, "component"), count / per_component);
+      if (orientation) {
+        EXPECT_EQ(testing::Fact(event, "step"), count % per_component);
+        EXPECT_EQ(testing::Fact(event, "join"), count);
+      } else {
+        EXPECT_EQ(testing::Fact(event, event.rule == "dpccp_pair" ? "discovery" : "order"),
+                  count % per_component);
+      }
+      ++count;
+    }
+    EXPECT_EQ(count, 2 * per_component);
+  }
+}
+
+TEST(JoinOrderTest, TraceDistinguishesJoinBlocksWithinOneSelect) {
+  testing::TraceRecorder sink;
+  PlannerTrace trace(sink, {.level = TraceLevel::kSearch});
+  trace.Start();
+  const auto plan = testing::BindSql(
+      "SELECT a.i16 FROM t a JOIN t b ON a.i16 = b.i16 JOIN t c ON c.i16 = b.i16 "
+      "LEFT JOIN t d ON d.i16 = c.i16 JOIN t e ON e.i16 = a.i16 JOIN t f ON f.i16 = e.i16",
+      testing::MakeCatalog(), {.join_order = JoinOrderSearch::kDPccp, .trace = &trace});
+  trace.Finish(plan.ok());
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  const auto* outer = sink.Find("outer_blocks", "left_join");
+  ASSERT_NE(outer, nullptr);
+  EXPECT_EQ(testing::Fact(*outer, "left_block"), 1);
+  // The left operand and the enclosing block each order three inputs in component zero.
+  for (const auto* rule : {"dpccp_neighbors", "dpccp_pair", "dpccp_candidate", "dpccp_orientation",
+                           "initial_order", "independent_key"}) {
+    for (const int64_t block : {0, 1}) {
+      EXPECT_TRUE(std::ranges::any_of(sink.events,
+                                      [&](const TraceEvent& event) {
+                                        return event.rule == rule &&
+                                               event.block_id == outer->block_id &&
+                                               testing::Fact(event, "join_block") == block &&
+                                               testing::Fact(event, "component") == 0;
+                                      }))
+          << rule << " in join block " << block;
+    }
+  }
+}
+
 TEST(JoinOrderTest, TraceRestoresComponentNumbersAndProbesAnUnknownInput) {
   const auto inputs = Relations({4, 100, std::nullopt, std::nullopt});
   const std::vector edges = {Edge(0, 2, 4)};
@@ -1663,8 +1872,8 @@ TEST(JoinOrderTest, TraceRestoresComponentNumbersAndProbesAnUnknownInput) {
     testing::TraceRecorder sink;
     PlannerTrace trace(sink, {.level = level});
     trace.Start();
-    const auto traced =
-        OrderJoins(inputs, edges, kBuildSideRatio, JoinOrderSearch::kDPccp, {}, &trace);
+    const auto traced = OrderJoins(inputs, edges, kBuildSideRatio, JoinOrderSearch::kDPccp, {},
+                                   &trace, /*join_block=*/4);
     trace.Finish(true);
     EXPECT_EQ(Order(traced), Order(plain));
     EXPECT_EQ(Estimates(traced), Estimates(plain));
@@ -1673,7 +1882,8 @@ TEST(JoinOrderTest, TraceRestoresComponentNumbersAndProbesAnUnknownInput) {
     EXPECT_EQ(sink.Find("work", "rows") != nullptr, level == TraceLevel::kSearch);
     EXPECT_TRUE(std::ranges::any_of(sink.events, [](const TraceEvent& event) {
       return event.rule == "component_input" && testing::Fact(event, "input") == 2 &&
-             testing::Fact(event, "component") == 0 && testing::Fact(event, "local") == 1;
+             testing::Fact(event, "join_block") == 4 && testing::Fact(event, "component") == 0 &&
+             testing::Fact(event, "local") == 1;
     }));
     const auto* orientation = sink.Find("dpccp_orientation", "probe_unknown");
     ASSERT_NE(orientation, nullptr);
@@ -1682,6 +1892,8 @@ TEST(JoinOrderTest, TraceRestoresComponentNumbersAndProbesAnUnknownInput) {
     EXPECT_EQ(testing::Fact(*orientation, "build_left"), 0);
     const auto* probe = sink.Find("component_order", "largest_probe");
     ASSERT_NE(probe, nullptr);
+    EXPECT_EQ(testing::Fact(*probe, "join_block"), 4);
+    EXPECT_EQ(testing::Fact(*probe, "component"), 0);
     EXPECT_EQ(testing::Fact(*probe, "first_input"), 0);
     EXPECT_EQ(testing::Fact(*probe, "tie"), 1);
   }

@@ -245,6 +245,22 @@ TEST(DPhypTest, IncompleteRepresentativesGrowButNeverSupplyAChildPlan) {
   EXPECT_EQ(result.memo[kAB | kC].cost, -1);
   EXPECT_EQ(result.memo.back().split, (DPhypSplit{.left = kAB, .right = kC | kD}));
   EXPECT_EQ(result.entries, 7U);
+
+  testing::TraceRecorder events;
+  PlannerTrace trace(events, {.level = TraceLevel::kSearch, .rule = "split"});
+  trace.Start();
+  const auto observed =
+      SearchDPhyp({.relations = graph.relations, .keys = graph.keys, .graph = graph.edges}, {},
+                  nullptr, &trace);
+  trace.Finish(true);
+  EXPECT_EQ(observed.status, result.status);
+  EXPECT_EQ(observed.pairs, result.pairs);
+  EXPECT_EQ(observed.work, result.work);
+  EXPECT_TRUE(std::ranges::any_of(events.events, [&](const TraceEvent& e) {
+    return e.reason == "unsolved_child" && testing::Fact(e, "left") == (kAB | kC) &&
+           testing::Fact(e, "right") == kD && testing::Fact(e, "missing_left") == 1 &&
+           testing::Fact(e, "missing_right") == 0;
+  }));
 }
 
 TEST(DPhypTest, AForbiddenVertexExcludesTheEntireDestination) {
@@ -290,6 +306,99 @@ TEST(DPhypTest, SubsumedDestinationsDoNotAddGrowthSeedsInEitherEdgeOrder) {
   }
 }
 
+TEST(DPhypTest, TraceExplainsEndpointReductionAndSeedExclusion) {
+  constexpr auto kA = JoinVertex(0);
+  constexpr auto kB = JoinVertex(1);
+  constexpr auto kC = JoinVertex(2);
+  constexpr auto kD = JoinVertex(3);
+  constexpr auto kE = JoinVertex(4);
+  Graph graph(5);
+  graph.Add(kA, kB | kC);
+  graph.Add(kA, kC);  // Replaces BC before the next two edges revisit both destinations.
+  graph.Add(kA, kB | kC);
+  graph.Add(kC, kA);
+  graph.Add(kA, kB | kD);
+  graph.Add(kA, kB | kE);  // Incomparable with BD, but the same seed B.
+  const auto baseline = DiscoverDPhypPairs(5, graph.edges, 1000);
+  ASSERT_TRUE(baseline.complete);
+  testing::TraceRecorder events;
+  PlannerTrace trace(events, {.level = TraceLevel::kSearch});
+  trace.Start();
+  const auto pairs = DiscoverDPhypPairs(5, graph.edges, 1000, &trace);
+  trace.Finish(true);
+  ASSERT_TRUE(pairs.complete);
+  EXPECT_EQ(pairs.work, baseline.work);
+  EXPECT_EQ(pairs.buckets, baseline.buckets);
+  const auto* removed = events.Find("destination", "remove_superset");
+  ASSERT_NE(removed, nullptr);
+  EXPECT_EQ(testing::Fact(*removed, "set"), kA);
+  EXPECT_EQ(testing::Fact(*removed, "to"), kC);
+  EXPECT_EQ(testing::Fact(*removed, "other"), kB | kC);
+  EXPECT_NE(events.Find("destination", "duplicate"), nullptr);
+  EXPECT_TRUE(std::ranges::any_of(events.events, [&](const TraceEvent& event) {
+    return event.rule == "destination" && event.reason == "subsumed" &&
+           testing::Fact(event, "predicate") == 2 && testing::Fact(event, "other") == kC;
+  }));
+  const auto* repeated = events.Find("neighbor", "repeated_seed");
+  ASSERT_NE(repeated, nullptr);
+  EXPECT_EQ(testing::Fact(*repeated, "to"), kB | kE);
+  EXPECT_EQ(testing::Fact(*repeated, "seed"), kB);
+  EXPECT_NE(events.Find("neighbor", "forbidden"), nullptr);
+}
+
+TEST(DPhypTest, TraceLinksIncompleteComplementsToGrowthAndOrderedPairBuckets) {
+  constexpr auto kAB = JoinVertex(0) | JoinVertex(1);
+  constexpr auto kC = JoinVertex(2);
+  constexpr auto kD = JoinVertex(3);
+  Graph graph(4);
+  graph.Key(0, 1);
+  graph.Key(2, 3);
+  graph.Add(kAB, kC | kD);
+  const auto pairs = DiscoverDPhypPairs(4, graph.edges, 1000);
+  testing::TraceRecorder events;
+  PlannerTrace trace(events, {.level = TraceLevel::kSearch});
+  trace.Start();
+  trace.SetRegion(7);
+  const auto result =
+      SearchDPhyp({.relations = graph.relations, .keys = graph.keys, .graph = graph.edges}, {},
+                  nullptr, &trace);
+  trace.Finish(true);
+  ASSERT_EQ(result.status, DPhypStatus::kComplete);
+  std::size_t visits = 0;
+  std::array<std::size_t, kSearchRelations + 1> positions{};
+  for (const auto& event : events.events) {
+    if (event.rule == "grow") {
+      ++visits;
+      EXPECT_EQ(testing::Fact(event, "work"), Narrow<int64_t>(visits));
+    } else if (event.rule == "pair" && event.reason == "crossing") {
+      EXPECT_EQ(event.region_id, 7U);
+      EXPECT_EQ(testing::Fact(event, "work"), Narrow<int64_t>(visits));
+      const auto bucket = Narrow<std::size_t>(testing::Fact(event, "bucket").value_or(0));
+      ASSERT_LT(bucket, positions.size());
+      const auto position = positions[bucket]++;
+      ASSERT_LT(position, pairs.buckets[bucket].size());
+      EXPECT_EQ(testing::Fact(event, "position"), Narrow<int64_t>(position));
+      EXPECT_EQ(testing::Fact(event, "left"), pairs.buckets[bucket][position].left);
+      EXPECT_EQ(testing::Fact(event, "right"), pairs.buckets[bucket][position].right);
+    }
+  }
+  EXPECT_EQ(visits, pairs.work);
+  EXPECT_EQ(result.work, visits + (2 * result.pairs));
+  for (std::size_t i = 0; i < positions.size(); ++i) {
+    EXPECT_EQ(positions[i], pairs.buckets[i].size());
+  }
+  const auto* partial = events.Find("pair", "incomplete_endpoint");
+  ASSERT_NE(partial, nullptr);
+  EXPECT_EQ(testing::Fact(*partial, "left"), kAB);
+  EXPECT_EQ(testing::Fact(*partial, "right"), kC);
+  EXPECT_TRUE(std::ranges::any_of(events.events, [&](const TraceEvent& event) {
+    return event.rule == "grow" && event.reason == "complement" &&
+           event.event_id > partial->event_id && testing::Fact(event, "left") == kAB &&
+           testing::Fact(event, "parent") == kC && testing::Fact(event, "added") == kD &&
+           testing::Fact(event, "set") == (kC | kD);
+  }));
+}
+
 TEST(DPhypTest, StableTiesAndBudgetsIncludeBothOrientations) {
   Graph graph(3);
   graph.relations.assign(3, JoinRelation{.rows = 1});
@@ -322,6 +431,34 @@ TEST(DPhypTest, StableTiesAndBudgetsIncludeBothOrientations) {
     EXPECT_EQ(stopped.work, work);
     EXPECT_TRUE(stopped.memo.empty());
     EXPECT_TRUE(splits.empty());
+
+    testing::TraceRecorder events;
+    PlannerTrace trace(events, {.level = TraceLevel::kSearch, .rule = "work_limit"});
+    trace.Start();
+    const auto traced = SearchDPhyp(problem, {.max_work = work}, nullptr, &trace);
+    trace.Finish(true);
+    EXPECT_EQ(traced.status, stopped.status);
+    EXPECT_EQ(traced.work, stopped.work);
+    EXPECT_EQ(traced.pairs, stopped.pairs);
+    EXPECT_EQ(traced.entries, stopped.entries);
+    EXPECT_TRUE(traced.memo.empty());
+    EXPECT_EQ(events.Find("grow"), nullptr);
+    EXPECT_EQ(events.Find("pair"), nullptr);
+    const auto* exhausted = events.Find("work_limit");
+    ASSERT_NE(exhausted, nullptr);
+    EXPECT_EQ(exhausted->outcome, TraceOutcome::kRejected);
+    EXPECT_EQ(testing::Fact(*exhausted, "work"), Narrow<int64_t>(work));
+    EXPECT_EQ(testing::Fact(*exhausted, "max_work"), Narrow<int64_t>(work));
+    if (work == 17) {
+      EXPECT_EQ(exhausted->reason, "orientation");
+      EXPECT_EQ(testing::Fact(*exhausted, "left"), kC);
+      EXPECT_EQ(testing::Fact(*exhausted, "right"), kA | kB);
+    } else {
+      EXPECT_EQ(exhausted->reason, work == 2 ? "complement_growth" : "left_growth");
+      EXPECT_EQ(testing::Fact(*exhausted, "left"), work == 2 ? kB : 0U);
+      EXPECT_EQ(testing::Fact(*exhausted, "parent"), work == 3 ? kB : 0U);
+      EXPECT_EQ(testing::Fact(*exhausted, "added"), kC);
+    }
   }
   const auto no_trace = SearchDPhyp(problem, {.max_work = 11});
   EXPECT_EQ(no_trace.status, DPhypStatus::kWorkLimit);
@@ -380,6 +517,10 @@ TEST(DPhypTest, TraceLinksOrientedStepChargesToMemoCosts) {
     if (level != TraceLevel::kSearch) {
       EXPECT_EQ(sink.Find("work"), nullptr);
       EXPECT_EQ(sink.Find("subset_rows"), nullptr);
+      EXPECT_EQ(sink.Find("destination"), nullptr);
+      EXPECT_EQ(sink.Find("neighbor"), nullptr);
+      EXPECT_EQ(sink.Find("grow"), nullptr);
+      EXPECT_EQ(sink.Find("pair"), nullptr);
       continue;
     }
     const TraceEvent* charge = nullptr;

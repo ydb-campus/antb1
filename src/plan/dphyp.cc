@@ -30,30 +30,55 @@ JoinMask First(JoinMask set) { return set & (~set + 1U); }
 // makes the larger one redundant for growth, even with exclusions. Whenever the larger
 // endpoint is disjoint from the forbidden set, the smaller one is too. Cache this reduction
 // by source mask. All predicates remain in the original graph.
-std::vector<JoinMask> Destinations(JoinMask set, std::span<const JoinHyperedge> graph) {
+std::vector<JoinMask> Destinations(JoinMask set, std::span<const JoinHyperedge> graph,
+                                   PlannerTrace* trace) {
   std::vector<JoinMask> out;
-  const auto add = [&](JoinMask from, JoinMask to) {
+  const auto add = [&](JoinMask from, JoinMask to, JoinPredicateId predicate) {
     if ((from & set) != from || (to & set) != 0) {
       return;
     }
+    const auto record = [&](TraceOutcome outcome, std::string_view reason, JoinMask other) {
+      if (trace != nullptr) {
+        trace->Search("dphyp", "destination", outcome, reason,
+                      {{"set", set},
+                       {"predicate", predicate.index},
+                       {"from", from},
+                       {"to", to},
+                       {"other", other}});
+      }
+    };
     // Keep an antichain even while building the cache. Many predicates can share endpoints.
-    if (std::ranges::any_of(out, [to](JoinMask prior) { return (prior & to) == prior; })) {
+    const auto smaller =
+        std::ranges::find_if(out, [to](JoinMask prior) { return (prior & to) == prior; });
+    if (smaller != out.end()) {
+      record(TraceOutcome::kRejected, *smaller == to ? "duplicate" : "subsumed", *smaller);
       return;
     }
-    std::erase_if(out, [to](JoinMask prior) { return (prior & to) == to; });
+    std::erase_if(out, [&](JoinMask prior) {
+      if ((prior & to) != to) {
+        return false;
+      }
+      record(TraceOutcome::kApplied, "remove_superset", prior);
+      return true;
+    });
     out.push_back(to);
+    record(TraceOutcome::kApplied, "minimal", 0);
   };
   for (const JoinHyperedge& edge : graph) {
-    add(edge.left(), edge.right());
-    add(edge.right(), edge.left());
+    add(edge.left(), edge.right(), edge.predicate());
+    add(edge.right(), edge.left(), edge.predicate());
   }
   return out;
 }
 
 class PairDiscovery {
  public:
-  PairDiscovery(std::size_t vertices, std::span<const JoinHyperedge> graph, std::size_t max_work)
-      : graph_(graph), max_work_(max_work), destinations_(std::size_t{1} << vertices) {}
+  PairDiscovery(std::size_t vertices, std::span<const JoinHyperedge> graph, std::size_t max_work,
+                PlannerTrace* trace)
+      : graph_(graph),
+        max_work_(max_work),
+        destinations_(std::size_t{1} << vertices),
+        trace_(trace != nullptr && trace->WantsSearch() ? trace : nullptr) {}
 
   DPhypPairs Run(std::size_t vertices) {
     for (std::size_t i = vertices; i-- > 0;) {
@@ -68,37 +93,77 @@ class PairDiscovery {
   }
 
  private:
+  bool Wants(std::string_view rule) const {
+    return trace_ != nullptr && trace_->WantsDecision(rule);
+  }
+
   std::span<const JoinMask> FarEndpoints(JoinMask set) {
     auto& destinations = destinations_[set];
     if (!destinations) {
-      destinations = Destinations(set, graph_);
+      destinations = Destinations(set, graph_, Wants("destination") ? trace_ : nullptr);
     }
     return *destinations;
   }
 
-  JoinMask Neighbours(JoinMask set, JoinMask forbidden) {
+  JoinMask Neighbours(JoinMask set, JoinMask forbidden, JoinMask left) {
     JoinMask seeds = 0;
+    const bool observe = Wants("neighbor");
     for (const JoinMask to : FarEndpoints(set)) {
-      if ((to & forbidden) == 0) {
-        seeds |= First(to);
+      const auto seed = First(to);
+      const bool allowed = (to & forbidden) == 0;
+      if (observe) {
+        const bool fresh = (seed & seeds) == 0;
+        const std::string_view reason = fresh ? "seed" : "repeated_seed";
+        trace_->Search(
+            "dphyp", "neighbor",
+            allowed && fresh ? TraceOutcome::kApplied : TraceOutcome::kRejected,
+            allowed ? reason : "forbidden",
+            {{"set", set}, {"left", left}, {"forbidden", forbidden}, {"to", to}, {"seed", seed}});
+      }
+      if (allowed) {
+        seeds |= seed;
       }
     }
     return seeds;
   }
 
+  // A nonzero left identifies the fixed side while growing its complement. Record
+  // the visit before recursion so work is the exact charge, even on a failed visit.
   template <class Visit>
-  bool Grow(JoinMask set, JoinMask forbidden, const Visit& visit) {
+  bool Grow(JoinMask set, JoinMask forbidden, const Visit& visit, JoinMask left = 0,
+            JoinMask parent = 0) {
     if (pairs_.work == max_work_) {
+      if (Wants("work_limit")) {
+        trace_->Search("dphyp", "work_limit", TraceOutcome::kRejected,
+                       left == 0 ? "left_growth" : "complement_growth",
+                       {{"left", left},
+                        {"set", set},
+                        {"parent", parent},
+                        {"added", set ^ parent},
+                        {"forbidden", forbidden},
+                        {"work", pairs_.work},
+                        {"max_work", max_work_}});
+      }
       return false;
     }
     ++pairs_.work;
+    if (Wants("grow")) {
+      trace_->Search("dphyp", "grow", TraceOutcome::kApplied, left == 0 ? "left" : "complement",
+                     {{"left", left},
+                      {"set", set},
+                      {"parent", parent},
+                      {"added", set ^ parent},
+                      {"forbidden", forbidden},
+                      {"work", pairs_.work},
+                      {"max_work", max_work_}});
+    }
     if (!visit(set)) {
       return false;
     }
-    const JoinMask seeds = Neighbours(set, forbidden);
+    const JoinMask seeds = Neighbours(set, forbidden, left);
     // Every descendant has already made its choice about all seeds at this level.
     for (JoinMask add = seeds; add != 0; add = (add - 1) & seeds) {
-      if (!Grow(set | add, forbidden | seeds, visit)) {
+      if (!Grow(set | add, forbidden | seeds, visit, left, set)) {
         return false;
       }
     }
@@ -111,17 +176,31 @@ class PairDiscovery {
     // only witness, so the cached list also answers this test without rescanning all edges.
     const auto endpoints = FarEndpoints(left);
     const auto record = [&](JoinMask right) {
-      if (std::ranges::any_of(endpoints, [right](JoinMask to) { return (right & to) == to; })) {
+      const auto crossing =
+          std::ranges::find_if(endpoints, [right](JoinMask to) { return (right & to) == to; });
+      if (crossing != endpoints.end()) {
         const auto size = Narrow<std::size_t>(std::popcount(left | right));
+        if (Wants("pair")) {
+          trace_->Search("dphyp", "pair", TraceOutcome::kApplied, "crossing",
+                         {{"left", left},
+                          {"right", right},
+                          {"endpoint", *crossing},
+                          {"bucket", size},
+                          {"position", pairs_.buckets[size].size()},
+                          {"work", pairs_.work}});
+        }
         pairs_.buckets[size].push_back({.left = left, .right = right});
+      } else if (Wants("pair")) {
+        trace_->Search("dphyp", "pair", TraceOutcome::kSkipped, "incomplete_endpoint",
+                       {{"left", left}, {"right", right}, {"work", pairs_.work}});
       }
       return true;  // An incomplete endpoint can grow into a complete one.
     };
-    JoinMask pending = Neighbours(left, forbidden);
+    JoinMask pending = Neighbours(left, forbidden, left);
     while (pending != 0) {
       const JoinMask seed = std::bit_floor(pending);
       pending ^= seed;  // Exclude lower seeds so only one seed can produce each complement.
-      if (!Grow(seed, forbidden | pending, record)) {
+      if (!Grow(seed, forbidden | pending, record, left)) {
         return false;
       }
     }
@@ -131,6 +210,7 @@ class PairDiscovery {
   std::span<const JoinHyperedge> graph_;
   std::size_t max_work_;
   std::vector<std::optional<std::vector<JoinMask>>> destinations_;
+  PlannerTrace* trace_;
   DPhypPairs pairs_;
 };
 
@@ -152,7 +232,7 @@ class DPhypEnumerator {
         return std::move(result_);
       }
     }
-    const auto pairs = DiscoverDPhypPairs(vertices, graph_, limits_.max_work);
+    const auto pairs = DiscoverDPhypPairs(vertices, graph_, limits_.max_work, trace_);
     result_.work = pairs.work;
     if (!pairs.complete) {
       result_.status = DPhypStatus::kWorkLimit;
@@ -163,7 +243,7 @@ class DPhypEnumerator {
     for (const auto& bucket : pairs.buckets) {
       for (const auto& [left, right] : bucket) {
         if (memo_[left].cost < 0 || memo_[right].cost < 0) {
-          TraceMissingChild(trace_, left, right);
+          TraceMissingChild(trace_, left, right, memo_[left].cost < 0, memo_[right].cost < 0);
           continue;
         }
         ++result_.pairs;
@@ -194,15 +274,6 @@ class DPhypEnumerator {
   }
 
  private:
-  bool Spend() {
-    if (result_.work == limits_.max_work) {
-      result_.status = DPhypStatus::kWorkLimit;
-      return false;
-    }
-    ++result_.work;
-    return true;
-  }
-
   bool Retain(JoinMask set, int64_t cost, DPhypSplit split, int64_t work = 0) {
     DPhypEntry& entry = memo_[set];
     const auto observe = [&](TraceOutcome outcome, std::string_view reason) {
@@ -235,9 +306,18 @@ class DPhypEnumerator {
   }
 
   bool Consider(JoinMask left, JoinMask right) {
-    if (!Spend()) {
+    if (result_.work == limits_.max_work) {
+      result_.status = DPhypStatus::kWorkLimit;
+      if (trace_ != nullptr && trace_->WantsSearch() && trace_->WantsDecision("work_limit")) {
+        trace_->Search("dphyp", "work_limit", TraceOutcome::kRejected, "orientation",
+                       {{"left", left},
+                        {"right", right},
+                        {"work", result_.work},
+                        {"max_work", limits_.max_work}});
+      }
       return false;
     }
+    ++result_.work;
     const Int128 children = Int128{memo_[left].cost} + memo_[right].cost;
     const auto work = model_.StepCost(left, right, fixed_build_);
     const int64_t total = SaturatedEstimate(children + work);
@@ -256,13 +336,13 @@ class DPhypEnumerator {
 }  // namespace
 
 DPhypPairs DiscoverDPhypPairs(std::size_t vertices, std::span<const JoinHyperedge> graph,
-                              std::size_t max_work) {
+                              std::size_t max_work, PlannerTrace* trace) {
   ANTB1_CHECK(vertices <= kSearchRelations);
   const JoinMask all = (JoinMask{1} << vertices) - 1;
   for (const JoinHyperedge& edge : graph) {
     ANTB1_CHECK(((edge.left() | edge.right()) & ~all) == 0);
   }
-  return PairDiscovery(vertices, graph, max_work).Run(vertices);
+  return PairDiscovery(vertices, graph, max_work, trace).Run(vertices);
 }
 
 DPhypResult SearchDPhyp(const DPhypProblem& problem, DPhypLimits limits,

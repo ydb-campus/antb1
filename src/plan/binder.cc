@@ -9900,7 +9900,7 @@ std::vector<JoinStep> Binder::OrderConnectedBlock(std::size_t b) const {
                        {"limit", kSearchRelations}});
     }
     return OrderJoins(block.stats, block.edges, options_.build_side_ratio, options_.join_order,
-                      inputs, options_.trace);
+                      inputs, options_.trace, b);
   };
   // Begin with flat projection blocks, where every output dependency is available here.
   if (options_.join_order == JoinOrderSearch::kGreedy || UsesDPhyp(options_.join_order)) {
@@ -10371,8 +10371,8 @@ arrow::Status Binder::OrderBlock(std::size_t b) {
                               {"core", core.size()},
                               {"one_row", block.one_row.size()}});
   }
-  block.steps =
-      OrderJoins(stats, edges, options_.build_side_ratio, options_.join_order, {}, options_.trace);
+  block.steps = OrderJoins(stats, edges, options_.build_side_ratio, options_.join_order, {},
+                           options_.trace, b);
   for (JoinStep& step : block.steps) {
     for (JoinOperand* operand : {&step.left, &step.right}) {
       if (!operand->step) {

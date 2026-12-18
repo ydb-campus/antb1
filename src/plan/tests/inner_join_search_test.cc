@@ -156,6 +156,35 @@ TEST(InnerJoinSearchTest, InfersTheSmallPairAndKeepsOneIndependentKeyAboveIt) {
   }
 }
 
+TEST(InnerJoinSearchTest, TraceSeparatesPricingAKeyCycleFromReconstructingTheWinner) {
+  for (const bool uniform : {false, true}) {
+    SCOPED_TRACE(uniform);
+    const auto ab = Join(Scan(kA, 4, 4), Scan(kB, 1000, uniform ? 4 : 20), kA, kB);
+    const auto tree = ResolveSubtreePositions(Join(ab, Scan(kC, 5, 4), kB, kC));
+    const DPhypLimits limits{.memory_limit = 1};
+    RowEstimates plain_estimates;
+    const auto plain = SearchInnerJoins(tree, plain_estimates, kBuildSideRatio, limits);
+    testing::TraceRecorder events;
+    PlannerTrace trace(events, {.level = TraceLevel::kSearch});
+    trace.Start();
+    RowEstimates estimates(&trace);
+    const auto result = SearchInnerJoins(tree, estimates, kBuildSideRatio, limits);
+    trace.Finish(true);
+    ASSERT_EQ(result.search, DPhypStatus::kComplete);
+    EXPECT_EQ(result.work, plain.work);
+    EXPECT_EQ(result.best_cost, plain.best_cost);
+    EXPECT_EQ(result.entries, plain.entries);
+    EXPECT_EQ(Explain({.root = result.root}), Explain({.root = plain.root}));
+    EXPECT_EQ(events.Find("crossing_key", "uniform_domains") != nullptr, uniform);
+    EXPECT_EQ(events.Find("crossing_key", "already_implied") != nullptr, !uniform);
+    const auto* dropped = events.Find("reconstruct_key", "already_implied");
+    ASSERT_NE(dropped, nullptr);
+    EXPECT_EQ(testing::Fact(*dropped, "null_equal"), 0);
+    EXPECT_GT(testing::Fact(*dropped, "a_column").value_or(0), 0);
+    EXPECT_GT(testing::Fact(*dropped, "b_column").value_or(0), 0);
+  }
+}
+
 TEST(InnerJoinSearchTest, HonorsTheBuildRatioOnTheWinningSplit) {
   const auto input = Chain(false, false);
   RowEstimates estimates;
@@ -408,6 +437,20 @@ TEST(InnerJoinSearchTest, KeepsACostlierChildToFitAnOverlappingBuild) {
   EXPECT_EQ(work.search, DPhypStatus::kWorkLimit);
   EXPECT_EQ(work.root, root);
   EXPECT_EQ(work.best_peak_bytes, -1);
+  testing::TraceRecorder stopped;
+  PlannerTrace recorder(stopped, {.level = TraceLevel::kSearch, .rule = "work_limit"});
+  recorder.Start();
+  RowEstimates observed(&recorder);
+  const auto limited = SearchInnerJoins(root, observed, kBuildSideRatio, limits);
+  recorder.Finish(true);
+  EXPECT_EQ(limited.work, work.work);
+  EXPECT_EQ(limited.search, work.search);
+  EXPECT_EQ(limited.root, root);
+  const auto* limit = stopped.Find("work_limit", "orientation");
+  ASSERT_NE(limit, nullptr);
+  EXPECT_EQ(testing::Fact(*limit, "max_work"), testing::Fact(*limit, "work"));
+  EXPECT_GT(testing::Fact(*limit, "left_candidate").value_or(0), 0);
+  EXPECT_GT(testing::Fact(*limit, "right_candidate").value_or(0), 0);
   limits.max_work = chosen.work;
   limits.max_entries = chosen.entries - 1;
   const auto space = search(root);

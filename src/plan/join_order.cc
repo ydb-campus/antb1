@@ -45,6 +45,14 @@ std::vector<std::vector<std::size_t>> EdgesOf(std::size_t relations,
   return out;
 }
 
+// Several inner blocks can share a SELECT. Each connected component restarts
+// input masks and step numbers. The offset links local steps to binding.join_step.
+struct OrderScope {
+  std::size_t join_block;
+  std::size_t component;
+  std::size_t offset;
+};
+
 // DPccp (Moerkotte and Neumann 2006) enumerates connected splits of a binary graph.
 // Cache singleton adjacency for growth. Discovery and emission use the same endpoint test.
 class Searcher {
@@ -52,13 +60,14 @@ class Searcher {
   using Mask = JoinMask;
 
   Searcher(std::span<const JoinRelation> relations, std::span<const JoinEdge> edges,
-           JoinCostInputs cost_inputs, PlannerTrace* trace)
+           JoinCostInputs cost_inputs, PlannerTrace* trace, OrderScope scope)
       : relations_(relations),
         edges_(edges),
         model_(relations, edges, cost_inputs,
                trace != nullptr && trace->WantsSearch() ? trace : nullptr),
         n_(relations.size()),
-        trace_(trace) {
+        trace_(trace),
+        scope_(scope) {
     ANTB1_CHECK(n_ >= 2);
     ANTB1_CHECK(n_ <= kSearchRelations);
     adjacent_.assign(n_, 0);
@@ -101,8 +110,9 @@ class Searcher {
           return std::popcount(sx) != std::popcount(sy) ? std::popcount(sx) < std::popcount(sy)
                                                         : sx < sy;
         });
-    for (const auto& [left, right] : pairs_) {
-      Consider(left, right);
+    for (std::size_t i = 0; i < pairs_.size(); ++i) {
+      const auto& [left, right] = pairs_[i];
+      Consider(left, right, i);
     }
     return memo_[All()].cost >= 0;
   }
@@ -149,10 +159,13 @@ class Searcher {
         JoinRowsOf(edges_, std::max<int64_t>(left.rows.value_or(kLargest), 0),
                    std::max<int64_t>(right.rows.value_or(kLargest), 0), crossing, trace_);
     const auto build = ChooseBuildSide(left.rows, right.rows, ratio, trace_);
-    if (trace_ != nullptr) {
+    if (trace_ != nullptr && trace_->WantsDecision("dpccp_orientation")) {
       trace_->Decision("binding", "dpccp_orientation", TraceOutcome::kApplied,
                        unknown_right ? "probe_unknown" : "lowest_input_first",
-                       {{"set", s},
+                       {{"join_block", scope_.join_block},
+                        {"component", scope_.component},
+                        {"join", scope_.offset + steps.size()},
+                        {"set", s},
                         {"normalized_left", entry.left},
                         {"normalized_right", entry.right},
                         {"left", left_mask},
@@ -184,14 +197,46 @@ class Searcher {
 
   // The relations an edge connects to `s`, minus `s` itself and minus `forbidden`. One of the two
   // places the graph model is read.
-  [[nodiscard]] Mask Neighbours(Mask s, Mask forbidden) const {
+  [[nodiscard]] Mask Neighbours(Mask s, Mask forbidden, std::string_view stage,
+                                Mask paired = 0) const {
     Mask out = 0;
     for (std::size_t r = 0; r < n_; ++r) {
       if ((s & JoinVertex(r)) != 0) {
         out |= adjacent_[r];
       }
     }
-    return out & ~s & ~forbidden;
+    const Mask adjacent = out & ~s;
+    const Mask available = adjacent & ~forbidden;
+    if (trace_ != nullptr && trace_->WantsSearch() && trace_->WantsDecision("dpccp_neighbors")) {
+      trace_->Search("binding", "dpccp_neighbors",
+                     available == 0 ? TraceOutcome::kSkipped : TraceOutcome::kApplied, stage,
+                     {{"join_block", scope_.join_block},
+                      {"component", scope_.component},
+                      {"set", s},
+                      {"paired", paired},
+                      {"adjacent", adjacent},
+                      {"forbidden", forbidden},
+                      {"excluded", adjacent & forbidden},
+                      {"available", available}});
+    }
+    return available;
+  }
+
+  // The masks link discovery to consideration without enlarging the pair vector.
+  void DiscoverPair(Mask left, Mask right, Mask added = 0) {
+    pairs_.emplace_back(left, right);
+    if (trace_ != nullptr && trace_->WantsSearch() && trace_->WantsDecision("dpccp_pair")) {
+      trace_->Search("binding", "dpccp_pair", TraceOutcome::kApplied,
+                     added == 0 ? "seed" : "extension",
+                     {{"join_block", scope_.join_block},
+                      {"component", scope_.component},
+                      {"discovery", pairs_.size() - 1},
+                      {"left_mask", left},
+                      {"right_mask", right},
+                      {"added", added},
+                      {"set", left | right},
+                      {"size", std::popcount(left | right)}});
+    }
   }
 
   // Whether an edge joins the two sets: with pair edges, one end in each. The other place the
@@ -211,7 +256,7 @@ class Searcher {
 
   // Grows a connected subgraph from `s`, emitting the complements of every one it reaches.
   void GrowSubgraph(Mask s, Mask forbidden) {
-    const Mask neighbours = Neighbours(s, forbidden);
+    const Mask neighbours = Neighbours(s, forbidden, "grow_subgraph");
     ForEachSubset(neighbours, [&](Mask add) { FindComplements(s | add); });
     ForEachSubset(neighbours, [&](Mask add) { GrowSubgraph(s | add, forbidden | neighbours); });
   }
@@ -220,23 +265,23 @@ class Searcher {
   void FindComplements(Mask s) {
     const std::size_t lowest = Lowest(s);
     const Mask forbidden = s | Below(lowest);
-    const Mask neighbours = Neighbours(s, forbidden);
+    const Mask neighbours = Neighbours(s, forbidden, "find_complements");
     for (std::size_t v = n_; v-- > 0;) {
       const Mask bit = JoinVertex(v);
       if ((neighbours & bit) == 0) {
         continue;
       }
-      pairs_.emplace_back(s, bit);
+      DiscoverPair(s, bit);
       GrowComplement(s, bit, forbidden | (neighbours & (Below(v) | bit)));
     }
   }
 
   // Grows the complement `s2` of `s1`, pairing the two whenever an edge still joins them.
   void GrowComplement(Mask s1, Mask s2, Mask forbidden) {
-    const Mask neighbours = Neighbours(s2, forbidden);
+    const Mask neighbours = Neighbours(s2, forbidden, "grow_complement", s1);
     ForEachSubset(neighbours, [&](Mask add) {
       if (Connected(s1, s2 | add)) {
-        pairs_.emplace_back(s1, s2 | add);
+        DiscoverPair(s1, s2 | add, add);
       }
     });
     ForEachSubset(neighbours,
@@ -246,7 +291,7 @@ class Searcher {
   // The join of two solved subsets, if it is the cheapest plan for their union so far. Ties keep
   // the plan found first, and the pairs are applied in a fixed order, so the choice is a function
   // of the relations and the edges alone.
-  void Consider(Mask s1, Mask s2) {
+  void Consider(Mask s1, Mask s2, std::size_t order) {
     const Entry& left = memo_[s1];
     const Entry& right = memo_[s2];
     ANTB1_CHECK(left.cost >= 0);  // applied in order of size: a sub-plan is always solved
@@ -258,13 +303,19 @@ class Searcher {
     const bool retain = out.cost < 0 || total < out.cost;
     // The lower minimum relation is the left input, so that a tree reads from where it begins.
     const bool flip = retain && Lowest(s2) < Lowest(s1);
-    if (trace_ != nullptr && trace_->WantsSearch()) {
+    if (trace_ != nullptr && trace_->WantsSearch() && trace_->WantsDecision("dpccp_candidate")) {
       const std::string_view win = out.cost < 0 ? "first_plan" : "cheaper_plan_found";
       const std::string_view lose = total == out.cost ? "equal_cost" : "initial_plan_cheaper";
       trace_->Search("binding", "dpccp_candidate",
                      retain ? TraceOutcome::kApplied : TraceOutcome::kRejected, retain ? win : lose,
-                     {{"left_mask", s1},
+                     {{"join_block", scope_.join_block},
+                      {"component", scope_.component},
+                      {"order", order},
+                      {"set", s},
+                      {"left_mask", s1},
                       {"right_mask", s2},
+                      {"previous_left", out.left},
+                      {"previous_right", out.right},
                       {"left_cost", left.cost},
                       {"right_cost", right.cost},
                       {"work", work},
@@ -283,6 +334,7 @@ class Searcher {
   JoinCostModel model_;
   std::size_t n_;
   PlannerTrace* trace_;
+  OrderScope scope_;
   std::vector<Mask> adjacent_;
   std::vector<JoinHyperedge> graph_;
   std::vector<Entry> memo_;
@@ -294,7 +346,7 @@ class Orderer {
  public:
   Orderer(std::span<const JoinRelation> relations, std::span<const JoinEdge> edges,
           int64_t build_side_ratio, JoinOrderSearch search, JoinCostInputs cost_inputs,
-          PlannerTrace* trace)
+          PlannerTrace* trace, OrderScope scope)
       : relations_(relations),
         edges_(edges),
         edges_of_(EdgesOf(relations.size(), edges)),
@@ -302,15 +354,18 @@ class Orderer {
         ratio_(build_side_ratio),
         search_(search),
         cost_inputs_(cost_inputs),
-        trace_(trace) {
+        trace_(trace),
+        scope_(scope) {
     ANTB1_CHECK(build_side_ratio >= 100);
   }
 
   std::vector<JoinStep> Order() {
     const auto record = [&](std::string_view reason) {
-      if (trace_ != nullptr) {
+      if (trace_ != nullptr && trace_->WantsDecision("initial_order")) {
         trace_->Decision("binding", "initial_order", TraceOutcome::kApplied, reason,
-                         {{"inputs", relations_.size()},
+                         {{"join_block", scope_.join_block},
+                          {"component", scope_.component},
+                          {"inputs", relations_.size()},
                           {"edges", edges_.size()},
                           {"limit", kSearchRelations},
                           {"build_ratio", ratio_}});
@@ -334,7 +389,7 @@ class Orderer {
       return Greedy();
     }
     if (search_ != JoinOrderSearch::kGreedy && relations_.size() <= kSearchRelations) {
-      Searcher searcher(relations_, edges_, cost_inputs_, trace_);
+      Searcher searcher(relations_, edges_, cost_inputs_, trace_, scope_);
       if (searcher.Solve()) {
         record("dpccp");
         std::vector<JoinStep> steps;
@@ -366,10 +421,13 @@ class Orderer {
     }
     // The probe is the left input of the first step rather than a step of its own: a step is a
     // join, and the probe joins nothing by itself.
-    if (trace_ != nullptr) {
+    if (trace_ != nullptr && trace_->WantsDecision("greedy_probe")) {
       trace_->Decision("binding", "greedy_probe", TraceOutcome::kApplied,
                        relations_[probe].rows ? "largest_input" : "unknown_rows",
-                       {{"input", probe}, {"rows", relations_[probe].rows.value_or(-1)}});
+                       {{"join_block", scope_.join_block},
+                        {"component", scope_.component},
+                        {"input", probe},
+                        {"rows", relations_[probe].rows.value_or(-1)}});
     }
     joined_[probe] = true;
     JoinOperand left{.step = false, .index = probe};
@@ -383,12 +441,16 @@ class Orderer {
         }
         const std::optional<int64_t> estimate = Estimate(c, joined_rows);
         const bool better = estimate.has_value() && (!next.has_value() || *estimate < smallest);
-        if (trace_ != nullptr && trace_->WantsSearch()) {
+        if (trace_ != nullptr && trace_->WantsSearch() &&
+            trace_->WantsDecision("greedy_candidate")) {
           const std::string_view loss = estimate ? "no_improvement" : "disconnected";
           trace_->Search("binding", "greedy_candidate",
                          better ? TraceOutcome::kApplied : TraceOutcome::kRejected,
                          better ? "smallest_so_far" : loss,
-                         {{"step", steps.size()},
+                         {{"join_block", scope_.join_block},
+                          {"component", scope_.component},
+                          {"join", scope_.offset + steps.size()},
+                          {"step", steps.size()},
                           {"input", c},
                           {"rows", estimate.value_or(-1)},
                           {"previous_rows", next.has_value() ? smallest : -1}});
@@ -469,6 +531,7 @@ class Orderer {
   JoinOrderSearch search_;
   JoinCostInputs cost_inputs_;
   PlannerTrace* trace_;
+  OrderScope scope_;
 };
 
 }  // namespace
@@ -599,10 +662,13 @@ void InferJoinEdges(std::vector<JoinEdge>& edges, PlannerTrace* trace, std::size
 std::vector<JoinStep> OrderJoins(std::span<const JoinRelation> relations,
                                  std::span<const JoinEdge> edges, int64_t build_side_ratio,
                                  JoinOrderSearch search, JoinCostInputs cost_inputs,
-                                 PlannerTrace* trace) {
+                                 PlannerTrace* trace, std::size_t join_block) {
   const auto connected_order = [&](std::span<const JoinRelation> part,
-                                   std::span<const JoinEdge> keys, JoinCostInputs cost) {
-    auto steps = Orderer(part, keys, build_side_ratio, search, cost, trace).Order();
+                                   std::span<const JoinEdge> keys, JoinCostInputs cost,
+                                   std::size_t component = 0, std::size_t offset = 0,
+                                   std::span<const std::size_t> edge_index = {}) {
+    const OrderScope scope{.join_block = join_block, .component = component, .offset = offset};
+    auto steps = Orderer(part, keys, build_side_ratio, search, cost, trace, scope).Order();
     // Only this range has a choice of association. A pair has just one
     // split and above the cap both modes use the same greedy walk. Mark
     // each component before combining disconnected parts with crosses.
@@ -613,8 +679,31 @@ std::vector<JoinStep> OrderJoins(std::span<const JoinRelation> relations,
     // Walk the chosen tree in dependency order. Retain a written or inferred predicate exactly
     // when the inputs and the keys already retained do not yet establish it.
     IndependentKeys enforced;
-    for (JoinStep& step : steps) {
-      std::erase_if(step.edges, [&](std::size_t index) { return !enforced.Add(keys[index]); });
+    const bool observe = trace != nullptr && trace->WantsDecision("independent_key");
+    for (std::size_t i = 0; i < steps.size(); ++i) {
+      std::erase_if(steps[i].edges, [&](std::size_t index) {
+        const bool keep = enforced.Add(keys[index]);
+        if (observe) {
+          // Use the caller's numbering even for disconnected components.
+          const auto original = edge_index.empty() ? index : edge_index[index];
+          const auto& edge = edges[original];
+          const std::string_view retained =
+              edge.a_key == kNoColumnId ? "no_column_id" : "independent";
+          trace->Decision("binding", "independent_key",
+                          keep ? TraceOutcome::kApplied : TraceOutcome::kSkipped,
+                          keep ? retained : "already_implied",
+                          {{"join_block", join_block},
+                           {"component", component},
+                           {"join", offset + i},
+                           {"edge", original},
+                           {"a", edge.a},
+                           {"b", edge.b},
+                           {"a_column", std::to_underlying(edge.a_key)},
+                           {"b_column", std::to_underlying(edge.b_key)},
+                           {"null_equal", edge.null_equal}});
+        }
+        return !keep;
+      });
     }
     return steps;
   };
@@ -655,10 +744,11 @@ std::vector<JoinStep> OrderJoins(std::span<const JoinRelation> relations,
   std::vector<Part> ordered;
   ordered.reserve(parts.size());
   for (const std::vector<std::size_t>& members : parts) {
-    if (trace != nullptr && trace->WantsDecisions()) {
+    if (trace != nullptr && trace->WantsDecision("component_input")) {
       for (std::size_t i = 0; i < members.size(); ++i) {
         trace->Decision("binding", "component_input", TraceOutcome::kApplied, "local_numbering",
-                        {{"component", part_of[members.front()]},
+                        {{"join_block", join_block},
+                         {"component", part_of[members.front()]},
                          {"input", members[i]},
                          {"local", i},
                          {"rows", relations[members[i]].rows.value_or(-1)}});
@@ -697,7 +787,8 @@ std::vector<JoinStep> OrderJoins(std::span<const JoinRelation> relations,
       }
     }
     const std::size_t offset = steps.size();
-    for (JoinStep step : connected_order(part_relations, part_edges, {})) {
+    for (JoinStep step : connected_order(part_relations, part_edges, {}, part_of[members.front()],
+                                         offset, edge_index)) {
       for (JoinOperand* operand : {&step.left, &step.right}) {
         operand->index = operand->step ? offset + operand->index : members[operand->index];
       }
@@ -719,7 +810,7 @@ std::vector<JoinStep> OrderJoins(std::span<const JoinRelation> relations,
   std::ranges::rotate(ordered.begin(), largest, largest + 1);
   std::ranges::stable_sort(ordered.begin() + 1, ordered.end(),
                            [](const Part& x, const Part& y) { return x.rows < y.rows; });
-  if (trace != nullptr && trace->WantsDecisions()) {
+  if (trace != nullptr && trace->WantsDecision("component_order")) {
     for (std::size_t p = 0; p < ordered.size(); ++p) {
       const auto& part = ordered[p];
       // The first FROM item wins a probe tie. The remaining equal builds keep their FROM order.
@@ -727,7 +818,8 @@ std::vector<JoinStep> OrderJoins(std::span<const JoinRelation> relations,
           p == 0 ? part.rows == ordered.back().rows : part.rows == ordered[p - 1].rows;
       trace->Decision("binding", "component_order", TraceOutcome::kApplied,
                       p == 0 ? "largest_probe" : "ascending_build",
-                      {{"component", part_of[part.first]},
+                      {{"join_block", join_block},
+                       {"component", part_of[part.first]},
                        {"first_input", part.first},
                        {"rows", part.rows},
                        {"position", p},

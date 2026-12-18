@@ -1514,6 +1514,56 @@ TEST(DirectedJoinSearchTest, DecimalResidualCanUseBoundsOnAHiddenRightInput) {
   }
 }
 
+TEST(DirectedJoinSearchTest, TraceIdentifiesTheConsumerThatStillNeedsAWitness) {
+  // Exercise the visibility guard independently of extraction. Start with a
+  // legal inner tree, then propose hiding B while its output is still needed.
+  const auto ab = Join({.left = Scan(kA, 10), .right = Scan(kB, 10), .keys = {Key(kA, kB)}});
+  const auto tree = Join({.left = ab, .right = Scan(kC, 10), .keys = {Key(kB, kC)}});
+  auto extracted = ExtractJoinRegion(tree, JoinRegionMode::kDirected);
+  if (!extracted) {
+    FAIL() << "expected a directed region";
+  }
+  auto& region = *extracted;
+  ASSERT_EQ(region.joins.size(), 2U);
+  auto semi = Top(ab);
+  semi.kind = JoinKind::kSemi;
+  region.joins[0].original = Join(std::move(semi));
+  for (const bool output : {true, false}) {
+    SCOPED_TRACE(output);
+    if (!output) {
+      std::erase(region.output, kB);
+    }
+    RowEstimates plain_estimates;
+    const auto plain = SearchDirectedRegion(tree, region, plain_estimates, kBuildSideRatio, {});
+    testing::TraceRecorder events;
+    PlannerTrace trace(events, {.level = TraceLevel::kSearch, .rule = "split"});
+    trace.Start();
+    RowEstimates estimates(&trace);
+    const auto result = SearchDirectedRegion(tree, region, estimates, kBuildSideRatio, {}, &trace);
+    trace.Finish(true);
+    ASSERT_EQ(result.search, DPhypStatus::kNoPlan);
+    EXPECT_EQ(result.search, plain.search);
+    EXPECT_EQ(result.root, tree);
+    EXPECT_EQ(result.work, plain.work);
+    EXPECT_EQ(result.entries, plain.entries);
+    const auto* live = events.Find("split", "live_witness");
+    ASSERT_NE(live, nullptr);
+    EXPECT_EQ(testing::Fact(*live, "operator"), 0);
+    EXPECT_EQ(testing::Fact(*live, "live"), JoinVertex(1));
+    EXPECT_EQ(testing::Fact(*live, "consumer"), output ? -1 : 1);
+    EXPECT_GT(testing::Fact(*live, "left_candidate").value_or(0), 0);
+    EXPECT_GT(testing::Fact(*live, "right_candidate").value_or(0), 0);
+    const auto* child = events.Find("split", "unsolved_child");
+    ASSERT_NE(child, nullptr);
+    EXPECT_EQ(testing::Fact(*child, "missing_left"), 1);
+    EXPECT_EQ(testing::Fact(*child, "missing_right"), 0);
+    const auto* missing = events.Find("split", "missing_input");
+    ASSERT_NE(missing, nullptr);
+    EXPECT_NE(testing::Fact(*missing, "missing").value_or(0), 0);
+    EXPECT_EQ(events.Find("orientation"), nullptr);
+  }
+}
+
 TEST(DirectedJoinSearchTest, BudgetExhaustionKeepsTheOriginalCompletePlan) {
   const auto input = TwoKeys(1, false);
   RowEstimates estimates;
@@ -1527,6 +1577,21 @@ TEST(DirectedJoinSearchTest, BudgetExhaustionKeepsTheOriginalCompletePlan) {
       SearchDirectedJoins(input, estimates, kBuildSideRatio, {.max_work = full.work - 1});
   EXPECT_EQ(last.search, DPhypStatus::kWorkLimit);
   EXPECT_EQ(last.root, input);
+  testing::TraceRecorder events;
+  PlannerTrace trace(events, {.level = TraceLevel::kSearch, .rule = "work_limit"});
+  trace.Start();
+  RowEstimates observed(&trace);
+  const auto stopped =
+      SearchDirectedJoins(input, observed, kBuildSideRatio, {.max_work = full.work - 1});
+  trace.Finish(true);
+  EXPECT_EQ(stopped.work, last.work);
+  EXPECT_EQ(stopped.search, last.search);
+  EXPECT_EQ(stopped.root, input);
+  const auto* limit = events.Find("work_limit", "orientation");
+  ASSERT_NE(limit, nullptr);
+  EXPECT_EQ(testing::Fact(*limit, "max_work"), testing::Fact(*limit, "work"));
+  EXPECT_GT(testing::Fact(*limit, "left_candidate").value_or(0), 0);
+  EXPECT_GT(testing::Fact(*limit, "right_candidate").value_or(0), 0);
   const auto leaves = SearchDirectedJoins(input, estimates, kBuildSideRatio, {.max_entries = 3});
   EXPECT_EQ(leaves.search, DPhypStatus::kMemoLimit);
   EXPECT_EQ(leaves.root, input);
