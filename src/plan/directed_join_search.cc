@@ -277,9 +277,12 @@ struct Operation {
     return proposed;
   }
 
-  void TraceBuild(PlannerTrace& trace, const Output& left, const Output& right, int64_t ratio,
-                  std::size_t index, std::size_t candidate, BuildSide proposed, BuildSide side,
-                  bool reconstructed) const {
+  void TraceBuild(PlannerTrace& trace, const Output& left, const Output& right,
+                  std::optional<int64_t> ratio, std::size_t index, std::size_t candidate,
+                  BuildSide proposed, BuildSide side, bool reconstructed) const {
+    if (!trace.WantsDecision("directed_build")) {
+      return;
+    }
     auto reason = BuildConstraint(right.streaming);
     if (reason.empty()) {
       if (!left.rows || !right.rows) {
@@ -294,11 +297,12 @@ struct Operation {
                     {"kind", std::to_underlying(kind)},
                     {"left_rows", left.rows.value_or(-1)},
                     {"right_rows", right.rows.value_or(-1)},
-                    {"ratio", ratio},
-                    {"threshold", Threshold(ratio)},
+                    {"ratio", ratio.value_or(-1)},
+                    {"threshold", ratio ? Threshold(*ratio) : -1},
                     {"right_streams", right.streaming},
                     {"proposed_left", proposed == BuildSide::kLeft},
                     {"build_left", side == BuildSide::kLeft},
+                    {"input_override", !ratio.has_value()},
                     {"reconstructed", reconstructed}});
   }
 
@@ -466,6 +470,7 @@ struct Problem {
 
   JoinSearchReason Prepare(PlannerTrace* trace) {
     JoinMask padded = 0;
+    const bool observe = trace != nullptr && trace->WantsDecision("directed_proof");
     for (const auto id : region.output) {
       outputs |= region.SourceOf(id).Visibility();
     }
@@ -473,7 +478,7 @@ struct Problem {
       const auto& join = op.node();
       Operation operation{.kind = join.kind, .has_residual = !join.residual.empty()};
       const auto reject = [&](JoinSearchReason reason, std::size_t item) {
-        if (trace != nullptr) {
+        if (observe) {
           std::string_view field = "residual";
           if (reason == JoinSearchReason::kUnsupportedKey) {
             field = "key";
@@ -500,7 +505,7 @@ struct Problem {
         // Earlier outer joins can invalidate a scan's non-NULL proof.
         if (!key.null_equal || (padded & sources) == 0) {
           inputs.SetDomains(*edge, trace);
-        } else if (trace != nullptr) {
+        } else if (observe) {
           trace->Decision("cost", "directed_proof", TraceOutcome::kSkipped, "padded_null_equal",
                           {{"operator", operations.size()},
                            {"key", operation.keys.size()},
@@ -520,7 +525,7 @@ struct Problem {
           if (raw_probe) {
             operation.nullable_probe = inputs.Column(edge->a_key).nullable_scan;
           }
-          if (trace != nullptr) {
+          if (observe) {
             trace->Decision("cost", "directed_proof", TraceOutcome::kApplied, "null_evidence",
                             {{"operator", operations.size()},
                              {"raw_witness", raw_witness},
@@ -552,7 +557,7 @@ struct Problem {
       if (join.kind == JoinKind::kInner && !connected) {
         return reject(JoinSearchReason::kCrossProduct, join.residual.size());
       }
-      if (trace != nullptr) {
+      if (observe) {
         const std::string_view reason = connected ? "residual_connects" : "directed";
         trace->Decision("cost", "directed_proof", TraceOutcome::kApplied,
                         !join.keys.empty() ? "keyed" : reason,
@@ -584,19 +589,24 @@ struct Problem {
 
   void TraceEdges(PlannerTrace& trace) const {
     // All anchors of a directed operator consume the same predicate bundle.
-    for (const auto& edge : graph) {
-      const auto i = edge.predicate().index;
-      const auto& op = operations[i];
-      trace.Search("dphyp", "hyperedge", TraceOutcome::kApplied, "operator_bundle",
-                   {{"predicate", i},
-                    {"left", edge.left()},
-                    {"right", edge.right()},
-                    {"node_id", trace.NodeId(region.joins[i].original)},
-                    {"kind", std::to_underlying(op.kind)},
-                    {"reads", op.reads},
-                    {"fixed_right", eligibility[i].fixed_right},
-                    {"keys", op.keys.size()},
-                    {"residual", op.has_residual}});
+    if (trace.WantsDecision("hyperedge")) {
+      for (const auto& edge : graph) {
+        const auto i = edge.predicate().index;
+        const auto& op = operations[i];
+        trace.Search("dphyp", "hyperedge", TraceOutcome::kApplied, "operator_bundle",
+                     {{"predicate", i},
+                      {"left", edge.left()},
+                      {"right", edge.right()},
+                      {"node_id", trace.NodeId(region.joins[i].original)},
+                      {"kind", std::to_underlying(op.kind)},
+                      {"reads", op.reads},
+                      {"fixed_right", eligibility[i].fixed_right},
+                      {"keys", op.keys.size()},
+                      {"residual", op.has_residual}});
+      }
+    }
+    if (!trace.WantsDecision("conflict")) {
+      return;
     }
     for (std::size_t i = 0; i < eligibility.size(); ++i) {
       for (const auto& rule : eligibility[i].conflicts) {
@@ -616,6 +626,11 @@ struct Problem {
       const auto& left = plans[op.left];
       const auto& right = plans[op.right];
       const auto side = operations[i].Executable(op.node().build, right.output.streaming);
+      if (trace != nullptr && side != op.node().build) {
+        // The input supplies its own build side. No ratio was tested to override it.
+        operations[i].TraceBuild(*trace, left.output, right.output, std::nullopt, i, 0,
+                                 op.node().build, side, false);
+      }
       plans[op.left | op.right] =
           operations[i].Combine(left, right, side, i, payload, batch_size,
                                 {.trace = trace, .left = op.left, .right = op.right});

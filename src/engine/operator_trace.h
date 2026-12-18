@@ -85,13 +85,16 @@ class OperatorTrace {
   void Choice(const exec::ProfileNode& node, const Metrics& metrics, uint64_t id, uint64_t parent,
               bool rebuilt) {
     const auto* choices = node.choices();
-    const auto logical_id = choices == nullptr ? 0 : trace_.OwnerId(choices->logical);
-    trace_.Decision("physical", "operator", Outcome::kApplied, OperatorName(node.name()),
-                    {{"operator_id", id},
-                     {"parent_operator_id", parent},
-                     {"node_id", logical_id},
-                     {"per_part", node.per_part()},
-                     {"rebuilt", rebuilt}});
+    if (trace_.WantsDecision("operator")) {
+      const auto logical_id =
+          choices != nullptr && trace_.WantsOperators() ? trace_.OwnerId(choices->logical) : 0;
+      trace_.Decision("physical", "operator", Outcome::kApplied, OperatorName(node.name()),
+                      {{"operator_id", id},
+                       {"parent_operator_id", parent},
+                       {"node_id", logical_id},
+                       {"per_part", node.per_part()},
+                       {"rebuilt", rebuilt}});
+    }
     if (choices != nullptr && !choices->build_side.empty() && node.name() != "PartUnion") {
       trace_.Decision(
           "physical", "join_build", Outcome::kApplied, choices->build_side,

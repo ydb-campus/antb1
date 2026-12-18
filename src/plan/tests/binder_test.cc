@@ -32,6 +32,7 @@
 #include "antb1/sql/parser.h"
 
 #include "../join_statistics.h"
+#include "../unnesting.h"
 #include "plan_test_util.h"
 #include "trace_test_util.h"
 
@@ -13169,6 +13170,29 @@ TEST(BinderTest, TraceRecordsConstantsRoutingAndEstimatesWithoutExtraReads) {
   EXPECT_NE(join->node_id, 0U);
   EXPECT_EQ(join->block_id, key->block_id);
   EXPECT_NE(join->block_id, 0U);
+}
+
+TEST(BinderTest, FilteredBindingAndDescentLeaveRoomForDependentJoinIds) {
+  // Allow the statement start, attempt start and chosen event. Binding the
+  // inner join and descending through the subquery must leave the first two IDs free.
+  const auto catalog = MakeCatalog();
+  testing::TraceRecorder sink;
+  PlannerTrace trace(sink, {.max_events = 3, .rule = "dependent_join"});
+  trace.Start();
+  const auto bound = BindSql(
+      "SELECT a.i16 FROM t a JOIN t b ON a.i16 = b.i16 "
+      "WHERE EXISTS (SELECT 1 FROM u WHERE u.i16 = a.i16)",
+      catalog, {.trace = &trace});
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto result = Unnest(bound->root, kBuildSideRatio, nullptr, &trace);
+  trace.Finish(result.ok());
+  ASSERT_TRUE(result.ok()) << result.status();
+  const auto* join = sink.Find("dependent_join", "decorrelated");
+  ASSERT_NE(join, nullptr);
+  EXPECT_EQ(join->node_id, 1U);
+  EXPECT_EQ(testing::Fact(*join, "result_id"), 2);
+  EXPECT_EQ(testing::Fact(sink.events.back(), "dropped"), 0);
+  EXPECT_EQ(sink.events.back().reason, "completed");
 }
 
 // Compare the binding itself, before optimization can replace a subquery or reassociate a join.

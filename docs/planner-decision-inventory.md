@@ -35,8 +35,9 @@ can miss a covered site because its inputs never reached that decision.
 
 ### Coverage roadmap
 
-The next stages follow the automated consistency, analysis and viewer tests in O20.
-The table above records current coverage.
+These stages followed the automated consistency, analysis and viewer tests in O20.
+The [O27 audit](planner-trace-audit.md) distinguishes source coverage from observed decisions,
+measures tracing overhead and shows when a trace can omit an entire phase.
 
 | Stage | Scope |
 | --- | --- |
@@ -129,7 +130,7 @@ survived. In particular, check `sharing.trial` and `planning.attempt` before ass
 
 | Site | Source | Rules | Status | Decision and remaining gap |
 | --- | --- | --- | --- | --- |
-| bind.support | plan/binder.cc#BindAndOptimize | binding.check_supported binding.check_block | covered | Reports statement support and the first failing clause or window check by block index. |
+| bind.support | plan/binder.cc#BindAndOptimize | binding.check_supported binding.check_block binding.window_execution | covered | Reports support and the first failing clause for reachable blocks by index. The post-bind syntax check also reports named or deferred windows in unused CTEs. |
 | bind.reachability | plan/relation_count.cc#ReachableBlocks | binding.relation_limit binding.relation_expansion binding.from_width binding.cte_reachability | covered | Links the preflight relation count to each reachable block, its widest FROM list and its referenced and unused CTEs by declaration index. |
 | bind.policy | plan/binder.cc#BindAndOptimize | binding.order_policy | covered | Distinguishes greedy, DPccp, post-unnesting search and direct binding behind a row limit. |
 | bind.discarded_order | plan/binder.cc#MayDiscardOrder | binding.discard_order | covered | Shows which subqueries or UNION ALL arms with literal outputs can lose their order under a row limit and which blocks are safe. |
@@ -375,7 +376,7 @@ survived. In particular, check `sharing.trial` and `planning.attempt` before ass
 | search.directed_split | plan/directed_join_search.cc#Combine | dphyp.split dphyp.work_limit | covered | Reports exhausted orientations, consumed operators, missing inputs, witness masks and the first live consumer or output. Match masks and operator with dphyp.orientation for failed implications. |
 | search.directed_memo | plan/directed_join_search.cc#Retain | dphyp.memo dphyp.evict | covered | Links retained, rejected and evicted candidates to their children with operator use, visibility, orientation, streaming state, rows, work and memory. |
 | search.directed_winner | plan/directed_join_search.cc#Solve | dphyp.winner | covered | Identifies the best memo entry with work and peak. Follow cost.preference for fit and work comparisons by candidate. |
-| search.directed_build | plan/directed_join_search.cc#Build | dphyp.reconstruct cost.directed_build | covered | Reports reversal, build restrictions and ratio decisions alongside the reconstructed operator, rows, cost and peak. |
+| search.directed_build | plan/directed_join_search.cc#Build | dphyp.reconstruct cost.directed_build | covered | Reports input build overrides before pricing, reversal, build restrictions and ratio decisions alongside the reconstructed operator, rows, cost and peak. |
 
 ## Physical planning and operator selection
 
@@ -384,7 +385,7 @@ survived. In particular, check `sharing.trial` and `planning.attempt` before ass
 | physical.parse | engine/session.cc#ParseAndBind | parse.statement | covered | Reports parse success or failure before binding, including a reparse for a memory retry. |
 | physical.build | engine/session.cc#PreparePhysical | physical.build | covered | Reports success or failure with root and status code. The partial profile can identify the rejected operator through build_failure. |
 | physical.guard_candidate | exec/physical_planner.cc#BuildPhysicalPlan | physical.guard_candidate physical.guard_refusal physical.build_failure | covered | Reports the first admitted guard, earlier refusals and which guarded construction was attempted. |
-| physical.guard_refusal | engine/operator_trace.h#Choice | physical.guard | covered | Reports the last planning refusal. Earlier refusals on the same operator are buffered in order by the guard. |
+| physical.guard_refusal | engine/operator_trace.h#Choice | physical.guard | covered | Reports the last planning refusal first, followed by earlier refusals buffered in order by the guard. |
 | physical.reverse | exec/physical_planner.cc#PreparePhysicalJoins | physical.build_right physical.keep_build | covered | Reports retained or reversed builds and the streaming, key and early stop checks, including guarded construction. |
 | physical.grouped_probe | exec/physical_planner.cc#PreparePhysicalJoins | physical.filter_grouped_probe | covered | Reports whether the grouped probe filter moved and the failed condition when movement was blocked. |
 | physical.sharing | exec/physical_planner.cc#BuildUnconditionalPlan | physical.materialize | covered | Reports producer and reader counts, guarded materialization and rediscovery after a partition split is declined. |
@@ -411,7 +412,7 @@ survived. In particular, check `sharing.trial` and `planning.attempt` before ass
 | physical.grouping_sets | exec/grouping_sets_shape.cc#PlanGroupingSets | physical.decimal_input physical.merge_exact physical.grouping_source physical.grouping_rollup | covered | Reports decimal precision, row bounds, exact merging, rollup nesting and derivation from roots or input rows. |
 | physical.set_dictionary | exec/physical_planner.cc#SharedSetLookupKeys | physical.set_dictionary physical.set_layout | covered | Reports compatibility of lookup tuples, cache and multiplicity restrictions and fallback to original columns. |
 | physical.top_n | exec/physical_planner.cc#Builder | physical.top_n physical.partition_limit physical.late_gate | covered | Reports sort and limit fusion, local caps, partition offers and narrow scan gates. |
-| physical.late_columns | engine/operator_trace.h#Choice | physical.late_materialization | covered | Reports narrow or wide scans and why. See late_gate for row counts, part share and thresholds. |
+| physical.late_columns | engine/operator_trace.h#Choice | physical.late_materialization | covered | Reports narrow or wide scans and why. See late_gate for the row cap, part share and threshold comparisons. |
 
 ## Execution, adaptive choices and retries
 

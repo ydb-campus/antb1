@@ -2138,6 +2138,42 @@ TEST(PostUnnestingSearchTest, SearchesIndependentBranchesWithoutEnteringProtecte
   EXPECT_EQ(PositionMismatch(*both), std::nullopt);
 }
 
+TEST(PostUnnestingSearchTest, FilteredSearchPreservesTheIdentityBudgetForTheSelectedRegion) {
+  const auto branch = std::string{"SELECT a.k AS k"} + kFanout;
+  const auto bound = testing::BindSql(branch + " UNION ALL " + branch, FanoutCatalog());
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto input = Optimized(*bound, {.join_order = JoinOrderSearch::kDPccp});
+  const auto& branches = std::get<UnionAllNode>(*input.root).inputs;
+  ASSERT_EQ(branches.size(), 2U);
+
+  // The protected branch inventories region 1 before reporting its barrier. Only
+  // the entry to region 2 may consume the last identity, even at search detail.
+  testing::TraceRecorder events;
+  PlannerTrace trace(
+      events,
+      {.level = TraceLevel::kSearch, .max_events = 2, .region_id = 2, .rule = "region_entry"});
+  trace.Start();
+  const auto root_id = trace.NodeId(input.root);
+  RowEstimates estimates(&trace);
+  JoinSearchStats stats;
+  const BindOptions options{.join_search_stats = &stats, .trace = &trace};
+  const auto result = SearchJoinRegions(input.root, estimates, options, {branches[0].get()});
+  const auto branch_id = trace.NodeId(branches[1]);
+  trace.Finish(true);
+
+  EXPECT_EQ(stats.completed, 1U);
+  EXPECT_NE(result, input.root);
+  const auto* entry = events.Find("region_entry", "directed");
+  ASSERT_NE(entry, nullptr);
+  EXPECT_EQ(entry->region_id, 2U);
+  EXPECT_NE(entry->node_id, 0U);
+  EXPECT_NE(entry->node_id, root_id);
+  EXPECT_EQ(entry->node_id, branch_id);
+  const auto* finish = events.Find("finish", "completed");
+  ASSERT_NE(finish, nullptr);
+  EXPECT_EQ(Metric(*finish, "dropped"), 0);
+}
+
 TEST(PostUnnestingSearchTest, DeclinedOuterRegionStillSearchesASafeChild) {
   const auto bound = testing::BindSql(std::string{"SELECT a.k"} + kFanout, FanoutCatalog());
   ASSERT_TRUE(bound.ok()) << bound.status();

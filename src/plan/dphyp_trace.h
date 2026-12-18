@@ -25,7 +25,7 @@ inline void TraceDPhypInputs(PlannerTrace& trace, const JoinRegion& region,
                   {"memory_limit", limits.memory_limit.value_or(-1)},
                   {"batch_size", limits.batch_size},
                   {"build_side_ratio", ratio}});
-  if (!trace.WantsSearch()) {
+  if (!trace.WantsSearch() || !trace.WantsDecision("vertex")) {
     return;
   }
   for (std::size_t i = 0; i < inputs.size(); ++i) {

@@ -78,14 +78,14 @@ LogicalNodePtr MapInputs(const LogicalNodePtr& node, const F& f) {
 // discard a locally successful transformation.
 void TraceRewrite(PlannerTrace* trace, const LogicalNodePtr& node, std::string_view rule,
                   TraceOutcome outcome, std::string_view reason) {
-  if (trace != nullptr && trace->WantsDecisions()) {
+  if (trace != nullptr && trace->WantsDecision(rule)) {
     trace->Decision("rewrite", rule, outcome, reason, {{"node_id", trace->NodeId(node)}});
   }
 }
 
 void TraceDiscardedOutput(PlannerTrace* trace, const LogicalNodePtr& retained,
                           const LogicalNodePtr& discarded) {
-  if (trace != nullptr && trace->WantsDecisions()) {
+  if (trace != nullptr && trace->WantsDecision("preserve_output")) {
     trace->Decision("rewrite", "preserve_output", TraceOutcome::kRejected, "output_order_changed",
                     {{"node_id", trace->NodeId(retained)},
                      {"candidate_id", trace->CandidateSnapshot("preserve_output", discarded)}});
@@ -550,7 +550,7 @@ LogicalNodePtr ReassociateNullRejectedLeftJoin(const LogicalNodePtr& node, RowEs
   const bool smaller =
       reduced && *reduced <= build_limit &&
       ChooseBuildSide(preserved_rows, reduced, build_ratio, trace) == BuildSide::kRight;
-  if (trace != nullptr && trace->WantsDecisions()) {
+  if (trace != nullptr && trace->WantsDecision("reassociate_null_rejected_left")) {
     trace->Decision("rewrite", "reassociate_null_rejected_left",
                     smaller ? TraceOutcome::kApplied : TraceOutcome::kRejected,
                     smaller ? "smaller_build" : "build_guard",
@@ -627,7 +627,7 @@ const JoinNode* LeftJoinRejectedBy(const FilterNode& filter, PlannerTrace* trace
   if (proof == filter.predicates.end()) {
     return nullptr;
   }
-  if (trace != nullptr && trace->WantsDecisions()) {
+  if (trace != nullptr && trace->WantsDecision("padding_proof")) {
     trace->Decision("rewrite", "padding_proof", TraceOutcome::kApplied, "predicate_rejects_null",
                     {{"node_id", trace->NodeId(filter.input)},
                      {"predicate", proof - filter.predicates.begin()},
@@ -646,7 +646,7 @@ LogicalNodePtr SimplifyFilteredLeftJoins(const LogicalNodePtr& node, RowEstimate
   // An empty inner build can skip its probe. Changing the build or pushing a filter can
   // also skip evaluation on either input, so checked computations must keep their order.
   if (join == nullptr || !IsTotalJoinInput(*join->left) || !IsTotalJoinInput(*join->right)) {
-    if (trace != nullptr && trace->WantsDecisions() && filter != nullptr) {
+    if (trace != nullptr && trace->WantsDecision("left_to_inner") && filter != nullptr) {
       const auto* original = std::get_if<JoinNode>(filter->input.get());
       if (original != nullptr && original->kind == JoinKind::kLeft) {
         trace->Decision("rewrite", "left_to_inner", TraceOutcome::kRejected,
@@ -682,7 +682,7 @@ LogicalNodePtr SimplifyFilteredLeftJoins(const LogicalNodePtr& node, RowEstimate
   }
   inner.build =
       ChooseBuildSide(inner.left_input_estimate, inner.right_input_estimate, build_ratio, trace);
-  if (trace != nullptr && trace->WantsDecisions()) {
+  if (trace != nullptr && trace->WantsDecision("left_to_inner")) {
     trace->Decision("rewrite", "left_to_inner", TraceOutcome::kApplied, "null_rejected",
                     {{"node_id", trace->NodeId(node)},
                      {"old_build_left", join->build == BuildSide::kLeft},
@@ -772,7 +772,7 @@ LogicalNodePtr ReassociatePreservedJoins(const LogicalNodePtr& node, JoinKind ki
     joined = Int128ToInt64((product + *outer->estimate - 1) / *outer->estimate);
   }
   const bool fewer = joined && probes && *joined < *probes;
-  if (trace != nullptr && trace->WantsDecisions()) {
+  if (trace != nullptr && trace->WantsDecision(rule)) {
     const std::string_view refusal = !joined || !probes ? "unknown_estimate" : "no_reduction";
     trace->Decision("rewrite", rule, fewer ? TraceOutcome::kApplied : TraceOutcome::kRejected,
                     fewer ? "fewer_probes" : refusal,
@@ -936,7 +936,7 @@ class ComputeSafety {
 
   bool Arithmetic(const Expr& expr, const LogicalNodePtr& input) {
     const auto record = [&](bool total, std::string_view proof) {
-      if (trace != nullptr && trace->WantsDecisions()) {
+      if (trace != nullptr && trace->WantsDecision("compute_domain")) {
         trace->Decision("rewrite", "compute_domain",
                         total ? TraceOutcome::kApplied : TraceOutcome::kRejected, proof,
                         {{"node_id", trace->NodeId(input)}, {"total", total}});
@@ -1243,7 +1243,7 @@ bool CanSkipCompute(const ComputeNode& compute, ComputeSafety* safety) {
 LogicalNodePtr PushKeyFilter(const LogicalNodePtr& node, const Predicate& predicate,
                              PushdownState& state, GroupFilterContext context = {}) {
   const auto record = [&](bool allowed, std::string_view reason) {
-    if (state.trace != nullptr && state.trace->WantsDecisions()) {
+    if (state.trace != nullptr && state.trace->WantsDecision("key_safety")) {
       state.trace->Decision("rewrite", "key_safety",
                             allowed ? TraceOutcome::kApplied : TraceOutcome::kRejected, reason,
                             {{"node_id", state.trace->NodeId(node)}, {"operator", node->index()}});
@@ -1520,7 +1520,7 @@ LogicalNodePtr PlaceGroupFilter(const LogicalNodePtr& current, const FilterNode&
   for (std::size_t i = 0; i < filter.predicates.size(); ++i) {
     const auto& predicate = filter.predicates[i];
     const auto verdict = [&](bool moved, std::string_view reason) {
-      if (state.trace != nullptr && state.trace->WantsDecisions()) {
+      if (state.trace != nullptr && state.trace->WantsDecision("group_predicate")) {
         state.trace->Decision("rewrite", "group_predicate",
                               moved ? TraceOutcome::kApplied : TraceOutcome::kRejected, reason,
                               {{"node_id", state.trace->NodeId(current)}, {"predicate", i}});
@@ -1570,7 +1570,7 @@ LogicalNodePtr PushGroupFilters(const LogicalNodePtr& node, PushdownState& state
   });
   if (const auto* filter = std::get_if<FilterNode>(current.get())) {
     auto placed = PlaceGroupFilter(current, *filter, state, context);
-    if (state.trace != nullptr && state.trace->WantsDecisions()) {
+    if (state.trace != nullptr && state.trace->WantsDecision("group_filter")) {
       state.trace->Decision(
           "rewrite", "group_filter",
           placed == current ? TraceOutcome::kUnchanged : TraceOutcome::kApplied,
@@ -1608,7 +1608,7 @@ LogicalNodePtr PushGroupFilters(const LogicalNodePtr& node, PushdownState& state
             inferred.column = target;
             auto& input = from_left ? out.right : out.left;
             auto pushed = PushKeyFilter(input, inferred, state, context.ForInput(*current));
-            if (state.trace != nullptr && state.trace->WantsDecisions()) {
+            if (state.trace != nullptr && state.trace->WantsDecision("propagate_key")) {
               state.trace->Decision(
                   "rewrite", "propagate_key",
                   pushed == input ? TraceOutcome::kUnchanged : TraceOutcome::kApplied,
@@ -1836,7 +1836,7 @@ LogicalNodePtr GroupByDeterminingKeys(const GroupAggregateNode& group, PlannerTr
         return !approximate;
       });
     });
-    if (trace != nullptr && trace->WantsDecisions()) {
+    if (trace != nullptr && trace->WantsDecision("dependency_proof")) {
       const std::string_view invalid = approximate ? "double_key" : "non_key_input";
       const std::string_view reason = reads.empty() ? "no_input" : invalid;
       trace->Decision("rewrite", "dependency_proof",
@@ -1949,7 +1949,7 @@ LogicalNodePtr LimitBelowProject(const LogicalNodePtr& node, PlannerTrace* trace
       above.input = LimitBelowProject(Make(std::move(below)), trace);
       return Make(std::move(above));
     }
-    if (trace != nullptr && trace->WantsDecisions()) {
+    if (trace != nullptr && trace->WantsDecision("limit_barrier")) {
       trace->Decision(
           "rewrite", "limit_barrier", TraceOutcome::kSkipped, "operator_boundary",
           {{"node_id", trace->NodeId(limit->input)}, {"operator", limit->input->index()}});
@@ -2024,7 +2024,7 @@ struct Pruner {
   PlannerTrace* trace;
 
   void Demand(std::string_view reason, std::size_t count) const {
-    if (trace != nullptr && trace->WantsDecisions()) {
+    if (trace != nullptr && trace->WantsDecision("column_demand")) {
       trace->Decision("rewrite", "column_demand", TraceOutcome::kApplied, reason,
                       {{"node_id", trace->NodeId(node)}, {"propagated_ids", count}});
     }
@@ -2049,7 +2049,7 @@ struct Pruner {
         out.ids.push_back(scan.ids.at(i));
       }
     }
-    if (trace != nullptr && trace->WantsDecisions()) {
+    if (trace != nullptr && trace->WantsDecision("scan_columns")) {
       const bool changed = out.ids.size() != scan.ids.size();
       trace->Decision("rewrite", "scan_columns",
                       changed ? TraceOutcome::kApplied : TraceOutcome::kUnchanged,
@@ -2063,7 +2063,7 @@ struct Pruner {
 
   LogicalNodePtr operator()(const FilterNode& filter) const {
     if (auto anti = AntiJoinForFilter(filter, needed, trace)) {
-      if (trace != nullptr && trace->WantsDecisions()) {
+      if (trace != nullptr && trace->WantsDecision("anti_join")) {
         trace->Decision("rewrite", "anti_join", TraceOutcome::kApplied, "unmatched_only",
                         {{"node_id", trace->NodeId(node)}});
       }
@@ -2127,7 +2127,7 @@ struct Pruner {
         needed.insert(reads.begin(), reads.end());
         out.exprs.push_back(compute.exprs[k]);
         out.ids.push_back(compute.ids.at(k));
-      } else if (trace != nullptr && trace->WantsDecisions()) {
+      } else if (trace != nullptr && trace->WantsDecision("prune_compute")) {
         trace->Decision("rewrite", "prune_compute", TraceOutcome::kApplied, "unused_expression",
                         {{"node_id", trace->NodeId(node)},
                          {"expression", k},
@@ -2297,7 +2297,7 @@ LogicalNodePtr RewriteArithmeticIn(const LogicalNodePtr& node, PlannerTrace* tra
     for (std::size_t i = 0; i < exprs.size(); ++i) {
       auto& expr = exprs[i];
       ExprPtr rewritten = RewriteArithmetic(expr, trace);
-      if (trace != nullptr && trace->WantsDecisions()) {
+      if (trace != nullptr && trace->WantsDecision("arithmetic")) {
         trace->Decision("rewrite", "arithmetic",
                         rewritten != expr ? TraceOutcome::kApplied : TraceOutcome::kUnchanged,
                         rewritten != expr ? "normalized" : "kept_expression",
@@ -2617,7 +2617,7 @@ LogicalNodePtr TryAggregateWindow(const LogicalNodePtr& node, const JoinNode& jo
                                   std::optional<std::vector<SharedSubPlan>>& shared,
                                   ColumnId& last_id, PlannerTrace* trace) {
   const auto reject = [&](std::string_view reason) {
-    if (trace != nullptr && trace->WantsDecisions()) {
+    if (trace != nullptr && trace->WantsDecision("window_proof")) {
       trace->Decision("rewrite", "window_proof", TraceOutcome::kRejected, reason,
                       {{"node_id", trace->NodeId(node)}, {"summary_left", summary_left}});
     }
@@ -2923,7 +2923,7 @@ ReorderProof CheckJoinExpression(const ExprPtr& expr, const LogicalNodePtr& inpu
                                  JoinExpression site, PlannerTrace* trace,
                                  RowEstimates* estimates) {
   const auto verdict = [&](ReorderProof proof, std::string_view reason) {
-    if (trace != nullptr && trace->WantsDecisions()) {
+    if (trace != nullptr && trace->WantsDecision("join_expression")) {
       trace->Decision(
           "rewrite", "join_expression",
           proof == ReorderProof::kTotal ? TraceOutcome::kApplied : TraceOutcome::kRejected, reason,

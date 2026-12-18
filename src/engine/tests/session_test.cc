@@ -290,6 +290,60 @@ TEST_F(SessionTest, TraceObservesOnlyRequestedPhasesAndNeverChangesThePlan) {
   EXPECT_EQ(sink.events.back().run_id, 0U);
 }
 
+TEST_F(SessionTest, PhysicalBuildAtTraceLimitCountsOnlySelectedOperators) {
+  auto session = Session::Make().ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("t", {path_}).ok());
+  constexpr std::string_view kSql = "SELECT AdvEngineID FROM t";
+  SessionTrace baseline;
+  plan::PlannerTrace full(baseline, {.rule = "operator"});
+  const auto physical = session->ExplainPhysical(kSql, &full);
+  ASSERT_TRUE(physical.ok()) << physical.status();
+  const auto build = std::ranges::find(baseline.events, "build", &plan::TraceEvent::rule);
+  ASSERT_NE(build, baseline.events.end());
+  const auto operators = std::ranges::count(baseline.events, "operator", &plan::TraceEvent::rule);
+  ASSERT_GT(operators, 0);
+
+  // The build summary fills the last slot. Cardinality only applies during execution.
+  for (const bool selected : {true, false}) {
+    SessionTrace sink;
+    plan::PlannerTrace trace(
+        sink, {.max_events = build->event_id, .rule = selected ? "operator" : "cardinality"});
+    const auto limited = session->ExplainPhysical(kSql, &trace);
+    ASSERT_TRUE(limited.ok()) << limited.status();
+    EXPECT_EQ(*limited, *physical);
+    ASSERT_EQ(sink.events.size(), build->event_id + 1);
+    EXPECT_EQ(sink.events[build->event_id - 1].rule, "build");
+    const auto& finish = sink.events.back();
+    EXPECT_EQ(finish.rule, "finish");
+    EXPECT_EQ(finish.reason, selected ? "truncated" : "completed");
+    EXPECT_EQ(TraceValue(finish, "dropped"), selected ? operators : 0);
+  }
+}
+
+TEST_F(SessionTest, ExecutedTraceCountsSelectedDecisionsAfterLastSlot) {
+  auto session = Session::Make().ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("t", {path_}).ok());
+  constexpr std::string_view kSql = "SELECT AdvEngineID FROM t";
+  for (const auto* rule : {"operator", "cardinality"}) {
+    SessionTrace baseline;
+    plan::PlannerTrace full(baseline, {.rule = rule});
+    ASSERT_TRUE(session->ExplainAnalyze(kSql, &full).ok());
+    const auto build = std::ranges::find(baseline.events, "build", &plan::TraceEvent::rule);
+    ASSERT_NE(build, baseline.events.end());
+    ASSERT_NE(std::ranges::find(baseline.events, rule, &plan::TraceEvent::rule),
+              baseline.events.end());
+    const auto omitted = std::ranges::count_if(baseline.events, [&](const auto& event) {
+      return event.event_id > build->event_id && event.rule != "finish";
+    });
+    SessionTrace sink;
+    plan::PlannerTrace trace(sink, {.max_events = build->event_id, .rule = rule});
+    ASSERT_TRUE(session->ExplainAnalyze(kSql, &trace).ok());
+    ASSERT_EQ(sink.events.size(), build->event_id + 1);
+    EXPECT_EQ(sink.events.back().reason, "truncated");
+    EXPECT_EQ(TraceValue(sink.events.back(), "dropped"), omitted);
+  }
+}
+
 TEST_F(SessionTest, TracesOnlyReferencedTablesAndKeepsRegistrationOutsideTheStatement) {
   SessionOptions options;
   options.default_overrides = {{"eventdate", plan::LogicalType::kDate},
@@ -479,6 +533,20 @@ TEST(OperatorTraceTest, TransientJoinKeepsItsIdAndBuildChoiceAfterPlanning) {
   EXPECT_EQ(TraceValue(*build, "keys"), 1);
   EXPECT_EQ(trace.OwnerId({}), 0U);
   EXPECT_NE(trace.NodeId(std::make_shared<const plan::LogicalNode>(plan::JoinNode{})), id);
+}
+
+TEST(OperatorTraceTest, UnselectedOperatorsDoNotConsumeLogicalIds) {
+  SessionTrace sink;
+  plan::PlannerTrace trace(sink, {.rule = "join_build"});
+  trace.Start();
+  exec::ProfileNode profile(true, trace.selected_rule());
+  profile.set_name("HashJoin");
+  const auto join = std::make_shared<const plan::LogicalNode>(plan::JoinNode{});
+  profile.choices()->logical = join;
+  profile.choices()->build_side = "right";
+  OperatorTrace(trace).Planned(profile);
+  EXPECT_TRUE(sink.Has("physical", "join_build", "right"));
+  EXPECT_EQ(trace.NodeId(std::make_shared<const plan::LogicalNode>(plan::RowCountNode{})), 1U);
 }
 
 TEST(OperatorTraceTest, CoalescesEqualDecisionsAndDeliversOnlyAfterWorkersFinish) {

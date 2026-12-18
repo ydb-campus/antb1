@@ -114,7 +114,7 @@ std::optional<Predicate> InBranch(const UnionAllNode& node, std::size_t branch,
 // which the pass's own output for a union whose every branch is ruled out holds).
 bool Movable(const FilterNode& filter, const UnionAllNode& node, PlannerTrace* trace) {
   const auto record = [&](bool allowed, std::string_view reason) {
-    if (trace != nullptr && trace->WantsDecisions()) {
+    if (trace != nullptr && trace->WantsDecision("push_union")) {
       trace->Decision(
           "rewrite", "push_union", allowed ? TraceOutcome::kApplied : TraceOutcome::kRejected,
           reason,
@@ -160,7 +160,7 @@ LogicalNodePtr IntoBranches(const FilterNode& filter, const UnionAllNode& node, 
       }
       kept.push_back(*std::move(moved));
     }
-    if (trace != nullptr && trace->WantsDecisions()) {
+    if (trace != nullptr && trace->WantsDecision("union_branch")) {
       const std::string_view kept_reason = kept.empty() ? "always_true" : "residual_filter";
       trace->Decision("rewrite", "union_branch", TraceOutcome::kApplied,
                       ruled_out ? "never_true" : kept_reason,
@@ -185,7 +185,7 @@ LogicalNodePtr IntoBranches(const FilterNode& filter, const UnionAllNode& node, 
     inputs.push_back(FilterIntoUnionBranches(input, pruned, trace));
     columns.push_back(node.columns[k]);
   }
-  if (trace != nullptr && trace->WantsDecisions()) {
+  if (trace != nullptr && trace->WantsDecision("empty_union")) {
     trace->Decision("rewrite", "empty_union",
                     inputs.empty() ? TraceOutcome::kApplied : TraceOutcome::kSkipped,
                     inputs.empty() ? "preserve_schema" : "surviving_arms",
@@ -213,7 +213,7 @@ LogicalNodePtr IntoBranches(const FilterNode& filter, const UnionAllNode& node, 
 std::optional<Constant> ConstantColumn(const LogicalNodePtr& node, ColumnId id,
                                        PlannerTrace* trace) {
   const auto record = [&](bool proved, std::string_view reason) {
-    if (trace != nullptr && trace->WantsDecisions()) {
+    if (trace != nullptr && trace->WantsDecision("arm_proof")) {
       trace->Decision("rewrite", "arm_proof",
                       proved ? TraceOutcome::kApplied : TraceOutcome::kRejected, reason,
                       {{"node_id", trace->NodeId(node)}, {"column", std::to_underlying(id)}});
@@ -297,7 +297,7 @@ BranchTruth TruthInBranch(const UnionAllNode& node, std::size_t branch, const Pr
     const BoundColumn& source = node.columns[branch][*at];
     std::optional<Constant> value = ConstantColumn(node.inputs[branch], source.id, trace);
     if (!value.has_value() || value->type != source.type) {
-      if (trace != nullptr && trace->WantsDecisions()) {
+      if (trace != nullptr && trace->WantsDecision("arm_proof")) {
         trace->Decision("rewrite", "arm_proof", TraceOutcome::kRejected,
                         value ? "type_mismatch" : "no_constant",
                         {{"node_id", trace->NodeId(node.inputs[branch])},

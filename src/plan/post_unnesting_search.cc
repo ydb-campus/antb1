@@ -348,7 +348,7 @@ struct SearchTrace {
                                 .reason = reason,
                                 .has_deferred_order = deferred,
                                 .caused_fallback = deferred});
-    if (events != nullptr) {
+    if (events != nullptr && events->WantsDecision("barrier")) {
       events->Decision("dphyp", "barrier", TraceOutcome::kRejected, JoinSearchReasonName(reason),
                        {{"node_id", events->NodeId(node)}, {"fallback", deferred}});
     }

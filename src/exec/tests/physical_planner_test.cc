@@ -1641,6 +1641,39 @@ TEST_F(PhysicalPlannerTest, TraceExplainsWhereTheChosenLeftBuildWasReversed) {
   }
 }
 
+TEST_F(PhysicalPlannerTest, FilteredPhysicalRewriteDoesNotConsumeTraceIdentities) {
+  const auto scan = Node(plan::ScanNode{.table = Table(true), .fields = {0, 1}});
+  const auto join = Node(plan::JoinNode{
+      .kind = plan::JoinKind::kLeft, .left = scan, .right = scan, .build = plan::BuildSide::kLeft});
+  const auto query = PlanOf(join, 4);
+  struct Sink final : plan::PlannerTraceSink {
+    std::string_view finish;
+    void OnEvent(const plan::TraceEvent& event) override {
+      if (event.rule == "finish") {
+        finish = event.reason;
+      }
+    }
+  } sink;
+  // The keyless join reverses its build. Neither the old nor the replacement
+  // identity is needed to report which side the resulting operator builds.
+  plan::PlannerTrace trace(sink, {.max_events = 1, .rule = "join_build"});
+  trace.Start();
+  ProfileNode profile(true, trace.selected_rule());
+  const auto physical = BuildPhysicalPlan(query, &profile, &trace);
+  ASSERT_TRUE(physical.ok()) << physical.status();
+  EXPECT_EQ(profile.choices()->build_side, "right");
+  EXPECT_EQ(trace.OwnerId(profile.choices()->logical), 0U);
+  EXPECT_EQ(trace.NodeId(scan), 1U);
+  trace.Finish(true);
+  EXPECT_EQ(sink.finish, "completed");
+
+  ProfileNode rebuilt(true, "build_right");
+  const auto replay = BuildPhysicalPlan(query, &rebuilt);
+  ASSERT_TRUE(replay.ok()) << replay.status();
+  EXPECT_NE(PhysicalDecision(rebuilt, "build_right", "keyless_left"), nullptr);
+  EXPECT_TRUE(rebuilt.choices()->build_side.empty());
+}
+
 TEST_F(PhysicalPlannerTest, FiltersCompletedProbeGroupsBeforeAnInnerJoin) {
   const auto facts = Node(plan::ScanNode{
       .table = Table(true), .fields = {0, 1}, .ids = {plan::ColumnId{1}, plan::ColumnId{2}}});

@@ -617,6 +617,7 @@ void InferJoinEdges(std::vector<JoinEdge>& edges, PlannerTrace* trace, std::size
     group.members.try_emplace(edge.b, Member{.key = edge.b_key, .domain = edge.b_domain});
     group.connected.emplace(std::min(edge.a, edge.b), std::max(edge.a, edge.b));
   }
+  const bool observe = trace != nullptr && trace->WantsDecision("equivalent_key");
   const auto record = [&](const JoinEdge& edge, ColumnId root, std::string_view reason) {
     trace->Decision("binding", "equivalent_key", TraceOutcome::kApplied, reason,
                     {{"join_block", join_block},
@@ -634,7 +635,7 @@ void InferJoinEdges(std::vector<JoinEdge>& edges, PlannerTrace* trace, std::size
     if (edge.null_equal && edge.a_key != kNoColumnId) {
       edge.null_equal = groups.at(classes.Find(edge.a_key)).null_equal;
     }
-    if (trace != nullptr && trace->WantsDecisions() && edge.a_key != kNoColumnId) {
+    if (observe && edge.a_key != kNoColumnId) {
       record(edge, classes.Find(edge.a_key),
              was_null_equal != edge.null_equal ? "reject_nulls" : "written_key");
     }
@@ -650,7 +651,7 @@ void InferJoinEdges(std::vector<JoinEdge>& edges, PlannerTrace* trace, std::size
                                    .a_key = a->second.key,
                                    .b_key = b->second.key,
                                    .null_equal = group.null_equal});
-          if (trace != nullptr && trace->WantsDecisions()) {
+          if (observe) {
             record(edges.back(), root, "inferred_key");
           }
         }
