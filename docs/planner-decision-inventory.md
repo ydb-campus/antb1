@@ -28,7 +28,7 @@ can miss a covered site because its inputs never reached that decision.
 | share | 27 | 0 | 0 |
 | order | 7 | 0 | 3 |
 | cost | 15 | 0 | 0 |
-| search | 18 | 4 | 13 |
+| search | 32 | 2 | 1 |
 | physical | 31 | 0 | 0 |
 | run | 36 | 0 | 0 |
 | io | 1 | 0 | 8 |
@@ -109,7 +109,7 @@ survived. In particular, check `sharing.trial` and `planning.attempt` before ass
 | 12 | push_group_filters | rewrite.group_filter rewrite.key_transfer share.collect share.equivalence share.group share.result share.bounds share.protect |
 | 13 | prune | rewrite.scan rewrite.demand |
 | 14 | check_dependencies | - |
-| 15 | search_join_regions | search.entry search.inner_strategy cost.subset_rows cost.work cost.peak_memory cost.preference search.region_result search.barrier share.collect share.equivalence share.group share.result share.bounds share.protect |
+| 15 | search_join_regions | search.entry search.skipped_regions search.traversal_safety search.keep_parent search.descent search.join_shape search.extraction search.mark_dependencies search.input_safety search.scalar_proof search.rotations search.eligibility search.one_row_anchors search.orientation search.inner_strategy cost.subset_rows cost.work cost.peak_memory cost.preference search.region_result search.barrier share.collect share.equivalence share.group share.result share.bounds share.protect |
 | 16 | prune | rewrite.scan rewrite.demand |
 | 17 | check_search | search.region_result place.defer bind.fallback |
 | 18 | exchange_aggregates | place.price place.width place.exchange cost.group_rows share.collect share.equivalence share.group share.result share.bounds share.protect |
@@ -335,23 +335,23 @@ survived. In particular, check `sharing.trial` and `planning.attempt` before ass
 
 | Site | Source | Rules | Status | Decision and remaining gap |
 | --- | --- | --- | --- | --- |
-| search.entry | plan/post_unnesting_search.cc#TryRegion | dphyp.region | partial | Reports protected inputs, oversized regions, single inner joins and eligibility failures. The protected descendant or first failing input is missing. |
+| search.entry | plan/post_unnesting_search.cc#TryRegion | dphyp.region_entry dphyp.region | covered | Identifies the first protected descendant, a lone inner join or the selected search strategy. Follow extraction, input_safety and scalar_proof in the same region to the failing node. |
 | search.region_result | plan/post_unnesting_search.cc#End | dphyp.region | covered | Reports the local choice or fallback, graph size, work, pairs and memo entries with original and best cost and peak estimates when available. |
-| search.skipped_regions | plan/post_unnesting_search.cc#Inventory | dphyp.region | partial | Marks a region skipped due to an ancestor barrier or earlier fallback. The event lacks a link to the blocking node or region. |
+| search.skipped_regions | plan/post_unnesting_search.cc#Inventory | dphyp.region | covered | Links a skipped region to the ancestor or earlier fallback with blocker_node and, for a failed region, blocker_region. |
 | search.barrier | plan/post_unnesting_search.cc#Stop | dphyp.barrier | covered | Identifies the stopping node, barrier reason and whether a deferred order requires fallback. |
-| search.traversal_safety | plan/post_unnesting_search.cc#TraversalBarrier | - | silent | Checks volatile or unsafe expressions, aggregate semantics, preserved builds and order-sensitive operators. The failing expression or aggregate is absent. |
-| search.keep_parent | plan/post_unnesting_search.cc#CanKeepParent | - | silent | Allows a deferred child below a fixed keyed inner join only when both sides are safe. The individual safety checks are absent. |
-| search.descent | plan/post_unnesting_search.cc#Visit | - | silent | Skips retries after fallback and subsets of completed regions. No separate event explains curtailed traversal or removal of a pure permutation below an aggregate. |
-| search.join_shape | plan/join_region.cc#JoinRegionRejection | - | silent | Tests guarded and cross joins, null-aware key and build constraints, FULL equality requirements and scalar shape. The exact failed condition is absent. |
-| search.extraction | plan/join_region.cc#Visit | - | silent | Follows direct aliases and eligible scalar copies while collecting vertices. No event names the projection boundary or input beyond the limit. |
-| search.mark_dependencies | plan/join_region.cc#Join | - | silent | Rejects mark keys and anchors each residual mark consumer to its producer’s full matching input. The precise dependency is absent. |
-| search.input_safety | plan/inner_join_inputs.cc#Input | - | silent | Accepts safe filters and deterministic computations while rejecting opaque inputs. No local record identifies the expression that blocks reordering. |
+| search.traversal_safety | plan/post_unnesting_search.cc#TraversalBarrier | dphyp.traversal_safety | covered | Reports safe boundaries and the first failing group key, aggregate, filter, computation or residual by node and slot. Also identifies preserved builds, guarded joins, scalar checks and order barriers. |
+| search.keep_parent | plan/post_unnesting_search.cc#CanKeepParent | dphyp.keep_parent | covered | Distinguishes parent shape and order checks, both safe inputs and the first unsafe descendant on the left or right, including non-inner and keyless joins. |
+| search.descent | plan/post_unnesting_search.cc#Visit | dphyp.descent | covered | Explains when to try smaller regions, stop at a completed region, drop a permutation below an aggregate, or skip a sibling or sharing retry after fallback. |
+| search.join_shape | plan/join_region.cc#CheckShape | dphyp.join_shape | covered | Identifies guarded and cross joins, null-aware key and build checks, strict FULL equality and scalar candidates. A rejected child can remain an opaque input. |
+| search.extraction | plan/join_region.cc#Visit | dphyp.extraction | covered | Maps input occurrences and original join splits, follows direct projections and scalar copies, and identifies opaque boundaries, unresolved or dependent plans and the first excess vertex. |
+| search.mark_dependencies | plan/join_region.cc#Join | dphyp.mark_dependency | covered | Identifies a mark used as a rejected key or links a residual consumer to the mark producer and its required matching input mask. |
+| search.input_safety | plan/inner_join_inputs.cc#Input | dphyp.input_safety | covered | Identifies each input, safe and rejected filters and computations, scan and column failures and opaque operators by node, slot and column where applicable. |
 | search.input_domains | plan/inner_join_inputs.cc#SetDomains | statistics.input_domain statistics.key_domains | covered | Reports domain sources through scans, grouping and copied columns, plus non-null evidence for null-equal keys. |
-| search.scalar_proof | plan/inner_join_inputs.cc#Scalar | - | silent | Checks one-row sources, grouping key coverage and supported total aggregates. No event identifies the missing key or unsupported call. |
-| search.rotations | plan/join_conflicts.cc#BlocksBothRotations | - | silent | Tests which joins may rotate past FULL, mark, null-aware or scalar operators. The operator pair and failed law are absent. |
-| search.eligibility | plan/join_conflicts.cc#Eligibility | - | silent | Checks associativity including null rejection for LEFT joins, closes dependencies and removes implications satisfied by endpoints. Proofs and absorbed conflicts are absent. |
-| search.one_row_anchors | plan/join_conflicts.cc#OneRowAnchors | - | silent | Finds alternative probe anchors through independent inner joins up to the first consumer or other join. Rejected anchors are absent. |
-| search.orientation | plan/join_conflicts.cc#Applies | - | silent | Checks fixed right inputs, left anchors and outstanding implications. The particular constraint that rejects an orientation is absent. |
+| search.scalar_proof | plan/inner_join_inputs.cc#Scalar | dphyp.scalar_proof | covered | Explains cardinality from exact counts, global aggregates or complete grouping keys. Identifies unsafe aggregate calls, missing keys, multiple build inputs and rejected subtrees. |
+| search.rotations | plan/join_conflicts.cc#BlocksBothRotations | dphyp.rotation | covered | Names both operators, the rotation law and the side being tested. Distinguishes strict FULL pairs, restricted lookups and exchanges requiring INNER joins. |
+| search.eligibility | plan/join_conflicts.cc#Eligibility | dphyp.rotation dphyp.eligibility | covered | Reports associativity and the predicate proving LEFT null rejection, generated implications, endpoint expansion, absorbed and outstanding conflicts, and fixed right inputs. |
+| search.one_row_anchors | plan/join_conflicts.cc#OneRowAnchors | dphyp.one_row_anchor | covered | Follows the original probe into independent inner joins, explains which subtrees split and where a scalar consumer or another join kind prevents movement. |
+| search.orientation | plan/join_conflicts.cc#Applies | dphyp.orientation | covered | Reports each tested orientation, the matching anchor or failed endpoint, fixed right input or unsatisfied implication with trigger and required masks. Requires search detail. |
 
 ## DPhyp enumeration, memo and reconstruction
 
@@ -363,7 +363,7 @@ survived. In particular, check `sharing.trial` and `planning.attempt` before ass
 | search.discovery | plan/dphyp.cc#Grow | - | silent | Uses minimal reachable far endpoints and charges subset expansion against the work budget. Redundant neighbors and the exact operation at exhaustion are absent. |
 | search.work_memo | plan/dphyp.cc#Retain | dphyp.memo | covered | Reports oriented splits, candidate and incumbent costs, insertions, improvements, ties, higher costs and entry limit failures. |
 | search.work_winner | plan/dphyp.cc#Solve | dphyp.winner | covered | Reports the final full-set split and winning work estimate. |
-| search.inner_graph | plan/inner_join_search.cc#TraceEdges | dphyp.hyperedge | covered | Reports keys, null matching, domains and residual endpoints. Match column pairs with binding.equivalent_key in the region to follow equality inference. |
+| search.inner_graph | plan/inner_join_search.cc#TraceEdges | dphyp.input_order dphyp.hyperedge | covered | Maps extracted inputs to search ordinals before eligibility, then reports keys, null matching, domains and residual endpoints. Match column pairs with binding.equivalent_key to follow equality inference. |
 | search.residuals | plan/inner_join_search.cc#Collect | dphyp.residual_anchor | covered | Explains unsafe residuals and why constants or single-input predicates stay at their original split. |
 | search.inner_strategy | plan/inner_join_search.cc#SearchInnerRegion | cost.memory_bound cost.fixed_build cost.reprice | covered | Reports the bound for all orders, the proof for a fixed build and when work alone can rule out reconstruction. |
 | search.inner_memo | plan/inner_join_search.cc#Retain | dphyp.memo dphyp.evict | covered | Reports insertions, dominance, evictions and capacity failures with candidate links, build choice, rows, work, peak and retained bytes. |

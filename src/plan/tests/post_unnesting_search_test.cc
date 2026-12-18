@@ -113,13 +113,23 @@ TEST(PostUnnestingSearchTest, AggregateReadsOnlyItsInputAfterReordering) {
     const auto stmt = sql::Parse(test.sql);
     ASSERT_TRUE(stmt.has_value()) << stmt.error().message;
     JoinSearchStats stats;
+    testing::TraceRecorder events;
+    PlannerTrace trace(events, {.rule = "descent"});
     const BindOptions options{.join_order = JoinOrderSearch::kDPhyp,
                               .memory_limit = 1'000'000,
                               .join_search_stats = &stats};
     LogicalPlan retry;
-    const auto plan = BindAndOptimize(*stmt, catalog, options, &retry);
+    auto traced = options;
+    traced.trace = &trace;
+    trace.Start();
+    const auto plan = BindAndOptimize(*stmt, catalog, traced, &retry);
+    trace.Finish(plan.ok());
     ASSERT_TRUE(plan.ok()) << plan.status();
     ASSERT_EQ(stats.changed, 1U) << Explain(*plan);
+    const auto* removed = events.Find("descent", "remove_permutation");
+    ASSERT_NE(removed, nullptr);
+    EXPECT_EQ(removed->region_id, 1U);
+    EXPECT_EQ(testing::Fact(*removed, "by_id"), 1);
     ASSERT_NE(retry.root, nullptr);
     EXPECT_EQ(ExplainOutput(*plan), ExplainOutput(retry));
     EXPECT_EQ(PositionMismatch(*plan), std::nullopt);
@@ -881,6 +891,10 @@ TEST(PostUnnestingSearchTest, TracesDirectedEligibilityAndMemoWithoutChangingBen
   EXPECT_EQ(std::ranges::count(events.records, "vertex", &TraceEvent::rule), 3);
   EXPECT_EQ(std::ranges::count(events.records, "hyperedge", &TraceEvent::rule), 2);
   EXPECT_TRUE(events.Saw("enumerator", "directed"));
+  EXPECT_TRUE(events.Saw("region_entry", "directed"));
+  EXPECT_TRUE(events.Saw("eligibility", "endpoints"));
+  EXPECT_TRUE(events.Saw("orientation", "eligible"));
+  EXPECT_TRUE(events.Saw("descent", "region_owns_subsets"));
   EXPECT_TRUE(events.Saw("hyperedge", "operator_bundle"));
   EXPECT_TRUE(events.Saw("split", "ineligible_orientation"));
   EXPECT_TRUE(events.Saw("memo", "insert"));
@@ -990,6 +1004,8 @@ TEST(PostUnnestingSearchTest, RegionFilterPreservesMixedSearchDiagnosticsAndPlan
     ASSERT_NE(inner, nullptr);
     EXPECT_EQ(inner->region_id, details.regions.back().id);
     ASSERT_NE(all.Find("enumerator", "directed"), nullptr);
+    EXPECT_EQ(all.Find("orientation") != nullptr, level == TraceLevel::kSearch);
+    EXPECT_NE(all.Find("eligibility", "endpoints"), nullptr);
 
     DPhypEvents selected;
     PlannerTrace filtered(selected, {.level = level, .region_id = inner->region_id});
@@ -1141,10 +1157,34 @@ TEST(PostUnnestingSearchTest, TraversalReportsTheFirstFailedProofAboveTheJoin) {
       JoinSearchStats stats;
       JoinSearchDetails trace;
       RowEstimates estimates;
+      testing::TraceRecorder events;
+      PlannerTrace recorder(events);
       const BindOptions options{.join_order = JoinOrderSearch::kDPhyp,
                                 .join_search_stats = &stats,
-                                .join_search_details = &trace};
+                                .join_search_details = &trace,
+                                .trace = &recorder};
+      recorder.Start();
       EXPECT_EQ(SearchJoinRegions(input, estimates, options, {}), input);
+      recorder.Finish(true);
+      const auto* proof = events.Find("traversal_safety", JoinSearchReasonName(test.reason));
+      const auto* skipped = events.Find("region", "ancestor_barrier");
+      ASSERT_NE(proof, nullptr);
+      ASSERT_NE(skipped, nullptr);
+      EXPECT_EQ(proof->outcome, TraceOutcome::kRejected);
+      EXPECT_EQ(Metric(*skipped, "blocker_node"), Narrow<int64_t>(proof->node_id));
+      EXPECT_EQ(Metric(*skipped, "blocker_region"), 0);
+      if (test.reason != kSetOperationBarrier) {
+        std::string_view slot = "aggregate";
+        if (test.reason == kUnsafeCompute) {
+          slot = "expression";
+        } else if (test.reason == kUnsafeFilter) {
+          slot = "predicate";
+        } else if (test.reason == kFloatingPointAggregate &&
+                   !std::string_view(test.suffix).empty()) {
+          slot = "group_key";
+        }
+        EXPECT_EQ(Metric(*proof, slot), 0);
+      }
       ASSERT_EQ(trace.barriers.size(), 1U);
       const auto& stop = trace.barriers.front();
       EXPECT_EQ(stop.reason, test.reason);
@@ -1404,6 +1444,13 @@ TEST(PostUnnestingSearchTest, DetailsSeparateDiscardedWinnersFromUnvisitedBranch
   EXPECT_EQ(skipped.path, (std::vector<std::size_t>{2}));
   EXPECT_EQ(skipped.outcome, "unvisited");
   EXPECT_EQ(skipped.reason, JoinSearchReason::kEarlierFallback);
+  const auto* blocker = events.Find("region", "no_plan");
+  const auto* unvisited = events.Find("region", "earlier_fallback");
+  ASSERT_NE(blocker, nullptr);
+  ASSERT_NE(unvisited, nullptr);
+  EXPECT_EQ(Metric(*unvisited, "blocker_region"), Narrow<int64_t>(blocker->region_id));
+  EXPECT_EQ(Metric(*unvisited, "blocker_node"), Narrow<int64_t>(blocker->node_id));
+  EXPECT_NE(events.Find("descent", "earlier_fallback"), nullptr);
   EXPECT_FALSE(skipped.initial_peak_bytes.has_value());
   EXPECT_FALSE(skipped.best_peak_bytes.has_value());
   EXPECT_EQ(skipped.inputs, 3U);
@@ -1587,13 +1634,21 @@ TEST(PostUnnestingSearchTest, SingleInnerPropagatesAChildBudgetStop) {
   ASSERT_TRUE(stmt.has_value());
   JoinSearchStats stats;
   JoinSearchDetails trace;
-  const BindOptions options{.join_order = JoinOrderSearch::kDPhyp,
-                            .join_search_stats = &stats,
-                            .join_search_details = &trace};
+  BindOptions options{.join_order = JoinOrderSearch::kDPhyp,
+                      .join_search_stats = &stats,
+                      .join_search_details = &trace};
   const auto seed = Bind(*stmt, FanoutCatalog(), options);
   ASSERT_TRUE(seed.ok()) << seed.status();
   RowEstimates estimates;
+  testing::TraceRecorder events;
+  PlannerTrace recorder(events);
+  options.trace = &recorder;
+  recorder.Start();
   EXPECT_EQ(SearchJoinRegions(seed->root, estimates, options, {}, {.max_work = 1}), seed->root);
+  recorder.Finish(true);
+  EXPECT_NE(events.Find("keep_parent", "safe_inputs"), nullptr);
+  EXPECT_NE(events.Find("descent", "check_boundary"), nullptr);
+  EXPECT_NE(events.Find("descent", "fallback"), nullptr);
   EXPECT_TRUE(stats.NeedsLegacyPlan());
   EXPECT_EQ(stats.work_limit, 1U);
   EXPECT_EQ(stats.completed, 0U);
@@ -1602,22 +1657,54 @@ TEST(PostUnnestingSearchTest, SingleInnerPropagatesAChildBudgetStop) {
   EXPECT_EQ(trace.regions[0].reason, JoinSearchReason::kSingleInner);
   EXPECT_TRUE(trace.regions[1].caused_fallback);
   EXPECT_EQ(trace.regions[2].reason, JoinSearchReason::kEarlierFallback);
+
+  // The target can be isolated without selecting the blocking region.
+  stats = {};
+  trace = {};
+  testing::TraceRecorder selected;
+  PlannerTrace filtered(selected, {.region_id = 3, .rule = "region"});
+  options.trace = &filtered;
+  filtered.Start();
+  EXPECT_EQ(SearchJoinRegions(seed->root, estimates, options, {}, {.max_work = 1}), seed->root);
+  filtered.Finish(true);
+  EXPECT_EQ(selected.Find("region", "work_limit"), nullptr);
+  const auto* skipped = selected.Find("region", "earlier_fallback");
+  ASSERT_NE(skipped, nullptr);
+  EXPECT_EQ(skipped->region_id, 3U);
+  EXPECT_EQ(Metric(*skipped, "blocker_region"), 2);
+  EXPECT_GT(Metric(*skipped, "blocker_node"), 0);
 }
 
 TEST(PostUnnestingSearchTest, DeclinedParentRejectsUnsafeSiblingsAndUnprovedOrders) {
   const auto catalog = FanoutCatalog();
-  const auto check = [&](const char* sibling, std::size_t parent_inputs, std::size_t regions) {
+  const auto check = [&](const char* sibling, std::size_t parent_inputs, std::size_t regions,
+                         std::string_view reason) {
     SCOPED_TRACE(sibling);
     const auto stmt =
         sql::Parse(std::format("SELECT g.k FROM ({}) g JOIN {}", kGroupedInput, sibling));
     ASSERT_TRUE(stmt.has_value()) << stmt.error().message;
     JoinSearchStats stats;
     JoinSearchDetails trace;
+    testing::TraceRecorder events;
+    PlannerTrace recorder(events);
+    recorder.Start();
     const auto result = BindAndOptimize(*stmt, catalog,
                                         {.join_order = JoinOrderSearch::kDPhyp,
                                          .join_search_stats = &stats,
-                                         .join_search_details = &trace});
+                                         .join_search_details = &trace,
+                                         .trace = &recorder});
+    recorder.Finish(result.ok());
     ASSERT_TRUE(result.ok()) << result.status();
+    const auto* verdict = events.Find("keep_parent", reason);
+    ASSERT_NE(verdict, nullptr);
+    const auto* boundary = events.Find("descent", "check_boundary");
+    ASSERT_NE(boundary, nullptr);
+    EXPECT_LT(boundary->event_id, verdict->event_id);
+    EXPECT_EQ(verdict->outcome, TraceOutcome::kRejected);
+    EXPECT_EQ(Metric(*verdict, "failed_input") != 0, reason == "unsafe_right");
+    if (const auto* limit = events.Find("traversal_safety", "limit_barrier")) {
+      EXPECT_EQ(Metric(*verdict, "failed_input"), Narrow<int64_t>(limit->node_id));
+    }
     EXPECT_TRUE(stats.legacy_fallback);
     EXPECT_EQ(stats.completed, 0U);
     EXPECT_EQ(trace.fallback_reason, JoinSearchReason::kDeclinedParent);
@@ -1629,15 +1716,16 @@ TEST(PostUnnestingSearchTest, DeclinedParentRejectsUnsafeSiblingsAndUnprovedOrde
     EXPECT_EQ(trace.regions[1].outcome, "blocked");
     EXPECT_TRUE(trace.regions[1].has_deferred_order);
   };
-  check("(SELECT k FROM visits LIMIT 1) d ON d.k = g.k", 2, 2);
-  check("visits d ON d.k = g.k JOIN picked e ON d.v = e.k", 3, 2);
-  check("visits d ON d.k = g.k AND d.v > g.n", 2, 2);
-  check("visits d ON d.v > g.n", 2, 2);
+  check("(SELECT k FROM visits LIMIT 1) d ON d.k = g.k", 2, 2, "unsafe_right");
+  check("visits d ON d.k = g.k JOIN picked e ON d.v = e.k", 3, 2, "not_single_inner");
+  check("visits d ON d.k = g.k AND d.v > g.n", 2, 2, "residual");
+  check("visits d ON d.v > g.n", 2, 2, "no_keys");
   // A group keeps the sibling out of the parent region. Its join must
   // still pass the complete input check even with no deferred order.
   check("(SELECT v.k FROM visits v LEFT JOIN picked e ON v.v = e.k GROUP BY v.k) d ON d.k = g.k", 2,
-        3);
-  check("(SELECT v.k FROM visits v CROSS JOIN picked e GROUP BY v.k) d ON d.k = g.k", 2, 3);
+        3, "unsafe_right");
+  check("(SELECT v.k FROM visits v CROSS JOIN picked e GROUP BY v.k) d ON d.k = g.k", 2, 3,
+        "unsafe_right");
 }
 
 TEST(PostUnnestingSearchTest, SingleInnerMustHaveAFixedOrderOfItsOwn) {
@@ -1887,10 +1975,17 @@ TEST(PostUnnestingSearchTest, SharingRetryAfterFallbackDoesNotRecountVisitedRegi
   ASSERT_TRUE(bound.ok()) << bound.status();
   JoinSearchStats stats;
   JoinSearchDetails trace;
+  testing::TraceRecorder events;
+  PlannerTrace recorder(events);
+  recorder.Start();
   const auto result = Optimize(*bound, {.join_order = JoinOrderSearch::kDPhyp,
                                         .join_search_stats = &stats,
-                                        .join_search_details = &trace});
+                                        .join_search_details = &trace,
+                                        .trace = &recorder});
+  recorder.Finish(result.ok());
   ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_NE(events.Find("descent", "skip_retry"), nullptr);
+  EXPECT_NE(events.Find("extraction", "vertex_limit"), nullptr);
   EXPECT_TRUE(stats.NeedsLegacyPlan());
   EXPECT_EQ(stats.completed, 1U);
   EXPECT_EQ(stats.changed, 0U);
@@ -2013,6 +2108,22 @@ TEST(PostUnnestingSearchTest, SearchesIndependentBranchesWithoutEnteringProtecte
   JoinSearchStats stats;
   const BindOptions options{.join_order = JoinOrderSearch::kDPhyp, .join_search_stats = &stats};
   const auto next = SearchJoinRegions(input.root, estimates, options, {first.input.get()});
+  testing::TraceRecorder events;
+  PlannerTrace trace(events);
+  trace.Start();
+  const auto traced =
+      SearchJoinRegions(input.root, estimates, {.trace = &trace}, {first.input.get()});
+  const auto protected_id = trace.NodeId(first.input);
+  trace.Finish(true);
+  const auto* blocked = events.Find("region_entry", "protected_shared_input");
+  ASSERT_NE(blocked, nullptr);
+  EXPECT_EQ(blocked->node_id, protected_id);
+  EXPECT_EQ(blocked->region_id, 1U);
+  const auto* rejected = events.Find("region", "protected_shared_input");
+  ASSERT_NE(rejected, nullptr);
+  EXPECT_NE(rejected->node_id, blocked->node_id);
+  EXPECT_EQ(Explain({.root = traced, .output = input.output}),
+            Explain({.root = next, .output = input.output}));
   const auto& after = std::get<UnionAllNode>(*next).inputs;
   EXPECT_EQ(after[0], branches[0]);
   EXPECT_NE(after[1], branches[1]);

@@ -70,7 +70,10 @@ physical planning and execution. Inspect the phase to distinguish them.
 | What stopped filter movement? | `rewrite` | `group_predicate`, `key_safety`, `compute_domain`, `propagate_key` |
 | Why did an input disappear or shrink? | `rewrite` | `metadata_count`, `union_branch`, `scan_columns`, `group_filter`, `dependent_keys` |
 | Why did a join move or change kind? | `rewrite` | `left_to_inner`, `anti_join`, `reassociate_left`, `reassociate_anti`, `preserve_output` |
-| Was the region eligible and did it win? | `dphyp` | `barrier`, `enumerator`, `region` |
+| Where did the region start or stop? | `dphyp` | `region_entry`, `traversal_safety`, `keep_parent`, `descent`, `barrier`, `region` |
+| Which joins and inputs were admitted? | `dphyp` | `join_shape`, `extraction`, `input_order`, `input_safety`, `scalar_proof`, `mark_dependency` |
+| Which rearrangements were legal? | `dphyp` | `rotation`, `eligibility`, `one_row_anchor`, `orientation` (search only) |
+| Which search ran and did it win? | `dphyp` | `enumerator`, `region` |
 | Where was an alternative lost? | `dphyp`, with `search` | `vertex`, `hyperedge`, `conflict`, `split`, `memo`, `evict`, `winner` |
 | What did the join cost? | `cost` | `build_side`, `work`, `inner_step`, `directed_build`, `directed_work` |
 | Did memory change the winner? | `cost` | `memory_bound`, `build_memory`, `probe_memory`, `peak_memory`, `memory_dominance`, `preference` |
@@ -130,6 +133,49 @@ zero give three groups before the input row cap in `statistics.group_rows`.
 
 When `statistics.operator_rows` reports `evidence.node_id` of zero, the estimator received a root
 by reference and has no node link for it. The row estimate is still in the event.
+
+### Follow a region boundary
+
+Start at step 15 with `--trace decisions`. Match `dphyp.region` to the events in the same attempt, trial
+and region. A region can include several joins, even when one of them came from a nested query.
+
+- If the region was skipped, `blocker_node` points to the stopping operator. A nonzero
+  `blocker_region` identifies the earlier search that forced fallback. Clear `--trace-region` to see
+  other regions and the traversal checks outside any region, which have `region_id` zero.
+- For a protected input, `region_entry` identifies the protected descendant and `region` identifies
+  the attempted root. Otherwise inspect `join_shape` and `extraction` for direct projections,
+  opaque children and the first input beyond the vertex limit.
+- Input ordinals start at zero. Extraction numbers inputs from left to right. In an all-inner search,
+  use `input_order` to map `original_input` to `input` before reading `input_safety` or vertex masks.
+  This mapping survives a refusal before enumeration. Directed search keeps extraction order.
+- A declined region can still have searchable children. After `descent` reports `check_boundary`,
+  follow `traversal_safety` to the first failing node and zero-based slot. For a fixed keyed inner
+  parent, `keep_parent` identifies the unsafe side and `failed_input`, or confirms both are safe.
+  A completed region owns its subsets. Under an aggregate, `remove_permutation` means the consumer
+  can read by column ID without restoring the previous column order.
+
+### Explain a legal join rotation
+
+In the [edge example](#follow-a-query), the three occurrences of `t` have masks 1, 2 and 4.
+The `EXISTS` becomes a semi join. Its original split in `extraction` has left mask 3 (the first two
+tables) and right mask 4. The following events explain how the search can apply it earlier.
+
+1. `rotation` reports `inner_associative` and `left_exchange` for operator 1 and its descendant 0.
+   The semi join reads only the first and third inputs. Its `eligibility` event with reason
+   `endpoints` therefore has masks 1 and 4.
+2. With `--trace search`, `orientation` accepts 1 on the left and 4 on the right. The opposite
+   direction fails with `missing_right`. Other operators may have a fixed build input or several
+   legal probe anchors. Follow `one_row_anchor` to see where an independent scalar can attach.
+3. If a pair cannot rotate freely, check `eligibility` for an implication. A split containing any
+   bit of `trigger` needs every bit of `required`. The planner expands endpoints until they stop
+   changing. An `absorbed` implication follows from those endpoints. A `conditional` implication
+   still needs an orientation check.
+
+Operators are numbered in postorder from zero. Match `operator` to `hyperedge.predicate` for a
+directed operator bundle. The `predicate` on `rotation` or `mark_dependency` instead identifies
+one condition. For two LEFT joins, `left_null_rejected` identifies the ordinary equality that
+rejects null padding. A residual that reads a mark needs the matching input of the producing
+join. Look for its `producer` and `required` mask in `mark_dependency`.
 
 ### Explain a join order under a memory limit
 

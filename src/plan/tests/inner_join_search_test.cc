@@ -776,6 +776,31 @@ TEST(InnerJoinSearchTest, AllNullDomainsStillMatchOnInferredNullSafeKeys) {
   ExpectOnlyKey(ac, kA, kC, true);
 }
 
+TEST(InnerJoinSearchTest, MapsExtractedInputsToSearchOrderEvenOnRefusal) {
+  const auto limited =
+      std::make_shared<const LogicalNode>(LimitNode{.input = Scan(kA, 4), .limit = 2});
+  const auto ca = Join(Scan(kC, 10), limited, kC, kA);
+  const auto tree = Join(ca, Scan(kB, 5), kC, kB);
+  testing::TraceRecorder events;
+  PlannerTrace trace(events, {.level = TraceLevel::kSearch});
+  RowEstimates estimates(&trace);
+  trace.Start();
+  const auto result = SearchInnerJoins(tree, estimates);
+  trace.Finish(true);
+  EXPECT_EQ(result.root, tree);
+  EXPECT_EQ(result.reason, JoinSearchReason::kLimitBarrier);
+  const auto* order = events.Find("input_order", "source_order");
+  const auto* refusal = events.Find("input_safety", "limit_barrier");
+  ASSERT_NE(order, nullptr);
+  ASSERT_NE(refusal, nullptr);
+  EXPECT_EQ(order->node_id, refusal->node_id);
+  EXPECT_EQ(testing::Fact(*order, "original_input"), 1);
+  EXPECT_EQ(testing::Fact(*order, "input"), 0);
+  EXPECT_EQ(testing::Fact(*refusal, "input"), 0);
+  EXPECT_LT(order->event_id, refusal->event_id);
+  EXPECT_EQ(events.Find("vertex"), nullptr);
+}
+
 TEST(InnerJoinSearchTest, DeclinesOpaqueInputsAndMismatchedKeyTypes) {
   RowEstimates estimates;
   const auto a = Scan(kA, 4);

@@ -13,12 +13,15 @@
 
 #include <gtest/gtest.h>
 
+#include "antb1/common/narrow.h"
 #include "antb1/plan/explain.h"
 #include "antb1/plan/logical_plan.h"
+#include "antb1/plan/planner_trace.h"
 
 #include "../join_graph.h"
 #include "../unnesting.h"
 #include "plan_test_util.h"
+#include "trace_test_util.h"
 
 namespace antb1::plan {
 namespace {
@@ -214,7 +217,10 @@ TEST(JoinRegionTest, KeepsAConstantProjectionOpaqueAndRecordsAllResidualInputs) 
       "JOIN t b ON a.k = b.i16 JOIN t c ON c.i16 = b.i16 AND a.k + b.i16 > c.i16",
       testing::MakeCatalog());
   ASSERT_TRUE(bound.ok()) << bound.status();
-  const auto region = ExtractJoinRegion(bound->root);
+  testing::TraceRecorder events;
+  PlannerTrace trace(events, {.rule = "extraction"});
+  const auto region =
+      ExtractJoinRegion(bound->root, JoinRegionMode::kInner, nullptr, nullptr, &trace);
   if (!region) {
     FAIL() << Explain(*bound);
   }
@@ -222,6 +228,15 @@ TEST(JoinRegionTest, KeepsAConstantProjectionOpaqueAndRecordsAllResidualInputs) 
   const auto tag = region->columns.at(bound->output[0].id);
   const auto& input = std::get<ProjectNode>(*region->inputs[tag.producer]);
   EXPECT_TRUE(input.constants.at(0).has_value());
+  const auto* boundary = events.Find("extraction", "project_boundary");
+  ASSERT_NE(boundary, nullptr);
+  EXPECT_EQ(boundary->node_id, trace.NodeId(region->inputs[tag.producer]));
+  EXPECT_EQ(testing::Fact(*boundary, "input"), Narrow<int64_t>(tag.producer));
+  const auto* direct = events.Find("extraction", "direct_project");
+  ASSERT_NE(direct, nullptr);
+  EXPECT_EQ(direct->node_id, trace.NodeId(bound->root));
+  EXPECT_EQ(testing::Fact(*direct, "inputs"), JoinVertex(0) | JoinVertex(1) | JoinVertex(2));
+  EXPECT_EQ(events.Find("join_shape"), nullptr);
   EXPECT_EQ(tag.source, input.ids.at(0));
   const auto& residuals = region->joins.back().residuals;
   ASSERT_EQ(residuals.size(), 1U) << Explain(*bound);
@@ -256,6 +271,87 @@ TEST(JoinRegionTest, LeavesDependenciesAloneAndVisitsBelowTheDecorrelatedSemiJoi
 
 LogicalNodePtr Node(LogicalNode node) {
   return std::make_shared<const LogicalNode>(std::move(node));
+}
+
+TEST(JoinRegionTest, ShapeTraceDistinguishesProofsBehindTheSameFallback) {
+  const auto bound =
+      testing::BindSql("SELECT a.i16 FROM t a JOIN t b ON a.i16 = b.i16", testing::MakeCatalog());
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto* inner = testing::FirstJoin(*bound);
+  ASSERT_NE(inner, nullptr);
+  const auto check = [](const JoinNode& join, std::string_view proof, JoinSearchReason expected) {
+    SCOPED_TRACE(proof);
+    constexpr auto kMode = JoinRegionMode::kDirected;
+    const auto node = Node(join);
+    testing::TraceRecorder events;
+    PlannerTrace trace(events, {.rule = "join_shape"});
+    JoinSearchReason reason{};
+    const auto region = ExtractJoinRegion(node, kMode, nullptr, &reason, &trace);
+    EXPECT_EQ(reason, expected);
+    EXPECT_EQ(reason, JoinRegionRejection(join, kMode));
+    EXPECT_EQ(region.has_value(), expected == JoinSearchReason::kNone);
+    ASSERT_EQ(events.events.size(), 1U);
+    const auto& event = events.events.front();
+    EXPECT_EQ(event.phase, "dphyp");
+    EXPECT_EQ(event.reason, proof);
+    EXPECT_EQ(event.outcome, region ? TraceOutcome::kApplied : TraceOutcome::kRejected);
+    EXPECT_EQ(event.node_id, trace.NodeId(node));
+    EXPECT_EQ(testing::Fact(event, "keys"), Narrow<int64_t>(join.keys.size()));
+    EXPECT_EQ(testing::Fact(event, "build_right"), join.build == BuildSide::kRight);
+  };
+  using enum JoinSearchReason;
+  auto join = *inner;
+  join.kind = JoinKind::kNullAwareAnti;
+  check(join, "null_aware", kNone);
+  join.build = BuildSide::kLeft;
+  check(join, "null_aware_build", kUnsupportedJoinShape);
+  join.build = BuildSide::kRight;
+  join.keys.push_back(inner->keys.front());
+  check(join, "null_aware_keys", kUnsupportedJoinShape);
+  join.kind = JoinKind::kFull;
+  check(join, "strict_full", kNone);
+  join.keys.back().null_equal = true;
+  check(join, "full_null_equal", kUnsupportedJoinShape);
+  join.keys.clear();
+  join.residual.push_back(std::make_shared<const Expr>(Expr{
+      .node = ConstantExpr{.value = {.type = LogicalType::kBoolean, .value = std::monostate{}}},
+      .type = LogicalType::kBoolean}));
+  check(join, "full_residual", kUnsupportedJoinShape);
+  join.residual.clear();
+  check(join, "cross_product", kCrossProduct);
+  join.build_row_limit = 10;
+  check(join, "guarded_join", kGuardedJoin);
+}
+
+TEST(JoinRegionTest, ExtractionFollowsOnlyDirectCopiesOnTheScalarSide) {
+  const auto bound =
+      testing::BindSql("SELECT a.i16 FROM t a JOIN t b ON a.i16 = b.i16", testing::MakeCatalog());
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  const auto* join = testing::FirstJoin(*bound);
+  ASSERT_NE(join, nullptr);
+  const auto read =
+      std::make_shared<const Expr>(Expr{.node = ColumnExpr{.id = join->keys.front().right.id}});
+  const auto sum = std::make_shared<const Expr>(
+      Expr{.node = ArithExpr{.op = ArithOp::kAdd, .left = read, .right = read}});
+  for (const bool copy : {true, false}) {
+    const auto right = Node(ComputeNode{.input = join->right,
+                                        .exprs = {read, copy ? read : sum},
+                                        .ids = {ColumnId{101}, ColumnId{102}}});
+    const auto root = Node(JoinNode{.kind = JoinKind::kOneRow, .left = join->left, .right = right});
+    testing::TraceRecorder events;
+    PlannerTrace trace(events);
+    JoinSearchReason reason{};
+    const auto region =
+        ExtractJoinRegion(root, JoinRegionMode::kDirected, nullptr, &reason, &trace);
+    EXPECT_EQ(region.has_value(), copy);
+    EXPECT_EQ(reason, copy ? JoinSearchReason::kNone : JoinSearchReason::kComputedScalar);
+    EXPECT_NE(events.Find("join_shape", "scalar_candidate"), nullptr);
+    const auto* event = events.Find("extraction", copy ? "scalar_copy" : "computed_scalar");
+    ASSERT_NE(event, nullptr);
+    EXPECT_EQ(event->node_id, trace.NodeId(right));
+    EXPECT_EQ(testing::Fact(*event, "inputs"), JoinVertex(1));
+    EXPECT_EQ(testing::Fact(*event, copy ? "copies" : "slot"), copy ? 2 : 1);
+  }
 }
 
 TEST(JoinRegionTest, KeepsAFilterBetweenTwoIndependentRegions) {
@@ -465,10 +561,42 @@ TEST(JoinRegionTest, MarkComesFromItsJoinAndCannotSupplyABooleanHashKey) {
   const auto flags = scan(kFlag, 7);
   const BoundColumn a{.id = kMark, .type = LogicalType::kBoolean};
   const BoundColumn b{.id = kFlag, .type = LogicalType::kBoolean};
-  EXPECT_FALSE(ExtractJoinRegion(
-      Node(JoinNode{.left = marked, .right = flags, .keys = {{.left = a, .right = b}}}), kMode));
+  testing::TraceRecorder events;
+  PlannerTrace trace(events, {.rule = "mark_dependency"});
+  const auto hash =
+      Node(JoinNode{.left = marked, .right = flags, .keys = {{.left = a, .right = b}}});
+  EXPECT_FALSE(ExtractJoinRegion(hash, kMode, nullptr, nullptr, &trace));
+  const auto* rejected = events.Find("mark_dependency", "mark_key");
+  ASSERT_NE(rejected, nullptr);
+  EXPECT_EQ(rejected->node_id, trace.NodeId(hash));
+  EXPECT_EQ(testing::Fact(*rejected, "left_mark"), mark.Visibility());
+  EXPECT_EQ(testing::Fact(*rejected, "right_mark"), 0);
   EXPECT_FALSE(ExtractJoinRegion(
       Node(JoinNode{.left = flags, .right = marked, .keys = {{.left = b, .right = a}}}), kMode));
+
+  // The mark reads one key, yet its consumer depends on both matching inputs.
+  constexpr ColumnId kExtra{5};
+  auto producer = std::get<JoinNode>(*marked);
+  producer.right = Node(JoinNode{.left = producer.right,
+                                 .right = scan(kExtra, 2),
+                                 .keys = {{.left = {.id = kD}, .right = {.id = kExtra}}}});
+  const auto read = std::make_shared<const Expr>(
+      Expr{.node = ColumnExpr{.id = kMark}, .type = LogicalType::kBoolean});
+  const auto consumer = Node(JoinNode{.left = Node(producer), .right = flags, .residual = {read}});
+  const auto anchored = ExtractJoinRegion(consumer, kMode, nullptr, nullptr, &trace);
+  if (!anchored) {
+    FAIL() << "Expected the residual to consume the mark";
+  }
+  const auto* event = events.Find("mark_dependency", "residual_anchor");
+  ASSERT_NE(event, nullptr);
+  EXPECT_EQ(event->node_id, trace.NodeId(consumer));
+  EXPECT_EQ(testing::Fact(*event, "operator"), 2);
+  EXPECT_EQ(testing::Fact(*event, "producer"), 1);
+  EXPECT_EQ(testing::Fact(*event, "mark"), MarkBit(1));
+  EXPECT_EQ(testing::Fact(*event, "required"), JoinVertex(1) | JoinVertex(2));
+  const auto& residual = anchored->joins.back().residuals.at(0);
+  EXPECT_EQ(testing::Fact(*event, "predicate"), Narrow<int64_t>(residual.predicate.index));
+  EXPECT_EQ(testing::Fact(*event, "required"), residual.inputs);
 }
 
 TEST(JoinRegionTest, OversizedRegionFallsBackAndItsBoundedChildStillRoundTrips) {
@@ -488,10 +616,17 @@ TEST(JoinRegionTest, OversizedRegionFallsBackAndItsBoundedChildStillRoundTrips) 
   ASSERT_FALSE(PositionMismatch(plan));
   bool oversized = false;
   JoinSearchReason reason{};
-  EXPECT_FALSE(ExtractJoinRegion(plan.root, JoinRegionMode::kInner, &oversized, &reason));
+  testing::TraceRecorder events;
+  PlannerTrace trace(events);
+  EXPECT_FALSE(ExtractJoinRegion(plan.root, JoinRegionMode::kInner, &oversized, &reason, &trace));
   EXPECT_TRUE(oversized);
   EXPECT_EQ(reason, JoinSearchReason::kVertexLimit);
   const auto& top = std::get<JoinNode>(*plan.root);
+  const auto* limit = events.Find("extraction", "vertex_limit");
+  ASSERT_NE(limit, nullptr);
+  EXPECT_EQ(limit->node_id, trace.NodeId(top.right));
+  EXPECT_EQ(testing::Fact(*limit, "input"), Narrow<int64_t>(kSearchRelations));
+  EXPECT_EQ(testing::Fact(*limit, "limit"), Narrow<int64_t>(kSearchRelations));
   const auto region = ExtractJoinRegion(top.left, JoinRegionMode::kInner, &oversized, &reason);
   EXPECT_FALSE(oversized);
   EXPECT_EQ(reason, JoinSearchReason::kNone);

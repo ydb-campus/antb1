@@ -13,6 +13,8 @@
 
 namespace antb1::plan {
 
+class PlannerTrace;
+
 // Visibility has separate bits for input occurrences and marks produced by joins.
 // Only input occurrences are vertices in the DPhyp graph.
 constexpr JoinMask MarkBit(std::size_t op) {
@@ -85,7 +87,8 @@ enum class JoinRegionMode { kInner, kDirected };
 std::optional<JoinRegion> ExtractJoinRegion(const LogicalNodePtr& root,
                                             JoinRegionMode mode = JoinRegionMode::kInner,
                                             bool* oversized = nullptr,
-                                            JoinSearchReason* reason = nullptr);
+                                            JoinSearchReason* reason = nullptr,
+                                            PlannerTrace* trace = nullptr);
 
 // Replay the extracted splits and projections over the inputs, each used once.
 // The input order is unchanged, so the recorded estimates and demand are still valid.
