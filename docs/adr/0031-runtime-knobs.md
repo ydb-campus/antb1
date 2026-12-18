@@ -14,7 +14,7 @@ operator, or disable a feature globally and restore the usual policy at one oper
 it hard to ask what an earlier optimization contributes once a later one ships.
 
 The CLI already carries global controls such as `--join-order` and `--build-side-ratio` into
-`plan::BindOptions`. The latter uses integer hundredths. `--batch-size`, `--threads` and
+`plan::BindOptions`. It stores the ratio multiplier in hundredths. `--batch-size`, `--threads` and
 `--memory-limit` can also affect costing. A local control needs both a name for the decision and a
 way to find the same input again. `ColumnId` identifies a column within a plan.
 [ADR 0045](0045-planner-tracing.md)'s numeric `node_id` links events to snapshots within one try.
@@ -155,13 +155,15 @@ reference vectors for every node kind. Require explicit field classification whe
 ### Rule 5. Select exactly one occurrence and report the outcome
 
 ```text
-id       = Kind ":v1:" 32-lowercase-hex-digits
+version  = "v" positive-decimal
+id       = Kind ":" version ":" 32-lowercase-hex-digits
 selector = id [ "~" id "/" index { "/" index } ]
 setting  = name [ "@" selector ] "=" value
 ```
 
-`Kind` is the frozen case-sensitive operator tag. An index is unsigned decimal, zero-based, with
-no leading zeros except `0`. Names and values come from the registry. A bare ID must occur once.
+`Kind` is the frozen case-sensitive operator tag. The only supported version is `v1`. An index is
+unsigned decimal and zero-based. Decimal components have no leading zeros except the index `0`.
+Names and values come from the registry. A bare ID must occur once.
 For a duplicate, print the nearest unique addressable ancestor ID and relative input path after
 `~`. Verify both anchor uniqueness and the destination ID. Never fall back to another occurrence.
 Print `unavailable` if no safe selector exists. A changed anchor can invalidate a qualification.
