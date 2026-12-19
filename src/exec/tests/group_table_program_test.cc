@@ -316,6 +316,132 @@ TEST_F(GroupTableProgramTest, LocalPartitionsReleaseIndependentlyAndRefusedDispa
   EXPECT_EQ(budget.bytes_allocated(), 0);
 }
 
+TEST_F(GroupTableProgramTest, DeferredDistinctKeepsOnlySelectedKeysAndMergesNullsOnce) {
+  const auto keys =
+      std::vector{Column(2, "k", LogicalType::kBigInt), Column(0, "n", LogicalType::kBigInt)};
+  MemoryBudget budget(std::nullopt);
+  {
+    auto part = PartitionedGroupTables::Make(keys, {}, 3, &budget, &budget, false, 1).ValueOrDie();
+    part->AllowDeferredDistinct();
+    const auto schema =
+        arrow::schema({arrow::field("n", arrow::int64()), arrow::field("unused", arrow::int64()),
+                       arrow::field("k", arrow::int64())});
+    constexpr int64_t kSelected = 1024;
+    constexpr int64_t kLength = (kSelected * 3) + 1;
+    std::weak_ptr<arrow::Buffer> input;
+    {
+      // Slice both the keys and a nullable mask. Only every third row survives.
+      // The other key is all NULL with no values buffer.
+      auto bits = arrow::AllocateBitmap(kLength).ValueOrDie();
+      std::fill_n(bits->mutable_data(), bits->size(), std::uint8_t{0});
+      const auto nulls = arrow::MakeArray(
+          arrow::ArrayData::Make(arrow::int64(), kLength, {bits, nullptr}, kLength));
+      std::vector<std::optional<int64_t>> ids;
+      std::vector<std::optional<bool>> keep;
+      for (int64_t i = 0; i < kLength; ++i) {
+        ids.emplace_back(i);
+        keep.push_back(i % 3 == 0 ? std::nullopt : std::optional(i % 3 == 1));
+      }
+      ids[4] = ids[1];  // a duplicate within the selected rows
+      const auto data = testing::Int64s(ids);
+      input = data->data()->buffers[1];
+      const auto rows = arrow::RecordBatch::Make(schema, kLength, {nulls, data, data})->Slice(1);
+      const auto mask = testing::Bools(keep)->Slice(1);
+      ASSERT_TRUE(part->Consume(*rows, static_cast<const arrow::BooleanArray*>(mask.get())).ok());
+      EXPECT_EQ(part->deferred_rows(), kSelected);
+      EXPECT_EQ(part->num_groups(), 0U);
+      // The small tail stays local. One key overlaps the deferred batch and one is new.
+      ASSERT_TRUE(part->Consume(*rows->Slice(0, 2)).ok());
+    }
+    EXPECT_TRUE(input.expired());
+    EXPECT_EQ(part->deferred_rows(), kSelected);
+    EXPECT_EQ(part->num_groups(), 2U);
+    ASSERT_TRUE(part->Finish().ok());
+    auto dest = GroupTable::MakeLocal(keys, {}, 3, &budget, &budget, true, 1).ValueOrDie();
+    ASSERT_TRUE(part->MergeInto(0, *dest).ok());
+    EXPECT_EQ(dest->num_groups(), kSelected);
+    EXPECT_EQ(dest->KeyNulls(1), kSelected);
+  }
+  EXPECT_EQ(budget.bytes_allocated(), 0);
+}
+
+TEST_F(GroupTableProgramTest, DeferredDistinctRequiresOptInAndStatelessPairKeys) {
+  const auto keys =
+      std::vector{Column(0, "x", LogicalType::kInteger), Column(1, "y", LogicalType::kBigInt)};
+  constexpr int32_t kRows = 1024;
+  std::vector<std::optional<int32_t>> ids;
+  std::vector<std::optional<int64_t>> values;
+  for (int32_t i = 0; i < kRows; ++i) {
+    ids.emplace_back(-i);
+    values.emplace_back(1'000'000'000'000LL + i);
+  }
+  const auto schema =
+      arrow::schema({arrow::field("x", arrow::int32()), arrow::field("y", arrow::int64())});
+  const auto batch =
+      arrow::RecordBatch::Make(schema, kRows, {testing::Int32s(ids), testing::Int64s(values)});
+  MemoryBudget budget(std::nullopt);
+  for (const bool opt_in : {false, true}) {
+    for (const bool count : {false, true}) {
+      std::vector<plan::AggregateCall> calls;
+      if (count) {
+        calls.push_back({.kind = plan::AggKind::kCountStar, .type = LogicalType::kBigInt});
+      }
+      auto part =
+          PartitionedGroupTables::Make(keys, calls, 2, &budget, &budget, false, 1).ValueOrDie();
+      if (opt_in) {
+        part->AllowDeferredDistinct();
+      }
+      ASSERT_TRUE(part->Consume(*batch).ok());
+      EXPECT_EQ(part->deferred_rows(), opt_in && !count ? kRows : 0);
+      ASSERT_TRUE(part->Finish().ok());
+      auto dest = GroupTable::MakeLocal(keys, calls, 2, &budget, &budget, true, 1).ValueOrDie();
+      ASSERT_TRUE(part->MergeInto(0, *dest).ok());
+      EXPECT_EQ(dest->num_groups(), kRows);
+      EXPECT_EQ(dest->LookupOutputKeys(*batch).ValueOrDie()->null_count(), 0);
+    }
+  }
+  EXPECT_EQ(budget.bytes_allocated(), 0);
+}
+
+TEST_F(GroupTableProgramTest, DeferredDistinctBoundsRetainedRowsAndStopsUnderPressure) {
+  const auto keys =
+      std::vector{Column(0, "x", LogicalType::kBigInt), Column(1, "y", LogicalType::kBigInt)};
+  constexpr int64_t kLimit = int64_t{16} * 1024 * 1024;
+  MemoryBudget budget(kLimit);
+  std::vector<std::optional<int64_t>> ids;
+  ids.reserve(4096);
+  for (int64_t i = 0; i < 4096; ++i) {
+    ids.emplace_back(i);
+  }
+  const auto values = testing::Int64s(ids);
+  const auto schema =
+      arrow::schema({arrow::field("x", arrow::int64()), arrow::field("y", arrow::int64())});
+  const auto batch = arrow::RecordBatch::Make(schema, 4096, {values, values});
+  for (bool pressure : {true, false}) {
+    auto part = PartitionedGroupTables::Make(keys, {}, 2, &budget, &budget, false, 1).ValueOrDie();
+    part->AllowDeferredDistinct();
+    ASSERT_TRUE(part->Consume(*batch).ok());
+    ASSERT_TRUE(part->Consume(*batch).ok());
+    const auto before = part->deferred_rows();
+    ASSERT_GT(before, 0);
+    MemoryReservation other;
+    other.Reset(&budget);
+    if (pressure) {
+      ASSERT_TRUE(other.Resize(kLimit / 2).ok());
+    }
+    for (int i = 0; i < 20; ++i) {
+      ASSERT_TRUE(part->Consume(*batch).ok());
+    }
+    EXPECT_EQ(part->deferred_rows(),
+              pressure ? before : Narrow<int64_t>(GroupTable::kMaxMergeChunk));
+    ASSERT_TRUE(part->Finish().ok());
+    auto dest = GroupTable::MakeLocal(keys, {}, 2, &budget, &budget, true, 1).ValueOrDie();
+    ASSERT_TRUE(part->MergeInto(0, *dest).ok());
+    EXPECT_EQ(dest->num_groups(), ids.size());
+  }
+  EXPECT_EQ(budget.bytes_allocated(), 0);
+}
+
 Query CountByKey() {
   return {.keys = {Column(0, "k", LogicalType::kBigInt)},
           .calls = {{.kind = plan::AggKind::kCountStar, .type = LogicalType::kBigInt}},

@@ -2016,8 +2016,10 @@ with none of them beside it is a filter the run declined.
     value of the column chunk's dictionary rather than once per row. `dict_pieces` appears only where a predicate
     is on a VARCHAR column, and a 0 there means the chunk's encoding did not allow it. Neither is visible in a
     result, which is why both are reported: a scan that stops doing either answers exactly the same;
-  - `raw_parts`, `raw_rows` (a GROUP BY's parts that sent rows straight to the partitions, because their first
-    rows hardly reduced);
+  - `raw_parts` counts accepted GROUP BY parts that sent rows directly to the final partitions. `raw_rows`
+    counts those rows and `local_rows` counts rows grouped within the part. For two integer keys feeding
+    `GroupedFullJoinCounts`, batches with few duplicates can send packed key pairs directly to the final
+    partitions. Those partitions remove duplicates across both paths before the join counts matches.
   - On a part pipeline feeding a pure `INTERSECT DISTINCT` or a left-associated `EXCEPT DISTINCT`,
     `local_distinct_rows_removed` counts duplicates removed by the part workers. `local_distinct_parts_bypassed` counts
     nonempty parts forwarded without deduplication. Both counters cover parts accepted by the consumer, counting

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -126,6 +127,26 @@ class StoredKeyTable : public KeyTable {
 
  private:
   MemoryBudget* budget_;
+};
+
+// A batch of two-column packed keys in routing order. Rows can repeat and carry
+// their own NULL mask. They have no group IDs, index or aggregate state.
+struct PackedPairs {
+  std::array<std::shared_ptr<arrow::DataType>, 2> types;
+  std::unique_ptr<arrow::Buffer> values;
+};
+
+class PackedKeyTable : public StoredKeyTable {
+ public:
+  // For a two-column table only. Pack selected rows without changing the table.
+  virtual arrow::Result<PackedPairs> PackPairs(const arrow::compute::ExecBatch& keys,
+                                               std::span<const std::uint32_t> rows) const = 0;
+  // Insert a contiguous range in a DISTINCT destination of the same layout.
+  virtual arrow::Status InsertPairs(const PackedPairs& pairs, std::size_t first,
+                                    std::size_t count) = 0;
+
+ protected:
+  using StoredKeyTable::StoredKeyTable;
 };
 
 // Which table numbers the keys. kAuto is the engine's choice, a function of the key types only

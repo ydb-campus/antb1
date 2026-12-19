@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <bitset>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -20,6 +21,7 @@
 #include "antb1/common/narrow.h"
 #include "antb1/exec/memory_budget.h"
 #include "antb1/exec/profile.h"
+#include "antb1/plan/types.h"
 
 #include "double_key.h"
 #include "group_table.h"
@@ -112,6 +114,20 @@ arrow::Result<std::optional<arrow::compute::ExecBatch>> CompactDoubleKeys(
     }
   }
   return arrow::compute::ExecBatch(std::move(compact), length);
+}
+
+// Every occupied bit proves a different key. Collisions can only keep a batch
+// on the local grouping path. Sampling the routing hashes needs no local index.
+bool MostlyDistinct(std::span<const std::uint64_t> hashes) {
+  constexpr std::size_t kMinSample = 512;
+  if (hashes.size() < kMinSample) {
+    return false;
+  }
+  std::bitset<4 * kDispatchRows> seen;
+  for (const auto hash : hashes) {
+    seen[hash % seen.size()] = true;
+  }
+  return 4 * seen.count() > 3 * hashes.size();
 }
 
 }  // namespace
@@ -234,6 +250,17 @@ arrow::Result<std::unique_ptr<GroupTable>> GroupTable::MakeLocal(
   });
 }
 
+void PartitionedGroupTables::AllowDeferredDistinct() {
+  ANTB1_CHECK(prototype_ != nullptr);
+  ANTB1_CHECK(groups_ == 0);
+  ANTB1_CHECK(deferred_.empty());
+  if (prototype_->aggregates_.empty() && prototype_->keys_.size() == 2 &&
+      std::ranges::all_of(prototype_->keys_,
+                          [](const auto& key) { return plan::IsInteger(key.type); })) {
+    packer_ = dynamic_cast<const PackedKeyTable*>(prototype_->stored_keys_);
+  }
+}
+
 arrow::Status PartitionedGroupTables::Consume(const arrow::RecordBatch& rows,
                                               const arrow::BooleanArray* selection,
                                               std::chrono::nanoseconds* dispatch_elapsed) {
@@ -324,6 +351,20 @@ arrow::Status PartitionedGroupTables::Dispatch(const arrow::RecordBatch& rows,
     if (dispatch_elapsed != nullptr) {
       *dispatch_elapsed += Clock::now() - start;
     }
+    if (packer_ != nullptr) {
+      const auto* budget = prototype_->memory_.budget();
+      // Retain at most one merge chunk per part. Stop permanently under pressure.
+      if ((budget != nullptr && budget->under_pressure()) ||
+          Narrow<std::size_t>(deferred_rows_) + n > GroupTable::kMaxMergeChunk) {
+        packer_ = nullptr;
+      } else if (MostlyDistinct(hashes)) {
+        auto& chunk = deferred_.emplace_back();
+        chunk.starts = starts;
+        ARROW_ASSIGN_OR_RAISE(chunk.keys, packer_->PackPairs(keys, {order, n}));
+        deferred_rows_ += Narrow<int64_t>(n);
+        continue;
+      }
+    }
     for (std::size_t lane = 0; lane < lanes_.size(); ++lane) {
       const auto count = starts[lane + 1] - starts[lane];
       if (count == 0) {
@@ -380,13 +421,41 @@ arrow::Status PartitionedGroupTables::Finish() {
   hashes_.Reset();
   rows_.Reset();
   prototype_ = nullptr;
+  packer_ = nullptr;
   spare_.reset();
   return arrow::Status::OK();
 }
 
 std::unique_ptr<const GroupTable> PartitionedGroupTables::ReleasePartition(std::size_t lane) {
   ANTB1_CHECK(prototype_ == nullptr);
+  ANTB1_CHECK(deferred_.empty());
   return std::move(lanes_.at(lane));
+}
+
+arrow::Status PartitionedGroupTables::MergeInto(std::size_t lane, GroupTable& destination) {
+  ANTB1_CHECK(prototype_ == nullptr);
+  // Each lane takes its own local table and reads immutable slices of the shared buffers.
+  // Local groups can precede earlier deferred rows because only presence counts are observed.
+  if (auto local = std::move(lanes_.at(lane))) {
+    ARROW_RETURN_NOT_OK(destination.Merge(*local));
+  }
+  if (deferred_.empty()) {
+    return arrow::Status::OK();
+  }
+  ANTB1_CHECK(destination.stored_output_);
+  ANTB1_CHECK(destination.aggregates_.empty());
+  auto* table = dynamic_cast<PackedKeyTable*>(destination.stored_keys_);
+  ANTB1_CHECK(table != nullptr);
+  return destination.Update([&] {
+    for (const auto& chunk : deferred_) {
+      const auto first = chunk.starts[lane];
+      const auto count = chunk.starts[lane + 1] - first;
+      if (count != 0) {
+        ARROW_RETURN_NOT_OK(table->InsertPairs(chunk.keys, first, count));
+      }
+    }
+    return destination.AddGroups(destination.stored_keys_->num_groups(), {});
+  });
 }
 
 arrow::Result<std::unique_ptr<CardinalityLocalGroups>> CardinalityLocalGroups::Make(

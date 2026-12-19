@@ -75,7 +75,7 @@ struct FixedKey {
 
 // A read-only packed store shared by both growth policies. Its owner outlives every merge.
 template <std::size_t kBytes>
-class PackedStoredKeyTable : public StoredKeyTable {
+class PackedStoredKeyTable : public PackedKeyTable {
  public:
   struct Rows {
     const FixedKeyLayout& layout;
@@ -85,7 +85,7 @@ class PackedStoredKeyTable : public StoredKeyTable {
   [[nodiscard]] virtual Rows stored_rows() const = 0;
 
  protected:
-  using StoredKeyTable::StoredKeyTable;
+  using PackedKeyTable::PackedKeyTable;
 };
 
 // How a FixedKeyTable re-places its groups when its slots double; neither changes an id.
@@ -197,6 +197,51 @@ class FixedKeyTable final : public PackedStoredKeyTable<kKeyBytes> {
       return ConsumeRows(
           keys, rows.size(), [rows](std::size_t i) { return rows[i]; }, nullptr, &consume);
     });
+  }
+
+  arrow::Result<PackedPairs> PackPairs(const arrow::compute::ExecBatch& keys,
+                                       std::span<const std::uint32_t> rows) const override {
+    ANTB1_CHECK(layout_.columns.size() == 2);
+    ARROW_RETURN_NOT_OK(CheckBatch(keys));
+    ARROW_RETURN_NOT_OK(this->CheckSelection(rows, Narrow<std::size_t>(keys.length)));
+    const std::array sources{SourceOf(*keys.values[0].array(), layout_.columns[0].width),
+                             SourceOf(*keys.values[1].array(), layout_.columns[1].width)};
+    if (rows.size() > std::numeric_limits<std::int64_t>::max() / sizeof(Key)) {
+      return arrow::Status::CapacityError("deferred key buffer size overflow");
+    }
+    ARROW_ASSIGN_OR_RAISE(
+        std::unique_ptr<arrow::Buffer> values,
+        arrow::AllocateBuffer(Narrow<std::int64_t>(rows.size() * sizeof(Key)), pool_));
+    // The destination computes the probe hash. Write each packed pair once, in lane order.
+    PackTwoColumns(
+        sources, 0, rows.size(), [rows](std::size_t i) { return rows[i]; },
+        [out = values->mutable_data_as<Key>()](std::size_t i, const Key& key) { out[i] = key; });
+    return PackedPairs{.types = {layout_.columns[0].type, layout_.columns[1].type},
+                       .values = std::move(values)};
+  }
+
+  arrow::Status InsertPairs(const PackedPairs& pairs, std::size_t first,
+                            std::size_t count) override {
+    if (layout_.columns.size() != 2 || !layout_.columns[0].type->Equals(pairs.types[0]) ||
+        !layout_.columns[1].type->Equals(pairs.types[1])) {
+      return arrow::Status::Invalid("incompatible deferred key types");
+    }
+    const auto size = Narrow<std::size_t>(pairs.values->size()) / sizeof(Key);
+    ANTB1_CHECK(first <= size);
+    ANTB1_CHECK(count <= size - first);
+    ARROW_RETURN_NOT_OK(PrepareScratch());
+    ARROW_RETURN_NOT_OK(chunk_ids_.Resize(kChunk));
+    for (std::size_t offset = 0; offset < count; offset += kChunk) {
+      const auto n = std::min(kChunk, count - offset);
+      ARROW_RETURN_NOT_OK(MakeRoom(std::min<std::size_t>(n, max_groups_ - keys_.size())));
+      std::copy_n(pairs.values->data_as<Key>() + first + offset, n, chunk_keys_.data());
+      for (std::size_t i = 0; i < n; ++i) {
+        chunk_hashes_[i] = Hasher::Hash(chunk_keys_[i].words);
+      }
+      // A pair's NULL bits are part of the key, even when both columns are NULL.
+      ARROW_RETURN_NOT_OK(Probe<false>(n, chunk_ids_.data()));
+    }
+    return arrow::Status::OK();
   }
 
   arrow::Status MergeStored(const StoredKeyTable& source, std::span<const std::uint32_t> groups,
@@ -482,21 +527,31 @@ class FixedKeyTable final : public PackedStoredKeyTable<kKeyBytes> {
           return PackOne<16>(columns[0], start, count, row_at);
       }
     }
+    PackTwoColumns(
+        columns, start, count, row_at,
+        [keys = chunk_keys_.data(), hashes = chunk_hashes_.data()](std::size_t i, const Key& key) {
+          keys[i] = key;
+          hashes[i] = Hasher::Hash(key.words);
+        });
+    return false;
+  }
+
+  void PackTwoColumns(std::span<const Source> columns, std::size_t start, std::size_t count,
+                      const auto& row_at, const auto& emit) const {
     switch (layout_.columns[0].width) {
       case 2:
-        PackTwoAfter<2>(columns, start, count, row_at);
+        PackTwoAfter<2>(columns, start, count, row_at, emit);
         break;
       case 4:
-        PackTwoAfter<4>(columns, start, count, row_at);
+        PackTwoAfter<4>(columns, start, count, row_at, emit);
         break;
       case 8:
-        PackTwoAfter<8>(columns, start, count, row_at);
+        PackTwoAfter<8>(columns, start, count, row_at, emit);
         break;
       default:
-        PackTwoAfter<16>(columns, start, count, row_at);
+        PackTwoAfter<16>(columns, start, count, row_at, emit);
         break;
     }
-    return false;
   }
 
   template <std::size_t kWidth>
@@ -539,27 +594,25 @@ class FixedKeyTable final : public PackedStoredKeyTable<kKeyBytes> {
 
   template <std::size_t kFirst>
   void PackTwoAfter(std::span<const Source> columns, std::size_t start, std::size_t count,
-                    const auto& row_at) {
+                    const auto& row_at, const auto& emit) const {
     switch (layout_.columns[1].width) {
       case 2:
-        return PackTwo<kFirst, 2>(columns[0], columns[1], start, count, row_at);
+        return PackTwo<kFirst, 2>(columns[0], columns[1], start, count, row_at, emit);
       case 4:
-        return PackTwo<kFirst, 4>(columns[0], columns[1], start, count, row_at);
+        return PackTwo<kFirst, 4>(columns[0], columns[1], start, count, row_at, emit);
       case 8:
-        return PackTwo<kFirst, 8>(columns[0], columns[1], start, count, row_at);
+        return PackTwo<kFirst, 8>(columns[0], columns[1], start, count, row_at, emit);
       default:
-        return PackTwo<kFirst, 16>(columns[0], columns[1], start, count, row_at);
+        return PackTwo<kFirst, 16>(columns[0], columns[1], start, count, row_at, emit);
     }
   }
 
   template <std::size_t kFirst, std::size_t kSecond>
   void PackTwo(const Source& first, const Source& second, std::size_t start, std::size_t count,
-               const auto& row_at) {
+               const auto& row_at, const auto& emit) const {
     if constexpr (kFirst + kSecond + 1 > kKeyBytes) {
       ANTB1_CHECK(kFirst + kSecond + 1 <= kKeyBytes);  // the layout picked kKeyBytes for these
     } else {
-      Key* const keys = chunk_keys_.data();
-      std::uint64_t* const hashes = chunk_hashes_.data();
       if (first.values != nullptr && first.validity == nullptr && second.values != nullptr &&
           second.validity == nullptr) {
         for (std::size_t i = 0; i < count; ++i) {
@@ -567,8 +620,7 @@ class FixedKeyTable final : public PackedStoredKeyTable<kKeyBytes> {
           Key key{};  // the NULL byte 0, and the padding
           std::memcpy(BytesOf(key), first.values + (row * kFirst), kFirst);
           std::memcpy(BytesOf(key) + kFirst, second.values + (row * kSecond), kSecond);
-          keys[i] = key;
-          hashes[i] = Hasher::Hash(key.words);
+          emit(i, key);
         }
         return;
       }
@@ -587,8 +639,7 @@ class FixedKeyTable final : public PackedStoredKeyTable<kKeyBytes> {
           std::memcpy(BytesOf(key) + kFirst, second.values + (row * kSecond), kSecond);
         }
         BytesOf(key)[kFirst + kSecond] = static_cast<std::byte>(mask);
-        keys[i] = key;
-        hashes[i] = Hasher::Hash(key.words);
+        emit(i, key);
       }
     }
   }

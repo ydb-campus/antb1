@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -14,6 +15,7 @@
 #include <arrow/record_batch.h>
 #include <arrow/result.h>
 #include <arrow/status.h>
+#include <arrow/stl_allocator.h>
 #include <arrow/type_fwd.h>
 
 #include "antb1/exec/grouped_aggregate_state.h"
@@ -310,12 +312,23 @@ class PartitionedGroupTables {
                         const arrow::BooleanArray* selection = nullptr,
                         std::chrono::nanoseconds* dispatch_elapsed = nullptr);
   [[nodiscard]] std::uint64_t num_groups() const { return groups_; }
+  // Only for two integer DISTINCT keys feeding a grouped full join. Dispatch can
+  // forward mostly distinct batches to the final tables without indexing them locally.
+  // num_groups() counts only local groups. The final merge removes all duplicates.
+  void AllowDeferredDistinct();
+  [[nodiscard]] int64_t deferred_rows() const { return deferred_rows_; }
   arrow::Status Finish();
-  // After Finish. Calls on different lanes are safe concurrently.
+  // After Finish. Calls on different lanes are safe concurrently. A deferred input must
+  // use MergeInto so that the destination sees both local groups and ungrouped keys.
+  arrow::Status MergeInto(std::size_t lane, GroupTable& destination);
   std::unique_ptr<const GroupTable> ReleasePartition(std::size_t lane);
 
  private:
   friend class CardinalityLocalGroups;
+  struct DeferredKeys {
+    PackedPairs keys;
+    std::array<std::size_t, GroupTable::kPartitions + 1> starts;
+  };
   arrow::Status CreateLane(std::size_t lane);
   // The frozen source's groups are disjoint and these destination lanes are empty.
   arrow::Status Seed(const GroupTable& source);
@@ -325,6 +338,7 @@ class PartitionedGroupTables {
         input_width_(input_width),
         options_(options),
         lanes_(arrow::stl::allocator<std::unique_ptr<GroupTable>>(pool)),
+        deferred_(arrow::stl::allocator<DeferredKeys>(pool)),
         rows_(pool),
         hashes_(pool) {
     options_.table_metadata = nullptr;  // a lane constructs with its own metadata reservation
@@ -336,6 +350,9 @@ class PartitionedGroupTables {
   KeyTableOptions options_;
   std::vector<std::unique_ptr<GroupTable>, arrow::stl::allocator<std::unique_ptr<GroupTable>>>
       lanes_;
+  std::vector<DeferredKeys, arrow::stl::allocator<DeferredKeys>> deferred_;
+  const PackedKeyTable* packer_ = nullptr;  // borrowed from the producer's prototype
+  int64_t deferred_rows_ = 0;
   std::unique_ptr<GroupTable> spare_;  // first populated lane reuses the eligibility table
   GroupTable* prototype_ = nullptr;    // borrowed only by the producer, cleared by Finish
   PoolVector<std::uint32_t> rows_;     // selected indices followed by the stable lane order

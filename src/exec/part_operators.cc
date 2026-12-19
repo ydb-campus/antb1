@@ -769,6 +769,10 @@ arrow::Result<std::shared_ptr<PartGroups>> PartGrouper::Finish(ProfileNode* prof
       ARROW_RETURN_NOT_OK(cardinality_->Finish(groups_->table, groups_->partitioned, profile));
     } else if (groups_->partitioned) {
       ARROW_RETURN_NOT_OK(groups_->partitioned->Finish());
+      groups_->raw_rows = groups_->partitioned->deferred_rows();
+      if (profile != nullptr) {
+        groups_->local_rows -= groups_->raw_rows;
+      }
     } else {
       ARROW_RETURN_NOT_OK(groups_->table->Partition());
     }
@@ -910,6 +914,7 @@ arrow::Status PartGroupAggregateOperator::Open(ExecContext& ctx) {
   group_task_ = [pipeline = pipeline_, part_ctx = PartContext(ctx), keys = keys_,
                  aggregates = aggregates_, width = input_width_, profile = profile(),
                  layout = layout_, routing_key = routing_key_, routed_sums = routed_sums_,
+                 defer_distinct = handoff_ != nullptr && layout_ == LocalGroupLayout::kPartitioned,
                  predicates = domain_predicates_](int64_t begin, int64_t end,
                                                   const std::atomic<bool>& stop,
                                                   PartReads& reads) -> arrow::Result<PartTable> {
@@ -917,6 +922,9 @@ arrow::Status PartGroupAggregateOperator::Open(ExecContext& ctx) {
     ARROW_ASSIGN_OR_RAISE(
         PartGrouper grouper,
         PartGrouper::Make(keys, aggregates, width, part_ctx, layout, routed_sums.get(), profile));
+    if (defer_distinct) {
+      grouper.AllowDeferredDistinct();
+    }
     if (routing_key) {
       grouper.SetRoutingKey(routing_key);
     }
@@ -1111,9 +1119,7 @@ arrow::Status PartGroupAggregateOperator::Merge() {
             const ProfileTimer merging(
                 profile(), layout_ == LocalGroupLayout::kAdaptive ? "local_path" : "lane_merge");
             if (groups->partitioned) {
-              if (auto local = groups->partitioned->ReleasePartition(p)) {
-                ARROW_RETURN_NOT_OK(tables_[lane]->Merge(*local));
-              }
+              ARROW_RETURN_NOT_OK(groups->partitioned->MergeInto(p, *tables_[lane]));
             } else {
               ARROW_RETURN_NOT_OK(tables_[lane]->MergePartition(*groups->table, p));
             }
