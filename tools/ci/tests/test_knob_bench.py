@@ -76,7 +76,8 @@ def driver(tmp_path, monkeypatch):
         assert str(option("--batch-size")) == "65536"
         if "--addresses" in command:
             assert command[1] == "explain" and "--set" not in command
-            return subprocess.CompletedProcess(command, 0, PLAN.encode(), b"")
+            plan = PLAN.replace("unavailable", "secret_address") if state.fault == "address" else PLAN
+            return subprocess.CompletedProcess(command, 0, plan.encode(), b"")
         target, _, arm = option("--set").partition("=") if "--set" in command else ("", "", "")
         applied = target in (GLOBAL, LOCAL)
         info = {"knob": GLOBAL, "site": "KeyScanOf", "setting": 1, "scope": "local" if "@" in target else "global"}
@@ -90,12 +91,16 @@ def driver(tmp_path, monkeypatch):
         if command[1] == "explain":
             assert "--analyze" in command and option("--format") == "json"
             assert arm in ("auto", "off") and ("--knobs-strict" in command) == (arm == "off")
+            if target == LOCAL and state.fault == "malformed":
+                return subprocess.CompletedProcess(command, 0, b"secret_profile", stderr)
             filtering = arm == "auto" and state.fault != "sample_declined"
             metrics = {"key_filter": 1, "key_dropped": 7, "key_pruned": 3} if filtering else {"key_pruned": 3}
             rows = 8 if filtering else 15
             scan = {"name": "Scan", "rows": rows, "metrics": metrics, "detail": "secret_scan", "inputs": []}
             plan = {"name": "HashJoin", "rows": 1, "metrics": {}, "inputs": [scan]}
             result = {"output": "secret_output", "rows": 1, "plan": plan}
+            if target == LOCAL and state.fault == "missing_metrics":
+                del scan["metrics"]
             if arm == "off" and state.fault == "schema":
                 result["output"] = "secret_other_type"
         elif command[1] == "query":
@@ -103,6 +108,10 @@ def driver(tmp_path, monkeypatch):
             assert not target or (applied and "--knobs-strict" in command)
             state.queries.append((target, arm))
             result = [{"secret_answer": 2 if target and state.fault == "mismatch" else 1}]
+            if state.fault == "reordered":
+                result.append({"secret_answer": 2})
+                if arm == "off":
+                    result.reverse()
         else:
             assert command[1] == "bench" and applied and "--knobs-strict" in command
             stderr = (
@@ -175,6 +184,41 @@ def test_applied_read_can_leave_the_work_counters_unchanged(driver):
     assert not global_result["counters_changed"]
 
 
+@pytest.mark.parametrize("rounds", [4, 7])
+def test_invalid_rounds_fail_before_measurement(driver, rounds):
+    driver.args.rounds = rounds
+    with pytest.raises(kb.MeasurementError, match="even number of at least six"):
+        kb.run(driver.args)
+    assert not driver.queries and not driver.orders
+
+
+def test_empty_workload(driver):
+    driver.args.queries.write_bytes(b" \r\n\t\n")
+    with pytest.raises(kb.MeasurementError, match=r"^No queries$"):
+        kb.run(driver.args)
+
+
+@pytest.mark.parametrize(
+    ("fault", "message"),
+    [
+        ("address", "join 3: Unexpected logical join address"),
+        ("discarded_only", "global: Invalid or missing CLI response"),
+        ("malformed", "join 1: Invalid or missing CLI response"),
+        ("missing_metrics", "join 1: Invalid or missing CLI response"),
+        ("reordered", "global: Query answer changed"),
+    ],
+)
+def test_errors_keep_scope_without_disclosing_inputs(driver, fault, message):
+    driver.fault = fault
+    with pytest.raises(kb.MeasurementError) as error:
+        kb.run(driver.args)
+    assert str(error.value) == f"Query 1: {message}"
+    if fault in ("malformed", "missing_metrics"):
+        assert set(driver.orders) == {GLOBAL}
+    else:
+        assert not driver.orders
+
+
 @pytest.mark.parametrize(
     "fault",
     [
@@ -184,19 +228,15 @@ def test_applied_read_can_leave_the_work_counters_unchanged(driver):
         "shape",
         "failed",
         "metadata",
-        "odd",
         "rebuild",
         "dynamic",
         "time",
-        "discarded_only",
     ],
 )
 def test_invalid_campaign_rejects_without_disclosing_inputs(driver, fault):
     driver.fault = fault
-    if fault == "odd":
-        driver.args.rounds = 7
     with pytest.raises(ValueError) as error:
         kb.run(driver.args)
     assert "secret" not in str(error.value) and ":v1:" not in str(error.value)
-    if fault in ("mismatch", "schema", "odd", "discarded_only"):
+    if fault in ("mismatch", "schema"):
         assert not driver.orders

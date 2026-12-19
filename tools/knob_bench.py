@@ -6,6 +6,7 @@ import math
 import re
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 from statistics import median, quantiles
 
@@ -34,6 +35,17 @@ class MeasurementError(ValueError):
     """A diagnostic safe to print without revealing child output or arguments."""
 
 
+@contextmanager
+def measurement_context(label):
+    """Keep the query and scope while hiding any private inputs in library errors."""
+    try:
+        yield
+    except MeasurementError as exc:
+        raise MeasurementError(f"{label}: {exc}") from None
+    except (KeyError, TypeError, ValueError, OSError):
+        raise MeasurementError(f"{label}: Invalid or missing CLI response") from None
+
+
 def targets(plan):
     """Report one-based logical join ordinals, keeping full private selectors inside the driver."""
     yield None, KNOB
@@ -44,7 +56,7 @@ def targets(plan):
         ordinal += 1
         match = JOIN.fullmatch(line)
         if not match or (match[1] != "unavailable" and not SELECTOR.fullmatch(match[1])):
-            raise MeasurementError("Unexpected logical join address")
+            raise MeasurementError(f"join {ordinal}: Unexpected logical join address")
         yield ordinal, None if match[1] == "unavailable" else f"{KNOB}@{match[1]}"
 
 
@@ -196,6 +208,7 @@ class Campaign:
         disabled, off = self.profile(sql, target, "off")
         if disabled != "applied" or normal["output"] != off["output"] or normal["rows"] != off["rows"]:
             raise MeasurementError("Inconsistent application or output schema")
+        profiles = {"auto": profile_counts(normal["plan"]), "off": profile_counts(off["plan"])}
         for mode in ARMS:
             answer = self.invoke(
                 sql, "query", "-c", "-", "--format", "json", "--knobs-strict", "--set", f"{target}={mode}"
@@ -203,21 +216,19 @@ class Campaign:
             if answer.stdout != baseline:
                 raise MeasurementError("Query answer changed")
         record.update(paired(self.rounds, lambda mode: self.bench(sql, target, mode)))
-        for mode, profile in zip(ARMS, (normal, off), strict=True):
-            record[mode]["profile"] = profile_counts(profile["plan"])
-        record["counters_changed"] = record["auto"]["profile"] != record["off"]["profile"]
+        for mode in ARMS:
+            record[mode]["profile"] = profiles[mode]
+        record["counters_changed"] = profiles["auto"] != profiles["off"]
         return record
 
     def query(self, sql):
         plan = self.invoke(sql, "explain", "--addresses", "-c", "-").stdout.decode()
+        scopes = list(targets(plan))
         default = self.invoke(sql, "query", "-c", "-", "--format", "json").stdout
         comparisons = []
-        for join, target in targets(plan):
-            try:
+        for join, target in scopes:
+            with measurement_context("global" if join is None else f"join {join}"):
                 comparisons.append(self.compare(sql, join, target, default))
-            except MeasurementError as exc:
-                scope = "global" if join is None else f"join {join}"
-                raise MeasurementError(f"{scope}: {exc}") from None
         return comparisons
 
 
@@ -229,12 +240,8 @@ def run(args):
         if not (query := line.strip(b" \t\r")):
             continue
         ordinal = len(queries) + 1
-        try:
+        with measurement_context(f"Query {ordinal}"):
             comparisons = campaign.query(query + b"\n")
-        except (KeyError, TypeError, ValueError, OSError) as exc:
-            # Decoding or library errors may quote private inputs or command lines.
-            reason = str(exc) if isinstance(exc, MeasurementError) else "Invalid or missing CLI response"
-            raise MeasurementError(f"Query {ordinal}: {reason}") from None
         queries.append({"query": ordinal, "comparisons": comparisons})
     if not queries:
         raise MeasurementError("No queries")

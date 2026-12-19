@@ -33,13 +33,17 @@ Follow [ADR 0006](adr/0006-test-strategy-and-data-policy.md) when sharing result
 
 - Each entry in `queries` uses a one-based query number. Within `comparisons`, `join: null`
   denotes the global test. Integers count logical Join lines from one in
-  [`explain --addresses`](sql-subset.md#probe-row-filters) order, including unavailable ones.
+  [`explain --addresses`](sql-subset.md#explain---addresses) order, including unavailable ones.
   Match them against the same query, registrations and options. The driver passes the entire
   selector, including any path suffix. The ordinal is only a way to find the line in this run.
 - A separate `explain --analyze` with `auto` identifies retained reads. A discarded attempt
   cannot qualify a target. Unavailable, unresolved, ambiguous and unread targets have an outcome
   and no timing. For eligible targets the driver checks the output schema and row count across
   profiles, then compares each strict `query --format json` answer byte for byte with the default.
+  This includes row order even when SQL leaves it unspecified. A permutation or a different
+  selection among tied rows at a `LIMIT` stops the comparison before timing. The check tests
+  repeatability on the same binary and inputs. For a query that needs a specific order, include
+  a unique tie-breaker in `ORDER BY`.
 - Each comparison uses fresh `bench --plan-stats --tries 1 --knobs-strict` processes. The timer
   covers parsing through execution. Table registration, result formatting and the separate
   profiles stay outside the measured interval. Discard one warm-up pair, then run `auto`, `off`
