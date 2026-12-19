@@ -75,6 +75,8 @@ class TableScanOperator final : public Operator {
     bool use_dense_range = false;
     bool sample_exact = false;  // only use the row filter if enough sampled keys miss
     std::optional<ExactKeyScan> exact = std::nullopt;
+    // Journal the decision on Open, never for a schema sample or a pruned part.
+    std::shared_ptr<std::atomic<bool>> probe_setting_read = nullptr;
   };
 
   // `filter_only` (empty: none) marks, per field, a field read only so that a pushed predicate can

@@ -35,6 +35,7 @@
 #include "antb1/exec/operator.h"
 #include "antb1/exec/physical_planner.h"
 #include "antb1/exec/profile.h"
+#include "antb1/exec/table_scan.h"
 #include "antb1/plan/binder.h"
 #include "antb1/plan/catalog.h"
 #include "antb1/plan/explain.h"
@@ -45,6 +46,7 @@
 #include "antb1/sql/parser.h"
 
 #include "../group_key_dictionary.h"
+#include "../part_operators.h"
 #include "exec_test_util.h"
 #include "runtime_choice.h"
 
@@ -1004,6 +1006,20 @@ TEST_F(SharedBuildsTest, ReleasesRetainedWindowAfterConsumerExhaustsBudget) {
   EXPECT_EQ((*answer)->column(0)->GetScalar(0).ValueOrDie()->ToString(), "7");
 }
 
+// A producer that finishes a real part task before the retention decision.
+std::unique_ptr<Operator> ReadingProducer(const std::shared_ptr<arrow::RecordBatch>& batch,
+                                          const std::shared_ptr<std::atomic<bool>>& flag) {
+  const auto table =
+      std::make_shared<MemoryTable>(batch->schema(), arrow::RecordBatchVector{batch}, true);
+  const PartPipeline pipeline = [table,
+                                 flag](int64_t part) -> arrow::Result<std::unique_ptr<Operator>> {
+    TableScanOperator::KeyScan key{.filter = nullptr, .probe_setting_read = flag};
+    return std::make_unique<TableScanOperator>(table, std::vector<int>{0}, part, std::nullopt,
+                                               std::vector<plan::Predicate>{}, std::move(key));
+  };
+  return std::make_unique<PartUnionOperator>(pipeline, 1, batch->schema(), std::nullopt);
+}
+
 TEST_F(SharedBuildsTest, ReleasesEarlierDeferredWindowsWhenALaterOneCannotFit) {
   const auto schema = arrow::schema({arrow::field("k", arrow::int64())});
   const auto batch = arrow::RecordBatch::Make(schema, 1, {testing::Int64s({42})});
@@ -1013,10 +1029,12 @@ TEST_F(SharedBuildsTest, ReleasesEarlierDeferredWindowsWhenALaterOneCannotFit) {
   const auto aggregate = std::make_shared<MaterializedTable>(schema);
   const auto earlier = std::make_shared<MaterializedTable>(schema);
   const auto later = std::make_shared<MaterializedTable>(schema);
+  const auto base_read = std::make_shared<std::atomic<bool>>(false);
+  const auto window_read = std::make_shared<std::atomic<bool>>(false);
   std::vector<SharedBuild> builds;
-  builds.push_back({.table = aggregate, .first_producer = source()});
+  builds.push_back({.table = aggregate, .first_producer = ReadingProducer(batch, base_read)});
   builds.push_back({.table = earlier,
-                    .first_producer = source(),
+                    .first_producer = ReadingProducer(batch, window_read),
                     .window_result = true,
                     .window_input = aggregate,
                     .window_bytes_per_row = 8});
@@ -1042,6 +1060,8 @@ TEST_F(SharedBuildsTest, ReleasesEarlierDeferredWindowsWhenALaterOneCannotFit) {
                                plan::TraceOutcome::kRejected,
                                {{"producer", 2}, {"window", 1}, {"deferred_window", 1}});
   EXPECT_FALSE(used.load());
+  EXPECT_TRUE(base_read->load());
+  EXPECT_FALSE(window_read->load());
   EXPECT_EQ(MetricSum(profile, "shared_window_fallbacks"), 1);
   EXPECT_EQ(MetricSum(profile, "shared_rows"), 1);
 }
@@ -1328,9 +1348,8 @@ TEST_F(SharedBuildsTest, ALaterSuccessfulRunClearsTheFallbackProfile) {
   constexpr int64_t kRows = 32;
   const auto values = testing::Int64s(std::vector<std::optional<int64_t>>(kRows, 7));
   const auto batch = arrow::RecordBatch::Make(schema, kRows, {values});
-  const auto make_producer = [&] {
-    return std::make_unique<testing::ScriptedSource>(schema, std::vector<Batch>{{.data = batch}});
-  };
+  const auto read = std::make_shared<std::atomic<bool>>(false);
+  const auto make_producer = [&] { return ReadingProducer(batch, read); };
   const auto answer = arrow::RecordBatch::Make(schema, 1, {testing::Int64s({9})});
   std::vector<SharedBuild> builds;
   builds.push_back({.table = std::make_shared<MaterializedTable>(schema),
@@ -1350,10 +1369,12 @@ TEST_F(SharedBuildsTest, ALaterSuccessfulRunClearsTheFallbackProfile) {
   const auto dropped = Drain(op, ExecContext{.budget = &tiny});
   ASSERT_TRUE(dropped.ok()) << dropped.status();
   EXPECT_EQ(testing::SingleInt64(**dropped), 9);
+  EXPECT_FALSE(read->load());
   EXPECT_NE(profile.fallback_plan(), nullptr);
   MemoryBudget roomy(int64_t{1024} * 1024);
   const auto kept = Drain(op, ExecContext{.budget = &roomy});
   ASSERT_TRUE(kept.ok()) << kept.status();
+  EXPECT_TRUE(read->load());
   EXPECT_EQ(profile.fallback_plan(), nullptr);
   EXPECT_EQ(MetricSum(profile, "shared_rows"), kRows);
 }
@@ -1364,6 +1385,7 @@ TEST_F(SharedBuildsTest, ReleasesBothProducersAndTheirReservationsBeforeBudgetFa
   constexpr int64_t kBatchBytes = kRows * 8;
   constexpr int64_t kLimit = (4 * kBatchBytes) + 1024;
   MemoryBudget budget(kLimit);
+  const auto earlier_read = std::make_shared<std::atomic<bool>>(false);
   const auto make_producer = [&](std::size_t batches) -> arrow::Result<std::unique_ptr<Operator>> {
     // The source itself retains its buffer after Close, just as an aggregate can retain its
     // grouper.
@@ -1371,6 +1393,9 @@ TEST_F(SharedBuildsTest, ReleasesBothProducersAndTheirReservationsBeforeBudgetFa
     std::fill_n(buffer->mutable_data(), kBatchBytes, uint8_t{0});
     auto values = std::make_shared<arrow::Int64Array>(kRows, std::move(buffer));
     const auto batch = arrow::RecordBatch::Make(schema, kRows, {std::move(values)});
+    if (batches == 1) {
+      return ReadingProducer(batch, earlier_read);
+    }
     return std::make_unique<testing::ScriptedSource>(schema,
                                                      std::vector<Batch>(batches, {.data = batch}));
   };
@@ -1380,6 +1405,7 @@ TEST_F(SharedBuildsTest, ReleasesBothProducersAndTheirReservationsBeforeBudgetFa
   builds.push_back({.table = first_table, .make_producer = [&] { return make_producer(1); }});
   builds.push_back({.table = second_table, .make_producer = [&] {
                       EXPECT_EQ(first_table->exact_row_count(), kRows);
+                      EXPECT_FALSE(earlier_read->load());
                       EXPECT_GT(budget.bytes_allocated(), 2 * kBatchBytes);
                       return make_producer(2);
                     }});
@@ -1403,6 +1429,7 @@ TEST_F(SharedBuildsTest, ReleasesBothProducersAndTheirReservationsBeforeBudgetFa
   EXPECT_EQ(testing::SingleInt64(**rows), 42);
   EXPECT_EQ(consumer_calls->opens(), 0);
   EXPECT_EQ(fallbacks, 1);
+  EXPECT_FALSE(earlier_read->load());
   EXPECT_EQ(budget.bytes_allocated(), 0);
 }
 

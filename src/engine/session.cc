@@ -32,6 +32,7 @@
 #include "antb1/plan/storage_trace.h"
 #include "antb1/sql/parser.h"
 
+#include "knobs.h"
 #include "memory_fallback.h"
 #include "operator_trace.h"
 
@@ -314,6 +315,15 @@ arrow::Result<plan::LogicalPlan> ParseAndBind(std::string_view sql, const plan::
   return bound;
 }
 
+// Match the bind attempt ordinals even without tracing. A saved tree belongs to the final
+// bind of the original statement. Only a fresh DPccp replan adds another attempt.
+std::size_t ExecutionAttempt(const plan::BindOptions& options, const plan::LogicalPlan& chosen,
+                             const plan::LogicalPlan& logical, const plan::LogicalPlan& fallback) {
+  const std::size_t original =
+      options.join_search_stats != nullptr && options.join_search_stats->legacy_fallback ? 2 : 1;
+  return &chosen == &logical || &chosen == &fallback ? original : original + 1;
+}
+
 // A tied greedy order can retain more simultaneous builds than DPccp.
 // Even a saved pre-search tree may contain this order in another branch.
 // Replan only on OOM, after the failed drain has released its buffers.
@@ -396,8 +406,13 @@ arrow::Result<std::unique_ptr<Session>> Session::Make(SessionOptions options) {
         "the build-side ratio must be at least 1.00, not ",
         std::format("{:.2f}", static_cast<double>(*options.build_side_ratio) / 100.0));
   }
+  auto knobs = ParseKnobs(options.knobs);
+  if (!knobs) {
+    return arrow::Status::Invalid("--set: ", knobs.error());
+  }
   ARROW_RETURN_NOT_OK(arrow::compute::Initialize());
   std::unique_ptr<Session> session(new Session(std::move(options)));
+  session->knobs_ = std::move(*knobs);
   session->memory_ = std::make_shared<exec::MemoryBudget>(session->options_.memory_limit);
   if (session->options_.threads > 1) {
     ARROW_ASSIGN_OR_RAISE(session->pool_,
@@ -416,11 +431,16 @@ arrow::Result<QueryResult> Session::Execute(std::string_view sql,
                                             plan::JoinSearchStats* join_search_stats,
                                             plan::JoinSearchDetails* join_search_details,
                                             plan::PlannerTrace* trace) {
+  knob_report_ = {};
   return Traced(*this, trace, [&](Statement statement) -> arrow::Result<QueryResult> {
     QueryResult result;
     memory_->ResetPeak();
     plan::LogicalPlan fallback;
     auto options = BindOptionsOf(options_, memory_.get(), trace);
+    plan::JoinSearchStats knob_stats;
+    if (!knobs_.empty()) {
+      options.join_search_stats = &knob_stats;
+    }
     if (join_search_details != nullptr) {
       *join_search_details = {};
       options.join_search_details = join_search_details;
@@ -452,7 +472,11 @@ arrow::Result<QueryResult> Session::Execute(std::string_view sql,
       if (ProfileDecisions(trace)) {
         profile.emplace(true, trace->selected_rule());
       }
-      return ExecutePhysical(chosen, ctx, profile ? &*profile : nullptr, trace, statement.tables);
+      return RunWithKnobs(chosen, knobs_, ExecutionAttempt(options, chosen, logical, fallback),
+                          knob_report_, trace, [&](const plan::LogicalPlan& bound) {
+                            return ExecutePhysical(bound, ctx, profile ? &*profile : nullptr, trace,
+                                                   statement.tables);
+                          });
     };
     ARROW_ASSIGN_OR_RAISE(auto table,
                           RunStatement(logical, fallback, sql, statement.catalog, options, run));
@@ -461,6 +485,7 @@ arrow::Result<QueryResult> Session::Execute(std::string_view sql,
       result.types.push_back(col.type);
     }
     ARROW_ASSIGN_OR_RAISE(result.table, table->RenameColumns(result.names));
+    ARROW_RETURN_NOT_OK(CheckKnobs(knob_report_, options_.knobs_strict));
     result.timings.execute = Clock::now() - t0;
     result.peak_memory = memory_->max_memory();
     return result;
@@ -469,6 +494,7 @@ arrow::Result<QueryResult> Session::Execute(std::string_view sql,
 
 arrow::Result<std::string> Session::Explain(std::string_view sql, plan::PlannerTrace* trace,
                                             bool addresses) {
+  knob_report_ = {};
   return Traced(*this, trace, [&](Statement statement) -> arrow::Result<std::string> {
     plan::LogicalPlan fallback;
     ARROW_ASSIGN_OR_RAISE(auto logical, ParseAndBind(sql, statement.catalog,
@@ -480,6 +506,7 @@ arrow::Result<std::string> Session::Explain(std::string_view sql, plan::PlannerT
 
 arrow::Result<std::string> Session::ExplainPhysical(std::string_view sql,
                                                     plan::PlannerTrace* trace) {
+  knob_report_ = {};
   return Traced(*this, trace, [&](Statement statement) -> arrow::Result<std::string> {
     plan::LogicalPlan fallback;
     ARROW_ASSIGN_OR_RAISE(auto logical, ParseAndBind(sql, statement.catalog,
@@ -502,10 +529,15 @@ arrow::Result<std::string> Session::ExplainPhysical(std::string_view sql,
 
 arrow::Result<QueryProfile> Session::ExplainAnalyze(std::string_view sql,
                                                     plan::PlannerTrace* trace) {
+  knob_report_ = {};
   return Traced(*this, trace, [&](Statement statement) -> arrow::Result<QueryProfile> {
     memory_->ResetPeak();
     plan::LogicalPlan fallback;
     auto options = BindOptionsOf(options_, memory_.get(), trace);
+    plan::JoinSearchStats knob_stats;
+    if (!knobs_.empty()) {
+      options.join_search_stats = &knob_stats;
+    }
     ARROW_ASSIGN_OR_RAISE(auto logical,
                           ParseAndBind(sql, statement.catalog, options, nullptr, &fallback));
     QueryProfile profile;
@@ -529,11 +561,17 @@ arrow::Result<QueryProfile> Session::ExplainAnalyze(std::string_view sql,
                             .multi_part_grouping_used = speculative_memory_used,
                             .shared_candidates_used = speculative_memory_used};
       ARROW_ASSIGN_OR_RAISE(
-          auto table, ExecutePhysical(chosen, ctx, profile.root.get(), trace, statement.tables));
+          auto table,
+          RunWithKnobs(chosen, knobs_, ExecutionAttempt(options, chosen, logical, fallback),
+                       knob_report_, trace, [&](const plan::LogicalPlan& bound) {
+                         return ExecutePhysical(bound, ctx, profile.root.get(), trace,
+                                                statement.tables);
+                       }));
       return table->num_rows();
     };
     ARROW_ASSIGN_OR_RAISE(profile.rows,
                           RunStatement(logical, fallback, sql, statement.catalog, options, run));
+    ARROW_RETURN_NOT_OK(CheckKnobs(knob_report_, options_.knobs_strict));
     profile.time = Clock::now() - t0;
     profile.peak_memory = memory_->max_memory();
     return profile;

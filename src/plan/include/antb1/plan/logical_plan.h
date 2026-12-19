@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -550,6 +551,16 @@ struct JoinKey {
 // binder's decision on its root. Only a deferred order needs validation.
 enum class JoinOrderSource : std::uint8_t { kFixed, kDeferred, kDPccp };
 
+// ADR 0031. Only execution copies carry these handles. A local setting follows one logical
+// occurrence through input replacement and build-side changes. A fused owner can only use the
+// global policy. The read bit belongs to this run, even in a lazy part factory.
+struct ProbeRowFilterBinding {
+  bool disabled = false;
+  bool local = false;
+  std::shared_ptr<std::atomic<bool>> read;
+  std::shared_ptr<const ProbeRowFilterBinding> global;
+};
+
 // A join of two inputs, its rows and columns as its kind's traits say (join_kind.h): the left
 // input's columns, then the right input's where `outputs_right`, or its `mark` where
 // `appends_mark`; at least one key unless `one_row`,
@@ -609,6 +620,7 @@ struct JoinNode {
   bool routes_periods = false;
   // A speculative reassociation must build fewer rows than the inputs it replaces.
   std::optional<int64_t> build_row_limit;
+  std::shared_ptr<const ProbeRowFilterBinding> probe_row_filter = nullptr;
 };
 
 // A correlated subquery before unnesting (ADR 0023), the formalization's dependent join: for each

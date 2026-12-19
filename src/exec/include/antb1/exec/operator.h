@@ -1,8 +1,10 @@
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <list>
 #include <memory>
 #include <optional>
 
@@ -36,6 +38,39 @@ struct RankNeighborLayout;
 
 // A shared producer can change the lookup's build or select more rows on its probe.
 enum class CombinedJoinFilter : std::uint8_t { kOrdinary, kUnchangedBuild, kWidenedBuild };
+
+// Each task and each speculative producer owns its reads. Only its consumer can transfer
+// them to the enclosing attempt, or publish them if this is the outermost attempt.
+// With no overrides the journal owns no storage. Transfers never allocate.
+class PartReads {
+ public:
+  void Add(const std::shared_ptr<std::atomic<bool>>& flag) {
+    if (flag != nullptr && !flag->load(std::memory_order_relaxed) &&
+        !std::ranges::contains(flags_, flag)) {
+      flags_.push_back(flag);
+    }
+  }
+
+  void Commit(PartReads* parent = nullptr) {
+    if (parent != nullptr) {
+      while (!flags_.empty()) {
+        if (std::ranges::contains(parent->flags_, flags_.front())) {
+          flags_.pop_front();
+        } else {
+          parent->flags_.splice(parent->flags_.end(), flags_, flags_.begin());
+        }
+      }
+      return;
+    }
+    for (const auto& flag : flags_) {
+      flag->store(true, std::memory_order_relaxed);
+    }
+    flags_.clear();
+  }
+
+ private:
+  std::list<std::shared_ptr<std::atomic<bool>>> flags_;
+};
 
 struct ExecContext {
   // Every buffer of the query; the session's MemoryBudget when there is one.
@@ -80,6 +115,8 @@ struct ExecContext {
   // Set when an existence-join chain retains its first hash table across probe phases.
   // A null flag requests separate joins, including on the engine's memory retry.
   std::atomic<bool>* shared_candidates_used = nullptr;
+  // Borrowed by one task or speculative operator until Close. Null at the root.
+  PartReads* knob_reads = nullptr;
 };
 
 // A guarded join order exceeded its intermediate build size. Retry the original logical plan.

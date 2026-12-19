@@ -49,6 +49,7 @@ ExecContext PartContext(const ExecContext& ctx) {
   ExecContext part = ctx;
   part.executor = nullptr;
   part.threads = 1;
+  part.knob_reads = nullptr;
   return part;
 }
 
@@ -61,9 +62,11 @@ int64_t MergeWindow(const ExecContext& ctx) {
 }
 
 arrow::Status RunPart(const PartPipeline& pipeline, int64_t part, ExecContext ctx,
-                      const std::atomic<bool>& stop,
+                      const std::atomic<bool>& stop, PartReads& reads,
                       const std::function<arrow::Result<bool>(Batch)>& consume) {
   ARROW_ASSIGN_OR_RAISE(std::unique_ptr<Operator> op, pipeline(part));
+  // Only this invocation's pipeline sees the borrowed journal. The task outlives the pipeline.
+  ctx.knob_reads = &reads;
   arrow::Status status = op->Open(ctx);
   while (status.ok()) {
     if (stop) {
@@ -327,19 +330,20 @@ arrow::Status PartUnionOperator::Open(ExecContext& ctx) {
   }
   auto task = [pipeline = pipeline_, part_ctx = PartContext(ctx), cap = row_cap_,
                columns = distinct_columns_, schema = schema_, window = PartWindow(ctx),
-               profile = profile(), tuple_column = tuple_column_, tuple_domain](
-                  int64_t part, const std::atomic<bool>& stop) -> arrow::Result<PartBatches> {
+               profile = profile(), tuple_column = tuple_column_,
+               tuple_domain](int64_t part, const std::atomic<bool>& stop,
+                             PartReads& reads) -> arrow::Result<PartBatches> {
     const ProfileTimer part_time(profile, "part_time");
     PartBatches result;
     if (tuple_column >= 0) {
       TupleIdBitmap seen(part_ctx.pool);
       ARROW_RETURN_NOT_OK(seen.Reset(tuple_domain));
       arrow::Int32Builder order(part_ctx.pool);
-      ARROW_RETURN_NOT_OK(
-          RunPart(*pipeline, part, part_ctx, stop, [&](const Batch& batch) -> arrow::Result<bool> {
-            ARROW_RETURN_NOT_OK(seen.Add(batch, tuple_column, &order));
-            return true;
-          }));
+      ARROW_RETURN_NOT_OK(RunPart(*pipeline, part, part_ctx, stop, reads,
+                                  [&](const Batch& batch) -> arrow::Result<bool> {
+                                    ARROW_RETURN_NOT_OK(seen.Add(batch, tuple_column, &order));
+                                    return true;
+                                  }));
       if (order.length() != 0) {
         ARROW_ASSIGN_OR_RAISE(auto ids, order.Finish());
         const auto length = ids->length();
@@ -353,7 +357,7 @@ arrow::Status PartUnionOperator::Open(ExecContext& ctx) {
       return result;
     }
     ARROW_RETURN_NOT_OK(
-        RunPart(*pipeline, part, part_ctx, stop, [&](Batch batch) -> arrow::Result<bool> {
+        RunPart(*pipeline, part, part_ctx, stop, reads, [&](Batch batch) -> arrow::Result<bool> {
           rows += batch.selected_rows();
           result.batches.push_back(std::move(batch));
           return !cap.has_value() || rows < *cap;
@@ -372,7 +376,7 @@ arrow::Status PartUnionOperator::Open(ExecContext& ctx) {
     return result;
   };
   scheduler_ = std::make_unique<PartScheduler<PartBatches>>(
-      num_parts_, std::move(task), ctx.executor, PartWindow(ctx), ctx.budget);
+      num_parts_, std::move(task), ctx.executor, PartWindow(ctx), ctx.budget, ctx.knob_reads);
   scheduler_->set_profile(profile());
   return arrow::Status::OK();
 }
@@ -438,21 +442,22 @@ arrow::Status PartAggregateOperator::Open(ExecContext& ctx) {
   pool_ = ctx.pool;
   done_ = false;
   auto task = [pipeline = pipeline_, part_ctx = PartContext(ctx), aggregates = aggregates_,
-               width = input_width_, profile = profile()](
-                  int64_t part, const std::atomic<bool>& stop) -> arrow::Result<PartStates> {
+               width = input_width_,
+               profile = profile()](int64_t part, const std::atomic<bool>& stop,
+                                    PartReads& reads) -> arrow::Result<PartStates> {
     const ProfileTimer part_time(profile, "part_time");
     ARROW_ASSIGN_OR_RAISE(AggregateSet states,
                           AggregateSet::Make(*aggregates, width, part_ctx.pool));
     auto shared = std::make_shared<AggregateSet>(std::move(states));
-    ARROW_RETURN_NOT_OK(
-        RunPart(*pipeline, part, part_ctx, stop, [&](const Batch& batch) -> arrow::Result<bool> {
-          ARROW_RETURN_NOT_OK(shared->Consume(batch));
-          return true;
-        }));
+    ARROW_RETURN_NOT_OK(RunPart(*pipeline, part, part_ctx, stop, reads,
+                                [&](const Batch& batch) -> arrow::Result<bool> {
+                                  ARROW_RETURN_NOT_OK(shared->Consume(batch));
+                                  return true;
+                                }));
     return shared;
   };
   scheduler_ = std::make_unique<PartScheduler<PartStates>>(
-      num_parts_, std::move(task), ctx.executor, MergeWindow(ctx), ctx.budget);
+      num_parts_, std::move(task), ctx.executor, MergeWindow(ctx), ctx.budget, ctx.knob_reads);
   scheduler_->set_profile(profile());
   return arrow::Status::OK();
 }
@@ -834,6 +839,7 @@ const BatchPartition* PartGroupAggregateOperator::RequestPartitioning(int column
 
 arrow::Status PartGroupAggregateOperator::Open(ExecContext& ctx) {
   ARROW_RETURN_NOT_OK(Close());
+  knob_reads_ = ctx.knob_reads;
   layout_ = LocalGroupLayout::kAdaptive;
   if (num_parts_ > 0 && requested_layout_ != LocalGroupLayout::kAdaptive && !top_n_ &&
       !keys_.empty()) {
@@ -901,11 +907,12 @@ arrow::Status PartGroupAggregateOperator::Open(ExecContext& ctx) {
   }
   sample_parts_ = sample ? sample_parts : 0;
   multi_part_grouping_used_ = ctx.multi_part_grouping_used;
-  group_task_ =
-      [pipeline = pipeline_, part_ctx = PartContext(ctx), keys = keys_, aggregates = aggregates_,
-       width = input_width_, profile = profile(), layout = layout_, routing_key = routing_key_,
-       routed_sums = routed_sums_, predicates = domain_predicates_](
-          int64_t begin, int64_t end, const std::atomic<bool>& stop) -> arrow::Result<PartTable> {
+  group_task_ = [pipeline = pipeline_, part_ctx = PartContext(ctx), keys = keys_,
+                 aggregates = aggregates_, width = input_width_, profile = profile(),
+                 layout = layout_, routing_key = routing_key_, routed_sums = routed_sums_,
+                 predicates = domain_predicates_](int64_t begin, int64_t end,
+                                                  const std::atomic<bool>& stop,
+                                                  PartReads& reads) -> arrow::Result<PartTable> {
     const ProfileTimer part_time(profile, "part_time");
     ARROW_ASSIGN_OR_RAISE(
         PartGrouper grouper,
@@ -921,11 +928,11 @@ arrow::Status PartGroupAggregateOperator::Open(ExecContext& ctx) {
                     "multi_part_task", {{"parts", end - begin}});
       }
       for (int64_t i = begin; i < end; ++i) {
-        ARROW_RETURN_NOT_OK(
-            RunPart(*pipeline, i, part_ctx, stop, [&](const Batch& batch) -> arrow::Result<bool> {
-              ARROW_RETURN_NOT_OK(grouper.Add(batch, profile));
-              return true;
-            }));
+        ARROW_RETURN_NOT_OK(RunPart(*pipeline, i, part_ctx, stop, reads,
+                                    [&](const Batch& batch) -> arrow::Result<bool> {
+                                      ARROW_RETURN_NOT_OK(grouper.Add(batch, profile));
+                                      return true;
+                                    }));
         if (i == begin && end - begin > 1) {
           result.first_part_groups = grouper.local_group_count();
         }
@@ -938,8 +945,8 @@ arrow::Status PartGroupAggregateOperator::Open(ExecContext& ctx) {
       ARROW_ASSIGN_OR_RAISE(auto second,
                             PartGrouper::Make(keys, aggregates, width, part_ctx,
                                               LocalGroupLayout::kAdaptive, nullptr, profile));
-      ARROW_RETURN_NOT_OK(
-          RunPart(*pipeline, begin, part_ctx, stop, [&](const Batch& batch) -> arrow::Result<bool> {
+      ARROW_RETURN_NOT_OK(RunPart(
+          *pipeline, begin, part_ctx, stop, reads, [&](const Batch& batch) -> arrow::Result<bool> {
             ARROW_ASSIGN_OR_RAISE(auto rows, Materialize(batch, part_ctx.pool));
             ARROW_RETURN_NOT_OK(AddPartition(grouper, predicates[0], rows, part_ctx.pool, profile));
             ARROW_RETURN_NOT_OK(AddPartition(second, predicates[1], rows, part_ctx.pool, profile));
@@ -959,13 +966,14 @@ void PartGroupAggregateOperator::ScheduleGroupTasks(int64_t begin, int64_t end,
   const auto count = end - begin;
   const auto tasks = (count / parts_per_task) + (count % parts_per_task != 0 ? 1 : 0);
   // Close stops the scheduler before releasing the task and its scan context.
-  auto run = [this, begin, end, parts_per_task](int64_t index, const std::atomic<bool>& stop) {
+  auto run = [this, begin, end, parts_per_task](int64_t index, const std::atomic<bool>& stop,
+                                                PartReads& reads) {
     const auto start = begin + (index * parts_per_task);
-    return group_task_(start, start + std::min(parts_per_task, end - start), stop);
+    return group_task_(start, start + std::min(parts_per_task, end - start), stop, reads);
   };
   const auto scans = parts_per_task == 1 ? window_ : Narrow<int64_t>(threads_);
-  scheduler_ =
-      std::make_unique<PartScheduler<PartTable>>(tasks, std::move(run), executor_, scans, budget_);
+  scheduler_ = std::make_unique<PartScheduler<PartTable>>(tasks, std::move(run), executor_, scans,
+                                                          budget_, knob_reads_);
   scheduler_->set_profile(profile());
   scheduler_->set_retry_alone(parts_per_task == 1);
 }
@@ -1024,9 +1032,11 @@ arrow::Status PartGroupAggregateOperator::Merge() {
   while (!scheduler_->done()) {
     const bool tune_scans = stride == 1 && may_tune_scans;
     const bool narrow = tune_scans && scan_window.narrow();
+    // A multi-part task may be replayed as individual parts after the reduction check.
+    PartReads staged;
     arrow::Result<PartTable> part = [&] {
       const ProfileTimer wait(profile(), "wait");
-      return scheduler_->Next(narrow ? narrow_window : window_);
+      return scheduler_->Next(narrow ? narrow_window : window_, stride > 1 ? &staged : nullptr);
     }();
     if (!part.ok()) {
       status = part.status();
@@ -1066,6 +1076,7 @@ arrow::Status PartGroupAggregateOperator::Merge() {
         continue;
       }
     }
+    staged.Commit(knob_reads_);
     if (profile() != nullptr) {
       RecordGroupCounts(*profile(), *part->first, layout_);
     }
@@ -1317,6 +1328,7 @@ arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> KeepFirstRows(
 
 arrow::Status PartGroupAggregateOperator::Close() {
   scheduler_.reset();
+  knob_reads_ = nullptr;
   group_task_ = {};
   tables_.clear();
   rows_.clear();
@@ -1413,8 +1425,8 @@ arrow::Status PartGroupingSetsOperator::Open(ExecContext& ctx) {
   }
   auto task = [pipeline = pipeline_, part_ctx = PartContext(ctx), keys_of = std::move(root_keys),
                routing = std::move(root_routing), aggregates = aggregates_, width = input_width_,
-               profile = profile()](int64_t part,
-                                    const std::atomic<bool>& stop) -> arrow::Result<PartRoots> {
+               profile = profile()](int64_t part, const std::atomic<bool>& stop,
+                                    PartReads& reads) -> arrow::Result<PartRoots> {
     const ProfileTimer part_time(profile, "part_time");
     std::vector<PartGrouper> groupers;
     groupers.reserve(keys_of.size());
@@ -1425,8 +1437,8 @@ arrow::Status PartGroupingSetsOperator::Open(ExecContext& ctx) {
       grouper.SetRoutingKey(routing[groupers.size()]);
       groupers.push_back(std::move(grouper));
     }
-    ARROW_RETURN_NOT_OK(
-        RunPart(*pipeline, part, part_ctx, stop, [&](const Batch& batch) -> arrow::Result<bool> {
+    ARROW_RETURN_NOT_OK(RunPart(
+        *pipeline, part, part_ctx, stop, reads, [&](const Batch& batch) -> arrow::Result<bool> {
           ARROW_ASSIGN_OR_RAISE(const auto rows, Materialize(batch, part_ctx.pool));
           for (PartGrouper& grouper : groupers) {
             ARROW_RETURN_NOT_OK(grouper.Add(*rows, profile));
@@ -1442,7 +1454,7 @@ arrow::Status PartGroupingSetsOperator::Open(ExecContext& ctx) {
     return roots;
   };
   scheduler_ = std::make_unique<PartScheduler<PartRoots>>(num_parts_, std::move(task), ctx.executor,
-                                                          window_, ctx.budget);
+                                                          window_, ctx.budget, ctx.knob_reads);
   scheduler_->set_profile(profile());
   return arrow::Status::OK();
 }
@@ -2112,6 +2124,7 @@ arrow::Status PartTwoLevelAggregateOperator::Open(ExecContext& ctx) {
   budget_ = ctx.budget;
   executor_ = ctx.executor;
   part_ctx_ = PartContext(ctx);
+  knob_reads_ = ctx.knob_reads;
   window_ = MergeWindow(ctx);
   opened_ = true;
   return arrow::Status::OK();
@@ -2179,20 +2192,22 @@ arrow::Status PartTwoLevelAggregateOperator::Aggregate() {
   const auto run = [&](int64_t first, int64_t count,
                        std::shared_ptr<const std::vector<std::uint64_t>> heavy_keys) {
     auto task = [pipeline = pipeline_, part_ctx = part_ctx_, spec, first, prefix,
-                 heavy = std::move(heavy_keys), profile = profile()](
-                    int64_t i, const std::atomic<bool>& stop) -> arrow::Result<PartTables> {
+                 heavy = std::move(heavy_keys),
+                 profile = profile()](int64_t i, const std::atomic<bool>& stop,
+                                      PartReads& reads) -> arrow::Result<PartTables> {
       const ProfileTimer part_time(profile, "part_time");
       auto part = std::make_shared<InnerPart>();
       ARROW_ASSIGN_OR_RAISE(part->tables, MakeInnerTables(*spec, part_ctx.pool, part_ctx.budget,
                                                           /*estimate=*/true, profile));
-      ARROW_RETURN_NOT_OK(RunPart(
-          *pipeline, first + i, part_ctx, stop, [&](const Batch& batch) -> arrow::Result<bool> {
-            ARROW_ASSIGN_OR_RAISE(const auto rows, Materialize(batch, part_ctx.pool));
-            for (const auto& table : part->tables) {
-              ARROW_RETURN_NOT_OK(table->Consume(*rows));
-            }
-            return true;
-          }));
+      ARROW_RETURN_NOT_OK(RunPart(*pipeline, first + i, part_ctx, stop, reads,
+                                  [&](const Batch& batch) -> arrow::Result<bool> {
+                                    ARROW_ASSIGN_OR_RAISE(const auto rows,
+                                                          Materialize(batch, part_ctx.pool));
+                                    for (const auto& table : part->tables) {
+                                      ARROW_RETURN_NOT_OK(table->Consume(*rows));
+                                    }
+                                    return true;
+                                  }));
       if (heavy != nullptr) {
         for (const auto& table : part->tables) {
           ARROW_RETURN_NOT_OK(table->Partition(prefix, *heavy));
@@ -2207,7 +2222,7 @@ arrow::Status PartTwoLevelAggregateOperator::Aggregate() {
       return part;
     };
     auto scheduler = std::make_unique<PartScheduler<PartTables>>(count, std::move(task), executor_,
-                                                                 window_, budget_);
+                                                                 window_, budget_, knob_reads_);
     scheduler->set_profile(profile());
     return scheduler;
   };
@@ -2380,6 +2395,7 @@ arrow::Result<Batch> PartTwoLevelAggregateOperator::Next() {
 }
 
 arrow::Status PartTwoLevelAggregateOperator::Close() {
+  knob_reads_ = nullptr;
   tables_.clear();
   outer_.clear();
   heavy_groups_.clear();
@@ -2453,8 +2469,9 @@ arrow::Status PartTopNOperator::Open(ExecContext& ctx) {
                       pruning_->parts != nullptr;
   bound_ = prunes ? std::make_shared<Bound>() : nullptr;
   auto task = [pipeline = pipeline_, part_ctx = PartContext(ctx), schema = rows_schema,
-               keys = keys_, keep, profile = profile(), pruning = pruning_, bound = bound_](
-                  int64_t part, const std::atomic<bool>& stop) -> arrow::Result<PartBuffer> {
+               keys = keys_, keep, profile = profile(), pruning = pruning_,
+               bound = bound_](int64_t part, const std::atomic<bool>& stop,
+                               PartReads& reads) -> arrow::Result<PartBuffer> {
     const ProfileTimer part_time(profile, "part_time");
     ARROW_ASSIGN_OR_RAISE(RowComparator part_comparator, RowComparator::Make(schema, keys));
     auto rows =
@@ -2479,8 +2496,8 @@ arrow::Status PartTopNOperator::Open(ExecContext& ctx) {
         return rows;  // an empty buffer, which merges as nothing
       }
     }
-    ARROW_RETURN_NOT_OK(
-        RunPart(*pipeline, part, part_ctx, stop, [&](const Batch& batch) -> arrow::Result<bool> {
+    ARROW_RETURN_NOT_OK(RunPart(
+        *pipeline, part, part_ctx, stop, reads, [&](const Batch& batch) -> arrow::Result<bool> {
           ARROW_ASSIGN_OR_RAISE(auto data, Materialize(batch, part_ctx.pool));
           ARROW_RETURN_NOT_OK(buffer.Add(std::move(data), part_ctx.pool));
           ARROW_RETURN_NOT_OK(rows->memory.Resize(buffer.memory_usage()));
@@ -2492,7 +2509,7 @@ arrow::Status PartTopNOperator::Open(ExecContext& ctx) {
     return rows;
   };
   scheduler_ = std::make_unique<PartScheduler<PartBuffer>>(
-      num_parts_, std::move(task), ctx.executor, MergeWindow(ctx), ctx.budget);
+      num_parts_, std::move(task), ctx.executor, MergeWindow(ctx), ctx.budget, ctx.knob_reads);
   scheduler_->set_profile(profile());
   return arrow::Status::OK();
 }

@@ -259,7 +259,11 @@ class VerifiedPlanOperator final : public Operator {
   }
 
   arrow::Result<bool> Verify(Operator& fast, const ExecContext& ctx) {
+    // A retry can reuse the same bindings. Keep the candidate's reads private through
+    // final scan validation, including reads from any retained shared producers.
+    PartReads reads;
     ExecContext run = ctx;
+    run.knob_reads = &reads;
     run.scans = std::make_shared<plan::ScanContext>();
     const auto kept = KeyTableNoBadAlloc([&] { return Collect(fast, run); });
     const auto closed = fast.Close();
@@ -274,6 +278,7 @@ class VerifiedPlanOperator final : public Operator {
     if (ctx.scans != nullptr) {
       ARROW_RETURN_NOT_OK(ctx.scans->KeepForFinish(std::move(run.scans)));
     }
+    reads.Commit(ctx.knob_reads);
     return true;
   }
 

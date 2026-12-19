@@ -127,10 +127,18 @@ arrow::Status SharedBuildsOperator::Open(ExecContext& ctx) {
   int64_t shared_rows = 0;
   int64_t shared_window_rows = 0;
   bool retained_windows = false;
+  // A later refusal can discard even an earlier, successfully materialized table.
+  // A window-only retry still consumes the completed base producers.
+  PartReads producers;
+  PartReads windows;
   std::size_t index = 0;
   for (SharedBuild& build : builds_) {
     const ProfileTimer timer(profile(), "shared");
-    const auto kept = Prepare(build, ctx, profile(), index++);
+    ExecContext attempt = ctx;
+    attempt.knob_reads = build.window_input != nullptr ? &windows : &producers;
+    const auto kept = Prepare(build, attempt, profile(), index++);
+    // A nested shared build can replace its scan context during Open.
+    ctx.scans = std::move(attempt.scans);
     if (!kept.ok()) {
       ReleaseBuilds();
       return kept.status();
@@ -180,6 +188,11 @@ arrow::Status SharedBuildsOperator::Open(ExecContext& ctx) {
   const arrow::Status opened = ActiveInput().Open(ctx);
   if (!opened.ok()) {
     static_cast<void>(Close());
+  } else if (!use_fallback_) {
+    producers.Commit(ctx.knob_reads);
+    if (retained_windows) {
+      windows.Commit(ctx.knob_reads);
+    }
   }
   return opened;
 }

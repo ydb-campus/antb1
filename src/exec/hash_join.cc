@@ -396,12 +396,13 @@ arrow::Status JoinBuild::BuildTable(ExecContext& ctx) {
   auto* row_cap = build_row_limit_ ? &remaining : nullptr;
   if (pipeline_ != nullptr) {
     task = [pipeline = pipeline_, part_ctx = PartContext(ctx), spec = spec_, profile = profile_,
-            row_cap, limit = build_row_limit_.value_or(0)](
-               int64_t part, const std::atomic<bool>& stop) -> arrow::Result<BuildPart> {
+            row_cap,
+            limit = build_row_limit_.value_or(0)](int64_t part, const std::atomic<bool>& stop,
+                                                  PartReads& reads) -> arrow::Result<BuildPart> {
       const ProfileTimer part_time(profile, "part_time");
       auto rows = std::make_shared<JoinBuildPart>(spec, part_ctx.budget);
-      ARROW_RETURN_NOT_OK(
-          RunPart(*pipeline, part, part_ctx, stop, [&](const Batch& batch) -> arrow::Result<bool> {
+      ARROW_RETURN_NOT_OK(RunPart(
+          *pipeline, part, part_ctx, stop, reads, [&](const Batch& batch) -> arrow::Result<bool> {
             if (row_cap != nullptr) {
               ARROW_RETURN_NOT_OK(CheckBuildRows(row_cap, batch.selected_rows(), limit, profile));
             }
@@ -414,8 +415,8 @@ arrow::Status JoinBuild::BuildTable(ExecContext& ctx) {
     ARROW_ASSIGN_OR_RAISE(batches, DrainInput(ctx, batch_memory, row_cap));
     num_parts = static_cast<int64_t>(batches.size());
     task = [drained = &batches, spec = spec_, pool = ctx.pool, budget = ctx.budget,
-            profile = profile_](int64_t part,
-                                const std::atomic<bool>& /*stop*/) -> arrow::Result<BuildPart> {
+            profile = profile_](int64_t part, const std::atomic<bool>& /*stop*/,
+                                PartReads& /*reads*/) -> arrow::Result<BuildPart> {
       const ProfileTimer part_time(profile, "part_time");
       auto rows = std::make_shared<JoinBuildPart>(spec, budget);
       ARROW_RETURN_NOT_OK(rows->Append((*drained)[static_cast<std::size_t>(part)], pool));
@@ -431,8 +432,8 @@ arrow::Status JoinBuild::BuildTable(ExecContext& ctx) {
       JoinTableBuilder::Make(spec_, num_parts, ctx.executor, window, ctx.budget, profile_));
   arrow::Status status;
   {
-    PartScheduler<BuildPart> scheduler(num_parts, std::move(task), ctx.executor, window,
-                                       ctx.budget);
+    PartScheduler<BuildPart> scheduler(num_parts, std::move(task), ctx.executor, window, ctx.budget,
+                                       ctx.knob_reads);
     // A part that runs out of memory runs again alone once the parts before it are merged. A
     // merge failure found here stays the build's: the next Add returns it.
     scheduler.set_profile(profile_);
@@ -812,14 +813,15 @@ void PartRightJoinOperator::StartProbe(const std::shared_ptr<const PartPipeline>
                                        int64_t count) {
   const auto& ctx = context_;
   auto task = [pipeline, part_ctx = PartContext(ctx), profile = profile(), hands_on = hands_on_](
-                  int64_t part, const std::atomic<bool>& stop) -> arrow::Result<PartBatches> {
+                  int64_t part, const std::atomic<bool>& stop,
+                  PartReads& reads) -> arrow::Result<PartBatches> {
     const ProfileTimer part_time(profile, "part_time");
     auto batches = std::make_shared<std::vector<Batch>>();
     // A marking probe hands nothing on: a batch with no selected row never reaches `consume`
     // (RunPart drops it), so this asks for every batch and expects none. A FULL join's probe hands
     // on its pairs and padded rows, which this keeps for the part's turn.
     ARROW_RETURN_NOT_OK(
-        RunPart(*pipeline, part, part_ctx, stop, [&](Batch batch) -> arrow::Result<bool> {
+        RunPart(*pipeline, part, part_ctx, stop, reads, [&](Batch batch) -> arrow::Result<bool> {
           if (!hands_on) {
             return arrow::Status::Invalid(
                 "a join that emits its build rows handed on a probe batch");
@@ -829,8 +831,8 @@ void PartRightJoinOperator::StartProbe(const std::shared_ptr<const PartPipeline>
         }));
     return batches;
   };
-  scheduler_ = std::make_unique<PartScheduler<PartBatches>>(count, std::move(task), ctx.executor,
-                                                            PartWindow(ctx), ctx.budget);
+  scheduler_ = std::make_unique<PartScheduler<PartBatches>>(
+      count, std::move(task), ctx.executor, PartWindow(ctx), ctx.budget, ctx.knob_reads);
   scheduler_->set_profile(profile());
 }
 
