@@ -4600,6 +4600,7 @@ class Binder {
   struct JoinBlock;
   [[nodiscard]] std::vector<JoinStep> OrderConnectedBlock(std::size_t b) const;
   void RefineBuildSides(JoinBlock& block);
+  void CapIntersectionJoins(JoinBlock& block) const;
   [[nodiscard]] std::optional<int64_t> EstimateKeyOverlap(const JoinBlock& block,
                                                           const JoinStep& step);
   // Whether the relation at index `i` of block `b` can stand in a cross product: one no key, no
@@ -5155,6 +5156,26 @@ class Binder {
     // those of WHERE and of the inner ONs; the left input of a unit that pads it (a FULL JOIN)
     // those of the inner ONs inside it.
     std::vector<SlotEntry> slot;
+
+    [[nodiscard]] int64_t OperandRows(const JoinOperand& input) const {
+      return input.step ? steps[input.index].estimate : stats[input.index].rows.value_or(-1);
+    }
+
+    // Orient the edges with the supplied input on the left. The other input may
+    // itself be a join of several relations (ADR 0026's C5).
+    [[nodiscard]] std::vector<JoinKey> StepKeys(const JoinStep& step,
+                                                const RelationSet& left) const {
+      std::vector<JoinKey> keys;
+      keys.reserve(step.edges.size());
+      for (const std::size_t e : step.edges) {
+        const JoinEdge& edge = edges[e];
+        const bool a_left = left.test(edge.a);
+        keys.push_back(JoinKey{.left = key_columns.at(a_left ? edge.a_key : edge.b_key),
+                               .right = key_columns.at(a_left ? edge.b_key : edge.a_key),
+                               .null_equal = edge.null_equal});
+      }
+      return keys;
+    }
   };
   // An outer join unit (ADR 0022, "Inner blocks"): one relation of its enclosing block, never
   // reordered and always built on its right input, whose two inputs are inner blocks of their own.
@@ -10036,37 +10057,50 @@ std::optional<int64_t> Binder::EstimateKeyOverlap(const JoinBlock& block, const 
   const auto* build = std::get_if<TableSource>(&scope_.bindings()[dimension].source());
   const Relation& fact_relation = relations_[fact];
   const Relation& dim = relations_[dimension];
+  // Bound decoded columns and per-row comparisons as well as rows and parts.
+  constexpr std::size_t kMaxOverlapPredicates = 8;
   if (probe == nullptr || build == nullptr || !fact_relation.scan_filter.empty() ||
       !fact_relation.where_exprs.empty() || !fact_relation.input_filter.empty() ||
-      dim.scan_filter.size() != 1 || !dim.where_exprs.empty() || !dim.input_filter.empty()) {
+      dim.scan_filter.empty() || !dim.where_exprs.empty() || !dim.input_filter.empty()) {
     return reject("unsupported_input_filters");
   }
-  const Predicate& filter = dim.scan_filter.front();
-  const auto* value = std::get_if<Int128>(&filter.constant.value);
-  if (filter.kind != Predicate::Kind::kCompare || filter.op != CompareOp::kEq ||
-      !filter.column.has_value() || value == nullptr) {
-    return reject("requires_integer_equality");
+  if (dim.scan_filter.size() > kMaxOverlapPredicates) {
+    return reject("too_many_filters");
   }
   const JoinEdge& edge = block.edges[step.edges.front()];
   const bool a_is_fact = edge.a == step.left.index;
   const auto probe_key = scope_.Find(a_is_fact ? edge.a_key : edge.b_key);
   const auto build_key = scope_.Find(a_is_fact ? edge.b_key : edge.a_key);
-  const auto filter_key = scope_.Find(filter.column->id);
-  if (!probe_key.has_value() || !build_key.has_value() || !filter_key.has_value() ||
-      probe_key->binding != fact || build_key->binding != dimension ||
-      filter_key->binding != dimension) {
+  if (!probe_key.has_value() || !build_key.has_value() || probe_key->binding != fact ||
+      build_key->binding != dimension) {
     return reject("nonlocal_keys");
   }
   const int probe_field = Narrow<int>(probe_key->column);
   const int build_field = Narrow<int>(build_key->column);
-  const int filter_field = Narrow<int>(filter_key->column);
-  const auto integer_field = [](const Table& table, int field) {
-    return OverlapInteger(*table.schema()->field(field)->type());
-  };
-  if (!integer_field(*probe->table, probe_field) || !integer_field(*build->table, build_field) ||
-      !integer_field(*build->table, filter_field)) {
+  if (!OverlapInteger(*probe->table->schema()->field(probe_field)->type()) ||
+      !OverlapInteger(*build->table->schema()->field(build_field)->type())) {
     return reject("unsupported_key_type");
   }
+  OverlapLookup lookup{.table = build->table, .key = build_field};
+  for (const Predicate& filter : dim.scan_filter) {
+    const auto* value = std::get_if<Int128>(&filter.constant.value);
+    if (filter.kind != Predicate::Kind::kCompare || filter.op != CompareOp::kEq ||
+        !filter.column.has_value() || value == nullptr) {
+      return reject("requires_integer_equality");
+    }
+    const auto column = scope_.Find(filter.column->id);
+    if (!column.has_value() || column->binding != dimension) {
+      return reject("nonlocal_keys");
+    }
+    const int field = Narrow<int>(column->column);
+    if (!OverlapInteger(*build->table->schema()->field(field)->type())) {
+      return reject("unsupported_key_type");
+    }
+    lookup.equalities.emplace_back(field, *value);
+  }
+  std::ranges::sort(lookup.equalities);
+  auto duplicates = std::ranges::unique(lookup.equalities);
+  lookup.equalities.erase(duplicates.begin(), duplicates.end());
   constexpr int64_t kMaxProbeParts = 4096;
   const int64_t probe_parts = probe->table->num_parts();
   const int64_t build_parts = build->table->num_parts();
@@ -10074,92 +10108,95 @@ std::optional<int64_t> Binder::EstimateKeyOverlap(const JoinBlock& block, const 
   if (probe_parts <= build_parts || probe_parts > kMaxProbeParts) {
     return reject("probe_part_count", rows, probe_parts);
   }
-  const auto scan =
-      estimates_.ReserveOverlapScan(rows, build_parts, UsesDPhyp(options_.join_order));
-  if (scan != RowEstimates::OverlapScan::kReserved) {
-    return reject(
-        scan == RowEstimates::OverlapScan::kDeferred ? "overlap_scan_deferred" : "scan_budget",
-        rows, build_parts);
-  }
-
-  const std::vector<int> fields = build_field == filter_field
-                                      ? std::vector{build_field}
-                                      : std::vector{build_field, filter_field};
-  auto storage = arrow::AllocateBuffer(rows * Narrow<int64_t>(sizeof(int64_t)), options_.bind_pool);
-  if (!storage.ok()) {
-    return reject("allocation_failed", rows, build_parts);
-  }
-  auto* keys = (*storage)->mutable_data_as<int64_t>();
-  auto* end = keys;
-  auto scans = std::make_shared<ScanContext>();
-  int64_t remaining = rows;
-  for (int64_t part = 0; part < build_parts; ++part) {
-    auto reader = build->table->ScanPart(part, fields, 4096, options_.bind_pool, scans);
-    if (!reader.ok()) {
-      return reject("scan_failed", rows, build_parts);
+  auto* selected = estimates_.FindOverlap(lookup);
+  const bool cached = selected != nullptr;
+  if (!cached) {
+    const auto scan =
+        estimates_.ReserveOverlapScan(rows, build_parts, UsesDPhyp(options_.join_order));
+    if (scan != RowEstimates::OverlapScan::kReserved) {
+      return reject(
+          scan == RowEstimates::OverlapScan::kDeferred ? "overlap_scan_deferred" : "scan_budget",
+          rows, build_parts);
     }
-    for (;;) {
-      auto batch = (*reader)->Next();
-      if (!batch.ok() || (*batch != nullptr && (*batch)->num_rows() > remaining)) {
-        return reject(batch.ok() ? "row_count_mismatch" : "read_failed", rows, build_parts);
+    // Request each field once, even when the join key itself is filtered.
+    std::vector<int> fields{build_field};
+    std::vector<std::pair<std::size_t, Int128>> tests;
+    for (const auto& [field, value] : lookup.equalities) {
+      if (field != build_field && field != fields.back()) {
+        fields.push_back(field);
       }
-      if (*batch == nullptr) {
-        break;
+      tests.emplace_back(field == build_field ? 0 : fields.size() - 1, value);
+    }
+    auto storage =
+        arrow::AllocateResizableBuffer(rows * Narrow<int64_t>(sizeof(int64_t)), options_.bind_pool);
+    if (!storage.ok()) {
+      return reject("allocation_failed", rows, build_parts);
+    }
+    auto* keys = (*storage)->mutable_data_as<int64_t>();
+    auto* end = keys;
+    auto scans = std::make_shared<ScanContext>();
+    int64_t remaining = rows;
+    for (int64_t part = 0; part < build_parts; ++part) {
+      auto reader = build->table->ScanPart(part, fields, 4096, options_.bind_pool, scans);
+      if (!reader.ok()) {
+        return reject("scan_failed", rows, build_parts);
       }
-      if ((*batch)->num_columns() != std::ssize(fields) ||
-          !(*batch)->column(0)->type()->Equals(
-              *build->table->schema()->field(build_field)->type()) ||
-          !(*batch)
-               ->column((*batch)->num_columns() - 1)
-               ->type()
-               ->Equals(*build->table->schema()->field(filter_field)->type())) {
-        return reject("schema_mismatch", rows, build_parts);
-      }
-      remaining -= (*batch)->num_rows();
-      const arrow::Array& join_keys = *(*batch)->column(0);
-      const arrow::Array& filter_keys = *(*batch)->column((*batch)->num_columns() - 1);
-      for (int64_t i = 0; i < (*batch)->num_rows(); ++i) {
-        if (filter_keys.IsValid(i) && OverlapValue(filter_keys, i) == *value &&
-            join_keys.IsValid(i)) {
-          *end++ = OverlapValue(join_keys, i);
+      for (;;) {
+        auto batch = (*reader)->Next();
+        if (!batch.ok() || (*batch != nullptr && (*batch)->num_rows() > remaining)) {
+          return reject(batch.ok() ? "row_count_mismatch" : "read_failed", rows, build_parts);
+        }
+        if (*batch == nullptr) {
+          break;
+        }
+        const auto& columns = (*batch)->columns();
+        if (columns.size() != fields.size()) {
+          return reject("schema_mismatch", rows, build_parts);
+        }
+        for (std::size_t j = 0; j < fields.size(); ++j) {
+          const auto& type = build->table->schema()->field(fields[j])->type();
+          if (!columns[j]->type()->Equals(*type)) {
+            return reject("schema_mismatch", rows, build_parts);
+          }
+        }
+        remaining -= (*batch)->num_rows();
+        const arrow::Array& join_keys = *columns.front();
+        for (int64_t i = 0; i < (*batch)->num_rows(); ++i) {
+          if (join_keys.IsValid(i) && std::ranges::all_of(tests, [&](const auto& test) {
+                const auto& values = *columns[test.first];
+                return values.IsValid(i) && OverlapValue(values, i) == test.second;
+              })) {
+            *end++ = OverlapValue(join_keys, i);
+          }
         }
       }
     }
-  }
-  if (remaining != 0 || !scans->Finish(options_.bind_pool).ok()) {
-    return reject(remaining != 0 ? "row_count_mismatch" : "finish_failed", rows, build_parts);
-  }
-  std::ranges::sort(keys, end);
-  if (std::ranges::adjacent_find(keys, end) != end) {
-    return reject("duplicate_keys", rows, build_parts);
-  }
+    if (remaining != 0 || !scans->Finish(options_.bind_pool).ok()) {
+      return reject(remaining != 0 ? "row_count_mismatch" : "finish_failed", rows, build_parts);
+    }
+    std::ranges::sort(keys, end);
+    if (std::ranges::adjacent_find(keys, end) != end) {
+      return reject("duplicate_keys", rows, build_parts);
+    }
 
-  const int64_t* const sorted_begin = keys;
-  const int64_t* const sorted_end = end;
-  Int128 estimated = 0;
-  for (int64_t part = 0; part < probe_parts; ++part) {
-    const auto stats = probe->table->part_stats(part, probe_field);
-    if (!stats.has_value() || stats->null_count < 0 || stats->rows < stats->null_count) {
-      return reject("invalid_probe_statistics", rows, probe_parts);
+    // A slice would keep the full scan allocation charged during later lookups.
+    // A zero-size buffer still records a successful selection of no keys.
+    const int64_t bytes = Narrow<int64_t>(end - keys) * Narrow<int64_t>(sizeof(int64_t));
+    if (!(*storage)->Resize(bytes, /*shrink_to_fit=*/true).ok()) {
+      return reject("allocation_failed", rows, build_parts);
     }
-    if (stats->rows == stats->null_count) {
-      continue;
-    }
-    const auto min = stats->min.and_then(Int128ToInt64);
-    const auto max = stats->max.and_then(Int128ToInt64);
-    if (!min.has_value() || !max.has_value() || *max < *min) {
-      return reject("invalid_probe_range", rows, probe_parts);
-    }
-    const int64_t* const first = std::ranges::lower_bound(sorted_begin, sorted_end, *min);
-    const int64_t* const last = std::ranges::upper_bound(first, sorted_end, *max);
-    estimated +=
-        Int128{stats->rows - stats->null_count} * (last - first) / (Int128{*max} - *min + 1);
+    selected = estimates_.CacheOverlap(std::move(lookup), std::move(*storage));
   }
-  const auto result = Int128ToInt64(estimated);
+  const auto estimate = selected->Estimate(probe->table, probe_field, probe_parts);
+  if (!estimate.rejection.empty()) {
+    return reject(estimate.rejection, rows, probe_parts);
+  }
+  const auto result = estimate.rows;
   if (auto* trace = options_.trace; trace != nullptr && trace->WantsDecisions()) {
+    const std::string_view source = cached ? "cached_keys" : "bounded_read";
     trace->Decision("statistics", "key_overlap",
                     result ? TraceOutcome::kApplied : TraceOutcome::kRejected,
-                    result ? "bounded_read" : "estimate_overflow",
+                    result ? source : "estimate_overflow",
                     {{"fact", fact},
                      {"dimension", dimension},
                      {"estimate", result.value_or(-1)},
@@ -10220,20 +10257,47 @@ void Binder::RefineBuildSides(JoinBlock& block) {
     }
   }
 
-  std::optional<int64_t> overlap;
+  // The domain divisor can price the first join against the full dimension even
+  // when the fact keys occupy only a small fraction of it. Consider a more distant
+  // decision if using the fact domain instead could reverse it.
+  const JoinEdge& first_edge = block.edges[first.edges.front()];
+  const bool fact_left = first_edge.a == fact;
+  const int64_t fact_domain = (fact_left ? first_edge.a_domain : first_edge.b_domain).value_or(0);
+  const int64_t dim_domain = (fact_left ? first_edge.b_domain : first_edge.a_domain).value_or(0);
+  // Reapply each divisor in order. Scaling a one-row floor would lose the
+  // selectivity of later joins. Only propagate through known input sizes.
+  std::vector<int64_t> rows;
+  const auto propagate = [&](int64_t initial) {
+    rows.clear();
+    rows.reserve(block.steps.size());
+    rows.push_back(initial);
+    for (std::size_t i = 1; i < block.steps.size(); ++i) {
+      const auto& step = block.steps[i];
+      const auto right = block.stats[step.right.index].rows;
+      if (!right || *right < 0) {
+        break;
+      }
+      rows.push_back(JoinRowsOf(block.edges, rows.back(), *right, step.edges));
+    }
+  };
+  // A single close or skewed decision justifies the read. Its result also
+  // applies to earlier joins that could not justify the read on their own.
+  struct Candidate {
+    std::size_t index;
+    int64_t dimension_rows;
+  };
+  std::vector<Candidate> candidates;
+  bool needs_read = false;
   for (std::size_t i = 1; i < block.steps.size(); ++i) {
-    JoinStep& step = block.steps[i];
+    const JoinStep& step = block.steps[i];
     if (step.build != BuildSide::kLeft) {
       skip("already_build_right", i);
       continue;
     }
     const int64_t left = block.steps[i - 1].estimate;
     const int64_t right = block.stats[step.right.index].rows.value_or(0);
-    const int64_t ratio = options_.build_side_ratio;
-    // Refine only close decisions that would materialize the fact stream. Preserve the hash
-    // build on the filtered dimension only when the new estimate has at least a twofold margin.
-    if (left <= 0 || right <= 0 || Int128{right} * 100 > Int128{left} * ratio * 2) {
-      skip(left <= 0 || right <= 0 ? "nonpositive_rows" : "outside_ratio", i, left, right);
+    if (left <= 0 || right <= 0) {
+      skip("nonpositive_rows", i, left, right);
       continue;
     }
     const auto* dimension =
@@ -10247,27 +10311,107 @@ void Binder::RefineBuildSides(JoinBlock& block) {
       skip("invalid_dimension_rows", i, left, right);
       continue;
     }
-    if (!overlap.has_value()) {
-      overlap = EstimateKeyOverlap(block, first);
-      if (!overlap.has_value()) {
-        return;
-      }
+    // Unique selected keys can match at most the entire fact table. JoinRowsOf
+    // is monotone, including its floor and saturation. Avoid requesting a read
+    // (and abandoning a provisional order) if even this upper bound falls short.
+    if (rows.empty()) {
+      propagate(probe->table->exact_row_count().value_or(std::numeric_limits<int64_t>::max()));
     }
-    const Int128 refined = Int128{left} * *overlap / first.estimate;
-    const bool flip = refined >= Int128{*dimension_rows} * 2;
+    if (i > rows.size()) {
+      skip("unknown_intermediate", i, left, right);
+      break;
+    }
+    if (rows[i - 1] < Int128{*dimension_rows} * 2) {
+      skip("insufficient_maximum", i, left, right);
+      continue;
+    }
+    candidates.push_back({.index = i, .dimension_rows = *dimension_rows});
+    const bool close = Int128{right} * 100 <= Int128{left} * options_.build_side_ratio * 2;
+    const bool skew = fact_domain > 0 && Int128{left} * dim_domain >= Int128{right} * fact_domain;
+    needs_read = needs_read || close || skew;
+  }
+  if (!needs_read) {
+    for (const auto& candidate : candidates) {
+      const auto i = candidate.index;
+      skip("outside_ratio", i, block.steps[i - 1].estimate,
+           block.OperandRows(block.steps[i].right));
+    }
+    return;
+  }
+  const auto overlap = EstimateKeyOverlap(block, first);
+  if (!overlap.has_value()) {
+    return;
+  }
+  propagate(*overlap);
+  bool changed = false;
+  for (const auto& [i, dimension_rows] : candidates) {
+    JoinStep& step = block.steps[i];
+    const int64_t refined = rows[i - 1];
+    const bool flip = refined >= Int128{dimension_rows} * 2;
     if (options_.trace != nullptr) {
       options_.trace->Decision("binding", "refine_build",
                                flip ? TraceOutcome::kApplied : TraceOutcome::kUnchanged,
                                flip ? "build_dimension" : "insufficient_margin",
                                {{"join", i},
-                                {"left_rows", left},
-                                {"right_rows", right},
-                                {"refined_rows", SaturatedEstimate(refined)},
-                                {"dimension_rows", *dimension_rows}});
+                                {"left_rows", block.steps[i - 1].estimate},
+                                {"right_rows", block.OperandRows(step.right)},
+                                {"refined_rows", refined},
+                                {"dimension_rows", dimension_rows}});
     }
     if (flip) {
       step.build = BuildSide::kRight;
+      changed = true;
     }
+  }
+  // Expose the new estimates to downstream joins only when a build changed.
+  if (changed) {
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+      block.steps[i].estimate = rows[i];
+    }
+  }
+}
+
+// Apply full-tuple uniqueness before an enclosing block or semi-join pushdown
+// reads this block's estimate. Keep the chosen tree and reprice affected parents
+// in dependency order.
+void Binder::CapIntersectionJoins(JoinBlock& block) const {
+  RelationSet revised;
+  const auto changed = [&](const JoinOperand& input) {
+    return input.step && revised.test(input.index);
+  };
+  for (std::size_t k = 0; k < block.steps.size(); ++k) {
+    JoinStep& step = block.steps[k];
+    const int64_t left_rows = block.OperandRows(step.left);
+    const int64_t right_rows = block.OperandRows(step.right);
+    const int64_t original = step.estimate;
+    if ((changed(step.left) || changed(step.right)) && left_rows >= 0 && right_rows >= 0) {
+      step.estimate = JoinRowsOf(block.edges, left_rows, right_rows, step.edges, options_.trace);
+      step.build =
+          ChooseBuildSide(left_rows, right_rows, options_.build_side_ratio, options_.trace);
+    }
+    const auto cap = [&](const JoinOperand& input, int64_t other_rows) {
+      if (input.step || step.edges.empty() || other_rows < 0 || other_rows >= step.estimate) {
+        return;
+      }
+      const auto relation = block.relations[input.index];
+      if (relations_[relation].unit) {
+        return;
+      }
+      // Local filters and semi joins only remove rows. A computed key has a
+      // fresh ID, so it cannot stand in for a column of the bound source.
+      const auto* source = std::get_if<PlanSource>(&scope_.bindings()[relation].source());
+      if (source != nullptr) {
+        RelationSet leaf;
+        leaf.set(input.index);
+        const auto keys = block.StepKeys(step, leaf);
+        if (MatchesDistinctIntersection(*source->root, keys, /*left=*/true)) {
+          step.estimate = other_rows;
+        }
+      }
+    };
+    cap(step.left, right_rows);
+    cap(step.right, left_rows);
+    revised.set(k, step.estimate != original);
   }
 }
 
@@ -10311,6 +10455,7 @@ arrow::Status Binder::OrderBlock(std::size_t b) {
   if (!FirstUnconnected(block.stats.size(), block.edges).has_value()) {
     block.steps = OrderConnectedBlock(b);
     RefineBuildSides(block);
+    CapIntersectionJoins(block);
     return arrow::Status::OK();
   }
   // A cross product (ADR 0040). A relation no key connects that joins as one row (JoinsAsOneRow)
@@ -10385,6 +10530,7 @@ arrow::Status Binder::OrderBlock(std::size_t b) {
     }
   }
   block.root = seed;
+  CapIntersectionJoins(block);
   return arrow::Status::OK();
 }
 
@@ -11560,17 +11706,6 @@ LogicalNodePtr Binder::CoreTree(std::size_t b) {
   for (std::size_t k = 0; k < block.steps.size(); ++k) {
     const JoinStep& step = block.steps[k];
     const RelationSet left_below = below_of(step.left);
-    std::vector<JoinKey> keys;
-    for (const std::size_t e : step.edges) {
-      // An edge has no orientation: the side whose relation is below the left input is the left
-      // key. With a composite input that is no longer "the relation this step adds", which is why
-      // each step carries the relations below it (ADR 0026's C5).
-      const JoinEdge& edge = block.edges[e];
-      const bool a_left = left_below.test(edge.a);
-      keys.push_back(JoinKey{.left = block.key_columns.at(a_left ? edge.a_key : edge.b_key),
-                             .right = block.key_columns.at(a_left ? edge.b_key : edge.a_key),
-                             .null_equal = edge.null_equal});
-    }
     below[k] = left_below | below_of(step.right);
     lowest[k] = std::min(lowest_of(step.left), lowest_of(step.right));
     // The residuals every one of whose relations is below this join, which no earlier one could
@@ -11592,7 +11727,7 @@ LogicalNodePtr Binder::CoreTree(std::size_t b) {
         .kind = JoinKind::kInner,
         .left = node_of(step.left),
         .right = node_of(step.right),
-        .keys = std::move(keys),
+        .keys = block.StepKeys(step, left_below),
         .residual = std::move(residual),
         .build = step.build,
         .order_source = step.order_source,
@@ -11600,10 +11735,6 @@ LogicalNodePtr Binder::CoreTree(std::size_t b) {
         .span = item.connector == sql::Connector::kFirst ? item.span : item.connector_span});
     if (auto* trace = options_.trace; trace != nullptr && trace->WantsDecision("join_step")) {
       const auto& join = std::get<JoinNode>(*built[k]);
-      const auto rows = [&](const JoinOperand& input) {
-        return input.step ? block.steps[input.index].estimate
-                          : block.stats[input.index].rows.value_or(-1);
-      };
       trace->Decision("binding", "join_step", TraceOutcome::kApplied,
                       step.edges.empty() ? "cross_product" : "keyed_join",
                       {{"join_block", b},
@@ -11611,8 +11742,8 @@ LogicalNodePtr Binder::CoreTree(std::size_t b) {
                        {"node_id", trace->NodeId(built[k])},
                        {"left_id", trace->NodeId(join.left)},
                        {"right_id", trace->NodeId(join.right)},
-                       {"left_rows", rows(step.left)},
-                       {"right_rows", rows(step.right)},
+                       {"left_rows", block.OperandRows(step.left)},
+                       {"right_rows", block.OperandRows(step.right)},
                        {"rows", step.estimate},
                        {"build_left", step.build == BuildSide::kLeft},
                        {"build_ratio", options_.build_side_ratio},

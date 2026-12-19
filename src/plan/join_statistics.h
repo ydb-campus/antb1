@@ -5,7 +5,9 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "antb1/common/int128.h"
@@ -78,8 +80,34 @@ struct ColumnEstimate {
   std::optional<int64_t> domain;
 };
 
+// The same physical lookup may occur under different aliases or in different join blocks.
+// Equalities are sorted by physical field and value. No occurrence-specific column IDs.
+struct OverlapLookup {
+  std::shared_ptr<Table> table;
+  int key;
+  std::vector<std::pair<int, Int128>> equalities;
+  bool operator==(const OverlapLookup&) const = default;
+};
+
+// Sorted, unique dimension keys. Each physical fact column needs one walk of its
+// footer ranges, including when those ranges turn out to be unusable.
+class OverlapSelection {
+ public:
+  explicit OverlapSelection(std::shared_ptr<arrow::Buffer> keys) : keys_(std::move(keys)) {}
+
+  struct ProbeEstimate {
+    std::optional<int64_t> rows;
+    std::string_view rejection;
+  };
+  [[nodiscard]] ProbeEstimate Estimate(const std::shared_ptr<Table>& table, int field,
+                                       int64_t parts);
+
+ private:
+  std::shared_ptr<arrow::Buffer> keys_;
+  std::unordered_map<std::shared_ptr<Table>, std::unordered_map<int, ProbeEstimate>> probes_;
+};
+
 // Reuse physical column statistics across aliases, binding and join search.
-// Predicates and plan column IDs belong to individual occurrences, never to the cache.
 class RowEstimates {
  public:
   explicit RowEstimates(PlannerTrace* trace = nullptr);
@@ -101,6 +129,10 @@ class RowEstimates {
   [[nodiscard]] OverlapScan ReserveOverlapScan(int64_t rows, int64_t parts, bool defer = false);
   [[nodiscard]] bool overlap_deferred() const { return overlap_deferred_; }
   [[nodiscard]] bool overlap_reserved() const { return overlap_parts_left_ < kOverlapParts; }
+  // Pointers to a selection remain valid until the next insertion.
+  [[nodiscard]] OverlapSelection* FindOverlap(const OverlapLookup& lookup);
+  [[nodiscard]] OverlapSelection* CacheOverlap(OverlapLookup lookup,
+                                               std::shared_ptr<arrow::Buffer> keys);
 
  private:
   PlannerTrace* trace_;
@@ -115,6 +147,8 @@ class RowEstimates {
   static constexpr int64_t kOverlapParts = 4;
   int64_t overlap_parts_left_ = kOverlapParts;
   bool overlap_deferred_ = false;
+  // At most kOverlapParts successful reads. Keep the budgeted buffer alive only for this bind.
+  std::vector<std::pair<OverlapLookup, OverlapSelection>> overlaps_;
 };
 
 // The distinct values a grouping of `columns` over `node` would produce -- the groups a
@@ -158,6 +192,10 @@ std::vector<std::optional<int64_t>> EachDistinctValues(const LogicalNode& node,
                                                        std::span<const ColumnId> columns,
                                                        std::span<ScanKeyDomain> sources = {},
                                                        PlannerTrace* trace = nullptr);
+
+// Whether the equality keys cover an entire distinct intersection on the indicated side.
+bool MatchesDistinctIntersection(const LogicalNode& input, std::span<const JoinKey> keys,
+                                 bool left);
 
 // The rows a plan's node outputs, estimated from footer row counts: a Scan's table's, one for an
 // ungrouped Aggregate and a RowCount, its input's for any other single-input node (an upper bound),

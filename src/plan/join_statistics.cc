@@ -17,6 +17,8 @@
 #include <variant>
 #include <vector>
 
+#include <arrow/buffer.h>
+
 #include "antb1/common/check.h"
 #include "antb1/common/int128.h"
 #include "antb1/common/narrow.h"
@@ -207,6 +209,53 @@ struct RowsOf {
 
 RowEstimates::RowEstimates(PlannerTrace* trace)
     : trace_(trace != nullptr && trace->WantsDecisions() ? trace : nullptr) {}
+
+OverlapSelection::ProbeEstimate OverlapSelection::Estimate(const std::shared_ptr<Table>& table,
+                                                           int field, int64_t parts) {
+  const auto [it, inserted] = probes_[table].try_emplace(field);
+  auto& result = it->second;
+  if (!inserted) {
+    return result;
+  }
+  const auto sorted = keys_->span_as<int64_t>();
+  Int128 estimated = 0;
+  for (int64_t part = 0; part < parts; ++part) {
+    const auto stats = table->part_stats(part, field);
+    if (!stats.has_value() || stats->null_count < 0 || stats->rows < stats->null_count) {
+      result.rejection = "invalid_probe_statistics";
+      return result;
+    }
+    if (stats->rows == stats->null_count) {
+      continue;
+    }
+    const auto min = stats->min.and_then(Int128ToInt64);
+    const auto max = stats->max.and_then(Int128ToInt64);
+    if (!min.has_value() || !max.has_value() || *max < *min) {
+      result.rejection = "invalid_probe_range";
+      return result;
+    }
+    const auto first = std::ranges::lower_bound(sorted, *min);
+    const auto last = std::ranges::upper_bound(first, sorted.end(), *max);
+    estimated +=
+        Int128{stats->rows - stats->null_count} * (last - first) / (Int128{*max} - *min + 1);
+  }
+  result.rows = Int128ToInt64(estimated);
+  return result;
+}
+
+OverlapSelection* RowEstimates::FindOverlap(const OverlapLookup& lookup) {
+  for (auto& [request, selection] : overlaps_) {
+    if (request == lookup) {
+      return &selection;
+    }
+  }
+  return nullptr;
+}
+
+OverlapSelection* RowEstimates::CacheOverlap(OverlapLookup lookup,
+                                             std::shared_ptr<arrow::Buffer> keys) {
+  return &overlaps_.emplace_back(std::move(lookup), std::move(keys)).second;
+}
 
 RowEstimates::OverlapScan RowEstimates::ReserveOverlapScan(int64_t rows, int64_t parts,
                                                            bool defer) {
@@ -636,6 +685,64 @@ std::optional<int64_t> RowEstimates::Rows(const LogicalNode& node) {
 
 std::optional<int64_t> EstimateRows(const LogicalNode& node, PlannerTrace* trace) {
   return RowEstimates{trace}.Rows(node);
+}
+
+bool MatchesDistinctIntersection(const LogicalNode& input, std::span<const JoinKey> keys,
+                                 bool left) {
+  // An INTERSECT row is unique on its whole tuple, including NULLs. Both ordinary
+  // and NULL-equal comparisons can match at most one such row. A projection can
+  // rename or reorder those keys, but a computed replacement can merge values.
+  const LogicalNode* node = &input;
+  std::vector<const ProjectNode*> projects;
+  for (;;) {
+    if (const auto* project = std::get_if<ProjectNode>(node)) {
+      projects.push_back(project);
+      node = project->input.get();
+    } else if (const auto* filter = std::get_if<FilterNode>(node)) {
+      node = filter->input.get();
+    } else if (const auto* compute = std::get_if<ComputeNode>(node)) {
+      // Compound filters append a computed predicate. Follow only unchanged
+      // column IDs through this layer, never an expression back to its inputs.
+      node = compute->input.get();
+    } else {
+      break;
+    }
+  }
+  const auto* set = std::get_if<SetOperationNode>(node);
+  if (set == nullptr || set->formula.empty() ||
+      set->formula.back().kind != SetTermKind::kIntersect || set->ids.empty() ||
+      set->ids.size() > keys.size() || set->columns.empty() ||
+      set->columns.front().size() != set->ids.size()) {
+    return false;
+  }
+
+  // Follow the compared ids back to the set. Counting comparisons would let two
+  // aliases of the same column stand in for a missing key.
+  std::unordered_map<ColumnId, LogicalType> compared;
+  for (const JoinKey& key : keys) {
+    if (key.left.type == key.right.type) {
+      const auto& column = left ? key.left : key.right;
+      compared.emplace(column.id, column.type);
+    }
+  }
+  for (const ProjectNode* project : projects) {
+    std::unordered_map<ColumnId, LogicalType> sources;
+    for (std::size_t i = 0; i < project->ids.size(); ++i) {
+      const auto match = compared.find(project->ids[i]);
+      const auto& column = project->columns[i];
+      if (match != compared.end() && match->second == column.type && column.id != kNoColumnId) {
+        sources.emplace(column.id, column.type);
+      }
+    }
+    compared = std::move(sources);
+  }
+  for (std::size_t i = 0; i < set->ids.size(); ++i) {
+    const auto match = compared.find(set->ids[i]);
+    if (match == compared.end() || match->second != set->columns.front()[i].type) {
+      return false;
+    }
+  }
+  return true;
 }
 
 namespace {

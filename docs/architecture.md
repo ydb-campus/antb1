@@ -133,10 +133,19 @@ Responsibilities:
   each decision. They follow the provisional plan through sharing trials, separately identifying
   blocked branches and branches left unvisited after fallback. The inventory never runs a search.
   See the [measurements](dphyp-comparison.md) and [benchmark counters](benchmarks.md#comparing-join-orders).
-  For a close hash-build decision in a fact-led join chain,
-  the binder can scan a small filtered dimension's key and predicate columns and compare the selected keys with
-  the fact row groups' footer ranges. Each bind allows up to 100,000 dimension rows and four dimension row groups
-  for this refinement ([ADR 0026](adr/0026-join-performance.md#bounded-build-side-refinement)).
+  In a fact-led join chain, the binder can refine a close hash-build decision or one that could reverse
+  because the dimension's key domain is wider than the fact's. It compares unique integer keys selected by
+  one to eight integer equalities with the fact row groups' footer ranges. Before requesting a read,
+  it checks whether matching every fact row could meet the twofold margin for a build switch. The binder
+  shrinks the key buffer to the selection and caches it by table, field and sorted equality conditions.
+  For each selection, it estimates overlap once per fact table and key column. The read budget from
+  [ADR 0026](adr/0026-join-performance.md#bounded-build-side-refinement) remains 100,000 dimension rows and
+  four dimension row groups per bind. When a build changes, the binder recomputes later estimates
+  in join order, applying each join's own selectivity.
+  An inner join matching the full tuple of an `INTERSECT DISTINCT` can produce at most one match per row
+  of the other input. The binder carries that bound through filters and direct column projections,
+  including filters that compute a predicate but preserve the key columns. It applies the bound
+  before estimating enclosing outer joins or deciding whether to push down semi joins.
   The logical plan (`logical_plan.h`; a `Join` and a
   `DependentJoin` have two inputs, a `UnionAll` ([ADR 0036](adr/0036-union-all.md)) and a `SetOperation` ([ADR
   0039](adr/0039-set-operations.md)) one or more, every other node at most one), the join kinds and their table of
