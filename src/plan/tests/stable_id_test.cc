@@ -430,9 +430,9 @@ TEST(StableIdTest, DuplicateTargetsRequireUniqueAnchorAndVerifiedInputPath) {
 }
 
 TEST(StableIdTest, OnlyTheRegisteredNameSurvivesPruningAndMetadataCountConversion) {
-  const auto table = testing::MakeCatalog().Find("ok");
-  Catalog catalog([table](const std::string&) { return table; });
-  ASSERT_TRUE(catalog.Register("items.parquet", table).ok());
+  const auto fixtures = testing::MakeCatalog();
+  Catalog catalog([&fixtures](const std::string&) { return fixtures.Find("ok"); });
+  ASSERT_TRUE(catalog.Register("items.parquet", fixtures.Find("ok")).ok());
   for (const std::string prefix : {"SELECT i16 FROM ", "SELECT COUNT(*) FROM "}) {
     SCOPED_TRACE(prefix);
     const auto path = testing::PlanSql(prefix + "'items.parquet'", catalog);
