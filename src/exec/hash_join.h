@@ -423,6 +423,8 @@ class HashJoinOperator final : public Operator {
   void UseGroupedLookup(int field) { grouped_lookup_ = field; }
   // The probe chain ends at a grouped compute that compacts only live input columns.
   void KeepDenseProbe() { keep_dense_probe_ = true; }
+  // The planner verified that only probe columns are needed above this lookup.
+  void AllowProbeMask() { allow_probe_mask_ = true; }
 
   // The next LEFT join prepares its build before this probe starts. Within a ready wave,
   // keep only probe rows with a positive quantity from either unique build.
@@ -506,6 +508,8 @@ class HashJoinOperator final : public Operator {
                                               std::span<const JoinMatches> matches) const;
   arrow::Result<Batch> NextFullJoinCounts(const FullJoinCounts& count_plan);
   arrow::Result<std::optional<Batch>> NextWindow();
+  [[nodiscard]] bool CanMaskProbe() const;
+  arrow::Result<std::optional<Batch>> NextProbeWindow();
   // The matched rows of a window with enough misses to justify copying the probe: NextWindow's
   // other half, which gathers the build for the whole window and masks the rest off (ADR 0026's
   // C8).
@@ -540,8 +544,8 @@ class HashJoinOperator final : public Operator {
   std::optional<std::pair<int64_t, int64_t>> NextRange(int64_t limit);
   // The probe batch's selection of rows [begin, begin + rows): nullptr when it selects every one,
   // nullopt when it selects none.
-  [[nodiscard]] std::optional<std::shared_ptr<arrow::BooleanArray>> SelectionOf(int64_t begin,
-                                                                                int64_t rows) const;
+  [[nodiscard]] arrow::Result<std::optional<std::shared_ptr<arrow::BooleanArray>>> SelectionOf(
+      int64_t begin, int64_t rows) const;
   // Whether row `row` of the current probe batch is selected (a NULL selection value is not).
   [[nodiscard]] bool Selected(int64_t row) const;
   // The next slots of the current probe batch, from (row_, taken_) on, at most batch_size_ (and
@@ -580,6 +584,7 @@ class HashJoinOperator final : public Operator {
                                              int64_t matched,
                                              const std::shared_ptr<arrow::Buffer>& values,
                                              const std::shared_ptr<arrow::Buffer>& mask);
+  arrow::Result<arrow::ArrayVector> LookupColumns(int field, std::shared_ptr<arrow::Array> values);
   // The build's columns of build_rows_[0, rows).
   template <bool kWithNulls>
   arrow::Result<arrow::ArrayVector> GatherBuild(int64_t rows) const {
@@ -617,7 +622,7 @@ class HashJoinOperator final : public Operator {
   EarlyQuantityMode early_quantity_mode_ = EarlyQuantityMode::kSample;
   std::optional<int> grouped_lookup_;
   GroupedLookupMode grouped_mode_ = GroupedLookupMode::kOrdinary;
-  arrow::ArrayVector grouped_placeholders_;
+  arrow::ArrayVector lookup_placeholders_;
   std::shared_ptr<arrow::Schema> schema_;
   plan::JoinKind kind_;  // the build's
   // A semi, anti or left join with residuals: the columns they read, the probe's, then the build's,
@@ -632,6 +637,8 @@ class HashJoinOperator final : public Operator {
   // before it releases the build (ADR 0037's OJ2).
   bool own_tail_ = false;
   bool keep_dense_probe_ = false;
+  bool allow_probe_mask_ = false;
+  bool mask_probe_ = false;
   bool bounded_consumer_ = false;
   bool tailing_ = false;  // its input ended and tail_rows_ is emitting
   std::optional<FullJoinCounts> full_counts_;

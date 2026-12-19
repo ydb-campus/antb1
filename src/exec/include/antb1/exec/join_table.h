@@ -434,6 +434,10 @@ class JoinTable {
   // The views of probe or build `keys` (one array per key) for KeysEqual.
   [[nodiscard]] std::vector<KeyView> ViewsOf(
       std::span<const std::shared_ptr<arrow::Array>> keys) const;
+  // Only for a unique direct lookup with ordinary equality. Write membership bits to
+  // the initially clear bitmap without producing build row references or match ranges.
+  arrow::Status DirectMatches(const arrow::Array& key, const arrow::BooleanArray* selection,
+                              std::uint8_t* bits, arrow::MemoryPool* pool) const;
   // Called by the grouped probe after checking that this is a unique direct BIGINT build
   // and its BIGINT payload has no NULLs. The value buffer has one slot per probe row and
   // the selection bitmap starts clear. Rejected payload slots are initialized to zero.

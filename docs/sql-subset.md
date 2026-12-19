@@ -2066,9 +2066,15 @@ with none of them beside it is a filter the run declined.
     of those rows found a match. A fully matched window keeps the probe columns in place.
     A window with misses can mask them or compact the matching rows
     ([ADR 0026](adr/0026-join-performance.md)).
-    `reused_key_rows` counts rows where the probe array also supplies the build key. This applies
-    to fully matched and compacted windows of an inner join on a single integer `=` condition
-    with unique build keys. Masked windows still gather the build key to preserve unmatched NULLs.
+    `reused_key_rows` counts matches where the probe array also supplies the build key. This includes
+    fully matched and compacted windows of an inner join on a single integer `=` condition
+    with unique build keys.
+  - When only probe columns are needed above a right-built inner join on a single `=` condition,
+    a unique direct lookup can keep a probe window in place if at least half the rows match.
+    `probe_mask_rows` counts matches in those windows, including full windows returned without
+    a selection.
+    The match bitmap also marks valid build keys. `probe_compact_rows` counts matches copied
+    from sparser windows of the same lookup. A row excluded by an earlier selection counts as a miss.
   - a `FULL JOIN` or a right-built `LEFT JOIN` with unique build keys and only equality conditions can probe
     a batch alongside its already materialized successors. Each batch in the wave contains at least 512 rows
     and fits one output batch. A left join finishes its wave before returning its first batch, so a subsequent

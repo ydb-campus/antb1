@@ -197,6 +197,52 @@ TEST_F(PhysicalPlannerTest, ReportsActualBuildRetentionAndInputSource) {
   }
 }
 
+TEST_F(PhysicalPlannerTest, AProbeMaskRequiresVerifiedProbeOnlyDemandAndUniqueKeys) {
+  const plan::BoundColumn probe_key{.id = ColumnId{1}, .name = "x"};
+  const plan::BoundColumn build_key{.id = ColumnId{2}, .name = "x"};
+  const plan::BoundColumn joined_key{.index = 1, .id = build_key.id, .name = "x"};
+  const plan::BoundColumn payload{.index = 2, .id = ColumnId{3}, .name = "y"};
+  const auto probe = Node(plan::ScanNode{.table = Table(), .fields = {0}, .ids = {probe_key.id}});
+  const auto scan = [&](const std::shared_ptr<MemoryTable>& table) {
+    return Node(
+        plan::ScanNode{.table = table, .fields = {0, 1}, .ids = {build_key.id, payload.id}});
+  };
+  // The first window matches two of four rows. The remaining windows match every row.
+  const auto unique = Node(plan::FilterNode{
+      .input = scan(Table()),
+      .predicates = {testing::Compare(build_key, plan::CompareOp::kGe, BigInt(2))}});
+  using Values = std::vector<std::optional<int64_t>>;
+  const auto check = [&](const plan::LogicalNodePtr& build, std::vector<ColumnId> demand,
+                         const plan::BoundColumn& output, const Values& expected, int64_t masked) {
+    const auto join = Node(plan::JoinNode{.left = probe,
+                                          .right = build,
+                                          .keys = {{.left = probe_key, .right = build_key}},
+                                          .needed_above = std::move(demand)});
+    const auto query =
+        PlanOf(Node(plan::ProjectNode{.input = join, .columns = {output}, .ids = {output.id}}));
+    ProfileNode profile;
+    auto op = BuildPhysicalPlan(query, &profile);
+    ASSERT_TRUE(op.ok()) << op.status();
+    ExecContext ctx{.batch_size = 4};
+    const auto result = Drain(**op, ctx);
+    ASSERT_TRUE(result.ok()) << result.status();
+    EXPECT_EQ(Int64Column(**result), expected);
+    const auto* hash = profile.Child(0)->Child(0);
+    ASSERT_EQ(hash->name(), "HashJoin");
+    const auto metrics = hash->metrics();
+    const auto found = std::ranges::find(metrics, "probe_mask_rows", &ProfileMetric::name);
+    EXPECT_EQ(found == metrics.end() ? 0 : found->value, masked);
+  };
+  const Values matches{2, 3, 4, 5, 6, 7, 8, 9};
+  const Values values{20, std::nullopt, 40, 50, std::nullopt, 70, 80, std::nullopt};
+  check(unique, {probe_key.id}, probe_key, matches, 8);
+  check(unique, {build_key.id}, joined_key, matches, 0);
+  check(unique, {payload.id}, payload, values, 0);
+  check(unique, {}, payload, values, 0);
+  check(unique, {probe_key.id, ColumnId{99}}, payload, values, 0);
+  check(scan(Repeated()), {probe_key.id}, probe_key, {1, 1, 2, 2, 2, 4}, 0);
+}
+
 TEST_F(PhysicalPlannerTest, ReportsFailureOnTheOperatorThatDeclinedConstruction) {
   const auto root = Node(plan::ScanNode{});
   ProfileNode profile(true);
