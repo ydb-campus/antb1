@@ -2055,6 +2055,11 @@ with none of them beside it is a filter the run declined.
     grouped producer. The producer uses a selection over the probe's existing columns and gathers
     only its BIGINT grouping key from the build. For a direct BIGINT lookup, `one_pass_lookup_rows`
     counts matches whose key and selection bit were produced during the probe.
+  - `GroupedFullJoinCounts` looks up the smaller set of grouped integer keys in the other side's
+    index for each partition. `group_lookup_rows` counts keys submitted for lookup, including
+    misses and keys containing NULL. Each partition contributes the smaller of its two group
+    counts. Counting NULLs on the indexed side can still read every stored key, even when the
+    other side is empty and the partition contributes zero lookups.
   - on the query's root, `shared` is time spent preparing shared sub-plans and `shared_rows` is
     the number of rows retained when sharing succeeds. The producer's operators are profiled as
     well and printed under the first `source=shared#N` scan; their rows and time are their own, not

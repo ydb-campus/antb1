@@ -1732,28 +1732,39 @@ arrow::Result<Batch> GroupedFullJoinCountsOperator::CountGroups() {
   const auto lanes = std::max(build_tables_->size(), probe_tables_->size());
   std::array<std::array<Int128, 4>, GroupTable::kPartitions> counts{};
   ANTB1_CHECK(lanes <= counts.size());
-  const auto probe_column = Narrow<std::size_t>(counts_.probe_key);
-  const auto build_column = Narrow<std::size_t>(counts_.build_key);
+  // Both sides have an index on the same unique key. Keep each side's presence column and
+  // NULL count together so the lookup direction does not change the meaning of the masks.
+  struct Side {
+    std::unique_ptr<GroupTable> table;
+    const Operator& input;
+    int presence_key;
+    int64_t nulls = 0;
+
+    [[nodiscard]] int64_t rows() const { return table ? table->num_groups() : 0; }
+  };
   ARROW_RETURN_NOT_OK(ForEach(ctx_->executor, lanes, [&](std::size_t lane) -> arrow::Status {
     const ProfileTimer timer(profile(), "group_lookup");
-    auto build = build_tables_->empty() ? nullptr : std::move((*build_tables_)[lane]);
-    auto probe = probe_tables_->empty() ? nullptr : std::move((*probe_tables_)[lane]);
-    const int64_t build_rows = build ? build->num_groups() : 0;
-    const int64_t probe_rows = probe ? probe->num_groups() : 0;
-    const int64_t build_nulls = build ? build->KeyNulls(build_column) : 0;
-    int64_t probe_nulls = 0;
+    Side build{.table = build_tables_->empty() ? nullptr : std::move((*build_tables_)[lane]),
+               .input = *build_,
+               .presence_key = counts_.build_key};
+    Side probe{.table = probe_tables_->empty() ? nullptr : std::move((*probe_tables_)[lane]),
+               .input = *probe_,
+               .presence_key = counts_.probe_key};
+    const bool scan_build = build.rows() < probe.rows();
+    auto& scan = scan_build ? build : probe;
+    auto& index = scan_build ? probe : build;
+    if (index.table) {
+      index.nulls = index.table->KeyNulls(Narrow<std::size_t>(index.presence_key));
+    }
     int64_t matched = 0;
-    if (build_rows == 0) {
-      probe_nulls = probe ? probe->KeyNulls(probe_column) : 0;
-    } else if (probe_rows != 0) {
+    if (scan.rows() != 0) {
       while (true) {
-        ARROW_ASSIGN_OR_RAISE(auto rows, probe->NextChunk(probe_->output_schema()));
+        ARROW_ASSIGN_OR_RAISE(auto rows, scan.table->NextChunk(scan.input.output_schema()));
         if (rows == nullptr) {
           break;
         }
-        // The partitioned layout keeps probe keys in the table until it emits a chunk.
-        probe_nulls += rows->column(Narrow<int>(probe_column))->null_count();
-        ARROW_ASSIGN_OR_RAISE(auto ids, build->LookupOutputKeys(*rows));
+        scan.nulls += rows->column(scan.presence_key)->null_count();
+        ARROW_ASSIGN_OR_RAISE(auto ids, index.table->LookupOutputKeys(*rows));
         if (std::ranges::none_of(rows->columns(),
                                  [](const auto& column) { return column->null_count() != 0; })) {
           matched += ids->length() - ids->null_count();
@@ -1768,10 +1779,12 @@ arrow::Result<Batch> GroupedFullJoinCountsOperator::CountGroups() {
           }
         }
       }
+      if (profile() != nullptr) {
+        profile()->Add("group_lookup_rows", MetricUnit::kCount, scan.rows());
+      }
     }
-    // Both sides are unique on the whole key: no two matching rows share a build group.
-    counts[lane] = {Int128{build_nulls} + probe_nulls, probe_rows - probe_nulls - matched,
-                    build_rows - build_nulls - matched, matched};
+    counts[lane] = {Int128{build.nulls} + probe.nulls, probe.rows() - probe.nulls - matched,
+                    build.rows() - build.nulls - matched, matched};
     return arrow::Status::OK();
   }));
   std::array<Int128, 4> totals{};

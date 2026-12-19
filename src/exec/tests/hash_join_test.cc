@@ -34,6 +34,7 @@
 #include <vector>
 
 #include <arrow/api.h>
+#include <arrow/compute/exec.h>
 #include <arrow/util/thread_pool.h>
 #include <gtest/gtest.h>
 
@@ -56,6 +57,7 @@
 #include "antb1/sql/parser.h"
 
 #include "../gather.h"
+#include "../group_table.h"
 #include "../part_operators.h"
 #include "exec_test_util.h"
 #include "runtime_choice.h"
@@ -4423,6 +4425,73 @@ TEST_F(HashJoinPlanTest, FullJoinCountsMatchesMaterializedCompositeJoin) {
   EXPECT_TRUE(HasChoice(rejected_profile, "keep_build", "fixed_side"));
   ASSERT_FALSE(rejected.ok());
   EXPECT_TRUE(rejected.status().message().contains("FULL hash join that builds on its left input"));
+}
+
+TEST_F(HashJoinPlanTest, GroupedFullJoinCountsLooksUpTheSmallerSideOfEachPartition) {
+  using Sizes = std::array<int64_t, GroupTable::kPartitions>;
+  const auto table = [](int64_t first, Sizes& sizes) {
+    std::vector<std::optional<int64_t>> x;
+    std::vector<std::optional<int64_t>> y;
+    for (int64_t i = first; i < first + 96; ++i) {
+      x.push_back(i % 8 == 0 ? std::nullopt : std::optional(i));
+      y.push_back(i % 8 == 1 || i % 8 == 2 ? std::nullopt : std::optional(i));
+    }
+    // The pairs in one batch are distinct. Repeat the batch in another part so the
+    // lookup count measures merged groups, including the ones with a NULL in either key.
+    const auto schema = Int64Schema({"x", "y"});
+    const auto batch = BatchOf(schema, {Int64s(x), Int64s(y)});
+    const auto hashes = KeyHashes(arrow::compute::ExecBatch(*batch)).ValueOrDie();
+    for (const auto hash : hashes) {
+      ++sizes[hash & (GroupTable::kPartitions - 1)];
+    }
+    return std::make_shared<MemoryTable>(schema, arrow::RecordBatchVector{batch, batch}, true);
+  };
+  Sizes left{};
+  Sizes right{};
+  plan::Catalog catalog;
+  ASSERT_TRUE(catalog.Register("a", table(0, left)).ok());
+  ASSERT_TRUE(catalog.Register("b", table(32, right)).ok());
+  int64_t expected = 0;
+  int64_t left_in_shared = 0;
+  int64_t right_in_shared = 0;
+  for (std::size_t i = 0; i < left.size(); ++i) {
+    if (left[i] > 0 && right[i] > 0) {
+      expected += std::min(left[i], right[i]);
+      left_in_shared += left[i];
+      right_in_shared += right[i];
+    }
+  }
+  ASSERT_LT(expected, left_in_shared);
+  ASSERT_LT(expected, right_in_shared);
+
+  // The two presence tests refer to different key positions even when lookup reverses.
+  const auto run = [&](std::string_view extra,
+                       ProfileNode& profile) -> arrow::Result<std::shared_ptr<arrow::Table>> {
+    const auto parsed = sql::Parse(
+        std::format("SELECT SUM(CASE WHEN l.x IS NULL THEN 1 ELSE 0 END), "
+                    "SUM(CASE WHEN r.y IS NULL THEN 1 ELSE 0 END), "
+                    "SUM(CASE WHEN l.x IS NOT NULL AND r.y IS NOT NULL THEN 1 ELSE 0 END){} "
+                    "FROM (SELECT x,y FROM a GROUP BY x,y) l FULL JOIN "
+                    "(SELECT x,y FROM b GROUP BY x,y) r ON l.x=r.x AND l.y=r.y",
+                    extra));
+    if (!parsed) {
+      return arrow::Status::Invalid("failed to parse grouped full join");
+    }
+    ARROW_ASSIGN_OR_RAISE(const auto plan, plan::BindAndOptimize(*parsed, catalog));
+    return RunPlan(plan, ContextOf(nullptr), &profile);
+  };
+  ProfileNode profile;
+  const auto actual = run("", profile);
+  ASSERT_TRUE(actual.ok()) << actual.status();
+  EXPECT_EQ(profile.name(), "GroupedFullJoinCounts");
+  EXPECT_EQ(MetricOf(profile, "group_lookup_rows"), expected);
+  ProfileNode control;
+  const auto reference = run(", COUNT(*)", control);
+  ASSERT_TRUE(reference.ok()) << reference.status();
+  EXPECT_EQ(control.name(), "ScalarAggregate");
+  for (int i = 0; i < 3; ++i) {
+    EXPECT_TRUE((*actual)->column(i)->Equals((*reference)->column(i))) << i;
+  }
 }
 
 TEST_F(HashJoinPlanTest, GroupedFullJoinCountsRetriesAfterBuildingItsGroups) {
