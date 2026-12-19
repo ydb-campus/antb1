@@ -271,6 +271,7 @@ class ProbeRowFilterTest : public SessionTest {
     // The wide key span requires a hashed build. The first probe part has one match
     // and many misses for D1. The second lies outside the build interval for D2.
     std::vector<int64_t> probe;
+    probe.reserve(512);
     for (int64_t row = 0; row < 512; ++row) {
       probe.push_back(row < 256 ? row : row + 2'000'000'000);
     }

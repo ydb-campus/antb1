@@ -341,7 +341,7 @@ TEST(PartSchedulerTest, OnlyOpenedUnprunedScansEnterTheTaskJournal) {
   const auto task = [&](int64_t part, const std::atomic<bool>& stop,
                         PartReads& reads) -> arrow::Result<int64_t> {
     ARROW_RETURN_NOT_OK(RunPart(pipeline, part, {}, stop, reads,
-                                [](Batch) -> arrow::Result<bool> { return true; }));
+                                [](const Batch&) -> arrow::Result<bool> { return true; }));
     EXPECT_FALSE(flag->load());  // even a successful scan still waits for acceptance
     return part;
   };
