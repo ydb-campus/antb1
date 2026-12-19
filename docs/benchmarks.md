@@ -355,6 +355,13 @@ stderr. The measured interval includes resolution and execution. Formatting knob
 after the timer stops. A duplicate target or a strict verdict failure ends the run without publishing
 partial benchmark JSON. Strict mode preserves an earlier query failure's exit code.
 
+### Comparing runtime knobs
+
+The [probe filter comparison](probe-filter-comparison.md) uses
+[`tools/knob_bench.py`](../tools/knob_bench.py) to compare `auto` and `off` on one static package.
+It checks each answer against the default run and measures the global switch and each eligible
+join separately. Run it on a quiet machine with fixed inputs. Keep its JSON local.
+
 ### Comparing join orders
 
 See the [DPhyp comparison](dphyp-comparison.md) for measurements, limits and the default decision.
@@ -816,7 +823,7 @@ pair for that lookup, down from 1,047,553 pairs before the restrictions.
 
 ## Queries derived from TPC-H
 
-No benchmark runs them yet. When one does, it uses the static build, and its numbers (per-query seconds and their
+Local comparisons use the static build. Their numbers (per-query seconds and their
 geometric mean) may be published like the ClickBench timings, but never as TPC-H Benchmark results: no TPC metrics
 (QphH, QppH, QthH, $/kQphH), no comparison with official TPC results, the deviations and the machine listed, and next
 to them this disclaimer ([ADR 0006](adr/0006-test-strategy-and-data-policy.md)): "This workload is derived from the
