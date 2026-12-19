@@ -1953,12 +1953,12 @@ void CheckLocalGroupLayouts(arrow::internal::Executor* pool) {
   const std::vector<plan::AggregateCall> calls = {
       {.kind = plan::AggKind::kCountStar, .arg = {}, .type = LogicalType::kBigInt},
       {.kind = plan::AggKind::kSum, .arg = v, .type = LogicalType::kHugeInt}};
-  const PartPipeline pipeline = [table,
-                                 g](int64_t part) -> arrow::Result<std::unique_ptr<Operator>> {
+  const PartPipeline pipeline =
+      [table, group = g](int64_t part) -> arrow::Result<std::unique_ptr<Operator>> {
     auto scan = std::make_unique<TableScanOperator>(table, std::vector<int>{0, 1, 2, 3}, part);
     return std::make_unique<FilterOperator>(
         std::move(scan),
-        std::vector<plan::Predicate>{testing::Compare(g, plan::CompareOp::kGe, BigInt(4))});
+        std::vector<plan::Predicate>{testing::Compare(group, plan::CompareOp::kGe, BigInt(4))});
   };
   struct Case {
     std::vector<plan::BoundColumn> keys;

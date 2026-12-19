@@ -312,9 +312,17 @@ only on `s`, `i`, the tables and the supported features, so a single case reprod
 - `pixi run diff-random` runs 2000 queries with a random seed, printed first. `ANTB1_DIFF_SEED` and
   `ANTB1_DIFF_COUNT` set the seed and the count. Extra arguments go to `antb1-slt diff`: `--list` prints the queries
   without running them, `--table NAME` restricts the tables, `--target-percent P` sets the share of queries that
-  sample the full target grammar, and `--shard K/N` runs only the queries whose index is K - 1 modulo N.
+  sample the full target grammar, and `--shard K/N` runs or lists only the queries whose index is K - 1 modulo N.
+  `ANTB1_DIFF_ONLY` selects one original index regardless of the count or shard.
   `--join-order` selects the antb1 search for both the main session and the `--same-as-threads` session.
-  The short reproduction command preserves an explicit `dpccp`, `dphyp` or `greedy` selection.
+  The short reproduction command preserves table selection, target percentage, join search, thread and
+  batch settings, and the knob check.
+- By default `pixi run diff-random` replays each answer that passed the DuckDB check with
+  `probe_row_filter=off`, `metadata_count=off` or both. The seed and case index select the settings.
+  The two antb1 answers must have identical types and canonical rows in the same order. A replay error
+  fails the case. The summary gives applied/requested counts and the first case that read each setting.
+  Use `--no-perturb-knobs` for the original single antb1 configuration. The underlying `antb1-slt diff`
+  command enables the extra run with `--perturb-knobs`, so the fixed CTest suites keep their usual workload.
 - Most queries use only the features declared in `tests/slt/supported_features.h`; for them an antb1 `Unsupported`
   answer is a failure. The rest sample the whole target grammar of [sql-subset.md](sql-subset.md#grammar):
   there an `Unsupported` answer is counted per missing feature and reported, not a failure.
@@ -333,8 +341,9 @@ ANTB1_DIFF_SEED=7 pixi run diff-random --join-order dpccp
 ANTB1_DIFF_SEED=7 pixi run diff-random --join-order dphyp
 ```
 
-The reproduction holds while `tests/slt/supported_features.h`, the generator and the tables are unchanged. Once
-the bug is fixed, add the query to an `.slt` file (with `pixi run slt-complete`) so that it stays covered. A run over
+The reproduction holds while `tests/slt/supported_features.h`, the generator, the tables and the eligible
+knob registry are unchanged. Once the bug is fixed, add the query to an `.slt` file
+(with `pixi run slt-complete`) so that it stays covered. A run over
 another tables file prints its own command line with `--only <case>` instead of the `pixi run diff-random` line.
 
 ## Stored answers

@@ -389,14 +389,15 @@ TEST_F(DeferredDimensionGuardTest, RetriesAFailedCombinedConsumerBeforeDroppingD
       return input;
     };
     std::vector<SharedBuild> producers;
-    producers.push_back({.table = std::make_shared<MaterializedTable>(scan.table->schema()),
-                         .make_producer = [scan] -> arrow::Result<std::unique_ptr<Operator>> {
-                           if (scan.table_name == "producer failure") {
-                             return arrow::Status::OutOfMemory("combined producer refused");
-                           }
-                           return std::make_unique<TableScanOperator>(scan.table, scan.fields);
-                         },
-                         .join_filter = CombinedJoinFilter::kUnchangedBuild});
+    producers.push_back(
+        {.table = std::make_shared<MaterializedTable>(scan.table->schema()),
+         .make_producer = [source = scan] -> arrow::Result<std::unique_ptr<Operator>> {
+           if (source.table_name == "producer failure") {
+             return arrow::Status::OutOfMemory("combined producer refused");
+           }
+           return std::make_unique<TableScanOperator>(source.table, source.fields);
+         },
+         .join_filter = CombinedJoinFilter::kUnchangedBuild});
     auto op = std::make_unique<SharedBuildsOperator>(fail_after_prefix(profile),
                                                      std::move(producers), fail_after_prefix);
     op->set_profile(profile);
@@ -552,7 +553,7 @@ TEST_F(DeferredDimensionGuardTest, EmptyJoinedResultDiscardsUnusedProducerScans)
                          .join_filter = CombinedJoinFilter::kUnchangedBuild});
     return std::make_unique<SharedBuildsOperator>(
         std::move(inner), std::move(producers),
-        [plan](ProfileNode* fallback) { return BuildPhysicalPlan(plan, fallback); });
+        [retry = plan](ProfileNode* fallback) { return BuildPhysicalPlan(retry, fallback); });
   };
   ProfileNode profile(true);
   const auto op = MakeDeferredDimensionJoin(joined, joined, &profile, BuildPhysicalPlan, candidate);

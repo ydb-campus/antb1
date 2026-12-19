@@ -189,10 +189,25 @@ ClickBench runner check the same way (`CompareQueryAnswers`). The column types m
   of 2026-11-02). Such cases are counted in a `NOTE`; one that no retry answers fails as a DuckDB bug.
 - A failure prints the seed, the case index, the features, the SQL, at most 5 differing rows and the repro.
 
+`pixi run diff-random` passes `--perturb-knobs` to `antb1-slt diff` by default. After a successful
+oracle comparison, the harness runs the same SQL in one extra antb1 configuration selected by
+seed and original case index. It disables one global switch or both together
+([ADR 0031](../../docs/adr/0031-runtime-knobs.md#k5-implementation)).
+The harness compares the antb1 answers byte for byte before sorting, including NULLs and type names.
+This keeps DuckDB's tie and tolerance rules separate. The failure line identifies the settings.
+Row mismatches show the baseline and replay in execution order. With `--redact`, the report
+gives row counts, the first differing index and both hashes instead of row values.
+The summary counts queries for which the retained plan or execution read each setting, alongside
+the number requested. An unread setting is expected when the query lacks an eligible site.
+Use the first applied case with `ANTB1_DIFF_ONLY` to inspect one such decision. A single case
+opens just the selected replay configuration. `--list` uses the same case selection as execution,
+including `--shard` and the single-case override.
+
 ```bash
 pixi run diff-random                                    # 2000 queries, random seed (printed first)
 ANTB1_DIFF_SEED=7 ANTB1_DIFF_COUNT=20000 pixi run diff-random
 ANTB1_DIFF_SEED=7 ANTB1_DIFF_ONLY=1234 pixi run diff-random  # one case
+ANTB1_DIFF_SEED=7 pixi run diff-random --no-perturb-knobs   # same SQL, baseline only
 pixi run diff-random --list --target-percent 100        # print generated queries, run nothing
 ```
 

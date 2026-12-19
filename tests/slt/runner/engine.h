@@ -7,6 +7,7 @@
 #include <string_view>
 #include <vector>
 
+#include "antb1/common/knobs.h"
 #include "antb1/common/source_span.h"
 
 // The engines antb1-slt runs records on (antb1 through engine::Session, DuckDB through its C API).
@@ -32,6 +33,8 @@ struct ResultSet {
   // (engine::QueryResult::peak_memory) and its own seconds (parsing, binding and execution).
   std::optional<int64_t> peak_memory;
   std::optional<double> engine_seconds;
+  // antb1 only, for diff: settings read by the retained plan and successful execution.
+  std::vector<KnobId> applied_knobs;
 };
 
 struct EngineError {
