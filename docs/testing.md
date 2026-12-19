@@ -312,7 +312,8 @@ only on `s`, `i`, the tables and the supported features, so a single case reprod
 - `pixi run diff-random` runs 2000 queries with a random seed, printed first. `ANTB1_DIFF_SEED` and
   `ANTB1_DIFF_COUNT` set the seed and the count. Extra arguments go to `antb1-slt diff`: `--list` prints the queries
   without running them, `--table NAME` restricts the tables, `--target-percent P` sets the share of queries that
-  sample the full target grammar, and `--shard K/N` runs only the queries whose index is K - 1 modulo N.
+  sample the full target grammar, and `--shard K/N` runs or lists only the queries whose index is K - 1 modulo N.
+  `ANTB1_DIFF_ONLY` selects one original index regardless of the count or shard.
   `--join-order` selects the antb1 search for both the main session and the `--same-as-threads` session.
   The short reproduction command preserves table selection, target percentage, join search, thread and
   batch settings, and the knob check.

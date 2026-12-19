@@ -34,6 +34,7 @@ class Antb1Engine final : public Engine {
       std::span<const KnobId> disabled = {});
 
   [[nodiscard]] std::string_view name() const override { return "antb1"; }
+  [[nodiscard]] const std::vector<std::string>& knobs() const { return session_->options().knobs; }
   ExecResult Execute(const std::string& sql) override;
 
  private:

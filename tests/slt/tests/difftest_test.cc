@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <format>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -19,6 +20,7 @@
 
 #include "engine.h"
 #include "query_gen.h"
+#include "sha256.h"
 #include "supported_features.h"
 
 namespace antb1::slt {
@@ -313,7 +315,7 @@ TEST(RunDiff, TheRetryThatAnsweredAnswersTheFurtherQueries) {
 
 TEST(RunDiff, KnobDrawsReplayTheSameSqlAndSettingsAcrossShardsAndOnly) {
   const auto gen = Generator(0);
-  const auto sets = DiffKnobSets();
+  const auto sets = DiffOptions{.count = 8}.KnobSets(gen);
   constexpr auto kProbe = KnobId::kProbeRowFilter;
   constexpr auto kCount = KnobId::kMetadataCount;
   ASSERT_EQ(sets, (std::vector<std::vector<KnobId>>{{kProbe}, {kCount}, {kProbe, kCount}}));
@@ -342,10 +344,13 @@ TEST(RunDiff, KnobDrawsReplayTheSameSqlAndSettingsAcrossShardsAndOnly) {
     return result;
   };
   const DiffRun all = run({.count = 8});
-  EXPECT_EQ(draws, (std::vector<std::size_t>{2, 2, 2, 1, 2, 1, 0, 2}));
+  ASSERT_EQ(draws, (std::vector<std::size_t>{2, 2, 2, 1, 2, 1, 0, 2}));
   ASSERT_EQ(statements.size(), 8U);
   for (std::size_t i = 0; i < statements.size(); ++i) {
     EXPECT_EQ(statements[i], gen.Generate(i).sql);
+    const auto selected = DiffOptions{.only = i}.KnobSets(gen);
+    ASSERT_EQ(selected.size(), 1U);
+    EXPECT_EQ(selected.front(), sets[draws[i]]);
   }
   EXPECT_TRUE(
       all.out.contains("knob replays=8 (applied/requested) probe_row_filter=0/6 "
@@ -359,6 +364,38 @@ TEST(RunDiff, KnobDrawsReplayTheSameSqlAndSettingsAcrossShardsAndOnly) {
   const auto other = QueryGenerator::Make(Tables(), 7, gen.options());
   ASSERT_TRUE(other.has_value());
   EXPECT_EQ(other->KnobVariantIndex(6, sets.size()), 2U);
+}
+
+TEST(RunDiff, SingleCaseReplayIncludesTheLargestIndex) {
+  const auto gen = Generator(0);
+  constexpr auto kLast = std::numeric_limits<uint64_t>::max();
+  DiffOptions options{.only = kLast, .shard_index = 0, .shard_count = 2};
+  const auto sets = options.KnobSets(gen);
+  ASSERT_EQ(sets.size(), 1U);
+  const auto all = DiffOptions{.count = 8}.KnobSets(gen);
+  ASSERT_FALSE(all.empty());
+  EXPECT_EQ(sets.front(), all[gen.KnobVariantIndex(kLast, all.size())]);
+  const KnobVariant variant{
+      .disabled = sets.front(),
+      .engine = std::make_unique<ScriptedEngine>("antb1", [&](const std::string& sql) {
+        EXPECT_EQ(sql, gen.Generate(kLast).sql);
+        return Ints({"13"});
+      })};
+  options.knob_variants = {&variant, 1};
+  const DiffRun run = Diff(gen, GoodAntb1, Oracle, options);
+  EXPECT_EQ(run.stats.queries, 1U);
+  EXPECT_EQ(run.stats.knob_replays, 1U);
+  EXPECT_EQ(run.stats.failed, 1U);
+  EXPECT_TRUE(run.out.contains(std::format("ANTB1_DIFF_ONLY={}", kLast))) << run.out;
+}
+
+TEST(RunDiff, SmallShardsPrepareOnlyTheNeededVariants) {
+  const auto gen = Generator(0);
+  const DiffOptions singleton{.count = 4, .shard_index = 3, .shard_count = 4};
+  EXPECT_EQ(singleton.KnobSets(gen), DiffOptions{.only = 3}.KnobSets(gen));
+  const DiffOptions empty{.count = 3, .shard_index = 3, .shard_count = 4};
+  EXPECT_TRUE(empty.KnobSets(gen).empty());
+  EXPECT_TRUE(empty.CaseIndices().empty());
 }
 
 TEST(RunDiff, KnobDifferencesFailEvenForUnreadSettingsAndRespectRedaction) {
@@ -377,10 +414,17 @@ TEST(RunDiff, KnobDifferencesFailEvenForUnreadSettingsAndRespectRedaction) {
     EXPECT_FALSE(r.out.contains("987654"));
     return r.out;
   };
-  EXPECT_TRUE(run(Ints({"987654"})).contains("row 0 differs"));
+  const auto changed = run(Ints({"987654"}));
+  EXPECT_TRUE(changed.contains("row 0 differs"));
+  EXPECT_TRUE(changed.contains("rows: baseline 1, replay 1; first differing row: 0"));
+  EXPECT_TRUE(changed.contains("sha256: baseline " + Sha256Hex("12\n")));
+  EXPECT_TRUE(changed.contains("replay   " + Sha256Hex("987654\n")));
+  EXPECT_TRUE(
+      run(Ints({"12", "987654"})).contains("rows: baseline 1, replay 2; first differing row: 1"));
   auto different_type = Ints({"12"});
   different_type.type_names = {"INTEGER"};
-  EXPECT_TRUE(run(different_type).contains("other column types"));
+  EXPECT_TRUE(
+      run(different_type).contains("other column types: baseline I (BIGINT), replay I (INTEGER)"));
   EXPECT_TRUE(run(std::unexpected(EngineError{.kind = "execution", .message = "987654"}))
                   .contains("only this run failed"));
 }
@@ -400,6 +444,26 @@ TEST(RunDiff, KnobReplayUsesExactAntb1OrderBeforeOracleSorting) {
   const DiffRun r = Diff(*gen, forward, reverse, {.count = 1, .knob_variants = {&variant, 1}});
   EXPECT_EQ(r.stats.failed, 1U) << r.out;
   EXPECT_TRUE(r.out.contains("metadata_count=off: row 0 differs")) << r.out;
+  EXPECT_TRUE(r.out.contains("row 0: baseline 1\n")) << r.out;
+  EXPECT_TRUE(r.out.contains("replay   2\n")) << r.out;
+  EXPECT_TRUE(r.out.contains("row 1: baseline 2\n")) << r.out;
+}
+
+TEST(RunDiff, KnobReplayShowsRealDifferencesWithinTheOracleTolerance) {
+  const auto baseline = [](const std::string&) {
+    return ResultSet{.classes = {ColumnClass::kReal}, .type_names = {"DOUBLE"}, .rows = {{"1"}}};
+  };
+  const auto near = [](const std::string&) {
+    return ResultSet{
+        .classes = {ColumnClass::kReal}, .type_names = {"DOUBLE"}, .rows = {{"1.00000000001"}}};
+  };
+  const KnobVariant variant{.disabled = {KnobId::kMetadataCount},
+                            .engine = std::make_unique<ScriptedEngine>("antb1", near)};
+  const auto r = Diff(Generator(0), baseline, near, {.count = 1, .knob_variants = {&variant, 1}});
+  EXPECT_EQ(r.stats.failed, 1U) << r.out;
+  EXPECT_EQ(r.stats.knob_replays, 1U);
+  EXPECT_TRUE(r.out.contains("row 0: baseline 1\n")) << r.out;
+  EXPECT_TRUE(r.out.contains("replay   1.00000000001\n")) << r.out;
 }
 
 TEST(RunDiff, OnlyOracleCheckedAnswersAreReplayedAndReplayErrorsAlwaysFail) {

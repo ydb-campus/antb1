@@ -1,5 +1,7 @@
 #include "antb1_engine.h"
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
@@ -19,7 +21,6 @@
 #include "antb1/engine/session.h"
 #include "antb1/plan/types.h"
 
-#include "difftest.h"
 #include "engine.h"
 #include "tables.h"
 
@@ -111,8 +112,13 @@ TEST(ToResultSet, ColumnCountDiffersFromTheTypes) {
 }
 
 TEST(Antb1EngineTest, ReportsOnlyKnobsAppliedToThisAnswer) {
-  const auto dir = std::filesystem::path(::testing::TempDir()) / "antb1_slt_knobs";
-  std::filesystem::create_directories(dir);
+  // Own the directory we remove, even with concurrent builds using the same TempDir.
+  std::filesystem::path dir;
+  std::size_t suffix = 0;
+  do {
+    dir = std::filesystem::path(::testing::TempDir()) /
+          ("antb1_slt_knobs_" + std::to_string(suffix++));
+  } while (!std::filesystem::create_directory(dir));
   std::vector<TableDef> tables;
   const auto write = [&](const std::string& name, const std::vector<I>& keys) {
     const auto path = (dir / (name + ".parquet")).string();
@@ -132,11 +138,19 @@ TEST(Antb1EngineTest, ReportsOnlyKnobsAppliedToThisAnswer) {
   ASSERT_NO_FATAL_FAILURE(write("dim", {0, 1'000'000'000}));
 
   const auto baseline = Antb1Engine::Make(tables);
-  const auto sets = DiffKnobSets();
-  ASSERT_FALSE(sets.empty());
-  const auto disabled = Antb1Engine::Make(tables, {}, sets.back());
+  constexpr std::array kBoth{KnobId::kProbeRowFilter, KnobId::kMetadataCount};
+  const auto disabled = Antb1Engine::Make(tables, {}, kBoth);
   ASSERT_TRUE(baseline.has_value()) << baseline.error();
   ASSERT_TRUE(disabled.has_value()) << disabled.error();
+  // Both auto and off can report an applied read. Check the actual overrides too.
+  EXPECT_TRUE((*baseline)->knobs().empty());
+  EXPECT_EQ((*disabled)->knobs(),
+            (std::vector<std::string>{"probe_row_filter=off", "metadata_count=off"}));
+  for (const auto id : kBoth) {
+    const auto single = Antb1Engine::Make(tables, {}, std::array{id});
+    ASSERT_TRUE(single.has_value()) << single.error();
+    EXPECT_EQ((*single)->knobs(), (std::vector<std::string>{std::string(KnobName(id)) + "=off"}));
+  }
   const auto check = [&](const std::string& sql, const std::vector<KnobId>& applied) {
     SCOPED_TRACE(sql);
     const auto expected = (*baseline)->Execute(sql);

@@ -12,8 +12,10 @@
 #include <vector>
 
 #include "antb1/common/knobs.h"
+#include "antb1/common/narrow.h"
 
 #include "antb1_engine.h"
+#include "canonical.h"
 #include "engine.h"
 #include "ordered_compare.h"
 #include "query_gen.h"
@@ -22,8 +24,12 @@
 
 namespace antb1::slt {
 
-std::vector<std::vector<KnobId>> DiffKnobSets() {
+std::vector<std::vector<KnobId>> DiffOptions::KnobSets(const QueryGenerator& generator) const {
   std::vector<std::vector<KnobId>> sets;
+  const auto indices = CaseIndices();
+  if (indices.empty()) {
+    return sets;
+  }
   std::vector<KnobId> together;
   for (const auto& knob : KnobRegistry()) {
     if (knob.type == KnobType::kSwitch && knob.default_value == KnobValue::kAuto &&
@@ -34,6 +40,9 @@ std::vector<std::vector<KnobId>> DiffKnobSets() {
   }
   if (together.size() > 1) {
     sets.push_back(std::move(together));
+  }
+  if (indices.size() == 1 && sets.size() > 1) {
+    return {sets[generator.KnobVariantIndex(indices.front(), sets.size())]};
   }
   return sets;
 }
@@ -47,10 +56,11 @@ constexpr std::size_t kMaxListedCases = 5;
 struct CaseResult {
   Outcome outcome = Outcome::kCompared;
   Discrepancy failure;
+  SideLabels labels;
 };
 
-CaseResult Fail(Discrepancy d) {
-  return CaseResult{.outcome = Outcome::kFailed, .failure = std::move(d)};
+CaseResult Fail(Discrepancy d, SideLabels labels = {}) {
+  return CaseResult{.outcome = Outcome::kFailed, .failure = std::move(d), .labels = labels};
 }
 
 // The oracle of one case: `oracle`, until a query fails with a DuckDB internal error
@@ -123,11 +133,23 @@ CaseResult CheckKnobs(const GeneratedQuery& q, const ExecResult& baseline,
     for (const auto id : variant.disabled) {
       settings += std::format("{}{}=off", settings.empty() ? "" : ", ", KnobName(id));
     }
-    const auto what = std::format("antb1 differs from baseline with {}: {}", settings, *difference);
+    auto what = std::format("antb1 differs from baseline with {}: {}", settings, *difference);
     if (!replay) {
-      return Fail(ErrorDiscrepancy(what, replay.error()));
+      return Fail(ErrorDiscrepancy(std::move(what), replay.error()));
     }
-    return Fail(Discrepancy{.what = what});
+    if (baseline->classes != replay->classes || baseline->type_names != replay->type_names) {
+      what += std::format(": baseline {}, replay {}", ColumnTypes(*baseline), ColumnTypes(*replay));
+      return Fail(Discrepancy{.what = std::move(what)});
+    }
+    // Keep the execution order. Leave types empty so even an R cell is displayed
+    // when its canonical text differs within the oracle's tolerance.
+    Discrepancy d{.what = std::move(what),
+                  .mismatch = true,
+                  .expected = RenderBlock(*baseline, SortMode::kNoSort, 0),
+                  .actual = RenderBlock(*replay, SortMode::kNoSort, 0)};
+    const auto first = std::ranges::mismatch(d.expected, d.actual).in1;
+    d.first_row = Narrow<std::size_t>(first - d.expected.begin());
+    return Fail(std::move(d), {.expected = "baseline", .actual = "replay"});
   }
   return {};
 }
@@ -185,12 +207,13 @@ CaseResult CheckCase(const GeneratedQuery& q, FeatureSet supported_set, Engine& 
   return {};
 }
 
-void Report(const GeneratedQuery& q, uint64_t seed, bool supported, const Discrepancy& d,
+void Report(const GeneratedQuery& q, uint64_t seed, bool supported, const CaseResult& result,
             const DiffOptions& options, std::string& out) {
+  const auto& d = result.failure;
   out += std::format("FAIL diff case {} (seed {}, {}): {}\n", q.index, seed,
                      supported ? "supported features" : "target grammar sample", d.what);
   out += std::format("  features: {}\n", q.features.Names());
-  AppendDiscrepancy(d, q.sql, q.sort, options.redact, out);
+  AppendDiscrepancy(d, q.sql, q.sort, options.redact, out, result.labels);
   if (!options.pixi_repro && options.command.empty()) {
     return;
   }
@@ -212,12 +235,7 @@ DiffStats RunDiff(const QueryGenerator& generator, Engine& antb1, Engine& oracle
   DiffStats stats;
   OracleOfCase oracle_of_case(oracle, oracle_retries);
   const FeatureSet supported_set = generator.options().supported;
-  const uint64_t first = options.only.value_or(0);
-  const uint64_t last = options.only.has_value() ? first + 1 : options.count;
-  for (uint64_t i = first; i < last; ++i) {
-    if (!options.only.has_value() && i % options.shard_count != options.shard_index) {
-      continue;  // another slice's
-    }
+  for (const uint64_t i : options.CaseIndices()) {
     const GeneratedQuery q = generator.Generate(i);
     const bool supported = supported_set.Contains(q.features);
     ++stats.queries;
@@ -258,7 +276,7 @@ DiffStats RunDiff(const QueryGenerator& generator, Engine& antb1, Engine& oracle
         break;
       case Outcome::kFailed:
         if (stats.failed < options.max_reports) {
-          Report(q, generator.seed(), supported, r.failure, options, out);
+          Report(q, generator.seed(), supported, r, options, out);
         }
         ++stats.failed;
         break;

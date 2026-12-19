@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <string>
 #include <vector>
@@ -46,9 +47,6 @@
 
 namespace antb1::slt {
 
-// Global switches with a non-default off setting, one at a time and together (ADR 0031).
-std::vector<std::vector<KnobId>> DiffKnobSets();
-
 struct KnobVariant {
   std::vector<KnobId> disabled;
   std::unique_ptr<Engine> engine;
@@ -72,6 +70,22 @@ struct DiffOptions {
   uint64_t max_reports = 10;  // failures reported in full; the rest are only counted
   // Replay each answer on one of these sessions, selected by seed and original case index.
   std::span<const KnobVariant> knob_variants;
+
+  // Listing and execution must visit the same original indexes. Count offsets from
+  // the first index so --only can select UINT64_MAX without computing its successor.
+  [[nodiscard]] auto CaseIndices() const {
+    uint64_t size = 1;
+    if (!only) {
+      size = shard_index < count ? 1 + ((count - 1 - shard_index) / shard_count) : 0;
+    }
+    return std::views::iota(uint64_t{0}, size) |
+           std::views::transform([first = only.value_or(shard_index),
+                                  step = shard_count](uint64_t i) { return first + (i * step); });
+  }
+
+  // Global switches individually and together. For a single case, prepare only
+  // the set it would have drawn from the full run.
+  [[nodiscard]] std::vector<std::vector<KnobId>> KnobSets(const QueryGenerator& generator) const;
 };
 
 struct DiffStats {

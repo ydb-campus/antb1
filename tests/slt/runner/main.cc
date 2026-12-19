@@ -436,6 +436,21 @@ int Diff(const Args& args, std::vector<TableDef> tables, const std::string& comm
                  kMutationNames);
     return kExitUsage;
   }
+  DiffOptions options{.count = args.count,
+                      .only = args.only,
+                      .redact = args.redact,
+                      .pixi_repro = IsDiffRandomTables(args.tables),
+                      .command = command};
+  if (!args.shard.empty()) {
+    const std::optional<RatchetShard> shard = ParseRatchetShard(args.shard);
+    if (!shard.has_value()) {
+      std::println(stderr, "antb1-slt: --shard expects K/N with 1 <= K <= N <= 99, got '{}'",
+                   args.shard);
+      return kExitUsage;
+    }
+    options.shard_index = static_cast<uint64_t>(shard->index);
+    options.shard_count = static_cast<uint64_t>(shard->count);
+  }
   if (!args.only_tables.empty()) {
     std::vector<TableDef> selected;
     for (const auto& name : args.only_tables) {
@@ -475,9 +490,7 @@ int Diff(const Args& args, std::vector<TableDef> tables, const std::string& comm
                generator->joinable_refs(), declared);
   std::fflush(stdout);
   if (args.list) {
-    const uint64_t first = args.only.value_or(0);
-    const uint64_t last = args.only.has_value() ? first + 1 : args.count;
-    for (uint64_t i = first; i < last; ++i) {
+    for (const uint64_t i : options.CaseIndices()) {
       const GeneratedQuery q = generator->Generate(i);
       std::println("{}\t{}\t{}", i, q.features.Names(), q.sql);
     }
@@ -504,7 +517,7 @@ int Diff(const Args& args, std::vector<TableDef> tables, const std::string& comm
   }
   std::vector<KnobVariant> variants;
   if (args.perturb_knobs) {
-    for (auto& disabled : DiffKnobSets()) {
+    for (auto& disabled : options.KnobSets(*generator)) {
       auto session = MakeEngine("antb1", tables, args, disabled);
       if (!session) {
         std::println(stderr, "antb1-slt: {}", session.error());
@@ -513,7 +526,7 @@ int Diff(const Args& args, std::vector<TableDef> tables, const std::string& comm
       variants.push_back({.disabled = std::move(disabled), .engine = std::move(*session)});
     }
   }
-  std::string pixi_args;
+  auto& pixi_args = options.pixi_args;
   if (args.join_order != "cost") {
     pixi_args += " --join-order " + args.join_order;
   }
@@ -539,23 +552,7 @@ int Diff(const Args& args, std::vector<TableDef> tables, const std::string& comm
   if (!args.perturb_knobs) {
     pixi_args += " --no-perturb-knobs";
   }
-  DiffOptions options{.count = args.count,
-                      .only = args.only,
-                      .redact = args.redact,
-                      .pixi_repro = IsDiffRandomTables(args.tables),
-                      .pixi_args = pixi_args,
-                      .command = command,
-                      .knob_variants = variants};
-  if (!args.shard.empty()) {
-    const std::optional<RatchetShard> shard = ParseRatchetShard(args.shard);
-    if (!shard.has_value()) {
-      std::println(stderr, "antb1-slt: --shard expects K/N with 1 <= K <= N <= 99, got '{}'",
-                   args.shard);
-      return kExitUsage;
-    }
-    options.shard_index = static_cast<uint64_t>(shard->index);
-    options.shard_count = static_cast<uint64_t>(shard->count);
-  }
+  options.knob_variants = variants;
   std::string out;
   const DiffStats stats =
       RunDiff(*generator, mutating ? *mutating : **antb1, **oracle, options, out, oracle_retries);
