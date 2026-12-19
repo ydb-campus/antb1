@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797665960647,
+  "lastUpdate": 1797672845433,
   "repoUrl": "https://github.com/ydb-campus/antb1",
   "entries": {
     "antb1 micro benchmarks (static build)": [
@@ -476706,6 +476706,2682 @@ window.BENCHMARK_DATA = {
             "value": 92.90483666666205,
             "unit": "ms/iter",
             "extra": "iterations: 6\ncpu: 92.9010038333331 ms\nthreads: 1"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "hor911@ydb.tech",
+            "name": "Aleksandr Khoroshilov",
+            "username": "Hor911"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "bbca35b2dded3d589d4b0af3ab4890de9f13d598",
+          "message": "feat(plan): control metadata count rewrites with per-aggregate knobs (#565)\n\n## Summary\n\nImplements K4 of [ADR 0031](docs/adr/0031-runtime-knobs.md) after #564.\nThe first planner switch controls the step 5 rewrite of a single global\n`COUNT(*)` over a direct scan with an exact row count. The default\n`auto` keeps the eligibility checks. `off` leaves the aggregate in\nplace. Column pruning still removes unused fields.\n\n- Use `--set metadata_count=off` globally or `--set\n\"metadata_count@${AGG_SELECTOR}=off\"` for one occurrence. Copy the\nAggregate selector from the **before tree of step 5** in a private\ntrace. The final tree can lack that node, and pruning can change its ID.\nA local `auto` restores the usual choice under a global `off`.\n- Use the same resolver for planner and execution settings. Resolve all\ntargets at each decision input, reject duplicate aliases and keep\nsibling occurrences independent.\n- Record planning evaluations at run 0, including superseded attempts.\nRetain the bind that supplied the successful tree, including saved-plan\nretries. A fresh memory replan resolves independently. Strict mode\nchecks the retained planning and execution decisions together.\n- Enable planner settings on logical and physical EXPLAIN. Execution\nsettings still require execution. The [usage\nguide](docs/sql-subset.md#runtime-knobs) shows both workflows. The ADR\nstays Proposed.\n\nThe synthetic profile witness returns the same 512-row count. The\nshortcut reads zero scan parts. Disabling it processes two parts with no\nprojected fields. Tests also cover a target removed before step 5, a\nDPccp rebind, mixed settings and strict failures, a shared subtree, and\na selector collision discovered only on replan.\n\n## Type of change\n\n- [x] New CLI and engine capability\n- [ ] Breaking change\n\n## Verification\n\nOn `ce085b26` with pixi 0.81.0, including the review follow-up that\nchecks all scope cases when selecting an owner prefix\n\n```text\nmacOS\n$ pixi run check\n471 passed, 2 skipped\nlint: PASS\n100% tests passed out of 5723\nExisting recursive_cte_canary_stays_pending skipped\n\nLinux x86-64 on 9c04faf3, before the prefix helper refactor\n$ pixi run tidy\nPASS\n$ pixi run check-full\nInterrupted during ASan after lint and all 5723 Debug tests completed\n```\n\nEarlier on the branch, `ANTB1_UPDATE_GOLDENS=1 pixi run test -L cli`\npassed 160 cases without golden changes. `pixi run test -R\n'Knob|ProbeRowFilter|MetadataCount|MemoryFallback|StableIdTest'` passed\n56 cases. `pixi run fmt` and `git diff --check main...HEAD` passed.\n\nManual checks on the project fixtures used `pixi run antb1 explain\n--table t=build/dev/fixtures/edge.parquet -c \"SELECT COUNT(*) FROM t\"\n--trace decisions --trace-plans all --trace-full --trace-out\nprivate.jsonl`, followed by the same EXPLAIN with `--analyze --set\n\"metadata_count@${AGG_SELECTOR}=off\" --knobs-strict` instead of tracing.\nThe saved input selector matched and the profile showed three parts and\nzero scan columns. `pixi run antb1 query --table\nt=build/dev/fixtures/empty.parquet -c \"SELECT COUNT(*) FROM t\" --format\njson` returned zero both by default and with `--set metadata_count=off\n--knobs-strict`.\n\n## Checklist\n\n- [x] Local `pixi run check` passed.\n- [x] Tests cover the change.\n- [x] Updated the CLI guide, optimizer pipeline, trace guide, decision\ninventory and ADR 0031.\n- [x] No ClickBench-derived data committed.\n- [x] No TPC-derived material committed.\n- [x] No governance paths or ADR status changes.\n\n## AI assistance\n\n- [ ] No AI assistance\n- [x] OpenAI Codex implemented K4, wrote tests and documentation, and\nran the checks.\n- Accountable human review pending with @Hor911.",
+          "timestamp": "2026-12-19T12:09:52+03:00",
+          "tree_id": "df174d17924d40cbcbfb449f0cfca06c15b5f9af",
+          "url": "https://github.com/ydb-campus/antb1/commit/bbca35b2dded3d589d4b0af3ab4890de9f13d598"
+        },
+        "date": 1797672840441,
+        "tool": "googlecpp",
+        "benches": [
+          {
+            "name": "BM_ParseSmallAggQuery",
+            "value": 6470.1794383668785,
+            "unit": "ns/iter",
+            "extra": "iterations: 109787\ncpu: 6469.691438877098 ns\nthreads: 1"
+          },
+          {
+            "name": "BM_SumInt16_Exact",
+            "value": 29734.856161550597,
+            "unit": "ns/iter",
+            "extra": "iterations: 24166\ncpu: 29733.216502524207 ns\nthreads: 1"
+          },
+          {
+            "name": "BM_SumInt16_ArrowKernel",
+            "value": 52987.757872847906,
+            "unit": "ns/iter",
+            "extra": "iterations: 13464\ncpu: 52984.90715983363 ns\nthreads: 1"
+          },
+          {
+            "name": "BM_NotEqualTrueCount",
+            "value": 228070.4312255503,
+            "unit": "ns/iter",
+            "extra": "iterations: 3068\ncpu: 228062.29432855273 ns\nthreads: 1"
+          },
+          {
+            "name": "BM_Int128AvgAccumulate",
+            "value": 505483.3620000636,
+            "unit": "ns/iter",
+            "extra": "iterations: 1000\ncpu: 505449.3400000002 ns\nthreads: 1"
+          },
+          {
+            "name": "BM_ScanColumn",
+            "value": 1482698.9229121585,
+            "unit": "ns/iter",
+            "extra": "iterations: 467\ncpu: 1482666.370449679 ns\nthreads: 1"
+          },
+          {
+            "name": "BM_StringFilterAfterScan",
+            "value": 39.3686258888882,
+            "unit": "ms/iter",
+            "extra": "iterations: 18\ncpu: 39.36725477777777 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_StringFilterInScan",
+            "value": 45.07867556250034,
+            "unit": "ms/iter",
+            "extra": "iterations: 16\ncpu: 45.02060949999998 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_SortRows",
+            "value": 194.31669633335483,
+            "unit": "ms/iter",
+            "extra": "iterations: 3\ncpu: 194.30160533333336 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_TopNRows",
+            "value": 14.696218187500184,
+            "unit": "ms/iter",
+            "extra": "iterations: 48\ncpu: 14.695702666666682 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_JoinTableBuild/0",
+            "value": 24.26631982758675,
+            "unit": "ms/iter",
+            "extra": "iterations: 29\ncpu: 24.26490641379308 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_JoinTableBuild/1",
+            "value": 35.96466294736968,
+            "unit": "ms/iter",
+            "extra": "iterations: 19\ncpu: 35.96181252631578 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_JoinTableProbe/0",
+            "value": 1.354102922179021,
+            "unit": "ms/iter",
+            "extra": "iterations: 514\ncpu: 1.354013737354083 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_JoinTableProbe/1",
+            "value": 114.42630966666911,
+            "unit": "ms/iter",
+            "extra": "iterations: 6\ncpu: 114.41711450000014 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64/1000",
+            "value": 23.40291343333168,
+            "unit": "ms/iter",
+            "extra": "iterations: 30\ncpu: 23.399852066666686 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64/16384",
+            "value": 25.02293328571373,
+            "unit": "ms/iter",
+            "extra": "iterations: 28\ncpu: 25.021240678571413 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64/262144",
+            "value": 52.86475207691847,
+            "unit": "ms/iter",
+            "extra": "iterations: 13\ncpu: 52.85614515384611 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64/1048576",
+            "value": 79.39738266667165,
+            "unit": "ms/iter",
+            "extra": "iterations: 9\ncpu: 79.38615911111116 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64/4194304",
+            "value": 268.3246553333447,
+            "unit": "ms/iter",
+            "extra": "iterations: 3\ncpu: 268.290969 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64/16777216",
+            "value": 1291.2479689999827,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 1291.1537419999988 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64Int32/1000",
+            "value": 27.934301999998752,
+            "unit": "ms/iter",
+            "extra": "iterations: 25\ncpu: 27.932657559999967 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64Int32/16384",
+            "value": 31.851204772728828,
+            "unit": "ms/iter",
+            "extra": "iterations: 22\ncpu: 31.84796822727278 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64Int32/262144",
+            "value": 54.199087538467424,
+            "unit": "ms/iter",
+            "extra": "iterations: 13\ncpu: 54.19690461538478 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64Int32/1048576",
+            "value": 98.20154642857558,
+            "unit": "ms/iter",
+            "extra": "iterations: 7\ncpu: 98.197113285714 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64Int32/4194304",
+            "value": 315.4175199999827,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 315.39472350000074 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64Int32/16777216",
+            "value": 1504.7253440000077,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 1504.5861219999992 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupString/1000",
+            "value": 56.04449566666858,
+            "unit": "ms/iter",
+            "extra": "iterations: 12\ncpu: 56.03859383333335 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupString/16384",
+            "value": 59.12374374999748,
+            "unit": "ms/iter",
+            "extra": "iterations: 12\ncpu: 59.1198684166665 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupString/262144",
+            "value": 85.98595137500809,
+            "unit": "ms/iter",
+            "extra": "iterations: 8\ncpu: 85.98177112500017 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupString/1048576",
+            "value": 147.03636599999754,
+            "unit": "ms/iter",
+            "extra": "iterations: 5\ncpu: 147.02488639999984 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupString/4194304",
+            "value": 402.70673599997053,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 402.66063199999815 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupString/16777216",
+            "value": 1839.7037519999913,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 1839.6016000000018 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64String/1000",
+            "value": 65.41349518181505,
+            "unit": "ms/iter",
+            "extra": "iterations: 11\ncpu: 65.41006209090936 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64String/16384",
+            "value": 69.77209069999617,
+            "unit": "ms/iter",
+            "extra": "iterations: 10\ncpu: 69.7680413999997 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64String/262144",
+            "value": 99.23232899999286,
+            "unit": "ms/iter",
+            "extra": "iterations: 7\ncpu: 99.22465814285783 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64String/1048576",
+            "value": 195.88893750000125,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 195.87289074999958 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64String/4194304",
+            "value": 447.06084149999015,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 447.02592750000036 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64String/16777216",
+            "value": 2061.957207999967,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 2061.7922620000045 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64Budget/1000",
+            "value": 23.402179866665545,
+            "unit": "ms/iter",
+            "extra": "iterations: 30\ncpu: 23.400740599999875 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64Budget/16384",
+            "value": 24.83045610714336,
+            "unit": "ms/iter",
+            "extra": "iterations: 28\ncpu: 24.82947760714284 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64Budget/262144",
+            "value": 54.97199907691853,
+            "unit": "ms/iter",
+            "extra": "iterations: 13\ncpu: 54.96936761538451 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64Budget/1048576",
+            "value": 83.4361299999955,
+            "unit": "ms/iter",
+            "extra": "iterations: 8\ncpu: 83.42835799999992 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64Budget/4194304",
+            "value": 273.58878799998365,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 273.55556250000035 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64Int32Budget/1000",
+            "value": 28.06859327999973,
+            "unit": "ms/iter",
+            "extra": "iterations: 25\ncpu: 28.065182240000013 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64Int32Budget/16384",
+            "value": 32.005306954545176,
+            "unit": "ms/iter",
+            "extra": "iterations: 22\ncpu: 32.003749590909145 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64Int32Budget/262144",
+            "value": 55.540470384620185,
+            "unit": "ms/iter",
+            "extra": "iterations: 13\ncpu: 55.53365061538456 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64Int32Budget/1048576",
+            "value": 101.07770814285492,
+            "unit": "ms/iter",
+            "extra": "iterations: 7\ncpu: 101.06892628571475 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64Int32Budget/4194304",
+            "value": 371.76123000000416,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 371.72062700000197 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64BudgetRandom/1000",
+            "value": 23.210635133333806,
+            "unit": "ms/iter",
+            "extra": "iterations: 30\ncpu: 23.208493499999843 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64BudgetRandom/16384",
+            "value": 25.370509370372087,
+            "unit": "ms/iter",
+            "extra": "iterations: 27\ncpu: 25.36958318518514 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64BudgetRandom/262144",
+            "value": 58.662879363634026,
+            "unit": "ms/iter",
+            "extra": "iterations: 11\ncpu: 58.65801754545495 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64BudgetRandom/1048576",
+            "value": 106.12683342857768,
+            "unit": "ms/iter",
+            "extra": "iterations: 7\ncpu: 106.11659228571466 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64BudgetRandom/4194304",
+            "value": 219.44442433330855,
+            "unit": "ms/iter",
+            "extra": "iterations: 3\ncpu: 219.41960166666522 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64Int32BudgetRandom/1000",
+            "value": 27.810606400003053,
+            "unit": "ms/iter",
+            "extra": "iterations: 25\ncpu: 27.808271199999982 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64Int32BudgetRandom/16384",
+            "value": 34.74895120000383,
+            "unit": "ms/iter",
+            "extra": "iterations: 20\ncpu: 34.746269300000066 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64Int32BudgetRandom/262144",
+            "value": 62.30969709091286,
+            "unit": "ms/iter",
+            "extra": "iterations: 11\ncpu: 62.30317727272708 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64Int32BudgetRandom/1048576",
+            "value": 124.50893266666678,
+            "unit": "ms/iter",
+            "extra": "iterations: 6\ncpu: 124.49539783333326 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64Int32BudgetRandom/4194304",
+            "value": 227.43192366666185,
+            "unit": "ms/iter",
+            "extra": "iterations: 3\ncpu: 227.40660033333407 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64_SlotOrder/1000",
+            "value": 17.468612675000372,
+            "unit": "ms/iter",
+            "extra": "iterations: 40\ncpu: 17.467152249999884 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64_SlotOrder/16384",
+            "value": 19.36285402777887,
+            "unit": "ms/iter",
+            "extra": "iterations: 36\ncpu: 19.36116633333324 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64_SlotOrder/262144",
+            "value": 29.099555958329876,
+            "unit": "ms/iter",
+            "extra": "iterations: 24\ncpu: 29.096533791666584 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64_SlotOrder/1048576",
+            "value": 53.247121538465066,
+            "unit": "ms/iter",
+            "extra": "iterations: 13\ncpu: 53.24126399999985 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64_SlotOrder/4194304",
+            "value": 165.5351850000102,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 165.51507624999928 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64_IdOrder/1000",
+            "value": 17.57383020000134,
+            "unit": "ms/iter",
+            "extra": "iterations: 40\ncpu: 17.57228802499995 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64_IdOrder/16384",
+            "value": 19.31722469444392,
+            "unit": "ms/iter",
+            "extra": "iterations: 36\ncpu: 19.315652583333392 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64_IdOrder/262144",
+            "value": 27.367457039999863,
+            "unit": "ms/iter",
+            "extra": "iterations: 25\ncpu: 27.365056680000066 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64_IdOrder/1048576",
+            "value": 42.1880946874964,
+            "unit": "ms/iter",
+            "extra": "iterations: 16\ncpu: 42.18417481250025 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64_IdOrder/4194304",
+            "value": 118.01468750000292,
+            "unit": "ms/iter",
+            "extra": "iterations: 6\ncpu: 117.99857033333438 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64_SlotOrder_Random/1000",
+            "value": 17.61159717499936,
+            "unit": "ms/iter",
+            "extra": "iterations: 40\ncpu: 17.610488025000137 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64_SlotOrder_Random/16384",
+            "value": 21.04474933333456,
+            "unit": "ms/iter",
+            "extra": "iterations: 33\ncpu: 21.04277772727285 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64_SlotOrder_Random/262144",
+            "value": 37.500613105258275,
+            "unit": "ms/iter",
+            "extra": "iterations: 19\ncpu: 37.49669231578947 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64_SlotOrder_Random/1048576",
+            "value": 53.25918460000594,
+            "unit": "ms/iter",
+            "extra": "iterations: 10\ncpu: 53.25206460000089 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64_SlotOrder_Random/4194304",
+            "value": 115.22405516666367,
+            "unit": "ms/iter",
+            "extra": "iterations: 6\ncpu: 115.21591266666793 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64_IdOrder_Random/1000",
+            "value": 17.57161809999843,
+            "unit": "ms/iter",
+            "extra": "iterations: 40\ncpu: 17.570494949999826 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64_IdOrder_Random/16384",
+            "value": 20.851626088234724,
+            "unit": "ms/iter",
+            "extra": "iterations: 34\ncpu: 20.85031135294081 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64_IdOrder_Random/262144",
+            "value": 35.134279449999894,
+            "unit": "ms/iter",
+            "extra": "iterations: 20\ncpu: 35.13075429999972 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64_IdOrder_Random/1048576",
+            "value": 43.127241500002356,
+            "unit": "ms/iter",
+            "extra": "iterations: 16\ncpu: 43.12327312499953 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64_IdOrder_Random/4194304",
+            "value": 91.75130650000085,
+            "unit": "ms/iter",
+            "extra": "iterations: 8\ncpu: 91.74240287499913 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32_SlotOrder/1000",
+            "value": 21.797472874997226,
+            "unit": "ms/iter",
+            "extra": "iterations: 32\ncpu: 21.79521715624988 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32_SlotOrder/16384",
+            "value": 23.321049033332503,
+            "unit": "ms/iter",
+            "extra": "iterations: 30\ncpu: 23.318952766666712 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32_SlotOrder/262144",
+            "value": 32.96704142857315,
+            "unit": "ms/iter",
+            "extra": "iterations: 21\ncpu: 32.96389380952359 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32_SlotOrder/1048576",
+            "value": 58.32642781818074,
+            "unit": "ms/iter",
+            "extra": "iterations: 11\ncpu: 58.319237545455074 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32_SlotOrder/4194304",
+            "value": 184.34720925000647,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 184.32464900000056 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32_IdOrder/1000",
+            "value": 21.900374625001717,
+            "unit": "ms/iter",
+            "extra": "iterations: 32\ncpu: 21.898388218749787 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32_IdOrder/16384",
+            "value": 23.040115733332794,
+            "unit": "ms/iter",
+            "extra": "iterations: 30\ncpu: 23.037798133333354 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32_IdOrder/262144",
+            "value": 31.490782227272327,
+            "unit": "ms/iter",
+            "extra": "iterations: 22\ncpu: 31.487347090909168 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32_IdOrder/1048576",
+            "value": 49.80854428570832,
+            "unit": "ms/iter",
+            "extra": "iterations: 14\ncpu: 49.803496142857284 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32_IdOrder/4194304",
+            "value": 133.11506679999638,
+            "unit": "ms/iter",
+            "extra": "iterations: 5\ncpu: 133.10413559999859 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32_SlotOrder_Random/1000",
+            "value": 22.70080316129092,
+            "unit": "ms/iter",
+            "extra": "iterations: 31\ncpu: 22.6994292258066 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32_SlotOrder_Random/16384",
+            "value": 28.59614939130433,
+            "unit": "ms/iter",
+            "extra": "iterations: 23\ncpu: 28.59471100000037 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32_SlotOrder_Random/262144",
+            "value": 39.945450176473436,
+            "unit": "ms/iter",
+            "extra": "iterations: 17\ncpu: 39.94386600000071 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32_SlotOrder_Random/1048576",
+            "value": 70.96040462499786,
+            "unit": "ms/iter",
+            "extra": "iterations: 8\ncpu: 70.95343200000137 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32_SlotOrder_Random/4194304",
+            "value": 131.7505583999946,
+            "unit": "ms/iter",
+            "extra": "iterations: 5\ncpu: 131.73638879999885 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32_IdOrder_Random/1000",
+            "value": 22.817463806452377,
+            "unit": "ms/iter",
+            "extra": "iterations: 31\ncpu: 22.81564725806431 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32_IdOrder_Random/16384",
+            "value": 29.09961112000019,
+            "unit": "ms/iter",
+            "extra": "iterations: 25\ncpu: 29.098357120000173 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32_IdOrder_Random/262144",
+            "value": 38.64356149999695,
+            "unit": "ms/iter",
+            "extra": "iterations: 18\ncpu: 38.64196455555597 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32_IdOrder_Random/1048576",
+            "value": 70.45947837499966,
+            "unit": "ms/iter",
+            "extra": "iterations: 8\ncpu: 70.45383425000118 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32_IdOrder_Random/4194304",
+            "value": 112.72251483332714,
+            "unit": "ms/iter",
+            "extra": "iterations: 6\ncpu: 112.70249683333351 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32Bool_Grouper/1000",
+            "value": 55.70000484614796,
+            "unit": "ms/iter",
+            "extra": "iterations: 13\ncpu: 55.696924384615336 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32Bool_Grouper/16384",
+            "value": 59.52189908333594,
+            "unit": "ms/iter",
+            "extra": "iterations: 12\ncpu: 59.51819041666676 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32Bool_Grouper/262144",
+            "value": 86.26975512500223,
+            "unit": "ms/iter",
+            "extra": "iterations: 8\ncpu: 86.2642090000012 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32Bool_Grouper/1048576",
+            "value": 130.58215620001192,
+            "unit": "ms/iter",
+            "extra": "iterations: 5\ncpu: 130.57389919999878 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32Bool_Grouper/4194304",
+            "value": 354.4927844999961,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 354.4746990000007 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32Bool_Column/1000",
+            "value": 115.87149933332815,
+            "unit": "ms/iter",
+            "extra": "iterations: 6\ncpu: 115.86551600000188 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32Bool_Column/16384",
+            "value": 133.50779200000034,
+            "unit": "ms/iter",
+            "extra": "iterations: 5\ncpu: 133.50045480000006 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32Bool_Column/262144",
+            "value": 187.94306300000585,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 187.9280415000011 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32Bool_Column/1048576",
+            "value": 308.312439666679,
+            "unit": "ms/iter",
+            "extra": "iterations: 3\ncpu: 308.28739099999797 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32Bool_Column/4194304",
+            "value": 618.2015190000811,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 617.1385110000074 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32Bool_Grouper_Random/1000",
+            "value": 56.428160500000025,
+            "unit": "ms/iter",
+            "extra": "iterations: 12\ncpu: 56.421022750000084 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32Bool_Grouper_Random/16384",
+            "value": 65.08708400000077,
+            "unit": "ms/iter",
+            "extra": "iterations: 11\ncpu: 65.07934181818149 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32Bool_Grouper_Random/262144",
+            "value": 100.62759828572,
+            "unit": "ms/iter",
+            "extra": "iterations: 7\ncpu: 100.61870257142809 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32Bool_Grouper_Random/1048576",
+            "value": 178.53938724999807,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 178.51762724999887 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32Bool_Grouper_Random/4194304",
+            "value": 293.5285979999662,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 293.47878299999763 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32Bool_Column_Random/1000",
+            "value": 157.40815174999057,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 157.39058750000012 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32Bool_Column_Random/16384",
+            "value": 173.8659387499979,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 173.85254749999746 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32Bool_Column_Random/262144",
+            "value": 253.50836799998433,
+            "unit": "ms/iter",
+            "extra": "iterations: 3\ncpu: 253.48824299999725 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32Bool_Column_Random/1048576",
+            "value": 434.0293815000109,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 433.983585 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32Bool_Column_Random/4194304",
+            "value": 633.0146999999897,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 632.962391999996 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:1/len:1/input_groups:8/batch:65536/shuffled/string",
+            "value": 3.1907936909089005,
+            "unit": "ms/iter",
+            "extra": "iterations: 220\ncpu: 3.1905642999999824 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:1/len:1/input_groups:8/batch:65536/shuffled/string",
+            "value": 1.845671231578942,
+            "unit": "ms/iter",
+            "extra": "iterations: 380\ncpu: 1.8455643421052583 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:1/len:1/input_groups:64/batch:65536/shuffled/string",
+            "value": 3.2917618773584345,
+            "unit": "ms/iter",
+            "extra": "iterations: 212\ncpu: 3.2916114481131893 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:1/len:1/input_groups:64/batch:65536/shuffled/string",
+            "value": 1.8570577877983607,
+            "unit": "ms/iter",
+            "extra": "iterations: 377\ncpu: 1.856946726790468 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:1/len:3/input_groups:8/batch:65536/shuffled/string",
+            "value": 3.1027663185839236,
+            "unit": "ms/iter",
+            "extra": "iterations: 226\ncpu: 3.1025509823008726 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:1/len:3/input_groups:8/batch:65536/shuffled/string",
+            "value": 2.1189280361445717,
+            "unit": "ms/iter",
+            "extra": "iterations: 332\ncpu: 2.118741876506099 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:1/len:3/input_groups:32768/batch:65536/shuffled/string",
+            "value": 6.568082716981126,
+            "unit": "ms/iter",
+            "extra": "iterations: 106\ncpu: 6.56767711320743 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:1/len:3/input_groups:32768/batch:65536/shuffled/string",
+            "value": 3.8537364725276086,
+            "unit": "ms/iter",
+            "extra": "iterations: 182\ncpu: 3.8535574230767873 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:1/len:7/input_groups:8/batch:65536/shuffled/string",
+            "value": 3.083294585902805,
+            "unit": "ms/iter",
+            "extra": "iterations: 227\ncpu: 3.08307102643166 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:1/len:7/input_groups:8/batch:65536/shuffled/string",
+            "value": 2.6451252641509373,
+            "unit": "ms/iter",
+            "extra": "iterations: 265\ncpu: 2.6450225471697255 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:1/len:7/input_groups:32768/batch:65536/shuffled/string",
+            "value": 6.679500414141633,
+            "unit": "ms/iter",
+            "extra": "iterations: 99\ncpu: 6.679198969696973 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:1/len:7/input_groups:32768/batch:65536/shuffled/string",
+            "value": 4.490751358974585,
+            "unit": "ms/iter",
+            "extra": "iterations: 156\ncpu: 4.490449096153727 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:1/len:8/input_groups:8/batch:65536/shuffled/string",
+            "value": 3.071338157894843,
+            "unit": "ms/iter",
+            "extra": "iterations: 228\ncpu: 3.07099907456133 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:1/len:8/input_groups:8/batch:65536/shuffled/string",
+            "value": 3.0923272290752792,
+            "unit": "ms/iter",
+            "extra": "iterations: 227\ncpu: 3.092057603524205 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:1/len:8/input_groups:32768/batch:65536/shuffled/string",
+            "value": 6.672274304761621,
+            "unit": "ms/iter",
+            "extra": "iterations: 105\ncpu: 6.671697114285822 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:1/len:8/input_groups:32768/batch:65536/shuffled/string",
+            "value": 6.682190352381396,
+            "unit": "ms/iter",
+            "extra": "iterations: 105\ncpu: 6.681643333333146 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:1/len:24/input_groups:8/batch:65536/shuffled/string",
+            "value": 3.2980710896225136,
+            "unit": "ms/iter",
+            "extra": "iterations: 212\ncpu: 3.2977898018867684 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:1/len:24/input_groups:8/batch:65536/shuffled/string",
+            "value": 3.3015043867928338,
+            "unit": "ms/iter",
+            "extra": "iterations: 212\ncpu: 3.3012729009434096 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:1/len:24/input_groups:32768/batch:65536/shuffled/string",
+            "value": 7.173600836734072,
+            "unit": "ms/iter",
+            "extra": "iterations: 98\ncpu: 7.17308075510218 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:1/len:24/input_groups:32768/batch:65536/shuffled/string",
+            "value": 7.162180204081593,
+            "unit": "ms/iter",
+            "extra": "iterations: 98\ncpu: 7.161471561224292 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:1/len:1/input_groups:8/batch:65536/clustered/string",
+            "value": 3.6289693541663817,
+            "unit": "ms/iter",
+            "extra": "iterations: 192\ncpu: 3.6287626979166396 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:1/len:1/input_groups:8/batch:65536/clustered/string",
+            "value": 1.8709484973404666,
+            "unit": "ms/iter",
+            "extra": "iterations: 376\ncpu: 1.8708288005318978 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:1/len:3/input_groups:8/batch:65536/clustered/string",
+            "value": 3.131127866071535,
+            "unit": "ms/iter",
+            "extra": "iterations: 224\ncpu: 3.1310216205357375 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:1/len:3/input_groups:8/batch:65536/clustered/string",
+            "value": 2.1285129666666487,
+            "unit": "ms/iter",
+            "extra": "iterations: 330\ncpu: 2.128374418181824 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:1/len:7/input_groups:8/batch:65536/clustered/string",
+            "value": 3.492591616915223,
+            "unit": "ms/iter",
+            "extra": "iterations: 201\ncpu: 3.492377308457667 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:1/len:7/input_groups:8/batch:65536/clustered/string",
+            "value": 2.6803442061066542,
+            "unit": "ms/iter",
+            "extra": "iterations: 262\ncpu: 2.6802164198472784 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:1/len:7/input_groups:32768/batch:65536/clustered/string",
+            "value": 7.763009922222055,
+            "unit": "ms/iter",
+            "extra": "iterations: 90\ncpu: 7.7626135777778575 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:1/len:7/input_groups:32768/batch:65536/clustered/string",
+            "value": 6.529618514018821,
+            "unit": "ms/iter",
+            "extra": "iterations: 107\ncpu: 6.5292548224299924 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:1/len:3/input_groups:8/batch:1/shuffled/string",
+            "value": 0.046893360162709695,
+            "unit": "ms/iter",
+            "extra": "iterations: 14996\ncpu: 0.04689014403840888 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:1/len:3/input_groups:8/batch:1/shuffled/string",
+            "value": 0.059036536174842676,
+            "unit": "ms/iter",
+            "extra": "iterations: 11942\ncpu: 0.0590323005359236 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:1/len:3/input_groups:8/batch:16/shuffled/string",
+            "value": 0.06983279622266392,
+            "unit": "ms/iter",
+            "extra": "iterations: 10060\ncpu: 0.06983021341948296 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:1/len:3/input_groups:8/batch:16/shuffled/string",
+            "value": 0.06750126111700347,
+            "unit": "ms/iter",
+            "extra": "iterations: 10367\ncpu: 0.0674969525417195 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:1/len:3/input_groups:8/batch:255/shuffled/string",
+            "value": 0.28080863996763866,
+            "unit": "ms/iter",
+            "extra": "iterations: 2472\ncpu: 0.2807885202265407 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:1/len:3/input_groups:8/batch:255/shuffled/string",
+            "value": 0.22703604392105978,
+            "unit": "ms/iter",
+            "extra": "iterations: 3142\ncpu: 0.2270210063653759 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:1/len:3/input_groups:8/batch:256/shuffled/string",
+            "value": 0.27539748036493594,
+            "unit": "ms/iter",
+            "extra": "iterations: 2521\ncpu: 0.2753786505355038 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:1/len:3/input_groups:8/batch:256/shuffled/string",
+            "value": 0.21637941143217776,
+            "unit": "ms/iter",
+            "extra": "iterations: 3184\ncpu: 0.2163652138819022 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:1/len:3/input_groups:8/batch:257/shuffled/string",
+            "value": 0.25133778136333773,
+            "unit": "ms/iter",
+            "extra": "iterations: 2758\ncpu: 0.25132713669325385 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:1/len:3/input_groups:8/batch:257/shuffled/string",
+            "value": 0.20130355260083083,
+            "unit": "ms/iter",
+            "extra": "iterations: 3422\ncpu: 0.20129428872003932 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:1/len:7/input_groups:64/batch:65536/shuffled/null_empty/sliced/string",
+            "value": 3.992100845714179,
+            "unit": "ms/iter",
+            "extra": "iterations: 175\ncpu: 3.9918628114285832 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:1/len:7/input_groups:64/batch:65536/shuffled/null_empty/sliced/string",
+            "value": 3.3039005283019423,
+            "unit": "ms/iter",
+            "extra": "iterations: 212\ncpu: 3.3036556462264692 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:1/len:7/input_groups:64/batch:65536/shuffled/null_empty/sliced/binary",
+            "value": 4.108007723529869,
+            "unit": "ms/iter",
+            "extra": "iterations: 170\ncpu: 4.107839111764586 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:1/len:7/input_groups:64/batch:65536/shuffled/null_empty/sliced/binary",
+            "value": 3.305025797169814,
+            "unit": "ms/iter",
+            "extra": "iterations: 212\ncpu: 3.3047398537735906 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:1/len:3_to24/input_groups:8/batch:65536/shuffled/string",
+            "value": 3.0990851022220847,
+            "unit": "ms/iter",
+            "extra": "iterations: 225\ncpu: 3.0988270044444257 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:1/len:3_to24/input_groups:8/batch:65536/shuffled/string",
+            "value": 2.606517683018882,
+            "unit": "ms/iter",
+            "extra": "iterations: 265\ncpu: 2.6063059622642095 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:1/len:3/input_groups:8/batch:65536/shuffled/string/shrinking",
+            "value": 0.7881262906846574,
+            "unit": "ms/iter",
+            "extra": "iterations: 891\ncpu: 0.788071627384949 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:1/len:3/input_groups:8/batch:65536/shuffled/string/shrinking",
+            "value": 0.5304905821348009,
+            "unit": "ms/iter",
+            "extra": "iterations: 1321\ncpu: 0.5304656979560904 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:1/len:3/input_groups:8/batch:65536/shuffled/string/mixed_1_256_65536_16_257_256",
+            "value": 0.7969476986301243,
+            "unit": "ms/iter",
+            "extra": "iterations: 876\ncpu: 0.7969301312785285 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:1/len:3/input_groups:8/batch:65536/shuffled/string/mixed_1_256_65536_16_257_256",
+            "value": 0.5406010509259425,
+            "unit": "ms/iter",
+            "extra": "iterations: 1296\ncpu: 0.5405629953703742 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:2/len:1/input_groups:8/batch:65536/shuffled/string",
+            "value": 5.529334039369755,
+            "unit": "ms/iter",
+            "extra": "iterations: 127\ncpu: 5.528849062991958 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:2/len:1/input_groups:8/batch:65536/shuffled/string",
+            "value": 2.5597710185184885,
+            "unit": "ms/iter",
+            "extra": "iterations: 270\ncpu: 2.5595452925925968 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:2/len:1/input_groups:4096/batch:65536/shuffled/string",
+            "value": 6.449635268518671,
+            "unit": "ms/iter",
+            "extra": "iterations: 108\ncpu: 6.448957861111269 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:2/len:1/input_groups:4096/batch:65536/shuffled/string",
+            "value": 2.983170220338957,
+            "unit": "ms/iter",
+            "extra": "iterations: 236\ncpu: 2.98292255932199 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:2/len:3/input_groups:8/batch:65536/shuffled/string",
+            "value": 5.341377427480404,
+            "unit": "ms/iter",
+            "extra": "iterations: 131\ncpu: 5.340824061068644 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:2/len:3/input_groups:8/batch:65536/shuffled/string",
+            "value": 3.062006061946579,
+            "unit": "ms/iter",
+            "extra": "iterations: 226\ncpu: 3.06168175663716 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:2/len:3/input_groups:32768/batch:65536/shuffled/string",
+            "value": 9.859025291667145,
+            "unit": "ms/iter",
+            "extra": "iterations: 72\ncpu: 9.85842537499969 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:2/len:3/input_groups:32768/batch:65536/shuffled/string",
+            "value": 5.572537960317515,
+            "unit": "ms/iter",
+            "extra": "iterations: 126\ncpu: 5.5720851111111696 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:2/len:7/input_groups:8/batch:65536/shuffled/string",
+            "value": 5.286188181817882,
+            "unit": "ms/iter",
+            "extra": "iterations: 132\ncpu: 5.285580477272826 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:2/len:7/input_groups:8/batch:65536/shuffled/string",
+            "value": 4.184255398809812,
+            "unit": "ms/iter",
+            "extra": "iterations: 168\ncpu: 4.184032202380939 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:2/len:7/input_groups:32768/batch:65536/shuffled/string",
+            "value": 10.196614826086723,
+            "unit": "ms/iter",
+            "extra": "iterations: 69\ncpu: 10.196001014492552 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:2/len:7/input_groups:32768/batch:65536/shuffled/string",
+            "value": 6.791474127451282,
+            "unit": "ms/iter",
+            "extra": "iterations: 102\ncpu: 6.791069156862734 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:2/len:8/input_groups:8/batch:65536/shuffled/string",
+            "value": 5.314440719696691,
+            "unit": "ms/iter",
+            "extra": "iterations: 132\ncpu: 5.31412788636358 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:2/len:8/input_groups:8/batch:65536/shuffled/string",
+            "value": 5.279910947368771,
+            "unit": "ms/iter",
+            "extra": "iterations: 133\ncpu: 5.279613902255799 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:2/len:8/input_groups:32768/batch:65536/shuffled/string",
+            "value": 10.140124985508445,
+            "unit": "ms/iter",
+            "extra": "iterations: 69\ncpu: 10.139727376811251 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:2/len:8/input_groups:32768/batch:65536/shuffled/string",
+            "value": 10.187344652173532,
+            "unit": "ms/iter",
+            "extra": "iterations: 69\ncpu: 10.18648313043474 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:2/len:24/input_groups:8/batch:65536/shuffled/string",
+            "value": 5.709536065573324,
+            "unit": "ms/iter",
+            "extra": "iterations: 122\ncpu: 5.70924724590164 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:2/len:24/input_groups:8/batch:65536/shuffled/string",
+            "value": 5.698280666666779,
+            "unit": "ms/iter",
+            "extra": "iterations: 123\ncpu: 5.697978504064935 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:2/len:24/input_groups:32768/batch:65536/shuffled/string",
+            "value": 11.191185328124575,
+            "unit": "ms/iter",
+            "extra": "iterations: 64\ncpu: 11.190558312499821 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:2/len:24/input_groups:32768/batch:65536/shuffled/string",
+            "value": 11.378562666665843,
+            "unit": "ms/iter",
+            "extra": "iterations: 63\ncpu: 11.377790952381128 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:2/len:1/input_groups:8/batch:65536/clustered/string",
+            "value": 5.522916992126416,
+            "unit": "ms/iter",
+            "extra": "iterations: 127\ncpu: 5.52270716535441 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:2/len:1/input_groups:8/batch:65536/clustered/string",
+            "value": 2.9871121853448876,
+            "unit": "ms/iter",
+            "extra": "iterations: 232\ncpu: 2.9868701637930917 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:2/len:3/input_groups:8/batch:65536/clustered/string",
+            "value": 5.926370132743388,
+            "unit": "ms/iter",
+            "extra": "iterations: 113\ncpu: 5.92587718584085 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:2/len:3/input_groups:8/batch:65536/clustered/string",
+            "value": 3.09506283035686,
+            "unit": "ms/iter",
+            "extra": "iterations: 224\ncpu: 3.0947246116072185 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:2/len:7/input_groups:8/batch:65536/clustered/string",
+            "value": 5.315381810605273,
+            "unit": "ms/iter",
+            "extra": "iterations: 132\ncpu: 5.3149910984849456 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:2/len:7/input_groups:8/batch:65536/clustered/string",
+            "value": 4.622442914473212,
+            "unit": "ms/iter",
+            "extra": "iterations: 152\ncpu: 4.622212111842123 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:2/len:7/input_groups:32768/batch:65536/clustered/string",
+            "value": 10.645186333332193,
+            "unit": "ms/iter",
+            "extra": "iterations: 66\ncpu: 10.644831515151484 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:2/len:7/input_groups:32768/batch:65536/clustered/string",
+            "value": 9.178341077922713,
+            "unit": "ms/iter",
+            "extra": "iterations: 77\ncpu: 9.177981441558297 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:2/len:3/input_groups:8/batch:1/shuffled/string",
+            "value": 0.05562622356951571,
+            "unit": "ms/iter",
+            "extra": "iterations: 12618\ncpu: 0.05562386376604753 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:2/len:3/input_groups:8/batch:1/shuffled/string",
+            "value": 0.07060006560836728,
+            "unit": "ms/iter",
+            "extra": "iterations: 9953\ncpu: 0.07059762443484502 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:2/len:3/input_groups:8/batch:16/shuffled/string",
+            "value": 0.09894544060868445,
+            "unit": "ms/iter",
+            "extra": "iterations: 7097\ncpu: 0.09894199732281597 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:2/len:3/input_groups:8/batch:16/shuffled/string",
+            "value": 0.08390528945491159,
+            "unit": "ms/iter",
+            "extra": "iterations: 8402\ncpu: 0.08390110164246337 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:2/len:3/input_groups:8/batch:255/shuffled/string",
+            "value": 0.43714911669770096,
+            "unit": "ms/iter",
+            "extra": "iterations: 1611\ncpu: 0.4371283215394203 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:2/len:3/input_groups:8/batch:255/shuffled/string",
+            "value": 0.2991622578723222,
+            "unit": "ms/iter",
+            "extra": "iterations: 2350\ncpu: 0.29915090340425454 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:2/len:3/input_groups:8/batch:256/shuffled/string",
+            "value": 0.43084290937107234,
+            "unit": "ms/iter",
+            "extra": "iterations: 1622\ncpu: 0.4308145591861879 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:2/len:3/input_groups:8/batch:256/shuffled/string",
+            "value": 0.29319827782389885,
+            "unit": "ms/iter",
+            "extra": "iterations: 2408\ncpu: 0.2931749422757428 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:2/len:3/input_groups:8/batch:257/shuffled/string",
+            "value": 0.4070790997067883,
+            "unit": "ms/iter",
+            "extra": "iterations: 1705\ncpu: 0.4070539237536577 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:2/len:3/input_groups:8/batch:257/shuffled/string",
+            "value": 0.2885399044851169,
+            "unit": "ms/iter",
+            "extra": "iterations: 2408\ncpu: 0.2885251050664548 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:2/len:7/input_groups:64/batch:65536/shuffled/null_empty/sliced/string",
+            "value": 7.146119040816748,
+            "unit": "ms/iter",
+            "extra": "iterations: 98\ncpu: 7.1459015714284 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:2/len:7/input_groups:64/batch:65536/shuffled/null_empty/sliced/string",
+            "value": 4.960274645390336,
+            "unit": "ms/iter",
+            "extra": "iterations: 141\ncpu: 4.960100787234183 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:2/len:7/input_groups:64/batch:65536/shuffled/null_empty/sliced/binary",
+            "value": 7.129003499998436,
+            "unit": "ms/iter",
+            "extra": "iterations: 98\ncpu: 7.1285563877549345 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:2/len:7/input_groups:64/batch:65536/shuffled/null_empty/sliced/binary",
+            "value": 5.003606807143309,
+            "unit": "ms/iter",
+            "extra": "iterations: 140\ncpu: 5.003318528571502 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:2/len:3_to24/input_groups:8/batch:65536/shuffled/string",
+            "value": 5.328786765152003,
+            "unit": "ms/iter",
+            "extra": "iterations: 132\ncpu: 5.328453689394053 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:2/len:3_to24/input_groups:8/batch:65536/shuffled/string",
+            "value": 4.4837493589747845,
+            "unit": "ms/iter",
+            "extra": "iterations: 156\ncpu: 4.483316435897386 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:2/len:3/input_groups:8/batch:65536/shuffled/string/shrinking",
+            "value": 1.3349232328241079,
+            "unit": "ms/iter",
+            "extra": "iterations: 524\ncpu: 1.3348083854962056 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:2/len:3/input_groups:8/batch:65536/shuffled/string/shrinking",
+            "value": 0.7776447036627404,
+            "unit": "ms/iter",
+            "extra": "iterations: 901\ncpu: 0.7776040033296467 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:2/len:3/input_groups:8/batch:65536/shuffled/string/mixed_1_256_65536_16_257_256",
+            "value": 1.351545071290988,
+            "unit": "ms/iter",
+            "extra": "iterations: 519\ncpu: 1.3514766666667049 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:2/len:3/input_groups:8/batch:65536/shuffled/string/mixed_1_256_65536_16_257_256",
+            "value": 0.7895344898648026,
+            "unit": "ms/iter",
+            "extra": "iterations: 888\ncpu: 0.7894987871621544 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Grouper/1000",
+            "value": 43.248738937506914,
+            "unit": "ms/iter",
+            "extra": "iterations: 16\ncpu: 43.24608643750061 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Grouper/16384",
+            "value": 78.51655822221599,
+            "unit": "ms/iter",
+            "extra": "iterations: 9\ncpu: 78.50940077778053 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Grouper/32768",
+            "value": 115.30385316666525,
+            "unit": "ms/iter",
+            "extra": "iterations: 6\ncpu: 115.29496666666716 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Grouper/65536",
+            "value": 180.24724775000323,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 180.23103000000162 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Grouper/262144",
+            "value": 363.4029314999907,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 363.3738805000064 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Grouper/1048576",
+            "value": 524.9169480000546,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 524.887251999985 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Grouper/4194304",
+            "value": 625.917956999956,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 621.5948319999995 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Fixed/1000",
+            "value": 36.93731747367374,
+            "unit": "ms/iter",
+            "extra": "iterations: 19\ncpu: 36.933200947369244 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Fixed/16384",
+            "value": 70.59929209999609,
+            "unit": "ms/iter",
+            "extra": "iterations: 10\ncpu: 70.59241450000115 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Fixed/32768",
+            "value": 102.19095457143469,
+            "unit": "ms/iter",
+            "extra": "iterations: 7\ncpu: 102.18196214285464 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Fixed/65536",
+            "value": 158.8027454999974,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 158.79513375000442 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Fixed/262144",
+            "value": 306.01278299991463,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 306.00004450000995 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Fixed/1048576",
+            "value": 457.66408700001193,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 457.62348499999916 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Fixed/4194304",
+            "value": 530.6835030000912,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 530.6314519999944 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Batch/1000",
+            "value": 39.96128927777439,
+            "unit": "ms/iter",
+            "extra": "iterations: 18\ncpu: 39.958217777778614 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Batch/16384",
+            "value": 83.31507587499232,
+            "unit": "ms/iter",
+            "extra": "iterations: 8\ncpu: 83.30687400000159 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Batch/32768",
+            "value": 117.09661449996626,
+            "unit": "ms/iter",
+            "extra": "iterations: 6\ncpu: 117.08515166666682 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Batch/65536",
+            "value": 185.3671637500156,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 185.34713374999967 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Batch/262144",
+            "value": 347.82050050000635,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 347.78612549999366 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Batch/1048576",
+            "value": 522.0223490000535,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 522.0119490000172 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Batch/4194304",
+            "value": 608.268998000085,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 608.2260700000006 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Single/1000",
+            "value": 39.22910000000336,
+            "unit": "ms/iter",
+            "extra": "iterations: 17\ncpu: 39.22692776470673 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Single/16384",
+            "value": 82.46451200000138,
+            "unit": "ms/iter",
+            "extra": "iterations: 8\ncpu: 82.45810725000169 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Single/32768",
+            "value": 118.93371816669666,
+            "unit": "ms/iter",
+            "extra": "iterations: 6\ncpu: 118.92577416666465 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Single/65536",
+            "value": 177.40466850000303,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 177.37562024999676 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Single/262144",
+            "value": 342.8203844999871,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 342.78913200000716 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Single/1048576",
+            "value": 521.902387999944,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 521.8405389999816 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Single/4194304",
+            "value": 582.6424970000517,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 582.5857629999973 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Partitioned/1000",
+            "value": 82.83181411110894,
+            "unit": "ms/iter",
+            "extra": "iterations: 9\ncpu: 82.81420900000096 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Partitioned/16384",
+            "value": 114.4185611666823,
+            "unit": "ms/iter",
+            "extra": "iterations: 6\ncpu: 114.41292699999887 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Partitioned/32768",
+            "value": 138.17370019996815,
+            "unit": "ms/iter",
+            "extra": "iterations: 5\ncpu: 138.1604992000007 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Partitioned/65536",
+            "value": 176.33725824998692,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 176.3228042499989 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Partitioned/262144",
+            "value": 276.11832533330016,
+            "unit": "ms/iter",
+            "extra": "iterations: 3\ncpu: 276.0991506666623 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Partitioned/1048576",
+            "value": 386.2186129999827,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 386.17629350000016 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Partitioned/4194304",
+            "value": 443.2649975000231,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 443.2254655000065 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Hybrid16K/1000",
+            "value": 39.650305999998636,
+            "unit": "ms/iter",
+            "extra": "iterations: 18\ncpu: 39.64765733333151 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Hybrid16K/16384",
+            "value": 85.7468612499872,
+            "unit": "ms/iter",
+            "extra": "iterations: 8\ncpu: 85.73709087499992 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Hybrid16K/32768",
+            "value": 147.2635088000061,
+            "unit": "ms/iter",
+            "extra": "iterations: 5\ncpu: 147.24443380000594 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Hybrid16K/65536",
+            "value": 196.91335350000827,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 196.88624750000372 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Hybrid16K/262144",
+            "value": 312.10502399994766,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 312.08958050001456 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Hybrid16K/1048576",
+            "value": 416.5896170001133,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 416.5620259999798 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Hybrid16K/4194304",
+            "value": 477.68735150009434,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 477.6402610000048 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Hybrid/1000",
+            "value": 39.82863611111043,
+            "unit": "ms/iter",
+            "extra": "iterations: 18\ncpu: 39.825712000000145 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Hybrid/16384",
+            "value": 87.50202637500593,
+            "unit": "ms/iter",
+            "extra": "iterations: 8\ncpu: 87.49003737499805 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Hybrid/32768",
+            "value": 123.69087860001855,
+            "unit": "ms/iter",
+            "extra": "iterations: 5\ncpu: 123.67404760000227 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Hybrid/65536",
+            "value": 198.7587727500113,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 198.7484382500071 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Hybrid/262144",
+            "value": 334.4673410000496,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 334.4533660000195 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Hybrid/1048576",
+            "value": 428.0254389999527,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 427.98495499999945 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Hybrid/4194304",
+            "value": 482.39004849995126,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 482.3635894999825 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Hybrid64K/1000",
+            "value": 39.55042855555904,
+            "unit": "ms/iter",
+            "extra": "iterations: 18\ncpu: 39.54848166666617 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Hybrid64K/16384",
+            "value": 87.66198924999458,
+            "unit": "ms/iter",
+            "extra": "iterations: 8\ncpu: 87.65592700000013 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Hybrid64K/32768",
+            "value": 123.68374300001506,
+            "unit": "ms/iter",
+            "extra": "iterations: 6\ncpu: 123.67568116666423 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Hybrid64K/65536",
+            "value": 186.37812600002235,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 186.3592907499907 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Hybrid64K/262144",
+            "value": 335.43922949991156,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 335.42764349999743 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Hybrid64K/1048576",
+            "value": 475.7922045000669,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 475.7534860000021 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Hybrid64K/4194304",
+            "value": 551.1060630001339,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 551.0653810000008 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Grouper/1000",
+            "value": 48.451411714284276,
+            "unit": "ms/iter",
+            "extra": "iterations: 14\ncpu: 48.44891442857196 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Grouper/16384",
+            "value": 91.07793575000755,
+            "unit": "ms/iter",
+            "extra": "iterations: 8\ncpu: 91.0738672500031 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Grouper/32768",
+            "value": 131.4263222000136,
+            "unit": "ms/iter",
+            "extra": "iterations: 5\ncpu: 131.41748840000673 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Grouper/65536",
+            "value": 201.74935724998022,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 201.73605224999847 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Grouper/262144",
+            "value": 379.360365000025,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 379.3330379999986 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Grouper/1048576",
+            "value": 570.1961170000232,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 570.1533590000167 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Grouper/4194304",
+            "value": 665.4499060000489,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 665.4189079999924 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Fixed/1000",
+            "value": 42.318485529409266,
+            "unit": "ms/iter",
+            "extra": "iterations: 17\ncpu: 42.3125396470609 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Fixed/16384",
+            "value": 79.93720344446349,
+            "unit": "ms/iter",
+            "extra": "iterations: 9\ncpu: 79.93058122222389 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Fixed/32768",
+            "value": 111.26013016667002,
+            "unit": "ms/iter",
+            "extra": "iterations: 6\ncpu: 111.25413566666491 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Fixed/65536",
+            "value": 168.91988250000622,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 168.90513874999158 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Fixed/262144",
+            "value": 331.5175554999996,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 331.4958304999891 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Fixed/1048576",
+            "value": 506.6255540000384,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 506.5896680000037 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Fixed/4194304",
+            "value": 581.665823000094,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 581.6410019999694 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Batch/1000",
+            "value": 44.3365109999983,
+            "unit": "ms/iter",
+            "extra": "iterations: 15\ncpu: 44.33354006666453 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Batch/16384",
+            "value": 90.56717557142032,
+            "unit": "ms/iter",
+            "extra": "iterations: 7\ncpu: 90.56139085713865 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Batch/32768",
+            "value": 129.04724749997362,
+            "unit": "ms/iter",
+            "extra": "iterations: 6\ncpu: 129.0351821666699 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Batch/65536",
+            "value": 191.4404105000358,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 191.420031749999 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Batch/262144",
+            "value": 366.30999950000387,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 366.2775005000185 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Batch/1048576",
+            "value": 568.1783570000789,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 568.0932770000027 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Batch/4194304",
+            "value": 667.4947789999806,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 667.4618090000308 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Single/1000",
+            "value": 44.87609718749752,
+            "unit": "ms/iter",
+            "extra": "iterations: 16\ncpu: 44.866343624999416 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Single/16384",
+            "value": 90.66384925000648,
+            "unit": "ms/iter",
+            "extra": "iterations: 8\ncpu: 90.65452887499958 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Single/32768",
+            "value": 135.5504382000163,
+            "unit": "ms/iter",
+            "extra": "iterations: 5\ncpu: 135.53695059999882 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Single/65536",
+            "value": 189.2269854999995,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 189.20332774999338 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Single/262144",
+            "value": 381.66588600006435,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 381.62185699999895 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Single/1048576",
+            "value": 555.2262300000166,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 555.141821999996 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Single/4194304",
+            "value": 646.2425669999448,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 646.2052470000117 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Partitioned/1000",
+            "value": 94.07495928573033,
+            "unit": "ms/iter",
+            "extra": "iterations: 7\ncpu: 94.06887600000248 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Partitioned/16384",
+            "value": 131.2948803999916,
+            "unit": "ms/iter",
+            "extra": "iterations: 5\ncpu: 131.278999999995 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Partitioned/32768",
+            "value": 154.64610800000855,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 154.62725624999507 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Partitioned/65536",
+            "value": 190.36879424999142,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 190.34199599998658 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Partitioned/262144",
+            "value": 298.8904059999413,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 298.84934399998997 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Partitioned/1048576",
+            "value": 401.84309249991657,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 401.82290849998026 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Partitioned/4194304",
+            "value": 475.63799200008816,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 475.5929915000081 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Hybrid16K/1000",
+            "value": 44.178595000005316,
+            "unit": "ms/iter",
+            "extra": "iterations: 16\ncpu: 44.176286750001736 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Hybrid16K/16384",
+            "value": 90.50428475001127,
+            "unit": "ms/iter",
+            "extra": "iterations: 8\ncpu: 90.49127699999815 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Hybrid16K/32768",
+            "value": 163.36551099999497,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 163.34823725000547 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Hybrid16K/65536",
+            "value": 214.8052560000148,
+            "unit": "ms/iter",
+            "extra": "iterations: 3\ncpu: 214.76952333334035 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Hybrid16K/262144",
+            "value": 329.3588935000571,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 329.3280135000032 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Hybrid16K/1048576",
+            "value": 438.9808375000257,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 438.93011549999983 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Hybrid16K/4194304",
+            "value": 497.0829244999777,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 497.03491399998256 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Hybrid/1000",
+            "value": 44.09305912498951,
+            "unit": "ms/iter",
+            "extra": "iterations: 16\ncpu: 44.089929500000125 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Hybrid/16384",
+            "value": 88.9974178750208,
+            "unit": "ms/iter",
+            "extra": "iterations: 8\ncpu: 88.99112225000039 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Hybrid/32768",
+            "value": 131.20983520002483,
+            "unit": "ms/iter",
+            "extra": "iterations: 5\ncpu: 131.19691680000187 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Hybrid/65536",
+            "value": 210.72348533334662,
+            "unit": "ms/iter",
+            "extra": "iterations: 3\ncpu: 210.70648933332828 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Hybrid/262144",
+            "value": 331.91948300009244,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 331.89978350000615 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Hybrid/1048576",
+            "value": 441.89797900003214,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 441.8440235000105 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Hybrid/4194304",
+            "value": 506.7815529998825,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 506.7563400000381 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Hybrid64K/1000",
+            "value": 44.386443562501654,
+            "unit": "ms/iter",
+            "extra": "iterations: 16\ncpu: 44.381710437502164 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Hybrid64K/16384",
+            "value": 90.88568862500779,
+            "unit": "ms/iter",
+            "extra": "iterations: 8\ncpu: 90.87688237499947 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Hybrid64K/32768",
+            "value": 135.49562700000024,
+            "unit": "ms/iter",
+            "extra": "iterations: 5\ncpu: 135.48198200001025 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Hybrid64K/65536",
+            "value": 197.9013140000158,
+            "unit": "ms/iter",
+            "extra": "iterations: 3\ncpu: 197.88527899999053 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Hybrid64K/262144",
+            "value": 356.02775999996084,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 355.9960659999888 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Hybrid64K/1048576",
+            "value": 491.00898899996537,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 490.95791199999894 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Hybrid64K/4194304",
+            "value": 563.4563030000663,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 563.4014560000082 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Grouper/1000",
+            "value": 78.37865311110666,
+            "unit": "ms/iter",
+            "extra": "iterations: 9\ncpu: 78.36954788888937 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Grouper/16384",
+            "value": 131.45626519999496,
+            "unit": "ms/iter",
+            "extra": "iterations: 5\ncpu: 131.4350826000009 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Grouper/32768",
+            "value": 183.60134524999694,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 183.58698900000547 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Grouper/65536",
+            "value": 266.7622250000174,
+            "unit": "ms/iter",
+            "extra": "iterations: 3\ncpu: 266.74992466666936 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Grouper/262144",
+            "value": 517.4002920000476,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 517.3330220000025 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Grouper/1048576",
+            "value": 736.3191599999936,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 736.2539900000229 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Grouper/4194304",
+            "value": 867.0449339999777,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 866.961635999985 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Fixed/1000",
+            "value": 179.6255889999543,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 179.6101142499964 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Fixed/16384",
+            "value": 234.7796599999583,
+            "unit": "ms/iter",
+            "extra": "iterations: 3\ncpu: 234.75046933333488 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Fixed/32768",
+            "value": 307.1888065001076,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 307.17028649999634 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Fixed/65536",
+            "value": 390.52718900006766,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 390.4948324999964 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Fixed/262144",
+            "value": 608.3398770001622,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 608.3066499999745 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Fixed/1048576",
+            "value": 825.372636000111,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 825.2967660000081 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Fixed/4194304",
+            "value": 921.5267209999638,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 921.4474639999821 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Batch/1000",
+            "value": 181.46263174998012,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 181.44511900000282 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Batch/16384",
+            "value": 276.5211383333129,
+            "unit": "ms/iter",
+            "extra": "iterations: 3\ncpu: 276.50090933332194 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Batch/32768",
+            "value": 351.35074200002236,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 351.31849350000266 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Batch/65536",
+            "value": 465.5689409999013,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 465.5244454999945 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Batch/262144",
+            "value": 815.2599469999586,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 815.1948070000117 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Batch/1048576",
+            "value": 1117.8797379998286,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 1117.783452000026 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Batch/4194304",
+            "value": 1299.2026909998913,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 1299.0072270000041 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Single/1000",
+            "value": 182.68697374998055,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 182.63138425000136 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Single/16384",
+            "value": 273.6004020000564,
+            "unit": "ms/iter",
+            "extra": "iterations: 3\ncpu: 273.5821823333329 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Single/32768",
+            "value": 356.6128840000147,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 356.5819189999786 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Single/65536",
+            "value": 490.0472560000253,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 489.9959524999815 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Single/262144",
+            "value": 838.5942630000045,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 838.5064600000192 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Single/1048576",
+            "value": 1140.2308130000165,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 1140.1407980000045 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Single/4194304",
+            "value": 1331.1717149999822,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 1331.0564549999526 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Partitioned/1000",
+            "value": 261.04617800001506,
+            "unit": "ms/iter",
+            "extra": "iterations: 3\ncpu: 261.0226609999889 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Partitioned/16384",
+            "value": 314.2740660000527,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 314.24459900000556 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Partitioned/32768",
+            "value": 357.9593440000508,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 357.9355085000202 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Partitioned/65536",
+            "value": 425.5002014999718,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 425.4514394999944 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Partitioned/262144",
+            "value": 589.1295159999572,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 589.0819580000084 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Partitioned/1048576",
+            "value": 773.6636110000745,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 773.5836150000068 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Partitioned/4194304",
+            "value": 827.4923779999881,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 827.407791999974 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Hybrid16K/1000",
+            "value": 183.3163910000053,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 183.3032217499948 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Hybrid16K/16384",
+            "value": 274.41450533334927,
+            "unit": "ms/iter",
+            "extra": "iterations: 3\ncpu: 274.38534733333125 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Hybrid16K/32768",
+            "value": 386.2451830000282,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 386.2035619999915 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Hybrid16K/65536",
+            "value": 465.60672700002215,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 465.56756150002343 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Hybrid16K/262144",
+            "value": 654.0901759999542,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 654.0494149999745 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Hybrid16K/1048576",
+            "value": 824.6994569999515,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 824.6444569999767 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Hybrid16K/4194304",
+            "value": 894.9128240001301,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 894.8493629999916 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Hybrid/1000",
+            "value": 182.52552374997322,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 182.5085249999887 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Hybrid/16384",
+            "value": 271.33241466663094,
+            "unit": "ms/iter",
+            "extra": "iterations: 3\ncpu: 271.30988866665956 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Hybrid/32768",
+            "value": 360.97486999995,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 360.95021450000786 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Hybrid/65536",
+            "value": 467.4596184999018,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 467.39793800000484 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Hybrid/262144",
+            "value": 666.2911579999218,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 666.2322250000443 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Hybrid/1048576",
+            "value": 843.0965319998904,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 843.028051000033 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Hybrid/4194304",
+            "value": 896.1529509999764,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 896.1213260000136 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Hybrid64K/1000",
+            "value": 182.7740090000134,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 182.75671025000406 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Hybrid64K/16384",
+            "value": 274.8417436666841,
+            "unit": "ms/iter",
+            "extra": "iterations: 3\ncpu: 274.8181036666703 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Hybrid64K/32768",
+            "value": 350.7321534999619,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 350.71314449999136 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Hybrid64K/65536",
+            "value": 489.6393195000428,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 489.59865800000557 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Hybrid64K/262144",
+            "value": 785.4315469999165,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 785.3615399999967 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Hybrid64K/1048576",
+            "value": 960.9745540001313,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 960.8080689999952 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Hybrid64K/4194304",
+            "value": 1003.2657220001511,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 1003.1747759999803 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/DensePrefetch/1000",
+            "value": 183.16043449999597,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 183.152671000002 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/DensePrefetch/16384",
+            "value": 272.3806643333167,
+            "unit": "ms/iter",
+            "extra": "iterations: 3\ncpu: 272.3547373333304 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/DensePrefetch/32768",
+            "value": 339.41436450004403,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 339.3741434999811 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/DensePrefetch/65536",
+            "value": 438.4529910000765,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 438.4110570000246 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/DensePrefetch/262144",
+            "value": 668.2127560000026,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 668.1583069999988 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/DensePrefetch/1048576",
+            "value": 876.1212650001653,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 876.0274320000008 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/DensePrefetch/4194304",
+            "value": 989.2445660000249,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 989.1586409999604 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolSelected/Single/262144",
+            "value": 586.5855679999186,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 586.5323730000114 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolSelected/Partitioned/262144",
+            "value": 415.6233415000088,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 415.60570199999347 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolSelected/Hybrid16K/262144",
+            "value": 441.5852370000266,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 441.5550755000197 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolSelected/Hybrid/262144",
+            "value": 448.1639205000647,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 448.14479949999964 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolSelected/Hybrid64K/262144",
+            "value": 490.6585989999712,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 490.6225965000033 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolSparse/Single/4194304",
+            "value": 55.47315683334849,
+            "unit": "ms/iter",
+            "extra": "iterations: 12\ncpu: 55.46825925000102 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolSparse/Partitioned/4194304",
+            "value": 80.4947261111061,
+            "unit": "ms/iter",
+            "extra": "iterations: 9\ncpu: 80.4878996666629 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolSparse/Hybrid16K/4194304",
+            "value": 56.19594208333941,
+            "unit": "ms/iter",
+            "extra": "iterations: 12\ncpu: 56.17754550000124 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolSparse/Hybrid/4194304",
+            "value": 56.37826716665965,
+            "unit": "ms/iter",
+            "extra": "iterations: 12\ncpu: 56.374316333332786 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolSparse/Hybrid64K/4194304",
+            "value": 57.07240127274169,
+            "unit": "ms/iter",
+            "extra": "iterations: 11\ncpu: 57.06259036364 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolAlternating/Grouper/4194304",
+            "value": 492.884029000038,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 492.8515990000051 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolAlternating/Fixed/4194304",
+            "value": 553.689587000008,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 553.5770449999973 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolAlternating/Batch/4194304",
+            "value": 754.7337080000034,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 754.6754830000282 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolAlternating/Single/4194304",
+            "value": 753.4525339999618,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 753.3922979999943 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolAlternating/Partitioned/4194304",
+            "value": 531.4852970000175,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 531.4376569999695 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolAlternating/Hybrid16K/4194304",
+            "value": 520.9158299999217,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 520.8525770000278 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolAlternating/Hybrid/4194304",
+            "value": 530.3612600000633,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 530.3052650000382 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolAlternating/Hybrid64K/4194304",
+            "value": 579.5164339999701,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 579.4710139999779 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolAlternating/DensePrefetch/4194304",
+            "value": 559.6613510001589,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 559.5915709999986 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64LongParts/Grouper/4194304",
+            "value": 2970.9276070000215,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 2969.4407570000294 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64LongParts/Fixed/4194304",
+            "value": 2107.5351140000294,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 2107.357026000045 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64LongParts/Batch/4194304",
+            "value": 2366.520543999968,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 2366.331838000008 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64LongParts/Single/4194304",
+            "value": 2431.3063320000765,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 2431.1258939999902 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64LongParts/Partitioned/4194304",
+            "value": 1916.3497350000398,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 1915.782049000029 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64LongParts/Hybrid16K/4194304",
+            "value": 1964.313458000106,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 1952.648211000053 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64LongParts/Hybrid/4194304",
+            "value": 1929.0831939999862,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 1928.9017240000135 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64LongParts/Hybrid64K/4194304",
+            "value": 2010.26676399988,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 2010.050628999977 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolLongParts/Grouper/4194304",
+            "value": 3650.8829869999317,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 3650.4396780000548 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolLongParts/Fixed/4194304",
+            "value": 4860.12740000001,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 4859.746040999994 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolLongParts/Batch/4194304",
+            "value": 5648.873898999909,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 5648.2265989999405 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolLongParts/Single/4194304",
+            "value": 5551.955972000087,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 5551.48976299995 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolLongParts/Partitioned/4194304",
+            "value": 4778.962960000172,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 4778.499448000048 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolLongParts/Hybrid16K/4194304",
+            "value": 4644.122799999877,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 4643.7685879999435 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolLongParts/Hybrid/4194304",
+            "value": 5036.1132030000135,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 5035.752763000005 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolLongParts/Hybrid64K/4194304",
+            "value": 5237.758597000038,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 5237.287193000043 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolLongParts/DensePrefetch/4194304",
+            "value": 4611.4247210000485,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 4611.020001999918 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Clustered/Grouper/262144",
+            "value": 124.47130333331795,
+            "unit": "ms/iter",
+            "extra": "iterations: 6\ncpu: 124.46404933333118 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Clustered/Fixed/262144",
+            "value": 69.35124149999865,
+            "unit": "ms/iter",
+            "extra": "iterations: 10\ncpu: 69.34339629999613 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Clustered/Batch/262144",
+            "value": 71.10949309999341,
+            "unit": "ms/iter",
+            "extra": "iterations: 10\ncpu: 71.1030439999945 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Clustered/Single/262144",
+            "value": 70.98713160000898,
+            "unit": "ms/iter",
+            "extra": "iterations: 10\ncpu: 70.98032840000315 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Clustered/Partitioned/262144",
+            "value": 121.11728883333701,
+            "unit": "ms/iter",
+            "extra": "iterations: 6\ncpu: 121.06986816667131 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Clustered/Hybrid16K/262144",
+            "value": 71.12725639999553,
+            "unit": "ms/iter",
+            "extra": "iterations: 10\ncpu: 71.1211255999956 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Clustered/Hybrid/262144",
+            "value": 71.476559000007,
+            "unit": "ms/iter",
+            "extra": "iterations: 10\ncpu: 71.4712779000024 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Clustered/Hybrid64K/262144",
+            "value": 71.72323980000783,
+            "unit": "ms/iter",
+            "extra": "iterations: 10\ncpu: 71.71627660000013 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolClustered/Grouper/262144",
+            "value": 198.946449999994,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 198.92858899999055 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolClustered/Fixed/262144",
+            "value": 176.25351549997959,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 176.23862199999962 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolClustered/Batch/262144",
+            "value": 174.34393025001782,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 174.33111475000374 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolClustered/Single/262144",
+            "value": 178.4947164999835,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 178.48089099999243 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolClustered/Partitioned/262144",
+            "value": 247.22212566666713,
+            "unit": "ms/iter",
+            "extra": "iterations: 3\ncpu: 247.19606866669133 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolClustered/Hybrid16K/262144",
+            "value": 189.28723950000403,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 189.26773274998254 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolClustered/Hybrid/262144",
+            "value": 198.08741324999346,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 198.0689385000005 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolClustered/Hybrid64K/262144",
+            "value": 196.4245919999712,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 196.40590425001392 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolClustered/DensePrefetch/262144",
+            "value": 173.29216474996656,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 173.28118200001086 ms\nthreads: 1"
           }
         ]
       }
