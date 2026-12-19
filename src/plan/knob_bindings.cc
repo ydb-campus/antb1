@@ -17,6 +17,16 @@
 namespace antb1::plan {
 namespace {
 
+std::string_view OwnerPrefix(KnobScope scope) {
+  switch (scope) {
+    case KnobScope::kGlobalOrJoin:
+      return "Join:";
+    case KnobScope::kGlobalOrAggregate:
+      return "Aggregate:";
+  }
+  std::unreachable();
+}
+
 bool IsOwner(KnobScope scope, const LogicalNode& node) {
   switch (scope) {
     case KnobScope::kGlobalOrJoin:
@@ -37,8 +47,7 @@ const KnobTargets* KnobTargets::Child(std::size_t index) const {
 arrow::Result<KnobBindings> ResolveKnobs(const LogicalNodePtr& input, KnobId id,
                                          const KnobContext& context, std::size_t run) {
   const auto& descriptor = KnobInfo(id);
-  const std::string_view kind =
-      descriptor.scope == KnobScope::kGlobalOrJoin ? "Join:" : "Aggregate:";
+  const auto kind = OwnerPrefix(descriptor.scope);
   KnobBindings result;
   std::optional<PlanAddresses> addresses;
   std::vector<KnobEvaluation> pending;
