@@ -230,8 +230,11 @@ under [ADR 0005](0005-error-boundary.md).
 - **K4** adds the first proven planner override. Resolve before rewriting and test earlier target
   removal and superseded attempts.
 - **K5** perturbs eligible settings per seed in `diff-random` and compares answers.
-- **K6** remeasures the eligible decisions from ADRs 0029 and 0030 on one binary with matched inputs
-  and balanced arm order, then presents the evidence for a maintainer decision on status.
+- **K6-A** builds the paired benchmark driver and measures the ordinary probe row filter from
+  ADR 0029 globally and at individual joins (K6.1 and K6.2).
+- **K6-B** adds a global sharing switch for ADR 0030 and measures the two decisions together
+  on one binary (K6.3 through K6.5). Balance run order across the four combinations, then present
+  the evidence for a maintainer decision on status.
 
 ### K3 implementation
 
@@ -286,6 +289,18 @@ The extra comparison ignores timings and memory. Even an unread setting must pre
 Count an application once per case only when the retained diagnostics show a read. Report the first
 such case for each switch so a maintainer can replay it. Per-operator selector and retry coverage
 stays in the engine tests, where fixtures can guarantee a particular owner and decision site.
+
+### K6-A implementation
+
+The [paired measurements](../probe-filter-comparison.md) use the same setting scope for both
+`auto` and `off`. This includes the cost of resolving a local selector on both sides. A separate
+run without settings supplies the reference answer. Measure the global policy directly because
+disabling one filter can change the work left for other filters.
+
+Discover addresses on the selected logical tree. Time a target only if the retained execution
+consults its setting. Check actual scan work in separate profiles because sampling may still
+decline a filter. The comparison leaves part pruning, group filters and other independent
+choices under their existing policies.
 
 ## Alternatives considered
 
