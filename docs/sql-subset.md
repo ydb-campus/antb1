@@ -1784,6 +1784,13 @@ Project x, tag
       └─Scan table=e source=parquet(files=1, rows=12) columns=[i64]
 ```
 
+### `explain --addresses`
+
+`antb1 explain --addresses` appends a private structural address to each logical plan node. It shows
+`[address=unavailable]` when the node lacks a portable identity or an unambiguous selector.
+Use this flag with logical EXPLAIN only. See [matching nodes across runs](planner-tracing.md#match-a-logical-node-across-runs)
+for the corresponding full-detail trace field and duplicate subtree selectors.
+
 ### `explain --physical`
 
 `antb1 explain --physical` prints the physical plan the query would run, without running it: the operator tree

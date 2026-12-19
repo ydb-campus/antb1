@@ -124,6 +124,20 @@ SELECT verify(count(*) = count(*) FILTER (phase <> 'storage' AND node IS NULL AN
         len(list_filter(json_keys(evidence), lambda k: k <> 'fallback')) = 0)),
     'workload redaction') FROM trace_events;
 SELECT verify(count(*) = 5 AND count(*) FILTER (
-    regexp_matches(content, 'private_source|private_output|private_missing|edge[.]parquet|SELECT ', 'i')) = 0,
+    regexp_matches(content, 'private_source|private_output|private_missing|edge[.]parquet|SELECT |stable_id|:v1:', 'i')) = 0,
     'anonymous traces omit SQL, identifiers, paths and error text')
 FROM read_text(['detailed.jsonl','changed.jsonl','capped.jsonl','selected.jsonl','workload.jsonl']);
+
+-- Cross-check a real private bind, its correlated input and the physical owner's final address.
+SET VARIABLE trace_a = 'addresses.jsonl';
+RESET VARIABLE trace_b;
+.read analysis.sql
+SELECT verify(count(*) > 0 AND count(*) FILTER ((node->>'stable_id') IS NULL) = 0,
+    'every named node including correlated and intermediate snapshots has a stable ID')
+FROM trace_events WHERE phase = 'snapshot';
+SELECT verify(count(*) FILTER (kind = 'DependentJoin' AND rule = 'initial') > 0
+    AND count(*) FILTER (step = 29 AND len(child_path) = 0 AND NOT ambiguous) = 1,
+    'full trace links initial and final trees') FROM trace_stable_ids;
+SELECT verify(count(*) > 0, 'physical owner points at an addressable logical root')
+FROM trace_cardinality c JOIN trace_stable_ids s ON c.attempt_id = s.attempt_id AND c.logical_node = s.node_id
+WHERE s.step = 29 AND len(s.child_path) = 0;

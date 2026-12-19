@@ -78,6 +78,7 @@ SET VARIABLE trace_a = 'baseline.jsonl';
 SELECT verify(count(*) = 9 AND min(recording) = 'a' AND max(recording) = 'a', 'one recording')
 FROM trace_tries;
 SELECT verify(count(*) = 0, 'one recording has no pairs') FROM trace_first_difference;
+SELECT verify(count(*) = 0, 'anonymous traces have no stable IDs') FROM trace_stable_ids;
 SELECT verify(list(completeness ORDER BY try_id) =
     ['complete','complete','truncated','incomplete','unsupported','incomplete']
     AND count(*) FILTER (try_id = 2 AND result = 'failed') = 1
@@ -132,3 +133,94 @@ SELECT verify(count(*) = 3
     AND count(*) FILTER (query_id = 2 AND try_id = 3 AND a_event = 12 AND a_rule = 'inner_step') = 1,
     'first difference by complete pair, excluding timing and transient IDs')
 FROM trace_first_difference;
+
+-- A private recording reuses one scan twice, retains an unchanged root and then
+-- supersedes the attempt. The second attempt has an incomplete tree referencing
+-- the first attempt's scan. Its final root has a fresh local ID in each recording.
+INSERT INTO events (query_id, event_id, attempt_id, node_id, phase, rule, reason, step, "after", node, evidence)
+VALUES
+    (3,1,0,0,'statement','start','requested',0,0,NULL,'{"full":1}'),
+    (3,2,1,1,'snapshot','node','defined',1,0,
+     '{"kind":"Scan","inputs":[],"columns":[],"stable_id":"Scan:v1:11111111111111111111111111111111"}','{}'),
+    (3,3,1,1,'logical','initial','bound',1,1,NULL,'{}'),
+    (3,4,1,2,'snapshot','node','defined',1,0,
+     '{"kind":"Join","inputs":[1,1],"columns":[],"stable_id":"Join:v1:22222222222222222222222222222222"}','{}'),
+    (3,5,1,2,'logical','unnest','root_replaced',1,2,NULL,'{}'),
+    (3,6,1,2,'logical','prune','same_root',11,0,NULL,'{}'),
+    (3,7,1,0,'planning','attempt','superseded',0,0,NULL,'{}'),
+    (3,8,2,3,'snapshot','node','defined',1,0,
+     '{"kind":"Filter","inputs":[1],"columns":[],"stable_id":"Filter:v1:33333333333333333333333333333333"}','{}'),
+    (3,9,2,3,'logical','initial','bound',1,3,NULL,'{}'),
+    (3,10,2,4,'snapshot','node','defined',1,0,'{"kind":"Scan","inputs":[],"columns":[]}','{}'),
+    (3,11,2,4,'logical','unnest','root_replaced',1,4,NULL,'{}'),
+    (3,12,2,5,'snapshot','node','defined',29,0,
+     '{"kind":"Scan","inputs":[],"columns":[],"stable_id":"Scan:v1:11111111111111111111111111111111"}','{}'),
+    (3,13,2,5,'logical','resolve_positions','root_replaced',29,5,NULL,'{}'),
+    (3,14,0,0,'statement','finish','completed',0,0,NULL,'{}');
+COPY (SELECT * FROM events WHERE query_id = 3 ORDER BY event_id) TO 'full_a.jsonl' (FORMAT JSON);
+UPDATE events SET node_id = 55, "after" = IF("after" = 5, 55, "after") WHERE query_id = 3 AND node_id = 5;
+COPY (SELECT * FROM events WHERE query_id = 3 ORDER BY event_id) TO 'full_b.jsonl' (FORMAT JSON);
+SET VARIABLE trace_a = 'full_a.jsonl';
+SET VARIABLE trace_b = 'full_b.jsonl';
+.read analysis.sql
+
+SELECT verify(count(*) = 16 AND count(*) FILTER (discarded) = 14
+    AND count(*) FILTER (event_id IN (9,11)) = 0
+    AND count(*) FILTER (event_id = 3 AND NOT ambiguous AND occurrences = 1) = 2,
+    'stable IDs require a complete tree scoped to one attempt') FROM trace_stable_ids;
+SELECT verify(count(*) = 8 AND count(*) FILTER (ambiguous AND occurrences = 2) = 8
+    AND count(*) FILTER (child_path = [0]) = 4 AND count(*) FILTER (child_path = [1]) = 4,
+    'shared paths count separately for every pass including unchanged roots')
+FROM trace_stable_ids WHERE event_id IN (5,6) AND kind = 'Scan';
+SELECT verify(count(*) = 1 AND min(a.node_id) = 5 AND min(b.node_id) = 55,
+    'unique stable ID matches across recordings with different local IDs')
+FROM trace_stable_ids a JOIN trace_stable_ids b USING (query_id, try_id, step, rule, stable_id)
+WHERE a.recording = 'a' AND b.recording = 'b' AND step = 29
+    AND NOT a.ambiguous AND NOT b.ambiguous AND NOT a.discarded AND NOT b.discarded;
+
+-- A path and its parent have explicit null IDs. The other branch remains addressable, with
+-- duplicate scans. A missing ID in an older snapshot, in contrast, invalidates the whole pass.
+INSERT INTO events (query_id, event_id, phase, rule, node_id, node, evidence) VALUES
+    (4,1,'statement','start',0,NULL,'{"full":1}'),
+    (4,2,'snapshot','node',2,'{"kind":"Scan","inputs":[],"columns":[],"stable_id":"Scan:v1:11111111111111111111111111111111"}','{}'),
+    (4,3,'snapshot','node',3,'{"kind":"Scan","inputs":[],"columns":[],"stable_id":null}','{}'),
+    (4,4,'snapshot','node',4,'{"kind":"Join","inputs":[2,2],"columns":[],"stable_id":"Join:v1:22222222222222222222222222222222"}','{}'),
+    (4,5,'snapshot','node',5,'{"kind":"Join","inputs":[3,4],"columns":[],"stable_id":null}','{}'),
+    (4,6,'logical','initial',5,NULL,'{}'),
+    (4,8,'logical','prune',7,NULL,'{}'),
+    (4,9,'snapshot','node',9,'{"kind":"Project","inputs":[7],"columns":[],"stable_id":"Project:v1:33333333333333333333333333333333"}','{}'),
+    (4,10,'logical','prune',9,NULL,'{}'),
+    (4,12,'logical','prune',11,NULL,'{}'),
+    (4,25,'logical','prune',24,NULL,'{}'),
+    (4,26,'snapshot','node',26,'{"kind":"Scan","inputs":[],"columns":[]}','{}'),
+    (4,27,'snapshot','node',27,'{"kind":"Join","inputs":[2,26],"columns":[],"stable_id":null}','{}'),
+    (4,28,'logical','prune',27,NULL,'{}'),
+    (4,29,'statement','finish',0,NULL,'{}');
+-- Exactly 500 occurrences, 501 via a wrapper, 501 via fan-out, then a small DAG with 8,191 paths.
+INSERT INTO events (query_id, event_id, phase, rule, node_id, node)
+SELECT 4, id, 'snapshot', 'node', id,
+       json_object('kind', 'UnionAll', 'inputs', list_transform(range(n), lambda i: 2), 'columns', [],
+                   'stable_id', 'UnionAll:v1:' || lpad(id::VARCHAR, 32, '0'))
+FROM (VALUES (7,499), (11,500)) wide(id,n);
+INSERT INTO events (query_id, event_id, phase, rule, node_id, node)
+SELECT 4, id, 'snapshot', 'node', id,
+       json_object('kind', 'Join', 'inputs', [child, child], 'columns', [],
+                   'stable_id', 'Join:v1:' || lpad(id::VARCHAR, 32, '0'))
+FROM (SELECT id, IF(id = 13, 2, id - 1) AS child FROM range(13,25) levels(id));
+COPY (SELECT * FROM events WHERE query_id = 4 ORDER BY event_id) TO 'mixed.jsonl' (FORMAT JSON);
+SET VARIABLE trace_a = 'mixed.jsonl';
+RESET VARIABLE trace_b;
+.read analysis.sql
+
+SELECT verify(count(*) = 3 AND count(*) FILTER (child_path = [1] AND NOT ambiguous) = 1
+    AND count(*) FILTER (child_path IN ([1,0], [1,1]) AND ambiguous AND occurrences = 2) = 2,
+    'explicit unavailable IDs preserve independent branches and their occurrence paths')
+FROM trace_stable_ids WHERE event_id = 6;
+SELECT verify(count(*) = 500 AND count(*) FILTER (ambiguous AND occurrences = 499) = 499,
+    'the occurrence cap includes the root') FROM trace_stable_ids WHERE event_id = 8;
+SELECT verify(count(*) = 0, 'oversized or incomplete trees never return a partial match')
+FROM trace_stable_ids WHERE event_id IN (10,12,25,28);
+
+-- Retaining the IDs alone must not opt an anonymous recording into private comparisons.
+UPDATE trace_events SET evidence = '{"full":0}' WHERE event_id = 1;
+SELECT verify(count(*) = 0, 'stable IDs require explicit full detail') FROM trace_stable_ids;

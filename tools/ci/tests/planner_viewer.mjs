@@ -70,9 +70,10 @@ function viewer() {
     createElement: tag => new Element(tag),
     createElementNS: (_,tag) => new Element(tag),
   };
-  const page = {document, Option, TextDecoder};
+  const clipboard = [];
+  const page = {document, Option, TextDecoder, navigator:{clipboard:{writeText:value => clipboard.push(value)}}};
   script.runInNewContext(page);
-  return {$, load: data => page.load(new File([data], "test.jsonl"))};
+  return {$, clipboard, load: data => page.load(new File([data], "test.jsonl"))};
 }
 
 function button(root, name) {
@@ -178,6 +179,144 @@ function snapshot(node_id, kind, inputs, columns, extra = {}) {
 }
 const pass = (before,after,rule = "prune") =>
   ({phase:"logical", rule, reason:"changed", step:11, before, after, node_id:after});
+
+const stableId = (kind, digit) => kind + ":v1:" + digit.repeat(32);
+const stableNode = (id,kind,inputs,digit) => snapshot(id,kind,inputs,[],{stable_id:stableId(kind,digit)});
+
+test("wide UNION ALL replaces input pages and preserves absolute input positions", async () => {
+  const {$, load} = viewer();
+  const ids = Array.from({length:100},(_,i) => i+1);
+  const panel = $("right"), scan = stableId("Scan","a"), union = stableId("UnionAll","b");
+  for (const full of [1,0]) {
+    const scans = ids.map(id => snapshot(id,"Scan",[],[],full ? {stable_id:scan} : {}));
+    const root = snapshot(101,"UnionAll",ids,[],full ? {stable_id:union} : {});
+    await load(trace([...scans,root,pass(1,101,"unnest")],{full}));
+    const caption = id => full ? "Input " + (id-1) + " · #" + id : "Input #" + id;
+    function checkPage(start) {
+      const visible = panel.descendants().filter(x => x.tag === "button" && x.textContent.startsWith("Input "));
+      const expected = ids.slice(start,start+40);
+      assert.deepEqual(visible.map(x => x.textContent),expected.map(caption));
+      assert.equal(panel.descendants().filter(x => x.tag === "code" && x.textContent === scan).length,
+                   full ? expected.length : 0);
+      assert.equal(button(panel,"← Prev").disabled,start === 0);
+      assert.equal(button(panel,"Next →").disabled,start === 80);
+    }
+    checkPage(0);
+    for (const [action,start] of [["Next →",40],["Next →",80],["← Prev",40],["Next →",80]]) {
+      button(panel,action).onclick();
+      checkPage(start);
+    }
+    button(panel,caption(88)).onclick();
+    assert.match(panel.textContent,/Logical node #88Scan/);
+    if (full) assert.ok(panel.textContent.includes(scan + "~" + union + "/87"));
+    else assert.doesNotMatch(panel.textContent,/Stable ID|:v1:/);
+  }
+});
+
+test("stable IDs are searchable and duplicate selectors start at the nearest unique ancestor", async () => {
+  const {$, load, clipboard} = viewer();
+  const scan = stableId("Scan","a"), join = stableId("Join","c");
+  await load(trace([
+    stableNode(1,"Scan",[],"a"), stableNode(2,"Filter",[1],"b"),
+    stableNode(3,"Scan",[],"a"), stableNode(4,"Filter",[3],"b"),
+    stableNode(5,"Join",[2,4],"c"), stableNode(6,"Project",[5],"d"), pass(1,6,"unnest"),
+    {phase:"rewrite",rule:"scan_columns",reason:"all_required",node_id:3},
+  ],{full:1}));
+  const panel = $("right"), main = $("content");
+  assert.ok(panel.textContent.includes(join));
+  button(panel,"Input 0 · #5").onclick();
+  button(panel,"Input 1 · #4").onclick();
+  assert.ok(panel.textContent.includes(scan));
+  button(panel,"Input 0 · #3").onclick();
+  assert.match(panel.textContent,/Ambiguous in root #6 · 2 occurrences/);
+  const selector = scan + "~" + join + "/1/0";
+  assert.ok(panel.textContent.includes(selector));
+  for (const b of panel.descendants().filter(x => x.tag === "button" && x.textContent === "Copy")) {
+    await b.onclick();
+  }
+  assert.deepEqual(clipboard,[scan,selector]);
+  // The same scan owner occurs in the before and after trees.
+  const rows = main.querySelectorAll("[data-node]").filter(x => x.dataset.node === 1);
+  rows[0].onclick();
+  assert.match(panel.textContent,/Unique in root #1/);
+  assert.doesNotMatch(panel.textContent,/Selector for/);
+  rows[1].onclick();
+  assert.ok(panel.textContent.includes(scan + "~" + join + "/0/0"));
+  $("filter").value = scan;
+  $("filter").oninput();
+  assert.equal($("matches").textContent,"3 shown");
+  assert.match($("timeline").textContent,/node #1 Scan.*node #3 Scan.*scan_columns/);
+  choose($("phase"),"phase/rewrite");
+  assert.equal($("matches").textContent,"1 shown");
+});
+
+test("a path sibling leaves duplicate scans addressable beneath their unique join", async () => {
+  const {$, load} = viewer();
+  const scan = stableId("Scan","a"), join = stableId("Join","b");
+  const named = [stableNode(1,"Scan",[],"a"),stableNode(2,"Scan",[],"a")];
+  const path = snapshot(4,"Scan",[],[],{stable_id:null});
+  const root = inputs => snapshot(5,"UnionAll",inputs,[],{stable_id:null});
+  await load(trace([...named,stableNode(3,"Join",[1,2],"b"),path,root([3,4]),pass(5,5)],{full:1}));
+  choose($("phase"),"steps");
+  $("timeline").children[0].onclick();
+  const panel = $("right");
+  assert.match(panel.textContent,/Stable IDunavailable/);
+  button(panel,"Input #3").onclick();
+  assert.match(panel.textContent,/Unique in root #5/);
+  button(panel,"Input 1 · #2").onclick();
+  assert.match(panel.textContent,/Ambiguous in root #5 · 2 occurrences/);
+  assert.ok(panel.textContent.includes(scan + "~" + join + "/1"));
+  $("filter").value = scan;
+  $("filter").oninput();
+  assert.equal($("matches").textContent,"0 shown"); // No pass is rooted at the scan.
+  choose($("phase"),"all");
+  assert.equal($("matches").textContent,"2 shown");
+
+  // Neither scan has an addressable ancestor if the join is removed.
+  await load(trace([...named,path,root([1,2,4]),pass(5,5)],{full:1}));
+  choose($("phase"),"steps");
+  $("timeline").children[0].onclick();
+  button(panel,"Input #1").onclick();
+  assert.match(panel.textContent,/Ambiguous in root #5 · 2 occurrences/);
+  assert.doesNotMatch(panel.textContent,/Selector for|~null/);
+});
+
+test("stable selectors count shared paths and never follow a missing input into a different attempt", async () => {
+  const {$, load} = viewer();
+  const scan = stableId("Scan","1"), join = stableId("Join","2");
+  const first = [stableNode(1,"Scan",[],"1"),stableNode(2,"Join",[1,1],"2"),pass(1,2)];
+  const second = [stableNode(3,"Filter",[1],"3"),pass(3,3)];
+  await load(trace([
+    ...first.map(e => ({...e,attempt_id:1})), ...second.map(e => ({...e,attempt_id:2})),
+  ],{full:1}));
+  const panel = $("right");
+  button(panel,"Input 1 · #1").onclick();
+  assert.ok(panel.textContent.includes(scan + "~" + join + "/1"));
+  assert.ok(!panel.textContent.includes(join + "/0"));
+  choose($("phase"),"steps");
+  $("timeline").children.at(-1).onclick();
+  assert.match(panel.textContent,/complete tree.*Input 0 · #1 unavailable/);
+  assert.ok(!panel.textContent.includes(scan));
+  assert.doesNotMatch(panel.textContent,/Unique in root|Selector for/);
+});
+
+test("anonymous, older, malformed and incomplete trees cannot supply stable selectors", async () => {
+  const {$, load} = viewer();
+  const leaf = stableNode(1,"Scan",[],"1"), root = stableNode(2,"Join",[1,1],"2");
+  for (const full of [0,"0"]) {
+    await load(trace([leaf,root,pass(1,2)],{full}));
+    assert.doesNotMatch($("right").textContent,/Stable ID|:v1:/);
+    assert.doesNotMatch($("privacy").textContent,/private/);
+  }
+  for (const child of [snapshot(1,"Scan",[],[]),stableNode(1,"Filter",[1],"a")]) {
+    await load(trace([child,root,pass(1,2)],{full:1}));
+    assert.match($("right").textContent,/complete tree/);
+    assert.doesNotMatch($("right").textContent,/Unique in root|Selector for/);
+  }
+  await load(trace([snapshot(1,"Scan",[],[],{stable_id:stableId("Join","a")}),root,pass(1,2)],{full:1}));
+  assert.match($("message").textContent,/Partial view/);
+  assert.doesNotMatch($("right").textContent,/Unique in root|Selector for/);
+});
 
 test("pruning compares column IDs across rebuilt and shared scans below an unchanged schema", async () => {
   const {$, load} = viewer();

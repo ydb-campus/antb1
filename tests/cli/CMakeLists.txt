@@ -24,6 +24,10 @@ endif()
 
 # ---- output formats ----
 antb1_add_cli_golden(
+  explain_addresses
+  ARGS explain --addresses -c "SELECT i16 FROM ok WHERE i16 > 2" --table "ok=${_f}/edge.parquet"
+)
+antb1_add_cli_golden(
   query_table
   ARGS query --threads 1 -c "${_count}" --table "${_t}"
 )

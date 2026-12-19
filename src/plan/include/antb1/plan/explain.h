@@ -18,7 +18,8 @@ namespace antb1::plan {
 //
 // Column names that are not plain identifiers are double-quoted; strings and names show bytes
 // outside printable ASCII as \xHH.
-std::string Explain(const LogicalPlan& plan);
+// Enable addresses to append a private, occurrence-specific selector when one is available.
+std::string Explain(const LogicalPlan& plan, bool addresses = false);
 
 // The line of one node (without its inputs), as Explain shows it.
 std::string ExplainNode(const LogicalNode& node);

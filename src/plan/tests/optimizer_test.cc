@@ -23,6 +23,7 @@
 #include "antb1/plan/literal.h"
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/shared_sub_plans.h"
+#include "antb1/plan/stable_id.h"
 
 #include "../compute_safety.h"
 #include "plan_test_util.h"
@@ -2061,6 +2062,64 @@ TraceNode SnapshotOf(const LogicalNodePtr& root, bool full = false) {
   }
   ADD_FAILURE() << "missing snapshot";
   return {};
+}
+
+TEST(OptimizerTest, PrivateSnapshotsGainAnAddressAfterPruningUnsupportedFields) {
+  // The unpruned catalog entry for t includes an unsupported LIST column.
+  const auto catalog = MakeCatalog();
+  constexpr auto kSql = "SELECT i16 FROM t";
+  const auto bound = BindSql(kSql, catalog);
+  const auto optimized = testing::PlanSql(kSql, catalog);
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+  EXPECT_TRUE(SnapshotOf(bound->root, true).stable_id.empty());
+  EXPECT_FALSE(SnapshotOf(optimized->root, true).stable_id.empty());
+  EXPECT_TRUE(SnapshotOf(optimized->root, false).stable_id.empty());
+}
+
+TEST(OptimizerTest, PrivateSnapshotsDistinguishOuterBindingsOfSharedNodes) {
+  const auto plan = BindSql(
+      "SELECT a.p FROM dec a WHERE EXISTS (SELECT 1 FROM dec b WHERE b.p=a.p)", MakeCatalog());
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  const auto* join = std::get_if<DependentJoinNode>(&Nth(*plan, 1));
+  ASSERT_NE(join, nullptr);
+  auto changed = *join;
+  changed.left = Node(LimitNode{.input = join->left, .limit = 2});
+  const auto a = Node(*join);
+  const auto b = Node(changed);
+  const auto* right = join->right.get();
+  const auto original = ComputeStableIds(a).at(right);
+  const auto rebound = ComputeStableIds(b).at(right);
+  ASSERT_NE(original, rebound);
+
+  testing::TraceRecorder sink;
+  PlannerTrace trace(sink, {.plans = TracePlans::kAll, .full = true});
+  trace.Start();
+  const auto detached = trace.CandidateSnapshot("test", join->right);
+  const auto first = trace.CandidateSnapshot("test", a);
+  const auto second = trace.CandidateSnapshot("test", b);
+  const auto recorded = sink.events.size();
+  EXPECT_EQ(trace.CandidateSnapshot("test", b), second);
+  EXPECT_EQ(trace.CandidateSnapshot("test", a), first);
+  EXPECT_EQ(sink.events.size(), recorded);
+  trace.Finish(true);
+  const auto definition = [&](uint64_t id) -> TraceNode {
+    for (const auto& event : sink.events) {
+      if (event.node && event.node_id == id) {
+        return *event.node;
+      }
+    }
+    ADD_FAILURE() << "missing child " << id;
+    return {};
+  };
+  EXPECT_TRUE(definition(detached).stable_id.empty());
+  const auto before = definition(first).inputs;
+  const auto after = definition(second).inputs;
+  ASSERT_EQ(before.size(), 2U);
+  ASSERT_EQ(after.size(), 2U);
+  EXPECT_NE(before[1], after[1]);
+  EXPECT_EQ(definition(before[1]).stable_id, original);
+  EXPECT_EQ(definition(after[1]).stable_id, rebound);
 }
 
 TEST(OptimizerTest, SnapshotsNameOnlyTheScannedFieldsAndOnlyInFullDetail) {

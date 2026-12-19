@@ -1,0 +1,4 @@
+Output: i16:SMALLINT
+Project i16 [address=Project:v1:da1ebe74a2e1baa89e69feecac1b04ce]
+└─Filter i16 > 2 [address=Filter:v1:cafa341853afaa4c1d1728e892571ab9]
+  └─Scan table=ok source=parquet(files=1, rows=12) columns=[i16] [address=Scan:v1:73a6d144991d9eb4782fc5acc7934175]

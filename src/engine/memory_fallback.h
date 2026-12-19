@@ -23,7 +23,7 @@ auto RunWithMemoryFallback(const plan::LogicalPlan& logical, const plan::Logical
       trace->BeginRun();
       trace->Summary("execution", "mode", TraceOutcome::kApplied,
                      used != nullptr ? "speculative" : "conservative",
-                     {{"node_id", trace->NodeId(chosen.root)}});
+                     {{"node_id", trace->RunRootId(chosen.root)}});
     }
     auto result = run(chosen, used);
     if (trace != nullptr) {

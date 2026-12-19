@@ -14,6 +14,7 @@
 #include "antb1/plan/catalog.h"
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/shared_sub_plans.h"
+#include "antb1/plan/stable_id.h"
 #include "antb1/plan/types.h"
 
 #include "aggregate_placement.h"
@@ -323,7 +324,8 @@ SharedNotes NotesOf(const LogicalPlan& plan) {
 // two spaces under a last input and `│ ` under any earlier one, so every input lines up under its
 // parent.
 void Render(const LogicalNode& node, std::string_view prefix, bool last, bool root,
-            const SharedNotes& notes, std::string& out) {
+            const SharedNotes& notes, const std::optional<PlanAddresses>& addresses,
+            std::vector<std::size_t>& path, std::string& out) {
   if (!root) {
     out += prefix;
     out += last ? "└─" : "├─";
@@ -332,21 +334,31 @@ void Render(const LogicalNode& node, std::string_view prefix, bool last, bool ro
   if (const auto note = notes.find(&node); note != notes.end()) {
     out += note->second;
   }
+  if (addresses) {
+    const auto selector = addresses->Selector(path);
+    out += std::format(" [address={}]", selector.empty() ? "unavailable" : selector);
+  }
   out += '\n';
   std::string child_prefix(prefix);
   if (!root) {
     child_prefix += last ? "  " : "│ ";
   }
-  std::vector<const LogicalNode*> inputs;
-  for (const LogicalNodePtr& input : InputsOf(node)) {
-    if (input != nullptr) {
-      inputs.push_back(input.get());
-    }
+  const auto inputs = InputsOf(node);
+  std::size_t last_input = inputs.size();
+  while (last_input > 0 && !inputs[last_input - 1]) {
+    --last_input;
   }
-  // A Join's left input, then its right one; a UnionAll's and a SetOperation's inputs in the order
-  // written.
-  for (std::size_t i = 0; i < inputs.size(); ++i) {
-    Render(*inputs[i], child_prefix, i + 1 == inputs.size(), false, notes, out);
+  for (std::size_t i = 0; i < last_input; ++i) {
+    if (!inputs[i]) {
+      continue;
+    }
+    if (addresses) {
+      path.push_back(i);
+    }
+    Render(*inputs[i], child_prefix, i + 1 == last_input, false, notes, addresses, path, out);
+    if (addresses) {
+      path.pop_back();
+    }
   }
 }
 
@@ -362,10 +374,15 @@ std::string ExplainOutput(const LogicalPlan& plan) {
   return out;
 }
 
-std::string Explain(const LogicalPlan& plan) {
+std::string Explain(const LogicalPlan& plan, bool addresses) {
   std::string out = ExplainOutput(plan) + '\n';
   if (plan.root != nullptr) {
-    Render(*plan.root, "", false, true, NotesOf(plan), out);
+    std::optional<PlanAddresses> index;
+    if (addresses) {
+      index.emplace(plan.root);
+    }
+    std::vector<std::size_t> path;
+    Render(*plan.root, "", false, true, NotesOf(plan), index, path, out);
   }
   return out;
 }
