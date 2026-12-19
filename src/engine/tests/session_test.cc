@@ -672,7 +672,7 @@ TEST_F(ProbeRowFilterTest, KnobsKeepOnlyTheAttemptSupplyingTheSuccessfulRetry) {
     };
     const auto logical = bind(kCount).ValueOrDie();
     const auto saved = logical;
-    const auto replan = [&]() -> arrow::Result<plan::LogicalPlan> {
+    const auto replan = [&] -> arrow::Result<plan::LogicalPlan> {
       ARROW_ASSIGN_OR_RAISE(auto retry, bind(kOne));
       if (!use_replan) {
         return arrow::Status::Invalid("discard this replan");

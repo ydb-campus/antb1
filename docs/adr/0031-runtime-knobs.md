@@ -60,6 +60,7 @@ values before arithmetic. Keep resource and correctness checks even on a unique 
 | Candidate | Phase and scope | Constraint |
 | --- | --- | --- |
 | Join order and build-side ratio | Planner, global today | Changing search inputs may change shape |
+| `metadata_count` in `CountStarToRowCount` | Planner, global or one Aggregate | Step 5 consults the setting only for a sole global COUNT(*) directly above a scan with an exact count |
 | Sharing admission, including `kMinSharedRows` in `src/plan/shared_sub_plans.cc` | Planner, global or group-wide | No member can speak for the group. Defer local control until a group identity is defined |
 | Probe row-filter attachment in `KeyScanOf` in `src/exec/physical_planner.cc` | Execution, candidate for a single owning logical join | Disable only this attachment. Preserve the independent part-pruning path |
 | Group filter attachment, key publication, direct layout | Execution candidates | Prove each separately. Never loosen the memory gates |
@@ -249,6 +250,27 @@ its slot. Opening the reader records a read even if sampling later declines the 
 sample or a pruned part records none. Stage reads with the task and publish only accepted work.
 Each drain starts with fresh read flags. Strict checks run after a successful statement and ignore
 the history of abandoned runs.
+
+### K4 implementation
+
+The first planner switch targets [step 5](../optimizer-pipeline.md#unnest-and-simplify).
+It has one invocation per optimizer attempt, before the planner starts trials and before it
+saves an execution fallback. Disabling the rewrite keeps the original aggregate and its column IDs.
+The ordinary aggregate counts the rows of the scan with no projected fields after pruning.
+This gives a direct profile comparison against the metadata lookup. Both plans return the same
+integer, including zero on empty input.
+
+Use the same resolver for both phases. Collect evaluations and check aliases against the whole
+input tree before applying any setting for that site. Pass each occurrence its path through this
+tree during the rewrite. Replacing an earlier sibling cannot invalidate another match.
+An earlier pass may already have removed the target, in which case resolution fails at step 5.
+
+Planner evaluations use run 0. A DPccp rebind or fresh memory replan receives a separate attempt.
+A failed replan leaves its evaluations discarded and restores the saved plan's attempt. Duplicate
+settings discovered on the new input still fail as usage errors. Execution run numbers continue
+across a replan. Strict mode considers only the selected planning attempt and the accepted drain,
+or the selected attempt alone for a non-executing EXPLAIN. The
+[usage guide](../sql-subset.md#runtime-knobs) describes selectors, diagnostics and examples.
 
 ## Alternatives considered
 

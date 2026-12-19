@@ -43,7 +43,7 @@ auto RunWithKnobs(const plan::LogicalPlan& chosen, std::span<const KnobSetting> 
   if (settings.empty()) {
     return run(chosen);
   }
-  const auto execute = [&]() -> decltype(run(chosen)) {
+  const auto execute = [&] -> decltype(run(chosen)) {
     if (std::ranges::none_of(settings, [](const KnobSetting& setting) {
           return KnobInfo(setting.id).phase == KnobPhase::kExecution;
         })) {

@@ -98,7 +98,7 @@ rule 5 (aggregate placement) appears at steps 9, 18 and 22, and rule 7 (pruning)
 | 2 | `ReassociatePreservedJoins` for LEFT | Move a selective inner join onto the preserved input when safe and beneficial. |
 | 3 | `SimplifyFilteredLeftJoins` | Convert eligible LEFT joins to INNER when a filter rejects the NULL-padded rows. |
 | 4 | [`FilterIntoUnionBranches`](../src/plan/union_branches.cc) | Translate filters into each UNION ALL arm and discard impossible branches. |
-| 5 | `CountStarToRowCount` | Replace a sole global `COUNT(*)` directly over a scan with an exact metadata count when available. |
+| 5 | `CountStarToRowCount` | Replace a sole global `COUNT(*)` directly over a scan with an exact metadata count when available. [`metadata_count`](sql-subset.md#metadata-counts) can disable this choice globally or per input Aggregate. |
 | 6 | `DependentKeys` | Compute eligible grouping keys from other keys once per group. |
 | 7 | `LimitBelowProject` | Move a limit below projections and computations so it can sit next to a sort. |
 

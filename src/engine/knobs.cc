@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstddef>
 #include <memory>
+#include <ranges>
 #include <span>
 #include <string_view>
 #include <unordered_map>
@@ -96,9 +97,9 @@ arrow::Result<plan::LogicalPlan> RunKnobs::Bind(const plan::LogicalPlan& chosen,
                                                 std::size_t attempt, plan::PlannerTrace* trace) {
   // Planning entries use run zero and can occur between two drains during a replan.
   std::size_t run = 1;
-  for (auto it = report_.evaluations.rbegin(); it != report_.evaluations.rend(); ++it) {
-    if (it->run != 0) {
-      run = it->run + 1;
+  for (const auto& evaluation : std::views::reverse(report_.evaluations)) {
+    if (evaluation.run != 0) {
+      run = evaluation.run + 1;
       break;
     }
   }

@@ -227,7 +227,7 @@ survived. In particular, check `sharing.trial` and `planning.attempt` before ass
 | rewrite.empty_union | plan/union_branches.cc#IntoBranches | rewrite.empty_union | covered | Reports surviving arm count or retention of the first arm under FALSE to preserve the output schema. |
 | rewrite.arm_proof | plan/union_branches.cc#TruthInBranch | rewrite.arm_proof | covered | Traces constant sources through projections, computations and exact casts, including failed proofs and type mismatches. |
 | rewrite.truth | plan/branch_truth.cc#TruthOver | rewrite.branch_truth | covered | Distinguishes NULLs, membership, comparisons, incompatible domains and missing operands with always and never verdicts. |
-| rewrite.count | plan/optimizer.cc#CountStarToRowCount | rewrite.metadata_count | covered | A sole global count uses an exact row count or reports an indirect scan or unknown count. |
+| rewrite.count | plan/optimizer.cc#CountStarToRowCount | rewrite.metadata_count | covered | A sole global count uses an exact row count or reports an indirect scan, an unknown count or a disabled rewrite. |
 | rewrite.dependency | plan/optimizer.cc#DependentKeys | rewrite.dependent_keys rewrite.dependency_proof | covered | Reports early stops and identifies each computed key, its inputs and whether a non-key or DOUBLE blocks the proof. |
 | rewrite.limit | plan/optimizer.cc#LimitBelowProject | rewrite.limit_below_project rewrite.limit_barrier | covered | Reports each projection or computation crossed, then the node and operator stopping movement. |
 | rewrite.arithmetic | plan/optimizer.cc#RewriteArithmeticIn | rewrite.arithmetic | covered | Reports normalization or retention by node and expression ordinal. The arithmetic phase reports individual rule choices. |

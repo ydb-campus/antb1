@@ -62,6 +62,10 @@ pixi run antb1 explain --table ok=build/dev/fixtures/edge.parquet \
 Open the file in the viewer, choose a pass, and click a node on either side of **Plan changes**.
 Copy **Stable ID**, switch to **All events** and paste it into the timeline search to see snapshots and
 events that reference the node.
+For the [`metadata_count` planner switch](sql-subset.md#metadata-counts), copy the Aggregate
+selector from the **before** side of step 5 on the retained attempt. The decision can replace it
+with a RowCount. A `knob_disabled` reason indicates that the rule kept an eligible aggregate.
+
 Follow the numbered inputs to inspect what determines the ID. A physical operator can lead to its
 logical owner via `node_id`. On a retry, follow `execution.mode` to the tree selected for that run,
 which can be a saved plan. Synthetic operators and temporary choices can have no recorded owner.
