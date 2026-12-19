@@ -585,8 +585,11 @@ class HashJoinOperator final : public Operator {
   arrow::Result<arrow::ArrayVector> GatherBuild(int64_t rows) const {
     return GatherBuild<kWithNulls>(std::span(build_rows_).first(static_cast<std::size_t>(rows)));
   }
+  // Pass the aligned probe columns only for a window of matches with no padding or misses.
   template <bool kWithNulls>
-  arrow::Result<arrow::ArrayVector> GatherBuild(std::span<const JoinRowRef> refs) const;
+  arrow::Result<arrow::ArrayVector> GatherBuild(
+      std::span<const JoinRowRef> refs,
+      std::span<const std::shared_ptr<arrow::Array>> matched_probe = {}) const;
   // The output batch of these probe and build columns.
   std::shared_ptr<arrow::RecordBatch> Assemble(const arrow::ArrayVector& probe,
                                                const arrow::ArrayVector& build, int64_t rows) const;

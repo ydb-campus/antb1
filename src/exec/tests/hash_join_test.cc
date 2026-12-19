@@ -737,6 +737,72 @@ TEST_F(HashJoinTest, AWindowOfMostlyMissesGathersOnlyTheRowsThatMatched) {
   }
 }
 
+TEST_F(HashJoinTest, AnInnerJoinReusesTheAlignedIntegerKeyOnlyForMatchedRows) {
+  ProfileNode profile;
+  const auto keys = Int64s({1, 2, 1, 9, 2, 1, 2, 1,  // one miss, kept under a mask
+                            2, 1, 1, 2, 1, 2, 2, 1,  // all matched, sliced at offset 8
+                            1, std::nullopt, 2});    // compacted
+  auto build = DrainedBuild(
+      SourceOf(Int64Schema({"value", "key"}), {Int64s({20, 10}), Int64s({2, 1})}), {1});
+  auto join = MakeJoin(SourceOf(Int64Schema({"probe"}), {keys}), std::move(build), {0},
+                       /*prepares=*/true);
+  ASSERT_NE(join, nullptr);
+  join->set_profile(&profile);
+  join->KeepDenseProbe();
+  auto batches = Batches(*join, ContextOf(nullptr, 8));
+  ASSERT_TRUE(batches.ok()) << batches.status().ToString();
+  ASSERT_EQ(batches->size(), 3U);
+  EXPECT_EQ(MetricOf(profile, "reused_key_rows"), 10);
+  const auto& masked = batches->front();
+  ASSERT_EQ(masked.data->num_rows(), 8);
+  ASSERT_NE(masked.selection, nullptr);
+  EXPECT_FALSE(masked.selection->Value(3));
+  EXPECT_FALSE(masked.data->column(0)->IsNull(3));
+  EXPECT_TRUE(masked.data->column(2)->IsNull(3));
+
+  for (const Batch& out : std::span(*batches).subspan(1)) {
+    EXPECT_EQ(out.selection, nullptr);
+    EXPECT_EQ(out.data->column(0)->data()->buffers[1], out.data->column(2)->data()->buffers[1]);
+    EXPECT_EQ(out.data->column(0)->offset(), out.data->column(2)->offset());
+  }
+  EXPECT_EQ((*batches)[1].data->column(2)->offset(), 8);
+  EXPECT_TRUE((*batches)[1].data->column(1)->Equals(Int64s({20, 10, 10, 20, 10, 20, 20, 10})));
+  EXPECT_EQ(RowsOf(batches->back().data), (Rows{{"1", "10", "1"}, {"2", "20", "2"}}));
+}
+
+TEST_F(HashJoinTest, ALeftBuildReusesOnlyOrdinaryIntegerEqualityKeys) {
+  const auto schema = Int64Schema({"key"});
+  for (const bool null_equal : {false, true}) {
+    SCOPED_TRACE(null_equal);
+    auto spec = JoinBuildSpec::Make(schema, {Column(0, "key", LogicalType::kBigInt)},
+                                    /*keep_null_keys=*/false, {}, {null_equal});
+    ASSERT_TRUE(spec.ok()) << spec.status();
+    // A wide key range forces the hashed layout. The probe key is its second column.
+    auto build =
+        std::make_shared<JoinBuild>(*spec, SourceOf(schema, {Int64s({2000, std::nullopt, -5})}),
+                                    nullptr, plan::JoinKind::kInner);
+    auto probe = SourceOf(Int64Schema({"value", "key"}),
+                          {Int64s({1, 2, 3}), Int64s({-5, std::nullopt, 2000})});
+    ProfileNode profile;
+    auto join =
+        MakeJoin(std::move(probe), std::move(build), {1}, /*prepares=*/true, BuildSide::kLeft);
+    ASSERT_NE(join, nullptr);
+    join->set_profile(&profile);
+    auto batches = Batches(*join, ContextOf(nullptr, 8));
+    ASSERT_TRUE(batches.ok()) << batches.status();
+    ASSERT_EQ(batches->size(), 1U);
+    const auto& batch = batches->front().data;
+    EXPECT_TRUE(batch->column(0)->Equals(batch->column(2)));
+    if (null_equal) {
+      EXPECT_TRUE(batch->column(0)->Equals(Int64s({-5, std::nullopt, 2000})));
+      EXPECT_FALSE(MetricOf(profile, "reused_key_rows"));
+    } else {
+      EXPECT_TRUE(batch->column(0)->Equals(Int64s({-5, 2000})));
+      EXPECT_EQ(MetricOf(profile, "reused_key_rows"), 2);
+    }
+  }
+}
+
 TEST_F(HashJoinTest, AnInnerJoinChainCarriesDenseProbeSelections) {
   const auto schema =
       arrow::schema({arrow::field("k", arrow::int64()), arrow::field("v", arrow::int64())});

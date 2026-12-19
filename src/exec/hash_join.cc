@@ -2678,7 +2678,7 @@ arrow::Result<std::optional<Batch>> HashJoinOperator::CompactWindow(
   ANTB1_CHECK(at == kept);  // `matched` counted the same rows this walk keeps
   ARROW_ASSIGN_OR_RAISE(const arrow::ArrayVector probe,
                         TakeProbe(std::span(probe_rows_).first(kept)));
-  ARROW_ASSIGN_OR_RAISE(const arrow::ArrayVector build, GatherBuild<false>(matched));
+  ARROW_ASSIGN_OR_RAISE(const arrow::ArrayVector build, GatherBuild<false>(build_rows_, probe));
   return ApplyResiduals(Batch{.data = Assemble(probe, build, matched), .selection = {}});
 }
 
@@ -2886,7 +2886,8 @@ arrow::Result<std::optional<Batch>> HashJoinOperator::NextWindow() {
   for (std::size_t i = 0; i < matches.size(); ++i) {
     build_rows_[i] = table_rows[matches[i].begin];
   }
-  ARROW_ASSIGN_OR_RAISE(const arrow::ArrayVector build, GatherBuild<false>(rows));
+  ARROW_ASSIGN_OR_RAISE(const arrow::ArrayVector build,
+                        GatherBuild<false>(build_rows_, probe->columns()));
   return ApplyResiduals(Batch{.data = Assemble(probe->columns(), build, rows), .selection = {}});
 }
 
@@ -2948,16 +2949,33 @@ arrow::Result<std::optional<Batch>> HashJoinOperator::NextPairs() {
 
 template <bool kWithNulls>
 arrow::Result<arrow::ArrayVector> HashJoinOperator::GatherBuild(
-    std::span<const JoinRowRef> refs) const {
+    std::span<const JoinRowRef> refs,
+    std::span<const std::shared_ptr<arrow::Array>> matched_probe) const {
   const auto rows = Narrow<int64_t>(refs.size());
   const ProfileTimer gather(profile(), "gather");
-  const arrow::Schema& schema = *table_->spec().schema();
+  const auto& spec = table_->spec();
+  const arrow::Schema& schema = *spec.schema();
+  // Make checks the two keys have the same Arrow type. After slicing or compacting a
+  // matched window, the probe already holds the exact integer values in output order.
+  int reused_key = -1;
+  if (!kWithNulls && !matched_probe.empty() && kind_ == plan::JoinKind::kInner &&
+      residual_.empty() && spec.keys().size() == 1 && !spec.any_null_equal() &&
+      arrow::is_integer(schema.field(spec.keys().front().index)->type()->id())) {
+    reused_key = spec.keys().front().index;
+    if (profile() != nullptr) {
+      profile()->Add("reused_key_rows", MetricUnit::kCount, rows);
+    }
+  }
   arrow::ArrayVector columns;
   columns.reserve(static_cast<std::size_t>(schema.num_fields()));
   for (int c = 0; c < schema.num_fields(); ++c) {
+    if (c == reused_key) {
+      columns.push_back(matched_probe[Narrow<std::size_t>(probe_keys_.front())]);
+      continue;
+    }
     // As in the sink above: a dropped column is NULLs of its type, which is what nothing above the
     // join reading it means.
-    if (!table_->spec().retains(c)) {
+    if (!spec.retains(c)) {
       ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Array> null,
                             arrow::MakeArrayOfNull(schema.field(c)->type(), rows, ctx_.pool));
       columns.push_back(std::move(null));
