@@ -369,7 +369,8 @@ TEST(StableIdTest, OnlyRegisteredSourcesWithSupportedAndUnambiguousFieldsHaveIds
 TEST(StableIdTest, UnknownJoinKindLeavesOnlyTheInputsAddressable) {
   const auto left = Bound("SELECT i16 FROM ok");
   const auto right = Bound("SELECT s16 FROM dec");
-  const auto invalid = Node(JoinNode{.kind = JoinKind{255}, .left = left, .right = right});
+  constexpr auto kUnknownKind = std::bit_cast<JoinKind>(std::uint8_t{0xff});
+  const auto invalid = Node(JoinNode{.kind = kUnknownKind, .left = left, .right = right});
   const auto ids = ComputeStableIds(invalid);
   EXPECT_FALSE(ids.contains(invalid.get()));
   EXPECT_EQ(ids.at(left.get()), IdOf(left));

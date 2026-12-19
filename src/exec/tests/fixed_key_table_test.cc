@@ -151,7 +151,9 @@ TEST(FixedKeyLayoutTest, TakesOneOrTwoFixedWidthKeys) {
   };
   for (const Case& c : taken) {
     const auto layout = FixedKeyLayoutOf(c.types);
-    ASSERT_TRUE(layout.has_value()) << c.types.front().type->ToString();
+    if (!layout.has_value()) {
+      FAIL() << "No fixed layout for " << c.types.front().type->ToString();
+    }
     EXPECT_EQ(layout->key_bytes, c.key_bytes) << c.types.front().type->ToString();
     ASSERT_EQ(layout->columns.size(), c.types.size());
     for (std::size_t k = 0; k < c.types.size(); ++k) {
