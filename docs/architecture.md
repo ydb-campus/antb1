@@ -602,6 +602,11 @@ emits the passing ones and, after a row's last candidate, the row padded when no
 or anti join whose residuals read no build column but its keys: a row's candidates would all give them the same values,
 so the row meets its first candidate only (ADR 0022's E2c).
 
+For an inner join on a single integer equality with unique build keys and no residuals,
+the probe key also supplies the build key in the output. Both columns share one Arrow array
+after slicing a fully matched window or compacting its matches. A masked window still
+gathers the build key so that unmatched rows have NULLs on the build side.
+
 When adjacent semi and anti joins build on the same candidates and test the same key and integer
 inequality, the physical planner can share the build and probe scan. This applies when the anti
 probe adds only a DATE column comparison to the same table scan. The shared probe marks candidates

@@ -2060,12 +2060,15 @@ with none of them beside it is a filter the run declined.
     1:1; the columns of the candidates that residuals read; a one-row join's values, which its build makes once),
     `residual`, `pairs` (a join with residuals: the candidate pairs they met, on every path of an inner join too, one
     per probe row with candidates for a semi or anti join whose residuals read no build column but its keys, [ADR
-    0022](adr/0022-joins-and-query-blocks.md)'s E2c) and, when the build's keys are unique, an inner join's
-    `window_rows`, and a left join's without residuals (the rows of the probe's batches it gathered the build's columns
-    for, next to the `rows` it returned), beside an inner join's `window_matched` (how many of those rows found a match:
-    a window all of whose rows did keeps the probe's columns where they are and gathers the build for the window, and
-    any other window gathers only the rows that matched, which is why a selective join's `gather` is near its output
-    rather than near its probe — [ADR 0026](adr/0026-join-performance.md));
+    0022](adr/0022-joins-and-query-blocks.md)'s E2c).
+    With unique build keys, an inner join or a left join without residuals reports the number of
+    probe rows in its windows as `window_rows`. An inner join's `window_matched` counts how many
+    of those rows found a match. A fully matched window keeps the probe columns in place.
+    A window with misses can mask them or compact the matching rows
+    ([ADR 0026](adr/0026-join-performance.md)).
+    `reused_key_rows` counts rows where the probe array also supplies the build key. This applies
+    to fully matched and compacted windows of an inner join on a single integer `=` condition
+    with unique build keys. Masked windows still gather the build key to preserve unmatched NULLs.
   - a `FULL JOIN` or a right-built `LEFT JOIN` with unique build keys and only equality conditions can probe
     a batch alongside its already materialized successors. Each batch in the wave contains at least 512 rows
     and fits one output batch. A left join finishes its wave before returning its first batch, so a subsequent
