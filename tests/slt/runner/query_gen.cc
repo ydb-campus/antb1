@@ -9796,6 +9796,12 @@ std::expected<QueryGenerator, std::string> QueryGenerator::Make(std::vector<GenT
 
 std::size_t QueryGenerator::joinable_refs() const { return UsableEdges(tables_).size(); }
 
+std::size_t QueryGenerator::KnobVariantIndex(uint64_t index, std::size_t variants) const {
+  constexpr uint64_t kKnobStreamSalt = 0x6B6E6F622D726E67ULL;  // "knob-rng"
+  const uint64_t state = Mix(seed_ + Mix(index + kGamma));
+  return Rng(Mix(state ^ kKnobStreamSalt)).Below(variants);
+}
+
 GeneratedQuery QueryGenerator::Generate(uint64_t index) const {
   const uint64_t state = Mix(seed_ + Mix(index + kGamma));
   Rng rng(state);

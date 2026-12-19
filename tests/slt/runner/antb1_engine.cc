@@ -7,6 +7,7 @@
 #include <format>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -14,6 +15,7 @@
 
 #include <arrow/api.h>
 
+#include "antb1/common/knobs.h"
 #include "antb1/engine/format.h"
 #include "antb1/engine/session.h"
 #include "antb1/plan/sql_status.h"
@@ -113,7 +115,11 @@ arrow::Result<ResultSet> ToResultSet(const engine::QueryResult& result) {
 }
 
 std::expected<std::unique_ptr<Antb1Engine>, std::string> Antb1Engine::Make(
-    const std::vector<TableDef>& tables, engine::SessionOptions options) {
+    const std::vector<TableDef>& tables, engine::SessionOptions options,
+    std::span<const KnobId> disabled) {
+  for (const auto id : disabled) {
+    options.knobs.push_back(std::format("{}=off", KnobName(id)));
+  }
   bool any_clickbench = false;
   for (const auto& t : tables) {
     any_clickbench = any_clickbench || t.clickbench;
@@ -160,6 +166,11 @@ ExecResult Antb1Engine::Execute(const std::string& sql) {
   rows->peak_memory = result->peak_memory;
   rows->engine_seconds =
       std::chrono::duration<double>(timings.parse + timings.bind + timings.execute).count();
+  for (const auto& evaluation : session_->knob_report().evaluations) {
+    if (evaluation.retained && evaluation.outcome == engine::KnobOutcome::kApplied) {
+      rows->applied_knobs.push_back(evaluation.id);
+    }
+  }
   return std::move(*rows);
 }
 
@@ -178,7 +189,7 @@ class SameResultEngine final : public Engine {
   ExecResult Execute(const std::string& sql) override {
     ExecResult result = engine_->Execute(sql);
     const ExecResult reference = reference_->Execute(sql);
-    const std::optional<std::string> difference = Difference(result, reference);
+    const std::optional<std::string> difference = ExactDifference(result, reference);
     if (!difference.has_value()) {
       return result;
     }
@@ -191,37 +202,37 @@ class SameResultEngine final : public Engine {
   }
 
  private:
-  // Where two results differ (no values), or std::nullopt if they are identical.
-  static std::optional<std::string> Difference(const ExecResult& a, const ExecResult& b) {
-    if (a.has_value() != b.has_value()) {
-      return a.has_value() ? "only the reference failed" : "only this run failed";
-    }
-    if (!a.has_value()) {
-      if (a.error().kind != b.error().kind || a.error().message != b.error().message) {
-        return std::format("other errors ({} vs {})", a.error().kind, b.error().kind);
-      }
-      return std::nullopt;
-    }
-    if (a->classes != b->classes || a->type_names != b->type_names) {
-      return "other column types";
-    }
-    if (a->rows.size() != b->rows.size()) {
-      return std::format("{} rows vs {}", a->rows.size(), b->rows.size());
-    }
-    for (std::size_t row = 0; row < a->rows.size(); ++row) {
-      if (a->rows[row] != b->rows[row]) {
-        return std::format("row {} differs", row);
-      }
-    }
-    return std::nullopt;
-  }
-
   std::unique_ptr<Engine> engine_;
   std::unique_ptr<Engine> reference_;
   std::string reference_name_;
 };
 
 }  // namespace
+
+std::optional<std::string> ExactDifference(const ExecResult& actual, const ExecResult& reference) {
+  if (actual.has_value() != reference.has_value()) {
+    return actual.has_value() ? "only the reference failed" : "only this run failed";
+  }
+  if (!actual.has_value()) {
+    if (actual.error().kind != reference.error().kind ||
+        actual.error().message != reference.error().message) {
+      return std::format("other errors ({} vs {})", actual.error().kind, reference.error().kind);
+    }
+    return std::nullopt;
+  }
+  if (actual->classes != reference->classes || actual->type_names != reference->type_names) {
+    return "other column types";
+  }
+  if (actual->rows.size() != reference->rows.size()) {
+    return std::format("{} rows vs {}", actual->rows.size(), reference->rows.size());
+  }
+  for (std::size_t row = 0; row < actual->rows.size(); ++row) {
+    if (actual->rows[row] != reference->rows[row]) {
+      return std::format("row {} differs", row);
+    }
+  }
+  return std::nullopt;
+}
 
 std::unique_ptr<Engine> MakeSameResultEngine(std::unique_ptr<Engine> engine,
                                              std::unique_ptr<Engine> reference,

@@ -186,6 +186,9 @@ class QueryGenerator {
 
   [[nodiscard]] GeneratedQuery Generate(uint64_t index) const;
 
+  // An independent draw for the same case, reproducible even when run alone.
+  [[nodiscard]] std::size_t KnobVariantIndex(uint64_t index, std::size_t variants) const;
+
   [[nodiscard]] uint64_t seed() const { return seed_; }
   [[nodiscard]] const GeneratorOptions& options() const { return options_; }
   // How many of the tables' refs the generator can follow (UsableEdges): those whose table and

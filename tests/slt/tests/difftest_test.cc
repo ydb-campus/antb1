@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <format>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -13,6 +14,8 @@
 #include <vector>
 
 #include <gtest/gtest.h>
+
+#include "antb1/common/knobs.h"
 
 #include "engine.h"
 #include "query_gen.h"
@@ -306,6 +309,116 @@ TEST(RunDiff, TheRetryThatAnsweredAnswersTheFurtherQueries) {
   EXPECT_NE(r.out.find(" (DuckDB answered with fewer optimizers, after an internal error)"),
             std::string::npos)
       << r.out;
+}
+
+TEST(RunDiff, KnobDrawsReplayTheSameSqlAndSettingsAcrossShardsAndOnly) {
+  const auto gen = Generator(0);
+  const auto sets = DiffKnobSets();
+  constexpr auto kProbe = KnobId::kProbeRowFilter;
+  constexpr auto kCount = KnobId::kMetadataCount;
+  ASSERT_EQ(sets, (std::vector<std::vector<KnobId>>{{kProbe}, {kCount}, {kProbe, kCount}}));
+  std::vector<std::size_t> draws;
+  std::vector<std::string> statements;
+  std::vector<KnobVariant> variants;
+  for (std::size_t i = 0; i < sets.size(); ++i) {
+    auto engine = std::make_unique<ScriptedEngine>("antb1", [&, i](const std::string& sql) {
+      draws.push_back(i);
+      statements.push_back(sql);
+      auto rows = Ints({"12"});
+      if (std::ranges::contains(sets[i], kCount)) {
+        rows.applied_knobs.push_back(kCount);
+      }
+      return rows;
+    });
+    variants.push_back({.disabled = sets[i], .engine = std::move(engine)});
+  }
+  const auto run = [&](DiffOptions options) {
+    draws.clear();
+    statements.clear();
+    options.knob_variants = variants;
+    const DiffRun result = Diff(gen, GoodAntb1, Oracle, options);
+    EXPECT_EQ(result.stats.failed, 0U) << result.out;
+    EXPECT_EQ(result.stats.knob_replays, result.stats.compared);
+    return result;
+  };
+  const DiffRun all = run({.count = 8});
+  EXPECT_EQ(draws, (std::vector<std::size_t>{2, 2, 2, 1, 2, 1, 0, 2}));
+  ASSERT_EQ(statements.size(), 8U);
+  for (std::size_t i = 0; i < statements.size(); ++i) {
+    EXPECT_EQ(statements[i], gen.Generate(i).sql);
+  }
+  EXPECT_TRUE(
+      all.out.contains("knob replays=8 (applied/requested) probe_row_filter=0/6 "
+                       "metadata_count=7/7 (first case 0)"))
+      << all.out;
+  run({.count = 8, .shard_index = 0, .shard_count = 2});
+  EXPECT_EQ(draws, (std::vector<std::size_t>{2, 2, 2, 0}));
+  run({.only = 6, .shard_index = 1, .shard_count = 2});
+  EXPECT_EQ(draws, (std::vector<std::size_t>{0}));
+  EXPECT_EQ(statements, (std::vector<std::string>{gen.Generate(6).sql}));
+  const auto other = QueryGenerator::Make(Tables(), 7, gen.options());
+  ASSERT_TRUE(other.has_value());
+  EXPECT_EQ(other->KnobVariantIndex(6, sets.size()), 2U);
+}
+
+TEST(RunDiff, KnobDifferencesFailEvenForUnreadSettingsAndRespectRedaction) {
+  const auto gen = Generator(0);
+  const auto run = [&](const ExecResult& replay) {
+    const KnobVariant variant{.disabled = {KnobId::kProbeRowFilter},
+                              .engine = std::make_unique<ScriptedEngine>(
+                                  "antb1", [&](const std::string&) { return replay; })};
+    const DiffRun r =
+        Diff(gen, GoodAntb1, Oracle, {.only = 6, .redact = true, .knob_variants = {&variant, 1}});
+    EXPECT_EQ(r.stats.failed, 1U) << r.out;
+    EXPECT_EQ(r.stats.compared, 0U);
+    EXPECT_TRUE(r.out.contains("antb1 differs from baseline with probe_row_filter=off")) << r.out;
+    EXPECT_TRUE(r.out.contains("ANTB1_DIFF_SEED=42 ANTB1_DIFF_ONLY=6 pixi run diff-random"));
+    EXPECT_FALSE(r.out.contains("SQL:"));
+    EXPECT_FALSE(r.out.contains("987654"));
+    return r.out;
+  };
+  EXPECT_TRUE(run(Ints({"987654"})).contains("row 0 differs"));
+  auto different_type = Ints({"12"});
+  different_type.type_names = {"INTEGER"};
+  EXPECT_TRUE(run(different_type).contains("other column types"));
+  EXPECT_TRUE(run(std::unexpected(EngineError{.kind = "execution", .message = "987654"}))
+                  .contains("only this run failed"));
+}
+
+TEST(RunDiff, KnobReplayUsesExactAntb1OrderBeforeOracleSorting) {
+  const FeatureSet projections = {Feature::kColumns, Feature::kIntegerColumns, Feature::kTableName};
+  const auto gen =
+      QueryGenerator::Make(Tables(), 9, {.supported = projections, .target_percent = 0});
+  ASSERT_TRUE(gen.has_value());
+  const auto forward = [](const std::string&) { return ExecResult(Ints({"1", "2"})); };
+  const auto reverse = [](const std::string&) { return ExecResult(Ints({"2", "1"})); };
+  const KnobVariant variant{.disabled = {KnobId::kMetadataCount},
+                            .engine = std::make_unique<ScriptedEngine>("antb1", reverse)};
+  const DiffRun control = Diff(*gen, forward, reverse, {.count = 1});
+  EXPECT_EQ(control.stats.failed, 0U);
+  EXPECT_FALSE(control.out.contains("knob replays"));
+  const DiffRun r = Diff(*gen, forward, reverse, {.count = 1, .knob_variants = {&variant, 1}});
+  EXPECT_EQ(r.stats.failed, 1U) << r.out;
+  EXPECT_TRUE(r.out.contains("metadata_count=off: row 0 differs")) << r.out;
+}
+
+TEST(RunDiff, OnlyOracleCheckedAnswersAreReplayedAndReplayErrorsAlwaysFail) {
+  const auto gen = Generator(100);
+  const KnobVariant variant{.disabled = {KnobId::kMetadataCount},
+                            .engine = std::make_unique<ScriptedEngine>("antb1", GoodAntb1)};
+  const DiffOptions options{.count = 50, .knob_variants = {&variant, 1}};
+  const DiffRun usual = Diff(gen, GoodAntb1, Oracle, options);
+  EXPECT_EQ(usual.stats.failed, 0U) << usual.out;
+  EXPECT_GT(usual.stats.unsupported, 0U);
+  EXPECT_EQ(usual.stats.knob_replays, usual.stats.compared);
+  const DiffRun all_answered = Diff(gen, Oracle, Oracle, options);
+  EXPECT_EQ(all_answered.stats.knob_replays, options.count);
+  EXPECT_EQ(all_answered.stats.failed, usual.stats.unsupported);
+  EXPECT_EQ(all_answered.stats.unsupported, 0U);
+  const DiffRun bad_baseline =
+      Diff(gen, Oracle, [](const std::string&) { return ExecResult(Ints({"7"})); }, options);
+  EXPECT_EQ(bad_baseline.stats.failed, options.count);
+  EXPECT_EQ(bad_baseline.stats.knob_replays, 0U);
 }
 
 TEST(RunDiff, AgreeingEnginesPassAndUnsupportedTargetQueriesAreCounted) {

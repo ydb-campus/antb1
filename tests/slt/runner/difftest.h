@@ -1,11 +1,15 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <vector>
+
+#include "antb1/common/knobs.h"
 
 #include "engine.h"
 #include "query_gen.h"
@@ -32,6 +36,8 @@
 //     optimizers (DuckDbEngine::Optimizers), and is compared with the first that answers, which
 //     also answers the comparison's further queries. Such a case is counted and listed in a NOTE;
 //     if no retry answers, it fails as a DuckDB bug, as any other DuckDB internal error does.
+//   - with knob variants, a successful comparison also requires a byte-identical answer from
+//     the selected antb1 variant. A replay error always fails, even outside the supported set.
 // A failure prints the seed, the case index, the features, the SQL, at most 5 differing rows and
 // the repro: `ANTB1_DIFF_SEED=<seed> ANTB1_DIFF_ONLY=<index> pixi run diff-random` over the tables
 // of that task, and the command line with `--only <index>`. With `redact` it prints no SQL and no
@@ -39,6 +45,14 @@
 // side's canonical block.
 
 namespace antb1::slt {
+
+// Global switches with a non-default off setting, one at a time and together (ADR 0031).
+std::vector<std::vector<KnobId>> DiffKnobSets();
+
+struct KnobVariant {
+  std::vector<KnobId> disabled;
+  std::unique_ptr<Engine> engine;
+};
 
 struct DiffOptions {
   uint64_t count = 0;
@@ -52,11 +66,12 @@ struct DiffOptions {
   // The tables are those of `pixi run diff-random` (tests/slt/tables.txt), which then reproduces
   // a case with ANTB1_DIFF_SEED and ANTB1_DIFF_ONLY.
   bool pixi_repro = true;
-  // Arguments forwarded after `pixi run diff-random` to reproduce the same table selection
-  // and join search mode.
+  // Arguments forwarded after `pixi run diff-random` to reproduce the generator and sessions.
   std::string pixi_args;
   std::string command;        // the antb1-slt command line without --redact and --only (repro)
   uint64_t max_reports = 10;  // failures reported in full; the rest are only counted
+  // Replay each answer on one of these sessions, selected by seed and original case index.
+  std::span<const KnobVariant> knob_variants;
 };
 
 struct DiffStats {
@@ -71,6 +86,13 @@ struct DiffStats {
   uint64_t oracle_retried = 0;           // cases a retry answered, after a DuckDB internal error
   std::vector<uint64_t> oracle_retried_cases;  // the first few indexes, for the summary
   uint64_t failed = 0;
+  uint64_t knob_replays = 0;
+  struct KnobCounts {
+    uint64_t requested = 0;
+    uint64_t applied = 0;
+    std::optional<uint64_t> first_applied;
+  };
+  std::array<KnobCounts, static_cast<std::size_t>(KnobId::kCount)> knobs{};
   // For every Unsupported answer: +1 for each of its features outside the supported set.
   std::array<uint64_t, kFeatureCount> unsupported_by_feature{};
 };

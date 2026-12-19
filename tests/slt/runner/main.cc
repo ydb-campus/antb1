@@ -5,7 +5,7 @@
 //   antb1-slt complete --fixtures DIR --tables FILE FILE...
 //   antb1-slt pending --fixtures DIR --tables FILE [--redact] [--mutate KIND] FILE...
 //   antb1-slt diff --fixtures DIR --tables FILE --seed S --count N [--only I] [--shard K/N]
-//                  [--table NAME]... [--join-order MODE]
+//                  [--table NAME]... [--join-order MODE] [--perturb-knobs]
 //                  [--redact] [--mutate KIND] [--target-percent P]
 //   antb1-slt queries --fixtures DIR --tables FILE [--redact] [--only LINE] [--mutate KIND] FILE
 //   antb1-slt clickbench --fixtures DIR --tables FILE --status FILE [--redact] [--only N]
@@ -57,6 +57,7 @@
 
 #include <CLI/CLI.hpp>
 
+#include "antb1/common/knobs.h"
 #include "antb1/engine/session.h"
 #include "antb1/plan/plan_options.h"
 
@@ -109,6 +110,7 @@ struct Args {
   std::vector<std::string> only_tables;
   unsigned target_percent = 25;
   bool list = false;
+  bool perturb_knobs = false;
   // queries, clickbench
   std::string query_file;
   std::string status;
@@ -240,9 +242,9 @@ std::expected<void, std::string> WriteFile(const std::string& path, const std::s
   return {};
 }
 
-std::expected<std::unique_ptr<Engine>, std::string> MakeEngine(std::string_view name,
-                                                               const std::vector<TableDef>& tables,
-                                                               const Args& args) {
+std::expected<std::unique_ptr<Engine>, std::string> MakeEngine(
+    std::string_view name, const std::vector<TableDef>& tables, const Args& args,
+    std::span<const KnobId> disabled = {}) {
   if (name == "antb1") {
     engine::SessionOptions options;
     options.threads = args.threads;
@@ -251,7 +253,7 @@ std::expected<std::unique_ptr<Engine>, std::string> MakeEngine(std::string_view 
     if (!args.memory_limit.empty()) {
       options.memory_limit = ParseByteSize(args.memory_limit);
     }
-    auto engine = Antb1Engine::Make(tables, options);
+    auto engine = Antb1Engine::Make(tables, options, disabled);
     if (!engine) {
       return std::unexpected(engine.error());
     }
@@ -259,7 +261,7 @@ std::expected<std::unique_ptr<Engine>, std::string> MakeEngine(std::string_view 
       return std::unique_ptr<Engine>(std::move(*engine));
     }
     options.threads = *args.same_as_threads;
-    auto reference = Antb1Engine::Make(tables, options);
+    auto reference = Antb1Engine::Make(tables, options, disabled);
     if (!reference) {
       return std::unexpected(reference.error());
     }
@@ -500,19 +502,50 @@ int Diff(const Args& args, std::vector<TableDef> tables, const std::string& comm
   if (*mutation != Mutation::kNone) {
     mutating = MakeMutatingEngine(**antb1, *mutation);
   }
+  std::vector<KnobVariant> variants;
+  if (args.perturb_knobs) {
+    for (auto& disabled : DiffKnobSets()) {
+      auto session = MakeEngine("antb1", tables, args, disabled);
+      if (!session) {
+        std::println(stderr, "antb1-slt: {}", session.error());
+        return kExitSetup;
+      }
+      variants.push_back({.disabled = std::move(disabled), .engine = std::move(*session)});
+    }
+  }
   std::string pixi_args;
   if (args.join_order != "cost") {
     pixi_args += " --join-order " + args.join_order;
   }
   for (const auto& name : args.only_tables) {
-    pixi_args += " --table " + name;
+    pixi_args += " --table " + ShellQuote(name);
+  }
+  const Args defaults;
+  if (args.target_percent != defaults.target_percent) {
+    pixi_args += std::format(" --target-percent {}", args.target_percent);
+  }
+  if (args.threads != defaults.threads) {
+    pixi_args += std::format(" --threads {}", args.threads);
+  }
+  if (args.same_as_threads) {
+    pixi_args += std::format(" --same-as-threads {}", *args.same_as_threads);
+  }
+  if (args.batch_size != defaults.batch_size) {
+    pixi_args += std::format(" --batch-size {}", args.batch_size);
+  }
+  if (*mutation != Mutation::kNone) {
+    pixi_args += " --mutate " + args.mutate;
+  }
+  if (!args.perturb_knobs) {
+    pixi_args += " --no-perturb-knobs";
   }
   DiffOptions options{.count = args.count,
                       .only = args.only,
                       .redact = args.redact,
                       .pixi_repro = IsDiffRandomTables(args.tables),
                       .pixi_args = pixi_args,
-                      .command = command};
+                      .command = command,
+                      .knob_variants = variants};
   if (!args.shard.empty()) {
     const std::optional<RatchetShard> shard = ParseRatchetShard(args.shard);
     if (!shard.has_value()) {
@@ -902,6 +935,9 @@ int Main(std::span<char*> argv, const Environment& env) {
   diff->add_flag("--redact", args.redact,
                  "Never print values or SQL (only ids, features, types, counts, sha256)");
   diff->add_option("--mutate", args.mutate, "Corrupt antb1 results (harness self-tests)");
+  diff->add_flag("--perturb-knobs,!--no-perturb-knobs", args.perturb_knobs,
+                 "Check each answer against a seeded runtime knob variant")
+      ->take_last();
   diff->add_flag("--list", args.list,
                  "Print the generated queries (index, features, SQL); run nothing");
   auto* queries = app.add_subcommand(

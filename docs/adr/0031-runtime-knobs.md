@@ -272,6 +272,21 @@ across a replan. Strict mode considers only the selected planning attempt and th
 or the selected attempt alone for a non-executing EXPLAIN. The
 [usage guide](../sql-subset.md#runtime-knobs) describes selectors, diagnostics and examples.
 
+### K5 implementation
+
+[`pixi run diff-random`](../testing.md#random-differential-tests) keeps the unmodified antb1
+answer and checks it against DuckDB first. Each passing case runs once more with one global
+switch disabled or all eligible switches disabled together. The registry supplies the switches
+that default to `auto` and accept `off`. A separate random stream uses the seed and original
+case index so a shard and a single-case replay choose the same settings without changing the SQL.
+The sessions use the same tables, join search, batch size and thread settings.
+
+The two antb1 answers must agree exactly on types, NULLs and canonical values in output order.
+The extra comparison ignores timings and memory. Even an unread setting must preserve the answer.
+Count an application once per case only when the retained diagnostics show a read. Report the first
+such case for each switch so a maintainer can replay it. Per-operator selector and retry coverage
+stays in the engine tests, where fixtures can guarantee a particular owner and decision site.
+
 ## Alternatives considered
 
 - **Readable relation names with a tiebreaker.** Convenient to type, but fragile under repeated aliases,

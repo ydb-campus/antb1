@@ -2,7 +2,8 @@
 # `pixi run diff-random [antb1-slt diff options]`: the random differential test, antb1 vs the DuckDB
 # oracle, on the dev build over the tables of tests/slt/tables.txt. Queries use the features declared
 # in tests/slt/supported_features.h; a share of them samples the full target grammar (docs/sql-subset.md)
-# to count Unsupported answers. See tests/slt/README.md.
+# to count Unsupported answers. Replay passing cases with seeded knob changes unless
+# --no-perturb-knobs is passed. See tests/slt/README.md.
 #
 #   ANTB1_DIFF_SEED   generator seed (default: a random one, printed first)
 #   ANTB1_DIFF_COUNT  number of queries (default 2000)
@@ -32,6 +33,7 @@ args=(
   --temp-dir "$build/slt-tmp/diff-random"
   --seed "$seed"
   --count "$count"
+  --perturb-knobs
 )
 if [ -n "${ANTB1_DIFF_ONLY:-}" ]; then
   args+=(--only "$ANTB1_DIFF_ONLY")

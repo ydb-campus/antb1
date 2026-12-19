@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <expected>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <string>
@@ -10,12 +11,17 @@
 #include <vector>
 
 #include <arrow/api.h>
+#include <arrow/io/file.h>
 #include <gtest/gtest.h>
+#include <parquet/arrow/writer.h>
 
+#include "antb1/common/knobs.h"
 #include "antb1/engine/session.h"
 #include "antb1/plan/types.h"
 
+#include "difftest.h"
 #include "engine.h"
+#include "tables.h"
 
 namespace antb1::slt {
 namespace {
@@ -102,6 +108,49 @@ TEST(ToResultSet, ColumnLengthDiffersFromTheTable) {
 TEST(ToResultSet, ColumnCountDiffersFromTheTypes) {
   auto rows = ToResultSet(Result({{Ints({1})}}, {LogicalType::kBigInt, LogicalType::kBigInt}));
   EXPECT_TRUE(rows.status().IsInvalid()) << rows.status();
+}
+
+TEST(Antb1EngineTest, ReportsOnlyKnobsAppliedToThisAnswer) {
+  const auto dir = std::filesystem::path(::testing::TempDir()) / "antb1_slt_knobs";
+  std::filesystem::create_directories(dir);
+  std::vector<TableDef> tables;
+  const auto write = [&](const std::string& name, const std::vector<I>& keys) {
+    const auto path = (dir / (name + ".parquet")).string();
+    const auto file = arrow::io::FileOutputStream::Open(path).ValueOrDie();
+    const auto table =
+        arrow::Table::Make(arrow::schema({arrow::field("k", arrow::int64())}), {Ints(keys)});
+    ASSERT_TRUE(parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), file, 256).ok());
+    ASSERT_TRUE(file->Close().ok());
+    tables.push_back(TableDef{.name = name, .files = {path}});
+  };
+  // A small build with widely spaced keys admits the ordinary probe row filter.
+  std::vector<I> probe;
+  for (int64_t key = 0; key < 512; ++key) {
+    probe.emplace_back(key);
+  }
+  ASSERT_NO_FATAL_FAILURE(write("probe", probe));
+  ASSERT_NO_FATAL_FAILURE(write("dim", {0, 1'000'000'000}));
+
+  const auto baseline = Antb1Engine::Make(tables);
+  const auto sets = DiffKnobSets();
+  ASSERT_FALSE(sets.empty());
+  const auto disabled = Antb1Engine::Make(tables, {}, sets.back());
+  ASSERT_TRUE(baseline.has_value()) << baseline.error();
+  ASSERT_TRUE(disabled.has_value()) << disabled.error();
+  const auto check = [&](const std::string& sql, const std::vector<KnobId>& applied) {
+    SCOPED_TRACE(sql);
+    const auto expected = (*baseline)->Execute(sql);
+    const auto actual = (*disabled)->Execute(sql);
+    ASSERT_TRUE(expected.has_value()) << expected.error().message;
+    ASSERT_TRUE(actual.has_value()) << actual.error().message;
+    EXPECT_EQ(actual->rows, expected->rows);
+    EXPECT_TRUE(expected->applied_knobs.empty());
+    EXPECT_EQ(actual->applied_knobs, applied);
+  };
+  check("SELECT COUNT(*) FROM probe", {KnobId::kMetadataCount});
+  check("SELECT p.k FROM probe p JOIN dim d ON p.k = d.k", {KnobId::kProbeRowFilter});
+  check("SELECT COUNT(*) FROM probe WHERE k = 1", {});
+  std::filesystem::remove_all(dir);
 }
 
 // An engine that returns a fixed result or error for every query.

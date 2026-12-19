@@ -11,6 +11,9 @@
 #include <utility>
 #include <vector>
 
+#include "antb1/common/knobs.h"
+
+#include "antb1_engine.h"
 #include "engine.h"
 #include "ordered_compare.h"
 #include "query_gen.h"
@@ -18,6 +21,23 @@
 #include "supported_features.h"
 
 namespace antb1::slt {
+
+std::vector<std::vector<KnobId>> DiffKnobSets() {
+  std::vector<std::vector<KnobId>> sets;
+  std::vector<KnobId> together;
+  for (const auto& knob : KnobRegistry()) {
+    if (knob.type == KnobType::kSwitch && knob.default_value == KnobValue::kAuto &&
+        std::ranges::contains(knob.domain, KnobValue::kOff)) {
+      sets.push_back({knob.id});
+      together.push_back(knob.id);
+    }
+  }
+  if (together.size() > 1) {
+    sets.push_back(std::move(together));
+  }
+  return sets;
+}
+
 namespace {
 
 enum class Outcome : std::uint8_t { kCompared, kUnsupported, kRejected, kFailed };
@@ -81,8 +101,39 @@ class OracleOfCase final : public Engine {
   std::optional<EngineError> first_internal_;
 };
 
+// Compare the raw antb1 answers even when no site read a setting. An unused switch
+// must not affect the answer either. The oracle's tolerance and tie rules apply only
+// to the cross-engine comparison.
+CaseResult CheckKnobs(const GeneratedQuery& q, const ExecResult& baseline,
+                      const KnobVariant& variant, DiffStats& stats) {
+  ++stats.knob_replays;
+  const auto replay = variant.engine->Execute(q.sql);
+  for (const auto id : variant.disabled) {
+    auto& count = stats.knobs[std::to_underlying(id)];
+    ++count.requested;
+    if (replay && std::ranges::contains(replay->applied_knobs, id)) {
+      if (!count.first_applied) {
+        count.first_applied = q.index;
+      }
+      ++count.applied;
+    }
+  }
+  if (auto difference = ExactDifference(replay, baseline)) {
+    std::string settings;
+    for (const auto id : variant.disabled) {
+      settings += std::format("{}{}=off", settings.empty() ? "" : ", ", KnobName(id));
+    }
+    const auto what = std::format("antb1 differs from baseline with {}: {}", settings, *difference);
+    if (!replay) {
+      return Fail(ErrorDiscrepancy(what, replay.error()));
+    }
+    return Fail(Discrepancy{.what = what});
+  }
+  return {};
+}
+
 CaseResult CheckCase(const GeneratedQuery& q, FeatureSet supported_set, Engine& antb1,
-                     OracleOfCase& oracle) {
+                     OracleOfCase& oracle, const KnobVariant* variant, DiffStats& stats) {
   const bool supported = supported_set.Contains(q.features);
   if (q.sql.empty()) {
     return Fail(Discrepancy{.what = "the generator produced no query (a generator bug)"});
@@ -128,6 +179,9 @@ CaseResult CheckCase(const GeneratedQuery& q, FeatureSet supported_set, Engine& 
   if (auto d = CompareQueryAnswers(q.sql, *o, *a, oracle, q.sort == SortMode::kRowSort, q.sort)) {
     return Fail(*std::move(d));
   }
+  if (variant != nullptr) {
+    return CheckKnobs(q, a, *variant, stats);
+  }
   return {};
 }
 
@@ -170,7 +224,10 @@ DiffStats RunDiff(const QueryGenerator& generator, Engine& antb1, Engine& oracle
     stats.supported += supported ? 1 : 0;
     stats.target += q.target_sample ? 1 : 0;
     oracle_of_case.Reset();
-    CaseResult r = CheckCase(q, supported_set, antb1, oracle_of_case);
+    const auto variants = options.knob_variants;
+    const auto* variant =
+        variants.empty() ? nullptr : &variants[generator.KnobVariantIndex(i, variants.size())];
+    CaseResult r = CheckCase(q, supported_set, antb1, oracle_of_case, variant, stats);
     if (oracle_of_case.answered_by_retry()) {
       ++stats.oracle_retried;
       if (stats.oracle_retried_cases.size() < kMaxListedCases) {
@@ -215,6 +272,17 @@ DiffStats RunDiff(const QueryGenerator& generator, Engine& antb1, Engine& oracle
       "rejected={} answered_outside_supported={} failed={}\n",
       generator.seed(), stats.queries, stats.supported, stats.target, stats.compared,
       stats.unsupported, stats.rejected, stats.answered_outside, stats.failed);
+  if (!options.knob_variants.empty()) {
+    out += std::format("antb1-slt diff: knob replays={} (applied/requested)", stats.knob_replays);
+    for (const auto& knob : KnobRegistry()) {
+      const auto& count = stats.knobs[std::to_underlying(knob.id)];
+      out += std::format(" {}={}/{}", knob.name, count.applied, count.requested);
+      if (count.first_applied) {
+        out += std::format(" (first case {})", *count.first_applied);
+      }
+    }
+    out += '\n';
+  }
   if (stats.unsupported > 0) {
     std::vector<std::pair<uint64_t, Feature>> counts;
     for (std::size_t f = 0; f < kFeatureCount; ++f) {

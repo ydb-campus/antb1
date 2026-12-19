@@ -2,12 +2,15 @@
 
 #include <expected>
 #include <memory>
+#include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include <arrow/result.h>
 
+#include "antb1/common/knobs.h"
 #include "antb1/engine/session.h"
 
 #include "engine.h"
@@ -23,10 +26,12 @@ arrow::Result<ResultSet> ToResultSet(const engine::QueryResult& result);
 // text). Session-wide column overrides are the only mechanism the engine offers today, so the
 // `clickbench` option applies to every table that has an EventDate column: all such tables must
 // agree on it. `options` sets everything else (e.g. batch_size for the metamorphic tests).
+// For differential replays, `disabled` switches off the chosen global knobs in this session.
 class Antb1Engine final : public Engine {
  public:
   static std::expected<std::unique_ptr<Antb1Engine>, std::string> Make(
-      const std::vector<TableDef>& tables, engine::SessionOptions options = {});
+      const std::vector<TableDef>& tables, engine::SessionOptions options = {},
+      std::span<const KnobId> disabled = {});
 
   [[nodiscard]] std::string_view name() const override { return "antb1"; }
   ExecResult Execute(const std::string& sql) override;
@@ -36,6 +41,10 @@ class Antb1Engine final : public Engine {
 
   std::unique_ptr<engine::Session> session_;
 };
+
+// Compare two antb1 runs before any sorting or tolerance. Exclude costs and diagnostics.
+// The difference, if any, names no value.
+std::optional<std::string> ExactDifference(const ExecResult& actual, const ExecResult& reference);
 
 // Runs every query on `engine` and on `reference`, the same engine with another number of threads
 // (antb1-slt --same-as-threads), and returns engine's result. A query whose results or errors
