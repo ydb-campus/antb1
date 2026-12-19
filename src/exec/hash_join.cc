@@ -175,13 +175,22 @@ arrow::Result<std::shared_ptr<const OneRowValues>> OneRowValuesOf(const JoinTabl
 // The columns of `table` for its gathers (JoinColumns): every chunk's array of every field of its
 // build schema, the vector charged to `budget` before it is made.
 arrow::Result<std::shared_ptr<const JoinColumns>> MakeJoinColumns(
-    std::shared_ptr<const JoinTable> table, MemoryBudget* budget) {
+    std::shared_ptr<const JoinTable> table, MemoryBudget* budget,
+    std::optional<int> tuple_id_field) {
   auto columns = std::make_shared<JoinColumns>();
   const int fields = table->spec().schema()->num_fields();
   columns->memory.Reset(budget);
   ARROW_RETURN_NOT_OK(
       columns->memory.Resize(ChunkColumns::MemoryUsage(table->chunks().size(), fields)));
   columns->arrays = ChunkColumns(table->chunks(), fields);
+  if (tuple_id_field && *tuple_id_field >= 0 && *tuple_id_field < fields &&
+      table->spec().retains(*tuple_id_field) &&
+      table->spec().schema()->field(*tuple_id_field)->type()->id() == arrow::Type::INT32 &&
+      std::ranges::all_of(
+          columns->arrays.column(*tuple_id_field),
+          [](const auto* array) { return array->null_count() == 0; })) {
+    columns->tuple_id_field = tuple_id_field;
+  }
   columns->table = std::move(table);
   return std::shared_ptr<const JoinColumns>(std::move(columns));
 }
@@ -500,7 +509,7 @@ arrow::Status JoinBuild::BuildTable(ExecContext& ctx) {
         return arrow::Status::Invalid("dimension keys do not identify unique non-NULL rows");
       }
     }
-    ARROW_ASSIGN_OR_RAISE(columns_, MakeJoinColumns(table_, ctx.budget));
+    ARROW_ASSIGN_OR_RAISE(columns_, MakeJoinColumns(table_, ctx.budget, tuple_id_field_));
     if (plan::Traits(kind_).one_row) {
       // A planner bug, never an answer: SQL plans only an aggregate without groups here, a scalar
       // subquery's single value included, which raises its own error first. A bare NotImplemented
@@ -1237,7 +1246,7 @@ arrow::Status HashJoinOperator::Start() {
     return arrow::Status::OK();
   }
   grouped_mode_ = ChooseGroupedLookup();
-  mask_probe_ = allow_probe_mask_ && CanMaskProbe();
+  direct_lookup_ = (allow_probe_mask_ || columns_->tuple_id_field) && CanUseDirectLookup();
   // The probe side's unmatched rows are padded where the kind pads that side (a right probe for a
   // left build, a left probe for a right one): such a join must still read its probe.
   const plan::JoinKindTraits traits = plan::Traits(kind_);
@@ -1395,8 +1404,8 @@ arrow::Result<Batch> HashJoinOperator::Next() {
 }
 
 arrow::Result<std::optional<Batch>> HashJoinOperator::NextOutput() {
-  if (mask_probe_) {
-    return NextProbeWindow();
+  if (direct_lookup_) {
+    return NextDirectWindow();
   }
   if (grouped_mode_ == GroupedLookupMode::kDirect) {
     return NextGroupedValues();
@@ -2025,8 +2034,8 @@ arrow::Status HashJoinOperator::Pull() {
       return arrow::Status::OK();
     }
   }
-  // Direct lookups can produce a selection with or without a grouped value in one pass.
-  if (mask_probe_) {
+  // Direct lookups can produce a selection, grouped values or dense IDs in one pass.
+  if (direct_lookup_) {
     if (in.data->column(probe_keys_.front())->length() != in.data->num_rows()) {
       return arrow::Status::Invalid("join probe key length differs from its batch");
     }
@@ -2851,14 +2860,46 @@ arrow::Result<arrow::ArrayVector> HashJoinOperator::LookupColumns(
   return build;
 }
 
-bool HashJoinOperator::CanMaskProbe() const {
+arrow::Result<std::optional<Batch>> HashJoinOperator::TupleIdWindow(
+    int field, int64_t begin, int64_t rows, const arrow::BooleanArray* selection) {
+  ARROW_ASSIGN_OR_RAISE(auto key,
+                        SliceColumn(*batch_.data->column(probe_keys_.front()), begin, rows));
+  ARROW_ASSIGN_OR_RAISE(auto ids,
+                        arrow::AllocateBuffer(rows * Narrow<int64_t>(sizeof(int32_t)), ctx_.pool));
+  int64_t matched = 0;
+  {
+    const ProfileTimer find(profile(), "find");
+    ARROW_ASSIGN_OR_RAISE(matched,
+                          table_->DirectTupleIds(*key, selection, columns_->arrays.column(field),
+                                                 ids->mutable_data_as<int32_t>(), ctx_.pool));
+  }
+  if (matched == 0) {
+    return std::nullopt;
+  }
+  if (profile() != nullptr) {
+    profile()->Add("set_id_rows", MetricUnit::kCount, matched);
+    profile()->Add("window_rows", MetricUnit::kCount, rows);
+    profile()->Add("window_matched", MetricUnit::kCount, matched);
+  }
+  // Only the ID is live. A zero-copy prefix fills the dead probe slots so the column
+  // indices still work through a projection without copying or padding the probe.
+  ARROW_ASSIGN_OR_RAISE(auto probe, SliceBatch(batch_.data, begin, matched));
+  ARROW_ASSIGN_OR_RAISE(auto build, LookupColumns(field, std::make_shared<arrow::Int32Array>(
+                                                             matched, std::move(ids))));
+  return Batch{.data = Assemble(probe->columns(), build, matched), .selection = nullptr};
+}
+
+bool HashJoinOperator::CanUseDirectLookup() const {
   const auto& spec = table_->spec();
   if (kind_ != plan::JoinKind::kInner || build_side_ != plan::BuildSide::kRight ||
       !residual_.empty() || !table_->unique() || table_->layout() != JoinTable::Layout::kDirect ||
       spec.any_null_equal() || grouped_lookup_) {
     return false;
   }
-  // A direct table has one fixed-width key. Never replace a retained payload with NULLs.
+  if (columns_->tuple_id_field) {
+    return true;  // the part sink only observes the verified ID column
+  }
+  // A probe mask alone cannot replace a retained payload with NULLs.
   for (int c = 0; c < spec.schema()->num_fields(); ++c) {
     if (c != spec.keys().front().index && spec.retains(c)) {
       return false;
@@ -2867,7 +2908,7 @@ bool HashJoinOperator::CanMaskProbe() const {
   return true;
 }
 
-arrow::Result<std::optional<Batch>> HashJoinOperator::NextProbeWindow() {
+arrow::Result<std::optional<Batch>> HashJoinOperator::NextDirectWindow() {
   const auto range = NextRange(batch_size_);
   if (!range) {
     return std::nullopt;
@@ -2876,6 +2917,9 @@ arrow::Result<std::optional<Batch>> HashJoinOperator::NextProbeWindow() {
   ARROW_ASSIGN_OR_RAISE(auto incoming, SelectionOf(begin, rows));
   if (!incoming) {
     return std::nullopt;
+  }
+  if (columns_->tuple_id_field) {
+    return TupleIdWindow(*columns_->tuple_id_field, begin, rows, incoming->get());
   }
   ARROW_ASSIGN_OR_RAISE(auto probe, SliceBatch(batch_.data, begin, rows));
   ARROW_ASSIGN_OR_RAISE(auto mask, arrow::AllocateEmptyBitmap(rows, ctx_.pool));

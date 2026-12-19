@@ -61,6 +61,8 @@ struct JoinColumns {
   std::shared_ptr<const JoinTable> table;
   ChunkColumns arrays;
   MemoryReservation memory;
+  // Verified once per build, shared by every part of the tuple ID collector.
+  std::optional<int> tuple_id_field;
 };
 
 // The build side of a hash join: the JoinTable of its input, prepared by the operator that runs its
@@ -154,6 +156,9 @@ class JoinBuild {
   void EnablePeriodRouting() { route_periods_ = true; }
   [[nodiscard]] ProfileNode* profile() const { return profile_; }
   void SetBuildRowLimit(std::optional<int64_t> limit) { build_row_limit_ = limit; }
+  // Only for a build dedicated to a distinct intersection. Its only reader collects
+  // the dictionary ID at this build field and ignores all other join output columns.
+  void UseTupleIds(int field) { tuple_id_field_ = field; }
   [[nodiscard]] const std::shared_ptr<const PeriodRoutes>& period_routes() const {
     return period_routes_;
   }
@@ -176,6 +181,7 @@ class JoinBuild {
   plan::JoinKind kind_;
   std::optional<int> verify_dimension_business_field_;
   std::optional<int64_t> build_row_limit_;
+  std::optional<int> tuple_id_field_;
   std::shared_ptr<const JoinTable> table_;
   std::shared_ptr<const JoinColumns> columns_;
   std::shared_ptr<const OneRowValues> values_;
@@ -508,8 +514,11 @@ class HashJoinOperator final : public Operator {
                                               std::span<const JoinMatches> matches) const;
   arrow::Result<Batch> NextFullJoinCounts(const FullJoinCounts& count_plan);
   arrow::Result<std::optional<Batch>> NextWindow();
-  [[nodiscard]] bool CanMaskProbe() const;
-  arrow::Result<std::optional<Batch>> NextProbeWindow();
+  // A unique direct table can emit a probe selection or dense tuple IDs in one pass.
+  [[nodiscard]] bool CanUseDirectLookup() const;
+  arrow::Result<std::optional<Batch>> NextDirectWindow();
+  arrow::Result<std::optional<Batch>> TupleIdWindow(int field, int64_t begin, int64_t rows,
+                                                    const arrow::BooleanArray* selection);
   // The matched rows of a window with enough misses to justify copying the probe: NextWindow's
   // other half, which gathers the build for the whole window and masks the rest off (ADR 0026's
   // C8).
@@ -638,7 +647,7 @@ class HashJoinOperator final : public Operator {
   bool own_tail_ = false;
   bool keep_dense_probe_ = false;
   bool allow_probe_mask_ = false;
-  bool mask_probe_ = false;
+  bool direct_lookup_ = false;
   bool bounded_consumer_ = false;
   bool tailing_ = false;  // its input ended and tail_rows_ is emitting
   std::optional<FullJoinCounts> full_counts_;

@@ -893,6 +893,68 @@ TEST_F(HashJoinTest, AProbeMaskHandlesSignedGapsAcrossBytesAndFallsBackForHashed
   }
 }
 
+TEST_F(HashJoinTest, TupleIdsAreDenseInSelectedProbeOrder) {
+  const auto schema =
+      arrow::schema({arrow::field("id", arrow::int32()), arrow::field("key", arrow::int32())});
+  auto build =
+      std::make_shared<JoinBuild>(SpecOf(schema, {Column(1, "key", LogicalType::kInteger)}),
+                                  SourceOf(schema, {Int32s({4, 0, 9, 4}), Int32s({-2, 0, 1, 3})}),
+                                  nullptr, plan::JoinKind::kInner);
+  build->UseTupleIds(0);
+  // Skip the leading key. Two empty windows (all masked, then all misses) precede the tail.
+  const auto keys = Int32s(
+      {99, 1, 3, -2, 0, 1, 2, std::nullopt, -9, 3, 0, -2, 1, 99, -10, std::nullopt, 2, 3, -2, 1});
+  const auto selected = Bools({true, false, true, true, true, true, true, false, false, false,
+                               false, false, true, true, true, true, true, true, true});
+  auto probe = SourceOf(arrow::schema({schema->field(1)}), {keys->Slice(1, 19)}, selected);
+  ProfileNode profile;
+  auto join = MakeJoin(std::move(probe), std::move(build), {0}, /*prepares=*/true);
+  ASSERT_NE(join, nullptr);
+  join->set_profile(&profile);
+  auto batches = Batches(*join, ContextOf(nullptr, 4));
+  ASSERT_TRUE(batches.ok()) << batches.status();
+  ASSERT_EQ(batches->size(), 3U);
+  EXPECT_EQ(MetricOf(profile, "set_id_rows"), 7);
+  for (const Batch& batch : *batches) {
+    EXPECT_EQ(batch.selection, nullptr);
+    EXPECT_TRUE(batch.data->ValidateFull().ok());
+    EXPECT_EQ(batch.data->column(0)->data()->buffers[1], keys->data()->buffers[1]);
+    EXPECT_EQ(batch.data->column(2)->type_id(), arrow::Type::INT32);
+    EXPECT_EQ(batch.data->column(2)->null_count(), batch.data->num_rows());
+  }
+  EXPECT_TRUE(batches->front().data->column(1)->Equals(Int32s({9, 4, 0})));
+  EXPECT_TRUE((*batches)[1].data->column(1)->Equals(Int32s({9})));
+  EXPECT_TRUE(batches->back().data->column(1)->Equals(Int32s({4, 4, 9})));
+}
+
+TEST_F(HashJoinTest, TupleIdLookupFallsBackToTheFullJoinOutput) {
+  const auto schema =
+      arrow::schema({arrow::field("key", arrow::int64()), arrow::field("id", arrow::int32())});
+  const auto check = [&](const arrow::ArrayVector& columns, const Rows& expected,
+                         bool null_equal = false) {
+    auto spec = JoinBuildSpec::Make(schema, {Column(0, "key", LogicalType::kBigInt)},
+                                    /*keep_null_keys=*/false, {}, {null_equal});
+    ASSERT_TRUE(spec.ok()) << spec.status();
+    auto build = std::make_shared<JoinBuild>(*spec, SourceOf(schema, columns), nullptr,
+                                             plan::JoinKind::kInner);
+    build->UseTupleIds(1);
+    ProfileNode profile;
+    auto join = MakeJoin(SourceOf(Int64Schema({"probe"}), {Int64s({2, 1})}), std::move(build), {0},
+                         /*prepares=*/true);
+    ASSERT_NE(join, nullptr);
+    join->set_profile(&profile);
+    auto batches = Batches(*join, ContextOf(nullptr));
+    ASSERT_TRUE(batches.ok()) << batches.status();
+    EXPECT_FALSE(MetricOf(profile, "set_id_rows").has_value());
+    EXPECT_EQ(RowsOf(join->output_schema(), *batches), expected);
+  };
+  check({Int64s({2, 2}), Int32s({7, 5})}, {{"2", "2", "7"}, {"2", "2", "5"}});
+  check({Int64s({2, 1'000'000}), Int32s({7, 5})}, {{"2", "2", "7"}});
+  check({Int64s({2, 1}), Int32s({std::nullopt, 5})}, {{"2", "2", "null"}, {"1", "1", "5"}});
+  check({Int64s({2, 1}), Int32s({7, 5})}, {{"2", "2", "7"}, {"1", "1", "5"}},
+        /*null_equal=*/true);
+}
+
 TEST_F(HashJoinTest, AnInnerJoinChainCarriesDenseProbeSelections) {
   const auto schema =
       arrow::schema({arrow::field("k", arrow::int64()), arrow::field("v", arrow::int64())});

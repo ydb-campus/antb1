@@ -816,6 +816,18 @@ The first decoded batch estimates the total tuple width before encoding. A wide 
 encoding or cache allocation failure retries with ordinary lookup builds. Retained batches and
 their directory are charged to the query memory pool.
 
+When a shared dictionary encodes the entire key of an `INTERSECT DISTINCT`, each part needs
+only the matching tuple IDs. The planner marks the outermost lookup of each operand for that
+collector. Each build checks once that the retained ID column contains non-NULL 32-bit integers.
+The tuples themselves can contain NULLs.
+
+For an inner join with one ordinary equality, no residuals and a unique direct index on the
+right, the probe writes matching IDs in input order. It skips unselected rows and NULL keys.
+Only the ID column is meaningful in this output. A probe slice and typed placeholders keep
+column positions stable through an optional projection. Other lookups use the ordinary join.
+Part-local bitmaps still remove repeated IDs, including those from different lookup keys.
+The final intersection preserves the first operand's encounter order and drains every operand.
+
 A grouped part pipeline can route a family of conditional SUMs over the same value column.
 The physical planner recognizes distinct VARCHAR equality literals and single-arm CASE
 expressions with a NULL fallback, over integer or narrow DECIMAL values of unchanged type.

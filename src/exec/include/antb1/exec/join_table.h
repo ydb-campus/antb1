@@ -438,6 +438,14 @@ class JoinTable {
   // the initially clear bitmap without producing build row references or match ranges.
   arrow::Status DirectMatches(const arrow::Array& key, const arrow::BooleanArray* selection,
                               std::uint8_t* bits, arrow::MemoryPool* pool) const;
+  // The payload lookups below require a unique direct table.
+  [[nodiscard]] const JoinRowRef* DirectRow(int64_t value) const;
+  // The same lookup with a verified non-NULL INT32 payload. The caller reserves one slot
+  // per probe row. Fill the prefix with the IDs of selected matches in probe order.
+  arrow::Result<int64_t> DirectTupleIds(const arrow::Array& key,
+                                        const arrow::BooleanArray* selection,
+                                        std::span<const arrow::Array* const> payload,
+                                        std::int32_t* ids, arrow::MemoryPool* pool) const;
   // Called by the grouped probe after checking that this is a unique direct BIGINT build
   // and its BIGINT payload has no NULLs. The value buffer has one slot per probe row and
   // the selection bitmap starts clear. Rejected payload slots are initialized to zero.

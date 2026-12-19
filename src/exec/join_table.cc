@@ -1534,6 +1534,38 @@ arrow::Status JoinTable::DirectMatches(const arrow::Array& key,
   return arrow::Status::OK();
 }
 
+const JoinRowRef* JoinTable::DirectRow(int64_t value) const {
+  const auto index = static_cast<std::uint64_t>(value) - static_cast<std::uint64_t>(min_key_);
+  if (index > span_ || offsets_[index] == offsets_[index + 1]) {
+    return nullptr;
+  }
+  return &rows_[offsets_[index]];
+}
+
+arrow::Result<int64_t> JoinTable::DirectTupleIds(const arrow::Array& key,
+                                                 const arrow::BooleanArray* selection,
+                                                 std::span<const arrow::Array* const> payload,
+                                                 std::int32_t* ids, arrow::MemoryPool* pool) const {
+  const auto& column = spec_->keys().front();
+  if (!key.type()->Equals(*spec_->schema()->field(column.index)->type())) {
+    return arrow::Status::Invalid("tuple lookup key type differs from build key");
+  }
+  ARROW_ASSIGN_OR_RAISE(const auto mask, RowMask::Make(&key, selection, key.length(), pool));
+  int64_t matched = 0;
+  VisitDirectType(column.type, [&]<class T>(T /*type*/) {
+    const auto* values = key.data()->GetValues<T>(1);
+    mask.ForEachRun([&](int64_t start, int64_t count) {
+      for (int64_t row = start; row < start + count; ++row) {
+        if (const auto* ref = DirectRow(values[row])) {
+          ids[matched++] =
+              static_cast<const arrow::Int32Array&>(*payload[ref->chunk]).Value(ref->row);
+        }
+      }
+    });
+  });
+  return matched;
+}
+
 arrow::Result<int64_t> JoinTable::FindGroupedValues(const arrow::Int64Array& key,
                                                     const arrow::BooleanArray* selection,
                                                     std::span<const arrow::Array* const> payload,
@@ -1547,11 +1579,8 @@ arrow::Result<int64_t> JoinTable::FindGroupedValues(const arrow::Int64Array& key
   int64_t matched = 0;
   mask.ForEachRun([&](int64_t start, int64_t count) {
     for (int64_t row = start; row < start + count; ++row) {
-      const auto index =
-          static_cast<std::uint64_t>(input[row]) - static_cast<std::uint64_t>(min_key_);
-      if (index <= span_ && offsets_[index] != offsets_[index + 1]) {
-        const auto& ref = rows_[offsets_[index]];
-        values[row] = static_cast<const arrow::Int64Array&>(*payload[ref.chunk]).Value(ref.row);
+      if (const auto* ref = DirectRow(input[row])) {
+        values[row] = static_cast<const arrow::Int64Array&>(*payload[ref->chunk]).Value(ref->row);
         arrow::bit_util::SetBit(selected, row);
         ++matched;
       }

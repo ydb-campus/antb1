@@ -1197,7 +1197,14 @@ OperatorResult BuildPartUnion(const plan::LogicalNodePtr& node, const plan::Scan
     }
     auto sink = std::make_unique<PartUnionOperator>(
         std::move(parts.pipeline), parts.count, arrow::schema({schema->field(column)}), row_cap);
-    sink->CollectTupleIds(column, dictionary_keys.front().dictionary);
+    // Only this sink consumes the part output, possibly through a column projection.
+    // The full set key is the ID in the first encoded field of the outermost lookup.
+    const auto& lookup = dictionary_keys.front();
+    if (parts.builds && parts.builds->joins.front() == lookup.join && distinct_keys.size() == 1 &&
+        !lookup.tuple_build_columns.empty()) {
+      parts.builds->builds.front()->UseTupleIds(lookup.tuple_build_columns.front());
+    }
+    sink->CollectTupleIds(column, lookup.dictionary);
     return WithBuilds(std::move(sink), parts.builds, slot);
   }
   return WithBuilds(std::make_unique<PartUnionOperator>(std::move(parts.pipeline), parts.count,
