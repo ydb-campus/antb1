@@ -11,11 +11,11 @@ namespace antb1 {
 
 // ADR 0031. A local auto restores the normal policy under a global off. Neither value can
 // force an optimization past its safety checks.
-enum class KnobId : std::uint8_t { kProbeRowFilter, kCount };
+enum class KnobId : std::uint8_t { kProbeRowFilter, kMetadataCount, kCount };
 enum class KnobValue : std::uint8_t { kAuto, kOff };
 enum class KnobType : std::uint8_t { kSwitch };
-enum class KnobPhase : std::uint8_t { kExecution };
-enum class KnobScope : std::uint8_t { kGlobalOrJoin };
+enum class KnobPhase : std::uint8_t { kExecution, kPlanner };
+enum class KnobScope : std::uint8_t { kGlobalOrJoin, kGlobalOrAggregate };
 
 struct KnobDescriptor {
   KnobId id;
@@ -30,6 +30,8 @@ struct KnobDescriptor {
 
 // The descriptors, names and domains have static lifetime.
 std::span<const KnobDescriptor> KnobRegistry();
+// KnobInfo requires a registered ID. KnobName returns an empty view for unknown IDs.
+const KnobDescriptor& KnobInfo(KnobId id);
 std::string_view KnobName(KnobId id);
 
 struct KnobSetting {

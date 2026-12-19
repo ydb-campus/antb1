@@ -34,19 +34,27 @@ void ExpectRejected(std::initializer_list<std::string> settings) {
   EXPECT_FALSE(result.error().contains(kAnchor));
 }
 
-TEST(KnobsTest, RegistryDescribesTheSwitchAndItsDecisionSite) {
-  ASSERT_EQ(KnobRegistry().size(), 1U);
+TEST(KnobsTest, RegistryDescribesEachSwitchAndItsDecisionSite) {
+  ASSERT_EQ(KnobRegistry().size(), 2U);
+  const auto& probe = KnobInfo(KnobId::kProbeRowFilter);
+  EXPECT_EQ(probe.name, "probe_row_filter");
+  EXPECT_EQ(probe.phase, KnobPhase::kExecution);
+  EXPECT_EQ(probe.scope, KnobScope::kGlobalOrJoin);
+  EXPECT_EQ(probe.site, "KeyScanOf");
+
+  const auto& metadata = KnobInfo(KnobId::kMetadataCount);
+  EXPECT_EQ(metadata.name, "metadata_count");
+  EXPECT_EQ(metadata.phase, KnobPhase::kPlanner);
+  EXPECT_EQ(metadata.scope, KnobScope::kGlobalOrAggregate);
+  EXPECT_EQ(metadata.site, "CountStarToRowCount");
+
   for (const auto& descriptor : KnobRegistry()) {
-    EXPECT_EQ(descriptor.id, KnobId::kProbeRowFilter);
-    EXPECT_EQ(descriptor.name, "probe_row_filter");
+    EXPECT_EQ(&KnobInfo(descriptor.id), &descriptor);
     EXPECT_EQ(KnobName(descriptor.id), descriptor.name);
     EXPECT_EQ(descriptor.type, KnobType::kSwitch);
     EXPECT_EQ(descriptor.default_value, KnobValue::kAuto);
     EXPECT_TRUE(
         std::ranges::equal(descriptor.domain, std::array{KnobValue::kAuto, KnobValue::kOff}));
-    EXPECT_EQ(descriptor.phase, KnobPhase::kExecution);
-    EXPECT_EQ(descriptor.scope, KnobScope::kGlobalOrJoin);
-    EXPECT_EQ(descriptor.site, "KeyScanOf");
     for (const auto value : descriptor.domain) {
       const std::string_view spelling = value == KnobValue::kAuto ? "auto" : "off";
       const auto parsed = Parse({std::format("{}={}", descriptor.name, spelling)});
@@ -58,6 +66,32 @@ TEST(KnobsTest, RegistryDescribesTheSwitchAndItsDecisionSite) {
     }
   }
   EXPECT_TRUE(KnobName(KnobId::kCount).empty());
+}
+
+TEST(KnobsDeathTest, DescriptorLookupRequiresARegisteredId) {
+  EXPECT_DEATH(KnobInfo(KnobId::kCount), "check failed");
+}
+
+TEST(KnobsTest, ParsesMixedPhasesAndChecksDuplicatesPerKnob) {
+  const auto selector = std::format("Aggregate:v1:{}~{}/0", kDigest, kAnchor);
+  const auto local = std::format("metadata_count@{}=auto", selector);
+  const auto parsed = Parse({"metadata_count=off", "probe_row_filter=off", local, Local(selector)});
+  ASSERT_TRUE(parsed.has_value()) << parsed.error();
+  ASSERT_EQ(parsed->size(), 4U);
+  EXPECT_EQ((*parsed)[0].id, KnobId::kMetadataCount);
+  EXPECT_TRUE((*parsed)[0].selector.empty());
+  EXPECT_EQ((*parsed)[0].value, KnobValue::kOff);
+  EXPECT_EQ((*parsed)[1].id, KnobId::kProbeRowFilter);
+  EXPECT_EQ((*parsed)[2].id, KnobId::kMetadataCount);
+  EXPECT_EQ((*parsed)[2].selector, selector);
+  EXPECT_EQ((*parsed)[2].value, KnobValue::kAuto);
+  // Target kind compatibility is checked by the resolver at the relevant decision site.
+  EXPECT_EQ((*parsed)[3].id, KnobId::kProbeRowFilter);
+  EXPECT_EQ((*parsed)[3].selector, selector);
+  ExpectRejected({"metadata_count=off", "probe_row_filter=auto", "metadata_count=auto"});
+  ExpectRejected({local, std::format("metadata_count@{}=off", selector)});
+  ExpectRejected({"metadata_count=private"});
+  ExpectRejected({"metadata_count@private=off"});
 }
 
 TEST(KnobsTest, PreservesRequestOrderAndOwnsSelectorsWithoutResolvingThem) {

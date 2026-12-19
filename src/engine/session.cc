@@ -26,6 +26,7 @@
 #include "antb1/plan/catalog.h"
 #include "antb1/plan/explain.h"
 #include "antb1/plan/join_search_details.h"
+#include "antb1/plan/knob_bindings.h"
 #include "antb1/plan/optimizer.h"
 #include "antb1/plan/planner_trace.h"
 #include "antb1/plan/sql_status.h"
@@ -276,9 +277,10 @@ arrow::Result<std::shared_ptr<arrow::Table>> ExecutePhysical(const plan::Logical
 // What the session tells the binder about the plan to choose (ADR 0026). Session::Make validated
 // it; an option the caller left unset keeps the planner's own default.
 plan::BindOptions BindOptionsOf(const SessionOptions& options, arrow::MemoryPool* pool,
-                                plan::PlannerTrace* trace) {
+                                plan::PlannerTrace* trace, plan::KnobContext& knobs) {
   plan::BindOptions out;
   out.trace = trace;
+  out.knobs = knobs.settings.empty() ? nullptr : &knobs;
   out.bind_pool = pool;
   out.threads = options.threads;
   out.batch_size = options.batch_size;
@@ -313,15 +315,6 @@ arrow::Result<plan::LogicalPlan> ParseAndBind(std::string_view sql, const plan::
     timings->bind = Clock::now() - t1;  // bind and optimize
   }
   return bound;
-}
-
-// Match the bind attempt ordinals even without tracing. A saved tree belongs to the final
-// bind of the original statement. Only a fresh DPccp replan adds another attempt.
-std::size_t ExecutionAttempt(const plan::BindOptions& options, const plan::LogicalPlan& chosen,
-                             const plan::LogicalPlan& logical, const plan::LogicalPlan& fallback) {
-  const std::size_t original =
-      options.join_search_stats != nullptr && options.join_search_stats->legacy_fallback ? 2 : 1;
-  return &chosen == &logical || &chosen == &fallback ? original : original + 1;
 }
 
 // A tied greedy order can retain more simultaneous builds than DPccp.
@@ -369,7 +362,7 @@ auto RunStatement(const plan::LogicalPlan& logical, const plan::LogicalPlan& fal
         }
         return original.root ? std::move(original) : std::move(retry);
       },
-      options.trace);
+      options.trace, options.knobs);
 }
 
 }  // namespace
@@ -436,11 +429,8 @@ arrow::Result<QueryResult> Session::Execute(std::string_view sql,
     QueryResult result;
     memory_->ResetPeak();
     plan::LogicalPlan fallback;
-    auto options = BindOptionsOf(options_, memory_.get(), trace);
-    plan::JoinSearchStats knob_stats;
-    if (!knobs_.empty()) {
-      options.join_search_stats = &knob_stats;
-    }
+    plan::KnobContext knobs{.settings = knobs_, .report = knob_report_};
+    auto options = BindOptionsOf(options_, memory_.get(), trace, knobs);
     if (join_search_details != nullptr) {
       *join_search_details = {};
       options.join_search_details = join_search_details;
@@ -472,8 +462,8 @@ arrow::Result<QueryResult> Session::Execute(std::string_view sql,
       if (ProfileDecisions(trace)) {
         profile.emplace(true, trace->selected_rule());
       }
-      return RunWithKnobs(chosen, knobs_, ExecutionAttempt(options, chosen, logical, fallback),
-                          knob_report_, trace, [&](const plan::LogicalPlan& bound) {
+      return RunWithKnobs(chosen, knobs_, knobs.attempt, knob_report_, trace,
+                          [&](const plan::LogicalPlan& bound) {
                             return ExecutePhysical(bound, ctx, profile ? &*profile : nullptr, trace,
                                                    statement.tables);
                           });
@@ -497,9 +487,12 @@ arrow::Result<std::string> Session::Explain(std::string_view sql, plan::PlannerT
   knob_report_ = {};
   return Traced(*this, trace, [&](Statement statement) -> arrow::Result<std::string> {
     plan::LogicalPlan fallback;
-    ARROW_ASSIGN_OR_RAISE(auto logical, ParseAndBind(sql, statement.catalog,
-                                                     BindOptionsOf(options_, memory_.get(), trace),
-                                                     nullptr, &fallback));
+    plan::KnobContext knobs{.settings = knobs_, .report = knob_report_};
+    const auto options = BindOptionsOf(options_, memory_.get(), trace, knobs);
+    ARROW_ASSIGN_OR_RAISE(auto logical,
+                          ParseAndBind(sql, statement.catalog, options, nullptr, &fallback));
+    RetainPlanning(knob_report_, knobs.attempt);
+    ARROW_RETURN_NOT_OK(CheckKnobs(knob_report_, options_.knobs_strict));
     return plan::Explain(logical, addresses);
   });
 }
@@ -509,9 +502,10 @@ arrow::Result<std::string> Session::ExplainPhysical(std::string_view sql,
   knob_report_ = {};
   return Traced(*this, trace, [&](Statement statement) -> arrow::Result<std::string> {
     plan::LogicalPlan fallback;
-    ARROW_ASSIGN_OR_RAISE(auto logical, ParseAndBind(sql, statement.catalog,
-                                                     BindOptionsOf(options_, memory_.get(), trace),
-                                                     nullptr, &fallback));
+    plan::KnobContext knobs{.settings = knobs_, .report = knob_report_};
+    const auto options = BindOptionsOf(options_, memory_.get(), trace, knobs);
+    ARROW_ASSIGN_OR_RAISE(auto logical,
+                          ParseAndBind(sql, statement.catalog, options, nullptr, &fallback));
     exec::ProfileNode root(ProfileDecisions(trace),
                            trace ? trace->selected_rule() : std::string_view{});
     // The operator tree is built and dropped: it is the plan-time build of the plan
@@ -523,6 +517,8 @@ arrow::Result<std::string> Session::ExplainPhysical(std::string_view sql,
     if (root.choices() != nullptr) {
       OperatorTrace(*trace).Planned(root);
     }
+    RetainPlanning(knob_report_, knobs.attempt);
+    ARROW_RETURN_NOT_OK(CheckKnobs(knob_report_, options_.knobs_strict));
     return FormatPhysicalPlan(plan::ExplainOutput(logical), root);
   });
 }
@@ -533,11 +529,8 @@ arrow::Result<QueryProfile> Session::ExplainAnalyze(std::string_view sql,
   return Traced(*this, trace, [&](Statement statement) -> arrow::Result<QueryProfile> {
     memory_->ResetPeak();
     plan::LogicalPlan fallback;
-    auto options = BindOptionsOf(options_, memory_.get(), trace);
-    plan::JoinSearchStats knob_stats;
-    if (!knobs_.empty()) {
-      options.join_search_stats = &knob_stats;
-    }
+    plan::KnobContext knobs{.settings = knobs_, .report = knob_report_};
+    auto options = BindOptionsOf(options_, memory_.get(), trace, knobs);
     ARROW_ASSIGN_OR_RAISE(auto logical,
                           ParseAndBind(sql, statement.catalog, options, nullptr, &fallback));
     QueryProfile profile;
@@ -560,13 +553,12 @@ arrow::Result<QueryProfile> Session::ExplainAnalyze(std::string_view sql,
                             .encoded_lookup_used = speculative_memory_used,
                             .multi_part_grouping_used = speculative_memory_used,
                             .shared_candidates_used = speculative_memory_used};
-      ARROW_ASSIGN_OR_RAISE(
-          auto table,
-          RunWithKnobs(chosen, knobs_, ExecutionAttempt(options, chosen, logical, fallback),
-                       knob_report_, trace, [&](const plan::LogicalPlan& bound) {
-                         return ExecutePhysical(bound, ctx, profile.root.get(), trace,
-                                                statement.tables);
-                       }));
+      ARROW_ASSIGN_OR_RAISE(auto table, RunWithKnobs(chosen, knobs_, knobs.attempt, knob_report_,
+                                                     trace, [&](const plan::LogicalPlan& bound) {
+                                                       return ExecutePhysical(
+                                                           bound, ctx, profile.root.get(), trace,
+                                                           statement.tables);
+                                                     }));
       return table->num_rows();
     };
     ARROW_ASSIGN_OR_RAISE(profile.rows,

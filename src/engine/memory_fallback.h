@@ -6,6 +6,7 @@
 #include <type_traits>
 
 #include "antb1/exec/operator.h"
+#include "antb1/plan/knob_bindings.h"
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/planner_trace.h"
 
@@ -16,7 +17,8 @@ namespace antb1::engine {
 // A guarded join order can also reject its intermediate build size.
 template <class Run, class Replan = std::nullptr_t>
 auto RunWithMemoryFallback(const plan::LogicalPlan& logical, const plan::LogicalPlan& fallback,
-                           Run run, Replan replan = nullptr, plan::PlannerTrace* trace = nullptr) {
+                           Run run, Replan replan = nullptr, plan::PlannerTrace* trace = nullptr,
+                           plan::KnobContext* knobs = nullptr) {
   using plan::TraceOutcome;
   const auto execute = [&](const plan::LogicalPlan& chosen, std::atomic<bool>* used) {
     if (trace != nullptr) {
@@ -63,9 +65,23 @@ auto RunWithMemoryFallback(const plan::LogicalPlan& logical, const plan::Logical
       if (trace != nullptr) {
         trace->BeginReplan();
       }
+      // A fresh bind has a new attempt. A failed or declined replan leaves the saved
+      // tree with its original attempt and keeps discarded decisions in the report.
+      const auto original = knobs == nullptr ? 0U : knobs->attempt;
+      if (knobs != nullptr) {
+        ++knobs->attempt;
+      }
       auto replacement = replan();
       if (trace != nullptr) {
         trace->EndReplan(replacement.ok() && replacement->root != nullptr);
+      }
+      if (knobs != nullptr && (!replacement.ok() || !replacement->root)) {
+        knobs->attempt = original;
+        // Two selectors can first collide on the replacement. A saved tree cannot make
+        // a malformed request valid.
+        if (knobs->report.usage_error && !replacement.ok()) {
+          return decltype(result)(replacement.status());
+        }
       }
       // Replanning is optional. On failure keep the saved retry, or
       // return the original execution error if there was no saved plan.

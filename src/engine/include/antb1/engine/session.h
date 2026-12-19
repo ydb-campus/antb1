@@ -15,6 +15,7 @@
 
 #include "antb1/common/knobs.h"
 #include "antb1/plan/catalog.h"
+#include "antb1/plan/knob_bindings.h"
 #include "antb1/plan/plan_options.h"
 #include "antb1/plan/types.h"
 
@@ -51,32 +52,15 @@ struct SessionOptions {
   // Column type overrides applied to every table opened by this session, e.g. {"EventDate", kDate}
   // for ClickBench (`antb1 --clickbench`).
   std::vector<std::pair<std::string, plan::LogicalType>> default_overrides;
-  // ADR 0031. Parse once at session creation, resolve independently against every executed plan.
+  // ADR 0031. Parse once, then resolve at the input of each configured decision.
   std::vector<std::string> knobs;
   bool knobs_strict = false;
 };
 
-enum class KnobOutcome : std::uint8_t { kApplied, kUnresolved, kAmbiguous, kUnread };
+using plan::KnobEvaluation;
+using plan::KnobOutcome;
+using plan::KnobReport;
 std::string_view KnobOutcomeName(KnobOutcome outcome);
-
-// Ordinals identify settings without disclosing selectors. Runs start at 1 within each statement.
-struct KnobEvaluation {
-  std::size_t setting = 0;  // zero-based index in SessionOptions::knobs
-  std::string_view site;
-  std::size_t attempt = 0;
-  std::size_t trial = 0;  // Execution is outside planner trials.
-  std::size_t run = 0;
-  bool local = false;
-  KnobId id = KnobId::kProbeRowFilter;
-  KnobOutcome outcome = KnobOutcome::kUnread;
-  bool retained = false;
-};
-
-struct KnobReport {
-  std::vector<KnobEvaluation> evaluations;
-  bool usage_error = false;
-  bool strict_failure = false;
-};
 
 struct QueryTimings {
   std::chrono::nanoseconds parse{0};
