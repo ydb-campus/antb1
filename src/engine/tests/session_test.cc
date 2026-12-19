@@ -32,6 +32,7 @@
 #include "antb1/plan/binder.h"
 #include "antb1/plan/explain.h"
 #include "antb1/plan/join_search_details.h"
+#include "antb1/plan/knob_bindings.h"
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/planner_trace.h"
 #include "antb1/plan/sql_status.h"
@@ -62,6 +63,23 @@ class SessionTrace final : public plan::PlannerTraceSink {
     return std::ranges::any_of(events, [&](const auto& event) {
       return event.phase == phase && event.rule == rule && event.reason == reason;
     });
+  }
+
+  const plan::TraceNode* SnapshotNode(uint64_t id) const {
+    for (const auto& event : events) {
+      if (event.node_id == id && event.node.has_value()) {
+        return &*event.node;
+      }
+    }
+    return nullptr;
+  }
+
+  const plan::TraceNode* StepInput(int step, uint64_t attempt = 1) const {
+    const auto found = std::ranges::find_if(events, [&](const auto& event) {
+      return event.phase == "logical" && event.step == step && event.attempt_id == attempt &&
+             event.before != 0;
+    });
+    return found == events.end() ? nullptr : SnapshotNode(found->before);
   }
 
   std::vector<plan::TraceEvent> events;
@@ -252,6 +270,7 @@ class SessionTest : public ::testing::Test {
 
 class ProbeRowFilterTest : public SessionTest {
  protected:
+  static constexpr std::string_view kCount = "SELECT COUNT(*) FROM probe";
   static constexpr std::string_view kOne = "SELECT p.k FROM probe p JOIN dim d ON p.k = d.k";
   static constexpr std::string_view kPair =
       "SELECT p.k FROM probe p JOIN dim d ON p.k = d.k UNION ALL "
@@ -318,6 +337,70 @@ class ProbeRowFilterTest : public SessionTest {
     EXPECT_EQ(Metric(input, "key_exact_filter"), 0);
     EXPECT_EQ(Metric(input, "key_pruned"), 1);
   }
+
+  void CheckMetadataCount(const KnobDescriptor& knob) const {
+    const auto control = Open();
+    SessionTrace initial;
+    plan::PlannerTrace baseline(initial, {.plans = plan::TracePlans::kAll, .full = true});
+    const auto result = control->Execute(kCount, nullptr, nullptr, &baseline);
+    ASSERT_TRUE(result.ok()) << result.status();
+    const auto answer = FormatResult(*result, OutputFormat::kJson).ValueOrDie();
+    EXPECT_EQ(result->table->column(0)->GetScalar(0).ValueOrDie()->ToString(), "512");
+    ASSERT_TRUE(initial.Has("rewrite", "metadata_count", "exact_count"));
+    // The final tree has a RowCount, or an Aggregate over a pruned scan. Neither
+    // is the Aggregate on which the rule makes its decision.
+    const auto* input = initial.StepInput(5);
+    ASSERT_NE(input, nullptr);
+    ASSERT_TRUE(input->stable_id.starts_with("Aggregate:v1:"));
+    const auto check = [&](const std::string& setting, bool enabled) {
+      SCOPED_TRACE(setting);
+      const auto session = Open({setting}, true);
+      const auto verify = [&] {
+        const auto& report = session->knob_report();
+        EXPECT_FALSE(report.usage_error);
+        EXPECT_FALSE(report.strict_failure);
+        ASSERT_EQ(report.evaluations.size(), 1U);
+        const auto& evaluation = report.evaluations.front();
+        EXPECT_EQ(evaluation.id, knob.id);
+        EXPECT_EQ(evaluation.site, "CountStarToRowCount");
+        EXPECT_EQ(evaluation.setting, 0U);
+        EXPECT_EQ(evaluation.run, 0U);
+        EXPECT_EQ(evaluation.attempt, 1U);
+        EXPECT_EQ(evaluation.trial, 0U);
+        EXPECT_EQ(evaluation.local, setting.contains('@'));
+        EXPECT_EQ(evaluation.outcome, KnobOutcome::kApplied);
+        EXPECT_TRUE(evaluation.retained);
+      };
+      SessionTrace sink;
+      plan::PlannerTrace trace(sink, {.plans = plan::TracePlans::kAll, .full = true});
+      const auto logical = session->Explain(kCount, &trace, true);
+      ASSERT_TRUE(logical.ok()) << logical.status();
+      EXPECT_TRUE(logical->contains(enabled ? "RowCount table=probe" : "Aggregate COUNT(*)"));
+      ASSERT_NE(sink.StepInput(5), nullptr);
+      EXPECT_EQ(sink.StepInput(5)->stable_id, input->stable_id);
+      EXPECT_EQ(sink.Has("rewrite", "metadata_count", "exact_count"), enabled);
+      EXPECT_EQ(sink.Has("rewrite", "metadata_count", "knob_disabled"), !enabled);
+      verify();
+      const auto physical = session->ExplainPhysical(kCount);
+      ASSERT_TRUE(physical.ok()) << physical.status();
+      EXPECT_TRUE(physical->contains(enabled ? "RowCount" : "PartAggregate")) << *physical;
+      verify();
+      const auto actual = session->Execute(kCount);
+      ASSERT_TRUE(actual.ok()) << actual.status();
+      EXPECT_EQ(FormatResult(*actual, OutputFormat::kJson).ValueOrDie(), answer);
+      verify();
+      const auto profile = session->ExplainAnalyze(kCount);
+      ASSERT_TRUE(profile.ok()) << profile.status();
+      EXPECT_EQ(profile->root->name(), enabled ? "RowCount" : "PartAggregate");
+      EXPECT_EQ(Metric(*profile->root, "parts"), enabled ? 0 : 2);
+      verify();
+    };
+    const std::string name(knob.name);
+    check(name + "=auto", true);
+    check(name + "=off", false);
+    check(name + "@" + input->stable_id + "=auto", true);
+    check(name + "@" + input->stable_id + "=off", false);
+  }
 };
 
 TEST_F(ProbeRowFilterTest, EachRegisteredKnobChangesWorkAndPreservesResultsAndSelectors) {
@@ -344,6 +427,10 @@ TEST_F(ProbeRowFilterTest, EachRegisteredKnobChangesWorkAndPreservesResultsAndSe
   ASSERT_FALSE(KnobRegistry().empty());
   for (const auto& knob : KnobRegistry()) {
     SCOPED_TRACE(knob.name);
+    if (knob.id == KnobId::kMetadataCount) {
+      CheckMetadataCount(knob);
+      continue;
+    }
     ASSERT_EQ(knob.id, KnobId::kProbeRowFilter) << "Add an execution witness for the new knob";
     const std::string name(KnobName(knob.id));
     const auto check = [&](const std::vector<std::string>& settings, bool first, bool second) {
@@ -381,6 +468,287 @@ TEST_F(ProbeRowFilterTest, EachRegisteredKnobChangesWorkAndPreservesResultsAndSe
     check({name + "@" + joins[0] + "=off"}, false, true);
     check({name + "=off", name + "@" + joins[0] + "=auto"}, true, false);
     check({name + "@" + joins[1] + "=off", name + "=auto"}, true, false);
+  }
+}
+
+TEST_F(ProbeRowFilterTest, MetadataCountTargetsOneOccurrenceBeforeTheRewriteChangesItsSibling) {
+  constexpr std::string_view kSql =
+      "SELECT COUNT(*) FROM probe p UNION ALL SELECT COUNT(*) FROM probe q";
+  SessionTrace sink;
+  plan::PlannerTrace trace(sink, {.plans = plan::TracePlans::kAll, .full = true});
+  const auto baseline = Open()->Execute(kSql, nullptr, nullptr, &trace);
+  ASSERT_TRUE(baseline.ok()) << baseline.status();
+  const auto answer = FormatResult(*baseline, OutputFormat::kJson).ValueOrDie();
+  const auto* input = sink.StepInput(5);
+  ASSERT_NE(input, nullptr);
+  ASSERT_TRUE(input->stable_id.starts_with("UnionAll:v1:"));
+  ASSERT_EQ(input->inputs.size(), 2U);
+  const auto* left = sink.SnapshotNode(input->inputs[0]);
+  const auto* right = sink.SnapshotNode(input->inputs[1]);
+  ASSERT_NE(left, nullptr);
+  ASSERT_NE(right, nullptr);
+  ASSERT_TRUE(left->stable_id.starts_with("Aggregate:v1:"));
+  ASSERT_EQ(left->stable_id, right->stable_id);
+  const auto bare = "metadata_count@" + left->stable_id;
+  const auto ambiguous = Open({bare + "=off"});
+  const auto unchanged = ambiguous->ExplainAnalyze(kSql);
+  ASSERT_TRUE(unchanged.ok()) << unchanged.status();
+  EXPECT_EQ(Metric(*unchanged->root, "parts"), 0);
+  ASSERT_EQ(ambiguous->knob_report().evaluations.size(), 1U);
+  EXPECT_EQ(ambiguous->knob_report().evaluations[0].outcome, KnobOutcome::kAmbiguous);
+
+  const auto check = [&](const std::vector<std::string>& settings, int first, int second) {
+    const auto session = Open(settings, true);
+    const auto result = session->Execute(kSql);
+    ASSERT_TRUE(result.ok()) << result.status();
+    EXPECT_EQ(FormatResult(*result, OutputFormat::kJson).ValueOrDie(), answer);
+    const auto profile = session->ExplainAnalyze(kSql);
+    ASSERT_TRUE(profile.ok()) << profile.status();
+    const auto branches = profile->root->children();
+    ASSERT_EQ(branches.size(), 2U);
+    EXPECT_EQ(Metric(*branches[0], "parts"), first);
+    EXPECT_EQ(Metric(*branches[1], "parts"), second);
+    const auto& evaluations = session->knob_report().evaluations;
+    ASSERT_EQ(evaluations.size(), settings.size());
+    for (const auto& evaluation : evaluations) {
+      EXPECT_EQ(evaluation.outcome, KnobOutcome::kApplied);
+      EXPECT_TRUE(evaluation.retained);
+    }
+  };
+  const auto qualified = bare + "~" + input->stable_id;
+  check({qualified + "/1=off"}, 0, 2);
+  check({"metadata_count=off", qualified + "/1=auto"}, 2, 0);
+  check({qualified + "/0=auto", "metadata_count=off"}, 0, 2);
+
+  // Only one occurrence survives in a standalone statement. Its local setting
+  // shadows the global completely, so strict mode must flag the global.
+  const auto strict = Open({"metadata_count=off", bare + "=auto"}, true);
+  EXPECT_TRUE(strict->Explain(kCount).status().IsInvalid());
+  const auto& report = strict->knob_report();
+  EXPECT_TRUE(report.strict_failure);
+  ASSERT_EQ(report.evaluations.size(), 2U);
+  EXPECT_EQ(report.evaluations[0].outcome, KnobOutcome::kUnread);
+  EXPECT_EQ(report.evaluations[1].outcome, KnobOutcome::kApplied);
+}
+
+TEST_F(ProbeRowFilterTest, MetadataCountCannotTargetAnArmRemovedBeforeStepFive) {
+  constexpr std::string_view kSql =
+      "SELECT n FROM (SELECT n, 1 AS tag FROM (SELECT COUNT(*) AS n FROM probe) p "
+      "UNION ALL SELECT k, 2 AS tag FROM dim) u WHERE tag = 2";
+  SessionTrace sink;
+  plan::PlannerTrace trace(sink, {.plans = plan::TracePlans::kAll, .full = true});
+  const auto baseline = Open()->Execute(kSql, nullptr, nullptr, &trace);
+  ASSERT_TRUE(baseline.ok()) << baseline.status();
+  ASSERT_TRUE(sink.Has("rewrite", "union_branch", "never_true"));
+  ASSERT_NE(sink.StepInput(4), nullptr);
+  ASSERT_NE(sink.StepInput(5), nullptr);
+  EXPECT_NE(sink.StepInput(4)->stable_id, sink.StepInput(5)->stable_id);
+  const auto removed = std::ranges::find_if(sink.events, [](const auto& event) {
+    return event.node && event.node->stable_id.starts_with("Aggregate:v1:");
+  });
+  ASSERT_NE(removed, sink.events.end());
+  const auto* aggregate = sink.SnapshotNode(removed->node_id);
+  ASSERT_NE(aggregate, nullptr);
+  const auto session = Open({"metadata_count@" + aggregate->stable_id + "=off"});
+  const auto result = session->Execute(kSql);
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_EQ(FormatResult(*result, OutputFormat::kJson).ValueOrDie(),
+            FormatResult(*baseline, OutputFormat::kJson).ValueOrDie());
+  const auto& report = session->knob_report();
+  ASSERT_EQ(report.evaluations.size(), 1U);
+  EXPECT_EQ(report.evaluations[0].outcome, KnobOutcome::kUnresolved);
+  EXPECT_TRUE(report.evaluations[0].retained);
+}
+
+TEST_F(ProbeRowFilterTest, MetadataCountRemainsUnreadForAResolvedFilteredAggregate) {
+  constexpr std::string_view kSql = "SELECT COUNT(*) FROM probe WHERE k = 1";
+  SessionTrace sink;
+  plan::PlannerTrace trace(sink, {.plans = plan::TracePlans::kAll, .full = true});
+  const auto baseline = Open()->Explain(kSql, &trace);
+  ASSERT_TRUE(baseline.ok()) << baseline.status();
+  ASSERT_TRUE(sink.Has("rewrite", "metadata_count", "not_direct_scan"));
+  const auto* input = sink.StepInput(5);
+  ASSERT_NE(input, nullptr);
+  ASSERT_TRUE(input->stable_id.starts_with("Aggregate:v1:"));
+  const auto session = Open({"metadata_count@" + input->stable_id + "=auto"});
+  const auto result = session->Execute(kSql);
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_EQ(result->table->column(0)->GetScalar(0).ValueOrDie()->ToString(), "1");
+  const auto& report = session->knob_report();
+  ASSERT_EQ(report.evaluations.size(), 1U);
+  EXPECT_EQ(report.evaluations[0].outcome, KnobOutcome::kUnread);
+  EXPECT_TRUE(report.evaluations[0].retained);
+}
+
+TEST_F(ProbeRowFilterTest, StrictVerdictIncludesPlannerAndExecutionSettingsInOneReport) {
+  constexpr std::string_view kSql =
+      "SELECT COUNT(*) FROM probe UNION ALL SELECT p.k FROM probe p JOIN dim d ON p.k = d.k";
+  const auto session = Open({"probe_row_filter=off", "metadata_count=off"}, true);
+  const auto verify = [&](KnobOutcome filter, KnobOutcome count) {
+    const auto& report = session->knob_report();
+    EXPECT_EQ(report.strict_failure,
+              filter != KnobOutcome::kApplied || count != KnobOutcome::kApplied);
+    ASSERT_EQ(report.evaluations.size(), 2U);
+    for (const auto& evaluation : report.evaluations) {
+      const bool planner = evaluation.id == KnobId::kMetadataCount;
+      EXPECT_EQ(evaluation.setting, planner ? 1U : 0U);
+      EXPECT_EQ(evaluation.run, planner ? 0U : 1U);
+      EXPECT_EQ(evaluation.attempt, 1U);
+      EXPECT_EQ(evaluation.trial, 0U);
+      EXPECT_EQ(evaluation.outcome, planner ? count : filter);
+      EXPECT_TRUE(evaluation.retained);
+    }
+    EXPECT_NE(report.evaluations[0].id, report.evaluations[1].id);
+  };
+  const auto profile = session->ExplainAnalyze(kSql);
+  ASSERT_TRUE(profile.ok()) << profile.status();
+  verify(KnobOutcome::kApplied, KnobOutcome::kApplied);
+  const auto branches = profile->root->children();
+  ASSERT_EQ(branches.size(), 2U);
+  EXPECT_EQ(Metric(*branches[0], "parts"), 2);
+  CheckFilter(*branches[1], false);
+  EXPECT_TRUE(session->Execute(kCount).status().IsInvalid());
+  verify(KnobOutcome::kUnread, KnobOutcome::kApplied);
+  EXPECT_TRUE(session->Execute(kOne).status().IsInvalid());
+  verify(KnobOutcome::kApplied, KnobOutcome::kUnread);
+
+  // Non-executing EXPLAIN considers only the planner settings.
+  const auto physical = session->ExplainPhysical(kCount);
+  ASSERT_TRUE(physical.ok()) << physical.status();
+  ASSERT_EQ(session->knob_report().evaluations.size(), 1U);
+  EXPECT_EQ(session->knob_report().evaluations[0].setting, 1U);
+  EXPECT_FALSE(session->knob_report().strict_failure);
+}
+
+TEST_F(ProbeRowFilterTest, MetadataCountResolvesAgainOnTheRetainedDpccpBind) {
+  // The nested LIMIT makes the DPhyp traversal fall back after step 5.
+  constexpr std::string_view kSql =
+      "SELECT COUNT(*) FROM probe UNION ALL "
+      "SELECT d.k FROM (SELECT a.k FROM dim a JOIN dim b ON a.k = b.k "
+      "JOIN dim c ON b.k = c.k LIMIT 1) d";
+  SessionTrace initial;
+  plan::PlannerTrace baseline(initial, {.plans = plan::TracePlans::kAll, .full = true});
+  const auto expected = Open()->Execute(kSql, nullptr, nullptr, &baseline);
+  ASSERT_TRUE(expected.ok()) << expected.status();
+  const auto* input = initial.StepInput(5);
+  ASSERT_NE(input, nullptr);
+  ASSERT_EQ(input->inputs.size(), 2U);
+  const auto* count = initial.SnapshotNode(input->inputs[0]);
+  ASSERT_NE(count, nullptr);
+  ASSERT_TRUE(count->stable_id.starts_with("Aggregate:v1:"));
+  const auto session = Open({"metadata_count@" + count->stable_id + "=off"}, true);
+  plan::JoinSearchStats stats;
+  plan::JoinSearchDetails details;
+  SessionTrace sink;
+  plan::PlannerTrace trace(sink, {.plans = plan::TracePlans::kAll, .full = true});
+  const auto result = session->Execute(kSql, &stats, &details, &trace);
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_EQ(FormatResult(*result, OutputFormat::kJson).ValueOrDie(),
+            FormatResult(*expected, OutputFormat::kJson).ValueOrDie());
+  EXPECT_TRUE(stats.legacy_fallback);
+  EXPECT_TRUE(sink.Has("binding", "rebind_dpccp", "limit_barrier"));
+  EXPECT_TRUE(sink.Has("planning", "attempt", "superseded"));
+  const auto& evaluations = session->knob_report().evaluations;
+  ASSERT_EQ(evaluations.size(), 2U);
+  for (std::size_t i = 0; i < evaluations.size(); ++i) {
+    const auto& evaluation = evaluations[i];
+    EXPECT_EQ(evaluation.setting, 0U);
+    EXPECT_EQ(evaluation.attempt, i + 1);
+    EXPECT_NE(sink.StepInput(5, evaluation.attempt), nullptr);
+    EXPECT_EQ(evaluation.run, 0U);
+    EXPECT_EQ(evaluation.trial, 0U);
+    EXPECT_EQ(evaluation.outcome, KnobOutcome::kApplied);
+    EXPECT_EQ(evaluation.retained, i == 1);
+  }
+}
+
+TEST_F(ProbeRowFilterTest, KnobsKeepOnlyTheAttemptSupplyingTheSuccessfulRetry) {
+  const auto session = Open();
+  const std::vector<std::string> arguments{"probe_row_filter=auto", "metadata_count=off"};
+  const auto settings = ParseKnobs(arguments);
+  ASSERT_TRUE(settings);
+  // A replan can decline after visiting the rule. In that case the saved plan still belongs
+  // to the original attempt. Execution ordinals continue across both sets of planning entries.
+  for (const bool use_replan : {false, true}) {
+    KnobReport report;
+    plan::KnobContext knobs{.settings = *settings, .report = report};
+    const auto bind = [&](std::string_view query) {
+      return plan::BindAndOptimize(*sql::Parse(query), session->catalog(), {.knobs = &knobs});
+    };
+    const auto logical = bind(kCount).ValueOrDie();
+    // Give the saved drain a distinct plan object sharing the original input.
+    const plan::LogicalPlan saved{.root = logical.root};
+    const auto replan = [&] -> arrow::Result<plan::LogicalPlan> {
+      ARROW_ASSIGN_OR_RAISE(auto retry, bind(kOne));
+      if (!use_replan) {
+        return arrow::Status::Invalid("discard this replan");
+      }
+      return retry;
+    };
+    const auto run = [&](const plan::LogicalPlan& chosen, std::atomic<bool>*) {
+      return RunWithKnobs(chosen, *settings, knobs.attempt, report, nullptr,
+                          [&](const plan::LogicalPlan&) -> arrow::Result<int> {
+                            if (&chosen == &logical) {
+                              return arrow::Status::OutOfMemory("retry");
+                            }
+                            EXPECT_EQ(&chosen == &saved, !use_replan);
+                            return 42;
+                          });
+    };
+    const auto result = RunWithMemoryFallback(logical, saved, run, replan, nullptr, &knobs);
+    ASSERT_TRUE(result.ok()) << result.status();
+    const auto& history = report.evaluations;
+    ASSERT_EQ(history.size(), 4U);
+    EXPECT_EQ(history[0].run, 0U);
+    EXPECT_EQ(history[0].attempt, 1U);
+    EXPECT_EQ(history[0].outcome, KnobOutcome::kApplied);
+    EXPECT_EQ(history[0].retained, !use_replan);
+    EXPECT_EQ(history[1].run, 1U);
+    EXPECT_FALSE(history[1].retained);
+    EXPECT_EQ(history[2].run, 0U);
+    EXPECT_EQ(history[2].attempt, 2U);
+    EXPECT_EQ(history[2].outcome, KnobOutcome::kUnread);
+    EXPECT_EQ(history[2].retained, use_replan);
+    EXPECT_EQ(history[3].run, 2U);
+    EXPECT_EQ(history[3].attempt, use_replan ? 2U : 1U);
+    EXPECT_TRUE(history[3].retained);
+  }
+}
+
+TEST_F(ProbeRowFilterTest, KnobAliasCollisionOnReplanCannotFallBackToTheSavedTree) {
+  const auto session = Open();
+  const auto input =
+      plan::Bind(*sql::Parse("SELECT COUNT(*) FROM probe LIMIT 1"), session->catalog())
+          .ValueOrDie();
+  const plan::PlanAddresses addresses(input.root);
+  const auto target = addresses.Selector(std::array<std::size_t, 1>{0});
+  ASSERT_TRUE(target.starts_with("Aggregate:"));
+  const auto first = "metadata_count@" + target;
+  const std::vector<std::string> arguments{first + "=off",
+                                           first + "~" + addresses.Selector({}) + "/0=auto"};
+  const auto settings = ParseKnobs(arguments);
+  ASSERT_TRUE(settings);
+  KnobReport report;
+  plan::KnobContext knobs{.settings = *settings, .report = report};
+  const auto logical =
+      plan::BindAndOptimize(*sql::Parse(kOne), session->catalog(), {.knobs = &knobs}).ValueOrDie();
+  const plan::LogicalPlan saved{.root = logical.root};
+  const auto run = [&](const plan::LogicalPlan& chosen, std::atomic<bool>*) -> arrow::Result<int> {
+    EXPECT_EQ(&chosen, &logical);
+    return arrow::Status::OutOfMemory("retry");
+  };
+  const auto replan = [&] {
+    return plan::BindAndOptimize(*sql::Parse("SELECT COUNT(*) FROM probe LIMIT 1"),
+                                 session->catalog(), {.knobs = &knobs});
+  };
+  const auto result = RunWithMemoryFallback(logical, saved, run, replan, nullptr, &knobs);
+  EXPECT_TRUE(result.status().IsInvalid()) << result.status();
+  EXPECT_TRUE(report.usage_error);
+  EXPECT_FALSE(report.strict_failure);
+  ASSERT_EQ(report.evaluations.size(), 2U);
+  for (const auto& evaluation : report.evaluations) {
+    EXPECT_EQ(evaluation.outcome, KnobOutcome::kUnresolved);
+    EXPECT_FALSE(evaluation.retained);
   }
 }
 

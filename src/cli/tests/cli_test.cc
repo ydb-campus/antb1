@@ -420,6 +420,159 @@ TEST_F(CliTest, KnobsRejectInvalidSettingsAndNonExecutingExplain) {
       kExitUsage);
 }
 
+TEST_F(CliTest, PlannerKnobsChangeLogicalAndPhysicalExplainWithoutExecutionSettings) {
+  const std::string sql = "SELECT COUNT(*) FROM t";
+  const auto table = "t=" + path_;
+  for (const bool physical : {false, true}) {
+    std::vector<std::string> args{"explain", "--table", table, "-c", sql};
+    if (physical) {
+      args.emplace_back("--physical");
+    }
+    const auto normal = Invoke(args);
+    ASSERT_EQ(normal.code, kExitOk) << normal.err;
+    EXPECT_TRUE(normal.out.contains("RowCount")) << normal.out;
+    EXPECT_TRUE(normal.err.empty());
+    args.insert(args.end(), {"--set", "metadata_count=off", "--knobs-strict"});
+    const auto scan = Invoke(args);
+    ASSERT_EQ(scan.code, kExitOk) << scan.err;
+    EXPECT_TRUE(scan.out.contains("Aggregate")) << scan.out;
+    EXPECT_FALSE(scan.out.contains("RowCount"));
+    EXPECT_EQ(scan.err,
+              "antb1: setting=1 knob=metadata_count scope=global outcome=applied "
+              "disposition=retained site=CountStarToRowCount attempt=1 trial=0 run=0\n");
+    args.insert(args.end(), {"--set", "probe_row_filter=auto"});
+    const auto mixed = Invoke(args);
+    EXPECT_EQ(mixed.code, kExitUsage);
+    EXPECT_TRUE(mixed.out.empty());
+    EXPECT_TRUE(mixed.err.contains("--analyze"));
+  }
+  const auto malformed = Invoke(
+      {"explain", "--table", table, "-c", sql, "--set", "metadata_count@private_selector=off"});
+  EXPECT_EQ(malformed.code, kExitUsage);
+  EXPECT_TRUE(malformed.out.empty());
+  EXPECT_FALSE(malformed.err.contains("private_selector"));
+}
+
+TEST_F(CliTest, PlannerKnobsUseTheRuleInputAndRejectStaleAndDuplicateSelectors) {
+  const std::string sql = "SELECT COUNT(*) FROM t LIMIT 1";
+  const auto table = "t=" + path_;
+  const auto file = (dir_ / "private.jsonl").string();
+  const auto normal = Invoke({"explain", "--table", table, "-c", sql, "--trace", "decisions",
+                              "--trace-plans", "all", "--trace-full", "--trace-out", file});
+  ASSERT_EQ(normal.code, kExitOk) << normal.err;
+  ASSERT_TRUE(normal.out.contains("RowCount"));
+  // This query has one Limit over one Aggregate before step 5. The rewrite replaces the
+  // Aggregate, so neither the resulting plan nor its Limit is the decision input.
+  const auto data = ReadFile(file);
+  const auto step = data.find(R"("step":5,"phase":"logical","rule":"metadata_count")");
+  ASSERT_NE(step, std::string::npos);
+  const auto before = data.substr(0, step);
+  std::smatch aggregate;
+  std::smatch limit;
+  ASSERT_TRUE(std::regex_search(before, aggregate,
+                                std::regex(R"("stable_id":"(Aggregate:v1:[0-9a-f]{32}))")));
+  ASSERT_TRUE(
+      std::regex_search(before, limit, std::regex(R"("stable_id":"(Limit:v1:[0-9a-f]{32}))")));
+  const auto local = "metadata_count@" + aggregate[1].str();
+  const auto anonymous = (dir_ / "anonymous.jsonl").string();
+  const auto selected = Invoke({"explain", "--addresses", "--table", table, "-c", sql, "--set",
+                                local + "=off", "--knobs-strict", "--trace", "decisions",
+                                "--trace-plans", "all", "--trace-out", anonymous});
+  ASSERT_EQ(selected.code, kExitOk) << selected.err;
+  EXPECT_TRUE(selected.out.contains("Aggregate COUNT(*)"));
+  EXPECT_FALSE(selected.out.contains("RowCount"));
+  EXPECT_EQ(selected.err,
+            "antb1: setting=1 knob=metadata_count scope=local outcome=applied "
+            "disposition=retained site=CountStarToRowCount attempt=1 trial=0 run=0\n");
+  const auto trace = ReadFile(anonymous);
+  EXPECT_TRUE(trace.contains(R"("rule":"finish")"));
+  EXPECT_FALSE(trace.contains(":v1:"));
+  EXPECT_FALSE(trace.contains(R"("off")"));
+
+  // With the rewrite disabled, later scan pruning changes the subtree's address.
+  std::smatch final_id;
+  ASSERT_TRUE(std::regex_search(selected.out, final_id,
+                                std::regex(R"(\[address=(Aggregate:v1:[0-9a-f]{32})\])")));
+  ASSERT_NE(final_id[1].str(), aggregate[1].str());
+  const auto stale = "metadata_count@" + final_id[1].str() + "=off";
+  const auto warning = Invoke({"explain", "--table", table, "-c", sql, "--set", stale});
+  ASSERT_EQ(warning.code, kExitOk) << warning.err;
+  EXPECT_EQ(warning.out, normal.out);
+  EXPECT_TRUE(warning.err.contains(
+      "warning: setting=1 knob=metadata_count scope=local outcome=unresolved"));
+  EXPECT_FALSE(warning.err.contains(":v1:"));
+  const auto strict = Invoke(
+      {"explain", "--physical", "--table", table, "-c", sql, "--set", stale, "--knobs-strict"});
+  EXPECT_EQ(strict.code, kExitQueryError);
+  EXPECT_TRUE(strict.out.empty());
+  EXPECT_TRUE(strict.err.contains("outcome=unresolved"));
+  EXPECT_FALSE(strict.err.contains("warning"));
+  EXPECT_FALSE(strict.err.contains(":v1:"));
+
+  const auto alias = local + "~" + limit[1].str() + "/0=auto";
+  const auto restored = Invoke(
+      {"explain", "--table", table, "-c", sql, "--set", "metadata_count=off", "--set", alias});
+  ASSERT_EQ(restored.code, kExitOk) << restored.err;
+  EXPECT_EQ(restored.out, normal.out);
+  EXPECT_TRUE(restored.err.contains("setting=2 knob=metadata_count scope=local outcome=applied"));
+  EXPECT_FALSE(restored.err.contains(":v1:"));
+  const auto duplicate = Invoke({"explain", "--addresses", "--table", table, "-c", sql, "--set",
+                                 local + "=off", "--set", alias, "--knobs-strict"});
+  EXPECT_EQ(duplicate.code, kExitUsage);
+  EXPECT_TRUE(duplicate.out.empty());
+  EXPECT_TRUE(duplicate.err.contains("usage error"));
+  EXPECT_FALSE(duplicate.err.contains(":v1:"));
+}
+
+TEST_F(CliTest, PlannerAndExecutionKnobsReportOriginalOrdinalsAndSeparateRuns) {
+  const std::string sql = "SELECT COUNT(*) FROM t";
+  const auto table = "t=" + path_;
+  const auto plain = Invoke({"query", "--table", table, "-c", sql, "--format", "json"});
+  ASSERT_EQ(plain.code, kExitOk) << plain.err;
+  const std::string execution =
+      R"({"setting":1,"knob":"probe_row_filter","scope":"global","outcome":"unread",)"
+      R"("disposition":"retained","site":"KeyScanOf","attempt":1,"trial":0,"run":1,"warning":true})";
+  const std::string planner =
+      R"({"setting":2,"knob":"metadata_count","scope":"global","outcome":"applied",)"
+      R"("disposition":"retained","site":"CountStarToRowCount","attempt":1,"trial":0,)"
+      R"("run":0,"warning":false})";
+  for (const bool analyze : {false, true}) {
+    std::vector<std::string> args{analyze ? "explain" : "query",
+                                  "--table",
+                                  table,
+                                  "-c",
+                                  sql,
+                                  "--format",
+                                  "json",
+                                  "--set",
+                                  "probe_row_filter=off",
+                                  "--set",
+                                  "metadata_count=off"};
+    if (analyze) {
+      args.emplace_back("--analyze");
+    }
+    const auto result = Invoke(args);
+    ASSERT_EQ(result.code, kExitOk) << result.err;
+    if (analyze) {
+      EXPECT_TRUE(result.out.contains("Aggregate")) << result.out;
+    } else {
+      EXPECT_EQ(result.out, plain.out);
+    }
+    EXPECT_TRUE(result.err.starts_with(R"({"knobs":[)"));
+    EXPECT_TRUE(result.err.contains(execution)) << result.err;
+    EXPECT_TRUE(result.err.contains(planner)) << result.err;
+    EXPECT_EQ(std::ranges::count(result.err, '\n'), 1);
+    args.emplace_back("--knobs-strict");
+    const auto strict = Invoke(args);
+    EXPECT_EQ(strict.code, kExitQueryError);
+    EXPECT_TRUE(strict.out.empty());
+    EXPECT_TRUE(strict.err.starts_with(R"({"error":{"kind":"execution")"));
+    EXPECT_TRUE(strict.err.contains(planner)) << strict.err;
+    EXPECT_FALSE(strict.err.contains(R"("warning":true)"));
+    EXPECT_EQ(std::ranges::count(strict.err, '\n'), 1);
+  }
+}
+
 TEST_F(CliTest, KnobsRoundTripJoinSelectorAndRejectDuplicateTargetsAtResolution) {
   const std::string sql = "SELECT a.EventDate FROM t a JOIN t b ON a.EventDate=b.EventDate";
   const auto table = "t=" + path_;
@@ -1044,6 +1197,17 @@ TEST_F(CliTest, BenchKnobsReportEachTryWithoutChangingResultsOrPublishingStrictF
                                 "1",     "--tries",   "2",     "--out",   "-"};
   const auto plain = Invoke(args, "", hooks);
   ASSERT_EQ(plain.code, kExitOk) << plain.err;
+  auto planner_args = args;
+  planner_args.insert(planner_args.end(), {"--set", "metadata_count=off", "--knobs-strict"});
+  const auto planner = Invoke(planner_args, "", hooks);
+  ASSERT_EQ(planner.code, kExitOk) << planner.err;
+  EXPECT_EQ(planner.out, plain.out);
+  for (int attempt : {1, 2}) {
+    EXPECT_TRUE(planner.err.contains(
+        std::format("Q0 try {}: setting=1 knob=metadata_count scope=global outcome=applied "
+                    "disposition=retained site=CountStarToRowCount attempt=1 trial=0 run=0\n",
+                    attempt)));
+  }
   const std::string stale = "Join:v2:00000000000000000000000000000000";
   args.insert(args.end(), {"--set", "probe_row_filter@" + stale + "=off"});
   const auto run = Invoke(args, "", hooks);

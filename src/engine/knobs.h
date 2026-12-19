@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <memory>
@@ -27,9 +28,12 @@ class RunKnobs {
 
  private:
   KnobReport& report_;
+  std::size_t first_ = 0;
   std::vector<std::shared_ptr<std::atomic<bool>>> reads_;
 };
 
+// Only the attempt that supplied a successful plan contributes to strict mode.
+void RetainPlanning(KnobReport& report, std::size_t attempt);
 arrow::Status CheckKnobs(KnobReport& report, bool strict);
 
 template <class Run>
@@ -39,10 +43,22 @@ auto RunWithKnobs(const plan::LogicalPlan& chosen, std::span<const KnobSetting> 
   if (settings.empty()) {
     return run(chosen);
   }
-  RunKnobs knobs(report);
-  ARROW_ASSIGN_OR_RAISE(auto bound, knobs.Bind(chosen, settings, attempt, trace));
-  auto result = run(bound);
-  knobs.Finish(result.ok());
+  const auto execute = [&] -> decltype(run(chosen)) {
+    if (std::ranges::none_of(settings, [](const KnobSetting& setting) {
+          return KnobInfo(setting.id).phase == KnobPhase::kExecution;
+        })) {
+      return run(chosen);
+    }
+    RunKnobs knobs(report);
+    ARROW_ASSIGN_OR_RAISE(auto bound, knobs.Bind(chosen, settings, attempt, trace));
+    auto result = run(bound);
+    knobs.Finish(result.ok());
+    return result;
+  };
+  auto result = execute();
+  if (result.ok()) {
+    RetainPlanning(report, attempt);
+  }
   return result;
 }
 

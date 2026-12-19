@@ -14,6 +14,7 @@
 namespace antb1::plan {
 
 struct JoinSearchDetails;
+struct KnobContext;
 class PlannerTrace;
 
 // What a caller may tell the planner about the plan it should choose, as opposed to what the query
@@ -102,6 +103,8 @@ struct BindOptions {
   // Optional per-attempt diagnostics, independent of the statement counters.
   JoinSearchDetails* join_search_details = nullptr;
   PlannerTrace* trace = nullptr;
+  // Parsed settings and evaluation history for this statement, independent of tracing.
+  KnobContext* knobs = nullptr;
 };
 
 }  // namespace antb1::plan

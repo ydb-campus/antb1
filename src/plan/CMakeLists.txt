@@ -5,6 +5,7 @@ antb1_add_module(
     planner_trace.cc
     stable_id.cc
     plan_addresses.cc
+    knob_bindings.cc
     catalog.cc
     sql_status.cc
     literal.cc

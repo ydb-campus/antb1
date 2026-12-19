@@ -13,6 +13,8 @@
 #include <utility>
 #include <vector>
 
+#include "antb1/common/check.h"
+
 namespace antb1 {
 namespace {
 
@@ -24,9 +26,21 @@ constexpr std::array kRegistry{KnobDescriptor{.id = KnobId::kProbeRowFilter,
                                               .default_value = KnobValue::kAuto,
                                               .phase = KnobPhase::kExecution,
                                               .scope = KnobScope::kGlobalOrJoin,
-                                              .site = "KeyScanOf"}};
+                                              .site = "KeyScanOf"},
+                               KnobDescriptor{.id = KnobId::kMetadataCount,
+                                              .name = "metadata_count",
+                                              .type = KnobType::kSwitch,
+                                              .domain = kSwitchValues,
+                                              .default_value = KnobValue::kAuto,
+                                              .phase = KnobPhase::kPlanner,
+                                              .scope = KnobScope::kGlobalOrAggregate,
+                                              .site = "CountStarToRowCount"}};
 
 static_assert(kRegistry.size() == std::to_underlying(KnobId::kCount));
+
+const KnobDescriptor* FindKnob(KnobId id) {
+  return std::ranges::find(kRegistry, id, &KnobDescriptor::id);
+}
 
 std::string_view ValueName(KnobValue value) {
   switch (value) {
@@ -97,8 +111,14 @@ bool ValidSelector(std::string_view selector) {
 
 std::span<const KnobDescriptor> KnobRegistry() { return kRegistry; }
 
+const KnobDescriptor& KnobInfo(KnobId id) {
+  const auto* const knob = FindKnob(id);
+  ANTB1_CHECK(knob != kRegistry.end());
+  return *knob;
+}
+
 std::string_view KnobName(KnobId id) {
-  const auto* const knob = std::ranges::find(kRegistry, id, &KnobDescriptor::id);
+  const auto* const knob = FindKnob(id);
   return knob == kRegistry.end() ? std::string_view{} : knob->name;
 }
 

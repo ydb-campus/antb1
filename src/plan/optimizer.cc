@@ -24,8 +24,10 @@
 
 #include "antb1/common/check.h"
 #include "antb1/common/int128.h"
+#include "antb1/common/knobs.h"
 #include "antb1/common/narrow.h"
 #include "antb1/plan/join_search_details.h"
+#include "antb1/plan/knob_bindings.h"
 #include "antb1/plan/literal.h"
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/planner_trace.h"
@@ -1762,13 +1764,37 @@ LogicalNodePtr PreferGroupedBuild(const LogicalNodePtr& node, PushdownState& sta
 
 // ---- rule 1: COUNT(*) without WHERE -> RowCount ----
 
-LogicalNodePtr CountStarToRowCount(const LogicalNodePtr& node, PlannerTrace* trace) {
+// Keep the occurrence path in the input of step 5. Rewriting an earlier sibling can
+// invalidate a qualified selector's anchor, so no lookup may inspect the changed tree.
+struct MetadataCountPolicy {
+  const KnobContext* context = nullptr;
+  std::optional<std::size_t> global;
+  const KnobTargets* targets = nullptr;
+
+  [[nodiscard]] bool Disabled() const {
+    const auto index = targets != nullptr && targets->local ? targets->local : global;
+    if (!index) {
+      return false;
+    }
+    auto& evaluation = context->report.evaluations[*index];
+    evaluation.outcome = KnobOutcome::kApplied;
+    return context->settings[evaluation.setting].value == KnobValue::kOff;
+  }
+};
+
+LogicalNodePtr CountStarToRowCount(const LogicalNodePtr& node, PlannerTrace* trace,
+                                   const MetadataCountPolicy& policy) {
   if (const auto* agg = std::get_if<AggregateNode>(node.get())) {
     const auto* scan = std::get_if<ScanNode>(agg->input.get());
     if (agg->aggregates.size() == 1 && agg->aggregates.front().kind == AggKind::kCountStar) {
       if (scan == nullptr || !scan->table->exact_row_count().has_value()) {
         TraceRewrite(trace, node, "metadata_count", TraceOutcome::kRejected,
                      scan == nullptr ? "not_direct_scan" : "unknown_count");
+      } else if (policy.Disabled()) {
+        // The ordinary aggregate reads a zero-column scan after pruning. Keep the aggregate
+        // and its input intact so subsequent passes see the original column IDs.
+        TraceRewrite(trace, node, "metadata_count", TraceOutcome::kSkipped, "knob_disabled");
+        return node;
       } else {
         TraceRewrite(trace, node, "metadata_count", TraceOutcome::kApplied, "exact_count");
         return Make(RowCountNode{.table = scan->table,
@@ -1779,8 +1805,15 @@ LogicalNodePtr CountStarToRowCount(const LogicalNodePtr& node, PlannerTrace* tra
       }
     }
   }
-  return MapInputs(
-      node, [trace](const LogicalNodePtr& input) { return CountStarToRowCount(input, trace); });
+  std::size_t index = 0;
+  return MapInputs(node, [&](const LogicalNodePtr& input) {
+    auto child = policy;
+    if (policy.targets != nullptr) {
+      child.targets = policy.targets->Child(index);
+      ++index;
+    }
+    return CountStarToRowCount(input, trace, child);
+  });
 }
 
 // ---- rule 2: GROUP BY keys that are functions of other keys ----
@@ -3878,7 +3911,18 @@ arrow::Result<LogicalPlan> OptimizeBoundPlan(const LogicalPlan& plan, const Bind
   root = FilterIntoUnionBranches(root, nullptr, trace);
   end(root);
   begin(5, root);
-  root = CountStarToRowCount(root, trace);
+  if (options.knobs == nullptr) {
+    root = CountStarToRowCount(root, trace, {});
+  } else {
+    auto bindings = ResolveKnobs(root, KnobId::kMetadataCount, *options.knobs, 0);
+    if (!bindings.ok()) {
+      end(root, "duplicate_setting", TraceOutcome::kFailed);
+      return bindings.status();
+    }
+    root = CountStarToRowCount(
+        root, trace,
+        {.context = options.knobs, .global = bindings->global, .targets = &bindings->root});
+  }
   end(root);
   begin(6, root);
   root = DependentKeys(root, /*limited=*/false, trace);

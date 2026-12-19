@@ -19,7 +19,9 @@
 
 #include <gtest/gtest.h>
 
+#include "antb1/common/knobs.h"
 #include "antb1/plan/explain.h"
+#include "antb1/plan/knob_bindings.h"
 #include "antb1/plan/literal.h"
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/shared_sub_plans.h"
@@ -1090,6 +1092,63 @@ TEST(OptimizerTest, RowCountNeedsASingleCountStarWithoutWhereAndAKnownRowCount) 
     ASSERT_NE(plan.root, nullptr);
     EXPECT_TRUE(std::holds_alternative<AggregateNode>(*plan.root)) << sql << "\n" << Explain(plan);
   }
+}
+
+TEST(OptimizerTest, MetadataCountAutoNeverBypassesEligibility) {
+  const std::vector<std::string> arguments{"metadata_count=auto"};
+  const auto settings = ParseKnobs(arguments);
+  ASSERT_TRUE(settings);
+  for (const auto* sql :
+       {"SELECT COUNT(*) FROM u", "SELECT COUNT(i16) FROM t", "SELECT COUNT(*), COUNT(*) FROM t"}) {
+    SCOPED_TRACE(sql);
+    KnobReport report;
+    KnobContext knobs{.settings = *settings, .report = report};
+    const auto normal = Optimized(sql);
+    const auto configured = Optimized(sql, {.knobs = &knobs});
+    EXPECT_EQ(Explain(configured), Explain(normal));
+    EXPECT_TRUE(std::holds_alternative<AggregateNode>(*configured.root));
+    ASSERT_EQ(report.evaluations.size(), 1U);
+    EXPECT_EQ(report.evaluations.front().outcome, KnobOutcome::kUnread);
+  }
+}
+
+TEST(OptimizerTest, MetadataCountDistinguishesVisitsToASharedAggregate) {
+  const auto catalog = MakeCatalog();
+  const auto plan =
+      BindSql("SELECT COUNT(*) FROM ok UNION ALL SELECT COUNT(*) FROM ok", catalog).ValueOrDie();
+  auto pair = std::get<UnionAllNode>(*plan.root);
+  ASSERT_EQ(pair.inputs.size(), 2U);
+  pair.inputs[1] = pair.inputs.front();
+  pair.columns[1] = pair.columns.front();
+  // Address resolution accepts a DAG, while Optimize requires each column ID to be
+  // defined once. Verify the two visits here, then apply the same selector to the
+  // equivalent bound tree whose two input aggregates have independent column IDs.
+  const auto shared = Node(pair);
+  const PlanAddresses addresses(shared);
+  const auto target = addresses.Selector(std::array<std::size_t, 1>{1});
+  ASSERT_TRUE(target.contains('~'));
+  const std::vector<std::string> arguments{"metadata_count@" + target + "=off"};
+  const auto settings = ParseKnobs(arguments);
+  ASSERT_TRUE(settings);
+  KnobReport shared_report;
+  const auto matches = ResolveKnobs(shared, KnobId::kMetadataCount,
+                                    {.settings = *settings, .report = shared_report}, 0);
+  ASSERT_TRUE(matches.ok()) << matches.status();
+  EXPECT_EQ(matches->root.Child(0), nullptr);
+  ASSERT_NE(matches->root.Child(1), nullptr);
+  EXPECT_EQ(matches->root.Child(1)->local, 0U);
+  EXPECT_EQ(PlanAddresses(plan.root).Selector(std::array<std::size_t, 1>{1}), target);
+
+  KnobReport report;
+  KnobContext knobs{.settings = *settings, .report = report};
+  const auto output = Optimize(plan, {.knobs = &knobs});
+  ASSERT_TRUE(output.ok()) << output.status();
+  const auto& rewritten = std::get<UnionAllNode>(*output->root);
+  EXPECT_TRUE(std::holds_alternative<RowCountNode>(*rewritten.inputs[0]));
+  EXPECT_TRUE(std::holds_alternative<AggregateNode>(*rewritten.inputs[1]));
+  EXPECT_EQ(PlanAddresses(plan.root).Selector(std::array<std::size_t, 1>{1}), target);
+  ASSERT_EQ(report.evaluations.size(), 1U);
+  EXPECT_EQ(report.evaluations.front().outcome, KnobOutcome::kApplied);
 }
 
 TEST(OptimizerTest, TraceExplainsProofsAndBarriersWithoutChangingPlans) {

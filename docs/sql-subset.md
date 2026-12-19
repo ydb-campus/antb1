@@ -1793,11 +1793,44 @@ for the corresponding full-detail trace field and duplicate subtree selectors.
 
 ### Runtime knobs
 
-Use `--set` on `query`, `explain --analyze` or `bench` to compare execution choices on the same
-binary. The first switch, `probe_row_filter`, controls the ordinary row filter a join can attach
-to its probe scan. Its values are `auto` (the normal policy) and `off`. Both respect eligibility
-checks. A setting at one join takes precedence over a global setting in either argument order.
+Use repeatable `--set name[@selector]=auto|off` options to compare decisions on one binary. The
+default, `auto`, runs the usual checks. A local `auto` restores that policy under a global `off`.
+A valid local setting takes precedence in either argument order.
 
+| Switch | Where to copy the selector | Commands |
+| --- | --- | --- |
+| `metadata_count` | `Aggregate` in the input to logical step 5 | `query`, `explain` (including `--physical`, `--addresses` or `--analyze`), `bench` |
+| `probe_row_filter` | `Join` in the logical plan selected for execution | `query`, `explain --analyze`, `bench` |
+
+#### Metadata counts
+
+A single global `COUNT(*)` over a direct scan can read the exact count from table metadata.
+Compare the normal plan with the ordinary aggregate on the same table.
+
+```sh
+antb1 explain --table t=example.parquet -c "SELECT COUNT(*) FROM t" \
+  --trace decisions --trace-plans all --trace-full --trace-out private.jsonl
+antb1 explain --table t=example.parquet -c "SELECT COUNT(*) FROM t" --set metadata_count=off
+```
+
+The first plan shows `RowCount` when the table supplies an exact count. The second keeps the
+aggregate. Column pruning still removes unused scan fields. Use `--analyze` to compare work.
+A filter between the aggregate and the scan or a missing exact count leaves the setting unread.
+
+To disable this choice at just one aggregate, open the private trace in the
+[viewer](planner-tracing.md#match-a-logical-node-across-runs), select step 5 (`metadata_count`) and
+copy the **Aggregate selector from the before tree** into `AGG_SELECTOR`. Include any `~` suffix.
+The rewrite can replace the aggregate, and later column pruning can change its ID even with
+the rewrite disabled. An address from the final plan can therefore be stale.
+
+```sh
+antb1 query --table t=example.parquet -c "SELECT COUNT(*) FROM t" \
+  --set "metadata_count@${AGG_SELECTOR}=off" --knobs-strict
+```
+
+#### Probe row filters
+
+`probe_row_filter` controls the ordinary row filter a join can attach to its probe scan.
 First run `antb1 explain --addresses` with the same query, table registrations and planning options.
 Copy the **entire** address of a Join into `JOIN_SELECTOR`, including any `~` suffix. For example,
 to disable this filter everywhere except at that join, run
@@ -1813,27 +1846,35 @@ additional exact or range filters have independent gates. A part can still be sk
 opens. The switch leaves choices across potentially failing probe steps alone. It never forces a
 sampled filter to run. A combined producer has no single local owner.
 
-With settings, stderr reports one evaluation per setting and execution run. The setting number starts
-at 1 in command-line order. Each entry gives the name, scope, decision site, bind attempt, planner trial
-(0 during execution), run, outcome and disposition. Only the retained run determines success.
+#### Reading knob diagnostics
+
+With settings, stderr reports each evaluation in decision order. The setting number starts at 1 in
+command-line order. Each entry gives the name, scope, decision site, bind attempt, planner trial, run,
+outcome and disposition. Run 0 means planning. Execution runs start at 1. Trial 0 is outside a
+speculative planner trial. A fresh bind looks up planner selectors again. A retry of the same or a
+saved tree keeps its original planning decisions. Only the surviving bind and successful execution
+determine the verdict. Discarded attempts stay in the report.
+
 `bench` evaluates each query and try separately. With `--format json`, the `knobs` array shares one
 stderr object with any `error` or query `timing_seconds`. Diagnostics omit selectors and values.
 Keep addresses and command histories private.
 
 | Outcome | Meaning |
 | --- | --- |
-| `applied` | An accepted part consulted this setting. `auto` can still decline the filter. |
-| `unread` | The scope was valid but no accepted part consulted it. For example, local overrides can cover every eligible join. |
+| `applied` | The rule or an accepted part consulted the setting. A sampled filter can still decline under `auto`. |
+| `unread` | No eligible site consulted the setting. For example, local overrides can cover every eligible occurrence. |
 | `unresolved` | The target is absent, stale, uses an unsupported version or names the wrong operator kind. |
 | `ambiguous` | A bare ID or its anchor has several occurrences. Copy the full qualified selector. |
 
 By default unused settings produce warnings. Add `--knobs-strict` to withhold normal output and exit
 1 if any retained setting was never applied. A failed query keeps its original error. Invalid syntax,
 names, values and duplicate settings for one scope are usage errors (exit 2), including different
-selectors for the same join. Omit settings for the normal output and execution policy.
+selectors for the same operator and knob. Omit settings for the normal output and execution policy.
 
 In C++, pass the same strings in `engine::SessionOptions::knobs`, set `knobs_strict` as needed, and
 inspect `Session::knob_report()` before the next statement. Its setting index is zero-based.
+The C++ `Explain` and `ExplainPhysical` methods evaluate only planner settings. The CLI rejects
+execution settings on a non-executing EXPLAIN.
 See [ADR 0031](adr/0031-runtime-knobs.md) for the binding and retry rules.
 
 ### `explain --physical`

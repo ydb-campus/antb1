@@ -3,9 +3,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
-#include <map>
 #include <memory>
-#include <optional>
+#include <ranges>
 #include <span>
 #include <string_view>
 #include <unordered_map>
@@ -18,28 +17,26 @@
 
 #include "antb1/common/knobs.h"
 #include "antb1/engine/session.h"
+#include "antb1/plan/knob_bindings.h"
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/planner_trace.h"
-#include "antb1/plan/stable_id.h"
 
 namespace antb1::engine {
 namespace {
 
 using Binding = std::shared_ptr<const plan::ProbeRowFilterBinding>;
 
-// Only split a shared input along a qualified path. All unqualified visits to the same input
-// can reuse one copy, even when the number of paths through that input is exponential.
-struct Targets {
-  Binding local;
-  std::map<std::size_t, Targets> inputs;
-};
-
+// Split only qualified visits to a shared input. All other visits can reuse one copy.
 class ExecutionTree {
  public:
-  ExecutionTree(Binding global, plan::PlannerTrace* trace)
-      : global_(std::move(global)), trace_(trace) {}
+  ExecutionTree(std::span<const Binding> bindings, const plan::KnobBindings& matches,
+                plan::PlannerTrace* trace)
+      : bindings_(bindings),
+        global_(matches.global ? bindings[*matches.global] : nullptr),
+        trace_(trace) {}
 
-  plan::LogicalNodePtr Annotate(const plan::LogicalNodePtr& node, const Targets* targets) {
+  plan::LogicalNodePtr Annotate(const plan::LogicalNodePtr& node,
+                                const plan::KnobTargets* targets) {
     if (!node || (!global_ && targets == nullptr)) {
       return node;
     }
@@ -51,19 +48,13 @@ class ExecutionTree {
     auto inputs = plan::InputsOf(*node);
     bool changed = false;
     for (std::size_t i = 0; i < inputs.size(); ++i) {
-      const Targets* child = nullptr;
-      if (targets != nullptr) {
-        const auto it = targets->inputs.find(i);
-        if (it != targets->inputs.end()) {
-          child = &it->second;
-        }
-      }
-      auto input = Annotate(inputs[i], child);
+      auto input = Annotate(inputs[i], targets == nullptr ? nullptr : targets->Child(i));
       changed = changed || input != inputs[i];
       inputs[i] = std::move(input);
     }
     auto result = changed ? plan::WithInputs(*node, std::move(inputs)) : node;
-    const auto& binding = targets != nullptr && targets->local ? targets->local : global_;
+    const auto& binding =
+        targets != nullptr && targets->local ? bindings_[*targets->local] : global_;
     if (binding && std::holds_alternative<plan::JoinNode>(*result)) {
       auto join = std::get<plan::JoinNode>(*result);
       join.probe_row_filter = binding;
@@ -79,6 +70,7 @@ class ExecutionTree {
   }
 
  private:
+  std::span<const Binding> bindings_;
   Binding global_;
   plan::PlannerTrace* trace_;
   std::unordered_map<const plan::LogicalNode*, plan::LogicalNodePtr> copies_;
@@ -103,80 +95,61 @@ std::string_view KnobOutcomeName(KnobOutcome outcome) {
 arrow::Result<plan::LogicalPlan> RunKnobs::Bind(const plan::LogicalPlan& chosen,
                                                 std::span<const KnobSetting> settings,
                                                 std::size_t attempt, plan::PlannerTrace* trace) {
-  const auto run = report_.evaluations.empty() ? 1U : report_.evaluations.back().run + 1;
-  reads_.resize(settings.size());
-  Binding global;
-  Targets root;
-  std::optional<plan::PlanAddresses> addresses;
-  std::vector<KnobEvaluation> evaluations;
-  evaluations.reserve(settings.size());
-  for (std::size_t i = 0; i < settings.size(); ++i) {
-    const auto& setting = settings[i];
-    const auto descriptor = std::ranges::find(KnobRegistry(), setting.id, &KnobDescriptor::id);
-    const bool local = !setting.selector.empty();
-    evaluations.push_back({.setting = i,
-                           .site = descriptor->site,
-                           .attempt = attempt,
-                           .run = run,
-                           .local = local,
-                           .id = setting.id});
-    if (!local) {
-      reads_[i] = std::make_shared<std::atomic<bool>>(false);
-      global = std::make_shared<const plan::ProbeRowFilterBinding>(plan::ProbeRowFilterBinding{
-          .disabled = setting.value == KnobValue::kOff, .read = reads_[i]});
+  // Planning entries use run zero and can occur between two drains during a replan.
+  std::size_t run = 1;
+  for (const auto& evaluation : std::views::reverse(report_.evaluations)) {
+    if (evaluation.run != 0) {
+      run = evaluation.run + 1;
+      break;
     }
   }
-  for (auto& evaluation : evaluations) {
-    if (!evaluation.local) {
-      continue;
-    }
-    const auto& setting = settings[evaluation.setting];
-    // A selector of another kind cannot be an owner, even if it matches several paths.
-    if (!setting.selector.starts_with("Join:")) {
-      evaluation.outcome = KnobOutcome::kUnresolved;
-      continue;
-    }
-    if (!addresses) {
-      addresses.emplace(chosen.root);
-    }
-    const auto match = addresses->Resolve(setting.selector);
-    if (match.status == plan::AddressStatus::kAmbiguous) {
-      evaluation.outcome = KnobOutcome::kAmbiguous;
-      continue;
-    }
-    if (match.status != plan::AddressStatus::kResolved ||
-        !std::holds_alternative<plan::JoinNode>(*match.node)) {
-      evaluation.outcome = KnobOutcome::kUnresolved;
-      continue;
-    }
-    auto* target = &root;
-    for (const auto input : match.path) {
-      target = &target->inputs[input];
-    }
-    if (target->local) {
-      report_.usage_error = true;
-      return arrow::Status::Invalid("duplicate settings for the same knob and operator");
-    }
-    auto& read = reads_[evaluation.setting];
-    read = std::make_shared<std::atomic<bool>>(false);
-    target->local = std::make_shared<const plan::ProbeRowFilterBinding>(
-        plan::ProbeRowFilterBinding{.disabled = setting.value == KnobValue::kOff,
-                                    .local = true,
-                                    .read = read,
-                                    .global = global});
+  first_ = report_.evaluations.size();
+  ARROW_ASSIGN_OR_RAISE(
+      auto matches,
+      plan::ResolveKnobs(chosen.root, KnobId::kProbeRowFilter,
+                         {.settings = settings, .report = report_, .attempt = attempt}, run));
+  // The target tree uses absolute evaluation indices. Only entries from this drain get
+  // new read flags, even when a replan appended another set of planning entries.
+  reads_.resize(report_.evaluations.size());
+  std::vector<Binding> bindings(reads_.size());
+  const auto bind = [&](std::size_t index, Binding global) {
+    const auto& evaluation = report_.evaluations[index];
+    reads_[index] = std::make_shared<std::atomic<bool>>(false);
+    bindings[index] =
+        std::make_shared<const plan::ProbeRowFilterBinding>(plan::ProbeRowFilterBinding{
+            .disabled = settings[evaluation.setting].value == KnobValue::kOff,
+            .local = evaluation.local,
+            .read = reads_[index],
+            .global = std::move(global)});
+  };
+  if (matches.global) {
+    bind(*matches.global, nullptr);
   }
-  report_.evaluations.insert(report_.evaluations.end(), evaluations.begin(), evaluations.end());
-  ExecutionTree tree(std::move(global), trace);
-  return plan::LogicalPlan{.root = tree.Annotate(chosen.root, &root), .output = chosen.output};
+  for (auto i = first_; i < reads_.size(); ++i) {
+    const auto& evaluation = report_.evaluations[i];
+    if (evaluation.local && evaluation.outcome == KnobOutcome::kUnread) {
+      bind(i, matches.global ? bindings[*matches.global] : nullptr);
+    }
+  }
+  ExecutionTree tree(bindings, matches, trace);
+  return plan::LogicalPlan{.root = tree.Annotate(chosen.root, &matches.root),
+                           .output = chosen.output};
 }
 
 void RunKnobs::Finish(bool retained) {
-  auto evaluations = std::span(report_.evaluations).last(reads_.size());
-  for (auto& evaluation : evaluations) {
-    const auto& read = reads_[evaluation.setting];
+  for (auto i = first_; i < reads_.size(); ++i) {
+    auto& evaluation = report_.evaluations[i];
     evaluation.retained = retained;
-    if (read && read->load(std::memory_order_relaxed)) {
+    if (reads_[i] && reads_[i]->load(std::memory_order_relaxed)) {
       evaluation.outcome = KnobOutcome::kApplied;
+    }
+  }
+}
+
+void RetainPlanning(KnobReport& report, std::size_t attempt) {
+  for (auto& evaluation : report.evaluations) {
+    if (evaluation.run == 0) {
+      evaluation.retained = evaluation.attempt == attempt;
     }
   }
 }

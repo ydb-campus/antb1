@@ -230,15 +230,37 @@ void AddJoinOrderOption(CLI::App* cmd, Inputs& in) {
 }
 
 void AddKnobOptions(CLI::App* cmd, Inputs& in) {
+  std::string help =
+      "Set metadata_count (aggregate) or probe_row_filter (join) to auto or off, globally "
+      "or by selector (repeatable)";
+  if (cmd->get_name() == "explain") {
+    help += ". Execution settings require --analyze";
+  }
   // One raw setting per flag. Pass missing values to the same parser as malformed settings,
   // so CLI11 neither consumes the next flag nor bypasses the JSON usage error.
   cmd->add_option_function<std::string>(
-         "--set", [&in](const std::string& value) { in.knobs.push_back(value); },
-         "Set probe_row_filter to auto or off, globally or for a join (repeatable)")
+         "--set", [&in](const std::string& value) { in.knobs.push_back(value); }, std::move(help))
       ->expected(0, 1)
       ->trigger_on_parse()
       ->type_name("NAME[@SELECTOR]=VALUE");
   cmd->add_flag("--knobs-strict", in.knobs_strict, "Fail if a requested setting was not applied");
+}
+
+// Reject execution settings before opening tables or creating trace files for a dry run.
+arrow::Status ValidateExplainKnobs(const Inputs& in) {
+  const auto settings = ParseKnobs(in.knobs);
+  if (!settings) {
+    return arrow::Status::Invalid("--set: ", settings.error());
+  }
+  if (settings->empty()) {
+    return arrow::Status::Invalid("--knobs-strict requires --set or explain --analyze");
+  }
+  if (std::ranges::any_of(*settings, [](const KnobSetting& setting) {
+        return KnobInfo(setting.id).phase != KnobPhase::kPlanner;
+      })) {
+    return arrow::Status::Invalid("execution settings require explain --analyze");
+  }
+  return arrow::Status::OK();
 }
 
 void AddTraceOptions(CLI::App* cmd, Inputs& in, bool workload = false) {
@@ -630,9 +652,10 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
 
   if (explain->parsed() && !in.analyze &&
       (!in.knobs.empty() || explain->count("--knobs-strict") != 0)) {
-    ReportError(arrow::Status::Invalid("--set and --knobs-strict require explain --analyze"), "",
-                in.profile_format == "json", err, "usage");
-    return kExitUsage;
+    if (const auto status = ValidateExplainKnobs(in); !status.ok()) {
+      ReportError(status, "", in.profile_format == "json", err, "usage");
+      return kExitUsage;
+    }
   }
 
   in.trace.options.workload = bench->parsed();
@@ -739,13 +762,15 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
     auto recorder = trace.Recorder(1, 1);
     auto text = in.physical ? (*session)->ExplainPhysical(sql, recorder.get())
                             : (*session)->Explain(sql, recorder.get(), in.addresses);
+    const auto& report = (*session)->knob_report();
     if (!trace.Close() && text.ok()) {
-      return Fail(arrow::Status::IOError("cannot write planner trace"), "", in, err);
+      return Fail(arrow::Status::IOError("cannot write planner trace"), "", in, err, &report);
     }
     if (!text.ok()) {
-      return Fail(text.status(), sql, in, err);
+      return Fail(text.status(), sql, in, err, &report);
     }
     out << *text;
+    ReportSuccess(report, in, err);
     return kExitOk;
   }
 

@@ -36,6 +36,7 @@
 #include "antb1/common/source_span.h"
 #include "antb1/plan/catalog.h"
 #include "antb1/plan/join_search_details.h"
+#include "antb1/plan/knob_bindings.h"
 #include "antb1/plan/literal.h"
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/optimizer.h"
@@ -13528,6 +13529,9 @@ arrow::Result<LogicalPlan> BindAndOptimize(const sql::SelectStatement& stmt, con
                                  {"memo_limit", stats.memo_limit}});
       }
       options.trace->BeginAttempt();
+    }
+    if (mode.knobs != nullptr) {
+      ++mode.knobs->attempt;
     }
     stats.legacy_fallback = true;
     stats.changed = 0;
