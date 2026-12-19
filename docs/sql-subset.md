@@ -1801,6 +1801,7 @@ A valid local setting takes precedence in either argument order.
 | --- | --- | --- |
 | `metadata_count` | `Aggregate` in the input to logical step 5 | `query`, `explain` (including `--physical`, `--addresses` or `--analyze`), `bench` |
 | `probe_row_filter` | `Join` in the logical plan selected for execution | `query`, `explain --analyze`, `bench` |
+| `shared_subplans` | Global only, no selector | `query`, `explain --analyze`, `bench` |
 
 #### Metadata counts
 
@@ -1845,6 +1846,25 @@ Compare `key_filter` and `key_dropped` on the scan. Part pruning (`key_pruned`),
 additional exact or range filters have independent gates. A part can still be skipped before a reader
 opens. The switch leaves choices across potentially failing probe steps alone. It never forces a
 sampled filter to run. A combined producer has no single local owner.
+
+#### Shared subplans
+
+`--set shared_subplans=off` makes each reader compute its own result. Use it to compare
+[shared materialization](adr/0030-shared-sub-plans.md) with independent execution on the
+same optimized tree. A setting on one reader would affect its siblings, so a selector is a
+usage error. Check `shared_rows` and `shared_fallbacks` in the two profiles.
+
+```bash
+antb1 explain --analyze --table t=example.parquet -f repeated.sql --set shared_subplans=auto
+antb1 explain --analyze --table t=example.parquet -f repeated.sql --set shared_subplans=off
+```
+
+The logical plan can still identify repeated inputs and protect them during join ordering.
+Both policies search for eligible producers. If none qualify, the setting is `unread`, even
+when the SQL references a CTE twice. An eligible group counts as `applied` even if an `auto`
+attempt later falls back. The deferred dimension join keeps its own checks and retry. To
+measure sharing together with `probe_row_filter`, use the
+[four-way comparison](sharing-comparison.md).
 
 #### Reading knob diagnostics
 

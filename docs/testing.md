@@ -318,7 +318,8 @@ only on `s`, `i`, the tables and the supported features, so a single case reprod
   The short reproduction command preserves table selection, target percentage, join search, thread and
   batch settings, and the knob check.
 - By default `pixi run diff-random` replays each answer that passed the DuckDB check with
-  `probe_row_filter=off`, `metadata_count=off` or both. The seed and case index select the settings.
+  `probe_row_filter=off`, `metadata_count=off`, `shared_subplans=off` or all three settings together.
+  The seed and case index select the settings.
   The two antb1 answers must have identical types and canonical rows in the same order. A replay error
   fails the case. The summary gives applied/requested counts and the first case that read each setting.
   Use `--no-perturb-knobs` for the original single antb1 configuration. The underlying `antb1-slt diff`

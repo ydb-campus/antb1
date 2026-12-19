@@ -107,5 +107,6 @@ paired timing changes for individual overrides in discovery order, omitting unti
   including fused or shared producers that have no single local owner. This is why the global
   timing alone cannot tell us whether every individual filter pays.
 
-Keep the current policy while investigating those cases. K6-B will measure sharing and the
-probe filter together on one binary. These measurements do not establish the cost of sharing.
+Keep the current policy while investigating those cases. The
+[K6-B comparison](sharing-comparison.md) measures sharing and the probe filter together on
+one binary.

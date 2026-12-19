@@ -61,7 +61,7 @@ values before arithmetic. Keep resource and correctness checks even on a unique 
 | --- | --- | --- |
 | Join order and build-side ratio | Planner, global today | Changing search inputs may change shape |
 | `metadata_count` in `CountStarToRowCount` | Planner, global or one Aggregate | Step 5 consults the setting only for a sole global COUNT(*) directly above a scan with an exact count |
-| Sharing admission, including `kMinSharedRows` in `src/plan/shared_sub_plans.cc` | Planner, global or group-wide | No member can speak for the group. Defer local control until a group identity is defined |
+| `shared_subplans` at physical materialization | Execution, global only | Keep the planner's cost and safety checks. Defer local control until a group identity is defined |
 | Probe row-filter attachment in `KeyScanOf` in `src/exec/physical_planner.cc` | Execution, candidate for a single owning logical join | Disable only this attachment. Preserve the independent part-pruning path |
 | Group filter attachment, key publication, direct layout | Execution candidates | Prove each separately. Never loosen the memory gates |
 | `kFilterBuildShare` | Execution, currently a divisor | A share must be at least one. Use the switch for disabling |
@@ -301,6 +301,30 @@ Discover addresses on the selected logical tree. Time a target only if the retai
 consults its setting. Check actual scan work in separate profiles because sampling may still
 decline a filter. The comparison leaves part pruning, group filters and other independent
 choices under their existing policies.
+
+### K6-B implementation
+
+`shared_subplans` controls admission of [ADR 0030](0030-shared-sub-plans.md) producers.
+The physical planner makes that decision when building an execution, after the logical plan
+has been selected. Changing the logical cost threshold would also change which inputs survive
+optimization. Keep it fixed so both arms see the same logical tree and structural IDs.
+
+Bind a single setting to the execution copy of the whole plan. Record a read when the search
+returns a nonempty set of materializable groups. With `off`, build independent readers before
+installing any sharing guard or deferred window. Keep the deferred dimension proof and pass
+the policy to both its candidate and its fallback. A schema-only build cannot mark the setting
+as read. Each new drain receives a fresh read flag under rule 5. There is no per-reader selector.
+
+The [sharing comparison](../sharing-comparison.md) measures the two global switches together.
+It complements the [individual join measurements](../probe-filter-comparison.md). Both use
+the same answer checks and retained diagnostics. See the [usage guide](../sql-subset.md#shared-subplans)
+for command scope and profile counters.
+
+**Recommendation for maintainer review.** Accept the interface with the current `auto`
+defaults. K6-A showed that a global filter change can hide opposite effects at individual
+joins. K6-B showed that sharing can reduce execution time while increasing peak memory.
+The two measurements together support retaining scope, read diagnostics and separate work
+counters. Keep the thresholds and group identity question separate from the status decision.
 
 ## Alternatives considered
 

@@ -11,11 +11,11 @@ namespace antb1 {
 
 // ADR 0031. A local auto restores the normal policy under a global off. Neither value can
 // force an optimization past its safety checks.
-enum class KnobId : std::uint8_t { kProbeRowFilter, kMetadataCount, kCount };
+enum class KnobId : std::uint8_t { kProbeRowFilter, kMetadataCount, kSharedSubplans, kCount };
 enum class KnobValue : std::uint8_t { kAuto, kOff };
 enum class KnobType : std::uint8_t { kSwitch };
 enum class KnobPhase : std::uint8_t { kExecution, kPlanner };
-enum class KnobScope : std::uint8_t { kGlobalOrJoin, kGlobalOrAggregate };
+enum class KnobScope : std::uint8_t { kGlobalOrJoin, kGlobalOrAggregate, kGlobal };
 
 struct KnobDescriptor {
   KnobId id;

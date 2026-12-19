@@ -66,6 +66,10 @@ For the [`metadata_count` planner switch](sql-subset.md#metadata-counts), copy t
 selector from the **before** side of step 5 on the retained attempt. The decision can replace it
 with a RowCount. A `knob_disabled` reason indicates that the rule kept an eligible aggregate.
 
+For [shared subplans](sql-subset.md#shared-subplans), look for `physical.materialize` with
+reason `knob_disabled` and the number of eligible groups. Earlier `sharing` events explain how
+the planner found those groups. They can still appear when the execution switch is off.
+
 Follow the numbered inputs to inspect what determines the ID. A physical operator can lead to its
 logical owner via `node_id`. On a retry, follow `execution.mode` to the tree selected for that run,
 which can be a saved plan. Synthetic operators and temporary choices can have no recorded owner.

@@ -45,6 +45,7 @@
 #include "antb1/plan/shared_sub_plans.h"
 #include "antb1/sql/parser.h"
 
+#include "../deferred_dimension_join.h"
 #include "../group_key_dictionary.h"
 #include "../part_operators.h"
 #include "exec_test_util.h"
@@ -758,6 +759,42 @@ TEST_F(SharedBuildsTest, DeclinedLookupKeepsExactSharingAlongsideAnAcceptedSplit
 constexpr std::string_view kTwiceReferencedCte =
     "WITH g AS (SELECT k, COUNT(*) AS n FROM t GROUP BY k) "
     "SELECT COUNT(*) FROM g AS a, g AS b WHERE a.k = b.k";
+
+TEST_F(SharedBuildsTest, SchemaSampleDoesNotReadTheSharingKnobButAnActualRetryDoes) {
+  for (const bool retry : {false, true}) {
+    // Both alternatives return the same answer. Only the original crosses the cost gate.
+    const auto small = KeyedTable();
+    const auto large = KeyedTable();
+    large->set_claimed_rows(20'000'000);
+    auto fast = PlanOf(kTwiceReferencedCte, small);
+    auto original = PlanOf(kTwiceReferencedCte, large);
+    ASSERT_TRUE(fast.ok()) << fast.status();
+    ASSERT_TRUE(original.ok()) << original.status();
+    const auto read = std::make_shared<std::atomic<bool>>(false);
+    original->shared_subplans = {.disabled = true, .read = read};
+    fast->shared_subplans = original->shared_subplans;
+    ProfileNode profile(/*trace=*/true);
+    auto guarded = MakeDeferredDimensionJoin(*fast, *original, &profile, BuildPhysicalPlan);
+    ASSERT_TRUE(guarded.ok()) << guarded.status();
+    EXPECT_FALSE(read->load());
+    if (retry) {
+      small->FailNextPart();
+    }
+    const auto result = Drain(**guarded, {});
+    ASSERT_TRUE(result.ok()) << result.status();
+    EXPECT_EQ(read->load(), retry);
+    EXPECT_EQ(large->scanned_parts().size(), retry ? 6U : 0U);
+    if (retry) {
+      ASSERT_NE(profile.choices(), nullptr);
+      const auto* fallback = profile.choices()->retry_plan;
+      ASSERT_NE(fallback, nullptr);
+      ASSERT_NE(fallback->choices(), nullptr);
+      EXPECT_TRUE(std::ranges::any_of(fallback->choices()->decisions, [](const auto& decision) {
+        return decision.rule == "materialize" && decision.reason == "knob_disabled";
+      }));
+    }
+  }
+}
 
 TEST_F(SharedBuildsTest, ComputesARepeatedSubPlanOnceAndKeepsTheAnswer) {
   const auto shared = KeyedTable();
@@ -3346,6 +3383,17 @@ TEST_F(SharedBuildsTest, SharesASelectiveJoinAcrossOrderedAggregateBranches) {
   EXPECT_EQ(fact->scanned_parts(), (std::vector<int64_t>{0, 1, 2}));
   EXPECT_EQ(MetricSum(profile, "shared_rows"), 3);
   EXPECT_EQ(MetricSum(profile, "shared_fallbacks"), 0);
+
+  auto unshared = *optimized;
+  unshared.shared_subplans = {.disabled = true, .read = std::make_shared<std::atomic<bool>>(false)};
+  ProfileNode disabled;
+  const auto independent = RunPeriods(unshared, disabled, budget);
+  ASSERT_TRUE(independent.ok()) << independent.status();
+  EXPECT_TRUE(unshared.shared_subplans.read->load());
+  EXPECT_TRUE((*independent)->Equals(**shared));
+  EXPECT_NE(disabled.name(), "SharedJoinedInput");
+  EXPECT_EQ(MetricSum(disabled, "shared_rows"), 0);
+  EXPECT_EQ(fact->scanned_parts().size(), 9U);
 
   ProfileNode ordinary;
   const auto control = RunPeriods(*control_plan, ordinary, budget);
