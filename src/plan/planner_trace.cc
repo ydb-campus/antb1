@@ -544,6 +544,12 @@ uint64_t PlannerTrace::NodeId(const LogicalNodePtr& node) {
   return OwnerId(node);
 }
 
+void PlannerTrace::LinkExecutionCopy(const LogicalNodePtr& original, const LogicalNodePtr& copy) {
+  if (const auto it = nodes_.find(original); it != nodes_.end()) {
+    nodes_.try_emplace(copy, it->second);
+  }
+}
+
 uint64_t PlannerTrace::OwnerId(const WeakNode& node) {
   const WeakNode empty;
   if (!node.owner_before(empty) && !empty.owner_before(node)) {

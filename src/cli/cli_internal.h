@@ -26,6 +26,11 @@ std::string_view ErrorKind(const arrow::Status& status);
 // UTF-8, whatever the bytes of an identifier, a path or a --machine name.
 std::string JsonString(std::string_view s);
 
+// Only public knob names and outcomes, never selectors or values. One line per evaluation
+// (prefix identifies a bench try), or a JSON member to include in a single stderr object.
+std::string KnobDiagnostics(const engine::KnobReport& report, bool json,
+                            std::string_view prefix = {});
+
 // ---- antb1 bench: ClickBench-format runs (docs/benchmarks.md) ----
 
 struct BenchSettings {
@@ -74,9 +79,9 @@ std::string ClickBenchJson(const BenchReport& report);
 
 // Runs `antb1 bench` on a session whose tables are registered (load_time and data_size already in
 // `report`): every query `tries` times, timing Session::Execute. Progress lines go to `err` (query
-// numbers, timings and error kinds only: never query text or results). Returns the exit code: 0
+// numbers, timings, knob outcomes and error kinds only: never query text or results). Returns 0
 // when every query ran or failed as out of the subset (parse, bind or unsupported), else the exit
-// code of the first other failure; the JSON is written in every case.
+// code of the first other failure. Knob usage and strict failures abort without writing a report.
 int RunBench(engine::Session& session, const BenchSettings& settings, BenchReport report,
              const CliHooks& hooks, std::ostream& out, std::ostream& err, TraceOutput& output);
 

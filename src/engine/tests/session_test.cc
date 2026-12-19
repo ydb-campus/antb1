@@ -16,6 +16,7 @@
 #include <thread>
 #include <tuple>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <arrow/api.h>
@@ -23,6 +24,7 @@
 #include <gtest/gtest.h>
 #include <parquet/arrow/writer.h>
 
+#include "antb1/common/knobs.h"
 #include "antb1/engine/format.h"
 #include "antb1/exec/memory_budget.h"
 #include "antb1/exec/physical_planner.h"
@@ -33,10 +35,12 @@
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/planner_trace.h"
 #include "antb1/plan/sql_status.h"
+#include "antb1/plan/stable_id.h"
 #include "antb1/plan/storage_trace.h"
 #include "antb1/plan/types.h"
 #include "antb1/sql/parser.h"
 
+#include "../knobs.h"
 #include "../memory_fallback.h"
 #include "../operator_trace.h"
 
@@ -245,6 +249,344 @@ class SessionTest : public ::testing::Test {
   fs::path dir_;
   std::string path_;
 };
+
+class ProbeRowFilterTest : public SessionTest {
+ protected:
+  static constexpr std::string_view kOne = "SELECT p.k FROM probe p JOIN dim d ON p.k = d.k";
+  static constexpr std::string_view kPair =
+      "SELECT p.k FROM probe p JOIN dim d ON p.k = d.k UNION ALL "
+      "SELECT q.k FROM probe q JOIN dim x ON q.k = x.k";
+
+  void SetUp() override {
+    ASSERT_NO_FATAL_FAILURE(SessionTest::SetUp());
+    const auto write = [&](const std::string& name, const std::vector<int64_t>& keys) {
+      arrow::Int64Builder builder;
+      ASSERT_TRUE(builder.AppendValues(keys).ok());
+      const auto table = arrow::Table::Make(arrow::schema({arrow::field("k", arrow::int64())}),
+                                            {builder.Finish().ValueOrDie()});
+      const auto file = arrow::io::FileOutputStream::Open((dir_ / name).string()).ValueOrDie();
+      ASSERT_TRUE(parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), file, 256).ok());
+      ASSERT_TRUE(file->Close().ok());
+    };
+    // The wide key span requires a hashed build. The first probe part has one match
+    // and many misses for D1. The second lies outside the build interval for D2.
+    std::vector<int64_t> probe;
+    for (int64_t row = 0; row < 512; ++row) {
+      probe.push_back(row < 256 ? row : row + 2'000'000'000);
+    }
+    ASSERT_NO_FATAL_FAILURE(write("probe.parquet", probe));
+    ASSERT_NO_FATAL_FAILURE(write("dim.parquet", {0, 1'000'000'000}));
+  }
+
+  std::unique_ptr<Session> Open(std::vector<std::string> knobs = {}, bool strict = false) const {
+    auto session = Session::Make({.knobs = std::move(knobs), .knobs_strict = strict}).ValueOrDie();
+    for (const std::string name : {"probe", "dim"}) {
+      EXPECT_TRUE(session->RegisterParquet(name, {(dir_ / (name + ".parquet")).string()}).ok());
+    }
+    return session;
+  }
+
+  // Use exactly the selectors a caller can copy from EXPLAIN.
+  static std::vector<std::string> Selectors(std::string_view text, std::string_view kind) {
+    std::vector<std::string> result;
+    constexpr std::string_view kPrefix = "[address=";
+    const auto marker = std::format("{}{}:v1:", kPrefix, kind);
+    for (auto at = text.find(marker); at != std::string_view::npos; at = text.find(marker)) {
+      text.remove_prefix(at + kPrefix.size());
+      result.emplace_back(text.substr(0, text.find(']')));
+    }
+    return result;
+  }
+
+  static int64_t Metric(const exec::ProfileNode& node, std::string_view name) {
+    int64_t total = 0;
+    for (const auto& metric : node.metrics()) {
+      if (metric.name == name) {
+        total += metric.value;
+      }
+    }
+    for (const auto* input : node.children()) {
+      total += Metric(*input, name);
+    }
+    return total;
+  }
+
+  static void CheckFilter(const exec::ProfileNode& input, bool enabled) {
+    EXPECT_EQ(Metric(input, "key_filter"), enabled ? 1 : 0);
+    EXPECT_EQ(Metric(input, "key_dropped") > 0, enabled);
+    EXPECT_EQ(Metric(input, "key_exact_filter"), 0);
+    EXPECT_EQ(Metric(input, "key_pruned"), 1);
+  }
+};
+
+TEST_F(ProbeRowFilterTest, EachRegisteredKnobChangesWorkAndPreservesResultsAndSelectors) {
+  const auto control = Open();
+  const auto logical = control->Explain(kPair, nullptr, true).ValueOrDie();
+  const auto joins = Selectors(logical, "Join");
+  ASSERT_EQ(joins.size(), 2U) << logical;
+  ASSERT_NE(joins[0], joins[1]);
+  const auto split = joins[0].find('~');
+  ASSERT_NE(split, std::string::npos);
+  EXPECT_EQ(joins[0].substr(0, split), joins[1].substr(0, split));
+  const auto baseline = control->Execute(kPair).ValueOrDie();
+  ASSERT_EQ(baseline.table->num_rows(), 2);
+  const auto answer = FormatResult(baseline, OutputFormat::kJson).ValueOrDie();
+  SessionTrace sink;
+  plan::PlannerTrace trace(sink);
+  const auto measured = control->ExplainAnalyze(kPair, &trace);
+  ASSERT_TRUE(measured.ok()) << measured.status();
+  EXPECT_TRUE(sink.Has("runtime", "key_scan", "rows"));
+  EXPECT_TRUE(sink.Has("runtime", "key_scan", "skip_part"));
+  EXPECT_EQ(Metric(*measured->root, "key_filter"), 2);
+  EXPECT_EQ(Metric(*measured->root, "key_pruned"), 2);
+
+  ASSERT_FALSE(KnobRegistry().empty());
+  for (const auto& knob : KnobRegistry()) {
+    SCOPED_TRACE(knob.name);
+    ASSERT_EQ(knob.id, KnobId::kProbeRowFilter) << "Add an execution witness for the new knob";
+    const std::string name(KnobName(knob.id));
+    const auto check = [&](const std::vector<std::string>& settings, bool first, bool second) {
+      auto session = Open(settings, true);
+      EXPECT_EQ(session->Explain(kPair, nullptr, true).ValueOrDie(), logical);
+      const auto verify = [&] {
+        const auto& report = session->knob_report();
+        EXPECT_FALSE(report.usage_error);
+        EXPECT_FALSE(report.strict_failure);
+        ASSERT_EQ(report.evaluations.size(), settings.size());
+        for (std::size_t i = 0; i < settings.size(); ++i) {
+          const auto& evaluation = report.evaluations[i];
+          EXPECT_EQ(evaluation.id, knob.id);
+          EXPECT_EQ(evaluation.setting, i);
+          EXPECT_EQ(evaluation.run, 1U);
+          EXPECT_EQ(evaluation.local, settings[i].contains('@'));
+          EXPECT_EQ(evaluation.outcome, KnobOutcome::kApplied);
+          EXPECT_TRUE(evaluation.retained);
+        }
+      };
+      // The unprofiled path must also consult and report each setting.
+      const auto result = session->Execute(kPair);
+      ASSERT_TRUE(result.ok()) << result.status();
+      EXPECT_EQ(FormatResult(*result, OutputFormat::kJson).ValueOrDie(), answer);
+      verify();
+      const auto profile = session->ExplainAnalyze(kPair);
+      ASSERT_TRUE(profile.ok()) << profile.status();
+      verify();
+      const auto branches = profile->root->children();
+      ASSERT_EQ(branches.size(), 2U);
+      CheckFilter(*branches[0], first);
+      CheckFilter(*branches[1], second);
+    };
+    check({name + "=off"}, false, false);
+    check({name + "@" + joins[0] + "=off"}, false, true);
+    check({name + "=off", name + "@" + joins[0] + "=auto"}, true, false);
+    check({name + "@" + joins[1] + "=off", name + "=auto"}, true, false);
+  }
+}
+
+TEST_F(ProbeRowFilterTest, EachStatementResolvesAgainstItsOwnTreeAndClearsPriorDiagnostics) {
+  const auto logical = Open()->Explain(kOne, nullptr, true).ValueOrDie();
+  const auto joins = Selectors(logical, "Join");
+  ASSERT_EQ(joins.size(), 1U);
+  const auto session = Open({"probe_row_filter@" + joins.front() + "=off"});
+  const auto check = [&](KnobOutcome expected) {
+    const auto& report = session->knob_report();
+    ASSERT_EQ(report.evaluations.size(), 1U);
+    EXPECT_EQ(report.evaluations.front().outcome, expected) << KnobOutcomeName(expected);
+    EXPECT_TRUE(report.evaluations.front().retained);
+    EXPECT_FALSE(report.strict_failure);
+    EXPECT_FALSE(report.usage_error);
+  };
+  const auto single = session->ExplainAnalyze(kOne);
+  ASSERT_TRUE(single.ok()) << single.status();
+  check(KnobOutcome::kApplied);
+  CheckFilter(*single->root, false);
+
+  // Neither duplicate may inherit a setting resolved on the previous statement.
+  const auto pair = session->ExplainAnalyze(kPair);
+  ASSERT_TRUE(pair.ok()) << pair.status();
+  check(KnobOutcome::kAmbiguous);
+  EXPECT_EQ(Metric(*pair->root, "key_filter"), 2);
+
+  ASSERT_TRUE(session->Execute("SELECT COUNT(*) FROM probe").ok());
+  check(KnobOutcome::kUnresolved);
+  const auto bad = session->Execute("SELECT missing FROM probe");
+  ASSERT_FALSE(bad.ok());
+  EXPECT_TRUE(session->knob_report().evaluations.empty());
+  ASSERT_TRUE(session->Execute(kOne).ok());
+  check(KnobOutcome::kApplied);
+}
+
+TEST_F(ProbeRowFilterTest, AResolvedScanCannotOverrideItsParentJoin) {
+  const auto logical = Open()->Explain(kOne, nullptr, true).ValueOrDie();
+  const auto scans = Selectors(logical, "Scan");
+  ASSERT_EQ(scans.size(), 2U) << logical;
+  const auto session = Open({"probe_row_filter@" + scans.front() + "=off"});
+  const auto profile = session->ExplainAnalyze(kOne);
+  ASSERT_TRUE(profile.ok()) << profile.status();
+  CheckFilter(*profile->root, true);
+  const auto& report = session->knob_report();
+  ASSERT_EQ(report.evaluations.size(), 1U);
+  EXPECT_EQ(report.evaluations.front().outcome, KnobOutcome::kUnresolved);
+  EXPECT_TRUE(report.evaluations.front().retained);
+}
+
+TEST_F(ProbeRowFilterTest, StrictModeDetectsMissingAndShadowedSettingsWithoutMaskingSqlErrors) {
+  const auto logical = Open()->Explain(kOne, nullptr, true).ValueOrDie();
+  const auto joins = Selectors(logical, "Join");
+  ASSERT_EQ(joins.size(), 1U);
+  const auto local = "probe_row_filter@" + joins.front() + "=auto";
+  auto session = Open({"probe_row_filter=off", local}, true);
+  const auto rejected = session->Execute(kOne);
+  ASSERT_TRUE(rejected.status().IsInvalid()) << rejected.status();
+  const auto& report = session->knob_report();
+  EXPECT_TRUE(report.strict_failure);
+  EXPECT_FALSE(report.usage_error);
+  ASSERT_EQ(report.evaluations.size(), 2U);
+  EXPECT_EQ(report.evaluations[0].outcome, KnobOutcome::kUnread);
+  EXPECT_EQ(report.evaluations[1].outcome, KnobOutcome::kApplied);
+  const auto sql_error = session->Execute("SELECT missing FROM probe");
+  ASSERT_FALSE(sql_error.ok());
+  EXPECT_NE(plan::GetSqlError(sql_error.status()), nullptr);
+  EXPECT_FALSE(session->knob_report().strict_failure);
+  EXPECT_TRUE(session->knob_report().evaluations.empty());
+
+  const auto stale = Open({"probe_row_filter@Join:v2:00000000000000000000000000000000=off"}, true);
+  const auto missing = stale->ExplainAnalyze(kOne);
+  ASSERT_TRUE(missing.status().IsInvalid()) << missing.status();
+  EXPECT_TRUE(stale->knob_report().strict_failure);
+  ASSERT_EQ(stale->knob_report().evaluations.size(), 1U);
+  EXPECT_EQ(stale->knob_report().evaluations.front().outcome, KnobOutcome::kUnresolved);
+}
+
+TEST_F(ProbeRowFilterTest, RejectsTwoSelectorSpellingsForOneOccurrence) {
+  const auto logical = Open()->Explain(kOne, nullptr, true).ValueOrDie();
+  const auto joins = Selectors(logical, "Join");
+  const auto projects = Selectors(logical, "Project");
+  ASSERT_EQ(joins.size(), 1U) << logical;
+  ASSERT_EQ(projects.size(), 1U) << logical;
+  const auto local = "probe_row_filter@" + joins.front();
+  const auto conflict = Open({local + "=auto", local + "~" + projects.front() + "/0=off"});
+  const auto result = conflict->Execute(kOne);
+  EXPECT_TRUE(result.status().IsInvalid()) << result.status();
+  EXPECT_TRUE(conflict->knob_report().usage_error);
+  EXPECT_FALSE(conflict->knob_report().strict_failure);
+}
+
+TEST_F(ProbeRowFilterTest, EachRetryResolvesAgainAndOnlyTheRetainedReadCounts) {
+  const auto session = Open();
+  const auto logical = plan::BindAndOptimize(*sql::Parse(kOne), session->catalog()).ValueOrDie();
+  const auto address = Selectors(session->Explain(kOne, nullptr, true).ValueOrDie(), "Join");
+  ASSERT_EQ(address.size(), 1U);
+  const std::vector<std::string> arguments{"probe_row_filter@" + address[0] + "=off"};
+  const auto settings = ParseKnobs(arguments);
+  ASSERT_TRUE(settings);
+  const auto join_of = [](const plan::LogicalPlan& tree) -> const plan::JoinNode& {
+    return std::get<plan::JoinNode>(*std::get<plan::ProjectNode>(*tree.root).input);
+  };
+
+  for (const bool first_reads : {true, false}) {
+    KnobReport report;
+    std::shared_ptr<std::atomic<bool>> discarded;
+    const auto run = [&](const plan::LogicalPlan& chosen, std::atomic<bool>* used) {
+      return RunWithKnobs(chosen, *settings, 1, report, nullptr,
+                          [&](const plan::LogicalPlan& bound) -> arrow::Result<int> {
+                            const auto& binding = join_of(bound).probe_row_filter;
+                            if (!binding || !binding->disabled || !binding->local) {
+                              return arrow::Status::Invalid("local binding missing");
+                            }
+                            EXPECT_FALSE(binding->read->load());
+                            EXPECT_FALSE(join_of(logical).probe_row_filter);
+                            if (used != nullptr) {
+                              used->store(true);
+                              discarded = binding->read;
+                              discarded->store(first_reads);
+                              return arrow::Status::OutOfMemory("retry");
+                            }
+                            EXPECT_NE(binding->read, discarded);
+                            binding->read->store(!first_reads);
+                            return 42;
+                          });
+    };
+    const auto result = RunWithMemoryFallback(logical, {}, run);
+    ASSERT_TRUE(result.ok()) << result.status();
+    ASSERT_EQ(report.evaluations.size(), 2U);
+    EXPECT_EQ(report.evaluations[0].run, 1U);
+    EXPECT_EQ(report.evaluations[1].run, 2U);
+    EXPECT_FALSE(report.evaluations[0].retained);
+    EXPECT_TRUE(report.evaluations[1].retained);
+    EXPECT_EQ(report.evaluations[0].outcome,
+              first_reads ? KnobOutcome::kApplied : KnobOutcome::kUnread);
+    EXPECT_EQ(report.evaluations[1].outcome,
+              first_reads ? KnobOutcome::kUnread : KnobOutcome::kApplied);
+    EXPECT_EQ(CheckKnobs(report, true).IsInvalid(), first_reads);
+    EXPECT_EQ(report.strict_failure, first_reads);
+  }
+
+  // A fresh bind can remove a target entirely. The original decision stays in the history.
+  KnobReport report;
+  const auto run = [&](const plan::LogicalPlan& chosen, std::atomic<bool>*) {
+    return RunWithKnobs(chosen, *settings, &chosen == &logical ? 1U : 2U, report, nullptr,
+                        [&](const plan::LogicalPlan& bound) -> arrow::Result<int> {
+                          if (&chosen == &logical) {
+                            join_of(bound).probe_row_filter->read->store(true);
+                            return arrow::Status::OutOfMemory("replan");
+                          }
+                          EXPECT_EQ(bound.root, chosen.root);
+                          return 42;
+                        });
+  };
+  const auto replan = [&] {
+    return plan::BindAndOptimize(*sql::Parse("SELECT k FROM probe"), session->catalog());
+  };
+  ASSERT_TRUE(RunWithMemoryFallback(logical, {}, run, replan).ok());
+  ASSERT_EQ(report.evaluations.size(), 2U);
+  EXPECT_EQ(report.evaluations[0].outcome, KnobOutcome::kApplied);
+  EXPECT_FALSE(report.evaluations[0].retained);
+  EXPECT_EQ(report.evaluations[1].outcome, KnobOutcome::kUnresolved);
+  EXPECT_EQ(report.evaluations[1].attempt, 2U);
+  EXPECT_TRUE(report.evaluations[1].retained);
+  EXPECT_TRUE(CheckKnobs(report, true).IsInvalid());
+}
+
+TEST_F(ProbeRowFilterTest, QualifiedDagOccurrenceRetainsItsTraceIdentity) {
+  const auto session = Open();
+  auto logical = plan::BindAndOptimize(*sql::Parse(kPair), session->catalog()).ValueOrDie();
+  auto pair = std::get<plan::UnionAllNode>(*logical.root);
+  auto& branches = pair.inputs;
+  ASSERT_EQ(branches.size(), 2U);
+  branches[1] = branches[0];
+  pair.columns[1] = pair.columns[0];
+  logical.root = std::make_shared<const plan::LogicalNode>(pair);
+  const plan::PlanAddresses addresses(logical.root);
+  const std::array<std::size_t, 2> path{1, 0};
+  const auto selector = addresses.Selector(path);
+  ASSERT_TRUE(selector.starts_with("Join:")) << selector;
+  const std::vector<std::string> arguments{"probe_row_filter@" + selector + "=auto",
+                                           "probe_row_filter=off"};
+  const auto settings = ParseKnobs(arguments);
+  ASSERT_TRUE(settings);
+  SessionTrace sink;
+  plan::PlannerTrace trace(sink);
+  trace.Start();
+  const auto root_id = trace.NodeId(logical.root);
+  const auto join_id = trace.NodeId(std::get<plan::ProjectNode>(*branches.front()).input);
+  KnobReport report;
+  RunKnobs knobs(report);
+  const auto bound = knobs.Bind(logical, *settings, 1, &trace).ValueOrDie();
+  const auto copies = plan::InputsOf(*bound.root);
+  EXPECT_NE(copies[0], copies[1]);
+  EXPECT_EQ(trace.NodeId(bound.root), root_id);
+  for (std::size_t i = 0; i < copies.size(); ++i) {
+    const auto& input = std::get<plan::ProjectNode>(*copies[i]).input;
+    EXPECT_EQ(trace.NodeId(input), join_id);
+    const auto& binding = std::get<plan::JoinNode>(*input).probe_row_filter;
+    ASSERT_NE(binding, nullptr);
+    EXPECT_EQ(binding->disabled, i == 0);
+    EXPECT_EQ(binding->local, i == 1);
+  }
+  EXPECT_EQ(plan::PlanAddresses(bound.root).Selector(path), selector);
+  trace.Finish(true);
+}
 
 TEST_F(SessionTest, TraceDefinesPrivateAddressesOnTheSelectedSavedPlan) {
   auto session = Session::Make().ValueOrDie();

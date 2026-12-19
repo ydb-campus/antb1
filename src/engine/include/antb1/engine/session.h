@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -12,6 +13,7 @@
 #include <arrow/status.h>
 #include <arrow/table.h>
 
+#include "antb1/common/knobs.h"
 #include "antb1/plan/catalog.h"
 #include "antb1/plan/plan_options.h"
 #include "antb1/plan/types.h"
@@ -49,6 +51,31 @@ struct SessionOptions {
   // Column type overrides applied to every table opened by this session, e.g. {"EventDate", kDate}
   // for ClickBench (`antb1 --clickbench`).
   std::vector<std::pair<std::string, plan::LogicalType>> default_overrides;
+  // ADR 0031. Parse once at session creation, resolve independently against every executed plan.
+  std::vector<std::string> knobs;
+  bool knobs_strict = false;
+};
+
+enum class KnobOutcome : std::uint8_t { kApplied, kUnresolved, kAmbiguous, kUnread };
+std::string_view KnobOutcomeName(KnobOutcome outcome);
+
+// Ordinals identify settings without disclosing selectors. Runs start at 1 within each statement.
+struct KnobEvaluation {
+  std::size_t setting = 0;  // zero-based index in SessionOptions::knobs
+  std::string_view site;
+  std::size_t attempt = 0;
+  std::size_t trial = 0;  // Execution is outside planner trials.
+  std::size_t run = 0;
+  bool local = false;
+  KnobId id = KnobId::kProbeRowFilter;
+  KnobOutcome outcome = KnobOutcome::kUnread;
+  bool retained = false;
+};
+
+struct KnobReport {
+  std::vector<KnobEvaluation> evaluations;
+  bool usage_error = false;
+  bool strict_failure = false;
 };
 
 struct QueryTimings {
@@ -126,12 +153,15 @@ class Session {
                                              plan::PlannerTrace* trace = nullptr);
 
   [[nodiscard]] const plan::Catalog& catalog() const { return catalog_; }
+  [[nodiscard]] const KnobReport& knob_report() const { return knob_report_; }
   [[nodiscard]] const SessionOptions& options() const { return options_; }
 
  private:
   explicit Session(SessionOptions options);
 
   SessionOptions options_;
+  std::vector<KnobSetting> knobs_;
+  KnobReport knob_report_;
   plan::Catalog catalog_;
   // The budget before the pool: a worker can still hold a part's buffers (in its copy of the
   // part's future) after the query has returned, so the pool's workers must finish (~Session

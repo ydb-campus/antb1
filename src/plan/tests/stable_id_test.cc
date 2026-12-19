@@ -134,6 +134,8 @@ TEST(StableIdTest, IgnoresAliasesAndJoinChoicesButPreservesOrderedInputs) {
   join.estimate = 123;
   join.left_input_estimate = 456;
   join.right_input_estimate = 789;
+  join.probe_row_filter =
+      std::make_shared<const ProbeRowFilterBinding>(ProbeRowFilterBinding{.disabled = true});
   EXPECT_EQ(IdOf(Node(join)), id);
   join.keys.front().null_equal = true;
   EXPECT_NE(IdOf(Node(join)), id);

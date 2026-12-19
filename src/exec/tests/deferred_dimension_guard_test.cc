@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -460,6 +461,7 @@ class GuardScanTable final : public plan::Table {
   std::string Describe() const override { return "guard scan"; }
   std::shared_ptr<plan::TableScanState> MakeScanState() const override { return state; }
   std::shared_ptr<GuardScanState> state = std::make_shared<GuardScanState>();
+  std::shared_ptr<std::atomic<bool>> setting_read = std::make_shared<std::atomic<bool>>(false);
 
  protected:
   arrow::Result<std::unique_ptr<arrow::RecordBatchReader>> DoScan(
@@ -474,6 +476,13 @@ class GuardScanTable final : public plan::Table {
  private:
   const std::shared_ptr<arrow::Schema> schema_ = arrow::schema({arrow::field("n", arrow::int64())});
 };
+
+std::unique_ptr<Operator> GuardScan(const std::shared_ptr<plan::Table>& table) {
+  const auto guard = std::dynamic_pointer_cast<GuardScanTable>(table);
+  TableScanOperator::KeyScan key{.filter = nullptr, .probe_setting_read = guard->setting_read};
+  return std::make_unique<TableScanOperator>(table, std::vector<int>{0}, 0, std::nullopt,
+                                             std::vector<plan::Predicate>{}, std::move(key));
+}
 
 TEST_F(DeferredDimensionGuardTest, GuardRetryPreservesTheProfileAndClearsOnSuccessfulReopen) {
   const auto plan_for = [](const std::shared_ptr<GuardScanTable>& table) {
@@ -538,7 +547,7 @@ TEST_F(DeferredDimensionGuardTest, EmptyJoinedResultDiscardsUnusedProducerScans)
     std::vector<SharedBuild> producers;
     producers.push_back({.table = std::make_shared<MaterializedTable>(table->schema()),
                          .make_producer = [table] -> arrow::Result<std::unique_ptr<Operator>> {
-                           return std::make_unique<TableScanOperator>(table, std::vector<int>{0});
+                           return GuardScan(table);
                          },
                          .join_filter = CombinedJoinFilter::kUnchangedBuild});
     return std::make_unique<SharedBuildsOperator>(
@@ -555,6 +564,7 @@ TEST_F(DeferredDimensionGuardTest, EmptyJoinedResultDiscardsUnusedProducerScans)
   EXPECT_TRUE(end->end());
   ASSERT_TRUE((*op)->Close().ok());
   EXPECT_EQ(probe->state->reads, 1);  // the eager producer only: both joins skip the probe
+  EXPECT_FALSE(probe->setting_read->load());
   probe->state->status = arrow::Status::IOError("probe file removed after the join");
   EXPECT_TRUE(ctx.scans->Finish(ctx.pool).ok());
   EXPECT_EQ(probe->state->checks, 0);
@@ -583,9 +593,7 @@ TEST_F(DeferredDimensionGuardTest, CallerFinishesOnlyTheChosenScansAfterReceivin
   const auto build = [](const plan::LogicalPlan& logical, ProfileNode* /*profile*/,
                         plan::PlannerTrace*) -> arrow::Result<std::unique_ptr<Operator>> {
     const auto& scan = std::get<plan::ScanNode>(*logical.root);
-    const auto make_scan = [table = scan.table] {
-      return std::make_unique<TableScanOperator>(table, std::vector<int>{0});
-    };
+    const auto make_scan = [table = scan.table] { return GuardScan(table); };
     if (scan.table_name == "candidate") {
       return make_scan();
     }
@@ -611,7 +619,8 @@ TEST_F(DeferredDimensionGuardTest, CallerFinishesOnlyTheChosenScansAfterReceivin
     const auto op = MakeDeferredDimensionJoin(plan_for(candidate, "candidate"),
                                               plan_for(original, "original"), nullptr, build);
     ASSERT_TRUE(op.ok()) << op.status();
-    ExecContext ctx{.scans = std::make_shared<plan::ScanContext>()};
+    PartReads parent;
+    ExecContext ctx{.scans = std::make_shared<plan::ScanContext>(), .knob_reads = &parent};
     GuardScanTable earlier;
     ASSERT_TRUE(ctx.scans->Get(earlier).ok());
     ASSERT_TRUE((*op)->Open(ctx).ok());
@@ -626,6 +635,11 @@ TEST_F(DeferredDimensionGuardTest, CallerFinishesOnlyTheChosenScansAfterReceivin
     EXPECT_EQ(earlier.state->checks, 1);
     EXPECT_EQ(original->state->checks, retry ? 1 : 0);
     EXPECT_EQ(candidate->state->checks, retry ? 1 : 2);
+    EXPECT_FALSE(candidate->setting_read->load());
+    EXPECT_FALSE(original->setting_read->load());
+    parent.Commit();
+    EXPECT_EQ(candidate->setting_read->load(), !retry);
+    EXPECT_EQ(original->setting_read->load(), retry);
     const auto& winner = retry ? original : candidate;
     winner->state->status = arrow::Status::IOError("chosen input changed before completion");
     EXPECT_EQ(ctx.scans->Finish(ctx.pool), winner->state->status);

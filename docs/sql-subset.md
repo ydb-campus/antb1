@@ -1791,6 +1791,51 @@ Project x, tag
 Use this flag with logical EXPLAIN only. See [matching nodes across runs](planner-tracing.md#match-a-logical-node-across-runs)
 for the corresponding full-detail trace field and duplicate subtree selectors.
 
+### Runtime knobs
+
+Use `--set` on `query`, `explain --analyze` or `bench` to compare execution choices on the same
+binary. The first switch, `probe_row_filter`, controls the ordinary row filter a join can attach
+to its probe scan. Its values are `auto` (the normal policy) and `off`. Both respect eligibility
+checks. A setting at one join takes precedence over a global setting in either argument order.
+
+First run `antb1 explain --addresses` with the same query, table registrations and planning options.
+Copy the **entire** address of a Join into `JOIN_SELECTOR`, including any `~` suffix. For example,
+to disable this filter everywhere except at that join, run
+
+```sh
+antb1 explain --analyze -f query.sql --table p=probe.parquet --table d=dim.parquet \
+  --set probe_row_filter=off --set "probe_row_filter@${JOIN_SELECTOR}=auto"
+```
+
+To disable it only at the selected join, use just `--set "probe_row_filter@${JOIN_SELECTOR}=off"`.
+Compare `key_filter` and `key_dropped` on the scan. Part pruning (`key_pruned`), group filters and
+additional exact or range filters have independent gates. A part can still be skipped before a reader
+opens. The switch leaves choices across potentially failing probe steps alone. It never forces a
+sampled filter to run. A combined producer has no single local owner.
+
+With settings, stderr reports one evaluation per setting and execution run. The setting number starts
+at 1 in command-line order. Each entry gives the name, scope, decision site, bind attempt, planner trial
+(0 during execution), run, outcome and disposition. Only the retained run determines success.
+`bench` evaluates each query and try separately. With `--format json`, the `knobs` array shares one
+stderr object with any `error` or query `timing_seconds`. Diagnostics omit selectors and values.
+Keep addresses and command histories private.
+
+| Outcome | Meaning |
+| --- | --- |
+| `applied` | An accepted part consulted this setting. `auto` can still decline the filter. |
+| `unread` | The scope was valid but no accepted part consulted it. For example, local overrides can cover every eligible join. |
+| `unresolved` | The target is absent, stale, uses an unsupported version or names the wrong operator kind. |
+| `ambiguous` | A bare ID or its anchor has several occurrences. Copy the full qualified selector. |
+
+By default unused settings produce warnings. Add `--knobs-strict` to withhold normal output and exit
+1 if any retained setting was never applied. A failed query keeps its original error. Invalid syntax,
+names, values and duplicate settings for one scope are usage errors (exit 2), including different
+selectors for the same join. Omit settings for the normal output and execution policy.
+
+In C++, pass the same strings in `engine::SessionOptions::knobs`, set `knobs_strict` as needed, and
+inspect `Session::knob_report()` before the next statement. Its setting index is zero-based.
+See [ADR 0031](adr/0031-runtime-knobs.md) for the binding and retry rules.
+
 ### `explain --physical`
 
 `antb1 explain --physical` prints the physical plan the query would run, without running it: the operator tree

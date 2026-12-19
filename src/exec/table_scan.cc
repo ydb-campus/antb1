@@ -247,6 +247,9 @@ arrow::Status TableScanOperator::Open(ExecContext& ctx) {
   if (pruned_) {
     return arrow::Status::OK();
   }
+  if (ctx.knob_reads != nullptr && key_scan_ && key_scan_->probe_setting_read) {
+    ctx.knob_reads->Add(key_scan_->probe_setting_read);
+  }
   if (late_.has_value()) {
     const LateScan& late = late_.value();
     if (!part_.has_value() || late.late.size() != fields_.size() || late.row_id < 0 ||

@@ -1,5 +1,6 @@
 #include "antb1/cli/cli.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <format>
@@ -293,6 +294,166 @@ TEST_F(CliTest, ExplainAddressesAreLogicalOnly) {
     EXPECT_TRUE(run.out.empty());
     EXPECT_TRUE(run.err.contains("--addresses"));
   }
+}
+
+TEST_F(CliTest, KnobsKeepResultsAndCombineRedactedJsonDiagnosticsWithTiming) {
+  const auto table = "t=" + path_;
+  const std::string sql = "SELECT COUNT(*) FROM t";
+  const auto hooks = FakeHooks(std::make_shared<int>(0));
+  const auto plain =
+      Invoke({"query", "--table", table, "-c", sql, "--format", "json", "--timing"}, "", hooks);
+  ASSERT_EQ(plain.code, kExitOk) << plain.err;
+  EXPECT_EQ(plain.err, "0.250000\n");
+  const auto file = (dir_ / "knobs.jsonl").string();
+  const std::string stale = "Join:v2:00000000000000000000000000000000";
+  const auto run =
+      Invoke({"query", "--table", table, "-c", sql, "--format", "json", "--timing", "--set",
+              "probe_row_filter=off", "--set", "probe_row_filter@" + stale + "=auto", "--trace",
+              "decisions", "--trace-out", file},
+             "", hooks);
+  ASSERT_EQ(run.code, kExitOk) << run.err;
+  EXPECT_EQ(run.out, plain.out);
+  EXPECT_EQ(
+      run.err,
+      R"({"knobs":[{"setting":1,"knob":"probe_row_filter","scope":"global","outcome":"unread",)"
+      R"("disposition":"retained","site":"KeyScanOf","attempt":1,"trial":0,)"
+      R"("run":1,"warning":true},)"
+      R"({"setting":2,"knob":"probe_row_filter","scope":"local","outcome":"unresolved",)"
+      R"("disposition":"retained","site":"KeyScanOf","attempt":1,"trial":0,)"
+      R"("run":1,"warning":true}],"timing_seconds":0.250000})"
+      "\n");
+  const auto trace = ReadFile(file);
+  EXPECT_TRUE(trace.contains(R"("rule":"finish")"));
+  EXPECT_FALSE(trace.contains(stale));
+  EXPECT_FALSE(trace.contains(R"("off")"));
+  EXPECT_FALSE(trace.contains(R"("auto")"));
+
+  const auto analyze = Invoke({"explain", "--analyze", "--table", table, "-c", sql, "--format",
+                               "json", "--set", "probe_row_filter=off"});
+  ASSERT_EQ(analyze.code, kExitOk) << analyze.err;
+  EXPECT_FALSE(analyze.out.empty());
+  EXPECT_FALSE(analyze.out.contains("probe_row_filter"));
+  EXPECT_EQ(
+      analyze.err,
+      R"({"knobs":[{"setting":1,"knob":"probe_row_filter","scope":"global","outcome":"unread",)"
+      R"("disposition":"retained","site":"KeyScanOf","attempt":1,"trial":0,)"
+      R"("run":1,"warning":true}]})"
+      "\n");
+}
+
+TEST_F(CliTest, KnobsStrictWithholdsOutputAndPreservesOriginalSqlErrors) {
+  const auto table = "t=" + path_;
+  const std::string sql = "SELECT COUNT(*) FROM t";
+  for (const bool analyze : {false, true}) {
+    std::vector<std::string> args{analyze ? "explain" : "query",
+                                  "--table",
+                                  table,
+                                  "-c",
+                                  sql,
+                                  "--format",
+                                  "json",
+                                  "--knobs-strict",
+                                  "--set",
+                                  "probe_row_filter=off"};
+    if (analyze) {
+      args.emplace_back("--analyze");
+    }
+    const auto run = Invoke(args);
+    EXPECT_EQ(run.code, kExitQueryError);
+    EXPECT_TRUE(run.out.empty());
+    EXPECT_TRUE(run.err.starts_with(R"({"error":{"kind":"execution")")) << run.err;
+    EXPECT_TRUE(run.err.contains(R"(},"knobs":[{"setting":1,)"));
+    EXPECT_TRUE(run.err.contains(R"("outcome":"unread")"));
+    EXPECT_TRUE(run.err.ends_with("\"warning\":false}]}\n"));
+    EXPECT_EQ(std::ranges::count(run.err, '\n'), 1);
+  }
+  const auto no_settings = Invoke({"query", "--table", table, "-c", sql, "--knobs-strict"});
+  EXPECT_EQ(no_settings.code, kExitOk);
+  EXPECT_TRUE(no_settings.err.empty());
+  const std::string unsupported = "SELECT MIN(EventDate - EventDate) FROM t";
+  const auto original =
+      Invoke({"query", "--clickbench", "--table", table, "-c", unsupported, "--format", "json"});
+  ASSERT_EQ(original.code, kExitUnsupported) << original.err;
+  const auto strict =
+      Invoke({"query", "--clickbench", "--table", table, "-c", unsupported, "--format", "json",
+              "--knobs-strict", "--set", "probe_row_filter=off"});
+  EXPECT_EQ(strict.code, original.code);
+  EXPECT_EQ(strict.err, original.err);
+  EXPECT_TRUE(strict.out.empty());
+}
+
+TEST_F(CliTest, KnobsRejectInvalidSettingsAndNonExecutingExplain) {
+  for (const auto* setting : {"secret_knob=off", "probe_row_filter=secret_value",
+                              "probe_row_filter@secret_selector=auto", "probe_row_filter=auto",
+                              "[probe_row_filter@Join:v2:00000000000000000000000000000000=off]"}) {
+    const auto run =
+        Invoke({"query", "-c", "SELECT COUNT(*) FROM t", "--table", "t=" + path_, "--format",
+                "json", "--set", "probe_row_filter=off", "--set", setting});
+    EXPECT_EQ(run.code, kExitUsage);
+    EXPECT_TRUE(run.out.empty());
+    EXPECT_TRUE(run.err.starts_with(R"({"error":{"kind":"usage")")) << run.err;
+    EXPECT_FALSE(run.err.contains("secret"));
+    EXPECT_EQ(std::ranges::count(run.err, '\n'), 1);
+  }
+  const auto missing = Invoke({"query", "-c", "SELECT COUNT(*) FROM t", "--table", "t=" + path_,
+                               "--set", "--format", "json"});
+  EXPECT_EQ(missing.code, kExitUsage);
+  EXPECT_TRUE(missing.err.starts_with(R"({"error":{"kind":"usage")")) << missing.err;
+  for (const auto* option : {"--physical", "--addresses", "--analyze=false", "--knobs-strict"}) {
+    const auto run = Invoke({"explain", "-c", "SELECT COUNT(*) FROM t", "--table", "t=" + path_,
+                             option, "--set", "probe_row_filter=off"});
+    EXPECT_EQ(run.code, kExitUsage);
+    EXPECT_TRUE(run.out.empty());
+    EXPECT_TRUE(run.err.contains("--analyze"));
+  }
+  EXPECT_EQ(
+      Invoke({"explain", "--knobs-strict", "-c", "SELECT COUNT(*) FROM t", "--table", "t=" + path_})
+          .code,
+      kExitUsage);
+}
+
+TEST_F(CliTest, KnobsRoundTripJoinSelectorAndRejectDuplicateTargetsAtResolution) {
+  const std::string sql = "SELECT a.EventDate FROM t a JOIN t b ON a.EventDate=b.EventDate";
+  const auto table = "t=" + path_;
+  const auto logical = Invoke({"explain", "--addresses", "--table", table, "-c", sql});
+  ASSERT_EQ(logical.code, kExitOk) << logical.err;
+  std::smatch join;
+  std::smatch project;
+  ASSERT_TRUE(
+      std::regex_search(logical.out, join, std::regex(R"(\[address=(Join:v1:[0-9a-f]{32})\])")))
+      << logical.out;
+  ASSERT_TRUE(std::regex_search(logical.out, project,
+                                std::regex(R"(\[address=(Project:v1:[0-9a-f]{32})\])")))
+      << logical.out;
+  const auto local = "probe_row_filter@" + join[1].str();
+  const auto run = Invoke({"query", "--table", table, "-c", sql, "--set", local + "=off"});
+  ASSERT_EQ(run.code, kExitOk) << run.err;
+  EXPECT_EQ(run.out, Invoke({"query", "--table", table, "-c", sql}).out);
+  EXPECT_EQ(run.err,
+            "antb1: warning: setting=1 knob=probe_row_filter scope=local outcome=unread "
+            "disposition=retained site=KeyScanOf attempt=1 trial=0 run=1\n");
+  const auto repeated = Invoke(
+      {"query", "--table", table, "-c", sql + " UNION ALL " + sql, "--set", local + "=auto"});
+  ASSERT_EQ(repeated.code, kExitOk) << repeated.err;
+  EXPECT_TRUE(repeated.err.contains("outcome=ambiguous")) << repeated.err;
+  EXPECT_FALSE(repeated.err.contains(":v1:"));
+
+  const auto alias = local + "~" + project[1].str() + "/0=auto";
+  const auto conflict = Invoke({"query", "--table", table, "-c", sql, "--format", "json", "--set",
+                                local + "=off", "--set", alias, "--knobs-strict"});
+  EXPECT_EQ(conflict.code, kExitUsage);
+  EXPECT_TRUE(conflict.out.empty());
+  EXPECT_TRUE(conflict.err.starts_with(R"({"error":{"kind":"usage")")) << conflict.err;
+  EXPECT_FALSE(conflict.err.contains(":v1:"));
+  EXPECT_EQ(std::ranges::count(conflict.err, '\n'), 1);
+
+  const auto file = WriteFile("join.sql", sql + "\n");
+  const auto bench = Invoke({"bench", "--queries", file, "--table", table, "--out", "-", "--set",
+                             local + "=off", "--set", alias});
+  EXPECT_EQ(bench.code, kExitUsage);
+  EXPECT_TRUE(bench.out.empty());
+  EXPECT_TRUE(bench.err.contains("usage error"));
+  EXPECT_FALSE(bench.err.contains(":v1:"));
 }
 
 TEST_F(CliTest, TraceExplainsTheSharedProducerRefusalWithoutExportingKeys) {
@@ -853,6 +1014,41 @@ TEST_F(CliTest, BenchWritesClickBenchJson) {
       BuildFlavor(), CpuBaseline().empty() ? "null" : std::format("\"{}\"", CpuBaseline()),
       kCanDropCaches ? "cold" : "lukewarm");
   EXPECT_EQ(ReadFile(out), expected);
+}
+
+TEST_F(CliTest, BenchKnobsReportEachTryWithoutChangingResultsOrPublishingStrictFailures) {
+  const auto queries = WriteFile("queries.sql", "SELECT COUNT(*) FROM t\n");
+  const auto hooks = FakeHooks(std::make_shared<int>(0));
+  std::vector<std::string> args{"bench", "--queries", queries, "--table", "t=" + path_, "--threads",
+                                "1",     "--tries",   "2",     "--out",   "-"};
+  const auto plain = Invoke(args, "", hooks);
+  ASSERT_EQ(plain.code, kExitOk) << plain.err;
+  const std::string stale = "Join:v2:00000000000000000000000000000000";
+  args.insert(args.end(), {"--set", "probe_row_filter@" + stale + "=off"});
+  const auto run = Invoke(args, "", hooks);
+  ASSERT_EQ(run.code, kExitOk) << run.err;
+  EXPECT_EQ(run.out, plain.out);
+  EXPECT_EQ(run.err,
+            "antb1: Q0 try 1: warning: setting=1 knob=probe_row_filter scope=local "
+            "outcome=unresolved disposition=retained site=KeyScanOf attempt=1 trial=0 run=1\n"
+            "antb1: Q0 try 2: warning: setting=1 knob=probe_row_filter scope=local "
+            "outcome=unresolved disposition=retained site=KeyScanOf attempt=1 trial=0 run=1\n" +
+                plain.err);
+
+  args.emplace_back("--knobs-strict");
+  const auto strict = Invoke(args, "", hooks);
+  EXPECT_EQ(strict.code, kExitQueryError);
+  EXPECT_TRUE(strict.out.empty());
+  EXPECT_TRUE(strict.err.contains("Q0 try 1: execution error"));
+  EXPECT_FALSE(strict.err.contains("try 2"));
+  EXPECT_FALSE(strict.err.contains("warning"));
+  EXPECT_FALSE(strict.err.contains(stale));
+  const auto file = WriteFile("existing.json", "untouched");
+  const auto output = std::ranges::find(args, "-");
+  ASSERT_NE(output, args.end());
+  *output = file;
+  EXPECT_EQ(Invoke(args, "", hooks).code, kExitQueryError);
+  EXPECT_EQ(ReadFile(file), "untouched");
 }
 
 TEST_F(CliTest, BenchReportsRedactedPerTryPlanStatsOnlyWhenRequested) {

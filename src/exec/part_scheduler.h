@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <concepts>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -18,6 +19,7 @@
 #include <arrow/util/thread_pool.h>
 
 #include "antb1/exec/memory_budget.h"
+#include "antb1/exec/operator.h"
 #include "antb1/exec/profile.h"
 
 #include "submit_status.h"
@@ -54,16 +56,29 @@ namespace antb1::exec {
 template <class T>
 class PartScheduler {
  public:
-  using Task = std::function<arrow::Result<T>(int64_t part, const std::atomic<bool>& stop)>;
+  using Task = std::function<arrow::Result<T>(int64_t part, const std::atomic<bool>& stop,
+                                              PartReads& reads)>;
 
   PartScheduler(int64_t num_parts, Task task, arrow::internal::Executor* executor, int64_t window,
-                const MemoryBudget* budget = nullptr)
+                const MemoryBudget* budget = nullptr, PartReads* parent_reads = nullptr)
       : shared_(std::make_shared<Shared>(std::move(task))),
         num_parts_(num_parts),
         executor_(executor),
         max_window_(window < 1 ? 1 : window),
         window_(max_window_),
-        budget_(budget) {}
+        budget_(budget),
+        parent_reads_(parent_reads) {}
+
+  // Tasks without a scan pipeline have no reads to record.
+  template <class F>
+    requires std::invocable<const F&, int64_t, const std::atomic<bool>&>
+  PartScheduler(int64_t num_parts, F task, arrow::internal::Executor* executor, int64_t window,
+                const MemoryBudget* budget = nullptr)
+      : PartScheduler(
+            num_parts,
+            [run = std::move(task)](int64_t part, const std::atomic<bool>& stop,
+                                    PartReads& /*reads*/) { return run(part, stop); },
+            executor, window, budget) {}
 
   PartScheduler(const PartScheduler&) = delete;
   PartScheduler& operator=(const PartScheduler&) = delete;
@@ -81,16 +96,17 @@ class PartScheduler {
 
   // The consumer may cap both submissions for this call. A smaller cap lets previously submitted
   // parts drain in order; a larger one is still subject to the scheduler's memory window.
-  arrow::Result<T> Next(int64_t scan_cap) {
+  // A consumer that may reject even a successful task can stage its reads separately.
+  arrow::Result<T> Next(int64_t scan_cap, PartReads* staged = nullptr) {
     if (done()) {
       return arrow::Status::Invalid("part scheduler: no parts left");
     }
     scan_cap = std::max<int64_t>(1, scan_cap);
-    arrow::Result<T> result = Take(scan_cap);
+    auto result = Take(scan_cap);
     ++next_result_;
     if (!result.ok()) {
       Stop();
-      return result;
+      return std::move(result).status();
     }
     if (executor_ != nullptr) {
       const auto before = window_;
@@ -116,7 +132,9 @@ class PartScheduler {
         return submitted;
       }
     }
-    return result;
+    // A failed refill also drops the result we just took.
+    result->reads.Commit(staged != nullptr ? staged : parent_reads_);
+    return std::move(result->value);
   }
 
   // Drain only the tasks already submitted. After the last one the consumer can use a
@@ -144,13 +162,20 @@ class PartScheduler {
   }
 
  private:
+  struct Slot {
+    T value;
+    PartReads reads;
+  };
+
   struct Shared {
     explicit Shared(Task t) : task(std::move(t)) {}
     // The task of `part`; running out of memory outside the budget (std::bad_alloc) is an
     // OutOfMemory status, never an exception on an executor thread.
-    arrow::Result<T> Run(int64_t part) {
+    arrow::Result<Slot> Run(int64_t part) {
       try {
-        return task(part, stop);
+        PartReads reads;
+        ARROW_ASSIGN_OR_RAISE(auto result, task(part, stop, reads));
+        return Slot{.value = std::move(result), .reads = std::move(reads)};
       } catch (const std::bad_alloc&) {
         return arrow::Status::OutOfMemory("out of memory while reading part ", part);
       }
@@ -159,22 +184,22 @@ class PartScheduler {
     // executor's copy of the task's future holds no result: the scheduler's thread takes the
     // result (Take) or releases it (Drop), never an executor thread after the future completes.
     void RunIntoSlot(int64_t part) {
-      arrow::Result<T> result = Run(part);
+      auto result = Run(part);
       const std::scoped_lock lock(mutex);
       slots.insert_or_assign(part, std::move(result));
     }
-    arrow::Result<T> TakeSlot(int64_t part) {
+    arrow::Result<Slot> TakeSlot(int64_t part) {
       const std::scoped_lock lock(mutex);
       auto it = slots.find(part);
       if (it == slots.end()) {
         return arrow::Status::Invalid("part scheduler: no result for part ", part);
       }
-      arrow::Result<T> result = std::move(it->second);
+      auto result = std::move(it->second);
       slots.erase(it);
       return result;
     }
     void ClearSlots() {
-      std::unordered_map<int64_t, arrow::Result<T>> dropped;
+      decltype(slots) dropped;
       {
         const std::scoped_lock lock(mutex);
         dropped.swap(slots);
@@ -184,11 +209,11 @@ class PartScheduler {
     Task task;
     std::atomic<bool> stop = false;
     std::mutex mutex;
-    std::unordered_map<int64_t, arrow::Result<T>> slots;  // finished parts not yet taken
+    std::unordered_map<int64_t, arrow::Result<Slot>> slots;  // finished parts not yet taken
   };
 
   // The result of part next_result_.
-  arrow::Result<T> Take(int64_t scan_cap) {
+  arrow::Result<Slot> Take(int64_t scan_cap) {
     if (executor_ == nullptr) {
       return shared_->Run(next_result_);
     }
@@ -196,7 +221,7 @@ class PartScheduler {
     const arrow::Future<> future = std::move(in_flight_.front());
     in_flight_.pop_front();
     ARROW_RETURN_NOT_OK(future.status());
-    arrow::Result<T> result = shared_->TakeSlot(next_result_);
+    auto result = shared_->TakeSlot(next_result_);
     if (result.ok() || !retry_alone_ || !result.status().IsOutOfMemory()) {
       return result;
     }
@@ -280,6 +305,7 @@ class PartScheduler {
   int64_t max_window_;
   int64_t window_;  // max_window_ halved under pressure, widened again without
   const MemoryBudget* budget_;
+  PartReads* parent_reads_;  // consumer thread only, never captured in Shared
   int64_t next_submit_ = 0;  // with an executor: the next part to submit
   int64_t next_result_ = 0;  // the next part whose result Next() returns
   bool stopped_ = false;

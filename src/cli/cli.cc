@@ -30,6 +30,7 @@
 #include <arrow/util/compression.h>
 #include <arrow/util/config.h>
 
+#include "antb1/common/knobs.h"
 #include "antb1/common/narrow.h"
 #include "antb1/common/source_span.h"
 #include "antb1/common/version.h"
@@ -126,6 +127,37 @@ std::string_view ErrorKind(const arrow::Status& status) {
 
 std::string JsonString(std::string_view s) { return "\"" + engine::JsonEscape(s) + "\""; }
 
+std::string KnobDiagnostics(const engine::KnobReport& report, bool json, std::string_view prefix) {
+  std::string out;
+  for (const auto& evaluation : report.evaluations) {
+    const auto name = KnobName(evaluation.id);
+    const std::string_view scope = evaluation.local ? "local" : "global";
+    const auto outcome = engine::KnobOutcomeName(evaluation.outcome);
+    const std::string_view disposition = evaluation.retained ? "retained" : "discarded";
+    const bool warning = evaluation.retained &&
+                         evaluation.outcome != engine::KnobOutcome::kApplied &&
+                         !report.strict_failure && !report.usage_error;
+    if (json) {
+      out += out.empty() ? R"("knobs":[)" : ",";
+      out += std::format(R"({{"setting":{},"knob":{},"scope":{},"outcome":{},"disposition":{},)"
+                         R"("site":{},"attempt":{},"trial":{},"run":{},"warning":{}}})",
+                         evaluation.setting + 1, JsonString(name), JsonString(scope),
+                         JsonString(outcome), JsonString(disposition), JsonString(evaluation.site),
+                         evaluation.attempt, evaluation.trial, evaluation.run, warning);
+    } else {
+      out += std::format(
+          "antb1: {}{}setting={} knob={} scope={} outcome={} disposition={} "
+          "site={} attempt={} trial={} run={}\n",
+          prefix, warning ? "warning: " : "", evaluation.setting + 1, name, scope, outcome,
+          disposition, evaluation.site, evaluation.attempt, evaluation.trial, evaluation.run);
+    }
+  }
+  if (json && !out.empty()) {
+    out += ']';
+  }
+  return out;
+}
+
 namespace {
 
 struct Inputs {
@@ -147,6 +179,8 @@ struct Inputs {
   double build_side_ratio = static_cast<double>(plan::kBuildSideRatio) /
                             100.0;  // --build-side-ratio (query, explain and bench)
   std::string join_order = "cost";  // --join-order (query, explain and bench)
+  std::vector<std::string> knobs;
+  bool knobs_strict = false;
   BenchSettings bench;
   TraceSettings trace;
   bool verbose = false;  // version --verbose
@@ -193,6 +227,18 @@ void AddJoinOrderOption(CLI::App* cmd, Inputs& in) {
                   "dpccp searches during binding. greedy chooses one join at a time")
       ->default_val("cost")
       ->check(CLI::IsMember(plan::kJoinOrderNames));
+}
+
+void AddKnobOptions(CLI::App* cmd, Inputs& in) {
+  // One raw setting per flag. Pass missing values to the same parser as malformed settings,
+  // so CLI11 neither consumes the next flag nor bypasses the JSON usage error.
+  cmd->add_option_function<std::string>(
+         "--set", [&in](const std::string& value) { in.knobs.push_back(value); },
+         "Set probe_row_filter to auto or off, globally or for a join (repeatable)")
+      ->expected(0, 1)
+      ->trigger_on_parse()
+      ->type_name("NAME[@SELECTOR]=VALUE");
+  cmd->add_flag("--knobs-strict", in.knobs_strict, "Fail if a requested setting was not applied");
 }
 
 void AddTraceOptions(CLI::App* cmd, Inputs& in, bool workload = false) {
@@ -283,7 +329,7 @@ CliHooks WithDefaults(CliHooks hooks) {
 
 // kind_override replaces the status-derived kind (used for command-line errors: "usage").
 void ReportError(const arrow::Status& status, std::string_view sql, bool json, std::ostream& err,
-                 std::string_view kind_override = {}) {
+                 std::string_view kind_override = {}, const engine::KnobReport* report = nullptr) {
   const auto detail = plan::GetSqlError(status);
   const std::string& message = status.message();
   const std::string_view kind = kind_override.empty() ? ErrorKind(status) : kind_override;
@@ -295,7 +341,11 @@ void ReportError(const arrow::Status& status, std::string_view sql, bool json, s
       obj += std::format(R"(,"offset":{},"length":{},"line":{},"column":{})", detail->span().offset,
                          detail->span().length, lc.line, lc.column);
     }
-    err << obj << "}}\n";
+    err << obj << '}';
+    if (report != nullptr && !report->evaluations.empty()) {
+      err << ',' << KnobDiagnostics(*report, true);
+    }
+    err << "}\n";
     return;
   }
   err << "antb1: " << kind << " error: " << message << '\n';
@@ -313,6 +363,27 @@ void ReportError(const arrow::Status& status, std::string_view sql, bool json, s
     err << "  " << sql.substr(line_start, line_end - line_start) << '\n';
     err << "  " << std::string(lc.column - 1, ' ')
         << std::string(std::max<std::size_t>(detail->span().length, 1), '^') << '\n';
+  }
+  if (report != nullptr && !report->evaluations.empty()) {
+    err << KnobDiagnostics(*report, false);
+  }
+}
+
+void ReportSuccess(const engine::KnobReport& report, const Inputs& in, std::ostream& err,
+                   std::optional<double> elapsed = {}) {
+  if (!report.evaluations.empty()) {
+    if (in.format == "json") {
+      err << '{' << KnobDiagnostics(report, true);
+      if (elapsed) {
+        err << std::format(R"(,"timing_seconds":{:.6f})", *elapsed);
+      }
+      err << "}\n";
+      return;
+    }
+    err << KnobDiagnostics(report, false);
+  }
+  if (elapsed) {
+    err << std::format("{:.6f}\n", *elapsed);  // plain fixed-point (ClickBench)
   }
 }
 
@@ -344,6 +415,8 @@ arrow::Result<std::unique_ptr<engine::Session>> MakeSession(const Inputs& in) {
   // metadata alone and is the same on every host (ADR 0022).
   options.build_side_ratio = static_cast<int64_t>(std::llround(in.build_side_ratio * 100.0));
   options.join_order = plan::ParseJoinOrder(in.join_order);
+  options.knobs = in.knobs;
+  options.knobs_strict = in.knobs_strict;
   if (in.clickbench) {
     options.default_overrides.emplace_back("EventDate", plan::LogicalType::kDate);
   }
@@ -385,9 +458,11 @@ void AddSqlOptions(CLI::App* cmd, Inputs& in) {
   cmd->add_option("-f,--file", in.file, "File with the SQL text (use it for SQL with quotes)");
 }
 
-int Fail(const arrow::Status& status, std::string_view sql, const Inputs& in, std::ostream& err) {
-  ReportError(status, sql, in.format == "json", err);
-  return ExitCodeFor(status);
+int Fail(const arrow::Status& status, std::string_view sql, const Inputs& in, std::ostream& err,
+         const engine::KnobReport* report = nullptr) {
+  const bool usage = report != nullptr && report->usage_error;
+  ReportError(status, sql, in.format == "json", err, usage ? "usage" : "", report);
+  return usage ? kExitUsage : ExitCodeFor(status);
 }
 
 // `antb1 bench` once the tables are registered (in load_time seconds).
@@ -451,6 +526,7 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
   AddMemoryLimitOption(query, in);
   AddBuildSideRatioOption(query, in);
   AddJoinOrderOption(query, in);
+  AddKnobOptions(query, in);
   AddTraceOptions(query, in);
 
   auto* explain = app.add_subcommand(
@@ -480,6 +556,7 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
   AddMemoryLimitOption(explain, in);
   AddBuildSideRatioOption(explain, in);
   AddJoinOrderOption(explain, in);
+  AddKnobOptions(explain, in);
   AddTraceOptions(explain, in);
 
   auto* schema = app.add_subcommand("schema", "Print the columns of the registered tables");
@@ -514,6 +591,7 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
   AddMemoryLimitOption(bench, in);
   AddBuildSideRatioOption(bench, in);
   AddJoinOrderOption(bench, in);
+  AddKnobOptions(bench, in);
   AddTraceOptions(bench, in, true);
 
   auto* version = app.add_subcommand("version", "Print version information");
@@ -540,6 +618,13 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
   }
   if (explain->parsed() && in.analyze) {
     in.format = in.profile_format;  // errors as JSON with --format json, as `query` prints them
+  }
+
+  if (explain->parsed() && !in.analyze &&
+      (!in.knobs.empty() || explain->count("--knobs-strict") != 0)) {
+    ReportError(arrow::Status::Invalid("--set and --knobs-strict require explain --analyze"), "",
+                in.profile_format == "json", err, "usage");
+    return kExitUsage;
   }
 
   in.trace.options.workload = bench->parsed();
@@ -628,15 +713,17 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
   if (explain->parsed() && in.analyze) {
     auto recorder = trace.Recorder(1, 1);
     auto profile = (*session)->ExplainAnalyze(sql, recorder.get());
+    const auto& report = (*session)->knob_report();
     if (!trace.Close() && profile.ok()) {
-      return Fail(arrow::Status::IOError("cannot write planner trace"), "", in, err);
+      return Fail(arrow::Status::IOError("cannot write planner trace"), "", in, err, &report);
     }
     if (!profile.ok()) {
-      return Fail(profile.status(), sql, in, err);
+      return Fail(profile.status(), sql, in, err, &report);
     }
     out << engine::FormatProfile(*profile, in.profile_format == "json"
                                                ? engine::ProfileFormat::kJson
                                                : engine::ProfileFormat::kText);
+    ReportSuccess(report, in, err);
     return kExitOk;
   }
 
@@ -656,11 +743,12 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
 
   auto recorder = trace.Recorder(1, 1);
   auto result = (*session)->Execute(sql, nullptr, nullptr, recorder.get());
+  const auto& report = (*session)->knob_report();
   if (!trace.Close() && result.ok()) {
-    return Fail(arrow::Status::IOError("cannot write planner trace"), "", in, err);
+    return Fail(arrow::Status::IOError("cannot write planner trace"), "", in, err, &report);
   }
   if (!result.ok()) {
-    return Fail(result.status(), sql, in, err);
+    return Fail(result.status(), sql, in, err, &report);
   }
   auto format = engine::OutputFormat::kTable;
   if (in.format == "csv") {
@@ -670,13 +758,11 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
   }
   auto text = engine::FormatResult(*result, format);
   if (!text.ok()) {
-    return Fail(text.status(), sql, in, err);
+    return Fail(text.status(), sql, in, err, &report);
   }
   out << *text;
   out.flush();
-  if (in.timing) {
-    err << std::format("{:.6f}\n", h.seconds() - start);  // plain fixed-point (ClickBench)
-  }
+  ReportSuccess(report, in, err, in.timing ? std::optional(h.seconds() - start) : std::nullopt);
   return kExitOk;
 }
 

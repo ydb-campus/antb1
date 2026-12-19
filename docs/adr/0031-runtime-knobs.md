@@ -20,7 +20,7 @@ way to find the same input again. `ColumnId` identifies a column within a plan.
 [ADR 0045](0045-planner-tracing.md)'s numeric `node_id` links events to snapshots within one try.
 Neither identifies a subtree across binds.
 
-`exec::BuildPhysicalPlan` accepts a logical plan, profile and optional trace. It has no knob bindings.
+`exec::BuildPhysicalPlan` accepts a logical plan, profile and optional trace.
 It rewrites inputs and can build operators lazily in per-part factories on worker threads. A decision
 can outlive the original pointer or occur several times. The engine may also abandon a whole execution
 and select a different tree. A non-fatal diagnostics channel is needed to tell a caller which settings
@@ -122,7 +122,7 @@ cannot be detected by checking the digest again. An ID is never evidence that a 
 | Expressions | Operator, function, typed operands in order, CASE arms and optional ELSE, casts and Boolean operations | Derived names and spans |
 | Filter | Ordered predicates | `needed_above`, including unknown vs empty, is parent demand |
 | Join | Kind, ordered left and right keys, `null_equal` per key and residual expressions | Mark ID, `build`, `order_source`, `estimate`, `left_input_estimate`, `right_input_estimate`, `needed_above` |
-| Join implementation hints | No additional fields | `verify_dimension_business_field`, `prepare_probe_build_first`, `shared_group_prefilter`, `routes_periods`, `build_row_limit` are guards, routing or resource choices |
+| Join implementation hints | No additional fields | `verify_dimension_business_field`, `prepare_probe_build_first`, `shared_group_prefilter`, `routes_periods`, `build_row_limit` and `probe_row_filter` are guards, routing, resource or execution choices |
 | DependentJoin | Kind and optional membership pair, correlation through the right subtree | Mark ID, `middle_key` and `guard_membership`. The last two constrain legal rewrites and must still be checked |
 | Aggregate, GroupAggregate, GroupingSets | Ordered keys, calls with kind, argument and result type, grouping sets and GROUPING argument indices | Generated key and result IDs |
 | Sort and Limit | Ordered keys, direction, NULL placement, optional limit and offset | Derived costs |
@@ -231,6 +231,24 @@ under [ADR 0005](0005-error-boundary.md).
 - **K5** perturbs eligible settings per seed in `diff-random` and compares answers.
 - **K6** remeasures the eligible decisions from ADRs 0029 and 0030 on one binary with matched inputs
   and balanced arm order, then presents the evidence for a maintainer decision on status.
+
+### K3 implementation
+
+[Runtime knobs](../sql-subset.md#runtime-knobs) describes the CLI and session interface.
+The first execution switch, `probe_row_filter`, applies to the ordinary choice in `KeyScanOf`.
+Resolution builds an execution copy of the selected tree. Only joins with settings and their
+ancestors need copies. A qualified selector can split two visits to one shared node. Annotations
+preserve logical trace IDs and never participate in the structural digest. Build-side changes retain
+the join owner. Fusion and producer sharing drop occurrence-specific overrides and use the global
+policy if present.
+
+Choose the ordinary row filter and independent pruning and additional filter candidates first.
+Leave an existing filter in place if disabling it could expose an error in the probe pipeline.
+For an eligible scan, `off` clears the ordinary attachment without admitting another candidate into
+its slot. Opening the reader records a read even if sampling later declines the filter. A schema
+sample or a pruned part records none. Stage reads with the task and publish only accepted work.
+Each drain starts with fresh read flags. Strict checks run after a successful statement and ignore
+the history of abandoned runs.
 
 ## Alternatives considered
 

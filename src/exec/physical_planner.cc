@@ -239,7 +239,8 @@ plan::LogicalNodePtr PreparePhysicalJoins(const plan::LogicalNodePtr& node,
                                           plan::GroupFilterContext context = {},
                                           bool may_stop_early = false,
                                           plan::PlannerTrace* trace = nullptr,
-                                          ProfileNode* slot = nullptr) {
+                                          ProfileNode* slot = nullptr,
+                                          bool shared_producer = false) {
   if (node == nullptr) {
     return node;
   }
@@ -247,13 +248,21 @@ plan::LogicalNodePtr PreparePhysicalJoins(const plan::LogicalNodePtr& node,
   bool changed = false;
   const bool input_may_stop_early = InputMayStopEarly(*node, may_stop_early);
   for (auto& input : inputs) {
-    auto normalized =
-        PreparePhysicalJoins(input, context.ForInput(*node), input_may_stop_early, trace, slot);
+    auto normalized = PreparePhysicalJoins(input, context.ForInput(*node), input_may_stop_early,
+                                           trace, slot, shared_producer);
     changed = changed || normalized != input;
     input = std::move(normalized);
   }
   auto current = changed ? plan::WithInputs(*node, std::move(inputs)) : node;
   const auto* join = std::get_if<plan::JoinNode>(current.get());
+  if (shared_producer && join != nullptr && join->probe_row_filter &&
+      join->probe_row_filter->local) {
+    // The chosen member represents several consumers. No single occurrence owns the producer.
+    auto combined = *join;
+    combined.probe_row_filter = join->probe_row_filter->global;
+    current = std::make_shared<const plan::LogicalNode>(std::move(combined));
+    join = std::get_if<plan::JoinNode>(current.get());
+  }
   if (join != nullptr && join->build == plan::BuildSide::kLeft &&
       plan::Traits(join->kind).may_build_left && EmitsBuildRows(join->kind, join->build) &&
       // The preserved-build sink buffers a part's pairs before yielding its first row.
@@ -1280,6 +1289,9 @@ std::optional<FusedSemiAnti> FuseSemiAnti(const plan::JoinNode& anti, ProfileNod
   // Removing the Filter preserves the probe's positions. Removing the semi join leaves the
   // same build columns, so the anti join's keys, residual and pruning metadata apply as-is.
   auto fused = anti;
+  if (fused.probe_row_filter && fused.probe_row_filter->local) {
+    fused.probe_row_filter = fused.probe_row_filter->global;
+  }
   fused.kind = JoinKind::kSemi;
   fused.left = semi->left;
   fused.right = restricted_probe->input;
@@ -2253,6 +2265,7 @@ arrow::Result<std::optional<TableScanOperator::KeyScan>> KeyScanOf(
   ProfileNode* const slot =
       WantsChoice(profile, "key_scan") && profile->choices()->bound ? profile : nullptr;
   std::optional<TableScanOperator::KeyScan> row_filter;
+  const plan::ProbeRowFilterBinding* setting = nullptr;
   std::optional<TableScanOperator::KeyScan> narrow_filter;
   std::optional<TableScanOperator::KeyScan> range_filter;
   std::vector<TableScanOperator::ExactKeyScan> exact;
@@ -2309,6 +2322,11 @@ arrow::Result<std::optional<TableScanOperator::KeyScan>> KeyScanOf(
     const bool narrow = !filter_rows && !choose_rows && !row_filter && !narrow_filter &&
                         CanFilterRows(scan, *key, part);
     if (filter_rows) {
+      // Disabling an existing filter across a potentially throwing probe step could expose
+      // errors on rows that the normal plan omits. Keep that choice outside the switch.
+      if (!key->crosses_probe_error_check) {
+        setting = builds->joins[joins - 1 - i]->probe_row_filter.get();
+      }
       row_filter = TableScanOperator::KeyScan{
           .filter = filter,
           .column = key->column,
@@ -2366,11 +2384,22 @@ arrow::Result<std::optional<TableScanOperator::KeyScan>> KeyScanOf(
     }
     row_filter->exact = std::move(*extra);
   }
+  // Apply the override after choosing all candidates. Disabling the ordinary attachment must
+  // neither change part pruning nor promote another key past an error barrier.
+  if (!prune_only && setting != nullptr && row_filter) {
+    row_filter->probe_setting_read = setting->read;
+    if (setting->disabled) {
+      row_filter->filter.reset();
+      row_filter->sample_exact = false;
+    }
+  }
   if (slot != nullptr && joins != 0) {
     if (prune_only) {
       // A routed period scan consumes only part_has_no_key, handled above.
       TraceChoice(slot, "runtime", "key_scan", plan::TraceOutcome::kSkipped, "period_route",
                   {{"row_filter_offered", row_filter.has_value()}});
+    } else if (row_filter && !row_filter->filter && !row_filter->exact) {
+      TraceChoice(slot, "runtime", "key_scan", plan::TraceOutcome::kSkipped, "knob_disabled");
     } else if (row_filter) {
       std::string_view reason = row_filter->filter ? "rows" : "exact_only";
       if (use_narrow) {
@@ -4916,7 +4945,7 @@ OperatorResult BuildUnconditionalPlan(const plan::LogicalPlan& plan, ProfileNode
       // materialized reader can ask for any of the producer's output slots.
       node = plan::PruneForMaterialization(Substituted(node, replacements));
     }
-    node = PreparePhysicalJoins(node, {}, false, trace, profile);
+    node = PreparePhysicalJoins(node, {}, false, trace, profile, /*shared_producer=*/true);
     if (!compact && group.require_unique_join_build && !group.widens_join_build &&
         !group.separate_partition_states) {
       node = PreaggregateConditionalSums(node, profile);

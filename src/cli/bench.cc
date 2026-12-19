@@ -276,6 +276,19 @@ int RunBench(engine::Session& session, const BenchSettings& settings, BenchRepor
       auto answer = session.Execute(queries[q], report.join_order.empty() ? nullptr : &stats, trace,
                                     recorder.get());
       const double elapsed = hooks.seconds() - start;
+      const auto& knobs = session.knob_report();
+      if (!knobs.evaluations.empty()) {
+        err << KnobDiagnostics(knobs, false, std::format("Q{} try {}: ", q, t + 1));
+      }
+      if (knobs.usage_error || knobs.strict_failure) {
+        // An invalid experiment must not publish a partial benchmark report.
+        err << std::format("Q{} try {}: {} error\n", q, t + 1,
+                           knobs.usage_error ? "usage" : "execution");
+        if (!output.Close()) {
+          err << "antb1: io error: cannot write planner trace\n";
+        }
+        return knobs.usage_error ? kExitUsage : kExitQueryError;
+      }
       if (answer.ok()) {
         result.seconds.emplace_back(elapsed);
         if (!report.join_order.empty()) {

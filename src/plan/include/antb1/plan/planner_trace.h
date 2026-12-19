@@ -143,6 +143,8 @@ class PlannerTrace {
            (options_.attempt_id == 0 || scope_.attempt_id == options_.attempt_id);
   }
   uint64_t NodeId(const LogicalNodePtr& node);
+  // An execution-only annotation does not create a new logical node in a snapshot.
+  void LinkExecutionCopy(const LogicalNodePtr& original, const LogicalNodePtr& copy);
   // A rejected candidate is absent from both pass roots. Capture it only for selected decisions.
   uint64_t CandidateSnapshot(std::string_view rule, const LogicalNodePtr& candidate) {
     return WantsDecision(rule) ? Snapshot(candidate) : 0;

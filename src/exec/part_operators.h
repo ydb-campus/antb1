@@ -65,7 +65,7 @@ int64_t MergeWindow(const ExecContext& ctx);
 // false or the pipeline ends, and closes the pipeline. Once `stop` is set the part is abandoned
 // (its status is dropped by the scheduler).
 arrow::Status RunPart(const PartPipeline& pipeline, int64_t part, ExecContext ctx,
-                      const std::atomic<bool>& stop,
+                      const std::atomic<bool>& stop, PartReads& reads,
                       const std::function<arrow::Result<bool>(Batch)>& consume);
 
 // The sink of a part pipeline: an operator that runs the pipeline's parts (PartScheduler) and
@@ -281,8 +281,8 @@ class PartGroupAggregateOperator final : public PartSink {
     std::uint32_t first_part_groups = 0;
   };
 
-  using GroupTask = std::function<arrow::Result<PartTable>(int64_t begin, int64_t end,
-                                                           const std::atomic<bool>& stop)>;
+  using GroupTask = std::function<arrow::Result<PartTable>(
+      int64_t begin, int64_t end, const std::atomic<bool>& stop, PartReads& reads)>;
   void ScheduleGroupTasks(int64_t begin, int64_t end, int64_t parts_per_task);
 
   std::shared_ptr<const PartPipeline> pipeline_;
@@ -313,6 +313,7 @@ class PartGroupAggregateOperator final : public PartSink {
   int64_t sample_parts_ = 0;
   int64_t group_parts_per_task_ = 1;
   std::atomic<bool>* multi_part_grouping_used_ = nullptr;
+  PartReads* knob_reads_ = nullptr;
   GroupTask group_task_;
   std::size_t threads_ = 1;
   bool opened_ = false;
@@ -507,6 +508,7 @@ class PartTwoLevelAggregateOperator final : public PartSink {
   MemoryBudget* budget_ = nullptr;
   arrow::internal::Executor* executor_ = nullptr;
   ExecContext part_ctx_;
+  PartReads* knob_reads_ = nullptr;
   int64_t window_ = 1;
   bool opened_ = false;
   bool aggregated_ = false;

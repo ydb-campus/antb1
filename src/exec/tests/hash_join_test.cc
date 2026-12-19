@@ -5928,6 +5928,45 @@ TEST_F(HashJoinPlanTest, AdditionalPruningKeepsScalarCardinalityErrors) {
   EXPECT_EQ(probe->scanned_parts(), (std::vector<int64_t>{0, 1}));
 }
 
+TEST_F(HashJoinPlanTest, ProbeFilterOverrideCannotChangeScalarCardinalityChecks) {
+  // SINGLE offers no filter, so the upper hashed build still owns the original row filter.
+  // Both parts contain key 0. Only the last row in part 1 has key 1, which that filter drops.
+  // Disabling it would expose the scalar duplicate on that row before the INNER join.
+  for (const bool duplicate_survives : {false, true}) {
+    SCOPED_TRACE(duplicate_survives);
+    const auto probe = MixedTable("p", 2, 80, [](int64_t i) { return i == 159 ? 1 : 0; });
+    const auto scalar = MixedTable(
+        "b", 1, 2, [duplicate_survives](int64_t) { return duplicate_survives ? 158 : 159; });
+    const auto upper = MixedTable("c", 1, 2, [](int64_t i) { return i * 1'000'000'000; });
+    const auto single = JoinOf(plan::JoinKind::kSingle, ScanOf(probe, "p"), ScanOf(scalar, "b"),
+                               {MixedColumn("p", 2)}, {MixedColumn("b", 0)});
+    const auto outer =
+        JoinOf(single, ScanOf(upper, "c"), {MixedColumn("p", 0)}, {MixedColumn("c", 0)});
+    const auto baseline = RunPlan(PlanOf(outer, 9), ContextOf(nullptr));
+    if (duplicate_survives) {
+      ASSERT_TRUE(baseline.status().IsExecutionError()) << baseline.status();
+      EXPECT_TRUE(baseline.status().message().contains("More than one row returned by a subquery"));
+    } else {
+      ASSERT_TRUE(baseline.ok()) << baseline.status();
+      EXPECT_EQ((*baseline)->num_rows(), 159);
+    }
+
+    auto bound = std::get<plan::JoinNode>(*outer);
+    const auto read = std::make_shared<std::atomic<bool>>(false);
+    bound.probe_row_filter = std::make_shared<const plan::ProbeRowFilterBinding>(
+        plan::ProbeRowFilterBinding{.disabled = true, .local = true, .read = read});
+    ProfileNode profile(true);
+    const auto actual = RunPlan(PlanOf(Node(std::move(bound)), 9), ContextOf(nullptr), &profile);
+    EXPECT_TRUE(HasChoiceIn(profile, "key_scan", "rows"));
+    EXPECT_EQ(KeyFiltersIn(profile), 1);
+    EXPECT_FALSE(read->load());
+    ASSERT_TRUE(actual.status().Equals(baseline.status())) << actual.status();
+    if (baseline.ok()) {
+      EXPECT_TRUE((*actual)->Equals(**baseline));
+    }
+  }
+}
+
 TEST_F(HashJoinPlanTest, AdditionalPruningRequiresSkippableProbeFilters) {
   const auto schema =
       arrow::schema({arrow::field("pk", arrow::int64()), arrow::field("pid", arrow::int32())});

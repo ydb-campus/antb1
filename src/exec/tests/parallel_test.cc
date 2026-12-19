@@ -304,6 +304,54 @@ TEST(ScanFinishTest, WorkerOutOfMemoryAfterSuccessfulChecksReplaysTheBatch) {
 
 // ---- PartScheduler ----
 
+TEST(PartSchedulerTest, JournalRetainsEachUnpublishedFlagOnce) {
+  const auto flag = std::make_shared<std::atomic<bool>>(false);
+  PartReads parent;
+  PartReads reads;
+  reads.Add(nullptr);
+  reads.Add(flag);
+  reads.Add(flag);
+  EXPECT_EQ(flag.use_count(), 2);
+  EXPECT_FALSE(flag->load());
+  reads.Commit(&parent);
+  EXPECT_FALSE(flag->load());
+  reads.Add(flag);
+  reads.Commit(&parent);
+  EXPECT_EQ(flag.use_count(), 2);
+  parent.Commit();
+  EXPECT_TRUE(flag->load());
+  reads.Add(flag);
+  EXPECT_EQ(flag.use_count(), 1);
+}
+
+TEST(PartSchedulerTest, OnlyOpenedUnprunedScansEnterTheTaskJournal) {
+  const auto schema = arrow::schema({arrow::field("k", arrow::int64())});
+  const auto batch = arrow::RecordBatch::Make(schema, 1, {Int64s({1})});
+  const auto table =
+      std::make_shared<MemoryTable>(schema, arrow::RecordBatchVector{batch, batch}, true);
+  const auto flag = std::make_shared<std::atomic<bool>>(false);
+  const PartPipeline pipeline = [&](int64_t part) -> arrow::Result<std::unique_ptr<Operator>> {
+    TableScanOperator::KeyScan key{
+        .filter = nullptr, .part_has_no_key = part == 0, .probe_setting_read = flag};
+    return std::make_unique<TableScanOperator>(table, std::vector<int>{0}, part, std::nullopt,
+                                               std::vector<plan::Predicate>{}, std::move(key));
+  };
+  ASSERT_TRUE(pipeline(1).ok());  // schema sample
+  EXPECT_FALSE(flag->load());
+  const auto task = [&](int64_t part, const std::atomic<bool>& stop,
+                        PartReads& reads) -> arrow::Result<int64_t> {
+    ARROW_RETURN_NOT_OK(RunPart(pipeline, part, {}, stop, reads,
+                                [](Batch) -> arrow::Result<bool> { return true; }));
+    EXPECT_FALSE(flag->load());  // even a successful scan still waits for acceptance
+    return part;
+  };
+  PartScheduler<int64_t> scheduler(2, task, nullptr, 1);
+  ASSERT_TRUE(scheduler.Next().ok());
+  EXPECT_FALSE(flag->load());
+  ASSERT_TRUE(scheduler.Next().ok());
+  EXPECT_TRUE(flag->load());
+}
+
 TEST(PartSchedulerTest, ResultsComeInPartOrder) {
   const auto pool = Pool();
   for (arrow::internal::Executor* executor :
@@ -374,12 +422,17 @@ TEST(PartSchedulerTest, FirstErrorInPartOrder) {
   for (arrow::internal::Executor* executor :
        {static_cast<arrow::internal::Executor*>(nullptr),
         static_cast<arrow::internal::Executor*>(pool.get())}) {
+    const auto accepted = std::make_shared<std::atomic<bool>>(false);
+    const auto failed_read = std::make_shared<std::atomic<bool>>(false);
+    const auto lookahead = std::make_shared<std::atomic<bool>>(false);
     PartScheduler<int64_t> scheduler(
         10,
-        [](int64_t part, const std::atomic<bool>&) -> arrow::Result<int64_t> {
+        [&](int64_t part, const std::atomic<bool>&, PartReads& reads) -> arrow::Result<int64_t> {
           if (part == 3 || part == 5) {
+            reads.Add(failed_read);
             return arrow::Status::IOError("part ", part);
           }
+          reads.Add(part < 3 ? accepted : lookahead);
           return part;
         },
         executor, 8);
@@ -392,6 +445,9 @@ TEST(PartSchedulerTest, FirstErrorInPartOrder) {
     EXPECT_TRUE(failed.status().IsIOError()) << failed.status().ToString();
     EXPECT_EQ(failed.status().message(), "part 3");
     EXPECT_TRUE(scheduler.done());
+    EXPECT_TRUE(accepted->load());
+    EXPECT_FALSE(failed_read->load());
+    EXPECT_FALSE(lookahead->load());
   }
 }
 
@@ -400,14 +456,17 @@ TEST(PartSchedulerTest, StopWaitsForRunningParts) {
   const auto pool = Pool();
   auto started = std::make_shared<std::atomic<int64_t>>(0);
   auto stopped = std::make_shared<std::atomic<int64_t>>(0);
+  const auto abandoned = std::make_shared<std::atomic<bool>>(false);
   {
     PartScheduler<int64_t> scheduler(
         10,
-        [started, stopped](int64_t part, const std::atomic<bool>& stop) -> arrow::Result<int64_t> {
+        [started, stopped, abandoned](int64_t part, const std::atomic<bool>& stop,
+                                      PartReads& reads) -> arrow::Result<int64_t> {
           if (part == 0) {
             return part;
           }
           ++*started;
+          reads.Add(abandoned);
           while (!stop) {
             std::this_thread::yield();
           }
@@ -420,6 +479,7 @@ TEST(PartSchedulerTest, StopWaitsForRunningParts) {
   }
   EXPECT_EQ(started->load(), stopped->load());
   EXPECT_LE(started->load(), 4);
+  EXPECT_FALSE(abandoned->load());
 }
 
 // A part that runs out of memory on the pool is run again alone on the calling thread, the window
@@ -429,13 +489,18 @@ TEST(PartSchedulerTest, OutOfMemoryInParallelFallsBackToOnePartAtATime) {
   const auto pool = Pool();
   const std::thread::id caller = std::this_thread::get_id();
   auto on_caller = std::make_shared<std::vector<int64_t>>();
-  const auto task = [caller, on_caller](int64_t part,
-                                        const std::atomic<bool>&) -> arrow::Result<int64_t> {
+  const auto failed_read = std::make_shared<std::atomic<bool>>(false);
+  const auto retry_read = std::make_shared<std::atomic<bool>>(false);
+  const auto task = [caller, on_caller, failed_read, retry_read](
+                        int64_t part, const std::atomic<bool>&,
+                        PartReads& reads) -> arrow::Result<int64_t> {
     if (std::this_thread::get_id() == caller) {
       on_caller->push_back(part);
+      reads.Add(retry_read);
       return part;
     }
     if (part == 3) {
+      reads.Add(failed_read);
       return arrow::Status::OutOfMemory("too much at once");
     }
     return part;
@@ -447,6 +512,8 @@ TEST(PartSchedulerTest, OutOfMemoryInParallelFallsBackToOnePartAtATime) {
     EXPECT_EQ(*result, part);
   }
   EXPECT_EQ(*on_caller, std::vector<int64_t>{3});
+  EXPECT_FALSE(failed_read->load());
+  EXPECT_TRUE(retry_read->load());
   EXPECT_EQ(scheduler.window(), 4);  // 1 after part 3, then widened by the 6 parts after it
 
   // The consumer frees what it holds before the part runs again alone, once.
@@ -579,6 +646,8 @@ TEST(PartSchedulerTest, APartTheExecutorCannotTakeFailsNext) {
     for (const int refuse_at : {0, 5}) {  // parts are submitted in order: spawn k runs part k
       SCOPED_TRACE(::testing::Message() << (throws ? "throws" : "fails") << " at " << refuse_at);
       auto starts = std::make_shared<std::vector<std::atomic<int>>>(kNumParts);
+      // With a window of three, the failed submission of part 5 drops part 2 on refill.
+      const auto dropped = std::make_shared<std::atomic<bool>>(false);
       std::unique_ptr<arrow::internal::Executor> executor;
       if (throws) {
         executor = std::make_unique<testing::ThrowingExecutor>(pool.get(), refuse_at);
@@ -588,8 +657,12 @@ TEST(PartSchedulerTest, APartTheExecutorCannotTakeFailsNext) {
       {
         PartScheduler<int64_t> scheduler(
             kNumParts,
-            [starts](int64_t part, const std::atomic<bool>&) -> arrow::Result<int64_t> {
+            [starts, dropped](int64_t part, const std::atomic<bool>&,
+                              PartReads& reads) -> arrow::Result<int64_t> {
               ++(*starts)[static_cast<std::size_t>(part)];
+              if (part == 2) {
+                reads.Add(dropped);
+              }
               return part;
             },
             executor.get(), 3);
@@ -607,6 +680,7 @@ TEST(PartSchedulerTest, APartTheExecutorCannotTakeFailsNext) {
         EXPECT_TRUE(throws ? failure.IsOutOfMemory() : failure.IsIOError()) << failure.ToString();
         EXPECT_TRUE(scheduler.done());
         EXPECT_LT(taken, refuse_at + 1);
+        EXPECT_FALSE(dropped->load());
       }
       pool->WaitForIdle();
       for (int64_t part = refuse_at; part < kNumParts; ++part) {
@@ -2207,6 +2281,8 @@ void CheckMultiPartGrouping(arrow::internal::Executor* executor) {
     }
     const auto table = std::make_shared<MemoryTable>(schema, std::move(parts), true);
     std::array<std::atomic<int>, kScenarioParts> visits{};
+    const auto rejected_read = std::make_shared<std::atomic<bool>>(false);
+    const auto replay_read = std::make_shared<std::atomic<bool>>(false);
     std::latch ahead(1);
     MemoryBudget memory(kLimit);
     MemoryReservation pressure;
@@ -2216,6 +2292,13 @@ void CheckMultiPartGrouping(arrow::internal::Executor* executor) {
       const PartPipeline pipeline = [&](int64_t part) -> arrow::Result<std::unique_ptr<Operator>> {
         if (enabled != nullptr) {
           const auto visit = ++visits.at(Narrow<std::size_t>(part));
+          if (scenario == Scenario::kTailDistinct && part == kSample) {
+            TableScanOperator::KeyScan key_scan{
+                .filter = nullptr, .probe_setting_read = visit == 1 ? rejected_read : replay_read};
+            return std::make_unique<TableScanOperator>(
+                table, std::vector<int>{0, 1, 2, 3, 4, 5}, part, std::nullopt,
+                std::vector<plan::Predicate>{}, std::move(key_scan));
+          }
           if (scenario == Scenario::kTaskRefusal && visit == 1) {
             if (part == kAheadPart) {
               ahead.count_down();
@@ -2260,6 +2343,8 @@ void CheckMultiPartGrouping(arrow::internal::Executor* executor) {
         EXPECT_EQ(visits[kAheadPart].load(), 2);
       } else if (scenario == Scenario::kTailDistinct) {
         EXPECT_EQ(visits[kSample].load(), 2);
+        EXPECT_FALSE(rejected_read->load());
+        EXPECT_TRUE(replay_read->load());
         EXPECT_TRUE(
             std::ranges::all_of(visits, [](const auto& count) { return count.load() >= 1; }));
       } else {
