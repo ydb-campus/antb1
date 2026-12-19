@@ -2311,8 +2311,12 @@ are not prerequisites for using the 2.0 oracle. Intentional differences are regi
   right input and probes with its left; it
   builds on the left instead when the right is estimated at more than `--build-side-ratio` times it (default 1; `1`
   initially builds on the smaller estimated side). The ratio changes the plan, and a relation of unknown size
-  is probed. Initial estimates use footer statistics. For a close decision in a fact-led join chain, the binder
-  may read a small filtered dimension's keys to estimate overlap with the fact ranges and refine the build side.
+  is probed. Initial estimates use footer statistics. In a fact-led join chain, the binder may read a small
+  dimension's keys selected by up to eight integer equalities to refine a close decision or account for a
+  wider dimension key domain. It reuses the keys across matching filters and estimates overlap separately
+  for each fact table.
+  When an inner join matches every column of an `INTERSECT DISTINCT` on equal types, the binder caps its
+  estimated rows at the other input's estimate. Partial keys and `INTERSECT ALL` have no such guarantee.
   Plain `explain` can perform this read and prints `build=left|right` on every join.
 - What the order does **not** account for: a build whose one integer key is dense enough is probed by an array
   indexed by the key rather than by a hash table, which is about twenty times faster per probe, and reducing that

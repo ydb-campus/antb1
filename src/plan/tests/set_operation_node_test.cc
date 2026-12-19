@@ -252,6 +252,68 @@ TEST(SetOperationNodeTest, EstimatesFollowTheFormula) {
             std::optional<int64_t>(40));
 }
 
+TEST(SetOperationNodeTest, MatchRequiresEveryDistinctIntersectionColumn) {
+  const auto set = Node(Over({In(0), In(1), Op(SetTermKind::kIntersect)}));
+  const auto first = Column(ColumnId{90}, "a");
+  const auto second = Column(ColumnId{91}, "b", LogicalType::kInteger);
+  const auto small = Column(ColumnId{51}, "small");
+  const auto large = Column(ColumnId{52}, "large", LogicalType::kInteger);
+  std::vector<JoinKey> keys{{.left = second, .right = large, .null_equal = true},
+                            {.left = first, .right = small}};
+  EXPECT_TRUE(MatchesDistinctIntersection(*set, keys, true));
+  EXPECT_FALSE(MatchesDistinctIntersection(*set, keys, false));
+  keys[0].right.type = LogicalType::kBigInt;
+  EXPECT_FALSE(MatchesDistinctIntersection(*set, keys, true));
+
+  // Two aliases of a single key cannot replace the other key.
+  const auto aliases = Node(
+      ProjectNode{.input = set, .columns = {first, first}, .ids = {ColumnId{95}, ColumnId{96}}});
+  keys = {{.left = small, .right = Column(ColumnId{95}, "x")},
+          {.left = small, .right = Column(ColumnId{96}, "y")}};
+  EXPECT_FALSE(MatchesDistinctIntersection(*aliases, keys, false));
+}
+
+TEST(SetOperationNodeTest, IntersectionBoundsTheBuildOfAnEnclosingSemiJoin) {
+  // No domain is known for either key, so the two 100-row inputs would otherwise
+  // give a 10,000-row lookup. Only a distinct full-key match caps it at 100.
+  const auto catalog = testing::MakeCatalog();
+  const auto check = [&](const std::string& op, const std::string& condition, BuildSide side) {
+    const auto plan = testing::BindSql(
+        "SELECT i32 FROM t WHERE i32 IN (SELECT a.i32 FROM t a JOIN "
+        "(SELECT s AS label, i32 AS k FROM (SELECT i32, s FROM t " +
+            op + " SELECT i32, s FROM t) pairs WHERE i32 IS NOT NULL) b ON " + condition + ")",
+        catalog);
+    ASSERT_TRUE(plan.ok()) << plan.status().ToString();
+    const auto* join = testing::FirstJoin(*plan);
+    ASSERT_NE(join, nullptr);
+    ASSERT_EQ(join->kind, JoinKind::kSemi);
+    EXPECT_EQ(EstimateRows(*join->right), side == BuildSide::kRight ? 100 : 10'000);
+    EXPECT_EQ(join->build, side);
+  };
+  check("INTERSECT", "a.i32 = b.k AND a.s = b.label", BuildSide::kRight);
+  check("INTERSECT ALL", "a.i32 = b.k AND a.s = b.label", BuildSide::kLeft);
+  check("INTERSECT", "a.i32 = b.k", BuildSide::kLeft);
+  check("INTERSECT", "a.i32 = b.k + 1 AND a.s = b.label", BuildSide::kLeft);
+}
+
+TEST(SetOperationNodeTest, IntersectionBoundsTheParentBuildInTheSameJoinBlock) {
+  auto catalog = testing::MakeCatalog();
+  ASSERT_TRUE(catalog.Register("wide", std::make_shared<FakeTable>(AllTypesSchema(), 500)).ok());
+  const auto plan = testing::BindSql(
+      "SELECT a.i32 FROM t a JOIN (SELECT i32 FROM t INTERSECT SELECT i32 FROM t) d "
+      "ON d.i32 = a.i32 JOIN wide w ON a.i64 = w.i64",
+      catalog, {.join_order = JoinOrderSearch::kDPccp});
+  ASSERT_TRUE(plan.ok()) << plan.status().ToString();
+  const auto* join = testing::FirstJoin(*plan);
+  ASSERT_NE(join, nullptr);
+  // Neither key has a domain. The parent would build on wide (500 rows) if it
+  // still costed the child at 10,000 rows after the full-key cap reduced it to 100.
+  const bool build_left = join->build == BuildSide::kLeft;
+  EXPECT_EQ(testing::ScannedTable(build_left ? *join->right : *join->left), "wide");
+  EXPECT_EQ(EstimateRows(build_left ? *join->left : *join->right), 100);
+  EXPECT_EQ(join->estimate, 50'000);
+}
+
 // Two identical set operations under a join: one group of the nodes themselves, keyed (exec
 // declines to hold it, being no aggregate), and nothing below them -- their scans repeat too, but
 // nothing below a set operation is collected (ADR 0039, as below a union).

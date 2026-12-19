@@ -133,10 +133,14 @@ Responsibilities:
   each decision. They follow the provisional plan through sharing trials, separately identifying
   blocked branches and branches left unvisited after fallback. The inventory never runs a search.
   See the [measurements](dphyp-comparison.md) and [benchmark counters](benchmarks.md#comparing-join-orders).
-  For a close hash-build decision in a fact-led join chain,
-  the binder can scan a small filtered dimension's key and predicate columns and compare the selected keys with
-  the fact row groups' footer ranges. Each bind allows up to 100,000 dimension rows and four dimension row groups
-  for this refinement ([ADR 0026](adr/0026-join-performance.md#bounded-build-side-refinement)).
+  In a fact-led join chain, the binder can refine a close hash-build decision or one that could reverse
+  because the dimension's key domain is wider than the fact's. It compares unique integer keys selected by
+  one to eight integer equalities with the fact row groups' footer ranges. The binder caches the selected
+  keys by table, field and sorted equality conditions. Each fact uses its own ranges. The read budget from
+  [ADR 0026](adr/0026-join-performance.md#bounded-build-side-refinement) remains 100,000 dimension rows and
+  four dimension row groups per bind. When a build changes, later joins use the revised row estimates.
+  An inner join matching the full tuple of an `INTERSECT DISTINCT` can produce at most one match per row
+  of the other input. The binder carries that bound through filters and direct column projections.
   The logical plan (`logical_plan.h`; a `Join` and a
   `DependentJoin` have two inputs, a `UnionAll` ([ADR 0036](adr/0036-union-all.md)) and a `SetOperation` ([ADR
   0039](adr/0039-set-operations.md)) one or more, every other node at most one), the join kinds and their table of

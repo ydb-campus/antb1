@@ -208,6 +208,19 @@ struct RowsOf {
 RowEstimates::RowEstimates(PlannerTrace* trace)
     : trace_(trace != nullptr && trace->WantsDecisions() ? trace : nullptr) {}
 
+std::shared_ptr<arrow::Buffer> RowEstimates::FindOverlap(const OverlapLookup& lookup) const {
+  for (const auto& [request, keys] : overlaps_) {
+    if (request == lookup) {
+      return keys;
+    }
+  }
+  return nullptr;
+}
+
+void RowEstimates::CacheOverlap(OverlapLookup lookup, std::shared_ptr<arrow::Buffer> keys) {
+  overlaps_.emplace_back(std::move(lookup), std::move(keys));
+}
+
 RowEstimates::OverlapScan RowEstimates::ReserveOverlapScan(int64_t rows, int64_t parts,
                                                            bool defer) {
   const auto decide = [&](OverlapScan result, std::string_view reason) {
@@ -636,6 +649,60 @@ std::optional<int64_t> RowEstimates::Rows(const LogicalNode& node) {
 
 std::optional<int64_t> EstimateRows(const LogicalNode& node, PlannerTrace* trace) {
   return RowEstimates{trace}.Rows(node);
+}
+
+bool MatchesDistinctIntersection(const LogicalNode& input, std::span<const JoinKey> keys,
+                                 bool left) {
+  // An INTERSECT row is unique on its whole tuple, including NULLs. Both ordinary
+  // and NULL-equal comparisons can match at most one such row. A projection can
+  // rename or reorder those keys, but a computed replacement can merge values.
+  const LogicalNode* node = &input;
+  std::vector<const ProjectNode*> projects;
+  for (;;) {
+    if (const auto* project = std::get_if<ProjectNode>(node)) {
+      projects.push_back(project);
+      node = project->input.get();
+    } else if (const auto* filter = std::get_if<FilterNode>(node)) {
+      node = filter->input.get();
+    } else {
+      break;
+    }
+  }
+  const auto* set = std::get_if<SetOperationNode>(node);
+  if (set == nullptr || set->formula.empty() ||
+      set->formula.back().kind != SetTermKind::kIntersect || set->ids.empty() ||
+      set->ids.size() > keys.size() || set->columns.empty() ||
+      set->columns.front().size() != set->ids.size()) {
+    return false;
+  }
+
+  // Follow the compared ids back to the set. Counting comparisons would let two
+  // aliases of the same column stand in for a missing key.
+  std::unordered_map<ColumnId, LogicalType> compared;
+  for (const JoinKey& key : keys) {
+    if (key.left.type == key.right.type) {
+      const auto& column = left ? key.left : key.right;
+      compared.emplace(column.id, column.type);
+    }
+  }
+  for (const ProjectNode* project : projects) {
+    std::unordered_map<ColumnId, LogicalType> sources;
+    for (std::size_t i = 0; i < project->ids.size(); ++i) {
+      const auto match = compared.find(project->ids[i]);
+      const auto& column = project->columns[i];
+      if (match != compared.end() && match->second == column.type && column.id != kNoColumnId) {
+        sources.emplace(column.id, column.type);
+      }
+    }
+    compared = std::move(sources);
+  }
+  for (std::size_t i = 0; i < set->ids.size(); ++i) {
+    const auto match = compared.find(set->ids[i]);
+    if (match == compared.end() || match->second != set->columns.front()[i].type) {
+      return false;
+    }
+  }
+  return true;
 }
 
 namespace {
