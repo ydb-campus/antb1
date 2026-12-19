@@ -45,6 +45,7 @@ class OperatorTrace {
                                                                     "PartTwoLevelAggregate",
                                                                     "PartAggregate",
                                                                     "ScalarAggregate",
+                                                                    "ParallelDecimalAverage",
                                                                     "GroupedFullJoinCounts",
                                                                     "PartGroupAggregate",
                                                                     "GroupAggregate",

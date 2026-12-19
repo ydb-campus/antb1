@@ -1905,7 +1905,12 @@ It shows what no logical plan holds, because the physical planner is what decide
   on the left, and the probe before the `HashBuild` when it builds on the right. A part pipeline still prepares
   the build on the operator that runs the pipeline. `--analyze` draws the same tree. The JSON profile still lists each
   `HashBuild` among the inputs of the operator that prepares it. No part pipeline goes through a `UnionAll`,
-  so each of its inputs runs its own parts and what reads the union runs on one thread (ADR 0036);
+  so each of its inputs runs its own parts and one thread reads the union (ADR 0036).
+- `ParallelDecimalAverage` for a single global `AVG` of a checked decimal arithmetic expression
+  over `UNION ALL`. Compute workers can sum and count each batch. The reader merges these partials
+  in order and divides once. The profile reports how many batches contributed partials in
+  `partial_batches`. When the declared precision and row count can no longer guarantee that every
+  prefix sum fits, the reader resumes checked addition in row order.
 - a `Scan` that applies predicates of the `Filter` above it while it reads: `, N pushed predicates`
   ([ADR 0020](adr/0020-filter-pushdown.md));
 - a `Scan` a dynamic join filter could be applied to ([ADR 0029](adr/0029-dynamic-join-filters.md)):

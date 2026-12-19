@@ -7,6 +7,7 @@
 #include <mutex>
 #include <optional>
 #include <unordered_map>
+#include <variant>
 #include <vector>
 
 #include <arrow/memory_pool.h>
@@ -19,6 +20,8 @@
 #include "antb1/exec/memory_budget.h"
 #include "antb1/exec/operator.h"
 #include "antb1/plan/logical_plan.h"
+
+#include "aggregate_set.h"
 
 namespace antb1::exec {
 
@@ -49,7 +52,10 @@ arrow::Result<Batch> ComputeBatch(const Batch& in, const std::vector<plan::ExprP
 // never on a worker.
 class ParallelComputeOperator final : public Operator {
  public:
-  ParallelComputeOperator(std::unique_ptr<Operator> input, std::vector<plan::ExprPtr> exprs);
+  // With an AVG of checked decimal arithmetic, workers can reduce their own
+  // computed batches. The consumer merges in order and divides only once.
+  ParallelComputeOperator(std::unique_ptr<Operator> input, std::vector<plan::ExprPtr> exprs,
+                          std::optional<plan::AggregateCall> average = std::nullopt);
   ~ParallelComputeOperator() override;
   ParallelComputeOperator(const ParallelComputeOperator&) = delete;
   ParallelComputeOperator& operator=(const ParallelComputeOperator&) = delete;
@@ -57,9 +63,13 @@ class ParallelComputeOperator final : public Operator {
   ParallelComputeOperator& operator=(ParallelComputeOperator&&) = delete;
 
   [[nodiscard]] const std::shared_ptr<arrow::Schema>& output_schema() const override {
-    return shared_->schema;
+    return output_schema_;
   }
-  void SetMayStopEarly() override { input_->SetMayStopEarly(); }
+  void SetMayStopEarly() override {
+    if (shared_->aggregates.empty()) {
+      input_->SetMayStopEarly();
+    }
+  }
   arrow::Status Open(ExecContext& ctx) override;
   arrow::Result<Batch> Next() override;
   arrow::Status Close() override;
@@ -68,25 +78,30 @@ class ParallelComputeOperator final : public Operator {
   [[nodiscard]] std::size_t window() const { return window_; }
 
  private:
+  using Output = std::variant<Batch, AggregateSet>;
+  arrow::Result<Output> NextComputed();
+
   // What the tasks share with the operator; it outlives the operator if it has to.
   struct Shared {
     std::vector<plan::ExprPtr> exprs;
     std::shared_ptr<arrow::Schema> schema;
     std::mutex mutex;
-    std::unordered_map<int64_t, arrow::Result<Batch>> slots;  // computed, not yet taken
+    std::vector<plan::AggregateCall> aggregates;
+    std::unordered_map<int64_t, arrow::Result<Output>> slots;  // computed, not yet taken
 
     // Computes `batch`; a std::bad_alloc is an OutOfMemory status.
-    arrow::Result<Batch> Compute(const Batch& batch, arrow::MemoryPool* pool) const;
+    arrow::Result<Output> Compute(const Batch& batch, arrow::MemoryPool* pool, bool reduce) const;
     // Computes batch `id` on a worker and leaves its result in a slot, so that the worker's
     // copy of the task holds neither the input nor the result once the future completes.
-    void ComputeIntoSlot(int64_t id, Batch batch, arrow::MemoryPool* pool);
-    arrow::Result<Batch> TakeSlot(int64_t id);
+    void ComputeIntoSlot(int64_t id, Batch batch, arrow::MemoryPool* pool, bool reduce);
+    arrow::Result<Output> TakeSlot(int64_t id);
   };
 
   // An input batch read ahead, until its result is taken (kept to compute it again).
   struct Entry {
     int64_t id = 0;
     Batch input;
+    bool reduce = false;
     std::optional<arrow::Future<>> done;  // empty: not submitted
   };
 
@@ -99,6 +114,9 @@ class ParallelComputeOperator final : public Operator {
 
   std::unique_ptr<Operator> input_;
   std::shared_ptr<Shared> shared_;
+  std::shared_ptr<arrow::Schema> output_schema_;
+  int64_t safe_rows_left_ = 0;
+  bool finalized_ = false;
   arrow::MemoryPool* pool_ = arrow::default_memory_pool();
   arrow::internal::Executor* executor_ = nullptr;
   const MemoryBudget* budget_ = nullptr;

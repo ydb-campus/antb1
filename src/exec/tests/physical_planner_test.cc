@@ -2740,6 +2740,118 @@ TEST_F(PhysicalPlannerTest, AUnionAllFeedsEveryConsumer) {
   EXPECT_EQ((*profiled)->num_rows(), 14);
 }
 
+TEST_F(PhysicalPlannerTest, DecimalAverageOverAUnionMergesSumsAndCounts) {
+  const auto amount = LogicalType::Decimal(19, 2);
+  struct Rows {
+    std::vector<std::optional<std::string>> amounts;
+    std::vector<std::optional<std::string>> factors;
+  };
+  const auto average = [&](LogicalType factor, LogicalType result, const Rows& first,
+                           const Rows& second) {
+    const auto schema = arrow::schema(
+        {arrow::field("a", plan::ToArrow(amount)), arrow::field("b", plan::ToArrow(factor))});
+    const auto scan = [&](const Rows& rows, std::vector<int> fields) {
+      arrow::RecordBatchVector batches;
+      if (!rows.amounts.empty()) {
+        const auto a = testing::Decimals(amount, rows.amounts);
+        batches.push_back(arrow::RecordBatch::Make(schema, a->length(),
+                                                   {a, testing::Decimals(factor, rows.factors)}));
+      }
+      return Node(plan::ScanNode{.table = std::make_shared<MemoryTable>(schema, std::move(batches)),
+                                 .fields = std::move(fields)});
+    };
+    const auto inputs =
+        Node(plan::UnionAllNode{.inputs = {scan(first, {0, 1}), scan(second, {1, 0})},
+                                .columns = {{Column(0, "a", amount), Column(1, "b", factor)},
+                                            {Column(1, "a", amount), Column(0, "b", factor)}}});
+    const auto expr = std::make_shared<const plan::Expr>(plan::Expr{
+        .node = plan::ArithExpr{.op = result == LogicalType::kDouble ? plan::ArithOp::kDivide
+                                                                     : plan::ArithOp::kMultiply,
+                                .left = std::make_shared<const plan::Expr>(plan::Expr{
+                                    .node = plan::ColumnExpr{.index = 0}, .type = amount}),
+                                .right = std::make_shared<const plan::Expr>(plan::Expr{
+                                    .node = plan::ColumnExpr{.index = 1}, .type = factor})},
+        .type = result,
+        .name = "value"});
+    return PlanOf(
+        Node(plan::AggregateNode{.input = Node(plan::ComputeNode{.input = inputs, .exprs = {expr}}),
+                                 .aggregates = {{.kind = plan::AggKind::kAvg,
+                                                 .arg = Column(2, "value", result),
+                                                 .type = LogicalType::kDouble}}}));
+  };
+  // Exercise the worker path on the test thread, with two batches in flight.
+  class InlineExecutor final : public arrow::internal::Executor {
+   public:
+    int GetCapacity() override { return 2; }
+
+   protected:
+    arrow::Status SpawnReal(arrow::internal::TaskHints /*hints*/,
+                            arrow::internal::FnOnce<void()> task, arrow::StopToken /*stop_token*/,
+                            StopCallback&& /*stop_callback*/) override {
+      std::move(task)();
+      return arrow::Status::OK();
+    }
+  };
+  InlineExecutor executor;
+  const ExecContext serial{.batch_size = 1};
+  const ExecContext workers{.batch_size = 3, .executor = &executor, .threads = 2};
+  const auto check = [&](const plan::LogicalPlan& plan, std::optional<double> expected,
+                         std::optional<int64_t> partial_batches) {
+    ProfileNode profile;
+    auto op = BuildPhysicalPlan(plan, &profile);
+    ASSERT_TRUE(op.ok()) << op.status();
+    ASSERT_EQ(profile.name(), partial_batches ? "ParallelDecimalAverage" : "ScalarAggregate");
+    if (partial_batches) {
+      ASSERT_EQ(profile.children().size(), 1U);
+      const auto* inputs = profile.children()[0];
+      EXPECT_EQ(inputs->name(), "UnionAll");
+      EXPECT_EQ(inputs->children().size(), 2U);
+    }
+    const auto values = testing::ArrayOf<arrow::DoubleBuilder>(
+        arrow::float64(), std::vector<std::optional<double>>{expected});
+    for (const auto* ctx : {&serial, &workers}) {
+      SCOPED_TRACE(ctx->batch_size);
+      const auto table = Drain(**op, *ctx);
+      ASSERT_TRUE(table.ok()) << table.status();
+      ASSERT_EQ((*table)->num_rows(), 1);
+      ASSERT_EQ((*table)->num_columns(), 1);
+      EXPECT_TRUE((*table)->column(0)->chunk(0)->Equals(values));
+      if (partial_batches) {
+        const auto metrics = profile.metrics();
+        const auto found = std::ranges::find(metrics, "partial_batches", &ProfileMetric::name);
+        ASSERT_NE(found, metrics.end());
+        EXPECT_EQ(found->value, ctx == &serial ? 0 : *partial_batches);
+      }
+    }
+  };
+
+  const auto factor = LogicalType::Decimal(7, 0);
+  const auto product = LogicalType::Decimal(26, 2);
+  const Rows first{.amounts = {"100", "400", std::nullopt, "250", "300"},
+                   .factors = {"2", "2", "2", "2", std::nullopt}};
+  const Rows second{.amounts = {"-800"}, .factors = {"2"}};
+  // The non-NULL products are 2, 8, 5 and -16. Division returns DOUBLE and stays scalar.
+  check(average(factor, product, first, second), -0.25, 3);
+  check(average(factor, product, {}, {}), std::nullopt, 0);
+  check(average(factor, LogicalType::kDouble, first, second), -0.0625, std::nullopt);
+
+  // Two positive products overflow Int128. With a negative first row the running sum fits,
+  // even though a partial sum of the next batch alone would overflow.
+  const auto wide = LogicalType::Decimal(19, 0);
+  const auto total = LogicalType::Decimal(38, 2);
+  const std::string x = "9500000000000000000";
+  const Rows negative{.amounts = {"-" + x}, .factors = {x}};
+  const Rows positive{.amounts = {x}, .factors = {x}};
+  check(average(wide, total, negative, {.amounts = {x, x, "-" + x}, .factors = {x, x, x}}), 0.0, 1);
+  const auto overflow =
+      average(wide, total, positive, {.amounts = {x, "-" + x, "-" + x}, .factors = {x, x, x}});
+  auto op = BuildPhysicalPlan(overflow);
+  ASSERT_TRUE(op.ok()) << op.status();
+  const auto table = Drain(**op, workers);
+  ASSERT_TRUE(table.status().IsExecutionError()) << table.status();
+  EXPECT_NE(table.status().message().find("AVG overflow"), std::string::npos);
+}
+
 // What a correct plan never holds is Invalid, never unsupported: a union without inputs, a column
 // list missing, a column outside its input or of another type than the union's.
 TEST_F(PhysicalPlannerTest, MalformedUnionsAreInvalidNotUnsupported) {

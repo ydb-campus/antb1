@@ -1608,6 +1608,23 @@ OperatorResult BuildSharedCandidateChain(const std::vector<const plan::JoinNode*
       std::move(sink), std::vector<std::shared_ptr<JoinBuild>>{std::move(shared)});
 }
 
+// UNION ALL delivers mapped batches in branch order. Reduce the appended
+// column on its compute worker while it is hot. Arithmetic checks its output
+// precision, which bounds the partial sums. A raw DECIMAL can exceed its width.
+bool CanAverageUnionBatches(const plan::AggregateNode& node, const plan::ComputeNode& compute) {
+  const auto* branches = std::get_if<plan::UnionAllNode>(compute.input.get());
+  if (branches == nullptr || branches->columns.empty() || compute.exprs.size() != 1 ||
+      node.aggregates.size() != 1) {
+    return false;
+  }
+  const auto& call = node.aggregates.front();
+  const auto& expr = *compute.exprs.front();
+  return call.kind == plan::AggKind::kAvg && call.arg &&
+         std::cmp_equal(call.arg->index, branches->columns.front().size()) &&
+         call.arg->type == expr.type && expr.type == plan::LogicalType::kDecimal &&
+         std::holds_alternative<plan::ArithExpr>(expr.node);
+}
+
 // The column every call counts distinctly, when every call is COUNT(DISTINCT) of the same column.
 // A global aggregation of only such calls is planned as a GROUP BY of that column, which merges in
 // parallel (partitioned); other aggregations with COUNT(DISTINCT) run in two levels
@@ -3362,6 +3379,14 @@ struct Builder {
   OperatorResult operator()(const plan::AggregateNode& node) const {
     if (!part) {
       const auto* compute = std::get_if<plan::ComputeNode>(node.input.get());
+      if (compute != nullptr && CanAverageUnionBatches(node, *compute)) {
+        const auto& call = node.aggregates.front();
+        TraceChoice(slot, "physical", "aggregate_path", plan::TraceOutcome::kApplied,
+                    "decimal_batch_average", {{"width", compute->exprs.front()->type.width()}});
+        Name("ParallelDecimalAverage");
+        ARROW_ASSIGN_OR_RAISE(auto input, Build(compute->input, std::nullopt, Input()));
+        return std::make_unique<ParallelComputeOperator>(std::move(input), compute->exprs, call);
+      }
       const auto* join =
           compute != nullptr ? std::get_if<plan::JoinNode>(compute->input.get()) : nullptr;
       if (join != nullptr) {
