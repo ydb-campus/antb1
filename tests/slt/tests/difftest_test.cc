@@ -318,7 +318,9 @@ TEST(RunDiff, KnobDrawsReplayTheSameSqlAndSettingsAcrossShardsAndOnly) {
   const auto sets = DiffOptions{.count = 8}.KnobSets(gen);
   constexpr auto kProbe = KnobId::kProbeRowFilter;
   constexpr auto kCount = KnobId::kMetadataCount;
-  ASSERT_EQ(sets, (std::vector<std::vector<KnobId>>{{kProbe}, {kCount}, {kProbe, kCount}}));
+  constexpr auto kShared = KnobId::kSharedSubplans;
+  ASSERT_EQ(sets, (std::vector<std::vector<KnobId>>{
+                      {kProbe}, {kCount}, {kShared}, {kProbe, kCount, kShared}}));
   std::vector<std::size_t> draws;
   std::vector<std::string> statements;
   std::vector<KnobVariant> variants;
@@ -344,7 +346,7 @@ TEST(RunDiff, KnobDrawsReplayTheSameSqlAndSettingsAcrossShardsAndOnly) {
     return result;
   };
   const DiffRun all = run({.count = 8});
-  ASSERT_EQ(draws, (std::vector<std::size_t>{2, 2, 2, 1, 2, 1, 0, 2}));
+  ASSERT_EQ(draws, (std::vector<std::size_t>{2, 1, 3, 1, 0, 2, 1, 0}));
   ASSERT_EQ(statements.size(), 8U);
   for (std::size_t i = 0; i < statements.size(); ++i) {
     EXPECT_EQ(statements[i], gen.Generate(i).sql);
@@ -353,17 +355,17 @@ TEST(RunDiff, KnobDrawsReplayTheSameSqlAndSettingsAcrossShardsAndOnly) {
     EXPECT_EQ(selected.front(), sets[draws[i]]);
   }
   EXPECT_TRUE(
-      all.out.contains("knob replays=8 (applied/requested) probe_row_filter=0/6 "
-                       "metadata_count=7/7 (first case 0)"))
+      all.out.contains("knob replays=8 (applied/requested) probe_row_filter=0/3 "
+                       "metadata_count=4/4 (first case 1) shared_subplans=0/3"))
       << all.out;
   run({.count = 8, .shard_index = 0, .shard_count = 2});
-  EXPECT_EQ(draws, (std::vector<std::size_t>{2, 2, 2, 0}));
-  run({.only = 6, .shard_index = 1, .shard_count = 2});
-  EXPECT_EQ(draws, (std::vector<std::size_t>{0}));
-  EXPECT_EQ(statements, (std::vector<std::string>{gen.Generate(6).sql}));
+  EXPECT_EQ(draws, (std::vector<std::size_t>{2, 3, 0, 1}));
+  run({.only = 2, .shard_index = 1, .shard_count = 2});
+  EXPECT_EQ(draws, (std::vector<std::size_t>{3}));
+  EXPECT_EQ(statements, (std::vector<std::string>{gen.Generate(2).sql}));
   const auto other = QueryGenerator::Make(Tables(), 7, gen.options());
   ASSERT_TRUE(other.has_value());
-  EXPECT_EQ(other->KnobVariantIndex(6, sets.size()), 2U);
+  EXPECT_EQ(other->KnobVariantIndex(2, sets.size()), 1U);
 }
 
 TEST(RunDiff, SingleCaseReplayIncludesTheLargestIndex) {

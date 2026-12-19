@@ -191,7 +191,7 @@ ClickBench runner check the same way (`CompareQueryAnswers`). The column types m
 
 `pixi run diff-random` passes `--perturb-knobs` to `antb1-slt diff` by default. After a successful
 oracle comparison, the harness runs the same SQL in one extra antb1 configuration selected by
-seed and original case index. It disables one global switch or both together
+seed and original case index. It disables one global switch or all switches together
 ([ADR 0031](../../docs/adr/0031-runtime-knobs.md#k5-implementation)).
 The harness compares the antb1 answers byte for byte before sorting, including NULLs and type names.
 This keeps DuckDB's tie and tolerance rules separate. The failure line identifies the settings.

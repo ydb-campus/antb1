@@ -383,9 +383,10 @@ TEST_F(CliTest, KnobsStrictWithholdsOutputAndPreservesOriginalSqlErrors) {
 }
 
 TEST_F(CliTest, KnobsRejectInvalidSettingsAndNonExecutingExplain) {
-  for (const auto* setting : {"secret_knob=off", "probe_row_filter=secret_value",
-                              "probe_row_filter@secret_selector=auto", "probe_row_filter=auto",
-                              "[probe_row_filter@Join:v2:00000000000000000000000000000000=off]"}) {
+  for (const auto* setting :
+       {"secret_knob=off", "probe_row_filter=secret_value", "probe_row_filter@secret_selector=auto",
+        "probe_row_filter=auto", "[probe_row_filter@Join:v2:00000000000000000000000000000000=off]",
+        "shared_subplans@Join:v1:0123456789abcdef0123456789abcdef=off"}) {
     const auto run =
         Invoke({"query", "-c", "SELECT COUNT(*) FROM t", "--table", "t=" + path_, "--format",
                 "json", "--set", "probe_row_filter=off", "--set", setting});
@@ -393,6 +394,7 @@ TEST_F(CliTest, KnobsRejectInvalidSettingsAndNonExecutingExplain) {
     EXPECT_TRUE(run.out.empty());
     EXPECT_TRUE(run.err.starts_with(R"({"error":{"kind":"usage")")) << run.err;
     EXPECT_FALSE(run.err.contains("secret"));
+    EXPECT_FALSE(run.err.contains(":v1:"));
     EXPECT_EQ(std::ranges::count(run.err, '\n'), 1);
   }
   // An extra argument is a CLI syntax error. Its diagnostic must not echo the raw selector.
@@ -408,11 +410,13 @@ TEST_F(CliTest, KnobsRejectInvalidSettingsAndNonExecutingExplain) {
   EXPECT_EQ(missing.code, kExitUsage);
   EXPECT_TRUE(missing.err.starts_with(R"({"error":{"kind":"usage")")) << missing.err;
   for (const auto* option : {"--physical", "--addresses", "--analyze=false", "--knobs-strict"}) {
-    const auto run = Invoke({"explain", "-c", "SELECT COUNT(*) FROM t", "--table", "t=" + path_,
-                             option, "--set", "probe_row_filter=off"});
-    EXPECT_EQ(run.code, kExitUsage);
-    EXPECT_TRUE(run.out.empty());
-    EXPECT_TRUE(run.err.contains("--analyze"));
+    for (const auto* setting : {"probe_row_filter=off", "shared_subplans=off"}) {
+      const auto run = Invoke({"explain", "-c", "SELECT COUNT(*) FROM t", "--table", "t=" + path_,
+                               option, "--set", setting});
+      EXPECT_EQ(run.code, kExitUsage);
+      EXPECT_TRUE(run.out.empty());
+      EXPECT_TRUE(run.err.contains("--analyze"));
+    }
   }
   EXPECT_EQ(
       Invoke({"explain", "--knobs-strict", "-c", "SELECT COUNT(*) FROM t", "--table", "t=" + path_})
@@ -536,6 +540,10 @@ TEST_F(CliTest, PlannerAndExecutionKnobsReportOriginalOrdinalsAndSeparateRuns) {
       R"({"setting":2,"knob":"metadata_count","scope":"global","outcome":"applied",)"
       R"("disposition":"retained","site":"CountStarToRowCount","attempt":1,"trial":0,)"
       R"("run":0,"warning":false})";
+  const std::string sharing =
+      R"({"setting":3,"knob":"shared_subplans","scope":"global","outcome":"unread",)"
+      R"("disposition":"retained","site":"MaterializableSubPlans","attempt":1,"trial":0,)"
+      R"("run":1,"warning":true})";
   for (const bool analyze : {false, true}) {
     std::vector<std::string> args{analyze ? "explain" : "query",
                                   "--table",
@@ -547,7 +555,9 @@ TEST_F(CliTest, PlannerAndExecutionKnobsReportOriginalOrdinalsAndSeparateRuns) {
                                   "--set",
                                   "probe_row_filter=off",
                                   "--set",
-                                  "metadata_count=off"};
+                                  "metadata_count=off",
+                                  "--set",
+                                  "shared_subplans=off"};
     if (analyze) {
       args.emplace_back("--analyze");
     }
@@ -561,6 +571,7 @@ TEST_F(CliTest, PlannerAndExecutionKnobsReportOriginalOrdinalsAndSeparateRuns) {
     EXPECT_TRUE(result.err.starts_with(R"({"knobs":[)"));
     EXPECT_TRUE(result.err.contains(execution)) << result.err;
     EXPECT_TRUE(result.err.contains(planner)) << result.err;
+    EXPECT_TRUE(result.err.contains(sharing)) << result.err;
     EXPECT_EQ(std::ranges::count(result.err, '\n'), 1);
     args.emplace_back("--knobs-strict");
     const auto strict = Invoke(args);

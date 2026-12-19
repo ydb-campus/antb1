@@ -231,10 +231,10 @@ void AddJoinOrderOption(CLI::App* cmd, Inputs& in) {
 
 void AddKnobOptions(CLI::App* cmd, Inputs& in) {
   std::string help =
-      "Set metadata_count (aggregate) or probe_row_filter (join) to auto or off, globally "
-      "or by selector (repeatable)";
+      "Set metadata_count (global or aggregate), probe_row_filter (global or join) "
+      "or shared_subplans (global only) to auto or off (repeatable)";
   if (cmd->get_name() == "explain") {
-    help += ". Execution settings require --analyze";
+    help += ". probe_row_filter and shared_subplans require --analyze";
   }
   // One raw setting per flag. Pass missing values to the same parser as malformed settings,
   // so CLI11 neither consumes the next flag nor bypasses the JSON usage error.

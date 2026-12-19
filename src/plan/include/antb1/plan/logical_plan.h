@@ -716,10 +716,18 @@ std::vector<bool> SetCounted(const std::vector<SetTerm>& formula, std::size_t in
 // The formula as EXPLAIN writes it: `0 UNION (1 INTERSECT 2)`.
 std::string SetFormulaText(const std::vector<SetTerm>& formula);
 
+// ADR 0031. Materialization is a decision for a whole set of readers. Only the execution
+// copy carries this policy, shared by its guarded alternatives within the same drain.
+struct SharedSubplansBinding {
+  bool disabled = false;
+  std::shared_ptr<std::atomic<bool>> read;
+};
+
 struct LogicalPlan {
   LogicalNodePtr root;
   // Result columns of root: names (aliases applied), types and ids (OutputIds(*root)).
   std::vector<OutputColumn> output;
+  SharedSubplansBinding shared_subplans{};
 };
 
 // "Scan", "Filter", "Compute", "Project", "Aggregate", "GroupAggregate", "Sort", "Limit",

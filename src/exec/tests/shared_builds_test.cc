@@ -3347,6 +3347,17 @@ TEST_F(SharedBuildsTest, SharesASelectiveJoinAcrossOrderedAggregateBranches) {
   EXPECT_EQ(MetricSum(profile, "shared_rows"), 3);
   EXPECT_EQ(MetricSum(profile, "shared_fallbacks"), 0);
 
+  auto unshared = *optimized;
+  unshared.shared_subplans = {.disabled = true, .read = std::make_shared<std::atomic<bool>>(false)};
+  ProfileNode disabled;
+  const auto independent = RunPeriods(unshared, disabled, budget);
+  ASSERT_TRUE(independent.ok()) << independent.status();
+  EXPECT_TRUE(unshared.shared_subplans.read->load());
+  EXPECT_TRUE((*independent)->Equals(**shared));
+  EXPECT_NE(disabled.name(), "SharedJoinedInput");
+  EXPECT_EQ(MetricSum(disabled, "shared_rows"), 0);
+  EXPECT_EQ(fact->scanned_parts().size(), 9U);
+
   ProfileNode ordinary;
   const auto control = RunPeriods(*control_plan, ordinary, budget);
   ASSERT_TRUE(control.ok()) << control.status();

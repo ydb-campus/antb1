@@ -5235,11 +5235,46 @@ OperatorResult BuildUnconditionalPlan(const plan::LogicalPlan& plan, ProfileNode
   return builds;
 }
 
+// Look for viable groups under both policies. An empty search is not a knob read. A
+// subsequent guard or cost decline does not undo the decision to try materialization.
+bool SharingDisabled(const plan::LogicalPlan& plan, std::size_t groups, ProfileNode* profile,
+                     plan::PlannerTrace* trace) {
+  const auto& policy = plan.shared_subplans;
+  if (groups == 0) {
+    return false;
+  }
+  if (policy.read) {
+    policy.read->store(true, std::memory_order_relaxed);
+  }
+  if (!policy.disabled) {
+    return false;
+  }
+  if (trace != nullptr) {
+    trace->Decision("physical", "materialize", plan::TraceOutcome::kSkipped, "knob_disabled",
+                    {{"groups", groups}});
+  } else {
+    TraceChoice(profile, "physical", "materialize", plan::TraceOutcome::kSkipped, "knob_disabled",
+                {{"groups", groups}});
+  }
+  return true;
+}
+
+OperatorResult BuildDimensionPlan(const plan::LogicalPlan& plan, ProfileNode* profile,
+                                  plan::PlannerTrace* trace) {
+  auto groups = plan::MaterializableSubPlans(plan, /*share_filtered_groups=*/true, nullptr, trace);
+  if (SharingDisabled(plan, groups.size(), profile, trace)) {
+    groups.clear();
+  }
+  return BuildUnconditionalPlan(plan, profile, groups, SharedPlanGuard::kNone, {}, trace);
+}
+
 OperatorResult BuildIndependentGroups(const plan::LogicalPlan& plan, ProfileNode* profile,
                                       plan::PlannerTrace* trace) {
-  return BuildUnconditionalPlan(plan, profile,
-                                plan::MaterializableIndependentSubPlans(plan, {}, true, trace),
-                                SharedPlanGuard::kNone, {}, trace);
+  auto groups = plan::MaterializableIndependentSubPlans(plan, {}, true, trace);
+  if (SharingDisabled(plan, groups.size(), profile, trace)) {
+    groups.clear();
+  }
+  return BuildUnconditionalPlan(plan, profile, groups, SharedPlanGuard::kNone, {}, trace);
 }
 
 }  // namespace
@@ -5264,15 +5299,9 @@ arrow::Result<std::unique_ptr<Operator>> BuildPhysicalPlan(const plan::LogicalPl
     candidate("deferred_dimension", 0);
     // Sharing differently filtered aggregates may change group emission order. Only the
     // dimension candidate has proved that its fully ordered output can be buffered and retried.
-    const auto guarded = [](const plan::LogicalPlan& p, ProfileNode* slot,
-                            plan::PlannerTrace* recorder) {
-      return BuildUnconditionalPlan(
-          p, slot,
-          plan::MaterializableSubPlans(p, /*share_filtered_groups=*/true, nullptr, recorder),
-          SharedPlanGuard::kNone, {}, recorder);
-    };
+    dimension->shared_subplans = plan.shared_subplans;
     return MakeDeferredDimensionJoin(std::move(*dimension), plan, profile, BuildIndependentGroups,
-                                     guarded, trace);
+                                     BuildDimensionPlan, trace);
   }
   if (trace != nullptr) {
     trace->Decision("physical", "guard_refusal", plan::TraceOutcome::kRejected,
@@ -5281,6 +5310,11 @@ arrow::Result<std::unique_ptr<Operator>> BuildPhysicalPlan(const plan::LogicalPl
   std::vector<plan::SharedSubPlan> deferred_windows;
   const auto groups =
       plan::MaterializableSubPlans(plan, /*share_filtered_groups=*/false, &deferred_windows, trace);
+  if (SharingDisabled(plan, groups.size(), profile, trace)) {
+    // Both sharing guards and deferred windows require an admitted producer.
+    candidate("none", 0);
+    return BuildUnconditionalPlan(plan, profile, {}, SharedPlanGuard::kNone, {}, trace);
+  }
   if (std::ranges::any_of(groups,
                           [](const auto& group) { return group.combined_producer != nullptr; })) {
     const bool require_unique_order = std::ranges::any_of(groups, [](const auto& group) {

@@ -401,6 +401,82 @@ class ProbeRowFilterTest : public SessionTest {
     check(name + "@" + input->stable_id + "=auto", true);
     check(name + "@" + input->stable_id + "=off", false);
   }
+
+  void CheckSharedSubplans(const KnobDescriptor& knob) const {
+    // Cross the real sharing threshold with a single repeated buffer. Part statistics
+    // prune all but the last group, keeping the actual scan tiny even under sanitizers.
+    constexpr int64_t kRows = 100'000;
+    arrow::ArrayVector chunks(
+        100, arrow::MakeArrayFromScalar(arrow::Int64Scalar(-1), kRows).ValueOrDie());
+    chunks.push_back(arrow::MakeArrayFromScalar(arrow::Int64Scalar(7), 3).ValueOrDie());
+    const auto table =
+        arrow::Table::Make(arrow::schema({arrow::field("k", arrow::int64())}),
+                           {std::make_shared<arrow::ChunkedArray>(std::move(chunks))});
+    const auto path = (dir_ / "groups.parquet").string();
+    const auto out = arrow::io::FileOutputStream::Open(path).ValueOrDie();
+    ASSERT_TRUE(parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), out, kRows).ok());
+    ASSERT_TRUE(out->Close().ok());
+    constexpr std::string_view kSql =
+        "WITH g AS (SELECT k, COUNT(*) AS n FROM facts WHERE k>0 GROUP BY k) "
+        "SELECT n FROM g UNION ALL SELECT n FROM g UNION ALL "
+        "SELECT p.k FROM probe p JOIN dim d ON p.k=d.k";
+    const auto control = Open();
+    ASSERT_TRUE(control->RegisterParquet("facts", {path}).ok());
+    const auto logical = control->Explain(kSql, nullptr, true).ValueOrDie();
+    const auto baseline = control->Execute(kSql);
+    ASSERT_TRUE(baseline.ok()) << baseline.status();
+    const auto answer = FormatResult(*baseline, OutputFormat::kJson).ValueOrDie();
+    const auto normal = control->ExplainAnalyze(kSql);
+    ASSERT_TRUE(normal.ok()) << normal.status();
+    EXPECT_EQ(Metric(*normal->root, "shared_rows"), 1);
+    const auto single = Open({std::string(knob.name) + "=off"}, true);
+    ASSERT_TRUE(single->RegisterParquet("facts", {path}).ok());
+    const auto independent = single->ExplainAnalyze(kSql);
+    ASSERT_TRUE(independent.ok()) << independent.status();
+    EXPECT_EQ(Metric(*independent->root, "shared_rows"), 0);
+    const auto recomputed = single->Execute(kSql);
+    ASSERT_TRUE(recomputed.ok()) << recomputed.status();
+    EXPECT_EQ(FormatResult(*recomputed, OutputFormat::kJson).ValueOrDie(), answer);
+    for (const bool share : {true, false}) {
+      for (const bool filter : {true, false}) {
+        SCOPED_TRACE(std::format("share={} filter={}", share, filter));
+        auto session = Open({filter ? "probe_row_filter=auto" : "probe_row_filter=off",
+                             std::string(knob.name) + (share ? "=auto" : "=off")},
+                            true);
+        ASSERT_TRUE(session->RegisterParquet("facts", {path}).ok());
+        EXPECT_EQ(session->Explain(kSql, nullptr, true).ValueOrDie(), logical);
+        const auto verify = [&] {
+          const auto& report = session->knob_report();
+          ASSERT_EQ(report.evaluations.size(), 2U);
+          EXPECT_EQ(report.evaluations[0].id, knob.id);
+          EXPECT_EQ(report.evaluations[0].setting, 1U);
+          EXPECT_EQ(report.evaluations[1].id, KnobId::kProbeRowFilter);
+          for (const auto& evaluation : report.evaluations) {
+            EXPECT_EQ(evaluation.run, 1U);
+            EXPECT_TRUE(evaluation.retained);
+            EXPECT_EQ(evaluation.outcome, KnobOutcome::kApplied);
+          }
+        };
+        const auto result = session->Execute(kSql);
+        ASSERT_TRUE(result.ok()) << result.status();
+        EXPECT_EQ(FormatResult(*result, OutputFormat::kJson).ValueOrDie(), answer);
+        verify();
+        SessionTrace sink;
+        plan::PlannerTrace trace(sink);
+        const auto profile = session->ExplainAnalyze(kSql, &trace);
+        ASSERT_TRUE(profile.ok()) << profile.status();
+        verify();
+        EXPECT_EQ(Metric(*profile->root, "shared_rows"), share ? 1 : 0);
+        EXPECT_EQ(Metric(*profile->root, "key_filter"), filter ? 1 : 0);
+        EXPECT_EQ(sink.Has("physical", "materialize", "knob_disabled"), !share);
+        // The next drain has the same settings but no viable producer.
+        EXPECT_TRUE(session->Execute(kOne).status().IsInvalid());
+        EXPECT_TRUE(session->knob_report().strict_failure);
+        ASSERT_EQ(session->knob_report().evaluations.size(), 2U);
+        EXPECT_EQ(session->knob_report().evaluations[0].outcome, KnobOutcome::kUnread);
+      }
+    }
+  }
 };
 
 TEST_F(ProbeRowFilterTest, EachRegisteredKnobChangesWorkAndPreservesResultsAndSelectors) {
@@ -429,6 +505,10 @@ TEST_F(ProbeRowFilterTest, EachRegisteredKnobChangesWorkAndPreservesResultsAndSe
     SCOPED_TRACE(knob.name);
     if (knob.id == KnobId::kMetadataCount) {
       CheckMetadataCount(knob);
+      continue;
+    }
+    if (knob.id == KnobId::kSharedSubplans) {
+      CheckSharedSubplans(knob);
       continue;
     }
     ASSERT_EQ(knob.id, KnobId::kProbeRowFilter) << "Add an execution witness for the new knob";
