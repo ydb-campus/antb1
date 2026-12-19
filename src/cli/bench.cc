@@ -287,6 +287,9 @@ int RunBench(engine::Session& session, const BenchSettings& settings, BenchRepor
         if (!output.Close()) {
           err << "antb1: io error: cannot write planner trace\n";
         }
+        if (knobs.strict_failure && first_failure) {
+          return ExitCodeFor(*first_failure);
+        }
         return knobs.usage_error ? kExitUsage : kExitQueryError;
       }
       if (answer.ok()) {

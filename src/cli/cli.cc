@@ -607,6 +607,14 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
   try {
     app.parse(static_cast<int>(argv.size()), argv.data());
   } catch (const CLI::ParseError& e) {
+    // CLI11 includes unconsumed arguments verbatim. A missing second --set or a space in
+    // a selector can put private addresses there. Keep help and ordinary errors unchanged.
+    if (e.get_exit_code() != 0 && std::ranges::any_of(args, [](std::string_view arg) {
+          return arg == "--set" || arg.starts_with("--set=");
+        })) {
+      err << "antb1: usage error: invalid arguments, pass one name[@selector]=value per --set\n";
+      return kExitUsage;
+    }
     const int code = app.exit(e, out, err);
     return code == 0 ? kExitOk : kExitUsage;
   }

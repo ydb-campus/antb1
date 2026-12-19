@@ -131,6 +131,11 @@ arrow::Result<plan::LogicalPlan> RunKnobs::Bind(const plan::LogicalPlan& chosen,
       continue;
     }
     const auto& setting = settings[evaluation.setting];
+    // A selector of another kind cannot be an owner, even if it matches several paths.
+    if (!setting.selector.starts_with("Join:")) {
+      evaluation.outcome = KnobOutcome::kUnresolved;
+      continue;
+    }
     if (!addresses) {
       addresses.emplace(chosen.root);
     }

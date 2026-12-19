@@ -350,6 +350,11 @@ The `result` timings are plain fixed-point seconds. The exit code is 0 when ever
 such failure, after the JSON is written. An unreadable query file, a table that cannot be registered or a page cache
 that cannot be dropped stop the run (exit code 3).
 
+With [runtime knobs](sql-subset.md#runtime-knobs), each query and try reports its evaluations on
+stderr. The measured interval includes resolution and execution. Formatting knob diagnostics happens
+after the timer stops. A duplicate target or a strict verdict failure ends the run without publishing
+partial benchmark JSON. Strict mode preserves an earlier query failure's exit code.
+
 ### Comparing join orders
 
 See the [DPhyp comparison](dphyp-comparison.md) for measurements, limits and the default decision.

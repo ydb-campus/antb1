@@ -428,6 +428,9 @@ TEST_F(ProbeRowFilterTest, AResolvedScanCannotOverrideItsParentJoin) {
   ASSERT_EQ(report.evaluations.size(), 1U);
   EXPECT_EQ(report.evaluations.front().outcome, KnobOutcome::kUnresolved);
   EXPECT_TRUE(report.evaluations.front().retained);
+  ASSERT_TRUE(session->Execute(kPair).ok());
+  ASSERT_EQ(report.evaluations.size(), 1U);
+  EXPECT_EQ(report.evaluations.front().outcome, KnobOutcome::kUnresolved);
 }
 
 TEST_F(ProbeRowFilterTest, StrictModeDetectsMissingAndShadowedSettingsWithoutMaskingSqlErrors) {

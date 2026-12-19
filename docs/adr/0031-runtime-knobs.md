@@ -213,7 +213,7 @@ under [ADR 0005](0005-error-boundary.md).
 - IDs reveal equality across queries and can expose a guessed literal. Never commit, paste, publish or
   upload IDs, selectors, traces or commands containing them from ClickBench or TPC-derived workloads.
   Use synthetic examples, goldens and test vectors under [ADR 0006](0006-test-strategy-and-data-policy.md).
-- K3 needs a diagnostics channel and an explicit way to pass bindings to the physical planner. Settings
+- K3 adds a diagnostics channel and passes execution bindings to the physical planner. Settings
   can appear in process arguments, so treat command histories as private too.
 
 ## Plan

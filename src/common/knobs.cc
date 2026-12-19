@@ -81,8 +81,9 @@ bool ValidSelector(std::string_view selector) {
       return false;
     }
     std::size_t input = 0;
-    const auto* end = index.data() + index.size();
-    const auto parsed = std::from_chars(index.data(), end, input);
+    const auto* begin = index.data();
+    const auto* end = begin + index.size();
+    const auto parsed = std::from_chars(begin, end, input);
     if (parsed.ec != std::errc{} || parsed.ptr != end) {
       return false;
     }
@@ -95,7 +96,7 @@ bool ValidSelector(std::string_view selector) {
 std::span<const KnobDescriptor> KnobRegistry() { return kRegistry; }
 
 std::string_view KnobName(KnobId id) {
-  const auto knob = std::ranges::find(kRegistry, id, &KnobDescriptor::id);
+  const auto* const knob = std::ranges::find(kRegistry, id, &KnobDescriptor::id);
   return knob == kRegistry.end() ? std::string_view{} : knob->name;
 }
 
@@ -112,7 +113,8 @@ std::expected<std::vector<KnobSetting>, std::string> ParseKnobs(
     }
     const auto target = setting.substr(0, equals);
     const auto at = target.find('@');
-    const auto knob = std::ranges::find(kRegistry, target.substr(0, at), &KnobDescriptor::name);
+    const auto* const knob =
+        std::ranges::find(kRegistry, target.substr(0, at), &KnobDescriptor::name);
     if (knob == kRegistry.end()) {
       return std::unexpected<std::string>("unknown knob name");
     }

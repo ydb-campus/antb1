@@ -395,6 +395,14 @@ TEST_F(CliTest, KnobsRejectInvalidSettingsAndNonExecutingExplain) {
     EXPECT_FALSE(run.err.contains("secret"));
     EXPECT_EQ(std::ranges::count(run.err, '\n'), 1);
   }
+  // An extra argument is a CLI syntax error. Its diagnostic must not echo the raw selector.
+  const std::string extra = "probe_row_filter@Join:v1:0123456789abcdef0123456789abcdef=auto";
+  const auto repeated = Invoke({"query", "-c", "SELECT COUNT(*) FROM t", "--table", "t=" + path_,
+                                "--set", "probe_row_filter=off", extra});
+  EXPECT_EQ(repeated.code, kExitUsage);
+  EXPECT_TRUE(repeated.err.contains("usage"));
+  EXPECT_FALSE(repeated.err.contains("0123456789abcdef"));
+  EXPECT_FALSE(repeated.err.contains("=off"));
   const auto missing = Invoke({"query", "-c", "SELECT COUNT(*) FROM t", "--table", "t=" + path_,
                                "--set", "--format", "json"});
   EXPECT_EQ(missing.code, kExitUsage);
@@ -1014,6 +1022,19 @@ TEST_F(CliTest, BenchWritesClickBenchJson) {
       BuildFlavor(), CpuBaseline().empty() ? "null" : std::format("\"{}\"", CpuBaseline()),
       kCanDropCaches ? "cold" : "lukewarm");
   EXPECT_EQ(ReadFile(out), expected);
+}
+
+TEST_F(CliTest, BenchKnobsPreserveAnEarlierQueryFailure) {
+  const auto queries =
+      WriteFile("strict.sql", "SELECT COUNT(*) FROM '" + (dir_ / "none.parquet").string() +
+                                  "'\nSELECT COUNT(*) FROM t\n");
+  const auto run = Invoke({"bench", "--queries", queries, "--table", "t=" + path_, "--out", "-",
+                           "--set", "probe_row_filter=off", "--knobs-strict"},
+                          "", FakeHooks(std::make_shared<int>(0)));
+  EXPECT_EQ(run.code, kExitIo) << run.err;
+  EXPECT_TRUE(run.out.empty());
+  EXPECT_TRUE(run.err.contains("Q0: io error"));
+  EXPECT_TRUE(run.err.contains("Q1 try 1: execution error"));
 }
 
 TEST_F(CliTest, BenchKnobsReportEachTryWithoutChangingResultsOrPublishingStrictFailures) {
