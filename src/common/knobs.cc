@@ -26,6 +26,8 @@ constexpr std::array kRegistry{KnobDescriptor{.id = KnobId::kProbeRowFilter,
                                               .scope = KnobScope::kGlobalOrJoin,
                                               .site = "KeyScanOf"}};
 
+static_assert(kRegistry.size() == std::to_underlying(KnobId::kCount));
+
 std::string_view ValueName(KnobValue value) {
   switch (value) {
     case KnobValue::kAuto:

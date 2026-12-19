@@ -48,7 +48,7 @@ TEST(KnobsTest, RegistryDescribesTheSwitchAndItsDecisionSite) {
     EXPECT_EQ(descriptor.scope, KnobScope::kGlobalOrJoin);
     EXPECT_EQ(descriptor.site, "KeyScanOf");
     for (const auto value : descriptor.domain) {
-      const auto spelling = value == KnobValue::kAuto ? "auto" : "off";
+      const std::string_view spelling = value == KnobValue::kAuto ? "auto" : "off";
       const auto parsed = Parse({std::format("{}={}", descriptor.name, spelling)});
       ASSERT_TRUE(parsed.has_value()) << parsed.error();
       ASSERT_EQ(parsed->size(), 1U);
@@ -57,7 +57,7 @@ TEST(KnobsTest, RegistryDescribesTheSwitchAndItsDecisionSite) {
       EXPECT_TRUE(parsed->front().selector.empty());
     }
   }
-  EXPECT_TRUE(KnobName(static_cast<KnobId>(255)).empty());
+  EXPECT_TRUE(KnobName(KnobId::kCount).empty());
 }
 
 TEST(KnobsTest, PreservesRequestOrderAndOwnsSelectorsWithoutResolvingThem) {
