@@ -362,6 +362,10 @@ The [probe filter comparison](probe-filter-comparison.md) uses
 It checks each answer against the default run and measures the global switch and each eligible
 join separately. Run it on a quiet machine with fixed inputs. Keep its JSON local.
 
+Use the same driver with `--interaction` for the [sharing comparison](sharing-comparison.md).
+It measures `shared_subplans` and `probe_row_filter` globally in balanced rounds, checks
+retained reads in each configuration and reports how one switch changes the effect of the other.
+
 ### Comparing join orders
 
 See the [DPhyp comparison](dphyp-comparison.md) for measurements, limits and the default decision.
