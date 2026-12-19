@@ -34,7 +34,15 @@ constexpr std::array kRegistry{KnobDescriptor{.id = KnobId::kProbeRowFilter,
                                               .default_value = KnobValue::kAuto,
                                               .phase = KnobPhase::kPlanner,
                                               .scope = KnobScope::kGlobalOrAggregate,
-                                              .site = "CountStarToRowCount"}};
+                                              .site = "CountStarToRowCount"},
+                               KnobDescriptor{.id = KnobId::kSharedSubplans,
+                                              .name = "shared_subplans",
+                                              .type = KnobType::kSwitch,
+                                              .domain = kSwitchValues,
+                                              .default_value = KnobValue::kAuto,
+                                              .phase = KnobPhase::kExecution,
+                                              .scope = KnobScope::kGlobal,
+                                              .site = "MaterializableSubPlans"}};
 
 static_assert(kRegistry.size() == std::to_underlying(KnobId::kCount));
 
@@ -142,6 +150,9 @@ std::expected<std::vector<KnobSetting>, std::string> ParseKnobs(
     }
     std::string_view selector;
     if (at != std::string_view::npos) {
+      if (knob->scope == KnobScope::kGlobal) {
+        return std::unexpected<std::string>("this knob only accepts a global setting");
+      }
       selector = target.substr(at + 1);
       if (!ValidSelector(selector)) {
         return std::unexpected<std::string>("invalid knob selector");

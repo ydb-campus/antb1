@@ -389,8 +389,11 @@ arrow::Result<std::unique_ptr<Operator>> MakeVerifiedPlan(
     Proof proof, plan::LogicalPlan fast, plan::LogicalPlan original, ProfileNode* profile,
     DimensionPlanBuilder build, DimensionPlanBuilder build_fast, bool joined_input,
     std::optional<plan::SharedPartitionOrder> order, plan::PlannerTrace* trace) {
-  // This throwaway tree supplies the output schema only.
+  // This throwaway tree supplies the output schema only. Honor the policy without
+  // crediting a sharing opportunity that may exist only in the unused fallback.
+  auto read = std::exchange(original.shared_subplans.read, nullptr);
   ARROW_ASSIGN_OR_RAISE(auto ordinary, build(original, nullptr, nullptr));
+  original.shared_subplans.read = std::move(read);
   auto schema = ordinary->output_schema();
   ordinary.reset();
   ProfileNode* child = profile;

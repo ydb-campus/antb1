@@ -3,7 +3,8 @@
 import json
 import subprocess
 from argparse import Namespace
-from collections import defaultdict
+from collections import Counter, defaultdict
+from itertools import pairwise, permutations
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,7 @@ SQL = b"SELECT secret_column FROM t"
 ROOT = "UnionAll:v1:" + "a" * 32
 JOIN = "Join:v1:" + "b" * 32 + "~" + ROOT
 GLOBAL = "probe_row_filter"
+SHARING = "shared_subplans"
 LOCAL = f"{GLOBAL}@{JOIN}/0"
 PLAN = f"""UnionAll [address={ROOT}]
 ├─Join INNER build=right [address={JOIN}/0]
@@ -240,3 +242,171 @@ def test_invalid_campaign_rejects_without_disclosing_inputs(driver, fault):
     assert "secret" not in str(error.value) and ":v1:" not in str(error.value)
     if fault in ("mismatch", "schema"):
         assert not driver.orders
+
+
+@pytest.fixture
+def interaction(driver, monkeypatch):
+    driver.args.interaction = True
+    driver.args.rounds = None
+    driver.probe_unread = set()
+    driver.order = []
+    driver.profiles = []
+    driver.second = b"SELECT another_secret FROM t"
+
+    def launch(command, *, input, capture_output):
+        assert capture_output and input.strip() in (SQL, driver.second)
+        settings = [command[i + 1].split("=") for i, flag in enumerate(command) if flag == "--set"]
+        if not settings:
+            assert command[1] == "query" and "--knobs-strict" not in command
+            driver.queries.append("default")
+            return subprocess.CompletedProcess(command, 0, b"secret_answer", b"")
+        dual = len(settings) == 2
+        assert [s[0] for s in settings] == ([GLOBAL, SHARING] if dual else [SHARING])
+        sharing = settings[-1][1]
+        cell = "".join({"auto": "A", "off": "O"}[mode] for _, mode in settings) if dual else sharing
+        reads = []
+        for i, (name, _) in enumerate(settings, 1):
+            applied = sharing not in driver.probe_unread if name == GLOBAL else input.strip() == SQL
+            site = "KeyScanOf" if name == GLOBAL else "MaterializableSubPlans"
+            reads.append(
+                dict(
+                    setting=i,
+                    knob=name,
+                    scope="global",
+                    outcome="applied" if applied else "unread",
+                    disposition="retained",
+                    site=site,
+                )
+            )
+        if command[1] == "explain":
+            assert "--analyze" in command and ("--knobs-strict" in command) == (not dual)
+            driver.profiles.append(cell)
+        else:
+            assert ("--knobs-strict" in command) == all(r["outcome"] == "applied" for r in reads)
+        if cell == "OO" and driver.fault == "duplicate":
+            reads.append(reads[-1])
+        if cell == "OO" and driver.fault == "site":
+            reads[-1]["site"] = "secret_other_site"
+        if cell == "OO" and driver.fault == "global":
+            reads[-1]["outcome"] = "unresolved"
+        if cell == "OO" and driver.fault == "probe":
+            reads[0]["outcome"] = "unread"
+        if cell == "AO" and driver.fault == f"changed_{command[1]}":
+            reads[0]["outcome"] = "applied"
+        diagnostics = [dict(reads[-1], disposition="discarded", outcome="applied"), *reversed(reads)]
+        stderr = json.dumps({"knobs": diagnostics}).encode()
+        if command[1] == "explain":
+            metrics = {"shared_rows": 7, "shared_ns": 110, "shared_fallbacks": 1} if sharing == "auto" else {}
+            scan = {"name": "Scan", "rows": 8, "metrics": {"key_filter": 1}, "inputs": []}
+            plan = {"name": "SharedBuilds", "metrics": metrics, "inputs": [scan]}
+            result = {"output": "secret_output", "rows": 2 if driver.fault == "schema" and cell == "OO" else 1}
+            stdout = json.dumps(dict(result, plan=plan)).encode()
+        elif command[1] == "query":
+            driver.queries.append(cell)
+            stdout = b"secret_wrong" if driver.fault == "mismatch" and cell == "OO" else b"secret_answer"
+        else:
+            assert command[1] == "bench" and "--plan-stats" in command
+            assert cell in driver.queries
+            if cell == "AA" and driver.fault == "missing_bench":
+                diagnostics.pop()
+            stderr = b""
+            for item in diagnostics:
+                warning = "warning: " if item["outcome"] == "unread" else ""
+                fields = " ".join(f"{key}={value}" for key, value in item.items())
+                stderr += f"antb1: Q0 try 1: {warning}{fields} attempt=1 trial=0 run=1\n".encode()
+            i = driver.order.count(cell)
+            driver.order.append(cell)
+            times = {"AA": [1, 3], "AO": [2, 2], "OA": [2, 3], "OO": [8, 2], "auto": [1, 1], "off": [2, 2]}
+            seconds = times[cell][(i - 1) % 2] if i else 99
+            stdout = json.dumps(benchmark(seconds, 200)).encode()
+        return subprocess.CompletedProcess(command, 0, stdout, stderr)
+
+    monkeypatch.setattr(subprocess, "run", launch)
+    return driver
+
+
+def test_interaction_balances_positions_and_carryover_and_pairs_effects(interaction):
+    report = kb.run(interaction.args)
+    assert "secret" not in json.dumps(report)
+    assert report["rounds"] == 8 and report["knobs"] == [GLOBAL, SHARING]
+    [query] = report["queries"]
+    assert query["outcome"] == "interaction"
+    cells = {"AA", "AO", "OA", "OO"}
+    assert set(interaction.profiles) == cells
+    assert interaction.queries == ["default", "AA", "AO", "OA", "OO"]
+    assert len(interaction.order) == 36 and set(interaction.order[:4]) == cells
+    for offset in (4, 20):
+        rows = [interaction.order[i : i + 4] for i in range(offset, offset + 16, 4)]
+        assert all(set(row) == cells for row in rows)
+        assert all(set(position) == cells for position in zip(*rows, strict=True))
+        assert Counter(edge for row in rows for edge in pairwise(row)) == Counter(permutations(cells, 2))
+    for cell in cells:
+        arm = query["arms"][cell]
+        assert query["reads"][cell] == {GLOBAL: "applied", SHARING: "applied"}
+        assert len(arm["samples"]) == 8 and all(s["seconds"] != 99 for s in arm["samples"])
+        assert arm["profile"]["key_filter"] == 1
+        assert arm["profile"]["shared_rows"] == (7 if cell[1] == "A" else 0)
+        assert arm["profile"]["shared_ns"] == (110 if cell[1] == "A" else 0)
+        assert arm["profile"]["shared_fallbacks"] == (1 if cell[1] == "A" else 0)
+        assert arm["profile"]["shared_window_fallbacks"] == 0
+    effects = query["effects"]
+    assert effects["probe_off_sharing_auto"]["delta_pct"] == pytest.approx(50)
+    assert effects["probe_off_sharing_off"]["delta_pct"] == pytest.approx(150)
+    assert effects["sharing_off_probe_auto"]["delta_pct"] == pytest.approx(100 / 3)
+    assert effects["sharing_off_probe_off"]["delta_pct"] == pytest.approx(400 / 3)
+    # Within-round interaction alternates between 100% and 0%. Dividing arm medians gives 100%.
+    assert effects["interaction"] == {"delta_pct": 50, "quartiles_pct": [0, 100]}
+
+
+@pytest.mark.parametrize(("unread", "controls"), [("auto", {"AA", "OA"}), ("off", {"AO", "OO"})])
+def test_partial_interaction_retains_unread_control_cells(interaction, unread, controls):
+    interaction.probe_unread = {unread}
+    [query] = kb.run(interaction.args)["queries"]
+    assert query["outcome"] == "partial"
+    assert {cell for cell, reads in query["reads"].items() if reads[GLOBAL] == "unread"} == controls
+    assert set(query["arms"]) == {"AA", "AO", "OA", "OO"}
+    assert len(interaction.order) == 36
+
+
+def test_interaction_skips_unused_sharing_then_measures_sharing_without_probe(interaction):
+    interaction.args.queries.write_bytes(interaction.second + b"\n" + SQL + b"\n")
+    interaction.probe_unread = {"auto", "off"}
+    skipped, query = kb.run(interaction.args)["queries"]
+    assert skipped["outcome"] == "no_sharing" and not skipped["arms"] and not skipped["effects"]
+    assert all(r[SHARING] == "unread" for r in skipped["reads"].values())
+    assert query["query"] == 2 and query["outcome"] == "sharing_only"
+    assert interaction.queries == ["default", "auto", "off"]
+    assert interaction.order == ["auto", "off"] + ["auto", "off", "off", "auto"] * 4
+    assert query["reads"]["off"] == {SHARING: "applied"}
+    assert set(query["arms"]) == {"auto", "off"}
+    assert set(query["effects"]) == {"sharing_off_probe_auto"}
+    assert query["effects"]["sharing_off_probe_auto"]["delta_pct"] == 100
+
+
+@pytest.mark.parametrize(
+    "fault", ["site", "global", "duplicate", "mismatch", "schema", "changed_query", "changed_bench", "missing_bench"]
+)
+def test_interaction_rejects_drift_with_redacted_cell(interaction, fault):
+    interaction.probe_unread = {"off"}
+    interaction.fault = fault
+    cell = {"changed_query": "AO", "changed_bench": "AO", "missing_bench": "AA"}.get(fault, "OO")
+    with pytest.raises(kb.MeasurementError, match=f"^Query 1: {cell}: ") as error:
+        kb.run(interaction.args)
+    assert "secret" not in str(error.value)
+    if not fault.endswith("_bench"):
+        assert not interaction.order
+
+
+def test_interaction_requires_matching_probe_eligibility_at_fixed_sharing(interaction):
+    interaction.fault = "probe"
+    with pytest.raises(kb.MeasurementError, match="Inconsistent probe eligibility"):
+        kb.run(interaction.args)
+    assert not interaction.order
+
+
+@pytest.mark.parametrize("rounds", [4, 6, 10])
+def test_interaction_requires_complete_blocks(interaction, rounds):
+    interaction.args.rounds = rounds
+    with pytest.raises(kb.MeasurementError, match="multiple of four"):
+        kb.run(interaction.args)
+    assert not interaction.profiles

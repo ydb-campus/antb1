@@ -23,6 +23,8 @@ std::string_view OwnerPrefix(KnobScope scope) {
       return "Join:";
     case KnobScope::kGlobalOrAggregate:
       return "Aggregate:";
+    case KnobScope::kGlobal:
+      return {};
   }
   std::unreachable();
 }
@@ -33,6 +35,8 @@ bool IsOwner(KnobScope scope, const LogicalNode& node) {
       return std::holds_alternative<JoinNode>(node);
     case KnobScope::kGlobalOrAggregate:
       return std::holds_alternative<AggregateNode>(node);
+    case KnobScope::kGlobal:
+      return false;
   }
   std::unreachable();
 }
@@ -69,7 +73,7 @@ arrow::Result<KnobBindings> ResolveKnobs(const LogicalNodePtr& input, KnobId id,
       continue;
     }
     // A selector of another kind cannot be an owner, even if it matches several paths.
-    if (!setting.selector.starts_with(kind)) {
+    if (kind.empty() || !setting.selector.starts_with(kind)) {
       pending.back().outcome = KnobOutcome::kUnresolved;
       continue;
     }

@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <format>
 #include <memory>
@@ -15,6 +16,7 @@
 #include "antb1/exec/physical_planner.h"
 #include "antb1/plan/binder.h"
 #include "antb1/plan/catalog.h"
+#include "antb1/plan/logical_plan.h"
 #include "antb1/sql/parser.h"
 
 #include "exec_test_util.h"
@@ -146,12 +148,14 @@ class DeferredDimensionJoinTest : public testing::ExecTest {
   }
 
   arrow::Result<std::shared_ptr<arrow::Table>> Execute(std::string_view sql, ProfileNode& profile,
-                                                       int64_t batch_size = 2) {
+                                                       int64_t batch_size = 2,
+                                                       plan::SharedSubplansBinding sharing = {}) {
     const auto parsed = sql::Parse(sql);
     if (!parsed) {
       return arrow::Status::Invalid("sensor query did not parse: ", parsed.error().message);
     }
     ARROW_ASSIGN_OR_RAISE(auto optimized, plan::BindAndOptimize(*parsed, catalog_));
+    optimized.shared_subplans = std::move(sharing);
     ARROW_ASSIGN_OR_RAISE(auto op, BuildPhysicalPlan(optimized, &profile));
     return Drain(*op, {.pool = arrow::default_memory_pool(), .batch_size = batch_size});
   }
@@ -306,6 +310,24 @@ TEST_F(DeferredDimensionJoinTest, SharesFixedBandsAndRetriesTheirIndependentAggr
       EXPECT_EQ(MetricOf(fast, "shared_rows"), 7);
       EXPECT_EQ(packets->scanned_parts().size() - scans_before, 2U);
     }
+  }
+  // The dimension proof and its own retry must remain available with sharing disabled.
+  for (const bool fail : {false, true}) {
+    const auto before = packets->scanned_parts().size();
+    if (fail) {
+      packets->FailNextPart();
+    }
+    ProfileNode candidate;
+    const auto read = std::make_shared<std::atomic<bool>>(false);
+    const auto result = Execute(query("sensors"), candidate, 2, {.disabled = true, .read = read});
+    ASSERT_TRUE(result.ok()) << result.status();
+    EXPECT_TRUE((*result)->Equals(**reference));
+    EXPECT_TRUE(read->load());
+    EXPECT_EQ(candidate.name(), "DeferredDimensionJoin");
+    EXPECT_EQ(MetricOf(candidate, fail ? "dimension_fallbacks" : "dimension_verified"), 1);
+    ASSERT_FALSE(candidate.children().empty());
+    EXPECT_FALSE(MetricOf(*candidate.children().front(), "shared_rows").has_value());
+    EXPECT_EQ(packets->scanned_parts().size() - before, fail ? 5U : 4U);
   }
 }
 

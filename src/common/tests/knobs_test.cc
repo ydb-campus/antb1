@@ -35,7 +35,7 @@ void ExpectRejected(std::initializer_list<std::string> settings) {
 }
 
 TEST(KnobsTest, RegistryDescribesEachSwitchAndItsDecisionSite) {
-  ASSERT_EQ(KnobRegistry().size(), 2U);
+  ASSERT_EQ(KnobRegistry().size(), 3U);
   const auto& probe = KnobInfo(KnobId::kProbeRowFilter);
   EXPECT_EQ(probe.name, "probe_row_filter");
   EXPECT_EQ(probe.phase, KnobPhase::kExecution);
@@ -47,6 +47,12 @@ TEST(KnobsTest, RegistryDescribesEachSwitchAndItsDecisionSite) {
   EXPECT_EQ(metadata.phase, KnobPhase::kPlanner);
   EXPECT_EQ(metadata.scope, KnobScope::kGlobalOrAggregate);
   EXPECT_EQ(metadata.site, "CountStarToRowCount");
+
+  const auto& shared = KnobInfo(KnobId::kSharedSubplans);
+  EXPECT_EQ(shared.name, "shared_subplans");
+  EXPECT_EQ(shared.phase, KnobPhase::kExecution);
+  EXPECT_EQ(shared.scope, KnobScope::kGlobal);
+  EXPECT_EQ(shared.site, "MaterializableSubPlans");
 
   for (const auto& descriptor : KnobRegistry()) {
     EXPECT_EQ(&KnobInfo(descriptor.id), &descriptor);
@@ -70,6 +76,14 @@ TEST(KnobsTest, RegistryDescribesEachSwitchAndItsDecisionSite) {
 
 TEST(KnobsDeathTest, DescriptorLookupRequiresARegisteredId) {
   EXPECT_DEATH(KnobInfo(KnobId::kCount), "check failed");
+}
+
+TEST(KnobsTest, SharedSubplansOnlyAcceptsOneGlobalSwitch) {
+  ExpectRejected({std::format("shared_subplans@{}=off", kJoin)});
+  ExpectRejected({std::format("shared_subplans@{}~{}/0=auto", kJoin, kAnchor)});
+  ExpectRejected({"shared_subplans@private=off"});
+  ExpectRejected({"shared_subplans=off", "shared_subplans=auto"});
+  ExpectRejected({"shared_subplans=on"});
 }
 
 TEST(KnobsTest, ParsesMixedPhasesAndChecksDuplicatesPerKnob) {

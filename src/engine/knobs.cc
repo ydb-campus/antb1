@@ -104,13 +104,26 @@ arrow::Result<plan::LogicalPlan> RunKnobs::Bind(const plan::LogicalPlan& chosen,
     }
   }
   first_ = report_.evaluations.size();
-  ARROW_ASSIGN_OR_RAISE(
-      auto matches,
-      plan::ResolveKnobs(chosen.root, KnobId::kProbeRowFilter,
-                         {.settings = settings, .report = report_, .attempt = attempt}, run));
+  const plan::KnobContext context{.settings = settings, .report = report_, .attempt = attempt};
+  ARROW_ASSIGN_OR_RAISE(auto sharing,
+                        plan::ResolveKnobs(chosen.root, KnobId::kSharedSubplans, context, run));
+  const auto probe_first = report_.evaluations.size();
+  ARROW_ASSIGN_OR_RAISE(auto matches,
+                        plan::ResolveKnobs(chosen.root, KnobId::kProbeRowFilter, context, run));
   // The target tree uses absolute evaluation indices. Only entries from this drain get
   // new read flags, even when a replan appended another set of planning entries.
   reads_.resize(report_.evaluations.size());
+  auto bound = chosen;
+  if (sharing.global) {
+    const auto index = *sharing.global;
+    reads_[index] = std::make_shared<std::atomic<bool>>(false);
+    bound.shared_subplans = {
+        .disabled = settings[report_.evaluations[index].setting].value == KnobValue::kOff,
+        .read = reads_[index]};
+  }
+  if (probe_first == reads_.size()) {
+    return bound;
+  }
   std::vector<Binding> bindings(reads_.size());
   const auto bind = [&](std::size_t index, Binding global) {
     const auto& evaluation = report_.evaluations[index];
@@ -125,15 +138,15 @@ arrow::Result<plan::LogicalPlan> RunKnobs::Bind(const plan::LogicalPlan& chosen,
   if (matches.global) {
     bind(*matches.global, nullptr);
   }
-  for (auto i = first_; i < reads_.size(); ++i) {
+  for (auto i = probe_first; i < reads_.size(); ++i) {
     const auto& evaluation = report_.evaluations[i];
     if (evaluation.local && evaluation.outcome == KnobOutcome::kUnread) {
       bind(i, matches.global ? bindings[*matches.global] : nullptr);
     }
   }
   ExecutionTree tree(bindings, matches, trace);
-  return plan::LogicalPlan{.root = tree.Annotate(chosen.root, &matches.root),
-                           .output = chosen.output};
+  bound.root = tree.Annotate(chosen.root, &matches.root);
+  return bound;
 }
 
 void RunKnobs::Finish(bool retained) {
