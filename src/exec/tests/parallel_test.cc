@@ -1513,6 +1513,14 @@ TEST_F(PartOperatorsTest, IntersectDedupAcceptsLookupKeysAndPayloadWithNoValuesB
   }
 }
 
+int64_t SetIdRows(const ProfileNode& node) {
+  int64_t rows = node.name() == "HashJoin" ? MetricValue(node, "set_id_rows") : 0;
+  for (const auto* child : node.children()) {
+    rows += SetIdRows(*child);
+  }
+  return rows;
+}
+
 void PartOperatorsTest::CheckEncodedSets(arrow::internal::Executor* executor) {
   using Kind = plan::SetTermKind;
   const auto lookup_schema =
@@ -1537,6 +1545,9 @@ void PartOperatorsTest::CheckEncodedSets(arrow::internal::Executor* executor) {
   const auto first = facts({3, 1, 5});
   const auto second = facts({12, 14});
   const auto third = facts({2, 4});
+  // All three lookups match every fact, including repeated labels and tuples containing NULL.
+  const auto matched =
+      *first->exact_row_count() + *second->exact_row_count() + *third->exact_row_count();
   const auto a = Column(0, "a", LogicalType::kVarchar);
   const auto b = Column(1, "b", LogicalType::kVarchar);
   for (const bool different_fields : {false, true}) {
@@ -1585,6 +1596,7 @@ void PartOperatorsTest::CheckEncodedSets(arrow::internal::Executor* executor) {
     EXPECT_TRUE(used.load());
     const auto* set_profile = profile.children().front();
     EXPECT_EQ(MetricValue(*set_profile, "shared_lookup_tuple_columns"), different_fields ? 0 : 2);
+    EXPECT_EQ(SetIdRows(*set_profile), 0);
     EXPECT_EQ(MetricValue(*set_profile, "distinct_lanes"), kThreads);
     EXPECT_GT(MetricValue(*set_profile->children().back(), "local_distinct_rows_removed"), 0);
 
@@ -1615,6 +1627,7 @@ void PartOperatorsTest::CheckEncodedSets(arrow::internal::Executor* executor) {
       EXPECT_EQ(MetricValue(intersection_profile, "shared_lookup_tuple_columns"),
                 different_fields ? 0 : 2);
       EXPECT_EQ(MetricValue(intersection_profile, "tuple_id_bitmap"), different_fields ? 0 : 1);
+      EXPECT_EQ(SetIdRows(intersection_profile), different_fields ? 0 : matched);
     }
   }
 }

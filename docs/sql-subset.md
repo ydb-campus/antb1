@@ -2075,6 +2075,9 @@ with none of them beside it is a filter the run declined.
     a selection.
     The match bitmap also marks valid build keys. `probe_compact_rows` counts matches copied
     from sparser windows of the same lookup. A row excluded by an earlier selection counts as a miss.
+  - When a dictionary ID covers the full key of an `INTERSECT DISTINCT`, a unique direct
+    lookup can emit just the matching IDs. `set_id_rows` counts IDs emitted by that join
+    before the part removes duplicates. Different lookup keys can produce the same ID.
   - a `FULL JOIN` or a right-built `LEFT JOIN` with unique build keys and only equality conditions can probe
     a batch alongside its already materialized successors. Each batch in the wave contains at least 512 rows
     and fits one output batch. A left join finishes its wave before returning its first batch, so a subsequent

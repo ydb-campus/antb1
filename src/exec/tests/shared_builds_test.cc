@@ -1873,7 +1873,25 @@ TEST_F(SharedBuildsTest, IntersectDecodesIntegerTuplesWithADifferentKeyBetweenTh
     EXPECT_EQ(testing::Int64Column(**result, 1), (std::vector<std::optional<int64_t>>{0, 0}));
     EXPECT_EQ(testing::Int64Column(**result, 2), (std::vector<std::optional<int64_t>>{7, 8}));
     EXPECT_EQ(labels->scans(), scans);
+    EXPECT_EQ(MetricSum(profile, "set_id_rows"), 0);  // the fact column is part of the key
   }
+  // Both lookup fields cover the whole output, but the repeated (9, 7) must survive twice.
+  const auto all = sql::Parse(
+      "SELECT d.a, d.b FROM f1 f JOIN labels d ON f.k=d.k "
+      "INTERSECT ALL SELECT d.a, d.b FROM f2 f JOIN labels d ON f.k=d.k");
+  ASSERT_TRUE(all.has_value());
+  const auto all_plan = plan::Bind(*all, catalog);
+  ASSERT_TRUE(all_plan.ok()) << all_plan.status();
+  ProfileNode all_profile;
+  const auto all_op = BuildPhysicalPlan(*all_plan, &all_profile);
+  ASSERT_TRUE(all_op.ok()) << all_op.status();
+  const auto repeated = Drain(**all_op, ExecContext{});
+  ASSERT_TRUE(repeated.ok()) << repeated.status();
+  EXPECT_EQ(testing::Int64Column(**repeated, 0),
+            (std::vector<std::optional<int64_t>>{9, 9, std::nullopt}));
+  EXPECT_EQ(testing::Int64Column(**repeated, 1), (std::vector<std::optional<int64_t>>{7, 7, 8}));
+  EXPECT_EQ(MetricSum(all_profile, "set_id_rows"), 0);
+
   const auto* set = std::get_if<plan::SetOperationNode>(bound->root.get());
   ASSERT_NE(set, nullptr);
   auto wrong_type = *set;
@@ -1940,6 +1958,8 @@ TEST_F(SharedBuildsTest, EncodedIntersectionHandlesEmptyInputsAndRetriesAWideLoo
     ASSERT_TRUE(result.ok()) << result.status();
     EXPECT_EQ(profile.fallback_plan() != nullptr, test.retry);
     EXPECT_EQ(MetricSum(profile, "tuple_id_bitmap"), test.retry ? 0 : 1);
+    EXPECT_EQ(MetricSum(profile, "set_id_rows"),
+              test.retry ? 0 : Narrow<int64_t>(test.left.size() + test.right.size()));
     ASSERT_EQ((*result)->num_rows(), test.retry ? 1 : 0);
     if (test.retry) {
       EXPECT_TRUE((*result)->column(0)->Equals(arrow::ChunkedArray(testing::Strings({first}))));
