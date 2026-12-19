@@ -66,9 +66,12 @@ class SessionTrace final : public plan::PlannerTraceSink {
   }
 
   const plan::TraceNode* SnapshotNode(uint64_t id) const {
-    const auto found = std::ranges::find_if(
-        events, [&](const auto& event) { return event.node_id == id && event.node.has_value(); });
-    return found == events.end() ? nullptr : &*found->node;
+    for (const auto& event : events) {
+      if (event.node_id == id && event.node.has_value()) {
+        return &*event.node;
+      }
+    }
+    return nullptr;
   }
 
   const plan::TraceNode* StepInput(int step, uint64_t attempt = 1) const {
@@ -544,7 +547,9 @@ TEST_F(ProbeRowFilterTest, MetadataCountCannotTargetAnArmRemovedBeforeStepFive) 
     return event.node && event.node->stable_id.starts_with("Aggregate:v1:");
   });
   ASSERT_NE(removed, sink.events.end());
-  const auto session = Open({"metadata_count@" + removed->node->stable_id + "=off"});
+  const auto* aggregate = sink.SnapshotNode(removed->node_id);
+  ASSERT_NE(aggregate, nullptr);
+  const auto session = Open({"metadata_count@" + aggregate->stable_id + "=off"});
   const auto result = session->Execute(kSql);
   ASSERT_TRUE(result.ok()) << result.status();
   EXPECT_EQ(FormatResult(*result, OutputFormat::kJson).ValueOrDie(),
@@ -671,7 +676,8 @@ TEST_F(ProbeRowFilterTest, KnobsKeepOnlyTheAttemptSupplyingTheSuccessfulRetry) {
       return plan::BindAndOptimize(*sql::Parse(query), session->catalog(), {.knobs = &knobs});
     };
     const auto logical = bind(kCount).ValueOrDie();
-    const auto saved = logical;
+    // Give the saved drain a distinct plan object sharing the original input.
+    const plan::LogicalPlan saved{.root = logical.root};
     const auto replan = [&] -> arrow::Result<plan::LogicalPlan> {
       ARROW_ASSIGN_OR_RAISE(auto retry, bind(kOne));
       if (!use_replan) {
@@ -726,7 +732,7 @@ TEST_F(ProbeRowFilterTest, KnobAliasCollisionOnReplanCannotFallBackToTheSavedTre
   plan::KnobContext knobs{.settings = *settings, .report = report};
   const auto logical =
       plan::BindAndOptimize(*sql::Parse(kOne), session->catalog(), {.knobs = &knobs}).ValueOrDie();
-  const auto saved = logical;
+  const plan::LogicalPlan saved{.root = logical.root};
   const auto run = [&](const plan::LogicalPlan& chosen, std::atomic<bool>*) -> arrow::Result<int> {
     EXPECT_EQ(&chosen, &logical);
     return arrow::Status::OutOfMemory("retry");
