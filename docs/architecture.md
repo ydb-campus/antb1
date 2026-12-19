@@ -604,8 +604,17 @@ so the row meets its first candidate only (ADR 0022's E2c).
 
 For an inner join on a single integer equality with unique build keys and no residuals,
 the probe key also supplies the build key in the output. Both columns share one Arrow array
-after slicing a fully matched window or compacting its matches. A masked window still
-gathers the build key so that unmatched rows have NULLs on the build side.
+after slicing a fully matched window or compacting its matches.
+
+When only probe columns are needed above a right-built inner lookup, the planner can also keep
+the probe arrays in place across misses. It checks the required column IDs against both inputs.
+At runtime the build must use a direct index with unique keys and retain only the key. The
+lookup writes a match bitmap directly, skipping the array of match ranges. For each window,
+the join compares the matches it would copy with the misses the consumer would visit.
+It compacts when misses outnumber matches, counting rows excluded by earlier selections as
+misses. Otherwise the join shares the probe key's values and uses the match bitmap for both
+selection and build-key validity. This preserves NULLs at misses. A fully matched window
+returns without a selection. Other masked joins still gather the build key.
 
 When adjacent semi and anti joins build on the same candidates and test the same key and integer
 inequality, the physical planner can share the build and probe scan. This applies when the anti

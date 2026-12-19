@@ -18,6 +18,7 @@
 #include <format>
 #include <functional>
 #include <initializer_list>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -800,6 +801,95 @@ TEST_F(HashJoinTest, ALeftBuildReusesOnlyOrdinaryIntegerEqualityKeys) {
       EXPECT_TRUE(batch->column(0)->Equals(Int64s({-5, 2000})));
       EXPECT_EQ(MetricOf(profile, "reused_key_rows"), 2);
     }
+  }
+}
+
+TEST_F(HashJoinTest, AProbeMaskCountsIncomingHolesAndCompactsSparseWindows) {
+  // Skip the first key. Four-row windows then have four, two, one and zero matches
+  // before the short final window. The selection alone makes the third window sparse.
+  const auto keys =
+      Int64s({99, 1, 2, 1, 2, 2, 1, 9, 1, 1, 2, 1, 2, 9, 9, 9, 9, 1, std::nullopt, 2});
+  const auto selected = Bools({true, true, true, true, true, false, true, true, false, true, false,
+                               false, true, true, true, true, true, true, true});
+  const auto probe = [&] {
+    return SourceOf(Int64Schema({"id", "key"}),
+                    {Int64s({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18}),
+                     keys->Slice(1, 19)},
+                    selected);
+  };
+  const auto build = [] {
+    return PrunedDrainedBuild(
+        SourceOf(Int64Schema({"unused", "key"}), {Int64s({10, 20}), Int64s({1, 2})}), {1},
+        {false, true});
+  };
+  ProfileNode profile;
+  auto join = MakeJoin(probe(), build(), {1}, /*prepares=*/true);
+  ASSERT_NE(join, nullptr);
+  join->AllowProbeMask();
+  join->set_profile(&profile);
+  auto batches = Batches(*join, ContextOf(nullptr, 4));
+  ASSERT_TRUE(batches.ok()) << batches.status();
+  ASSERT_EQ(batches->size(), 4U);
+  EXPECT_EQ(MetricOf(profile, "probe_mask_rows"), 8);
+  EXPECT_EQ(MetricOf(profile, "probe_compact_rows"), 1);
+  EXPECT_EQ(batches->front().selection, nullptr);
+  EXPECT_EQ(batches->front().data->column(1), batches->front().data->column(3));
+  const auto& half = (*batches)[1];
+  ASSERT_NE(half.selection, nullptr);
+  EXPECT_TRUE(half.selection->Equals(Bools({true, false, false, true})));
+  EXPECT_TRUE(half.data->column(3)->Equals(Int64s({2, std::nullopt, std::nullopt, 1})));
+  EXPECT_EQ(half.data->column(1)->offset(), 5);
+  EXPECT_EQ(half.data->column(3)->null_bitmap(), half.selection->values());
+  EXPECT_EQ(static_cast<const arrow::Int64Array&>(*half.data->column(3)).raw_values(),
+            static_cast<const arrow::Int64Array&>(*half.data->column(1)).raw_values());
+  const auto& sparse = (*batches)[2];
+  EXPECT_EQ(sparse.selection, nullptr);
+  EXPECT_EQ(RowsOf(sparse.data), (Rows{{"9", "2", "null", "2"}}));
+  const auto& tail = batches->back();
+  ASSERT_NE(tail.selection, nullptr);
+  EXPECT_TRUE(tail.selection->Equals(Bools({true, false, true})));
+  EXPECT_TRUE(tail.data->column(3)->Equals(Int64s({1, std::nullopt, 2})));
+  auto ordinary = MakeJoin(probe(), build(), {1}, /*prepares=*/true);
+  ASSERT_NE(ordinary, nullptr);
+  auto reference = Batches(*ordinary, ContextOf(nullptr, 4));
+  ASSERT_TRUE(reference.ok()) << reference.status();
+  EXPECT_EQ(RowsOf(join->output_schema(), *batches), RowsOf(ordinary->output_schema(), *reference));
+}
+
+TEST_F(HashJoinTest, AProbeMaskHandlesSignedGapsAcrossBytesAndFallsBackForHashedKeys) {
+  const auto schema = arrow::schema({arrow::field("k", arrow::int32())});
+  // The run after the first NULL spans two partial bytes and a whole byte. Zero lies
+  // inside the direct index but has no entry. Both extremes lie outside it.
+  constexpr auto kMin = std::numeric_limits<int32_t>::min();
+  constexpr auto kMax = std::numeric_limits<int32_t>::max();
+  const auto keys = Int32s({-1, std::nullopt, 1, 0, -1, 1, kMin, 1, 1, -1, -1, 1, 0, 1, -1, 1, kMax,
+                            -1, std::nullopt, 1});
+  const auto selected = Bools({true, false, true,  false, true, true, false, true, true,  true,
+                               true, true,  false, true,  true, true, false, true, false, true});
+  for (const bool direct : {true, false}) {
+    SCOPED_TRACE(direct);
+    auto build =
+        std::make_shared<JoinBuild>(SpecOf(schema, {Column(0, "k", LogicalType::kInteger)}),
+                                    SourceOf(schema, {Int32s({-1, 1, direct ? 2 : 1'000'000'000})}),
+                                    nullptr, plan::JoinKind::kInner);
+    ProfileNode profile;
+    auto join = MakeJoin(SourceOf(schema, {keys}), std::move(build), {0}, /*prepares=*/true);
+    ASSERT_NE(join, nullptr);
+    join->AllowProbeMask();
+    join->set_profile(&profile);
+    auto batches = Batches(*join, ContextOf(nullptr, 32));
+    ASSERT_TRUE(batches.ok()) << batches.status();
+    ASSERT_EQ(batches->size(), 1U);
+    if (direct) {
+      EXPECT_EQ(MetricOf(profile, "probe_mask_rows"), selected->true_count());
+      ASSERT_NE(batches->front().selection, nullptr);
+      EXPECT_TRUE(batches->front().selection->Equals(selected));
+    } else {
+      EXPECT_FALSE(MetricOf(profile, "probe_mask_rows").has_value());
+    }
+    const auto output = join->output_schema();
+    const auto reference = Batch{.data = BatchOf(output, {keys, keys}), .selection = selected};
+    EXPECT_EQ(RowsOf(output, *batches), RowsOf(output, {reference}));
   }
 }
 

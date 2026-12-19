@@ -44,6 +44,7 @@
 #include "part_scheduler.h"
 #include "partition_lanes.h"
 #include "scalar_subquery.h"
+#include "slice.h"
 
 namespace antb1::exec {
 namespace {
@@ -1236,6 +1237,7 @@ arrow::Status HashJoinOperator::Start() {
     return arrow::Status::OK();
   }
   grouped_mode_ = ChooseGroupedLookup();
+  mask_probe_ = allow_probe_mask_ && CanMaskProbe();
   // The probe side's unmatched rows are padded where the kind pads that side (a right probe for a
   // left build, a left probe for a right one): such a join must still read its probe.
   const plan::JoinKindTraits traits = plan::Traits(kind_);
@@ -1393,6 +1395,9 @@ arrow::Result<Batch> HashJoinOperator::Next() {
 }
 
 arrow::Result<std::optional<Batch>> HashJoinOperator::NextOutput() {
+  if (mask_probe_) {
+    return NextProbeWindow();
+  }
   if (grouped_mode_ == GroupedLookupMode::kDirect) {
     return NextGroupedValues();
   }
@@ -2020,10 +2025,12 @@ arrow::Status HashJoinOperator::Pull() {
       return arrow::Status::OK();
     }
   }
-  // This consumer only needs one payload value and a selection. Skip the match array
-  // for a direct lookup that can produce them together.
-  if (keep_ != Keep::kAll &&
-      grouped_mode_ != GroupedLookupMode::kDirect) {  // the rows' matches decide
+  // Direct lookups can produce a selection with or without a grouped value in one pass.
+  if (mask_probe_) {
+    if (in.data->column(probe_keys_.front())->length() != in.data->num_rows()) {
+      return arrow::Status::Invalid("join probe key length differs from its batch");
+    }
+  } else if (keep_ != Keep::kAll && grouped_mode_ != GroupedLookupMode::kDirect) {
     ARROW_RETURN_NOT_OK(FindMatches(in, keys_, matches_, memory_));
   }
   // Find gives unselected rows empty ranges. Duplicates of unprobed keys never reach this check.
@@ -2053,13 +2060,19 @@ std::optional<std::pair<int64_t, int64_t>> HashJoinOperator::NextRange(int64_t l
   return std::pair(begin, rows);
 }
 
-std::optional<std::shared_ptr<arrow::BooleanArray>> HashJoinOperator::SelectionOf(
+arrow::Result<std::optional<std::shared_ptr<arrow::BooleanArray>>> HashJoinOperator::SelectionOf(
     int64_t begin, int64_t rows) const {
-  if (batch_.selection == nullptr) {
-    return std::shared_ptr<arrow::BooleanArray>();
+  auto selection = batch_.selection;
+  if (!selection) {
+    return selection;
   }
-  auto selection =
-      std::static_pointer_cast<arrow::BooleanArray>(batch_.selection->Slice(begin, rows));
+  if (selection->length() != batch_.data->num_rows()) {
+    return arrow::Status::Invalid("join probe selection length differs from its batch");
+  }
+  if (rows != selection->length()) {
+    ARROW_ASSIGN_OR_RAISE(auto slice, SliceColumn(*selection, begin, rows));
+    selection = std::static_pointer_cast<arrow::BooleanArray>(std::move(slice));
+  }
   const int64_t selected = selection->true_count();
   if (selected == 0) {
     return std::nullopt;
@@ -2124,7 +2137,7 @@ arrow::Result<std::optional<Batch>> HashJoinOperator::NextOneRow() {
     return std::nullopt;
   }
   const auto [begin, rows] = *range;
-  std::optional<std::shared_ptr<arrow::BooleanArray>> selection = SelectionOf(begin, rows);
+  ARROW_ASSIGN_OR_RAISE(auto selection, SelectionOf(begin, rows));
   if (!selection.has_value()) {
     return std::nullopt;
   }
@@ -2146,7 +2159,7 @@ arrow::Result<std::optional<Batch>> HashJoinOperator::NextMarked() {
     return std::nullopt;
   }
   const auto [begin, rows] = *range;
-  std::optional<std::shared_ptr<arrow::BooleanArray>> selection = SelectionOf(begin, rows);
+  ARROW_ASSIGN_OR_RAISE(auto selection, SelectionOf(begin, rows));
   if (!selection.has_value()) {
     return std::nullopt;
   }
@@ -2202,7 +2215,7 @@ arrow::Result<std::optional<Batch>> HashJoinOperator::NextLeftWindow() {
     return std::nullopt;
   }
   const auto [begin, rows] = *range;
-  std::optional<std::shared_ptr<arrow::BooleanArray>> selection = SelectionOf(begin, rows);
+  ARROW_ASSIGN_OR_RAISE(auto selection, SelectionOf(begin, rows));
   if (!selection.has_value()) {
     return std::nullopt;
   }
@@ -2743,7 +2756,7 @@ arrow::Result<std::optional<Batch>> HashJoinOperator::NextGroupedValues() {
     return std::nullopt;
   }
   const auto [begin, rows] = *range;
-  const auto selection = SelectionOf(begin, rows);
+  ARROW_ASSIGN_OR_RAISE(auto selection, SelectionOf(begin, rows));
   if (!selection) {
     return std::nullopt;
   }
@@ -2797,25 +2810,8 @@ arrow::Result<Batch> HashJoinOperator::GroupedWindow(int field, int64_t begin,
 arrow::Result<Batch> HashJoinOperator::AssembleGroupedValues(
     int field, int64_t begin, int64_t rows, int64_t matched,
     const std::shared_ptr<arrow::Buffer>& values, const std::shared_ptr<arrow::Buffer>& mask) {
-  const auto& schema = *table_->spec().schema();
-  // Keep the normal join schema. The planner proved that the aggregate reads only `field`
-  // from the build. Its other columns only need typed placeholders.
-  const auto width = Narrow<std::size_t>(schema.num_fields());
-  grouped_placeholders_.resize(width);
-  arrow::ArrayVector build;
-  build.reserve(width);
-  for (int c = 0; c < schema.num_fields(); ++c) {
-    if (c == field) {
-      build.push_back(std::make_shared<arrow::Int64Array>(rows, values));
-    } else {
-      auto& unused = grouped_placeholders_[Narrow<std::size_t>(c)];
-      if (!unused || unused->length() < rows) {
-        ARROW_ASSIGN_OR_RAISE(unused,
-                              arrow::MakeArrayOfNull(schema.field(c)->type(), rows, ctx_.pool));
-      }
-      build.push_back(unused->length() == rows ? unused : unused->Slice(0, rows));
-    }
-  }
+  ARROW_ASSIGN_OR_RAISE(auto build,
+                        LookupColumns(field, std::make_shared<arrow::Int64Array>(rows, values)));
   if (profile() != nullptr) {
     profile()->Add("grouped_lookup_rows", MetricUnit::kCount, matched);
   }
@@ -2823,6 +2819,107 @@ arrow::Result<Batch> HashJoinOperator::AssembleGroupedValues(
   return Batch{
       .data = Assemble(probe->columns(), build, rows),
       .selection = matched == rows ? nullptr : std::make_shared<arrow::BooleanArray>(rows, mask)};
+}
+
+// Keep the join schema for a lookup with only one output field from the build. The other
+// fields are typed NULLs. Reuse their buffers across windows of this part.
+arrow::Result<arrow::ArrayVector> HashJoinOperator::LookupColumns(
+    int field, std::shared_ptr<arrow::Array> values) {
+  const auto& schema = *table_->spec().schema();
+  const auto rows = values->length();
+  const auto width = Narrow<std::size_t>(schema.num_fields());
+  lookup_placeholders_.resize(width);
+  arrow::ArrayVector build;
+  build.reserve(width);
+  for (int c = 0; c < schema.num_fields(); ++c) {
+    if (c == field) {
+      build.push_back(std::move(values));
+    } else {
+      auto& unused = lookup_placeholders_[Narrow<std::size_t>(c)];
+      if (!unused || unused->length() < rows) {
+        ARROW_ASSIGN_OR_RAISE(unused,
+                              arrow::MakeArrayOfNull(schema.field(c)->type(), rows, ctx_.pool));
+      }
+      if (unused->length() == rows) {
+        build.push_back(unused);
+      } else {
+        ARROW_ASSIGN_OR_RAISE(auto slice, SliceColumn(*unused, 0, rows));
+        build.push_back(std::move(slice));
+      }
+    }
+  }
+  return build;
+}
+
+bool HashJoinOperator::CanMaskProbe() const {
+  const auto& spec = table_->spec();
+  if (kind_ != plan::JoinKind::kInner || build_side_ != plan::BuildSide::kRight ||
+      !residual_.empty() || !table_->unique() || table_->layout() != JoinTable::Layout::kDirect ||
+      spec.any_null_equal() || grouped_lookup_) {
+    return false;
+  }
+  // A direct table has one fixed-width key. Never replace a retained payload with NULLs.
+  for (int c = 0; c < spec.schema()->num_fields(); ++c) {
+    if (c != spec.keys().front().index && spec.retains(c)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+arrow::Result<std::optional<Batch>> HashJoinOperator::NextProbeWindow() {
+  const auto range = NextRange(batch_size_);
+  if (!range) {
+    return std::nullopt;
+  }
+  const auto [begin, rows] = *range;
+  ARROW_ASSIGN_OR_RAISE(auto incoming, SelectionOf(begin, rows));
+  if (!incoming) {
+    return std::nullopt;
+  }
+  ARROW_ASSIGN_OR_RAISE(auto probe, SliceBatch(batch_.data, begin, rows));
+  ARROW_ASSIGN_OR_RAISE(auto mask, arrow::AllocateEmptyBitmap(rows, ctx_.pool));
+  {
+    const ProfileTimer find(profile(), "find");
+    ARROW_RETURN_NOT_OK(table_->DirectMatches(*probe->column(probe_keys_.front()), incoming->get(),
+                                              mask->mutable_data(), ctx_.pool));
+  }
+  const int64_t matched = arrow::internal::CountSetBits(mask->data(), 0, rows);
+  if (matched == 0) {
+    return std::nullopt;
+  }
+  std::shared_ptr<arrow::BooleanArray> selection;
+  if (matched < rows) {
+    selection = std::make_shared<arrow::BooleanArray>(rows, std::move(mask));
+  }
+  // Keeping a window saves copying the matches, but the next operator must still visit
+  // the misses. Bound that extra work to one miss per match, including incoming holes.
+  const bool compact = matched < rows - matched;
+  if (compact) {
+    const ProfileTimer gather(profile(), "gather");
+    ARROW_ASSIGN_OR_RAISE(probe,
+                          Materialize(Batch{.data = probe, .selection = selection}, ctx_.pool));
+    selection.reset();
+  }
+  auto key = probe->column(probe_keys_.front());
+  if (selection) {
+    // The aligned probe key supplies every matching build key. Use the same bits for its
+    // validity, rebasing the values buffer to the bitmap's zero offset for sliced inputs.
+    const auto width = key->type()->byte_width();
+    auto values = arrow::SliceBuffer(key->data()->buffers[1], key->offset() * width, rows * width);
+    key = arrow::MakeArray(
+        arrow::ArrayData::Make(key->type(), rows, {selection->values(), values}, rows - matched));
+  }
+  ARROW_ASSIGN_OR_RAISE(auto build,
+                        LookupColumns(table_->spec().keys().front().index, std::move(key)));
+  if (profile() != nullptr) {
+    profile()->Add("window_rows", MetricUnit::kCount, rows);
+    profile()->Add("window_matched", MetricUnit::kCount, matched);
+    profile()->Add(compact ? "probe_compact_rows" : "probe_mask_rows", MetricUnit::kCount, matched);
+    profile()->Add("reused_key_rows", MetricUnit::kCount, matched);
+  }
+  return Batch{.data = Assemble(probe->columns(), build, probe->num_rows()),
+               .selection = std::move(selection)};
 }
 
 arrow::Result<std::optional<Batch>> HashJoinOperator::NextWindow() {
@@ -3039,7 +3136,7 @@ void HashJoinOperator::End() {
   Free(matches_);
   grouped_mode_ = GroupedLookupMode::kOrdinary;
   early_quantity_mode_ = EarlyQuantityMode::kSample;
-  Free(grouped_placeholders_);
+  Free(lookup_placeholders_);
   Free(probe_rows_);
   Free(build_rows_);
   Free(build_positions_);

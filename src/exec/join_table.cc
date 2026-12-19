@@ -22,6 +22,7 @@
 #include <arrow/compute/api_vector.h>
 #include <arrow/compute/exec.h>
 #include <arrow/util/bit_util.h>
+#include <arrow/util/bitmap_generate.h>
 
 #include "antb1/common/check.h"
 #include "antb1/common/narrow.h"
@@ -1508,6 +1509,28 @@ arrow::Status JoinTable::DoFind(std::span<const std::shared_ptr<arrow::Array>> k
       profile->AddNoThrow("composite_filter_bypassed_batches", MetricUnit::kCount, 1);
     }
   }
+  return arrow::Status::OK();
+}
+
+arrow::Status JoinTable::DirectMatches(const arrow::Array& key,
+                                       const arrow::BooleanArray* selection, std::uint8_t* bits,
+                                       arrow::MemoryPool* pool) const {
+  const auto& column = spec_->keys().front();
+  if (!key.type()->Equals(*spec_->schema()->field(column.index)->type())) {
+    return arrow::Status::Invalid("direct lookup key type differs from build key");
+  }
+  ARROW_ASSIGN_OR_RAISE(auto mask, RowMask::Make(&key, selection, key.length(), pool));
+  VisitDirectType(column.type, [&]<class T>(T /*type*/) {
+    const auto* values = key.data()->GetValues<T>(1);
+    mask.ForEachRun([&](int64_t start, int64_t count) {
+      auto row = start;
+      arrow::internal::GenerateBitsUnrolled(bits, start, count, [&] {
+        const auto index =
+            static_cast<std::uint64_t>(values[row++]) - static_cast<std::uint64_t>(min_key_);
+        return index <= span_ && offsets_[index] != offsets_[index + 1];
+      });
+    });
+  });
   return arrow::Status::OK();
 }
 

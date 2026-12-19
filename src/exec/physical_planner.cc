@@ -88,6 +88,8 @@ bool WantsChoice(const ProfileNode* slot, std::string_view rule,
 // part number of the pipeline ever reaches a build input.
 struct PipelineBuilds {
   std::vector<const plan::JoinNode*> joins;
+  // Eligibility is per lookup, even when several joins share the same probe pipeline.
+  std::vector<const plan::JoinNode*> probe_only;
   // A payload read only by the grouped consumer directly above the pipeline's first join.
   std::optional<int> grouped_lookup;
   const plan::ComputeNode* compact_compute = nullptr;
@@ -1019,6 +1021,24 @@ arrow::Result<std::shared_ptr<JoinBuild>> MakeJoinBuild(
       "drain_input");
 }
 
+// A direct lookup can act as a filter when only probe columns are needed. Check demand
+// against both inputs here, once per pipeline. A stale or ambiguous ID gives up the hint.
+bool ProbeOnlyLookup(const plan::JoinNode& join, const JoinBuildSpec& spec) {
+  if (join.kind != plan::JoinKind::kInner || join.build != plan::BuildSide::kRight ||
+      !join.residual.empty() || !spec.direct_candidate() || spec.any_null_equal() ||
+      join.needed_above.empty() || join.routes_periods || join.verify_dimension_business_field ||
+      join.prepare_probe_build_first || join.shared_group_prefilter || join.build_row_limit) {
+    return false;
+  }
+  const auto probe = plan::OutputIds(*join.left);
+  const auto build = plan::OutputIds(*join.right);
+  return std::cmp_equal(build.size(), spec.schema()->num_fields()) &&
+         std::ranges::all_of(join.needed_above, [&](plan::ColumnId id) {
+           return id != plan::kNoColumnId && std::ranges::contains(probe, id) &&
+                  !std::ranges::contains(build, id);
+         });
+}
+
 // The builds of the joins in the part pipeline whose top is `top`, outermost first; nullptr when it
 // has none. With the profile node of the operator that runs the pipeline (`consumer`), the k-th
 // build is profiled into its child 1 + k (child 0 is the pipeline's).
@@ -1051,6 +1071,10 @@ arrow::Result<std::shared_ptr<const PipelineBuilds>> PipelineBuildsOf(
                                           : consumer->Child((shared_top == nullptr ? 1 : 0) +
                                                             builds->builds.size()),
                       dictionary == dictionary_keys.end() ? nullptr : &*dictionary));
+    if (dictionary == dictionary_keys.end() && !(builds->joins.empty() && grouped_lookup) &&
+        ProbeOnlyLookup(*join, *build->spec())) {
+      builds->probe_only.push_back(join);
+    }
     if (join->routes_periods) {
       build->EnablePeriodRouting();
     }
@@ -3978,8 +4002,8 @@ struct Builder {
     }
     std::shared_ptr<JoinBuild> build;
     std::unique_ptr<Operator> probe;
-    // Keep selections inside the probe chain rooted at a grouped compute that compacts only
-    // live columns. A join with any other consumer still compacts windows with misses.
+    // Keep dense selections inside a probe chain rooted at a grouped compute. A probe-only
+    // lookup can also choose a mask independently for its own window.
     const bool carry_selection = keep_dense_probe && node.kind == plan::JoinKind::kInner &&
                                  !shape.probe_keys.empty() && node.residual.empty();
     if (part.has_value()) {
@@ -4036,6 +4060,9 @@ struct Builder {
     }
     if (keep_dense_probe && node.kind == plan::JoinKind::kInner) {
       join->KeepDenseProbe();
+    }
+    if (builds != nullptr && std::ranges::contains(builds->probe_only, &node)) {
+      join->AllowProbeMask();
     }
     if (builds != nullptr && builds->grouped_lookup && !builds->joins.empty() &&
         builds->joins.front() == &node) {
