@@ -6,6 +6,7 @@
 #include <expected>
 #include <filesystem>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -130,10 +131,8 @@ TEST(Antb1EngineTest, ReportsOnlyKnobsAppliedToThisAnswer) {
     tables.push_back(TableDef{.name = name, .files = {path}});
   };
   // A small build with widely spaced keys admits the ordinary probe row filter.
-  std::vector<I> probe;
-  for (int64_t key = 0; key < 512; ++key) {
-    probe.emplace_back(key);
-  }
+  std::vector<I> probe(512);
+  std::ranges::iota(probe, int64_t{0});
   ASSERT_NO_FATAL_FAILURE(write("probe", probe));
   ASSERT_NO_FATAL_FAILURE(write("dim", {0, 1'000'000'000}));
 
