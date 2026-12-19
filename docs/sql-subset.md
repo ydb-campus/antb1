@@ -2313,10 +2313,11 @@ are not prerequisites for using the 2.0 oracle. Intentional differences are regi
   initially builds on the smaller estimated side). The ratio changes the plan, and a relation of unknown size
   is probed. Initial estimates use footer statistics. In a fact-led join chain, the binder may read a small
   dimension's keys selected by up to eight integer equalities to refine a close decision or account for a
-  wider dimension key domain. It reuses the keys across matching filters and estimates overlap separately
-  for each fact table.
+  wider dimension key domain. It reuses the keys across matching filters and estimates overlap once per
+  fact table and key column for each selection.
   When an inner join matches every column of an `INTERSECT DISTINCT` on equal types, the binder caps its
-  estimated rows at the other input's estimate. Partial keys and `INTERSECT ALL` have no such guarantee.
+  estimated rows at the other input's estimate. Filters can preserve this guarantee, including computed
+  conditions. Partial keys, computed replacements for keys and `INTERSECT ALL` have no such guarantee.
   Plain `explain` can perform this read and prints `build=left|right` on every join.
 - What the order does **not** account for: a build whose one integer key is dense enough is probed by an array
   indexed by the key rather than by a hash table, which is about twenty times faster per probe, and reducing that

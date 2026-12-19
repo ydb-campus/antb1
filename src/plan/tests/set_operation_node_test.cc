@@ -20,6 +20,7 @@
 
 #include "../join_statistics.h"
 #include "plan_test_util.h"
+#include "trace_test_util.h"
 
 namespace antb1::plan {
 namespace {
@@ -296,22 +297,113 @@ TEST(SetOperationNodeTest, IntersectionBoundsTheBuildOfAnEnclosingSemiJoin) {
   check("INTERSECT", "a.i32 = b.k + 1 AND a.s = b.label", BuildSide::kLeft);
 }
 
-TEST(SetOperationNodeTest, IntersectionBoundsTheParentBuildInTheSameJoinBlock) {
+TEST(SetOperationNodeTest, ComputedFilterPreservesOnlyDirectIntersectionKeys) {
+  const auto catalog = testing::MakeCatalog();
+  // The OR adds a computed column under the filter. A computed replacement
+  // for a key also has its own ID and cannot establish full-tuple coverage.
+  const auto check = [&](const std::string& key, BuildSide side) {
+    SCOPED_TRACE(key);
+    const auto plan = testing::PlanSql(
+        "SELECT i32 FROM t WHERE i32 IN (SELECT a.i32 FROM t a JOIN "
+        "(SELECT s AS label, " +
+            key +
+            " AS k FROM (SELECT i32, s FROM t "
+            "INTERSECT SELECT i32, s FROM t) pairs WHERE i32 > 5 OR s IS NULL) b "
+            "ON a.i32 = b.k AND a.s = b.label)",
+        catalog);
+    ASSERT_TRUE(plan.ok()) << plan.status().ToString();
+    const auto* join = testing::FirstJoin(*plan);
+    ASSERT_NE(join, nullptr);
+    ASSERT_EQ(join->kind, JoinKind::kSemi);
+    EXPECT_EQ(EstimateRows(*join->right), side == BuildSide::kRight ? 100 : 10'000);
+    EXPECT_EQ(join->build, side);
+  };
+  check("i32", BuildSide::kRight);
+  check("i32 + 1", BuildSide::kLeft);
+}
+
+TEST(SetOperationNodeTest, IntersectionBoundsTheBuildOfAnOuterJoin) {
   auto catalog = testing::MakeCatalog();
   ASSERT_TRUE(catalog.Register("wide", std::make_shared<FakeTable>(AllTypesSchema(), 500)).ok());
+  for (const auto order : {JoinOrderSearch::kCost, JoinOrderSearch::kDPccp}) {
+    SCOPED_TRACE(order == JoinOrderSearch::kCost ? "default" : "dpccp");
+    const auto plan = testing::PlanSql(
+        "SELECT a.i32 FROM t a JOIN (SELECT i32 FROM t INTERSECT SELECT i32 FROM t) d "
+        "ON d.i32 = a.i32 LEFT JOIN wide w ON a.i64 = w.i64",
+        catalog, {.join_order = order});
+    ASSERT_TRUE(plan.ok()) << plan.status().ToString();
+    const auto* join = testing::FirstJoin(*plan);
+    ASSERT_NE(join, nullptr);
+    ASSERT_EQ(join->kind, JoinKind::kLeft);
+    EXPECT_EQ(EstimateRows(*join->left), 100);
+    EXPECT_EQ(join->left_input_estimate, 100);
+    EXPECT_EQ(join->estimate, 50'000);
+    EXPECT_EQ(join->build, BuildSide::kLeft);
+  }
+}
+
+TEST(SetOperationNodeTest, IntersectionBoundPreventsMoreExpensiveSemiJoinPushdown) {
+  auto catalog = testing::MakeCatalog();
+  ASSERT_TRUE(catalog.Register("wide", std::make_shared<FakeTable>(AllTypesSchema(), 500)).ok());
+  for (const auto order : {JoinOrderSearch::kCost, JoinOrderSearch::kDPccp}) {
+    SCOPED_TRACE(order == JoinOrderSearch::kCost ? "default" : "dpccp");
+    testing::TraceRecorder sink;
+    PlannerTrace trace(sink);
+    trace.Start();
+    const auto plan = testing::PlanSql(
+        "SELECT a.i32 FROM t a JOIN (SELECT i32 FROM wide INTERSECT SELECT i32 FROM wide) d "
+        "ON d.i32 = a.i32 WHERE d.i32 IN (SELECT i32 FROM t)",
+        catalog, {.join_order = order, .trace = &trace});
+    trace.Finish(plan.ok());
+    ASSERT_TRUE(plan.ok()) << plan.status().ToString();
+    const auto* event = sink.Find("push_semi_join");
+    ASSERT_NE(event, nullptr);
+    EXPECT_EQ(testing::Fact(*event, "rows"), 500);
+    EXPECT_EQ(testing::Fact(*event, "joined_rows"), 100);
+    EXPECT_EQ(event->reason, "input_larger");
+    const auto* top = testing::FirstJoin(*plan);
+    ASSERT_NE(top, nullptr);
+    EXPECT_EQ(top->kind, JoinKind::kSemi);
+    EXPECT_EQ(top->estimate, 100);
+  }
+}
+
+TEST(SetOperationNodeTest, IntersectionBoundSurvivesRenumberingOfDisconnectedInputs) {
+  // The first FROM item is appended above the keyed core as a one-row join.
+  // Both key operands must be mapped back to their original bindings.
   const auto plan = testing::BindSql(
-      "SELECT a.i32 FROM t a JOIN (SELECT i32 FROM t INTERSECT SELECT i32 FROM t) d "
-      "ON d.i32 = a.i32 JOIN wide w ON a.i64 = w.i64",
-      catalog, {.join_order = JoinOrderSearch::kDPccp});
+      "SELECT a.i32, c.n FROM (SELECT COUNT(*) AS n FROM t) c, t a, "
+      "(SELECT i32 FROM t INTERSECT SELECT i32 FROM t) d WHERE d.i32 = a.i32",
+      testing::MakeCatalog());
   ASSERT_TRUE(plan.ok()) << plan.status().ToString();
   const auto* join = testing::FirstJoin(*plan);
   ASSERT_NE(join, nullptr);
-  // Neither key has a domain. The parent would build on wide (500 rows) if it
-  // still costed the child at 10,000 rows after the full-key cap reduced it to 100.
-  const bool build_left = join->build == BuildSide::kLeft;
-  EXPECT_EQ(testing::ScannedTable(build_left ? *join->right : *join->left), "wide");
-  EXPECT_EQ(EstimateRows(build_left ? *join->left : *join->right), 100);
-  EXPECT_EQ(join->estimate, 50'000);
+  ASSERT_EQ(join->kind, JoinKind::kOneRow);
+  EXPECT_EQ(EstimateRows(*join->left), 100);
+  EXPECT_EQ(join->estimate, 100);
+}
+
+TEST(SetOperationNodeTest, IntersectionBoundsTheParentBuildInTheSameJoinBlock) {
+  auto catalog = testing::MakeCatalog();
+  ASSERT_TRUE(catalog.Register("wide", std::make_shared<FakeTable>(AllTypesSchema(), 500)).ok());
+  const std::string sql =
+      "SELECT a.i32 FROM t a JOIN (SELECT i32 FROM t INTERSECT SELECT i32 FROM t) d "
+      "ON d.i32 = a.i32 JOIN wide w ON a.i64 = w.i64";
+  for (const bool optimized : {false, true}) {
+    SCOPED_TRACE(optimized ? "default plan" : "DPccp binding");
+    const auto plan = optimized
+                          ? testing::PlanSql(sql, catalog)
+                          : testing::BindSql(sql, catalog, {.join_order = JoinOrderSearch::kDPccp});
+    ASSERT_TRUE(plan.ok()) << plan.status().ToString();
+    const auto* join = testing::FirstJoin(*plan);
+    ASSERT_NE(join, nullptr);
+    // Neither key has a domain. Without the cap the parent would build on
+    // wide (500 rows) because the child estimate would still be 10,000.
+    const bool build_left = join->build == BuildSide::kLeft;
+    EXPECT_EQ(testing::ScannedTable(build_left ? *join->right : *join->left), "wide");
+    EXPECT_EQ(EstimateRows(build_left ? *join->left : *join->right), 100);
+    EXPECT_EQ(join->estimate, 50'000);
+  }
 }
 
 // Two identical set operations under a join: one group of the nodes themselves, keyed (exec

@@ -17,6 +17,8 @@
 #include <variant>
 #include <vector>
 
+#include <arrow/buffer.h>
+
 #include "antb1/common/check.h"
 #include "antb1/common/int128.h"
 #include "antb1/common/narrow.h"
@@ -208,17 +210,51 @@ struct RowsOf {
 RowEstimates::RowEstimates(PlannerTrace* trace)
     : trace_(trace != nullptr && trace->WantsDecisions() ? trace : nullptr) {}
 
-std::shared_ptr<arrow::Buffer> RowEstimates::FindOverlap(const OverlapLookup& lookup) const {
-  for (const auto& [request, keys] : overlaps_) {
+OverlapSelection::ProbeEstimate OverlapSelection::Estimate(const std::shared_ptr<Table>& table,
+                                                           int field, int64_t parts) {
+  const auto [it, inserted] = probes_[table].try_emplace(field);
+  auto& result = it->second;
+  if (!inserted) {
+    return result;
+  }
+  const auto sorted = keys_->span_as<int64_t>();
+  Int128 estimated = 0;
+  for (int64_t part = 0; part < parts; ++part) {
+    const auto stats = table->part_stats(part, field);
+    if (!stats.has_value() || stats->null_count < 0 || stats->rows < stats->null_count) {
+      result.rejection = "invalid_probe_statistics";
+      return result;
+    }
+    if (stats->rows == stats->null_count) {
+      continue;
+    }
+    const auto min = stats->min.and_then(Int128ToInt64);
+    const auto max = stats->max.and_then(Int128ToInt64);
+    if (!min.has_value() || !max.has_value() || *max < *min) {
+      result.rejection = "invalid_probe_range";
+      return result;
+    }
+    const auto first = std::ranges::lower_bound(sorted, *min);
+    const auto last = std::ranges::upper_bound(first, sorted.end(), *max);
+    estimated +=
+        Int128{stats->rows - stats->null_count} * (last - first) / (Int128{*max} - *min + 1);
+  }
+  result.rows = Int128ToInt64(estimated);
+  return result;
+}
+
+OverlapSelection* RowEstimates::FindOverlap(const OverlapLookup& lookup) {
+  for (auto& [request, selection] : overlaps_) {
     if (request == lookup) {
-      return keys;
+      return &selection;
     }
   }
   return nullptr;
 }
 
-void RowEstimates::CacheOverlap(OverlapLookup lookup, std::shared_ptr<arrow::Buffer> keys) {
-  overlaps_.emplace_back(std::move(lookup), std::move(keys));
+OverlapSelection* RowEstimates::CacheOverlap(OverlapLookup lookup,
+                                             std::shared_ptr<arrow::Buffer> keys) {
+  return &overlaps_.emplace_back(std::move(lookup), std::move(keys)).second;
 }
 
 RowEstimates::OverlapScan RowEstimates::ReserveOverlapScan(int64_t rows, int64_t parts,
@@ -664,6 +700,10 @@ bool MatchesDistinctIntersection(const LogicalNode& input, std::span<const JoinK
       node = project->input.get();
     } else if (const auto* filter = std::get_if<FilterNode>(node)) {
       node = filter->input.get();
+    } else if (const auto* compute = std::get_if<ComputeNode>(node)) {
+      // Compound filters append a computed predicate. Follow only unchanged
+      // column IDs through this layer, never an expression back to its inputs.
+      node = compute->input.get();
     } else {
       break;
     }

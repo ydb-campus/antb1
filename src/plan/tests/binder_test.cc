@@ -4343,6 +4343,196 @@ class OverlapScanTable final : public FakeTable {
   mutable int finishes_ = 0;
 };
 
+class OverlapRefinementTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    const auto schema = arrow::schema({arrow::field("region", arrow::int32()),
+                                       arrow::field("product", arrow::int32()),
+                                       arrow::field("backup", arrow::int32())});
+    sales_ = std::make_shared<FakeTable>(schema, 10'000);
+    sales_->WithParts({5'000, 5'000})
+        .WithStats(0, 0, {.min = 1, .max = 10, .rows = 5'000})
+        .WithStats(1, 0, {.min = 1, .max = 10, .rows = 5'000})
+        .WithStats(0, 2, {.min = 11, .max = 20, .rows = 5'000})
+        .WithStats(1, 2, {.min = 11, .max = 20, .rows = 5'000});
+    ASSERT_TRUE(catalog_.Register("sales", sales_).ok());
+
+    // The same filter selects key 1 from regions, but key 10,000 from either
+    // regions.alternate or the other dimension's id.
+    const auto region_schema =
+        arrow::schema({arrow::field("id", arrow::int32()), arrow::field("code", arrow::int32()),
+                       arrow::field("alternate", arrow::int32())});
+    arrow::Int32Builder ids;
+    arrow::Int32Builder reversed;
+    for (int32_t i = 1; i <= 10'000; ++i) {
+      ASSERT_TRUE(ids.Append(i).ok());
+      ASSERT_TRUE(reversed.Append(10'001 - i).ok());
+    }
+    const auto forward = ids.Finish().ValueOrDie();
+    const auto backward = reversed.Finish().ValueOrDie();
+    const auto dimension = [&](bool reverse) {
+      auto table = std::make_shared<OverlapScanTable>(region_schema, 10'000);
+      for (int i = 0; i < 3; ++i) {
+        table->WithStats(0, i, {.min = 1, .max = 10'000, .rows = 10'000});
+      }
+      table->WithBatch(arrow::RecordBatch::Make(region_schema, 10'000,
+                                                {reverse ? backward : forward, forward, backward}));
+      return table;
+    };
+    regions_ = dimension(false);
+    ASSERT_TRUE(catalog_.Register("regions", regions_).ok());
+    ASSERT_TRUE(catalog_.Register("other_regions", dimension(true)).ok());
+    const auto key = arrow::schema({arrow::field("id", arrow::int32())});
+    auto products = std::make_shared<FakeTable>(key, 100);
+    products->WithStats(0, 0, {.min = 1, .max = 100, .rows = 100});
+    ASSERT_TRUE(catalog_.Register("products", products).ok());
+    ASSERT_TRUE(catalog_.Register("allowed", std::make_shared<FakeTable>(key, 500)).ok());
+  }
+
+  static std::string Branch(int code, std::string_view probe = "region",
+                            std::string_view table = "regions", std::string_view key = "id") {
+    return std::format(
+        "SELECT f.product FROM sales f JOIN {} r ON f.{} = r.{} "
+        "JOIN products p ON f.product = p.id WHERE r.code = {}",
+        table, probe, key, code);
+  }
+
+  Catalog catalog_;
+  std::shared_ptr<FakeTable> sales_;
+  std::shared_ptr<OverlapScanTable> regions_;
+};
+
+TEST_F(OverlapRefinementTest, DoesNotRebindWhenNoOverlapCanSwitchTheBuild) {
+  // At most 10,000 rows can match. The build switch needs twice 6,000.
+  sales_->WithStats(0, 0, {.min = 1, .max = 1, .rows = 5'000})
+      .WithStats(1, 0, {.min = 1, .max = 1, .rows = 5'000});
+  auto wide =
+      std::make_shared<FakeTable>(arrow::schema({arrow::field("id", arrow::int32())}), 6'000);
+  wide->WithStats(0, 0, {.min = 1, .max = 6'000, .rows = 6'000});
+  ASSERT_TRUE(catalog_.Register("wide", wide).ok());
+  JoinSearchStats stats;
+  const auto plan = testing::PlanSql(
+      "SELECT f.product FROM sales f JOIN regions r ON f.region = r.id "
+      "JOIN wide w ON f.product = w.id WHERE r.code = 1",
+      catalog_, {.join_search_stats = &stats});
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  EXPECT_FALSE(stats.legacy_fallback);
+  EXPECT_EQ(regions_->reads(), 0);
+}
+
+TEST_F(OverlapRefinementTest, ReusesFactRangesOnlyForTheSameLookupAndProbe) {
+  const auto once = BindSql(Branch(1), catalog_, {.join_order = JoinOrderSearch::kDPccp});
+  ASSERT_TRUE(once.ok()) << once.status();
+  const int64_t single_reads = sales_->stats_reads();
+  ASSERT_EQ(regions_->reads(), 1);
+  const auto repeated = BindSql(Branch(1) + " UNION ALL " + Branch(1), catalog_,
+                                {.join_order = JoinOrderSearch::kDPccp});
+  ASSERT_TRUE(repeated.ok()) << repeated.status();
+  EXPECT_EQ(regions_->reads(), 2);
+  EXPECT_EQ(sales_->stats_reads() - single_reads, single_reads);
+
+  const auto plan = BindSql(Branch(1) + " UNION ALL " + Branch(1, "backup") + " UNION ALL " +
+                                Branch(1, "region", "regions", "alternate") + " UNION ALL " +
+                                Branch(1, "region", "other_regions"),
+                            catalog_, {.join_order = JoinOrderSearch::kDPccp});
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  EXPECT_EQ(regions_->reads(), 4);
+  const auto* branches = std::get_if<UnionAllNode>(plan->root.get());
+  ASSERT_NE(branches, nullptr);
+  ASSERT_EQ(branches->inputs.size(), 4U);
+  for (std::size_t i = 0; i < branches->inputs.size(); ++i) {
+    SCOPED_TRACE(i);
+    const auto* join = testing::FirstJoin(LogicalPlan{.root = branches->inputs[i]});
+    ASSERT_NE(join, nullptr);
+    EXPECT_EQ(join->build, i == 0 ? BuildSide::kRight : BuildSide::kLeft);
+  }
+}
+
+TEST_F(OverlapRefinementTest, CachesOnlyTheSelectedKeysWithinTheBindBudget) {
+  // Both 80,000-byte reads fit if the first retains just its single key.
+  arrow::ProxyMemoryPool pool(arrow::default_memory_pool());
+  arrow::CappedMemoryPool capped(&pool, 100'000);
+  const auto plan = BindSql(Branch(1) + " UNION ALL " + Branch(2), catalog_,
+                            {.join_order = JoinOrderSearch::kDPccp, .bind_pool = &capped});
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  EXPECT_EQ(regions_->reads(), 2);
+  const auto* branches = std::get_if<UnionAllNode>(plan->root.get());
+  ASSERT_NE(branches, nullptr);
+  ASSERT_EQ(branches->inputs.size(), 2U);
+  for (const auto& input : branches->inputs) {
+    const auto* join = testing::FirstJoin(LogicalPlan{.root = input});
+    ASSERT_NE(join, nullptr);
+    EXPECT_EQ(join->build, BuildSide::kRight);
+    EXPECT_EQ(EstimateRows(*join->left), 1'000);
+  }
+  EXPECT_EQ(pool.bytes_allocated(), 0);
+}
+
+TEST_F(OverlapRefinementTest, EmptySelectionIsReusedAndReleasesItsScanBuffer) {
+  // Both predicates are in range, but no row satisfies both.
+  const std::string empty = Branch(1) + " AND r.alternate = 1";
+  arrow::ProxyMemoryPool pool(arrow::default_memory_pool());
+  arrow::CappedMemoryPool capped(&pool, 80'000);
+  const auto plan = BindSql(empty + " UNION ALL " + empty + " UNION ALL " + Branch(2), catalog_,
+                            {.join_order = JoinOrderSearch::kDPccp, .bind_pool = &capped});
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  EXPECT_EQ(regions_->reads(), 2);
+  const auto* branches = std::get_if<UnionAllNode>(plan->root.get());
+  ASSERT_NE(branches, nullptr);
+  ASSERT_EQ(branches->inputs.size(), 3U);
+  const auto* last = testing::FirstJoin(LogicalPlan{.root = branches->inputs.back()});
+  ASSERT_NE(last, nullptr);
+  EXPECT_EQ(last->build, BuildSide::kRight);
+}
+
+TEST_F(OverlapRefinementTest, LaterOverlapReadAlsoRevisitsEarlierBuilds) {
+  // The full region range makes the first estimate one row. Only the
+  // two-row lookup is close enough to trigger a read. That read reveals
+  // 5,000 matches, so both lookups should build on their dimensions.
+  sales_->WithStats(0, 0, {.min = 1, .max = 1, .rows = 5'000})
+      .WithStats(1, 0, {.min = 10'000, .max = 10'000, .rows = 5'000});
+  const auto key = arrow::schema({arrow::field("id", arrow::int32())});
+  ASSERT_TRUE(catalog_.Register("tiny", std::make_shared<FakeTable>(key, 2)).ok());
+  const auto plan = BindSql(
+      "SELECT f.product FROM sales f JOIN regions r ON f.region = r.id "
+      "JOIN products p ON f.product = p.id JOIN tiny y ON f.backup = y.id WHERE r.code = 1",
+      catalog_, {.join_order = JoinOrderSearch::kGreedy});
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  EXPECT_EQ(regions_->reads(), 1);
+  const auto* last = testing::FirstJoin(*plan);
+  ASSERT_NE(last, nullptr);
+  ASSERT_EQ(testing::ScannedTable(*last->right), "tiny");
+  EXPECT_EQ(last->build, BuildSide::kRight);
+  const auto* earlier = std::get_if<JoinNode>(last->left.get());
+  ASSERT_NE(earlier, nullptr);
+  EXPECT_EQ(EstimateRows(*earlier->left), 5'000);
+  EXPECT_EQ(earlier->build, BuildSide::kRight);
+}
+
+TEST_F(OverlapRefinementTest, RecomputesSelectiveJoinsAfterRefiningTheFirstJoin) {
+  // The initial one-row estimate for each join is rounded. Recomputing the
+  // second join from 10,000 matches and a 1% selectivity gives 100 rows.
+  sales_->WithStats(0, 0, {.min = 1, .max = 1, .rows = 5'000})
+      .WithStats(1, 0, {.min = 1, .max = 1, .rows = 5'000})
+      .WithStats(0, 1, {.min = 1, .max = 5'000, .rows = 5'000})
+      .WithStats(1, 1, {.min = 5'001, .max = 10'000, .rows = 5'000});
+  for (const auto order : {JoinOrderSearch::kCost, JoinOrderSearch::kDPccp}) {
+    SCOPED_TRACE(order == JoinOrderSearch::kCost ? "default" : "dpccp");
+    const auto plan = testing::PlanSql("SELECT id FROM allowed WHERE id IN (" + Branch(1) + ")",
+                                       catalog_, {.join_order = order});
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    const auto* semi = testing::FirstJoin(*plan);
+    ASSERT_NE(semi, nullptr);
+    ASSERT_EQ(semi->kind, JoinKind::kSemi);
+    const auto* inner = testing::FirstJoin(LogicalPlan{.root = semi->right});
+    ASSERT_NE(inner, nullptr);
+    ASSERT_EQ(testing::ScannedTable(*inner->right), "products");
+    EXPECT_EQ(EstimateRows(*inner->left), 10'000);
+    EXPECT_EQ(inner->estimate, 100);
+    EXPECT_EQ(semi->build, BuildSide::kRight);
+  }
+}
+
 TEST(BinderTest, RefinesCloseBuildSideFromSelectedKeyOverlap) {
   const auto sales_schema = arrow::schema(
       {arrow::field("region_key", arrow::int32()), arrow::field("product_key", arrow::int32())});
