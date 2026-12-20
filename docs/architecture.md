@@ -812,6 +812,11 @@ For a count over a left-associated distinct difference, identical lookup scans c
 encoded build input. The first scan interns the projected label tuple, and later operands replay
 its encoded batches. Each join still builds on its original join key. The set operation compares
 tuple IDs and any other set keys, and the count does not need to decode the labels.
+For large lookups, the first scan can partition binary tuples by hash across workers. Each
+partition keeps its own dictionary across batches and compares the full tuples, including NULLs.
+The partition number and local ID together identify a tuple. Workers write IDs at the original
+row positions so replay preserves the association with each join key. Plans that decode labels
+keep a single dictionary with dense IDs.
 The first decoded batch estimates the total tuple width before encoding. A wide sample or an
 encoding or cache allocation failure retries with ordinary lookup builds. Retained batches and
 their directory are charged to the query memory pool.
