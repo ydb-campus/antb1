@@ -44,6 +44,7 @@
 #include "antb1/exec/table_scan.h"
 #include "antb1/plan/logical_plan.h"
 
+#include "../group_key_dictionary.h"
 #include "../group_table.h"
 #include "../part_operators.h"
 #include "../part_pruning.h"
@@ -1513,6 +1514,99 @@ TEST_F(PartOperatorsTest, IntersectDedupAcceptsLookupKeysAndPayloadWithNoValuesB
   }
 }
 
+// Each pair occurs again in a later batch at a different offset. IDs can depend on the
+// partitioning, but equal pairs must agree across the whole lookup, including NULLs.
+void CheckParallelLookupTuples(arrow::internal::Executor* pool) {
+  constexpr int64_t kWidth = 257;
+  constexpr int64_t kPairs = kWidth * kWidth;
+  constexpr int64_t kRows = (2 * kPairs) + 17;
+  constexpr int64_t kBatch = 32'768;
+  const auto label = [](int64_t value) -> std::optional<std::string> {
+    if (value == 0) {
+      return std::nullopt;
+    }
+    if (value == 1) {
+      return "";
+    }
+    return std::string(1, '\0') + std::to_string(value);
+  };
+  std::vector<std::optional<std::string>> left;
+  std::vector<std::optional<std::string>> right;
+  std::vector<std::optional<int64_t>> keys;
+  for (int64_t row = 0; row <= kRows; ++row) {
+    left.push_back(label(row % kWidth));
+    right.push_back(label((row / kWidth) % kWidth));
+    keys.emplace_back(row);
+  }
+  const auto schema =
+      arrow::schema({arrow::field("a", arrow::binary()), arrow::field("k", arrow::int64()),
+                     arrow::field("b", arrow::binary())});
+  const auto rows = arrow::RecordBatch::Make(
+      schema, kRows + 1, {testing::Strings(left), Int64s(keys), testing::Strings(right)});
+  // An empty batch must not decide whether the first nonempty batch uses partitions.
+  std::vector<Batch> batches{{.data = rows->Slice(0, 0)}};
+  for (int64_t start = 1; start <= kRows; start += kBatch) {
+    batches.push_back({.data = rows->Slice(start, kBatch)});
+  }
+  MemoryBudget budget(std::nullopt);
+  // One task per worker for hashing, then one per dictionary. Fail during the
+  // second nonempty batch's dictionary updates, with the first already interned.
+  testing::ThrowingExecutor executor(pool, (3 * kThreads) + 1);
+  const ExecContext ctx{
+      .pool = &budget, .executor = &executor, .threads = kThreads, .budget = &budget};
+  auto input = std::make_unique<testing::ScriptedSource>(schema, batches);
+  EncodeLookupTuple encoder(std::move(input), {2, 0}, nullptr, kRows);
+  ASSERT_TRUE(Drain(encoder, ctx).status().IsOutOfMemory());
+  EXPECT_EQ(budget.bytes_allocated(), 0);
+  const int submitted = executor.spawns();
+  {
+    const auto result = Drain(encoder, ctx);
+    ASSERT_TRUE(result.ok()) << result.status();
+    EXPECT_GT(executor.spawns(), submitted);
+    ASSERT_EQ((*result)->num_rows(), kRows);
+    EXPECT_EQ((*result)->column(0)->type()->id(), arrow::Type::NA);
+    EXPECT_TRUE((*result)->column(1)->Equals(arrow::ChunkedArray(rows->column(1)->Slice(1))));
+    const auto& ids = (*result)->column(2);
+    ASSERT_EQ(ids->type()->id(), arrow::Type::INT32);
+    ASSERT_EQ(ids->null_count(), 0);
+    EXPECT_TRUE(ids->Slice(kPairs)->Equals(ids->Slice(0, kRows - kPairs)));
+    const auto unique = arrow::compute::Unique(ids);
+    ASSERT_TRUE(unique.ok()) << unique.status();
+    EXPECT_EQ((*unique)->length(), kPairs);
+  }
+  EXPECT_EQ(budget.bytes_allocated(), 0);
+
+  // Reopen a partially consumed parallel run on its own executor. The worker must
+  // discard the old partitions and assign the same dense IDs as a serial run.
+  const auto serial = Drain(encoder, ExecContext{});
+  ASSERT_TRUE(serial.ok()) << serial.status();
+  ExecContext parallel{.pool = &budget, .executor = pool, .threads = kThreads, .budget = &budget};
+  ASSERT_TRUE(encoder.Open(parallel).ok());
+  ASSERT_TRUE(encoder.Next().ok());  // leading empty batch
+  ASSERT_TRUE(encoder.Next().ok());  // populate the partitions
+  EXPECT_GT(budget.bytes_allocated(), 0);
+  const auto worker = pool->Submit([&] -> arrow::Status {
+    ARROW_ASSIGN_OR_RAISE(const auto result, Drain(encoder, parallel));
+    if (!result->Equals(**serial)) {
+      return arrow::Status::Invalid("worker and serial tuple IDs differ");
+    }
+    return arrow::Status::OK();
+  });
+  ASSERT_TRUE(worker.ok()) << worker.status();
+  ASSERT_TRUE(worker->status().ok()) << worker->status();
+  EXPECT_EQ(budget.bytes_allocated(), 0);
+
+  // A decoder still needs one dense dictionary, even for the same large input.
+  const int before = executor.spawns();
+  auto dictionary = std::make_shared<GroupKeyDictionary>();
+  EncodeLookupTuple decoded(std::make_unique<testing::ScriptedSource>(schema, std::move(batches)),
+                            {2, 0}, dictionary, kRows);
+  ASSERT_TRUE(Drain(decoded, ctx).ok());
+  EXPECT_EQ(executor.spawns(), before);
+  ASSERT_EQ(dictionary->tuple_values.size(), 2);
+  EXPECT_EQ(dictionary->tuple_values.front().length(), kPairs);
+}
+
 int64_t SetIdRows(const ProfileNode& node) {
   int64_t rows = node.name() == "HashJoin" ? MetricValue(node, "set_id_rows") : 0;
   for (const auto* child : node.children()) {
@@ -1640,6 +1734,7 @@ void CheckDedupProfileAfterRetry(arrow::internal::Executor* pool);
 TEST_F(PartOperatorsTest, UnionsKeepInputThenPartOrder) {
   const auto pool = Pool();
   CheckDistinctSetWindow(pool.get());
+  CheckParallelLookupTuples(pool.get());
   CheckEncodedSets(pool.get());
   CheckDedupProfileAfterRetry(pool.get());
   const auto x = Column(0, "x", LogicalType::kBigInt);

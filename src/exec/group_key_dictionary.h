@@ -1,11 +1,16 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <new>
+#include <numeric>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -20,10 +25,13 @@
 
 #include "antb1/common/check.h"
 #include "antb1/common/int128.h"
+#include "antb1/common/narrow.h"
 #include "antb1/exec/operator.h"
 #include "antb1/exec/profile.h"
 
 #include "group_table.h"
+#include "partition_lanes.h"
+#include "pool_vector.h"
 
 namespace antb1::exec {
 
@@ -59,6 +67,7 @@ class EncodeLookupTuple final : public Operator {
   const std::shared_ptr<arrow::Schema>& output_schema() const override { return schema_; }
 
   arrow::Status Open(ExecContext& ctx) override {
+    ResetGroupers();
     if (dictionary_ != nullptr) {
       dictionary_->tuple_values.clear();
       dictionary_->encoding_failed = false;
@@ -66,6 +75,14 @@ class EncodeLookupTuple final : public Operator {
     input_bytes_ = 0;
     sampled_ = false;
     kernels_ = std::make_unique<arrow::compute::ExecContext>(ctx.pool);
+    // Only the shared count path can use opaque IDs. A decoder needs the single
+    // dense dictionary in GetUniques order. Never wait on our own executor.
+    executor_ = nullptr;
+    if (dictionary_ == nullptr && expected_rows_.value_or(0) >= kMinLookupRows && ctx.threads > 1 &&
+        ctx.executor != nullptr && !ctx.executor->IsCurrentExecutor()) {
+      executor_ = ctx.executor;
+      lane_count_ = std::bit_ceil(std::min(Narrow<std::size_t>(ctx.threads), kMaxLanes));
+    }
     auto grouper = arrow::compute::Grouper::Make(types_, kernels_.get());
     if (!grouper.ok()) {
       if (dictionary_ != nullptr) {
@@ -87,12 +104,104 @@ class EncodeLookupTuple final : public Operator {
   }
 
   arrow::Status Close() override {
-    grouper_.reset();
-    kernels_.reset();
+    ResetGroupers();
     return input_->Close();
   }
 
  private:
+  static constexpr std::size_t kMaxLanes = 16;
+  static constexpr int64_t kMinLookupRows = 131'072;
+  static constexpr int64_t kMinBatchRows = 8192;
+  using Offsets = std::array<std::uint32_t, kMaxLanes + 1>;
+
+  // Both the serial and partitioned groupers borrow the kernel context.
+  void ResetGroupers() {
+    lanes_.clear();
+    grouper_.reset();
+    kernels_.reset();
+  }
+
+  // Partition just the row numbers. Each worker gathers its own keys and writes
+  // the IDs back at the original positions, leaving unrelated columns untouched.
+  arrow::Status Route(const arrow::compute::ExecBatch& keys, PoolVector<std::uint32_t>& order,
+                      Offsets& offsets) const {
+    // The tuple byte cap bounds the number of binary offsets in a batch.
+    const auto count = Narrow<std::uint32_t>(keys.length);
+    PoolVector<std::uint64_t> hashes(kernels_->memory_pool());
+    ARROW_RETURN_NOT_OK(hashes.Resize(count));
+    const auto chunks = std::min(lanes_.size(), std::max<std::size_t>(1, count / 4096));
+    ARROW_RETURN_NOT_OK(ForEach(executor_, chunks, [&](std::size_t i) {
+      const auto begin = count * i / chunks;
+      const auto length = (count * (i + 1) / chunks) - begin;
+      return KeyHashes(keys.Slice(Narrow<int64_t>(begin), Narrow<int64_t>(length)),
+                       std::span(hashes.data(), count).subspan(begin, length));
+    }));
+    const auto lane = [&](std::size_t row) { return hashes[row] & (lanes_.size() - 1); };
+    for (std::size_t j = 0; j < count; ++j) {
+      ++offsets[lane(j) + 1];
+    }
+    std::partial_sum(offsets.begin(), offsets.end(), offsets.begin());
+    auto next = offsets;
+    ARROW_RETURN_NOT_OK(order.Resize(count));
+    for (std::uint32_t j = 0; j < count; ++j) {
+      order[next[lane(j)]++] = j;
+    }
+    return arrow::Status::OK();
+  }
+
+  arrow::Status EncodeLane(const arrow::compute::ExecBatch& keys, std::size_t lane,
+                           std::span<const std::uint32_t> rows, std::int32_t* out) {
+    if (rows.empty()) {
+      return arrow::Status::OK();
+    }
+    const auto length = Narrow<int64_t>(rows.size());
+    const arrow::UInt32Array indices(length, arrow::Buffer::Wrap(rows.data(), length));
+    arrow::compute::ExecContext ctx(kernels_->memory_pool());
+    std::vector<arrow::Datum> columns;
+    columns.reserve(keys.values.size());
+    for (const auto& key : keys.values) {
+      ARROW_ASSIGN_OR_RAISE(
+          auto values, arrow::compute::Take(*key.make_array(), indices,
+                                            arrow::compute::TakeOptions::NoBoundsCheck(), &ctx));
+      columns.emplace_back(std::move(values));
+    }
+    const arrow::compute::ExecBatch compact(std::move(columns), length);
+    ARROW_ASSIGN_OR_RAISE(const auto ids, lanes_[lane]->Consume(arrow::compute::ExecSpan(compact)));
+    if (lanes_[lane]->num_groups() > std::numeric_limits<std::int32_t>::max() / lanes_.size()) {
+      return arrow::Status::OutOfMemory("tuple group key dictionary exceeds its ID limit");
+    }
+    // Hashes only choose a lane. The Grouper checks full tuples, including NULLs.
+    // The pair (local ID, lane) is unique across every batch and cache replay.
+    const auto* local = ids.array()->GetValues<std::uint32_t>(1);
+    for (std::size_t j = 0; j < rows.size(); ++j) {
+      out[rows[j]] = Narrow<std::int32_t>((local[j] * lanes_.size()) + lane);
+    }
+    return arrow::Status::OK();
+  }
+
+  arrow::Result<std::shared_ptr<arrow::Array>> TupleIds(const arrow::compute::ExecBatch& keys) {
+    if (lanes_.empty()) {
+      ARROW_ASSIGN_OR_RAISE(const auto ids, grouper_->Consume(arrow::compute::ExecSpan(keys)));
+      ARROW_ASSIGN_OR_RAISE(
+          const auto signed_ids,
+          arrow::compute::Cast(ids, arrow::int32(), arrow::compute::CastOptions::Safe(),
+                               kernels_.get()));
+      return signed_ids.make_array();
+    }
+    PoolVector<std::uint32_t> order(kernels_->memory_pool());
+    Offsets offsets{};
+    ARROW_RETURN_NOT_OK(Route(keys, order, offsets));
+    const auto bytes = keys.length * static_cast<int64_t>(sizeof(std::int32_t));
+    ARROW_ASSIGN_OR_RAISE(auto buffer, arrow::AllocateBuffer(bytes, kernels_->memory_pool()));
+    auto* out = buffer->mutable_data_as<std::int32_t>();
+    const auto rows = std::span(order.data(), order.size());
+    auto* executor = keys.length < kMinBatchRows ? nullptr : executor_;
+    ARROW_RETURN_NOT_OK(ForEach(executor, lanes_.size(), [&](std::size_t i) {
+      return EncodeLane(keys, i, rows.subspan(offsets[i], offsets[i + 1] - offsets[i]), out);
+    }));
+    return std::make_shared<arrow::Int32Array>(keys.length, std::move(buffer));
+  }
+
   arrow::Result<Batch> Encode(Batch batch) {
     if (batch.end()) {
       if (dictionary_ != nullptr) {
@@ -123,14 +232,18 @@ class EncodeLookupTuple final : public Operator {
           static_cast<Int128>(kMaxTupleInputBytes) * length) {
         return arrow::Status::OutOfMemory("sampled lookup tuple exceeds its estimated byte cap");
       }
+      // Decide once. Even a small final batch must use the same dictionaries.
+      if (executor_ != nullptr && length >= kMinBatchRows) {
+        lanes_.reserve(lane_count_);
+        lanes_.push_back(std::move(grouper_));
+        while (lanes_.size() < lane_count_) {
+          ARROW_ASSIGN_OR_RAISE(auto lane, arrow::compute::Grouper::Make(types_, kernels_.get()));
+          lanes_.push_back(std::move(lane));
+        }
+      }
     }
     const arrow::compute::ExecBatch keys(std::move(input), length);
-    ARROW_ASSIGN_OR_RAISE(const auto ids, grouper_->Consume(arrow::compute::ExecSpan(keys)));
-    ARROW_ASSIGN_OR_RAISE(
-        const auto signed_ids,
-        arrow::compute::Cast(ids, arrow::int32(), arrow::compute::CastOptions::Safe(),
-                             kernels_.get()));
-    arrays[static_cast<std::size_t>(columns_.front())] = signed_ids.make_array();
+    ARROW_ASSIGN_OR_RAISE(arrays[static_cast<std::size_t>(columns_.front())], TupleIds(keys));
     for (std::size_t i = 1; i < columns_.size(); ++i) {
       arrays[static_cast<std::size_t>(columns_[i])] = std::make_shared<arrow::NullArray>(length);
     }
@@ -149,6 +262,9 @@ class EncodeLookupTuple final : public Operator {
   std::shared_ptr<arrow::Schema> schema_;
   std::unique_ptr<arrow::compute::ExecContext> kernels_;
   std::unique_ptr<arrow::compute::Grouper> grouper_;
+  arrow::internal::Executor* executor_ = nullptr;
+  std::size_t lane_count_ = 1;
+  std::vector<std::unique_ptr<arrow::compute::Grouper>> lanes_;
 };
 
 // The operands of a set operation open one at a time. Identical lookup scans can replay the
