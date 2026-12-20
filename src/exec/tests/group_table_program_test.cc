@@ -351,12 +351,14 @@ TEST_F(GroupTableProgramTest, DeferredDistinctKeepsOnlySelectedKeysAndMergesNull
       const auto mask = testing::Bools(keep)->Slice(1);
       ASSERT_TRUE(part->Consume(*rows, static_cast<const arrow::BooleanArray*>(mask.get())).ok());
       EXPECT_EQ(part->deferred_rows(), kSelected);
+      EXPECT_EQ(part->local_rows(), 0);
       EXPECT_EQ(part->num_groups(), 0U);
       // The small tail stays local. One key overlaps the deferred batch and one is new.
       ASSERT_TRUE(part->Consume(*rows->Slice(0, 2)).ok());
     }
     EXPECT_TRUE(input.expired());
     EXPECT_EQ(part->deferred_rows(), kSelected);
+    EXPECT_EQ(part->local_rows(), 2);
     EXPECT_EQ(part->num_groups(), 2U);
     ASSERT_TRUE(part->Finish().ok());
     auto dest = GroupTable::MakeLocal(keys, {}, 3, &budget, &budget, true, 1).ValueOrDie();

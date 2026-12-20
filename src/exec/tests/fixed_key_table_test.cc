@@ -1353,6 +1353,75 @@ TYPED_TEST(FixedKeyTableTest, FailedScratchAndGrowthAllocationsAllowRetry) {
   EXPECT_GE(failures, 7U);
 }
 
+TYPED_TEST(FixedKeyTableTest, RefusedGroupReservationsPreserveTheIndexAndAllowRetry) {
+  const auto layout = LayoutOf({arrow::int64(), arrow::int32()});
+  const auto first =
+      BatchOf({Int64s({0, 3, 5, std::nullopt, 0}), Int32s({1, 0, std::nullopt, 5, 1})});
+  const auto next =
+      BatchOf({Int64s({5, 7, 0, 3, std::nullopt}), Int32s({std::nullopt, 4, 1, 0, 5})});
+  for (const bool throws : {false, true}) {
+    SCOPED_TRACE(throws);
+    // Refuse the replacement keys, control bytes and slots in turn.
+    for (std::size_t fail = 0; fail < 3; ++fail) {
+      SCOPED_TRACE(fail);
+      RefusingPool pool(&this->budget_);
+      {
+        FixedKeyTable<16, TestFixture::kGrowth> table(layout, &pool, {.estimate = false});
+        ASSERT_EQ(IdsOf(table, first), (std::vector<std::uint32_t>{0, 1, 2, 3, 0}));
+        const auto bytes = pool.bytes_allocated();
+        const auto slots = table.capacity();
+        pool.RefuseAfter(fail, throws);
+        const auto refused = table.TryReserveGroups(128);
+        ASSERT_TRUE(refused.ok()) << refused.status();
+        EXPECT_FALSE(*refused);
+        EXPECT_EQ(pool.bytes_allocated(), bytes);
+        EXPECT_EQ(table.capacity(), slots);
+        EXPECT_EQ(table.num_groups(), 4U);
+        EXPECT_EQ(IdsOf(table, next), (std::vector<std::uint32_t>{2, 4, 0, 1, 3}));
+        const auto retried = table.TryReserveGroups(128);
+        ASSERT_TRUE(retried.ok()) << retried.status();
+        EXPECT_TRUE(*retried);
+        EXPECT_GT(table.capacity(), slots);
+        EXPECT_EQ(IdsOf(table, first), (std::vector<std::uint32_t>{0, 1, 2, 3, 0}));
+        EXPECT_EQ(IdsOf(table, next), (std::vector<std::uint32_t>{2, 4, 0, 1, 3}));
+      }
+      EXPECT_EQ(pool.bytes_allocated(), 0);
+    }
+  }
+}
+
+TYPED_TEST(FixedKeyTableTest, GroupReservationsGrowOnlyAsNeededUpToTheGroupLimit) {
+  arrow::ProxyMemoryPool pool(&this->budget_);
+  FixedKeyTable<8, TestFixture::kGrowth> table(LayoutOf({arrow::int64()}), &pool,
+                                               {.estimate = false, .max_groups = 64});
+  ASSERT_EQ(IdsOf(table, BatchOf({Int64s(KeysFrom(0, 32))})).size(), 32U);
+  const auto slots = table.capacity();
+  // Only the key array needs to grow for the 33rd group.
+  EXPECT_TRUE(table.TryReserveGroups(33).ValueOrDie());
+  EXPECT_EQ(table.capacity(), slots);
+  EXPECT_TRUE(table.TryReserveGroups(1024).ValueOrDie());
+  EXPECT_EQ(table.capacity(), 128U);  // room for 64 groups at a load of 7/8
+  const auto allocations = pool.num_allocations();
+  for (const auto target : {0U, 31U, 32U, 63U, 64U, 1024U}) {
+    EXPECT_FALSE(table.TryReserveGroups(target).ValueOrDie()) << target;
+  }
+  EXPECT_EQ(pool.num_allocations(), allocations);
+  EXPECT_EQ(table.num_groups(), 32U);
+}
+
+TYPED_TEST(FixedKeyTableTest, GroupReservationAllowanceIncludesAllRoundedBuffers) {
+  arrow::ProxyMemoryPool pool(&this->budget_);
+  FixedKeyTable<16, TestFixture::kGrowth> table(LayoutOf({arrow::int64(), arrow::int32()}), &pool,
+                                                {});
+  // 129 keys, 256 slots and the control bytes with their mirror, rounded separately.
+  constexpr int64_t kBytes = 2112 + 1024 + 320;
+  const auto before = pool.num_allocations();
+  EXPECT_FALSE(table.TryReserveGroups(129, kBytes - 1).ValueOrDie());
+  EXPECT_EQ(pool.num_allocations(), before);
+  EXPECT_TRUE(table.TryReserveGroups(129, kBytes).ValueOrDie());
+  EXPECT_EQ(pool.bytes_allocated(), kBytes);
+}
+
 TYPED_TEST(FixedKeyTableTest, FailedGrowthKeepsExistingIdsAndOwnedUniques) {
   const auto first = BatchOf({Int64s(KeysFrom(0, 300))});
   const auto more = BatchOf({Int64s(KeysFrom(300, 900))});

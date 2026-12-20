@@ -4551,10 +4551,83 @@ void CheckDeferredFullJoin(plan::Catalog& catalog, arrow::internal::Executor* ex
   EXPECT_EQ(MetricOf(*inputs[0], "raw_rows"), 2 * (kRows - kBlock));
   EXPECT_EQ(MetricOf(*inputs[0], "local_rows"), 2 * kBlock);
   EXPECT_EQ(MetricOf(*inputs[0], "groups"), (2 * kBlock) + (kBlock / 2));
+  const auto presized = MetricOf(*inputs[0], "merge_presized_partitions").value_or(0);
+  EXPECT_GT(presized, 0);
+  EXPECT_LE(presized, Narrow<int64_t>(GroupTable::kPartitions));
+  EXPECT_FALSE(MetricOf(*inputs[1], "merge_presized_partitions").has_value());
   EXPECT_FALSE(MetricOf(*inputs[1], "raw_parts").has_value());
   EXPECT_FALSE(MetricOf(*inputs[1], "raw_rows").has_value());
   EXPECT_EQ(MetricOf(*inputs[1], "local_rows"), 2 * kRows);
   EXPECT_EQ(MetricOf(*inputs[1], "groups"), 24);
+}
+
+TEST_F(HashJoinPlanTest, GroupedFullJoinCountsPresizesFromTheFirstTwoOfNineParts) {
+  constexpr int64_t kBatch = 1024;
+  std::vector<std::optional<int64_t>> keys((2 * kBatch) + 1, 0);
+  std::iota(keys.begin(), keys.begin() + kBatch, int64_t{0});
+  const auto schema = Int64Schema({"x", "y"});
+  const auto values = Int64s(keys);
+  const auto batch = BatchOf(schema, {values, values});
+  const auto table = [&](int64_t second_rows) {
+    // Both sides end with the same seven fully deferred parts. Only the first two
+    // parts inform the reservation, even when they are empty.
+    arrow::RecordBatchVector parts(9, batch->Slice(0, kBatch));
+    parts[0] = batch->Slice(0, 0);
+    parts[1] = batch->Slice(0, second_rows);
+    return std::make_shared<MemoryTable>(schema, std::move(parts), true);
+  };
+  for (const int64_t extra : {0, 1}) {
+    SCOPED_TRACE(extra);
+    // On the left, the second part defers one batch of distinct keys and groups
+    // the repeated zeros locally. One extra zero puts it below half deferred.
+    plan::Catalog catalog;
+    ASSERT_TRUE(catalog.Register("a", table((2 * kBatch) + extra)).ok());
+    ASSERT_TRUE(catalog.Register("b", table(0)).ok());
+    ProfileNode profile;
+    ASSERT_NO_FATAL_FAILURE(CheckGroupedFullCounts(catalog, ContextOf(nullptr, kBatch), profile));
+    const auto inputs = profile.children();
+    ASSERT_EQ(inputs.size(), 2U);
+    EXPECT_EQ(MetricOf(*inputs[0], "raw_rows"), 8 * kBatch);
+    EXPECT_EQ(MetricOf(*inputs[0], "local_rows"), kBatch + extra);
+    EXPECT_EQ(MetricOf(*inputs[1], "raw_rows"), 7 * kBatch);
+    const auto presized = MetricOf(*inputs[0], "merge_presized_partitions");
+    if (extra == 0) {
+      EXPECT_GT(presized.value_or(0), 0);
+    } else {
+      EXPECT_FALSE(presized.has_value());
+    }
+    EXPECT_FALSE(MetricOf(*inputs[1], "merge_presized_partitions").has_value());
+  }
+}
+
+TEST_F(HashJoinPlanTest, GroupedFullJoinCountsSharesReservationSpaceAcrossPartitions) {
+  constexpr int64_t kRows = 32768;
+  std::vector<std::optional<int64_t>> keys(kRows);
+  std::ranges::iota(keys, int64_t{0});
+  const auto schema = Int64Schema({"x", "y"});
+  const auto values = Int64s(keys);
+  const auto batch = BatchOf(schema, {values, values});
+  // A distinct prefix overpredicts when the remaining parts contain only duplicates.
+  arrow::RecordBatchVector parts(8, batch->Slice(0, 1));
+  parts.front() = batch;
+  plan::Catalog catalog;
+  ASSERT_TRUE(catalog.Register("a", std::make_shared<MemoryTable>(schema, parts, true)).ok());
+  ASSERT_TRUE(catalog
+                  .Register("b", std::make_shared<MemoryTable>(
+                                     schema, arrow::RecordBatchVector{batch->Slice(0, 1)}, true))
+                  .ok());
+  for (const int64_t mib : {8, 128}) {
+    SCOPED_TRACE(mib);
+    MemoryBudget budget(mib * 1024 * 1024);
+    ProfileNode profile;
+    ASSERT_NO_FATAL_FAILURE(
+        CheckGroupedFullCounts(catalog, ContextOf(nullptr, kRows, &budget), profile));
+    EXPECT_EQ(profile.fallback_plan(), nullptr);
+    const auto inputs = profile.children();
+    ASSERT_EQ(inputs.size(), 2U);
+    EXPECT_EQ(MetricOf(*inputs[0], "raw_rows"), kRows);
+    EXPECT_EQ(MetricOf(*inputs[0], "merge_presized_partitions").has_value(), mib == 128);
+  }
 }
 
 TEST_F(HashJoinPlanTest, GroupedFullJoinCountsDefersOnlyTheHighCardinalityInput) {

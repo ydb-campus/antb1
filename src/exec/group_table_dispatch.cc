@@ -285,6 +285,10 @@ arrow::Status PartitionedGroupTables::Dispatch(const arrow::RecordBatch& rows,
   if (kept == 0) {
     return arrow::Status::OK();
   }
+  // Reuse the dispatch count for merge sampling, including when profiling is off.
+  if (__builtin_add_overflow(selected_rows_, kept, &selected_rows_)) {
+    return arrow::Status::CapacityError("too many selected rows in a local group partition");
+  }
   const auto width = std::min(kept, kDispatchRows);
   // Stage replacement scratch before releasing its old buffer so the budget sees the overlap.
   if (hashes_.size() < width) {

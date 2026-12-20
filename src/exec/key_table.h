@@ -144,6 +144,9 @@ class PackedKeyTable : public StoredKeyTable {
   // Insert a contiguous range in a DISTINCT destination of the same layout.
   virtual arrow::Status InsertPairs(const PackedPairs& pairs, std::size_t first,
                                     std::size_t count) = 0;
+  // Best-effort growth for a total group count. Return true only if the table grew.
+  // The byte allowance covers all replacement arrays while the old ones are still live.
+  virtual arrow::Result<bool> TryReserveGroups(std::size_t target, int64_t allowance) = 0;
 
  protected:
   using StoredKeyTable::StoredKeyTable;

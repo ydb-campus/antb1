@@ -596,6 +596,39 @@ bool CanGroupMultipleParts(const std::vector<plan::AggregateCall>& aggregates, b
   });
 }
 
+// In a grouped full join, many deferred rows suggest that distinct keys will keep arriving.
+// Sample the first eighth of accepted parts, including empty ones, to bound the projection at 8x.
+class DistinctMergeSample {
+ public:
+  explicit DistinctMergeSample(int64_t parts) : count_(parts > 1 ? 1 + ((parts - 1) / 8) : 0) {}
+
+  [[nodiscard]] int64_t count() const { return count_; }
+
+  // Only the last sampled part carries an allowance into the ordered merge lanes.
+  int64_t Observe(int64_t index, const PartGroups& part, const MemoryBudget* budget) {
+    if (index >= count_) {
+      return 0;
+    }
+    local_ += part.local_rows;
+    deferred_ += part.raw_rows;
+    if (index + 1 != count_ || deferred_ == 0 || deferred_ < local_) {
+      return 0;
+    }
+    const auto limit = budget == nullptr ? std::nullopt : budget->limit();
+    if (!limit) {
+      return std::numeric_limits<int64_t>::max();
+    }
+    // Divide the space below the pressure threshold once, before the lanes can race for it.
+    const auto available = (*limit / 2) - budget->bytes_allocated();
+    return std::max<int64_t>(0, available) / Narrow<int64_t>(GroupTable::kPartitions);
+  }
+
+ private:
+  int64_t count_;
+  Int128 local_ = 0;
+  Int128 deferred_ = 0;
+};
+
 // Scan and merge share the executor. Start with one scan per worker; retain a short lookahead
 // when the destinations receive many raw rows and local grouping removes few duplicates.
 class GroupScanWindow {
@@ -707,7 +740,7 @@ arrow::Status PartGrouper::AddLocal(const arrow::RecordBatch& rows,
     ARROW_RETURN_NOT_OK(cardinality_->Consume(
         rows, selection, dispatch, profile != nullptr ? &promotion_elapsed_ : nullptr, profile));
   } else if (groups_->partitioned) {
-    ARROW_RETURN_NOT_OK(groups_->partitioned->Consume(rows, selection, dispatch));
+    return groups_->partitioned->Consume(rows, selection, dispatch);
   } else {
     ARROW_RETURN_NOT_OK(groups_->table->ConsumeSelected(rows, selection));
   }
@@ -770,9 +803,7 @@ arrow::Result<std::shared_ptr<PartGroups>> PartGrouper::Finish(ProfileNode* prof
     } else if (groups_->partitioned) {
       ARROW_RETURN_NOT_OK(groups_->partitioned->Finish());
       groups_->raw_rows = groups_->partitioned->deferred_rows();
-      if (profile != nullptr) {
-        groups_->local_rows -= groups_->raw_rows;
-      }
+      groups_->local_rows = groups_->partitioned->local_rows();
     } else {
       ARROW_RETURN_NOT_OK(groups_->table->Partition());
     }
@@ -1001,6 +1032,8 @@ arrow::Status PartGroupAggregateOperator::Merge() {
                               MayRouteRows(keys_, aggregates_);
   const auto narrow_window = Narrow<int64_t>(threads_);
   const auto under_pressure = [this] { return budget_ != nullptr && budget_->under_pressure(); };
+  DistinctMergeSample merge_sample(
+      handoff_ != nullptr && layout_ == LocalGroupLayout::kPartitioned ? num_parts_ : 0);
   GroupScanWindow scan_window;
   int64_t scan_index = 0;
   int64_t next_part = 0;
@@ -1107,9 +1140,11 @@ arrow::Status PartGroupAggregateOperator::Merge() {
       reset_lanes(window_);
     }
     ANTB1_CHECK(tables_.size() == partitions);
+    const auto allowance = merge_sample.Observe(next_part, *part->first, budget_);
     status = lanes->Add(
         next_part,
-        [this, domains = *std::move(part), per_domain](std::size_t lane) -> arrow::Status {
+        [this, domains = *std::move(part), per_domain, allowance,
+         sampled = merge_sample.count()](std::size_t lane) -> arrow::Status {
           const auto& groups = lane < per_domain ? domains.first : domains.second;
           const std::size_t p = lane < per_domain ? lane : lane - per_domain;
           // The rest of each path's cost: a part's groups re-inserted here, against its routed rows
@@ -1120,6 +1155,18 @@ arrow::Status PartGroupAggregateOperator::Merge() {
                 profile(), layout_ == LocalGroupLayout::kAdaptive ? "local_path" : "lane_merge");
             if (groups->partitioned) {
               ARROW_RETURN_NOT_OK(groups->partitioned->MergeInto(p, *tables_[lane]));
+              if (allowance > 0 && (budget_ == nullptr || !budget_->under_pressure())) {
+                // This lane has now seen the exact prefix. Project its distinct groups,
+                // widening the product before division even when the part count is large.
+                const auto groups_seen = tables_[lane]->num_groups();
+                const auto target =
+                    static_cast<std::size_t>(Int128{groups_seen} * num_parts_ / sampled);
+                ARROW_ASSIGN_OR_RAISE(const bool grew,
+                                      tables_[lane]->TryReserveGroups(target, allowance));
+                if (grew && profile() != nullptr) {
+                  profile()->Add("merge_presized_partitions", MetricUnit::kCount, 1);
+                }
+              }
             } else {
               ARROW_RETURN_NOT_OK(tables_[lane]->MergePartition(*groups->table, p));
             }
