@@ -4427,16 +4427,19 @@ TEST_F(HashJoinPlanTest, FullJoinCountsMatchesMaterializedCompositeJoin) {
   EXPECT_TRUE(rejected.status().message().contains("FULL hash join that builds on its left input"));
 }
 
-// The two presence tests refer to different key positions even when lookup reverses.
+// The pair's two presence tests refer to different key positions even when lookup reverses.
+constexpr std::string_view kPairJoin =
+    "FROM (SELECT x,y FROM a GROUP BY x,y) l FULL JOIN "
+    "(SELECT x,y FROM b GROUP BY x,y) r ON l.x=r.x AND l.y=r.y";
+
 arrow::Result<plan::LogicalPlan> GroupedFullCountPlan(const plan::Catalog& catalog,
+                                                      std::string_view from = kPairJoin,
                                                       std::string_view extra = {}) {
   const auto parsed = sql::Parse(
       std::format("SELECT SUM(CASE WHEN l.x IS NULL THEN 1 ELSE 0 END), "
                   "SUM(CASE WHEN r.y IS NULL THEN 1 ELSE 0 END), "
-                  "SUM(CASE WHEN l.x IS NOT NULL AND r.y IS NOT NULL THEN 1 ELSE 0 END){} "
-                  "FROM (SELECT x,y FROM a GROUP BY x,y) l FULL JOIN "
-                  "(SELECT x,y FROM b GROUP BY x,y) r ON l.x=r.x AND l.y=r.y",
-                  extra));
+                  "SUM(CASE WHEN l.x IS NOT NULL AND r.y IS NOT NULL THEN 1 ELSE 0 END){} {}",
+                  extra, from));
   if (!parsed) {
     return arrow::Status::Invalid("failed to parse grouped full join");
   }
@@ -4444,8 +4447,8 @@ arrow::Result<plan::LogicalPlan> GroupedFullCountPlan(const plan::Catalog& catal
 }
 
 void CheckGroupedFullCounts(const plan::Catalog& catalog, const ExecContext& ctx,
-                            ProfileNode& profile) {
-  const auto plan = GroupedFullCountPlan(catalog);
+                            ProfileNode& profile, std::string_view from = kPairJoin) {
+  const auto plan = GroupedFullCountPlan(catalog, from);
   ASSERT_TRUE(plan.ok()) << plan.status();
   const auto actual = RunPlan(*plan, ctx, &profile);
   ASSERT_TRUE(actual.ok()) << actual.status();
@@ -4455,7 +4458,7 @@ void CheckGroupedFullCounts(const plan::Catalog& catalog, const ExecContext& ctx
   ASSERT_TRUE(unprofiled.ok()) << unprofiled.status();
   EXPECT_TRUE((*actual)->Equals(**unprofiled));
   ProfileNode control;
-  const auto materialized = GroupedFullCountPlan(catalog, ", COUNT(*)");
+  const auto materialized = GroupedFullCountPlan(catalog, from, ", COUNT(*)");
   ASSERT_TRUE(materialized.ok()) << materialized.status();
   const auto reference = RunPlan(*materialized, ContextOf(nullptr, ctx.batch_size), &control);
   ASSERT_TRUE(reference.ok()) << reference.status();
@@ -4463,6 +4466,46 @@ void CheckGroupedFullCounts(const plan::Catalog& catalog, const ExecContext& ctx
   for (int i = 0; i < 3; ++i) {
     EXPECT_TRUE((*actual)->column(i)->Equals((*reference)->column(i))) << i;
   }
+}
+
+TEST_F(HashJoinPlanTest, GroupedFullJoinCountsSkipsPackedLookupForColumnAndEmptyInputs) {
+  const auto schema = Int64Schema({"x", "y", "z"});
+  const auto ids = Int64s({std::nullopt, 0, 1, 1, 1});
+  const auto batch = BatchOf(schema, {ids, ids, Int64s({0, 0, 1, std::nullopt, 1})});
+  const auto table = [&](bool empty) {
+    const auto rows = empty ? batch->Slice(0, 0) : batch;
+    return std::make_shared<MemoryTable>(schema, arrow::RecordBatchVector{rows, rows}, true);
+  };
+  plan::Catalog catalog;
+  ASSERT_TRUE(catalog.Register("a", table(false)).ok());
+  ASSERT_TRUE(catalog.Register("b", table(false)).ok());
+  ASSERT_TRUE(catalog.Register("c", table(true)).ok());
+  const auto ctx = ContextOf(nullptr);
+
+  // Both sides have the same three groups. The single-key NULL counts as a lookup row
+  // but must neither match the other NULL nor share its key with zero.
+  ProfileNode single;
+  ASSERT_NO_FATAL_FAILURE(CheckGroupedFullCounts(catalog, ctx, single,
+                                                 "FROM (SELECT x FROM a GROUP BY x) l FULL JOIN "
+                                                 "(SELECT y FROM b GROUP BY y) r ON l.x=r.y"));
+  EXPECT_EQ(MetricOf(single, "group_lookup_rows"), 3);
+  EXPECT_EQ(MetricOf(single, "packed_lookup_rows"), 3);
+
+  // Three integer keys use column storage. The NULL in z splits the last group.
+  ProfileNode columns;
+  ASSERT_NO_FATAL_FAILURE(
+      CheckGroupedFullCounts(catalog, ctx, columns,
+                             "FROM (SELECT x,y,z FROM a GROUP BY x,y,z) l FULL JOIN "
+                             "(SELECT x,y,z FROM b GROUP BY x,y,z) r "
+                             "ON l.x=r.x AND l.y=r.y AND l.z=r.z"));
+  EXPECT_EQ(MetricOf(columns, "group_lookup_rows"), 4);
+  EXPECT_FALSE(MetricOf(columns, "packed_lookup_rows").has_value());
+
+  ProfileNode empty;
+  ASSERT_NO_FATAL_FAILURE(CheckGroupedFullCounts(catalog, ctx, empty,
+                                                 "FROM (SELECT x FROM a GROUP BY x) l FULL JOIN "
+                                                 "(SELECT y FROM c GROUP BY y) r ON l.x=r.y"));
+  EXPECT_FALSE(MetricOf(empty, "packed_lookup_rows").has_value());
 }
 
 TEST_F(HashJoinPlanTest, GroupedFullJoinCountsLooksUpTheSmallerSideOfEachPartition) {
@@ -4505,6 +4548,7 @@ TEST_F(HashJoinPlanTest, GroupedFullJoinCountsLooksUpTheSmallerSideOfEachPartiti
   ProfileNode profile;
   ASSERT_NO_FATAL_FAILURE(CheckGroupedFullCounts(catalog, ContextOf(nullptr), profile));
   EXPECT_EQ(MetricOf(profile, "group_lookup_rows"), expected);
+  EXPECT_EQ(MetricOf(profile, "packed_lookup_rows"), expected);
 }
 
 void CheckDeferredFullJoin(plan::Catalog& catalog, arrow::internal::Executor* executor) {
@@ -4541,6 +4585,8 @@ void CheckDeferredFullJoin(plan::Catalog& catalog, arrow::internal::Executor* ex
   ProfileNode profile(true, "merge_backlog");
   ASSERT_NO_FATAL_FAILURE(
       CheckGroupedFullCounts(catalog, ContextOf(executor, kBlock / 2), profile));
+  ASSERT_GT(MetricOf(profile, "group_lookup_rows").value_or(0), 0);
+  EXPECT_EQ(MetricOf(profile, "packed_lookup_rows"), MetricOf(profile, "group_lookup_rows"));
   const auto inputs = profile.children();
   ASSERT_EQ(inputs.size(), 2U);
   for (const auto* input : inputs) {

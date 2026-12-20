@@ -199,6 +199,51 @@ class FixedKeyTable final : public PackedStoredKeyTable<kKeyBytes> {
     });
   }
 
+  [[nodiscard]] std::optional<PackedKeyCounts> CountEqualKeys(
+      const StoredKeyTable& probe, std::size_t presence_column) const override {
+    const auto* packed = dynamic_cast<const PackedStoredKeyTable<kKeyBytes>*>(&probe);
+    if (packed == nullptr) {
+      return std::nullopt;
+    }
+    const auto rows = packed->stored_rows();
+    if (!SameKeyTypes(rows.layout)) {
+      return std::nullopt;
+    }
+    ANTB1_CHECK(presence_column < layout_.columns.size());
+    if (keys_.empty()) {
+      return PackedKeyCounts{.probe_nulls = probe.StoredNullCount(presence_column)};
+    }
+    const ConstView view{
+        .control = control_.data(), .slots = slots_.data(), .keys = keys_.data(), .mask = mask_};
+    // Hash directly from the source in bounded chunks. No output IDs or table scratch.
+    const bool single = layout_.columns.size() == 1;
+    const unsigned presence_bit = 1U << presence_column;
+    PackedKeyCounts counts;
+    std::array<std::uint64_t, kChunk> hashes;
+    for (std::size_t offset = 0; offset < rows.keys.size(); offset += kChunk) {
+      const auto keys = rows.keys.subspan(offset, std::min(kChunk, rows.keys.size() - offset));
+      for (std::size_t i = 0; i < keys.size(); ++i) {
+        hashes[i] = Hasher::Hash(keys[i].words);
+      }
+      for (std::size_t i = 0; i < keys.size(); ++i) {
+        PrefetchAhead(view, hashes.data(), i, keys.size());
+        // A single NULL has an all-zero placeholder. Pairs carry their own NULL mask.
+        const unsigned mask =
+            single ? static_cast<unsigned>(offset + i == rows.null_group)
+                   : std::to_integer<unsigned>(BytesOf(keys[i])[layout_.mask_offset]);
+        if (mask != 0) {
+          counts.probe_nulls += (mask & presence_bit) != 0 ? 1U : 0U;
+          continue;
+        }
+        std::size_t empty = 0;
+        if (Find(view, keys[i], hashes[i], empty) != kNoGroup) {
+          ++counts.matches;
+        }
+      }
+    }
+    return counts;
+  }
+
   arrow::Result<PackedPairs> PackPairs(const arrow::compute::ExecBatch& keys,
                                        std::span<const std::uint32_t> rows) const override {
     return KeyTableNoBadAlloc([&] -> arrow::Result<PackedPairs> {
@@ -262,9 +307,7 @@ class FixedKeyTable final : public PackedStoredKeyTable<kKeyBytes> {
         return arrow::Status::Invalid("incompatible stored keys in fixed key merge");
       }
       const auto rows = packed->stored_rows();
-      if (!std::ranges::equal(
-              layout_.columns, rows.layout.columns,
-              [](const auto& a, const auto& b) { return a.type->Equals(b.type); })) {
+      if (!SameKeyTypes(rows.layout)) {
         return arrow::Status::Invalid("different key types in fixed key merge");
       }
       if (groups.empty()) {
@@ -378,12 +421,20 @@ class FixedKeyTable final : public PackedStoredKeyTable<kKeyBytes> {
 
   // The arrays a probe reads, as locals of its loop: a store of a control byte may alias anything,
   // so members would be read again after every insert.
-  struct View {
-    std::uint8_t* control;
-    std::uint32_t* slots;
+  template <class Control, class Slot>
+  struct IndexView {
+    Control* control;
+    Slot* slots;
     const Key* keys;
     std::size_t mask;
   };
+  using View = IndexView<std::uint8_t, std::uint32_t>;
+  using ConstView = IndexView<const std::uint8_t, const std::uint32_t>;
+
+  [[nodiscard]] bool SameKeyTypes(const FixedKeyLayout& other) const {
+    return std::ranges::equal(layout_.columns, other.columns,
+                              [](const auto& a, const auto& b) { return a.type->Equals(b.type); });
+  }
 
   static std::byte* BytesOf(Key& key) {
     return std::as_writable_bytes(std::span(key.words)).data();
@@ -654,6 +705,15 @@ class FixedKeyTable final : public PackedStoredKeyTable<kKeyBytes> {
     }
   }
 
+  static void PrefetchAhead(const auto& view, const std::uint64_t* hashes, std::size_t i,
+                            std::size_t count) {
+    if (i + kAhead < count) {
+      const std::size_t ahead = hashes[i + kAhead] & view.mask;
+      __builtin_prefetch(view.control + ahead);
+      __builtin_prefetch(view.slots + ahead);
+    }
+  }
+
   // The group of each packed row of the chunk into `ids`, a new key taking the next id. MakeRoom
   // has made room for every row to be new.
   template <bool kNulls>
@@ -664,11 +724,7 @@ class FixedKeyTable final : public PackedStoredKeyTable<kKeyBytes> {
     const std::uint64_t* const hashes = chunk_hashes_.data();
     const std::uint8_t* const nulls = chunk_nulls_.data();
     for (std::size_t i = 0; i < count; ++i) {
-      if (i + kAhead < count) {
-        const std::size_t ahead = hashes[i + kAhead] & view.mask;
-        __builtin_prefetch(view.control + ahead);
-        __builtin_prefetch(view.slots + ahead);
-      }
+      PrefetchAhead(view, hashes, i, count);
       std::uint32_t id = kNoGroup;
       if (kNulls && nulls[i] != 0) {
         id = NullGroup();
@@ -689,7 +745,7 @@ class FixedKeyTable final : public PackedStoredKeyTable<kKeyBytes> {
 
   // The eight control bytes from slot `pos` on. Never past the mirror: pos is at most the last
   // slot, and the mirror holds the first eight again.
-  static ControlGroup GroupAt(const View& view, std::size_t pos) {
+  static ControlGroup GroupAt(const auto& view, std::size_t pos) {
     ANTB1_DCHECK(pos <= view.mask);
     std::uint64_t word = 0;
     std::memcpy(&word, view.control + pos, sizeof(word));
@@ -699,7 +755,7 @@ class FixedKeyTable final : public PackedStoredKeyTable<kKeyBytes> {
   // The group of `key` (of hash `hash`) when the table has it; otherwise kNoGroup, with `empty` the
   // slot it would take. The probe ends: the slots are never more than 7/8 full, and from 16 of them
   // the triangular steps of a group's width visit every group window of the table.
-  static std::uint32_t Find(const View& view, const Key& key, std::uint64_t hash,
+  static std::uint32_t Find(const auto& view, const Key& key, std::uint64_t hash,
                             std::size_t& empty) {
     const std::uint8_t tag = Tag(hash);
     std::size_t pos = hash & view.mask;

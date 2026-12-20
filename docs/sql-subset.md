@@ -2060,8 +2060,10 @@ with none of them beside it is a filter the run declined.
   - `GroupedFullJoinCounts` looks up the smaller set of grouped integer keys in the other side's
     index for each partition. `group_lookup_rows` counts keys submitted for lookup, including
     misses and keys containing NULL. Each partition contributes the smaller of its two group
-    counts. Counting NULLs on the indexed side can still read every stored key, even when the
-    other side is empty and the partition contributes zero lookups.
+    counts. `packed_lookup_rows` counts the subset handled directly from matching one- or
+    two-column packed keys. This avoids building Arrow batches and lookup IDs. Keys with any
+    NULL cannot match. Counting NULLs on the indexed side can still read every stored key,
+    even when the other side is empty and the partition contributes zero lookups.
   - on the query's root, `shared` is time spent preparing shared sub-plans and `shared_rows` is
     the number of rows retained when sharing succeeds. The producer's operators are profiled as
     well and printed under the first `source=shared#N` scan; their rows and time are their own, not

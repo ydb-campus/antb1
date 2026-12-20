@@ -1758,24 +1758,33 @@ arrow::Result<Batch> GroupedFullJoinCountsOperator::CountGroups() {
     }
     int64_t matched = 0;
     if (scan.rows() != 0) {
-      while (true) {
-        ARROW_ASSIGN_OR_RAISE(auto rows, scan.table->NextChunk(scan.input.output_schema()));
-        if (rows == nullptr) {
-          break;
+      if (const auto packed = index.table->CountPackedMatches(
+              *scan.table, Narrow<std::size_t>(scan.presence_key))) {
+        matched = packed->matches;
+        scan.nulls = packed->probe_nulls;
+        if (profile() != nullptr) {
+          profile()->Add("packed_lookup_rows", MetricUnit::kCount, scan.rows());
         }
-        scan.nulls += rows->column(scan.presence_key)->null_count();
-        ARROW_ASSIGN_OR_RAISE(auto ids, index.table->LookupOutputKeys(*rows));
-        if (std::ranges::none_of(rows->columns(),
-                                 [](const auto& column) { return column->null_count() != 0; })) {
-          matched += ids->length() - ids->null_count();
-          continue;
-        }
-        for (int64_t row = 0; row < ids->length(); ++row) {
-          // GROUP BY equates NULL keys. The ordinary equality join must reject them.
-          if (ids->IsValid(row) && std::ranges::all_of(rows->columns(), [row](const auto& column) {
-                return column->IsValid(row);
-              })) {
-            ++matched;
+      } else {
+        while (true) {
+          ARROW_ASSIGN_OR_RAISE(auto rows, scan.table->NextChunk(scan.input.output_schema()));
+          if (rows == nullptr) {
+            break;
+          }
+          scan.nulls += rows->column(scan.presence_key)->null_count();
+          ARROW_ASSIGN_OR_RAISE(auto ids, index.table->LookupOutputKeys(*rows));
+          if (std::ranges::none_of(rows->columns(),
+                                   [](const auto& column) { return column->null_count() != 0; })) {
+            matched += ids->length() - ids->null_count();
+            continue;
+          }
+          for (int64_t row = 0; row < ids->length(); ++row) {
+            // GROUP BY equates NULL keys. The ordinary equality join must reject them.
+            if (ids->IsValid(row) &&
+                std::ranges::all_of(rows->columns(),
+                                    [row](const auto& column) { return column->IsValid(row); })) {
+              ++matched;
+            }
           }
         }
       }
