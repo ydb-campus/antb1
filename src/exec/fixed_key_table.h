@@ -299,6 +299,21 @@ class FixedKeyTable final : public PackedStoredKeyTable<kKeyBytes> {
     });
   }
 
+  arrow::Result<bool> TryReserveGroups(
+      std::size_t target, int64_t allowance = std::numeric_limits<int64_t>::max()) override {
+    const auto growth = GrowthFor(std::min<std::size_t>(target, max_groups_));
+    if ((growth.keys == 0 && growth.slots == 0) || growth.bytes() > allowance) {
+      return false;
+    }
+    // A refused pool allocation or buffer object leaves ordinary growth available.
+    const auto status = KeyTableNoBadAlloc([&] { return Grow(growth); });
+    if (status.IsOutOfMemory()) {
+      return false;
+    }
+    ARROW_RETURN_NOT_OK(status);
+    return true;
+  }
+
   arrow::Status MergeStored(const StoredKeyTable& source, std::span<const std::uint32_t> groups,
                             const KeyIdConsumer& consume) override {
     return KeyTableNoBadAlloc([&] {
@@ -808,25 +823,55 @@ class FixedKeyTable final : public PackedStoredKeyTable<kKeyBytes> {
     return null_group_;
   }
 
-  // Room for `extra` more groups without a check: the slots double until the groups fit the load
-  // factor, and the key array doubles. Stage the replacement keys before growing the slots so
-  // a refusal releases all reservations and the pool charges both key buffers during the copy.
+  // Zero means keep the existing array. Arrow rounds each pool allocation separately.
+  struct Expansion {
+    std::size_t keys = 0;
+    std::size_t slots = 0;
+
+    [[nodiscard]] int64_t bytes() const {
+      using arrow::bit_util::RoundUpToMultipleOf64;
+      const auto key_bytes = RoundUpToMultipleOf64(Narrow<int64_t>(keys * sizeof(Key)));
+      if (slots == 0) {
+        return key_bytes;
+      }
+      return key_bytes + RoundUpToMultipleOf64(Narrow<int64_t>(slots + ControlGroup::kWidth)) +
+             RoundUpToMultipleOf64(Narrow<int64_t>(slots * sizeof(std::uint32_t)));
+    }
+  };
+
+  [[nodiscard]] Expansion GrowthFor(std::size_t need) const {
+    Expansion growth;
+    if (need > keys_.capacity()) {
+      growth.keys = std::max({need, 2 * keys_.capacity(), kMinCapacity});
+    }
+    if (need > grow_at_) {
+      growth.slots = std::max(capacity_, kMinCapacity);
+      while (growth.slots * kLoadNum / kLoadDen < need) {
+        growth.slots *= 2;
+      }
+    }
+    return growth;
+  }
+
+  // Room for `extra` more groups without a check.
   arrow::Status MakeRoom(std::size_t extra) {
     const std::size_t need = keys_.size() + extra;
     if (need <= grow_at_ && need <= keys_.capacity()) {
       return arrow::Status::OK();
     }
+    return Grow(GrowthFor(need));
+  }
+
+  // Stage the replacement keys before growing the slots so a refusal releases all
+  // reservations and the pool charges both key buffers during the copy.
+  arrow::Status Grow(Expansion growth) {
     PoolVector<Key> grown_keys(pool_);
-    if (need > keys_.capacity()) {
-      ARROW_RETURN_NOT_OK(grown_keys.Reserve(std::max({need, 2 * keys_.capacity(), kMinCapacity})));
+    if (growth.keys != 0) {
+      ARROW_RETURN_NOT_OK(grown_keys.Reserve(growth.keys));
       ARROW_RETURN_NOT_OK(grown_keys.Resize(keys_.size()));
     }
-    if (need > grow_at_) {
-      std::size_t capacity = std::max(capacity_, kMinCapacity);
-      while (capacity * kLoadNum / kLoadDen < need) {
-        capacity *= 2;
-      }
-      ARROW_RETURN_NOT_OK(Rehash(capacity));
+    if (growth.slots != 0) {
+      ARROW_RETURN_NOT_OK(Rehash(growth.slots));
     }
     if (grown_keys.capacity() != 0) {
       std::copy_n(keys_.data(), keys_.size(), grown_keys.data());
@@ -910,13 +955,7 @@ class FixedKeyTable final : public PackedStoredKeyTable<kKeyBytes> {
     const std::size_t bound =
         std::min(keys_.size() * kMaxGrowth, static_cast<std::size_t>(max_groups_));
     const std::size_t estimate = wanted < bound ? static_cast<std::size_t>(wanted) : bound;
-    if (estimate <= keys_.size()) {
-      return arrow::Status::OK();
-    }
-    // A refused pool reservation or buffer object leaves the table growing as before.
-    const arrow::Status reserved =
-        KeyTableNoBadAlloc([&] { return MakeRoom(estimate - keys_.size()); });
-    return reserved.IsOutOfMemory() ? arrow::Status::OK() : reserved;
+    return TryReserveGroups(estimate).status();
   }
 
   bool StoredNull(std::size_t group, std::size_t column) const {

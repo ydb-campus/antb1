@@ -484,6 +484,14 @@ arrow::Status GroupTable::Merge(const GroupTable& part) {
   return Update([&] { return MergeTable(part); });
 }
 
+arrow::Result<bool> GroupTable::TryReserveGroups(std::size_t target, int64_t allowance) {
+  // A deferred batch in the sample guarantees a packed DISTINCT destination in every lane.
+  auto* table = dynamic_cast<PackedKeyTable*>(stored_keys_);
+  ANTB1_CHECK(table != nullptr);
+  ANTB1_CHECK(aggregates_.empty());
+  return table->TryReserveGroups(target, allowance);
+}
+
 arrow::Status GroupTable::MergeTable(const GroupTable& part) {
   ANTB1_CHECK(keep_first_keys_);  // only the serial merges keep no first-seen keys
   if (part.num_groups_ == 0) {

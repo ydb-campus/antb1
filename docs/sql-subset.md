@@ -2020,6 +2020,11 @@ with none of them beside it is a filter the run declined.
     counts those rows and `local_rows` counts rows grouped within the part. For two integer keys feeding
     `GroupedFullJoinCounts`, batches with few duplicates can send packed key pairs directly to the final
     partitions. Those partitions remove duplicates across both paths before the join counts matches.
+    Each input samples its first eighth of accepted parts, rounded up and including empty parts.
+    If at least half the selected rows in a nonempty sample took the direct path, each partition
+    estimates its final size from the distinct groups merged so far. `merge_presized_partitions`
+    counts partitions that grew their key storage or hash slots in advance. The partitions share
+    the space below the memory pressure threshold. A refused reservation leaves normal growth available.
   - On a part pipeline feeding a pure `INTERSECT DISTINCT` or a left-associated `EXCEPT DISTINCT`,
     `local_distinct_rows_removed` counts duplicates removed by the part workers. `local_distinct_parts_bypassed` counts
     nonempty parts forwarded without deduplication. Both counters cover parts accepted by the consumer, counting

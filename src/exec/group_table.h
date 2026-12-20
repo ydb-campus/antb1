@@ -134,6 +134,8 @@ class GroupTable {
   // table's): a group new to this table keeps part's first-seen key values; states merge. Only
   // for a table that keeps first-seen keys.
   arrow::Status Merge(const GroupTable& part);
+  // Grow a grouped full join's packed index after merging its initial sample.
+  arrow::Result<bool> TryReserveGroups(std::size_t target, int64_t allowance);
 
   // Splits the groups into partitions by a hash of their (normalized) keys, after the last
   // Consume of a part table: kPartitions partitions, or one without keys.
@@ -321,6 +323,7 @@ class PartitionedGroupTables {
   // num_groups() counts only local groups. The final merge removes all duplicates.
   void AllowDeferredDistinct();
   [[nodiscard]] int64_t deferred_rows() const { return deferred_rows_; }
+  [[nodiscard]] int64_t local_rows() const { return selected_rows_ - deferred_rows_; }
   arrow::Status Finish();
   // After Finish. Calls on different lanes are safe concurrently. A deferred input must
   // use MergeInto so that the destination sees both local groups and ungrouped keys.
@@ -356,6 +359,7 @@ class PartitionedGroupTables {
       lanes_;
   std::vector<DeferredKeys, arrow::stl::allocator<DeferredKeys>> deferred_;
   const PackedKeyTable* packer_ = nullptr;  // borrowed from the producer's prototype
+  int64_t selected_rows_ = 0;
   int64_t deferred_rows_ = 0;
   std::unique_ptr<GroupTable> spare_;  // first populated lane reuses the eligibility table
   GroupTable* prototype_ = nullptr;    // borrowed only by the producer, cleared by Finish
