@@ -203,7 +203,7 @@ a task after worker loss. Buffer the result until all required streams complete 
 workers acknowledge final scan validation and cleanup.
 Preserve [ADR 0005](0005-error-boundary.md) error categories and source spans. Transport failures are I/O errors.
 
-### Module boundaries and delivery
+### Module boundaries
 
 Keep `plan` responsible for distribution properties, placement and the typed plan description. Keep `exec`
 responsible for operators, partial states and abstract exchange interfaces. Put manifest creation and file
@@ -211,19 +211,100 @@ validation in `io`. Add a `distributed` module depending on `common`, `plan`, `i
 the codec, transport, scheduler and worker runtime. Let `engine` depend on it and expose both roles to `cli`.
 Keep sockets out of `exec` and preserve its independence from `io`.
 
-Deliver in reviewable increments. This record proposes the design ahead of the code. The module allow-list,
-architecture table and CLI reference change with their implementations, subject to repository approvals.
+### Proposed PR roadmap
 
-1. Round-trip typed fragments and execute them through an in-process transport against local reference results.
-2. Add worker admission, dispatch, cancellation and a single remote fragment.
-3. Distribute row-group scans with ordered collection on a worker. Verify assignment and final validation.
-4. Push down partial aggregates and top-N. Measure the reduction in transferred rows and bytes.
-5. Add direct worker exchanges with bounded memory and test progress under backpressure.
-6. Distribute joins, grouping and DISTINCT. Verify complete ownership under skew and duplicate keys.
-7. Cover remaining executable nodes, including windows, set operations and shared producers.
-8. Cost alternative placements and expose chosen stages, worker sets and exchanges in `explain --physical`.
-9. Add per-stage and per-worker rows, bytes, timings, waits and peak memory to `explain --analyze`.
-   Compare one, two, four and eight workers on the same input, reporting storage and network bottlenecks.
+Each row proposes one PR with its own tests. The D numbers are stable references for discussion and commit
+messages. Keep them if work moves between milestones. The Requires column lists direct prerequisites.
+Independent rows can proceed in parallel. Update the module allow-list, architecture table and CLI reference
+with their implementations, subject to repository approvals.
+
+D08 runs a fragment on one remote worker. D12 is the first multi-worker scan. D18 and D21 distribute grouped
+aggregation and joins respectively. Use explicit legal placements to test each algorithm before D30 chooses
+among them by cost. Extend the fragment codec and its round-trip tests with each operator as it lands.
+Until a plan has a complete remote implementation, reject it before task dispatch with an execution error
+identifying the missing operator. Keep local execution available by omitting the worker options.
+
+#### D01–D04. Execution contracts and serialization
+
+| PR | Requires | Change and completion criterion |
+| --- | --- | --- |
+| D01 | This record | Define stages, fragments, tasks, exchanges and their identities in `plan`. Validate a branching graph and reject cycles, missing producers and mismatched input schemas. |
+| D02 | D01 | Introduce `distributed` and the versioned codec for scan, filter, compute and project fragments. Round-trip bound expressions, spans and logical types including HUGEINT and DECIMAL(38,0). Reject malformed lengths and invalid field positions. |
+| D03 | D01 | Add exchange sources and sinks to `exec` with an in-process channel. Preserve batch order, selections and row counts with zero columns. Close both ends on cancellation. |
+| D04 | D02, D03 | Lower a bound pipeline on the controller and run the decoded fragment in a deterministic worker simulator. Match local rows and errors without a second parse or bind. |
+
+#### D05–D08. Network transport and worker lifecycle
+
+| PR | Requires | Change and completion criterion |
+| --- | --- | --- |
+| D05 | D02 | Frame control messages and Arrow IPC batches over TCP. Test fragmented reads, bounded allocation, version mismatch, repeated sequence numbers and disconnect before an end marker. |
+| D06 | D05 | Add persistent worker admission, identity and resource negotiation. Exercise busy workers, duplicate identities and rollback of a partially acquired cluster. |
+| D07 | D06 | Implement heartbeats, deadlines, cancellation and reservation cleanup. Simulate loss of either endpoint and admit the next query without retaining the previous run's resources. |
+| D08 | D04, D07 | Dispatch one fragment over a bounded stream using an in-memory fixture. Propagate source spans and withhold results on missing completion. Fail the run on memory pressure after publication until D33 can restart it safely. |
+
+#### D09–D12. Distributed scans
+
+| PR | Requires | Change and completion criterion |
+| --- | --- | --- |
+| D09 | D01 | Build root-relative manifests in `io` for registered tables and SQL paths. Check sorted globs, repeated files, physical row-group numbers, overrides and attempts to escape the root. |
+| D10 | D08, D09 | Open assigned parts under the worker's root and finish scan validation before success. Match results across different mount points and reject changed footers, schema mismatches and escaping symlinks. |
+| D11 | D06, D09 | Schedule pruned parts across worker slots. Prove one assignment per demanded part per scan, initial coverage of available workers and correct ordinals for late reads, including self-joins. |
+| D12 | D10, D11 | Expose the worker and query CLI options. Gather parts in order on a final worker with bounded buffering and global LIMIT and OFFSET. Check participation, empty scans, metadata answers, early stop, error order and unchanged local invocation. |
+
+#### D13–D16. Exchanges and backpressure
+
+| PR | Requires | Change and completion criterion |
+| --- | --- | --- |
+| D13 | D12 | Generalize the scan gather to multiple producers and consumers with receiver credits. Verify progress with a slow first part and tiny budgets, including empty streams and cancellation while blocked. |
+| D14 | D13 | Add broadcast and round-robin routing. Check one copy per receiver for broadcast and exactly one destination per input row for round robin. Account for local deliveries and network copies. |
+| D15 | D13 | Add hash routing and logical partition maps. Check portable routing vectors for composite keys, NULLs, binary strings, decimals, signed zeros and NaNs. Verify equal keys stay together after worker reassignment between runs. |
+| D16 | D13 | Add range routing and ordered merging of sorted streams. Check shared boundaries, empty ranges, ties across senders and ascending and descending NULL placement. |
+
+#### D17–D20. Distributed aggregation
+
+| PR | Requires | Change and completion criterion |
+| --- | --- | --- |
+| D17 | D12 | Exchange per-part scalar aggregate states and finalize on one worker. Match empty inputs, checked integer SUM and AVG, overflow and DOUBLE rounding under reordered delivery. Measure bytes against gathering rows. |
+| D18 | D15, D17 | Repartition partial groups by key and merge at their owners. Compare with a single merge worker under skew, duplicate keys and different first-seen representations. |
+| D19 | D18 | Deduplicate complete group and DISTINCT argument keys across producers. Check multiple DISTINCT calls alongside ordinary aggregates and preserve groups containing only NULL arguments. |
+| D20 | D18 | Distribute grouping sets and ROLLUP by set occurrence and key. Check repeated sets, empty input, grouping bits and the distinction between stored and padded NULLs. |
+
+#### D21–D24. Distributed joins
+
+| PR | Requires | Change and completion criterion |
+| --- | --- | --- |
+| D21 | D14, D15 | Implement broadcast and co-partitioned inner equijoins. Match duplicates, composite and NULL-safe keys and residuals with matching rows on different workers. Verify build completion before probing. |
+| D22 | D21 | Extend to LEFT and FULL joins. Verify exactly one padded row per unmatched preserved row, including empty partitions and rejected residual matches where supported. Rule out broadcasts that duplicate unmatched rows. |
+| D23 | D21 | Distribute semi, anti and mark joins. Check empty and NULL-containing membership sets when decisive rows reside on another worker, including facts scoped to a correlated binding. |
+| D24 | D21 | Handle scalar, one-row and nested-loop joins. Detect a second match on another producer, preserve empty scalar results and compare a broadcast nested loop with a single-worker execution. |
+
+#### D25–D28. Remaining operators
+
+| PR | Requires | Change and completion criterion |
+| --- | --- | --- |
+| D25 | D16 | Distribute sort and top-N. Compare bounded local candidates with a full sort, apply OFFSET once and check stable ties and late reads. Record rows and bytes saved. |
+| D26 | D15, D16 | Distribute windows by complete partition and gather global windows when necessary. Verify ranks, row numbers and running frames across batches and restore input row identity for different window specifications. |
+| D27 | D15 | Implement ordered UNION ALL and hash-partitioned set operations. Match branch laziness, first errors, ALL multiplicities and first-seen representatives across workers. |
+| D28 | D13 | Share a producer across multiple readers. Verify one execution, bounded retention, early reader cancellation and release after the last reader closes. |
+
+#### D29–D32. Placement and profiling
+
+| PR | Requires | Change and completion criterion |
+| --- | --- | --- |
+| D29 | D14, D15, D16 | Track output distribution, key equivalence, order and legal worker counts. Reuse matching partitions and require an exchange for incompatible hashes, maps or ordering. |
+| D30 | D19, D20, D22–D29 | Cost legal placements using scan work, transfer, skew and per-worker peak memory. Demonstrate deterministic choices between one and many workers, broadcast and repartition, including an unknown build size and a tight budget. |
+| D31 | D30 | Expose stages, workers and exchanges in `explain --physical` and placement decisions in planner traces. Verify estimates and rejection reasons without starting execution. |
+| D32 | D31 | Add per-stage and per-worker rows, bytes, timings, waits and peak memory to `explain --analyze`. Reconcile sent and received bytes and distinguish local transfers and discarded runs. |
+
+#### D33–D35. Fault testing and performance
+
+| PR | Requires | Change and completion criterion |
+| --- | --- | --- |
+| D33 | D30 | Coordinate memory and guarded-plan retries across exchanges. Inject failure before and after the first published batch. Verify private part retry, whole-run restart, stale message rejection and no duplicate output. |
+| D34 | D33 | Exercise real processes on loopback after test approval. Disconnect a worker mid-transfer, lose the controller and change an input before final validation. Check failure without partial output and successful reuse of surviving workers. |
+| D35 | D32, D34 | Compare one, two, four and eight workers on identical inputs for scans, grouping and joins. Report elapsed time, speedup, worker utilization, storage throughput, transfer volume, skew and peak memory. Identify the limiting resource for each workload. |
+
+### Verification across milestones
 
 Test each increment with a deterministic in-process cluster using the real codec, one, two and four simulated
 workers, reordered deliveries and injected failures. Compare answers and errors with local execution. Cover
