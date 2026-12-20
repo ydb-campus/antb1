@@ -92,6 +92,23 @@ TEST(Editor, VerticalMovementUsesDisplayCellsAndRemembersTheGoal) {
   EXPECT_EQ(editor.Column(), 1);
 }
 
+TEST(Editor, VerticalMovementNeverSplitsAnEscapedScalar) {
+  // U+0080 is one character displayed as two four-column byte escapes.
+  Editor editor("12345\na\u0080b\n123456789");
+  editor.Handle({.key = Key::kEnd});
+  editor.Handle({.key = Key::kDown});
+  EXPECT_EQ(editor.Column(), 1);
+  editor.Handle({.key = Key::kText, .text = "x"});
+  EXPECT_EQ(editor.text(), "12345\nax\u0080b\n123456789");
+  editor.Handle(Ctrl("z"));
+  editor.Handle({.key = Key::kBackspace});
+  EXPECT_EQ(editor.text(), "12345\n\u0080b\n123456789");
+  editor.Handle(Ctrl("z"));
+  editor.Handle({.key = Key::kEnd, .control = true});
+  editor.Handle({.key = Key::kUp, .shift = true});
+  EXPECT_EQ(editor.selected(), "b\n123456789");
+}
+
 TEST(Editor, UndoHistoryIsBounded) {
   Editor editor("");
   for (int i = 0; i < 101; ++i) {
@@ -164,6 +181,26 @@ TEST(Workspace, NarrowLayoutAndScrollKeepTheCaretVisible) {
   EXPECT_TRUE(workspace.Draw(kTiny, true).frame.Render().contains("Resize"));
   EXPECT_TRUE(workspace.editor().text().starts_with('a'));
   EXPECT_FALSE(workspace.Handle(Ctrl("q"), kTiny));
+}
+
+TEST(Workspace, ScrollInsideFirstEscapeKeepsSecondEscapeAndFollowingTextAligned) {
+  // 32 columns of SQL in 31 cells scrolls by two to leave room for the caret.
+  Workspace workspace("a\u0080b" + std::string(22, 'x'));
+  ASSERT_TRUE(workspace.Handle({.key = Key::kEnd}, kSmall));
+  const auto screen = workspace.Draw(kSmall, true);
+  const auto output = screen.frame.Render();
+  EXPECT_FALSE(output.contains("\\xC2"));
+  EXPECT_TRUE(output.contains("\033[3;9H\\x80"));
+  EXPECT_TRUE(output.contains("\033[3;13H\033[32mb"));
+  ASSERT_TRUE(screen.cursor.has_value());
+  EXPECT_EQ(screen.cursor.value_or(Position{}).column, kSmall.columns - 1);
+}
+
+TEST(Workspace, OnlyNonemptyNoColorDisablesColor) {
+  EXPECT_FALSE(DisablesColor("TERM=xterm"));
+  EXPECT_FALSE(DisablesColor("NO_COLOR="));
+  EXPECT_TRUE(DisablesColor("NO_COLOR=0"));
+  EXPECT_TRUE(DisablesColor("NO_COLOR=1"));
 }
 
 TEST(Workspace, ColorIncompleteSqlAndEscapeControlBytes) {

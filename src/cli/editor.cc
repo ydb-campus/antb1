@@ -26,6 +26,17 @@ std::size_t Previous(std::string_view text, std::size_t at) {
   return at == 0 ? 0 : at - 1;
 }
 
+// Clip can stop between two byte escapes of one non-printable scalar. Only snap back
+// for a valid sequence spanning the cut. Malformed bytes are individually editable.
+std::size_t CursorBoundary(std::string_view text, std::size_t cut) {
+  for (std::size_t back = 1; back < 4 && back <= cut; ++back) {
+    if (Utf8SequenceLength(text, cut - back) > back) {
+      return cut - back;
+    }
+  }
+  return cut;
+}
+
 std::size_t Start(std::string_view text, std::size_t at) {
   const auto newline = text.substr(0, at).rfind('\n');
   return newline == std::string_view::npos ? 0 : newline + 1;
@@ -87,7 +98,7 @@ void Editor::Vertical(bool up, bool extend) {
   const auto target = up ? Start(sql_, start - 1) : end + 1;
   const auto line = text().substr(target, End(sql_, target) - target);
   const int column = preferred_column_.value_or(Column());
-  Move(target + Clip(line, column).bytes, extend);
+  Move(target + CursorBoundary(line, Clip(line, column).bytes), extend);
   preferred_column_ = column;
 }
 

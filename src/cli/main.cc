@@ -10,7 +10,10 @@
 #include "workspace.h"
 #include <unistd.h>
 
+#ifdef __APPLE__
+// Unlike glibc, Darwin's unistd.h does not declare environ.
 extern char** environ;
+#endif
 
 namespace {
 antb1::cli::CliHooks ConsoleHooks() {
@@ -20,7 +23,7 @@ antb1::cli::CliHooks ConsoleHooks() {
     const std::string_view value(*entry);
     if (value.starts_with("TERM=")) {
       term = value.substr(5);
-    } else if (value.starts_with("NO_COLOR=")) {
+    } else if (antb1::cli::tui::DisablesColor(value)) {
       color = false;
     }
   }

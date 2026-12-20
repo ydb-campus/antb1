@@ -165,7 +165,7 @@ expand to a sorted file list. All files of a table must have the same schema (di
 Run `antb1 tui` in a terminal to start with an empty buffer. Use `antb1 tui -c "SELECT amount FROM sales"`
 or `antb1 tui -f query.sql` to preload SQL. Both stdin and stdout must be terminals and `TERM` must be set
 to a nonempty value other than `dumb`. The editor reserves stdin for keys, so `-c -` is a usage error (exit 2).
-Set `NO_COLOR` for monochrome display.
+Set `NO_COLOR` to a nonempty value for monochrome display.
 
 This stage of [ADR 0047](adr/0047-interactive-sql-workspace.md) provides editing only. The Schema and
 Results panes are empty. Use `query` and `explain` separately to run SQL or inspect a plan. The editor never

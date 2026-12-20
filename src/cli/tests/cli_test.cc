@@ -1048,6 +1048,11 @@ TEST_F(CliTest, WorkspaceLoadsOneOptionalSourceWithoutExecutingIt) {
   };
   const auto file = WriteFile("query.sql", "unfinished SQL\n");
   EXPECT_EQ(Invoke({"tui"}, "", hooks).code, kExitOk);
+  EXPECT_EQ(Invoke({"tui", "-c", ""}, "", hooks).code, kExitOk);
+  EXPECT_EQ(Invoke({"tui", "-f", WriteFile("empty.sql", "")}, "", hooks).code, kExitOk);
+  const auto empty_path = Invoke({"tui", "-f", ""}, "", hooks);
+  EXPECT_EQ(empty_path.code, kExitIo);
+  EXPECT_FALSE(empty_path.err.contains("-c -"));
   const auto command = Invoke({"tui", "-c", "SELECT"}, "", hooks);
   EXPECT_EQ(command.code, kExitOk);
   EXPECT_TRUE(command.out.empty());
@@ -1064,7 +1069,7 @@ TEST_F(CliTest, WorkspaceLoadsOneOptionalSourceWithoutExecutingIt) {
   EXPECT_EQ(Invoke({"tui", "--help"}, "", hooks).code, kExitOk);
   EXPECT_EQ(Invoke({"query"}, "", hooks).code, kExitUsage);
   EXPECT_EQ(Invoke({}, "", hooks).code, kExitUsage);
-  EXPECT_EQ(loaded, (std::vector<std::string>{"", "SELECT", "unfinished SQL\n"}));
+  EXPECT_EQ(loaded, (std::vector<std::string>{"", "", "", "SELECT", "unfinished SQL\n"}));
   hooks.workspace = [](const std::string&) { return arrow::Status::IOError("terminal failure"); };
   EXPECT_EQ(Invoke({"tui"}, "", hooks).code, kExitIo);
   const auto redirected = Invoke({"tui"});

@@ -40,6 +40,12 @@ class Workspace {
   int scroll_ = 0;
 };
 
+// NO_COLOR opts out only when the environment entry has a nonempty value.
+constexpr bool DisablesColor(std::string_view entry) {
+  constexpr std::string_view kPrefix = "NO_COLOR=";
+  return entry.starts_with(kPrefix) && entry.size() > kPrefix.size();
+}
+
 // Only the executable opts in to driving a real terminal. Stream callers can supply a runner.
 CliHooks Console(int input, int output, std::string_view term, bool color);
 arrow::Status RunWorkspace(Terminal& terminal, std::string sql, bool color);

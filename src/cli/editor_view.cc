@@ -156,8 +156,9 @@ Position Workspace::DrawEditor(Frame& frame, int left, int width, int height) {
     if (hidden.columns < scroll_ && first < end) {
       // The left edge cuts a wide character or an escaped byte. Pad the visible remainder.
       const auto length = std::max<std::size_t>(1, Utf8SequenceLength(sql, first));
-      pad = Clip(sql.substr(first, length), 4).columns - (scroll_ - hidden.columns);
-      first += length;
+      const auto item = Clip(sql.substr(first, length), 4);
+      pad = item.columns - (scroll_ - hidden.columns);
+      first += item.bytes;
     }
     painter.Line({.row = row, .column = left + gutter + pad}, first, end, available - pad);
     if (end == sql.size()) {
