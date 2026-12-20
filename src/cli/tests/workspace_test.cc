@@ -1,0 +1,193 @@
+#include "../workspace.h"
+
+#include <string>
+#include <string_view>
+
+#include <gtest/gtest.h>
+
+namespace antb1::cli::tui {
+namespace {
+constexpr Size kWide{.rows = 24, .columns = 96};
+constexpr Size kSmall{.rows = 10, .columns = 36};
+
+Event Ctrl(std::string_view key) {
+  return {.key = Key::kControl, .text = std::string(key), .control = true};
+}
+
+TEST(Editor, UndoRestoresSelectionAndRedoIsInvalidatedByEditing) {
+  Editor editor("ab界");
+  editor.Handle({.key = Key::kEnd});
+  editor.Handle({.key = Key::kLeft, .shift = true});
+  EXPECT_EQ(editor.selected(), "界");
+  editor.Handle({.key = Key::kPaste, .text = "x\r\ny\rz"});
+  EXPECT_EQ(editor.text(), "abx\ny\nz");
+  editor.Handle(Ctrl("z"));
+  EXPECT_EQ(editor.text(), "ab界");
+  EXPECT_EQ(editor.selected(), "界");
+  editor.Handle(Ctrl("y"));
+  EXPECT_EQ(editor.text(), "abx\ny\nz");
+  editor.Handle(Ctrl("z"));
+  editor.Handle({.key = Key::kText, .text = "Q"});
+  editor.Handle(Ctrl("y"));
+  EXPECT_EQ(editor.text(), "abQ");
+  editor.Handle(Ctrl("a"));
+  editor.Handle({.key = Key::kDelete});
+  EXPECT_TRUE(editor.text().empty());
+  editor.Handle(Ctrl("z"));
+  EXPECT_EQ(editor.selected(), "abQ");
+  editor.Handle({.key = Key::kLeft});
+  EXPECT_EQ(editor.selection().cursor, 0U);
+  editor.Handle({.key = Key::kRight, .shift = true});
+  editor.Handle({.key = Key::kRight});
+  EXPECT_EQ(editor.selection().cursor, 1U);
+  EXPECT_TRUE(editor.selected().empty());
+}
+
+TEST(Editor, BoundariesIndentationAndMultibyteDeletion) {
+  Editor editor("  界é😄\r\nx");
+  editor.Handle({.key = Key::kBackspace});
+  editor.Handle({.key = Key::kLeft});
+  editor.Handle({.key = Key::kUp});
+  EXPECT_EQ(editor.selection().cursor, 0U);
+  editor.Handle({.key = Key::kEnd});
+  editor.Handle({.key = Key::kBackspace});
+  editor.Handle({.key = Key::kBackspace});
+  editor.Handle({.key = Key::kLeft});
+  editor.Handle({.key = Key::kDelete});
+  EXPECT_EQ(editor.text(), "  \nx");
+  editor.Handle({.key = Key::kText, .text = "t"});
+  editor.Handle({.key = Key::kEnter});
+  EXPECT_EQ(editor.text(), "  t\n  \nx");
+  editor.Handle(Ctrl("t"));
+  EXPECT_EQ(editor.Column(), 4);
+  editor.Handle({.key = Key::kHome});
+  EXPECT_EQ(editor.Column(), 0);
+  editor.Handle({.key = Key::kBackspace});
+  EXPECT_EQ(editor.text(), "  t    \nx");
+  editor.Handle({.key = Key::kEnd, .control = true});
+  editor.Handle({.key = Key::kDelete});
+  editor.Handle({.key = Key::kRight});
+  editor.Handle({.key = Key::kDown});
+  EXPECT_EQ(editor.selection().cursor, editor.text().size());
+  editor.Handle({.key = Key::kHome, .shift = true, .control = true});
+  EXPECT_EQ(editor.selected(), editor.text());
+  editor.Handle({.key = Key::kEscape});
+  EXPECT_TRUE(editor.selected().empty());
+}
+
+TEST(Editor, VerticalMovementUsesDisplayCellsAndRemembersTheGoal) {
+  Editor editor("a界\nx\nabcde");
+  editor.Handle({.key = Key::kEnd});
+  EXPECT_EQ(editor.Column(), 3);
+  editor.Handle({.key = Key::kDown});
+  EXPECT_EQ(editor.Column(), 1);
+  editor.Handle({.key = Key::kDown, .shift = true});
+  EXPECT_EQ(editor.selected(), "\nabc");
+  editor.Handle({.key = Key::kUp});
+  editor.Handle({.key = Key::kUp});
+  EXPECT_EQ(editor.Column(), 3);
+  editor.Handle({.key = Key::kLeft});
+  editor.Handle({.key = Key::kDown});
+  editor.Handle({.key = Key::kDown});
+  EXPECT_EQ(editor.Column(), 1);
+}
+
+TEST(Editor, UndoHistoryIsBounded) {
+  Editor editor("");
+  for (int i = 0; i < 101; ++i) {
+    editor.Handle({.key = Key::kText, .text = "x"});
+  }
+  for (int i = 0; i < 101; ++i) {
+    editor.Handle(Ctrl("z"));
+  }
+  EXPECT_EQ(editor.text(), "x");
+}
+
+TEST(Workspace, HelpFocusAndMaximizationKeepTheBuffer) {
+  Workspace workspace("select");
+  const auto draw = [&] { return workspace.Draw(kWide, true).frame.Render(); };
+  const auto key = [&](Key code) { EXPECT_TRUE(workspace.Handle({.key = code}, kWide)); };
+  EXPECT_TRUE(draw().contains("> SQL"));
+  EXPECT_TRUE(draw().contains("Schema"));
+  key(Key::kF1);
+  EXPECT_TRUE(draw().contains("Shortcuts"));
+  EXPECT_TRUE(workspace.Handle({.key = Key::kText, .text = "x"}, kWide));
+  key(Key::kEscape);
+  key(Key::kTab);
+  EXPECT_TRUE(draw().contains("> Results"));
+  EXPECT_FALSE(workspace.Draw(kWide, true).cursor);
+  key(Key::kEnter);
+  key(Key::kF4);
+  EXPECT_FALSE(draw().contains("No tables"));
+  key(Key::kTab);
+  EXPECT_TRUE(draw().contains("> Schema"));
+  EXPECT_FALSE(draw().contains("Results"));
+  key(Key::kTab);
+  EXPECT_FALSE(draw().contains("Results"));
+  key(Key::kF4);
+  key(Key::kBackTab);
+  key(Key::kBackTab);
+  EXPECT_TRUE(draw().contains("> Results"));
+  key(Key::kBackTab);
+  EXPECT_TRUE(draw().contains("> SQL"));
+  key(Key::kBackTab);
+  key(Key::kF2);
+  EXPECT_FALSE(draw().contains("No tables"));
+  EXPECT_TRUE(draw().contains("> SQL"));
+  key(Key::kF2);
+  key(Key::kBackTab);
+  EXPECT_TRUE(workspace.Handle({.key = Key::kResize}, kSmall));
+  EXPECT_TRUE(workspace.Draw(kSmall, true).cursor);
+  key(Key::kEscape);
+  EXPECT_EQ(workspace.editor().text(), "select");
+  EXPECT_FALSE(workspace.Handle(Ctrl("q"), kWide));
+  EXPECT_FALSE(workspace.Handle({.key = Key::kEndOfInput}, kWide));
+}
+
+TEST(Workspace, NarrowLayoutAndScrollKeepTheCaretVisible) {
+  Workspace workspace("a\nb\nc\nd\n界" + std::string(29, 'x'));
+  EXPECT_TRUE(workspace.Handle({.key = Key::kEnd, .control = true}, kSmall));
+  const auto small = workspace.Draw(kSmall, false);
+  ASSERT_TRUE(small.cursor.has_value());
+  const auto cursor = small.cursor.value_or(Position{});
+  EXPECT_EQ(cursor.column, kSmall.columns - 1);
+  EXPECT_EQ(cursor.row, 5);
+  EXPECT_FALSE(small.frame.Render().contains("Schema"));
+  EXPECT_FALSE(small.frame.Render().contains("界"));
+  EXPECT_TRUE(workspace.Handle({.key = Key::kTab}, kSmall));
+  EXPECT_TRUE(workspace.Handle({.key = Key::kTab}, kSmall));
+  EXPECT_TRUE(workspace.Draw(kSmall, true).cursor);
+  EXPECT_TRUE(workspace.Handle({.key = Key::kHome, .control = true}, kSmall));
+  EXPECT_TRUE(workspace.Draw(kSmall, true).frame.Render().contains("Ln 1  Col 1"));
+  constexpr Size kTiny{.rows = 4, .columns = 24};
+  EXPECT_TRUE(workspace.Handle({.key = Key::kText, .text = "!"}, kTiny));
+  EXPECT_TRUE(workspace.Draw(kTiny, true).frame.Render().contains("Resize"));
+  EXPECT_TRUE(workspace.editor().text().starts_with('a'));
+  EXPECT_FALSE(workspace.Handle(Ctrl("q"), kTiny));
+}
+
+TEST(Workspace, ColorIncompleteSqlAndEscapeControlBytes) {
+  Workspace workspace(
+      "sElEcT \"a\", 'it''s', 1.2 -- note\n/* a /* b */\nc */ FROM long_identifier\n'open\033[2J");
+  auto screen = workspace.Draw(kWide, true);
+  const auto output = screen.frame.Render();
+  EXPECT_TRUE(output.contains("\033[36msElEcT"));
+  EXPECT_TRUE(output.contains("\033[32m\"a\""));
+  EXPECT_TRUE(output.contains("\033[33m'it''s'"));
+  EXPECT_TRUE(output.contains("\033[33m1.2"));
+  EXPECT_TRUE(output.contains("\033[2m-- note"));
+  EXPECT_TRUE(output.contains("\033[2mc */"));
+  EXPECT_TRUE(output.contains("\033[32mlong_identifier"));
+  EXPECT_TRUE(output.contains("\\x1B[2J"));
+  const auto mono = workspace.Draw(kWide, false).frame.Render();
+  EXPECT_FALSE(mono.contains("\033[36m"));
+  EXPECT_FALSE(mono.contains("\033[32m"));
+  EXPECT_TRUE(mono.contains("\033[4m'it''s'"));
+  EXPECT_TRUE(workspace.Handle({.key = Key::kRight, .shift = true}, kWide));
+  EXPECT_TRUE(workspace.Draw(kWide, true).frame.Render().contains("\033[7ms\033[0m"));
+  EXPECT_TRUE(workspace.Handle(Ctrl("a"), kWide));
+  EXPECT_TRUE(workspace.Draw(kWide, false).frame.Render().contains("\033[7msElEcT"));
+}
+
+}  // namespace
+}  // namespace antb1::cli::tui

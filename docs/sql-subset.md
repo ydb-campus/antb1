@@ -160,6 +160,29 @@ pixi run antb1 query -f query.sql --table trips=/data/trips.parquet --table zone
 Globs are allowed in the file-name part of a path only (`/data/hits_*.parquet`, not `/data/*/hits.parquet`) and
 expand to a sorted file list. All files of a table must have the same schema (divergence D1 below).
 
+## Interactive SQL editor
+
+Run `antb1 tui` in a terminal to start with an empty buffer. Use `antb1 tui -c "SELECT amount FROM sales"`
+or `antb1 tui -f query.sql` to preload SQL. Both stdin and stdout must be terminals and `TERM` must be set
+to a nonempty value other than `dumb`. The editor reserves stdin for keys, so `-c -` is a usage error (exit 2).
+Set `NO_COLOR` for monochrome display.
+
+This stage of [ADR 0047](adr/0047-interactive-sql-workspace.md) provides editing only. The Schema and
+Results panes are empty. Use `query` and `explain` separately to run SQL or inspect a plan. The editor never
+writes back to the file. **Quitting discards all edits.**
+
+| Key | Action |
+| --- | --- |
+| Arrows, Home, End | Move by character or line, or to the start or end of the line |
+| Ctrl+Home, Ctrl+End | Move to the start or end of the buffer |
+| Shift with movement keys, Ctrl+A | Extend the selection or select all |
+| Enter, Ctrl+T | Start a line with the current indentation or insert two spaces |
+| Ctrl+Z, Ctrl+Y | Undo or redo. A bracketed paste is one edit |
+| F1, Esc | Toggle help or return to the editor |
+| Tab, Shift+Tab | Cycle pane focus forward or backward |
+| F2, F4 | Toggle the schema sidebar on wide screens or maximize the focused pane |
+| Ctrl+Q, Ctrl+C | Quit normally or interrupt with exit code 130 |
+
 ## Grammar
 
 The parser accepts this grammar; the binder checks the subset described below against the tables. Window syntax,

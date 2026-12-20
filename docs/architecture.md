@@ -195,12 +195,14 @@ Responsibilities:
   planner and `Drain`. It scans only through `plan::Table` and never depends on `io`.
 - `engine`: `engine::Session` (owns the catalog, calls `arrow::compute::Initialize()`, runs parse, bind, plan and
   execute) and the canonical value formatter used for every output format.
-- `cli`: the CLI11 command line (`query`, `explain`, `schema`, `bench`, `version`), error reporting and exit codes;
+- `cli`: the CLI11 command line (`query`, `explain`, `schema`, `bench`, `version`, `tui`), error reporting and exit codes;
   `bench` writes ClickBench's result JSON ([benchmarks.md](benchmarks.md)), and `version --verbose` names the build
   behind a binary (commit, flavor, compiler, CPU baseline, Arrow's build and codecs; ADR 0033). The `antb1`
   executable is `src/cli/main.cc` with `src/cli/cpu_guard.cc`, the check of a raised CPU baseline.
   The private terminal adapter for [ADR 0047](adr/0047-interactive-sql-workspace.md) owns POSIX terminal modes,
-  decodes input across reads and draws clipped, escaped text. The CLI does not launch the workspace yet.
+  decodes input across reads and draws clipped, escaped text. The executable supplies a workspace hook when
+  the terminal supports it. The `tui` controller handles pane focus and layout, while the editor keeps SQL,
+  selection and undo history in memory. Highlighting tolerates unfinished SQL without starting an engine session.
 
 `common` and `sql` never include Arrow, so the front end stays small, fast to build and easy to fuzz.
 

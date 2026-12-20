@@ -537,6 +537,13 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
   app.require_subcommand(1);
   Inputs in;
 
+  auto* workspace =
+      app.add_subcommand("tui", "Edit SQL in memory without executing it (F1 help, Ctrl+Q quit)");
+  auto* command = workspace->add_option("-c,--command", in.command,
+                                        "Initial SQL text (stdin is reserved for keys)");
+  workspace->add_option("-f,--file", in.file, "Load SQL from a file without modifying it")
+      ->excludes(command);
+
   auto* query = app.add_subcommand("query", "Run a query and print the result");
   AddSqlOptions(query, in);
   AddTableOptions(query, in);
@@ -639,6 +646,35 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
     }
     const int code = app.exit(e, out, err);
     return code == 0 ? kExitOk : kExitUsage;
+  }
+
+  if (workspace->parsed()) {
+    if (app.get_subcommands().size() != 1 || in.command == "-") {
+      err << "antb1: usage error: tui requires a single command and reserves stdin for keys\n";
+      return kExitUsage;
+    }
+    if (!h.workspace) {
+      err << "antb1: usage error: tui requires an interactive terminal on stdin and stdout and a "
+             "usable TERM\n";
+      return kExitUsage;
+    }
+    std::string initial;
+    if (workspace->count("--file") != 0 || command->count() != 0) {
+      std::error_code error;
+      if (!in.file.empty() && std::filesystem::is_directory(in.file, error)) {
+        err << "antb1: io error: expected a SQL file, got a directory\n";
+        return kExitIo;
+      }
+      auto sql = ReadSql(in, in_stream);
+      if (!sql.ok()) {
+        const bool io = sql.status().IsIOError();
+        ReportError(sql.status(), "", false, err, io ? "io" : "usage");
+        return io ? kExitIo : kExitUsage;
+      }
+      initial = std::move(*sql);
+    }
+    const auto status = h.workspace(std::move(initial));
+    return status.ok() ? kExitOk : Fail(status, "", in, err);
   }
 
   // CLI11 needs() checks presence only, which also accepts --plan-stats=false.

@@ -79,12 +79,13 @@ class Decoder {
 struct Label {
   std::string text;
   int columns = 0;
+  std::size_t bytes = 0;  // Consumed input bytes, before escaping.
 };
 
 // Measure and clip in terminal columns, escaping unsafe bytes before they reach the terminal.
 Label Clip(std::string_view text, int columns);
 
-enum class Style { kPlain, kFocus, kMuted, kAccent };
+enum class Style { kPlain, kFocus, kMuted, kAccent, kLiteral, kIdentifier };
 
 // A frame starts blank. All positions are zero-based. Only this adapter constructs ANSI output.
 class Frame {

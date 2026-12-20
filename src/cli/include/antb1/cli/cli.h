@@ -23,8 +23,8 @@ enum ExitCode : int {
 // Exit code for a failed query/registration status.
 int ExitCodeFor(const arrow::Status& status);
 
-// The environment RunCli touches besides its streams; tests replace it. An empty member means the
-// real implementation.
+// The environment RunCli touches besides its streams; tests replace it. Empty members use the
+// real implementation except for the opt-in workspace.
 struct CliHooks {
   // Seconds on a monotonic clock (query timings, `bench` load and query times).
   std::function<double()> seconds;
@@ -33,6 +33,8 @@ struct CliHooks {
   // Drops the operating system's page cache (`bench --drop-caches`): runs `sudo -n sh -c 'sync &&
   // echo 3 > /proc/sys/vm/drop_caches'` (Linux only).
   std::function<arrow::Status()> drop_caches;
+  // Empty when the caller cannot supply an interactive terminal.
+  std::function<arrow::Status(std::string)> workspace;
 };
 
 // Runs the CLI with argv (argv[0] is the program name). `in` feeds `-c -`.

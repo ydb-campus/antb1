@@ -50,6 +50,7 @@ std::string Move(Position at) { return std::format("\033[{};{}H", at.row + 1, at
 
 Label Clip(std::string_view text, int columns) {
   Label label;
+  const auto size = text.size();
   while (!text.empty() && label.columns <= columns) {
     const auto byte = static_cast<unsigned char>(text.front());
     std::size_t length = 1;
@@ -82,6 +83,7 @@ Label Clip(std::string_view text, int columns) {
       text.remove_prefix(length);
     }
   }
+  label.bytes = size - text.size();
   return label;
 }
 
@@ -106,6 +108,12 @@ void Frame::Put(Position at, std::string_view text, Style style) {
       break;
     case Style::kAccent:
       output_ += color_ ? "\033[36m" : "\033[1m";
+      break;
+    case Style::kLiteral:
+      output_ += color_ ? "\033[33m" : "\033[4m";
+      break;
+    case Style::kIdentifier:
+      output_ += color_ ? "\033[32m" : "\033[0m";
       break;
     case Style::kPlain:
       break;
