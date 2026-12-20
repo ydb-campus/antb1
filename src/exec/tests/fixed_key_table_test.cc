@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <new>
 #include <optional>
 #include <string>
 #include <type_traits>
@@ -1125,7 +1126,10 @@ TYPED_TEST(FixedKeyTableTest, KeyOnlyGrowthChargesBothArrays) {
 class RefusingPool final : public arrow::ProxyMemoryPool {
  public:
   explicit RefusingPool(arrow::MemoryPool* backend) : arrow::ProxyMemoryPool(backend) {}
-  void RefuseAfter(std::size_t operations) { remaining_ = operations; }
+  void RefuseAfter(std::size_t operations, bool throw_bad_alloc = false) {
+    remaining_ = operations;
+    throw_bad_alloc_ = throw_bad_alloc;
+  }
   void Allow() { remaining_.reset(); }
 
   arrow::Status Allocate(std::int64_t size, std::int64_t alignment, std::uint8_t** out) override {
@@ -1149,12 +1153,16 @@ class RefusingPool final : public arrow::ProxyMemoryPool {
     }
     if (*remaining_ == 0) {
       remaining_.reset();
+      if (throw_bad_alloc_) {
+        throw std::bad_alloc();
+      }
       return true;
     }
     --*remaining_;
     return false;
   }
   std::optional<std::size_t> remaining_;
+  bool throw_bad_alloc_ = false;
 };
 
 TEST_F(ColumnKeyTableTest, FailedGrowthCanBeRetriedAndReturnedArraysOutliveTheTable) {
@@ -1279,6 +1287,33 @@ TYPED_TEST(FixedKeyTableTest, EmptyLookupOnlyNeedsMemoryForItsResult) {
   }
   misses.reset();
   EXPECT_EQ(tight.bytes_allocated(), 0);
+}
+
+TYPED_TEST(FixedKeyTableTest, PackedPairsCheckTypesAndAllowRetryAfterBadAlloc) {
+  using Table = FixedKeyTable<16, TestFixture::kGrowth>;
+  const auto layout = LayoutOf({arrow::int64(), arrow::int32()});
+  const auto batch = BatchOf({Int64s({7, std::nullopt}), Int32s({2, 3})});
+  constexpr std::array<std::uint32_t, 3> kRows{1, 0, 1};
+  RefusingPool pool(&this->budget_);
+  Table source(layout, &pool, {});
+  pool.RefuseAfter(0, /*throw_bad_alloc=*/true);
+  EXPECT_TRUE(source.PackPairs(batch, kRows).status().IsOutOfMemory());
+  const auto pairs = source.PackPairs(batch, kRows);
+  ASSERT_TRUE(pairs.ok()) << pairs.status();
+  EXPECT_EQ(source.num_groups(), 0U);
+
+  // The byte widths agree, but a DATE cannot consume an INTEGER key.
+  Table incompatible(LayoutOf({arrow::int64(), arrow::date32()}), &pool, {});
+  EXPECT_TRUE(incompatible.InsertPairs(*pairs, 0, kRows.size()).IsInvalid());
+  Table destination(layout, &pool, {});
+  pool.RefuseAfter(0, /*throw_bad_alloc=*/true);
+  // An empty lane needs no scratch. The next nonempty lane still hits the failure.
+  ASSERT_TRUE(destination.InsertPairs(*pairs, kRows.size(), 0).ok());
+  EXPECT_TRUE(destination.InsertPairs(*pairs, 0, kRows.size()).IsOutOfMemory());
+  EXPECT_EQ(destination.num_groups(), 0U);
+  ASSERT_TRUE(destination.InsertPairs(*pairs, 0, kRows.size()).ok());
+  EXPECT_EQ(destination.num_groups(), 2U);
+  EXPECT_EQ(IdsOf(destination, batch), (std::vector<std::uint32_t>{1, 0}));
 }
 
 TYPED_TEST(FixedKeyTableTest, FailedScratchAndGrowthAllocationsAllowRetry) {

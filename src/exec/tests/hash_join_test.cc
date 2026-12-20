@@ -4427,6 +4427,44 @@ TEST_F(HashJoinPlanTest, FullJoinCountsMatchesMaterializedCompositeJoin) {
   EXPECT_TRUE(rejected.status().message().contains("FULL hash join that builds on its left input"));
 }
 
+// The two presence tests refer to different key positions even when lookup reverses.
+arrow::Result<plan::LogicalPlan> GroupedFullCountPlan(const plan::Catalog& catalog,
+                                                      std::string_view extra = {}) {
+  const auto parsed = sql::Parse(
+      std::format("SELECT SUM(CASE WHEN l.x IS NULL THEN 1 ELSE 0 END), "
+                  "SUM(CASE WHEN r.y IS NULL THEN 1 ELSE 0 END), "
+                  "SUM(CASE WHEN l.x IS NOT NULL AND r.y IS NOT NULL THEN 1 ELSE 0 END){} "
+                  "FROM (SELECT x,y FROM a GROUP BY x,y) l FULL JOIN "
+                  "(SELECT x,y FROM b GROUP BY x,y) r ON l.x=r.x AND l.y=r.y",
+                  extra));
+  if (!parsed) {
+    return arrow::Status::Invalid("failed to parse grouped full join");
+  }
+  return plan::BindAndOptimize(*parsed, catalog);
+}
+
+void CheckGroupedFullCounts(const plan::Catalog& catalog, const ExecContext& ctx,
+                            ProfileNode& profile) {
+  const auto plan = GroupedFullCountPlan(catalog);
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  const auto actual = RunPlan(*plan, ctx, &profile);
+  ASSERT_TRUE(actual.ok()) << actual.status();
+  EXPECT_EQ(profile.name(), "GroupedFullJoinCounts");
+  EXPECT_EQ(profile.fallback_plan(), nullptr);
+  const auto unprofiled = RunPlan(*plan, ctx);
+  ASSERT_TRUE(unprofiled.ok()) << unprofiled.status();
+  EXPECT_TRUE((*actual)->Equals(**unprofiled));
+  ProfileNode control;
+  const auto materialized = GroupedFullCountPlan(catalog, ", COUNT(*)");
+  ASSERT_TRUE(materialized.ok()) << materialized.status();
+  const auto reference = RunPlan(*materialized, ContextOf(nullptr, ctx.batch_size), &control);
+  ASSERT_TRUE(reference.ok()) << reference.status();
+  EXPECT_EQ(control.name(), "ScalarAggregate");
+  for (int i = 0; i < 3; ++i) {
+    EXPECT_TRUE((*actual)->column(i)->Equals((*reference)->column(i))) << i;
+  }
+}
+
 TEST_F(HashJoinPlanTest, GroupedFullJoinCountsLooksUpTheSmallerSideOfEachPartition) {
   using Sizes = std::array<int64_t, GroupTable::kPartitions>;
   const auto table = [](int64_t first, Sizes& sizes) {
@@ -4464,34 +4502,101 @@ TEST_F(HashJoinPlanTest, GroupedFullJoinCountsLooksUpTheSmallerSideOfEachPartiti
   ASSERT_LT(expected, left_in_shared);
   ASSERT_LT(expected, right_in_shared);
 
-  // The two presence tests refer to different key positions even when lookup reverses.
-  const auto run = [&](std::string_view extra,
-                       ProfileNode& profile) -> arrow::Result<std::shared_ptr<arrow::Table>> {
-    const auto parsed = sql::Parse(
-        std::format("SELECT SUM(CASE WHEN l.x IS NULL THEN 1 ELSE 0 END), "
-                    "SUM(CASE WHEN r.y IS NULL THEN 1 ELSE 0 END), "
-                    "SUM(CASE WHEN l.x IS NOT NULL AND r.y IS NOT NULL THEN 1 ELSE 0 END){} "
-                    "FROM (SELECT x,y FROM a GROUP BY x,y) l FULL JOIN "
-                    "(SELECT x,y FROM b GROUP BY x,y) r ON l.x=r.x AND l.y=r.y",
-                    extra));
-    if (!parsed) {
-      return arrow::Status::Invalid("failed to parse grouped full join");
-    }
-    ARROW_ASSIGN_OR_RAISE(const auto plan, plan::BindAndOptimize(*parsed, catalog));
-    return RunPlan(plan, ContextOf(nullptr), &profile);
-  };
   ProfileNode profile;
-  const auto actual = run("", profile);
-  ASSERT_TRUE(actual.ok()) << actual.status();
-  EXPECT_EQ(profile.name(), "GroupedFullJoinCounts");
+  ASSERT_NO_FATAL_FAILURE(CheckGroupedFullCounts(catalog, ContextOf(nullptr), profile));
   EXPECT_EQ(MetricOf(profile, "group_lookup_rows"), expected);
-  ProfileNode control;
-  const auto reference = run(", COUNT(*)", control);
-  ASSERT_TRUE(reference.ok()) << reference.status();
-  EXPECT_EQ(control.name(), "ScalarAggregate");
-  for (int i = 0; i < 3; ++i) {
-    EXPECT_TRUE((*actual)->column(i)->Equals((*reference)->column(i))) << i;
+}
+
+void CheckDeferredFullJoin(plan::Catalog& catalog, arrow::internal::Executor* executor) {
+  constexpr int64_t kBlock = 4096;
+  constexpr int64_t kRows = 4 * kBlock;
+  const auto table = [](bool repetitive) {
+    std::vector<std::optional<int64_t>> x;
+    std::vector<std::optional<int64_t>> y;
+    x.reserve(kRows);
+    y.reserve(kRows);
+    for (int64_t i = 0; i < kRows; ++i) {
+      int64_t key = i;
+      if (repetitive) {
+        // Eight keys each from deferred rows, local groups and outside the left input.
+        key = ((i % 3) * (2 * kBlock)) + (i % 8);
+      } else if (i >= 3 * kBlock) {
+        // High uniqueness resumes. Overlap both earlier deferred rows and local groups.
+        key = i - (3 * kBlock / 2);
+      } else if (i >= 2 * kBlock) {
+        key = (2 * kBlock) + ((i % kBlock) / 2);  // repeated pairs stay local
+      }
+      // The first local pair also appears in the final deferred block and on the right.
+      // It groups once per side as (NULL, NULL) and cannot match across the join.
+      const bool both_null = key == 2 * kBlock;
+      x.push_back(both_null || key % 8 == 0 ? std::nullopt : std::optional(key));
+      y.push_back(both_null || key % 8 == 1 || key % 8 == 2 ? std::nullopt : std::optional(key));
+    }
+    const auto schema = Int64Schema({"x", "y"});
+    const auto batch = BatchOf(schema, {Int64s(x), Int64s(y)});
+    return std::make_shared<MemoryTable>(schema, arrow::RecordBatchVector{batch, batch}, true);
+  };
+  ASSERT_TRUE(catalog.Register("a", table(false)).ok());
+  ASSERT_TRUE(catalog.Register("b", table(true)).ok());
+  ProfileNode profile(true, "merge_backlog");
+  ASSERT_NO_FATAL_FAILURE(
+      CheckGroupedFullCounts(catalog, ContextOf(executor, kBlock / 2), profile));
+  const auto inputs = profile.children();
+  ASSERT_EQ(inputs.size(), 2U);
+  for (const auto* input : inputs) {
+    EXPECT_EQ(input->name(), "PartGroupAggregate");
   }
+  EXPECT_TRUE(HasChoice(*inputs[0], "merge_backlog", executor == nullptr ? "inline" : "queued"));
+  EXPECT_EQ(MetricOf(*inputs[0], "raw_parts"), 2);
+  EXPECT_EQ(MetricOf(*inputs[0], "raw_rows"), 2 * (kRows - kBlock));
+  EXPECT_EQ(MetricOf(*inputs[0], "local_rows"), 2 * kBlock);
+  EXPECT_EQ(MetricOf(*inputs[0], "groups"), (2 * kBlock) + (kBlock / 2));
+  EXPECT_FALSE(MetricOf(*inputs[1], "raw_parts").has_value());
+  EXPECT_FALSE(MetricOf(*inputs[1], "raw_rows").has_value());
+  EXPECT_EQ(MetricOf(*inputs[1], "local_rows"), 2 * kRows);
+  EXPECT_EQ(MetricOf(*inputs[1], "groups"), 24);
+}
+
+TEST_F(HashJoinPlanTest, GroupedFullJoinCountsDefersOnlyTheHighCardinalityInput) {
+  plan::Catalog catalog;
+  ASSERT_NO_FATAL_FAILURE(CheckDeferredFullJoin(catalog, nullptr));
+
+  // Use a non-power-of-two batch so the packed BIGINT pair buffer (two words and a
+  // padded NULL mask) has a distinct allocation size. Fail with one buffer already held.
+  constexpr int64_t kBatchRows = 1032;
+  class FailSecondPack final : public arrow::ProxyMemoryPool {
+   public:
+    FailSecondPack() : arrow::ProxyMemoryPool(arrow::default_memory_pool()) {}
+
+    arrow::Status Allocate(int64_t bytes, int64_t alignment, std::uint8_t** out) override {
+      if (bytes == 24 * kBatchRows && ++packs_ == 2) {
+        return arrow::Status::OutOfMemory("staging deferred keys");
+      }
+      return ProxyMemoryPool::Allocate(bytes, alignment, out);
+    }
+
+    [[nodiscard]] bool failed() const { return packs_ >= 2; }
+
+   private:
+    int packs_ = 0;
+  };
+  const auto plan = GroupedFullCountPlan(catalog);
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  const auto reference = RunPlan(*plan, ContextOf(nullptr, kBatchRows));
+  ASSERT_TRUE(reference.ok()) << reference.status();
+  FailSecondPack pool;
+  MemoryBudget budget(std::nullopt, &pool);
+  {
+    ProfileNode retry;
+    const auto result = RunPlan(*plan, ContextOf(nullptr, kBatchRows, &budget), &retry);
+    ASSERT_TRUE(result.ok()) << result.status();
+    ASSERT_TRUE(pool.failed());
+    ASSERT_NE(retry.fallback_plan(), nullptr);
+    EXPECT_EQ(retry.fallback_plan()->name(), "FullJoinCounts");
+    EXPECT_TRUE((*result)->Equals(**reference));
+  }
+  EXPECT_EQ(budget.bytes_allocated(), 0);
+  EXPECT_EQ(pool.bytes_allocated(), 0);
 }
 
 TEST_F(HashJoinPlanTest, GroupedFullJoinCountsRetriesAfterBuildingItsGroups) {
@@ -4771,6 +4876,10 @@ TEST_F(HashJoinPlanTest, MatchesTheNestedLoopReference) {
 // aggregation in two levels without keys give the nested-loop reference.
 TEST_F(HashJoinPlanTest, SameResultsOnOneAndFourThreads) {
   const auto pool = MakeThreadPool();
+  // Exercise concurrent lane merges over the same deferred buffers.
+  plan::Catalog catalog;
+  ASSERT_NO_FATAL_FAILURE(CheckDeferredFullJoin(catalog, pool.get()));
+
   const auto p = MixedTable("p", 6, 7, ProbeKey);
   const auto b = MixedTable("b", 3, 5, [](int64_t i) -> std::optional<int64_t> { return i % 10; });
   const auto d = MixedTable("d", 2, 6, [](int64_t i) -> std::optional<int64_t> { return i; });

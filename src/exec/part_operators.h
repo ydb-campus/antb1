@@ -176,9 +176,9 @@ arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> KeepFirstRows(
     std::vector<std::shared_ptr<arrow::RecordBatch>> rows, const RowComparator& comparator,
     int64_t keep, arrow::MemoryPool* pool, MemoryBudget* budget);
 
-// A part's groups by one list of keys: its own table (partitioned), and, when the part stopped
-// aggregating on its own (its first batch hardly reduced), the rest of its rows routed to the
-// partitions.
+// One part's groups and any rows routed directly to the final partitions. The adaptive
+// layout stores routed batches in rows. A grouped full join can keep packed key pairs
+// in partitioned instead. In both cases raw_rows excludes rows grouped locally.
 struct PartGroups {
   std::unique_ptr<GroupTable> table;
   std::unique_ptr<PartitionedGroupTables> partitioned;
@@ -188,8 +188,9 @@ struct PartGroups {
   std::vector<std::vector<std::shared_ptr<arrow::RecordBatch>>> rows;  // per partition, or empty
 };
 
-// Internal comparison for ordinary part grouping (ADR 0019). The explicit layouts aggregate
-// every selected row locally and use the same stored-key backend and destination tables.
+// Internal comparison for ordinary part grouping (ADR 0019). The explicit layouts share
+// the stored-key backend and destination tables. Only the grouped full join opts in to
+// deferring DISTINCT on partitioned inputs.
 enum class LocalGroupLayout { kAdaptive, kSingle, kPartitioned, kCardinality };
 
 // Makes the PartGroups of one task, batch by batch. An ordinary task covers one part.
@@ -205,6 +206,10 @@ class PartGrouper {
                                          ProfileNode* profile = nullptr);
   void SetRoutingKey(std::optional<std::size_t> key) { groups_->table->set_routing_key(key); }
   void KeepGroupingLocally() { decided_ = true; }
+  void AllowDeferredDistinct() {
+    ANTB1_CHECK(groups_->partitioned != nullptr);
+    groups_->partitioned->AllowDeferredDistinct();
+  }
   [[nodiscard]] std::uint32_t local_group_count() const { return groups_->table->num_groups(); }
   arrow::Status Add(const Batch& batch, ProfileNode* profile);
   // Adds a batch's rows (without a selection).
