@@ -1,0 +1,253 @@
+#include "../terminal.h"
+
+#include <array>
+#include <csignal>
+#include <cstdlib>
+#include <string>
+#include <string_view>
+
+#include <gtest/gtest.h>
+
+#include "antb1/common/narrow.h"
+
+#include <fcntl.h>
+#include <sys/ioctl.h>
+#include <termios.h>
+#include <unistd.h>
+
+namespace antb1::cli::tui {
+namespace {
+using namespace std::string_view_literals;
+
+Event RequireEvent(Decoder& decoder, bool expire_escape = false) {
+  const auto event = decoder.Next(expire_escape);
+  if (!event) {
+    ADD_FAILURE() << "expected a complete terminal event";
+    return {.key = Key::kUnknown};
+  }
+  return *event;
+}
+
+TEST(TerminalInput, SplitKeys) {
+  Decoder decoder;
+  for (const auto& [bytes, key] : std::initializer_list<std::pair<std::string_view, Key>>{
+           {"\033OP", Key::kF1},        {"\033OQ", Key::kF2},        {"\033OR", Key::kF3},
+           {"\033OS", Key::kF4},        {"\033[15~", Key::kF5},      {"\033[17~", Key::kF6},
+           {"\033[18~", Key::kF7},      {"\033[19~", Key::kF8},      {"\033[20~", Key::kF9},
+           {"\033[Z", Key::kBackTab},   {"\033[A", Key::kUp},        {"\033[B", Key::kDown},
+           {"\033[C", Key::kRight},     {"\033[D", Key::kLeft},      {"\033[H", Key::kHome},
+           {"\033[F", Key::kEnd},       {"\033[3~", Key::kDelete},   {"\033[5~", Key::kPageUp},
+           {"\033[6~", Key::kPageDown}, {"\033[99~", Key::kUnknown}, {"\r", Key::kEnter},
+           {"\n", Key::kEnter},         {"\t", Key::kTab},           {"\b", Key::kBackspace},
+           {"\x7f", Key::kBackspace},   {"x", Key::kText},           {"界", Key::kText},
+           {"é", Key::kText},           {"😄", Key::kText}}) {
+    for (char byte : bytes) {
+      ASSERT_FALSE(decoder.Next());
+      decoder.Feed({&byte, 1});
+    }
+    const auto event = RequireEvent(decoder);
+    EXPECT_EQ(event.key, key);
+    if (key == Key::kText) {
+      EXPECT_EQ(event.text, bytes);
+    }
+  }
+}
+
+TEST(TerminalInput, EscapeTimeoutChordsAndMalformedInput) {
+  Decoder decoder;
+  decoder.Feed("\033");
+  EXPECT_FALSE(decoder.Next());
+  EXPECT_TRUE(decoder.waiting_for_escape());
+  EXPECT_EQ(RequireEvent(decoder, true).key, Key::kEscape);
+  decoder.Feed("\033[1;5D\033[1;2A\033[1;6C\020\021\033x\xff\xe2x\0\033["sv);
+  const auto left = RequireEvent(decoder);
+  EXPECT_EQ(left.key, Key::kLeft);
+  EXPECT_TRUE(left.control);
+  EXPECT_FALSE(left.shift);
+  EXPECT_TRUE(RequireEvent(decoder).shift);
+  const auto right = RequireEvent(decoder);
+  EXPECT_TRUE(right.control && right.shift);
+  EXPECT_EQ(RequireEvent(decoder).text, "p");
+  EXPECT_EQ(RequireEvent(decoder).text, "q");
+  EXPECT_EQ(RequireEvent(decoder).key, Key::kEscape);
+  EXPECT_EQ(RequireEvent(decoder).text, "x");
+  EXPECT_EQ(RequireEvent(decoder).key, Key::kUnknown);
+  EXPECT_EQ(RequireEvent(decoder).key, Key::kUnknown);
+  EXPECT_EQ(RequireEvent(decoder).text, "x");
+  EXPECT_EQ(RequireEvent(decoder).key, Key::kUnknown);
+  EXPECT_EQ(RequireEvent(decoder, true).key, Key::kUnknown);
+  EXPECT_FALSE(decoder.Next());
+}
+
+TEST(TerminalInput, PasteIsOneEventEvenAcrossDelimitersAndEmbeddedKeys) {
+  Decoder decoder;
+  for (char byte : "\033[200~a\r\n\033[15~\021\033[201"sv) {
+    decoder.Feed({&byte, 1});
+    ASSERT_FALSE(decoder.Next());
+  }
+  EXPECT_FALSE(decoder.waiting_for_escape());
+  EXPECT_FALSE(decoder.Next(true));
+  decoder.Feed("~b\033[200~\033[201~");
+  const auto paste = RequireEvent(decoder);
+  EXPECT_EQ(paste.key, Key::kPaste);
+  EXPECT_EQ(paste.text, "a\r\n\033[15~\021");
+  EXPECT_EQ(RequireEvent(decoder).text, "b");
+  EXPECT_TRUE(RequireEvent(decoder).text.empty());
+  EXPECT_FALSE(decoder.Next());
+}
+
+TEST(TerminalScreen, ClipsWholeScalarsAndEscapesUnsafeBytes) {
+  EXPECT_EQ(Clip("a界b", 2).text, "a");
+  EXPECT_EQ(Clip("a界b", 3).text, "a界");
+  EXPECT_EQ(Clip("a界b", 4).columns, 4);
+  EXPECT_EQ(Clip("e\u0301x", 1).text, "e\u0301");
+  EXPECT_EQ(Clip("\u0301x", 1).text, "x");
+  EXPECT_EQ(Clip("\033[2J\0\xff\x7f\xc2\x9b"sv, 80).text, "\\x1B[2J\\x00\\xFF\\x7F\\xC2\\x9B");
+  EXPECT_TRUE(Clip("\n", 3).text.empty());
+  EXPECT_TRUE(Clip("x", 0).text.empty());
+  EXPECT_TRUE(Clip("x", -1).text.empty());
+}
+
+TEST(TerminalScreen, BoundsStylesAndCursor) {
+  Frame frame({.rows = 2, .columns = 4}, false);
+  frame.Put({.row = -1, .column = 0}, "bad");
+  frame.Put({.row = 0, .column = -1}, "bad");
+  frame.Put({.row = 2, .column = 0}, "bad");
+  frame.Put({.row = 0, .column = 4}, "bad");
+  frame.Put({.row = 0, .column = 0}, "abcdef");
+  frame.Put({.row = 1, .column = 2}, "xy", Style::kAccent);
+  EXPECT_EQ(frame.Render(Position{.row = 2, .column = 1}),
+            "\033[?25l\033[0m\033[2J\033[1;1Habcd\033[2;3H\033[1mxy\033[0m");
+  EXPECT_TRUE(frame.Render(Position{.row = 1, .column = 0}).ends_with("\033[2;1H\033[?25h"));
+  Frame color({.rows = 1, .columns = 3});
+  color.Put({.row = 0, .column = 0}, "x", Style::kFocus);
+  color.Put({.row = 0, .column = 1}, "y", Style::kMuted);
+  color.Put({.row = 0, .column = 2}, "z", Style::kAccent);
+  EXPECT_TRUE(color.Render().ends_with(
+      "\033[1;1H\033[7mx\033[0m\033[1;2H\033[2my\033[0m\033[1;3H\033[36mz\033[0m"));
+}
+
+// A private tty exercises the real kernel modes without capturing the developer's terminal.
+class TerminalTest : public testing::Test {
+ protected:
+  void SetUp() override {
+    master_ = posix_openpt(O_RDWR | O_NOCTTY);
+    ASSERT_GE(master_, 0);
+    ASSERT_EQ(grantpt(master_), 0);
+    ASSERT_EQ(unlockpt(master_), 0);
+#ifdef __APPLE__
+    ASSERT_EQ(ioctl(master_, TIOCPTYGNAME, path_.data()), 0);
+#else
+    ASSERT_EQ(ptsname_r(master_, path_.data(), path_.size()), 0);
+#endif
+    slave_ = open(path_.data(), O_RDWR | O_NOCTTY);
+    ASSERT_GE(slave_, 0);
+    ASSERT_EQ(tcgetattr(slave_, &saved_), 0);
+    SetSize(24, 80);
+  }
+  void SetSize(unsigned short rows, unsigned short columns) const {
+    winsize size{};
+    size.ws_row = rows;
+    size.ws_col = columns;
+    ASSERT_EQ(ioctl(slave_, TIOCSWINSZ, &size), 0);
+  }
+  void CheckRestored() const {
+    // Let the line discipline process pending input (PENDIN on macOS) as the shell would.
+    int pending = -1;
+    ASSERT_EQ(ioctl(slave_, FIONREAD, &pending), 0);
+    EXPECT_EQ(pending, 0);
+    termios restored{};
+    ASSERT_EQ(tcgetattr(slave_, &restored), 0);
+    EXPECT_EQ(restored.c_lflag, saved_.c_lflag);
+    EXPECT_EQ(restored.c_iflag, saved_.c_iflag);
+    EXPECT_EQ(restored.c_oflag, saved_.c_oflag);
+    EXPECT_EQ(restored.c_cc[VINTR], saved_.c_cc[VINTR]);
+  }
+  void TearDown() override {
+    if (slave_ >= 0) {
+      close(slave_);
+    }
+    if (master_ >= 0) {
+      close(master_);
+    }
+  }
+
+  int master_ = -1;
+  int slave_ = -1;
+  std::array<char, 256> path_{};
+  termios saved_{};
+};
+
+TEST_F(TerminalTest, ReadsDrawsResizesAndClosesOnce) {
+  auto opened = Terminal::Open(slave_, slave_);
+  ASSERT_TRUE(opened.ok()) << opened.status();
+  auto& tty = **opened;
+  EXPECT_EQ(tty.size(), (Size{.rows = 24, .columns = 80}));
+  EXPECT_TRUE(Terminal::Open(slave_, slave_).status().IsInvalid());
+  termios raw{};
+  ASSERT_EQ(tcgetattr(slave_, &raw), 0);
+  constexpr tcflag_t kCooked = ICANON | ECHO;
+  EXPECT_EQ(raw.c_lflag & kCooked, 0U);
+  EXPECT_NE(raw.c_lflag & ISIG, 0U);
+  ASSERT_EQ(write(master_, "xy", 2), 2);
+  EXPECT_EQ(tty.Read().ValueOrDie().text, "x");
+  SetSize(8, 20);
+  EXPECT_EQ(tty.Read().ValueOrDie().key, Key::kResize);
+  EXPECT_EQ(tty.size(), (Size{.rows = 8, .columns = 20}));
+  EXPECT_EQ(tty.Read().ValueOrDie().text, "y");
+  Frame frame(tty.size());
+  frame.Put({.row = 0, .column = 0}, "hello");
+  ASSERT_TRUE(tty.Draw(frame).ok());
+  ASSERT_EQ(write(master_, "pending", 7), 7);
+  ASSERT_TRUE(tty.Close().ok());
+  EXPECT_TRUE(tty.Close().ok());
+  EXPECT_FALSE(tty.Draw(frame).ok());
+  EXPECT_FALSE(tty.Read().ok());
+  CheckRestored();
+  const std::string expected =
+      "\033[?1049h\033[?2004h\033[?25l" + frame.Render() + "\033[0m\033[?2004l\033[?25h\033[?1049l";
+  std::string output(expected.size(), '\0');
+  std::size_t offset = 0;
+  while (offset < expected.size()) {
+    const auto count = read(master_, output.data() + offset, output.size() - offset);
+    ASSERT_GT(count, 0);
+    offset += Narrow<std::size_t>(count);
+  }
+  EXPECT_EQ(output, expected);
+}
+
+TEST_F(TerminalTest, ErrorsAndScopeExitRestoreTheTerminal) {
+  EXPECT_FALSE(Terminal::Open(-1, slave_).ok());
+  EXPECT_FALSE(Terminal::Open(slave_, -1).ok());
+  SetSize(0, 0);
+  EXPECT_FALSE(Terminal::Open(slave_, slave_).ok());
+  SetSize(8, 40);
+  const int read_only = open(path_.data(), O_RDONLY | O_NOCTTY);
+  ASSERT_GE(read_only, 0);
+  EXPECT_FALSE(Terminal::Open(slave_, read_only).ok());
+  close(read_only);
+  CheckRestored();
+  {
+    auto opened = Terminal::Open(slave_, slave_);
+    ASSERT_TRUE(opened.ok());
+    SetSize(0, 0);
+    EXPECT_FALSE((*opened)->Read().ok());
+  }
+  CheckRestored();
+}
+
+TEST_F(TerminalTest, InterruptRestoresWithoutAnEventLoop) {
+  EXPECT_EXIT(
+      {
+        auto opened = Terminal::Open(slave_, slave_);
+        if (opened.ok()) {
+          std::raise(SIGINT);
+        }
+        _exit(1);
+      },
+      testing::ExitedWithCode(130), "");
+  CheckRestored();
+}
+
+}  // namespace
+}  // namespace antb1::cli::tui
