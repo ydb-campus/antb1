@@ -201,47 +201,57 @@ class FixedKeyTable final : public PackedStoredKeyTable<kKeyBytes> {
 
   arrow::Result<PackedPairs> PackPairs(const arrow::compute::ExecBatch& keys,
                                        std::span<const std::uint32_t> rows) const override {
-    ANTB1_CHECK(layout_.columns.size() == 2);
-    ARROW_RETURN_NOT_OK(CheckBatch(keys));
-    ARROW_RETURN_NOT_OK(this->CheckSelection(rows, Narrow<std::size_t>(keys.length)));
-    const std::array sources{SourceOf(*keys.values[0].array(), layout_.columns[0].width),
-                             SourceOf(*keys.values[1].array(), layout_.columns[1].width)};
-    if (rows.size() > std::numeric_limits<std::int64_t>::max() / sizeof(Key)) {
-      return arrow::Status::CapacityError("deferred key buffer size overflow");
-    }
-    ARROW_ASSIGN_OR_RAISE(
-        std::unique_ptr<arrow::Buffer> values,
-        arrow::AllocateBuffer(Narrow<std::int64_t>(rows.size() * sizeof(Key)), pool_));
-    // The destination computes the probe hash. Write each packed pair once, in lane order.
-    PackTwoColumns(
-        sources, 0, rows.size(), [rows](std::size_t i) { return rows[i]; },
-        [out = values->mutable_data_as<Key>()](std::size_t i, const Key& key) { out[i] = key; });
-    return PackedPairs{.types = {layout_.columns[0].type, layout_.columns[1].type},
-                       .values = std::move(values)};
+    return KeyTableNoBadAlloc([&] -> arrow::Result<PackedPairs> {
+      ANTB1_CHECK(layout_.columns.size() == 2);
+      ARROW_RETURN_NOT_OK(CheckBatch(keys));
+      ARROW_RETURN_NOT_OK(this->CheckSelection(rows, Narrow<std::size_t>(keys.length)));
+      const std::array sources{SourceOf(*keys.values[0].array(), layout_.columns[0].width),
+                               SourceOf(*keys.values[1].array(), layout_.columns[1].width)};
+      if (rows.size() > std::numeric_limits<std::int64_t>::max() / sizeof(Key)) {
+        return arrow::Status::CapacityError("deferred key buffer size overflow");
+      }
+      ARROW_ASSIGN_OR_RAISE(
+          std::unique_ptr<arrow::Buffer> values,
+          arrow::AllocateBuffer(Narrow<std::int64_t>(rows.size() * sizeof(Key)), pool_));
+      // The destination computes the probe hash. Write each packed pair once, in lane order.
+      PackTwoColumns(
+          sources, 0, rows.size(), [rows](std::size_t i) { return rows[i]; },
+          [out = values->mutable_data_as<Key>()](std::size_t i, const Key& key) { out[i] = key; });
+      return PackedPairs{.types = {layout_.columns[0].type, layout_.columns[1].type},
+                         .values = std::move(values)};
+    });
   }
 
   arrow::Status InsertPairs(const PackedPairs& pairs, std::size_t first,
                             std::size_t count) override {
-    if (layout_.columns.size() != 2 || !layout_.columns[0].type->Equals(pairs.types[0]) ||
-        !layout_.columns[1].type->Equals(pairs.types[1])) {
-      return arrow::Status::Invalid("incompatible deferred key types");
-    }
-    const auto size = Narrow<std::size_t>(pairs.values->size()) / sizeof(Key);
-    ANTB1_CHECK(first <= size);
-    ANTB1_CHECK(count <= size - first);
-    ARROW_RETURN_NOT_OK(PrepareScratch());
-    ARROW_RETURN_NOT_OK(chunk_ids_.Resize(kChunk));
-    for (std::size_t offset = 0; offset < count; offset += kChunk) {
-      const auto n = std::min(kChunk, count - offset);
-      ARROW_RETURN_NOT_OK(MakeRoom(std::min<std::size_t>(n, max_groups_ - keys_.size())));
-      std::copy_n(pairs.values->data_as<Key>() + first + offset, n, chunk_keys_.data());
-      for (std::size_t i = 0; i < n; ++i) {
-        chunk_hashes_[i] = Hasher::Hash(chunk_keys_[i].words);
+    return KeyTableNoBadAlloc([&] {
+      if (layout_.columns.size() != 2 || !layout_.columns[0].type->Equals(pairs.types[0]) ||
+          !layout_.columns[1].type->Equals(pairs.types[1])) {
+        return arrow::Status::Invalid("incompatible deferred key types");
       }
-      // A pair's NULL bits are part of the key, even when both columns are NULL.
-      ARROW_RETURN_NOT_OK(Probe<false>(n, chunk_ids_.data()));
-    }
-    return arrow::Status::OK();
+      ANTB1_CHECK(pairs.values != nullptr);
+      const auto bytes = Narrow<std::size_t>(pairs.values->size());
+      ANTB1_CHECK(bytes % sizeof(Key) == 0);
+      const auto size = bytes / sizeof(Key);
+      ANTB1_CHECK(first <= size);
+      ANTB1_CHECK(count <= size - first);
+      if (count == 0) {
+        return arrow::Status::OK();
+      }
+      ARROW_RETURN_NOT_OK(PrepareScratch());
+      ARROW_RETURN_NOT_OK(chunk_ids_.Resize(kChunk));
+      for (std::size_t offset = 0; offset < count; offset += kChunk) {
+        const auto n = std::min(kChunk, count - offset);
+        ARROW_RETURN_NOT_OK(MakeRoom(std::min<std::size_t>(n, max_groups_ - keys_.size())));
+        std::copy_n(pairs.values->data_as<Key>() + first + offset, n, chunk_keys_.data());
+        for (std::size_t i = 0; i < n; ++i) {
+          chunk_hashes_[i] = Hasher::Hash(chunk_keys_[i].words);
+        }
+        // A pair's NULL bits are part of the key, even when both columns are NULL.
+        ARROW_RETURN_NOT_OK(Probe<false>(n, chunk_ids_.data()));
+      }
+      return arrow::Status::OK();
+    });
   }
 
   arrow::Status MergeStored(const StoredKeyTable& source, std::span<const std::uint32_t> groups,

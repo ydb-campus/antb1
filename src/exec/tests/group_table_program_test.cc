@@ -342,7 +342,9 @@ TEST_F(GroupTableProgramTest, DeferredDistinctKeepsOnlySelectedKeysAndMergesNull
         ids.emplace_back(i);
         keep.push_back(i % 3 == 0 ? std::nullopt : std::optional(i % 3 == 1));
       }
-      ids[4] = ids[1];  // a duplicate within the selected rows
+      // Two deferred (NULL, NULL) pairs also overlap the first row of the local tail.
+      ids[1] = std::nullopt;
+      ids[4] = std::nullopt;
       const auto data = testing::Int64s(ids);
       input = data->data()->buffers[1];
       const auto rows = arrow::RecordBatch::Make(schema, kLength, {nulls, data, data})->Slice(1);
@@ -360,6 +362,7 @@ TEST_F(GroupTableProgramTest, DeferredDistinctKeepsOnlySelectedKeysAndMergesNull
     auto dest = GroupTable::MakeLocal(keys, {}, 3, &budget, &budget, true, 1).ValueOrDie();
     ASSERT_TRUE(part->MergeInto(0, *dest).ok());
     EXPECT_EQ(dest->num_groups(), kSelected);
+    EXPECT_EQ(dest->KeyNulls(0), 1);
     EXPECT_EQ(dest->KeyNulls(1), kSelected);
   }
   EXPECT_EQ(budget.bytes_allocated(), 0);

@@ -4443,9 +4443,8 @@ arrow::Result<plan::LogicalPlan> GroupedFullCountPlan(const plan::Catalog& catal
   return plan::BindAndOptimize(*parsed, catalog);
 }
 
-void CheckGroupedFullCounts(const plan::Catalog& catalog, int64_t batch_size,
+void CheckGroupedFullCounts(const plan::Catalog& catalog, const ExecContext& ctx,
                             ProfileNode& profile) {
-  const auto ctx = ContextOf(nullptr, batch_size);
   const auto plan = GroupedFullCountPlan(catalog);
   ASSERT_TRUE(plan.ok()) << plan.status();
   const auto actual = RunPlan(*plan, ctx, &profile);
@@ -4458,7 +4457,7 @@ void CheckGroupedFullCounts(const plan::Catalog& catalog, int64_t batch_size,
   ProfileNode control;
   const auto materialized = GroupedFullCountPlan(catalog, ", COUNT(*)");
   ASSERT_TRUE(materialized.ok()) << materialized.status();
-  const auto reference = RunPlan(*materialized, ctx, &control);
+  const auto reference = RunPlan(*materialized, ContextOf(nullptr, ctx.batch_size), &control);
   ASSERT_TRUE(reference.ok()) << reference.status();
   EXPECT_EQ(control.name(), "ScalarAggregate");
   for (int i = 0; i < 3; ++i) {
@@ -4504,11 +4503,11 @@ TEST_F(HashJoinPlanTest, GroupedFullJoinCountsLooksUpTheSmallerSideOfEachPartiti
   ASSERT_LT(expected, right_in_shared);
 
   ProfileNode profile;
-  ASSERT_NO_FATAL_FAILURE(CheckGroupedFullCounts(catalog, 3, profile));
+  ASSERT_NO_FATAL_FAILURE(CheckGroupedFullCounts(catalog, ContextOf(nullptr), profile));
   EXPECT_EQ(MetricOf(profile, "group_lookup_rows"), expected);
 }
 
-TEST_F(HashJoinPlanTest, GroupedFullJoinCountsDefersOnlyTheHighCardinalityInput) {
+void CheckDeferredFullJoin(plan::Catalog& catalog, arrow::internal::Executor* executor) {
   constexpr int64_t kBlock = 4096;
   constexpr int64_t kRows = 4 * kBlock;
   const auto table = [](bool repetitive) {
@@ -4527,29 +4526,40 @@ TEST_F(HashJoinPlanTest, GroupedFullJoinCountsDefersOnlyTheHighCardinalityInput)
       } else if (i >= 2 * kBlock) {
         key = (2 * kBlock) + ((i % kBlock) / 2);  // repeated pairs stay local
       }
-      x.push_back(key % 8 == 0 ? std::nullopt : std::optional(key));
-      y.push_back(key % 8 == 1 || key % 8 == 2 ? std::nullopt : std::optional(key));
+      // The first local pair also appears in the final deferred block and on the right.
+      // It groups once per side as (NULL, NULL) and cannot match across the join.
+      const bool both_null = key == 2 * kBlock;
+      x.push_back(both_null || key % 8 == 0 ? std::nullopt : std::optional(key));
+      y.push_back(both_null || key % 8 == 1 || key % 8 == 2 ? std::nullopt : std::optional(key));
     }
     const auto schema = Int64Schema({"x", "y"});
     const auto batch = BatchOf(schema, {Int64s(x), Int64s(y)});
     return std::make_shared<MemoryTable>(schema, arrow::RecordBatchVector{batch, batch}, true);
   };
-  plan::Catalog catalog;
   ASSERT_TRUE(catalog.Register("a", table(false)).ok());
   ASSERT_TRUE(catalog.Register("b", table(true)).ok());
-  ProfileNode profile;
-  ASSERT_NO_FATAL_FAILURE(CheckGroupedFullCounts(catalog, kBlock / 2, profile));
+  ProfileNode profile(true, "merge_backlog");
+  ASSERT_NO_FATAL_FAILURE(
+      CheckGroupedFullCounts(catalog, ContextOf(executor, kBlock / 2), profile));
   const auto inputs = profile.children();
   ASSERT_EQ(inputs.size(), 2U);
   for (const auto* input : inputs) {
     EXPECT_EQ(input->name(), "PartGroupAggregate");
   }
+  EXPECT_TRUE(HasChoice(*inputs[0], "merge_backlog", executor == nullptr ? "inline" : "queued"));
+  EXPECT_EQ(MetricOf(*inputs[0], "raw_parts"), 2);
   EXPECT_EQ(MetricOf(*inputs[0], "raw_rows"), 2 * (kRows - kBlock));
   EXPECT_EQ(MetricOf(*inputs[0], "local_rows"), 2 * kBlock);
   EXPECT_EQ(MetricOf(*inputs[0], "groups"), (2 * kBlock) + (kBlock / 2));
+  EXPECT_FALSE(MetricOf(*inputs[1], "raw_parts").has_value());
   EXPECT_FALSE(MetricOf(*inputs[1], "raw_rows").has_value());
   EXPECT_EQ(MetricOf(*inputs[1], "local_rows"), 2 * kRows);
   EXPECT_EQ(MetricOf(*inputs[1], "groups"), 24);
+}
+
+TEST_F(HashJoinPlanTest, GroupedFullJoinCountsDefersOnlyTheHighCardinalityInput) {
+  plan::Catalog catalog;
+  ASSERT_NO_FATAL_FAILURE(CheckDeferredFullJoin(catalog, nullptr));
 
   // Use a non-power-of-two batch so the packed BIGINT pair buffer (two words and a
   // padded NULL mask) has a distinct allocation size. Fail with one buffer already held.
@@ -4866,6 +4876,10 @@ TEST_F(HashJoinPlanTest, MatchesTheNestedLoopReference) {
 // aggregation in two levels without keys give the nested-loop reference.
 TEST_F(HashJoinPlanTest, SameResultsOnOneAndFourThreads) {
   const auto pool = MakeThreadPool();
+  // Exercise concurrent lane merges over the same deferred buffers.
+  plan::Catalog catalog;
+  ASSERT_NO_FATAL_FAILURE(CheckDeferredFullJoin(catalog, pool.get()));
+
   const auto p = MixedTable("p", 6, 7, ProbeKey);
   const auto b = MixedTable("b", 3, 5, [](int64_t i) -> std::optional<int64_t> { return i % 10; });
   const auto d = MixedTable("d", 2, 6, [](int64_t i) -> std::optional<int64_t> { return i; });

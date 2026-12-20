@@ -206,7 +206,10 @@ class PartGrouper {
                                          ProfileNode* profile = nullptr);
   void SetRoutingKey(std::optional<std::size_t> key) { groups_->table->set_routing_key(key); }
   void KeepGroupingLocally() { decided_ = true; }
-  void AllowDeferredDistinct() { groups_->partitioned->AllowDeferredDistinct(); }
+  void AllowDeferredDistinct() {
+    ANTB1_CHECK(groups_->partitioned != nullptr);
+    groups_->partitioned->AllowDeferredDistinct();
+  }
   [[nodiscard]] std::uint32_t local_group_count() const { return groups_->table->num_groups(); }
   arrow::Status Add(const Batch& batch, ProfileNode* profile);
   // Adds a batch's rows (without a selection).
