@@ -1543,13 +1543,14 @@ void CheckParallelLookupTuples(arrow::internal::Executor* pool) {
                      arrow::field("b", arrow::binary())});
   const auto rows = arrow::RecordBatch::Make(
       schema, kRows + 1, {testing::Strings(left), Int64s(keys), testing::Strings(right)});
-  std::vector<Batch> batches;
+  // An empty batch must not decide whether the first nonempty batch uses partitions.
+  std::vector<Batch> batches{{.data = rows->Slice(0, 0)}};
   for (int64_t start = 1; start <= kRows; start += kBatch) {
     batches.push_back({.data = rows->Slice(start, kBatch)});
   }
   MemoryBudget budget(std::nullopt);
   // One task per worker for hashing, then one per dictionary. Fail during the
-  // second batch's dictionary updates, with the first batch already interned.
+  // second nonempty batch's dictionary updates, with the first already interned.
   testing::ThrowingExecutor executor(pool, (3 * kThreads) + 1);
   const ExecContext ctx{
       .pool = &budget, .executor = &executor, .threads = kThreads, .budget = &budget};
@@ -1573,6 +1574,26 @@ void CheckParallelLookupTuples(arrow::internal::Executor* pool) {
     ASSERT_TRUE(unique.ok()) << unique.status();
     EXPECT_EQ((*unique)->length(), kPairs);
   }
+  EXPECT_EQ(budget.bytes_allocated(), 0);
+
+  // Reopen a partially consumed parallel run on its own executor. The worker must
+  // discard the old partitions and assign the same dense IDs as a serial run.
+  const auto serial = Drain(encoder, ExecContext{});
+  ASSERT_TRUE(serial.ok()) << serial.status();
+  ExecContext parallel{.pool = &budget, .executor = pool, .threads = kThreads, .budget = &budget};
+  ASSERT_TRUE(encoder.Open(parallel).ok());
+  ASSERT_TRUE(encoder.Next().ok());  // leading empty batch
+  ASSERT_TRUE(encoder.Next().ok());  // populate the partitions
+  EXPECT_GT(budget.bytes_allocated(), 0);
+  const auto worker = pool->Submit([&] -> arrow::Status {
+    ARROW_ASSIGN_OR_RAISE(const auto result, Drain(encoder, parallel));
+    if (!result->Equals(**serial)) {
+      return arrow::Status::Invalid("worker and serial tuple IDs differ");
+    }
+    return arrow::Status::OK();
+  });
+  ASSERT_TRUE(worker.ok()) << worker.status();
+  ASSERT_TRUE(worker->status().ok()) << worker->status();
   EXPECT_EQ(budget.bytes_allocated(), 0);
 
   // A decoder still needs one dense dictionary, even for the same large input.

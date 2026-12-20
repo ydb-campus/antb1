@@ -67,6 +67,7 @@ class EncodeLookupTuple final : public Operator {
   const std::shared_ptr<arrow::Schema>& output_schema() const override { return schema_; }
 
   arrow::Status Open(ExecContext& ctx) override {
+    ResetGroupers();
     if (dictionary_ != nullptr) {
       dictionary_->tuple_values.clear();
       dictionary_->encoding_failed = false;
@@ -103,9 +104,7 @@ class EncodeLookupTuple final : public Operator {
   }
 
   arrow::Status Close() override {
-    lanes_.clear();
-    grouper_.reset();
-    kernels_.reset();
+    ResetGroupers();
     return input_->Close();
   }
 
@@ -115,11 +114,19 @@ class EncodeLookupTuple final : public Operator {
   static constexpr int64_t kMinBatchRows = 8192;
   using Offsets = std::array<std::uint32_t, kMaxLanes + 1>;
 
+  // Both the serial and partitioned groupers borrow the kernel context.
+  void ResetGroupers() {
+    lanes_.clear();
+    grouper_.reset();
+    kernels_.reset();
+  }
+
   // Partition just the row numbers. Each worker gathers its own keys and writes
   // the IDs back at the original positions, leaving unrelated columns untouched.
   arrow::Status Route(const arrow::compute::ExecBatch& keys, PoolVector<std::uint32_t>& order,
                       Offsets& offsets) const {
-    const auto count = Narrow<std::size_t>(keys.length);
+    // The tuple byte cap bounds the number of binary offsets in a batch.
+    const auto count = Narrow<std::uint32_t>(keys.length);
     PoolVector<std::uint64_t> hashes(kernels_->memory_pool());
     ARROW_RETURN_NOT_OK(hashes.Resize(count));
     const auto chunks = std::min(lanes_.size(), std::max<std::size_t>(1, count / 4096));
@@ -181,7 +188,6 @@ class EncodeLookupTuple final : public Operator {
                                kernels_.get()));
       return signed_ids.make_array();
     }
-    // The input byte cap limits even empty binary labels to at most 16M rows.
     PoolVector<std::uint32_t> order(kernels_->memory_pool());
     Offsets offsets{};
     ARROW_RETURN_NOT_OK(Route(keys, order, offsets));
