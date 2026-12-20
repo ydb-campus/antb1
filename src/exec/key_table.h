@@ -7,6 +7,7 @@
 #include <limits>
 #include <memory>
 #include <new>
+#include <optional>
 #include <span>
 #include <utility>
 #include <vector>
@@ -136,8 +137,18 @@ struct PackedPairs {
   std::unique_ptr<arrow::Buffer> values;
 };
 
+struct PackedKeyCounts {
+  std::uint32_t matches = 0;
+  std::uint32_t probe_nulls = 0;
+  friend bool operator==(const PackedKeyCounts&, const PackedKeyCounts&) = default;
+};
+
 class PackedKeyTable : public StoredKeyTable {
  public:
+  // Count ordinary equality matches and probe groups with NULL in the presence column.
+  // A NULL in any column precludes a match. Incompatible layouts return nullopt.
+  [[nodiscard]] virtual std::optional<PackedKeyCounts> CountEqualKeys(
+      const StoredKeyTable& probe, std::size_t presence_column) const = 0;
   // For a two-column table only. Pack selected rows without changing the table.
   virtual arrow::Result<PackedPairs> PackPairs(const arrow::compute::ExecBatch& keys,
                                                std::span<const std::uint32_t> rows) const = 0;

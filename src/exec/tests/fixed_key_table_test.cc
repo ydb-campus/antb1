@@ -1267,6 +1267,56 @@ TYPED_TEST(FixedKeyTableTest, LookupNeverInsertsAcrossCollisionsGrowthAndNulls) 
   EXPECT_EQ((*found)->null_count(), 2);
 }
 
+TYPED_TEST(FixedKeyTableTest, CountsEqualKeysAcrossGrowthPoliciesWithoutAllocating) {
+  constexpr auto kOther =
+      TestFixture::kGrowth == Growth::kSlotOrder ? Growth::kIdOrder : Growth::kSlotOrder;
+  arrow::ProxyMemoryPool pool(&this->budget_);
+  const auto layout = LayoutOf({arrow::int64()});
+  FixedKeyTable<8, TestFixture::kGrowth, ConstantHash> index(layout, &pool, {});
+  FixedKeyTable<8, kOther> probe(layout, &pool, {});
+  ASSERT_TRUE(index.Consume(BatchOf({Int64s({0, std::nullopt})})).ok());
+  EXPECT_EQ(index.CountEqualKeys(probe, 0), PackedKeyCounts{});
+  EXPECT_EQ(probe.CountEqualKeys(index, 0), PackedKeyCounts{.probe_nulls = 1});
+  // The NULL group's stored bytes are zero. Neither zero nor another NULL matches it.
+  ASSERT_TRUE(probe.Consume(BatchOf({Int64s({std::nullopt})})).ok());
+  EXPECT_EQ(index.CountEqualKeys(probe, 0), PackedKeyCounts{.probe_nulls = 1});
+
+  // The intersection is [0, 288), including the repeated zero. Only the index collides.
+  ASSERT_TRUE(index.Consume(BatchOf({Int64s(KeysFrom(0, 320))})).ok());
+  ASSERT_TRUE(probe.Consume(BatchOf({Int64s(KeysFrom(-96, 288))})).ok());
+  const auto before = pool.num_allocations();
+  constexpr PackedKeyCounts kExpected{.matches = 288, .probe_nulls = 1};
+  EXPECT_EQ(index.CountEqualKeys(probe, 0), kExpected);
+  EXPECT_EQ(probe.CountEqualKeys(index, 0), kExpected);
+  EXPECT_EQ(pool.num_allocations(), before);
+  EXPECT_EQ(index.num_groups(), 321U);
+  EXPECT_EQ(probe.num_groups(), 385U);
+}
+
+TYPED_TEST(FixedKeyTableTest, CountsOnlyCompleteEqualPairsAndRejectsIncompatibleLayouts) {
+  using Table = FixedKeyTable<16, TestFixture::kGrowth>;
+  const auto layout = LayoutOf({arrow::int64(), arrow::int32()});
+  Table index(layout, &this->budget_, {});
+  Table probe(layout, &this->budget_, {});
+  const auto pairs = [](std::int32_t last) {
+    return BatchOf({Int64s({std::nullopt, 2, std::nullopt, 0, 7, 7, 7, 8}),
+                    Int32s({1, std::nullopt, std::nullopt, 0, 3, 3, last, std::nullopt})});
+  };
+  ASSERT_TRUE(index.Consume(pairs(4)).ok());
+  ASSERT_TRUE(probe.Consume(pairs(5)).ok());
+  // Only (0, 0) and (7, 3) match. The presence column changes the NULL count alone.
+  EXPECT_EQ(index.CountEqualKeys(probe, 0), (PackedKeyCounts{.matches = 2, .probe_nulls = 2}));
+  EXPECT_EQ(index.CountEqualKeys(probe, 1), (PackedKeyCounts{.matches = 2, .probe_nulls = 3}));
+
+  Table other_type(LayoutOf({arrow::int64(), arrow::date32()}), &this->budget_, {});
+  Table one_column(LayoutOf({arrow::decimal128(20, 0)}), &this->budget_, {});
+  FixedKeyTable<24, TestFixture::kGrowth> wider(LayoutOf({arrow::int64(), arrow::int64()}),
+                                                &this->budget_, {});
+  EXPECT_FALSE(index.CountEqualKeys(other_type, 0).has_value());
+  EXPECT_FALSE(index.CountEqualKeys(one_column, 0).has_value());
+  EXPECT_FALSE(index.CountEqualKeys(wider, 0).has_value());
+}
+
 TYPED_TEST(FixedKeyTableTest, EmptyLookupOnlyNeedsMemoryForItsResult) {
   // Enough for four IDs and their validity bitmap, even with separate 64-byte-aligned buffers.
   MemoryBudget tight(128);

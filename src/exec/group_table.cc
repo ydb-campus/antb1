@@ -372,6 +372,21 @@ arrow::Result<std::shared_ptr<arrow::UInt32Array>> GroupTable::LookupOutputKeys(
   return key_table_->Lookup(arrow::compute::ExecBatch(std::move(keys), rows.num_rows()));
 }
 
+std::optional<PackedKeyCounts> GroupTable::CountPackedMatches(const GroupTable& probe,
+                                                              std::size_t presence_column) const {
+  ANTB1_CHECK(next_group_ == 0);
+  ANTB1_CHECK(probe.next_group_ == 0);
+  if (!stored_output_ || !probe.stored_output_ || !program_error_.ok() ||
+      !probe.program_error_.ok()) {
+    return std::nullopt;
+  }
+  const auto* index = dynamic_cast<const PackedKeyTable*>(StoredKeys());
+  if (index == nullptr) {
+    return std::nullopt;
+  }
+  return index->CountEqualKeys(*probe.StoredKeys(), presence_column);
+}
+
 int64_t GroupTable::KeyNulls(std::size_t column) const {
   ANTB1_CHECK(keep_first_keys_);
   ANTB1_CHECK(next_group_ == 0);

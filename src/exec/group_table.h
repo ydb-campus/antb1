@@ -124,6 +124,10 @@ class GroupTable {
   // An equality probe with its columns already in group-key order.
   arrow::Result<std::shared_ptr<arrow::UInt32Array>> LookupOutputKeys(
       const arrow::RecordBatch& rows);
+  // Ordinary equality matches between final partitions before output. Returns nullopt
+  // when lookup needs to materialize the probe keys.
+  [[nodiscard]] std::optional<PackedKeyCounts> CountPackedMatches(
+      const GroupTable& probe, std::size_t presence_column) const;
   // NULL keys among the distinct keys of a final partition before any output.
   [[nodiscard]] int64_t KeyNulls(std::size_t column) const;
   // Adds the groups of `part` (a table over the same keys and calls, of the rows after this
