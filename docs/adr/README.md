@@ -54,3 +54,4 @@ may land first, in a docs-only PR (0013, 0019, 0021-0025).
 | [0043](0043-window-functions.md) | Window functions: phase 9 and the remaining standard SQL syntax | Proposed |
 | [0044](0044-dphyp-join-order.md) | Cost-based join ordering after unnesting with DPhyp | Proposed |
 | [0045](0045-planner-tracing.md) | Trace planner decisions and plan history | Proposed |
+| [0046](0046-distributed-execution.md) | Distributed execution over shared Parquet files | Proposed |
