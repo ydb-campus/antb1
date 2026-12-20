@@ -36,7 +36,8 @@ class DistinctSet {
   arrow::Status Append(const std::shared_ptr<arrow::RecordBatch>& rows);
   // Complete earlier input work before the next input opens.
   arrow::Status EndInput();
-  arrow::Status Finish();
+  // For EXCEPT, a caller that only needs the count can skip gathering the retained rows.
+  arrow::Status Finish(int64_t* difference_count = nullptr);
   Batch Next();
 
  private:

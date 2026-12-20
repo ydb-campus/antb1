@@ -18,6 +18,7 @@
 #include <arrow/api.h>
 #include <arrow/compute/api_vector.h>
 
+#include "antb1/common/check.h"
 #include "antb1/common/narrow.h"
 #include "antb1/exec/profile.h"
 
@@ -425,7 +426,7 @@ arrow::Status DistinctSet::FinishMembership() {
   });
 }
 
-arrow::Status DistinctSet::Finish() {
+arrow::Status DistinctSet::Finish(int64_t* difference_count) {
   if (profile_ != nullptr) {
     if (profile_->choices() != nullptr && lanes_.empty() && !reported_lane_refusal_) {
       std::string_view reason = "empty";
@@ -451,7 +452,15 @@ arrow::Status DistinctSet::Finish() {
       }
     }
   }
-  if (kind_ != Kind::kUnion) {
+  if (difference_count != nullptr) {
+    ANTB1_CHECK(kind_ == Kind::kExcept);
+    // Every later input sets the same mark. Only the first hit on a key advances it.
+    *difference_count = groups_;
+    for (const auto& lane : lanes_) {
+      *difference_count -= lane.advanced;
+    }
+    output_.clear();
+  } else if (kind_ != Kind::kUnion) {
     ARROW_RETURN_NOT_OK(FinishMembership());
   }
   lanes_.clear();

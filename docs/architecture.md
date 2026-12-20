@@ -810,8 +810,13 @@ A query with a retry boundary can retry the serial set operation after an alloca
 The physical planner can bypass a directly preceding keys-only grouping and retain adaptive
 part-local deduplication. This implements the membership paths of X4p and PF12
 ([ADR 0039](adr/0039-set-operations.md)).
-For a count over a left-associated distinct difference, identical lookup scans can share one
-encoded build input. The first scan interns the projected label tuple, and later operands replay
+When a scalar aggregate directly above a left-associated distinct difference contains only
+`COUNT(*)` calls, the set operator returns the surviving row count in a zero-column batch.
+Each partition counts a key only on its first match across all later operands. The serial path
+keeps normalized keys and one exclusion bitmap. Both paths skip gathering survivor rows, read
+every operand and report `count_only_difference` in the profile.
+Identical lookup scans can also share one encoded build input for this count.
+The first scan interns the projected label tuple, and later operands replay
 its encoded batches. Each join still builds on its original join key. The set operation compares
 tuple IDs and any other set keys, and the count does not need to decode the labels.
 For large lookups, the first scan can partition binary tuples by hash across workers. Each

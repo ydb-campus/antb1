@@ -55,9 +55,11 @@ class SetOperationOperator final : public Operator {
   void IntersectTupleIds(std::shared_ptr<const GroupKeyDictionary> dictionary) {
     tuple_dictionary_ = std::move(dictionary);
   }
+  // For COUNT(*) over a left-associated distinct difference. Only the row count is observable.
+  void CountOnlyDifference();
 
   [[nodiscard]] const std::shared_ptr<arrow::Schema>& output_schema() const override {
-    return schema_;
+    return count_schema_ != nullptr ? count_schema_ : schema_;
   }
   // Records the context: the first Next reads the inputs.
   arrow::Status Open(ExecContext& ctx) override;
@@ -96,7 +98,8 @@ class SetOperationOperator final : public Operator {
 
   std::unique_ptr<DistinctSet> distinct_;
   std::shared_ptr<const GroupKeyDictionary> tuple_dictionary_;
-  std::shared_ptr<arrow::RecordBatch> tuple_result_;
+  std::shared_ptr<arrow::Schema> count_schema_;
+  std::shared_ptr<arrow::RecordBatch> single_result_;
   ExecContext ctx_;  // a copy: the inputs are opened after Open has returned
   bool opened_ = false;
   bool built_ = false;
