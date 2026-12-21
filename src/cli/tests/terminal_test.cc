@@ -10,6 +10,7 @@
 
 #include "antb1/common/narrow.h"
 
+#include "../workspace.h"
 #include <fcntl.h>
 #include <sys/ioctl.h>
 #include <termios.h>
@@ -232,6 +233,25 @@ TEST_F(TerminalTest, ErrorsAndScopeExitRestoreTheTerminal) {
     ASSERT_TRUE(opened.ok());
     SetSize(0, 0);
     EXPECT_FALSE((*opened)->Read().ok());
+  }
+  CheckRestored();
+}
+
+TEST_F(TerminalTest, WorkspaceRequiresTwoTerminalsAndRestoresAfterQuit) {
+  EXPECT_FALSE(Console(-1, slave_, "xterm", true).workspace);
+  EXPECT_FALSE(Console(slave_, -1, "xterm", true).workspace);
+  EXPECT_FALSE(Console(slave_, slave_, "", true).workspace);
+  EXPECT_FALSE(Console(slave_, slave_, "dumb", true).workspace);
+  const auto hooks = Console(slave_, slave_, "xterm", false);
+  ASSERT_TRUE(hooks.workspace);
+  SetSize(0, 0);
+  EXPECT_TRUE(hooks.workspace("").IsIOError());
+  SetSize(10, 40);
+  {
+    auto opened = Terminal::Open(slave_, slave_);
+    ASSERT_TRUE(opened.ok());
+    ASSERT_EQ(write(master_, "x\021", 2), 2);
+    EXPECT_TRUE(RunWorkspace(**opened, "SELECT", false).ok());
   }
   CheckRestored();
 }

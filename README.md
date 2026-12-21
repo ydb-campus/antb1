@@ -109,6 +109,10 @@ stdin with `-c -`, because pixi does not escape quotes in forwarded arguments. `
 output format and `--timing` prints the elapsed seconds as the last line on stderr. `antb1 bench` runs a query file
 and writes ClickBench's result JSON ([docs/benchmarks.md](docs/benchmarks.md)).
 
+Open the [interactive SQL editor](docs/sql-subset.md#interactive-sql-editor) with `pixi run antb1 tui` or load a
+file with `pixi run antb1 tui -f query.sql`. Press F1 for help and Ctrl+Q to quit. This first version keeps edits
+in memory. It does not save files or execute SQL.
+
 Before opening a pull request, run:
 
 ```bash

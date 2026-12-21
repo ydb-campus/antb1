@@ -409,6 +409,14 @@ void ReportSuccess(const engine::KnobReport& report, const Inputs& in, std::ostr
   }
 }
 
+arrow::Result<std::string> ReadSqlFile(const std::string& path) {
+  std::ifstream file(path, std::ios::binary);
+  if (!file) {
+    return arrow::Status::IOError("cannot read SQL file '", path, "'");
+  }
+  return std::string(std::istreambuf_iterator<char>(file), {});
+}
+
 arrow::Result<std::string> ReadSql(const Inputs& in, std::istream& stdin_stream) {
   if (in.command.empty() == in.file.empty()) {
     return arrow::Status::Invalid("pass exactly one of -c SQL, -c - (stdin) or -f FILE");
@@ -419,11 +427,7 @@ arrow::Result<std::string> ReadSql(const Inputs& in, std::istream& stdin_stream)
   if (!in.command.empty()) {
     return in.command;
   }
-  std::ifstream file(in.file, std::ios::binary);
-  if (!file) {
-    return arrow::Status::IOError("cannot read SQL file '", in.file, "'");
-  }
-  return std::string(std::istreambuf_iterator<char>(file), {});
+  return ReadSqlFile(in.file);
 }
 
 arrow::Result<std::unique_ptr<engine::Session>> MakeSession(const Inputs& in) {
@@ -537,6 +541,13 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
   app.require_subcommand(1);
   Inputs in;
 
+  auto* workspace =
+      app.add_subcommand("tui", "Edit SQL in memory without executing it (F1 help, Ctrl+Q quit)");
+  auto* command = workspace->add_option("-c,--command", in.command,
+                                        "Initial SQL text (stdin is reserved for keys)");
+  workspace->add_option("-f,--file", in.file, "Load SQL from a file without modifying it")
+      ->excludes(command);
+
   auto* query = app.add_subcommand("query", "Run a query and print the result");
   AddSqlOptions(query, in);
   AddTableOptions(query, in);
@@ -639,6 +650,33 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
     }
     const int code = app.exit(e, out, err);
     return code == 0 ? kExitOk : kExitUsage;
+  }
+
+  if (workspace->parsed()) {
+    if (app.get_subcommands().size() != 1 || in.command == "-") {
+      err << "antb1: usage error: tui requires a single command and reserves stdin for keys\n";
+      return kExitUsage;
+    }
+    if (!h.workspace) {
+      err << "antb1: usage error: tui requires an interactive terminal on stdin and stdout and a "
+             "usable TERM\n";
+      return kExitUsage;
+    }
+    std::string initial = std::move(in.command);
+    if (workspace->count("--file") != 0) {
+      std::error_code error;
+      if (std::filesystem::is_directory(in.file, error)) {
+        err << "antb1: io error: expected a SQL file, got a directory\n";
+        return kExitIo;
+      }
+      auto sql = ReadSqlFile(in.file);
+      if (!sql.ok()) {
+        return Fail(sql.status(), "", in, err);
+      }
+      initial = std::move(*sql);
+    }
+    const auto status = h.workspace(std::move(initial));
+    return status.ok() ? kExitOk : Fail(status, "", in, err);
   }
 
   // CLI11 needs() checks presence only, which also accepts --plan-stats=false.

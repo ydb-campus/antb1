@@ -1039,6 +1039,44 @@ TEST_F(CliTest, JsonErrorObjectEscapesIllFormedUtf8) {
   EXPECT_EQ(r.err.find('\xC0'), std::string::npos) << r.err;
 }
 
+TEST_F(CliTest, WorkspaceLoadsOneOptionalSourceWithoutExecutingIt) {
+  std::vector<std::string> loaded;
+  CliHooks hooks;
+  hooks.workspace = [&](std::string sql) {
+    loaded.push_back(std::move(sql));
+    return arrow::Status::OK();
+  };
+  const auto file = WriteFile("query.sql", "unfinished SQL\n");
+  EXPECT_EQ(Invoke({"tui"}, "", hooks).code, kExitOk);
+  EXPECT_EQ(Invoke({"tui", "-c", ""}, "", hooks).code, kExitOk);
+  EXPECT_EQ(Invoke({"tui", "-f", WriteFile("empty.sql", "")}, "", hooks).code, kExitOk);
+  const auto empty_path = Invoke({"tui", "-f", ""}, "", hooks);
+  EXPECT_EQ(empty_path.code, kExitIo);
+  EXPECT_FALSE(empty_path.err.contains("-c -"));
+  const auto command = Invoke({"tui", "-c", "SELECT"}, "", hooks);
+  EXPECT_EQ(command.code, kExitOk);
+  EXPECT_TRUE(command.out.empty());
+  EXPECT_TRUE(command.err.empty());
+  EXPECT_EQ(Invoke({"tui", "--file", file}, "", hooks).code, kExitOk);
+  EXPECT_EQ(ReadFile(file), "unfinished SQL\n");
+  EXPECT_EQ(Invoke({"tui", "-f", file + ".missing"}, "", hooks).code, kExitIo);
+  EXPECT_EQ(Invoke({"tui", "-f", dir_.string()}, "", hooks).code, kExitIo);
+  EXPECT_EQ(Invoke({"tui", "-c", "-"}, "ignore", hooks).code, kExitUsage);
+  EXPECT_EQ(Invoke({"tui", "-c", "x", "-f", file}, "", hooks).code, kExitUsage);
+  EXPECT_EQ(Invoke({"tui", "--format", "csv"}, "", hooks).code, kExitUsage);
+  EXPECT_EQ(Invoke({"tui", "version"}, "", hooks).code, kExitUsage);
+  EXPECT_EQ(Invoke({"tui", "-c"}, "", hooks).code, kExitUsage);
+  EXPECT_EQ(Invoke({"tui", "--help"}, "", hooks).code, kExitOk);
+  EXPECT_EQ(Invoke({"query"}, "", hooks).code, kExitUsage);
+  EXPECT_EQ(Invoke({}, "", hooks).code, kExitUsage);
+  EXPECT_EQ(loaded, (std::vector<std::string>{"", "", "", "SELECT", "unfinished SQL\n"}));
+  hooks.workspace = [](const std::string&) { return arrow::Status::IOError("terminal failure"); };
+  EXPECT_EQ(Invoke({"tui"}, "", hooks).code, kExitIo);
+  const auto redirected = Invoke({"tui"});
+  EXPECT_EQ(redirected.code, kExitUsage);
+  EXPECT_TRUE(redirected.err.contains("interactive terminal"));
+}
+
 TEST_F(CliTest, UsageAndIoErrors) {
   auto missing_sql = Invoke({"query", "--format", "json"});
   EXPECT_EQ(missing_sql.code, kExitUsage);

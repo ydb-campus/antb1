@@ -1,6 +1,17 @@
 antb1_add_module(
   cli
-  SOURCES cli.cc bench.cc trace.cc memory_size.cc allocator.cc terminal.cc terminal_input.cc terminal_screen.cc
+  SOURCES
+    cli.cc
+    bench.cc
+    trace.cc
+    memory_size.cc
+    allocator.cc
+    terminal.cc
+    terminal_input.cc
+    terminal_screen.cc
+    editor.cc
+    editor_view.cc
+    workspace.cc
   PUBLIC_DEPS common
   PRIVATE_DEPS engine
   PUBLIC_LIBS Arrow::arrow_${ANTB1_ARROW_LINKAGE}
@@ -32,7 +43,7 @@ endif()
 if(ANTB1_BUILD_TESTS)
   antb1_add_module_tests(
     cli
-    SOURCES tests/cli_test.cc tests/cpu_guard_test.cc tests/terminal_test.cc cpu_guard.cc
+    SOURCES tests/cli_test.cc tests/cpu_guard_test.cc tests/terminal_test.cc tests/workspace_test.cc cpu_guard.cc
     LIBS antb1::plan Parquet::parquet_${ANTB1_ARROW_LINKAGE}
   )
 endif()
