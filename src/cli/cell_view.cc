@@ -76,8 +76,11 @@ void CellView::Draw(Frame& frame, Size size) {
     range = std::format("Bytes {}-{} / {}", first + 1, offset, value_.size());
   }
   frame.Put({.row = 1, .column = 1}, range, Style::kMuted);
-  frame.Put({.row = size.rows - 1, .column = 0}, " Esc Back  Arrows  PgUp/Dn  Home/End",
-            Style::kFocus);
+  frame.Footer({{"Esc Back", Key::kEscape},
+                {"PgUp", Key::kPageUp},
+                {"PgDn", Key::kPageDown},
+                {"Home", Key::kHome},
+                {"End", Key::kEnd}});
 }
 
 void CellView::Handle(Key key) {

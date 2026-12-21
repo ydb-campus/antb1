@@ -90,6 +90,17 @@ const Command* CommandMenu::selected() const {
   return help() || visible_.empty() ? nullptr : &commands_[visible_[selected_]];
 }
 
+void CommandMenu::Click(int row) {
+  const int first = help() ? 2 : 3;
+  if (row >= first && top_ + Narrow<std::size_t>(row - first) < visible_.size()) {
+    selected_ = top_ + Narrow<std::size_t>(row - first);
+  }
+}
+
+void CommandMenu::Scroll(Key direction) {
+  ScrollList(direction, visible_.size(), page_, top_, selected_);
+}
+
 void CommandMenu::Handle(const Event& event) {
   const auto last = visible_.empty() ? 0 : visible_.size() - 1;
   switch (event.key) {
@@ -145,12 +156,14 @@ std::optional<Position> CommandMenu::Draw(Frame& frame, Size size) {
               current ? Style::kFocus : Style::kPlain);
     frame.Put({.row = row, .column = key}, command.shortcut, Style::kAccent);
   }
-  frame.Put({.row = size.rows - 1, .column = 0},
-            help() ? " Arrows/PgUp/PgDn Scroll  Esc Back" : " Up/Down Pick  Enter Run  Esc Back",
-            Style::kFocus);
   if (help()) {
+    frame.Footer({{"PgUp", Key::kPageUp}, {"PgDn", Key::kPageDown}, {"Esc Back", Key::kEscape}});
     return {};
   }
+  frame.Footer({{"Up", Key::kUp},
+                {"Down", Key::kDown},
+                {"Enter Run", Key::kEnter},
+                {"Esc Back", Key::kEscape}});
   return filter_.DrawInput(frame, 1, size.columns, "Filter > ");
 }
 }  // namespace antb1::cli::tui

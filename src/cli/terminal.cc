@@ -17,6 +17,10 @@ namespace antb1::cli::tui {
 namespace {
 constexpr std::string_view kEnter = "\033[?1049h\033[?2004h\033[?25l";
 constexpr std::string_view kLeave = "\033[0m\033[?2004l\033[?25h\033[?1049l";
+// Request SGR coordinates before button-motion tracking. Stop reports before
+// reverting the coordinate encoding.
+constexpr std::string_view kMouseOn = "\033[?1006h\033[?1002h";
+constexpr std::string_view kMouseOff = "\033[?1002l\033[?1006l";
 constexpr std::array kSignals{SIGINT, SIGTERM, SIGHUP, SIGQUIT};
 
 bool WriteAll(int fd, std::string_view bytes) {
@@ -51,8 +55,11 @@ struct Terminal::State {
   std::size_t installed = 0;
   bool entered = false;
 
-  // Publish only the immutable fds and original attributes to the handler. There can be only
+  // The handler reads immutable fds and attributes and a lock-free flag. There can be only
   // one foreground workspace. The owner outlives every thread that could receive a signal.
+  enum class MouseMode { kOff, kEnabling, kOn };
+  std::atomic<MouseMode> mouse{MouseMode::kOff};
+  static_assert(decltype(mouse)::is_always_lock_free);
   static inline std::atomic<State*> active = nullptr;
   static_assert(decltype(active)::is_always_lock_free);
 
@@ -61,6 +68,9 @@ struct Terminal::State {
     if (const auto* state = active.load()) {
       tcflush(state->input, TCIFLUSH);
       tcsetattr(state->input, TCSANOW, &state->saved);
+      if (state->mouse.load() != MouseMode::kOff) {
+        static_cast<void>(write(state->output, kMouseOff.data(), kMouseOff.size()));
+      }
       static_cast<void>(write(state->output, kLeave.data(), kLeave.size()));
     }
     _exit(128 + signal);
@@ -118,6 +128,22 @@ arrow::Result<std::unique_ptr<Terminal>> Terminal::Open(int input, int output) {
   return terminal;
 }
 
+arrow::Status Terminal::EnableMouse() {
+  if (State::active.load() != state_.get()) {
+    return arrow::Status::IOError("terminal is closed");
+  }
+  if (state_->mouse.load() == State::MouseMode::kOn) {
+    return arrow::Status::OK();
+  }
+  // A short write or interrupt can leave just the first mode enabled.
+  state_->mouse.store(State::MouseMode::kEnabling);
+  if (!WriteAll(state_->output, kMouseOn)) {
+    return arrow::Status::IOError("cannot enable terminal mouse reporting");
+  }
+  state_->mouse.store(State::MouseMode::kOn);
+  return arrow::Status::OK();
+}
+
 bool Terminal::Restore() noexcept {
   if (State::active.load() != state_.get()) {
     return true;
@@ -129,6 +155,9 @@ bool Terminal::Restore() noexcept {
     // drain, which could block cleanup indefinitely when the terminal stops reading.
     ok = tcflush(state.input, TCIFLUSH) == 0;
     ok = tcsetattr(state.input, TCSANOW, &state.saved) == 0 && ok;
+    if (state.mouse.load() != State::MouseMode::kOff) {
+      ok = WriteAll(state.output, kMouseOff) && ok;
+    }
     ok = WriteAll(state.output, kLeave) && ok;
   }
   while (state.installed > 0) {

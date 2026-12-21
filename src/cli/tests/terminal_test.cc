@@ -22,6 +22,8 @@
 namespace antb1::cli::tui {
 namespace {
 using namespace std::string_view_literals;
+constexpr auto kMouseOn = "\033[?1006h\033[?1002h"sv;
+constexpr auto kMouseOff = "\033[?1002l\033[?1006l"sv;
 
 Event RequireEvent(Decoder& decoder, bool expire_escape = false) {
   const auto event = decoder.Next(expire_escape);
@@ -55,6 +57,74 @@ TEST(TerminalInput, SplitKeys) {
       EXPECT_EQ(event.text, bytes);
     }
   }
+}
+
+TEST(TerminalInput, SplitMouseReportsAndModifiers) {
+  Decoder decoder;
+  for (const char byte : "\033[<20;123;45M"sv) {
+    ASSERT_FALSE(decoder.Next());
+    decoder.Feed({&byte, 1});
+  }
+  const auto press = RequireEvent(decoder);
+  EXPECT_EQ(press.key, Key::kMouse);
+  EXPECT_EQ(press.action, MouseAction::kPress);
+  EXPECT_TRUE(press.shift && press.control);
+  EXPECT_EQ(press.position.column, 122);
+  EXPECT_EQ(press.position.row, 44);
+  decoder.Feed("\033[<36;3;2M\033[<0;1;1m\033[<64;5;4M\033[<81;5;4Mx");
+  const auto drag = RequireEvent(decoder);
+  EXPECT_EQ(drag.action, MouseAction::kDrag);
+  EXPECT_TRUE(drag.shift);
+  EXPECT_FALSE(drag.control);
+  const auto release = RequireEvent(decoder);
+  EXPECT_EQ(release.action, MouseAction::kRelease);
+  EXPECT_EQ(release.position.column, 0);
+  EXPECT_EQ(release.position.row, 0);
+  EXPECT_EQ(RequireEvent(decoder).action, MouseAction::kWheelUp);
+  const auto down = RequireEvent(decoder);
+  EXPECT_EQ(down.action, MouseAction::kWheelDown);
+  EXPECT_TRUE(down.control);
+  EXPECT_FALSE(down.shift);
+  EXPECT_EQ(RequireEvent(decoder).text, "x");
+}
+
+TEST(TerminalInput, UnsupportedAndMalformedMouseReportsNeverBecomeText) {
+  Decoder decoder;
+  for (const auto* report :
+       {"1;1;1M", "2;1;1M", "2;1;1m", "34;1;1M", "35;2;3M", "64;3;3m", "66;3;3M", "128;1;1M",
+        "0;0;1M", "0;1;0M", "0;-1;1M", "0;;1M", "0;1M", "0;1;1;1M", "0;2147483648;1M", "0;1;1~"}) {
+    SCOPED_TRACE(report);
+    decoder.Feed("\033[<");
+    decoder.Feed(report);
+    decoder.Feed("x");
+    EXPECT_EQ(RequireEvent(decoder).key, Key::kUnknown);
+    EXPECT_EQ(RequireEvent(decoder).text, "x");
+  }
+  decoder.Feed("\033[<0;" + std::string(4096, '9'));
+  EXPECT_FALSE(decoder.Next());
+  EXPECT_TRUE(decoder.waiting_for_escape());
+  decoder.Feed("99;7M\033[15~");
+  EXPECT_EQ(RequireEvent(decoder).key, Key::kUnknown);
+  EXPECT_EQ(RequireEvent(decoder).key, Key::kF5);
+  decoder.Feed("\033[<0;2");
+  EXPECT_EQ(RequireEvent(decoder, true).key, Key::kUnknown);
+  decoder.Feed("\033[200~\033[<0;5;5M\033[201~");
+  const auto paste = RequireEvent(decoder);
+  EXPECT_EQ(paste.key, Key::kPaste);
+  EXPECT_EQ(paste.text, "\033[<0;5;5M");
+}
+
+TEST(TerminalInput, LegacyMousePayloadIsDiscardedAcrossReads) {
+  Decoder decoder;
+  decoder.Feed("\033[M ");
+  EXPECT_FALSE(decoder.Next());
+  decoder.Feed("!!x\033[M \033[A\033[M");
+  EXPECT_EQ(RequireEvent(decoder).key, Key::kUnknown);
+  EXPECT_EQ(RequireEvent(decoder).text, "x");
+  EXPECT_EQ(RequireEvent(decoder).key, Key::kUnknown);
+  EXPECT_EQ(RequireEvent(decoder).key, Key::kUp);
+  EXPECT_EQ(RequireEvent(decoder, true).key, Key::kUnknown);
+  EXPECT_FALSE(decoder.Next());
 }
 
 TEST(TerminalInput, EscapeTimeoutChordsAndMalformedInput) {
@@ -216,6 +286,9 @@ class TerminalTest : public testing::Test {
     const auto busy = output.find("Running SQL...");
     ASSERT_NE(busy, std::string::npos);
     EXPECT_LT(output.find("missing"), busy);
+    EXPECT_LT(output.find(kMouseOn), busy);
+    EXPECT_LT(busy, output.find(kMouseOff));
+    EXPECT_LT(output.find(kMouseOff), output.find("\033[?1049l"));
   }
   void TearDown() override {
     if (slave_ >= 0) {
@@ -288,6 +361,53 @@ TEST_F(TerminalTest, ErrorsAndScopeExitRestoreTheTerminal) {
     EXPECT_FALSE((*opened)->Read().ok());
   }
   CheckRestored();
+}
+
+TEST_F(TerminalTest, MouseReportingEndsOnCloseAndAfterReadFailure) {
+  for (const bool fail : {false, true}) {
+    {
+      auto opened = Terminal::Open(slave_, slave_);
+      ASSERT_TRUE(opened.ok()) << opened.status();
+      auto& tty = **opened;
+      ASSERT_TRUE(tty.EnableMouse().ok());
+      EXPECT_TRUE(tty.EnableMouse().ok());
+      if (fail) {
+        SetSize(0, 0);
+        EXPECT_TRUE(tty.Read().status().IsIOError());
+      } else {
+        constexpr auto kClick = "\033[<0;7;9M"sv;
+        ASSERT_EQ(write(master_, kClick.data(), kClick.size()), Narrow<ssize_t>(kClick.size()));
+        const auto click = tty.Read().ValueOrDie();
+        EXPECT_EQ(click.key, Key::kMouse);
+        EXPECT_EQ(click.position.column, 6);
+        EXPECT_EQ(click.position.row, 8);
+        ASSERT_TRUE(tty.Close().ok());
+        EXPECT_FALSE(tty.EnableMouse().ok());
+      }
+    }
+    CheckRestored();
+    std::string output;
+    ReadScreens(output);
+    EXPECT_EQ(output,
+              "\033[?1049h\033[?2004h\033[?25l\033[?1006h\033[?1002h"
+              "\033[?1002l\033[?1006l\033[0m\033[?2004l\033[?25h\033[?1049l");
+  }
+}
+
+TEST_F(TerminalTest, NoMouseLeavesTheTerminalMouseModesAlone) {
+  SetSize(10, 36);
+  const auto hooks = ConsoleWithKeys("\021");
+  const std::vector<std::string> args{"antb1", "tui", "--threads", "1", "--no-mouse"};
+  std::istringstream in;
+  std::ostringstream out;
+  std::ostringstream err;
+  ASSERT_EQ(RunCli(args, in, out, err, hooks), kExitOk) << err.str();
+  CheckRestored();
+  std::string screens;
+  ReadScreens(screens);
+  EXPECT_TRUE(screens.contains("F5 Run SQL or selection"));
+  EXPECT_FALSE(screens.contains("\033[?1002"));
+  EXPECT_FALSE(screens.contains("\033[?1006"));
 }
 
 TEST_F(TerminalTest, WorkspaceRequiresTwoTerminalsAndRestoresAfterQuit) {
@@ -391,7 +511,7 @@ TEST_F(TerminalTest, AutomaticQueryAcceptsPastedSqlAndRestoresOnInterrupt) {
 }
 
 TEST_F(TerminalTest, InterruptRestoresWithoutAnEventLoop) {
-  EXPECT_EXIT(
+  ASSERT_EXIT(
       {
         auto opened = Terminal::Open(slave_, slave_);
         if (opened.ok()) {
@@ -401,6 +521,10 @@ TEST_F(TerminalTest, InterruptRestoresWithoutAnEventLoop) {
       },
       testing::ExitedWithCode(130), "");
   CheckRestored();
+  std::string output;
+  ReadScreens(output);
+  EXPECT_FALSE(output.contains("\033[?1002"));
+  EXPECT_FALSE(output.contains("\033[?1006"));
 }
 
 }  // namespace

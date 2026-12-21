@@ -78,6 +78,23 @@ std::optional<std::string> SchemaBrowser::Handle(Key key) {
   return {};
 }
 
+bool SchemaBrowser::Click(int row) {
+  if (row < 2 || top_ + Narrow<std::size_t>(row - 2) >= rows_.size()) {
+    return false;
+  }
+  selected_ = top_ + Narrow<std::size_t>(row - 2);
+  const auto selected = rows_[selected_];
+  if (selected.column) {
+    return true;
+  }
+  Handle(tables_[selected.table].expanded ? Key::kLeft : Key::kRight);
+  return false;
+}
+
+void SchemaBrowser::Scroll(Key direction, int height) {
+  ScrollList(direction, rows_.size(), Narrow<std::size_t>(height), top_, selected_);
+}
+
 void SchemaBrowser::Draw(Frame& frame, Size area, bool focused) {
   if (rows_.empty()) {
     frame.Put({.row = 3, .column = 1}, "No tables", Style::kMuted);

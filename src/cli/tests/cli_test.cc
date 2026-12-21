@@ -1479,6 +1479,34 @@ TEST_F(CliTest, WorkspaceStartsOnTheRequestedTabOnlyWhenSqlIsAbsent) {
   launch({"schema"}, "Add Parquet table");
 }
 
+TEST_F(CliTest, WorkspaceNoMouseAppliesToAllInteractiveEntriesOnly) {
+  CliHooks hooks;
+  int opened = 0;
+  hooks.workspace = [&](const WorkspaceFactory& start) -> arrow::Status {
+    ARROW_ASSIGN_OR_RAISE(auto ui, start());
+    ++opened;
+    EXPECT_FALSE(ui->mouse_enabled());
+    constexpr tui::Size kSize{.rows = 10, .columns = 36};
+    ui->Draw(kSize, false);
+    const tui::Event button{.key = tui::Key::kMouse, .position = {.row = 9, .column = 20}};
+    EXPECT_TRUE(ui->BusyMessage(button, kSize).empty());
+    EXPECT_TRUE(ui->Handle(button, kSize));
+    EXPECT_TRUE(ui->Handle({.key = tui::Key::kMouse, .position = {.row = 9, .column = 30}}, kSize));
+    return arrow::Status::OK();
+  };
+  EXPECT_EQ(Invoke({"--no-mouse"}, "", hooks).code, kExitOk);
+  EXPECT_EQ(Invoke({"--no-mouse=true"}, "", hooks).code, kExitOk);
+  for (const auto* command : {"tui", "query", "explain", "schema"}) {
+    EXPECT_EQ(Invoke({command, "--no-mouse"}, "", hooks).code, kExitOk) << command;
+  }
+  EXPECT_EQ(Invoke({"query", "--no-mouse", "-c", "SELECT * FROM t"}, "", hooks).code, kExitUsage);
+  EXPECT_EQ(Invoke({"query", "--no-mouse=false", "-c", "SELECT * FROM t"}, "", hooks).code,
+            kExitUsage);
+  EXPECT_EQ(Invoke({"schema", "--no-mouse", "--table", "t=" + path_}, "", hooks).code, kExitUsage);
+  EXPECT_EQ(Invoke({"--no-mouse"}).code, kExitUsage);
+  EXPECT_EQ(opened, 6);
+}
+
 TEST_F(CliTest, WorkspaceAutomaticEntryKeepsTablesAndSessionOptions) {
   using tui::Key;
   constexpr tui::Size kWide{.rows = 30, .columns = 200};

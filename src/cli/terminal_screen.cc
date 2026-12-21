@@ -2,7 +2,9 @@
 #include <clocale>
 #include <cwchar>
 #include <format>
+#include <utility>
 
+#include "antb1/common/narrow.h"
 #include "antb1/common/utf8.h"
 
 #include "terminal.h"
@@ -153,6 +155,38 @@ void Frame::Put(Position at, std::string_view text, Style style) {
     output_ += "\033[0m";
   }
 }
+
+void ScrollList(Key direction, std::size_t count, std::size_t page, std::size_t& top,
+                std::size_t& selected) {
+  if (count == 0 || page == 0) {
+    return;
+  }
+  constexpr std::size_t kStep = kWheelLines;
+  const auto last = count - std::min(count, page);
+  const auto next = direction == Key::kUp ? top - std::min(top, kStep) : top + kStep;
+  top = std::min(next, last);
+  selected = std::clamp(selected, top, std::min(count, top + page) - 1);
+}
+
+void Frame::Footer(std::initializer_list<Shortcut> shortcuts) {
+  // Draw only complete labels. A clipped or hidden action must never receive a click.
+  std::string line;
+  for (const auto& shortcut : shortcuts) {
+    const int left = Narrow<int>(line.size()) + (line.empty() ? 1 : 2);
+    const int right = left + Narrow<int>(shortcut.label.size());  // ASCII shortcut labels
+    if (right > size_.columns) {
+      break;
+    }
+    line += line.empty() ? " " : "  ";
+    line += shortcut.label;
+    buttons_.push_back({.left = left,
+                        .right = right,
+                        .event = {.key = shortcut.key, .text = std::string(shortcut.text)}});
+  }
+  Put({.row = size_.rows - 1, .column = 0}, line, Style::kFocus);
+}
+
+std::vector<Button> Frame::TakeButtons() { return std::move(buttons_); }
 
 std::string Frame::Render(std::optional<Position> cursor) const {
   if (cursor && Contains(*cursor)) {

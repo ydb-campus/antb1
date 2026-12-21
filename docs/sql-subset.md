@@ -199,6 +199,28 @@ registered tables. Type part of a command name or shortcut to filter the list
 case-insensitively. Select an action with Up or Down and press Enter to perform it. **F1** opens the
 shortcut list. Scroll help with Up, Down, Page Up, Page Down, Home and End. Esc closes either view.
 
+### Mouse controls
+
+The workspace enables mouse reporting on entry and disables it on exit, including Ctrl+C. Use
+`antb1 --no-mouse` or `antb1 tui --no-mouse` to keep the terminal's own text selection.
+Interactive `query`, `explain` and `schema` accept the same flag. One-shot commands reject it.
+All keyboard controls remain available, including in terminals without SGR mouse support.
+
+| Mouse action | Effect |
+| --- | --- |
+| Click inside a pane | Focus the pane. In SQL, place the cursor at the clicked character. |
+| Drag in SQL | Select text, including across lines. |
+| Drag the vertical divider or the output heading | Resize the sidebar or adjust the split between SQL and output. |
+| Scroll the wheel | Scroll the pane under the pointer without changing focus. In a dialog, scroll its content. |
+| Click a table name | Collapse or expand the column list. |
+| Double-click a column | Insert its quoted name into SQL, replacing any selection. |
+| Click a tab, including its function key label | Switch to cached output without running SQL. |
+| Click a result cell | Select it. Double-click to inspect the full value. |
+| Click a command or history row | Select the entry. Press Enter or click the footer action to confirm. |
+| Click a footer shortcut | Perform the displayed action, including Run or Analyze when shown. |
+
+### Working with tables and SQL
+
 Register Parquet tables at startup with `--table sales=sales.parquet` or press F3 and enter
 `NAME=PATH[,PATH|GLOB...]`. Press Enter to register or Esc to cancel. If registration fails, correct
 the input and retry. After registration, press Esc to return from the schema browser to the editor.

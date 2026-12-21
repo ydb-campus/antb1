@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <format>
+#include <limits>
 #include <string>
 #include <string_view>
 
@@ -9,6 +10,23 @@
 
 namespace antb1::cli::tui {
 namespace {
+std::size_t LineOffset(std::string_view sql, std::size_t row) {
+  std::size_t start = 0;
+  for (std::size_t i = 0; i < row; ++i) {
+    const auto end = sql.find('\n', start);
+    if (end == std::string_view::npos) {
+      return sql.size();  // A click below the last line goes to the end of the buffer.
+    }
+    start = end + 1;
+  }
+  return start;
+}
+
+std::size_t LastPage(std::string_view sql, std::size_t rows) {
+  const auto lines = Narrow<std::size_t>(std::ranges::count(sql, '\n')) + 1;
+  return lines - std::min(lines, rows);
+}
+
 bool Digit(char c) { return c >= '0' && c <= '9'; }
 bool Letter(char c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'; }
 
@@ -138,24 +156,56 @@ Position Editor::DrawInput(Frame& frame, int row, int width, std::string_view pr
   return {.row = row, .column = left + (column - scroll)};
 }
 
-Position Workspace::DrawEditor(Frame& frame, int left, int width, int height) {
+void Workspace::PlaceCaret(Position at, bool extend) {
+  if (editor_area_.rows == 0) {
+    return;
+  }
+  const int row =
+      std::clamp(at.row, editor_origin_.row, editor_origin_.row + editor_area_.rows - 1);
+  const int x = std::clamp(at.column, editor_origin_.column,
+                           editor_origin_.column + editor_area_.columns - 1);
+  const auto line = top_ + Narrow<std::size_t>(row - editor_origin_.row);
+  const int column =
+      scroll_ + std::min(x - editor_origin_.column, std::numeric_limits<int>::max() - scroll_);
+  editor_.MoveToColumn(LineOffset(editor_.text(), line), column, extend);
+  follow_caret_ = true;
+}
+
+void Workspace::ScrollEditor(Key direction) {
+  if (editor_area_.rows == 0) {
+    return;
+  }
+  constexpr std::size_t kStep = kWheelLines;
+  if (direction == Key::kUp) {
+    top_ -= std::min(top_, kStep);
+  } else {
+    const auto rows = Narrow<std::size_t>(editor_area_.rows);
+    top_ = std::min(top_ + kStep, LastPage(editor_.text(), rows));
+  }
+  follow_caret_ = false;
+}
+
+std::optional<Position> Workspace::DrawEditor(Frame& frame, int left, int width, int height) {
   const auto sql = editor_.text();
   const auto line =
       Narrow<std::size_t>(std::ranges::count(sql.substr(0, editor_.LineStart()), '\n'));
   const auto rows = Narrow<std::size_t>(height);
-  top_ = std::min(top_, line);
-  if (line - top_ >= rows) {
-    top_ = line + 1 - rows;
+  if (follow_caret_) {
+    top_ = std::min(top_, line);
+    if (line - top_ >= rows) {
+      top_ = line + 1 - rows;
+    }
+  } else if (height > editor_area_.rows) {
+    top_ = std::min(top_, LastPage(sql, rows));
   }
   const int digits = std::max(3, Narrow<int>(std::to_string(top_ + rows).size()));
   const int gutter = digits + 2;
   const int available = width - gutter;
+  editor_origin_ = {.row = 2, .column = left + gutter};
+  editor_area_ = {.rows = height, .columns = available};
   const int column = editor_.Column();
   scroll_ = std::clamp(scroll_, std::max(0, column - available + 1), column);
-  std::size_t start = 0;
-  for (std::size_t i = 0; i < top_; ++i) {
-    start = sql.find('\n', start) + 1;
-  }
+  std::size_t start = LineOffset(sql, top_);
   const auto status = std::format("Ln {}  Col {} ", line + 1, static_cast<unsigned>(column) + 1U);
   frame.Put({.row = 1, .column = left + width - Narrow<int>(status.size())}, status, Style::kMuted);
   Painter painter{.frame = frame, .sql = sql, .selection = editor_.selection()};
@@ -164,19 +214,23 @@ Position Workspace::DrawEditor(Frame& frame, int left, int width, int height) {
     const auto end = std::min(sql.find('\n', start), sql.size());
     const auto text = sql.substr(start, end - start);
     const auto hidden = SkipColumns(text, scroll_);
-    const int row = i + 2;
+    const int row = i + editor_origin_.row;
     frame.Put({.row = row, .column = left}, std::format("{:>{}}", number + 1, digits),
               number == line ? Style::kAccent : Style::kMuted);
     if (number + 1 == output().error_line()) {
       frame.Put({.row = row, .column = left + digits}, "!", Style::kLiteral);
     }
-    painter.Line({.row = row, .column = left + gutter + hidden.padding}, start + hidden.bytes, end,
-                 available - hidden.padding);
+    painter.Line({.row = row, .column = editor_origin_.column + hidden.padding},
+                 start + hidden.bytes, end, available - hidden.padding);
     if (end == sql.size()) {
       break;
     }
     start = end + 1;
   }
-  return {.row = 2 + Narrow<int>(line - top_), .column = left + gutter + (column - scroll_)};
+  if (line < top_ || line - top_ >= rows) {
+    return std::nullopt;
+  }
+  return Position{.row = editor_origin_.row + Narrow<int>(line - top_),
+                  .column = editor_origin_.column + (column - scroll_)};
 }
 }  // namespace antb1::cli::tui

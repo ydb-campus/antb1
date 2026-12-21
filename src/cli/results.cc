@@ -125,20 +125,32 @@ std::string Results::Title(std::string_view name, int width) const {
 }
 
 void Results::Draw(Frame& frame, Position origin, Size area, bool focused) {
-  if (area.rows <= 0 || area.columns <= 0 || empty()) {
+  if (empty()) {
     return;
   }
-  if (!summary_.empty()) {
+  if (!summary_.empty() && area.rows > 0 && area.columns > 0) {
     --area.rows;
     frame.Put({.row = origin.row + area.rows, .column = origin.column}, summary_, Style::kAccent);
-    if (area.rows == 0) {
-      return;
-    }
   }
   if (showing_grid()) {
     grid_->Draw(frame, origin, area, focused);
   } else {
     text_.Draw(frame, origin, area, failed_ ? Style::kLiteral : Style::kPlain);
+  }
+}
+
+bool Results::SelectCell(Position at) { return showing_grid() && grid_->SelectCell(at); }
+
+void Results::Scroll(Key direction) {
+  if (direction != Key::kUp && direction != Key::kDown) {
+    return;
+  }
+  if (showing_grid()) {
+    grid_->Scroll(direction);
+  } else if (!searching()) {
+    for (int i = 0; i < kWheelLines; ++i) {
+      text_.Handle({.key = direction});
+    }
   }
 }
 

@@ -109,11 +109,17 @@ stdin with `-c -`, because pixi does not escape quotes in forwarded arguments. `
 output format and `--timing` prints the elapsed seconds as the last line on stderr. `antb1 bench` runs a query file
 and writes ClickBench's result JSON ([docs/benchmarks.md](docs/benchmarks.md)).
 
-Run `pixi run antb1` to open the [interactive SQL editor](docs/sql-subset.md#interactive-sql-editor).
+Run `antb1` to open the [interactive SQL editor](docs/sql-subset.md#interactive-sql-editor).
+The standalone binary needs no Pixi. From a development checkout, use `pixi run antb1`.
 You can also omit SQL from `query` or `explain`, or omit tables from `schema`. The workspace requires a
 terminal on both stdin and stdout and a nonempty `TERM` other than `dumb`. With `-c` or `-f`, `query` and
 `explain` still run once and print to stdout. To edit a file before running it, use
-`pixi run antb1 tui -f query.sql --table sales=sales.parquet`.
+`antb1 tui -f query.sql --table sales=sales.parquet`.
+
+Click a pane to focus it, drag in the editor to select SQL, or scroll the pane under the pointer.
+Click a tab to view cached output and a footer shortcut to perform its action. Double-click a column
+to insert its name or a result cell to read its full value. Drag the pane dividers to resize them.
+Use `antb1 --no-mouse` to keep the terminal's own text selection.
 
 Press **F3**, type `sales=sales.parquet` and press Enter to register the table. Press Esc to return to
 the editor, enter SQL and press **F5** to run the selection or the whole buffer.

@@ -1,6 +1,7 @@
 #include "antb1/cli/cli.h"
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -606,7 +607,10 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
       "antb1: experimental SQL engine over Parquet files. Run without arguments in a "
       "terminal to open the SQL workspace.",
       "antb1"};
-  const bool bare = args.size() == 1 && h.workspace;
+  const bool bare =
+      h.workspace &&
+      (args.size() == 1 ||
+       (args.size() == 2 && (args[1] == "--no-mouse" || args[1].starts_with("--no-mouse="))));
   if (!bare) {
     app.require_subcommand(1);
   }
@@ -670,6 +674,12 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
   auto* schema = app.add_subcommand("schema", "Print the columns of the registered tables");
   schema->footer("In a terminal, omit --table to open the workspace registration form.");
   AddTableOptions(schema, in);
+  bool no_mouse = false;
+  const std::array entries{&app, workspace, query, explain, schema};
+  for (auto* entry : entries) {
+    entry->add_flag("--no-mouse", no_mouse,
+                    "Leave mouse selection to the terminal in interactive mode");
+  }
 
   auto* bench = app.add_subcommand(
       "bench", "Run a query file (one query per line) and write ClickBench's result JSON");
@@ -770,7 +780,7 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
       ReportError(settings.status(), "", false, err, "usage");
       return kExitUsage;
     }
-    tui::InitialView view{.addresses = in.addresses, .schema = missing_tables};
+    tui::InitialView view{.addresses = in.addresses, .schema = missing_tables, .mouse = !no_mouse};
     if (explain->parsed()) {
       view.tab = tui::Tab::kExplain;
       if (in.analyze) {
@@ -795,6 +805,11 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
     return status.ok() ? kExitOk : Fail(status, "", in, err);
   }
 
+  if (std::ranges::any_of(entries,
+                          [](const auto* entry) { return entry->count("--no-mouse") != 0; })) {
+    err << "antb1: usage error: --no-mouse requires an interactive workspace\n";
+    return kExitUsage;
+  }
   // CLI11 needs() checks presence only, which also accepts --plan-stats=false.
   if (in.bench.join_search_details && !in.bench.plan_stats) {
     err << "antb1: usage error: --join-search-details requires --plan-stats\n";
