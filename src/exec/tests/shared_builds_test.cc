@@ -1837,6 +1837,7 @@ TEST_F(SharedBuildsTest, CountOverExceptSharesEncodedLookupTuples) {
     ASSERT_TRUE(result.ok()) << result.status();
     EXPECT_EQ(testing::SingleInt64(**result), 1);
     EXPECT_EQ(labels->scans(), scans);
+    EXPECT_EQ(MetricSum(profile, "reused_lookup_build"), 2 * scans);
   }
   EXPECT_EQ(MetricSum(profile, "count_only_difference"), 1);
   // Without an encoded lookup retry flag, a budgeted run opens the independent
@@ -1846,7 +1847,20 @@ TEST_F(SharedBuildsTest, CountOverExceptSharesEncodedLookupTuples) {
     ASSERT_TRUE(fallback.ok()) << fallback.status();
     EXPECT_EQ(testing::SingleInt64(**fallback), 1);
     EXPECT_EQ(labels->scans(), 5);
+    EXPECT_EQ(MetricSum(profile, "reused_lookup_build"), 4);
     EXPECT_EQ(MetricSum(profile, "count_only_difference"), 2);  // encoded and fallback
+  }
+  EXPECT_EQ(budget.bytes_allocated(), 0);
+  // Reopening after fallback prepares a fresh build and reuses it for the other two operands.
+  {
+    std::atomic<bool> used{false};
+    const auto reopened =
+        Drain(**op, {.pool = &budget, .budget = &budget, .encoded_lookup_used = &used});
+    ASSERT_TRUE(reopened.ok()) << reopened.status();
+    EXPECT_EQ(testing::SingleInt64(**reopened), 1);
+    EXPECT_TRUE(used.load());
+    EXPECT_EQ(labels->scans(), 6);
+    EXPECT_EQ(MetricSum(profile, "reused_lookup_build"), 6);
   }
   EXPECT_EQ(budget.bytes_allocated(), 0);
   for (const bool missing_table : {false, true}) {
@@ -1872,6 +1886,49 @@ TEST_F(SharedBuildsTest, CountOverExceptSharesEncodedLookupTuples) {
     malformed.root = invalidate(invalidate, malformed.root);
     EXPECT_TRUE(BuildPhysicalPlan(malformed).status().IsInvalid());
   }
+}
+
+TEST_F(SharedBuildsTest, EncodedLookupRebuildsForNullEqualJoinKeys) {
+  // Both lookup rows encode the same tuple. Only the second join needs the NULL key
+  // in its hash table to exclude the first operand's tuple.
+  const auto schema =
+      arrow::schema({arrow::field("k", arrow::int64()), arrow::field("topic", arrow::binary()),
+                     arrow::field("shade", arrow::binary())});
+  const auto labels = std::make_shared<MemoryTable>(
+      schema, arrow::RecordBatchVector{arrow::RecordBatch::Make(
+                  schema, 2,
+                  {testing::Int64s({1, std::nullopt}), testing::Strings({"red", "red"}),
+                   testing::Strings({"warm", "warm"})})});
+  const auto facts = [](std::optional<int64_t> key) {
+    const auto fields = arrow::schema({arrow::field("k", arrow::int64())});
+    auto table = std::make_shared<MemoryTable>(
+        fields,
+        arrow::RecordBatchVector{arrow::RecordBatch::Make(fields, 1, {testing::Int64s({key})})},
+        /*split=*/true);
+    table->set_claimed_rows(256);
+    return table;
+  };
+  plan::Catalog catalog;
+  ASSERT_TRUE(catalog.Register("labels", labels).ok());
+  ASSERT_TRUE(catalog.Register("first_events", facts(1)).ok());
+  ASSERT_TRUE(catalog.Register("later_events", facts(std::nullopt)).ok());
+  const auto parsed = sql::Parse(
+      "SELECT COUNT(*) FROM ("
+      "SELECT d.topic,d.shade FROM first_events f JOIN labels d ON f.k=d.k "
+      "EXCEPT SELECT d.topic,d.shade FROM later_events f JOIN labels d "
+      "ON f.k IS NOT DISTINCT FROM d.k) remaining");
+  ASSERT_TRUE(parsed.has_value());
+  const auto bound = plan::Bind(*parsed, catalog);
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  ProfileNode profile;
+  const auto op = BuildPhysicalPlan(*bound, &profile);
+  ASSERT_TRUE(op.ok()) << op.status();
+  const auto result = Drain(**op, ExecContext{});
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_EQ(testing::SingleInt64(**result), 0);
+  EXPECT_EQ(labels->scans(), 1);
+  EXPECT_EQ(MetricSum(profile, "shared_lookup_tuple_columns"), 2);
+  EXPECT_EQ(MetricSum(profile, "reused_lookup_build"), 0);
 }
 
 TEST_F(SharedBuildsTest, IntersectDecodesIntegerTuplesWithADifferentKeyBetweenThem) {
@@ -1922,6 +1979,7 @@ TEST_F(SharedBuildsTest, IntersectDecodesIntegerTuplesWithADifferentKeyBetweenTh
     EXPECT_EQ(testing::Int64Column(**result, 1), (std::vector<std::optional<int64_t>>{0, 0}));
     EXPECT_EQ(testing::Int64Column(**result, 2), (std::vector<std::optional<int64_t>>{7, 8}));
     EXPECT_EQ(labels->scans(), scans);
+    EXPECT_EQ(MetricSum(profile, "reused_lookup_build"), 2 * scans);
     EXPECT_EQ(MetricSum(profile, "set_id_rows"), 0);  // the fact column is part of the key
   }
   // Both lookup fields cover the whole output, but the repeated (9, 7) must survive twice.
@@ -2007,6 +2065,7 @@ TEST_F(SharedBuildsTest, EncodedIntersectionHandlesEmptyInputsAndRetriesAWideLoo
     ASSERT_TRUE(result.ok()) << result.status();
     EXPECT_EQ(profile.fallback_plan() != nullptr, test.retry);
     EXPECT_EQ(MetricSum(profile, "tuple_id_bitmap"), test.retry ? 0 : 1);
+    EXPECT_EQ(MetricSum(profile, "reused_lookup_build"), test.retry ? 0 : 1);
     EXPECT_EQ(MetricSum(profile, "set_id_rows"),
               test.retry ? 0 : Narrow<int64_t>(test.left.size() + test.right.size()));
     ASSERT_EQ((*result)->num_rows(), test.retry ? 1 : 0);

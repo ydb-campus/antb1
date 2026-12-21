@@ -29,6 +29,7 @@
 #include "antb1/exec/operator.h"
 #include "antb1/exec/profile.h"
 
+#include "encoded_lookup_cache.h"
 #include "group_table.h"
 #include "partition_lanes.h"
 #include "pool_vector.h"
@@ -265,19 +266,6 @@ class EncodeLookupTuple final : public Operator {
   arrow::internal::Executor* executor_ = nullptr;
   std::size_t lane_count_ = 1;
   std::vector<std::unique_ptr<arrow::compute::Grouper>> lanes_;
-};
-
-// The operands of a set operation open one at a time. Identical lookup scans can replay the
-// encoded batches in the same order, sharing tuple IDs even when join keys differ.
-struct EncodedLookupCache {
-  std::optional<std::vector<Batch, arrow::stl::allocator<Batch>>> batches;
-  bool complete = false;
-  bool out_of_memory = false;
-
-  void ReleaseBatches() {
-    batches.reset();
-    complete = false;
-  }
 };
 
 class ReplayEncodedLookup final : public Operator {

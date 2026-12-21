@@ -50,6 +50,7 @@
 
 #include "aggregate_set.h"
 #include "deferred_dimension_join.h"
+#include "encoded_lookup_cache.h"
 #include "group_key_dictionary.h"
 #include "grouping_sets_shape.h"
 #include "hash_join.h"
@@ -476,6 +477,7 @@ struct DictionaryGroupKey {
   std::vector<int> tuple_group_columns;
   std::shared_ptr<EncodedLookupCache> cache;
   std::optional<int64_t> lookup_rows;
+  bool last_lookup = false;
 };
 
 // Encode a lookup payload used only as a group key. Interning on the build preserves equality
@@ -663,7 +665,8 @@ std::vector<DictionaryGroupKey> SharedSetLookupKeys(
                            .group_column = 0,
                            .dictionary = dictionary,
                            .cache = cache,
-                           .lookup_rows = lookup_rows};
+                           .lookup_rows = lookup_rows,
+                           .last_lookup = result.size() + 1 == inputs.size()};
     for (std::size_t k = 0; k < input.columns.size(); ++k) {
       const int output = input.columns[k];
       if (output < 0 ||
@@ -989,9 +992,13 @@ arrow::Result<std::shared_ptr<JoinBuild>> MakeJoinBuild(
         encoded = std::make_unique<ReplayEncodedLookup>(std::move(encoded), dictionary_key->cache);
       }
       ARROW_ASSIGN_OR_RAISE(auto spec, spec_of(encoded->output_schema()));
-      return with_row_limit(
-          std::make_shared<JoinBuild>(std::move(spec), std::move(encoded), slot, join.kind),
-          dictionary_key->cache == nullptr ? "encode_tuple" : "cached_tuple");
+      auto build =
+          std::make_shared<JoinBuild>(std::move(spec), std::move(encoded), slot, join.kind);
+      if (dictionary_key->cache != nullptr) {
+        build->ShareLookup(dictionary_key->cache, dictionary_key->last_lookup);
+      }
+      return with_row_limit(std::move(build),
+                            dictionary_key->cache == nullptr ? "encode_tuple" : "cached_tuple");
     }
     auto encoded = std::make_unique<EncodeLookupKey>(std::move(input), dictionary_key->build_column,
                                                      dictionary_key->dictionary);
