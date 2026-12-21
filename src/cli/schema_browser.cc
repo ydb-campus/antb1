@@ -20,15 +20,6 @@ std::string Identifier(std::string_view name) {
   return sql;
 }
 
-Label Fit(std::string_view text, int width) {
-  auto label = Clip(text, width);
-  if (label.bytes < text.size() && width >= 3) {
-    label = Clip(text, width - 3);
-    label.text += "...";
-    label.columns += 3;
-  }
-  return label;
-}
 }  // namespace
 
 void SchemaBrowser::Add(std::string name, std::vector<Column> columns) {

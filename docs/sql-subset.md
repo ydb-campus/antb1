@@ -183,12 +183,21 @@ the process. A failed submission clears the previous result. For SQL errors, an 
 the line in the editor. The diagnostic uses the original buffer's line and byte column, even for a selection.
 If a query fails after evaluating `--set` options, Results also shows each setting's outcome and disposition.
 
-Press Tab from the editor to focus Results. Scroll with the arrow keys, Page Up and Page Down. Home returns
-to the top left and End jumps to the last page. F4 expands the focused pane. The heading previews the
-submitted SQL and marks the output stale after an edit or a new registration. The summary shows row and
-column counts, elapsed execution time and peak session memory in bytes. This stage of
-[ADR 0047](adr/0047-interactive-sql-workspace.md) formats the entire table in memory. Use `LIMIT` for
-large results and the one-shot `explain` command for plans.
+Press Tab from the editor to focus Results. Move between cells with the arrows and page through rows
+with Page Up and Page Down. Home and End select the first and last row in the current column. Ctrl+Home
+and Ctrl+End jump to the first and last cell. F4 expands the focused pane. Column headers stay visible
+while scrolling. The grid shows SQL nulls as `<NULL>` and the string `NULL` as `NULL`.
+
+Enter opens the full value of the selected cell. Use Up, Down, Page Up, Page Down, Home and End to read
+long values. The viewer reports byte positions and escapes control bytes. Esc returns to the same cell.
+If the heading says **D Settings**, press D in Results to read the query's setting diagnostics and D again
+to return to the grid.
+
+The heading previews the submitted SQL and marks the output stale after an edit or a new registration.
+The summary shows row and column counts, elapsed execution time and peak session memory in bytes.
+The grid formats visible cells as you scroll. The engine still holds the full result in memory until
+the next submission or exit. Use `LIMIT` to bound the number of rows and the one-shot `explain` command
+for plans at this stage of [ADR 0047](adr/0047-interactive-sql-workspace.md).
 
 F9 lists the last 100 distinct nonblank submissions, including failures, newest first. Choose one with the
 arrow keys and press Enter to load it without executing it. Ctrl+Z undoes a recall that changed the text.

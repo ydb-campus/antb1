@@ -83,7 +83,10 @@ struct Label {
 };
 
 // Measure and clip in terminal columns, escaping unsafe bytes before they reach the terminal.
-Label Clip(std::string_view text, int columns);
+Label Clip(std::string_view text, int columns, bool escape_detached = false);
+
+// As Clip, but indicate truncated labels with an ellipsis.
+Label Fit(std::string_view text, int width);
 
 // A viewport can start inside a wide character or an escaped byte. Skip the whole
 // item and pad the remaining cells so that all lines keep the same horizontal origin.

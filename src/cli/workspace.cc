@@ -25,12 +25,13 @@ void Put(Frame& frame, int row, int column, std::string_view value, Style style 
 
 void Help(Frame& frame, Size size) {
   constexpr std::array kLines{
-      "SQL workspace   /   Shortcuts",  "F5 Run selection or buffer",
-      "F9 History     Enter recalls",   "Tab / Shift+Tab    Cycle panes",
-      "F2 Schema  F3 Add  F4 Maximize", "Results: arrows, PgUp/Dn, Home/End",
-      "Schema: arrows, Enter inserts",  "Shift selects   Ctrl+A Select all",
-      "Ctrl+Z Undo    Ctrl+Y Redo",     "Enter New line   Ctrl+T Indent",
-      "Ctrl+C Interrupt and exit",
+      "SQL workspace   /   Shortcuts",     "F5 Run selection or buffer",
+      "F9 History     Enter recalls",      "Tab / Shift+Tab    Cycle panes",
+      "F2 Schema  F3 Add  F4 Maximize",    "Results: arrows, PgUp/Dn, Home/End",
+      "Enter View cell    Esc Back",       "Schema: arrows, Enter inserts",
+      "Shift selects   Ctrl+A Select all", "Ctrl+Z Undo    Ctrl+Y Redo",
+      "Enter New line   Ctrl+T Indent",    "Ctrl+C Interrupt and exit",
+      "Ctrl+Home/End First/last cell",     "D  Toggle reported settings",
   };
   for (int i = 0; i < std::min(size.rows - 1, Narrow<int>(kLines.size())); ++i) {
     Put(frame, i, 1, kLines[Narrow<std::size_t>(i)], i == 0 ? Style::kAccent : Style::kPlain);
@@ -89,7 +90,7 @@ Workspace::Workspace(std::string sql, std::unique_ptr<engine::Session> session,
 Workspace::~Workspace() = default;
 
 std::string_view Workspace::BusyMessage(Key key, Size size) const {
-  if (!Fits(size) || help_ || history_.active()) {
+  if (!Fits(size) || help_ || cell_ || history_.active()) {
     return {};
   }
   if (registration_ && key == Key::kEnter) {
@@ -212,7 +213,13 @@ bool Workspace::Handle(const Event& event, Size size) {
     focus_ = Pane::kSql;
   }
   const auto revision = editor_.revision();
-  if (history_.active()) {
+  if (cell_) {
+    if (event.key == Key::kEscape) {
+      cell_.reset();
+    } else if (Fits(size)) {
+      cell_->Handle(event.key);
+    }
+  } else if (history_.active()) {
     if (Fits(size) || event.key == Key::kEscape) {
       if (auto sql = history_.Handle(event.key)) {
         editor_.Load(std::move(*sql));
@@ -272,7 +279,7 @@ bool Workspace::Handle(const Event& event, Size size) {
         if (focus_ == Pane::kSql) {
           editor_.Handle(event);
         } else if (focus_ == Pane::kResults) {
-          results_.Handle(event.key);
+          cell_ = results_.Handle(event);
         } else {
           if (auto name = browser_.Handle(event.key)) {
             editor_.Handle({.key = Key::kText, .text = std::move(*name)});
@@ -300,6 +307,10 @@ Screen Workspace::Draw(Size size, bool color) {
     Put(frame, 0, 0, "Resize to 36 x 10   Ctrl+Q quit", Style::kFocus);
     return screen;
   }
+  if (cell_) {
+    cell_->Draw(frame, size);
+    return screen;
+  }
   if (history_.active()) {
     history_.Draw(frame, size);
     return screen;
@@ -309,7 +320,8 @@ Screen Workspace::Draw(Size size, bool color) {
     return screen;
   }
   Put(frame, 0, 1, "antb1", Style::kAccent);
-  Put(frame, 0, 9, "SQL workspace  /  in memory", Style::kMuted);
+  const auto selected = focus_ == Pane::kResults ? results_.SelectionLabel() : std::string{};
+  Put(frame, 0, 9, selected.empty() ? "SQL workspace  /  in memory" : selected, Style::kMuted);
   const bool schema = maximized_ ? focus_ == Pane::kSchema : Sidebar(size);
   const int left = schema && !maximized_ ? size.columns / 4 : 0;
   const auto heading = [&](Pane pane, int row, int column, std::string_view title) {
@@ -327,7 +339,7 @@ Screen Workspace::Draw(Size size, bool color) {
       Put(frame, row, left - 1, "|", Style::kMuted);
     }
   }
-  // Leave room for a header, separator, first row and summary after the first run.
+  // Leave room for a header, two rows and summary after the first run.
   const int split = maximized_
                         ? size.rows - 1
                         : std::min(size.rows * 2 / 3, size.rows - (results_.empty() ? 4 : 6));
@@ -343,13 +355,21 @@ Screen Workspace::Draw(Size size, bool color) {
     const int width = size.columns - left - 1;
     heading(Pane::kResults, row, left, results_.Title(width));
     results_.Draw(frame, {.row = row + 1, .column = left + 1},
-                  {.rows = size.rows - row - 2, .columns = width});
+                  {.rows = size.rows - row - 2, .columns = width}, focus_ == Pane::kResults);
   }
-  Put(frame, size.rows - 1, 0,
-      size.columns < kSidebarWidth
-          ? " F1 Help  F5 Run  F9 History ^Q Quit"
-          : " F1 Help  F2 Schema  F3 Add  F4 Max  F5 Run  F9 History  Tab Focus ^Q Quit",
-      Style::kFocus);
+  if (!selected.empty()) {
+    Put(frame, size.rows - 1, 0,
+        size.columns < kSidebarWidth
+            ? " Enter View  F4 Max  Esc SQL ^Q Quit"
+            : " Enter View cell  Arrows Move  PgUp/PgDn Page  F4 Max  Esc SQL  ^Q Quit",
+        Style::kFocus);
+  } else {
+    Put(frame, size.rows - 1, 0,
+        size.columns < kSidebarWidth
+            ? " F1 Help  F5 Run  F9 History ^Q Quit"
+            : " F1 Help  F2 Schema  F3 Add  F4 Max  F5 Run  F9 History  Tab Focus ^Q Quit",
+        Style::kFocus);
+  }
   return screen;
 }
 }  // namespace antb1::cli::tui

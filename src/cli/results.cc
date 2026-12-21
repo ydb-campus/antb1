@@ -7,13 +7,18 @@
 
 #include "antb1/common/narrow.h"
 #include "antb1/common/source_span.h"
-#include "antb1/engine/format.h"
 #include "antb1/plan/sql_status.h"
 
 #include "cli_internal.h"
+#include "grid.h"
 #include "history.h"
 
 namespace antb1::cli::tui {
+
+Results::Results() = default;
+Results::~Results() = default;
+Results::Results(Results&&) noexcept = default;
+Results& Results::operator=(Results&&) noexcept = default;
 
 Results::Results(std::string_view sql, bool selection) : sql_(sql), selection_(selection) {}
 
@@ -24,13 +29,13 @@ arrow::Status Results::Execute(engine::Session& session, const std::function<dou
   if (!result.ok()) {
     return result.status();
   }
-  ARROW_ASSIGN_OR_RAISE(auto table, engine::FormatResult(*result, engine::OutputFormat::kTable));
   const auto rows = result->table->num_rows();
   const auto columns = result->table->num_columns();
+  const auto peak = result->peak_memory;
+  ARROW_ASSIGN_OR_RAISE(grid_, Grid::Make(std::move(*result)));
   summary_ = std::format("{} row{}  {} col{}  {:.2f} ms  peak {} B", rows, rows == 1 ? "" : "s",
-                         columns, columns == 1 ? "" : "s", elapsed * 1000, result->peak_memory);
-  table += KnobDiagnostics(session.knob_report(), false);
-  SetText(std::move(table));
+                         columns, columns == 1 ? "" : "s", elapsed * 1000, peak);
+  SetText(KnobDiagnostics(session.knob_report(), false));
   return arrow::Status::OK();
 }
 
@@ -68,11 +73,18 @@ void Results::MarkStale() {
   error_line_ = 0;
 }
 
+std::string Results::SelectionLabel() const {
+  return grid_ && !settings_ ? grid_->SelectionLabel() : std::string{};
+}
+
 std::string Results::Title(int width) const {
   std::string title = "Results";
   if (!empty()) {
     if (stale_) {
       title += " [stale]";
+    }
+    if (grid_ && !lines_.empty()) {
+      title += settings_ ? " [D Grid]" : " [D Settings]";
     }
     title += selection_ ? "  Selection  " : "  ";
     title += SqlPreview(sql_, width);
@@ -104,7 +116,7 @@ std::string_view Results::Line(std::size_t index) const {
   return line;
 }
 
-void Results::Draw(Frame& frame, Position origin, Size area) {
+void Results::Draw(Frame& frame, Position origin, Size area, bool focused) {
   if (area.rows <= 0 || area.columns <= 0) {
     return;
   }
@@ -112,10 +124,14 @@ void Results::Draw(Frame& frame, Position origin, Size area) {
     frame.Put(origin, "F5 Run SQL or selection", Style::kMuted);
     return;
   }
-  if (!summary_.empty()) {
+  if (grid_) {
     --area.rows;
     frame.Put({.row = origin.row + area.rows, .column = origin.column}, summary_, Style::kAccent);
     if (area.rows == 0) {
+      return;
+    }
+    if (!settings_) {
+      grid_->Draw(frame, origin, area, focused);
       return;
     }
   }
@@ -133,10 +149,24 @@ void Results::Draw(Frame& frame, Position origin, Size area) {
   }
 }
 
-void Results::Handle(Key key) {
+std::optional<CellView> Results::Handle(const Event& event) {
+  const auto key = event.key;
+  if (grid_) {
+    if (!lines_.empty() && key == Key::kText && (event.text == "d" || event.text == "D")) {
+      settings_ = !settings_;
+      return {};
+    }
+    if (!settings_) {
+      if (key == Key::kEnter) {
+        return grid_->Inspect();
+      }
+      grid_->Handle(event);
+      return {};
+    }
+  }
   constexpr int kStep = 4;
   if (empty()) {
-    return;
+    return {};
   }
   switch (key) {
     case Key::kUp:
@@ -165,5 +195,6 @@ void Results::Handle(Key key) {
     default:
       break;
   }
+  return {};
 }
 }  // namespace antb1::cli::tui

@@ -206,9 +206,13 @@ Responsibilities:
   Startup and interactive registrations use the same Parquet registration helper as one-shot commands.
   The browser reads column names and logical types from the session catalog using the same helper as `schema`.
   F5 submits a selection or the whole buffer synchronously via `Session::Execute`. The workspace translates
-  diagnostic spans to buffer offsets and keeps the last 100 distinct submissions in memory. It caches the
-  output of `engine::FormatResult` for scrolling and releases the owning `QueryResult` after formatting.
-  The editor revision and successful registrations determine when to mark output stale.
+  diagnostic spans to buffer offsets and keeps the last 100 distinct nonblank submissions in memory.
+  The results grid owns the `QueryResult`, including the memory pool backing the Arrow table. It lazily
+  builds an Arrow chunk resolver for each displayed column. Visible cells use chunk-local indices and
+  `engine::FormatValue`, with raw text previews clipped directly from Arrow buffers to avoid copying
+  large strings. The cell viewer wraps one value at the terminal width.
+  Editor changes and successful registrations mark output stale. A new submission destroys the previous
+  grid before execution so its buffers no longer count against the session memory limit.
 
 `common` and `sql` never include Arrow, so the front end stays small, fast to build and easy to fuzz.
 

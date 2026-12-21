@@ -15,6 +15,8 @@ antb1_add_module(
     schema_browser.cc
     history.cc
     results.cc
+    grid.cc
+    cell_view.cc
   PUBLIC_DEPS common
   PRIVATE_DEPS engine
   PUBLIC_LIBS Arrow::arrow_${ANTB1_ARROW_LINKAGE}
@@ -51,8 +53,10 @@ if(ANTB1_BUILD_TESTS)
       tests/cpu_guard_test.cc
       tests/terminal_test.cc
       tests/history_test.cc
+      tests/grid_test.cc
+      tests/cell_view_test.cc
       tests/workspace_test.cc
       cpu_guard.cc
-    LIBS antb1::plan Parquet::parquet_${ANTB1_ARROW_LINKAGE}
+    LIBS antb1::engine antb1::plan Parquet::parquet_${ANTB1_ARROW_LINKAGE}
   )
 endif()
