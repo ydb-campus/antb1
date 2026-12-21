@@ -69,7 +69,13 @@ std::size_t Selection::end() const { return std::max(anchor, cursor); }
 
 Editor::Editor(std::string sql) : sql_(Lines(std::move(sql))) {}
 
-void Editor::Load(std::string sql) { Replace({.cursor = sql_.size()}, std::move(sql)); }
+void Editor::Load(std::string sql) {
+  if (sql == sql_) {
+    Move(selection_.cursor, false);
+    return;
+  }
+  Replace({.cursor = sql_.size()}, std::move(sql));
+}
 
 std::string_view Editor::selected() const {
   return text().substr(selection_.start(), selection_.end() - selection_.start());

@@ -181,6 +181,7 @@ replaces any selection and returns to the editor. Ctrl+Z undoes the insertion.
 editor never runs SQL. While a query runs, wait for the busy screen to close or press Ctrl+C to exit
 the process. A failed submission clears the previous result. For SQL errors, an exclamation mark labels
 the line in the editor. The diagnostic uses the original buffer's line and byte column, even for a selection.
+If a query fails after evaluating `--set` options, Results also shows each setting's outcome and disposition.
 
 Press Tab from the editor to focus Results. Scroll with the arrow keys, Page Up and Page Down. Home returns
 to the top left and End jumps to the last page. F4 expands the focused pane. The heading previews the
@@ -189,9 +190,10 @@ column counts, elapsed execution time and peak session memory in bytes. This sta
 [ADR 0047](adr/0047-interactive-sql-workspace.md) formats the entire table in memory. Use `LIMIT` for
 large results and the one-shot `explain` command for plans.
 
-F9 lists the last 100 distinct submissions, including failures, newest first. Choose one with the arrow
-keys and press Enter to replace the buffer without executing it. Ctrl+Z undoes a recall. The editor never
-writes back to the file. **Quitting discards all edits and history.**
+F9 lists the last 100 distinct nonblank submissions, including failures, newest first. Choose one with the
+arrow keys and press Enter to load it without executing it. Ctrl+Z undoes a recall that changed the text.
+Recalling identical SQL clears the selection and preserves results and undo history. The editor never writes
+back to the file. **Quitting discards all edits and history.**
 
 | Key | Action |
 | --- | --- |

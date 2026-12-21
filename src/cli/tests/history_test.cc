@@ -32,6 +32,22 @@ TEST(History, EmptyAndCancelledRecallReturnNothing) {
   EXPECT_FALSE(history.Handle(Key::kEnter));
 }
 
+TEST(History, EmptySubmissionsDoNotAddBlankEntries) {
+  History history;
+  history.Record("");
+  history.Record(" \t\n");
+  history.Open();
+  EXPECT_TRUE(Draw(history).contains("No submissions yet"));
+  EXPECT_FALSE(history.Handle(Key::kEnter));
+  history.Handle(Key::kEscape);
+  history.Record("SELECT 1");
+  history.Record("");
+  history.Record(" \t\n");
+  history.Open();
+  EXPECT_TRUE(Draw(history).contains("1 / 1"));
+  EXPECT_EQ(history.Handle(Key::kEnter), "SELECT 1");
+}
+
 TEST(History, KeepsTheLastHundredDistinctSubmissionsInRecencyOrder) {
   History history;
   for (int i = 0; i < 100; ++i) {
@@ -100,6 +116,25 @@ TEST(Editor, RecallIsOneEditAndUndoRestoresTheOriginalSelection) {
   editor.Handle({.key = Key::kControl, .text = "y", .control = true});
   EXPECT_EQ(editor.text(), "SELECT\n1");
   EXPECT_EQ(editor.revision(), 3U);
+}
+
+TEST(Editor, IdenticalRecallClearsSelectionWithoutEditingOrLosingUndoAndRedo) {
+  Editor editor("SELECT ");
+  editor.Handle({.key = Key::kEnd});
+  editor.Handle({.key = Key::kText, .text = "1"});
+  editor.Handle({.key = Key::kLeft, .shift = true});
+  ASSERT_EQ(editor.selected(), "1");
+  const auto cursor = editor.selection().cursor;
+  editor.Load("SELECT 1");
+  EXPECT_TRUE(editor.selected().empty());
+  EXPECT_EQ(editor.selection().cursor, cursor);
+  EXPECT_EQ(editor.revision(), 1U);
+  editor.Handle({.key = Key::kControl, .text = "z", .control = true});
+  EXPECT_EQ(editor.text(), "SELECT ");
+  editor.Load("SELECT ");
+  EXPECT_EQ(editor.revision(), 2U);
+  editor.Handle({.key = Key::kControl, .text = "y", .control = true});
+  EXPECT_EQ(editor.text(), "SELECT 1");
 }
 }  // namespace
 }  // namespace antb1::cli::tui

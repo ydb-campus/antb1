@@ -12,6 +12,10 @@ namespace antb1::engine {
 class Session;
 }
 
+namespace antb1::plan {
+struct KnobReport;
+}
+
 namespace antb1::cli::tui {
 
 // Cache the CLI's table text, never an Arrow buffer. See ADR 0047, step 5.
@@ -20,7 +24,8 @@ class Results {
   Results() = default;
   Results(std::string_view sql, bool selection);
   arrow::Status Execute(engine::Session& session, const std::function<double()>& seconds);
-  void Fail(const arrow::Status& status, std::string_view buffer, std::size_t offset);
+  void Fail(const arrow::Status& status, std::string_view buffer, std::size_t offset,
+            const plan::KnobReport* report);
   void MarkStale();
   bool empty() const { return lines_.empty(); }
   std::size_t error_line() const { return error_line_; }

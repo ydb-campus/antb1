@@ -28,6 +28,9 @@ std::string SqlPreview(std::string_view sql, int width) {
 }
 
 void History::Record(std::string_view sql) {
+  if (sql.find_first_not_of(" \t\r\n\f\v") == std::string_view::npos) {
+    return;
+  }
   std::erase(entries_, sql);
   entries_.emplace_front(sql);
   if (entries_.size() > kMaxEntries) {

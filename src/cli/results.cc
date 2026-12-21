@@ -34,7 +34,8 @@ arrow::Status Results::Execute(engine::Session& session, const std::function<dou
   return arrow::Status::OK();
 }
 
-void Results::Fail(const arrow::Status& status, std::string_view buffer, std::size_t offset) {
+void Results::Fail(const arrow::Status& status, std::string_view buffer, std::size_t offset,
+                   const plan::KnobReport* report) {
   auto text = std::format("{} error", ErrorKind(status));
   if (const auto detail = plan::GetSqlError(status)) {
     auto span = detail->span();
@@ -54,6 +55,10 @@ void Results::Fail(const arrow::Status& status, std::string_view buffer, std::si
                         std::string(Narrow<std::size_t>(std::max(1, width)), '^'));
   } else {
     text += "\n" + status.message();
+  }
+  if (report != nullptr && !report->evaluations.empty()) {
+    text += '\n';
+    text += KnobDiagnostics(*report, false);
   }
   SetText(std::move(text));
 }
@@ -100,6 +105,9 @@ std::string_view Results::Line(std::size_t index) const {
 }
 
 void Results::Draw(Frame& frame, Position origin, Size area) {
+  if (area.rows <= 0 || area.columns <= 0) {
+    return;
+  }
   if (empty()) {
     frame.Put(origin, "F5 Run SQL or selection", Style::kMuted);
     return;
@@ -107,6 +115,9 @@ void Results::Draw(Frame& frame, Position origin, Size area) {
   if (!summary_.empty()) {
     --area.rows;
     frame.Put({.row = origin.row + area.rows, .column = origin.column}, summary_, Style::kAccent);
+    if (area.rows == 0) {
+      return;
+    }
   }
   page_ = std::min(lines_.size(), Narrow<std::size_t>(area.rows));
   top_ = std::min(top_, lines_.size() - page_);

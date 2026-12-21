@@ -118,7 +118,8 @@ void Workspace::Submit() {
     status = results_.Execute(*session_, seconds_);
   }
   if (!status.ok()) {
-    results_.Fail(status, editor_.text(), selection ? editor_.selection().start() : 0);
+    results_.Fail(status, editor_.text(), selection ? editor_.selection().start() : 0,
+                  session_ ? &session_->knob_report() : nullptr);
   }
   if (focus_ != Pane::kResults) {
     focus_ = Pane::kSql;

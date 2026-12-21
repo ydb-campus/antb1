@@ -1224,7 +1224,36 @@ TEST_F(CliTest, WorkspaceReleasesResultsBeforeRunningAndRecoversFromMemoryErrors
   EXPECT_EQ(result.code, kExitOk) << result.err;
 }
 
-TEST_F(CliTest, WorkspaceOnlySuccessfulRegistrationMakesResultsStale) {
+TEST_F(CliTest, WorkspaceShowsStrictKnobFailureWithoutReusingItOnParseError) {
+  constexpr tui::Size kWide{.rows = 24, .columns = 200};
+  CliHooks hooks;
+  hooks.workspace = [&](const WorkspaceFactory& start) -> arrow::Status {
+    ARROW_ASSIGN_OR_RAISE(auto ui, start());
+    const auto run = [&] {
+      EXPECT_TRUE(ui->Handle({.key = tui::Key::kF5}, kWide));
+      return ui->Draw(kWide, false).frame.Render();
+    };
+    const auto failure = run();
+    EXPECT_TRUE(failure.contains("execution error"));
+    EXPECT_TRUE(failure.contains(
+        "setting=1 knob=probe_row_filter scope=global outcome=unread disposition=retained"));
+    EXPECT_FALSE(failure.contains("warning:"));
+    EXPECT_FALSE(failure.contains("count_star()"));
+    EXPECT_TRUE(ui->Handle({.key = tui::Key::kControl, .text = "a", .control = true}, kWide));
+    EXPECT_TRUE(ui->Handle({.key = tui::Key::kPaste, .text = "SELECT * FROM"}, kWide));
+    const auto next = run();
+    EXPECT_TRUE(next.contains("parse error"));
+    EXPECT_FALSE(next.contains("setting=1"));
+    return arrow::Status::OK();
+  };
+  const auto result =
+      Invoke({"tui", "--threads", "1", "--table", "t=" + path_, "-c", "SELECT COUNT(*) FROM t",
+              "--knobs-strict", "--set", "probe_row_filter=off"},
+             "", hooks);
+  EXPECT_EQ(result.code, kExitOk) << result.err;
+}
+
+TEST_F(CliTest, WorkspaceIdenticalRecallAndFailedRegistrationKeepResultsFresh) {
   constexpr tui::Size kWide{.rows = 24, .columns = 120};
   CliHooks hooks;
   hooks.workspace = [&](const WorkspaceFactory& start) -> arrow::Status {
@@ -1232,6 +1261,9 @@ TEST_F(CliTest, WorkspaceOnlySuccessfulRegistrationMakesResultsStale) {
     const auto draw = [&] { return ui->Draw(kWide, false).frame.Render(); };
     EXPECT_TRUE(ui->Handle({.key = tui::Key::kF5}, kWide));
     EXPECT_TRUE(draw().contains("19000"));
+    EXPECT_TRUE(ui->Handle({.key = tui::Key::kF9}, kWide));
+    EXPECT_TRUE(ui->Handle({.key = tui::Key::kEnter}, kWide));
+    EXPECT_FALSE(draw().contains("stale"));
     EXPECT_TRUE(ui->Register("T=" + path_).IsAlreadyExists());
     EXPECT_FALSE(draw().contains("stale"));
     ARROW_RETURN_NOT_OK(ui->Register("other=" + path_));

@@ -313,6 +313,20 @@ TEST(Workspace, ScrolledDiagnosticKeepsCaretAlignedAcrossPartialWideCharacter) {
   EXPECT_TRUE(output.contains("\033[9;2H\033[4m" + std::string(15, ' ') + "^^^^^^"));
 }
 
+TEST(Workspace, ResultsIgnoreEmptyViewportsAndResumeDrawing) {
+  Results results;
+  Frame frame(kSmall, false);
+  const auto blank = frame.Render();
+  results.Draw(frame, {}, {.rows = 0, .columns = 36});
+  EXPECT_EQ(frame.Render(), blank);
+  results.Fail(arrow::Status::Invalid("bad input"), "", 0, nullptr);
+  results.Draw(frame, {}, {.rows = 1, .columns = 0});
+  results.Draw(frame, {}, {.rows = -1, .columns = 36});
+  EXPECT_EQ(frame.Render(), blank);
+  results.Draw(frame, {}, kSmall);
+  EXPECT_TRUE(frame.Render().contains("bad input"));
+}
+
 TEST(Workspace, BusyMessageRespectsModalsAndMinimumSize) {
   Workspace workspace("SELECT * FROM absent");
   constexpr Size kTiny{.rows = 8, .columns = 36};
