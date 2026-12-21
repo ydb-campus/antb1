@@ -152,6 +152,54 @@ TEST_F(SetOperationTest, LeftDistinctDifferenceRequiresOrderedInputsAndLeftAssoc
   EXPECT_FALSE(IsLeftDistinctDifference({Op(SetTermKind::kExcept, 0)}));
 }
 
+TEST_F(SetOperationTest, CountOnlyDifferenceEmitsOnlyTheSurvivingLength) {
+  for (const bool empty : {false, true}) {
+    MemoryBudget budget(std::nullopt);
+    std::vector<std::unique_ptr<Operator>> inputs;
+    inputs.push_back(Source({R(1), R(1), R(1, std::nullopt), R(std::nullopt), R(2), R(3)},
+                            /*batch=*/2, /*select_odd=*/true));
+    inputs.push_back(Source({R(1), R(1), R(std::nullopt)}));
+    inputs.push_back(Source(empty ? Rows{R(1, std::nullopt), R(2), R(3)} : Rows{R(1), R(2)}));
+    auto op = Make(std::move(inputs), {In(0), In(1), In(2), Op(SetTermKind::kExcept, 3)});
+    ASSERT_TRUE(op.ok()) << op.status();
+    (*op)->CountOnlyDifference();
+    ASSERT_EQ((*op)->output_schema()->num_fields(), 0);
+    ExecContext ctx{.pool = &budget, .budget = &budget};
+    ASSERT_TRUE((*op)->Open(ctx).ok());
+    if (!empty) {
+      const auto batch = (*op)->Next();
+      ASSERT_TRUE(batch.ok()) << batch.status();
+      ASSERT_FALSE(batch->end());
+      EXPECT_EQ(batch->data->num_columns(), 0);
+      EXPECT_EQ(batch->data->num_rows(), 2);
+      EXPECT_EQ(batch->selection, nullptr);
+    }
+    const auto end = (*op)->Next();
+    ASSERT_TRUE(end.ok()) << end.status();
+    EXPECT_TRUE(end->end());
+    ASSERT_TRUE((*op)->Close().ok());
+    EXPECT_EQ(budget.bytes_allocated(), 0);
+  }
+}
+
+TEST_F(SetOperationTest, CountOnlyDifferenceStillDrainsAfterAllKeysAreExcluded) {
+  MemoryBudget budget(std::nullopt);
+  auto last = Source({R(1), R(2)}, /*batch=*/1);
+  const auto failure = arrow::Status::IOError("late input read");
+  last->FailAt(1, failure);
+  const auto* observed = last.get();
+  std::vector<std::unique_ptr<Operator>> inputs;
+  inputs.push_back(Source({R(1)}));
+  inputs.push_back(Source({R(1)}));
+  inputs.push_back(std::move(last));
+  auto op = Make(std::move(inputs), {In(0), In(1), In(2), Op(SetTermKind::kExcept, 3)});
+  ASSERT_TRUE(op.ok()) << op.status();
+  (*op)->CountOnlyDifference();
+  EXPECT_EQ(Drain(**op, {.pool = &budget, .budget = &budget}).status(), failure);
+  EXPECT_EQ(observed->closes(), 1);
+  EXPECT_EQ(budget.bytes_allocated(), 0);
+}
+
 TEST_F(SetOperationTest, PartitionedIntersectionKeepsFirstSeenRows) {
   const std::vector<Rows> inputs{
       {R(9), R(std::nullopt, std::nullopt), R(9), R(4), R(2), R(2, "other")},

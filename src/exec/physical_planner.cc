@@ -3475,29 +3475,29 @@ struct Builder {
         })) {
       if (const auto* set = std::get_if<plan::SetOperationNode>(node.input.get());
           set != nullptr && IsLeftDistinctDifference(set->formula)) {
-        auto cache = std::make_shared<EncodedLookupCache>();
-        ProfileNode* set_profile = Input();
-        ARROW_ASSIGN_OR_RAISE(auto encoded, Builder{.slot = set_profile}.Set(*set, cache));
-        if (encoded != nullptr) {
-          TraceChoice(slot, "physical", "aggregate_path", plan::TraceOutcome::kApplied,
-                      "encoded_difference");
-          Name("ScalarAggregate");
-          ARROW_ASSIGN_OR_RAISE(encoded, Profiled(std::move(encoded), node.input, set_profile));
-          auto count =
-              std::make_unique<ScalarAggregateOperator>(std::move(encoded), node.aggregates);
-          auto fallback = [source = node.input,
-                           calls = node.aggregates](ProfileNode* fallback_slot) -> OperatorResult {
-            ARROW_ASSIGN_OR_RAISE(
-                auto input, Build(source, std::nullopt,
-                                  fallback_slot == nullptr ? nullptr : fallback_slot->Child(0)));
-            if (fallback_slot != nullptr) {
-              fallback_slot->set_name("ScalarAggregate");
-            }
-            return std::make_unique<ScalarAggregateOperator>(std::move(input), calls);
-          };
-          return std::make_unique<WithEncodedLookup>(std::move(count), std::move(cache),
-                                                     std::move(fallback));
+        // A retry drops the shared lookup, but the aggregate still observes only the row count.
+        auto build_count = [source = node.input, calls = node.aggregates](
+                               ProfileNode* aggregate_slot,
+                               std::shared_ptr<EncodedLookupCache>* shared =
+                                   nullptr) -> OperatorResult {
+          const Builder aggregate{.slot = aggregate_slot};
+          aggregate.Name("ScalarAggregate");
+          ProfileNode* child = aggregate.Input();
+          ARROW_ASSIGN_OR_RAISE(auto input, Profiled(Builder{.slot = child}.Set(
+                                                         std::get<plan::SetOperationNode>(*source),
+                                                         SetMode::kCountDifference, shared),
+                                                     source, child));
+          return std::make_unique<ScalarAggregateOperator>(std::move(input), calls);
+        };
+        std::shared_ptr<EncodedLookupCache> cache;
+        ARROW_ASSIGN_OR_RAISE(auto count, build_count(slot, &cache));
+        TraceChoice(slot, "physical", "aggregate_path", plan::TraceOutcome::kApplied,
+                    cache != nullptr ? "encoded_difference" : "count_difference");
+        if (cache == nullptr) {
+          return count;
         }
+        return std::make_unique<WithEncodedLookup>(std::move(count), std::move(cache),
+                                                   std::move(build_count));
       }
     }
     TraceChoice(slot, "physical", "aggregate_path", plan::TraceOutcome::kApplied,
@@ -4131,12 +4131,14 @@ struct Builder {
                           UnionAllOperator::Make(std::move(inputs), std::move(columns), types));
     return union_all;
   }
+  enum class SetMode : std::uint8_t { kRows, kEncodeIntersection, kCountDifference };
+
   OperatorResult operator()(const plan::SetOperationNode& node) const {
-    return Set(node, nullptr, /*encode_intersection=*/true);
+    return Set(node, SetMode::kEncodeIntersection);
   }
 
-  OperatorResult Set(const plan::SetOperationNode& node, std::shared_ptr<EncodedLookupCache> cache,
-                     bool encode_intersection = false) const {
+  OperatorResult Set(const plan::SetOperationNode& node, SetMode mode,
+                     std::shared_ptr<EncodedLookupCache>* shared = nullptr) const {
     // Read operands in written order. Distinct intersections and left-associated differences
     // need only the presence of each key, so part workers can discard repeated keys.
     if (part.has_value()) {
@@ -4184,10 +4186,13 @@ struct Builder {
                            .columns = std::move(picked),
                            .output = node.columns[k]});
     }
+    std::shared_ptr<EncodedLookupCache> cache;
     std::shared_ptr<GroupKeyDictionary> dictionary;
-    if (encode_intersection && intersection) {
+    if (mode == SetMode::kEncodeIntersection && intersection) {
       cache = std::make_shared<EncodedLookupCache>();
       dictionary = std::make_shared<GroupKeyDictionary>();
+    } else if (shared != nullptr) {
+      cache = std::make_shared<EncodedLookupCache>();
     }
     if (cache == nullptr || !distinct_membership) {
       TraceChoice(slot, "physical", "set_dictionary", plan::TraceOutcome::kSkipped,
@@ -4196,11 +4201,10 @@ struct Builder {
     const auto lookup_keys = cache == nullptr || !distinct_membership
                                  ? std::vector<DictionaryGroupKey>{}
                                  : SharedSetLookupKeys(pipelines, cache, dictionary, slot);
-    if (cache != nullptr && lookup_keys.empty()) {
-      if (dictionary == nullptr) {
-        return std::unique_ptr<Operator>{};  // the COUNT wrapper will choose the ordinary plan
-      }
+    if (lookup_keys.empty()) {
       dictionary.reset();
+    } else if (shared != nullptr) {
+      *shared = cache;
     }
     const bool bitmap = dictionary != nullptr && lookup_keys.front().tuple_group_columns.size() ==
                                                      node.columns.front().size();
@@ -4279,6 +4283,9 @@ struct Builder {
     ARROW_ASSIGN_OR_RAISE(
         std::unique_ptr<SetOperationOperator> set_operation,
         SetOperationOperator::Make(std::move(inputs), std::move(columns), types, node.formula));
+    if (mode == SetMode::kCountDifference) {
+      set_operation->CountOnlyDifference();
+    }
     if (dictionary != nullptr) {
       set_operation->set_profile(slot);
       if (bitmap) {
@@ -4289,12 +4296,12 @@ struct Builder {
       auto encoded = std::make_unique<DecodeGroupTuple>(std::move(set_operation), std::move(tuples),
                                                         arrow::schema(std::move(decoded_fields)),
                                                         slot, DecodeGroupTuple::Fallback{});
-      auto fallback = [logical = std::make_shared<const plan::LogicalNode>(node)](
-                          ProfileNode* fallback_slot) {
-        return Profiled(
-            Builder{.slot = fallback_slot}.Set(std::get<plan::SetOperationNode>(*logical), nullptr),
-            logical, fallback_slot);
-      };
+      auto fallback =
+          [logical = std::make_shared<const plan::LogicalNode>(node)](ProfileNode* fallback_slot) {
+            return Profiled(Builder{.slot = fallback_slot}.Set(
+                                std::get<plan::SetOperationNode>(*logical), SetMode::kRows),
+                            logical, fallback_slot);
+          };
       return std::make_unique<WithEncodedLookup>(std::move(encoded), std::move(cache),
                                                  std::move(fallback));
     }

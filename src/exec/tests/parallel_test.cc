@@ -802,6 +802,7 @@ class PartOperatorsTest : public testing::ExecTest {
   }
 
   static void CheckPartIntersections(arrow::internal::Executor* executor);
+  static void CheckDifferenceCounts(arrow::internal::Executor* executor);
   static void CheckEncodedSets(arrow::internal::Executor* executor);
 
   static constexpr int64_t kParts = 20;
@@ -1291,6 +1292,64 @@ void PartOperatorsTest::CheckPartIntersections(arrow::internal::Executor* execut
   }
 }
 
+void PartOperatorsTest::CheckDifferenceCounts(arrow::internal::Executor* executor) {
+  using Kind = plan::SetTermKind;
+  const auto k = Column(0, "k", LogicalType::kBigInt);
+  const auto schema = arrow::schema({arrow::field("k", arrow::int64())});
+  const auto input = [&](const std::vector<std::optional<int64_t>>& values) {
+    const auto batch =
+        arrow::RecordBatch::Make(schema, Narrow<int64_t>(values.size()), {Int64s(values)});
+    return Node(plan::ScanNode{
+        .table = std::make_shared<MemoryTable>(schema, arrow::RecordBatchVector{batch}, true),
+        .table_name = "t",
+        .fields = {0}});
+  };
+  const auto check = [&](const plan::LogicalNodePtr& first, Kind kind,
+                         const plan::AggregateCall& count, int64_t expected) {
+    const auto set =
+        Node(plan::SetOperationNode{.inputs = {first, input({1, 1, 2, 9}), input({2, 2, 3})},
+                                    .columns = {{k}, {k}, {k}},
+                                    .formula = {{.kind = Kind::kInput, .input = 0},
+                                                {.kind = Kind::kInput, .input = 1},
+                                                {.kind = kind, .operands = 2},
+                                                {.kind = Kind::kInput, .input = 2},
+                                                {.kind = kind, .operands = 2}}});
+    const auto plan = PlanOf(Node(plan::AggregateNode{.input = set, .aggregates = {count}}), 1);
+    ProfileNode profile;
+    const auto op = BuildPhysicalPlan(plan, &profile);
+    ASSERT_TRUE(op.ok()) << op.status();
+    const ExecContext ctx{
+        .batch_size = 2, .executor = executor, .threads = executor == nullptr ? 1 : kThreads};
+    const auto result = Drain(**op, ctx);
+    ASSERT_TRUE(result.ok()) << result.status();
+    EXPECT_EQ(testing::SingleInt64(**result), expected);
+    ASSERT_EQ(profile.children().size(), 1U);
+    const auto& child = *profile.children().front();
+    const bool count_only = kind == Kind::kExcept && count.kind == plan::AggKind::kCountStar;
+    EXPECT_EQ(MetricValue(child, "count_only_difference"), count_only ? 1 : 0);
+    // Reopening the same plan must discard prior marks and the saved count.
+    const auto again = Drain(**op, ctx);
+    ASSERT_TRUE(again.ok()) << again.status();
+    EXPECT_EQ(testing::SingleInt64(**again), expected);
+  };
+  const plan::AggregateCall star{.kind = plan::AggKind::kCountStar, .type = LogicalType::kBigInt};
+  // Both later inputs exclude 2. Only NULL and 4 survive, each twice under ALL.
+  const auto first = input({std::nullopt, 1, 2, 4, std::nullopt, 1, 3, 4});
+  check(first, Kind::kExcept, star, 2);
+  check(input({1, 1, 2, 3}), Kind::kExcept, star, 0);
+  check(input({}), Kind::kExcept, star, 0);
+  check(input({4, 4, 5}), Kind::kExcept, star, 2);
+  // The repeated hit on 2 falls in the final partial word of the serial exclusion bitmap.
+  std::vector<std::optional<int64_t>> descending;
+  for (int64_t i = 131; i > 0; --i) {
+    descending.emplace_back(i);
+  }
+  check(input(descending), Kind::kExcept, star, 127);
+  check(first, Kind::kExceptAll, star, 4);
+  check(first, Kind::kExcept,
+        {.kind = plan::AggKind::kCount, .arg = k, .type = LogicalType::kBigInt}, 1);
+}
+
 TEST_F(PartOperatorsTest, IntersectDedupReturnsSelectionsWhenItsBudgetRunsOut) {
   const auto schema = arrow::schema({arrow::field("k", arrow::int64())});
   constexpr int64_t kBatchRows = 8192;
@@ -1640,8 +1699,13 @@ void PartOperatorsTest::CheckEncodedSets(arrow::internal::Executor* executor) {
   const auto second = facts({12, 14});
   const auto third = facts({2, 4});
   // All three lookups match every fact, including repeated labels and tuples containing NULL.
-  const auto matched =
-      *first->exact_row_count() + *second->exact_row_count() + *third->exact_row_count();
+  const auto first_rows = first->exact_row_count();
+  const auto second_rows = second->exact_row_count();
+  const auto third_rows = third->exact_row_count();
+  if (!first_rows || !second_rows || !third_rows) {
+    FAIL() << "expected exact row counts for the three in-memory inputs";
+  }
+  const auto matched = *first_rows + *second_rows + *third_rows;
   const auto a = Column(0, "a", LogicalType::kVarchar);
   const auto b = Column(1, "b", LogicalType::kVarchar);
   for (const bool different_fields : {false, true}) {
@@ -1690,6 +1754,7 @@ void PartOperatorsTest::CheckEncodedSets(arrow::internal::Executor* executor) {
     EXPECT_TRUE(used.load());
     const auto* set_profile = profile.children().front();
     EXPECT_EQ(MetricValue(*set_profile, "shared_lookup_tuple_columns"), different_fields ? 0 : 2);
+    EXPECT_EQ(MetricValue(*set_profile, "count_only_difference"), 1);
     EXPECT_EQ(SetIdRows(*set_profile), 0);
     EXPECT_EQ(MetricValue(*set_profile, "distinct_lanes"), kThreads);
     EXPECT_GT(MetricValue(*set_profile->children().back(), "local_distinct_rows_removed"), 0);
@@ -1765,6 +1830,7 @@ TEST_F(PartOperatorsTest, UnionsKeepInputThenPartOrder) {
     SCOPED_TRACE(executor == nullptr ? "one thread" : "the pool");
     CheckDistinctUnion(executor);
     CheckPartIntersections(executor);
+    CheckDifferenceCounts(executor);
     const auto result = Run(PlanOf(union_of(Table(), Table()), 1), executor);
     ASSERT_TRUE(result.ok()) << result.status().ToString();
     EXPECT_EQ(Int64Column(**result), expected);

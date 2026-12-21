@@ -16,8 +16,10 @@
 #include <arrow/api.h>
 #include <arrow/compute/api_vector.h>
 #include <arrow/util/bit_util.h>
+#include <arrow/util/bitmap_ops.h>
 #include <arrow/util/thread_pool.h>
 
+#include "antb1/common/check.h"
 #include "antb1/common/narrow.h"
 #include "antb1/exec/profile.h"
 #include "antb1/plan/types.h"
@@ -178,6 +180,11 @@ bool IsLeftDistinctDifference(const std::vector<plan::SetTerm>& formula) {
   return true;
 }
 
+void SetOperationOperator::CountOnlyDifference() {
+  ANTB1_CHECK(IsLeftDistinctDifference(formula_));
+  count_schema_ = arrow::schema(arrow::FieldVector{});
+}
+
 arrow::Status SetOperationOperator::Open(ExecContext& ctx) {
   ARROW_RETURN_NOT_OK(Close());
   ctx_ = ctx;
@@ -257,13 +264,15 @@ arrow::Status SetOperationOperator::Open(ExecContext& ctx) {
                                      .name = schema_->field(Narrow<int>(i))->name(),
                                      .type = types_[i]});
   }
-  // An ALL root shows the normalized keys (uniques()), so it keeps no first-seen copy.
+  // Only a DISTINCT root returning keys needs the first-seen copy.
   ARROW_ASSIGN_OR_RAISE(
       table_, GroupTable::Make(std::move(keys), {}, schema_->num_fields(), ctx.pool, ctx.budget,
-                               /*first_keys=*/!all_root_, GroupTable::kPartitions, {},
-                               GroupTableMode::kSeparate, profile()));
-  bits_.assign(inputs_.size(), {});
-  counts_.assign(inputs_.size(), {});
+                               /*first_keys=*/!all_root_ && count_schema_ == nullptr,
+                               GroupTable::kPartitions, {}, GroupTableMode::kSeparate, profile()));
+  if (count_schema_ == nullptr) {
+    bits_.assign(inputs_.size(), {});
+    counts_.assign(inputs_.size(), {});
+  }
   opened_ = true;
   return arrow::Status::OK();
 }
@@ -324,6 +333,7 @@ arrow::Status SetOperationOperator::Build() {
   int64_t starter_rows = 0;
   int64_t lookup_rows = 0;
   int64_t lookup_hits = 0;
+  std::shared_ptr<arrow::Buffer> excluded;
   std::vector<std::uint32_t> ids;
   for (std::size_t k = 0; k < inputs_.size(); ++k) {
     Operator& input = *inputs_[k];
@@ -349,6 +359,10 @@ arrow::Status SetOperationOperator::Build() {
       const bool counted = counted_[k];
       if (starters_[k]) {
         starter_rows += rows->num_rows();
+        if (count_schema_ != nullptr) {
+          ARROW_RETURN_NOT_OK(table_->Consume(*rows));
+          continue;
+        }
         ARROW_RETURN_NOT_OK(table_->Consume(*rows, &ids));
         ARROW_RETURN_NOT_OK(Grow());
         if (counted) {
@@ -387,7 +401,19 @@ arrow::Status SetOperationOperator::Build() {
           }
         }
       };
-      if (counted) {
+      if (count_schema_ != nullptr) {
+        // All groups come from the first input. One bit per group covers every later input.
+        if (found->null_count() == length) {
+          continue;
+        }
+        if (excluded == nullptr) {
+          ARROW_ASSIGN_OR_RAISE(excluded,
+                                arrow::AllocateEmptyBitmap(table_->num_groups(), ctx_.pool));
+        }
+        add([bits = excluded->mutable_data()](std::uint32_t group) {
+          arrow::bit_util::SetBit(bits, group);
+        });
+      } else if (counted) {
         int64_t* const counts = counts_[k].data();
         add([counts](std::uint32_t group) { ++counts[group]; });
       } else {
@@ -402,11 +428,17 @@ arrow::Status SetOperationOperator::Build() {
     input_open_ = false;
     ARROW_RETURN_NOT_OK(input.Close());
   }
-  if (distinct_ == nullptr) {
+  int64_t survivors = 0;
+  if (distinct_ != nullptr) {
+    ARROW_RETURN_NOT_OK(distinct_->Finish(count_schema_ != nullptr ? &survivors : nullptr));
+  } else if (count_schema_ != nullptr) {
+    survivors = table_->num_groups();
+    if (excluded != nullptr) {
+      survivors -= arrow::internal::CountSetBits(excluded->data(), 0, survivors);
+    }
+  } else {
     ARROW_RETURN_NOT_OK(Grow());
     ARROW_RETURN_NOT_OK(Evaluate());
-  } else {
-    ARROW_RETURN_NOT_OK(distinct_->Finish());
   }
   if (ProfileNode* node = profile(); node != nullptr) {
     node->Add("starter_rows", MetricUnit::kCount, starter_rows);
@@ -414,6 +446,16 @@ arrow::Status SetOperationOperator::Build() {
     node->Add("lookup_hits", MetricUnit::kCount, lookup_hits);
     if (table_ != nullptr) {
       node->Add("groups", MetricUnit::kCount, table_->num_groups());
+    }
+    if (count_schema_ != nullptr) {
+      node->Max("count_only_difference", MetricUnit::kCount, 1);
+    }
+  }
+  if (count_schema_ != nullptr) {
+    table_.reset();
+    distinct_.reset();
+    if (survivors != 0) {
+      single_result_ = arrow::RecordBatch::Make(count_schema_, survivors, arrow::ArrayVector{});
     }
   }
   return arrow::Status::OK();
@@ -475,7 +517,7 @@ arrow::Status SetOperationOperator::BuildTupleIdIntersection() {
     }
   }
   ARROW_ASSIGN_OR_RAISE(auto ids, survivors.Finish());
-  tuple_result_ = arrow::RecordBatch::Make(schema_, remaining, {std::move(ids)});
+  single_result_ = arrow::RecordBatch::Make(schema_, remaining, {std::move(ids)});
   return arrow::Status::OK();
 }
 
@@ -524,8 +566,8 @@ arrow::Result<Batch> SetOperationOperator::Next() {
     built_ = true;
   }
   ARROW_RETURN_NOT_OK(build_status_);
-  if (tuple_dictionary_ != nullptr) {
-    return Batch{.data = std::exchange(tuple_result_, nullptr)};
+  if (tuple_dictionary_ != nullptr || count_schema_ != nullptr) {
+    return Batch{.data = std::exchange(single_result_, nullptr)};
   }
   if (distinct_ != nullptr) {
     return distinct_->Next();
@@ -623,7 +665,7 @@ arrow::Status SetOperationOperator::Close() {
     status = inputs_[open_input_]->Close();  // stops its parts and waits for them
   }
   distinct_.reset();
-  tuple_result_.reset();
+  single_result_.reset();
   table_.reset();
   uniques_.reset();
   bits_.clear();

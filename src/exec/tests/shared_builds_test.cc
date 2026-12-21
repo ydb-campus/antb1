@@ -1824,6 +1824,7 @@ TEST_F(SharedBuildsTest, CountOverExceptSharesEncodedLookupTuples) {
   ASSERT_TRUE(parsed.has_value());
   const auto bound = plan::Bind(*parsed, catalog, plan::BindOptions{});
   ASSERT_TRUE(bound.ok()) << bound.status();
+  MemoryBudget budget(std::nullopt);
   ProfileNode profile(true);
   const auto op = BuildPhysicalPlan(*bound, &profile);
   ASSERT_TRUE(op.ok()) << op.status();
@@ -1837,6 +1838,17 @@ TEST_F(SharedBuildsTest, CountOverExceptSharesEncodedLookupTuples) {
     EXPECT_EQ(testing::SingleInt64(**result), 1);
     EXPECT_EQ(labels->scans(), scans);
   }
+  EXPECT_EQ(MetricSum(profile, "count_only_difference"), 1);
+  // Without an encoded lookup retry flag, a budgeted run opens the independent
+  // build for each operand. Its set operator must also produce just the count.
+  {
+    const auto fallback = Drain(**op, {.pool = &budget, .budget = &budget});
+    ASSERT_TRUE(fallback.ok()) << fallback.status();
+    EXPECT_EQ(testing::SingleInt64(**fallback), 1);
+    EXPECT_EQ(labels->scans(), 5);
+    EXPECT_EQ(MetricSum(profile, "count_only_difference"), 2);  // encoded and fallback
+  }
+  EXPECT_EQ(budget.bytes_allocated(), 0);
   for (const bool missing_table : {false, true}) {
     const auto invalidate = [&](const auto& self,
                                 const plan::LogicalNodePtr& node) -> plan::LogicalNodePtr {
