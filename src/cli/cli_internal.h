@@ -12,11 +12,18 @@
 #include "antb1/cli/cli.h"
 #include "antb1/engine/session.h"
 
-// Private to the cli module: helpers shared by cli.cc and bench.cc.
+// Private to the cli module: shared command and workspace helpers.
 
 namespace antb1::cli {
 
 class TraceOutput;
+namespace tui {
+struct Column;
+}
+
+// One path from CLI and interactive registration to the session catalog.
+arrow::Result<std::string> RegisterTable(engine::Session& session, const std::string& spec);
+std::vector<tui::Column> DescribeTable(const engine::Session& session, const std::string& name);
 
 // The error kind of a failed status: parse, unsupported, bind, io, execution, memory or internal
 // (the kinds of the error report and of `bench`).

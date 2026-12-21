@@ -44,6 +44,7 @@
 #include "cli_internal.h"
 #include "memory_size.h"
 #include "trace.h"
+#include "workspace.h"
 #include <spawn.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -327,6 +328,15 @@ void AddBatchSizeOption(CLI::App* cmd, Inputs& in) {
       ->check(CLI::Range(int64_t{1}, engine::Session::kMaxBatchSize));
 }
 
+void AddSessionOptions(CLI::App* cmd, Inputs& in) {
+  AddThreadsOption(cmd, in);
+  AddBatchSizeOption(cmd, in);
+  AddMemoryLimitOption(cmd, in);
+  AddBuildSideRatioOption(cmd, in);
+  AddJoinOrderOption(cmd, in);
+  AddKnobOptions(cmd, in);
+}
+
 // The real implementations of the hooks that `hooks` leaves empty.
 CliHooks WithDefaults(CliHooks hooks) {
   if (!hooks.seconds) {
@@ -430,7 +440,7 @@ arrow::Result<std::string> ReadSql(const Inputs& in, std::istream& stdin_stream)
   return ReadSqlFile(in.file);
 }
 
-arrow::Result<std::unique_ptr<engine::Session>> MakeSession(const Inputs& in) {
+arrow::Result<engine::SessionOptions> SessionSettings(const Inputs& in) {
   engine::SessionOptions options;
   options.threads = in.threads;
   options.batch_size = in.batch_size;
@@ -453,20 +463,37 @@ arrow::Result<std::unique_ptr<engine::Session>> MakeSession(const Inputs& in) {
     }
     options.default_overrides.emplace_back(spec.substr(0, eq), plan::LogicalType::kDate);
   }
-  ARROW_ASSIGN_OR_RAISE(auto session, engine::Session::Make(options));
+  return options;
+}
+
+arrow::Result<std::size_t> TableSeparator(const std::string& spec) {
+  const auto eq = spec.find('=');
+  if (eq == std::string::npos || eq == 0 || eq + 1 == spec.size()) {
+    return arrow::Status::Invalid("--table expects NAME=PATH[,PATH...], got '", spec, "'");
+  }
+  if (spec.find_first_not_of(',', eq + 1) == std::string::npos) {
+    return arrow::Status::Invalid("a Parquet table needs at least one file");
+  }
+  return eq;
+}
+
+// Reject bad arguments before switching terminal modes. Opening files and creating
+// the worker pool must wait until the terminal interrupt handler is installed.
+arrow::Result<engine::SessionOptions> WorkspaceSettings(const Inputs& in) {
   for (const auto& spec : in.tables) {
-    const auto eq = spec.find('=');
-    if (eq == std::string::npos || eq == 0 || eq + 1 == spec.size()) {
-      return arrow::Status::Invalid("--table expects NAME=PATH[,PATH...], got '", spec, "'");
-    }
-    std::vector<std::string> paths;
-    std::stringstream list(spec.substr(eq + 1));
-    for (std::string p; std::getline(list, p, ',');) {
-      if (!p.empty()) {
-        paths.push_back(p);
-      }
-    }
-    ARROW_RETURN_NOT_OK(session->RegisterParquet(spec.substr(0, eq), paths));
+    ARROW_RETURN_NOT_OK(TableSeparator(spec).status());
+  }
+  if (const auto knobs = ParseKnobs(in.knobs); !knobs) {
+    return arrow::Status::Invalid("--set: ", knobs.error());
+  }
+  return SessionSettings(in);
+}
+
+arrow::Result<std::unique_ptr<engine::Session>> MakeSession(const Inputs& in) {
+  ARROW_ASSIGN_OR_RAISE(auto options, SessionSettings(in));
+  ARROW_ASSIGN_OR_RAISE(auto session, engine::Session::Make(std::move(options)));
+  for (const auto& spec : in.tables) {
+    ARROW_RETURN_NOT_OK(RegisterTable(*session, spec).status());
   }
   return session;
 }
@@ -517,6 +544,32 @@ int Bench(engine::Session& session, const Inputs& in, TraceOutput& output, doubl
 
 }  // namespace
 
+arrow::Result<std::string> RegisterTable(engine::Session& session, const std::string& spec) {
+  ARROW_ASSIGN_OR_RAISE(auto eq, TableSeparator(spec));
+  std::vector<std::string> paths;
+  std::stringstream list(spec.substr(eq + 1));
+  for (std::string p; std::getline(list, p, ',');) {
+    if (!p.empty()) {
+      paths.push_back(p);
+    }
+  }
+  auto name = spec.substr(0, eq);
+  ARROW_RETURN_NOT_OK(session.RegisterParquet(name, paths));
+  return name;
+}
+
+std::vector<tui::Column> DescribeTable(const engine::Session& session, const std::string& name) {
+  const auto table = session.catalog().Find(name);
+  std::vector<tui::Column> columns;
+  for (const auto& field : table->schema()->fields()) {
+    auto logical = plan::FromArrow(*field->type());
+    columns.push_back({.name = field->name(),
+                       .type = logical.ok() ? plan::ToString(*logical)
+                                            : "unsupported(" + field->type()->ToString() + ")"});
+  }
+  return columns;
+}
+
 int ExitCodeFor(const arrow::Status& status) {
   if (status.ok()) {
     return kExitOk;
@@ -542,11 +595,14 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
   Inputs in;
 
   auto* workspace =
-      app.add_subcommand("tui", "Edit SQL in memory without executing it (F1 help, Ctrl+Q quit)");
+      app.add_subcommand("tui", "Edit SQL and browse Parquet schemas (F1 help, Ctrl+Q quit)");
   auto* command = workspace->add_option("-c,--command", in.command,
                                         "Initial SQL text (stdin is reserved for keys)");
   workspace->add_option("-f,--file", in.file, "Load SQL from a file without modifying it")
       ->excludes(command);
+
+  AddTableOptions(workspace, in);
+  AddSessionOptions(workspace, in);
 
   auto* query = app.add_subcommand("query", "Run a query and print the result");
   AddSqlOptions(query, in);
@@ -554,12 +610,7 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
   query->add_option("--format", in.format, "Output format")
       ->check(CLI::IsMember({"table", "csv", "json"}));
   query->add_flag("--timing", in.timing, "Print elapsed seconds as the last stderr line");
-  AddThreadsOption(query, in);
-  AddBatchSizeOption(query, in);
-  AddMemoryLimitOption(query, in);
-  AddBuildSideRatioOption(query, in);
-  AddJoinOrderOption(query, in);
-  AddKnobOptions(query, in);
+  AddSessionOptions(query, in);
   AddTraceOptions(query, in);
 
   auto* explain = app.add_subcommand(
@@ -584,12 +635,7 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
   explain->add_option("--format", in.profile_format, "Profile format (with --analyze)")
       ->check(CLI::IsMember({"text", "json"}))
       ->needs(analyze);
-  AddThreadsOption(explain, in);
-  AddBatchSizeOption(explain, in);
-  AddMemoryLimitOption(explain, in);
-  AddBuildSideRatioOption(explain, in);
-  AddJoinOrderOption(explain, in);
-  AddKnobOptions(explain, in);
+  AddSessionOptions(explain, in);
   AddTraceOptions(explain, in);
 
   auto* schema = app.add_subcommand("schema", "Print the columns of the registered tables");
@@ -619,12 +665,7 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
   bench->add_flag(
       "--join-search-details", in.bench.join_search_details,
       "Include per-region join search decisions and fallback reasons (requires --plan-stats)");
-  AddThreadsOption(bench, in);
-  AddBatchSizeOption(bench, in);
-  AddMemoryLimitOption(bench, in);
-  AddBuildSideRatioOption(bench, in);
-  AddJoinOrderOption(bench, in);
-  AddKnobOptions(bench, in);
+  AddSessionOptions(bench, in);
   AddTraceOptions(bench, in, true);
 
   auto* version = app.add_subcommand("version", "Print version information");
@@ -675,7 +716,23 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
       }
       initial = std::move(*sql);
     }
-    const auto status = h.workspace(std::move(initial));
+    auto settings = WorkspaceSettings(in);
+    if (!settings.ok()) {
+      ReportError(settings.status(), "", false, err, "usage");
+      return kExitUsage;
+    }
+    const auto status = h.workspace([&] -> arrow::Result<std::unique_ptr<tui::Workspace>> {
+      ARROW_ASSIGN_OR_RAISE(auto session, engine::Session::Make(std::move(*settings)));
+      auto ui = std::make_unique<tui::Workspace>(std::move(initial), std::move(session));
+      for (const auto& spec : in.tables) {
+        ARROW_RETURN_NOT_OK(ui->Register(spec));
+      }
+      return ui;
+    });
+    if (status.IsInvalid() || status.IsAlreadyExists()) {
+      ReportError(status, "", false, err, "usage");
+      return kExitUsage;
+    }
     return status.ok() ? kExitOk : Fail(status, "", in, err);
   }
 
@@ -766,14 +823,9 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
   if (schema->parsed()) {
     for (const auto& spec : in.tables) {
       const std::string name = spec.substr(0, spec.find('='));
-      const auto table = (*session)->catalog().Find(name);
       out << name << '\n';
-      for (const auto& field : table->schema()->fields()) {
-        auto logical = plan::FromArrow(*field->type());
-        out << "  " << field->name() << '\t'
-            << (logical.ok() ? plan::ToString(*logical)
-                             : "unsupported(" + field->type()->ToString() + ")")
-            << '\n';
+      for (const auto& column : DescribeTable(**session, name)) {
+        out << "  " << column.name << '\t' << column.type << '\n';
       }
     }
     return kExitOk;

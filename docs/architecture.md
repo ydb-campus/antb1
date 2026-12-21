@@ -202,7 +202,9 @@ Responsibilities:
   The private terminal adapter for [ADR 0047](adr/0047-interactive-sql-workspace.md) owns POSIX terminal modes,
   decodes input across reads and draws clipped, escaped text. The executable supplies a workspace hook when
   the terminal supports it. The `tui` controller handles pane focus and layout, while the editor keeps SQL,
-  selection and undo history in memory. Highlighting tolerates unfinished SQL without starting an engine session.
+  selection and undo history in memory. The workspace creates one engine session inside the terminal lifetime.
+  Startup and interactive registrations use the same Parquet registration helper as one-shot commands.
+  The browser reads column names and logical types from the session catalog using the same helper as `schema`.
 
 `common` and `sql` never include Arrow, so the front end stays small, fast to build and easy to fuzz.
 
