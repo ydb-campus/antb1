@@ -29,6 +29,8 @@ class CommandMenu {
   CommandMenu(Mode mode, const Results& output, bool has_tables);
   bool help() const { return mode_ == Mode::kHelp; }
   const Command* selected() const;
+  void Click(int row);
+  void Scroll(Key direction);
   void Handle(const Event& event);
   std::optional<Position> Draw(Frame& frame, Size size);
 

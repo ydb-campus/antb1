@@ -1,6 +1,8 @@
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <string_view>
+#include <system_error>
 #include <utility>
 
 #include "antb1/common/utf8.h"
@@ -11,6 +13,7 @@ namespace antb1::cli::tui {
 namespace {
 constexpr std::string_view kPasteStart = "\033[200~";
 constexpr std::string_view kPasteEnd = "\033[201~";
+constexpr std::size_t kMaxSequence = 32;
 
 constexpr auto kKeys = std::to_array<std::pair<std::string_view, Key>>({
     {"A", Key::kUp},      {"B", Key::kDown}, {"C", Key::kRight},   {"D", Key::kLeft},
@@ -34,6 +37,61 @@ Event Special(std::string_view code) {
     }
   }
   return {.key = Key::kUnknown};
+}
+
+bool MouseField(std::string_view& code, char delimiter, auto& value) {
+  const auto separator = code.find(delimiter);
+  if (separator == std::string_view::npos || code.front() == '-') {
+    return false;
+  }
+  const auto field = code.substr(0, separator);
+  const auto [next, error] = std::from_chars(field.data(), field.data() + field.size(), value);
+  if (error != std::errc{} || next != field.data() + field.size()) {
+    return false;
+  }
+  code.remove_prefix(separator + 1);
+  return true;
+}
+
+// SGR encodes button and modifier bits, then one-based column and row.
+Event Mouse(std::string_view code) {
+  const char final = code.back();
+  unsigned button = 0;
+  int column = 0;
+  int row = 0;
+  if ((final != 'M' && final != 'm') || !MouseField(code, ';', button) ||
+      !MouseField(code, ';', column) || !MouseField(code, final, row) || column == 0 || row == 0) {
+    return {.key = Key::kUnknown};
+  }
+  constexpr unsigned kShift = 4;
+  constexpr unsigned kAlt = 8;
+  constexpr unsigned kControl = 16;
+  const unsigned kind = button & ~(kShift | kAlt | kControl);
+  if (final == 'm' && kind != 0) {
+    return {.key = Key::kUnknown};
+  }
+  MouseAction action;
+  switch (kind) {
+    case 0:
+      action = final == 'M' ? MouseAction::kPress : MouseAction::kRelease;
+      break;
+    case 32:
+      action = MouseAction::kDrag;
+      break;
+    case 64:
+      action = MouseAction::kWheelUp;
+      break;
+    case 65:
+      action = MouseAction::kWheelDown;
+      break;
+    default:
+      return {.key = Key::kUnknown};
+  }
+  return {.key = Key::kMouse,
+          .shift = (button & kShift) != 0,
+          .control = (button & kControl) != 0,
+          .action = action,
+          .position = {.row = row - 1, .column = column - 1}};
 }
 
 Event Single(char byte) {
@@ -62,12 +120,13 @@ void Decoder::Feed(std::string_view bytes) {
 }
 
 bool Decoder::waiting_for_escape() const {
-  return !pasting_ && offset_ < bytes_.size() && bytes_[offset_] == '\033';
+  return discarding_sequence_ ||
+         (!pasting_ && offset_ < bytes_.size() && bytes_[offset_] == '\033');
 }
 
 std::optional<Event> Decoder::Next(bool expire_escape) {
   auto data = std::string_view(bytes_).substr(offset_);
-  if (!pasting_ && data.starts_with(kPasteStart)) {
+  if (!pasting_ && !discarding_sequence_ && data.starts_with(kPasteStart)) {
     offset_ += kPasteStart.size();
     data.remove_prefix(kPasteStart.size());
     pasting_ = true;
@@ -88,25 +147,50 @@ std::optional<Event> Decoder::Next(bool expire_escape) {
     event.text.swap(paste_);
     return event;
   }
+  // Terminals that ignore mode 1006 can still send X10-style reports. Discard
+  // all three payload bytes so the button and coordinates never become SQL.
+  if (!discarding_sequence_ && data.starts_with("\033[M")) {
+    constexpr std::size_t kReportSize = 6;
+    std::size_t end = 3;
+    while (end < kReportSize && end < data.size() &&
+           (static_cast<unsigned char>(data[end]) >= 32 || data[end] == '\0')) {
+      ++end;
+    }
+    if (end < kReportSize && end == data.size() && !expire_escape) {
+      return {};
+    }
+    offset_ += end;
+    return Event{.key = Key::kUnknown};
+  }
+  if (discarding_sequence_ || data.starts_with("\033[") || data.starts_with("\033O")) {
+    std::size_t i = discarding_sequence_ ? 0U : 2U;
+    while (i < data.size() && data[i] >= ' ' && data[i] <= '?') {
+      ++i;
+    }
+    if (i == data.size() && !expire_escape) {
+      // Discard oversized reports through their final byte, even across reads.
+      // Never replay their remaining coordinates into the SQL editor.
+      if (discarding_sequence_ || i >= kMaxSequence) {
+        discarding_sequence_ = true;
+        offset_ += i;
+      }
+      return {};
+    }
+    const bool discarded = std::exchange(discarding_sequence_, false);
+    offset_ += i;
+    if (i < data.size() && data[i] >= '@' && data[i] <= '~') {
+      ++offset_;
+      if (!discarded && i < kMaxSequence) {
+        return data.starts_with("\033[<") ? Mouse(data.substr(3, i - 2))
+                                          : Special(data.substr(2, i - 1));
+      }
+    }
+    return Event{.key = Key::kUnknown};
+  }
   if (data.empty()) {
     return {};
   }
   if (data.front() == '\033') {
-    if (data.starts_with("\033[") || data.starts_with("\033O")) {
-      std::size_t i = 2;
-      while (i < data.size() && i < 32 && data[i] >= ' ' && data[i] <= '?') {
-        ++i;
-      }
-      if (i == data.size() && !expire_escape && i < 32) {
-        return {};
-      }
-      if (i < data.size() && data[i] >= '@' && data[i] <= '~') {
-        offset_ += i + 1;
-        return Special(data.substr(2, i - 1));
-      }
-      offset_ += i;
-      return Event{.key = Key::kUnknown};
-    }
     if (data.size() == 1 && !expire_escape) {
       return {};
     }

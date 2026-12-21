@@ -86,6 +86,37 @@ std::string Grid::SelectionLabel() const {
                      columns == 0 ? 0 : column_ + 1, columns);
 }
 
+bool Grid::SelectCell(Position at) {
+  if (at.row < cells_.origin.row || at.column < cells_.origin.column) {
+    return false;
+  }
+  const int row = at.row - cells_.origin.row;
+  const int x = at.column - cells_.origin.column;
+  const int stride = cells_.width + kGap;
+  const int column = x / stride;
+  if (row >= cells_.rows || column >= cells_.columns || x % stride >= cells_.width) {
+    return false;
+  }
+  row_ = cells_.first_row + row;
+  column_ = first_ + column;
+  return true;
+}
+
+void Grid::Scroll(Key direction) {
+  if (cells_.rows == 0 || (direction != Key::kUp && direction != Key::kDown)) {
+    return;
+  }
+  const int64_t last = num_rows() - cells_.rows;
+  top_ = std::min(top_, last);
+  if (direction == Key::kUp) {
+    top_ -= std::min<int64_t>(top_, kWheelLines);
+  } else {
+    top_ += std::min<int64_t>(last - top_, kWheelLines);
+  }
+  // Preserve the selected row while visible, then follow the nearest edge.
+  row_ = std::clamp(row_, top_, top_ + cells_.rows - 1);
+}
+
 void Grid::Handle(const Event& event) {
   const auto rows = num_rows();
   const int columns = num_columns();
@@ -132,6 +163,7 @@ void Grid::Handle(const Event& event) {
 }
 
 void Grid::Draw(Frame& frame, Position origin, Size area, bool focused) {
+  cells_ = {};
   const auto rows = num_rows();
   const int columns = num_columns();
   const int digits = std::max(2, Narrow<int>(std::to_string(rows).size()));
@@ -150,6 +182,11 @@ void Grid::Draw(Frame& frame, Position origin, Size area, bool focused) {
   top_ = std::clamp(top_, std::max<int64_t>(0, row_ - page_ + 1),
                     std::min(row_, std::max<int64_t>(0, rows - page_)));
   const int count = Narrow<int>(std::min<int64_t>(area.rows - 1, rows - top_));
+  cells_ = {.origin = {.row = origin.row + 1, .column = origin.column + digits + kGap},
+            .rows = count,
+            .columns = visible,
+            .width = width,
+            .first_row = top_};
 
   Field(frame, origin, "#", digits, true, Style::kMuted);
   for (int i = 0; i < count; ++i) {
@@ -162,7 +199,7 @@ void Grid::Draw(Frame& frame, Position origin, Size area, bool focused) {
     const auto index = Narrow<std::size_t>(column);
     const auto type = result_.types[index];
     const bool numeric = plan::IsNumeric(type) || type == plan::LogicalType::kDecimal;
-    const int x = origin.column + digits + kGap + (j * (width + kGap));
+    const int x = cells_.origin.column + (j * (width + kGap));
     const bool active = focused && column == column_;
     for (int i = 0; i <= count; ++i) {
       frame.Put({.row = origin.row + i, .column = x - 2}, "|", Style::kMuted);

@@ -207,7 +207,10 @@ Responsibilities:
   a source option appeared. Supplying `-c` or `-f` to `query` or `explain` keeps the one-shot stream path,
   even for stdin or an empty source. Interactive entry rejects output and trace options before file creation.
   The controller selects the initial tab or registration form without submitting SQL. It manages pane focus,
-  layout, scrollable help and the searchable command palette. The editor keeps SQL, selection and undo history
+  layout, scrollable help and the searchable command palette. The terminal decodes SGR mouse reports and
+  restores reporting modes on normal and interrupted exits. `--no-mouse` leaves those modes untouched.
+  Mouse handling uses the rendered tab, shortcut, editor and grid positions. Footer actions follow the
+  same keyboard dispatch and busy screens. The editor keeps SQL, selection and undo history
   in memory. The workspace creates one engine session inside the terminal lifetime.
   Startup and interactive registrations use the same Parquet registration helper as one-shot commands.
   The browser reads column names and logical types from the session catalog using the same helper as `schema`.

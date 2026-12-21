@@ -68,9 +68,44 @@ class GridTest : public ::testing::Test {
     EXPECT_EQ(RunCli(args, input, out, err, hooks), kExitOk) << err.str();
   }
 
- private:
   std::filesystem::path path_;
 };
+
+TEST_F(GridTest, DoubleClickInspectsOnlyTheSameCellAndInsertsQuotedColumns) {
+  double now = 0;
+  Workspace ui("SELECT * FROM t", engine::Session::Make().ValueOrDie(), [&] { return now; });
+  ASSERT_TRUE(ui.Register("t=" + path_.string()).ok());
+  constexpr Size kSize{.rows = 24, .columns = 96};
+  const auto draw = [&] { return ui.Draw(kSize, false).frame.Render(); };
+  const auto click = [&](int row, int column) {
+    const Position at{.row = row, .column = column};
+    EXPECT_TRUE(ui.Handle({.key = Key::kMouse, .position = at}, kSize));
+    EXPECT_TRUE(
+        ui.Handle({.key = Key::kMouse, .action = MouseAction::kRelease, .position = at}, kSize));
+    return draw();
+  };
+  ASSERT_TRUE(ui.Handle({.key = Key::kF5}, kSize));
+  EXPECT_TRUE(draw().contains("item_id"));
+  EXPECT_TRUE(click(18, 31).contains("Row 1/6"));
+  EXPECT_TRUE(click(19, 31).contains("Row 2/6"));
+  now += 1.0;
+  EXPECT_TRUE(click(19, 31).contains("Row 2/6"));
+  now += 0.1;
+  EXPECT_TRUE(click(19, 31).contains("Row 2  Col 1"));
+  EXPECT_TRUE(click(23, 3).contains("Row 2/6"));
+  EXPECT_FALSE(click(2, 4).contains("- t"));
+  EXPECT_TRUE(click(2, 4).contains("- t"));
+  ASSERT_TRUE(ui.Handle({.key = Key::kEscape}, kSize));
+  ASSERT_TRUE(ui.Handle({.key = Key::kControl, .text = "a"}, kSize));
+  draw();
+  EXPECT_TRUE(click(3, 5).contains("> Schema"));
+  EXPECT_EQ(ui.editor().text(), "SELECT * FROM t");
+  now += 0.2;
+  const auto inserted = click(3, 5);
+  EXPECT_TRUE(inserted.contains("> SQL"));
+  EXPECT_TRUE(inserted.contains("[stale]"));
+  EXPECT_EQ(ui.editor().text(), "\"item_id\"");
+}
 
 TEST_F(GridTest, PagesMoveTheViewportAndKeepHeaders) {
   Query("SELECT * FROM t", [](const auto& press, const std::string& first) {
@@ -84,6 +119,79 @@ TEST_F(GridTest, PagesMoveTheViewportAndKeepHeaders) {
     EXPECT_TRUE(next.contains("7104"));
     EXPECT_EQ(press(Key::kPageUp), first);
   });
+}
+
+TEST_F(GridTest, WheelScrollsRowsAndClicksResolveTheLastPaintedCells) {
+  auto session = engine::Session::Make({.batch_size = 2}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("t", {path_.string()}).ok());
+  Results results("SELECT * FROM t", false);
+  ASSERT_TRUE(results.Execute(*session, Tab::kResults, [] { return 0.0; }, false).ok());
+  const auto draw = [&](int rows, int columns) {
+    Frame frame({.rows = 12, .columns = 120}, false);
+    results.Draw(frame, {.row = 3, .column = 7}, {.rows = rows, .columns = columns}, true);
+    return frame.Render();
+  };
+  // The three data rows start at row 4, with fields at [12, 28) and [31, 47).
+  EXPECT_FALSE(results.SelectCell({.row = 4, .column = 12}));
+  EXPECT_TRUE(draw(5, 40).contains("7101"));
+  EXPECT_TRUE(results.SelectCell({.row = 5, .column = 31}));
+  EXPECT_FALSE(results.SelectCell({.row = 3, .column = 31}));  // Header
+  EXPECT_FALSE(results.SelectCell({.row = 7, .column = 31}));  // Summary
+  for (const int x : {7, 11, 28, 29, 30, 47}) {
+    EXPECT_FALSE(results.SelectCell({.row = 4, .column = x})) << x;
+  }
+  EXPECT_EQ(results.SelectionLabel(), "Row 2/6  Col 2/2");
+  results.Scroll(Key::kDown);
+  const auto next = draw(5, 40);
+  EXPECT_TRUE(next.contains("item_id"));
+  EXPECT_FALSE(next.contains("7103"));
+  EXPECT_TRUE(next.contains("7104"));
+  EXPECT_TRUE(next.contains("7106"));
+  EXPECT_EQ(results.SelectionLabel(), "Row 4/6  Col 2/2");
+  EXPECT_TRUE(results.SelectCell({.row = 5, .column = 46}));
+  const auto selected = draw(5, 40);
+  EXPECT_TRUE(results.SelectCell({.row = 5, .column = 46}));
+  EXPECT_EQ(draw(5, 40), selected);
+  auto cell = results.Handle({.key = Key::kEnter});
+  if (!cell) {
+    FAIL() << "Expected to open the clicked cell";
+  }
+  constexpr Size kSize{.rows = 10, .columns = 60};
+  Frame detail(kSize, false);
+  cell->Draw(detail, kSize);
+  EXPECT_TRUE(detail.Render().contains("fifth"));
+
+  // A taller page still contains row 5 after scrolling up. Keep it selected.
+  draw(7, 40);
+  results.Scroll(Key::kUp);
+  EXPECT_TRUE(draw(7, 40).contains("7101"));
+  EXPECT_EQ(results.SelectionLabel(), "Row 5/6  Col 2/2");
+  // On a narrow display only the second column fits, starting at x = 12.
+  draw(7, 23);
+  EXPECT_FALSE(results.SelectCell({.row = 4, .column = 31}));
+  EXPECT_TRUE(results.SelectCell({.row = 4, .column = 12}));
+  EXPECT_EQ(results.SelectionLabel(), "Row 1/6  Col 2/2");
+  draw(1, 23);
+  EXPECT_FALSE(results.SelectCell({.row = 4, .column = 12}));
+}
+
+TEST(Grid, WheelScrollsTextWithoutSelectingCells) {
+  Results output;
+  output.Fail(arrow::Status::IOError("first\nsecond\nthird\nfourth"), "", 0, nullptr);
+  const auto draw = [&] {
+    constexpr Size kSize{.rows = 2, .columns = 40};
+    Frame frame(kSize, false);
+    output.Draw(frame, {}, kSize);
+    return frame.Render();
+  };
+  const auto first = draw();
+  EXPECT_TRUE(first.contains("io error"));
+  output.Scroll(Key::kDown);
+  EXPECT_TRUE(draw().contains("third"));
+  EXPECT_TRUE(draw().contains("fourth"));
+  EXPECT_FALSE(output.SelectCell({.row = 1, .column = 6}));
+  output.Scroll(Key::kUp);
+  EXPECT_EQ(draw(), first);
 }
 
 TEST_F(GridTest, DistinguishesNullAndLiteralAcrossBatches) {
@@ -207,6 +315,8 @@ TEST(Grid, ResolvesIndependentSlicedChunksAndRightAlignsNumbers) {
   const auto wide = draw({.rows = 2, .columns = 40});
   EXPECT_TRUE(wide.contains("1234"));
   EXPECT_TRUE(wide.contains("third"));
+  EXPECT_TRUE(grid->SelectCell({.row = 1, .column = 20}));
+  EXPECT_EQ(grid->SelectionLabel(), "Row 3/3  Col 1/2");
   grid->Handle({.key = Key::kHome, .control = true});
   const auto first = draw({.rows = 2, .columns = 40});
   EXPECT_TRUE(first.contains("first"));
@@ -271,6 +381,12 @@ TEST(Grid, HandlesNoColumnsAndViewportsWithoutRoomForData) {
   EXPECT_TRUE(frame.Render().contains("label"));
   EXPECT_FALSE(frame.Render().contains("first"));
   EXPECT_FALSE(frame.Render().contains("1234"));
+  EXPECT_FALSE(grid->SelectCell({.row = 1, .column = 5}));
+  grid->Draw(frame, {}, kSize, false);
+  EXPECT_TRUE(grid->SelectCell({.row = 1, .column = 5}));
+  EXPECT_FALSE(grid->SelectCell({.row = 2, .column = 5}));  // Blank row below the data
+  grid->Draw(frame, {}, {.rows = kSize.rows, .columns = 5}, false);
+  EXPECT_FALSE(grid->SelectCell({.row = 1, .column = 5}));
 }
 
 TEST(Grid, JumpsPastInt32RowsWithoutMaterializingText) {
@@ -289,6 +405,8 @@ TEST(Grid, JumpsPastInt32RowsWithoutMaterializingText) {
   EXPECT_TRUE(frame.Render().contains("4294967296"));
   EXPECT_TRUE(frame.Render().contains("4294967295"));
   EXPECT_TRUE(frame.Render().contains("<NULL>"));
+  EXPECT_TRUE(grid->SelectCell({.row = 1, .column = 13}));
+  EXPECT_EQ(grid->SelectionLabel(), "Row 4294967295/4294967296  Col 1/1");
   EXPECT_TRUE(grid->Inspect());
 }
 
@@ -305,6 +423,8 @@ TEST(Grid, RejectsInconsistentMetadataAndHandlesZeroChunks) {
   Frame frame(kSize);
   empty->Draw(frame, {}, kSize, true);
   EXPECT_TRUE(frame.Render().contains("No rows"));
+  empty->Scroll(Key::kDown);
+  EXPECT_FALSE(empty->SelectCell({.row = 1, .column = 8}));
   EXPECT_FALSE(empty->Inspect());
 }
 }  // namespace

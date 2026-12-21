@@ -30,6 +30,8 @@ class Editor {
   std::string_view selected() const;
   std::size_t LineStart() const;
   int Column() const;
+  // line_start is a byte offset and column is measured in terminal cells.
+  void MoveToColumn(std::size_t line_start, int column, bool extend);
   // A single-line prompt shared by registration, plan search and the command palette.
   void HandleInput(const Event& event);
   Position DrawInput(Frame& frame, int row, int width, std::string_view prompt) const;

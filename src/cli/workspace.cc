@@ -100,11 +100,14 @@ CliHooks Console(int input, int output, std::string_view term, bool color) {
 }
 
 arrow::Status RunWorkspace(Terminal& terminal, Workspace& workspace, bool color) {
+  if (workspace.mouse_enabled()) {
+    ARROW_RETURN_NOT_OK(terminal.EnableMouse());
+  }
   for (;;) {
     auto screen = workspace.Draw(terminal.size(), color);
     ARROW_RETURN_NOT_OK(terminal.Draw(screen.frame, screen.cursor));
     ARROW_ASSIGN_OR_RAISE(auto event, terminal.Read());
-    if (auto message = workspace.BusyMessage(event.key, terminal.size()); !message.empty()) {
+    if (auto message = workspace.BusyMessage(event, terminal.size()); !message.empty()) {
       ARROW_RETURN_NOT_OK(Busy(terminal, color, message));
     }
     if (!workspace.Handle(event, terminal.size())) {
@@ -120,6 +123,7 @@ Workspace::Workspace(std::string sql, std::unique_ptr<engine::Session> session,
     : session_(std::move(session)),
       seconds_(std::move(seconds)),
       addresses_(view.addresses),
+      mouse_(view.mouse),
       editor_(std::move(sql)) {
   active_ = Narrow<std::size_t>(std::ranges::find(kTabs, view.tab, &TabSpec::tab) - kTabs.begin());
   if (view.schema) {
@@ -254,7 +258,8 @@ Position Workspace::DrawRegistration(const Editor& input, Frame& frame, Size siz
       rest.remove_prefix(part.bytes);
     }
   }
-  Put(frame, size.rows - 1, 0, " Enter Add   Esc Cancel   ^Q Quit", Style::kFocus);
+  frame.Footer(
+      {{"Enter Add", Key::kEnter}, {"Esc Cancel", Key::kEscape}, {"^Q Quit", Key::kControl, "q"}});
   return input.DrawInput(frame, 4, size.columns, "> ");
 }
 
@@ -302,6 +307,17 @@ bool Workspace::HandleMenu(const Event& event, Size size) {
 }
 
 bool Workspace::Handle(const Event& event, Size size) {
+  if (event.key == Key::kMouse) {
+    return HandleMouse(event, size);
+  }
+  drag_ = Drag::kNone;
+  previous_click_.reset();
+  if (event.key == Key::kUnknown) {
+    return true;
+  }
+  if (event.key == Key::kResize) {
+    drawn_size_ = {};
+  }
   if (event.key == Key::kEndOfInput || (event.key == Key::kControl && event.text == "q")) {
     return false;
   }
@@ -324,6 +340,7 @@ bool Workspace::Handle(const Event& event, Size size) {
     if (Fits(size) || event.key == Key::kEscape) {
       if (auto sql = history_.Handle(event.key)) {
         editor_.Load(std::move(*sql));
+        follow_caret_ = true;
         focus_ = Pane::kSql;
         maximized_ = false;
       }
@@ -338,6 +355,7 @@ bool Workspace::Handle(const Event& event, Size size) {
     }
     maximized_ = false;
     focus_ = Pane::kSql;
+    follow_caret_ = true;
   } else if (Fits(size)) {
     if (const auto index = Submission(event.key)) {
       Submit(*index);
@@ -376,15 +394,18 @@ bool Workspace::Handle(const Event& event, Size size) {
       case Key::kTab:
       case Key::kBackTab:
         Cycle(size, event.key == Key::kBackTab);
+        follow_caret_ = true;
         break;
       default:
         if (focus_ == Pane::kSql) {
+          follow_caret_ = true;
           editor_.Handle(event);
         } else if (focus_ == Pane::kOutput) {
           cell_ = output().Handle(event);
         } else {
           if (auto name = browser_.Handle(event.key)) {
             editor_.Handle({.key = Key::kText, .text = std::move(*name)});
+            follow_caret_ = true;
             focus_ = Pane::kSql;
             maximized_ = false;
           }
@@ -398,7 +419,7 @@ bool Workspace::Handle(const Event& event, Size size) {
   return true;
 }
 
-void Workspace::DrawTabs(Frame& frame, Size size, std::string_view selected) const {
+void Workspace::DrawTabs(Frame& frame, Size size, std::string_view selected) {
   // Keep the cell coordinates visible on narrow screens. The pane heading
   // always identifies the current tab, even without the full tab strip.
   constexpr int kCompact = 34;          // [Results] Explain Physical Analyze
@@ -422,7 +443,9 @@ void Workspace::DrawTabs(Frame& frame, Size size, std::string_view selected) con
         label = std::format("[{}]", label);
       }
       Put(frame, 0, x, label, i == active_ ? Style::kFocus : Style::kMuted);
-      x += Narrow<int>(label.size()) + 1;
+      const int right = x + Narrow<int>(label.size());
+      tab_labels_.push_back({.left = x, .right = right});
+      x = right + 1;
     }
   }
   if (!selected.empty()) {
@@ -433,6 +456,14 @@ void Workspace::DrawTabs(Frame& frame, Size size, std::string_view selected) con
 }
 
 Screen Workspace::Draw(Size size, bool color) {
+  tab_labels_.clear();
+  auto screen = DrawContent(size, color);
+  buttons_ = screen.frame.TakeButtons();
+  drawn_size_ = Fits(size) ? size : Size{};
+  return screen;
+}
+
+Screen Workspace::DrawContent(Size size, bool color) {
   Screen screen{.frame = Frame(size, color)};
   auto& frame = screen.frame;
   if (!Fits(size)) {
@@ -458,7 +489,7 @@ Screen Workspace::Draw(Size size, bool color) {
   const auto selected = focus_ == Pane::kOutput ? output().SelectionLabel() : std::string{};
   DrawTabs(frame, size, selected);
   const bool schema = maximized_ ? focus_ == Pane::kSchema : Sidebar(size);
-  const int left = schema && !maximized_ ? size.columns / 4 : 0;
+  const auto [left, split] = Panes(size);
   const auto heading = [&](Pane pane, int row, int column, std::string_view title) {
     const bool active = focus_ == pane;
     const int edge = pane == Pane::kSchema && left > 0 ? left - 1 : size.columns;
@@ -474,10 +505,6 @@ Screen Workspace::Draw(Size size, bool color) {
       Put(frame, row, left - 1, "|", Style::kMuted);
     }
   }
-  // Leave room for a header, two rows and summary after the first run.
-  const int split = maximized_
-                        ? size.rows - 1
-                        : std::min(size.rows * 2 / 3, size.rows - (output().empty() ? 4 : 6));
   if (!maximized_ || focus_ == Pane::kSql) {
     heading(Pane::kSql, 1, left, "SQL");
     const auto cursor = DrawEditor(frame, left, size.columns - left, split - 2);
@@ -501,23 +528,59 @@ Screen Workspace::Draw(Size size, bool color) {
   if (output().searching()) {
     screen.cursor = output().DrawSearch(frame, size);
   } else if (!selected.empty()) {
-    Put(frame, size.rows - 1, 0,
-        size.columns < kSidebarWidth
-            ? " Enter View  F4 Max  Esc SQL ^Q Quit"
-            : " Enter View cell  Arrows Move  PgUp/PgDn Page  F4 Max  Esc SQL  ^Q Quit",
-        Style::kFocus);
+    if (size.columns < kSidebarWidth) {
+      frame.Footer({{"Enter View", Key::kEnter},
+                    {"F4 Max", Key::kF4},
+                    {"Esc SQL", Key::kEscape},
+                    {"^Q", Key::kControl, "q"}});
+    } else {
+      frame.Footer({{"Enter View cell", Key::kEnter},
+                    {"PgUp", Key::kPageUp},
+                    {"PgDn", Key::kPageDown},
+                    {"F4 Max", Key::kF4},
+                    {"Esc SQL", Key::kEscape},
+                    {"^Q Quit", Key::kControl, "q"}});
+    }
   } else if (focus_ == Pane::kOutput && !output().empty()) {
-    Put(frame, size.rows - 1, 0,
-        size.columns < kSidebarWidth
-            ? " / Find  n/N Hits  F4 Max  Esc SQL"
-            : " / Find   n Next   N Previous   Arrows Scroll   F4 Max   Esc SQL ^Q Quit",
-        Style::kFocus);
+    if (size.columns < kSidebarWidth) {
+      frame.Footer({{"/ Find", Key::kText, "/"},
+                    {"n Next", Key::kText, "n"},
+                    {"N Prev", Key::kText, "N"},
+                    {"Esc SQL", Key::kEscape}});
+    } else {
+      frame.Footer({{"/ Find", Key::kText, "/"},
+                    {"n Next", Key::kText, "n"},
+                    {"N Previous", Key::kText, "N"},
+                    {"F4 Max", Key::kF4},
+                    {"Esc SQL", Key::kEscape},
+                    {"^Q Quit", Key::kControl, "q"}});
+    }
+  } else if (size.columns < kSidebarWidth) {
+    frame.Footer({{"F1 Help", Key::kF1},
+                  {"^P Menu", Key::kControl, "p"},
+                  {"F5 Run", Key::kF5},
+                  {"^Q Quit", Key::kControl, "q"}});
+  } else if (size.columns < 110) {
+    frame.Footer({{"F1 Help", Key::kF1},
+                  {"^P Menu", Key::kControl, "p"},
+                  {"F2 Schema", Key::kF2},
+                  {"F3 Add", Key::kF3},
+                  {"F4 Max", Key::kF4},
+                  {"F5 Run", Key::kF5},
+                  {"F9 SQL", Key::kF9},
+                  {"^Q Quit", Key::kControl, "q"}});
   } else {
-    Put(frame, size.rows - 1, 0,
-        size.columns < kSidebarWidth
-            ? " F1 Help  ^P Menu  F5 Run  ^Q Quit"
-            : " F1 Help  ^P Commands  F2 Schema  F3 Add  F4 Max  F9 History  ^Q Quit",
-        Style::kFocus);
+    frame.Footer({{"F1 Help", Key::kF1},
+                  {"^P Menu", Key::kControl, "p"},
+                  {"F2 Schema", Key::kF2},
+                  {"F3 Add", Key::kF3},
+                  {"F4 Max", Key::kF4},
+                  {"F5 Run", Key::kF5},
+                  {"F6 Explain", Key::kF6},
+                  {"F8 Physical", Key::kF8},
+                  {"F7 Analyze", Key::kF7},
+                  {"F9 History", Key::kF9},
+                  {"^Q Quit", Key::kControl, "q"}});
   }
   return screen;
 }

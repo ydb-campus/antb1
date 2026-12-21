@@ -19,6 +19,8 @@ class History {
   void Record(std::string_view sql);
   void Open();
   bool active() const { return active_; }
+  void Click(int row);
+  void Scroll(Key direction);
   std::optional<std::string> Handle(Key key);
   void Draw(Frame& frame, Size size);
 
