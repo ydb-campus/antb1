@@ -106,6 +106,15 @@ constexpr int64_t kDistinctProbeRows = 256;
 constexpr int64_t kDistinctSampleRows = 8192;
 constexpr int64_t kMaxPartDistinctBytes = int64_t{8} * 1024 * 1024;
 
+int64_t DistinctAllowance(const ExecContext& ctx, int64_t window) {
+  const auto limit = ctx.budget == nullptr ? std::nullopt : ctx.budget->limit();
+  if (!limit.has_value()) {
+    return kMaxPartDistinctBytes;
+  }
+  const auto headroom = *limit - ctx.budget->bytes_allocated();
+  return std::min(kMaxPartDistinctBytes, std::max<int64_t>(0, headroom) / window / 8);
+}
+
 // Stop exactly at the end of the selected sample, also for sparse masks.
 int64_t DistinctChunkSize(const Batch& batch, int64_t start, int64_t remaining_sample) {
   const auto count = std::min(kDistinctSampleRows, batch.data->num_rows() - start);
@@ -185,6 +194,31 @@ int64_t CompactDistinctBatch(Batch& batch, int64_t kept, int64_t width, int64_t 
   return (kept * width) + padding;
 }
 
+// Drop unread payload before filtering. Keep the selection for the consumer when filtering
+// exceeds this part's allowance, the pool refuses the allocation or a values buffer is absent.
+arrow::Status ProjectDistinctBatch(Batch& batch, const std::vector<int>& columns,
+                                   const std::shared_ptr<arrow::Schema>& schema, int64_t kept,
+                                   int64_t width, int64_t& available, arrow::MemoryPool* pool) {
+  arrow::ArrayVector keys;
+  keys.reserve(columns.size());
+  bool compact = batch.selection != nullptr && available > 0;
+  for (const int column : columns) {
+    if (column >= batch.data->num_columns() ||
+        !batch.data->column(column)->type()->Equals(
+            *schema->field(Narrow<int>(keys.size()))->type())) {
+      return arrow::Status::Invalid("set key outside its part batch schema");
+    }
+    const auto& key = batch.data->column(column);
+    compact = compact && !LacksValues(*key->data());
+    keys.push_back(key);
+  }
+  batch.data = arrow::RecordBatch::Make(schema, batch.data->num_rows(), std::move(keys));
+  if (compact) {
+    available -= CompactDistinctBatch(batch, kept, width, 0, available, pool);
+  }
+  return arrow::Status::OK();
+}
+
 // Keep each original batch until the whole part qualifies. Return at most one result per
 // original batch, preserving its first surviving rows in input order.
 arrow::Result<int64_t> DeduplicatePart(std::vector<Batch>& batches, int64_t rows,
@@ -214,12 +248,7 @@ arrow::Result<int64_t> DeduplicatePart(std::vector<Batch>& batches, int64_t rows
   if (rows <= kDistinctSampleRows) {
     return decide("short_part");
   }
-  auto allowance = kMaxPartDistinctBytes;
-  const auto limit = ctx.budget == nullptr ? std::nullopt : ctx.budget->limit();
-  if (limit.has_value()) {
-    const auto headroom = *limit - ctx.budget->bytes_allocated();
-    allowance = std::min(allowance, std::max<int64_t>(0, headroom) / window / 8);
-  }
+  const auto allowance = DistinctAllowance(ctx, window);
   MemoryBudget scratch(allowance, ctx.pool);
   arrow::compute::ExecContext kernels(&scratch);
   std::unique_ptr<KeyTable> table;
@@ -319,6 +348,24 @@ PartUnionOperator::PartUnionOperator(PartPipeline pipeline, int64_t num_parts,
 
 PartUnionOperator::~PartUnionOperator() = default;
 
+bool PartUnionOperator::ProjectSetKeys() {
+  if (distinct_columns_.empty() || row_cap_.has_value() || !input_keys_.empty()) {
+    return false;
+  }
+  arrow::FieldVector fields;
+  for (const int column : distinct_columns_) {
+    if (column < 0 || column >= schema_->num_fields() ||
+        schema_->field(column)->type()->byte_width() <= 0) {
+      return false;
+    }
+    fields.push_back(schema_->field(column));
+  }
+  schema_ = arrow::schema(std::move(fields));
+  input_keys_ = distinct_columns_;
+  std::ranges::iota(distinct_columns_, 0);
+  return true;
+}
+
 arrow::Status PartUnionOperator::Open(ExecContext& ctx) {
   ARROW_RETURN_NOT_OK(Close());
   int64_t tuple_domain = 0;
@@ -328,9 +375,16 @@ arrow::Status PartUnionOperator::Open(ExecContext& ctx) {
     }
     tuple_domain = tuple_dictionary_->tuple_values.front().length();
   }
+  // The set marks the speculative run before opening its inputs. Keep the original
+  // selections on a memory retry, even though its part pipelines can still run in parallel.
+  const bool can_compact =
+      !input_keys_.empty() && ctx.executor != nullptr && ctx.threads > 1 &&
+      (ctx.budget == nullptr || (ctx.partitioned_set_used != nullptr &&
+                                 ctx.partitioned_set_used->load(std::memory_order_relaxed)));
+  const auto width = can_compact ? DistinctRowWidth(*schema_, distinct_columns_) : 0;
   auto task = [pipeline = pipeline_, part_ctx = PartContext(ctx), cap = row_cap_,
-               columns = distinct_columns_, schema = schema_, window = PartWindow(ctx),
-               profile = profile(), tuple_column = tuple_column_,
+               input_keys = input_keys_, width, columns = distinct_columns_, schema = schema_,
+               window = PartWindow(ctx), profile = profile(), tuple_column = tuple_column_,
                tuple_domain](int64_t part, const std::atomic<bool>& stop,
                              PartReads& reads) -> arrow::Result<PartBatches> {
     const ProfileTimer part_time(profile, "part_time");
@@ -356,9 +410,15 @@ arrow::Status PartUnionOperator::Open(ExecContext& ctx) {
     if (cap.has_value() && *cap <= 0) {
       return result;
     }
+    int64_t available = width == 0 ? 0 : DistinctAllowance(part_ctx, window);
     ARROW_RETURN_NOT_OK(
         RunPart(*pipeline, part, part_ctx, stop, reads, [&](Batch batch) -> arrow::Result<bool> {
-          rows += batch.selected_rows();
+          const auto kept = batch.selected_rows();
+          rows += kept;
+          if (!input_keys.empty()) {
+            ARROW_RETURN_NOT_OK(ProjectDistinctBatch(batch, input_keys, schema, kept, width,
+                                                     available, part_ctx.pool));
+          }
           result.batches.push_back(std::move(batch));
           return !cap.has_value() || rows < *cap;
         }));

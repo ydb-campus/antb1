@@ -1207,10 +1207,16 @@ OperatorResult BuildPartUnion(const plan::LogicalNodePtr& node, const plan::Scan
     sink->CollectTupleIds(column, lookup.dictionary);
     return WithBuilds(std::move(sink), parts.builds, slot);
   }
-  return WithBuilds(std::make_unique<PartUnionOperator>(std::move(parts.pipeline), parts.count,
-                                                        sample->output_schema(), row_cap,
-                                                        std::move(distinct_keys)),
-                    parts.builds, slot);
+  auto sink = std::make_unique<PartUnionOperator>(std::move(parts.pipeline), parts.count,
+                                                  sample->output_schema(), row_cap,
+                                                  std::move(distinct_keys));
+  if (source_schema != nullptr && sink->ProjectSetKeys()) {
+    *source_schema = sample->output_schema();
+    if (slot != nullptr) {
+      slot->Max("project_set_keys", MetricUnit::kCount, 1);
+    }
+  }
+  return WithBuilds(std::move(sink), parts.builds, slot);
 }
 
 struct FusedSemiAnti {
@@ -4243,7 +4249,8 @@ struct Builder {
                        : Profiled(BuildPartUnion(input, *scan, std::nullopt, input_profile, picked,
                                                  dictionaries, bitmap, &source_schema),
                                   input, input_profile));
-      const auto& input_schema = bitmap ? source_schema : op->output_schema();
+      // The decoder needs original field names even when the part sink projects only the keys.
+      const auto& input_schema = source_schema != nullptr ? source_schema : op->output_schema();
       for (std::size_t i = 0; i < original.size(); ++i) {
         const int column = original[i];
         if (column < 0 || column >= input_schema->num_fields()) {
@@ -4253,8 +4260,8 @@ struct Builder {
             arrow::field(input_schema->field(column)->name(), plan::ToArrow(output[i].type)));
       }
       inputs.push_back(std::move(op));
-      if (bitmap) {
-        picked.front() = 0;
+      if (source_schema != nullptr) {
+        std::ranges::iota(picked, 0);
       }
       columns.push_back(std::move(picked));
     }

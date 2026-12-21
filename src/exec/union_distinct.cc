@@ -35,7 +35,22 @@ constexpr std::uint32_t kFirst = 1U << 31U;
 constexpr int64_t kTileRows = 32'768;
 constexpr int64_t kMinUnionGroups = kTileRows / 2;
 constexpr int64_t kWindowRows = 16 * kTileRows;
+constexpr int64_t kMaxPieces = 64;
 constexpr int64_t kTileBinaryBytes = GroupTable::kMaxJoinedKeyBytes;
+
+// Up to 16 MiB of narrow fixed-width keys can share one round of worker dispatch.
+// Retain the smaller window for wide rows and variable-length payloads.
+int64_t MembershipWindow(const arrow::RecordBatch& rows) {
+  int remaining = 8;
+  for (const auto& column : rows.columns()) {
+    const int width = column->type()->byte_width();
+    if (width <= 0 || width > remaining) {
+      return kWindowRows;
+    }
+    remaining -= width;
+  }
+  return kMaxPieces * kTileRows;
+}
 
 int64_t BinaryBytes(const arrow::RecordBatch& rows, int64_t start, int64_t count) {
   int64_t bytes = 0;
@@ -208,6 +223,7 @@ arrow::Status DistinctSet::Append(const std::shared_ptr<arrow::RecordBatch>& row
     return arrow::Status::OK();
   }
   const auto limit = ctx_.budget == nullptr ? std::nullopt : ctx_.budget->limit();
+  const auto max_rows = kind_ == Kind::kUnion ? kWindowRows : MembershipWindow(*rows);
   for (int64_t start = 0; start < rows->num_rows();) {
     if (lanes_.empty()) {
       // Observe actual distinct rows before paying to repartition. A union running inside an
@@ -241,13 +257,13 @@ arrow::Status DistinctSet::Append(const std::shared_ptr<arrow::RecordBatch>& row
     }
     // Route retains a hash and an order for every candidate, and a rank for rows it can insert.
     // Leave the other half of the available space for input, directory growth and compaction.
-    int64_t window = kWindowRows;
+    int64_t window = max_rows;
     if (limit.has_value()) {
       const int64_t route_bytes = static_cast<int64_t>(sizeof(std::uint64_t)) +
                                   ((kind_ != Kind::kUnion && input_ != 0 ? 1 : 2) *
                                    static_cast<int64_t>(sizeof(std::uint32_t)));
       const auto available = *limit - ctx_.budget->bytes_allocated();
-      window = std::clamp<int64_t>(available / (2 * route_bytes), 1, kWindowRows);
+      window = std::clamp<int64_t>(available / (2 * route_bytes), 1, max_rows);
       if (pending_rows_ >= window) {
         ARROW_RETURN_NOT_OK(Flush());
         continue;
@@ -272,7 +288,7 @@ arrow::Status DistinctSet::Append(const std::shared_ptr<arrow::RecordBatch>& row
     start += count;
     piece.length += count;
     pending_rows_ += count;
-    if (pending_rows_ >= window || pending_.size() >= 64 ||
+    if (pending_rows_ >= window || pending_.size() >= kMaxPieces ||
         (ctx_.budget != nullptr && ctx_.budget->under_pressure())) {
       ARROW_RETURN_NOT_OK(Flush());
     }
