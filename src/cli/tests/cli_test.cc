@@ -1077,6 +1077,15 @@ TEST_F(CliTest, WorkspaceRegistersGlobsAndRetriesInTheSameSession) {
     EXPECT_EQ(ui->editor().text(), "\"EventDate\"SELECT");
     EXPECT_TRUE(ui->Handle({.key = Key::kControl, .text = "z", .control = true}, kWide));
     EXPECT_EQ(ui->editor().text(), "SELECT");
+    EXPECT_TRUE(ui->Handle({.key = Key::kRight, .shift = true}, kWide));
+    EXPECT_EQ(ui->editor().selected(), "S");
+    key(Key::kBackTab);
+    key(Key::kEnter);
+    EXPECT_EQ(ui->editor().text(), "\"EventDate\"ELECT");
+    EXPECT_TRUE(ui->editor().selected().empty());
+    EXPECT_TRUE(ui->Handle({.key = Key::kControl, .text = "z", .control = true}, kWide));
+    EXPECT_EQ(ui->editor().text(), "SELECT");
+    EXPECT_EQ(ui->editor().selected(), "S");
     return arrow::Status::OK();
   };
   const auto result =
@@ -1093,7 +1102,10 @@ TEST_F(CliTest, WorkspaceRejectsInvalidStartupTablesAndOptions) {
     ++opened;
     return start().status();
   };
-  EXPECT_EQ(Invoke({"tui", "--table", "broken"}, "", hooks).code, kExitUsage);
+  for (const auto* spec : {"broken", "a=", "a=,", "a=,,"}) {
+    EXPECT_EQ(Invoke({"tui", "--table", spec}, "", hooks).code, kExitUsage);
+  }
+  EXPECT_EQ(opened, 0);
   EXPECT_EQ(Invoke({"tui", "--table", "a=" + path_, "--table", "A=" + path_}, "", hooks).code,
             kExitUsage);
   EXPECT_EQ(Invoke({"tui", "--table", "a=" + path_ + ".missing"}, "", hooks).code, kExitIo);

@@ -257,6 +257,31 @@ TEST_F(TerminalTest, WorkspaceRequiresTwoTerminalsAndRestoresAfterQuit) {
   CheckRestored();
 }
 
+TEST_F(TerminalTest, ShowsBusyScreenBeforeRegistrationError) {
+  SetSize(10, 40);
+  auto opened = Terminal::Open(slave_, slave_);
+  ASSERT_TRUE(opened.ok()) << opened.status();
+  constexpr auto kKeys = "\033OR\r\021"sv;  // F3, submit an empty form, quit.
+  ASSERT_EQ(write(master_, kKeys.data(), kKeys.size()), Narrow<ssize_t>(kKeys.size()));
+  Workspace workspace("");
+  ASSERT_TRUE(RunWorkspace(**opened, workspace, false).ok());
+  ASSERT_TRUE((*opened)->Close().ok());
+  CheckRestored();
+
+  std::string output;
+  std::array<char, 1024> buffer{};
+  while (!output.ends_with("\033[?1049l")) {
+    const auto count = read(master_, buffer.data(), buffer.size());
+    ASSERT_GT(count, 0);
+    output.append(buffer.data(), Narrow<std::size_t>(count));
+  }
+  const auto busy = output.find("Opening Parquet tables...");
+  const auto error = output.find("--table expects");
+  ASSERT_NE(error, std::string::npos);
+  EXPECT_LT(output.find("Add Parquet table"), busy);
+  EXPECT_LT(busy, error);
+}
+
 TEST_F(TerminalTest, InterruptRestoresWithoutAnEventLoop) {
   EXPECT_EXIT(
       {

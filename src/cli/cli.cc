@@ -471,6 +471,9 @@ arrow::Result<std::size_t> TableSeparator(const std::string& spec) {
   if (eq == std::string::npos || eq == 0 || eq + 1 == spec.size()) {
     return arrow::Status::Invalid("--table expects NAME=PATH[,PATH...], got '", spec, "'");
   }
+  if (spec.find_first_not_of(',', eq + 1) == std::string::npos) {
+    return arrow::Status::Invalid("a Parquet table needs at least one file");
+  }
   return eq;
 }
 
@@ -561,7 +564,7 @@ std::vector<tui::Column> DescribeTable(const engine::Session& session, const std
   for (const auto& field : table->schema()->fields()) {
     auto logical = plan::FromArrow(*field->type());
     columns.push_back({.name = field->name(),
-                       .type = logical.ok() ? std::string(plan::ToString(*logical))
+                       .type = logical.ok() ? plan::ToString(*logical)
                                             : "unsupported(" + field->type()->ToString() + ")"});
   }
   return columns;

@@ -196,6 +196,20 @@ TEST(Workspace, ScrollInsideFirstEscapeKeepsSecondEscapeAndFollowingTextAligned)
   EXPECT_EQ(screen.cursor.value_or(Position{}).column, kSmall.columns - 1);
 }
 
+TEST(Workspace, F2RevealsSchemaFromMaximizedSqlAndResults) {
+  Workspace workspace("");
+  const auto key = [&](Key code) { EXPECT_TRUE(workspace.Handle({.key = code}, kWide)); };
+  const auto draw = [&] { return workspace.Draw(kWide, false).frame.Render(); };
+  for (const auto* heading : {"> SQL", "> Results"}) {
+    key(Key::kF4);
+    EXPECT_FALSE(draw().contains("No tables"));
+    key(Key::kF2);
+    EXPECT_TRUE(draw().contains("No tables"));
+    EXPECT_TRUE(draw().contains(heading));
+    key(Key::kTab);
+  }
+}
+
 TEST(Workspace, SchemaScrollsAndQuotesIdentifiers) {
   SchemaBrowser browser;
   EXPECT_FALSE(browser.Handle(Key::kEnter));

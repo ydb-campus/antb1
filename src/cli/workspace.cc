@@ -189,7 +189,7 @@ bool Workspace::Handle(const Event& event, Size size) {
           focus_ = maximized_ ? Pane::kSchema : Pane::kSql;
           break;
         }
-        sidebar_ = !sidebar_;
+        sidebar_ = maximized_ ? focus_ != Pane::kSchema : !sidebar_;
         maximized_ = false;
         if (!sidebar_ && focus_ == Pane::kSchema) {
           focus_ = Pane::kSql;
