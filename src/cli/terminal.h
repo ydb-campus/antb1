@@ -85,6 +85,14 @@ struct Label {
 // Measure and clip in terminal columns, escaping unsafe bytes before they reach the terminal.
 Label Clip(std::string_view text, int columns);
 
+// A viewport can start inside a wide character or an escaped byte. Skip the whole
+// item and pad the remaining cells so that all lines keep the same horizontal origin.
+struct ScrollOffset {
+  std::size_t bytes;
+  int padding;
+};
+ScrollOffset SkipColumns(std::string_view text, int columns);
+
 enum class Style { kPlain, kFocus, kMuted, kAccent, kLiteral, kIdentifier };
 
 // A frame starts blank. All positions are zero-based. Only this adapter constructs ANSI output.

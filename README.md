@@ -109,10 +109,10 @@ stdin with `-c -`, because pixi does not escape quotes in forwarded arguments. `
 output format and `--timing` prints the elapsed seconds as the last line on stderr. `antb1 bench` runs a query file
 and writes ClickBench's result JSON ([docs/benchmarks.md](docs/benchmarks.md)).
 
-Open the [interactive SQL editor](docs/sql-subset.md#interactive-sql-editor) with `pixi run antb1 tui` or load a
-file with `pixi run antb1 tui -f query.sql --table sales=sales.parquet`. Press F3 to add a table, Shift+Tab
-from the editor to browse the schema, and Enter on a name to insert it into SQL. F1 shows help and Ctrl+Q
-quits. Edits stay in memory. The editor does not save files or execute SQL.
+Open the [interactive SQL editor](docs/sql-subset.md#interactive-sql-editor) with `pixi run antb1 tui` or
+preload a file with `pixi run antb1 tui -f query.sql --table sales=sales.parquet`. F3 adds a table and
+Shift+Tab from the editor opens the visible schema browser. Press **F5** to run the selection or the whole
+buffer, Tab to browse results, and F9 to recall SQL. F1 shows help. Ctrl+Q quits and discards edits and history.
 
 Before opening a pull request, run:
 

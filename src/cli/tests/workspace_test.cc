@@ -265,6 +265,85 @@ TEST(Workspace, NarrowRegistrationKeepsFailedInputAndCanBeCancelled) {
   EXPECT_FALSE(workspace.Handle(Ctrl("q"), kSmall));
 }
 
+TEST(Workspace, SelectedErrorUsesBufferByteOffsetsAndDisplayCellCarets) {
+  Workspace workspace("draft\n界 SELECT * FROM absent\nunfinished");
+  const auto key = [&](Key code) { EXPECT_TRUE(workspace.Handle({.key = code}, kWide)); };
+  const auto draw = [&] { return workspace.Draw(kWide, false).frame.Render(); };
+  key(Key::kDown);
+  key(Key::kRight);
+  key(Key::kRight);
+  ASSERT_TRUE(workspace.Handle({.key = Key::kEnd, .shift = true}, kWide));
+  ASSERT_EQ(workspace.editor().selected(), "SELECT * FROM absent");
+  key(Key::kF5);
+  const auto output = draw();
+  EXPECT_TRUE(output.contains("bind error at line 2, column 19")) << output;
+  EXPECT_TRUE(output.contains("Selection  SELECT * FROM absent"));
+  EXPECT_TRUE(output.contains(std::string(17, ' ') + "^^^^^^"));
+  EXPECT_TRUE(output.contains("\033[4m!\033[0m"));
+  key(Key::kEscape);
+  EXPECT_FALSE(draw().contains("[stale]"));
+  key(Key::kBackspace);
+  EXPECT_TRUE(draw().contains("[stale]"));
+  EXPECT_FALSE(draw().contains("\033[4m!\033[0m"));
+  key(Key::kF9);
+  EXPECT_TRUE(draw().contains("SQL history"));
+  key(Key::kEnter);
+  EXPECT_EQ(workspace.editor().text(), "SELECT * FROM absent");
+  EXPECT_TRUE(draw().contains("[stale]"));
+  key(Key::kF5);
+  EXPECT_TRUE(draw().contains("bind error at line 1, column 15"));
+  EXPECT_FALSE(draw().contains("[stale]"));
+}
+
+TEST(Workspace, ScrolledDiagnosticKeepsCaretAlignedAcrossPartialWideCharacter) {
+  Workspace workspace("abc界SELECT * FROM absent -- a long comment");
+  const auto key = [&](Key code) { EXPECT_TRUE(workspace.Handle({.key = code}, kSmall)); };
+  for (int i = 0; i < 4; ++i) {
+    key(Key::kRight);
+  }
+  ASSERT_TRUE(workspace.Handle({.key = Key::kEnd, .shift = true}, kSmall));
+  key(Key::kF5);
+  key(Key::kTab);
+  const auto draw = [&] { return workspace.Draw(kSmall, false).frame.Render(); };
+  EXPECT_TRUE(draw().contains("bind error"));
+  key(Key::kRight);
+  // Four cells scrolled off the left, leaving one cell of 界 before the query.
+  const auto output = draw();
+  EXPECT_TRUE(output.contains("\033[8;3H\033[4mSELECT * FROM absent")) << output;
+  EXPECT_TRUE(output.contains("\033[9;2H\033[4m" + std::string(15, ' ') + "^^^^^^"));
+}
+
+TEST(Workspace, ResultsIgnoreEmptyViewportsAndResumeDrawing) {
+  Results results;
+  Frame frame(kSmall, false);
+  const auto blank = frame.Render();
+  results.Draw(frame, {}, {.rows = 0, .columns = 36});
+  EXPECT_EQ(frame.Render(), blank);
+  results.Fail(arrow::Status::Invalid("bad input"), "", 0, nullptr);
+  results.Draw(frame, {}, {.rows = 1, .columns = 0});
+  results.Draw(frame, {}, {.rows = -1, .columns = 36});
+  EXPECT_EQ(frame.Render(), blank);
+  results.Draw(frame, {}, kSmall);
+  EXPECT_TRUE(frame.Render().contains("bad input"));
+}
+
+TEST(Workspace, BusyMessageRespectsModalsAndMinimumSize) {
+  Workspace workspace("SELECT * FROM absent");
+  constexpr Size kTiny{.rows = 8, .columns = 36};
+  EXPECT_TRUE(workspace.BusyMessage(Key::kF5, kTiny).empty());
+  EXPECT_FALSE(workspace.BusyMessage(Key::kF5, kSmall).empty());
+  for (auto dialog : {Key::kF1, Key::kF3, Key::kF9}) {
+    ASSERT_TRUE(workspace.Handle({.key = dialog}, kSmall));
+    EXPECT_TRUE(workspace.BusyMessage(Key::kF5, kSmall).empty());
+    EXPECT_TRUE(workspace.Handle({.key = Key::kF5}, kSmall));
+    EXPECT_TRUE(workspace.Handle({.key = Key::kEscape}, kSmall));
+  }
+  EXPECT_TRUE(workspace.Draw(kSmall, false).frame.Render().contains("F5 Run SQL or selection"));
+  EXPECT_TRUE(workspace.Handle({.key = Key::kF4}, kSmall));
+  EXPECT_TRUE(workspace.Handle({.key = Key::kF5}, kSmall));
+  EXPECT_TRUE(workspace.Draw(kSmall, false).frame.Render().contains("bind error"));
+}
+
 TEST(Workspace, OnlyNonemptyNoColorDisablesColor) {
   EXPECT_FALSE(DisablesColor("TERM=xterm"));
   EXPECT_FALSE(DisablesColor("NO_COLOR="));

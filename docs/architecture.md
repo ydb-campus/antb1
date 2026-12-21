@@ -205,6 +205,10 @@ Responsibilities:
   selection and undo history in memory. The workspace creates one engine session inside the terminal lifetime.
   Startup and interactive registrations use the same Parquet registration helper as one-shot commands.
   The browser reads column names and logical types from the session catalog using the same helper as `schema`.
+  F5 submits a selection or the whole buffer synchronously via `Session::Execute`. The workspace translates
+  diagnostic spans to buffer offsets and keeps the last 100 distinct submissions in memory. It caches the
+  output of `engine::FormatResult` for scrolling and releases the owning `QueryResult` after formatting.
+  The editor revision and successful registrations determine when to mark output stale.
 
 `common` and `sql` never include Arrow, so the front end stays small, fast to build and easy to fuzz.
 

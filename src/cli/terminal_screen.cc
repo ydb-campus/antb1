@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <clocale>
 #include <cwchar>
 #include <format>
@@ -85,6 +86,16 @@ Label Clip(std::string_view text, int columns) {
   }
   label.bytes = size - text.size();
   return label;
+}
+
+ScrollOffset SkipColumns(std::string_view text, int columns) {
+  const auto hidden = Clip(text, columns);
+  if (hidden.columns == columns || hidden.bytes == text.size()) {
+    return {.bytes = hidden.bytes, .padding = 0};
+  }
+  const auto length = std::max<std::size_t>(1, Utf8SequenceLength(text, hidden.bytes));
+  const auto item = Clip(text.substr(hidden.bytes, length), 4);
+  return {.bytes = hidden.bytes + item.bytes, .padding = item.columns - (columns - hidden.columns)};
 }
 
 Frame::Frame(Size size, bool color)

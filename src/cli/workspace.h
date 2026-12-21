@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -10,6 +11,8 @@
 #include "antb1/cli/cli.h"
 
 #include "editor.h"
+#include "history.h"
+#include "results.h"
 #include "terminal.h"
 
 namespace antb1::engine {
@@ -55,16 +58,20 @@ struct Screen {
 class Workspace {
  public:
   explicit Workspace(std::string sql);
-  Workspace(std::string sql, std::unique_ptr<engine::Session> session);
+  Workspace(std::string sql, std::unique_ptr<engine::Session> session,
+            std::function<double()> seconds);
   ~Workspace();
   arrow::Status Register(const std::string& spec);
   bool registering() const { return registration_.has_value(); }
+  std::string_view BusyMessage(Key key, Size size) const;
   bool Handle(const Event& event, Size size);
   Screen Draw(Size size, bool color);
   const Editor& editor() const { return editor_; }
 
  private:
   enum class Pane { kSql, kResults, kSchema };
+  arrow::Status EnsureSession();
+  void Submit();
   bool Sidebar(Size size) const;
   void Cycle(Size size, bool backwards);
   Position DrawEditor(Frame& frame, int left, int width, int height);
@@ -73,6 +80,9 @@ class Workspace {
   Position DrawRegistration(const Editor& input, Frame& frame, Size size) const;
 
   std::unique_ptr<engine::Session> session_;
+  std::function<double()> seconds_;
+  History history_;
+  Results results_;
   SchemaBrowser browser_;
   std::optional<Editor> registration_;
   std::string error_;

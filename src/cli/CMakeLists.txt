@@ -13,6 +13,8 @@ antb1_add_module(
     editor_view.cc
     workspace.cc
     schema_browser.cc
+    history.cc
+    results.cc
   PUBLIC_DEPS common
   PRIVATE_DEPS engine
   PUBLIC_LIBS Arrow::arrow_${ANTB1_ARROW_LINKAGE}
@@ -44,7 +46,13 @@ endif()
 if(ANTB1_BUILD_TESTS)
   antb1_add_module_tests(
     cli
-    SOURCES tests/cli_test.cc tests/cpu_guard_test.cc tests/terminal_test.cc tests/workspace_test.cc cpu_guard.cc
+    SOURCES
+      tests/cli_test.cc
+      tests/cpu_guard_test.cc
+      tests/terminal_test.cc
+      tests/history_test.cc
+      tests/workspace_test.cc
+      cpu_guard.cc
     LIBS antb1::plan Parquet::parquet_${ANTB1_ARROW_LINKAGE}
   )
 endif()

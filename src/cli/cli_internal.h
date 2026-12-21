@@ -17,6 +17,7 @@
 namespace antb1::cli {
 
 class TraceOutput;
+double MonotonicSeconds();
 namespace tui {
 struct Column;
 }

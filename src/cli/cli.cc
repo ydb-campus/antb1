@@ -103,6 +103,10 @@ std::string VersionDetails() {
 
 }  // namespace
 
+double MonotonicSeconds() {
+  return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 std::string_view ErrorKind(const arrow::Status& status) {
   if (auto detail = plan::GetSqlError(status)) {
     switch (detail->kind()) {
@@ -340,10 +344,7 @@ void AddSessionOptions(CLI::App* cmd, Inputs& in) {
 // The real implementations of the hooks that `hooks` leaves empty.
 CliHooks WithDefaults(CliHooks hooks) {
   if (!hooks.seconds) {
-    hooks.seconds = [] {
-      return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch())
-          .count();
-    };
+    hooks.seconds = MonotonicSeconds;
   }
   if (!hooks.today) {
     hooks.today = [] {
@@ -594,8 +595,8 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
   app.require_subcommand(1);
   Inputs in;
 
-  auto* workspace =
-      app.add_subcommand("tui", "Edit SQL and browse Parquet schemas (F1 help, Ctrl+Q quit)");
+  auto* workspace = app.add_subcommand(
+      "tui", "Edit and run SQL over Parquet tables (F1 help, F5 run, Ctrl+Q quit)");
   auto* command = workspace->add_option("-c,--command", in.command,
                                         "Initial SQL text (stdin is reserved for keys)");
   workspace->add_option("-f,--file", in.file, "Load SQL from a file without modifying it")
@@ -723,7 +724,7 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
     }
     const auto status = h.workspace([&] -> arrow::Result<std::unique_ptr<tui::Workspace>> {
       ARROW_ASSIGN_OR_RAISE(auto session, engine::Session::Make(std::move(*settings)));
-      auto ui = std::make_unique<tui::Workspace>(std::move(initial), std::move(session));
+      auto ui = std::make_unique<tui::Workspace>(std::move(initial), std::move(session), h.seconds);
       for (const auto& spec : in.tables) {
         ARROW_RETURN_NOT_OK(ui->Register(spec));
       }
