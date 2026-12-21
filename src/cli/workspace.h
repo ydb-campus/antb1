@@ -11,6 +11,7 @@
 
 #include "antb1/cli/cli.h"
 
+#include "commands.h"
 #include "editor.h"
 #include "history.h"
 #include "results.h"
@@ -30,6 +31,7 @@ struct Column {
 class SchemaBrowser {
  public:
   void Add(std::string name, std::vector<Column> columns);
+  bool empty() const { return tables_.empty(); }
   std::optional<std::string> Handle(Key key);
   void Draw(Frame& frame, Size area, bool focused);
 
@@ -55,12 +57,18 @@ struct Screen {
   std::optional<Position> cursor;
 };
 
+struct InitialView {
+  bool addresses = false;
+  bool schema = false;
+  Tab tab = Tab::kResults;
+};
+
 // No terminal I/O in the controller. A resize changes the viewport, never the buffer or selection.
 class Workspace {
  public:
   explicit Workspace(std::string sql);
   Workspace(std::string sql, std::unique_ptr<engine::Session> session,
-            std::function<double()> seconds, bool addresses = false);
+            std::function<double()> seconds, InitialView view = {});
   ~Workspace();
   arrow::Status Register(const std::string& spec);
   bool registering() const { return registration_.has_value(); }
@@ -70,7 +78,7 @@ class Workspace {
   const Editor& editor() const { return editor_; }
 
  private:
-  enum class Pane { kSql, kOutput, kSchema };
+  bool HandleMenu(const Event& event, Size size);
   arrow::Status EnsureSession();
   Results& output() { return outputs_[active_]; }
   const Results& output() const { return outputs_[active_]; }
@@ -99,7 +107,7 @@ class Workspace {
   Pane focus_ = Pane::kSql;
   bool sidebar_ = true;
   bool maximized_ = false;
-  bool help_ = false;
+  std::optional<CommandMenu> menu_;
   std::size_t top_ = 0;
   int scroll_ = 0;
 };

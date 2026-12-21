@@ -376,6 +376,72 @@ TEST(Workspace, PlanErrorsAndSearchRespectSelectionAndModalInput) {
   EXPECT_FALSE(draw().contains("\033[4m!\033[0m"));
 }
 
+TEST(Workspace, PaletteFiltersNamesAndShortcutsAndDispatchesTheSelectedAction) {
+  Workspace ui("SELECT * FROM absent");
+  const auto key = [&](Key code) { EXPECT_TRUE(ui.Handle({.key = code}, kWide)); };
+  const auto draw = [&] { return ui.Draw(kWide, false).frame.Render(); };
+  const auto filter = [&](const std::string& value) {
+    EXPECT_TRUE(ui.Handle({.key = Key::kPaste, .text = value}, kWide));
+  };
+  ASSERT_TRUE(ui.Handle(Ctrl("p"), kWide));
+  EXPECT_TRUE(ui.Draw(kWide, false).cursor);
+  EXPECT_TRUE(draw().contains("Command palette"));
+  EXPECT_EQ(ui.BusyMessage(Key::kEnter, kWide), "Running SQL...");
+  key(Key::kDown);
+  EXPECT_EQ(ui.BusyMessage(Key::kEnter, kWide), "Planning SQL...");
+  key(Key::kUp);
+  filter("inspect cell");
+  EXPECT_TRUE(draw().contains("No matching commands"));
+  EXPECT_TRUE(ui.BusyMessage(Key::kEnter, kWide).empty());
+  key(Key::kEnter);
+  ASSERT_TRUE(ui.Handle(Ctrl("a"), kWide));
+  filter("LoGiCaL\r\n");
+  EXPECT_TRUE(draw().contains("Explain logical plan"));
+  EXPECT_TRUE(ui.BusyMessage(Key::kF5, kWide).empty());
+  key(Key::kF5);
+  EXPECT_EQ(ui.BusyMessage(Key::kEnter, kWide), "Planning SQL...");
+  key(Key::kEnter);
+  EXPECT_TRUE(draw().contains("bind error"));
+  ASSERT_TRUE(ui.Handle(Ctrl("p"), kWide));
+  filter("search");
+  key(Key::kEnter);
+  EXPECT_TRUE(draw().contains("Find /"));
+  key(Key::kEscape);
+  ASSERT_TRUE(ui.Handle(Ctrl("p"), kWide));
+  filter("ctrl+right");
+  EXPECT_TRUE(ui.BusyMessage(Key::kEnter, kWide).empty());
+  key(Key::kEnter);
+  EXPECT_TRUE(draw().contains("F8 Show physical plan"));
+  EXPECT_EQ(ui.editor().text(), "SELECT * FROM absent");
+}
+
+TEST(Workspace, HelpScrollsWithoutExecutingAndPaletteCanBeDismissedOrQuit) {
+  Workspace ui("draft");
+  const auto key = [&](Key code) { EXPECT_TRUE(ui.Handle({.key = code}, kSmall)); };
+  const auto draw = [&] { return ui.Draw(kSmall, false).frame.Render(); };
+  key(Key::kF1);
+  EXPECT_TRUE(draw().contains("Run SQL"));
+  EXPECT_FALSE(ui.Draw(kSmall, false).cursor);
+  key(Key::kPageDown);
+  EXPECT_TRUE(draw().contains("Maximize or restore"));
+  key(Key::kPageUp);
+  EXPECT_TRUE(draw().contains("Run SQL"));
+  key(Key::kEnd);
+  EXPECT_TRUE(draw().contains("Interrupt and exit"));
+  key(Key::kEnter);
+  EXPECT_TRUE(draw().contains("Shortcuts"));
+  ASSERT_TRUE(ui.Handle(Ctrl("p"), kSmall));
+  key(Key::kEnd);
+  EXPECT_TRUE(draw().contains("Quit workspace"));
+  key(Key::kHome);
+  EXPECT_TRUE(draw().contains("Run SQL"));
+  key(Key::kEscape);
+  EXPECT_TRUE(draw().contains("F5 Run SQL or selection"));
+  ASSERT_TRUE(ui.Handle(Ctrl("p"), kSmall));
+  key(Key::kEnd);
+  EXPECT_FALSE(ui.Handle({.key = Key::kEnter}, kSmall));
+}
+
 TEST(Workspace, BusyMessageRespectsModalsAndMinimumSize) {
   Workspace workspace("SELECT * FROM absent");
   constexpr Size kTiny{.rows = 8, .columns = 36};

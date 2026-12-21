@@ -101,8 +101,12 @@ void Results::MarkStale() {
   error_line_ = 0;
 }
 
+bool Results::has_cells() const {
+  return showing_grid() && grid_->num_rows() > 0 && grid_->num_columns() > 0;
+}
+
 std::string Results::SelectionLabel() const {
-  return grid_ && !settings_ ? grid_->SelectionLabel() : std::string{};
+  return showing_grid() ? grid_->SelectionLabel() : std::string{};
 }
 
 std::string Results::Title(std::string_view name, int width) const {
@@ -111,7 +115,7 @@ std::string Results::Title(std::string_view name, int width) const {
     if (stale_) {
       title += " [stale]";
     }
-    if (grid_ && !text_.empty()) {
+    if (has_settings()) {
       title += settings_ ? " [D Grid]" : " [D Settings]";
     }
     title += selection_ ? "  Selection  " : "  ";
@@ -131,7 +135,7 @@ void Results::Draw(Frame& frame, Position origin, Size area, bool focused) {
       return;
     }
   }
-  if (grid_ && !settings_) {
+  if (showing_grid()) {
     grid_->Draw(frame, origin, area, focused);
   } else {
     text_.Draw(frame, origin, area, failed_ ? Style::kLiteral : Style::kPlain);
@@ -139,10 +143,10 @@ void Results::Draw(Frame& frame, Position origin, Size area, bool focused) {
 }
 
 std::optional<CellView> Results::Handle(const Event& event) {
-  if (grid_ && !searching() && !text_.empty() && event.key == Key::kText &&
+  if (has_settings() && !searching() && event.key == Key::kText &&
       (event.text == "d" || event.text == "D")) {
     settings_ = !settings_;
-  } else if (grid_ && !settings_) {
+  } else if (showing_grid()) {
     if (event.key == Key::kEnter) {
       return grid_->Inspect();
     }

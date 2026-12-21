@@ -11,6 +11,7 @@ antb1_add_module(
     terminal_screen.cc
     editor.cc
     editor_view.cc
+    commands.cc
     workspace.cc
     schema_browser.cc
     history.cc

@@ -69,23 +69,7 @@ void Put(Frame& frame, int row, int column, std::string_view value, Style style 
   frame.Put({.row = row, .column = column}, value, style);
 }
 
-void Help(Frame& frame, Size size) {
-  constexpr std::array kLines{
-      "SQL workspace   /   Shortcuts",     "F5 Run selection or buffer",
-      "F6 Explain    F8 Physical plan",    "F7 Analyze (runs and drops rows)",
-      "Ctrl+Left/Right Switch output",     "/ Find   n Next   N Previous",
-      "F9 History     Enter recalls",      "Tab / Shift+Tab    Cycle panes",
-      "F2 Schema  F3 Add  F4 Maximize",    "Results: arrows, PgUp/Dn, Home/End",
-      "Enter View cell    Esc Back",       "Schema: arrows, Enter inserts",
-      "Shift selects   Ctrl+A Select all", "Ctrl+Z Undo    Ctrl+Y Redo",
-      "Enter New line   Ctrl+T Indent",    "Ctrl+C Interrupt and exit",
-      "Ctrl+Home/End First/last cell",     "D  Toggle reported settings",
-  };
-  for (int i = 0; i < std::min(size.rows - 1, Narrow<int>(kLines.size())); ++i) {
-    Put(frame, i, 1, kLines[Narrow<std::size_t>(i)], i == 0 ? Style::kAccent : Style::kPlain);
-  }
-  Put(frame, size.rows - 1, 1, "Esc  Return     Ctrl+Q  Quit", Style::kFocus);
-}
+bool PaletteKey(const Event& event) { return event.key == Key::kControl && event.text == "p"; }
 
 arrow::Status Busy(const Terminal& terminal, bool color, std::string_view message) {
   Frame frame(terminal.size(), color);
@@ -132,17 +116,30 @@ arrow::Status RunWorkspace(Terminal& terminal, Workspace& workspace, bool color)
 Workspace::Workspace(std::string sql) : Workspace(std::move(sql), nullptr, MonotonicSeconds) {}
 
 Workspace::Workspace(std::string sql, std::unique_ptr<engine::Session> session,
-                     std::function<double()> seconds, bool addresses)
+                     std::function<double()> seconds, InitialView view)
     : session_(std::move(session)),
       seconds_(std::move(seconds)),
-      addresses_(addresses),
-      editor_(std::move(sql)) {}
+      addresses_(view.addresses),
+      editor_(std::move(sql)) {
+  active_ = Narrow<std::size_t>(std::ranges::find(kTabs, view.tab, &TabSpec::tab) - kTabs.begin());
+  if (view.schema) {
+    focus_ = Pane::kSchema;
+    registration_.emplace("");
+  }
+}
 
 Workspace::~Workspace() = default;
 
 std::string_view Workspace::BusyMessage(Key key, Size size) const {
-  if (!Fits(size) || help_ || cell_ || history_.active() || output().searching()) {
+  if (!Fits(size) || cell_ || history_.active() || output().searching()) {
     return {};
+  }
+  if (menu_) {
+    const auto* command = menu_->selected();
+    if (key != Key::kEnter || command == nullptr) {
+      return {};
+    }
+    key = command->event.key;
   }
   if (registration_) {
     return key == Key::kEnter ? kOpening : std::string_view{};
@@ -216,6 +213,9 @@ arrow::Status Workspace::Register(const std::string& spec) {
 void Workspace::EditRegistration(Editor& input, const Event& event, Size size) {
   if (event.key == Key::kEscape) {
     registration_.reset();
+    if (focus_ == Pane::kSchema && !Sidebar(size)) {
+      maximized_ = true;
+    }
     return;
   }
   if (!Fits(size) || event.key == Key::kResize) {
@@ -238,24 +238,12 @@ void Workspace::EditRegistration(Editor& input, const Event& event, Size size) {
     return;
   }
   error_.clear();
-  input.Handle(event);
+  input.HandleInput(event);
 }
 
 Position Workspace::DrawRegistration(const Editor& input, Frame& frame, Size size) const {
   Put(frame, 1, 1, " Add Parquet table ", Style::kFocus);
   Put(frame, 3, 1, "NAME=PATH[,PATH|GLOB...]", Style::kMuted);
-  const auto text = input.text();
-  const int column = input.Column();
-  const auto hidden = Clip(text, std::max(0, column - size.columns + 7));
-  const auto visible = text.substr(hidden.bytes);
-  Put(frame, 4, 0, "> ", Style::kAccent);
-  Put(frame, 4, 2, visible);
-  const auto range = input.selection();
-  const auto first = std::max(range.start(), hidden.bytes);
-  if (first < range.end()) {
-    const int x = 2 + Clip(text.substr(hidden.bytes, first - hidden.bytes), size.columns).columns;
-    Put(frame, 4, x, text.substr(first, range.end() - first), Style::kFocus);
-  }
   if (error_.empty()) {
     Put(frame, 6, 1, "Example: sales=./sales*.parquet", Style::kMuted);
   } else {
@@ -267,7 +255,7 @@ Position Workspace::DrawRegistration(const Editor& input, Frame& frame, Size siz
     }
   }
   Put(frame, size.rows - 1, 0, " Enter Add   Esc Cancel   ^Q Quit", Style::kFocus);
-  return {.row = 4, .column = 2 + (column - hidden.columns)};
+  return input.DrawInput(frame, 4, size.columns, "> ");
 }
 
 bool Workspace::Sidebar(Size size) const { return sidebar_ && size.columns >= kSidebarWidth; }
@@ -282,11 +270,43 @@ void Workspace::Cycle(Size size, bool backwards) {
   }
 }
 
+bool Workspace::HandleMenu(const Event& event, Size size) {
+  if (event.key == Key::kEscape) {
+    menu_.reset();
+  } else if (event.key == Key::kF1 || PaletteKey(event)) {
+    const bool help = event.key == Key::kF1;
+    if (menu_ && menu_->help() == help) {
+      menu_.reset();
+    } else if (Fits(size)) {
+      menu_.emplace(help ? CommandMenu::Mode::kHelp : CommandMenu::Mode::kPalette, output(),
+                    !browser_.empty());
+    }
+  } else if (menu_ && Fits(size)) {
+    if (event.key != Key::kEnter) {
+      menu_->Handle(event);
+    } else if (const auto* selected = menu_->selected(); selected != nullptr) {
+      const auto command = *selected;
+      menu_.reset();
+      if (command.target) {
+        focus_ = *command.target;
+        if (focus_ == Pane::kSchema) {
+          sidebar_ = true;
+          maximized_ = !Sidebar(size);
+        }
+      }
+      // Reuse shortcut dispatch, including revision tracking, history and quit.
+      return Handle(command.event, size);
+    }
+  }
+  return true;
+}
+
 bool Workspace::Handle(const Event& event, Size size) {
   if (event.key == Key::kEndOfInput || (event.key == Key::kControl && event.text == "q")) {
     return false;
   }
-  if (event.key == Key::kResize && !maximized_ && !Sidebar(size) && focus_ == Pane::kSchema) {
+  if (event.key == Key::kResize && !registration_ && !maximized_ && !Sidebar(size) &&
+      focus_ == Pane::kSchema) {
     focus_ = Pane::kSql;
   }
   const auto revision = editor_.revision();
@@ -310,12 +330,8 @@ bool Workspace::Handle(const Event& event, Size size) {
     }
   } else if (registration_) {
     EditRegistration(*registration_, event, size);
-  } else if (event.key == Key::kF1) {
-    help_ = !help_;
-  } else if (help_) {
-    if (event.key == Key::kEscape) {
-      help_ = false;
-    }
+  } else if (menu_ || event.key == Key::kF1 || PaletteKey(event)) {
+    return HandleMenu(event, size);
   } else if (event.key == Key::kEscape) {
     if (focus_ == Pane::kSql && !maximized_) {
       editor_.Handle(event);
@@ -419,12 +435,12 @@ void Workspace::DrawTabs(Frame& frame, Size size, std::string_view selected) con
 Screen Workspace::Draw(Size size, bool color) {
   Screen screen{.frame = Frame(size, color)};
   auto& frame = screen.frame;
-  if (help_) {
-    Help(frame, size);
-    return screen;
-  }
   if (!Fits(size)) {
     Put(frame, 0, 0, "Resize to 36 x 10   Ctrl+Q quit", Style::kFocus);
+    return screen;
+  }
+  if (menu_) {
+    screen.cursor = menu_->Draw(frame, size);
     return screen;
   }
   if (cell_) {
@@ -499,8 +515,8 @@ Screen Workspace::Draw(Size size, bool color) {
   } else {
     Put(frame, size.rows - 1, 0,
         size.columns < kSidebarWidth
-            ? " F1 Help  F5 Run  F9 History ^Q Quit"
-            : " F1 Help  F2 Schema  F3 Add  F4 Max  F5 Run  F9 History  Tab Focus ^Q Quit",
+            ? " F1 Help  ^P Menu  F5 Run  ^Q Quit"
+            : " F1 Help  ^P Commands  F2 Schema  F3 Add  F4 Max  F9 History  ^Q Quit",
         Style::kFocus);
   }
   return screen;

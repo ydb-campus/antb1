@@ -121,6 +121,23 @@ struct Painter {
 };
 }  // namespace
 
+Position Editor::DrawInput(Frame& frame, int row, int width, std::string_view prompt) const {
+  const int left = std::min(width - 1, Clip(prompt, width).columns);
+  frame.Put({.row = row, .column = 0}, prompt, Style::kAccent);
+  const int column = Column();
+  const int scroll = std::max(0, column - (width - left - 1));
+  const auto hidden = SkipColumns(text(), scroll);
+  frame.Put({.row = row, .column = left + hidden.padding}, text().substr(hidden.bytes));
+  const auto first = std::max(selection_.start(), hidden.bytes);
+  if (first < selection_.end()) {
+    const auto prefix = text().substr(hidden.bytes, first - hidden.bytes);
+    const int x = left + hidden.padding + Clip(prefix, width).columns;
+    frame.Put({.row = row, .column = x}, text().substr(first, selection_.end() - first),
+              Style::kFocus);
+  }
+  return {.row = row, .column = left + (column - scroll)};
+}
+
 Position Workspace::DrawEditor(Frame& frame, int left, int width, int height) {
   const auto sql = editor_.text();
   const auto line =

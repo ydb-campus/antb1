@@ -136,6 +136,14 @@ void Editor::Control(std::string_view key) {
   }
 }
 
+void Editor::HandleInput(const Event& event) {
+  if (event.key == Key::kPaste || event.key == Key::kText) {
+    Replace(selection_, event.text.substr(0, event.text.find_first_of("\r\n")));
+  } else if (event.key != Key::kEnter) {
+    Handle(event);
+  }
+}
+
 void Editor::Handle(const Event& event) {
   const auto cursor = selection_.cursor;
   const bool selected = selection_.anchor != cursor;

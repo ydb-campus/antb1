@@ -175,6 +175,48 @@ class TerminalTest : public testing::Test {
       output.append(buffer.data(), Narrow<std::size_t>(count));
     }
   }
+  CliHooks ConsoleWithKeys(std::string_view keys, std::string_view paste = {}) const {
+    auto hooks = Console(slave_, slave_, "xterm", false);
+    hooks.workspace = [this, keys, paste, launch = hooks.workspace](const WorkspaceFactory& start) {
+      return launch([&] -> arrow::Result<std::unique_ptr<Workspace>> {
+        ARROW_ASSIGN_OR_RAISE(auto ui, start());
+        // Only one full frame fits in the macOS PTY while the test waits for RunCli.
+        // Seed the editor before that draw and let Read detect any resize before the keys.
+        SetSize(10, 36);
+        if (!paste.empty()) {
+          EXPECT_TRUE(ui->Handle({.key = Key::kPaste, .text = std::string(paste)},
+                                 {.rows = 10, .columns = 36}));
+        }
+        if (write(master_, keys.data(), keys.size()) != Narrow<ssize_t>(keys.size())) {
+          return arrow::Status::IOError("cannot queue workspace keys");
+        }
+        return ui;
+      });
+    };
+    return hooks;
+  }
+  void CheckF5Interrupt(const std::vector<std::string>& args, std::string_view paste = {}) const {
+    SetSize(10, 36);
+    // Ctrl+Q prevents a stalled test if F5 is ignored.
+    auto hooks = ConsoleWithKeys("\033[15~\021", paste);
+    // Interrupt when Execute returns the bind error, before control returns to the event loop.
+    hooks.seconds = [calls = 0] mutable {
+      if (++calls == 2) {
+        std::raise(SIGINT);
+      }
+      return 0.0;
+    };
+    std::istringstream in;
+    std::ostringstream out;
+    std::ostringstream err;
+    ASSERT_EXIT(_exit(RunCli(args, in, out, err, hooks)), testing::ExitedWithCode(130), "");
+    CheckRestored();
+    std::string output;
+    ReadScreens(output);
+    const auto busy = output.find("Running SQL...");
+    ASSERT_NE(busy, std::string::npos);
+    EXPECT_LT(output.find("missing"), busy);
+  }
   void TearDown() override {
     if (slave_ >= 0) {
       close(slave_);
@@ -268,6 +310,58 @@ TEST_F(TerminalTest, WorkspaceRequiresTwoTerminalsAndRestoresAfterQuit) {
   CheckRestored();
 }
 
+TEST_F(TerminalTest, RedirectionAndUnusableTermPreserveNoninteractiveCommands) {
+  std::array<int, 2> ends{};
+  ASSERT_EQ(pipe(ends.data()), 0);
+  const std::array consoles{
+      Console(ends[0], slave_, "xterm", false), Console(slave_, ends[1], "xterm", false),
+      Console(slave_, slave_, "", false), Console(slave_, slave_, "dumb", false)};
+  close(ends[0]);
+  close(ends[1]);
+  for (const auto& hooks : consoles) {
+    ASSERT_FALSE(hooks.workspace);
+    const auto check = [&](const std::vector<std::string>& args, int code,
+                           std::string_view diagnostic) {
+      std::istringstream in("unused");
+      std::ostringstream out;
+      std::ostringstream err;
+      EXPECT_EQ(RunCli(args, in, out, err, hooks), code) << err.str();
+      EXPECT_TRUE(out.str().empty());
+      EXPECT_EQ(in.peek(), 'u');
+      if (diagnostic.empty()) {
+        EXPECT_TRUE(err.str().empty());
+      } else {
+        EXPECT_TRUE(err.str().contains(diagnostic)) << err.str();
+      }
+    };
+    check({"antb1"}, kExitUsage, "subcommand");
+    check({"antb1", "query", "--threads", "1"}, kExitUsage, "pass exactly one of");
+    check({"antb1", "explain", "--threads", "1"}, kExitUsage, "pass exactly one of");
+    check({"antb1", "schema"}, kExitOk, "");
+    check({"antb1", "tui", "--threads", "1"}, kExitUsage, "interactive terminal");
+  }
+  CheckRestored();
+}
+
+TEST_F(TerminalTest, AutomaticPhysicalPlanSurvivesResizeAndRestoresOnQuit) {
+  SetSize(5, 20);
+  const auto hooks = ConsoleWithKeys("\021");
+  const std::vector<std::string> args{"antb1", "explain", "--physical", "--threads", "1"};
+  std::istringstream in;
+  std::ostringstream out;
+  std::ostringstream err;
+  ASSERT_EQ(RunCli(args, in, out, err, hooks), kExitOk) << err.str();
+  EXPECT_TRUE(out.str().empty());
+  EXPECT_TRUE(err.str().empty());
+  CheckRestored();
+  std::string screens;
+  ReadScreens(screens);
+  const auto hint = screens.find("F8 Show physical plan");
+  ASSERT_NE(hint, std::string::npos);
+  EXPECT_LT(screens.find("Resize to 36 x 10"), hint);
+  EXPECT_FALSE(screens.contains("Building physical plan..."));
+}
+
 TEST_F(TerminalTest, ShowsBusyScreenBeforeRegistrationError) {
   SetSize(10, 40);
   auto opened = Terminal::Open(slave_, slave_);
@@ -289,36 +383,11 @@ TEST_F(TerminalTest, ShowsBusyScreenBeforeRegistrationError) {
 }
 
 TEST_F(TerminalTest, InterruptDuringF5RestoresAfterBusyScreen) {
-  SetSize(10, 40);
-  auto hooks = Console(slave_, slave_, "xterm", false);
-  const auto launch = hooks.workspace;
-  hooks.workspace = [&](const WorkspaceFactory& start) {
-    return launch([&] -> arrow::Result<std::unique_ptr<Workspace>> {
-      // Queue F5 after raw mode is active. Ctrl+Q prevents a stalled test if F5 is ignored.
-      constexpr auto kKeys = "\033[15~\021"sv;
-      if (write(master_, kKeys.data(), kKeys.size()) != Narrow<ssize_t>(kKeys.size())) {
-        return arrow::Status::IOError("cannot submit SQL");
-      }
-      return start();
-    });
-  };
-  // Interrupt when Execute returns the bind error, before control returns to the event loop.
-  hooks.seconds = [calls = 0] mutable {
-    if (++calls == 2) {
-      std::raise(SIGINT);
-    }
-    return 0.0;
-  };
-  const std::vector<std::string> args{"antb1",     "tui", "-c", "SELECT * FROM missing",
-                                      "--threads", "1"};
-  std::istringstream in;
-  std::ostringstream out;
-  std::ostringstream err;
-  ASSERT_EXIT(_exit(RunCli(args, in, out, err, hooks)), testing::ExitedWithCode(130), "");
-  CheckRestored();
-  std::string output;
-  ReadScreens(output);
-  EXPECT_TRUE(output.contains("Running SQL..."));
+  CheckF5Interrupt({"antb1", "tui", "-c", "SELECT * FROM missing", "--threads", "1"});
+}
+
+TEST_F(TerminalTest, AutomaticQueryAcceptsPastedSqlAndRestoresOnInterrupt) {
+  CheckF5Interrupt({"antb1", "query", "--threads", "1"}, "SELECT * FROM missing");
 }
 
 TEST_F(TerminalTest, InterruptRestoresWithoutAnEventLoop) {

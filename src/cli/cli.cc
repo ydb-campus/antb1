@@ -428,8 +428,19 @@ arrow::Result<std::string> ReadSqlFile(const std::string& path) {
   return std::string(std::istreambuf_iterator<char>(file), {});
 }
 
-arrow::Result<std::string> ReadSql(const Inputs& in, std::istream& stdin_stream) {
-  if (in.command.empty() == in.file.empty()) {
+enum class SqlSource { kNone, kCommand, kFile, kConflict };
+
+// An explicitly empty option is still a request for one-shot execution.
+SqlSource Source(const CLI::App& command) {
+  const bool file = command.count("--file") != 0;
+  if (command.count("--command") != 0) {
+    return file ? SqlSource::kConflict : SqlSource::kCommand;
+  }
+  return file ? SqlSource::kFile : SqlSource::kNone;
+}
+
+arrow::Result<std::string> ReadSql(const Inputs& in, SqlSource source, std::istream& stdin_stream) {
+  if (source == SqlSource::kConflict || (in.command.empty() && in.file.empty())) {
     return arrow::Status::Invalid("pass exactly one of -c SQL, -c - (stdin) or -f FILE");
   }
   if (in.command == "-") {
@@ -591,12 +602,21 @@ int ExitCodeFor(const arrow::Status& status) {
 int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostream& out,
            std::ostream& err, const CliHooks& hooks) {
   const CliHooks h = WithDefaults(hooks);
-  CLI::App app{"antb1: experimental SQL engine over Parquet files", "antb1"};
-  app.require_subcommand(1);
+  CLI::App app{
+      "antb1: experimental SQL engine over Parquet files. Run without arguments in a "
+      "terminal to open the SQL workspace.",
+      "antb1"};
+  const bool bare = args.size() == 1 && h.workspace;
+  if (!bare) {
+    app.require_subcommand(1);
+  }
   Inputs in;
 
   auto* workspace = app.add_subcommand(
-      "tui", "Edit and run SQL over Parquet tables (F1 help, F5 run, Ctrl+Q quit)");
+      "tui", "Open the SQL workspace (F1 help, Ctrl+P commands, F5 run, Ctrl+Q quit)");
+  workspace->footer(
+      "F6 shows the logical plan, F8 the physical plan. F7 runs with profiling. "
+      "Ctrl+Left/Right switches cached tabs. Initial SQL is never run automatically.");
   auto* command = workspace->add_option("-c,--command", in.command,
                                         "Initial SQL text (stdin is reserved for keys)");
   workspace->add_option("-f,--file", in.file, "Load SQL from a file without modifying it")
@@ -608,6 +628,9 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
                       "Show private operator addresses on logical plans");
 
   auto* query = app.add_subcommand("query", "Run a query and print the result");
+  query->footer(
+      "In a terminal, omit both -c and -f to open the workspace on Results. "
+      "Output format, timing and trace options require SQL.");
   AddSqlOptions(query, in);
   AddTableOptions(query, in);
   query->add_option("--format", in.format, "Output format")
@@ -621,6 +644,9 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
       "Print the logical plan of a query; with --physical, the physical plan it would run; with "
       "--analyze, run it and print its profiled physical plan");
   AddSqlOptions(explain, in);
+  explain->footer(
+      "In a terminal, omit both -c and -f to open the corresponding plan tab. "
+      "Output format and trace options require SQL.");
   AddTableOptions(explain, in);
   auto* analyze = explain->add_flag(
       "--analyze", in.analyze,
@@ -642,6 +668,7 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
   AddTraceOptions(explain, in);
 
   auto* schema = app.add_subcommand("schema", "Print the columns of the registered tables");
+  schema->footer("In a terminal, omit --table to open the workspace registration form.");
   AddTableOptions(schema, in);
 
   auto* bench = app.add_subcommand(
@@ -696,14 +723,33 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
     return code == 0 ? kExitOk : kExitUsage;
   }
 
-  if (workspace->parsed()) {
-    if (app.get_subcommands().size() != 1 || in.command == "-") {
+  if (explain->parsed() && !in.analyze &&
+      (!in.knobs.empty() || explain->count("--knobs-strict") != 0)) {
+    if (const auto status = ValidateExplainKnobs(in); !status.ok()) {
+      ReportError(status, "", in.profile_format == "json", err, "usage");
+      return kExitUsage;
+    }
+  }
+
+  const auto* sql_cmd = explain->parsed() ? explain : query;
+  const auto source = Source(*sql_cmd);
+  const bool missing_sql = (query->parsed() || explain->parsed()) && source == SqlSource::kNone;
+  const bool missing_tables = schema->parsed() && schema->count("--table") == 0;
+  if (workspace->parsed() || bare || (h.workspace && (missing_sql || missing_tables))) {
+    if ((!bare && app.get_subcommands().size() != 1) || in.command == "-") {
       err << "antb1: usage error: tui requires a single command and reserves stdin for keys\n";
       return kExitUsage;
     }
     if (!h.workspace) {
       err << "antb1: usage error: tui requires an interactive terminal on stdin and stdout and a "
              "usable TERM\n";
+      return kExitUsage;
+    }
+    // All trace options require --trace. Check presence even for explicit defaults
+    // such as --format table or --timing=false, before opening a file or terminal.
+    if (missing_sql && (sql_cmd->count("--format") != 0 || query->count("--timing") != 0 ||
+                        sql_cmd->count("--trace") != 0)) {
+      err << "antb1: usage error: format, timing and trace options require -c or -f\n";
       return kExitUsage;
     }
     std::string initial = std::move(in.command);
@@ -724,10 +770,19 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
       ReportError(settings.status(), "", false, err, "usage");
       return kExitUsage;
     }
+    tui::InitialView view{.addresses = in.addresses, .schema = missing_tables};
+    if (explain->parsed()) {
+      view.tab = tui::Tab::kExplain;
+      if (in.analyze) {
+        view.tab = tui::Tab::kAnalyze;
+      } else if (in.physical) {
+        view.tab = tui::Tab::kPhysical;
+      }
+    }
     const auto status = h.workspace([&] -> arrow::Result<std::unique_ptr<tui::Workspace>> {
       ARROW_ASSIGN_OR_RAISE(auto session, engine::Session::Make(std::move(*settings)));
-      auto ui = std::make_unique<tui::Workspace>(std::move(initial), std::move(session), h.seconds,
-                                                 in.addresses);
+      auto ui =
+          std::make_unique<tui::Workspace>(std::move(initial), std::move(session), h.seconds, view);
       for (const auto& spec : in.tables) {
         ARROW_RETURN_NOT_OK(ui->Register(spec));
       }
@@ -747,14 +802,6 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
   }
   if (explain->parsed() && in.analyze) {
     in.format = in.profile_format;  // errors as JSON with --format json, as `query` prints them
-  }
-
-  if (explain->parsed() && !in.analyze &&
-      (!in.knobs.empty() || explain->count("--knobs-strict") != 0)) {
-    if (const auto status = ValidateExplainKnobs(in); !status.ok()) {
-      ReportError(status, "", in.profile_format == "json", err, "usage");
-      return kExitUsage;
-    }
   }
 
   in.trace.options.workload = bench->parsed();
@@ -788,7 +835,7 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
   const double start = h.seconds();
   std::string sql;
   if (!schema->parsed() && !bench->parsed()) {
-    auto text = ReadSql(in, in_stream);
+    auto text = ReadSql(in, source, in_stream);
     if (!text.ok()) {
       const bool io = text.status().IsIOError();
       ReportError(text.status(), "", in.format == "json", err, io ? "io" : "usage");

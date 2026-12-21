@@ -1134,6 +1134,34 @@ TEST_F(CliTest, WorkspaceRunsOnlyTheSelectionAndRecallsWithoutExecution) {
   EXPECT_TRUE(result.err.empty());
 }
 
+TEST_F(CliTest, WorkspacePaletteTargetsGridSchemaAndEditorFromOtherPanes) {
+  using tui::Key;
+  constexpr tui::Size kSmall{.rows = 10, .columns = 36};
+  tui::Workspace ui("SELECT EventDate FROM t");
+  ASSERT_TRUE(ui.Register("t=" + path_).ok());
+  const auto run = [&](const std::string& name) {
+    EXPECT_TRUE(ui.Handle({.key = Key::kControl, .text = "p", .control = true}, kSmall));
+    EXPECT_TRUE(ui.Handle({.key = Key::kPaste, .text = name}, kSmall));
+    EXPECT_TRUE(ui.Handle({.key = Key::kEnter}, kSmall));
+  };
+  run("f5");
+  run("last cell");
+  run("inspect");
+  EXPECT_TRUE(ui.Draw(kSmall, false).frame.Render().contains("Row 3  Col 1"));
+  ASSERT_TRUE(ui.Handle({.key = Key::kEscape}, kSmall));
+  run("insert identifier");
+  EXPECT_TRUE(ui.editor().text().starts_with("\"t\""));
+  run("undo");
+  EXPECT_EQ(ui.editor().text(), "SELECT EventDate FROM t");
+  run("select all");
+  EXPECT_EQ(ui.editor().selected(), ui.editor().text());
+  ASSERT_TRUE(ui.Handle({.key = Key::kPaste, .text = "SELECT EventDate FROM t LIMIT 0"}, kSmall));
+  run("f5");
+  EXPECT_TRUE(ui.Draw(kSmall, false).frame.Render().contains("0 rows"));
+  run("inspect");
+  EXPECT_TRUE(ui.Draw(kSmall, false).frame.Render().contains("No matching commands"));
+}
+
 TEST_F(CliTest, WorkspaceScrollsGridAndResetsOnNewSubmission) {
   using tui::Key;
   constexpr tui::Size kSmall{.rows = 10, .columns = 36};
@@ -1420,6 +1448,167 @@ TEST_F(CliTest, WorkspaceRejectsInvalidStartupTablesAndOptions) {
   EXPECT_EQ(opened, 2);  // Only duplicate and missing files require opening the session.
 }
 
+TEST_F(CliTest, WorkspaceStartsOnTheRequestedTabOnlyWhenSqlIsAbsent) {
+  constexpr tui::Size kWide{.rows = 24, .columns = 120};
+  std::string screen;
+  CliHooks hooks;
+  hooks.workspace = [&](const WorkspaceFactory& start) -> arrow::Status {
+    ARROW_ASSIGN_OR_RAISE(auto ui, start());
+    EXPECT_TRUE(ui->editor().text().empty());
+    screen = ui->Draw(kWide, false).frame.Render();
+    if (ui->registering()) {
+      EXPECT_TRUE(ui->Handle({.key = tui::Key::kEscape}, kWide));
+      EXPECT_TRUE(ui->Draw(kWide, false).frame.Render().contains("> Schema"));
+    }
+    return arrow::Status::OK();
+  };
+  const auto launch = [&](std::vector<std::string> args, std::string_view hint) {
+    screen.clear();
+    const auto run = Invoke(std::move(args), "reserved for keys", hooks);
+    EXPECT_EQ(run.code, kExitOk) << run.err;
+    EXPECT_TRUE(run.out.empty());
+    EXPECT_TRUE(run.err.empty());
+    EXPECT_TRUE(screen.contains(hint)) << screen;
+  };
+  launch({}, "F5 Run SQL or selection");
+  launch({"tui"}, "F5 Run SQL or selection");
+  launch({"query"}, "F5 Run SQL or selection");
+  launch({"explain"}, "F6 Show logical plan");
+  launch({"explain", "--physical"}, "F8 Show physical plan");
+  launch({"explain", "--analyze"}, "F7 Run SQL and show profile");
+  launch({"schema"}, "Add Parquet table");
+}
+
+TEST_F(CliTest, WorkspaceAutomaticEntryKeepsTablesAndSessionOptions) {
+  using tui::Key;
+  constexpr tui::Size kWide{.rows = 30, .columns = 200};
+  CliHooks hooks;
+  hooks.workspace = [&](const WorkspaceFactory& start) -> arrow::Status {
+    ARROW_ASSIGN_OR_RAISE(auto ui, start());
+    const auto draw = [&] { return ui->Draw(kWide, false).frame.Render(); };
+    EXPECT_TRUE(draw().contains("F6 Show logical plan"));
+    EXPECT_TRUE(draw().contains("DATE"));
+    EXPECT_TRUE(ui->Handle({.key = Key::kPaste, .text = "SELECT COUNT(*) FROM t"}, kWide));
+    EXPECT_TRUE(ui->Handle({.key = Key::kF6}, kWide));
+    const auto logical = draw();
+    EXPECT_TRUE(logical.contains("[address="));
+    EXPECT_TRUE(logical.contains("Aggregate"));
+    EXPECT_FALSE(logical.contains("RowCount table="));
+    EXPECT_TRUE(ui->Handle({.key = Key::kF8}, kWide));
+    EXPECT_FALSE(draw().contains("[address="));
+    return arrow::Status::OK();
+  };
+  auto run = Invoke({"explain", "--addresses", "--threads", "1", "--table", "t=" + path_,
+                     "--column-type", "EventDate=DATE", "--set", "metadata_count=off",
+                     "--join-order", "greedy", "--batch-size", "2"},
+                    "", hooks);
+  EXPECT_EQ(run.code, kExitOk) << run.err;
+  hooks.workspace = [&](const WorkspaceFactory& start) -> arrow::Status {
+    ARROW_ASSIGN_OR_RAISE(auto ui, start());
+    EXPECT_TRUE(ui->Handle({.key = Key::kPaste, .text = "SELECT COUNT(*) FROM t"}, kWide));
+    EXPECT_TRUE(ui->Handle({.key = Key::kF5}, kWide));
+    EXPECT_TRUE(ui->Draw(kWide, false).frame.Render().contains("memory error"));
+    return arrow::Status::OK();
+  };
+  run = Invoke({"query", "--threads", "1", "--memory-limit", "1", "--table", "t=" + path_}, "",
+               hooks);
+  EXPECT_EQ(run.code, kExitOk) << run.err;
+}
+
+TEST_F(CliTest, WorkspaceHookDoesNotInterceptOneShotCommands) {
+  auto hooks = FakeHooks(std::make_shared<int>(0));
+  hooks.workspace = [](const WorkspaceFactory&) {
+    ADD_FAILURE() << "unexpected interactive launch";
+    return arrow::Status::Invalid("unexpected launch");
+  };
+  const auto sql = "SELECT COUNT(*) FROM '" + path_ + "'";
+  const auto file = WriteFile("query.sql", sql);
+  const auto empty = WriteFile("empty.sql", "");
+  for (const auto* command : {"query", "explain"}) {
+    const auto run = [&](const std::string& option, const std::string& value) {
+      return Invoke({command, "--threads", "1", option, value}, sql, hooks);
+    };
+    const auto direct = run("-c", sql);
+    EXPECT_EQ(direct.code, kExitOk) << direct.err;
+    EXPECT_FALSE(direct.out.empty());
+    EXPECT_EQ(run("--command", "-").out, direct.out);
+    EXPECT_EQ(run("--file", file).out, direct.out);
+    EXPECT_EQ(run("-c", "").code, kExitUsage);
+    EXPECT_EQ(run("-f", "").code, kExitUsage);
+    EXPECT_EQ(run("-f", empty).code, kExitQueryError);
+    EXPECT_EQ(run("-f", file + ".missing").code, kExitIo);
+  }
+  const auto trace = (dir_ / "query.jsonl").string();
+  const auto query = Invoke({"query", "--threads", "1", "-c", sql, "--format", "csv", "--timing",
+                             "--trace", "summary", "--trace-out", trace},
+                            "", hooks);
+  EXPECT_EQ(query.out, "count_star()\n3\n");
+  EXPECT_EQ(query.err, "0.250000\n");
+  EXPECT_TRUE(fs::exists(trace));
+  EXPECT_EQ(Invoke({"schema", "--table", "t=" + path_}, "", hooks).out,
+            "t\n  EventDate\tUSMALLINT\n");
+  EXPECT_EQ(Invoke({"bench", "--queries", file, "--threads", "1", "--tries", "1", "--out", "-"}, "",
+                   hooks)
+                .code,
+            kExitOk);
+  EXPECT_EQ(Invoke({"version"}, "", hooks).code, kExitOk);
+  EXPECT_EQ(Invoke({"--help"}, "", hooks).code, kExitOk);
+  EXPECT_EQ(Invoke({"query", "--help"}, "", hooks).code, kExitOk);
+}
+
+TEST_F(CliTest, WorkspaceRejectsInvalidAndOneShotOptionsBeforeTerminalSetup) {
+  const auto trace = (dir_ / "trace.jsonl").string();
+  const auto file = WriteFile("conflict.sql", "SELECT COUNT(*) FROM t");
+  CliHooks hooks;
+  hooks.workspace = [](const WorkspaceFactory&) {
+    ADD_FAILURE() << "invalid options must be rejected before opening the terminal";
+    return arrow::Status::Invalid("unexpected launch");
+  };
+  const std::vector<std::vector<std::string>> invalid{
+      {"--"},
+      {"bogus"},
+      {"query", "--unknown"},
+      {"query", "version"},
+      {"query", "-c"},
+      {"explain", "-f"},
+      {"query", "-c", "", "-f", file},
+      {"explain", "-c", "x", "-f", file},
+      {"query", "--threads", "0"},
+      {"query", "--table", "bad"},
+      {"explain", "--set", "bad"},
+      {"schema", "--column-type", "bad"},
+      {"explain", "--physical", "--analyze"},
+      {"explain", "--physical", "--set", "probe_row_filter=off"},
+      {"explain", "--knobs-strict"},
+      {"explain", "--addresses", "--physical"},
+      {"query", "--format", "table"},
+      {"query", "--timing"},
+      {"query", "--timing=false"},
+      {"explain", "--analyze", "--format", "text"},
+      {"explain", "--trace", "summary"},
+      {"query", "--trace", "decisions", "--trace-out", trace}};
+  for (const auto& args : invalid) {
+    SCOPED_TRACE(::testing::PrintToString(args));
+    EXPECT_EQ(Invoke(args, "", hooks).code, kExitUsage);
+  }
+  EXPECT_FALSE(fs::exists(trace));
+}
+
+TEST_F(CliTest, WorkspaceWithoutTerminalPreservesMissingArgumentBehavior) {
+  const auto bare = Invoke({});
+  EXPECT_EQ(bare.code, kExitUsage);
+  EXPECT_TRUE(bare.err.contains("subcommand"));
+  for (const auto* command : {"query", "explain"}) {
+    const auto missing = Invoke({command});
+    EXPECT_EQ(missing.code, kExitUsage);
+    EXPECT_TRUE(missing.err.contains("pass exactly one"));
+  }
+  const auto schema = Invoke({"schema"});
+  EXPECT_EQ(schema.code, kExitOk);
+  EXPECT_TRUE(schema.out.empty());
+  EXPECT_TRUE(schema.err.empty());
+}
+
 TEST_F(CliTest, WorkspaceLoadsOneOptionalSourceWithoutExecutingIt) {
   std::vector<std::string> loaded;
   CliHooks hooks;
@@ -1449,8 +1638,6 @@ TEST_F(CliTest, WorkspaceLoadsOneOptionalSourceWithoutExecutingIt) {
   EXPECT_EQ(Invoke({"tui", "version"}, "", hooks).code, kExitUsage);
   EXPECT_EQ(Invoke({"tui", "-c"}, "", hooks).code, kExitUsage);
   EXPECT_EQ(Invoke({"tui", "--help"}, "", hooks).code, kExitOk);
-  EXPECT_EQ(Invoke({"query"}, "", hooks).code, kExitUsage);
-  EXPECT_EQ(Invoke({}, "", hooks).code, kExitUsage);
   EXPECT_EQ(loaded, (std::vector<std::string>{"", "", "", "SELECT", "unfinished SQL\n"}));
   hooks.workspace = [](const WorkspaceFactory&) {
     return arrow::Status::IOError("terminal failure");

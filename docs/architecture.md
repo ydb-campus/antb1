@@ -200,9 +200,15 @@ Responsibilities:
   behind a binary (commit, flavor, compiler, CPU baseline, Arrow's build and codecs; ADR 0033). The `antb1`
   executable is `src/cli/main.cc` with `src/cli/cpu_guard.cc`, the check of a raised CPU baseline.
   The private terminal adapter for [ADR 0047](adr/0047-interactive-sql-workspace.md) owns POSIX terminal modes,
-  decodes input across reads and draws clipped, escaped text. The executable supplies a workspace hook when
-  the terminal supports it. The `tui` controller handles pane focus and layout, while the editor keeps SQL,
-  selection and undo history in memory. The workspace creates one engine session inside the terminal lifetime.
+  decodes input across reads and draws clipped, escaped text. The executable supplies the workspace hook
+  only when stdin and stdout are terminals and `TERM` is nonempty and different from `dumb`. After argument
+  validation, `RunCli` uses that hook for explicit `tui`, bare `antb1`, `schema` without tables, and `query` or
+  `explain` without a SQL source. The [entry rules](sql-subset.md#interactive-sql-editor) depend on whether
+  a source option appeared. Supplying `-c` or `-f` to `query` or `explain` keeps the one-shot stream path,
+  even for stdin or an empty source. Interactive entry rejects output and trace options before file creation.
+  The controller selects the initial tab or registration form without submitting SQL. It manages pane focus,
+  layout, scrollable help and the searchable command palette. The editor keeps SQL, selection and undo history
+  in memory. The workspace creates one engine session inside the terminal lifetime.
   Startup and interactive registrations use the same Parquet registration helper as one-shot commands.
   The browser reads column names and logical types from the session catalog using the same helper as `schema`.
   F5 through F8 submit a selection or the whole buffer synchronously. F5 calls `Session::Execute`,
