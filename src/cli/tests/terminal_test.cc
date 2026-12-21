@@ -245,13 +245,14 @@ TEST_F(TerminalTest, WorkspaceRequiresTwoTerminalsAndRestoresAfterQuit) {
   const auto hooks = Console(slave_, slave_, "xterm", false);
   ASSERT_TRUE(hooks.workspace);
   SetSize(0, 0);
-  EXPECT_TRUE(hooks.workspace("").IsIOError());
+  EXPECT_TRUE(hooks.workspace([] { return std::make_unique<Workspace>(""); }).IsIOError());
   SetSize(10, 40);
   {
     auto opened = Terminal::Open(slave_, slave_);
     ASSERT_TRUE(opened.ok());
     ASSERT_EQ(write(master_, "x\021", 2), 2);
-    EXPECT_TRUE(RunWorkspace(**opened, "SELECT", false).ok());
+    Workspace workspace("SELECT");
+    EXPECT_TRUE(RunWorkspace(**opened, workspace, false).ok());
   }
   CheckRestored();
 }

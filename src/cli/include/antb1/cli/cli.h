@@ -2,10 +2,12 @@
 
 #include <functional>
 #include <iosfwd>
+#include <memory>
 #include <span>
 #include <string>
 #include <vector>
 
+#include <arrow/result.h>
 #include <arrow/status.h>
 
 namespace antb1::cli {
@@ -23,6 +25,13 @@ enum ExitCode : int {
 // Exit code for a failed query/registration status.
 int ExitCodeFor(const arrow::Status& status);
 
+namespace tui {
+class Workspace;
+}  // namespace tui
+
+// Invoke once, inside the terminal lifetime so session workers stop before tty restoration.
+using WorkspaceFactory = std::function<arrow::Result<std::unique_ptr<tui::Workspace>>()>;
+
 // The environment RunCli touches besides its streams; tests replace it. Empty members use the
 // real implementation except for the opt-in workspace.
 struct CliHooks {
@@ -34,7 +43,7 @@ struct CliHooks {
   // echo 3 > /proc/sys/vm/drop_caches'` (Linux only).
   std::function<arrow::Status()> drop_caches;
   // Empty when the caller cannot supply an interactive terminal.
-  std::function<arrow::Status(std::string)> workspace;
+  std::function<arrow::Status(const WorkspaceFactory&)> workspace;
 };
 
 // Runs the CLI with argv (argv[0] is the program name). `in` feeds `-c -`.

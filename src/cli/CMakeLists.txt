@@ -12,6 +12,7 @@ antb1_add_module(
     editor.cc
     editor_view.cc
     workspace.cc
+    schema_browser.cc
   PUBLIC_DEPS common
   PRIVATE_DEPS engine
   PUBLIC_LIBS Arrow::arrow_${ANTB1_ARROW_LINKAGE}

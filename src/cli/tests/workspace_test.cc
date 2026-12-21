@@ -196,6 +196,61 @@ TEST(Workspace, ScrollInsideFirstEscapeKeepsSecondEscapeAndFollowingTextAligned)
   EXPECT_EQ(screen.cursor.value_or(Position{}).column, kSmall.columns - 1);
 }
 
+TEST(Workspace, SchemaScrollsAndQuotesIdentifiers) {
+  SchemaBrowser browser;
+  EXPECT_FALSE(browser.Handle(Key::kEnter));
+  browser.Add("order \"lines\"",
+              {{.name = "a.b", .type = "DECIMAL(9,2)"}, {.name = "select", .type = "DATE"}});
+  browser.Add("other", {});
+  constexpr Size kArea{.rows = 2, .columns = 20};
+  const auto draw = [&] {
+    Frame frame(kSmall, false);
+    browser.Draw(frame, kArea, true);
+    return frame.Render();
+  };
+  EXPECT_TRUE(draw().contains("other"));
+  browser.Handle(Key::kUp);
+  EXPECT_EQ(browser.Handle(Key::kEnter), "\"select\"");
+  browser.Handle(Key::kLeft);
+  EXPECT_EQ(browser.Handle(Key::kEnter), "\"order \"\"lines\"\"\"");
+  EXPECT_TRUE(draw().contains("a.b"));
+  EXPECT_TRUE(draw().contains("DECIMAL(9,2)"));
+  browser.Handle(Key::kLeft);
+  EXPECT_FALSE(draw().contains("a.b"));
+  browser.Handle(Key::kRight);
+  browser.Handle(Key::kDown);
+  EXPECT_EQ(browser.Handle(Key::kEnter), "\"a.b\"");
+  browser.Handle(Key::kEnd);
+  EXPECT_EQ(browser.Handle(Key::kEnter), "\"other\"");
+}
+
+TEST(Workspace, NarrowRegistrationKeepsFailedInputAndCanBeCancelled) {
+  Workspace workspace("unfinished");
+  const auto key = [&](Key code) { EXPECT_TRUE(workspace.Handle({.key = code}, kSmall)); };
+  const auto draw = [&] { return workspace.Draw(kSmall, false).frame.Render(); };
+  key(Key::kF2);
+  key(Key::kResize);
+  EXPECT_TRUE(draw().contains("> Schema"));
+  key(Key::kF2);
+  EXPECT_TRUE(draw().contains("> SQL"));
+  key(Key::kF3);
+  EXPECT_TRUE(workspace.Handle({.key = Key::kPaste, .text = "a=b\nc=d"}, kSmall));
+  EXPECT_TRUE(draw().contains("one line"));
+  EXPECT_TRUE(
+      workspace.Handle({.key = Key::kPaste, .text = std::string(80, 'a') + "suffix"}, kSmall));
+  key(Key::kEnter);
+  EXPECT_TRUE(draw().contains("expects NAME"));
+  EXPECT_TRUE(draw().contains("suffix"));
+  EXPECT_TRUE(workspace.Handle(Ctrl("a"), kSmall));
+  EXPECT_TRUE(draw().contains("suffix"));
+  key(Key::kEscape);
+  EXPECT_FALSE(workspace.registering());
+  EXPECT_EQ(workspace.editor().text(), "unfinished");
+  key(Key::kF3);
+  EXPECT_FALSE(draw().contains("suffix"));
+  EXPECT_FALSE(workspace.Handle(Ctrl("q"), kSmall));
+}
+
 TEST(Workspace, OnlyNonemptyNoColorDisablesColor) {
   EXPECT_FALSE(DisablesColor("TERM=xterm"));
   EXPECT_FALSE(DisablesColor("NO_COLOR="));

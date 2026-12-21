@@ -110,8 +110,9 @@ output format and `--timing` prints the elapsed seconds as the last line on stde
 and writes ClickBench's result JSON ([docs/benchmarks.md](docs/benchmarks.md)).
 
 Open the [interactive SQL editor](docs/sql-subset.md#interactive-sql-editor) with `pixi run antb1 tui` or load a
-file with `pixi run antb1 tui -f query.sql`. Press F1 for help and Ctrl+Q to quit. This first version keeps edits
-in memory. It does not save files or execute SQL.
+file with `pixi run antb1 tui -f query.sql --table sales=sales.parquet`. Press F3 to add a table, Shift+Tab
+from the editor to browse the schema, and Enter on a name to insert it into SQL. F1 shows help and Ctrl+Q
+quits. Edits stay in memory. The editor does not save files or execute SQL.
 
 Before opening a pull request, run:
 

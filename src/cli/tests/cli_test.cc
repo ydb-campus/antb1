@@ -26,6 +26,7 @@
 
 #include "../allocator.h"
 #include "../memory_size.h"
+#include "../workspace.h"
 
 namespace antb1::cli {
 namespace {
@@ -1039,11 +1040,75 @@ TEST_F(CliTest, JsonErrorObjectEscapesIllFormedUtf8) {
   EXPECT_EQ(r.err.find('\xC0'), std::string::npos) << r.err;
 }
 
+TEST_F(CliTest, WorkspaceRegistersGlobsAndRetriesInTheSameSession) {
+  using tui::Key;
+  constexpr tui::Size kWide{.rows = 24, .columns = 120};
+  const auto second = (dir_ / "second.parquet").string();
+  fs::copy_file(path_, second);
+  CliHooks hooks;
+  hooks.workspace = [&](const WorkspaceFactory& start) -> arrow::Status {
+    ARROW_ASSIGN_OR_RAISE(auto ui, start());
+    const auto draw = [&] { return ui->Draw(kWide, true).frame.Render(); };
+    const auto key = [&](Key code) { EXPECT_TRUE(ui->Handle({.key = code}, kWide)); };
+    EXPECT_TRUE(draw().contains("- First"));
+    EXPECT_TRUE(draw().contains("EventDate"));
+    EXPECT_TRUE(draw().contains("DATE"));
+    key(Key::kF3);
+    EXPECT_TRUE(ui->Handle({.key = Key::kPaste, .text = "first=" + path_}, kWide));
+    key(Key::kEnter);
+    EXPECT_TRUE(ui->registering());
+    EXPECT_TRUE(draw().contains("already registered"));
+    key(Key::kHome);  // Long temporary paths scroll the name out of view.
+    EXPECT_TRUE(draw().contains("first="));
+    EXPECT_TRUE(ui->Handle({.key = Key::kControl, .text = "a", .control = true}, kWide));
+    EXPECT_TRUE(
+        ui->Handle({.key = Key::kPaste, .text = "order details=" + path_ + "," + second}, kWide));
+    key(Key::kEnter);
+    EXPECT_FALSE(ui->registering());
+    EXPECT_TRUE(draw().contains("- First"));
+    EXPECT_TRUE(draw().contains("- order details"));
+    key(Key::kHome);
+    key(Key::kLeft);
+    EXPECT_TRUE(draw().contains("+ First"));
+    EXPECT_TRUE(draw().contains("DATE"));
+    key(Key::kDown);
+    key(Key::kDown);
+    key(Key::kEnter);
+    EXPECT_EQ(ui->editor().text(), "\"EventDate\"SELECT");
+    EXPECT_TRUE(ui->Handle({.key = Key::kControl, .text = "z", .control = true}, kWide));
+    EXPECT_EQ(ui->editor().text(), "SELECT");
+    return arrow::Status::OK();
+  };
+  const auto result =
+      Invoke({"tui", "-c", "SELECT", "--threads", "1", "--column-type", "EventDate=DATE", "--table",
+              "First=" + (dir_ / "*.parquet").string()},
+             "", hooks);
+  EXPECT_EQ(result.code, kExitOk) << result.err;
+}
+
+TEST_F(CliTest, WorkspaceRejectsInvalidStartupTablesAndOptions) {
+  CliHooks hooks;
+  int opened = 0;
+  hooks.workspace = [&](const WorkspaceFactory& start) {
+    ++opened;
+    return start().status();
+  };
+  EXPECT_EQ(Invoke({"tui", "--table", "broken"}, "", hooks).code, kExitUsage);
+  EXPECT_EQ(Invoke({"tui", "--table", "a=" + path_, "--table", "A=" + path_}, "", hooks).code,
+            kExitUsage);
+  EXPECT_EQ(Invoke({"tui", "--table", "a=" + path_ + ".missing"}, "", hooks).code, kExitIo);
+  EXPECT_EQ(Invoke({"tui", "--threads", "0"}, "", hooks).code, kExitUsage);
+  EXPECT_EQ(Invoke({"tui", "--column-type", "bad"}, "", hooks).code, kExitUsage);
+  EXPECT_EQ(Invoke({"tui", "--set", "bad"}, "", hooks).code, kExitUsage);
+  EXPECT_EQ(opened, 2);  // Only duplicate and missing files require opening the session.
+}
+
 TEST_F(CliTest, WorkspaceLoadsOneOptionalSourceWithoutExecutingIt) {
   std::vector<std::string> loaded;
   CliHooks hooks;
-  hooks.workspace = [&](std::string sql) {
-    loaded.push_back(std::move(sql));
+  hooks.workspace = [&](const WorkspaceFactory& start) -> arrow::Status {
+    ARROW_ASSIGN_OR_RAISE(auto workspace, start());
+    loaded.emplace_back(workspace->editor().text());
     return arrow::Status::OK();
   };
   const auto file = WriteFile("query.sql", "unfinished SQL\n");
@@ -1070,7 +1135,9 @@ TEST_F(CliTest, WorkspaceLoadsOneOptionalSourceWithoutExecutingIt) {
   EXPECT_EQ(Invoke({"query"}, "", hooks).code, kExitUsage);
   EXPECT_EQ(Invoke({}, "", hooks).code, kExitUsage);
   EXPECT_EQ(loaded, (std::vector<std::string>{"", "", "", "SELECT", "unfinished SQL\n"}));
-  hooks.workspace = [](const std::string&) { return arrow::Status::IOError("terminal failure"); };
+  hooks.workspace = [](const WorkspaceFactory&) {
+    return arrow::Status::IOError("terminal failure");
+  };
   EXPECT_EQ(Invoke({"tui"}, "", hooks).code, kExitIo);
   const auto redirected = Invoke({"tui"});
   EXPECT_EQ(redirected.code, kExitUsage);
