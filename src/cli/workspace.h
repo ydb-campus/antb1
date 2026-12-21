@@ -83,6 +83,7 @@ class Workspace {
   std::function<double()> seconds_;
   History history_;
   Results results_;
+  std::optional<CellView> cell_;
   SchemaBrowser browser_;
   std::optional<Editor> registration_;
   std::string error_;

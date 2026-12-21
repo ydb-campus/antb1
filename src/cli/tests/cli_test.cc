@@ -1134,7 +1134,7 @@ TEST_F(CliTest, WorkspaceRunsOnlyTheSelectionAndRecallsWithoutExecution) {
   EXPECT_TRUE(result.err.empty());
 }
 
-TEST_F(CliTest, WorkspaceScrollsTableTextAndResetsOnNewSubmission) {
+TEST_F(CliTest, WorkspaceScrollsGridAndResetsOnNewSubmission) {
   using tui::Key;
   constexpr tui::Size kSmall{.rows = 10, .columns = 36};
   const std::string name = std::string(42, 'w') + "tail";
@@ -1147,24 +1147,26 @@ TEST_F(CliTest, WorkspaceScrollsTableTextAndResetsOnNewSubmission) {
   EXPECT_TRUE(draw().contains("> Results"));
   EXPECT_TRUE(draw().contains("19000"));
   EXPECT_FALSE(draw().contains("tail"));
-  for (int i = 0; i < 3; ++i) {
-    key(Key::kRight);
-    EXPECT_FALSE(draw().empty());
-  }
-  EXPECT_TRUE(draw().contains("tail"));
-  key(Key::kLeft);
-  key(Key::kHome);
+  EXPECT_TRUE(draw().contains(std::string(27, 'w') + "..."));
   key(Key::kPageDown);
-  EXPECT_TRUE(draw().contains("(3 rows)"));
+  EXPECT_TRUE(draw().contains("Row 3/3"));
+  key(Key::kEnter);
+  EXPECT_TRUE(ui.BusyMessage(Key::kF5, kSmall).empty());
+  key(Key::kF5);
+  EXPECT_TRUE(draw().contains("Row 3  Col 1  USMALLINT"));
+  constexpr tui::Size kWide{.rows = 24, .columns = 96};
+  EXPECT_TRUE(ui.Draw(kWide, false).frame.Render().contains(name));
+  key(Key::kEscape);
+  EXPECT_TRUE(draw().contains("Row 3/3"));
   key(Key::kUp);
-  EXPECT_FALSE(draw().contains("(3 rows)"));
+  EXPECT_TRUE(draw().contains("Row 2/3"));
   key(Key::kEnd);
-  EXPECT_TRUE(draw().contains("(3 rows)"));
+  EXPECT_TRUE(draw().contains("Row 3/3"));
   key(Key::kPageUp);
-  EXPECT_FALSE(draw().contains("(3 rows)"));
+  EXPECT_TRUE(draw().contains("Row 1/3"));
   key(Key::kDown);
   key(Key::kF5);
-  EXPECT_TRUE(draw().contains(std::string(35, 'w')));
+  EXPECT_TRUE(draw().contains("Row 1/3  Col 1/1"));
   key(Key::kEscape);
   EXPECT_TRUE(ui.Handle({.key = Key::kControl, .text = "a", .control = true}, kSmall));
   EXPECT_TRUE(
@@ -1220,6 +1222,31 @@ TEST_F(CliTest, WorkspaceReleasesResultsBeforeRunningAndRecoversFromMemoryErrors
   };
   const auto result = Invoke({"tui", "--threads", "1", "--memory-limit", peak[1].str(), "--table",
                               "t=" + path_, "-c", sql},
+                             "", hooks);
+  EXPECT_EQ(result.code, kExitOk) << result.err;
+}
+
+TEST_F(CliTest, WorkspaceGridKeepsSettingDiagnosticsAndSelection) {
+  constexpr tui::Size kWide{.rows = 24, .columns = 160};
+  CliHooks hooks;
+  hooks.workspace = [&](const WorkspaceFactory& start) -> arrow::Status {
+    ARROW_ASSIGN_OR_RAISE(auto ui, start());
+    const auto draw = [&] { return ui->Draw(kWide, false).frame.Render(); };
+    EXPECT_TRUE(ui->Handle({.key = tui::Key::kF5}, kWide));
+    EXPECT_TRUE(ui->Handle({.key = tui::Key::kTab}, kWide));
+    EXPECT_TRUE(ui->Handle({.key = tui::Key::kDown}, kWide));
+    const auto grid = draw();
+    EXPECT_TRUE(grid.contains("D Settings"));
+    EXPECT_TRUE(grid.contains("Row 2/3"));
+    EXPECT_TRUE(ui->Handle({.key = tui::Key::kText, .text = "d"}, kWide));
+    EXPECT_TRUE(draw().contains("D Grid"));
+    EXPECT_TRUE(draw().contains("warning: setting=1 knob=probe_row_filter"));
+    EXPECT_TRUE(ui->Handle({.key = tui::Key::kText, .text = "D"}, kWide));
+    EXPECT_EQ(draw(), grid);
+    return arrow::Status::OK();
+  };
+  const auto result = Invoke({"tui", "--threads", "1", "--table", "t=" + path_, "-c",
+                              "SELECT EventDate FROM t", "--set", "probe_row_filter=off"},
                              "", hooks);
   EXPECT_EQ(result.code, kExitOk) << result.err;
 }

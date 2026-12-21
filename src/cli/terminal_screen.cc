@@ -49,7 +49,7 @@ int Width(std::string_view character) {
 std::string Move(Position at) { return std::format("\033[{};{}H", at.row + 1, at.column + 1); }
 }  // namespace
 
-Label Clip(std::string_view text, int columns) {
+Label Clip(std::string_view text, int columns, bool escape_detached) {
   Label label;
   const auto size = text.size();
   while (!text.empty() && label.columns <= columns) {
@@ -65,7 +65,7 @@ Label Clip(std::string_view text, int columns) {
       }
     }
     const int remaining = columns - label.columns;
-    if (width < 0) {
+    if (width < 0 || (escape_detached && width == 0 && label.columns == 0)) {
       if (remaining < 4) {
         break;
       }
@@ -85,6 +85,16 @@ Label Clip(std::string_view text, int columns) {
     }
   }
   label.bytes = size - text.size();
+  return label;
+}
+
+Label Fit(std::string_view text, int width) {
+  auto label = Clip(text, width);
+  if (label.bytes < text.size() && width >= 3) {
+    label = Clip(text, width - 3);
+    label.text += "...";
+    label.columns += 3;
+  }
   return label;
 }
 
