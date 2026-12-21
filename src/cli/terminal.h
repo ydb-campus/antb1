@@ -82,6 +82,9 @@ struct Label {
   std::size_t bytes = 0;  // Consumed input bytes, before escaping.
 };
 
+// Snap a byte position inside a valid UTF-8 scalar back to its start. Malformed bytes stand alone.
+std::size_t CursorBoundary(std::string_view text, std::size_t cut);
+
 // Measure and clip in terminal columns, escaping unsafe bytes before they reach the terminal.
 Label Clip(std::string_view text, int columns, bool escape_detached = false);
 

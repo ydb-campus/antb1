@@ -327,6 +327,55 @@ TEST(Workspace, ResultsIgnoreEmptyViewportsAndResumeDrawing) {
   EXPECT_TRUE(frame.Render().contains("bad input"));
 }
 
+TEST(Workspace, EmptyTabsShowTheirActionsAndSwitchWithoutSubmitting) {
+  Workspace workspace("unfinished");
+  const auto press = [&](Key key, bool control = false) {
+    EXPECT_TRUE(workspace.Handle({.key = key, .control = control}, kSmall));
+    return workspace.Draw(kSmall, false).frame.Render();
+  };
+  press(Key::kF4);
+  EXPECT_TRUE(press(Key::kLeft, true).contains("F7 Run SQL and show profile"));
+  EXPECT_TRUE(press(Key::kLeft, true).contains("F8 Show physical plan"));
+  EXPECT_TRUE(press(Key::kLeft, true).contains("F6 Show logical plan"));
+  EXPECT_TRUE(press(Key::kLeft, true).contains("F5 Run SQL or selection"));
+  EXPECT_EQ(workspace.editor().selection().cursor, 0U);
+  EXPECT_TRUE(press(Key::kF9).contains("No submissions yet"));
+}
+
+TEST(Workspace, PlanErrorsAndSearchRespectSelectionAndModalInput) {
+  Workspace ui("draft\nSELECT * FROM absent");
+  const auto key = [&](Key code) { EXPECT_TRUE(ui.Handle({.key = code}, kWide)); };
+  const auto draw = [&] { return ui.Draw(kWide, false).frame.Render(); };
+  key(Key::kDown);
+  ASSERT_TRUE(ui.Handle({.key = Key::kEnd, .shift = true}, kWide));
+  for (const auto action : {Key::kF6, Key::kF7, Key::kF8}) {
+    EXPECT_FALSE(ui.BusyMessage(action, kWide).empty());
+    key(action);
+    EXPECT_TRUE(draw().contains("bind error at line 2, column 15"));
+    EXPECT_TRUE(draw().contains("Selection  SELECT * FROM absent"));
+  }
+  key(Key::kTab);
+  const auto physical = draw();
+  EXPECT_TRUE(physical.contains("> Physical"));
+  EXPECT_TRUE(ui.Handle({.key = Key::kText, .text = "/"}, kWide));
+  for (const auto action : {Key::kF5, Key::kF6, Key::kF7, Key::kF8}) {
+    EXPECT_TRUE(ui.BusyMessage(action, kWide).empty());
+    key(action);
+  }
+  EXPECT_TRUE(ui.Handle({.key = Key::kRight, .control = true}, kWide));
+  const auto prompt = ui.Draw(kWide, false);
+  EXPECT_TRUE(prompt.frame.Render().contains("Find /"));
+  ASSERT_TRUE(prompt.cursor.has_value());
+  EXPECT_EQ(prompt.cursor.value_or(Position{}).row, kWide.rows - 1);
+  key(Key::kEscape);
+  EXPECT_EQ(draw(), physical);
+  EXPECT_EQ(ui.editor().selected(), "SELECT * FROM absent");
+  EXPECT_TRUE(ui.Handle({.key = Key::kRight, .control = true}, kWide));
+  EXPECT_TRUE(draw().contains("> Analyze"));
+  EXPECT_TRUE(ui.Handle({.key = Key::kRight, .control = true}, kWide));
+  EXPECT_FALSE(draw().contains("\033[4m!\033[0m"));
+}
+
 TEST(Workspace, BusyMessageRespectsModalsAndMinimumSize) {
   Workspace workspace("SELECT * FROM absent");
   constexpr Size kTiny{.rows = 8, .columns = 36};

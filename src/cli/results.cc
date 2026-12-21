@@ -7,6 +7,7 @@
 
 #include "antb1/common/narrow.h"
 #include "antb1/common/source_span.h"
+#include "antb1/engine/format.h"
 #include "antb1/plan/sql_status.h"
 
 #include "cli_internal.h"
@@ -22,7 +23,33 @@ Results& Results::operator=(Results&&) noexcept = default;
 
 Results::Results(std::string_view sql, bool selection) : sql_(sql), selection_(selection) {}
 
-arrow::Status Results::Execute(engine::Session& session, const std::function<double()>& seconds) {
+arrow::Status Results::Execute(engine::Session& session, Tab tab,
+                               const std::function<double()>& seconds, bool addresses) {
+  std::string plan;
+  switch (tab) {
+    case Tab::kResults:
+      return Run(session, seconds);
+    case Tab::kExplain: {
+      ARROW_ASSIGN_OR_RAISE(plan, session.Explain(sql_, nullptr, addresses));
+      break;
+    }
+    case Tab::kPhysical: {
+      ARROW_ASSIGN_OR_RAISE(plan, session.ExplainPhysical(sql_));
+      break;
+    }
+    case Tab::kAnalyze: {
+      ARROW_ASSIGN_OR_RAISE(auto profile, session.ExplainAnalyze(sql_));
+      plan = engine::FormatProfile(profile, engine::ProfileFormat::kText);
+      summary_ = "Rows discarded. F5 runs for results";
+      break;
+    }
+  }
+  plan += KnobDiagnostics(session.knob_report(), false);
+  text_.SetText(std::move(plan));
+  return arrow::Status::OK();
+}
+
+arrow::Status Results::Run(engine::Session& session, const std::function<double()>& seconds) {
   const double start = seconds();
   auto result = session.Execute(sql_);
   const double elapsed = seconds() - start;
@@ -35,7 +62,7 @@ arrow::Status Results::Execute(engine::Session& session, const std::function<dou
   const int columns = grid_->num_columns();
   summary_ = std::format("{} row{}  {} col{}  {:.2f} ms  peak {} B", rows, rows == 1 ? "" : "s",
                          columns, columns == 1 ? "" : "s", elapsed * 1000, peak);
-  SetText(KnobDiagnostics(session.knob_report(), false));
+  text_.SetText(KnobDiagnostics(session.knob_report(), false));
   return arrow::Status::OK();
 }
 
@@ -65,7 +92,8 @@ void Results::Fail(const arrow::Status& status, std::string_view buffer, std::si
     text += '\n';
     text += KnobDiagnostics(*report, false);
   }
-  SetText(std::move(text));
+  failed_ = true;
+  text_.SetText(std::move(text));
 }
 
 void Results::MarkStale() {
@@ -77,13 +105,13 @@ std::string Results::SelectionLabel() const {
   return grid_ && !settings_ ? grid_->SelectionLabel() : std::string{};
 }
 
-std::string Results::Title(int width) const {
-  std::string title = "Results";
+std::string Results::Title(std::string_view name, int width) const {
+  std::string title(name);
   if (!empty()) {
     if (stale_) {
       title += " [stale]";
     }
-    if (grid_ && !lines_.empty()) {
+    if (grid_ && !text_.empty()) {
       title += settings_ ? " [D Grid]" : " [D Settings]";
     }
     title += selection_ ? "  Selection  " : "  ";
@@ -92,108 +120,35 @@ std::string Results::Title(int width) const {
   return title;
 }
 
-void Results::SetText(std::string text) {
-  text_ = std::move(text);
-  lines_.clear();
-  std::size_t start = 0;
-  while (start < text_.size()) {
-    lines_.push_back(start);
-    const auto end = text_.find('\n', start);
-    if (end == std::string::npos) {
-      break;
-    }
-    start = end + 1;
-  }
-}
-
-std::string_view Results::Line(std::size_t index) const {
-  const auto start = lines_[index];
-  const auto end = index + 1 == lines_.size() ? text_.size() : lines_[index + 1];
-  auto line = std::string_view(text_).substr(start, end - start);
-  if (line.ends_with('\n')) {
-    line.remove_suffix(1);
-  }
-  return line;
-}
-
 void Results::Draw(Frame& frame, Position origin, Size area, bool focused) {
-  if (area.rows <= 0 || area.columns <= 0) {
+  if (area.rows <= 0 || area.columns <= 0 || empty()) {
     return;
   }
-  if (empty()) {
-    frame.Put(origin, "F5 Run SQL or selection", Style::kMuted);
-    return;
-  }
-  if (grid_) {
+  if (!summary_.empty()) {
     --area.rows;
     frame.Put({.row = origin.row + area.rows, .column = origin.column}, summary_, Style::kAccent);
     if (area.rows == 0) {
       return;
     }
-    if (!settings_) {
-      grid_->Draw(frame, origin, area, focused);
-      return;
-    }
   }
-  page_ = std::min(lines_.size(), Narrow<std::size_t>(area.rows));
-  top_ = std::min(top_, lines_.size() - page_);
-  more_right_ = false;
-  for (std::size_t i = 0; i < page_; ++i) {
-    auto line = Line(top_ + i);
-    const auto skip = SkipColumns(line, scroll_);
-    line.remove_prefix(skip.bytes);
-    const auto shown = Clip(line, area.columns - skip.padding);
-    more_right_ |= shown.bytes < line.size();
-    frame.Put({.row = origin.row + Narrow<int>(i), .column = origin.column + skip.padding},
-              shown.text, summary_.empty() ? Style::kLiteral : Style::kPlain);
+  if (grid_ && !settings_) {
+    grid_->Draw(frame, origin, area, focused);
+  } else {
+    text_.Draw(frame, origin, area, failed_ ? Style::kLiteral : Style::kPlain);
   }
 }
 
 std::optional<CellView> Results::Handle(const Event& event) {
-  const auto key = event.key;
-  if (grid_) {
-    if (!lines_.empty() && key == Key::kText && (event.text == "d" || event.text == "D")) {
-      settings_ = !settings_;
-      return {};
+  if (grid_ && !searching() && !text_.empty() && event.key == Key::kText &&
+      (event.text == "d" || event.text == "D")) {
+    settings_ = !settings_;
+  } else if (grid_ && !settings_) {
+    if (event.key == Key::kEnter) {
+      return grid_->Inspect();
     }
-    if (!settings_) {
-      if (key == Key::kEnter) {
-        return grid_->Inspect();
-      }
-      grid_->Handle(event);
-      return {};
-    }
-  }
-  constexpr int kStep = 4;
-  if (empty()) {
-    return {};
-  }
-  switch (key) {
-    case Key::kUp:
-    case Key::kPageUp:
-      top_ -= std::min(top_, key == Key::kUp ? 1 : page_);
-      break;
-    case Key::kDown:
-    case Key::kPageDown:
-      top_ = std::min(lines_.size() - page_, top_ + (key == Key::kDown ? 1 : page_));
-      break;
-    case Key::kHome:
-      top_ = 0;
-      scroll_ = 0;
-      break;
-    case Key::kEnd:
-      top_ = lines_.size() - page_;
-      break;
-    case Key::kLeft:
-      scroll_ = std::max(0, scroll_ - kStep);
-      break;
-    case Key::kRight:
-      if (more_right_ && scroll_ <= std::numeric_limits<int>::max() - kStep) {
-        scroll_ += kStep;
-      }
-      break;
-    default:
-      break;
+    grid_->Handle(event);
+  } else if (!text_.empty()) {
+    text_.Handle(event);
   }
   return {};
 }
