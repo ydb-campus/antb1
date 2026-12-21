@@ -385,8 +385,10 @@ class PartGroupingSetsOperator final : public PartSink {
   // Runs every part and merges it into the roots' tables, each partition in its own lane.
   arrow::Status Merge();
   // Decides each other set's way (reduced per partition first, or merged straight from the root)
-  // and estimates its groups, from the root's largest partition.
-  arrow::Status Probe();
+  // and returns the first batch. A colocated rollup can build its first level while probing.
+  arrow::Result<std::vector<std::size_t>> Probe();
+  arrow::Result<std::vector<std::size_t>> TryParallelRollup(int64_t groups, std::size_t largest);
+  arrow::Result<std::unique_ptr<GroupTable>> MakeSubtotal(std::size_t set, bool partial) const;
   // The other sets to merge next, by their entries from `from_entry` on: as many as fit half of the
   // budget's free bytes by their estimates, at least one; all of them without a limit.
   [[nodiscard]] std::vector<std::size_t> NextBatch(std::size_t from_entry) const;

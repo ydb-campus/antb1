@@ -1028,6 +1028,7 @@ TEST_F(GroupingSetsTest, APartsFailureFailsTheQuery) {
 struct BatchCounts {
   int64_t batches = 0;
   int64_t chained = 0;
+  int64_t parallel_rollup_buckets = 0;
 };
 
 // The budget outlives the operator and the rows. Capture the finished run's scheduling metrics.
@@ -1056,8 +1057,59 @@ arrow::Result<std::shared_ptr<arrow::Table>> RunUnder(
     if (metric.name == "chained_sets") {
       counts.chained = metric.value;
     }
+    if (metric.name == "parallel_rollup_buckets") {
+      counts.parallel_rollup_buckets = metric.value;
+    }
   }
   return result;
+}
+
+void CheckParallelRollup(arrow::internal::Executor* executor) {
+  // The unique V gives 4,500 root groups spread over three dates. Emit a subtotal
+  // before the root and again after the other levels to check exact output order.
+  const auto table = Table(/*split=*/true, /*parts=*/120);
+  const std::vector<plan::BoundColumn> keys = {ColD(), ColA(), ColV()};
+  const auto check = [&](const Sets& sets, int64_t chained, bool colocated) {
+    SCOPED_TRACE(::testing::PrintToString(sets));
+    MemoryBudget serial(std::nullopt);
+    BatchCounts one;
+    const auto expected = RunUnder(table, sets, serial, nullptr, one, keys, 0);
+    ASSERT_TRUE(expected.ok()) << expected.status();
+    EXPECT_EQ(one.parallel_rollup_buckets, 0);
+    EXPECT_EQ(one.chained, chained);
+    const auto run = [&](std::optional<int64_t> limit, bool parallel) {
+      SCOPED_TRACE(::testing::PrintToString(limit));
+      MemoryBudget budget(limit);
+      BatchCounts counts;
+      {
+        const auto result = RunUnder(table, sets, budget, executor, counts, keys, 0);
+        ASSERT_TRUE(result.ok()) << result.status();
+        EXPECT_TRUE((*result)->Equals(**expected));
+      }
+      EXPECT_EQ(budget.bytes_allocated(), 0);
+      EXPECT_EQ(counts.batches, 1);
+      EXPECT_EQ(counts.chained, chained);
+      if (parallel) {
+        EXPECT_GE(counts.parallel_rollup_buckets, 2);
+        EXPECT_LE(counts.parallel_rollup_buckets, 3);
+      } else {
+        EXPECT_EQ(counts.parallel_rollup_buckets, 0);
+      }
+    };
+    run(std::nullopt, colocated);
+    run(512 * 1024 * 1024, colocated);
+    if (colocated && chained > 0) {
+      // The reducing rollup fits comfortably, but charging the full root for each
+      // subtotal exceeds the batch allowance. Fall back to the measured estimates.
+      run(2 * serial.max_memory(), false);
+    }
+  };
+  // Dropping V reduces the first level to a handful of nullable A keys per date.
+  check({{0}, {0, 1, 2}, {}, {0, 1}, {0}}, 2, true);
+  // Retaining V prevents the 4:1 reduction needed to chain later levels.
+  check({{0}, {0, 1, 2}, {}, {0, 2}, {0}}, 0, true);
+  // A alone spans date buckets, so the complete rollup cannot run per bucket.
+  check({{1}, {0, 1, 2}, {}, {0, 1}, {1}}, 2, false);
 }
 
 // Under a memory limit the second level merges its sets in batches, each emitted before the next
@@ -1067,6 +1119,7 @@ arrow::Result<std::shared_ptr<arrow::Table>> RunUnder(
 // any number of threads.
 TEST_F(GroupingSetsTest, SetsMergeInBatchesUnderAMemoryLimit) {
   const auto pool = Pool();
+  CheckParallelRollup(pool.get());
   const auto table = Table(/*split=*/true, 40);
   for (const Sets& sets : {Sets{{}, {0}, {0, 1}, {0, 1, 2}, {0, 2}, {1}, {1, 2}, {2}},
                            Sets{{0, 1, 2}, {0}, {1}, {2}, {}, {0, 1}, {1, 2}}}) {

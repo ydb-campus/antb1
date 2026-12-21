@@ -2168,7 +2168,8 @@ with none of them beside it is a filter the run declined.
     buckets for a single merge. `set_batches` counts batches of derived sets. A memory limit can require
     multiple batches. `subtotal_lanes` is the maximum number of tasks assigned to each active bucket
     in a batch. Independent subtotals can use spare workers when few buckets hold input groups.
-    For a nested rollup, `chained_sets` counts subtotals built from another subtotal within the batch.
+    For a nested rollup, `parallel_rollup_buckets` counts the nonempty buckets scheduled together
+    to build the first subtotal. `chained_sets` counts subtotals built from another subtotal within the batch.
     [ADR 0038](adr/0038-grouping-sets.md)
   - a `HashJoin`'s `find` (looking up the keys; none where a join keeps every row or none without looking: a one-row
     join, an anti join over a build without rows, a null-aware anti join over an empty build input or one with a NULL
