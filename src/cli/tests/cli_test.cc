@@ -1095,6 +1095,159 @@ TEST_F(CliTest, WorkspaceRegistersGlobsAndRetriesInTheSameSession) {
   EXPECT_EQ(result.code, kExitOk) << result.err;
 }
 
+TEST_F(CliTest, WorkspaceRunsOnlyTheSelectionAndRecallsWithoutExecution) {
+  using tui::Key;
+  constexpr tui::Size kWide{.rows = 24, .columns = 120};
+  const std::string sql = "SELECT COUNT(*) AS n FROM t";
+  const auto draft = sql + "\nSELECT * FROM t";
+  int calls = 0;
+  CliHooks hooks;
+  hooks.seconds = [&] { return 0.125 * calls++; };
+  hooks.workspace = [&](const WorkspaceFactory& start) -> arrow::Status {
+    ARROW_ASSIGN_OR_RAISE(auto ui, start());
+    const auto draw = [&] { return ui->Draw(kWide, false).frame.Render(); };
+    const auto key = [&](Key code) { EXPECT_TRUE(ui->Handle({.key = code}, kWide)); };
+    EXPECT_TRUE(ui->Handle({.key = Key::kEnd, .shift = true}, kWide));
+    EXPECT_EQ(ui->editor().selected(), sql);
+    key(Key::kF5);
+    EXPECT_TRUE(draw().contains("1 row  1 col  125.00 ms"));
+    EXPECT_EQ(ui->editor().selected(), sql);
+    key(Key::kEscape);
+    key(Key::kF5);
+    EXPECT_TRUE(draw().contains("parse error")) << draw();
+    EXPECT_FALSE(draw().contains("125.00 ms"));
+    key(Key::kF9);
+    key(Key::kDown);
+    key(Key::kEnter);
+    EXPECT_EQ(calls, 4);
+    EXPECT_EQ(ui->editor().text(), sql);
+    EXPECT_TRUE(draw().contains("parse error"));
+    EXPECT_TRUE(draw().contains("[stale]"));
+    EXPECT_TRUE(ui->Handle({.key = Key::kControl, .text = "z", .control = true}, kWide));
+    EXPECT_EQ(ui->editor().text(), draft);
+    return arrow::Status::OK();
+  };
+  const auto result =
+      Invoke({"tui", "--threads", "1", "--table", "t=" + path_, "-c", draft}, "", hooks);
+  EXPECT_EQ(result.code, kExitOk) << result.err;
+  EXPECT_TRUE(result.out.empty());
+  EXPECT_TRUE(result.err.empty());
+}
+
+TEST_F(CliTest, WorkspaceScrollsTableTextAndResetsOnNewSubmission) {
+  using tui::Key;
+  constexpr tui::Size kSmall{.rows = 10, .columns = 36};
+  const std::string name = std::string(42, 'w') + "tail";
+  tui::Workspace ui("SELECT EventDate AS " + name + " FROM t");
+  ASSERT_TRUE(ui.Register("t=" + path_).ok());
+  const auto draw = [&] { return ui.Draw(kSmall, false).frame.Render(); };
+  const auto key = [&](Key code) { EXPECT_TRUE(ui.Handle({.key = code}, kSmall)); };
+  key(Key::kF5);
+  key(Key::kTab);
+  EXPECT_TRUE(draw().contains("> Results"));
+  EXPECT_TRUE(draw().contains("19000"));
+  EXPECT_FALSE(draw().contains("tail"));
+  for (int i = 0; i < 3; ++i) {
+    key(Key::kRight);
+    EXPECT_FALSE(draw().empty());
+  }
+  EXPECT_TRUE(draw().contains("tail"));
+  key(Key::kLeft);
+  key(Key::kHome);
+  key(Key::kPageDown);
+  EXPECT_TRUE(draw().contains("(3 rows)"));
+  key(Key::kUp);
+  EXPECT_FALSE(draw().contains("(3 rows)"));
+  key(Key::kEnd);
+  EXPECT_TRUE(draw().contains("(3 rows)"));
+  key(Key::kPageUp);
+  EXPECT_FALSE(draw().contains("(3 rows)"));
+  key(Key::kDown);
+  key(Key::kF5);
+  EXPECT_TRUE(draw().contains(std::string(35, 'w')));
+  key(Key::kEscape);
+  EXPECT_TRUE(ui.Handle({.key = Key::kControl, .text = "a", .control = true}, kSmall));
+  EXPECT_TRUE(
+      ui.Handle({.key = Key::kPaste, .text = "SELECT '\033[5m' AS x FROM t LIMIT 1"}, kSmall));
+  key(Key::kF5);
+  EXPECT_TRUE(draw().contains("\\x1B[5m"));
+  EXPECT_FALSE(draw().contains("\033[5m"));
+}
+
+TEST_F(CliTest, WorkspaceReleasesResultsBeforeRunningAndRecoversFromMemoryErrors) {
+  // A single-thread metadata count has the same peak in Execute and ExplainAnalyze. Use
+  // exactly that budget so retaining the previous result's buffers breaks the second run.
+  const std::string sql = "SELECT COUNT(*) FROM t";
+  const auto profile = Invoke({"explain", "--analyze", "--format", "json", "--threads", "1",
+                               "--table", "t=" + path_, "-c", sql});
+  ASSERT_EQ(profile.code, kExitOk) << profile.err;
+  std::smatch peak;
+  ASSERT_TRUE(
+      std::regex_search(profile.out, peak, std::regex(R"("peak_memory_bytes":([1-9][0-9]*))")));
+
+  using tui::Key;
+  constexpr tui::Size kWide{.rows = 24, .columns = 120};
+  CliHooks hooks;
+  hooks.workspace = [&](const WorkspaceFactory& start) -> arrow::Status {
+    ARROW_ASSIGN_OR_RAISE(auto ui, start());
+    const auto draw = [&] { return ui->Draw(kWide, false).frame.Render(); };
+    const auto run = [&] {
+      EXPECT_TRUE(ui->Handle({.key = Key::kF5}, kWide));
+      return draw();
+    };
+    const auto replace = [&](const std::string& text) {
+      EXPECT_TRUE(ui->Handle({.key = Key::kControl, .text = "a", .control = true}, kWide));
+      EXPECT_TRUE(ui->Handle({.key = Key::kPaste, .text = text}, kWide));
+    };
+    EXPECT_FALSE(draw().contains("count_star()"));
+    for (int i = 0; i < 2; ++i) {
+      const auto output = run();
+      EXPECT_TRUE(output.contains("count_star()")) << output;
+      EXPECT_TRUE(output.contains("1 row"));
+      EXPECT_TRUE(output.contains("peak"));
+    }
+
+    replace("SELECT EventDate FROM t ORDER BY EventDate");
+    const auto error = run();
+    EXPECT_TRUE(error.contains("memory error")) << error;
+    EXPECT_FALSE(error.contains("count_star()"));
+    EXPECT_FALSE(error.contains("1 row"));
+    replace(sql);
+    const auto recovered = run();
+    EXPECT_TRUE(recovered.contains("count_star()"));
+    EXPECT_FALSE(recovered.contains("memory error"));
+    return arrow::Status::OK();
+  };
+  const auto result = Invoke({"tui", "--threads", "1", "--memory-limit", peak[1].str(), "--table",
+                              "t=" + path_, "-c", sql},
+                             "", hooks);
+  EXPECT_EQ(result.code, kExitOk) << result.err;
+}
+
+TEST_F(CliTest, WorkspaceOnlySuccessfulRegistrationMakesResultsStale) {
+  constexpr tui::Size kWide{.rows = 24, .columns = 120};
+  CliHooks hooks;
+  hooks.workspace = [&](const WorkspaceFactory& start) -> arrow::Status {
+    ARROW_ASSIGN_OR_RAISE(auto ui, start());
+    const auto draw = [&] { return ui->Draw(kWide, false).frame.Render(); };
+    EXPECT_TRUE(ui->Handle({.key = tui::Key::kF5}, kWide));
+    EXPECT_TRUE(draw().contains("19000"));
+    EXPECT_TRUE(ui->Register("T=" + path_).IsAlreadyExists());
+    EXPECT_FALSE(draw().contains("stale"));
+    ARROW_RETURN_NOT_OK(ui->Register("other=" + path_));
+    EXPECT_TRUE(draw().contains("stale"));
+    EXPECT_TRUE(draw().contains("19000"));
+    EXPECT_TRUE(ui->Handle({.key = tui::Key::kF5}, kWide));
+    EXPECT_FALSE(draw().contains("stale"));
+    EXPECT_TRUE(draw().contains("3 rows"));
+    return arrow::Status::OK();
+  };
+  const auto result =
+      Invoke({"tui", "--threads", "1", "--table", "t=" + path_, "-c", "SELECT EventDate FROM t"},
+             "", hooks);
+  EXPECT_EQ(result.code, kExitOk) << result.err;
+}
+
 TEST_F(CliTest, WorkspaceRejectsInvalidStartupTablesAndOptions) {
   CliHooks hooks;
   int opened = 0;

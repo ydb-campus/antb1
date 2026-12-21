@@ -177,8 +177,21 @@ or column, Home and End to jump to the first or last item, and Left and Right to
 Left on a column selects its table. Enter inserts the selected name as one double-quoted SQL identifier,
 replaces any selection and returns to the editor. Ctrl+Z undoes the insertion.
 
-At this stage of [ADR 0047](adr/0047-interactive-sql-workspace.md), use `query` and `explain` separately
-to run SQL or inspect a plan. The editor never writes back to the file. **Quitting discards all edits.**
+**F5 runs the selection or, with nothing selected, the entire buffer as one statement.** Opening the
+editor never runs SQL. While a query runs, wait for the busy screen to close or press Ctrl+C to exit
+the process. A failed submission clears the previous result. For SQL errors, an exclamation mark labels
+the line in the editor. The diagnostic uses the original buffer's line and byte column, even for a selection.
+
+Press Tab from the editor to focus Results. Scroll with the arrow keys, Page Up and Page Down. Home returns
+to the top left and End jumps to the last page. F4 expands the focused pane. The heading previews the
+submitted SQL and marks the output stale after an edit or a new registration. The summary shows row and
+column counts, elapsed execution time and peak session memory in bytes. This stage of
+[ADR 0047](adr/0047-interactive-sql-workspace.md) formats the entire table in memory. Use `LIMIT` for
+large results and the one-shot `explain` command for plans.
+
+F9 lists the last 100 distinct submissions, including failures, newest first. Choose one with the arrow
+keys and press Enter to replace the buffer without executing it. Ctrl+Z undoes a recall. The editor never
+writes back to the file. **Quitting discards all edits and history.**
 
 | Key | Action |
 | --- | --- |
@@ -192,6 +205,8 @@ to run SQL or inspect a plan. The editor never writes back to the file. **Quitti
 | F2 | Toggle the schema sidebar or open the full browser on narrow screens |
 | F3 | Add a Parquet table |
 | F4 | Maximize or restore the focused pane |
+| F5 | Run selected SQL or the entire buffer |
+| F9 | Recall a submission from history |
 | Ctrl+Q, Ctrl+C | Quit normally or interrupt with exit code 130 |
 
 ## Grammar

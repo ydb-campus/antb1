@@ -69,6 +69,8 @@ std::size_t Selection::end() const { return std::max(anchor, cursor); }
 
 Editor::Editor(std::string sql) : sql_(Lines(std::move(sql))) {}
 
+void Editor::Load(std::string sql) { Replace({.cursor = sql_.size()}, std::move(sql)); }
+
 std::string_view Editor::selected() const {
   return text().substr(selection_.start(), selection_.end() - selection_.start());
 }
@@ -104,6 +106,7 @@ void Editor::Vertical(bool up, bool extend) {
 
 void Editor::Apply(const Edit& change) {
   sql_.replace(change.at, change.removed.size(), change.inserted);
+  ++revision_;
   Move(change.at + change.inserted.size(), false);
 }
 
@@ -131,6 +134,7 @@ void Editor::Control(std::string_view key) {
   } else if (key == "z" && !undo_.empty()) {
     const auto& edit = undo_.back();
     sql_.replace(edit.at, edit.inserted.size(), edit.removed);
+    ++revision_;
     selection_ = edit.before;
     preferred_column_.reset();
     redo_.push_back(std::move(undo_.back()));

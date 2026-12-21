@@ -22,8 +22,10 @@ struct Selection {
 class Editor {
  public:
   explicit Editor(std::string sql);
+  void Load(std::string sql);
   void Handle(const Event& event);
   std::string_view text() const { return sql_; }
+  std::size_t revision() const { return revision_; }
   Selection selection() const { return selection_; }
   std::string_view selected() const;
   std::size_t LineStart() const;
@@ -45,6 +47,7 @@ class Editor {
   void Vertical(bool up, bool extend);
 
   std::string sql_;
+  std::size_t revision_ = 0;
   Selection selection_;
   std::optional<int> preferred_column_;
   std::deque<Edit> undo_;

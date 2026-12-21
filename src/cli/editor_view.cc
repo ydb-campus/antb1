@@ -4,7 +4,6 @@
 #include <string_view>
 
 #include "antb1/common/narrow.h"
-#include "antb1/common/utf8.h"
 
 #include "workspace.h"
 
@@ -147,20 +146,15 @@ Position Workspace::DrawEditor(Frame& frame, int left, int width, int height) {
     const auto number = top_ + Narrow<std::size_t>(i);
     const auto end = std::min(sql.find('\n', start), sql.size());
     const auto text = sql.substr(start, end - start);
-    const auto hidden = Clip(text, scroll_);
+    const auto hidden = SkipColumns(text, scroll_);
     const int row = i + 2;
     frame.Put({.row = row, .column = left}, std::format("{:>{}}", number + 1, digits),
               number == line ? Style::kAccent : Style::kMuted);
-    auto first = start + hidden.bytes;
-    int pad = 0;
-    if (hidden.columns < scroll_ && first < end) {
-      // The left edge cuts a wide character or an escaped byte. Pad the visible remainder.
-      const auto length = std::max<std::size_t>(1, Utf8SequenceLength(sql, first));
-      const auto item = Clip(sql.substr(first, length), 4);
-      pad = item.columns - (scroll_ - hidden.columns);
-      first += item.bytes;
+    if (number + 1 == results_.error_line()) {
+      frame.Put({.row = row, .column = left + digits}, "!", Style::kLiteral);
     }
-    painter.Line({.row = row, .column = left + gutter + pad}, first, end, available - pad);
+    painter.Line({.row = row, .column = left + gutter + hidden.padding}, start + hidden.bytes, end,
+                 available - hidden.padding);
     if (end == sql.size()) {
       break;
     }

@@ -3,8 +3,11 @@
 #include <array>
 #include <csignal>
 #include <cstdlib>
+#include <memory>
+#include <sstream>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -164,6 +167,14 @@ class TerminalTest : public testing::Test {
     EXPECT_EQ(restored.c_oflag, saved_.c_oflag);
     EXPECT_EQ(restored.c_cc[VINTR], saved_.c_cc[VINTR]);
   }
+  void ReadScreens(std::string& output) const {
+    std::array<char, 1024> buffer{};
+    while (!output.ends_with("\033[?1049l")) {
+      const auto count = read(master_, buffer.data(), buffer.size());
+      ASSERT_GT(count, 0);
+      output.append(buffer.data(), Narrow<std::size_t>(count));
+    }
+  }
   void TearDown() override {
     if (slave_ >= 0) {
       close(slave_);
@@ -269,17 +280,45 @@ TEST_F(TerminalTest, ShowsBusyScreenBeforeRegistrationError) {
   CheckRestored();
 
   std::string output;
-  std::array<char, 1024> buffer{};
-  while (!output.ends_with("\033[?1049l")) {
-    const auto count = read(master_, buffer.data(), buffer.size());
-    ASSERT_GT(count, 0);
-    output.append(buffer.data(), Narrow<std::size_t>(count));
-  }
+  ReadScreens(output);
   const auto busy = output.find("Opening Parquet tables...");
   const auto error = output.find("--table expects");
   ASSERT_NE(error, std::string::npos);
   EXPECT_LT(output.find("Add Parquet table"), busy);
   EXPECT_LT(busy, error);
+}
+
+TEST_F(TerminalTest, InterruptDuringF5RestoresAfterBusyScreen) {
+  SetSize(10, 40);
+  auto hooks = Console(slave_, slave_, "xterm", false);
+  const auto launch = hooks.workspace;
+  hooks.workspace = [&](const WorkspaceFactory& start) {
+    return launch([&] -> arrow::Result<std::unique_ptr<Workspace>> {
+      // Queue F5 after raw mode is active. Ctrl+Q prevents a stalled test if F5 is ignored.
+      constexpr auto kKeys = "\033[15~\021"sv;
+      if (write(master_, kKeys.data(), kKeys.size()) != Narrow<ssize_t>(kKeys.size())) {
+        return arrow::Status::IOError("cannot submit SQL");
+      }
+      return start();
+    });
+  };
+  // Interrupt when Execute returns the bind error, before control returns to the event loop.
+  hooks.seconds = [calls = 0] mutable {
+    if (++calls == 2) {
+      std::raise(SIGINT);
+    }
+    return 0.0;
+  };
+  const std::vector<std::string> args{"antb1",     "tui", "-c", "SELECT * FROM missing",
+                                      "--threads", "1"};
+  std::istringstream in;
+  std::ostringstream out;
+  std::ostringstream err;
+  ASSERT_EXIT(_exit(RunCli(args, in, out, err, hooks)), testing::ExitedWithCode(130), "");
+  CheckRestored();
+  std::string output;
+  ReadScreens(output);
+  EXPECT_TRUE(output.contains("Running SQL..."));
 }
 
 TEST_F(TerminalTest, InterruptRestoresWithoutAnEventLoop) {
