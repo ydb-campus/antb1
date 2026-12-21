@@ -227,7 +227,8 @@ struct WindowBuckets {
 };
 
 // Each endpoint initially belongs to an upstream hash bucket. Keep equal SQL partition keys
-// together while splitting an oversized mixed bucket across otherwise idle workers.
+// together. Even with every worker busy, separating a mixed bucket can let its sorts skip
+// the partition keys. Use the spare endpoints for extra tasks on the same executor.
 std::size_t SplitRankBuckets(std::span<RowRef> rows, std::span<std::size_t> ends,
                              const RowComparator& partition,
                              std::span<const RowComparator::KeyArrays> arrays, std::size_t threads,
@@ -241,8 +242,11 @@ std::size_t SplitRankBuckets(std::span<RowRef> rows, std::span<std::size_t> ends
     }
   }
   const auto populated = tasks;
-  const auto max_tasks = std::min(threads, ends.size());
-  const auto minimum = std::max<std::size_t>(kChunkRows, rows.size() / threads);
+  constexpr std::size_t kTasksPerWorker = 4;
+  const auto max_tasks = std::min(threads * kTasksPerWorker, ends.size());
+  // Keep the per-worker size threshold when there are more workers than upstream buckets.
+  const auto minimum =
+      std::max<std::size_t>(kChunkRows, rows.size() / std::max(threads, max_tasks));
   const auto less = [&](RowRef a, RowRef b) {
     return partition.Compare(arrays[a.chunk], a.row, arrays[b.chunk], b.row) < 0;
   };

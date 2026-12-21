@@ -379,24 +379,36 @@ TEST_F(WindowTest, BucketWorkersWriteNullablePrefixesToTheirOriginalBatchPositio
                                plan::TraceOutcome::kApplied, {{"source", 0}, {"call", 1}});
 }
 
-// All batches come from one bucket. Other buckets in the advertised distribution are empty.
-class OneBucketSource final : public Operator {
+// The producer advertises 32 buckets and supplies one bucket ID per batch.
+class BucketSource final : public Operator {
  public:
-  OneBucketSource(const std::shared_ptr<arrow::Schema>& schema, std::vector<Batch> batches)
-      : source_(schema, std::move(batches)) {}
+  BucketSource(const std::shared_ptr<arrow::Schema>& schema, std::vector<Batch> batches,
+               std::vector<std::size_t> buckets)
+      : source_(schema, std::move(batches)), buckets_(std::move(buckets)) {}
   const std::shared_ptr<arrow::Schema>& output_schema() const override {
     return source_.output_schema();
   }
   const BatchPartition* RequestPartitioning(int column, PartitionRequest /*request*/) override {
     return column == 0 ? &partition_ : nullptr;
   }
-  arrow::Status Open(ExecContext& ctx) override { return source_.Open(ctx); }
-  arrow::Result<Batch> Next() override { return source_.Next(); }
+  arrow::Status Open(ExecContext& ctx) override {
+    next_ = 0;
+    return source_.Open(ctx);
+  }
+  arrow::Result<Batch> Next() override {
+    ARROW_ASSIGN_OR_RAISE(auto batch, source_.Next());
+    if (!batch.end()) {
+      partition_.bucket = buckets_.at(next_++);
+    }
+    return batch;
+  }
   arrow::Status Close() override { return source_.Close(); }
 
  private:
   ScriptedSource source_;
-  BatchPartition partition_{.count = 32, .bucket = 13};
+  std::vector<std::size_t> buckets_;
+  std::size_t next_ = 0;
+  BatchPartition partition_{.count = 32};
 };
 
 TEST_F(WindowTest, OversizedRankBucketsSplitOnlyBetweenCompletePartitions) {
@@ -429,7 +441,9 @@ TEST_F(WindowTest, OversizedRankBucketsSplitOnlyBetweenCompletePartitions) {
     ASSERT_TRUE(expected.ok()) << expected.status();
     testing::ExpectRuntimeChoice(serial_profile, "window_order", "standalone_rank",
                                  plan::TraceOutcome::kApplied, {{"rank", 1}, {"local", 0}});
-    WindowOperator distributed(std::make_unique<OneBucketSource>(schema, batches), {Rank()});
+    WindowOperator distributed(
+        std::make_unique<BucketSource>(schema, batches, std::vector<std::size_t>{13, 13}),
+        {Rank()});
     ProfileNode profile(true);
     distributed.set_profile(&profile);
     ExecContext ctx{.executor = &executor, .threads = 4};
@@ -470,6 +484,63 @@ TEST_F(WindowTest, OversizedRankBucketsSplitOnlyBetweenCompletePartitions) {
     testing::ExpectRuntimeChoice(local_profile, "window_reuse", "rank_average",
                                  plan::TraceOutcome::kApplied, {{"source", 0}, {"call", 1}});
   }
+}
+
+TEST_F(WindowTest, RankSplitsMixedBucketsEvenWithTwoBucketsPerWorker) {
+  // Four populated buckets on two workers. Each large bucket has halves just below
+  // one quarter of all rows, but large enough to sort separately with eight tasks.
+  constexpr int64_t kHalfRows = 65'536;
+  constexpr int64_t kRows = 2 * kHalfRows;
+  arrow::Int64Builder keys;
+  arrow::Int64Builder scores;
+  ASSERT_TRUE(keys.Reserve(kRows).ok());
+  ASSERT_TRUE(scores.Reserve(kRows).ok());
+  for (int64_t i = 0; i < kRows; ++i) {
+    if (i % 257 < 128) {
+      keys.UnsafeAppendNull();
+    } else {
+      keys.UnsafeAppend(1);
+    }
+    if (i % 11 == 0) {
+      scores.UnsafeAppendNull();
+    } else {
+      scores.UnsafeAppend(i % 31);
+    }
+  }
+  const auto schema =
+      arrow::schema({arrow::field("k", arrow::int64()), arrow::field("v", arrow::int64())});
+  const auto values = scores.Finish().ValueOrDie();
+  const auto mixed = arrow::RecordBatch::Make(schema, kRows, {keys.Finish().ValueOrDie(), values});
+  const auto uniform = [&](int64_t key, int64_t rows) {
+    const auto column = arrow::MakeArrayFromScalar(arrow::Int64Scalar(key), rows).ValueOrDie();
+    return arrow::RecordBatch::Make(schema, rows, {column, values->Slice(0, rows)});
+  };
+  const std::vector<Batch> batches{{.data = mixed->Slice(0, 47003)},
+                                   {.data = uniform(2, kRows)},
+                                   {.data = uniform(3, 8)},
+                                   {.data = mixed->Slice(47003)},
+                                   {.data = uniform(4, 8)}};
+  WindowOperator serial(std::make_unique<ScriptedSource>(schema, batches), {Rank()});
+  const auto expected = Drain(serial, ExecContext{});
+  ASSERT_TRUE(expected.ok()) << expected.status();
+  WindowOperator distributed(
+      std::make_unique<BucketSource>(schema, batches, std::vector<std::size_t>{2, 9, 13, 2, 25}),
+      {Rank()});
+  InlineWindowExecutor executor;
+  ProfileNode profile(true);
+  distributed.set_profile(&profile);
+  const auto result = Drain(distributed, {.executor = &executor, .threads = 2});
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_TRUE((*expected)->Equals(**result));
+  testing::ExpectRuntimeChoice(
+      profile, "rank_split", "different_partitions", plan::TraceOutcome::kApplied,
+      {{"rows", kRows}, {"tasks", 4}, {"min_half", kHalfRows}, {"task_limit", 8}});
+  testing::ExpectRuntimeChoice(profile, "rank_split", "same_quartiles",
+                               plan::TraceOutcome::kRejected, {{"rows", kRows}});
+  const auto metrics = profile.metrics();
+  const auto splits = std::ranges::find(metrics, "rank_bucket_splits", &ProfileMetric::name);
+  ASSERT_NE(splits, metrics.end());
+  EXPECT_EQ(splits->value, 1);
 }
 
 TEST_F(WindowTest, RankPeersAcrossMasksBatchesAndSpecificationsKeepRowIdentity) {

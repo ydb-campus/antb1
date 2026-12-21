@@ -921,8 +921,11 @@ An ordered rank window can reuse this layout when all its calls partition on tha
 It sorts disjoint ranges of row references on the query executor, compares the actual window
 keys inside each bucket, and writes ranks in input row order. It passes the distribution to a
 subsequent GROUP BY on the same column, which consumes each batch directly into its bucket's
-aggregate table. When a mixed rank bucket is large and workers are available, a sample of its
-partition keys selects a pivot. The worker ranges on either side contain whole SQL partitions.
+aggregate table. A large mixed rank bucket can split even when every worker already has a
+sort task. A sample of its partition keys selects a pivot that keeps each SQL partition on
+one side. A range containing a single partition can skip the partition keys when sorting.
+Splitting targets up to four tasks per worker within the existing bucket directory. The
+executor uses the same worker pool. Small buckets and single-partition buckets stay intact.
 The profile counts populated buckets as `rank_buckets` and `group_buckets`, and extra sort
 ranges as `rank_bucket_splits`.
 
