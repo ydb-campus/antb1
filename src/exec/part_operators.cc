@@ -1454,10 +1454,6 @@ arrow::Status PartGroupAggregateOperator::Close() {
 
 // ---- PartGroupingSetsOperator ----
 
-// The fewest bytes a merged group is taken to hold when the second level's batches are sized: its
-// keys and one state each, at the least.
-constexpr int64_t kMinGroupBytes = 64;
-
 PartGroupingSetsOperator::PartGroupingSetsOperator(
     PartPipeline pipeline, int64_t num_parts, int input_width, std::vector<plan::BoundColumn> keys,
     std::vector<std::vector<std::size_t>> sets, std::vector<plan::AggregateCall> aggregates,
@@ -1646,6 +1642,14 @@ arrow::Status PartGroupingSetsOperator::Merge() {
 
 namespace {
 
+// Estimate the cost of a group from the budget's current charge, with a floor for keys
+// and aggregate states so even a small root contributes to the batch allowance.
+int64_t EstimatedGroupBytes(const MemoryBudget* budget, int64_t groups) {
+  constexpr int64_t kMinGroupBytes = 64;
+  return std::max(kMinGroupBytes,
+                  budget != nullptr && groups > 0 ? budget->bytes_allocated() / groups : 0);
+}
+
 // All of a table's groups, as MergeProjected takes them.
 std::vector<std::uint32_t> EveryGroup(const GroupTable& table) {
   std::vector<std::uint32_t> groups(table.num_groups());
@@ -1662,7 +1666,68 @@ arrow::compute::ExecBatch PartGroupingSetsOperator::Projected(
                              : arrow::compute::ExecBatch({}, static_cast<int64_t>(groups));
 }
 
-arrow::Status PartGroupingSetsOperator::Probe() {
+arrow::Result<std::unique_ptr<GroupTable>> PartGroupingSetsOperator::MakeSubtotal(
+    std::size_t set, bool partial) const {
+  return GroupTable::Make(
+      SetKeys(keys_, shape_.sets[set]), aggregates_, input_width_, pool_, budget_,
+      /*first_keys=*/true, GroupTable::kPartitions,
+      {.estimate = false, .first_seen_order = partial && !shape_.rollup.empty()},
+      GroupTableMode::kSeparate, profile());
+}
+
+arrow::Result<std::vector<std::size_t>> PartGroupingSetsOperator::TryParallelRollup(
+    int64_t groups, std::size_t largest) {
+  // When every nonempty subtotal keeps the routing key, the probe only has to decide
+  // whether to chain levels. Build the first level in all buckets at once, so the largest
+  // bucket's merge overlaps the others. Small roots rarely pay for the extra barrier.
+  constexpr int64_t kMinRollupGroups = 4096;
+  if (threads_ <= 1 || groups < kMinRollupGroups ||
+      !std::ranges::all_of(
+          shape_.rollup,
+          [&](const auto& level) {
+            return shape_.sets[level.set].empty() || derivation_[level.set] == Derivation::kLocal;
+          })) {
+    return std::vector<std::size_t>{};
+  }
+  const auto& first = shape_.rollup.front();
+  const auto& root = tables_[first.parent];
+  std::vector<std::size_t> active;
+  for (std::size_t p = 0; p < root.size(); ++p) {
+    if (root[p]->num_groups() != 0) {
+      active.push_back(p);
+    }
+  }
+  if (active.size() < 2) {
+    return std::vector<std::size_t>{};
+  }
+  // Admit the entire batch before allocating any partials. Even a non-reducing
+  // subtotal has at most as many groups as the root. Otherwise keep the normal
+  // largest-bucket probe, which can get a tighter estimate or split the batch.
+  group_bytes_ = EstimatedGroupBytes(budget_, groups);
+  for (const auto& level : shape_.rollup) {
+    estimate_[level.set] = shape_.sets[level.set].empty() ? 1 : groups;
+  }
+  auto batch = NextBatch(0);
+  if (batch.size() != shape_.rollup.size()) {
+    return std::vector<std::size_t>{};
+  }
+  std::ranges::sort(active, std::greater{}, [&](auto p) { return root[p]->num_groups(); });
+  ARROW_RETURN_NOT_OK(ForEach(executor_, active.size(), [&](std::size_t i) -> arrow::Status {
+    const auto p = active[i];
+    ARROW_ASSIGN_OR_RAISE(auto table, MakeSubtotal(first.set, true));
+    ARROW_RETURN_NOT_OK(table->MergeProjectedChunks(*root[p], first.columns));
+    partial_[first.set][p] = std::move(table);
+    return arrow::Status::OK();
+  }));
+  chain_rollup_ =
+      int64_t{partial_[first.set][largest]->num_groups()} * 4 <= root[largest]->num_groups();
+  if (profile() != nullptr) {
+    profile()->Add("parallel_rollup_buckets", MetricUnit::kCount, Narrow<int64_t>(active.size()));
+  }
+  return batch;
+}
+
+arrow::Result<std::vector<std::size_t>> PartGroupingSetsOperator::Probe() {
   const GroupingSetsShape& shape = shape_;
   const std::size_t sets = shape.sets.size();
   // A set retaining the routing key can finish within each root bucket. For the others,
@@ -1713,12 +1778,7 @@ arrow::Status PartGroupingSetsOperator::Probe() {
     if (root.num_groups() == 0) {
       return arrow::Status::OK();  // no groups: either way merges nothing
     }
-    ARROW_ASSIGN_OR_RAISE(
-        auto table,
-        GroupTable::Make(SetKeys(keys_, shape.sets[s]), aggregates_, input_width_, pool_, budget_,
-                         /*first_keys=*/true, GroupTable::kPartitions,
-                         {.estimate = false, .first_seen_order = !shape.rollup.empty()},
-                         GroupTableMode::kSeparate, profile()));
+    ARROW_ASSIGN_OR_RAISE(auto table, MakeSubtotal(s, true));
     ARROW_RETURN_NOT_OK(table->MergeProjectedChunks(source, columns));
     const int64_t groups = table->num_groups();
     // The set's groups over the whole root, at the partition's ratio, and at most the root's.
@@ -1747,6 +1807,11 @@ arrow::Status PartGroupingSetsOperator::Probe() {
   chain_rollup_ = false;
   if (!shape.rollup.empty()) {
     const auto& first = shape.rollup.front();
+    ARROW_ASSIGN_OR_RAISE(auto batch,
+                          TryParallelRollup(root_groups[first.parent], largest[first.parent]));
+    if (!batch.empty()) {
+      return batch;
+    }
     ARROW_RETURN_NOT_OK(probe_root(first.set));
     std::erase(probes, first.set);
     const auto p = largest[first.parent];
@@ -1769,21 +1834,12 @@ arrow::Status PartGroupingSetsOperator::Probe() {
     ARROW_RETURN_NOT_OK(ForEach(limited && local_probes ? nullptr : executor_, probes.size(),
                                 [&](std::size_t i) { return probe_root(probes[i]); }));
   }
-  // The bytes of a group, as the roots hold them: the budget's charge after the first level, and
-  // at least kMinGroupBytes, so that an estimate is never 0 and a limit always weighs every set.
   int64_t groups = 0;
   for (const std::size_t r : roots_) {
     groups += root_groups[r];
   }
-  group_bytes_ = std::max<int64_t>(
-      kMinGroupBytes, budget_ != nullptr && groups > 0 ? budget_->bytes_allocated() / groups : 0);
-  if (profile() != nullptr) {
-    profile()->Add("direct_sets", MetricUnit::kCount,
-                   std::ranges::count(derivation_, Derivation::kSplit));
-    profile()->Add("colocated_sets", MetricUnit::kCount,
-                   std::ranges::count(derivation_, Derivation::kLocal));
-  }
-  return arrow::Status::OK();
+  group_bytes_ = EstimatedGroupBytes(budget_, groups);
+  return NextBatch(0);
 }
 
 std::vector<std::size_t> PartGroupingSetsOperator::NextBatch(std::size_t from_entry) const {
@@ -1794,13 +1850,13 @@ std::vector<std::size_t> PartGroupingSetsOperator::NextBatch(std::size_t from_en
   const int64_t allowance =
       limit.has_value() ? std::max<int64_t>(0, (*limit - budget_->bytes_allocated()) / 2) : 0;
   std::vector<std::size_t> batch;
-  int64_t bytes = 0;
+  Int128 bytes = 0;
   for (std::size_t e = from_entry; e < shape.entries.size(); ++e) {
     const std::size_t s = shape.entries[e];
     if (shape.root(s) || derived_[s] || std::ranges::find(batch, s) != batch.end()) {
       continue;
     }
-    const int64_t set_bytes = estimate_[s] * group_bytes_;
+    const Int128 set_bytes = Int128{estimate_[s]} * group_bytes_;
     if (!batch.empty() && limit.has_value() && bytes + set_bytes > allowance) {
       break;
     }
@@ -1812,13 +1868,6 @@ std::vector<std::size_t> PartGroupingSetsOperator::NextBatch(std::size_t from_en
 
 arrow::Status PartGroupingSetsOperator::DeriveBatch(const std::vector<std::size_t>& batch) {
   const GroupingSetsShape& shape = shape_;
-  const auto make_table = [&](std::size_t s, bool partial = false) {
-    return GroupTable::Make(
-        SetKeys(keys_, shape.sets[s]), aggregates_, input_width_, pool_, budget_,
-        /*first_keys=*/true, GroupTable::kPartitions,
-        {.estimate = false, .first_seen_order = partial && !shape.rollup.empty()},
-        GroupTableMode::kSeparate, profile());
-  };
   const std::size_t sets = shape.sets.size();
   std::size_t partitions = 1;
   for (const std::size_t r : roots_) {
@@ -1840,9 +1889,11 @@ arrow::Status PartGroupingSetsOperator::DeriveBatch(const std::vector<std::size_
       most_pending = std::max(most_pending, Narrow<std::size_t>(pending));
     }
   }
-  // All parents stay in this batch until their children are built. A bounded batch can fall
-  // back to reading the root without retaining intermediate tables across SQL output entries.
-  const bool chained = chain_rollup_ && batch.size() == shape.rollup.size();
+  // Schedule a complete rollup finest first, even when levels are independent. This keeps
+  // the prebuilt subtotal at the start, so the remaining work stripes evenly across lanes.
+  // Only a complete batch can retain every parent until its children are built.
+  const bool complete_rollup = batch.size() == shape.rollup.size();
+  const bool chained = chain_rollup_ && complete_rollup;
   // If the buckets alone leave workers idle, independent subtotals can read the same immutable
   // source chunks. A split set or an emitted root needs a shared key snapshot: keep that work
   // on one lane per bucket, since an Arrow Grouper reuses scratch in GetUniques().
@@ -1871,7 +1922,7 @@ arrow::Status PartGroupingSetsOperator::DeriveBatch(const std::vector<std::size_
           const GroupTable& root = *tables_[r][p];
           std::optional<KeySnapshot> uniques;
           for (std::size_t i = task % lanes; i < batch.size(); i += lanes) {
-            const auto s = chained ? shape.rollup[i].set : batch[i];
+            const auto s = complete_rollup ? shape.rollup[i].set : batch[i];
             if (shape.sources[s] != r || partial_[s][p] != nullptr) {
               continue;
             }
@@ -1885,7 +1936,7 @@ arrow::Status PartGroupingSetsOperator::DeriveBatch(const std::vector<std::size_
                                                 GroupTable::kPartitions, pool_));
               continue;
             }
-            ARROW_ASSIGN_OR_RAISE(auto table, make_table(s, true));
+            ARROW_ASSIGN_OR_RAISE(auto table, MakeSubtotal(s, true));
             if (chained && i > 0) {
               const auto& level = shape.rollup[i];
               ARROW_RETURN_NOT_OK(
@@ -1916,7 +1967,7 @@ arrow::Status PartGroupingSetsOperator::DeriveBatch(const std::vector<std::size_
       tables_[s] = std::move(partial_[s]);
       for (auto& table : tables_[s]) {
         if (table == nullptr) {  // empty root bucket
-          ARROW_ASSIGN_OR_RAISE(table, make_table(s));
+          ARROW_ASSIGN_OR_RAISE(table, MakeSubtotal(s, false));
         }
       }
       continue;
@@ -1930,7 +1981,7 @@ arrow::Status PartGroupingSetsOperator::DeriveBatch(const std::vector<std::size_
   ARROW_RETURN_NOT_OK(ForEach(executor_, finals.size(), [&](std::size_t i) -> arrow::Status {
     const auto [s, q] = finals[i];
     const std::vector<std::unique_ptr<GroupTable>>& roots = tables_[shape.sources[s]];
-    ARROW_ASSIGN_OR_RAISE(auto table, make_table(s));
+    ARROW_ASSIGN_OR_RAISE(auto table, MakeSubtotal(s, false));
     for (std::size_t p = 0; p < roots.size(); ++p) {
       if (partial_[s][p] != nullptr) {
         ARROW_RETURN_NOT_OK(table->MergePartition(*partial_[s][p], q));
@@ -1984,10 +2035,15 @@ arrow::Status PartGroupingSetsOperator::Prepare() {
     }
   }
   const ProfileTimer derive(profile(), "derive");
-  ARROW_RETURN_NOT_OK(Probe());
+  ARROW_ASSIGN_OR_RAISE(const auto first, Probe());
+  if (profile() != nullptr) {
+    profile()->Add("direct_sets", MetricUnit::kCount,
+                   std::ranges::count(derivation_, Derivation::kSplit));
+    profile()->Add("colocated_sets", MetricUnit::kCount,
+                   std::ranges::count(derivation_, Derivation::kLocal));
+  }
   // The first batch before the first row, so that without a memory limit (one batch) every set's
   // finalize errors come first.
-  const std::vector<std::size_t> first = NextBatch(0);
   if (!first.empty()) {
     ARROW_RETURN_NOT_OK(DeriveBatch(first));
   }

@@ -907,10 +907,15 @@ still compare every grouping key. Raw rows, partial groups and derived grouping 
 same routing hash when the set includes the column. Each such subtotal is complete in its
 root bucket, so it can be emitted directly after the local merge. Exact nested grouping sets can derive each
 subtotal from its immediate finer level using the existing aggregate states and key chunks. The
-part operator measures the first subtotal in the largest root bucket. When it reduces the group count at
-least fourfold and all levels fit the same budgeted batch, each bucket builds them in dependency order.
-Under a memory limit, non-reducing colocated probes keep only their size estimates until their
-batch is selected. Other batches read their subtotals from the finest groups. When the active buckets leave workers idle,
+part operator measures the first subtotal in the largest root bucket. If every nonempty subtotal
+keeps the routing key, it can first estimate a batch assuming each subtotal is as large as the root.
+When the entire rollup fits that estimate and at least two buckets share 4,096 or more groups,
+workers build the first subtotal across buckets in parallel, starting with the largest buckets.
+Otherwise the operator probes the largest bucket for tighter estimates. Under a memory limit,
+those probes discard non-reducing colocated tables until their batch is selected.
+When the first subtotal reduces the largest bucket at least fourfold and all levels fit in one
+batch, each bucket builds the remaining levels in dependency order. Other batches read their
+subtotals from the finest groups. When the active buckets leave workers idle,
 workers can build different subtotals from the same immutable chunks. Each subtotal table has one
 writer. Batches that need a shared key snapshot keep one task per bucket. A set omitting the
 routing column completes its normal aggregation and sends its result batches to the bucket for
