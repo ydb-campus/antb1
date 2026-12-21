@@ -17,6 +17,19 @@ std::string Draw(CellView& view, Size size = kSmall) {
   return frame.Render();
 }
 
+TEST(CellView, IgnoresScrollingBeforeTheFirstUsableDraw) {
+  CellView view("value", "headtail");
+  view.Handle(Key::kEnd);
+  for (const auto size : {Size{.rows = 4, .columns = 5}, Size{.rows = 3, .columns = 6}}) {
+    EXPECT_EQ(Draw(view, size), Frame(size, false).Render());
+    view.Handle(Key::kPageDown);
+  }
+  constexpr Size kMinimum{.rows = 4, .columns = 6};
+  EXPECT_TRUE(Draw(view, kMinimum).contains("head"));
+  view.Handle(Key::kPageDown);
+  EXPECT_TRUE(Draw(view, kMinimum).contains("tail"));
+}
+
 TEST(CellView, DistinguishesSqlNullEmptyStringAndLiteralMarker) {
   CellView null("column", std::nullopt);
   EXPECT_TRUE(Draw(null).contains("SQL NULL"));

@@ -29,10 +29,10 @@ arrow::Status Results::Execute(engine::Session& session, const std::function<dou
   if (!result.ok()) {
     return result.status();
   }
-  const auto rows = result->table->num_rows();
-  const auto columns = result->table->num_columns();
   const auto peak = result->peak_memory;
   ARROW_ASSIGN_OR_RAISE(grid_, Grid::Make(std::move(*result)));
+  const auto rows = grid_->num_rows();
+  const int columns = grid_->num_columns();
   summary_ = std::format("{} row{}  {} col{}  {:.2f} ms  peak {} B", rows, rows == 1 ? "" : "s",
                          columns, columns == 1 ? "" : "s", elapsed * 1000, peak);
   SetText(KnobDiagnostics(session.knob_report(), false));

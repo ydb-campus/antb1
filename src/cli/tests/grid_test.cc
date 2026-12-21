@@ -213,6 +213,66 @@ TEST(Grid, ResolvesIndependentSlicedChunksAndRightAlignsNumbers) {
   EXPECT_FALSE(first.contains("third"));
 }
 
+TEST(Grid, RightAlignsDecimalsAndClipsWideTextByDisplayWidth) {
+  const auto type = arrow::decimal64(9, 2);
+  arrow::Decimal64Builder amounts(type);
+  ASSERT_TRUE(amounts.Append(arrow::Decimal64(-1250)).ok());
+  arrow::BinaryBuilder labels;
+  ASSERT_TRUE(labels.Append("abcdefghij界界tail").ok());
+  engine::QueryResult result;
+  result.names = {"amount", "label"};
+  result.types = {plan::LogicalType::Decimal(9, 2), plan::LogicalType::kVarchar};
+  result.table = arrow::Table::Make(
+      arrow::schema({arrow::field("amount", type), arrow::field("label", arrow::binary())}),
+      {amounts.Finish().ValueOrDie(), labels.Finish().ValueOrDie()});
+  auto grid = Grid::Make(std::move(result)).ValueOrDie();
+
+  // Each field gets 16 columns. Reserving three for the ellipsis leaves room
+  // for the first wide character and only one column of the second.
+  constexpr Size kSize{.rows = 2, .columns = 40};
+  Frame frame(kSize, false);
+  grid->Draw(frame, {}, kSize, false);
+  const auto output = frame.Render();
+  EXPECT_TRUE(output.contains(std::string(10, ' ') + "-12.50"));
+  EXPECT_TRUE(output.contains("abcdefghij界... "));
+  EXPECT_FALSE(output.contains("tail"));
+
+  constexpr Size kWide{.rows = 2, .columns = 44};
+  Frame wide(kWide, false);
+  grid->Draw(wide, {}, kWide, false);
+  EXPECT_TRUE(wide.Render().contains("abcdefghij界界tail"));
+}
+
+TEST(Grid, HandlesNoColumnsAndViewportsWithoutRoomForData) {
+  constexpr Size kSize{.rows = 3, .columns = 40};
+  Frame frame(kSize, false);
+  const auto blank = frame.Render();
+  engine::QueryResult result;
+  result.table = arrow::Table::Make(arrow::schema({}), arrow::ArrayVector{}, 0);
+  auto empty = Grid::Make(std::move(result)).ValueOrDie();
+  empty->Handle({.key = Key::kEnd, .control = true});
+  empty->Draw(frame, {}, kSize, true);
+  EXPECT_EQ(frame.Render(), blank);
+  EXPECT_EQ(empty->SelectionLabel(), "Row 0/0  Col 0/0");
+  EXPECT_FALSE(empty->Inspect());
+
+  arrow::Int32Builder numbers;
+  ASSERT_TRUE(numbers.Append(1234).ok());
+  arrow::BinaryBuilder labels;
+  ASSERT_TRUE(labels.Append("first").ok());
+  auto grid =
+      Grid::Make(TwoColumns({numbers.Finish().ValueOrDie()}, {labels.Finish().ValueOrDie()}))
+          .ValueOrDie();
+  grid->Draw(frame, {}, {.rows = 0, .columns = kSize.columns}, false);
+  EXPECT_EQ(frame.Render(), blank);
+  grid->Draw(frame, {}, {.rows = kSize.rows, .columns = 5}, false);
+  EXPECT_EQ(frame.Render(), blank);
+  grid->Draw(frame, {}, {.rows = 1, .columns = kSize.columns}, false);
+  EXPECT_TRUE(frame.Render().contains("label"));
+  EXPECT_FALSE(frame.Render().contains("first"));
+  EXPECT_FALSE(frame.Render().contains("1234"));
+}
+
 TEST(Grid, JumpsPastInt32RowsWithoutMaterializingText) {
   // A NullArray needs no per-row allocation, even for this many rows.
   constexpr int64_t kRows = 4'294'967'296;

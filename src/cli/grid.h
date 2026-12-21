@@ -19,6 +19,8 @@ namespace antb1::cli::tui {
 class Grid {
  public:
   static arrow::Result<std::unique_ptr<Grid>> Make(engine::QueryResult result);
+  int64_t num_rows() const { return result_.table->num_rows(); }
+  int num_columns() const { return result_.table->num_columns(); }
   void Draw(Frame& frame, Position origin, Size area, bool focused);
   void Handle(const Event& event);
   std::string SelectionLabel() const;

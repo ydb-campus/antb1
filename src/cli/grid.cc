@@ -70,7 +70,7 @@ std::optional<std::string> Grid::Value(int64_t row, int column, int preview_widt
 }
 
 std::optional<CellView> Grid::Inspect() {
-  if (result_.table->num_rows() == 0 || result_.table->num_columns() == 0) {
+  if (num_rows() == 0 || num_columns() == 0) {
     return {};
   }
   const auto index = Narrow<std::size_t>(column_);
@@ -80,15 +80,15 @@ std::optional<CellView> Grid::Inspect() {
 }
 
 std::string Grid::SelectionLabel() const {
-  const auto rows = result_.table->num_rows();
-  const int columns = result_.table->num_columns();
+  const auto rows = num_rows();
+  const int columns = num_columns();
   return std::format("Row {}/{}  Col {}/{}", rows == 0 ? 0 : row_ + 1, rows,
                      columns == 0 ? 0 : column_ + 1, columns);
 }
 
 void Grid::Handle(const Event& event) {
-  const auto rows = result_.table->num_rows();
-  const int columns = result_.table->num_columns();
+  const auto rows = num_rows();
+  const int columns = num_columns();
   if (columns == 0) {
     return;
   }
@@ -132,8 +132,8 @@ void Grid::Handle(const Event& event) {
 }
 
 void Grid::Draw(Frame& frame, Position origin, Size area, bool focused) {
-  const auto rows = result_.table->num_rows();
-  const int columns = result_.table->num_columns();
+  const auto rows = num_rows();
+  const int columns = num_columns();
   const int digits = std::max(2, Narrow<int>(std::to_string(rows).size()));
   const int available = area.columns - digits - kGap;
   if (area.rows <= 0 || available < 1 || columns == 0) {
