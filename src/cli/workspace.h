@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <functional>
 #include <memory>
@@ -59,7 +60,7 @@ class Workspace {
  public:
   explicit Workspace(std::string sql);
   Workspace(std::string sql, std::unique_ptr<engine::Session> session,
-            std::function<double()> seconds);
+            std::function<double()> seconds, bool addresses = false);
   ~Workspace();
   arrow::Status Register(const std::string& spec);
   bool registering() const { return registration_.has_value(); }
@@ -69,9 +70,14 @@ class Workspace {
   const Editor& editor() const { return editor_; }
 
  private:
-  enum class Pane { kSql, kResults, kSchema };
+  enum class Pane { kSql, kOutput, kSchema };
   arrow::Status EnsureSession();
-  void Submit();
+  Results& output() { return outputs_[active_]; }
+  const Results& output() const { return outputs_[active_]; }
+  void Submit(std::size_t index);
+  void SwitchTab(bool backwards);
+  void MarkStale();
+  void DrawTabs(Frame& frame, Size size, std::string_view selected) const;
   bool Sidebar(Size size) const;
   void Cycle(Size size, bool backwards);
   Position DrawEditor(Frame& frame, int left, int width, int height);
@@ -81,8 +87,10 @@ class Workspace {
 
   std::unique_ptr<engine::Session> session_;
   std::function<double()> seconds_;
+  bool addresses_;
   History history_;
-  Results results_;
+  std::array<Results, 4> outputs_;
+  std::size_t active_ = 0;
   std::optional<CellView> cell_;
   SchemaBrowser browser_;
   std::optional<Editor> registration_;

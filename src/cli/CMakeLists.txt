@@ -15,6 +15,7 @@ antb1_add_module(
     schema_browser.cc
     history.cc
     results.cc
+    text_view.cc
     grid.cc
     cell_view.cc
   PUBLIC_DEPS common
@@ -55,6 +56,8 @@ if(ANTB1_BUILD_TESTS)
       tests/history_test.cc
       tests/grid_test.cc
       tests/cell_view_test.cc
+      tests/text_view_test.cc
+      tests/plan_view_test.cc
       tests/workspace_test.cc
       cpu_guard.cc
     LIBS antb1::engine antb1::plan Parquet::parquet_${ANTB1_ARROW_LINKAGE}

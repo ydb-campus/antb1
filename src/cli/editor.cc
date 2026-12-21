@@ -18,23 +18,7 @@ std::size_t Next(std::string_view text, std::size_t at) {
 }
 
 std::size_t Previous(std::string_view text, std::size_t at) {
-  for (std::size_t length = 2; length <= 4 && length <= at; ++length) {
-    if (Utf8SequenceLength(text, at - length) == length) {
-      return at - length;
-    }
-  }
-  return at == 0 ? 0 : at - 1;
-}
-
-// Clip can stop between two byte escapes of one non-printable scalar. Only snap back
-// for a valid sequence spanning the cut. Malformed bytes are individually editable.
-std::size_t CursorBoundary(std::string_view text, std::size_t cut) {
-  for (std::size_t back = 1; back < 4 && back <= cut; ++back) {
-    if (Utf8SequenceLength(text, cut - back) > back) {
-      return cut - back;
-    }
-  }
-  return cut;
+  return at == 0 ? 0 : CursorBoundary(text, at - 1);
 }
 
 std::size_t Start(std::string_view text, std::size_t at) {

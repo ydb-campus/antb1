@@ -177,13 +177,32 @@ or column, Home and End to jump to the first or last item, and Left and Right to
 Left on a column selects its table. Enter inserts the selected name as one double-quoted SQL identifier,
 replaces any selection and returns to the editor. Ctrl+Z undoes the insertion.
 
-**F5 runs the selection or, with nothing selected, the entire buffer as one statement.** Opening the
-editor never runs SQL. While a query runs, wait for the busy screen to close or press Ctrl+C to exit
-the process. A failed submission clears the previous result. For SQL errors, an exclamation mark labels
-the line in the editor. The diagnostic uses the original buffer's line and byte column, even for a selection.
-If a query fails after evaluating `--set` options, Results also shows each setting's outcome and disposition.
+**F5 runs the selection or, with nothing selected, the entire buffer as one statement.** F6, F7 and F8
+use the same SQL. Opening the editor never runs SQL. While a query runs, wait for the busy screen to close
+or press Ctrl+C to exit the process.
 
-Press Tab from the editor to focus Results. Move between cells with the arrows and page through rows
+| Key | Tab | What happens |
+| --- | --- | --- |
+| F5 | Results | Run the query and browse its rows |
+| F6 | Explain | Show the logical plan without executing the query. `tui --addresses` adds private operator addresses here only |
+| F8 | Physical | Show the physical plan without executing the query |
+| F7 | Analyze | Execute the query and show the physical plan with row counts, timings, peak memory and operator metrics |
+
+Use **Ctrl+Left** and **Ctrl+Right** to switch tabs without submitting SQL. Each tab keeps its own
+scroll position and previews the SQL that produced its output. Edits and successful table registrations
+mark previous output stale. F6 and F8 preserve the grid. F5 and F7 clear it before execution, even if the
+query fails. Analyze discards the rows it produces. Press F5 to populate Results again.
+
+Press Tab from the editor to focus the displayed output. In a plan, scroll with the arrows, Page Up,
+Page Down, Home and End. Press **/**, type a case-sensitive literal and press Enter to highlight matches.
+Use **n** and **N** to move to the next or previous match, wrapping at either end. Esc cancels the prompt.
+Submit an empty search to clear the highlights. Each tab keeps its own search.
+
+For SQL errors, an exclamation mark labels the line in the editor. The diagnostic uses the original
+buffer's line and byte column, even for a selection. The active tab shows setting diagnostics for any
+`--set` options evaluated before an error.
+
+In Results, move between cells with the arrows and page through rows
 with Page Up and Page Down. Home and End select the first and last row in the current column. Ctrl+Home
 and Ctrl+End jump to the first and last cell. F4 expands the focused pane. Column headers stay visible
 while scrolling. The grid shows SQL nulls as `<NULL>` and the string `NULL` as `NULL`.
@@ -193,11 +212,9 @@ long values. The viewer reports byte positions and escapes control bytes. Esc re
 If the heading says **D Settings**, press D in Results to read the query's setting diagnostics and D again
 to return to the grid.
 
-The heading previews the submitted SQL and marks the output stale after an edit or a new registration.
 The summary shows row and column counts, elapsed execution time and peak session memory in bytes.
 The grid formats visible cells as you scroll. The engine still holds the full result in memory until
-the next submission or exit. Use `LIMIT` to bound the number of rows and the one-shot `explain` command
-for plans at this stage of [ADR 0047](adr/0047-interactive-sql-workspace.md).
+the next Run, Analyze or exit. Use `LIMIT` to bound the number of rows.
 
 F9 lists the last 100 distinct nonblank submissions, including failures, newest first. Choose one with the
 arrow keys and press Enter to load it without executing it. Ctrl+Z undoes a recall that changed the text.
@@ -217,6 +234,10 @@ back to the file. **Quitting discards all edits and history.**
 | F3 | Add a Parquet table |
 | F4 | Maximize or restore the focused pane |
 | F5 | Run selected SQL or the entire buffer |
+| F6, F8 | Inspect the logical or physical plan |
+| F7 | Execute with profiling and discard rows |
+| Ctrl+Left, Ctrl+Right | Switch to the previous or next output tab |
+| /, n, N | Search a plan or diagnostic, then visit the next or previous match |
 | F9 | Recall a submission from history |
 | Ctrl+Q, Ctrl+C | Quit normally or interrupt with exit code 130 |
 

@@ -49,6 +49,15 @@ int Width(std::string_view character) {
 std::string Move(Position at) { return std::format("\033[{};{}H", at.row + 1, at.column + 1); }
 }  // namespace
 
+std::size_t CursorBoundary(std::string_view text, std::size_t cut) {
+  for (std::size_t back = 1; back < 4 && back <= cut; ++back) {
+    if (Utf8SequenceLength(text, cut - back) > back) {
+      return cut - back;
+    }
+  }
+  return cut;
+}
+
 Label Clip(std::string_view text, int columns, bool escape_detached) {
   Label label;
   const auto size = text.size();

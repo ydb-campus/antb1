@@ -604,6 +604,8 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
 
   AddTableOptions(workspace, in);
   AddSessionOptions(workspace, in);
+  workspace->add_flag("--addresses", in.addresses,
+                      "Show private operator addresses on logical plans");
 
   auto* query = app.add_subcommand("query", "Run a query and print the result");
   AddSqlOptions(query, in);
@@ -724,7 +726,8 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
     }
     const auto status = h.workspace([&] -> arrow::Result<std::unique_ptr<tui::Workspace>> {
       ARROW_ASSIGN_OR_RAISE(auto session, engine::Session::Make(std::move(*settings)));
-      auto ui = std::make_unique<tui::Workspace>(std::move(initial), std::move(session), h.seconds);
+      auto ui = std::make_unique<tui::Workspace>(std::move(initial), std::move(session), h.seconds,
+                                                 in.addresses);
       for (const auto& spec : in.tables) {
         ARROW_RETURN_NOT_OK(ui->Register(spec));
       }

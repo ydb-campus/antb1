@@ -112,8 +112,10 @@ and writes ClickBench's result JSON ([docs/benchmarks.md](docs/benchmarks.md)).
 Open the [interactive SQL editor](docs/sql-subset.md#interactive-sql-editor) with `pixi run antb1 tui` or
 preload a file with `pixi run antb1 tui -f query.sql --table sales=sales.parquet`. F3 adds a table and
 Shift+Tab from the editor opens the visible schema browser. Press **F5** to run the selection or the whole
-buffer. Press Tab to browse the grid, move with the arrows and press Enter to inspect a cell. F9 recalls
-SQL and F1 shows help. Ctrl+Q quits and discards edits and history.
+buffer. Press Tab to browse the grid, move with the arrows and press Enter to inspect a cell.
+**F6** shows the logical plan and **F8** shows the physical plan. **F7** runs the query with profiling
+and clears the grid. Ctrl+Left and Ctrl+Right switch between cached tabs. F9 recalls SQL and F1 shows
+help. Ctrl+Q quits and discards edits and history.
 
 Before opening a pull request, run:
 

@@ -150,7 +150,7 @@ Position Workspace::DrawEditor(Frame& frame, int left, int width, int height) {
     const int row = i + 2;
     frame.Put({.row = row, .column = left}, std::format("{:>{}}", number + 1, digits),
               number == line ? Style::kAccent : Style::kMuted);
-    if (number + 1 == results_.error_line()) {
+    if (number + 1 == output().error_line()) {
       frame.Put({.row = row, .column = left + digits}, "!", Style::kLiteral);
     }
     painter.Line({.row = row, .column = left + gutter + hidden.padding}, start + hidden.bytes, end,

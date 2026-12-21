@@ -1176,6 +1176,84 @@ TEST_F(CliTest, WorkspaceScrollsGridAndResetsOnNewSubmission) {
   EXPECT_FALSE(draw().contains("\033[5m"));
 }
 
+TEST_F(CliTest, WorkspaceDryPlansKeepTheSqlSelectionAndGridCell) {
+  using tui::Key;
+  constexpr tui::Size kWide{.rows = 30, .columns = 140};
+  const std::string sql = "SELECT EventDate, EventDate AS second_value FROM t";
+  CliHooks hooks;
+  hooks.workspace = [&](const WorkspaceFactory& start) -> arrow::Status {
+    ARROW_ASSIGN_OR_RAISE(auto ui, start());
+    const auto press = [&](Key key, bool control = false) {
+      EXPECT_TRUE(ui->Handle({.key = key, .control = control}, kWide));
+      return ui->Draw(kWide, false).frame.Render();
+    };
+    EXPECT_TRUE(ui->Handle({.key = Key::kEnd, .shift = true}, kWide));
+    press(Key::kF5);
+    press(Key::kTab);
+    press(Key::kDown);
+    EXPECT_TRUE(press(Key::kRight).contains("Row 2/3  Col 2/2"));
+    press(Key::kEscape);
+    for (const auto key : {Key::kF6, Key::kF8}) {
+      EXPECT_TRUE(press(key).contains("Output:"));
+      EXPECT_EQ(ui->editor().selected(), sql);
+    }
+    press(Key::kLeft, true);
+    EXPECT_TRUE(press(Key::kLeft, true).contains("19000"));
+    EXPECT_TRUE(press(Key::kTab).contains("Row 2/3  Col 2/2"));
+    EXPECT_TRUE(press(Key::kEnter).contains("Row 2  Col 2  USMALLINT  second_value"));
+    return arrow::Status::OK();
+  };
+  const auto result =
+      Invoke({"tui", "--threads", "1", "--table", "t=" + path_, "-c", sql + "\nunfinished draft"},
+             "", hooks);
+  EXPECT_EQ(result.code, kExitOk) << result.err;
+}
+
+TEST_F(CliTest, WorkspaceSwitchesCachedPlansAfterEditsAndRegistrations) {
+  using tui::Key;
+  constexpr tui::Size kWide{.rows = 30, .columns = 140};
+  const std::string sql = "SELECT COUNT(*) FROM t";
+  int calls = 0;
+  CliHooks hooks;
+  hooks.seconds = [&] { return 0.125 * calls++; };
+  hooks.workspace = [&](const WorkspaceFactory& start) -> arrow::Status {
+    ARROW_ASSIGN_OR_RAISE(auto ui, start());
+    const auto press = [&](Key key, bool control = false) {
+      EXPECT_TRUE(ui->Handle({.key = key, .control = control}, kWide));
+      return ui->Draw(kWide, false).frame.Render();
+    };
+    for (const bool edit : {true, false}) {
+      for (const auto key : {Key::kF6, Key::kF8, Key::kF7}) {
+        const auto plan = press(key);
+        EXPECT_TRUE(plan.contains("Output:"));
+        EXPECT_FALSE(plan.contains("[stale]"));
+      }
+      press(Key::kF5);
+      if (edit) {
+        // A submission while switching tabs would now replace the cached plan with an error.
+        EXPECT_TRUE(ui->Handle({.key = Key::kText, .text = "!"}, kWide));
+      } else {
+        ARROW_RETURN_NOT_OK(ui->Register("other=" + path_));
+      }
+      const auto before = calls;
+      for (const auto* title : {"Explain [stale]", "Physical [stale]", "Analyze [stale]"}) {
+        const auto cached = press(Key::kRight, true);
+        EXPECT_TRUE(cached.contains(title)) << cached;
+        EXPECT_TRUE(cached.contains("Output:"));
+      }
+      EXPECT_TRUE(press(Key::kRight, true).contains("Results [stale]"));
+      EXPECT_EQ(calls, before);
+      EXPECT_TRUE(press(Key::kF9).contains("1 / 1"));
+      press(Key::kEnter);
+      EXPECT_EQ(ui->editor().text(), sql);
+    }
+    return arrow::Status::OK();
+  };
+  const auto result =
+      Invoke({"tui", "--threads", "1", "--table", "t=" + path_, "-c", sql}, "", hooks);
+  EXPECT_EQ(result.code, kExitOk) << result.err;
+}
+
 TEST_F(CliTest, WorkspaceReleasesResultsBeforeRunningAndRecoversFromMemoryErrors) {
   // A single-thread metadata count has the same peak in Execute and ExplainAnalyze. Use
   // exactly that budget so retaining the previous result's buffers breaks the second run.
@@ -1218,6 +1296,21 @@ TEST_F(CliTest, WorkspaceReleasesResultsBeforeRunningAndRecoversFromMemoryErrors
     const auto recovered = run();
     EXPECT_TRUE(recovered.contains("count_star()"));
     EXPECT_FALSE(recovered.contains("memory error"));
+
+    // Analyze needs the same budget as Run, and discards the old grid even on failure.
+    const auto back_to_results = [&] {
+      EXPECT_TRUE(ui->Handle({.key = Key::kRight, .control = true}, kWide));
+      EXPECT_TRUE(draw().contains("F5 Run SQL or selection"));
+    };
+    EXPECT_TRUE(ui->Handle({.key = Key::kF7}, kWide));
+    EXPECT_TRUE(draw().contains("Output:"));
+    back_to_results();
+    EXPECT_TRUE(run().contains("count_star()"));
+    replace("SELECT EventDate FROM t ORDER BY EventDate");
+    EXPECT_TRUE(ui->Handle({.key = Key::kF7}, kWide));
+    EXPECT_TRUE(draw().contains("memory error"));
+    EXPECT_FALSE(draw().contains("Output:"));
+    back_to_results();
     return arrow::Status::OK();
   };
   const auto result = Invoke({"tui", "--threads", "1", "--memory-limit", peak[1].str(), "--table",
