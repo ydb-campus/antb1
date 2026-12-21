@@ -802,6 +802,7 @@ class PartOperatorsTest : public testing::ExecTest {
   }
 
   static void CheckPartIntersections(arrow::internal::Executor* executor);
+  static void CheckProjectedSetKeys(arrow::internal::Executor* executor);
   static void CheckDifferenceCounts(arrow::internal::Executor* executor);
   static void CheckEncodedSets(arrow::internal::Executor* executor);
 
@@ -1091,6 +1092,25 @@ void CheckDistinctSetWindow(arrow::internal::Executor* executor) {
   }
   const auto repeated = arrow::RecordBatch::Make(
       schema, kDistinct, {Int64s(std::vector<std::optional<int64_t>>(kDistinct, 1))});
+  // Seventeen narrow tiles fit in one membership window. A wider key still flushes
+  // after sixteen. The last tile repeats keys already seen in the first window.
+  const auto wide = arrow::RecordBatch::Make(arrow::schema({schema->field(0), schema->field(0)}),
+                                             kDistinct, {prefix->column(0), repeated->column(0)});
+  for (const auto& batch : {prefix, wide}) {
+    ProfileNode profile;
+    DistinctSet distinct({.executor = executor, .threads = kThreads}, DistinctSet::Kind::kExcept,
+                         &profile);
+    for (int tile = 0; tile < 17; ++tile) {
+      ASSERT_TRUE(distinct.Append(batch).ok());
+    }
+    ASSERT_TRUE(distinct.EndInput().ok());
+    ASSERT_TRUE(distinct.Append(batch->Slice(0, 1)).ok());
+    ASSERT_TRUE(distinct.EndInput().ok());
+    int64_t count = 0;
+    ASSERT_TRUE(distinct.Finish(&count).ok());
+    EXPECT_EQ(count, kDistinct - 1);
+    EXPECT_EQ(MetricValue(profile, "except_parallel_windows"), batch == prefix ? 1 : 2);
+  }
   auto excluded = keys;
   excluded.erase(excluded.begin() + 1);
   excluded.pop_back();
@@ -1288,6 +1308,95 @@ void PartOperatorsTest::CheckPartIntersections(arrow::internal::Executor* execut
     for (const ProfileNode* child : children) {
       EXPECT_EQ(MetricValue(*child, "local_distinct_rows_removed"), 2 * (kSelectedPerPart - 3));
       EXPECT_EQ(MetricValue(*child, "local_distinct_parts_bypassed"), 1);
+    }
+  }
+}
+
+void PartOperatorsTest::CheckProjectedSetKeys(arrow::internal::Executor* executor) {
+  using Kind = plan::SetTermKind;
+  const auto schema =
+      arrow::schema({arrow::field("lhs", arrow::int64()), arrow::field("rhs", arrow::int64()),
+                     arrow::field("k", arrow::int64())});
+  const auto rows =
+      arrow::RecordBatch::Make(schema, 8,
+                               {Int64s({1, 1, 1, 0, 1, 1, 1, 1}), Int64s({0, 0, 1, 1, 0, 1, 1, 0}),
+                                Int64s({5, std::nullopt, 0, 9, 7, 5, 3, 4})});
+  const auto table = std::make_shared<MemoryTable>(
+      schema, arrow::RecordBatchVector{rows->Slice(0, 4), rows->Slice(4)}, /*split=*/true);
+  table->set_scan_filter(false);
+  const auto operand = [&](const plan::BoundColumn& keep) {
+    return Node(
+        plan::FilterNode{.input = Scan(table),
+                         .predicates = {testing::Compare(keep, plan::CompareOp::kGt, BigInt(0))}});
+  };
+  const auto lhs = operand(Column(0, "lhs", LogicalType::kBigInt));
+  const auto rhs = operand(Column(1, "rhs", LogicalType::kBigInt));
+  // Both outputs read the same key. Its original index is outside the projected schema.
+  const auto k = Column(2, "k", LogicalType::kBigInt);
+  for (const auto kind : {Kind::kExcept, Kind::kIntersect}) {
+    SCOPED_TRACE(static_cast<int>(kind));
+    const auto set = Node(plan::SetOperationNode{.inputs = {lhs, rhs},
+                                                 .columns = {{k, k}, {k, k}},
+                                                 .formula = {{.kind = Kind::kInput, .input = 0},
+                                                             {.kind = Kind::kInput, .input = 1},
+                                                             {.kind = kind, .operands = 2}}});
+    const auto plan = PlanOf(set, 2);
+    ProfileNode profile;
+    const auto op = BuildPhysicalPlan(plan, &profile);
+    ASSERT_TRUE(op.ok()) << op.status();
+    const auto result = Drain(
+        **op,
+        {.batch_size = 3, .executor = executor, .threads = executor == nullptr ? 1 : kThreads});
+    ASSERT_TRUE(result.ok()) << result.status();
+    using Values = std::vector<std::optional<int64_t>>;
+    const auto expected = kind == Kind::kExcept ? Values{std::nullopt, 7, 4} : Values{5, 0, 3};
+    EXPECT_EQ(Int64Column(**result, 0), expected);
+    EXPECT_EQ(Int64Column(**result, 1), expected);
+    ASSERT_EQ(profile.children().size(), 2U);
+    for (const auto* child : profile.children()) {
+      EXPECT_EQ(MetricValue(*child, "project_set_keys"), 1);
+    }
+  }
+
+  // The all-NULL column has no values buffer. It can be dropped as payload, but when
+  // selected as a key it must keep its mask instead of going through Arrow's filter.
+  const auto bitmap = arrow::AllocateEmptyBitmap(8).ValueOrDie();
+  const auto absent =
+      arrow::MakeArray(arrow::ArrayData::Make(arrow::int64(), 8, {bitmap, nullptr}, 8));
+  const Batch selected{
+      .data = arrow::RecordBatch::Make(schema, 8, {absent, rows->column(1), rows->column(2)}),
+      .selection = testing::Bools({true, true, true, false, false, false, false, true})};
+  const PartPipeline pipeline = [=](int64_t /*part*/) -> arrow::Result<std::unique_ptr<Operator>> {
+    return std::make_unique<testing::ScriptedSource>(schema, std::vector{selected});
+  };
+  for (const int key : {0, 2}) {
+    for (const auto& [limit, retry] :
+         {std::pair{1024, false}, std::pair{1024 * 1024, false}, std::pair{1024 * 1024, true}}) {
+      SCOPED_TRACE(key);
+      SCOPED_TRACE(limit);
+      SCOPED_TRACE(retry);
+      MemoryBudget budget(limit);
+      std::atomic<bool> used{true};
+      PartUnionOperator parts(pipeline, 1, schema, std::nullopt, {key});
+      ASSERT_TRUE(parts.ProjectSetKeys());
+      ExecContext ctx{.pool = &budget,
+                      .executor = executor,
+                      .threads = executor == nullptr ? 1 : kThreads,
+                      .budget = &budget,
+                      .partitioned_set_used = retry ? nullptr : &used};
+      ASSERT_TRUE(parts.Open(ctx).ok());
+      const auto out = parts.Next();
+      ASSERT_TRUE(out.ok()) << out.status();
+      ASSERT_FALSE(out->end());
+      ASSERT_EQ(out->data->num_columns(), 1);
+      if (executor != nullptr && !retry && limit > 1024 && key == 2) {
+        EXPECT_EQ(out->selection, nullptr);
+        EXPECT_TRUE(Int64s({5, std::nullopt, 0, 4})->Equals(out->data->column(0)));
+      } else {
+        EXPECT_EQ(out->selection, selected.selection);
+        EXPECT_EQ(out->data->column(0), selected.data->column(key));
+      }
+      EXPECT_TRUE(parts.Close().ok());
     }
   }
 }
@@ -1786,6 +1895,10 @@ void PartOperatorsTest::CheckEncodedSets(arrow::internal::Executor* executor) {
       EXPECT_EQ(MetricValue(intersection_profile, "shared_lookup_tuple_columns"),
                 different_fields ? 0 : 2);
       EXPECT_EQ(MetricValue(intersection_profile, "tuple_id_bitmap"), different_fields ? 0 : 1);
+      // Neither variable-width keys nor a tuple-ID bitmap need a fixed-width projection.
+      for (const auto* child : intersection_profile.children()) {
+        EXPECT_EQ(MetricValue(*child, "project_set_keys"), 0);
+      }
       EXPECT_EQ(SetIdRows(intersection_profile), different_fields ? 0 : matched);
     }
   }
@@ -1830,6 +1943,7 @@ TEST_F(PartOperatorsTest, UnionsKeepInputThenPartOrder) {
     SCOPED_TRACE(executor == nullptr ? "one thread" : "the pool");
     CheckDistinctUnion(executor);
     CheckPartIntersections(executor);
+    CheckProjectedSetKeys(executor);
     CheckDifferenceCounts(executor);
     const auto result = Run(PlanOf(union_of(Table(), Table()), 1), executor);
     ASSERT_TRUE(result.ok()) << result.status().ToString();

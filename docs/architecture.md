@@ -808,7 +808,14 @@ routing buffers. Row and binary-byte limits bound coalescing, and small windows 
 When no keys survive, remaining operands are still read in written order so their errors surface.
 A query with a retry boundary can retry the serial set operation after an allocation failure.
 The physical planner can bypass a directly preceding keys-only grouping and retain adaptive
-part-local deduplication. This implements the membership paths of X4p and PF12
+part-local deduplication. For fixed-width keys, part workers can project just the key columns
+and apply selections before handing batches to the set operator (`project_set_keys`). When
+compaction would exceed a part's memory allowance or a query retries after memory pressure,
+the consumer applies the selection instead.
+Membership windows can group up to 64 tiles of 32,768 rows for fixed keys of at most eight
+bytes per row. Wider keys, variable-length keys and unions retain the 16-tile row limit.
+The existing budget, fragment and binary-byte limits can end a window sooner.
+This implements the membership paths of X4p and PF12
 ([ADR 0039](adr/0039-set-operations.md)).
 When a scalar aggregate directly above a left-associated distinct difference contains only
 `COUNT(*)` calls, the set operator returns the surviving row count in a zero-column batch.

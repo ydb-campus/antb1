@@ -101,6 +101,9 @@ class PartUnionOperator final : public PartSink {
   PartUnionOperator(PartPipeline pipeline, int64_t num_parts, std::shared_ptr<arrow::Schema> schema,
                     std::optional<int64_t> row_cap, std::vector<int> distinct_columns = {});
   ~PartUnionOperator() override;
+  // A membership-only consumer can use just the fixed-width set keys in the given order.
+  // On success the output schema and local deduplication both use those dense positions.
+  [[nodiscard]] bool ProjectSetKeys();
   void CollectTupleIds(int column, std::shared_ptr<const GroupKeyDictionary> dictionary) {
     ANTB1_CHECK(!row_cap_.has_value());
     tuple_column_ = column;
@@ -125,6 +128,7 @@ class PartUnionOperator final : public PartSink {
   std::shared_ptr<arrow::Schema> schema_;
   std::optional<int64_t> row_cap_;
   std::vector<int> distinct_columns_;
+  std::vector<int> input_keys_;
   int tuple_column_ = -1;
   std::shared_ptr<const GroupKeyDictionary> tuple_dictionary_;
   std::optional<PartBatches> current_;
