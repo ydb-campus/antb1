@@ -830,10 +830,16 @@ When a scalar aggregate directly above a left-associated distinct difference con
 Each partition counts a key only on its first match across all later operands. The serial path
 keeps normalized keys and one exclusion bitmap. Both paths skip gathering survivor rows, read
 every operand and report `count_only_difference` in the profile.
-Identical lookup scans can also share one encoded build input for this count.
-The first scan interns the projected label tuple, and later operands replay
-its encoded batches. Each join still builds on its original join key. The set operation compares
+For this count and for `INTERSECT DISTINCT`, identical lookup scans can share one encoded
+build input. The first scan interns the projected label tuple. The set operation compares
 tuple IDs and any other set keys, and the count does not need to decode the labels.
+Consecutive inner joins with the same build key, NULL semantics, encoded schema, retained
+columns and tuple ID mode can reuse the finished index, its columns and the probe scan
+filter. A hit increments `reused_lookup_build` on the receiving `HashBuild`. Only the
+original build records the rows it indexed. An incompatible join releases the old index
+and builds its own from the encoded batches. Speculative builds with combined filters
+still make their own pruning decisions. The last operand releases the index when its
+probes finish. Closing or retrying the set operation clears the cache.
 For large lookups, the first scan can partition binary tuples by hash across workers. Each
 partition keeps its own dictionary across batches and compares the full tuples, including NULLs.
 The partition number and local ID together identify a tuple. Workers write IDs at the original

@@ -38,6 +38,7 @@
 #include "antb1/plan/optimizer.h"
 #include "antb1/plan/shared_sub_plans.h"
 
+#include "encoded_lookup_cache.h"
 #include "gather.h"
 #include "key_table.h"
 #include "part_operators.h"
@@ -50,6 +51,22 @@ namespace antb1::exec {
 namespace {
 
 using BuildPart = std::shared_ptr<const JoinBuildPart>;
+
+// SharedSetLookupKeys guarantees the same scan, encoded fields and single-key inner joins.
+// Each binding has its own column IDs. Compare the final physical positions and payloads.
+bool SameLookupBuild(const JoinBuildSpec& a, const JoinBuildSpec& b) {
+  if (a.keys().front().index != b.keys().front().index ||
+      a.keys().front().type != b.keys().front().type || a.null_equal(0) != b.null_equal(0) ||
+      a.keep_null_keys() != b.keep_null_keys() || !a.schema()->Equals(*b.schema())) {
+    return false;
+  }
+  for (int i = 0; i < a.schema()->num_fields(); ++i) {
+    if (a.retains(i) != b.retains(i)) {
+      return false;
+    }
+  }
+  return true;
+}
 
 // Deferred dimension joins replace equality on a business key with equality on the surrogate
 // key of this build. Verify the *same retained values* the join probes and gathers. The join
@@ -290,7 +307,7 @@ arrow::Status JoinBuild::Prepare(ExecContext& ctx) {
   const auto start = std::chrono::steady_clock::now();
   arrow::Status status;
   try {
-    status = BuildTable(ctx);
+    status = lookup_cache_ == nullptr ? BuildTable(ctx) : PrepareLookup(ctx);
   } catch (const std::bad_alloc&) {
     Release();  // before the status, whose message allocates
     status = arrow::Status::OutOfMemory("out of memory in a join build");
@@ -303,6 +320,33 @@ arrow::Status JoinBuild::Prepare(ExecContext& ctx) {
     profile_->AddInstance();
   }
   return status;
+}
+
+arrow::Status JoinBuild::PrepareLookup(ExecContext& ctx) {
+  auto& cache = *lookup_cache_;
+  const bool ordinary = ctx.join_filter == CombinedJoinFilter::kOrdinary;
+  if (ordinary && cache.columns != nullptr && cache.columns->tuple_id_field == tuple_id_field_ &&
+      SameLookupBuild(cache.columns->table->spec(), *spec_)) {
+    columns_ = cache.columns;
+    table_ = columns_->table;
+    key_filter_ = cache.key_filter;
+    if (profile_ != nullptr) {
+      profile_->Add("reused_lookup_build", MetricUnit::kCount, 1);
+    }
+    if (last_lookup_) {
+      cache.ReleaseBuild();
+    }
+    return arrow::Status::OK();
+  }
+  cache.ReleaseBuild();
+  ARROW_RETURN_NOT_OK(BuildTable(ctx));
+  // Publish only after a successful drain, close and finish. Speculative builds decide
+  // independently whether scan pruning must be retried.
+  if (ordinary && !last_lookup_ && cache.complete) {
+    cache.columns = columns_;
+    cache.key_filter = key_filter_;
+  }
+  return arrow::Status::OK();
 }
 
 arrow::Status JoinBuild::PrepareMarks(ExecContext& ctx) {

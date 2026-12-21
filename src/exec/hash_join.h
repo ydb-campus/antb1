@@ -39,6 +39,7 @@
 
 namespace antb1::exec {
 
+struct EncodedLookupCache;
 class ProfileNode;
 struct PeriodRoutes;
 
@@ -159,6 +160,11 @@ class JoinBuild {
   // Only for a build dedicated to a distinct intersection. Its only reader collects
   // the dictionary ID at this build field and ignores all other join output columns.
   void UseTupleIds(int field) { tuple_id_field_ = field; }
+  // Only for the inner joins over the same encoded scan in SharedSetLookupKeys.
+  void ShareLookup(std::shared_ptr<EncodedLookupCache> cache, bool last) {
+    lookup_cache_ = std::move(cache);
+    last_lookup_ = last;
+  }
   [[nodiscard]] const std::shared_ptr<const PeriodRoutes>& period_routes() const {
     return period_routes_;
   }
@@ -166,6 +172,7 @@ class JoinBuild {
   [[nodiscard]] bool ProbeBuildIsEmpty() const;
 
  private:
+  arrow::Status PrepareLookup(ExecContext& ctx);
   arrow::Status BuildTable(ExecContext& ctx);
   // The batches of the drained input that have selected rows, their vector charged to `memory`.
   arrow::Result<std::vector<Batch>> DrainInput(ExecContext& ctx, MemoryReservation& memory,
@@ -182,6 +189,8 @@ class JoinBuild {
   std::optional<int> verify_dimension_business_field_;
   std::optional<int64_t> build_row_limit_;
   std::optional<int> tuple_id_field_;
+  std::shared_ptr<EncodedLookupCache> lookup_cache_;
+  bool last_lookup_ = false;
   std::shared_ptr<const JoinTable> table_;
   std::shared_ptr<const JoinColumns> columns_;
   std::shared_ptr<const OneRowValues> values_;

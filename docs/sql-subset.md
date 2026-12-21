@@ -2043,7 +2043,9 @@ with none of them beside it is a filter the run declined.
     table holds and the table's chunks, and its time includes that of the builds its input probes, which come first.
     The rows it holds are those without a NULL in a key that compares `=` (a NULL-equal key's NULLs are held, as
     values), except for a join that emits the build rows which did not match (below), whose build keeps the rows
-    with one too.
+    with one too. When consecutive set operands share a completed lookup, only the `HashBuild` that
+    prepared it records those rows, batches and table metrics. Each later `HashBuild` increments
+    `reused_lookup_build` each time it takes the existing table, columns and scan filter.
   - In the JSON, a `HashBuild` stays an entry of the `inputs` of the operator that prepares it.
 - Metrics:
   - `parts`, `skipped` (by statistics);
