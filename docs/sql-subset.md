@@ -2268,6 +2268,10 @@ with none of them beside it is a filter the run declined.
   - `wait` (for parts);
   - `merge`, `lanes_tail` (merging after the last part), `build` (output rows), `outer`;
   - `sort`, `groups`, and `sample_parts`, `heavy_keys`, `heavy_groups` of a two-level aggregation;
+  - For a `Window` that builds local buckets, `bucket_prepare` measures elapsed time spent hashing
+    partition keys and distributing row references, including attempts that run out of memory.
+    `parallel_bucket_chunks` counts the input ranges prepared in parallel for successful layouts.
+    A range can cover several input batches or part of a single batch.
   - `PartGroupingSets` records `derive` for time spent deriving coarser sets. `colocated_sets` counts sets
     completed inside their root buckets. `direct_sets` counts sets that split root groups across destination
     buckets for a single merge. `set_batches` counts batches of derived sets. A memory limit can require
