@@ -11,6 +11,7 @@ antb1_add_module(
     terminal_screen.cc
     debugger.cc
     debug_history.cc
+    debug_knobs.cc
     editor.cc
     editor_view.cc
     commands.cc
@@ -58,6 +59,7 @@ if(ANTB1_BUILD_TESTS)
       tests/cpu_guard_test.cc
       tests/terminal_test.cc
       tests/debug_history_test.cc
+      tests/debug_knobs_test.cc
       tests/history_test.cc
       tests/grid_test.cc
       tests/cell_view_test.cc

@@ -54,6 +54,8 @@ std::size_t Debugger::Next() const {
 arrow::Status Debugger::Run(engine::Session& session, std::string_view sql,
                             const std::function<bool()>& turn) {
   history_ = DebugHistory{};
+  settings_ = session.options().knobs;
+  strict_ = session.options().knobs_strict;
   selected_ = 0;
   stale_ = complete_ = finish_ = false;
   live_ = true;
@@ -67,7 +69,7 @@ arrow::Status Debugger::Run(engine::Session& session, std::string_view sql,
     Show(index);
     resume_ = false;
     while (!resume_) {
-      if (!turn()) {
+      if (!turn() || save_requested()) {
         return false;
       }
     }
@@ -101,6 +103,18 @@ void Debugger::ShowLast() {
   Show(index);
 }
 
+bool Debugger::Save(engine::Session& session) {
+  if (!knobs_->Save(session)) {
+    return false;
+  }
+  knobs_.reset();
+  settings_ = session.options().knobs;
+  strict_ = session.options().knobs_strict;
+  stale_ = true;
+  message_ = "Settings saved";
+  return true;
+}
+
 void Debugger::Move(bool forward) {
   message_.clear();
   if (!forward) {
@@ -128,8 +142,18 @@ bool Debugger::advancing(const Event& event) const {
 }
 
 bool Debugger::Handle(const Event& event) {
+  if (knobs_) {
+    if (!knobs_->Handle(event)) {
+      knobs_.reset();
+    }
+    return true;
+  }
   if (view().searching()) {
     view().Handle(event);
+    return true;
+  }
+  if (Typed(event, "kK")) {
+    knobs_.emplace(settings_, strict_, history_.targets);
     return true;
   }
   if (empty()) {
@@ -178,7 +202,12 @@ bool Debugger::Handle(const Event& event) {
 }
 
 std::optional<Position> Debugger::DrawEditor(Frame& frame, Size size) {
-  return view().DrawSearch(frame, size);
+  if (knobs_) {
+    knobs_->Draw(frame, size);
+  } else {
+    return view().DrawSearch(frame, size);
+  }
+  return {};
 }
 
 void Debugger::Show(std::size_t index) {

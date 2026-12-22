@@ -209,6 +209,9 @@ TEST_F(PlanViewTest, LiveForwardCachedBackwardAndAllPassesReachPhysicalWithoutRu
   EXPECT_TRUE(key(Key::kText, "/"));
   EXPECT_TRUE(key(Key::kPaste, "Count"));
   EXPECT_TRUE(key(Key::kEnter));
+  EXPECT_TRUE(key(Key::kText, "k"));
+  EXPECT_TRUE(draw().contains("metadata_count @ Aggregate"));
+  EXPECT_TRUE(key(Key::kEscape));
 }
 
 TEST_F(PlanViewTest, DebugWheelPreservesFocusAndEditingEndsThePause) {

@@ -249,6 +249,9 @@ bool Workspace::RunPending(const std::function<bool()>& turn) {
         EditRegistration(*registration_, {.key = Key::kEnter}, size);
       }
     }
+    if (debugger_ && debugger_->save_requested() && debugger_->Save(*session_)) {
+      MarkStale();
+    }
     if (!pending_submission_) {
       return true;
     }
@@ -592,6 +595,10 @@ Screen Workspace::DrawContent(Size size, bool color) {
     Put(frame, 0, 0, "Resize to 36 x 10   Ctrl+Q quit", Style::kFocus);
     return screen;
   }
+  if (debugger_ && debugger_->editing() && !debugger_->searching()) {
+    screen.cursor = debugger_->DrawEditor(frame, size);
+    return screen;
+  }
   if (menu_) {
     screen.cursor = menu_->Draw(frame, size);
     return screen;
@@ -671,12 +678,14 @@ Screen Workspace::DrawContent(Size size, bool color) {
     if (size.columns < kSidebarWidth) {
       frame.Footer({{"[ Prev", Key::kText, "["},
                     {"] Next", Key::kText, "]"},
+                    {"K Knobs", Key::kText, "k"},
                     {"E Evidence", Key::kText, "e"}});
     } else {
       frame.Footer({{"[ Prev", Key::kText, "["},
                     {"] Next", Key::kText, "]"},
                     {"A All", Key::kText, "a"},
                     {"E Evidence", Key::kText, "e"},
+                    {"K Knobs", Key::kText, "k"},
                     {"End Finish", Key::kEnd},
                     {"F4 Max", Key::kF4},
                     {"Esc SQL", Key::kEscape}});

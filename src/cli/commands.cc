@@ -46,6 +46,7 @@ CommandMenu::CommandMenu(Mode mode, const Results& output, bool has_tables, bool
     add("Finish optimization", "End", {.key = Key::kEnd}, Pane::kOutput);
     add("Toggle all passes", "A", {.key = Key::kText, .text = "a"}, Pane::kOutput);
     add("Show evidence", "E", {.key = Key::kText, .text = "e"}, Pane::kOutput);
+    add("Edit knobs", "K", {.key = Key::kText, .text = "k"}, Pane::kOutput);
   }
   if (help() || output.has_cells()) {
     add("Inspect cell", "Enter", {.key = Key::kEnter}, Pane::kOutput);
