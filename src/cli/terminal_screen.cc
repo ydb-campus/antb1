@@ -48,8 +48,28 @@ int Width(std::string_view character) {
   return width;
 }
 
+// Decimal units. Carry a rounded 1000 into the next unit and keep one decimal for small values.
+std::string Compact(int64_t value, std::initializer_list<std::string_view> units) {
+  auto scaled = static_cast<double>(value);
+  const auto* unit = units.begin();
+  while (scaled >= 999.5 && unit + 1 != units.end()) {
+    scaled /= 1000;
+    ++unit;
+  }
+  return scaled < 10 ? std::format("{:.2g}{}", scaled, *unit)
+                     : std::format("{:.0f}{}", scaled, *unit);
+}
+
 std::string Move(Position at) { return std::format("\033[{};{}H", at.row + 1, at.column + 1); }
 }  // namespace
+
+std::string CompactCount(int64_t rows) { return Compact(rows, {"", "K", "M", "B", "T", "P", "E"}); }
+
+std::string CompactBytes(int64_t bytes) {
+  return Compact(bytes, {"B", "kB", "MB", "GB", "TB", "PB", "EB"});
+}
+
+std::string CompactDuration(int64_t ns) { return Compact(ns, {"ns", "us", "ms", "s"}); }
 
 std::size_t CursorBoundary(std::string_view text, std::size_t cut) {
   for (std::size_t back = 1; back < 4 && back <= cut; ++back) {
@@ -146,6 +166,12 @@ void Frame::Put(Position at, std::string_view text, Style style) {
       break;
     case Style::kIdentifier:
       output_ += color_ ? "\033[32m" : "\033[0m";
+      break;
+    case Style::kOperator:
+      output_ += color_ ? "\033[1;36m" : "\033[1m";
+      break;
+    case Style::kStats:
+      output_ += color_ ? "\033[35m" : "\033[0m";
       break;
     case Style::kPlain:
       break;

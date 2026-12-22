@@ -109,6 +109,8 @@ TEST_F(GridTest, DoubleClickInspectsOnlyTheSameCellAndInsertsQuotedColumns) {
 
 TEST_F(GridTest, PagesMoveTheViewportAndKeepHeaders) {
   Query("SELECT * FROM t", [](const auto& press, const std::string& first) {
+    EXPECT_TRUE(first.contains("Results  SELECT * FROM t"));
+    EXPECT_TRUE(first.contains("\033[2m│\033[0m"));
     EXPECT_TRUE(first.contains("7101"));
     EXPECT_TRUE(first.contains("7102"));
     const auto next = press(Key::kPageDown);

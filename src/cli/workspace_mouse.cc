@@ -6,10 +6,10 @@ namespace antb1::cli::tui {
 
 Workspace::Layout Workspace::Panes(Size size) const {
   // Keep the editor at least as wide as on the smallest supported terminal.
-  const int left =
-      !maximized_ && Sidebar(size)
-          ? std::clamp(sidebar_width_.value_or(size.columns / 4), 16, size.columns - 36)
-          : 0;
+  const int left = !maximized_ && Sidebar(size)
+                       ? std::clamp(sidebar_width_.value_or(std::max(24, size.columns / 4)), 16,
+                                    size.columns - 36)
+                       : 0;
   // Keep one editable row and room for the output heading, data and summary.
   const int bottom = size.rows - (output().empty() ? 4 : 6);
   const int split =

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <functional>
 #include <memory>
@@ -45,7 +46,7 @@ class Results {
   bool searching() const { return text_.searching(); }
   Position DrawSearch(Frame& frame, Size size) const { return text_.DrawSearch(frame, size); }
   std::size_t error_line() const { return error_line_; }
-  std::string Title(std::string_view name, int width) const;
+  std::string Title(Tab tab, std::string_view name, int width) const;
   std::string SelectionLabel() const;
   void Draw(Frame& frame, Position origin, Size area, bool focused = false);
   std::optional<CellView> Handle(const Event& event);
@@ -62,6 +63,7 @@ class Results {
   bool stale_ = false;
   std::size_t error_line_ = 0;
   std::string summary_;
+  std::array<std::string, 3> totals_;  // Full, compact and narrow Analyze headings.
   TextView text_;
   bool failed_ = false;
 };

@@ -206,7 +206,7 @@ std::optional<Position> Workspace::DrawEditor(Frame& frame, int left, int width,
   const int column = editor_.Column();
   scroll_ = std::clamp(scroll_, std::max(0, column - available + 1), column);
   std::size_t start = LineOffset(sql, top_);
-  const auto status = std::format("Ln {}  Col {} ", line + 1, static_cast<unsigned>(column) + 1U);
+  const auto status = std::format(" Ln {}  Col {} ", line + 1, static_cast<unsigned>(column) + 1U);
   frame.Put({.row = 1, .column = left + width - Narrow<int>(status.size())}, status, Style::kMuted);
   Painter painter{.frame = frame, .sql = sql, .selection = editor_.selection()};
   for (int i = 0; i < height; ++i) {

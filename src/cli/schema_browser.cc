@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <format>
 #include <utility>
 
 #include "antb1/common/narrow.h"
@@ -22,9 +23,17 @@ std::string Identifier(std::string_view name) {
 
 }  // namespace
 
-void SchemaBrowser::Add(std::string name, std::vector<Column> columns) {
+void SchemaBrowser::Add(std::string name, std::vector<Column> columns, std::optional<int64_t> rows,
+                        std::optional<int64_t> bytes) {
   selected_ = rows_.size();
-  tables_.push_back({.name = std::move(name), .columns = std::move(columns), .expanded = true});
+  Table table{.name = std::move(name), .columns = std::move(columns), .expanded = true};
+  if (rows && bytes) {
+    const auto count = CompactCount(*rows);
+    const auto size = CompactBytes(*bytes);
+    table.summary = std::format("{} {} {}", count, *rows == 1 ? "row" : "rows", size);
+    table.compact = std::format("{} {}", count, size);
+  }
+  tables_.push_back(std::move(table));
   AppendRows(tables_.size() - 1);
 }
 
@@ -96,6 +105,9 @@ void SchemaBrowser::Scroll(Key direction, int height) {
 }
 
 void SchemaBrowser::Draw(Frame& frame, Size area, bool focused) {
+  if (area.rows <= 0 || area.columns <= 0) {
+    return;
+  }
   if (rows_.empty()) {
     frame.Put({.row = 3, .column = 1}, "No tables", Style::kMuted);
     frame.Put({.row = 4, .column = 1}, "F3 Add table", Style::kAccent);
@@ -113,17 +125,28 @@ void SchemaBrowser::Draw(Frame& frame, Size area, bool focused) {
     const bool active = focused && i == selected_;
     const auto style = active ? Style::kFocus : Style::kPlain;
     if (!row.column) {
+      // Keep a single interactive row per table even when the sidebar is dragged narrow.
+      std::string_view summary = table.summary;
+      if (Clip(table.name, area.columns).columns + 3 + Narrow<int>(summary.size()) > area.columns) {
+        summary = table.compact;
+      }
+      int width = area.columns;
+      if (!summary.empty() && Narrow<int>(summary.size()) + 4 <= width) {
+        width -= Narrow<int>(summary.size()) + 1;
+        frame.Put({.row = y, .column = width + 1}, summary, Style::kMuted);
+      }
       const auto label = (table.expanded ? "- " : "+ ") + table.name;
-      frame.Put({.row = y, .column = 0}, Fit(label, area.columns).text,
-                active ? Style::kFocus : Style::kAccent);
+      const auto shown = width < 7 ? Clip(label, width) : Fit(label, width);
+      frame.Put({.row = y, .column = 0}, shown.text, active ? Style::kFocus : Style::kAccent);
       continue;
     }
     const auto& field = table.columns[*row.column];
     // Give long types any space left over by short names, and vice versa.
-    const int available = area.columns - 3;
+    constexpr int kIndent = 4;
+    const int available = area.columns - kIndent - 1;
     const auto reserved = Clip(field.name, available / 2);
     const auto type = Fit(field.type, available - reserved.columns);
-    frame.Put({.row = y, .column = 2}, Fit(field.name, available - type.columns).text, style);
+    frame.Put({.row = y, .column = kIndent}, Fit(field.name, available - type.columns).text, style);
     frame.Put({.row = y, .column = area.columns - type.columns}, type.text, Style::kMuted);
   }
 }

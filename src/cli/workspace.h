@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -30,7 +31,8 @@ struct Column {
 
 class SchemaBrowser {
  public:
-  void Add(std::string name, std::vector<Column> columns);
+  void Add(std::string name, std::vector<Column> columns, std::optional<int64_t> rows = {},
+           std::optional<int64_t> bytes = {});
   bool empty() const { return tables_.empty(); }
   std::optional<std::string> Handle(Key key);
   bool Click(int row);
@@ -41,6 +43,8 @@ class SchemaBrowser {
   struct Table {
     std::string name;
     std::vector<Column> columns;
+    std::string summary;
+    std::string compact;
     bool expanded = false;
   };
   struct Row {

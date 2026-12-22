@@ -209,7 +209,8 @@ void Workspace::MarkStale() {
 arrow::Status Workspace::Register(const std::string& spec) {
   ARROW_RETURN_NOT_OK(EnsureSession());
   ARROW_ASSIGN_OR_RAISE(auto name, RegisterTable(*session_, spec));
-  browser_.Add(name, DescribeTable(*session_, name));
+  const auto table = session_->catalog().Find(name);
+  browser_.Add(name, DescribeTable(*session_, name), table->exact_row_count(), table->data_size());
   MarkStale();
   return arrow::Status::OK();
 }
@@ -493,16 +494,23 @@ Screen Workspace::DrawContent(Size size, bool color) {
   const auto heading = [&](Pane pane, int row, int column, std::string_view title) {
     const bool active = focus_ == pane;
     const int edge = pane == Pane::kSchema && left > 0 ? left - 1 : size.columns;
-    Put(frame, row, column, std::string(Narrow<std::size_t>(edge - column), '-'), Style::kMuted);
-    Put(frame, row, column, std::format("{} {} ", active ? ">" : " ", title),
+    std::string rule;
+    for (int i = column; i < edge; ++i) {
+      rule += "─";
+    }
+    Put(frame, row, column, rule, Style::kMuted);
+    Put(frame, row, column + 1, std::format("{}{} ", active ? "> " : " ", title),
         active ? Style::kFocus : Style::kAccent);
   };
   if (schema) {
     heading(Pane::kSchema, 1, 0, "Schema");
     browser_.Draw(frame, {.rows = size.rows - 3, .columns = left > 0 ? left - 1 : size.columns},
                   focus_ == Pane::kSchema);
-    for (int row = 1; row < size.rows - 1 && left > 0; ++row) {
-      Put(frame, row, left - 1, "|", Style::kMuted);
+    if (left > 0) {
+      Put(frame, 1, left - 1, "┬", Style::kMuted);
+      for (int row = 2; row < size.rows - 1; ++row) {
+        Put(frame, row, left - 1, row == split ? "├" : "│", Style::kMuted);
+      }
     }
   }
   if (!maximized_ || focus_ == Pane::kSql) {
@@ -516,7 +524,7 @@ Screen Workspace::DrawContent(Size size, bool color) {
     const int row = maximized_ ? 1 : split;
     const int width = size.columns - left - 1;
     const auto& spec = kTabs[active_];
-    heading(Pane::kOutput, row, left, output().Title(spec.name, width));
+    heading(Pane::kOutput, row, left, output().Title(spec.tab, spec.name, width - 2));
     const Position origin{.row = row + 1, .column = left + 1};
     if (output().empty()) {
       frame.Put(origin, spec.hint, Style::kMuted);

@@ -12,14 +12,15 @@ static_assert(std::is_nothrow_move_constructible_v<TextView>);
 static_assert(std::is_nothrow_move_assignable_v<TextView>);
 constexpr Size kArea{.rows = 3, .columns = 20};
 
-std::string Draw(TextView& view, Size area = kArea) {
-  Frame frame(area, false);
+std::string Draw(TextView& view, Size area = kArea, bool color = false) {
+  Frame frame(area, color);
   view.Draw(frame, {}, area);
   return frame.Render();
 }
 
-std::string Painted(Position at, std::string_view text, Style style = Style::kFocus) {
-  Frame frame(kArea, false);
+std::string Painted(Position at, std::string_view text, Style style = Style::kFocus,
+                    bool color = false) {
+  Frame frame(kArea, color);
   const auto prefix = frame.Render().size();
   frame.Put(at, text, style);
   return frame.Render().substr(prefix);
@@ -55,6 +56,61 @@ TEST(TextView, ScrollsTextByLinesPagesAndColumnsAndClampsAfterResize) {
   view.Handle({.key = Key::kEnd});
   EXPECT_FALSE(Draw(view).contains("third"));
   EXPECT_TRUE(Draw(view, {.rows = 8, .columns = 20}).contains("head"));
+}
+
+TEST(TextView, ColorsVisibleLinesOnlyAndLeavesMonochromeTextIntact) {
+  const std::string text = "head\nScan x\nJoin y\nlast";
+  TextView plain;
+  plain.SetText(text);
+  TextView view;
+  view.SetText(text, {{.begin = 5, .end = 9, .style = Style::kAccent},
+                      {.begin = 10, .end = 11, .style = Style::kIdentifier},
+                      {.begin = 19, .end = 23, .style = Style::kLiteral}});
+  EXPECT_EQ(Draw(view), Draw(plain));
+  const auto first = Draw(view, kArea, true);
+  EXPECT_TRUE(first.contains(Painted({.row = 1, .column = 0}, "Scan", Style::kAccent, true)));
+  EXPECT_TRUE(first.contains(Painted({.row = 1, .column = 5}, "x", Style::kIdentifier, true)));
+  EXPECT_FALSE(first.contains("last"));
+  view.Handle({.key = Key::kDown});
+  const auto next = Draw(view, kArea, true);
+  EXPECT_TRUE(next.contains(Painted({}, "Scan", Style::kAccent, true)));
+  EXPECT_TRUE(next.contains(Painted({.row = 2, .column = 0}, "last", Style::kLiteral, true)));
+  view.SetText(text);
+  EXPECT_EQ(Draw(view, kArea, true), Draw(plain, kArea, true));
+}
+
+TEST(TextView, ClipsSpanBytesAtBothEdgesAndKeepsDisplayColumns) {
+  TextView view;
+  view.SetText("abc界\033target", {{.begin = 1, .end = 7, .style = Style::kLiteral},
+                                   {.begin = 7, .end = 13, .style = Style::kIdentifier}});
+  constexpr Size kNarrow{.rows = 1, .columns = 8};
+  constexpr Position kPadded{.row = 0, .column = 1};
+  const auto first = Draw(view, kNarrow, true);
+  EXPECT_TRUE(first.contains(Painted(kPadded, "bc界", Style::kLiteral, true)));
+  EXPECT_FALSE(first.contains("\\x1B"));
+  view.Handle({.key = Key::kRight});  // Left edge cuts through the wide character.
+  const auto middle = Draw(view, kNarrow, true);
+  EXPECT_TRUE(middle.contains(Painted(kPadded, "\\x1B", Style::kLiteral, true)));
+  EXPECT_TRUE(middle.contains(Painted({.row = 0, .column = 5}, "tar", Style::kIdentifier, true)));
+  view.Handle({.key = Key::kRight});  // Left edge cuts through the escaped byte.
+  const auto last = Draw(view, kNarrow, true);
+  EXPECT_FALSE(last.contains("\\x1B"));
+  EXPECT_TRUE(last.contains(Painted(kPadded, "target", Style::kIdentifier, true)));
+}
+
+TEST(TextView, SearchRepaintsAcrossSpansAndKeepsCombiningMarksWithTheirBase) {
+  TextView view;
+  view.SetText("xe\u0301 yz", {{.begin = 2, .end = 4, .style = Style::kLiteral},
+                               {.begin = 5, .end = 7, .style = Style::kIdentifier}});
+  constexpr Position kStart{.row = 0, .column = 1};
+  const auto first = Draw(view, kArea, true);
+  EXPECT_TRUE(first.contains(Painted(kStart, "e\u0301", Style::kLiteral, true)));
+  EXPECT_TRUE(first.contains(Painted({.row = 0, .column = 3}, "yz", Style::kIdentifier, true)));
+  Search(view, "e\u0301 y");
+  EXPECT_TRUE(Draw(view, kArea, true).ends_with(Painted(kStart, "e\u0301 y", Style::kFocus, true)));
+  EXPECT_TRUE(Draw(view).ends_with(Painted(kStart, "e\u0301 y")));
+  Search(view, "");
+  EXPECT_EQ(Draw(view, kArea, true), first);
 }
 
 TEST(TextView, LiteralMatchesHighlightAndWrapInBothDirections) {

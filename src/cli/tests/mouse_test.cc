@@ -40,6 +40,11 @@ TEST(Mouse, DividersResizeBothAxesWithinBoundsAndReleaseStopsDrag) {
   Workspace ui("sql");
   const auto draw = [&] { return ui.Draw(kWide, false); };
   EXPECT_EQ(draw().cursor.value_or(Position{}).column, 29);
+  const auto initial = draw().frame.Render();
+  EXPECT_TRUE(initial.contains("────"));
+  EXPECT_TRUE(initial.contains("\033[2;24H\033[2m┬"));
+  EXPECT_TRUE(initial.contains("\033[3;24H\033[2m│"));
+  EXPECT_TRUE(initial.contains("\033[17;24H\033[2m├"));
   ASSERT_TRUE(ui.Handle(Pointer(5, 23), kWide));
   ASSERT_TRUE(ui.Handle(Pointer(5, 30, MouseAction::kDrag), kWide));
   EXPECT_EQ(draw().cursor.value_or(Position{}).column, 36);
@@ -51,11 +56,13 @@ TEST(Mouse, DividersResizeBothAxesWithinBoundsAndReleaseStopsDrag) {
   ASSERT_TRUE(ui.Handle(Pointer(16, 80), kWide));
   ASSERT_TRUE(ui.Handle(Pointer(6, 80, MouseAction::kDrag), kWide));
   EXPECT_TRUE(draw().frame.Render().contains("\033[8;62H"));
+  EXPECT_TRUE(draw().frame.Render().contains("\033[7;60H\033[2m├"));
   ASSERT_TRUE(ui.Handle(Pointer(0, 80, MouseAction::kDrag), kWide));
   EXPECT_TRUE(draw().frame.Render().contains("\033[5;62H"));
   ASSERT_TRUE(ui.Handle({.key = Key::kResize}, kSmall));
   ASSERT_TRUE(ui.Handle(Pointer(9, 35, MouseAction::kDrag), kSmall));
   EXPECT_TRUE(ui.Draw(kSmall, false).frame.Render().contains("\033[5;2H"));
+  EXPECT_FALSE(ui.Draw(kSmall, false).frame.Render().contains("┬"));
   EXPECT_TRUE(draw().frame.Render().contains("\033[5;62H"));
 }
 

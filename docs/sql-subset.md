@@ -227,6 +227,9 @@ the input and retry. After registration, press Esc to return from the schema bro
 Existing tables stay available. Type overrides from `--column-type` and `--clickbench`
 apply to both startup and interactive registrations.
 
+The schema browser shows each table's row count and the combined size of its Parquet files.
+Expand a table to see its columns indented below it.
+
 From the editor, press Shift+Tab to focus the visible schema sidebar. Use Up and Down to select a table
 or column, Home and End to jump to the first or last item, and Left and Right to collapse and expand tables.
 Left on a column selects its table. Enter inserts the selected name as one double-quoted SQL identifier,
@@ -244,9 +247,14 @@ terminal and exit the process.
 | F7 | Analyze | Execute the query and show the physical plan with row counts, timings, peak memory and operator metrics |
 
 Use **Ctrl+Left** and **Ctrl+Right** to switch tabs without submitting SQL. Each tab keeps its own
-scroll position and previews the SQL that produced its output. Edits and successful table registrations
-mark previous output stale. F6 and F8 preserve the grid. F5 and F7 clear it before execution, even if the
-query fails. Analyze discards the rows it produces. Press F5 to populate Results again.
+scroll position. Only Results previews the SQL that produced its output. Edits and successful table
+registrations mark previous output stale. F6 and F8 preserve the grid. F5 and F7 clear it before
+execution, even if the query fails. Analyze discards the rows it produces. Press F5 to populate Results again.
+
+Explain, Physical and Analyze use color to distinguish operators, details and runtime statistics
+unless `NO_COLOR` is set to a nonempty value. Analyze shows total time, rows, peak memory and thread
+count once in the pane heading. The heading stays visible as the plan scrolls and is excluded from search.
+When space is tight, `Σ` marks the totals, `r` and `t` label rows and threads, and `Analyze*` marks stale output.
 
 Tab cycles focus from the editor to the active output tab, then to the schema sidebar when visible and
 back to the editor. Shift+Tab reverses the order. In a plan, scroll with the arrows, Page Up, Page Down,
@@ -268,7 +276,7 @@ long values. The viewer reports byte positions and escapes control bytes. Esc re
 If the heading says **D Settings**, press D in Results to read the query's setting diagnostics and D again
 to return to the grid.
 
-The summary shows row and column counts, elapsed execution time and peak session memory in bytes.
+The Results summary shows row and column counts, elapsed execution time and peak session memory in bytes.
 The grid formats visible cells as you scroll. The engine still holds the full result in memory until
 the next Run, Analyze or exit. Use `LIMIT` to bound the number of rows.
 
