@@ -4,6 +4,7 @@
 #include <format>
 #include <limits>
 #include <utility>
+#include <vector>
 
 #include "antb1/common/narrow.h"
 #include "antb1/common/source_span.h"
@@ -15,6 +16,51 @@
 #include "history.h"
 
 namespace antb1::cli::tui {
+namespace {
+
+// Keep the formatter's exact Total line when it fits. Shorter labels use the
+// original counters, so resizing never has to parse rounded values or rerun SQL.
+std::array<std::string, 3> TakeTotals(const Json& document, std::string& plan) {
+  const auto begin = document.at("output").text().size() + 1;
+  const auto end = plan.find('\n', begin);
+  auto total = plan.substr(begin, end - begin);
+  plan.erase(begin, end - begin + 1);
+  const auto time = CompactDuration(document.at("time_ns").integer());
+  const auto rows = document.at("rows").integer();
+  const auto memory = CompactBytes(document.at("peak_memory_bytes").integer());
+  const auto threads = document.at("threads").integer();
+  return {std::move(total),
+          std::format("Total: {}  {} row{}  peak {}  {} thread{}", time, rows, rows == 1 ? "" : "s",
+                      memory, threads, threads == 1 ? "" : "s"),
+          std::format("Total: {} {}r {} {}t", time, CompactCount(rows), memory, threads)};
+}
+
+// Highlight the same plain text as the one-shot CLI. Each operator occupies
+// one line after Output. Only Analyze appends a final block of measured stats.
+std::vector<TextSpan> PlanColors(std::string_view text, bool analyze) {
+  std::vector<TextSpan> spans;
+  std::size_t offset = 0;
+  while (offset < text.size()) {
+    const auto end = std::min(text.find('\n', offset), text.size());
+    const auto line = text.substr(offset, end - offset);
+    const auto paint = [&](std::size_t first, std::size_t last, Style style) {
+      if (first < last) {
+        spans.push_back({.begin = offset + first, .end = offset + last, .style = style});
+      }
+    };
+    const auto name = line.find_first_not_of(" │├└─");
+    const auto detail = std::min(line.find(' ', name), line.size());
+    const auto stats =
+        analyze && offset != 0 ? std::min(line.rfind("  [rows="), line.size()) : line.size();
+    paint(0, std::min(name, line.size()), Style::kMuted);
+    paint(name, detail, Style::kOperator);
+    paint(detail + 1, stats, Style::kIdentifier);
+    paint(stats + 2, line.size(), Style::kStats);
+    offset = end + 1;
+  }
+  return spans;
+}
+}  // namespace
 
 Results::Results() = default;
 Results::~Results() = default;
@@ -42,10 +88,12 @@ arrow::Status Results::Execute(engine::Session& session, Tab tab,
       auto document, session.ExplainJson(sql_, mode, nullptr, tab == Tab::kExplain && addresses));
   auto plan = engine::FormatPlan(document);
   if (tab == Tab::kAnalyze) {
+    totals_ = TakeTotals(document, plan);
     summary_ = "Rows discarded. F5 runs for results";
   }
+  auto spans = PlanColors(plan, tab == Tab::kAnalyze);
   plan += KnobDiagnostics(session.knob_report(), false);
-  text_.SetText(std::move(plan));
+  text_.SetText(std::move(plan), std::move(spans));
   return arrow::Status::OK();
 }
 
@@ -109,7 +157,7 @@ std::string Results::SelectionLabel() const {
   return showing_grid() ? grid_->SelectionLabel() : std::string{};
 }
 
-std::string Results::Title(std::string_view name, int width) const {
+std::string Results::Title(Tab tab, std::string_view name, int width) const {
   std::string title(name);
   if (!empty()) {
     if (stale_) {
@@ -118,8 +166,23 @@ std::string Results::Title(std::string_view name, int width) const {
     if (has_settings()) {
       title += settings_ ? " [D Grid]" : " [D Settings]";
     }
-    title += selection_ ? "  Selection  " : "  ";
-    title += SqlPreview(sql_, width);
+    if (selection_) {
+      title += "  Selection";
+    }
+    if (tab == Tab::kResults) {
+      title += "  " + SqlPreview(sql_, width);
+    } else if (tab == Tab::kAnalyze && !failed_) {
+      title += "  ";
+      for (const auto& total : totals_) {
+        if (Narrow<int>(title.size() + total.size()) <= width) {
+          return title + total;
+        }
+      }
+      // Even at the minimum width, keep all four measurements and a stale marker.
+      constexpr std::string_view kLabel = "Total: ";
+      title = std::format("{}{} Σ {}", name, stale_ ? "*" : "",
+                          std::string_view(totals_.back()).substr(kLabel.size()));
+    }
   }
   return title;
 }

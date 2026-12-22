@@ -66,6 +66,58 @@ TEST_F(PlanViewTest, SearchAndScrollingStayWithThePlanThatProducedThem) {
   EXPECT_FALSE(replaced.contains("No matches"));
   EXPECT_TRUE(replaced.contains("Output:"));
   EXPECT_TRUE(press(Key::kF7).contains("Rows discarded. F5"));
+  const auto last = press(Key::kEnd);
+  EXPECT_TRUE(last.contains("Total:"));
+  EXPECT_TRUE(find("Total:").contains("No matches"));
+}
+
+TEST_F(PlanViewTest, PlanColorsDistinguishTheTreeOperatorsDetailsAndMeasuredCounters) {
+  Workspace ui("SELECT SUM(amount) AS \"  [rows=alias]\" FROM sales");
+  ASSERT_TRUE(ui.Register("sales=" + path_.string()).ok());
+  constexpr Size kSize{.rows = 48, .columns = 400};
+  for (const auto key : {Key::kF6, Key::kF8, Key::kF7}) {
+    ASSERT_TRUE(ui.Handle({.key = key}, kSize));
+    const auto colored = ui.Draw(kSize, true).frame.Render();
+    EXPECT_TRUE(colored.contains("\033[1;36mScan\033[0m"));
+    EXPECT_TRUE(colored.contains("\033[2m└─\033[0m"));
+    EXPECT_TRUE(colored.contains("\033[32mtable=sales"));
+    EXPECT_EQ(colored.contains("\033[35m[rows="), key == Key::kF7);
+    EXPECT_FALSE(colored.contains("\033[35m[rows=alias]"));
+    const auto plain = ui.Draw(kSize, false).frame.Render();
+    EXPECT_FALSE(plain.contains("\033[1;36m"));
+    EXPECT_FALSE(plain.contains("\033[32m"));
+    EXPECT_FALSE(plain.contains("\033[35m"));
+    EXPECT_TRUE(plain.contains("└─Scan table=sales"));
+  }
+}
+
+TEST_F(PlanViewTest, AnalyzeKeepsAllTotalsWhenResizedAndRestoresFullPrecision) {
+  Workspace ui("SELECT amount FROM sales");
+  ASSERT_TRUE(ui.Register("sales=" + path_.string()).ok());
+  constexpr Size kWide{.rows = 24, .columns = 160};
+  ASSERT_TRUE(ui.Handle({.key = Key::kF7}, kWide));
+  const auto draw = [&](int width) {
+    return ui.Draw({.rows = 24, .columns = width}, false).frame.Render();
+  };
+  const auto wide = draw(160);
+  EXPECT_TRUE(wide.contains("Analyze  Total: time="));
+  EXPECT_TRUE(wide.contains(" rows=4 peak_memory="));
+  EXPECT_TRUE(wide.contains(" threads="));
+  const auto medium = draw(80);
+  EXPECT_TRUE(medium.contains("Analyze  Total:"));
+  EXPECT_TRUE(medium.contains("  4 rows  peak "));
+  EXPECT_TRUE(medium.contains(" thread"));
+  const auto small = draw(36);
+  EXPECT_TRUE(small.contains("Analyze  Total:"));
+  EXPECT_TRUE(small.contains(" 4r "));
+  EXPECT_TRUE(std::regex_search(small, std::regex(R"(B [0-9]+t)")));
+  EXPECT_EQ(wide, draw(160));
+  ASSERT_TRUE(ui.Handle({.key = Key::kText, .text = " "}, kWide));
+  EXPECT_TRUE(draw(160).contains("Analyze [stale]  Total: time="));
+  const auto stale = draw(36);
+  EXPECT_TRUE(stale.contains("Analyze* Σ "));
+  EXPECT_TRUE(stale.contains(" 4r "));
+  EXPECT_TRUE(stale.contains("B 1t"));
 }
 
 // Each plan line is a separate draw. Collapse the cursor movements and styles between lines.
@@ -87,7 +139,12 @@ TEST_F(PlanViewTest, MatchesEngineOutputAndOnlyAddressesTheLogicalPlan) {
   ASSERT_TRUE(reference->RegisterParquet("sales", {path_.string()}).ok());
   const auto physical = reference->ExplainPhysical(sql).ValueOrDie();
   const auto profile = reference->ExplainAnalyze(sql).ValueOrDie();
-  const auto analyzed = engine::FormatProfile(profile, engine::ProfileFormat::kText);
+  auto analyzed = engine::FormatProfile(profile, engine::ProfileFormat::kText);
+  const auto begin = analyzed.find("Total: time=");
+  ASSERT_NE(begin, std::string::npos);
+  const auto end = analyzed.find('\n', begin);
+  const auto heading = "Analyze  " + analyzed.substr(begin, end - begin);
+  analyzed.erase(begin, end - begin + 1);
   for (const bool addresses : {false, true}) {
     SCOPED_TRACE(addresses);
     const auto logical = reference->Explain(sql, nullptr, addresses).ValueOrDie();
@@ -114,10 +171,14 @@ TEST_F(PlanViewTest, MatchesEngineOutputAndOnlyAddressesTheLogicalPlan) {
     EXPECT_TRUE(out.str().empty());
     EXPECT_TRUE(err.str().empty());
     EXPECT_TRUE(explain.contains(logical)) << logical;
+    EXPECT_FALSE(explain.contains("Explain  SELECT"));
     EXPECT_EQ(explain.contains("[address="), addresses);
     EXPECT_TRUE(plan.contains(physical)) << physical;
+    EXPECT_FALSE(plan.contains("Physical  SELECT"));
     EXPECT_FALSE(plan.contains("[address="));
     EXPECT_FALSE(plan.contains("Total: time="));
+    EXPECT_TRUE(NormalizeDurations(analyze).contains(NormalizeDurations(heading))) << heading;
+    EXPECT_EQ(analyze.find("Total:"), analyze.rfind("Total:"));
     EXPECT_TRUE(NormalizeDurations(analyze).contains(NormalizeDurations(analyzed))) << analyzed;
     EXPECT_FALSE(analyze.contains("[address="));
   }

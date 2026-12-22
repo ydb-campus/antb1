@@ -1195,12 +1195,17 @@ TEST_F(CliTest, WorkspaceRegistersGlobsAndRetriesInTheSameSession) {
   constexpr tui::Size kWide{.rows = 24, .columns = 120};
   const auto second = (dir_ / "second.parquet").string();
   fs::copy_file(path_, second);
+  const auto bytes = fs::file_size(path_) + fs::file_size(second);
+  const auto size = bytes < 1000 ? std::format("{}B", bytes)
+                                 : std::format("{:.2g}kB", static_cast<double>(bytes) / 1000);
+  const auto totals = "6 rows " + size;
   CliHooks hooks;
   hooks.workspace = [&](const WorkspaceFactory& start) -> arrow::Status {
     ARROW_ASSIGN_OR_RAISE(auto ui, start());
     const auto draw = [&] { return ui->Draw(kWide, true).frame.Render(); };
     const auto key = [&](Key code) { EXPECT_TRUE(ui->Handle({.key = code}, kWide)); };
     EXPECT_TRUE(draw().contains("- First"));
+    EXPECT_TRUE(draw().contains(totals));
     EXPECT_TRUE(draw().contains("EventDate"));
     EXPECT_TRUE(draw().contains("DATE"));
     key(Key::kF3);
@@ -1217,6 +1222,8 @@ TEST_F(CliTest, WorkspaceRegistersGlobsAndRetriesInTheSameSession) {
     EXPECT_FALSE(ui->registering());
     EXPECT_TRUE(draw().contains("- First"));
     EXPECT_TRUE(draw().contains("- order details"));
+    const auto both = draw();
+    EXPECT_NE(both.find(totals), both.rfind(totals));
     key(Key::kHome);
     key(Key::kLeft);
     EXPECT_TRUE(draw().contains("+ First"));
@@ -1569,7 +1576,7 @@ TEST_F(CliTest, WorkspaceIdenticalRecallAndFailedRegistrationKeepResultsFresh) {
     EXPECT_TRUE(draw().contains("19000"));
     EXPECT_TRUE(ui->Handle({.key = tui::Key::kF5}, kWide));
     EXPECT_FALSE(draw().contains("stale"));
-    EXPECT_TRUE(draw().contains("3 rows"));
+    EXPECT_TRUE(draw().contains("3 rows  1 col"));
     return arrow::Status::OK();
   };
   const auto result =

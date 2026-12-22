@@ -127,6 +127,21 @@ TEST(Editor, UndoHistoryIsBounded) {
   EXPECT_EQ(editor.text(), "x");
 }
 
+TEST(Workspace, PaneTitlesKeepTheirColumnsWhenFocusMoves) {
+  Workspace workspace("");
+  const auto draw = [&] { return workspace.Draw(kWide, false).frame.Render(); };
+  const auto sql = draw();
+  EXPECT_TRUE(sql.contains("\033[2;26H\033[7m> SQL "));
+  EXPECT_TRUE(sql.contains("\033[17;26H\033[1m  Results "));
+  ASSERT_TRUE(workspace.Handle({.key = Key::kTab}, kWide));
+  const auto results = draw();
+  EXPECT_TRUE(results.contains("\033[2;26H\033[1m  SQL "));
+  EXPECT_TRUE(results.contains("\033[17;26H\033[7m> Results "));
+  EXPECT_TRUE(results.contains("\033[2;2H\033[1m  Schema "));
+  ASSERT_TRUE(workspace.Handle({.key = Key::kTab}, kWide));
+  EXPECT_TRUE(draw().contains("\033[2;2H\033[7m> Schema "));
+}
+
 TEST(Workspace, HelpFocusAndMaximizationKeepTheBuffer) {
   Workspace workspace("select");
   const auto draw = [&] { return workspace.Draw(kWide, true).frame.Render(); };
@@ -322,6 +337,46 @@ TEST(Workspace, SchemaScrollsAndQuotesIdentifiers) {
   EXPECT_EQ(browser.Handle(Key::kEnter), "\"other\"");
 }
 
+TEST(Workspace, SchemaTotalsStayOnTheTableRowAndColumnsIndentTwoCells) {
+  SchemaBrowser browser;
+  browser.Add("events", {{.name = "day", .type = "DATE"}}, 1'234'567, 42'000'000);
+  const auto draw = [&](int width) {
+    Frame frame(kSmall, false);
+    browser.Draw(frame, {.rows = 2, .columns = width}, false);
+    return frame.Render();
+  };
+  Frame expected(kSmall, false);
+  expected.Put({.row = 2, .column = 9}, "1.2M rows 42MB", Style::kMuted);
+  expected.Put({.row = 2, .column = 0}, "- events", Style::kAccent);
+  expected.Put({.row = 3, .column = 4}, "day");
+  expected.Put({.row = 3, .column = 19}, "DATE", Style::kMuted);
+  EXPECT_EQ(draw(23), expected.Render());
+  EXPECT_TRUE(draw(15).contains("1.2M 42MB"));
+  EXPECT_EQ(browser.Handle(Key::kEnter), "\"events\"");
+  EXPECT_TRUE(browser.Click(3));
+  EXPECT_EQ(browser.Handle(Key::kEnter), "\"day\"");
+  EXPECT_FALSE(browser.Click(2));
+  EXPECT_TRUE(draw(23).contains("+ events"));
+  EXPECT_TRUE(draw(23).contains("1.2M rows 42MB"));
+  EXPECT_FALSE(draw(23).contains("day"));
+  browser.Add("events_week", {}, 1'234'567, 42'000'000);
+  EXPECT_TRUE(draw(23).contains("- events_week"));
+  EXPECT_TRUE(draw(23).contains("1.2M 42MB"));
+}
+
+TEST(Workspace, SchemaTotalsHandleEmptyTablesSingularRowsAndRoundedUnits) {
+  SchemaBrowser browser;
+  browser.Add("empty", {}, 0, 360);
+  browser.Add("one", {}, 1, 1'500);
+  browser.Add("large", {}, 999'999, 2'000'000'000);
+  Frame frame(kSmall);
+  browser.Draw(frame, {.rows = 3, .columns = 25}, true);
+  const auto output = frame.Render();
+  EXPECT_TRUE(output.contains("0 rows 360B"));
+  EXPECT_TRUE(output.contains("1 row 1.5kB"));
+  EXPECT_TRUE(output.contains("1M rows 2GB"));
+}
+
 TEST(Workspace, NarrowRegistrationKeepsFailedInputAndCanBeCancelled) {
   Workspace workspace("unfinished");
   const auto key = [&](Key code) { EXPECT_TRUE(workspace.Handle({.key = code}, kSmall)); };
@@ -436,7 +491,8 @@ TEST(Workspace, PlanErrorsAndSearchRespectSelectionAndModalInput) {
     EXPECT_FALSE(ui.BusyMessage(action, kWide).empty());
     key(action);
     EXPECT_TRUE(draw().contains("bind error at line 2, column 15"));
-    EXPECT_TRUE(draw().contains("Selection  SELECT * FROM absent"));
+    EXPECT_TRUE(draw().contains("Selection"));
+    EXPECT_FALSE(draw().contains("Selection  SELECT"));
   }
   key(Key::kTab);
   const auto physical = draw();

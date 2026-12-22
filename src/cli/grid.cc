@@ -202,7 +202,7 @@ void Grid::Draw(Frame& frame, Position origin, Size area, bool focused) {
     const int x = cells_.origin.column + (j * (width + kGap));
     const bool active = focused && column == column_;
     for (int i = 0; i <= count; ++i) {
-      frame.Put({.row = origin.row + i, .column = x - 2}, "|", Style::kMuted);
+      frame.Put({.row = origin.row + i, .column = x - 2}, "│", Style::kMuted);
     }
     Field(frame, {.row = origin.row, .column = x}, result_.names[index], width, numeric,
           active ? Style::kFocus : Style::kAccent);

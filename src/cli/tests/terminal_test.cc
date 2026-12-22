@@ -237,13 +237,25 @@ class TerminalTest : public testing::Test {
     EXPECT_EQ(restored.c_oflag, saved_.c_oflag);
     EXPECT_EQ(restored.c_cc[VINTR], saved_.c_cc[VINTR]);
   }
-  void ReadScreens(std::string& output) const {
+  void ReadScreens(std::string& output, std::string_view until = "\033[?1049l") const {
     std::array<char, 1024> buffer{};
-    while (!output.ends_with("\033[?1049l")) {
+    while (!output.ends_with(until)) {
       const auto count = read(master_, buffer.data(), buffer.size());
       ASSERT_GT(count, 0);
       output.append(buffer.data(), Narrow<std::size_t>(count));
     }
+  }
+  // Two frames with UTF-8 borders can fill a macOS PTY. Drain the initial
+  // editor screen and process the first key before running the rest of the loop.
+  void FirstKey(Terminal& tty, Workspace& workspace) const {
+    ASSERT_TRUE(tty.EnableMouse().ok());
+    const auto screen = workspace.Draw(tty.size(), false);
+    ASSERT_TRUE(tty.Draw(screen.frame, screen.cursor).ok());
+    std::string output;
+    ReadScreens(output, screen.frame.Render(screen.cursor));
+    ASSERT_TRUE(output.contains("> SQL"));
+    ASSERT_TRUE(output.contains("────"));
+    ASSERT_TRUE(workspace.Handle(tty.Read().ValueOrDie(), tty.size()));
   }
   CliHooks ConsoleWithKeys(std::string_view keys, std::string_view paste = {}) const {
     auto hooks = Console(slave_, slave_, "xterm", false);
@@ -425,7 +437,9 @@ TEST_F(TerminalTest, WorkspaceRequiresTwoTerminalsAndRestoresAfterQuit) {
     ASSERT_TRUE(opened.ok());
     ASSERT_EQ(write(master_, "x\021", 2), 2);
     Workspace workspace("SELECT");
+    ASSERT_NO_FATAL_FAILURE(FirstKey(**opened, workspace));
     EXPECT_TRUE(RunWorkspace(**opened, workspace, false).ok());
+    EXPECT_EQ(workspace.editor().text(), "xSELECT");
   }
   CheckRestored();
 }
@@ -489,6 +503,8 @@ TEST_F(TerminalTest, ShowsBusyScreenBeforeRegistrationError) {
   constexpr auto kKeys = "\033OR\r\021"sv;  // F3, submit an empty form, quit.
   ASSERT_EQ(write(master_, kKeys.data(), kKeys.size()), Narrow<ssize_t>(kKeys.size()));
   Workspace workspace("");
+  ASSERT_NO_FATAL_FAILURE(FirstKey(**opened, workspace));
+  ASSERT_TRUE(workspace.registering());
   ASSERT_TRUE(RunWorkspace(**opened, workspace, false).ok());
   ASSERT_TRUE((*opened)->Close().ok());
   CheckRestored();

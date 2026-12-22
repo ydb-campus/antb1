@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <initializer_list>
 #include <memory>
 #include <optional>
@@ -100,6 +101,11 @@ Label Clip(std::string_view text, int columns, bool escape_detached = false);
 // As Clip, but indicate truncated labels with an ellipsis.
 Label Fit(std::string_view text, int width);
 
+// Short labels for space-constrained table rows and profile headings.
+std::string CompactCount(int64_t rows);
+std::string CompactBytes(int64_t bytes);
+std::string CompactDuration(int64_t ns);
+
 // A viewport can start inside a wide character or an escaped byte. Skip the whole
 // item and pad the remaining cells so that all lines keep the same horizontal origin.
 struct ScrollOffset {
@@ -108,7 +114,7 @@ struct ScrollOffset {
 };
 ScrollOffset SkipColumns(std::string_view text, int columns);
 
-enum class Style { kPlain, kFocus, kMuted, kAccent, kLiteral, kIdentifier };
+enum class Style { kPlain, kFocus, kMuted, kAccent, kLiteral, kIdentifier, kOperator, kStats };
 
 struct Shortcut {
   constexpr Shortcut(std::string_view caption, Key code, std::string_view input = {})
@@ -132,6 +138,7 @@ void ScrollList(Key direction, std::size_t count, std::size_t page, std::size_t&
 class Frame {
  public:
   explicit Frame(Size size, bool color = true);
+  bool color() const { return color_; }
   void Put(Position at, std::string_view text, Style style = Style::kPlain);
   void Footer(std::initializer_list<Shortcut> shortcuts);
   std::vector<Button> TakeButtons();

@@ -11,18 +11,45 @@ namespace antb1::cli::tui {
 namespace {
 int Columns(std::string_view text) { return Clip(text, std::numeric_limits<int>::max()).columns; }
 
-// A hit beginning on a combining mark needs its base character on screen.
+// A span beginning on a combining mark needs its base character on screen.
 std::size_t CellStart(std::string_view line, std::size_t at) {
   while (at > 0 && Clip(line.substr(at, 4), 0).bytes != 0) {
     at = CursorBoundary(line, at - 1);
   }
   return at;
 }
+
+// Walk the visible bytes once per layer. Keep a base character together with
+// its combining marks when repainting, even if a span covers just one of them.
+struct Overlay {
+  Frame& frame;
+  Position at;
+  std::string_view text;
+  std::size_t start;
+  std::size_t end;
+
+  void Paint(TextSpan span, std::size_t focus = std::string_view::npos) {
+    auto stop = std::min(end, span.end);
+    if (stop <= start || stop <= span.begin) {
+      return;
+    }
+    const auto first =
+        start + CellStart(text.substr(start, end - start), std::max(start, span.begin) - start);
+    stop += Clip(text.substr(stop, end - stop), 0).bytes;
+    const auto run = text.substr(first, stop - first);
+    at.column += Columns(text.substr(start, first - start));
+    const bool active = span.begin <= focus && focus < stop;
+    frame.Put(at, run, active ? Style::kFocus : span.style);
+    at.column += Columns(run);
+    start = stop;
+  }
+};
 }  // namespace
 
-void TextView::SetText(std::string text) {
+void TextView::SetText(std::string text, std::vector<TextSpan> spans) {
   *this = TextView{};
   text_ = std::move(text);
+  spans_ = std::move(spans);
   std::size_t start = 0;
   while (start < text_.size()) {
     lines_.push_back(start);
@@ -83,27 +110,26 @@ void TextView::Reveal(int width) {
 }
 
 void TextView::Highlight(Frame& frame, Position at, std::size_t start, std::size_t end) const {
+  if (frame.color() && !spans_.empty()) {
+    Overlay colors{.frame = frame, .at = at, .text = text_, .start = start, .end = end};
+    auto span = std::ranges::upper_bound(spans_, start, {}, &TextSpan::end);
+    for (; span != spans_.end() && span->begin < end; ++span) {
+      colors.Paint(*span);
+    }
+  }
+  // Search always paints last, including on monochrome terminals.
+  if (hits_.empty()) {
+    return;
+  }
   // Include a match that starts before the left edge but extends into the viewport.
   auto it = std::ranges::lower_bound(hits_, start);
   if (it != hits_.begin() && start - *(it - 1) < query_.size()) {
     --it;
   }
-  const std::string_view text = text_;
+  Overlay matches{.frame = frame, .at = at, .text = text_, .start = start, .end = end};
   for (; it != hits_.end() && *it < end; ++it) {
-    auto stop = std::min(end, *it + query_.size());
-    if (stop <= start) {
-      continue;  // Already painted with the preceding base character.
-    }
-    const auto first =
-        start + CellStart(text.substr(start, end - start), std::max(start, *it) - start);
-    // Repainting just the base character would erase any following marks.
-    stop += Clip(text.substr(stop, end - stop), 0).bytes;
-    const auto match = text.substr(first, stop - first);
-    at.column += Columns(text.substr(start, first - start));
-    const bool active = *it <= hits_[current_] && hits_[current_] < stop;
-    frame.Put(at, match, active ? Style::kFocus : Style::kAccent);
-    at.column += Columns(match);
-    start = stop;
+    matches.Paint({.begin = *it, .end = *it + query_.size(), .style = Style::kAccent},
+                  hits_[current_]);
   }
 }
 
@@ -138,7 +164,7 @@ void TextView::Draw(Frame& frame, Position origin, Size area, Style style) {
     more_right_ |= shown.bytes < line.size();
     const Position at{.row = origin.row + Narrow<int>(i), .column = origin.column + skip.padding};
     frame.Put(at, shown.text, style);
-    if (!hits_.empty() && shown.bytes != 0) {
+    if (shown.bytes != 0 && (!spans_.empty() || !hits_.empty())) {
       const auto first = lines_[row] + skip.bytes;
       Highlight(frame, at, first, first + shown.bytes);
     }
