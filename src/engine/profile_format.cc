@@ -13,6 +13,7 @@
 #include "antb1/engine/session.h"
 #include "antb1/exec/memory_budget.h"
 #include "antb1/exec/profile.h"
+#include "antb1/plan/explain.h"
 
 namespace antb1::engine {
 namespace {
@@ -26,16 +27,18 @@ std::string Duration(int64_t ns) {
   return std::format("{:.3f}ms", static_cast<double>(ns) / 1e6);
 }
 
-std::string MetricText(const exec::ProfileMetric& metric) {
-  switch (metric.unit) {
-    case exec::MetricUnit::kNanos:
-      return Duration(metric.value);
-    case exec::MetricUnit::kBytes:
-      return exec::FormatBytes(metric.value);
-    case exec::MetricUnit::kCount:
-      break;
+std::string MetricText(std::string_view key, int64_t value) {
+  constexpr std::string_view kNanos = "_ns";
+  constexpr std::string_view kBytes = "_bytes";
+  if (key.ends_with(kNanos)) {
+    key.remove_suffix(kNanos.size());
+    return std::format("{}={}", key, Duration(value));
   }
-  return std::to_string(metric.value);
+  if (key.ends_with(kBytes)) {
+    key.remove_suffix(kBytes.size());
+    return std::format("{}={}", key, exec::FormatBytes(value));
+  }
+  return std::format("{}={}", key, value);
 }
 
 std::string MetricKey(const exec::ProfileMetric& metric) {
@@ -127,20 +130,19 @@ bool HasInputInside(const exec::ProfileNode& node) {
 }
 
 // The detail without a first word that repeats the operator's name ("Filter x > 1" of Filter).
-std::string_view DetailText(const exec::ProfileNode& node) {
-  std::string_view detail = node.detail();
-  if (detail.starts_with(node.name()) &&
-      (detail.size() == node.name().size() || detail[node.name().size()] == ' ')) {
-    detail.remove_prefix(std::min(detail.size(), node.name().size() + 1));
+std::string_view DetailText(const Json& node) {
+  const std::string_view name = node.at("name").text();
+  std::string_view detail = node.at("detail").text();
+  if (detail.starts_with(name) && (detail.size() == name.size() || detail[name.size()] == ' ')) {
+    detail.remove_prefix(std::min(detail.size(), name.size() + 1));
   }
   return detail;
 }
 
-// The text tree. A part pipeline prepares each HashBuild on the consumer, as a later child of that
-// operator, while the HashJoin it belongs to sits inside the pipeline. The drawing moves that
-// HashBuild under its HashJoin, and places it before the probe when the join builds on the left so
-// the left input is always printed first. The profile tree itself, and the JSON, keep the build on
-// the operator that prepares it.
+// Arrange the inputs once when building the document. A part pipeline prepares each HashBuild
+// on its consumer, while the corresponding HashJoin sits inside the pipeline. Both JSON and text
+// show the build under that join and keep the left input first. Keep references to the original
+// operators so self time still uses the calls made during execution.
 struct Drawn {
   const exec::ProfileNode* node = nullptr;
   // Set when `node` replaced a shared plan that was dropped. Its preparation metrics are printed
@@ -299,148 +301,132 @@ void AttachShared(Drawn& drawn, std::vector<const exec::ProfileNode*>& seen) {
   }
 }
 
-// One line per operator, root first. Without `counters` -- a plan nobody ran
-// (FormatPhysicalPlan) -- the line ends after the operator and its logical node, since rows, times
-// and metrics are what a run measures and this node has never been through one.
-void Write(const Drawn& drawn, std::string_view prefix, bool last, bool root, bool counters,
-           std::string& out) {
-  const exec::ProfileNode& node = *drawn.node;
-  std::string line;
-  if (!root) {
-    line += prefix;
-    line += last ? "└─" : "├─";
-  }
-  line += node.name();
-  if (const std::string_view detail = DetailText(node); !detail.empty()) {
-    line += ' ';
-    line += detail;
-  }
+Json OperatorJson(const Drawn& drawn, bool counters) {
+  const auto& node = *drawn.node;
+  Json::Object fields{
+      {"name", node.name()}, {"detail", node.detail()}, {"per_part", node.per_part()}};
   if (counters) {
-    line += std::format("  [rows={} batches={}", node.rows(), node.batches());
-    if (node.per_part()) {
-      line += std::format(" parts={} time={} (summed over parts)", node.instances(),
-                          Duration(node.time().count()));
-    } else {
-      line += std::format(" time={}", Duration(node.time().count()));
+    fields.emplace_back("runs", node.instances());
+    fields.emplace_back("rows", node.rows());
+    fields.emplace_back("batches", node.batches());
+    fields.emplace_back("time_ns", node.time().count());
+    fields.emplace_back("self_time_ns", SelfTime(node));
+    fields.emplace_back("has_timed_inputs", HasInputInside(node));
+    Json::Object metrics;
+    for (const auto& metric : DisplayMetrics(node, drawn.abandoned)) {
+      metrics.emplace_back(MetricKey(metric), metric.value);
     }
-    if (HasInputInside(node)) {
-      line += std::format(" self={}", Duration(SelfTime(node)));
-    }
-    for (const exec::ProfileMetric& metric : DisplayMetrics(node, drawn.abandoned)) {
-      if (metric.name == "estimated_rows") {
-        continue;  // Planner estimate for JSON comparisons. Text shows run counters.
-      }
-      line += std::format(" {}={}", metric.name, MetricText(metric));
-    }
-    line += ']';
+    fields.emplace_back("metrics", std::move(metrics));
   }
-  out += line + '\n';
+  Json::Array inputs;
+  inputs.reserve(drawn.children.size());
+  for (const auto& child : drawn.children) {
+    inputs.push_back(OperatorJson(child, counters));
+  }
+  fields.emplace_back("inputs", std::move(inputs));
+  return fields;
+}
+
+Json PhysicalTree(const exec::ProfileNode& node, bool counters) {
+  std::vector<const exec::ProfileNode*> pending;
+  Drawn drawn = Draw(node, pending);
+  std::vector<const exec::ProfileNode*> seen;
+  AttachShared(drawn, seen);
+  return OperatorJson(drawn, counters);
+}
+
+void WriteCounters(const Json& node, std::string& out) {
+  out +=
+      std::format("  [rows={} batches={}", node.at("rows").integer(), node.at("batches").integer());
+  const auto time = Duration(node.at("time_ns").integer());
+  if (node.at("per_part").boolean()) {
+    out += std::format(" parts={} time={} (summed over parts)", node.at("runs").integer(), time);
+  } else {
+    out += std::format(" time={}", time);
+  }
+  if (node.at("has_timed_inputs").boolean()) {
+    out += std::format(" self={}", Duration(node.at("self_time_ns").integer()));
+  }
+  for (const auto& [key, value] : node.at("metrics").items()) {
+    if (key != "estimated_rows") {
+      out += ' ';
+      out += MetricText(key, value.integer());
+    }
+  }
+  out += ']';
+}
+
+// One line per operator in document order. Only analyzed nodes have counters.
+void Write(const Json& node, std::string_view prefix, bool last, bool root, std::string& out) {
+  if (!root) {
+    out += prefix;
+    out += last ? "└─" : "├─";
+  }
+  out += node.at("name").text();
+  if (const std::string_view detail = DetailText(node); !detail.empty()) {
+    out += ' ';
+    out += detail;
+  }
+  if (node.find("time_ns") != nullptr) {
+    WriteCounters(node, out);
+  }
+  out += '\n';
   std::string child_prefix(prefix);
   if (!root) {
     child_prefix += last ? "  " : "│ ";
   }
-  for (std::size_t i = 0; i < drawn.children.size(); ++i) {
-    Write(drawn.children[i], child_prefix, i + 1 == drawn.children.size(), false, counters, out);
+  const auto& children = node.at("inputs").array();
+  for (std::size_t i = 0; i < children.size(); ++i) {
+    Write(children[i], child_prefix, i + 1 == children.size(), false, out);
   }
-}
-
-void Text(const exec::ProfileNode& node, bool counters, std::string& out) {
-  std::vector<const exec::ProfileNode*> pending;
-  Drawn drawn = Draw(node, pending);
-  std::vector<const exec::ProfileNode*> seen;
-  AttachShared(drawn, seen);
-  Write(drawn, "", false, true, counters, out);
-}
-
-// Nodes whose drawn children include the shared producer. Text and JSON then expand the same scan,
-// the first one in printed order, including when a join prints its left input before its right.
-void CollectOwners(const Drawn& drawn, std::vector<const exec::ProfileNode*>& owners) {
-  const exec::ProfileNode* producer = drawn.node->shared_producer();
-  if (producer != nullptr && std::ranges::any_of(drawn.children, [producer](const Drawn& child) {
-        return child.node == producer;
-      })) {
-    owners.push_back(drawn.node);
-  }
-  for (const Drawn& child : drawn.children) {
-    CollectOwners(child, owners);
-  }
-}
-
-void Json(const exec::ProfileNode& node, const std::vector<const exec::ProfileNode*>& owners,
-          std::string& out) {
-  const exec::ProfileNode* abandoned = nullptr;
-  const exec::ProfileNode* shown = &node;
-  if (const exec::ProfileNode* fallback = node.fallback_plan()) {
-    shown = fallback;
-    abandoned = &node;
-  }
-  out += std::format(
-      R"({{"name":"{}","detail":"{}","per_part":{},"runs":{},"rows":{},"batches":{},"time_ns":{},"self_time_ns":{},"metrics":{{)",
-      JsonEscape(shown->name()), JsonEscape(shown->detail()), shown->per_part() ? "true" : "false",
-      shown->instances(), shown->rows(), shown->batches(), shown->time().count(), SelfTime(*shown));
-  bool first = true;
-  for (const exec::ProfileMetric& metric : DisplayMetrics(*shown, abandoned)) {
-    out +=
-        std::format(R"({}"{}":{})", first ? "" : ",", JsonEscape(MetricKey(metric)), metric.value);
-    first = false;
-  }
-  out += R"(},"inputs":[)";
-  first = true;
-  const auto emit = [&](const exec::ProfileNode& input) {
-    out += first ? "" : ",";
-    Json(input, owners, out);
-    first = false;
-  };
-  for (const exec::ProfileNode* child : shown->children()) {
-    emit(*child);
-  }
-  if (std::ranges::contains(owners, shown) && shown->shared_producer() != nullptr) {
-    emit(*shown->shared_producer());
-  }
-  out += "]}";
-}
-
-void EmitJson(const exec::ProfileNode& node, std::string& out) {
-  std::vector<const exec::ProfileNode*> pending;
-  Drawn drawn = Draw(node, pending);
-  std::vector<const exec::ProfileNode*> seen;
-  AttachShared(drawn, seen);
-  std::vector<const exec::ProfileNode*> owners;
-  CollectOwners(drawn, owners);
-  Json(node, owners, out);
 }
 
 }  // namespace
 
-std::string FormatProfile(const QueryProfile& profile, ProfileFormat format) {
-  std::string out;
+Json PhysicalPlanJson(std::string_view output, const exec::ProfileNode& root) {
+  Json::Object fields{{"output", output}};
+  fields.emplace_back("plan", PhysicalTree(root, /*counters=*/false));
+  return fields;
+}
+
+Json ProfileJson(const QueryProfile& profile) {
+  Json::Object fields{{"output", profile.output},
+                      {"time_ns", profile.time.count()},
+                      {"rows", profile.rows},
+                      {"peak_memory_bytes", profile.peak_memory},
+                      {"threads", profile.threads}};
+  fields.emplace_back("plan",
+                      profile.root ? PhysicalTree(*profile.root, /*counters=*/true) : Json{});
+  return fields;
+}
+
+std::string FormatPlan(const Json& document, ProfileFormat format) {
   if (format == ProfileFormat::kJson) {
-    out += std::format(
-        R"({{"output":"{}","time_ns":{},"rows":{},"peak_memory_bytes":{},"threads":{},"plan":)",
-        JsonEscape(profile.output), profile.time.count(), profile.rows, profile.peak_memory,
-        profile.threads);
-    if (profile.root != nullptr) {
-      EmitJson(*profile.root, out);
-    } else {
-      out += "null";
-    }
-    out += "}\n";
-    return out;
+    return document.Dump() + '\n';
   }
-  out += profile.output + '\n';
-  out += std::format("Total: time={} rows={} peak_memory={} threads={}\n",
-                     Duration(profile.time.count()), profile.rows,
-                     exec::FormatBytes(profile.peak_memory), profile.threads);
-  if (profile.root != nullptr) {
-    Text(*profile.root, /*counters=*/true, out);
+  const Json& root = document.at("plan");
+  if (!root.is_null() && root.find("per_part") == nullptr) {
+    return plan::LogicalPlanText(document);
+  }
+  std::string out = document.at("output").text() + '\n';
+  if (const auto* time = document.find("time_ns")) {
+    out += std::format("Total: time={} rows={} peak_memory={} threads={}\n",
+                       Duration(time->integer()), document.at("rows").integer(),
+                       exec::FormatBytes(document.at("peak_memory_bytes").integer()),
+                       document.at("threads").integer());
+  }
+  if (!root.is_null()) {
+    Write(root, "", false, true, out);
   }
   return out;
 }
 
+std::string FormatProfile(const QueryProfile& profile, ProfileFormat format) {
+  return FormatPlan(ProfileJson(profile), format);
+}
+
 std::string FormatPhysicalPlan(std::string_view output, const exec::ProfileNode& root) {
-  std::string out = std::string(output) + '\n';
-  Text(root, /*counters=*/false, out);
-  return out;
+  return FormatPlan(PhysicalPlanJson(output, root));
 }
 
 }  // namespace antb1::engine

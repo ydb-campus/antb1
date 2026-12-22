@@ -1,0 +1,1 @@
+{"output":"Output: count_star():BIGINT","plan":{"name":"Aggregate","detail":"Aggregate COUNT(*)","inputs":[{"name":"Filter","detail":"Filter i16 > 2","inputs":[{"name":"Scan","detail":"Scan table=t source=parquet(files=1, rows=12) columns=[i16]","inputs":[]}]}]}}

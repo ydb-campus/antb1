@@ -27,6 +27,12 @@ arrow::Result<std::string> FormatResult(const QueryResult& result, OutputFormat 
 
 enum class ProfileFormat { kText, kJson };
 
+// All EXPLAIN modes produce a self-contained document. FormatPlan renders its tree or dumps
+// the document directly, with one trailing newline in either format.
+Json PhysicalPlanJson(std::string_view output, const exec::ProfileNode& root);
+Json ProfileJson(const QueryProfile& profile);
+std::string FormatPlan(const Json& document, ProfileFormat format = ProfileFormat::kText);
+
 // Renders a query profile (`antb1 explain --analyze`, docs/adr/0015-query-profiles.md). kText: the
 // "Output:" line, a "Total:" line (time, rows, peak memory, threads), then one line per physical
 // operator, root first, linked as EXPLAIN links a logical plan (`├─` / `└─`, with `│ ` under an
@@ -37,8 +43,8 @@ enum class ProfileFormat { kText, kJson };
 // under the first consumer in that order; later consumers keep their own metrics and no subtree.
 // When sharing is dropped at runtime, the original plan replaces that shared plan wherever it sits,
 // with the attempt's `shared` and `shared_fallbacks` metrics on the replacement. kJson: the same
-// operators as one object, times in nanoseconds, memory in bytes, with each HashBuild left on the
-// operator that prepares it. The shared producer is an input of the same first consumer. A dropped
+// operators in the same order as one object, times in nanoseconds, memory in bytes. Timing uses
+// the actual execution inputs even when a pipeline prepares a HashBuild elsewhere. A dropped
 // attempt is the original plan object, in place of the shared plan.
 std::string FormatProfile(const QueryProfile& profile, ProfileFormat format);
 

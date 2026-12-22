@@ -16,7 +16,7 @@
 #include <arrow/util/decimal.h>
 
 #include "antb1/common/int128.h"
-#include "antb1/common/utf8.h"
+#include "antb1/common/json.h"
 #include "antb1/plan/literal.h"
 
 namespace antb1::engine {
@@ -46,33 +46,7 @@ bool IsJsonNumber(plan::LogicalType type) {
 
 }  // namespace
 
-// An ill-formed sequence is escaped one byte at a time: the bytes after its first either start a
-// well-formed sequence or are escaped in turn (a continuation byte never starts one).
-std::string JsonEscape(std::string_view s) {
-  std::string out;
-  std::size_t i = 0;
-  while (i < s.size()) {
-    const unsigned c = static_cast<unsigned char>(s[i]);
-    if (c == '"' || c == '\\') {
-      out += '\\';
-      out += static_cast<char>(c);
-      ++i;
-    } else if (c < 0x20U) {
-      out += std::format("\\u{:04x}", c);
-      ++i;
-    } else if (c < 0x80U) {
-      out += static_cast<char>(c);
-      ++i;
-    } else if (const std::size_t len = Utf8SequenceLength(s, i); len != 0) {
-      out.append(s.substr(i, len));
-      i += len;
-    } else {
-      out += std::format("\\\\x{:02x}", c);
-      ++i;
-    }
-  }
-  return out;
-}
+std::string JsonEscape(std::string_view s) { return antb1::JsonEscape(s); }
 
 namespace {
 

@@ -172,12 +172,11 @@ struct Inputs {
   bool clickbench = false;
   std::string command;  // -c
   std::string file;     // -f
-  std::string format = "table";
+  std::string format;   // --format defaults to table for query and text for explain.
   bool timing = false;
-  bool analyze = false;                 // explain --analyze
-  bool physical = false;                // explain --physical
-  bool addresses = false;               // explain --addresses
-  std::string profile_format = "text";  // explain --analyze --format
+  bool analyze = false;    // explain --analyze
+  bool physical = false;   // explain --physical
+  bool addresses = false;  // explain --addresses
   int64_t batch_size = engine::SessionOptions{}.batch_size;
   int threads = 1;  // --threads (query and bench)
   // --memory-limit (query and bench); std::nullopt for commands that run no query.
@@ -665,9 +664,8 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
       ->add_flag("--addresses", in.addresses, "Show private operator addresses on the logical plan")
       ->excludes(physical)
       ->excludes(analyze);
-  explain->add_option("--format", in.profile_format, "Profile format (with --analyze)")
-      ->check(CLI::IsMember({"text", "json"}))
-      ->needs(analyze);
+  explain->add_option("--format", in.format, "Plan or profile format (default: text)")
+      ->check(CLI::IsMember({"text", "json"}));
   AddSessionOptions(explain, in);
   AddTraceOptions(explain, in);
 
@@ -736,7 +734,7 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
   if (explain->parsed() && !in.analyze &&
       (!in.knobs.empty() || explain->count("--knobs-strict") != 0)) {
     if (const auto status = ValidateExplainKnobs(in); !status.ok()) {
-      ReportError(status, "", in.profile_format == "json", err, "usage");
+      ReportError(status, "", in.format == "json", err, "usage");
       return kExitUsage;
     }
   }
@@ -815,10 +813,6 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
     err << "antb1: usage error: --join-search-details requires --plan-stats\n";
     return kExitUsage;
   }
-  if (explain->parsed() && in.analyze) {
-    in.format = in.profile_format;  // errors as JSON with --format json, as `query` prints them
-  }
-
   in.trace.options.workload = bench->parsed();
   if (in.format == "json" && !in.trace.level.empty() && in.trace.path.empty()) {
     ReportError(arrow::Status::Invalid("--format json with --trace requires --trace-out"), "", true,
@@ -897,35 +891,25 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
     return kExitOk;
   }
 
-  if (explain->parsed() && in.analyze) {
-    auto recorder = trace.Recorder(1, 1);
-    auto profile = (*session)->ExplainAnalyze(sql, recorder.get());
-    const auto& report = (*session)->knob_report();
-    if (!trace.Close() && profile.ok()) {
-      return Fail(arrow::Status::IOError("cannot write planner trace"), "", in, err, &report);
-    }
-    if (!profile.ok()) {
-      return Fail(profile.status(), sql, in, err, &report);
-    }
-    out << engine::FormatProfile(*profile, in.profile_format == "json"
-                                               ? engine::ProfileFormat::kJson
-                                               : engine::ProfileFormat::kText);
-    ReportSuccess(report, in, err);
-    return kExitOk;
-  }
-
   if (explain->parsed()) {
+    auto mode = engine::ExplainMode::kLogical;
+    if (in.analyze) {
+      mode = engine::ExplainMode::kAnalyze;
+    } else if (in.physical) {
+      mode = engine::ExplainMode::kPhysical;
+    }
     auto recorder = trace.Recorder(1, 1);
-    auto text = in.physical ? (*session)->ExplainPhysical(sql, recorder.get())
-                            : (*session)->Explain(sql, recorder.get(), in.addresses);
+    auto document = (*session)->ExplainJson(sql, mode, recorder.get(), in.addresses);
     const auto& report = (*session)->knob_report();
-    if (!trace.Close() && text.ok()) {
+    if (!trace.Close() && document.ok()) {
       return Fail(arrow::Status::IOError("cannot write planner trace"), "", in, err, &report);
     }
-    if (!text.ok()) {
-      return Fail(text.status(), sql, in, err, &report);
+    if (!document.ok()) {
+      return Fail(document.status(), sql, in, err, &report);
     }
-    out << *text;
+    const auto format =
+        in.format == "json" ? engine::ProfileFormat::kJson : engine::ProfileFormat::kText;
+    out << engine::FormatPlan(*document, format);
     ReportSuccess(report, in, err);
     return kExitOk;
   }

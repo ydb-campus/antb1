@@ -104,10 +104,20 @@ pixi run antb1 explain -c "SELECT COUNT(*) FROM hits" --table "hits=/data/clickb
 pixi run antb1 schema --table hits=/data/clickbench/hits_0.parquet --clickbench
 ```
 
-SQL that contains single quotes (for example `FROM '/data/t.parquet'`) must be passed with `-f query.sql` or on
-stdin with `-c -`, because pixi does not escape quotes in forwarded arguments. `--format table|csv|json` selects the
-output format and `--timing` prints the elapsed seconds as the last line on stderr. `antb1 bench` runs a query file
-and writes ClickBench's result JSON ([docs/benchmarks.md](docs/benchmarks.md)).
+When using pixi, pass SQL that contains single quotes (for example `FROM '/data/t.parquet'`) with
+`-f query.sql` or on stdin with `-c -`. Pixi does not escape quotes in forwarded arguments.
+For `antb1 query`, `--format table|csv|json` selects the result format and `--timing` prints the elapsed
+seconds as the last line on stderr. `antb1 bench` runs a query file and writes ClickBench's result JSON
+([docs/benchmarks.md](docs/benchmarks.md)).
+
+`antb1 explain` shows the optimized logical plan. Add `--physical` to see the operators the engine would
+run, or `--analyze` to **run the query** and see row counts and timings. All three modes default to text.
+Use [`--format json`](docs/sql-subset.md#explain-formats) to read the plan from a script. For example,
+with the standalone binary and a local Parquet file, save the physical plan without running the query.
+
+```bash
+antb1 explain --physical --format json --table sales=sales.parquet -c "SELECT SUM(amount) FROM sales" > plan.json
+```
 
 Run `antb1` to open the [interactive SQL editor](docs/sql-subset.md#interactive-sql-editor).
 The standalone binary needs no Pixi. From a development checkout, use `pixi run antb1`.

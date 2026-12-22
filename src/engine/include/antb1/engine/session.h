@@ -13,6 +13,7 @@
 #include <arrow/status.h>
 #include <arrow/table.h>
 
+#include "antb1/common/json.h"
 #include "antb1/common/knobs.h"
 #include "antb1/plan/catalog.h"
 #include "antb1/plan/knob_bindings.h"
@@ -86,6 +87,8 @@ struct QueryResult {
   bool retried = false;
 };
 
+enum class ExplainMode { kLogical, kPhysical, kAnalyze };
+
 // One profiled run of a query (`antb1 explain --analyze`, docs/adr/0015-query-profiles.md).
 struct QueryProfile {
   std::string output;                       // the plan's "Output:" line, as EXPLAIN shows it
@@ -123,6 +126,10 @@ class Session {
                                      plan::JoinSearchStats* join_search_stats = nullptr,
                                      plan::JoinSearchDetails* join_search_details = nullptr,
                                      plan::PlannerTrace* trace = nullptr);
+  // An owning plan document for FormatPlan. Only kAnalyze runs the query. Private operator
+  // addresses are available on the logical plan.
+  arrow::Result<Json> ExplainJson(std::string_view sql, ExplainMode mode = ExplainMode::kLogical,
+                                  plan::PlannerTrace* trace = nullptr, bool addresses = false);
   // Optionally append private operator addresses to the logical plan.
   arrow::Result<std::string> Explain(std::string_view sql, plan::PlannerTrace* trace = nullptr,
                                      bool addresses = false);
