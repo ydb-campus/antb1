@@ -1756,7 +1756,6 @@ TEST_F(CliTest, WorkspaceRejectsInvalidAndOneShotOptionsBeforeTerminalSetup) {
       {"explain", "--set", "bad"},
       {"schema", "--column-type", "bad"},
       {"explain", "--physical", "--analyze"},
-      {"explain", "--physical", "--set", "probe_row_filter=off"},
       {"explain", "--knobs-strict"},
       {"explain", "--addresses", "--physical"},
       {"query", "--format", "table"},
@@ -1772,6 +1771,32 @@ TEST_F(CliTest, WorkspaceRejectsInvalidAndOneShotOptionsBeforeTerminalSetup) {
     EXPECT_EQ(Invoke(args, "", hooks).code, kExitUsage);
   }
   EXPECT_FALSE(fs::exists(trace));
+}
+
+TEST_F(CliTest, WorkspaceRejectsOneShotExplainOptionsBeforeCheckingSettings) {
+  CliHooks hooks;
+  hooks.workspace = [](const WorkspaceFactory&) {
+    ADD_FAILURE() << "unexpected interactive launch";
+    return arrow::Status::Invalid("unexpected launch");
+  };
+  const std::vector<std::string> args{"explain", "--format", "json", "--set",
+                                      "probe_row_filter=off"};
+  const auto interactive = Invoke(args, "", hooks);
+  EXPECT_EQ(interactive.code, kExitUsage);
+  EXPECT_TRUE(interactive.out.empty());
+  EXPECT_EQ(interactive.err,
+            "antb1: usage error: format, timing and trace options require -c or -f\n");
+
+  const auto physical =
+      Invoke({"explain", "--physical", "--set", "probe_row_filter=off"}, "", hooks);
+  EXPECT_EQ(physical.code, kExitUsage);
+  EXPECT_EQ(physical.err, "antb1: usage error: execution settings require explain --analyze\n");
+
+  const auto piped = Invoke(args);
+  EXPECT_EQ(piped.code, kExitUsage);
+  EXPECT_EQ(piped.err,
+            R"({"error":{"kind":"usage","message":"execution settings require explain --analyze"}})"
+            "\n");
 }
 
 TEST_F(CliTest, WorkspaceWithoutTerminalPreservesMissingArgumentBehavior) {

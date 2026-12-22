@@ -229,13 +229,34 @@ TEST(ExplainTest, JsonSeparatesSharedNotesAndOccurrenceAddresses) {
   ASSERT_EQ(inputs.size(), 2U);
   for (const auto& input : inputs) {
     EXPECT_EQ(input.at("detail").text(), "Scan table=t source=fake columns=[i16]");
-    EXPECT_EQ(input.at("notes").text(), "  [shared #1 of 2, 1 field]");
+    const auto& notes = input.at("notes").array();
+    ASSERT_EQ(notes.size(), 1U);
+    EXPECT_EQ(notes.front().text(), "shared #1 of 2, 1 field");
   }
   EXPECT_TRUE(inputs[0].at("address").text().ends_with("/0"));
   EXPECT_TRUE(inputs[1].at("address").text().ends_with("/1"));
   const auto text = LogicalPlanText(document);
   EXPECT_TRUE(text.contains("columns=[i16]  [shared #1 of 2, 1 field] [address=Scan:"));
   EXPECT_EQ(text, Explain(plan, /*addresses=*/true));
+}
+
+TEST(ExplainTest, JsonKeepsSharedAndPlacementNotesSeparateOnTheSameAggregate) {
+  // Different HAVING filters leave the aggregate as the root of each shared subtree.
+  const auto plan = testing::PlanSql(
+      "SELECT a.v, b.v FROM "
+      "(SELECT t.i16 AS k, SUM(ok.i16) AS v FROM t LEFT JOIN ok ON t.i16 = ok.i16 "
+      "GROUP BY t.i16 HAVING SUM(ok.i16) > 2) a JOIN "
+      "(SELECT t.i16 AS k, SUM(ok.i16) AS v FROM t LEFT JOIN ok ON t.i16 = ok.i16 "
+      "GROUP BY t.i16 HAVING SUM(ok.i16) > 3) b ON a.k = b.k",
+      MakeCatalog());
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  const auto document = ExplainJson(*plan);
+  EXPECT_TRUE(document.Dump().contains(
+      R"("notes":["shared #1 of 2, 2 fields","groupable below the right of join, 1 key, padding, unknown"])"))
+      << document.Dump();
+  EXPECT_TRUE(
+      LogicalPlanText(document).contains("  [shared #1 of 2, 2 fields]  [groupable below the right "
+                                         "of join, 1 key, padding, unknown]"));
 }
 
 TEST(ExplainTest, JsonSkipsMissingInputsAndMarksUnavailableAddresses) {

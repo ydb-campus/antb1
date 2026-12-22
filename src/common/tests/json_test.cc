@@ -1,14 +1,18 @@
 #include "antb1/common/json.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <string>
 #include <string_view>
+#include <type_traits>
 
 #include <gtest/gtest.h>
 
 namespace antb1 {
 namespace {
+
+static_assert(!std::is_constructible_v<Json, std::nullptr_t>);
 
 TEST(JsonTest, OwnsNestedValuesAndKeepsFieldOrder) {
   std::string source = "scan";

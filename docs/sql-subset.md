@@ -1848,6 +1848,10 @@ types. Start at `plan`, the root node, and follow each node's `inputs` array in 
 also has top-level `time_ns`, `rows`, `peak_memory_bytes` and `threads`. For [errors](#exit-codes), read stderr.
 When combining `--format json` with `--trace`, specify `--trace-out` for the trace.
 
+Logical nodes with annotations include a `notes` array of plain strings in display order. A shared
+aggregate can have both a sharing note and a placement note. The text renderer adds the spacing
+and brackets around each note. Nodes without annotations omit `notes`.
+
 **Change for JSON profile readers.** Previously, a part pipeline's `HashBuild` appeared under the
 operator that prepared it. Both physical and analyzed JSON now place it in the corresponding join's
 `inputs`, in the same order as the text tree. For `build=left` the build is the first input, and for

@@ -731,6 +731,17 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
     return code == 0 ? kExitOk : kExitUsage;
   }
 
+  const auto* sql_cmd = explain->parsed() ? explain : query;
+  const auto source = Source(*sql_cmd);
+  const bool missing_sql = (query->parsed() || explain->parsed()) && source == SqlSource::kNone;
+  // Reject one-shot options before interpreting --format for any setting diagnostics.
+  // All trace options require --trace. Explicit defaults such as --timing=false count too.
+  if (h.workspace && missing_sql &&
+      (sql_cmd->count("--format") != 0 || query->count("--timing") != 0 ||
+       sql_cmd->count("--trace") != 0)) {
+    err << "antb1: usage error: format, timing and trace options require -c or -f\n";
+    return kExitUsage;
+  }
   if (explain->parsed() && !in.analyze &&
       (!in.knobs.empty() || explain->count("--knobs-strict") != 0)) {
     if (const auto status = ValidateExplainKnobs(in); !status.ok()) {
@@ -739,9 +750,6 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
     }
   }
 
-  const auto* sql_cmd = explain->parsed() ? explain : query;
-  const auto source = Source(*sql_cmd);
-  const bool missing_sql = (query->parsed() || explain->parsed()) && source == SqlSource::kNone;
   const bool missing_tables = schema->parsed() && schema->count("--table") == 0;
   if (workspace->parsed() || bare || (h.workspace && (missing_sql || missing_tables))) {
     if ((!bare && app.get_subcommands().size() != 1) || in.command == "-") {
@@ -751,13 +759,6 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
     if (!h.workspace) {
       err << "antb1: usage error: tui requires an interactive terminal on stdin and stdout and a "
              "usable TERM\n";
-      return kExitUsage;
-    }
-    // All trace options require --trace. Check presence even for explicit defaults
-    // such as --format table or --timing=false, before opening a file or terminal.
-    if (missing_sql && (sql_cmd->count("--format") != 0 || query->count("--timing") != 0 ||
-                        sql_cmd->count("--trace") != 0)) {
-      err << "antb1: usage error: format, timing and trace options require -c or -f\n";
       return kExitUsage;
     }
     std::string initial = std::move(in.command);

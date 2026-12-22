@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -20,6 +21,7 @@ class Json {
   using Array = std::vector<Json>;
 
   Json() = default;  // null
+  Json(std::nullptr_t) = delete;
   explicit(false) Json(Object value);
   explicit(false) Json(Array value);
   explicit(false) Json(std::string value);

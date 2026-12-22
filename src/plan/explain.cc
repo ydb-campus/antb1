@@ -272,21 +272,21 @@ struct NodeLine {
   }
 };
 
-// Per node that heads a group of equivalent sub-plans, the suffix its line carries.
-using SharedNotes = std::unordered_map<const LogicalNode*, std::string>;
+// Notes in display order, without the text renderer's spacing or brackets.
+using NodeNotes = std::unordered_map<const LogicalNode*, Json::Array>;
 
 // A note on every member of every group, numbered by the order the groups appear, so that a reader
 // can see that two subtrees compute the same rows and what one shared sub-plan would read
 // (docs/adr/0030-shared-sub-plans.md, E1). Nothing shares anything yet: this reports.
-SharedNotes NotesOf(const LogicalPlan& plan) {
-  SharedNotes notes;
+NodeNotes NotesOf(const LogicalPlan& plan) {
+  NodeNotes notes;
   int group = 0;
   for (const SharedSubPlan& shared : SharedSubPlans(plan)) {
     ++group;
     for (const LogicalNodePtr& member : shared.members) {
-      notes[member.get()] =
-          std::format("  [shared #{} of {}, {} field{}]", group, shared.members.size(),
-                      shared.fields, shared.fields == 1 ? "" : "s");
+      notes[member.get()] = {std::format("shared #{} of {}, {} field{}", group,
+                                         shared.members.size(), shared.fields,
+                                         shared.fields == 1 ? "" : "s")};
     }
   }
   // A note on every grouped aggregate that could be computed on one input of the join it reads
@@ -296,7 +296,7 @@ SharedNotes NotesOf(const LogicalPlan& plan) {
   // there, and the verdict says why.
   for (const AggregatePlacement& placement : AggregatePlacements(plan)) {
     std::string note =
-        std::format("  [groupable below the {} join, {} key{}",
+        std::format("groupable below the {} join, {} key{}",
                     placement.left_is_aggregated ? "left of" : "right of",
                     placement.pre_grouping.size(), placement.pre_grouping.size() == 1 ? "" : "s");
     if (placement.grouping_from_aggregated_side > 0) {
@@ -313,14 +313,13 @@ SharedNotes NotesOf(const LogicalPlan& plan) {
     if (placement.rows_below.has_value() && placement.groups.has_value()) {
       note += std::format(" {}->{}", *placement.rows_below, *placement.groups);
     }
-    // Appended, not assigned: a node can be both a member of a shared group and a placement, and
-    // ADR 0030's E1 promises a note on every member of every group.
-    notes[placement.aggregate.get()] += note + "]";
+    // Keep a shared group's note before the placement on the same node.
+    notes[placement.aggregate.get()].emplace_back(std::move(note));
   }
   return notes;
 }
 
-Json NodeJson(const LogicalNode& node, const SharedNotes& notes,
+Json NodeJson(const LogicalNode& node, const NodeNotes& notes,
               const std::optional<PlanAddresses>& addresses, std::vector<std::size_t>& path) {
   Json::Object fields;
   fields.reserve(5);
@@ -359,7 +358,9 @@ Json NodeJson(const LogicalNode& node, const SharedNotes& notes,
 void Render(const Json& node, std::string& prefix, std::string& out) {
   out += node.at("detail").text();
   if (const auto* notes = node.find("notes")) {
-    out += notes->text();
+    for (const auto& note : notes->array()) {
+      out += std::format("  [{}]", note.text());
+    }
   }
   if (const auto* address = node.find("address")) {
     out += std::format(" [address={}]", address->text());

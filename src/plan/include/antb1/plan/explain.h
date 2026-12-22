@@ -8,6 +8,7 @@
 namespace antb1::plan {
 
 // Owns the output line and a tree of nodes with name, detail, optional notes and ordered inputs.
+// Each notes array holds plain strings in display order. The text renderer adds brackets.
 // The plan field is null for a missing root. Requested addresses identify each occurrence or
 // read "unavailable" when the occurrence has no selector.
 Json ExplainJson(const LogicalPlan& plan, bool addresses = false);
