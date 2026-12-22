@@ -1,6 +1,7 @@
 #include "../post_unnesting_search.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <format>
 #include <memory>
@@ -49,6 +50,81 @@ Catalog FanoutCatalog(int64_t trips = 400) {
   add("visits", 200);
   add("picked", 2);
   return catalog;
+}
+
+struct LogicalSteps final : PlanningObserver {
+  int stop = -1;
+  std::vector<TraceEvent> steps;
+  std::vector<std::string_view> roots;
+
+  bool Pause(const TraceEvent& step, const LogicalNodePtr& root) override {
+    EXPECT_NE(root, nullptr);
+    steps.push_back(step);
+    roots.push_back(root ? NodeName(*root) : "missing");
+    return step.step != stop;
+  }
+};
+
+TEST(PlanningObserverTest, StepsThroughBoundInputAndEveryPassDespiteTraceTruncation) {
+  const auto stmt = sql::Parse("SELECT COUNT(*) FROM people");
+  ASSERT_TRUE(stmt.has_value());
+  const auto catalog = FanoutCatalog();
+  const auto expected = BindAndOptimize(*stmt, catalog);
+  ASSERT_TRUE(expected.ok()) << expected.status();
+  testing::TraceRecorder events;
+  LogicalSteps observer;
+  PlannerTrace trace(events, {.level = TraceLevel::kSummary, .max_events = 1, .query_id = 7},
+                     &observer);
+  trace.Start();
+  const auto result = BindAndOptimize(*stmt, catalog, {.trace = &trace});
+  trace.Finish(result.ok());
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_EQ(Explain(*result), Explain(*expected));
+  EXPECT_FALSE(trace.stopped());
+  EXPECT_NE(events.Find("finish", "truncated"), nullptr);
+  ASSERT_EQ(observer.steps.size(), 30U);
+  for (std::size_t i = 0; i < observer.steps.size(); ++i) {
+    const auto& step = observer.steps[i];
+    EXPECT_EQ(step.query_id, 7U);
+    EXPECT_EQ(step.attempt_id, 1U);
+    EXPECT_EQ(step.phase, "logical");
+    EXPECT_EQ(step.step, Narrow<int>(i));
+    EXPECT_EQ(step.duration_ns.has_value(), i != 0 && step.outcome != TraceOutcome::kSkipped);
+  }
+  EXPECT_EQ(observer.steps.front().rule, "initial");
+  EXPECT_EQ(observer.steps[5].rule, "metadata_count");
+  EXPECT_EQ(observer.steps[5].outcome, TraceOutcome::kApplied);
+  EXPECT_EQ(observer.roots[4], "Aggregate");
+  EXPECT_EQ(observer.roots[5], "RowCount");
+  EXPECT_EQ(observer.steps[9].outcome, TraceOutcome::kSkipped);
+  EXPECT_EQ(observer.steps[9].reason, "deferred");
+  EXPECT_EQ(observer.steps.back().rule, "resolve_positions");
+}
+
+TEST(PlanningObserverTest, StopAtAnyPassPreventsTheNextPassAndResetsOnStart) {
+  const auto stmt = sql::Parse("SELECT COUNT(*) FROM people");
+  ASSERT_TRUE(stmt.has_value());
+  const auto catalog = FanoutCatalog();
+  testing::TraceRecorder events;
+  LogicalSteps observer;
+  PlannerTrace trace(events, {.level = TraceLevel::kSummary}, &observer);
+  for (int stop = 0; stop <= 29; ++stop) {
+    SCOPED_TRACE(stop);
+    events.events.clear();
+    observer.stop = stop;
+    observer.steps.clear();
+    trace.Start();
+    EXPECT_FALSE(trace.stopped());
+    const auto result = BindAndOptimize(*stmt, catalog, {.trace = &trace});
+    trace.Finish(result.ok());
+    EXPECT_TRUE(result.status().IsCancelled()) << result.status();
+    EXPECT_TRUE(trace.stopped());
+    EXPECT_EQ(observer.steps.size(), Narrow<std::size_t>(stop + 1));
+    EXPECT_EQ(std::ranges::count(events.events, "logical", &TraceEvent::phase), stop + 1);
+    const auto* initial = events.Find("initial");
+    ASSERT_NE(initial, nullptr);
+    EXPECT_EQ(initial->step, 1);  // Trace format retains its original numbering.
+  }
 }
 
 TEST(PostUnnestingSearchTest, DefaultAndExplicitCostDeferTheSearchLikeDPhyp) {
@@ -1819,6 +1895,42 @@ TEST(PostUnnestingSearchTest, MissingConnectingEdgeReplansTheStatement) {
   EXPECT_EQ(stats.changed, 0U);
   EXPECT_EQ(Explain(*plan), Explain(*control));
   EXPECT_EQ(PositionMismatch(*plan), std::nullopt);
+
+  // The missing edge is already known when pass 15 pauses. Stopping in
+  // that trial or at its final refusal must suppress the pending rebind.
+  for (const int stop : {15, 16, 17, 18, 29, -1}) {
+    SCOPED_TRACE(stop);
+    testing::TraceRecorder events;
+    LogicalSteps observer;
+    observer.stop = stop;
+    PlannerTrace trace(events, {}, &observer);
+    trace.Start();
+    const auto result = BindAndOptimize(
+        *stmt, catalog,
+        {.join_order = JoinOrderSearch::kDPhyp, .join_search_stats = &stats, .trace = &trace});
+    trace.Finish(result.ok());
+    EXPECT_EQ(stats.no_plan, 1U);
+    if (stop >= 0) {
+      EXPECT_TRUE(result.status().IsCancelled()) << result.status();
+      EXPECT_FALSE(stats.legacy_fallback);
+      EXPECT_EQ(events.Find("rebind_dpccp"), nullptr);
+      EXPECT_EQ(observer.steps.size(), Narrow<std::size_t>(stop + 1));
+      continue;
+    }
+    ASSERT_TRUE(result.ok()) << result.status();
+    EXPECT_EQ(Explain(*result), Explain(*control));
+    ASSERT_EQ(observer.steps.size(), 30U + 30U);
+    EXPECT_EQ(observer.steps[17].attempt_id, 1U);
+    EXPECT_EQ(observer.steps[17].outcome, TraceOutcome::kRejected);
+    for (std::size_t i = 18; i <= 28; ++i) {
+      EXPECT_EQ(observer.steps[i].outcome, TraceOutcome::kSkipped);
+      EXPECT_EQ(observer.steps[i].reason, "return_original");
+    }
+    EXPECT_EQ(observer.steps[29].attempt_id, 1U);
+    EXPECT_EQ(observer.steps[30].attempt_id, 2U);
+    EXPECT_EQ(observer.steps[30].step, 0);
+    EXPECT_EQ(observer.steps.back().step, 29);
+  }
 }
 
 TEST(PostUnnestingSearchTest, MovesExistenceBeforeFanoutAndKeepsTheOriginalRetry) {
@@ -2033,7 +2145,8 @@ TEST(PostUnnestingSearchTest, RetriesWhenOnlyOneReaderCanReorderASharedAggregate
   EXPECT_EQ(MaterializableSubPlans(*winner).size(), 1U);
 
   testing::TraceRecorder events;
-  PlannerTrace decisions(events, {.level = TraceLevel::kSearch});
+  LogicalSteps observer;
+  PlannerTrace decisions(events, {.level = TraceLevel::kSearch}, &observer);
   decisions.Start();
   decisions.BeginAttempt();
   auto traced = options;
@@ -2045,6 +2158,13 @@ TEST(PostUnnestingSearchTest, RetriesWhenOnlyOneReaderCanReorderASharedAggregate
   EXPECT_EQ(trace.trials, 2U);
   const auto* lost = events.Find("trial", "lost_consumer");
   ASSERT_NE(lost, nullptr);
+  ASSERT_EQ(observer.steps.size(), 32U);
+  EXPECT_EQ(observer.steps[15].step, 15);
+  EXPECT_EQ(observer.steps[15].trial_id, lost->trial_id);
+  EXPECT_EQ(observer.steps[16].trial_id, lost->trial_id);
+  EXPECT_EQ(observer.steps[17].step, 15);
+  EXPECT_EQ(observer.steps[17].trial_id, lost->trial_id + 1);
+  EXPECT_EQ(observer.steps[18].trial_id, lost->trial_id + 1);
   EXPECT_TRUE(std::ranges::any_of(events.events, [&](const TraceEvent& event) {
     return event.rule == "select_producer" && event.reason == "structural" &&
            event.trial_id == lost->trial_id && event.event_id < lost->event_id;

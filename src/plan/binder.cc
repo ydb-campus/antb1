@@ -13579,8 +13579,10 @@ arrow::Result<LogicalPlan> BindAndOptimize(const sql::SelectStatement& stmt, con
   auto mode = options;
   mode.join_search_details = details;
   using Clock = std::chrono::steady_clock;
-  const auto elapsed = [](Clock::time_point start) {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
+  const auto elapsed = [&](Clock::time_point start) {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(PlannerTrace::Now(options.trace) -
+                                                                start)
+        .count();
   };
   const auto final_bind = [&] -> arrow::Result<LogicalPlan> {
     ARROW_ASSIGN_OR_RAISE(auto bound, BindFolded(folded, catalog, mode, estimates));
@@ -13588,7 +13590,7 @@ arrow::Result<LogicalPlan> BindAndOptimize(const sql::SelectStatement& stmt, con
     return OptimizeBoundPlan(bound, mode, memory_fallback, estimates);
   };
   if (UsesDPhyp(mode.join_order)) {
-    const auto start = details != nullptr ? Clock::now() : Clock::time_point{};
+    const auto start = details != nullptr ? PlannerTrace::Now(options.trace) : Clock::time_point{};
     mode.join_search_stats = &stats;
     // The outermost slice stays above every join. Bind with the final order
     // once, including nested blocks. A slice in a subquery alone cannot
@@ -13620,6 +13622,11 @@ arrow::Result<LogicalPlan> BindAndOptimize(const sql::SelectStatement& stmt, con
     } else {
       auto result = OptimizeBoundPlan(bound, mode, memory_fallback, estimates,
                                       sliced ? SliceOrder::kProvisional : SliceOrder::kNone);
+      // A stop after an unsuccessful search must also suppress its pending
+      // fallback, even when the statistics already require a legacy plan.
+      if (result.status().IsCancelled()) {
+        return result.status();
+      }
       if (!stats.NeedsLegacyPlan()) {
         if (result.ok()) {
           if (details != nullptr && details->direct_reason == JoinSearchReason::kNone) {
@@ -13671,7 +13678,7 @@ arrow::Result<LogicalPlan> BindAndOptimize(const sql::SelectStatement& stmt, con
     mode.join_search_details = nullptr;
     if (details != nullptr) {
       details->provisional_ns = elapsed(start);
-      const auto rebind = Clock::now();
+      const auto rebind = PlannerTrace::Now(options.trace);
       auto result = final_bind();
       details->replan_ns = elapsed(rebind);
       return result;

@@ -263,8 +263,9 @@ std::string_view ToString(TraceOutcome outcome) {
   std::unreachable();
 }
 
-PlannerTrace::PlannerTrace(PlannerTraceSink& sink, PlannerTraceOptions options)
-    : sink_(sink), options_(std::move(options)) {
+PlannerTrace::PlannerTrace(PlannerTraceSink& sink, PlannerTraceOptions options,
+                           PlanningObserver* observer)
+    : sink_(sink), options_(std::move(options)), observer_(observer) {
   if (options_.workload) {
     options_.plans = TracePlans::kNone;
     options_.full = false;
@@ -274,6 +275,29 @@ PlannerTrace::PlannerTrace(PlannerTraceSink& sink, PlannerTraceOptions options)
   }
   scope_.query_id = options_.query_id;
   scope_.try_id = options_.try_id;
+}
+
+std::chrono::steady_clock::time_point PlannerTrace::Now(const PlannerTrace* trace) {
+  return Clock::now() - (trace == nullptr ? Clock::duration{} : trace->paused_);
+}
+
+bool PlannerTrace::Checkpoint(std::string_view phase, int step, std::string_view rule,
+                              const LogicalNodePtr& root, TraceOutcome outcome,
+                              std::string_view reason, std::optional<int64_t> duration_ns) {
+  if (!debugging() || stopped_) {
+    return !stopped_;
+  }
+  TraceEvent event = scope_;
+  event.phase = phase;
+  event.step = step;
+  event.rule = rule;
+  event.outcome = outcome;
+  event.reason = reason;
+  event.duration_ns = duration_ns;
+  const auto start = Clock::now();
+  stopped_ = !observer_->Pause(event, root);
+  paused_ += Clock::now() - start;
+  return !stopped_;
 }
 
 void PlannerTrace::Emit(TraceEvent& event, bool terminal) {
@@ -295,6 +319,8 @@ void PlannerTrace::Emit(TraceEvent& event, bool terminal) {
 }
 
 void PlannerTrace::Start() {
+  stopped_ = false;
+  paused_ = {};
   nodes_.clear();
   last_snapshot_.reset();
   node_count_ = events_ = dropped_ = trials_ = blocks_ = statement_ = attempts_ = runs_ = 0;
@@ -323,7 +349,7 @@ void PlannerTrace::Finish(bool ok) {
   if (dropped_ != 0) {
     event.reason = "truncated";
   }
-  event.duration_ns = Elapsed(start_);
+  event.duration_ns = Elapsed(start_ + paused_);
   event.evidence = {{"dropped", dropped_},
                     {"events", events_},
                     {"attempts", attempts_},
@@ -387,8 +413,9 @@ void PlannerTrace::BeginTrial() {
 }
 
 void PlannerTrace::EndTrial(bool retained) {
+  const auto* reason = retained ? "retained" : "lost_consumer";
   Summary("sharing", "trial", retained ? TraceOutcome::kApplied : TraceOutcome::kRejected,
-          retained ? "retained" : "lost_consumer");
+          stopped_ ? "cancelled" : reason);
   scope_.trial_id = 0;
 }
 
@@ -692,6 +719,13 @@ void PlannerTrace::BeginStep(int step, const LogicalNodePtr& input) {
     }
     event.node_id = before_;
     Emit(event);
+    // Keep the published trace's initial event on pass 1. In the debugger
+    // the bound input is a distinct step before unnesting begins.
+    if (!Checkpoint(event.phase, 0, event.rule, input, event.outcome, event.reason)) {
+      input_.reset();
+      scope_.step = 0;
+      return;
+    }
   }
   step_start_ = Clock::now();
 }
@@ -722,6 +756,8 @@ void PlannerTrace::EndStep(const LogicalNodePtr& output, std::string_view reason
     }
   }
   Emit(event);
+  Checkpoint(event.phase, event.step, event.rule, output, event.outcome, event.reason,
+             event.duration_ns);
   scope_.step = 0;
 }
 

@@ -2476,9 +2476,10 @@ void TraceLostConsumers(PlannerTrace& trace, const ReusableAggregate& group,
 // alike. If a materializable aggregate loses a consumer, retry from the original tree with
 // those producers as boundaries, so the consumer's restriction stays above the shared result.
 template <class Rewrite>
-LogicalNodePtr PreserveSharedAggregates(const LogicalNodePtr& root, SharingEstimates& estimates,
-                                        PushdownState& state, PlannerTrace* trace,
-                                        const Rewrite& rewrite) {
+arrow::Result<LogicalNodePtr> PreserveSharedAggregates(const LogicalNodePtr& root,
+                                                       SharingEstimates& estimates,
+                                                       PushdownState& state, PlannerTrace* trace,
+                                                       const Rewrite& rewrite) {
   const auto record = [&](const LogicalNodePtr& candidate, TraceOutcome outcome,
                           std::string_view reason, std::size_t previous, std::size_t lost = 0) {
     if (trace != nullptr && trace->WantsDecision("protect")) {
@@ -2490,10 +2491,19 @@ LogicalNodePtr PreserveSharedAggregates(const LogicalNodePtr& root, SharingEstim
                        {"protected", state.preserve.size()}});
     }
   };
-  if (trace != nullptr) {
-    trace->BeginTrial();
-  }
-  LogicalNodePtr next = rewrite(state);
+  const auto trial = [&] -> arrow::Result<LogicalNodePtr> {
+    if (trace != nullptr) {
+      trace->BeginTrial();
+    }
+    // The join search has checkpoints inside the trial. A stop there
+    // must unwind before checking sharing or starting another trial.
+    arrow::Result<LogicalNodePtr> result = rewrite(state);
+    if (!result.ok() && trace != nullptr) {
+      trace->EndTrial(false);
+    }
+    return result;
+  };
+  ARROW_ASSIGN_OR_RAISE(auto next, trial());
   const auto keep = [&](std::string_view reason) {
     if (trace != nullptr) {
       record(next, next == root ? TraceOutcome::kUnchanged : TraceOutcome::kApplied, reason,
@@ -2539,10 +2549,7 @@ LogicalNodePtr PreserveSharedAggregates(const LogicalNodePtr& root, SharingEstim
     if (!retry) {
       return root;  // A change outside the protected members also obscured their sharing.
     }
-    if (trace != nullptr) {
-      trace->BeginTrial();
-    }
-    next = rewrite(state);
+    ARROW_ASSIGN_OR_RAISE(next, trial());
   }
   keep(before.empty() ? "no_reusable_group" : "reuse_preserved");
   return next;
@@ -3865,31 +3872,44 @@ arrow::Result<LogicalPlan> OptimizeBoundPlan(const LogicalPlan& plan, const Bind
       trace->BeginStep(step, input);
     }
   };
-  const auto end = [trace](const LogicalNodePtr& result, std::string_view reason = {},
-                           std::optional<TraceOutcome> outcome = {}) {
+  const auto check = [trace, memory_fallback] {
+    if (trace != nullptr && trace->stopped()) {
+      if (memory_fallback != nullptr) {
+        *memory_fallback = {};
+      }
+      return arrow::Status::Cancelled("planning stopped");
+    }
+    return arrow::Status::OK();
+  };
+  const auto end = [trace, &check](const LogicalNodePtr& result, std::string_view reason = {},
+                                   std::optional<TraceOutcome> outcome = {}) {
     if (trace != nullptr) {
       trace->EndStep(result, reason, outcome);
     }
+    return check();
   };
-  const auto skip = [trace](int step, const LogicalNodePtr& input, std::string_view reason) {
+  const auto skip = [trace, &check](int step, const LogicalNodePtr& input,
+                                    std::string_view reason) {
     if (trace != nullptr) {
       trace->Skip(step, input, reason);
     }
+    return check();
   };
-  const auto resolve = [&](const LogicalNodePtr& input) {
+  const auto resolve = [&](const LogicalNodePtr& input) -> arrow::Result<LogicalPlan> {
     begin(29, input);
     auto result = ResolvePositions({.root = input, .output = plan.output});
-    end(result.root);
+    ARROW_RETURN_NOT_OK(end(result.root));
     return result;
   };
   begin(1, plan.root);
+  ARROW_RETURN_NOT_OK(check());
   auto unnested = Unnest(plan.root, options.build_side_ratio, nullptr, trace);
   if (!unnested.ok()) {
-    end(plan.root, "unnesting_refusal", TraceOutcome::kFailed);
+    ARROW_RETURN_NOT_OK(end(plan.root, "unnesting_refusal", TraceOutcome::kFailed));
     return unnested.status();
   }
   LogicalNodePtr root = *std::move(unnested);
-  end(root);
+  ARROW_RETURN_NOT_OK(end(root));
   begin(2, root);
   // Move a selective inner join into the preserved input of a left join before pruning its
   // columns. Consumers resolve by id. If the root's positional output changes, discard the
@@ -3901,43 +3921,43 @@ arrow::Result<LogicalPlan> OptimizeBoundPlan(const LogicalPlan& plan, const Bind
   } else if (reordered != root) {
     TraceDiscardedOutput(trace, root, reordered);
   }
-  end(root);
+  ARROW_RETURN_NOT_OK(end(root));
   begin(3, root);
   root = SimplifyFilteredLeftJoins(root, join_estimates, options.build_side_ratio, trace);
   // WHERE conditions into the branches of the unions they sit on, and the branches they rule out
   // pruned (ADR 0036's X7a); before ExchangeAggregates, whose gate reads the unions' estimates.
-  end(root);
+  ARROW_RETURN_NOT_OK(end(root));
   begin(4, root);
   root = FilterIntoUnionBranches(root, nullptr, trace);
-  end(root);
+  ARROW_RETURN_NOT_OK(end(root));
   begin(5, root);
   if (options.knobs == nullptr) {
     root = CountStarToRowCount(root, trace, {});
   } else {
     auto bindings = ResolveKnobs(root, KnobId::kMetadataCount, *options.knobs, 0);
     if (!bindings.ok()) {
-      end(root, "duplicate_setting", TraceOutcome::kFailed);
+      ARROW_RETURN_NOT_OK(end(root, "duplicate_setting", TraceOutcome::kFailed));
       return bindings.status();
     }
     root = CountStarToRowCount(
         root, trace,
         {.context = options.knobs, .global = bindings->global, .targets = &bindings->root});
   }
-  end(root);
+  ARROW_RETURN_NOT_OK(end(root));
   begin(6, root);
   root = DependentKeys(root, /*limited=*/false, trace);
-  end(root);
+  ARROW_RETURN_NOT_OK(end(root));
   begin(7, root);
   root = LimitBelowProject(root, trace);
-  end(root);
+  ARROW_RETURN_NOT_OK(end(root));
   begin(8, root);
   // DPccp and greedy keep the original G2b placement before normalization.
   // DPhyp must see the whole join region before a partial fixes its order.
   // A sliced statement can arrive with the final binder order (ADR 0044,
   // J12). Check the components that survived unnesting. With no multi-way
   // choice, retain delayed placement and the memory retry where safe.
-  const auto replan_for_placement = [&](const LogicalNodePtr& input) {
-    end(input, "aggregate_placement", TraceOutcome::kRejected);
+  const auto replan_for_placement = [&](const LogicalNodePtr& input) -> arrow::Status {
+    ARROW_RETURN_NOT_OK(end(input, "aggregate_placement", TraceOutcome::kRejected));
     if (auto* stats = options.join_search_stats) {
       stats->unproved_order = true;
     }
@@ -3978,7 +3998,7 @@ arrow::Result<LogicalPlan> OptimizeBoundPlan(const LogicalPlan& plan, const Bind
     } else if (direct != JoinSearchReason::kNone) {
       reason = JoinSearchReasonName(direct);
     }
-    end(root, reason, TraceOutcome::kApplied);
+    ARROW_RETURN_NOT_OK(end(root, reason, TraceOutcome::kApplied));
   }
   SharingEstimates estimates{.trace = trace};
   ColumnId last_exchanged = MaxColumnId(*root);
@@ -3995,43 +4015,44 @@ arrow::Result<LogicalPlan> OptimizeBoundPlan(const LogicalPlan& plan, const Bind
   };
   if (!deferred) {
     begin(9, root);
-    root = exchange(root);
-    end(root);
+    ARROW_ASSIGN_OR_RAISE(root, exchange(root));
+    ARROW_RETURN_NOT_OK(end(root));
   } else {
-    skip(9, root, "deferred");
+    ARROW_RETURN_NOT_OK(skip(9, root, "deferred"));
   }
   // Normalize before pruning so a rewritten expression can drop an input.
   begin(10, root);
   root = RewriteArithmeticIn(root, trace);
-  end(root);
+  ARROW_RETURN_NOT_OK(end(root));
   const std::vector<ColumnId> output = OutputIds(*root);
   begin(11, root);
   root = Prune(root, Needed(output.begin(), output.end()), deferred, trace);
-  end(root);
+  ARROW_RETURN_NOT_OK(end(root));
   // After limits, projections and unused computations reach their final shape: otherwise a
   // second Optimize could move a predicate farther than the first. Refresh pruning afterwards:
   // new filters and changed join inputs need their own needed_above sets for scan pushdown.
   begin(12, root);
   PushdownState filters{.trace = trace};
   filters.compute_safety.trace = trace;
-  const auto pushed =
+  ARROW_ASSIGN_OR_RAISE(
+      auto pushed,
       PreserveSharedAggregates(root, estimates, filters, trace, [&](PushdownState& state) {
         state.pushed_group_keys.clear();  // each sharing trial starts from the original tree
         return PushGroupFilters(root, state);
-      });
-  end(pushed);
+      }));
+  ARROW_RETURN_NOT_OK(end(pushed));
   const bool reconsider_groups = pushed != root && !filters.pushed_group_keys.empty();
   begin(13, pushed);
   root = Prune(pushed, Needed(output.begin(), output.end()), deferred, trace);
-  end(root);
+  ARROW_RETURN_NOT_OK(end(root));
   begin(14, root);
   // A dependent join that Unnest left behind is a bug in the pass, never an unsupported query: no
   // SqlErrorDetail, so it exits 70 and cannot pass for a refusal (ADR 0005, ADR 0023).
   if (FirstDependentJoin(root) != nullptr) {
-    end(root, "dependency_remaining", TraceOutcome::kFailed);
+    ARROW_RETURN_NOT_OK(end(root, "dependency_remaining", TraceOutcome::kFailed));
     return arrow::Status::NotImplemented("the unnesting pass left a dependent join in the plan");
   }
-  end(root, "no_dependency");
+  ARROW_RETURN_NOT_OK(end(root, "no_dependency"));
   // Keep the post-pushdown tree intact for the single execution retry.
   // Each sharing trial starts there, including its original column demand.
   auto ordered = root;
@@ -4045,26 +4066,29 @@ arrow::Result<LogicalPlan> OptimizeBoundPlan(const LogicalPlan& plan, const Bind
     }
     auto& stats = options.join_search_stats != nullptr ? *options.join_search_stats : local;
     search_options.join_search_stats = &stats;
-    using Clock = std::chrono::steady_clock;
-    const auto start = Clock::now();
+    const auto start = PlannerTrace::Now(trace);
     PushdownState search_state;
-    ordered = PreserveSharedAggregates(
-        root, estimates, search_state, trace, [&](const PushdownState& state) {
-          begin(15, root);
-          stats.changed = 0;
-          auto next = SearchJoinRegions(root, join_estimates, search_options, state.preserve);
-          end(next);
-          if (next == root) {
-            skip(16, root, "same_order");
-            return root;
-          }
-          begin(16, next);
-          auto pruned = Prune(next, Needed(output.begin(), output.end()), deferred, trace);
-          end(pruned);
-          return pruned;
-        });
+    ARROW_ASSIGN_OR_RAISE(
+        ordered,
+        PreserveSharedAggregates(
+            root, estimates, search_state, trace,
+            [&](const PushdownState& state) -> arrow::Result<LogicalNodePtr> {
+              begin(15, root);
+              stats.changed = 0;
+              auto next = SearchJoinRegions(root, join_estimates, search_options, state.preserve);
+              ARROW_RETURN_NOT_OK(end(next));
+              if (next == root) {
+                ARROW_RETURN_NOT_OK(skip(16, root, "same_order"));
+                return root;
+              }
+              begin(16, next);
+              auto pruned = Prune(next, Needed(output.begin(), output.end()), deferred, trace);
+              ARROW_RETURN_NOT_OK(end(pruned));
+              return pruned;
+            }));
     stats.search_ns =
-        std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
+        std::chrono::duration_cast<std::chrono::nanoseconds>(PlannerTrace::Now(trace) - start)
+            .count();
     if (auto* details = options.join_search_details) {
       // Earlier sharing trials are evidence of work, not retained replacements.
       for (auto& region : details->regions) {
@@ -4074,14 +4098,14 @@ arrow::Result<LogicalPlan> OptimizeBoundPlan(const LogicalPlan& plan, const Bind
     }
     begin(17, ordered);
     if (stats.NeedsLegacyPlan()) {
-      end(ordered, "legacy_required", TraceOutcome::kRejected);
+      ARROW_RETURN_NOT_OK(end(ordered, "legacy_required", TraceOutcome::kRejected));
       // Only the statement planner has the SQL needed to repeat binding.
       // Never hand an unchecked initial order to a direct Optimize caller.
       stats.changed = 0;
       if (!HasDeferredOrder(plan.root)) {
         if (trace != nullptr) {
           for (int step = 18; step <= 28; ++step) {
-            skip(step, root, "return_original");
+            ARROW_RETURN_NOT_OK(skip(step, root, "return_original"));
           }
         }
         return resolve(root);
@@ -4091,7 +4115,7 @@ arrow::Result<LogicalPlan> OptimizeBoundPlan(const LogicalPlan& plan, const Bind
     if (pending_placement && NeedsOriginalPlacement(pending_placement, join_estimates, trace)) {
       return replan_for_placement(ordered);
     }
-    end(ordered, "order_proved");
+    ARROW_RETURN_NOT_OK(end(ordered, "order_proved"));
     if (ordered == root) {
       stats.changed = 0;
     }
@@ -4100,38 +4124,42 @@ arrow::Result<LogicalPlan> OptimizeBoundPlan(const LogicalPlan& plan, const Bind
     // trial starts with the same fresh ID range.
     last_exchanged = std::max(last_exchanged, MaxColumnId(*ordered));
     begin(18, ordered);
-    auto placed = exchange(ordered);
-    end(placed);
+    ARROW_ASSIGN_OR_RAISE(auto placed, exchange(ordered));
+    ARROW_RETURN_NOT_OK(end(placed));
     if (placed != ordered) {
       begin(19, placed);
       ordered = Prune(placed, Needed(output.begin(), output.end()), false, trace);
-      end(ordered);
+      ARROW_RETURN_NOT_OK(end(ordered));
     } else {
-      skip(19, ordered, "same_placement");
+      ARROW_RETURN_NOT_OK(skip(19, ordered, "same_placement"));
     }
   } else if (trace != nullptr) {
     for (int step = 15; step <= 19; ++step) {
-      skip(step, root,
-           direct == JoinSearchReason::kNone ? "binder_order" : JoinSearchReasonName(direct));
+      ARROW_RETURN_NOT_OK(
+          skip(step, root,
+               direct == JoinSearchReason::kNone ? "binder_order" : JoinSearchReasonName(direct)));
     }
   }
   begin(20, ordered);
   PushdownState union_state;
-  const auto rewritten = PreserveSharedAggregates(
-      ordered, estimates, union_state, trace, [&](const PushdownState& state) {
-        ColumnId last_union = last_exchanged;
-        return RewriteUnionAggregates(ordered, options, last_union, state.preserve);
-      });
+  ARROW_ASSIGN_OR_RAISE(
+      auto rewritten, PreserveSharedAggregates(ordered, estimates, union_state, trace,
+                                               [&](const PushdownState& state) {
+                                                 ColumnId last_union = last_exchanged;
+                                                 return RewriteUnionAggregates(
+                                                     ordered, options, last_union, state.preserve);
+                                               }));
   // These alternatives may need an OOM retry. Give an admitted UNION placement priority over
   // reconsidering a build on groups that gained a restriction in this pass.
-  end(rewritten);
+  ARROW_RETURN_NOT_OK(end(rewritten));
   auto candidate = rewritten;
   if (candidate == ordered && reconsider_groups) {
     begin(21, ordered);
     candidate = PreferGroupedBuild(ordered, filters, options.build_side_ratio);
-    end(candidate);
+    ARROW_RETURN_NOT_OK(end(candidate));
   } else {
-    skip(21, candidate, candidate != ordered ? "union_placement" : "no_group_filter");
+    ARROW_RETURN_NOT_OK(
+        skip(21, candidate, candidate != ordered ? "union_placement" : "no_group_filter"));
   }
   if (reconsider_groups && !deferred) {
     begin(22, candidate);
@@ -4139,22 +4167,24 @@ arrow::Result<LogicalPlan> OptimizeBoundPlan(const LogicalPlan& plan, const Bind
     // the placements whose estimates now use that restriction.
     const ColumnId last_filtered = MaxColumnId(*candidate);
     PushdownState filtered_exchange;
-    candidate = PreserveSharedAggregates(
-        candidate, estimates, filtered_exchange, trace, [&](const PushdownState& state) {
-          ColumnId last_partial = last_filtered;
-          return ExchangeAggregates(candidate, last_partial, state.preserve,
-                                    ExchangeMode::kFilteredLookups, trace);
-        });
-    end(candidate);
+    ARROW_ASSIGN_OR_RAISE(candidate,
+                          PreserveSharedAggregates(candidate, estimates, filtered_exchange, trace,
+                                                   [&](const PushdownState& state) {
+                                                     ColumnId last_partial = last_filtered;
+                                                     return ExchangeAggregates(
+                                                         candidate, last_partial, state.preserve,
+                                                         ExchangeMode::kFilteredLookups, trace);
+                                                   }));
+    ARROW_RETURN_NOT_OK(end(candidate));
   } else {
-    skip(22, candidate, deferred ? "already_deferred" : "no_group_filter");
+    ARROW_RETURN_NOT_OK(skip(22, candidate, deferred ? "already_deferred" : "no_group_filter"));
   }
   begin(23, candidate);
   candidate = RewriteAggregateWindow(candidate, trace);
-  end(candidate);
+  ARROW_RETURN_NOT_OK(end(candidate));
   begin(24, candidate);
   candidate = RemoveRepeatedSelfJoinMembership(candidate, trace);
-  end(candidate);
+  ARROW_RETURN_NOT_OK(end(candidate));
   bool guarded_reassociation = false;
   if (memory_fallback != nullptr) {
     begin(25, candidate);
@@ -4166,16 +4196,16 @@ arrow::Result<LogicalPlan> OptimizeBoundPlan(const LogicalPlan& plan, const Bind
     } else if (reordered != candidate) {
       TraceDiscardedOutput(trace, candidate, reordered);
     }
-    end(candidate);
+    ARROW_RETURN_NOT_OK(end(candidate));
   } else {
-    skip(25, candidate, "no_fallback");
+    ARROW_RETURN_NOT_OK(skip(25, candidate, "no_fallback"));
   }
   // Price the anti alternative after restrictions on the dimension reach its scan. Keep the
   // original build order available for the memory retry.
   begin(26, candidate);
   candidate = ReassociatePreservedJoins(candidate, JoinKind::kAnti, join_estimates,
                                         options.build_side_ratio, trace);
-  end(candidate);
+  ARROW_RETURN_NOT_OK(end(candidate));
   begin(27, candidate);
   // The reordered build might exhaust the budget before a sibling build proves the join empty.
   // Keep this with the other memory-sensitive alternatives so the retry uses the original order.
@@ -4185,7 +4215,7 @@ arrow::Result<LogicalPlan> OptimizeBoundPlan(const LogicalPlan& plan, const Bind
   } else if (placed != candidate) {
     TraceDiscardedOutput(trace, candidate, placed);
   }
-  end(candidate);
+  ARROW_RETURN_NOT_OK(end(candidate));
   if (candidate != root) {
     begin(28, candidate);
     if (memory_fallback != nullptr && (options.memory_limit.has_value() || guarded_reassociation)) {
@@ -4197,9 +4227,9 @@ arrow::Result<LogicalPlan> OptimizeBoundPlan(const LogicalPlan& plan, const Bind
                    memory_fallback == nullptr ? "no_fallback" : "no_limit");
     }
     root = Prune(candidate, Needed(output.begin(), output.end()), false, trace);
-    end(root);
+    ARROW_RETURN_NOT_OK(end(root));
   } else {
-    skip(28, root, "same_candidate");
+    ARROW_RETURN_NOT_OK(skip(28, root, "same_candidate"));
   }
   return resolve(root);
 }

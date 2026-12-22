@@ -110,12 +110,30 @@ class PlannerTraceSink {
   virtual void OnEvent(const TraceEvent& event) = 0;
 };
 
+// A synchronous, in-process view of the current planning step. The root and
+// step are borrowed for the call. Return false to stop planning. Never throw
+// or reenter the session from Pause.
+class PlanningObserver {
+ public:
+  virtual ~PlanningObserver() = default;
+  virtual bool Pause(const TraceEvent& step, const LogicalNodePtr& root) = 0;
+};
+
 class PlannerTrace {
  public:
   using Facts = std::initializer_list<TraceNumber>;
-  explicit PlannerTrace(PlannerTraceSink& sink, PlannerTraceOptions options = {});
+  explicit PlannerTrace(PlannerTraceSink& sink, PlannerTraceOptions options = {},
+                        PlanningObserver* observer = nullptr);
   void Start();
   void Finish(bool ok);
+  [[nodiscard]] bool debugging() const { return observer_ != nullptr; }
+  [[nodiscard]] bool stopped() const { return stopped_; }
+  // Independent of the trace event budget, filters and snapshot settings.
+  bool Checkpoint(std::string_view phase, int step, std::string_view rule,
+                  const LogicalNodePtr& root, TraceOutcome outcome, std::string_view reason,
+                  std::optional<int64_t> duration_ns = {});
+  // For intervals that span one or more pauses on the planning thread.
+  static std::chrono::steady_clock::time_point Now(const PlannerTrace* trace);
   void BeginAttempt();
   void BeginReplan();
   void EndReplan(bool accepted);
@@ -197,6 +215,9 @@ class PlannerTrace {
   bool Selected(std::string_view rule) const;
   PlannerTraceSink& sink_;
   PlannerTraceOptions options_;
+  PlanningObserver* observer_;
+  bool stopped_ = false;
+  Clock::duration paused_{};
   TraceEvent scope_;
   uint64_t events_ = 0;
   uint64_t node_count_ = 0;
