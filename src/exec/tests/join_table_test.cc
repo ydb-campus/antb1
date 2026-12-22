@@ -1643,6 +1643,15 @@ TEST_F(JoinTableTest, MarkedBatchStartsPreserveSerialBatchBoundaries) {
   }
 }
 
+TEST_F(JoinTableTest, UnmatchedBatchStartsAreEmptyForZeroRows) {
+  const auto marks = JoinMarks::Make(0, nullptr);
+  ASSERT_TRUE(marks.ok()) << marks.status();
+  const auto starts =
+      (*marks)->MarkedBatchStarts(1, arrow::default_memory_pool(), nullptr, /*unmatched=*/true);
+  ASSERT_TRUE(starts.ok()) << starts.status();
+  EXPECT_EQ((*starts)->length(), 0);
+}
+
 TEST_F(JoinTableTest, UnmatchedBatchStartsStopAtTheLastRealBit) {
   for (const std::uint32_t rows : {63U, 64U, 65U, 127U, 128U, 129U}) {
     SCOPED_TRACE(rows);

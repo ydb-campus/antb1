@@ -8490,6 +8490,40 @@ void CheckFullJoinOverGroupedBatches(arrow::internal::ThreadPool* pool) {
   ASSERT_NO_FATAL_FAILURE(CheckFullJoinCountsOverGroupedBatches(pool, probe, build));
 }
 
+// Four 64K chunks enable direct window output. Each of the 64 partitions counts from 1
+// to 4096. The even build keys match half the counts and leave 2049 rows for the tail.
+void CheckFullJoinOverWindowBatches(arrow::internal::ThreadPool* pool) {
+  constexpr int64_t kRows = 4 * 65'536;
+  constexpr int64_t kBatch = 1024;
+  const auto probe = KeyTable("p", 1, kRows, [](int64_t i) { return i % 64; });
+  const auto build = KeyTable("b", 1, 4097, [](int64_t i) { return 2 * (i + 1); });
+  const plan::WindowCall count{.aggregate = plan::AggKind::kCountStar,
+                               .partition_by = {Column(0, "pk", LogicalType::kBigInt)},
+                               .order_by = {{.column = Column(1, "pid", LogicalType::kBigInt)}},
+                               .frame = plan::WindowCall::Frame::kRowsPrefix,
+                               .frame_omitted = false,
+                               .name = "n"};
+  const auto window = Node(plan::WindowNode{.input = ScanOf(probe, "p"), .calls = {count}});
+  const auto join =
+      JoinOf(plan::JoinKind::kFull, window, ScanOf(build, "b"),
+             {Column(2, "n", LogicalType::kBigInt)}, {Column(0, "bk", LogicalType::kBigInt)});
+  const auto plan = PlanOf(join, 5);
+  const auto serial = RunPlan(plan, ContextOf(nullptr, kBatch));
+  ASSERT_TRUE(serial.ok()) << serial.status();
+  ASSERT_EQ((*serial)->num_rows(), kRows + 2049);
+
+  std::atomic<bool> used = false;
+  auto ctx = ContextOf(pool, kBatch);
+  ctx.ready_probe_used = &used;
+  ProfileNode profile;
+  const auto parallel = RunPlan(plan, ctx, &profile);
+  ASSERT_TRUE(parallel.ok()) << parallel.status();
+  EXPECT_EQ(MetricOf(*profile.Child(0), "direct_prefix_columns"), 1);
+  EXPECT_GT(MetricOf(profile, "parallel_probe_batches").value_or(0), 1);
+  EXPECT_GT(MetricOf(profile, "parallel_emit_batches").value_or(0), 1);
+  EXPECT_TRUE((*parallel)->Equals(**serial));
+}
+
 // One probe batch cannot dispatch ready probes. Only the tail can set the retry flag.
 void CheckFullJoinTail(arrow::internal::ThreadPool* pool) {
   constexpr int64_t kBatch = 512;
@@ -8951,6 +8985,7 @@ void CheckBoundQuantityFilter(arrow::internal::ThreadPool* pool) {
 TEST_F(HashJoinTest, AFullJoinOverPartsGivesTheSameRowsOnAnyNumberOfThreads) {
   const auto pool = MakeThreadPool();
   ASSERT_NO_FATAL_FAILURE(CheckFullJoinOverGroupedBatches(pool.get()));
+  ASSERT_NO_FATAL_FAILURE(CheckFullJoinOverWindowBatches(pool.get()));
   ASSERT_NO_FATAL_FAILURE(CheckFullJoinTail(pool.get()));
   ASSERT_NO_FATAL_FAILURE(CheckReadyProbeAllocationFailures(pool.get(), plan::JoinKind::kFull));
   ASSERT_NO_FATAL_FAILURE(CheckReadyProbeAllocationFailures(pool.get(), plan::JoinKind::kLeft));
