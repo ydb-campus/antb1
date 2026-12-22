@@ -214,6 +214,7 @@ struct OrderedLayout {
   explicit OrderedLayout(arrow::MemoryPool* pool)
       : permutation(pool), offsets(pool), starts(pool) {}
   int64_t packed_rows = 0;
+  std::size_t parallel_bucket_chunks = 0;
   std::size_t rank_splits = 0;
   PoolVector<RowRef> permutation;
   PoolVector<std::size_t> offsets;
@@ -298,6 +299,90 @@ arrow::Result<std::unique_ptr<arrow::Buffer>> AllocateOrdinalValues(std::size_t 
   return arrow::AllocateBuffer(Narrow<int64_t>(rows * sizeof(int64_t)), pool);
 }
 
+// Balance by row count even when the input batches have very different sizes. Each
+// worker visits its own contiguous range twice, in input order both times.
+arrow::Status PrepareLocalBuckets(const arrow::RecordBatchVector& input, int key,
+                                  const ExecContext& ctx, OrderedLayout& layout,
+                                  PoolVector<std::size_t>& ends, ProfileNode* profile) {
+  const ProfileTimer timer(profile, "bucket_prepare");
+  const auto rows = layout.permutation.size();
+  constexpr auto kBuckets = GroupTable::kPartitions;
+  const auto workers = std::min({Narrow<std::size_t>(ctx.threads), rows / kChunkRows, kBuckets});
+  const auto boundary = [&](std::size_t i) {
+    return ((rows / workers) * i) + std::min(i, rows % workers);
+  };
+  const std::span<const std::size_t> offsets(layout.offsets.data(), input.size());
+  const auto visit = [&](std::size_t worker, const auto& consume) -> arrow::Status {
+    auto begin = boundary(worker);
+    const auto end = boundary(worker + 1);
+    auto chunk =
+        Narrow<std::size_t>(std::ranges::upper_bound(offsets, begin) - offsets.begin()) - 1;
+    while (begin < end) {
+      const auto limit = chunk + 1 < offsets.size() ? std::min(end, offsets[chunk + 1]) : end;
+      ARROW_RETURN_NOT_OK(consume(chunk, begin, limit));
+      begin = limit;
+      ++chunk;
+    }
+    return arrow::Status::OK();
+  };
+
+  // Sorting overwrites every partition-start flag after the scatter. Borrow these
+  // bytes for bucket IDs until then, and bound hash scratch to 64 KiB per worker.
+  auto* ids = layout.starts.data();
+  PoolVector<std::array<std::size_t, kBuckets>> counts(ctx.pool);
+  ARROW_RETURN_NOT_OK(counts.Assign(workers, {}));
+  ARROW_RETURN_NOT_OK(ForEach(ctx.executor, workers, [&](std::size_t worker) -> arrow::Status {
+    constexpr std::size_t kBlock = 8192;
+    PoolVector<std::uint64_t> hashes(ctx.pool);
+    ARROW_RETURN_NOT_OK(hashes.Resize(kBlock));
+    auto& histogram = counts[worker];
+    return visit(
+        worker, [&](std::size_t chunk, std::size_t begin, std::size_t end) -> arrow::Status {
+          const auto column = input[chunk]->column(key);
+          while (begin < end) {
+            const auto count = std::min(kBlock, end - begin);
+            const auto length = Narrow<int64_t>(count);
+            const auto slice = column->Slice(Narrow<int64_t>(begin - offsets[chunk]), length);
+            ARROW_RETURN_NOT_OK(
+                KeyHashes(arrow::compute::ExecBatch({slice}, length), {hashes.data(), count}));
+            for (std::size_t i = 0; i < count; ++i) {
+              const auto bucket = static_cast<std::uint8_t>(hashes[i] & (kBuckets - 1));
+              ids[begin + i] = bucket;
+              ++histogram[bucket];
+            }
+            begin += count;
+          }
+          return arrow::Status::OK();
+        });
+  }));
+
+  // Prefix in range order so that each worker owns disjoint output slots and
+  // equal keys arrive in the same order as in a serial scatter.
+  std::size_t start = 0;
+  for (std::size_t bucket = 0; bucket < kBuckets; ++bucket) {
+    for (std::size_t worker = 0; worker < workers; ++worker) {
+      auto& cursor = counts[worker][bucket];
+      const auto length = cursor;
+      cursor = start;
+      start += length;
+    }
+    ends[bucket] = start;
+  }
+  ARROW_RETURN_NOT_OK(ForEach(ctx.executor, workers, [&](std::size_t worker) {
+    auto& cursors = counts[worker];
+    return visit(worker, [&](std::size_t chunk, std::size_t begin, std::size_t end) {
+      const auto chunk_id = Narrow<std::uint32_t>(chunk);
+      auto row = Narrow<std::uint32_t>(begin - offsets[chunk]);
+      for (auto i = begin; i < end; ++i) {
+        layout.permutation[cursors[ids[i]]++] = {.chunk = chunk_id, .row = row++};
+      }
+      return arrow::Status::OK();
+    });
+  }));
+  layout.parallel_bucket_chunks = workers;
+  return arrow::Status::OK();
+}
+
 arrow::Result<OrderedLayout> OrderRows(const plan::WindowCall& call,
                                        const arrow::RecordBatchVector& input, std::size_t rows,
                                        bool rank, const ExecContext& ctx,
@@ -334,34 +419,12 @@ arrow::Result<OrderedLayout> OrderRows(const plan::WindowCall& call,
   const std::size_t local_buckets = local ? GroupTable::kPartitions : 1;
   const std::size_t count_buckets =
       buckets.source != nullptr ? buckets.source->count : local_buckets;
-  PoolVector<std::uint8_t> bucket_ids(ctx.pool);
-  if (local) {
-    ARROW_RETURN_NOT_OK(bucket_ids.Resize(rows));
-  }
   PoolVector<std::size_t> ends(ctx.pool);
   ARROW_RETURN_NOT_OK(ends.Assign(count_buckets, 0));
   if (buckets.source != nullptr) {
     for (std::size_t i = 0; i < input.size(); ++i) {
       ends[buckets.chunks[i]] += static_cast<std::size_t>(input[i]->num_rows());
     }
-  } else if (local) {
-    std::size_t row = 0;
-    for (const auto& batch : input) {
-      MemoryReservation hash_memory;
-      hash_memory.Reset(ctx.budget);
-      ARROW_RETURN_NOT_OK(
-          Charge(hash_memory, Narrow<std::size_t>(batch->num_rows()), sizeof(uint64_t)));
-      const auto key = batch->column(call.partition_by.front().index);
-      ARROW_ASSIGN_OR_RAISE(auto hashes,
-                            KeyHashes(arrow::compute::ExecBatch({key}, batch->num_rows())));
-      for (const auto hash : hashes) {
-        const auto bucket = static_cast<std::uint8_t>(hash & (count_buckets - 1));
-        bucket_ids[row++] = bucket;
-        ++ends[bucket];
-      }
-    }
-  }
-  if (local || buckets.source != nullptr) {
     std::size_t start = 0;
     for (std::size_t b = 0; b < count_buckets; ++b) {
       const std::size_t length = ends[b];
@@ -382,14 +445,18 @@ arrow::Result<OrderedLayout> OrderRows(const plan::WindowCall& call,
     for (const auto& key : keys) {
       arrays.back().push_back(input[chunk]->column(key.column.index).get());
     }
-    const std::size_t chunk_bucket = buckets.source != nullptr ? buckets.chunks[chunk] : 0;
-    for (std::size_t row = 0; row < count; ++row) {
-      auto& cursor = ends[local ? bucket_ids[offset + row] : chunk_bucket];
-      layout.permutation[cursor++] = {.chunk = *chunk_id, .row = Narrow<std::uint32_t>(row)};
+    if (!local) {
+      auto& cursor = ends[buckets.source != nullptr ? buckets.chunks[chunk] : 0];
+      for (std::size_t row = 0; row < count; ++row) {
+        layout.permutation[cursor++] = {.chunk = *chunk_id, .row = Narrow<std::uint32_t>(row)};
+      }
     }
     offset += count;
   }
-  bucket_ids.Reset();
+  if (local) {
+    ARROW_RETURN_NOT_OK(
+        PrepareLocalBuckets(input, call.partition_by.front().index, ctx, layout, ends, profile));
+  }
   std::size_t tasks = count_buckets;
   if (rank && buckets.source != nullptr && ctx.executor != nullptr && ctx.threads > 1) {
     tasks =
@@ -632,6 +699,10 @@ arrow::Status PrepareOrdered(Specification& spec, const std::vector<plan::Window
     ordered = OrderRows(first, input, rows, rank, ctx, buckets, false, {}, profile);
   }
   ARROW_ASSIGN_OR_RAISE(auto layout, std::move(ordered));
+  if (profile != nullptr && layout.parallel_bucket_chunks > 0) {
+    profile->Add("parallel_bucket_chunks", MetricUnit::kCount,
+                 Narrow<int64_t>(layout.parallel_bucket_chunks));
+  }
   TraceChoice(profile, "runtime", "window_order", plan::TraceOutcome::kApplied,
               layout.packed_rows > 0 ? "packed_sort" : "comparator_sort",
               {{"call", spec.calls.front()},

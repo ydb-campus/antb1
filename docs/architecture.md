@@ -966,8 +966,15 @@ at the first unresolved field, and input row identity breaks ties. Ordinary sort
 VARCHAR keep their existing first-key sorter. The window profile counts rows sorted with packed
 keys as `packed_sort_rows`.
 
-For large partitioned running aggregates, the window can hash the first partition column into
-local buckets. Each worker sorts a bucket and computes complete SQL partitions. Fixed-width
+For large partitioned running aggregates and compatible rank windows, the window can hash the
+first partition column into local buckets. Workers count bucket sizes over contiguous row ranges
+of at least 65,536 rows, splitting batches as needed. Each worker uses up to 64 KiB of hash
+scratch and stores bucket IDs in the bytes later used for partition starts. A prefix sum in
+range order assigns each worker disjoint positions in every bucket. Workers then scatter row
+references in parallel, preserving input order within each bucket. The number of ranges is
+bounded by the worker count and the number of buckets.
+
+Each worker sorts a bucket and computes complete SQL partitions. Fixed-width
 prefix results go straight to their final input-row positions in batch-sized Arrow buffers.
 The profile counts those columns as `direct_prefix_columns`. A memory refusal during bucket
 preparation can retry the sort and prefix evaluation using the single-range layout.

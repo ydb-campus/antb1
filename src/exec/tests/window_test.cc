@@ -332,7 +332,8 @@ TEST_F(WindowTest, BucketWorkersWriteNullablePrefixesToTheirOriginalBatchPositio
     } else {
       values.UnsafeAppend(i % 271);
     }
-    sequence.UnsafeAppend(i);
+    // Equal order keys within a partition straddle input batches.
+    sequence.UnsafeAppend(i / 149);
   }
   const auto schema =
       arrow::schema({arrow::field("k", arrow::int64()), arrow::field("v", arrow::int64()),
@@ -346,19 +347,34 @@ TEST_F(WindowTest, BucketWorkersWriteNullablePrefixesToTheirOriginalBatchPositio
   max.order_by = sum.order_by;
   auto row_number = RowNumber();
   row_number.order_by = sum.order_by;
+  // The four worker ranges cross batch boundaries and split individual batches.
+  std::vector<Batch> batches;
+  int64_t begin = 0;
+  for (const auto end : std::array<int64_t, 5>{100003, 100004, 160007, 200000, kRows}) {
+    batches.push_back({.data = batch->Slice(begin, end - begin)});
+    begin = end;
+  }
+  MemoryBudget budget(std::nullopt);
   const auto run = [&](arrow::internal::Executor* executor, ProfileNode& profile) {
-    auto source = std::make_unique<ScriptedSource>(
-        schema, std::vector<Batch>{{.data = batch->Slice(0, 100003), .selection = {}},
-                                   {.data = batch->Slice(100003), .selection = {}}});
+    auto source = std::make_unique<ScriptedSource>(schema, batches);
     WindowOperator op(std::move(source), {sum, max, row_number});
     op.set_profile(&profile);
-    ExecContext ctx{
-        .batch_size = 509, .executor = executor, .threads = executor == nullptr ? 1 : 4};
+    ExecContext ctx{.pool = &budget,
+                    .batch_size = 509,
+                    .executor = executor,
+                    .threads = executor == nullptr ? 1 : 4,
+                    .budget = &budget};
     return Drain(op, ctx);
+  };
+  const auto parallel_chunks = [](const ProfileNode& node) {
+    const auto metrics = node.metrics();
+    const auto chunks = std::ranges::find(metrics, "parallel_bucket_chunks", &ProfileMetric::name);
+    return chunks == metrics.end() ? 0 : chunks->value;
   };
   ProfileNode serial_profile(true);
   const auto serial = run(nullptr, serial_profile);
   ASSERT_TRUE(serial.ok()) << serial.status();
+  EXPECT_EQ(parallel_chunks(serial_profile), 0);
   testing::ExpectRuntimeChoice(serial_profile, "window_order", "serial",
                                plan::TraceOutcome::kApplied, {{"threads", 1}, {"local", 0}});
   InlineWindowExecutor executor;
@@ -366,6 +382,7 @@ TEST_F(WindowTest, BucketWorkersWriteNullablePrefixesToTheirOriginalBatchPositio
   const auto bucketed = run(&executor, profile);
   ASSERT_TRUE(bucketed.ok()) << bucketed.status();
   EXPECT_TRUE((*serial)->Equals(**bucketed));
+  EXPECT_EQ(parallel_chunks(profile), 4);
   const auto metrics = profile.metrics();
   const auto direct = std::ranges::find(metrics, "direct_prefix_columns", &ProfileMetric::name);
   ASSERT_NE(direct, metrics.end());
@@ -377,6 +394,20 @@ TEST_F(WindowTest, BucketWorkersWriteNullablePrefixesToTheirOriginalBatchPositio
                                {{"rows", kRows}});
   testing::ExpectRuntimeChoice(profile, "window_reuse", "same_specification",
                                plan::TraceOutcome::kApplied, {{"source", 0}, {"call", 1}});
+
+  // The first task has already filled part of the histogram when the next submission fails.
+  const auto retained = budget.bytes_allocated();
+  {
+    testing::ThrowingExecutor failure(&executor, 1);
+    ProfileNode retry_profile(true);
+    const auto retry = run(&failure, retry_profile);
+    ASSERT_TRUE(retry.ok()) << retry.status();
+    EXPECT_TRUE((*serial)->Equals(**retry));
+    EXPECT_EQ(parallel_chunks(retry_profile), 0);
+    testing::ExpectRuntimeChoice(retry_profile, "window_order", "local_memory",
+                                 plan::TraceOutcome::kRejected);
+  }
+  EXPECT_EQ(budget.bytes_allocated(), retained);
 }
 
 TEST_F(WindowTest, ReadyDirectPrefixesStopAtShortPiecesAndNeedNoFurtherBudget) {
