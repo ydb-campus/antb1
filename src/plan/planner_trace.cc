@@ -430,6 +430,11 @@ void PlannerTrace::EndTrial(bool retained, const LogicalNodePtr& rejected) {
   Summary("sharing", "trial", retained ? TraceOutcome::kApplied : TraceOutcome::kRejected,
           stopped_ ? "cancelled" : reason);
   scope_.trial_id = 0;
+  if (stopped_) {
+    // A stop inside the trial unwinds the enclosing pass without calling EndStep.
+    input_.reset();
+    scope_.step = 0;
+  }
 }
 
 void PlannerTrace::Summary(std::string_view phase, std::string_view rule, TraceOutcome outcome,

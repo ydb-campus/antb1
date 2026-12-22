@@ -992,13 +992,24 @@ TEST(OptimizerTest, SharingTrialIdentifiesTheReaderThatLeftTheGroup) {
   observer.steps.clear();
   trace.Start();
   trace.BeginAttempt();
+  trace.BeginReplan();
   const auto stopped = testing::PlanSql(kQuery, catalog, options);
+  trace.EndReplan(false);
   trace.Finish(stopped.ok());
   EXPECT_TRUE(stopped.status().IsCancelled()) << stopped.status();
   ASSERT_EQ(observer.steps.size(), 1U);
   EXPECT_EQ(observer.steps.front().outcome, TraceOutcome::kRejected);
-  EXPECT_NE(events.Find("trial", "cancelled"), nullptr);
+  const auto* cancelled = events.Find("trial", "cancelled");
+  ASSERT_NE(cancelled, nullptr);
+  EXPECT_EQ(cancelled->step, 12);
   EXPECT_EQ(events.Find("push_group_filters"), nullptr);
+  // Only the cancelled trial belongs to pass 12. The retry and statement end outside it.
+  const auto* attempt = events.Find("attempt", "superseded", cancelled->attempt_id);
+  ASSERT_NE(attempt, nullptr);
+  EXPECT_EQ(attempt->step, 0);
+  const auto* finish = events.Find("finish");
+  ASSERT_NE(finish, nullptr);
+  EXPECT_EQ(finish->step, 0);
 }
 
 TEST(OptimizerTest, PushesDifferentKeyFiltersWhenRepeatedAggregationIsTooSmallToShare) {
