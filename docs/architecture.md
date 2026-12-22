@@ -609,7 +609,12 @@ part order, so every partition lists its rows in (part, row) order; `Finish` bui
 time under memory pressure) into an immutable `exec::JoinTable`. One SMALLINT, INTEGER, BIGINT, USMALLINT, DATE or
 TIMESTAMP key whose values span fewer than 8 times the rows gets the direct layout, an offsets array indexed by the key
 minus the smallest key; every other key the hashed layout: per partition, `bit_ceil(rows)` buckets on the hash bits
-above the partition's, each listing its distinct keys with their hash and range of rows. The rows stay in the parts'
+above the partition's, each listing its distinct keys with their hash and range of rows. For an equality join on
+both keys of a two-key GROUP BY (integer or DATE), the planner can prove that each indexed key occurs once.
+It follows direct column references through projections and windows back to the two distinct grouping positions.
+The build then keeps the hashes in bucket order and skips grouping duplicates. Entry `i` refers to row `first + i`
+in the partition starting at `first`, saving two 32-bit offsets per key. Probes still compare keys on a hash match.
+The rows stay in the parts'
 taken batches (`JoinTable::chunks`, referenced as `JoinRowRef{chunk, row}`, at most 2^32 - 1 rows), each key's rows
 together and in (part, row) order. The table keeps whether any key repeats (`unique`), whether the input had a NULL key
 (`has_null`) and whether it was empty. A NULL-equal key (`IS NOT DISTINCT FROM`, ADR 0022's OJ5a update) holds its

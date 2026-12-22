@@ -16,6 +16,7 @@
 #include <span>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <arrow/api.h>
@@ -312,6 +313,48 @@ bool UseCompositeFilter(const KeyFilter& filter, const RowMask& mask, const RowH
   return decide(use, use ? "selective" : "low_rejection", sampled, rejected);
 }
 
+// Grouping keys occupy the leading output positions, regardless of their positions
+// before aggregation. A window only appends fields. Follow plain projections back
+// by position, rejecting constants and any key that no longer names a group column.
+bool CoversGroupedPair(const plan::LogicalNode* source, std::span<const plan::BoundColumn> keys) {
+  if (source == nullptr || keys.size() != 2 || !std::ranges::all_of(keys, [](const auto& key) {
+        return plan::IsInteger(key.type) || key.type == plan::LogicalType::kDate;
+      })) {
+    return false;
+  }
+  std::array positions{keys[0].index, keys[1].index};
+  while (source != nullptr) {
+    if (const auto* window = std::get_if<plan::WindowNode>(source)) {
+      source = window->input.get();
+    } else if (const auto* project = std::get_if<plan::ProjectNode>(source)) {
+      for (std::size_t i = 0; i < positions.size(); ++i) {
+        const auto at = TryNarrow<std::size_t>(positions[i]);
+        if (!at || *at >= project->columns.size() ||
+            (!project->constants.empty() &&
+             (*at >= project->constants.size() || project->constants[*at])) ||
+            project->columns[*at].type != keys[i].type) {
+          return false;
+        }
+        positions[i] = project->columns[*at].index;
+      }
+      source = project->input.get();
+    } else {
+      const auto* group = std::get_if<plan::GroupAggregateNode>(source);
+      if (group == nullptr || group->keys.size() != 2 || positions[0] == positions[1]) {
+        return false;
+      }
+      for (std::size_t i = 0; i < positions.size(); ++i) {
+        const auto at = TryNarrow<std::size_t>(positions[i]);
+        if (!at || *at >= group->keys.size() || group->keys[*at].type != keys[i].type) {
+          return false;
+        }
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
 }  // namespace
 
 // ---- JoinBuildSpec ----
@@ -319,17 +362,18 @@ bool UseCompositeFilter(const KeyFilter& filter, const RowMask& mask, const RowH
 JoinBuildSpec::JoinBuildSpec(std::shared_ptr<arrow::Schema> schema,
                              std::vector<plan::BoundColumn> keys, bool direct_candidate,
                              bool keep_null_keys, std::vector<bool> retain,
-                             std::vector<bool> null_equal)
+                             std::vector<bool> null_equal, bool proven_unique)
     : schema_(std::move(schema)),
       keys_(std::move(keys)),
       retain_(std::move(retain)),
       null_equal_(std::move(null_equal)),
       direct_candidate_(direct_candidate),
-      keep_null_keys_(keep_null_keys) {}
+      keep_null_keys_(keep_null_keys),
+      proven_unique_(proven_unique) {}
 
 arrow::Result<std::shared_ptr<const JoinBuildSpec>> JoinBuildSpec::Make(
     std::shared_ptr<arrow::Schema> schema, std::vector<plan::BoundColumn> keys, bool keep_null_keys,
-    std::vector<bool> retain, std::vector<bool> null_equal) {
+    std::vector<bool> retain, std::vector<bool> null_equal, const plan::LogicalNode* source) {
   return NoBadAlloc("a join build", [&] -> arrow::Result<std::shared_ptr<const JoinBuildSpec>> {
     if (schema == nullptr) {
       return arrow::Status::Invalid("a join build without a schema");
@@ -388,9 +432,10 @@ arrow::Result<std::shared_ptr<const JoinBuildSpec>> JoinBuildSpec::Make(
           break;
       }
     }
+    const bool proven_unique = null_equal.empty() && CoversGroupedPair(source, keys);
     return std::shared_ptr<const JoinBuildSpec>(
         new JoinBuildSpec(std::move(schema), std::move(keys), direct, keep_null_keys,
-                          std::move(retain), std::move(null_equal)));
+                          std::move(retain), std::move(null_equal), proven_unique));
   });
 }
 
@@ -1076,6 +1121,9 @@ arrow::Status JoinTable::Build(std::span<const std::shared_ptr<const JoinBuildPa
     ARROW_RETURN_NOT_OK(BuildDirect(segments, OneAtATime(budget_, 0) ? nullptr : executor));
   } else {
     ARROW_RETURN_NOT_OK(BuildHashed(segments, executor));
+    if (profile != nullptr && spec_->proven_unique() && !rows_.empty()) {
+      profile->Max("proven_unique", MetricUnit::kCount, 1);
+    }
   }
   return memory_.Resize(MemoryUsage());
 }
@@ -1215,6 +1263,9 @@ arrow::Status JoinTable::MakeCompositeFilter(std::atomic<bool>* speculative_memo
       for (const KeySlot& slot : directory.slots) {
         (*filter)->Add(slot.hash);
       }
+      for (const auto hash : directory.unique_hashes) {
+        (*filter)->Add(hash);
+      }
     }
     composite_filter_ = std::move(*filter);
     speculative_memory_used->store(true, std::memory_order_relaxed);
@@ -1239,13 +1290,14 @@ arrow::Status JoinTable::BuildDirectory(std::size_t partition, std::span<const S
   const auto bucket_of = [&directory](std::uint64_t hash) {
     return (hash >> kPartitionBits) & directory.mask;
   };
-  // The bucket starts (two entries more while they are counted) and, until the slots are made,
-  // every entry's hash.
+  // The hashes are temporary unless each entry is known to have exactly one row.
   MemoryReservation scratch;
   scratch.Reset(budget_);
   ARROW_RETURN_NOT_OK(
       directory.memory.Resize(Narrow<int64_t>((buckets + 2) * sizeof(std::uint32_t))));
-  ARROW_RETURN_NOT_OK(scratch.Resize(Narrow<int64_t>(n * sizeof(std::uint64_t))));
+  auto& hash_memory = spec_->proven_unique() ? directory.memory : scratch;
+  ARROW_RETURN_NOT_OK(
+      hash_memory.Resize(hash_memory.bytes() + Narrow<int64_t>(n * sizeof(std::uint64_t))));
   std::vector<std::uint32_t>& starts = directory.buckets;
   starts.assign(buckets + 2, 0);
   std::vector<std::uint64_t> hashes(n);
@@ -1265,6 +1317,16 @@ arrow::Status JoinTable::BuildDirectory(std::size_t partition, std::span<const S
       rows_[first + at] = JoinRowRef{.chunk = segment.chunk, .row = segment.begin + i};
       hashes[at] = hash;
     }
+  }
+  if (spec_->proven_unique()) {
+    // The stable scatter is already the final directory. Even distinct keys may
+    // have equal hashes, so probes still compare the actual key columns.
+    starts.pop_back();
+    directory.first = first;
+    directory.unique_hashes = std::move(hashes);
+    return directory.memory.Resize(
+        Narrow<int64_t>((starts.capacity() * sizeof(std::uint32_t)) +
+                        (directory.unique_hashes.capacity() * sizeof(std::uint64_t))));
   }
   // starts[b] is now bucket b's first entry. Each key's entries together, and the keys counted.
   std::vector<std::uint32_t> heads;
@@ -1474,7 +1536,7 @@ arrow::Status JoinTable::DoFind(std::span<const std::shared_ptr<arrow::Array>> k
   const KeyFilter* filter = composite_filter_.get();
   const bool use_filter = filter != nullptr && UseCompositeFilter(*filter, mask, hashed, profile);
   int64_t rejected = 0;
-  const auto probe = [&]<bool kValidity, bool kFiltered> {
+  const auto probe = [&]<bool kValidity, bool kFiltered, bool kUnique = false> {
     ForEachRowHash(mask, hashed, [&](int64_t row, std::uint64_t hash) {
       if constexpr (kFiltered) {
         if (!filter->MayContain(hash)) {
@@ -1483,12 +1545,18 @@ arrow::Status JoinTable::DoFind(std::span<const std::shared_ptr<arrow::Array>> k
         }
       }
       const Directory& directory = directories_[hash % kJoinPartitions];
-      if (directory.slots.empty()) {
+      if (directory.buckets.empty()) {
         return;
       }
       const std::uint64_t bucket = (hash >> kPartitionBits) & directory.mask;
       for (std::uint32_t s = directory.buckets[bucket]; s < directory.buckets[bucket + 1]; ++s) {
-        const KeySlot& slot = directory.slots[s];
+        KeySlot slot;
+        if constexpr (kUnique) {
+          const auto at = directory.first + s;
+          slot = {.hash = directory.unique_hashes[s], .begin = at, .end = at + 1};
+        } else {
+          slot = directory.slots[s];
+        }
         if (slot.hash == hash && KeysEqual<kValidity>(views, row, rows_[slot.begin])) {
           matches[static_cast<std::size_t>(row)] =
               JoinMatches{.begin = slot.begin, .end = slot.end};
@@ -1498,7 +1566,9 @@ arrow::Status JoinTable::DoFind(std::span<const std::shared_ptr<arrow::Array>> k
     });
   };
   const auto with_validity = [&]<bool kFiltered> {
-    if (null_equal_nulls_) {
+    if (spec_->proven_unique()) {
+      probe.operator()<false, kFiltered, true>();
+    } else if (null_equal_nulls_) {
       probe.operator()<true, kFiltered>();
     } else {
       probe.operator()<false, kFiltered>();

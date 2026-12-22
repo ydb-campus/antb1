@@ -933,7 +933,8 @@ arrow::Result<std::shared_ptr<JoinBuild>> MakeJoinBuild(
     }
     return retain;
   };
-  const auto spec_of = [&](std::shared_ptr<arrow::Schema> schema) {
+  const auto spec_of = [&](std::shared_ptr<arrow::Schema> schema,
+                           const plan::LogicalNode* source = nullptr) {
     std::vector<bool> retain = retain_of(*schema);
     if (dictionary_key != nullptr && !dictionary_key->tuple_build_columns.empty()) {
       if (retain.empty()) {
@@ -950,7 +951,7 @@ arrow::Result<std::shared_ptr<JoinBuild>> MakeJoinBuild(
       return JoinBuildSpec::Keyless(std::move(schema), std::move(retain));
     }
     return JoinBuildSpec::Make(std::move(schema), shape.build_keys, keep_null_keys,
-                               std::move(retain), shape.null_equal);
+                               std::move(retain), shape.null_equal, source);
   };
   const auto with_row_limit = [&](std::shared_ptr<JoinBuild> build, std::string_view source) {
     if (WantsChoice(slot, "build_payload") || WantsChoice(slot, "build_input")) {
@@ -1021,7 +1022,7 @@ arrow::Result<std::shared_ptr<JoinBuild>> MakeJoinBuild(
   }
   ARROW_ASSIGN_OR_RAISE(
       auto input, Build(shape.build, std::nullopt, slot == nullptr ? nullptr : slot->Child(0)));
-  ARROW_ASSIGN_OR_RAISE(auto spec, spec_of(input->output_schema()));
+  ARROW_ASSIGN_OR_RAISE(auto spec, spec_of(input->output_schema(), shape.build.get()));
   return with_row_limit(
       std::make_shared<JoinBuild>(std::move(spec), std::move(input), slot, join.kind,
                                   join.verify_dimension_business_field),

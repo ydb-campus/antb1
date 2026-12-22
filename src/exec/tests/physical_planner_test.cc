@@ -3082,6 +3082,73 @@ TEST_F(PhysicalPlannerTest, AFullJoinRunsOverPartsAndOverASerialProbe) {
   }
 }
 
+TEST_F(PhysicalPlannerTest, FullJoinProvesUniqueBuildOnlyForBothProjectedGroupingKeys) {
+  using Values = std::vector<std::optional<int64_t>>;
+  const auto scan = [](const Values& a, const Values& b) {
+    const auto schema =
+        arrow::schema({arrow::field("x", arrow::int64()), arrow::field("y", arrow::int64())});
+    auto batch =
+        arrow::RecordBatch::Make(schema, Narrow<int64_t>(a.size()), {Int64s(a), Int64s(b)});
+    auto table = std::make_shared<MemoryTable>(schema, arrow::RecordBatchVector{std::move(batch)});
+    return Node(plan::ScanNode{.table = std::move(table), .fields = {0, 1}});
+  };
+  const auto x = Column(0, "x", LogicalType::kBigInt);
+  const auto y = Column(1, "y", LogicalType::kBigInt);
+  const std::optional<int64_t> null;
+  const auto probe =
+      Node(plan::SortNode{.input = scan({1, 1, null}, {2, 1, 4}), .keys = {{.column = x}}});
+  const auto grouped =
+      Node(plan::GroupAggregateNode{.input = scan({2, 2, 3, 4}, {1, 1, 1, null}), .keys = {x, y}});
+  const auto window = Node(plan::WindowNode{
+      .input = grouped, .calls = {{.kind = plan::WindowCall::Kind::kRank, .name = "rank"}}});
+  // Keep the original x as a payload so we can identify each build row even when keys repeat.
+  const auto project = [&](const plan::BoundColumn& second) {
+    return plan::ProjectNode{.input = window, .columns = {y, second, x}};
+  };
+  using Pair = std::pair<std::optional<int64_t>, std::optional<int64_t>>;
+  const auto check = [&](const plan::ProjectNode& build, bool proven, std::vector<Pair> expected,
+                         bool null_equal = false) {
+    SCOPED_TRACE(build.columns[1].name);
+    const auto full = Node(plan::JoinNode{
+        .kind = plan::JoinKind::kFull,
+        .left = probe,
+        .right = Node(build),
+        .keys = {{.left = x, .right = x, .null_equal = null_equal}, {.left = y, .right = y}}});
+    ProfileNode profile;
+    auto op = BuildPhysicalPlan(PlanOf(full, 5), &profile);
+    ASSERT_TRUE(op.ok()) << op.status();
+    ExecContext ctx{.batch_size = 2};
+    const auto result = Drain(**op, ctx);
+    ASSERT_TRUE(result.ok()) << result.status();
+    const auto* hash = profile.Child(1);
+    ASSERT_EQ(hash->name(), "HashBuild");
+    const auto metrics = hash->metrics();
+    const auto found = std::ranges::find(metrics, "proven_unique", &ProfileMetric::name);
+    EXPECT_EQ(found != metrics.end() && found->value > 0, proven);
+    const auto left = Int64Column(**result, 1);
+    const auto right = Int64Column(**result, 4);
+    std::vector<Pair> actual;
+    actual.reserve(left.size());
+    for (std::size_t i = 0; i < left.size(); ++i) {
+      actual.emplace_back(left[i], right[i]);
+    }
+    std::ranges::sort(actual);
+    std::ranges::sort(expected);
+    EXPECT_EQ(actual, expected);
+  };
+  // The repeated raw row forms one group. The two (NULL, 4) rows match only with NULL equality.
+  check(project(x), true, {{2, 2}, {1, null}, {4, null}, {null, 3}, {null, 4}});
+  check(project(x), false, {{2, 2}, {1, null}, {4, 4}, {null, 3}}, /*null_equal=*/true);
+
+  // Repeating y, projecting RANK() OVER () or substituting a constant all map two groups to (1, 1).
+  const std::vector<Pair> duplicates{{2, null}, {1, 2}, {1, 3}, {4, null}, {null, 4}};
+  check(project(y), false, duplicates);
+  check(project(Column(2, "rank", LogicalType::kBigInt)), false, duplicates);
+  auto constant = project(x);
+  constant.constants = {std::nullopt, BigInt(1), std::nullopt};
+  check(constant, false, duplicates);
+}
+
 // A union none of whose branches is left is FALSE over a union of its first branch (ADR 0036's
 // X7a): above the union, which ends every part pipeline, it reads nothing -- neither the branch's
 // parts nor its join's build. FALSE on top of the branch instead still prepares the join's build
