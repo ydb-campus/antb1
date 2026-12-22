@@ -11,7 +11,9 @@ antb1_add_module(
     terminal_screen.cc
     editor.cc
     editor_view.cc
+    commands.cc
     workspace.cc
+    workspace_mouse.cc
     schema_browser.cc
     history.cc
     results.cc
@@ -59,6 +61,7 @@ if(ANTB1_BUILD_TESTS)
       tests/text_view_test.cc
       tests/plan_view_test.cc
       tests/workspace_test.cc
+      tests/mouse_test.cc
       cpu_guard.cc
     LIBS antb1::engine antb1::plan Parquet::parquet_${ANTB1_ARROW_LINKAGE}
   )

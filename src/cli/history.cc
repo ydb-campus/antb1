@@ -44,6 +44,16 @@ void History::Open() {
   top_ = 0;
 }
 
+void History::Click(int row) {
+  if (row >= 2 && top_ + Narrow<std::size_t>(row - 2) < entries_.size()) {
+    selected_ = top_ + Narrow<std::size_t>(row - 2);
+  }
+}
+
+void History::Scroll(Key direction) {
+  ScrollList(direction, entries_.size(), page_, top_, selected_);
+}
+
 std::optional<std::string> History::Handle(Key key) {
   if (key == Key::kEscape) {
     active_ = false;
@@ -79,7 +89,7 @@ void History::Draw(Frame& frame, Size size) {
   frame.Put({.row = 0, .column = 1}, "SQL history", Style::kAccent);
   if (entries_.empty()) {
     frame.Put({.row = 2, .column = 1}, "No submissions yet", Style::kMuted);
-    frame.Put({.row = size.rows - 1, .column = 0}, " Esc Return", Style::kFocus);
+    frame.Footer({{"Esc Return", Key::kEscape}});
     return;
   }
   frame.Put({.row = 0, .column = 15}, std::format("{} / {}", selected_ + 1, entries_.size()),
@@ -98,7 +108,8 @@ void History::Draw(Frame& frame, Size size) {
     frame.Put({.row = row, .column = 2}, SqlPreview(entries_[i], size.columns - 2),
               i == selected_ ? Style::kFocus : Style::kPlain);
   }
-  frame.Put({.row = size.rows - 1, .column = 0}, " Enter Recall   Esc Cancel   ^Q Quit",
-            Style::kFocus);
+  frame.Footer({{"Enter Recall", Key::kEnter},
+                {"Esc Cancel", Key::kEscape},
+                {"^Q Quit", Key::kControl, "q"}});
 }
 }  // namespace antb1::cli::tui

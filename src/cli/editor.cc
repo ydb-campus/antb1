@@ -81,6 +81,11 @@ void Editor::Move(std::size_t offset, bool extend) {
   preferred_column_.reset();
 }
 
+void Editor::MoveToColumn(std::size_t line_start, int column, bool extend) {
+  const auto line = text().substr(line_start, End(sql_, line_start) - line_start);
+  Move(line_start + CursorBoundary(line, Clip(line, column).bytes), extend);
+}
+
 void Editor::Vertical(bool up, bool extend) {
   const auto start = LineStart();
   const auto end = End(sql_, selection_.cursor);
@@ -88,9 +93,8 @@ void Editor::Vertical(bool up, bool extend) {
     return;
   }
   const auto target = up ? Start(sql_, start - 1) : end + 1;
-  const auto line = text().substr(target, End(sql_, target) - target);
   const int column = preferred_column_.value_or(Column());
-  Move(target + CursorBoundary(line, Clip(line, column).bytes), extend);
+  MoveToColumn(target, column, extend);
   preferred_column_ = column;
 }
 
@@ -133,6 +137,14 @@ void Editor::Control(std::string_view key) {
     Apply(redo_.back());
     undo_.push_back(std::move(redo_.back()));
     redo_.pop_back();
+  }
+}
+
+void Editor::HandleInput(const Event& event) {
+  if (event.key == Key::kPaste || event.key == Key::kText) {
+    Replace(selection_, event.text.substr(0, event.text.find_first_of("\r\n")));
+  } else if (event.key != Key::kEnter) {
+    Handle(event);
   }
 }
 

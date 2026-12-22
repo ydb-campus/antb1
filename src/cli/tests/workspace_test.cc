@@ -14,6 +14,13 @@ Event Ctrl(std::string_view key) {
   return {.key = Key::kControl, .text = std::string(key), .control = true};
 }
 
+Event Mouse(MouseAction action, int row, int column, bool shift = false) {
+  return {.key = Key::kMouse,
+          .shift = shift,
+          .action = action,
+          .position = {.row = row, .column = column}};
+}
+
 TEST(Editor, UndoRestoresSelectionAndRedoIsInvalidatedByEditing) {
   Editor editor("ab界");
   editor.Handle({.key = Key::kEnd});
@@ -196,6 +203,83 @@ TEST(Workspace, ScrollInsideFirstEscapeKeepsSecondEscapeAndFollowingTextAligned)
   EXPECT_EQ(screen.cursor.value_or(Position{}).column, kSmall.columns - 1);
 }
 
+TEST(Workspace, SqlClickAndShiftClickUseDisplayCellsAfterSidebarAndGutter) {
+  Workspace workspace("a界é\nsecond");
+  const auto screen = workspace.Draw(kWide, false);
+  ASSERT_TRUE(screen.cursor);
+  const int left = screen.cursor.value_or(Position{}).column;
+  ASSERT_TRUE(workspace.Handle(Mouse(MouseAction::kPress, 2, left + 2), kWide));
+  EXPECT_EQ(workspace.editor().selection().cursor, 1U);
+  ASSERT_TRUE(workspace.Handle(Mouse(MouseAction::kRelease, 2, left + 2), kWide));
+  ASSERT_TRUE(workspace.Handle(Mouse(MouseAction::kPress, 2, left + 3, true), kWide));
+  EXPECT_EQ(workspace.editor().selected(), "界");
+  ASSERT_TRUE(workspace.Handle(Mouse(MouseAction::kRelease, 2, left + 3), kWide));
+  ASSERT_TRUE(workspace.Handle(Mouse(MouseAction::kPress, 5, left), kWide));
+  EXPECT_TRUE(workspace.editor().selected().empty());
+  EXPECT_EQ(workspace.editor().selection().cursor, workspace.editor().text().size());
+}
+
+TEST(Workspace, SqlMouseRespectsHorizontalScrollAndEscapedScalarBoundaries) {
+  Workspace workspace("a\u0080b" + std::string(22, 'x'));
+  ASSERT_TRUE(workspace.Handle({.key = Key::kEnd}, kSmall));
+  ASSERT_TRUE(workspace.Draw(kSmall, false).cursor);
+  // Two cells are scrolled off the left. The second byte escape starts at column 8, b at 12.
+  ASSERT_TRUE(workspace.Handle(Mouse(MouseAction::kPress, 2, 12), kSmall));
+  EXPECT_EQ(workspace.editor().selection().cursor, 3U);
+  ASSERT_TRUE(workspace.Handle(Mouse(MouseAction::kDrag, 2, 8), kSmall));
+  EXPECT_EQ(workspace.editor().selected(), "\u0080");
+  ASSERT_TRUE(workspace.Handle({.key = Key::kText, .text = "!"}, kSmall));
+  EXPECT_TRUE(workspace.editor().text().starts_with("a!b"));
+}
+
+TEST(Workspace, SqlDragClampsToViewportAndStopsOnRelease) {
+  Workspace workspace("top\nabcdef\nghi\nlast\nmore");
+  ASSERT_TRUE(workspace.Draw(kSmall, false).cursor);
+  ASSERT_TRUE(workspace.Handle(Mouse(MouseAction::kPress, 3, 8), kSmall));
+  ASSERT_TRUE(workspace.Handle(Mouse(MouseAction::kDrag, 0, 0), kSmall));
+  EXPECT_EQ(workspace.editor().selected(), "top\nabc");
+  ASSERT_TRUE(workspace.Handle(Mouse(MouseAction::kDrag, 8, 35), kSmall));
+  EXPECT_EQ(workspace.editor().selected(), "def\nghi\nlast");
+  ASSERT_TRUE(workspace.Handle(Mouse(MouseAction::kRelease, 8, 35), kSmall));
+  ASSERT_TRUE(workspace.Handle(Mouse(MouseAction::kDrag, 2, 5), kSmall));
+  EXPECT_EQ(workspace.editor().selected(), "def\nghi\nlast");
+  EXPECT_EQ(workspace.editor().revision(), 0U);
+}
+
+TEST(Workspace, SqlWheelLeavesSelectionAndKeyboardRestoresCaret) {
+  Workspace workspace("zero\none\ntwo\nthree\nfour\nfive\nsix\nseven");
+  ASSERT_TRUE(workspace.Handle({.key = Key::kRight, .shift = true}, kSmall));
+  ASSERT_TRUE(workspace.Draw(kSmall, false).cursor);
+  const auto wheel = [&](MouseAction action) {
+    EXPECT_TRUE(workspace.Handle(Mouse(action, 2, 6), kSmall));
+    const auto screen = workspace.Draw(kSmall, false);
+    EXPECT_FALSE(screen.cursor);
+    EXPECT_EQ(workspace.editor().selected(), "z");
+    return screen.frame.Render();
+  };
+  const auto first = wheel(MouseAction::kWheelDown);
+  EXPECT_TRUE(first.contains("three"));
+  EXPECT_TRUE(first.contains("six"));
+  EXPECT_FALSE(first.contains("seven"));
+  ASSERT_TRUE(workspace.Handle({.key = Key::kUnknown}, kSmall));
+  EXPECT_EQ(workspace.Draw(kSmall, false).frame.Render(), first);
+  EXPECT_TRUE(wheel(MouseAction::kWheelDown).contains("seven"));
+  EXPECT_TRUE(wheel(MouseAction::kWheelUp).contains("one"));
+  ASSERT_TRUE(workspace.Handle({.key = Key::kRight}, kSmall));
+  const auto screen = workspace.Draw(kSmall, false);
+  ASSERT_TRUE(screen.cursor);
+  EXPECT_EQ(screen.cursor.value_or(Position{}).row, 2);
+  EXPECT_EQ(workspace.editor().selection().cursor, 1U);
+  ASSERT_TRUE(workspace.Handle(Mouse(MouseAction::kWheelDown, 2, 6), kSmall));
+  EXPECT_FALSE(workspace.Draw(kSmall, false).cursor);
+  EXPECT_TRUE(workspace.Draw(kWide, false).cursor);
+  ASSERT_TRUE(workspace.Draw(kSmall, false).cursor);
+  ASSERT_TRUE(workspace.Handle(Mouse(MouseAction::kWheelDown, 2, 6), kSmall));
+  EXPECT_FALSE(workspace.Draw(kSmall, false).cursor);
+  ASSERT_TRUE(workspace.Handle(Mouse(MouseAction::kPress, 3, 7), kSmall));
+  EXPECT_EQ(workspace.editor().selection().cursor, workspace.editor().text().find("four") + 2);
+}
+
 TEST(Workspace, F2RevealsSchemaFromMaximizedSqlAndResults) {
   Workspace workspace("");
   const auto key = [&](Key code) { EXPECT_TRUE(workspace.Handle({.key = code}, kWide)); };
@@ -374,6 +458,72 @@ TEST(Workspace, PlanErrorsAndSearchRespectSelectionAndModalInput) {
   EXPECT_TRUE(draw().contains("> Analyze"));
   EXPECT_TRUE(ui.Handle({.key = Key::kRight, .control = true}, kWide));
   EXPECT_FALSE(draw().contains("\033[4m!\033[0m"));
+}
+
+TEST(Workspace, PaletteFiltersNamesAndShortcutsAndDispatchesTheSelectedAction) {
+  Workspace ui("SELECT * FROM absent");
+  const auto key = [&](Key code) { EXPECT_TRUE(ui.Handle({.key = code}, kWide)); };
+  const auto draw = [&] { return ui.Draw(kWide, false).frame.Render(); };
+  const auto filter = [&](const std::string& value) {
+    EXPECT_TRUE(ui.Handle({.key = Key::kPaste, .text = value}, kWide));
+  };
+  ASSERT_TRUE(ui.Handle(Ctrl("p"), kWide));
+  EXPECT_TRUE(ui.Draw(kWide, false).cursor);
+  EXPECT_TRUE(draw().contains("Command palette"));
+  EXPECT_EQ(ui.BusyMessage(Key::kEnter, kWide), "Running SQL...");
+  key(Key::kDown);
+  EXPECT_EQ(ui.BusyMessage(Key::kEnter, kWide), "Planning SQL...");
+  key(Key::kUp);
+  filter("inspect cell");
+  EXPECT_TRUE(draw().contains("No matching commands"));
+  EXPECT_TRUE(ui.BusyMessage(Key::kEnter, kWide).empty());
+  key(Key::kEnter);
+  ASSERT_TRUE(ui.Handle(Ctrl("a"), kWide));
+  filter("LoGiCaL\r\n");
+  EXPECT_TRUE(draw().contains("Explain logical plan"));
+  EXPECT_TRUE(ui.BusyMessage(Key::kF5, kWide).empty());
+  key(Key::kF5);
+  EXPECT_EQ(ui.BusyMessage(Key::kEnter, kWide), "Planning SQL...");
+  key(Key::kEnter);
+  EXPECT_TRUE(draw().contains("bind error"));
+  ASSERT_TRUE(ui.Handle(Ctrl("p"), kWide));
+  filter("search");
+  key(Key::kEnter);
+  EXPECT_TRUE(draw().contains("Find /"));
+  key(Key::kEscape);
+  ASSERT_TRUE(ui.Handle(Ctrl("p"), kWide));
+  filter("ctrl+right");
+  EXPECT_TRUE(ui.BusyMessage(Key::kEnter, kWide).empty());
+  key(Key::kEnter);
+  EXPECT_TRUE(draw().contains("F8 Show physical plan"));
+  EXPECT_EQ(ui.editor().text(), "SELECT * FROM absent");
+}
+
+TEST(Workspace, HelpScrollsWithoutExecutingAndPaletteCanBeDismissedOrQuit) {
+  Workspace ui("draft");
+  const auto key = [&](Key code) { EXPECT_TRUE(ui.Handle({.key = code}, kSmall)); };
+  const auto draw = [&] { return ui.Draw(kSmall, false).frame.Render(); };
+  key(Key::kF1);
+  EXPECT_TRUE(draw().contains("Run SQL"));
+  EXPECT_FALSE(ui.Draw(kSmall, false).cursor);
+  key(Key::kPageDown);
+  EXPECT_TRUE(draw().contains("Maximize or restore"));
+  key(Key::kPageUp);
+  EXPECT_TRUE(draw().contains("Run SQL"));
+  key(Key::kEnd);
+  EXPECT_TRUE(draw().contains("Interrupt and exit"));
+  key(Key::kEnter);
+  EXPECT_TRUE(draw().contains("Shortcuts"));
+  ASSERT_TRUE(ui.Handle(Ctrl("p"), kSmall));
+  key(Key::kEnd);
+  EXPECT_TRUE(draw().contains("Quit workspace"));
+  key(Key::kHome);
+  EXPECT_TRUE(draw().contains("Run SQL"));
+  key(Key::kEscape);
+  EXPECT_TRUE(draw().contains("F5 Run SQL or selection"));
+  ASSERT_TRUE(ui.Handle(Ctrl("p"), kSmall));
+  key(Key::kEnd);
+  EXPECT_FALSE(ui.Handle({.key = Key::kEnter}, kSmall));
 }
 
 TEST(Workspace, BusyMessageRespectsModalsAndMinimumSize) {

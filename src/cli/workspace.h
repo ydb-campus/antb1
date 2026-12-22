@@ -11,6 +11,7 @@
 
 #include "antb1/cli/cli.h"
 
+#include "commands.h"
 #include "editor.h"
 #include "history.h"
 #include "results.h"
@@ -30,7 +31,10 @@ struct Column {
 class SchemaBrowser {
  public:
   void Add(std::string name, std::vector<Column> columns);
+  bool empty() const { return tables_.empty(); }
   std::optional<std::string> Handle(Key key);
+  bool Click(int row);
+  void Scroll(Key direction, int height);
   void Draw(Frame& frame, Size area, bool focused);
 
  private:
@@ -55,32 +59,66 @@ struct Screen {
   std::optional<Position> cursor;
 };
 
+struct InitialView {
+  bool addresses = false;
+  bool schema = false;
+  bool mouse = true;
+  Tab tab = Tab::kResults;
+};
+
 // No terminal I/O in the controller. A resize changes the viewport, never the buffer or selection.
 class Workspace {
  public:
   explicit Workspace(std::string sql);
   Workspace(std::string sql, std::unique_ptr<engine::Session> session,
-            std::function<double()> seconds, bool addresses = false);
+            std::function<double()> seconds, InitialView view = {});
   ~Workspace();
   arrow::Status Register(const std::string& spec);
   bool registering() const { return registration_.has_value(); }
+  bool mouse_enabled() const { return mouse_; }
+  std::string_view BusyMessage(const Event& event, Size size) const;
   std::string_view BusyMessage(Key key, Size size) const;
   bool Handle(const Event& event, Size size);
   Screen Draw(Size size, bool color);
   const Editor& editor() const { return editor_; }
 
  private:
-  enum class Pane { kSql, kOutput, kSchema };
+  bool HandleMenu(const Event& event, Size size);
   arrow::Status EnsureSession();
   Results& output() { return outputs_[active_]; }
   const Results& output() const { return outputs_[active_]; }
   void Submit(std::size_t index);
   void SwitchTab(bool backwards);
   void MarkStale();
-  void DrawTabs(Frame& frame, Size size, std::string_view selected) const;
+  Screen DrawContent(Size size, bool color);
+  void DrawTabs(Frame& frame, Size size, std::string_view selected);
   bool Sidebar(Size size) const;
   void Cycle(Size size, bool backwards);
-  Position DrawEditor(Frame& frame, int left, int width, int height);
+  std::optional<Position> DrawEditor(Frame& frame, int left, int width, int height);
+  void PlaceCaret(Position at, bool extend);
+  void ScrollEditor(Key direction);
+
+  enum class Drag { kNone, kEditor, kSidebar, kSplit };
+  struct Click {
+    Position at;
+    double time;
+  };
+  struct TabLabel {
+    int left;
+    int right;
+  };
+  struct Layout {
+    int left;
+    int split;
+  };
+  Layout Panes(Size size) const;
+  Pane PaneAt(Position at, Layout layout) const;
+  const Event* ButtonEvent(const Event& event, Size size) const;
+  bool HandleMouse(const Event& event, Size size);
+  void Wheel(Position at, Key direction, Size size);
+  bool Press(Position at, bool shift, Size size);
+  void DragTo(Position at);
+  bool DoubleClick(Position at);
 
   void EditRegistration(Editor& input, const Event& event, Size size);
   Position DrawRegistration(const Editor& input, Frame& frame, Size size) const;
@@ -88,6 +126,7 @@ class Workspace {
   std::unique_ptr<engine::Session> session_;
   std::function<double()> seconds_;
   bool addresses_;
+  bool mouse_;
   History history_;
   std::array<Results, 4> outputs_;
   std::size_t active_ = 0;
@@ -99,9 +138,19 @@ class Workspace {
   Pane focus_ = Pane::kSql;
   bool sidebar_ = true;
   bool maximized_ = false;
-  bool help_ = false;
+  std::optional<CommandMenu> menu_;
   std::size_t top_ = 0;
   int scroll_ = 0;
+  Position editor_origin_{};
+  Size editor_area_{};
+  bool follow_caret_ = true;
+  Size drawn_size_{};
+  std::vector<Button> buttons_;
+  std::vector<TabLabel> tab_labels_;
+  Drag drag_ = Drag::kNone;
+  std::optional<Click> previous_click_;
+  std::optional<int> sidebar_width_;
+  std::optional<int> split_row_;
 };
 
 // NO_COLOR opts out only when the environment entry has a nonempty value.

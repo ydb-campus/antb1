@@ -22,6 +22,8 @@
 namespace antb1::cli::tui {
 namespace {
 using namespace std::string_view_literals;
+constexpr auto kMouseOn = "\033[?1006h\033[?1002h"sv;
+constexpr auto kMouseOff = "\033[?1002l\033[?1006l"sv;
 
 Event RequireEvent(Decoder& decoder, bool expire_escape = false) {
   const auto event = decoder.Next(expire_escape);
@@ -55,6 +57,74 @@ TEST(TerminalInput, SplitKeys) {
       EXPECT_EQ(event.text, bytes);
     }
   }
+}
+
+TEST(TerminalInput, SplitMouseReportsAndModifiers) {
+  Decoder decoder;
+  for (const char byte : "\033[<20;123;45M"sv) {
+    ASSERT_FALSE(decoder.Next());
+    decoder.Feed({&byte, 1});
+  }
+  const auto press = RequireEvent(decoder);
+  EXPECT_EQ(press.key, Key::kMouse);
+  EXPECT_EQ(press.action, MouseAction::kPress);
+  EXPECT_TRUE(press.shift && press.control);
+  EXPECT_EQ(press.position.column, 122);
+  EXPECT_EQ(press.position.row, 44);
+  decoder.Feed("\033[<36;3;2M\033[<0;1;1m\033[<64;5;4M\033[<81;5;4Mx");
+  const auto drag = RequireEvent(decoder);
+  EXPECT_EQ(drag.action, MouseAction::kDrag);
+  EXPECT_TRUE(drag.shift);
+  EXPECT_FALSE(drag.control);
+  const auto release = RequireEvent(decoder);
+  EXPECT_EQ(release.action, MouseAction::kRelease);
+  EXPECT_EQ(release.position.column, 0);
+  EXPECT_EQ(release.position.row, 0);
+  EXPECT_EQ(RequireEvent(decoder).action, MouseAction::kWheelUp);
+  const auto down = RequireEvent(decoder);
+  EXPECT_EQ(down.action, MouseAction::kWheelDown);
+  EXPECT_TRUE(down.control);
+  EXPECT_FALSE(down.shift);
+  EXPECT_EQ(RequireEvent(decoder).text, "x");
+}
+
+TEST(TerminalInput, UnsupportedAndMalformedMouseReportsNeverBecomeText) {
+  Decoder decoder;
+  for (const auto* report :
+       {"1;1;1M", "2;1;1M", "2;1;1m", "34;1;1M", "35;2;3M", "64;3;3m", "66;3;3M", "128;1;1M",
+        "0;0;1M", "0;1;0M", "0;-1;1M", "0;;1M", "0;1M", "0;1;1;1M", "0;2147483648;1M", "0;1;1~"}) {
+    SCOPED_TRACE(report);
+    decoder.Feed("\033[<");
+    decoder.Feed(report);
+    decoder.Feed("x");
+    EXPECT_EQ(RequireEvent(decoder).key, Key::kUnknown);
+    EXPECT_EQ(RequireEvent(decoder).text, "x");
+  }
+  decoder.Feed("\033[<0;" + std::string(4096, '9'));
+  EXPECT_FALSE(decoder.Next());
+  EXPECT_TRUE(decoder.waiting_for_escape());
+  decoder.Feed("99;7M\033[15~");
+  EXPECT_EQ(RequireEvent(decoder).key, Key::kUnknown);
+  EXPECT_EQ(RequireEvent(decoder).key, Key::kF5);
+  decoder.Feed("\033[<0;2");
+  EXPECT_EQ(RequireEvent(decoder, true).key, Key::kUnknown);
+  decoder.Feed("\033[200~\033[<0;5;5M\033[201~");
+  const auto paste = RequireEvent(decoder);
+  EXPECT_EQ(paste.key, Key::kPaste);
+  EXPECT_EQ(paste.text, "\033[<0;5;5M");
+}
+
+TEST(TerminalInput, LegacyMousePayloadIsDiscardedAcrossReads) {
+  Decoder decoder;
+  decoder.Feed("\033[M ");
+  EXPECT_FALSE(decoder.Next());
+  decoder.Feed("!!x\033[M \033[A\033[M");
+  EXPECT_EQ(RequireEvent(decoder).key, Key::kUnknown);
+  EXPECT_EQ(RequireEvent(decoder).text, "x");
+  EXPECT_EQ(RequireEvent(decoder).key, Key::kUnknown);
+  EXPECT_EQ(RequireEvent(decoder).key, Key::kUp);
+  EXPECT_EQ(RequireEvent(decoder, true).key, Key::kUnknown);
+  EXPECT_FALSE(decoder.Next());
 }
 
 TEST(TerminalInput, EscapeTimeoutChordsAndMalformedInput) {
@@ -175,6 +245,51 @@ class TerminalTest : public testing::Test {
       output.append(buffer.data(), Narrow<std::size_t>(count));
     }
   }
+  CliHooks ConsoleWithKeys(std::string_view keys, std::string_view paste = {}) const {
+    auto hooks = Console(slave_, slave_, "xterm", false);
+    hooks.workspace = [this, keys, paste, launch = hooks.workspace](const WorkspaceFactory& start) {
+      return launch([&] -> arrow::Result<std::unique_ptr<Workspace>> {
+        ARROW_ASSIGN_OR_RAISE(auto ui, start());
+        // Only one full frame fits in the macOS PTY while the test waits for RunCli.
+        // Seed the editor before that draw and let Read detect any resize before the keys.
+        SetSize(10, 36);
+        if (!paste.empty()) {
+          EXPECT_TRUE(ui->Handle({.key = Key::kPaste, .text = std::string(paste)},
+                                 {.rows = 10, .columns = 36}));
+        }
+        if (write(master_, keys.data(), keys.size()) != Narrow<ssize_t>(keys.size())) {
+          return arrow::Status::IOError("cannot queue workspace keys");
+        }
+        return ui;
+      });
+    };
+    return hooks;
+  }
+  void CheckF5Interrupt(const std::vector<std::string>& args, std::string_view paste = {}) const {
+    SetSize(10, 36);
+    // Ctrl+Q prevents a stalled test if F5 is ignored.
+    auto hooks = ConsoleWithKeys("\033[15~\021", paste);
+    // Interrupt when Execute returns the bind error, before control returns to the event loop.
+    hooks.seconds = [calls = 0] mutable {
+      if (++calls == 2) {
+        std::raise(SIGINT);
+      }
+      return 0.0;
+    };
+    std::istringstream in;
+    std::ostringstream out;
+    std::ostringstream err;
+    ASSERT_EXIT(_exit(RunCli(args, in, out, err, hooks)), testing::ExitedWithCode(130), "");
+    CheckRestored();
+    std::string output;
+    ReadScreens(output);
+    const auto busy = output.find("Running SQL...");
+    ASSERT_NE(busy, std::string::npos);
+    EXPECT_LT(output.find("missing"), busy);
+    EXPECT_LT(output.find(kMouseOn), busy);
+    EXPECT_LT(busy, output.find(kMouseOff));
+    EXPECT_LT(output.find(kMouseOff), output.find("\033[?1049l"));
+  }
   void TearDown() override {
     if (slave_ >= 0) {
       close(slave_);
@@ -248,6 +363,53 @@ TEST_F(TerminalTest, ErrorsAndScopeExitRestoreTheTerminal) {
   CheckRestored();
 }
 
+TEST_F(TerminalTest, MouseReportingEndsOnCloseAndAfterReadFailure) {
+  for (const bool fail : {false, true}) {
+    {
+      auto opened = Terminal::Open(slave_, slave_);
+      ASSERT_TRUE(opened.ok()) << opened.status();
+      auto& tty = **opened;
+      ASSERT_TRUE(tty.EnableMouse().ok());
+      EXPECT_TRUE(tty.EnableMouse().ok());
+      if (fail) {
+        SetSize(0, 0);
+        EXPECT_TRUE(tty.Read().status().IsIOError());
+      } else {
+        constexpr auto kClick = "\033[<0;7;9M"sv;
+        ASSERT_EQ(write(master_, kClick.data(), kClick.size()), Narrow<ssize_t>(kClick.size()));
+        const auto click = tty.Read().ValueOrDie();
+        EXPECT_EQ(click.key, Key::kMouse);
+        EXPECT_EQ(click.position.column, 6);
+        EXPECT_EQ(click.position.row, 8);
+        ASSERT_TRUE(tty.Close().ok());
+        EXPECT_FALSE(tty.EnableMouse().ok());
+      }
+    }
+    CheckRestored();
+    std::string output;
+    ReadScreens(output);
+    EXPECT_EQ(output,
+              "\033[?1049h\033[?2004h\033[?25l\033[?1006h\033[?1002h"
+              "\033[?1002l\033[?1006l\033[0m\033[?2004l\033[?25h\033[?1049l");
+  }
+}
+
+TEST_F(TerminalTest, NoMouseLeavesTheTerminalMouseModesAlone) {
+  SetSize(10, 36);
+  const auto hooks = ConsoleWithKeys("\021");
+  const std::vector<std::string> args{"antb1", "tui", "--threads", "1", "--no-mouse"};
+  std::istringstream in;
+  std::ostringstream out;
+  std::ostringstream err;
+  ASSERT_EQ(RunCli(args, in, out, err, hooks), kExitOk) << err.str();
+  CheckRestored();
+  std::string screens;
+  ReadScreens(screens);
+  EXPECT_TRUE(screens.contains("F5 Run SQL or selection"));
+  EXPECT_FALSE(screens.contains("\033[?1002"));
+  EXPECT_FALSE(screens.contains("\033[?1006"));
+}
+
 TEST_F(TerminalTest, WorkspaceRequiresTwoTerminalsAndRestoresAfterQuit) {
   EXPECT_FALSE(Console(-1, slave_, "xterm", true).workspace);
   EXPECT_FALSE(Console(slave_, -1, "xterm", true).workspace);
@@ -266,6 +428,58 @@ TEST_F(TerminalTest, WorkspaceRequiresTwoTerminalsAndRestoresAfterQuit) {
     EXPECT_TRUE(RunWorkspace(**opened, workspace, false).ok());
   }
   CheckRestored();
+}
+
+TEST_F(TerminalTest, RedirectionAndUnusableTermPreserveNoninteractiveCommands) {
+  std::array<int, 2> ends{};
+  ASSERT_EQ(pipe(ends.data()), 0);
+  const std::array consoles{
+      Console(ends[0], slave_, "xterm", false), Console(slave_, ends[1], "xterm", false),
+      Console(slave_, slave_, "", false), Console(slave_, slave_, "dumb", false)};
+  close(ends[0]);
+  close(ends[1]);
+  for (const auto& hooks : consoles) {
+    ASSERT_FALSE(hooks.workspace);
+    const auto check = [&](const std::vector<std::string>& args, int code,
+                           std::string_view diagnostic) {
+      std::istringstream in("unused");
+      std::ostringstream out;
+      std::ostringstream err;
+      EXPECT_EQ(RunCli(args, in, out, err, hooks), code) << err.str();
+      EXPECT_TRUE(out.str().empty());
+      EXPECT_EQ(in.peek(), 'u');
+      if (diagnostic.empty()) {
+        EXPECT_TRUE(err.str().empty());
+      } else {
+        EXPECT_TRUE(err.str().contains(diagnostic)) << err.str();
+      }
+    };
+    check({"antb1"}, kExitUsage, "subcommand");
+    check({"antb1", "query", "--threads", "1"}, kExitUsage, "pass exactly one of");
+    check({"antb1", "explain", "--threads", "1"}, kExitUsage, "pass exactly one of");
+    check({"antb1", "schema"}, kExitOk, "");
+    check({"antb1", "tui", "--threads", "1"}, kExitUsage, "interactive terminal");
+  }
+  CheckRestored();
+}
+
+TEST_F(TerminalTest, AutomaticPhysicalPlanSurvivesResizeAndRestoresOnQuit) {
+  SetSize(5, 20);
+  const auto hooks = ConsoleWithKeys("\021");
+  const std::vector<std::string> args{"antb1", "explain", "--physical", "--threads", "1"};
+  std::istringstream in;
+  std::ostringstream out;
+  std::ostringstream err;
+  ASSERT_EQ(RunCli(args, in, out, err, hooks), kExitOk) << err.str();
+  EXPECT_TRUE(out.str().empty());
+  EXPECT_TRUE(err.str().empty());
+  CheckRestored();
+  std::string screens;
+  ReadScreens(screens);
+  const auto hint = screens.find("F8 Show physical plan");
+  ASSERT_NE(hint, std::string::npos);
+  EXPECT_LT(screens.find("Resize to 36 x 10"), hint);
+  EXPECT_FALSE(screens.contains("Building physical plan..."));
 }
 
 TEST_F(TerminalTest, ShowsBusyScreenBeforeRegistrationError) {
@@ -289,40 +503,15 @@ TEST_F(TerminalTest, ShowsBusyScreenBeforeRegistrationError) {
 }
 
 TEST_F(TerminalTest, InterruptDuringF5RestoresAfterBusyScreen) {
-  SetSize(10, 40);
-  auto hooks = Console(slave_, slave_, "xterm", false);
-  const auto launch = hooks.workspace;
-  hooks.workspace = [&](const WorkspaceFactory& start) {
-    return launch([&] -> arrow::Result<std::unique_ptr<Workspace>> {
-      // Queue F5 after raw mode is active. Ctrl+Q prevents a stalled test if F5 is ignored.
-      constexpr auto kKeys = "\033[15~\021"sv;
-      if (write(master_, kKeys.data(), kKeys.size()) != Narrow<ssize_t>(kKeys.size())) {
-        return arrow::Status::IOError("cannot submit SQL");
-      }
-      return start();
-    });
-  };
-  // Interrupt when Execute returns the bind error, before control returns to the event loop.
-  hooks.seconds = [calls = 0] mutable {
-    if (++calls == 2) {
-      std::raise(SIGINT);
-    }
-    return 0.0;
-  };
-  const std::vector<std::string> args{"antb1",     "tui", "-c", "SELECT * FROM missing",
-                                      "--threads", "1"};
-  std::istringstream in;
-  std::ostringstream out;
-  std::ostringstream err;
-  ASSERT_EXIT(_exit(RunCli(args, in, out, err, hooks)), testing::ExitedWithCode(130), "");
-  CheckRestored();
-  std::string output;
-  ReadScreens(output);
-  EXPECT_TRUE(output.contains("Running SQL..."));
+  CheckF5Interrupt({"antb1", "tui", "-c", "SELECT * FROM missing", "--threads", "1"});
+}
+
+TEST_F(TerminalTest, AutomaticQueryAcceptsPastedSqlAndRestoresOnInterrupt) {
+  CheckF5Interrupt({"antb1", "query", "--threads", "1"}, "SELECT * FROM missing");
 }
 
 TEST_F(TerminalTest, InterruptRestoresWithoutAnEventLoop) {
-  EXPECT_EXIT(
+  ASSERT_EXIT(
       {
         auto opened = Terminal::Open(slave_, slave_);
         if (opened.ok()) {
@@ -332,6 +521,10 @@ TEST_F(TerminalTest, InterruptRestoresWithoutAnEventLoop) {
       },
       testing::ExitedWithCode(130), "");
   CheckRestored();
+  std::string output;
+  ReadScreens(output);
+  EXPECT_FALSE(output.contains("\033[?1002"));
+  EXPECT_FALSE(output.contains("\033[?1006"));
 }
 
 }  // namespace

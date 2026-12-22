@@ -39,6 +39,9 @@ class Results {
             const plan::KnobReport* report);
   void MarkStale();
   bool empty() const { return !grid_ && text_.empty(); }
+  bool showing_grid() const { return grid_ && !settings_; }
+  bool has_cells() const;
+  bool has_settings() const { return grid_ && !text_.empty(); }
   bool searching() const { return text_.searching(); }
   Position DrawSearch(Frame& frame, Size size) const { return text_.DrawSearch(frame, size); }
   std::size_t error_line() const { return error_line_; }
@@ -46,6 +49,8 @@ class Results {
   std::string SelectionLabel() const;
   void Draw(Frame& frame, Position origin, Size area, bool focused = false);
   std::optional<CellView> Handle(const Event& event);
+  bool SelectCell(Position at);
+  void Scroll(Key direction);
 
  private:
   arrow::Status Run(engine::Session& session, const std::function<double()>& seconds);

@@ -162,14 +162,69 @@ expand to a sorted file list. All files of a table must have the same schema (di
 
 ## Interactive SQL editor
 
-Run `antb1 tui` in a terminal to start with an empty buffer. Use `antb1 tui -c "SELECT amount FROM sales"`
-or `antb1 tui -f query.sql` to preload SQL. Both stdin and stdout must be terminals and `TERM` must be set
-to a nonempty value other than `dumb`. The editor reserves stdin for keys, so `-c -` is a usage error (exit 2).
-Set `NO_COLOR` to a nonempty value for monochrome display.
+Run `antb1` in a terminal to start editing SQL. Both stdin and stdout must be terminals and `TERM` must
+be set to a nonempty value other than `dumb`. Set `NO_COLOR` to a nonempty value for monochrome display.
+**Opening the workspace never runs SQL**, even when the initial tab is Analyze.
+
+| Command in a supported terminal | What opens |
+| --- | --- |
+| `antb1`, `antb1 tui` or `antb1 query` without SQL | Empty editor with Results selected |
+| `antb1 tui -c "SELECT amount FROM sales"` or `antb1 tui -f query.sql` | Editor with the supplied SQL and Results selected |
+| `antb1 explain` without SQL | Empty editor with Explain selected |
+| `antb1 explain --physical` without SQL | Empty editor with Physical selected |
+| `antb1 explain --analyze` without SQL | Empty editor with Analyze selected |
+| `antb1 schema` without tables | Schema browser with the registration form open |
+
+For `query` and `explain`, SQL is missing only when you omit both `-c` (`--command`) and `-f` (`--file`).
+Supplying either option keeps the one-shot behavior, including stdout, stderr and exit codes. This applies
+even with `-c -` to read stdin or no `--table` option. An empty argument (`-c ""` or `-f ""`) is a usage
+error. An empty SQL file produces a parse error. Use `tui` to preload text or a file for editing.
+`tui -c -` is a usage error because the editor needs stdin for keys.
+`schema` with tables, `bench`, `version` and help keep their usual command-line behavior.
+
+With redirected stdin or stdout or an unusable terminal type, `antb1` and `antb1 tui` report usage
+errors (exit 2). So do `query` and `explain` without SQL. In that environment, `schema` without tables
+exits successfully with empty stdout.
+
+Interactive `tui`, `query` and `explain` sessions share the query settings for `--threads`, `--batch-size`,
+`--memory-limit`, `--build-side-ratio`, `--join-order`, `--set` and `--knobs-strict`. Bare `antb1` and
+interactive `schema` use the query defaults. With `explain`, execution settings require `--analyze`.
+Use `--format`, `--timing` and tracing options such as
+`--trace` and `--trace-out` only on one-shot commands. Interactive entry rejects these options before
+opening the terminal or creating a trace file. Invalid options, missing values and conflicting SQL sources
+also fail before terminal setup.
+
+Press **Ctrl+P** to open the command palette. The list includes actions for the current output and
+registered tables. Type part of a command name or shortcut to filter the list
+case-insensitively. Select an action with Up or Down and press Enter to perform it. **F1** opens the
+shortcut list. Scroll help with Up, Down, Page Up, Page Down, Home and End. Esc closes either view.
+
+### Mouse controls
+
+The workspace enables mouse reporting on entry and disables it on exit, including Ctrl+C. Use
+`antb1 --no-mouse` or `antb1 tui --no-mouse` to keep the terminal's own text selection.
+Interactive `query`, `explain` and `schema` accept the same flag. One-shot commands reject it.
+All keyboard controls remain available, including in terminals without SGR mouse support.
+
+| Mouse action | Effect |
+| --- | --- |
+| Click inside a pane | Focus the pane. In SQL, place the cursor at the clicked character. |
+| Drag in SQL | Select text, including across lines. |
+| Drag the vertical divider or the output heading | Resize the sidebar or adjust the split between SQL and output. |
+| Scroll the wheel | Scroll the pane under the pointer without changing focus. In a dialog, scroll its content. |
+| Click a table name | Collapse or expand the column list. |
+| Double-click a column | Insert its quoted name into SQL, replacing any selection. |
+| Click a tab, including its function key label | Switch to cached output without running SQL. |
+| Click a result cell | Select it. Double-click to inspect the full value. |
+| Click a command or history row | Select the entry. Press Enter or click the footer action to confirm. |
+| Click a footer shortcut | Perform the displayed action, including Run or Analyze when shown. |
+
+### Working with tables and SQL
 
 Register Parquet tables at startup with `--table sales=sales.parquet` or press F3 and enter
 `NAME=PATH[,PATH|GLOB...]`. Press Enter to register or Esc to cancel. If registration fails, correct
-the input and retry. Existing tables stay available. The same session settings, including `--column-type`,
+the input and retry. After registration, press Esc to return from the schema browser to the editor.
+Existing tables stay available. Type overrides from `--column-type` and `--clickbench`
 apply to both startup and interactive registrations.
 
 From the editor, press Shift+Tab to focus the visible schema sidebar. Use Up and Down to select a table
@@ -178,13 +233,13 @@ Left on a column selects its table. Enter inserts the selected name as one doubl
 replaces any selection and returns to the editor. Ctrl+Z undoes the insertion.
 
 **F5 runs the selection or, with nothing selected, the entire buffer as one statement.** F6, F7 and F8
-use the same SQL. Opening the editor never runs SQL. While a query runs, wait for the busy screen to close
-or press Ctrl+C to exit the process.
+use the same SQL. While a query runs, wait for the busy screen to close or press Ctrl+C to restore the
+terminal and exit the process.
 
 | Key | Tab | What happens |
 | --- | --- | --- |
 | F5 | Results | Run the query and browse its rows |
-| F6 | Explain | Show the logical plan without executing the query. `tui --addresses` adds private operator addresses here only |
+| F6 | Explain | Show the logical plan without executing the query. `tui --addresses` and `explain --addresses` add private operator addresses here only |
 | F8 | Physical | Show the physical plan without executing the query |
 | F7 | Analyze | Execute the query and show the physical plan with row counts, timings, peak memory and operator metrics |
 
@@ -193,8 +248,9 @@ scroll position and previews the SQL that produced its output. Edits and success
 mark previous output stale. F6 and F8 preserve the grid. F5 and F7 clear it before execution, even if the
 query fails. Analyze discards the rows it produces. Press F5 to populate Results again.
 
-Press Tab from the editor to focus the displayed output. In a plan, scroll with the arrows, Page Up,
-Page Down, Home and End. Press **/**, type a case-sensitive literal and press Enter to highlight matches.
+Tab cycles focus from the editor to the active output tab, then to the schema sidebar when visible and
+back to the editor. Shift+Tab reverses the order. In a plan, scroll with the arrows, Page Up, Page Down,
+Home and End. Press **/**, type a case-sensitive literal and press Enter to highlight matches.
 Use **n** and **N** to move to the next or previous match, wrapping at either end. Esc cancels the prompt.
 Submit an empty search to clear the highlights. Each tab keeps its own search.
 
@@ -228,7 +284,9 @@ back to the file. **Quitting discards all edits and history.**
 | Shift with movement keys, Ctrl+A | Extend the selection or select all |
 | Enter, Ctrl+T | Start a line with the current indentation or insert two spaces |
 | Ctrl+Z, Ctrl+Y | Undo or redo. A bracketed paste is one edit |
-| F1, Esc | Toggle help or return to the editor |
+| F1 | Show scrollable help |
+| Ctrl+P | Search and run a command |
+| Esc | Close a dialog or return to the editor |
 | Tab, Shift+Tab | Cycle pane focus forward or backward |
 | F2 | Toggle the schema sidebar or open the full browser on narrow screens |
 | F3 | Add a Parquet table |
@@ -2615,10 +2673,11 @@ formatter:
 | --- | --- | --- |
 | 0 | success | |
 | 1 | query error: syntax, bind, execution or memory error | `SELECT COUNT(*) FORM t`; `FROM t semi` (a word that is never a table alias); an unknown table or column; `SUM` of a VARCHAR column; a `SUM`, or arithmetic on a `SUM`, outside HUGEINT's range; an invalid `regexp_replace` pattern; `UNION ALL` blocks of different column counts; a scalar subquery that returns more than one row; an aggregate in a subquery's `WHERE` that belongs to the subquery's own block (`WHERE clause cannot contain aggregates!`), and one of an enclosing block whose subquery stands in its `GROUP BY` or an aggregate's argument; a query that needs more memory than `--memory-limit`; a worker thread the operating system refuses to start |
-| 2 | usage error | unknown option; neither or both of `-c` and `-f`; a malformed `--table`, `--column-type` or `--memory-limit`; a column that `--column-type` cannot read as DATE; a table name registered twice |
+| 2 | usage error | unknown option, conflicting SQL sources, missing SQL when interactive entry is unavailable, `tui` without a usable terminal, a malformed `--table`, `--column-type` or `--memory-limit`, a column that `--column-type` cannot read as DATE, a table name registered twice |
 | 3 | I/O error | a missing or unreadable file; not a Parquet file; schemas that differ; a glob that matches nothing; a schema nested deeper than 100 levels; a column chunk of a compression codec Parquet does not define |
 | 4 | unsupported: valid-looking SQL outside the supported subset | `row_number() OVER ()`; `IS TRUE`; an unknown function; `SELECT 1e3`; `SUM(DISTINCT ...)`; `CAST(a AS FLOAT)`; a string literal as a DECIMAL `CASE` value; a column of an unsupported type; `FROM a RIGHT JOIN b ON a.k = b.k`; `FROM t semi JOIN u ON ...`; `a IN (SELECT ...)` outside a top-level `AND` conjunct; `EXISTS (SELECT ...)` and `(SELECT ...)` outside a condition of `WHERE`, of an inner `ON` or of `HAVING` and outside the select items, `GROUP BY` keys, aggregate arguments and `ORDER BY` of a block (`EXISTS` there only in a `CASE WHEN`), so in `LIMIT`, in a `LEFT JOIN`'s `ON` and in a `ROLLUP`, `CUBE` or `GROUPING SETS` element; `SUM((SELECT ...))`, an aggregate of subquery values alone; an `IN` over the aggregate of a correlated subquery; a correlated `(SELECT ...)` above a global aggregation that reads a FROM column of that block; an aggregate of a more distant enclosing block's columns inside a subquery, and any aggregate in the `WHERE` or `ON` of a derived table or a CTE body within such a subquery; more than 256 relations; `UNION` without `ALL`; `ORDER BY` on a `UNION ALL`; a `UNION ALL` of INTEGER and VARCHAR values ([ADR 0036](adr/0036-union-all.md)) |
 | 70 | internal error: anything else, which is a bug | an uncaught exception; an Arrow `NotImplemented` or type error without SQL context; a one-row join whose right input is not one row |
+| 130 | interrupted | Ctrl+C in the interactive workspace |
 
 Exit code 4 is used only for errors that the parser, the binder or the physical planner marks as unsupported
 (`SqlErrorDetail` kind `kUnsupported`). Any other `NotImplemented` or type error from Arrow maps to 70, so a

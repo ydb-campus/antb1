@@ -156,10 +156,8 @@ void TextView::Handle(const Event& event) {
       input_.reset();
     } else if (key == Key::kEscape) {
       input_.reset();
-    } else if (key == Key::kPaste || key == Key::kText) {
-      input_->Handle({.key = key, .text = event.text.substr(0, event.text.find_first_of("\r\n"))});
     } else {
-      input_->Handle(event);
+      input_->HandleInput(event);
     }
     return;
   }
@@ -208,23 +206,8 @@ Position TextView::DrawSearch(Frame& frame, Size size) const {
   if (!input_ || size.rows <= 0 || size.columns <= 0) {
     return {};
   }
-  const int row = size.rows - 1;
   const std::string_view prompt = size.columns > 8 ? "Find /" : "/";
-  const int left = std::min(size.columns - 1, Narrow<int>(prompt.size()));
-  frame.Put({.row = row, .column = 0}, prompt, Style::kAccent);
-  const auto text = input_->text();
-  const int column = input_->Column();
-  const int scroll = std::max(0, column - (size.columns - left - 1));
-  const auto hidden = SkipColumns(text, scroll);
-  frame.Put({.row = row, .column = left + hidden.padding}, text.substr(hidden.bytes));
-  const auto range = input_->selection();
-  const auto first = std::max(range.start(), hidden.bytes);
-  if (first < range.end()) {
-    const auto prefix = text.substr(hidden.bytes, first - hidden.bytes);
-    const int x = left + hidden.padding + Clip(prefix, size.columns).columns;
-    frame.Put({.row = row, .column = x}, text.substr(first, range.end() - first), Style::kFocus);
-  }
-  return {.row = row, .column = left + (column - scroll)};
+  return input_->DrawInput(frame, size.rows - 1, size.columns, prompt);
 }
 
 }  // namespace antb1::cli::tui
