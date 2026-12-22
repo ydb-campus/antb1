@@ -242,7 +242,7 @@ TEST_F(PlanViewTest, DebugWheelPreservesFocusAndEditingEndsThePause) {
   }));
   EXPECT_EQ(turns, 1);
   const auto stale = ui.Draw(kWide, false).frame.Render();
-  EXPECT_TRUE(stale.contains("Debug* F10 Restart"));
+  EXPECT_TRUE(stale.contains("Debug* R Restart"));
   EXPECT_TRUE(stale.contains("saved"));
 }
 
@@ -323,7 +323,7 @@ TEST_F(PlanViewTest, SettingsSaveUnwindsPlanningAndPreservesTheSelectedStepAndGr
   ASSERT_EQ(turns, 2);
   EXPECT_EQ(current->options().knobs, std::vector<std::string>{"metadata_count=off"});
   const auto saved = draw();
-  EXPECT_TRUE(saved.contains("Debug* F10 Restart"));
+  EXPECT_TRUE(saved.contains("Debug* R Restart"));
   EXPECT_TRUE(saved.contains("L5 metadata_count"));
   EXPECT_TRUE(saved.contains("RowCount"));
   ASSERT_TRUE(ui.Handle({.key = Key::kRight, .control = true}, kSize));
@@ -377,6 +377,98 @@ TEST_F(PlanViewTest, LocalJoinSettingAffectsRunAndAnalyzeAndLeavesPhysicalPlanne
     EXPECT_NE(evaluations.front().outcome, engine::KnobOutcome::kUnresolved);
     EXPECT_NE(evaluations.front().outcome, engine::KnobOutcome::kAmbiguous);
   }
+}
+
+TEST_F(PlanViewTest, KnobEditKeepsSelectedTreeAndRestartsAtFirstDivergence) {
+  constexpr Size kSize{.rows = 30, .columns = 144};
+  auto session = engine::Session::Make().ValueOrDie();
+  const auto* current = session.get();
+  Workspace ui("SELECT COUNT(*) FROM sales", std::move(session), [] { return 0.; });
+  ASSERT_TRUE(ui.Register("sales=" + path_.string()).ok());
+  const auto draw = [&] { return ui.Draw(kSize, false).frame.Render(); };
+  const auto key = [&](Key code, std::string text = "") {
+    return ui.Handle({.key = code, .text = std::move(text)}, kSize);
+  };
+  ASSERT_TRUE(key(Key::kF6));
+  ASSERT_TRUE(key(Key::kF10));
+  int turn = 0;
+  ASSERT_TRUE(ui.RunPending([&] {
+    if (++turn == 1) {
+      return key(Key::kText, "]");
+    }
+    if (turn != 2) {
+      ADD_FAILURE() << "Saving knobs must unwind the live call";
+      return false;
+    }
+    EXPECT_TRUE(draw().contains("L5 metadata_count"));
+    EXPECT_TRUE(key(Key::kText, "k"));
+    EXPECT_TRUE(draw().contains("Session knobs"));
+    EXPECT_TRUE(key(Key::kDown));
+    EXPECT_TRUE(key(Key::kLeft));
+    return key(Key::kEnter);
+  }));
+  EXPECT_EQ(current->options().knobs, std::vector<std::string>{"metadata_count=off"});
+  EXPECT_TRUE(draw().contains("Debug* R Restart"));
+  EXPECT_TRUE(draw().contains("RowCount table=sales"));
+  ASSERT_TRUE(key(Key::kText, "r"));
+  EXPECT_TRUE(draw().contains("First divergence"));
+  ASSERT_TRUE(key(Key::kDown));
+  ASSERT_TRUE(key(Key::kEnter));
+  turn = 0;
+  ASSERT_TRUE(ui.RunPending([&] {
+    if (++turn != 1) {
+      ADD_FAILURE() << "unexpected extra pause";
+      return false;
+    }
+    const auto screen = draw();
+    EXPECT_TRUE(screen.contains("L5 metadata_count")) << screen;
+    EXPECT_TRUE(screen.contains("First divergence"));
+    EXPECT_TRUE(screen.contains("Aggregate"));
+    EXPECT_FALSE(screen.contains("RowCount table=sales"));
+    return key(Key::kEnd);
+  }));
+  EXPECT_EQ(turn, 1);
+  ASSERT_TRUE(ui.Handle({.key = Key::kRight, .control = true}, kSize));
+  ASSERT_TRUE(ui.Handle({.key = Key::kRight, .control = true}, kSize));
+  EXPECT_TRUE(draw().contains("Explain [stale]"));
+  ASSERT_TRUE(key(Key::kF6));
+  EXPECT_TRUE(draw().contains("Aggregate"));
+  EXPECT_FALSE(draw().contains("RowCount table=sales"));
+}
+
+TEST_F(PlanViewTest, RestartsAtSavedPassWithoutReplayingLaterSteps) {
+  constexpr Size kSize{.rows = 32, .columns = 156};
+  Workspace ui("SELECT a.amount FROM sales a JOIN sales b ON a.amount=b.amount");
+  ASSERT_TRUE(ui.Register("sales=" + path_.string()).ok());
+  const auto draw = [&] { return ui.Draw(kSize, false).frame.Render(); };
+  const auto key = [&](Key code, std::string text = "") {
+    return ui.Handle({.key = code, .text = std::move(text)}, kSize);
+  };
+  ASSERT_TRUE(key(Key::kF10));
+  ASSERT_TRUE(ui.RunPending([&] { return key(Key::kEnd); }));
+  EXPECT_TRUE(draw().contains("HashBuild"));
+  ASSERT_TRUE(key(Key::kText, "k"));
+  EXPECT_TRUE(draw().contains("probe_row_filter @ Join"));
+  ASSERT_TRUE(key(Key::kEscape));
+  ASSERT_TRUE(key(Key::kText, "a"));
+  ASSERT_TRUE(key(Key::kHome));
+  ASSERT_TRUE(key(Key::kText, "]"));
+  EXPECT_TRUE(draw().contains("L1 unnest"));
+  ASSERT_TRUE(key(Key::kText, "r"));
+  ASSERT_TRUE(key(Key::kEnter));
+  int turns = 0;
+  ASSERT_TRUE(ui.RunPending([&] {
+    if (++turns > 1) {
+      return false;
+    }
+    const auto screen = draw();
+    EXPECT_TRUE(screen.contains("Selected pass"));
+    EXPECT_TRUE(screen.contains("L1 unnest"));
+    EXPECT_TRUE(screen.contains("2/2"));
+    return key(Key::kEnd);
+  }));
+  EXPECT_EQ(turns, 1);
+  EXPECT_TRUE(draw().contains("P7 validate"));
 }
 
 TEST_F(PlanViewTest, PlanColorsDistinguishTheTreeOperatorsDetailsAndMeasuredCounters) {

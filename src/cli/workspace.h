@@ -143,6 +143,8 @@ class Workspace {
   std::array<Results, 5> outputs_;
   std::size_t active_ = 0;
   std::unique_ptr<Debugger> debugger_;
+  Selection debug_selection_;
+  std::size_t debug_revision_ = 0;
   bool planning_ = false;
   std::optional<std::size_t> pending_submission_;
   std::optional<Size> pending_registration_;

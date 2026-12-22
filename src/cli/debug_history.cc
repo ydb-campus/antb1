@@ -107,6 +107,46 @@ bool DebugStep::Equivalent(const DebugStep& other) const {
          evidence == other.evidence && tree && other.tree && *tree == *other.tree;
 }
 
+RestartTarget::RestartTarget(Restart mode, std::vector<DebugStep> previous, std::size_t selected) {
+  if (mode == Restart::kSelected && selected < previous.size()) {
+    for (std::size_t i = 0; i <= selected; ++i) {
+      if (previous[i].SamePass(previous[selected])) {
+        ++occurrence_;
+      }
+    }
+    previous_.push_back(std::move(previous[selected]));
+  } else if (mode == Restart::kDivergence) {
+    previous_ = std::move(previous);
+  }
+}
+
+std::string_view RestartTarget::Visit(const DebugStep& step) {
+  if (!seeking()) {
+    return {};
+  }
+  std::string_view message;
+  if (occurrence_ > 0) {
+    if (!step.SamePass(previous_.front()) || --occurrence_ != 0) {
+      return {};
+    }
+    message = "Selected pass";
+  } else {
+    // Drop each saved tree and its evidence as soon as the comparison moves past it.
+    const auto saved = std::move(previous_[next_++]);
+    if (step.truncated || saved.truncated) {
+      message = "Comparison stopped at truncated evidence";
+    } else if (!step.Equivalent(saved)) {
+      message = "First divergence";
+    } else if (next_ < previous_.size()) {
+      return {};
+    } else {
+      message = "No divergence in saved steps";
+    }
+  }
+  previous_.clear();
+  return message;
+}
+
 TreeChanges CompareTrees(const DebugTree& before, const DebugTree& after) {
   // Reserve exact occurrences first so an insertion cannot steal the match
   // belonging to a later identical sibling. Match remaining moves by content.

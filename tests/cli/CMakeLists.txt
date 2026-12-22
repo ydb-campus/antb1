@@ -5,6 +5,15 @@ set(_sql "${CMAKE_CURRENT_SOURCE_DIR}/sql")
 set(_t "t=${_f}/hits_like.parquet")
 set(_count "SELECT COUNT(*) FROM t")
 
+# The static environment provides Python and runs the cli label against the packaged binary.
+if(ANTB1_ARROW_LINKAGE STREQUAL "static")
+  add_test(
+    NAME cli.debug_restart
+    COMMAND python "${CMAKE_CURRENT_SOURCE_DIR}/debug_restart.py" "$<TARGET_FILE:antb1>" "${_f}/edge.parquet"
+  )
+  set_tests_properties(cli.debug_restart PROPERTIES LABELS cli FIXTURES_REQUIRED antb1_fixtures TIMEOUT 30)
+endif()
+
 # Exercise the shipped SQL against both a real sidecar and controlled histories. The pinned
 # DuckDB CLI is part of every pixi test environment, including the static one.
 if(ANTB1_HAVE_DUCKDB AND ANTB1_DUCKDB_CLI)
