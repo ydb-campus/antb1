@@ -238,6 +238,15 @@ TEST(MemoryFallbackTest, FailedReplanPreservesTheSavedRetryOrOriginalFailure) {
       EXPECT_EQ(result.status(), oom);
     }
     EXPECT_EQ(attempts, saved ? 2 : 1);
+
+    // A user stop during the rebind must supersede both the OOM and any saved retry.
+    attempts = 0;
+    const auto cancel = [] -> arrow::Result<plan::LogicalPlan> {
+      return arrow::Status::Cancelled("planning stopped");
+    };
+    const auto stopped = RunWithMemoryFallback(logical, fallback, run, cancel);
+    EXPECT_TRUE(stopped.status().IsCancelled()) << stopped.status();
+    EXPECT_EQ(attempts, 1);
   }
 }
 

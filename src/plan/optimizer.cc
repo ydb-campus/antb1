@@ -2544,7 +2544,10 @@ arrow::Result<LogicalNodePtr> PreserveSharedAggregates(const LogicalNodePtr& roo
     const bool retry = state.preserve.size() != previous;
     if (trace != nullptr) {
       record(next, TraceOutcome::kRejected, retry ? "retry" : "restore_original", previous, lost);
-      trace->EndTrial(false);
+      trace->EndTrial(false, next);
+      if (trace->stopped()) {
+        return arrow::Status::Cancelled("planning stopped");
+      }
     }
     if (!retry) {
       return root;  // A change outside the protected members also obscured their sharing.

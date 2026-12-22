@@ -142,7 +142,7 @@ class PlannerTrace {
   uint64_t BeginBlock();
   void EndBlock(uint64_t previous);
   void BeginTrial();
-  void EndTrial(bool retained);
+  void EndTrial(bool retained, const LogicalNodePtr& rejected = {});
   void SetRegion(uint64_t id) { scope_.region_id = id; }
   [[nodiscard]] bool WantsDecisions() const { return options_.level != TraceLevel::kSummary; }
   [[nodiscard]] bool WantsStorage() const;
@@ -208,6 +208,7 @@ class PlannerTrace {
     // Private snapshots can see the same correlated node under different outer bindings.
     std::vector<Definition> definitions;
   };
+  bool Pause(const TraceEvent& event, const LogicalNodePtr& root);
   void Emit(TraceEvent& event, bool terminal = false);
   uint64_t Snapshot(const LogicalNodePtr& node);
   uint64_t SnapshotNode(const LogicalNodePtr& node, SnapshotContext* context);
@@ -224,6 +225,7 @@ class PlannerTrace {
   uint64_t dropped_ = 0;
   uint64_t blocks_ = 0;
   uint64_t trials_ = 0;
+  uint64_t retained_trial_ = 0;
   uint64_t statement_ = 0;
   uint64_t before_ = 0;
   uint64_t attempts_ = 0;

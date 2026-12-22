@@ -934,8 +934,22 @@ TEST(OptimizerTest, SharingTrialIdentifiesTheReaderThatLeftTheGroup) {
       "WHERE a.k=4 AND b.k=4 AND c.k=5";
   const auto baseline = testing::PlanSql(kQuery, catalog, DPccp());
   ASSERT_TRUE(baseline.ok()) << baseline.status();
+  struct Trials final : PlanningObserver {
+    bool stop = false;
+    std::vector<TraceEvent> steps;
+    std::vector<int> filters;
+
+    bool Pause(const TraceEvent& step, const LogicalNodePtr& root) override {
+      if (step.step != 12) {
+        return true;
+      }
+      steps.push_back(step);
+      filters.push_back(FilteredGroupScans(root));
+      return !stop;
+    }
+  } observer;
   testing::TraceRecorder events;
-  PlannerTrace trace(events);
+  PlannerTrace trace(events, {}, &observer);
   trace.Start();
   trace.BeginAttempt();
   auto options = DPccp();
@@ -951,6 +965,13 @@ TEST(OptimizerTest, SharingTrialIdentifiesTheReaderThatLeftTheGroup) {
   ASSERT_NE(retry, nullptr);
   EXPECT_EQ(retry->step, 12);
   EXPECT_EQ(testing::Fact(*retry, "protected"), 3);
+  ASSERT_EQ(observer.steps.size(), 2U);
+  EXPECT_EQ(observer.steps.front().trial_id, retry->trial_id);
+  EXPECT_EQ(observer.steps.front().outcome, TraceOutcome::kRejected);
+  EXPECT_EQ(observer.steps.front().reason, "lost_consumer");
+  EXPECT_EQ(observer.steps.back().trial_id, retry->trial_id + 1);
+  EXPECT_EQ(observer.filters, (std::vector<int>{3, 0}));
+  EXPECT_EQ(std::ranges::count(events.events, "push_group_filters", &TraceEvent::rule), 1);
   const auto* missing = events.Find("protect_consumer", "no_reuse");
   ASSERT_NE(missing, nullptr);
   EXPECT_EQ(missing->trial_id, retry->trial_id);
@@ -964,6 +985,20 @@ TEST(OptimizerTest, SharingTrialIdentifiesTheReaderThatLeftTheGroup) {
                          testing::Fact(e, "other_producer").value_or(0) > 0;
                 }),
             2);
+
+  // The rejected tree is still live. Stopping here prevents the protected retry.
+  events.events.clear();
+  observer.stop = true;
+  observer.steps.clear();
+  trace.Start();
+  trace.BeginAttempt();
+  const auto stopped = testing::PlanSql(kQuery, catalog, options);
+  trace.Finish(stopped.ok());
+  EXPECT_TRUE(stopped.status().IsCancelled()) << stopped.status();
+  ASSERT_EQ(observer.steps.size(), 1U);
+  EXPECT_EQ(observer.steps.front().outcome, TraceOutcome::kRejected);
+  EXPECT_NE(events.Find("trial", "cancelled"), nullptr);
+  EXPECT_EQ(events.Find("push_group_filters"), nullptr);
 }
 
 TEST(OptimizerTest, PushesDifferentKeyFiltersWhenRepeatedAggregationIsTooSmallToShare) {
