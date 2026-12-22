@@ -27,9 +27,13 @@ std::string Duration(int64_t ns) {
   return std::format("{:.3f}ms", static_cast<double>(ns) / 1e6);
 }
 
+// Keep metric keys reversible. In particular, a count called "wait_ns" can coexist
+// with the timer called "wait" without producing duplicate JSON keys.
+constexpr std::string_view kNanos = "_ns";
+constexpr std::string_view kBytes = "_bytes";
+constexpr std::string_view kCount = "_count";
+
 std::string MetricText(std::string_view key, int64_t value) {
-  constexpr std::string_view kNanos = "_ns";
-  constexpr std::string_view kBytes = "_bytes";
   if (key.ends_with(kNanos)) {
     key.remove_suffix(kNanos.size());
     return std::format("{}={}", key, Duration(value));
@@ -38,19 +42,28 @@ std::string MetricText(std::string_view key, int64_t value) {
     key.remove_suffix(kBytes.size());
     return std::format("{}={}", key, exec::FormatBytes(value));
   }
+  if (key.ends_with(kCount)) {
+    key.remove_suffix(kCount.size());
+  }
   return std::format("{}={}", key, value);
 }
 
 std::string MetricKey(const exec::ProfileMetric& metric) {
+  std::string key = metric.name;
   switch (metric.unit) {
     case exec::MetricUnit::kNanos:
-      return metric.name + "_ns";
+      key += kNanos;
+      break;
     case exec::MetricUnit::kBytes:
-      return metric.name + "_bytes";
+      key += kBytes;
+      break;
     case exec::MetricUnit::kCount:
+      if (key.ends_with(kNanos) || key.ends_with(kBytes) || key.ends_with(kCount)) {
+        key += kCount;
+      }
       break;
   }
-  return metric.name;
+  return key;
 }
 
 // The metrics in a fixed order (they are recorded in whatever order the threads reach them):
@@ -151,6 +164,11 @@ struct Drawn {
   std::vector<Drawn> children;
 };
 
+// A routed period lookup is a hash probe too. Its probe scan can be fused into the lookup.
+bool IsHashProbe(const exec::ProfileNode& node) {
+  return node.name() == "HashJoin" || node.name() == "PeriodLookup";
+}
+
 bool HasBuildChild(const exec::ProfileNode& node) {
   return std::ranges::any_of(
       node.children(), [](const exec::ProfileNode* child) { return child->name() == "HashBuild"; });
@@ -161,7 +179,7 @@ bool HasBuildChild(const exec::ProfileNode& node) {
 void SplitBuilds(const exec::ProfileNode& node, std::vector<const exec::ProfileNode*>& own,
                  std::vector<const exec::ProfileNode*>& lifted) {
   const std::vector<const exec::ProfileNode*> kids = node.children();
-  const bool pipeline = !kids.empty() && kids.front()->per_part() && node.name() != "HashJoin";
+  const bool pipeline = !kids.empty() && kids.front()->per_part() && !IsHashProbe(node);
   for (std::size_t i = 0; i < kids.size(); ++i) {
     if (pipeline && i > 0 && kids[i]->name() == "HashBuild") {
       lifted.push_back(kids[i]);
@@ -202,7 +220,7 @@ PrintedSide JoinBuildSide(std::string_view detail) {
 // The left input of a join is printed before the right one, as a logical plan prints them. The
 // probe is the other side from the build, so a build=left join's HashBuild moves in front of it.
 void OrderJoinSides(Drawn& drawn) {
-  if (drawn.node->name() != "HashJoin" && drawn.node->name() != "RightJoin") {
+  if (!IsHashProbe(*drawn.node) && drawn.node->name() != "RightJoin") {
     return;
   }
   const std::string_view detail = drawn.node->detail();
@@ -255,7 +273,7 @@ Drawn Draw(const exec::ProfileNode& node, std::vector<const exec::ProfileNode*>&
     builds = &merged;
   }
   for (const exec::ProfileNode* child : own) {
-    const bool claim = child->name() == "HashJoin" && !HasBuildChild(*child) && !builds->empty() &&
+    const bool claim = IsHashProbe(*child) && !HasBuildChild(*child) && !builds->empty() &&
                        builds->front()->detail() == child->detail();
     if (!claim) {
       drawn.children.push_back(Draw(*child, *builds));

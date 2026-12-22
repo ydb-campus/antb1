@@ -1851,7 +1851,12 @@ When combining `--format json` with `--trace`, specify `--trace-out` for the tra
 **Change for JSON profile readers.** Previously, a part pipeline's `HashBuild` appeared under the
 operator that prepared it. Both physical and analyzed JSON now place it in the corresponding join's
 `inputs`, in the same order as the text tree. For `build=left` the build is the first input, and for
-`build=right` it is the second.
+`build=right` it follows the probe. A `PeriodLookup` can fuse the probe scan, leaving just the build
+in its `inputs` array.
+
+In `metrics`, keys ending in `_ns` measure nanoseconds and keys ending in `_bytes` measure bytes.
+Other values are counts. A count whose name already ends in `_ns`, `_bytes` or `_count` gets an extra
+`_count` suffix so its key stays distinct from a measurement.
 
 Every analyzed node now includes the boolean `has_timed_inputs`. It is true when the operator's timer
 covers at least one input on the same thread. The text view then shows `self`. To compute `self_time_ns`,
