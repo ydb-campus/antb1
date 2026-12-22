@@ -1544,6 +1544,15 @@ antb1_add_cli_golden(
   explain
   ARGS explain -c "${_count}" --table "t=${_f}/hits_like_split/part-*.parquet"
 )
+set(_filtered_count "SELECT COUNT(*) FROM t WHERE i16 > 2")
+antb1_add_cli_golden(
+  explain_json
+  ARGS explain --threads 1 --format json -c "${_filtered_count}" --table "t=${_f}/edge.parquet"
+)
+antb1_add_cli_golden(
+  explain_physical_json
+  ARGS explain --physical --threads 1 --format json -c "${_filtered_count}" --table "t=${_f}/edge.parquet"
+)
 # A UNION ALL (ADR 0036): one node over its blocks in written order, named as the first block is;
 # the block of another type is cast below it, and only that one. Physically each block ends its own
 # part pipelines, and the union's consumer is serial.
@@ -1707,16 +1716,18 @@ string(
   "\"peak_memory_bytes\":${_n},\"threads\":1,\"plan\":"
   "[{]\"name\":\"PartAggregate\",\"detail\":\"Aggregate COUNT[(][*][)]\",\"per_part\":false,"
   "\"runs\":1,\"rows\":1,\"batches\":1,\"time_ns\":${_n},\"self_time_ns\":${_n},"
+  "\"has_timed_inputs\":false,"
   "\"metrics\":[{]\"parts\":11,\"skipped\":0,\"part_time_ns\":${_n},\"wait_ns\":${_n},"
   "\"merge_ns\":${_n}[}],\"inputs\":[[]"
   "[{]\"name\":\"Filter\",\"detail\":\"Filter RegionID > 100\",\"per_part\":true,\"runs\":11,"
-  "\"rows\":9640,\"batches\":11,\"time_ns\":${_n},\"self_time_ns\":${_n},\"metrics\":[{][}],"
-  "\"inputs\":[[]"
+  "\"rows\":9640,\"batches\":11,\"time_ns\":${_n},\"self_time_ns\":${_n},"
+  "\"has_timed_inputs\":true,\"metrics\":[{][}],\"inputs\":[[]"
   "[{]\"name\":\"Scan\",\"detail\":\"Scan table=t source=parquet[(]files=4, rows=10000[)] "
   "columns=[[]RegionID[]], 1 pushed predicate\",\"per_part\":true,\"runs\":11,\"rows\":9640,\"batches\":11,"
   # COUNT(*) reads nothing above the Filter, so every column the scan reads is read to be compared
   # and for nothing else -- the case an empty `needed_above` names, and the most valuable one.
-  "\"time_ns\":${_n},\"self_time_ns\":${_n},\"metrics\":[{]\"cols_filter_only\":1[}],\"inputs\":[[][]]"
+  "\"time_ns\":${_n},\"self_time_ns\":${_n},\"has_timed_inputs\":false,"
+  "\"metrics\":[{]\"cols_filter_only\":1[}],\"inputs\":[[][]]"
   "[}][]][}][]][}][}]$"
 )
 antb1_add_cli_golden(
@@ -1760,10 +1771,10 @@ antb1_add_cli_golden(
   ARGS explain --analyze --format json --threads 1 -c "SELECT nope FROM t" --table "${_t}"
 )
 antb1_add_cli_golden(
-  usage_explain_format_needs_analyze
+  usage_explain_bad_format
   EXIT_CODE 2
-  STDERR_REGEX "--format requires --analyze"
-  ARGS explain --format json -c "${_count}" --table "${_t}"
+  STDERR_REGEX "--format"
+  ARGS explain --format csv -c "${_count}" --table "${_t}"
 )
 antb1_add_cli_golden(
   version

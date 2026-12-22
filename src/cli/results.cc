@@ -25,24 +25,24 @@ Results::Results(std::string_view sql, bool selection) : sql_(sql), selection_(s
 
 arrow::Status Results::Execute(engine::Session& session, Tab tab,
                                const std::function<double()>& seconds, bool addresses) {
-  std::string plan;
+  auto mode = engine::ExplainMode::kLogical;
   switch (tab) {
     case Tab::kResults:
       return Run(session, seconds);
-    case Tab::kExplain: {
-      ARROW_ASSIGN_OR_RAISE(plan, session.Explain(sql_, nullptr, addresses));
+    case Tab::kExplain:
       break;
-    }
-    case Tab::kPhysical: {
-      ARROW_ASSIGN_OR_RAISE(plan, session.ExplainPhysical(sql_));
+    case Tab::kPhysical:
+      mode = engine::ExplainMode::kPhysical;
       break;
-    }
-    case Tab::kAnalyze: {
-      ARROW_ASSIGN_OR_RAISE(auto profile, session.ExplainAnalyze(sql_));
-      plan = engine::FormatProfile(profile, engine::ProfileFormat::kText);
-      summary_ = "Rows discarded. F5 runs for results";
+    case Tab::kAnalyze:
+      mode = engine::ExplainMode::kAnalyze;
       break;
-    }
+  }
+  ARROW_ASSIGN_OR_RAISE(
+      auto document, session.ExplainJson(sql_, mode, nullptr, tab == Tab::kExplain && addresses));
+  auto plan = engine::FormatPlan(document);
+  if (tab == Tab::kAnalyze) {
+    summary_ = "Rows discarded. F5 runs for results";
   }
   plan += KnobDiagnostics(session.knob_report(), false);
   text_.SetText(std::move(plan));

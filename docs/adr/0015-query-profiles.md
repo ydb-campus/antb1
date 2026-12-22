@@ -79,9 +79,12 @@ Proposed
   - Update (2026-11-28): the text form draws each input with `├─` or `└─`, and a vertical bar plus a space under an
     earlier input. A
     `HashBuild` is drawn under its `HashJoin`, before the probe when the join builds on the left and after it
-    when the join builds on the right, so the left input is first. The JSON profile is unchanged: the `HashBuild`
-    stays an input of the operator
-    that prepares it.
+    when the join builds on the right, so the left input is first. At that time the JSON profile still
+    listed the `HashBuild` under the operator that prepared it.
+  - Update (2026-12-22, [EXPLAIN formats](../sql-subset.md#explain-formats)). Physical plans and analyzed
+    profiles now place each `HashBuild` in its join's `inputs` in left-to-right order. Both JSON and text
+    use that tree. A pipeline consumer can still prepare the build. The engine computes `self_time_ns`
+    and `has_timed_inputs` from the calls that ran inside each operator.
   - Update (2026-11-28, shared sub-plans): a shared producer is profiled and drawn under the first consumer in
     that printed order. Later consumers stay scans of the retained result, marked `source=shared#N` with
     the same `N` as the scan that shows the producer, and with their own metrics and no subtree.

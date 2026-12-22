@@ -170,7 +170,12 @@ TEST(ExplainTest, NamesAndStringsStayOnOneAsciiLine) {
             "  └─Scan table=w source=fake columns=[\"a\"\"b\", \"\\xC3\\xA9\\x0A\"]\n");
 }
 
-TEST(ExplainTest, EmptyPlan) { EXPECT_EQ(Explain(LogicalPlan{}), "Output:\n"); }
+TEST(ExplainTest, EmptyPlan) {
+  const auto document = ExplainJson(LogicalPlan{}, /*addresses=*/true);
+  EXPECT_EQ(document.Dump(), R"({"output":"Output:","plan":null})");
+  EXPECT_EQ(LogicalPlanText(document), "Output:\n");
+  EXPECT_EQ(Explain(LogicalPlan{}), "Output:\n");
+}
 
 // ---- joins and qualified names (hand-built plans: kinds and shapes no query makes) ----
 
@@ -184,6 +189,95 @@ LogicalNodePtr ScanOf(std::string name, std::vector<int> fields) {
                        .fields = std::move(fields),
                        .ids = {},
                        .span = {}});
+}
+
+TEST(ExplainTest, JsonOwnsTheTreeAndOmitsUnrequestedFields) {
+  const auto document =
+      ExplainJson(LogicalPlan{.root = Node(LimitNode{.input = ScanOf("ok", {0}), .limit = 2}),
+                              .output = {{.name = "i16", .type = LogicalType::kSmallInt}}});
+  EXPECT_EQ(document.at("output").text(), "Output: i16:SMALLINT");
+  const auto& root = document.at("plan");
+  EXPECT_EQ(root.at("name").text(), "Limit");
+  EXPECT_EQ(root.at("detail").text(), "Limit 2");
+  EXPECT_EQ(root.find("address"), nullptr);
+  EXPECT_EQ(root.find("notes"), nullptr);
+  const auto& inputs = root.at("inputs").array();
+  ASSERT_EQ(inputs.size(), 1U);
+  EXPECT_EQ(inputs.front().at("name").text(), "Scan");
+  EXPECT_EQ(inputs.front().find("address"), nullptr);
+  EXPECT_TRUE(inputs.front().at("inputs").array().empty());
+  EXPECT_EQ(LogicalPlanText(document),
+            "Output: i16:SMALLINT\nLimit 2\n└─Scan table=ok source=fake columns=[i16]\n");
+}
+
+TEST(ExplainTest, JsonSeparatesSharedNotesAndOccurrenceAddresses) {
+  const auto table = std::make_shared<FakeTable>(testing::AllTypesSchema(), 10);
+  const auto scan = [&](ColumnId id) {
+    return Node(ScanNode{.table = table,
+                         .table_name = "t",
+                         .fields = {0},
+                         .ids = {id},
+                         .span = {},
+                         .registered_source = true});
+  };
+  const LogicalPlan plan{.root =
+                             Node(JoinNode{.left = scan(ColumnId{1}), .right = scan(ColumnId{2})})};
+  const auto document = ExplainJson(plan, /*addresses=*/true);
+  const auto& root = document.at("plan");
+  EXPECT_TRUE(root.at("address").text().starts_with("Join:"));
+  const auto& inputs = root.at("inputs").array();
+  ASSERT_EQ(inputs.size(), 2U);
+  for (const auto& input : inputs) {
+    EXPECT_EQ(input.at("detail").text(), "Scan table=t source=fake columns=[i16]");
+    const auto& notes = input.at("notes").array();
+    ASSERT_EQ(notes.size(), 1U);
+    EXPECT_EQ(notes.front().text(), "shared #1 of 2, 1 field");
+  }
+  EXPECT_TRUE(inputs[0].at("address").text().ends_with("/0"));
+  EXPECT_TRUE(inputs[1].at("address").text().ends_with("/1"));
+  const auto text = LogicalPlanText(document);
+  EXPECT_TRUE(text.contains("columns=[i16]  [shared #1 of 2, 1 field] [address=Scan:"));
+  EXPECT_EQ(text, Explain(plan, /*addresses=*/true));
+}
+
+TEST(ExplainTest, JsonKeepsSharedAndPlacementNotesSeparateOnTheSameAggregate) {
+  // Different HAVING filters leave the aggregate as the root of each shared subtree.
+  const auto plan = testing::PlanSql(
+      "SELECT a.v, b.v FROM "
+      "(SELECT t.i16 AS k, SUM(ok.i16) AS v FROM t LEFT JOIN ok ON t.i16 = ok.i16 "
+      "GROUP BY t.i16 HAVING SUM(ok.i16) > 2) a JOIN "
+      "(SELECT t.i16 AS k, SUM(ok.i16) AS v FROM t LEFT JOIN ok ON t.i16 = ok.i16 "
+      "GROUP BY t.i16 HAVING SUM(ok.i16) > 3) b ON a.k = b.k",
+      MakeCatalog());
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  const auto document = ExplainJson(*plan);
+  EXPECT_TRUE(document.Dump().contains(
+      R"("notes":["shared #1 of 2, 2 fields","groupable below the right of join, 1 key, padding, unknown"])"))
+      << document.Dump();
+  EXPECT_TRUE(
+      LogicalPlanText(document).contains("  [shared #1 of 2, 2 fields]  [groupable below the right "
+                                         "of join, 1 key, padding, unknown]"));
+}
+
+TEST(ExplainTest, JsonSkipsMissingInputsAndMarksUnavailableAddresses) {
+  const auto count = testing::PlanSql("SELECT COUNT(*) FROM ok", MakeCatalog());
+  ASSERT_TRUE(count.ok()) << count.status();
+  const LogicalPlan plan{.root = Node(UnionAllNode{.inputs = {nullptr, ScanOf("a", {0}), nullptr,
+                                                              count->root, nullptr}})};
+  const auto document = ExplainJson(plan, /*addresses=*/true);
+  const auto& root = document.at("plan");
+  EXPECT_EQ(root.at("address").text(), "unavailable");
+  const auto& inputs = root.at("inputs").array();
+  ASSERT_EQ(inputs.size(), 2U);
+  // The second visible input still has its selector at the original slot, 3.
+  const auto& address = inputs[1].at("address").text();
+  EXPECT_TRUE(address.starts_with("RowCount:"));
+  EXPECT_EQ(LogicalPlanText(document),
+            "Output:\n"
+            "UnionAll inputs=5 columns=[] [address=unavailable]\n"
+            "├─Scan table=a source=fake columns=[i16] [address=unavailable]\n"
+            "└─RowCount table=ok source=fake [address=" +
+                address + "]\n");
 }
 
 BoundColumn Qualified(std::string qualifier, std::string name) {

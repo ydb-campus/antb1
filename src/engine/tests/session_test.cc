@@ -2446,6 +2446,31 @@ TEST_F(SessionTest, ErrorsCarryKinds) {
   EXPECT_EQ(plan::GetSqlError(io.status()), nullptr);
 }
 
+TEST_F(SessionTest, ExplainJsonOwnsAllThreePlansBeyondTheSession) {
+  auto session = Session::Make().ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("t", {path_}).ok());
+  constexpr std::string_view kSql = "SELECT COUNT(*) FROM t WHERE AdvEngineID > 2";
+  const auto logical = session->ExplainJson(kSql).ValueOrDie();
+  const auto physical = session->ExplainJson(kSql, ExplainMode::kPhysical).ValueOrDie();
+  const auto analyzed = session->ExplainJson(kSql, ExplainMode::kAnalyze).ValueOrDie();
+  const auto logical_text = session->Explain(kSql).ValueOrDie();
+  const auto physical_text = session->ExplainPhysical(kSql).ValueOrDie();
+  session.reset();
+
+  for (const auto* document : {&logical, &physical, &analyzed}) {
+    EXPECT_EQ(document->at("output").text(), "Output: count_star():BIGINT");
+    EXPECT_EQ(FormatPlan(*document, ProfileFormat::kJson), document->Dump() + '\n');
+    EXPECT_EQ(document->at("plan").at("inputs").array().size(), 1U);
+  }
+  EXPECT_EQ(FormatPlan(logical), logical_text);
+  EXPECT_EQ(FormatPlan(physical), physical_text);
+  EXPECT_EQ(logical.at("plan").find("per_part"), nullptr);
+  EXPECT_EQ(physical.at("plan").find("metrics"), nullptr);
+  EXPECT_EQ(physical.at("plan").at("name").text(), analyzed.at("plan").at("name").text());
+  EXPECT_EQ(analyzed.at("rows").integer(), 1);
+  EXPECT_TRUE(FormatPlan(analyzed).contains("Total: time="));
+}
+
 TEST_F(SessionTest, ExplainShowsRowCount) {
   auto session = Session::Make().ValueOrDie();
   ASSERT_TRUE(session->RegisterParquet("t", {path_}).ok());

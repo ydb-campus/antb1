@@ -1,6 +1,6 @@
 antb1_add_module(
   common
-  SOURCES int128.cc knobs.cc source_span.cc utf8.cc version.cc
+  SOURCES int128.cc json.cc knobs.cc source_span.cc utf8.cc version.cc
 )
 # Build identity (antb1 version --verbose). ANTB1_GIT_SHA is empty in dev and CI presets, so a commit rebuilds nothing.
 set(_antb1_flavor "dynamic")
@@ -23,6 +23,7 @@ if(ANTB1_BUILD_TESTS)
     common
     SOURCES
       tests/int128_test.cc
+      tests/json_test.cc
       tests/knobs_test.cc
       tests/narrow_test.cc
       tests/source_span_test.cc

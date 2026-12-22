@@ -6,6 +6,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -271,21 +272,21 @@ struct NodeLine {
   }
 };
 
-// Per node that heads a group of equivalent sub-plans, the suffix its line carries.
-using SharedNotes = std::unordered_map<const LogicalNode*, std::string>;
+// Notes in display order, without the text renderer's spacing or brackets.
+using NodeNotes = std::unordered_map<const LogicalNode*, Json::Array>;
 
 // A note on every member of every group, numbered by the order the groups appear, so that a reader
 // can see that two subtrees compute the same rows and what one shared sub-plan would read
 // (docs/adr/0030-shared-sub-plans.md, E1). Nothing shares anything yet: this reports.
-SharedNotes NotesOf(const LogicalPlan& plan) {
-  SharedNotes notes;
+NodeNotes NotesOf(const LogicalPlan& plan) {
+  NodeNotes notes;
   int group = 0;
   for (const SharedSubPlan& shared : SharedSubPlans(plan)) {
     ++group;
     for (const LogicalNodePtr& member : shared.members) {
-      notes[member.get()] =
-          std::format("  [shared #{} of {}, {} field{}]", group, shared.members.size(),
-                      shared.fields, shared.fields == 1 ? "" : "s");
+      notes[member.get()] = {std::format("shared #{} of {}, {} field{}", group,
+                                         shared.members.size(), shared.fields,
+                                         shared.fields == 1 ? "" : "s")};
     }
   }
   // A note on every grouped aggregate that could be computed on one input of the join it reads
@@ -295,7 +296,7 @@ SharedNotes NotesOf(const LogicalPlan& plan) {
   // there, and the verdict says why.
   for (const AggregatePlacement& placement : AggregatePlacements(plan)) {
     std::string note =
-        std::format("  [groupable below the {} join, {} key{}",
+        std::format("groupable below the {} join, {} key{}",
                     placement.left_is_aggregated ? "left of" : "right of",
                     placement.pre_grouping.size(), placement.pre_grouping.size() == 1 ? "" : "s");
     if (placement.grouping_from_aggregated_side > 0) {
@@ -312,53 +313,68 @@ SharedNotes NotesOf(const LogicalPlan& plan) {
     if (placement.rows_below.has_value() && placement.groups.has_value()) {
       note += std::format(" {}->{}", *placement.rows_below, *placement.groups);
     }
-    // Appended, not assigned: a node can be both a member of a shared group and a placement, and
-    // ADR 0030's E1 promises a note on every member of every group.
-    notes[placement.aggregate.get()] += note + "]";
+    // Keep a shared group's note before the placement on the same node.
+    notes[placement.aggregate.get()].emplace_back(std::move(note));
   }
   return notes;
 }
 
-// `prefix` is the gutter of this node's children (empty at the root). A child draws `prefix`, then
-// `└─` when it is the last input and `├─` otherwise; its own children continue that gutter with
-// two spaces under a last input and `│ ` under any earlier one, so every input lines up under its
-// parent.
-void Render(const LogicalNode& node, std::string_view prefix, bool last, bool root,
-            const SharedNotes& notes, const std::optional<PlanAddresses>& addresses,
-            std::vector<std::size_t>& path, std::string& out) {
-  if (!root) {
-    out += prefix;
-    out += last ? "└─" : "├─";
-  }
-  out += std::visit(NodeLine{}, node);
+Json NodeJson(const LogicalNode& node, const NodeNotes& notes,
+              const std::optional<PlanAddresses>& addresses, std::vector<std::size_t>& path) {
+  Json::Object fields;
+  fields.reserve(5);
+  fields.emplace_back("name", NodeName(node));
+  fields.emplace_back("detail", ExplainNode(node));
   if (const auto note = notes.find(&node); note != notes.end()) {
-    out += note->second;
+    fields.emplace_back("notes", note->second);
   }
   if (addresses) {
-    const auto selector = addresses->Selector(path);
-    out += std::format(" [address={}]", selector.empty() ? "unavailable" : selector);
-  }
-  out += '\n';
-  std::string child_prefix(prefix);
-  if (!root) {
-    child_prefix += last ? "  " : "│ ";
+    auto selector = addresses->Selector(path);
+    if (selector.empty()) {
+      selector = "unavailable";
+    }
+    fields.emplace_back("address", std::move(selector));
   }
   const auto inputs = InputsOf(node);
-  std::size_t last_input = inputs.size();
-  while (last_input > 0 && !inputs[last_input - 1]) {
-    --last_input;
-  }
-  for (std::size_t i = 0; i < last_input; ++i) {
+  Json::Array children;
+  children.reserve(inputs.size());
+  for (std::size_t i = 0; i < inputs.size(); ++i) {
     if (!inputs[i]) {
       continue;
     }
+    // Occurrence selectors use the original slot even when a missing input is omitted.
     if (addresses) {
       path.push_back(i);
     }
-    Render(*inputs[i], child_prefix, i + 1 == last_input, false, notes, addresses, path, out);
+    children.push_back(NodeJson(*inputs[i], notes, addresses, path));
     if (addresses) {
       path.pop_back();
     }
+  }
+  fields.emplace_back("inputs", std::move(children));
+  return fields;
+}
+
+void Render(const Json& node, std::string& prefix, std::string& out) {
+  out += node.at("detail").text();
+  if (const auto* notes = node.find("notes")) {
+    for (const auto& note : notes->array()) {
+      out += std::format("  [{}]", note.text());
+    }
+  }
+  if (const auto* address = node.find("address")) {
+    out += std::format(" [address={}]", address->text());
+  }
+  out += '\n';
+  const auto& inputs = node.at("inputs").array();
+  const auto indent = prefix.size();
+  for (std::size_t i = 0; i < inputs.size(); ++i) {
+    const bool last = i + 1 == inputs.size();
+    out += prefix;
+    out += last ? "└─" : "├─";
+    prefix += last ? "  " : "│ ";
+    Render(inputs[i], prefix, out);
+    prefix.resize(indent);
   }
 }
 
@@ -374,17 +390,34 @@ std::string ExplainOutput(const LogicalPlan& plan) {
   return out;
 }
 
-std::string Explain(const LogicalPlan& plan, bool addresses) {
-  std::string out = ExplainOutput(plan) + '\n';
+Json ExplainJson(const LogicalPlan& plan, bool addresses) {
+  Json::Object document;
+  document.emplace_back("output", ExplainOutput(plan));
   if (plan.root != nullptr) {
     std::optional<PlanAddresses> index;
     if (addresses) {
       index.emplace(plan.root);
     }
     std::vector<std::size_t> path;
-    Render(*plan.root, "", false, true, NotesOf(plan), index, path, out);
+    document.emplace_back("plan", NodeJson(*plan.root, NotesOf(plan), index, path));
+  } else {
+    document.emplace_back("plan", Json{});
+  }
+  return document;
+}
+
+std::string LogicalPlanText(const Json& document) {
+  std::string out = document.at("output").text() + '\n';
+  const auto& root = document.at("plan");
+  if (!root.is_null()) {
+    std::string prefix;
+    Render(root, prefix, out);
   }
   return out;
+}
+
+std::string Explain(const LogicalPlan& plan, bool addresses) {
+  return LogicalPlanText(ExplainJson(plan, addresses));
 }
 
 }  // namespace antb1::plan

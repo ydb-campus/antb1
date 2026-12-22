@@ -1,0 +1,1 @@
+{"output":"Output: count_star():BIGINT","plan":{"name":"PartAggregate","detail":"Aggregate COUNT(*)","per_part":false,"inputs":[{"name":"Filter","detail":"Filter i16 > 2","per_part":true,"inputs":[{"name":"Scan","detail":"Scan table=t source=parquet(files=1, rows=12) columns=[i16], 1 pushed predicate","per_part":true,"inputs":[]}]}]}}

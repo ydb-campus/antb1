@@ -147,6 +147,45 @@ TEST_F(CliTest, QueryCountStarJson) {
   EXPECT_EQ(r.out, "[\n {\"count_star()\": 3}\n]\n");
 }
 
+TEST_F(CliTest, DryExplainFormatsAgreeWithoutExecutingTheQuery) {
+  // Planning this scan fits a one-byte budget. Reading the column cannot.
+  const std::vector<std::string> scan{"explain", "--threads",  "1",  "--memory-limit",         "1",
+                                      "--table", "t=" + path_, "-c", "SELECT EventDate FROM t"};
+  for (const bool physical : {false, true}) {
+    SCOPED_TRACE(physical);
+    auto args = scan;
+    if (physical) {
+      args.emplace_back("--physical");
+    }
+    const auto plain = Invoke(args);
+    ASSERT_EQ(plain.code, kExitOk) << plain.err;
+    EXPECT_TRUE(plain.out.starts_with("Output: EventDate:"));
+    EXPECT_TRUE(plain.err.empty());
+    args.insert(args.end(), {"--format", "text"});
+    const auto text = Invoke(args);
+    ASSERT_EQ(text.code, kExitOk) << text.err;
+    EXPECT_EQ(text.out, plain.out);
+    args.back() = "json";
+    const auto json = Invoke(args);
+    ASSERT_EQ(json.code, kExitOk) << json.err;
+    EXPECT_TRUE(json.err.empty());
+    EXPECT_TRUE(json.out.starts_with(R"({"output":"Output: EventDate:)"));
+    EXPECT_TRUE(json.out.ends_with("}\n"));
+    EXPECT_EQ(std::ranges::count(json.out, '\n'), 1);
+    EXPECT_TRUE(json.out.contains(R"("detail":"Scan table=t )"));
+    EXPECT_EQ(json.out.contains(R"("per_part":)"), physical);
+    for (const auto* key : {"address", "runs", "rows", "time_ns", "metrics"}) {
+      EXPECT_FALSE(json.out.contains(std::format(R"("{}":)", key))) << key;
+    }
+  }
+  auto args = scan;
+  args.insert(args.end(), {"--analyze", "--format", "json"});
+  const auto executed = Invoke(args);
+  EXPECT_EQ(executed.code, kExitQueryError);
+  EXPECT_TRUE(executed.out.empty());
+  EXPECT_TRUE(executed.err.starts_with(R"({"error":{"kind":"memory")")) << executed.err;
+}
+
 TEST_F(CliTest, TraceSeparatesSnapshotsFromResultsAndRedactsPrivateDetails) {
   const std::string sql = "SELECT EventDate, 'private_sentinel' FROM secret_table";
   const auto table = "secret_table=" + path_;
@@ -243,6 +282,17 @@ TEST_F(CliTest, ExplainAddressesMatchPrivateSnapshotsAndStayOutOfAnonymousTraces
   EXPECT_FALSE(anonymous.contains("stable_id"));
   EXPECT_FALSE(anonymous.contains(":v1:"));
 
+  const auto json_path = (dir_ / "anonymous_json.jsonl").string();
+  const auto json =
+      Invoke({"explain", "--threads", "1", "--addresses", "--format", "json", "--table", table,
+              "-c", sql, "--trace", "summary", "--trace-plans", "all", "--trace-out", json_path});
+  ASSERT_EQ(json.code, kExitOk) << json.err;
+  EXPECT_TRUE(json.err.empty());
+  EXPECT_FALSE(json.out.contains("[address="));
+  const auto trace = ReadFile(json_path);
+  EXPECT_TRUE(trace.contains(R"("kind":"Scan")"));
+  EXPECT_FALSE(trace.contains(":v1:"));
+
   const auto full_path = (dir_ / "private.jsonl").string();
   const auto full = Invoke({"explain", "--table", table, "-c", sql, "--trace", "summary",
                             "--trace-plans", "all", "--trace-full", "--trace-out", full_path});
@@ -258,6 +308,7 @@ TEST_F(CliTest, ExplainAddressesMatchPrivateSnapshotsAndStayOutOfAnonymousTraces
        ++it) {
     const auto id = (*it)[1].str();
     saw_scan = saw_scan || id.starts_with("Scan:");
+    EXPECT_TRUE(json.out.contains(R"("address":")" + id + '"')) << id;
     EXPECT_TRUE(labels.contains(R"("stable_id":")" + id + '"')) << id;
     EXPECT_TRUE(text.err.contains(" stable_id=" + id)) << id;
   }
@@ -456,6 +507,57 @@ TEST_F(CliTest, PlannerKnobsChangeLogicalAndPhysicalExplainWithoutExecutionSetti
   EXPECT_EQ(malformed.code, kExitUsage);
   EXPECT_TRUE(malformed.out.empty());
   EXPECT_FALSE(malformed.err.contains("private_selector"));
+}
+
+TEST_F(CliTest, DryExplainJsonSeparatesPlanSettingsAndTrace) {
+  for (const bool physical : {false, true}) {
+    SCOPED_TRACE(physical);
+    std::vector<std::string> args{"explain",
+                                  "--threads",
+                                  "1",
+                                  "--table",
+                                  "t=" + path_,
+                                  "-c",
+                                  "SELECT COUNT(*) FROM t",
+                                  "--format",
+                                  "json",
+                                  "--set",
+                                  "metadata_count=off",
+                                  "--trace",
+                                  "summary"};
+    if (physical) {
+      args.emplace_back("--physical");
+    }
+    const auto missing_path = Invoke(args);
+    EXPECT_EQ(missing_path.code, kExitUsage);
+    EXPECT_TRUE(missing_path.out.empty());
+    EXPECT_TRUE(missing_path.err.starts_with(R"({"error":{"kind":"usage")"));
+    EXPECT_TRUE(missing_path.err.contains("requires --trace-out"));
+
+    const auto path = (dir_ / (physical ? "physical.jsonl" : "logical.jsonl")).string();
+    args.insert(args.end(), {"--trace-out", path});
+    auto invalid = args;
+    invalid.insert(invalid.end(), {"--set", "probe_row_filter=off"});
+    const auto rejected = Invoke(std::move(invalid));
+    EXPECT_EQ(rejected.code, kExitUsage);
+    EXPECT_TRUE(rejected.out.empty());
+    EXPECT_TRUE(rejected.err.starts_with(R"({"error":{"kind":"usage")"));
+    EXPECT_TRUE(rejected.err.contains("require explain --analyze"));
+    EXPECT_FALSE(fs::exists(path));
+
+    const auto run = Invoke(args);
+    ASSERT_EQ(run.code, kExitOk) << run.err;
+    EXPECT_TRUE(run.out.contains(R"sql("detail":"Aggregate COUNT(*)")sql"));
+    EXPECT_FALSE(run.out.contains("RowCount"));
+    EXPECT_FALSE(run.out.contains("metadata_count"));
+    EXPECT_EQ(std::ranges::count(run.out, '\n'), 1);
+    EXPECT_EQ(run.err,
+              R"({"knobs":[{"setting":1,"knob":"metadata_count","scope":"global",)"
+              R"("outcome":"applied","disposition":"retained","site":"CountStarToRowCount",)"
+              R"("attempt":1,"trial":0,"run":0,"warning":false}]})"
+              "\n");
+    EXPECT_TRUE(ReadFile(path).contains(R"("rule":"finish")"));
+  }
 }
 
 TEST_F(CliTest, PlannerKnobsUseTheRuleInputAndRejectStaleAndDuplicateSelectors) {
@@ -944,6 +1046,47 @@ TEST_F(CliTest, DefaultBuildSideRatioMatchesOneAndAllowsThePreviousThreshold) {
   }
 }
 
+TEST_F(CliTest, JsonPlacesTheBuildOnTheCorrespondingSideOfItsHashJoin) {
+  // DPccp keeps x on the left. With three rows in x and six in y, the ratio
+  // changes the build side while the aggregate still prepares the build.
+  const auto x = (dir_ / "x.parquet").string();
+  const auto y1 = (dir_ / "y1.parquet").string();
+  const auto y2 = (dir_ / "y2.parquet").string();
+  ASSERT_NO_FATAL_FAILURE(WriteDistinctKeys(x));
+  fs::copy_file(x, y1);
+  fs::copy_file(x, y2);
+  const auto table_y = std::format("y={},{}", y1, y2);
+  for (const auto* mode : {"--physical", "--analyze"}) {
+    for (const bool left : {true, false}) {
+      SCOPED_TRACE(mode);
+      SCOPED_TRACE(left);
+      const auto run =
+          Invoke({"explain", mode, "--threads", "1", "--format", "json", "--join-order", "dpccp",
+                  "--build-side-ratio", left ? "1" : "4", "--table", "x=" + x, "--table", table_y,
+                  "-c", "SELECT COUNT(*) FROM x JOIN y ON x.k = y.k"});
+      ASSERT_EQ(run.code, kExitOk) << run.err;
+      const auto join =
+          run.out.find(left ? R"("name":"HashJoin","detail":"Join INNER build=left )"
+                            : R"("name":"HashJoin","detail":"Join INNER build=right )");
+      ASSERT_NE(join, std::string::npos) << run.out;
+      const auto inputs = run.out.find(R"("inputs":[)", join);
+      ASSERT_NE(inputs, std::string::npos);
+      const auto children = std::string_view(run.out).substr(inputs);
+      // Check the sibling boundary too. A build on the aggregate would have
+      // another closing array and object between the probe and the build.
+      if (left) {
+        EXPECT_TRUE(children.starts_with(
+            R"("inputs":[{"name":"HashBuild","detail":"Join INNER build=left )"));
+        EXPECT_TRUE(children.contains(R"("inputs":[]}]},{"name":"Scan","detail":"Scan table=y )"));
+      } else {
+        EXPECT_TRUE(children.starts_with(R"("inputs":[{"name":"Scan","detail":"Scan table=x )"));
+        EXPECT_TRUE(children.contains(
+            R"("inputs":[]},{"name":"HashBuild","detail":"Join INNER build=right )"));
+      }
+    }
+  }
+}
+
 TEST_F(CliTest, SqlFromStdinAndFile) {
   auto r = Invoke({"query", "-c", "-", "--table", "t=" + path_, "--format", "csv"},
                   "SELECT COUNT(*) FROM t");
@@ -1020,11 +1163,18 @@ TEST_F(CliTest, UnsupportedQueryExits4WithCaret) {
 }
 
 TEST_F(CliTest, JsonErrorObject) {
-  auto r = Invoke({"query", "-c", "SELECT COUNT(*) FROM nope", "--format", "json"});
-  EXPECT_EQ(r.code, kExitQueryError);
-  EXPECT_EQ(r.err,
-            "{\"error\":{\"kind\":\"bind\",\"message\":\"table 'nope' does not exist\","
-            "\"offset\":21,\"length\":4,\"line\":1,\"column\":22}}\n");
+  for (auto args : std::vector<std::vector<std::string>>{
+           {"query"}, {"explain"}, {"explain", "--physical"}, {"explain", "--analyze"}}) {
+    SCOPED_TRACE(::testing::PrintToString(args));
+    args.insert(args.end(),
+                {"--threads", "1", "-c", "SELECT COUNT(*) FROM nope", "--format", "json"});
+    const auto r = Invoke(std::move(args));
+    EXPECT_EQ(r.code, kExitQueryError);
+    EXPECT_TRUE(r.out.empty());
+    EXPECT_EQ(r.err,
+              "{\"error\":{\"kind\":\"bind\",\"message\":\"table 'nope' does not exist\","
+              "\"offset\":21,\"length\":4,\"line\":1,\"column\":22}}\n");
+  }
 }
 
 // The error object stays valid UTF-8 JSON when the SQL holds ill-formed UTF-8 (here an overlong
@@ -1606,12 +1756,13 @@ TEST_F(CliTest, WorkspaceRejectsInvalidAndOneShotOptionsBeforeTerminalSetup) {
       {"explain", "--set", "bad"},
       {"schema", "--column-type", "bad"},
       {"explain", "--physical", "--analyze"},
-      {"explain", "--physical", "--set", "probe_row_filter=off"},
       {"explain", "--knobs-strict"},
       {"explain", "--addresses", "--physical"},
       {"query", "--format", "table"},
       {"query", "--timing"},
       {"query", "--timing=false"},
+      {"explain", "--format", "text"},
+      {"explain", "--physical", "--format", "json"},
       {"explain", "--analyze", "--format", "text"},
       {"explain", "--trace", "summary"},
       {"query", "--trace", "decisions", "--trace-out", trace}};
@@ -1620,6 +1771,32 @@ TEST_F(CliTest, WorkspaceRejectsInvalidAndOneShotOptionsBeforeTerminalSetup) {
     EXPECT_EQ(Invoke(args, "", hooks).code, kExitUsage);
   }
   EXPECT_FALSE(fs::exists(trace));
+}
+
+TEST_F(CliTest, WorkspaceRejectsOneShotExplainOptionsBeforeCheckingSettings) {
+  CliHooks hooks;
+  hooks.workspace = [](const WorkspaceFactory&) {
+    ADD_FAILURE() << "unexpected interactive launch";
+    return arrow::Status::Invalid("unexpected launch");
+  };
+  const std::vector<std::string> args{"explain", "--format", "json", "--set",
+                                      "probe_row_filter=off"};
+  const auto interactive = Invoke(args, "", hooks);
+  EXPECT_EQ(interactive.code, kExitUsage);
+  EXPECT_TRUE(interactive.out.empty());
+  EXPECT_EQ(interactive.err,
+            "antb1: usage error: format, timing and trace options require -c or -f\n");
+
+  const auto physical =
+      Invoke({"explain", "--physical", "--set", "probe_row_filter=off"}, "", hooks);
+  EXPECT_EQ(physical.code, kExitUsage);
+  EXPECT_EQ(physical.err, "antb1: usage error: execution settings require explain --analyze\n");
+
+  const auto piped = Invoke(args);
+  EXPECT_EQ(piped.code, kExitUsage);
+  EXPECT_EQ(piped.err,
+            R"({"error":{"kind":"usage","message":"execution settings require explain --analyze"}})"
+            "\n");
 }
 
 TEST_F(CliTest, WorkspaceWithoutTerminalPreservesMissingArgumentBehavior) {

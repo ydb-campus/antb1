@@ -32,7 +32,7 @@ Responsibilities:
 
 - `common`: invariant checks (`ANTB1_CHECK`, `ANTB1_DCHECK`), checked integer narrowing (`TryNarrow`, `Narrow`),
   `SourceSpan`, the `Int128` helpers, UTF-8 validation (`Utf8SequenceLength`, shared by the lexer, the JSON output and
-  the test harness) and the version string. Arrow-free.
+  the test harness), the ordered, owning `antb1::Json` value used for plans, and the version string. Arrow-free.
 - `sql`: lexer, hand-written recursive-descent parser, AST with source spans, canonical unparser (`ToSql`) and
   `EqualIgnoringSpans`. Arrow-free; errors are `std::expected<T, sql::ParseError>`
   ([ADR 0008](adr/0008-parser-and-unparser.md)).
@@ -214,9 +214,9 @@ Responsibilities:
   in memory. The workspace creates one engine session inside the terminal lifetime.
   Startup and interactive registrations use the same Parquet registration helper as one-shot commands.
   The browser reads column names and logical types from the session catalog using the same helper as `schema`.
-  F5 through F8 submit a selection or the whole buffer synchronously. F5 calls `Session::Execute`,
-  F6 calls `Session::Explain`, F8 calls `Session::ExplainPhysical` and F7 calls `Session::ExplainAnalyze`
-  with `engine::FormatProfile` for text output. The workspace translates diagnostic spans to buffer offsets
+  F5 through F8 submit a selection or the whole buffer synchronously. F5 calls `Session::Execute`.
+  F6 (logical), F8 (physical) and F7 (analyze) call `Session::ExplainJson` and render the returned
+  document with `engine::FormatPlan` in text mode. The workspace translates diagnostic spans to buffer offsets
   and keeps the last 100 distinct nonblank submissions in memory. Each tab caches its submitted SQL, output
   and scroll position. Switching tabs only reads that state. Plan views and diagnostics share a text
   pager that indexes line and match offsets in bytes and clips by terminal display width.
@@ -472,11 +472,23 @@ steps (only step 7 uses more than one thread):
 8. Format (`engine::FormatResult`): `table`, `csv` or `json` output on stdout, built from one canonical value
    formatter. With `--timing`, the elapsed seconds are the last line on stderr.
 
-`antb1 explain` stops after step 5 and prints the optimized logical plan. `antb1 explain --analyze` builds the physical
-plan with a profile root (`exec::ProfileNode`; each operator wrapped in `exec::ProfiledOperator`, a part pipeline
-profiled once per part into the same nodes), runs it, drops the rows and prints the profile
-(`engine::FormatProfile`, [ADR 0015](adr/0015-query-profiles.md)). Any error travels up as an
-`arrow::Status`, and `cli` maps it to an exit code (see [the SQL subset](sql-subset.md#exit-codes)).
+`antb1 explain` stops after step 5 with the optimized logical plan. `--physical` builds the operator tree
+in step 6 without running it. `--analyze` runs the tree with a profile root (`exec::ProfileNode`) and drops
+the result rows. Each operator has an `exec::ProfiledOperator` wrapper. Each part of a pipeline contributes
+to the same profile nodes ([ADR 0015](adr/0015-query-profiles.md)).
+
+The one-shot CLI and the workspace use `engine::Session::ExplainJson(sql, mode, trace, addresses)`. The mode is
+`engine::ExplainMode::kLogical`, `kPhysical` or `kAnalyze`. On success the session returns an owning
+`antb1::Json` document. `engine::FormatPlan(document, format)` renders that tree for `ProfileFormat::kText`
+(the default) or serializes it directly for `ProfileFormat::kJson`. Both formats end with a newline.
+Callers can render both from one document without running the statement twice. The existing `Session::Explain`,
+`Session::ExplainPhysical`, `Session::ExplainAnalyze`, `FormatPhysicalPlan` and `FormatProfile` APIs remain available.
+
+The [physical and analyzed documents](sql-subset.md#explain-formats) put each `HashBuild` under its join
+in left-to-right input order. A pipeline consumer can prepare that build elsewhere. The engine computes
+`time_ns`, `self_time_ns` and `has_timed_inputs` from the execution profile before rendering the tree.
+Any error travels up as an `arrow::Status`, and `cli` maps it to an exit code
+(see [the SQL subset](sql-subset.md#exit-codes)).
 
 ## Execution
 

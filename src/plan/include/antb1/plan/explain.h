@@ -2,9 +2,19 @@
 
 #include <string>
 
+#include "antb1/common/json.h"
 #include "antb1/plan/logical_plan.h"
 
 namespace antb1::plan {
+
+// Owns the output line and a tree of nodes with name, detail, optional notes and ordered inputs.
+// Each notes array holds plain strings in display order. The text renderer adds brackets.
+// The plan field is null for a missing root. Requested addresses identify each occurrence or
+// read "unavailable" when the occurrence has no selector.
+Json ExplainJson(const LogicalPlan& plan, bool addresses = false);
+
+// Render a document produced by ExplainJson, including the final newline.
+std::string LogicalPlanText(const Json& document);
 
 // Deterministic text rendering of a logical plan (`antb1 explain` and the EXPLAIN tests): an
 // "Output:" line with the result columns, then one line per node, root first. Each input is the

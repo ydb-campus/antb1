@@ -361,6 +361,42 @@ TEST(FormatResultTest, JsonCopiesWellFormedUtf8) {
   }
 }
 
+TEST(FormatProfileTest, RendersAnOwnedDocumentAfterTheProfileIsReleased) {
+  QueryProfile profile{.output = "Output: x:BIGINT", .root = std::make_shared<exec::ProfileNode>()};
+  profile.root->set_name("Scan");
+  profile.root->set_detail("Scan table=t");
+  profile.root->Max("peak", exec::MetricUnit::kBytes, 64);
+  profile.root->Max("estimated_rows", exec::MetricUnit::kCount, 200);
+  const auto document = ProfileJson(profile);
+  profile = {};
+  EXPECT_EQ(FormatPlan(document, ProfileFormat::kJson), document.Dump() + '\n');
+  EXPECT_EQ(document.at("plan").at("metrics").at("estimated_rows").integer(), 200);
+  EXPECT_EQ(FormatPlan(document),
+            "Output: x:BIGINT\n"
+            "Total: time=0.000ms rows=0 peak_memory=0 bytes threads=1\n"
+            "Scan table=t  [rows=0 batches=0 time=0.000ms peak=64 bytes]\n");
+  EXPECT_TRUE(ProfileJson(profile).at("plan").is_null());
+  EXPECT_EQ(FormatProfile(profile, ProfileFormat::kText),
+            "\nTotal: time=0.000ms rows=0 peak_memory=0 bytes threads=1\n");
+}
+
+TEST(FormatProfileTest, UnitSuffixesOnCountsKeepTheirNamesAndDistinctKeys) {
+  auto root = std::make_shared<exec::ProfileNode>();
+  root->set_name("Scan");
+  root->Add("wait", exec::MetricUnit::kNanos, 1'000'000);
+  root->Add("wait_ns", exec::MetricUnit::kCount, 7);
+  root->Add("wait_ns_count", exec::MetricUnit::kCount, 8);
+  root->Add("peak_bytes", exec::MetricUnit::kCount, 9);
+  const auto document = ProfileJson(QueryProfile{.root = root});
+  const auto& metrics = document.at("plan").at("metrics");
+  EXPECT_EQ(metrics.at("wait_ns").integer(), 1'000'000);
+  EXPECT_EQ(metrics.at("wait_ns_count").integer(), 7);
+  EXPECT_EQ(metrics.at("wait_ns_count_count").integer(), 8);
+  EXPECT_EQ(metrics.at("peak_bytes_count").integer(), 9);
+  EXPECT_TRUE(
+      FormatPlan(document).contains("wait=1.000ms peak_bytes=9 wait_ns=7 wait_ns_count=8]"));
+}
+
 // A profile's metrics show in a fixed order, whatever order the threads recorded them in: a hash
 // join's probe (find, gather, residual, window_rows) and build (parts, skipped, part_time, wait,
 // lanes_tail, finish, null_keys, unique, direct) among the others, then the unknown ones by name;
@@ -590,6 +626,30 @@ TEST(FormatPhysicalPlanTest, DrawsStackedPipelineBuildsUnderTheirJoins) {
   exec::ProfileNode& right = *inner_build.Child(0);
   right.set_name("Scan");
   right.set_detail("Scan table=v source=memory columns=[k]");
+  root->AddTime(std::chrono::nanoseconds(100));
+  outer_build.AddTime(std::chrono::nanoseconds(20));
+  inner_build.AddTime(std::chrono::nanoseconds(30));
+  const auto dry = PhysicalPlanJson("Output: c:BIGINT", *root);
+  const auto analyzed = ProfileJson(QueryProfile{.output = "Output: c:BIGINT", .root = root});
+  for (const auto* document : {&dry, &analyzed}) {
+    const auto& inputs = document->at("plan").at("inputs").array();
+    ASSERT_EQ(inputs.size(), 1U);
+    EXPECT_EQ(inputs.front().at("name").text(), "HashJoin");
+    const auto& outer_inputs = inputs.front().at("inputs").array();
+    ASSERT_EQ(outer_inputs.size(), 2U);
+    EXPECT_EQ(outer_inputs.front().at("name").text(), "HashBuild");
+    EXPECT_EQ(outer_inputs.front().at("detail").text(), outer.detail());
+    EXPECT_EQ(outer_inputs.back().at("name").text(), "HashJoin");
+    const auto& inner_inputs = outer_inputs.back().at("inputs").array();
+    ASSERT_EQ(inner_inputs.size(), 2U);
+    EXPECT_EQ(inner_inputs.front().at("name").text(), "Scan");
+    EXPECT_EQ(inner_inputs.back().at("name").text(), "HashBuild");
+    EXPECT_EQ(inner_inputs.back().at("detail").text(), inner.detail());
+  }
+  // Both builds ran inside the aggregate, even though its only displayed child is per-part.
+  EXPECT_TRUE(analyzed.at("plan").at("has_timed_inputs").boolean());
+  EXPECT_EQ(analyzed.at("plan").at("self_time_ns").integer(), 50);
+  EXPECT_FALSE(dry.Dump().contains("time_ns"));
   EXPECT_EQ(FormatPhysicalPlan("Output: c:BIGINT", *root),
             "Output: c:BIGINT\n"
             "PartAggregate Aggregate COUNT(*)\n"
@@ -604,6 +664,29 @@ TEST(FormatPhysicalPlanTest, DrawsStackedPipelineBuildsUnderTheirJoins) {
   EXPECT_EQ(root->children()[0]->name(), "HashJoin");
   EXPECT_EQ(root->children()[1]->name(), "HashBuild");
   EXPECT_EQ(root->children()[2]->name(), "HashBuild");
+}
+
+TEST(FormatPhysicalPlanTest, FusedPeriodLookupClaimsItsBuildWithoutASeparateProbeScan) {
+  auto root = std::make_shared<exec::ProfileNode>();
+  root->set_name("PartAggregate");
+  auto* lookup = root->Child(0);
+  lookup->set_name("PeriodLookup");
+  lookup->set_detail("Join INNER build=right keys=[x.k = y.k]");
+  lookup->set_per_part(true);
+  auto* build = root->Child(1);
+  build->set_name("HashBuild");
+  build->set_detail(lookup->detail());
+  const auto dry = PhysicalPlanJson("Output:", *root);
+  const auto analyzed = ProfileJson(QueryProfile{.root = root});
+  for (const auto* document : {&dry, &analyzed}) {
+    const auto& inputs = document->at("plan").at("inputs").array();
+    ASSERT_EQ(inputs.size(), 1U);
+    EXPECT_EQ(inputs.front().at("name").text(), "PeriodLookup");
+    const auto& children = inputs.front().at("inputs").array();
+    ASSERT_EQ(children.size(), 1U);
+    EXPECT_EQ(children.front().at("name").text(), "HashBuild");
+  }
+  EXPECT_TRUE(FormatPlan(dry).contains("  └─HashBuild Join INNER build=right"));
 }
 
 // A join claims only the build at the front of the queue, and only when its detail matches. A

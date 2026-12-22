@@ -1831,8 +1831,47 @@ above it):
   keys use, and the other columns only for the rows of the result, when `LIMIT + OFFSET` is at most half of the row
   groups read ([ADR 0016](adr/0016-late-materialization.md)); `antb1 explain --analyze` shows `late=N columns`.
 
-`antb1 explain` prints the optimized plan: an `Output:` line with the result names and types, then one line per
-node from the root down. Each input is the next line, linked by `├─`, or `└─` when it is the last input. Under an
+### EXPLAIN formats
+
+With SQL supplied by `-c` or `-f`, every `antb1 explain` mode accepts `--format text` (the default) or
+`--format json`. The workspace shows the text view. Only `--analyze` executes the query.
+
+| Command | Plan | Fields on each JSON node |
+| --- | --- | --- |
+| `antb1 explain` | Optimized logical plan | `name`, `detail`, optional `notes`, optional `address` with `--addresses`, `inputs` |
+| `antb1 explain --physical` | Physical operators | `name`, `detail`, `per_part`, `inputs` |
+| `antb1 explain --analyze` | Physical operators with measurements | Physical fields plus `runs`, `rows`, `batches`, `time_ns`, `self_time_ns`, `has_timed_inputs` and `metrics` |
+
+JSON output is one object on stdout. Its `output` string contains the `Output:` line with result names and
+types. Start at `plan`, the root node, and follow each node's `inputs` array in order. A leaf has
+`"inputs":[]`. The boolean `per_part` identifies operators that run once per part. An analyzed document
+also has top-level `time_ns`, `rows`, `peak_memory_bytes` and `threads`. For [errors](#exit-codes), read stderr.
+When combining `--format json` with `--trace`, specify `--trace-out` for the trace.
+
+Logical nodes with annotations include a `notes` array of plain strings in display order. A shared
+aggregate can have both a sharing note and a placement note. The text renderer adds the spacing
+and brackets around each note. Nodes without annotations omit `notes`.
+
+**Change for JSON profile readers.** Previously, a part pipeline's `HashBuild` appeared under the
+operator that prepared it. Both physical and analyzed JSON now place it in the corresponding join's
+`inputs`, in the same order as the text tree. For `build=left` the build is the first input, and for
+`build=right` it follows the probe. A `PeriodLookup` can fuse the probe scan, leaving just the build
+in its `inputs` array.
+
+In `metrics`, keys ending in `_ns` measure nanoseconds and keys ending in `_bytes` measure bytes.
+Other values are counts. A count whose name already ends in `_ns`, `_bytes` or `_count` gets an extra
+`_count` suffix so its key stays distinct from a measurement.
+
+Every analyzed node now includes the boolean `has_timed_inputs`. It is true when the operator's timer
+covers at least one input on the same thread. The text view then shows `self`. To compute `self_time_ns`,
+the engine subtracts the time spent on those inputs from `time_ns`. Use this value directly in scripts.
+Subtracting the times of all displayed children can give a wrong answer because a pipeline can prepare
+a build outside the join or run parts on other threads.
+
+### Reading a logical plan
+
+In text mode, `antb1 explain` prints the `Output:` line followed by one line per node from the root down.
+Each input is the next line, linked by `├─`, or `└─` when it is the last input. Under an
 earlier input the gutter is a vertical bar followed by a space; under the last input it is two spaces, so every
 input lines up under its parent.
 Names that are not plain identifiers are
@@ -1925,8 +1964,9 @@ Project x, tag
 
 ### `explain --addresses`
 
-`antb1 explain --addresses` appends a private structural address to each logical plan node. It shows
-`[address=unavailable]` when the node lacks a portable identity or an unambiguous selector.
+`antb1 explain --addresses` adds a private structural address to each logical plan node. JSON stores it
+in the `address` field. Text shows `[address=unavailable]` when the node lacks a portable identity or
+an unambiguous selector.
 Use this flag with logical EXPLAIN only. See [matching nodes across runs](planner-tracing.md#match-a-logical-node-across-runs)
 for the corresponding full-detail trace field and duplicate subtree selectors.
 
@@ -2062,8 +2102,8 @@ It shows what no logical plan holds, because the physical planner is what decide
   `PartGroupingSets`, `PartTopN`), and each hash join split into its `HashJoin` probe and the `HashBuild` drawn
   under that `HashJoin`. The left input is printed first: the `HashBuild` before the probe when the join builds
   on the left, and the probe before the `HashBuild` when it builds on the right. A part pipeline still prepares
-  the build on the operator that runs the pipeline. `--analyze` draws the same tree. The JSON profile still lists each
-  `HashBuild` among the inputs of the operator that prepares it. No part pipeline goes through a `UnionAll`,
+  the build on the operator that runs the pipeline. The same ordering applies to `--analyze` and both
+  [EXPLAIN formats](#explain-formats). No part pipeline goes through a `UnionAll`,
   so each of its inputs runs its own parts and one thread reads the union (ADR 0036).
 - `ParallelDecimalAverage` for a single global `AVG` of a checked decimal arithmetic expression
   over `UNION ALL`. Compute workers can sum and count each batch. The reader merges these partials
@@ -2109,7 +2149,7 @@ with none of them beside it is a filter the run declined.
 
 `antb1 explain --analyze` runs the query, drops its rows, and prints the physical plan with what each operator did
 ([ADR 0015](adr/0015-query-profiles.md)). It takes `--threads`, `--batch-size`, `--memory-limit` and
-`--format text|json` (`--format` only with `--analyze`); its errors and exit codes are those of `antb1 query`.
+[`--format text|json`](#explain-formats). Its errors and exit codes are those of `antb1 query`.
 
 - The text starts with the `Output:` line and a `Total:` line (time, result rows, peak memory, threads).
 - Then comes one line per physical operator, root first, linked as EXPLAIN: its name, its logical node's EXPLAIN
@@ -2126,7 +2166,7 @@ with none of them beside it is a filter the run declined.
   - `HashJoin`, its probe, where the input it does not build on is read: in that input's part pipeline (per part),
     or over it when it is no part pipeline;
   - `HashBuild`, its build, drawn under its `HashJoin` on the left or the right so that the left input is first.
-    A part pipeline still prepares the build on the operator that runs the pipeline; only the text moves the line.
+    The operator running a part pipeline still prepares its build.
     Its input follows it, per part when it is a part pipeline. Its `rows` and `batches` are the rows its
     table holds and the table's chunks, and its time includes that of the builds its input probes, which come first.
     The rows it holds are those without a NULL in a key that compares `=` (a NULL-equal key's NULLs are held, as
@@ -2134,7 +2174,6 @@ with none of them beside it is a filter the run declined.
     with one too. When consecutive set operands share a completed lookup, only the `HashBuild` that
     prepared it records those rows, batches and table metrics. Each later `HashBuild` increments
     `reused_lookup_build` each time it takes the existing table, columns and scan filter.
-  - In the JSON, a `HashBuild` stays an entry of the `inputs` of the operator that prepares it.
 - Metrics:
   - `parts`, `skipped` (by statistics);
   - `composite_filter_tested` and `composite_filter_rejected` count eligible rows tested by a hashed join's
@@ -2648,6 +2687,8 @@ are not prerequisites for using the 2.0 oracle. Intentional differences are regi
   groups at a time, down to one, and a row group that runs out of memory next to others is read again alone.
 
 ## Output formats
+
+For plans and profiles, see [EXPLAIN formats](#explain-formats).
 
 `antb1 query --format table|csv|json` (default `table`). Every format renders values with the same canonical
 formatter:

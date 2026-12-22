@@ -484,28 +484,34 @@ arrow::Result<QueryResult> Session::Execute(std::string_view sql,
 
 arrow::Result<std::string> Session::Explain(std::string_view sql, plan::PlannerTrace* trace,
                                             bool addresses) {
-  knob_report_ = {};
-  return Traced(*this, trace, [&](Statement statement) -> arrow::Result<std::string> {
-    plan::LogicalPlan fallback;
-    plan::KnobContext knobs{.settings = knobs_, .report = knob_report_};
-    const auto options = BindOptionsOf(options_, memory_.get(), trace, knobs);
-    ARROW_ASSIGN_OR_RAISE(auto logical,
-                          ParseAndBind(sql, statement.catalog, options, nullptr, &fallback));
-    RetainPlanning(knob_report_, knobs.attempt);
-    ARROW_RETURN_NOT_OK(CheckKnobs(knob_report_, options_.knobs_strict));
-    return plan::Explain(logical, addresses);
-  });
+  ARROW_ASSIGN_OR_RAISE(auto document, ExplainJson(sql, ExplainMode::kLogical, trace, addresses));
+  return FormatPlan(document);
 }
 
 arrow::Result<std::string> Session::ExplainPhysical(std::string_view sql,
                                                     plan::PlannerTrace* trace) {
+  ARROW_ASSIGN_OR_RAISE(auto document, ExplainJson(sql, ExplainMode::kPhysical, trace));
+  return FormatPlan(document);
+}
+
+arrow::Result<Json> Session::ExplainJson(std::string_view sql, ExplainMode mode,
+                                         plan::PlannerTrace* trace, bool addresses) {
+  if (mode == ExplainMode::kAnalyze) {
+    ARROW_ASSIGN_OR_RAISE(auto profile, ExplainAnalyze(sql, trace));
+    return ProfileJson(profile);
+  }
   knob_report_ = {};
-  return Traced(*this, trace, [&](Statement statement) -> arrow::Result<std::string> {
+  return Traced(*this, trace, [&](Statement statement) -> arrow::Result<Json> {
     plan::LogicalPlan fallback;
     plan::KnobContext knobs{.settings = knobs_, .report = knob_report_};
     const auto options = BindOptionsOf(options_, memory_.get(), trace, knobs);
     ARROW_ASSIGN_OR_RAISE(auto logical,
                           ParseAndBind(sql, statement.catalog, options, nullptr, &fallback));
+    if (mode == ExplainMode::kLogical) {
+      RetainPlanning(knob_report_, knobs.attempt);
+      ARROW_RETURN_NOT_OK(CheckKnobs(knob_report_, options_.knobs_strict));
+      return plan::ExplainJson(logical, addresses);
+    }
     exec::ProfileNode root(ProfileDecisions(trace),
                            trace ? trace->selected_rule() : std::string_view{});
     // The operator tree is built and dropped: it is the plan-time build of the plan
@@ -514,12 +520,12 @@ arrow::Result<std::string> Session::ExplainPhysical(std::string_view sql,
     // buffer.
     ARROW_ASSIGN_OR_RAISE(const std::unique_ptr<exec::Operator> op,
                           PreparePhysical(logical, &root, trace));
-    if (root.choices() != nullptr) {
+    if (trace != nullptr && root.choices() != nullptr) {
       OperatorTrace(*trace).Planned(root);
     }
     RetainPlanning(knob_report_, knobs.attempt);
     ARROW_RETURN_NOT_OK(CheckKnobs(knob_report_, options_.knobs_strict));
-    return FormatPhysicalPlan(plan::ExplainOutput(logical), root);
+    return PhysicalPlanJson(plan::ExplainOutput(logical), root);
   });
 }
 
