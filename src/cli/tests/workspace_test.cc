@@ -127,6 +127,21 @@ TEST(Editor, UndoHistoryIsBounded) {
   EXPECT_EQ(editor.text(), "x");
 }
 
+TEST(Workspace, PaneTitlesKeepTheirColumnsWhenFocusMoves) {
+  Workspace workspace("");
+  const auto draw = [&] { return workspace.Draw(kWide, false).frame.Render(); };
+  const auto sql = draw();
+  EXPECT_TRUE(sql.contains("\033[2;26H\033[7m> SQL "));
+  EXPECT_TRUE(sql.contains("\033[17;26H\033[1m  Results "));
+  ASSERT_TRUE(workspace.Handle({.key = Key::kTab}, kWide));
+  const auto results = draw();
+  EXPECT_TRUE(results.contains("\033[2;26H\033[1m  SQL "));
+  EXPECT_TRUE(results.contains("\033[17;26H\033[7m> Results "));
+  EXPECT_TRUE(results.contains("\033[2;2H\033[1m  Schema "));
+  ASSERT_TRUE(workspace.Handle({.key = Key::kTab}, kWide));
+  EXPECT_TRUE(draw().contains("\033[2;2H\033[7m> Schema "));
+}
+
 TEST(Workspace, HelpFocusAndMaximizationKeepTheBuffer) {
   Workspace workspace("select");
   const auto draw = [&] { return workspace.Draw(kWide, true).frame.Render(); };

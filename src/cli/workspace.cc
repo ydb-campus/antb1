@@ -499,7 +499,7 @@ Screen Workspace::DrawContent(Size size, bool color) {
       rule += "─";
     }
     Put(frame, row, column, rule, Style::kMuted);
-    Put(frame, row, column + 1, std::format("{}{} ", active ? "> " : " ", title),
+    Put(frame, row, column + 1, std::format("{} {} ", active ? '>' : ' ', title),
         active ? Style::kFocus : Style::kAccent);
   };
   if (schema) {
