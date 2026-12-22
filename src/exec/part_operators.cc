@@ -597,10 +597,11 @@ constexpr KeyTableOptions kLocalFixedKeys{.kind = KeyTableKind::kFixed, .estimat
 arrow::Result<std::unique_ptr<GroupTable>> MakePartTable(
     const std::vector<plan::BoundColumn>& keys, const std::vector<plan::AggregateCall>& calls,
     int width, arrow::MemoryPool* pool, MemoryBudget* budget, bool first_keys,
-    LocalGroupLayout layout, ProfileNode* profile) {
+    LocalGroupLayout layout, ProfileNode* profile, bool first_seen_order = false) {
   if (layout == LocalGroupLayout::kAdaptive) {
     return GroupTable::Make(keys, calls, width, pool, budget, first_keys, GroupTable::kPartitions,
-                            {.estimate = false}, GroupTableMode::kSeparate, profile);
+                            {.estimate = false, .first_seen_order = first_seen_order},
+                            GroupTableMode::kSeparate, profile);
   }
   return GroupTable::MakeLocal(keys, calls, width, pool, budget, first_keys,
                                GroupTable::kPartitions, kLocalFixedKeys);
@@ -608,12 +609,13 @@ arrow::Result<std::unique_ptr<GroupTable>> MakePartTable(
 
 // The scheduler may discard finished parts and replay them after an earlier allocation fails.
 // Count rows, groups and layouts when Next() hands the accepted result to its consumer.
-void RecordGroupCounts(ProfileNode& profile, const PartGroups& part, LocalGroupLayout layout) {
+void RecordGroupCounts(ProfileNode& profile, const PartGroups& part, LocalGroupLayout layout,
+                       int64_t routed_parts = 1) {
   profile.Add("local_rows", MetricUnit::kCount, part.local_rows);
   const auto groups = part.partitioned ? part.partitioned->num_groups() : part.table->num_groups();
   profile.Add("local_groups", MetricUnit::kCount, Narrow<int64_t>(groups));
   if (part.raw_rows > 0) {
-    profile.Add("raw_parts", MetricUnit::kCount, 1);
+    profile.Add("raw_parts", MetricUnit::kCount, routed_parts);
     profile.Add("raw_rows", MetricUnit::kCount, part.raw_rows);
   }
   if (layout != LocalGroupLayout::kAdaptive) {
@@ -635,6 +637,12 @@ constexpr int64_t kGroupPartsPerTask = 32;
 constexpr int64_t kCompositeStringPartsPerTask = 16;
 constexpr int64_t kMinGroupSampleParts = 4;
 constexpr int64_t kGroupSampleRows = 4096;
+
+// Use fixed part boundaries for routing: Arrow can number new groups differently
+// when the same keys arrive in different batches.
+constexpr int64_t kRoutingSampleParts = 16;
+constexpr int64_t kRoutedPartsPerTask = 2;
+constexpr int64_t kRoutingCheckInterval = 32;
 
 bool ReducesGroups(int64_t remaining, int64_t original) {
   return original > 0 && Int128{4} * remaining <= Int128{3} * original;
@@ -734,7 +742,7 @@ arrow::Result<PartGrouper> PartGrouper::Make(const std::vector<plan::BoundColumn
                                              const std::vector<plan::AggregateCall>& aggregates,
                                              int input_width, const ExecContext& part_ctx,
                                              LocalGroupLayout layout, const RoutedSums* routed_sums,
-                                             ProfileNode* profile) {
+                                             ProfileNode* profile, bool first_seen_order) {
   PartGrouper grouper;
   grouper.layout_ = layout;
   grouper.pool_ = part_ctx.pool;
@@ -768,8 +776,8 @@ arrow::Result<PartGrouper> PartGrouper::Make(const std::vector<plan::BoundColumn
   ARROW_ASSIGN_OR_RAISE(
       grouper.groups_->table,
       GroupTable::Make(keys, aggregates, input_width, part_ctx.pool, part_ctx.budget,
-                       PartKeepsFirstKeys(keys), GroupTable::kPartitions, {},
-                       GroupTableMode::kSeparate, profile));
+                       PartKeepsFirstKeys(keys), GroupTable::kPartitions,
+                       {.first_seen_order = first_seen_order}, GroupTableMode::kSeparate, profile));
   grouper.decide_after_ = std::min<int64_t>(kRouteDecisionRows, part_ctx.batch_size);
   grouper.decided_ = !MayRouteRows(keys, aggregates);
   if (profile != nullptr && profile->choices() != nullptr) {
@@ -782,6 +790,15 @@ arrow::Result<PartGrouper> PartGrouper::Make(const std::vector<plan::BoundColumn
                  {"sample_rows", grouper.decide_after_}});
   }
   return grouper;
+}
+
+void PartGrouper::DecideRouting(bool route) {
+  ANTB1_CHECK(!(route && decided_));
+  decided_ = true;
+  route_ = route;
+  if (route) {
+    groups_->rows.resize(GroupTable::kPartitions);
+  }
 }
 
 arrow::Status PartGrouper::Add(const Batch& batch, ProfileNode* profile) {
@@ -838,11 +855,7 @@ arrow::Status PartGrouper::Add(const arrow::RecordBatch& rows, ProfileNode* prof
   // waits for enough rows (a selective filter can leave a batch a few rows, which never reduce),
   // and is made once, from the part's data alone.
   if (!decided_ && groups_->local_rows >= decide_after_) {
-    decided_ = true;
-    if (int64_t{table.num_groups()} * 4 > groups_->local_rows) {
-      route_ = true;
-      groups_->rows.resize(GroupTable::kPartitions);
-    }
+    DecideRouting(int64_t{table.num_groups()} * 4 > groups_->local_rows);
     TraceChoice(profile, "runtime", "raw_groups",
                 route_ ? plan::TraceOutcome::kApplied : plan::TraceOutcome::kRejected,
                 route_ ? "low_reduction" : "local_reduction",
@@ -881,6 +894,57 @@ arrow::Result<std::shared_ptr<PartGroups>> PartGrouper::Finish(ProfileNode* prof
 }
 
 namespace {
+
+// A filtered part can end before the per-part sample fills. Amortize each split
+// and the lane updates across a pair, retaining at most eight input batches.
+// The scheduler can replay this task one part at a time before any lane sees it.
+arrow::Result<int64_t> RouteShortParts(PartGrouper& grouper, const PartPipeline& pipeline,
+                                       const ExecContext& ctx, int64_t begin, int64_t end,
+                                       const std::atomic<bool>& stop, PartReads& reads,
+                                       ProfileNode* profile) {
+  grouper.DecideRouting(true);
+  arrow::RecordBatchVector pending;
+  int64_t rows = 0;
+  const auto flush = [&] -> arrow::Status {
+    if (pending.size() == 1) {
+      ARROW_RETURN_NOT_OK(grouper.Add(*pending.front(), profile));
+    } else if (!pending.empty()) {
+      ARROW_ASSIGN_OR_RAISE(auto combined, arrow::ConcatenateRecordBatches(pending, ctx.pool));
+      ARROW_RETURN_NOT_OK(grouper.Add(*combined, profile));
+    }
+    rows = 0;
+    pending.clear();
+    return arrow::Status::OK();
+  };
+  int64_t nonempty = 0;
+  for (int64_t part = begin; part < end; ++part) {
+    bool found = false;
+    ARROW_RETURN_NOT_OK(
+        RunPart(pipeline, part, ctx, stop, reads, [&](const Batch& batch) -> arrow::Result<bool> {
+          // Variable-width offsets can overflow across batches. A fixed-width all-NULL
+          // array may omit its values buffer, which concatenation needs for every row.
+          for (const auto& column : batch.data->columns()) {
+            if (!arrow::is_fixed_width(column->type_id()) || LacksValues(*column->data())) {
+              return arrow::Status::CapacityError("group routing needs fixed-width values buffers");
+            }
+          }
+          found = true;
+          ARROW_ASSIGN_OR_RAISE(auto data, Materialize(batch, ctx.pool));
+          if (data->num_rows() > kRouteDecisionRows - rows) {
+            ARROW_RETURN_NOT_OK(flush());
+          }
+          rows += data->num_rows();
+          pending.push_back(std::move(data));
+          if (rows >= kRouteDecisionRows || pending.size() == 8) {
+            ARROW_RETURN_NOT_OK(flush());
+          }
+          return true;
+        }));
+    nonempty += found ? 1 : 0;
+  }
+  ARROW_RETURN_NOT_OK(flush());
+  return nonempty;
+}
 
 // Every lookup match belongs to exactly one reader. Keep the original row order within
 // each part, including duplicate matches to a fact row.
@@ -963,7 +1027,6 @@ arrow::Status PartGroupAggregateOperator::Open(ExecContext& ctx) {
   }
   // Measure ordinary per-part grouping in parallel before committing to larger tasks.
   const auto workers = Narrow<int64_t>(threads_);
-  const auto sample_parts = std::max(kMinGroupSampleParts, workers);
   const bool composite_strings =
       keys_.size() > 1 && (encoded_string_keys_ || std::ranges::any_of(keys_, [](const auto& key) {
                              return key.type == plan::LogicalType::kVarchar;
@@ -971,17 +1034,31 @@ arrow::Status PartGroupAggregateOperator::Open(ExecContext& ctx) {
   group_parts_per_task_ = composite_strings ? kCompositeStringPartsPerTask : kGroupPartsPerTask;
   const bool enabled = ctx.multi_part_grouping_used != nullptr;
   const bool pressure = enabled && ctx.budget != nullptr && ctx.budget->under_pressure();
-  const bool sample =
-      enabled && !pressure && (num_parts_ - sample_parts) / group_parts_per_task_ >= 4 * workers &&
+  const bool eligible =
       layout_ == LocalGroupLayout::kAdaptive && !top_n_ && !routing_key_ && !routed_sums_ &&
       domain_predicates_.empty() && ctx.join_filter == CombinedJoinFilter::kOrdinary &&
       !ctx.require_unique_join_build && CanGroupMultipleParts(aggregates_, composite_strings);
+  // Local and final tables must agree on first-seen order even on a retry
+  // with speculation disabled. Pressure can change where routing stops.
+  can_route_pairs_ = eligible && !composite_strings && keys_.size() == 2 &&
+                     num_parts_ >= 2 * kRoutingSampleParts && ctx.batch_size >= kGroupSampleRows &&
+                     MayRouteRows(keys_, aggregates_) &&
+                     std::ranges::all_of(keys_, [](const auto& key) {
+                       return plan::IsInteger(key.type) || key.type == plan::LogicalType::kDate;
+                     });
+  const auto sample_parts =
+      can_route_pairs_ ? kRoutingSampleParts : std::max(kMinGroupSampleParts, workers);
+  sample_combining_ =
+      eligible && (num_parts_ - sample_parts) / group_parts_per_task_ >= 4 * workers;
+  const bool sample = enabled && !pressure && (sample_combining_ || can_route_pairs_);
   if (profile() != nullptr && profile()->choices() != nullptr) {
     std::string_view reason = "sample";
     if (!enabled) {
       reason = "speculation_disabled";
     } else if (pressure) {
       reason = "pressure";
+    } else if (can_route_pairs_) {
+      reason = "sample_routing";
     } else if ((num_parts_ - sample_parts) / group_parts_per_task_ < 4 * workers) {
       reason = "few_parts";
     } else if (layout_ != LocalGroupLayout::kAdaptive || top_n_ || routing_key_ || routed_sums_) {
@@ -1006,13 +1083,13 @@ arrow::Status PartGroupAggregateOperator::Open(ExecContext& ctx) {
                  aggregates = aggregates_, width = input_width_, profile = profile(),
                  layout = layout_, routing_key = routing_key_, routed_sums = routed_sums_,
                  defer_distinct = handoff_ != nullptr && layout_ == LocalGroupLayout::kPartitioned,
-                 predicates = domain_predicates_](int64_t begin, int64_t end,
-                                                  const std::atomic<bool>& stop,
-                                                  PartReads& reads) -> arrow::Result<PartTable> {
+                 ordered = can_route_pairs_, predicates = domain_predicates_](
+                    int64_t begin, int64_t end, bool route, const std::atomic<bool>& stop,
+                    PartReads& reads) -> arrow::Result<PartTable> {
     const ProfileTimer part_time(profile, "part_time");
-    ARROW_ASSIGN_OR_RAISE(
-        PartGrouper grouper,
-        PartGrouper::Make(keys, aggregates, width, part_ctx, layout, routed_sums.get(), profile));
+    ARROW_ASSIGN_OR_RAISE(PartGrouper grouper,
+                          PartGrouper::Make(keys, aggregates, width, part_ctx, layout,
+                                            routed_sums.get(), profile, ordered));
     if (defer_distinct) {
       grouper.AllowDeferredDistinct();
     }
@@ -1020,9 +1097,12 @@ arrow::Status PartGroupAggregateOperator::Open(ExecContext& ctx) {
       grouper.SetRoutingKey(routing_key);
     }
     PartTable result;
-    if (predicates.empty()) {
+    if (route) {
+      ARROW_ASSIGN_OR_RAISE(result.routed_parts, RouteShortParts(grouper, *pipeline, part_ctx,
+                                                                 begin, end, stop, reads, profile));
+    } else if (predicates.empty()) {
       if (end - begin > 1) {
-        grouper.KeepGroupingLocally();
+        grouper.DecideRouting(false);
         TraceChoice(profile, "runtime", "raw_groups", plan::TraceOutcome::kSkipped,
                     "multi_part_task", {{"parts", end - begin}});
       }
@@ -1061,16 +1141,18 @@ arrow::Status PartGroupAggregateOperator::Open(ExecContext& ctx) {
 }
 
 void PartGroupAggregateOperator::ScheduleGroupTasks(int64_t begin, int64_t end,
-                                                    int64_t parts_per_task) {
+                                                    int64_t parts_per_task, bool route) {
   const auto count = end - begin;
   const auto tasks = (count / parts_per_task) + (count % parts_per_task != 0 ? 1 : 0);
   // Close stops the scheduler before releasing the task and its scan context.
-  auto run = [this, begin, end, parts_per_task](int64_t index, const std::atomic<bool>& stop,
-                                                PartReads& reads) {
+  auto run = [this, begin, end, parts_per_task, route](int64_t index, const std::atomic<bool>& stop,
+                                                       PartReads& reads) {
     const auto start = begin + (index * parts_per_task);
-    return group_task_(start, start + std::min(parts_per_task, end - start), stop, reads);
+    // Periodically group a whole pair locally to detect a change in key repetition.
+    const bool direct = route && (index + 1) % kRoutingCheckInterval != 0;
+    return group_task_(start, start + std::min(parts_per_task, end - start), direct, stop, reads);
   };
-  const auto scans = parts_per_task == 1 ? window_ : Narrow<int64_t>(threads_);
+  const auto scans = parts_per_task == 1 || route ? window_ : Narrow<int64_t>(threads_);
   scheduler_ = std::make_unique<PartScheduler<PartTable>>(tasks, std::move(run), executor_, scans,
                                                           budget_, knob_reads_);
   scheduler_->set_profile(profile());
@@ -1102,9 +1184,11 @@ arrow::Status PartGroupAggregateOperator::Merge() {
   int64_t sample_groups = 0;
   bool sample_routed = false;
   bool sampling = sample_parts_ != 0;
-  const auto schedule = [&](int64_t new_stride) {
+  bool routing = false;
+  const auto schedule = [&](int64_t new_stride, bool route = false) {
     stride = new_stride;
-    ScheduleGroupTasks(next_part, num_parts_, stride);
+    routing = route;
+    ScheduleGroupTasks(next_part, num_parts_, stride, route);
     scheduler_->set_before_retry(before_retry);
   };
   const auto finish_lanes = [&] -> arrow::Status {
@@ -1162,8 +1246,12 @@ arrow::Status PartGroupAggregateOperator::Merge() {
       // The first part's group count estimates the number of per-part groups across this task.
       // Also reject nearly unique tasks outright, including ones whose first part is atypical.
       const int64_t estimated_groups = int64_t{part->first_part_groups} * task_parts;
-      if (!ReducesGroups(part_local_groups, part_local_rows) ||
-          (estimated_groups > 0 && !ReducesGroups(part_local_groups, estimated_groups))) {
+      const bool reduces = ReducesGroups(part_local_groups, part_local_rows);
+      const bool downgrade =
+          routing ? reduces
+                  : !reduces || (estimated_groups > 0 &&
+                                 !ReducesGroups(part_local_groups, estimated_groups));
+      if (downgrade) {
         TraceChoice(profile(), "runtime", "group_tasks", plan::TraceOutcome::kRejected,
                     "task_reduction",
                     {{"first_part", next_part},
@@ -1179,7 +1267,7 @@ arrow::Status PartGroupAggregateOperator::Merge() {
     }
     staged.Commit(knob_reads_);
     if (profile() != nullptr) {
-      RecordGroupCounts(*profile(), *part->first, layout_);
+      RecordGroupCounts(*profile(), *part->first, layout_, part->routed_parts);
     }
     const std::size_t per_domain =
         part->first->partitioned ? GroupTable::kPartitions : part->first->table->num_partitions();
@@ -1192,9 +1280,9 @@ arrow::Status PartGroupAggregateOperator::Merge() {
     if (lanes == nullptr) {
       tables_.reserve(partitions);
       for (std::size_t p = 0; p < partitions; ++p) {
-        ARROW_ASSIGN_OR_RAISE(auto table,
-                              MakePartTable(keys_, aggregates_, input_width_, pool_, budget_,
-                                            /*first_keys=*/true, layout_, profile()));
+        ARROW_ASSIGN_OR_RAISE(
+            auto table, MakePartTable(keys_, aggregates_, input_width_, pool_, budget_,
+                                      /*first_keys=*/true, layout_, profile(), can_route_pairs_));
         tables_.push_back(std::move(table));
       }
       reset_lanes(window_);
@@ -1258,8 +1346,15 @@ arrow::Status PartGroupAggregateOperator::Merge() {
         continue;
       }
       sampling = false;
+      // Check both local and cross-part reduction. Distinct keys within each part
+      // can still repeat across parts, in which case combining sums is cheaper.
+      const bool short_parts = can_route_pairs_ &&
+                               sample_rows >= sample_parts_ * kGroupSampleRows &&
+                               sample_rows < sample_parts_ * kRouteDecisionRows &&
+                               Int128{sample_groups} * 10 >= Int128{sample_rows} * 9;
       int64_t merged = 0;
-      if (!sample_routed && sample_rows >= kGroupSampleRows && !under_pressure()) {
+      if ((sample_combining_ || short_parts) && !sample_routed && sample_rows >= kGroupSampleRows &&
+          !under_pressure()) {
         ARROW_RETURN_NOT_OK(finish_lanes());
         for (const auto& table : tables_) {
           merged += table->num_groups();
@@ -1270,14 +1365,30 @@ arrow::Status PartGroupAggregateOperator::Merge() {
         profile()->Add("group_sample_local_groups", MetricUnit::kCount, sample_groups);
         profile()->Add("group_sample_groups", MetricUnit::kCount, merged);
       }
-      const bool combine = merged > 0 && ReducesGroups(merged, sample_groups) && !under_pressure();
+      const bool reduces = merged > 0 && ReducesGroups(merged, sample_groups);
+      if (short_parts && merged > 0 && !reduces && !under_pressure()) {
+        TraceChoice(profile(), "runtime", "group_tasks", plan::TraceOutcome::kApplied,
+                    "route_pairs",
+                    {{"rows", sample_rows},
+                     {"groups", sample_groups},
+                     {"merged", merged},
+                     {"task_parts", kRoutedPartsPerTask}});
+        multi_part_grouping_used_->store(true, std::memory_order_relaxed);
+        schedule(kRoutedPartsPerTask, true);
+        continue;
+      }
+      const bool combine = sample_combining_ && reduces && !under_pressure();
       if (profile() != nullptr && profile()->choices() != nullptr) {
         std::string_view reason = "combine";
         if (sample_routed) {
           reason = "raw_rows";
         } else if (sample_rows < kGroupSampleRows) {
           reason = "short_sample";
-        } else if (merged > 0 && !ReducesGroups(merged, sample_groups)) {
+        } else if (!sample_combining_ && !short_parts) {
+          reason = "routing_declined";
+        } else if (!sample_combining_ && reduces) {
+          reason = "few_parts";
+        } else if (merged > 0 && !reduces) {
           reason = "low_reduction";
         } else if (!combine) {
           reason = "pressure";

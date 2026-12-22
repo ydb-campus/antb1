@@ -199,7 +199,8 @@ enum class LocalGroupLayout { kAdaptive, kSingle, kPartitioned, kCardinality };
 
 // Makes the PartGroups of one task, batch by batch. An ordinary task covers one part.
 // An ordinary task that does not reduce its first batch enough can route its remaining rows
-// to the partitions (MayRouteRows). Multi-part tasks aggregate all their rows locally.
+// to the partitions (MayRouteRows). A task combining partial sums groups everything locally.
+// A task routing two short parts together skips local grouping from the start.
 class PartGrouper {
  public:
   static arrow::Result<PartGrouper> Make(const std::vector<plan::BoundColumn>& keys,
@@ -207,9 +208,10 @@ class PartGrouper {
                                          int input_width, const ExecContext& part_ctx,
                                          LocalGroupLayout layout = LocalGroupLayout::kAdaptive,
                                          const RoutedSums* routed_sums = nullptr,
-                                         ProfileNode* profile = nullptr);
+                                         ProfileNode* profile = nullptr,
+                                         bool first_seen_order = false);
   void SetRoutingKey(std::optional<std::size_t> key) { groups_->table->set_routing_key(key); }
-  void KeepGroupingLocally() { decided_ = true; }
+  void DecideRouting(bool route);
   void AllowDeferredDistinct() {
     ANTB1_CHECK(groups_->partitioned != nullptr);
     groups_->partitioned->AllowDeferredDistinct();
@@ -288,11 +290,12 @@ class PartGroupAggregateOperator final : public PartSink {
     // same grouping order and the same per-part subtotals as in its standalone aggregation.
     std::shared_ptr<PartGroups> second;
     std::uint32_t first_part_groups = 0;
+    int64_t routed_parts = 1;  // counted only for tasks with routed rows
   };
 
   using GroupTask = std::function<arrow::Result<PartTable>(
-      int64_t begin, int64_t end, const std::atomic<bool>& stop, PartReads& reads)>;
-  void ScheduleGroupTasks(int64_t begin, int64_t end, int64_t parts_per_task);
+      int64_t begin, int64_t end, bool route, const std::atomic<bool>& stop, PartReads& reads)>;
+  void ScheduleGroupTasks(int64_t begin, int64_t end, int64_t parts_per_task, bool route = false);
 
   std::shared_ptr<const PartPipeline> pipeline_;
   int64_t num_parts_;
@@ -320,6 +323,8 @@ class PartGroupAggregateOperator final : public PartSink {
   std::size_t next_chunk_ = 0;  // and its next batch
   std::size_t built_ = 0;       // the partitions whose rows are built
   int64_t sample_parts_ = 0;
+  bool can_route_pairs_ = false;
+  bool sample_combining_ = false;
   int64_t group_parts_per_task_ = 1;
   std::atomic<bool>* multi_part_grouping_used_ = nullptr;
   PartReads* knob_reads_ = nullptr;

@@ -4105,6 +4105,133 @@ void CheckGroupScanLookahead(arrow::internal::Executor* executor) {
   EXPECT_EQ(MetricValue(profile, "wide_scan_parts"), 0);
 }
 
+// Each part ends before the ordinary per-part routing decision. In the nearly unique
+// case, later parts both add to existing sums and introduce new groups.
+void CheckSmallPartRouting(arrow::internal::Executor* executor) {
+  constexpr int64_t kRows = 4096;
+  const auto schema =
+      arrow::schema({arrow::field("a", arrow::int64()), arrow::field("b", arrow::int64()),
+                     arrow::field("v", arrow::int64())});
+  const std::vector<plan::BoundColumn> keys{Column(0, "a", LogicalType::kBigInt),
+                                            Column(1, "b", LogicalType::kBigInt)};
+  const std::vector<plan::AggregateCall> sums{{.kind = plan::AggKind::kSum,
+                                               .arg = Column(2, "v", LogicalType::kBigInt),
+                                               .type = LogicalType::kHugeInt}};
+  const auto output = GroupAggregateSchema(keys, sums);
+  const auto batch = [&](int64_t offset, bool distinct) {
+    std::vector<std::optional<int64_t>> a;
+    std::vector<std::optional<int64_t>> b;
+    std::vector<std::optional<int64_t>> v;
+    for (int64_t row = 0; row < kRows; ++row) {
+      a.emplace_back(row % 16);
+      b.emplace_back(distinct ? offset + (row / 16) : 0);
+      v.emplace_back(row - 1000);
+    }
+    a.back() = 0;  // duplicate a key within each part
+    b.front() = std::nullopt;
+    v.front() = std::nullopt;
+    return arrow::RecordBatch::Make(schema, kRows, {Int64s(a), Int64s(b), Int64s(v)});
+  };
+  arrow::RecordBatchVector sample;
+  for (int64_t part = 0; part < 16; ++part) {
+    sample.push_back(batch(part * (kRows / 16), true));
+  }
+  const auto first = sample.front();
+  const auto second = batch(kRows + (kRows / 32), true);
+  const auto dense = batch(0, false);
+  auto bitmap = arrow::AllocateBitmap(kRows).ValueOrDie();
+  std::memset(bitmap->mutable_data(), 0, Narrow<std::size_t>(bitmap->size()));
+  const auto nulls =
+      arrow::MakeArray(arrow::ArrayData::Make(arrow::int64(), kRows, {bitmap, nullptr}, kRows));
+  const auto missing = first->SetColumn(0, schema->field(0), nulls).ValueOrDie();
+  enum class Case { kDense, kRepeated, kRoute, kChange, kRetry, kNoValues };
+  struct Scenario {
+    Case kind;
+    int64_t parts;
+    int64_t routed;
+  };
+  // First 16 sampled normally, one empty part, then an odd tail, a return to
+  // ordinary grouping on the 32nd pair or replay from the failed pair.
+  constexpr std::array kCases{Scenario{.kind = Case::kDense, .parts = 49, .routed = 0},
+                              Scenario{.kind = Case::kRepeated, .parts = 49, .routed = 0},
+                              Scenario{.kind = Case::kRoute, .parts = 49, .routed = 32},
+                              Scenario{.kind = Case::kChange, .parts = 83, .routed = 61},
+                              Scenario{.kind = Case::kRetry, .parts = 49, .routed = 9},
+                              Scenario{.kind = Case::kNoValues, .parts = 49, .routed = 9}};
+  for (const auto& [scenario, parts, expected_routed] : kCases) {
+    SCOPED_TRACE(static_cast<int>(scenario));
+    const auto run = [&](ProfileNode& profile, std::atomic<bool>* flag,
+                         arrow::internal::Executor* pool) {
+      std::atomic<bool> refuse = flag != nullptr && scenario == Case::kRetry;
+      const PartPipeline pipeline = [&](int64_t part) -> arrow::Result<std::unique_ptr<Operator>> {
+        // Fail the second part of a pair after the first has already routed rows.
+        if (part == 27 && refuse.exchange(false)) {
+          return arrow::Status::OutOfMemory("routing test");
+        }
+        auto data = part < 20 ? first : second;
+        if (part < 16 && scenario != Case::kRepeated) {
+          data = sample[Narrow<std::size_t>(part)];
+        }
+        if (scenario == Case::kDense || (scenario == Case::kChange && part >= 64)) {
+          data = dense;
+        }
+        if (scenario == Case::kNoValues && part == 26) {
+          data = missing;
+        }
+        if (part == 17) {
+          data = data->Slice(0, 0);  // only the other part of this pair contributes rows
+        }
+        if (part == 18 || (part == 26 && scenario == Case::kRetry)) {
+          // Force a flush within one part, then combine its tail with the next part.
+          std::vector<Batch> batches;
+          constexpr int64_t kChunk = 480;
+          for (int64_t offset = 0; offset < kRows; offset += kChunk) {
+            const auto length = std::min(kChunk, kRows - offset);
+            batches.push_back({.data = data->Slice(offset, length)});
+          }
+          return std::make_unique<testing::ScriptedSource>(schema, std::move(batches));
+        }
+        return std::make_unique<testing::ScriptedSource>(
+            schema, std::vector<Batch>{{.data = std::move(data)}});
+      };
+      PartGroupAggregateOperator op(pipeline, parts, 3, keys, sums, output);
+      op.set_profile(&profile);
+      return Drain(op, {.executor = pool,
+                        .threads = pool == nullptr ? 1 : kThreads,
+                        .multi_part_grouping_used = flag});
+    };
+    ProfileNode baseline;
+    const auto expected = run(baseline, nullptr, nullptr);
+    ASSERT_TRUE(expected.ok()) << expected.status();
+    EXPECT_EQ(MetricValue(baseline, "raw_parts"), 0);
+    std::atomic<bool> used = false;
+    ProfileNode profile(true);
+    const auto actual = run(profile, &used, executor);
+    ASSERT_TRUE(actual.ok()) << actual.status();
+    // The local path, direct routing and replay must agree even on group order.
+    EXPECT_TRUE((*actual)->Equals(**expected));
+    ProfileNode serial;
+    std::atomic<bool> used_serial = false;
+    const auto one = run(serial, &used_serial, nullptr);
+    ASSERT_TRUE(one.ok()) << one.status();
+    EXPECT_TRUE((*actual)->Equals(**one));
+    EXPECT_EQ(used_serial.load(), expected_routed != 0);
+    EXPECT_EQ(used.load(), expected_routed != 0);
+    const auto routed = MetricValue(profile, "raw_parts");
+    EXPECT_EQ(routed, expected_routed);
+    EXPECT_EQ(MetricValue(serial, "raw_parts"), routed);
+    EXPECT_EQ(MetricValue(profile, "raw_rows"), routed * kRows);
+    EXPECT_EQ(MetricValue(profile, "local_rows"), (parts - 1 - routed) * kRows);
+    EXPECT_EQ(MetricValue(profile, "group_task_retries"),
+              scenario == Case::kRetry || scenario == Case::kNoValues ? 1 : 0);
+    EXPECT_EQ(MetricValue(profile, "group_task_downgrades"), scenario == Case::kChange ? 1 : 0);
+    if (expected_routed != 0) {
+      testing::ExpectRuntimeChoice(profile, "group_tasks", "route_pairs",
+                                   plan::TraceOutcome::kApplied, {{"task_parts", 2}});
+    }
+  }
+}
+
 void CheckSharedLocalGroupTables(arrow::internal::Executor* executor) {
   constexpr int64_t kParts = (4 * int64_t{kThreads} * 16) + 5;
   constexpr int64_t kRowsPerPart = 1024;
@@ -4188,6 +4315,7 @@ void CheckSharedLocalGroupTables(arrow::internal::Executor* executor) {
 TEST_F(PartOperatorsTest, RoutedRowsGiveTheSameGroups) {
   const auto pool = Pool();
   CheckGroupScanLookahead(pool.get());
+  CheckSmallPartRouting(pool.get());
   CheckSharedLocalGroupTables(pool.get());
   const auto u = Column(0, "u", LogicalType::kBigInt);
   const auto k = Column(1, "k", LogicalType::kBigInt);

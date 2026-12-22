@@ -110,7 +110,8 @@ struct ExecContext {
   std::atomic<bool>* partitioned_set_used = nullptr;
   // When a set operation retains an encoded lookup for reuse, allow a retry without it.
   std::atomic<bool>* encoded_lookup_used = nullptr;
-  // Set when a group task retains partial sums across parts. A null flag uses per-part grouping.
+  // Set when a group task combines partial sums or routes rows across parts. A null flag
+  // uses per-part grouping, including on a memory retry.
   std::atomic<bool>* multi_part_grouping_used = nullptr;
   // Set when an existence-join chain retains its first hash table across probe phases.
   // A null flag requests separate joins, including on the engine's memory retry.
