@@ -31,6 +31,8 @@ class ProfileNode;
 
 namespace antb1::engine {
 
+class DebugListener;
+
 struct SessionOptions {
   // Maximum rows per execution batch, from 1 through Session::kMaxBatchSize.
   int64_t batch_size = int64_t{64} * 1024;
@@ -119,6 +121,10 @@ class Session {
   // Registers a Parquet table over files/globs (see io::ParquetTable).
   arrow::Status RegisterParquet(const std::string& name, const std::vector<std::string>& paths);
 
+  // Replace all settings between calls. Invalid input leaves settings and
+  // diagnostics intact. Selectors resolve against the next statement's plan.
+  arrow::Status SetKnobs(std::vector<std::string> settings, bool strict);
+
   // A trace belongs to one call. The caller owns it and its sink for the duration of the call.
   // Detail levels that collect runtime decisions also enable operator profiling in Execute.
   // Optional per-call join search diagnostics for benchmarks. Reset before parsing.
@@ -126,6 +132,8 @@ class Session {
                                      plan::JoinSearchStats* join_search_stats = nullptr,
                                      plan::JoinSearchDetails* join_search_details = nullptr,
                                      plan::PlannerTrace* trace = nullptr);
+  // Pause through binding, optimization and the first execution plan. Never drain.
+  arrow::Status DebugPlan(std::string_view sql, DebugListener& listener);
   // An owning plan document for FormatPlan. Only kAnalyze runs the query. Private operator
   // addresses are available on the logical plan.
   arrow::Result<Json> ExplainJson(std::string_view sql, ExplainMode mode = ExplainMode::kLogical,

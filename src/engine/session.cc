@@ -16,6 +16,7 @@
 #include <arrow/compute/api.h>
 #include <arrow/util/thread_pool.h>
 
+#include "antb1/engine/debug.h"
 #include "antb1/engine/format.h"
 #include "antb1/exec/memory_budget.h"
 #include "antb1/exec/operator.h"
@@ -42,6 +43,14 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 using plan::TraceOutcome;
+
+arrow::Result<std::vector<KnobSetting>> SessionKnobs(const std::vector<std::string>& settings) {
+  auto parsed = ParseKnobs(settings);
+  if (!parsed) {
+    return arrow::Status::Invalid("--set: ", parsed.error());
+  }
+  return std::move(*parsed);
+}
 
 io::ParquetTableOptions TableOptions(const SessionOptions& options, const io::ParquetTable& probe,
                                      plan::StorageTrace* trace = nullptr, bool registered = false) {
@@ -176,6 +185,28 @@ auto Traced(const Session& session, plan::PlannerTrace* trace, Run run) {
   trace->Finish(result.ok());
   return result;
 }
+
+// Adapt live pass roots to the same owning documents used by EXPLAIN. Capture
+// selectors only at the two decision inputs where local settings can bind.
+class Preview final : public plan::PlanningObserver {
+ public:
+  explicit Preview(DebugListener& listener) : listener_(listener) {}
+
+  bool Pause(const plan::TraceEvent& step, const plan::LogicalNodePtr& root) override {
+    if (step.phase == "physical" && step.step >= 6) {
+      return listener_.OnStep(step, physical);
+    }
+    const bool addresses =
+        (step.phase == "logical" && step.step == 4) || (step.phase == "physical" && step.step == 1);
+    const plan::LogicalPlan logical{.root = root, .output = {}};
+    return listener_.OnStep(step, plan::ExplainJson(logical, addresses));
+  }
+
+  Json physical;
+
+ private:
+  DebugListener& listener_;
+};
 
 bool ProfileDecisions(const plan::PlannerTrace* trace) {
   return trace != nullptr && trace->WantsOperators();
@@ -399,13 +430,10 @@ arrow::Result<std::unique_ptr<Session>> Session::Make(SessionOptions options) {
         "the build-side ratio must be at least 1.00, not ",
         std::format("{:.2f}", static_cast<double>(*options.build_side_ratio) / 100.0));
   }
-  auto knobs = ParseKnobs(options.knobs);
-  if (!knobs) {
-    return arrow::Status::Invalid("--set: ", knobs.error());
-  }
+  ARROW_ASSIGN_OR_RAISE(auto knobs, SessionKnobs(options.knobs));
   ARROW_RETURN_NOT_OK(arrow::compute::Initialize());
   std::unique_ptr<Session> session(new Session(std::move(options)));
-  session->knobs_ = std::move(*knobs);
+  session->knobs_ = std::move(knobs);
   session->memory_ = std::make_shared<exec::MemoryBudget>(session->options_.memory_limit);
   if (session->options_.threads > 1) {
     ARROW_ASSIGN_OR_RAISE(session->pool_,
@@ -418,6 +446,15 @@ arrow::Status Session::RegisterParquet(const std::string& name,
                                        const std::vector<std::string>& paths) {
   ARROW_ASSIGN_OR_RAISE(auto table, OpenParquet(options_, paths));
   return catalog_.Register(name, table);
+}
+
+arrow::Status Session::SetKnobs(std::vector<std::string> settings, bool strict) {
+  ARROW_ASSIGN_OR_RAISE(auto parsed, SessionKnobs(settings));
+  options_.knobs = std::move(settings);
+  options_.knobs_strict = strict;
+  knobs_ = std::move(parsed);
+  knob_report_ = {};
+  return arrow::Status::OK();
 }
 
 arrow::Result<QueryResult> Session::Execute(std::string_view sql,
@@ -492,6 +529,71 @@ arrow::Result<std::string> Session::ExplainPhysical(std::string_view sql,
                                                     plan::PlannerTrace* trace) {
   ARROW_ASSIGN_OR_RAISE(auto document, ExplainJson(sql, ExplainMode::kPhysical, trace));
   return FormatPlan(document);
+}
+
+arrow::Status Session::DebugPlan(std::string_view sql, DebugListener& listener) {
+  Preview preview(listener);
+  plan::PlannerTraceOptions settings;
+  settings.level = plan::TraceLevel::kSearch;
+  plan::PlannerTrace trace(listener, settings, &preview);
+  knob_report_ = {};
+  return Traced(*this, &trace, [&](Statement statement) -> arrow::Status {
+    plan::LogicalPlan fallback;
+    plan::KnobContext knobs{.settings = knobs_, .report = knob_report_};
+    const auto options = BindOptionsOf(options_, memory_.get(), &trace, knobs);
+    ARROW_ASSIGN_OR_RAISE(auto logical,
+                          ParseAndBind(sql, statement.catalog, options, nullptr, &fallback));
+
+    // Bind exactly the execution settings F5 would use on its first attempt.
+    // No operator is opened and a preview is never a retained execution.
+    auto start = plan::PlannerTrace::Now(&trace);
+    const auto elapsed = [&] {
+      return std::chrono::duration_cast<std::chrono::nanoseconds>(plan::PlannerTrace::Now(&trace) -
+                                                                  start)
+          .count();
+    };
+    RunKnobs run(knob_report_);
+    auto result = run.Bind(logical, knobs_, knobs.attempt, &trace);
+    if (!result.ok()) {
+      if (!trace.Checkpoint("physical", 1, "bind_settings", logical.root, TraceOutcome::kFailed,
+                            "invalid_settings", elapsed())) {
+        return arrow::Status::Cancelled("planning stopped");
+      }
+      return result.status();
+    }
+    const auto& bound = *result;
+    if (!trace.Checkpoint("physical", 1, "bind_settings", bound.root, TraceOutcome::kApplied,
+                          "initial_attempt", elapsed())) {
+      return arrow::Status::Cancelled("planning stopped");
+    }
+    start = plan::PlannerTrace::Now(&trace);
+    exec::ProfileNode profile(ProfileDecisions(&trace), trace.selected_rule());
+    ARROW_ASSIGN_OR_RAISE(const auto op, PreparePhysical(bound, &profile, &trace));
+    const auto build_time = elapsed();
+    if (profile.choices() != nullptr) {
+      OperatorTrace(trace).Planned(profile);
+    }
+    preview.physical = PhysicalPlanJson(plan::ExplainOutput(bound), profile);
+    if (!trace.Checkpoint("physical", 6, "operators", bound.root, TraceOutcome::kApplied,
+                          "physical_build_total", build_time)) {
+      return arrow::Status::Cancelled("planning stopped");
+    }
+    start = plan::PlannerTrace::Now(&trace);
+    run.Finish(false);
+    RetainPlanning(knob_report_, knobs.attempt);
+    auto status = CheckKnobs(knob_report_, options_.knobs_strict);
+    for (const auto& evaluation : knob_report_.evaluations) {
+      if (evaluation.attempt == knobs.attempt) {
+        listener.OnSetting(evaluation);
+      }
+    }
+    if (!trace.Checkpoint("physical", 7, "validate", bound.root,
+                          status.ok() ? TraceOutcome::kUnchanged : TraceOutcome::kFailed,
+                          status.ok() ? "before_execution" : "strict_failure", elapsed())) {
+      return arrow::Status::Cancelled("planning stopped");
+    }
+    return status;
+  });
 }
 
 arrow::Result<Json> Session::ExplainJson(std::string_view sql, ExplainMode mode,

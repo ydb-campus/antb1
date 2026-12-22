@@ -381,6 +381,62 @@ int64_t PreaggregatedLookupRows(const ProfileNode& node) {
   return result;
 }
 
+struct PhysicalPreview final : plan::PlannerTraceSink, plan::PlanningObserver {
+  int stop = 0;
+  std::vector<plan::TraceEvent> steps;
+  std::vector<plan::LogicalNodePtr> roots;
+  void OnEvent(const plan::TraceEvent& /*event*/) override {}
+  bool Pause(const plan::TraceEvent& step, const plan::LogicalNodePtr& root) override {
+    EXPECT_EQ(step.phase, "physical");
+    EXPECT_EQ(step.step, 2 + Narrow<int>(steps.size()));
+    steps.push_back(step);
+    roots.push_back(root);
+    return step.step != stop;
+  }
+};
+
+int CountReaders(const plan::LogicalNodePtr& node, std::string_view name) {
+  if (const auto* scan = std::get_if<plan::ScanNode>(node.get())) {
+    return scan->table_name == name ? 1 : 0;
+  }
+  int count = 0;
+  for (const auto& input : plan::InputsOf(*node)) {
+    count += CountReaders(input, name);
+  }
+  return count;
+}
+
+TEST_F(SharedBuildsTest, LiveGuardSkipsSchemaProbeAndDoesNotRetryAStoppedCandidate) {
+  PeriodSums fixture;
+  const auto query = fixture.Plan(7, true);
+  ASSERT_TRUE(query.ok()) << query.status();
+  for (const int stop : {3, 0}) {
+    SCOPED_TRACE(stop);
+    ProfileNode profile(true);
+    PhysicalPreview preview;
+    preview.stop = stop;
+    plan::PlannerTrace trace(preview, {}, &preview);
+    trace.Start();
+    const auto op = BuildPhysicalPlan(*query, &profile, &trace);
+    trace.Finish(op.ok());
+    if (stop == 0) {
+      ASSERT_TRUE(op.ok()) << op.status();
+      EXPECT_EQ(profile.name(), "SharedGroupPartitions");
+    } else {
+      EXPECT_TRUE(op.status().IsCancelled()) << op.status();
+      ASSERT_NE(profile.choices(), nullptr);
+      EXPECT_TRUE(profile.choices()->declined_guard.empty());
+    }
+    ASSERT_EQ(preview.steps.size(), stop == 0 ? 4U : 2U);
+    EXPECT_EQ(preview.steps[0].reason, "group_partitions");
+    EXPECT_EQ(preview.steps[1].outcome, plan::TraceOutcome::kApplied);
+    EXPECT_EQ(CountReaders(preview.roots[0], "shared"), 0);
+    EXPECT_EQ(CountReaders(preview.roots[1], "shared"), 2);
+  }
+  EXPECT_EQ(fixture.events->scans(), 0);
+  EXPECT_TRUE(fixture.events->scanned_parts().empty());
+}
+
 TEST_F(SharedBuildsTest, OneScanKeepsEachPartitionSumNullsAndJoinMultiplicity) {
   PeriodSums fixture;
   MemoryBudget budget(std::nullopt);
@@ -1101,6 +1157,38 @@ TEST_F(SharedBuildsTest, ReleasesEarlierDeferredWindowsWhenALaterOneCannotFit) {
   EXPECT_FALSE(window_read->load());
   EXPECT_EQ(MetricSum(profile, "shared_window_fallbacks"), 1);
   EXPECT_EQ(MetricSum(profile, "shared_rows"), 1);
+}
+
+TEST_F(SharedBuildsTest, LiveRankRewriteReplacesThreeReadersBeforeTheRootIsBuilt) {
+  const auto table = KeyedTable();
+  table->set_claimed_rows(20'000'000);
+  auto query = PlanOf(
+      "WITH g AS (SELECT k,v,SUM(v) AS payload FROM t GROUP BY k,v), "
+      "w AS (SELECT k,v,payload,RANK() OVER (PARTITION BY k ORDER BY v) AS n FROM g) "
+      "SELECT m.k,m.v,p.payload,q.payload FROM w m JOIN w p ON m.k=p.k AND m.n=p.n+1 "
+      "JOIN w q ON m.k=q.k AND m.n=q.n-1 ORDER BY m.k,m.v",
+      table);
+  ASSERT_TRUE(query.ok()) << query.status();
+  for (const bool disabled : {false, true}) {
+    SCOPED_TRACE(disabled);
+    query->shared_subplans.disabled = disabled;
+    ProfileNode profile(true);
+    PhysicalPreview preview;
+    plan::PlannerTrace trace(preview, {}, &preview);
+    trace.Start();
+    const auto op = BuildPhysicalPlan(*query, &profile, &trace);
+    trace.Finish(op.ok());
+    ASSERT_TRUE(op.ok()) << op.status();
+    ASSERT_EQ(preview.steps.size(), 4U);
+    EXPECT_EQ(preview.steps[0].reason, disabled ? "knob_disabled" : "shared_subplans");
+    EXPECT_EQ(CountReaders(preview.roots[2], "shared"), disabled ? 0 : 3);
+    EXPECT_EQ(preview.steps[3].outcome,
+              disabled ? plan::TraceOutcome::kSkipped : plan::TraceOutcome::kApplied);
+    EXPECT_EQ(CountReaders(preview.roots[3], "rank-neighbors"), disabled ? 0 : 1);
+    EXPECT_EQ(CountReaders(preview.roots[3], "shared"), 0);
+  }
+  EXPECT_EQ(table->scans(), 0);
+  EXPECT_TRUE(table->scanned_parts().empty());
 }
 
 TEST_F(SharedBuildsTest, RankedNeighborsRequireUniqueRanksAndOrdinaryPartitionEquality) {

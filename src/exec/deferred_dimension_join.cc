@@ -413,10 +413,15 @@ arrow::Result<std::unique_ptr<Operator>> MakeVerifiedPlan(
     return op;
   };
   auto first = KeyTableNoBadAlloc(candidate);
-  if (!first.ok() && proof == Proof::kUniqueDimension && build_fast != build) {
+  // Stopping the live planner declines the whole preview, including any planning fallback.
+  if (!first.ok() && !first.status().IsCancelled() && proof == Proof::kUniqueDimension &&
+      build_fast != build) {
     DeclineGuard(profile, "combined_build_failed");
     build_fast = build;
     first = KeyTableNoBadAlloc(candidate);
+  }
+  if (first.status().IsCancelled()) {
+    return first.status();
   }
   if (proof == Proof::kSharedGroups) {
     if (first.ok() && !*first) {

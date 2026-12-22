@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <format>
 #include <functional>
@@ -4990,6 +4991,35 @@ plan::LogicalNodePtr RewriteRankNeighbors(const plan::LogicalNodePtr& node, Prof
 
 enum class SharedPlanGuard { kNone, kGroupPartitions, kJoinedInput };
 
+// Only the live preview takes timings and borrows the intermediate trees. The throwaway schema
+// probe and execution-time retries run the same builders without a recorder.
+class PhysicalSteps {
+ public:
+  explicit PhysicalSteps(plan::PlannerTrace* trace)
+      : trace_(trace != nullptr && trace->debugging() ? trace : nullptr) {
+    if (trace_ != nullptr) {
+      start_ = plan::PlannerTrace::Now(trace_);
+    }
+  }
+
+  arrow::Status Pause(int step, std::string_view rule, const plan::LogicalNodePtr& root,
+                      plan::TraceOutcome outcome, std::string_view reason) {
+    if (trace_ != nullptr) {
+      const auto now = plan::PlannerTrace::Now(trace_);
+      const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(now - start_);
+      start_ = now;
+      if (!trace_->Checkpoint("physical", step, rule, root, outcome, reason, elapsed.count())) {
+        return arrow::Status::Cancelled("planning stopped");
+      }
+    }
+    return arrow::Status::OK();
+  }
+
+ private:
+  plan::PlannerTrace* trace_;
+  std::chrono::steady_clock::time_point start_;
+};
+
 OperatorResult BuildUnconditionalPlan(const plan::LogicalPlan& plan, ProfileNode* profile,
                                       const std::vector<plan::SharedSubPlan>& groups,
                                       SharedPlanGuard guard = SharedPlanGuard::kNone,
@@ -4998,6 +5028,7 @@ OperatorResult BuildUnconditionalPlan(const plan::LogicalPlan& plan, ProfileNode
   if (!plan.root || plan.output.empty()) {
     return arrow::Status::Invalid("empty logical plan");
   }
+  PhysicalSteps steps(trace);
   if (guard == SharedPlanGuard::kJoinedInput && profile != nullptr) {
     profile = profile->Child(0);
   }
@@ -5218,12 +5249,30 @@ OperatorResult BuildUnconditionalPlan(const plan::LogicalPlan& plan, ProfileNode
   for (std::size_t i = 0; i < shared.size(); ++i) {
     shared[i].table->set_shared_id(i + 1);
   }
-  auto root_node =
-      PreparePhysicalJoins(replacements.empty() ? plan.root : Substituted(plan.root, replacements),
-                           {}, false, trace, profile);
+  auto root_node = replacements.empty() ? plan.root : Substituted(plan.root, replacements);
+  ARROW_RETURN_NOT_OK(
+      steps.Pause(3, "shared_producers", root_node,
+                  shared.empty() ? plan::TraceOutcome::kSkipped : plan::TraceOutcome::kApplied,
+                  shared.empty() ? "no_shared_producers" : "substituted_consumers"));
+  auto prepared = PreparePhysicalJoins(root_node, {}, false, trace, profile);
+  const bool changed = prepared != root_node;
+  root_node = std::move(prepared);
+  ARROW_RETURN_NOT_OK(
+      steps.Pause(4, "prepare_joins", root_node,
+                  changed ? plan::TraceOutcome::kApplied : plan::TraceOutcome::kUnchanged,
+                  changed ? "rewrote_joins_or_grouped_filters" : "preserved_inputs"));
   if (std::ranges::any_of(shared,
                           [](const auto& build) { return build.table->rank_keys().has_value(); })) {
-    root_node = RewriteRankNeighbors(root_node, profile);
+    auto rewritten = RewriteRankNeighbors(root_node, profile);
+    const bool matched = rewritten != root_node;
+    root_node = std::move(rewritten);
+    ARROW_RETURN_NOT_OK(
+        steps.Pause(5, "rank_neighbors", root_node,
+                    matched ? plan::TraceOutcome::kApplied : plan::TraceOutcome::kUnchanged,
+                    matched ? "adjacent_readers" : "no_adjacent_readers"));
+  } else {
+    ARROW_RETURN_NOT_OK(steps.Pause(5, "rank_neighbors", root_node, plan::TraceOutcome::kSkipped,
+                                    "no_shared_rank_keys"));
   }
   ARROW_ASSIGN_OR_RAISE(auto root, Build(root_node, std::nullopt, profile));
   if (std::cmp_not_equal(root->output_schema()->num_fields(), plan.output.size())) {
@@ -5309,16 +5358,25 @@ arrow::Result<std::unique_ptr<Operator>> BuildPhysicalPlan(const plan::LogicalPl
 arrow::Result<std::unique_ptr<Operator>> BuildPhysicalPlan(const plan::LogicalPlan& plan,
                                                            ProfileNode* profile,
                                                            plan::PlannerTrace* trace) {
-  const auto candidate = [&](std::string_view reason, std::size_t groups) {
-    if (trace != nullptr) {
-      trace->Decision(
-          "physical", "guard_candidate",
-          reason == "none" ? plan::TraceOutcome::kSkipped : plan::TraceOutcome::kApplied, reason,
-          {{"groups", groups}});
+  PhysicalSteps steps(trace);
+  const auto candidate = [&](std::string_view reason, std::size_t groups,
+                             const plan::LogicalNodePtr& root, bool disabled = false) {
+    if (trace == nullptr) {
+      return arrow::Status::OK();
     }
+    auto outcome = reason == "none" ? plan::TraceOutcome::kSkipped : plan::TraceOutcome::kApplied;
+    trace->Decision("physical", "guard_candidate", outcome, reason, {{"groups", groups}});
+    // P2 also covers unguarded sharing. Preserve the guard-only file trace above.
+    if (disabled) {
+      reason = "knob_disabled";
+    } else if (reason == "none" && groups != 0) {
+      outcome = plan::TraceOutcome::kApplied;
+      reason = "shared_subplans";
+    }
+    return steps.Pause(2, "guard_and_sharing", root, outcome, reason);
   };
   if (auto dimension = plan::FindDeferredDimensionJoin(plan, trace)) {
-    candidate("deferred_dimension", 0);
+    ARROW_RETURN_NOT_OK(candidate("deferred_dimension", 0, dimension->root));
     // Sharing differently filtered aggregates may change group emission order. Only the
     // dimension candidate has proved that its fully ordered output can be buffered and retried.
     dimension->shared_subplans = plan.shared_subplans;
@@ -5334,7 +5392,7 @@ arrow::Result<std::unique_ptr<Operator>> BuildPhysicalPlan(const plan::LogicalPl
       plan::MaterializableSubPlans(plan, /*share_filtered_groups=*/false, &deferred_windows, trace);
   if (SharingDisabled(plan, groups.size(), profile, trace)) {
     // Both sharing guards and deferred windows require an admitted producer.
-    candidate("none", 0);
+    ARROW_RETURN_NOT_OK(candidate("none", 0, plan.root, /*disabled=*/true));
     return BuildUnconditionalPlan(plan, profile, {}, SharedPlanGuard::kNone, {}, trace);
   }
   if (std::ranges::any_of(groups,
@@ -5348,7 +5406,7 @@ arrow::Result<std::unique_ptr<Operator>> BuildPhysicalPlan(const plan::LogicalPl
                                     plan::MaterializableSubPlans(p, false, nullptr, recorder),
                                     SharedPlanGuard::kGroupPartitions, {}, recorder);
     };
-    candidate("group_partitions", groups.size());
+    ARROW_RETURN_NOT_OK(candidate("group_partitions", groups.size(), plan.root));
     return MakeGuardedSharedGroups(plan, profile, BuildIndependentGroups, combined,
                                    /*joined_input=*/false, require_unique_order, trace);
   }
@@ -5365,7 +5423,7 @@ arrow::Result<std::unique_ptr<Operator>> BuildPhysicalPlan(const plan::LogicalPl
     };
     // Retained join batches compete with consumer aggregates and top-N for the query budget.
     // Retry the original readers if the whole speculative plan cannot run to completion.
-    candidate("joined_input", groups.size());
+    ARROW_RETURN_NOT_OK(candidate("joined_input", groups.size(), plan.root));
     return MakeGuardedSharedGroups(plan, profile, BuildIndependentGroups, materialized,
                                    /*joined_input=*/true, /*require_unique_order=*/false, trace);
   }
@@ -5373,7 +5431,7 @@ arrow::Result<std::unique_ptr<Operator>> BuildPhysicalPlan(const plan::LogicalPl
     trace->Decision("physical", "guard_refusal", plan::TraceOutcome::kRejected, "no_joined_input",
                     {{"groups", groups.size()}});
   }
-  candidate("none", groups.size());
+  ARROW_RETURN_NOT_OK(candidate("none", groups.size(), plan.root));
   return BuildUnconditionalPlan(plan, profile, groups, SharedPlanGuard::kNone, deferred_windows,
                                 trace);
 }

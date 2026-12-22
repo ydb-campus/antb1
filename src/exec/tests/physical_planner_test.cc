@@ -1687,6 +1687,55 @@ TEST_F(PhysicalPlannerTest, TraceExplainsWhereTheChosenLeftBuildWasReversed) {
   }
 }
 
+TEST_F(PhysicalPlannerTest, LiveJoinPreparationShowsTheRealBuildBeforeConstructingOperators) {
+  const auto table = Table(true);
+  const auto scan = Node(plan::ScanNode{.table = table, .fields = {0, 1}});
+  const auto query = PlanOf(Node(plan::JoinNode{.kind = plan::JoinKind::kLeft,
+                                                .left = scan,
+                                                .right = scan,
+                                                .build = plan::BuildSide::kLeft}),
+                            4);
+  struct Preview final : plan::PlannerTraceSink, plan::PlanningObserver {
+    int next = 2;
+    int stop = 0;
+    void OnEvent(const plan::TraceEvent& /*event*/) override {}
+    bool Pause(const plan::TraceEvent& step, const plan::LogicalNodePtr& root) override {
+      EXPECT_EQ(step.phase, "physical");
+      EXPECT_EQ(step.step, next++);
+      EXPECT_EQ(step.attempt_id, 1U);
+      EXPECT_TRUE(step.duration_ns.has_value());
+      EXPECT_EQ(step.outcome,
+                step.step == 4 ? plan::TraceOutcome::kApplied : plan::TraceOutcome::kSkipped);
+      const auto* join = std::get_if<plan::JoinNode>(root.get());
+      EXPECT_NE(join, nullptr);
+      if (join != nullptr) {
+        EXPECT_EQ(join->build, step.step < 4 ? plan::BuildSide::kLeft : plan::BuildSide::kRight);
+      }
+      return step.step != stop;
+    }
+  };
+  for (const int stop : {2, 3, 4, 5, 0}) {
+    SCOPED_TRACE(stop);
+    Preview preview;
+    preview.stop = stop;
+    plan::PlannerTrace trace(preview, {.max_events = 1}, &preview);
+    trace.Start();
+    trace.BeginAttempt();
+    ProfileNode profile;
+    const auto physical = BuildPhysicalPlan(query, &profile, &trace);
+    trace.Finish(physical.ok());
+    EXPECT_EQ(preview.next, stop == 0 ? 6 : stop + 1);
+    if (stop == 0) {
+      EXPECT_TRUE(physical.ok()) << physical.status();
+    } else {
+      EXPECT_TRUE(physical.status().IsCancelled()) << physical.status();
+      EXPECT_TRUE(profile.name().empty());
+    }
+  }
+  EXPECT_EQ(table->scans(), 0);
+  EXPECT_TRUE(table->scanned_parts().empty());
+}
+
 TEST_F(PhysicalPlannerTest, FilteredPhysicalRewriteDoesNotConsumeTraceIdentities) {
   const auto scan = Node(plan::ScanNode{.table = Table(true), .fields = {0, 1}});
   const auto join = Node(plan::JoinNode{
