@@ -8493,7 +8493,7 @@ void CheckFullJoinOverGroupedBatches(arrow::internal::ThreadPool* pool) {
 // Four 64K chunks enable direct window output. Each of the 64 partitions counts from 1
 // to 4096. The even build keys match half the counts and leave 2049 rows for the tail.
 void CheckFullJoinOverWindowBatches(arrow::internal::ThreadPool* pool) {
-  constexpr int64_t kRows = 4 * 65'536;
+  constexpr int64_t kRows = int64_t{4} * 65'536;
   constexpr int64_t kBatch = 1024;
   const auto probe = KeyTable("p", 1, kRows, [](int64_t i) { return i % 64; });
   const auto build = KeyTable("b", 1, 4097, [](int64_t i) { return 2 * (i + 1); });
