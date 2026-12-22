@@ -283,8 +283,10 @@ class JoinMarks {
   // Build a successor index for repeated lookups into this finished bitmap.
   arrow::Status IndexMarked(arrow::MemoryPool* pool);
   // First selected build position in each serial output batch, after both bitmaps are final.
+  // Select unmarked positions for an unmatched tail. Rejected positions never qualify.
   arrow::Result<std::shared_ptr<arrow::Int64Array>> MarkedBatchStarts(
-      int64_t batch_size, arrow::MemoryPool* pool, const JoinMarks* rejected = nullptr) const;
+      int64_t batch_size, arrow::MemoryPool* pool, const JoinMarks* rejected = nullptr,
+      bool unmatched = false) const;
   // Combine two finished probe phases. With no probe bitmap, just count the marked rows.
   int64_t KeepMatches(const JoinMarks* probe, bool keep_matched);
   // The bits (the build's num_rows()).

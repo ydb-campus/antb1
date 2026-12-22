@@ -379,6 +379,80 @@ TEST_F(WindowTest, BucketWorkersWriteNullablePrefixesToTheirOriginalBatchPositio
                                plan::TraceOutcome::kApplied, {{"source", 0}, {"call", 1}});
 }
 
+TEST_F(WindowTest, ReadyDirectPrefixesStopAtShortPiecesAndNeedNoFurtherBudget) {
+  constexpr int64_t kPiece = 65'536;
+  constexpr int64_t kRows = (4 * kPiece) + 7;
+  arrow::Int64Builder sequence;
+  ASSERT_TRUE(sequence.Reserve(kRows).ok());
+  for (int64_t i = 0; i < kRows; ++i) {
+    sequence.UnsafeAppend(kRows - i);
+  }
+  const auto schema =
+      arrow::schema({arrow::field("k", arrow::int64()), arrow::field("v", arrow::int64())});
+  const auto keys = arrow::MakeArrayFromScalar(arrow::Int64Scalar(1), kRows).ValueOrDie();
+  const auto values = sequence.Finish().ValueOrDie();
+  const auto input = arrow::RecordBatch::Make(schema, kRows, {keys, values});
+  const std::vector<Batch> batches{{.data = input->Slice(0, 2 * kPiece)},
+                                   {.data = input->Slice(2 * kPiece, kPiece + 7)},
+                                   {.data = input->Slice((3 * kPiece) + 7)}};
+  auto count = Prefix(AggKind::kCountStar, LogicalType::kBigInt, LogicalType::kBigInt);
+  count.order_by = Rank().order_by;
+  constexpr int64_t kLimit = int64_t{128} * 1024 * 1024;
+  MemoryBudget budget(kLimit);
+  InlineWindowExecutor executor;
+  ExecContext ctx{.pool = &budget,
+                  .batch_size = kPiece,
+                  .executor = &executor,
+                  .threads = 4,
+                  .budget = &budget};
+  WindowOperator op(std::make_unique<ScriptedSource>(schema, batches), {count});
+  ASSERT_TRUE(op.Open(ctx).ok());
+  EXPECT_EQ(op.ReadyBatches(3, 1, kPiece), 0U);
+  MemoryReservation pressure;
+  pressure.Reset(&budget);
+  int64_t offset = 0;
+  for (const auto rows : std::array<int64_t, 5>{kPiece, kPiece, kPiece, 7, kPiece}) {
+    const auto out = op.Next();
+    ASSERT_TRUE(out.ok()) << out.status();
+    ASSERT_FALSE(out->end());
+    EXPECT_EQ(out->selection, nullptr);
+    // Ascending counts over the descending input return to their original positions.
+    const auto expected = values->Slice(offset, rows);
+    EXPECT_TRUE(out->data->column(1)->Equals(expected));
+    EXPECT_TRUE(out->data->column(2)->Equals(expected));
+    offset += rows;
+    if (offset == kPiece) {
+      EXPECT_EQ(op.ReadyBatches(0, 1, kPiece), 0U);
+      EXPECT_EQ(op.ReadyBatches(1, 1, kPiece), 1U);
+      EXPECT_EQ(op.ReadyBatches(3, 1, kPiece - 1), 0U);
+      EXPECT_EQ(op.ReadyBatches(3, 7, kPiece), 3U);
+      ASSERT_EQ(op.ReadyBatches(3, kPiece, kPiece), 2U);
+      // Both promised pulls must succeed even if another operator takes all the headroom.
+      ASSERT_TRUE(pressure.Resize(kLimit - budget.bytes_allocated()).ok());
+    } else if (offset == 3 * kPiece) {
+      pressure.Release();
+      EXPECT_EQ(op.ReadyBatches(3, 8, kPiece), 0U);
+      EXPECT_EQ(op.ReadyBatches(3, 7, 7), 1U);
+    }
+  }
+  EXPECT_EQ(op.ReadyBatches(3, 1, kPiece), 0U);
+  ASSERT_TRUE(op.Next().ValueOrDie().end());
+  EXPECT_EQ(op.ReadyBatches(3, 1, kPiece), 0U);
+  ASSERT_TRUE(op.Open(ctx).ok());
+  EXPECT_EQ(op.ReadyBatches(3, 1, kPiece), 0U);
+  ASSERT_TRUE(op.Close().ok());
+  EXPECT_EQ(budget.bytes_allocated(), 0);
+
+  // A second specification that still needs a gather prevents advertising the whole batch.
+  const auto whole = Call(AggKind::kCountStar, LogicalType::kBigInt, LogicalType::kBigInt);
+  WindowOperator mixed(std::make_unique<ScriptedSource>(schema, batches), {count, whole});
+  ASSERT_TRUE(mixed.Open(ctx).ok());
+  ASSERT_FALSE(mixed.Next().ValueOrDie().end());
+  EXPECT_EQ(mixed.ReadyBatches(3, 1, kPiece), 0U);
+  ASSERT_TRUE(mixed.Close().ok());
+  EXPECT_EQ(budget.bytes_allocated(), 0);
+}
+
 // The producer advertises 32 buckets and supplies one bucket ID per batch.
 class BucketSource final : public Operator {
  public:

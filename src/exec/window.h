@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -21,6 +23,8 @@ class WindowOperator final : public Operator {
   ~WindowOperator() override;
   const std::shared_ptr<arrow::Schema>& output_schema() const override { return schema_; }
   const BatchPartition* RequestPartitioning(int column, PartitionRequest request) override;
+  [[nodiscard]] std::size_t ReadyBatches(std::size_t limit, int64_t min_rows,
+                                         int64_t max_rows) const override;
   arrow::Status Open(ExecContext& ctx) override;
   arrow::Result<Batch> Next() override;
   arrow::Status Close() override;

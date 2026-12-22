@@ -271,12 +271,16 @@ class BuildRowEmitter {
   BuildRowEmitter() = default;
   BuildRowEmitter(std::shared_ptr<arrow::Schema> schema, int build_offset, bool unmatched);
 
+  // Optional, once after the marks are final. Workers gather whole keyed batches in order.
+  arrow::Status StartGather(const std::shared_ptr<JoinBuild>& build, const ExecContext& ctx,
+                            ProfileNode* profile);
   // The next batch of `build`'s rows, or nullopt once every one is emitted. Every batch holds rows.
   arrow::Result<std::optional<Batch>> Next(JoinBuild& build, int64_t batch_size,
                                            arrow::MemoryPool* pool, ProfileNode* profile);
-  // One batch of marked rows after all probes finish. Workers use independent cursors.
+  // One keyed batch after all probes finish. Workers use independent cursors.
   static arrow::Result<Batch> MarkedBatch(JoinBuild& build, std::shared_ptr<arrow::Schema> schema,
-                                          int64_t begin, int64_t end, const ExecContext& ctx);
+                                          int64_t begin, int64_t end, const ExecContext& ctx,
+                                          int build_offset = 0, bool unmatched = false);
   void Reset(int64_t position = 0);
 
  private:
@@ -290,6 +294,9 @@ class BuildRowEmitter {
   std::size_t null_chunk_ = 0;    // and the retained NULL-key batch the tail reaches afterwards
   int64_t null_row_ = 0;          // and the row of it
   std::vector<JoinRowRef> rows_;  // the refs of a batch's selected keyed rows
+  std::shared_ptr<arrow::Int64Array> starts_;
+  int64_t next_gather_ = 0;
+  std::unique_ptr<PartScheduler<Batch>> gathers_;
 };
 
 struct JoinQuantityProbe {
@@ -497,8 +504,8 @@ class HashJoinOperator final : public Operator {
   // The next probe batch with selected rows and its matches (none when nothing is looked up), or
   // the end of the input.
   arrow::Status Pull();
-  // Moves first into an ordered wave when the group operator has already materialized eligible
-  // successors. On the serial path the caller retains first and the group cursor stays put.
+  // Moves first into an ordered wave when the input has already materialized eligible
+  // successors. On the serial path the caller retains first and the input cursor stays put.
   arrow::Status StartReadyProbes(Batch& first);
   arrow::Result<Batch> ProbeReady(const Batch& input) const;
   arrow::Result<Batch> ProbeQuantityFilter(const Batch& input, std::span<const JoinMatches> matches,
@@ -815,15 +822,11 @@ class PartRightJoinOperator final : public PartSink {
   bool hands_on_ = false;
   void StartProbe(const std::shared_ptr<const PartPipeline>& pipeline, int64_t count);
   arrow::Status FinishProbePhase();
-  arrow::Status StartGather();
   std::vector<std::shared_ptr<JoinBuild>> first_builds_;
   std::vector<ProbePhase> probes_;
   std::size_t phases_started_ = 0;
   BuildRowEmitter emitter_;
   ExecContext context_;
-  std::shared_ptr<arrow::Int64Array> starts_;
-  int64_t next_gather_ = 0;
-  std::unique_ptr<PartScheduler<Batch>> gathers_;
   PartBatches current_;   // the batches of the part being handed on
   std::size_t next_ = 0;  // and the next of them
   bool probed_ = false;   // every part is in: the marks are final and emitting has begun
