@@ -2205,7 +2205,10 @@ with none of them beside it is a filter the run declined.
     is on a VARCHAR column, and a 0 there means the chunk's encoding did not allow it. Neither is visible in a
     result, which is why both are reported: a scan that stops doing either answers exactly the same;
   - `raw_parts` counts accepted GROUP BY parts that sent rows directly to the final partitions. `raw_rows`
-    counts those rows and `local_rows` counts rows grouped within the part. For two integer keys feeding
+    counts those rows and `local_rows` counts rows grouped within the part. For an exact SUM with two integer
+    or date keys, the `group_tasks` choice `route_pairs` means the sample found little reduction within or
+    across parts. Each subsequent task can route two parts directly. `raw_parts` counts each nonempty
+    part separately. Periodic checks for duplicates contribute to `local_rows`. For two integer keys feeding
     `GroupedFullJoinCounts`, batches with few duplicates can send packed key pairs directly to the final
     partitions. Those partitions remove duplicates across both paths before the join counts matches.
     Each input samples its first eighth of accepted parts, rounded up and including empty parts.
@@ -2223,8 +2226,9 @@ with none of them beside it is a filter the run declined.
   - For multi-part grouped aggregation, `group_sample_rows` and `group_sample_local_groups` count the rows and local
     groups from the per-part sample. `group_sample_groups` counts its groups after merging, or zero when
     the sample is rejected before that count. `group_parts_per_task` and `group_task_backlog` report the part and
-    backlog limits while reuse is enabled. `group_task_downgrades` counts transitions to per-part grouping on
-    low reduction or memory pressure. `group_task_retries` counts transitions that replay from the first unmerged
+    backlog limits while reusing a local group table. `group_task_downgrades` counts transitions to per-part
+    grouping when reuse removes too few duplicates, direct routing encounters many duplicates or memory
+    pressure rises. `group_task_retries` counts transitions that replay from the first unmerged
     part following a memory or capacity refusal.
   - `part_time` (the part tasks' time, summed);
   - `DeferredDimensionJoin` shows a guarded plan that fetches dimension attributes after joining grouped
