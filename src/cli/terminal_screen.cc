@@ -173,6 +173,18 @@ void Frame::Put(Position at, std::string_view text, Style style) {
     case Style::kStats:
       output_ += color_ ? "\033[35m" : "\033[0m";
       break;
+    case Style::kAdded:
+      output_ += color_ ? "\033[1;32m" : "\033[1m";
+      break;
+    case Style::kRemoved:
+      output_ += color_ ? "\033[31m" : "\033[0m";
+      break;
+    case Style::kMoved:
+      output_ += color_ ? "\033[36m" : "\033[0m";
+      break;
+    case Style::kChanged:
+      output_ += color_ ? "\033[33m" : "\033[4m";
+      break;
     case Style::kPlain:
       break;
   }

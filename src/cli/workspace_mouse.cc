@@ -1,5 +1,6 @@
 #include <algorithm>
 
+#include "debugger.h"
 #include "workspace.h"
 
 namespace antb1::cli::tui {
@@ -11,7 +12,7 @@ Workspace::Layout Workspace::Panes(Size size) const {
                                     size.columns - 36)
                        : 0;
   // Keep one editable row and room for the output heading, data and summary.
-  const int bottom = size.rows - (output().empty() ? 4 : 6);
+  const int bottom = size.rows - (OutputEmpty() ? 4 : 6);
   const int split =
       maximized_ ? size.rows - 1 : std::clamp(split_row_.value_or(size.rows * 2 / 3), 3, bottom);
   return {.left = left, .split = split};
@@ -40,15 +41,9 @@ const Event* Workspace::ButtonEvent(const Event& event, Size size) const {
   return nullptr;
 }
 
-std::string_view Workspace::BusyMessage(const Event& event, Size size) const {
-  if (event.key == Key::kMouse) {
-    const auto* button = ButtonEvent(event, size);
-    return button == nullptr ? std::string_view{} : BusyMessage(button->key, size);
-  }
-  return BusyMessage(event.key, size);
-}
-
-void Workspace::Wheel(Position at, Key direction, Size size) {
+void Workspace::Wheel(const Event& event, Size size) {
+  const auto at = event.position;
+  const auto direction = event.action == MouseAction::kWheelUp ? Key::kUp : Key::kDown;
   if (menu_) {
     menu_->Scroll(direction);
   } else if (history_.active()) {
@@ -66,7 +61,11 @@ void Workspace::Wheel(Position at, Key direction, Size size) {
         browser_.Scroll(direction, size.rows - 3);
         break;
       case Pane::kOutput:
-        output().Scroll(direction);
+        if (ShowingDebugger()) {
+          debugger_->Handle(event);
+        } else {
+          output().Scroll(direction);
+        }
         break;
     }
   }
@@ -100,7 +99,8 @@ bool Workspace::DoubleClick(Position at) {
   return false;
 }
 
-bool Workspace::Press(Position at, bool shift, Size size) {
+bool Workspace::Press(const Event& event, Size size) {
+  const auto at = event.position;
   if (at.row == 0) {
     for (std::size_t i = 0; i < tab_labels_.size(); ++i) {
       if (at.column >= tab_labels_[i].left && at.column < tab_labels_[i].right) {
@@ -119,8 +119,11 @@ bool Workspace::Press(Position at, bool shift, Size size) {
     } else {
       focus_ = PaneAt(at, layout);
       if (focus_ == Pane::kSql && at.row >= 2) {
-        PlaceCaret(at, shift);
+        PlaceCaret(at, event.shift);
         drag_ = Drag::kEditor;
+      } else if (focus_ == Pane::kOutput && ShowingDebugger()) {
+        previous_click_.reset();
+        return debugger_->Handle(event);
       } else if ((focus_ == Pane::kSchema && browser_.Click(at.row)) ||
                  (focus_ == Pane::kOutput && output().SelectCell(at))) {
         return !DoubleClick(at) || Handle({.key = Key::kEnter}, size);
@@ -139,6 +142,10 @@ bool Workspace::HandleMouse(const Event& event, Size size) {
     previous_click_.reset();
     return true;
   }
+  if (debugger_ && debugger_->editing()) {
+    const auto* button = ButtonEvent(event, size);
+    return button != nullptr ? Handle(*button, size) : debugger_->Handle(event);
+  }
   if (event.action == MouseAction::kDrag) {
     previous_click_.reset();
     DragTo(at);
@@ -150,7 +157,7 @@ bool Workspace::HandleMouse(const Event& event, Size size) {
   }
   if (event.action == MouseAction::kWheelUp || event.action == MouseAction::kWheelDown) {
     previous_click_.reset();
-    Wheel(at, event.action == MouseAction::kWheelUp ? Key::kUp : Key::kDown, size);
+    Wheel(event, size);
     return true;
   }
   if (at.row == size.rows - 1) {
@@ -164,7 +171,7 @@ bool Workspace::HandleMouse(const Event& event, Size size) {
   } else if (history_.active()) {
     history_.Click(at.row);
   } else if (!cell_ && !registration_ && !output().searching()) {
-    return Press(at, event.shift, size);
+    return Press(event, size);
   }
   return true;
 }

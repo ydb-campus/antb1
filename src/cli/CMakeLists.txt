@@ -9,6 +9,7 @@ antb1_add_module(
     terminal.cc
     terminal_input.cc
     terminal_screen.cc
+    debugger.cc
     debug_history.cc
     editor.cc
     editor_view.cc

@@ -17,7 +17,8 @@ bool Matches(std::string_view label, std::string_view filter) {
 }
 }  // namespace
 
-CommandMenu::CommandMenu(Mode mode, const Results& output, bool has_tables) : mode_(mode) {
+CommandMenu::CommandMenu(Mode mode, const Results& output, bool has_tables, bool debug)
+    : mode_(mode) {
   const auto add = [&](std::string_view name, std::string_view shortcut, Event event,
                        std::optional<Pane> target = {}) {
     commands_.push_back(
@@ -31,11 +32,21 @@ CommandMenu::CommandMenu(Mode mode, const Results& output, bool has_tables) : mo
   add("Toggle schema browser", "F2", {.key = Key::kF2});
   add("SQL history", "F9", {.key = Key::kF9});
   add("Maximize or restore", "F4", {.key = Key::kF4});
+  add("Debug optimizations", "F10", {.key = Key::kF10});
+  add("Show help", "F1", {.key = Key::kF1});
   add("Next pane", "Tab", {.key = Key::kTab});
   add("Previous pane", "Shift+Tab", {.key = Key::kBackTab});
   add("Next output tab", "Ctrl+Right", {.key = Key::kRight, .control = true});
   add("Previous output tab", "Ctrl+Left", {.key = Key::kLeft, .control = true});
   add("Return to SQL", "Esc", {.key = Key::kEscape});
+  if (help() || debug) {
+    add("Previous debug step", "[ / Ctrl+Z", {.key = Key::kText, .text = "["}, Pane::kOutput);
+    add("Next debug step", "] / Ctrl+Y", {.key = Key::kText, .text = "]"}, Pane::kOutput);
+    add("First debug step", "Home", {.key = Key::kHome}, Pane::kOutput);
+    add("Finish optimization", "End", {.key = Key::kEnd}, Pane::kOutput);
+    add("Toggle all passes", "A", {.key = Key::kText, .text = "a"}, Pane::kOutput);
+    add("Show evidence", "E", {.key = Key::kText, .text = "e"}, Pane::kOutput);
+  }
   if (help() || output.has_cells()) {
     add("Inspect cell", "Enter", {.key = Key::kEnter}, Pane::kOutput);
     add("First cell", "Ctrl+Home", {.key = Key::kHome, .control = true}, Pane::kOutput);
@@ -44,7 +55,7 @@ CommandMenu::CommandMenu(Mode mode, const Results& output, bool has_tables) : mo
   if (help() || output.has_settings()) {
     add("Toggle settings", "D", {.key = Key::kText, .text = "d"}, Pane::kOutput);
   }
-  if (help() || (!output.empty() && !output.showing_grid())) {
+  if (help() || debug || (!output.empty() && !output.showing_grid())) {
     add("Find / search output", "/", {.key = Key::kText, .text = "/"}, Pane::kOutput);
     add("Next match", "n", {.key = Key::kText, .text = "n"}, Pane::kOutput);
     add("Previous match", "N", {.key = Key::kText, .text = "N"}, Pane::kOutput);
@@ -59,7 +70,6 @@ CommandMenu::CommandMenu(Mode mode, const Results& output, bool has_tables) : mo
   add("Redo", "Ctrl+Y", {.key = Key::kControl, .text = "y"}, Pane::kSql);
   add("Indent", "Ctrl+T", {.key = Key::kControl, .text = "t"}, Pane::kSql);
   add("New line", "Enter", {.key = Key::kEnter}, Pane::kSql);
-  add("Show help", "F1", {.key = Key::kF1});
   if (help()) {
     add("Command palette", "Ctrl+P", {.key = Key::kControl, .text = "p"});
     add("Move or scroll", "Arrows", {.key = Key::kUnknown});

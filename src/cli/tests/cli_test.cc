@@ -1426,6 +1426,7 @@ TEST_F(CliTest, WorkspaceSwitchesCachedPlansAfterEditsAndRegistrations) {
         EXPECT_TRUE(cached.contains(title)) << cached;
         EXPECT_TRUE(cached.contains("Output:"));
       }
+      EXPECT_TRUE(press(Key::kRight, true).contains("F10 Debug optimizations"));
       EXPECT_TRUE(press(Key::kRight, true).contains("Results [stale]"));
       EXPECT_EQ(calls, before);
       EXPECT_TRUE(press(Key::kF9).contains("1 / 1"));
@@ -1484,6 +1485,8 @@ TEST_F(CliTest, WorkspaceReleasesResultsBeforeRunningAndRecoversFromMemoryErrors
 
     // Analyze needs the same budget as Run, and discards the old grid even on failure.
     const auto back_to_results = [&] {
+      EXPECT_TRUE(ui->Handle({.key = Key::kRight, .control = true}, kWide));
+      EXPECT_TRUE(draw().contains("F10 Debug optimizations"));
       EXPECT_TRUE(ui->Handle({.key = Key::kRight, .control = true}, kWide));
       EXPECT_TRUE(draw().contains("F5 Run SQL or selection"));
     };

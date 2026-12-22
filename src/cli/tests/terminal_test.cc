@@ -37,16 +37,16 @@ Event RequireEvent(Decoder& decoder, bool expire_escape = false) {
 TEST(TerminalInput, SplitKeys) {
   Decoder decoder;
   for (const auto& [bytes, key] : std::initializer_list<std::pair<std::string_view, Key>>{
-           {"\033OP", Key::kF1},        {"\033OQ", Key::kF2},        {"\033OR", Key::kF3},
-           {"\033OS", Key::kF4},        {"\033[15~", Key::kF5},      {"\033[17~", Key::kF6},
-           {"\033[18~", Key::kF7},      {"\033[19~", Key::kF8},      {"\033[20~", Key::kF9},
-           {"\033[Z", Key::kBackTab},   {"\033[A", Key::kUp},        {"\033[B", Key::kDown},
-           {"\033[C", Key::kRight},     {"\033[D", Key::kLeft},      {"\033[H", Key::kHome},
-           {"\033[F", Key::kEnd},       {"\033[3~", Key::kDelete},   {"\033[5~", Key::kPageUp},
-           {"\033[6~", Key::kPageDown}, {"\033[99~", Key::kUnknown}, {"\r", Key::kEnter},
-           {"\n", Key::kEnter},         {"\t", Key::kTab},           {"\b", Key::kBackspace},
-           {"\x7f", Key::kBackspace},   {"x", Key::kText},           {"界", Key::kText},
-           {"é", Key::kText},           {"😄", Key::kText}}) {
+           {"\033OP", Key::kF1},      {"\033OQ", Key::kF2},        {"\033OR", Key::kF3},
+           {"\033OS", Key::kF4},      {"\033[15~", Key::kF5},      {"\033[17~", Key::kF6},
+           {"\033[18~", Key::kF7},    {"\033[19~", Key::kF8},      {"\033[20~", Key::kF9},
+           {"\033[21~", Key::kF10},   {"\033[Z", Key::kBackTab},   {"\033[A", Key::kUp},
+           {"\033[B", Key::kDown},    {"\033[C", Key::kRight},     {"\033[D", Key::kLeft},
+           {"\033[H", Key::kHome},    {"\033[F", Key::kEnd},       {"\033[3~", Key::kDelete},
+           {"\033[5~", Key::kPageUp}, {"\033[6~", Key::kPageDown}, {"\033[99~", Key::kUnknown},
+           {"\r", Key::kEnter},       {"\n", Key::kEnter},         {"\t", Key::kTab},
+           {"\b", Key::kBackspace},   {"\x7f", Key::kBackspace},   {"x", Key::kText},
+           {"界", Key::kText},        {"é", Key::kText},           {"😄", Key::kText}}) {
     for (char byte : bytes) {
       ASSERT_FALSE(decoder.Next());
       decoder.Feed({&byte, 1});

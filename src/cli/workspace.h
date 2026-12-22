@@ -24,6 +24,8 @@ class Session;
 
 namespace antb1::cli::tui {
 
+class Debugger;
+
 struct Column {
   std::string name;
   std::string type;
@@ -83,6 +85,9 @@ class Workspace {
   std::string_view BusyMessage(const Event& event, Size size) const;
   std::string_view BusyMessage(Key key, Size size) const;
   bool Handle(const Event& event, Size size);
+  // Drive synchronous optimizer pauses with the same draw/read/Handle turn as
+  // the outer loop. A false result propagates quit through a paused session.
+  bool RunPending(const std::function<bool()>& turn);
   Screen Draw(Size size, bool color);
   const Editor& editor() const { return editor_; }
 
@@ -91,6 +96,8 @@ class Workspace {
   arrow::Status EnsureSession();
   Results& output() { return outputs_[active_]; }
   const Results& output() const { return outputs_[active_]; }
+  bool ShowingDebugger() const;
+  bool OutputEmpty() const;
   void Submit(std::size_t index);
   void SwitchTab(bool backwards);
   void MarkStale();
@@ -119,8 +126,8 @@ class Workspace {
   Pane PaneAt(Position at, Layout layout) const;
   const Event* ButtonEvent(const Event& event, Size size) const;
   bool HandleMouse(const Event& event, Size size);
-  void Wheel(Position at, Key direction, Size size);
-  bool Press(Position at, bool shift, Size size);
+  void Wheel(const Event& event, Size size);
+  bool Press(const Event& event, Size size);
   void DragTo(Position at);
   bool DoubleClick(Position at);
 
@@ -132,8 +139,12 @@ class Workspace {
   bool addresses_;
   bool mouse_;
   History history_;
-  std::array<Results, 4> outputs_;
+  std::array<Results, 5> outputs_;
   std::size_t active_ = 0;
+  std::unique_ptr<Debugger> debugger_;
+  bool planning_ = false;
+  std::optional<std::size_t> pending_submission_;
+  std::optional<Size> pending_registration_;
   std::optional<CellView> cell_;
   SchemaBrowser browser_;
   std::optional<Editor> registration_;

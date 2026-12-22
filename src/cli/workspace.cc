@@ -9,6 +9,7 @@
 #include "antb1/common/narrow.h"
 
 #include "cli_internal.h"
+#include "debugger.h"
 #include <unistd.h>
 
 namespace antb1::cli::tui {
@@ -52,6 +53,12 @@ constexpr std::array kTabs{
             .name = "Analyze",
             .hint = "F7 Run SQL and show profile",
             .busy = "Running SQL with profiling..."},
+    TabSpec{.tab = Tab::kDebug,
+            .key = Key::kF10,
+            .shortcut = "F10",
+            .name = "Debug",
+            .hint = "F10 Debug optimizations",
+            .busy = "Debugging optimizations..."},
 };
 
 std::optional<std::size_t> Submission(Key key) {
@@ -103,17 +110,27 @@ arrow::Status RunWorkspace(Terminal& terminal, Workspace& workspace, bool color)
   if (workspace.mouse_enabled()) {
     ARROW_RETURN_NOT_OK(terminal.EnableMouse());
   }
-  for (;;) {
+  const auto step = [&] -> arrow::Result<bool> {
     auto screen = workspace.Draw(terminal.size(), color);
     ARROW_RETURN_NOT_OK(terminal.Draw(screen.frame, screen.cursor));
     ARROW_ASSIGN_OR_RAISE(auto event, terminal.Read());
     if (auto message = workspace.BusyMessage(event, terminal.size()); !message.empty()) {
       ARROW_RETURN_NOT_OK(Busy(terminal, color, message));
     }
-    if (!workspace.Handle(event, terminal.size())) {
-      return arrow::Status::OK();
+    return workspace.Handle(event, terminal.size());
+  };
+  arrow::Status status;
+  const auto turn = [&] {
+    auto more = step();
+    if (!more.ok()) {
+      status = more.status();
+      return false;
     }
+    return *more;
+  };
+  while (turn() && workspace.RunPending(turn)) {
   }
+  return status;
 }
 
 Workspace::Workspace(std::string sql) : Workspace(std::move(sql), nullptr, MonotonicSeconds) {}
@@ -134,22 +151,49 @@ Workspace::Workspace(std::string sql, std::unique_ptr<engine::Session> session,
 
 Workspace::~Workspace() = default;
 
+bool Workspace::ShowingDebugger() const {
+  return kTabs[active_].tab == Tab::kDebug && debugger_ && output().empty();
+}
+
+bool Workspace::OutputEmpty() const {
+  return ShowingDebugger() ? debugger_->empty() : output().empty();
+}
+
 std::string_view Workspace::BusyMessage(Key key, Size size) const {
+  return BusyMessage(Event{.key = key}, size);
+}
+
+std::string_view Workspace::BusyMessage(const Event& event, Size size) const {
   if (!Fits(size) || cell_ || history_.active() || output().searching()) {
     return {};
   }
-  if (menu_) {
-    const auto* command = menu_->selected();
-    if (key != Key::kEnter || command == nullptr) {
+  const Event* action = &event;
+  if (event.key == Key::kMouse) {
+    action = ButtonEvent(event, size);
+    if (action == nullptr) {
       return {};
     }
-    key = command->event.key;
+  }
+  if (debugger_ && debugger_->editing()) {
+    return {};
+  }
+  bool debug_focus = focus_ == Pane::kOutput;
+  if (menu_) {
+    const auto* command = menu_->selected();
+    if (action->key != Key::kEnter || command == nullptr) {
+      return {};
+    }
+    action = &command->event;
+    debug_focus = command->target.value_or(focus_) == Pane::kOutput;
   }
   if (registration_) {
-    return key == Key::kEnter ? kOpening : std::string_view{};
+    return action->key == Key::kEnter ? kOpening : std::string_view{};
   }
-  if (const auto index = Submission(key)) {
+  if (const auto index = Submission(action->key)) {
     return kTabs[*index].busy;
+  }
+  if (debug_focus && ShowingDebugger() && debugger_->advancing(*action)) {
+    return kTabs.back().busy;
   }
   return {};
 }
@@ -164,6 +208,10 @@ arrow::Status Workspace::EnsureSession() {
 void Workspace::Submit(std::size_t index) {
   static_assert(kTabs.size() == std::tuple_size_v<decltype(outputs_)>);
   static_assert(kTabs.front().tab == Tab::kResults);
+  if (planning_ || kTabs[index].tab == Tab::kDebug) {
+    pending_submission_ = index;
+    return;
+  }
   active_ = index;
   const auto tab = kTabs[index].tab;
   const bool selection = !editor_.selected().empty();
@@ -189,6 +237,55 @@ void Workspace::Submit(std::size_t index) {
   }
 }
 
+bool Workspace::RunPending(const std::function<bool()>& turn) {
+  static_assert(kTabs.back().tab == Tab::kDebug);
+  // A paused planner still owns this session. Always return from Run before
+  // submitting another statement, saving settings or registering a table.
+  for (;;) {
+    if (pending_registration_) {
+      const auto size = *pending_registration_;
+      pending_registration_.reset();
+      if (registration_) {
+        EditRegistration(*registration_, {.key = Key::kEnter}, size);
+      }
+    }
+    if (!pending_submission_) {
+      return true;
+    }
+    const auto index = *pending_submission_;
+    pending_submission_.reset();
+    if (kTabs[index].tab != Tab::kDebug) {
+      Submit(index);
+      return true;
+    }
+
+    active_ = index;
+    focus_ = Pane::kOutput;
+    const bool selection = !editor_.selected().empty();
+    std::string sql(selection ? editor_.selected() : editor_.text());
+    history_.Record(sql);
+    output() = Results{};
+    if (const auto status = EnsureSession(); !status.ok()) {
+      output() = Results(sql, selection);
+      output().Fail(status, editor_.text(), selection ? editor_.selection().start() : 0, nullptr);
+      return true;
+    }
+    if (!debugger_) {
+      debugger_ = std::make_unique<Debugger>();
+    }
+    bool keep_running = true;
+    planning_ = true;
+    debugger_->Run(*session_, std::move(sql), [&] {
+      keep_running = turn();
+      return keep_running && !pending_submission_ && !pending_registration_;
+    });
+    planning_ = false;
+    if (!keep_running) {
+      return false;
+    }
+  }
+}
+
 void Workspace::SwitchTab(bool backwards) {
   const auto step = backwards ? outputs_.size() - 1 : 1;
   active_ = (active_ + step) % outputs_.size();
@@ -204,9 +301,15 @@ void Workspace::MarkStale() {
   for (auto& tab : outputs_) {
     tab.MarkStale();
   }
+  if (debugger_) {
+    debugger_->MarkStale();
+  }
 }
 
 arrow::Status Workspace::Register(const std::string& spec) {
+  if (planning_) {
+    return arrow::Status::Invalid("cannot register a table during optimization");
+  }
   ARROW_RETURN_NOT_OK(EnsureSession());
   ARROW_ASSIGN_OR_RAISE(auto name, RegisterTable(*session_, spec));
   const auto table = session_->catalog().Find(name);
@@ -227,6 +330,10 @@ void Workspace::EditRegistration(Editor& input, const Event& event, Size size) {
     return;
   }
   if (event.key == Key::kEnter) {
+    if (planning_) {
+      pending_registration_ = size;
+      return;
+    }
     const auto status = Register(std::string(input.text()));
     if (!status.ok()) {
       error_ = status.message();
@@ -285,7 +392,7 @@ bool Workspace::HandleMenu(const Event& event, Size size) {
       menu_.reset();
     } else if (Fits(size)) {
       menu_.emplace(help ? CommandMenu::Mode::kHelp : CommandMenu::Mode::kPalette, output(),
-                    !browser_.empty());
+                    !browser_.empty(), ShowingDebugger());
     }
   } else if (menu_ && Fits(size)) {
     if (event.key != Key::kEnter) {
@@ -321,6 +428,9 @@ bool Workspace::Handle(const Event& event, Size size) {
   }
   if (event.key == Key::kEndOfInput || (event.key == Key::kControl && event.text == "q")) {
     return false;
+  }
+  if (debugger_ && debugger_->editing()) {
+    return (!Fits(size) && event.key != Key::kEscape) || debugger_->Handle(event);
   }
   if (event.key == Key::kResize && !registration_ && !maximized_ && !Sidebar(size) &&
       focus_ == Pane::kSchema) {
@@ -402,6 +512,9 @@ bool Workspace::Handle(const Event& event, Size size) {
           follow_caret_ = true;
           editor_.Handle(event);
         } else if (focus_ == Pane::kOutput) {
+          if (ShowingDebugger()) {
+            return debugger_->Handle(event);
+          }
           cell_ = output().Handle(event);
         } else {
           if (auto name = browser_.Handle(event.key)) {
@@ -423,23 +536,26 @@ bool Workspace::Handle(const Event& event, Size size) {
 void Workspace::DrawTabs(Frame& frame, Size size, std::string_view selected) {
   // Keep the cell coordinates visible on narrow screens. The pane heading
   // always identifies the current tab, even without the full tab strip.
-  constexpr int kCompact = 34;          // [Results] Explain Physical Analyze
-  constexpr int kFull = kCompact + 12;  // Four function key labels
+  constexpr std::array<std::string_view, kTabs.size()> kShort{"Rows", "Plan", "Phys", "Analyze",
+                                                              "Debug"};
+  constexpr int kShortWidth = 30;       // [Rows] Plan Phys Analyze Debug
+  constexpr int kCompact = 40;          // [Results] Explain Physical Analyze Debug
+  constexpr int kFull = kCompact + 16;  // Five function key labels
   const int room = size.columns - Narrow<int>(selected.size());
   if (maximized_ && focus_ != Pane::kOutput) {
     Put(frame, 0, 1, "antb1   SQL workspace", Style::kAccent);
     return;
   }
   int x = 0;
-  if (room >= kFull + 10 || (room < kCompact + 2 && room >= 10)) {
+  if (room >= kFull + 10 || (room < kShortWidth + 2 && room >= 10)) {
     Put(frame, 0, 1, "antb1", Style::kAccent);
     x = 8;
   }
-  if (room >= kCompact + 2) {
+  if (room >= kShortWidth + 2) {
     for (std::size_t i = 0; i < kTabs.size(); ++i) {
       const auto& spec = kTabs[i];
       auto label = room >= kFull + 2 ? std::format("{} {}", spec.shortcut, spec.name)
-                                     : std::string(spec.name);
+                                     : std::string(room >= kCompact + 2 ? spec.name : kShort[i]);
       if (i == active_) {
         label = std::format("[{}]", label);
       }
@@ -524,17 +640,42 @@ Screen Workspace::DrawContent(Size size, bool color) {
     const int row = maximized_ ? 1 : split;
     const int width = size.columns - left - 1;
     const auto& spec = kTabs[active_];
-    heading(Pane::kOutput, row, left, output().Title(spec.tab, spec.name, width - 2));
+    const bool debug = ShowingDebugger();
+    heading(Pane::kOutput, row, left,
+            debug ? debugger_->Title(width - 2) : output().Title(spec.tab, spec.name, width - 2));
     const Position origin{.row = row + 1, .column = left + 1};
-    if (output().empty()) {
+    const Size area{.rows = size.rows - row - 2, .columns = width};
+    if (OutputEmpty()) {
       frame.Put(origin, spec.hint, Style::kMuted);
+    } else if (debug) {
+      debugger_->Draw(frame, origin, area, focus_ == Pane::kOutput);
     } else {
-      output().Draw(frame, origin, {.rows = size.rows - row - 2, .columns = width},
-                    focus_ == Pane::kOutput);
+      output().Draw(frame, origin, area, focus_ == Pane::kOutput);
     }
   }
-  if (output().searching()) {
+  if (debugger_ && debugger_->searching()) {
+    screen.cursor = debugger_->DrawEditor(frame, size);
+  } else if (output().searching()) {
     screen.cursor = output().DrawSearch(frame, size);
+  } else if (focus_ == Pane::kOutput && kTabs[active_].tab == Tab::kDebug && OutputEmpty()) {
+    frame.Footer({{"F10 Debug", Key::kF10},
+                  {"^P Menu", Key::kControl, "p"},
+                  {"Esc SQL", Key::kEscape},
+                  {"^Q Quit", Key::kControl, "q"}});
+  } else if (focus_ == Pane::kOutput && ShowingDebugger()) {
+    if (size.columns < kSidebarWidth) {
+      frame.Footer({{"[ Prev", Key::kText, "["},
+                    {"] Next", Key::kText, "]"},
+                    {"E Evidence", Key::kText, "e"}});
+    } else {
+      frame.Footer({{"[ Prev", Key::kText, "["},
+                    {"] Next", Key::kText, "]"},
+                    {"A All", Key::kText, "a"},
+                    {"E Evidence", Key::kText, "e"},
+                    {"End Finish", Key::kEnd},
+                    {"F4 Max", Key::kF4},
+                    {"Esc SQL", Key::kEscape}});
+    }
   } else if (!selected.empty()) {
     if (size.columns < kSidebarWidth) {
       frame.Footer({{"Enter View", Key::kEnter},
@@ -587,7 +728,8 @@ Screen Workspace::DrawContent(Size size, bool color) {
                   {"F6 Explain", Key::kF6},
                   {"F8 Physical", Key::kF8},
                   {"F7 Analyze", Key::kF7},
-                  {"F9 History", Key::kF9},
+                  {"F9 SQL", Key::kF9},
+                  {"F10 Debug", Key::kF10},
                   {"^Q Quit", Key::kControl, "q"}});
   }
   return screen;

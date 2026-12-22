@@ -235,7 +235,7 @@ or column, Home and End to jump to the first or last item, and Left and Right to
 Left on a column selects its table. Enter inserts the selected name as one double-quoted SQL identifier,
 replaces any selection and returns to the editor. Ctrl+Z undoes the insertion.
 
-**F5 runs the selection or, with nothing selected, the entire buffer as one statement.** F6, F7 and F8
+**F5 runs the selection or, with nothing selected, the entire buffer as one statement.** F6, F7, F8 and F10
 use the same SQL. While a query runs, wait for the busy screen to close or press Ctrl+C to restore the
 terminal and exit the process.
 
@@ -245,10 +245,11 @@ terminal and exit the process.
 | F6 | Explain | Show the logical plan without executing the query. `tui --addresses` and `explain --addresses` add private operator addresses here only |
 | F8 | Physical | Show the physical plan without executing the query |
 | F7 | Analyze | Execute the query and show the physical plan with row counts, timings, peak memory and operator metrics |
+| F10 | Debug | Pause on the bound plan and step through optimization and physical planning without executing SQL |
 
 Use **Ctrl+Left** and **Ctrl+Right** to switch tabs without submitting SQL. Each tab keeps its own
 scroll position. Only Results previews the SQL that produced its output. Edits and successful table
-registrations mark previous output stale. F6 and F8 preserve the grid. F5 and F7 clear it before
+registrations mark previous output stale. F6, F8 and F10 preserve the grid. F5 and F7 clear it before
 execution, even if the query fails. Analyze discards the rows it produces. Press F5 to populate Results again.
 
 Explain, Physical and Analyze use color to distinguish operators, details and runtime statistics
@@ -305,7 +306,34 @@ back to the file. **Quitting discards all edits and history.**
 | Ctrl+Left, Ctrl+Right | Switch to the previous or next output tab |
 | /, n, N | Search a plan or diagnostic, then visit the next or previous match |
 | F9 | Recall a submission from history |
+| F10 | Start the optimizer debugger |
 | Ctrl+Q, Ctrl+C | Quit normally or interrupt with exit code 130 |
+
+### Debugging a plan
+
+Press **F10** and then **F4** for a larger view. The tree shows the current plan. A green `+`
+marks an addition, a yellow `~` a change and a cyan `↕` a move. The evidence pane lists removed
+operators with a red `-`. These markers also work with `NO_COLOR`. Step back to see the previous tree.
+
+| Key in Debug | Action |
+| --- | --- |
+| `]` or Ctrl+Y | Show the next saved step, continuing live planning when needed |
+| `[` or Ctrl+Z | Step back through saved plans |
+| Home, End | Return to the first step or finish planning |
+| A | Switch between changes only and every pass, including skipped passes |
+| E | Expand and scroll the evidence, or return to the plan. On narrow screens this switches the view |
+
+Logical steps start with L0. Physical steps P1 through P7 preview F5's initial plan with the saved
+execution settings. F8 still evaluates only planner settings. P6 shows the physical operators and
+the total physical build time. P7 reports validation. Use A to see steps with no visible change.
+Elapsed planning time excludes pauses. Costs and row estimates describe planner decisions. A dash
+indicates an unavailable estimate. Only F7 measures execution. Runtime guards and retries may change
+the plan that actually runs.
+
+Switching tabs alone preserves the live pause. Submitting another statement or registering a table
+ends that planning call. You can still browse the saved steps. F10 starts again with the current
+selection or buffer. The debugger limits saved plan and evidence detail to 16 MiB per history
+and labels truncated output. It does not write a trace file.
 
 ## Grammar
 
