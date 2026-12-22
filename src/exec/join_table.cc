@@ -821,16 +821,23 @@ arrow::Status JoinMarks::IndexMarked(arrow::MemoryPool* pool) {
 }
 
 arrow::Result<std::shared_ptr<arrow::Int64Array>> JoinMarks::MarkedBatchStarts(
-    int64_t batch_size, arrow::MemoryPool* pool, const JoinMarks* rejected) const {
+    int64_t batch_size, arrow::MemoryPool* pool, const JoinMarks* rejected, bool unmatched) const {
   ANTB1_CHECK(batch_size > 0);
   if (rejected != nullptr) {
     ANTB1_CHECK(rejected->rows_ == rows_);
   }
   arrow::Int64Builder starts(pool);
-  int64_t skip = 0;  // marked rows before the next batch starts
+  int64_t skip = 0;  // selected rows before the next batch starts
   int64_t base = 0;
   for (std::size_t word = 0; word < words_.size(); ++word) {
     std::uint64_t bits = words_[word].load(kOrder);
+    if (unmatched) {
+      bits = ~bits;
+      // Complementing a partial word also selects the padding beyond the last build row.
+      if (rows_ - base < 64) {
+        bits &= (std::uint64_t{1} << Narrow<unsigned>(rows_ - base)) - 1;
+      }
+    }
     if (rejected != nullptr) {
       bits &= ~rejected->words_[word].load(kOrder);
     }

@@ -2305,6 +2305,8 @@ with none of them beside it is a filter the run declined.
     memory limit is set.
     `parallel_probe_batches` counts batches returned by the parallel path.
     Its `find` and `gather` timings sum worker durations, which can overlap.
+    For a full join, `ready_probe_wait` measures time the consumer spends retrieving parallel
+    probe results in order.
     For two such left joins with unique builds and keys drawn from the original probe, a filter that
     requires either build's coalesced integer quantity to be positive can run before payload gathering.
     `quantity_filter_rows` and `quantity_filter_kept` count rows tested and kept in parallel waves.
@@ -2322,10 +2324,16 @@ with none of them beside it is a filter the run declined.
     indexes, since such a row is unmatched by definition), `unique` (1: no key repeats), `direct` (1: the table
     indexes its one integer key by value, ADR 0022) and `cols_dropped` (columns of its input it did not have to hold,
     because nothing above the join reads them: ADR 0026's C8a, and 0 for a build that holds them all);
-  - a `RightJoin`'s `emitted` (the build rows it returned after the probe: those the probes marked for a semi join,
-    those they did not plus the retained NULL-key ones for an anti or a full join), and the same `emitted` on the
-    `HashJoin` of a full join whose probe is no part pipeline, which emits those rows itself; their gather counts in
-    its `gather`.
+  - `emitted` counts the build rows a `RightJoin` returns after probing. A semi join returns marked
+    rows. An anti or full join returns unmarked rows followed by the retained NULL-key rows.
+    A `HashJoin` that emits its own unmatched build rows reports the same count. `emit_wall`
+    measures elapsed time preparing and returning those batches. Serial gathers contribute to
+    `gather`, while `gather_range_work` sums worker time across parallel batches.
+  - A full `HashJoin` that emits its own unmatched rows can gather the keyed batches in parallel
+    after the last probe. `parallel_emit_batches` counts those batches. The consumer returns them
+    in the same order and with the same boundaries as serial execution, then returns the NULL-key
+    batches. If the parallel gather runs out of memory, the consumer resumes serially at the
+    first batch it has yet to return.
 - The counts do not depend on the number of threads, except under a `LIMIT` (it stops parts that already started,
   and how many depends on the threads) and after a part ran out of memory next to others (it runs again alone). The
   times do depend on the threads.

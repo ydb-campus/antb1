@@ -706,10 +706,58 @@ BuildRowEmitter::BuildRowEmitter(std::shared_ptr<arrow::Schema> schema, int buil
     : schema_(std::move(schema)), build_offset_(build_offset), unmatched_(unmatched) {}
 
 void BuildRowEmitter::Reset(int64_t position) {
+  gathers_.reset();  // join workers before their build or context can be released
+  starts_.reset();
+  next_gather_ = 0;
   position_ = position;
   null_chunk_ = 0;
   null_row_ = 0;
   rows_.clear();
+}
+
+arrow::Status BuildRowEmitter::StartGather(const std::shared_ptr<JoinBuild>& build,
+                                           const ExecContext& ctx, ProfileNode* profile) {
+  if (ctx.executor == nullptr || build->table()->num_rows() <= ctx.batch_size ||
+      (ctx.budget != nullptr && ctx.budget->under_pressure())) {
+    return arrow::Status::OK();
+  }
+  // A FULL join can put a parent over its budget while prefetched results are live,
+  // even when every individual gather fits. It needs a serial retry boundary.
+  constexpr int64_t kMinGatherBatchRows = 512;
+  if (unmatched_ && (ctx.ready_probe_used == nullptr || ctx.threads <= 1 ||
+                     ctx.executor->IsCurrentExecutor() || ctx.batch_size < kMinGatherBatchRows)) {
+    return arrow::Status::OK();
+  }
+  auto index =
+      build->marks()->MarkedBatchStarts(ctx.batch_size, ctx.pool, build->rejected(), unmatched_);
+  if (!index.ok() && index.status().IsOutOfMemory()) {
+    return arrow::Status::OK();
+  }
+  ARROW_RETURN_NOT_OK(index.status());
+  if ((*index)->length() < 2) {
+    return arrow::Status::OK();
+  }
+  if (unmatched_) {
+    ctx.ready_probe_used->store(true, std::memory_order_relaxed);
+  }
+  starts_ = *std::move(index);
+  // Reset joins the scheduler before freeing the index. Keep its last owning reference
+  // on the consumer even if the executor holds a completed task a little longer.
+  auto task = [starts = starts_.get(), schema = schema_, offset = build_offset_,
+               unmatched = unmatched_, build, ctx,
+               profile](int64_t i, const std::atomic<bool>& stop) -> arrow::Result<Batch> {
+    if (stop.load(std::memory_order_relaxed)) {
+      return Batch{};
+    }
+    const ProfileTimer work(profile, "gather_range_work");
+    const int64_t end =
+        i + 1 < starts->length() ? starts->Value(i + 1) : build->table()->num_rows();
+    return MarkedBatch(*build, schema, starts->Value(i), end, ctx, offset, unmatched);
+  };
+  gathers_ = std::make_unique<PartScheduler<Batch>>(starts_->length(), std::move(task),
+                                                    ctx.executor, ctx.threads, ctx.budget);
+  gathers_->set_profile(profile);
+  return arrow::Status::OK();
 }
 
 arrow::Result<std::optional<Batch>> BuildRowEmitter::Next(JoinBuild& build, int64_t batch_size,
@@ -723,6 +771,30 @@ arrow::Result<std::optional<Batch>> BuildRowEmitter::Next(JoinBuild& build, int6
     return arrow::Status::Invalid("a join that emits its build rows lost its build");
   }
   const int64_t num_rows = table->num_rows();
+  if (gathers_ != nullptr) {
+    if (gathers_->done()) {
+      // Workers only gather keyed rows. The consumer still owns the NULL-key suffix.
+      Reset(num_rows);
+    } else {
+      auto batch = gathers_->Next();
+      if (batch.ok()) {
+        ++next_gather_;
+        if (profile != nullptr) {
+          profile->Add("emitted", MetricUnit::kCount, batch->data->num_rows());
+          if (unmatched_) {
+            profile->Add("parallel_emit_batches", MetricUnit::kCount, 1);
+          }
+        }
+        return *std::move(batch);
+      }
+      if (!batch.status().IsOutOfMemory()) {
+        return batch.status();
+      }
+      // Drop the optional index and prefetched batches. Resume exactly at the first
+      // result that the consumer did not receive, even if refilling the window failed.
+      Reset(starts_->Value(next_gather_));
+    }
+  }
   rows_.clear();
   while (position_ < num_rows && std::cmp_less(rows_.size(), batch_size)) {
     const auto at = static_cast<std::uint32_t>(position_);
@@ -810,9 +882,10 @@ arrow::Result<std::optional<Batch>> BuildRowEmitter::NextNullKeyed(const JoinTab
 arrow::Result<Batch> BuildRowEmitter::MarkedBatch(JoinBuild& build,
                                                   std::shared_ptr<arrow::Schema> schema,
                                                   int64_t begin, int64_t end,
-                                                  const ExecContext& ctx) {
+                                                  const ExecContext& ctx, int build_offset,
+                                                  bool unmatched) {
   MemoryReservation scratch;
-  BuildRowEmitter emitter(std::move(schema), 0, false);
+  BuildRowEmitter emitter(std::move(schema), build_offset, unmatched);
   emitter.position_ = begin;
   const int64_t capacity = std::min(end - begin, ctx.batch_size);
   scratch.Reset(ctx.budget);
@@ -890,40 +963,6 @@ void PartRightJoinOperator::StartProbe(const std::shared_ptr<const PartPipeline>
   scheduler_->set_profile(profile());
 }
 
-arrow::Status PartRightJoinOperator::StartGather() {
-  // Keep tiny inputs, tight budgets, and joins with an unmatched tail on the original path.
-  if (build_->kind() != plan::JoinKind::kSemi || context_.executor == nullptr ||
-      build_->table()->num_rows() <= context_.batch_size ||
-      (context_.budget != nullptr && context_.budget->under_pressure())) {
-    return arrow::Status::OK();
-  }
-  auto index =
-      build_->marks()->MarkedBatchStarts(context_.batch_size, context_.pool, build_->rejected());
-  if (!index.ok() && index.status().IsOutOfMemory()) {
-    return arrow::Status::OK();
-  }
-  ARROW_RETURN_NOT_OK(index.status());
-  if ((*index)->length() < 2) {
-    return arrow::Status::OK();
-  }
-  starts_ = *std::move(index);
-  auto task = [starts = starts_, schema = schema_, build = build_, ctx = context_,
-               profile = profile()](int64_t i,
-                                    const std::atomic<bool>& stop) -> arrow::Result<Batch> {
-    if (stop.load(std::memory_order_relaxed)) {
-      return Batch{};
-    }
-    const ProfileTimer work(profile, "gather_range_work");
-    const int64_t end =
-        i + 1 < starts->length() ? starts->Value(i + 1) : build->table()->num_rows();
-    return BuildRowEmitter::MarkedBatch(*build, schema, starts->Value(i), end, ctx);
-  };
-  gathers_ = std::make_unique<PartScheduler<Batch>>(
-      starts_->length(), std::move(task), context_.executor, context_.threads, context_.budget);
-  gathers_->set_profile(profile());
-  return arrow::Status::OK();
-}
-
 arrow::Status PartRightJoinOperator::FinishProbePhase() {
   const bool first = phases_started_ == 0;
   ReleaseBuilds(first ? first_builds_ : probes_[phases_started_ - 1].auxiliary_builds);
@@ -975,7 +1014,9 @@ arrow::Result<Batch> PartRightJoinOperator::Next() {
       }
       probed_ = true;
       const ProfileTimer emit_wall(profile(), "emit_wall");
-      ARROW_RETURN_NOT_OK(StartGather());
+      if (build_->kind() == plan::JoinKind::kSemi) {
+        ARROW_RETURN_NOT_OK(emitter_.StartGather(build_, context_, profile()));
+      }
       break;
     }
     arrow::Result<PartBatches> part = [&] {
@@ -992,42 +1033,18 @@ arrow::Result<Batch> PartRightJoinOperator::Next() {
     return Batch{};
   }
   const ProfileTimer emit_wall(profile(), "emit_wall");
-  if (gathers_ != nullptr && !gathers_->done()) {
-    auto batch = gathers_->Next();
-    if (batch.ok()) {
-      ++next_gather_;
-      if (profile() != nullptr) {
-        profile()->Add("emitted", MetricUnit::kCount, batch->data->num_rows());
-      }
-      return batch;
-    }
-    if (!batch.status().IsOutOfMemory()) {
-      return batch.status();
-    }
-    // The optional index and scratch must never make the query fail. Release them, then
-    // resume on the consumer at exactly the batch whose allocation failed.
-    emitter_.Reset(starts_->Value(next_gather_));
-    gathers_.reset();
-    starts_.reset();
+  ARROW_ASSIGN_OR_RAISE(auto out,
+                        emitter_.Next(*build_, context_.batch_size, context_.pool, profile()));
+  if (out.has_value()) {
+    return *std::move(out);
   }
-  if (gathers_ == nullptr) {
-    ARROW_ASSIGN_OR_RAISE(auto out,
-                          emitter_.Next(*build_, context_.batch_size, context_.pool, profile()));
-    if (out.has_value()) {
-      return *std::move(out);
-    }
-  }
-  gathers_.reset();
-  starts_.reset();
   ended_ = true;
   PartsDone();  // after the last row: the callback releases the build, whose rows this just read
   return Batch{};
 }
 
 arrow::Status PartRightJoinOperator::Close() {
-  gathers_.reset();  // join workers before their build or context can be released
-  starts_.reset();
-  next_gather_ = 0;
+  emitter_.Reset();
   scheduler_.reset();  // stops the parts still running and waits for them
   if (phases_started_ > 0) {
     ReleaseBuilds(probes_[phases_started_ - 1].auxiliary_builds);
@@ -1037,7 +1054,6 @@ arrow::Status PartRightJoinOperator::Close() {
   context_ = {};
   current_.reset();
   next_ = 0;
-  emitter_.Reset();
   probed_ = false;
   ended_ = false;
   return arrow::Status::OK();
@@ -1409,6 +1425,7 @@ arrow::Result<Batch> HashJoinOperator::Next() {
         Batch& slot = ready_batches_[next_ready_];
         Batch out;
         if (ready_probes_) {
+          const ProfileTimer wait(profile(), "ready_probe_wait");
           ARROW_ASSIGN_OR_RAISE(out, ready_probes_->Next());
           slot = {};
         } else {
@@ -1436,8 +1453,10 @@ arrow::Result<Batch> HashJoinOperator::Next() {
     }
   }
   if (tailing_) {
-    ARROW_ASSIGN_OR_RAISE(std::optional<Batch> out,
-                          tail_rows_.Next(*build_, batch_size_, ctx_.pool, profile()));
+    ARROW_ASSIGN_OR_RAISE(auto out, [&] {
+      const ProfileTimer emit_wall(profile(), "emit_wall");
+      return tail_rows_.Next(*build_, batch_size_, ctx_.pool, profile());
+    }());
     if (out.has_value()) {
       return *std::move(out);
     }
@@ -2063,6 +2082,10 @@ arrow::Status HashJoinOperator::Pull() {
     if (own_tail_) {
       // The marks are final: the build rows no probe row matched come next, and the build stays
       // until they have (End releases it).
+      if (kind_ == plan::JoinKind::kFull && !full_counts_ && !bounded_consumer_) {
+        const ProfileTimer emit_wall(profile(), "emit_wall");
+        ARROW_RETURN_NOT_OK(tail_rows_.StartGather(build_, ctx_, profile()));
+      }
       done_ = true;
       tailing_ = true;
       batch_ = Batch{};
@@ -3237,6 +3260,7 @@ arrow::Result<std::optional<Batch>> HashJoinOperator::ApplyResiduals(Batch out) 
 }
 
 void HashJoinOperator::End() {
+  tail_rows_.Reset();
   ready_probes_.reset();
   Free(ready_batches_);
   ready_memory_.Release();
@@ -3278,7 +3302,6 @@ arrow::Status HashJoinOperator::Close() {
   End();
   tailing_ = false;
   full_counts_emitted_ = false;
-  tail_rows_.Reset();
   opened_ = false;
   started_ = false;
   done_ = false;

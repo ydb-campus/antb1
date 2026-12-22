@@ -1608,10 +1608,13 @@ TEST_F(JoinTableTest, MarkedBatchStartsPreserveSerialBatchBoundaries) {
   ASSERT_TRUE(empty.ok());
   EXPECT_EQ((*empty)->length(), 0);
   std::vector<int64_t> selected;
+  std::vector<int64_t> unmarked;
   for (std::uint32_t row = 0; row < 513; ++row) {
     if (row <= 65 || (row >= 255 && row % 3 == 0) || row == 512) {
       (*made)->Mark(row);
       selected.push_back(row);
+    } else {
+      unmarked.push_back(row);
     }
   }
   const auto excluded = JoinMarks::Make(513, nullptr);
@@ -1619,22 +1622,51 @@ TEST_F(JoinTableTest, MarkedBatchStartsPreserveSerialBatchBoundaries) {
   for (const std::uint32_t row : {0U, 63U, 64U, 65U, 511U, 512U}) {
     (*excluded)->Mark(row);
   }
-  for (const JoinMarks* rejected :
-       {static_cast<const JoinMarks*>(nullptr), static_cast<const JoinMarks*>(excluded->get())}) {
-    auto expected = selected;
-    if (rejected != nullptr) {
-      std::erase_if(expected,
-                    [&](int64_t row) { return rejected->marked(Narrow<std::uint32_t>(row)); });
-    }
-    for (const int64_t size : {1, 3, 63, 64, 65, 512}) {
-      auto starts = marks.MarkedBatchStarts(size, arrow::default_memory_pool(), rejected);
-      ASSERT_TRUE(starts.ok()) << starts.status().ToString();
-      const auto stride = static_cast<std::size_t>(size);
-      ASSERT_EQ((*starts)->length(), (expected.size() + stride - 1) / stride);
-      for (std::size_t i = 0; i < expected.size(); i += stride) {
-        EXPECT_EQ((*starts)->Value(static_cast<int64_t>(i / stride)), expected[i]);
+  for (const bool unmatched : {false, true}) {
+    for (const JoinMarks* rejected : std::array<const JoinMarks*, 2>{nullptr, excluded->get()}) {
+      auto expected = unmatched ? unmarked : selected;
+      if (rejected != nullptr) {
+        std::erase_if(expected,
+                      [&](int64_t row) { return rejected->marked(Narrow<std::uint32_t>(row)); });
+      }
+      for (const int64_t size : {1, 3, 63, 64, 65, 512}) {
+        auto starts =
+            marks.MarkedBatchStarts(size, arrow::default_memory_pool(), rejected, unmatched);
+        ASSERT_TRUE(starts.ok()) << starts.status().ToString();
+        const auto stride = static_cast<std::size_t>(size);
+        ASSERT_EQ((*starts)->length(), (expected.size() + stride - 1) / stride);
+        for (std::size_t i = 0; i < expected.size(); i += stride) {
+          EXPECT_EQ((*starts)->Value(static_cast<int64_t>(i / stride)), expected[i]);
+        }
       }
     }
+  }
+}
+
+TEST_F(JoinTableTest, UnmatchedBatchStartsAreEmptyForZeroRows) {
+  const auto marks = JoinMarks::Make(0, nullptr);
+  ASSERT_TRUE(marks.ok()) << marks.status();
+  const auto starts =
+      (*marks)->MarkedBatchStarts(1, arrow::default_memory_pool(), nullptr, /*unmatched=*/true);
+  ASSERT_TRUE(starts.ok()) << starts.status();
+  EXPECT_EQ((*starts)->length(), 0);
+}
+
+TEST_F(JoinTableTest, UnmatchedBatchStartsStopAtTheLastRealBit) {
+  for (const std::uint32_t rows : {63U, 64U, 65U, 127U, 128U, 129U}) {
+    SCOPED_TRACE(rows);
+    const auto marks = JoinMarks::Make(rows, nullptr).ValueOrDie();
+    for (std::uint32_t row = 0; row < rows - 1; ++row) {
+      marks->Mark(row);
+    }
+    const auto starts = [&] {
+      return marks->MarkedBatchStarts(1, arrow::default_memory_pool(), nullptr, /*unmatched=*/true);
+    };
+    const auto last = starts().ValueOrDie();
+    ASSERT_EQ(last->length(), 1);
+    EXPECT_EQ(last->Value(0), rows - 1);
+    marks->Mark(rows - 1);
+    EXPECT_EQ(starts().ValueOrDie()->length(), 0);
   }
 }
 

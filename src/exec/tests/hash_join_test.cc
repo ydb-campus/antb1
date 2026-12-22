@@ -8444,6 +8444,8 @@ void CheckFullJoinOverGroupedBatches(arrow::internal::ThreadPool* pool) {
   ASSERT_TRUE(serial.ok()) << serial.status().ToString();
   EXPECT_EQ(Sorted(RowsOf(**serial)), expected);
   EXPECT_EQ(MetricOf(serial_profile, "parallel_probe_batches").value_or(0), 0);
+  EXPECT_FALSE(MetricOf(serial_profile, "ready_probe_wait").has_value());
+  EXPECT_TRUE(MetricOf(serial_profile, "emit_wall").has_value());
 
   MemoryBudget budget(64 * 1024 * 1024);
   ExecContext ctx = ContextOf(pool, 2048, &budget);
@@ -8484,7 +8486,137 @@ void CheckFullJoinOverGroupedBatches(arrow::internal::ThreadPool* pool) {
   ASSERT_TRUE(parallel.ok()) << parallel.status().ToString();
   EXPECT_TRUE((*parallel)->Equals(**serial));
   EXPECT_GT(MetricOf(profile, "parallel_probe_batches").value_or(0), 1);
+  EXPECT_TRUE(MetricOf(profile, "ready_probe_wait").has_value());
   ASSERT_NO_FATAL_FAILURE(CheckFullJoinCountsOverGroupedBatches(pool, probe, build));
+}
+
+// Four 64K chunks enable direct window output. Each of the 64 partitions counts from 1
+// to 4096. The even build keys match half the counts and leave 2049 rows for the tail.
+void CheckFullJoinOverWindowBatches(arrow::internal::ThreadPool* pool) {
+  constexpr int64_t kRows = int64_t{4} * 65'536;
+  constexpr int64_t kBatch = 1024;
+  const auto probe = KeyTable("p", 1, kRows, [](int64_t i) { return i % 64; });
+  const auto build = KeyTable("b", 1, 4097, [](int64_t i) { return 2 * (i + 1); });
+  const plan::WindowCall count{.aggregate = plan::AggKind::kCountStar,
+                               .partition_by = {Column(0, "pk", LogicalType::kBigInt)},
+                               .order_by = {{.column = Column(1, "pid", LogicalType::kBigInt)}},
+                               .frame = plan::WindowCall::Frame::kRowsPrefix,
+                               .frame_omitted = false,
+                               .name = "n"};
+  const auto window = Node(plan::WindowNode{.input = ScanOf(probe, "p"), .calls = {count}});
+  const auto join =
+      JoinOf(plan::JoinKind::kFull, window, ScanOf(build, "b"),
+             {Column(2, "n", LogicalType::kBigInt)}, {Column(0, "bk", LogicalType::kBigInt)});
+  const auto plan = PlanOf(join, 5);
+  const auto serial = RunPlan(plan, ContextOf(nullptr, kBatch));
+  ASSERT_TRUE(serial.ok()) << serial.status();
+  ASSERT_EQ((*serial)->num_rows(), kRows + 2049);
+
+  std::atomic<bool> used = false;
+  auto ctx = ContextOf(pool, kBatch);
+  ctx.ready_probe_used = &used;
+  ProfileNode profile;
+  const auto parallel = RunPlan(plan, ctx, &profile);
+  ASSERT_TRUE(parallel.ok()) << parallel.status();
+  EXPECT_EQ(MetricOf(*profile.Child(0), "direct_prefix_columns"), 1);
+  EXPECT_GT(MetricOf(profile, "parallel_probe_batches").value_or(0), 1);
+  EXPECT_GT(MetricOf(profile, "parallel_emit_batches").value_or(0), 1);
+  EXPECT_TRUE((*parallel)->Equals(**serial));
+}
+
+// One probe batch cannot dispatch ready probes. Only the tail can set the retry flag.
+void CheckFullJoinTail(arrow::internal::ThreadPool* pool) {
+  constexpr int64_t kBatch = 512;
+  constexpr int64_t kPart = kBatch + 3;
+  const auto table = KeyTable("b", 3, kPart, [](int64_t i) -> std::optional<int64_t> {
+    if (i % kPart == 0) {
+      return std::nullopt;
+    }
+    return i;
+  });
+  const auto build = ScanBuild(plan::JoinKind::kFull, table, {0});
+  std::vector<std::optional<int64_t>> keys(kBatch);
+  std::ranges::iota(keys, int64_t{0});
+  auto join = MakeJoin(SourceOf(Int64Schema({"p"}), {Int64s(keys)}), build, {0},
+                       /*prepares=*/true);
+  ASSERT_NE(join, nullptr);
+  const auto serial = Batches(*join, ContextOf(nullptr, kBatch));
+  ASSERT_TRUE(serial.ok()) << serial.status();
+  // Matches 1..511 leave two full keyed batches and seven more rows before the NULL keys.
+  ASSERT_GT(serial->size(), 4U);
+  EXPECT_EQ(serial->at(3).data->num_rows(), 7);
+  EXPECT_EQ(serial->back().data->column(1)->null_count(), serial->back().data->num_rows());
+
+  constexpr int64_t kLimit = int64_t{64} * 1024 * 1024;
+  MemoryBudget budget(kLimit);
+  std::atomic<bool> used = false;
+  auto ctx = ContextOf(pool, kBatch, &budget);
+  const auto check = [&](bool parallel) {
+    ProfileNode profile;
+    join->set_profile(&profile);
+    used = false;
+    const auto actual = Batches(*join, ctx);
+    join->set_profile(nullptr);
+    ASSERT_TRUE(actual.ok()) << actual.status();
+    ASSERT_EQ(actual->size(), serial->size());
+    for (std::size_t i = 0; i < serial->size(); ++i) {
+      EXPECT_TRUE(actual->at(i).data->Equals(*serial->at(i).data)) << i;
+    }
+    EXPECT_EQ(used.load(), parallel);
+    EXPECT_TRUE(MetricOf(profile, "emit_wall").has_value());
+    EXPECT_EQ(MetricOf(profile, "parallel_emit_batches").value_or(0), parallel ? 3 : 0);
+    EXPECT_EQ(MetricOf(profile, "emitted"), (3 * kPart) - (kBatch - 1));
+  };
+  ASSERT_NO_FATAL_FAILURE(check(false));  // no retry boundary
+  ctx.ready_probe_used = &used;
+  ProfileNode early;
+  join->set_profile(&early);
+  ASSERT_TRUE(join->Open(ctx).ok());
+  while (MetricOf(early, "parallel_emit_batches").value_or(0) == 0) {
+    const auto batch = join->Next();
+    ASSERT_TRUE(batch.ok()) << batch.status();
+    ASSERT_FALSE(batch->end());
+  }
+  ASSERT_TRUE(join->Close().ok());
+  EXPECT_EQ(build->table(), nullptr);
+  EXPECT_EQ(budget.bytes_allocated(), 0);
+  ASSERT_NO_FATAL_FAILURE(check(true));  // reopen after stopping mid-tail
+  MemoryReservation pressure;
+  pressure.Reset(&budget);
+  ASSERT_TRUE(pressure.Resize((kLimit / 2) + 1).ok());
+  ASSERT_NO_FATAL_FAILURE(check(false));
+  pressure.Release();
+  join->SetMayStopEarly();
+  ASSERT_NO_FATAL_FAILURE(check(false));
+  EXPECT_EQ(budget.bytes_allocated(), 0);
+
+  // With two slots the fourth submission refills after taking the second result. An OOM
+  // drops that result, so the serial cursor must resume at the second batch, not the third.
+  ASSERT_TRUE(build->Prepare(ctx).ok());
+  ASSERT_TRUE(build->PrepareMarks(ctx).ok());
+  testing::RefusingExecutor refuse(pool, 3, arrow::Status::OutOfMemory("gather refill"));
+  ctx.executor = &refuse;
+  ctx.threads = 2;
+  ProfileNode fallback;
+  BuildRowEmitter expected(table->schema(), 0, true);
+  BuildRowEmitter resumed(table->schema(), 0, true);
+  ASSERT_TRUE(resumed.StartGather(build, ctx, &fallback).ok());
+  while (true) {
+    auto want = expected.Next(*build, kBatch, ctx.pool, nullptr);
+    auto got = resumed.Next(*build, kBatch, ctx.pool, &fallback);
+    ASSERT_TRUE(want.ok()) << want.status();
+    ASSERT_TRUE(got.ok()) << got.status();
+    const auto& serial_batch = *want;
+    const auto& resumed_batch = *got;
+    if (!serial_batch.has_value() || !resumed_batch.has_value()) {
+      EXPECT_EQ(serial_batch.has_value(), resumed_batch.has_value());
+      break;
+    }
+    EXPECT_TRUE(serial_batch->data->Equals(*resumed_batch->data));
+  }
+  EXPECT_EQ(MetricOf(fallback, "parallel_emit_batches"), 1);
+  build->Release();
+  EXPECT_EQ(budget.bytes_allocated(), 0);
 }
 
 // A left join returns an entire ready wave to the next left join in probe order.
@@ -8853,6 +8985,8 @@ void CheckBoundQuantityFilter(arrow::internal::ThreadPool* pool) {
 TEST_F(HashJoinTest, AFullJoinOverPartsGivesTheSameRowsOnAnyNumberOfThreads) {
   const auto pool = MakeThreadPool();
   ASSERT_NO_FATAL_FAILURE(CheckFullJoinOverGroupedBatches(pool.get()));
+  ASSERT_NO_FATAL_FAILURE(CheckFullJoinOverWindowBatches(pool.get()));
+  ASSERT_NO_FATAL_FAILURE(CheckFullJoinTail(pool.get()));
   ASSERT_NO_FATAL_FAILURE(CheckReadyProbeAllocationFailures(pool.get(), plan::JoinKind::kFull));
   ASSERT_NO_FATAL_FAILURE(CheckReadyProbeAllocationFailures(pool.get(), plan::JoinKind::kLeft));
   ASSERT_NO_FATAL_FAILURE(CheckGroupedLeftJoinChain(pool.get()));

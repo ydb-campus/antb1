@@ -810,6 +810,7 @@ struct WindowOperator::State {
   arrow::RecordBatchVector input;
   WindowBuckets buckets;
   std::vector<Specification> specifications;
+  std::span<const std::shared_ptr<arrow::Array>> ready;
   PoolVector<RowRef> refs;
   std::size_t rows = 0;
   std::size_t chunk = 0;
@@ -1133,8 +1134,34 @@ arrow::Status WindowOperator::Prepare() {
     }
     // table and its aggregate states die here; only finalized chunks and row mappings remain.
   }
+  // Direct columns all have the same piece boundaries, including short tails at input
+  // batch boundaries. A gather in even one specification can still shorten the next batch.
+  if (!s.specifications.empty() && std::ranges::all_of(s.specifications, [](const auto& spec) {
+        return !spec.direct.empty();
+      })) {
+    // Reserve the column references for one pull up front. Only heap metadata is needed to
+    // wrap the existing arrays, even if a consumer spends the remaining budget between pulls.
+    ARROW_RETURN_NOT_OK(Charge(s.memory, Narrow<std::size_t>(schema_->num_fields()),
+                               sizeof(arrow::ArrayVector::value_type)));
+    s.ready = s.specifications.front().direct.front();
+  }
   s.prepared = true;
   return arrow::Status::OK();
+}
+
+std::size_t WindowOperator::ReadyBatches(std::size_t limit, int64_t min_rows,
+                                         int64_t max_rows) const {
+  if (!state_) {
+    return 0;
+  }
+  std::size_t count = 0;
+  for (const auto& piece : state_->ready.first(std::min(limit, state_->ready.size()))) {
+    if (piece->length() < min_rows || piece->length() > max_rows) {
+      break;
+    }
+    ++count;
+  }
+  return count;
 }
 
 arrow::Result<Batch> WindowOperator::NextBatch() {
@@ -1156,7 +1183,10 @@ arrow::Result<Batch> WindowOperator::NextBatch() {
     MemoryReservation scratch;
     scratch.Reset(s.ctx.budget);
     arrow::ArrayVector columns;
-    ARROW_RETURN_NOT_OK(Reserve(columns, static_cast<std::size_t>(schema_->num_fields()), scratch));
+    if (s.ready.empty()) {
+      ARROW_RETURN_NOT_OK(
+          Reserve(columns, static_cast<std::size_t>(schema_->num_fields()), scratch));
+    }
     columns.resize(static_cast<std::size_t>(schema_->num_fields()));
     const auto width = static_cast<std::size_t>(input->num_columns());
     for (std::size_t i = 0; i < width; ++i) {
@@ -1267,6 +1297,9 @@ arrow::Result<Batch> WindowOperator::NextBatch() {
       return status;
     }
     auto batch = arrow::RecordBatch::Make(schema_, Narrow<int64_t>(count), std::move(columns));
+    if (!s.ready.empty()) {
+      s.ready = s.ready.subspan(1);
+    }
     if (input_partition_ != nullptr) {
       output_partition_.bucket = s.buckets.chunks[s.chunk];
     }
