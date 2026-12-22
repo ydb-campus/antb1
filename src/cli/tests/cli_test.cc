@@ -1055,14 +1055,15 @@ TEST_F(CliTest, JsonPlacesTheBuildOnTheCorrespondingSideOfItsHashJoin) {
   ASSERT_NO_FATAL_FAILURE(WriteDistinctKeys(x));
   fs::copy_file(x, y1);
   fs::copy_file(x, y2);
+  const auto table_y = std::format("y={},{}", y1, y2);
   for (const auto* mode : {"--physical", "--analyze"}) {
     for (const bool left : {true, false}) {
       SCOPED_TRACE(mode);
       SCOPED_TRACE(left);
       const auto run =
           Invoke({"explain", mode, "--threads", "1", "--format", "json", "--join-order", "dpccp",
-                  "--build-side-ratio", left ? "1" : "4", "--table", "x=" + x, "--table",
-                  "y=" + y1 + "," + y2, "-c", "SELECT COUNT(*) FROM x JOIN y ON x.k = y.k"});
+                  "--build-side-ratio", left ? "1" : "4", "--table", "x=" + x, "--table", table_y,
+                  "-c", "SELECT COUNT(*) FROM x JOIN y ON x.k = y.k"});
       ASSERT_EQ(run.code, kExitOk) << run.err;
       const auto join =
           run.out.find(left ? R"("name":"HashJoin","detail":"Join INNER build=left )"
