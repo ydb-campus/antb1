@@ -220,6 +220,8 @@ class PartGrouper {
   arrow::Status Add(const Batch& batch, ProfileNode* profile);
   // Adds a batch's rows (without a selection).
   arrow::Status Add(const arrow::RecordBatch& rows, ProfileNode* profile);
+  // An exact rollup can route the tail of its first batch once the prefix proves low reduction.
+  arrow::Status AddRollup(const arrow::RecordBatch& rows, ProfileNode* profile);
   // Partitions the part's table and hands the groups and their counts to the consumer.
   arrow::Result<std::shared_ptr<PartGroups>> Finish(ProfileNode* profile);
 

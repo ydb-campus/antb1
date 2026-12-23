@@ -956,6 +956,14 @@ A CASE or COALESCE carries that proof only when every result arm fits. A raw sca
 outside the declared precision. The row bound times the proven magnitude must fit at the original scale. Without
 that proof, each grouping set accumulates its own wide decimal state in the original order.
 
+For an exact nested rollup with at least two subtotal levels, a part can route rows before
+finishing its first batch. The batch must fill the routing sample (32,768 to 65,536 rows)
+and the calls must allow raw routing. After grouping the first third, the worker compares
+the number of groups with one quarter of the **whole batch**. If it already exceeds that
+threshold, even a tail of repeats cannot achieve fourfold reduction. The worker routes the
+tail to the final partitions, which consume it after the local groups. Otherwise the worker
+finishes grouping the batch and applies the usual reduction test.
+
 A grouped producer can distribute its output on one requested grouping column. Its part tables
 still compare every grouping key. Raw rows, partial groups and derived grouping sets use the
 same routing hash when the set includes the column. Each such subtotal is complete in its
