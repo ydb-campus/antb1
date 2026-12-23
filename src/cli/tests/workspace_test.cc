@@ -519,6 +519,25 @@ TEST(Workspace, PlanErrorsAndSearchRespectSelectionAndModalInput) {
   EXPECT_FALSE(draw().contains("\033[4m!\033[0m"));
 }
 
+TEST(Workspace, DebugKeepsSelectedSqlDiagnosticsSearchableUntilAnEdit) {
+  Workspace ui("draft\nSELECT * FROM absent");
+  const auto draw = [&] { return ui.Draw(kWide, false).frame.Render(); };
+  ASSERT_TRUE(ui.Handle({.key = Key::kDown}, kWide));
+  ASSERT_TRUE(ui.Handle({.key = Key::kEnd, .shift = true}, kWide));
+  ASSERT_TRUE(ui.Handle({.key = Key::kF10}, kWide));
+  ASSERT_TRUE(ui.RunPending([] { return false; }));
+  EXPECT_TRUE(draw().contains("bind error at line 2, column 15"));
+  EXPECT_TRUE(draw().contains("Debug  Selection"));
+  EXPECT_TRUE(draw().contains("\033[4m!\033[0m"));
+  ASSERT_TRUE(ui.Handle({.key = Key::kText, .text = "/"}, kWide));
+  EXPECT_TRUE(draw().contains("Find /"));
+  ASSERT_TRUE(ui.Handle({.key = Key::kEscape}, kWide));
+  ASSERT_TRUE(ui.Handle({.key = Key::kEscape}, kWide));
+  ASSERT_TRUE(ui.Handle({.key = Key::kText, .text = "x"}, kWide));
+  EXPECT_TRUE(draw().contains("Debug [stale]"));
+  EXPECT_FALSE(draw().contains("\033[4m!\033[0m"));
+}
+
 TEST(Workspace, PaletteFiltersNamesAndShortcutsAndDispatchesTheSelectedAction) {
   Workspace ui("SELECT * FROM absent");
   const auto key = [&](Key code) { EXPECT_TRUE(ui.Handle({.key = code}, kWide)); };
@@ -555,6 +574,15 @@ TEST(Workspace, PaletteFiltersNamesAndShortcutsAndDispatchesTheSelectedAction) {
   EXPECT_TRUE(ui.BusyMessage(Key::kEnter, kWide).empty());
   key(Key::kEnter);
   EXPECT_TRUE(draw().contains("F8 Show physical plan"));
+  ASSERT_TRUE(ui.Handle(Ctrl("p"), kWide));
+  filter("F1");
+  EXPECT_TRUE(ui.BusyMessage(Key::kEnter, kWide).empty());
+  key(Key::kEnter);
+  EXPECT_TRUE(draw().contains("Shortcuts"));
+  key(Key::kEscape);
+  ASSERT_TRUE(ui.Handle(Ctrl("p"), kWide));
+  filter("F10");
+  EXPECT_EQ(ui.BusyMessage(Key::kEnter, kWide), "Debugging optimizations...");
   EXPECT_EQ(ui.editor().text(), "SELECT * FROM absent");
 }
 

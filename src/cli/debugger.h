@@ -4,6 +4,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "antb1/engine/session.h"
@@ -15,7 +16,9 @@ namespace antb1::cli::tui {
 
 class Debugger {
  public:
-  void Run(engine::Session& session, std::string sql, const std::function<bool()>& turn);
+  // Failures before the first step use the workspace's normal SQL diagnostics.
+  arrow::Status Run(engine::Session& session, std::string_view sql,
+                    const std::function<bool()>& turn);
   bool Handle(const Event& event);
   void Draw(Frame& frame, Position origin, Size area, bool focused);
   std::optional<Position> DrawEditor(Frame& frame, Size size);
@@ -24,13 +27,14 @@ class Debugger {
   bool editing() const { return searching(); }
   void MarkStale() { stale_ = true; }
   bool stale() const { return stale_; }
-  bool empty() const { return history_.steps.empty() && message_.empty(); }
+  bool empty() const { return history_.steps.empty(); }
   bool advancing(const Event& event) const;
 
  private:
   bool Visible(std::size_t index) const;
   std::size_t Next() const;
   void Show(std::size_t index);
+  void ShowLast();
   void Move(bool forward);
   TextView& view() { return evidence_focus_ ? evidence_ : plan_; }
 
@@ -44,6 +48,7 @@ class Debugger {
   bool finish_ = false;
   bool evidence_focus_ = false;
   std::string message_;
+  std::string failure_;
   TextView plan_;
   TextView evidence_;
   Position origin_{};

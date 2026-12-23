@@ -262,7 +262,7 @@ bool Workspace::RunPending(const std::function<bool()>& turn) {
     active_ = index;
     focus_ = Pane::kOutput;
     const bool selection = !editor_.selected().empty();
-    std::string sql(selection ? editor_.selected() : editor_.text());
+    const std::string sql(selection ? editor_.selected() : editor_.text());
     history_.Record(sql);
     output() = Results{};
     if (const auto status = EnsureSession(); !status.ok()) {
@@ -275,11 +275,16 @@ bool Workspace::RunPending(const std::function<bool()>& turn) {
     }
     bool keep_running = true;
     planning_ = true;
-    debugger_->Run(*session_, std::move(sql), [&] {
+    const auto status = debugger_->Run(*session_, sql, [&] {
       keep_running = turn();
-      return keep_running && !pending_submission_ && !pending_registration_;
+      return keep_running && !pending_submission_ && !pending_registration_ && !debugger_->stale();
     });
     planning_ = false;
+    if (!status.ok()) {
+      output() = Results(sql, selection);
+      output().Fail(status, editor_.text(), selection ? editor_.selection().start() : 0,
+                    &session_->knob_report());
+    }
     if (!keep_running) {
       return false;
     }

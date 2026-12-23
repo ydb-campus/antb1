@@ -330,8 +330,9 @@ Elapsed planning time excludes pauses. Costs and row estimates describe planner 
 indicates an unavailable estimate. Only F7 measures execution. Runtime guards and retries may change
 the plan that actually runs.
 
-Switching tabs alone preserves the live pause. Submitting another statement or registering a table
-ends that planning call. You can still browse the saved steps. F10 starts again with the current
+Switching tabs alone preserves the live pause. Editing SQL, submitting another statement or
+registering a table ends that planning call. You can still browse the saved steps. If planning
+fails after a step, the last step keeps the error in its evidence. F10 starts again with the current
 selection or buffer. The debugger limits saved plan and evidence detail to 16 MiB per history
 and labels truncated output. It does not write a trace file.
 

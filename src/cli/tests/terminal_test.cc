@@ -3,13 +3,17 @@
 #include <array>
 #include <csignal>
 #include <cstdlib>
+#include <filesystem>
 #include <memory>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include <arrow/api.h>
+#include <arrow/io/file.h>
 #include <gtest/gtest.h>
+#include <parquet/arrow/writer.h>
 
 #include "antb1/common/narrow.h"
 
@@ -520,6 +524,44 @@ TEST_F(TerminalTest, ShowsBusyScreenBeforeRegistrationError) {
 
 TEST_F(TerminalTest, InterruptDuringF5RestoresAfterBusyScreen) {
   CheckF5Interrupt({"antb1", "tui", "-c", "SELECT * FROM missing", "--threads", "1"});
+}
+
+TEST_F(TerminalTest, InterruptAtLivePlanningPauseRestoresMouseAndTerminal) {
+  const auto path = std::filesystem::path(::testing::TempDir()) / "debug_interrupt.parquet";
+  auto file = arrow::io::FileOutputStream::Open(path.string()).ValueOrDie();
+  const auto schema = arrow::schema({arrow::field("amount", arrow::int32())});
+  const auto table = arrow::Table::MakeEmpty(schema).ValueOrDie();
+  ASSERT_TRUE(parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), file, 1).ok());
+  ASSERT_TRUE(file->Close().ok());
+  Workspace workspace("SELECT amount FROM sales");
+  ASSERT_TRUE(workspace.Register("sales=" + path.string()).ok());
+  SetSize(10, 36);
+  // Interrupt from the first live pause, before the next optimizer pass can run.
+  ASSERT_EXIT(
+      {
+        auto tty = Terminal::Open(slave_, slave_);
+        if (tty.ok() && (*tty)->EnableMouse().ok() &&
+            workspace.Handle({.key = Key::kF10}, (*tty)->size())) {
+          workspace.RunPending([&] {
+            const auto screen = workspace.Draw((*tty)->size(), false);
+            if ((*tty)->Draw(screen.frame, screen.cursor).ok()) {
+              std::raise(SIGINT);
+            }
+            return false;
+          });
+        }
+        _exit(1);
+      },
+      testing::ExitedWithCode(130), "");
+  std::filesystem::remove(path);
+  CheckRestored();
+  std::string output;
+  ReadScreens(output);
+  const auto pause = output.find("L0 initial");
+  ASSERT_NE(pause, std::string::npos);
+  EXPECT_LT(output.find(kMouseOn), pause);
+  EXPECT_LT(pause, output.find(kMouseOff));
+  EXPECT_LT(output.find(kMouseOff), output.find("\033[?1049l"));
 }
 
 TEST_F(TerminalTest, AutomaticQueryAcceptsPastedSqlAndRestoresOnInterrupt) {

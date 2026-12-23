@@ -5,7 +5,6 @@
 #include <string_view>
 #include <utility>
 
-
 namespace antb1::cli::tui {
 namespace {
 bool Typed(const Event& event, std::string_view keys) {
@@ -40,7 +39,8 @@ bool Debugger::Visible(std::size_t index) const {
   // operator tree while preserving the logical tree displayed at this step.
   const bool physical =
       event.phase == "physical" && event.step >= 2 && event.outcome == plan::TraceOutcome::kApplied;
-  return all_ || record.changed || physical || event.outcome == plan::TraceOutcome::kFailed;
+  return all_ || record.changed || physical || event.outcome == plan::TraceOutcome::kFailed ||
+         (!failure_.empty() && index + 1 == history_.steps.size());
 }
 
 std::size_t Debugger::Next() const {
@@ -51,12 +51,14 @@ std::size_t Debugger::Next() const {
   return i;
 }
 
-void Debugger::Run(engine::Session& session, std::string sql, const std::function<bool()>& turn) {
+arrow::Status Debugger::Run(engine::Session& session, std::string_view sql,
+                            const std::function<bool()>& turn) {
   history_ = DebugHistory{};
   selected_ = 0;
   stale_ = complete_ = finish_ = false;
   live_ = true;
   message_.clear();
+  failure_.clear();
   history_.pause = [&] {
     const auto index = history_.steps.size() - 1;
     if (finish_ || !Visible(index)) {
@@ -72,25 +74,31 @@ void Debugger::Run(engine::Session& session, std::string sql, const std::functio
     return true;
   };
 
-  const auto status = session.DebugPlan(sql, history_);
+  auto status = session.DebugPlan(sql, history_);
   history_.pause = {};
   live_ = false;
   if (status.IsCancelled()) {
-    return;
+    return arrow::Status::OK();
   }
   complete_ = true;
-  if (finish_ || !status.ok()) {
-    if (!history_.steps.empty()) {
-      auto index = history_.steps.size() - 1;
-      while (index > 0 && !Visible(index) && status.ok()) {
-        --index;
-      }
-      Show(index);
-    }
+  if (empty()) {
+    return status;
   }
   if (!status.ok()) {
-    message_ = status.ToString();
+    failure_ = status.ToString();
   }
+  if (finish_ || !status.ok()) {
+    ShowLast();
+  }
+  return arrow::Status::OK();
+}
+
+void Debugger::ShowLast() {
+  auto index = history_.steps.size() - 1;
+  while (index > 0 && !Visible(index)) {
+    --index;
+  }
+  Show(index);
 }
 
 void Debugger::Move(bool forward) {
@@ -122,9 +130,12 @@ bool Debugger::advancing(const Event& event) const {
 bool Debugger::Handle(const Event& event) {
   if (view().searching()) {
     view().Handle(event);
-  } else if (history_.steps.empty()) {
     return true;
-  } else if (Forward(event)) {
+  }
+  if (empty()) {
+    return true;
+  }
+  if (Forward(event)) {
     Move(true);
   } else if (Typed(event, "[") || (event.key == Key::kControl && event.text == "z")) {
     Move(false);
@@ -136,11 +147,7 @@ bool Debugger::Handle(const Event& event) {
     if (live_ && !stale_) {
       resume_ = finish_ = true;
     } else {
-      auto index = history_.steps.size() - 1;
-      while (index > 0 && !Visible(index)) {
-        --index;
-      }
-      Show(index);
+      ShowLast();
     }
   } else if (Typed(event, "aA")) {
     all_ = !all_;
@@ -153,13 +160,14 @@ bool Debugger::Handle(const Event& event) {
     const auto at = event.position;
     if (at.row >= origin_.row && at.row < origin_.row + area_.rows && at.column >= origin_.column &&
         at.column < origin_.column + area_.columns) {
-      if (divider_ > 0) {
-        evidence_focus_ = at.column > divider_;
-      }
-      if (event.action == MouseAction::kWheelUp || event.action == MouseAction::kWheelDown) {
+      const bool evidence = divider_ > 0 ? at.column > divider_ : evidence_focus_;
+      if (event.action == MouseAction::kPress) {
+        evidence_focus_ = evidence;
+      } else if (event.action == MouseAction::kWheelUp || event.action == MouseAction::kWheelDown) {
+        auto& hovered = evidence ? evidence_ : plan_;
         const auto key = event.action == MouseAction::kWheelUp ? Key::kUp : Key::kDown;
         for (int i = 0; i < kWheelLines; ++i) {
-          view().Handle({.key = key});
+          hovered.Handle({.key = key});
         }
       }
     }
@@ -179,6 +187,9 @@ void Debugger::Show(std::size_t index) {
   const auto& event = record.event;
   Lines plan;
   Lines evidence;
+  if (!failure_.empty() && index + 1 == history_.steps.size()) {
+    evidence.Add(failure_ + "\n", Style::kRemoved);
+  }
   evidence.Add(std::format("{}  {}\n", plan::ToString(event.outcome), event.reason),
                Style::kAccent);
   evidence.Add(std::format("Attempt {}  Trial {}\n", event.attempt_id, event.trial_id),
@@ -196,7 +207,7 @@ void Debugger::Show(std::size_t index) {
     }
     for (std::size_t i = 0; i < record.tree->size(); ++i) {
       const auto& node = (*record.tree)[i];
-      const auto mark = previous ? diff.marks[i] : Change::kSame;
+      const auto mark = previous != nullptr ? diff.marks[i] : Change::kSame;
       switch (mark) {
         case Change::kNew:
           plan.Add("+ ", Style::kAdded);
@@ -213,7 +224,7 @@ void Debugger::Show(std::size_t index) {
       }
       plan.Add(node.branch, Style::kMuted);
       plan.Add(node.name, mark == Change::kNew ? Style::kAdded : Style::kOperator);
-      plan.text += " ";
+      plan.text += ' ';
       plan.Add(node.attributes, mark == Change::kChanged ? Style::kChanged : Style::kPlain);
       plan.text += '\n';
     }
@@ -235,10 +246,10 @@ std::string Debugger::Title(int width) const {
   }
   const auto& step = history_.steps[selected_];
   std::string title = stale_ ? "Debug* F10 Restart" : "Debug";
-  title += "  " + Pass(step.event);
   if (step.rejected) {
     title += "  rejected";
   }
+  title += "  " + Pass(step.event);
   if (history_.truncated) {
     title += "  truncated";
   }
@@ -252,10 +263,6 @@ void Debugger::Draw(Frame& frame, Position origin, Size area, bool focused) {
   if (area.rows <= 0 || area.columns <= 0) {
     return;
   }
-  if (history_.steps.empty()) {
-    frame.Put(origin, Fit(message_, area.columns).text, Style::kRemoved);
-    return;
-  }
   const auto& record = history_.steps[selected_];
   const auto& event = record.event;
   if (area.rows > 1) {
@@ -263,9 +270,13 @@ void Debugger::Draw(Frame& frame, Position origin, Size area, bool focused) {
         std::format("{}  {}  {}  attempt {}  trial {}", plan::ToString(event.outcome), event.reason,
                     event.duration_ns ? CompactDuration(*event.duration_ns) : "—", event.attempt_id,
                     event.trial_id);
-    const auto label = !message_.empty() ? message_ : detail;
-    frame.Put(origin, Fit(label, area.columns).text,
-              message_.empty() ? Style::kStats : Style::kAccent);
+    if (!failure_.empty() && selected_ + 1 == history_.steps.size()) {
+      frame.Put(origin, Fit(failure_, area.columns).text, Style::kRemoved);
+    } else {
+      const auto& label = !message_.empty() ? message_ : detail;
+      frame.Put(origin, Fit(label, area.columns).text,
+                message_.empty() ? Style::kStats : Style::kAccent);
+    }
     ++origin.row;
     --area.rows;
   }
@@ -279,12 +290,13 @@ void Debugger::Draw(Frame& frame, Position origin, Size area, bool focused) {
   const int width =
       evidence_focus_ ? area.columns / 2 : area.columns - std::max(32, area.columns / 3);
   divider_ = origin.column + width;
-  plan_.Draw(frame, origin, {area.rows, width});
+  plan_.Draw(frame, origin, {.rows = area.rows, .columns = width});
   for (int i = 0; i < area.rows; ++i) {
-    frame.Put({origin.row + i, divider_}, "│",
+    frame.Put({.row = origin.row + i, .column = divider_}, "│",
               focused && evidence_focus_ ? Style::kAccent : Style::kMuted);
   }
-  evidence_.Draw(frame, {origin.row, divider_ + 1}, {area.rows, area.columns - width - 1});
+  evidence_.Draw(frame, {.row = origin.row, .column = divider_ + 1},
+                 {.rows = area.rows, .columns = area.columns - width - 1});
 }
 
 }  // namespace antb1::cli::tui

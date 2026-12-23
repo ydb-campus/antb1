@@ -32,8 +32,8 @@ CommandMenu::CommandMenu(Mode mode, const Results& output, bool has_tables, bool
   add("Toggle schema browser", "F2", {.key = Key::kF2});
   add("SQL history", "F9", {.key = Key::kF9});
   add("Maximize or restore", "F4", {.key = Key::kF4});
-  add("Debug optimizations", "F10", {.key = Key::kF10});
   add("Show help", "F1", {.key = Key::kF1});
+  add("Debug optimizations", "F10", {.key = Key::kF10});
   add("Next pane", "Tab", {.key = Key::kTab});
   add("Previous pane", "Shift+Tab", {.key = Key::kBackTab});
   add("Next output tab", "Ctrl+Right", {.key = Key::kRight, .control = true});
