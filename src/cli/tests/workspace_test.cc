@@ -473,6 +473,7 @@ TEST(Workspace, EmptyTabsShowTheirActionsAndSwitchWithoutSubmitting) {
     return workspace.Draw(kSmall, false).frame.Render();
   };
   press(Key::kF4);
+  EXPECT_TRUE(press(Key::kLeft, true).contains("F10 Debug optimizations"));
   EXPECT_TRUE(press(Key::kLeft, true).contains("F7 Run SQL and show profile"));
   EXPECT_TRUE(press(Key::kLeft, true).contains("F8 Show physical plan"));
   EXPECT_TRUE(press(Key::kLeft, true).contains("F6 Show logical plan"));
@@ -513,6 +514,27 @@ TEST(Workspace, PlanErrorsAndSearchRespectSelectionAndModalInput) {
   EXPECT_TRUE(ui.Handle({.key = Key::kRight, .control = true}, kWide));
   EXPECT_TRUE(draw().contains("> Analyze"));
   EXPECT_TRUE(ui.Handle({.key = Key::kRight, .control = true}, kWide));
+  EXPECT_TRUE(draw().contains("> Debug"));
+  EXPECT_TRUE(ui.Handle({.key = Key::kRight, .control = true}, kWide));
+  EXPECT_FALSE(draw().contains("\033[4m!\033[0m"));
+}
+
+TEST(Workspace, DebugKeepsSelectedSqlDiagnosticsSearchableUntilAnEdit) {
+  Workspace ui("draft\nSELECT * FROM absent");
+  const auto draw = [&] { return ui.Draw(kWide, false).frame.Render(); };
+  ASSERT_TRUE(ui.Handle({.key = Key::kDown}, kWide));
+  ASSERT_TRUE(ui.Handle({.key = Key::kEnd, .shift = true}, kWide));
+  ASSERT_TRUE(ui.Handle({.key = Key::kF10}, kWide));
+  ASSERT_TRUE(ui.RunPending([] { return false; }));
+  EXPECT_TRUE(draw().contains("bind error at line 2, column 15"));
+  EXPECT_TRUE(draw().contains("Debug  Selection"));
+  EXPECT_TRUE(draw().contains("\033[4m!\033[0m"));
+  ASSERT_TRUE(ui.Handle({.key = Key::kText, .text = "/"}, kWide));
+  EXPECT_TRUE(draw().contains("Find /"));
+  ASSERT_TRUE(ui.Handle({.key = Key::kEscape}, kWide));
+  ASSERT_TRUE(ui.Handle({.key = Key::kEscape}, kWide));
+  ASSERT_TRUE(ui.Handle({.key = Key::kText, .text = "x"}, kWide));
+  EXPECT_TRUE(draw().contains("Debug [stale]"));
   EXPECT_FALSE(draw().contains("\033[4m!\033[0m"));
 }
 
@@ -552,6 +574,15 @@ TEST(Workspace, PaletteFiltersNamesAndShortcutsAndDispatchesTheSelectedAction) {
   EXPECT_TRUE(ui.BusyMessage(Key::kEnter, kWide).empty());
   key(Key::kEnter);
   EXPECT_TRUE(draw().contains("F8 Show physical plan"));
+  ASSERT_TRUE(ui.Handle(Ctrl("p"), kWide));
+  filter("F1");
+  EXPECT_TRUE(ui.BusyMessage(Key::kEnter, kWide).empty());
+  key(Key::kEnter);
+  EXPECT_TRUE(draw().contains("Shortcuts"));
+  key(Key::kEscape);
+  ASSERT_TRUE(ui.Handle(Ctrl("p"), kWide));
+  filter("F10");
+  EXPECT_EQ(ui.BusyMessage(Key::kEnter, kWide), "Debugging optimizations...");
   EXPECT_EQ(ui.editor().text(), "SELECT * FROM absent");
 }
 
@@ -586,10 +617,13 @@ TEST(Workspace, BusyMessageRespectsModalsAndMinimumSize) {
   Workspace workspace("SELECT * FROM absent");
   constexpr Size kTiny{.rows = 8, .columns = 36};
   EXPECT_TRUE(workspace.BusyMessage(Key::kF5, kTiny).empty());
+  EXPECT_TRUE(workspace.BusyMessage(Key::kF10, kTiny).empty());
   EXPECT_FALSE(workspace.BusyMessage(Key::kF5, kSmall).empty());
   for (auto dialog : {Key::kF1, Key::kF3, Key::kF9}) {
     ASSERT_TRUE(workspace.Handle({.key = dialog}, kSmall));
     EXPECT_TRUE(workspace.BusyMessage(Key::kF5, kSmall).empty());
+    EXPECT_TRUE(workspace.BusyMessage(Key::kF10, kSmall).empty());
+    EXPECT_TRUE(workspace.Handle({.key = Key::kF10}, kSmall));
     EXPECT_TRUE(workspace.Handle({.key = Key::kF5}, kSmall));
     EXPECT_TRUE(workspace.Handle({.key = Key::kEscape}, kSmall));
   }

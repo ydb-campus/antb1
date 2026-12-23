@@ -75,6 +75,199 @@ TEST_F(PlanViewTest, SearchAndScrollingStayWithThePlanThatProducedThem) {
   EXPECT_TRUE(find("Total:").contains("No matches"));
 }
 
+TEST_F(PlanViewTest, DebugPaletteUsesSelectionAndPreservesGridUntilAnotherSubmission) {
+  constexpr Size kSize{.rows = 30, .columns = 140};
+  const std::string sql = "SELECT amount FROM sales";
+  Workspace ui(sql + "\nunfinished draft");
+  ASSERT_TRUE(ui.Register("sales=" + path_.string()).ok());
+  const auto draw = [&] { return ui.Draw(kSize, false).frame.Render(); };
+  ASSERT_TRUE(ui.Handle({.key = Key::kEnd, .shift = true}, kSize));
+  ASSERT_TRUE(ui.Handle({.key = Key::kF5}, kSize));
+  ASSERT_TRUE(ui.Handle({.key = Key::kTab}, kSize));
+  ASSERT_TRUE(ui.Handle({.key = Key::kDown}, kSize));
+  EXPECT_TRUE(draw().contains("Row 2/4"));
+  ASSERT_TRUE(ui.Handle({.key = Key::kControl, .text = "p"}, kSize));
+  ASSERT_TRUE(ui.Handle({.key = Key::kPaste, .text = "debug optimizations"}, kSize));
+  EXPECT_EQ(ui.BusyMessage(Key::kEnter, kSize), "Debugging optimizations...");
+  ASSERT_TRUE(ui.Handle({.key = Key::kEnter}, kSize));
+
+  bool paused = false;
+  ASSERT_TRUE(ui.RunPending([&] {
+    if (std::exchange(paused, true)) {
+      ADD_FAILURE() << "expected the queued statement to leave the optimizer";
+      return false;
+    }
+    const auto first = draw();
+    EXPECT_TRUE(first.contains("[F10 Debug]"));
+    EXPECT_TRUE(first.contains("] Next"));
+    EXPECT_TRUE(ui.Handle({.key = Key::kRight, .control = true}, kSize));
+    EXPECT_TRUE(draw().contains("Row 2/4"));
+    EXPECT_TRUE(ui.Handle({.key = Key::kLeft, .control = true}, kSize));
+    EXPECT_EQ(draw(), first);
+    EXPECT_TRUE(ui.Handle({.key = Key::kF4}, kSize));
+    EXPECT_FALSE(draw().contains("Schema"));
+    EXPECT_TRUE(ui.Handle({.key = Key::kF4}, kSize));
+    EXPECT_TRUE(ui.Handle({.key = Key::kF6}, kSize));
+    EXPECT_TRUE(draw().contains("[F10 Debug]"));  // Still in the pause callback.
+    return true;
+  }));
+  EXPECT_TRUE(paused);
+  EXPECT_TRUE(draw().contains("[F6 Explain]"));
+  EXPECT_TRUE(draw().contains("Output:"));
+  EXPECT_EQ(ui.editor().selected(), sql);
+  ASSERT_TRUE(ui.Handle({.key = Key::kLeft, .control = true}, kSize));
+  EXPECT_TRUE(draw().contains("Row 2/4"));
+  ASSERT_TRUE(ui.Handle({.key = Key::kF9}, kSize));
+  EXPECT_TRUE(draw().contains("1 / 1"));
+}
+
+TEST_F(PlanViewTest, PausedRegistrationAndRestartWaitForTheSessionAndQuitUnwinds) {
+  constexpr Size kSize{.rows = 24, .columns = 100};
+  Workspace ui("SELECT COUNT(*) FROM sales");
+  ASSERT_TRUE(ui.Register("sales=" + path_.string()).ok());
+  ASSERT_TRUE(ui.Handle({.key = Key::kF10}, kSize));
+  int turns = 0;
+  ASSERT_TRUE(ui.RunPending([&] {
+    if (++turns > 1) {
+      ADD_FAILURE() << "registration must end the current planning call";
+      return false;
+    }
+    EXPECT_TRUE(ui.Handle({.key = Key::kF3}, kSize));
+    EXPECT_TRUE(ui.Handle({.key = Key::kPaste, .text = "more=" + path_.string()}, kSize));
+    EXPECT_EQ(ui.BusyMessage(Key::kEnter, kSize), "Opening Parquet tables...");
+    EXPECT_TRUE(ui.Handle({.key = Key::kEnter}, kSize));
+    EXPECT_TRUE(ui.registering());
+    return true;
+  }));
+  ASSERT_EQ(turns, 1);
+  EXPECT_FALSE(ui.registering());
+  EXPECT_TRUE(ui.Draw(kSize, false).frame.Render().contains("- more"));
+  ASSERT_TRUE(ui.Handle({.key = Key::kF10}, kSize));
+  ASSERT_FALSE(ui.RunPending([&] {
+    if (++turns == 2) {
+      return ui.Handle({.key = Key::kF10}, kSize);
+    }
+    return ui.Handle({.key = Key::kControl, .text = "q"}, kSize);
+  }));
+  EXPECT_EQ(turns, 3);
+}
+
+TEST_F(PlanViewTest, LiveForwardCachedBackwardAndAllPassesReachPhysicalWithoutRunning) {
+  constexpr Size kSize{.rows = 32, .columns = 154};
+  Workspace ui("SELECT COUNT(*) FROM sales");
+  ASSERT_TRUE(ui.Register("sales=" + path_.string()).ok());
+  const auto draw = [&] { return ui.Draw(kSize, false).frame.Render(); };
+  const auto key = [&](Key code, std::string text = "") {
+    return ui.Handle({.key = code, .text = std::move(text)}, kSize);
+  };
+  ASSERT_TRUE(key(Key::kF10));
+  int turn = 0;
+  ASSERT_TRUE(ui.RunPending([&] {
+    const auto screen = draw();
+    switch (++turn) {
+      case 1:
+        EXPECT_TRUE(screen.contains("L0 initial"));
+        EXPECT_TRUE(screen.contains("1/1"));
+        EXPECT_TRUE(screen.contains("Aggregate"));
+        EXPECT_FALSE(ui.BusyMessage({.key = Key::kText, .text = "]"}, kSize).empty());
+        return key(Key::kText, "]");
+      case 2:
+        EXPECT_TRUE(screen.contains("L5 metadata_count")) << screen;
+        EXPECT_TRUE(screen.contains("RowCount"));
+        EXPECT_TRUE(screen.contains("+ "));
+        EXPECT_TRUE(screen.contains("- Aggregate"));
+        EXPECT_TRUE(ui.Draw(kSize, true).frame.Render().contains("\033[1;32m"));
+        return key(Key::kControl, "z");
+      case 3:
+        EXPECT_TRUE(screen.contains("L0 initial"));
+        EXPECT_TRUE(ui.BusyMessage({.key = Key::kControl, .text = "y"}, kSize).empty());
+        return key(Key::kControl, "y");
+      case 4:
+        EXPECT_TRUE(screen.contains("L5 metadata_count"));
+        return key(Key::kText, "a");
+      case 5:
+        return key(Key::kText, "[");
+      case 6:
+        EXPECT_TRUE(screen.contains("L4 filter_union"));
+        return key(Key::kHome);
+      case 7:
+        EXPECT_TRUE(screen.contains("L0 initial"));
+        return key(Key::kEnd);
+      default:
+        ADD_FAILURE() << "End should run to completion";
+        return false;
+    }
+  }));
+  EXPECT_EQ(turn, 7);
+  EXPECT_TRUE(draw().contains("P7 validate"));
+  EXPECT_TRUE(draw().contains("before_execution"));
+  EXPECT_TRUE(key(Key::kText, "["));
+  EXPECT_TRUE(draw().contains("P6 operators"));
+  EXPECT_TRUE(key(Key::kText, "e"));
+  EXPECT_TRUE(ui.Draw({.rows = 10, .columns = 36}, false).frame.Render().contains("Planning"));
+  EXPECT_TRUE(key(Key::kText, "e"));
+  EXPECT_TRUE(key(Key::kText, "/"));
+  EXPECT_TRUE(key(Key::kPaste, "Count"));
+  EXPECT_TRUE(key(Key::kEnter));
+}
+
+TEST_F(PlanViewTest, DebugWheelPreservesFocusAndEditingEndsThePause) {
+  constexpr Size kWide{.rows = 30, .columns = 140};
+  constexpr Size kSmall{.rows = 10, .columns = 36};
+  Workspace ui("SELECT COUNT(*) FROM sales");
+  ASSERT_TRUE(ui.Register("sales=" + path_.string()).ok());
+  ASSERT_TRUE(ui.Handle({.key = Key::kF10}, kWide));
+  int turns = 0;
+  ASSERT_TRUE(ui.RunPending([&] {
+    if (++turns > 1) {
+      return false;
+    }
+    const auto draw = [&](Size size) { return ui.Draw(size, false).frame.Render(); };
+    const auto mouse = [&](MouseAction action) {
+      EXPECT_TRUE(ui.Handle(
+          {.key = Key::kMouse, .action = action, .position = {.row = 24, .column = 126}}, kWide));
+    };
+    EXPECT_TRUE(draw(kWide).contains("Aggregate"));
+    mouse(MouseAction::kWheelDown);
+    EXPECT_TRUE(draw(kSmall).contains("Aggregate"));
+    EXPECT_TRUE(draw(kWide).contains("Aggregate"));
+    mouse(MouseAction::kPress);
+    mouse(MouseAction::kWheelUp);
+    EXPECT_TRUE(draw(kSmall).contains("Attempt"));
+    EXPECT_TRUE(ui.Handle({.key = Key::kEscape}, kSmall));
+    return ui.Handle({.key = Key::kText, .text = " "}, kSmall);
+  }));
+  EXPECT_EQ(turns, 1);
+  const auto stale = ui.Draw(kWide, false).frame.Render();
+  EXPECT_TRUE(stale.contains("Debug* F10 Restart"));
+  EXPECT_TRUE(stale.contains("saved"));
+}
+
+TEST_F(PlanViewTest, FailedValidationRemainsSearchableAfterSteppingBackAndForward) {
+  constexpr Size kSize{.rows = 30, .columns = 140};
+  auto session = engine::Session::Make({.knobs = {"metadata_count=off"}, .knobs_strict = true});
+  ASSERT_TRUE(session.ok()) << session.status();
+  Workspace ui("SELECT amount FROM sales", std::move(*session), [] { return 0.0; });
+  ASSERT_TRUE(ui.Register("sales=" + path_.string()).ok());
+  const auto draw = [&] { return ui.Draw(kSize, false).frame.Render(); };
+  const auto type = [&](std::string text) {
+    EXPECT_TRUE(ui.Handle({.key = Key::kText, .text = std::move(text)}, kSize));
+  };
+  ASSERT_TRUE(ui.Handle({.key = Key::kF10}, kSize));
+  ASSERT_TRUE(ui.RunPending([&] { return ui.Handle({.key = Key::kEnd}, kSize); }));
+  EXPECT_TRUE(draw().contains("P7 validate"));
+  EXPECT_TRUE(draw().contains("--knobs-strict"));
+  type("[");
+  EXPECT_FALSE(draw().contains("--knobs-strict"));
+  type("]");
+  EXPECT_TRUE(draw().contains("--knobs-strict"));
+  type("e");
+  type("/");
+  ASSERT_TRUE(ui.Handle({.key = Key::kPaste, .text = "--knobs-strict"}, kSize));
+  ASSERT_TRUE(ui.Handle({.key = Key::kEnter}, kSize));
+  EXPECT_TRUE(draw().contains("Match 1/1"));
+}
+
 TEST_F(PlanViewTest, PlanColorsDistinguishTheTreeOperatorsDetailsAndMeasuredCounters) {
   Workspace ui("SELECT SUM(amount) AS \"  [rows=alias]\" FROM sales");
   ASSERT_TRUE(ui.Register("sales=" + path_.string()).ok());

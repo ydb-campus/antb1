@@ -26,7 +26,7 @@ class CommandMenu {
  public:
   enum class Mode { kPalette, kHelp };
 
-  CommandMenu(Mode mode, const Results& output, bool has_tables);
+  CommandMenu(Mode mode, const Results& output, bool has_tables, bool debug);
   bool help() const { return mode_ == Mode::kHelp; }
   const Command* selected() const;
   void Click(int row);

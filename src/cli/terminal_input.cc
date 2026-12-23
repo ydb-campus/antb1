@@ -16,13 +16,13 @@ constexpr std::string_view kPasteEnd = "\033[201~";
 constexpr std::size_t kMaxSequence = 32;
 
 constexpr auto kKeys = std::to_array<std::pair<std::string_view, Key>>({
-    {"A", Key::kUp},      {"B", Key::kDown}, {"C", Key::kRight},   {"D", Key::kLeft},
-    {"H", Key::kHome},    {"F", Key::kEnd},  {"Z", Key::kBackTab}, {"1~", Key::kHome},
-    {"3~", Key::kDelete}, {"4~", Key::kEnd}, {"5~", Key::kPageUp}, {"6~", Key::kPageDown},
-    {"P", Key::kF1},      {"Q", Key::kF2},   {"R", Key::kF3},      {"S", Key::kF4},
-    {"11~", Key::kF1},    {"12~", Key::kF2}, {"13~", Key::kF3},    {"14~", Key::kF4},
-    {"15~", Key::kF5},    {"17~", Key::kF6}, {"18~", Key::kF7},    {"19~", Key::kF8},
-    {"20~", Key::kF9},
+    {"A", Key::kUp},      {"B", Key::kDown},  {"C", Key::kRight},   {"D", Key::kLeft},
+    {"H", Key::kHome},    {"F", Key::kEnd},   {"Z", Key::kBackTab}, {"1~", Key::kHome},
+    {"3~", Key::kDelete}, {"4~", Key::kEnd},  {"5~", Key::kPageUp}, {"6~", Key::kPageDown},
+    {"P", Key::kF1},      {"Q", Key::kF2},    {"R", Key::kF3},      {"S", Key::kF4},
+    {"11~", Key::kF1},    {"12~", Key::kF2},  {"13~", Key::kF3},    {"14~", Key::kF4},
+    {"15~", Key::kF5},    {"17~", Key::kF6},  {"18~", Key::kF7},    {"19~", Key::kF8},
+    {"20~", Key::kF9},    {"21~", Key::kF10},
 });
 
 Event Special(std::string_view code) {

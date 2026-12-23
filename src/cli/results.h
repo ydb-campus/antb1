@@ -24,7 +24,7 @@ namespace antb1::cli::tui {
 
 class Grid;
 
-enum class Tab { kResults, kExplain, kPhysical, kAnalyze };
+enum class Tab { kResults, kExplain, kPhysical, kAnalyze, kDebug };
 
 // One submission per tab. Only the Results tab can own query buffers.
 class Results {

@@ -51,6 +51,7 @@ enum class Key {
   kF7,
   kF8,
   kF9,
+  kF10,
   kControl,
   kMouse,
   kResize,
@@ -114,7 +115,20 @@ struct ScrollOffset {
 };
 ScrollOffset SkipColumns(std::string_view text, int columns);
 
-enum class Style { kPlain, kFocus, kMuted, kAccent, kLiteral, kIdentifier, kOperator, kStats };
+enum class Style {
+  kPlain,
+  kFocus,
+  kMuted,
+  kAccent,
+  kLiteral,
+  kIdentifier,
+  kOperator,
+  kStats,
+  kAdded,
+  kRemoved,
+  kMoved,
+  kChanged
+};
 
 struct Shortcut {
   constexpr Shortcut(std::string_view caption, Key code, std::string_view input = {})

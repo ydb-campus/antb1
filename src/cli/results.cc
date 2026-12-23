@@ -83,6 +83,8 @@ arrow::Status Results::Execute(engine::Session& session, Tab tab,
     case Tab::kAnalyze:
       mode = engine::ExplainMode::kAnalyze;
       break;
+    case Tab::kDebug:
+      return arrow::Status::Invalid("debugging requires an interactive workspace");
   }
   ARROW_ASSIGN_OR_RAISE(
       auto document, session.ExplainJson(sql_, mode, nullptr, tab == Tab::kExplain && addresses));

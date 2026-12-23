@@ -36,6 +36,24 @@ TEST(Mouse, TabsReadCachedViewsAndClicksFocusPanes) {
   EXPECT_EQ(ui.editor().text(), "unfinished");
 }
 
+TEST(Mouse, DebugTabIsPassiveAndNarrowFooterStartsPlanning) {
+  Workspace ui("unfinished");
+  EXPECT_TRUE(ui.Draw(kWide, false).frame.Render().contains("F10 Debug"));
+  EXPECT_TRUE(ui.BusyMessage(Pointer(0, 57), kWide).empty());
+  ASSERT_TRUE(ui.Handle(Pointer(0, 57), kWide));
+  const auto wide = ui.Draw(kWide, false).frame.Render();
+  EXPECT_TRUE(wide.contains("[F10 Debug]"));
+  EXPECT_TRUE(wide.contains("F10 Debug optimizations"));
+  const auto narrow = ui.Draw(kSmall, false).frame.Render();
+  EXPECT_TRUE(narrow.contains("[Debug]"));
+  EXPECT_TRUE(ui.BusyMessage(Pointer(0, 27), kSmall).empty());
+  EXPECT_EQ(ui.BusyMessage(Pointer(9, 2), kSmall), "Debugging optimizations...");
+  ASSERT_TRUE(ui.Handle(Pointer(9, 2), kSmall));
+  ASSERT_TRUE(ui.RunPending([] { return false; }));  // A parse error has no optimizer steps.
+  EXPECT_FALSE(ui.Draw(kSmall, false).frame.Render().contains("F10 Debug optimizations"));
+  EXPECT_EQ(ui.editor().text(), "unfinished");
+}
+
 TEST(Mouse, DividersResizeBothAxesWithinBoundsAndReleaseStopsDrag) {
   Workspace ui("sql");
   const auto draw = [&] { return ui.Draw(kWide, false); };
