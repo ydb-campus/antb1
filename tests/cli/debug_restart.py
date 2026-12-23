@@ -5,7 +5,9 @@ import os
 import subprocess
 import sys
 import termios
+from contextlib import ExitStack
 from pathlib import Path
+from unittest.mock import patch
 
 KEYS = (
     b"\x1b[21~]"  # F10, next change
@@ -19,13 +21,19 @@ RESTORE = b"\x1b[?1002l\x1b[?1006l\x1b[0m\x1b[?2004l\x1b[?25h\x1b[?1049l"
 def run(binary: str, fixture: str) -> bytearray:
     command = [binary, "tui", "--threads", "1", "--table", f"edge={fixture}", "-c", "SELECT COUNT(*) FROM edge"]
     env = {**os.environ, "TERM": "xterm-256color", "NO_COLOR": "1"}
-    master, slave = os.openpty()
-    termios.tcsetwinsize(slave, (32, 160))
     output = bytearray()
     sent = False
-    with subprocess.Popen(command, stdin=slave, stdout=slave, stderr=slave, env=env) as process:
-        os.close(slave)
+    # Close the parent's slave immediately after spawning and the master before waiting for the child.
+    with ExitStack() as stack:
+        master, slave = os.openpty()
         try:
+            try:
+                termios.tcsetwinsize(slave, (32, 160))
+                process = stack.enter_context(
+                    subprocess.Popen(command, stdin=slave, stdout=slave, stderr=slave, env=env)
+                )
+            finally:
+                os.close(slave)
             while True:
                 try:
                     data = os.read(master, 16384)
@@ -48,7 +56,28 @@ def run(binary: str, fixture: str) -> bytearray:
     return output
 
 
+def check_startup_cleanup() -> None:
+    for operation in ("termios.tcsetwinsize", "subprocess.Popen"):
+        descriptors = os.openpty()
+        with patch("os.openpty", return_value=descriptors), patch(operation, side_effect=FileNotFoundError):
+            try:
+                run("unused", "unused")
+            except FileNotFoundError:
+                pass
+            else:
+                raise AssertionError(f"{operation} failure was lost")
+        for fd in descriptors:
+            try:
+                os.fstat(fd)
+            except OSError as error:
+                if error.errno != errno.EBADF:
+                    raise
+            else:
+                raise AssertionError(f"{operation} failure leaked descriptor {fd}")
+
+
 def main() -> None:
+    check_startup_cleanup()
     override = os.environ.get("ANTB1_CLI_UNDER_TEST")
     if override and (os.environ.get("ANTB1_UPDATE_GOLDENS") == "1" or not Path(override).is_absolute()):
         raise ValueError("ANTB1_CLI_UNDER_TEST requires an absolute path and no golden updates")

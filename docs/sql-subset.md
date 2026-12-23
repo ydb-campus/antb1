@@ -353,7 +353,9 @@ press Enter or click **Enter Restart**. Esc cancels and leaves the current pause
 - **Selected pass** finds the same occurrence of the rule in the same phase, attempt and trial.
 - **First divergence** compares every pass in order, including hidden ones. It stops at a different
   pass, outcome, plan or decision, ignoring elapsed time and temporary IDs. If all saved steps match,
-  it pauses at the end of the saved history. Truncated detail can stop the comparison early.
+  it pauses at the end of the saved history. If detail was truncated, Debug still reports a
+  difference in the pass, outcome, reason or available plan trees. Otherwise it stops and
+  reports that the comparison is incomplete.
 
 Restart replaces the whole history, including steps after the cursor. A requested stop stays
 visible even if the new pass made no change. If the target disappears, Debug reports where

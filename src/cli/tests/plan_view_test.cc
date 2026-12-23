@@ -742,7 +742,8 @@ TEST_F(PlanViewTest, DebugHistoryRetainsTargetsAndPhysicalTreeAcrossReplay) {
   ASSERT_TRUE(session->DebugPlan(kSql, replay).ok());
   ASSERT_EQ(replay.steps.size(), saved.steps.size() + 1);
   for (std::size_t i = 0; i < saved.steps.size(); ++i) {
-    EXPECT_TRUE(saved.steps[i].Equivalent(replay.steps[i])) << saved.steps[i].event.rule;
+    EXPECT_EQ(saved.steps[i].Compare(replay.steps[i]), StepComparison::kSame)
+        << saved.steps[i].event.rule;
   }
 }
 }  // namespace

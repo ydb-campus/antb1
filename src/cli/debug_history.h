@@ -22,6 +22,8 @@ struct DebugNode {
 
 using DebugTree = std::vector<DebugNode>;
 
+enum class StepComparison { kSame, kDifferent, kTruncated };
+
 struct DebugStep {
   plan::TraceEvent event;
   std::shared_ptr<const DebugTree> tree;
@@ -31,7 +33,7 @@ struct DebugStep {
   bool truncated = false;
 
   bool SamePass(const DebugStep& other) const;
-  bool Equivalent(const DebugStep& other) const;
+  StepComparison Compare(const DebugStep& other) const;
 };
 
 enum class Restart { kBeginning, kSelected, kDivergence };
