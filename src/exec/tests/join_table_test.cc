@@ -667,6 +667,86 @@ TEST_F(JoinTableTest, KeysOfEveryTypeAndSeveralColumns) {
   }
 }
 
+TEST_F(JoinTableTest, GroupedDatesNeedTheWholeKey) {
+  BuildData data({LogicalType::kBigInt, LogicalType::kDate});
+  data.Add(0, {Int64s({1, 1, 2}), Dates({7, 8, 8})});
+  plan::GroupAggregateNode group{.keys = data.keys()};
+  const plan::LogicalNode pair = group;
+  const auto spec = JoinBuildSpec::Make(data.schema(), data.keys(), false, {}, {}, &pair);
+  ASSERT_TRUE(spec.ok()) << spec.status();
+  ASSERT_TRUE((*spec)->proven_unique());
+  const auto parts = MakeParts(data, *spec);
+  ASSERT_TRUE(parts.ok()) << parts.status();
+  const auto table = Assemble(*spec, *parts, nullptr);
+  ASSERT_TRUE(table.ok()) << table.status();
+  const Probe probe{.keys = {Int64s({2, 1, 1, 2}), Dates({8, 7, 8, 7})}, .selection = nullptr};
+  EXPECT_EQ(Matches(**table, probe), (Ids{{2}, {0}, {1}, {}}));
+
+  group.keys.push_back(Column(2, "id", LogicalType::kBigInt));
+  const plan::LogicalNode triple = group;
+  const auto partial = JoinBuildSpec::Make(data.schema(), data.keys(), false, {}, {}, &triple);
+  ASSERT_TRUE(partial.ok()) << partial.status();
+  EXPECT_FALSE((*partial)->proven_unique());
+}
+
+TEST_F(JoinTableTest, ProvenUniquePairsKeepEveryRowAndFeedTheCompositeFilter) {
+  // Both columns repeat, but every pair is unique. Check row references across
+  // partitions and chunks, including buckets with several different keys.
+  BuildData data({LogicalType::kInteger, LogicalType::kInteger});
+  constexpr std::size_t kRows = 4096;
+  std::vector<std::optional<int32_t>> first(kRows);
+  std::vector<std::optional<int32_t>> second(kRows);
+  Ids expected(kRows);
+  for (std::size_t i = 0; i < kRows; ++i) {
+    first[i] = Narrow<int32_t>(i % 64);
+    second[i] = Narrow<int32_t>(i / 64);
+    expected[i] = {Narrow<int64_t>(i)};
+  }
+  const Probe all{.keys = {Int32s(first), Int32s(second)}, .selection = nullptr};
+  constexpr int64_t kSplit = 1511;
+  data.Add(0, {all.keys[0]->Slice(0, kSplit), all.keys[1]->Slice(0, kSplit)})
+      .Add(1, {all.keys[0]->Slice(kSplit), all.keys[1]->Slice(kSplit)});
+  // Space hits by a prime stride so they do not line up with the filter's samples.
+  Ids sparse_expected(first.size());
+  for (std::size_t i = 0; i < first.size(); ++i) {
+    if (i % 17 != 0) {
+      first[i] = -1;
+    } else {
+      sparse_expected[i] = expected[i];
+    }
+  }
+  const Probe sparse{.keys = {Int32s(first), all.keys[1]}, .selection = nullptr};
+  const plan::LogicalNode group = plan::GroupAggregateNode{.keys = data.keys()};
+  MemoryBudget budget(std::nullopt);
+  int64_t general_bytes = 0;
+  for (bool proven : {false, true}) {
+    ASSERT_EQ(budget.bytes_allocated(), 0);
+    const auto spec =
+        JoinBuildSpec::Make(data.schema(), data.keys(), false, {}, {}, proven ? &group : nullptr);
+    ASSERT_TRUE(spec.ok()) << spec.status();
+    ASSERT_EQ((*spec)->proven_unique(), proven);
+    const auto parts = MakeParts(data, *spec, &budget);
+    ASSERT_TRUE(parts.ok()) << parts.status();
+    std::atomic<bool> used = false;
+    const auto table = Assemble(*spec, *parts, nullptr, {1, 0}, &budget, &used);
+    ASSERT_TRUE(table.ok()) << table.status();
+    EXPECT_TRUE(used.load());
+    EXPECT_TRUE((*table)->unique());
+    EXPECT_EQ(Matches(**table, all), expected);
+    if (!proven) {
+      general_bytes = budget.bytes_allocated();
+      continue;
+    }
+    EXPECT_LT(budget.bytes_allocated(), general_bytes);
+    ProfileNode profile(true);
+    EXPECT_EQ(MatchIds(**table, FindAll(**table, sparse, arrow::default_memory_pool(), &profile)),
+              sparse_expected);
+    testing::ExpectRuntimeChoice(profile, "composite_filter", "selective",
+                                 plan::TraceOutcome::kApplied, {{"min_samples", 8}});
+  }
+  EXPECT_EQ(budget.bytes_allocated(), 0);
+}
+
 TEST_F(JoinTableTest, CompositeFilterKeepsDuplicateMatchesAndRespectsSelection) {
   BuildData data({LogicalType::kInteger, LogicalType::kInteger});
   data.Add(0, {Int32s({1, 1, 2, std::nullopt}), Int32s({2, 2, 1, 2})});

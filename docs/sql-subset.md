@@ -2337,7 +2337,8 @@ with none of them beside it is a filter the run declined.
   - a `HashBuild`'s `finish` (the table built from its parts, the arrays of its columns that its gathers read, and a
     one-row join's values), `null_keys` (rows with a NULL in a key that compares `=`, which no key's range holds and no
     lookup returns; a join that emits the build rows which did not match keeps their rows apart from the table it
-    indexes, since such a row is unmatched by definition), `unique` (1: no key repeats), `direct` (1: the table
+    indexes, since such a row is unmatched by definition), `unique` (1: no key repeats), `proven_unique`
+    (1 when the build skipped duplicate detection because the join uses both grouping keys), `direct` (1: the table
     indexes its one integer key by value, ADR 0022) and `cols_dropped` (columns of its input it did not have to hold,
     because nothing above the join reads them: ADR 0026's C8a, and 0 for a build that holds them all);
   - `emitted` counts the build rows a `RightJoin` returns after probing. A semi join returns marked

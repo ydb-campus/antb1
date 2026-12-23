@@ -39,7 +39,8 @@
 //   smallest key gives each key's rows.
 // - Hashed otherwise: per partition, bit_ceil(rows) buckets on the hash bits above the partition's,
 //   each listing the partition's distinct keys that fall in it (first seen first) with their 64-bit
-//   hash and the range of their rows.
+//   hash and the range of their rows. For proven unique keys the single row is implicit in
+//   the hash's position.
 //
 // Rows are kept as the parts appended them (the chunks), without a copy, and referenced as (chunk,
 // row); a build of more than 4294967295 rows is OutOfMemory. A row with a NULL in a key that
@@ -120,10 +121,13 @@ class JoinBuildSpec {
   // those batches are emitted rather than gathered from: the operator relabels them with its own
   // schema and `RecordBatch::Make` does not check, so a `null`-typed column there would later be
   // read as a typed one. Both read NULL, which is the property that matters to a caller.
+  //
+  // When supplied, source must describe the actual, unencoded build input. Its grouping
+  // columns can prove uniqueness without relying on column names, IDs or estimates.
   static arrow::Result<std::shared_ptr<const JoinBuildSpec>> Make(
       std::shared_ptr<arrow::Schema> schema, std::vector<plan::BoundColumn> keys,
-      bool keep_null_keys = false, std::vector<bool> retain = {},
-      std::vector<bool> null_equal = {});
+      bool keep_null_keys = false, std::vector<bool> retain = {}, std::vector<bool> null_equal = {},
+      const plan::LogicalNode* source = nullptr);
   // The spec of a build without keys: a one-row join's, which keeps every column (an empty
   // `retain`), or a nested loop's (ADR 0040), which keeps those `retain` says as Make's does. It
   // keeps no NULL-key rows, having no keys. Invalid without a schema.
@@ -136,6 +140,7 @@ class JoinBuildSpec {
   // One key of a type the direct layout indexes: SMALLINT, INTEGER, BIGINT, USMALLINT, DATE or
   // TIMESTAMP.
   [[nodiscard]] bool direct_candidate() const { return direct_candidate_; }
+  [[nodiscard]] bool proven_unique() const { return proven_unique_; }
   // Whether the build retains the rows whose keys are NULL (JoinTable::null_chunks).
   [[nodiscard]] bool keep_null_keys() const { return keep_null_keys_; }
   // Whether key `key` compares IS NOT DISTINCT FROM, a NULL matching a NULL.
@@ -160,7 +165,7 @@ class JoinBuildSpec {
  private:
   JoinBuildSpec(std::shared_ptr<arrow::Schema> schema, std::vector<plan::BoundColumn> keys,
                 bool direct_candidate, bool keep_null_keys, std::vector<bool> retain,
-                std::vector<bool> null_equal);
+                std::vector<bool> null_equal, bool proven_unique = false);
 
   std::shared_ptr<arrow::Schema> schema_;
   std::vector<plan::BoundColumn> keys_;
@@ -168,6 +173,7 @@ class JoinBuildSpec {
   std::vector<bool> null_equal_;  // per key; empty: no key is NULL-equal
   bool direct_candidate_ = false;
   bool keep_null_keys_ = false;
+  bool proven_unique_ = false;
 };
 
 // Whether a build on this spec can publish a key filter at all (JoinTableBuilder::MakeKeyFilter):
@@ -404,12 +410,15 @@ class JoinTable {
   };
   // Per partition, its runs in part order.
   using Segments = std::array<std::vector<Segment>, kJoinPartitions>;
-  // A partition of the hashed layout: bucket b lists slots[buckets[b], buckets[b + 1]).
+  // Bucket b lists entries [buckets[b], buckets[b + 1]). With proven unique keys
+  // each entry has just one row, so entry i only needs its hash and addresses rows_[first + i].
   struct Directory {
     std::uint64_t mask = 0;  // the number of buckets - 1
     std::vector<std::uint32_t> buckets;
     std::vector<KeySlot> slots;
-    MemoryReservation memory;  // buckets and slots
+    std::vector<std::uint64_t> unique_hashes;
+    std::uint32_t first = 0;
+    MemoryReservation memory;  // buckets and slots or unique_hashes
   };
 
   JoinTable(std::shared_ptr<const JoinBuildSpec> spec, MemoryBudget* budget);
