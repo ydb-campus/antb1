@@ -1,7 +1,10 @@
+#include <algorithm>
+#include <cstddef>
 #include <filesystem>
 #include <regex>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -13,6 +16,7 @@
 #include "antb1/engine/format.h"
 #include "antb1/engine/session.h"
 
+#include "../debug_history.h"
 #include "../workspace.h"
 
 namespace antb1::cli::tui {
@@ -181,6 +185,46 @@ TEST_F(PlanViewTest, MatchesEngineOutputAndOnlyAddressesTheLogicalPlan) {
     EXPECT_EQ(analyze.find("Total:"), analyze.rfind("Total:"));
     EXPECT_TRUE(NormalizeDurations(analyze).contains(NormalizeDurations(analyzed))) << analyzed;
     EXPECT_FALSE(analyze.contains("[address="));
+  }
+}
+
+TEST_F(PlanViewTest, DebugHistoryRetainsTargetsAndPhysicalTreeAcrossReplay) {
+  const auto session = engine::Session::Make().ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("sales", {path_.string()}).ok());
+  constexpr std::string_view kSql =
+      "SELECT COUNT(*) FROM sales UNION ALL "
+      "SELECT CAST(a.amount AS BIGINT) FROM sales a JOIN sales b ON a.amount=b.amount";
+  DebugHistory saved;
+  saved.pause = [&] {
+    const auto& event = saved.steps.back().event;
+    if (event.phase == "logical" && event.step == 4) {
+      EXPECT_EQ(saved.targets.size(), 1U);
+    }
+    return event.phase != "physical" || event.step != 6;
+  };
+  ASSERT_TRUE(session->DebugPlan(kSql, saved).IsCancelled());
+  ASSERT_EQ(saved.targets.size(), 2U);
+  EXPECT_EQ(saved.targets.front().id, KnobId::kMetadataCount);
+  EXPECT_TRUE(saved.targets.front().selector.starts_with("Aggregate:v1:"));
+  EXPECT_EQ(saved.targets.back().id, KnobId::kProbeRowFilter);
+  EXPECT_TRUE(saved.targets.back().selector.starts_with("Join:v1:"));
+
+  // The aggregate has been replaced, but its original selector is still available.
+  ASSERT_FALSE(saved.steps.empty());
+  ASSERT_NE(saved.steps.back().tree, nullptr);
+  const auto& tree = *saved.steps.back().tree;
+  EXPECT_TRUE(std::ranges::contains(tree, "RowCount", &DebugNode::name));
+  const auto join = std::ranges::find(tree, "HashJoin", &DebugNode::name);
+  const auto build = std::ranges::find(tree, "HashBuild", &DebugNode::name);
+  ASSERT_NE(join, tree.end());
+  ASSERT_NE(build, tree.end());
+  EXPECT_EQ(build->path.substr(0, build->path.rfind('/')), join->path);
+
+  DebugHistory replay;
+  ASSERT_TRUE(session->DebugPlan(kSql, replay).ok());
+  ASSERT_EQ(replay.steps.size(), saved.steps.size() + 1);
+  for (std::size_t i = 0; i < saved.steps.size(); ++i) {
+    EXPECT_TRUE(saved.steps[i].Equivalent(replay.steps[i])) << saved.steps[i].event.rule;
   }
 }
 }  // namespace

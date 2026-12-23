@@ -39,6 +39,8 @@ TEST(DebugHistoryTest, BudgetDoesNotLosePassesOrRejectLabels) {
   event.outcome = plan::TraceOutcome::kRejected;
   history.OnEvent(event);
   event.trial_id = 2;
+  event.phase = "logical";
+  event.outcome = plan::TraceOutcome::kSkipped;
   ASSERT_TRUE(history.OnStep(event, document));
   ASSERT_EQ(history.steps.size(), 2U);
   EXPECT_TRUE(history.truncated);
@@ -46,6 +48,96 @@ TEST(DebugHistoryTest, BudgetDoesNotLosePassesOrRejectLabels) {
   EXPECT_TRUE(history.steps[0].rejected);
   EXPECT_FALSE(history.steps[1].rejected);
   EXPECT_FALSE(history.steps[1].tree);
+  EXPECT_FALSE(history.steps[1].changed);
+}
+
+TEST(DebugHistoryTest, TraceLimitMarksOnlyAffectedStepsAndPreservesRejectedAttempts) {
+  DebugHistory history;
+  const Json document = Json::Object{{"plan", Json{}}};
+  plan::TraceEvent event;
+  event.phase = "logical";
+  event.attempt_id = 1;
+  ASSERT_TRUE(history.OnStep(event, document));
+  event.step = 1;
+  event.evidence_truncated = true;
+  ASSERT_TRUE(history.OnStep(event, document));
+  EXPECT_TRUE(history.truncated);
+  EXPECT_FALSE(history.steps.front().truncated);
+  EXPECT_TRUE(history.steps.back().truncated);
+  EXPECT_FALSE(history.steps.back().Equivalent(history.steps.front()));
+
+  event.phase = "planning";
+  event.rule = "attempt";
+  event.outcome = plan::TraceOutcome::kRejected;
+  event.reason = "superseded";
+  history.OnEvent(event);
+  EXPECT_TRUE(history.steps.front().rejected);
+  EXPECT_TRUE(history.steps.back().rejected);
+}
+
+TEST(DebugHistoryTest, CountsSelectorsAgainstDetailBudgetAndReleasesSupersededTargets) {
+  const std::string address(1024, 'x');
+  const auto document = [&](const std::string& name) -> Json {
+    return Json::Object{
+        {"plan",
+         Json::Object{
+             {"name", name}, {"detail", name}, {"address", address}, {"inputs", Json::Array{}}}}};
+  };
+  DebugHistory history(1800);
+  plan::TraceEvent event;
+  event.attempt_id = 1;
+  event.phase = "logical";
+  event.step = 4;
+  ASSERT_TRUE(history.OnStep(event, document("Aggregate")));
+  ASSERT_EQ(history.targets.size(), 1U);
+  EXPECT_FALSE(history.truncated);
+  event.phase = "physical";
+  event.step = 1;
+  ASSERT_TRUE(history.OnStep(event, document("Join")));
+  ASSERT_EQ(history.targets.size(), 1U);
+  EXPECT_TRUE(history.steps.back().truncated);
+  EXPECT_NE(history.steps.back().tree, nullptr);
+  EXPECT_FALSE(history.steps.back().Equivalent(history.steps.back()));
+
+  event.attempt_id = 2;
+  event.phase = "logical";
+  event.step = 0;
+  ASSERT_TRUE(history.OnStep(event, Json::Object{{"plan", Json{}}}));
+  EXPECT_TRUE(history.targets.empty());
+  event.phase = "physical";
+  event.step = 1;
+  ASSERT_TRUE(history.OnStep(event, document("Join")));
+  ASSERT_EQ(history.targets.size(), 1U);
+  EXPECT_EQ(history.targets.front().id, KnobId::kProbeRowFilter);
+  EXPECT_FALSE(history.steps.back().truncated);
+}
+
+TEST(DebugHistoryTest, IgnoresRecorderIdentitiesButPreservesReaderPositions) {
+  DebugHistory history;
+  plan::TraceEvent event;
+  for (const int id : {1, 2, 3}) {
+    event.phase = "sharing";
+    event.rule = "protect_consumer";
+    event.evidence = {{"producer", id}, {"other_producer", id}};
+    history.OnEvent(event);
+    event.rule = "fact_filter";
+    event.evidence = {{"lookup", id}, {"result", id}};
+    history.OnEvent(event);
+    event.rule = "lookup_keys";
+    event.evidence = {{"reader", id}};
+    history.OnEvent(event);
+    event.rule = "compact_periods";
+    event.evidence = {{"reader", id == 3 ? 1 : 0}};
+    history.OnEvent(event);
+    event.phase = "dphyp";
+    event.rule = "keep_parent";
+    event.evidence = {{"failed_input", id}};
+    history.OnEvent(event);
+    ASSERT_TRUE(history.OnStep(event, Json::Object{{"plan", Json{}}}));
+    EXPECT_TRUE(history.steps.back().event.evidence.empty());
+  }
+  EXPECT_TRUE(history.steps[0].Equivalent(history.steps[1]));
+  EXPECT_FALSE(history.steps[1].Equivalent(history.steps[2]));
 }
 
 TEST(DebugHistoryTest, ComparesDecisionsWithoutTransientNumbers) {

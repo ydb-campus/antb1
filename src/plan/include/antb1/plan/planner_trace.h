@@ -101,6 +101,7 @@ struct TraceEvent {
   uint64_t after = 0;
   std::optional<int64_t> duration_ns;
   std::optional<TraceNode> node;
+  bool evidence_truncated = false;  // Live checkpoint only. Not part of the file trace.
 };
 
 class PlannerTraceSink {
@@ -117,6 +118,9 @@ class PlanningObserver {
  public:
   virtual ~PlanningObserver() = default;
   virtual bool Pause(const TraceEvent& step, const LogicalNodePtr& root) = 0;
+  // Preserve trial and attempt dispositions and final cost summaries when
+  // the file event budget is exhausted. These events have no file event ID.
+  virtual void OnOmittedSummary(const TraceEvent& /*event*/) {}
 };
 
 class PlannerTrace {
@@ -208,7 +212,7 @@ class PlannerTrace {
     // Private snapshots can see the same correlated node under different outer bindings.
     std::vector<Definition> definitions;
   };
-  bool Pause(const TraceEvent& event, const LogicalNodePtr& root);
+  bool Pause(TraceEvent& event, const LogicalNodePtr& root);
   void Emit(TraceEvent& event, bool terminal = false);
   uint64_t Snapshot(const LogicalNodePtr& node);
   uint64_t SnapshotNode(const LogicalNodePtr& node, SnapshotContext* context);

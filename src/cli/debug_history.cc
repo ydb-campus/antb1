@@ -70,10 +70,28 @@ std::size_t Bytes(const DebugTree& tree) {
 }
 
 bool Transient(const plan::TraceEvent& event, std::string_view key) {
-  return key.ends_with("_ns") || key.ends_with("_id") || key == "elapsed" ||
-         key == "candidate_root" || key == "node" || key.ends_with("_node") ||
-         (event.rule == "protect" && key == "candidate") ||
-         (event.phase == "sharing" && (key == "dependency" || key == "representative"));
+  if (key.ends_with("_ns") || key.ends_with("_id") || key == "elapsed" || key == "candidate_root" ||
+      key == "node" || key.ends_with("_node")) {
+    return true;
+  }
+  // Some rules use short names for trace identities. The same names can
+  // denote real input positions elsewhere, e.g. compact_periods.reader.
+  if (event.phase == "sharing") {
+    return key == "dependency" || key == "representative" || key == "producer" ||
+           key == "other_producer" || (event.rule == "protect" && key == "candidate") ||
+           (event.rule == "fact_filter" && (key == "lookup" || key == "result")) ||
+           (event.rule == "lookup_keys" && (key == "reader" || key == "result"));
+  }
+  if (event.phase == "dphyp" || event.phase == "cost") {
+    return key == "failed_input" || key == "blocker_region" || key == "candidate" ||
+           key == "left_candidate" || key == "right_candidate" || key == "dominated_by" ||
+           key == "other";
+  }
+  return false;
+}
+
+std::size_t Bytes(const DebugTarget& target) {
+  return sizeof(DebugTarget) + target.selector.size() + target.label.size();
 }
 }  // namespace
 
@@ -84,9 +102,9 @@ bool DebugStep::SamePass(const DebugStep& other) const {
 }
 
 bool DebugStep::Equivalent(const DebugStep& other) const {
-  return SamePass(other) && event.outcome == other.event.outcome &&
-         event.reason == other.event.reason && evidence == other.evidence && tree && other.tree &&
-         *tree == *other.tree;
+  return !truncated && !other.truncated && SamePass(other) &&
+         event.outcome == other.event.outcome && event.reason == other.event.reason &&
+         evidence == other.evidence && tree && other.tree && *tree == *other.tree;
 }
 
 TreeChanges CompareTrees(const DebugTree& before, const DebugTree& after) {
@@ -190,22 +208,29 @@ void DebugHistory::OnEvent(const plan::TraceEvent& event) {
 
 bool DebugHistory::OnStep(const plan::TraceEvent& step, const Json& document) {
   if (step.phase == "logical" && step.step == 0) {
+    for (const auto& target : targets) {
+      remaining_ += Bytes(target);
+    }
     targets.clear();
   }
   DebugTree nodes;
   std::vector<DebugTarget> selectors;
   ReadTree(document.at("plan"), "", "", true, nodes, selectors);
-  for (auto& target : selectors) {
-    const bool join = KnobInfo(target.id).scope == KnobScope::kGlobalOrJoin;
-    if (join == (step.phase == "physical")) {
-      targets.push_back(std::move(target));
-    }
-  }
-
-  DebugStep record{.event = step,
+  // Keep the pass sequence even when detail is exhausted. Variable-size
+  // evidence and node data belong only in the budgeted display fields.
+  DebugStep record{.event = {.attempt_id = step.attempt_id,
+                             .trial_id = step.trial_id,
+                             .step = step.step,
+                             .phase = step.phase,
+                             .rule = step.rule,
+                             .outcome = step.outcome,
+                             .reason = step.reason,
+                             .duration_ns = step.duration_ns},
                    .tree = {},
                    .evidence = std::exchange(summary_, {}) + std::exchange(pending_, {}),
-                   .truncated = std::exchange(dropped_, false)};
+                   .rejected = step.outcome == plan::TraceOutcome::kRejected,
+                   .truncated = std::exchange(dropped_, false) || step.evidence_truncated};
+  truncated |= record.truncated;
   remaining_ -= record.evidence.size();
   if (!steps.empty() && steps.back().tree && *steps.back().tree == nodes) {
     record.tree = steps.back().tree;
@@ -214,10 +239,25 @@ bool DebugHistory::OnStep(const plan::TraceEvent& step, const Json& document) {
     if (bytes <= remaining_) {
       remaining_ -= bytes;
       record.tree = std::make_shared<const DebugTree>(std::move(nodes));
+      record.changed = true;
+    } else {
+      record.truncated = truncated = true;
+      record.changed = steps.empty() || (step.outcome != plan::TraceOutcome::kSkipped &&
+                                         step.outcome != plan::TraceOutcome::kUnchanged);
+    }
+  }
+  for (auto& target : selectors) {
+    const bool join = KnobInfo(target.id).scope == KnobScope::kGlobalOrJoin;
+    if (join != (step.phase == "physical")) {
+      continue;
+    }
+    const auto bytes = Bytes(target);
+    if (bytes <= remaining_) {
+      remaining_ -= bytes;
+      targets.push_back(std::move(target));
     } else {
       record.truncated = truncated = true;
     }
-    record.changed = true;
   }
   steps.push_back(std::move(record));
   return !pause || pause();

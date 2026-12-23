@@ -296,7 +296,8 @@ bool PlannerTrace::Checkpoint(std::string_view phase, int step, std::string_view
   return Pause(event, root);
 }
 
-bool PlannerTrace::Pause(const TraceEvent& event, const LogicalNodePtr& root) {
+bool PlannerTrace::Pause(TraceEvent& event, const LogicalNodePtr& root) {
+  event.evidence_truncated = dropped_ != 0;
   const auto start = Clock::now();
   stopped_ = !observer_->Pause(event, root);
   paused_ += Clock::now() - start;
@@ -439,9 +440,13 @@ void PlannerTrace::EndTrial(bool retained, const LogicalNodePtr& rejected) {
 
 void PlannerTrace::Summary(std::string_view phase, std::string_view rule, TraceOutcome outcome,
                            std::string_view reason, Facts facts) {
-  if (events_ >= options_.max_events) {
+  const bool omitted = events_ >= options_.max_events;
+  if (omitted) {
     ++dropped_;
-    return;
+    if (!debugging() ||
+        (rule != "trial" && rule != "attempt" && rule != "winner" && rule != "region")) {
+      return;
+    }
   }
   TraceEvent event = scope_;
   event.phase = phase;
@@ -454,7 +459,11 @@ void PlannerTrace::Summary(std::string_view phase, std::string_view rule, TraceO
     }
   }
   event.evidence = facts;
-  Emit(event);
+  if (omitted) {
+    observer_->OnOmittedSummary(event);
+  } else {
+    Emit(event);
+  }
 }
 
 bool PlannerTrace::Selected(std::string_view rule) const {
