@@ -697,9 +697,10 @@ LogicalNodePtr SimplifyFilteredLeftJoins(const LogicalNodePtr& node, RowEstimate
 
 LogicalNodePtr ReassociatePreservedJoins(const LogicalNodePtr& node, JoinKind kind,
                                          RowEstimates& estimates, int64_t build_ratio,
-                                         PlannerTrace* trace) {
+                                         PlannerTrace* trace,
+                                         std::set<LogicalNodePtr>* moved_left = nullptr) {
   LogicalNodePtr current = MapInputs(node, [&](const LogicalNodePtr& input) {
-    return ReassociatePreservedJoins(input, kind, estimates, build_ratio, trace);
+    return ReassociatePreservedJoins(input, kind, estimates, build_ratio, trace, moved_left);
   });
   const auto* inner = std::get_if<JoinNode>(current.get());
   if (inner == nullptr || inner->kind != JoinKind::kInner || !IsOrdinaryEquijoin(*inner)) {
@@ -786,8 +787,8 @@ LogicalNodePtr ReassociatePreservedJoins(const LogicalNodePtr& node, JoinKind ki
     return current;
   }
 
-  // Keep the orientation. Reprice the moved join when the following simplification can
-  // choose a build side for the original left join as well.
+  // Keep the outer orientation while walking up the tree. A left build would
+  // block another selective inner join from moving below this same LEFT join.
   JoinNode below = *inner;
   (outer_on_left ? below.left : below.right) = outer->left;
   if (filter != nullptr) {
@@ -814,7 +815,45 @@ LogicalNodePtr ReassociatePreservedJoins(const LogicalNodePtr& node, JoinKind ki
     reordered.input = Make(std::move(above));
     return Make(std::move(reordered));
   }
-  return Make(std::move(above));
+  auto result = Make(std::move(above));
+  if (moved_left != nullptr && CanReassociate(*outer) && !outer->probe_row_filter) {
+    moved_left->insert(result);
+  }
+  return result;
+}
+
+LogicalNodePtr ReassociateLeftJoins(const LogicalNodePtr& root, RowEstimates& estimates,
+                                    int64_t build_ratio, PlannerTrace* trace) {
+  std::set<LogicalNodePtr> moved;
+  auto reordered =
+      ReassociatePreservedJoins(root, JoinKind::kLeft, estimates, build_ratio, trace, &moved);
+  if (reordered == root) {
+    return root;
+  }
+  // Consumers resolve by id. Discard a trial that changes the root's positional output.
+  if (OutputIds(*reordered) != OutputIds(*root)) {
+    TraceDiscardedOutput(trace, root, reordered);
+    return root;
+  }
+
+  // Only the last move of each chain survives in the tree. Price its reduced
+  // preserved input at the same threshold as a freshly bound LEFT join.
+  const auto reprice = [&](this const auto& self, const LogicalNodePtr& node) -> LogicalNodePtr {
+    if (!moved.contains(node)) {
+      return MapInputs(node, self);
+    }
+    // Both inputs passed IsTotalJoinInput, so neither contains another LEFT join.
+    const auto& join = std::get<JoinNode>(*node);
+    const auto build = ChooseBuildSide(join.left_input_estimate, join.right_input_estimate,
+                                       std::max(kPreservedBuildRatio, build_ratio), trace);
+    if (build == join.build) {
+      return node;
+    }
+    JoinNode changed = join;
+    changed.build = build;
+    return Make(std::move(changed));
+  };
+  return moved.empty() ? reordered : reprice(reordered);
 }
 
 bool SameEquality(const Predicate& a, const Predicate& b) {
@@ -3914,16 +3953,7 @@ arrow::Result<LogicalPlan> OptimizeBoundPlan(const LogicalPlan& plan, const Bind
   LogicalNodePtr root = *std::move(unnested);
   ARROW_RETURN_NOT_OK(end(root));
   begin(2, root);
-  // Move a selective inner join into the preserved input of a left join before pruning its
-  // columns. Consumers resolve by id. If the root's positional output changes, discard the
-  // entire trial.
-  if (LogicalNodePtr reordered = ReassociatePreservedJoins(root, JoinKind::kLeft, join_estimates,
-                                                           options.build_side_ratio, trace);
-      reordered != root && OutputIds(*reordered) == OutputIds(*root)) {
-    root = std::move(reordered);
-  } else if (reordered != root) {
-    TraceDiscardedOutput(trace, root, reordered);
-  }
+  root = ReassociateLeftJoins(root, join_estimates, options.build_side_ratio, trace);
   ARROW_RETURN_NOT_OK(end(root));
   begin(3, root);
   root = SimplifyFilteredLeftJoins(root, join_estimates, options.build_side_ratio, trace);

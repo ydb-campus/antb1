@@ -591,7 +591,8 @@ TEST(OptimizerTest, MovesSelectiveInnerJoinToPreservedInput) {
       preserved_ids, [&](ColumnId id) { return std::ranges::contains(original_ids, id); }));
   EXPECT_EQ(testing::ScannedTable(*dimension), "ok");
   EXPECT_EQ(inner->build, before->build);
-  EXPECT_EQ(outer->build, BuildSide::kRight);
+  EXPECT_EQ(before_outer->build, BuildSide::kRight);
+  EXPECT_EQ(outer->build, BuildSide::kLeft);
   EXPECT_EQ(inner->estimate, before->estimate);
   EXPECT_EQ(outer->left_input_estimate, inner->estimate);
   ASSERT_EQ(outer->keys.size(), 1U);
@@ -601,6 +602,53 @@ TEST(OptimizerTest, MovesSelectiveInnerJoinToPreservedInput) {
   EXPECT_EQ(OutputIds(*plan.root), OutputIds(*bound->root));
   EXPECT_EQ(PositionMismatch(plan), std::nullopt);
   EXPECT_EQ(Explain(Optimized(plan, DPccp())), Explain(plan));
+}
+
+TEST(OptimizerTest, ReassociationPricesTheLeftJoinAfterBothReductions) {
+  // Each dimension selects a fifth of the preserved rows. Even when 20 rows
+  // already warrant a left build, the second dimension must still move below it.
+  for (const auto& [right_rows, ratio, expected] :
+       {std::tuple{100, 100, BuildSide::kLeft}, std::tuple{8, 100, BuildSide::kRight},
+        std::tuple{9, 100, BuildSide::kLeft}, std::tuple{9, 300, BuildSide::kRight}}) {
+    SCOPED_TRACE(std::format("right rows {}, ratio {}", right_rows, ratio));
+    auto catalog = MakeCatalog();
+    const auto facts = std::make_shared<testing::FakeTable>(testing::AllTypesSchema(), 100);
+    facts->WithDistinctCount(0, 0, 100).WithDistinctCount(0, 1, 100).WithDistinctCount(0, 2, 100);
+    const auto dim = std::make_shared<testing::FakeTable>(testing::AllTypesSchema(), 20);
+    const auto details =
+        std::make_shared<testing::FakeTable>(testing::AllTypesSchema(), right_rows);
+    ASSERT_TRUE(catalog.Register("facts", facts).ok());
+    ASSERT_TRUE(catalog.Register("dim", dim).ok());
+    ASSERT_TRUE(catalog.Register("details", details).ok());
+    auto options = DPccp();
+    options.build_side_ratio = ratio;
+    const auto bound = BindSql(
+        "SELECT a.i16, b.i32, d.i32, e.i64 FROM facts a LEFT JOIN details b ON a.i16 = b.i16 "
+        "JOIN dim d ON a.i32 = d.i32 JOIN dim e ON a.i64 = e.i64",
+        catalog, options);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    testing::TraceRecorder sink;
+    PlannerTrace trace(sink);
+    options.trace = &trace;
+    trace.Start();
+    const auto plan = Optimized(*bound, options);
+    trace.Finish(true);
+    options.trace = nullptr;
+    // Pruning can clear the right estimate. Inspect both inputs at the decision itself.
+    const auto* decision = sink.Find("build_side");
+    ASSERT_NE(decision, nullptr);
+    EXPECT_EQ(decision->step, 2);
+    EXPECT_EQ(testing::Fact(*decision, "left_rows"), 4);
+    EXPECT_EQ(testing::Fact(*decision, "right_rows"), right_rows);
+    const auto* outer = testing::FirstJoin(plan);
+    ASSERT_NE(outer, nullptr);
+    ASSERT_EQ(outer->kind, JoinKind::kLeft) << Explain(plan);
+    EXPECT_EQ(outer->left_input_estimate, 4);
+    EXPECT_EQ(outer->build, expected);
+    EXPECT_EQ(OutputIds(*plan.root), OutputIds(*bound->root));
+    EXPECT_EQ(PositionMismatch(plan), std::nullopt);
+    EXPECT_EQ(Explain(Optimized(plan, options)), Explain(plan));
+  }
 }
 
 TEST(OptimizerTest, ReassociationKeepsRootOutputOrder) {
@@ -772,6 +820,7 @@ TEST(OptimizerTest, ReassociationRequiresOrdinaryKeysAndKnownProbeReduction) {
     const auto* kept = std::get_if<JoinNode>(outermost->left.get());
     ASSERT_NE(kept, nullptr);
     EXPECT_EQ(kept->kind, JoinKind::kLeft);
+    EXPECT_EQ(kept->build, gate == "preserved build" ? BuildSide::kLeft : BuildSide::kRight);
     EXPECT_EQ(PositionMismatch(plan), std::nullopt);
   }
 }

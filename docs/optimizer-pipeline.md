@@ -95,7 +95,7 @@ rule 5 (aggregate placement) appears at steps 9, 18 and 22, and rule 7 (pruning)
 | Step | Operation | Effect |
 | ---: | --- | --- |
 | 1 | [`Unnest`](../src/plan/unnesting.cc) | Replace dependent joins outermost first. If a pending dependency obscures the binding source, the walker can finish the probe first and retry the enclosing dependent join. |
-| 2 | `ReassociatePreservedJoins` for LEFT | Move a selective inner join onto the preserved input when safe and beneficial. |
+| 2 | `ReassociateLeftJoins` | Move selective inner joins onto the preserved input when safe and beneficial, then reconsider the build side using the reduced estimate. |
 | 3 | `SimplifyFilteredLeftJoins` | Convert eligible LEFT joins to INNER when a filter rejects the NULL-padded rows. |
 | 4 | [`FilterIntoUnionBranches`](../src/plan/union_branches.cc) | Translate filters into each UNION ALL arm and discard impossible branches. |
 | 5 | `CountStarToRowCount` | Replace a sole global `COUNT(*)` directly over a scan with an exact metadata count when available. [`metadata_count`](sql-subset.md#metadata-counts) can disable this choice globally or per input Aggregate. |

@@ -2693,7 +2693,8 @@ are not prerequisites for using the 2.0 oracle. Intentional differences are regi
   retain their part pipelines. A probe scan whose row groups the statistics all prune does take this
   plan, and returns the whole preserved side for `NOT EXISTS` and no row for `EXISTS`. A keyed
   `LEFT JOIN` can also build on its preserved input when the right input is estimated at more
-  than twice its size and exceeds `--build-side-ratio`. It emits passing pairs during the
+  than twice its size and exceeds `--build-side-ratio`. When the optimizer moves selective inner
+  joins onto the preserved input, it repeats this comparison after the last move. It emits passing pairs during the
   right-input probe, then emits each unmatched left row with NULLs for the right columns.
   It uses a right build when the right input has no part pipeline or a streaming `LIMIT` can stop
   the join early. An uncorrelated `EXISTS` or `NOT EXISTS`, a `NOT IN`, a keyless `LEFT JOIN`
