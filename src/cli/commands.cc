@@ -17,7 +17,7 @@ bool Matches(std::string_view label, std::string_view filter) {
 }
 }  // namespace
 
-CommandMenu::CommandMenu(Mode mode, const Results& output, bool has_tables, bool debug)
+CommandMenu::CommandMenu(Mode mode, const Results& output, bool has_tables, Debug debug)
     : mode_(mode) {
   const auto add = [&](std::string_view name, std::string_view shortcut, Event event,
                        std::optional<Pane> target = {}) {
@@ -39,13 +39,16 @@ CommandMenu::CommandMenu(Mode mode, const Results& output, bool has_tables, bool
   add("Next output tab", "Ctrl+Right", {.key = Key::kRight, .control = true});
   add("Previous output tab", "Ctrl+Left", {.key = Key::kLeft, .control = true});
   add("Return to SQL", "Esc", {.key = Key::kEscape});
-  if (help() || debug) {
+  if (help() || debug == Debug::kSteps) {
     add("Previous debug step", "[ / Ctrl+Z", {.key = Key::kText, .text = "["}, Pane::kOutput);
     add("Next debug step", "] / Ctrl+Y", {.key = Key::kText, .text = "]"}, Pane::kOutput);
     add("First debug step", "Home", {.key = Key::kHome}, Pane::kOutput);
     add("Finish optimization", "End", {.key = Key::kEnd}, Pane::kOutput);
     add("Toggle all passes", "A", {.key = Key::kText, .text = "a"}, Pane::kOutput);
     add("Show evidence", "E", {.key = Key::kText, .text = "e"}, Pane::kOutput);
+  }
+  if (help() || debug != Debug::kNone) {
+    add("Edit knobs", "K", {.key = Key::kText, .text = "k"}, Pane::kOutput);
   }
   if (help() || output.has_cells()) {
     add("Inspect cell", "Enter", {.key = Key::kEnter}, Pane::kOutput);
@@ -55,7 +58,7 @@ CommandMenu::CommandMenu(Mode mode, const Results& output, bool has_tables, bool
   if (help() || output.has_settings()) {
     add("Toggle settings", "D", {.key = Key::kText, .text = "d"}, Pane::kOutput);
   }
-  if (help() || debug || (!output.empty() && !output.showing_grid())) {
+  if (help() || debug == Debug::kSteps || (!output.empty() && !output.showing_grid())) {
     add("Find / search output", "/", {.key = Key::kText, .text = "/"}, Pane::kOutput);
     add("Next match", "n", {.key = Key::kText, .text = "n"}, Pane::kOutput);
     add("Previous match", "N", {.key = Key::kText, .text = "N"}, Pane::kOutput);

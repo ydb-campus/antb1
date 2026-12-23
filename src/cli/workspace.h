@@ -94,6 +94,7 @@ class Workspace {
  private:
   bool HandleMenu(const Event& event, Size size);
   arrow::Status EnsureSession();
+  void OpenKnobs();
   Results& output() { return outputs_[active_]; }
   const Results& output() const { return outputs_[active_]; }
   bool ShowingDebugger() const;

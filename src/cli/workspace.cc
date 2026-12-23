@@ -152,12 +152,10 @@ Workspace::Workspace(std::string sql, std::unique_ptr<engine::Session> session,
 Workspace::~Workspace() = default;
 
 bool Workspace::ShowingDebugger() const {
-  return kTabs[active_].tab == Tab::kDebug && debugger_ && output().empty();
+  return kTabs[active_].tab == Tab::kDebug && debugger_ && !debugger_->empty() && output().empty();
 }
 
-bool Workspace::OutputEmpty() const {
-  return ShowingDebugger() ? debugger_->empty() : output().empty();
-}
+bool Workspace::OutputEmpty() const { return !ShowingDebugger() && output().empty(); }
 
 std::string_view Workspace::BusyMessage(Key key, Size size) const {
   return BusyMessage(Event{.key = key}, size);
@@ -205,6 +203,17 @@ arrow::Status Workspace::EnsureSession() {
   return arrow::Status::OK();
 }
 
+void Workspace::OpenKnobs() {
+  if (const auto status = EnsureSession(); !status.ok()) {
+    output().Fail(status, editor_.text(), 0, nullptr);
+    return;
+  }
+  if (!debugger_) {
+    debugger_ = std::make_unique<Debugger>();
+  }
+  debugger_->OpenKnobs(session_->options());
+}
+
 void Workspace::Submit(std::size_t index) {
   static_assert(kTabs.size() == std::tuple_size_v<decltype(outputs_)>);
   static_assert(kTabs.front().tab == Tab::kResults);
@@ -248,6 +257,9 @@ bool Workspace::RunPending(const std::function<bool()>& turn) {
       if (registration_) {
         EditRegistration(*registration_, {.key = Key::kEnter}, size);
       }
+    }
+    if (debugger_ && debugger_->save_requested() && debugger_->Save(*session_)) {
+      MarkStale();
     }
     if (!pending_submission_) {
       return true;
@@ -396,8 +408,12 @@ bool Workspace::HandleMenu(const Event& event, Size size) {
     if (menu_ && menu_->help() == help) {
       menu_.reset();
     } else if (Fits(size)) {
+      auto debug = CommandMenu::Debug::kNone;
+      if (kTabs[active_].tab == Tab::kDebug) {
+        debug = ShowingDebugger() ? CommandMenu::Debug::kSteps : CommandMenu::Debug::kSettings;
+      }
       menu_.emplace(help ? CommandMenu::Mode::kHelp : CommandMenu::Mode::kPalette, output(),
-                    !browser_.empty(), ShowingDebugger());
+                    !browser_.empty(), debug);
     }
   } else if (menu_ && Fits(size)) {
     if (event.key != Key::kEnter) {
@@ -517,6 +533,11 @@ bool Workspace::Handle(const Event& event, Size size) {
           follow_caret_ = true;
           editor_.Handle(event);
         } else if (focus_ == Pane::kOutput) {
+          if (kTabs[active_].tab == Tab::kDebug && event.key == Key::kText &&
+              (event.text == "k" || event.text == "K")) {
+            OpenKnobs();
+            return true;
+          }
           if (ShowingDebugger()) {
             return debugger_->Handle(event);
           }
@@ -592,6 +613,10 @@ Screen Workspace::DrawContent(Size size, bool color) {
     Put(frame, 0, 0, "Resize to 36 x 10   Ctrl+Q quit", Style::kFocus);
     return screen;
   }
+  if (debugger_ && debugger_->editing() && !debugger_->searching()) {
+    screen.cursor = debugger_->DrawEditor(frame, size);
+    return screen;
+  }
   if (menu_) {
     screen.cursor = menu_->Draw(frame, size);
     return screen;
@@ -662,21 +687,25 @@ Screen Workspace::DrawContent(Size size, bool color) {
     screen.cursor = debugger_->DrawEditor(frame, size);
   } else if (output().searching()) {
     screen.cursor = output().DrawSearch(frame, size);
-  } else if (focus_ == Pane::kOutput && kTabs[active_].tab == Tab::kDebug && OutputEmpty()) {
+  } else if (focus_ == Pane::kOutput && kTabs[active_].tab == Tab::kDebug && !ShowingDebugger()) {
     frame.Footer({{"F10 Debug", Key::kF10},
-                  {"^P Menu", Key::kControl, "p"},
+                  {"K Knobs", Key::kText, "k"},
+                  OutputEmpty() ? Shortcut{"^P Menu", Key::kControl, "p"}
+                                : Shortcut{"/ Find", Key::kText, "/"},
                   {"Esc SQL", Key::kEscape},
                   {"^Q Quit", Key::kControl, "q"}});
   } else if (focus_ == Pane::kOutput && ShowingDebugger()) {
     if (size.columns < kSidebarWidth) {
       frame.Footer({{"[ Prev", Key::kText, "["},
                     {"] Next", Key::kText, "]"},
+                    {"K Knobs", Key::kText, "k"},
                     {"E Evidence", Key::kText, "e"}});
     } else {
       frame.Footer({{"[ Prev", Key::kText, "["},
                     {"] Next", Key::kText, "]"},
                     {"A All", Key::kText, "a"},
                     {"E Evidence", Key::kText, "e"},
+                    {"K Knobs", Key::kText, "k"},
                     {"End Finish", Key::kEnd},
                     {"F4 Max", Key::kF4},
                     {"Esc SQL", Key::kEscape}});

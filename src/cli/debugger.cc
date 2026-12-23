@@ -67,7 +67,7 @@ arrow::Status Debugger::Run(engine::Session& session, std::string_view sql,
     Show(index);
     resume_ = false;
     while (!resume_) {
-      if (!turn()) {
+      if (!turn() || save_requested()) {
         return false;
       }
     }
@@ -101,6 +101,19 @@ void Debugger::ShowLast() {
   Show(index);
 }
 
+void Debugger::OpenKnobs(const engine::SessionOptions& options) {
+  knobs_.emplace(options.knobs, options.knobs_strict, history_.targets);
+}
+
+bool Debugger::Save(engine::Session& session) {
+  if (!knobs_ || !knobs_->Save(session)) {
+    return false;
+  }
+  knobs_.reset();
+  message_ = "Settings saved";
+  return true;
+}
+
 void Debugger::Move(bool forward) {
   message_.clear();
   if (!forward) {
@@ -128,6 +141,12 @@ bool Debugger::advancing(const Event& event) const {
 }
 
 bool Debugger::Handle(const Event& event) {
+  if (knobs_) {
+    if (!knobs_->Handle(event)) {
+      knobs_.reset();
+    }
+    return true;
+  }
   if (view().searching()) {
     view().Handle(event);
     return true;
@@ -178,7 +197,12 @@ bool Debugger::Handle(const Event& event) {
 }
 
 std::optional<Position> Debugger::DrawEditor(Frame& frame, Size size) {
-  return view().DrawSearch(frame, size);
+  if (knobs_) {
+    knobs_->Draw(frame, size);
+  } else {
+    return view().DrawSearch(frame, size);
+  }
+  return {};
 }
 
 void Debugger::Show(std::size_t index) {
@@ -270,7 +294,7 @@ void Debugger::Draw(Frame& frame, Position origin, Size area, bool focused) {
         std::format("{}  {}  {}  attempt {}  trial {}", plan::ToString(event.outcome), event.reason,
                     event.duration_ns ? CompactDuration(*event.duration_ns) : "—", event.attempt_id,
                     event.trial_id);
-    if (!failure_.empty() && selected_ + 1 == history_.steps.size()) {
+    if (message_.empty() && !failure_.empty() && selected_ + 1 == history_.steps.size()) {
       frame.Put(origin, Fit(failure_, area.columns).text, Style::kRemoved);
     } else {
       const auto& label = !message_.empty() ? message_ : detail;

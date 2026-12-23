@@ -322,6 +322,7 @@ operators with a red `-`. These markers also work with `NO_COLOR`. Step back to 
 | Home, End | Return to the first step or finish planning |
 | A | Switch between changes only and every pass, including skipped passes |
 | E | Expand and scroll the evidence, or return to the plan. On narrow screens this switches the view |
+| K | Edit session settings. Up and Down select a row, Left, Right or Space change its value, Enter saves and Esc discards |
 
 Logical steps start with L0. Physical steps P1 through P7 preview F5's initial plan with the saved
 execution settings. F8 still evaluates only planner settings. P6 shows the physical operators and
@@ -330,10 +331,24 @@ Elapsed planning time excludes pauses. Costs and row estimates describe planner 
 indicates an unavailable estimate. Only F7 measures execution. Runtime guards and retries may change
 the plan that actually runs.
 
-Switching tabs alone preserves the live pause. Editing SQL, submitting another statement or
-registering a table ends that planning call. You can still browse the saved steps. If planning
-fails after a step, the last step keeps the error in its evidence. F10 starts again with the current
-selection or buffer. The debugger limits saved plan and evidence detail to 16 MiB per history
+Press **K** in the Debug tab to edit global `--set` values and `--knobs-strict`, even before
+starting a plan. The dialog shows the selected setting's phase, scope and decision site.
+You can also click a value to cycle through its choices. Enter with no changes or Esc returns
+to the current view without ending a live pause.
+
+Local targets appear as planning progresses. L4 captures Aggregate targets before metadata count
+replacement and P1 captures Join targets. Press Tab to page through a long selector. An unset
+local value inherits the global policy. An explicit local `auto` can override a global `off`.
+Saved selectors remain editable even when they are absent from this statement.
+
+Enter validates all edits together and applies them to future statements in this workspace.
+The next plan resolves selectors against its operators. Saving marks previous output stale and
+keeps the selected step visible. Press F10 to replan. No edit executes SQL.
+
+Switching tabs alone preserves the live pause. Editing SQL, saving settings, submitting another
+statement or registering a table ends that planning call. You can still browse the saved steps.
+If planning fails after a step, the last step keeps the error in its evidence. F10 starts again
+with the current selection or buffer. The debugger limits saved plan and evidence detail to 16 MiB per history
 and labels truncated output. It does not write a trace file.
 
 ## Grammar

@@ -519,6 +519,38 @@ TEST(Workspace, PlanErrorsAndSearchRespectSelectionAndModalInput) {
   EXPECT_FALSE(draw().contains("\033[4m!\033[0m"));
 }
 
+TEST(Workspace, SessionSettingsAreAvailableBeforePlanningAndAfterAnError) {
+  Workspace ui("unfinished");
+  const auto draw = [&] { return ui.Draw(kSmall, false).frame.Render(); };
+  const auto press = [&](Key key) { return ui.Handle({.key = key}, kSmall); };
+  ASSERT_TRUE(ui.Handle({.key = Key::kLeft, .control = true}, kSmall));
+  ASSERT_TRUE(press(Key::kTab));
+  EXPECT_TRUE(draw().contains("K Knobs"));
+  ASSERT_TRUE(ui.Handle(Mouse(MouseAction::kPress, 9, 13), kSmall));
+  EXPECT_TRUE(draw().contains("Session knobs"));
+  ASSERT_TRUE(ui.Handle(Mouse(MouseAction::kPress, 2, 31), kSmall));
+  EXPECT_TRUE(draw().contains("auto"));
+  ASSERT_TRUE(ui.Handle(Mouse(MouseAction::kPress, 9, 2), kSmall));
+  ASSERT_TRUE(ui.RunPending([] { return false; }));
+  EXPECT_TRUE(draw().contains("F10 Debug optimizations"));
+  ASSERT_TRUE(press(Key::kF9));
+  EXPECT_TRUE(draw().contains("No submissions yet"));
+  ASSERT_TRUE(press(Key::kEscape));
+  ASSERT_TRUE(press(Key::kF10));
+  ASSERT_TRUE(ui.RunPending([] { return false; }));
+  const auto diagnostic = draw();
+  EXPECT_TRUE(diagnostic.contains("error"));
+  EXPECT_TRUE(diagnostic.contains("K Knobs"));
+  ASSERT_TRUE(ui.Handle(Ctrl("p"), kSmall));
+  ASSERT_TRUE(ui.Handle({.key = Key::kPaste, .text = "edit knobs"}, kSmall));
+  ASSERT_TRUE(press(Key::kEnter));
+  EXPECT_TRUE(draw().contains("Session knobs"));
+  EXPECT_TRUE(draw().contains("auto"));
+  ASSERT_TRUE(press(Key::kRight));
+  ASSERT_TRUE(press(Key::kEscape));
+  EXPECT_EQ(draw(), diagnostic);
+}
+
 TEST(Workspace, DebugKeepsSelectedSqlDiagnosticsSearchableUntilAnEdit) {
   Workspace ui("draft\nSELECT * FROM absent");
   const auto draw = [&] { return ui.Draw(kWide, false).frame.Render(); };
