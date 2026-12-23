@@ -554,6 +554,13 @@ can apply its usual per-row key filter (D1) alongside an exact membership filter
 different column. The higher join must publish at most four distinct integer keys, and the part's key range must span
 at least eight times that many values. The same safety checks apply to early row filtering.
 
+A LEFT join that builds its preserved side and probes a scan directly can also skip parts on two
+ordinary INTEGER or BIGINT equalities with no residual. For up to 1,048,576 indexed rows, the build
+computes each key's inclusive range once, excluding the NULL-key rows kept for unmatched output.
+The scan skips a part if either column is all NULL or its range is disjoint from the corresponding
+build range. Missing statistics leave that column undecided. The ranges need no Bloom filter
+allocation. Surviving parts still go through the normal two-key probe and equality checks.
+
 **Filtering while scanning.** Within the parts it reads, the scan applies the predicates of that `Filter` that read
 one column against literals (`<op>`, `[NOT] IN`, `[NOT] LIKE`, `IS NOT NULL`; `exec::PushableToScan`), when the
 table supports it for the scanned columns (`plan::Table::supports_scan_filter`): the `TableScanOperator` builds an

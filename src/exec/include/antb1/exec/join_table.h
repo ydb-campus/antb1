@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -18,6 +19,7 @@
 #include "antb1/exec/key_filter.h"
 #include "antb1/exec/memory_budget.h"
 #include "antb1/exec/operator.h"
+#include "antb1/plan/literal.h"
 #include "antb1/plan/logical_plan.h"
 
 // The hash table of a join's build side (docs/adr/0022-joins-and-query-blocks.md, "The join hash
@@ -358,6 +360,10 @@ class JoinTable {
     return null_chunks_;
   }
   [[nodiscard]] const JoinBuildSpec& spec() const { return *spec_; }
+  // Inclusive bounds of each ordinary equality key over the indexed rows. A single pass
+  // per column, requested once at build time only for a probe scan that can prune parts.
+  using KeyRanges = std::array<plan::IntegerRange, 2>;
+  [[nodiscard]] std::optional<KeyRanges> CompositeRanges() const;
   [[nodiscard]] Layout layout() const { return layout_; }
   // The key values the direct layout covers, from its smallest key to its largest: the count of
   // slots, so every key outside it is one this build does not hold. Zero for the hashed layout,

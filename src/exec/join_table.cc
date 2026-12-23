@@ -47,6 +47,7 @@ namespace {
 
 // The most rows a build holds: rows are referenced by 32-bit positions.
 constexpr std::uint64_t kMaxRows = std::numeric_limits<std::uint32_t>::max();
+constexpr std::uint64_t kMaxCompositeFilterRows = 1'048'576;
 // The low bits of a hash pick its partition, the bits above them its bucket.
 constexpr unsigned kPartitionBits = 6;
 static_assert((std::size_t{1} << kPartitionBits) == kJoinPartitions);
@@ -1242,10 +1243,34 @@ arrow::Status JoinTable::BuildHashed(const Segments& segments,
   return arrow::Status::OK();
 }
 
+std::optional<JoinTable::KeyRanges> JoinTable::CompositeRanges() const {
+  KeyRanges ranges;
+  if (spec_->keys().size() != ranges.size() || spec_->any_null_equal() ||
+      rows_.size() > kMaxCompositeFilterRows) {
+    return std::nullopt;
+  }
+  // A row with either key NULL lives in null_chunks_, so neither of its values can
+  // widen these bounds. No Bloom allocation or retained key set is needed.
+  for (std::size_t i = 0; i < ranges.size(); ++i) {
+    const int column = spec_->keys()[i].index;
+    std::optional<Int128> min;
+    std::optional<Int128> max;
+    for (const auto& chunk : chunks_) {
+      if (!CollectKeyValues(*chunk->column(column), nullptr, min, max)) {
+        return std::nullopt;
+      }
+    }
+    if (!min || !max) {
+      return std::nullopt;
+    }
+    ranges[i] = {.min = *min, .max = *max};
+  }
+  return ranges;
+}
+
 arrow::Status JoinTable::MakeCompositeFilter(std::atomic<bool>* speculative_memory_used,
                                              ProfileNode* profile) {
   // Two integer keys are the measured shape. At most 1M build rows cap the filter at 2 MiB.
-  constexpr std::uint64_t kMaxCompositeFilterRows = 1'048'576;
   if (speculative_memory_used == nullptr || layout_ != Layout::kHashed ||
       spec_->keys().size() != 2 || rows_.size() > kMaxCompositeFilterRows ||
       (budget_ != nullptr && budget_->under_pressure()) ||

@@ -136,6 +136,15 @@ class JoinBuild {
   // the budget, or before Prepare. Whether a probe scan may *use* it is the physical planner's
   // decision, not this one: a join that emits unmatched probe rows must not drop any.
   [[nodiscard]] const std::shared_ptr<const KeyFilter>& key_filter() const { return key_filter_; }
+  // Probe scan positions in build key order, with bounds published during Prepare.
+  struct CompositePruning {
+    std::array<int, 2> columns;
+    std::optional<JoinTable::KeyRanges> ranges;
+  };
+  void EnableCompositePruning(std::array<int, 2> columns) {
+    composite_pruning_ = CompositePruning{.columns = columns, .ranges = std::nullopt};
+  }
+  [[nodiscard]] const auto& composite_pruning() const { return composite_pruning_; }
   // A speculative build could admit parts its independent readers would prune.
   [[nodiscard]] bool needs_pruning_retry() const { return needs_pruning_retry_; }
   // The marks of the table's rows while it holds them, for the probes to mark into and for the
@@ -186,22 +195,23 @@ class JoinBuild {
   std::shared_ptr<JoinBuild> probe_build_;          // prepared first for a reassociated anti join
   ProfileNode* profile_;
   plan::JoinKind kind_;
+  bool last_lookup_ = false;
+  bool route_periods_ = false;
+  bool needs_pruning_retry_ = false;
+  std::optional<std::pair<int, int>> reject_fields_;
   std::optional<int> verify_dimension_business_field_;
   std::optional<int64_t> build_row_limit_;
   std::optional<int> tuple_id_field_;
   std::shared_ptr<EncodedLookupCache> lookup_cache_;
-  bool last_lookup_ = false;
   std::shared_ptr<const JoinTable> table_;
   std::shared_ptr<const JoinColumns> columns_;
   std::shared_ptr<const OneRowValues> values_;
   std::unique_ptr<JoinMarks> marks_;
-  std::optional<std::pair<int, int>> reject_fields_;
   std::unique_ptr<JoinMarks> rejected_;
   std::unique_ptr<JoinMarks> active_marks_;
   std::shared_ptr<const KeyFilter> key_filter_;
   std::shared_ptr<const PeriodRoutes> period_routes_;
-  bool route_periods_ = false;
-  bool needs_pruning_retry_ = false;
+  std::optional<CompositePruning> composite_pruning_;
 };
 
 // Whether a join emits its build's rows, and whether the unmatched ones, are the join-kind table's
