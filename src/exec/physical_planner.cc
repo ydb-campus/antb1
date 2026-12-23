@@ -1351,6 +1351,27 @@ std::optional<FusedSemiAnti> FuseSemiAnti(const plan::JoinNode& anti, ProfileNod
                        .rejection = plan::ExplainNode(*anti.right)};
 }
 
+// The preserved input is the build. Its two equality keys can each rule out a probe
+// part, but their independent ranges cannot prove a pair matches. Require a direct
+// scan so no skipped probe expression can throw and the positions are scan positions.
+std::optional<std::array<int, 2>> CompositeProbeColumns(const plan::JoinNode& join,
+                                                        const plan::ScanNode& scan) {
+  if (join.kind != plan::JoinKind::kLeft || join.build != plan::BuildSide::kLeft ||
+      join.keys.size() != 2 || !join.residual.empty() ||
+      std::get_if<plan::ScanNode>(join.right.get()) != &scan) {
+    return std::nullopt;
+  }
+  for (const auto& key : join.keys) {
+    const auto& column = key.right;
+    if (key.null_equal || column.index < 0 ||
+        std::cmp_greater_equal(column.index, scan.fields.size()) ||
+        (column.type != plan::LogicalType::kInteger && column.type != plan::LogicalType::kBigInt)) {
+      return std::nullopt;
+    }
+  }
+  return std::array{join.keys[0].right.index, join.keys[1].right.index};
+}
+
 // A join that emits its build rows (EmitsBuildRows; ADR 0026's C2b) as the sink of its own probe
 // pipeline, whose top `node` is the join itself: its parts' probes mark, and it emits the build
 // rows the marks select. The one sink whose own build is among the pipeline's builds -- the
@@ -1375,6 +1396,9 @@ OperatorResult BuildRightJoin(const plan::JoinNode& join, const plan::LogicalNod
   }
   if (reject_fields) {
     build->SetRejectFields(*reject_fields);
+  }
+  if (const auto columns = CompositeProbeColumns(join, scan)) {
+    build->EnableCompositePruning(*columns);
   }
   ARROW_ASSIGN_OR_RAISE(auto sample, parts.pipeline(0));  // for the output schema; never opened
   return WithBuilds(
@@ -2317,6 +2341,27 @@ bool CanFilterExactKeys(const plan::ScanNode& scan, const ProbeKey& key, const K
          *stats->max - *stats->min + 1 >= Int128{keys.size()} * kFilterKeySpanShare;
 }
 
+// Only BuildRightJoin enables this, on a pipeline consisting of the join and its scan.
+const JoinBuild::CompositePruning* CompositePruningOf(const PipelineBuilds* builds) {
+  if (builds == nullptr || builds->builds.size() != 1) {
+    return nullptr;
+  }
+  const auto& pruning = builds->builds.front()->composite_pruning();
+  return pruning ? &*pruning : nullptr;
+}
+
+bool PartOutsideRange(const plan::ScanNode& scan, int column, int64_t part,
+                      plan::IntegerRange range) {
+  const auto stats = scan.table->part_stats(part, scan.fields[Narrow<std::size_t>(column)]);
+  if (!stats || stats->rows <= 0) {
+    return false;
+  }
+  if (!stats->min || !stats->max) {
+    return stats->null_count == stats->rows;
+  }
+  return *stats->min <= *stats->max && (*stats->max < range.min || *stats->min > range.max);
+}
+
 // Any eligible build can rule out a part (D2). Prefer the innermost join for row filtering (D1).
 // When it only prunes parts, a higher join may fill the unused slot if filtering can safely skip
 // the intervening probe work.
@@ -2327,6 +2372,20 @@ arrow::Result<std::optional<TableScanOperator::KeyScan>> KeyScanOf(
   // by construction. Profiled binds the scan after that sample and before any worker runs.
   ProfileNode* const slot =
       WantsChoice(profile, "key_scan") && profile->choices()->bound ? profile : nullptr;
+  if (const auto* pruning = CompositePruningOf(builds)) {
+    if (pruning->ranges) {
+      for (std::size_t i = 0; i < pruning->columns.size(); ++i) {
+        const int column = pruning->columns[i];
+        if (PartOutsideRange(scan, column, part, (*pruning->ranges)[i])) {
+          TraceChoice(slot, "runtime", "key_scan", plan::TraceOutcome::kApplied, "skip_part",
+                      {{"join", 0}, {"column", column}});
+          return TableScanOperator::KeyScan{
+              .filter = nullptr, .column = column, .part_has_no_key = true};
+        }
+      }
+    }
+    return std::nullopt;
+  }
   std::optional<TableScanOperator::KeyScan> row_filter;
   const plan::ProbeRowFilterBinding* setting = nullptr;
   std::optional<TableScanOperator::KeyScan> narrow_filter;
@@ -3105,6 +3164,10 @@ struct Builder {
     if (!part.has_value()) {
       return {};
     }
+    if (const auto* pruning = CompositePruningOf(builds)) {
+      const auto [first, second] = pruning->columns;
+      return first == second ? std::vector{first} : std::vector{first, second};
+    }
     if (std::vector<int> columns = KeyFilterCandidates(node, builds, late_scan); !columns.empty()) {
       return columns;
     }
@@ -3189,7 +3252,8 @@ struct Builder {
         if (auto* choices = slot->choices(); choices != nullptr) {
           choices->key_candidates = columns.size();
         }
-        const bool rows = node.table->supports_scan_filter(ReadFields(node, nullptr));
+        const bool rows = CompositePruningOf(builds) == nullptr &&
+                          node.table->supports_scan_filter(ReadFields(node, nullptr));
         TraceChoice(slot, "physical", "scan_candidate", plan::TraceOutcome::kApplied,
                     rows ? "row_filter_or_part_skip" : "part_skip_only",
                     {{"columns", columns.size()}});

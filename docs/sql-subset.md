@@ -2122,12 +2122,13 @@ It shows what no logical plan holds, because the physical planner is what decide
   ([ADR 0020](adr/0020-filter-pushdown.md));
 - a `Scan` a dynamic join filter could be applied to ([ADR 0029](adr/0029-dynamic-join-filters.md)):
   `, key filter candidate on <column>` where that filter could reject rows as the scan decodes them, and
-  `, part skip candidate on <column>` where it could only rule out a part whole, because the table has no
-  filtered decoder for the fields this scan reads. Pushed predicates no longer stand in the way: a scan applies
-  the conjunction of them and the key filter. Neither annotation appears for a key no build can publish a filter
-  for, which is any key but a single integer or DATE one. **Several columns, as `<column> or <column>`,** where
-  more than one join of the pipeline probes this scan: every join above it has a filter to offer, a run takes the
-  innermost that published one worth reading, and these are listed in that order.
+  `, part skip candidate on <column>` where it could only rule out a whole part. For a single integer or DATE
+  key this depends on whether the table has a filtered decoder for the fields the scan reads. A scan can
+  combine pushed predicates with the key filter. When several joins offer filters, the scan lists their
+  columns as `<column> or <column>`, innermost first.
+  A LEFT join that builds its left input and probes a scan directly can also show
+  `part skip candidate on <column> or <column>` for two INTEGER or BIGINT equalities without a residual.
+  Either column can rule out the part if it is all NULL or its range misses the build's range.
 
 ```text
 Output: count_star():BIGINT

@@ -8102,6 +8102,79 @@ Rows Sorted(Rows rows) {
   return rows;
 }
 
+TEST_F(HashJoinPlanTest, LeftBuildPrunesProbePartsDisjointOnEitherIntegerKey) {
+  const auto left_schema =
+      arrow::schema({arrow::field("lx", arrow::int32()), arrow::field("ly", arrow::int64())});
+  const auto right_schema =
+      arrow::schema({arrow::field("ry", arrow::int64()), arrow::field("rx", arrow::int32())});
+  // The indexed pairs span [-3, 4] and [100, 200]. The retained (7, NULL) cannot widen either
+  // interval. The two scans carry the keys in opposite orders.
+  const auto left = std::make_shared<MemoryTable>(
+      left_schema,
+      arrow::RecordBatchVector{
+          BatchOf(left_schema, {Int32s({-3, -3, 2}), Int64s({100, 100, 180})}),
+          BatchOf(left_schema, {Int32s({4, std::nullopt, 7}), Int64s({200, 145, std::nullopt})})},
+      /*split=*/true);
+  const arrow::RecordBatchVector parts{
+      BatchOf(right_schema, {Int64s({145}), Int32s({6})}),             // only x disjoint
+      BatchOf(right_schema, {Int64s({99}), Int32s({2})}),              // only y disjoint
+      BatchOf(right_schema, {Int64s({145}), Int32s({std::nullopt})}),  // all x NULL
+      BatchOf(right_schema, {Int64s({100, 100}), Int32s({-3, -3})}),   // repeated lower endpoint
+      BatchOf(right_schema, {Int64s({200}), Int32s({4})}),             // upper endpoint
+      BatchOf(right_schema, {Int64s({200}), Int32s({-3})})};           // in range, no such pair
+  for (const bool stats : {true, false}) {
+    for (const bool null_equal : {false, true}) {
+      SCOPED_TRACE(std::format("stats {}, NULL equal {}", stats, null_equal));
+      const auto right = std::make_shared<MemoryTable>(right_schema, parts, /*split=*/true);
+      right->set_stats(stats);
+      const plan::JoinNode join{.kind = plan::JoinKind::kLeft,
+                                .left = ScanOf(left, "l"),
+                                .right = ScanOf(right, "r"),
+                                .keys = {{.left = Column(0, "lx", LogicalType::kInteger),
+                                          .right = Column(1, "rx", LogicalType::kInteger),
+                                          .null_equal = null_equal},
+                                         {.left = Column(1, "ly", LogicalType::kBigInt),
+                                          .right = Column(0, "ry", LogicalType::kBigInt)}},
+                                .build = BuildSide::kLeft};
+      ProfileNode profile(true);
+      const auto actual = RunPlan(PlanOf(Node(join), 4), ContextOf(nullptr), &profile);
+      ASSERT_TRUE(actual.ok()) << actual.status();
+      const auto expected = ReferenceOf(plan::JoinKind::kLeft, RowsOf(*left), RowsOf(*right),
+                                        {0, 1}, {1, 0}, 2, {}, {null_equal, false});
+      EXPECT_EQ(Sorted(RowsOf(**actual)), Sorted(expected));
+      const bool prune = stats && !null_equal;
+      EXPECT_EQ(right->scanned_parts(),
+                prune ? (std::vector<int64_t>{3, 4, 5}) : (std::vector<int64_t>{0, 1, 2, 3, 4, 5}));
+      EXPECT_EQ(right->filtered_scans(), 0);
+      ASSERT_FALSE(profile.children().empty());
+      ASSERT_FALSE(profile.children()[0]->children().empty());
+      const auto& scan = *profile.children()[0]->children()[0];
+      ASSERT_EQ(scan.name(), "Scan");
+      EXPECT_EQ(MetricOf(scan, "key_pruned").value_or(0), prune ? 3 : 0);
+      EXPECT_EQ(HasChoice(scan, "scan_candidate", "part_skip_only"), !null_equal);
+      if (!null_equal) {
+        EXPECT_TRUE(scan.detail().ends_with(", part skip candidate on rx or ry")) << scan.detail();
+      }
+    }
+  }
+}
+
+TEST_F(HashJoinPlanTest, LeftJoinKeepsDisjointProbePartsWhenBuildingRight) {
+  const auto left = KeyTable("l", 3, 2, [](int64_t i) { return i; });
+  const auto right = KeyTable("r", 1, 2, [](int64_t i) { return i; });
+  const auto join =
+      JoinOf(plan::JoinKind::kLeft, ScanOf(left, "l"), ScanOf(right, "r"),
+             {Column(0, "lk", LogicalType::kBigInt), Column(1, "lid", LogicalType::kBigInt)},
+             {Column(0, "rk", LogicalType::kBigInt), Column(1, "rid", LogicalType::kBigInt)});
+  ProfileNode profile(true);
+  const auto actual = RunPlan(PlanOf(join, 4), ContextOf(nullptr), &profile);
+  ASSERT_TRUE(actual.ok()) << actual.status();
+  EXPECT_EQ(RowsOf(**actual),
+            ReferenceOf(plan::JoinKind::kLeft, RowsOf(*left), RowsOf(*right), {0, 1}, {0, 1}, 2));
+  EXPECT_EQ(left->scanned_parts(), (std::vector<int64_t>{0, 1, 2}));
+  EXPECT_FALSE(HasChoiceIn(profile, "scan_candidate", "part_skip_only"));
+}
+
 TEST_F(HashJoinTest, PreservedLeftBuildKeepsMatchesAndPadsItsUnmatchedRows) {
   const auto pool = MakeThreadPool();
   const auto unique = KeyTable("u", 3, 5, [](int64_t i) -> std::optional<int64_t> {

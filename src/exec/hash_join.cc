@@ -384,6 +384,9 @@ void JoinBuild::Release() {
   rejected_.reset();
   active_marks_.reset();
   key_filter_.reset();
+  if (composite_pruning_) {
+    composite_pruning_->ranges.reset();
+  }
   period_routes_.reset();
   needs_pruning_retry_ = false;
   ReleaseBuilds(builds_);
@@ -570,6 +573,9 @@ arrow::Status JoinBuild::BuildTable(ExecContext& ctx) {
     key_filter->TryBuildExactBitmap();
   }
   key_filter_ = std::move(key_filter);
+  if (composite_pruning_) {
+    composite_pruning_->ranges = table_->CompositeRanges();
+  }
   if (profile_ != nullptr) {
     for (const std::shared_ptr<arrow::RecordBatch>& chunk : table_->chunks()) {
       profile_->AddRows(chunk->num_rows());
