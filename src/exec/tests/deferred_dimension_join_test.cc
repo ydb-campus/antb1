@@ -17,6 +17,7 @@
 #include "antb1/plan/binder.h"
 #include "antb1/plan/catalog.h"
 #include "antb1/plan/logical_plan.h"
+#include "antb1/plan/planner_trace.h"
 #include "antb1/sql/parser.h"
 
 #include "exec_test_util.h"
@@ -233,6 +234,36 @@ class DeferredDimensionJoinTest : public testing::ExecTest {
 TEST_F(DeferredDimensionJoinTest, UniqueDimensionDefersLookupAcrossGroupedJoins) {
   ASSERT_NO_FATAL_FAILURE(RegisterSensors(2, "a", "yard"));
   Check(true, 3);
+}
+
+TEST_F(DeferredDimensionJoinTest, StoppedLiveCandidateIsNotRetriedWithIndependentGroups) {
+  ASSERT_NO_FATAL_FAILURE(RegisterSensors(2, "a", "yard"));
+  const auto query = Query("sensors");
+  const auto parsed = sql::Parse(query);
+  ASSERT_TRUE(parsed.has_value());
+  const auto bound = plan::BindAndOptimize(*parsed, catalog_);
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  struct Preview final : plan::PlannerTraceSink, plan::PlanningObserver {
+    std::vector<std::string_view> rules;
+    void OnEvent(const plan::TraceEvent& /*event*/) override {}
+    bool Pause(const plan::TraceEvent& step, const plan::LogicalNodePtr& /*root*/) override {
+      if (step.step == 2) {
+        EXPECT_EQ(step.reason, "deferred_dimension");
+      }
+      rules.push_back(step.rule);
+      return step.step != 4;
+    }
+  } preview;
+  plan::PlannerTrace trace(preview, {}, &preview);
+  trace.Start();
+  ProfileNode profile(true);
+  const auto op = BuildPhysicalPlan(*bound, &profile, &trace);
+  trace.Finish(op.ok());
+  EXPECT_TRUE(op.status().IsCancelled()) << op.status();
+  EXPECT_EQ(preview.rules, (std::vector<std::string_view>{"guard_and_sharing", "shared_producers",
+                                                          "prepare_joins"}));
+  ASSERT_NE(profile.choices(), nullptr);
+  EXPECT_TRUE(profile.choices()->declined_guard.empty());
 }
 
 TEST_F(DeferredDimensionJoinTest, PhaseRestrictionsPreserveLookupColumnsAcrossUnionBranches) {

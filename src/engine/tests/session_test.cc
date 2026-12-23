@@ -25,6 +25,7 @@
 #include <parquet/arrow/writer.h>
 
 #include "antb1/common/knobs.h"
+#include "antb1/engine/debug.h"
 #include "antb1/engine/format.h"
 #include "antb1/exec/memory_budget.h"
 #include "antb1/exec/physical_planner.h"
@@ -277,6 +278,63 @@ class SessionTest : public ::testing::Test {
   std::string path_;
 };
 
+class PreviewLog final : public DebugListener {
+ public:
+  bool OnStep(const plan::TraceEvent& step, const Json& document) override {
+    if (step.phase == "logical" && step.step == 0) {
+      initial_event = last_event;
+    }
+    if (step.phase == "physical") {
+      physical.push_back(step.step);
+      if (step.step == 6) {
+        operators = document.Dump();
+      }
+      return step.step != stop;
+    }
+    return true;
+  }
+  void OnEvent(const plan::TraceEvent& event) override {
+    last_event = event.rule;
+    if (event.run_id != 0) {
+      ran = true;
+    }
+  }
+  void OnSetting(const KnobEvaluation& setting) override {
+    if (setting.run != 0 && setting.outcome == KnobOutcome::kUnread) {
+      pending = true;
+    }
+  }
+
+  int stop = -1;
+  bool ran = false;
+  bool pending = false;
+  std::string_view last_event;
+  std::string_view initial_event;
+  std::vector<int> physical;
+  std::string operators;
+};
+
+TEST_F(SessionTest, DebugStopsAtPhysicalConstructionAndLeavesSessionUsable) {
+  const auto session = Session::Make().ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("t", {path_}).ok());
+  constexpr std::string_view kSql = "SELECT AdvEngineID FROM t";
+  for (const int step : {1, 6, 7}) {
+    PreviewLog preview;
+    preview.stop = step;
+    EXPECT_TRUE(session->DebugPlan(kSql, preview).IsCancelled());
+    ASSERT_FALSE(preview.physical.empty());
+    EXPECT_EQ(preview.physical.back(), step);
+    EXPECT_FALSE(preview.ran);
+  }
+  PreviewLog preview;
+  ASSERT_TRUE(session->DebugPlan(kSql, preview).ok());
+  EXPECT_EQ(preview.physical, (std::vector<int>{1, 2, 3, 4, 5, 6, 7}));
+  EXPECT_FALSE(preview.ran);
+  EXPECT_EQ(preview.operators,
+            session->ExplainJson(kSql, ExplainMode::kPhysical).ValueOrDie().Dump());
+  EXPECT_EQ(session->Execute(kSql).ValueOrDie().table->num_rows(), 10);
+}
+
 class ProbeRowFilterTest : public SessionTest {
  protected:
   static constexpr std::string_view kCount = "SELECT COUNT(*) FROM probe";
@@ -440,6 +498,12 @@ class ProbeRowFilterTest : public SessionTest {
     EXPECT_EQ(Metric(*normal->root, "shared_rows"), 1);
     const auto single = Open({std::string(knob.name) + "=off"}, true);
     ASSERT_TRUE(single->RegisterParquet("facts", {path}).ok());
+    PreviewLog preview;
+    ASSERT_TRUE(single->DebugPlan(kSql, preview).ok());
+    EXPECT_FALSE(preview.ran);
+    EXPECT_NE(preview.operators,
+              single->ExplainJson(kSql, ExplainMode::kPhysical).ValueOrDie().Dump());
+    EXPECT_EQ(preview.operators.find("Shared"), std::string::npos);
     const auto independent = single->ExplainAnalyze(kSql);
     ASSERT_TRUE(independent.ok()) << independent.status();
     EXPECT_EQ(Metric(*independent->root, "shared_rows"), 0);
@@ -487,6 +551,57 @@ class ProbeRowFilterTest : public SessionTest {
     }
   }
 };
+
+TEST_F(ProbeRowFilterTest, RenderingTheBoundTreeDoesNotEmitStorageEvidence) {
+  const auto session = Open();
+  PreviewLog preview;
+  constexpr std::string_view kSql =
+      "SELECT d.k, SUM(p.k) FROM probe p JOIN dim d ON p.k = d.k GROUP BY d.k";
+  ASSERT_TRUE(session->DebugPlan(kSql, preview).ok());
+  // EXPLAIN's extra placement analysis would read Parquet statistics between
+  // the initial trace event and the first pause, before any pass has run.
+  EXPECT_EQ(preview.initial_event, "initial");
+}
+
+TEST_F(ProbeRowFilterTest, PreviewLeavesRuntimeValidationPending) {
+  const auto session = Open({"probe_row_filter=off"}, true);
+  PreviewLog preview;
+  ASSERT_TRUE(session->DebugPlan(kOne, preview).ok());
+  EXPECT_TRUE(preview.pending);
+  EXPECT_FALSE(preview.ran);
+  EXPECT_NE(preview.operators.find("HashBuild"), std::string::npos);
+  const auto& report = session->knob_report();
+  ASSERT_EQ(report.evaluations.size(), 1U);
+  EXPECT_FALSE(report.evaluations.front().retained);
+  EXPECT_EQ(report.evaluations.front().outcome, KnobOutcome::kUnread);
+}
+
+TEST_F(ProbeRowFilterTest, ReplacingKnobsPreservesTheSessionAndCommitsOnlyValidSettings) {
+  const auto session = Open();
+  const auto first = session->Execute(kCount);
+  ASSERT_TRUE(first.ok()) << first.status();
+  const std::vector<std::string> settings{"metadata_count=off"};
+  ASSERT_TRUE(session->SetKnobs(settings, true).ok());
+  EXPECT_TRUE(session->Explain(kCount).ValueOrDie().contains("Aggregate COUNT(*)"));
+  ASSERT_EQ(session->knob_report().evaluations.size(), 1U);
+
+  const auto invalid = session->SetKnobs({"metadata_count=auto", "metadata_count=off"}, false);
+  EXPECT_TRUE(invalid.IsInvalid());
+  EXPECT_EQ(session->options().knobs, settings);
+  EXPECT_TRUE(session->options().knobs_strict);
+  ASSERT_EQ(session->knob_report().evaluations.size(), 1U);
+  EXPECT_TRUE(session->Explain(kCount).ValueOrDie().contains("Aggregate COUNT(*)"));
+  EXPECT_TRUE(session->Execute(kOne).status().IsInvalid());  // The strict setting is unused.
+
+  ASSERT_TRUE(session->SetKnobs({}, false).ok());
+  EXPECT_TRUE(session->knob_report().evaluations.empty());
+  EXPECT_FALSE(session->knob_report().strict_failure);
+  EXPECT_TRUE(session->Explain(kCount).ValueOrDie().contains("RowCount"));
+  const auto last = session->Execute(kCount);
+  ASSERT_TRUE(last.ok()) << last.status();
+  EXPECT_EQ(first->memory, last->memory);
+  EXPECT_TRUE(first->table->Equals(*last->table));
+}
 
 TEST_F(ProbeRowFilterTest, EachRegisteredKnobChangesWorkAndPreservesResultsAndSelectors) {
   const auto control = Open();
@@ -927,6 +1042,10 @@ TEST_F(ProbeRowFilterTest, RejectsTwoSelectorSpellingsForOneOccurrence) {
   ASSERT_EQ(projects.size(), 1U) << logical;
   const auto local = "probe_row_filter@" + joins.front();
   const auto conflict = Open({local + "=auto", local + "~" + projects.front() + "/0=off"});
+  PreviewLog preview;
+  EXPECT_TRUE(conflict->DebugPlan(kOne, preview).IsInvalid());
+  EXPECT_EQ(preview.physical, (std::vector<int>{1}));
+  EXPECT_FALSE(preview.ran);
   const auto result = conflict->Execute(kOne);
   EXPECT_TRUE(result.status().IsInvalid()) << result.status();
   EXPECT_TRUE(conflict->knob_report().usage_error);
