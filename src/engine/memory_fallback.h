@@ -83,6 +83,10 @@ auto RunWithMemoryFallback(const plan::LogicalPlan& logical, const plan::Logical
           return decltype(result)(replacement.status());
         }
       }
+      // Stopping the planner also stops the saved retry.
+      if (replacement.status().IsCancelled()) {
+        return decltype(result)(replacement.status());
+      }
       // Replanning is optional. On failure keep the saved retry, or
       // return the original execution error if there was no saved plan.
       if (replacement.ok() && replacement->root) {

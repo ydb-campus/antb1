@@ -110,12 +110,30 @@ class PlannerTraceSink {
   virtual void OnEvent(const TraceEvent& event) = 0;
 };
 
+// A synchronous, in-process view of the current planning step. The root and
+// step are borrowed for the call. Return false to stop planning. Never throw
+// or reenter the session from Pause.
+class PlanningObserver {
+ public:
+  virtual ~PlanningObserver() = default;
+  virtual bool Pause(const TraceEvent& step, const LogicalNodePtr& root) = 0;
+};
+
 class PlannerTrace {
  public:
   using Facts = std::initializer_list<TraceNumber>;
-  explicit PlannerTrace(PlannerTraceSink& sink, PlannerTraceOptions options = {});
+  explicit PlannerTrace(PlannerTraceSink& sink, PlannerTraceOptions options = {},
+                        PlanningObserver* observer = nullptr);
   void Start();
   void Finish(bool ok);
+  [[nodiscard]] bool debugging() const { return observer_ != nullptr; }
+  [[nodiscard]] bool stopped() const { return stopped_; }
+  // Independent of the trace event budget, filters and snapshot settings.
+  bool Checkpoint(std::string_view phase, int step, std::string_view rule,
+                  const LogicalNodePtr& root, TraceOutcome outcome, std::string_view reason,
+                  std::optional<int64_t> duration_ns = {});
+  // For intervals that span one or more pauses on the planning thread.
+  static std::chrono::steady_clock::time_point Now(const PlannerTrace* trace);
   void BeginAttempt();
   void BeginReplan();
   void EndReplan(bool accepted);
@@ -124,7 +142,7 @@ class PlannerTrace {
   uint64_t BeginBlock();
   void EndBlock(uint64_t previous);
   void BeginTrial();
-  void EndTrial(bool retained);
+  void EndTrial(bool retained, const LogicalNodePtr& rejected = {});
   void SetRegion(uint64_t id) { scope_.region_id = id; }
   [[nodiscard]] bool WantsDecisions() const { return options_.level != TraceLevel::kSummary; }
   [[nodiscard]] bool WantsStorage() const;
@@ -190,6 +208,7 @@ class PlannerTrace {
     // Private snapshots can see the same correlated node under different outer bindings.
     std::vector<Definition> definitions;
   };
+  bool Pause(const TraceEvent& event, const LogicalNodePtr& root);
   void Emit(TraceEvent& event, bool terminal = false);
   uint64_t Snapshot(const LogicalNodePtr& node);
   uint64_t SnapshotNode(const LogicalNodePtr& node, SnapshotContext* context);
@@ -197,12 +216,16 @@ class PlannerTrace {
   bool Selected(std::string_view rule) const;
   PlannerTraceSink& sink_;
   PlannerTraceOptions options_;
+  PlanningObserver* observer_;
+  bool stopped_ = false;
+  Clock::duration paused_{};
   TraceEvent scope_;
   uint64_t events_ = 0;
   uint64_t node_count_ = 0;
   uint64_t dropped_ = 0;
   uint64_t blocks_ = 0;
   uint64_t trials_ = 0;
+  uint64_t retained_trial_ = 0;
   uint64_t statement_ = 0;
   uint64_t before_ = 0;
   uint64_t attempts_ = 0;

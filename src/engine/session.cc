@@ -298,9 +298,9 @@ arrow::Result<plan::LogicalPlan> ParseAndBind(std::string_view sql, const plan::
                                               const plan::BindOptions& options,
                                               QueryTimings* timings,
                                               plan::LogicalPlan* memory_fallback = nullptr) {
-  const auto t0 = Clock::now();
+  const auto t0 = plan::PlannerTrace::Now(options.trace);
   auto stmt = sql::Parse(sql);
-  const auto t1 = Clock::now();
+  const auto t1 = plan::PlannerTrace::Now(options.trace);
   if (options.trace != nullptr) {
     options.trace->Summary("parse", "statement",
                            stmt ? TraceOutcome::kApplied : TraceOutcome::kFailed,
@@ -312,7 +312,7 @@ arrow::Result<plan::LogicalPlan> ParseAndBind(std::string_view sql, const plan::
   auto bound = plan::BindAndOptimize(*stmt, catalog, options, memory_fallback);
   if (timings != nullptr) {
     timings->parse = t1 - t0;
-    timings->bind = Clock::now() - t1;  // bind and optimize
+    timings->bind = plan::PlannerTrace::Now(options.trace) - t1;  // bind and optimize
   }
   return bound;
 }
@@ -441,7 +441,7 @@ arrow::Result<QueryResult> Session::Execute(std::string_view sql,
     }
     ARROW_ASSIGN_OR_RAISE(
         auto logical, ParseAndBind(sql, statement.catalog, options, &result.timings, &fallback));
-    const auto t0 = Clock::now();
+    const auto t0 = plan::PlannerTrace::Now(trace);
     result.memory = memory_;
     auto run = [&](const plan::LogicalPlan& chosen, std::atomic<bool>* speculative_memory_used)
         -> arrow::Result<std::shared_ptr<arrow::Table>> {
@@ -476,7 +476,7 @@ arrow::Result<QueryResult> Session::Execute(std::string_view sql,
     }
     ARROW_ASSIGN_OR_RAISE(result.table, table->RenameColumns(result.names));
     ARROW_RETURN_NOT_OK(CheckKnobs(knob_report_, options_.knobs_strict));
-    result.timings.execute = Clock::now() - t0;
+    result.timings.execute = plan::PlannerTrace::Now(trace) - t0;
     result.peak_memory = memory_->max_memory();
     return result;
   });
@@ -542,7 +542,7 @@ arrow::Result<QueryProfile> Session::ExplainAnalyze(std::string_view sql,
     QueryProfile profile;
     profile.output = plan::ExplainOutput(logical);
     profile.threads = options_.threads;
-    const auto t0 = Clock::now();
+    const auto t0 = plan::PlannerTrace::Now(trace);
     auto run = [&](const plan::LogicalPlan& chosen,
                    std::atomic<bool>* speculative_memory_used) -> arrow::Result<int64_t> {
       profile.root = std::make_shared<exec::ProfileNode>(
@@ -570,7 +570,7 @@ arrow::Result<QueryProfile> Session::ExplainAnalyze(std::string_view sql,
     ARROW_ASSIGN_OR_RAISE(profile.rows,
                           RunStatement(logical, fallback, sql, statement.catalog, options, run));
     ARROW_RETURN_NOT_OK(CheckKnobs(knob_report_, options_.knobs_strict));
-    profile.time = Clock::now() - t0;
+    profile.time = plan::PlannerTrace::Now(trace) - t0;
     profile.peak_memory = memory_->max_memory();
     return profile;
   });

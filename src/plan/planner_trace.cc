@@ -61,9 +61,8 @@ constexpr std::array<std::string_view, 30> kSteps{"",
                                                   "prune",
                                                   "resolve_positions"};
 
-int64_t Elapsed(std::chrono::steady_clock::time_point start) {
-  return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() -
-                                                              start)
+int64_t Elapsed(std::chrono::steady_clock::time_point start, const PlannerTrace& trace) {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(PlannerTrace::Now(&trace) - start)
       .count();
 }
 
@@ -263,8 +262,9 @@ std::string_view ToString(TraceOutcome outcome) {
   std::unreachable();
 }
 
-PlannerTrace::PlannerTrace(PlannerTraceSink& sink, PlannerTraceOptions options)
-    : sink_(sink), options_(std::move(options)) {
+PlannerTrace::PlannerTrace(PlannerTraceSink& sink, PlannerTraceOptions options,
+                           PlanningObserver* observer)
+    : sink_(sink), options_(std::move(options)), observer_(observer) {
   if (options_.workload) {
     options_.plans = TracePlans::kNone;
     options_.full = false;
@@ -274,6 +274,33 @@ PlannerTrace::PlannerTrace(PlannerTraceSink& sink, PlannerTraceOptions options)
   }
   scope_.query_id = options_.query_id;
   scope_.try_id = options_.try_id;
+}
+
+std::chrono::steady_clock::time_point PlannerTrace::Now(const PlannerTrace* trace) {
+  return Clock::now() - (trace == nullptr ? Clock::duration{} : trace->paused_);
+}
+
+bool PlannerTrace::Checkpoint(std::string_view phase, int step, std::string_view rule,
+                              const LogicalNodePtr& root, TraceOutcome outcome,
+                              std::string_view reason, std::optional<int64_t> duration_ns) {
+  if (!debugging() || stopped_) {
+    return !stopped_;
+  }
+  TraceEvent event = scope_;
+  event.phase = phase;
+  event.step = step;
+  event.rule = rule;
+  event.outcome = outcome;
+  event.reason = reason;
+  event.duration_ns = duration_ns;
+  return Pause(event, root);
+}
+
+bool PlannerTrace::Pause(const TraceEvent& event, const LogicalNodePtr& root) {
+  const auto start = Clock::now();
+  stopped_ = !observer_->Pause(event, root);
+  paused_ += Clock::now() - start;
+  return !stopped_;
 }
 
 void PlannerTrace::Emit(TraceEvent& event, bool terminal) {
@@ -295,6 +322,8 @@ void PlannerTrace::Emit(TraceEvent& event, bool terminal) {
 }
 
 void PlannerTrace::Start() {
+  stopped_ = false;
+  paused_ = {};
   nodes_.clear();
   last_snapshot_.reset();
   node_count_ = events_ = dropped_ = trials_ = blocks_ = statement_ = attempts_ = runs_ = 0;
@@ -323,7 +352,7 @@ void PlannerTrace::Finish(bool ok) {
   if (dropped_ != 0) {
     event.reason = "truncated";
   }
-  event.duration_ns = Elapsed(start_);
+  event.duration_ns = Elapsed(start_, *this);
   event.evidence = {{"dropped", dropped_},
                     {"events", events_},
                     {"attempts", attempts_},
@@ -386,10 +415,26 @@ void PlannerTrace::BeginTrial() {
   Summary("sharing", "trial", TraceOutcome::kApplied, "begin");
 }
 
-void PlannerTrace::EndTrial(bool retained) {
+void PlannerTrace::EndTrial(bool retained, const LogicalNodePtr& rejected) {
+  // Search trials contain their own complete steps. Other trials run inside a
+  // single pass, whose ordinary terminal event only describes the final tree.
+  if (debugging() && scope_.step != 0) {
+    if (retained) {
+      retained_trial_ = scope_.trial_id;
+    } else if (rejected) {
+      Checkpoint("logical", scope_.step, kSteps[Narrow<std::size_t>(scope_.step)], rejected,
+                 TraceOutcome::kRejected, "lost_consumer", Elapsed(step_start_, *this));
+    }
+  }
+  const auto* reason = retained ? "retained" : "lost_consumer";
   Summary("sharing", "trial", retained ? TraceOutcome::kApplied : TraceOutcome::kRejected,
-          retained ? "retained" : "lost_consumer");
+          stopped_ ? "cancelled" : reason);
   scope_.trial_id = 0;
+  if (stopped_) {
+    // A stop inside the trial unwinds the enclosing pass without calling EndStep.
+    input_.reset();
+    scope_.step = 0;
+  }
 }
 
 void PlannerTrace::Summary(std::string_view phase, std::string_view rule, TraceOutcome outcome,
@@ -677,6 +722,7 @@ uint64_t PlannerTrace::SnapshotNode(const LogicalNodePtr& node, SnapshotContext*
 }
 
 void PlannerTrace::BeginStep(int step, const LogicalNodePtr& input) {
+  retained_trial_ = 0;
   scope_.step = step;
   input_ = input;
   before_ = NodeId(input);
@@ -692,15 +738,22 @@ void PlannerTrace::BeginStep(int step, const LogicalNodePtr& input) {
     }
     event.node_id = before_;
     Emit(event);
+    // Keep the published trace's initial event on pass 1. In the debugger
+    // the bound input is a distinct step before unnesting begins.
+    if (!Checkpoint(event.phase, 0, event.rule, input, event.outcome, event.reason)) {
+      input_.reset();
+      scope_.step = 0;
+      return;
+    }
   }
-  step_start_ = Clock::now();
+  step_start_ = Now(this);
 }
 
 void PlannerTrace::EndStep(const LogicalNodePtr& output, std::string_view reason,
                            std::optional<TraceOutcome> outcome) {
   TraceEvent event = scope_;
   if (outcome != TraceOutcome::kSkipped) {
-    event.duration_ns = Elapsed(step_start_);
+    event.duration_ns = Elapsed(step_start_, *this);
   }
   event.phase = "logical";
   event.rule = kSteps[Narrow<std::size_t>(event.step)];
@@ -722,6 +775,12 @@ void PlannerTrace::EndStep(const LogicalNodePtr& output, std::string_view reason
     }
   }
   Emit(event);
+  if (debugging() && !stopped_) {
+    if (retained_trial_ != 0) {
+      event.trial_id = retained_trial_;
+    }
+    Pause(event, output);
+  }
   scope_.step = 0;
 }
 
