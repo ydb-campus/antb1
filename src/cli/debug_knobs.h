@@ -32,6 +32,7 @@ class DebugKnobs {
     std::string selector;
     std::string label;
     std::size_t choice = 0;  // Unset, then the descriptor's domain in order.
+    std::size_t initial = 0;
     std::string_view Value() const;
   };
   void Cycle(bool reverse);

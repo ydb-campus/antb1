@@ -331,16 +331,24 @@ Elapsed planning time excludes pauses. Costs and row estimates describe planner 
 indicates an unavailable estimate. Only F7 measures execution. Runtime guards and retries may change
 the plan that actually runs.
 
-K includes the global `--set` keys, `--knobs-strict` and local targets as they become available.
-Step through L4 for Aggregate targets before metadata count replacement, or P1 for Join targets.
-An unset local value inherits the global policy. An explicit local `auto` can override a global
-`off`. Enter applies the edits to future statements in this workspace and marks previous output stale.
-The current step stays visible. Use F10 to replan. No edit executes SQL.
+Press **K** in the Debug tab to edit global `--set` values and `--knobs-strict`, even before
+starting a plan. The dialog shows the selected setting's phase, scope and decision site.
+You can also click a value to cycle through its choices. Enter with no changes or Esc returns
+to the current view without ending a live pause.
+
+Local targets appear as planning progresses. L4 captures Aggregate targets before metadata count
+replacement and P1 captures Join targets. Press Tab to page through a long selector. An unset
+local value inherits the global policy. An explicit local `auto` can override a global `off`.
+Saved selectors remain editable even when they are absent from this statement.
+
+Enter validates all edits together and applies them to future statements in this workspace.
+The next plan resolves selectors against its operators. Saving marks previous output stale and
+keeps the selected step visible. Press F10 to replan. No edit executes SQL.
 
 Switching tabs alone preserves the live pause. Editing SQL, saving settings, submitting another
 statement or registering a table ends that planning call. You can still browse the saved steps.
-If planning fails after a step, the last step keeps the error in its evidence. F10 starts again with the current
-selection or buffer. The debugger limits saved plan and evidence detail to 16 MiB per history
+If planning fails after a step, the last step keeps the error in its evidence. F10 starts again
+with the current selection or buffer. The debugger limits saved plan and evidence detail to 16 MiB per history
 and labels truncated output. It does not write a trace file.
 
 ## Grammar

@@ -25,8 +25,9 @@ struct Command {
 class CommandMenu {
  public:
   enum class Mode { kPalette, kHelp };
+  enum class Debug { kNone, kSettings, kSteps };
 
-  CommandMenu(Mode mode, const Results& output, bool has_tables, bool debug);
+  CommandMenu(Mode mode, const Results& output, bool has_tables, Debug debug);
   bool help() const { return mode_ == Mode::kHelp; }
   const Command* selected() const;
   void Click(int row);

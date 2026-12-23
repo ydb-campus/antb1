@@ -54,8 +54,6 @@ std::size_t Debugger::Next() const {
 arrow::Status Debugger::Run(engine::Session& session, std::string_view sql,
                             const std::function<bool()>& turn) {
   history_ = DebugHistory{};
-  settings_ = session.options().knobs;
-  strict_ = session.options().knobs_strict;
   selected_ = 0;
   stale_ = complete_ = finish_ = false;
   live_ = true;
@@ -103,14 +101,15 @@ void Debugger::ShowLast() {
   Show(index);
 }
 
+void Debugger::OpenKnobs(const engine::SessionOptions& options) {
+  knobs_.emplace(options.knobs, options.knobs_strict, history_.targets);
+}
+
 bool Debugger::Save(engine::Session& session) {
-  if (!knobs_->Save(session)) {
+  if (!knobs_ || !knobs_->Save(session)) {
     return false;
   }
   knobs_.reset();
-  settings_ = session.options().knobs;
-  strict_ = session.options().knobs_strict;
-  stale_ = true;
   message_ = "Settings saved";
   return true;
 }
@@ -150,10 +149,6 @@ bool Debugger::Handle(const Event& event) {
   }
   if (view().searching()) {
     view().Handle(event);
-    return true;
-  }
-  if (Typed(event, "kK")) {
-    knobs_.emplace(settings_, strict_, history_.targets);
     return true;
   }
   if (empty()) {
@@ -299,7 +294,7 @@ void Debugger::Draw(Frame& frame, Position origin, Size area, bool focused) {
         std::format("{}  {}  {}  attempt {}  trial {}", plan::ToString(event.outcome), event.reason,
                     event.duration_ns ? CompactDuration(*event.duration_ns) : "—", event.attempt_id,
                     event.trial_id);
-    if (!failure_.empty() && selected_ + 1 == history_.steps.size()) {
+    if (message_.empty() && !failure_.empty() && selected_ + 1 == history_.steps.size()) {
       frame.Put(origin, Fit(failure_, area.columns).text, Style::kRemoved);
     } else {
       const auto& label = !message_.empty() ? message_ : detail;

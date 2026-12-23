@@ -269,6 +269,114 @@ TEST_F(PlanViewTest, FailedValidationRemainsSearchableAfterSteppingBackAndForwar
   ASSERT_TRUE(ui.Handle({.key = Key::kPaste, .text = "--knobs-strict"}, kSize));
   ASSERT_TRUE(ui.Handle({.key = Key::kEnter}, kSize));
   EXPECT_TRUE(draw().contains("Match 1/1"));
+  type("k");
+  ASSERT_TRUE(ui.Handle({.key = Key::kEnd}, kSize));  // No local targets for this scan.
+  ASSERT_TRUE(ui.Handle({.key = Key::kLeft}, kSize));
+  ASSERT_TRUE(ui.Handle({.key = Key::kEnter}, kSize));
+  ASSERT_TRUE(ui.RunPending([] { return false; }));
+  EXPECT_TRUE(draw().contains("Settings saved"));
+  EXPECT_TRUE(draw().contains("P7 validate"));
+  EXPECT_TRUE(draw().contains("Match 1/1"));  // Evidence still describes the old preview.
+  ASSERT_TRUE(ui.Handle({.key = Key::kF6}, kSize));
+  EXPECT_TRUE(draw().contains("Output:"));
+}
+
+TEST_F(PlanViewTest, SettingsSaveUnwindsPlanningAndPreservesTheSelectedStepAndGrid) {
+  constexpr Size kSize{.rows = 32, .columns = 154};
+  auto session = engine::Session::Make().ValueOrDie();
+  const auto* current = session.get();
+  Workspace ui("SELECT COUNT(*) FROM sales", std::move(session), [] { return 0.0; });
+  ASSERT_TRUE(ui.Register("sales=" + path_.string()).ok());
+  const auto draw = [&] { return ui.Draw(kSize, false).frame.Render(); };
+  const auto key = [&](Key code, std::string text = "") {
+    return ui.Handle({.key = code, .text = std::move(text)}, kSize);
+  };
+  ASSERT_TRUE(key(Key::kF5));
+  ASSERT_TRUE(key(Key::kF10));
+  int turns = 0;
+  ASSERT_TRUE(ui.RunPending([&] {
+    if (++turns == 1) {
+      const auto initial = draw();
+      EXPECT_TRUE(initial.contains("L0 initial"));
+      EXPECT_TRUE(key(Key::kText, "K"));
+      EXPECT_TRUE(key(Key::kEnd));
+      EXPECT_TRUE(key(Key::kLeft));
+      EXPECT_TRUE(key(Key::kRight));
+      EXPECT_TRUE(ui.BusyMessage(Key::kF5, kSize).empty());
+      EXPECT_TRUE(key(Key::kF5));
+      EXPECT_TRUE(key(Key::kEnter));  // No change. Stay paused.
+      EXPECT_EQ(draw(), initial);
+      return key(Key::kText, "]");
+    }
+    if (turns != 2) {
+      ADD_FAILURE() << "saving must leave the live optimizer";
+      return false;
+    }
+    EXPECT_TRUE(draw().contains("L5 metadata_count"));
+    EXPECT_TRUE(key(Key::kText, "k"));
+    EXPECT_TRUE(key(Key::kDown));
+    EXPECT_TRUE(key(Key::kLeft));  // metadata_count=off
+    EXPECT_TRUE(key(Key::kEnter));
+    EXPECT_TRUE(current->options().knobs.empty());  // Still in the pause callback.
+    return true;
+  }));
+  ASSERT_EQ(turns, 2);
+  EXPECT_EQ(current->options().knobs, std::vector<std::string>{"metadata_count=off"});
+  const auto saved = draw();
+  EXPECT_TRUE(saved.contains("Debug* F10 Restart"));
+  EXPECT_TRUE(saved.contains("L5 metadata_count"));
+  EXPECT_TRUE(saved.contains("RowCount"));
+  ASSERT_TRUE(ui.Handle({.key = Key::kRight, .control = true}, kSize));
+  EXPECT_TRUE(draw().contains("Results [stale]"));
+  EXPECT_TRUE(draw().contains("Row 1/1"));
+  ASSERT_TRUE(key(Key::kF6));
+  EXPECT_TRUE(draw().contains("Aggregate"));
+  EXPECT_FALSE(draw().contains("RowCount table=sales"));
+
+  // The aggregate selector captured at L4 still works after metadata replacement.
+  ASSERT_TRUE(ui.Handle({.key = Key::kLeft, .control = true}, kSize));
+  ASSERT_TRUE(ui.Handle({.key = Key::kLeft, .control = true}, kSize));
+  ASSERT_TRUE(key(Key::kText, "k"));
+  ASSERT_TRUE(key(Key::kEnd));
+  EXPECT_TRUE(draw().contains("metadata_count @ Aggregate"));
+  ASSERT_TRUE(key(Key::kRight));  // local auto overrides global off
+  ASSERT_TRUE(key(Key::kEnter));
+  ASSERT_TRUE(ui.RunPending([] { return false; }));
+  ASSERT_EQ(current->options().knobs.size(), 2U);
+  EXPECT_TRUE(current->options().knobs.back().starts_with("metadata_count@Aggregate:v1:"));
+  ASSERT_TRUE(key(Key::kF6));
+  EXPECT_TRUE(draw().contains("RowCount table=sales"));
+}
+
+TEST_F(PlanViewTest, LocalJoinSettingAffectsRunAndAnalyzeAndLeavesPhysicalPlannerOnly) {
+  constexpr Size kSize{.rows = 32, .columns = 154};
+  auto session = engine::Session::Make().ValueOrDie();
+  const auto* current = session.get();
+  Workspace ui("SELECT a.amount FROM sales a JOIN sales b ON a.amount=b.amount", std::move(session),
+               [] { return 0.0; });
+  ASSERT_TRUE(ui.Register("sales=" + path_.string()).ok());
+  const auto press = [&](Key key) { return ui.Handle({.key = key}, kSize); };
+  ASSERT_TRUE(press(Key::kF10));
+  ASSERT_TRUE(ui.RunPending([&] { return press(Key::kEnd); }));
+  ASSERT_TRUE(ui.Handle({.key = Key::kText, .text = "k"}, kSize));
+  ASSERT_TRUE(press(Key::kEnd));
+  EXPECT_TRUE(ui.Draw(kSize, false).frame.Render().contains("probe_row_filter @ Join"));
+  ASSERT_TRUE(press(Key::kLeft));
+  ASSERT_TRUE(press(Key::kEnter));
+  ASSERT_TRUE(ui.RunPending([] { return false; }));
+  ASSERT_EQ(current->options().knobs.size(), 1U);
+  EXPECT_TRUE(current->options().knobs.front().starts_with("probe_row_filter@Join:v1:"));
+  ASSERT_TRUE(press(Key::kF8));
+  EXPECT_TRUE(current->knob_report().evaluations.empty());
+  for (const auto key : {Key::kF5, Key::kF7}) {
+    ASSERT_TRUE(press(key));
+    const auto& evaluations = current->knob_report().evaluations;
+    ASSERT_EQ(evaluations.size(), 1U);
+    EXPECT_TRUE(evaluations.front().local);
+    EXPECT_TRUE(evaluations.front().retained);
+    EXPECT_NE(evaluations.front().outcome, engine::KnobOutcome::kUnresolved);
+    EXPECT_NE(evaluations.front().outcome, engine::KnobOutcome::kAmbiguous);
+  }
 }
 
 TEST_F(PlanViewTest, PlanColorsDistinguishTheTreeOperatorsDetailsAndMeasuredCounters) {

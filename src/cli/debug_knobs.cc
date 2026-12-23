@@ -74,6 +74,7 @@ DebugKnobs::DebugKnobs(const std::vector<std::string>& knobs, bool strict,
     order_.push_back(i);
   }
   for (std::size_t i = 0; i < rows_.size(); ++i) {
+    rows_[i].initial = rows_[i].choice;
     if (rows_[i].knob != nullptr && rows_[i].choice == 0) {
       order_.push_back(i);
     }
@@ -125,8 +126,10 @@ bool DebugKnobs::Handle(const Event& event) {
       save_requested_ = false;
       return false;
     case Key::kEnter:
-      save_requested_ = true;
-      break;
+      // Inspecting settings must not end a live pause or invalidate cached output.
+      save_requested_ =
+          std::ranges::any_of(rows_, [](const Row& row) { return row.choice != row.initial; });
+      return save_requested_;
     case Key::kUp:
     case Key::kPageUp:
       selected_ -= std::min(selected_, event.key == Key::kUp ? 1 : page_);

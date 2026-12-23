@@ -5,7 +5,6 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <vector>
 
 #include "antb1/engine/session.h"
 
@@ -29,6 +28,7 @@ class Debugger {
   void MarkStale() { stale_ = true; }
   bool stale() const { return stale_; }
   bool empty() const { return history_.steps.empty(); }
+  void OpenKnobs(const engine::SessionOptions& options);
   bool save_requested() const { return knobs_ && knobs_->save_requested(); }
   bool Save(engine::Session& session);
   bool advancing(const Event& event) const;
@@ -58,7 +58,5 @@ class Debugger {
   Size area_{};
   int divider_ = 0;
   std::optional<DebugKnobs> knobs_;
-  std::vector<std::string> settings_;
-  bool strict_ = false;
 };
 }  // namespace antb1::cli::tui

@@ -152,12 +152,10 @@ Workspace::Workspace(std::string sql, std::unique_ptr<engine::Session> session,
 Workspace::~Workspace() = default;
 
 bool Workspace::ShowingDebugger() const {
-  return kTabs[active_].tab == Tab::kDebug && debugger_ && output().empty();
+  return kTabs[active_].tab == Tab::kDebug && debugger_ && !debugger_->empty() && output().empty();
 }
 
-bool Workspace::OutputEmpty() const {
-  return ShowingDebugger() ? debugger_->empty() : output().empty();
-}
+bool Workspace::OutputEmpty() const { return !ShowingDebugger() && output().empty(); }
 
 std::string_view Workspace::BusyMessage(Key key, Size size) const {
   return BusyMessage(Event{.key = key}, size);
@@ -203,6 +201,17 @@ arrow::Status Workspace::EnsureSession() {
     ARROW_ASSIGN_OR_RAISE(session_, engine::Session::Make());
   }
   return arrow::Status::OK();
+}
+
+void Workspace::OpenKnobs() {
+  if (const auto status = EnsureSession(); !status.ok()) {
+    output().Fail(status, editor_.text(), 0, nullptr);
+    return;
+  }
+  if (!debugger_) {
+    debugger_ = std::make_unique<Debugger>();
+  }
+  debugger_->OpenKnobs(session_->options());
 }
 
 void Workspace::Submit(std::size_t index) {
@@ -399,8 +408,12 @@ bool Workspace::HandleMenu(const Event& event, Size size) {
     if (menu_ && menu_->help() == help) {
       menu_.reset();
     } else if (Fits(size)) {
+      auto debug = CommandMenu::Debug::kNone;
+      if (kTabs[active_].tab == Tab::kDebug) {
+        debug = ShowingDebugger() ? CommandMenu::Debug::kSteps : CommandMenu::Debug::kSettings;
+      }
       menu_.emplace(help ? CommandMenu::Mode::kHelp : CommandMenu::Mode::kPalette, output(),
-                    !browser_.empty(), ShowingDebugger());
+                    !browser_.empty(), debug);
     }
   } else if (menu_ && Fits(size)) {
     if (event.key != Key::kEnter) {
@@ -520,6 +533,11 @@ bool Workspace::Handle(const Event& event, Size size) {
           follow_caret_ = true;
           editor_.Handle(event);
         } else if (focus_ == Pane::kOutput) {
+          if (kTabs[active_].tab == Tab::kDebug && event.key == Key::kText &&
+              (event.text == "k" || event.text == "K")) {
+            OpenKnobs();
+            return true;
+          }
           if (ShowingDebugger()) {
             return debugger_->Handle(event);
           }
@@ -669,9 +687,11 @@ Screen Workspace::DrawContent(Size size, bool color) {
     screen.cursor = debugger_->DrawEditor(frame, size);
   } else if (output().searching()) {
     screen.cursor = output().DrawSearch(frame, size);
-  } else if (focus_ == Pane::kOutput && kTabs[active_].tab == Tab::kDebug && OutputEmpty()) {
+  } else if (focus_ == Pane::kOutput && kTabs[active_].tab == Tab::kDebug && !ShowingDebugger()) {
     frame.Footer({{"F10 Debug", Key::kF10},
-                  {"^P Menu", Key::kControl, "p"},
+                  {"K Knobs", Key::kText, "k"},
+                  OutputEmpty() ? Shortcut{"^P Menu", Key::kControl, "p"}
+                                : Shortcut{"/ Find", Key::kText, "/"},
                   {"Esc SQL", Key::kEscape},
                   {"^Q Quit", Key::kControl, "q"}});
   } else if (focus_ == Pane::kOutput && ShowingDebugger()) {

@@ -72,9 +72,13 @@ TEST(DebugKnobs, PreservesRequestOrderAndBothUnqualifiedAndAnchoredSelectors) {
   EXPECT_TRUE(current.contains("Join/1 \\x1B[2J"));
   EXPECT_TRUE(current.contains(selector));
   EXPECT_TRUE(current.contains("global or join"));
-  dialog.Handle({.key = Key::kEnter});
+  dialog.Handle({.key = Key::kUp});  // Change only strict mode.
+  dialog.Handle({.key = Key::kRight});
+  ASSERT_TRUE(dialog.Handle({.key = Key::kEnter}));
   ASSERT_TRUE(dialog.Save(*session));
   EXPECT_EQ(session->options().knobs, settings);
+  EXPECT_TRUE(session->options().knobs_strict);
+  dialog.Handle({.key = Key::kDown});
   dialog.Handle({.key = Key::kRight});  // off -> unset
   dialog.Handle({.key = Key::kEnd});
   dialog.Handle({.key = Key::kLeft});  // auto -> unset
@@ -149,8 +153,12 @@ TEST(DebugKnobs, InvalidTargetKeepsTheOriginalOptionsAndAllowsRepair) {
   EXPECT_TRUE(session->options().knobs_strict);
   dialog.Handle({.key = Key::kLeft});
   EXPECT_FALSE(Draw(dialog).contains("invalid knob selector"));
-  dialog.Handle({.key = Key::kEnter});
+  dialog.Handle({.key = Key::kHome});
+  dialog.Handle({.key = Key::kRight});
+  ASSERT_TRUE(dialog.Handle({.key = Key::kEnter}));
   EXPECT_TRUE(dialog.Save(*session));
+  EXPECT_EQ(session->options().knobs,
+            (std::vector<std::string>{"metadata_count=off", "probe_row_filter=auto"}));
 }
 }  // namespace
 }  // namespace antb1::cli::tui
