@@ -10,8 +10,21 @@
 
 namespace antb1::cli::tui {
 namespace {
-constexpr std::array<std::string_view, 3> kRestarts{"Beginning", "Selected pass",
-                                                    "First divergence"};
+struct RestartChoice {
+  Restart mode;
+  std::string_view label;
+  std::string_view hint;
+};
+constexpr std::array kRestarts{
+    RestartChoice{
+        .mode = Restart::kBeginning, .label = "Beginning", .hint = "Stop at the bound plan"},
+    RestartChoice{.mode = Restart::kSelected,
+                  .label = "Selected pass",
+                  .hint = "Find this pass in the new plan"},
+    RestartChoice{.mode = Restart::kDivergence,
+                  .label = "First divergence",
+                  .hint = "Compare all saved passes"}};
+constexpr int kFirstChoice = 2;
 
 bool Typed(const Event& event, std::string_view keys) {
   return event.key == Key::kText && event.text.size() == 1 && keys.contains(event.text[0]);
@@ -45,7 +58,8 @@ bool Debugger::Visible(std::size_t index) const {
   // operator tree while preserving the logical tree displayed at this step.
   const bool physical =
       event.phase == "physical" && event.step >= 2 && event.outcome == plan::TraceOutcome::kApplied;
-  return all_ || restart_stop_ == index || record.changed || physical || event.outcome == plan::TraceOutcome::kFailed ||
+  return all_ || restart_stop_ == index || record.changed || physical ||
+         event.outcome == plan::TraceOutcome::kFailed ||
          (!failure_.empty() && index + 1 == history_.steps.size());
 }
 
@@ -59,7 +73,8 @@ std::size_t Debugger::Next() const {
 
 arrow::Status Debugger::Run(engine::Session& session, std::string_view sql,
                             const std::function<bool()>& turn) {
-  RestartTarget target(restart_.value_or(Restart::kBeginning), std::move(history_.steps), selected_);
+  RestartTarget target(restart_.value_or(Restart::kBeginning), std::move(history_.steps),
+                       selected_);
   restart_.reset();
   restart_stop_.reset();
   history_ = DebugHistory{};
@@ -161,20 +176,27 @@ bool Debugger::advancing(const Event& event) const {
          (event.key == Key::kEnd || (Forward(event) && Next() >= history_.steps.size()));
 }
 
-void Debugger::RestartInput(const Event& event, int& choice) {
+bool Debugger::HandleRestart(const Event& event) {
+  if (!menu_) {
+    return false;
+  }
   if (event.key == Key::kEscape) {
     menu_.reset();
   } else if (event.key == Key::kEnter) {
-    restart_ = static_cast<Restart>(choice);
+    restart_ = kRestarts[*menu_].mode;
     menu_.reset();
   } else if (event.key == Key::kDown || event.action == MouseAction::kWheelDown) {
-    choice = std::min(choice + 1, 2);
+    *menu_ = std::min(*menu_ + 1, kRestarts.size() - 1);
   } else if (event.key == Key::kUp || event.action == MouseAction::kWheelUp) {
-    choice = std::max(choice - 1, 0);
+    if (*menu_ > 0) {
+      --*menu_;
+    }
   } else if (event.key == Key::kMouse && event.action == MouseAction::kPress &&
-             event.position.row >= 2 && event.position.row < 5) {
-    choice = event.position.row - 2;
+             event.position.row >= kFirstChoice &&
+             event.position.row < kFirstChoice + Narrow<int>(kRestarts.size())) {
+    menu_ = Narrow<std::size_t>(event.position.row - kFirstChoice);
   }
+  return true;
 }
 
 bool Debugger::Handle(const Event& event) {
@@ -184,8 +206,7 @@ bool Debugger::Handle(const Event& event) {
     }
     return true;
   }
-  if (menu_) {
-    RestartInput(event, *menu_);
+  if (HandleRestart(event)) {
     return true;
   }
   if (view().searching()) {
@@ -245,10 +266,11 @@ std::optional<Position> Debugger::DrawEditor(Frame& frame, Size size) {
   } else if (menu_) {
     frame.Put({.row = 0, .column = 1}, "Restart planning", Style::kAccent);
     for (std::size_t i = 0; i < kRestarts.size(); ++i) {
-      const auto index = Narrow<int>(i);
-      frame.Put({.row = 2 + index, .column = 2}, kRestarts[i],
-                index == *menu_ ? Style::kFocus : Style::kPlain);
+      frame.Put({.row = kFirstChoice + Narrow<int>(i), .column = 2}, kRestarts[i].label,
+                i == *menu_ ? Style::kFocus : Style::kPlain);
     }
+    frame.Put({.row = 6, .column = 1}, kRestarts[*menu_].hint, Style::kAccent);
+    frame.Put({.row = 7, .column = 1}, "Restart replaces saved steps", Style::kMuted);
     frame.Footer({{"Enter Restart", Key::kEnter}, {"Esc Cancel", Key::kEscape}});
   } else {
     return view().DrawSearch(frame, size);

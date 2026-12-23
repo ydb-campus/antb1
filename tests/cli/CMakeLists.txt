@@ -11,7 +11,10 @@ if(ANTB1_ARROW_LINKAGE STREQUAL "static")
     NAME cli.debug_restart
     COMMAND python "${CMAKE_CURRENT_SOURCE_DIR}/debug_restart.py" "$<TARGET_FILE:antb1>" "${_f}/edge.parquet"
   )
-  set_tests_properties(cli.debug_restart PROPERTIES LABELS cli FIXTURES_REQUIRED antb1_fixtures TIMEOUT 30)
+  set_tests_properties(
+    cli.debug_restart
+    PROPERTIES LABELS cli FIXTURES_REQUIRED antb1_fixtures TIMEOUT 30
+  )
 endif()
 
 # Exercise the shipped SQL against both a real sidecar and controlled histories. The pinned

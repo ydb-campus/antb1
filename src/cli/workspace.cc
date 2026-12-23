@@ -174,7 +174,7 @@ std::string_view Workspace::BusyMessage(const Event& event, Size size) const {
   }
   if (debugger_ && debugger_->editing()) {
     return debugger_->restarting() && action->key == Key::kEnter ? kTabs.back().busy
-                                                                : std::string_view{};
+                                                                 : std::string_view{};
   }
   bool debug_focus = focus_ == Pane::kOutput;
   if (menu_) {
@@ -306,8 +306,7 @@ bool Workspace::RunPending(const std::function<bool()>& turn) {
     planning_ = false;
     if (!status.ok()) {
       output() = Results(sql, selection);
-      output().Fail(status, editor_.text(), selection ? offset : 0,
-                    &session_->knob_report());
+      output().Fail(status, editor_.text(), selection ? offset : 0, &session_->knob_report());
     }
     if (!keep_running) {
       return false;

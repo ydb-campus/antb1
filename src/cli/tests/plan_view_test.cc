@@ -425,6 +425,12 @@ TEST_F(PlanViewTest, KnobEditKeepsSelectedTreeAndRestartsAtFirstDivergence) {
     EXPECT_TRUE(screen.contains("First divergence"));
     EXPECT_TRUE(screen.contains("Aggregate"));
     EXPECT_FALSE(screen.contains("RowCount table=sales"));
+    // The disabled rule now leaves the tree unchanged. Keep this explicit stop in the replay.
+    EXPECT_TRUE(key(Key::kText, "["));
+    EXPECT_TRUE(draw().contains("L0 initial"));
+    EXPECT_TRUE(ui.BusyMessage({.key = Key::kText, .text = "]"}, kSize).empty());
+    EXPECT_TRUE(key(Key::kText, "]"));
+    EXPECT_TRUE(draw().contains("L5 metadata_count"));
     return key(Key::kEnd);
   }));
   EXPECT_EQ(turn, 1);
@@ -469,6 +475,122 @@ TEST_F(PlanViewTest, RestartsAtSavedPassWithoutReplayingLaterSteps) {
   }));
   EXPECT_EQ(turns, 1);
   EXPECT_TRUE(draw().contains("P7 validate"));
+}
+
+TEST_F(PlanViewTest, RestartDialogKeepsTheOriginalSqlRangeAndCanCancelWhilePaused) {
+  constexpr Size kSize{.rows = 10, .columns = 36};
+  Workspace ui("SELECT COUNT(*) FROM sales\nunfinished draft");
+  ASSERT_TRUE(ui.Register("sales=" + path_.string()).ok());
+  const auto draw = [&] { return ui.Draw(kSize, false).frame.Render(); };
+  const auto click = [](int row, int column) {
+    return Event{.key = Key::kMouse, .position = {.row = row, .column = column}};
+  };
+  ASSERT_TRUE(ui.Handle({.key = Key::kEnd, .shift = true}, kSize));
+  ASSERT_TRUE(ui.Handle({.key = Key::kF10}, kSize));
+  int turns = 0;
+  ASSERT_TRUE(ui.RunPending([&] {
+    if (++turns == 1) {
+      return ui.Handle({.key = Key::kText, .text = "]"}, kSize);
+    }
+    if (turns == 2) {
+      EXPECT_TRUE(ui.Handle({.key = Key::kEscape}, kSize));
+      EXPECT_TRUE(ui.Handle({.key = Key::kLeft}, kSize));
+      EXPECT_TRUE(ui.editor().selected().empty());
+      EXPECT_TRUE(ui.Handle({.key = Key::kTab}, kSize));
+      const auto paused = draw();
+      EXPECT_TRUE(paused.contains("L5 metadata_count"));
+      EXPECT_TRUE(paused.contains("R Restart"));
+      EXPECT_TRUE(ui.Handle(click(9, 30), kSize));
+      EXPECT_TRUE(draw().contains("Restart planning"));
+      EXPECT_TRUE(ui.BusyMessage(Key::kF5, kSize).empty());
+      EXPECT_TRUE(ui.Handle({.key = Key::kF5}, kSize));
+      EXPECT_TRUE(ui.Handle({.key = Key::kEscape}, {.rows = 3, .columns = 8}));
+      EXPECT_EQ(draw(), paused);
+      EXPECT_TRUE(ui.Handle(click(9, 30), kSize));
+      EXPECT_TRUE(draw().contains("Selected pass"));
+      EXPECT_TRUE(ui.Handle(click(2, 4), kSize));
+      EXPECT_TRUE(draw().contains("Stop at the bound plan"));
+      EXPECT_EQ(ui.BusyMessage(click(9, 3), kSize), "Debugging optimizations...");
+      return ui.Handle(click(9, 3), kSize);
+    }
+    EXPECT_TRUE(draw().contains("L0 initial"));
+    return turns == 3 && ui.Handle({.key = Key::kEnd}, kSize);
+  }));
+  EXPECT_EQ(turns, 3);
+  EXPECT_TRUE(draw().contains("P6 operators"));
+  EXPECT_TRUE(ui.Draw({.rows = 24, .columns = 120}, false).frame.Render().contains("done"));
+}
+
+TEST_F(PlanViewTest, RestartComparesTheWholeHistoryAndUsesEditedSql) {
+  constexpr Size kSize{.rows = 32, .columns = 156};
+  Workspace ui("SELECT COUNT(*) FROM sales");
+  ASSERT_TRUE(ui.Register("sales=" + path_.string()).ok());
+  const auto draw = [&] { return ui.Draw(kSize, false).frame.Render(); };
+  const auto key = [&](Key code, std::string text = "") {
+    return ui.Handle({.key = code, .text = std::move(text)}, kSize);
+  };
+  ASSERT_TRUE(key(Key::kF10));
+  ASSERT_TRUE(ui.RunPending([&] { return key(Key::kEnd); }));
+  ASSERT_TRUE(key(Key::kHome));
+  ASSERT_TRUE(key(Key::kControl, "p"));
+  ASSERT_TRUE(key(Key::kPaste, "restart debugger"));
+  ASSERT_TRUE(key(Key::kEnter));
+  ASSERT_TRUE(key(Key::kDown));
+  ASSERT_TRUE(key(Key::kEnter));
+  int turns = 0;
+  ASSERT_TRUE(ui.RunPending([&] {
+    EXPECT_TRUE(draw().contains("No divergence in saved steps"));
+    EXPECT_TRUE(draw().contains("P7 validate"));
+    return ++turns == 1 && key(Key::kEnd);
+  }));
+  EXPECT_EQ(turns, 1);
+  ASSERT_TRUE(key(Key::kEscape));
+  ASSERT_TRUE(key(Key::kControl, "a"));
+  ASSERT_TRUE(key(Key::kPaste, "SELECT amount FROM sales"));
+  ASSERT_TRUE(key(Key::kTab));
+  ASSERT_TRUE(key(Key::kText, "R"));
+  ASSERT_TRUE(key(Key::kDown));
+  ASSERT_TRUE(key(Key::kEnter));
+  ASSERT_TRUE(ui.RunPending([&] {
+    EXPECT_TRUE(draw().contains("First divergence"));
+    EXPECT_TRUE(draw().contains("L0 initial"));
+    EXPECT_FALSE(draw().contains("Aggregate"));
+    return ++turns == 2 && key(Key::kEnd);
+  }));
+  EXPECT_EQ(turns, 2);
+}
+
+TEST_F(PlanViewTest, MissingRestartTargetShowsLastPassAndItsFailure) {
+  constexpr Size kSize{.rows = 32, .columns = 200};
+  const std::string sql = "SELECT a.amount FROM sales a JOIN sales b ON a.amount=b.amount";
+  auto session = engine::Session::Make().ValueOrDie();
+  auto* current = session.get();
+  Workspace ui(sql, std::move(session), [] { return 0.; });
+  ASSERT_TRUE(ui.Register("sales=" + path_.string()).ok());
+  const auto draw = [&] { return ui.Draw(kSize, false).frame.Render(); };
+  ASSERT_TRUE(ui.Handle({.key = Key::kF10}, kSize));
+  ASSERT_TRUE(ui.RunPending([&] { return ui.Handle({.key = Key::kEnd}, kSize); }));
+  ASSERT_TRUE(draw().contains("P6 operators"));
+
+  // Two different selectors for the same join make the new preview stop at P1.
+  const auto document = current->ExplainJson(sql, engine::ExplainMode::kLogical, nullptr, true);
+  ASSERT_TRUE(document.ok()) << document.status();
+  const auto& root = document->at("plan");
+  ASSERT_EQ(root.at("name").text(), "Project");
+  ASSERT_EQ(root.at("inputs").array().size(), 1U);
+  const auto& join = root.at("inputs").array().front();
+  ASSERT_EQ(join.at("name").text(), "Join");
+  const auto local = "probe_row_filter@" + join.at("address").text();
+  ASSERT_TRUE(
+      current
+          ->SetKnobs({local + "=auto", local + "~" + root.at("address").text() + "/0=off"}, false)
+          .ok());
+  ASSERT_TRUE(ui.Handle({.key = Key::kText, .text = "r"}, kSize));
+  ASSERT_TRUE(ui.Handle({.key = Key::kEnter}, kSize));
+  ASSERT_TRUE(ui.RunPending([] { return false; }));
+  EXPECT_TRUE(draw().contains("Planning ended before the requested step"));
+  EXPECT_TRUE(draw().contains("P1 bind_settings"));
+  EXPECT_TRUE(draw().contains("duplicate settings"));
 }
 
 TEST_F(PlanViewTest, PlanColorsDistinguishTheTreeOperatorsDetailsAndMeasuredCounters) {

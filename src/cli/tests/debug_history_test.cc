@@ -158,6 +158,42 @@ TEST(DebugHistoryTest, ComparesDecisionsWithoutTransientNumbers) {
   EXPECT_TRUE(history.steps[0].evidence.contains("rows = —"));
   EXPECT_EQ(history.steps[0].tree, history.steps[1].tree);
   EXPECT_FALSE(history.steps[1].changed);
+
+  RestartTarget restart(Restart::kDivergence, history.steps, 0);
+  EXPECT_TRUE(restart.Visit(history.steps[1]).empty());
+  EXPECT_EQ(restart.Visit(history.steps[2]), "First divergence");
+  EXPECT_FALSE(restart.seeking());
+}
+
+TEST(DebugHistoryTest, SelectedPassMatchesOccurrenceWithinAttemptAndTrial) {
+  DebugStep pass;
+  pass.event.phase = "logical";
+  pass.event.rule = "unnest";
+  pass.event.step = 1;
+  auto other_trial = pass;
+  ++other_trial.event.trial_id;
+  auto retry = pass;
+  ++retry.event.attempt_id;
+  RestartTarget restart(Restart::kSelected, {pass, other_trial, retry, pass, pass}, 3);
+  EXPECT_TRUE(restart.Visit(other_trial).empty());
+  EXPECT_TRUE(restart.Visit(pass).empty());
+  EXPECT_TRUE(restart.Visit(retry).empty());
+  EXPECT_TRUE(restart.seeking());
+  pass.event.outcome = plan::TraceOutcome::kSkipped;
+  EXPECT_EQ(restart.Visit(pass), "Selected pass");
+  EXPECT_FALSE(restart.seeking());
+}
+
+TEST(DebugHistoryTest, IncompleteEvidenceCannotProveADivergenceOrMatch) {
+  DebugHistory history;
+  ASSERT_TRUE(history.OnStep({}, Json::Object{{"plan", Json{}}}));
+  const auto& full = history.steps.front();
+  auto partial = full;
+  partial.truncated = true;
+  RestartTarget old_limit(Restart::kDivergence, {partial}, 0);
+  EXPECT_EQ(old_limit.Visit(full), "Comparison stopped at truncated evidence");
+  RestartTarget new_limit(Restart::kDivergence, {full}, 0);
+  EXPECT_EQ(new_limit.Visit(partial), "Comparison stopped at truncated evidence");
 }
 
 TEST(DebugHistoryTest, WinningCostSurvivesTruncationAndCancellationIsNotARejection) {

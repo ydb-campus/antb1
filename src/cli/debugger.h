@@ -40,7 +40,7 @@ class Debugger {
   std::size_t Next() const;
   void Show(std::size_t index);
   void ShowLast();
-  void RestartInput(const Event& event, int& choice);
+  bool HandleRestart(const Event& event);
   void Move(bool forward);
   TextView& view() { return evidence_focus_ ? evidence_ : plan_; }
 
@@ -62,7 +62,7 @@ class Debugger {
   int divider_ = 0;
   std::optional<Restart> restart_;
   std::optional<std::size_t> restart_stop_;
-  std::optional<int> menu_;
+  std::optional<std::size_t> menu_;
   std::optional<DebugKnobs> knobs_;
 };
 }  // namespace antb1::cli::tui
