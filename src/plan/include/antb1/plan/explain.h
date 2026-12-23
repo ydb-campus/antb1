@@ -7,11 +7,16 @@
 
 namespace antb1::plan {
 
+// Intermediate trees must not run a fresh sharing and aggregate placement
+// analysis. Its statistics reads would appear in the live pass's evidence.
+enum class ExplainNotes { kInclude, kOmit };
+
 // Owns the output line and a tree of nodes with name, detail, optional notes and ordered inputs.
 // Each notes array holds plain strings in display order. The text renderer adds brackets.
 // The plan field is null for a missing root. Requested addresses identify each occurrence or
 // read "unavailable" when the occurrence has no selector.
-Json ExplainJson(const LogicalPlan& plan, bool addresses = false);
+Json ExplainJson(const LogicalPlan& plan, bool addresses = false,
+                 ExplainNotes notes = ExplainNotes::kInclude);
 
 // Render a document produced by ExplainJson, including the final newline.
 std::string LogicalPlanText(const Json& document);

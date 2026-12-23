@@ -390,7 +390,7 @@ std::string ExplainOutput(const LogicalPlan& plan) {
   return out;
 }
 
-Json ExplainJson(const LogicalPlan& plan, bool addresses) {
+Json ExplainJson(const LogicalPlan& plan, bool addresses, ExplainNotes notes) {
   Json::Object document;
   document.emplace_back("output", ExplainOutput(plan));
   if (plan.root != nullptr) {
@@ -399,7 +399,8 @@ Json ExplainJson(const LogicalPlan& plan, bool addresses) {
       index.emplace(plan.root);
     }
     std::vector<std::size_t> path;
-    document.emplace_back("plan", NodeJson(*plan.root, NotesOf(plan), index, path));
+    const auto annotations = notes == ExplainNotes::kInclude ? NotesOf(plan) : NodeNotes{};
+    document.emplace_back("plan", NodeJson(*plan.root, annotations, index, path));
   } else {
     document.emplace_back("plan", Json{});
   }

@@ -281,6 +281,9 @@ class SessionTest : public ::testing::Test {
 class PreviewLog final : public DebugListener {
  public:
   bool OnStep(const plan::TraceEvent& step, const Json& document) override {
+    if (step.phase == "logical" && step.step == 0) {
+      initial_event = last_event;
+    }
     if (step.phase == "physical") {
       physical.push_back(step.step);
       if (step.step == 6) {
@@ -291,6 +294,7 @@ class PreviewLog final : public DebugListener {
     return true;
   }
   void OnEvent(const plan::TraceEvent& event) override {
+    last_event = event.rule;
     if (event.run_id != 0) {
       ran = true;
     }
@@ -304,6 +308,8 @@ class PreviewLog final : public DebugListener {
   int stop = -1;
   bool ran = false;
   bool pending = false;
+  std::string_view last_event;
+  std::string_view initial_event;
   std::vector<int> physical;
   std::string operators;
 };
@@ -545,6 +551,17 @@ class ProbeRowFilterTest : public SessionTest {
     }
   }
 };
+
+TEST_F(ProbeRowFilterTest, RenderingTheBoundTreeDoesNotEmitStorageEvidence) {
+  const auto session = Open();
+  PreviewLog preview;
+  constexpr std::string_view kSql =
+      "SELECT d.k, SUM(p.k) FROM probe p JOIN dim d ON p.k = d.k GROUP BY d.k";
+  ASSERT_TRUE(session->DebugPlan(kSql, preview).ok());
+  // EXPLAIN's extra placement analysis would read Parquet statistics between
+  // the initial trace event and the first pause, before any pass has run.
+  EXPECT_EQ(preview.initial_event, "initial");
+}
 
 TEST_F(ProbeRowFilterTest, PreviewLeavesRuntimeValidationPending) {
   const auto session = Open({"probe_row_filter=off"}, true);

@@ -385,7 +385,21 @@ struct PhysicalPreview final : plan::PlannerTraceSink, plan::PlanningObserver {
   int stop = 0;
   std::vector<plan::TraceEvent> steps;
   std::vector<plan::LogicalNodePtr> roots;
-  void OnEvent(const plan::TraceEvent& /*event*/) override {}
+  bool proved_rank_keys = false;
+  bool rejected_rank_shift = false;
+  void OnEvent(const plan::TraceEvent& event) override {
+    if (event.rule == "rank_neighbors" && event.reason == "covers_group_keys") {
+      ASSERT_FALSE(steps.empty());
+      EXPECT_EQ(steps.back().step, 2);  // Producer eligibility is established during P3.
+      proved_rank_keys = true;
+    }
+    if (event.rule == "rank_neighbors" && event.reason == "rank_shift") {
+      EXPECT_EQ(event.outcome, plan::TraceOutcome::kRejected);
+      ASSERT_FALSE(steps.empty());
+      EXPECT_EQ(steps.back().step, 4);  // After join preparation and before the rank pause.
+      rejected_rank_shift = true;
+    }
+  }
   bool Pause(const plan::TraceEvent& step, const plan::LogicalNodePtr& root) override {
     EXPECT_EQ(step.phase, "physical");
     EXPECT_EQ(step.step, 2 + Narrow<int>(steps.size()));
@@ -1159,15 +1173,41 @@ TEST_F(SharedBuildsTest, ReleasesEarlierDeferredWindowsWhenALaterOneCannotFit) {
   EXPECT_EQ(MetricSum(profile, "shared_rows"), 1);
 }
 
+constexpr std::string_view kRankReaders =
+    "WITH g AS (SELECT k,v,SUM(v) AS payload FROM t GROUP BY k,v), "
+    "w AS (SELECT k,v,payload,RANK() OVER (PARTITION BY k ORDER BY v) AS n FROM g) "
+    "SELECT m.k,m.v,p.payload,q.payload FROM w m JOIN w p ON m.k=p.k AND m.n=p.n+{} "
+    "JOIN w q ON m.k=q.k AND m.n=q.n-1 ORDER BY m.k,m.v";
+
+TEST_F(SharedBuildsTest, LiveRankRefusalReachesTheObserverBeforeTheRankPause) {
+  const auto table = KeyedTable();
+  table->set_claimed_rows(20'000'000);
+  const auto query = PlanOf(std::format(kRankReaders, 2), table);
+  ASSERT_TRUE(query.ok()) << query.status();
+  for (const bool live : {false, true}) {
+    SCOPED_TRACE(live);
+    ProfileNode profile(true);
+    PhysicalPreview preview;
+    plan::PlannerTrace trace(preview, {}, live ? &preview : nullptr);
+    trace.Start();
+    const auto op = BuildPhysicalPlan(*query, &profile, &trace);
+    trace.Finish(op.ok());
+    ASSERT_TRUE(op.ok()) << op.status();
+    EXPECT_EQ(preview.proved_rank_keys, live);
+    EXPECT_EQ(preview.rejected_rank_shift, live);
+    // The operator traversal at P6 must not publish the same refusal again.
+    EXPECT_EQ(HasPhysicalChoice(profile, "rank_neighbors", "rank_shift"), !live);
+    if (live) {
+      ASSERT_EQ(preview.steps.size(), 4U);
+      EXPECT_EQ(preview.steps.back().outcome, plan::TraceOutcome::kUnchanged);
+    }
+  }
+}
+
 TEST_F(SharedBuildsTest, LiveRankRewriteReplacesThreeReadersBeforeTheRootIsBuilt) {
   const auto table = KeyedTable();
   table->set_claimed_rows(20'000'000);
-  auto query = PlanOf(
-      "WITH g AS (SELECT k,v,SUM(v) AS payload FROM t GROUP BY k,v), "
-      "w AS (SELECT k,v,payload,RANK() OVER (PARTITION BY k ORDER BY v) AS n FROM g) "
-      "SELECT m.k,m.v,p.payload,q.payload FROM w m JOIN w p ON m.k=p.k AND m.n=p.n+1 "
-      "JOIN w q ON m.k=q.k AND m.n=q.n-1 ORDER BY m.k,m.v",
-      table);
+  auto query = PlanOf(std::format(kRankReaders, 1), table);
   ASSERT_TRUE(query.ok()) << query.status();
   for (const bool disabled : {false, true}) {
     SCOPED_TRACE(disabled);

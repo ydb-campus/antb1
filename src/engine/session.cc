@@ -199,7 +199,7 @@ class Preview final : public plan::PlanningObserver {
     const bool addresses =
         (step.phase == "logical" && step.step == 4) || (step.phase == "physical" && step.step == 1);
     const plan::LogicalPlan logical{.root = root, .output = {}};
-    return listener_.OnStep(step, plan::ExplainJson(logical, addresses));
+    return listener_.OnStep(step, plan::ExplainJson(logical, addresses, plan::ExplainNotes::kOmit));
   }
 
   Json physical;
