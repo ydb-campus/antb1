@@ -192,6 +192,8 @@ class Preview final : public plan::PlanningObserver {
  public:
   explicit Preview(DebugListener& listener) : listener_(listener) {}
 
+  void OnOmittedSummary(const plan::TraceEvent& event) override { listener_.OnEvent(event); }
+
   bool Pause(const plan::TraceEvent& step, const plan::LogicalNodePtr& root) override {
     if (step.phase == "physical" && step.step >= 6) {
       return listener_.OnStep(step, physical);

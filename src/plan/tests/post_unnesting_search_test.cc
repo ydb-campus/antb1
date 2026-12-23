@@ -56,6 +56,9 @@ struct LogicalSteps final : PlanningObserver {
   int stop = -1;
   std::vector<TraceEvent> steps;
   std::vector<std::string_view> roots;
+  testing::TraceRecorder omitted;
+
+  void OnOmittedSummary(const TraceEvent& event) override { omitted.OnEvent(event); }
 
   bool Pause(const TraceEvent& step, const LogicalNodePtr& root) override {
     EXPECT_NE(root, nullptr);
@@ -86,6 +89,7 @@ TEST(PlanningObserverTest, StepsThroughBoundInputAndEveryPassDespiteTraceTruncat
   for (std::size_t i = 0; i < observer.steps.size(); ++i) {
     const auto& step = observer.steps[i];
     EXPECT_EQ(step.query_id, 7U);
+    EXPECT_TRUE(step.evidence_truncated);
     EXPECT_EQ(step.attempt_id, 1U);
     EXPECT_EQ(step.phase, "logical");
     EXPECT_EQ(step.step, Narrow<int>(i));
@@ -99,6 +103,34 @@ TEST(PlanningObserverTest, StepsThroughBoundInputAndEveryPassDespiteTraceTruncat
   EXPECT_EQ(observer.steps[9].outcome, TraceOutcome::kSkipped);
   EXPECT_EQ(observer.steps[9].reason, "deferred");
   EXPECT_EQ(observer.steps.back().rule, "resolve_positions");
+}
+
+TEST(PlanningObserverTest, DispositionsAndWinningCostsSurviveTheFileLimit) {
+  testing::TraceRecorder events;
+  LogicalSteps observer;
+  PlannerTrace trace(events, {.level = TraceLevel::kSearch, .max_events = 1}, &observer);
+  trace.Start();
+  trace.BeginAttempt();
+  trace.BeginTrial();
+  trace.Search("dphyp", "memo", TraceOutcome::kApplied, "candidate");
+  trace.Search("dphyp", "winner", TraceOutcome::kApplied, "best_memo_entry", {{"cost", 27}});
+  trace.Decision("dphyp", "region", TraceOutcome::kApplied, "cost");
+  trace.EndTrial(false);
+  trace.BeginAttempt();
+  trace.Finish(true);
+
+  ASSERT_EQ(events.events.size(), 2U);
+  EXPECT_NE(events.Find("finish", "truncated"), nullptr);
+  EXPECT_EQ(observer.omitted.Find("memo"), nullptr);
+  const auto* winner = observer.omitted.Find("winner");
+  ASSERT_NE(winner, nullptr);
+  EXPECT_EQ(winner->event_id, 0U);
+  EXPECT_EQ(testing::Fact(*winner, "cost"), 27);
+  EXPECT_NE(observer.omitted.Find("region"), nullptr);
+  const auto* lost = observer.omitted.Find("trial", "lost_consumer", 1);
+  ASSERT_NE(lost, nullptr);
+  EXPECT_EQ(lost->trial_id, 1U);
+  EXPECT_NE(observer.omitted.Find("attempt", "superseded", 1), nullptr);
 }
 
 TEST(PlanningObserverTest, StopAtAnyPassPreventsTheNextPassAndResetsOnStart) {
