@@ -362,8 +362,10 @@ steps (only step 7 uses more than one thread):
    without a `Sort` reads it (ADR 0018);
    a selective inner equijoin below a left join, on its preserved input, when the inner join uses only that
    input and the dimension. Both joins require ordinary equality keys and inputs that the optimizer can safely
-   skip. The inner join's estimated output must be smaller than the original left join's filtered probe input;
-   a single ordinary equality on the NULL-supplying input of a left join can instead turn both joins into inner
+   skip. The inner join's estimated output must be smaller than the original left join's filtered probe input.
+   After all such moves, the optimizer compares the reduced preserved input with the right input using
+   the binder's LEFT join build threshold. Choosing a left build earlier would block later moves.
+   A single ordinary equality on the NULL-supplying input of a left join can instead turn both joins into inner
    joins and build from the restricted input. The estimate must predict a build no larger than half the smaller
    of the original inputs. If the build exceeds that bound at runtime, the session discards the attempt and
    retries the original order, including for queries with no memory limit.
