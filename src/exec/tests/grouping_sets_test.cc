@@ -468,11 +468,12 @@ std::size_t OutputWidth(const plan::LogicalNode& node) {
 
 arrow::Result<std::shared_ptr<arrow::Table>> RunPlan(const plan::LogicalNodePtr& root,
                                                      arrow::internal::Executor* executor,
-                                                     int64_t batch_size = 16) {
+                                                     int64_t batch_size = 16,
+                                                     ProfileNode* profile = nullptr) {
   plan::LogicalPlan plan{.root = root, .output = {}};
   plan.output.assign(OutputWidth(*root),
                      plan::OutputColumn{.name = "c", .type = LogicalType::kBigInt});
-  ARROW_ASSIGN_OR_RAISE(auto op, BuildPhysicalPlan(plan));
+  ARROW_ASSIGN_OR_RAISE(auto op, BuildPhysicalPlan(plan, profile));
   ExecContext ctx{.pool = arrow::default_memory_pool(),
                   .batch_size = batch_size,
                   .executor = executor,
@@ -932,6 +933,58 @@ TEST_F(GroupingSetsTest, EachSetIsMergedOnceOrReducedFirst) {
       }
     }
     EXPECT_EQ(direct, std::optional<int64_t>(1));
+  }
+}
+
+TEST_F(GroupingSetsTest, RollupRoutesTheTailOnlyWhenThePrefixProvesLowReduction) {
+  // At exactly 4:1 the whole batch must stay local. One more group proves low reduction
+  // even when the tail contains only repeats. The last case also introduces new keys there.
+  constexpr int64_t kRows = 32768;
+  const auto schema =
+      arrow::schema({arrow::field("a", arrow::int64()), arrow::field("s", arrow::binary()),
+                     arrow::field("v", arrow::int64())});
+  for (const int64_t groups : {kRows / 4, (kRows / 4) + 1, kRows / 2}) {
+    std::vector<std::optional<int64_t>> a;
+    std::vector<std::optional<std::string>> s;
+    std::vector<std::optional<int64_t>> v;
+    for (int64_t row = 0; row < kRows; ++row) {
+      const auto key = row % groups;
+      a.emplace_back(key);
+      s.push_back(key % 3 == 0 ? std::nullopt : std::optional<std::string>("label"));
+      v.push_back(row % 5 == 0 ? std::nullopt : std::optional(row));
+    }
+    const auto batch = arrow::RecordBatch::Make(
+        schema, kRows, {testing::Int64s(a), testing::Strings(s), testing::Int64s(v)});
+    const auto table = std::make_shared<MemoryTable>(schema, arrow::RecordBatchVector{batch});
+    const auto scan = Node(plan::ScanNode{.table = table, .table_name = "t", .fields = {0, 1, 2}});
+    const auto node =
+        GroupingSets(scan, {ColS(), ColA()}, {{0, 1}, {0}, {}},
+                     {{.kind = AggKind::kAvg,
+                       .arg = Column(2, "v", LogicalType::kBigInt),
+                       .type = LogicalType::kDouble},
+                      {.kind = AggKind::kCountStar, .arg = {}, .type = LogicalType::kBigInt}},
+                     {{.args = {0, 1}}});
+    // At twice the batch size this same input ends before the routing decision.
+    const auto local = RunPlan(node, nullptr, 2 * kRows);
+    ASSERT_TRUE(local.ok()) << local.status();
+    ProfileNode profile;
+    const auto result = RunPlan(node, nullptr, kRows, &profile);
+    ASSERT_TRUE(result.ok()) << result.status();
+    // Group IDs can depend on batching. Compare all cells as a multiset and check the
+    // GROUPING column separately in order, since the sets must still follow the list.
+    EXPECT_EQ(RowsOf(**result), RowsOf(**local));
+    EXPECT_TRUE((*result)->column(4)->Equals(*(*local)->column(4)));
+    int64_t local_rows = 0;
+    int64_t routed_rows = 0;
+    for (const auto& metric : profile.metrics()) {
+      if (metric.name == "local_rows") {
+        local_rows = metric.value;
+      } else if (metric.name == "raw_rows") {
+        routed_rows = metric.value;
+      }
+    }
+    EXPECT_EQ(local_rows + routed_rows, kRows);
+    EXPECT_EQ(routed_rows, groups == kRows / 4 ? 0 : kRows - (kRows / 3));
   }
 }
 

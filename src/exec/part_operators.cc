@@ -575,10 +575,10 @@ bool MayRouteRows(const std::vector<plan::BoundColumn>& keys,
   });
 }
 
-// The rows a part aggregates on its own before it decides whether to route the rest: one batch of
-// the default size, so that the decision sees the part's repetition (its first few thousand rows
-// look more distinct than the part).
+// Judge reduction over a full sample. A part's first few thousand rows can look more distinct
+// than the part, even when it eventually reduces by a factor of four.
 constexpr int64_t kRouteDecisionRows = int64_t{64} * 1024;
+constexpr int64_t kRouteReduction = 4;
 
 // Whether a part's table has to keep its groups' first-seen key values, rather than let the merge
 // take them from the normalized keys it hands over anyway (GroupTable::AddUniqueGroups): only for
@@ -827,6 +827,28 @@ arrow::Status PartGrouper::AddLocal(const arrow::RecordBatch& rows,
   return arrow::Status::OK();
 }
 
+arrow::Status PartGrouper::AddRollup(const arrow::RecordBatch& rows, ProfileNode* profile) {
+  // Only split a large first batch that fills the sample. Filtered fragments keep accumulating
+  // in Add, and aggregates excluded by MayRouteRows are already decided.
+  if (decided_ || groups_->local_rows != 0 || rows.num_rows() != decide_after_ ||
+      decide_after_ < kRouteDecisionRows / 2) {
+    return Add(rows, profile);
+  }
+  // At one third of the batch this catches prefixes with over 75% distinct keys. Compare
+  // against the FULL batch: even if every remaining row repeats, the group count cannot fall.
+  const int64_t prefix = decide_after_ / 3;
+  ARROW_RETURN_NOT_OK(Add(*rows.Slice(0, prefix), profile));
+  if (int64_t{local_group_count()} * kRouteReduction > decide_after_) {
+    DecideRouting(true);
+    TraceChoice(profile, "runtime", "raw_groups", plan::TraceOutcome::kApplied, "rollup_prefix",
+                {{"rows", prefix},
+                 {"groups", local_group_count()},
+                 {"sample_rows", decide_after_},
+                 {"ratio", kRouteReduction}});
+  }
+  return Add(*rows.Slice(prefix), profile);
+}
+
 arrow::Status PartGrouper::Add(const arrow::RecordBatch& rows, ProfileNode* profile) {
   if (layout_ != LocalGroupLayout::kAdaptive) {
     return AddLocal(rows, nullptr, profile);
@@ -855,14 +877,14 @@ arrow::Status PartGrouper::Add(const arrow::RecordBatch& rows, ProfileNode* prof
   // waits for enough rows (a selective filter can leave a batch a few rows, which never reduce),
   // and is made once, from the part's data alone.
   if (!decided_ && groups_->local_rows >= decide_after_) {
-    DecideRouting(int64_t{table.num_groups()} * 4 > groups_->local_rows);
+    DecideRouting(int64_t{table.num_groups()} * kRouteReduction > groups_->local_rows);
     TraceChoice(profile, "runtime", "raw_groups",
                 route_ ? plan::TraceOutcome::kApplied : plan::TraceOutcome::kRejected,
                 route_ ? "low_reduction" : "local_reduction",
                 {{"rows", groups_->local_rows},
                  {"groups", table.num_groups()},
                  {"sample_rows", decide_after_},
-                 {"ratio", 4}});
+                 {"ratio", kRouteReduction}});
   }
   return arrow::Status::OK();
 }
@@ -1645,6 +1667,7 @@ arrow::Status PartGroupingSetsOperator::Open(ExecContext& ctx) {
   }
   auto task = [pipeline = pipeline_, part_ctx = PartContext(ctx), keys_of = std::move(root_keys),
                routing = std::move(root_routing), aggregates = aggregates_, width = input_width_,
+               rollup = !shape_.rollup.empty(),
                profile = profile()](int64_t part, const std::atomic<bool>& stop,
                                     PartReads& reads) -> arrow::Result<PartRoots> {
     const ProfileTimer part_time(profile, "part_time");
@@ -1661,7 +1684,8 @@ arrow::Status PartGroupingSetsOperator::Open(ExecContext& ctx) {
         *pipeline, part, part_ctx, stop, reads, [&](const Batch& batch) -> arrow::Result<bool> {
           ARROW_ASSIGN_OR_RAISE(const auto rows, Materialize(batch, part_ctx.pool));
           for (PartGrouper& grouper : groupers) {
-            ARROW_RETURN_NOT_OK(grouper.Add(*rows, profile));
+            ARROW_RETURN_NOT_OK(rollup ? grouper.AddRollup(*rows, profile)
+                                       : grouper.Add(*rows, profile));
           }
           return true;
         }));
@@ -1729,7 +1753,7 @@ arrow::Status PartGroupingSetsOperator::Merge() {
           const ProfileTimer merging(profile(), "local_path");
           ARROW_RETURN_NOT_OK(tables[p]->MergePartition(*groups.table, p));
         }
-        if (p < groups.rows.size()) {  // the part's other rows, after its first batch's groups
+        if (p < groups.rows.size()) {  // the part's routed rows follow its local groups
           const ProfileTimer merging(profile(), "routed_path");
           for (const auto& rows : groups.rows[p]) {
             ARROW_RETURN_NOT_OK(tables[p]->Consume(*rows));
