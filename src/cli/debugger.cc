@@ -1,12 +1,31 @@
 #include "debugger.h"
 
 #include <algorithm>
+#include <array>
 #include <format>
 #include <string_view>
 #include <utility>
 
+#include "antb1/common/narrow.h"
+
 namespace antb1::cli::tui {
 namespace {
+struct RestartChoice {
+  Restart mode;
+  std::string_view label;
+  std::string_view hint;
+};
+constexpr std::array kRestarts{
+    RestartChoice{
+        .mode = Restart::kBeginning, .label = "Beginning", .hint = "Stop at the bound plan"},
+    RestartChoice{.mode = Restart::kSelected,
+                  .label = "Selected pass",
+                  .hint = "Find this pass in the new plan"},
+    RestartChoice{.mode = Restart::kDivergence,
+                  .label = "First divergence",
+                  .hint = "Compare all saved passes"}};
+constexpr int kFirstChoice = 2;
+
 bool Typed(const Event& event, std::string_view keys) {
   return event.key == Key::kText && event.text.size() == 1 && keys.contains(event.text[0]);
 }
@@ -39,7 +58,8 @@ bool Debugger::Visible(std::size_t index) const {
   // operator tree while preserving the logical tree displayed at this step.
   const bool physical =
       event.phase == "physical" && event.step >= 2 && event.outcome == plan::TraceOutcome::kApplied;
-  return all_ || record.changed || physical || event.outcome == plan::TraceOutcome::kFailed ||
+  return all_ || restart_stop_ == index || record.changed || physical ||
+         event.outcome == plan::TraceOutcome::kFailed ||
          (!failure_.empty() && index + 1 == history_.steps.size());
 }
 
@@ -53,6 +73,10 @@ std::size_t Debugger::Next() const {
 
 arrow::Status Debugger::Run(engine::Session& session, std::string_view sql,
                             const std::function<bool()>& turn) {
+  RestartTarget target(restart_.value_or(Restart::kBeginning), std::move(history_.steps),
+                       selected_);
+  restart_.reset();
+  restart_stop_.reset();
   history_ = DebugHistory{};
   selected_ = 0;
   stale_ = complete_ = finish_ = false;
@@ -61,13 +85,21 @@ arrow::Status Debugger::Run(engine::Session& session, std::string_view sql,
   failure_.clear();
   history_.pause = [&] {
     const auto index = history_.steps.size() - 1;
-    if (finish_ || !Visible(index)) {
+    if (target.seeking()) {
+      message_ = target.Visit(history_.steps.back());
+      if (message_.empty()) {
+        return true;
+      }
+      // A changed setting can turn the requested stop into an unchanged pass.
+      // Keep that stop reachable when browsing the new history in changes-only mode.
+      restart_stop_ = index;
+    } else if (finish_ || !Visible(index)) {
       return true;
     }
     Show(index);
     resume_ = false;
     while (!resume_) {
-      if (!turn() || save_requested()) {
+      if (!turn() || restart_requested() || save_requested()) {
         return false;
       }
     }
@@ -87,7 +119,11 @@ arrow::Status Debugger::Run(engine::Session& session, std::string_view sql,
   if (!status.ok()) {
     failure_ = status.ToString();
   }
-  if (finish_ || !status.ok()) {
+  if (target.seeking()) {
+    restart_stop_ = history_.steps.size() - 1;
+    message_ = "Planning ended before the requested step";
+    Show(*restart_stop_);
+  } else if (finish_ || !status.ok()) {
     ShowLast();
   }
   return arrow::Status::OK();
@@ -131,13 +167,36 @@ void Debugger::Move(bool forward) {
   } else if (live_ && !stale_) {
     resume_ = true;
   } else if (!complete_) {
-    message_ = "F10 Restart to continue";
+    message_ = "R Restart to continue";
   }
 }
 
 bool Debugger::advancing(const Event& event) const {
   return live_ && !stale_ &&
          (event.key == Key::kEnd || (Forward(event) && Next() >= history_.steps.size()));
+}
+
+bool Debugger::HandleRestart(const Event& event) {
+  if (!menu_) {
+    return false;
+  }
+  if (event.key == Key::kEscape) {
+    menu_.reset();
+  } else if (event.key == Key::kEnter) {
+    restart_ = kRestarts[*menu_].mode;
+    menu_.reset();
+  } else if (event.key == Key::kDown || event.action == MouseAction::kWheelDown) {
+    *menu_ = std::min(*menu_ + 1, kRestarts.size() - 1);
+  } else if (event.key == Key::kUp || event.action == MouseAction::kWheelUp) {
+    if (*menu_ > 0) {
+      --*menu_;
+    }
+  } else if (event.key == Key::kMouse && event.action == MouseAction::kPress &&
+             event.position.row >= kFirstChoice &&
+             event.position.row < kFirstChoice + Narrow<int>(kRestarts.size())) {
+    menu_ = Narrow<std::size_t>(event.position.row - kFirstChoice);
+  }
+  return true;
 }
 
 bool Debugger::Handle(const Event& event) {
@@ -147,6 +206,9 @@ bool Debugger::Handle(const Event& event) {
     }
     return true;
   }
+  if (HandleRestart(event)) {
+    return true;
+  }
   if (view().searching()) {
     view().Handle(event);
     return true;
@@ -154,7 +216,9 @@ bool Debugger::Handle(const Event& event) {
   if (empty()) {
     return true;
   }
-  if (Forward(event)) {
+  if (Typed(event, "rR")) {
+    menu_ = 1;  // Selected pass.
+  } else if (Forward(event)) {
     Move(true);
   } else if (Typed(event, "[") || (event.key == Key::kControl && event.text == "z")) {
     Move(false);
@@ -199,6 +263,15 @@ bool Debugger::Handle(const Event& event) {
 std::optional<Position> Debugger::DrawEditor(Frame& frame, Size size) {
   if (knobs_) {
     knobs_->Draw(frame, size);
+  } else if (menu_) {
+    frame.Put({.row = 0, .column = 1}, "Restart planning", Style::kAccent);
+    for (std::size_t i = 0; i < kRestarts.size(); ++i) {
+      frame.Put({.row = kFirstChoice + Narrow<int>(i), .column = 2}, kRestarts[i].label,
+                i == *menu_ ? Style::kFocus : Style::kPlain);
+    }
+    frame.Put({.row = 6, .column = 1}, kRestarts[*menu_].hint, Style::kAccent);
+    frame.Put({.row = 7, .column = 1}, "Restart replaces saved steps", Style::kMuted);
+    frame.Footer({{"Enter Restart", Key::kEnter}, {"Esc Cancel", Key::kEscape}});
   } else {
     return view().DrawSearch(frame, size);
   }
@@ -269,7 +342,7 @@ std::string Debugger::Title(int width) const {
     return "Debug";
   }
   const auto& step = history_.steps[selected_];
-  std::string title = stale_ ? "Debug* F10 Restart" : "Debug";
+  std::string title = stale_ ? "Debug* R Restart" : "Debug";
   if (step.rejected) {
     title += "  rejected";
   }

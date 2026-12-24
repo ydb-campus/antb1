@@ -101,10 +101,62 @@ bool DebugStep::SamePass(const DebugStep& other) const {
          event.rule == other.event.rule;
 }
 
-bool DebugStep::Equivalent(const DebugStep& other) const {
-  return !truncated && !other.truncated && SamePass(other) &&
-         event.outcome == other.event.outcome && event.reason == other.event.reason &&
-         evidence == other.evidence && tree && other.tree && *tree == *other.tree;
+StepComparison DebugStep::Compare(const DebugStep& other) const {
+  // Pass metadata is always retained and trees are stored whole or omitted.
+  // Only the evidence text can be partial, so compare it only when complete.
+  if (!SamePass(other) || event.outcome != other.event.outcome ||
+      event.reason != other.event.reason || (tree && other.tree && *tree != *other.tree)) {
+    return StepComparison::kDifferent;
+  }
+  if (truncated || other.truncated || !tree || !other.tree) {
+    return StepComparison::kTruncated;
+  }
+  return evidence == other.evidence ? StepComparison::kSame : StepComparison::kDifferent;
+}
+
+RestartTarget::RestartTarget(Restart mode, std::vector<DebugStep> previous, std::size_t selected) {
+  if (mode == Restart::kSelected && selected < previous.size()) {
+    for (std::size_t i = 0; i <= selected; ++i) {
+      if (previous[i].SamePass(previous[selected])) {
+        ++occurrence_;
+      }
+    }
+    previous_.push_back(std::move(previous[selected]));
+  } else if (mode == Restart::kDivergence) {
+    previous_ = std::move(previous);
+  }
+}
+
+std::string_view RestartTarget::Visit(const DebugStep& step) {
+  if (!seeking()) {
+    return {};
+  }
+  std::string_view message;
+  if (occurrence_ > 0) {
+    if (!step.SamePass(previous_.front()) || --occurrence_ != 0) {
+      return {};
+    }
+    message = "Selected pass";
+  } else {
+    // Drop each saved tree and its evidence as soon as the comparison moves past it.
+    const auto saved = std::move(previous_[next_++]);
+    switch (step.Compare(saved)) {
+      case StepComparison::kDifferent:
+        message = "First divergence";
+        break;
+      case StepComparison::kTruncated:
+        message = "Comparison stopped at truncated evidence";
+        break;
+      case StepComparison::kSame:
+        if (next_ < previous_.size()) {
+          return {};
+        }
+        message = "No divergence in saved steps";
+        break;
+    }
+  }
+  previous_.clear();
+  return message;
 }
 
 TreeChanges CompareTrees(const DebugTree& before, const DebugTree& after) {

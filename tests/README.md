@@ -82,6 +82,9 @@ Exit codes are never rewritten: change `EXIT_CODE` in `cli/CMakeLists.txt` delib
 antb1 that `pixi run static` checks (`harness.cli.under_test*` prove that it is honoured and that it is refused
 together with `ANTB1_UPDATE_GOLDENS`).
 
+The static preset also runs `cli.debug_restart` against the same binary. A pseudo-terminal drives the debugger
+through a knob change, all three restart choices and history navigation, then checks terminal restoration on Ctrl+Q.
+
 ## Harness self-tests (label `harness`)
 
 - `pixi run test -R '^harness\.planner_trace\.'` runs the [trace analysis](../docs/planner-tracing.md)

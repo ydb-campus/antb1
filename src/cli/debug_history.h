@@ -4,6 +4,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "antb1/common/knobs.h"
@@ -21,6 +22,8 @@ struct DebugNode {
 
 using DebugTree = std::vector<DebugNode>;
 
+enum class StepComparison { kSame, kDifferent, kTruncated };
+
 struct DebugStep {
   plan::TraceEvent event;
   std::shared_ptr<const DebugTree> tree;
@@ -30,7 +33,24 @@ struct DebugStep {
   bool truncated = false;
 
   bool SamePass(const DebugStep& other) const;
-  bool Equivalent(const DebugStep& other) const;
+  StepComparison Compare(const DebugStep& other) const;
+};
+
+enum class Restart { kBeginning, kSelected, kDivergence };
+
+// Consume the old history while the new planning call builds its own steps.
+// Only a divergence search needs more than the selected pass.
+class RestartTarget {
+ public:
+  RestartTarget(Restart mode, std::vector<DebugStep> previous, std::size_t selected);
+  bool seeking() const { return !previous_.empty(); }
+  // An empty message means keep planning.
+  std::string_view Visit(const DebugStep& step);
+
+ private:
+  std::vector<DebugStep> previous_;
+  std::size_t occurrence_ = 0;
+  std::size_t next_ = 0;
 };
 
 struct DebugTarget {

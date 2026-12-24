@@ -323,6 +323,7 @@ operators with a red `-`. These markers also work with `NO_COLOR`. Step back to 
 | A | Switch between changes only and every pass, including skipped passes |
 | E | Expand and scroll the evidence, or return to the plan. On narrow screens this switches the view |
 | K | Edit session settings. Up and Down select a row, Left, Right or Space change its value, Enter saves and Esc discards |
+| R | Restart at the beginning, the selected pass or the first divergence from saved steps |
 
 Logical steps start with L0. Physical steps P1 through P7 preview F5's initial plan with the saved
 execution settings. F8 still evaluates only planner settings. P6 shows the physical operators and
@@ -343,7 +344,23 @@ Saved selectors remain editable even when they are absent from this statement.
 
 Enter validates all edits together and applies them to future statements in this workspace.
 The next plan resolves selectors against its operators. Saving marks previous output stale and
-keeps the selected step visible. Press F10 to replan. No edit executes SQL.
+keeps the selected step visible. No edit executes SQL.
+
+Press **R** to restart with the saved settings. Pick an option with the arrows or mouse, then
+press Enter or click **Enter Restart**. Esc cancels and leaves the current pause intact.
+
+- **Beginning** stops on the bound plan.
+- **Selected pass** finds the same occurrence of the rule in the same phase, attempt and trial.
+- **First divergence** compares every pass in order, including hidden ones. It stops at a different
+  pass, outcome, plan or decision, ignoring elapsed time and temporary IDs. If all saved steps match,
+  it pauses at the end of the saved history. If detail was truncated, Debug still reports a
+  difference in the pass, outcome, reason or available plan trees. Otherwise it stops and
+  reports that the comparison is incomplete.
+
+Restart replaces the whole history, including steps after the cursor. A requested stop stays
+visible even if the new pass made no change. If the target disappears, Debug reports where
+planning ended. Restart reuses the original SQL range while the buffer is unchanged. After an
+edit it uses the current selection or the whole buffer, just like F10.
 
 Switching tabs alone preserves the live pause. Editing SQL, saving settings, submitting another
 statement or registering a table ends that planning call. You can still browse the saved steps.

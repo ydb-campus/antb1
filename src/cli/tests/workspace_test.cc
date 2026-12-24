@@ -542,6 +542,10 @@ TEST(Workspace, SessionSettingsAreAvailableBeforePlanningAndAfterAnError) {
   EXPECT_TRUE(diagnostic.contains("error"));
   EXPECT_TRUE(diagnostic.contains("K Knobs"));
   ASSERT_TRUE(ui.Handle(Ctrl("p"), kSmall));
+  ASSERT_TRUE(ui.Handle({.key = Key::kPaste, .text = "restart"}, kSmall));
+  EXPECT_TRUE(draw().contains("No matching commands"));
+  ASSERT_TRUE(press(Key::kEscape));
+  ASSERT_TRUE(ui.Handle(Ctrl("p"), kSmall));
   ASSERT_TRUE(ui.Handle({.key = Key::kPaste, .text = "edit knobs"}, kSmall));
   ASSERT_TRUE(press(Key::kEnter));
   EXPECT_TRUE(draw().contains("Session knobs"));

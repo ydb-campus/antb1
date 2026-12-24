@@ -46,6 +46,7 @@ CommandMenu::CommandMenu(Mode mode, const Results& output, bool has_tables, Debu
     add("Finish optimization", "End", {.key = Key::kEnd}, Pane::kOutput);
     add("Toggle all passes", "A", {.key = Key::kText, .text = "a"}, Pane::kOutput);
     add("Show evidence", "E", {.key = Key::kText, .text = "e"}, Pane::kOutput);
+    add("Restart debugger", "R", {.key = Key::kText, .text = "r"}, Pane::kOutput);
   }
   if (help() || debug != Debug::kNone) {
     add("Edit knobs", "K", {.key = Key::kText, .text = "k"}, Pane::kOutput);

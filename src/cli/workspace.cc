@@ -173,7 +173,8 @@ std::string_view Workspace::BusyMessage(const Event& event, Size size) const {
     }
   }
   if (debugger_ && debugger_->editing()) {
-    return {};
+    return debugger_->restarting() && action->key == Key::kEnter ? kTabs.back().busy
+                                                                 : std::string_view{};
   }
   bool debug_focus = focus_ == Pane::kOutput;
   if (menu_) {
@@ -261,6 +262,10 @@ bool Workspace::RunPending(const std::function<bool()>& turn) {
     if (debugger_ && debugger_->save_requested() && debugger_->Save(*session_)) {
       MarkStale();
     }
+    const bool restart = debugger_ && debugger_->restart_requested();
+    if (restart) {
+      pending_submission_ = kTabs.size() - 1;
+    }
     if (!pending_submission_) {
       return true;
     }
@@ -273,13 +278,20 @@ bool Workspace::RunPending(const std::function<bool()>& turn) {
 
     active_ = index;
     focus_ = Pane::kOutput;
-    const bool selection = !editor_.selected().empty();
-    const std::string sql(selection ? editor_.selected() : editor_.text());
+    // Moving the cursor alone must not change which SQL a restart compares.
+    if (!restart || debug_revision_ != editor_.revision()) {
+      debug_selection_ = editor_.selection();
+      debug_revision_ = editor_.revision();
+    }
+    const auto offset = debug_selection_.start();
+    const bool selection = debug_selection_.end() != offset;
+    const std::string sql(selection ? editor_.text().substr(offset, debug_selection_.end() - offset)
+                                    : editor_.text());
     history_.Record(sql);
     output() = Results{};
     if (const auto status = EnsureSession(); !status.ok()) {
       output() = Results(sql, selection);
-      output().Fail(status, editor_.text(), selection ? editor_.selection().start() : 0, nullptr);
+      output().Fail(status, editor_.text(), selection ? offset : 0, nullptr);
       return true;
     }
     if (!debugger_) {
@@ -294,8 +306,7 @@ bool Workspace::RunPending(const std::function<bool()>& turn) {
     planning_ = false;
     if (!status.ok()) {
       output() = Results(sql, selection);
-      output().Fail(status, editor_.text(), selection ? editor_.selection().start() : 0,
-                    &session_->knob_report());
+      output().Fail(status, editor_.text(), selection ? offset : 0, &session_->knob_report());
     }
     if (!keep_running) {
       return false;
@@ -696,16 +707,18 @@ Screen Workspace::DrawContent(Size size, bool color) {
                   {"^Q Quit", Key::kControl, "q"}});
   } else if (focus_ == Pane::kOutput && ShowingDebugger()) {
     if (size.columns < kSidebarWidth) {
-      frame.Footer({{"[ Prev", Key::kText, "["},
-                    {"] Next", Key::kText, "]"},
+      frame.Footer({{"[", Key::kText, "["},
+                    {"]", Key::kText, "]"},
+                    {"E Info", Key::kText, "e"},
                     {"K Knobs", Key::kText, "k"},
-                    {"E Evidence", Key::kText, "e"}});
+                    {"R Restart", Key::kText, "r"}});
     } else {
       frame.Footer({{"[ Prev", Key::kText, "["},
                     {"] Next", Key::kText, "]"},
                     {"A All", Key::kText, "a"},
                     {"E Evidence", Key::kText, "e"},
                     {"K Knobs", Key::kText, "k"},
+                    {"R Restart", Key::kText, "r"},
                     {"End Finish", Key::kEnd},
                     {"F4 Max", Key::kF4},
                     {"Esc SQL", Key::kEscape}});
