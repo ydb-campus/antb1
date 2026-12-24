@@ -430,10 +430,11 @@ class WithEncodedLookup final : public Operator {
         }
         ARROW_ASSIGN_OR_RAISE(independent_, fallback_(fallback_profile_));
       }
-      if (profile() != nullptr) {
+      if (profile() != nullptr && fallback_profile_ != nullptr) {
         profile()->set_fallback_plan(fallback_profile_, reason);
         if (dictionary_ != nullptr) {
-          profile()->AddNoThrow("tuple_group_key_fallbacks", MetricUnit::kCount, 1);
+          // EXPLAIN ANALYZE renders the replacement plan in place of the encoded one.
+          fallback_profile_->AddNoThrow("tuple_group_key_fallbacks", MetricUnit::kCount, 1);
         }
       }
       active_ = independent_.get();

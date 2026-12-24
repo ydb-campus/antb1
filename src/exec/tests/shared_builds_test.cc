@@ -2020,6 +2020,73 @@ TEST_F(SharedBuildsTest, RollupDecodesLookupTuplesBeforeMergingAverages) {
   EXPECT_TRUE((*replayed)->Equals(**plain));
 }
 
+arrow::Result<std::unique_ptr<Operator>> BuildLabelRollup(std::string_view query,
+                                                          ProfileNode& profile) {
+  const auto schema =
+      arrow::schema({arrow::field("k", arrow::int64()), arrow::field("topic", arrow::binary()),
+                     arrow::field("shade", arrow::binary())});
+  const auto rows = arrow::RecordBatch::Make(
+      schema, 3,
+      {testing::Int64s({0, 1, 2}), testing::Strings({"blue", "blue", "red"}),
+       testing::Strings({"light", "dark", "light"})});
+  const auto labels = std::make_shared<MemoryTable>(schema, arrow::RecordBatchVector{rows}, true);
+  plan::Catalog catalog;
+  ARROW_RETURN_NOT_OK(catalog.Register("events", KeyedTable()));
+  ARROW_RETURN_NOT_OK(catalog.Register("labels", labels));
+  const auto parsed = sql::Parse(query);
+  if (!parsed) {
+    return arrow::Status::Invalid("failed to parse test query");
+  }
+  ARROW_ASSIGN_OR_RAISE(const auto bound, plan::Bind(*parsed, catalog));
+  return BuildPhysicalPlan(bound, &profile);
+}
+
+TEST_F(SharedBuildsTest, RollupLookupRequiresAnOrderWithinEverySet) {
+  constexpr std::string_view kRollup =
+      "SELECT d.topic,d.shade,COUNT(*) AS n FROM events f JOIN labels d ON f.k=d.k "
+      "GROUP BY ROLLUP(d.topic,d.shade)";
+  // The three detail groups have cancelling values. Changing their encounter order can
+  // change the sum. A repeated sort key also leaves ties within the detail set.
+  for (const auto& query :
+       {std::format("SELECT SUM(CASE WHEN shade IS NULL THEN 0e0 WHEN shade='dark' THEN 1e16 "
+                    "WHEN topic='red' THEN -1e16 ELSE 1e0 END) FROM ({}) g",
+                    kRollup),
+        std::format("{} ORDER BY d.topic,d.topic LIMIT 1", kRollup)}) {
+    ProfileNode profile;
+    auto op = BuildLabelRollup(query, profile);
+    ASSERT_TRUE(op.ok()) << op.status();
+    const auto result = Drain(**op, ExecContext{});
+    ASSERT_TRUE(result.ok()) << result.status();
+    EXPECT_EQ(MetricSum(profile, "tuple_group_key_columns"), 0);
+    MemoryBudget budget(std::nullopt);
+    const auto plain = Drain(**op, {.pool = &budget, .budget = &budget});
+    ASSERT_TRUE(plain.ok()) << plain.status();
+    EXPECT_TRUE((*result)->Equals(**plain));
+  }
+  ProfileNode ordered;
+  auto top = BuildLabelRollup(std::format("{} ORDER BY d.shade,d.topic LIMIT 4", kRollup), ordered);
+  ASSERT_TRUE(top.ok()) << top.status();
+  EXPECT_EQ(MetricSum(ordered, "tuple_group_key_columns"), 2);
+}
+
+TEST_F(SharedBuildsTest, RankReusesRollupBucketsForOneLookupLabel) {
+  ProfileNode profile;
+  auto op = BuildLabelRollup(
+      "SELECT topic,shade,amount,RANK() OVER (PARTITION BY topic ORDER BY shade NULLS LAST) AS r "
+      "FROM (SELECT d.topic,d.shade,AVG(f.v) AS amount FROM events f JOIN labels d ON f.k=d.k "
+      "GROUP BY ROLLUP(d.topic,d.shade)) g ORDER BY topic NULLS LAST,shade NULLS LAST",
+      profile);
+  ASSERT_TRUE(op.ok()) << op.status();
+  const auto result = Drain(**op, ExecContext{});
+  ASSERT_TRUE(result.ok()) << result.status();
+  // Both blue shades and their subtotal must share a bucket. The grand total ranks alone.
+  EXPECT_EQ(MetricSum(profile, "tuple_group_key_columns"), 0);
+  EXPECT_EQ(MetricSum(profile, "colocated_sets"), 1);
+  EXPECT_GT(MetricSum(profile, "rank_buckets"), 0);
+  EXPECT_EQ(testing::Int64Column(**result, 3),
+            (std::vector<std::optional<int64_t>>{1, 2, 3, 1, 2, 1}));
+}
+
 TEST_F(SharedBuildsTest, CountOverExceptSharesEncodedLookupTuples) {
   const auto labels_schema =
       arrow::schema({arrow::field("k", arrow::int64()), arrow::field("topic", arrow::binary()),
