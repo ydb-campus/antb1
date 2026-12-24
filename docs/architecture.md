@@ -839,6 +839,20 @@ and an existing scalar dictionary is unavailable. The decoder bounds the size of
 string batches. Before any output, a failed dictionary allocation, an input over 64 MiB, or a
 decode allocation failure can replay the ordinary grouped pipeline.
 
+An exact nested rollup can also use one lookup tuple when every key of its finest set
+is a string label from the same inner join and no aggregate reads those labels.
+The immediate consumer must be a sort or top-N ordering by every grouping key.
+This restores the same order within each set after a retry with ordinary keys.
+Ties across sets retain their set order. A ranking window directly above a rollup
+can still request partitioning on a label from the ordinary operator.
+
+The part tables and merge lanes group on the tuple ID. Each distinct ID belongs to one
+merged partition, so the operator restores the labels once per group. It transfers
+the aggregate states, including both the sum and the non-NULL count of an average,
+before projecting subtotals. Tuples with a common prefix then contribute to the same
+subtotal. The ID hash cannot provide partitioning on an individual label. A memory
+failure before the first output batch can replay the rollup with its original keys.
+
 | Operator | Logical node | Does |
 | --- | --- | --- |
 | `TableScanOperator` | `Scan` | `plan::Table::ScanPart` (in a part pipeline) or `Scan` of the referenced fields only, in batches of `ExecContext::batch_size` rows (64Ki) |

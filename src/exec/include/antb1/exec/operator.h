@@ -108,7 +108,7 @@ struct ExecContext {
   // Set when a set operation uses partition windows. Without a retry boundary, use its
   // streaming implementation for a bounded query.
   std::atomic<bool>* partitioned_set_used = nullptr;
-  // When a set operation retains an encoded lookup for reuse, allow a retry without it.
+  // When a set operation or a rollup retains an encoded lookup, allow a retry without it.
   std::atomic<bool>* encoded_lookup_used = nullptr;
   // Set when a group task combines partial sums or routes rows across parts. A null flag
   // uses per-part grouping, including on a memory retry.

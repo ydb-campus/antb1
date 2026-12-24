@@ -38,6 +38,7 @@
 #include "part_pruning.h"
 #include "part_scheduler.h"
 #include "partition_lanes.h"
+#include "pool_vector.h"
 #include "slice.h"
 #include "tuple_id_bitmap.h"
 #include "union_distinct.h"
@@ -1607,7 +1608,8 @@ PartGroupingSetsOperator::~PartGroupingSetsOperator() = default;
 
 const BatchPartition* PartGroupingSetsOperator::RequestPartitioning(int column,
                                                                     PartitionRequest request) {
-  if (column < 0 || std::cmp_greater_equal(column, keys_.size())) {
+  // Tuple IDs distribute whole tuples, not individual labels.
+  if (dictionary_ || column < 0 || std::cmp_greater_equal(column, keys_.size())) {
     return nullptr;
   }
   const auto key = static_cast<std::size_t>(column);
@@ -1634,6 +1636,17 @@ std::optional<std::size_t> SetRoutingKey(const std::vector<std::size_t>& set,
 }
 
 }  // namespace
+
+std::vector<plan::BoundColumn> PartGroupingSetsOperator::RootKeys(std::size_t root) const {
+  if (!dictionary_) {
+    return SetKeys(keys_, shape_.sets[root]);
+  }
+  ANTB1_CHECK(!shape_.rollup.empty());
+  ANTB1_CHECK(shape_.sets[root].size() == keys_.size());
+  auto id = keys_.front();
+  id.type = plan::LogicalType::kInteger;
+  return {std::move(id)};
+}
 
 arrow::Status PartGroupingSetsOperator::Open(ExecContext& ctx) {
   ARROW_RETURN_NOT_OK(Close());
@@ -1663,7 +1676,7 @@ arrow::Status PartGroupingSetsOperator::Open(ExecContext& ctx) {
   std::vector<std::optional<std::size_t>> root_routing;
   for (const std::size_t r : roots_) {
     root_routing.push_back(SetRoutingKey(shape_.sets[r], routing_key_));
-    root_keys.push_back(SetKeys(keys_, shape_.sets[r]));
+    root_keys.push_back(RootKeys(r));
   }
   auto task = [pipeline = pipeline_, part_ctx = PartContext(ctx), keys_of = std::move(root_keys),
                routing = std::move(root_routing), aggregates = aggregates_, width = input_width_,
@@ -1714,8 +1727,8 @@ arrow::Status PartGroupingSetsOperator::Merge() {
     lanes_count = std::max(lanes_count, partitions);
     for (std::size_t p = 0; p < partitions; ++p) {
       ARROW_ASSIGN_OR_RAISE(
-          auto table, GroupTable::Make(SetKeys(keys_, shape_.sets[r]), aggregates_, input_width_,
-                                       pool_, budget_, /*first_keys=*/true, GroupTable::kPartitions,
+          auto table, GroupTable::Make(RootKeys(r), aggregates_, input_width_, pool_, budget_,
+                                       /*first_keys=*/!dictionary_, GroupTable::kPartitions,
                                        {.estimate = false}, GroupTableMode::kSeparate, profile()));
       tables_[r].push_back(std::move(table));
     }
@@ -2149,12 +2162,58 @@ arrow::Status PartGroupingSetsOperator::DeriveBatch(const std::vector<std::size_
   return arrow::Status::OK();
 }
 
+// An inner lookup maps every row to one non-null ID, even for an all-NULL tuple. Each ID
+// occurs in just one merged bucket, so expanding the entire root is bounded by the lookup.
+// Rebuild the logical keys before projecting any subtotal. Merge the states directly to
+// preserve the sum and non-null count of an AVG.
+arrow::Status PartGroupingSetsOperator::DecodeRoot() {
+  const ProfileTimer timer(profile(), "decode_root");
+  const auto root = roots_.front();
+  const auto& labels = dictionary_->tuple_values;
+  if (labels.size() != keys_.size()) {
+    return arrow::Status::Invalid("rollup lookup dictionary was not prepared");
+  }
+  if (profile() != nullptr) {
+    profile()->Max("group_key_dictionary_values", MetricUnit::kCount, labels.front().length());
+  }
+  auto& tables = tables_[root];
+  ARROW_RETURN_NOT_OK(ForEach(executor_, tables.size(), [&](std::size_t p) -> arrow::Status {
+    auto& encoded = tables[p];
+    ARROW_ASSIGN_OR_RAISE(auto decoded, MakeSubtotal(root, false));
+    if (encoded->num_groups() != 0) {
+      ARROW_ASSIGN_OR_RAISE(const auto ids, encoded->uniques());
+      arrow::compute::ExecContext kernels(pool_);
+      std::vector<arrow::Datum> keys;
+      keys.reserve(labels.size());
+      for (const auto& label : labels) {
+        ARROW_ASSIGN_OR_RAISE(
+            auto values, arrow::compute::Take(label, ids.batch.values.front(),
+                                              arrow::compute::TakeOptions::Defaults(), &kernels));
+        keys.push_back(std::move(values));
+      }
+      PoolVector<std::uint32_t> from(pool_);
+      ARROW_RETURN_NOT_OK(from.Resize(encoded->num_groups()));
+      const std::span groups(from.data(), from.size());
+      std::ranges::iota(groups, 0U);
+      ARROW_RETURN_NOT_OK(decoded->MergeProjected(
+          *encoded, arrow::compute::ExecBatch(std::move(keys), ids.batch.length), groups));
+    }
+    encoded = std::move(decoded);
+    return arrow::Status::OK();
+  }));
+  dictionary_->tuple_values.clear();
+  return arrow::Status::OK();
+}
+
 arrow::Status PartGroupingSetsOperator::Prepare() {
   const GroupingSetsShape& shape = shape_;
   ARROW_RETURN_NOT_OK(Merge());
   merged_ = true;
   scheduler_.reset();
   PartsDone();
+  if (dictionary_) {
+    ARROW_RETURN_NOT_OK(DecodeRoot());
+  }
   rows_.assign(shape.sets.size(), {});
   emitted_.assign(shape.sets.size(), false);
   batches_ = 0;

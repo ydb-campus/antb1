@@ -552,6 +552,31 @@ class ProbeRowFilterTest : public SessionTest {
   }
 };
 
+TEST_F(ProbeRowFilterTest, RollupFallbackCountAppearsOnTheRenderedPlan) {
+  const auto session = Open();
+  const auto stmt = sql::Parse(
+      "SELECT d.topic,d.shade,AVG(p.k) FROM probe p JOIN "
+      "(SELECT k,CASE WHEN k=0 THEN 'tree' ELSE 'sky' END AS topic,"
+      "CASE WHEN k=0 THEN 'green' ELSE 'blue' END AS shade FROM dim) d ON p.k=d.k "
+      "GROUP BY ROLLUP(d.topic,d.shade) ORDER BY d.topic,d.shade");
+  ASSERT_TRUE(stmt.has_value());
+  const auto bound = plan::Bind(*stmt, session->catalog(), {});
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  exec::MemoryBudget budget(std::nullopt);
+  QueryProfile profile{.root = std::make_shared<exec::ProfileNode>()};
+  auto op = exec::BuildPhysicalPlan(*bound, profile.root.get());
+  ASSERT_TRUE(op.ok()) << op.status();
+  ASSERT_EQ(Metric(*profile.root, "tuple_group_key_columns"), 2);
+
+  // A budget without a retry boundary selects the ordinary rollup. The renderer shows
+  // that plan in place of the encoded one, so inspect the displayed metrics.
+  const auto rows = exec::Drain(**op, {.pool = &budget, .budget = &budget});
+  ASSERT_TRUE(rows.ok()) << rows.status();
+  EXPECT_TRUE(FormatProfile(profile, ProfileFormat::kText).contains("tuple_group_key_fallbacks=1"));
+  EXPECT_TRUE(
+      FormatProfile(profile, ProfileFormat::kJson).contains(R"("tuple_group_key_fallbacks":1)"));
+}
+
 TEST_F(ProbeRowFilterTest, RenderingTheBoundTreeDoesNotEmitStorageEvidence) {
   const auto session = Open();
   PreviewLog preview;
