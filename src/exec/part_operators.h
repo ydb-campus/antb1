@@ -371,6 +371,11 @@ class PartGroupingSetsOperator final : public PartSink {
                            std::function<std::optional<int64_t>()> checked_decimal_rows = {});
   ~PartGroupingSetsOperator() override;
 
+  // Every key of the single root is a label from the same lookup, in dictionary order.
+  void SetRootDictionary(std::shared_ptr<GroupKeyDictionary> dictionary) {
+    dictionary_ = std::move(dictionary);
+  }
+
   [[nodiscard]] const std::shared_ptr<arrow::Schema>& output_schema() const override {
     return schema_;
   }
@@ -391,6 +396,8 @@ class PartGroupingSetsOperator final : public PartSink {
   arrow::Status Prepare();
   // Runs every part and merges it into the roots' tables, each partition in its own lane.
   arrow::Status Merge();
+  std::vector<plan::BoundColumn> RootKeys(std::size_t root) const;
+  arrow::Status DecodeRoot();
   // Decides each other set's way (reduced per partition first, or merged straight from the root)
   // and returns the first batch. A colocated rollup can build its first level while probing.
   arrow::Result<std::vector<std::size_t>> Probe();
@@ -415,6 +422,7 @@ class PartGroupingSetsOperator final : public PartSink {
   std::vector<std::vector<std::size_t>> sets_;
   std::vector<plan::GroupingCall> grouping_calls_;
   std::function<std::optional<int64_t>()> checked_decimal_rows_;
+  std::shared_ptr<GroupKeyDictionary> dictionary_;
   bool per_set_;
   GroupingSetsShape shape_;
   std::vector<std::size_t> roots_;                           // the root sets

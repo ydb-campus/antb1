@@ -1915,6 +1915,111 @@ TEST_F(SharedBuildsTest, EncodesLookupTuplesOnEitherBuildSide) {
   }
 }
 
+TEST_F(SharedBuildsTest, RollupDecodesLookupTuplesBeforeMergingAverages) {
+  const auto fact_schema =
+      arrow::schema({arrow::field("k", arrow::int64()), arrow::field("v", arrow::int64())});
+  const auto rows = arrow::RecordBatch::Make(
+      fact_schema, 8,
+      {testing::Int64s({1, 3, 4, 99, 2, 2, 3, 5}),
+       testing::Int64s({10, 60, std::nullopt, 1000, 20, 30, std::nullopt, 80})});
+  const auto facts = std::make_shared<MemoryTable>(
+      fact_schema, arrow::RecordBatchVector{rows->Slice(0, 4), rows->Slice(4)}, true);
+  const auto label_schema =
+      arrow::schema({arrow::field("k", arrow::int64()), arrow::field("topic", arrow::binary()),
+                     arrow::field("shade", arrow::binary())});
+  // Keys 1 and 2 have the same tuple across parts. The wide label has no matching fact.
+  const auto lookup = arrow::RecordBatch::Make(
+      label_schema, 6,
+      {testing::Int64s({1, 2, 3, 4, 5, 6}),
+       testing::Strings({"red", "red", "red", std::nullopt, std::nullopt, std::string(1024, 'x')}),
+       testing::Strings({std::nullopt, std::nullopt, "warm", "warm", std::nullopt, std::nullopt})});
+  const auto labels =
+      std::make_shared<MemoryTable>(label_schema, arrow::RecordBatchVector{lookup}, true);
+  plan::Catalog catalog;
+  ASSERT_TRUE(catalog.Register("events", facts).ok());
+  ASSERT_TRUE(catalog.Register("labels", labels).ok());
+  const auto build =
+      [&](std::string_view aggregate, int64_t fact_rows, int64_t label_rows, ProfileNode& profile,
+          std::string_view grouping = "ROLLUP") -> arrow::Result<std::unique_ptr<Operator>> {
+    facts->set_claimed_rows(fact_rows);
+    labels->set_claimed_rows(label_rows);
+    const auto parsed = sql::Parse(
+        std::format("SELECT d.topic,d.shade,GROUPING(d.topic,d.shade) AS flags,{} "
+                    "FROM events f JOIN labels d ON f.k=d.k GROUP BY {}(d.topic,d.shade) "
+                    "ORDER BY flags,d.topic NULLS FIRST,d.shade NULLS FIRST",
+                    aggregate, grouping));
+    if (!parsed) {
+      return arrow::Status::Invalid("failed to parse test query");
+    }
+    ARROW_ASSIGN_OR_RAISE(const auto bound, plan::Bind(*parsed, catalog, plan::BindOptions{}));
+    return BuildPhysicalPlan(bound, &profile);
+  };
+  MemoryBudget budget(std::nullopt);
+  ProfileNode encoded_profile(true);
+  auto op = build("AVG(f.v)", 10'000'000, 6, encoded_profile);
+  ASSERT_TRUE(op.ok()) << op.status();
+  const auto encoded = Drain(**op, ExecContext{});
+  ASSERT_TRUE(encoded.ok()) << encoded.status();
+  EXPECT_EQ(MetricSum(encoded_profile, "tuple_group_key_columns"), 2);
+  EXPECT_EQ(MetricSum(encoded_profile, "group_key_dictionary_values"), 5);
+  EXPECT_TRUE(HasPhysicalChoice(encoded_profile, "dictionary_group", "rollup"));
+  EXPECT_EQ(MetricSum(encoded_profile, "tuple_group_key_fallbacks"), 0);
+  // The all-NULL detail, NULL subtotal and grand total have different GROUPING bits.
+  // The red subtotal averages four non-NULL inputs, weighting the two groups 3:1.
+  const auto averages = testing::ArrayOf<arrow::DoubleBuilder, double>(
+      arrow::float64(), {80, std::nullopt, 20, 60, 80, 30, 40});
+  EXPECT_TRUE((*encoded)->column(3)->Equals(arrow::ChunkedArray(averages)));
+  EXPECT_TRUE(
+      (*encoded)->column(2)->Equals(arrow::ChunkedArray(testing::Int64s({0, 0, 0, 0, 1, 1, 3}))));
+  ProfileNode plain_profile;
+  auto plain_op = build("AVG(f.v)", 8, 6, plain_profile);
+  ASSERT_TRUE(plain_op.ok()) << plain_op.status();
+  const auto plain = Drain(**plain_op, ExecContext{});
+  ASSERT_TRUE(plain.ok()) << plain.status();
+  EXPECT_EQ(MetricSum(plain_profile, "tuple_group_key_columns"), 0);
+  EXPECT_TRUE((*encoded)->Equals(**plain));
+
+  // A bounded caller without a retry boundary takes the ordinary plan. A later execution
+  // can encode again and must release its dictionary when it closes.
+  {
+    const auto disabled = Drain(**op, {.pool = &budget, .budget = &budget});
+    ASSERT_TRUE(disabled.ok()) << disabled.status();
+    EXPECT_TRUE((*disabled)->Equals(**plain));
+    EXPECT_EQ(MetricSum(encoded_profile, "tuple_group_key_fallbacks"), 1);
+  }
+  EXPECT_EQ(budget.bytes_allocated(), 0);
+  {
+    std::atomic<bool> used{false};
+    const auto reopened =
+        Drain(**op, {.pool = &budget, .budget = &budget, .encoded_lookup_used = &used});
+    ASSERT_TRUE(reopened.ok()) << reopened.status();
+    EXPECT_TRUE(used.load());
+    EXPECT_TRUE((*reopened)->Equals(**plain));
+    EXPECT_EQ(MetricSum(encoded_profile, "tuple_group_key_fallbacks"), 1);
+  }
+  EXPECT_EQ(budget.bytes_allocated(), 0);
+
+  for (const auto* aggregate : {"COUNT(d.topic)", "COUNT(DISTINCT f.v)"}) {
+    ProfileNode skipped;
+    auto other = build(aggregate, 10'000'000, 6, skipped);
+    ASSERT_TRUE(other.ok()) << other.status();
+    EXPECT_EQ(MetricSum(skipped, "tuple_group_key_columns"), 0);
+  }
+  ProfileNode cube_profile;
+  auto cube = build("AVG(f.v)", 10'000'000, 6, cube_profile, "CUBE");
+  ASSERT_TRUE(cube.ok()) << cube.status();
+  EXPECT_EQ(MetricSum(cube_profile, "tuple_group_key_columns"), 0);
+
+  // The sampled width at this lookup size exceeds the dictionary cap. Retry before output.
+  ProfileNode fallback_profile;
+  auto capped = build("AVG(f.v)", 10'000'000, 1'000'000, fallback_profile);
+  ASSERT_TRUE(capped.ok()) << capped.status();
+  const auto replayed = Drain(**capped, ExecContext{});
+  ASSERT_TRUE(replayed.ok()) << replayed.status();
+  EXPECT_EQ(MetricSum(fallback_profile, "tuple_group_key_fallbacks"), 1);
+  EXPECT_TRUE((*replayed)->Equals(**plain));
+}
+
 TEST_F(SharedBuildsTest, CountOverExceptSharesEncodedLookupTuples) {
   const auto labels_schema =
       arrow::schema({arrow::field("k", arrow::int64()), arrow::field("topic", arrow::binary()),

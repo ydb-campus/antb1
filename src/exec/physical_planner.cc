@@ -481,11 +481,17 @@ struct DictionaryGroupKey {
   bool last_lookup = false;
 };
 
+enum class DictionaryMode { kScalar, kAllowTuple, kRollup };
+
 // Encode a lookup payload used only as a group key. Interning on the build preserves equality
 // across join keys with the same label, and the join still probes with its original key.
-std::optional<DictionaryGroupKey> FindDictionaryGroupKey(
-    const plan::GroupAggregateNode& group, const plan::ScanNode& fact, const plan::JoinNode& lookup,
-    std::span<const int> other_reads, bool allow_tuples, int probe_offset, ProfileNode* slot) {
+std::optional<DictionaryGroupKey> FindDictionaryGroupKey(std::span<const plan::BoundColumn> keys,
+                                                         const plan::ScanNode& fact,
+                                                         const plan::JoinNode& lookup,
+                                                         std::span<const int> other_reads,
+                                                         DictionaryMode mode, int probe_offset,
+                                                         ProfileNode* slot) {
+  const bool allow_tuples = mode != DictionaryMode::kScalar;
   const auto reject = [&](std::string_view reason, int64_t key = -1) {
     TraceChoice(slot, "physical", "dictionary_key", plan::TraceOutcome::kRejected, reason,
                 {{"probe_offset", probe_offset},
@@ -536,8 +542,8 @@ std::optional<DictionaryGroupKey> FindDictionaryGroupKey(
   const auto& join_key = lookup.keys.front();
   const int build_key = (build_left ? join_key.left : join_key.right).index;
   std::optional<DictionaryGroupKey> result;
-  for (std::size_t i = 0; i < group.keys.size(); ++i) {
-    const auto& key = group.keys[i];
+  for (std::size_t i = 0; i < keys.size(); ++i) {
+    const auto& key = keys[i];
     const auto field = std::ranges::find(build_ids, key.id);
     if (key.type != plan::LogicalType::kVarchar || key.id == plan::kNoColumnId ||
         field == build_ids.end()) {
@@ -578,6 +584,12 @@ std::optional<DictionaryGroupKey> FindDictionaryGroupKey(
   if (!result) {
     return reject("no_lookup_label");
   }
+  if (mode == DictionaryMode::kRollup) {
+    if (result->tuple_group_columns.size() != keys.size()) {
+      return reject("incomplete_tuple");
+    }
+    result->lookup_rows = rows;
+  }
   TraceChoice(slot, "physical", "dictionary_key", plan::TraceOutcome::kApplied,
               result->tuple_group_columns.empty() ? "label" : "tuple",
               {{"lookup_rows", *rows},
@@ -590,6 +602,40 @@ std::optional<DictionaryGroupKey> FindDictionaryGroupKey(
                {"tuple_columns", result->tuple_group_columns.size()}});
   result->dictionary = std::make_shared<GroupKeyDictionary>();
   return result;
+}
+
+// A rollup needs a single dictionary for the complete finest key. The direct inner join
+// ensures that no unmatched row can introduce a second representation of an all-NULL tuple.
+std::vector<DictionaryGroupKey> RollupLookup(const plan::GroupingSetsNode& node,
+                                             const plan::ScanNode& fact, ProfileNode* slot) {
+  const auto* join = std::get_if<plan::JoinNode>(node.input.get());
+  // A nested family has at most one distinct set of each size. Leave longer lists (including
+  // large cubes and duplicate-heavy rollups) to the usual shape analysis at Open.
+  if (join == nullptr || join->kind != plan::JoinKind::kInner || join->keys.size() != 1 ||
+      !join->residual.empty() || node.keys.size() < 2 || node.sets.size() < 3 ||
+      node.sets.size() > node.keys.size() + 1 || !MergesExactly(node.keys, node.aggregates)) {
+    return {};
+  }
+  std::vector<int> reads;
+  for (const auto& call : node.aggregates) {
+    if (call.arg) {
+      reads.push_back(call.arg->index);
+    }
+  }
+  auto key = FindDictionaryGroupKey(node.keys, fact, *join, reads, DictionaryMode::kRollup,
+                                    /*probe_offset=*/0, slot);
+  if (!key) {
+    return {};
+  }
+  const auto shape = PlanGroupingSets(node.sets, true);
+  if (shape.rollup.empty() || shape.sets[shape.rollup.front().parent].size() != node.keys.size()) {
+    TraceChoice(slot, "physical", "dictionary_group", plan::TraceOutcome::kRejected,
+                "requires_rollup");
+    return {};
+  }
+  TraceChoice(slot, "physical", "dictionary_group", plan::TraceOutcome::kApplied, "rollup",
+              {{"tuple_columns", node.keys.size()}});
+  return {std::move(*key)};
 }
 
 struct SetInputPipeline {
@@ -766,8 +812,9 @@ std::vector<DictionaryGroupKey> FindDictionaryGroupKeys(const plan::GroupAggrega
                    {"residuals", join->residual.size()}});
       break;
     }
+    const auto mode = allow_tuples ? DictionaryMode::kAllowTuple : DictionaryMode::kScalar;
     if (auto key =
-            FindDictionaryGroupKey(group, fact, *join, reads, allow_tuples, probe_offset, slot)) {
+            FindDictionaryGroupKey(group.keys, fact, *join, reads, mode, probe_offset, slot)) {
       if (!key->tuple_build_columns.empty()) {
         tuples.push_back(std::move(*key));
       } else {
@@ -3892,8 +3939,15 @@ struct Builder {
   // ROLLUP, CUBE and GROUPING SETS (ADR 0038): over a part pipeline, every root set grouped per
   // part and merged in part order, the other sets merged from them; otherwise serially.
   OperatorResult operator()(const plan::GroupingSetsNode& node) const {
+    return GroupingSets(node, !part && late == nullptr && builds == nullptr && above == nullptr &&
+                                  top_n == nullptr);
+  }
+  OperatorResult GroupingSets(const plan::GroupingSetsNode& node, bool allow_tuple) const {
     if (const plan::ScanNode* scan = PipelineScan(node.input, false, slot)) {
-      ARROW_ASSIGN_OR_RAISE(Parts parts, PartsOf(node.input, *scan, slot));
+      const auto keys =
+          allow_tuple ? RollupLookup(node, *scan, slot) : std::vector<DictionaryGroupKey>{};
+      ARROW_ASSIGN_OR_RAISE(Parts parts,
+                            PartsOf(node.input, *scan, slot, nullptr, nullptr, std::nullopt, keys));
       ARROW_ASSIGN_OR_RAISE(auto sample, parts.pipeline(0));
       const int width = sample->output_schema()->num_fields();
       // Filters and projections cannot expand the scan. Neither can a probing semi/anti/mark
@@ -3922,11 +3976,25 @@ struct Builder {
         return bound;
       };
       Name("PartGroupingSets");
-      return WithBuilds(
-          std::make_unique<PartGroupingSetsOperator>(
-              std::move(parts.pipeline), parts.count, width, node.keys, node.sets, node.aggregates,
-              node.grouping, /*per_set=*/false, std::move(row_bound)),
-          parts.builds, slot);
+      auto op = std::make_unique<PartGroupingSetsOperator>(
+          std::move(parts.pipeline), parts.count, width, node.keys, node.sets, node.aggregates,
+          node.grouping, /*per_set=*/false, std::move(row_bound));
+      if (keys.empty()) {
+        return WithBuilds(std::move(op), parts.builds, slot);
+      }
+      if (slot != nullptr) {
+        slot->Max("tuple_group_key_columns", MetricUnit::kCount, Narrow<int64_t>(node.keys.size()));
+        slot->Max("tuple_group_key_dictionaries", MetricUnit::kCount, 1);
+      }
+      op->SetRootDictionary(keys.front().dictionary);
+      auto fallback =
+          [logical = std::make_shared<const plan::LogicalNode>(node)](ProfileNode* fallback_slot) {
+            return Profiled(Builder{.slot = fallback_slot}.GroupingSets(
+                                std::get<plan::GroupingSetsNode>(*logical), /*allow_tuple=*/false),
+                            logical, fallback_slot);
+          };
+      return std::make_unique<WithEncodedLookup>(WithBuilds(std::move(op), parts.builds, slot),
+                                                 keys.front().dictionary, std::move(fallback));
     }
     Name("GroupingSets");
     ARROW_ASSIGN_OR_RAISE(auto input, Build(node.input, std::nullopt, Input()));

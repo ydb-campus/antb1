@@ -344,6 +344,14 @@ class WithEncodedLookup final : public Operator {
                     Fallback fallback)
       : encoded_(std::move(encoded)), cache_(std::move(cache)), fallback_(std::move(fallback)) {}
 
+  // A rollup keeps the dictionary until it has expanded the merged root. It needs no replay
+  // cache and cannot promise a partitioning on any one of the decoded columns.
+  WithEncodedLookup(std::unique_ptr<Operator> encoded,
+                    std::shared_ptr<GroupKeyDictionary> dictionary, Fallback fallback)
+      : encoded_(std::move(encoded)),
+        dictionary_(std::move(dictionary)),
+        fallback_(std::move(fallback)) {}
+
   const std::shared_ptr<arrow::Schema>& output_schema() const override {
     return encoded_->output_schema();
   }
@@ -356,10 +364,13 @@ class WithEncodedLookup final : public Operator {
     if (ctx.budget != nullptr && ctx.encoded_lookup_used == nullptr) {
       return OpenFallback(ctx, "disabled");
     }
+    if (dictionary_ != nullptr && ctx.encoded_lookup_used != nullptr) {
+      ctx.encoded_lookup_used->store(true, std::memory_order_relaxed);
+    }
     retry_ = ctx;
     active_ = encoded_.get();
     auto status = KeyTableNoBadAlloc([&] { return active_->Open(ctx); });
-    if (status.IsOutOfMemory() && cache_->out_of_memory) {
+    if (status.IsOutOfMemory() && cache_ != nullptr && cache_->out_of_memory) {
       return OpenFallback(ctx, "cache_open_oom");
     }
     TraceChoice(profile(), "runtime", "encoded_lookup",
@@ -373,9 +384,11 @@ class WithEncodedLookup final : public Operator {
       return arrow::Status::Invalid("encoded lookup plan is not open");
     }
     auto result = active_->Next();
-    if (result.status().IsOutOfMemory() && cache_->out_of_memory && retry_) {
+    // Both the build and root expansion run in the rollup's first Next().
+    if (result.status().IsOutOfMemory() && retry_ &&
+        (dictionary_ != nullptr || cache_->out_of_memory)) {
       auto ctx = *retry_;
-      ARROW_RETURN_NOT_OK(OpenFallback(ctx, "cache_read_oom"));
+      ARROW_RETURN_NOT_OK(OpenFallback(ctx, dictionary_ ? "rollup_oom" : "cache_read_oom"));
       return active_->Next();
     }
     retry_.reset();
@@ -388,8 +401,13 @@ class WithEncodedLookup final : public Operator {
       status = active_->Close();
       active_ = nullptr;
     }
-    cache_->ReleaseBatches();
-    cache_->out_of_memory = false;
+    if (dictionary_) {
+      dictionary_->tuple_values.clear();
+      dictionary_->encoding_failed = false;
+    } else {
+      cache_->ReleaseBatches();
+      cache_->out_of_memory = false;
+    }
     retry_.reset();
     return status;
   }
@@ -414,6 +432,9 @@ class WithEncodedLookup final : public Operator {
       }
       if (profile() != nullptr) {
         profile()->set_fallback_plan(fallback_profile_, reason);
+        if (dictionary_ != nullptr) {
+          profile()->AddNoThrow("tuple_group_key_fallbacks", MetricUnit::kCount, 1);
+        }
       }
       active_ = independent_.get();
       return active_->Open(ctx);
@@ -422,6 +443,7 @@ class WithEncodedLookup final : public Operator {
 
   std::unique_ptr<Operator> encoded_;
   std::shared_ptr<EncodedLookupCache> cache_;
+  std::shared_ptr<GroupKeyDictionary> dictionary_;
   Fallback fallback_;
   std::unique_ptr<Operator> independent_;
   Operator* active_ = nullptr;
