@@ -3906,6 +3906,75 @@ plan::LogicalPlan NestedWithGroupedBuild(plan::LogicalPlan plan) {
   return plan;
 }
 
+TEST_F(SharedBuildsTest, ReplacesOnlyOptionalMembershipAfterProvingParallelReaders) {
+  constexpr std::string_view kQuery =
+      "WITH totals AS (SELECT t.k, t.v, COUNT(*) AS hits FROM t "
+      "JOIN t x ON t.v = x.v GROUP BY t.k, t.v) "
+      "SELECT d.label, a.hits FROM totals a JOIN d ON a.k = d.k "
+      "WHERE d.active = 1 AND a.v >= (SELECT MAX(b.v) FROM totals b WHERE b.k = a.k) "
+      "ORDER BY d.label, a.hits LIMIT 8";
+  const auto parsed = sql::Parse(kQuery);
+  ASSERT_TRUE(parsed.has_value());
+  for (const int key : {0, 9}) {
+    SCOPED_TRACE(key);
+    auto fact = KeyedTable();
+    fact->set_claimed_rows(12'000'000);
+    const auto schema =
+        arrow::schema({arrow::field("k", arrow::int64()), arrow::field("active", arrow::int64()),
+                       arrow::field("label", arrow::int64())});
+    const auto labels = testing::Int64s({1, 2, 3, 4, 5, 6, 7, 8});
+    const auto batch = arrow::RecordBatch::Make(
+        schema, 8, {testing::Int64s({key, 1, 2, 3, 4, 5, 6, 7}), labels, labels});
+    auto dimension =
+        std::make_shared<MemoryTable>(schema, arrow::RecordBatchVector{batch}, /*split=*/true);
+    plan::Catalog catalog;
+    ASSERT_TRUE(catalog.Register("t", fact).ok());
+    ASSERT_TRUE(catalog.Register("d", dimension).ok());
+    struct Decisions final : plan::PlannerTraceSink {
+      bool cheaper = false;
+      std::string action;
+      void OnEvent(const plan::TraceEvent& event) override {
+        if (event.phase == "unnest" && event.rule == "key_restriction") {
+          action = event.reason;
+        }
+        cheaper |= event.phase == "physical" && event.rule == "key_restriction" &&
+                   event.reason == "cheaper_domain";
+      }
+    };
+    Decisions sink;
+    plan::PlannerTrace trace(sink, {.rule = "key_restriction"});
+    trace.Start();
+    const auto optimized = plan::BindAndOptimize(*parsed, catalog, {.trace = &trace});
+    ASSERT_TRUE(optimized.ok()) << optimized.status();
+    ASSERT_EQ(sink.action, "clone_outer");
+    const auto candidate = NestedWithGroupedBuild(*optimized);
+    auto independent = candidate;
+    independent.shared_subplans = {.disabled = true,
+                                   .read = std::make_shared<std::atomic<bool>>(false)};
+    MemoryBudget budget(std::nullopt);
+    ProfileNode control;
+    const auto expected = RunPeriods(independent, control, budget);
+    ASSERT_TRUE(expected.ok()) << expected.status();
+    ASSERT_EQ((*expected)->num_rows(), key == 0 ? 1 : 0);
+
+    ProfileNode profile(true);
+    auto op = BuildPhysicalPlan(candidate, &profile, &trace);
+    trace.Finish(op.ok());
+    ASSERT_TRUE(op.ok()) << op.status();
+    EXPECT_EQ(profile.name(), "ParallelSharedReaders") << plan::Explain(candidate);
+    EXPECT_TRUE(sink.cheaper) << plan::Explain(candidate);
+    ExecContext ctx{.pool = &budget, .batch_size = 1, .budget = &budget};
+    const auto actual = Drain(**op, ctx);
+    ASSERT_TRUE(actual.ok()) << actual.status();
+    EXPECT_TRUE((*expected)->Equals(**actual));
+    EXPECT_EQ(MetricSum(profile, "shared_fallbacks"), key == 0 ? 0 : 1);
+    if (key != 0) {
+      ASSERT_NE(profile.choices(), nullptr);
+      EXPECT_EQ(profile.choices()->retry_reason, "empty_key_restriction");
+    }
+  }
+}
+
 TEST_F(SharedBuildsTest, NestedShareRetriesWhenTheParallelDecimalBoundFails) {
   const auto schema = arrow::schema(
       {arrow::field("k", arrow::int64()), arrow::field("v", arrow::decimal64(18, 0))});
@@ -4094,6 +4163,7 @@ TEST_F(SharedBuildsTest, NestedReuseLooksThroughTheFilterAboveTheOrderedInnerJoi
   EXPECT_FALSE(groups.front().joined_input);
   EXPECT_EQ(groups.front().members.size(), 3U);
   EXPECT_EQ(groups.front().parallel_decimal_columns, std::vector<int>{});
+  EXPECT_EQ(groups.front().parallel_restriction, nullptr);  // Explicit IN must remain exact.
 
   auto independent = right;
   independent.shared_subplans = {.disabled = true,

@@ -1961,10 +1961,13 @@ std::optional<SharedSubPlan> SharedTopNBuild(const LogicalPlan& plan, const Orig
       dependency.parallel_decimal_columns = ParallelAggregateColumns(
           *aggregate, dependency, Narrow<std::size_t>(reader - dependency.members.begin()));
       if (grouped_build) {
-        // Keep the final probe partitioned on its original scan. Only split the
-        // shared aggregate, leaving both consumers' join pipelines intact.
+        // Keep the final probe partitioned on its original scan. Once the
+        // three readers match, an optional membership build can be reduced.
         if (!dependency.parallel_decimal_columns) {
           return reject("unsafe_parallel_merge");
+        }
+        if (semi->outer_key_restriction) {
+          dependency.parallel_restriction = aggregate->input;
         }
         report(TraceOutcome::kApplied, "parallel_readers", &dependency);
         return std::nullopt;

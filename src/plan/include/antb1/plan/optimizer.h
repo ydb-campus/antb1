@@ -16,6 +16,10 @@ bool CanEvaluateOnUnmatchedRow(const Expr& expr, const LogicalNodePtr& input);
 // Refresh column demand for a producer whose full logical output will be materialized.
 LogicalNodePtr PruneForMaterialization(const LogicalNodePtr& producer);
 
+// For an optimizer-generated restriction, find a cheaper source covering all outer
+// keys. Call only when extra groups are safe or the original readers can be retried.
+LogicalNodePtr CheaperKeyRestriction(const JoinNode& semi, PlannerTrace* trace = nullptr);
+
 // Moving a grouped filter can change which qualifying rows share one join-output batch.
 class GroupFilterContext {
  public:

@@ -68,6 +68,8 @@ class SharedBuildsOperator final : public Operator {
   // The deferred-dimension guard can retry this run with independent groups after dropping
   // the entire consumer and its retained output. PF5 may already have made that switch.
   [[nodiscard]] bool UsedCombinedDomains() const;
+  // An empty guarded membership reduction may have skipped an original scan.
+  void RequireNonemptyResult() { require_nonempty_result_ = true; }
   // The enclosing guard records a rejected batch's reason on its retry edge after Close.
   [[nodiscard]] std::string_view guard_refusal() const { return guard_refusal_; }
 
@@ -90,6 +92,7 @@ class SharedBuildsOperator final : public Operator {
   ProfileNode* fallback_profile_ = nullptr;
   std::string_view guard_refusal_;
   bool use_fallback_ = false;
+  bool require_nonempty_result_ = false;
   bool retry_if_empty_ = false;
 };
 

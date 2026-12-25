@@ -328,6 +328,91 @@ LogicalNodePtr DomainBase(const LogicalNodePtr& outer, const std::set<ColumnId>&
   return node;
 }
 
+// A binding that survived an inner join has a witness on either side of
+// each equality. Follow those witnesses through aliases, keeping a whole
+// tuple on one input. Mixing columns from separate scans would invent pairs.
+struct RestrictionSource {
+  std::optional<int64_t> probe_rows;
+  int64_t rows;
+  LogicalNodePtr input;
+  std::vector<JoinKey> keys;
+
+  // Decline the entire substitution if a discarded branch could raise an
+  // expression error. Aggregates also stay visible for sharing discovery.
+  bool Visit(const LogicalNodePtr& node, std::vector<JoinKey> mapped, bool crossed_join) {
+    if (const auto* project = std::get_if<ProjectNode>(node.get())) {
+      for (auto& key : mapped) {
+        const auto at = std::ranges::find(project->ids, key.right.id);
+        if (at == project->ids.end()) {
+          // A sibling owns this key. Still validate the discarded subtree.
+          return Visit(project->input, {}, crossed_join);
+        }
+        const auto i = Narrow<std::size_t>(at - project->ids.begin());
+        if ((!project->constants.empty() && project->constants[i]) ||
+            project->columns[i].type != key.right.type) {
+          return false;
+        }
+        key.right = project->columns[i];
+      }
+      return Visit(project->input, std::move(mapped), crossed_join);
+    }
+    if (const auto* join = std::get_if<JoinNode>(node.get())) {
+      if (join->kind != JoinKind::kInner || join->keys.empty() || !join->residual.empty() ||
+          join->verify_dimension_business_field ||
+          std::ranges::any_of(join->keys, &JoinKey::null_equal)) {
+        return false;
+      }
+      auto left = mapped;
+      for (const auto& equality : join->keys) {
+        for (auto& key : left) {
+          if (key.right.id == equality.right.id) {
+            key.right = equality.left;
+          }
+        }
+        for (auto& key : mapped) {
+          if (key.right.id == equality.left.id) {
+            key.right = equality.right;
+          }
+        }
+      }
+      return Visit(join->left, std::move(left), true) &&
+             Visit(join->right, std::move(mapped), true);
+    }
+    // Keep filters attached. Cap the entire scan against the probe, then
+    // compare the estimated membership builds after filtering.
+    const LogicalNode* leaf = node.get();
+    while (const auto* filter = std::get_if<FilterNode>(leaf)) {
+      if (!std::ranges::all_of(filter->predicates, CanSkipPredicate)) {
+        return false;
+      }
+      leaf = filter->input.get();
+    }
+    const auto* scan = std::get_if<ScanNode>(leaf);
+    if (!scan || !scan->table) {
+      return false;
+    }
+    const auto count = scan->table->exact_row_count();
+    if (!crossed_join || mapped.empty() || !RestrictionIsWorth(count, probe_rows)) {
+      return true;
+    }
+    for (auto& key : mapped) {
+      const auto at = std::ranges::find(scan->ids, key.right.id);
+      if (at == scan->ids.end() || key.right.type != key.left.type) {
+        return true;
+      }
+      key.right.index = Narrow<int>(at - scan->ids.begin());
+    }
+    const int64_t kept = RowEstimates{}.FilteredScanRows(*node, *count);
+    if (kept <= 0 || kept >= rows) {
+      return true;
+    }
+    rows = kept;
+    input = node;
+    keys = std::move(mapped);
+    return true;
+  }
+};
+
 // ADR 0023's **semi-join reduction**: `input` restricted to the rows whose correlated key the outer
 // side binds, or `input` itself where the gate refuses or the pass cannot name a key.
 //
@@ -343,9 +428,10 @@ LogicalNodePtr DomainBase(const LogicalNodePtr& outer, const std::set<ColumnId>&
 // only its preserved input's columns, so the
 // grouping above it reads exactly what it read before.
 //
-// The domain is a **clone** of the outer side, not the outer side: a plan is a tree, and the same
+// The domain starts as a **clone** of the outer side: a plan is a tree, and the same
 // node under both the join and this restriction is a column defined twice, which aborts
-// (CloneWithFreshIds). So the outer side is computed twice, which the measurement includes.
+// (CloneWithFreshIds). An equivalent key on a smaller scan can replace the cloned join when
+// evaluating extra groups is safe. The original join above still decides which groups survive.
 //
 // It removes only rows whose group no outer row reads, so no surviving group's value moves; and the
 // join above matches each outer row to at most one group, so no row count above it moves either.
@@ -355,7 +441,8 @@ LogicalNodePtr RestrictToTheOuterKeys(LogicalNodePtr input, const DependentJoinN
                                       const std::map<ColumnId, BoundColumn>& described,
                                       JoinBack join_back, ColumnId& last_id,
                                       int64_t build_side_ratio, PlannerTrace* trace,
-                                      const LogicalNodePtr& origin) {
+                                      const LogicalNodePtr& origin,
+                                      bool allow_extra_groups = false) {
   const auto restriction = [&](TraceOutcome outcome, std::string_view reason,
                                int64_t outer_rows = -1, int64_t inner_rows = -1) {
     if (trace != nullptr && trace->WantsDecision("key_restriction")) {
@@ -461,19 +548,28 @@ LogicalNodePtr RestrictToTheOuterKeys(LogicalNodePtr input, const DependentJoinN
     restriction(TraceOutcome::kRejected, "no_keys");
     return input;
   }
-  restriction(TraceOutcome::kApplied, base == join.left ? "clone_outer" : "clone_base",
-              outer_rows.value_or(-1), inner_rows.value_or(-1));
   const std::optional<int64_t> rows = EstimateRows(*input, trace);
   const BuildSide build =
       ChooseBuildSide(rows, EstimateRows(*domain, trace), build_side_ratio, trace);
-  return Make(JoinNode{.kind = JoinKind::kSemi,
-                       .left = std::move(input),
-                       .right = domain,
-                       .keys = std::move(keys),
-                       .residual = {},
-                       .build = build,
-                       .estimate = rows,  // a semi join keeps a subset of its probe
-                       .span = join.span});
+  JoinNode semi{.kind = JoinKind::kSemi,
+                .left = std::move(input),
+                .right = domain,
+                .keys = std::move(keys),
+                .residual = {},
+                .build = build,
+                .estimate = rows,  // a semi join keeps a subset of its probe
+                .span = join.span,
+                .outer_key_restriction = base == join.left && join_back == JoinBack::kInner};
+  if (allow_extra_groups) {
+    if (auto cheaper = CheaperKeyRestriction(semi)) {
+      restriction(TraceOutcome::kApplied, "cheaper_domain", outer_rows.value_or(-1),
+                  inner_rows.value_or(-1));
+      return cheaper;
+    }
+  }
+  restriction(TraceOutcome::kApplied, base == join.left ? "clone_outer" : "clone_base",
+              outer_rows.value_or(-1), inner_rows.value_or(-1));
+  return Make(std::move(semi));
 }
 
 // ---- the rule table (ADR 0041's decisions 16 to 18) ----
@@ -4474,6 +4570,25 @@ bool CanSkipEmptyScalarItem(const Step& step) {
   return step.role != Role::kJoin;
 }
 
+// An empty membership build can skip its probe. A nonempty superset can
+// expose a checked argument or nested expression on that probe. Without
+// a retry, keep both keys and per-group state fixed width.
+bool CanAdmitExtraGroups(const GroupAggregateNode& group, const LogicalNodePtr& probe,
+                         const Spine& spine) {
+  const auto variable_key = [](const BoundColumn& key) {
+    return key.type == LogicalType::kVarchar;
+  };
+  const auto unsafe = [](const AggregateCall& call) {
+    return CanFailOnGroup(call) || OrderSensitiveAggregate(call) ||
+           call.kind == AggKind::kSingleValue || call.kind == AggKind::kCountDistinct ||
+           call.type == LogicalType::kVarchar;
+  };
+  return std::ranges::none_of(group.keys, variable_key) &&
+         std::ranges::none_of(group.aggregates, unsafe) &&
+         std::ranges::all_of(spine.steps, CanSkipEmptyScalarItem) &&
+         FirstUnsafeInnerNode(probe, /*guarded=*/true) == nullptr;
+}
+
 bool CanCloneGroupedProbe(const LogicalNodePtr& probe) {
   const auto* group = std::get_if<GroupAggregateNode>(probe.get());
   if (group == nullptr) {
@@ -4843,10 +4958,12 @@ arrow::Result<Rewritten> ValueJoin(const Correlation& correlation, const Spine& 
         if (!restricted && !prefilter) {
           // A group over one scan and its local filters and maps has no earlier reduction to copy.
           if (!correlation.in_nested_scalar_build || CanCloneGroupedProbe(join.left)) {
+            const bool allow_extra_groups = join_back == JoinBack::kInner && !guarded && !having &&
+                                            !outer_maps && CanAdmitExtraGroups(node, right, spine);
             right = RestrictToTheOuterKeys(std::move(right), join, equivalent,
                                            representatives.null_equal, described, join_back,
                                            last_id, correlation.build_side_ratio, correlation.trace,
-                                           correlation.origin);
+                                           correlation.origin, allow_extra_groups);
           } else {
             correlation.Record("key_restriction", TraceOutcome::kSkipped,
                                "avoid_nested_probe_clone");
@@ -9053,6 +9170,34 @@ class Walker {
   bool replaying_probe_ = false;
 };
 }  // namespace
+
+LogicalNodePtr CheaperKeyRestriction(const JoinNode& semi, PlannerTrace* trace) {
+  if (!semi.outer_key_restriction || semi.kind != JoinKind::kSemi ||
+      semi.build != BuildSide::kRight || semi.keys.empty() || !semi.residual.empty() ||
+      std::ranges::any_of(semi.keys, &JoinKey::null_equal)) {
+    return nullptr;
+  }
+  const auto rows = EstimateRows(*semi.right);
+  if (!rows || *rows <= 0) {
+    return nullptr;
+  }
+  RestrictionSource source{.probe_rows = semi.estimate, .rows = *rows};
+  if (!source.Visit(semi.right, semi.keys, false) || !source.input) {
+    return nullptr;
+  }
+  if (trace != nullptr) {
+    trace->Decision("physical", "key_restriction", TraceOutcome::kApplied, "cheaper_domain",
+                    {{"node_id", trace->NodeId(semi.right)},
+                     {"keys", semi.keys.size()},
+                     {"outer_rows", *rows},
+                     {"lookup_rows", source.rows}});
+  }
+  auto filtered = semi;
+  filtered.right = std::move(source.input);
+  filtered.keys = std::move(source.keys);
+  filtered.outer_key_restriction = false;
+  return Make(std::move(filtered));
+}
 
 EmptyValue EmptyValueOf(const AggregateCall& call) {
   switch (call.kind) {

@@ -541,6 +541,16 @@ If the check fails, the runtime trace records `decimal_bound` and the guard retr
 with serial readers. When only the readers were parallelized, the retry keeps the shared
 aggregate and any uniqueness check needed to bound its size.
 
+For an optional semi join inserted during decorrelation, the planner can build the membership
+set from a smaller scan. It follows aliases and inner join equalities until it finds one scan
+covering every key in the tuple. The full scan must be at most a quarter of the probe input
+and its filtered estimate must beat the cloned join. The scan keeps its filters and may admit
+extra keys. The original joins still decide which groups contribute to the answer. The planner
+checks for fixed-size group state and safe evaluation on a previously skipped probe. With
+guarded parallel readers it can also apply the rule after sharing is established. An error
+or empty result then retries the original membership build with serial readers. Explicit
+SQL membership tests keep their exact inputs.
+
 **Skipping parts.** The physical planner reads only the parts a pipeline's WHERE can match: for each part it asks
 `plan::Table::part_stats` (for Parquet, the row group's column chunk statistics from the footer: exact min, max and
 NULL count of integer-valued columns, including a DATE read from day numbers, but not HUGEINT, whose decimal

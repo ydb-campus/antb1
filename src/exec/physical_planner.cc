@@ -5434,6 +5434,22 @@ OperatorResult BuildUnconditionalPlan(const plan::LogicalPlan& plan, ProfileNode
   for (std::size_t i = 0; i < shared.size(); ++i) {
     shared[i].table->set_shared_id(i + 1);
   }
+  // Only the membership reader checked by the ordered Top-N proof may
+  // admit extra groups here. The retry uses the original serial readers.
+  bool reduced_domain = false;
+  if (guard == SharedPlanGuard::kParallelReaders) {
+    for (const auto& group : groups) {
+      const auto& restriction = group.parallel_restriction;
+      if (!restriction || replacements.contains(restriction.get())) {
+        continue;
+      }
+      const auto candidate = Substituted(restriction, replacements);
+      if (auto cheaper = plan::CheaperKeyRestriction(std::get<plan::JoinNode>(*candidate), trace)) {
+        replacements.emplace(restriction.get(), std::move(cheaper));
+        reduced_domain = true;
+      }
+    }
+  }
   auto root_node = replacements.empty() ? plan.root : Substituted(plan.root, replacements);
   ARROW_RETURN_NOT_OK(
       steps.Pause(3, "shared_producers", root_node,
@@ -5485,6 +5501,9 @@ OperatorResult BuildUnconditionalPlan(const plan::LogicalPlan& plan, ProfileNode
   }
   auto builds = std::make_unique<SharedBuildsOperator>(
       std::move(root), std::move(shared), std::move(fallback), std::move(window_fallback));
+  if (reduced_domain) {
+    builds->RequireNonemptyResult();
+  }
   // `shared` and `shared_rows` stay on this node. The producer tree is parked beside it and each
   // consumer scan points at that tree, so EXPLAIN can draw it once under the first scan.
   builds->set_profile(profile);
