@@ -31,9 +31,9 @@
 // kJoinPartitions partitions by the hash of their keys (KeyHashes modulo kJoinPartitions, the
 // GROUP BY rule), with one Take per column. The consumer thread adds the parts to a
 // JoinTableBuilder in any order; the builder hands them to the partitions in part order
-// (PartitionLanes), so every partition lists its rows in (part, row) order. Finish then builds the
-// partitions' tables in parallel. Every decision depends on the data only, never on the number of
-// threads or the order in which parts arrive: the finished table is the same.
+// (PartitionLanes), so every partition lists its rows in (part, row) order. Finish can divide
+// the direct index by key range instead, visiting parts in that same order. The finished table
+// is independent of the number of threads and the order in which parts arrive.
 //
 // Layouts. The rows of a key are always contiguous in rows() and in (part, row) order.
 // - Direct, for one SMALLINT, INTEGER, BIGINT, USMALLINT, DATE or TIMESTAMP key whose values span
@@ -433,7 +433,14 @@ class JoinTable {
   arrow::Status Build(std::span<const std::shared_ptr<const JoinBuildPart>> parts,
                       const Segments& segments, int64_t min_key, int64_t max_key,
                       arrow::internal::Executor* executor, ProfileNode* profile);
-  arrow::Status BuildDirect(const Segments& segments, arrow::internal::Executor* executor);
+  arrow::Status InitializeStorage(std::size_t rows, std::size_t offsets,
+                                  arrow::internal::Executor* executor);
+  // Width of one lane's key range, or zero to keep using the hash partitions.
+  [[nodiscard]] std::uint64_t DirectRangeWidth(
+      std::span<const std::shared_ptr<const JoinBuildPart>> parts, std::size_t rows) const;
+  arrow::Status BuildDirect(std::span<const std::shared_ptr<const JoinBuildPart>> parts,
+                            const Segments& segments, std::uint64_t range_width,
+                            arrow::internal::Executor* executor);
   arrow::Status BuildHashed(const Segments& segments, arrow::internal::Executor* executor);
   // The directory of partition `partition` from its runs, its rows going to rows_[first, ...);
   // sets `repeats` when a key has several rows.
@@ -491,7 +498,17 @@ class JoinTable {
   std::vector<std::shared_ptr<arrow::RecordBatch>> chunks_;
   std::vector<std::shared_ptr<arrow::RecordBatch>> null_chunks_;  // not indexed by any JoinRowRef
   std::vector<KeyView> chunk_keys_;  // chunk c's keys at [c * keys, (c + 1) * keys)
-  std::vector<JoinRowRef> rows_;
+  // InitializeStorage constructs disjoint slices of these allocations. Both element types
+  // are trivially destructible, so even a failed submission only needs to free the storage.
+  struct ReleaseStorage {
+    std::size_t count;
+    template <class T>
+    void operator()(T* data) const noexcept;
+  };
+  template <class T>
+  using Storage = std::unique_ptr<T, ReleaseStorage>;
+  Storage<JoinRowRef> rows_storage_;
+  std::span<JoinRowRef> rows_;
   Layout layout_ = Layout::kHashed;
   int64_t input_rows_ = 0;
   int64_t null_key_rows_ = 0;
@@ -502,7 +519,8 @@ class JoinTable {
   // Direct: key min_key_ + i has the rows rows_[offsets_[i], offsets_[i + 1]), for i <= span_.
   int64_t min_key_ = 0;
   std::uint64_t span_ = 0;
-  std::vector<std::uint32_t> offsets_;
+  Storage<std::uint32_t> offsets_storage_;
+  std::span<std::uint32_t> offsets_;
   // Hashed: one directory per partition (the partition is the hash modulo kJoinPartitions).
   std::array<Directory, kJoinPartitions> directories_;
   std::shared_ptr<const KeyFilter> composite_filter_;

@@ -3,15 +3,20 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <random>
 #include <string_view>
 #include <vector>
 
+#include <arrow/api.h>
 #include <gtest/gtest.h>
 
 #include "antb1/common/int128.h"
 #include "antb1/exec/memory_budget.h"
+
+#include "exec_test_util.h"
 
 namespace antb1::exec {
 namespace {
@@ -231,6 +236,91 @@ TEST(KeyFilterTest, BitmapBudgetRefusalKeepsExactPartPruning) {
   EXPECT_FALSE((*filter)->has_exact_bitmap());
   EXPECT_TRUE((*filter)->has_exact_keys());
   EXPECT_FALSE((*filter)->MayHoldAKeyIn(1, 4095));
+}
+
+TEST(KeyFilterTest, ComponentBitmapUsesOnlyTheSelectedColumnAcrossSlices) {
+  const auto schema =
+      arrow::schema({arrow::field("a", arrow::int64()), arrow::field("b", arrow::int32())});
+  const auto rows = arrow::RecordBatch::Make(schema, 7,
+                                             {testing::Int64s({0, 1, 2, std::nullopt, 4, 500, 6}),
+                                              testing::Int32s({-999, -1, 65, -64, 0, -1, 999})});
+  const arrow::RecordBatchVector chunks{rows->Slice(1, 2), rows->Slice(3, 3)};
+  const auto filter = KeyFilter::TryMakeComponentBitmap(chunks, 1, nullptr);
+  ASSERT_NE(filter, nullptr);
+  ASSERT_TRUE(filter->has_exact_bitmap());
+  EXPECT_EQ(filter->keys(), 4);
+  for (int64_t key = -65; key <= 130; ++key) {
+    EXPECT_EQ(filter->ContainsExact(key), (key == -64 || key == -1 || key == 0 || key == 65));
+  }
+  // A hash test cannot use a bitmap of component values to exclude a full join key.
+  for (const auto hash : Hashes(100, 4)) {
+    filter->Prefetch(hash);
+    EXPECT_TRUE(filter->MayContain(hash));
+  }
+  EXPECT_FALSE(filter->prunes_parts());
+  EXPECT_TRUE(filter->MayHoldAKeyIn(1000, 1100));
+  EXPECT_EQ(KeyFilter::TryMakeComponentBitmap(chunks, 0, nullptr), nullptr);
+}
+
+std::shared_ptr<arrow::RecordBatch> ComponentChunk(const std::shared_ptr<arrow::Array>& values) {
+  return arrow::RecordBatch::Make(arrow::schema({arrow::field("k", values->type())}),
+                                  values->length(), {values});
+}
+
+TEST(KeyFilterTest, ComponentBitmapCountsDistinctKeysAndReleasesADeclinedReservation) {
+  MemoryBudget budget(1024);
+  // Two distinct values spanning sixteen slots sit exactly on the density threshold.
+  arrow::RecordBatchVector chunks{ComponentChunk(testing::Int64s({-8, -8, 7, 7}))};
+  {
+    const auto filter = KeyFilter::TryMakeComponentBitmap(chunks, 0, &budget);
+    ASSERT_NE(filter, nullptr);
+    EXPECT_EQ(filter->keys(), 2);
+    EXPECT_EQ(filter->bytes(), 8);
+    EXPECT_EQ(budget.bytes_allocated(), filter->bytes());
+  }
+  EXPECT_EQ(budget.bytes_allocated(), 0);
+  // Even a small bitmap that fits should give way when other operators need the budget.
+  MemoryReservation other;
+  other.Reset(&budget);
+  ASSERT_TRUE(other.Resize(600).ok());
+  EXPECT_EQ(KeyFilter::TryMakeComponentBitmap(chunks, 0, &budget), nullptr);
+  EXPECT_EQ(budget.bytes_allocated(), 600);
+  other.Release();
+  chunks.push_back(ComponentChunk(testing::Int64s({0})));
+  EXPECT_EQ(KeyFilter::TryMakeComponentBitmap(chunks, 0, &budget), nullptr);
+  EXPECT_EQ(budget.bytes_allocated(), 0);
+}
+
+TEST(KeyFilterTest, ComponentBitmapBoundsAllocationEvenAtInt64Extremes) {
+  constexpr auto kLow = std::numeric_limits<int64_t>::min();
+  constexpr auto kHigh = std::numeric_limits<int64_t>::max();
+  constexpr int64_t kMaxSpan = int64_t{32} * 1024 * 1024;
+  const arrow::RecordBatchVector narrow{ComponentChunk(testing::Int64s({kLow, kLow + 64}))};
+  const auto filter = KeyFilter::TryMakeComponentBitmap(narrow, 0, nullptr);
+  ASSERT_NE(filter, nullptr);
+  EXPECT_TRUE(filter->ContainsExact(kLow));
+  EXPECT_TRUE(filter->ContainsExact(kLow + 64));
+  EXPECT_FALSE(filter->ContainsExact(kHigh));
+  const arrow::RecordBatchVector wide{ComponentChunk(testing::Int64s({kLow, kHigh}))};
+  EXPECT_EQ(KeyFilter::TryMakeComponentBitmap(wide, 0, nullptr), nullptr);
+
+  arrow::RecordBatchVector chunks{ComponentChunk(testing::Int64s({0, kMaxSpan - 1}))};
+  MemoryBudget tiny(256);
+  EXPECT_EQ(KeyFilter::TryMakeComponentBitmap(chunks, 0, &tiny), nullptr);
+  EXPECT_EQ(tiny.bytes_allocated(), 0);
+  const auto largest = KeyFilter::TryMakeComponentBitmap(chunks, 0, nullptr);
+  ASSERT_NE(largest, nullptr);
+  EXPECT_EQ(largest->bytes(), kMaxSpan / 8);
+  EXPECT_TRUE(largest->ContainsExact(kMaxSpan - 1));
+  chunks.push_back(ComponentChunk(testing::Int64s({kMaxSpan})));
+  EXPECT_EQ(KeyFilter::TryMakeComponentBitmap(chunks, 0, nullptr), nullptr);
+}
+
+TEST(KeyFilterTest, ComponentBitmapDeclinesUnsupportedOrMissingKeys) {
+  EXPECT_EQ(KeyFilter::TryMakeComponentBitmap({}, 0, nullptr), nullptr);
+  const arrow::RecordBatchVector chunks{ComponentChunk(testing::Int16s({-100, 100}))};
+  EXPECT_EQ(KeyFilter::TryMakeComponentBitmap(chunks, 0, nullptr), nullptr);
+  EXPECT_EQ(KeyFilter::TryMakeComponentBitmap(chunks, 1, nullptr), nullptr);
 }
 
 // Above kMaxPublishedKeys the values are not collected, so only the interval is published. It rules

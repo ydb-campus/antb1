@@ -387,6 +387,10 @@ void JoinBuild::Release() {
   if (composite_pruning_) {
     composite_pruning_->ranges.reset();
   }
+  if (component_filter_) {
+    component_filter_->bitmap.reset();
+    component_filter_->column = -1;
+  }
   period_routes_.reset();
   needs_pruning_retry_ = false;
   ReleaseBuilds(builds_);
@@ -569,6 +573,7 @@ arrow::Status JoinBuild::BuildTable(ExecContext& ctx) {
     }
   }
   ReleaseBuilds(builds_);  // the input's parts are done: the tables they probed are not needed
+  PrepareComponentFilter(ctx);
   if (key_filter != nullptr && table_->layout() == JoinTable::Layout::kDirect) {
     key_filter->TryBuildExactBitmap();
   }
@@ -598,6 +603,45 @@ arrow::Status JoinBuild::BuildTable(ExecContext& ctx) {
     profile_->Max("cols_dropped", MetricUnit::kCount, dropped);
   }
   return arrow::Status::OK();
+}
+
+void JoinBuild::PrepareComponentFilter(const ExecContext& ctx) {
+  if (!component_filter_) {
+    return;
+  }
+  const ProfileTimer finish(profile_, "finish");
+  // Only an ordinary build owns the exact input of this probe pipeline. On a memory retry,
+  // composite_filter_used is null and the full two-key comparison runs without the bitmap.
+  auto& candidate = *component_filter_;
+  if (ctx.composite_filter_used == nullptr || ctx.join_filter != CombinedJoinFilter::kOrdinary) {
+    TraceChoice(profile_, "runtime", "composite_filter", plan::TraceOutcome::kSkipped,
+                "component_disabled",
+                {{"retry_enabled", ctx.composite_filter_used != nullptr},
+                 {"combined", ctx.join_filter != CombinedJoinFilter::kOrdinary}});
+    return;
+  }
+  if (table_->num_rows() == 0 || table_->num_rows() > candidate.max_rows) {
+    TraceChoice(profile_, "runtime", "composite_filter", plan::TraceOutcome::kRejected,
+                "component_build_size",
+                {{"rows", table_->num_rows()}, {"limit", candidate.max_rows}});
+    return;
+  }
+  for (std::size_t i = 0; i < candidate.columns.size(); ++i) {
+    if (candidate.columns[i] < 0) {
+      continue;
+    }
+    candidate.bitmap =
+        KeyFilter::TryMakeComponentBitmap(table_->chunks(), spec_->keys()[i].index, ctx.budget);
+    if (candidate.bitmap != nullptr) {
+      candidate.column = candidate.columns[i];
+      ctx.composite_filter_used->store(true, std::memory_order_relaxed);
+      TraceChoice(profile_, "runtime", "composite_filter", plan::TraceOutcome::kApplied,
+                  "component_bitmap", {{"component", i}, {"bytes", candidate.bitmap->bytes()}});
+      return;
+    }
+    TraceChoice(profile_, "runtime", "composite_filter", plan::TraceOutcome::kRejected,
+                "component_unavailable", {{"component", i}});
+  }
 }
 
 bool EmptiesJoin(plan::JoinKind kind, const JoinTable& table) {

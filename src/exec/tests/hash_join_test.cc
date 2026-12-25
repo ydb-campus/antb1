@@ -6020,6 +6020,89 @@ TEST_F(HashJoinPlanTest, SparseDirectBuildFiltersPayloadAtTheScan) {
             ReferenceJoin(RowsOf(*probe), RowsOf(*build), {0}, {0}, BuildSide::kRight));
 }
 
+TEST_F(HashJoinPlanTest, SparseCompositeKeyFiltersOnlySafeSelectiveProbeParts) {
+  const auto schema = Int64Schema({"id", "slot"});
+  const auto build = std::make_shared<MemoryTable>(
+      schema,
+      arrow::RecordBatchVector{
+          BatchOf(schema, {Int64s({1, 1, 2, 1}), Int64s({-17, -17, 65, std::nullopt})})},
+      /*split=*/true);
+  const plan::BoundColumn id{.index = 0, .id = plan::ColumnId{1}, .name = "id"};
+  const plan::BoundColumn slot{.index = 1, .id = plan::ColumnId{2}, .name = "slot"};
+  const plan::BoundColumn lookup_id{.index = 0, .id = plan::ColumnId{3}, .name = "lk"};
+  const plan::BoundColumn build_id{.index = 0, .id = plan::ColumnId{5}, .name = "id"};
+  const plan::BoundColumn build_slot{.index = 1, .id = plan::ColumnId{6}, .name = "slot"};
+  enum class Case : std::uint8_t {
+    kSecond,
+    kFirst,
+    kSmallProbe,
+    kRetry,
+    kDisabled,
+    kNullEqual,
+    kLeft,
+    kSingle
+  };
+  using enum Case;
+  for (const Case which :
+       {kSecond, kFirst, kSmallProbe, kRetry, kDisabled, kNullEqual, kLeft, kSingle}) {
+    SCOPED_TRACE(static_cast<int>(which));
+    // Most slots miss in part 0. In part 1 every slot hits, but (1, 65) still fails the full
+    // comparison. The duplicate (1, -17) must produce both matches.
+    const auto probe = std::make_shared<MemoryTable>(
+        schema,
+        arrow::RecordBatchVector{BatchOf(schema, {Int64s({1, 2, 1, 1, 1, 3}),
+                                                  Int64s({-17, -17, 0, 1, std::nullopt, 42})}),
+                                 BatchOf(schema, {Int64s({2, 1}), Int64s({65, 65})})},
+        /*split=*/true);
+    constexpr int64_t kMinProbeRows = int64_t{16} * 1024 * 1024;
+    probe->set_claimed_rows(which == kSmallProbe ? kMinProbeRows - 1 : kMinProbeRows);
+    // Only the row with slot 42 violates scalar cardinality. Filtering before SINGLE would
+    // silently discard that error.
+    const auto lookup = KeyTable("l", 1, which == kSingle ? 4 : 3,
+                                 [](int64_t i) { return std::min<int64_t>(i + 1, 3); });
+    const auto inner = JoinOf(which == kSingle ? plan::JoinKind::kSingle : plan::JoinKind::kInner,
+                              ScanOf(probe, "p", 1), ScanOf(lookup, "l", 3), {id}, {lookup_id});
+    const auto kind = which == kLeft ? plan::JoinKind::kLeft : plan::JoinKind::kInner;
+    auto join = std::get<plan::JoinNode>(
+        *JoinOf(kind, inner, ScanOf(build, "b", 5), {id, slot}, {build_id, build_slot}));
+    if (which == kFirst) {
+      std::ranges::reverse(join.keys);
+    } else if (which == kNullEqual) {
+      join.keys[1].null_equal = true;
+    } else if (which == kDisabled) {
+      join.probe_row_filter = std::make_shared<const plan::ProbeRowFilterBinding>(
+          plan::ProbeRowFilterBinding{.disabled = true, .local = true});
+    }
+    std::atomic<bool> used = false;
+    auto ctx = ContextOf(nullptr);
+    ctx.composite_filter_used = which == kRetry ? nullptr : &used;
+    ProfileNode profile(true);
+    const auto result = RunPlan(PlanOf(Node(std::move(join)), 6), ctx, &profile);
+    const bool filtered = which == kSecond || which == kFirst;
+    EXPECT_EQ(probe->filtered_scans(), filtered ? 1 : 0);
+    EXPECT_EQ(KeyFiltersIn(profile), filtered ? 1 : 0);
+    if (filtered) {
+      EXPECT_TRUE(used.load());
+      EXPECT_TRUE(HasChoiceIn(profile, "composite_filter", "component_bitmap"));
+      EXPECT_EQ(HasChoiceIn(profile, "composite_filter", "component_unavailable"),
+                which == kSecond);
+      EXPECT_TRUE(HasChoiceIn(profile, "scan_sample", "selective"));
+      EXPECT_TRUE(HasChoiceIn(profile, "scan_sample", "low_rejection"));
+    } else if (which == kRetry) {
+      EXPECT_TRUE(HasChoiceIn(profile, "composite_filter", "component_disabled"));
+    }
+    if (which == kSingle) {
+      ASSERT_TRUE(result.status().IsExecutionError()) << result.status();
+      EXPECT_TRUE(result.status().message().contains("More than one row returned by a subquery"));
+      continue;
+    }
+    ASSERT_TRUE(result.ok()) << result.status();
+    const auto pairs = ReferenceJoin(RowsOf(*probe), RowsOf(*lookup), {0}, {0});
+    EXPECT_EQ(RowsOf(**result), ReferenceOf(kind, pairs, RowsOf(*build), {0, 1}, {0, 1}, 2, {},
+                                            {false, which == kNullEqual}));
+  }
+}
+
 TEST_F(HashJoinPlanTest, RoutedPeriodScanOnlyUsesThePartPruningHint) {
   const auto probe = KeyTable("p", 2, 120, [](int64_t i) { return i % 80; });
   const auto build = KeyTable("b", 1, 5, [](int64_t i) { return i * 16; });

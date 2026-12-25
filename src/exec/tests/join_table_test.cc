@@ -149,7 +149,8 @@ arrow::Result<std::shared_ptr<const JoinTable>> Assemble(
     const std::shared_ptr<const JoinBuildSpec>& spec,
     const std::vector<std::shared_ptr<const JoinBuildPart>>& parts,
     arrow::internal::Executor* executor, std::vector<std::size_t> order = {},
-    MemoryBudget* budget = nullptr, std::atomic<bool>* optional_memory = nullptr) {
+    MemoryBudget* budget = nullptr, std::atomic<bool>* optional_memory = nullptr,
+    ProfileNode* profile = nullptr) {
   if (order.empty()) {
     order.resize(parts.size());
     std::ranges::iota(order, std::size_t{0});
@@ -161,7 +162,7 @@ arrow::Result<std::shared_ptr<const JoinTable>> Assemble(
     ARROW_RETURN_NOT_OK(builder->Add(static_cast<int64_t>(part), parts[part]));
   }
   ARROW_RETURN_NOT_OK(builder->Merged());
-  return builder->Finish(optional_memory);
+  return builder->Finish(optional_memory, profile);
 }
 
 // The table of `data`: its parts appended on this thread, added in `order`.
@@ -1449,9 +1450,86 @@ Probe ManyPartsProbe(std::size_t parts, bool hashed) {
   return Int64Probe(keys);
 }
 
+// A sparse direct index crosses the parallel initialization threshold with only 512K rows.
+// Exercise the range traversal on the same executor as the other arrival-order checks.
+void CheckLargeDirectBuild(arrow::internal::ThreadPool* pool) {
+  SCOPED_TRACE("large direct index");
+  constexpr int64_t kRows = 8192;
+  constexpr int64_t kWidth = kRows * 32;
+  BuildData data({LogicalType::kBigInt});
+  for (std::size_t part = 0; part < kJoinPartitions; ++part) {
+    const int64_t start = (Narrow<int64_t>(part) - 1) * kWidth;
+    std::vector<std::optional<int64_t>> keys;
+    keys.reserve(kRows);
+    for (int64_t row = 0; row < kRows; ++row) {
+      keys.emplace_back(start + (row * 32));
+    }
+    data.Add(part, {Int64s(keys)});
+    if (part == 0) {
+      // A repeated key across pieces and another across the first lane boundary.
+      data.Add(part, {Int64s({-kWidth, std::nullopt, 0})});
+    }
+  }
+  data.Add(kJoinPartitions, {Int64s({std::nullopt})});
+  const auto spec = JoinBuildSpec::Make(data.schema(), data.keys());
+  ASSERT_TRUE(spec.ok());
+  auto parts = MakeParts(data, *spec);
+  ASSERT_TRUE(parts.ok());
+  std::vector<std::pair<std::uint32_t, std::uint32_t>> reference;
+  {
+    const auto serial = Assemble(*spec, *parts, nullptr);
+    ASSERT_TRUE(serial.ok()) << serial.status().ToString();
+    reference = RowRefs(**serial);
+  }
+  MemoryBudget budget(std::nullopt);
+  {
+    std::vector<std::size_t> reverse(parts->size());
+    std::ranges::iota(reverse, std::size_t{0});
+    std::ranges::reverse(reverse);
+    ProfileNode profile(true);
+    const auto table = Assemble(*spec, *parts, pool, reverse, &budget, nullptr, &profile);
+    ASSERT_TRUE(table.ok()) << table.status().ToString();
+    testing::ExpectRuntimeChoice(profile, "join_layout", "affordable", plan::TraceOutcome::kApplied,
+                                 {{"parallel_init", true}, {"range_width", kWidth}});
+    EXPECT_EQ(RowRefs(**table), reference);
+    EXPECT_FALSE((*table)->unique());
+    EXPECT_EQ(Matches(**table, Int64Probe({-kWidth, -1, 0, std::nullopt})),
+              (Ids{{0, kRows}, {}, {kRows + 2, kRows + 3}, {}}));
+    EXPECT_GE(budget.bytes_allocated(), (*table)->key_span() * 4);
+  }
+  EXPECT_EQ(budget.bytes_allocated(), 0);
+  {
+    // Keep the full span, but concentrate enough parts on one lane to favor hash partitions.
+    std::fill_n(parts->begin() + 2, 5, (*parts)[1]);
+    ProfileNode profile(true);
+    const auto table = Assemble(*spec, *parts, pool, {}, &budget, nullptr, &profile);
+    ASSERT_TRUE(table.ok()) << table.status().ToString();
+    testing::ExpectRuntimeChoice(profile, "join_layout", "affordable", plan::TraceOutcome::kApplied,
+                                 {{"parallel_init", true}, {"range_width", 0}});
+    EXPECT_EQ(Matches(**table, Int64Probe({32})).front().size(), 6U);
+  }
+  EXPECT_EQ(budget.bytes_allocated(), 0);
+  // One part submits one task per partition for merging. Fail the fourth initialization
+  // task, after three slices have been handed off, and check both arrays are released.
+  auto single = std::make_shared<JoinBuildPart>(*spec, nullptr);
+  for (const auto& batches : data.parts()) {
+    for (const auto& batch : batches) {
+      ASSERT_TRUE(single->Append(batch, arrow::default_memory_pool()).ok());
+    }
+  }
+  ThrowingExecutor failing(pool, Narrow<int>(kJoinPartitions) + 3);
+  ProfileNode profile(true);
+  const auto failed = Assemble(*spec, {single}, &failing, {}, &budget, nullptr, &profile);
+  EXPECT_TRUE(failed.status().IsOutOfMemory()) << failed.status().ToString();
+  testing::ExpectRuntimeChoice(profile, "join_layout", "affordable", plan::TraceOutcome::kApplied,
+                               {{"parallel_init", true}});
+  EXPECT_EQ(budget.bytes_allocated(), 0);
+}
+
 // Whatever order the parts arrive in, and on any number of threads, the table is the same.
 TEST_F(JoinTableTest, PartsMayArriveInAnyOrder) {
   const auto pool = MakeThreadPool();
+  CheckLargeDirectBuild(pool.get());
   for (const bool hashed : {false, true}) {
     SCOPED_TRACE(hashed);
     const BuildData data = ManyParts(6, hashed);
