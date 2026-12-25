@@ -532,10 +532,14 @@ query's worker pool.
 **Shared results.** Aggregate reuse is priced by the input work it avoids across consumers.
 A fully ordered top-N can share a selective join as the build for an inner join and a semi join
 when both read an already shared aggregate. The materialized join retains its full logical output
-for both consumers. The aggregate can expose 16 ordered ranges of retained batches when all
-three uses are accounted for and the consuming aggregate can merge its parts exactly.
+for both consumers. When the inner join instead builds on the grouped branch, each consumer
+keeps its own selective join and the final probe keeps its scan partitions. In either
+orientation the shared aggregate can expose 16 ordered ranges of retained batches when
+all three uses are accounted for and the consuming aggregate can merge its parts exactly.
 For wide decimal sums and averages, the producer checks that each summand fits in 64 bits.
-If the check fails, the guarded plan retries with its original readers.
+If the check fails, the runtime trace records `decimal_bound` and the guard retries
+with serial readers. When only the readers were parallelized, the retry keeps the shared
+aggregate and any uniqueness check needed to bound its size.
 
 **Skipping parts.** The physical planner reads only the parts a pipeline's WHERE can match: for each part it asks
 `plan::Table::part_stats` (for Parquet, the row group's column chunk statistics from the footer: exact min, max and

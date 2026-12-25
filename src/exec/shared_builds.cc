@@ -19,25 +19,27 @@
 namespace antb1::exec {
 namespace {
 
-arrow::Result<bool> FillTable(Operator& producer, MaterializedTable& table, const ExecContext& ctx,
-                              int64_t max_bytes) {
+using AppendResult = MaterializedTable::AppendResult;
+
+arrow::Result<AppendResult> FillTable(Operator& producer, MaterializedTable& table,
+                                      const ExecContext& ctx, int64_t max_bytes) {
   while (true) {
     ARROW_ASSIGN_OR_RAISE(const Batch batch, producer.Next());
     if (batch.end()) {
-      return true;
+      return AppendResult::kAppended;
     }
     ARROW_ASSIGN_OR_RAISE(auto rows, Materialize(batch, ctx.pool));
     if (rows->num_rows() > 0) {
-      ARROW_ASSIGN_OR_RAISE(const bool kept, table.TryAppend(std::move(rows), max_bytes));
-      if (!kept) {
-        return false;
+      ARROW_ASSIGN_OR_RAISE(const auto result, table.TryAppend(std::move(rows), max_bytes));
+      if (result != AppendResult::kAppended) {
+        return result;
       }
     }
   }
 }
 
 arrow::Result<bool> Prepare(SharedBuild& build, ExecContext& ctx, ProfileNode* profile,
-                            std::size_t index) {
+                            std::size_t index, std::string_view& append_refusal) {
   int64_t max_bytes = MaterializedTable::kMaxBytes;
   const auto decide = [&](bool keep, std::string_view reason) {
     TraceChoice(profile, "runtime", "shared_retention",
@@ -85,10 +87,13 @@ arrow::Result<bool> Prepare(SharedBuild& build, ExecContext& ctx, ProfileNode* p
     const arrow::Status opened = producer->Open(run);
     if (opened.ok()) {
       const auto filled = FillTable(*producer, *build.table, run, max_bytes);
-      kept = filled.ok() && *filled;
-      reason = filled.ok() ? "retention_limit" : "producer_error";
-      if (filled.status().IsOutOfMemory()) {
-        reason = "producer_oom";
+      if (!filled.ok()) {
+        reason = filled.status().IsOutOfMemory() ? "producer_oom" : "producer_error";
+      } else if (*filled != AppendResult::kAppended) {
+        reason = *filled == AppendResult::kDecimalBound ? "decimal_bound" : "retention_limit";
+        append_refusal = reason;
+      } else {
+        kept = true;
       }
     } else if (opened.IsOutOfMemory()) {
       reason = "open_oom";
@@ -117,6 +122,7 @@ arrow::Result<bool> Prepare(SharedBuild& build, ExecContext& ctx, ProfileNode* p
 
 arrow::Status SharedBuildsOperator::Open(ExecContext& ctx) {
   active_input_ = input_.get();
+  guard_refusal_ = {};
   use_fallback_ = false;
   retry_if_empty_ = false;
   // A previous Open may have fallen back. This run starts from the shared plan; PrepareFallback
@@ -136,7 +142,8 @@ arrow::Status SharedBuildsOperator::Open(ExecContext& ctx) {
     const ProfileTimer timer(profile(), "shared");
     ExecContext attempt = ctx;
     attempt.knob_reads = build.window_input != nullptr ? &windows : &producers;
-    const auto kept = Prepare(build, attempt, profile(), index++);
+    std::string_view append_refusal;
+    const auto kept = Prepare(build, attempt, profile(), index++, append_refusal);
     // A nested shared build can replace its scan context during Open.
     ctx.scans = std::move(attempt.scans);
     if (!kept.ok()) {
@@ -162,8 +169,9 @@ arrow::Status SharedBuildsOperator::Open(ExecContext& ctx) {
       }
       ReleaseBuilds();
       if (!fallback_) {
-        // The guard must release any buffered result and run the independent root
+        // The guard must release any buffered result and run the original readers
         // under the caller's ordinary limits. It owns the retry, including scan validation.
+        guard_refusal_ = append_refusal;
         return arrow::Status::Invalid("cannot retain a guarded shared producer");
       }
       ARROW_RETURN_NOT_OK(PrepareFallback(ctx));

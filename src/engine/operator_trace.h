@@ -68,6 +68,7 @@ class OperatorTrace {
                                                                     "ExistenceProbe",
                                                                     "PartUnion",
                                                                     "SharedJoinedInput",
+                                                                    "ParallelSharedReaders",
                                                                     "SharedGroupPartitions",
                                                                     "DeferredDimensionJoin"});
     for (const auto label : kNames) {

@@ -243,25 +243,25 @@ void MaterializedTable::Reset(MemoryBudget* budget, arrow::MemoryPool* pool) {
   filled_ = false;
 }
 
-arrow::Result<bool> MaterializedTable::TryAppend(std::shared_ptr<arrow::RecordBatch> batch,
-                                                 int64_t max_bytes) {
+arrow::Result<MaterializedTable::AppendResult> MaterializedTable::TryAppend(
+    std::shared_ptr<arrow::RecordBatch> batch, int64_t max_bytes) {
   const std::scoped_lock lock(mutex_);
   if (batches_ == nullptr || filled_) {
     return arrow::Status::Invalid("a shared sub-plan is not being filled");
   }
   if (batch->num_rows() == 0) {
-    return true;
+    return AppendResult::kAppended;
   }
   if (parallel_decimal_columns_) {
     // At most INT64_MAX summands fitting int64 cannot overflow Int128 in any partition or
     // merge order. Decline the speculative plan if the actual values do not prove that.
     for (const int column : *parallel_decimal_columns_) {
       if (column < 0 || column >= batch->num_columns()) {
-        return false;
+        return AppendResult::kDecimalBound;
       }
       const auto& array = *batch->column(column);
       if (array.type_id() != arrow::Type::DECIMAL128) {
-        return false;
+        return AppendResult::kDecimalBound;
       }
       const auto& decimals = static_cast<const arrow::Decimal128Array&>(array);
       for (int64_t row = 0; row < decimals.length(); ++row) {
@@ -269,7 +269,7 @@ arrow::Result<bool> MaterializedTable::TryAppend(std::shared_ptr<arrow::RecordBa
           const arrow::Decimal128 value(decimals.GetValue(row));
           const auto sign = (value.low_bits() >> 63U) == 0 ? 0 : -1;
           if (value.high_bits() != sign) {
-            return false;
+            return AppendResult::kDecimalBound;
           }
         }
       }
@@ -289,21 +289,21 @@ arrow::Result<bool> MaterializedTable::TryAppend(std::shared_ptr<arrow::RecordBa
     return max_bytes - storage.payload.bytes() - storage.index.bytes() - rank_bytes;
   };
   if (bytes > remaining() - metadata - kEntryBytes) {
-    return false;
+    return AppendResult::kRetentionLimit;
   }
   const auto grown = ReserveGroupVector(storage.rows, storage.rows.size() + 1, storage.index);
   if (grown.IsOutOfMemory() || bytes > remaining() - metadata) {
-    return false;
+    return AppendResult::kRetentionLimit;
   }
   ARROW_RETURN_NOT_OK(grown);
   const auto retained = storage.payload.Resize(storage.payload.bytes() + bytes + metadata);
   if (retained.IsOutOfMemory()) {
-    return false;
+    return AppendResult::kRetentionLimit;
   }
   ARROW_RETURN_NOT_OK(retained);
   storage.rows.push_back(std::move(batch));
   rows_ += storage.rows.back()->num_rows();
-  return true;
+  return AppendResult::kAppended;
 }
 
 int64_t MaterializedTable::retained_bytes() const {

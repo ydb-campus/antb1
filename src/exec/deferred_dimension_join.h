@@ -27,11 +27,13 @@ arrow::Result<std::unique_ptr<Operator>> MakeDeferredDimensionJoin(
     DimensionPlanBuilder build, DimensionPlanBuilder build_fast = nullptr,
     plan::PlannerTrace* trace = nullptr);
 
+enum class SharedPlanGuard { kNone, kGroupPartitions, kJoinedInput, kParallelReaders };
+
 // An empty combined inner join need not have read both original inputs. Verify the sorted
 // attempt and its scans before returning any rows; otherwise retry the independent groups.
 arrow::Result<std::unique_ptr<Operator>> MakeGuardedSharedGroups(
     const plan::LogicalPlan& plan, ProfileNode* profile, DimensionPlanBuilder independent,
-    DimensionPlanBuilder combined, bool joined_input = false, bool require_unique_order = false,
-    plan::PlannerTrace* trace = nullptr);
+    DimensionPlanBuilder combined, SharedPlanGuard guard = SharedPlanGuard::kGroupPartitions,
+    bool require_unique_order = false, plan::PlannerTrace* trace = nullptr);
 
 }  // namespace antb1::exec

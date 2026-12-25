@@ -269,8 +269,14 @@ class VerifiedPlanOperator final : public Operator {
     const auto closed = fast.Close();
     if (!closed.ok() || !kept.ok() || !*kept) {
       if (!kept.ok() || !closed.ok()) {
-        Verification(kept.status().IsOutOfMemory() || closed.IsOutOfMemory() ? "candidate_oom"
-                                                                             : "candidate_error");
+        const auto* shared = dynamic_cast<const SharedBuildsOperator*>(&fast);
+        if (kept.status().IsOutOfMemory() || closed.IsOutOfMemory()) {
+          Verification("candidate_oom");
+        } else if (shared != nullptr && !shared->guard_refusal().empty()) {
+          Verification(shared->guard_refusal());
+        } else {
+          Verification("candidate_error");
+        }
       }
       return false;
     }
@@ -387,7 +393,7 @@ bool RequestBoundaryRow(plan::LogicalPlan& fast, const plan::SharedPartitionOrde
 
 arrow::Result<std::unique_ptr<Operator>> MakeVerifiedPlan(
     Proof proof, plan::LogicalPlan fast, plan::LogicalPlan original, ProfileNode* profile,
-    DimensionPlanBuilder build, DimensionPlanBuilder build_fast, bool joined_input,
+    DimensionPlanBuilder build, DimensionPlanBuilder build_fast, SharedPlanGuard guard,
     std::optional<plan::SharedPartitionOrder> order, plan::PlannerTrace* trace) {
   // This throwaway tree supplies the output schema only. Honor the policy without
   // crediting a sharing opportunity that may exist only in the unused fallback.
@@ -429,9 +435,16 @@ arrow::Result<std::unique_ptr<Operator>> MakeVerifiedPlan(
       return build(original, profile, trace);
     }
     if (profile != nullptr) {
-      profile->set_name(joined_input ? "SharedJoinedInput" : "SharedGroupPartitions");
-      profile->set_detail(joined_input ? "materialize a join shared by multiple consumers"
-                                       : "scan once with independent grouped sums");
+      if (guard == SharedPlanGuard::kParallelReaders) {
+        profile->set_name("ParallelSharedReaders");
+        profile->set_detail("read a shared aggregate in ordered ranges");
+      } else if (guard == SharedPlanGuard::kJoinedInput) {
+        profile->set_name("SharedJoinedInput");
+        profile->set_detail("materialize a join shared by multiple consumers");
+      } else {
+        profile->set_name("SharedGroupPartitions");
+        profile->set_detail("scan once with independent grouped sums");
+      }
     }
   }
   if (!first.ok()) {
@@ -467,12 +480,12 @@ arrow::Result<std::unique_ptr<Operator>> MakeDeferredDimensionJoin(
     return build(original, profile, trace);
   }
   return MakeVerifiedPlan(Proof::kUniqueDimension, std::move(fast), std::move(original), profile,
-                          build, build_fast, /*joined_input=*/false, std::move(order), trace);
+                          build, build_fast, SharedPlanGuard::kNone, std::move(order), trace);
 }
 
 arrow::Result<std::unique_ptr<Operator>> MakeGuardedSharedGroups(
     const plan::LogicalPlan& plan, ProfileNode* profile, DimensionPlanBuilder independent,
-    DimensionPlanBuilder combined, bool joined_input, bool require_unique_order,
+    DimensionPlanBuilder combined, SharedPlanGuard guard, bool require_unique_order,
     plan::PlannerTrace* trace) {
   auto fast = plan;
   std::optional<plan::SharedPartitionOrder> order;
@@ -484,7 +497,7 @@ arrow::Result<std::unique_ptr<Operator>> MakeGuardedSharedGroups(
     }
   }
   return MakeVerifiedPlan(Proof::kSharedGroups, std::move(fast), plan, profile, independent,
-                          combined, joined_input, std::move(order), trace);
+                          combined, guard, std::move(order), trace);
 }
 
 }  // namespace antb1::exec
