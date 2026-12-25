@@ -3891,6 +3891,21 @@ TEST_F(SharedBuildsTest, NestedShareKeepsTheMembershipReadersFilterColumn) {
   EXPECT_EQ(MetricSum(shared, "shared_fallbacks"), 0);
 }
 
+// Change only the outer join's build side, keeping the semi join and its inputs intact.
+plan::LogicalPlan NestedWithGroupedBuild(plan::LogicalPlan plan) {
+  const auto replace = [](const auto& self,
+                          const plan::LogicalNodePtr& node) -> plan::LogicalNodePtr {
+    if (const auto* join = std::get_if<plan::JoinNode>(node.get())) {
+      auto changed = *join;
+      changed.build = plan::BuildSide::kRight;
+      return std::make_shared<const plan::LogicalNode>(std::move(changed));
+    }
+    return plan::WithInputs(*node, {self(self, plan::InputsOf(*node).at(0))});
+  };
+  plan.root = replace(replace, plan.root);
+  return plan;
+}
+
 TEST_F(SharedBuildsTest, NestedShareRetriesWhenTheParallelDecimalBoundFails) {
   const auto schema = arrow::schema(
       {arrow::field("k", arrow::int64()), arrow::field("v", arrow::decimal64(18, 0))});
@@ -3926,6 +3941,14 @@ TEST_F(SharedBuildsTest, NestedShareRetriesWhenTheParallelDecimalBoundFails) {
   EXPECT_EQ((*expected)->num_rows(), 1);
   EXPECT_TRUE((*expected)->Equals(**actual));
   EXPECT_EQ(MetricSum(shared, "shared_fallbacks"), 1);
+
+  const auto mirrored = NestedWithGroupedBuild(*plan);
+  ProfileNode readers;
+  const auto replayed = RunPeriods(mirrored, readers, budget);
+  ASSERT_TRUE(replayed.ok()) << replayed.status();
+  EXPECT_EQ(readers.name(), "ParallelSharedReaders");
+  EXPECT_EQ(MetricSum(readers, "shared_fallbacks"), 1);
+  EXPECT_TRUE((*expected)->Equals(**replayed));
 }
 
 TEST_F(SharedBuildsTest, ParallelNestedReuseRequiresExactMerges) {
@@ -3942,6 +3965,9 @@ TEST_F(SharedBuildsTest, ParallelNestedReuseRequiresExactMerges) {
     ASSERT_TRUE(groups[1].joined_input);
     const bool exact = aggregate.starts_with("AVG");
     EXPECT_EQ(groups[0].parallel_decimal_columns.has_value(), exact);
+    const auto mirrored = plan::MaterializableSubPlans(NestedWithGroupedBuild(*plan));
+    ASSERT_EQ(mirrored.size(), 1U);
+    EXPECT_EQ(mirrored.front().parallel_decimal_columns, groups[0].parallel_decimal_columns);
     if (const auto& columns = groups[0].parallel_decimal_columns; columns) {
       EXPECT_EQ(*columns, (std::vector<int>{1})) << "the total follows the grouping key";
     }
@@ -4053,11 +4079,31 @@ TEST_F(SharedBuildsTest, NestedReuseLooksThroughTheFilterAboveTheOrderedInnerJoi
   EXPECT_TRUE(std::ranges::none_of(plan::MaterializableSubPlans(outer),
                                    &plan::SharedSubPlan::joined_input));
 
-  auto swapped = join;
-  swapped.build = plan::BuildSide::kRight;
-  const auto right = replace(std::make_shared<const plan::LogicalNode>(std::move(swapped)));
-  EXPECT_TRUE(std::ranges::none_of(plan::MaterializableSubPlans(right),
-                                   &plan::SharedSubPlan::joined_input));
+  // With the grouped branch on the build side, the two selective joins stay separate.
+  // Their input and the semi join's probe can still read the same aggregate in parts.
+  const auto right = NestedWithGroupedBuild(*seed);
+  const auto groups = plan::MaterializableSubPlans(right);
+  ASSERT_EQ(groups.size(), 1U) << plan::Explain(right);
+  EXPECT_FALSE(groups.front().joined_input);
+  EXPECT_EQ(groups.front().members.size(), 3U);
+  EXPECT_EQ(groups.front().parallel_decimal_columns, std::vector<int>{});
+
+  auto independent = right;
+  independent.shared_subplans = {.disabled = true,
+                                 .read = std::make_shared<std::atomic<bool>>(false)};
+  MemoryBudget budget(std::nullopt);
+  ProfileNode control;
+  ProfileNode shared;
+  const auto expected = RunPeriods(independent, control, budget);
+  ASSERT_TRUE(expected.ok()) << expected.status();
+  ASSERT_EQ((*expected)->num_rows(), 1);
+  EXPECT_EQ(MetricSum(control, "shared_rows"), 0);
+  const auto actual = RunPeriods(right, shared, budget);
+  ASSERT_TRUE(actual.ok()) << actual.status();
+  EXPECT_TRUE((*expected)->Equals(**actual));
+  EXPECT_EQ(shared.name(), "ParallelSharedReaders");
+  EXPECT_EQ(MetricSum(shared, "shared_rows"), 7);
+  EXPECT_EQ(MetricSum(shared, "shared_fallbacks"), 0);
 
   auto reversed = join;
   std::swap(reversed.left, reversed.right);
@@ -4094,9 +4140,15 @@ TEST_F(SharedBuildsTest, NestedReuseLooksThroughTheFilterAboveTheOrderedInnerJoi
     SCOPED_TRACE(verify);
     auto changed = join;
     changed.left = change_build(change_build, join.left, verify);
-    const auto plan = replace(std::make_shared<const plan::LogicalNode>(std::move(changed)));
+    const auto plan = replace(std::make_shared<const plan::LogicalNode>(changed));
     EXPECT_TRUE(std::ranges::none_of(plan::MaterializableSubPlans(plan),
                                      &plan::SharedSubPlan::joined_input));
+    changed.build = plan::BuildSide::kRight;
+    const auto mirrored = replace(std::make_shared<const plan::LogicalNode>(std::move(changed)));
+    const auto serial = plan::MaterializableSubPlans(mirrored);
+    ASSERT_EQ(serial.size(), 1U) << plan::Explain(mirrored);
+    EXPECT_FALSE(serial.front().joined_input);
+    EXPECT_FALSE(serial.front().parallel_decimal_columns);
   }
 
   const auto& summary = std::get<plan::ProjectNode>(*join.right);

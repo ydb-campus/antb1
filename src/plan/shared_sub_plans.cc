@@ -1862,8 +1862,8 @@ std::optional<std::vector<int>> ParallelAggregateColumns(const GroupAggregateNod
   return checked_columns;
 }
 
-// An ordered top-N may build an inner join from the same selective relation that a semi join
-// uses for membership. Reuse that relation after (and only with) its already selected aggregate.
+// The semi join and the ordered inner join can both read the shared aggregate in
+// parallel. When both build on the repeated relation, they can also share the join.
 std::optional<SharedSubPlan> SharedTopNBuild(const LogicalPlan& plan, const Origins& origins,
                                              KeyMemo& memo, std::span<SharedSubPlan> groups,
                                              PlannerTrace* trace) {
@@ -1904,16 +1904,19 @@ std::optional<SharedSubPlan> SharedTopNBuild(const LogicalPlan& plan, const Orig
     return reject("not_keyed_inner");
   }
   const auto& probe = inner.build == BuildSide::kLeft ? inner.right : inner.left;
-  input = ThroughProjects(probe.get());
+  const auto& inner_build = inner.build == BuildSide::kLeft ? inner.left : inner.right;
+  const bool grouped_build = std::get_if<JoinNode>(ThroughProjects(probe.get())) != nullptr;
+  input = ThroughProjects((grouped_build ? inner_build : probe).get());
   while (const auto* compute = std::get_if<ComputeNode>(input)) {
     input = ThroughProjects(compute->input.get());
   }
   const auto* aggregate = std::get_if<GroupAggregateNode>(input);
-  const auto* semi = aggregate == nullptr ? nullptr : std::get_if<JoinNode>(aggregate->input.get());
-  // Both join builds can read the same result. The semi join preserves the probe rows'
-  // multiplicity, so its aggregate can also read more parts when its states merge exactly.
+  if (aggregate == nullptr) {
+    return reject(grouped_build ? "build_not_grouped" : "probe_not_grouped");
+  }
+  const auto* semi = std::get_if<JoinNode>(aggregate->input.get());
   if (semi == nullptr || semi->kind != JoinKind::kSemi) {
-    return reject(aggregate == nullptr ? "probe_not_grouped" : "missing_semi");
+    return reject("missing_semi");
   }
   if (semi->build != BuildSide::kRight) {
     return reject("semi_build_side");
@@ -1927,17 +1930,16 @@ std::optional<SharedSubPlan> SharedTopNBuild(const LogicalPlan& plan, const Orig
     }
     return node;
   };
-  const auto build =
-      join_below_projects(inner.build == BuildSide::kLeft ? inner.left : inner.right);
+  const auto joined = join_below_projects(grouped_build ? probe : inner_build);
   const auto membership = join_below_projects(semi->right);
-  if (build == membership || !std::holds_alternative<JoinNode>(*build)) {
-    return reject(build == membership ? "same_node" : "build_not_join");
+  if (joined == membership || std::get_if<JoinNode>(joined.get()) == nullptr) {
+    return reject(joined == membership ? "same_node" : "build_not_join");
   }
-  const auto key = SubtreeKey(build, origins, memo, nullptr, trace);
+  const auto key = SubtreeKey(joined, origins, memo, nullptr, trace);
   if (!key || key != SubtreeKey(membership, origins, memo, nullptr, trace)) {
     return reject(key ? "different_membership" : "unshareable_build");
   }
-  auto group = GroupOf({build, membership}, origins, trace);
+  auto group = GroupOf({joined, membership}, origins, trace);
   if (!group) {
     return reject("incompatible_columns");
   }
@@ -1956,9 +1958,18 @@ std::optional<SharedSubPlan> SharedTopNBuild(const LogicalPlan& plan, const Orig
       continue;
     }
     if (FitsSharedJoin(*group, dependency.members, trace)) {
-      group->joined_input = true;
       dependency.parallel_decimal_columns = ParallelAggregateColumns(
           *aggregate, dependency, Narrow<std::size_t>(reader - dependency.members.begin()));
+      if (grouped_build) {
+        // Keep the final probe partitioned on its original scan. Only split the
+        // shared aggregate, leaving both consumers' join pipelines intact.
+        if (!dependency.parallel_decimal_columns) {
+          return reject("unsafe_parallel_merge");
+        }
+        report(TraceOutcome::kApplied, "parallel_readers", &dependency);
+        return std::nullopt;
+      }
+      group->joined_input = true;
       report(TraceOutcome::kApplied, "reuse_build", &dependency);
       return group;
     }

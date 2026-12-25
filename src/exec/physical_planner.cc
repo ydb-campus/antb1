@@ -5163,7 +5163,17 @@ plan::LogicalNodePtr RewriteRankNeighbors(const plan::LogicalNodePtr& node,
   return changed ? plan::WithInputs(*node, std::move(inputs)) : node;
 }
 
-enum class SharedPlanGuard { kNone, kGroupPartitions, kJoinedInput };
+SharedPlanGuard OrderedSharedGuard(std::span<const plan::SharedSubPlan> groups) {
+  if (std::ranges::any_of(groups, &plan::SharedSubPlan::joined_input)) {
+    return SharedPlanGuard::kJoinedInput;
+  }
+  for (const auto& group : groups) {
+    if (group.parallel_decimal_columns) {
+      return SharedPlanGuard::kParallelReaders;
+    }
+  }
+  return SharedPlanGuard::kNone;
+}
 
 // Only the live preview takes timings and borrows the intermediate trees. The throwaway schema
 // probe and execution-time retries run the same builders without a recorder.
@@ -5203,7 +5213,8 @@ OperatorResult BuildUnconditionalPlan(const plan::LogicalPlan& plan, ProfileNode
     return arrow::Status::Invalid("empty logical plan");
   }
   PhysicalSteps steps(trace);
-  if (guard == SharedPlanGuard::kJoinedInput && profile != nullptr) {
+  if ((guard == SharedPlanGuard::kJoinedInput || guard == SharedPlanGuard::kParallelReaders) &&
+      profile != nullptr) {
     profile = profile->Child(0);
   }
   // A sub-plan the plan computes more than once is computed once instead, into a table its
@@ -5582,24 +5593,25 @@ arrow::Result<std::unique_ptr<Operator>> BuildPhysicalPlan(const plan::LogicalPl
     };
     ARROW_RETURN_NOT_OK(candidate("group_partitions", groups.size(), plan.root));
     return MakeGuardedSharedGroups(plan, profile, BuildIndependentGroups, combined,
-                                   /*joined_input=*/false, require_unique_order, trace);
+                                   SharedPlanGuard::kGroupPartitions, require_unique_order, trace);
   }
   if (trace != nullptr) {
     trace->Decision("physical", "guard_refusal", plan::TraceOutcome::kRejected,
                     "no_combined_producer", {{"groups", groups.size()}});
   }
-  if (std::ranges::any_of(groups, &plan::SharedSubPlan::joined_input)) {
+  if (const auto guard = OrderedSharedGuard(groups); guard != SharedPlanGuard::kNone) {
     const auto materialized = [](const plan::LogicalPlan& p, ProfileNode* slot,
                                  plan::PlannerTrace* recorder) {
-      return BuildUnconditionalPlan(p, slot,
-                                    plan::MaterializableSubPlans(p, false, nullptr, recorder),
-                                    SharedPlanGuard::kJoinedInput, {}, recorder);
+      const auto selected = plan::MaterializableSubPlans(p, false, nullptr, recorder);
+      return BuildUnconditionalPlan(p, slot, selected, OrderedSharedGuard(selected), {}, recorder);
     };
-    // Retained join batches compete with consumer aggregates and top-N for the query budget.
-    // Retry the original readers if the whole speculative plan cannot run to completion.
-    ARROW_RETURN_NOT_OK(candidate("joined_input", groups.size(), plan.root));
-    return MakeGuardedSharedGroups(plan, profile, BuildIndependentGroups, materialized,
-                                   /*joined_input=*/true, /*require_unique_order=*/false, trace);
+    // Both retained join batches and parallel consumer state can exhaust the query budget.
+    // Retry the original readers before publishing any rows.
+    const std::string_view reason =
+        guard == SharedPlanGuard::kJoinedInput ? "joined_input" : "parallel_readers";
+    ARROW_RETURN_NOT_OK(candidate(reason, groups.size(), plan.root));
+    return MakeGuardedSharedGroups(plan, profile, BuildIndependentGroups, materialized, guard,
+                                   /*require_unique_order=*/false, trace);
   }
   if (trace != nullptr) {
     trace->Decision("physical", "guard_refusal", plan::TraceOutcome::kRejected, "no_joined_input",
