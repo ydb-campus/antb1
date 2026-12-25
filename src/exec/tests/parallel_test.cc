@@ -4106,7 +4106,7 @@ void CheckGroupScanLookahead(arrow::internal::Executor* executor) {
 }
 
 void CheckDenseTupleRollup(arrow::internal::Executor* executor) {
-  // In the small dictionary IDs 0 and 32 share a subtotal across merge ranges. ID 64
+  // In the small dictionary IDs 0 and 32 share a subtotal. ID 64
   // occupies a second bitmap word and occurs only with NULL values. The real
   // (NULL, NULL) tuple and its subtotal need distinct GROUPING bits.
   std::vector<std::optional<std::string>> topics(65537, "a");

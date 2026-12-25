@@ -1,6 +1,7 @@
 #include "part_operators.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -1695,6 +1696,42 @@ struct DenseTupleGroups {
   }
 };
 
+using TupleIdBuckets = std::array<std::optional<arrow::UInt32Builder>, GroupTable::kPartitions>;
+
+// Probe chooses the subtotal strategy from the largest root bucket. Adjacent dictionary
+// IDs can share a prefix, so assigning contiguous ranges can make a subtotal appear to
+// reduce well enough to build extra partial tables. Match the ordinary encoded root's
+// hash partitions, paying for routing only once per distinct ID that reached the rollup.
+arrow::Status PartitionDenseIds(std::span<const std::unique_ptr<DenseTupleGroups>> slots,
+                                std::uint32_t domain, arrow::MemoryPool* pool,
+                                TupleIdBuckets& buckets) {
+  if (slots.empty()) {
+    return arrow::Status::OK();
+  }
+  arrow::UInt32Builder present(pool);
+  ARROW_RETURN_NOT_OK(present.Reserve(domain));
+  for (std::uint32_t id = 0; id < domain; ++id) {
+    if (std::ranges::any_of(
+            slots, [id](const auto& slot) { return slot->seen.Contains(Narrow<int32_t>(id)); })) {
+      present.UnsafeAppend(id);
+    }
+  }
+  ARROW_ASSIGN_OR_RAISE(const auto ids, present.Finish());
+  PoolVector<std::uint64_t> hashes(pool);
+  ARROW_RETURN_NOT_OK(hashes.Resize(Narrow<std::size_t>(ids->length())));
+  ARROW_RETURN_NOT_OK(
+      KeyHashes(arrow::compute::ExecBatch({ids}, ids->length()), {hashes.data(), hashes.size()}));
+  const auto* values = ids->data()->GetValues<std::uint32_t>(1);
+  for (std::size_t i = 0; i < hashes.size(); ++i) {
+    auto& bucket = buckets[hashes[i] & (GroupTable::kPartitions - 1)];
+    if (!bucket) {
+      bucket.emplace(pool);
+    }
+    ARROW_RETURN_NOT_OK(bucket->Append(values[i]));
+  }
+  return arrow::Status::OK();
+}
+
 }  // namespace
 
 arrow::Status PartGroupingSetsOperator::Open(ExecContext& ctx) {
@@ -1837,27 +1874,16 @@ arrow::Status PartGroupingSetsOperator::MergeDense(const ExecContext& ctx) {
   const auto root = roots_.front();
   auto& tables = tables_[root];
   tables.resize(GroupTable::kPartitions);
-  // One owner per ID range. Combine only present states and expand each matched label
+  TupleIdBuckets buckets;
+  ARROW_RETURN_NOT_OK(PartitionDenseIds(slots, domain, pool_, buckets));
+  // One owner per hash bucket. Combine only present states and expand each matched label
   // tuple once. Subtotals still see the original sum and non-null count.
   ARROW_RETURN_NOT_OK(ForEach(executor_, tables.size(), [&](std::size_t p) -> arrow::Status {
     ARROW_ASSIGN_OR_RAISE(tables[p], MakeSubtotal(root, false));
-    const auto begin = Narrow<std::uint32_t>(domain * p / tables.size());
-    const auto end = Narrow<std::uint32_t>(domain * (p + 1) / tables.size());
-    if (begin == end || slots.empty()) {
+    if (!buckets[p]) {
       return arrow::Status::OK();
     }
-    arrow::UInt32Builder ids(pool_);
-    ARROW_RETURN_NOT_OK(ids.Reserve(end - begin));
-    for (auto id = begin; id < end; ++id) {
-      if (std::ranges::any_of(
-              slots, [id](const auto& slot) { return slot->seen.Contains(Narrow<int32_t>(id)); })) {
-        ids.UnsafeAppend(id);
-      }
-    }
-    if (ids.length() == 0) {
-      return arrow::Status::OK();
-    }
-    ARROW_ASSIGN_OR_RAISE(auto indices, ids.Finish());
+    ARROW_ASSIGN_OR_RAISE(auto indices, buckets[p]->Finish());
     const auto count = Narrow<std::uint32_t>(indices->length());
     const std::span from(indices->data()->GetValues<std::uint32_t>(1), count);
     PoolVector<std::uint32_t> order(pool_);

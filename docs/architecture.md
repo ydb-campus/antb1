@@ -851,10 +851,11 @@ index the aggregate state directly. The scan window must fit its estimated state
 512 MiB and a quarter of the remaining query budget. Each batch borrows an accumulator
 with a 128-bit sum, a non-NULL count and a presence bit per ID. Batches with at most
 one row per 1,024 dictionary entries update under the pool lock so a sparse join can
-reuse one accumulator. Other batches update in parallel. Each merge task owns a range
-of IDs and combines just the groups present in at least one accumulator. A worker
-allocation failure requires replay from the beginning because earlier batches may
-already have updated a shared accumulator.
+reuse one accumulator. Other batches update in parallel. The final merge hashes each
+matched ID once, using the same partitions as ordinary grouping by tuple ID. This
+keeps adjacent IDs with a common prefix from biasing the largest-bucket probe that
+chooses how to build subtotals. A worker allocation failure requires replay from the
+beginning because earlier batches may already have updated a shared accumulator.
 
 Otherwise the part tables and merge lanes group on the tuple ID. In both paths each
 distinct ID belongs to one merged partition, so the operator restores the labels once
