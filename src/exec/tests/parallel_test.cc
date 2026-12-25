@@ -4105,6 +4105,125 @@ void CheckGroupScanLookahead(arrow::internal::Executor* executor) {
   EXPECT_EQ(MetricValue(profile, "wide_scan_parts"), 0);
 }
 
+void CheckDenseTupleRollup(arrow::internal::Executor* executor) {
+  // In the small dictionary IDs 0 and 32 share a subtotal. ID 64
+  // occupies a second bitmap word and occurs only with NULL values. The real
+  // (NULL, NULL) tuple and its subtotal need distinct GROUPING bits.
+  std::vector<std::optional<std::string>> topics(65537, "a");
+  std::vector<std::optional<std::string>> shades;
+  shades.reserve(topics.size());
+  for (std::size_t id = 0; id < topics.size(); ++id) {
+    shades.emplace_back(std::to_string(id));
+  }
+  topics[31] = std::nullopt;
+  shades[31] = std::nullopt;
+  topics[64] = "b";
+  const auto topic = testing::Strings(topics);
+  const auto shade = testing::Strings(shades);
+  const auto ids = testing::Int32s({0, 32, 31, 64, 0, 0, 31, 32, 64, 0});
+  const auto decoded_topic = arrow::compute::Take(topic, ids).ValueOrDie().make_array();
+  const auto decoded_shade = arrow::compute::Take(shade, ids).ValueOrDie().make_array();
+  for (const bool average : {true, false}) {
+    SCOPED_TRACE(average);
+    // The two groups in topic a have three and one non-NULL inputs respectively.
+    // The SUM crosses INT64_MAX within one detail group and again in its subtotal.
+    const auto values = average ? testing::Int32s({10, 90, 50, std::nullopt, 20, 30, 70,
+                                                   std::nullopt, std::nullopt, std::nullopt})
+                                : Int64s({std::numeric_limits<int64_t>::max(), 90, 50, std::nullopt,
+                                          20, 30, 70, std::nullopt, std::nullopt, std::nullopt});
+    const plan::AggregateCall call{
+        .kind = average ? plan::AggKind::kAvg : plan::AggKind::kSum,
+        .arg = Column(2, "v", average ? LogicalType::kInteger : LogicalType::kBigInt),
+        .type = average ? LogicalType::kDouble : LogicalType::kHugeInt};
+    // The larger SUM dictionary has very few matches per batch. Even with several
+    // workers it should need only one accumulator.
+    const int32_t domain = average ? 65 : 65537;
+    MemoryBudget budget(std::nullopt);
+    const auto run = [&](MemoryBudget& memory, const std::shared_ptr<arrow::Array>& encoded,
+                         int threads, ProfileNode& profile, bool fail_part = false) {
+      const auto a = encoded ? encoded : decoded_topic;
+      const auto b = encoded ? std::make_shared<arrow::NullArray>(ids->length()) : decoded_shade;
+      const auto schema =
+          arrow::schema({arrow::field("topic", a->type()), arrow::field("shade", b->type()),
+                         arrow::field("v", values->type())});
+      const auto rows = arrow::RecordBatch::Make(schema, ids->length(), {a, b, values});
+      const auto table = std::make_shared<MemoryTable>(
+          schema, arrow::RecordBatchVector{rows->Slice(0, 5), rows->Slice(5, 0), rows->Slice(5)},
+          true);
+      const PartPipeline pipeline =
+          [table, rows, fail_part](int64_t part) -> arrow::Result<std::unique_ptr<Operator>> {
+        if (fail_part && part == 2) {
+          auto source = std::make_unique<testing::ScriptedSource>(
+              rows->schema(), std::vector<Batch>{{.data = rows->Slice(5, 2)}});
+          source->FailAt(1, arrow::Status::OutOfMemory("dense part after first batch"));
+          return source;
+        }
+        return std::make_unique<TableScanOperator>(table, std::vector<int>{0, 1, 2}, part);
+      };
+      PartGroupingSetsOperator op(
+          pipeline, table->num_parts(), 3,
+          {Column(0, "topic", LogicalType::kVarchar), Column(1, "shade", LogicalType::kVarchar)},
+          {{0, 1}, {0}, {}}, {call}, {{.args = {0, 1}}});
+      if (encoded) {
+        auto dictionary = std::make_shared<GroupKeyDictionary>();
+        dictionary->tuple_values = {topic->Slice(0, domain), shade->Slice(0, domain)};
+        op.SetRootDictionary(std::move(dictionary));
+      }
+      op.set_profile(&profile);
+      return Drain(op, {.pool = &memory,
+                        .batch_size = 2,
+                        .executor = threads == 1 ? nullptr : executor,
+                        .threads = threads,
+                        .budget = &memory});
+    };
+    ProfileNode plain;
+    const auto expected = run(budget, nullptr, 1, plain);
+    ASSERT_TRUE(expected.ok()) << expected.status();
+    ASSERT_EQ((*expected)->num_rows(), 8);
+    EXPECT_EQ(MetricValue(plain, "dense_tuple_slots"), 0);
+    const auto held = budget.bytes_allocated();
+    for (const int threads : {1, kThreads}) {
+      SCOPED_TRACE(threads);
+      ProfileNode profile;
+      {
+        const auto result = run(budget, ids, threads, profile);
+        ASSERT_TRUE(result.ok()) << result.status();
+        EXPECT_GT(MetricValue(profile, "dense_tuple_slots"), 0);
+        if (!average) {
+          EXPECT_EQ(MetricValue(profile, "dense_tuple_slots"), 1);
+        }
+        EXPECT_TRUE(SameRows(*SortedRows(*result), *SortedRows(*expected)));
+      }
+      EXPECT_EQ(budget.bytes_allocated(), held);
+    }
+    if (!average) {
+      // The dense scan window exceeds one quarter of this budget. Use the original
+      // encoded plan, which has room for the four matched groups.
+      MemoryBudget limited(16 * 1024 * 1024);
+      ProfileNode profile;
+      const auto result = run(limited, ids, kThreads, profile);
+      ASSERT_TRUE(result.ok()) << result.status();
+      EXPECT_EQ(MetricValue(profile, "dense_tuple_slots"), 0);
+      EXPECT_TRUE(SameRows(*SortedRows(*result), *SortedRows(*expected)));
+    }
+    // Fail on a later slice, after earlier rows have already updated the accumulator.
+    for (const auto bad : std::array<std::optional<int32_t>, 3>{-1, domain, std::nullopt}) {
+      ProfileNode profile;
+      const auto invalid = testing::Int32s({0, 32, 31, 64, 0, 0, 31, 32, 64, bad});
+      const auto result = run(budget, invalid, kThreads, profile);
+      EXPECT_TRUE(result.status().IsInvalid()) << result.status();
+      EXPECT_EQ(budget.bytes_allocated(), held);
+    }
+    // A dense slot can hold earlier parts. Only the whole operator may retry after an update.
+    ProfileNode failed;
+    const auto result = run(budget, ids, kThreads, failed, /*fail_part=*/true);
+    ASSERT_TRUE(result.status().IsOutOfMemory()) << result.status();
+    EXPECT_EQ(result.status().message(), "dense part after first batch");
+    EXPECT_EQ(budget.part_retries(), 0U);
+    EXPECT_EQ(budget.bytes_allocated(), held);
+  }
+}
+
 // Each part ends before the ordinary per-part routing decision. In the nearly unique
 // case, later parts both add to existing sums and introduce new groups.
 void CheckSmallPartRouting(arrow::internal::Executor* executor) {
@@ -4315,6 +4434,7 @@ void CheckSharedLocalGroupTables(arrow::internal::Executor* executor) {
 TEST_F(PartOperatorsTest, RoutedRowsGiveTheSameGroups) {
   const auto pool = Pool();
   CheckGroupScanLookahead(pool.get());
+  CheckDenseTupleRollup(pool.get());
   CheckSmallPartRouting(pool.get());
   CheckSharedLocalGroupTables(pool.get());
   const auto u = Column(0, "u", LogicalType::kBigInt);

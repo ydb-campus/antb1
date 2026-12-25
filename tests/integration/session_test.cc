@@ -137,6 +137,27 @@ TEST(Session, DPhypLimitPreservesD25WithAndWithoutPlacement) {
   }
 }
 
+TEST(Session, DenseRollupFitsBudgetWithClusteredPrefixes) {
+  auto session = engine::Session::Make({.threads = 1, .memory_limit = 6'000'000}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("trips", {Fixture("star/trips.parquet")}).ok());
+  ASSERT_TRUE(session->RegisterParquet("riders", {Fixture("star/riders.parquet")}).ok());
+
+  // Every eight consecutive tuple IDs share a prefix. Contiguous ID ranges make the
+  // subtotal probe choose partial tables that exceed the budget for these wide labels.
+  const auto query = std::format(
+      "SELECT tier,lb,AVG(tr_row) FROM trips JOIN "
+      "(SELECT rd_id,substr('{}',rd_row-rd_row%8+1) AS tier,substr('{}',rd_row+1) AS lb "
+      "FROM riders) d ON tr_rider=rd_id GROUP BY ROLLUP(tier,lb) ORDER BY tier,lb",
+      std::string(1000, 'a'), std::string(1000, 'x'));
+  const auto profile = session->ExplainAnalyze(query);
+  ASSERT_TRUE(profile.ok()) << profile.status();
+  EXPECT_EQ(profile->rows, 267);  // 236 matched tuples, 30 prefixes and the grand total.
+  const auto* rollup = FindNode(*profile->root, "PartGroupingSets");
+  ASSERT_NE(rollup, nullptr);
+  EXPECT_EQ(MetricOf(*rollup, "dense_tuple_slots"), 1);
+  EXPECT_EQ(rollup->fallback_plan(), nullptr);
+}
+
 TEST(Session, PlansFusedBookingExistenceChecksFromSql) {
   auto session = NewSession();
   ASSERT_NE(session, nullptr);

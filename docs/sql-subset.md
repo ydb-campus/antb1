@@ -2285,6 +2285,9 @@ with none of them beside it is a filter the run declined.
   - `narrow_scan_parts` and `wide_scan_parts` count accepted parts in parallel grouped aggregation when it
     adjusts scan lookahead. The narrow target requests one outstanding part per worker and the wide target
     requests four. Memory pressure may reduce the actual number of outstanding parts.
+  - `dense_tuple_slots` counts the accumulators reused across batches when a rollup indexes a single integer
+    SUM or AVG directly by lookup tuple ID. Each batch updates its accumulator without routing rows to merge lanes.
+    `decode_root` includes combining the accumulators before restoring the labels of matched groups.
   - For multi-part grouped aggregation, `group_sample_rows` and `group_sample_local_groups` count the rows and local
     groups from the per-part sample. `group_sample_groups` counts its groups after merging, or zero when
     the sample is rejected before that count. `group_parts_per_task` and `group_task_backlog` report the part and

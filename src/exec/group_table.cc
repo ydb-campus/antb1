@@ -318,6 +318,17 @@ arrow::Result<std::unique_ptr<GroupTable>> GroupTable::Make(
   return table;
 }
 
+arrow::Result<GroupedAggregateProgram> GroupTable::PrepareDense(std::uint32_t groups) {
+  ANTB1_CHECK(keys_.empty());
+  ANTB1_CHECK(num_groups_ == 0);
+  ANTB1_CHECK(!keep_first_keys_);
+  ARROW_ASSIGN_OR_RAISE(auto program, GroupedAggregateProgram::Make(aggregates_, states_, pool_));
+  ANTB1_CHECK(program.supports_local_dispatch());
+  ARROW_RETURN_NOT_OK(program.Resize(groups, memory_));
+  num_groups_ = groups;
+  return program;
+}
+
 arrow::Status GroupTable::AddGroups(std::uint32_t after,
                                     std::vector<std::shared_ptr<arrow::Array>> keys) {
   ARROW_RETURN_NOT_OK(ResizeStates(after));
