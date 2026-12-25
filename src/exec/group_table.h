@@ -108,6 +108,10 @@ class GroupTable {
   GroupTable& operator=(GroupTable&&) = delete;
   ~GroupTable();
 
+  // Give a fresh keyless table one state per external dictionary ID. The returned program
+  // borrows the states. Only use this table as a MergeProjected source afterwards.
+  arrow::Result<GroupedAggregateProgram> PrepareDense(std::uint32_t groups);
+
   // Adds the rows of a batch without a selection. With `group_ids`, each row's group is written
   // there too (a set operation's starters, docs/adr/0039-set-operations.md); without, nothing is
   // copied.

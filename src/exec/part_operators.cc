@@ -12,6 +12,7 @@
 #include <mutex>
 #include <numeric>
 #include <optional>
+#include <span>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -1648,6 +1649,54 @@ std::vector<plan::BoundColumn> PartGroupingSetsOperator::RootKeys(std::size_t ro
   return {std::move(id)};
 }
 
+namespace {
+
+// Only exact sums whose value and count fit regardless of how parts share a slot.
+// Budget for a private accumulator for every task in the scan window.
+bool UseDenseRollup(const GroupKeyDictionary& dictionary,
+                    std::span<const plan::AggregateCall> calls, int64_t parts,
+                    const ExecContext& ctx) {
+  if (calls.size() != 1 || !calls.front().arg || dictionary.tuple_values.empty() || parts <= 0) {
+    return false;
+  }
+  const auto& call = calls.front();
+  const auto input = call.arg->type;
+  if ((call.kind != plan::AggKind::kSum && call.kind != plan::AggKind::kAvg) ||
+      (input != plan::LogicalType::kInteger && input != plan::LogicalType::kBigInt)) {
+    return false;
+  }
+  constexpr int64_t kMaxIds = 262'144;
+  constexpr int64_t kBytesPerId = 32;  // 128-bit sum, 64-bit count, presence and padding
+  const auto domain = dictionary.tuple_values.front().length();
+  if (domain <= 0 || domain > kMaxIds) {
+    return false;
+  }
+  int64_t allowance = int64_t{512} * 1024 * 1024;
+  const auto limit = ctx.budget == nullptr ? std::nullopt : ctx.budget->limit();
+  if (limit) {
+    allowance = std::min(allowance, (*limit - ctx.budget->bytes_allocated()) / 4);
+  }
+  return domain * kBytesPerId * std::min(parts, PartWindow(ctx)) <= allowance;
+}
+
+struct DenseTupleGroups {
+  std::unique_ptr<GroupTable> table;
+  GroupedAggregateProgram program;
+  TupleIdBitmap seen;
+
+  arrow::Status Add(const std::shared_ptr<arrow::RecordBatch>& rows, int column) {
+    // The presence bitmap includes tuples for which all aggregate arguments are NULL.
+    // It also validates the signed dictionary IDs before using them as group indices.
+    ARROW_RETURN_NOT_OK(seen.Add({.data = rows}, column));
+    const auto& ids = rows->column(column);
+    ARROW_ASSIGN_OR_RAISE(auto bound, program.Bind(*rows));
+    return bound.Consume(
+        0, {ids->data()->GetValues<std::uint32_t>(1), Narrow<std::size_t>(ids->length())});
+  }
+};
+
+}  // namespace
+
 arrow::Status PartGroupingSetsOperator::Open(ExecContext& ctx) {
   ARROW_RETURN_NOT_OK(Close());
   pool_ = ctx.pool;
@@ -1670,6 +1719,11 @@ arrow::Status PartGroupingSetsOperator::Open(ExecContext& ctx) {
     }
     set_schemas_.push_back(SetSchema(keys_, shape_.sets[s], aggregates_));
     grouping_.push_back(GroupingValues(shape_.sets[s], grouping_calls_));
+  }
+  if (dictionary_ && !shape_.rollup.empty() && dictionary_->tuple_values.size() == keys_.size() &&
+      UseDenseRollup(*dictionary_, aggregates_, num_parts_, ctx)) {
+    dense_ctx_ = ctx;
+    return arrow::Status::OK();
   }
   std::vector<std::vector<plan::BoundColumn>> root_keys;
   root_keys.reserve(roots_.size());
@@ -1714,6 +1768,130 @@ arrow::Status PartGroupingSetsOperator::Open(ExecContext& ctx) {
                                                           window_, ctx.budget, ctx.knob_reads);
   scheduler_->set_profile(profile());
   return arrow::Status::OK();
+}
+
+arrow::Status PartGroupingSetsOperator::MergeDense(const ExecContext& ctx) {
+  const auto domain = Narrow<std::uint32_t>(dictionary_->tuple_values.front().length());
+  const auto make = [&](std::uint32_t count) -> arrow::Result<std::unique_ptr<DenseTupleGroups>> {
+    ARROW_ASSIGN_OR_RAISE(auto table, GroupTable::Make({}, aggregates_, input_width_, pool_,
+                                                       budget_, /*first_keys=*/false));
+    ARROW_ASSIGN_OR_RAISE(auto program, table->PrepareDense(count));
+    return std::make_unique<DenseTupleGroups>(DenseTupleGroups{
+        .table = std::move(table), .program = std::move(program), .seen = TupleIdBitmap(pool_)});
+  };
+
+  // Reuse accumulators across parts. Only the worker holding a slot can update it.
+  std::mutex mutex;
+  std::vector<std::unique_ptr<DenseTupleGroups>> slots;
+  const auto consume = [&](const Batch& batch) -> arrow::Result<bool> {
+    const ProfileTimer local(profile(), "local_path");
+    ARROW_ASSIGN_OR_RAISE(auto rows, Materialize(batch, pool_));
+    std::unique_ptr<DenseTupleGroups> slot;
+    std::unique_lock lock(mutex);
+    if (!slots.empty()) {
+      slot = std::move(slots.back());
+      slots.pop_back();
+    }
+    // With only a handful of matches, finish under the lock so sparse
+    // batches can share one slot instead of zeroing a whole
+    // dictionary per worker.
+    if (rows->num_rows() > domain / 1024) {
+      lock.unlock();
+    }
+    if (!slot) {
+      ARROW_ASSIGN_OR_RAISE(slot, make(domain));
+      ARROW_RETURN_NOT_OK(slot->seen.Reset(domain));
+    }
+    ARROW_RETURN_NOT_OK(slot->Add(rows, keys_.front().index));
+    if (!lock.owns_lock()) {
+      lock.lock();
+    }
+    slots.push_back(std::move(slot));
+    return true;
+  };
+  auto task = [&, part_ctx = PartContext(ctx)](int64_t part, const std::atomic<bool>& stop,
+                                               PartReads& reads) -> arrow::Result<bool> {
+    const ProfileTimer part_time(profile(), "part_time");
+    ARROW_RETURN_NOT_OK(RunPart(*pipeline_, part, part_ctx, stop, reads, consume));
+    return true;
+  };
+  PartScheduler<bool> parts(num_parts_, std::move(task), executor_, PartWindow(ctx), budget_,
+                            ctx.knob_reads);
+  parts.set_profile(profile());
+  // A slot can already contain earlier parts. On OOM the encoded lookup retries the
+  // entire operator before output, never a part against partially updated state.
+  parts.set_retry_alone(false);
+  while (!parts.done()) {
+    const ProfileTimer wait(profile(), "wait");
+    ARROW_RETURN_NOT_OK(parts.Next().status());
+  }
+  PartsDone();
+
+  const ProfileTimer timer(profile(), "decode_root");
+  if (profile() != nullptr) {
+    profile()->Max("group_key_dictionary_values", MetricUnit::kCount, domain);
+    profile()->Add("dense_tuple_slots", MetricUnit::kCount, Narrow<int64_t>(slots.size()));
+  }
+  tables_.clear();
+  tables_.resize(shape_.sets.size());
+  const auto root = roots_.front();
+  auto& tables = tables_[root];
+  tables.resize(GroupTable::kPartitions);
+  // One owner per ID range. Combine only present states and expand each matched label
+  // tuple once. Subtotals still see the original sum and non-null count.
+  ARROW_RETURN_NOT_OK(ForEach(executor_, tables.size(), [&](std::size_t p) -> arrow::Status {
+    ARROW_ASSIGN_OR_RAISE(tables[p], MakeSubtotal(root, false));
+    const auto begin = Narrow<std::uint32_t>(domain * p / tables.size());
+    const auto end = Narrow<std::uint32_t>(domain * (p + 1) / tables.size());
+    if (begin == end || slots.empty()) {
+      return arrow::Status::OK();
+    }
+    arrow::UInt32Builder ids(pool_);
+    ARROW_RETURN_NOT_OK(ids.Reserve(end - begin));
+    for (auto id = begin; id < end; ++id) {
+      if (std::ranges::any_of(
+              slots, [id](const auto& slot) { return slot->seen.Contains(Narrow<int32_t>(id)); })) {
+        ids.UnsafeAppend(id);
+      }
+    }
+    if (ids.length() == 0) {
+      return arrow::Status::OK();
+    }
+    ARROW_ASSIGN_OR_RAISE(auto indices, ids.Finish());
+    const auto count = Narrow<std::uint32_t>(indices->length());
+    const std::span from(indices->data()->GetValues<std::uint32_t>(1), count);
+    PoolVector<std::uint32_t> order(pool_);
+    ARROW_RETURN_NOT_OK(order.Resize(count));
+    const std::span to(order.data(), order.size());
+    std::ranges::iota(to, 0U);
+    ARROW_ASSIGN_OR_RAISE(auto merged, make(count));
+    for (const auto& source : slots) {
+      // Absent groups contribute a zero sum and a zero count.
+      ARROW_RETURN_NOT_OK(merged->program.MergeGroups(source->program, from, to));
+    }
+    return DecodeGroups(*tables[p], *merged->table, indices, to);
+  }));
+  dictionary_->tuple_values.clear();
+  return arrow::Status::OK();
+}
+
+arrow::Status PartGroupingSetsOperator::DecodeGroups(GroupTable& decoded, const GroupTable& source,
+                                                     const arrow::Datum& ids,
+                                                     std::span<const std::uint32_t> from) const {
+  if (from.empty()) {
+    return arrow::Status::OK();
+  }
+  arrow::compute::ExecContext kernels(pool_);
+  std::vector<arrow::Datum> keys;
+  keys.reserve(keys_.size());
+  for (const auto& label : dictionary_->tuple_values) {
+    ARROW_ASSIGN_OR_RAISE(
+        auto values,
+        arrow::compute::Take(label, ids, arrow::compute::TakeOptions::Defaults(), &kernels));
+    keys.push_back(std::move(values));
+  }
+  return decoded.MergeProjected(source, arrow::compute::ExecBatch(std::move(keys), ids.length()),
+                                from);
 }
 
 arrow::Status PartGroupingSetsOperator::Merge() {
@@ -2182,21 +2360,11 @@ arrow::Status PartGroupingSetsOperator::DecodeRoot() {
     ARROW_ASSIGN_OR_RAISE(auto decoded, MakeSubtotal(root, false));
     if (encoded->num_groups() != 0) {
       ARROW_ASSIGN_OR_RAISE(const auto ids, encoded->uniques());
-      arrow::compute::ExecContext kernels(pool_);
-      std::vector<arrow::Datum> keys;
-      keys.reserve(labels.size());
-      for (const auto& label : labels) {
-        ARROW_ASSIGN_OR_RAISE(
-            auto values, arrow::compute::Take(label, ids.batch.values.front(),
-                                              arrow::compute::TakeOptions::Defaults(), &kernels));
-        keys.push_back(std::move(values));
-      }
       PoolVector<std::uint32_t> from(pool_);
       ARROW_RETURN_NOT_OK(from.Resize(encoded->num_groups()));
       const std::span groups(from.data(), from.size());
       std::ranges::iota(groups, 0U);
-      ARROW_RETURN_NOT_OK(decoded->MergeProjected(
-          *encoded, arrow::compute::ExecBatch(std::move(keys), ids.batch.length), groups));
+      ARROW_RETURN_NOT_OK(DecodeGroups(*decoded, *encoded, ids.batch.values.front(), groups));
     }
     encoded = std::move(decoded);
     return arrow::Status::OK();
@@ -2207,13 +2375,18 @@ arrow::Status PartGroupingSetsOperator::DecodeRoot() {
 
 arrow::Status PartGroupingSetsOperator::Prepare() {
   const GroupingSetsShape& shape = shape_;
-  ARROW_RETURN_NOT_OK(Merge());
-  merged_ = true;
-  scheduler_.reset();
-  PartsDone();
-  if (dictionary_) {
-    ARROW_RETURN_NOT_OK(DecodeRoot());
+  if (dense_ctx_) {
+    ARROW_RETURN_NOT_OK(KeyTableNoBadAlloc([&] { return MergeDense(*dense_ctx_); }));
+    dense_ctx_.reset();
+  } else {
+    ARROW_RETURN_NOT_OK(Merge());
+    scheduler_.reset();
+    PartsDone();
+    if (dictionary_) {
+      ARROW_RETURN_NOT_OK(DecodeRoot());
+    }
   }
+  merged_ = true;
   rows_.assign(shape.sets.size(), {});
   emitted_.assign(shape.sets.size(), false);
   batches_ = 0;
@@ -2336,6 +2509,7 @@ arrow::Status PartGroupingSetsOperator::BuildRows(std::size_t set) {
 }
 
 arrow::Status PartGroupingSetsOperator::Close() {
+  dense_ctx_.reset();
   scheduler_.reset();
   partial_.clear();
   tables_.clear();

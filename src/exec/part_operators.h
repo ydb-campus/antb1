@@ -8,6 +8,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <vector>
 
 #include <arrow/compute/exec.h>
@@ -397,6 +398,9 @@ class PartGroupingSetsOperator final : public PartSink {
   // Runs every part and merges it into the roots' tables, each partition in its own lane.
   arrow::Status Merge();
   std::vector<plan::BoundColumn> RootKeys(std::size_t root) const;
+  arrow::Status MergeDense(const ExecContext& ctx);
+  arrow::Status DecodeGroups(GroupTable& decoded, const GroupTable& source, const arrow::Datum& ids,
+                             std::span<const std::uint32_t> from) const;
   arrow::Status DecodeRoot();
   // Decides each other set's way (reduced per partition first, or merged straight from the root)
   // and returns the first batch. A colocated rollup can build its first level while probing.
@@ -422,6 +426,7 @@ class PartGroupingSetsOperator final : public PartSink {
   std::vector<std::vector<std::size_t>> sets_;
   std::vector<plan::GroupingCall> grouping_calls_;
   std::function<std::optional<int64_t>()> checked_decimal_rows_;
+  std::optional<ExecContext> dense_ctx_;  // runs the dense scheduler on first Next
   std::shared_ptr<GroupKeyDictionary> dictionary_;
   bool per_set_;
   GroupingSetsShape shape_;
