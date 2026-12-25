@@ -388,11 +388,11 @@ struct RestrictionSource {
       leaf = filter->input.get();
     }
     const auto* scan = std::get_if<ScanNode>(leaf);
-    if (!scan || !scan->table) {
+    if (scan == nullptr || !scan->table) {
       return false;
     }
     const auto count = scan->table->exact_row_count();
-    if (!crossed_join || mapped.empty() || !RestrictionIsWorth(count, probe_rows)) {
+    if (!crossed_join || mapped.empty() || !count || !RestrictionIsWorth(count, probe_rows)) {
       return true;
     }
     for (auto& key : mapped) {

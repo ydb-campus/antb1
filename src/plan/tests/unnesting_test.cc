@@ -5,6 +5,7 @@
 #include <format>
 #include <functional>
 #include <limits>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -2202,9 +2203,11 @@ TEST(UnnestingTest, ARestrictionMustFindTheWholeTupleInOneScan) {
 }
 
 TEST(UnnestingTest, PricesFilteredMembershipButCapsTheWholeScan) {
-  const auto scan = [](ColumnId id, int64_t rows) {
+  const auto scan = [](ColumnId id, std::optional<int64_t> rows) {
     auto table = std::make_shared<testing::FakeTable>(testing::AllTypesSchema(), rows);
-    table->WithDistinctCount(0, /*field=*/2, rows);
+    if (rows) {
+      table->WithDistinctCount(0, /*field=*/2, *rows);
+    }
     return std::make_shared<const LogicalNode>(
         ScanNode{.table = table, .fields = {2}, .ids = {id}});
   };
@@ -2233,6 +2236,10 @@ TEST(UnnestingTest, PricesFilteredMembershipButCapsTheWholeScan) {
   EXPECT_EQ(CheaperKeyRestriction(semi), nullptr);
   semi.estimate = 400;
   outer.kind = JoinKind::kLeft;
+  semi.right = std::make_shared<const LogicalNode>(outer);
+  EXPECT_EQ(CheaperKeyRestriction(semi), nullptr);
+  outer.kind = JoinKind::kInner;
+  outer.right = WithInputs(*filtered, {scan(kLookup, std::nullopt)});
   semi.right = std::make_shared<const LogicalNode>(outer);
   EXPECT_EQ(CheaperKeyRestriction(semi), nullptr);
 }
