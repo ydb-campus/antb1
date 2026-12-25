@@ -537,7 +537,9 @@ keeps its own selective join and the final probe keeps its scan partitions. In e
 orientation the shared aggregate can expose 16 ordered ranges of retained batches when
 all three uses are accounted for and the consuming aggregate can merge its parts exactly.
 For wide decimal sums and averages, the producer checks that each summand fits in 64 bits.
-If the check fails, the guarded plan retries with its original readers.
+If the check fails, the runtime trace records `decimal_bound` and the guard retries
+with serial readers. When only the readers were parallelized, the retry keeps the shared
+aggregate and any uniqueness check needed to bound its size.
 
 **Skipping parts.** The physical planner reads only the parts a pipeline's WHERE can match: for each part it asks
 `plan::Table::part_stats` (for Parquet, the row group's column chunk statistics from the footer: exact min, max and

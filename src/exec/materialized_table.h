@@ -51,9 +51,10 @@ class MaterializedTable final : public plan::Table {
 
   // Charges what it holds to `budget` from now on (nullptr: no budget).
   void Reset(MemoryBudget* budget, arrow::MemoryPool* pool = arrow::default_memory_pool());
-  // False if retaining the batch would exceed the cap or the query budget.
-  [[nodiscard]] arrow::Result<bool> TryAppend(std::shared_ptr<arrow::RecordBatch> batch,
-                                              int64_t max_bytes = kMaxBytes);
+  // A parallel reader can fail its exact-merge proof even when the batch fits.
+  enum class AppendResult { kAppended, kRetentionLimit, kDecimalBound };
+  [[nodiscard]] arrow::Result<AppendResult> TryAppend(std::shared_ptr<arrow::RecordBatch> batch,
+                                                      int64_t max_bytes = kMaxBytes);
   [[nodiscard]] int64_t retained_bytes() const;
   // Says the rows are all here. Until this, a scan is an error rather than an empty answer, and
   // exact_row_count() is unknown rather than zero.

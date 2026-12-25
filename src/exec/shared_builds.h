@@ -2,6 +2,7 @@
 
 #include <functional>
 #include <memory>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -67,6 +68,8 @@ class SharedBuildsOperator final : public Operator {
   // The deferred-dimension guard can retry this run with independent groups after dropping
   // the entire consumer and its retained output. PF5 may already have made that switch.
   [[nodiscard]] bool UsedCombinedDomains() const;
+  // The enclosing guard records a rejected batch's reason on its retry edge after Close.
+  [[nodiscard]] std::string_view guard_refusal() const { return guard_refusal_; }
 
  private:
   [[nodiscard]] Operator& ActiveInput() const { return *active_input_; }
@@ -85,6 +88,7 @@ class SharedBuildsOperator final : public Operator {
   // The profile node `unshared_` was built into. Cleared at each Open and set again only when
   // that Open actually runs the original plan.
   ProfileNode* fallback_profile_ = nullptr;
+  std::string_view guard_refusal_;
   bool use_fallback_ = false;
   bool retry_if_empty_ = false;
 };

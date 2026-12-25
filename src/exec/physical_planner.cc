@@ -5533,6 +5533,20 @@ OperatorResult BuildIndependentGroups(const plan::LogicalPlan& plan, ProfileNode
   return BuildUnconditionalPlan(plan, profile, groups, SharedPlanGuard::kNone, {}, trace);
 }
 
+// Only the reader partitioning was speculative. Independent group discovery would
+// also drop aggregates whose size bound depends on checking a unique join build.
+OperatorResult BuildSerialSharedReaders(const plan::LogicalPlan& plan, ProfileNode* profile,
+                                        plan::PlannerTrace* trace) {
+  auto groups = plan::MaterializableSubPlans(plan, false, nullptr, trace);
+  if (SharingDisabled(plan, groups.size(), profile, trace)) {
+    groups.clear();
+  }
+  for (auto& group : groups) {
+    group.parallel_decimal_columns.reset();
+  }
+  return BuildUnconditionalPlan(plan, profile, groups, SharedPlanGuard::kNone, {}, trace);
+}
+
 }  // namespace
 
 arrow::Result<std::unique_ptr<Operator>> BuildPhysicalPlan(const plan::LogicalPlan& plan,
@@ -5610,7 +5624,9 @@ arrow::Result<std::unique_ptr<Operator>> BuildPhysicalPlan(const plan::LogicalPl
     const std::string_view reason =
         guard == SharedPlanGuard::kJoinedInput ? "joined_input" : "parallel_readers";
     ARROW_RETURN_NOT_OK(candidate(reason, groups.size(), plan.root));
-    return MakeGuardedSharedGroups(plan, profile, BuildIndependentGroups, materialized, guard,
+    const auto retry = guard == SharedPlanGuard::kParallelReaders ? BuildSerialSharedReaders
+                                                                  : BuildIndependentGroups;
+    return MakeGuardedSharedGroups(plan, profile, retry, materialized, guard,
                                    /*require_unique_order=*/false, trace);
   }
   if (trace != nullptr) {

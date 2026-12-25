@@ -269,8 +269,14 @@ class VerifiedPlanOperator final : public Operator {
     const auto closed = fast.Close();
     if (!closed.ok() || !kept.ok() || !*kept) {
       if (!kept.ok() || !closed.ok()) {
-        Verification(kept.status().IsOutOfMemory() || closed.IsOutOfMemory() ? "candidate_oom"
-                                                                             : "candidate_error");
+        const auto* shared = dynamic_cast<const SharedBuildsOperator*>(&fast);
+        if (kept.status().IsOutOfMemory() || closed.IsOutOfMemory()) {
+          Verification("candidate_oom");
+        } else if (shared != nullptr && !shared->guard_refusal().empty()) {
+          Verification(shared->guard_refusal());
+        } else {
+          Verification("candidate_error");
+        }
       }
       return false;
     }
