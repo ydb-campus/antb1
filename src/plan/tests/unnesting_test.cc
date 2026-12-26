@@ -2176,6 +2176,34 @@ TEST(UnnestingTest, RestrictsGroupsWithTheSmallerEquivalentKeyThroughAProjection
   }
 }
 
+TEST(UnnestingTest, ChecksDecimalWideningThroughoutTheMembershipProbe) {
+  auto catalog = MakeCatalog();
+  const auto schema = arrow::schema(
+      {arrow::field("k", arrow::int16()), arrow::field("v", arrow::decimal128(4, 2))});
+  ASSERT_TRUE(catalog.Register("many", std::make_shared<testing::FakeTable>(schema, 10000)).ok());
+  // An empty exact membership set can skip the entire probe, including join residuals
+  // and conversions in aggregate arguments. The catalog has no physical decimal bounds.
+  // Comparing the average with a decimal column, however, converts in DOUBLE.
+  for (const auto& [aggregate, residual, threshold, cheaper] :
+       {std::tuple{"MAX(m.v)", "", "0", true}, std::tuple{"AVG(m.v)", "", "a.v", true},
+        std::tuple{"MAX(CAST(m.v AS DECIMAL(5,3)))", "", "0", false},
+        std::tuple{"MAX(m.v)", " AND CAST(m.v AS DECIMAL(5,3)) > CAST(n.v AS DECIMAL(5,3))", "0",
+                   false}}) {
+    const auto sql = std::format(
+        "SELECT a.k FROM many a JOIN t ON a.k = t.i16 WHERE "
+        "(SELECT {} FROM many m JOIN many n ON m.k = n.k{} WHERE m.k = a.k) > {}",
+        aggregate, residual, threshold);
+    SCOPED_TRACE(sql);
+    const auto plan = BindSql(sql, catalog, {.join_order = JoinOrderSearch::kDPccp});
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    testing::TraceRecorder sink;
+    const auto result = UnnestWithParity(plan->root, sink);
+    ASSERT_TRUE(result.ok()) << result.status();
+    EXPECT_NE(sink.Find("key_restriction", cheaper ? "cheaper_domain" : "clone_outer"), nullptr)
+        << TreeText(*result);
+  }
+}
+
 TEST(UnnestingTest, ARestrictionMustFindTheWholeTupleInOneScan) {
   auto catalog = MakeCatalog();
   ASSERT_TRUE(

@@ -3891,6 +3891,61 @@ TEST_F(SharedBuildsTest, NestedShareKeepsTheMembershipReadersFilterColumn) {
   EXPECT_EQ(MetricSum(shared, "shared_fallbacks"), 0);
 }
 
+// The cheaper scan of d admits key 0, which never survives a JOIN d. UNION ALL preserves
+// the order of the four groups while making the probe large enough for a key restriction.
+void CheckExtraMembershipKey(std::string_view query,
+                             const std::vector<std::optional<int64_t>>& expected) {
+  const auto table = [](const std::vector<std::optional<int64_t>>& keys,
+                        const std::shared_ptr<arrow::Array>& values) {
+    const auto schema =
+        arrow::schema({arrow::field("k", arrow::int64()), arrow::field("v", values->type())});
+    const auto batch =
+        arrow::RecordBatch::Make(schema, values->length(), {testing::Int64s(keys), values});
+    return std::make_shared<MemoryTable>(schema, arrow::RecordBatchVector{batch}, /*split=*/true);
+  };
+  std::vector<std::optional<int64_t>> keys{1, 2, 3};
+  keys.resize(20, 4);
+  std::vector<std::optional<int64_t>> values{1, 1, 40'000};
+  values.resize(20, 1);
+  plan::Catalog catalog;
+  ASSERT_TRUE(catalog.Register("a", table(keys, testing::Int64s(values))).ok());
+  ASSERT_TRUE(catalog.Register("d", table({0, 1, 2, 3}, testing::Int64s({1, 1, 1, 1}))).ok());
+  std::vector<std::optional<int64_t>> probe_keys{0, 1, 2, 3};
+  probe_keys.resize(50, 0);
+  std::vector<std::optional<std::string>> rates(probe_keys.size(), "1");
+  rates.front() = "10000";
+  ASSERT_TRUE(catalog.Register("x", table(probe_keys, testing::Decimals(4, 2, rates))).ok());
+  const auto parsed = sql::Parse(query);
+  ASSERT_TRUE(parsed.has_value());
+  const auto optimized = plan::BindAndOptimize(*parsed, catalog);
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+  ProfileNode profile;
+  MemoryBudget budget(std::nullopt);
+  const auto rows = RunPeriods(*optimized, profile, budget, /*batch_size=*/2);
+  ASSERT_TRUE(rows.ok()) << rows.status();
+  EXPECT_TRUE((*rows)->column(0)->Equals(arrow::ChunkedArray(testing::Int64s(expected))));
+}
+
+TEST_F(SharedBuildsTest, KeepsMembershipProbeBatchesForACheckedCastBeforeLimit) {
+  // With key 0, the second probe window contains both 2 and 3. Evaluating it to
+  // reach the second match would cast 40000 before LIMIT can stop execution.
+  CheckExtraMembershipKey(
+      "WITH p AS (SELECT a.k, a.v FROM a JOIN d ON a.k = d.k WHERE "
+      "(SELECT MAX(m.k) FROM (SELECT k FROM x UNION ALL SELECT k FROM x) m WHERE m.k = d.k) >= 0) "
+      "SELECT k FROM p WHERE CAST(v AS SMALLINT) > 0 LIMIT 2",
+      {1, 2});
+}
+
+TEST_F(SharedBuildsTest, KeepsUnmatchedMembershipKeysOutOfDecimalWidening) {
+  // The unscaled 10000 on key 0 exceeds the declared precision. Even a nominal
+  // widening to DECIMAL(5,3) checks that the rescaled value fits.
+  CheckExtraMembershipKey(
+      "SELECT COUNT(*) FROM a JOIN d ON a.k = d.k WHERE "
+      "(SELECT CAST(MAX(m.v) AS DECIMAL(5,3)) FROM "
+      "(SELECT k, v FROM x UNION ALL SELECT k, v FROM x) m WHERE m.k = d.k) > 0",
+      {3});
+}
+
 // Change only the outer join's build side, keeping the semi join and its inputs intact.
 plan::LogicalPlan NestedWithGroupedBuild(plan::LogicalPlan plan) {
   const auto replace = [](const auto& self,

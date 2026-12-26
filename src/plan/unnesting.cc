@@ -4139,26 +4139,40 @@ bool SafeBindingWindow(const WindowCall& call) {
           (call.aggregate == AggKind::kAvg && !OrderSensitiveAggregate(aggregate)));
 }
 
+enum class InnerCheck { kProjection, kGuarded, kExtraGroups };
+
+// Extra groups can carry actual values outside a DECIMAL's declared precision.
+// Prove that even a widening conversion can evaluate those values.
+bool SafeInnerExpression(const ExprPtr& expr, const LogicalNodePtr& input, JoinExpression site,
+                         InnerCheck check) {
+  if (check == InnerCheck::kExtraGroups) {
+    return CheckJoinExpression(expr, input, site, nullptr) == ReorderProof::kTotal;
+  }
+  return CanEvaluateOnUnmatchedRow(*expr, site == JoinExpression::kResidual ? nullptr : input);
+}
+
 // A derived table may hide a checked expression behind an ordinary column reference.
-const LogicalNode* FirstUnsafeInnerNode(const LogicalNodePtr& input, bool guarded,
-                                        const std::set<const LogicalNode*>& existing_inputs,
-                                        const Expr* deferred_match,
-                                        const std::set<ColumnId>* widening_bindings,
-                                        std::span<const ColumnId> exact_scalar_values,
-                                        bool allow_safe_dependent, bool binding_windows) {
+const LogicalNode* FirstUnsafeInnerNode(const LogicalNodePtr& input, InnerCheck check,
+                                        const std::set<const LogicalNode*>& existing_inputs = {},
+                                        const Expr* deferred_match = nullptr,
+                                        const std::set<ColumnId>* widening_bindings = nullptr,
+                                        std::span<const ColumnId> exact_scalar_values = {},
+                                        bool allow_safe_dependent = false,
+                                        bool binding_windows = false) {
   if (existing_inputs.contains(input.get())) {
     return nullptr;
   }
   for (const auto& child : InputsOf(*input)) {
     if (const auto* unsafe =
-            FirstUnsafeInnerNode(child, guarded, existing_inputs, nullptr, widening_bindings,
+            FirstUnsafeInnerNode(child, check, existing_inputs, nullptr, widening_bindings,
                                  exact_scalar_values, allow_safe_dependent, binding_windows)) {
       return unsafe;
     }
   }
+  const bool guarded = check != InnerCheck::kProjection;
   const bool safe = std::visit(
-      [guarded, deferred_match, widening_bindings, exact_scalar_values, allow_safe_dependent,
-       binding_windows](const auto& node) {
+      [&input, check, guarded, deferred_match, widening_bindings, exact_scalar_values,
+       allow_safe_dependent, binding_windows](const auto& node) {
         using Node = std::decay_t<decltype(node)>;
         if constexpr (std::is_same_v<Node, ComputeNode>) {
           return std::ranges::all_of(node.exprs, [&](const ExprPtr& expr) {
@@ -4166,7 +4180,7 @@ const LogicalNode* FirstUnsafeInnerNode(const LogicalNodePtr& input, bool guarde
               return CanEvaluateUnboundProjection(*expr, node.input);
             }
             if (widening_bindings == nullptr) {
-              return CanEvaluateOnUnmatchedRow(*expr, node.input);
+              return SafeInnerExpression(expr, node.input, JoinExpression::kCompute, check);
             }
             return allow_safe_dependent
                        ? SafeDomainCorrelation(*expr, node.input, *widening_bindings)
@@ -4189,8 +4203,9 @@ const LogicalNode* FirstUnsafeInnerNode(const LogicalNodePtr& input, bool guarde
           return (!traits.single_match || exact_scalar) &&
                  std::ranges::all_of(node.residual, [&](const ExprPtr& expr) {
                    return expr.get() == deferred_match ||
-                          (guarded ? CanEvaluateOnUnmatchedRow(*expr, nullptr)
-                                   : SafeBeforeMembership(*expr));
+                          (guarded
+                               ? SafeInnerExpression(expr, input, JoinExpression::kResidual, check)
+                               : SafeBeforeMembership(*expr));
                  });
         } else if constexpr (std::is_same_v<Node, DependentJoinNode>) {
           // A single join may expose a cardinality error on a binding that
@@ -4210,6 +4225,17 @@ const LogicalNode* FirstUnsafeInnerNode(const LogicalNodePtr& input, bool guarde
       },
       *input);
   return safe ? nullptr : input.get();
+}
+
+const LogicalNode* FirstUnsafeInnerNode(const LogicalNodePtr& input, bool guarded,
+                                        const std::set<const LogicalNode*>& existing_inputs,
+                                        const Expr* deferred_match,
+                                        const std::set<ColumnId>* widening_bindings,
+                                        std::span<const ColumnId> exact_scalar_values,
+                                        bool allow_safe_dependent, bool binding_windows) {
+  return FirstUnsafeInnerNode(input, guarded ? InnerCheck::kGuarded : InnerCheck::kProjection,
+                              existing_inputs, deferred_match, widening_bindings,
+                              exact_scalar_values, allow_safe_dependent, binding_windows);
 }
 
 bool ConsumesAllBindings(std::span<const Ancestor> above, std::span<const ColumnId> values = {}) {
@@ -4556,11 +4582,11 @@ arrow::Result<Rewritten> NormalizeScalarCorrelation(const Correlation& correlati
 }
 
 // Even a NULL select item can have an operand that raises on the empty aggregate values.
-bool CanSkipEmptyScalarItem(const Step& step) {
+bool CanSkipScalarItem(const Step& step, InnerCheck check) {
   if (step.role == Role::kMap) {
     if (const auto* compute = std::get_if<ComputeNode>(step.node.get())) {
       return std::ranges::all_of(compute->exprs, [&](const ExprPtr& expr) {
-        return CanEvaluateOnUnmatchedRow(*expr, compute->input);
+        return SafeInnerExpression(expr, compute->input, JoinExpression::kCompute, check);
       });
     }
   }
@@ -4570,11 +4596,40 @@ bool CanSkipEmptyScalarItem(const Step& step) {
   return step.role != Role::kJoin;
 }
 
+// Unmatched groups can change the probe windows of the join back to the outer rows.
+// A checked expression below LIMIT could then run on a row beyond the last match.
+bool CanRebatchGroups(std::span<const Ancestor> above) {
+  const auto total_filter = [](const Predicate& predicate) {
+    if (CanSkipPredicate(predicate)) {
+      return true;
+    }
+    // Comparing a decimal column with an average in DOUBLE converts the decimal
+    // directly to DOUBLE. Every stored value converts without a checked rescale.
+    if (predicate.kind != Predicate::Kind::kCompareColumns || !predicate.column ||
+        !predicate.other) {
+      return false;
+    }
+    const auto left = predicate.column->type;
+    const auto right = predicate.other->type;
+    return (left == LogicalType::kDecimal && right == LogicalType::kDouble) ||
+           (left == LogicalType::kDouble && right == LogicalType::kDecimal);
+  };
+  GroupFilterContext context;
+  for (const auto& parent : above) {
+    if (const auto* filter = std::get_if<FilterNode>(parent.node);
+        filter != nullptr && std::ranges::all_of(filter->predicates, total_filter)) {
+      continue;
+    }
+    context = context.ForInput(*parent.node);
+  }
+  return context.CanMove();
+}
+
 // An empty membership build can skip its probe. A nonempty superset can
 // expose a checked argument or nested expression on that probe. Without
 // a retry, keep both keys and per-group state fixed width.
 bool CanAdmitExtraGroups(const GroupAggregateNode& group, const LogicalNodePtr& probe,
-                         const Spine& spine) {
+                         const Spine& spine, std::span<const Ancestor> above) {
   const auto variable_key = [](const BoundColumn& key) {
     return key.type == LogicalType::kVarchar;
   };
@@ -4584,9 +4639,11 @@ bool CanAdmitExtraGroups(const GroupAggregateNode& group, const LogicalNodePtr& 
            call.type == LogicalType::kVarchar;
   };
   return std::ranges::none_of(group.keys, variable_key) &&
-         std::ranges::none_of(group.aggregates, unsafe) &&
-         std::ranges::all_of(spine.steps, CanSkipEmptyScalarItem) &&
-         FirstUnsafeInnerNode(probe, /*guarded=*/true) == nullptr;
+         std::ranges::none_of(group.aggregates, unsafe) && CanRebatchGroups(above) &&
+         std::ranges::all_of(
+             spine.steps,
+             [](const Step& step) { return CanSkipScalarItem(step, InnerCheck::kExtraGroups); }) &&
+         FirstUnsafeInnerNode(probe, InnerCheck::kExtraGroups) == nullptr;
 }
 
 bool CanCloneGroupedProbe(const LogicalNodePtr& probe) {
@@ -4715,7 +4772,9 @@ arrow::Result<Rewritten> ValueJoin(const Correlation& correlation, const Spine& 
     join_back = JoinBack::kLeft;
   }
   if (!empty_outer && guarded && join_back == JoinBack::kInner &&
-      !std::ranges::all_of(spine.steps, CanSkipEmptyScalarItem)) {
+      !std::ranges::all_of(spine.steps, [](const Step& step) {
+        return CanSkipScalarItem(step, InnerCheck::kGuarded);
+      })) {
     join_back = JoinBack::kLeft;
   }
   // Grouping can visit keys that no outer row reads. A checked aggregate requires an
@@ -4958,8 +5017,9 @@ arrow::Result<Rewritten> ValueJoin(const Correlation& correlation, const Spine& 
         if (!restricted && !prefilter) {
           // A group over one scan and its local filters and maps has no earlier reduction to copy.
           if (!correlation.in_nested_scalar_build || CanCloneGroupedProbe(join.left)) {
-            const bool allow_extra_groups = join_back == JoinBack::kInner && !guarded && !having &&
-                                            !outer_maps && CanAdmitExtraGroups(node, right, spine);
+            const bool allow_extra_groups =
+                join_back == JoinBack::kInner && !guarded && !having && !outer_maps &&
+                CanAdmitExtraGroups(node, right, spine, correlation.above);
             right = RestrictToTheOuterKeys(std::move(right), join, equivalent,
                                            representatives.null_equal, described, join_back,
                                            last_id, correlation.build_side_ratio, correlation.trace,
