@@ -1166,6 +1166,10 @@ arrow::Result<std::shared_ptr<const PipelineBuilds>> PipelineBuildsOf(
   return builds;
 }
 
+// The most of a probe's rows a build may hold and still be worth filtering with (ADR 0029).
+// Use the full scan's cardinality both when preparing the build and in CanFilterRows.
+constexpr int64_t kFilterBuildShare = 16;
+
 void PlanComponentFilters(const plan::ScanNode& scan, const PipelineBuilds& builds,
                           std::span<const int64_t> kept);
 
@@ -1198,6 +1202,15 @@ arrow::Result<Parts> PartsOf(const plan::LogicalNodePtr& node, const plan::ScanN
                        std::move(live_compute_input), shared_top));
   if (builds != nullptr && late == nullptr && above == nullptr && shared_top == nullptr &&
       dictionary_keys.empty()) {
+    // Both ordinary and narrow row filters check this limit before considering
+    // the key layout. Shared builds can have other readers with a larger probe.
+    if (const auto rows = scan.table->exact_row_count(); rows && *rows >= 0) {
+      for (const auto& build : builds->builds) {
+        if (build->kind() == plan::JoinKind::kInner) {
+          build->SetMaxBloomRows(*rows / kFilterBuildShare);
+        }
+      }
+    }
     PlanComponentFilters(scan, *builds, *kept);
   }
   int64_t sample = 0;
@@ -1947,11 +1960,6 @@ std::vector<bool> FilterOnlyFields(const plan::FilterNode& filter, const plan::S
   }
   return any ? out : std::vector<bool>{};
 }
-
-// The most of a probe's rows a build may hold and still be worth filtering with: a build of more
-// than this share of them rejects too little to pay for the hash of every probe row (ADR 0029's
-// D1).
-constexpr int64_t kFilterBuildShare = 16;
 
 // The most of its own key range a direct-layout build may cover and still be worth filtering with
 // when it publishes to a join above the innermost: the filter's cost is paid on every probe row,

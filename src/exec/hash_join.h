@@ -181,6 +181,9 @@ class JoinBuild {
   void EnablePeriodRouting() { route_periods_ = true; }
   [[nodiscard]] ProfileNode* profile() const { return profile_; }
   void SetBuildRowLimit(std::optional<int64_t> limit) { build_row_limit_ = limit; }
+  // Only for a build used by a single scan pipeline. Larger builds cannot supply
+  // a Bloom row filter to that scan but may still prune whole parts.
+  void SetMaxBloomRows(int64_t rows) { max_bloom_rows_ = rows; }
   // Only for a build dedicated to a distinct intersection. Its only reader collects
   // the dictionary ID at this build field and ignores all other join output columns.
   void UseTupleIds(int field) { tuple_id_field_ = field; }
@@ -225,6 +228,7 @@ class JoinBuild {
   std::unique_ptr<JoinMarks> rejected_;
   std::unique_ptr<JoinMarks> active_marks_;
   std::shared_ptr<const KeyFilter> key_filter_;
+  std::optional<int64_t> max_bloom_rows_;
   std::shared_ptr<const PeriodRoutes> period_routes_;
   std::optional<CompositePruning> composite_pruning_;
   std::optional<ComponentFilter> component_filter_;

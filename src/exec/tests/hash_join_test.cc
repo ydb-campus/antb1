@@ -6862,6 +6862,68 @@ TEST_F(HashJoinPlanTest, ADirectBuildTakesNoRowFilterAndStillPrunesParts) {
   }
 }
 
+TEST_F(HashJoinPlanTest, LargeBuildKeepsPartPruningAcrossTheRowFilterShareThreshold) {
+  // The upper build spans two parts, with a duplicate negative minimum. Its sparse
+  // direct index can filter rows through the lower join when the scan is large enough.
+  constexpr int64_t kRows = KeyFilter::kMaxPublishedKeys + 2;
+  constexpr int64_t kHigh = (kRows - 1) * 12;
+  const auto build = KeyTable("b", 2, kRows / 2, [](int64_t i) { return i < 2 ? -1 : i * 12; });
+  const auto lower = KeyTable("l", 1, 8, [](int64_t i) { return i; });
+  const auto id = Column(1, "pid", LogicalType::kBigInt);
+  const auto high = std::to_string(kHigh);
+  const Rows expected{{"-1", "2", "2", "2", "-1", "0"},
+                      {"-1", "2", "2", "2", "-1", "1"},
+                      {high, "5", "5", "5", high, std::to_string(kRows - 1)}};
+  for (const bool filter_rows : {false, true}) {
+    SCOPED_TRACE(filter_rows);
+    const auto probe =
+        KeyTable("p", 4, 2, [](int64_t i) { return i < 5 ? i - 3 : kHigh + (i - 5); });
+    // At exactly one sixteenth the row filter is still eligible. One fewer
+    // reported probe row rules it out, leaving only the range for part pruning.
+    probe->set_claimed_rows((kRows * 16) - (filter_rows ? 0 : 1));
+    const auto inner = JoinOf(ScanOf(probe, "p"), ScanOf(lower, "l"), {id}, {MixedColumn("l", 0)});
+    const auto outer =
+        JoinOf(inner, ScanOf(build, "b"), {MixedColumn("p", 0)}, {MixedColumn("b", 0)});
+    ProfileNode profile(true);
+    const auto result = RunPlan(PlanOf(outer, 6), ContextOf(nullptr, 4096), &profile);
+    ASSERT_TRUE(result.ok()) << result.status();
+    ASSERT_EQ(profile.children().size(), 3U);
+    const auto& upper = *profile.children()[1];
+    ASSERT_EQ(upper.name(), "HashBuild");
+    EXPECT_EQ(MetricOf(upper, "direct"), 1);
+    EXPECT_EQ(MetricOf(upper, "range_only_filter").value_or(0), filter_rows ? 0 : 1);
+    EXPECT_TRUE(MetricOf(upper, "key_filter_build").has_value());
+    EXPECT_TRUE(MetricOf(upper, "table_build").has_value());
+    testing::ExpectRuntimeChoice(
+        upper, "key_filter_build", filter_rows ? "bloom" : "range_only",
+        plan::TraceOutcome::kApplied,
+        {{"rows", kRows}, {"max_bloom_rows", filter_rows ? kRows : kRows - 1}});
+    EXPECT_EQ(KeyFiltersIn(profile), filter_rows ? 1 : 0);
+    EXPECT_EQ(probe->filtered_scans(), filter_rows ? 2 : 0);
+    EXPECT_EQ(probe->scanned_parts(), (std::vector<int64_t>{1, 2}));
+    EXPECT_EQ(RowsOf(**result), expected);
+  }
+}
+
+TEST_F(HashJoinPlanTest, KeepsExactPartPruningAtTheNonNullPublicationLimit) {
+  // The input exceeds the publication limit, but the join drops its NULL key.
+  // Only an exact filter can skip the part holding the gap between 0 and 2.
+  const auto build =
+      KeyTable("b", 1, KeyFilter::kMaxPublishedKeys + 1, [](int64_t i) -> std::optional<int64_t> {
+        return i == 0 ? std::nullopt : std::optional((i - 1) * 2);
+      });
+  const auto probe = KeyTable("p", 3, 1, [](int64_t i) { return i; });
+  const auto join = JoinOf(ScanOf(probe, "p"), ScanOf(build, "b"), {MixedColumn("p", 0)},
+                           {MixedColumn("b", 0)}, BuildSide::kLeft);
+  ProfileNode profile;
+  const auto result = RunPlan(PlanOf(join, 4), ContextOf(nullptr, 4096), &profile);
+  ASSERT_TRUE(result.ok()) << result.status();
+  ASSERT_EQ(profile.children().size(), 2U);
+  EXPECT_EQ(MetricOf(*profile.children()[1], "range_only_filter").value_or(0), 0);
+  EXPECT_EQ(probe->scanned_parts(), (std::vector<int64_t>{0, 2}));
+  EXPECT_EQ(RowsOf(**result), (Rows{{"0", "1", "0", "0"}, {"2", "2", "2", "2"}}));
+}
+
 TEST_F(HashJoinPlanTest, CombinedDomainsRequireExactPartPruningBeforeTheProbeOpens) {
   // The two domains match a row in the first and last probe parts. Each has an exact key
   // filter by itself, but their union exceeds the limit and its min/max spans the middle part.

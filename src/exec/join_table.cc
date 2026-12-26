@@ -1979,9 +1979,19 @@ bool CanPublishKeyFilter(const std::shared_ptr<const JoinBuildSpec>& spec) {
           spec->keys().front().type == plan::LogicalType::kDate);
 }
 
-arrow::Result<std::shared_ptr<KeyFilter>> JoinTableBuilder::MakeKeyFilter() const {
+arrow::Result<std::shared_ptr<KeyFilter>> JoinTableBuilder::MakeKeyFilter(
+    std::optional<int64_t> max_bloom_rows) const {
   if (!CanPublishKeyFilter(spec_)) {
     return nullptr;
+  }
+  // Release has already combined the bounds of all nonempty parts for a direct
+  // candidate, even if a sparse domain ultimately requires a hashed table. Below
+  // the publication limit the exact key list can prune gaps within that range.
+  if (max_bloom_rows && next_part_ == num_parts_ && failed_.ok() &&
+      std::cmp_greater(num_rows_, *max_bloom_rows) &&
+      std::cmp_greater(num_rows_, KeyFilter::kMaxPublishedKeys) && spec_->direct_candidate() &&
+      !spec_->any_null_equal()) {
+    return KeyFilter::Make(Narrow<int64_t>(num_rows_), budget_, std::pair{min_key_, max_key_});
   }
   int64_t rows = 0;
   for (const std::shared_ptr<const JoinBuildPart>& part : parts_) {

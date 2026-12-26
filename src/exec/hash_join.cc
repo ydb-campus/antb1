@@ -527,9 +527,31 @@ arrow::Status JoinBuild::BuildTable(ExecContext& ctx) {
   std::shared_ptr<KeyFilter> key_filter;
   {
     const ProfileTimer finish(profile_, "finish");
-    // Before Finish: it frees the parts the per-row hashes live in (ADR 0029's D1).
-    ARROW_ASSIGN_OR_RAISE(key_filter, builder->MakeKeyFilter());
-    ARROW_ASSIGN_OR_RAISE(table_, builder->Finish(ctx.composite_filter_used, profile_));
+    {
+      // Finish frees the parts containing the per-row hashes (ADR 0029's D1).
+      const ProfileTimer filter(profile_, "key_filter_build");
+      const bool ordinary =
+          lookup_cache_ == nullptr && ctx.join_filter == CombinedJoinFilter::kOrdinary;
+      const auto limit = ordinary ? max_bloom_rows_ : std::nullopt;
+      ARROW_ASSIGN_OR_RAISE(key_filter, builder->MakeKeyFilter(limit));
+      if (profile_ != nullptr && key_filter != nullptr) {
+        const bool range = key_filter->range_only();
+        if (range) {
+          profile_->Add("range_only_filter", MetricUnit::kCount, 1);
+        }
+        TraceChoice(profile_, "runtime", "key_filter_build", plan::TraceOutcome::kApplied,
+                    range ? "range_only" : "bloom",
+                    {{"rows", key_filter->keys()},
+                     {"max_bloom_rows", limit.value_or(-1)},
+                     {"exact_limit", KeyFilter::kMaxPublishedKeys},
+                     {"direct_candidate", spec_->direct_candidate()},
+                     {"null_equal", spec_->any_null_equal()}});
+      }
+    }
+    {
+      const ProfileTimer table(profile_, "table_build");
+      ARROW_ASSIGN_OR_RAISE(table_, builder->Finish(ctx.composite_filter_used, profile_));
+    }
     if (profile_ != nullptr && build_row_limit_) {
       TraceChoice(profile_, "runtime", "build_guard", plan::TraceOutcome::kApplied, "within_limit",
                   {{"limit", *build_row_limit_},

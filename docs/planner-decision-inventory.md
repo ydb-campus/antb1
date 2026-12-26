@@ -30,7 +30,7 @@ can miss a covered site because its inputs never reached that decision.
 | cost | 15 | 0 | 0 |
 | search | 35 | 0 | 0 |
 | physical | 31 | 0 | 0 |
-| run | 37 | 0 | 0 |
+| run | 38 | 0 | 0 |
 | io | 9 | 0 | 0 |
 
 ### Coverage roadmap
@@ -440,6 +440,7 @@ survived. In particular, check `sharing.trial` and `planning.attempt` before ass
 | run.join_layout | exec/join_table.cc#JoinTable | runtime.join_layout | covered | Reports the direct directory decision, parallel array initialization and key range width. Zero width keeps the hash partitions. |
 | run.composite_filter | exec/join_table.cc#UseCompositeFilter | runtime.composite_filter | covered | Reports whether a speculative composite filter was built and how the rejection sample controlled its use. |
 | run.component_bitmap | exec/hash_join.cc#PrepareComponentFilter | runtime.composite_filter | covered | Reports the build size and retry gates, attempts on each eligible component and bytes retained for a sparse bitmap. |
+| run.key_filter_build | exec/hash_join.cc#BuildTable | runtime.key_filter_build | covered | Distinguishes Bloom and range-only publication. Reports the build cardinality, exact key limit, direct index eligibility, NULL equality and the maximum build size for a row filter. A negative maximum means no size cutoff was supplied. |
 | run.key_filter | exec/physical_planner.cc#KeyScanOf | runtime.key_scan runtime.group_filter | covered | Reports the selected key, priority and error barriers, exact or range filtering and skipped parts. |
 | run.scan_sample | exec/table_scan.cc#SampleRejectsKeys | runtime.scan_sample | covered | Compares sampled key rejections against the threshold for applying the filter. |
 | run.filter_order | exec/scan_filter.cc#Order | runtime.filter_order | covered | Records the rank and estimated rejection per evaluation cost for each pushed filter. |

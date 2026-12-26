@@ -46,7 +46,19 @@ bool VisitComponent(std::span<const std::shared_ptr<arrow::RecordBatch>> chunks,
 
 }  // namespace
 
-arrow::Result<std::shared_ptr<KeyFilter>> KeyFilter::Make(int64_t num_keys, MemoryBudget* budget) {
+KeyFilter::KeyFilter() {
+  // Range-only filters and exact component bitmaps have no hashes. With a zero block
+  // mask, every hash selects this all-ones block and passes the ordinary Bloom test.
+  static constexpr auto kPassThrough = [] {
+    std::array<std::uint32_t, kWordsPerBlock> block{};
+    block.fill(std::numeric_limits<std::uint32_t>::max());
+    return block;
+  }();
+  blocks_ = kPassThrough.data();
+}
+
+arrow::Result<std::shared_ptr<KeyFilter>> KeyFilter::Make(
+    int64_t num_keys, MemoryBudget* budget, std::optional<std::pair<int64_t, int64_t>> range_only) {
   if (num_keys <= 0) {
     return nullptr;
   }
@@ -71,11 +83,17 @@ arrow::Result<std::shared_ptr<KeyFilter>> KeyFilter::Make(int64_t num_keys, Memo
   }
   auto filter = std::shared_ptr<KeyFilter>(new KeyFilter());
   filter->memory_.Reset(budget);
+  filter->keys_ = num_keys;
+  // Keep the size and budget checks above even for an interval. Publishing a filter
+  // where there was none could skip a probe part and hide an evaluation error.
+  if (range_only) {
+    filter->PublishKeys({}, range_only->first, range_only->second);
+    return filter;
+  }
   ARROW_RETURN_NOT_OK(filter->memory_.Resize(bytes));
   filter->words_.assign(blocks * kWordsPerBlock, 0);
   filter->blocks_ = filter->words_.data();
   filter->block_mask_ = blocks - 1;
-  filter->keys_ = num_keys;
   filter->bits_bytes_ = bytes;
   return filter;
 }
@@ -133,14 +151,6 @@ std::shared_ptr<const KeyFilter> KeyFilter::TryMakeComponentBitmap(
     if (!VisitComponent(chunks, column, insert)) {
       return nullptr;
     }
-    // No single-column hashes exist for this build. A consumer that only knows how to use
-    // Bloom filters must keep every row. The zero block mask routes every hash here.
-    static constexpr auto kPassThrough = [] {
-      std::array<std::uint32_t, kWordsPerBlock> block{};
-      block.fill(std::numeric_limits<std::uint32_t>::max());
-      return block;
-    }();
-    filter->blocks_ = kPassThrough.data();
     return filter;
   } catch (const std::bad_alloc&) {
     return nullptr;
@@ -152,6 +162,9 @@ bool KeyFilter::ReserveKeys(int64_t count) {
 }
 
 void KeyFilter::Add(std::uint64_t hash) {
+  if (words_.empty()) {
+    return;  // A completed range has no Bloom bits to set.
+  }
   std::uint32_t* block = words_.data() + BlockAt(hash);
   for (std::size_t word = 0; word < kWordsPerBlock; ++word) {
     block[word] |= MaskWord(hash, word);

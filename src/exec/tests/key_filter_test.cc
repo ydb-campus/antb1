@@ -8,6 +8,7 @@
 #include <optional>
 #include <random>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <arrow/api.h>
@@ -147,6 +148,35 @@ TEST(KeyFilterTest, TheCapAdmitsAWholeSizeClassAndRefusesTheNext) {
           << c.why << ": a refused filter charged the budget";
     }
   }
+}
+
+TEST(KeyFilterTest, RangeOnlyKeepsPublicationLimitsAndNeverRejectsAHash) {
+  constexpr auto kRange = std::pair<int64_t, int64_t>{-19, 25};
+  constexpr int64_t kRows = KeyFilter::kMaxPublishedKeys + 1;
+  MemoryBudget budget(int64_t{4} * 1024 * 1024);
+  const auto filter = KeyFilter::Make(kRows, &budget, kRange).ValueOrDie();
+  ASSERT_NE(filter, nullptr);
+  EXPECT_TRUE(filter->range_only());
+  EXPECT_EQ(filter->bytes(), 0);
+  EXPECT_EQ(budget.bytes_allocated(), 0);
+  EXPECT_EQ(filter->keys(), kRows);
+  EXPECT_FALSE(filter->has_exact_keys());
+  EXPECT_FALSE(filter->dense_range().has_value());
+  EXPECT_FALSE(filter->MayHoldAKeyIn(-80, -20));
+  EXPECT_TRUE(filter->MayHoldAKeyIn(-20, -19));
+  EXPECT_TRUE(filter->MayHoldAKeyIn(25, 30));
+  EXPECT_FALSE(filter->MayHoldAKeyIn(26, 30));
+  const auto hashes = Hashes(1024, 1047);
+  filter->Add(hashes);
+  for (const auto hash : hashes) {
+    filter->Prefetch(hash);
+    EXPECT_TRUE(filter->MayContain(hash));
+  }
+  // Publishing a new interval when the original filter would have been absent
+  // can suppress an error on the skipped probe part.
+  MemoryBudget small(int64_t{1} * 1024 * 1024);
+  EXPECT_EQ(KeyFilter::Make(kRows, &small, kRange).ValueOrDie(), nullptr);
+  EXPECT_EQ(KeyFilter::Make(KeyFilter::kMaxBytes, nullptr, kRange).ValueOrDie(), nullptr);
 }
 
 TEST(KeyFilterTest, NoFilterWithoutKeys) {
