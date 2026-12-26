@@ -35,6 +35,7 @@
 #include <arrow/util/thread_pool.h>
 #include <gtest/gtest.h>
 
+#include "antb1/exec/group_aggregate.h"
 #include "antb1/exec/join_table.h"
 #include "antb1/exec/memory_budget.h"
 #include "antb1/exec/operator.h"
@@ -44,6 +45,7 @@
 #include "../group_table.h"
 #include "../hash_join.h"
 #include "../key_table.h"
+#include "../part_operators.h"
 #include "../part_scheduler.h"
 #include "../partition_lanes.h"
 #include "../slice.h"
@@ -57,6 +59,7 @@ namespace {
 struct AllocationHook {
   std::int64_t skip = 0;
   std::int64_t count = 0;
+  std::size_t only_size = 0;                      // zero matches every allocation
   std::int64_t seen = 0;                          // allocations made since it was armed
   std::int64_t failed = 0;                        // and those that failed
   const std::function<void()>* before = nullptr;  // runs, unarmed, before the first failure
@@ -66,9 +69,9 @@ struct AllocationHook {
 constinit thread_local AllocationHook* armed_hook = nullptr;
 
 // Whether the allocation operator new is making fails.
-bool FailAllocation() {
+bool FailAllocation(std::size_t size) {
   AllocationHook* const hook = armed_hook;
-  if (hook == nullptr) {
+  if (hook == nullptr || (hook->only_size != 0 && hook->only_size != size)) {
     return false;
   }
   ++hook->seen;
@@ -89,7 +92,7 @@ bool FailAllocation() {
 }
 
 void* Allocate(std::size_t size) {
-  if (FailAllocation()) {
+  if (FailAllocation(size)) {
     throw std::bad_alloc();
   }
   void* memory = std::malloc(size == 0 ? 1 : size);
@@ -150,10 +153,11 @@ constexpr std::int64_t kMaxSkips = 100000;
 class FailAllocations {
  public:
   explicit FailAllocations(std::int64_t skip, std::int64_t count = 1,
-                           std::function<void()> before = {})
+                           std::function<void()> before = {}, std::size_t only_size = 0)
       : before_(std::move(before)),
         hook_{.skip = skip,
               .count = count,
+              .only_size = only_size,
               .seen = 0,
               .failed = 0,
               .before = before_ ? &before_ : nullptr} {
@@ -165,7 +169,7 @@ class FailAllocations {
   FailAllocations& operator=(FailAllocations&&) = delete;
   ~FailAllocations() { armed_hook = nullptr; }
 
-  // The allocations made since it was armed, and those that failed.
+  // The matching allocations made since it was armed, and those that failed.
   [[nodiscard]] std::int64_t seen() const { return hook_.seen; }
   [[nodiscard]] std::int64_t failed() const { return hook_.failed; }
 
@@ -1217,6 +1221,68 @@ TEST_F(JoinTableBadAllocTest, AOneRowPrepareThatRunsOutOfMemoryHoldsNothing) {
 // ---- a GROUP BY's key table ----
 
 class KeyTableBadAllocTest : public testing::ExecTest {};
+
+TEST_F(KeyTableBadAllocTest, OrderedSumCountsGroupsOnlyAfterPublishingItsBatches) {
+  const auto schema = arrow::schema({arrow::field("k", arrow::int64())});
+  const auto batch = arrow::RecordBatch::Make(schema, 2, {Int64s({7, 7})});
+  const PartPipeline pipeline = [&](int64_t) -> arrow::Result<std::unique_ptr<Operator>> {
+    return std::make_unique<testing::ScriptedSource>(
+        schema, std::vector<Batch>{{.data = batch, .selection = {}}});
+  };
+  const auto key = testing::Column(0, "k", LogicalType::kBigInt);
+  const plan::AggregateCall sum{
+      .kind = plan::AggKind::kSum, .arg = key, .type = LogicalType::kHugeInt};
+  const GroupAggregateOperator serial(pipeline(0).ValueOrDie(), {key}, {sum});
+
+  // Preseed the metrics so the last allocation of this size in Next() is the fresh
+  // operator's rows_.push_back. Calibrate on this platform to avoid failing allocations
+  // inside Arrow calls that cannot unwind.
+  enum class Phase { kWarmup, kCount, kVerify, kFail };
+  int64_t matching = 0;
+  for (const auto phase : {Phase::kWarmup, Phase::kCount, Phase::kVerify, Phase::kFail}) {
+    const bool fail = phase == Phase::kFail;
+    ProfileNode profile;
+    profile.Add("part_time", MetricUnit::kNanos, 0);
+    profile.Add("groups", MetricUnit::kCount, 0);
+    profile.Add("ordered_sum", MetricUnit::kCount, 0);
+    profile.Add("ordered_sum_fallback", MetricUnit::kCount, 0);
+    PartGroupAggregateOperator op(pipeline, 1, 1, {key}, {sum}, serial.output_schema());
+    op.AllowOrderedSum();
+    op.set_profile(&profile);
+    std::atomic<bool> used = false;
+    ExecContext ctx{.multi_part_grouping_used = &used};
+    ASSERT_TRUE(op.Open(ctx).ok());
+    int64_t seen = 0;
+    const auto first = [&] {
+      const FailAllocations hook(fail ? matching - 1 : 0, fail ? 1 : 0, {},
+                                 sizeof(arrow::RecordBatchVector));
+      auto result = op.Next();
+      seen = hook.seen();
+      return result;
+    }();
+    ASSERT_TRUE(first.ok()) << first.status();
+    ASSERT_EQ(first->selected_rows(), 1);
+    EXPECT_EQ(first->data->column(1)->GetScalar(0).ValueOrDie()->ToString(), "14");
+    const auto end = op.Next();
+    ASSERT_TRUE(end.ok()) << end.status();
+    EXPECT_TRUE(end->end());
+    ASSERT_TRUE(op.Close().ok());
+    EXPECT_EQ(used.load(), !fail);
+    for (const auto& metric : profile.metrics()) {
+      if (metric.name == "ordered_sum_fallback") {
+        EXPECT_EQ(metric.value, fail ? 1 : 0);
+      } else if (metric.name == "groups") {
+        EXPECT_EQ(metric.value, 1);
+      }
+    }
+    if (phase == Phase::kCount) {
+      ASSERT_GT(seen, 0);
+      matching = seen;
+    } else if (phase == Phase::kVerify) {
+      ASSERT_EQ(seen, matching);
+    }
+  }
+}
 
 // A part slices its key batch and selection mask before building the local hash table. Every
 // allocation for these slices can fail: the worker can then pass on the original input.

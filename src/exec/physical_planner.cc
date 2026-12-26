@@ -138,10 +138,12 @@ struct AggregateFilter {
 // inputs into its children. With `top_n` (a top-N right above `node`), a partitioned grouped
 // aggregation keeps only each partition's first rows in its order (PartitionTopN). With `above`, a
 // join over this node published a filter its grouped aggregate may apply (AggregateFilter).
+// `ordered_sum` names a SEMI build's group, carried only through its projection and HAVING.
 OperatorResult Build(const plan::LogicalNodePtr& node, std::optional<int64_t> part = std::nullopt,
                      ProfileNode* slot = nullptr, const LateScan* late = nullptr,
                      const PartitionTopN* top_n = nullptr, const PipelineBuilds* builds = nullptr,
-                     const AggregateFilter* above = nullptr, bool keep_dense_probe = false);
+                     const AggregateFilter* above = nullptr, bool keep_dense_probe = false,
+                     const plan::GroupAggregateNode* ordered_sum = nullptr);
 // The operator profiled into `slot` (with the node's EXPLAIN line when it has no detail yet); the
 // operator itself without a slot.
 OperatorResult Profiled(OperatorResult op, const plan::LogicalNodePtr& node, ProfileNode* slot);
@@ -909,6 +911,95 @@ arrow::Result<Parts> PartsOf(const plan::LogicalNodePtr& node, const plan::ScanN
                              std::vector<int> live_compute_input = {},
                              const std::shared_ptr<JoinBuild>& shared_top = {});
 
+// Part bounds can rule out disorder between parts, but say nothing about the order within a
+// part. The operator checks that order and combines equal keys across boundaries before HAVING.
+bool OrderedSumParts(const plan::ScanNode& scan, const plan::BoundColumn& key,
+                     const plan::BoundColumn& value) {
+  if (scan.table == nullptr) {
+    return false;
+  }
+  const auto matches = [&](const plan::BoundColumn& column) {
+    const auto index = TryNarrow<std::size_t>(column.index);
+    if (!index || *index >= scan.fields.size()) {
+      return false;
+    }
+    const int field = scan.fields[*index];
+    const auto& schema = scan.table->schema();
+    return field >= 0 && field < schema->num_fields() &&
+           schema->field(field)->type()->Equals(plan::ToArrow(column.type));
+  };
+  if (!matches(key) || !matches(value)) {
+    return false;
+  }
+  const int field = scan.fields[Narrow<std::size_t>(key.index)];
+  Int128 previous = std::numeric_limits<int64_t>::min();
+  Int128 rows = 0;
+  const int64_t parts = scan.table->num_parts();
+  for (int64_t part = 0; part < parts; ++part) {
+    const auto stats = scan.table->part_stats(part, field);
+    if (!stats || stats->rows <= 0 || stats->null_count != 0 || !stats->min || !stats->max ||
+        *stats->min < previous || *stats->max < *stats->min ||
+        *stats->max > std::numeric_limits<int64_t>::max()) {
+      return false;
+    }
+    previous = *stats->max;
+    rows += stats->rows;
+  }
+  // With at most INT64_MAX inputs, a sum of signed 64-bit values fits in Int128 in any order.
+  return rows > 0 && rows <= std::numeric_limits<int64_t>::max();
+}
+
+// Only membership observes these groups. A right-built SEMI emits the probe rows, so no
+// consumer can observe the order in which the grouping operator returns the build keys.
+const plan::GroupAggregateNode* OrderedMembershipSum(const plan::JoinNode& join) {
+  using plan::LogicalType;
+  if (join.kind != plan::JoinKind::kSemi || join.build != plan::BuildSide::kRight ||
+      join.keys.size() != 1 || join.keys.front().null_equal || !join.residual.empty() ||
+      join.keys.front().right.index != 0 || join.keys.front().right.type != LogicalType::kBigInt ||
+      join.outer_key_restriction != plan::JoinNode::Restriction::kNone ||
+      join.verify_dimension_business_field || join.prepare_probe_build_first ||
+      join.shared_group_prefilter || join.routes_periods || join.build_row_limit) {
+    return nullptr;
+  }
+  const auto* input = join.right.get();
+  while (const auto* project = std::get_if<plan::ProjectNode>(input)) {
+    if (project->columns.size() != 1 || !project->constants.empty() ||
+        project->columns.front().index != 0 ||
+        project->columns.front().type != LogicalType::kBigInt) {
+      return nullptr;
+    }
+    input = project->input.get();
+  }
+  const auto* filter = std::get_if<plan::FilterNode>(input);
+  if (input == join.right.get() || filter == nullptr || filter->predicates.size() != 1) {
+    return nullptr;
+  }
+  const auto* group = std::get_if<plan::GroupAggregateNode>(filter->input.get());
+  if (group == nullptr || group->keys.size() != 1 ||
+      group->keys.front().type != LogicalType::kBigInt || group->aggregates.size() != 1) {
+    return nullptr;
+  }
+  const auto& sum = group->aggregates.front();
+  const auto& having = filter->predicates.front();
+  if (sum.kind != plan::AggKind::kSum || !sum.arg ||
+      having.kind != plan::Predicate::Kind::kCompare || !having.column ||
+      having.column->index != 1 || having.column->type != sum.type ||
+      !plan::CanSkipPredicate(having)) {
+    return nullptr;
+  }
+  const auto type = sum.arg->type;
+  const bool integer = type == LogicalType::kBigInt && sum.type == LogicalType::kHugeInt;
+  const bool decimal =
+      type == LogicalType::kDecimal && type.width() <= LogicalType::kMaxNarrowDecimalWidth &&
+      sum.type == LogicalType::Decimal(LogicalType::kMaxDecimalWidth, type.scale());
+  const auto* scan = std::get_if<plan::ScanNode>(group->input.get());
+  if ((!integer && !decimal) || scan == nullptr ||
+      !OrderedSumParts(*scan, group->keys.front(), *sum.arg)) {
+    return nullptr;
+  }
+  return group;
+}
+
 // The build of a join of shape `shape`, profiled into `slot` (nullptr: not profiled): keyless for
 // a one-row join, which keeps every column, and for a nested loop (ADR 0040), which keeps those
 // read above or by its residuals. A build input that is a part pipeline is built from its parts,
@@ -1081,7 +1172,8 @@ arrow::Result<std::shared_ptr<JoinBuild>> MakeJoinBuild(
                           "gather_parts");
   }
   ARROW_ASSIGN_OR_RAISE(
-      auto input, Build(shape.build, std::nullopt, slot == nullptr ? nullptr : slot->Child(0)));
+      auto input, Build(shape.build, std::nullopt, slot == nullptr ? nullptr : slot->Child(0),
+                        nullptr, nullptr, nullptr, nullptr, false, OrderedMembershipSum(join)));
   ARROW_ASSIGN_OR_RAISE(auto spec, spec_of(input->output_schema(), shape.build.get()));
   return with_row_limit(
       std::make_shared<JoinBuild>(std::move(spec), std::move(input), slot, join.kind,
@@ -3276,6 +3368,7 @@ struct Builder {
   // remapped, and every other node drops it.
   const AggregateFilter* above = nullptr;
   bool keep_dense_probe = false;  // this chain feeds live-column compaction
+  const plan::GroupAggregateNode* ordered_sum = nullptr;
 
   // The profile node of the operator's input `k` (per part as the operator is). A node's name,
   // detail and per-part flag are written by the first build of its plan (at planning time, before
@@ -3549,8 +3642,8 @@ struct Builder {
     // own contract). The branch over this one does not read it -- it builds the scan itself, from
     // the joins of the scan's own pipeline -- which is why an offer does not reach a scan whose
     // predicates are pushed. Not the filter slot: a scan applies the conjunction of the two.
-    ARROW_ASSIGN_OR_RAISE(auto input,
-                          Build(node.input, part, Input(), late, nullptr, builds, above));
+    ARROW_ASSIGN_OR_RAISE(auto input, Build(node.input, part, Input(), late, nullptr, builds, above,
+                                            false, ordered_sum));
     return std::make_unique<FilterOperator>(std::move(input), node.predicates);
   }
   OperatorResult operator()(const plan::WindowNode& node) const {
@@ -3618,8 +3711,8 @@ struct Builder {
         }
       }
     }
-    ARROW_ASSIGN_OR_RAISE(auto input,
-                          Build(node.input, part, Input(), nullptr, nullptr, builds, carried));
+    ARROW_ASSIGN_OR_RAISE(auto input, Build(node.input, part, Input(), nullptr, nullptr, builds,
+                                            carried, false, ordered_sum));
     std::vector<int> columns;
     std::vector<std::shared_ptr<arrow::Scalar>> constants;
     columns.reserve(node.columns.size());
@@ -3964,6 +4057,8 @@ struct Builder {
           choices.group_layout = "partitioned_handoff";
         } else if (layout == LocalGroupLayout::kSingle) {
           choices.group_layout = "single_lookup";
+        } else if (ordered_sum == &node) {
+          choices.group_layout = "ordered_sum_candidate";
         }
         choices.partition_top_n = partition_top_n != nullptr;
         TraceChoice(slot, "physical", "group_strategy", plan::TraceOutcome::kApplied,
@@ -3990,6 +4085,9 @@ struct Builder {
           partition_top_n == nullptr ? std::nullopt
                                      : std::optional<PartitionTopN>(*partition_top_n),
           layout);
+      if (ordered_sum == &node) {
+        op->AllowOrderedSum();
+      }
       if (handoff != nullptr) {
         op->HandOffTables(*handoff);
       }
@@ -4840,7 +4938,7 @@ OperatorResult Profiled(OperatorResult op, const plan::LogicalNodePtr& node, Pro
 OperatorResult Build(const plan::LogicalNodePtr& node, std::optional<int64_t> part,
                      ProfileNode* slot, const LateScan* late, const PartitionTopN* top_n,
                      const PipelineBuilds* builds, const AggregateFilter* above,
-                     bool keep_dense_probe) {
+                     bool keep_dense_probe, const plan::GroupAggregateNode* ordered_sum) {
   if (node == nullptr) {
     TraceChoice(slot, "physical", "build_failure", plan::TraceOutcome::kFailed, "missing_input");
     return arrow::Status::Invalid("logical plan node without its input");
@@ -4899,7 +4997,8 @@ OperatorResult Build(const plan::LogicalNodePtr& node, std::optional<int64_t> pa
                                      .top_n = top_n,
                                      .builds = builds,
                                      .above = above,
-                                     .keep_dense_probe = keep_dense_probe},
+                                     .keep_dense_probe = keep_dense_probe,
+                                     .ordered_sum = ordered_sum},
                              *node),
                   node, slot);
 }
