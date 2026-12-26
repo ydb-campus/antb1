@@ -37,6 +37,10 @@ class GroupFilterContext {
 // Does this tree include a multi-input order from the provisional binder?
 bool HasDeferredOrder(const LogicalNodePtr& node);
 
+// On OOM, keep the selected lookup build but evaluate its predicates on matched pairs.
+// Returns an empty plan if the optimized plan did not precompute a lookup prefix.
+LogicalPlan RetryWithoutLookupPrefix(const LogicalPlan& optimized, const LogicalPlan& saved);
+
 // Rule-based rewrites of a bound plan, applied in this order (docs/architecture.md). The unnesting
 // pass runs first. On search exhaustion direct callers keep a nonprovisional tree.
 // An unverified provisional order requires the statement for rebinding, otherwise

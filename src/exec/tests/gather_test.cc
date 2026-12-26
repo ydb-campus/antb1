@@ -1,6 +1,6 @@
 // Gathering rows of several chunks into one array (gather.h): the arrays ChunkColumns takes once,
 // each the array its chunk keeps (also for a chunk that boxes its columns only when asked), and
-// GatherRows over them, for each type with a typed loop and for the slice path (BOOLEAN), with
+// GatherRows over them, for each type with a typed loop and for the slice path (TIME64), with
 // NULLs in the data and, with kWithNulls, refs that name no row: always the rows read one at a
 // time.
 
@@ -40,7 +40,7 @@ using testing::Timestamps;
 using testing::UInt16s;
 using Chunks = std::vector<std::shared_ptr<arrow::RecordBatch>>;
 
-// A column of every type GatherRows has a typed loop for, then a BOOLEAN one (the slice path), with
+// A column of every type GatherRows has a typed loop for, then a TIME64 one (the slice path), with
 // values made from `values` (NULL where it has none, all >= 0).
 arrow::ArrayVector ColumnsOf(const std::vector<std::optional<int64_t>>& values) {
   std::vector<std::optional<int16_t>> smallints;
@@ -85,7 +85,8 @@ arrow::ArrayVector ColumnsOf(const std::vector<std::optional<int64_t>>& values) 
           Decimals(18, 2, decimals),
           Decimals(38, 0, hugeints),
           Strings(texts),
-          Bools(flags)};
+          Bools(flags),
+          ArrayOf<arrow::Time64Builder>(arrow::time64(arrow::TimeUnit::MICRO), micros)};
 }
 
 // Three chunks of ColumnsOf's columns: 3 rows, none, and 4 rows made from ArrayData, so that the

@@ -2749,6 +2749,14 @@ are not prerequisites for using the 2.0 oracle. Intentional differences are regi
   Duplicate keys still produce every matching pair. The rule requires an order-independent result
   grouping and, for a slice, ordering by all grouping keys. With a memory limit the original build
   remains available for retry.
+  For a single residual disjunction on this lookup, the optimizer can compute the leading
+  lookup-only predicates once per build row. It stores their nullable Boolean result when this
+  lets the build drop a payload column. Predicates must be safe even on unmatched rows. Eligible
+  operands are direct columns and substrings of a column with constant INTEGER positions and
+  lengths. The optimizer skips this computation when statistics show the join keys have
+  disjoint ranges. A true result skips the remaining terms, while false and NULL still evaluate
+  them in order. If precomputation runs out of memory under a limit, the engine retries the
+  lookup build with the full predicate on matched pairs before trying the original build.
   When an inner join matches every column of an `INTERSECT DISTINCT` on equal types, the binder caps its
   estimated rows at the other input's estimate. Filters can preserve this guarantee, including computed
   conditions. Partial keys, computed replacements for keys and `INTERSECT ALL` have no such guarantee.
