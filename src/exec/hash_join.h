@@ -145,6 +145,21 @@ class JoinBuild {
     composite_pruning_ = CompositePruning{.columns = columns, .ranges = std::nullopt};
   }
   [[nodiscard]] const auto& composite_pruning() const { return composite_pruning_; }
+  // An inner join above another probe can reject rows on either equality alone. A negative
+  // column means that component cannot safely reach the scan. PrepareBuilds publishes at most
+  // one bitmap per pipeline, separate from key_filter() whose consumers expect a single key.
+  struct ComponentFilter {
+    std::array<int, 2> columns;
+    int64_t max_rows;
+    int column = -1;
+    std::shared_ptr<const KeyFilter> bitmap;
+  };
+  void EnableComponentFilter(std::array<int, 2> columns, int64_t max_rows) {
+    component_filter_ = ComponentFilter{.columns = columns, .max_rows = max_rows, .bitmap = {}};
+  }
+  [[nodiscard]] const auto& component_filter() const { return component_filter_; }
+  // Called on the consumer thread after all builds are ready, before any probe runs.
+  [[nodiscard]] bool PrepareComponentFilter(const ExecContext& ctx);
   // A speculative build could admit parts its independent readers would prune.
   [[nodiscard]] bool needs_pruning_retry() const { return needs_pruning_retry_; }
   // The marks of the table's rows while it holds them, for the probes to mark into and for the
@@ -212,6 +227,7 @@ class JoinBuild {
   std::shared_ptr<const KeyFilter> key_filter_;
   std::shared_ptr<const PeriodRoutes> period_routes_;
   std::optional<CompositePruning> composite_pruning_;
+  std::optional<ComponentFilter> component_filter_;
 };
 
 // Whether a join emits its build's rows, and whether the unmatched ones, are the join-kind table's

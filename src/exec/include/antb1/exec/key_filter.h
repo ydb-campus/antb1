@@ -9,6 +9,7 @@
 #include <vector>
 
 #include <arrow/result.h>
+#include <arrow/type_fwd.h>
 
 #include "antb1/common/int128.h"
 #include "antb1/exec/memory_budget.h"
@@ -83,6 +84,13 @@ class KeyFilter {
   // test already approved then fails.
   static arrow::Result<std::shared_ptr<KeyFilter>> Make(int64_t num_keys, MemoryBudget* budget);
 
+  // An exact row filter for one INT32 or INT64 column of a composite build. Returns null for
+  // NULL keys, unsupported input, a wide or dense domain or insufficient memory. Only
+  // ContainsExact can reject a key here. Hash and part tests always pass.
+  [[nodiscard]] static std::shared_ptr<const KeyFilter> TryMakeComponentBitmap(
+      std::span<const std::shared_ptr<arrow::RecordBatch>> chunks, int column,
+      MemoryBudget* budget);
+
   // Adds `hash`. Not thread-safe: the build fills the filter on one thread before any probe reads
   // it.
   void Add(std::uint64_t hash);
@@ -154,7 +162,7 @@ class KeyFilter {
   // Called before publishing a completed direct join build to its probes.
   void TryBuildExactBitmap();
 
-  // A bounded integer span with every key published and enough room for an exact row filter.
+  // A bounded integer span with every key represented in the bitmap.
   [[nodiscard]] bool has_exact_bitmap() const { return !exact_bits_.empty(); }
   [[nodiscard]] bool ContainsExact(int64_t key) const {
     const auto index = static_cast<std::uint64_t>(key) - exact_base_;
@@ -163,7 +171,7 @@ class KeyFilter {
   }
   [[nodiscard]] std::span<const Int128> published_keys() const { return key_values_; }
 
-  // The keys it was sized for, and its bytes.
+  // The key count used for Bloom sizing, or the distinct values in a component bitmap.
   [[nodiscard]] int64_t keys() const { return keys_; }
   [[nodiscard]] int64_t bytes() const { return memory_.bytes(); }
 
@@ -194,11 +202,14 @@ class KeyFilter {
     return ((hash >> 32U) & block_mask_) * kWordsPerBlock;
   }
   [[nodiscard]] const std::uint32_t* BlockOf(std::uint64_t hash) const {
-    return words_.data() + BlockAt(hash);
+    return blocks_ + BlockAt(hash);
   }
 
   std::vector<std::uint32_t> words_;  // kWordsPerBlock per block, a power of two of blocks
-  std::uint64_t block_mask_ = 0;      // blocks - 1
+  // Points to words_ (fixed at construction) or the shared pass-through block for exact-only
+  // filters, keeping the per-row Bloom test branch-free when selecting a block.
+  const std::uint32_t* blocks_ = nullptr;
+  std::uint64_t block_mask_ = 0;  // blocks - 1
   int64_t keys_ = 0;
   MemoryReservation memory_;
   // The bits' own bytes, so that a charge for the values is absolute and therefore idempotent:

@@ -15,6 +15,7 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -930,6 +931,11 @@ JoinTable::JoinTable(std::shared_ptr<const JoinBuildSpec> spec, MemoryBudget* bu
   }
 }
 
+template <class T>
+void JoinTable::ReleaseStorage::operator()(T* data) const noexcept {
+  std::allocator<T>{}.deallocate(data, count);
+}
+
 JoinTable::~JoinTable() = default;
 
 JoinTable::KeyView JoinTable::ViewOf(const arrow::ArrayData& data, int width, bool with_validity) {
@@ -1014,8 +1020,71 @@ int64_t JoinTable::MemoryUsage() const {
                          (chunks_.capacity() * sizeof(std::shared_ptr<arrow::RecordBatch>)) +
                          (null_chunks_.capacity() * sizeof(std::shared_ptr<arrow::RecordBatch>)) +
                          (chunk_keys_.capacity() * sizeof(KeyView)) +
-                         (rows_.capacity() * sizeof(JoinRowRef)) +
-                         (offsets_.capacity() * sizeof(std::uint32_t)));
+                         (rows_.size() * sizeof(JoinRowRef)) +
+                         (offsets_.size() * sizeof(std::uint32_t)));
+}
+
+// JoinRowRef's default member initializers would touch every page on the consumer thread
+// even with make_unique_for_overwrite. Allocate the array first and let each task construct
+// its own slice. ForEach waits for all submitted tasks, including on an error path.
+arrow::Status JoinTable::InitializeStorage(std::size_t rows, std::size_t offsets,
+                                           arrow::internal::Executor* executor) {
+  if (rows == 0) {
+    return arrow::Status::OK();
+  }
+  const auto allocate = []<class T>(Storage<T>& storage, std::size_t count) {
+    static_assert(std::is_trivially_destructible_v<T>);
+    static_assert(std::is_nothrow_default_constructible_v<T>);
+    storage = Storage<T>{std::allocator<T>{}.allocate(count), ReleaseStorage{count}};
+    return std::span<T>(storage.get(), count);
+  };
+  rows_ = allocate(rows_storage_, rows);
+  if (offsets > 0) {
+    offsets_ = allocate(offsets_storage_, offsets);
+  }
+  const std::size_t lanes = executor == nullptr ? 1 : kJoinPartitions;
+  const auto initialize = [&](std::size_t lane) {
+    const auto begin = (rows * lane) / lanes;
+    const auto end = (rows * (lane + 1)) / lanes;
+    std::uninitialized_default_construct_n(rows_.data() + begin, end - begin);
+    if (offsets > 0) {
+      const auto start = (offsets * lane) / lanes;
+      const auto stop = (offsets * (lane + 1)) / lanes;
+      std::uninitialized_value_construct_n(offsets_.data() + start, stop - start);
+    }
+    return arrow::Status::OK();
+  };
+  return executor == nullptr ? initialize(0) : ForEach(executor, lanes, initialize);
+}
+
+std::uint64_t JoinTable::DirectRangeWidth(
+    std::span<const std::shared_ptr<const JoinBuildPart>> parts, std::size_t rows) const {
+  // Every lane inspects every part's bounds. A part crossing a boundary needs to be
+  // scanned by both lanes. Bound both total work and the slowest lane's share of it.
+  if (parts.size() < kJoinPartitions || parts.size() > rows / kJoinPartitions) {
+    return 0;
+  }
+  const auto width = (span_ / kJoinPartitions) + 1;
+  const auto lane_of = [&](int64_t key) {
+    return (static_cast<std::uint64_t>(key) - static_cast<std::uint64_t>(min_key_)) / width;
+  };
+  std::array<std::size_t, kJoinPartitions> visits{};
+  std::size_t total = 0;
+  for (const auto& part : parts) {
+    if (part->num_rows_ == 0) {
+      continue;
+    }
+    const auto count = Narrow<std::size_t>(part->num_rows_);
+    const auto last = lane_of(part->max_key_);
+    for (auto lane = lane_of(part->min_key_); lane <= last; ++lane) {
+      total += count;
+      visits[lane] += count;
+      if (total > 2 * rows || visits[lane] > 4 * rows / kJoinPartitions) {
+        return 0;
+      }
+    }
+  }
+  return width;
 }
 
 arrow::Status JoinTable::Build(std::span<const std::shared_ptr<const JoinBuildPart>> parts,
@@ -1040,6 +1109,23 @@ arrow::Status JoinTable::Build(std::span<const std::shared_ptr<const JoinBuildPa
                        (span < kSparseDirectSlotsPerRow * num_rows &&
                         Affordable(budget_, Narrow<int64_t>((span + 3) * sizeof(std::uint32_t)))));
   layout_ = direct ? Layout::kDirect : Layout::kHashed;
+  // Reserve everything but the hashed directories before allocation, including the direct
+  // index's spare counting slot. Each parallel task initializes at least 1 MiB on average.
+  const auto offsets = direct ? Narrow<std::size_t>(span + 3) : 0;
+  const auto array_bytes = (num_rows * sizeof(JoinRowRef)) + (offsets * sizeof(std::uint32_t));
+  const auto bytes = (keys.size() * sizeof(int)) +
+                     (num_chunks * (sizeof(std::shared_ptr<arrow::RecordBatch>) +
+                                    (keys.size() * sizeof(KeyView)))) +
+                     (num_null_chunks * sizeof(std::shared_ptr<arrow::RecordBatch>)) + array_bytes;
+  ARROW_RETURN_NOT_OK(memory_.Resize(Narrow<int64_t>(bytes)));
+  if (direct) {
+    min_key_ = min_key;
+    span_ = span;
+  }
+  auto* const build_executor = OneAtATime(budget_, 0) ? nullptr : executor;
+  const bool parallel_init =
+      build_executor != nullptr && array_bytes >= kJoinPartitions * 1024 * 1024;
+  const auto range_width = direct && parallel_init ? DirectRangeWidth(parts, num_rows) : 0;
   if (profile != nullptr && profile->choices() != nullptr) {
     std::string_view reason;
     if (keys.empty()) {
@@ -1067,17 +1153,10 @@ arrow::Status JoinTable::Build(std::span<const std::shared_ptr<const JoinBuildPa
                  {"dense_limit", kDirectSlotsPerRow * num_rows},
                  {"sparse_limit", kSparseDirectSlotsPerRow * num_rows},
                  {"null_equal_nulls", null_equal_nulls_},
-                 {"direct", direct}});
+                 {"direct", direct},
+                 {"parallel_init", parallel_init},
+                 {"range_width", range_width}});
   }
-  // Everything but the hashed directories, reserved before it is allocated (the counting of the
-  // direct layout needs one offset more than it keeps).
-  const std::uint64_t offsets = direct ? span + 3 : 0;
-  const std::uint64_t bytes = (keys.size() * sizeof(int)) +
-                              (num_chunks * (sizeof(std::shared_ptr<arrow::RecordBatch>) +
-                                             (keys.size() * sizeof(KeyView)))) +
-                              (num_null_chunks * sizeof(std::shared_ptr<arrow::RecordBatch>)) +
-                              (num_rows * sizeof(JoinRowRef)) + (offsets * sizeof(std::uint32_t));
-  ARROW_RETURN_NOT_OK(memory_.Resize(Narrow<int64_t>(bytes)));
   widths_.reserve(keys.size());
   for (const plan::BoundColumn& key : keys) {
     widths_.push_back(KeyWidth(*spec_->schema()->field(key.index)->type()));
@@ -1100,7 +1179,7 @@ arrow::Status JoinTable::Build(std::span<const std::shared_ptr<const JoinBuildPa
       null_chunks_.push_back(rows);
     }
   }
-  rows_.resize(num_rows);
+  ARROW_RETURN_NOT_OK(InitializeStorage(num_rows, offsets, parallel_init ? executor : nullptr));
   if (keys.empty()) {
     // A keyless build (AppendKeyless): every row in partition 0, in (part, row) order, as rows of
     // one key that nothing looks up -- no directory.
@@ -1116,10 +1195,7 @@ arrow::Status JoinTable::Build(std::span<const std::shared_ptr<const JoinBuildPa
     return memory_.Resize(MemoryUsage());
   }
   if (direct) {
-    min_key_ = min_key;
-    span_ = span;
-    offsets_.assign(offsets, 0);
-    ARROW_RETURN_NOT_OK(BuildDirect(segments, OneAtATime(budget_, 0) ? nullptr : executor));
+    ARROW_RETURN_NOT_OK(BuildDirect(parts, segments, range_width, build_executor));
   } else {
     ARROW_RETURN_NOT_OK(BuildHashed(segments, executor));
     if (profile != nullptr && spec_->proven_unique() && !rows_.empty()) {
@@ -1129,20 +1205,46 @@ arrow::Status JoinTable::Build(std::span<const std::shared_ptr<const JoinBuildPa
   return memory_.Resize(MemoryUsage());
 }
 
-arrow::Status JoinTable::BuildDirect(const Segments& segments,
+arrow::Status JoinTable::BuildDirect(std::span<const std::shared_ptr<const JoinBuildPart>> parts,
+                                     const Segments& segments, std::uint64_t range_width,
                                      arrow::internal::Executor* executor) {
   const plan::BoundColumn& key = spec_->keys().front();
-  // Calls visit(index, ref) for every row of partition `partition`, in order, where `index` is its
-  // key minus the smallest key. A key lies in one partition, so tasks of different partitions
-  // touch different offsets and rows.
-  const auto for_each_row = [this, &key, &segments](std::size_t partition, const auto& visit) {
+  // Both passes give each key to exactly one lane. When parts cover narrow ranges, lanes
+  // own contiguous slices of the index to avoid bouncing cache lines between writers.
+  // Equal keys retain their original order within a piece (stable hash partitioning).
+  const auto index_of = [this](int64_t value) {
+    return static_cast<std::uint64_t>(value) - static_cast<std::uint64_t>(min_key_);
+  };
+  const auto for_each_row = [&](std::size_t partition, const auto& visit) {
     VisitDirectType(key.type, [&]<class T>(T /*type*/) {
+      if (range_width > 0) {
+        const auto first = range_width * partition;
+        const auto past = first + range_width;
+        std::size_t chunk = 0;
+        for (const auto& part : parts) {
+          if (part->num_rows_ == 0 || index_of(part->max_key_) < first ||
+              index_of(part->min_key_) >= past) {
+            chunk += part->pieces_.size();
+            continue;
+          }
+          for (const auto& piece : part->pieces_) {
+            const T* values = piece.rows->column_data(key.index)->GetValues<T>(1);
+            const auto count = Narrow<std::uint32_t>(piece.rows->num_rows());
+            const auto id = Narrow<std::uint32_t>(chunk++);
+            for (std::uint32_t row = 0; row < count; ++row) {
+              const auto index = index_of(values[row]);
+              if (first <= index && index < past) {
+                visit(index, JoinRowRef{.chunk = id, .row = row});
+              }
+            }
+          }
+        }
+        return;
+      }
       for (const Segment& segment : segments[partition]) {
         const T* values = chunks_[segment.chunk]->column_data(key.index)->GetValues<T>(1);
         for (std::uint32_t row = segment.begin; row < segment.end; ++row) {
-          const int64_t value = values[row];
-          visit(static_cast<std::uint64_t>(value) - static_cast<std::uint64_t>(min_key_),
-                JoinRowRef{.chunk = segment.chunk, .row = row});
+          visit(index_of(values[row]), JoinRowRef{.chunk = segment.chunk, .row = row});
         }
       }
     });
@@ -1211,7 +1313,6 @@ arrow::Status JoinTable::BuildDirect(const Segments& segments,
                  [&](std::uint64_t index, JoinRowRef ref) { rows_[offsets_[index + 1]++] = ref; });
     return arrow::Status::OK();
   }));
-  offsets_.pop_back();  // the spare entry of the counting
   unique_ = std::ranges::none_of(repeats, std::identity{});
   return arrow::Status::OK();
 }

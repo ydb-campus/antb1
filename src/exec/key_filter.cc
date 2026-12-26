@@ -5,6 +5,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <new>
 #include <optional>
@@ -12,10 +13,38 @@
 #include <utility>
 #include <vector>
 
+#include <arrow/array.h>
+#include <arrow/record_batch.h>
+
 #include "antb1/common/check.h"
 #include "antb1/common/narrow.h"
 
 namespace antb1::exec {
+namespace {
+
+constexpr int64_t kSpanPerKey = 8;
+
+// Visit one component a chunk at a time. Both passes can decline the filter early.
+template <class Visit>
+bool VisitComponent(std::span<const std::shared_ptr<arrow::RecordBatch>> chunks, int column,
+                    const Visit& visit) {
+  return std::ranges::all_of(chunks, [&](const auto& chunk) {
+    if (!chunk || column < 0 || column >= chunk->num_columns()) {
+      return false;
+    }
+    const auto& array = chunk->column(column);
+    if (array->null_count() != 0) {
+      return false;
+    }
+    if (array->type_id() == arrow::Type::INT32) {
+      return visit(static_cast<const arrow::Int32Array&>(*array));
+    }
+    return array->type_id() == arrow::Type::INT64 &&
+           visit(static_cast<const arrow::Int64Array&>(*array));
+  });
+}
+
+}  // namespace
 
 arrow::Result<std::shared_ptr<KeyFilter>> KeyFilter::Make(int64_t num_keys, MemoryBudget* budget) {
   if (num_keys <= 0) {
@@ -44,10 +73,78 @@ arrow::Result<std::shared_ptr<KeyFilter>> KeyFilter::Make(int64_t num_keys, Memo
   filter->memory_.Reset(budget);
   ARROW_RETURN_NOT_OK(filter->memory_.Resize(bytes));
   filter->words_.assign(blocks * kWordsPerBlock, 0);
+  filter->blocks_ = filter->words_.data();
   filter->block_mask_ = blocks - 1;
   filter->keys_ = num_keys;
   filter->bits_bytes_ = bytes;
   return filter;
+}
+
+std::shared_ptr<const KeyFilter> KeyFilter::TryMakeComponentBitmap(
+    std::span<const std::shared_ptr<arrow::RecordBatch>> chunks, int column, MemoryBudget* budget) {
+  if (budget != nullptr && budget->under_pressure()) {
+    return nullptr;
+  }
+  try {
+    // At most 4 MiB. Widen before subtracting so even opposite int64 extremes safely decline.
+    constexpr int64_t kMaxSpan = int64_t{32} * 1024 * 1024;
+    int64_t low = std::numeric_limits<int64_t>::max();
+    int64_t high = std::numeric_limits<int64_t>::min();
+    const auto bounds = [&](const auto& values) {
+      for (int64_t row = 0; row < values.length(); ++row) {
+        const int64_t key = values.Value(row);
+        low = std::min(low, key);
+        high = std::max(high, key);
+      }
+      return Int128{high} - low < kMaxSpan;
+    };
+    if (!VisitComponent(chunks, column, bounds) || high < low) {
+      return nullptr;
+    }
+    const int64_t span = high - low + 1;
+    const int64_t words = (span + 63) / 64;
+    const int64_t bytes = words * Narrow<int64_t>(sizeof(std::uint64_t));
+    // SampleRejectsKeys declines under pressure. Avoid charging a bitmap that would
+    // itself cross that threshold, then recheck in case another task reserved memory.
+    if (budget != nullptr) {
+      const auto limit = budget->limit();
+      if (limit && budget->bytes_allocated() > (*limit / 2) - bytes) {
+        return nullptr;
+      }
+    }
+    auto filter = std::shared_ptr<KeyFilter>(new KeyFilter());
+    filter->memory_.Reset(budget);
+    if (!filter->memory_.Resize(bytes).ok() || (budget != nullptr && budget->under_pressure())) {
+      return nullptr;
+    }
+    filter->exact_bits_.resize(Narrow<std::size_t>(words));
+    filter->exact_base_ = static_cast<std::uint64_t>(low);
+    // Repeated component values are common in composite keys. Only count the first insertion.
+    const auto insert = [&](const auto& values) {
+      for (int64_t row = 0; row < values.length(); ++row) {
+        const auto index = static_cast<std::uint64_t>(values.Value(row)) - filter->exact_base_;
+        const auto bit = std::uint64_t{1} << (index % 64);
+        auto& word = filter->exact_bits_[index / 64];
+        filter->keys_ += (word & bit) == 0 ? 1 : 0;
+        word |= bit;
+      }
+      return filter->keys_ <= span / kSpanPerKey;
+    };
+    if (!VisitComponent(chunks, column, insert)) {
+      return nullptr;
+    }
+    // No single-column hashes exist for this build. A consumer that only knows how to use
+    // Bloom filters must keep every row. The zero block mask routes every hash here.
+    static constexpr auto kPassThrough = [] {
+      std::array<std::uint32_t, kWordsPerBlock> block{};
+      block.fill(std::numeric_limits<std::uint32_t>::max());
+      return block;
+    }();
+    filter->blocks_ = kPassThrough.data();
+    return filter;
+  } catch (const std::bad_alloc&) {
+    return nullptr;
+  }
 }
 
 bool KeyFilter::ReserveKeys(int64_t count) {
@@ -108,7 +205,6 @@ void KeyFilter::TryBuildExactBitmap() {
   // For a sparse, bounded integer span the bitmap gives an exact scan test without hashing.
   // Limit it to 512 KiB so a wider span can keep using the Bloom filter.
   constexpr int64_t kMaxBitmapSpan = int64_t{4} * 1024 * 1024;
-  constexpr int64_t kSpanPerKey = 8;
   if (low && high) {
     const Int128 span = Int128{*high} - Int128{*low} + 1;
     if (span <= kMaxBitmapSpan &&

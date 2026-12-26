@@ -2187,6 +2187,10 @@ It shows what no logical plan holds, because the physical planner is what decide
   key this depends on whether the table has a filtered decoder for the fields the scan reads. A scan can
   combine pushed predicates with the key filter. When several joins offer filters, the scan lists their
   columns as `<column> or <column>`, innermost first.
+  An INNER join with two ordinary equalities above another probe can also offer an INTEGER or BIGINT
+  component for early filtering. A missing component rules out a match. Surviving rows still undergo
+  the full two-key comparison. The filter cannot bypass a scalar cardinality check or a predicate
+  that could raise an error.
   A LEFT join that builds its left input and probes a scan directly can also show
   `part skip candidate on <column> or <column>` for two INTEGER or BIGINT equalities without a residual.
   Either column can rule out the part if it is all NULL or its range misses the build's range.
@@ -2209,7 +2213,7 @@ integer keys are contiguous and cover a small share of the scan part's key range
 a filter where it covers a small enough share of its own key range to reject nearly every probe row --
 and whether a part's statistics exclude every published key. It is also why a scan under several joins names
 several columns: which of them a run reads follows from those conditions, so a plan naming one alone would be
-read as a claim it cannot make. Everything a plan *can* settle — the join's kind, one key
+read as a claim it cannot make. Everything a plan *can* settle — the join's kind, a key
 of a type a build can publish, the chain of nodes down to the scan, and which of the two mechanisms the table
 supports — is settled before the line is printed, so a candidate is never offered where no run could attach one.
 What a run really did is in `--analyze`'s `key_filter`, `key_dropped` and `key_pruned` metrics below; a candidate
@@ -2251,6 +2255,14 @@ with none of them beside it is a filter the run declined.
     counts batches that had a filter but did not use it. The probe samples selected hashes across the batch.
     A build of up to 1,048,576 rows can reserve at most 2 MiB for this filter. On an allocation failure,
     a query that reserved filter memory retries without composite filters or speculative probe lookahead;
+  - a two-key join can also supply a scan with an exact bitmap of one component. This is a fallback
+    when the scan has no other row filter. The probe must have at least 16,777,216 rows in the
+    parts left after pruning. The build is limited to 8,388,608 rows and one sixteenth of that
+    probe count. Once all builds are ready, the pipeline tries eligible joins from the innermost
+    out and stops at the first successful bitmap. The bitmap uses at most 4 MiB, must leave at
+    least half the memory budget free and requires distinct values to occupy at most one eighth
+    of the range. Each part samples up to 128 probe keys and uses the bitmap only when more than
+    half miss. The scan records this work under `key_filter` and `key_dropped`;
   - of a dynamic join filter on a `Scan`, where this scan is the probe side of a hash join whose build published
     one ([ADR 0029](adr/0029-dynamic-join-filters.md)): `key_filter` (1 where the scan applies the filter row by
     row), `key_dropped` (the rows it rejected, which the scan's own `rows` no longer counts) and `key_pruned` (the

@@ -1166,6 +1166,9 @@ arrow::Result<std::shared_ptr<const PipelineBuilds>> PipelineBuildsOf(
   return builds;
 }
 
+void PlanComponentFilters(const plan::ScanNode& scan, const PipelineBuilds& builds,
+                          std::span<const int64_t> kept);
+
 // With a profile node of the operator that consumes the parts (`consumer`), the pipeline is
 // profiled into its first child, once per part, the builds of its joins into the next ones, and
 // the parts read and skipped are counted. With `late` (the late columns of the pipeline's scan and
@@ -1193,6 +1196,10 @@ arrow::Result<Parts> PartsOf(const plan::LogicalNodePtr& node, const plan::ScanN
       std::shared_ptr<const PipelineBuilds> builds,
       PipelineBuildsOf(node, consumer, grouped_lookup, dictionary_keys, compact_compute,
                        std::move(live_compute_input), shared_top));
+  if (builds != nullptr && late == nullptr && above == nullptr && shared_top == nullptr &&
+      dictionary_keys.empty()) {
+    PlanComponentFilters(scan, *builds, *kept);
+  }
   int64_t sample = 0;
   int64_t rows = 0;
   while (sample < count && rows < kTwoLevelSampleRows) {
@@ -1531,6 +1538,18 @@ std::vector<const plan::JoinNode*> SharedCandidateChain(const plan::LogicalNodeP
   return chain;
 }
 
+std::optional<Int128> KeptPartRows(const plan::Table& table, std::span<const int64_t> kept) {
+  Int128 total = 0;
+  for (const auto part : kept) {
+    const auto rows = table.part_rows(part);
+    if (!rows || *rows < 0) {
+      return std::nullopt;
+    }
+    total += *rows;
+  }
+  return total;
+}
+
 std::optional<Int128> CandidateProbeRows(const plan::LogicalNodePtr& probe, ProfileNode* slot) {
   for (const auto* node = probe.get(); node != nullptr; node = PipelineInput(*node)) {
     if (const auto* join = std::get_if<plan::JoinNode>(node)) {
@@ -1542,15 +1561,8 @@ std::optional<Int128> CandidateProbeRows(const plan::LogicalNodePtr& probe, Prof
   if (scan == nullptr) {
     return std::nullopt;
   }
-  Int128 total = 0;
-  for (const auto part : KeptParts(*scan->table, scan->fields, FiltersOnScan(probe), slot)) {
-    const auto rows = scan->table->part_rows(part);
-    if (!rows || *rows < 0) {
-      return std::nullopt;
-    }
-    total += *rows;
-  }
-  return total;
+  return KeptPartRows(*scan->table,
+                      KeptParts(*scan->table, scan->fields, FiltersOnScan(probe), slot));
 }
 
 bool SharedCandidatesSaveWork(const std::vector<const plan::JoinNode*>& chain, ProfileNode* slot) {
@@ -1959,7 +1971,8 @@ constexpr int64_t kFilterKeySpanShare = 8;
 //     is excluded outright -- it answers from the whole set, not row by row -- and so is a one-row
 //     join, which has no key.
 //   - one key whose column maps to a field of the scan and whose type the build and scan hash the
-//     same way (CanPublishKeyFilter).
+//     same way (CanPublishKeyFilter), or a component selected by PlanComponentFilters for exact
+//     integer membership.
 //   - the build must have published a filter, which the type above makes possible and nothing
 //     guarantees: its keys may not have fit the budget.
 //
@@ -2010,8 +2023,8 @@ bool CanSkipJoinComparison(const plan::ExprPtr& expr) {
 // deepest is not always the one worth taking, since a pipeline whose innermost join reduces nothing
 // offers a filter that rejects nothing while the selective build sits a level or two up.
 std::optional<ProbeKey> ProbeKeyAt(const plan::ScanNode& scan, const PipelineBuilds* builds,
-                                   const std::optional<LateScan>& late,
-                                   std::size_t from_innermost) {
+                                   const std::optional<LateScan>& late, std::size_t from_innermost,
+                                   std::optional<std::size_t> component = std::nullopt) {
   if (builds == nullptr || builds->joins.empty() || builds->builds.empty() || late.has_value()) {
     return std::nullopt;  // a narrow scan reads other fields: its indices are the late scan's
   }
@@ -2027,20 +2040,18 @@ std::optional<ProbeKey> ProbeKeyAt(const plan::ScanNode& scan, const PipelineBui
   if (!plan::ProbeDropsUnmatchedRows(join->kind, join->build)) {
     return std::nullopt;
   }
-  // No build on this key can make a filter, whatever happens at run time: it is one key of a type
-  // the probe hashes the same way or nothing (CanPublishKeyFilter). This is the condition that made
-  // the old `key_filter() == nullptr` test do two jobs, and it belongs here, with the other
-  // conditions a plan decides -- a report that left it out would offer a candidate on, say, a
-  // VARCHAR key, where no run could ever attach one.
-  if (!CanPublishKeyFilter(build->spec())) {
+  // Only the ordinary filter hashes the probe. A component bitmap compares integer values.
+  if (!component && !CanPublishKeyFilter(build->spec())) {
     return std::nullopt;
   }
   const arrow::Result<JoinShape> shape = ShapeOf(*join);
-  if (!shape.ok() || shape->probe_keys.size() != 1) {
+  if (!shape.ok() || shape->probe_keys.size() != (component ? 2U : 1U) ||
+      component.value_or(0) >= join->keys.size()) {
     return std::nullopt;
   }
+  const auto& equality_key = join->keys[component.value_or(0)];
   const auto& probe_key =
-      join->build == plan::BuildSide::kLeft ? join->keys.front().right : join->keys.front().left;
+      join->build == plan::BuildSide::kLeft ? equality_key.right : equality_key.left;
   int column = probe_key.index;
   plan::ColumnId id = probe_key.id;
   if (column < 0) {
@@ -2174,6 +2185,59 @@ std::optional<ProbeKey> ProbeKeyAt(const plan::ScanNode& scan, const PipelineBui
       .shared_group_prefilter = join->shared_group_prefilter};
 }
 
+// A missing component proves the pair absent. Only offer this additional work when it
+// saves an intervening join and the probe is large enough to amortize building a bitmap.
+// Check the mapping once per pipeline, before Prepare and before any part can read it.
+void PlanComponentFilters(const plan::ScanNode& scan, const PipelineBuilds& builds,
+                          std::span<const int64_t> kept) {
+  constexpr int64_t kMinProbeRows = int64_t{16} * 1024 * 1024;
+  constexpr int64_t kMaxBuildRows = int64_t{8} * 1024 * 1024;
+  int64_t build_limit = 0;
+  const auto joins = builds.joins.size();
+  for (std::size_t i = 1; i < joins; ++i) {
+    const auto at = joins - 1 - i;
+    const auto& build = builds.builds[at];
+    const auto& spec = *build->spec();
+    if (build->kind() != plan::JoinKind::kInner || spec.keys().size() != 2 ||
+        spec.any_null_equal()) {
+      continue;
+    }
+    if (build_limit == 0) {
+      // Only parts left after pruning can repay a bitmap. Count them once for all candidates.
+      const auto rows = std::cmp_equal(kept.size(), scan.table->num_parts())
+                            ? std::optional<Int128>(scan.table->exact_row_count())
+                            : KeptPartRows(*scan.table, kept);
+      if (!rows || *rows < kMinProbeRows ||
+          !scan.table->supports_scan_filter(ReadFields(scan, nullptr))) {
+        return;
+      }
+      build_limit =
+          static_cast<int64_t>(std::min<Int128>(kMaxBuildRows, *rows / kFilterBuildShare));
+    }
+    std::array<int, 2> columns{-1, -1};
+    for (std::size_t k = 0; k < columns.size(); ++k) {
+      const auto type = spec.keys()[k].type;
+      if (type != plan::LogicalType::kInteger && type != plan::LogicalType::kBigInt) {
+        continue;
+      }
+      const auto key = ProbeKeyAt(scan, &builds, std::nullopt, i, k);
+      if (!key || key->crosses_probe_error_check) {
+        continue;
+      }
+      const int field = scan.fields[Narrow<std::size_t>(key->column)];
+      const auto& schema = scan.table->schema();
+      if (field >= 0 && field < schema->num_fields() &&
+          schema->field(field)->type()->id() ==
+              (type == plan::LogicalType::kInteger ? arrow::Type::INT32 : arrow::Type::INT64)) {
+        columns[k] = key->column;
+      }
+    }
+    if (columns[0] >= 0 || columns[1] >= 0) {
+      build->EnableComponentFilter(columns, build_limit);
+    }
+  }
+}
+
 // The field of `scan` a key filter could be applied to, as a position in `scan.fields`: every
 // condition a plan decides holds, and none of the four only a run can test -- whether the build
 // published a filter at all, whether it stayed small enough for D1's share gate, which layout it
@@ -2184,10 +2248,19 @@ std::vector<int> KeyFilterCandidates(const plan::ScanNode& scan, const PipelineB
                                      const std::optional<LateScan>& late) {
   const std::size_t joins = builds == nullptr ? 0 : builds->joins.size();
   std::vector<int> out;
+  const auto add = [&](int column) {
+    if (column >= 0 && !std::ranges::contains(out, column)) {
+      out.push_back(column);
+    }
+  };
   for (std::size_t i = 0; i < joins; ++i) {
     const std::optional<ProbeKey> key = ProbeKeyAt(scan, builds, late, i);
-    if (key.has_value() && std::ranges::find(out, key->column) == out.end()) {
-      out.push_back(key->column);
+    if (key) {
+      add(key->column);
+    } else if (const auto& candidate = builds->builds[joins - 1 - i]->component_filter()) {
+      for (const int column : candidate->columns) {
+        add(column);
+      }
     }
   }
   return out;
@@ -2450,11 +2523,22 @@ arrow::Result<std::optional<TableScanOperator::KeyScan>> KeyScanOf(
   std::optional<TableScanOperator::KeyScan> narrow_filter;
   std::optional<TableScanOperator::KeyScan> range_filter;
   std::vector<TableScanOperator::ExactKeyScan> exact;
+  const JoinBuild::ComponentFilter* component = nullptr;
+  const plan::ProbeRowFilterBinding* component_setting = nullptr;
   bool choose_rows = true;
   const std::size_t joins = builds == nullptr ? 0 : builds->joins.size();
   for (std::size_t i = 0; i < joins; ++i) {
     const std::optional<ProbeKey> key = ProbeKeyAt(scan, builds, late, i);
     if (!key.has_value()) {
+      const auto at = joins - 1 - i;
+      const auto& candidate = builds->builds[at]->component_filter();
+      if (component == nullptr && !prune_only && candidate && candidate->bitmap != nullptr) {
+        component = &*candidate;
+        component_setting = builds->joins[at]->probe_row_filter.get();
+        TraceChoice(slot, "runtime", "key_scan", plan::TraceOutcome::kApplied,
+                    "component_candidate", {{"join", i}, {"column", candidate->column}});
+        continue;
+      }
       TraceChoice(slot, "runtime", "key_scan", plan::TraceOutcome::kRejected, "no_probe_key",
                   {{"join", i}});
       continue;
@@ -2564,6 +2648,13 @@ arrow::Result<std::optional<TableScanOperator::KeyScan>> KeyScanOf(
       row_filter = TableScanOperator::KeyScan{.filter = nullptr};
     }
     row_filter->exact = std::move(*extra);
+  }
+  // Prefer every existing row filter. A component bitmap is only a fallback, and a
+  // part that samples too few misses uses the ordinary unfiltered decoder.
+  if (!row_filter && component != nullptr) {
+    row_filter = TableScanOperator::KeyScan{
+        .filter = component->bitmap, .column = component->column, .sample_exact = true};
+    setting = component_setting;
   }
   // Apply the override after choosing all candidates. Disabling the ordinary attachment must
   // neither change part pruning nor promote another key past an error barrier.
