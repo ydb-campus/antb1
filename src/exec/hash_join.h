@@ -146,8 +146,8 @@ class JoinBuild {
   }
   [[nodiscard]] const auto& composite_pruning() const { return composite_pruning_; }
   // An inner join above another probe can reject rows on either equality alone. A negative
-  // column means that component cannot safely reach the scan. Prepare publishes at most one
-  // bitmap. Keep it separate from key_filter(), whose consumers expect a single join key.
+  // column means that component cannot safely reach the scan. PrepareBuilds publishes at most
+  // one bitmap per pipeline, separate from key_filter() whose consumers expect a single key.
   struct ComponentFilter {
     std::array<int, 2> columns;
     int64_t max_rows;
@@ -158,6 +158,8 @@ class JoinBuild {
     component_filter_ = ComponentFilter{.columns = columns, .max_rows = max_rows, .bitmap = {}};
   }
   [[nodiscard]] const auto& component_filter() const { return component_filter_; }
+  // Called on the consumer thread after all builds are ready, before any probe runs.
+  [[nodiscard]] bool PrepareComponentFilter(const ExecContext& ctx);
   // A speculative build could admit parts its independent readers would prune.
   [[nodiscard]] bool needs_pruning_retry() const { return needs_pruning_retry_; }
   // The marks of the table's rows while it holds them, for the probes to mark into and for the
@@ -196,7 +198,6 @@ class JoinBuild {
  private:
   arrow::Status PrepareLookup(ExecContext& ctx);
   arrow::Status BuildTable(ExecContext& ctx);
-  void PrepareComponentFilter(const ExecContext& ctx);
   // The batches of the drained input that have selected rows, their vector charged to `memory`.
   arrow::Result<std::vector<Batch>> DrainInput(ExecContext& ctx, MemoryReservation& memory,
                                                std::atomic<int64_t>* remaining);

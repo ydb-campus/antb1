@@ -103,9 +103,18 @@ std::shared_ptr<const KeyFilter> KeyFilter::TryMakeComponentBitmap(
     }
     const int64_t span = high - low + 1;
     const int64_t words = (span + 63) / 64;
+    const int64_t bytes = words * Narrow<int64_t>(sizeof(std::uint64_t));
+    // SampleRejectsKeys declines under pressure. Avoid charging a bitmap that would
+    // itself cross that threshold, then recheck in case another task reserved memory.
+    if (budget != nullptr) {
+      const auto limit = budget->limit();
+      if (limit && budget->bytes_allocated() > (*limit / 2) - bytes) {
+        return nullptr;
+      }
+    }
     auto filter = std::shared_ptr<KeyFilter>(new KeyFilter());
     filter->memory_.Reset(budget);
-    if (!filter->memory_.Resize(words * Narrow<int64_t>(sizeof(std::uint64_t))).ok()) {
+    if (!filter->memory_.Resize(bytes).ok() || (budget != nullptr && budget->under_pressure())) {
       return nullptr;
     }
     filter->exact_bits_.resize(Narrow<std::size_t>(words));

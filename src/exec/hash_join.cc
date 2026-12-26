@@ -11,6 +11,7 @@
 #include <memory>
 #include <new>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <string>
 #include <string_view>
@@ -573,7 +574,6 @@ arrow::Status JoinBuild::BuildTable(ExecContext& ctx) {
     }
   }
   ReleaseBuilds(builds_);  // the input's parts are done: the tables they probed are not needed
-  PrepareComponentFilter(ctx);
   if (key_filter != nullptr && table_->layout() == JoinTable::Layout::kDirect) {
     key_filter->TryBuildExactBitmap();
   }
@@ -605,11 +605,10 @@ arrow::Status JoinBuild::BuildTable(ExecContext& ctx) {
   return arrow::Status::OK();
 }
 
-void JoinBuild::PrepareComponentFilter(const ExecContext& ctx) {
+bool JoinBuild::PrepareComponentFilter(const ExecContext& ctx) {
   if (!component_filter_) {
-    return;
+    return false;
   }
-  const ProfileTimer finish(profile_, "finish");
   // Only an ordinary build owns the exact input of this probe pipeline. On a memory retry,
   // composite_filter_used is null and the full two-key comparison runs without the bitmap.
   auto& candidate = *component_filter_;
@@ -618,14 +617,15 @@ void JoinBuild::PrepareComponentFilter(const ExecContext& ctx) {
                 "component_disabled",
                 {{"retry_enabled", ctx.composite_filter_used != nullptr},
                  {"combined", ctx.join_filter != CombinedJoinFilter::kOrdinary}});
-    return;
+    return false;
   }
   if (table_->num_rows() == 0 || table_->num_rows() > candidate.max_rows) {
     TraceChoice(profile_, "runtime", "composite_filter", plan::TraceOutcome::kRejected,
                 "component_build_size",
                 {{"rows", table_->num_rows()}, {"limit", candidate.max_rows}});
-    return;
+    return false;
   }
+  const auto start = std::chrono::steady_clock::now();
   for (std::size_t i = 0; i < candidate.columns.size(); ++i) {
     if (candidate.columns[i] < 0) {
       continue;
@@ -637,11 +637,19 @@ void JoinBuild::PrepareComponentFilter(const ExecContext& ctx) {
       ctx.composite_filter_used->store(true, std::memory_order_relaxed);
       TraceChoice(profile_, "runtime", "composite_filter", plan::TraceOutcome::kApplied,
                   "component_bitmap", {{"component", i}, {"bytes", candidate.bitmap->bytes()}});
-      return;
+      break;
     }
     TraceChoice(profile_, "runtime", "composite_filter", plan::TraceOutcome::kRejected,
                 "component_unavailable", {{"component", i}});
   }
+  // Prepare has already recorded this build's instance and elapsed time.
+  if (profile_ != nullptr) {
+    const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - start);
+    profile_->AddTime(elapsed);
+    profile_->AddNoThrow("finish", MetricUnit::kNanos, elapsed.count());
+  }
+  return candidate.bitmap != nullptr;
 }
 
 bool EmptiesJoin(plan::JoinKind kind, const JoinTable& table) {
@@ -675,7 +683,7 @@ arrow::Status PrepareBuilds(std::span<const std::shared_ptr<JoinBuild>> builds, 
                     "empty_probe_build",
                     {{"skipped_builds", builds.size() - i},
                      {"kind", std::to_underlying(builds[i]->kind())}});
-        break;
+        return arrow::Status::OK();
       }
     }
     ARROW_RETURN_NOT_OK(prepare(*build));
@@ -690,7 +698,14 @@ arrow::Status PrepareBuilds(std::span<const std::shared_ptr<JoinBuild>> builds, 
                    {"skipped_builds", stop ? builds.size() - i - 1 : 0}});
     }
     if (stop) {
-      break;  // no row comes out of its join: the joins below it are never probed
+      return arrow::Status::OK();  // no row comes out of this join, so the scan never opens
+    }
+  }
+  // KeyScanOf considers only the innermost successful component, even if a particular
+  // part declines it when sampling. Wait for all builds to fit before reserving its bitmap.
+  for (const auto& build : builds | std::views::reverse) {
+    if (build->PrepareComponentFilter(ctx)) {
+      break;
     }
   }
   return arrow::Status::OK();

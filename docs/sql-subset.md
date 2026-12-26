@@ -2256,11 +2256,13 @@ with none of them beside it is a filter the run declined.
     A build of up to 1,048,576 rows can reserve at most 2 MiB for this filter. On an allocation failure,
     a query that reserved filter memory retries without composite filters or speculative probe lookahead;
   - a two-key join can also supply a scan with an exact bitmap of one component. This is a fallback
-    when the scan has no other row filter. It requires at least 16,777,216 probe rows and at most
-    8,388,608 build rows, capped at one sixteenth of the probe. The bitmap uses at most 4 MiB and
-    requires distinct values to occupy at most one eighth of the range. Each part samples up to
-    128 probe keys and uses the bitmap only when more than half miss. The scan records this work
-    under `key_filter` and `key_dropped`;
+    when the scan has no other row filter. The probe must have at least 16,777,216 rows in the
+    parts left after pruning. The build is limited to 8,388,608 rows and one sixteenth of that
+    probe count. Once all builds are ready, the pipeline tries eligible joins from the innermost
+    out and stops at the first successful bitmap. The bitmap uses at most 4 MiB, must leave at
+    least half the memory budget free and requires distinct values to occupy at most one eighth
+    of the range. Each part samples up to 128 probe keys and uses the bitmap only when more than
+    half miss. The scan records this work under `key_filter` and `key_dropped`;
   - of a dynamic join filter on a `Scan`, where this scan is the probe side of a hash join whose build published
     one ([ADR 0029](adr/0029-dynamic-join-filters.md)): `key_filter` (1 where the scan applies the filter row by
     row), `key_dropped` (the rows it rejected, which the scan's own `rows` no longer counts) and `key_pruned` (the

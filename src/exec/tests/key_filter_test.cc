@@ -291,6 +291,26 @@ TEST(KeyFilterTest, ComponentBitmapCountsDistinctKeysAndReleasesADeclinedReserva
   EXPECT_EQ(budget.bytes_allocated(), 0);
 }
 
+TEST(KeyFilterTest, ComponentBitmapRespectsTheScanPressureThreshold) {
+  // A span of 65 needs two words. One extra byte in use would put the scan under pressure.
+  const arrow::RecordBatchVector chunks{ComponentChunk(testing::Int64s({-32, 32}))};
+  MemoryBudget budget(1025);
+  MemoryReservation other;
+  other.Reset(&budget);
+  ASSERT_TRUE(other.Resize(497).ok());
+  ASSERT_FALSE(budget.under_pressure());
+  EXPECT_EQ(KeyFilter::TryMakeComponentBitmap(chunks, 0, &budget), nullptr);
+  EXPECT_EQ(budget.bytes_allocated(), 497);
+  EXPECT_EQ(budget.max_memory(), 497);
+
+  ASSERT_TRUE(other.Resize(496).ok());
+  const auto filter = KeyFilter::TryMakeComponentBitmap(chunks, 0, &budget);
+  ASSERT_NE(filter, nullptr);
+  EXPECT_EQ(filter->bytes(), 16);
+  EXPECT_EQ(budget.bytes_allocated(), 512);
+  EXPECT_FALSE(budget.under_pressure());
+}
+
 TEST(KeyFilterTest, ComponentBitmapBoundsAllocationEvenAtInt64Extremes) {
   constexpr auto kLow = std::numeric_limits<int64_t>::min();
   constexpr auto kHigh = std::numeric_limits<int64_t>::max();

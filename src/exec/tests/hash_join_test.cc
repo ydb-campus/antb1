@@ -6020,6 +6020,121 @@ TEST_F(HashJoinPlanTest, SparseDirectBuildFiltersPayloadAtTheScan) {
             ReferenceJoin(RowsOf(*probe), RowsOf(*build), {0}, {0}, BuildSide::kRight));
 }
 
+int CountBitmapChoiceNodes(const ProfileNode& node, std::string_view rule,
+                           std::string_view reason) {
+  int count = HasChoice(node, rule, reason) ? 1 : 0;
+  for (const ProfileNode* child : node.children()) {
+    count += CountBitmapChoiceNodes(*child, rule, reason);
+  }
+  return count;
+}
+
+enum class BitmapScenario { kControl, kPressure, kMultiple, kFallback, kPruned, kEmpty };
+
+void CheckComponentBitmapUse(BitmapScenario scenario) {
+  // Two values span the maximum 4 MiB bitmap.
+  constexpr int64_t kMiB = int64_t{1024} * 1024;
+  constexpr int64_t kMax = (32 * kMiB) - 1;
+  const auto schema = Int64Schema({"id", "slot"});
+  const bool fallback = scenario == BitmapScenario::kFallback;
+  const auto build = std::make_shared<MemoryTable>(
+      schema,
+      arrow::RecordBatchVector{BatchOf(schema, {Int64s({1, 2}), Int64s({0, fallback ? 1 : kMax})})},
+      true);
+  const auto probe = std::make_shared<MemoryTable>(
+      schema,
+      arrow::RecordBatchVector{BatchOf(schema, {Int64s({1, 1, 1, 1}), Int64s({0, 3, 5, 6})}),
+                               BatchOf(schema, {Int64s({2, 2, 2}), Int64s({kMax, 7, 9})})},
+      true);
+  // Use the ordinary sizing gate. The pruning case excludes the second part by ID.
+  probe->set_claimed_rows(int64_t{16} * 1024 * 1024);
+  const plan::BoundColumn id{.index = 0, .id = plan::ColumnId{1}, .name = "id"};
+  const plan::BoundColumn slot{.index = 1, .id = plan::ColumnId{2}, .name = "slot"};
+  const plan::BoundColumn lookup_id{.index = 0, .id = plan::ColumnId{3}, .name = "lk"};
+  const plan::BoundColumn build_id{.index = 0, .id = plan::ColumnId{5}, .name = "id"};
+  const plan::BoundColumn build_slot{.index = 1, .id = plan::ColumnId{6}, .name = "slot"};
+  const bool empty = scenario == BitmapScenario::kEmpty;
+  const auto lookup = KeyTable("l", 1, empty ? 0 : 3, [](int64_t i) { return i + 1; });
+  auto scan = ScanOf(probe, "p", 1);
+  if (scenario == BitmapScenario::kPruned) {
+    scan = Node(plan::FilterNode{
+        .input = scan,
+        .predicates = {testing::Compare(id, plan::CompareOp::kEq, testing::BigInt(1))}});
+  }
+  const auto inner =
+      JoinOf(plan::JoinKind::kInner, scan, ScanOf(lookup, "l", 3), {id}, {lookup_id});
+  auto top = JoinOf(plan::JoinKind::kInner, inner, ScanOf(build, "b", 5), {id, slot},
+                    {build_id, build_slot});
+  const bool multiple = scenario == BitmapScenario::kMultiple || fallback;
+  if (multiple) {
+    // Both builds can offer a bitmap, but only the inner one rejects any sample keys.
+    // When the inner keys are dense, the outer build must get its turn instead.
+    const auto outer = std::make_shared<MemoryTable>(
+        schema,
+        arrow::RecordBatchVector{
+            BatchOf(schema, {Int64s({1, 2, 1, 1, 1, 2, 2}), Int64s({0, kMax, 3, 5, 6, 7, 9})})},
+        true);
+    const plan::BoundColumn extra_id{.index = 0, .id = plan::ColumnId{7}, .name = "id"};
+    const plan::BoundColumn extra_slot{.index = 1, .id = plan::ColumnId{8}, .name = "slot"};
+    top = JoinOf(plan::JoinKind::kInner, top, ScanOf(outer, "c", 7), {id, slot},
+                 {extra_id, extra_slot});
+  }
+  MemoryBudget budget((scenario == BitmapScenario::kPressure ? 6 : 64) * kMiB);
+  std::atomic<bool> used = false;
+  auto ctx = ContextOf(nullptr, 3, &budget);
+  ctx.composite_filter_used = &used;
+  ProfileNode profile(true);
+  const auto result = RunPlan(PlanOf(top, multiple ? 8U : 6U), ctx, &profile);
+  ASSERT_TRUE(result.ok()) << result.status();
+  const auto allocated = CountBitmapChoiceNodes(profile, "composite_filter", "component_bitmap");
+  const auto candidates = CountBitmapChoiceNodes(profile, "key_scan", "component_candidate");
+  if (empty) {
+    EXPECT_EQ((*result)->num_rows(), 0);
+    EXPECT_TRUE(probe->scanned_parts().empty());
+    EXPECT_EQ(allocated, 0);
+    return;
+  }
+  const bool pruned = scenario == BitmapScenario::kPruned;
+  ASSERT_EQ((*result)->num_rows(), pruned || fallback ? 1 : 2);
+  if (scenario == BitmapScenario::kPressure || pruned) {
+    EXPECT_EQ(allocated, 0);
+    EXPECT_EQ(candidates, 0);
+    EXPECT_LT(budget.max_memory(), 4 * kMiB);
+    EXPECT_EQ(KeyFiltersIn(profile), 0);
+    EXPECT_FALSE(HasChoiceIn(profile, "scan_sample", "pressure"));
+    if (pruned) {
+      EXPECT_FALSE(std::ranges::contains(probe->scanned_parts(), int64_t{1}));
+    } else {
+      EXPECT_EQ(probe->filtered_scans(), 0);
+    }
+    return;
+  }
+  EXPECT_EQ(allocated, 1);
+  EXPECT_EQ(candidates, 1);
+  EXPECT_LT(budget.max_memory(), 8 * kMiB);
+  EXPECT_EQ(probe->filtered_scans(), fallback ? 0 : 2);
+  EXPECT_EQ(HasChoiceIn(profile, "scan_sample", "low_rejection"), fallback);
+}
+
+TEST_F(HashJoinPlanTest, SparseBitmapControlFiltersBothParts) {
+  CheckComponentBitmapUse(BitmapScenario::kControl);
+}
+TEST_F(HashJoinPlanTest, SparseBitmapDoesNotCausePressure) {
+  CheckComponentBitmapUse(BitmapScenario::kPressure);
+}
+TEST_F(HashJoinPlanTest, SparseBitmapOnlyBuildsTheSelectedCandidate) {
+  CheckComponentBitmapUse(BitmapScenario::kMultiple);
+}
+TEST_F(HashJoinPlanTest, SparseBitmapTriesOuterBuildAfterDenseKeys) {
+  CheckComponentBitmapUse(BitmapScenario::kFallback);
+}
+TEST_F(HashJoinPlanTest, SparseBitmapUsesTheRemainingProbeRows) {
+  CheckComponentBitmapUse(BitmapScenario::kPruned);
+}
+TEST_F(HashJoinPlanTest, SparseBitmapSkipsAnEmptyProbePipeline) {
+  CheckComponentBitmapUse(BitmapScenario::kEmpty);
+}
+
 TEST_F(HashJoinPlanTest, SparseCompositeKeyFiltersOnlySafeSelectiveProbeParts) {
   const auto schema = Int64Schema({"id", "slot"});
   const auto build = std::make_shared<MemoryTable>(

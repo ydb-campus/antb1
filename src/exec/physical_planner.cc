@@ -1166,7 +1166,8 @@ arrow::Result<std::shared_ptr<const PipelineBuilds>> PipelineBuildsOf(
   return builds;
 }
 
-void PlanComponentFilters(const plan::ScanNode& scan, const PipelineBuilds& builds);
+void PlanComponentFilters(const plan::ScanNode& scan, const PipelineBuilds& builds,
+                          std::span<const int64_t> kept);
 
 // With a profile node of the operator that consumes the parts (`consumer`), the pipeline is
 // profiled into its first child, once per part, the builds of its joins into the next ones, and
@@ -1197,7 +1198,7 @@ arrow::Result<Parts> PartsOf(const plan::LogicalNodePtr& node, const plan::ScanN
                        std::move(live_compute_input), shared_top));
   if (builds != nullptr && late == nullptr && above == nullptr && shared_top == nullptr &&
       dictionary_keys.empty()) {
-    PlanComponentFilters(scan, *builds);
+    PlanComponentFilters(scan, *builds, *kept);
   }
   int64_t sample = 0;
   int64_t rows = 0;
@@ -1537,6 +1538,18 @@ std::vector<const plan::JoinNode*> SharedCandidateChain(const plan::LogicalNodeP
   return chain;
 }
 
+std::optional<Int128> KeptPartRows(const plan::Table& table, std::span<const int64_t> kept) {
+  Int128 total = 0;
+  for (const auto part : kept) {
+    const auto rows = table.part_rows(part);
+    if (!rows || *rows < 0) {
+      return std::nullopt;
+    }
+    total += *rows;
+  }
+  return total;
+}
+
 std::optional<Int128> CandidateProbeRows(const plan::LogicalNodePtr& probe, ProfileNode* slot) {
   for (const auto* node = probe.get(); node != nullptr; node = PipelineInput(*node)) {
     if (const auto* join = std::get_if<plan::JoinNode>(node)) {
@@ -1548,15 +1561,8 @@ std::optional<Int128> CandidateProbeRows(const plan::LogicalNodePtr& probe, Prof
   if (scan == nullptr) {
     return std::nullopt;
   }
-  Int128 total = 0;
-  for (const auto part : KeptParts(*scan->table, scan->fields, FiltersOnScan(probe), slot)) {
-    const auto rows = scan->table->part_rows(part);
-    if (!rows || *rows < 0) {
-      return std::nullopt;
-    }
-    total += *rows;
-  }
-  return total;
+  return KeptPartRows(*scan->table,
+                      KeptParts(*scan->table, scan->fields, FiltersOnScan(probe), slot));
 }
 
 bool SharedCandidatesSaveWork(const std::vector<const plan::JoinNode*>& chain, ProfileNode* slot) {
@@ -2182,9 +2188,11 @@ std::optional<ProbeKey> ProbeKeyAt(const plan::ScanNode& scan, const PipelineBui
 // A missing component proves the pair absent. Only offer this additional work when it
 // saves an intervening join and the probe is large enough to amortize building a bitmap.
 // Check the mapping once per pipeline, before Prepare and before any part can read it.
-void PlanComponentFilters(const plan::ScanNode& scan, const PipelineBuilds& builds) {
+void PlanComponentFilters(const plan::ScanNode& scan, const PipelineBuilds& builds,
+                          std::span<const int64_t> kept) {
   constexpr int64_t kMinProbeRows = int64_t{16} * 1024 * 1024;
   constexpr int64_t kMaxBuildRows = int64_t{8} * 1024 * 1024;
+  int64_t build_limit = 0;
   const auto joins = builds.joins.size();
   for (std::size_t i = 1; i < joins; ++i) {
     const auto at = joins - 1 - i;
@@ -2194,10 +2202,17 @@ void PlanComponentFilters(const plan::ScanNode& scan, const PipelineBuilds& buil
         spec.any_null_equal()) {
       continue;
     }
-    const auto rows = scan.table->exact_row_count();
-    if (!rows || *rows < kMinProbeRows ||
-        !scan.table->supports_scan_filter(ReadFields(scan, nullptr))) {
-      return;
+    if (build_limit == 0) {
+      // Only parts left after pruning can repay a bitmap. Count them once for all candidates.
+      const auto rows = std::cmp_equal(kept.size(), scan.table->num_parts())
+                            ? std::optional<Int128>(scan.table->exact_row_count())
+                            : KeptPartRows(*scan.table, kept);
+      if (!rows || *rows < kMinProbeRows ||
+          !scan.table->supports_scan_filter(ReadFields(scan, nullptr))) {
+        return;
+      }
+      build_limit =
+          static_cast<int64_t>(std::min<Int128>(kMaxBuildRows, *rows / kFilterBuildShare));
     }
     std::array<int, 2> columns{-1, -1};
     for (std::size_t k = 0; k < columns.size(); ++k) {
@@ -2218,7 +2233,7 @@ void PlanComponentFilters(const plan::ScanNode& scan, const PipelineBuilds& buil
       }
     }
     if (columns[0] >= 0 || columns[1] >= 0) {
-      build->EnableComponentFilter(columns, std::min(kMaxBuildRows, *rows / kFilterBuildShare));
+      build->EnableComponentFilter(columns, build_limit);
     }
   }
 }
