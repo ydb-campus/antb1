@@ -2193,6 +2193,72 @@ TEST_F(ComputeTest, ANarrowProgramAnswersExactlyAndWritesEightBytesARow) {
   EXPECT_EQ(UnscaledText(**out), "DECIMAL(18,4): 94502250 20000000 0 null null 99999999999900");
 }
 
+TEST_F(ComputeTest, NarrowDecimalProductsRespectSlicesNullsAndConstantScales) {
+  const auto input = LogicalType::Decimal(12, 2);
+  const auto factor = LogicalType::Decimal(13, 2);
+  const auto x = Decimals(input, {"99", "-7", "25", "33", std::nullopt, "5", "20"});
+  const auto y =
+      Decimals(input, {"99", "99", "-25", "125", "500", "10000000000000", std::nullopt, "-450"});
+  const auto first =
+      Decimals(18, 4, {"-2625", "5625", "-4950", std::nullopt, std::nullopt, "16000"});
+  const auto second =
+      Decimals(18, 6, {"-853125", "2671875", "-4207500", std::nullopt, std::nullopt, "-1600000"});
+  // Both constants represent 3.50. Only the second needs rescaling before the first step.
+  for (const auto& shift : {ConstantOf(350, input), ConstantOf(35, LogicalType::Decimal(11, 1))}) {
+    SCOPED_TRACE(ToString(shift->type));
+    const auto product = Arith(ArithOp::kMultiply, ColumnAt(0, input),
+                               Arith(ArithOp::kSubtract, shift, ColumnAt(1, input), factor),
+                               LogicalType::Decimal(18, 4));
+    // Reuse the first output as the right operand, with the shifted column on the left.
+    const auto reused =
+        Arith(ArithOp::kMultiply, Arith(ArithOp::kAdd, shift, ColumnAt(1, input), factor), product,
+              LogicalType::Decimal(18, 6));
+    // The prefix is all valid. In the full slices a NULL in x must mask the invalid y.
+    for (const int64_t rows : {3, 6}) {
+      const auto out = Appended({product, reused}, {x->Slice(1, rows), y->Slice(2, rows)});
+      ASSERT_TRUE(out.ok()) << out.status().ToString();
+      ASSERT_EQ(out->size(), 2U);
+      EXPECT_TRUE((*out)[0]->Equals(first->Slice(0, rows))) << UnscaledText(*(*out)[0]);
+      EXPECT_TRUE((*out)[1]->Equals(second->Slice(0, rows))) << UnscaledText(*(*out)[1]);
+    }
+  }
+}
+
+TEST_F(ComputeTest, NarrowDecimalProductsReportTheFirstFailingRowAndStep) {
+  const auto input = LogicalType::Decimal(12, 2);
+  const auto factor = Arith(ArithOp::kSubtract, ConstantOf(425, input),
+                            Named(ColumnAt(1, input), "term"), LogicalType::Decimal(13, 2));
+  const auto expr =
+      Arith(ArithOp::kMultiply, ColumnAt(0, input), factor, LogicalType::Decimal(18, 4));
+  // The second product is 10^18, which fits int64 but exceeds DECIMAL(18). A later
+  // subtraction also overflows, even though its result would be multiplied by zero.
+  const auto x = Decimals(input, {"249999999", "250000000", "0"});
+  const auto y = Decimals(input, {"-3999999575", "-3999999575", "-9999999999999"});
+  EXPECT_EQ(Eval(expr, {x, y}).status().message(),
+            "Overflow in multiplication of DECIMAL(18) (250000000 * 4000000000). You might "
+            "want to add an explicit cast to a bigger decimal.");
+  EXPECT_EQ(Eval(expr, {x->Slice(2), y->Slice(2)}).status().message(),
+            "Overflow in subtract of DECIMAL(18) (425 - -9999999999999). You might "
+            "want to add an explicit cast to a bigger decimal.");
+  // Subtraction would bring this value back in range. The operand cast must still fail.
+  EXPECT_EQ(Eval(expr, {x->Slice(2), Decimals(input, {"10000000000000"})}).status().message(),
+            "Casting value \"100000000000.00\" to type DECIMAL(13,2) failed: value is out of "
+            "range! when casting from source column term");
+  // A product of 2^64 would pass a range check on the wrapped low word alone.
+  EXPECT_EQ(Eval(expr, {Decimals(input, {"4294967296"}), Decimals(input, {"-4294966871"})})
+                .status()
+                .message(),
+            "Overflow in multiplication of DECIMAL(18) (4294967296 * 4294967296). You might "
+            "want to add an explicit cast to a bigger decimal.");
+  // The constant fits until the first step rescales it. A zero multiplier cannot hide that.
+  const auto shift = ConstantOf(100000000000000000, LogicalType::Decimal(18, 0));
+  const auto sum = Arith(ArithOp::kAdd, shift, ColumnAt(1, input), LogicalType::Decimal(18, 2));
+  const auto scaled = Arith(ArithOp::kMultiply, sum, ColumnAt(0, input), expr->type);
+  EXPECT_EQ(Eval(scaled, {x->Slice(2), y->Slice(0, 1)}).status().message(),
+            "Casting value \"100000000000000000\" to type DECIMAL(18,2) failed: value is out of "
+            "range!");
+}
+
 // A result past 18 digits is decimal128 and still answers: the width band is the result type's.
 TEST_F(ComputeTest, AResultPast18DigitsStaysDecimal128) {
   const LogicalType d38 = LogicalType::Decimal(38, 0);

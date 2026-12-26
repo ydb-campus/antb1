@@ -661,6 +661,37 @@ bool BindNarrowProgramInput(const DecimalProgram::Source& source, const DecimalP
   return false;
 }
 
+// For a two-step Decimal64 product without NULLs, rescale the constant once
+// and keep the intermediate sum or difference in a register.
+// As in NarrowStep, leave the first failing row for the full program to diagnose.
+int64_t StoreAdjustedProducts(const DecimalProgram::Step& adjust,
+                              const DecimalProgram::Step& product, std::int64_t constant,
+                              const std::int64_t* terms, const std::int64_t* factors, int64_t rows,
+                              std::uint8_t*& out) {
+  if (__builtin_mul_overflow(constant, adjust.left_factor64, &constant) ||
+      constant < adjust.min64 || constant > adjust.max64) {
+    return 0;
+  }
+  const bool subtract = adjust.op == plan::ArithOp::kSubtract;
+  for (int64_t row = 0; row < rows; ++row, out += sizeof(std::int64_t)) {
+    // A file can hold an out-of-range operand even when the arithmetic cancels it.
+    const auto term = terms[row];
+    if (term < adjust.min64 || term > adjust.max64) {
+      return row;
+    }
+    // Both operands have at most 18 digits, so their sum or difference fits int64.
+    const auto adjusted = subtract ? constant - term : constant + term;
+    std::int64_t value = 0;
+    if (adjusted < adjust.min64 || adjusted > adjust.max64 ||
+        __builtin_mul_overflow(factors[row], adjusted, &value) || value < product.min64 ||
+        value > product.max64) {
+      return row;
+    }
+    StoreUnscaled<true>(out, value);
+  }
+  return rows;
+}
+
 // Writes a prefix using prebound, physically narrow operands. The original
 // program starts at the returned row: zero for an unsupported shape, the first
 // row whose checked step needs the generic path, or rows when everything fits.
@@ -684,6 +715,21 @@ int64_t StoreNarrowProgramPrefix(const DecimalProgram& program, int64_t rows,
     if (!step.narrow || !BindNarrowProgramInput(step.left, program, slots, inputs[s].left) ||
         !BindNarrowProgramInput(step.right, program, slots, inputs[s].right)) {
       return 0;
+    }
+  }
+  if constexpr (NarrowOutput) {
+    using Kind = DecimalProgram::Source::Kind;
+    if (valid == nullptr && steps.size() == 2 && steps[1].op == plan::ArithOp::kMultiply &&
+        (steps[0].op == plan::ArithOp::kAdd || steps[0].op == plan::ArithOp::kSubtract) &&
+        steps[0].left.kind == Kind::kConstant && steps[0].right.kind == Kind::kColumn &&
+        steps[0].right_factor64 == 1) {
+      // Compile emits steps in postorder. One factor is step 0, the other
+      // must be a column (including a result reused from an earlier expression).
+      const auto& factor = steps[1].left.kind == Kind::kStep ? inputs[1].right : inputs[1].left;
+      if (factor.stride == 1) {
+        return StoreAdjustedProducts(steps[0], steps[1], inputs[0].left.constant,
+                                     inputs[0].right.values, factor.values, rows, out);
+      }
     }
   }
   for (int64_t row = 0; row < rows; ++row, out += kWidth) {
