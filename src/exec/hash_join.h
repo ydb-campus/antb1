@@ -107,6 +107,9 @@ class JoinBuild {
   JoinBuild(std::shared_ptr<const JoinBuildSpec> spec, std::unique_ptr<Operator> input,
             ProfileNode* profile, plan::JoinKind kind,
             std::optional<int> verify_dimension_business_field = {});
+  // A right-built SEMI that tests membership in an enclosing INNER's already prepared table.
+  // Its own Prepare and Release only acquire and drop references for the probe pipeline.
+  JoinBuild(std::shared_ptr<const JoinBuild> membership_source, ProfileNode* consumer);
   JoinBuild(const JoinBuild&) = delete;
   JoinBuild& operator=(const JoinBuild&) = delete;
   JoinBuild(JoinBuild&&) = delete;
@@ -218,6 +221,7 @@ class JoinBuild {
   std::optional<int64_t> build_row_limit_;
   std::optional<int> tuple_id_field_;
   std::shared_ptr<EncodedLookupCache> lookup_cache_;
+  std::shared_ptr<const JoinBuild> membership_source_;
   std::shared_ptr<const JoinTable> table_;
   std::shared_ptr<const JoinColumns> columns_;
   std::shared_ptr<const OneRowValues> values_;

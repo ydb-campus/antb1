@@ -1602,11 +1602,205 @@ TEST(SharedSubPlansTest, FindsNothingWhereNothingRepeats) {
   EXPECT_TRUE(SharedSubPlans(LogicalPlan{}).empty()) << "and no root at all";
 }
 
-// ---- UnionAll (ADR 0036) ----
-
 LogicalNodePtr Node(LogicalNode node) {
   return std::make_shared<const LogicalNode>(std::move(node));
 }
+
+class MembershipBuildTest : public ::testing::Test {
+ protected:
+  std::shared_ptr<Table> table_ = std::make_shared<testing::FakeTable>(
+      arrow::schema({arrow::field("k", arrow::int64()), arrow::field("v", arrow::int64())}), 12);
+
+  LogicalNodePtr Scan(std::uint32_t id) const {
+    return Node(
+        ScanNode{.table = table_, .fields = {0, 1}, .ids = {ColumnId{id}, ColumnId{id + 1}}});
+  }
+
+  JoinNode semi_{.kind = JoinKind::kSemi,
+                 .left = Scan(1),
+                 .right = Scan(20),
+                 .keys = {{.left = {.id = ColumnId{1}}, .right = {.id = ColumnId{20}}}},
+                 .outer_key_restriction = JoinNode::Restriction::kSafe};
+  GroupAggregateNode group_{
+      .keys = {{.id = ColumnId{1}}}, .key_ids = {ColumnId{3}}, .aggregates = {{.id = ColumnId{4}}}};
+  JoinNode parent_{.left = Scan(10),
+                   .keys = {{.left = {.id = ColumnId{10}}, .right = {.id = ColumnId{3}}}},
+                   .build = BuildSide::kLeft};
+
+  bool Matches(const LogicalNodePtr& outer, const LogicalNodePtr& clone) const {
+    auto semi = semi_;
+    semi.right = clone;
+    auto group = group_;
+    group.input = Node(std::move(semi));
+    auto parent = parent_;
+    parent.left = outer;
+    parent.right = Node(std::move(group));
+    if (parent.build == BuildSide::kRight) {
+      std::swap(parent.left, parent.right);
+      std::swap(parent.keys.front().left, parent.keys.front().right);
+    }
+    return CanReuseMembershipBuild(parent);
+  }
+
+  bool Matches() const { return Matches(parent_.left, semi_.right); }
+};
+
+TEST_F(MembershipBuildTest, RequiresAnExactKeyAcrossTheJoinAndGroup) {
+  parent_.build = BuildSide::kRight;
+  ASSERT_TRUE(Matches());
+  const auto original = semi_;
+  semi_.build = BuildSide::kLeft;
+  EXPECT_FALSE(Matches());
+  semi_ = original;
+  semi_.keys.front().right.index = 1;  // A stale position, then a different field at that position.
+  EXPECT_FALSE(Matches());
+  semi_.keys.front().right.id = ColumnId{21};
+  EXPECT_FALSE(Matches());
+  semi_.keys.front().right.id = kNoColumnId;
+  EXPECT_FALSE(Matches());
+  semi_ = original;
+  semi_.keys.front().left = {.index = 1, .id = ColumnId{2}};
+  EXPECT_FALSE(Matches());
+  semi_.keys.front().right.type = LogicalType::kInteger;
+  EXPECT_FALSE(Matches());
+  semi_.keys.front().left = {.id = ColumnId{1}, .type = LogicalType::kInteger};
+  EXPECT_FALSE(Matches());
+  semi_ = original;
+  parent_.keys.front().right.id = ColumnId{4};  // The aggregate result.
+  EXPECT_FALSE(Matches());
+  parent_.keys.front().right.id = ColumnId{3};
+  group_.keys.front().type = LogicalType::kInteger;
+  EXPECT_FALSE(Matches());
+}
+
+TEST_F(MembershipBuildTest, KeepsUnsupportedGroupsAndJoinsIndependent) {
+  const auto group = group_;
+  group_.keys.clear();
+  EXPECT_FALSE(Matches());
+  group_ = group;
+  group_.key_ids.clear();
+  EXPECT_FALSE(Matches());
+  group_ = group;
+  group_.aggregates.front().kind = AggKind::kCountDistinct;
+  EXPECT_FALSE(Matches());
+  group_ = group;
+  const auto parent = parent_;
+  parent_.build_row_limit = 10;
+  EXPECT_FALSE(Matches());
+  parent_ = parent;
+  parent_.probe_row_filter = std::make_shared<ProbeRowFilterBinding>();
+  EXPECT_FALSE(Matches());
+  parent_ = parent;
+  parent_.keys.push_back(
+      {.left = {.index = 1, .id = ColumnId{11}}, .right = {.index = 1, .id = ColumnId{4}}});
+  EXPECT_FALSE(Matches());
+  parent_ = parent;
+  parent_.residual.push_back(std::make_shared<Expr>());
+  EXPECT_FALSE(Matches());
+}
+
+TEST_F(MembershipBuildTest, MatchesAliasesAndScanFieldsByOrigin) {
+  const auto project = [](LogicalNodePtr input) {
+    return Node(ProjectNode{
+        .input = std::move(input), .columns = {{.id = ColumnId{12}}}, .ids = {ColumnId{10}}});
+  };
+  const auto narrow = Node(ScanNode{.table = table_, .fields = {0}, .ids = {ColumnId{12}}});
+  const auto copy = Node(ScanNode{.table = table_, .fields = {0}, .ids = {ColumnId{20}}});
+  EXPECT_TRUE(Matches(project(narrow), copy));
+  EXPECT_FALSE(Matches(project(narrow), Scan(20)));  // The copy also reads the payload.
+  EXPECT_FALSE(Matches(Scan(10), Node(LimitNode{.input = copy})));
+  EXPECT_FALSE(Matches(Node(LimitNode{.input = Scan(10)}), copy));
+  auto absent = std::get<ScanNode>(*narrow);
+  absent.table.reset();
+  EXPECT_FALSE(Matches(project(Node(absent)), copy));
+}
+
+TEST_F(MembershipBuildTest, ChecksBothInputsOfEveryInnerJoin) {
+  const auto join = [&](std::uint32_t id) {
+    return JoinNode{.left = Scan(id),
+                    .right = Scan(id + 2),
+                    .keys = {{.left = {.id = ColumnId{id}}, .right = {.id = ColumnId{id + 2}}}}};
+  };
+  const auto outer = Node(join(10));
+  const auto copy = Node(join(20));
+  EXPECT_TRUE(Matches(outer, copy));
+  EXPECT_FALSE(Matches(outer, Scan(20)));
+  for (const bool change_outer : {false, true}) {
+    auto changed = join(change_outer ? 10U : 20U);
+    const auto matches = [&] {
+      return change_outer ? Matches(Node(changed), copy) : Matches(outer, Node(changed));
+    };
+    changed.kind = JoinKind::kLeft;
+    EXPECT_FALSE(matches());
+    changed.kind = JoinKind::kInner;
+    changed.keys.front().null_equal = true;
+    EXPECT_FALSE(matches());
+  }
+  auto changed = join(20);
+  changed.build = BuildSide::kLeft;
+  EXPECT_FALSE(Matches(outer, Node(changed)));
+  changed = join(20);
+  changed.keys.front().right = {.index = 1, .id = ColumnId{23}};
+  EXPECT_FALSE(Matches(outer, Node(changed)));
+  changed.left = Node(LimitNode{.input = Scan(20)});
+  EXPECT_FALSE(Matches(outer, Node(changed)));
+}
+
+TEST_F(MembershipBuildTest, RequiresMatchingTotalFiltersOnBothBuilds) {
+  using Kind = Predicate::Kind;
+  const auto filtered = [&](std::uint32_t id, const Predicate& p) {
+    return Node(FilterNode{.input = Scan(id), .predicates = {p}});
+  };
+  const auto matches = [&](const Predicate& a, const Predicate& b) {
+    return Matches(filtered(10, a), filtered(20, b));
+  };
+  const BoundColumn key{.id = ColumnId{10}};
+  const BoundColumn copy{.id = ColumnId{20}};
+  const BoundColumn value{.index = 1, .id = ColumnId{11}};
+  const BoundColumn other{.index = 1, .id = ColumnId{21}};
+  const Predicate a{.kind = Kind::kCompareColumns, .column = key, .other = value};
+  const Predicate b{.kind = Kind::kCompareColumns, .column = copy, .other = other};
+  EXPECT_TRUE(matches(a, b));
+  EXPECT_FALSE(Matches(filtered(10, a), Scan(20)));
+  EXPECT_FALSE(matches(a, {.kind = Kind::kCompareColumns, .column = other, .other = other}));
+  EXPECT_FALSE(matches(a, {.kind = Kind::kCompareColumns, .column = copy, .other = copy}));
+  EXPECT_FALSE(matches(
+      a, {.kind = Kind::kCompareColumns, .column = copy, .other = other, .op = CompareOp::kLt}));
+  EXPECT_FALSE(matches(a, {.kind = Kind::kIsDistinct, .column = copy, .other = other}));
+
+  // A mixed-type comparison on either side lacks the proof that it can be skipped.
+  const auto mixed = [](Predicate predicate, BoundColumn rhs) {
+    rhs.type = LogicalType::kDouble;
+    predicate.other = rhs;
+    return predicate;
+  };
+  EXPECT_FALSE(matches(mixed(a, value), b));
+  EXPECT_FALSE(matches(a, mixed(b, other)));
+
+  // A folded false predicate can retain the column it was folded from.
+  EXPECT_FALSE(matches({.kind = Kind::kFalse, .column = value}, {.kind = Kind::kFalse}));
+  EXPECT_FALSE(matches({.kind = Kind::kFalse}, {.kind = Kind::kFalse, .column = other}));
+  auto wrong_type = other;
+  wrong_type.type = LogicalType::kInteger;
+  EXPECT_FALSE(matches({.kind = Kind::kIsNull, .column = value},
+                       {.kind = Kind::kIsNull, .column = wrong_type}));
+
+  const Constant one{.value = Int128{1}};
+  const Constant two{.value = Int128{2}};
+  const Predicate list{.kind = Kind::kIn, .column = value, .values = {one, two}};
+  EXPECT_TRUE(matches(list, {.kind = Kind::kIn, .column = other, .values = {one, two}}));
+  EXPECT_FALSE(matches(list, {.kind = Kind::kIn, .column = other, .values = {one, one}}));
+
+  // A decimal comparison in DOUBLE can round differently from an exact comparison.
+  auto x = value;
+  auto y = other;
+  x.type = y.type = LogicalType::Decimal(18, 0);
+  const Constant exact{.type = x.type, .value = Int128{9007199254740993}};
+  const Constant rounded{.type = LogicalType::kDouble, .value = 9007199254740992.0};
+  EXPECT_FALSE(matches({.column = x, .constant = exact}, {.column = y, .constant = rounded}));
+}
+
+// ---- UnionAll (ADR 0036) ----
 
 // GROUP BY field 2 of `table` with COUNT(*), its columns minted from `first`: a union's branch.
 LogicalNodePtr Grouped(const std::string& table, std::uint32_t first) {

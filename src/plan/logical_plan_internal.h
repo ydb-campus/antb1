@@ -14,6 +14,10 @@ const ProjectNode* DirectProject(const LogicalNodePtr& node);
 bool HasResolvableColumns(const LogicalNodePtr& root,
                           const std::vector<OutputColumn>* output = nullptr);
 
+// Verify both column identities and their current indices in one pass, without
+// requiring a result schema for this subtree.
+[[nodiscard]] bool HasResolvedPositions(const LogicalNodePtr& root);
+
 // Rebind free references while preserving defined column IDs. The caller must
 // replace the original subplan when installing the result.
 LogicalNodePtr RebindFreeColumns(const LogicalNodePtr& node, std::map<ColumnId, ColumnId> bindings);

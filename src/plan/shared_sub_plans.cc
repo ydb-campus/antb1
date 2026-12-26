@@ -10,6 +10,7 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <ranges>
 #include <set>
 #include <span>
 #include <string>
@@ -28,7 +29,9 @@
 #include "antb1/plan/types.h"
 
 #include "compute_safety.h"
+#include "join_region.h"
 #include "join_statistics.h"
+#include "logical_plan_internal.h"
 #include "predicate_domain.h"
 
 namespace antb1::plan {
@@ -1625,6 +1628,97 @@ bool CanReadSharedJoin(const AggregateCall& call) {
   }
 }
 
+bool PlainMembershipKey(const JoinNode& join) {
+  return !GuardedJoin(join) && !join.probe_row_filter && join.keys.size() == 1 &&
+         !join.keys.front().null_equal && join.residual.empty() &&
+         join.keys.front().left.type == join.keys.front().right.type;
+}
+
+// Match the two builds in lockstep. Each scan occurrence gets its own representatives,
+// even in a self join. Only a direct alias or an equality proved on both paths can merge
+// representatives. A cloned scan may have been pruned to fewer columns.
+struct MembershipColumns {
+  std::map<ColumnId, ColumnId> source;
+
+  bool Same(const BoundColumn& a, const BoundColumn& b) const {
+    return a.type == b.type && source.at(a.id) == source.at(b.id);
+  }
+
+  bool SameFilter(const Predicate& a, const Predicate& b) const {
+    const auto column = [&](const auto& x, const auto& y) {
+      return x && y ? Same(*x, *y) : !x && !y;
+    };
+    const auto literal = [](const Constant& x, const Constant& y) {
+      return x.type == y.type && x.value == y.value;
+    };
+    return CanSkipPredicate(a) && CanSkipPredicate(b) && a.kind == b.kind && a.op == b.op &&
+           column(a.column, b.column) && column(a.other, b.other) &&
+           literal(a.constant, b.constant) && std::ranges::equal(a.values, b.values, literal);
+  }
+
+  void Aliases(const ProjectNode& project) {
+    for (std::size_t i = 0; i < project.ids.size(); ++i) {
+      source.emplace(project.ids[i], source.at(project.columns[i].id));
+    }
+  }
+
+  bool Match(const LogicalNodePtr& build, const LogicalNodePtr& clone) {
+    const auto* a = DirectProject(build);
+    const auto* b = DirectProject(clone);
+    if (a != nullptr || b != nullptr) {
+      if (!Match(a != nullptr ? a->input : build, b != nullptr ? b->input : clone)) {
+        return false;
+      }
+      if (a != nullptr) {
+        Aliases(*a);
+      }
+      if (b != nullptr) {
+        Aliases(*b);
+      }
+      return true;
+    }
+    if (const auto* scan = std::get_if<ScanNode>(build.get())) {
+      const auto* copy = std::get_if<ScanNode>(clone.get());
+      if (copy == nullptr || !scan->table || scan->table != copy->table) {
+        return false;
+      }
+      for (const ColumnId id : scan->ids) {
+        source.emplace(id, id);
+      }
+      for (std::size_t i = 0; i < copy->fields.size(); ++i) {
+        const auto at = std::ranges::find(scan->fields, copy->fields[i]);
+        if (at == scan->fields.end()) {
+          return false;
+        }
+        source.emplace(copy->ids[i], scan->ids[Narrow<std::size_t>(at - scan->fields.begin())]);
+      }
+      return true;
+    }
+    if (const auto* filter = std::get_if<FilterNode>(build.get())) {
+      const auto* copy = std::get_if<FilterNode>(clone.get());
+      return copy != nullptr && Match(filter->input, copy->input) &&
+             std::ranges::equal(filter->predicates, copy->predicates,
+                                [&](const auto& x, const auto& y) { return SameFilter(x, y); });
+    }
+    const auto* join = std::get_if<JoinNode>(build.get());
+    const auto* copy = std::get_if<JoinNode>(clone.get());
+    if (join == nullptr || copy == nullptr || join->kind != JoinKind::kInner ||
+        copy->kind != JoinKind::kInner || join->build != copy->build ||
+        !PlainMembershipKey(*join) || !PlainMembershipKey(*copy) ||
+        !Match(join->left, copy->left) || !Match(join->right, copy->right)) {
+      return false;
+    }
+    const auto& key = join->keys.front();
+    if (!Same(key.left, copy->keys.front().left) || !Same(key.right, copy->keys.front().right)) {
+      return false;
+    }
+    const auto left = source.at(key.left.id);
+    const auto right = source.at(key.right.id);
+    std::ranges::replace(source | std::views::values, right, left);
+    return true;
+  }
+};
+
 const LogicalNode* ThroughProjects(const LogicalNode* node) {
   while (const auto* project = std::get_if<ProjectNode>(node)) {
     node = project->input.get();
@@ -2997,6 +3091,39 @@ std::vector<SharedSubPlan> FindSharedSubPlans(
 }
 
 }  // namespace
+
+bool CanReuseMembershipBuild(const JoinNode& parent) {
+  const bool left = parent.build == BuildSide::kLeft;
+  const auto& build = left ? parent.left : parent.right;
+  const auto& probe = left ? parent.right : parent.left;
+  const auto* group = std::get_if<GroupAggregateNode>(probe.get());
+  if (group == nullptr || parent.kind != JoinKind::kInner || !PlainMembershipKey(parent)) {
+    return false;
+  }
+  const auto* semi = std::get_if<JoinNode>(group->input.get());
+  if (semi == nullptr || semi->kind != JoinKind::kSemi || semi->build != BuildSide::kRight ||
+      semi->outer_key_restriction == JoinNode::Restriction::kNone || !PlainMembershipKey(*semi) ||
+      group->keys.size() != 1 || group->key_ids.size() != 1 ||
+      !std::ranges::all_of(group->aggregates, CanReadSharedJoin)) {
+    return false;
+  }
+  const auto& key = parent.keys.front();
+  const auto& lookup = left ? key.left : key.right;
+  const auto& grouped = left ? key.right : key.left;
+  const auto& restriction = semi->keys.front();
+  if (!IsInteger(lookup.type) || grouped.id != group->key_ids.front() ||
+      grouped.type != group->keys.front().type || group->keys.front().id != restriction.left.id ||
+      grouped.type != restriction.left.type) {
+    return false;
+  }
+  // The matcher uses column IDs, while the actual hash tables use positions.
+  // Require them to agree before following aliases or comparing the builds.
+  if (!HasResolvedPositions(std::make_shared<const LogicalNode>(parent))) {
+    return false;
+  }
+  MembershipColumns columns;
+  return columns.Match(build, semi->right) && columns.Same(lookup, restriction.right);
+}
 
 std::optional<SharedPartitionOrder> SharedPartitionTopN(const LogicalPlan& plan,
                                                         PlannerTrace* trace) {

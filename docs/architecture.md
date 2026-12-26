@@ -549,6 +549,14 @@ If the check fails, the runtime trace records `decimal_bound` and the guard retr
 with serial readers. When only the readers were parallelized, the retry keeps the shared
 aggregate and any uniqueness check needed to bound its size.
 
+When an inner join probes a grouped aggregate, its hash table is ready before the aggregate
+opens. A semi join inserted by decorrelation directly below that aggregate can reuse the
+table for an exact membership test on the single integer grouping key. The planner matches
+the two build trees by scan identity, filters and inner join equalities, following direct
+aliases and allowing the copy to omit payload columns. The semi join keeps one row per
+matching probe even when the enclosing build has duplicate keys. The enclosing join still
+emits every match.
+
 For an optional semi join inserted during decorrelation, the planner can build the membership
 set from a smaller scan. It follows aliases and inner join equalities until it finds one scan
 covering every key in the tuple. The full scan must be at most a quarter of the probe input

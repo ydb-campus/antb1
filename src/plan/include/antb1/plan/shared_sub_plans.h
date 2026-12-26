@@ -23,6 +23,10 @@ namespace antb1::plan {
 
 class PlannerTrace;
 
+// True when the semi join directly below this inner join's grouped probe can
+// test membership in the inner join's build. The inner join keeps every match.
+[[nodiscard]] bool CanReuseMembershipBuild(const JoinNode& parent);
+
 // A shared result and its readers. With a combined producer, each reader takes one disjoint
 // group-key partition; otherwise every member computes the same rows.
 struct SharedSubPlan {

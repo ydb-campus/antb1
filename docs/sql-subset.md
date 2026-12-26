@@ -2278,6 +2278,9 @@ with none of them beside it is a filter the run declined.
     value of the column chunk's dictionary rather than once per row. `dict_pieces` appears only where a predicate
     is on a VARCHAR column, and a 0 there means the chunk's encoding did not allow it. Neither is visible in a
     result, which is why both are reported: a scan that stops doing either answers exactly the same;
+  - `reused_membership_build` on a `PartGroupAggregate` counts how often its input semi join
+    acquired the enclosing inner join's hash table for membership tests. The profile shows
+    the shared build once under the enclosing join. A skipped probe records no reuse.
   - `raw_parts` counts accepted GROUP BY parts that sent rows directly to the final partitions. `raw_rows`
     counts those rows and `local_rows` counts rows grouped within the part. For an exact SUM with two integer
     or date keys, the `group_tasks` choice `route_pairs` means the sample found little reduction within or

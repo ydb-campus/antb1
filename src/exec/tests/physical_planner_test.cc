@@ -3267,6 +3267,113 @@ const ProfileNode* FindOperator(const ProfileNode& node, std::string_view name) 
   return nullptr;
 }
 
+TEST_F(PhysicalPlannerTest, ReusesOnlyTheMatchingOuterBuildForGroupedMembership) {
+  using Restriction = plan::JoinNode::Restriction;
+  using Values = std::vector<std::optional<int64_t>>;
+  const auto table = [](const Values& keys) {
+    const auto schema = arrow::schema({arrow::field("x", arrow::int64())});
+    auto batch = arrow::RecordBatch::Make(schema, Narrow<int64_t>(keys.size()), {Int64s(keys)});
+    return std::make_shared<MemoryTable>(schema, arrow::RecordBatchVector{std::move(batch)});
+  };
+  const auto scan = [](const std::shared_ptr<MemoryTable>& source, ColumnId id) {
+    return Node(plan::ScanNode{.table = source, .fields = {0}, .ids = {id}});
+  };
+  const auto filtered = [&](const std::shared_ptr<MemoryTable>& source, ColumnId id, int64_t min) {
+    const auto keep = testing::Compare({.id = id}, plan::CompareOp::kGe, BigInt(min));
+    return Node(plan::FilterNode{.input = scan(source, id), .predicates = {keep}});
+  };
+  enum class Case { kSafe, kGuarded, kExplicit, kNullEqual, kOtherTable, kOtherFilter, kOtherKey };
+  for (const auto test : {Case::kSafe, Case::kGuarded, Case::kExplicit, Case::kNullEqual,
+                          Case::kOtherTable, Case::kOtherFilter, Case::kOtherKey}) {
+    SCOPED_TRACE(std::to_underlying(test));
+    const auto bindings = Repeated();
+    bindings->set_stats(false);  // Count every scan independently of part pruning.
+    const auto lookup = table({1, 2, std::nullopt});
+    const auto outer = Node(
+        plan::JoinNode{.left = Node(plan::ScanNode{
+                           .table = bindings, .fields = {0, 1}, .ids = {ColumnId{1}, ColumnId{2}}}),
+                       .right = filtered(lookup, ColumnId{3}, 1),
+                       .keys = {{.left = {.id = ColumnId{1}}, .right = {.id = ColumnId{3}}}}});
+
+    // The clone omits the payload and has fresh IDs. Either side of its equality
+    // supplies the same membership key, unless its lookup or restriction changed.
+    const auto other = test == Case::kOtherTable ? table({2, std::nullopt}) : lookup;
+    const int field = test == Case::kOtherKey ? 1 : 0;  // The other field contains -x.
+    const auto copy =
+        Node(plan::ScanNode{.table = bindings, .fields = {field}, .ids = {ColumnId{4}}});
+    auto clone = Node(
+        plan::JoinNode{.left = copy,
+                       .right = filtered(other, ColumnId{5}, test == Case::kOtherFilter ? 2 : 1),
+                       .keys = {{.left = {.id = ColumnId{4}}, .right = {.id = ColumnId{5}}}}});
+    const plan::BoundColumn key{.id = ColumnId{6}};
+    const bool remapped = test == Case::kGuarded;
+    const auto restriction = remapped ? Restriction::kGuarded : Restriction::kSafe;
+    if (remapped) {
+      clone = Node(plan::ProjectNode{
+          .input = clone, .columns = {{.index = 1, .id = ColumnId{5}}}, .ids = {ColumnId{9}}});
+    }
+    const plan::BoundColumn member{.id = remapped ? ColumnId{9} : ColumnId{4}};
+    const auto semi = Node(plan::JoinNode{
+        .kind = plan::JoinKind::kSemi,
+        .left = scan(table({1, 1, 2, 3, 4, std::nullopt}), key.id),
+        .right = clone,
+        .keys = {{.left = key, .right = member, .null_equal = test == Case::kNullEqual}},
+        .build = plan::BuildSide::kRight,
+        .outer_key_restriction = test == Case::kExplicit ? Restriction::kNone : restriction});
+    const auto grouped = Node(plan::GroupAggregateNode{
+        .input = semi,
+        .keys = {key},
+        .key_ids = {ColumnId{7}},
+        .aggregates = {{.kind = plan::AggKind::kCountStar, .id = ColumnId{8}}}});
+    const auto joined =
+        Node(plan::JoinNode{.left = outer,
+                            .right = grouped,
+                            .keys = {{.left = {.id = ColumnId{1}}, .right = {.id = ColumnId{7}}}},
+                            .build = plan::BuildSide::kLeft});
+    ProfileNode profile(true);
+    auto op = BuildPhysicalPlan(PlanOf(joined, 5), &profile);
+    ASSERT_TRUE(op.ok()) << op.status();
+    const auto rows = Drain(**op, {.batch_size = 2});
+    ASSERT_TRUE(rows.ok()) << rows.status();
+
+    // Duplicates multiply the final rows, never the counts. Keys 3, 4 and NULL
+    // must not reach the grouping even though the final join would hide them.
+    const bool changed = test == Case::kOtherTable || test == Case::kOtherFilter;
+    const auto keys = Int64Column(**rows, 0);
+    const auto counts = Int64Column(**rows, 4);
+    using Row = std::pair<std::optional<int64_t>, std::optional<int64_t>>;
+    std::vector<Row> actual;
+    actual.reserve(keys.size());
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+      actual.emplace_back(keys[i], counts[i]);
+    }
+    std::ranges::sort(actual);
+    const bool empty = test == Case::kOtherKey;
+    std::vector<Row> expected;
+    if (!empty) {
+      expected = {{2, 1}, {2, 1}, {2, 1}};
+      if (!changed) {
+        expected.insert(expected.begin(), 2, Row{1, 2});
+      }
+    }
+    EXPECT_EQ(actual, expected);
+    const auto* group = FindOperator(profile, "PartGroupAggregate");
+    ASSERT_NE(group, nullptr);
+    EXPECT_EQ(group->rows(), empty ? 0 : (changed ? 1 : 2));
+    const bool reuse = test == Case::kSafe || test == Case::kGuarded;
+    EXPECT_EQ(bindings->scanned_parts().size(), reuse ? 3U : 6U);
+    const auto metrics = group->metrics();
+    const auto it = std::ranges::find(metrics, "reused_membership_build", &ProfileMetric::name);
+    EXPECT_EQ(it == metrics.end() ? 0 : it->value, reuse ? 1 : 0);
+    if (reuse) {
+      const auto again = Drain(**op, {.batch_size = 2});
+      ASSERT_TRUE(again.ok()) << again.status();
+      EXPECT_TRUE((*again)->Equals(**rows));
+      EXPECT_EQ(bindings->scanned_parts().size(), 6U);
+    }
+  }
+}
+
 class OrderedSumTest : public PhysicalPlannerTest {
  protected:
   using Values = std::vector<std::optional<int64_t>>;

@@ -301,10 +301,34 @@ JoinBuild::JoinBuild(std::shared_ptr<const JoinBuildSpec> spec, std::unique_ptr<
   ANTB1_CHECK(spec_ != nullptr && input_ != nullptr);
 }
 
+JoinBuild::JoinBuild(std::shared_ptr<const JoinBuild> membership_source, ProfileNode* consumer)
+    : profile_(consumer),
+      kind_(plan::JoinKind::kSemi),
+      membership_source_(std::move(membership_source)) {
+  ANTB1_CHECK(membership_source_ != nullptr);
+  ANTB1_CHECK(membership_source_->kind() == plan::JoinKind::kInner);
+  spec_ = membership_source_->spec();
+}
+
 JoinBuild::~JoinBuild() = default;
 
 arrow::Status JoinBuild::Prepare(ExecContext& ctx) {
   Release();
+  if (membership_source_ != nullptr) {
+    // The enclosing join prepares its build before opening this probe. Keep the SEMI's
+    // ordinary exact lookup, including NULL handling and one output per matching probe.
+    if (!membership_source_->table() || !membership_source_->columns()) {
+      return arrow::Status::Invalid("membership probe before its enclosing join build");
+    }
+    table_ = membership_source_->table();
+    columns_ = membership_source_->columns();
+    key_filter_ = membership_source_->key_filter();
+    needs_pruning_retry_ = membership_source_->needs_pruning_retry();
+    if (profile_ != nullptr) {
+      profile_->AddNoThrow("reused_membership_build", MetricUnit::kCount, 1);
+    }
+    return arrow::Status::OK();
+  }
   const auto start = std::chrono::steady_clock::now();
   arrow::Status status;
   try {

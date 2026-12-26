@@ -158,6 +158,30 @@ TEST(Session, DenseRollupFitsBudgetWithClusteredPrefixes) {
   EXPECT_EQ(rollup->fallback_plan(), nullptr);
 }
 
+TEST(Session, ReusesFilteredOuterBuildForGroupedMembershipFromSql) {
+  auto session = NewSession();
+  ASSERT_NE(session, nullptr);
+  ASSERT_TRUE(session->RegisterParquet("zones", {Fixture("star/zones.parquet")}).ok());
+  ASSERT_TRUE(session->RegisterParquet("trips", {Fixture("star/trips.parquet")}).ok());
+  const std::string sql =
+      "SELECT COUNT(*) FROM zones a "
+      "WHERE a.zn_city IS NOT NULL AND a.zn_id < ("
+      "SELECT MAX(t.tr_row) FROM trips t JOIN zones z ON z.zn_id = t.tr_pickup "
+      "WHERE t.tr_pickup = a.zn_id)";
+  const auto count = Count(*session, sql);
+  ASSERT_TRUE(count.ok()) << count.status();
+  EXPECT_EQ(*count, 39);
+
+  // All 40 zones have trips. Exclude the one with no city before grouping,
+  // even though the final INNER join would also discard its group.
+  const auto profile = session->ExplainAnalyze(sql);
+  ASSERT_TRUE(profile.ok()) << profile.status();
+  const auto* group = FindNode(*profile->root, "PartGroupAggregate");
+  ASSERT_NE(group, nullptr);
+  EXPECT_EQ(group->rows(), 39);
+  EXPECT_EQ(MetricOf(*group, "reused_membership_build"), 1);
+}
+
 TEST(Session, PlansFusedBookingExistenceChecksFromSql) {
   auto session = NewSession();
   ASSERT_NE(session, nullptr);
