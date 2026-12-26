@@ -1719,20 +1719,19 @@ bool GroupedBuildIsNarrower(const GroupAggregateNode& grouped, const GroupAggreg
 
 // Only change the probe under the result grouping. A nested group can feed its new
 // output order to another aggregate or a window, including on a memory retry.
-const GroupAggregateNode* ResidualLookupGroup(const LogicalNode& node) {
+const GroupAggregateNode* ResidualLookupGroup(const LogicalNode& node, BuildSide side) {
   if (const auto* project = std::get_if<ProjectNode>(&node)) {
-    return ResidualLookupGroup(*project->input);
+    return ResidualLookupGroup(*project->input, side);
   }
   if (const auto* limit = std::get_if<LimitNode>(&node)) {
-    return ResidualLookupGroup(*limit->input);
+    return ResidualLookupGroup(*limit->input, side);
   }
   if (const auto* sort = std::get_if<SortNode>(&node)) {
-    return ResidualLookupGroup(*sort->input);
+    return ResidualLookupGroup(*sort->input, side);
   }
   const auto* group = std::get_if<GroupAggregateNode>(&node);
   const auto* join = group == nullptr ? nullptr : std::get_if<JoinNode>(group->input.get());
-  return join != nullptr && join->prefer_lookup_build && join->build == BuildSide::kLeft ? group
-                                                                                         : nullptr;
+  return join != nullptr && join->prefer_lookup_build && join->build == side ? group : nullptr;
 }
 
 // A build expression also runs on rows that never match. In particular, substring
@@ -1764,27 +1763,37 @@ ExprPtr Disjunction(std::vector<ExprPtr> terms) {
            .name = name + ")"});
 }
 
-// The overlap estimate predicts at least two probes per lookup row. Cache the
+// The overlap estimate predicts at least twice as many probes as lookup rows. Cache the
 // leading lookup predicates as one nullable Boolean, only when it replaces a
 // payload column. Leave every later term in place so TRUE still short-circuits
 // it and NULL still evaluates it. The result grouping hides the extra column.
-bool PrecomputeLookupPrefix(JoinNode& join, ColumnId last_id) {
-  if (join.residual.size() != 1 || join.needed_above.empty() ||
-      std::to_underlying(last_id) == std::numeric_limits<std::uint32_t>::max()) {
+bool PrecomputeLookupPrefix(JoinNode& join, ColumnId last_id, const LogicalNodePtr& node,
+                            PushdownState& state) {
+  const auto reject = [&](std::string_view reason) {
+    TraceRewrite(state.trace, node, "prefer_grouped_build", TraceOutcome::kRejected, reason);
     return false;
+  };
+  if (join.needed_above.empty()) {
+    return reject("unknown_lookup_payload");
   }
-  const auto* disjunction = std::get_if<BoolExpr>(&join.residual.front()->node);
+  if (std::to_underlying(last_id) == std::numeric_limits<std::uint32_t>::max()) {
+    return reject("column_ids_exhausted");
+  }
+  const auto* disjunction =
+      join.residual.size() == 1 ? std::get_if<BoolExpr>(&join.residual.front()->node) : nullptr;
   if (disjunction == nullptr || disjunction->op != BoolOp::kOr) {
-    return false;
+    return reject("lookup_residual_shape");
   }
   const auto& lookup = std::get<ScanNode>(*join.right);
   const auto& terms = disjunction->args;
   std::vector<ColumnId> moved;
+  std::string_view stop = "lookup_only_residual";
   auto split = terms.begin();
   for (; split != terms.end(); ++split) {
     const auto* test = std::get_if<PredicateExpr>(&(*split)->node);
     if (test == nullptr || !CanSkipPredicate(test->predicate) ||
         !std::ranges::all_of(test->operands, TotalLookupOperand)) {
+      stop = "unsafe_lookup_prefix";
       break;
     }
     std::vector<ColumnId> reads;
@@ -1792,12 +1801,13 @@ bool PrecomputeLookupPrefix(JoinNode& join, ColumnId last_id) {
     if (reads.empty() || !std::ranges::all_of(reads, [&](ColumnId id) {
           return std::ranges::contains(lookup.ids, id);
         })) {
+      stop = "not_lookup_prefix";
       break;
     }
     moved.insert(moved.end(), reads.begin(), reads.end());
   }
   if (split == terms.begin() || split == terms.end()) {
-    return false;
+    return reject(stop);
   }
   auto retained = join.needed_above;
   retained.push_back(join.keys.front().right.id);
@@ -1806,7 +1816,18 @@ bool PrecomputeLookupPrefix(JoinNode& join, ColumnId last_id) {
   }
   if (std::ranges::all_of(moved,
                           [&](ColumnId id) { return std::ranges::contains(retained, id); })) {
-    return false;
+    return reject("retained_lookup_payload");
+  }
+  // The estimate counts probes before the final equality. Disjoint key ranges
+  // mean no pair will ever need the residual, regardless of the probe count.
+  const auto& key = join.keys.front();
+  const auto* probe = state.compute_safety.RangeFor(join.left, key.left.id);
+  const auto* indexed = state.compute_safety.RangeFor(join.right, key.right.id);
+  if (probe != nullptr && probe->exact && indexed != nullptr && indexed->exact &&
+      (probe->non_null == 0 || indexed->non_null == 0 ||
+       (probe->max && indexed->min && *probe->max < *indexed->min) ||
+       (indexed->max && probe->min && *indexed->max < *probe->min))) {
+    return reject("disjoint_lookup_keys");
   }
   const ColumnId id{std::to_underlying(last_id) + 1};
   join.right = Make(ComputeNode{.input = join.right,
@@ -1848,7 +1869,7 @@ LogicalNodePtr PreferGroupedBuild(const LogicalNodePtr& node, PushdownState& sta
                  "residual_lookup");
     JoinNode changed = *join;
     changed.build = BuildSide::kRight;
-    if (PrecomputeLookupPrefix(changed, last_id)) {
+    if (PrecomputeLookupPrefix(changed, last_id, node, state)) {
       TraceRewrite(state.trace, node, "prefer_grouped_build", TraceOutcome::kApplied,
                    "precompute_lookup_prefix");
     }
@@ -4069,6 +4090,34 @@ LogicalNodePtr SharedConsumerFilters::JoinKeyProducer(const SharedSubPlan& group
   return result;
 }
 
+LogicalPlan RetryWithoutLookupPrefix(const LogicalPlan& optimized, const LogicalPlan& saved) {
+  if (!optimized.root || !saved.root) {
+    return {};
+  }
+  // The marked lookup starts as a scan. Only PrecomputeLookupPrefix puts a Compute on it.
+  const auto* chosen = ResidualLookupGroup(*optimized.root, BuildSide::kRight);
+  if (chosen == nullptr ||
+      !std::holds_alternative<ComputeNode>(*std::get<JoinNode>(*chosen->input).right)) {
+    return {};
+  }
+  const auto* original = ResidualLookupGroup(*saved.root, BuildSide::kLeft);
+  if (original == nullptr ||
+      !std::holds_alternative<ScanNode>(*std::get<JoinNode>(*original->input).right)) {
+    return {};
+  }
+  // The saved tree already has the full residual and its input columns. Build side alone
+  // changes no positions, so copy only the path from the result to this join.
+  const auto restore = [&](this const auto& self, const LogicalNodePtr& node) -> LogicalNodePtr {
+    if (node == original->input) {
+      auto join = std::get<JoinNode>(*node);
+      join.build = BuildSide::kRight;
+      return Make(std::move(join));
+    }
+    return MapInputs(node, self);
+  };
+  return {.root = restore(saved.root), .output = saved.output};
+}
+
 arrow::Result<LogicalPlan> Optimize(const LogicalPlan& plan, const BindOptions& options,
                                     LogicalPlan* memory_fallback) {
   RowEstimates estimates(options.trace);
@@ -4275,7 +4324,7 @@ arrow::Result<LogicalPlan> OptimizeBoundPlan(const LogicalPlan& plan, const Bind
     return arrow::Status::NotImplemented("the unnesting pass left a dependent join in the plan");
   }
   ARROW_RETURN_NOT_OK(end(root, "no_dependency"));
-  // Keep the post-pushdown tree intact for the single execution retry.
+  // Keep the post-pushdown tree intact for the original-plan retry.
   // Each sharing trial starts there, including its original column demand.
   auto ordered = root;
   if (deferred) {
@@ -4375,7 +4424,7 @@ arrow::Result<LogicalPlan> OptimizeBoundPlan(const LogicalPlan& plan, const Bind
   // reconsidering a build on groups that gained a restriction in this pass.
   ARROW_RETURN_NOT_OK(end(rewritten));
   auto candidate = rewritten;
-  const auto* lookup = ResidualLookupGroup(*ordered);
+  const auto* lookup = ResidualLookupGroup(*ordered, BuildSide::kLeft);
   if (candidate == ordered && (reconsider_groups || lookup != nullptr)) {
     begin(21, ordered);
     candidate =

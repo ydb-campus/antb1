@@ -4590,6 +4590,22 @@ class ResidualBuildTest : public OverlapRefinementTest {
     CheckBuilds(*plan, BuildSide::kLeft);
   }
 
+  void ExpectNoPrefix(std::string_view residual, std::string_view reason) {
+    SCOPED_TRACE(residual);
+    testing::TraceRecorder sink;
+    PlannerTrace trace(sink);
+    trace.Start();
+    const auto plan =
+        testing::PlanSql(Query("r.code = 1", "COUNT(*)", residual), catalog_, {.trace = &trace});
+    trace.Finish(plan.ok());
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    ASSERT_NO_FATAL_FAILURE(CheckBuilds(*plan, BuildSide::kRight));
+    EXPECT_TRUE(std::holds_alternative<ScanNode>(*testing::FirstJoin(*plan)->right));
+    const auto* event = sink.Find("prefer_grouped_build", reason);
+    ASSERT_NE(event, nullptr) << reason;
+    EXPECT_EQ(event->outcome, TraceOutcome::kRejected);
+  }
+
   std::shared_ptr<FakeTable> labels_;
 };
 
@@ -4609,6 +4625,7 @@ TEST_F(ResidualBuildTest, OnlyFinalBuildChangesAndOriginalRemainsAvailableForRet
   ASSERT_NE(retry.root, nullptr);
   CheckBuilds(retry, BuildSide::kLeft);
   EXPECT_EQ(PositionMismatch(retry), std::nullopt);
+  EXPECT_EQ(RetryWithoutLookupPrefix(*plan, retry).root, nullptr);
 }
 
 TEST_F(ResidualBuildTest, RequiresTwiceTheFullLookupRows) {
@@ -4666,19 +4683,42 @@ TEST_F(ResidualBuildTest, ComputesLookupDisjunctionOnceAndKeepsTheOriginalRetry)
   EXPECT_TRUE(SameExpr(*prefix.args[1], *before.args[1]));
   EXPECT_TRUE(SameExpr(*remaining.args[1], *before.args[2]));
   EXPECT_TRUE(SameExpr(*remaining.args[2], *before.args[3]));
+
+  const auto plain = RetryWithoutLookupPrefix(*plan, retry);
+  ASSERT_NE(plain.root, nullptr);
+  ASSERT_NO_FATAL_FAILURE(CheckBuilds(plain, BuildSide::kRight));
+  EXPECT_EQ(PositionMismatch(plain), std::nullopt);
+  EXPECT_EQ(OutputIds(*plain.root), OutputIds(*plan->root));
+  EXPECT_EQ(testing::FirstJoin(plain)->residual, testing::FirstJoin(retry)->residual);
+  EXPECT_EQ(testing::FirstJoin(retry)->build, BuildSide::kLeft);
 }
 
 TEST_F(ResidualBuildTest, KeepsFallibleExpressionsAndRequiredPayloadsOnTheProbePath) {
-  for (const auto* residual :
-       {"substring(l.tag, l.flag) = 'a' OR f.backup < 12",
-        "substring(l.tag, 5000000000) = 'a' OR f.backup < 12", "abs(l.flag) = 2 OR f.backup < 12",
-        "f.backup < 12 OR l.tag = 'a'", "l.flag = 2 OR f.backup < 12",
-        "l.tag = 'a' OR f.backup < 12 OR l.tag = 'b'"}) {
-    SCOPED_TRACE(residual);
-    const auto plan = testing::PlanSql(Query("r.code = 1", "COUNT(*)", residual), catalog_);
+  ExpectNoPrefix("f.backup < l.flag", "lookup_residual_shape");
+  ExpectNoPrefix("substring(l.tag, l.flag) = 'a' OR f.backup < 12", "unsafe_lookup_prefix");
+  ExpectNoPrefix("substring(l.tag, 5000000000) = 'a' OR f.backup < 12", "unsafe_lookup_prefix");
+  ExpectNoPrefix("abs(l.flag) = 2 OR f.backup < 12", "unsafe_lookup_prefix");
+  ExpectNoPrefix("f.backup < 12 OR l.tag = 'a'", "not_lookup_prefix");
+  ExpectNoPrefix("l.flag = 2 OR f.backup < 12", "retained_lookup_payload");
+  ExpectNoPrefix("l.tag = 'a' OR f.backup < 12 OR l.tag = 'b'", "retained_lookup_payload");
+}
+
+TEST_F(ResidualBuildTest, SkipsLookupPrefixOnlyForProvenDisjointKeyRanges) {
+  constexpr std::string_view kResidual = "substring(l.tag, 2, 1) = 'x' OR f.backup < 12";
+  // The probe key spans [1, 250]. Keep the build choice on either side of that range.
+  for (const int low : {-249, 251}) {
+    SCOPED_TRACE(low);
+    labels_->WithStats(0, 0, {.min = low, .max = low + 249, .rows = 250});
+    ExpectNoPrefix(kResidual, "disjoint_lookup_keys");
+  }
+  // Sharing one endpoint or having just a distinct count leaves a possible match.
+  for (const auto& stats :
+       {PartStats{.min = 250, .max = 499, .rows = 250}, PartStats{.rows = 250}}) {
+    labels_->WithStats(0, 0, stats).WithDistinctCount(0, 0, 250);
+    const auto plan = testing::PlanSql(Query("r.code = 1", "COUNT(*)", kResidual), catalog_);
     ASSERT_TRUE(plan.ok()) << plan.status();
-    CheckBuilds(*plan, BuildSide::kRight);
-    EXPECT_TRUE(std::holds_alternative<ScanNode>(*testing::FirstJoin(*plan)->right));
+    ASSERT_NO_FATAL_FAILURE(CheckBuilds(*plan, BuildSide::kRight));
+    EXPECT_TRUE(std::holds_alternative<ComputeNode>(*testing::FirstJoin(*plan)->right));
   }
 }
 

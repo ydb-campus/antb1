@@ -3786,6 +3786,58 @@ TEST_F(SessionTest, PrecomputedLookupPreservesNullAndShortCircuitEvaluation) {
   }
 }
 
+TEST_F(SessionTest, RetriesLookupWithoutPrecomputationBeforeTheOriginalBuild) {
+  auto session = Session::Make().ValueOrDie();
+  ASSERT_NO_FATAL_FAILURE(RegisterOverlapTables(dir_, *session));
+  constexpr auto kSql =
+      "SELECT sales.product_key, COUNT(*) FROM sales JOIN regions ON sales.region_key = regions.id "
+      "JOIN products ON sales.product_key = products.id WHERE regions.zone = 2 AND "
+      "(products.label = 2 OR sales.product_key = 1) "
+      "GROUP BY sales.product_key ORDER BY sales.product_key LIMIT 2";
+  const auto stmt = sql::Parse(kSql);
+  ASSERT_TRUE(stmt.has_value());
+  constexpr int64_t kLimit = int64_t{64} * 1024 * 1024;
+  plan::LogicalPlan saved;
+  const auto optimized =
+      plan::BindAndOptimize(*stmt, session->catalog(), {.memory_limit = kLimit}, &saved);
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+  ASSERT_NE(saved.root, nullptr);
+  ASSERT_TRUE(plan::Explain(*optimized).contains("lookup_match")) << plan::Explain(*optimized);
+  const auto control = session->Execute(kSql);
+  ASSERT_TRUE(control.ok()) << control.status();
+
+  // Refuse the first build, then both builds. Exercise each successful retry through
+  // the physical planner without relying on a particular allocator's buffer sizes.
+  for (const int failures : {1, 2}) {
+    SessionTrace sink;
+    plan::PlannerTrace trace(sink);
+    trace.Start();
+    trace.BeginAttempt();
+    exec::MemoryBudget budget(kLimit);
+    int runs = 0;
+    const auto run = [&](const plan::LogicalPlan& chosen,
+                         std::atomic<bool>*) -> arrow::Result<std::shared_ptr<arrow::Table>> {
+      ++runs;
+      EXPECT_EQ(&chosen == &*optimized, runs == 1);
+      EXPECT_EQ(&chosen == &saved, runs == 3);
+      EXPECT_EQ(plan::Explain(chosen).contains("lookup_match"), runs == 1);
+      if (runs <= failures) {
+        return arrow::Status::OutOfMemory("lookup exceeded its budget");
+      }
+      ARROW_ASSIGN_OR_RAISE(auto op, exec::BuildPhysicalPlan(chosen));
+      return exec::Drain(*op, {.pool = &budget, .budget = &budget});
+    };
+    const auto actual = RunWithMemoryFallback(*optimized, saved, run, nullptr, &trace);
+    trace.Finish(actual.ok());
+    ASSERT_TRUE(actual.ok()) << actual.status();
+    EXPECT_EQ(runs, failures + 1);
+    EXPECT_TRUE(sink.Has("execution", "retry", "without_lookup_prefix"));
+    EXPECT_EQ(sink.Has("execution", "retry", "saved_plan"), failures == 2);
+    EXPECT_TRUE((*actual)->column(0)->Equals(*control->table->column(0)));
+    EXPECT_TRUE((*actual)->column(1)->Equals(*control->table->column(1)));
+  }
+}
+
 TEST_F(SessionTest, ChecksBatchSize) {
   for (const int64_t rows : {int64_t{-1}, int64_t{0}, Session::kMaxBatchSize + 1}) {
     EXPECT_TRUE(Session::Make({.batch_size = rows}).status().IsInvalid()) << rows;

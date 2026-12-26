@@ -8,12 +8,13 @@
 #include "antb1/exec/operator.h"
 #include "antb1/plan/knob_bindings.h"
 #include "antb1/plan/logical_plan.h"
+#include "antb1/plan/optimizer.h"
 #include "antb1/plan/planner_trace.h"
 
 namespace antb1::engine {
 
 // Drain finishes or discards the whole result before it is exposed. If the new plan runs out of
-// budget (including buffers held by earlier queries), release it and run the original plan once.
+// budget (including buffers held by earlier queries), release it before each retry.
 // A guarded join order can also reject its intermediate build size.
 template <class Run, class Replan = std::nullptr_t>
 auto RunWithMemoryFallback(const plan::LogicalPlan& logical, const plan::LogicalPlan& fallback,
@@ -59,6 +60,16 @@ auto RunWithMemoryFallback(const plan::LogicalPlan& logical, const plan::Logical
     return result;
   };
   auto result = attempt(logical);
+  if (!result.ok() && result.status().IsOutOfMemory() && fallback.root) {
+    // Computing predicates on unmatched lookup rows can need temporary string buffers.
+    // Try the same build without them before reverting to a possibly larger build.
+    if (auto retry = plan::RetryWithoutLookupPrefix(logical, fallback); retry.root) {
+      if (trace != nullptr) {
+        trace->Summary("execution", "retry", TraceOutcome::kApplied, "without_lookup_prefix");
+      }
+      result = attempt(retry);
+    }
+  }
   if constexpr (!std::is_null_pointer_v<Replan>) {
     if (!result.ok() && result.status().IsOutOfMemory()) {
       // A replacement consumes the same retry as the saved plan.
