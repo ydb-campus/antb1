@@ -582,6 +582,9 @@ struct JoinNode {
   ColumnId mark = kNoColumnId;
   BuildSide build = BuildSide::kRight;
   JoinOrderSource order_source = JoinOrderSource::kFixed;
+  // A bounded key-overlap estimate favors the final lookup over building the intermediate.
+  // Keep the original build until the optimizer can check the consumer and save a memory retry.
+  bool prefer_lookup_build = false;
   // The rows this join outputs, as the join order estimated them (join_order.h's rule 3, which
   // divides by the largest domain of the keys), or std::nullopt where nothing estimated it. The
   // binder computes it to choose the order and the build side and would otherwise discard it;

@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <set>
+#include <span>
 
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/plan_options.h"
@@ -10,6 +11,9 @@
 #include "join_statistics.h"
 
 namespace antb1::plan {
+
+// A build-side change can reorder the rows and partial sums seen by an aggregate.
+bool CanReorderGroups(std::span<const BoundColumn> keys, std::span<const AggregateCall> calls);
 
 // The statement planner can supply the final DPccp order under an
 // outermost slice. Share the statement's footer estimates across binding

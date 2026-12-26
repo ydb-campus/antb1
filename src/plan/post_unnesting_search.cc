@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <optional>
 #include <set>
+#include <span>
 #include <string_view>
 #include <utility>
 #include <variant>
@@ -620,6 +621,15 @@ struct RegionSearch {
 };
 
 }  // namespace
+
+bool CanReorderGroups(std::span<const BoundColumn> keys, std::span<const AggregateCall> calls) {
+  // Equal floating-point keys can have different representations. A different first
+  // match can change the group key even for a simple COUNT.
+  return std::ranges::none_of(keys, [](const auto& k) { return k.type == LogicalType::kDouble; }) &&
+         std::ranges::all_of(calls, [](const auto& call) {
+           return AggregateBarrier(call) == JoinSearchReason::kNone;
+         });
+}
 
 LogicalNodePtr SearchJoinRegions(const LogicalNodePtr& root, RowEstimates& estimates,
                                  const BindOptions& options,

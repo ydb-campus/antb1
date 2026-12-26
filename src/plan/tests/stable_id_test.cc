@@ -131,6 +131,7 @@ TEST(StableIdTest, IgnoresAliasesAndJoinChoicesButPreservesOrderedInputs) {
   auto join = *original;
   const auto id = IdOf(Node(join));
   join.build = join.build == BuildSide::kRight ? BuildSide::kLeft : BuildSide::kRight;
+  join.prefer_lookup_build = true;
   join.estimate = 123;
   join.left_input_estimate = 456;
   join.right_input_estimate = 789;

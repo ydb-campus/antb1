@@ -4533,6 +4533,135 @@ TEST_F(OverlapRefinementTest, RecomputesSelectiveJoinsAfterRefiningTheFirstJoin)
   }
 }
 
+class ResidualBuildTest : public OverlapRefinementTest {
+ protected:
+  void SetUp() override {
+    ASSERT_NO_FATAL_FAILURE(OverlapRefinementTest::SetUp());
+    sales_->WithParts({2'500, 2'500, 2'500, 2'500});
+    for (int part = 0; part < 4; ++part) {
+      sales_->WithStats(part, 0, {.min = 1, .max = 10, .rows = 2'500})
+          .WithStats(part, 1, {.min = 1, .max = 500, .rows = 2'500})
+          .WithStats(part, 2, {.min = 11, .max = 20, .rows = 2'500});
+    }
+    const auto items = std::make_shared<FakeTable>(
+        arrow::schema({arrow::field("id", arrow::int32()), arrow::field("label", arrow::int32())}),
+        500);
+    items->WithParts({250, 250})
+        .WithStats(0, 0, {.min = 1, .max = 250, .rows = 250})
+        .WithStats(1, 0, {.min = 251, .max = 500, .rows = 250})
+        .WithStats(0, 1, {.min = 1, .max = 250, .rows = 250})
+        .WithStats(1, 1, {.min = 1, .max = 250, .rows = 250});
+    ASSERT_TRUE(catalog_.Register("items", items).ok());
+    labels_ = std::make_shared<FakeTable>(
+        arrow::schema({arrow::field("id", arrow::int32()), arrow::field("flag", arrow::int32()),
+                       arrow::field("weight", arrow::float64())}),
+        250);
+    labels_->WithStats(0, 0, {.min = 1, .max = 250, .rows = 250});
+    ASSERT_TRUE(catalog_.Register("labels", labels_).ok());
+  }
+
+  static std::string Query(std::string_view filter = "r.code = 1",
+                           std::string_view aggregate = "COUNT(*)") {
+    return std::format(
+        "SELECT l.flag, {} FROM sales f JOIN regions r ON f.region = r.id "
+        "JOIN items i ON f.product = i.id JOIN labels l ON i.label = l.id "
+        "WHERE {} AND f.backup < l.flag GROUP BY l.flag",
+        aggregate, filter);
+  }
+
+  static void CheckBuilds(const LogicalPlan& plan, BuildSide last) {
+    const auto* labels = testing::FirstJoin(plan);
+    ASSERT_NE(labels, nullptr);
+    ASSERT_EQ(testing::ScannedTable(*labels->right), "labels");
+    EXPECT_EQ(labels->residual.size(), 1U);
+    EXPECT_EQ(labels->build, last) << Explain(plan);
+    const auto* items = std::get_if<JoinNode>(labels->left.get());
+    ASSERT_NE(items, nullptr);
+    ASSERT_EQ(testing::ScannedTable(*items->right), "items");
+    EXPECT_EQ(items->build, BuildSide::kLeft);
+  }
+
+  void ExpectOriginal(const std::string& sql, int64_t ratio = kBuildSideRatio) {
+    const auto plan = testing::PlanSql(
+        sql, catalog_, {.build_side_ratio = ratio, .join_order = JoinOrderSearch::kGreedy});
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    CheckBuilds(*plan, BuildSide::kLeft);
+  }
+
+  std::shared_ptr<FakeTable> labels_;
+};
+
+TEST_F(ResidualBuildTest, OnlyFinalBuildChangesAndOriginalRemainsAvailableForRetry) {
+  // The full region domain predicts one match. The selected key instead hits one in ten
+  // sales, enough to flip both builds. Keep the two-part items scan as the streaming probe.
+  const auto stmt = sql::Parse(Query());
+  ASSERT_TRUE(stmt.has_value()) << stmt.error().message;
+  const BindOptions options{.join_order = JoinOrderSearch::kGreedy, .memory_limit = 1'000'000'000};
+  const auto bound = Bind(*stmt, catalog_, options);
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  CheckBuilds(*bound, BuildSide::kLeft);
+  LogicalPlan retry;
+  const auto plan = BindAndOptimize(*stmt, catalog_, options, &retry);
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  CheckBuilds(*plan, BuildSide::kRight);
+  ASSERT_NE(retry.root, nullptr);
+  CheckBuilds(retry, BuildSide::kLeft);
+  EXPECT_EQ(PositionMismatch(retry), std::nullopt);
+}
+
+TEST_F(ResidualBuildTest, RequiresTwiceTheFullLookupRows) {
+  const auto set_range = [&](int32_t high) {
+    for (int part = 0; part < 4; ++part) {
+      sales_->WithStats(part, 0, {.min = 1, .max = high, .rows = 2'500});
+    }
+  };
+  set_range(20);  // 500 matches, exactly twice the last lookup.
+  const auto plan = testing::PlanSql(Query(), catalog_, {.join_order = JoinOrderSearch::kGreedy});
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  CheckBuilds(*plan, BuildSide::kRight);
+  set_range(21);
+  ExpectOriginal(Query());
+  ExpectOriginal(Query("r.code = 100"));
+}
+
+TEST_F(ResidualBuildTest, DeclinesEarlierResidualExplicitRatioAndOrderSensitiveAggregate) {
+  ExpectOriginal(Query("r.code = 1 AND f.backup < i.label"));
+  ExpectOriginal(Query(), 200);
+  ExpectOriginal(Query("r.code = 1", "SUM(l.weight)"));
+  ExpectOriginal(Query() + ", l.weight");
+  EXPECT_EQ(regions_->reads(), 0);
+}
+
+TEST_F(ResidualBuildTest, RequiresAnUnambiguousSliceAtTheResultGrouping) {
+  ExpectOriginal(Query() + " LIMIT 1");
+  ExpectOriginal(Query() + ", f.product ORDER BY l.flag LIMIT 1");
+  const auto nested = testing::PlanSql("SELECT COUNT(*) FROM (" + Query() + ") nested", catalog_);
+  ASSERT_TRUE(nested.ok()) << nested.status();
+  EXPECT_EQ(regions_->reads(), 0);
+
+  testing::TraceRecorder sink;
+  PlannerTrace trace(sink);
+  trace.Start();
+  const auto sorted =
+      testing::PlanSql(Query() + " ORDER BY l.flag LIMIT 1", catalog_, {.trace = &trace});
+  trace.Finish(sorted.ok());
+  ASSERT_TRUE(sorted.ok()) << sorted.status();
+  CheckBuilds(*sorted, BuildSide::kRight);
+  EXPECT_EQ(regions_->reads(), 1);
+  EXPECT_NE(sink.Find("refine_build", "prefer_lookup"), nullptr);
+  EXPECT_NE(sink.Find("prefer_grouped_build", "residual_lookup"), nullptr);
+}
+
+TEST_F(ResidualBuildTest, RequiresFullKeyDomainAndMoreProbeParts) {
+  labels_->WithStats(0, 0, {.min = 1, .max = 249, .rows = 250});
+  ExpectOriginal(Query());
+  // Two label parts tie the items scan, even though sales has four.
+  labels_->WithParts({125, 125})
+      .WithStats(0, 0, {.min = 1, .max = 125, .rows = 125})
+      .WithStats(1, 0, {.min = 126, .max = 250, .rows = 125});
+  ExpectOriginal(Query());
+}
+
 TEST(BinderTest, RefinesCloseBuildSideFromSelectedKeyOverlap) {
   const auto sales_schema = arrow::schema(
       {arrow::field("region_key", arrow::int32()), arrow::field("product_key", arrow::int32())});
