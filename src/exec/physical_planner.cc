@@ -5314,6 +5314,7 @@ OperatorResult BuildUnconditionalPlan(const plan::LogicalPlan& plan, ProfileNode
   // sees a DAG -- the sharing lives entirely in a shared_ptr<Table> that ScanNode already holds.
   std::vector<SharedBuild> shared;
   bool declined_partition = false;
+  bool reduced_domain = false;
   std::vector<plan::LogicalNodePtr> accepted_members;
   std::unordered_map<const plan::LogicalNode*, plan::LogicalNodePtr> replacements;
   std::optional<plan::SharedConsumerFilters> consumer_filters;
@@ -5326,8 +5327,15 @@ OperatorResult BuildUnconditionalPlan(const plan::LogicalPlan& plan, ProfileNode
                              ? consumer_filters->CompactPeriods(original_group, trace)
                              : std::nullopt;
     const auto& group = compact ? *compact : original_group;
-    auto node = window_input == nullptr ? consumer_filters->Producer(group, trace)
-                                        : Substituted(group.members[group.widest], replacements);
+    // Choose the guarded membership source before planning the shared aggregate.
+    // Its probe and the final reader can now restrict the same grouping key.
+    const auto reduced = guard == SharedPlanGuard::kParallelReaders
+                             ? plan::PrepareSharedKeyRestriction(group, trace)
+                             : nullptr;
+    auto node =
+        window_input == nullptr
+            ? consumer_filters->Producer(group, trace, std::get_if<plan::JoinNode>(reduced.get()))
+            : Substituted(group.members[group.widest], replacements);
     if (group.joined_input) {
       // The selected occurrence carries pruning metadata for only its original reader. A
       // materialized reader can ask for any of the producer's output slots.
@@ -5434,6 +5442,10 @@ OperatorResult BuildUnconditionalPlan(const plan::LogicalPlan& plan, ProfileNode
       }
       replacements.emplace(member.get(), std::move(reader));
     }
+    if (reduced) {
+      replacements.emplace(group.parallel_restriction.get(), Substituted(reduced, replacements));
+      reduced_domain = true;
+    }
     auto join_filter = CombinedJoinFilter::kOrdinary;
     if (group.combined_producer && !compact) {
       join_filter = group.widens_join_build ? CombinedJoinFilter::kWidenedBuild
@@ -5524,23 +5536,6 @@ OperatorResult BuildUnconditionalPlan(const plan::LogicalPlan& plan, ProfileNode
   }
   for (std::size_t i = 0; i < shared.size(); ++i) {
     shared[i].table->set_shared_id(i + 1);
-  }
-  // Only the membership reader checked by the ordered Top-N proof may
-  // admit extra groups here. The retry uses the original serial readers.
-  bool reduced_domain = false;
-  if (guard == SharedPlanGuard::kParallelReaders) {
-    for (const auto& group : groups) {
-      const auto& restriction = group.parallel_restriction;
-      if (!restriction || replacements.contains(restriction.get())) {
-        continue;
-      }
-      const auto candidate = Substituted(restriction, replacements);
-      if (auto cheaper =
-              plan::PrepareSharedKeyRestriction(std::get<plan::JoinNode>(*candidate), trace)) {
-        replacements.emplace(restriction.get(), std::move(cheaper));
-        reduced_domain = true;
-      }
-    }
   }
   auto root_node = replacements.empty() ? plan.root : Substituted(plan.root, replacements);
   ARROW_RETURN_NOT_OK(

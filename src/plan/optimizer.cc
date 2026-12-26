@@ -2853,8 +2853,12 @@ LogicalNodePtr PruneForMaterialization(const LogicalNodePtr& producer) {
   return ResolveSubtreePositions(Prune(producer, Needed(outputs.begin(), outputs.end())));
 }
 
-LogicalNodePtr PrepareSharedKeyRestriction(const JoinNode& semi, PlannerTrace* trace) {
-  const auto cheaper = CheaperKeyRestriction(semi, trace, /*shared_readers=*/true);
+LogicalNodePtr PrepareSharedKeyRestriction(const SharedSubPlan& group, PlannerTrace* trace) {
+  if (!group.parallel_restriction) {
+    return nullptr;
+  }
+  const auto& semi = std::get<JoinNode>(*group.parallel_restriction);
+  const auto cheaper = CheaperKeyRestriction(semi, trace, group.members);
   if (!cheaper) {
     return nullptr;
   }
@@ -3781,7 +3785,8 @@ std::optional<SharedSubPlan> SharedConsumerFilters::CompactPeriods(const SharedS
 
 LogicalNodePtr SharedConsumerFilters::JoinKeyProducer(const SharedSubPlan& group,
                                                       const LogicalNodePtr& producer,
-                                                      PlannerTrace* trace) const {
+                                                      PlannerTrace* trace,
+                                                      const JoinNode* reduced) const {
   SetOperationNode lookup;
   ColumnId last_id = kNoColumnId;
   const auto ids = OutputIds(*producer);
@@ -3800,8 +3805,26 @@ LogicalNodePtr SharedConsumerFilters::JoinKeyProducer(const SharedSubPlan& group
            {"result", trace->NodeId(result)}});
     }
   };
+  // The original membership build contained a copy of the outer reader.
+  // Once replaced it contributes neither keys nor cost to the union.
+  const auto discarded = [&](const LogicalNode* reader) {
+    if (reduced == nullptr || !group.parallel_restriction) {
+      return false;
+    }
+    for (auto at = parents_.find(reader); at != parents_.end() && at->second != nullptr;
+         at = parents_.find(at->second)) {
+      if (at->second == group.parallel_restriction.get()) {
+        return at->first == std::get<JoinNode>(*at->second).right.get();
+      }
+    }
+    return false;
+  };
   for (std::size_t i = 0; i < group.members.size(); ++i) {
     const LogicalNode* reader = group.members[i].get();
+    if (discarded(reader)) {
+      record(TraceOutcome::kSkipped, "replaced_membership_build", i);
+      continue;
+    }
     std::vector<const ProjectNode*> projects;
     auto at = parents_.find(reader);
     while (at != parents_.end()) {
@@ -3813,9 +3836,14 @@ LogicalNodePtr SharedConsumerFilters::JoinKeyProducer(const SharedSubPlan& group
       reader = at->second;
       at = parents_.find(reader);
     }
-    const auto* join = at == parents_.end() ? nullptr : std::get_if<JoinNode>(at->second);
-    if (join == nullptr || join->kind != JoinKind::kInner || join->keys.size() != 1 ||
-        !IsOrdinaryEquijoin(*join)) {
+    // The guarded semi probe now reads a filtered lookup, just like the inner
+    // readers. Include its own key domain, which can use a different field.
+    const auto* parent = at == parents_.end() ? nullptr : at->second;
+    const bool membership = reduced != nullptr && parent == group.parallel_restriction.get() &&
+                            reader == reduced->left.get();
+    const auto* join = membership ? reduced : std::get_if<JoinNode>(parent);
+    if (join == nullptr || (!membership && join->kind != JoinKind::kInner) ||
+        join->keys.size() != 1 || !IsOrdinaryEquijoin(*join)) {
       record(TraceOutcome::kRejected, "requires_inner_equality", i);
       return producer;
     }
@@ -3873,7 +3901,7 @@ LogicalNodePtr SharedConsumerFilters::JoinKeyProducer(const SharedSubPlan& group
     producer_key->index = pos;
     producer_key->id = ids[Narrow<std::size_t>(pos)];
     lookup_rows += *rows;
-    if (i == 0) {
+    if (lookup.inputs.empty()) {
       last_id = MaxColumnId(*producer);
     }
     // A filtered scan defines only its output ids. Save one for the union.
@@ -3885,7 +3913,7 @@ LogicalNodePtr SharedConsumerFilters::JoinKeyProducer(const SharedSubPlan& group
     auto copy = CloneWithFreshIds(source, last_id);
     auto column = source_key;
     column.id = OutputIds(*copy)[Narrow<std::size_t>(column.index)];
-    lookup.formula.push_back({.kind = SetTermKind::kInput, .input = i});
+    lookup.formula.push_back({.kind = SetTermKind::kInput, .input = lookup.inputs.size()});
     lookup.inputs.push_back(std::move(copy));
     lookup.columns.push_back({std::move(column)});
     record(TraceOutcome::kApplied, "mapped", i);

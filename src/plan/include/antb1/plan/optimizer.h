@@ -16,9 +16,12 @@ bool CanEvaluateOnUnmatchedRow(const Expr& expr, const LogicalNodePtr& input);
 // Refresh column demand for a producer whose full logical output will be materialized.
 LogicalNodePtr PruneForMaterialization(const LogicalNodePtr& producer);
 
+struct SharedSubPlan;
+
 // For guarded shared readers, replace a decorrelation lookup and refresh the
 // build's column demand. The original readers must be available for retry.
-LogicalNodePtr PrepareSharedKeyRestriction(const JoinNode& semi, PlannerTrace* trace = nullptr);
+LogicalNodePtr PrepareSharedKeyRestriction(const SharedSubPlan& group,
+                                           PlannerTrace* trace = nullptr);
 
 // Moving a grouped filter can change which qualifying rows share one join-output batch.
 class GroupFilterContext {
