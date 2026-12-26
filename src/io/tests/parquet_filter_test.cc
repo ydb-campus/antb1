@@ -631,6 +631,61 @@ INSTANTIATE_TEST_SUITE_P(Encodings, ParquetFilterTest,
                          ::testing::Values(Encoding::kDictionary, Encoding::kPlain,
                                            Encoding::kDictionaryFallback));
 
+class DictionaryPayloadTest : public ParquetFilterTest {};
+
+TEST_F(DictionaryPayloadTest, SelectsSingleBytesAcrossPagesAndFallsBackForNullsAndOtherWidths) {
+  arrow::Int32Builder key;
+  arrow::BinaryBuilder bytes;
+  arrow::BinaryBuilder nullable;
+  arrow::BinaryBuilder mixed;
+  constexpr std::string_view kBytes("a\0\xff\x80xyz", 7);
+  for (int32_t row = 0; row < kRows; ++row) {
+    const auto byte = kBytes.substr(static_cast<std::size_t>(row) % kBytes.size(), 1);
+    ASSERT_TRUE(key.Append(row).ok());
+    ASSERT_TRUE(bytes.Append(byte).ok());
+    // A NULL after several all-valid pieces, followed by more all-valid pieces in the same batch.
+    ASSERT_TRUE((row == 1501 ? nullable.AppendNull() : nullable.Append(byte)).ok());
+    const std::string_view other = row % 2 == 0 ? "" : "ab";
+    ASSERT_TRUE(mixed.Append(row % 5 == 0 ? other : byte).ok());
+  }
+  const auto source =
+      arrow::Table::Make(arrow::schema({arrow::field("key", arrow::int32()),
+                                        arrow::field("bytes", arrow::binary(), /*nullable=*/false),
+                                        arrow::field("nullable", arrow::binary()),
+                                        arrow::field("mixed", arrow::binary())}),
+                         {key.Finish().ValueOrDie(), bytes.Finish().ValueOrDie(),
+                          nullable.Finish().ValueOrDie(), mixed.Finish().ValueOrDie()});
+  const auto path = (dir_ / "bytes.parquet").string();
+  auto out = arrow::io::FileOutputStream::Open(path).ValueOrDie();
+  const auto props = parquet::WriterProperties::Builder()
+                         .version(parquet::ParquetVersion::PARQUET_1_0)
+                         ->data_pagesize(64)
+                         ->write_batch_size(37)
+                         ->build();
+  ASSERT_TRUE(
+      parquet::arrow::WriteTable(*source, arrow::default_memory_pool(), out, kRows, props).ok());
+  ASSERT_TRUE(out->Close().ok());
+  const auto metadata = parquet::ParquetFileReader::OpenFile(path)->metadata();
+  for (const int leaf : {1, 2, 3}) {
+    ASSERT_TRUE(EveryDataPageIsDictionary(*metadata->RowGroup(0)->ColumnChunk(leaf)));
+  }
+
+  // Keep whole runs, skip others, and select scattered rows including the NULL. With odd batch
+  // sizes a page break can land in the middle of a selection byte.
+  const std::vector<Predicate> predicates = {
+      [](const Value& v) { return v.integer < 200 || (v.integer >= 1000 && v.integer % 3 != 0); }};
+  const auto expected = Expected(*source, {0}, predicates);
+  const auto table = ParquetTable::Open({path}).ValueOrDie();
+  for (const int64_t batch : {int64_t{17}, int64_t{1009}, kRows}) {
+    auto filter = std::make_shared<TestFilter>(std::vector<int>{0}, predicates);
+    auto reader =
+        table->ScanPart(0, {0, 1, 2, 3}, batch, arrow::default_memory_pool(), filter).ValueOrDie();
+    const auto got = Drain(*reader, batch);
+    ASSERT_TRUE(got->ValidateFull().ok());
+    EXPECT_TRUE(got->Equals(*expected)) << "batch " << batch;
+  }
+}
+
 class SnappyScanTest : public ParquetFilterTest {
  protected:
   // Both chunks exceed 64 KiB and span multiple pages. Keep the source arrays as the oracle

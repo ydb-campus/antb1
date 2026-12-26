@@ -1,12 +1,15 @@
 #include "filtered_scan.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <limits>
 #include <memory>
 #include <new>
+#include <numeric>
 #include <optional>
 #include <span>
 #include <string>
@@ -561,7 +564,13 @@ class FilteredScanReader final : public arrow::RecordBatchReader {
     auto& reader = static_cast<parquet::ByteArrayReader&>(*state.reader);
     int64_t done = 0;
     while (done < rows) {
-      ARROW_RETURN_NOT_OK(ReadPiece(state, reader, rows - done));
+      if (state.dictionary) {
+        ARROW_ASSIGN_OR_RAISE(const auto read,
+                              ReadDictionaryIndices(reader, state.max_def, rows - done));
+        ExpandDictionaryPiece(state, read);
+      } else {
+        ARROW_RETURN_NOT_OK(ReadStringPiece(reader, state.max_def, rows - done));
+      }
       // Not views_.size(): a piece whose views nothing will read leaves that empty, which is the
       // whole point of the second shape, so the row count has to come from the read itself.
       const int64_t piece = piece_rows_;
@@ -602,16 +611,67 @@ class FilteredScanReader final : public arrow::RecordBatchReader {
     return arrow::Status::OK();
   }
 
+  // A non-null, one-byte dictionary payload has known offsets. Gather the selected bytes
+  // straight into the result, without building a string_view or appending a string per row.
+  arrow::Result<std::shared_ptr<arrow::Array>> TrySingleByteArray(const std::uint8_t* selected,
+                                                                  int64_t count) const {
+    std::array<char, 256> bytes;
+    if (dict_views_.empty() || dict_views_.size() > bytes.size() ||
+        count >= std::numeric_limits<int32_t>::max()) {
+      return nullptr;
+    }
+    for (std::size_t i = 0; i < dict_views_.size(); ++i) {
+      if (dict_views_[i].size() != 1) {
+        return nullptr;
+      }
+      bytes[i] = dict_views_[i].front();
+    }
+    ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Buffer> offsets,
+                          arrow::AllocateBuffer((count + 1) * int64_t{sizeof(int32_t)}, pool_));
+    std::ranges::iota(offsets->mutable_span_as<int32_t>(), 0);
+    ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Buffer> data, arrow::AllocateBuffer(count, pool_));
+    auto* out = data->mutable_data_as<char>();
+    ARROW_RETURN_NOT_OK(arrow::internal::VisitSetBitRuns(
+        selected, 0, piece_rows_, [&](int64_t first, int64_t length) {
+          for (int64_t i = 0; i < length; ++i) {
+            const auto index =
+                static_cast<std::size_t>(indices_[static_cast<std::size_t>(first + i)]);
+            if (index >= dict_views_.size()) {
+              return arrow::Status::IOError("invalid Parquet dictionary index");
+            }
+            *out++ = bytes[index];
+          }
+          return arrow::Status::OK();
+        }));
+    return std::make_shared<arrow::BinaryArray>(count, offsets, data, nullptr, 0);
+  }
+
   // Reads the selected rows of `rows` rows of a string column (not one of the filter's).
   arrow::Result<std::shared_ptr<arrow::Array>> ReadStrings(ColumnState& state, int64_t rows,
                                                            const std::uint8_t* selected,
                                                            int64_t count) {
     auto& reader = static_cast<parquet::ByteArrayReader&>(*state.reader);
     arrow::BinaryBuilder builder(pool_);
-    ARROW_RETURN_NOT_OK(builder.Reserve(count));
     int64_t done = 0;
     while (done < rows) {
-      ARROW_RETURN_NOT_OK(ReadPiece(state, reader, rows - done));
+      if (state.dictionary) {
+        ARROW_ASSIGN_OR_RAISE(const auto read,
+                              ReadDictionaryIndices(reader, state.max_def, rows - done));
+        // Only commit to fixed offsets when the first read covers the entire batch.
+        // A later page could contain NULLs. Fall through with this same piece otherwise.
+        if (piece_rows_ == rows && read == rows) {
+          ARROW_ASSIGN_OR_RAISE(auto array, TrySingleByteArray(selected, count));
+          if (array != nullptr) {
+            return array;
+          }
+        }
+        ExpandDictionaryPiece(state, read);
+      } else {
+        ARROW_RETURN_NOT_OK(ReadStringPiece(reader, state.max_def, rows - done));
+      }
+      if (done == 0) {
+        ARROW_RETURN_NOT_OK(builder.Reserve(count));
+      }
       const auto piece = static_cast<int64_t>(views_.size());
       ARROW_RETURN_NOT_OK(builder.ReserveData(SelectedBytes(selected, done)));
       for (int64_t i = 0; i < piece; ++i) {
@@ -640,21 +700,10 @@ class FilteredScanReader final : public arrow::RecordBatchReader {
     return bytes;
   }
 
-  // A piece of a string column, through whichever read the chunk's encoding allows. views_ is
-  // filled either way; the dictionary read additionally fills dict_views_ and indices_.
-  arrow::Status ReadPiece(const ColumnState& state, parquet::ByteArrayReader& reader,
-                          int64_t rows) {
-    return state.dictionary ? ReadDictionaryPiece(reader, state.max_def, rows, state.returned)
-                            : ReadStringPiece(reader, state.max_def, rows);
-  }
-
-  // Reading indices into the chunk's one dictionary instead of values (ADR 0020). views_
-  // is filled exactly as the plain path fills it -- a view per row, copying no bytes -- so every
-  // consumer of it is unchanged; what this adds is dict_views_ and indices_, which let a predicate
-  // be asked once per distinct value. Only called when the metadata said every data page of the
-  // chunk is dictionary-encoded, because ReadBatchWithDictionary throws on one that is not.
-  arrow::Status ReadDictionaryPiece(parquet::ByteArrayReader& reader, int16_t max_def, int64_t rows,
-                                    bool returned) {
+  // Read the dictionary and the packed indices of the non-NULL rows (ADR 0020). Only called
+  // when every data page is dictionary-encoded: ReadBatchWithDictionary throws otherwise.
+  arrow::Result<int64_t> ReadDictionaryIndices(parquet::ByteArrayReader& reader, int16_t max_def,
+                                               int64_t rows) {
     levels_.resize(static_cast<std::size_t>(rows));
     indices_.resize(static_cast<std::size_t>(rows));
     const parquet::ByteArray* dict = nullptr;
@@ -679,6 +728,12 @@ class FilteredScanReader final : public arrow::RecordBatchReader {
       dict_views_[static_cast<std::size_t>(d)] =
           std::string_view(reinterpret_cast<const char*>(dict[d].ptr), dict[d].len);
     }
+    piece_rows_ = levels;
+    return indices_read;
+  }
+
+  void ExpandDictionaryPiece(const ColumnState& state, int64_t indices_read) {
+    const int64_t levels = piece_rows_;
     // **Whether to spend a view a row at all.** A column no batch carries is read to be compared
     // and for nothing else, and where the predicate can be answered from the dictionary the views
     // have no reader -- so they are not written, and views_ is left EMPTY rather than merely
@@ -698,9 +753,8 @@ class FilteredScanReader final : public arrow::RecordBatchReader {
     // not have changed an answer today: an empty dictionary means every row is NULL, and a NULL row
     // is rejected on its validity before any predicate reads its value. That is a coincidence of
     // the predicate kinds a scan can apply, not a property anything states.)
-    piece_rows_ = levels;
     const bool views =
-        returned || dict_views_.empty() || std::cmp_greater(dict_views_.size(), levels);
+        state.returned || dict_views_.empty() || std::cmp_greater(dict_views_.size(), levels);
     if (views) {
       views_.resize(static_cast<std::size_t>(levels));
     } else {
@@ -716,7 +770,7 @@ class FilteredScanReader final : public arrow::RecordBatchReader {
     int64_t next = indices_read;
     for (int64_t i = levels - 1; i >= 0; --i) {
       const auto row = static_cast<std::size_t>(i);
-      if (!piece_nulls_ || levels_[row] == max_def) {
+      if (!piece_nulls_ || levels_[row] == state.max_def) {
         const std::int32_t index = indices_[static_cast<std::size_t>(--next)];
         indices_[row] = index;
         if (views) {
@@ -733,7 +787,6 @@ class FilteredScanReader final : public arrow::RecordBatchReader {
       }
     }
     indices_.resize(static_cast<std::size_t>(levels));
-    return arrow::Status::OK();
   }
 
   // Reads the next piece (at most `rows` rows, within one page) of a string column into views_,
