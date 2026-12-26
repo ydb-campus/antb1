@@ -2742,6 +2742,13 @@ are not prerequisites for using the 2.0 oracle. Intentional differences are regi
   dimension's keys selected by up to eight integer equalities to refine a close decision or account for a
   wider dimension key domain. It reuses the keys across matching filters and estimates overlap once per
   fact table and key column for each selection.
+  At the default build ratio, a grouped query whose residual predicates all need the final lookup
+  can use this estimate for that join alone. The optimizer favors building the lookup when its
+  estimated key domain covers its row count, the intermediate is estimated at least twice as large,
+  and probing from the intermediate offers more scan parts. The key domain only informs costing.
+  Duplicate keys still produce every matching pair. The rule requires an order-independent result
+  grouping and, for a slice, ordering by all grouping keys. With a memory limit the original build
+  remains available for retry.
   When an inner join matches every column of an `INTERSECT DISTINCT` on equal types, the binder caps its
   estimated rows at the other input's estimate. Filters can preserve this guarantee, including computed
   conditions. Partial keys, computed replacements for keys and `INTERSECT ALL` have no such guarantee.

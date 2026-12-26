@@ -4599,6 +4599,8 @@ class Binder {
   arrow::Status OrderBlock(std::size_t b);
   struct JoinBlock;
   [[nodiscard]] std::vector<JoinStep> OrderConnectedBlock(std::size_t b) const;
+  [[nodiscard]] bool CanReorderResultGroups() const;
+  [[nodiscard]] bool CanRefineResidualLookup(const JoinBlock& block) const;
   void RefineBuildSides(JoinBlock& block);
   void CapIntersectionJoins(JoinBlock& block) const;
   [[nodiscard]] std::optional<int64_t> EstimateKeyOverlap(const JoinBlock& block,
@@ -5149,6 +5151,7 @@ class Binder {
     // is when there are none; the relations no key connects to the core, each of one row, then join
     // above it in FROM order (`one_row`, indices into `relations`).
     std::vector<JoinStep> steps;
+    bool prefer_lookup_build = false;  // applies only to the last step
     std::size_t root = 0;
     std::vector<std::size_t> one_row;
     // Its slot (ADR 0041's decision 9), above its joins: the joins of its conjuncts' subqueries and
@@ -10207,6 +10210,47 @@ std::optional<int64_t> Binder::EstimateKeyOverlap(const JoinBlock& block, const 
   return result;
 }
 
+// A residual can change every estimate above the join that evaluates it. Only price the
+// last build, and only if every residual still needs that step's right input. No predicate
+// is moved. The ordinary chain checks below still apply to the entire prefix.
+bool Binder::CanRefineResidualLookup(const JoinBlock& block) const {
+  if (block.steps.size() < 2 || options_.build_side_ratio != kBuildSideRatio ||
+      !CanReorderResultGroups()) {
+    return false;
+  }
+  const auto& last = block.steps.back();
+  if (last.right.step || last.build != BuildSide::kLeft || last.edges.size() != 1 ||
+      !std::ranges::all_of(block.residuals, [&](const Residual& residual) {
+        return std::ranges::contains(residual.relations, last.right.index) &&
+               IsDeterministic(residual.expr);
+      })) {
+    return false;
+  }
+  const auto table = [&](std::size_t index) {
+    return std::get_if<TableSource>(&scope_.bindings()[block.relations[index]].source());
+  };
+  const auto* lookup = table(last.right.index);
+  if (lookup == nullptr) {
+    return false;
+  }
+  // A full key domain suggests few duplicates. It is a cost hint, never a uniqueness proof.
+  const auto& edge = block.edges[last.edges.front()];
+  const auto domain = edge.a == last.right.index ? edge.a_domain : edge.b_domain;
+  if (!domain || *domain <= 0 || domain != lookup->table->exact_row_count() ||
+      domain != block.stats[last.right.index].rows) {
+    return false;
+  }
+  // Follow the actual probe, which may have stopped streaming the original fact scan.
+  auto probe = last.left;
+  while (probe.step) {
+    const auto& step = block.steps[probe.index];
+    probe = step.build == BuildSide::kLeft ? step.right : step.left;
+  }
+  const auto* source = table(probe.index);
+  const int64_t parts = lookup->table->num_parts();
+  return source != nullptr && parts > 0 && source->table->num_parts() > parts;
+}
+
 void Binder::RefineBuildSides(JoinBlock& block) {
   const auto skip = [&](std::string_view reason, std::size_t i = 0, int64_t left = -1,
                         int64_t right = -1) {
@@ -10220,7 +10264,8 @@ void Binder::RefineBuildSides(JoinBlock& block) {
                        {"build_ratio", options_.build_side_ratio}});
     }
   };
-  if (!units_.empty() || !block.residuals.empty()) {
+  const bool residual_lookup = !block.residuals.empty();
+  if (!units_.empty() || (residual_lookup && !CanRefineResidualLookup(block))) {
     skip(!units_.empty() ? "outer_join" : "residual");
     return;
   }
@@ -10251,7 +10296,10 @@ void Binder::RefineBuildSides(JoinBlock& block) {
       return;
     }
     const JoinEdge& edge = block.edges[step.edges.front()];
-    if (edge.null_equal || (edge.a != fact && edge.b != fact)) {
+    // The final lookup may join through a dimension. Its divisor is never used to
+    // estimate the input to another build.
+    const bool terminal = residual_lookup && i + 1 == block.steps.size();
+    if (edge.null_equal || (!terminal && edge.a != fact && edge.b != fact)) {
       skip(edge.null_equal ? "null_equal" : "not_fact_key", i);
       return;
     }
@@ -10288,7 +10336,8 @@ void Binder::RefineBuildSides(JoinBlock& block) {
   };
   std::vector<Candidate> candidates;
   bool needs_read = false;
-  for (std::size_t i = 1; i < block.steps.size(); ++i) {
+  const std::size_t begin = residual_lookup ? block.steps.size() - 1 : 1;
+  for (std::size_t i = begin; i < block.steps.size(); ++i) {
     const JoinStep& step = block.steps[i];
     if (step.build != BuildSide::kLeft) {
       skip("already_build_right", i);
@@ -10349,16 +10398,21 @@ void Binder::RefineBuildSides(JoinBlock& block) {
     const int64_t refined = rows[i - 1];
     const bool flip = refined >= Int128{dimension_rows} * 2;
     if (options_.trace != nullptr) {
+      const auto reason = residual_lookup ? "prefer_lookup" : "build_dimension";
       options_.trace->Decision("binding", "refine_build",
                                flip ? TraceOutcome::kApplied : TraceOutcome::kUnchanged,
-                               flip ? "build_dimension" : "insufficient_margin",
+                               flip ? reason : "insufficient_margin",
                                {{"join", i},
                                 {"left_rows", block.steps[i - 1].estimate},
                                 {"right_rows", block.OperandRows(step.right)},
                                 {"refined_rows", refined},
                                 {"dimension_rows", dimension_rows}});
     }
-    if (flip) {
+    if (flip && residual_lookup) {
+      // The residual's selectivity is unknown. Keep the estimates above it and the
+      // original tree for the retry, including all earlier build choices.
+      block.prefer_lookup_build = true;
+    } else if (flip) {
       step.build = BuildSide::kRight;
       changed = true;
     }
@@ -11731,6 +11785,7 @@ LogicalNodePtr Binder::CoreTree(std::size_t b) {
         .residual = std::move(residual),
         .build = step.build,
         .order_source = step.order_source,
+        .prefer_lookup_build = block.prefer_lookup_build && k + 1 == block.steps.size(),
         .estimate = step.estimate,  // kept for the passes above (ADR 0026)
         .span = item.connector == sql::Connector::kFirst ? item.span : item.connector_span});
     if (auto* trace = options_.trace; trace != nullptr && trace->WantsDecision("join_step")) {
@@ -12703,6 +12758,21 @@ struct CteFrame {
 };
 
 namespace {
+
+// Test eligibility before spending the statement's overlap budget or requesting a rebind.
+// Only the outermost plain grouping can consume the alternative directly. With a slice,
+// the sort must separate all groups so a retry cannot select a different row at the cutoff.
+bool Binder::CanReorderResultGroups() const {
+  if (shape_ != Shape::kGrouped || scope_.cte_frame()->outer != nullptr || stmt_.distinct ||
+      has_windows_ || !grouping_sets_.empty() || !stmt_.having.empty() || !post_exprs_.empty() ||
+      !input_exprs_.empty() || !aggregate_masks_.exprs.empty() || !blocks_.front().slot.empty() ||
+      !row_tail_.empty() || !CanReorderGroups(keys_, select_.aggregates)) {
+    return false;
+  }
+  return !HasRowSlice(stmt_) || std::ranges::all_of(key_ids_, [&](ColumnId id) {
+    return std::ranges::any_of(sort_keys_, [&](const SortKey& key) { return key.column.id == id; });
+  });
+}
 
 arrow::Result<BoundBlock> BindBlock(const sql::SelectStatement& stmt, const Catalog& catalog,
                                     const BindOptions& options, ColumnIdSource& ids,

@@ -1717,16 +1717,53 @@ bool GroupedBuildIsNarrower(const GroupAggregateNode& grouped, const GroupAggreg
   return group_bits <= scan_bits;
 }
 
+// Only change the probe under the result grouping. A nested group can feed its new
+// output order to another aggregate or a window, including on a memory retry.
+const GroupAggregateNode* ResidualLookupGroup(const LogicalNode& node) {
+  if (const auto* project = std::get_if<ProjectNode>(&node)) {
+    return ResidualLookupGroup(*project->input);
+  }
+  if (const auto* limit = std::get_if<LimitNode>(&node)) {
+    return ResidualLookupGroup(*limit->input);
+  }
+  if (const auto* sort = std::get_if<SortNode>(&node)) {
+    return ResidualLookupGroup(*sort->input);
+  }
+  const auto* group = std::get_if<GroupAggregateNode>(&node);
+  const auto* join = group == nullptr ? nullptr : std::get_if<JoinNode>(group->input.get());
+  return join != nullptr && join->prefer_lookup_build && join->build == BuildSide::kLeft ? group
+                                                                                         : nullptr;
+}
+
 // A grouped probe ends the scan pipeline, so its parent aggregate runs serially. Once
 // filters fix every grouping key except the join key, at most one group can match each
 // non-NULL value of that key. An ordinary inner join never indexes the NULL group.
-LogicalNodePtr PreferGroupedBuild(const LogicalNodePtr& node, PushdownState& state, int64_t ratio) {
-  auto current = MapInputs(
-      node, [&](const LogicalNodePtr& input) { return PreferGroupedBuild(input, state, ratio); });
+LogicalNodePtr PreferGroupedBuild(const LogicalNodePtr& node, PushdownState& state, int64_t ratio,
+                                  const GroupAggregateNode* lookup) {
+  auto current = MapInputs(node, [&](const LogicalNodePtr& input) {
+    return PreferGroupedBuild(input, state, ratio, lookup);
+  });
   const auto* parent = std::get_if<GroupAggregateNode>(current.get());
   const auto* join = parent == nullptr ? nullptr : std::get_if<JoinNode>(parent->input.get());
   if (join == nullptr || join->kind != JoinKind::kInner) {
     return current;
+  }
+  if (parent == lookup) {
+    // Both orientations evaluate the residual on the same candidate pairs. Check that
+    // the inputs can still be skipped on an empty build and that a memory retry cannot
+    // change the aggregate by feeding its rows in a different order.
+    if (ratio != kBuildSideRatio || join->residual.empty() || join->keys.size() != 1 ||
+        join->keys.front().null_equal || !std::holds_alternative<ScanNode>(*join->right) ||
+        !IsTotalJoinInput(*join->left) || !CanReorderGroups(parent->keys, parent->aggregates)) {
+      TraceRewrite(state.trace, node, "prefer_grouped_build", TraceOutcome::kRejected,
+                   "unsafe_join_or_aggregate");
+      return current;
+    }
+    TraceRewrite(state.trace, node, "prefer_grouped_build", TraceOutcome::kApplied,
+                 "residual_lookup");
+    JoinNode changed = *join;
+    changed.build = BuildSide::kRight;
+    return WithInputs(*current, {Make(std::move(changed))});
   }
   if (!join->residual.empty() || join->keys.size() != 1 || join->keys.front().null_equal ||
       std::ranges::any_of(parent->aggregates, CanFailOnGroup)) {
@@ -4249,9 +4286,10 @@ arrow::Result<LogicalPlan> OptimizeBoundPlan(const LogicalPlan& plan, const Bind
   // reconsidering a build on groups that gained a restriction in this pass.
   ARROW_RETURN_NOT_OK(end(rewritten));
   auto candidate = rewritten;
-  if (candidate == ordered && reconsider_groups) {
+  const auto* lookup = ResidualLookupGroup(*ordered);
+  if (candidate == ordered && (reconsider_groups || lookup != nullptr)) {
     begin(21, ordered);
-    candidate = PreferGroupedBuild(ordered, filters, options.build_side_ratio);
+    candidate = PreferGroupedBuild(ordered, filters, options.build_side_ratio, lookup);
     ARROW_RETURN_NOT_OK(end(candidate));
   } else {
     ARROW_RETURN_NOT_OK(

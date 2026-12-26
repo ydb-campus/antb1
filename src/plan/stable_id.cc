@@ -92,8 +92,9 @@ struct V1Kind {
   }
   std::string_view operator()(const JoinNode& node) const {
     [[maybe_unused]] const auto& [kind, left, right, keys, residual, mark, build, order_source,
-                                  estimate, left_input_estimate, right_input_estimate, needed_above,
-                                  span, verify_dimension_business_field, prepare_probe_build_first,
+                                  prefer_lookup_build, estimate, left_input_estimate,
+                                  right_input_estimate, needed_above, span,
+                                  verify_dimension_business_field, prepare_probe_build_first,
                                   shared_group_prefilter, outer_key_restriction, routes_periods,
                                   build_row_limit, probe_row_filter] = node;
     return "Join";
