@@ -1548,7 +1548,8 @@ arrow::Result<Batch> PartGroupAggregateOperator::Next() {
       partition_.bucket = next_table_;
       return Batch{.data = std::move(rows[next_chunk_++]), .selection = {}};
     }
-    rows = {};  // gives the memory back
+    rows = arrow::RecordBatchVector{};
+    ordered_memory_.reset();
   }
   return Batch{};
 }
@@ -1614,6 +1615,7 @@ arrow::Status PartGroupAggregateOperator::Close() {
   group_task_ = {};
   tables_.clear();
   rows_.clear();
+  ordered_memory_.reset();
   next_table_ = 0;
   next_chunk_ = 0;
   built_ = 0;

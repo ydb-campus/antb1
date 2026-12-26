@@ -324,6 +324,8 @@ class PartGroupAggregateOperator final : public PartSink {
   // The merged groups of each partition (created with the first part), until emitted.
   std::vector<std::unique_ptr<GroupTable>> tables_;
   TableHandoff* handoff_ = nullptr;
+  // Ordered SUM holds one partition's batch references until it is drained or closed.
+  std::optional<MemoryReservation> ordered_memory_;
   // After the merge: every partition's rows, built in parallel, until emitted.
   std::vector<std::vector<std::shared_ptr<arrow::RecordBatch>>> rows_;
   std::size_t next_table_ = 0;  // the partition being emitted

@@ -9,11 +9,13 @@
 
 #include "antb1/common/check.h"
 #include "antb1/common/int128.h"
+#include "antb1/exec/memory_budget.h"
 #include "antb1/exec/operator.h"
 #include "antb1/exec/profile.h"
 
 #include "decimal.h"
 #include "group_table.h"
+#include "group_vector.h"
 #include "part_operators.h"
 #include "part_scheduler.h"
 
@@ -26,12 +28,25 @@ struct SumRun {
   bool valid = false;
 };
 
+// The pool accounts for the arrays. Charge the retained batch references as well,
+// both in worker results and while the consumer waits for all parts to validate.
+struct SumBatches {
+  MemoryReservation memory;
+  arrow::RecordBatchVector batches;
+
+  arrow::Status Keep(std::shared_ptr<arrow::RecordBatch> batch) {
+    ARROW_RETURN_NOT_OK(ReserveGroupVector(batches, batches.size() + 1, memory));
+    batches.push_back(std::move(batch));
+    return arrow::Status::OK();
+  }
+};
+
 // Only the two ends of a part can meet the same key in another part. With just one
 // run, keep it in last alone, so it can extend across any number of part boundaries.
 struct SumPart {
   std::optional<SumRun> first;
   std::optional<SumRun> last;
-  arrow::RecordBatchVector interior;
+  SumBatches interior;
   int64_t rows = 0;
   bool ordered = true;
 };
@@ -41,8 +56,10 @@ struct SumPart {
 class SumRows {
  public:
   SumRows(const std::shared_ptr<arrow::Schema>& schema, arrow::MemoryPool* pool,
-          arrow::RecordBatchVector& output)
-      : schema_(schema), keys_(pool), totals_(schema->field(1)->type(), pool), output_(output) {}
+          MemoryBudget* budget, SumBatches& output)
+      : schema_(schema), keys_(pool), totals_(schema->field(1)->type(), pool), output_(output) {
+    output_.memory.Reset(budget);
+  }
 
   arrow::Status Append(const SumRun& run) {
     ARROW_RETURN_NOT_OK(keys_.Append(run.key));
@@ -57,12 +74,28 @@ class SumRows {
     return arrow::Status::OK();
   }
 
+  // Only membership is observable. Pack small worker tails with the boundary runs
+  // to avoid a join-build task per tiny part, keeping larger batches zero-copy.
+  arrow::Status AppendBatch(std::shared_ptr<arrow::RecordBatch> batch) {
+    constexpr int64_t kMinBatchRows = 1024;
+    const auto count = batch->num_rows();
+    if (count >= kMinBatchRows) {
+      return output_.Keep(std::move(batch));
+    }
+    if (std::cmp_greater_equal(keys_.length() + count, GroupTable::kMaxMergeChunk)) {
+      ARROW_RETURN_NOT_OK(Flush());
+    }
+    ARROW_RETURN_NOT_OK(
+        keys_.AppendArraySlice(arrow::ArraySpan(*batch->column(0)->data()), 0, count));
+    return totals_.AppendArraySlice(arrow::ArraySpan(*batch->column(1)->data()), 0, count);
+  }
+
   arrow::Status Flush() {
     const auto count = keys_.length();
     if (count != 0) {
       ARROW_ASSIGN_OR_RAISE(auto keys, keys_.Finish());
       ARROW_ASSIGN_OR_RAISE(auto totals, totals_.Finish());
-      output_.push_back(arrow::RecordBatch::Make(schema_, count, {keys, totals}));
+      return output_.Keep(arrow::RecordBatch::Make(schema_, count, {keys, totals}));
     }
     return arrow::Status::OK();
   }
@@ -71,7 +104,7 @@ class SumRows {
   const std::shared_ptr<arrow::Schema>& schema_;
   arrow::Int64Builder keys_;
   arrow::Decimal128Builder totals_;
-  arrow::RecordBatchVector& output_;
+  SumBatches& output_;
 };
 
 arrow::Result<bool> ConsumeRuns(const arrow::Array& key, const arrow::Array& value, SumPart& part,
@@ -121,7 +154,7 @@ arrow::Result<bool> PartGroupAggregateOperator::TryOrderedSum(const ExecContext&
                  PartReads& reads) -> arrow::Result<SumPart> {
     const ProfileTimer part_time(profile(), "part_time");
     SumPart part;
-    SumRows interior(schema_, pool_, part.interior);
+    SumRows interior(schema_, pool_, budget_, part.interior);
     ARROW_RETURN_NOT_OK(RunPart(
         *pipeline_, index, part_ctx, stop, reads, [&](const Batch& batch) -> arrow::Result<bool> {
           ARROW_ASSIGN_OR_RAISE(auto rows, Materialize(batch, pool_));
@@ -139,8 +172,8 @@ arrow::Result<bool> PartGroupAggregateOperator::TryOrderedSum(const ExecContext&
   PartScheduler<SumPart> scheduler(num_parts_, std::move(run), executor_, window_, budget_,
                                    &staged);
   scheduler.set_profile(profile());
-  arrow::RecordBatchVector ready;
-  SumRows boundaries(schema_, pool_, ready);
+  SumBatches ready;
+  SumRows boundaries(schema_, pool_, budget_, ready);
   std::optional<SumRun> pending;
   int64_t rows = 0;
   while (!scheduler.done()) {
@@ -167,10 +200,8 @@ arrow::Result<bool> PartGroupAggregateOperator::TryOrderedSum(const ExecContext&
     if (part.first) {
       ARROW_RETURN_NOT_OK(boundaries.Append(*pending));
       pending = part.last;
-      // Only a membership build consumes these batches, so the boundary groups
-      // can share output chunks instead of allocating a tiny batch for each part.
-      for (auto& batch : part.interior) {
-        ready.push_back(std::move(batch));
+      for (auto& batch : part.interior.batches) {
+        ARROW_RETURN_NOT_OK(boundaries.AppendBatch(std::move(batch)));
       }
     }
   }
@@ -178,15 +209,17 @@ arrow::Result<bool> PartGroupAggregateOperator::TryOrderedSum(const ExecContext&
     ARROW_RETURN_NOT_OK(boundaries.Append(*pending));
   }
   ARROW_RETURN_NOT_OK(boundaries.Flush());
+  // A failed publication replays the hash path, which counts its own groups.
+  rows_.push_back(std::move(ready.batches));
+  ordered_memory_.emplace(std::move(ready.memory));
+  built_ = rows_.size();
   if (profile() != nullptr) {
     int64_t groups = 0;
-    for (const auto& batch : ready) {
+    for (const auto& batch : rows_.back()) {
       groups += batch->num_rows();
     }
     profile()->AddNoThrow("groups", MetricUnit::kCount, groups);
   }
-  rows_.push_back(std::move(ready));
-  built_ = rows_.size();
   staged.Commit(knob_reads_);
   return true;
 }

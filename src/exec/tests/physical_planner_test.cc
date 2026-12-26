@@ -3278,7 +3278,8 @@ class OrderedSumTest : public PhysicalPlannerTest {
 
   static void Check(const std::vector<Part>& parts, const Values& expected, Path path,
                     LogicalType amount = LogicalType::kBigInt,
-                    plan::CompareOp comparison = plan::CompareOp::kGt) {
+                    plan::CompareOp comparison = plan::CompareOp::kGt,
+                    std::optional<int64_t> single_batch_rows = std::nullopt) {
     SCOPED_TRACE(plan::ToString(amount));
     const bool decimal = amount == LogicalType::kDecimal;
     const LogicalType total =
@@ -3355,9 +3356,35 @@ class OrderedSumTest : public PhysicalPlannerTest {
       };
       EXPECT_EQ(metric("ordered_sum"), path == Path::kOrdered ? 1 : 0);
       EXPECT_EQ(metric("ordered_sum_fallback"), path == Path::kFallback ? 1 : 0);
+      if (single_batch_rows) {
+        const auto* build = FindOperator(profile, "HashBuild");
+        ASSERT_NE(build, nullptr);
+        EXPECT_EQ(build->rows(), *single_batch_rows);
+        const auto build_metrics = build->metrics();
+        const auto tasks = std::ranges::find(build_metrics, "parts", &ProfileMetric::name);
+        ASSERT_NE(tasks, build_metrics.end());
+        EXPECT_EQ(tasks->value, 1);
+      }
     }
   }
 };
+
+TEST_F(OrderedSumTest, CombinesSmallPartsIntoOneJoinBuildTask) {
+  // Each part has one interior group. The negative keys all pass HAVING but never match
+  // the probe, so check the size of the build as well as the surviving probe rows.
+  constexpr int64_t kParts = 128;
+  std::vector<Part> parts;
+  for (int64_t key = -3 * kParts; key < 0; key += 3) {
+    parts.push_back({.keys = {key, key + 1, key + 2}, .amounts = {11, 11, 11}});
+  }
+  parts.push_back({.keys = {0, 1, 2}, .amounts = {11, 12, 5}});
+  parts.push_back({.keys = {2, 3, 4}, .amounts = {6, std::nullopt, 20}});
+  parts.push_back({.keys = {4, 5, 6}, .amounts = {-10, 15, 12}});
+  const Values expected = {0, 1, 2, 5, 6};
+  Check(parts, expected, Path::kOrdered, LogicalType::kBigInt, plan::CompareOp::kGt,
+        (3 * kParts) + Narrow<int64_t>(expected.size()));
+  Check(parts, expected, Path::kRetry);
+}
 
 TEST_F(OrderedSumTest, CompletesBoundaryGroupsBeforeComparingNullableSums) {
   // Key 2 reaches 11 only across four parts. Key 4 falls back to 10 after a negative

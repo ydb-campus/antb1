@@ -2745,18 +2745,24 @@ TEST_F(PartOperatorsTest, FullyPrunedGroupingNeedsNoQueryMemory) {
   }
 }
 
-// Exercise the worker's chunk flush and an equal boundary separated by an empty part.
+// Flush a full chunk on a worker and fill another from small parts on the consumer.
+// The final key spans an empty part.
 void CheckOrderedSumChunks(arrow::internal::Executor* pool) {
-  constexpr int64_t kLast = GroupTable::kMaxMergeChunk + 3;
+  constexpr int64_t kChunk = GroupTable::kMaxMergeChunk;
+  constexpr int64_t kLast = (2 * kChunk) + 3;
   const auto schema = arrow::schema({arrow::field("k", arrow::int64())});
   std::vector<std::optional<int64_t>> keys(kLast + 1);
   std::ranges::iota(keys, int64_t{0});
-  const auto table = std::make_shared<MemoryTable>(
-      schema,
-      arrow::RecordBatchVector{arrow::RecordBatch::Make(schema, kLast + 1, {Int64s(keys)}),
-                               arrow::RecordBatch::Make(schema, 0, {Int64s({})}),
-                               arrow::RecordBatch::Make(schema, 2, {Int64s({kLast, kLast})})},
-      true);
+  const auto rows = arrow::RecordBatch::Make(schema, kLast + 1, {Int64s(keys)});
+  constexpr int64_t kLarge = kChunk + 4;
+  constexpr int64_t kSmall = 1000;
+  arrow::RecordBatchVector parts{rows->Slice(0, kLarge)};
+  for (int64_t start = kLarge; start <= kLast; start += kSmall) {
+    parts.push_back(rows->Slice(start, kSmall));
+  }
+  parts.push_back(rows->Slice(0, 0));
+  parts.push_back(arrow::RecordBatch::Make(schema, 2, {Int64s({kLast, kLast})}));
+  const auto table = std::make_shared<MemoryTable>(schema, std::move(parts), true);
   const PartPipeline pipeline = [table](int64_t part) -> arrow::Result<std::unique_ptr<Operator>> {
     return std::make_unique<TableScanOperator>(table, std::vector<int>{0}, part);
   };
@@ -2764,6 +2770,8 @@ void CheckOrderedSumChunks(arrow::internal::Executor* pool) {
   const plan::AggregateCall sum{
       .kind = plan::AggKind::kSum, .arg = key, .type = LogicalType::kHugeInt};
   const GroupAggregateOperator serial(pipeline(0).ValueOrDie(), {key}, {sum});
+  arrow::ProxyMemoryPool backend(arrow::default_memory_pool());
+  MemoryBudget memory(16 * 1024 * 1024, &backend);
   PartGroupAggregateOperator op(pipeline, table->num_parts(), 1, {key}, {sum},
                                 serial.output_schema());
   op.AllowOrderedSum();
@@ -2780,8 +2788,26 @@ void CheckOrderedSumChunks(arrow::internal::Executor* pool) {
   std::ranges::sort(actual);
   EXPECT_EQ(actual, keys);
 
+  // The proxy counts only Arrow buffers. The budget must also cover the output vector,
+  // including the slot whose batch has just moved to the caller.
+  used = false;
+  ExecContext ctx{.pool = &memory, .budget = &memory, .multi_part_grouping_used = &used};
+  ASSERT_TRUE(op.Open(ctx).ok());
+  {
+    const auto first = op.Next();
+    ASSERT_TRUE(first.ok()) << first.status();
+    ASSERT_FALSE(first->end());
+    ASSERT_TRUE(used.load());
+    EXPECT_EQ(first->selected_rows(), kChunk);
+    const auto remaining = op.ReadyBatches(kLast + 1, 1, kChunk);
+    ASSERT_EQ(remaining, 2U);
+    EXPECT_GE(memory.bytes_allocated() - backend.bytes_allocated(),
+              Narrow<int64_t>((remaining + 1) * sizeof(arrow::RecordBatchVector::value_type)));
+  }
+  ASSERT_TRUE(op.Close().ok());
+  EXPECT_EQ(memory.bytes_allocated(), 0);
+
   // Reopen the same operator and force the worker's first chunk to retry on the consumer.
-  MemoryBudget memory(std::nullopt);
   testing::WorkerFailingPool fail(&memory);
   used = false;
   {

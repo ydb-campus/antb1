@@ -851,10 +851,13 @@ share an endpoint. Only membership is observable, so the order of the groups is 
 
 Each worker checks key order across its batches, sums runs in Int128, and builds output
 chunks for the interior groups. The consumer combines matching boundary runs in part order,
-including keys spanning several single-key parts. All-NULL runs stay NULL. The operator
-publishes the chunks only after checking the whole input. Disorder, a NULL key or an
-allocation refusal discards the attempt and restarts ordinary hash grouping. If a later
-operator runs out of memory, the session can retry with ordered grouping disabled.
+including keys spanning several single-key parts. All-NULL runs stay NULL. The consumer packs
+small interior chunks with the boundary runs to limit join-build tasks and forwards large
+chunks without copying. The memory budget covers both the Arrow buffers and the vectors of
+batch references. The operator publishes the chunks and counts the groups only after
+checking the whole input. On disorder, a NULL key or an allocation refusal, the operator
+discards the attempt and restarts ordinary hash grouping. If a later operator runs out of
+memory, the session can retry with ordered grouping disabled.
 The existing HAVING filter still sees complete sums.
 
 **Reusing a local group table across scan parts.** For composite grouping keys with a string
