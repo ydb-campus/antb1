@@ -161,6 +161,75 @@ bool SupportsPackedStrings(const std::vector<arrow::TypeHolder>& types) {
          });
 }
 
+// A slice starts at its first byte offset, which can differ from its row offset. Equal
+// total byte and row counts alone would also admit an empty string next to a two-byte one.
+const std::uint8_t* SingleBytes(const arrow::ArrayData& data) {
+  const auto* offsets = data.GetValuesSafe<std::int32_t>(1);
+  if (data.GetNullCount() != 0 || offsets[data.length] - offsets[0] != data.length) {
+    return nullptr;
+  }
+  for (int64_t i = 1; i < data.length; ++i) {
+    if (offsets[i] - offsets[0] != i) {
+      return nullptr;
+    }
+  }
+  return data.GetValuesSafe<std::uint8_t>(2, offsets[0]);
+}
+
+// For repeated byte pairs, pack and group just the distinct pairs of this batch. The
+// backend still owns the keys and assigns IDs, including for groups seen in earlier
+// batches. No state changes until we know the entire batch fits.
+arrow::Result<std::optional<KeyIds>> TryBytePairs(const arrow::compute::ExecBatch& keys,
+                                                  KeyTable& backend, arrow::MemoryPool* pool) {
+  // Amortize the 64 KiB direct index and keep its cost below two packed words per row.
+  constexpr int64_t kMinRows = 8192;
+  if (keys.values.size() != 2 || keys.length < kMinRows) {
+    return std::nullopt;
+  }
+  const auto* first = SingleBytes(*keys.values[0].array());
+  if (first == nullptr) {
+    return std::nullopt;
+  }
+  const auto* second = SingleBytes(*keys.values[1].array());
+  if (second == nullptr) {
+    return std::nullopt;
+  }
+
+  constexpr auto kMissing = std::numeric_limits<std::uint8_t>::max();
+  ARROW_ASSIGN_OR_RAISE(auto index, arrow::AllocateBuffer(1U << 16U, pool));
+  auto* slots = index->mutable_data();
+  std::ranges::fill(index->mutable_span_as<std::uint8_t>(), kMissing);
+  ARROW_ASSIGN_OR_RAISE(auto left, AllocateWords(kMissing, 8, pool));
+  ARROW_ASSIGN_OR_RAISE(auto right, AllocateWords(kMissing, 8, pool));
+  ARROW_ASSIGN_OR_RAISE(auto values, AllocateWords(keys.length, 4, pool));
+  auto ids = values->mutable_span_as<std::uint32_t>();
+  std::uint8_t distinct = 0;
+  for (std::size_t row = 0; row < ids.size(); ++row) {
+    auto& slot = slots[(std::uint32_t{first[row]} << 8U) | second[row]];
+    if (slot == kMissing) {
+      if (distinct == kMissing) {
+        return std::nullopt;
+      }
+      // Same length + 1 tag as PackStrings, including for a single NUL byte.
+      constexpr auto kTag = std::uint64_t{2} << 56U;
+      slot = distinct++;
+      left->mutable_data_as<std::uint64_t>()[slot] = kTag | first[row];
+      right->mutable_data_as<std::uint64_t>()[slot] = kTag | second[row];
+    }
+    ids[row] = slot;
+  }
+  const arrow::compute::ExecBatch pairs(
+      {arrow::ArrayData::Make(arrow::uint64(), distinct, {nullptr, left}, 0),
+       arrow::ArrayData::Make(arrow::uint64(), distinct, {nullptr, right}, 0)},
+      distinct);
+  ARROW_ASSIGN_OR_RAISE(auto groups, backend.Consume(pairs));
+  for (auto& id : ids) {
+    id = groups.ids[id];
+  }
+  return KeyIds{
+      .owner = std::move(values), .ids = ids, .before = groups.before, .after = groups.after};
+}
+
 // A reversible, endian-independent word: the high byte is zero for NULL, otherwise length + 1;
 // the low seven bytes are the value, zero-padded. Empty, NULL and embedded zero bytes stay
 // distinct. Packing is a batch operation, with no mutation of the Grouper until all columns fit.
@@ -270,6 +339,10 @@ class PackedStringKeyTable final : public KeyTable {
   arrow::Result<KeyIds> Consume(const arrow::compute::ExecBatch& keys) override {
     return KeyTableNoBadAlloc([&] -> arrow::Result<KeyIds> {
       if (packed_) {
+        ARROW_ASSIGN_OR_RAISE(auto pairs, TryBytePairs(keys, *backend_, ctx_->memory_pool()));
+        if (pairs.has_value()) {
+          return std::move(*pairs);
+        }
         ARROW_ASSIGN_OR_RAISE(auto packed, PackStrings(keys, ctx_->memory_pool(), scratch_));
         if (packed.has_value()) {
           return backend_->Consume(*packed);
