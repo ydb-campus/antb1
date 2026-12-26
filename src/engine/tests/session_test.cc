@@ -3684,49 +3684,55 @@ TEST_F(SessionTest, AnInSubqueryKeepsDuplicateRowsAndNullSemanticsWithEitherBuil
   }
 }
 
-TEST_F(SessionTest, BindOverlapReadsRealParquetWithinTheQueryBudget) {
-  const auto write = [&](const char* name, const char* first, const char* second,
-                         const std::vector<std::pair<int64_t, int64_t>>& rows, int64_t part_rows) {
+void RegisterOverlapTables(const fs::path& dir, Session& session) {
+  using Rows = std::vector<std::pair<int64_t, std::optional<int64_t>>>;
+  const auto write = [&](const char* name, const char* first, const char* second, const Rows& rows,
+                         int64_t part_rows) {
     arrow::Int64Builder keys;
     arrow::Int64Builder values;
     for (const auto& [key, value] : rows) {
       ASSERT_TRUE(keys.Append(key).ok());
-      ASSERT_TRUE(values.Append(value).ok());
+      ASSERT_TRUE((value ? values.Append(*value) : values.AppendNull()).ok());
     }
     const auto table = arrow::Table::Make(
         arrow::schema({arrow::field(first, arrow::int64()), arrow::field(second, arrow::int64())}),
         {keys.Finish().ValueOrDie(), values.Finish().ValueOrDie()});
-    const auto out = arrow::io::FileOutputStream::Open((dir_ / name).string()).ValueOrDie();
+    const auto out = arrow::io::FileOutputStream::Open((dir / name).string()).ValueOrDie();
     ASSERT_TRUE(
         parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), out, part_rows).ok());
     ASSERT_TRUE(out->Close().ok());
   };
   constexpr int64_t kRegionBase = std::numeric_limits<int64_t>::min() + 1'000;
-  std::vector<std::pair<int64_t, int64_t>> sales;
+  Rows sales;
   sales.reserve(10'000);
   for (int64_t row = 0; row < 10'000; ++row) {
     sales.emplace_back(kRegionBase + (row < 1'000 ? 1 : 51) + (row % 50), 1 + (row % 1'100));
   }
-  std::vector<std::pair<int64_t, int64_t>> regions;
+  Rows regions;
   regions.reserve(1'000);
   for (int64_t id = 1; id <= 1'000; ++id) {
     regions.emplace_back(kRegionBase + id,
                          id <= 100 ? 1 + ((id - 1) / 50) : 3 + ((id - 101) / 113));
   }
-  std::vector<std::pair<int64_t, int64_t>> products;
+  Rows products;
   products.reserve(1'100);
-  for (int64_t id = 1; id <= 1'100; ++id) {
+  products.emplace_back(1, std::nullopt);
+  for (int64_t id = 2; id <= 1'100; ++id) {
     products.emplace_back(id, id);
   }
   ASSERT_NO_FATAL_FAILURE(write("sales.parquet", "region_key", "product_key", sales, 1'000));
   ASSERT_NO_FATAL_FAILURE(write("regions.parquet", "id", "zone", regions, 500));
   ASSERT_NO_FATAL_FAILURE(write("products.parquet", "id", "label", products, 1'100));
 
-  auto session = Session::Make().ValueOrDie();
   for (const char* table : {"sales", "regions", "products"}) {
     ASSERT_TRUE(
-        session->RegisterParquet(table, {(dir_ / std::format("{}.parquet", table)).string()}).ok());
+        session.RegisterParquet(table, {(dir / std::format("{}.parquet", table)).string()}).ok());
   }
+}
+
+TEST_F(SessionTest, BindOverlapReadsRealParquetWithinTheQueryBudget) {
+  auto session = Session::Make().ValueOrDie();
+  ASSERT_NO_FATAL_FAILURE(RegisterOverlapTables(dir_, *session));
   constexpr auto kSql =
       "SELECT COUNT(*) FROM sales JOIN regions ON sales.region_key = regions.id "
       "JOIN products ON sales.product_key = products.id WHERE regions.zone = 2";
@@ -3754,6 +3760,82 @@ TEST_F(SessionTest, BindOverlapReadsRealParquetWithinTheQueryBudget) {
   EXPECT_TRUE(stats.legacy_fallback);
   EXPECT_EQ(details.fallback_reason, plan::JoinSearchReason::kOverlapScanDeferred);
   EXPECT_EQ(answer->table->column(0)->GetScalar(0).ValueOrDie()->ToString(), "9000");
+}
+
+TEST_F(SessionTest, PrecomputedLookupPreservesNullAndShortCircuitEvaluation) {
+  auto session = Session::Make().ValueOrDie();
+  ASSERT_NO_FATAL_FAILURE(RegisterOverlapTables(dir_, *session));
+  // The lookup flag is NULL for product 1, so the probe can still admit it. Product 2
+  // matches on the build alone and must never evaluate the out-of-range substring.
+  constexpr auto kResidual =
+      "SELECT sales.product_key, COUNT(*) FROM sales JOIN regions ON sales.region_key = regions.id "
+      "JOIN products ON sales.product_key = products.id WHERE regions.zone = 2 AND "
+      "(products.label = 2 OR sales.product_key = 1 OR "
+      "(sales.product_key = 2 AND substring('abc', sales.region_key, 1) = 'z')) "
+      "GROUP BY sales.product_key ORDER BY sales.product_key";
+  const auto text = session->Explain(kResidual);
+  ASSERT_TRUE(text.ok()) << text.status();
+  EXPECT_NE(text->find("lookup_match"), std::string::npos) << *text;
+  const auto matches = session->Execute(kResidual);
+  ASSERT_TRUE(matches.ok()) << matches.status();
+  ASSERT_EQ(matches->table->num_rows(), 2);
+  for (int64_t row = 0; row < 2; ++row) {
+    EXPECT_EQ(matches->table->column(0)->GetScalar(row).ValueOrDie()->ToString(),
+              std::to_string(row + 1));
+    EXPECT_EQ(matches->table->column(1)->GetScalar(row).ValueOrDie()->ToString(), "9");
+  }
+}
+
+TEST_F(SessionTest, RetriesLookupWithoutPrecomputationBeforeTheOriginalBuild) {
+  auto session = Session::Make().ValueOrDie();
+  ASSERT_NO_FATAL_FAILURE(RegisterOverlapTables(dir_, *session));
+  constexpr auto kSql =
+      "SELECT sales.product_key, COUNT(*) FROM sales JOIN regions ON sales.region_key = regions.id "
+      "JOIN products ON sales.product_key = products.id WHERE regions.zone = 2 AND "
+      "(products.label = 2 OR sales.product_key = 1) "
+      "GROUP BY sales.product_key ORDER BY sales.product_key LIMIT 2";
+  const auto stmt = sql::Parse(kSql);
+  ASSERT_TRUE(stmt.has_value());
+  constexpr int64_t kLimit = int64_t{64} * 1024 * 1024;
+  plan::LogicalPlan saved;
+  const auto optimized =
+      plan::BindAndOptimize(*stmt, session->catalog(), {.memory_limit = kLimit}, &saved);
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+  ASSERT_NE(saved.root, nullptr);
+  ASSERT_TRUE(plan::Explain(*optimized).contains("lookup_match")) << plan::Explain(*optimized);
+  const auto control = session->Execute(kSql);
+  ASSERT_TRUE(control.ok()) << control.status();
+
+  // Refuse the first build, then both builds. Exercise each successful retry through
+  // the physical planner without relying on a particular allocator's buffer sizes.
+  for (const int failures : {1, 2}) {
+    SessionTrace sink;
+    plan::PlannerTrace trace(sink);
+    trace.Start();
+    trace.BeginAttempt();
+    exec::MemoryBudget budget(kLimit);
+    int runs = 0;
+    const auto run = [&](const plan::LogicalPlan& chosen,
+                         std::atomic<bool>*) -> arrow::Result<std::shared_ptr<arrow::Table>> {
+      ++runs;
+      EXPECT_EQ(&chosen == &*optimized, runs == 1);
+      EXPECT_EQ(&chosen == &saved, runs == 3);
+      EXPECT_EQ(plan::Explain(chosen).contains("lookup_match"), runs == 1);
+      if (runs <= failures) {
+        return arrow::Status::OutOfMemory("lookup exceeded its budget");
+      }
+      ARROW_ASSIGN_OR_RAISE(auto op, exec::BuildPhysicalPlan(chosen));
+      return exec::Drain(*op, {.pool = &budget, .budget = &budget});
+    };
+    const auto actual = RunWithMemoryFallback(*optimized, saved, run, nullptr, &trace);
+    trace.Finish(actual.ok());
+    ASSERT_TRUE(actual.ok()) << actual.status();
+    EXPECT_EQ(runs, failures + 1);
+    EXPECT_TRUE(sink.Has("execution", "retry", "without_lookup_prefix"));
+    EXPECT_EQ(sink.Has("execution", "retry", "saved_plan"), failures == 2);
+    EXPECT_TRUE((*actual)->column(0)->Equals(*control->table->column(0)));
+    EXPECT_TRUE((*actual)->column(1)->Equals(*control->table->column(1)));
+  }
 }
 
 TEST_F(SessionTest, ChecksBatchSize) {

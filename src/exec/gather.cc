@@ -151,9 +151,6 @@ template <bool kWithNulls>
 arrow::Status GatherOther(std::span<const std::shared_ptr<arrow::Array>> arrays,
                           std::span<const GroupKeyRow> refs, arrow::ArrayBuilder& builder) {
   static_assert(!kWithNulls);  // every reference names a group, including groups with NULL keys
-  if (builder.type()->id() == arrow::Type::BOOL) {
-    return GatherTyped<arrow::BooleanArray, arrow::BooleanBuilder, false>(arrays, refs, builder);
-  }
   // A group merge may select a handful of rows from a source with many first-key chunks.
   return GatherSlices<false>(
       refs, builder, [&](std::uint32_t chunk) { return arrow::ArraySpan(*arrays[chunk]->data()); });
@@ -163,6 +160,9 @@ template <bool kWithNulls, class Ptr, class Ref>
 arrow::Status Gather(std::span<const Ptr> arrays, std::span<const Ref> refs,
                      arrow::ArrayBuilder& builder) {
   switch (builder.type()->id()) {
+    case arrow::Type::BOOL:
+      return GatherTyped<arrow::BooleanArray, arrow::BooleanBuilder, kWithNulls>(arrays, refs,
+                                                                                 builder);
     case arrow::Type::INT16:
       return GatherTyped<arrow::Int16Array, arrow::Int16Builder, kWithNulls>(arrays, refs, builder);
     case arrow::Type::INT32:

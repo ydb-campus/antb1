@@ -1332,10 +1332,9 @@ TEST_F(HashJoinTest, MultiColumnKeys) {
   }
 }
 
-// A BOOLEAN build column (gathered by slices) on the 1:1 path, where an inner join emits the rows
-// that matched and a left join pads the rest with NULL -- which is where the slice gather's own
-// NULLs come from now that the inner path compacts instead of padding (ADR 0026's C8) -- and on the
-// 1:N path. A NULL in the build's own data survives either way.
+// A BOOLEAN build column on the 1:1 path, where an inner join emits the rows that matched
+// and a left join pads the rest with NULL, and on the 1:N path. A NULL in the build's own
+// data survives either way.
 TEST_F(HashJoinTest, BooleanPayloadOnBothPaths) {
   const auto build_schema =
       arrow::schema({arrow::field("k", arrow::int64()), arrow::field("flag", arrow::boolean())});

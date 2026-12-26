@@ -49,9 +49,9 @@ class ChunkColumns {
 
 // The rows `refs` of one column, whose array in chunk k is arrays[k] (row `row` of arrays[chunk]
 // for a ref {chunk, row}), in order, appended to `builder`, a builder of the column's type. Typed
-// loops for SMALLINT, INTEGER, BIGINT, USMALLINT, DATE, TIMESTAMP, DOUBLE, DECIMAL and VARCHAR
-// (whose bytes are reserved once); one slice per run of consecutive rows of a chunk for any other
-// type (BOOLEAN). With kWithNulls, a ref whose chunk is kNoChunk appends NULL. Ref is
+// loops for BOOLEAN, SMALLINT, INTEGER, BIGINT, USMALLINT, DATE, TIMESTAMP, DOUBLE, DECIMAL and
+// VARCHAR (whose bytes are reserved once). Other types use one slice per run of consecutive
+// rows of a chunk. With kWithNulls, a ref whose chunk is kNoChunk appends NULL. Ref is
 // SortBuffer::RowRef or JoinRowRef (instantiated in gather.cc for <false, SortBuffer::RowRef>,
 // <false, JoinRowRef> and <true, JoinRowRef>); the template arguments are given explicitly, as a
 // span is not deduced from a vector.

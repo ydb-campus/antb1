@@ -328,7 +328,7 @@ TEST_F(SortTest, MergedBuffersEqualOneBuffer) {
 // Rows of six columns kept as plain vectors, so that every batch made from them is held by the
 // sort buffer it is given to alone (a read of one the buffer dropped is a read of freed memory,
 // which ASan reports): a row id, a BIGINT key with NULLs and many ties, a BIGINT twin (a read of
-// another column's arrays shows), VARCHAR, DOUBLE and BOOLEAN (the gather's slice path).
+// another column's arrays shows), VARCHAR, DOUBLE and BOOLEAN.
 struct WideRows {
   std::vector<std::optional<int64_t>> keys;
   std::vector<std::optional<int64_t>> twins;

@@ -516,7 +516,8 @@ from a dropped decision.
 
 For a failed run, inspect `operator_failure` for the operation and status, then `execution.speculation`
 for the optional allocations that enabled a conservative retry. Several features can hold memory
-together. Their flags alone cannot identify a single cause of memory pressure. Check `replan_policy`
+together. Their flags alone cannot identify a single cause of memory pressure. A `without_lookup_prefix`
+retry keeps the lookup build and evaluates the full residual on matched pairs. Check `replan_policy`
 and `replan_tree` to distinguish a fresh DPccp plan from reuse of a saved tree.
 
 ### Follow a Parquet scan

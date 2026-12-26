@@ -123,7 +123,10 @@ Responsibilities:
   refusals against the original traversal when the provisional order could change the reported span.
   After a successful search, aggregate placement checks the normalized expressions against unmatched rows,
   allocates fresh IDs and refreshes column demand before UNION placement. Sharing checks protect reusable
-  aggregates throughout. The pre-search tree is available for a single execution retry if the plan changed.
+  aggregates throughout. If the plan changed, the pre-search tree remains available for retry.
+  When a final lookup precomputes part of a residual, the session first retries a memory failure
+  with that lookup build and the full residual. This preserves a smaller build when evaluating
+  predicates on unmatched rows needed too much temporary memory.
   If a bounded execution runs out of memory and the retry would still contain a provisional greedy order,
   the session builds a DPccp plan on demand for that same retry. It takes the DPccp tree from before the
   memory-sensitive alternatives, since a different branch might have exhausted the budget. A failed replan
