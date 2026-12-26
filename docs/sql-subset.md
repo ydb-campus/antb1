@@ -2411,14 +2411,18 @@ with none of them beside it is a filter the run declined.
     `early_quantity_bypassed_parts` counts parts where a short sample kept at least half the rows
     and the early filter was disabled for that part. `early_quantity_filter` sums worker durations
     for sampling and filtering;
-  - a `HashBuild`'s `finish` includes `key_filter_build` (preparing the probe scan's key filter)
-    and `table_build` (building the join table from its parts), plus column setup and any one-row
-    join values. The JSON durations have the suffix `_ns`.
+  - a `HashBuild`'s `finish` includes `key_filter_build` and `table_build`, plus column setup and
+    any one-row join values. `key_filter_build` sums time spent preparing the probe scan's key
+    filter, including attempts to build an exact bitmap for a single key or a component of a
+    composite key. `table_build` measures construction of the join table from its parts.
+    The JSON durations have the suffix `_ns`.
     `range_only_filter` counts builds that reused their key bounds for part pruning and skipped
     Bloom filter construction. An ordinary inner join with one integer or date key can do this
     when it has a single probe scan, the build exceeds the 65,536-key publication limit and its
     row count exceeds one sixteenth of the scan's exact row count. The usual size and memory
-    limits for filter publication still apply.
+    limits for filter publication still apply. The saved memory can let a later build retain
+    optional exact keys. If a query with a memory limit then runs out of space, the session
+    retries the same plan with ordinary Bloom filters before changing the join order.
   - `null_keys` (rows with a NULL in a key that compares `=`, which no key's range holds and no
     lookup returns; a join that emits the build rows which did not match keeps their rows apart from the table it
     indexes, since such a row is unmatched by definition), `unique` (1: no key repeats), `proven_unique`

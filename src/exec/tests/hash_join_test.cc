@@ -5994,6 +5994,21 @@ TEST_F(HashJoinPlanTest, FusedSemiAntiKeepsAnExistsMatchUntilARestrictedMatchRej
   EXPECT_EQ(RowsOf(**distinct_predicates), (Rows{{"1", "10"}}));
 }
 
+void ExpectBitmapBuildTiming(const ProfileNode& profile) {
+  const auto inputs = profile.children();
+  ASSERT_GE(inputs.size(), 2U);
+  const auto& build = *inputs[1];
+  ASSERT_EQ(build.name(), "HashBuild");
+  const auto filter = MetricOf(build, "key_filter_build");
+  const auto table = MetricOf(build, "table_build");
+  const auto finish = MetricOf(build, "finish");
+  if (!filter || !table || !finish) {
+    FAIL() << "Missing key_filter_build, table_build or finish duration";
+  }
+  EXPECT_LE(*filter + *table, *finish);
+  EXPECT_LE(*finish, build.time().count());
+}
+
 TEST_F(HashJoinPlanTest, SparseDirectBuildFiltersPayloadAtTheScan) {
   const auto probe = MixedTable("p", 2, 120, [](int64_t i) { return i % 80; });
   const auto build = MixedTable("b", 1, 5, [](int64_t i) { return i * 16; });
@@ -6014,6 +6029,7 @@ TEST_F(HashJoinPlanTest, SparseDirectBuildFiltersPayloadAtTheScan) {
   EXPECT_EQ(DirectBuildsIn(profile), 1);
   EXPECT_TRUE(HasChoiceIn(profile, "join_layout", "affordable"));
   EXPECT_TRUE(HasChoiceIn(profile, "scan_sample", "selective"));
+  ExpectBitmapBuildTiming(profile);
   EXPECT_EQ(KeyFiltersIn(profile), 1);
   EXPECT_EQ(RowsOf(**result),
             ReferenceJoin(RowsOf(*probe), RowsOf(*build), {0}, {0}, BuildSide::kRight));
@@ -6198,12 +6214,15 @@ TEST_F(HashJoinPlanTest, SparseCompositeKeyFiltersOnlySafeSelectiveProbeParts) {
     if (filtered) {
       EXPECT_TRUE(used.load());
       EXPECT_TRUE(HasChoiceIn(profile, "composite_filter", "component_bitmap"));
+      ExpectBitmapBuildTiming(profile);
       EXPECT_EQ(HasChoiceIn(profile, "composite_filter", "component_unavailable"),
                 which == kSecond);
       EXPECT_TRUE(HasChoiceIn(profile, "scan_sample", "selective"));
       EXPECT_TRUE(HasChoiceIn(profile, "scan_sample", "low_rejection"));
     } else if (which == kRetry) {
       EXPECT_TRUE(HasChoiceIn(profile, "composite_filter", "component_disabled"));
+      ASSERT_GE(profile.children().size(), 2U);
+      EXPECT_FALSE(MetricOf(*profile.children()[1], "key_filter_build").has_value());
     }
     if (which == kSingle) {
       ASSERT_TRUE(result.status().IsExecutionError()) << result.status();

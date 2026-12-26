@@ -601,6 +601,39 @@ TEST_F(JoinTableTest, ASparseDirectIndexNeedsTheBudgetAndADenseOneDoesNot) {
             JoinTable::Layout::kHashed);
 }
 
+TEST_F(JoinTableTest, SparseDirectIndexMustFitWithRowsAndChunkMetadata) {
+  constexpr int64_t kRows = KeyFilter::kMaxPublishedKeys + 1;
+  constexpr int64_t kSpan = (kRows - 1) * 16;
+  constexpr int64_t kLimit = int64_t{48} * 1024 * 1024;
+  MemoryBudget budget(kLimit);
+  std::vector<std::optional<int64_t>> keys;
+  keys.reserve(kRows);
+  for (int64_t row = 0; row < kRows; ++row) {
+    keys.emplace_back(row * 16);
+  }
+  BuildData data({LogicalType::kBigInt});
+  data.Add(0, {Int64s(keys)});
+  const auto spec = JoinBuildSpec::Make(data.schema(), data.keys()).ValueOrDie();
+  const auto parts = MakeParts(data, spec, &budget, &budget).ValueOrDie();
+  auto builder = JoinTableBuilder::Make(spec, 1, nullptr, 1, &budget).ValueOrDie();
+  ASSERT_TRUE(builder->Add(0, parts.front()).ok());
+  ASSERT_TRUE(builder->Merged().ok());
+
+  // Skipping the Bloom leaves room for the index and row references, but even
+  // one chunk's metadata would put the direct table over the limit.
+  constexpr int64_t kFree = ((kSpan + 3) * sizeof(std::uint32_t)) + (kRows * sizeof(JoinRowRef));
+  MemoryReservation held;
+  held.Reset(&budget);
+  ASSERT_TRUE(held.Resize(kLimit - budget.bytes_allocated() - kFree).ok());
+  const auto filter = builder->MakeKeyFilter(0).ValueOrDie();
+  ASSERT_NE(filter, nullptr);
+  ASSERT_TRUE(filter->range_only());
+  const auto table = builder->Finish();
+  ASSERT_TRUE(table.ok()) << table.status();
+  EXPECT_EQ((*table)->layout(), JoinTable::Layout::kHashed);
+  EXPECT_EQ(Matches(**table, Int64Probe({0, 1, kSpan})), (Ids{{0}, {}, {kRows - 1}}));
+}
+
 // Keys of the types that are always hashed and keys of two columns follow SQL's equality: equal
 // bytes match ('' matches '', an embedded NUL counts), a NULL in any key column never matches.
 TEST_F(JoinTableTest, KeysOfEveryTypeAndSeveralColumns) {
