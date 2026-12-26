@@ -40,6 +40,7 @@
 
 #include "filtered_scan.h"
 #include "scan_segment.h"
+#include "snappy_pages.h"
 #include "unfit_annotation.h"
 #include <sys/stat.h>
 
@@ -666,10 +667,7 @@ class ScanReader final : public arrow::RecordBatchReader {
   arrow::Status OpenFile(const Segment& segment) {
     current_file_ = segment.path;
     // The column chunks are read into the pool too.
-    ARROW_ASSIGN_OR_RAISE(auto input, OpenSegmentFile(segment, pool_));
-    parquet::arrow::FileReaderBuilder builder;
-    ARROW_RETURN_NOT_OK(builder.Open(input, parquet::ReaderProperties(pool_), segment.metadata));
-    builder.memory_pool(pool_);
+    ARROW_ASSIGN_OR_RAISE(auto reader, OpenSegmentReader(segment, pool_));
     parquet::ArrowReaderProperties properties = ReaderProperties();
     properties.set_batch_size(batch_size_);
     // No pre-buffering (on by default): its read cache keeps every column chunk it has read until
@@ -677,7 +675,8 @@ class ScanReader final : public arrow::RecordBatchReader {
     // columns) instead of one row group, and its reads would run on Arrow's I/O threads. Local
     // files gain nothing from coalescing reads.
     properties.set_pre_buffer(false);
-    ARROW_ASSIGN_OR_RAISE(file_reader_, builder.properties(properties)->Build());
+    ARROW_ASSIGN_OR_RAISE(file_reader_,
+                          parquet::arrow::FileReader::Make(pool_, std::move(reader), properties));
     const auto& top_level = file_reader_->manifest().schema_fields;
     std::vector<int> leaves;
     const auto& trace = segment.trace;
@@ -907,6 +906,14 @@ arrow::Result<std::shared_ptr<arrow::io::ReadableFile>> OpenSegmentFile(const Se
   TraceValidation(segment, input.ok() ? plan::TraceOutcome::kApplied : plan::TraceOutcome::kFailed,
                   reason);
   return input;
+}
+
+arrow::Result<std::unique_ptr<parquet::ParquetFileReader>> OpenSegmentReader(
+    const Segment& segment, arrow::MemoryPool* pool) {
+  ARROW_ASSIGN_OR_RAISE(auto file, OpenSegmentFile(segment, pool));
+  auto reader = std::make_unique<parquet::ParquetFileReader>();
+  reader->Open(std::make_unique<SnappyFileContents>(std::move(file), pool, segment.metadata));
+  return reader;
 }
 
 arrow::Result<std::shared_ptr<ParquetTable>> ParquetTable::Open(

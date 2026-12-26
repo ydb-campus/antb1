@@ -177,6 +177,11 @@ Responsibilities:
   changes but do not provide a transactional snapshot against concurrent writers. Callers that supply their own
   scan context must finish its readers and call `ScanContext::Finish` before accepting the results; without an
   executor runner that call checks files serially.
+  Both scan paths use Arrow's Parquet page parser and column decoders. For large, flat, plain INT64 chunks
+  compressed with Snappy, `src/io/snappy_pages.h` reads V1 page bodies into a reusable query-pool buffer.
+  The raw decoder in `src/io/snappy.h` can combine a short literal and a copy into one eight-byte value.
+  It checks the block length against the page header and bounds each read, write and back-reference.
+  Dictionary, encrypted and V2 pages stay with Arrow's decompressor.
   The table's parts (`plan::Table::num_parts`, `part_rows`, `ScanPart`), the units of parallel work of
   [ADR 0013](adr/0013-parallel-execution.md), are its row groups with rows in file order; scanning them one after
   another gives the rows of `Scan`. Other tables are one part by default. A part's footer statistics are the exact

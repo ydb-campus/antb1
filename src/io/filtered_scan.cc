@@ -321,9 +321,7 @@ class FilteredScanReader final : public arrow::RecordBatchReader {
 
  private:
   arrow::Status Open() {
-    ARROW_ASSIGN_OR_RAISE(auto input, OpenSegmentFile(segment_, pool_));
-    file_reader_ = parquet::ParquetFileReader::Open(input, parquet::ReaderProperties(pool_),
-                                                    segment_.metadata);
+    ARROW_ASSIGN_OR_RAISE(file_reader_, OpenSegmentReader(segment_, pool_));
     const int group = segment_.row_groups.at(0);
     row_group_ = file_reader_->RowGroup(group);
     rows_left_ = segment_.metadata->RowGroup(group)->num_rows();
