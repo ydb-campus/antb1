@@ -18,6 +18,7 @@ antb1_add_module(
     project.cc
     scalar_aggregate.cc
     aggregate_set.cc
+    ordered_sum.cc
     part_operators.cc
     part_pruning.cc
     partition_lanes.cc

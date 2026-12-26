@@ -263,6 +263,8 @@ class PartGroupAggregateOperator final : public PartSink {
   ~PartGroupAggregateOperator() override;
   using TableHandoff = std::vector<std::unique_ptr<GroupTable>>;
   void HandOffTables(TableHandoff& output) { handoff_ = &output; }
+  // Only for an exact SUM whose consumer observes membership, never group order.
+  void AllowOrderedSum() { allow_ordered_sum_ = true; }
   void SetEncodedStringKeys() { encoded_string_keys_ = true; }
   void SplitDomains(std::vector<PredicateEvaluator> predicates, ProfileNode* counters) {
     domain_predicates_ = std::move(predicates);
@@ -309,6 +311,8 @@ class PartGroupAggregateOperator final : public PartSink {
   std::optional<PartitionTopN> top_n_;
   LocalGroupLayout requested_layout_;
   bool encoded_string_keys_ = false;
+  bool allow_ordered_sum_ = false;
+  std::optional<ExecContext> ordered_ctx_;
   std::shared_ptr<const RoutedSums> routed_sums_;
   std::vector<PredicateEvaluator> domain_predicates_;
   ProfileNode* domain_counters_ = nullptr;
@@ -336,6 +340,9 @@ class PartGroupAggregateOperator final : public PartSink {
   bool opened_ = false;
   bool merged_ = false;
 
+  // The ordered attempt publishes rows_ only after validating the whole scan.
+  arrow::Result<bool> TryOrderedSum(const ExecContext& ctx);
+  arrow::Status OpenHash(const ExecContext& ctx);
   // Runs every part and merges it into tables_, each partition in its own lane (PartitionLanes).
   arrow::Status Merge();
   // Builds the rows of the next partitions (from built_ on) in parallel.

@@ -1,6 +1,7 @@
 #include "antb1/exec/physical_planner.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <format>
@@ -3253,17 +3254,156 @@ TEST_F(PhysicalPlannerTest, FalseAboveAUnionOfOneInputReadsNothing) {
   EXPECT_FALSE(broken_probe->scanned_parts().empty());
 }
 
-// The first Scan of a profile tree, depth first.
-const ProfileNode* FindScan(const ProfileNode& node) {
-  if (node.name() == "Scan") {
+// The first matching operator of a profile tree, depth first.
+const ProfileNode* FindOperator(const ProfileNode& node, std::string_view name) {
+  if (node.name() == name) {
     return &node;
   }
   for (const ProfileNode* child : node.children()) {
-    if (const ProfileNode* found = FindScan(*child)) {
+    if (const ProfileNode* found = FindOperator(*child, name)) {
       return found;
     }
   }
   return nullptr;
+}
+
+class OrderedSumTest : public PhysicalPlannerTest {
+ protected:
+  using Values = std::vector<std::optional<int64_t>>;
+  struct Part {
+    Values keys;
+    Values amounts;  // unscaled for DECIMAL
+  };
+  enum class Path { kOrdered, kFallback, kRetry, kOrdinary, kMissingStats, kVisible, kNullEqual };
+
+  static void Check(const std::vector<Part>& parts, const Values& expected, Path path,
+                    LogicalType amount = LogicalType::kBigInt,
+                    plan::CompareOp comparison = plan::CompareOp::kGt) {
+    SCOPED_TRACE(plan::ToString(amount));
+    const bool decimal = amount == LogicalType::kDecimal;
+    const LogicalType total =
+        decimal ? LogicalType::Decimal(38, amount.scale()) : LogicalType::kHugeInt;
+    // The scan reverses the fields. Key statistics must come from the second table column.
+    const auto schema = arrow::schema(
+        {arrow::field("amount", plan::ToArrow(amount)), arrow::field("x", arrow::int64())});
+    arrow::RecordBatchVector batches;
+    for (const auto& [keys, amounts] : parts) {
+      ASSERT_EQ(keys.size(), amounts.size());
+      std::shared_ptr<arrow::Array> values;
+      if (decimal) {
+        std::vector<std::optional<std::string>> text;
+        for (const auto& value : amounts) {
+          text.push_back(value ? std::optional(std::to_string(*value)) : std::nullopt);
+        }
+        values = testing::Decimals(amount, text);
+      } else {
+        values = Int64s(amounts);
+      }
+      batches.push_back(
+          arrow::RecordBatch::Make(schema, Narrow<int64_t>(keys.size()), {values, Int64s(keys)}));
+    }
+    const auto table = std::make_shared<MemoryTable>(schema, std::move(batches), /*split=*/true);
+    table->set_stats(path != Path::kMissingStats);
+    const auto scan =
+        Node(plan::ScanNode{.table = table, .fields = {1, 0}, .ids = {ColumnId{1}, ColumnId{2}}});
+    const plan::BoundColumn x{.id = ColumnId{1}, .name = "x"};
+    const plan::BoundColumn value{.index = 1, .id = ColumnId{2}, .name = "amount", .type = amount};
+    const auto groups = Node(plan::GroupAggregateNode{
+        .input = scan,
+        .keys = {x},
+        .key_ids = {ColumnId{3}},
+        .aggregates = {
+            {.kind = plan::AggKind::kSum, .arg = value, .type = total, .id = ColumnId{4}}}});
+    const plan::BoundColumn sum{.index = 1, .id = ColumnId{4}, .name = "total", .type = total};
+    const auto keep = testing::Compare(sum, comparison, {.type = total, .value = Int128{10}});
+    const auto filtered = Node(plan::FilterNode{.input = groups, .predicates = {keep}});
+    const auto keys = Node(plan::ProjectNode{
+        .input = filtered, .columns = {{.id = ColumnId{3}, .name = "x"}}, .ids = {ColumnId{5}}});
+    const auto probe =
+        Node(plan::ScanNode{.table = Table(/*split=*/true), .fields = {0}, .ids = {ColumnId{6}}});
+    const auto join = Node(plan::JoinNode{.kind = plan::JoinKind::kSemi,
+                                          .left = probe,
+                                          .right = keys,
+                                          .keys = {{.left = {.id = ColumnId{6}},
+                                                    .right = {.id = ColumnId{5}},
+                                                    .null_equal = path == Path::kNullEqual}},
+                                          .build = plan::BuildSide::kRight});
+    const auto query = PlanOf(path == Path::kVisible ? keys : join);
+    for (const int64_t batch_size : {1, 2, 64}) {
+      SCOPED_TRACE(batch_size);
+      ProfileNode profile(true);
+      auto op = BuildPhysicalPlan(query, &profile);
+      ASSERT_TRUE(op.ok()) << op.status();
+      std::atomic<bool> used = false;
+      ExecContext ctx{.batch_size = batch_size,
+                      .multi_part_grouping_used = path == Path::kRetry ? nullptr : &used};
+      const auto rows = Drain(**op, ctx);
+      ASSERT_TRUE(rows.ok()) << rows.status();
+      EXPECT_EQ(used.load(), path == Path::kOrdered);
+      auto actual = Int64Column(**rows);
+      std::ranges::sort(actual);
+      EXPECT_EQ(actual, expected);
+      const auto* group = FindOperator(profile, "PartGroupAggregate");
+      ASSERT_NE(group, nullptr);
+      ASSERT_NE(group->choices(), nullptr);
+      EXPECT_EQ(group->choices()->group_layout == "ordered_sum_candidate",
+                path == Path::kOrdered || path == Path::kFallback || path == Path::kRetry);
+      const auto metrics = group->metrics();
+      const auto metric = [&metrics](std::string_view name) {
+        const auto it = std::ranges::find(metrics, name, &ProfileMetric::name);
+        return it == metrics.end() ? 0 : it->value;
+      };
+      EXPECT_EQ(metric("ordered_sum"), path == Path::kOrdered ? 1 : 0);
+      EXPECT_EQ(metric("ordered_sum_fallback"), path == Path::kFallback ? 1 : 0);
+    }
+  }
+};
+
+TEST_F(OrderedSumTest, CompletesBoundaryGroupsBeforeComparingNullableSums) {
+  // Key 2 reaches 11 only across four parts. Key 4 falls back to 10 after a negative
+  // contribution. Keys 0, 1 and 6 have only NULLs and must fail both comparisons.
+  constexpr auto kNull = std::nullopt;
+  const std::vector<Part> parts = {
+      {.keys = {0, 0, 1, 1, 2}, .amounts = {kNull, kNull, kNull, kNull, 1}},
+      {.keys = {2, 2, 2}, .amounts = {2, kNull, 2}},
+      {.keys = {2, 2, 2}, .amounts = {kNull, 3, kNull}},
+      {.keys = {2, 2, 3, 3, 3, 4}, .amounts = {1, 2, 8, kNull, 2, 20}},
+      {.keys = {4, 4, 5, 5, 6}, .amounts = {-10, kNull, 7, 4, kNull}},
+      {.keys = {6, 6, 7, 7, 8, 8, 8}, .amounts = {kNull, kNull, 20, -11, 11, kNull, 0}}};
+  for (const auto type : {LogicalType(LogicalType::kBigInt), LogicalType::Decimal(8, 2)}) {
+    Check(parts, {2, 5, 8}, Path::kOrdered, type);
+    Check(parts, {3, 4, 7}, Path::kOrdered, type, plan::CompareOp::kLe);
+  }
+}
+
+TEST_F(OrderedSumTest, AccumulatesBeyondInt64WithinAndAcrossParts) {
+  Check({{.keys = {0, 0, 1}, .amounts = {kTwoTo62, kTwoTo62, kTwoTo62}},
+         {.keys = {1, 2}, .amounts = {kTwoTo62, 10}}},
+        {0, 1}, Path::kOrdered);
+}
+
+TEST_F(OrderedSumTest, RestartsWhenAnAccuratelyBoundedPartIsOutOfOrder) {
+  // At batch size two the descent from 4 to 3 is between batches. The second 4
+  // brings its sum below the threshold after the first 4 alone would have passed.
+  Check({{.keys = {0, 1}, .amounts = {11, 7}},
+         {.keys = {1, 2, 2}, .amounts = {4, 7, 2}},
+         {.keys = {2, 4, 3, 4, 5}, .amounts = {2, 12, 5, -3, 11}},
+         {.keys = {5, 6}, .amounts = {-1, 12}}},
+        {0, 1, 2, 6}, Path::kFallback);
+}
+
+TEST_F(OrderedSumTest, RequiresNonoverlappingKeyBoundsAndHiddenGroupOrder) {
+  const std::vector<Part> ordered = {{.keys = {1, 2}, .amounts = {11, 7}},
+                                     {.keys = {2, 3}, .amounts = {4, 12}}};
+  Check(ordered, {1, 2, 3}, Path::kVisible);
+  Check(ordered, {1, 2, 3}, Path::kRetry);
+  Check(ordered, {1, 2, 3}, Path::kMissingStats);
+  Check(ordered, {1, 2, 3}, Path::kNullEqual);
+  Check({{.keys = {1, 2, 3}, .amounts = {11, 7, 12}}, {.keys = {2, 3, 4}, .amounts = {4, -2, 11}}},
+        {1, 2, 4}, Path::kOrdinary);
+  Check({{.keys = {1, 2}, .amounts = {11, 7}},
+         {.keys = {2, std::nullopt, 3}, .amounts = {4, 13, 12}}},
+        {1, 2, 3}, Path::kOrdinary);
 }
 
 // The guard between a recorded `needed_above` and a dropped live column (ADR 0020). The set is ids,
@@ -3317,7 +3457,7 @@ TEST_F(PhysicalPlannerTest, AFilterWhoseRecordedSetNamesAForeignIdKeepsEveryColu
     const std::vector<std::optional<int64_t>> absent(9, std::nullopt);
     const std::vector<std::optional<int64_t>> present = {1, 2, 3, 4, 5, 6, 7, 8, 9};
     EXPECT_EQ(Int64Column(**rows, 0), foreign ? present : absent);
-    const ProfileNode* scan = FindScan(root);
+    const ProfileNode* scan = FindOperator(root, "Scan");
     ASSERT_NE(scan, nullptr);
     int64_t filter_only = 0;
     for (const ProfileMetric& metric : scan->metrics()) {

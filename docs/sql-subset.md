@@ -2300,6 +2300,9 @@ with none of them beside it is a filter the run declined.
   - `dense_tuple_slots` counts the accumulators reused across batches when a rollup indexes a single integer
     SUM or AVG directly by lookup tuple ID. Each batch updates its accumulator without routing rows to merge lanes.
     `decode_root` includes combining the accumulators before restoring the labels of matched groups.
+  - For a semi join that builds its key set from grouped sums, `ordered_sum_candidate` marks a plan that
+    can exploit ordered keys. `ordered_sum` counts successful scans that grouped equal runs and merged
+    their boundaries. `ordered_sum_fallback` counts attempts that restarted with ordinary hash grouping.
   - For multi-part grouped aggregation, `group_sample_rows` and `group_sample_local_groups` count the rows and local
     groups from the per-part sample. `group_sample_groups` counts its groups after merging, or zero when
     the sample is rejected before that count. `group_parts_per_task` and `group_task_backlog` report the part and

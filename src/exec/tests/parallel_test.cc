@@ -2452,6 +2452,52 @@ void CheckMixedCardinalityParts(arrow::internal::Executor* pool) {
   }
 }
 
+TEST_F(PartOperatorsTest, OrderedSumReplaysDisorderAndMemoryRefusalButPropagatesScanErrors) {
+  const auto table = Table();
+  const auto key = Column(0, "x", LogicalType::kBigInt);
+  const plan::AggregateCall sum{
+      .kind = plan::AggKind::kSum, .arg = key, .type = LogicalType::kHugeInt};
+  enum class Fault { kBoundary, kMemory, kRead };
+  for (const auto fault : {Fault::kBoundary, Fault::kMemory, Fault::kRead}) {
+    // Run serially so the one-shot failure is deterministic. At part two the first two
+    // parts have already contributed interior groups and a pending boundary.
+    bool failed = false;
+    const PartPipeline pipeline = [&](int64_t part) -> arrow::Result<std::unique_ptr<Operator>> {
+      if (fault == Fault::kBoundary && (part == 2 || part == 3)) {
+        part = 5 - part;  // ordered parts in the wrong order, even on replay
+      } else if (part == 2 && !failed) {
+        failed = true;
+        if (fault == Fault::kRead) {
+          return arrow::Status::IOError("read failed");
+        }
+        return arrow::Status::OutOfMemory("part refused");
+      }
+      return std::make_unique<TableScanOperator>(table, std::vector<int>{0}, part);
+    };
+    const GroupAggregateOperator serial(pipeline(0).ValueOrDie(), {key}, {sum});
+    PartGroupAggregateOperator op(pipeline, table->num_parts(), 1, {key}, {sum},
+                                  serial.output_schema());
+    op.AllowOrderedSum();
+    ProfileNode profile;
+    op.set_profile(&profile);
+    std::atomic<bool> used = false;
+    const auto actual = Drain(op, {.multi_part_grouping_used = &used});
+    EXPECT_FALSE(used.load());
+    if (fault == Fault::kRead) {
+      EXPECT_TRUE(actual.status().IsIOError());
+      EXPECT_EQ(MetricValue(profile, "ordered_sum_fallback"), 0);
+      continue;
+    }
+    ASSERT_TRUE(actual.ok()) << actual.status();
+    EXPECT_EQ(MetricValue(profile, "ordered_sum_fallback"), 1);
+    PartGroupAggregateOperator ordinary(pipeline, table->num_parts(), 1, {key}, {sum},
+                                        serial.output_schema());
+    const auto expected = Drain(ordinary, {});
+    ASSERT_TRUE(expected.ok()) << expected.status();
+    EXPECT_TRUE((*actual)->Equals(**expected));
+  }
+}
+
 TEST_F(PartOperatorsTest, MultiPartGroupingCapacityRefusalCanBeRetried) {
   constexpr int64_t kRowsPerPart = 1024;
   constexpr int64_t kScenarioParts = 133;
@@ -2699,12 +2745,66 @@ TEST_F(PartOperatorsTest, FullyPrunedGroupingNeedsNoQueryMemory) {
   }
 }
 
+// Exercise the worker's chunk flush and an equal boundary separated by an empty part.
+void CheckOrderedSumChunks(arrow::internal::Executor* pool) {
+  constexpr int64_t kLast = GroupTable::kMaxMergeChunk + 3;
+  const auto schema = arrow::schema({arrow::field("k", arrow::int64())});
+  std::vector<std::optional<int64_t>> keys(kLast + 1);
+  std::ranges::iota(keys, int64_t{0});
+  const auto table = std::make_shared<MemoryTable>(
+      schema,
+      arrow::RecordBatchVector{arrow::RecordBatch::Make(schema, kLast + 1, {Int64s(keys)}),
+                               arrow::RecordBatch::Make(schema, 0, {Int64s({})}),
+                               arrow::RecordBatch::Make(schema, 2, {Int64s({kLast, kLast})})},
+      true);
+  const PartPipeline pipeline = [table](int64_t part) -> arrow::Result<std::unique_ptr<Operator>> {
+    return std::make_unique<TableScanOperator>(table, std::vector<int>{0}, part);
+  };
+  const auto key = Column(0, "k", LogicalType::kBigInt);
+  const plan::AggregateCall sum{
+      .kind = plan::AggKind::kSum, .arg = key, .type = LogicalType::kHugeInt};
+  const GroupAggregateOperator serial(pipeline(0).ValueOrDie(), {key}, {sum});
+  PartGroupAggregateOperator op(pipeline, table->num_parts(), 1, {key}, {sum},
+                                serial.output_schema());
+  op.AllowOrderedSum();
+  std::atomic<bool> used = false;
+  const auto result =
+      Drain(op, {.executor = pool, .threads = kThreads, .multi_part_grouping_used = &used});
+  ASSERT_TRUE(result.ok()) << result.status();
+  ASSERT_TRUE(used.load());
+  auto actual = Int64Column(**result);
+  const auto last = std::ranges::find(actual, kLast);
+  ASSERT_NE(last, actual.end());
+  const auto total = (*result)->column(1)->GetScalar(last - actual.begin()).ValueOrDie();
+  EXPECT_EQ(total->ToString(), std::to_string(3 * kLast));
+  std::ranges::sort(actual);
+  EXPECT_EQ(actual, keys);
+
+  // Reopen the same operator and force the worker's first chunk to retry on the consumer.
+  MemoryBudget memory(std::nullopt);
+  testing::WorkerFailingPool fail(&memory);
+  used = false;
+  {
+    const auto retried = Drain(op, {.pool = &fail,
+                                    .executor = pool,
+                                    .threads = kThreads,
+                                    .budget = &memory,
+                                    .multi_part_grouping_used = &used});
+    ASSERT_TRUE(retried.ok()) << retried.status();
+    EXPECT_TRUE(used.load());
+    EXPECT_GT(memory.part_retries(), 0);
+    EXPECT_TRUE((*retried)->Equals(**result));
+  }
+  EXPECT_EQ(memory.bytes_allocated(), 0);
+}
+
 // Grouping per part and merging the parts in order gives the groups of one pass (as a set of
 // rows) for every aggregate and key type, NULL keys, no keys and empty parts; the same rows in the
 // same order on any number of threads; and a DOUBLE key keeps its spelling from the earliest part.
 TEST_F(PartOperatorsTest, GroupingPerPartMergesInPartOrder) {
   const auto pool = Pool();
   CheckLocalGroupLayouts(pool.get());
+  CheckOrderedSumChunks(pool.get());
   CheckMixedCardinalityParts(pool.get());
   CheckMultiPartGrouping(pool.get());
   const auto k = Column(0, "k", LogicalType::kDouble);

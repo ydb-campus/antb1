@@ -843,6 +843,20 @@ result and validates the scans before publication. An empty result can mean that
 a reader. In that case, or if the attempt fails, the original execution determines the result
 and the files to validate.
 
+**Summing ordered runs for a membership test.** A right-built semi join can build its key set
+from a single BIGINT grouping key and an exact SUM over a direct scan. The planner requires
+a key-only projection after a comparison on the sum, a BIGINT or narrow DECIMAL argument,
+and part statistics showing non-NULL keys with nondecreasing ranges. Adjacent ranges may
+share an endpoint. Only membership is observable, so the order of the groups is immaterial.
+
+Each worker checks key order across its batches, sums runs in Int128, and builds output
+chunks for the interior groups. The consumer combines matching boundary runs in part order,
+including keys spanning several single-key parts. All-NULL runs stay NULL. The operator
+publishes the chunks only after checking the whole input. Disorder, a NULL key or an
+allocation refusal discards the attempt and restarts ordinary hash grouping. If a later
+operator runs out of memory, the session can retry with ordered grouping disabled.
+The existing HAVING filter still sees complete sums.
+
 **Reusing a local group table across scan parts.** For composite grouping keys with a string
 and exact COUNT or SUM calls, the adaptive scheduler uses tasks of up to 16 adjacent parts.
 It measures reduction across single-part group tables before switching and checks it again
