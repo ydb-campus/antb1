@@ -1046,6 +1046,16 @@ arrow::Status PartGroupAggregateOperator::Open(ExecContext& ctx) {
   threads_ = ctx.executor == nullptr ? 1 : static_cast<std::size_t>(std::max(ctx.threads, 1));
   merged_ = false;
   opened_ = true;
+  if (allow_ordered_sum_ && ctx.multi_part_grouping_used != nullptr &&
+      layout_ == LocalGroupLayout::kAdaptive && !top_n_ && !routing_key_ && !routed_sums_ &&
+      domain_predicates_.empty() && handoff_ == nullptr) {
+    ordered_ctx_ = ctx;
+    return arrow::Status::OK();
+  }
+  return OpenHash(ctx);
+}
+
+arrow::Status PartGroupAggregateOperator::OpenHash(const ExecContext& ctx) {
   if (routed_sums_ && profile() != nullptr) {
     profile()->Max("routed_sums", MetricUnit::kCount,
                    Narrow<int64_t>(routed_sums_->buckets.size()));
@@ -1483,6 +1493,28 @@ arrow::Result<Batch> PartGroupAggregateOperator::Next() {
   if (!opened_) {
     return arrow::Status::Invalid("part group aggregate: Next() before Open() or after Close()");
   }
+  if (ordered_ctx_) {
+    // Dropping the attempt drains outstanding scans and releases all speculative output
+    // before a replay. Scan errors other than memory exhaustion remain errors.
+    const auto& ctx = *ordered_ctx_;
+    const auto ordered = KeyTableNoBadAlloc([&] { return TryOrderedSum(ctx); });
+    if (!ordered.ok() && !ordered.status().IsOutOfMemory()) {
+      return ordered.status();
+    }
+    merged_ = ordered.ok() && *ordered;
+    if (profile() != nullptr) {
+      profile()->AddNoThrow(merged_ ? "ordered_sum" : "ordered_sum_fallback", MetricUnit::kCount,
+                            1);
+    }
+    if (merged_) {
+      // These batches survive until consumed. A later OOM can retry without retaining them.
+      ctx.multi_part_grouping_used->store(true, std::memory_order_relaxed);
+      PartsDone();
+    } else {
+      ARROW_RETURN_NOT_OK(OpenHash(ctx));
+    }
+    ordered_ctx_.reset();
+  }
   if (!merged_) {
     ARROW_RETURN_NOT_OK(Merge());
     merged_ = true;
@@ -1577,6 +1609,7 @@ arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> KeepFirstRows(
 
 arrow::Status PartGroupAggregateOperator::Close() {
   scheduler_.reset();
+  ordered_ctx_.reset();
   knob_reads_ = nullptr;
   group_task_ = {};
   tables_.clear();

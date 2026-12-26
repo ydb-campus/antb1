@@ -204,6 +204,8 @@ class OperatorTrace {
                                          "promoted_local_parts",
                                          "narrow_scan_parts",
                                          "wide_scan_parts",
+                                         "ordered_sum",
+                                         "ordered_sum_fallback",
                                          "group_parts_per_task",
                                          "group_task_retries",
                                          "group_task_downgrades",
