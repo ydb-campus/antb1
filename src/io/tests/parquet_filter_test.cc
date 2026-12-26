@@ -23,6 +23,7 @@
 #include <arrow/util/bit_util.h>
 #include <gtest/gtest.h>
 #include <parquet/arrow/writer.h>
+#include <parquet/column_page.h>
 #include <parquet/column_reader.h>
 #include <parquet/file_reader.h>
 #include <parquet/properties.h>
@@ -626,6 +627,101 @@ TEST_P(ParquetFilterTest, AnyProjection) {
 INSTANTIATE_TEST_SUITE_P(Encodings, ParquetFilterTest,
                          ::testing::Values(Encoding::kDictionary, Encoding::kPlain,
                                            Encoding::kDictionaryFallback));
+
+class SnappyScanTest : public ParquetFilterTest {
+ protected:
+  // Both chunks exceed 64 KiB and span multiple pages. Keep the source arrays as the oracle
+  // so a decoder error shared by the two scan paths cannot pass unnoticed.
+  static std::shared_ptr<arrow::Table> WriteNumbers(const std::string& path,
+                                                    parquet::ParquetDataPageVersion version) {
+    arrow::Int64Builder key;
+    arrow::Int64Builder payload;
+    for (int32_t row = 0; row < 32789; ++row) {
+      EXPECT_TRUE(key.Append(row).ok());
+      EXPECT_TRUE((row % 7 == 0 ? payload.AppendNull() : payload.Append(-row)).ok());
+    }
+    const auto source =
+        arrow::Table::Make(arrow::schema({arrow::field("key", arrow::int64(), /*nullable=*/false),
+                                          arrow::field("payload", arrow::int64())}),
+                           {key.Finish().ValueOrDie(), payload.Finish().ValueOrDie()});
+    const auto props = parquet::WriterProperties::Builder()
+                           .disable_dictionary()
+                           ->compression(parquet::Compression::SNAPPY)
+                           ->data_page_version(version)
+                           ->data_pagesize(int64_t{64} * 1024)
+                           ->build();
+    auto out = arrow::io::FileOutputStream::Open(path).ValueOrDie();
+    const auto status = parquet::arrow::WriteTable(*source, arrow::default_memory_pool(), out,
+                                                   source->num_rows(), props);
+    EXPECT_TRUE(status.ok()) << status.ToString();
+    EXPECT_TRUE(out->Close().ok());
+    return source;
+  }
+};
+
+TEST_F(SnappyScanTest, ReadsAcrossPagesAndSkipsRejectedBatches) {
+  // The initial empty batches force payload skips. Neither page breaks nor the first match
+  // line up with a batch boundary. V2 stores definition levels outside the compressed values.
+  constexpr int64_t kBatch = 1009;
+  const std::vector<Predicate> predicates = {
+      [](const Value& v) { return v.integer >= 20000 && v.integer % 3 == 0; }};
+  for (const auto version :
+       {parquet::ParquetDataPageVersion::V1, parquet::ParquetDataPageVersion::V2}) {
+    SCOPED_TRACE(version == parquet::ParquetDataPageVersion::V1 ? "V1" : "V2");
+    const auto path = (dir_ / "numbers.parquet").string();
+    const auto source = WriteNumbers(path, version);
+    const auto table = ParquetTable::Open({path}).ValueOrDie();
+    auto plain = table->ScanPart(0, {0, 1}, kBatch).ValueOrDie();
+    EXPECT_TRUE(Drain(*plain, kBatch)->Equals(*source));
+    auto filter = std::make_shared<TestFilter>(std::vector<int>{0}, predicates);
+    auto filtered =
+        table->ScanPart(0, {0, 1}, kBatch, arrow::default_memory_pool(), filter).ValueOrDie();
+    EXPECT_TRUE(Drain(*filtered, kBatch)->Equals(*Expected(*source, {0}, predicates)));
+  }
+}
+
+TEST_F(SnappyScanTest, RejectsInconsistentUncompressedLength) {
+  const auto path = (dir_ / "corrupt.parquet").string();
+  WriteNumbers(path, parquet::ParquetDataPageVersion::V1);
+  {
+    // Let Parquet consume the header but return the raw Snappy block. Change only the block's
+    // length prefix, leaving the Parquet header, file size and footer intact.
+    const auto metadata = parquet::ParquetFileReader::OpenFile(path)->metadata();
+    const auto group = metadata->RowGroup(0);
+    const auto chunk = group->ColumnChunk(0);
+    ASSERT_EQ(chunk->compression(), parquet::Compression::SNAPPY);
+    ASSERT_FALSE(chunk->has_dictionary_page());
+    const auto start = chunk->data_page_offset();
+    parquet::ReaderProperties props;
+    auto stream = props.GetStream(arrow::io::ReadableFile::Open(path).ValueOrDie(), start,
+                                  chunk->total_compressed_size());
+    auto pages =
+        parquet::PageReader::Open(stream, chunk->num_values(), parquet::Compression::UNCOMPRESSED,
+                                  props, *metadata->schema()->Column(0));
+    const auto page = pages->NextPage();
+    ASSERT_NE(page, nullptr);
+    ASSERT_GT(page->size(), 0);
+    const auto end = stream->Tell().ValueOrDie();
+    ASSERT_LT(end, chunk->total_compressed_size());
+    std::fstream file(path, std::ios::in | std::ios::out | std::ios::binary);
+    file.seekp(start + end - page->size());
+    file.put(static_cast<char>(page->data()[0] ^ 1U));
+    ASSERT_TRUE(file.good());
+  }
+  const auto table = ParquetTable::Open({path}).ValueOrDie();
+  auto filter = std::make_shared<TestFilter>(
+      std::vector<int>{0}, std::vector<Predicate>{[](const Value&) { return true; }});
+  for (const bool filtered : {false, true}) {
+    auto reader =
+        table->ScanPart(0, {0}, 1009, arrow::default_memory_pool(), filtered ? filter : nullptr)
+            .ValueOrDie();
+    std::shared_ptr<arrow::RecordBatch> batch;
+    const auto status = reader->ReadNext(&batch);
+    EXPECT_TRUE(status.IsIOError()) << status.ToString();
+    EXPECT_TRUE(status.message().contains("Corrupt snappy compressed data")) << status.ToString();
+    EXPECT_TRUE(status.message().contains("corrupt.parquet")) << status.ToString();
+  }
+}
 
 class ParquetFilterErrorsTest : public ParquetFilterTest {};
 

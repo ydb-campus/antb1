@@ -1,19 +1,28 @@
 #include "antb1/io/parquet_table.h"
 
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <random>
+#include <span>
 #include <string>
+#include <vector>
 
 #include <arrow/api.h>
 #include <arrow/io/file.h>
+#include <arrow/util/compression.h>
 #include <gtest/gtest.h>
 #include <parquet/arrow/writer.h>
 #include <parquet/properties.h>
 #include <parquet/types.h>
 
+#include "antb1/common/narrow.h"
 #include "antb1/plan/types.h"
 
+#include "../snappy.h"
 #include "../unfit_annotation.h"
 #include "trace_test_util.h"
 
@@ -229,6 +238,153 @@ TEST(UnfitAnnotationTypeTest, IsAnExtensionTypeThatNoEngineTypeTakes) {
   ASSERT_NE(empty, nullptr);
   EXPECT_EQ(empty->length(), 0);
   EXPECT_TRUE(empty->type()->Equals(*type));
+}
+
+using SnappyBytes = std::vector<std::uint8_t>;
+
+// A page can start at an unaligned address after its levels. Check the bytes on both sides.
+void CheckSnappy(const SnappyBytes& input, const SnappyBytes& expected) {
+  constexpr std::uint8_t kGuard = 0xa5;
+  SnappyBytes storage(expected.size() + 33, kGuard);
+  const auto output = std::span(storage).subspan(1, expected.size());
+  ASSERT_TRUE(DecodeSnappy(input, output));
+  EXPECT_TRUE(std::ranges::equal(output, expected));
+  EXPECT_EQ(storage.front(), kGuard);
+  EXPECT_TRUE(std::ranges::all_of(std::span(storage).last(32),
+                                  [](std::uint8_t value) { return value == kGuard; }));
+}
+
+TEST(SnappyTest, OverlappingCopiesReadTheBytesTheyJustWrote) {
+  CheckSnappy({0}, {});
+  // Three literals followed by COPY_1 and COPY_2 at distance three, then COPY_4 at distance one.
+  SnappyBytes expected;
+  for (int i = 0; i < 26; ++i) {
+    expected.insert(expected.end(), {'a', 'b', 'c'});
+  }
+  expected.insert(expected.end(), 10, 'c');
+  CheckSnappy({88, 8, 'a', 'b', 'c', 29, 3, 254, 3, 0, 39, 1, 0, 0, 0}, expected);
+
+  // Distance nine becomes valid only after the new literal. The following
+  // COPY_4 then repeats the resulting eight-byte word twice.
+  const std::string words = "abcdefghiabcdefgiabcdefgiabcdefg";
+  CheckSnappy({32, 28, 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 0, 'i', 13, 9, 63, 8, 0, 0, 0},
+              SnappyBytes(words.begin(), words.end()));
+}
+
+TEST(SnappyTest, LongLiteralAndHighOffsetBits) {
+  // 65,537 literal bytes, four copied from the very start, then eleven at distance 1,024.
+  SnappyBytes input{0x90, 0x80, 4, 0xf8, 0, 0, 1};
+  SnappyBytes literal(65'537);
+  for (std::size_t i = 0; i < literal.size(); ++i) {
+    literal[i] = Narrow<std::uint8_t>(i % 251);
+  }
+  input.insert(input.end(), literal.begin(), literal.end());
+  input.insert(input.end(), {15, 1, 0, 1, 0, 0x9d, 0});
+  auto expected = literal;
+  expected.insert(expected.end(), literal.begin(), literal.begin() + 4);
+  const auto from = literal.end() - (1024 - 4);
+  expected.insert(expected.end(), from, from + 11);
+  CheckSnappy(input, expected);
+}
+
+TEST(SnappyTest, WholeWordsAndShortLiteralsWithBothCopyWidths) {
+  // Start with a literal, then cover zero to four new bytes per word. Switch to
+  // an unaligned source far enough back to need the high offset bits.
+  SnappyBytes expected{1, 2, 3, 4, 5, 6, 7, 8};
+  SnappyBytes input{0x80, 0x20, 28};  // 4,096 bytes, starting with an eight-byte literal
+  input.insert(input.end(), expected.begin(), expected.end());
+  std::size_t copy_offset = 0;
+  for (int i = 1; i < 512; ++i) {
+    const int count = i % 5;
+    if (count != 0) {
+      input.push_back(Narrow<std::uint8_t>((count - 1) * 4));
+      for (int j = 0; j < count; ++j) {
+        const auto byte = Narrow<std::uint8_t>((i + j) % 256);
+        input.push_back(byte);
+        expected.push_back(byte);
+      }
+    }
+    const std::size_t offset = i < 64 ? 8 : 263;
+    const auto low = Narrow<std::uint8_t>(offset % 256);
+    const auto high = Narrow<std::uint8_t>(offset / 256);
+    if (i % 2 == 0) {
+      input.push_back(Narrow<std::uint8_t>(((7 - count) * 4) + 2));
+      if (i == 128) {
+        copy_offset = input.size();
+      }
+      input.insert(input.end(), {low, high});
+    } else {
+      input.push_back(Narrow<std::uint8_t>((high * 32) + ((4 - count) * 4) + 1));
+      input.push_back(low);
+    }
+    for (int j = count; j < 8; ++j) {
+      expected.push_back(expected[expected.size() - offset]);
+    }
+  }
+  CheckSnappy(input, expected);
+  SnappyBytes output(expected.size());
+  EXPECT_FALSE(DecodeSnappy(std::span(input).first(input.size() - 1), output));
+  input[copy_offset] = 0;
+  input[copy_offset + 1] = 0;
+  EXPECT_FALSE(DecodeSnappy(input, output));
+  input[copy_offset + 1] = 0xff;
+  EXPECT_FALSE(DecodeSnappy(input, output));
+}
+
+TEST(SnappyTest, RejectsInvalidLengthsTruncationAndOutOfBoundsCopies) {
+  struct Invalid {
+    SnappyBytes input;
+    std::size_t size;
+  };
+  const std::vector<Invalid> cases{
+      {.input = {}, .size = 0},
+      {.input = {0x80}, .size = 0},
+      {.input = {0x80, 0x80, 0x80, 0x80, 0x10}, .size = 0},  // varint32 overflow
+      {.input = {0, 0}, .size = 0},
+      {.input = {1, 0, 'x'}, .size = 0},
+      {.input = {1, 0, 'x'}, .size = 2},  // trailing input or wrong output size
+      {.input = {2, 0, 'x'}, .size = 2},
+      {.input = {2, 4, 'x'}, .size = 2},
+      {.input = {1, 4, 'x', 'y'}, .size = 1},  // short or excess literal
+      {.input = {1, 0xf0}, .size = 1},
+      {.input = {1, 0xfc, 0xff, 0xff, 0xff, 0xff}, .size = 1},  // missing or overflowing length
+      {.input = {5, 0, 'x', 1}, .size = 5},
+      {.input = {5, 0, 'x', 14, 1}, .size = 5},
+      {.input = {5, 0, 'x', 15, 1, 0, 0}, .size = 5},
+      {.input = {5, 0, 'x', 1, 0}, .size = 5},
+      {.input = {5, 0, 'x', 14, 2, 0}, .size = 5},        // zero or before start
+      {.input = {4, 0, 'x', 15, 1, 0, 0, 0}, .size = 4},  // copy past output
+  };
+  for (const auto& [input, size] : cases) {
+    SCOPED_TRACE(::testing::PrintToString(input));
+    SnappyBytes output(size);
+    EXPECT_FALSE(DecodeSnappy(input, output)) << size;
+  }
+}
+
+TEST(SnappyTest, DecodesArrowCompressedIntegerSeriesAndRandomBytes) {
+  const auto codec = arrow::util::Codec::Create(arrow::Compression::SNAPPY);
+  ASSERT_TRUE(codec.ok()) << codec.status();
+  SnappyBytes integers;
+  for (std::uint64_t i = 0; i < 32'768; ++i) {
+    const auto value = i / 3;
+    for (unsigned shift = 0; shift < 64; shift += 8) {
+      integers.push_back(Narrow<std::uint8_t>((value >> shift) & 0xffU));
+    }
+  }
+  std::seed_seq seed{137, 71, 3};
+  std::mt19937 random(seed);
+  SnappyBytes noise(integers.size());
+  std::ranges::generate(noise, [&] { return Narrow<std::uint8_t>(random() & 0xffU); });
+  for (const auto* bytes : {&integers, &noise}) {
+    const auto size = Narrow<int64_t>(bytes->size());
+    const auto capacity = (*codec)->MaxCompressedLen(size, bytes->data());
+    SnappyBytes compressed(Narrow<std::size_t>(capacity));
+    const auto length = (*codec)->Compress(size, bytes->data(), capacity, compressed.data());
+    ASSERT_TRUE(length.ok()) << length.status();
+    compressed.resize(Narrow<std::size_t>(*length));
+    CheckSnappy(compressed, *bytes);
+  }
 }
 
 }  // namespace

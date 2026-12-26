@@ -10,6 +10,7 @@
 #include <arrow/io/file.h>
 #include <arrow/memory_pool.h>
 #include <arrow/result.h>
+#include <parquet/file_reader.h>
 #include <parquet/metadata.h>
 
 // Private to io: what the scans of a ParquetTable share.
@@ -44,5 +45,9 @@ struct Segment {
 arrow::Result<std::shared_ptr<arrow::io::ReadableFile>> OpenSegmentFile(const Segment& segment,
                                                                         arrow::MemoryPool* pool,
                                                                         bool final_check = false);
+
+// For synchronous scans without pre-buffering. The scan catches Parquet exceptions.
+arrow::Result<std::unique_ptr<parquet::ParquetFileReader>> OpenSegmentReader(
+    const Segment& segment, arrow::MemoryPool* pool);
 
 }  // namespace antb1::io
