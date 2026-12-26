@@ -80,8 +80,10 @@ bool FitsSharedOrderedOutput(const LogicalPlan& plan, PlannerTrace* trace = null
 class SharedConsumerFilters {
  public:
   explicit SharedConsumerFilters(const LogicalPlan& plan);
-  [[nodiscard]] LogicalNodePtr Producer(const SharedSubPlan& group,
-                                        PlannerTrace* trace = nullptr) const;
+  // Pass the replacement for parallel_restriction only when the guarded
+  // consumer will use the same reduced membership build.
+  [[nodiscard]] LogicalNodePtr Producer(const SharedSubPlan& group, PlannerTrace* trace = nullptr,
+                                        const JoinNode* reduced = nullptr) const;
   [[nodiscard]] std::optional<SharedSubPlan> CompactPeriods(const SharedSubPlan& group,
                                                             PlannerTrace* trace = nullptr) const;
 
@@ -96,7 +98,7 @@ class SharedConsumerFilters {
   static LogicalNodePtr PushGroupKey(const LogicalNodePtr& producer, const Predicate& predicate,
                                      PlannerTrace* trace);
   LogicalNodePtr JoinKeyProducer(const SharedSubPlan& group, const LogicalNodePtr& producer,
-                                 PlannerTrace* trace) const;
+                                 PlannerTrace* trace, const JoinNode* reduced) const;
   LogicalNodePtr root_;
   std::unordered_map<const LogicalNode*, const LogicalNode*> parents_;
 };

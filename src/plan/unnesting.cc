@@ -332,6 +332,7 @@ LogicalNodePtr DomainBase(const LogicalNodePtr& outer, const std::set<ColumnId>&
 // each equality. Follow those witnesses through aliases, keeping a whole
 // tuple on one input. Mixing columns from separate scans would invent pairs.
 struct RestrictionSource {
+  std::span<const LogicalNodePtr> shared_readers;
   std::optional<int64_t> probe_rows;
   int64_t outer_rows;
   int64_t groups;
@@ -343,6 +344,11 @@ struct RestrictionSource {
   // Decline the entire substitution if a discarded branch could raise an
   // expression error. Aggregates also stay visible for sharing discovery.
   bool Visit(const LogicalNodePtr& node, std::vector<JoinKey> mapped, bool crossed_join) {
+    // These exact occurrences will be scans of the same materialized result.
+    // Do not descend into the producer or select it as an independent lookup.
+    if (std::ranges::contains(shared_readers, node)) {
+      return true;
+    }
     if (const auto* project = std::get_if<ProjectNode>(node.get())) {
       for (auto& key : mapped) {
         const auto at = std::ranges::find(project->ids, key.right.id);
@@ -9250,9 +9256,9 @@ class Walker {
 }  // namespace
 
 LogicalNodePtr CheaperKeyRestriction(const JoinNode& semi, PlannerTrace* trace,
-                                     bool shared_readers) {
+                                     std::span<const LogicalNodePtr> shared_readers) {
   if (semi.outer_key_restriction == JoinNode::Restriction::kNone ||
-      (!shared_readers && semi.outer_key_restriction != JoinNode::Restriction::kSafe) ||
+      (shared_readers.empty() && semi.outer_key_restriction != JoinNode::Restriction::kSafe) ||
       semi.kind != JoinKind::kSemi || semi.build != BuildSide::kRight || semi.keys.empty() ||
       !semi.residual.empty() || std::ranges::any_of(semi.keys, &JoinKey::null_equal)) {
     return nullptr;
@@ -9261,7 +9267,10 @@ LogicalNodePtr CheaperKeyRestriction(const JoinNode& semi, PlannerTrace* trace,
   if (!rows || *rows <= 0) {
     return nullptr;
   }
-  RestrictionSource source{.probe_rows = semi.estimate, .outer_rows = *rows, .groups = *rows};
+  RestrictionSource source{.shared_readers = shared_readers,
+                           .probe_rows = semi.estimate,
+                           .outer_rows = *rows,
+                           .groups = *rows};
   if (!source.Visit(semi.right, semi.keys, false) || !source.input) {
     return nullptr;
   }
@@ -9271,7 +9280,7 @@ LogicalNodePtr CheaperKeyRestriction(const JoinNode& semi, PlannerTrace* trace,
                                     {"outer_rows", *rows},
                                     {"lookup_rows", source.rows},
                                     {"lookup_groups", source.groups}};
-    if (shared_readers) {
+    if (!shared_readers.empty()) {
       trace->Decision("physical", "key_restriction", TraceOutcome::kApplied, "cheaper_domain",
                       facts);
     } else {

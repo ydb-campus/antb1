@@ -1198,8 +1198,8 @@ bool SharedConsumerFilters::HasBoundedDomain(const Predicate& p) {
          });
 }
 
-LogicalNodePtr SharedConsumerFilters::Producer(const SharedSubPlan& group,
-                                               PlannerTrace* trace) const {
+LogicalNodePtr SharedConsumerFilters::Producer(const SharedSubPlan& group, PlannerTrace* trace,
+                                               const JoinNode* reduced) const {
   const bool explain = trace != nullptr && trace->WantsDecision("common_filter");
   if (group.combined_producer) {
     if (explain) {
@@ -1244,7 +1244,7 @@ LogicalNodePtr SharedConsumerFilters::Producer(const SharedSubPlan& group,
   }
   std::optional<Predicate> applied;
   auto producer = GroupKeyProducer(group, readers, applied, trace);
-  producer = JoinKeyProducer(group, producer, trace);
+  producer = JoinKeyProducer(group, producer, trace, reduced);
   const auto size = SharedAggregateSize(producer);
   if (!size || size->grouped == nullptr || size->window) {
     if (explain) {

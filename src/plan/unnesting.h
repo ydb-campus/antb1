@@ -22,7 +22,7 @@ class PlannerTrace;
 // Find a cheaper source covering all outer keys when extra groups are safe
 // or the original readers can be retried. The caller must refresh column demand.
 LogicalNodePtr CheaperKeyRestriction(const JoinNode& semi, PlannerTrace* trace = nullptr,
-                                     bool shared_readers = false);
+                                     std::span<const LogicalNodePtr> shared_readers = {});
 
 // A column's value when the static aggregation below it had no input row (ADR 0041's decision 19):
 // a Constant, whose std::monostate is NULL as branch_truth.h spells it, or std::nullopt where the

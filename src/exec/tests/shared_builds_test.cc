@@ -18,6 +18,7 @@
 #include <memory>
 #include <new>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -3968,10 +3969,12 @@ TEST_F(SharedBuildsTest, ReplacesOnlyOptionalMembershipAfterProvingParallelReade
       "SELECT d.label, a.hits FROM totals a JOIN d ON a.k = d.k "
       "WHERE d.active = 1 AND a.v >= (SELECT MAX(b.v) FROM totals b WHERE b.k = {}) "
       "ORDER BY d.label, a.hits LIMIT 8";
-  for (const auto& [key, by_label] :
-       {std::pair{0, false}, std::pair{9, false}, std::pair{0, true}}) {
+  for (const auto& [key, by_label, mixed, answer_rows] :
+       {std::tuple{0, false, false, 1}, std::tuple{9, false, false, 0},
+        std::tuple{0, true, false, 1}, std::tuple{0, true, true, 4}}) {
     SCOPED_TRACE(key);
     SCOPED_TRACE(by_label);
+    SCOPED_TRACE(mixed);
     const auto parsed = sql::Parse(std::format(kQuery, by_label ? "d.label" : "a.k"));
     ASSERT_TRUE(parsed.has_value());
     auto fact = KeyedTable();
@@ -3979,8 +3982,10 @@ TEST_F(SharedBuildsTest, ReplacesOnlyOptionalMembershipAfterProvingParallelReade
     const auto schema =
         arrow::schema({arrow::field("k", arrow::int64()), arrow::field("active", arrow::int64()),
                        arrow::field("label", arrow::int64())});
-    const auto active = testing::Int64s({1, 2, 3, 4, 5, 6, 7, 8});
-    const auto labels = testing::Int64s({0, 1, 2, 3, 4, 5, 6, 7});
+    // In the mixed case the outer join needs keys {0, 1} and the aggregate needs {0, 6}.
+    // Keeping either set alone loses answers while key 0 still prevents an empty-result retry.
+    const auto active = testing::Int64s({1, mixed ? 1 : 2, 3, 4, 5, 6, 7, 8});
+    const auto labels = testing::Int64s({0, mixed ? 6 : 1, 2, 3, 4, 5, 6, 7});
     const auto batch = arrow::RecordBatch::Make(
         schema, 8, {testing::Int64s({key, 1, 2, 3, 4, 5, 6, 7}), active, labels});
     auto dimension =
@@ -3990,6 +3995,7 @@ TEST_F(SharedBuildsTest, ReplacesOnlyOptionalMembershipAfterProvingParallelReade
     ASSERT_TRUE(catalog.Register("d", dimension).ok());
     struct Decisions final : plan::PlannerTraceSink {
       bool cheaper = false;
+      bool prefiltered = false;
       std::string action;
       void OnEvent(const plan::TraceEvent& event) override {
         if (event.phase == "unnest" && event.rule == "key_restriction") {
@@ -3997,10 +4003,12 @@ TEST_F(SharedBuildsTest, ReplacesOnlyOptionalMembershipAfterProvingParallelReade
         }
         cheaper |= event.phase == "physical" && event.rule == "key_restriction" &&
                    event.reason == "cheaper_domain";
+        prefiltered |= event.phase == "sharing" && event.rule == "fact_filter" &&
+                       event.reason == "semi_join" && event.outcome == plan::TraceOutcome::kApplied;
       }
     };
     Decisions sink;
-    plan::PlannerTrace trace(sink, {.rule = "key_restriction"});
+    plan::PlannerTrace trace(sink);
     trace.Start();
     const auto optimized = plan::BindAndOptimize(*parsed, catalog, {.trace = &trace});
     ASSERT_TRUE(optimized.ok()) << optimized.status();
@@ -4013,7 +4021,7 @@ TEST_F(SharedBuildsTest, ReplacesOnlyOptionalMembershipAfterProvingParallelReade
     ProfileNode control;
     const auto expected = RunPeriods(independent, control, budget);
     ASSERT_TRUE(expected.ok()) << expected.status();
-    ASSERT_EQ((*expected)->num_rows(), key == 0 ? 1 : 0);
+    ASSERT_EQ((*expected)->num_rows(), answer_rows);
 
     dimension->set_track_scan_contexts(true);
     ProfileNode profile(true);
@@ -4022,23 +4030,32 @@ TEST_F(SharedBuildsTest, ReplacesOnlyOptionalMembershipAfterProvingParallelReade
     ASSERT_TRUE(op.ok()) << op.status();
     EXPECT_EQ(profile.name(), "ParallelSharedReaders") << plan::Explain(candidate);
     EXPECT_TRUE(sink.cheaper) << plan::Explain(candidate);
+    EXPECT_TRUE(sink.prefiltered) << plan::Explain(candidate);
     ExecContext ctx{.pool = &budget, .batch_size = 1, .budget = &budget};
     const auto actual = Drain(**op, ctx);
     ASSERT_TRUE(actual.ok()) << actual.status();
     EXPECT_TRUE((*expected)->Equals(**actual));
     EXPECT_EQ(MetricSum(profile, "shared_fallbacks"), key == 0 ? 0 : 1);
     if (key == 0) {
-      // The final join needs all three columns. The membership scan needs active
-      // and its own key, even when the original join key is a different field.
+      // KeyedTable contributes nine groups each for keys 0 and 1 and eight for key 6.
+      EXPECT_EQ(MetricSum(profile, "shared_rows"), mixed ? 26 : 9);
+      // The producer finishes its own lookup scans before the two consumers open.
+      // Check the membership scan itself, even if a prefilter reads the same fields.
       const auto scans = dimension->scan_calls();
-      ASSERT_EQ(scans.size(), 2U);
+      ASSERT_EQ(scans.size(), 4U);  // Two live lookups, each read once more by the producer.
+      const auto consumers = std::span(scans).last<2>();
       const std::array fields{1, by_label ? 2 : 0};
-      EXPECT_TRUE(std::ranges::any_of(scans, [&](const auto& scan) {
+      EXPECT_TRUE(std::ranges::any_of(consumers, [&](const auto& scan) {
         return std::ranges::is_permutation(scan.fields, fields);
+      }));
+      EXPECT_TRUE(std::ranges::any_of(consumers, [](const auto& scan) {
+        return std::ranges::is_permutation(scan.fields, std::array{0, 1, 2});
       }));
     } else {
       ASSERT_NE(profile.choices(), nullptr);
       EXPECT_EQ(profile.choices()->retry_reason, "empty_key_restriction");
+      ASSERT_NE(profile.choices()->retry_plan, nullptr);
+      EXPECT_EQ(MetricSum(*profile.choices()->retry_plan, "shared_rows"), 60);
     }
   }
 }

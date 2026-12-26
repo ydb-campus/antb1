@@ -556,10 +556,16 @@ safe evaluation on both the probe and the extra groups. Even a widening decimal 
 proof that the stored values fit. The planner keeps the exact keys when changing join batches
 could expose a checked expression before a limit stops execution.
 
-With guarded parallel readers it can also apply the rule after sharing is established. The
-replacement scan reads only the membership keys and filter columns. An error or empty result
-then retries the original membership build with serial readers. Explicit SQL membership tests
-keep their exact inputs.
+With guarded parallel readers the planner chooses the replacement after proving sharing and
+before planning the shared aggregate. It treats the shared occurrences as materialized scans.
+The replacement scan reads only the membership keys and filter columns.
+
+When every reader restricts the same grouping key through a small filtered lookup, the producer
+can apply a semi join at the fact scan before grouping. It takes the union of the lookup keys.
+Even two readers of the same lookup table can use different columns and need different groups.
+The reader joins still enforce their own matches and multiplicities. An error or empty result
+retries the original membership build with serial readers and without this prefilter.
+Explicit SQL membership tests keep their exact inputs.
 
 **Skipping parts.** The physical planner reads only the parts a pipeline's WHERE can match: for each part it asks
 `plan::Table::part_stats` (for Parquet, the row group's column chunk statistics from the footer: exact min, max and
