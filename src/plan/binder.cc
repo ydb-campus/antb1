@@ -10398,7 +10398,7 @@ void Binder::RefineBuildSides(JoinBlock& block) {
     const int64_t refined = rows[i - 1];
     const bool flip = refined >= Int128{dimension_rows} * 2;
     if (options_.trace != nullptr) {
-      const auto reason = residual_lookup ? "prefer_lookup" : "build_dimension";
+      const std::string_view reason = residual_lookup ? "prefer_lookup" : "build_dimension";
       options_.trace->Decision("binding", "refine_build",
                                flip ? TraceOutcome::kApplied : TraceOutcome::kUnchanged,
                                flip ? reason : "insufficient_margin",
