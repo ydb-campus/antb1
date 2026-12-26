@@ -82,7 +82,7 @@ jobs:
           echo "run=true" >>"$GITHUB_OUTPUT"
       - id: codex
         if: steps.prompt.outputs.run == 'true'
-        uses: openai/codex-action@306c6a196a99dcc6582530c396a19d2672d5e9ec # v1.14
+        uses: openai/codex-action@7c536bb5d85a1862fb9196883f1e73ac7f857114 # v1.15
         with:
           # A repository secret, not an environment secret: this job runs on PR branches, and an environment that
           # PR branches may use protects nothing. Forks never get it (the job skips them and GitHub withholds it).
@@ -108,7 +108,7 @@ jobs:
     permissions:
       pull-requests: write # create or update the one sticky audit comment
     steps:
-      - uses: marocchino/sticky-pull-request-comment@5770ad5eb8f42dd2c4f34da00c94c5381e49af88 # v3.0.5
+      - uses: marocchino/sticky-pull-request-comment@ce9fea08e4be7d9049893dc16adce10d344b6b2c # v4.0.0
         with:
           header: codex-harness-audit
           message: ${{ needs.audit.outputs.message }}
