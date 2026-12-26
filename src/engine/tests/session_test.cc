@@ -3684,49 +3684,55 @@ TEST_F(SessionTest, AnInSubqueryKeepsDuplicateRowsAndNullSemanticsWithEitherBuil
   }
 }
 
-TEST_F(SessionTest, BindOverlapReadsRealParquetWithinTheQueryBudget) {
-  const auto write = [&](const char* name, const char* first, const char* second,
-                         const std::vector<std::pair<int64_t, int64_t>>& rows, int64_t part_rows) {
+void RegisterOverlapTables(const fs::path& dir, Session& session) {
+  using Rows = std::vector<std::pair<int64_t, std::optional<int64_t>>>;
+  const auto write = [&](const char* name, const char* first, const char* second, const Rows& rows,
+                         int64_t part_rows) {
     arrow::Int64Builder keys;
     arrow::Int64Builder values;
     for (const auto& [key, value] : rows) {
       ASSERT_TRUE(keys.Append(key).ok());
-      ASSERT_TRUE(values.Append(value).ok());
+      ASSERT_TRUE((value ? values.Append(*value) : values.AppendNull()).ok());
     }
     const auto table = arrow::Table::Make(
         arrow::schema({arrow::field(first, arrow::int64()), arrow::field(second, arrow::int64())}),
         {keys.Finish().ValueOrDie(), values.Finish().ValueOrDie()});
-    const auto out = arrow::io::FileOutputStream::Open((dir_ / name).string()).ValueOrDie();
+    const auto out = arrow::io::FileOutputStream::Open((dir / name).string()).ValueOrDie();
     ASSERT_TRUE(
         parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), out, part_rows).ok());
     ASSERT_TRUE(out->Close().ok());
   };
   constexpr int64_t kRegionBase = std::numeric_limits<int64_t>::min() + 1'000;
-  std::vector<std::pair<int64_t, int64_t>> sales;
+  Rows sales;
   sales.reserve(10'000);
   for (int64_t row = 0; row < 10'000; ++row) {
     sales.emplace_back(kRegionBase + (row < 1'000 ? 1 : 51) + (row % 50), 1 + (row % 1'100));
   }
-  std::vector<std::pair<int64_t, int64_t>> regions;
+  Rows regions;
   regions.reserve(1'000);
   for (int64_t id = 1; id <= 1'000; ++id) {
     regions.emplace_back(kRegionBase + id,
                          id <= 100 ? 1 + ((id - 1) / 50) : 3 + ((id - 101) / 113));
   }
-  std::vector<std::pair<int64_t, int64_t>> products;
+  Rows products;
   products.reserve(1'100);
-  for (int64_t id = 1; id <= 1'100; ++id) {
+  products.emplace_back(1, std::nullopt);
+  for (int64_t id = 2; id <= 1'100; ++id) {
     products.emplace_back(id, id);
   }
   ASSERT_NO_FATAL_FAILURE(write("sales.parquet", "region_key", "product_key", sales, 1'000));
   ASSERT_NO_FATAL_FAILURE(write("regions.parquet", "id", "zone", regions, 500));
   ASSERT_NO_FATAL_FAILURE(write("products.parquet", "id", "label", products, 1'100));
 
-  auto session = Session::Make().ValueOrDie();
   for (const char* table : {"sales", "regions", "products"}) {
     ASSERT_TRUE(
-        session->RegisterParquet(table, {(dir_ / std::format("{}.parquet", table)).string()}).ok());
+        session.RegisterParquet(table, {(dir / std::format("{}.parquet", table)).string()}).ok());
   }
+}
+
+TEST_F(SessionTest, BindOverlapReadsRealParquetWithinTheQueryBudget) {
+  auto session = Session::Make().ValueOrDie();
+  ASSERT_NO_FATAL_FAILURE(RegisterOverlapTables(dir_, *session));
   constexpr auto kSql =
       "SELECT COUNT(*) FROM sales JOIN regions ON sales.region_key = regions.id "
       "JOIN products ON sales.product_key = products.id WHERE regions.zone = 2";
@@ -3754,6 +3760,30 @@ TEST_F(SessionTest, BindOverlapReadsRealParquetWithinTheQueryBudget) {
   EXPECT_TRUE(stats.legacy_fallback);
   EXPECT_EQ(details.fallback_reason, plan::JoinSearchReason::kOverlapScanDeferred);
   EXPECT_EQ(answer->table->column(0)->GetScalar(0).ValueOrDie()->ToString(), "9000");
+}
+
+TEST_F(SessionTest, PrecomputedLookupPreservesNullAndShortCircuitEvaluation) {
+  auto session = Session::Make().ValueOrDie();
+  ASSERT_NO_FATAL_FAILURE(RegisterOverlapTables(dir_, *session));
+  // The lookup flag is NULL for product 1, so the probe can still admit it. Product 2
+  // matches on the build alone and must never evaluate the out-of-range substring.
+  constexpr auto kResidual =
+      "SELECT sales.product_key, COUNT(*) FROM sales JOIN regions ON sales.region_key = regions.id "
+      "JOIN products ON sales.product_key = products.id WHERE regions.zone = 2 AND "
+      "(products.label = 2 OR sales.product_key = 1 OR "
+      "(sales.product_key = 2 AND substring('abc', sales.region_key, 1) = 'z')) "
+      "GROUP BY sales.product_key ORDER BY sales.product_key";
+  const auto text = session->Explain(kResidual);
+  ASSERT_TRUE(text.ok()) << text.status();
+  EXPECT_NE(text->find("lookup_match"), std::string::npos) << *text;
+  const auto matches = session->Execute(kResidual);
+  ASSERT_TRUE(matches.ok()) << matches.status();
+  ASSERT_EQ(matches->table->num_rows(), 2);
+  for (int64_t row = 0; row < 2; ++row) {
+    EXPECT_EQ(matches->table->column(0)->GetScalar(row).ValueOrDie()->ToString(),
+              std::to_string(row + 1));
+    EXPECT_EQ(matches->table->column(1)->GetScalar(row).ValueOrDie()->ToString(), "9");
+  }
 }
 
 TEST_F(SessionTest, ChecksBatchSize) {

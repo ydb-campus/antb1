@@ -1735,13 +1735,98 @@ const GroupAggregateNode* ResidualLookupGroup(const LogicalNode& node) {
                                                                                          : nullptr;
 }
 
+// A build expression also runs on rows that never match. In particular, substring
+// checks its offsets at runtime. A signed INTEGER literal always fits both bounds.
+bool TotalLookupOperand(const ExprPtr& value) {
+  if (std::holds_alternative<ColumnExpr>(value->node)) {
+    return true;
+  }
+  const auto* fn = std::get_if<FunctionExpr>(&value->node);
+  return fn != nullptr && fn->function == Function::kSubstring && fn->args.size() >= 2 &&
+         fn->args.size() <= 3 && std::holds_alternative<ColumnExpr>(fn->args.front()->node) &&
+         std::ranges::all_of(std::span(fn->args).subspan(1), [](const ExprPtr& arg) {
+           return arg->type == LogicalType::kInteger &&
+                  std::holds_alternative<ConstantExpr>(arg->node);
+         });
+}
+
+ExprPtr Disjunction(std::vector<ExprPtr> terms) {
+  if (terms.size() == 1) {
+    return terms.front();
+  }
+  std::string name = "(" + terms.front()->name;
+  for (const auto& term : std::span(terms).subspan(1)) {
+    name.append(" OR ").append(term->name);
+  }
+  return std::make_shared<const Expr>(
+      Expr{.node = BoolExpr{.op = BoolOp::kOr, .args = std::move(terms)},
+           .type = LogicalType::kBoolean,
+           .name = name + ")"});
+}
+
+// The overlap estimate predicts at least two probes per lookup row. Cache the
+// leading lookup predicates as one nullable Boolean, only when it replaces a
+// payload column. Leave every later term in place so TRUE still short-circuits
+// it and NULL still evaluates it. The result grouping hides the extra column.
+bool PrecomputeLookupPrefix(JoinNode& join, ColumnId last_id) {
+  if (join.residual.size() != 1 || join.needed_above.empty() ||
+      std::to_underlying(last_id) == std::numeric_limits<std::uint32_t>::max()) {
+    return false;
+  }
+  const auto* disjunction = std::get_if<BoolExpr>(&join.residual.front()->node);
+  if (disjunction == nullptr || disjunction->op != BoolOp::kOr) {
+    return false;
+  }
+  const auto& lookup = std::get<ScanNode>(*join.right);
+  const auto& terms = disjunction->args;
+  std::vector<ColumnId> moved;
+  auto split = terms.begin();
+  for (; split != terms.end(); ++split) {
+    const auto* test = std::get_if<PredicateExpr>(&(*split)->node);
+    if (test == nullptr || !CanSkipPredicate(test->predicate) ||
+        !std::ranges::all_of(test->operands, TotalLookupOperand)) {
+      break;
+    }
+    std::vector<ColumnId> reads;
+    CollectColumnIds(**split, reads);
+    if (reads.empty() || !std::ranges::all_of(reads, [&](ColumnId id) {
+          return std::ranges::contains(lookup.ids, id);
+        })) {
+      break;
+    }
+    moved.insert(moved.end(), reads.begin(), reads.end());
+  }
+  if (split == terms.begin() || split == terms.end()) {
+    return false;
+  }
+  auto retained = join.needed_above;
+  retained.push_back(join.keys.front().right.id);
+  for (const auto& term : std::span(split, terms.end())) {
+    CollectColumnIds(*term, retained);
+  }
+  if (std::ranges::all_of(moved,
+                          [&](ColumnId id) { return std::ranges::contains(retained, id); })) {
+    return false;
+  }
+  const ColumnId id{std::to_underlying(last_id) + 1};
+  join.right = Make(ComputeNode{.input = join.right,
+                                .exprs = {Disjunction({terms.begin(), split})},
+                                .ids = {id},
+                                .span = join.span});
+  std::vector<ExprPtr> remaining{std::make_shared<const Expr>(
+      Expr{.node = ColumnExpr{.id = id}, .type = LogicalType::kBoolean, .name = "lookup_match"})};
+  remaining.insert(remaining.end(), split, terms.end());
+  join.residual.front() = Disjunction(std::move(remaining));
+  return true;
+}
+
 // A grouped probe ends the scan pipeline, so its parent aggregate runs serially. Once
 // filters fix every grouping key except the join key, at most one group can match each
 // non-NULL value of that key. An ordinary inner join never indexes the NULL group.
 LogicalNodePtr PreferGroupedBuild(const LogicalNodePtr& node, PushdownState& state, int64_t ratio,
-                                  const GroupAggregateNode* lookup) {
+                                  const GroupAggregateNode* lookup, ColumnId last_id) {
   auto current = MapInputs(node, [&](const LogicalNodePtr& input) {
-    return PreferGroupedBuild(input, state, ratio, lookup);
+    return PreferGroupedBuild(input, state, ratio, lookup, last_id);
   });
   const auto* parent = std::get_if<GroupAggregateNode>(current.get());
   const auto* join = parent == nullptr ? nullptr : std::get_if<JoinNode>(parent->input.get());
@@ -1763,6 +1848,10 @@ LogicalNodePtr PreferGroupedBuild(const LogicalNodePtr& node, PushdownState& sta
                  "residual_lookup");
     JoinNode changed = *join;
     changed.build = BuildSide::kRight;
+    if (PrecomputeLookupPrefix(changed, last_id)) {
+      TraceRewrite(state.trace, node, "prefer_grouped_build", TraceOutcome::kApplied,
+                   "precompute_lookup_prefix");
+    }
     return WithInputs(*current, {Make(std::move(changed))});
   }
   if (!join->residual.empty() || join->keys.size() != 1 || join->keys.front().null_equal ||
@@ -4289,7 +4378,8 @@ arrow::Result<LogicalPlan> OptimizeBoundPlan(const LogicalPlan& plan, const Bind
   const auto* lookup = ResidualLookupGroup(*ordered);
   if (candidate == ordered && (reconsider_groups || lookup != nullptr)) {
     begin(21, ordered);
-    candidate = PreferGroupedBuild(ordered, filters, options.build_side_ratio, lookup);
+    candidate =
+        PreferGroupedBuild(ordered, filters, options.build_side_ratio, lookup, last_exchanged);
     ARROW_RETURN_NOT_OK(end(candidate));
   } else {
     ARROW_RETURN_NOT_OK(

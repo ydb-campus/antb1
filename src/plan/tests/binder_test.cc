@@ -4554,19 +4554,21 @@ class ResidualBuildTest : public OverlapRefinementTest {
     ASSERT_TRUE(catalog_.Register("items", items).ok());
     labels_ = std::make_shared<FakeTable>(
         arrow::schema({arrow::field("id", arrow::int32()), arrow::field("flag", arrow::int32()),
-                       arrow::field("weight", arrow::float64())}),
+                       arrow::field("weight", arrow::float64()),
+                       arrow::field("tag", arrow::utf8())}),
         250);
     labels_->WithStats(0, 0, {.min = 1, .max = 250, .rows = 250});
     ASSERT_TRUE(catalog_.Register("labels", labels_).ok());
   }
 
   static std::string Query(std::string_view filter = "r.code = 1",
-                           std::string_view aggregate = "COUNT(*)") {
+                           std::string_view aggregate = "COUNT(*)",
+                           std::string_view residual = "f.backup < l.flag") {
     return std::format(
         "SELECT l.flag, {} FROM sales f JOIN regions r ON f.region = r.id "
         "JOIN items i ON f.product = i.id JOIN labels l ON i.label = l.id "
-        "WHERE {} AND f.backup < l.flag GROUP BY l.flag",
-        aggregate, filter);
+        "WHERE {} AND ({}) GROUP BY l.flag",
+        aggregate, filter, residual);
   }
 
   static void CheckBuilds(const LogicalPlan& plan, BuildSide last) {
@@ -4622,6 +4624,62 @@ TEST_F(ResidualBuildTest, RequiresTwiceTheFullLookupRows) {
   set_range(21);
   ExpectOriginal(Query());
   ExpectOriginal(Query("r.code = 100"));
+}
+
+TEST_F(ResidualBuildTest, ComputesLookupDisjunctionOnceAndKeepsTheOriginalRetry) {
+  const auto stmt = sql::Parse(Query("r.code = 1", "COUNT(*)",
+                                     "substring(l.tag, 2, 1) IN ('x', 'y') OR l.flag = 8 OR "
+                                     "f.backup < 12 OR l.flag = 11"));
+  ASSERT_TRUE(stmt.has_value()) << stmt.error().message;
+  testing::TraceRecorder sink;
+  PlannerTrace trace(sink);
+  trace.Start();
+  LogicalPlan retry;
+  const auto plan =
+      BindAndOptimize(*stmt, catalog_, {.memory_limit = 1'000'000'000, .trace = &trace}, &retry);
+  trace.Finish(plan.ok());
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  ASSERT_NE(retry.root, nullptr);
+  CheckBuilds(retry, BuildSide::kLeft);
+  EXPECT_EQ(OutputIds(*plan->root), OutputIds(*retry.root));
+  EXPECT_EQ(PositionMismatch(*plan), std::nullopt);
+  EXPECT_EQ(PositionMismatch(retry), std::nullopt);
+  EXPECT_NE(sink.Find("prefer_grouped_build", "precompute_lookup_prefix"), nullptr);
+
+  const auto* join = testing::FirstJoin(*plan);
+  ASSERT_NE(join, nullptr);
+  EXPECT_EQ(join->build, BuildSide::kRight);
+  const auto* compute = std::get_if<ComputeNode>(join->right.get());
+  ASSERT_NE(compute, nullptr) << Explain(*plan);
+  ASSERT_EQ(compute->ids.size(), 1U);
+  ASSERT_EQ(compute->exprs.size(), 1U);
+  const auto& prefix = std::get<BoolExpr>(compute->exprs.front()->node);
+  EXPECT_EQ(prefix.op, BoolOp::kOr);
+  ASSERT_EQ(prefix.args.size(), 2U);
+  const auto& remaining = std::get<BoolExpr>(join->residual.front()->node);
+  EXPECT_EQ(remaining.op, BoolOp::kOr);
+  ASSERT_EQ(remaining.args.size(), 3U);
+  EXPECT_EQ(std::get<ColumnExpr>(remaining.args[0]->node).id, compute->ids.front());
+  const auto& before = std::get<BoolExpr>(testing::FirstJoin(retry)->residual.front()->node);
+  ASSERT_EQ(before.args.size(), 4U);
+  EXPECT_TRUE(SameExpr(*prefix.args[0], *before.args[0]));
+  EXPECT_TRUE(SameExpr(*prefix.args[1], *before.args[1]));
+  EXPECT_TRUE(SameExpr(*remaining.args[1], *before.args[2]));
+  EXPECT_TRUE(SameExpr(*remaining.args[2], *before.args[3]));
+}
+
+TEST_F(ResidualBuildTest, KeepsFallibleExpressionsAndRequiredPayloadsOnTheProbePath) {
+  for (const auto* residual :
+       {"substring(l.tag, l.flag) = 'a' OR f.backup < 12",
+        "substring(l.tag, 5000000000) = 'a' OR f.backup < 12", "abs(l.flag) = 2 OR f.backup < 12",
+        "f.backup < 12 OR l.tag = 'a'", "l.flag = 2 OR f.backup < 12",
+        "l.tag = 'a' OR f.backup < 12 OR l.tag = 'b'"}) {
+    SCOPED_TRACE(residual);
+    const auto plan = testing::PlanSql(Query("r.code = 1", "COUNT(*)", residual), catalog_);
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    CheckBuilds(*plan, BuildSide::kRight);
+    EXPECT_TRUE(std::holds_alternative<ScanNode>(*testing::FirstJoin(*plan)->right));
+  }
 }
 
 TEST_F(ResidualBuildTest, DeclinesEarlierResidualExplicitRatioAndOrderSensitiveAggregate) {
