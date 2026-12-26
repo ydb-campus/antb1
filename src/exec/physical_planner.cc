@@ -5444,7 +5444,8 @@ OperatorResult BuildUnconditionalPlan(const plan::LogicalPlan& plan, ProfileNode
         continue;
       }
       const auto candidate = Substituted(restriction, replacements);
-      if (auto cheaper = plan::CheaperKeyRestriction(std::get<plan::JoinNode>(*candidate), trace)) {
+      if (auto cheaper =
+              plan::PrepareSharedKeyRestriction(std::get<plan::JoinNode>(*candidate), trace)) {
         replacements.emplace(restriction.get(), std::move(cheaper));
         reduced_domain = true;
       }

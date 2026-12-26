@@ -616,9 +616,10 @@ struct JoinNode {
   bool prepare_probe_build_first = false;
   // A selective lookup that supplies a key filter before the shared producer groups.
   bool shared_group_prefilter = false;
-  // An optional semi join inserted by decorrelation. Only these restrictions can
-  // admit extra keys under an execution guard. A user membership test is exact.
-  bool outer_key_restriction = false;
+  // Only a semi join inserted by decorrelation may admit extra keys. Unless
+  // unnesting proved them safe, an execution guard must retry the exact input.
+  enum class Restriction : std::uint8_t { kNone, kGuarded, kSafe };
+  Restriction outer_key_restriction = Restriction::kNone;
   // The build has exactly two outputs, the lookup key and the period to carry.
   bool routes_periods = false;
   // A speculative reassociation must build fewer rows than the inputs it replaces.

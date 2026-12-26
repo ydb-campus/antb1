@@ -76,6 +76,18 @@ LogicalNodePtr MapInputs(const LogicalNodePtr& node, const F& f) {
   return changed ? WithInputs(*node, std::move(inputs)) : node;
 }
 
+LogicalNodePtr ReduceKeyRestrictions(const LogicalNodePtr& node, PlannerTrace* trace) {
+  auto current = MapInputs(
+      node, [trace](const LogicalNodePtr& child) { return ReduceKeyRestrictions(child, trace); });
+  if (const auto* semi = std::get_if<JoinNode>(current.get());
+      semi != nullptr && semi->outer_key_restriction == JoinNode::Restriction::kSafe) {
+    if (auto cheaper = CheaperKeyRestriction(*semi, trace)) {
+      return cheaper;
+    }
+  }
+  return current;
+}
+
 // Report a matched rewrite at the original occurrence. Later root guards can
 // discard a locally successful transformation.
 void TraceRewrite(PlannerTrace* trace, const LogicalNodePtr& node, std::string_view rule,
@@ -2841,6 +2853,22 @@ LogicalNodePtr PruneForMaterialization(const LogicalNodePtr& producer) {
   return ResolveSubtreePositions(Prune(producer, Needed(outputs.begin(), outputs.end())));
 }
 
+LogicalNodePtr PrepareSharedKeyRestriction(const JoinNode& semi, PlannerTrace* trace) {
+  const auto cheaper = CheaperKeyRestriction(semi, trace, /*shared_readers=*/true);
+  if (!cheaper) {
+    return nullptr;
+  }
+  // The original join may need fields that its replacement never reads.
+  // Keep the shared probe and its existing consumer demand intact.
+  const auto& reduced = std::get<JoinNode>(*cheaper);
+  Needed fields;
+  for (const auto& key : reduced.keys) {
+    Need(fields, key.right);
+  }
+  const auto build = Prune(reduced.right, std::move(fields));
+  return ResolveSubtreePositions(WithInputs(*cheaper, {reduced.left, build}));
+}
+
 // These tests read already computed columns and can evaluate every value of their bound types.
 bool CanSkipPredicate(const Predicate& p) {
   using enum Predicate::Kind;
@@ -3951,6 +3979,7 @@ arrow::Result<LogicalPlan> OptimizeBoundPlan(const LogicalPlan& plan, const Bind
     return unnested.status();
   }
   LogicalNodePtr root = *std::move(unnested);
+  const bool decorrelated = root != plan.root;
   ARROW_RETURN_NOT_OK(end(root));
   begin(2, root);
   root = ReassociateLeftJoins(root, join_estimates, options.build_side_ratio, trace);
@@ -4077,6 +4106,12 @@ arrow::Result<LogicalPlan> OptimizeBoundPlan(const LogicalPlan& plan, const Bind
   const bool reconsider_groups = pushed != root && !filters.pushed_group_keys.empty();
   begin(13, pushed);
   root = Prune(pushed, Needed(output.begin(), output.end()), deferred, trace);
+  // A smaller membership build can admit more groups. Preserve the exact
+  // restriction before trying it, including for a DPccp replan on OOM.
+  const auto retry_root = root;
+  if (decorrelated) {
+    root = ReduceKeyRestrictions(root, trace);
+  }
   ARROW_RETURN_NOT_OK(end(root));
   begin(14, root);
   // A dependent join that Unnest left behind is a bug in the pass, never an unsupported query: no
@@ -4141,7 +4176,7 @@ arrow::Result<LogicalPlan> OptimizeBoundPlan(const LogicalPlan& plan, const Bind
             ARROW_RETURN_NOT_OK(skip(step, root, "return_original"));
           }
         }
-        return resolve(root);
+        return resolve(retry_root);
       }
       return arrow::Status::Invalid("join search requires a DPccp replan via BindAndOptimize");
     }
@@ -4249,11 +4284,11 @@ arrow::Result<LogicalPlan> OptimizeBoundPlan(const LogicalPlan& plan, const Bind
     TraceDiscardedOutput(trace, candidate, placed);
   }
   ARROW_RETURN_NOT_OK(end(candidate));
-  if (candidate != root) {
+  if (candidate != retry_root) {
     begin(28, candidate);
     if (memory_fallback != nullptr && (options.memory_limit.has_value() || guarded_reassociation)) {
-      *memory_fallback = ResolvePositions({.root = root, .output = plan.output});
-      TraceRewrite(trace, root, "memory_fallback", TraceOutcome::kApplied,
+      *memory_fallback = ResolvePositions({.root = retry_root, .output = plan.output});
+      TraceRewrite(trace, retry_root, "memory_fallback", TraceOutcome::kApplied,
                    guarded_reassociation ? "guarded_build" : "memory_limit");
     } else {
       TraceRewrite(trace, root, "memory_fallback", TraceOutcome::kSkipped,

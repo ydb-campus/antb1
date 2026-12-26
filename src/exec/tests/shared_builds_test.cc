@@ -3966,20 +3966,23 @@ TEST_F(SharedBuildsTest, ReplacesOnlyOptionalMembershipAfterProvingParallelReade
       "WITH totals AS (SELECT t.k, t.v, COUNT(*) AS hits FROM t "
       "JOIN t x ON t.v = x.v GROUP BY t.k, t.v) "
       "SELECT d.label, a.hits FROM totals a JOIN d ON a.k = d.k "
-      "WHERE d.active = 1 AND a.v >= (SELECT MAX(b.v) FROM totals b WHERE b.k = a.k) "
+      "WHERE d.active = 1 AND a.v >= (SELECT MAX(b.v) FROM totals b WHERE b.k = {}) "
       "ORDER BY d.label, a.hits LIMIT 8";
-  const auto parsed = sql::Parse(kQuery);
-  ASSERT_TRUE(parsed.has_value());
-  for (const int key : {0, 9}) {
+  for (const auto& [key, by_label] :
+       {std::pair{0, false}, std::pair{9, false}, std::pair{0, true}}) {
     SCOPED_TRACE(key);
+    SCOPED_TRACE(by_label);
+    const auto parsed = sql::Parse(std::format(kQuery, by_label ? "d.label" : "a.k"));
+    ASSERT_TRUE(parsed.has_value());
     auto fact = KeyedTable();
     fact->set_claimed_rows(12'000'000);
     const auto schema =
         arrow::schema({arrow::field("k", arrow::int64()), arrow::field("active", arrow::int64()),
                        arrow::field("label", arrow::int64())});
-    const auto labels = testing::Int64s({1, 2, 3, 4, 5, 6, 7, 8});
+    const auto active = testing::Int64s({1, 2, 3, 4, 5, 6, 7, 8});
+    const auto labels = testing::Int64s({0, 1, 2, 3, 4, 5, 6, 7});
     const auto batch = arrow::RecordBatch::Make(
-        schema, 8, {testing::Int64s({key, 1, 2, 3, 4, 5, 6, 7}), labels, labels});
+        schema, 8, {testing::Int64s({key, 1, 2, 3, 4, 5, 6, 7}), active, labels});
     auto dimension =
         std::make_shared<MemoryTable>(schema, arrow::RecordBatchVector{batch}, /*split=*/true);
     plan::Catalog catalog;
@@ -4012,6 +4015,7 @@ TEST_F(SharedBuildsTest, ReplacesOnlyOptionalMembershipAfterProvingParallelReade
     ASSERT_TRUE(expected.ok()) << expected.status();
     ASSERT_EQ((*expected)->num_rows(), key == 0 ? 1 : 0);
 
+    dimension->set_track_scan_contexts(true);
     ProfileNode profile(true);
     auto op = BuildPhysicalPlan(candidate, &profile, &trace);
     trace.Finish(op.ok());
@@ -4023,7 +4027,16 @@ TEST_F(SharedBuildsTest, ReplacesOnlyOptionalMembershipAfterProvingParallelReade
     ASSERT_TRUE(actual.ok()) << actual.status();
     EXPECT_TRUE((*expected)->Equals(**actual));
     EXPECT_EQ(MetricSum(profile, "shared_fallbacks"), key == 0 ? 0 : 1);
-    if (key != 0) {
+    if (key == 0) {
+      // The final join needs all three columns. The membership scan needs active
+      // and its own key, even when the original join key is a different field.
+      const auto scans = dimension->scan_calls();
+      ASSERT_EQ(scans.size(), 2U);
+      const std::array fields{1, by_label ? 2 : 0};
+      EXPECT_TRUE(std::ranges::any_of(scans, [&](const auto& scan) {
+        return std::ranges::is_permutation(scan.fields, fields);
+      }));
+    } else {
       ASSERT_NE(profile.choices(), nullptr);
       EXPECT_EQ(profile.choices()->retry_reason, "empty_key_restriction");
     }

@@ -333,7 +333,10 @@ LogicalNodePtr DomainBase(const LogicalNodePtr& outer, const std::set<ColumnId>&
 // tuple on one input. Mixing columns from separate scans would invent pairs.
 struct RestrictionSource {
   std::optional<int64_t> probe_rows;
-  int64_t rows;
+  int64_t outer_rows;
+  int64_t groups;
+  int64_t rows = 0;
+  RowEstimates estimates{};
   LogicalNodePtr input;
   std::vector<JoinKey> keys;
 
@@ -392,18 +395,36 @@ struct RestrictionSource {
       return false;
     }
     const auto count = scan->table->exact_row_count();
-    if (!crossed_join || mapped.empty() || !count || !RestrictionIsWorth(count, probe_rows)) {
+    if (!crossed_join || mapped.empty() || !count || *count <= 0 ||
+        scan->ids.size() != scan->fields.size()) {
       return true;
     }
+    std::vector<std::optional<int64_t>> domains;
+    domains.reserve(mapped.size());
+    std::set<int> counted;
     for (auto& key : mapped) {
       const auto at = std::ranges::find(scan->ids, key.right.id);
       if (at == scan->ids.end() || key.right.type != key.left.type) {
         return true;
       }
-      key.right.index = Narrow<int>(at - scan->ids.begin());
+      const auto index = at - scan->ids.begin();
+      key.right.index = Narrow<int>(index);
+      const int field = scan->fields[Narrow<std::size_t>(index)];
+      // Two equality paths may reach the same field. Keep both keys but count it once.
+      if (mapped.size() == 1 || counted.insert(field).second) {
+        domains.push_back(estimates.Column(scan->table, field).domain);
+      }
     }
-    const int64_t kept = RowEstimates{}.FilteredScanRows(*node, *count);
-    if (kept <= 0 || kept >= rows) {
+    const int64_t kept = estimates.FilteredScanRows(*node, *count);
+    // Every matching tuple occurs in every scan that supplies the whole key.
+    // Even a scan too large to build can reveal a much smaller group count.
+    const int64_t distinct = GroupCountFromDomains(domains, kept).value_or(kept);
+    if (distinct < groups) {
+      groups = distinct;
+      input.reset();
+    }
+    if (kept <= 0 || kept >= outer_rows || distinct > groups || (input && kept >= rows) ||
+        !RestrictionIsWorth(count, probe_rows)) {
       return true;
     }
     rows = kept;
@@ -558,14 +579,11 @@ LogicalNodePtr RestrictToTheOuterKeys(LogicalNodePtr input, const DependentJoinN
                 .residual = {},
                 .build = build,
                 .estimate = rows,  // a semi join keeps a subset of its probe
-                .span = join.span,
-                .outer_key_restriction = base == join.left && join_back == JoinBack::kInner};
-  if (allow_extra_groups) {
-    if (auto cheaper = CheaperKeyRestriction(semi)) {
-      restriction(TraceOutcome::kApplied, "cheaper_domain", outer_rows.value_or(-1),
-                  inner_rows.value_or(-1));
-      return cheaper;
-    }
+                .span = join.span};
+  if (base == join.left && join_back == JoinBack::kInner) {
+    // Keep the exact clone until the optimizer has saved its memory retry.
+    semi.outer_key_restriction =
+        allow_extra_groups ? JoinNode::Restriction::kSafe : JoinNode::Restriction::kGuarded;
   }
   restriction(TraceOutcome::kApplied, base == join.left ? "clone_outer" : "clone_base",
               outer_rows.value_or(-1), inner_rows.value_or(-1));
@@ -9231,31 +9249,40 @@ class Walker {
 };
 }  // namespace
 
-LogicalNodePtr CheaperKeyRestriction(const JoinNode& semi, PlannerTrace* trace) {
-  if (!semi.outer_key_restriction || semi.kind != JoinKind::kSemi ||
-      semi.build != BuildSide::kRight || semi.keys.empty() || !semi.residual.empty() ||
-      std::ranges::any_of(semi.keys, &JoinKey::null_equal)) {
+LogicalNodePtr CheaperKeyRestriction(const JoinNode& semi, PlannerTrace* trace,
+                                     bool shared_readers) {
+  if (semi.outer_key_restriction == JoinNode::Restriction::kNone ||
+      (!shared_readers && semi.outer_key_restriction != JoinNode::Restriction::kSafe) ||
+      semi.kind != JoinKind::kSemi || semi.build != BuildSide::kRight || semi.keys.empty() ||
+      !semi.residual.empty() || std::ranges::any_of(semi.keys, &JoinKey::null_equal)) {
     return nullptr;
   }
   const auto rows = EstimateRows(*semi.right);
   if (!rows || *rows <= 0) {
     return nullptr;
   }
-  RestrictionSource source{.probe_rows = semi.estimate, .rows = *rows};
+  RestrictionSource source{.probe_rows = semi.estimate, .outer_rows = *rows, .groups = *rows};
   if (!source.Visit(semi.right, semi.keys, false) || !source.input) {
     return nullptr;
   }
-  if (trace != nullptr) {
-    trace->Decision("physical", "key_restriction", TraceOutcome::kApplied, "cheaper_domain",
-                    {{"node_id", trace->NodeId(semi.right)},
-                     {"keys", semi.keys.size()},
-                     {"outer_rows", *rows},
-                     {"lookup_rows", source.rows}});
+  if (trace != nullptr && trace->WantsDecision("key_restriction")) {
+    const PlannerTrace::Facts facts{{"node_id", trace->NodeId(semi.right)},
+                                    {"keys", semi.keys.size()},
+                                    {"outer_rows", *rows},
+                                    {"lookup_rows", source.rows},
+                                    {"lookup_groups", source.groups}};
+    if (shared_readers) {
+      trace->Decision("physical", "key_restriction", TraceOutcome::kApplied, "cheaper_domain",
+                      facts);
+    } else {
+      trace->Decision("rewrite", "key_restriction", TraceOutcome::kApplied, "cheaper_domain",
+                      facts);
+    }
   }
   auto filtered = semi;
   filtered.right = std::move(source.input);
   filtered.keys = std::move(source.keys);
-  filtered.outer_key_restriction = false;
+  filtered.outer_key_restriction = JoinNode::Restriction::kNone;
   return Make(std::move(filtered));
 }
 

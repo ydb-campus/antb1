@@ -1966,7 +1966,7 @@ std::optional<SharedSubPlan> SharedTopNBuild(const LogicalPlan& plan, const Orig
         if (!dependency.parallel_decimal_columns) {
           return reject("unsafe_parallel_merge");
         }
-        if (semi->outer_key_restriction) {
+        if (semi->outer_key_restriction != JoinNode::Restriction::kNone) {
           dependency.parallel_restriction = aggregate->input;
         }
         report(TraceOutcome::kApplied, "parallel_readers", &dependency);

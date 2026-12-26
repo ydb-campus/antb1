@@ -2137,6 +2137,32 @@ TEST(UnnestingTest, TraceShowsTheOuterKeyRestrictionBoundary) {
   }
 }
 
+// The exact clone must remain available if the smaller membership scan admits
+// more groups than estimated. Exercise both the traced and untraced optimizer.
+arrow::Result<LogicalNodePtr> OptimizeRestriction(const LogicalPlan& bound,
+                                                  testing::TraceRecorder& sink) {
+  BindOptions options{.join_order = JoinOrderSearch::kDPccp, .memory_limit = 3'000'000};
+  LogicalPlan original;
+  ARROW_ASSIGN_OR_RAISE(auto plain, Optimize(bound, options, &original));
+  PlannerTrace trace(sink);
+  trace.Start();
+  options.trace = &trace;
+  LogicalPlan retry;
+  const auto traced = Optimize(bound, options, &retry);
+  trace.Finish(traced.ok());
+  ARROW_RETURN_NOT_OK(traced.status());
+  EXPECT_EQ(TreeText(traced->root), TreeText(plain.root));
+  if (sink.Find("key_restriction", "cheaper_domain") != nullptr) {
+    EXPECT_NE(original.root, nullptr);
+    EXPECT_NE(retry.root, nullptr);
+    if (original.root && retry.root) {
+      EXPECT_EQ(TreeText(original.root), TreeText(retry.root));
+      EXPECT_NE(TreeText(original.root), TreeText(plain.root));
+    }
+  }
+  return plain.root;
+}
+
 TEST(UnnestingTest, RestrictsGroupsWithTheSmallerEquivalentKeyThroughAProjection) {
   auto catalog = MakeCatalog();
   ASSERT_TRUE(
@@ -2161,7 +2187,7 @@ TEST(UnnestingTest, RestrictsGroupsWithTheSmallerEquivalentKeyThroughAProjection
       const auto plan = BindSql(sql, catalog, {.join_order = JoinOrderSearch::kDPccp});
       ASSERT_TRUE(plan.ok()) << plan.status();
       testing::TraceRecorder sink;
-      const auto result = UnnestWithParity(plan->root, sink);
+      const auto result = OptimizeRestriction(*plan, sink);
       ASSERT_TRUE(result.ok()) << result.status();
       const auto* join = testing::FirstJoin(LogicalPlan{.root = *result});
       ASSERT_NE(join, nullptr);
@@ -2169,7 +2195,7 @@ TEST(UnnestingTest, RestrictsGroupsWithTheSmallerEquivalentKeyThroughAProjection
       const auto* restriction = testing::FirstJoin(LogicalPlan{.root = join->right});
       ASSERT_NE(restriction, nullptr);
       ASSERT_EQ(restriction->kind, JoinKind::kSemi) << TreeText(*result);
-      EXPECT_NE(sink.Find("key_restriction", cheaper ? "cheaper_domain" : "clone_outer"), nullptr);
+      EXPECT_EQ(sink.Find("key_restriction", "cheaper_domain") != nullptr, cheaper);
       EXPECT_EQ(testing::ScannedTable(*restriction->right), cheaper ? "t" : "")
           << TreeText(*result);
     }
@@ -2197,9 +2223,9 @@ TEST(UnnestingTest, ChecksDecimalWideningThroughoutTheMembershipProbe) {
     const auto plan = BindSql(sql, catalog, {.join_order = JoinOrderSearch::kDPccp});
     ASSERT_TRUE(plan.ok()) << plan.status();
     testing::TraceRecorder sink;
-    const auto result = UnnestWithParity(plan->root, sink);
+    const auto result = OptimizeRestriction(*plan, sink);
     ASSERT_TRUE(result.ok()) << result.status();
-    EXPECT_NE(sink.Find("key_restriction", cheaper ? "cheaper_domain" : "clone_outer"), nullptr)
+    EXPECT_EQ(sink.Find("key_restriction", "cheaper_domain") != nullptr, cheaper)
         << TreeText(*result);
   }
 }
@@ -2222,8 +2248,9 @@ TEST(UnnestingTest, ARestrictionMustFindTheWholeTupleInOneScan) {
     const auto plan = BindSql(sql, catalog, {.join_order = JoinOrderSearch::kDPccp});
     ASSERT_TRUE(plan.ok()) << plan.status();
     testing::TraceRecorder sink;
-    const auto result = UnnestWithParity(plan->root, sink);
+    const auto result = OptimizeRestriction(*plan, sink);
     ASSERT_TRUE(result.ok()) << result.status();
+    EXPECT_EQ(sink.Find("key_restriction", "cheaper_domain") != nullptr, !split);
     const auto* event = sink.Find("key_restriction", split ? "clone_outer" : "cheaper_domain");
     ASSERT_NE(event, nullptr) << TreeText(*result);
     EXPECT_EQ(testing::Fact(*event, "keys"), 2);
@@ -2231,10 +2258,11 @@ TEST(UnnestingTest, ARestrictionMustFindTheWholeTupleInOneScan) {
 }
 
 TEST(UnnestingTest, PricesFilteredMembershipButCapsTheWholeScan) {
-  const auto scan = [](ColumnId id, std::optional<int64_t> rows) {
+  const auto scan = [](ColumnId id, std::optional<int64_t> rows,
+                       std::optional<int64_t> distinct = {}) {
     auto table = std::make_shared<testing::FakeTable>(testing::AllTypesSchema(), rows);
     if (rows) {
-      table->WithDistinctCount(0, /*field=*/2, *rows);
+      table->WithDistinctCount(0, /*field=*/2, distinct.value_or(*rows));
     }
     return std::make_shared<const LogicalNode>(
         ScanNode{.table = table, .fields = {2}, .ids = {id}});
@@ -2253,13 +2281,15 @@ TEST(UnnestingTest, PricesFilteredMembershipButCapsTheWholeScan) {
                 .estimate = 400};
   // An explicit membership test needs all the predicates of the original join.
   EXPECT_EQ(CheaperKeyRestriction(semi), nullptr);
-  semi.outer_key_restriction = true;
+  semi.outer_key_restriction = JoinNode::Restriction::kGuarded;
+  EXPECT_EQ(CheaperKeyRestriction(semi), nullptr);
+  semi.outer_key_restriction = JoinNode::Restriction::kSafe;
   const auto cheaper = CheaperKeyRestriction(semi);
   ASSERT_NE(cheaper, nullptr);
   const auto& reduced = std::get<JoinNode>(*cheaper);
   EXPECT_EQ(reduced.right, filtered);
   EXPECT_EQ(reduced.keys.front().right.id, kLookup);
-  EXPECT_FALSE(reduced.outer_key_restriction);
+  EXPECT_EQ(reduced.outer_key_restriction, JoinNode::Restriction::kNone);
   semi.estimate = 399;
   EXPECT_EQ(CheaperKeyRestriction(semi), nullptr);
   semi.estimate = 400;
@@ -2269,6 +2299,60 @@ TEST(UnnestingTest, PricesFilteredMembershipButCapsTheWholeScan) {
   outer.kind = JoinKind::kInner;
   outer.right = WithInputs(*filtered, {scan(kLookup, std::nullopt)});
   semi.right = std::make_shared<const LogicalNode>(outer);
+  EXPECT_EQ(CheaperKeyRestriction(semi), nullptr);
+
+  // The larger scan is too big to build but still constrains the number of groups.
+  // Both traversal orders must reject a smaller scan with many more distinct keys.
+  outer.estimate = 1000;
+  for (const bool reverse : {false, true}) {
+    SCOPED_TRACE(reverse);
+    outer.left = reverse ? scan(kOuter, 100, 100) : scan(kOuter, 1000, 3);
+    outer.right = reverse ? scan(kLookup, 1000, 3) : scan(kLookup, 100, 100);
+    semi.right = std::make_shared<const LogicalNode>(outer);
+    EXPECT_EQ(CheaperKeyRestriction(semi), nullptr);
+  }
+  outer.left = scan(kOuter, 100, 3);
+  semi.right = std::make_shared<const LogicalNode>(outer);
+  EXPECT_NE(CheaperKeyRestriction(semi), nullptr);
+}
+
+TEST(UnnestingTest, CountsARepeatedLookupFieldOnceWhenPricingTupleKeys) {
+  // (x, y) joined on x = k AND y = k is bounded by the distinct values of k,
+  // even though the complete tuple maps to (k, k) on the larger scan.
+  constexpr ColumnId kLookup{52};
+  constexpr ColumnId kSecond{53};
+  constexpr ColumnId kOther{54};
+  const auto pairs = [](ColumnId x, ColumnId y, int64_t rows) {
+    auto schema =
+        arrow::schema({arrow::field("x", arrow::int64()), arrow::field("y", arrow::int64())});
+    auto table = std::make_shared<testing::FakeTable>(schema, rows);
+    table->WithDistinctCount(0, 0, 10).WithDistinctCount(0, 1, 10);
+    return std::make_shared<const LogicalNode>(
+        ScanNode{.table = table, .fields = {0, 1}, .ids = {x, y}});
+  };
+  auto lookup = std::make_shared<testing::FakeTable>(testing::AllTypesSchema(), 500);
+  lookup->WithDistinctCount(0, 2, 10);
+  JoinNode outer{.left = pairs(kOuter, kSecond, 100),
+                 .right = std::make_shared<const LogicalNode>(
+                     ScanNode{.table = lookup, .fields = {2}, .ids = {kLookup}}),
+                 .keys = {{.left = Bigint(kOuter), .right = Bigint(kLookup)},
+                          {.left = Bigint(kSecond), .right = Bigint(kLookup)}},
+                 .estimate = 1000};
+  JoinNode semi{.kind = JoinKind::kSemi,
+                .left = pairs(kValue, kOther, 4000),
+                .right = std::make_shared<const LogicalNode>(outer),
+                .keys = {{.left = Bigint(kValue), .right = Bigint(kOuter)},
+                         {.left = Bigint(kOther), .right = Bigint(kSecond)}},
+                .estimate = 4000,
+                .outer_key_restriction = JoinNode::Restriction::kSafe};
+  const auto cheaper = CheaperKeyRestriction(semi);
+  ASSERT_NE(cheaper, nullptr);
+  const auto& reduced = std::get<JoinNode>(*cheaper);
+  EXPECT_EQ(reduced.right, outer.right);
+  ASSERT_EQ(reduced.keys.size(), 2U);
+  EXPECT_EQ(reduced.keys[0].right.id, kLookup);
+  EXPECT_EQ(reduced.keys[1].right.id, kLookup);
+  semi.estimate = 400;
   EXPECT_EQ(CheaperKeyRestriction(semi), nullptr);
 }
 
