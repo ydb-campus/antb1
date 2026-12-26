@@ -49,6 +49,8 @@ struct SharedSubPlan {
   bool joined_input = false;
   // Parallel readers of a shared aggregate. Check that the listed wide sum inputs fit int64.
   std::optional<std::vector<int>> parallel_decimal_columns;
+  // The optional membership join covered by the same ordered-reader proof.
+  LogicalNodePtr parallel_restriction;
   // The result fits only if the producer's inner join builds unique keys.
   bool require_unique_join_build = false;
   // A shared aggregate result with one or more row-preserving window stages above it.

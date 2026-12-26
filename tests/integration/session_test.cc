@@ -419,6 +419,56 @@ TEST(Session, NullRejectedLeftJoinPreservesDuplicateMatches) {
   EXPECT_TRUE(contains_left(contains_left, *profile->root));
 }
 
+TEST(Session, CorrelatedMembershipKeepsTheSmallKeySetUnderAMemoryLimit) {
+  auto session = engine::Session::Make({.threads = 1, .memory_limit = 3'000'000}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  ASSERT_TRUE(session->RegisterParquet("trips", {Fixture("star/trips.parquet")}).ok());
+  // The trip scan is smaller than the joined rows but admits 3,000 keys instead of three.
+  // The restriction must respect the narrower domain on either side of the equality.
+  for (const auto* key : {"f.fl_zone", "t.tr_row"}) {
+    SCOPED_TRACE(key);
+    const auto count = Count(
+        *session,
+        std::format(
+            "SELECT COUNT(*) FROM fleet f JOIN trips t ON f.fl_zone = t.tr_row "
+            "WHERE (SELECT MAX(m.tr_row) FROM trips m JOIN trips n ON m.tr_pickup = n.tr_pickup "
+            "WHERE m.tr_row = {}) > 0",
+            key));
+    ASSERT_TRUE(count.ok()) << count.status();
+    EXPECT_EQ(*count, 7488);
+  }
+}
+
+TEST(Session, CorrelatedMembershipRetriesTheExactJoinWhenEstimatesMiss) {
+  auto session = engine::Session::Make({.threads = 1, .memory_limit = 3'000'000}).ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("fleet", {Fixture("star/fleet.parquet")}).ok());
+  ASSERT_TRUE(session->RegisterParquet("trips", {Fixture("star/trips.parquet")}).ok());
+  // Only trips that start and end in the same zone match. No single-column
+  // statistic captures that restriction on the trip IDs.
+  struct RetryTrace final : plan::PlannerTraceSink {
+    bool reduced = false;
+    bool retried = false;
+    void OnEvent(const plan::TraceEvent& event) override {
+      reduced |= event.rule == "key_restriction" && event.reason == "cheaper_domain";
+      retried |= event.rule == "retry" && event.reason == "saved_plan";
+    }
+  } sink;
+  plan::PlannerTrace trace(sink);
+  const auto result = session->Execute(
+      "SELECT COUNT(*) FROM fleet f JOIN trips t "
+      "ON f.fl_zone = t.tr_pickup AND f.fl_zone = t.tr_dropoff "
+      "WHERE f.fl_row < 50 AND (SELECT MAX(m.tr_row) FROM trips m "
+      "JOIN trips n ON m.tr_pickup = n.tr_pickup WHERE m.tr_row = t.tr_row) > 0",
+      nullptr, nullptr, &trace);
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_TRUE(sink.reduced);
+  EXPECT_TRUE(sink.retried);
+  const auto count =
+      std::static_pointer_cast<arrow::Int64Array>(result->table->column(0)->chunk(0));
+  ASSERT_EQ(count->length(), 1);
+  EXPECT_EQ(count->Value(0), 76);
+}
+
 TEST(Session, KeylessCountOverEmptyTableFitsTheMemoryBudget) {
   auto session =
       engine::Session::Make({.threads = 1, .memory_limit = 2 * 1024 * 1024}).ValueOrDie();

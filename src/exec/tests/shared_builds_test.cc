@@ -3891,6 +3891,61 @@ TEST_F(SharedBuildsTest, NestedShareKeepsTheMembershipReadersFilterColumn) {
   EXPECT_EQ(MetricSum(shared, "shared_fallbacks"), 0);
 }
 
+// The cheaper scan of d admits key 0, which never survives a JOIN d. UNION ALL preserves
+// the order of the four groups while making the probe large enough for a key restriction.
+void CheckExtraMembershipKey(std::string_view query,
+                             const std::vector<std::optional<int64_t>>& expected) {
+  const auto table = [](const std::vector<std::optional<int64_t>>& keys,
+                        const std::shared_ptr<arrow::Array>& values) {
+    const auto schema =
+        arrow::schema({arrow::field("k", arrow::int64()), arrow::field("v", values->type())});
+    const auto batch =
+        arrow::RecordBatch::Make(schema, values->length(), {testing::Int64s(keys), values});
+    return std::make_shared<MemoryTable>(schema, arrow::RecordBatchVector{batch}, /*split=*/true);
+  };
+  std::vector<std::optional<int64_t>> keys{1, 2, 3};
+  keys.resize(20, 4);
+  std::vector<std::optional<int64_t>> values{1, 1, 40'000};
+  values.resize(20, 1);
+  plan::Catalog catalog;
+  ASSERT_TRUE(catalog.Register("a", table(keys, testing::Int64s(values))).ok());
+  ASSERT_TRUE(catalog.Register("d", table({0, 1, 2, 3}, testing::Int64s({1, 1, 1, 1}))).ok());
+  std::vector<std::optional<int64_t>> probe_keys{0, 1, 2, 3};
+  probe_keys.resize(50, 0);
+  std::vector<std::optional<std::string>> rates(probe_keys.size(), "1");
+  rates.front() = "10000";
+  ASSERT_TRUE(catalog.Register("x", table(probe_keys, testing::Decimals(4, 2, rates))).ok());
+  const auto parsed = sql::Parse(query);
+  ASSERT_TRUE(parsed.has_value());
+  const auto optimized = plan::BindAndOptimize(*parsed, catalog);
+  ASSERT_TRUE(optimized.ok()) << optimized.status();
+  ProfileNode profile;
+  MemoryBudget budget(std::nullopt);
+  const auto rows = RunPeriods(*optimized, profile, budget, /*batch_size=*/2);
+  ASSERT_TRUE(rows.ok()) << rows.status();
+  EXPECT_TRUE((*rows)->column(0)->Equals(arrow::ChunkedArray(testing::Int64s(expected))));
+}
+
+TEST_F(SharedBuildsTest, KeepsMembershipProbeBatchesForACheckedCastBeforeLimit) {
+  // With key 0, the second probe window contains both 2 and 3. Evaluating it to
+  // reach the second match would cast 40000 before LIMIT can stop execution.
+  CheckExtraMembershipKey(
+      "WITH p AS (SELECT a.k, a.v FROM a JOIN d ON a.k = d.k WHERE "
+      "(SELECT MAX(m.k) FROM (SELECT k FROM x UNION ALL SELECT k FROM x) m WHERE m.k = d.k) >= 0) "
+      "SELECT k FROM p WHERE CAST(v AS SMALLINT) > 0 LIMIT 2",
+      {1, 2});
+}
+
+TEST_F(SharedBuildsTest, KeepsUnmatchedMembershipKeysOutOfDecimalWidening) {
+  // The unscaled 10000 on key 0 exceeds the declared precision. Even a nominal
+  // widening to DECIMAL(5,3) checks that the rescaled value fits.
+  CheckExtraMembershipKey(
+      "SELECT COUNT(*) FROM a JOIN d ON a.k = d.k WHERE "
+      "(SELECT CAST(MAX(m.v) AS DECIMAL(5,3)) FROM "
+      "(SELECT k, v FROM x UNION ALL SELECT k, v FROM x) m WHERE m.k = d.k) > 0",
+      {3});
+}
+
 // Change only the outer join's build side, keeping the semi join and its inputs intact.
 plan::LogicalPlan NestedWithGroupedBuild(plan::LogicalPlan plan) {
   const auto replace = [](const auto& self,
@@ -3904,6 +3959,88 @@ plan::LogicalPlan NestedWithGroupedBuild(plan::LogicalPlan plan) {
   };
   plan.root = replace(replace, plan.root);
   return plan;
+}
+
+TEST_F(SharedBuildsTest, ReplacesOnlyOptionalMembershipAfterProvingParallelReaders) {
+  constexpr std::string_view kQuery =
+      "WITH totals AS (SELECT t.k, t.v, COUNT(*) AS hits FROM t "
+      "JOIN t x ON t.v = x.v GROUP BY t.k, t.v) "
+      "SELECT d.label, a.hits FROM totals a JOIN d ON a.k = d.k "
+      "WHERE d.active = 1 AND a.v >= (SELECT MAX(b.v) FROM totals b WHERE b.k = {}) "
+      "ORDER BY d.label, a.hits LIMIT 8";
+  for (const auto& [key, by_label] :
+       {std::pair{0, false}, std::pair{9, false}, std::pair{0, true}}) {
+    SCOPED_TRACE(key);
+    SCOPED_TRACE(by_label);
+    const auto parsed = sql::Parse(std::format(kQuery, by_label ? "d.label" : "a.k"));
+    ASSERT_TRUE(parsed.has_value());
+    auto fact = KeyedTable();
+    fact->set_claimed_rows(12'000'000);
+    const auto schema =
+        arrow::schema({arrow::field("k", arrow::int64()), arrow::field("active", arrow::int64()),
+                       arrow::field("label", arrow::int64())});
+    const auto active = testing::Int64s({1, 2, 3, 4, 5, 6, 7, 8});
+    const auto labels = testing::Int64s({0, 1, 2, 3, 4, 5, 6, 7});
+    const auto batch = arrow::RecordBatch::Make(
+        schema, 8, {testing::Int64s({key, 1, 2, 3, 4, 5, 6, 7}), active, labels});
+    auto dimension =
+        std::make_shared<MemoryTable>(schema, arrow::RecordBatchVector{batch}, /*split=*/true);
+    plan::Catalog catalog;
+    ASSERT_TRUE(catalog.Register("t", fact).ok());
+    ASSERT_TRUE(catalog.Register("d", dimension).ok());
+    struct Decisions final : plan::PlannerTraceSink {
+      bool cheaper = false;
+      std::string action;
+      void OnEvent(const plan::TraceEvent& event) override {
+        if (event.phase == "unnest" && event.rule == "key_restriction") {
+          action = event.reason;
+        }
+        cheaper |= event.phase == "physical" && event.rule == "key_restriction" &&
+                   event.reason == "cheaper_domain";
+      }
+    };
+    Decisions sink;
+    plan::PlannerTrace trace(sink, {.rule = "key_restriction"});
+    trace.Start();
+    const auto optimized = plan::BindAndOptimize(*parsed, catalog, {.trace = &trace});
+    ASSERT_TRUE(optimized.ok()) << optimized.status();
+    ASSERT_EQ(sink.action, "clone_outer");
+    const auto candidate = NestedWithGroupedBuild(*optimized);
+    auto independent = candidate;
+    independent.shared_subplans = {.disabled = true,
+                                   .read = std::make_shared<std::atomic<bool>>(false)};
+    MemoryBudget budget(std::nullopt);
+    ProfileNode control;
+    const auto expected = RunPeriods(independent, control, budget);
+    ASSERT_TRUE(expected.ok()) << expected.status();
+    ASSERT_EQ((*expected)->num_rows(), key == 0 ? 1 : 0);
+
+    dimension->set_track_scan_contexts(true);
+    ProfileNode profile(true);
+    auto op = BuildPhysicalPlan(candidate, &profile, &trace);
+    trace.Finish(op.ok());
+    ASSERT_TRUE(op.ok()) << op.status();
+    EXPECT_EQ(profile.name(), "ParallelSharedReaders") << plan::Explain(candidate);
+    EXPECT_TRUE(sink.cheaper) << plan::Explain(candidate);
+    ExecContext ctx{.pool = &budget, .batch_size = 1, .budget = &budget};
+    const auto actual = Drain(**op, ctx);
+    ASSERT_TRUE(actual.ok()) << actual.status();
+    EXPECT_TRUE((*expected)->Equals(**actual));
+    EXPECT_EQ(MetricSum(profile, "shared_fallbacks"), key == 0 ? 0 : 1);
+    if (key == 0) {
+      // The final join needs all three columns. The membership scan needs active
+      // and its own key, even when the original join key is a different field.
+      const auto scans = dimension->scan_calls();
+      ASSERT_EQ(scans.size(), 2U);
+      const std::array fields{1, by_label ? 2 : 0};
+      EXPECT_TRUE(std::ranges::any_of(scans, [&](const auto& scan) {
+        return std::ranges::is_permutation(scan.fields, fields);
+      }));
+    } else {
+      ASSERT_NE(profile.choices(), nullptr);
+      EXPECT_EQ(profile.choices()->retry_reason, "empty_key_restriction");
+    }
+  }
 }
 
 TEST_F(SharedBuildsTest, NestedShareRetriesWhenTheParallelDecimalBoundFails) {
@@ -4094,6 +4231,7 @@ TEST_F(SharedBuildsTest, NestedReuseLooksThroughTheFilterAboveTheOrderedInnerJoi
   EXPECT_FALSE(groups.front().joined_input);
   EXPECT_EQ(groups.front().members.size(), 3U);
   EXPECT_EQ(groups.front().parallel_decimal_columns, std::vector<int>{});
+  EXPECT_EQ(groups.front().parallel_restriction, nullptr);  // Explicit IN must remain exact.
 
   auto independent = right;
   independent.shared_subplans = {.disabled = true,

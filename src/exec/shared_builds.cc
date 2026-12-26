@@ -124,7 +124,7 @@ arrow::Status SharedBuildsOperator::Open(ExecContext& ctx) {
   active_input_ = input_.get();
   guard_refusal_ = {};
   use_fallback_ = false;
-  retry_if_empty_ = false;
+  retry_if_empty_ = require_nonempty_result_;
   // A previous Open may have fallen back. This run starts from the shared plan; PrepareFallback
   // sets the pointer again only if this run drops sharing too.
   if (profile() != nullptr) {
@@ -253,6 +253,12 @@ arrow::Result<Batch> SharedBuildsOperator::Next() {
     // A row from the guarded inner joins proves every fact branch was used. An empty result
     // could have skipped a probe entirely. Let the guard retry before publishing any scans.
     if (batch.end()) {
+      if (require_nonempty_result_) {
+        guard_refusal_ = "empty_key_restriction";
+        TraceChoice(profile(), "runtime", "shared_retention", plan::TraceOutcome::kRejected,
+                    guard_refusal_);
+        return arrow::Status::Invalid("cannot verify the scans of an empty key restriction");
+      }
       TraceChoice(profile(), "runtime", "shared_retention", plan::TraceOutcome::kRejected,
                   "empty_combined_join");
       return arrow::Status::Invalid("cannot verify the scans of an empty combined join");
