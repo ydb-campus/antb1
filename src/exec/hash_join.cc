@@ -527,9 +527,39 @@ arrow::Status JoinBuild::BuildTable(ExecContext& ctx) {
   std::shared_ptr<KeyFilter> key_filter;
   {
     const ProfileTimer finish(profile_, "finish");
-    // Before Finish: it frees the parts the per-row hashes live in (ADR 0029's D1).
-    ARROW_ASSIGN_OR_RAISE(key_filter, builder->MakeKeyFilter());
-    ARROW_ASSIGN_OR_RAISE(table_, builder->Finish(ctx.composite_filter_used, profile_));
+    if (CanPublishKeyFilter(spec_)) {
+      // Finish frees the parts containing the per-row hashes (ADR 0029's D1).
+      const ProfileTimer filter(profile_, "key_filter_build");
+      const bool ordinary =
+          lookup_cache_ == nullptr && ctx.join_filter == CombinedJoinFilter::kOrdinary;
+      // The freed Bloom bytes may admit optional state that leaves too little room for
+      // this table or a later build. A bounded run must be able to retry with the Bloom.
+      const bool bounded = ctx.budget != nullptr && ctx.budget->limit().has_value();
+      auto* const retry = bounded ? ctx.range_only_filter_used : nullptr;
+      const bool can_skip = !bounded || retry != nullptr;
+      const auto limit = ordinary && can_skip ? max_bloom_rows_ : std::nullopt;
+      ARROW_ASSIGN_OR_RAISE(key_filter, builder->MakeKeyFilter(limit));
+      const bool range = key_filter != nullptr && key_filter->range_only();
+      if (range && retry != nullptr) {
+        retry->store(true, std::memory_order_relaxed);
+      }
+      if (profile_ != nullptr && key_filter != nullptr) {
+        if (range) {
+          profile_->Add("range_only_filter", MetricUnit::kCount, 1);
+        }
+        TraceChoice(profile_, "runtime", "key_filter_build", plan::TraceOutcome::kApplied,
+                    range ? "range_only" : "bloom",
+                    {{"rows", key_filter->keys()},
+                     {"max_bloom_rows", limit.value_or(-1)},
+                     {"exact_limit", KeyFilter::kMaxPublishedKeys},
+                     {"direct_candidate", spec_->direct_candidate()},
+                     {"null_equal", spec_->any_null_equal()}});
+      }
+    }
+    {
+      const ProfileTimer table(profile_, "table_build");
+      ARROW_ASSIGN_OR_RAISE(table_, builder->Finish(ctx.composite_filter_used, profile_));
+    }
     if (profile_ != nullptr && build_row_limit_) {
       TraceChoice(profile_, "runtime", "build_guard", plan::TraceOutcome::kApplied, "within_limit",
                   {{"limit", *build_row_limit_},
@@ -575,6 +605,9 @@ arrow::Status JoinBuild::BuildTable(ExecContext& ctx) {
   }
   ReleaseBuilds(builds_);  // the input's parts are done: the tables they probed are not needed
   if (key_filter != nullptr && table_->layout() == JoinTable::Layout::kDirect) {
+    // The bitmap uses the budget left after releasing the input's builds.
+    const ProfileTimer finish(profile_, "finish");
+    const ProfileTimer filter(profile_, "key_filter_build");
     key_filter->TryBuildExactBitmap();
   }
   key_filter_ = std::move(key_filter);
@@ -648,6 +681,7 @@ bool JoinBuild::PrepareComponentFilter(const ExecContext& ctx) {
         std::chrono::steady_clock::now() - start);
     profile_->AddTime(elapsed);
     profile_->AddNoThrow("finish", MetricUnit::kNanos, elapsed.count());
+    profile_->AddNoThrow("key_filter_build", MetricUnit::kNanos, elapsed.count());
   }
   return candidate.bitmap != nullptr;
 }

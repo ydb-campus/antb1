@@ -27,6 +27,7 @@
 #include <gtest/gtest.h>
 
 #include "antb1/common/narrow.h"
+#include "antb1/exec/key_filter.h"
 #include "antb1/exec/memory_budget.h"
 #include "antb1/exec/operator.h"
 #include "antb1/exec/profile.h"
@@ -598,6 +599,39 @@ TEST_F(JoinTableTest, ASparseDirectIndexNeedsTheBudgetAndADenseOneDoesNot) {
   EXPECT_EQ(build(1000, 31999, int64_t{1024} * 1024), JoinTable::Layout::kDirect);
   EXPECT_EQ(build(1000, 31999, int64_t{1024} * 1024, int64_t{900} * 1024),
             JoinTable::Layout::kHashed);
+}
+
+TEST_F(JoinTableTest, SparseDirectIndexMustFitWithRowsAndChunkMetadata) {
+  constexpr int64_t kRows = KeyFilter::kMaxPublishedKeys + 1;
+  constexpr int64_t kSpan = (kRows - 1) * 16;
+  constexpr int64_t kLimit = int64_t{48} * 1024 * 1024;
+  MemoryBudget budget(kLimit);
+  std::vector<std::optional<int64_t>> keys;
+  keys.reserve(kRows);
+  for (int64_t row = 0; row < kRows; ++row) {
+    keys.emplace_back(row * 16);
+  }
+  BuildData data({LogicalType::kBigInt});
+  data.Add(0, {Int64s(keys)});
+  const auto spec = JoinBuildSpec::Make(data.schema(), data.keys()).ValueOrDie();
+  const auto parts = MakeParts(data, spec, &budget, &budget).ValueOrDie();
+  auto builder = JoinTableBuilder::Make(spec, 1, nullptr, 1, &budget).ValueOrDie();
+  ASSERT_TRUE(builder->Add(0, parts.front()).ok());
+  ASSERT_TRUE(builder->Merged().ok());
+
+  // Skipping the Bloom leaves room for the index and row references, but even
+  // one chunk's metadata would put the direct table over the limit.
+  constexpr int64_t kFree = ((kSpan + 3) * sizeof(std::uint32_t)) + (kRows * sizeof(JoinRowRef));
+  MemoryReservation held;
+  held.Reset(&budget);
+  ASSERT_TRUE(held.Resize(kLimit - budget.bytes_allocated() - kFree).ok());
+  const auto filter = builder->MakeKeyFilter(0).ValueOrDie();
+  ASSERT_NE(filter, nullptr);
+  ASSERT_TRUE(filter->range_only());
+  const auto table = builder->Finish();
+  ASSERT_TRUE(table.ok()) << table.status();
+  EXPECT_EQ((*table)->layout(), JoinTable::Layout::kHashed);
+  EXPECT_EQ(Matches(**table, Int64Probe({0, 1, kSpan})), (Ids{{0}, {}, {kRows - 1}}));
 }
 
 // Keys of the types that are always hashed and keys of two columns follow SQL's equality: equal
@@ -2381,6 +2415,33 @@ TEST_F(JoinTableTest, AMergeFailureOnTheExecutorFailsEveryLaterCall) {
     parts->clear();
   }
   EXPECT_EQ(budget.bytes_allocated(), 0);
+}
+
+TEST_F(JoinTableTest, RangePublicationRequiresCompleteBoundsAndOrdinaryEquality) {
+  std::vector<std::optional<int64_t>> keys(KeyFilter::kMaxPublishedKeys + 1, 17);
+  BuildData data({LogicalType::kBigInt});
+  data.Add(0, {Int64s({std::nullopt, -9})}).Add(1, {Int64s(keys)});
+  for (const bool null_equal : {false, true}) {
+    const auto spec =
+        JoinBuildSpec::Make(data.schema(), data.keys(), false, {}, {null_equal}).ValueOrDie();
+    const auto parts = MakeParts(data, spec).ValueOrDie();
+    auto builder = JoinTableBuilder::Make(spec, 2, nullptr, 1, nullptr).ValueOrDie();
+    ASSERT_TRUE(builder->Add(1, parts[1]).ok());
+    // Part 1 has arrived out of order. Its bounds have not yet been merged.
+    const auto partial = builder->MakeKeyFilter(0).ValueOrDie();
+    ASSERT_NE(partial, nullptr);
+    EXPECT_FALSE(partial->range_only());
+    EXPECT_TRUE(partial->MayHoldAKeyIn(17, 17));
+    ASSERT_TRUE(builder->Add(0, parts[0]).ok());
+    ASSERT_TRUE(builder->Merged().ok());
+    const auto filter = builder->MakeKeyFilter(0).ValueOrDie();
+    ASSERT_NE(filter, nullptr);
+    EXPECT_EQ(filter->range_only(), !null_equal);
+    EXPECT_EQ(filter->prunes_parts(), !null_equal);
+    EXPECT_TRUE(filter->MayHoldAKeyIn(-9, -9));
+    EXPECT_TRUE(filter->MayHoldAKeyIn(17, 17));
+    EXPECT_EQ(filter->MayHoldAKeyIn(18, 19), null_equal);
+  }
 }
 
 // ---- NULL-equal keys (ADR 0037's OJ5) ----

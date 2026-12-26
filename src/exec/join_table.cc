@@ -131,20 +131,16 @@ arrow::Status Room(std::vector<T>& values, MemoryReservation& memory) {
   return arrow::Status::OK();
 }
 
-// Whether a sparse direct index of `bytes` is one this query may take: no more than a share of the
-// limit, and inside what is still free. The second is what makes the first a bound at all -- a
-// share of the limit alone is a share each of any number of joins building at once, which together
-// are not bounded by it -- and it is the same reading of the same budget as OneAtATime's. The
-// answer can go stale between asking and reserving, as OneAtATime's can; the reservation is the
-// gate, and declining here is only what turns a build that would fail on its index into one that
-// hashes instead.
-bool Affordable(const MemoryBudget* budget, int64_t bytes) {
+// Only the sparse index is subject to the share limit. The whole table must fit in the
+// remaining budget, including row references and chunk metadata reserved with the index.
+// As with OneAtATime, the budget can change before the reservation, which is the final gate.
+bool Affordable(const MemoryBudget* budget, int64_t index_bytes, int64_t other_bytes) {
   if (budget == nullptr) {
     return true;
   }
   const std::optional<int64_t> limit = budget->limit();
-  return !limit.has_value() ||
-         (bytes <= *limit / kSparseDirectLimitShare && budget->bytes_allocated() + bytes <= *limit);
+  return !limit.has_value() || (index_bytes <= *limit / kSparseDirectLimitShare &&
+                                other_bytes <= *limit - index_bytes - budget->bytes_allocated());
 }
 
 // Whether a build's partitions are built one at a time: the budget is under pressure, or would be
@@ -1099,6 +1095,12 @@ arrow::Status JoinTable::Build(std::span<const std::shared_ptr<const JoinBuildPa
     num_rows += static_cast<std::size_t>(part->num_rows_);
     num_null_chunks += part->null_pieces_.size();
   }
+  const auto row_bytes = num_rows * sizeof(JoinRowRef);
+  const auto base_bytes =
+      (keys.size() * sizeof(int)) +
+      (num_chunks *
+       (sizeof(std::shared_ptr<arrow::RecordBatch>) + (keys.size() * sizeof(KeyView)))) +
+      (num_null_chunks * sizeof(std::shared_ptr<arrow::RecordBatch>)) + row_bytes;
   // Direct for one dense integer key; the span is counted in 64 bits, so that keys from INT64_MIN
   // to INT64_MAX do not overflow it.
   const std::uint64_t span =
@@ -1107,24 +1109,21 @@ arrow::Status JoinTable::Build(std::span<const std::shared_ptr<const JoinBuildPa
   const bool direct = spec_->direct_candidate() && num_rows > 0 && !null_equal_nulls_ &&
                       (span < kDirectSlotsPerRow * num_rows ||
                        (span < kSparseDirectSlotsPerRow * num_rows &&
-                        Affordable(budget_, Narrow<int64_t>((span + 3) * sizeof(std::uint32_t)))));
+                        Affordable(budget_, Narrow<int64_t>((span + 3) * sizeof(std::uint32_t)),
+                                   Narrow<int64_t>(base_bytes))));
   layout_ = direct ? Layout::kDirect : Layout::kHashed;
   // Reserve everything but the hashed directories before allocation, including the direct
   // index's spare counting slot. Each parallel task initializes at least 1 MiB on average.
   const auto offsets = direct ? Narrow<std::size_t>(span + 3) : 0;
-  const auto array_bytes = (num_rows * sizeof(JoinRowRef)) + (offsets * sizeof(std::uint32_t));
-  const auto bytes = (keys.size() * sizeof(int)) +
-                     (num_chunks * (sizeof(std::shared_ptr<arrow::RecordBatch>) +
-                                    (keys.size() * sizeof(KeyView)))) +
-                     (num_null_chunks * sizeof(std::shared_ptr<arrow::RecordBatch>)) + array_bytes;
-  ARROW_RETURN_NOT_OK(memory_.Resize(Narrow<int64_t>(bytes)));
+  const auto index_bytes = offsets * sizeof(std::uint32_t);
+  ARROW_RETURN_NOT_OK(memory_.Resize(Narrow<int64_t>(base_bytes + index_bytes)));
   if (direct) {
     min_key_ = min_key;
     span_ = span;
   }
   auto* const build_executor = OneAtATime(budget_, 0) ? nullptr : executor;
   const bool parallel_init =
-      build_executor != nullptr && array_bytes >= kJoinPartitions * 1024 * 1024;
+      build_executor != nullptr && row_bytes + index_bytes >= kJoinPartitions * 1024 * 1024;
   const auto range_width = direct && parallel_init ? DirectRangeWidth(parts, num_rows) : 0;
   if (profile != nullptr && profile->choices() != nullptr) {
     std::string_view reason;
@@ -1979,9 +1978,19 @@ bool CanPublishKeyFilter(const std::shared_ptr<const JoinBuildSpec>& spec) {
           spec->keys().front().type == plan::LogicalType::kDate);
 }
 
-arrow::Result<std::shared_ptr<KeyFilter>> JoinTableBuilder::MakeKeyFilter() const {
+arrow::Result<std::shared_ptr<KeyFilter>> JoinTableBuilder::MakeKeyFilter(
+    std::optional<int64_t> max_bloom_rows) const {
   if (!CanPublishKeyFilter(spec_)) {
     return nullptr;
+  }
+  // Release has already combined the bounds of all nonempty parts for a direct
+  // candidate, even if a sparse domain ultimately requires a hashed table. Below
+  // the publication limit the exact key list can prune gaps within that range.
+  if (max_bloom_rows && next_part_ == num_parts_ && failed_.ok() &&
+      std::cmp_greater(num_rows_, *max_bloom_rows) &&
+      std::cmp_greater(num_rows_, KeyFilter::kMaxPublishedKeys) && spec_->direct_candidate() &&
+      !spec_->any_null_equal()) {
+    return KeyFilter::Make(Narrow<int64_t>(num_rows_), budget_, std::pair{min_key_, max_key_});
   }
   int64_t rows = 0;
   for (const std::shared_ptr<const JoinBuildPart>& part : parts_) {

@@ -82,7 +82,11 @@ class KeyFilter {
   // budget: a filter that cannot be afforded is one the probe does without, exactly as it does
   // today, which is why this is not an OutOfMemory. OutOfMemory only if the reservation the size
   // test already approved then fails.
-  static arrow::Result<std::shared_ptr<KeyFilter>> Make(int64_t num_keys, MemoryBudget* budget);
+  // With range_only, keep the same publication limits but return a completed part filter.
+  // Its Bloom test always passes and adding hashes has no effect on the published interval.
+  static arrow::Result<std::shared_ptr<KeyFilter>> Make(
+      int64_t num_keys, MemoryBudget* budget,
+      std::optional<std::pair<int64_t, int64_t>> range_only = std::nullopt);
 
   // An exact row filter for one INT32 or INT64 column of a composite build. Returns null for
   // NULL keys, unsupported input, a wide or dense domain or insufficient memory. Only
@@ -158,6 +162,7 @@ class KeyFilter {
 
   // Whether any part can be ruled out at all: whether PublishKeys was called with anything.
   [[nodiscard]] bool prunes_parts() const { return key_range_.has_value(); }
+  [[nodiscard]] bool range_only() const { return prunes_parts() && words_.empty(); }
   [[nodiscard]] bool has_exact_keys() const { return !key_values_.empty(); }
   // Called before publishing a completed direct join build to its probes.
   void TryBuildExactBitmap();
@@ -176,7 +181,7 @@ class KeyFilter {
   [[nodiscard]] int64_t bytes() const { return memory_.bytes(); }
 
  private:
-  KeyFilter() = default;
+  KeyFilter();
 
   // One block a cache line, eight 32-bit words of it.
   static constexpr std::size_t kWordsPerBlock = 8;
@@ -206,8 +211,7 @@ class KeyFilter {
   }
 
   std::vector<std::uint32_t> words_;  // kWordsPerBlock per block, a power of two of blocks
-  // Points to words_ (fixed at construction) or the shared pass-through block for exact-only
-  // filters, keeping the per-row Bloom test branch-free when selecting a block.
+  // Points to words_ or a shared pass-through block for filters without Bloom bits.
   const std::uint32_t* blocks_ = nullptr;
   std::uint64_t block_mask_ = 0;  // blocks - 1
   int64_t keys_ = 0;

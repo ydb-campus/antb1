@@ -1934,6 +1934,57 @@ TEST_F(SessionTest, CompositeFilterIsReleasedBeforeTheMemoryRetry) {
   EXPECT_FALSE(filter_used(filter_used, *retried->root));
 }
 
+TEST_F(SessionTest, RangeOnlyFilterRetriesWithBloomBeforeChangingJoinOrder) {
+  // The outer build saves 256 KiB by skipping its Bloom. That admits the inner
+  // build's optional 1 MiB exact key list, leaving too little room for its table.
+  constexpr int64_t kRows = 65'536;
+  constexpr int64_t kProbeRows = 4 * kRows;
+  auto session = Session::Make({.batch_size = 512, .memory_limit = 5'000'000}).ValueOrDie();
+  const auto write = [&](const std::string& name, int64_t rows) {
+    arrow::Int64Builder key;
+    arrow::Int64Builder value;
+    for (int64_t row = 0; row < rows; ++row) {
+      ASSERT_TRUE(key.Append(rows == kProbeRows ? row % kRows : row).ok());
+      ASSERT_TRUE(value.Append(rows == kProbeRows ? row % (kRows + 1) : 1).ok());
+    }
+    const auto table = arrow::Table::Make(
+        arrow::schema({arrow::field("k", arrow::int64()), arrow::field("v", arrow::int64())}),
+        {key.Finish().ValueOrDie(), value.Finish().ValueOrDie()});
+    const auto path = (dir_ / (name + ".parquet")).string();
+    const auto out = arrow::io::FileOutputStream::Open(path).ValueOrDie();
+    ASSERT_TRUE(parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), out, 2048).ok());
+    ASSERT_TRUE(out->Close().ok());
+    ASSERT_TRUE(session->RegisterParquet(name, {path}).ok());
+  };
+  ASSERT_NO_FATAL_FAILURE(write("probe", kProbeRows));
+  ASSERT_NO_FATAL_FAILURE(write("small", kRows));
+  ASSERT_NO_FATAL_FAILURE(write("big", kRows + 1));
+  constexpr std::string_view kSql =
+      "SELECT SUM(s.v + b.v) FROM probe p JOIN small s ON p.k=s.k JOIN big b ON p.v=b.k";
+  {
+    const auto result = session->Execute(kSql);
+    ASSERT_TRUE(result.ok()) << result.status();
+    EXPECT_EQ(result->table->column(0)->GetScalar(0).ValueOrDie()->ToString(),
+              std::to_string(2 * kProbeRows));
+  }
+  SessionTrace sink;
+  plan::PlannerTrace trace(sink);
+  const auto profile = session->ExplainAnalyze(kSql, &trace);
+  ASSERT_TRUE(profile.ok()) << profile.status();
+  EXPECT_EQ(profile->rows, 1);
+  EXPECT_TRUE(sink.Has("runtime", "key_filter_build", "range_only"));
+  EXPECT_TRUE(sink.Has("execution", "retry", "disable_speculation"));
+  EXPECT_FALSE(sink.Has("execution", "retry", "dpccp_replan"));
+  EXPECT_TRUE(std::ranges::any_of(sink.events, [](const auto& event) {
+    return event.rule == "speculation" && event.reason == "out_of_memory" &&
+           TraceValue(event, "range_only_filter") == 1;
+  }));
+  EXPECT_TRUE(std::ranges::any_of(sink.events, [](const auto& event) {
+    return event.run_id == 2 && event.rule == "key_filter_build" && event.reason == "bloom" &&
+           TraceValue(event, "rows") == kRows + 1;
+  }));
+}
+
 TEST_F(SessionTest, SharedCandidateJoinReleasesItsBuildBeforeMemoryRetry) {
   const auto write = [](const std::string& path, int64_t rows, int64_t start) -> arrow::Status {
     arrow::Int64Builder keys;

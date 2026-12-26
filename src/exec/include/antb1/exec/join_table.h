@@ -570,7 +570,10 @@ class JoinTableBuilder {
   // not in it, which is right -- a NULL key matches nothing on either side -- except under a
   // NULL-equal key, where they are, as the NULL hash, and no key values are published (D2): a part
   // of NULLs, or one outside the values, may hold a match.
-  arrow::Result<std::shared_ptr<KeyFilter>> MakeKeyFilter() const;
+  // When the only probe scan cannot use a Bloom filter above max_bloom_rows, a large
+  // single-key build can publish its existing interval without collecting hashes again.
+  arrow::Result<std::shared_ptr<KeyFilter>> MakeKeyFilter(
+      std::optional<int64_t> max_bloom_rows = std::nullopt) const;
 
  private:
   JoinTableBuilder(std::shared_ptr<const JoinBuildSpec> spec, int64_t num_parts,

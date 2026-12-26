@@ -252,6 +252,7 @@ arrow::Result<std::shared_ptr<arrow::Table>> ExecutePhysical(const plan::Logical
   // flags separate while tracing, then restore their disjunction before retry.
   std::atomic<bool> probe{};
   std::atomic<bool> composite{};
+  std::atomic<bool> range_only{};
   std::atomic<bool> window{};
   std::atomic<bool> sets{};
   std::atomic<bool> lookup{};
@@ -262,6 +263,7 @@ arrow::Result<std::shared_ptr<arrow::Table>> ExecutePhysical(const plan::Logical
   if (track) {
     run.ready_probe_used = &probe;
     run.composite_filter_used = &composite;
+    run.range_only_filter_used = &range_only;
     run.shared_window_used = &window;
     run.partitioned_set_used = &sets;
     run.encoded_lookup_used = &lookup;
@@ -278,7 +280,8 @@ arrow::Result<std::shared_ptr<arrow::Table>> ExecutePhysical(const plan::Logical
     tables->EndDrain();
   }
   if (track) {
-    const bool any = probe || composite || window || sets || lookup || groups || candidates;
+    const bool any =
+        probe || composite || range_only || window || sets || lookup || groups || candidates;
     if (any) {
       ctx.ready_probe_used->store(true, std::memory_order_relaxed);
     }
@@ -287,6 +290,7 @@ arrow::Result<std::shared_ptr<arrow::Table>> ExecutePhysical(const plan::Logical
                     result.status().IsOutOfMemory() ? "out_of_memory" : "observed",
                     {{"ready_probe", probe.load()},
                      {"composite_filter", composite.load()},
+                     {"range_only_filter", range_only.load()},
                      {"shared_window", window.load()},
                      {"partitioned_set", sets.load()},
                      {"encoded_lookup", lookup.load()},
@@ -492,6 +496,7 @@ arrow::Result<QueryResult> Session::Execute(std::string_view sql,
                             .budget = memory_.get(),
                             .ready_probe_used = speculative_memory_used,
                             .composite_filter_used = speculative_memory_used,
+                            .range_only_filter_used = speculative_memory_used,
                             .shared_window_used = speculative_memory_used,
                             .partitioned_set_used = speculative_memory_used,
                             .encoded_lookup_used = speculative_memory_used,
@@ -658,6 +663,7 @@ arrow::Result<QueryProfile> Session::ExplainAnalyze(std::string_view sql,
                             .budget = memory_.get(),
                             .ready_probe_used = speculative_memory_used,
                             .composite_filter_used = speculative_memory_used,
+                            .range_only_filter_used = speculative_memory_used,
                             .shared_window_used = speculative_memory_used,
                             .partitioned_set_used = speculative_memory_used,
                             .encoded_lookup_used = speculative_memory_used,
