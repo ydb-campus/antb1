@@ -589,6 +589,70 @@ TEST_P(KeyTableTest, StringColumnBoundariesAndUnsupportedMixedSchemas) {
   Check({BatchOf({first, second, first}), BatchOf({first, second, first})});
 }
 
+TEST_P(KeyTableTest, SingleBytePairsKeepIdsAcrossSlicesNewPairsAndPromotion) {
+  constexpr std::size_t kRows = 8192;
+  const std::string nul(1, '\0');
+  const std::string high(1, '\xff');
+  std::vector<std::optional<std::string>> first(kRows, nul);
+  std::vector<std::optional<std::string>> second(kRows, nul);
+  for (std::size_t i = 1; i + 1 < kRows; i += 3) {
+    first[i] = high;
+    second[i + 1] = high;
+  }
+  const auto repeated = BatchOf({StringKeys(first), StringKeys(second)});
+  // The same pairs at different row and byte offsets in each input.
+  first.insert(first.begin(), "prefix");
+  second.insert(second.begin(), {"skip", "this"});
+  const auto sliced = [&] {
+    return BatchOf({StringKeys(first)->Slice(1, kRows), StringKeys(second)->Slice(2, kRows)});
+  };
+  const auto shifted = sliced();
+  // Both bytes have been seen, but the pair at the end of this batch is new.
+  first.back() = high;
+  second.back() = high;
+  const auto added = sliced();
+  // Total bytes still equal the row count. The internal offsets distinguish these keys.
+  first[(kRows / 2) + 1] = "";
+  first[(kRows / 2) + 2] = high + nul;
+  const auto mixed = sliced();
+  const auto promote = BatchOf({StringKeys({high, nul}), StringKeys({"longer than seven", high})});
+  Check({repeated, repeated, shifted, added, added, mixed, added, promote, repeated, added});
+
+  // Keep the byte and both offsets under the NULL. Width alone cannot identify a valid key.
+  second[kRows / 2] = std::nullopt;
+  auto masked = added.values[1].array()->Copy();
+  masked->buffers[0] = StringKeys(second)->data()->buffers[0];
+  masked->SetNullCount(1);
+  const auto nullable = BatchOf({added.values[0].make_array(), arrow::MakeArray(masked)});
+  Check({added, nullable, added});
+}
+
+TEST_P(KeyTableTest, SingleBytePairsKeepIdsWhenTheBatchCrosses255DistinctPairs) {
+  constexpr std::string_view kDigits = "0123456789abcdef";
+  constexpr std::size_t kRows = 8192;
+  std::vector<std::optional<std::string>> first;
+  std::vector<std::optional<std::string>> second;
+  first.reserve(kRows);
+  second.reserve(kRows);
+  for (std::size_t i = 0; i < kRows; ++i) {
+    const auto pair = i % 255;
+    first.emplace_back(kDigits.substr(pair / 16, 1));
+    second.emplace_back(kDigits.substr(pair % 16, 1));
+  }
+  const auto initial = BatchOf({StringKeys(first), StringKeys(second)});
+  // The missing pair arrives after a run of hits, followed by another new key and old keys.
+  first[kRows / 2] = "f";
+  second[kRows / 2] = "f";
+  first[(kRows / 2) + 1] = "z";
+  second[(kRows / 2) + 1] = "z";
+  const auto more = BatchOf({StringKeys(first), StringKeys(second)});
+  // Two local slots now refer to global IDs 255 and 256, neither of which fits a slot.
+  first.assign(kRows, "z");
+  first[1] = "f";
+  const auto late = BatchOf({StringKeys(first), StringKeys(first)});
+  Check({initial, more, late, initial, more});
+}
+
 TEST_P(KeyTableTest, FirstSeenIdsSurviveBatchBoundariesAndStringPromotion) {
   arrow::compute::ExecContext ctx;
   auto table =
@@ -694,6 +758,40 @@ TEST_P(KeyTableTest, StringIdsAndUniquesOwnTheirMemoryAcrossPromotionAndDestruct
 }
 
 class PackedStringKeyTableTest : public testing::ExecTest {};
+
+TEST_F(PackedStringKeyTableTest, RepeatedBytePairsFitWithoutTwoFullPackingBuffers) {
+  constexpr std::int64_t kLimit = std::int64_t{4} * 1024 * 1024;
+  constexpr std::int64_t kTooSmall = std::int64_t{128} * 1024;
+  constexpr std::int64_t kEnough = std::int64_t{768} * 1024;
+  constexpr std::size_t kRows = 65536;
+  MemoryBudget budget(kLimit);
+  arrow::compute::ExecContext ctx(&budget);
+  auto table = MakeKeyTable({arrow::binary(), arrow::utf8()}, &ctx, {.first_seen_order = true});
+  ASSERT_TRUE(table.ok()) << table.status();
+  std::vector<std::optional<std::string>> first(kRows, "b");
+  first[1] = "a";
+  const auto batch = BatchOf({StringKeys(first), StringKeys(first, arrow::utf8())});
+
+  // Fail while allocating temporary buffers, before any groups have been inserted.
+  MemoryReservation reserved;
+  reserved.Reset(&budget);
+  const auto available = kLimit - budget.bytes_allocated();
+  ASSERT_TRUE(reserved.Resize(available - kTooSmall).ok());
+  EXPECT_TRUE((*table)->Consume(batch).status().IsOutOfMemory());
+  EXPECT_EQ((*table)->num_groups(), 0U);
+  EXPECT_EQ(budget.bytes_allocated(), kLimit - kTooSmall);
+
+  // Enough for row IDs and scratch, less than the two 512 KiB packed columns alone.
+  ASSERT_TRUE(reserved.Resize(available - kEnough).ok());
+  const auto result = (*table)->Consume(batch);
+  ASSERT_TRUE(result.ok()) << result.status();
+  ASSERT_EQ(result->ids.size(), kRows);
+  EXPECT_EQ(result->before, 0U);
+  EXPECT_EQ(result->after, 2U);
+  EXPECT_EQ(result->ids[0], 0U);
+  EXPECT_EQ(result->ids[1], 1U);
+  EXPECT_EQ(result->ids.back(), 0U);
+}
 
 TEST_F(PackedStringKeyTableTest, RecordsPackingAndPromotionWithoutKeyValues) {
   ProfileNode profile(true);
