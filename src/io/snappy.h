@@ -66,10 +66,10 @@ inline std::size_t ReadLittleEndian(const std::uint8_t* src, unsigned bytes) {
 
 }  // namespace snappy_detail
 
-// Decode one raw Snappy block into a disjoint buffer of the size from the Parquet header.
-// Both sizes are exact. No padding on either side is required.
-[[nodiscard]] inline bool DecodeSnappy(std::span<const std::uint8_t> input,
-                                       std::span<std::uint8_t> output) {
+// Validate the raw block's varint32 against the page header before reserving
+// any output space. On success the remaining input starts at the first tag.
+[[nodiscard]] inline bool ConsumeSnappyHeader(std::span<const std::uint8_t>& input,
+                                              std::size_t expected_size) {
   std::size_t in = 0;
   std::uint32_t size = 0;
   for (unsigned shift = 0;; shift += 7) {
@@ -85,10 +85,18 @@ inline std::size_t ReadLittleEndian(const std::uint8_t* src, unsigned bytes) {
       break;
     }
   }
-  if (size != output.size()) {
+  if (size != expected_size) {
     return false;
   }
+  input = input.subspan(in);
+  return true;
+}
 
+// Decode the remaining tags into a disjoint buffer. Both sizes are exact.
+// No padding on either side is required.
+[[nodiscard]] inline bool DecodeSnappyBody(std::span<const std::uint8_t> input,
+                                           std::span<std::uint8_t> output) {
+  std::size_t in = 0;
   std::size_t out = 0;
   while (in < input.size()) {
     if constexpr (std::endian::native == std::endian::little) {
@@ -141,6 +149,12 @@ inline std::size_t ReadLittleEndian(const std::uint8_t* src, unsigned bytes) {
     }
     if (offset == 0 || offset > out || length > output.size() - out) {
       return false;
+    }
+    if (offset == 1) {
+      // Uniform bytes, especially runs of zeroes, need only one fill.
+      std::memset(output.data() + out, output[out - 1], length);
+      out += length;
+      continue;
     }
     if (offset == 8 && length % 8 == 0) {
       // Repeated values are a single copy of up to eight words.

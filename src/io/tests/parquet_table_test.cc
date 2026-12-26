@@ -242,6 +242,10 @@ TEST(UnfitAnnotationTypeTest, IsAnExtensionTypeThatNoEngineTypeTakes) {
 
 using SnappyBytes = std::vector<std::uint8_t>;
 
+bool DecodeSnappy(std::span<const std::uint8_t> input, std::span<std::uint8_t> output) {
+  return ConsumeSnappyHeader(input, output.size()) && DecodeSnappyBody(input, output);
+}
+
 // A page can start at an unaligned address after its levels. Check the bytes on both sides.
 void CheckSnappy(const SnappyBytes& input, const SnappyBytes& expected) {
   constexpr std::uint8_t kGuard = 0xa5;
@@ -256,6 +260,9 @@ void CheckSnappy(const SnappyBytes& input, const SnappyBytes& expected) {
 
 TEST(SnappyTest, OverlappingCopiesReadTheBytesTheyJustWrote) {
   CheckSnappy({0}, {});
+  // Long runs of zeroes and sign bits use a single-byte back-reference.
+  CheckSnappy({65, 0, 0, 254, 1, 0}, SnappyBytes(65, 0));
+  CheckSnappy({65, 0, 255, 254, 1, 0}, SnappyBytes(65, 255));
   // Three literals followed by COPY_1 and COPY_2 at distance three, then COPY_4 at distance one.
   SnappyBytes expected;
   for (int i = 0; i < 26; ++i) {

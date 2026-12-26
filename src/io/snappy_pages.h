@@ -60,7 +60,12 @@ class SnappyPages final : public parquet::PageReader {
     // V2 can leave its levels uncompressed. DictionaryPage omits the original size.
     // Let Arrow handle this page and the rest, even if the footer didn't mention it.
     // Rewind only the in-memory chunk, with the values already returned subtracted.
-    output_.reset();
+    // Arrow still holds the preceding page while calling NextPage(). Release
+    // its storage before the native reader reserves a decompression buffer.
+    if (output_ != nullptr) {
+      PARQUET_THROW_NOT_OK(output_->Resize(0, /*shrink_to_fit=*/true));
+      output_.reset();
+    }
     PARQUET_THROW_NOT_OK(stream_->Seek(*start));
     pages_ = PageReader::Open(std::move(stream_), remaining_, parquet::Compression::SNAPPY,
                               properties_, column_);
@@ -76,6 +81,10 @@ class SnappyPages final : public parquet::PageReader {
     if (3 * bytes > 64 * int64_t{page.size()}) {
       throw parquet::ParquetException("Invalid Snappy page size");
     }
+    auto input = page.buffer()->span_as<std::uint8_t>();
+    if (!ConsumeSnappyHeader(input, static_cast<std::size_t>(bytes))) {
+      throw parquet::ParquetException("Corrupt snappy compressed data.");
+    }
     // As with Arrow's PageReader, a page's contents live until the next NextPage().
     if (output_ == nullptr) {
       auto buffer = arrow::AllocateResizableBuffer(bytes, properties_.memory_pool());
@@ -84,8 +93,7 @@ class SnappyPages final : public parquet::PageReader {
     } else {
       PARQUET_THROW_NOT_OK(output_->Resize(bytes, /*shrink_to_fit=*/false));
     }
-    if (!DecodeSnappy(page.buffer()->span_as<std::uint8_t>(),
-                      output_->mutable_span_as<std::uint8_t>())) {
+    if (!DecodeSnappyBody(input, output_->mutable_span_as<std::uint8_t>())) {
       throw parquet::ParquetException("Corrupt snappy compressed data.");
     }
     return std::make_shared<parquet::DataPageV1>(
@@ -124,8 +132,11 @@ class SnappyFileContents final : public parquet::ParquetFileReader::Contents {
 
   std::shared_ptr<parquet::RowGroupReader> GetRowGroup(int i) override {
     auto group = reader_->RowGroup(i);
+    // The ordinary scan requests a row group per leaf. Avoid allocating
+    // wrappers if even the entire group falls below the chunk threshold.
     // Older writers may compress V2 pages even when the header says otherwise.
-    if (metadata()->writer_version().VersionLt(
+    if (group->metadata()->total_byte_size() < kMinChunkBytes ||
+        metadata()->writer_version().VersionLt(
             parquet::ApplicationVersion::PARQUET_CPP_10353_FIXED_VERSION())) {
       return group;
     }
@@ -134,6 +145,8 @@ class SnappyFileContents final : public parquet::ParquetFileReader::Contents {
   }
 
  private:
+  static constexpr int64_t kMinChunkBytes = int64_t{64} * 1024;
+
   class RowGroup final : public parquet::RowGroupReader::Contents {
    public:
     RowGroup(SnappyFileContents& file, int index, std::shared_ptr<parquet::RowGroupReader> group)
@@ -166,7 +179,6 @@ class SnappyFileContents final : public parquet::ParquetFileReader::Contents {
 
    private:
     static bool CanDecode(const parquet::ColumnChunkMetaData& chunk) {
-      constexpr int64_t kMinChunkBytes = int64_t{64} * 1024;
       if (chunk.compression() != parquet::Compression::SNAPPY || chunk.has_dictionary_page() ||
           chunk.total_uncompressed_size() < kMinChunkBytes ||
           chunk.total_compressed_size() >= chunk.total_uncompressed_size() ||
